@@ -641,7 +641,7 @@ impl El {
         self
     }
 
-    /// [`El::on_edit`] accepting a pre-erased [`EditLens`] without an extra `Rc`.
+    /// [`El::on_edit`] / [`El::on_edit_opt`] accepting a pre-erased [`EditLens`] without an extra `Rc`.
     #[inline]
     pub fn on_edit_handler(mut self, lens: EditLens) -> Self {
         if let Some(input) = self.cold.get_mut_if_some().and_then(|c| c.input.as_deref_mut()) {

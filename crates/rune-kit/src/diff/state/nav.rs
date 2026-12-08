@@ -1,8 +1,8 @@
 //! Scrolling, viewport tracking, sticky file headers, hunk/file navigation, and key bindings.
 
-use rune::{Key, KeyEvent, Tx};
+use rune::{KeyEvent, Tx};
 
-use super::{DiffState, Expand, GAP_H, HEADER_H, LINE_H, LineRef, NOTE_H, Row};
+use super::{DiffAction, DiffState, Expand, GAP_H, HEADER_H, LINE_H, LineRef, NOTE_H, Row};
 use crate::diff::model::Side;
 
 impl DiffState {
@@ -69,7 +69,7 @@ impl DiffState {
 
     /// The row under the sticky header: where navigation last put it, unless the list has
     /// scrolled away since.
-    fn position(&self) -> u32 {
+    pub(super) fn position(&self) -> u32 {
         let top = self.row_below_header();
         match (self.nav, top) {
             (Some(n), Some(t)) if t.abs_diff(n) <= 3 => n,
@@ -79,7 +79,7 @@ impl DiffState {
         }
     }
 
-    fn row_below_header(&self) -> Option<u32> {
+    pub(super) fn row_below_header(&self) -> Option<u32> {
         if self.visible_rows.is_empty() {
             return None;
         }
@@ -94,39 +94,24 @@ impl DiffState {
         Some(r as u32)
     }
 
-    /// Handle a key for the diff: `j`/`k` next and previous hunk, `]`/`[` next and previous
-    /// file, Escape clears the line selection, and Cmd-C copies it. Call it from the app's
-    /// window `on_key` or from an element's `on_key` wrapping [`DiffView`](crate::diff::DiffView); it
-    /// returns whether it took the key.
+    /// Handle a key for the diff: `Up`/`Down`/`Home`/`End`/`PageUp`/`PageDown` move the line
+    /// cursor (with `Shift` extending the selection), `Left`/`Right` switch sides in split mode,
+    /// `Space` toggles selection on the cursor line, `j`/`k` jump hunks, `]`/`[` jump files,
+    /// `Escape` clears the line selection, and `Cmd/Ctrl+C` copies it. Call it from the app's
+    /// window `on_key` or from an element's `on_key` wrapping [`DiffView`](crate::diff::DiffView);
+    /// it returns whether it took the key.
     ///
-    /// Navigation and Escape are ignored while an editable text field has focus, while focus sits
-    /// inside an annotation widget, or when an unrelated control outside this diff has focus.
+    /// Use [`DiffState::handle_key`] (or [`DiffView::focusable`](crate::diff::DiffView::focusable))
+    /// when the caller also needs `on_select` notifications or `Enter` comment activation; `key`
+    /// leaves `Enter` unhandled (`false`) because it has no comment callback.
+    ///
+    /// Navigation and `Escape` are ignored while an editable text field has focus, while focus
+    /// sits inside an annotation widget, or when an unrelated control outside this diff has focus.
     pub fn key(&mut self, ev: &KeyEvent, tx: &mut Tx) -> bool {
-        match &ev.key {
-            _ if !ev.is_command('c') && !self.allows_key(tx) => false,
-            Key::Text(t) if !ev.mods.cmd && !ev.mods.ctrl && !ev.mods.alt => match t.as_str() {
-                "j" => self.next_hunk(true, tx),
-                "k" => self.next_hunk(false, tx),
-                "]" => self.next_file(true, tx),
-                "[" => self.next_file(false, tx),
-                _ => false,
-            },
-            Key::Escape if self.selection().is_some() => {
-                self.set_selection(None);
-                true
-            }
-            _ if ev.is_command('c') => match self.selected_text() {
-                Some(text) => {
-                    tx.copy(text);
-                    true
-                }
-                None => false,
-            },
-            _ => false,
-        }
+        matches!(self.handle_key(ev, tx), DiffAction::Handled | DiffAction::Select(_))
     }
 
-    fn allows_key(&self, tx: &Tx) -> bool {
+    pub(super) fn allows_key(&self, tx: &Tx) -> bool {
         if tx.text_focused() {
             return false;
         }
@@ -245,18 +230,41 @@ impl DiffState {
         (self.visible_rows.start > header).then_some(f)
     }
 
+    /// Keep cursor row `r` inside the viewport and clear of any sticky file header.
+    pub(super) fn reveal_cursor(&self, r: u32, tx: &mut Tx) {
+        let Some(key) = self.keys.get(r as usize) else { return };
+        if self.visible_rows.is_empty() {
+            self.scroll_key_into_view(key, tx);
+            return;
+        }
+        if self.row_below_header().is_some_and(|top| r < top) {
+            self.reveal_below_header(r, tx);
+        } else if (r as usize).saturating_add(1) >= self.visible_rows.end {
+            self.scroll_key_into_view(key, tx);
+        }
+    }
+
+    pub(super) fn scroll_key_into_view(&self, key: &str, tx: &mut Tx) {
+        let root = &self.view_scope.borrow().root;
+        if root.is_empty() {
+            tx.scroll_into_view(key.to_owned());
+        } else {
+            tx.scroll_into_view_in(root.clone(), key.to_owned());
+        }
+    }
+
     /// Scroll so row `r` is at the top: to the end first, so the reveal comes from below.
     fn reveal_at_top(&self, r: u32, tx: &mut Tx) {
         let Some(key) = self.keys.get(r as usize) else { return };
         if let Some(last) = self.keys.last() {
-            tx.scroll_into_view(last.clone());
+            self.scroll_key_into_view(last, tx);
         }
-        tx.scroll_into_view(key.clone());
+        self.scroll_key_into_view(key, tx);
     }
 
     /// Scroll so row `r` sits just below the sticky header: the row a header's height above
     /// it goes to the top.
-    fn reveal_below_header(&self, r: u32, tx: &mut Tx) {
+    pub(super) fn reveal_below_header(&self, r: u32, tx: &mut Tx) {
         let mut top = r as usize;
         if top >= self.rows.len() {
             return;

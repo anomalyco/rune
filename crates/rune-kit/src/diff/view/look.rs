@@ -275,6 +275,7 @@ pub(super) struct Look {
     pub(super) selection: Color,
     pub(super) accent: Color,
     pub(super) on_accent: Color,
+    pub(super) focus: Color,
     pub(super) triangle_down: &'static Icon,
     pub(super) triangle_right: &'static Icon,
     pub(super) syntax: SyntaxTheme,
@@ -406,6 +407,7 @@ impl Look {
             selection: colors.selection,
             accent: colors.accent,
             on_accent: colors.on_accent,
+            focus: k.c.border_focus,
             triangle_down: k.glyph.triangle_down,
             triangle_right: k.glyph.triangle_right,
             syntax: spec.syntax_theme.unwrap_or_else(|| SyntaxTheme::from_kit(k)),
@@ -414,6 +416,7 @@ impl Look {
         };
         let mut h = std::hash::DefaultHasher::new();
         colors.hash(&mut h);
+        look.focus.hash(&mut h);
         look.font.hash(&mut h);
         look.adv.to_bits().hash(&mut h);
         look.syntax.hash(&mut h);

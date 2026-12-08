@@ -12,6 +12,8 @@ pub mod d3d11_interop;
 pub mod dx12_compiler;
 pub mod experimental;
 pub mod fallback;
+#[cfg(any(test, all(target_vendor = "apple", feature = "metal-backend")))]
+mod features;
 pub mod health;
 #[cfg(any(test, all(target_vendor = "apple", feature = "metal-backend")))]
 mod indirect;
@@ -31,6 +33,8 @@ pub mod power;
 #[cfg(any(test, all(target_vendor = "apple", feature = "metal-backend")))]
 mod shared_texture;
 pub mod springs;
+#[cfg(any(test, all(target_vendor = "apple", feature = "metal-backend")))]
+mod surface_hdr;
 
 pub use backend::GpuBackend;
 pub use backend::describe as describe_gpu;

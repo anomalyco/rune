@@ -27,6 +27,8 @@ pub(in crate::runtime) struct HelpState {
     state: Tip,
     /// The tooltip showing this frame: its text and box in points.
     tip: Option<(String, [f32; 4])>,
+    /// Painted tooltip backgrounds this frame (leaving fade-out first, then active).
+    drawn_surfaces: [Option<crate::runtime::Occluder>; 2],
     /// The open tooltip as it last drew, for its fade out.
     drawn: Option<Drawn>,
     /// A closed tooltip fading out, and when (clock seconds) it closed.
@@ -135,6 +137,8 @@ impl capture::PointerState {
     pub(in crate::runtime) fn help_tooltip(&self) -> Option<(&str, [f32; 4])> {
         self.help.tip.as_ref().map(|(t, r)| (t.as_str(), *r))
     }
+    #[inline]
+    pub(in crate::runtime) fn help_occluders(&self) -> &[Option<crate::runtime::Occluder>; 2] { &self.help.drawn_surfaces }
 
     /// The open tooltip fades in, or a closed one fades out, so frames keep coming.
     #[inline]
@@ -430,6 +434,7 @@ impl RuntimeCore {
     /// After `build`'s hits: track the rest, show or hide the tooltip and draw it.
     pub(in crate::runtime) fn update_help(&mut self) {
         self.pointer.help.regions.clear();
+        self.pointer.help.drawn_surfaces = [None, None];
         if self.pointer.native_help(self.commit.defaults.help.is_some()) {
             // Nothing behind a modal, and only where nothing else is drawn over the element.
             let mut regions = Vec::new();
@@ -608,6 +613,10 @@ impl RuntimeCore {
         let at_k = |p: [f32; 2]| [pivot[0] + (p[0] - pivot[0]) * k, pivot[1] + (p[1] - pivot[1]) * k];
         let rect_k = |r: [f32; 4]| { let [x, y] = at_k([r[0], r[1]]); [x, y, r[2] * k, r[3] * k] };
         let r = rect_k(full);
+        if let Some(slot) = self.pointer.help.drawn_surfaces.iter_mut().find(|slot| slot.is_none()) {
+            *slot = crate::runtime::elements::tooltip_occluder(r, look.radius * k, look.fill, alpha, s);
+        }
+        if self.paint.is_snapshot() { return self.snapshot_tooltip(r, [x, y, w, h], look.radius * k, look.fill, look.ring, alpha, s, look.shadows.iter().flatten().any(|sh| sh.color.a > 0.0), look.arrow > 0.0, !rows.is_empty()); }
         let srgb = self.paint.srgb_blend;
         let radii = [look.radius * s * k; 4];
         let cast = super::shadow_paint::Caster {

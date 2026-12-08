@@ -1,7 +1,5 @@
 //! The actions input and layout queue for the next frame's handlers, and how a frame runs them.
-
 use super::*;
-
 mod queue;
 
 #[cfg(debug_assertions)]
@@ -26,6 +24,7 @@ pub(in crate::runtime) enum Action {
     /// `El::on_selection_change`.
     SelectionChange(String, crate::SelectionChange),
     AtBottom(String, bool),
+    ScrollSnap(String, Option<std::rc::Rc<str>>),
     GrowthSettled(String),
     FarFromBottom(String, bool),
     VisibleRows(String, std::ops::Range<usize>),
@@ -61,6 +60,8 @@ pub(in crate::runtime) enum Action {
     DragEnd(String, crate::DragOutcome),
     /// A phase of an `El::on_edge_drag` swipe (`runtime/input/edge_drag.rs`).
     EdgeDrag(String, Drag),
+    LongPress(String, PointerEvent),
+    LongPressDrag(String, Drag),
     /// A file drag from another app moved, left, or dropped (`drop_dispatch`).
     Files(drop_dispatch::FileEvent),
     /// An in-app typed payload drag started, hovered, dropped, or ended (`app_drag`).
@@ -68,6 +69,7 @@ pub(in crate::runtime) enum Action {
     /// `stage`: a playground step pressed it, for the stage (`Play::press`).
     Key { ev: KeyEvent, repeat: bool, stage: bool },
     KeyUp(KeyEvent),
+    Keymap(keymap::KeymapAction),
     /// A wheel delta at window point (x, y) for the `on_wheel` handlers at the pointer,
     /// innermost first, with the gesture's own axis policy: whether the platform reported its
     /// phases (`runtime/input/gesture.rs`).
@@ -79,6 +81,7 @@ pub(in crate::runtime) enum Action {
     /// before routing to what lies under it.
     WheelRepost(WheelRepost),
     Gesture(Vec<String>, gesture_dispatch::Gesture),
+    Touch(touch_input::RawTouchAction),
     Ime(Ime),
     /// An open composition becomes text. `reset_ime` tells the platform IME to drop its copy
     /// (true when the host ended composition; false when the IME itself called `finishComposingText`).
@@ -309,6 +312,9 @@ impl RuntimeCore {
                 let Some(f) = self.node(&path).and_then(|n| n.handlers.on_at_bottom.clone()) else { return false };
                 f(app.states(), at)
             }
+            Action::ScrollSnap(path, key) => {
+                self.node(&path).and_then(|n| n.handlers.on_scroll_snap.clone()).is_some_and(|f| f(app.states(), key.as_deref()))
+            }
             Action::GrowthSettled(path) => {
                 let Some(f) = self.node(&path).and_then(|n| n.handlers.on_growth_settled.clone()) else { return false };
                 f(app.states(), one);
@@ -480,6 +486,8 @@ impl RuntimeCore {
                 }
                 true
             }
+            Action::LongPress(path, point) => self.run_long_press(app, path, point, one),
+            Action::LongPressDrag(path, d) => self.run_long_press_drag(app, path, d, one),
             Action::DragStart(path) => {
                 let Some(f) = self.node(&path).and_then(|n| n.handlers.on_drag_start.clone()) else { return false };
                 f(app.states(), one);
@@ -504,9 +512,11 @@ impl RuntimeCore {
                 outcome.commits()
             }
             Action::KeyUp(ev) => self.route_key_up(app, &ev, one),
+            Action::Keymap(act) => self.run_keymap_action(app, act, one),
             Action::Wheel { gesture, chain, ev, phased } => self.run_wheel(app, gesture, chain, ev, phased, one),
             Action::WheelRepost(repost) => self.run_wheel_repost(app, repost, one),
             Action::Gesture(chain, gesture) => self.run_gesture(app, chain, gesture, one),
+            Action::Touch(ev) => self.run_raw_touch(app, ev, one),
             Action::Ime(ev) => self.run_ime(app, ev, one),
             Action::FinishIme { reset_ime } => self.finish_ime(app, one, reset_ime),
             Action::KeyboardEdit { target, edit } => self.run_keyboard_edit(app, target, edit, one),
@@ -523,7 +533,7 @@ impl RuntimeCore {
                 let own_pills = content.has_own_pills();
                 let into_field = |mut state: crate::states::States<'_>, access: &crate::el::EditFn, tx: &mut Tx| {
                     if hook.is_some_and(|hook| hook(state.reborrow(), &content, tx)) { return EditOutcome::default(); }
-                    let edit = access(state);
+                    let Some(edit) = access(state) else { return EditOutcome::default(); };
                     // A rich field keeps the paste's formatting. The HTML was sanitised when it
                     // was read, and `from_html` keeps only its own safe subset anyway.
                     if let Some(html) = content.html() && edit.is_rich() && !edit.is_secure() {
@@ -782,7 +792,7 @@ fn reads_text_layout(action: &Action) -> bool {
             Key::Modifier { .. } => false,
             _ => true,
         },
-        Action::Press(..) | Action::DoublePress(..) | Action::MiddlePress(..) | Action::SecondaryPress(..) | Action::SecondaryRepost { .. } | Action::Drag(..) | Action::DragStart(..) => true,
+        Action::Press(..) | Action::DoublePress(..) | Action::MiddlePress(..) | Action::SecondaryPress(..) | Action::SecondaryRepost { .. } | Action::LongPress(..) | Action::LongPressDrag(..) | Action::Drag(..) | Action::DragStart(..) => true,
         _ => false,
     }
 }

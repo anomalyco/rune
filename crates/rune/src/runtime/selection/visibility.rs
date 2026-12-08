@@ -51,7 +51,8 @@ impl RuntimeCore {
                 let mut own = p.opacity;
                 if own <= 0.001 {
                     let entering = p.phase == PresencePhase::Entering
-                        && self.scene.store().is_moving(n.id, prop::PRESENCE);
+                        && (self.scene.store().is_moving(n.id, prop::PRESENCE)
+                            || self.scene.store().is_moving(n.id, prop::PRESENCE_OPACITY));
                     if !entering {
                         return true;
                     }

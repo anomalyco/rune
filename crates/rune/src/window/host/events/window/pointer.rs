@@ -20,15 +20,16 @@ impl Host {
         let Some(l) = self.win.as_mut() else { return };
         let app = &mut *self.app;
         let scale = l.window.scale_factor() as f32;
-        let phase = gesture_phase(phase);
+        let (phase, cancelled) = gesture_step(phase);
         if app.has_pointer_map() && app.rt().pointer_left() {
             match phase {
                 crate::GesturePhase::Began => app.rt_mut().wheel_began(),
+                crate::GesturePhase::Ended if cancelled => app.rt_mut().wheel_cancelled(),
                 crate::GesturePhase::Ended => app.rt_mut().wheel_ended(),
                 crate::GesturePhase::Moved => return,
             }
         } else {
-            host_events::wheel(app.rt_mut(), delta, phase, scale, self.mods);
+            host_events::wheel_step(app.rt_mut(), delta, phase, cancelled, scale, self.mods);
         }
         l.request_redraw();
         let _ = crate::window::frame_hold::step(&mut self.frame_hold, crate::window::FrameHoldEvent::Reset);
@@ -37,7 +38,8 @@ impl Host {
     pub(super) fn on_pinch(&mut self, delta: f64, phase: winit::event::TouchPhase) {
         let Some(l) = self.win.as_mut() else { return };
         let app = &mut *self.app;
-        if host_events::magnify(app.rt_mut(), delta, gesture_phase(phase)) {
+        let (phase, cancelled) = gesture_step(phase);
+        if host_events::magnify(app.rt_mut(), delta, phase, cancelled) {
             l.request_redraw();
             let _ = crate::window::frame_hold::step(&mut self.frame_hold, crate::window::FrameHoldEvent::Reset);
         }
@@ -46,7 +48,8 @@ impl Host {
     pub(super) fn on_rotation(&mut self, delta: f32, phase: winit::event::TouchPhase) {
         let Some(l) = self.win.as_mut() else { return };
         let app = &mut *self.app;
-        if host_events::rotate(app.rt_mut(), delta, gesture_phase(phase)) {
+        let (phase, cancelled) = gesture_step(phase);
+        if host_events::rotate(app.rt_mut(), delta, phase, cancelled) {
             l.request_redraw();
             let _ = crate::window::frame_hold::step(&mut self.frame_hold, crate::window::FrameHoldEvent::Reset);
         }

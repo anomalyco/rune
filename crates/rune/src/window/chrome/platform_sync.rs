@@ -119,7 +119,7 @@ impl Win {
     pub(in crate::window) fn apply_cursor_core(&mut self, rt: &RuntimeCore, focused: bool) {
         let want = crate::window::pointer_lock::resolve_cursor(rt.cursor(), rt.hides_cursor(), focused);
         let grabbed = focused && (rt.pointer_locked() || rt.pointer_mode().grab != crate::PointerGrab::None);
-        self.cursor.apply(&self.window, want, rt.pointer().is_some() || grabbed);
+        self.cursor.apply(&self.window, want, rt.pointer().is_some() || rt.pointer_hook_inside() || grabbed);
     }
 }
 

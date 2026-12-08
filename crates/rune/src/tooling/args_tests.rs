@@ -177,6 +177,7 @@ fn flags_and_parser_stay_synchronized() {
     let sample_for = |name: &str| -> (Vec<&'static str>, Option<&str>) {
         match name {
             "--snap" | "--strip" | "--desktop" => (vec![], Some("out.png")),
+            "--plan" => (vec![], Some("plan.json")),
             "--snap-on-patch" => (vec![], Some("patch.png")),
             "--hot-control" => (vec![], Some("control.json")),
             "--scene" => (vec![], Some("default")),
@@ -520,4 +521,71 @@ fn prefer_and_text_scale_flags_parse_sanitize_and_reject_invalid() {
     assert_eq!(off.prefer, PreferPrefs::default());
     assert_eq!(off.text_scale, None);
     assert_eq!(extra_off, raw);
+}
+
+#[test]
+fn plan_flag_parsing_validation_and_gating() {
+    assert!(HELP.contains("--plan"));
+
+    let (file_plan, extra) = Args::try_parse_from(vec_s(&["--plan", "gallery.json"])).unwrap();
+    assert!(extra.is_empty());
+    assert!(file_plan.headless());
+    assert_eq!(file_plan.plan, Some(PathBuf::from("gallery.json")));
+
+    let (stdin_plan, extra) = Args::try_parse_from(vec_s(&[
+        "--plan", "-", "--stage", "840x900", "--scale", "2", "--theme", "light",
+        "--prefer", "reduce-motion,increase-contrast", "--text-scale", "1.25",
+        "--at", "0.25", "--fps", "30", "--crop", "card", "--whole-window", "--settle",
+    ])).unwrap();
+    assert!(extra.is_empty());
+    assert!(stdin_plan.headless());
+    assert_eq!(stdin_plan.plan, Some(PathBuf::from("-")));
+    assert_eq!(stdin_plan.stage, Some((840.0, 900.0)));
+    assert_eq!(stdin_plan.crop_key.as_deref(), Some("card"));
+    assert!(stdin_plan.whole_window);
+    assert!(stdin_plan.settle);
+
+    // Release builds without tooling leave --plan untouched in extra_args.
+    let raw = vec_s(&["--plan", "gallery.json", "--app-arg"]);
+    let (off, extra_off) = Args::parse_process_argv(raw.clone(), false);
+    assert!(off.plan.is_none());
+    assert!(!off.headless());
+    assert_eq!(extra_off, raw);
+
+    assert!(Args::try_parse_from(vec_s(&["--plan"])).unwrap_err().message().contains("needs a value"));
+    assert_eq!(
+        Args { plan: Some(PathBuf::from("")), ..Args::defaults() }.validate(),
+        Err("--plan needs a non-empty file path or - for stdin"),
+    );
+
+    for bad in [
+        &["--plan", "p.json", "--playground", "Story"][..],
+        &["--plan", "p.json", "--variant", "1"][..],
+        &["--plan", "p.json", "--snap", "out.png"][..],
+        &["--plan", "p.json", "--out", "frames"][..],
+        &["--plan", "p.json", "--video", "out.mp4"][..],
+        &["--plan", "p.json", "--strip", "strip.png"][..],
+        &["--plan", "p.json", "--tree", "tree.json"][..],
+        &["--plan", "p.json", "--trace", "trace.jsonl"][..],
+        &["--plan", "p.json", "--html", "out.html"][..],
+        &["--plan", "p.json", "--desktop", "bg.png"][..],
+        &["--plan", "p.json", "--script", "s.json"][..],
+        &["--plan", "p.json", "--list-stories"][..],
+        &["--plan", "p.json", "--list-scenes"][..],
+        &["--plan", "p.json", "--list-windows"][..],
+        &["--plan", "p.json", "--first-pixels"][..],
+        &["--plan", "p.json", "--frames", "5"][..],
+        &["--plan", "p.json", "--duration", "1"][..],
+        &["--plan", "p.json", "--until-idle", "0.5"][..],
+        &["--plan", "p.json", "--max-duration", "2"][..],
+        &["--plan", "p.json", "--native"][..],
+        &["--plan", "p.json", "--realtime"][..],
+        &["--plan", "p.json", "--at", "-0.5"][..],
+        &["--plan", "p.json", "--at", "mark:start"][..],
+        &["--plan", "p.json", "--theme", "sepia"][..],
+        &["--plan", "p.json", "--size", "800x600", "--stage", "400x300"][..],
+        &["--plan", "p.json", "--inspect-socket", "rune.sock"][..],
+    ] {
+        assert!(Args::try_parse_from(vec_s(bad)).is_err(), "expected {bad:?} to fail validation");
+    }
 }

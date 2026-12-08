@@ -4,8 +4,217 @@ use std::cell::RefCell;
 
 use super::*;
 
+type RestCallback = std::rc::Rc<dyn Fn(&dyn std::any::Any, u64)>;
+
+struct CompanionSlot {
+    value: std::rc::Rc<dyn std::any::Any>,
+    rest: Option<RestCallback>,
+}
+
+#[derive(Default)]
+struct CompanionInner {
+    slots: std::collections::HashMap<std::any::TypeId, CompanionSlot>,
+    commit_gen: std::cell::Cell<u64>,
+}
+
+#[derive(Default)]
+struct ThreadRuntimes {
+    /// Live runtime IDs on this thread that have committed since their last `rest()`.
+    active: std::collections::HashSet<u64>,
+    /// Most recent global `commit_generation()` recorded by each live committed runtime.
+    last_commit: std::collections::HashMap<u64, u64>,
+}
+
 thread_local! {
+    /// Thread-shared font-independent rest callbacks; fired only once every live runtime rests.
     static REST_HOOKS: RefCell<Vec<fn()>> = const { RefCell::new(Vec::new()) };
+    /// Scoped handle to the currently building runtime's per-runtime companion store.
+    static ACTIVE_COMPANION: RefCell<Option<std::rc::Rc<RefCell<CompanionInner>>>> = const { RefCell::new(None) };
+    /// Detached fallback store for standalone helper/unit-test calls outside any `Runtime` build.
+    static DETACHED_COMPANION: std::rc::Rc<RefCell<CompanionInner>> =
+        std::rc::Rc::new(RefCell::new(CompanionInner::default()));
+    /// Active/resting runtime membership and last commit stamps for thread-shared cache rest gating.
+    static THREAD_RUNTIMES: RefCell<ThreadRuntimes> = RefCell::new(ThreadRuntimes::default());
+}
+
+/// Restores the outer `ACTIVE_COMPANION` scope when a view build finishes or unwinds.
+#[must_use]
+pub(in crate::runtime) struct CompanionScope(Option<std::rc::Rc<RefCell<CompanionInner>>>);
+
+impl Drop for CompanionScope {
+    fn drop(&mut self) {
+        let prev = self.0.take();
+        ACTIVE_COMPANION
+            .try_with(|cell| {
+                if let Ok(mut slot) = cell.try_borrow_mut() {
+                    *slot = prev;
+                }
+            })
+            .ok();
+    }
+}
+
+/// Per-runtime type-indexed storage for companion crates (`rune-kit`, `rune-mermaid`).
+///
+/// Owned by `HostState` so normal field drop glue releases every slot when its `Runtime<S>`
+/// drops without implementing `Drop` on `RuntimeCore`.
+pub(in crate::runtime) struct CompanionStore {
+    runtime_id: u64,
+    inner: std::rc::Rc<RefCell<CompanionInner>>,
+}
+
+impl CompanionStore {
+    pub(in crate::runtime) fn new(runtime_id: u64) -> Self {
+        Self {
+            runtime_id,
+            inner: std::rc::Rc::new(RefCell::new(CompanionInner::default())),
+        }
+    }
+
+    pub(in crate::runtime) fn note_commit(&self, global_commit: u64) {
+        THREAD_RUNTIMES
+            .try_with(|tr| {
+                if let Ok(mut tr) = tr.try_borrow_mut() {
+                    tr.active.insert(self.runtime_id);
+                    tr.last_commit.insert(self.runtime_id, global_commit);
+                }
+            })
+            .ok();
+    }
+
+    pub(in crate::runtime) fn scope(&self, runtime_commit_gen: u64) -> CompanionScope {
+        self.inner.borrow().commit_gen.set(runtime_commit_gen);
+        let prev = ACTIVE_COMPANION
+            .try_with(|cell| cell.borrow_mut().replace(std::rc::Rc::clone(&self.inner)))
+            .ok()
+            .flatten();
+        CompanionScope(prev)
+    }
+
+    pub(in crate::runtime) fn rest(&mut self, runtime_commit_gen: u64) {
+        let callbacks: Vec<(std::rc::Rc<dyn std::any::Any>, RestCallback)> = {
+            let inner = self.inner.borrow();
+            inner.commit_gen.set(runtime_commit_gen);
+            inner
+                .slots
+                .values()
+                .filter_map(|s| {
+                    s.rest
+                        .as_ref()
+                        .map(|cb| (std::rc::Rc::clone(&s.value), std::rc::Rc::clone(cb)))
+                })
+                .collect()
+        };
+        for (value, cb) in callbacks {
+            cb(value.as_ref(), runtime_commit_gen);
+        }
+    }
+
+    pub(in crate::runtime) fn mark_at_rest(&self) -> bool {
+        THREAD_RUNTIMES
+            .try_with(|tr| {
+                if let Ok(mut tr) = tr.try_borrow_mut() {
+                    tr.active.remove(&self.runtime_id);
+                    tr.active.is_empty()
+                } else {
+                    false
+                }
+            })
+            .unwrap_or(false)
+    }
+}
+
+impl Drop for CompanionStore {
+    fn drop(&mut self) {
+        THREAD_RUNTIMES
+            .try_with(|tr| {
+                if let Ok(mut tr) = tr.try_borrow_mut() {
+                    tr.active.remove(&self.runtime_id);
+                    tr.last_commit.remove(&self.runtime_id);
+                }
+            })
+            .ok();
+        if let Ok(mut inner) = self.inner.try_borrow_mut() {
+            inner.slots.clear();
+        }
+    }
+}
+
+fn current_companion() -> std::rc::Rc<RefCell<CompanionInner>> {
+    ACTIVE_COMPANION
+        .try_with(|cell| cell.borrow().clone())
+        .ok()
+        .flatten()
+        .unwrap_or_else(|| DETACHED_COMPANION.with(std::rc::Rc::clone))
+}
+
+/// Returns the active runtime's per-runtime slot of type `T`, creating it with `init` on first
+/// access and registering an optional per-runtime `rest(slot, runtime_commit_gen)` callback.
+/// Outside a `Runtime` view build, uses a detached thread-local store so standalone builders and
+/// unit tests never touch any live `Runtime`.
+#[doc(hidden)]
+pub fn runtime_slot<T: 'static>(
+    init: impl FnOnce() -> T,
+    rest: Option<fn(&mut T, u64)>,
+) -> std::rc::Rc<RefCell<T>> {
+    let store = current_companion();
+    let tid = std::any::TypeId::of::<T>();
+    if let Some(existing) = store.borrow().slots.get(&tid).map(|s| std::rc::Rc::clone(&s.value))
+        && let Ok(typed) = existing.downcast::<RefCell<T>>()
+    {
+        return typed;
+    }
+    let created = std::rc::Rc::new(RefCell::new(init()));
+    let rest_cb: Option<RestCallback> = rest.map(|f| {
+        std::rc::Rc::new(move |any: &dyn std::any::Any, commit_gen: u64| {
+            if let Some(cell) = any.downcast_ref::<RefCell<T>>()
+                && let Ok(mut guard) = cell.try_borrow_mut()
+            {
+                f(&mut guard, commit_gen);
+            }
+        }) as RestCallback
+    });
+    let mut guard = store.borrow_mut();
+    let entry = guard.slots.entry(tid).or_insert_with(|| CompanionSlot {
+        value: std::rc::Rc::clone(&created) as std::rc::Rc<dyn std::any::Any>,
+        rest: rest_cb,
+    });
+    std::rc::Rc::clone(&entry.value)
+        .downcast::<RefCell<T>>()
+        .unwrap_or(created)
+}
+
+/// Returns the active building runtime's own 1-based commit generation, or
+/// [`commit_generation`] when called outside a `Runtime` view build.
+#[doc(hidden)]
+pub fn runtime_commit_generation() -> u64 {
+    ACTIVE_COMPANION
+        .try_with(|cell| cell.borrow().as_ref().map(|s| s.borrow().commit_gen.get()))
+        .ok()
+        .flatten()
+        .unwrap_or_else(commit_generation)
+}
+
+/// Whether global `commit` matches the most recent commit of any live runtime on this thread
+/// (falling back to `commit == commit_generation()` when no committed runtime is live).
+#[doc(hidden)]
+pub fn is_live_commit(commit: u64) -> bool {
+    if commit == 0 {
+        return false;
+    }
+    THREAD_RUNTIMES
+        .try_with(|tr| {
+            tr.try_borrow().ok().map(|tr| {
+                if tr.last_commit.is_empty() {
+                    commit == commit_generation()
+                } else {
+                    tr.last_commit.values().any(|&c| c == commit)
+                }
+            })
+        })
+        .ok()
+        .flatten()
+        .unwrap_or_else(|| commit == commit_generation())
 }
 
 /// Registers a thread-local cache rest callback (for companion crates such as `rune-kit`).
@@ -262,7 +471,10 @@ impl RuntimeCore {
         }
         self.motion.rest(&self.tree.node_index);
         self.shrink_frame_tables();
-        run_thread_rest_hooks();
+        self.host.companion.rest(self.commit.commits);
+        if self.host.companion.mark_at_rest() {
+            run_thread_rest_hooks();
+        }
     }
 }
 

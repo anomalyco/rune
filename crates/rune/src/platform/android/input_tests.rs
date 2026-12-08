@@ -2,7 +2,7 @@
 //! and end-to-end `InputConnection` text editing through `Runtime` and `ImeSync`.
 
 use crate::edit::{Ime, TextEdit};
-use crate::{Cx, El, Env, Key, KeyEvent, MediaKey, Mods, Runtime, TextStyle, col, text_input};
+use crate::{Cx, El, Env, Key, KeyEvent, MediaKey, Mods, Runtime, TextStyle, col, el, row, text_input};
 
 use super::editor::{EditorConfig, sample_editor};
 use super::input::*;
@@ -40,6 +40,7 @@ fn named_navigation_editing_function_and_media_keycodes_map_accurately() {
         (KEYCODE_DPAD_DOWN, Key::Down),
         (KEYCODE_DPAD_LEFT, Key::Left),
         (KEYCODE_DPAD_RIGHT, Key::Right),
+        (KEYCODE_DPAD_CENTER, Key::Enter),
         (KEYCODE_TAB, Key::Tab),
         (KEYCODE_ENTER, Key::Enter),
         (KEYCODE_NUMPAD_ENTER, Key::Enter),
@@ -413,4 +414,60 @@ fn media_keys_respect_runtime_opt_in() {
     ));
     rt.frame(0.016);
     assert_eq!(rt.state.media_seen, [MediaKey::PlayPause]);
+}
+
+#[test]
+fn android_tv_dpad_arrows_and_center_navigate_and_activate_from_cold_launch() {
+    struct TvState {
+        activated: Vec<&'static str>,
+    }
+    fn card(key: &'static str) -> El {
+        el().key(key)
+            .size(120.0, 60.0)
+            .role("button")
+            .label(key)
+            .focusable(true)
+            .on_press(move |s: &mut TvState| s.activated.push(key))
+    }
+    fn view(_: &TvState, cx: &mut Cx<TvState>) -> El {
+        cx.press_on_return();
+        col().size(400.0, 240.0).gap(16.0).directional_focus()
+            .child(row().gap(16.0).child(card("movie-a")).child(card("movie-b")))
+            .child(row().gap(16.0).child(card("movie-c")).child(card("movie-d")))
+    }
+
+    let focused = |rt: &Runtime<TvState>| {
+        rt.elements().into_iter().find(|e| e.focused).and_then(|e| e.key)
+    };
+    let send = |rt: &mut Runtime<TvState>, key_code: i32, repeat: bool| {
+        let event = map_key_event(key_code, 0, 0, 0).expect("mapped d-pad key");
+        assert!(apply_text_input(rt.core_mut(), TextInputAction::KeyDown { event, repeat }));
+        rt.frame(0.016);
+    };
+
+    let mut rt = Runtime::new(
+        TvState { activated: Vec::new() },
+        view,
+        (480.0, 320.0),
+        Env::new(true, 1.0),
+    );
+    rt.frame(0.016);
+    assert_eq!(focused(&rt), None);
+
+    // Cold launch: D-pad Down enters first focusable card with focus ring visible.
+    send(&mut rt, KEYCODE_DPAD_DOWN, false);
+    assert_eq!(focused(&rt).as_deref(), Some("movie-a"));
+    assert!(rt.elements().into_iter().find(|e| e.focused).is_some_and(|e| e.focus_visible));
+
+    // Move Right -> Down -> activate via KEYCODE_DPAD_CENTER (remote Select/OK).
+    send(&mut rt, KEYCODE_DPAD_RIGHT, false);
+    assert_eq!(focused(&rt).as_deref(), Some("movie-b"));
+    send(&mut rt, KEYCODE_DPAD_DOWN, false);
+    assert_eq!(focused(&rt).as_deref(), Some("movie-d"));
+    send(&mut rt, KEYCODE_DPAD_CENTER, false);
+    send(&mut rt, KEYCODE_DPAD_CENTER, true); // Held repeat must not double-activate.
+    assert_eq!(rt.state.activated, ["movie-d"]);
+
+    // KEYCODE_BACK stays unmapped in map_key_event (routed via RuneActivity -> nativeBack -> Escape).
+    assert_eq!(map_key_event(KEYCODE_BACK, 0, 0, 0), None);
 }

@@ -147,7 +147,7 @@ impl tracks::MotionState {
                 let p_rect = from_p.map_or(from_node.local, |p| p.rect);
                 let from_own_sc = from_p.map_or(1.0, |p| p.transform.scale.x)
                     * if from_node.scale_track() { scene.get(from, P_SCALE).unwrap_or(from_node.static_scale) } else { from_node.static_scale }
-                    * if from_node.handlers.get().is_some_and(|h| h.press_scale.is_some()) { scene.get(from, P_PRESS_SCALE).unwrap_or(1.0) } else { 1.0 };
+                    * super::super::paint::build::pose::interaction_scale(scene, from_node);
                 let delta = super::super::paint::build::pose::flight_rest_delta(scene, from_node, p_rect, from_own_sc, row_h, held, dxy, anc_off, root_dy);
                 let travel = scene.store().sample(from, prop::TRAVEL).unwrap_or(rune_motion::Vec2::new(1.0, 1.0));
                 let k_t = (0.5 * (travel.x + travel.y)).clamp(0.0, 1.0);
@@ -235,6 +235,10 @@ impl tracks::MotionState {
         let clip = [rect.x.max(clip[0]).max(0.0), rect.y.max(clip[1]).max(0.0),
             (rect.x + rect.w).min(clip[2]).min(viewport.0), (rect.y + rect.h).min(clip[3]).min(viewport.1)];
         if rect.w <= 0.0 || clip[2] <= clip[0] || clip[3] <= clip[1] { return; }
+        if paint.is_snapshot() {
+            self.flights.push(TextFlight::new(source, target, rect, clip, Vec::new(), scale, t));
+            return;
+        }
         paint.glyph_scratch.clear();
         text.set_glyph_inks(spec.color, &[]);
         // From outlines where text draws them, which a flight's zoom magnifies without blurring.

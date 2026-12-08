@@ -88,7 +88,17 @@ pub(crate) use reads::read_caret;
 pub(crate) use reads::read_field_selection;
 pub(crate) use reads::read_layout;
 pub(crate) use reads::read_layout_with;
+pub(crate) use reads::{read_edr_headroom, read_popup_open};
+
+#[cfg(test)]
+/// Whether the innermost active memo scope is running a debug stale-`region` verification pass.
+pub(crate) fn is_verifying() -> bool {
+    SCOPES.with_borrow(|scopes| scopes.last().is_some_and(|s| s.verifying))
+}
 pub(crate) use reads::read_selection;
+pub(crate) use reads::read_keyboard_resizes_viewport;
+pub(crate) use reads::read_unoccluded_viewport_size;
+pub(crate) use reads::read_visible_viewport;
 pub(crate) use reads::read_window_size;
 pub(crate) use reads::recording;
 pub(crate) use reads::recording_with;
@@ -247,6 +257,7 @@ pub(crate) fn enter(
     srgb_blend: bool,
     chrome: [u32; 6],
     window_size: (f32, f32),
+    viewport_metrics: crate::runtime::ViewportMetrics,
     caret: Option<(String, [f32; 4])>,
     layout: LayoutRects,
 ) -> Guard {
@@ -270,7 +281,7 @@ pub(crate) fn enter(
         path: Vec::new(),
         nested: Vec::new(),
         reads: Vec::new(),
-        seen: Seen { caret, layout, window_size },
+        seen: Seen { caret, layout, window_size, viewport_metrics },
         replayed: Replayed::default(),
     };
     SCOPES.with_borrow_mut(|s| s.push(scope));
@@ -322,6 +333,7 @@ pub(crate) fn enter_partial(
     srgb_blend: bool,
     chrome: [u32; 6],
     window_size: (f32, f32),
+    viewport_metrics: crate::runtime::ViewportMetrics,
     caret: Option<(String, [f32; 4])>,
     layout: LayoutRects,
 ) -> Guard {
@@ -340,7 +352,7 @@ pub(crate) fn enter_partial(
         keep_nested_rows(&mut cache, &mut nested, next);
     }
     cache.nested_scratch = nested;
-    enter(cache, env, accent, reduced_motion, reduced_transparency, increased_contrast, languages_gen, srgb_blend, chrome, window_size, caret, layout)
+    enter(cache, env, accent, reduced_motion, reduced_transparency, increased_contrast, languages_gen, srgb_blend, chrome, window_size, viewport_metrics, caret, layout)
 }
 
 /// Ends the view build [`enter`] began; dropped without [`Guard::finish`] (a panicking view),
@@ -363,6 +375,15 @@ impl Drop for Guard {
             SCOPES.with_borrow_mut(|s| s.pop());
         }
     }
+}
+
+/// Strips internal `\0`-prefixed `cached()` path segments so `ElementInfo::memo` only shows public `memo` / `region` paths.
+fn public_memo_id(id: &Rc<str>) -> Rc<str> {
+    if !id.contains('\0') {
+        return id.clone();
+    }
+    let clean: Vec<&str> = id.split('/').filter(|seg| !seg.starts_with('\0')).collect();
+    clean.join("/").into()
 }
 
 pub(crate) fn hash_of(v: &impl Hash) -> u64 {
@@ -527,7 +548,7 @@ fn memo_inner(key: String, version: u64, region: bool, build: &mut dyn FnMut() -
     let (el, states) = if region {
         let scope = crate::tracked::ReadScope::new();
         let el = keyed(build(), key);
-        (el, scope.finish())
+        (el, scope.finish_generational())
     } else {
         let _paused = crate::tracked::Paused::new();
         let el = keyed(build(), key);
@@ -549,7 +570,7 @@ fn memo_inner(key: String, version: u64, region: bool, build: &mut dyn FnMut() -
         if !store {
             return el;
         }
-        let (built, key) = Built::new(el, s.scale, region);
+        let (built, key) = Built::new(el, s.scale, region, Some((public_memo_id(&id), version)));
         let el = built.placeholder(key.clone());
         let pass = s.cache.pass;
         let virtual_row = s.virtual_row;
@@ -561,9 +582,9 @@ fn memo_inner(key: String, version: u64, region: bool, build: &mut dyn FnMut() -
 }
 
 /// With `RUNE_REGION_MISS` set, prints what made a memo or region build again: the first read
-/// that no longer holds (`state <cell> v<version>` for a [`Tracked`](crate::Tracked) value,
+/// that no longer holds (`state <slot> v<version>` for a [`Tracked`](crate::Tracked) value,
 /// `layout <key>`, `caret <key>`, `selection`), or `version` when its version changed. For
-/// finding what keeps a region rebuilding; `Tracked::id` names the cells.
+/// finding what keeps a region rebuilding.
 fn report_miss(key: &str, same_version: bool, same_provided: bool, reads: &Reads, seen: &Seen) {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     if !*ON.get_or_init(|| std::env::var_os("RUNE_REGION_MISS").is_some()) { return; }
@@ -577,11 +598,16 @@ fn report_miss(key: &str, same_version: bool, same_provided: bool, reads: &Reads
             Read::Selection(_) => "selection".into(),
             Read::FieldSelection(k, _) => format!("field_selection {k}"),
             Read::WindowSize(_) => "window_size".into(),
+            Read::VisibleViewport(_) => "visible_viewport".into(),
+            Read::UnoccludedViewportSize(_) => "unoccluded_viewport_size".into(),
+            Read::KeyboardResizesViewport(_) => "keyboard_resizes_viewport".into(),
+            Read::PopupOpen(..) => "popup_menu_fallback_open".into(),
+            Read::EdrHeadroom(..) => "edr_headroom".into(),
         };
         return eprintln!("rune-miss {key} {why}");
     }
-    if let Some(&(id, v)) = reads.states.iter().find(|&&(id, v)| crate::tracked::version(id) != v) {
-        eprintln!("rune-miss {key} state {id} v{v}");
+    if let Some(&(state_key, v)) = reads.states.iter().find(|&&(k, v)| !crate::tracked::key_holds(k, v)) {
+        eprintln!("rune-miss {key} state {} v{}", crate::tracked::key_slot(state_key), crate::tracked::key_version(v));
     }
 }
 
@@ -724,7 +750,7 @@ fn cached_inner((h1, h2): (u64, u64), build: &mut dyn FnMut() -> El) -> El {
         {
             s.cache.builds += 1;
         }
-        let (built, key) = Built::new(el, s.scale, false);
+        let (built, key) = Built::new(el, s.scale, false, None);
         let el = built.placeholder(key.clone());
         let pass = s.cache.pass;
         let virtual_row = s.virtual_row;

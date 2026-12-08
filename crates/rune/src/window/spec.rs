@@ -254,6 +254,8 @@ impl<S: 'static> WindowSpec<S> {
         /// let _ = spec;
         /// ```
         media_keys();
+        /// Installs an opt-in declarative [`Keymap`](crate::Keymap) for this window, like [`App::keymap`](crate::App::keymap).
+        keymap(keymap: crate::Keymap);
         /// Tab visits every focusable control in this window, like `App::tab_visits_controls`.
         tab_visits_controls(on: bool);
         /// Release this window's GPU device and renderer when it closes, like `App::release_gpu_when_closed`.
@@ -431,6 +433,8 @@ impl<S: 'static> WindowSpec<S> {
         on_reopen(f: fn(&mut S, bool, &mut crate::Tx) -> bool);
         /// Runs when the system sleeps, wakes, locks/unlocks the screen, or changes the active user session, like [`App::on_power`].
         on_power(f: fn(&mut S, crate::PowerEvent, &mut crate::Tx));
+        /// Runs when the OS clipboard changes, like [`App::on_clipboard_change`].
+        on_clipboard_change(f: fn(&mut S, &mut crate::Tx));
         /// Receives links opened with the app, like `App::on_open_url`.
         on_open_url(f: fn(&mut S, &str, &mut crate::Tx));
         /// Receives files opened with the app, like [`App::on_open_files`].
@@ -467,10 +471,18 @@ impl<S: 'static> WindowSpec<S> {
         on_window_released(f: impl FnMut(&crate::WindowHandle) + 'static);
         /// Called on the event thread after the first frame is ready, once per native creation.
         on_ready(f: impl FnMut(&crate::WindowHandle) + 'static);
+        /// Intercepts native window events before Rune's widget input pipeline using host-neutral
+        /// [`WindowEvent`](crate::WindowEvent) values, like
+        /// [`App::on_window_event`](crate::App::on_window_event).
+        on_window_event(f: fn(&mut S, &crate::WindowEvent, &mut crate::Tx) -> bool);
         /// Hears this window's applied content size, scale, output presence, and
         /// maximized/full-screen state, like
         /// [`App::on_window_geometry`](crate::App::on_window_geometry).
         on_window_geometry(f: fn(&mut S, crate::WindowGeometry, &mut crate::Tx) -> bool);
+        /// Hears when this window's display Extended Dynamic Range (EDR) headroom changes,
+        /// at most once per frame while ramping, like
+        /// [`App::on_edr_headroom`](crate::App::on_edr_headroom).
+        on_edr_headroom(f: fn(&mut S, crate::EdrHeadroom, &mut crate::Tx) -> bool);
         /// Runs once on the UI thread immediately before the event loop drops windows and closes
         /// the native display connection, like [`App::on_display_close`].
         ///

@@ -5,6 +5,16 @@ use std::rc::Rc;
 
 use crate::{El, KeyEvent, Mods, Tx};
 
+/// Per-call wheel routing override requested inside an [`El::on_wheel`] handler via
+/// [`Tx::forward_wheel_to`] or [`Tx::release_wheel_owner`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum WheelRoute {
+    /// Hand the current wheel event and gesture ownership to the nearest-scope viewport named here.
+    ForwardTo(String),
+    /// Drop `WheelOwner::Handler` and re-dispatch against the live hit chain under the pointer.
+    Release,
+}
+
 /// Where a wheel or trackpad gesture is. A mouse wheel, which reports no phases, is always
 /// `Moved`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -14,6 +24,10 @@ pub enum GesturePhase {
     #[default]
     Moved,
     /// The fingers lifted or the system cancelled the gesture. Its delta is often zero.
+    ///
+    /// When the system cancelled the gesture rather than the fingers lifting, `cancelled` is
+    /// `true` on [`WheelEvent::cancelled`], [`MagnifyEvent::cancelled`], or
+    /// [`RotateEvent::cancelled`].
     Ended,
 }
 
@@ -31,6 +45,9 @@ pub struct WheelEvent {
     pub y: f32,
     pub mods: Mods,
     pub phase: GesturePhase,
+    /// The system cancelled the gesture rather than the user lifting their fingers (paired with
+    /// [`GesturePhase::Ended`]). Defaults to `false`.
+    pub cancelled: bool,
     /// The content is coasting after the fingers lifted (macOS momentum).
     pub momentum: bool,
     /// Point-precise deltas (a trackpad or a free-spinning wheel), rather than the line steps of
@@ -76,6 +93,17 @@ impl WheelEvent {
     pub fn at(mut self, x: f32, y: f32) -> Self { self.x = x; self.y = y; self }
     pub fn mods(mut self, mods: Mods) -> Self { self.mods = mods; self }
     pub fn phase(mut self, phase: GesturePhase) -> Self { self.phase = phase; self }
+    /// Marks this gesture's terminal event as system-cancelled (`WheelEvent::cancelled`) rather
+    /// than a normal user lift.
+    ///
+    /// ```
+    /// use rune::{GesturePhase, WheelEvent};
+    ///
+    /// let ev = WheelEvent::new(0.0, 0.0).phase(GesturePhase::Ended).cancelled(true);
+    /// assert!(ev.cancelled);
+    /// assert!(!WheelEvent::new(0.0, 0.0).phase(GesturePhase::Ended).cancelled);
+    /// ```
+    pub fn cancelled(mut self, cancelled: bool) -> Self { self.cancelled = cancelled; self }
     /// Marks this event as post-lift coasting momentum (`WheelEvent::momentum`), such as macOS
     /// trackpad inertia.
     ///
@@ -158,6 +186,9 @@ pub struct MagnifyEvent {
     pub x: f32,
     pub y: f32,
     pub phase: GesturePhase,
+    /// The system cancelled the pinch rather than the user lifting their fingers (paired with
+    /// [`GesturePhase::Ended`]). Defaults to `false`.
+    pub cancelled: bool,
     /// It came from Ctrl + wheel (a mouse wheel, or a two-finger scroll with Ctrl held), not a
     /// pinch gesture. For line-delta wheel notches, `delta` is `1.2^ticks - 1` (+0.2 per forward
     /// notch, independent of OS scroll-lines settings, matching Chromium); for pixel-precise
@@ -171,6 +202,17 @@ impl MagnifyEvent {
     pub fn new(delta: f32) -> Self { Self { delta, ..Self::default() } }
     pub fn at(mut self, x: f32, y: f32) -> Self { self.x = x; self.y = y; self }
     pub fn phase(mut self, phase: GesturePhase) -> Self { self.phase = phase; self }
+    /// Marks this pinch's terminal event as system-cancelled (`MagnifyEvent::cancelled`) rather
+    /// than a normal user lift.
+    ///
+    /// ```
+    /// use rune::{GesturePhase, MagnifyEvent};
+    ///
+    /// let ev = MagnifyEvent::new(0.0).phase(GesturePhase::Ended).cancelled(true);
+    /// assert!(ev.cancelled);
+    /// assert!(!MagnifyEvent::new(0.0).phase(GesturePhase::Ended).cancelled);
+    /// ```
+    pub fn cancelled(mut self, cancelled: bool) -> Self { self.cancelled = cancelled; self }
     /// Marks this event as coming from Ctrl + wheel (`MagnifyEvent::wheel`) rather than a
     /// trackpad or touchscreen pinch gesture.
     ///
@@ -193,12 +235,92 @@ pub struct RotateEvent {
     pub x: f32,
     pub y: f32,
     pub phase: GesturePhase,
+    /// The system cancelled the rotation rather than the user lifting their fingers (paired with
+    /// [`GesturePhase::Ended`]). Defaults to `false`.
+    pub cancelled: bool,
 }
 
 impl RotateEvent {
     pub fn new(degrees: f32) -> Self { Self { degrees, ..Self::default() } }
     pub fn at(mut self, x: f32, y: f32) -> Self { self.x = x; self.y = y; self }
     pub fn phase(mut self, phase: GesturePhase) -> Self { self.phase = phase; self }
+    /// Marks this rotation's terminal event as system-cancelled (`RotateEvent::cancelled`) rather
+    /// than a normal user lift.
+    ///
+    /// ```
+    /// use rune::{GesturePhase, RotateEvent};
+    ///
+    /// let ev = RotateEvent::new(0.0).phase(GesturePhase::Ended).cancelled(true);
+    /// assert!(ev.cancelled);
+    /// assert!(!RotateEvent::new(0.0).phase(GesturePhase::Ended).cancelled);
+    /// ```
+    pub fn cancelled(mut self, cancelled: bool) -> Self { self.cancelled = cancelled; self }
+}
+
+/// A raw per-finger touch contact delivered to [`El::on_touch`], [`El::on_touch_any`], and
+/// [`El::on_touch_handler`].
+///
+/// Coordinates (`x`, `y`, `start_x`, `start_y`) and layout size (`w`, `h`) are in the handling
+/// element's own layout points—from its top-left as drawn, mapped through ancestor scale,
+/// scroll, `live_offset`, `live_scale`, and rotation transforms (`to_local` /
+/// `unturned_box_and_point`). `window_x` and `window_y` give the same contact in window points.
+#[non_exhaustive]
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct TouchEvent {
+    /// Platform finger identifier, stable from [`TouchPhase::Started`](crate::TouchPhase::Started)
+    /// through [`TouchPhase::Ended`](crate::TouchPhase::Ended) or
+    /// [`TouchPhase::Cancelled`](crate::TouchPhase::Cancelled).
+    pub id: u64,
+    /// Lifecycle phase of this contact.
+    pub phase: crate::TouchPhase,
+    /// Current contact X in the handling element's own layout points (may be outside `0..=w`
+    /// while implicitly captured after `Started`).
+    pub x: f32,
+    /// Current contact Y in the handling element's own layout points (may be outside `0..=h`
+    /// while implicitly captured after `Started`).
+    pub y: f32,
+    /// The element's laid-out width in its own layout points (matching [`Drag::w`](crate::Drag::w)).
+    pub w: f32,
+    /// The element's laid-out height in its own layout points (matching [`Drag::h`](crate::Drag::h)).
+    pub h: f32,
+    /// Contact X when this finger started, in the handling element's own layout points.
+    pub start_x: f32,
+    /// Contact Y when this finger started, in the handling element's own layout points.
+    pub start_y: f32,
+    /// Current contact X in window points.
+    pub window_x: f32,
+    /// Current contact Y in window points.
+    pub window_y: f32,
+    /// Event timestamp in seconds on the host or runtime steady clock.
+    pub time: f64,
+}
+
+impl TouchEvent {
+    /// Creates a zeroed `TouchEvent` for `id` and `phase` (useful for synthesizing events when
+    /// calling [`TouchHandler::call`](crate::TouchHandler::call) in tests).
+    #[inline]
+    pub fn new(id: u64, phase: crate::TouchPhase) -> Self {
+        Self {
+            id,
+            phase,
+            x: 0.0,
+            y: 0.0,
+            w: 0.0,
+            h: 0.0,
+            start_x: 0.0,
+            start_y: 0.0,
+            window_x: 0.0,
+            window_y: 0.0,
+            time: 0.0,
+        }
+    }
+
+    /// The contact position in window points (matching
+    /// [`PointerEvent::window`](crate::PointerEvent::window)).
+    #[inline]
+    pub fn window(&self) -> crate::PointerPress {
+        crate::PointerPress { x: self.window_x, y: self.window_y }
+    }
 }
 
 /// A mouse button. Only `Primary` reaches `on_press` and `on_drag` unless an element opts in to
@@ -237,6 +359,7 @@ pub(crate) type MagnifyFn = Rc<dyn Fn(crate::states::States<'_>, MagnifyEvent, &
 pub(crate) type RotateFn = Rc<dyn Fn(crate::states::States<'_>, RotateEvent, &mut Tx) -> bool>;
 pub(crate) type SmartMagnifyFn = Rc<dyn Fn(crate::states::States<'_>, f32, f32, &mut Tx) -> bool>;
 pub(crate) type ButtonFn = Rc<dyn Fn(crate::states::States<'_>, PointerButton, &mut Tx) -> bool>;
+pub(crate) type TouchFn = Rc<dyn Fn(crate::states::States<'_>, TouchEvent, &mut Tx) -> bool>;
 
 /// An element's canvas handlers, boxed: few elements have any.
 #[derive(Clone, Default)]
@@ -246,6 +369,7 @@ pub(crate) struct CanvasInput {
     pub rotate: Option<RotateFn>,
     pub smart_magnify: Option<SmartMagnifyFn>,
     pub button: Option<ButtonFn>,
+    pub touch: Option<TouchFn>,
     /// [`PointerButton::bit`]s of the buttons besides the primary that press and drag it.
     pub buttons: u8,
 }
@@ -256,10 +380,10 @@ impl CanvasInput {
         self.takes_pointer_gestures() || self.button.is_some()
     }
 
-    /// Wheel or trackpad gestures that need pointer events on the canvas (excluding `on_button`,
-    /// which does not interfere with primary presses or web page text selection).
+    /// Wheel, touch, or trackpad gestures that need pointer events on the canvas (excluding
+    /// `on_button`, which does not interfere with primary presses or web page text selection).
     pub(crate) fn takes_pointer_gestures(&self) -> bool {
-        self.wheel.is_some() || self.magnify.is_some() || self.rotate.is_some() || self.smart_magnify.is_some()
+        self.wheel.is_some() || self.magnify.is_some() || self.rotate.is_some() || self.smart_magnify.is_some() || self.touch.is_some()
     }
 }
 
@@ -278,7 +402,9 @@ impl El {
     /// first, bubbling through every ancestor past scroll views as a DOM `wheel` event does.
     /// Once a handler takes a gesture's delta it gets the rest of that gesture, its momentum
     /// included, wherever the pointer goes, until it declines or the gesture ends (or modifiers
-    /// change on an unphased wheel).
+    /// change on an unphased wheel). Call [`Tx::forward_wheel_to`] to hand the event and gesture
+    /// ownership to a named scroll viewport, or [`Tx::release_wheel_owner`] to drop ownership and
+    /// re-dispatch against the live hit chain under the pointer (including siblings and overlays).
     ///
     /// A canvas pans with plain deltas and zooms with ⌘ (`mods.cmd`) or pinch
     /// ([`El::on_magnify`]). Touchpad pinches arrive as phased magnify events on macOS and
@@ -479,6 +605,72 @@ impl El {
     /// ```
     pub fn on_button<S: 'static>(mut self, f: impl Fn(&mut S, PointerButton, &mut Tx) -> bool + 'static) -> Self {
         self.canvas_input().button = Some(Rc::new(move |s, b, tx| f(state::<S>(s), b, tx)));
+        self
+    }
+
+    /// Raw per-finger multi-touch contact stream without a two-finger ceiling: supports arbitrary
+    /// simultaneous contacts (3, 5, 10+ fingers) across one element or across sibling elements.
+    ///
+    /// On [`TouchPhase::Started`](crate::TouchPhase::Started), this handler bubbles innermost-first
+    /// under the contact (respecting open modals, [`El::inert`], and exiting subtrees). Return
+    /// `true` to claim that finger `id` until [`TouchPhase::Ended`](crate::TouchPhase::Ended) or
+    /// [`TouchPhase::Cancelled`](crate::TouchPhase::Cancelled): the claiming element keeps
+    /// implicit capture even if the finger moves outside its bounds, receives coordinates mapped
+    /// through ancestor scale/rotation/scroll transforms, and suppresses built-in tap, drag,
+    /// scroll, long-press, edge-drag, and two-finger gesture recognition for that finger alone.
+    /// Return `false` on `Started` to bubble to outer `on_touch` handlers and fall through to
+    /// built-in touch handling. Other unclaimed fingers continue driving normal gestures
+    /// independently.
+    ///
+    /// Window blur, [`Runtime::cancel_pointer`](crate::Runtime::cancel_pointer),
+    /// [`Tx::cancel_pointer`], unmount, exiting transitions, turning inert, modal occlusion, or
+    /// removing this handler during a commit deliver `TouchPhase::Cancelled` once and release the
+    /// contact. Call [`Tx::live_only`] when updating only [`Live`](crate::Live) values so the view
+    /// skips rebuilding. When composing handlers with [`El::chain_on_touch_handler`], return
+    /// `true` on subsequent phases as well to short-circuit chained handlers.
+    ///
+    /// ```
+    /// # use rune::{Cx, El, Env, Runtime, TouchEvent, TouchPhase, el};
+    /// # fn view(_: &Vec<(u64, TouchPhase)>, _: &mut Cx<Vec<(u64, TouchPhase)>>) -> El {
+    /// #     el().size(200.0, 200.0).on_touch(|log: &mut Vec<(u64, TouchPhase)>, e: TouchEvent, _| {
+    /// #         log.push((e.id, e.phase));
+    /// #         true
+    /// #     })
+    /// # }
+    /// let mut rt = Runtime::new(Vec::new(), view, (200.0, 200.0), Env::new(true, 1.0));
+    /// rt.frame(0.0);
+    /// for id in 1..=3 {
+    ///     rt.touch(id, TouchPhase::Started, id as f32 * 40.0, 50.0, 0.0);
+    /// }
+    /// rt.frame(1.0 / 60.0);
+    /// assert_eq!(rt.state.len(), 3);
+    /// ```
+    pub fn on_touch<S: 'static>(mut self, f: impl Fn(&mut S, TouchEvent, &mut Tx) -> bool + 'static) -> Self {
+        self.canvas_input().touch = Some(Rc::new(move |s, e, tx| f(state::<S>(s), e, tx)));
+        self
+    }
+
+    /// [`El::on_touch`] for a component that doesn't read the app's state, so it works in any app.
+    ///
+    /// Return `true` on [`TouchPhase::Started`](crate::TouchPhase::Started) to claim that finger
+    /// until `Ended` or `Cancelled`, or `false` to bubble and fall through to built-in touch
+    /// gestures.
+    ///
+    /// ```
+    /// use rune::{El, Live, TouchEvent, Tx, el};
+    ///
+    /// let last_x = Live::new(0.0_f32);
+    /// let lx = last_x.clone();
+    /// let _pad: El = el()
+    ///     .size(200.0, 200.0)
+    ///     .on_touch_any(move |ev: TouchEvent, tx: &mut Tx| {
+    ///         lx.set(ev.x);
+    ///         tx.live_only();
+    ///         true
+    ///     });
+    /// ```
+    pub fn on_touch_any(mut self, f: impl Fn(TouchEvent, &mut Tx) -> bool + 'static) -> Self {
+        self.canvas_input().touch = Some(Rc::new(move |_, e, tx| f(e, tx)));
         self
     }
 

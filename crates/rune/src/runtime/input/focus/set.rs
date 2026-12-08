@@ -189,7 +189,7 @@ impl RuntimeCore {
             if !do_sync {
                 return false;
             }
-            let did = sync_input_focus(input, app.states(), focused, select_now);
+            let Some(did) = sync_input_focus(input, app.states(), focused, select_now) else { return false; };
             if input.access.is_some() {
                 if let Some((last, seen_gen)) = synced_inputs.get_mut(p) {
                     *last = desired;
@@ -238,6 +238,7 @@ impl RuntimeCore {
             match effect {
                 focus_machine::FocusEffect::Moved => {
                     self.kbd.focus_gen = self.kbd.focus_gen.wrapping_add(1);
+                    self.on_focus_moved_keymap();
                     self.ime_area = None;
                     // Only ask the host to cancel/restart IME when leaving an active composition,
                     // on Android (InputMethodManager caches the prior field's buffer), or on
@@ -271,7 +272,7 @@ impl RuntimeCore {
         // Focus that stayed where it was, shown as it was (every commit's focus pass, most of
         // the time), moves no group: the frame's own interaction pass sees the rest.
         let regrouped = moved || shown != (self.kbd.focus.keyboard(), self.kbd.focus.shown());
-        if regrouped && (self.tree.has_group_motion || self.tree.nodes.iter().any(|n| n.vis_flags.hover_group())) {
+        if regrouped && (self.tree.has_group_motion || self.tree.has_hover_scale || self.tree.has_group_scale || self.tree.nodes.iter().any(|n| n.vis_flags.hover_group())) {
             changed |= self.update_interaction(None);
         }
         changed

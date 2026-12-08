@@ -143,9 +143,10 @@ pub enum ScriptEvent {
     /// `{"reopen": true}`: the app reopened, as a click on its macOS Dock icon does.
     Reopen,
     /// `{"power": "sleep" | "wake" | "dark-wake" | "lock" | "unlock" | "session-active" | "session-inactive"}`:
-    /// a system power, screen-lock, or user-session event (`App::on_power`). `"wake"` accepts an
-    /// optional `"user": false` for an automatic dark wake.
+    /// a system power/lock event (`App::on_power`); `"wake"` takes optional `"user": false`.
     Power(crate::PowerEvent),
+    /// `{"clipboard_change": true}`: OS clipboard changed (`App::on_clipboard_change`).
+    ClipboardChange,
     /// `{"close_request": true}`: a user-initiated close request (`App::on_close_request`).
     ///
     /// ```

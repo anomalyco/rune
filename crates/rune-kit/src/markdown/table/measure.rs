@@ -96,24 +96,27 @@ pub(in crate::markdown) fn auto_layout(natural: &[f32], fit: &[f32], avail: f32,
     }
 }
 
-fn rest_table_caches() {
-    WIDTHS.try_with(|c| {
-        if let Ok(mut c) = c.try_borrow_mut() { c.rest(); }
-    }).ok();
-    ROW_WIDTHS.try_with(|c| {
-        if let Ok(mut c) = c.try_borrow_mut() { c.rest(); }
-    }).ok();
+struct TableMetricCaches {
+    widths: Budget<(u64, u64), Rc<Columns>>,
+    row_widths: Budget<(u64, u64), Rc<RowWidths>>,
 }
 
-thread_local! {
-    static WIDTHS: RefCell<Budget<(u64, u64), Rc<Columns>>> = {
-        rune::register_thread_rest_hook(rest_table_caches);
-        RefCell::new(Budget::with_gauge(WIDTHS_BYTES, &super::super::cache::MARKDOWN_GAUGE))
-    };
-    static ROW_WIDTHS: RefCell<Budget<(u64, u64), Rc<RowWidths>>> = {
-        rune::register_thread_rest_hook(rest_table_caches);
-        RefCell::new(Budget::with_gauge(ROW_WIDTHS_BYTES, &super::super::cache::MARKDOWN_GAUGE))
-    };
+impl TableMetricCaches {
+    fn new() -> Self {
+        Self {
+            widths: Budget::per_runtime_with_gauge(WIDTHS_BYTES, &super::super::cache::MARKDOWN_GAUGE),
+            row_widths: Budget::per_runtime_with_gauge(ROW_WIDTHS_BYTES, &super::super::cache::MARKDOWN_GAUGE),
+        }
+    }
+
+    fn rest(&mut self, commit_gen: u64) {
+        self.widths.rest_at(commit_gen);
+        self.row_widths.rest_at(commit_gen);
+    }
+}
+
+fn table_caches_slot() -> Rc<RefCell<TableMetricCaches>> {
+    rune::runtime_slot(TableMetricCaches::new, Some(TableMetricCaches::rest))
 }
 
 fn font_key(f: TextStyle) -> (u32, u32, u32, u32, String) {
@@ -156,13 +159,14 @@ impl Renderer<'_> {
         )
             .hash(&mut kh);
         let key = kh.finish128();
-        if let Some(hit) = WIDTHS.with_borrow_mut(|c| c.get(&key).cloned()).filter(|h| h.natural.len() == n && h.min.len() == n && h.fit.len() == n) {
+        let caches = table_caches_slot();
+        if let Some(hit) = caches.borrow_mut().widths.get(&key).cloned().filter(|h| h.natural.len() == n && h.min.len() == n && h.fit.len() == n) {
             return hit;
         }
         // Measure each row once per 128-bit `(cells, font)` key; adding or editing a row reuses
         // the cached widths of every unchanged row.
         let measure_row = |cells: &[Inline], rkey: (u64, u64), font: TextStyle| -> Rc<RowWidths> {
-            if let Some(hit) = ROW_WIDTHS.with_borrow_mut(|c| c.get(&rkey).cloned()).filter(|h| h.natural.len() == n && h.fit.len() == n) {
+            if let Some(hit) = caches.borrow_mut().row_widths.get(&rkey).cloned().filter(|h| h.natural.len() == n && h.fit.len() == n) {
                 return hit;
             }
             let (mut natural, mut fit) = (vec![0.0f32; n], vec![0.0f32; n]);
@@ -190,7 +194,7 @@ impl Renderer<'_> {
                 fit[j] = min + pad + 0.01;
             }
             let rw = Rc::new(RowWidths { natural: natural.into_boxed_slice(), fit: fit.into_boxed_slice() });
-            ROW_WIDTHS.with_borrow_mut(|c| c.insert(rkey, rw.clone(), 8 * n + 48));
+            caches.borrow_mut().row_widths.insert(rkey, rw.clone(), 8 * n + 48);
             rw
         };
         let fold_rows = |lines: &[((u64, u64), &[Inline])], font: TextStyle| {
@@ -221,7 +225,7 @@ impl Renderer<'_> {
                 .collect()
         };
         let cols = Rc::new(Columns { natural: padded(&head_natural, &body_natural), min: padded(&head_min, &body_min), fit: padded(&head_fit, &body_fit) });
-        WIDTHS.with_borrow_mut(|c| c.insert(key, cols.clone(), 12 * n + 64));
+        caches.borrow_mut().widths.insert(key, cols.clone(), 12 * n + 64);
         cols
     }
 }

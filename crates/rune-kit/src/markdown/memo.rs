@@ -321,7 +321,12 @@ pub(super) fn precompute_block(root_b: &Block, root_map: Option<&BlockMap>) -> R
 }
 
 thread_local! {
+    // Scoped synchronous build cursor restored on `Drop` by `with_renderer`; never persists past a render.
     static BASE: Cell<Option<(usize, (u64, u64))>> = const { Cell::new(None) };
+}
+
+#[cfg(test)]
+thread_local! {
     static BLOCK_BUILDS: Cell<usize> = const { Cell::new(0) };
 }
 
@@ -329,8 +334,17 @@ thread_local! {
 pub(super) fn reset_block_builds() { BLOCK_BUILDS.set(0); }
 #[cfg(test)]
 pub(super) fn block_builds() -> usize { BLOCK_BUILDS.get() }
-pub(super) fn note_block_build() { BLOCK_BUILDS.set(BLOCK_BUILDS.get() + 1); }
-pub(super) fn note_block_builds(n: usize) { BLOCK_BUILDS.set(BLOCK_BUILDS.get() + n); }
+#[inline]
+pub(super) fn note_block_build() {
+    #[cfg(test)]
+    BLOCK_BUILDS.set(BLOCK_BUILDS.get() + 1);
+}
+#[inline]
+#[cfg_attr(not(test), allow(unused_variables))]
+pub(super) fn note_block_builds(n: usize) {
+    #[cfg(test)]
+    BLOCK_BUILDS.set(BLOCK_BUILDS.get() + n);
+}
 
 pub(super) fn with_renderer<R>(r: &Renderer<'_>, f: impl FnOnce() -> R) -> R {
     struct Reset(Option<(usize, (u64, u64))>);
@@ -347,7 +361,7 @@ fn compute_base(r: &Renderer<'_>) -> (u64, u64) {
         current_block_key: _, code_frame: _, trailing_last_line: _, flow: _,
     } = r;
     let Markdown {
-        src: _, style: _, block_keys: _, highlights, dialect, reveal, streaming,
+        src: _, style: _, block_keys: _, highlights, dialect, input_transform: _, reveal, streaming,
         on_link, on_link_secondary, on_link_hover, link_menu, link_look: _, link_help: _,
         on_task: _, tasks_read_only, link_ring: _, link_targets: _, code_link: _, text_links: _, selectable, copy_source: _,
         scroll_wide, wrap_code: _, wrap_anywhere, tentative: _, highlighter: _,

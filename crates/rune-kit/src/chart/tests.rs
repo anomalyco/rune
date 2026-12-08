@@ -328,16 +328,16 @@ fn plan_x_labels_respects_max_x_labels_and_variable_widths() {
 
 #[test]
 fn plot_width_cache_ignores_invalid_values_and_sub_half_point_jitter() {
-    let rid = u64::MAX - 4023;
+    let mut cache = PlotWidths::default();
     let key = "cache-unit-test";
-    assert!(!update_plot_width(rid, key, f32::NAN));
-    assert!(!update_plot_width(rid, key, 0.0));
-    assert!(!update_plot_width(rid, key, -10.0));
-    assert!(update_plot_width(rid, key, 200.0));
-    assert_eq!(cached_plot_width(rid, key), Some(200.0));
-    assert!(!update_plot_width(rid, key, 200.4));
-    assert!(update_plot_width(rid, key, 200.8));
-    assert_eq!(cached_plot_width(rid, key), Some(200.8));
+    assert!(!cache.update(key, f32::NAN));
+    assert!(!cache.update(key, 0.0));
+    assert!(!cache.update(key, -10.0));
+    assert!(cache.update(key, 200.0));
+    assert_eq!(cache.get(key), Some(200.0));
+    assert!(!cache.update(key, 200.4));
+    assert!(cache.update(key, 200.8));
+    assert_eq!(cache.get(key), Some(200.8));
 }
 
 struct LineFitState {

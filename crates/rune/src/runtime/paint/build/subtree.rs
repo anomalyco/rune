@@ -257,7 +257,7 @@ impl RuntimeCore {
                 && let Some(pr) = n.parent
             {
                 let held = if self.tree.has_sticky {
-                    self.scroll.stuck.get(pr).map_or(0.0, |s| s.abs())
+                    self.scroll.stuck.get(pr).map_or(0.0, |&s| sticky::max_stuck(s))
                 } else {
                     0.0
                 };
@@ -376,8 +376,7 @@ impl RuntimeCore {
             let mut fade_origin = pcold.paint_fade_origin;
             let mut rounded = pcold.rounded;
 
-            let has_press_scale = n.handlers.get().is_some_and(|h| h.press_scale.is_some());
-            let press_k = if has_press_scale { self.scene.get(n.id, P_PRESS_SCALE).unwrap_or(1.0) } else { 1.0 };
+            let press_k = pose::interaction_scale(&self.scene, n);
             let has_press_offset = n.handlers.get().is_some_and(|h| h.press_offset.is_some());
             let press_off = if has_press_offset {
                 [self.scene.get(n.id, P_PRESS_OX).unwrap_or(0.0), self.scene.get(n.id, P_PRESS_OY).unwrap_or(0.0)]
@@ -391,9 +390,10 @@ impl RuntimeCore {
             let own_sc_rest = p.transform.scale.x
                 * press_k
                 * sequence.and_then(|l| l.pose(lnow, self.reduced_motion)).map_or(1.0, |p| p.scale);
-            let own_sc = own_sc_rest * static_k;
-            let sc = pinh.scale * own_sc;
-            let scale_motion = pinh.scale_motion;
+            let screen_units = n.vis.resolve_screen_units(pcold.screen_units);
+            let (_, own_sc, sc, scale_motion) = pose::resolve_screen_text_scale(
+                n, screen_units, is_flight, pinh.scale, own_sc_rest * static_k, pinh.scale_motion,
+            );
             if press_off != [0.0; 2] {
                 pinh.dx += press_off[0];
                 pinh.dy += press_off[1];
@@ -727,7 +727,7 @@ impl RuntimeCore {
             }
             (next_cold.first_fade, next_cold.fade, next_cold.fade_origin, next_cold.paint_fade, next_cold.paint_fade_origin) = (kids_fade, hit_fade, hit_origin, fade, fade_origin);
             (next_cold.rounded, next_cold.outer, next_cold.anchor, next_cold.anchor_to, next_cold.blur) = (rounded, outer, anchor, anchor_to, blur);
-            (next_cold.cover, next_cold.pressed, next_cold.press_to, next_cold.snap_parent) = (cover_offset, pressed, press_to, None);
+            (next_cold.cover, next_cold.pressed, next_cold.press_to, next_cold.snap_parent, next_cold.screen_units) = (cover_offset, pressed, press_to, None, screen_units);
             let cold_idx = self.paint.store_inh_cold(if is_root { 0 } else { parent_cold }, next_cold);
             self.paint.inh_scratch[i] = Inh {
                 opacity: effective_opacity,

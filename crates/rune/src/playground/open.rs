@@ -47,6 +47,19 @@ impl LiveCore {
         ids.iter().find(exact).or_else(|| ids.iter().find(loose)).or_else(|| ids.iter().find(slugged)).copied()
     }
 
+    /// Resolves `story` and optional `variant` (defaulting to variant `0`) without mutating state.
+    pub(super) fn check_story(&self, story: &str, variant: Option<&str>) -> Result<(usize, usize), String> {
+        let Some(idx) = self.find(story) else {
+            let names: Vec<_> = self.order.iter().map(|&i| self.path(i)).collect();
+            return Err(format!("no story {story:?} in the playground; it has: {}", names.join(", ")));
+        };
+        let variant_idx = match variant {
+            Some(v) => self.resolve_variant(idx, v)?,
+            None => 0,
+        };
+        Ok((idx, variant_idx))
+    }
+
     /// Checks that story `name` (else the one selected) is there, and picks `variant` of it.
     pub(super) fn open_at(&mut self, name: Option<&str>, variant: Option<&str>) -> Result<(), String> {
         if let Some(name) = name && self.find(name).is_none() {

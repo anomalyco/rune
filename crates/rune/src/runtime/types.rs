@@ -31,6 +31,9 @@ pub(in crate::runtime) struct LivePlaceholder {
     pub(in crate::runtime) inline_boxes: Vec<crate::text::InlineBoxRun>,
     /// Cached unwrapped `(scale_bits, text_epoch, width, height)` in logical points for `!spec.wrap`.
     pub(in crate::runtime) single_line_size: Option<(u32, u64, f32, f32)>,
+    /// Cached first-line baseline offset from the layout top edge in logical points matching
+    /// `single_line_size`.
+    pub(in crate::runtime) single_line_baseline: Option<f32>,
 }
 
 /// Rarely set per-node metadata, motion overrides, accessibility, live bindings and container
@@ -65,6 +68,7 @@ pub(crate) struct NodeCold {
     pub(super) lead: Option<(Spring, Spring)>,
     pub(super) transition: Option<Box<Transition>>,
     pub(super) transition_motion: Option<Box<(rune_motion::Anim, rune_motion::Anim)>>,
+    pub(super) transition_opacity_motion: Option<Box<(rune_motion::Anim, rune_motion::Anim)>>,
     pub(super) enter_in_instant: bool,
     /// `El::matched` id, with the element's own (not inherited) layout spring.
     pub(super) matched: Option<(Rc<str>, Option<Spring>)>,
@@ -79,6 +83,11 @@ pub(crate) struct NodeCold {
     /// `El::wheel_scrolls`: the viewport a wheel over this node scrolls, in place of what it
     /// starts on.
     pub(super) wheel_scrolls: Option<Box<str>>,
+    /// `El::stick_bottom_stop_at`: `(target_key, top_offset)` guard that detaches `stick_bottom`
+    /// before clamping to the bottom pushes `target_key` above `viewport.top + top_offset`.
+    pub(super) stick_bottom_stop: Option<(Rc<str>, f32)>,
+    /// Cold CSS Scroll Snap viewport and/or item spec (`El::scroll_snap_*`, `scroll_padding*`).
+    pub(super) scroll_snap: Option<Box<crate::el::ScrollSnapSpec>>,
     /// `El::sticky_top`, `El::sticky_bottom` and `El::stuck_shadow`.
     pub(super) sticky: Option<Box<crate::el::Sticky>>,
     pub(super) growth: Option<Box<GrowthSpec>>,
@@ -111,6 +120,8 @@ pub(crate) struct NodeCold {
     pub(super) data: Vec<crate::el::data::ElData>,
     /// `El::trailing_space_on_double_click`.
     pub(in crate::runtime) trailing_space_on_double_click: Option<bool>,
+    /// Public `memo` / `region` `(path, version)` identity stamped on a memo root node.
+    pub(super) memo: Option<(Rc<str>, u64)>,
     #[cfg(debug_assertions)]
     pub(super) scroll_source: Option<&'static std::panic::Location<'static>>,
 }
@@ -138,6 +149,7 @@ impl crate::cold::Empty for NodeCold {
         lead: None,
         transition: None,
         transition_motion: None,
+        transition_opacity_motion: None,
         enter_in_instant: false,
         matched: None,
         matched_motion: None,
@@ -146,6 +158,8 @@ impl crate::cold::Empty for NodeCold {
         scroll_axes: crate::el::ScrollAxes::Y,
         scroll_edges: crate::el::ScrollEdges { fade: 0.0, fade_style: crate::el::FadeStyle::SMOOTH, margin: 0.0, anchor: false, no_anchor: false, resize_proportion: false, x_wheel: false, drag_auto_scroll: None },
         wheel_scrolls: None,
+        stick_bottom_stop: None,
+        scroll_snap: None,
         sticky: None,
         growth: None,
         glide: None,
@@ -164,6 +178,7 @@ impl crate::cold::Empty for NodeCold {
         help_open: false,
         data: Vec::new(),
         trailing_space_on_double_click: None,
+        memo: None,
         #[cfg(debug_assertions)]
         scroll_source: None,
     };
@@ -294,6 +309,10 @@ impl Node {
     #[inline(always)] pub(super) const fn in_flow(&self) -> bool { self.flags.has(NodeFlags::IN_FLOW) }
     #[inline(always)] pub(super) const fn collapsing(&self) -> bool { self.flags.has(NodeFlags::COLLAPSING) }
     #[inline(always)] pub(super) fn set_collapsing(&mut self, on: bool) { self.flags.set(NodeFlags::COLLAPSING, on); }
+    #[inline(always)] pub(super) const fn rebuilt(&self) -> bool { self.flags.has(NodeFlags::REBUILT) }
+    #[inline(always)] pub(super) const fn repainted(&self) -> bool { self.flags.has(NodeFlags::REPAINTED) }
+    #[inline(always)] pub(super) fn clear_repainted(&mut self) { self.flags.set(NodeFlags::REPAINTED, false); }
+    #[inline(always)] pub(super) fn clear_commit_marks(&mut self) { self.flags.clear_commit_marks(); }
 
     /// Zero-allocation placeholder left in `self.nodes` when a committing pass moves a
     /// `same_path` memo-reused node into the new `nodes` slice. Retains the last commit's
@@ -437,6 +456,8 @@ pub(super) enum GlideTo {
     /// The end a growth stack shrinks to under a reader who scrolled up (`ease_to_shrunk_end`),
     /// retargeted as its rows move.
     ShrunkEnd(f64),
+    /// Analytic fling/release settle glide onto a CSS Scroll Snap target (`runtime/scroll/snap.rs`).
+    Snap(f64),
 }
 
 impl GlideTo {
@@ -444,7 +465,7 @@ impl GlideTo {
     pub(super) fn offset(self) -> Option<f64> {
         match self {
             GlideTo::Bottom => None,
-            GlideTo::Offset(to) | GlideTo::OffsetDetached(to) | GlideTo::ShrunkEnd(to) => Some(to),
+            GlideTo::Offset(to) | GlideTo::OffsetDetached(to) | GlideTo::ShrunkEnd(to) | GlideTo::Snap(to) => Some(to),
         }
     }
 }
@@ -485,6 +506,10 @@ pub(crate) struct ScrollState {
     /// for it to pass while the app steps its own glide frame by frame
     /// (`runtime/input/hover.rs`).
     pub(super) nudge: scroll_nudge::Nudge,
+    /// One-shot per-key disarm state for `El::stick_bottom_stop_at` (`runtime/scroll/stop.rs`).
+    pub(super) stop: super::scroll::stop::StopState,
+    /// Retained CSS Scroll Snap target and settle-report state (`runtime/scroll/snap.rs`).
+    pub(super) snap: super::scroll::snap::SnapState,
 }
 
 /// What moves a viewport's horizontal offset, one motion at a time.
@@ -497,7 +522,7 @@ pub(super) enum XMotion {
     Momentum(f32),
     /// Gliding on a spring (`ScrollState::glide_spring`) at `v` points a second to `aim`
     /// (`Tx::scroll_to` / `Tx::scroll_to_with_hand`).
-    Glide { v: f32, aim: f64, direct: bool },
+    Glide { v: f32, aim: f64, direct: bool, snap: bool },
     /// Easing to where a notched mouse wheel sent it (`runtime/scroll/wheel.rs`).
     Wheel(scroll_wheel::WheelEase),
 }

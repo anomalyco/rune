@@ -111,6 +111,8 @@ impl RuntimeCore {
         // Subtree blur runs once after rasterization, never on each primitive as well.
         let blur = 0.0;
         let k_px = sc * s;
+        let non_scaling_strokes = n.vis.resolve_screen_units(pcold.screen_units).non_scaling_strokes;
+        let stroke_sc = if non_scaling_strokes && sc > 1e-6 { 1.0 } else { sc };
         let (native_material, wayland_candidate, material_draw) = match n.material {
             // A dimmed-out element, or one whose own box lies wholly outside its clip/viewport
             // (painted only because its box-shadow reaches into view), takes no native view and
@@ -269,7 +271,7 @@ impl RuntimeCore {
         let base_color = |c: Color| blend::flat_base(c, srgb, !layered && n.vis.border_width() == 0.0 && c.a * o < 1.0);
         let base = if native_material.is_some() { [0.0; 4] } else { base_color(resolved_fill) };
         let fill = if layered { base } else { over(overlay, base) }.map(|c| c * o);
-        let bw = pixel_snap::line_width(n.vis.border_width() * s) * sc;
+        let bw = pixel_snap::line_width(n.vis.border_width() * s) * stroke_sc;
         let focus_border = n.focus.border.filter(|_| self.focus_ring_visible(i));
         let resolve_border = |rest| paint_tracks::replace_color(rest, (group_border, grp_v), (if focus_flat { None } else { n.vis.hover_border }, hov_v), (n.vis.press_border, prs_v));
         let (resolved_border, border_replace_w) = if let Some(fb) = focus_border {
@@ -305,12 +307,12 @@ impl RuntimeCore {
             fill: border,
             border: border_bottom.unwrap_or(border),
             params: [bw, KIND_DASHED, blur * s, 1.0],
-            uv: [dash * k_px, gap * k_px, n.vis.border_dash_phase * k_px, 0.0],
+            uv: [dash * stroke_sc * s, gap * stroke_sc * s, n.vis.border_dash_phase * stroke_sc * s, 0.0],
             clip,
             fade: crate::render::pack_fade(fade, clip, clip),
         });
         // Per-side widths (`El::border_sides`), each snapped as `bw` is; the widest is `bw`.
-        let sides = n.vis.border_sides.filter(|_| bw > 0.0).map(|ws| ws.map(|v| pixel_snap::line_width(v * s) * sc));
+        let sides = n.vis.border_sides.filter(|_| bw > 0.0).map(|ws| ws.map(|v| pixel_snap::line_width(v * s) * stroke_sc));
         let padding = sides.unwrap_or([bw; 4]);
         let (bw, border, border_kind, border_uv, border_a) =
             if n.vis.border_dash.is_some() { (0.0, [0.0; 4], KIND_RECT, [0.0; 4], 0.0) } else { (bw, border, border_kind, border_uv, border_a) };
@@ -546,16 +548,11 @@ impl RuntimeCore {
                 self.paint.has_compositor_markers = true;
             }
         }
-        let focus_ring = if default_ring == Some(i) || self.forced_default_ring(i) { Some(self.default_focus_ring()) }
-            else if let Some(key) = n.focus.ring_for.as_deref() {
-                n.focus.ring.filter(|_| self.kbd.focus.keyboard() && self.kbd.focus.path().is_some_and(|p| p.rsplit('/').next().is_some_and(|seg| element_path::segment_matches_key(seg, key))))
-            }
-            else if n.focus.within { n.focus.ring.filter(|_| self.focus_within(i) && (!n.focus.within_keyboard || self.kbd.focus.entered_by_keys())) }
-            else { self.focus_ring_visible(i).then_some(n.focus.ring).flatten() };
+        let focus_ring = self.node_focus_ring(i, default_ring);
         if let Some(ol) = focus_ring.or(n.vis.outline) {
             let c = if focus_ring.is_some() { ol.color } else { self.color(n.id, P_OUTLINE, ol.color) };
-            let ow = pixel_snap::line_width(ol.width * s) * sc;
-            let g = pixel_snap::line_width(ol.offset * s) * sc + ow;
+            let ow = pixel_snap::line_width(ol.width * s) * stroke_sc;
+            let g = pixel_snap::line_width(ol.offset * s) * stroke_sc + ow;
             let ring_radii = match (focus_ring.is_some(), n.focus.ring_radius) {
                 (true, Some(rr)) => {
                     let rr = rr * s * sc;
@@ -735,7 +732,7 @@ impl RuntimeCore {
                 rigid,
                 snaps,
                 radii,
-                sc,
+                sc, non_scaling_strokes,
                 o,
                 draw,
                 clip: content_clip,

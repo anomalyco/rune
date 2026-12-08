@@ -13,6 +13,8 @@ use std::time::Duration;
 mod access_key;
 #[cfg(test)]
 mod access_key_tests;
+#[cfg(test)]
+mod hover_tests;
 mod item;
 mod menubar;
 #[cfg(test)]

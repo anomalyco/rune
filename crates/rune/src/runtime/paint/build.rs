@@ -8,6 +8,7 @@ pub(in crate::runtime) mod pose;
 mod primitives;
 pub(in crate::runtime) mod scaled;
 mod scroll_pose;
+pub(super) mod snapshot;
 pub(in crate::runtime) mod subtree;
 
 impl RuntimeCore {
@@ -92,7 +93,7 @@ impl RuntimeCore {
             if let Some(span) = n.sticky.as_ref().and_then(|s| s.reveal)
                 && let Some(pr) = n.parent
             {
-                let held = if self.tree.has_sticky { self.scroll.stuck.get(pr).map_or(0.0, |s| s.abs()) } else { 0.0 };
+                let held = if self.tree.has_sticky { self.scroll.stuck.get(pr).map_or(0.0, |&s| sticky::max_stuck(s)) } else { 0.0 };
                 let shown = (held / span).clamp(0.0, 1.0);
                 pinh.opacity *= shown;
                 pinh.paint_opacity *= shown;
@@ -159,7 +160,7 @@ impl RuntimeCore {
             let mut own = p.opacity;
             // An actively running presence entrance (not delayed or frozen) takes hits at its
             // pre-entrance opacity from frame 0, while visual paint still fades from 0.
-            let entering_own = if p.phase == rune_motion::Phase::Entering && self.scene.store().is_moving(n.id, prop::PRESENCE) {
+            let entering_own = if p.phase == rune_motion::Phase::Entering && (self.scene.store().is_moving(n.id, prop::PRESENCE) || self.scene.store().is_moving(n.id, prop::PRESENCE_OPACITY)) {
                 self.scene.get(n.id, prop::OPACITY).unwrap_or(n.vis.opacity).clamp(0.0, 1.0)
             } else {
                 own
@@ -215,8 +216,7 @@ impl RuntimeCore {
             let (mut clip, mut fade) = (pinh.paint_clip, pcold.paint_fade);
             let mut fade_origin = pcold.paint_fade_origin;
             let mut rounded = pcold.rounded;
-            let has_press_scale = n.handlers.get().is_some_and(|h| h.press_scale.is_some());
-            let press_k = if has_press_scale { self.scene.get(n.id, P_PRESS_SCALE).unwrap_or(1.0) } else { 1.0 };
+            let (press_k, state_scale_end, state_scale_anim) = pose::interaction_scales(&self.scene, n);
             let has_press_offset = n.handlers.get().is_some_and(|h| h.press_offset.is_some());
             let press_off = if has_press_offset {
                 [self.scene.get(n.id, P_PRESS_OX).unwrap_or(0.0), self.scene.get(n.id, P_PRESS_OY).unwrap_or(0.0)]
@@ -248,34 +248,29 @@ impl RuntimeCore {
                 pose::step_static_scale(&mut self.paint.static_scales, &mut self.paint.scale_frame, n.id, tracked_scale, self.t, self.settled, has_live_scale)
             } else { false };
             let own_loop_scaling = loop_scale.is_some() && track.is_some_and(|l| !self.reduced_motion && l.active(lnow));
-            let press_scale_anim = has_press_scale && store.is_animating(n.id, P_PRESS_SCALE);
-            let own_scale_anim = press_scale_anim || p_scale_anim || own_loop_scaling;
+            let own_scale_anim = state_scale_anim || p_scale_anim || own_loop_scaling;
             let presence_anim = store.is_animating(n.id, prop::PRESENCE);
             let presence_scales = presence_anim && self.scene.presence_scales(n.id);
             let prop_scale_anim = store.is_animating(n.id, prop::SCALE);
             let scale_animating = prop_scale_anim || presence_scales || own_scale_anim;
             let own_scale_moving = presence_scales || own_scale_anim;
             let scale_lands_at_one = pcold.scale_lands_at_one && pose::own_scale_lands_at_one(
-                store, n.id, p.phase, own_loop_scaling, scale_settling, press_scale_anim, press_k,
+                store, n.id, p.phase, own_loop_scaling, scale_settling, state_scale_end,
                 p_scale_target.unwrap_or(static_k), loop_scale, presence_scales, prop_scale_anim, p.transform.scale.x,
             );
-            let scale_motion = pinh.scale_motion.max(
-                if !has_live_scale && (scale_animating || scale_settling) {
-                    ScaleMotion::Moving
-                } else if has_live_scale && (scale_settling || scale_animating) {
-                    ScaleMotion::Live
-                } else {
-                    ScaleMotion::Still
-                });
-            // Scale about this node's centre where its ancestors' scales put it, so a scaled child
-            // of a scaled parent stays in place.
-            let sc = pinh.scale * own_sc;
-            let p_scale_tracked = !has_live_scale && pinh.scale_motion != ScaleMotion::Live && (p_scale_target.is_some() || pinh.scale_tracked());
-            let scale_target = if p_scale_tracked {
-                pcold.scale_target * own_sc_rest * p_scale_target.unwrap_or(static_k)
+            let raw_motion = pinh.scale_motion.max(if !has_live_scale && (scale_animating || scale_settling) {
+                ScaleMotion::Moving
+            } else if has_live_scale && (scale_settling || scale_animating) {
+                ScaleMotion::Live
             } else {
-                sc
-            };
+                ScaleMotion::Still
+            });
+            let (screen_text, own_sc, sc, scale_motion) = pose::resolve_screen_text_scale(
+                n, n.vis.resolve_screen_units(pcold.screen_units), is_flight, pinh.scale, own_sc, raw_motion,
+            );
+            let scale_lands_at_one = screen_text || scale_lands_at_one;
+            let p_scale_tracked = !screen_text && !has_live_scale && pinh.scale_motion != ScaleMotion::Live && (p_scale_target.is_some() || pinh.scale_tracked());
+            let scale_target = if p_scale_tracked { pcold.scale_target * own_sc_rest * p_scale_target.unwrap_or(static_k) } else { sc };
             let press_target = if has_press_offset {
                 [store.target(n.id, P_PRESS_OX).unwrap_or(0.0), store.target(n.id, P_PRESS_OY).unwrap_or(0.0)]
             } else {
@@ -376,13 +371,13 @@ impl RuntimeCore {
             });
             let unscaled = (sc - 1.0).abs() <= 1e-5 && anchor == anchor_to;
             let animating = p.flags & (rune_motion::flags::ANIMATED | rune_motion::flags::ANCESTOR_ANIMATED) != 0;
-            let opens_snap_layer = (own_sc - 1.0).abs() > 1e-5 || (n.above.is_some() && !unscaled);
+            let opens_snap_layer = !screen_text && ((own_sc - 1.0).abs() > 1e-5 || (n.above.is_some() && !unscaled));
             let steps = pinh.snap_steps() || n.vis.cold.get().is_some_and(|c| c.motion_snaps);
             let rest = if snaps && animating && !steps { self.scene.rest(n.id) } else { None };
             let press_gliding = snaps && !steps && press_off_by != [0.0; 2];
             let frac_rest_edges = if snaps && !steps { pose::frac_rest_edges(&self.scene, n, base_edges, raw_edges, size_frac) } else { None };
             let pos_gliding = snaps && (rest.is_some() || press_gliding || frac_rest_edges.is_some());
-            let gliding = pos_gliding || (snaps && !unscaled);
+            let gliding = pos_gliding || (!screen_text && snaps && !unscaled);
             let mut self_origin_state = if n.above.is_some() || is_flight || self.paint.self_origin_delta.is_empty() {
                 ([0.0; 2], [0.0; 2])
             } else {
@@ -579,8 +574,8 @@ impl RuntimeCore {
             if let Some(angle) = own_turn {
                 if direct_shape_turn.is_none() {
                     if !pinh.skip_paint() {
-                        open_turned_layer(&mut self.instances, &mut layers, (i, self.surfaces.len()), [r[0], r[1], w, h],
-                            (angle, turn_pivot), (&mut clip, &mut fade, &mut fade_origin, &mut rounded));
+                        snapshot::open_turned_or_snapshot(&mut self.paint, &mut self.instances, &mut layers, (i, n.key.as_deref(), self.surfaces.len()),
+                            [r[0], r[1], w, h], (angle, turn_pivot), (&mut clip, &mut fade, &mut fade_origin, &mut rounded), s);
                     } else {
                         (clip, fade, fade_origin, rounded) = (NO_CLIP, [0.0; 4], NO_CLIP, None);
                     }
@@ -693,7 +688,7 @@ impl RuntimeCore {
                 i, s, now, p: &p, pinh: &pinh, pcold: &pcold, r, r_exact: r_paint_exact, radii, w, h, sc,
                 scale_target: p_scale_tracked.then_some(scale_target),
                 m, base_own, base_opacity, effective_opacity, paint_own, loop_value, loop_vis, hairline_alpha, mark, visible, dissolve,
-                additive_parent, is_flight, allow_cache: true, own_turn,
+                additive_parent, is_flight, allow_cache: !self.paint.is_snapshot(), own_turn,
                 node_turn: node_turn.as_ref(),
                 next, scale_motion, vp, paint_state_hash, glyph_count,
                 clip: &mut clip,
@@ -755,7 +750,7 @@ impl RuntimeCore {
                 self.paint.note_marquee(&self.tree.nodes, (self.tree.has_above, key_ix), &self.motion, &self.scene, self.instances.len(), s, self.viewport, &pinh, &pcold, i, mq_ok, [clip, fade, fade_origin]);
             }
             let (faded_slot, text_start) = if painted {
-                self.paint_node_box(primitives::NodePaint {
+                self.paint_or_snapshot_node_box(primitives::NodePaint {
                     i, s, now, pinh: &pinh, pcold: &pcold, r, r_exact: r_paint_exact, raw_edges,
                     shape: (snaps, shape_origin, shape_size),
                     radii, w, h, sc,
@@ -786,7 +781,7 @@ impl RuntimeCore {
                 can_snap, gliding, steps, snap_disabled, opens_snap_layer, snap_layer, snap_rest,
                 off_d_rest, un_snapped_offset, direct_shape_turn, clip, fade, fade_origin, rounded,
                 hit_clip, hit_fade, hit_origin, mark, o, effective_opacity, hit_opacity, kids_fade,
-                group, hover_owner, group_hidden, pressed, press_to, press_k, press_anchor,
+                group, hover_owner, group_hidden, pressed, press_to, press_k: if screen_text { 1.0 } else { press_k }, press_anchor,
                 hit_press_off, press_off_by, anchor, anchor_to,
                 exact_anchor: sp.has_exact_anchor.then_some([sp.exact_anchor_y, sp.exact_anchor_to_y]), blur, m, visible, isolate,
                 in_cache, open_cache, skip_paint, is_flight, raised, own_scale_moving,

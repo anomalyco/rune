@@ -32,6 +32,7 @@ pub(crate) const KEYCODE_DPAD_UP: i32 = 19;
 pub(crate) const KEYCODE_DPAD_DOWN: i32 = 20;
 pub(crate) const KEYCODE_DPAD_LEFT: i32 = 21;
 pub(crate) const KEYCODE_DPAD_RIGHT: i32 = 22;
+pub(crate) const KEYCODE_DPAD_CENTER: i32 = 23;
 pub(crate) const KEYCODE_A: i32 = 29;
 pub(crate) const KEYCODE_Z: i32 = 54;
 pub(crate) const KEYCODE_COMMA: i32 = 55;
@@ -138,7 +139,7 @@ fn named_key(key_code: i32) -> Option<Key> {
         KEYCODE_DPAD_LEFT => Key::Left,
         KEYCODE_DPAD_RIGHT => Key::Right,
         KEYCODE_TAB => Key::Tab,
-        KEYCODE_ENTER | KEYCODE_NUMPAD_ENTER => Key::Enter,
+        KEYCODE_DPAD_CENTER | KEYCODE_ENTER | KEYCODE_NUMPAD_ENTER => Key::Enter,
         KEYCODE_DEL => Key::Backspace,
         KEYCODE_FORWARD_DEL => Key::Delete,
         KEYCODE_MENU => Key::ContextMenu,

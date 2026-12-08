@@ -19,7 +19,7 @@ impl RuntimeCore {
     /// state (or latched a follow-up focus request), so `commit` can reflect it in the same frame.
     pub(in crate::runtime) fn apply(&mut self, app: &mut dyn AppDriver, measured: Measured, tx: &Tx) -> bool {
         let _apply_time = crate::frame::profile::Scope::new(crate::frame::profile::Phase::Apply);
-        let Measured { kind, layout: mut taffy, mut nodes, reduced_motion, time_scale, defaults, titlebar, caret_read, window_size_read, wm_state_read, primary_pointer_read, app_drag_read, memo_flattened, memo_reused, taken_paths, above_fit_styles, .. } = measured;
+        let Measured { kind, layout: mut taffy, mut nodes, reduced_motion, time_scale, defaults, titlebar, caret_read, window_size_read, wm_state_read, primary_pointer_read, edr_headroom_read, app_drag_read, memo_flattened, memo_reused, taken_paths, above_fit_styles, .. } = measured;
         let rebound_press = self.rebound_press_path(&nodes);
         self.commit.defaults = defaults;
         if crate::tooling::interaction::active() { self.interaction_reused(&memo_reused); }
@@ -28,6 +28,7 @@ impl RuntimeCore {
         if let Some(read) = window_size_read { self.commit.set_window_size_read(read); }
         if let Some(read) = wm_state_read { self.host.wm_state_read = read; }
         if let Some(read) = primary_pointer_read { self.host.primary_pointer_read = read; }
+        if let Some(read) = edr_headroom_read { self.host.edr_headroom_read = read; }
         if let Some(read) = app_drag_read { self.pointer.app_drag.preview.note_view_commit(read.mask, read.drag); }
         let reduced_motion_unchanged = reduced_motion == self.reduced_motion;
         if !reduced_motion_unchanged {
@@ -336,10 +337,7 @@ impl RuntimeCore {
                     && !was_exiting
                     && !self.reduced_motion;
                 let mount = if enters_at_once || nodes[i].instant_entrances() || nodes[i].virtual_mount() || quiet_row || self.enters_unseen(&nodes, &unseen, i) { Mount::Initial } else { Mount::Animated };
-                match nodes[i].transition_motion.as_deref() {
-                    Some(&(enter, exit)) => self.scene.set_transition_motion(id, enter, exit),
-                    None => self.scene.clear_transition_motion(id),
-                }
+                exits::sync_transition_motion(&mut self.scene, id, &nodes[i]);
                 self.scene.insert_delayed(id, spec, mount, nodes[i].vis.enter_delay);
             } else if tx.commit.lands() { self.scene.enter_now(id); }
             self.scene.set_ride_trailing(id, nodes[i].vis_flags.ride_trailing());
@@ -371,10 +369,7 @@ impl RuntimeCore {
                 // As in SwiftUI, a node leaves with the transition of its last render.
                 if !was_exiting {
                     self.scene.set_transition(id, nodes[i].transition.as_deref().copied().unwrap_or_else(Transition::opacity));
-                    match nodes[i].transition_motion.as_deref() {
-                        Some(&(enter, exit)) => self.scene.set_transition_motion(id, enter, exit),
-                        None => self.scene.clear_transition_motion(id),
-                    }
+                    exits::sync_transition_motion(&mut self.scene, id, &nodes[i]);
                 }
                 let stack_row = (nodes[i].parent.is_some_and(|p| nodes[p].growth.is_some()) && parent_uses_growth)
                     || (is_virtual && self.commit.virtuals.get(&nodes[i].path).is_none_or(crate::el::virtual_list::VirtualList::uses_growth_rows))

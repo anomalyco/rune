@@ -122,6 +122,7 @@ fn bounds_outside_safe(b: [f32; 4], safe: [f32; 4], axes_x: bool, axes_y: bool) 
 #[inline]
 fn node_pointer_interactive(m: &Node) -> bool {
     m.vis.tracks_hover_paint()
+        || m.vis.tracks_hover_scale()
         || m.vis.tracks_press()
         || m.vis_flags.hit()
         || m.vis_flags.hover_group()
@@ -416,7 +417,7 @@ impl RuntimeCore {
                         next_mode = next_mode.to_glide_with(nv, aim, direct);
                         moved_hand |= direct;
                         if (next_offset - before).abs() > 1e-6 {
-                            source_y = Some(if direct { crate::ScrollSource::Direct } else { crate::ScrollSource::Programmatic });
+                            source_y = Some(if direct { crate::ScrollSource::Direct } else if matches!(aim, GlideTo::Snap(_)) { crate::ScrollSource::Momentum } else { crate::ScrollSource::Programmatic });
                         }
                         y_moving = true;
                     }

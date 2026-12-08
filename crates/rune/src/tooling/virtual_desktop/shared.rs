@@ -60,6 +60,7 @@ impl Window {
             on_close: spec.on_close,
             on_reopen: None,
             on_power: None,
+            on_clipboard_change: None,
         });
         Self::from_app(
             typed,

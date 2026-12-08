@@ -35,7 +35,7 @@ impl RuntimeCore {
         let header_id = nodes[header].id;
         let was = self.tree.nodes.iter().position(|n| n.id == header_id)
             .or_else(|| (self.tree.built_ids.len() == self.scroll.stuck.len()).then(|| self.tree.built_ids.iter().position(|&id| id == header_id)).flatten())?;
-        Some((self.scroll.stuck[was], hold.path.clone())).filter(|&(s, _)| s > 0.5)
+        Some((self.scroll.stuck[was][1], hold.path.clone())).filter(|&(s, _)| s > 0.5)
     }
 
     /// The scroll viewport around growth stack `c` of the commit's `nodes` steps `cut` points
@@ -53,7 +53,7 @@ impl RuntimeCore {
             st.note_source(crate::ScrollSource::Programmatic);
         }
         st.max = (st.max - cut).max(0.0);
-        if let ScrollMode::Glide { to: GlideTo::Offset(to) | GlideTo::OffsetDetached(to) | GlideTo::ShrunkEnd(to), .. } = &mut st.mode { *to = (*to - cut).max(0.0); }
+        if let ScrollMode::Glide { to: GlideTo::Offset(to) | GlideTo::OffsetDetached(to) | GlideTo::ShrunkEnd(to) | GlideTo::Snap(to), .. } = &mut st.mode { *to = (*to - cut).max(0.0); }
     }
 
     /// Folds `held` (id, points cut below the window) in growth stack `c` of the commit's

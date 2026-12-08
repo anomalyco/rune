@@ -118,7 +118,7 @@ impl RuntimeCore {
                 && let Some(pr) = n.parent
             {
                 let held = if self.tree.has_sticky {
-                    self.scroll.stuck.get(pr).map_or(0.0, |st| st.abs())
+                    self.scroll.stuck.get(pr).map_or(0.0, |&st| sticky::max_stuck(st))
                 } else {
                     0.0
                 };
@@ -253,8 +253,7 @@ impl RuntimeCore {
             let mut fade_origin = pcold.paint_fade_origin;
             let mut rounded = pcold.rounded;
 
-            let has_press_scale = n.handlers.get().is_some_and(|h| h.press_scale.is_some());
-            let press_k = if has_press_scale { self.scene.get(n.id, P_PRESS_SCALE).unwrap_or(1.0) } else { 1.0 };
+            let press_k = pose::interaction_scale(&self.scene, n);
             let has_press_offset = n.handlers.get().is_some_and(|h| h.press_offset.is_some());
             let press_off = if has_press_offset {
                 [self.scene.get(n.id, P_PRESS_OX).unwrap_or(0.0), self.scene.get(n.id, P_PRESS_OY).unwrap_or(0.0)]

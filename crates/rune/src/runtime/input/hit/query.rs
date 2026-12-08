@@ -144,13 +144,19 @@ impl RuntimeCore {
                 .and_then(|p| self.paint.unturned_drawn.get(p))
                 .map_or(NO_CLIP, |u| u.1)
                 .map(|v| v / s);
+            let b = if self.tree.has_hover_scale || self.tree.has_group_scale {
+                self.unscale_hover_rect_from(Some(i), b, turn_k)
+            } else { b };
             let shown = intersect(b, lc);
             let [ux, uy] = t.unturn([x * s, y * s]).map(|v| v / s);
             return contains(shown, ux, uy) && slant_contains(b, self.tree.nodes[i].vis.slant, ux, uy);
         }
         let k = self.paint.drawn_scale.get(i).copied().unwrap_or(1.0).max(1e-4);
         let s = self.env.scale;
-        let r = crate::runtime::paint::content::clip::expand_text_line_layout_x(&self.tree.nodes[i], self.drawn_edges(i).map(|v| v * s), k, s).map(|v| v / s);
+        let edges = if self.tree.has_hover_scale || self.tree.has_group_scale {
+            self.unscale_hover_rect_from(Some(i), self.drawn_edges(i), 0)
+        } else { self.drawn_edges(i) };
+        let r = crate::runtime::paint::content::clip::expand_text_line_layout_x(&self.tree.nodes[i], edges.map(|v| v * s), k, s).map(|v| v / s);
         let c = self.tree.nodes[i].parent.and_then(|p| self.paint.inh_scratch.get(p)).map_or(NO_CLIP, |h| h.clip).map(|v| v / s);
         let shown = intersect(r, c);
         contains(shown, x, y) && slant_contains(r, self.tree.nodes[i].vis.slant, x, y)
@@ -170,12 +176,18 @@ impl RuntimeCore {
                 .and_then(|p| self.paint.unturned_drawn.get(p))
                 .map_or(NO_CLIP, |u| u.1)
                 .map(|v| v / s);
+            let b = if self.tree.has_hover_scale || self.tree.has_group_scale {
+                self.unscale_hover_rect_from(Some(i), b, turn_k)
+            } else { b };
             let shown = intersect(b, lc);
             let r = conservative_turned_bbox(t, shown, s);
             return (r[0] < r[2] && r[1] < r[3]).then_some((r, false));
         }
         let k = self.paint.drawn_scale.get(i).copied().unwrap_or(1.0).max(1e-4);
-        let r = crate::runtime::paint::content::clip::expand_text_line_layout_x(&self.tree.nodes[i], self.drawn_edges(i).map(|v| v * s), k, s).map(|v| v / s);
+        let edges = if self.tree.has_hover_scale || self.tree.has_group_scale {
+            self.unscale_hover_rect_from(Some(i), self.drawn_edges(i), 0)
+        } else { self.drawn_edges(i) };
+        let r = crate::runtime::paint::content::clip::expand_text_line_layout_x(&self.tree.nodes[i], edges.map(|v| v * s), k, s).map(|v| v / s);
         let c = self.tree.nodes[i].parent.and_then(|p| self.paint.inh_scratch.get(p)).map_or(NO_CLIP, |h| h.clip).map(|v| v / s);
         let shown = intersect(r, c);
         if !(shown[0] < shown[2] && shown[1] < shown[3]) {

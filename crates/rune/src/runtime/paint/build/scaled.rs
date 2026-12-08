@@ -143,7 +143,7 @@ struct ScaledGuard<'a> {
     node_image: paint_keep::NodeImage,
     caret_blink_seen: bool,
     input_scroll: Option<HashMap<String, f32>>,
-    stuck: Option<Vec<f32>>,
+    stuck: Option<Vec<[f32; 2]>>,
     nodes: Vec<(usize, Inh, [f32; 4], f32, bool)>,
     smoothing: (crate::text::FontSmoothing, bool, bool),
     switched_smoothing: bool,

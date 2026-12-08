@@ -131,10 +131,10 @@ fn collect_keeps_the_newest_rows_instead_of_starting_over() {
     for i in 0..5000 {
         collect(&format!("row{i}"), || ());
     }
-    ROWS.with_borrow(|rows| {
-        assert_eq!(rows.len(), 4096);
-        assert!(rows.contains(0, "row4999") && rows.contains(0, "row904") && !rows.contains(0, "row903"));
-    });
+    let rows = rows_slot();
+    let rows = rows.borrow();
+    assert_eq!(rows.len(), 4096);
+    assert!(rows.contains(0, "row4999") && rows.contains(0, "row904") && !rows.contains(0, "row903"));
 }
 
 #[test]
@@ -226,7 +226,7 @@ fn collect_pops_frame_when_closure_unwinds() {
     });
     assert!(top_res.is_err());
     assert!(COLLECTING.with_borrow(Vec::is_empty), "unwind must pop COLLECTING frame");
-    assert!(ROWS.with_borrow(|r| !r.contains(0, "panic-top-4029")));
+    assert!(!rows_slot().borrow().contains(0, "panic-top-4029"));
 
     let seen_after = cache().lock().unwrap().finished.get(SRC_AFTER);
     collect("after-panic-4029", || {

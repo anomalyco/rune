@@ -12,11 +12,11 @@ use std::rc::Rc;
 
 use crate::el::{
     AnyPressFn, AtBottomFn, DragEndFn, El, FarFromBottomBasis, KeyHandler, LanguagesFn,
-    LayoutHandler, PointerEvent, SelectionChangeFn, Tx, VisibleRowsFn,
+    LayoutHandler, PointerEvent, ScrollSnapFn, SelectionChangeFn, Tx, VisibleRowsFn,
 };
-use crate::input::canvas_input::{ButtonFn, RotateFn, SmartMagnifyFn};
+use crate::input::canvas_input::{ButtonFn, RotateFn, SmartMagnifyFn, TouchFn};
 use crate::states::{StateAccess, downcast};
-use crate::{DragOutcome, PointerButton, RotateEvent, SelectionChange};
+use crate::{DragOutcome, PointerButton, RotateEvent, SelectionChange, TouchEvent};
 
 // ── Scroll & viewport observation handles ────────────────────────────────────────────────────
 
@@ -110,6 +110,52 @@ impl ScrollBoolHandler {
 impl fmt::Debug for ScrollBoolHandler {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("ScrollBoolHandler").finish_non_exhaustive()
+    }
+}
+
+/// Opaque, cheaply cloneable single-`Rc` handler with signature `(&mut S, Option<&str>) -> bool`.
+///
+/// Fits [`El::on_scroll_snap_handler`]. Return `true` when the snapped child key changed state the
+/// view reads (triggering a rebuild), or `false` to skip rebuilding (matching
+/// [`El::on_scroll_snap_if`]).
+#[derive(Clone)]
+pub struct ScrollSnapHandler(pub(crate) ScrollSnapFn);
+
+impl ScrollSnapHandler {
+    /// Creates a `ScrollSnapHandler` that downcasts the active state to `&mut S`.
+    #[inline]
+    pub fn new<S: 'static>(f: impl Fn(&mut S, Option<&str>) -> bool + 'static) -> Self {
+        Self(Rc::new(move |s, key| f(downcast::<S>(s), key)))
+    }
+
+    /// Creates a state-independent `ScrollSnapHandler` that works in any app.
+    #[inline]
+    pub fn any(f: impl Fn(Option<&str>) -> bool + 'static) -> Self {
+        Self(Rc::new(move |_, key| f(key)))
+    }
+
+    /// Creates a `ScrollSnapHandler` operating directly on [`StateAccess`].
+    #[inline]
+    pub fn from_erased(f: impl Fn(StateAccess<'_>, Option<&str>) -> bool + 'static) -> Self {
+        Self(Rc::new(move |s, key| f(StateAccess::new(s), key)))
+    }
+
+    /// Invokes this handler using an active [`StateAccess`] (for composing synthesized handlers).
+    #[inline]
+    pub fn call(&self, state: StateAccess<'_>, key: Option<&str>) -> bool {
+        (self.0)(state.into_inner(), key)
+    }
+
+    /// Returns `true` when `self` and `other` share the same underlying `Rc` allocation.
+    #[inline]
+    pub fn ptr_eq(&self, other: &Self) -> bool {
+        Rc::ptr_eq(&self.0, &other.0)
+    }
+}
+
+impl fmt::Debug for ScrollSnapHandler {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ScrollSnapHandler").finish_non_exhaustive()
     }
 }
 
@@ -474,6 +520,14 @@ impl El {
         self
     }
 
+    /// [`El::on_scroll_snap`] / [`El::on_scroll_snap_if`] accepting a pre-erased
+    /// [`ScrollSnapHandler`] without an extra `Rc` allocation.
+    #[inline]
+    pub fn on_scroll_snap_handler(mut self, handler: ScrollSnapHandler) -> Self {
+        self.handlers.on_scroll_snap = Some(handler.0);
+        self
+    }
+
     /// [`El::on_far_from_bottom`] accepting a pre-erased [`ScrollBoolHandler`] without an extra
     /// `Rc` allocation.
     #[inline]
@@ -564,6 +618,21 @@ impl El {
         self
     }
 
+    /// [`El::on_touch`] accepting a pre-erased [`TouchHandler`] without an extra `Rc` allocation.
+    #[inline]
+    pub fn on_touch_handler(mut self, handler: TouchHandler) -> Self {
+        self.handlers.gestures.get_or_insert_with(Default::default).touch = Some(handler.0);
+        self
+    }
+
+    /// Composable [`El::on_touch_handler`]: zero-allocation move when empty; otherwise runs the
+    /// previous handler first, short-circuiting on `true` (retracting declined flags).
+    pub fn chain_on_touch_handler(mut self, handler: TouchHandler) -> Self {
+        let g = self.handlers.gestures.get_or_insert_with(Default::default);
+        chain_touch_fn(&mut g.touch, handler.0);
+        self
+    }
+
     /// [`El::on_drag_end`] accepting a pre-erased [`DragEndHandler`] without an extra `Rc`
     /// allocation.
     #[inline]
@@ -595,6 +664,60 @@ impl El {
         self.handlers.on_spellcheck_languages = Some(handler.0);
         self
     }
+}
+
+/// Opaque, cheaply cloneable single-`Rc` handler with signature
+/// `(&mut S, TouchEvent, &mut Tx) -> bool`.
+///
+/// Fits [`El::on_touch_handler`] and [`El::chain_on_touch_handler`].
+#[derive(Clone)]
+pub struct TouchHandler(pub(crate) TouchFn);
+
+impl TouchHandler {
+    /// Creates a `TouchHandler` that downcasts the active state to `&mut S`.
+    #[inline]
+    pub fn new<S: 'static>(f: impl Fn(&mut S, TouchEvent, &mut Tx) -> bool + 'static) -> Self {
+        Self(Rc::new(move |s, event, tx| f(downcast::<S>(s), event, tx)))
+    }
+
+    /// Creates a state-independent `TouchHandler` that works in any app.
+    #[inline]
+    pub fn any(f: impl Fn(TouchEvent, &mut Tx) -> bool + 'static) -> Self {
+        Self(Rc::new(move |_, event, tx| f(event, tx)))
+    }
+
+    /// Creates a `TouchHandler` operating directly on [`StateAccess`].
+    #[inline]
+    pub fn from_erased(f: impl Fn(StateAccess<'_>, TouchEvent, &mut Tx) -> bool + 'static) -> Self {
+        Self(Rc::new(move |s, event, tx| f(StateAccess::new(s), event, tx)))
+    }
+
+    /// Invokes this handler using an active [`StateAccess`] (for composing synthesized handlers).
+    #[inline]
+    pub fn call(&self, state: StateAccess<'_>, event: TouchEvent, tx: &mut Tx) -> bool {
+        (self.0)(state.into_inner(), event, tx)
+    }
+
+    /// Returns `true` when `self` and `other` share the same underlying `Rc` allocation.
+    #[inline]
+    pub fn ptr_eq(&self, other: &Self) -> bool {
+        Rc::ptr_eq(&self.0, &other.0)
+    }
+}
+
+impl fmt::Debug for TouchHandler {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("TouchHandler").finish_non_exhaustive()
+    }
+}
+
+fn chain_touch_fn(slot: &mut Option<TouchFn>, next: TouchFn) {
+    *slot = Some(match slot.take() {
+        Some(prev) => Rc::new(move |mut s, ev, tx| {
+            Tx::took(prev(s.reborrow(), ev, tx), tx) || Tx::took(next(s, ev, tx), tx)
+        }),
+        None => next,
+    });
 }
 
 #[cfg(test)]

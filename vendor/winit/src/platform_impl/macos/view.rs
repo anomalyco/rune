@@ -727,18 +727,13 @@ declare_class!(
 
             // The "momentum phase," if any, has higher priority than touch phase (the two should
             // be mutually exclusive anyhow, which is why the API is rather incoherent). If no momentum
-            // phase is recorded (or rather, the started/ended cases of the momentum phase) then we
-            // report the touch phase.
-            #[allow(non_upper_case_globals)]
-            let phase = match unsafe { event.momentumPhase() } {
-                NSEventPhase::MayBegin | NSEventPhase::Began => TouchPhase::Started,
-                NSEventPhase::Ended | NSEventPhase::Cancelled => TouchPhase::Ended,
-                _ => match unsafe { event.phase() } {
-                    NSEventPhase::MayBegin | NSEventPhase::Began => TouchPhase::Started,
-                    NSEventPhase::Ended | NSEventPhase::Cancelled => TouchPhase::Ended,
-                    _ => TouchPhase::Moved,
-                },
-            };
+            // phase is recorded (or rather, the started/ended/cancelled cases of the momentum phase)
+            // then we report the touch phase. Rune: preserve `NSEventPhase::Cancelled` as
+            // `TouchPhase::Cancelled` instead of folding it into `TouchPhase::Ended`.
+            let phase = scroll_wheel_phase(
+                unsafe { event.momentumPhase() },
+                unsafe { event.phase() },
+            );
 
             self.update_modifiers(event, false);
 
@@ -1462,6 +1457,21 @@ fn cursor_rect_action(
     Some((CursorRectKind::Custom, rect))
 }
 
+#[allow(non_upper_case_globals)]
+fn scroll_wheel_phase(momentum_phase: NSEventPhase, phase: NSEventPhase) -> TouchPhase {
+    match momentum_phase {
+        NSEventPhase::MayBegin | NSEventPhase::Began => TouchPhase::Started,
+        NSEventPhase::Ended => TouchPhase::Ended,
+        NSEventPhase::Cancelled => TouchPhase::Cancelled,
+        _ => match phase {
+            NSEventPhase::MayBegin | NSEventPhase::Began => TouchPhase::Started,
+            NSEventPhase::Ended => TouchPhase::Ended,
+            NSEventPhase::Cancelled => TouchPhase::Cancelled,
+            _ => TouchPhase::Moved,
+        },
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1552,5 +1562,23 @@ mod tests {
             cursor_rect_inset_flags(NSWindowStyleMask::Borderless | NSWindowStyleMask::Resizable),
             (false, false),
         );
+    }
+
+    #[test]
+    fn scroll_wheel_phase_preserves_cancelled_for_touch_and_momentum() {
+        assert_eq!(scroll_wheel_phase(NSEventPhase::None, NSEventPhase::MayBegin), TouchPhase::Started);
+        assert_eq!(scroll_wheel_phase(NSEventPhase::None, NSEventPhase::Began), TouchPhase::Started);
+        assert_eq!(scroll_wheel_phase(NSEventPhase::None, NSEventPhase::Changed), TouchPhase::Moved);
+        assert_eq!(scroll_wheel_phase(NSEventPhase::None, NSEventPhase::Stationary), TouchPhase::Moved);
+        assert_eq!(scroll_wheel_phase(NSEventPhase::None, NSEventPhase::None), TouchPhase::Moved);
+        assert_eq!(scroll_wheel_phase(NSEventPhase::None, NSEventPhase::Ended), TouchPhase::Ended);
+        assert_eq!(scroll_wheel_phase(NSEventPhase::None, NSEventPhase::Cancelled), TouchPhase::Cancelled);
+        assert_eq!(scroll_wheel_phase(NSEventPhase::Began, NSEventPhase::None), TouchPhase::Started);
+        assert_eq!(scroll_wheel_phase(NSEventPhase::MayBegin, NSEventPhase::None), TouchPhase::Started);
+        assert_eq!(scroll_wheel_phase(NSEventPhase::Changed, NSEventPhase::None), TouchPhase::Moved);
+        assert_eq!(scroll_wheel_phase(NSEventPhase::Ended, NSEventPhase::None), TouchPhase::Ended);
+        assert_eq!(scroll_wheel_phase(NSEventPhase::Cancelled, NSEventPhase::None), TouchPhase::Cancelled);
+        assert_eq!(scroll_wheel_phase(NSEventPhase::Cancelled, NSEventPhase::Ended), TouchPhase::Cancelled);
+        assert_eq!(scroll_wheel_phase(NSEventPhase::Ended, NSEventPhase::Cancelled), TouchPhase::Ended);
     }
 }

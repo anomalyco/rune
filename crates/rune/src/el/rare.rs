@@ -104,6 +104,7 @@ pub(crate) struct ElCold {
     pub(crate) window_resize: Option<crate::ResizeEdge>,
     pub(crate) transition: Option<Box<Transition>>,
     pub(crate) transition_motion: Option<Box<(Anim, Anim)>>,
+    pub(crate) transition_opacity_motion: Option<Box<(Anim, Anim)>>,
     /// `El::enter_in_instant`: play this element's entrance transition in a `Tx::instant` commit.
     pub(crate) enter_in_instant: bool,
     pub(crate) matched: Option<Rc<str>>,
@@ -113,6 +114,11 @@ pub(crate) struct ElCold {
     /// `El::wheel_scrolls`: the viewport a wheel over this element scrolls, in place of what it
     /// starts on.
     pub(crate) wheel_scrolls: Option<Box<str>>,
+    /// `El::stick_bottom_stop_at`: `(target_key, top_offset)` guard that detaches `stick_bottom`
+    /// before clamping to the bottom pushes `target_key` above `viewport.top + top_offset`.
+    pub(crate) stick_bottom_stop: Option<(Rc<str>, f32)>,
+    /// Cold CSS Scroll Snap viewport and/or child configuration (`El::scroll_snap_*`, `scroll_padding*`).
+    pub(crate) scroll_snap: Option<Box<crate::el::ScrollSnapSpec>>,
     /// `El::bind_path`: runs during flattening once this element's full tree path is known.
     #[allow(clippy::type_complexity)]
     pub(crate) on_path: Option<Rc<dyn Fn(&str, &mut crate::el::PathBind)>>,
@@ -150,6 +156,8 @@ pub(crate) struct ElCold {
     pub(crate) virtual_items: Option<Rc<dyn crate::el::items::VirtualItems>>,
     /// The memo this element was expanded from (`El::expand_memo`) to mount virtual rows.
     pub(crate) expanded_memo: Option<Rc<crate::memo::Built>>,
+    /// Preserved public `memo` / `region` `(path, version)` identity when `El::expand_memo` runs.
+    pub(crate) memo_identity: Option<(Rc<str>, u64)>,
     /// Per-list flattened-slice reuse tag for a `virtual_rows` list inside a kept `region`.
     pub(crate) virtual_flat: VirtualFlat,
     pub(crate) glide: Option<crate::growth::FoldGlide>,
@@ -223,12 +231,15 @@ impl Empty for ElCold {
         window_resize: None,
         transition: None,
         transition_motion: None,
+        transition_opacity_motion: None,
         enter_in_instant: false,
         matched: None,
         matched_motion: None,
         scroll: None,
         scroll_axes: ScrollAxes::Y,
         wheel_scrolls: None,
+        stick_bottom_stop: None,
+        scroll_snap: None,
         on_path: None,
         sticky: None,
         scroll_edges: ScrollEdges { fade: 0.0, fade_style: crate::el::FadeStyle::SMOOTH, margin: 0.0, anchor: false, no_anchor: false, resize_proportion: false, x_wheel: false, drag_auto_scroll: None },
@@ -249,6 +260,7 @@ impl Empty for ElCold {
         virtual_sticky_headers: None,
         virtual_items: None,
         expanded_memo: None,
+        memo_identity: None,
         virtual_flat: VirtualFlat::None,
         glide: None,
         input: None,

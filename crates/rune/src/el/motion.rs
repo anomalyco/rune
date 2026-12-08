@@ -272,6 +272,41 @@ impl El {
         self.cold_mut().transition_motion = Some(Box::new((enter.into(), exit.into())));
         self
     }
+    /// Override the enter and exit curves for the non-spatial effects lanes of this element's
+    /// presence [`transition`](Self::transition) — `opacity` (including
+    /// [`Effect::opacity_window`](rune_motion::Effect::opacity_window) /
+    /// [`Transition::fade_last`](crate::Transition::fade_last)) and `blur` — accepting any
+    /// [`Anim`] (typically a short non-overshooting timed [`Curve::tween`](crate::Curve::tween)
+    /// or [`Anim::INSTANT`]).
+    ///
+    /// Spatial transition lanes (`scale`, `offset`, `offset_fraction`, `reveal`, and `draw`)
+    /// stay on `Transition::springs` or [`transition_motion`](Self::transition_motion), so a
+    /// dialog or popover can overshoot spatially while fading and deblurring on a crisp effects
+    /// curve without nesting two elements. Unlike [`opacity_motion`](Self::opacity_motion), which
+    /// animates [`opacity`](Self::opacity) changes on a mounted element, this governs mount and
+    /// unmount transitions.
+    ///
+    /// Entrances remain in `Phase::Entering` until both spatial and effects tracks settle; exits
+    /// retire once opacity drops below `1 / 255` (sampled from the effects track) or once both
+    /// tracks settle. Instant/settle commits still mount and unmount at once, and Reduce Motion
+    /// applies to the effects track as usual.
+    ///
+    /// ```
+    /// use rune::{Curve, Easing, Transition, el};
+    ///
+    /// let dialog = el()
+    ///     .key("dialog")
+    ///     .transition(Transition::scale(0.9))
+    ///     .transition_opacity_motion(
+    ///         Curve::tween(0.14, Easing::EASE_OUT),
+    ///         Curve::tween(0.10, Easing::EASE_IN),
+    ///     );
+    /// # drop(dialog);
+    /// ```
+    pub fn transition_opacity_motion(mut self, enter: impl Into<Anim>, exit: impl Into<Anim>) -> Self {
+        self.cold_mut().transition_opacity_motion = Some(Box::new((enter.into(), exit.into())));
+        self
+    }
     /// Play this element's entrance [`transition`](Self::transition) even in a
     /// [`Tx::instant`](crate::Tx::instant) commit, while its layout still snaps immediately and
     /// removals in an instant commit still unmount at once.

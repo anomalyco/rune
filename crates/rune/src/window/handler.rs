@@ -142,6 +142,7 @@ impl ApplicationHandler<WakeEvent> for Windows {
             }
             app_events::install_quit(&this.hosts, &this.proxy);
             this.power_watch.sync(&this.hosts, &this.proxy);
+            this.clipboard_watch.sync(&this.hosts, &this.proxy);
             crate::open_url::incoming::settle();
             // A window opened at launch took it; a GPU kept for a later one would sit idle until then.
             crate::render::discard_prewarm();
@@ -164,7 +165,7 @@ impl ApplicationHandler<WakeEvent> for Windows {
             let slot = match &event {
                 WakeEvent::DisplayTick(i) | WakeEvent::App(i) | WakeEvent::Live(i) | WakeEvent::Window(i, _) | WakeEvent::Focus(i) | WakeEvent::Flash(i, _)
                     | WakeEvent::Position(i, _) | WakeEvent::LogicalPosition(i, _) | WakeEvent::OuterFrame(i, _, _) | WakeEvent::Zoom(i) | WakeEvent::Level(i, _) | WakeEvent::ExcludeFromCapture(i, _) | WakeEvent::ColorScheme(i, _) | WakeEvent::WindowBackdrop(i, _) | WakeEvent::WindowTransparent(i, _) | WakeEvent::ResizeAnchor(i, _) | WakeEvent::SizeLimits(i, _) | WakeEvent::AspectRatio(i, _) | WakeEvent::KeepAwake(i, _) | WakeEvent::Place(i, _) | WakeEvent::Frame(i, _)
-                    | WakeEvent::A11y(i) | WakeEvent::FrameSlot(i) | WakeEvent::GpuReady(i) | WakeEvent::ResizeSync(i) => *i,
+                    | WakeEvent::A11y(i) | WakeEvent::FrameSlot(i) | WakeEvent::GpuReady(i) | WakeEvent::ResizeSync(i) | WakeEvent::EdrChanged(i) => *i,
                 WakeEvent::Reopen => {
                     this.reopen(event_loop);
                     this.cleanup(event_loop);
@@ -202,6 +203,11 @@ impl ApplicationHandler<WakeEvent> for Windows {
                 }
                 WakeEvent::Power(power_event) => {
                     this.power(event_loop, *power_event);
+                    this.cleanup(event_loop);
+                    return;
+                }
+                WakeEvent::ClipboardChange => {
+                    this.clipboard_change(event_loop);
                     this.cleanup(event_loop);
                     return;
                 }
@@ -512,6 +518,7 @@ impl ApplicationHandler<WakeEvent> for Windows {
         self.session_lock.exiting();
         self.display_watch.shutdown();
         self.power_watch.shutdown();
+        self.clipboard_watch.shutdown();
         let step = app_events::exiting_hosts(
             &mut self.hosts,
             &mut self.on_display_close,

@@ -67,6 +67,7 @@ pub(super) trait IosApp {
     fn set_safe_area(&mut self, insets: [f32; 4]);
     fn set_keyboard_inset(&mut self, points: f32);
     fn set_display_features(&mut self, features: Vec<crate::DisplayFeature>);
+    fn sync_edr_headroom(&mut self, headroom: crate::EdrHeadroom);
     fn set_visible(&mut self, visible: bool);
     fn set_active(&mut self, active: bool);
     /// Releases caches and invokes `on_rest` (and `on_memory_warning` when `memory_warning` is
@@ -128,6 +129,7 @@ pub(super) struct BoxedApp<S: 'static> {
     on_memory_warning: Option<fn(&mut S, &mut Tx) -> bool>,
     on_close: Option<fn(&mut S, &mut Tx)>,
     on_quit: Option<fn(&mut S, &mut Tx)>,
+    on_edr_headroom: Option<crate::window::displays::edr::OnEdrHeadroom<S>>,
     handle: WindowHandle,
     #[cfg(feature = "accessibility")]
     root_name: String,
@@ -143,6 +145,7 @@ pub(super) struct BoxedApp<S: 'static> {
     safe_area: [f32; 4],
     keyboard_inset: f32,
     display_features: Vec<crate::DisplayFeature>,
+    edr_headroom: crate::EdrHeadroom,
     incoming: Listeners,
     remote_notifications: RemoteNotificationHost<S>,
 }
@@ -161,6 +164,7 @@ impl<S: 'static> BoxedApp<S> {
         let on_memory_warning = app.on_memory_warning;
         let on_close = app.on_close;
         let on_quit = app.on_quit;
+        let on_edr_headroom = app.on_edr_headroom;
         let (spec, state, shared, runtime_config) = app.into_parts(None);
         #[cfg(feature = "accessibility")]
         let root_name = spec.title.to_owned();
@@ -182,6 +186,7 @@ impl<S: 'static> BoxedApp<S> {
             on_memory_warning,
             on_close,
             on_quit,
+            on_edr_headroom,
             handle: WindowHandle::new("main"),
             #[cfg(feature = "accessibility")]
             root_name,
@@ -197,6 +202,7 @@ impl<S: 'static> BoxedApp<S> {
             safe_area: [0.0; 4],
             keyboard_inset: 0.0,
             display_features: Vec::new(),
+            edr_headroom: crate::EdrHeadroom::SDR,
             incoming,
             remote_notifications,
         })
@@ -218,6 +224,7 @@ impl<S: 'static> BoxedApp<S> {
             rt.set_safe_area(self.safe_area);
             rt.set_keyboard_inset(self.keyboard_inset);
             rt.set_display_features(self.display_features.iter().copied());
+            rt.set_edr_headroom(self.edr_headroom);
         }
     }
 
@@ -392,6 +399,21 @@ impl<S: 'static> IosApp for BoxedApp<S> {
         self.display_features = features.clone();
         if let Some(host) = &mut self.host {
             host.runtime_mut().set_display_features(features);
+        }
+    }
+
+    fn sync_edr_headroom(&mut self, headroom: crate::EdrHeadroom) {
+        let clean = headroom.sanitized();
+        if self.edr_headroom == clean {
+            return;
+        }
+        self.edr_headroom = clean;
+        if let Some(host) = &mut self.host {
+            let rt = host.runtime_mut();
+            let _ = rt.core_mut().sync_edr_headroom(clean);
+            if let Some(on_edr) = self.on_edr_headroom {
+                rt.update_if(|s, tx| on_edr(s, clean, tx));
+            }
         }
     }
 

@@ -15,6 +15,7 @@ use crate::{FindHighlightColors, Kit, ScrollBar, ScrollBarStyle};
 
 mod actions;
 mod chrome;
+mod edit;
 mod labels;
 mod line_info;
 mod look;
@@ -22,6 +23,7 @@ mod marks;
 mod rows;
 mod spans;
 
+pub use edit::DiffEdit;
 pub use labels::DiffLabel;
 pub use line_info::FoldRow;
 pub use look::DiffLook;
@@ -69,6 +71,9 @@ trait DiffBind {
     fn bind_expand(&self, el: El, f: usize, gap: usize, how: Expand, shift_all: bool) -> El;
     fn bind_expand_both(&self, el: El, f: usize, gap: usize, first: bool, last: bool) -> El;
     fn bind_toggle_file(&self, el: El, f: usize, sticky: bool) -> El;
+    fn bind_root_key(&self, el: El, root_key: String) -> El;
+    fn bind_field(&self, el: El) -> El;
+    fn bind_place(&self, el: El, f: usize, line: u32, adv: f32) -> El;
 }
 
 struct DiffHandlers<S> {
@@ -82,6 +87,7 @@ struct DiffHandlers<S> {
     comment_filter: Option<CommentFilterFn>,
     on_visible_file: Option<VisibleFileFn<S>>,
     on_file_toggle: Option<FileToggleFn<S>>,
+    on_edit: Option<edit::EditFn<S>>,
     marks: Option<marks::MarksFn<S>>,
     text_highlights: Option<marks::HighlightsFn<S>>,
 }
@@ -180,6 +186,21 @@ impl<S: 'static> DiffBind for DiffHandlers<S> {
             }
         })
     }
+
+    fn bind_root_key(&self, el: El, root_key: String) -> El {
+        let (get, on_select, on_comment, filter) = (
+            self.get_mut.clone(),
+            self.on_select.clone(),
+            self.on_comment.clone(),
+            self.comment_filter.clone(),
+        );
+        el.on_key(move |s: &mut S, ev, tx| {
+            handle_view_key(s, ev, tx, &root_key, &get, on_select.as_ref(), on_comment.as_ref(), filter.as_ref())
+        })
+    }
+
+    fn bind_field(&self, el: El) -> El { edit::bind_field(self, el) }
+    fn bind_place(&self, el: El, f: usize, line: u32, adv: f32) -> El { edit::bind_place(self, el, f, line, adv) }
 }
 
 // `Copy` per-view builder value; boxing would heap-allocate on every view build.
@@ -216,6 +237,7 @@ enum DiffScrollBar {
 /// ```
 pub struct DiffView<S> {
     key: String,
+    focusable: bool,
     fold_row: FoldRow,
     header_height: Option<f32>,
     trailing_space_on_double_click: bool,
@@ -229,6 +251,7 @@ impl<S: 'static> DiffView<S> {
     pub fn new(get: impl Fn(&S) -> &DiffState + 'static, get_mut: impl Fn(&mut S) -> &mut DiffState + 'static) -> DiffView<S> {
         DiffView {
             key: "diff".into(),
+            focusable: false,
             fold_row: FoldRow::default(),
             header_height: None,
             trailing_space_on_double_click: false,
@@ -246,6 +269,7 @@ impl<S: 'static> DiffView<S> {
                 comment_filter: None,
                 on_visible_file: None,
                 on_file_toggle: None,
+                on_edit: None,
                 marks: None,
                 text_highlights: None,
             },
@@ -456,6 +480,7 @@ impl<S: 'static> DiffView<S> {
         let find_colors = self.handlers.marks.is_some().then(|| FindHighlightColors::from_kit(k));
         let view = Rc::new(View {
             look: Look::new(k, self.look),
+            focusable: self.focusable,
             fold_row: self.fold_row,
             header_height: self.header_height,
             trailing_space_on_double_click: self.trailing_space_on_double_click,
@@ -500,6 +525,7 @@ impl Cell<'_> {
 
 struct View {
     look: Look,
+    focusable: bool,
     fold_row: FoldRow,
     header_height: Option<f32>,
     trailing_space_on_double_click: bool,
@@ -552,6 +578,7 @@ impl View {
         st.set_header_height(self.header_height);
         st.set_text_scale(self.look.scale);
         st.set_view_scope(&key, &scroll_path);
+        st.set_has_annotation(self.bind.has_annotation());
         let count = st.rows.len();
         let mut list = col().key("rows").w_full().growth(GrowthSpec::default()).selection_group(true).role("list").label(self.label(DiffLabel::List));
         if !wrap {
@@ -580,7 +607,14 @@ impl View {
             }
         };
         // Code reads left to right in any window: gutters at the left, old before new.
+        let root_key = key.clone();
         let mut root = col().key(key).dir(rune::Direction::Ltr).w_full().grow(1.0).min_h(0.0).fill(self.look.bg).child(scroll);
+        if self.focusable {
+            root = self.bind.bind_root_key(root.focusable(true).focus_ring(2.0, -2.0, self.look.focus), root_key);
+        }
+        if let Some(ck) = st.cursor_key() {
+            root = root.active_descendant(ck);
+        }
         if let Some(f) = st.sticky() {
             root = root.child(self.file_header(s, st, f, true).key("sticky").absolute(0.0, 0.0).w_full());
         }
@@ -640,9 +674,8 @@ impl View {
                 FoldRow::Summary => self.gap(st, f as usize, gap as usize),
                 FoldRow::LineInfo => self.line_info(st, f as usize, gap as usize),
             }),
-            _ if !st.annotations().is_empty() && self.bind.has_annotation() && self.annotated(st, r) => {
-                let highlights = self.row_highlights(s, st, r);
-                self.line(s, st, i, highlights)
+            _ if st.edit_row(i) || (!st.annotations().is_empty() && self.bind.has_annotation() && self.annotated(st, r)) => {
+                self.line(s, st, i, self.row_highlights(s, st, r))
             }
             _ => {
                 let split_w = if !st.wraps() && st.mode() == DiffMode::Split { st.view_width().to_bits() } else { 0 };
@@ -651,9 +684,9 @@ impl View {
                     self.look.version,
                     st.rev,
                     split_w,
-                    st.row_selected(i, None),
+                    (st.row_selected(i, Some(Side::Old)), st.row_selected(i, Some(Side::New))),
+                    st.row_cursor(i),
                     st.copy_side(),
-                    st.selection().map(|s| s.start.side),
                     self.comment_sides(st, r),
                     self.labels_version,
                     self.trailing_space_on_double_click,
@@ -665,8 +698,7 @@ impl View {
     }
 
     fn annotated(&self, st: &DiffState, r: Row) -> bool {
-        let f = r.file();
-        [Side::Old, Side::New].into_iter().any(|side| st.row_line(r, side).is_some_and(|n| st.annotations_at(f, LineRef::new(side, n)).next().is_some()))
+        st.row_has_annotations(r)
     }
 
     fn cells<'a>(&self, st: &'a DiffState, r: Row) -> (Option<Cell<'a>>, Option<Cell<'a>>) {
@@ -682,6 +714,10 @@ impl View {
             }
             Row::Line { f, h, i } => (Some(of(f, h, i)), None),
             Row::Pair { f, h, del, add } => (Some(of(f, h, del)), Some(of(f, h, add))),
+            Row::EditTail { f, new } => {
+                let kind = if st.files()[f as usize].hunks.is_empty() { LineKind::Context } else { LineKind::Added };
+                (Some(Cell { kind, old: None, new: Some(new), text: "", changes: &[], no_newline: false }), None)
+            }
             _ => (None, None),
         }
     }
@@ -698,6 +734,7 @@ impl View {
                     (Some(b), _) => (Some(a), Some(b)),
                     (None, LineKind::Removed) => (Some(a), None),
                     (None, LineKind::Added) => (None, Some(a)),
+                    (None, LineKind::Context) if a.old.is_none() => (None, Some(a)),
                     (None, LineKind::Context) => (Some(a), Some(a)),
                 };
                 self.split(st, i, f, old, new, highlights)

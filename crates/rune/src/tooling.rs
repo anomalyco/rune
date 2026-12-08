@@ -655,6 +655,7 @@ fn headless_window(windows: Vec<crate::AnyWindowSpec>, displays: &[crate::Displa
         && args.html.is_none()
         && !args.list_scenes
         && args.list_stories.is_none()
+        && args.plan.is_none()
     {
         return run_headless_windows_selected(windows, index, args, scale);
     }

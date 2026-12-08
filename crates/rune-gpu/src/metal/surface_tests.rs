@@ -1,13 +1,18 @@
-//! Finding the window that hosts a surface's layer.
+//! Metal surface hosting-window resolution, wide-gamut / HDR color-space configuration,
+//! `CAEDRMetadata` opt-in, and `display_hdr_info` tests on macOS (without visible GUI windows).
 
 #![allow(unsafe_code)]
 
 use objc2::rc::Retained;
-use objc2::runtime::{NSObject, NSObjectProtocol, ProtocolObject};
-use objc2::{ClassType, Message, define_class, msg_send};
-use objc2_quartz_core::{CALayer, CALayerDelegate};
+use objc2::runtime::{AnyClass, NSObject, NSObjectProtocol, ProtocolObject};
+use objc2::{ClassType, MainThreadMarker, Message, define_class, msg_send};
+use objc2_core_foundation::CGFloat;
+use objc2_core_graphics::CGColorSpace;
+use objc2_metal::MTLPixelFormat;
+use objc2_quartz_core::{CALayer, CALayerDelegate, CAMetalLayer};
 
-use super::surface::hosting_window;
+use super::EdrMetadata;
+use super::surface::{hosting_window, read_ns_screen_hdr_info};
 
 define_class!(
     /// A layer delegate that isn't a view: it has no `window`.
@@ -34,6 +39,68 @@ define_class!(
     }
 );
 
+define_class!(
+    /// Mock `NSScreen` matching an idle Liquid Retina XDR panel (current 1.0, potential 16.0, reference 0.0).
+    #[unsafe(super(NSObject))]
+    #[name = "RuneGpuTestIdleXdrScreen"]
+    struct IdleXdrScreen;
+
+    unsafe impl NSObjectProtocol for IdleXdrScreen {}
+
+    impl IdleXdrScreen {
+        #[unsafe(method(maximumExtendedDynamicRangeColorComponentValue))]
+        fn current(&self) -> CGFloat { 1.0 }
+
+        #[unsafe(method(maximumPotentialExtendedDynamicRangeColorComponentValue))]
+        fn potential(&self) -> CGFloat { 16.0 }
+
+        #[unsafe(method(maximumReferenceExtendedDynamicRangeColorComponentValue))]
+        fn reference(&self) -> CGFloat { 0.0 }
+    }
+);
+
+define_class!(
+    /// Mock `NSScreen` matching an active HDR reference display preset (current 4.5, potential 16.0, reference 2.0).
+    #[unsafe(super(NSObject))]
+    #[name = "RuneGpuTestActiveRefScreen"]
+    struct ActiveRefScreen;
+
+    unsafe impl NSObjectProtocol for ActiveRefScreen {}
+
+    impl ActiveRefScreen {
+        #[unsafe(method(maximumExtendedDynamicRangeColorComponentValue))]
+        fn current(&self) -> CGFloat { 4.5 }
+
+        #[unsafe(method(maximumPotentialExtendedDynamicRangeColorComponentValue))]
+        fn potential(&self) -> CGFloat { 16.0 }
+
+        #[unsafe(method(maximumReferenceExtendedDynamicRangeColorComponentValue))]
+        fn reference(&self) -> CGFloat { 2.0 }
+    }
+);
+
+define_class!(
+    /// Mock view/window delegate whose `window` is itself and whose `screen` is `IdleXdrScreen`.
+    #[unsafe(super(NSObject))]
+    #[name = "RuneGpuTestXdrWindowDelegate"]
+    struct XdrWindowDelegate;
+
+    unsafe impl NSObjectProtocol for XdrWindowDelegate {}
+    unsafe impl CALayerDelegate for XdrWindowDelegate {}
+
+    impl XdrWindowDelegate {
+        #[unsafe(method_id(window))]
+        fn window(&self) -> Retained<NSObject> { Retained::into_super(self.retain()) }
+
+        #[unsafe(method_id(screen))]
+        fn screen(&self) -> Retained<NSObject> {
+            // SAFETY: `new` on an `NSObject` subclass with no ivars.
+            let screen: Retained<IdleXdrScreen> = unsafe { msg_send![IdleXdrScreen::class(), new] };
+            Retained::into_super(screen)
+        }
+    }
+);
+
 fn plain() -> Retained<Plain> {
     // SAFETY: `new` on an NSObject subclass with no ivars.
     unsafe { msg_send![Plain::class(), new] }
@@ -46,6 +113,41 @@ fn hosting() -> Retained<Hosting> {
 
 fn is(window: Option<Retained<NSObject>>, hosting: &Hosting) -> bool {
     window.is_some_and(|w| std::ptr::eq(Retained::as_ptr(&w).cast::<u8>(), (hosting as *const Hosting).cast()))
+}
+
+fn layer_colorspace_name(layer: &CAMetalLayer) -> Option<String> {
+    layer
+        .colorspace()
+        .and_then(|space| CGColorSpace::name(Some(&space)))
+        .map(|name| name.to_string())
+}
+
+fn offscreen_surface() -> (Retained<CAMetalLayer>, wgpu::Surface<'static>, wgpu::Adapter, wgpu::Device) {
+    let layer = CAMetalLayer::new();
+    let instance = super::instance();
+    let target = wgpu::SurfaceTargetUnsafe::CoreAnimationLayer(
+        Retained::as_ptr(&layer).cast_mut().cast::<std::ffi::c_void>(),
+    );
+    // SAFETY: `layer` is returned alongside `surface` and callers drop `surface` first.
+    let surface = unsafe { instance.create_surface_unsafe(target) }.expect("MetalSurface");
+    let adapter = pollster::block_on(instance.request_adapter(&Default::default())).expect("MetalAdapter");
+    let (device, _queue) =
+        pollster::block_on(adapter.request_device(&Default::default())).expect("MetalDevice");
+    (layer, surface, adapter, device)
+}
+
+fn base_config(format: wgpu::TextureFormat, color_space: wgpu::SurfaceColorSpace) -> wgpu::SurfaceConfiguration {
+    wgpu::SurfaceConfiguration {
+        usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+        format,
+        width: 64,
+        height: 32,
+        present_mode: wgpu::PresentMode::Fifo,
+        desired_maximum_frame_latency: 2,
+        alpha_mode: wgpu::CompositeAlphaMode::Opaque,
+        view_formats: vec![],
+        color_space,
+    }
 }
 
 /// A delegate that isn't a view, such as an app's own layer delegate, is passed over on the way
@@ -73,4 +175,294 @@ fn the_nearest_view_hosts_the_layer() {
     assert!(is(hosting_window(&layer), &far));
     layer.setDelegate(Some(ProtocolObject::from_ref(&*near)));
     assert!(is(hosting_window(&layer), &near));
+}
+
+/// `MetalSurface::get_capabilities` advertises Display P3, Extended Display P3, BT.2100 PQ, and
+/// BT.2100 HLG on the matching formats, in parity with `wgpu-hal`.
+#[test]
+fn metal_surface_capabilities_advertise_wide_color_and_hdr_spaces() {
+    use wgpu::{SurfaceColorSpaces as Flags, TextureFormat as F};
+    let (_layer, surface, adapter, _device) = offscreen_surface();
+    let caps = surface.get_capabilities(&adapter);
+    let for_fmt = |format| {
+        caps.format_capabilities
+            .iter()
+            .find(|fc| fc.format == format)
+            .expect("advertised surface format")
+            .color_spaces
+    };
+
+    assert_eq!(for_fmt(F::Bgra8Unorm), Flags::SRGB | Flags::DISPLAY_P3);
+    assert_eq!(for_fmt(F::Bgra8UnormSrgb), Flags::SRGB | Flags::DISPLAY_P3);
+
+    let rgb10 = for_fmt(F::Rgb10a2Unorm);
+    assert!(rgb10.contains(Flags::SRGB | Flags::DISPLAY_P3));
+    assert!(!rgb10.contains(Flags::EXTENDED_SRGB_LINEAR));
+    assert!(!rgb10.contains(Flags::EXTENDED_DISPLAY_P3));
+    if objc2::available!(macos = 11.0) {
+        assert!(rgb10.contains(Flags::BT2100_PQ | Flags::BT2100_HLG));
+    }
+
+    let f16 = for_fmt(F::Rgba16Float);
+    assert!(f16.contains(
+        Flags::SRGB
+            | Flags::DISPLAY_P3
+            | Flags::EXTENDED_SRGB_LINEAR
+            | Flags::EXTENDED_SRGB
+            | Flags::EXTENDED_DISPLAY_P3
+    ));
+    if objc2::available!(macos = 11.0) {
+        assert!(f16.contains(Flags::BT2100_PQ | Flags::BT2100_HLG));
+    }
+    drop(surface);
+}
+
+/// `MetalSurface::configure` tags `CAMetalLayer` with Display P3, Extended sRGB (linear &
+/// encoded), Extended Display P3, BT.2100 PQ, BT.2100 HLG, and explicit sRGB, toggling
+/// `wantsExtendedDynamicRangeContent` accurately and restoring the pre-override colorspace on
+/// return to `Auto`.
+#[test]
+fn metal_surface_configure_supports_display_p3_extended_and_bt2100() {
+    use wgpu::{SurfaceColorSpace as CS, TextureFormat as F};
+    let (layer, surface, _adapter, device) = offscreen_surface();
+    // Seed an unmanaged (`None`) initial layer so returning to `Auto` verifies restoration.
+    layer.setColorspace(None);
+
+    let cases: &[(F, CS, MTLPixelFormat, &str, bool)] = &[
+        (F::Bgra8Unorm, CS::DisplayP3, MTLPixelFormat::BGRA8Unorm, "kCGColorSpaceDisplayP3", false),
+        (F::Bgra8UnormSrgb, CS::DisplayP3, MTLPixelFormat::BGRA8Unorm_sRGB, "kCGColorSpaceDisplayP3", false),
+        (F::Rgb10a2Unorm, CS::DisplayP3, MTLPixelFormat::RGB10A2Unorm, "kCGColorSpaceDisplayP3", false),
+        (F::Rgba16Float, CS::ExtendedSrgbLinear, MTLPixelFormat::RGBA16Float, "kCGColorSpaceExtendedLinearSRGB", true),
+        (F::Rgba16Float, CS::ExtendedSrgb, MTLPixelFormat::RGBA16Float, "kCGColorSpaceExtendedSRGB", true),
+        (F::Rgba16Float, CS::ExtendedDisplayP3, MTLPixelFormat::RGBA16Float, "kCGColorSpaceExtendedDisplayP3", true),
+        (F::Rgb10a2Unorm, CS::Bt2100Pq, MTLPixelFormat::RGB10A2Unorm, "kCGColorSpaceITUR_2100_PQ", true),
+        (F::Rgba16Float, CS::Bt2100Pq, MTLPixelFormat::RGBA16Float, "kCGColorSpaceITUR_2100_PQ", true),
+        (F::Rgb10a2Unorm, CS::Bt2100Hlg, MTLPixelFormat::RGB10A2Unorm, "kCGColorSpaceITUR_2100_HLG", true),
+        (F::Rgba16Float, CS::Bt2100Hlg, MTLPixelFormat::RGBA16Float, "kCGColorSpaceITUR_2100_HLG", true),
+        (F::Bgra8Unorm, CS::Srgb, MTLPixelFormat::BGRA8Unorm, "kCGColorSpaceSRGB", false),
+    ];
+
+    for &(format, space, expected_mtl, expected_cs, expected_edr) in cases {
+        if matches!(space, CS::Bt2100Pq | CS::Bt2100Hlg) && !objc2::available!(macos = 11.0) {
+            continue;
+        }
+        let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
+        surface.configure(&device, &base_config(format, space));
+        let err = pollster::block_on(scope.pop());
+        assert!(err.is_none(), "{format:?} + {space:?} reported validation error: {err:?}");
+        assert_eq!(layer.pixelFormat(), expected_mtl, "{format:?} + {space:?}");
+        assert_eq!(layer_colorspace_name(&layer).as_deref(), Some(expected_cs), "{format:?} + {space:?}");
+        assert_eq!(layer.wantsExtendedDynamicRangeContent(), expected_edr, "{format:?} + {space:?}");
+    }
+
+    // Returning to `Auto` restores the initial pre-override (`None` / unmanaged) colorspace and
+    // clears EDR instead of leaving `kCGColorSpaceSRGB` or an HDR tag stuck on the layer.
+    surface.configure(&device, &base_config(F::Bgra8Unorm, CS::Auto));
+    assert!(layer.colorspace().is_none(), "Auto restores pre-override unmanaged layer");
+    assert!(!layer.wantsExtendedDynamicRangeContent());
+    drop(surface);
+}
+
+/// Incompatible `(format, color_space)` pairs emit a Validation error mentioning
+/// `"surface color space"` without panicking or mutating the active layer configuration.
+#[test]
+fn metal_surface_configure_rejects_incompatible_format_color_space_pairs() {
+    use wgpu::{SurfaceColorSpace as CS, TextureFormat as F};
+    let (layer, surface, _adapter, device) = offscreen_surface();
+    surface.configure(&device, &base_config(F::Bgra8Unorm, CS::DisplayP3));
+    assert_eq!(layer_colorspace_name(&layer).as_deref(), Some("kCGColorSpaceDisplayP3"));
+
+    let invalid = [
+        (F::Bgra8Unorm, CS::Bt2100Pq),
+        (F::Bgra8Unorm, CS::Bt2100Hlg),
+        (F::Bgra8UnormSrgb, CS::Bt2100Pq),
+        (F::Bgra8Unorm, CS::ExtendedSrgbLinear),
+        (F::Bgra8Unorm, CS::ExtendedSrgb),
+        (F::Bgra8Unorm, CS::ExtendedDisplayP3),
+        (F::Rgb10a2Unorm, CS::ExtendedSrgbLinear),
+        (F::Rgb10a2Unorm, CS::ExtendedDisplayP3),
+    ];
+    for (format, space) in invalid {
+        let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
+        surface.configure(&device, &base_config(format, space));
+        let err = pollster::block_on(scope.pop());
+        assert!(
+            err.as_ref().is_some_and(|e| e.to_string().contains("surface color space")),
+            "{format:?} + {space:?} expected validation error, got {err:?}"
+        );
+        // Active configuration must remain intact on rejected configure.
+        assert_eq!(layer.pixelFormat(), MTLPixelFormat::BGRA8Unorm);
+        assert_eq!(layer_colorspace_name(&layer).as_deref(), Some("kCGColorSpaceDisplayP3"));
+        assert!(!layer.wantsExtendedDynamicRangeContent());
+    }
+    drop(surface);
+}
+
+/// `rune_gpu::metal::set_edr_metadata` attaches HDR10, raw HDR10 SEI, and HLG `CAEDRMetadata`,
+/// rejects invalid metadata without mutating the layer, preserves metadata across HDR resizes,
+/// and clears it on `None` or return to SDR.
+#[test]
+fn metal_surface_edr_metadata_hdr10_hlg_and_clear() {
+    let (layer, surface, _adapter, device) = offscreen_surface();
+    if !objc2::available!(macos = 11.0) {
+        drop(surface);
+        return;
+    }
+    let mut cfg = base_config(wgpu::TextureFormat::Rgb10a2Unorm, wgpu::SurfaceColorSpace::Bt2100Pq);
+    surface.configure(&device, &cfg);
+    assert!(layer.EDRMetadata().is_none(), "EDRMetadata is opt-in by default");
+
+    let hdr10 = EdrMetadata::Hdr10 {
+        min_nits: 0.005,
+        max_nits: 1000.0,
+        optical_output_scale: 100.0,
+    };
+    if !super::edr_metadata_available() {
+        eprintln!("skipped CAEDRMetadata attachment assertions: CAEDRMetadata.isAvailable == false");
+        assert!(!super::set_edr_metadata(&surface, Some(hdr10)));
+        drop(surface);
+        return;
+    }
+
+    assert!(super::set_edr_metadata(&surface, Some(hdr10.clone())));
+    assert!(layer.EDRMetadata().is_some(), "HDR10 metadata attached");
+
+    // Invalid metadata returns false and leaves the attached metadata intact.
+    assert!(!super::set_edr_metadata(
+        &surface,
+        Some(EdrMetadata::Hdr10 { min_nits: 1000.0, max_nits: 500.0, optical_output_scale: 100.0 }),
+    ));
+    assert!(!super::set_edr_metadata(
+        &surface,
+        Some(EdrMetadata::Hdr10Raw {
+            display_info: Some(vec![0; 12]),
+            content_info: None,
+            optical_output_scale: 100.0,
+        }),
+    ));
+    assert!(layer.EDRMetadata().is_some(), "failed set_edr_metadata must not clear existing metadata");
+
+    // Resizing an HDR surface preserves its opt-in `EDRMetadata`.
+    cfg.width = 128;
+    cfg.height = 64;
+    surface.configure(&device, &cfg);
+    assert!(layer.EDRMetadata().is_some(), "HDR resize preserves EDRMetadata");
+
+    // Raw HDR10 SEI payloads (24-byte ST 2086 + 4-byte CTA-861.3).
+    assert!(super::set_edr_metadata(
+        &surface,
+        Some(EdrMetadata::Hdr10Raw {
+            display_info: Some(vec![0; 24]),
+            content_info: Some(vec![0; 4]),
+            optical_output_scale: 100.0,
+        }),
+    ));
+    assert!(layer.EDRMetadata().is_some());
+
+    // HLG and HLG with 8-byte ambient viewing environment (macOS 14.0+).
+    assert!(super::set_edr_metadata(&surface, Some(EdrMetadata::Hlg)));
+    assert!(layer.EDRMetadata().is_some());
+    if objc2::available!(macos = 14.0) {
+        assert!(super::set_edr_metadata(
+            &surface,
+            Some(EdrMetadata::HlgWithAmbientViewingEnvironment(vec![0; 8])),
+        ));
+        assert!(layer.EDRMetadata().is_some());
+    }
+
+    // Explicit `None` clears metadata.
+    assert!(super::set_edr_metadata(&surface, None));
+    assert!(layer.EDRMetadata().is_none());
+
+    // Switching back to SDR clears any attached HDR metadata along with EDR.
+    assert!(super::set_edr_metadata(&surface, Some(hdr10)));
+    assert!(layer.EDRMetadata().is_some());
+    surface.configure(&device, &base_config(wgpu::TextureFormat::Bgra8Unorm, wgpu::SurfaceColorSpace::Auto));
+    assert!(layer.EDRMetadata().is_none(), "returning to SDR clears stale EDRMetadata");
+    assert!(!layer.wantsExtendedDynamicRangeContent());
+    drop(surface);
+}
+
+/// Querying `display_hdr_info` on a detached layer or from a background thread returns empty
+/// `DisplayHdrInfo::default()` cleanly without panicking.
+#[test]
+fn metal_surface_display_hdr_info_detached_and_off_main_thread_is_empty() {
+    let (_layer, surface, adapter, _device) = offscreen_surface();
+    assert_eq!(surface.display_hdr_info(&adapter), wgpu::DisplayHdrInfo::default());
+
+    let bg = std::thread::spawn(move || {
+        assert!(MainThreadMarker::new().is_none(), "spawned thread is not main");
+        let info = surface.display_hdr_info(&adapter);
+        drop(surface);
+        info
+    })
+    .join()
+    .expect("background thread must not panic");
+    assert_eq!(bg, wgpu::DisplayHdrInfo::default());
+}
+
+/// `read_ns_screen_hdr_info` reads Apple `NSScreen` EDR selectors via Objective-C `msg_send!`,
+/// maps `reference == 0.0` to `None`, derives `high_dynamic_range` from `current > 1.0`, and
+/// returns `None` for objects without EDR selectors.
+#[test]
+fn metal_surface_read_ns_screen_hdr_info_maps_edr_selectors() {
+    // SAFETY: `new` on `NSObject` subclasses with no ivars.
+    let idle: Retained<IdleXdrScreen> = unsafe { msg_send![IdleXdrScreen::class(), new] };
+    let idle_info = read_ns_screen_hdr_info(&idle).expect("idle XDR screen info");
+    let idle_hr = idle_info.headroom.expect("headroom");
+    assert_eq!(idle_hr.current, Some(1.0));
+    assert_eq!(idle_hr.potential, Some(16.0));
+    assert_eq!(idle_hr.reference, None, "0.0 reference preset must map to None");
+    assert_eq!(idle_info.coarse.expect("coarse").high_dynamic_range, Some(false));
+
+    // SAFETY: `new` on `NSObject` subclass with no ivars.
+    let active: Retained<ActiveRefScreen> = unsafe { msg_send![ActiveRefScreen::class(), new] };
+    let active_info = read_ns_screen_hdr_info(&active).expect("active ref screen info");
+    let active_hr = active_info.headroom.expect("headroom");
+    assert_eq!(active_hr.current, Some(4.5));
+    assert_eq!(active_hr.potential, Some(16.0));
+    assert_eq!(active_hr.reference, Some(2.0));
+    assert_eq!(active_info.coarse.expect("coarse").high_dynamic_range, Some(true));
+
+    // Plain object without EDR selectors safely yields `None`.
+    let plain_obj = plain();
+    assert!(read_ns_screen_hdr_info(&plain_obj).is_none());
+}
+
+/// End-to-end `Surface::display_hdr_info` on a hosted `CAMetalLayer`: returns `Some(headroom)` on
+/// the main thread (e.g. `--test-threads=1`) and safely returns `DisplayHdrInfo::default()` when
+/// called from a libtest worker thread.
+#[test]
+fn metal_surface_display_hdr_info_hosted_layer_respects_main_thread_gate() {
+    let (layer, surface, adapter, _device) = offscreen_surface();
+    // SAFETY: `new` on `NSObject` subclass with no ivars.
+    let host: Retained<XdrWindowDelegate> = unsafe { msg_send![XdrWindowDelegate::class(), new] };
+    let root = CALayer::new();
+    root.setDelegate(Some(ProtocolObject::from_ref(&*host)));
+    root.addSublayer(&layer);
+
+    let info = surface.display_hdr_info(&adapter);
+    if MainThreadMarker::new().is_some() {
+        let hr = info.headroom.expect("main-thread hosted layer returns headroom");
+        assert_eq!(hr.current, Some(1.0));
+        assert_eq!(hr.potential, Some(16.0));
+        assert_eq!(hr.reference, None);
+        assert_eq!(info.coarse.expect("coarse").high_dynamic_range, Some(false));
+
+        // If AppKit is loaded in this test binary and a physical display is attached, also verify
+        // real `NSScreen.mainScreen` produces `current >= 1.0`.
+        if let Some(ns_screen_cls) = AnyClass::get(c"NSScreen") {
+            // SAFETY: main-thread gated above; `+[NSScreen mainScreen]` returns nullable `NSScreen*`.
+            let main_screen: Option<Retained<NSObject>> = unsafe { msg_send![ns_screen_cls, mainScreen] };
+            if let Some(screen) = main_screen {
+                let real = read_ns_screen_hdr_info(&screen).expect("NSScreen.mainScreen HDR info");
+                let real_current = real.headroom.and_then(|h| h.current).expect("current EDR headroom");
+                assert!(real_current >= 1.0, "expected NSScreen headroom >= 1.0, got {real_current}");
+            }
+        }
+    } else {
+        assert_eq!(info, wgpu::DisplayHdrInfo::default(), "off-main-thread query returns empty info");
+    }
+
+    drop(surface);
 }

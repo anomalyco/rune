@@ -155,3 +155,45 @@ Pass `WindowOptions { transparent: true, ..Default::default() }` via `App::windo
 - Rune clears the surface to transparent black (`[0, 0, 0, 0]`) and configures a translucent swapchain composite alpha mode (`PreMultiplied`, `PostMultiplied` with straight-alpha conversion, or `Inherit` on Vulkan; premultiplied EGL buffer compositing on GLES).
 - The hosting Android `Window` must also allow translucency for content behind it to show through: for an overlay window (such as `TYPE_ACCESSIBILITY_OVERLAY`) set `WindowManager.LayoutParams.format = PixelFormat.TRANSLUCENT` and a transparent window background; for an `Activity`, use a translucent theme (`android:windowIsTranslucent="true"`, `android:windowBackground="@android:color/transparent"`). When compositing `RuneView` over sibling Android `View`s inside the same window, call `setZOrderOnTop(true)` (or `setZOrderMediaOverlay(true)` over another `SurfaceView`) on `RuneView`.
 - `View.alpha` multiplies the whole surface layer uniformly and does not enable per-pixel surface transparency; leave `View.alpha` at `1.0` and use `WindowOptions::transparent` instead.
+
+### Android TV (D-pad / remote navigation & Leanback)
+
+Rune forwards hardware D-pad and TV remote keys from `RuneView` into its focus system so the same binary can run on phones, tablets, Android TV, and Fire TV:
+
+- **Key mapping**:
+  - `KEYCODE_DPAD_UP` / `DOWN` / `LEFT` / `RIGHT` -> `Key::Up` / `Down` / `Left` / `Right`.
+  - `KEYCODE_DPAD_CENTER` (Select/OK), `KEYCODE_ENTER`, `KEYCODE_NUMPAD_ENTER` -> `Key::Enter`.
+  - System **Back** -> `Key::Escape` (unconsumed Back exits/moves task to back via `RuneActivity`).
+  - `KEYCODE_MENU` -> `Key::ContextMenu`.
+  - `KEYCODE_MEDIA_*` (Play/Pause, Play, Pause, Stop, Next, Previous, Rewind, Fast-Forward) -> `Key::Media(...)` when opted in via `App::media_keys(true)`.
+- **2D spatial focus & cold launch**:
+  - Add `.directional_focus()` on your root or grid/shelf container (`El::directional_focus`) and mark cards/buttons `.focusable(true)`.
+  - Unhandled arrow keys move focus geometrically to the nearest reachable descendant (weighted by primary-axis distance and orthogonal alignment), auto-scroll off-screen vertical and horizontal (`scroll_x`) targets into view, skip disabled/hidden/inert elements, and stay contained inside active modals. Focused `TextEdit` inputs, sliders, and `El::focus_group` controls keep their own arrow handling.
+  - On cold launch (when nothing has focus), pressing any unmodified D-pad arrow enters the reachable `directional_focus` scope automatically — focusing an `El::autofocus()` descendant if present, else the first focusable descendant on `Down`/`Right` or the last on `Up`/`Left`. `RuneActivity` calls `runeView.requestFocus()` on startup so D-pad events arrive without a prior tap.
+  - Enable `cx.press_on_return()` (or per-control `El::press_on_return()`) so `KEYCODE_DPAD_CENTER` / `Key::Enter` invokes `on_press` on the focused control.
+- **Visible focus styling (distinct from hover)**:
+  - Use `Cx::focus_ring`, `El::focus_ring` / `focus_ring_radius`, `El::focus_fill`, and `El::focus_border` for keyboard/remote-only (`:focus-visible`) styling, or `El::on_focus_change` + `Tx::focus_visible()` for custom card elevation/scale animations.
+  - On Android TV (`UI_MODE_TYPE_TELEVISION`) and non-touch devices (`TOUCHSCREEN_NOTOUCH` without `FEATURE_TOUCHSCREEN`), `RuneView` automatically reports `Cx::touch_controls() == false` so responsive views can adapt target sizes and chrome (while still flipping to `true` dynamically if a touch event ever arrives).
+- **Leanback manifest & banner**:
+  - Supply a 320x180 px `xhdpi` landscape banner (`res/drawable-xhdpi/tv_banner.png`), mark touchscreen optional, declare `android.software.leanback` (`required="false"` for a shared phone + TV APK, or `"true"` for TV-only), and add `LEANBACK_LAUNCHER` to `dev.rune.RuneActivity`:
+
+```xml
+<uses-feature android:name="android.hardware.touchscreen" android:required="false" />
+<uses-feature android:name="android.software.leanback" android:required="false" />
+
+<application
+    android:banner="@drawable/tv_banner"
+    android:theme="@android:style/Theme.DeviceDefault.NoActionBar">
+    <activity
+        android:name="dev.rune.RuneActivity"
+        android:exported="true"
+        android:windowSoftInputMode="adjustNothing">
+        <meta-data android:name="dev.rune.lib_name" android:value="your_crate" />
+        <intent-filter>
+            <action android:name="android.intent.action.MAIN" />
+            <category android:name="android.intent.category.LAUNCHER" />
+            <category android:name="android.intent.category.LEANBACK_LAUNCHER" />
+        </intent-filter>
+    </activity>
+</application>
+```

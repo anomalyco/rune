@@ -897,3 +897,28 @@ fn accent_and_reduced_transparency_replay_dedup_and_schedule_frames() {
         [Effect::SetReducedTransparency(false), Effect::ScheduleFrame],
     );
 }
+
+#[test]
+fn touch_controls_defaults_true_replays_false_for_tv_and_dedups() {
+    let mut s = State::default();
+    assert!(s.touch_controls);
+    assert!(run(&mut s, Event::TouchControlsChanged(true)).is_empty());
+
+    assert_eq!(run(&mut s, Event::TouchControlsChanged(false)), [Effect::SetTouchControls(false)]);
+    assert!(run(&mut s, Event::TouchControlsChanged(false)).is_empty());
+
+    let _ = run(&mut s, Event::Started);
+    let _ = run(&mut s, Event::Resumed);
+    let created = run(
+        &mut s,
+        Event::SurfaceCreated { width_px: 1920, height_px: 1080, scale: 2.0, dark: true },
+    );
+    assert!(has(&created, Effect::SetTouchControls(false)));
+
+    let _ = run(&mut s, Event::Frame);
+    let _ = run(&mut s, frame_done(false, None));
+    assert_eq!(
+        run(&mut s, Event::TouchControlsChanged(true)),
+        [Effect::SetTouchControls(true), Effect::ScheduleFrame],
+    );
+}

@@ -46,6 +46,7 @@ pub struct ImageFrame<'a> {
 const BROKEN: &[u8; 1024] = include_bytes!("broken-image.rgba");
 
 thread_local! {
+    // Immutable 16x16 broken-image placeholder `Pixels` shared across runtimes on this thread.
     static BROKEN_PIXELS: Pixels = {
         let p = Pixels::new();
         p.set(16, 16, BROKEN.to_vec());

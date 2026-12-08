@@ -493,6 +493,17 @@ impl CompactCache {
         (self.final_entry.meta & VALID_BITS_MASK) == 0
     }
 
+    /// First baseline offset (from the node's top border edge) recorded by the latest valid
+    /// `PerformLayout` cache entry, if any.
+    #[inline(always)]
+    pub fn final_first_baseline(&self) -> Option<f32> {
+        if (self.final_entry.meta & FINAL_VALID_BIT) == 0 {
+            return None;
+        }
+        let b = self.final_entry.baseline_first;
+        (!b.is_nan()).then_some(b)
+    }
+
     pub fn heap_bytes(&self) -> usize {
         self.overflow.as_ref().map_or(0, |ov| {
             let oof_bytes = ov

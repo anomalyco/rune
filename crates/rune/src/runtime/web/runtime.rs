@@ -254,9 +254,9 @@ impl RuntimeCore {
     /// for the next: layout, visibility, rows shown, a selection's change) waits for the display.
     fn web_needs_event(action: &Action) -> bool {
         matches!(action, Action::Press(..) | Action::DoublePress(..) | Action::MiddlePress(..) | Action::AnyPress(..) | Action::Link(..) | Action::LinkSecondary(..)
-            | Action::SecondaryPress(..) | Action::SecondaryRepost { .. } | Action::Drag(..) | Action::DragRepeat(..) | Action::DragStart(_) | Action::DragEnd(..) | Action::EdgeDrag(..) | Action::Dismiss(_) | Action::ScrimWheelDismiss(_)
+            | Action::SecondaryPress(..) | Action::SecondaryRepost { .. } | Action::LongPress(..) | Action::LongPressDrag(..) | Action::Drag(..) | Action::DragRepeat(..) | Action::DragStart(_) | Action::DragEnd(..) | Action::EdgeDrag(..) | Action::Touch(..) | Action::Dismiss(_) | Action::ScrimWheelDismiss(_)
             | Action::FieldMenu(..) | Action::Files(_) | Action::Paste(..) | Action::ClipboardRead(..) | Action::PrimarySelectionRead(..) | Action::ClipboardFormats(..) | Action::ClipboardFormatRead(..) | Action::FileDialog(..) | Action::UserPresence(..) | Action::Key { .. }
-            | Action::KeyUp(_) | Action::Physical(..) | Action::Focus(..) | Action::FocusControl(_) | Action::Blur
+            | Action::KeyUp(_) | Action::Keymap(_) | Action::Physical(..) | Action::Focus(..) | Action::FocusControl(_) | Action::Blur
             | Action::A11y(_, crate::a11y::actions::A11yAct::CustomAction(_)))
     }
 
@@ -292,7 +292,7 @@ impl RuntimeCore {
     pub(crate) fn web_edit_context(&mut self, app: &mut dyn AppDriver, mirror: &mut Mirror) -> Option<bool> {
         let tx = &self.frame.pending;
         if self.web_release_needs_frame() || self.kbd.focus_request.is_some() || tx.blur
-            || tx.cold().is_some_and(|cold| cold.focus_to.is_some() || cold.select.is_some() || !cold.keys.is_empty()
+            || tx.cold().is_some_and(|cold| cold.focus_to.is_some() || cold.select.is_some() || !cold.keys.is_empty() || !cold.dispatch_actions.is_empty() || cold.keymap_op.is_some()
                 || cold.copy.is_some() || cold.paste || !cold.clipboard_reads.is_empty() || !cold.primary_selection_reads.is_empty() || !cold.clipboard_formats_reads.is_empty() || !cold.clipboard_format_reads.is_empty() || !cold.primary_format_reads.is_empty() || !cold.pick_reads.is_empty() || !cold.highlight_reads.is_empty()
                 || !cold.open_urls.is_empty() || !cold.open_paths.is_empty() || !cold.url_schemes.is_empty() || !cold.file_dialogs.is_empty() || !cold.shares.is_empty() || !cold.user_presence.is_empty() || !cold.frame_captures.is_empty() || !cold.after_presented.is_empty() || !cold.popups.is_empty() || cold.field_menu_resolution.is_some() || cold.popup_menu_resolution.is_some() || !cold.drop_finishes.is_empty() || cold.clear_secret || cold.full_screen.is_some()) {
             return None;
@@ -304,7 +304,8 @@ impl RuntimeCore {
         let peer = self.focused_index().and_then(|idx| self.web_credential_peer(idx));
         let test_id = self.focused_input_test_id();
         let key = self.kbd.focus.path()?;
-        Some(mirror.update_with(key, Some(access(app.states())), single_line, input_mode, autofill, peer, test_id, false))
+        let edit = access(app.states())?;
+        Some(mirror.update_with(key, Some(edit), single_line, input_mode, autofill, peer, test_id, false))
     }
 
     fn credential_scope(&self, idx: usize) -> Option<usize> {
@@ -555,21 +556,13 @@ impl RuntimeCore {
                 ))
             })
         else { return };
-        let mut tx = self.transaction(app);
-        {
-            let edit = access(app.states());
+        let Some((changed, before_sel, after_sel)) = access(app.states()).map(|edit| {
             edit.set_single_line(single_line);
             if secure && !edit.is_secure() { edit.set_secure(true); }
             if let Some(rev) = revealed_override { edit.set_revealed(rev); }
             if let Some(lhe) = line_home_end_override { edit.set_line_home_end(lhe); }
-        }
-        let before = zeroize::Zeroizing::new(access(app.states()).text.clone());
-        let before_sel = {
-            let e = access(app.states());
-            (e.anchor, e.focus)
-        };
-        {
-            let edit = access(app.states());
+            let before = zeroize::Zeroizing::new(edit.text.clone());
+            let before_sel = (edit.anchor, edit.focus);
             let prev_budget = input_budget.map(|b| {
                 let prev = edit.input_budget();
                 edit.set_input_budget(Some(b));
@@ -577,19 +570,16 @@ impl RuntimeCore {
             });
             let len = edit.text.len();
             edit.set_selection(0, len);
-            let _ = edit.paste(&text);
+            drop(edit.paste(&text));
             if let Some(prev) = prev_budget {
                 edit.set_input_budget(prev);
             }
-        }
-        let changed = before.as_str() != access(app.states()).text.as_str();
-        let after_sel = {
-            let e = access(app.states());
-            (e.anchor, e.focus)
-        };
+            (before.as_str() != edit.text.as_str(), before_sel, (edit.anchor, edit.focus))
+        }) else { return };
+        let mut tx = self.transaction(app);
         if changed {
             if let Some(cb) = change { cb(app.states(), &mut tx); }
-            access(app.states()).mark_edited();
+            if let Some(edit) = access(app.states()) { edit.mark_edited(); }
             self.commit.dirty = true;
         }
         if before_sel != after_sel {

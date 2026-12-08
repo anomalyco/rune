@@ -14,13 +14,14 @@ fn make_app<S: 'static>(
 ) -> (TypedHeadlessApp<S>, crate::AppHandle<S>, crate::native_menu::MenuGuard) {
     let app = App::new(spec);
     let handle = app.handle();
-    let (on_close_request, on_quit_request, on_close, on_quit, on_reopen, on_power, on_open_url, on_open_files) = (
+    let (on_close_request, on_quit_request, on_close, on_quit, on_reopen, on_power, on_clipboard_change, on_open_url, on_open_files) = (
         app.on_close_request,
         app.on_quit_request,
         app.on_close,
         app.on_quit,
         app.on_reopen,
         app.on_power,
+        app.on_clipboard_change,
         app.on_open_url,
         app.on_open_files,
     );
@@ -44,6 +45,7 @@ fn make_app<S: 'static>(
         keep_visible_during_quit_cleanup: false,
         on_reopen,
         on_power,
+        on_clipboard_change,
         on_open_url,
         on_open_files,
         on_services: Default::default(),

@@ -53,26 +53,27 @@ impl std::fmt::Debug for ImportedSurface {
 impl ImportedSurface {
     /// The imported GPU texture plane(s):
     /// - [`Format::Bgra`]: 1 RGB plane (`Bgra8Unorm` natively or `Rgba8Unorm` with `web-video`).
+    /// - [`Format::Rgba16Float`]: 1 half-float RGBA plane (`Rgba16Float`).
     /// - [`Format::Nv12Video`] / [`Format::Nv12Full`]: 2 planes: plane 0 is luma (`R8Unorm`,
     ///   `size()`) and plane 1 is interleaved chroma (`Rg8Unorm`, half width and height).
     pub fn planes(&self) -> &[wgpu::Texture] {
         match self.imported.frame.format {
-            Format::Bgra => &self.imported.textures[..1],
+            Format::Bgra | Format::Rgba16Float => &self.imported.textures[..1],
             Format::Nv12Video | Format::Nv12Full => &self.imported.textures[..2],
         }
     }
 
-    /// Plane 0: the sole RGB texture for [`Format::Bgra`], or the `R8Unorm` luma (Y)
-    /// plane for NV12 formats.
+    /// Plane 0: the sole RGB texture for [`Format::Bgra`] / [`Format::Rgba16Float`], or the
+    /// `R8Unorm` luma (Y) plane for NV12 formats.
     pub fn texture(&self) -> &wgpu::Texture {
         &self.imported.textures[0]
     }
 
     /// Plane 1: the `Rg8Unorm` interleaved chroma (CbCr) plane for NV12 formats, or `None` for
-    /// [`Format::Bgra`].
+    /// single-plane RGB formats ([`Format::Bgra`], [`Format::Rgba16Float`]).
     pub fn chroma(&self) -> Option<&wgpu::Texture> {
         match self.imported.frame.format {
-            Format::Bgra => None,
+            Format::Bgra | Format::Rgba16Float => None,
             Format::Nv12Video | Format::Nv12Full => Some(&self.imported.textures[1]),
         }
     }
@@ -552,10 +553,10 @@ impl SurfaceImporter {
             _ if frame.size.iter().any(|v| *v > max_dim) => {
                 return Err("video dimensions exceed this GPU device's texture limit".into());
             }
-            Source::Bytes(b) => {
-                let a = if b.format == Format::Bgra {
+            Source::Bytes(b) => match b.format {
+                Format::Bgra => {
                     #[cfg(all(target_arch = "wasm32", feature = "web-video"))]
-                    {
+                    let a = {
                         // WebGL2 lacks GL_BGRA in texSubImage2D; swizzle into Rgba8Unorm so
                         // placeholders and ByteFrames work identically on WebGPU and WebGL2.
                         let mut rgba = b.planes[0].clone();
@@ -563,21 +564,21 @@ impl SurfaceImporter {
                             px.swap(0, 2);
                         }
                         upload(device, queue, b.width, b.height, wgpu::TextureFormat::Rgba8Unorm, &rgba)
-                    }
+                    };
                     #[cfg(not(all(target_arch = "wasm32", feature = "web-video")))]
-                    {
-                        upload(device, queue, b.width, b.height, wgpu::TextureFormat::Bgra8Unorm, &b.planes[0])
-                    }
-                } else {
-                    upload(device, queue, b.width, b.height, wgpu::TextureFormat::R8Unorm, &b.planes[0])
-                };
-                let b = if b.format == Format::Bgra {
-                    a.clone()
-                } else {
-                    upload(device, queue, b.width / 2, b.height / 2, wgpu::TextureFormat::Rg8Unorm, &b.planes[1])
-                };
-                ([a, b], false, None)
-            }
+                    let a = upload(device, queue, b.width, b.height, wgpu::TextureFormat::Bgra8Unorm, &b.planes[0]);
+                    ([a.clone(), a], false, None)
+                }
+                Format::Rgba16Float => {
+                    let a = upload(device, queue, b.width, b.height, wgpu::TextureFormat::Rgba16Float, &b.planes[0]);
+                    ([a.clone(), a], false, None)
+                }
+                Format::Nv12Video | Format::Nv12Full => {
+                    let a = upload(device, queue, b.width, b.height, wgpu::TextureFormat::R8Unorm, &b.planes[0]);
+                    let c = upload(device, queue, b.width / 2, b.height / 2, wgpu::TextureFormat::Rg8Unorm, &b.planes[1]);
+                    ([a, c], false, None)
+                }
+            },
             #[cfg(all(target_arch = "wasm32", feature = "web-video"))]
             Source::WebVideo(wv) => {
                 let video = wv.video();

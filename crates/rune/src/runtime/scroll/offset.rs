@@ -152,7 +152,9 @@ impl RuntimeCore {
         for r in requests {
             any_hand |= r.hand;
             if r.anchor != ScrollAnchor::None {
-                let Some((i, to)) = self.anchor_offset(&r.key, r.y.unwrap_or(0.0), r.anchor) else { continue };
+                let Some((i, raw_to)) = self.anchor_offset(&r.key, r.y.unwrap_or(0.0), r.anchor) else { continue };
+                let max = self.scroll.scrolls.get(&self.tree.nodes[i].id).map_or(0.0, |st| st.max);
+                let to = self.snap_offset_target(i, false, raw_to, max);
                 jumps.push((self.tree.nodes[i].id, false, to, r.source, r.hand));
                 anchors.push((jumps.len() - 1, r.key, r.y.unwrap_or(0.0), r.anchor));
                 if let Some(st) = self.scroll.scrolls.get_mut(&self.tree.nodes[i].id) { st.halt(); }
@@ -163,12 +165,14 @@ impl RuntimeCore {
             if r.x.is_some() && axes.x() { self.interrupt_scroll_coast(Some((id, true))); }
             if r.y.is_some() && axes.y() { self.interrupt_scroll_coast(Some((id, false))); }
             let (view_w, view_h) = (f64::from(self.tree.nodes[i].local.w), f64::from(self.tree.nodes[i].local.h));
+            let Some((max_x, max_y)) = self.scroll.scrolls.get(&id).map(|st| (st.x.max, st.max)) else { continue };
+            let snap_x = r.x.filter(|_| axes.x()).map(|x| self.snap_offset_target(i, true, f64::from(x).max(0.0), max_x));
+            let snap_y = r.y.filter(|_| axes.y()).map(|y| self.snap_offset_target(i, false, f64::from(y).max(0.0), max_y));
             let Some(st) = self.scroll.scrolls.get_mut(&id) else { continue };
             let glide = r.glide.filter(|_| animate);
             if glide.is_some() { st.spring = glide; }
             let mut started_glide = false;
-            if let Some(x) = r.x.filter(|_| axes.x()) {
-                let to = f64::from(x).max(0.0);
+            if let Some(to) = snap_x {
                 // A glide that starts during a wheel's ease keeps the ease's speed.
                 let v = match st.x.motion { XMotion::Glide { v, .. } => v, XMotion::Wheel(c) => c.velocity() as f32, _ => 0.0 };
                 if let Some(spring) = glide && (to.min(st.x.max) - st.x.offset).abs() > 0.5 {
@@ -180,16 +184,15 @@ impl RuntimeCore {
                         st.x.offset = st.x.offset.clamp(end - reach, end + reach);
                         if (st.x.offset - before).abs() > 1e-6 { st.note_source(r.source); }
                     }
-                    st.x.motion = XMotion::Glide { v: retarget_v(spring, st.x.offset, v, end), aim: to, direct: r.hand };
+                    st.x.motion = XMotion::Glide { v: retarget_v(spring, st.x.offset, v, end), aim: to, direct: r.hand, snap: false };
                     started_glide = true;
                 } else {
                     st.x.motion = XMotion::Rest;
                     jumps.push((id, true, to, r.source, r.hand));
                 }
             }
-            if let Some(y) = r.y.filter(|_| axes.y()) {
+            if let Some(to) = snap_y {
                 st.fold_slack();
-                let to = f64::from(y).max(0.0);
                 if let Some(spring) = glide && (to.min(st.max) - st.offset).abs() > 0.5 {
                     let end = to.min(st.max);
                     if r.pre_jump {
@@ -228,7 +231,10 @@ impl RuntimeCore {
             self.commit_virtual_scroll(app, &Tx { commit: Commit::Instant, ..Tx::default() });
             self.step_scroll(0.0);
             for (j, key, at, mode) in &anchors {
-                if let Some((_, to)) = self.anchor_offset(key, *at, *mode) { jumps[*j].2 = to; }
+                if let Some((vi, raw_to)) = self.anchor_offset(key, *at, *mode) {
+                    let max = self.scroll.scrolls.get(&self.tree.nodes[vi].id).map_or(0.0, |st| st.max);
+                    jumps[*j].2 = self.snap_offset_target(vi, false, raw_to, max);
+                }
             }
             for id in self.scroll.apply_jumps(&self.tree.nodes, self.clock, &jumps) {
                 if !hand_moved.contains(&id) { hand_moved.push(id); }
@@ -532,7 +538,7 @@ impl ScrollState {
             self.note_anchor_shift(actual);
             self.note_source(crate::ScrollSource::Programmatic);
         }
-        if let ScrollMode::Glide { to: GlideTo::Offset(to) | GlideTo::OffsetDetached(to) | GlideTo::ShrunkEnd(to), .. } = &mut self.mode {
+        if let ScrollMode::Glide { to: GlideTo::Offset(to) | GlideTo::OffsetDetached(to) | GlideTo::ShrunkEnd(to) | GlideTo::Snap(to), .. } = &mut self.mode {
             *to = (*to + delta).max(0.0);
         }
     }

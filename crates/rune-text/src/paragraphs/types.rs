@@ -9,6 +9,7 @@ pub enum TextLayout {
     Single(Rc<Layout<Ink>>),
     Columns(Rc<crate::ColumnLayout>),
     Paragraphs(Rc<ParagraphLayout>),
+    Custom(Rc<crate::CustomTextLayout>),
 }
 
 impl TextLayout {
@@ -16,7 +17,7 @@ impl TextLayout {
     pub fn single(&self) -> Option<&Rc<Layout<Ink>>> {
         match self {
             TextLayout::Single(l) => Some(l),
-            TextLayout::Columns(_) | TextLayout::Paragraphs(_) => None,
+            TextLayout::Columns(_) | TextLayout::Paragraphs(_) | TextLayout::Custom(_) => None,
         }
     }
 
@@ -24,7 +25,15 @@ impl TextLayout {
     pub fn columns(&self) -> Option<&Rc<crate::ColumnLayout>> {
         match self {
             TextLayout::Columns(c) => Some(c),
-            TextLayout::Single(_) | TextLayout::Paragraphs(_) => None,
+            TextLayout::Single(_) | TextLayout::Paragraphs(_) | TextLayout::Custom(_) => None,
+        }
+    }
+
+    /// The provider-measured text geometry, when laid out by a [`crate::TextMeasurer`].
+    pub fn custom(&self) -> Option<&crate::MeasuredText> {
+        match self {
+            TextLayout::Custom(c) => Some(&c.measured),
+            TextLayout::Single(_) | TextLayout::Columns(_) | TextLayout::Paragraphs(_) => None,
         }
     }
 
@@ -33,6 +42,7 @@ impl TextLayout {
             TextLayout::Single(l) => TextFlow::Single(l),
             TextLayout::Columns(c) => TextFlow::Columns(c),
             TextLayout::Paragraphs(p) => TextFlow::Paragraphs(p),
+            TextLayout::Custom(c) => TextFlow::Custom(c),
         }
     }
 
@@ -42,12 +52,13 @@ impl TextLayout {
             TextLayout::Single(l) => Rc::as_ptr(l) as usize,
             TextLayout::Columns(c) => Rc::as_ptr(c) as usize,
             TextLayout::Paragraphs(p) => Rc::as_ptr(p) as usize,
+            TextLayout::Custom(c) => Rc::as_ptr(c) as usize,
         }
     }
 
     pub fn content_key(&self) -> Option<u64> {
         match self {
-            TextLayout::Single(_) | TextLayout::Columns(_) => None,
+            TextLayout::Single(_) | TextLayout::Columns(_) | TextLayout::Custom(_) => None,
             TextLayout::Paragraphs(p) => Some(p.whole),
         }
     }
@@ -413,6 +424,72 @@ pub enum TextFlow<'a> {
     Single(&'a Layout<Ink>),
     Columns(&'a crate::ColumnLayout),
     Paragraphs(&'a ParagraphLayout),
+    Custom(&'a crate::CustomTextLayout),
+}
+
+pub(super) fn move_line_columns(
+    cl: &crate::ColumnLayout,
+    at: usize,
+    side: parley::layout::Affinity,
+    down: bool,
+    goal: Option<f32>,
+    strict: bool,
+) -> Option<(usize, parley::layout::Affinity, f32)> {
+    let total = cl.columns.last().map_or(0, |c| c.lines.end);
+    if total == 0 {
+        return None;
+    }
+    let (idx, _) = cursor::line_for_cursor(&cl.layout, at, side)?;
+    let idx = idx.min(total - 1);
+    let src_col = cl.column_for_line(idx)?;
+    let cur = parley::editing::Cursor::from_byte_index(&cl.layout, at, side);
+    let bb = cursor_geometry(&cur, &cl.layout, 0.0);
+    let local_x = goal.map_or(bb.x0 as f32, |gx| gx - src_col.x);
+    let next_idx = if down {
+        if idx + 1 >= total {
+            return None;
+        }
+        idx + 1
+    } else if idx == 0 {
+        return (!strict).then_some((0, parley::layout::Affinity::Downstream, src_col.x + local_x));
+    } else {
+        idx - 1
+    };
+    let dst_col = cl.column_for_line(next_idx)?;
+    let m = *cl.layout.get(next_idx)?.metrics();
+    let hit = cursor::cursor_from_point_in_lines(
+        &cl.layout,
+        dst_col.lines.clone(),
+        local_x,
+        (m.block_min_coord + m.block_max_coord) * 0.5,
+    );
+    Some((hit.index(), hit.affinity(), dst_col.x + local_x))
+}
+
+impl TextFlow<'_> {
+    /// First visual line's alphabetic baseline offset from the layout's top edge in device px
+    /// (`parley::LineMetrics::baseline`), or `None` when the flow has no finite line metrics.
+    #[doc(hidden)]
+    pub fn first_baseline(self) -> Option<f32> {
+        let b = match self {
+            TextFlow::Custom(c) => c.first_baseline(),
+            TextFlow::Single(l) => l.get(0).map(|line| line.metrics().baseline),
+            TextFlow::Columns(c) => match c.columns.first() {
+                Some(col) => c.layout.get(col.lines.start).map(|line| line.metrics().baseline + col.y_offset),
+                None => c.layout.get(0).map(|line| line.metrics().baseline),
+            },
+            TextFlow::Paragraphs(p) => {
+                let first = p.paragraphs.first()?;
+                let base = if !first.shaped || first.start == first.end {
+                    p.blank_box[0]
+                } else {
+                    first.layout.get(0).map_or(p.blank_box[0], |line| line.metrics().baseline)
+                };
+                Some(first.y + base)
+            }
+        }?;
+        b.is_finite().then_some(b)
+    }
 }
 
 /// Where a point lands in a text.

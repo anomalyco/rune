@@ -59,6 +59,7 @@ impl RuntimeCore {
             | Action::PointerMove(p, _)
             | Action::PointerLockMotion(p, _)
             | Action::AtBottom(p, _)
+            | Action::ScrollSnap(p, _)
             | Action::GrowthSettled(p)
             | Action::FarFromBottom(p, _)
             | Action::VisibleRows(p, _)
@@ -82,6 +83,8 @@ impl RuntimeCore {
             | Action::DragRepeat(p, ..)
             | Action::DragStart(p)
             | Action::DragEnd(p, _)
+            | Action::LongPress(p, _)
+            | Action::LongPressDrag(p, _)
             | Action::EdgeDrag(p, _)
             | Action::Focus(p, ..)
             | Action::FieldMenu(p, ..)
@@ -119,6 +122,7 @@ impl Action {
             | Action::Intersection(..)
             | Action::VisibleRows(..)
             | Action::AtBottom(..)
+            | Action::ScrollSnap(..)
             | Action::GrowthSettled(..)
             | Action::FarFromBottom(..)
             | Action::SelectionChange(..)
@@ -156,15 +160,19 @@ impl Action {
             | Action::DragRepeat(..)
             | Action::DragStart(_)
             | Action::DragEnd(..)
+            | Action::LongPress(..)
+            | Action::LongPressDrag(..)
             | Action::EdgeDrag(..)
             | Action::Files(_)
             | Action::AppDrag(_)
             | Action::Key { .. }
             | Action::KeyUp(_)
+            | Action::Keymap(_)
             | Action::Wheel { .. }
             | Action::ScrimWheelDismiss(_)
             | Action::WheelRepost(_)
             | Action::Gesture(..)
+            | Action::Touch(..)
             | Action::Ime(_)
             | Action::FinishIme { reset_ime: false }
             | Action::KeyboardEdit { .. }
@@ -272,8 +280,11 @@ pub(in crate::runtime) fn live_only_handler(action: &Action) -> Option<&'static 
         Action::Drag(..) | Action::DragRepeat(..) => "on_drag",
         Action::DragStart(_) => "on_drag_start",
         Action::DragEnd(..) => "on_drag_end",
+        Action::LongPress(..) => "on_long_press",
+        Action::LongPressDrag(..) => "on_long_press_drag",
         Action::EdgeDrag(..) => "on_edge_drag",
-        Action::Key { .. } => "on_key",
+        Action::Key { .. } | Action::Keymap(crate::runtime::input::keymap::KeymapAction::Replay { .. }) => "on_key",
+        Action::Keymap(crate::runtime::input::keymap::KeymapAction::Dispatch(_)) => "on_action",
         Action::KeyUp(_) => "on_key_up",
         Action::Wheel { .. } | Action::WheelRepost(_)
         | Action::Gesture(_, gesture_dispatch::Gesture::TouchWheel(_)) => "on_wheel",
@@ -281,6 +292,7 @@ pub(in crate::runtime) fn live_only_handler(action: &Action) -> Option<&'static 
         Action::Gesture(_, gesture_dispatch::Gesture::Rotate(_)) => "on_rotate",
         Action::Gesture(_, gesture_dispatch::Gesture::SmartMagnify(..)) => "on_smart_magnify",
         Action::Gesture(_, gesture_dispatch::Gesture::Button { .. }) => "on_button",
+        Action::Touch(..) => "on_touch",
         Action::A11y(_, crate::a11y::actions::A11yAct::Delegate { .. }) => "on_a11y_action",
         Action::A11y(_, crate::a11y::actions::A11yAct::CustomAction(_)) => "a11y_action",
         Action::AppDrag(app_drag::AppDragAction::HoverMove { .. } | app_drag::AppDragAction::HoverLeave) => "on_payload_hover",
@@ -293,9 +305,10 @@ pub(in crate::runtime) fn action_path(action: &Action) -> Option<&str> {
     match action {
         Action::PointerMove(path, _) | Action::PointerLockMotion(path, _) | Action::DrawnLayout(path, ..) | Action::Layout(path, _) | Action::ScreenLayout(path, _) | Action::Hover(path) | Action::HoverChange(path, _) | Action::SelectionChange(path, _) | Action::Press(path, ..) | Action::DoublePress(path, ..) | Action::MiddlePress(path, ..) | Action::AnyPress(path, ..)
         | Action::Link(path, ..) | Action::LinkSecondary(path, ..) | Action::LinkHover(path, ..) | Action::SecondaryPress(path, _) | Action::Drag(path, ..) | Action::DragRepeat(path, ..) | Action::DragStart(path)
-        | Action::DragEnd(path, _) | Action::EdgeDrag(path, _) | Action::Visible(path, _) | Action::Intersection(path, _) => Some(path),
+        | Action::DragEnd(path, _) | Action::LongPress(path, _) | Action::LongPressDrag(path, _) | Action::EdgeDrag(path, _) | Action::Visible(path, _) | Action::Intersection(path, _) => Some(path),
         Action::Wheel { chain, .. } => chain.as_deref().and_then(|c| c.first()).map(String::as_str),
         Action::Gesture(chain, _) => chain.first().map(String::as_str),
+        Action::Touch(ev) => ev.path(),
         _ => None,
     }
 }
@@ -309,6 +322,7 @@ pub(super) fn handler_name(action: &Action) -> &'static str {
         Action::Dismiss(_) | Action::ScrimWheelDismiss(_) => "a modal's dismiss",
         Action::SecondaryRepost { .. } => "a modal's secondary repost",
         Action::AtBottom(..) => "on_at_bottom",
+        Action::ScrollSnap(..) => "on_scroll_snap",
         Action::GrowthSettled(..) => "on_growth_settled",
         Action::FarFromBottom(..) => "on_far_from_bottom",
         Action::VisibleRows(..) => "on_visible_rows",
@@ -336,15 +350,15 @@ pub(super) fn handler_name(action: &Action) -> &'static str {
         | Action::SelectionChange(..) | Action::Press(..) | Action::DoublePress(..) | Action::MiddlePress(..)
         | Action::AnyPress(..) | Action::Link(..) | Action::LinkSecondary(..) | Action::LinkHover(..)
         | Action::SecondaryPress(..) | Action::Drag(..) | Action::DragRepeat(..) | Action::DragStart(_)
-        | Action::DragEnd(..) | Action::EdgeDrag(..) | Action::Key { .. } | Action::KeyUp(_)
-        | Action::Wheel { .. } | Action::WheelRepost(_) | Action::Gesture(..) => "a handler",
+        | Action::DragEnd(..) | Action::LongPress(..) | Action::LongPressDrag(..) | Action::EdgeDrag(..) | Action::Key { .. } | Action::KeyUp(_) | Action::Keymap(_)
+        | Action::Wheel { .. } | Action::WheelRepost(_) | Action::Gesture(..) | Action::Touch(..) => "a handler",
     })
 }
 
 #[cfg(debug_assertions)]
 pub(super) fn stall_path(action: &Action) -> Option<&str> {
     match action {
-        Action::Dismiss(path) | Action::ScrimWheelDismiss(path) | Action::AtBottom(path, _) | Action::GrowthSettled(path) | Action::FarFromBottom(path, _) | Action::VisibleRows(path, _)
+        Action::Dismiss(path) | Action::ScrimWheelDismiss(path) | Action::AtBottom(path, _) | Action::ScrollSnap(path, _) | Action::GrowthSettled(path) | Action::FarFromBottom(path, _) | Action::VisibleRows(path, _)
         | Action::Layout(path, _) | Action::ScreenLayout(path, _) | Action::Focus(path, ..) | Action::FocusControl(path) => Some(path),
         _ => action_path(action),
     }

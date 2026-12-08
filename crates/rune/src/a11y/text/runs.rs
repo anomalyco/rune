@@ -26,10 +26,13 @@ pub(crate) struct Line {
 /// Each visual line splits at directional boundaries (`RightToLeft` runs measure positions from the
 /// run's right edge) and links sibling runs of the same visual line with `continues_line`.
 pub(crate) fn lines(layout: TextFlow<'_>, content: &str, pills: &[crate::text::PillChip], s: f32, origin: [f32; 2]) -> Vec<Line> {
+    if let TextFlow::Custom(c) = layout {
+        return custom_lines(c, content, origin);
+    }
     let mut out = Vec::new();
     let waiting = match layout {
         TextFlow::Paragraphs(pl) => pl.waiting_ascii(),
-        TextFlow::Single(_) | TextFlow::Columns(_) => None,
+        TextFlow::Single(_) | TextFlow::Columns(_) | TextFlow::Custom(_) => None,
     };
     let mut y_acc = 0.0f64;
     for p in layout.pieces() {
@@ -679,7 +682,56 @@ pub(super) fn push_piece_lines_in(
 
 /// End byte in `content` of `layout`'s last laid-out line (mapped through [`Piece::content`],
 /// plus any paragraph-ending line break), in O(1) without building every line.
+fn custom_lines(custom: &crate::text::CustomTextLayout, content: &str, origin: [f32; 2]) -> Vec<Line> {
+    custom
+        .measured
+        .lines
+        .iter()
+        .filter_map(|l| {
+            let words = content.get(l.bytes.clone())?;
+            let n = words.chars().count();
+            let mut lengths = Vec::with_capacity(n);
+            let mut positions = Vec::with_capacity(n);
+            let mut widths = Vec::with_capacity(n);
+            let line_x0 = l.clusters.first().map_or(0.0, |c| c.x.start);
+            let mut cursor_b = l.bytes.start;
+            for ch in words.chars() {
+                let len = ch.len_utf8();
+                let next_b = cursor_b + len;
+                let (cx0, cw) = l
+                    .clusters
+                    .iter()
+                    .find(|cl| cl.bytes.start <= cursor_b && cursor_b < cl.bytes.end)
+                    .map_or((0.0, 0.0), |cl| {
+                        let first_in_cluster = cl.bytes.start == cursor_b;
+                        let span_w = (cl.x.end - cl.x.start).max(0.0);
+                        (cl.x.start - line_x0, if first_in_cluster { span_w } else { 0.0 })
+                    });
+                lengths.push(len as u8);
+                positions.push(cx0.max(0.0));
+                widths.push(cw);
+                cursor_b = next_b;
+            }
+            Some(Line {
+                range: l.bytes.clone(),
+                text: None,
+                raw_offsets: None,
+                rect: [origin[0] + line_x0, origin[1] + l.top, l.full_advance.max(l.advance).max(0.0), l.height.max(0.0)],
+                lengths,
+                positions,
+                widths,
+                word_starts: rune_text::segmenter::non_complex_word_starts(words, n),
+                rtl: false,
+                continues_line: false,
+            })
+        })
+        .collect()
+}
+
 pub(super) fn layout_end_byte(layout: TextFlow<'_>, content: &str) -> Option<usize> {
+    if let TextFlow::Custom(c) = layout {
+        return c.end_byte(content);
+    }
     // Parley shapes an empty text as one space, so its caret has a line: that line ends at
     // byte 1 of nothing.
     if content.is_empty() || matches!(layout, TextFlow::Paragraphs(pl) if pl.paragraphs.is_empty()) {

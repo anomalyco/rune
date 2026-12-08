@@ -19,7 +19,7 @@ fn paste_content(e: &Value) -> Result<crate::ClipboardContent, String> {
 
 /// The longest moment a script may name: a day. A finite `1e300` would otherwise reach a
 /// `Duration::from_secs_f64` or ask for an unbounded run.
-const MAX_SCRIPT_SECS: f64 = 86_400.0;
+pub(crate) const MAX_SCRIPT_SECS: f64 = 86_400.0;
 
 #[cfg(test)]
 pub(crate) fn parse_script(list: Value) -> Vec<Ev> {
@@ -83,6 +83,10 @@ pub(crate) fn try_parse_script(list: Value) -> Result<Vec<Ev>, String> {
         }
         if e["reopen"].as_bool() == Some(true) {
             out.push(Ev { t, kind: Kind::Reopen, pos: Pos::Rel(0.0, 0.0) });
+            continue;
+        }
+        if e["clipboard_change"].as_bool() == Some(true) {
+            out.push(Ev { t, kind: Kind::ClipboardChange, pos: Pos::Rel(0.0, 0.0) });
             continue;
         }
         if let Some(power) = e["power"].as_str() {
@@ -364,9 +368,27 @@ pub(crate) fn try_parse_script(list: Value) -> Result<Vec<Ev>, String> {
             "wheel" => {
                 // One delta, unlike "scroll"'s eased swipe, with modifiers and a phase.
                 let d = |k: &str| e[k].as_f64().unwrap_or(0.0) as f32;
+                let momentum = match e.get("momentum") {
+                    None | Some(Value::Null) => false,
+                    Some(v) => v.as_bool().ok_or_else(|| "wheel \"momentum\" must be a boolean".to_owned())?,
+                };
+                let time = match e.get("time") {
+                    None | Some(Value::Null) => None,
+                    Some(v) => Some(
+                        v.as_f64()
+                            .filter(|s| s.is_finite() && *s >= 0.0)
+                            .ok_or_else(|| "wheel \"time\" must be a finite non-negative number of seconds".to_owned())?,
+                    ),
+                };
+                let phase = script_phase(&e)?;
                 gesture_at(&mut out, &pos);
-                let ev = crate::WheelEvent::new(d("dx"), d("dy")).mods(script_mods(&e)).phase(script_phase(&e)?)
-                    .precise(e["precise"].as_bool().unwrap_or(true)).notch(e["notch"].as_bool().unwrap_or(false));
+                let ev = crate::WheelEvent::new(d("dx"), d("dy"))
+                    .mods(script_mods(&e))
+                    .phase(phase)
+                    .momentum(momentum)
+                    .precise(e["precise"].as_bool().unwrap_or(true))
+                    .notch(e["notch"].as_bool().unwrap_or(false))
+                    .time(time);
                 out.push(Ev { t, kind: Kind::WheelEvent(ev), pos });
             }
             "magnify" => {
@@ -567,7 +589,7 @@ fn parse_service(spec: &Value) -> Result<(String, crate::ServiceInput), String> 
     Ok((message, input))
 }
 
-fn parse_prefer_event(spec: &Value) -> Result<PreferPrefs, String> {
+pub(crate) fn parse_prefer_event(spec: &Value) -> Result<PreferPrefs, String> {
     let obj = spec.as_object().ok_or_else(|| {
         "prefer must be a JSON object with boolean keys reduce_motion, reduce_transparency, or increase_contrast".to_owned()
     })?;
@@ -586,7 +608,7 @@ fn parse_prefer_event(spec: &Value) -> Result<PreferPrefs, String> {
     Ok(prefs)
 }
 
-fn parse_text_scale_event(spec: &Value) -> Result<f32, String> {
+pub(crate) fn parse_text_scale_event(spec: &Value) -> Result<f32, String> {
     let raw = spec.as_f64().ok_or_else(|| "text_scale must be a finite number above 0".to_owned())?;
     if !raw.is_finite() || raw <= 0.0 {
         return Err(format!("text_scale must be a finite number above 0: {raw}"));

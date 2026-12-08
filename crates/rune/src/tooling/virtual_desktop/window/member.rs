@@ -233,6 +233,11 @@ impl Member for Window {
         self.app.run_on_power(event);
     }
 
+    fn clipboard_change_hook(&mut self) {
+        if self.life.finished() { return; }
+        self.app.run_on_clipboard_change();
+    }
+
     fn apply_prefs(&mut self, prefs: crate::tooling::LivePrefs) {
         if self.life.finished() { return; }
         prefs.apply_to(self.app.rt_mut());

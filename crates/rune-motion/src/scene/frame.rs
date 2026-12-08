@@ -26,14 +26,18 @@ impl Scene {
         // node that revived and left again is a different exit, and its settle retires it then).
         for ev in self.store.events() {
             if let MotionEvent::Settled { node, prop: p, .. } = *ev {
-                if p != prop::PRESENCE.id {
+                if p != prop::PRESENCE.id && p != prop::PRESENCE_OPACITY.id {
                     continue;
                 }
                 let Some(&i) = self.index.get(&node.0) else { continue };
-                let acts = self.nodes[i as usize].phase_step(&mut self.exiting, PhaseEvent::Settle);
+                let idx = i as usize;
+                if !self.presence_settled(idx) {
+                    continue;
+                }
+                let acts = self.nodes[idx].phase_step(&mut self.exiting, PhaseEvent::Settle);
                 for act in acts {
-                    if let Act::Retire = act && !self.nodes[i as usize].retiring {
-                        self.nodes[i as usize].retiring = true;
+                    if let Act::Retire = act && !self.nodes[idx].retiring {
+                        self.nodes[idx].retiring = true;
                         self.to_remove.push(i);
                     }
                 }
@@ -41,21 +45,26 @@ impl Scene {
         }
         // An exit nobody can see is over. Presence settles at 1e-5, ~40 frames after the node
         // fades below one 8-bit step; retire it there so whatever waits on the unmount (focus,
-        // hit-testing, the next layer) doesn't wait on an invisible tail.
+        // hit-testing, the next layer) doesn't wait on an invisible tail. When a node runs a
+        // separate effects track (`prop::PRESENCE_OPACITY`), only that track drives opacity.
         let mut retire = core::mem::take(&mut self.to_remove);
         for (t, node, p) in self.store.touched_tracks() {
-            if p != prop::PRESENCE.id {
+            if p != prop::PRESENCE.id && p != prop::PRESENCE_OPACITY.id {
                 continue;
             }
             let Some(&i) = self.index.get(&node.0) else { continue };
-            if !self.nodes[i as usize].presence.exiting() || self.nodes[i as usize].retiring {
+            let idx = i as usize;
+            if !self.nodes[idx].presence.exiting() || self.nodes[idx].retiring {
+                continue;
+            }
+            if p == prop::PRESENCE.id && self.presence_opacity_track(idx).is_some() {
                 continue;
             }
             let Some(&[presence, ..]) = self.store.values_of(t) else { continue };
-            let acts = self.nodes[i as usize].phase_step(&mut self.exiting, PhaseEvent::Faded { p: presence });
+            let acts = self.nodes[idx].phase_step(&mut self.exiting, PhaseEvent::Faded { p: presence });
             for act in acts {
-                if let Act::Retire = act && !self.nodes[i as usize].retiring {
-                    self.nodes[i as usize].retiring = true;
+                if let Act::Retire = act && !self.nodes[idx].retiring {
+                    self.nodes[idx].retiring = true;
                     retire.push(i);
                 }
             }
@@ -67,6 +76,8 @@ impl Scene {
                 let idx = i as usize;
                 if (p.0 as usize) < B {
                     self.nodes[idx].tracks[p.0 as usize] = Some(tid);
+                } else if p == prop::PRESENCE_OPACITY.id {
+                    self.presence_opacity_tracks.insert(node.0, tid);
                 }
                 Self::push_changed(&mut self.nodes, &mut self.dirty_slots, self.dirty_all, idx, p);
             }
@@ -272,6 +283,9 @@ impl Scene {
                     return true;
                 }
             }
+            if self.presence_opacity_track(p as usize).is_some_and(|t| self.store.is_active(t)) {
+                return true;
+            }
             p = n.parent;
         }
         false
@@ -318,7 +332,7 @@ impl Scene {
         };
         let p = self.targets::<1>(i, prop::PRESENCE.id).map_or(1.0, |v| v[0]);
         let (at0, at1) = n.presence.pair();
-        let s = sample_fx(at0, at1, p, reduced);
+        let s = sample_fx_split(at0, at1, p, p, reduced);
         let fx_y = s[3] + s[5] * world.h;
         (world.translated(Vec2::new(s[2] + s[4] * world.w, fx_y)), world_y64 + f64::from(fx_y))
     }
@@ -356,8 +370,9 @@ impl Scene {
             }
         };
         let p = self.values(i, prop::PRESENCE.id).map_or(1.0, |v| v[0]);
+        let p_fx = self.presence_opacity_value(i, p);
         let (at0, at1) = n.presence.pair();
-        let s = sample_fx(at0, at1, p, reduced);
+        let s = sample_fx_split(at0, at1, p, p_fx, reduced);
         let own_opacity = self.values(i, prop::OPACITY.id).map_or(n.opacity, |v| v[0]);
         let own_scale = self.values(i, prop::SCALE.id).map_or(1.0, |v| v[0]);
         let own_rotation = self.values(i, prop::ROTATION.id).map_or(0.0, |v| v[0]);
@@ -409,6 +424,9 @@ impl Scene {
             if t.is_some_and(|t| self.store.is_active(t)) {
                 own_bits |= Intent::for_prop(PropId(k as u16));
             }
+        }
+        if self.presence_opacity_track(i).is_some_and(|t| self.store.is_active(t)) {
+            own_bits |= Intent::for_prop(prop::PRESENCE_OPACITY.id);
         }
         if n.path.is_some() {
             own_bits |= Intent::POSITION | Intent::SIZE;

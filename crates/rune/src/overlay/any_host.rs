@@ -412,13 +412,15 @@ impl AnyHost for OverlayHost {
                 core.native_mouse_wheel(app, delta, phase);
             }
             WindowEvent::PinchGesture { delta, phase, .. } if input_enabled => {
-                if host_events::magnify(app.rt_mut(), delta, host_events::gesture_phase(phase)) {
+                let (phase, cancelled) = host_events::gesture_step(phase);
+                if host_events::magnify(app.rt_mut(), delta, phase, cancelled) {
                     core.dirty = true;
                     core.release_frame_hold();
                 }
             }
             WindowEvent::RotationGesture { delta, phase, .. } if input_enabled => {
-                if host_events::rotate(app.rt_mut(), delta, host_events::gesture_phase(phase)) {
+                let (phase, cancelled) = host_events::gesture_step(phase);
+                if host_events::rotate(app.rt_mut(), delta, phase, cancelled) {
                     core.dirty = true;
                     core.release_frame_hold();
                 }

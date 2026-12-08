@@ -223,10 +223,29 @@ pub(crate) mod unix {
     impl ActiveWriter {
         /// Spawns a named background writer thread writing `payload` to `fd` up to `max_bytes`
         /// within `timeout`, invoking `on_done` once `write_fd_bounded` returns.
+        #[cfg_attr(not(any(test, all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))), allow(dead_code))]
         pub(crate) fn spawn<B>(
             name: &str,
             fd: OwnedFd,
             payload: B,
+            max_bytes: usize,
+            timeout: Duration,
+            on_done: impl FnOnce() + Send + 'static,
+        ) -> Option<Self>
+        where
+            B: AsRef<[u8]> + Send + 'static,
+        {
+            Self::spawn_lazy(name, fd, move || Some(payload), max_bytes, timeout, on_done)
+        }
+
+        /// Spawns a named background writer thread that resolves `produce` off the caller thread
+        /// before starting the pipe-write `timeout`, then streams the resulting bytes to `fd`. If
+        /// cancelled before resolution finishes or if `produce` returns `None`, `fd` is closed
+        /// cleanly without writing.
+        pub(crate) fn spawn_lazy<B>(
+            name: &str,
+            fd: OwnedFd,
+            produce: impl FnOnce() -> Option<B> + Send + 'static,
             max_bytes: usize,
             timeout: Duration,
             on_done: impl FnOnce() + Send + 'static,
@@ -242,7 +261,18 @@ pub(crate) mod unix {
                 .spawn(move || {
                     {
                         let _signal = SignalOnDrop(signal_done);
-                        let _ = write_fd_bounded(fd, payload.as_ref(), &worker_cancel, max_bytes, timeout);
+                        if !worker_cancel.is_cancelled()
+                            && let Some(payload) = produce()
+                            && !worker_cancel.is_cancelled()
+                        {
+                            let _ = write_fd_bounded(
+                                fd,
+                                payload.as_ref(),
+                                &worker_cancel,
+                                max_bytes,
+                                timeout,
+                            );
+                        }
                     }
                     on_done();
                 })

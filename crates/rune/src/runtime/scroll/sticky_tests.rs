@@ -364,3 +364,341 @@ fn keep_clamped_by_bottom_end_repins_stick_bottom_and_follows_new_growth() {
         assert!(rt.scroll.scrolls[&scroll_id].pinned(), "settle={settle_frames}: remains pinned after growth");
     }
 }
+
+#[test]
+fn sticky_right_clamps_before_during_and_past_containing_block() {
+    struct S {
+        pin_hits: usize,
+        under_hits: usize,
+    }
+    fn view(_: &S, _: &mut Cx<S>) -> El {
+        col().size(300.0, 200.0)
+            .child(
+                col().key("scroll").size(300.0, 200.0).scroll(ScrollSpec { stick_bottom: false }).scroll_x()
+                    .child(
+                        col().key("track").w(1200.0).h(200.0)
+                            .child(
+                                col().key("band").absolute(400.0, 0.0).w(360.0).h(80.0).pl(20.0)
+                                    .child(
+                                        el().key("pin").absolute(300.0, 0.0).size(60.0, 40.0)
+                                            .fill(Color::WHITE).sticky_right(10.0)
+                                            .on_press(|s: &mut S| s.pin_hits += 1),
+                                    )
+                                    .child(
+                                        el().key("under").absolute(0.0, 0.0).size(360.0, 80.0)
+                                            .on_press(|s: &mut S| s.under_hits += 1),
+                                    ),
+                            )
+                            .child(el().key("nan_pin").absolute(1140.0, 100.0).size(60.0, 20.0).sticky_right(f32::NAN)),
+                    ),
+            )
+            .child(el().key("no_scroll").size(50.0, 20.0).sticky_right(12.0))
+    }
+    let mut rt = Runtime::new(S { pin_hits: 0, under_hits: 0 }, view, (300.0, 200.0), Env::new(false, 1.0));
+    rt.frame(0.0);
+
+    // Before band enters the viewport: clamped to band's inner left edge (400 + 20 = 420).
+    let find = |rt: &Runtime<S>, key: &str| rt.elements().into_iter().find(|e| e.key.as_deref() == Some(key)).unwrap();
+    let pin = find(&rt, "pin");
+    assert_eq!(pin.rect[0], 420.0, "clamped to parent left padding before entering viewport");
+    assert_eq!(pin.stuck_xy, [-280.0, 0.0]);
+    assert_eq!(pin.stuck, -280.0);
+    // Non-finite inset normalizes to 0.0 (pins flush to x = 300 - 60 = 240).
+    let nan_pin = find(&rt, "nan_pin");
+    assert_eq!(nan_pin.rect[0], 240.0);
+    assert_eq!(nan_pin.stuck_xy, [-900.0, 0.0]);
+    // Without a horizontal scroll ancestor, sticky_right is a no-op.
+    let no_scroll = find(&rt, "no_scroll");
+    assert_eq!(no_scroll.stuck_xy, [0.0, 0.0]);
+    assert_eq!(no_scroll.stuck, 0.0);
+
+    // While band crosses the right edge: held 10 pt left of viewport right (300 - 10 - 60 = 230).
+    rt.update(|_, tx| tx.scroll_to_instant("scroll", 300.0, 0.0));
+    rt.frame(0.0);
+    let pin = find(&rt, "pin");
+    assert_eq!(pin.rect, [230.0, 0.0, 60.0, 40.0]);
+    assert_eq!(pin.stuck_xy, [-170.0, 0.0]);
+    assert_eq!(pin.stuck, -170.0);
+    // Stuck sticky_right wins hit-testing above its later sibling.
+    rt.pointer_down(260.0, 20.0);
+    rt.pointer_up(260.0, 20.0);
+    rt.frame(0.0);
+    assert_eq!((rt.state.pin_hits, rt.state.under_hits), (1, 0));
+    rt.pointer_down(150.0, 20.0);
+    rt.pointer_up(150.0, 20.0);
+    rt.frame(0.0);
+    assert_eq!((rt.state.pin_hits, rt.state.under_hits), (1, 1));
+
+    // At the release threshold (scroll_x = 470): rests naturally at x = 230 with zero shift.
+    rt.update(|_, tx| tx.scroll_to_instant("scroll", 470.0, 0.0));
+    rt.frame(0.0);
+    let pin = find(&rt, "pin");
+    assert_eq!(pin.rect[0], 230.0);
+    assert_eq!(pin.stuck_xy, [0.0, 0.0]);
+    assert_eq!(pin.stuck, 0.0);
+    assert!(pin.stuck_xy[0].is_sign_positive(), "zero sticky_right shift must not be -0.0");
+
+    // Past the containing block (scroll_x = 600): scrolls away leftward without pulling right.
+    rt.update(|_, tx| tx.scroll_to_instant("scroll", 600.0, 0.0));
+    rt.frame(0.0);
+    let pin = find(&rt, "pin");
+    assert_eq!(pin.rect[0], 100.0);
+    assert_eq!(pin.stuck_xy, [0.0, 0.0]);
+    assert_eq!(pin.stuck, 0.0);
+}
+
+#[test]
+fn sticky_rtl_mirrors_left_and_right_unless_unmirrored() {
+    fn view(_: &(), _: &mut Cx<()>) -> El {
+        col().key("scroll").size(300.0, 120.0).dir(crate::Direction::Rtl)
+            .scroll(ScrollSpec { stick_bottom: false }).scroll_x()
+            .child(
+                row().key("band").w(900.0).h(120.0)
+                    .child(el().key("lead").w(100.0).h(40.0).fill(Color::WHITE).sticky_left(0.0))
+                    .child(el().key("mid").w(700.0).h(40.0))
+                    .child(el().key("trail").w(100.0).h(40.0).fill(Color::WHITE).sticky_right(0.0))
+                    .child(el().key("phys_right").absolute(800.0, 40.0).size(100.0, 40.0).sticky_right(0.0).unmirrored())
+                    .child(el().key("phys_left").absolute(0.0, 40.0).size(100.0, 40.0).sticky_left(0.0).unmirrored())
+                    .child(el().key("ltr_island").dir(crate::Direction::Ltr).absolute(0.0, 80.0).size(100.0, 40.0).sticky_left(0.0)),
+            )
+    }
+    let mut rt = Runtime::new((), view, (300.0, 120.0), Env::new(false, 1.0));
+    rt.frame(0.0);
+    let find = |rt: &Runtime<()>, key: &str| rt.elements().into_iter().find(|e| e.key.as_deref() == Some(key)).unwrap();
+
+    // At RTL start (offset = 0): sticky_left rests at physical right; sticky_right pins to physical left.
+    assert_eq!((find(&rt, "lead").rect[0], find(&rt, "lead").stuck_xy), (200.0, [0.0, 0.0]));
+    assert_eq!((find(&rt, "trail").rect[0], find(&rt, "trail").stuck_xy), (0.0, [600.0, 0.0]));
+    assert_eq!((find(&rt, "phys_right").rect[0], find(&rt, "phys_right").stuck_xy), (200.0, [0.0, 0.0]));
+    assert_eq!((find(&rt, "phys_left").rect[0], find(&rt, "phys_left").stuck_xy), (0.0, [600.0, 0.0]));
+    assert_eq!((find(&rt, "ltr_island").rect[0], find(&rt, "ltr_island").stuck_xy), (200.0, [0.0, 0.0]));
+
+    // Scroll 250 pt forward in RTL (content shifts +250 right): lead sticks to right (-250), trail to left (+350).
+    rt.update(|_, tx| tx.scroll_to_instant("scroll", 250.0, 0.0));
+    rt.frame(0.0);
+    let lead = find(&rt, "lead");
+    assert_eq!((lead.rect[0], lead.stuck, lead.stuck_xy), (200.0, -250.0, [-250.0, 0.0]));
+    let trail = find(&rt, "trail");
+    assert_eq!((trail.rect[0], trail.stuck, trail.stuck_xy), (0.0, 350.0, [350.0, 0.0]));
+    assert_eq!((find(&rt, "phys_right").rect[0], find(&rt, "phys_right").stuck_xy), (200.0, [-250.0, 0.0]));
+    assert_eq!((find(&rt, "phys_left").rect[0], find(&rt, "phys_left").stuck_xy), (0.0, [350.0, 0.0]));
+    assert_eq!((find(&rt, "ltr_island").rect[0], find(&rt, "ltr_island").stuck_xy), (200.0, [-250.0, 0.0]));
+
+    // At RTL end (offset = 600): trail reaches rest at physical left (0 shift); lead holds right (-600).
+    rt.update(|_, tx| tx.scroll_to_instant("scroll", 600.0, 0.0));
+    rt.frame(0.0);
+    assert_eq!((find(&rt, "lead").rect[0], find(&rt, "lead").stuck_xy), (200.0, [-600.0, 0.0]));
+    assert_eq!((find(&rt, "trail").rect[0], find(&rt, "trail").stuck_xy), (0.0, [0.0, 0.0]));
+}
+
+#[test]
+fn two_axis_sticky_corners_paint_hit_test_shadow_and_anchor_on_both_axes() {
+    assert_eq!(std::mem::size_of::<El>(), 192);
+    assert!(std::mem::size_of::<Tx>() <= 400);
+
+    // Chaining order independence and same-axis replacement without losing the other axis.
+    let a = el().sticky_top(4.0).sticky_left(6.0);
+    let b = el().sticky_left(6.0).sticky_top(4.0);
+    assert_eq!(a.cold.sticky, b.cold.sticky);
+    let rep_y = el().sticky_top(10.0).sticky_left(20.0).sticky_bottom(5.0);
+    assert_eq!(rep_y.cold.sticky.as_deref().and_then(crate::el::Sticky::vertical), Some((StickyEdge::Bottom, 5.0, false)));
+    assert_eq!(rep_y.cold.sticky.as_deref().and_then(crate::el::Sticky::horizontal), Some((StickyEdge::Left, 20.0)));
+    let rep_x = el().sticky_top_showing(18.0).sticky_left(20.0).sticky_right(8.0);
+    assert_eq!(rep_x.cold.sticky.as_deref().and_then(crate::el::Sticky::vertical), Some((StickyEdge::Top, 18.0, true)));
+    assert_eq!(rep_x.cold.sticky.as_deref().and_then(crate::el::Sticky::horizontal), Some((StickyEdge::Right, 8.0)));
+
+    #[derive(Default)]
+    struct Hits {
+        tl: usize,
+        tr: usize,
+        br: usize,
+        under: usize,
+    }
+    const SHADOW: crate::Shadow = crate::Shadow {
+        x: 0.0, y: 2.0, blur: 4.0, spread: 0.0,
+        color: Color { r: 0.0, g: 0.0, b: 0.0, a: 1.0 },
+        inset: false,
+    };
+    fn view(_: &Hits, _: &mut Cx<Hits>) -> El {
+        col().size(300.0, 200.0)
+            .child(
+                col().key("scroll").size(300.0, 200.0).scroll(ScrollSpec { stick_bottom: false }).scroll_xy()
+                    .child(
+                        col().key("canvas").size(900.0, 600.0)
+                            .child(
+                                el().key("tl").absolute(0.0, 0.0).size(80.0, 30.0).fill(Color::WHITE)
+                                    .sticky_top(4.0).sticky_left(6.0).stuck_shadow(SHADOW)
+                                    .on_press(|h: &mut Hits| h.tl += 1),
+                            )
+                            .child(
+                                el().key("tl_zero").absolute(0.0, 0.0).size(40.0, 20.0)
+                                    .sticky_top(0.0).sticky_left(0.0).stuck_shadow(SHADOW),
+                            )
+                            .child(
+                                el().key("tr").absolute(820.0, 0.0).size(80.0, 30.0).fill(Color::WHITE)
+                                    .sticky_top(4.0).sticky_right(6.0)
+                                    .on_press(|h: &mut Hits| h.tr += 1),
+                            )
+                            .child(
+                                el().key("br").absolute(820.0, 570.0).size(80.0, 30.0).fill(Color::WHITE)
+                                    .sticky_bottom(5.0).sticky_right(6.0)
+                                    .on_press(|h: &mut Hits| h.br += 1),
+                            )
+                            .child(
+                                el().key("under").absolute(0.0, 0.0).size(900.0, 600.0)
+                                    .on_press(|h: &mut Hits| h.under += 1),
+                            ),
+                    ),
+            )
+            .child(el().key("pop").size(40.0, 20.0).anchored("tr", Side::Bottom, Align::Start, 2.0))
+    }
+    let mut rt = Runtime::new(Hits::default(), view, (300.0, 200.0), Env::new(false, 1.0));
+    rt.frame(0.0);
+    let find = |rt: &Runtime<Hits>, key: &str| rt.elements().into_iter().find(|e| e.key.as_deref() == Some(key)).unwrap();
+
+    // Horizontal-only scroll: stuck falls back to dx when dy == 0.0.
+    rt.update(|_, tx| tx.scroll_to_instant("scroll", 100.0, 0.0));
+    rt.frame(0.0);
+    let tz = find(&rt, "tl_zero");
+    assert_eq!((tz.rect[0], tz.rect[1], tz.stuck, tz.stuck_xy), (0.0, 0.0, 100.0, [100.0, 0.0]));
+
+    // Small vertical scroll while already deeply stuck horizontally keeps stuck_shadow at full alpha.
+    rt.update(|_, tx| tx.scroll_to_instant("scroll", 100.0, 2.0));
+    rt.frame(0.0);
+    let tz_idx = rt.tree.nodes.iter().position(|n| n.key.as_deref() == Some("tl_zero")).unwrap();
+    assert_eq!(rt.core().stuck_shadow_alpha(tz_idx), 1.0);
+    assert_eq!(find(&rt, "tl_zero").stuck, 2.0);
+    assert_eq!(find(&rt, "tl_zero").stuck_xy, [100.0, 2.0]);
+
+    // Diagonal scroll: all three corners hold both axes and win hit-testing over `under`.
+    rt.update(|_, tx| tx.scroll_to_instant("scroll", 200.0, 150.0));
+    rt.frame(0.0);
+    let tl = find(&rt, "tl");
+    let tr = find(&rt, "tr");
+    let br = find(&rt, "br");
+    assert_eq!((tl.rect, tl.stuck, tl.stuck_xy), ([6.0, 4.0, 80.0, 30.0], 154.0, [206.0, 154.0]));
+    assert_eq!((tr.rect, tr.stuck, tr.stuck_xy), ([214.0, 4.0, 80.0, 30.0], 154.0, [-406.0, 154.0]));
+    assert_eq!((br.rect, br.stuck, br.stuck_xy), ([214.0, 165.0, 80.0, 30.0], -255.0, [-406.0, -255.0]));
+
+    // Anchored overlay tracks both axes of the stuck top-right corner.
+    let pop = find(&rt, "pop");
+    assert_eq!(pop.rect, [214.0, 36.0, 40.0, 20.0]);
+
+    for (x, y) in [(40.0, 18.0), (254.0, 18.0), (254.0, 180.0), (150.0, 100.0)] {
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
+        rt.frame(0.0);
+    }
+    assert_eq!((rt.state.tl, rt.state.tr, rt.state.br, rt.state.under), (1, 1, 1, 1));
+}
+
+#[test]
+fn two_axis_sticky_paint_keep_and_shift_match_full_paint() {
+    fn view(_: &(), _: &mut Cx<()>) -> El {
+        col().key("scroll").size(300.0, 200.0).scroll(ScrollSpec { stick_bottom: false }).scroll_xy()
+            .child(
+                col().key("canvas").size(900.0, 600.0)
+                    .child(
+                        col().key("band").absolute(150.0, 80.0).size(420.0, 260.0)
+                            .child(
+                                row().key("corner").absolute(340.0, 0.0).size(80.0, 32.0)
+                                    .fill(Color::WHITE).sticky_top(0.0).sticky_right(0.0)
+                                    .child(el().key("badge").size(20.0, 12.0).fill(Color::BLACK)),
+                            )
+                            .child(el().key("item").absolute(10.0, 60.0).size(100.0, 40.0).fill(Color::BLACK)),
+                    )
+                    .child(
+                        el().key("trail").absolute(820.0, 400.0).size(80.0, 30.0)
+                            .fill(Color::WHITE).sticky_bottom(0.0).sticky_right(0.0),
+                    ),
+            )
+    }
+    let mut rt_copy = Runtime::new((), view, (300.0, 200.0), Env::new(false, 1.0));
+    let mut rt_fresh = Runtime::new((), view, (300.0, 200.0), Env::new(false, 1.0));
+    rt_copy.core_mut().paint.keep_mut().force_copy = true;
+    rt_copy.frame(0.0);
+    rt_fresh.core_mut().paint.keep_mut().off_once = true;
+    rt_fresh.frame(0.0);
+
+    for (step, (sx, sy)) in [
+        (0.0, 0.0),
+        (120.0, 0.0),
+        (120.0, 100.0),
+        (240.0, 180.0),
+        (450.0, 350.0),
+        (600.0, 400.0),
+        (180.0, 90.0),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        rt_copy.update(move |_, tx| tx.scroll_to_instant("scroll", sx, sy));
+        rt_fresh.update(move |_, tx| tx.scroll_to_instant("scroll", sx, sy));
+        rt_copy.frame(1.0 / 60.0);
+        rt_fresh.core_mut().paint.keep_mut().off_once = true;
+        rt_fresh.frame(1.0 / 60.0);
+
+        let a = bytemuck::cast_slice::<crate::render::Instance, u8>(&rt_copy.core().instances);
+        let b = bytemuck::cast_slice::<crate::render::Instance, u8>(&rt_fresh.core().instances);
+        assert_eq!(a, b, "step={step} ({sx},{sy}): PaintKeep instances differ from full paint");
+        assert_eq!(rt_copy.core().hit.hits, rt_fresh.core().hit.hits, "step={step}: hits differ");
+        assert_eq!(rt_copy.core().paint.drawn, rt_fresh.core().paint.drawn, "step={step}: drawn differs");
+        assert_eq!(rt_copy.core().scroll.stuck, rt_fresh.core().scroll.stuck, "step={step}: stuck differs");
+        assert_eq!(rt_copy.core().scroll.sticky_frame, rt_fresh.core().scroll.sticky_frame, "step={step}: sticky_frame differs");
+    }
+}
+
+#[test]
+fn two_axis_sticky_tracks_distinct_nested_scroll_viewports_and_exempts_both_fades() {
+    fn nested(_: &(), _: &mut Cx<()>) -> El {
+        col().key("vscroll").size(300.0, 200.0).scroll(ScrollSpec { stick_bottom: false })
+            .child(
+                col().w_full().h(700.0)
+                    .child(el().w_full().h(50.0))
+                    .child(
+                        col().key("hscroll").w(300.0).h(300.0).scroll(ScrollSpec { stick_bottom: false }).scroll_x()
+                            .child(
+                                col().w(700.0).h(300.0)
+                                    .child(el().key("pin").absolute(620.0, 0.0).size(80.0, 30.0).sticky_top(0.0).sticky_right(0.0)),
+                            ),
+                    ),
+            )
+    }
+    let mut rt = Runtime::new((), nested, (300.0, 200.0), Env::new(false, 1.0));
+    rt.frame(0.0);
+    rt.update(|_, tx| {
+        tx.scroll_to_instant("vscroll", 0.0, 120.0);
+        tx.scroll_to_instant("hscroll", 150.0, 0.0);
+    });
+    rt.frame(0.0);
+    let pin = rt.elements().into_iter().find(|e| e.key.as_deref() == Some("pin")).unwrap();
+    // Outer vscroll moved hscroll from y=50 to y=-70 -> pin sticks to y=0 (dy=+70).
+    // Inner hscroll moved pin from x=620 to x=470 -> pin sticks to x=220 (dx=-250).
+    assert_eq!(pin.rect, [220.0, 0.0, 80.0, 30.0]);
+    assert_eq!(pin.stuck_xy, [-250.0, 70.0]);
+    assert_eq!(pin.stuck, 70.0);
+
+    // Two-axis fade exemption clears both Top (slot 1) and Right (slot 2) while keeping Left (0) and Bottom (3).
+    fn faded(_: &(), _: &mut Cx<()>) -> El {
+        col().key("scroll").size(200.0, 200.0)
+            .scroll(ScrollSpec { stick_bottom: false }).scroll_xy().scroll_edge_fade(16.0)
+            .child(
+                col().size(600.0, 600.0)
+                    .child(
+                        el().key("corner").absolute(540.0, 40.0).size(40.0, 24.0)
+                            .fill(Color { r: 1.0, g: 0.0, b: 0.0, a: 1.0 })
+                            .sticky_top(0.0).sticky_right(0.0),
+                    ),
+            )
+    }
+    let mut frt = Runtime::new((), faded, (200.0, 200.0), Env::new(false, 1.0));
+    frt.frame(0.0);
+    frt.update(|_, tx| tx.scroll_to_instant("scroll", 100.0, 100.0));
+    frt.frame(0.0);
+    let fill = frt.instances.iter().find(|p| p.fill[0] > 0.99 && p.fill[1] == 0.0).unwrap();
+    let widths = crate::render::unpack_fade(fill.fade).0;
+    assert_eq!(widths[1], 0.0, "top sticking edge must be exempt from scroll_edge_fade");
+    assert_eq!(widths[2], 0.0, "right sticking edge must be exempt from scroll_edge_fade");
+    assert!((widths[0] - 16.0).abs() < 0.05, "left non-sticking edge keeps fade: {widths:?}");
+    assert!((widths[3] - 16.0).abs() < 0.05, "bottom non-sticking edge keeps fade: {widths:?}");
+}

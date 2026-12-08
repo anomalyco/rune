@@ -439,7 +439,9 @@ unsafe extern "system" fn native_on_revision_changed(
 ) {
     jni_guard((), || {
         if revision > 0 {
-            CLIPBOARD_REVISION.store(revision as u64, Ordering::Release);
+            let rev = revision as u64;
+            CLIPBOARD_REVISION.store(rev, Ordering::Release);
+            crate::clipboard::watch::notify_external_revision(rev);
         }
     })
 }

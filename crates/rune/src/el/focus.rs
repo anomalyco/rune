@@ -1,5 +1,8 @@
 //! What `El` holds for focus and keys: `FocusSpec`, kept behind `Cold` because most elements set none of it.
 
+mod modal;
+mod ring;
+
 use std::rc::Rc;
 
 use crate::color::Color;
@@ -50,8 +53,12 @@ pub(crate) struct FocusSpec {
     pub flat_within: bool,
     /// `focus_visible_within_ring`: the within ring shows only while the keyboard put focus there.
     pub within_keyboard: bool,
-    /// [`crate::El::focus_ring_for`]: `ring` shows while the keyboard has the element with this key focused.
+    /// [`crate::El::focus_ring_for`]: `ring` shows while the element with this key has focus.
     pub ring_for: Option<Rc<str>>,
+    /// [`crate::El::focus_ring_always`]: explicit `ring` shows on pointer and programmatic focus too.
+    pub ring_always: bool,
+    /// [`crate::El::focus_within_ring_except`]: descendant keys excluded from showing this element's within ring.
+    pub ring_except: Vec<Rc<str>>,
     /// `default_button`: Return presses it.
     pub default: bool,
     /// [`crate::El::press_on_return`]: Return presses this element while it has focus.
@@ -114,6 +121,8 @@ impl crate::cold::Empty for FocusSpec {
         flat_within: false,
         within_keyboard: false,
         ring_for: None,
+        ring_always: false,
+        ring_except: Vec::new(),
         default: false,
         press_on_return: false,
         highlight: None,
@@ -397,6 +406,13 @@ impl El {
     /// handler) move focus to the nearest reachable focusable control in that direction inside
     /// this scope, preferring candidates overlapping along the perpendicular band and staying put
     /// without wrapping when no candidate exists in that direction.
+    ///
+    /// When nothing currently has focus, an unhandled unmodified arrow key enters the nearest
+    /// reachable `directional_focus` scope (preferring an `El::autofocus` descendant, else the
+    /// first focusable descendant on `Down`/`Right` or the last on `Up`/`Left`), enabling
+    /// cold-launch D-pad and TV remote navigation. Pair with
+    /// [`Cx::press_on_return`](crate::Cx::press_on_return) or [`El::press_on_return`] so remote
+    /// Select / `Enter` activates focused controls.
     ///
     /// Nested `directional_focus` containers search the innermost scope first and fall through to
     /// an enclosing `directional_focus` container at an edge, stopping at modal and inert
@@ -744,244 +760,6 @@ impl El {
     /// its first Tab stop, or itself under [`Cx::web_focus`](crate::Cx::web_focus).
     pub fn autofocus(mut self) -> Self {
         self.cold_mut().focus.autofocus = true;
-        self
-    }
-    /// Keyboard-only ring, on this element or a visual child of the focused control. A
-    /// control with no ring of its own draws the default one (see [`El::no_focus_ring`]).
-    pub fn focus_ring(mut self, width: f32, offset: f32, color: Color) -> Self {
-        self.cold_mut().focus.ring = Some(Outline { width, offset, color });
-        self.cold_mut().focus.within = false;
-        self.cold_mut().focus.within_keyboard = false;
-        self.cold_mut().focus.ring_off = false;
-        self.cold_mut().focus.ring_for = None;
-        self
-    }
-    /// Explicit outer corner radius in points for this element's focus ring, independent of its
-    /// own [`El::radius`] or [`El::corners`].
-    ///
-    /// When unset, a focus ring derives concentric radii from the element's own corner radii plus
-    /// its offset and width. Setting `focus_ring_radius` overrides that for any focus ring painted
-    /// on this element (the default ring, [`El::focus_ring`], [`El::focus_within_ring`],
-    /// [`El::focus_visible_within_ring`] and [`El::focus_ring_for`]), while leaving
-    /// [`El::outline`] unaffected. Negative and non-finite values clamp to `0.0`, and
-    /// [`El::continuous_corners`] applies to positive radii.
-    ///
-    /// ```
-    /// use rune::{Color, El, el};
-    ///
-    /// let _row: El = el()
-    ///     .size(160.0, 32.0)
-    ///     .radius(4.0)
-    ///     .focusable(true)
-    ///     .focus_ring(2.0, 2.0, Color { r: 0.0, g: 0.62, b: 1.0, a: 1.0 })
-    ///     .focus_ring_radius(8.0);
-    /// ```
-    pub fn focus_ring_radius(mut self, radius: f32) -> Self {
-        self.cold_mut().focus.ring_radius = Some(if radius.is_finite() { radius.max(0.0) } else { 0.0 });
-        self
-    }
-    /// A ring drawn while focus is on this element or anywhere inside it, whether the pointer or
-    /// the keyboard put it there, as CSS `:focus-within` draws a text field's box: e.g.
-    /// `focus_within_ring(1.0, -1.0, c)` for `outline: 1px solid; outline-offset: -1px`, a ring
-    /// just inside the border box. It isn't a Tab stop by itself.
-    pub fn focus_within_ring(mut self, width: f32, offset: f32, color: Color) -> Self {
-        self.cold_mut().focus.ring = Some(Outline { width, offset, color });
-        self.cold_mut().focus.within = true;
-        self.cold_mut().focus.within_keyboard = false;
-        self.cold_mut().focus.ring_off = false;
-        self.cold_mut().focus.ring_for = None;
-        self
-    }
-    /// [`El::focus_within_ring`] that shows only while the keyboard put focus on this element or
-    /// inside it (a Tab, an arrow, `Tx::focus` with a ring), as a web field's own keyboard-focus
-    /// ring does: not for a click, a focus handed over without a ring, or the window coming back
-    /// to the front with focus where it was. A text field's frame (a prompt's) takes it.
-    pub fn focus_visible_within_ring(mut self, width: f32, offset: f32, color: Color) -> Self {
-        self = self.focus_within_ring(width, offset, color);
-        self.cold_mut().focus.within_keyboard = true;
-        self
-    }
-    /// A keyboard-only ring drawn on this element while the element keyed `key` (the last part of
-    /// its path) has focus, as a CSS sibling's `:has(:focus-visible) ~ ::after` ring: a scroll
-    /// region's ring drawn by an overlay painted after the header and the dock that cover the
-    /// region's own edges. Give the focused element [`El::no_focus_ring`]. This element isn't a
-    /// Tab stop by itself.
-    pub fn focus_ring_for(mut self, key: impl Into<String>, width: f32, offset: f32, color: Color) -> Self {
-        self = self.focus_ring(width, offset, color);
-        self.cold_mut().focus.ring_for = Some(Rc::from(key.into()));
-        self
-    }
-    /// While focus is on this element or anywhere inside it, from the pointer or the keyboard,
-    /// it draws none of its [`El::box_shadow`]s and no [`El::hover`] fill, as a CSS field whose
-    /// `:focus-within` rule sets `box-shadow: none` and whose hover rule is
-    /// `:not(:focus-within)`: the [`El::focus_within_ring`] stands in for its raised edge.
-    pub fn focus_within_flat(mut self) -> Self {
-        self.cold_mut().focus.flat_within = true;
-        self
-    }
-    /// No focus ring: not the default one, and not one set with [`El::focus_ring`]. A control
-    /// that shows focus its own way (a fill, an outline it animates) sets it on itself or on
-    /// the child that would draw the ring.
-    ///
-    /// Without it, a `focusable` element focused from the keyboard draws the default ring when
-    /// neither it nor a child (short of another focusable) sets `focus_ring`: the view's
-    /// [`Cx::focus_ring`](crate::Cx::focus_ring), else AppKit's, 3 points wide in
-    /// [`Cx::focus_color`](crate::Cx::focus_color), just outside its border box, following
-    /// its corner radii. Text fields, focused links, `focus_highlight` rows and the items of a `menu`,
-    /// `listbox`, `list`, `tree` or `grid` group draw none, as in AppKit: their caret,
-    /// highlight or selection shows focus.
-    pub fn no_focus_ring(mut self) -> Self {
-        self.cold_mut().focus.ring = None;
-        self.cold_mut().focus.within = false;
-        self.cold_mut().focus.ring_off = true;
-        self
-    }
-    /// Trap focus and make the background inert while mounted. Escape requests dismissal.
-    ///
-    /// Accessibility follows WAI-ARIA 1.2 and Chromium: only `dialog` and `alertdialog` modals
-    /// (including a plain `group` box, which resolves to `dialog` when modal) report the `modal`
-    /// state and hide everything outside them from assistive technology. An anchored modal whose
-    /// role is a popup role (`menu`, `listbox`, `tree`, `grid`, or `treegrid`) omits the
-    /// `modal` state and keeps its anchor trigger (and any enclosing outer modal holding that
-    /// trigger) in the accessibility tree and web mirror—readable with its `expanded`,
-    /// `has_popup`, and `controls` states, and inert to assistive actions—while pointer and
-    /// keyboard input stay blocked outside the modal.
-    pub fn modal<S: 'static>(mut self, click_outside: bool, dismiss: impl Fn(&mut S) + 'static) -> Self {
-        self.handlers.modal = Some(ModalSpec { outside: click_outside, wheel_outside: false, secondary_repost: None, scope: None,
-            dismiss: Some(Rc::new(move |s, _| dismiss(downcast::<S>(s)))) });
-        self
-    }
-    /// [`El::modal`] whose dismissal gets the change's [`Tx`]: a dialog that closes at once
-    /// (`tx.instant()`), say.
-    pub fn modal_tx<S: 'static>(mut self, click_outside: bool, dismiss: impl Fn(&mut S, &mut Tx) + 'static) -> Self {
-        self.handlers.modal = Some(ModalSpec { outside: click_outside, wheel_outside: false, secondary_repost: None, scope: None,
-            dismiss: Some(Rc::new(move |s, tx| dismiss(downcast::<S>(s), tx))) });
-        self
-    }
-    /// Trap focus and make the background inert while mounted, with no Escape or outside-click
-    /// dismissal (as HTML's `<dialog closedby="none">`): the modal's own controls close it.
-    pub fn modal_trap(mut self) -> Self {
-        self.handlers.modal = Some(ModalSpec { outside: false, wheel_outside: false, secondary_repost: None, scope: None, dismiss: None });
-        self
-    }
-    /// Escape closes this open surface, wherever focus is, as a web popover's light dismiss:
-    /// `f` runs for an unmodified Escape, once per press, that the focused element's own key
-    /// handlers (`on_key_preview`, `on_key`, `on_input_key`) passed on, before a focused field's
-    /// blur, a modal's dismissal or the window's `on_key`, unless an input method is composing.
-    /// The topmost such surface hears it; one behind an open modal doesn't (the modal's Escape
-    /// comes first), one inside it does. Focus inside goes back to the trigger
-    /// ([`El::focus_return`]). rune-kit's `Popover` gives its content one from its close callback.
-    pub fn on_escape<S: 'static>(mut self, f: impl Fn(&mut S, &mut Tx) + 'static) -> Self {
-        self.handlers.on_escape = Some(Rc::new(move |s, tx| f(downcast::<S>(s), tx)));
-        self
-    }
-    /// Like [`El::on_escape`], but preserves any previously installed escape handler on this
-    /// element instead of overwriting it.
-    ///
-    /// When no handler is installed yet, behaves identically to [`El::on_escape`] with zero extra
-    /// `Rc` indirection. When a handler is already installed, runs the previously installed handler
-    /// first and `f` second, reborrowing state across both layers and meeting [`Tx::live_only`] /
-    /// [`Tx::local_only`] flags.
-    pub fn chain_on_escape<S: 'static>(mut self, f: impl Fn(&mut S, &mut Tx) + 'static) -> Self {
-        let h = &mut *self.handlers;
-        h.on_escape = Some(match h.on_escape.take() {
-            Some(prev) => Rc::new(move |mut s, tx| {
-                prev(s.reborrow(), tx);
-                let flags = super::handlers::take_chain_flags(tx);
-                f(downcast::<S>(s), tx);
-                super::handlers::merge_chain_flags(tx, flags);
-            }),
-            None => Rc::new(move |s, tx| f(downcast::<S>(s), tx)),
-        });
-        self
-    }
-    /// Keyboard layer for an open popup while another element keeps focus.
-    ///
-    /// At most one key layer is active: the last mounted, non-exiting, input-reachable element in
-    /// tree order (layers inside an [`El::inert`] subtree or behind an active modal are inactive).
-    /// When focus is outside the active layer, key-down events route to `f` first (before
-    /// [`El::on_key_preview`], [`El::on_key`], text editing, button Space/Return, Tab and scroll):
-    /// returning `true` consumes the key, while `false` falls through to normal focused routing.
-    /// When focus is inside the layer, normal focused routing runs inside the layer with `f` at
-    /// the layer boundary. Does not make this element focusable or a Tab stop.
-    pub fn key_layer<S: 'static>(mut self, f: impl Fn(&mut S, &crate::KeyEvent, &mut Tx) -> bool + 'static) -> Self {
-        self.handlers.key_layer = Some(Rc::new(move |s, key, tx| f(downcast::<S>(s), key, tx)));
-        self
-    }
-    /// Key-up counterpart to [`El::key_layer`]: receives key releases first when focus is outside
-    /// the active key layer, or at the layer boundary after handlers inside the layer when focus
-    /// is inside it. Returning `true` consumes the release; `false` falls through.
-    pub fn key_layer_up<S: 'static>(mut self, f: impl Fn(&mut S, &crate::KeyEvent, &mut Tx) -> bool + 'static) -> Self {
-        self.handlers.key_layer_up = Some(Rc::new(move |s, key, tx| f(downcast::<S>(s), key, tx)));
-        self
-    }
-    pub fn modal_click_outside(mut self, enabled: bool) -> Self {
-        if let Some(h) = self.handlers.get_mut_if_some() && let Some(m) = &mut h.modal { m.outside = enabled; }
-        self
-    }
-    /// Dismiss this modal on a non-momentum wheel event outside its scope and route that wheel
-    /// to what lies beneath once the modal closes (as AppKit's `NSPopoverBehaviorTransient` and
-    /// GTK's `GtkPopover` do).
-    ///
-    /// Off by default: outside wheels are swallowed while the modal is open. Only applies to a
-    /// dismissible modal ([`El::modal`] or [`El::modal_tx`]); ignored on [`El::modal_trap`] and
-    /// non-modals. If the dismissal callback leaves the modal open or replaces it with another
-    /// modal, the reposted wheel is dropped.
-    ///
-    /// ```
-    /// use rune::{El, col};
-    ///
-    /// struct App { open: bool }
-    /// let _popover: El = col()
-    ///     .role("dialog")
-    ///     .label("Options")
-    ///     .modal(true, |s: &mut App| s.open = false)
-    ///     .modal_wheel_outside(true);
-    /// ```
-    pub fn modal_wheel_outside(mut self, enabled: bool) -> Self {
-        if let Some(h) = self.handlers.get_mut_if_some() && let Some(m) = &mut h.modal { m.wheel_outside = enabled; }
-        self
-    }
-    /// Override whether a secondary press (right-click) outside this dismissible modal reposts
-    /// to what lies beneath once the modal closes.
-    ///
-    /// When unset (the default), Rune follows Chrome's per-OS policy: menu modals (`role("menu")`
-    /// on the modal or a direct child) dismiss and repost on Windows, and dismiss and swallow on
-    /// macOS, Linux and web; non-menu modals dismiss and swallow everywhere. Setting `true` opts
-    /// into dismiss-and-repost on every platform (for single-click context-menu retargeting on
-    /// Linux, macOS and web); setting `false` suppresses reposting even on Windows.
-    ///
-    /// Only applies when outside clicks can dismiss the modal ([`El::modal`] or [`El::modal_tx`]
-    /// with `click_outside == true`); ignored on [`El::modal_trap`], `click_outside == false` and
-    /// non-modals. If the dismissal callback leaves the modal open or replaces it with another
-    /// modal, the reposted press is dropped.
-    ///
-    /// ```
-    /// use rune::{El, col};
-    ///
-    /// struct App { open: bool }
-    /// let _menu: El = col()
-    ///     .role("menu")
-    ///     .modal(true, |s: &mut App| s.open = false)
-    ///     .modal_secondary_repost(true);
-    /// ```
-    pub fn modal_secondary_repost(mut self, repost: bool) -> Self {
-        if let Some(h) = self.handlers.get_mut_if_some() && let Some(m) = &mut h.modal {
-            m.secondary_repost = Some(repost);
-        }
-        self
-    }
-    /// Scope this modal's isolation to the container keyed `host` (nearest enclosing ancestor of
-    /// the modal or its anchor first, then any live match). Only content inside `host` outside
-    /// this modal becomes inert (pointer, hover, keyboard, `key_layer`, and accessibility);
-    /// controls outside `host` stay live, while Tab traps inside the modal once focus is in it.
-    /// An enclosing whole-window modal still takes precedence. Empty or unresolved `host` falls
-    /// back to whole-window isolation. Ignored on non-modals.
-    pub fn modal_scope(mut self, host: impl Into<String>) -> Self {
-        if let Some(h) = self.handlers.get_mut_if_some() && let Some(m) = &mut h.modal {
-            let key = host.into();
-            m.scope = (!key.is_empty()).then_some(key);
-        }
         self
     }
 }

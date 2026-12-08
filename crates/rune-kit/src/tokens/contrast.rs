@@ -211,6 +211,12 @@ impl Kit {
     pub(crate) fn text_floor(&self) -> f32 {
         self.text_floors().0
     }
+
+    /// Whether this kit was derived with [`Kit::increased_contrast`].
+    #[inline]
+    pub fn is_increased_contrast(&self) -> bool {
+        self.metrics.increased_contrast
+    }
 }
 
 #[cfg(test)]

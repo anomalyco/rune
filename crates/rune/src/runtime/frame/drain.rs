@@ -143,7 +143,7 @@ impl RuntimeCore {
             }
             // State may have requested focus on a newly mounted field. Resolve the new tree before
             // routing this frame's text, not after it has gone to the previous field.
-            let routed = matches!(&action, Action::Key { .. } | Action::KeyUp(_) | Action::Physical(..) | Action::Ime(_) | Action::FinishIme { .. } | Action::KeyboardEdit { .. } | Action::KeyboardClosed(_) | Action::Paste(..) | Action::Files(_) | Action::SecondaryRepost { .. } | Action::WheelRepost(_));
+            let routed = matches!(&action, Action::Key { .. } | Action::KeyUp(_) | Action::Keymap(_) | Action::Physical(..) | Action::Ime(_) | Action::FinishIme { .. } | Action::KeyboardEdit { .. } | Action::KeyboardClosed(_) | Action::Paste(..) | Action::Files(_) | Action::SecondaryRepost { .. } | Action::WheelRepost(_));
             if routed {
                 self.latch_playground(app, tx);
                 self.latch_focus(tx);
@@ -217,7 +217,7 @@ impl RuntimeCore {
             if matches!(action, Action::Layout(..) | Action::ScreenLayout(..) | Action::DrawnLayout(_, _, false) | Action::VisibleRows(..)) {
                 *ran_layout |= self.run_action(app, action, press_activation, tx).ran;
             } else {
-                let observer = matches!(action, Action::DrawnLayout(..) | Action::Visible(..) | Action::Intersection(..) | Action::AtBottom(..) | Action::GrowthSettled(..) | Action::FarFromBottom(..));
+                let observer = matches!(action, Action::DrawnLayout(..) | Action::Visible(..) | Action::Intersection(..) | Action::AtBottom(..) | Action::ScrollSnap(..) | Action::GrowthSettled(..) | Action::FarFromBottom(..));
                 #[cfg(debug_assertions)]
                 let checks = self.frame.live_checks();
                 if matches!(action, Action::Physical(crate::PhysicalInput::Modifiers(_), _, _)) {
@@ -239,6 +239,22 @@ impl RuntimeCore {
             }
             if self.commit.panic.caught_in_frame() {
                 break;
+            }
+            if self.has_raw_touch_replay() {
+                self.flush_raw_touch_replay(
+                    app,
+                    tx,
+                    ran,
+                    ran_shared,
+                    why,
+                    handler_ran,
+                    drag_cancelled,
+                    #[cfg(debug_assertions)]
+                    ran_other,
+                );
+                if self.commit.panic.caught_in_frame() {
+                    break;
+                }
             }
             self.run_pick_reads(app, tx);
             if self.commit.panic.caught_in_frame() {
@@ -312,7 +328,7 @@ impl RuntimeCore {
                 !c.rt.commit.panic.caught_in_frame()
                     && (*c.handler_ran
                         || c.tx.request_poll
-                        || c.tx.cold().is_some_and(|cold| !cold.keys.is_empty())
+                        || c.tx.cold().is_some_and(|cold| !cold.keys.is_empty() || !cold.dispatch_actions.is_empty() || cold.keymap_op.is_some() || cold.cancel_pending_key_sequence)
                         || (c.rt.frame.queue.has_input() && !c.rt.files_held()))
             },
             |c, _| {
@@ -346,6 +362,7 @@ impl RuntimeCore {
                 for ev in c.tx.take_cold(|cold| &mut cold.keys) {
                     c.rt.key(ev);
                 }
+                c.rt.latch_keymap(c.tx);
                 let mut drag_cancelled = c.rt.flush_cancel_pointer(
                     c.app,
                     c.tx,

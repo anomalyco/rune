@@ -371,7 +371,7 @@ pub(super) fn register_system_cjk_ids(
 #[derive(Default)]
 pub(crate) struct Fallbacks {
     /// The families registered from the app's initial font slices, deduplicated in registration order.
-    own_families: Vec<FamilyId>,
+    pub(crate) own_families: Vec<FamilyId>,
     /// Characters already looked up (Windows: each asked of DirectWrite once).
     asked: std::collections::HashSet<char>,
     /// The locales the system's CJK fonts were looked up for (Windows), or whether they were
@@ -565,7 +565,7 @@ impl TextSystem {
     /// its text falls back to, once, so a missing family draws in the system's font, not
     /// nothing (`load_fallbacks` loads nothing for Latin text). Run where the slots are set.
     pub(crate) fn load_slot_fallbacks(&mut self) {
-        if !system_fonts_enabled() {
+        if !self.allows_system_fonts() {
             return;
         }
         let collection = &mut self.font_cx.collection;

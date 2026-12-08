@@ -565,11 +565,16 @@ impl FileDiff {
         Some((i64::from(t.len()) - added + removed).clamp(0, i64::from(u32::MAX)) as u32)
     }
 
+    /// How many lines the new side has, when stored.
+    pub(crate) fn new_len(&self) -> Option<u32> {
+        self.new_text.as_deref().map(Source::len)
+    }
+
     /// Calls `f` with every code line this file can display (its hunk lines and, when expandable,
-    /// its stored old and new texts). Files with no hunks display only a note row, so `f` is not
-    /// called for them.
-    pub(crate) fn for_each_line<'a>(&'a self, mut f: impl FnMut(&'a str)) {
-        if self.hunks.is_empty() {
+    /// its stored old and new texts). Files with no hunks display only a note row unless
+    /// `include_zero_hunk` is set (while editing in place).
+    pub(crate) fn for_each_line<'a>(&'a self, include_zero_hunk: bool, mut f: impl FnMut(&'a str)) {
+        if self.hunks.is_empty() && !include_zero_hunk {
             return;
         }
         for h in &self.hunks {

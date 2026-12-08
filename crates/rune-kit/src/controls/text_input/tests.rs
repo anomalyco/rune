@@ -665,3 +665,85 @@ fn caret_style_reaches_all_kit_text_fields() {
         assert!(rt.animating, "{path} pulse should animate continuously");
     }
 }
+
+#[test]
+fn kit_text_controls_on_edit_opt_edits_some_and_drops_none() {
+    struct State {
+        ti: Option<TextEdit>,
+        ta: Option<TextEdit>,
+        tf: Option<TextEdit>,
+        fb: Option<TextEdit>,
+        ce: Option<TextEdit>,
+        snap: TextEdit,
+        steps: usize,
+    }
+    fn view(s: &State, _: &mut Cx<State>) -> El {
+        let k = Kit::neutral(true);
+        col()
+            .size(320.0, 420.0)
+            .child(
+                TextInput::new(s.ti.as_ref().unwrap_or(&s.snap))
+                    .on_edit_opt(|s: &mut State| s.ti.as_mut())
+                    .build(&k)
+                    .key("ti"),
+            )
+            .child(
+                TextArea::new(s.ta.as_ref().unwrap_or(&s.snap))
+                    .on_edit_opt(|s: &mut State| s.ta.as_mut())
+                    .build(&k)
+                    .key("ta"),
+            )
+            .child(
+                TextField::new("Label", s.tf.as_ref().unwrap_or(&s.snap))
+                    .on_edit_opt(|s: &mut State| s.tf.as_mut())
+                    .build(&k)
+                    .key("tf"),
+            )
+            .child(
+                crate::FindBar::new(s.fb.as_ref().unwrap_or(&s.snap))
+                    .on_edit_opt(|s: &mut State| s.fb.as_mut())
+                    .on_step(|s: &mut State, _, _| s.steps += 1)
+                    .build(&k)
+                    .key("fb"),
+            )
+            .child(
+                crate::CodeEditor::new(s.ce.as_ref().unwrap_or(&s.snap))
+                    .on_edit_opt(|s: &mut State| s.ce.as_mut())
+                    .build(&k)
+                    .key("ce"),
+            )
+    }
+    let mut ti = TextEdit::new("ok");
+    ti.focused = true;
+    ti.set_caret(2);
+    let mut rt = Runtime::new(
+        State {
+            ti: Some(ti),
+            ta: Some(TextEdit::new("a")),
+            tf: Some(TextEdit::new("b")),
+            fb: Some(TextEdit::new("q")),
+            ce: Some(TextEdit::new("fn main() {}")),
+            snap: TextEdit::new("snap"),
+            steps: 0,
+        },
+        view,
+        (320.0, 420.0),
+        Env::new(true, 1.0),
+    );
+    rt.frame(0.0);
+    rt.key(rune::KeyEvent { key: rune::Key::Text("!".into()), mods: rune::Mods::default() });
+    rt.frame(0.0);
+    assert_eq!(rt.state.ti.as_ref().unwrap().text, "ok!");
+
+    rt.state.ti = None;
+    rt.state.ta = None;
+    rt.state.tf = None;
+    rt.state.fb = None;
+    rt.state.ce = None;
+    rt.key(rune::KeyEvent { key: rune::Key::Text("?".into()), mods: rune::Mods::default() });
+    rt.paste("dropped");
+    rt.frame(0.0);
+    assert_eq!(rt.state.snap.text, "snap");
+    assert!(!rt.state.snap.focused);
+    assert_eq!(rt.state.steps, 0);
+}

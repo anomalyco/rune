@@ -80,6 +80,7 @@ impl RuntimeCore {
                     | Action::Intersection(..)
                     | Action::VisibleRows(..)
                     | Action::AtBottom(..)
+                    | Action::ScrollSnap(..)
                     | Action::GrowthSettled(..)
                     | Action::FarFromBottom(..)
             ))
@@ -166,7 +167,7 @@ impl RuntimeCore {
                     Action::HoverChange(..) | Action::LinkHover(..) | Action::HoverFocus(..)
                         | Action::Layout(..) | Action::ScreenLayout(..) | Action::DrawnLayout(..)
                         | Action::Visible(..) | Action::Intersection(..) | Action::VisibleRows(..)
-                        | Action::AtBottom(..) | Action::FarFromBottom(..)
+                        | Action::AtBottom(..) | Action::ScrollSnap(..) | Action::FarFromBottom(..)
                         | Action::SelectionChange(..)
                 ) || (!q.input && matches!(q.action, Action::Hover(..)))
                 {
@@ -275,10 +276,11 @@ impl RuntimeCore {
         if catch_up > 0.0 { self.catch_up_motion(catch_up); }
         self.motion.keep_loops_on_clock(&self.scene, self.t, self.clock, self.time_scale, dt);
         let (polled, due) = self.frame.begin_frame_poll(self.clock);
-        let due_touch = self.pointer.touch_hold_deadline().is_some_and(|d| d <= self.clock);
+        let due_touch = self.pointer.touch_hold_deadline().is_some_and(|d| d <= self.clock) || self.pointer.mouse_long_press_deadline().is_some_and(|d| d <= self.clock);
         let due_help = self.pointer.help_wait_due(self.clock);
         let due_repeat = self.pointer.press_repeat_due(self.clock);
-        self.frame.idle_frame_begins(self.animating, polled || due.any() || due_touch || due_help || due_repeat, live_woke);
+        let due_keymap = self.kbd.keymap.pending_due(self.clock);
+        self.frame.idle_frame_begins(self.animating, polled || due.any() || due_touch || due_help || due_repeat || due_keymap, live_woke);
         self.frame.drain_due_wakes(due);
         self.fire_hover_delays();
         self.fire_press_repeat();
@@ -286,6 +288,8 @@ impl RuntimeCore {
         self.fire_drag_edge_scroll();
         self.fire_autoscroll();
         self.fire_touch_hold(app);
+        self.fire_mouse_long_press();
+        self.fire_keymap_timeout();
         // Marks are paint's (`paint::content`), and this frame paints: a pause that ends or words
         // the checker brought back show without the view running again.
         let (wake, spell_marked) = crate::spell::pause::tick(&mut self.edit.spell_watch, self.clock);
@@ -601,7 +605,7 @@ impl RuntimeCore {
         if filling { self.motion.add_anim_sources(AnimSource::VIRTUAL_FILL); }
         self.animating = (animating && self.time_scale > 0.0) || filling;
         #[cfg(debug_assertions)]
-        {
+        if !self.paint.is_snapshot() {
             let clear = self.clear_color();
             let opaque = !self.surfaces.is_empty() || !self.paint.materials().is_empty() || self.paint.videos_active() || self.paint.animated_icons() || self.paint.shader_clocks_active();
             let title = self.host.window_title.current();

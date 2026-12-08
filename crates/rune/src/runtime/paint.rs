@@ -7,6 +7,7 @@ pub(super) mod blend;
 pub(super) mod border;
 pub(super) mod build;
 pub use build::scaled::ScaledPaint;
+pub use build::snapshot::{FrameSnapshot, PaintCluster, PaintCommand, PaintTextRun, RoundedBox, SnapshotFrame, UnsupportedPaint};
 pub(crate) use build::subtree::SubtreeCapture;
 pub(super) mod cache_layer;
 pub(super) mod content;

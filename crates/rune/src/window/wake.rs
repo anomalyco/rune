@@ -88,10 +88,17 @@ pub(crate) enum WakeEvent {
     #[cfg(not(target_arch = "wasm32"))]
     #[cfg_attr(not(any(target_os = "windows", target_os = "macos")), allow(dead_code))]
     DisplaysChanged,
+    /// macOS: coalesced screen-parameter or window-screen notification; re-check EDR headroom.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    EdrChanged(usize),
     /// System sleep, wake, or screen lock/unlock (`crate::power`); delivered to every live host's `App::on_power`.
     #[cfg(not(target_arch = "wasm32"))]
     #[cfg_attr(not(any(target_os = "macos", target_os = "windows", all(target_os = "linux", feature = "dbus"))), allow(dead_code))]
     Power(crate::PowerEvent),
+    /// OS clipboard changed (`crate::clipboard::watch`); delivered to every live host's `App::on_clipboard_change`.
+    #[cfg(not(target_arch = "wasm32"))]
+    ClipboardChange,
     /// Windows: system effects policy changed (Transparency effects, Energy/Battery Saver,
     /// `CompositionCapabilities`, High Contrast, or Remote Desktop); every host reconciles
     /// `El::system_material` native vs fallback state.
@@ -238,6 +245,10 @@ pub(crate) trait AnyHost {
     fn has_power_hook(&self) -> bool { false }
     /// Runs `App::on_power` as an update.
     fn power_hook(&mut self, _event_loop: &ActiveEventLoop, _event: crate::PowerEvent) {}
+    /// Whether this live host has `App::on_clipboard_change` registered (overlays return false).
+    fn has_clipboard_change_hook(&self) -> bool { false }
+    /// Runs `App::on_clipboard_change` as an update.
+    fn clipboard_change_hook(&mut self, _event_loop: &ActiveEventLoop) {}
     /// Applies what was asked of it through its handle since the last wake, now rather than
     /// when that wake arrives.
     fn apply_pending(&mut self, _event_loop: &ActiveEventLoop) {}

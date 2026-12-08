@@ -32,6 +32,8 @@ pub struct SharedWindowSpec<S: 'static> {
     pub(crate) on_mods: Option<fn(&mut S, Mods, &mut Tx)>,
     pub(crate) on_visibility: Option<fn(&mut S, bool, &mut Tx)>,
     pub(crate) on_ime: Option<fn(&mut S, &Ime, &mut Tx) -> bool>,
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) on_window_event: Option<crate::input::window_event::OnWindowEvent<S>>,
     pub(crate) on_close_request: Option<fn(&mut S, &mut Tx) -> CloseResponse>,
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     pub(crate) on_open_failed: Option<fn(&mut S, &str, &mut Tx)>,
@@ -39,6 +41,8 @@ pub struct SharedWindowSpec<S: 'static> {
     pub(crate) options: WindowOptions,
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     pub(crate) placement: crate::window::placement::AppPlacement<S>,
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) on_edr_headroom: Option<crate::window::displays::edr::OnEdrHeadroom<S>>,
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     pub(crate) open_as: OpenAs,
     pub(crate) macos_window: MacWindowOptions,
@@ -108,11 +112,15 @@ impl<S: 'static> SharedWindowSpec<S> {
             on_mods: None,
             on_visibility: None,
             on_ime: None,
+            #[cfg(not(target_arch = "wasm32"))]
+            on_window_event: None,
             on_close_request: None,
             on_open_failed: None,
             on_close: None,
             options: WindowOptions::default(),
             placement: Default::default(),
+            #[cfg(not(target_arch = "wasm32"))]
+            on_edr_headroom: None,
             open_as: OpenAs::Normal,
             macos_window: MacWindowOptions::default(),
             windows_window: WindowsWindowOptions::default(),
@@ -234,6 +242,20 @@ impl<S: 'static> SharedWindowSpec<S> {
         #[cfg(not(target_arch = "wasm32"))]
         {
             self.placement.on_placement = Some(f);
+        }
+        #[cfg(target_arch = "wasm32")]
+        let _ = f;
+        self
+    }
+
+    /// Hears when this shared window's display Extended Dynamic Range (EDR) headroom changes,
+    /// at most once per drawn frame while ramping, like
+    /// [`App::on_edr_headroom`](crate::App::on_edr_headroom).
+    #[cfg_attr(target_arch = "wasm32", allow(unused_mut))]
+    pub fn on_edr_headroom(mut self, f: fn(&mut S, crate::EdrHeadroom, &mut Tx) -> bool) -> Self {
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            self.on_edr_headroom = Some(f);
         }
         #[cfg(target_arch = "wasm32")]
         let _ = f;
@@ -407,6 +429,20 @@ impl<S: 'static> SharedWindowSpec<S> {
     /// Handles IME events for a custom editor in this window.
     pub fn on_ime(mut self, f: fn(&mut S, &Ime, &mut Tx) -> bool) -> Self {
         self.on_ime = Some(f);
+        self
+    }
+
+    /// Intercepts native window events on this shared window before Rune's widget input pipeline,
+    /// using host-neutral [`WindowEvent`](crate::WindowEvent) values, like
+    /// [`App::on_window_event`](crate::App::on_window_event).
+    #[cfg_attr(target_arch = "wasm32", allow(unused_mut))]
+    pub fn on_window_event(mut self, f: fn(&mut S, &crate::WindowEvent, &mut Tx) -> bool) -> Self {
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            self.on_window_event = Some(f);
+        }
+        #[cfg(target_arch = "wasm32")]
+        let _ = f;
         self
     }
 

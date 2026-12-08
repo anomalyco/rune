@@ -78,7 +78,7 @@ impl RuntimeCore {
     pub(in crate::runtime) fn fade_below_header(&mut self, section: usize, s: f32) {
         let h = section + 1;
         if self.tree.nodes.get(h).is_none_or(|c| c.parent != Some(section)) { return; }
-        let Some((crate::el::StickyEdge::Top, inset, false)) = self.sticky_of(h) else { return };
+        let Some((crate::el::StickyEdge::Top, inset, false)) = self.sticky_y_of(h) else { return };
         let (frame, Some(viewport)) = self.sticky_frame_of(h, crate::el::StickyEdge::Top) else { return };
         let edges = self.tree.nodes[viewport].scroll_edges;
         if !edges.fade_style.below_sticky || edges.fade <= 0.0 { return; }

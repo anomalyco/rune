@@ -37,6 +37,7 @@ pub(crate) mod dev_state;
 mod frame_sink;
 mod handle;
 mod hooks;
+mod keymap;
 mod observability;
 mod options;
 mod pacing;
@@ -127,6 +128,7 @@ pub struct App<S: 'static> {
     pub(crate) on_memory_warning: Option<fn(&mut S, &mut Tx) -> bool>,
     pub(crate) on_reopen: Option<fn(&mut S, bool, &mut Tx) -> bool>,
     pub(crate) on_power: Option<crate::power::OnPower<S>>,
+    pub(crate) on_clipboard_change: Option<crate::clipboard::watch::OnClipboardChange<S>>,
     pub(crate) on_open_url: Option<crate::open_url::incoming::OnOpenUrl<S>>,
     pub(crate) on_open_files: Option<crate::open_url::incoming::OnOpenFiles<S>>,
     pub(crate) on_open_args: Option<crate::open_url::incoming::OnOpenArgs<S>>,
@@ -154,7 +156,11 @@ pub struct App<S: 'static> {
     pub(crate) on_window_released: Option<OnWindow>,
     pub(crate) on_ready: Option<OnWindow>,
     #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) on_window_event: Option<crate::input::window_event::OnWindowEvent<S>>,
+    #[cfg(not(target_arch = "wasm32"))]
     pub(crate) on_window_geometry: Option<crate::window::geometry::OnWindowGeometry<S>>,
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) on_edr_headroom: Option<crate::window::displays::edr::OnEdrHeadroom<S>>,
     pub(crate) placement: crate::window::placement::AppPlacement<S>,
     pub(crate) on_display_close: Option<OnDisplayClose>,
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
@@ -267,6 +273,7 @@ impl<S: 'static> App<S> {
             on_memory_warning: None,
             on_reopen: None,
             on_power: None,
+            on_clipboard_change: None,
             on_open_url: None,
             on_open_files: None,
             on_open_args: None,
@@ -287,7 +294,11 @@ impl<S: 'static> App<S> {
             on_window_released: None,
             on_ready: None,
             #[cfg(not(target_arch = "wasm32"))]
+            on_window_event: None,
+            #[cfg(not(target_arch = "wasm32"))]
             on_window_geometry: None,
+            #[cfg(not(target_arch = "wasm32"))]
+            on_edr_headroom: None,
             placement: Default::default(),
             on_display_close: None,
             on_displays: None,

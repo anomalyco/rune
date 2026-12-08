@@ -23,8 +23,8 @@ fn same_visual_cold(a: &crate::el::VisualCold, b: &crate::el::VisualCold) -> boo
         clip, clip_radius, clip_corners, clip_in_scroll, cutouts, icon, icon_inked, icon_one_color, icon_stroke_scale, icon_anim_rate, icon_playback, gradient, radial, outline, shape, shape_builder,
         grid, pixels, pixels_fit, pixels_wrap, pixels_tint, web_image, image_filter, image_menu, effect, shader, backdrop_blur, hover_motion, hover_motion_default, hover_within, press_motion,
         group_opacity, group_color, group_fill, group_border, hover_alone, hover_share, hover_pointer_only, group_focus, group_motion, icon_turn, cache_key, offset_motion, scale_motion,
-        origin, rotate_motion, child_exit, child_exit_motion, enter_delay, motion_intent, instant_motion, clip_to_content, flight_crop, flight_in_place,
-        hold_landing, row_face, press_color, hover_fill, press_fill, hover_border, press_border, brightness, hover_brightness, press_brightness, brightness_motion, paint_contain, motion_snaps, hairline, growth_card, offset, paint_alpha, layer_opacity, blur, rotate, slant, mark, mirror_rtl, paint_order,
+        origin, rotate_motion, child_exit, child_exit_motion, child_exit_opacity_motion, enter_delay, motion_intent, instant_motion, clip_to_content, flight_crop, flight_in_place,
+        hold_landing, row_face, press_color, hover_fill, press_fill, hover_border, press_border, brightness, hover_brightness, press_brightness, hover_scale, group_scale, brightness_motion, paint_contain, motion_snaps, hairline, growth_card, offset, paint_alpha, layer_opacity, blur, rotate, slant, mark, mirror_rtl, paint_order, screen_units,
     } = b;
     (match (&a.surface, surface) {
         (None, None) => true,
@@ -85,7 +85,7 @@ fn same_visual_cold(a: &crate::el::VisualCold, b: &crate::el::VisualCold) -> boo
         && a.icon_turn == *icon_turn && a.cache_key == *cache_key
         && opt_box_eq(&a.offset_motion, offset_motion) && opt_box_eq(&a.scale_motion, scale_motion)
         && a.origin == *origin && opt_box_eq(&a.rotate_motion, rotate_motion)
-        && opt_box_eq(&a.child_exit, child_exit) && opt_box_eq(&a.child_exit_motion, child_exit_motion) && a.enter_delay == *enter_delay
+        && opt_box_eq(&a.child_exit, child_exit) && opt_box_eq(&a.child_exit_motion, child_exit_motion) && opt_box_eq(&a.child_exit_opacity_motion, child_exit_opacity_motion) && a.enter_delay == *enter_delay
         && a.motion_intent == *motion_intent && a.instant_motion == *instant_motion
         && a.clip_to_content == *clip_to_content
         && a.flight_crop == *flight_crop
@@ -93,11 +93,12 @@ fn same_visual_cold(a: &crate::el::VisualCold, b: &crate::el::VisualCold) -> boo
         && a.row_face == *row_face && a.hold_landing == *hold_landing && a.press_color == *press_color
         && a.hover_fill == *hover_fill && a.press_fill == *press_fill && a.hover_border == *hover_border && a.press_border == *press_border
         && a.brightness == *brightness && a.hover_brightness == *hover_brightness && a.press_brightness == *press_brightness
+        && a.hover_scale == *hover_scale && a.group_scale == *group_scale
         && opt_box_eq(&a.brightness_motion, brightness_motion)
         && a.paint_contain == *paint_contain && a.motion_snaps == *motion_snaps && a.hairline == *hairline && a.growth_card == *growth_card
         && a.offset == *offset && a.paint_alpha == *paint_alpha && a.layer_opacity == *layer_opacity
         && (opt_rc_eq(&a.shader, shader) || a.shader == *shader)
-        && a.blur == *blur && a.rotate == *rotate && a.slant == *slant && a.mark == *mark && a.mirror_rtl == *mirror_rtl && a.paint_order == *paint_order
+        && a.blur == *blur && a.rotate == *rotate && a.slant == *slant && a.mark == *mark && a.mirror_rtl == *mirror_rtl && a.paint_order == *paint_order && a.screen_units == *screen_units
 }
 
 pub(in crate::runtime) fn same_visual(a: &Visual, b: &Visual) -> bool {
@@ -110,9 +111,10 @@ pub(in crate::runtime) fn same_visual(a: &Visual, b: &Visual) -> bool {
 fn same_el_cold(a: &crate::el::ElCold, b: &crate::el::ElCold, expanded_virtual_root: bool) -> bool {
     let crate::el::ElCold {
         focus, looping, loop_times, trace_name, trace_namespace, ride_bottom, role, label, live, above, above_boundary, span_y_of, motion, frame_motion, opacity_motion, lead,
-        animated_changes, instant_entrances, option_as_alt, ime_purpose, window_resize, transition, transition_motion, enter_in_instant, matched, matched_motion, scroll, scroll_axes, sticky, scroll_edges, growth, virtual_estimate, virtual_axis, virtual_grid, virtual_rows,
-        virtual_rows_version, virtual_rows_append_only, virtual_selection_skip_eager, virtual_overscan, virtual_row_heights, virtual_row_heights_version, virtual_row_estimates, virtual_row_estimates_version, virtual_row_set_pos, virtual_sticky_headers, virtual_items, glide, input, time_scale, help, help_icons, help_cut, help_cut_target, help_cut_rest, help_side, help_delay, help_anchor, help_open, material, aspect_fit, list_disc, a11y, selection_enabled, trailing_space_on_double_click, wheel_scrolls, on_path, data,
+        animated_changes, instant_entrances, option_as_alt, ime_purpose, window_resize, transition, transition_motion, transition_opacity_motion, enter_in_instant, matched, matched_motion, scroll, scroll_axes, sticky, scroll_edges, growth, virtual_estimate, virtual_axis, virtual_grid, virtual_rows,
+        virtual_rows_version, virtual_rows_append_only, virtual_selection_skip_eager, virtual_overscan, virtual_row_heights, virtual_row_heights_version, virtual_row_estimates, virtual_row_estimates_version, virtual_row_set_pos, virtual_sticky_headers, virtual_items, glide, input, time_scale, help, help_icons, help_cut, help_cut_target, help_cut_rest, help_side, help_delay, help_anchor, help_open, material, aspect_fit, list_disc, a11y, selection_enabled, trailing_space_on_double_click, wheel_scrolls, stick_bottom_stop, scroll_snap, on_path, data,
         expanded_memo: _,
+        memo_identity: _,
         virtual_flat: _,
         #[cfg(debug_assertions)]
         scroll_source: _,
@@ -147,6 +149,7 @@ fn same_el_cold(a: &crate::el::ElCold, b: &crate::el::ElCold, expanded_virtual_r
         && a.window_resize == *window_resize
         && opt_box_eq(&a.transition, transition)
         && opt_box_eq(&a.transition_motion, transition_motion)
+        && opt_box_eq(&a.transition_opacity_motion, transition_opacity_motion)
         && a.enter_in_instant == *enter_in_instant
         && a.matched == *matched
         && opt_box_eq(&a.matched_motion, matched_motion)
@@ -202,6 +205,8 @@ fn same_el_cold(a: &crate::el::ElCold, b: &crate::el::ElCold, expanded_virtual_r
         && a.selection_enabled == *selection_enabled
         && a.trailing_space_on_double_click == *trailing_space_on_double_click
         && a.wheel_scrolls == *wheel_scrolls
+        && a.stick_bottom_stop == *stick_bottom_stop
+        && a.scroll_snap == *scroll_snap
         && opt_rc_eq(&a.on_path, on_path)
         && a.data.len() == data.len()
         && a.data.iter().zip(data).all(|(x, y)| std::sync::Arc::ptr_eq(x, y))
@@ -214,9 +219,9 @@ fn same_gestures(
     match (a, b) {
         (None, None) => true,
         (Some(x), Some(y)) => {
-            let crate::input::canvas_input::CanvasInput { wheel, magnify, rotate, smart_magnify, button, buttons } = &**y;
+            let crate::input::canvas_input::CanvasInput { wheel, magnify, rotate, smart_magnify, button, touch, buttons } = &**y;
             x.buttons == *buttons && opt_rc_eq(&x.wheel, wheel) && opt_rc_eq(&x.magnify, magnify)
-                && opt_rc_eq(&x.rotate, rotate) && opt_rc_eq(&x.smart_magnify, smart_magnify) && opt_rc_eq(&x.button, button)
+                && opt_rc_eq(&x.rotate, rotate) && opt_rc_eq(&x.smart_magnify, smart_magnify) && opt_rc_eq(&x.button, button) && opt_rc_eq(&x.touch, touch)
         }
         _ => false,
     }
@@ -332,10 +337,13 @@ fn same_handlers(
         on_drag,
         drag_out,
         drag_threshold,
+        click_slop,
         touch_at_once,
         touch_drag_axis,
         claims_drag_axis,
         edge_drags,
+        long_press,
+        keymap,
         press_on_down,
         control_click_presses,
         on_drag_start,
@@ -344,6 +352,7 @@ fn same_handlers(
         app_drag,
         app_drop,
         on_at_bottom,
+        on_scroll_snap,
         on_growth_settled,
         on_far_from_bottom,
         on_visible_rows,
@@ -410,12 +419,23 @@ fn same_handlers(
         && opt_rc_eq(&a.on_drag, on_drag)
         && opt_rc_eq(&a.drag_out, drag_out)
         && a.drag_threshold == *drag_threshold
+        && a.click_slop.map(f32::to_bits) == click_slop.map(f32::to_bits)
         && a.touch_at_once == *touch_at_once
         && a.touch_drag_axis == *touch_drag_axis
         && a.claims_drag_axis == *claims_drag_axis
         && match (&a.edge_drags, edge_drags) {
             (None, None) => true,
             (Some(ea), Some(eb)) => ea.same(eb),
+            _ => false,
+        }
+        && match (&a.long_press, long_press) {
+            (None, None) => true,
+            (Some(la), Some(lb)) => la.same(lb),
+            _ => false,
+        }
+        && match (&a.keymap, keymap) {
+            (None, None) => true,
+            (Some(ka), Some(kb)) => ka.same(kb),
             _ => false,
         }
         && a.press_on_down == *press_on_down
@@ -426,6 +446,7 @@ fn same_handlers(
         && same_app_drag(&a.app_drag, app_drag)
         && same_app_drop(&a.app_drop, app_drop)
         && opt_rc_eq(&a.on_at_bottom, on_at_bottom)
+        && opt_rc_eq(&a.on_scroll_snap, on_scroll_snap)
         && opt_rc_eq(&a.on_growth_settled, on_growth_settled)
         && match (&a.on_far_from_bottom, on_far_from_bottom) {
             (None, None) => true,

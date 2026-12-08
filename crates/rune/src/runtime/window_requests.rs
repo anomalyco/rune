@@ -35,6 +35,7 @@ pub(crate) struct HostState {
     /// What [`Cx::system_reduced_transparency`] reports.
     pub(in crate::runtime) system_reduced_transparency: bool,
     pub(in crate::runtime) scroll_bars: system_settings::ScrollBarHost,
+    pub(in crate::runtime) companion: rest::CompanionStore,
     /// Preferred languages set via `Runtime::set_languages`, browser `languagechange`, or Windows `WM_SETTINGCHANGE` (`None`: lazy OS query).
     pub(in crate::runtime) system_languages: Option<Rc<[String]>>,
     /// True when `Runtime::set_languages` explicitly overrode OS language detection.
@@ -154,6 +155,14 @@ pub(crate) struct HostState {
     pub(in crate::runtime) popup_fallback: popup_fallback::PopupFallbackState,
     /// Monotonic token tagging each opened fallback pop-up menu.
     pub(in crate::runtime) popup_fallback_seq: u64,
+    /// Live flag mirroring `popup_fallback.is_open()` for `Cx::popup_menu_fallback_open`.
+    pub(in crate::runtime) popup_fallback_open: Rc<std::cell::Cell<bool>>,
+    /// Hosting display EDR headroom (`Cx::edr_headroom`, `Frame::edr_headroom`, `Runtime::edr_headroom`).
+    pub(crate) edr_headroom: Rc<std::cell::Cell<crate::EdrHeadroom>>,
+    /// Whether the last committed view (or a reused `memo` / `region`) read `Cx::edr_headroom`.
+    pub(crate) edr_headroom_read: bool,
+    /// Shared `PopupMenuRequest::is_open` flag for the currently open fallback pop-up menu.
+    pub(in crate::runtime) popup_fallback_request_open: Option<Rc<std::cell::Cell<bool>>>,
     /// Test-only seam forcing `App::on_popup_menu` even where `popup_menu_supported()` is true.
     #[cfg(test)]
     pub(crate) force_popup_menu_fallback: bool,
@@ -229,6 +238,9 @@ pub(crate) struct HostState {
     /// smaller than the layout viewport (e.g. an on-screen keyboard under `resizes-visual`), or
     /// `None` when the full layout viewport is visible.
     pub(in crate::runtime) visual_viewport_y: Option<(f32, f32)>,
+    /// Host overrides for `Cx::visible_viewport`, `Cx::unoccluded_viewport_size`, and
+    /// `Cx::keyboard_resizes_viewport`, in logical window points.
+    pub(in crate::runtime) viewport_state: cx::viewport::HostViewportState,
     /// Shared secondary windows queued via [`Tx::open_shared_window`] waiting for the host to
     /// promote state and launch them.
     pub(crate) pending_shared_windows: Vec<crate::el::SharedWindowRequest>,
@@ -242,6 +254,8 @@ impl HostState {
     // codegen unit instead of shifting partitioning and dropping inlining in the paint walk.
     #[inline]
     pub(in crate::runtime) fn new(viewport: (f32, f32), env: &Env) -> Self {
+        let scroll_bars = system_settings::ScrollBarHost::default();
+        let companion = rest::CompanionStore::new(scroll_bars.runtime_id);
         Self {
             zoom: zoom::Zoom { k: 1.0, window: viewport, window_scale: env.scale },
             titlebar: Default::default(),
@@ -259,7 +273,8 @@ impl HostState {
             system_increased_contrast: false,
             system_text_scale: crate::platform::text_scale::DEFAULT,
             system_reduced_transparency: false,
-            scroll_bars: Default::default(),
+            scroll_bars,
+            companion,
             system_languages: None,
             system_languages_override: false,
             languages_gen: 0,
@@ -315,6 +330,10 @@ impl HostState {
             in_window_popup_menus: false,
             popup_fallback: Default::default(),
             popup_fallback_seq: 0,
+            popup_fallback_open: Rc::new(std::cell::Cell::new(false)),
+            edr_headroom: Rc::new(std::cell::Cell::new(crate::EdrHeadroom::SDR)),
+            edr_headroom_read: false,
+            popup_fallback_request_open: None,
             #[cfg(test)]
             force_popup_menu_fallback: false,
             field_menu_fallback: None,
@@ -350,6 +369,7 @@ impl HostState {
             keyboard_inset: 0.0,
             display_features: None,
             visual_viewport_y: None,
+            viewport_state: cx::viewport::HostViewportState::default(),
             pending_shared_windows: Vec::new(),
             pending_focus_window: None,
         }

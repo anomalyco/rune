@@ -24,8 +24,9 @@
 //! (`texture_from_raw`) whose owner the bind groups and command buffers using them keep.
 //! Pipeline caches (`PIPELINE_CACHE`) keep pipelines' GPU code in an `MTLBinaryArchive` (`cache`).
 //! Compute passes (including indirect dispatches), timestamps at pass boundaries
-//! (`TIMESTAMP_QUERY`), and immediates (`IMMEDIATES`, set as inline vertex and fragment bytes,
-//! up to Metal's 4 KB) are as wgpu-hal's. New textures read as zero, as wgpu promises. A
+//! (`TIMESTAMP_QUERY`), immediates (`IMMEDIATES`, set as inline vertex and fragment bytes,
+//! up to Metal's 4 KB), and per-device capability-gated `FLOAT32_FILTERABLE`,
+//! `RG11B10UFLOAT_RENDERABLE`, `SHADER_F16`, and BC/ETC2/ASTC compressed textures (`crate::features`, `format`) are as wgpu-hal's. New textures read as zero, as wgpu promises. A
 //! pipeline without a layout derives one from its shaders, as wgpu-core does (`derive`).
 //! Depth/stencil attachments and multisampled color and depth passes with resolve targets are
 //! supported. Other queries, render bundles, and indirect draws are not implemented. A command
@@ -42,8 +43,12 @@ mod cache;
 #[cfg(test)]
 mod cache_tests;
 mod compute;
+#[cfg(all(test, target_os = "macos"))]
+mod compressed_tests;
 #[cfg(test)]
 mod compute_tests;
+#[cfg(all(test, target_os = "macos"))]
+mod core_formats_tests;
 mod derive;
 #[cfg(test)]
 mod depth_msaa_tests;
@@ -55,6 +60,9 @@ mod encode;
 mod encode_tests;
 #[cfg(test)]
 mod errors_tests;
+#[cfg(all(test, target_os = "macos"))]
+mod feature_tests;
+mod format;
 mod layout;
 mod pass;
 mod pipeline;
@@ -86,6 +94,7 @@ use objc2::rc::Retained;
 use objc2::runtime::ProtocolObject;
 use wgpu::custom::*;
 
+pub use crate::surface_hdr::EdrMetadata;
 pub(crate) use device::{MetalDevice, Shared};
 
 pub type Obj<P> = Retained<ProtocolObject<P>>;
@@ -148,13 +157,10 @@ pub fn render_msl(wgsl: &str, entries: &[wgpu::BindGroupLayoutEntry], lang: (u8,
 #[doc(hidden)]
 pub fn builtin_misses() -> usize { builtin::misses() }
 
-/// The wgpu features this backend can offer: a compositor that wants others draws with wgpu
-/// unless the app or `RUNE_GPU_BACKEND` asked for this backend (`backend::wgpu_for`).
-pub(crate) const FEATURES: wgpu::Features = wgpu::Features::TIMESTAMP_QUERY
-    .union(wgpu::Features::IMMEDIATES)
-    .union(wgpu::Features::DEPTH32FLOAT_STENCIL8)
-    .union(wgpu::Features::DEPTH_CLIP_CONTROL)
-    .union(wgpu::Features::PIPELINE_CACHE);
+/// The wgpu features this backend can offer when supported by the `MTLDevice`: a compositor
+/// that wants others draws with wgpu unless the app or `RUNE_GPU_BACKEND` asked for this
+/// backend (`backend::wgpu_for`).
+pub(crate) const FEATURES: wgpu::Features = crate::features::METAL_FEATURES;
 
 /// The most immediate data a pipeline takes: what `setVertexBytes` and `setFragmentBytes` copy.
 const MAX_IMMEDIATE_SIZE: u32 = 4096;
@@ -196,6 +202,22 @@ fn write_texture_rect_in_place(texture: &wgpu::Texture, x: u32, y: u32, width: u
     let Some(shared) = &tex.shared else { return false };
     if !tex.raw.is_idle(shared) { return false }
     encode::replace_texture_rect(&tex.raw, x, y, width, height, data)
+}
+
+/// Whether Core Animation's `CAEDRMetadata` system tone-mapping metadata is available on this OS
+/// and device (`CAEDRMetadata.isAvailable`).
+pub fn edr_metadata_available() -> bool {
+    surface::edr_metadata_available()
+}
+
+/// Attaches or clears `CAMetalLayer.EDRMetadata` on `surface` for opt-in system tone mapping of
+/// PQ (`Bt2100Pq`) and HLG (`Bt2100Hlg`) frames.
+///
+/// Works on both Rune's native Metal backend and `wgpu`'s Metal backend. Returns `true` when the
+/// metadata was applied or cleared, and `false` when `surface` is not a Metal surface, `metadata`
+/// fails [`EdrMetadata::validate`], or `CAEDRMetadata` is unavailable on the host OS/device.
+pub fn set_edr_metadata(surface: &wgpu::Surface<'_>, metadata: Option<EdrMetadata>) -> bool {
+    surface::set_edr_metadata(surface, metadata.as_ref())
 }
 
 /// The CAMetalLayer a surface of this backend presents into.
@@ -261,18 +283,28 @@ impl InstanceInterface for MetalInstance {
                 incompatible_surface_backends: wgpu::Backends::empty(),
             })));
         };
-        Box::pin(ready(Ok(DispatchAdapter::custom(MetalAdapter { device }))))
+        Box::pin(ready(Ok(DispatchAdapter::custom(MetalAdapter::new(device)))))
     }
     fn poll_all_devices(&self, _: bool) -> bool { true }
     fn wgsl_language_features(&self) -> wgpu::WgslLanguageFeatures { wgpu::WgslLanguageFeatures::empty() }
     fn enumerate_adapters(&self, _: wgpu::Backends) -> Pin<Box<dyn EnumerateAdapterFuture>> {
-        Box::pin(ready(devices().into_iter().map(|device| DispatchAdapter::custom(MetalAdapter { device })).collect()))
+        Box::pin(ready(devices().into_iter().map(|device| DispatchAdapter::custom(MetalAdapter::new(device))).collect()))
     }
 }
 
 #[derive(Debug)]
 struct MetalAdapter {
     device: Obj<dyn MTLDevice>,
+    caps: crate::features::MetalCapabilities,
+    features: wgpu::Features,
+}
+
+impl MetalAdapter {
+    fn new(device: Obj<dyn MTLDevice>) -> Self {
+        let caps = device::capabilities(&device);
+        let features = crate::features::metal_features(caps);
+        Self { device, caps, features }
+    }
 }
 send_sync!(MetalAdapter);
 
@@ -303,12 +335,15 @@ fn info(device: &ProtocolObject<dyn MTLDevice>) -> wgpu::AdapterInfo {
 /// binding sizes and compute workgroups are the device's own, as wgpu reports them: a compute
 /// renderer sizing its work buffers from `Adapter::limits` isn't held to wgpu's defaults. Sizes
 /// stop at `u32::MAX` as wgpu-core's do, since shaders read binding sizes as `u32`s.
-fn limits(device: &ProtocolObject<dyn MTLDevice>) -> wgpu::Limits {
+fn limits(device: &ProtocolObject<dyn MTLDevice>, caps: crate::features::MetalCapabilities) -> wgpu::Limits {
     let buffer = (device.maxBufferLength() as u64).min(u64::from(u32::MAX));
     let storage = buffer & !(u64::from(wgpu::wgt::STORAGE_BINDING_SIZE_ALIGNMENT) - 1);
     let threads = device.maxThreadsPerThreadgroup();
+    let apple4 = device.supportsFamily(objc2_metal::MTLGPUFamily::Apple4);
     wgpu::Limits {
         max_texture_dimension_1d: 16384, max_texture_dimension_2d: 16384, max_texture_array_layers: 2048,
+        max_color_attachments: crate::features::max_color_attachments(caps),
+        max_color_attachment_bytes_per_sample: crate::features::max_color_attachment_bytes_per_sample(apple4, caps),
         max_immediate_size: MAX_IMMEDIATE_SIZE,
         max_buffer_size: buffer, max_storage_buffer_binding_size: storage, max_uniform_buffer_binding_size: buffer,
         max_compute_workgroup_storage_size: device.maxThreadgroupMemoryLength() as u32,
@@ -322,27 +357,24 @@ fn limits(device: &ProtocolObject<dyn MTLDevice>) -> wgpu::Limits {
 
 impl AdapterInterface for MetalAdapter {
     fn request_device(&self, desc: &wgpu::DeviceDescriptor<'_>) -> Pin<Box<dyn RequestDeviceFuture>> {
-        Box::pin(ready(device::new(self.device.clone(), desc).map(|(device, queue)| {
+        Box::pin(ready(device::new(self.device.clone(), self.caps, self.features, desc).map(|(device, queue)| {
             (DispatchDevice::custom(device), DispatchQueue::custom(queue))
         })))
     }
     fn is_surface_supported(&self, _: &DispatchSurface) -> bool { true }
     fn features(&self) -> wgpu::Features {
-        if query::supported(&self.device) { FEATURES } else { FEATURES - wgpu::Features::TIMESTAMP_QUERY }
+        self.features
     }
-    fn limits(&self) -> wgpu::Limits { limits(&self.device) }
+    fn limits(&self) -> wgpu::Limits { limits(&self.device, self.caps) }
     fn downlevel_capabilities(&self) -> wgpu::DownlevelCapabilities { Default::default() }
     fn get_info(&self) -> wgpu::AdapterInfo { info(&self.device) }
     fn get_texture_format_features(&self, format: wgpu::TextureFormat) -> wgpu::TextureFormatFeatures {
-        use wgpu::TextureFormatFeatureFlags as F;
-        let float = format.sample_type(None, None).is_some_and(|t| matches!(t, wgpu::TextureSampleType::Float { .. }));
-        let mut flags = if float { F::FILTERABLE | F::BLENDABLE | F::MULTISAMPLE_RESOLVE } else { F::empty() };
-        if !format.is_compressed() {
-            if self.device.supportsTextureSampleCount(2) { flags |= F::MULTISAMPLE_X2; }
-            if self.device.supportsTextureSampleCount(4) { flags |= F::MULTISAMPLE_X4; }
-            if self.device.supportsTextureSampleCount(8) { flags |= F::MULTISAMPLE_X8; }
-        }
-        wgpu::TextureFormatFeatures { allowed_usages: wgpu::TextureUsages::all(), flags }
+        let samples = crate::features::SampleCounts {
+            x2: self.device.supportsTextureSampleCount(2),
+            x4: self.device.supportsTextureSampleCount(4),
+            x8: self.device.supportsTextureSampleCount(8),
+        };
+        crate::features::texture_format_features(format, self.features, samples)
     }
     fn get_presentation_timestamp(&self) -> wgpu::PresentationTimestamp { wgpu::PresentationTimestamp(0) }
     fn cooperative_matrix_properties(&self) -> Vec<wgpu::wgt::CooperativeMatrixProperties> { Vec::new() }

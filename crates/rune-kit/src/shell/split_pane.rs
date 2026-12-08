@@ -157,75 +157,60 @@ impl SplitDrag {
     fn pointer(&self, at: [f32; 2]) -> bool { self.step(|g| g.pointer(at)).is_some() }
 }
 
-thread_local! {
-    static SPLITS: RefCell<HashMap<(u64, String), Rc<SplitDrag>>> = RefCell::new(HashMap::new());
+#[derive(Default)]
+struct SplitMap(HashMap<String, Rc<SplitDrag>>);
+
+fn split_map() -> Rc<RefCell<SplitMap>> {
+    rune::runtime_slot(SplitMap::default, None)
 }
 
-fn kept(rt_id: u64, path: &str, axis: SplitAxis) -> Rc<SplitDrag> {
-    let key = (rt_id, path.to_owned());
-    SPLITS.with(|map| {
-        let mut map = map.borrow_mut();
-        if map.len() >= KEPT_SPLITS && !map.contains_key(&key) {
-            map.retain(|_, v| Rc::strong_count(v) > 1 || v.is_dragging());
-            if map.len() >= KEPT_SPLITS { map.retain(|_, v| v.is_dragging()); }
-        }
-        let entry = map.entry(key).or_insert_with(|| Rc::new(SplitDrag::new(axis)));
-        if entry.axis.get() != axis {
-            entry.axis.set(axis);
-            entry.span.set(0.0);
-        }
-        Rc::clone(entry)
-    })
-}
-
-fn has_active_drag(rt_id: u64) -> bool {
-    SPLITS.with(|map| map.borrow().iter().any(|((id, _), drag)| *id == rt_id && drag.is_dragging()))
-}
-
-fn cached_span(rt_id: u64, key: &str, axis: SplitAxis) -> Option<f32> {
-    if rt_id == 0 {
-        return None;
+fn kept(slot: &RefCell<SplitMap>, path: &str, axis: SplitAxis) -> Rc<SplitDrag> {
+    let mut guard = slot.borrow_mut();
+    let map = &mut guard.0;
+    if map.len() >= KEPT_SPLITS && !map.contains_key(path) {
+        map.retain(|_, v| Rc::strong_count(v) > 1 || v.is_dragging());
+        if map.len() >= KEPT_SPLITS { map.retain(|_, v| v.is_dragging()); }
     }
-    SPLITS.with(|map| {
-        let mut found = None;
-        for ((id, _), drag) in map.borrow().iter() {
-            if *id == rt_id
-                && Rc::strong_count(drag) > 1
-                && drag.key.get().is_some_and(|k| k == key)
-            {
-                if found.is_some() || drag.axis.get() != axis {
-                    return None;
-                }
-                let sp = drag.span.get();
-                if sp > 0.0 && sp.is_finite() {
-                    found = Some(sp);
-                } else {
-                    return None;
-                }
+    let entry = map.entry(path.to_owned()).or_insert_with(|| Rc::new(SplitDrag::new(axis)));
+    if entry.axis.get() != axis {
+        entry.axis.set(axis);
+        entry.span.set(0.0);
+    }
+    Rc::clone(entry)
+}
+
+fn has_active_drag(slot: &RefCell<SplitMap>) -> bool {
+    slot.borrow().0.values().any(|drag| drag.is_dragging())
+}
+
+fn cached_span(slot: &RefCell<SplitMap>, key: &str, axis: SplitAxis) -> Option<f32> {
+    let mut found = None;
+    for drag in slot.borrow().0.values() {
+        if Rc::strong_count(drag) > 1 && drag.key.get().is_some_and(|k| k == key) {
+            if found.is_some() || drag.axis.get() != axis {
+                return None;
             }
+            let sp = drag.span.get();
+            if sp > 0.0 && sp.is_finite() { found = Some(sp); } else { return None; }
         }
-        found
-    })
+    }
+    found
 }
 
 fn rect_width(r: [f32; 4]) -> f32 { r[2] }
 fn rect_height(r: [f32; 4]) -> f32 { r[3] }
 
-fn active_drag(rt_id: u64) -> Option<(String, SplitAxis)> {
-    SPLITS.with(|map| {
-        map.borrow().iter()
-            .find(|((id, _), drag)| *id == rt_id && drag.is_dragging())
-            .map(|((_, path), drag)| (path.clone(), drag.axis.get()))
-    })
+fn active_drag(slot: &RefCell<SplitMap>) -> Option<(String, SplitAxis)> {
+    slot.borrow().0.iter()
+        .find(|(_, drag)| drag.is_dragging())
+        .map(|(path, drag)| (path.clone(), drag.axis.get()))
 }
 
-fn pointer_all(rt_id: u64, at: [f32; 2]) -> bool {
-    let held: Vec<Rc<SplitDrag>> = SPLITS.with(|map| {
-        map.borrow().iter()
-            .filter(|((id, _), drag)| *id == rt_id && drag.is_dragging())
-            .map(|(_, drag)| Rc::clone(drag))
-            .collect()
-    });
+fn pointer_all(slot: &RefCell<SplitMap>, at: [f32; 2]) -> bool {
+    let held: Vec<Rc<SplitDrag>> = slot.borrow().0.values()
+        .filter(|drag| drag.is_dragging())
+        .map(Rc::clone)
+        .collect();
     let mut released = false;
     for drag in held {
         if drag.pointer(at) { released = true; }
@@ -602,7 +587,9 @@ impl SplitPane {
         let measured = if track_layout {
             read_span(&container_key)
         } else if has_explicit_key && has_mins {
-            cached_span(rune::current_runtime_id(), &container_key, axis)
+            (rune::current_runtime_id() != 0)
+                .then(|| cached_span(&split_map(), &container_key, axis))
+                .flatten()
                 .or_else(|| read_span(&container_key))
         } else {
             None
@@ -625,7 +612,7 @@ impl SplitPane {
 
         let with_shield = |e: El| -> El {
             e.bind_path(move |slot_path, patch| {
-                if let Some((active_path, active_axis)) = active_drag(rune::current_runtime_id())
+                if let Some((active_path, active_axis)) = active_drag(&split_map())
                     && !path_contains(slot_path, &active_path)
                 {
                     patch.child(
@@ -641,7 +628,7 @@ impl SplitPane {
             with_shield(s)
         };
         let mut divider = el().key("split-divider").fill(divider_color).a11y_hidden().bind_path(move |div_path, patch| {
-            if let Some((active_path, _)) = active_drag(rune::current_runtime_id())
+            if let Some((active_path, _)) = active_drag(&split_map())
                 && div_path == format!("{active_path}/split-panes/split-divider")
             {
                 patch.child(
@@ -746,8 +733,8 @@ impl SplitPane {
         let key_for_bind = has_explicit_key.then(|| container_key.clone());
         el().key(container_key).w_full().h_full().min_w(0.0).min_h(0.0)
             .bind_path(move |path, patch| {
-                let rt_id = rune::current_runtime_id();
-                let drag = kept(rt_id, path, axis);
+                let map = split_map();
+                let drag = kept(&map, path, axis);
                 if let Some(k) = &key_for_bind {
                     drag.key.get_or_init(|| k.clone());
                 }
@@ -755,9 +742,9 @@ impl SplitPane {
                     drag.span.set(sp);
                 }
                 cell_bind.get_or_init(|| drag);
-                if has_active_drag(rt_id) {
+                if has_active_drag(&map) {
                     patch.on_pointer_move_any(move |p, tx| {
-                        if !pointer_all(rt_id, [p.window_x, p.window_y]) { tx.live_only(); }
+                        if !pointer_all(&map, [p.window_x, p.window_y]) { tx.live_only(); }
                     });
                 }
             })

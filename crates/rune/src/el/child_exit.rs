@@ -1,5 +1,5 @@
-//! `El::child_exit` and `El::child_exit_motion`: children removed in a commit leave the way that
-//! commit says.
+//! `El::child_exit`, `El::child_exit_motion`, and `El::child_exit_opacity_motion`: children
+//! removed in a commit leave the way that commit says.
 use rune_motion::{Anim, Transition};
 
 use crate::el::El;
@@ -42,6 +42,32 @@ impl El {
     /// ```
     pub fn child_exit_motion(mut self, exit: impl Into<Anim>) -> Self {
         self.vis.cold_mut().child_exit_motion = Some(Box::new(exit.into()));
+        self
+    }
+
+    /// Override the exit curve for the non-spatial effects lanes (`opacity`, including
+    /// `opacity_window` / `fade_last`, and `blur`) of children removed from this element in this
+    /// commit, accepting any [`Anim`].
+    ///
+    /// Leaves spatial exit lanes (`scale`, `offset`, `reveal`, and `draw`) on
+    /// [`Self::child_exit_motion`], the child's [`Self::transition_motion`], or
+    /// `Transition::springs`. Overrides any exit effects curve the child set with
+    /// [`Self::transition_opacity_motion`]. May be paired with [`Self::child_exit`] and
+    /// [`Self::child_exit_motion`] in any order, or used alone. Children already leaving keep
+    /// their running exit; instant/settle commits unmount at once, and Reduce Motion applies to
+    /// the effects track as usual.
+    ///
+    /// ```
+    /// use rune::{Curve, Easing, Transition, col};
+    ///
+    /// let parent = col()
+    ///     .key("parent")
+    ///     .child_exit(Transition::scale(0.9))
+    ///     .child_exit_opacity_motion(Curve::tween(0.10, Easing::EASE_IN));
+    /// # drop(parent);
+    /// ```
+    pub fn child_exit_opacity_motion(mut self, exit: impl Into<Anim>) -> Self {
+        self.vis.cold_mut().child_exit_opacity_motion = Some(Box::new(exit.into()));
         self
     }
 }

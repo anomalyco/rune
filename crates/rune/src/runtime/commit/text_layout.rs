@@ -30,7 +30,7 @@ pub(crate) const FIT_SLACK: f32 = 1.0 / 256.0;
 
 /// How far a single-line field's text shifts left (device px) so its caret stays inside
 /// `visible` device px. Unfocused fields rest at their start, like a native text field.
-pub(in crate::runtime) fn single_line_scroll(scrolls: &mut HashMap<String, f32>, path: &str, inp: &crate::el::InputSpec, content: &str, layout: &Layout<Ink>, s: f32, visible: f32) -> f32 {
+pub(in crate::runtime) fn single_line_scroll(scrolls: &mut HashMap<String, f32>, path: &str, inp: &crate::el::InputSpec, content: &str, layout: TextFlow<'_>, s: f32, visible: f32) -> f32 {
     if !inp.edit.focused {
         scrolls.remove(path);
         return 0.0;
@@ -46,15 +46,14 @@ pub(in crate::runtime) fn single_line_scroll(scrolls: &mut HashMap<String, f32>,
 }
 
 /// [`single_line_scroll`] for a focused field, from its previous shift `prev` in points.
-pub(in crate::runtime) fn single_line_offset(prev: f32, inp: &crate::el::InputSpec, content: &str, layout: &Layout<Ink>, s: f32, visible: f32) -> f32 {
+pub(in crate::runtime) fn single_line_offset(prev: f32, inp: &crate::el::InputSpec, content: &str, layout: TextFlow<'_>, s: f32, visible: f32) -> f32 {
     let style = inp.caret_style;
     let width_pt = style.map_or(crate::CaretStyle::DEFAULT_WIDTH, |st| st.width);
     let caret_w = if style.is_some() { (width_pt * s).round().max(1.0) } else { (1.5 * s).round() };
     let half = crate::runtime::paint::helpers::caret_center_offset_px(style, caret_w);
-    let caret = Cursor::from_byte_index(layout, caret_index(&inp.edit, content), Affinity::Downstream);
-    let cx = crate::text::cursor_geometry(&caret, layout, width_pt * s).x0 as f32;
+    let cx = layout.caret(caret_index(&inp.edit, content), Affinity::Downstream, width_pt * s).x0 as f32;
     // A right-to-left field runs from its right edge: measure from there and shift rightward.
-    let (cx, sign) = match crate::el::Flow::of_layout(layout) {
+    let (cx, sign) = match layout.flow() {
         crate::el::Flow::Ltr => (cx, 1.0),
         crate::el::Flow::Rtl => (layout.full_width() - cx, -1.0),
     };
@@ -120,10 +119,23 @@ pub(in crate::runtime) fn text_x(spec: &TextSpec, x0: f32, x1: f32, width: f32, 
     }
 }
 
+/// Plain wrapping mode for [`crate::text::TextMeasurer`] requests derived from `spec`.
+#[inline]
+pub(in crate::runtime) fn plain_wrap(spec: &TextSpec) -> crate::text::PlainWrap {
+    if !spec.wrap {
+        crate::text::PlainWrap::NoWrap
+    } else if spec.wrap_anywhere() {
+        crate::text::PlainWrap::Anywhere
+    } else {
+        crate::text::PlainWrap::Word
+    }
+}
+
 /// Laid-out height of `flow` in layout device px, matching [`compute_layout`]'s intrinsic height.
 pub(in crate::runtime) fn text_height(spec: &TextSpec, flow: TextFlow<'_>, scale: f32) -> f32 {
     match flow {
         TextFlow::Single(l) => clamped_height(l, spec, scale),
+        TextFlow::Custom(c) => c.clamped_height(spec.max_lines as usize, spec.style, scale, spec.exact_lines, spec.cold.line_height_mode),
         TextFlow::Paragraphs(_) | TextFlow::Columns(_) => flow.spec_height_with_mode(spec.style, scale, spec.exact_lines, spec.cold.line_height_mode),
     }
 }
@@ -244,7 +256,9 @@ pub(in crate::runtime) fn compute_layout_with_trailing(
 ) {
     text.forget_diff();
     taffy.compute_layout(root, room, |inputs, ctx, style| {
-        rune_taffy::compute_leaf_layout(inputs, style, |known, avail| {
+        let want_baseline = inputs.run_mode == taffy::tree::RunMode::PerformLayout;
+        let mut leaf_baseline: Option<(f32, f32)> = None;
+        let mut out = rune_taffy::compute_leaf_layout(inputs, style, |known, avail| {
             let Some(i) = ctx else { return Size::ZERO };
             let Some(spec) = nodes[i].text.as_ref() else {
                 return picture_size(known, avail, nodes[i].cold.get().and_then(|c| c.pixel_aspect).unwrap_or(0.0));
@@ -270,9 +284,15 @@ pub(in crate::runtime) fn compute_layout_with_trailing(
             if let Some((run, at)) = &spec.cold.advance_in {
                 let r = text.run_layout(run, spec.style, scale);
                 if let Some(w) = r.advance(*at, scale) {
+                    let th = crate::text::spec_height(&r.layout, spec.style, scale, spec.exact_lines) / scale;
+                    if want_baseline
+                        && let Some(b) = r.layout.get(0).map(|line| line.metrics().baseline / scale).filter(|b| b.is_finite())
+                    {
+                        leaf_baseline = Some((b, th));
+                    }
                     return Size {
                         width: known.width.unwrap_or(w),
-                        height: known.height.unwrap_or(crate::text::spec_height(&r.layout, spec.style, scale, spec.exact_lines) / scale),
+                        height: known.height.unwrap_or(th),
                     };
                 }
             }
@@ -291,6 +311,9 @@ pub(in crate::runtime) fn compute_layout_with_trailing(
                     && let AvailableSpace::Definite(a) = avail.width
                 {
                     lw = lw.min(a);
+                }
+                if want_baseline && let Some(b) = ph.single_line_baseline {
+                    leaf_baseline = Some((b, lh));
                 }
                 return Size {
                     width: known.width.unwrap_or(lw),
@@ -341,16 +364,30 @@ pub(in crate::runtime) fn compute_layout_with_trailing(
                     spec.max_lines as usize,
                     parley::Alignment::Start,
                 ))
+            } else if text.has_measurer() {
+                let input = spec.as_text_input(scale, is_input);
+                let tw = if spec.wrap {
+                    match avail.width {
+                        AvailableSpace::Definite(a) => crate::text::TextWidth::AtMost(a.max(0.0)),
+                        AvailableSpace::MinContent => crate::text::TextWidth::MinContent,
+                        AvailableSpace::MaxContent => crate::text::TextWidth::MaxContent,
+                    }
+                } else {
+                    crate::text::TextWidth::MaxContent
+                };
+                text.try_layout_custom(&input, tw, plain_wrap(spec), parley::Alignment::Start, spec.exact_lines, scale)
+                    .unwrap_or_else(|| text.layout_text(&input, is_input, scale, w.map(|w| w * scale + FIT_SLACK), parley::Alignment::Start, nodes[i].text_layout.as_ref()))
             } else {
                 text.layout_text(&spec.as_text_input(scale, is_input), is_input, scale, w.map(|w| w * scale + FIT_SLACK), parley::Alignment::Start, nodes[i].text_layout.as_ref())
             };
             let l = laid.view();
             // Spaces hanging past a wrapped line's end take no room, as in CSS.
             let mut lw = text_width(if w.is_some() { l.width() } else { l.full_width() }) / scale;
-            let mut lh = match laid.single() {
-                Some(l) => clamped_height(l, spec, scale),
-                None => l.spec_height_with_mode(spec.style, scale, spec.exact_lines, spec.cold.line_height_mode),
-            } / scale;
+            let text_h = text_height(spec, l, scale) / scale;
+            if want_baseline && let Some(base_px) = l.first_baseline() {
+                leaf_baseline = Some((base_px / scale, text_h));
+            }
+            let mut lh = text_h;
             if let Some(trailing) = spec.cold.trailing_last_line
                 && let Some(single) = laid.single()
                 && let Some([child_w, child_h]) = inline::trailing_size(trailing_sizes, i)
@@ -383,8 +420,33 @@ pub(in crate::runtime) fn compute_layout_with_trailing(
                 width: known.width.unwrap_or(lw),
                 height: known.height.unwrap_or(lh),
             }
-        })
+        });
+        if let (Some(i), Some((base_pt, text_h_pt))) = (ctx, leaf_baseline)
+            && let Some(spec) = nodes[i].text.as_deref()
+        {
+            let (top_inset, bottom_inset) = vertical_inset(style, inputs.parent_size.width);
+            let origin_y = text_y(spec, top_inset, out.size.height - bottom_inset, text_h_pt);
+            let b = origin_y + base_pt;
+            if b.is_finite() {
+                out.baselines = taffy::tree::Baselines::from_first(Some(b));
+            }
+        }
+        out
     });
+}
+
+/// Resolved `(top, bottom)` padding + border inset in points for a leaf node, matching
+/// `taffy::compute_leaf_layout` (percentage insets resolve against the parent's width).
+#[inline]
+fn vertical_inset(style: &CompactStyle, parent_width: Option<f32>) -> (f32, f32) {
+    use taffy::util::ResolveOrZero as _;
+    let pad = taffy::style::CoreStyle::padding(style);
+    let border = taffy::style::CoreStyle::border(style);
+    let top = pad.top.resolve_or_zero(parent_width, |_, _| 0.0)
+        + border.top.resolve_or_zero(parent_width, |_, _| 0.0);
+    let bottom = pad.bottom.resolve_or_zero(parent_width, |_, _| 0.0)
+        + border.bottom.resolve_or_zero(parent_width, |_, _| 0.0);
+    (top, bottom)
 }
 
 /// A measured picture's size (`flatten::Picture::Measured`): the side it's given, and the other

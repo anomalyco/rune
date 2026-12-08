@@ -4,7 +4,7 @@ use super::*;
 
 mod hold;
 pub(in crate::runtime) use hold::HoverHold;
-use hold::{Flip, Within, retain_active_track, scroll_carries, track_active_id};
+use hold::{Flip, FlipKind, Within, retain_active_track, scroll_carries, track_active_id};
 
 /// `inner` is `outer` or inside it.
 pub(in crate::runtime) fn holds(outer: &str, inner: &str) -> bool {
@@ -303,14 +303,12 @@ impl RuntimeCore {
         }
         if self.scene.store().active_len() > 0 {
             for (id, p) in self.scene.store().active() {
-                if p == prop::PRESENCE.id { add_chain(self.tree.node_index.get(&id).copied()); }
+                if p == prop::PRESENCE.id || p == prop::PRESENCE_OPACITY.id { add_chain(self.tree.node_index.get(&id).copied()); }
             }
         }
-        if self.tree.has_group_motion || self.tree.has_hover_share {
-            for (i, n) in self.tree.nodes.iter().enumerate() {
-                if !paint_seen[i] && n.vis.cold.get().is_some_and(|c| c.group_motion.is_some() || c.hover_share.is_some()) {
-                    add_chain(Some(i));
-                }
+        if self.tree.has_group_motion || self.tree.has_hover_share || self.tree.has_group_scale {
+            for i in 0..n_nodes {
+                if !paint_seen[i] && self.include_offscreen_group_candidate(i, paint_seen) { add_chain(Some(i)); }
             }
         }
         if out.len() > sorted_len {
@@ -328,13 +326,10 @@ impl RuntimeCore {
         for &idx in candidates {
             let i = idx as usize;
             let n = &self.tree.nodes[i];
-            if self.tree.has_group_motion
-                && n.vis.cold.get().is_some_and(|c| c.group_motion.is_some())
-                && let Some(f) = self.member_flip(i, top, captured, alone, &shared)
-                && f.changed
-            {
+            if self.tree.has_group_motion && n.vis.cold.get().is_some_and(|c| c.group_motion.is_some()) && let Some(f) = self.member_flip(i, top, captured, alone, &shared) && f.changed {
                 flips.push(f);
             }
+            if self.tree.has_hover_scale || self.tree.has_group_scale { self.push_scale_flips(i, top, captured, alone, &shared, flips); }
             if !(n.vis.tracks_hover_paint() || n.vis_flags.hover_group()) || self.subtree_exiting(i) { continue; }
             if let Some(f) = self.hover_flip(i, top, captured, alone, &shared)
                 && (f.changed || n.hover_motion().is_some())
@@ -370,7 +365,7 @@ impl RuntimeCore {
                 self.fill_candidates(top, hovered, &mut candidates);
                 let (captured, alone, shared) = (self.hover_captured_path(), self.hovered_alone_in(top, &candidates), self.shared_hovered_in(top, &candidates));
                 let res = candidates.iter().map(|&idx| idx as usize)
-                    .flat_map(|i| [self.hover_flip(i, top, captured, alone, &shared), self.member_flip(i, top, captured, alone, &shared)])
+                    .flat_map(|i| [self.hover_flip(i, top, captured, alone, &shared), self.member_flip(i, top, captured, alone, &shared), self.hover_scale_flip(i, top, captured, alone, &shared), self.group_scale_flip(i, top, captured, alone, &shared)])
                     .flatten()
                     .any(|f| f.changed && !f.now && carried(self, f.i));
                 self.pointer.hover_hold.candidates = candidates;
@@ -478,7 +473,7 @@ impl RuntimeCore {
         let Some(c) = child else { return true };
         let scaled_or_turned = (n.static_scale - 1.0).abs() > 1e-5
             || (n.scale_track() && self.scene.get(id, P_SCALE).is_some_and(|s| (s - 1.0).abs() > 1e-5))
-            || (n.handlers.get().is_some_and(|h| h.press_scale.is_some()) && self.scene.get(id, P_PRESS_SCALE).is_some_and(|s| (s - 1.0).abs() > 1e-5))
+            || (crate::runtime::paint::build::pose::interaction_scale(&self.scene, n) - 1.0).abs() > 1e-5
             || self.scene.presented(id).is_some_and(|p| (p.transform.scale.x - 1.0).abs() > 1e-5 || (p.transform.scale.y - 1.0).abs() > 1e-5 || p.transform.rotate != 0.0);
         if scaled_or_turned { return true; }
         let x_lane = if self.tree.nodes[c].vis_flags.ride_trailing() { 2 } else { 0 };
@@ -614,7 +609,7 @@ impl RuntimeCore {
             None if on => Anim::INSTANT,
             None => rune_motion::Curve::tween(0.1, rune_motion::Easing::EASE_OUT).into(),
         };
-        Some(Flip { i, id: n.id, on, anim, changed: prev != on as u8 as f32, now: !on && !allowed, member: false })
+        Some(Flip { i, id: n.id, on, target: on as u8 as f32, anim, changed: prev != on as u8 as f32, now: !on && !allowed, kind: FlipKind::Hover })
     }
 
     fn group_above(&self, i: usize) -> Option<usize> {
@@ -632,7 +627,7 @@ impl RuntimeCore {
         let lit = self.group_above(i).and_then(|g| self.hover_flip(g, top, captured, alone, shared)).is_some_and(|f| f.on);
         let on = allowed && (lit || group_focused(self.kbd.focus.keyboard(), self.kbd.focus.path(), n));
         let changed = self.scene.store().target(n.id, P_GROUP_LIT).unwrap_or(0.0) != on as u8 as f32;
-        Some(Flip { i, id: n.id, on, anim: if on { enter } else { exit }, changed, now: !on && !allowed, member: true })
+        Some(Flip { i, id: n.id, on, target: on as u8 as f32, anim: if on { enter } else { exit }, changed, now: !on && !allowed, kind: FlipKind::GroupLit })
     }
 
     fn press_down_node(&self, i: usize, captured: Option<&str>) -> bool {
@@ -665,6 +660,7 @@ impl RuntimeCore {
             let n = &self.tree.nodes[i];
             let (press_scale, press_offset) = n.handlers.get().map_or((None, None), |h| (h.press_scale, h.press_offset));
             if self.tree.has_group_motion && n.vis.cold.get().is_some_and(|c| c.group_motion.is_some()) && self.member_flip(i, top, hover_cap, alone, &shared).is_some_and(|f| f.changed) { return true; }
+            if (self.tree.has_hover_scale || self.tree.has_group_scale) && self.scale_flips_changed(i, top, hover_cap, alone, &shared) { return true; }
             if !n.vis.tracks_hover_paint() && !n.vis_flags.hover_group() && !n.vis.tracks_press() && press_scale.is_none() && press_offset.is_none() { continue; }
             if self.subtree_exiting(i) { continue; }
             if self.hover_flip(i, top, hover_cap, alone, &shared).is_some_and(|f| f.changed) { return true; }
@@ -775,12 +771,12 @@ impl RuntimeCore {
             }
             if held && !f.now { continue; }
             if f.on { track_active_id(&mut active_tracks, f.id); }
-            let prop = if f.member { P_GROUP_LIT } else { P_HOVER };
-            if paint_tracks::ready_from_rest(&mut self.scene, f.id, prop, 0.0, f.on as u8 as f32) {
-                if !f.member && unseen.get_or_insert_with(|| self.drew_nothing()).get(f.i).copied().unwrap_or(false) {
-                    self.scene.set(f.id, prop, f.on as u8 as f32);
+            let (prop, rest) = (f.kind.prop(), f.kind.rest());
+            if paint_tracks::ready_from_rest(&mut self.scene, f.id, prop, rest, f.target) {
+                if f.kind == FlipKind::Hover && unseen.get_or_insert_with(|| self.drew_nothing()).get(f.i).copied().unwrap_or(false) {
+                    self.scene.set(f.id, prop, f.target);
                 } else {
-                    self.scene.animate(f.id, prop, f.on as u8 as f32, f.anim);
+                    self.scene.animate(f.id, prop, f.target, f.anim);
                 }
             }
             changed = true;

@@ -306,6 +306,7 @@ impl Measurement<'_> {
             crate::theme::blends_srgb(),
             self.memo_chrome_bits(),
             self.window_size,
+            self.viewport_metrics,
             self.caret.clone(),
             self.layout_seen.clone(),
         );
@@ -403,6 +404,7 @@ impl Measurement<'_> {
         }
         self.caret_read |= replayed.caret;
         self.window_size_read |= replayed.window_size;
+        self.edr_headroom_read |= replayed.edr_headroom;
         for read in replayed.layout {
             layout_read::note_read_at(&mut self.layout_reads, &read.key, read.same, read.at);
         }
@@ -510,6 +512,7 @@ impl Measurement<'_> {
             window_size_read: Some(self.window_size_read),
             wm_state_read: None,
             primary_pointer_read: None,
+            edr_headroom_read: Some(self.edr_headroom_read),
             app_drag_read: None,
             layout_reads: self.layout_reads,
             memo_flattened: Some(pending),

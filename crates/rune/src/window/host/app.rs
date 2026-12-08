@@ -37,6 +37,12 @@ pub(crate) trait WindowApp {
     fn queue_on_reopen(&mut self, has_visible_windows: bool) -> Option<Arc<AtomicBool>>;
     fn has_power(&self) -> bool;
     fn queue_on_power(&mut self, event: crate::PowerEvent) -> bool;
+    fn has_clipboard_change(&self) -> bool;
+    fn queue_on_clipboard_change(&mut self) -> bool;
+    /// Whether the app set `App::on_window_event`.
+    fn has_window_event(&self) -> bool;
+    /// Runs `App::on_window_event` synchronously for one translated native event.
+    fn run_on_window_event(&mut self, event: &crate::WindowEvent) -> crate::input::window_event::WindowEventOutcome;
     /// Whether the app set `App::on_window_geometry`.
     fn watches_geometry(&self) -> bool;
     /// Runs `App::on_window_geometry` now.
@@ -47,6 +53,10 @@ pub(crate) trait WindowApp {
     fn watches_placement(&self) -> bool;
     /// Queues `App::on_placement` as an update for the next drain.
     fn queue_on_placement(&mut self, placement: crate::WindowPlacement);
+    /// Whether the app set `App::on_edr_headroom`.
+    fn watches_edr(&self) -> bool;
+    /// Runs `App::on_edr_headroom` synchronously right before a frame's commit.
+    fn run_on_edr(&mut self, headroom: crate::EdrHeadroom);
     fn drain_startup(&mut self, shortcuts: &crate::shortcuts::Guard, menus: &mut crate::native_menu::MenuGuard);
     fn drain_window(&mut self, shortcuts: &crate::shortcuts::Guard, menus: &mut crate::native_menu::MenuGuard) -> (WindowRequests, bool, bool);
     fn has_updates(&self) -> bool;
@@ -174,11 +184,14 @@ pub(in crate::window) fn test_app_with_requests<S: 'static>(
         keep_visible_during_quit_cleanup: false,
         on_reopen: None,
         on_power: None,
+        on_clipboard_change: None,
         on_open_args: None,
         on_spotlight_open: None,
         on_services: Default::default(),
+        on_window_event: None,
         on_geometry: None,
         on_placement: None,
+        on_edr: None,
         turn_scope: None,
         turn_scope_key: None,
         keep_layout: None,
@@ -206,11 +219,14 @@ pub(crate) struct TypedWindowApp<S: 'static> {
     pub(super) keep_visible_during_quit_cleanup: bool,
     pub(super) on_reopen: Option<fn(&mut S, bool, &mut Tx) -> bool>,
     pub(super) on_power: Option<crate::power::OnPower<S>>,
+    pub(super) on_clipboard_change: Option<crate::clipboard::watch::OnClipboardChange<S>>,
     pub(super) on_open_args: Option<crate::open_url::incoming::OnOpenArgs<S>>,
     pub(super) on_spotlight_open: Option<crate::spotlight::OnSpotlightOpen<S>>,
     pub(super) on_services: crate::app::service::ServiceHandlers<S>,
+    pub(super) on_window_event: Option<crate::input::window_event::OnWindowEvent<S>>,
     pub(super) on_geometry: Option<crate::window::geometry::OnWindowGeometry<S>>,
     pub(super) on_placement: Option<crate::window::placement::OnPlacement<S>>,
+    pub(super) on_edr: Option<crate::window::displays::edr::OnEdrHeadroom<S>>,
     pub(super) turn_scope: Option<TurnScope<S>>,
     pub(super) turn_scope_key: Option<std::rc::Rc<str>>,
     /// `App::layout_seed`'s keeper, and the seed it was last given (or the launch's own).
@@ -240,11 +256,14 @@ impl<S: 'static> TypedWindowApp<S> {
             keep_visible_during_quit_cleanup: false,
             on_reopen: None,
             on_power: None,
+            on_clipboard_change: None,
             on_open_args: None,
             on_spotlight_open: None,
             on_services: Default::default(),
+            on_window_event: None,
             on_geometry: None,
             on_placement: None,
+            on_edr: None,
             turn_scope: None,
             turn_scope_key: None,
             keep_layout: None,
@@ -299,11 +318,14 @@ impl<S: 'static> TypedWindowApp<S> {
             keep_visible_during_quit_cleanup: false,
             on_reopen: None,
             on_power: None,
+            on_clipboard_change: None,
             on_open_args: None,
             on_spotlight_open: None,
             on_services: Default::default(),
+            on_window_event: spec.on_window_event,
             on_geometry: None,
             on_placement: spec.placement.on_placement,
+            on_edr: spec.on_edr_headroom,
             turn_scope,
             turn_scope_key: None,
             keep_layout: None,
@@ -315,14 +337,16 @@ impl<S: 'static> TypedWindowApp<S> {
 
     #[cfg(test)]
     pub(crate) fn from_app(mut app: crate::App<S>, waker: crate::runtime::Waker) -> Self {
-        let (on_close_request, on_quit_request, on_open_failed, on_close, on_rest, on_reopen, on_power, on_quit, on_quit_cleanup, keep_visible_during_quit_cleanup) = (
-            app.on_close_request, app.on_quit_request, app.on_open_failed, app.on_close, app.on_rest, app.on_reopen, app.on_power, app.on_quit, app.on_quit_cleanup, app.keep_visible_during_quit_cleanup,
+        let (on_close_request, on_quit_request, on_open_failed, on_close, on_rest, on_reopen, on_power, on_clipboard_change, on_quit, on_quit_cleanup, keep_visible_during_quit_cleanup) = (
+            app.on_close_request, app.on_quit_request, app.on_open_failed, app.on_close, app.on_rest, app.on_reopen, app.on_power, app.on_clipboard_change, app.on_quit, app.on_quit_cleanup, app.keep_visible_during_quit_cleanup,
         );
         let on_open_args = app.on_open_args.take();
         let on_spotlight_open = app.on_spotlight_open.take();
         let on_services = std::mem::take(&mut app.on_services);
+        let on_window_event = app.on_window_event;
         let on_geometry = app.on_window_geometry;
         let on_placement = app.placement.on_placement;
+        let on_edr = app.on_edr_headroom;
         let comp = app.compositor.take();
         let (layout_seed, keep_layout) = (app.layout_seed.take(), app.keep_layout.take());
         #[cfg(all(debug_assertions, not(target_os = "android")))]
@@ -339,7 +363,7 @@ impl<S: 'static> TypedWindowApp<S> {
         };
         let turn_scope = rt.take_turn_scope();
         Self {
-            rt, shared, shared_waker: waker, shared_defaults: Some(shared_defaults), comp, on_frame_drawn: None, on_close_request, on_quit_request, on_open_failed, on_close, on_rest, on_quit, on_quit_cleanup, keep_visible_during_quit_cleanup, on_reopen, on_power, on_open_args, on_spotlight_open, on_services, on_geometry, on_placement, turn_scope, turn_scope_key: None,
+            rt, shared, shared_waker: waker, shared_defaults: Some(shared_defaults), comp, on_frame_drawn: None, on_close_request, on_quit_request, on_open_failed, on_close, on_rest, on_quit, on_quit_cleanup, keep_visible_during_quit_cleanup, on_reopen, on_power, on_clipboard_change, on_open_args, on_spotlight_open, on_services, on_window_event, on_geometry, on_placement, on_edr, turn_scope, turn_scope_key: None,
             keep_layout, kept_layout: layout_seed,
             #[cfg(all(debug_assertions, not(target_os = "android")))]
             dev_state,
@@ -539,6 +563,46 @@ impl<S: 'static> WindowApp for TypedWindowApp<S> {
         true
     }
 
+    fn has_clipboard_change(&self) -> bool { self.on_clipboard_change.is_some() }
+
+    fn queue_on_clipboard_change(&mut self) -> bool {
+        let Some(f) = self.on_clipboard_change else { return false };
+        self.shared.queue_update(Box::new(move |s, tx| {
+            #[cfg(feature = "hot")]
+            crate::hot::patched_or_original!("on_clipboard_change", f, s, tx);
+            #[cfg(not(feature = "hot"))]
+            f(s, tx);
+            true
+        }));
+        true
+    }
+
+    fn has_window_event(&self) -> bool { self.on_window_event.is_some() }
+
+    fn run_on_window_event(&mut self, event: &crate::WindowEvent) -> crate::input::window_event::WindowEventOutcome {
+        let Some(f) = self.on_window_event else {
+            return crate::input::window_event::WindowEventOutcome::default();
+        };
+        let mut consumed = false;
+        let mut live_only = false;
+        let mut sync_host = false;
+        let stale = self.rt.update_if(|s, tx| {
+            #[cfg(feature = "hot")]
+            let took = crate::hot::patched_or_original!("on_window_event", f, s, event, tx);
+            #[cfg(not(feature = "hot"))]
+            let took = f(s, event, tx);
+            consumed = took;
+            live_only = tx.live_only;
+            sync_host = tx.cold().is_some() || tx.pointer_mode_set.is_some();
+            took && !tx.live_only
+        });
+        crate::input::window_event::WindowEventOutcome {
+            consumed,
+            redraw: stale || (consumed && live_only),
+            sync_host,
+        }
+    }
+
     fn watches_geometry(&self) -> bool { self.on_geometry.is_some() }
 
     fn run_on_geometry(&mut self, geometry: crate::WindowGeometry) {
@@ -569,6 +633,16 @@ impl<S: 'static> WindowApp for TypedWindowApp<S> {
             #[cfg(not(feature = "hot"))]
             f(s, placement, tx)
         }));
+    }
+
+    fn watches_edr(&self) -> bool { self.on_edr.is_some() }
+
+    fn run_on_edr(&mut self, headroom: crate::EdrHeadroom) {
+        let Some(f) = self.on_edr else { return };
+        #[cfg(feature = "hot")]
+        self.rt.update_if(|s, tx| crate::hot::patched_or_original!("on_edr_headroom", f, s, headroom, tx));
+        #[cfg(not(feature = "hot"))]
+        self.rt.update_if(|s, tx| f(s, headroom, tx));
     }
 
     fn drain_startup(&mut self, shortcuts: &crate::shortcuts::Guard, menus: &mut crate::native_menu::MenuGuard) {

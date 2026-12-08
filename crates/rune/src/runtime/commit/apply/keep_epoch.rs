@@ -215,7 +215,7 @@ fn same_focus(a: &crate::cold::Cold<crate::el::FocusSpec>, b: &crate::cold::Cold
     let crate::el::FocusSpec {
         physical, focus_lost, enabled, opt_out, disabled, press_focus, autofocus, tab_always, order, group,
         directional, selected, reveal_selected, selected_row, preserve_on_press, ring, ring_radius,
-        within, ring_off, flat_within, within_keyboard, ring_for, default, press_on_return, highlight,
+        within, ring_off, flat_within, within_keyboard, ring_for, ring_always, ring_except, default, press_on_return, highlight,
         fill, border, follows, return_to, below, hover_below, wheel_dismiss, set_value, step,
         step_limit, key_up, key, key_preview, caret_browsing, caret_row_stops,
     } = &**b;
@@ -241,6 +241,8 @@ fn same_focus(a: &crate::cold::Cold<crate::el::FocusSpec>, b: &crate::cold::Cold
         && a.flat_within == *flat_within
         && a.within_keyboard == *within_keyboard
         && a.ring_for == *ring_for
+        && a.ring_always == *ring_always
+        && a.ring_except == *ring_except
         && a.default == *default
         && a.press_on_return == *press_on_return
         && a.highlight == *highlight
@@ -283,13 +285,14 @@ fn same_gestures(
     match (a, b) {
         (None, None) => true,
         (Some(x), Some(y)) => {
-            let crate::input::canvas_input::CanvasInput { wheel, magnify, rotate, smart_magnify, button, buttons } = &**y;
+            let crate::input::canvas_input::CanvasInput { wheel, magnify, rotate, smart_magnify, button, touch, buttons } = &**y;
             x.buttons == *buttons
                 && x.wheel.is_some() == wheel.is_some()
                 && x.magnify.is_some() == magnify.is_some()
                 && x.rotate.is_some() == rotate.is_some()
                 && x.smart_magnify.is_some() == smart_magnify.is_some()
                 && x.button.is_some() == button.is_some()
+                && x.touch.is_some() == touch.is_some()
         }
         _ => false,
     }
@@ -365,8 +368,8 @@ fn same_handlers(a: &crate::cold::Cold<crate::el::Handlers>, b: &crate::cold::Co
         on_spellcheck_languages, modal, on_escape, key_layer, key_layer_up, menu_bar_key, on_press, on_double_press,
         on_secondary_press, on_middle_press, on_any_press, on_hover, on_hover_change, on_focus_change,
         on_focus_within_change, hover_delay, hover_tracks_bounds, wheel_passes_below, on_pointer_move, pointer_lock,
-        gestures, on_drag, drag_out, drag_threshold, touch_at_once, touch_drag_axis, claims_drag_axis,
-        edge_drags, press_on_down, control_click_presses, on_drag_start, on_drag_end, drop, app_drag, app_drop, on_at_bottom,
+        gestures, on_drag, drag_out, drag_threshold, click_slop, touch_at_once, touch_drag_axis, claims_drag_axis,
+        edge_drags, long_press, keymap, press_on_down, control_click_presses, on_drag_start, on_drag_end, drop, app_drag, app_drop, on_at_bottom, on_scroll_snap,
         on_growth_settled, on_far_from_bottom, on_visible_rows, on_layout, on_screen_layout,
         on_drawn_layout, on_visible, on_intersection, on_mount, drawn_rect, on_scroll_offset, selection_copy,
         selection_copy_html, virtual_document_copy, on_selection_change, cursor, no_disabled_cursor, press_scale, press_offset, local_only,
@@ -409,6 +412,7 @@ fn same_handlers(a: &crate::cold::Cold<crate::el::Handlers>, b: &crate::cold::Co
         && a.on_drag.is_some() == on_drag.is_some()
         && a.drag_out.is_some() == drag_out.is_some()
         && opt_f32_bits(a.drag_threshold, *drag_threshold)
+        && opt_f32_bits(a.click_slop, *click_slop)
         && a.touch_at_once == *touch_at_once
         && a.touch_drag_axis == *touch_drag_axis
         && a.claims_drag_axis == *claims_drag_axis
@@ -419,6 +423,16 @@ fn same_handlers(a: &crate::cold::Cold<crate::el::Handlers>, b: &crate::cold::Co
             }),
             _ => false,
         }
+        && match (&a.long_press, long_press) {
+            (None, None) => true,
+            (Some(la), Some(lb)) => la.same_shape(lb),
+            _ => false,
+        }
+        && match (&a.keymap, keymap) {
+            (None, None) => true,
+            (Some(ka), Some(kb)) => ka.same_shape(kb),
+            _ => false,
+        }
         && a.press_on_down == *press_on_down
         && a.control_click_presses == *control_click_presses
         && a.on_drag_start.is_some() == on_drag_start.is_some()
@@ -427,6 +441,7 @@ fn same_handlers(a: &crate::cold::Cold<crate::el::Handlers>, b: &crate::cold::Co
         && same_app_drag(&a.app_drag, app_drag)
         && same_app_drop(&a.app_drop, app_drop)
         && a.on_at_bottom.is_some() == on_at_bottom.is_some()
+        && a.on_scroll_snap.is_some() == on_scroll_snap.is_some()
         && a.on_growth_settled.is_some() == on_growth_settled.is_some()
         && match (&a.on_far_from_bottom, on_far_from_bottom) {
             (None, None) => true,
@@ -470,10 +485,11 @@ fn same_node_cold(a: &crate::cold::Cold<NodeCold>, b: &crate::cold::Cold<NodeCol
         elided, input, focus, static_scale, time_scale,
         trace_name, trace_namespace, ride_bottom, label, live, run_layout, tabular_layout,
         live_text_seen, live_placeholder, looping, loop_times, frame_motion, opacity_motion, lead,
-        transition, transition_motion, enter_in_instant, matched, matched_motion, above,
-        above_boundary, span_y_of, resolved_anchor, scroll, scroll_axes, scroll_edges, wheel_scrolls, sticky,
+        transition, transition_motion, transition_opacity_motion, enter_in_instant, matched, matched_motion, above,
+        above_boundary, span_y_of, resolved_anchor, scroll, scroll_axes, scroll_edges, wheel_scrolls, stick_bottom_stop, scroll_snap, sticky,
         growth, glide, a11y, pixel_aspect, aspect_fit, material, help, help_icons, help_cut,
         help_cut_target, help_cut_rest, help_side, help_delay, help_anchor, help_open, data, trailing_space_on_double_click,
+        memo: _,
         #[cfg(debug_assertions)]
         scroll_source: _,
     } = &**b;
@@ -502,6 +518,7 @@ fn same_node_cold(a: &crate::cold::Cold<NodeCold>, b: &crate::cold::Cold<NodeCol
         && a.lead == *lead
         && opt_box_eq(&a.transition, transition)
         && opt_box_eq(&a.transition_motion, transition_motion)
+        && opt_box_eq(&a.transition_opacity_motion, transition_opacity_motion)
         && a.enter_in_instant == *enter_in_instant
         && a.matched == *matched
         && opt_box_eq(&a.matched_motion, matched_motion)
@@ -513,6 +530,8 @@ fn same_node_cold(a: &crate::cold::Cold<NodeCold>, b: &crate::cold::Cold<NodeCol
         && a.scroll_axes == *scroll_axes
         && a.scroll_edges == *scroll_edges
         && a.wheel_scrolls == *wheel_scrolls
+        && a.stick_bottom_stop == *stick_bottom_stop
+        && opt_box_eq(&a.scroll_snap, scroll_snap)
         && opt_box_eq(&a.sticky, sticky)
         && opt_box_eq(&a.growth, growth)
         && a.glide == *glide
@@ -554,7 +573,7 @@ fn same_node(
     // Cheap scalar checks first to reject changed nodes without touching cold allocations.
     if old.id != *id
         || old.role != *role
-        || old.flags != *flags
+        || !old.flags.same_for_epoch(*flags)
         || old.vis_flags != *vis_flags
         || old.inert != *inert
         || old.selection_off != *selection_off
@@ -588,7 +607,7 @@ fn same_node(
     });
     let same_layout = match text_layout {
         None => old_layout_id.is_none() && old.text_layout.is_none(),
-        Some(TextLayout::Paragraphs(_) | TextLayout::Columns(_)) => false,
+        Some(TextLayout::Paragraphs(_) | TextLayout::Columns(_) | TextLayout::Custom(_)) => false,
         Some(TextLayout::Single(l)) => old_layout_id.is_some() && text.layout_id(l) == old_layout_id,
     };
     if !same_layout {
@@ -654,6 +673,7 @@ pub(super) fn preserve_unchanged_epochs(
             .map(|(_, lid)| lid);
         if same_node(old, &nodes[ni], released, text) {
             nodes[ni].epoch = old.epoch;
+            nodes[ni].clear_repainted();
         }
     }
 }

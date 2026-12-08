@@ -17,6 +17,22 @@ impl<S: 'static> Runtime<S> {
         out
     }
 
+    /// Advances one frame identically to [`Self::frame`], returning the final resolved
+    /// pre-rasterization semantic [`FrameSnapshot`](crate::FrameSnapshot) in logical view points
+    /// without emitting GPU instances or rasterizing into the glyph / image atlases.
+    ///
+    /// GPU instance and atlas suppression is strictly scoped to this call; retained paint caches
+    /// are invalidated so a subsequent [`Self::frame`] rebuilds GPU instances cleanly.
+    #[inline(always)]
+    pub fn frame_snapshot(&mut self, dt: f64) -> crate::SnapshotFrame {
+        self.drain_headless_handle_updates();
+        let out = self.with_scoped_driver(|core, app| core.frame_snapshot(app, dt));
+        self.drain_headless_shared_windows();
+        self.run_headless_on_ready();
+        self.poll_headless_quit_cleanup();
+        out
+    }
+
     #[inline(always)]
     pub(crate) fn frame_split(&mut self, catch_up: f64, dt: f64) -> bool {
         self.drain_headless_handle_updates();

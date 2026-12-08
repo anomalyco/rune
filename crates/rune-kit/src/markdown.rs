@@ -93,21 +93,23 @@ mod style;
 mod table;
 mod task;
 mod text_links;
+mod transform;
 
 pub use dialect::Dialect;
-pub use find::{Case, Rendered, find, find_with};
+pub use find::{Case, Rendered, find, find_with, find_with_transform};
 pub use image::{ImageFrame, MissingImage};
 pub use style::MarkdownStyle;
 pub use table::TableShrink;
 pub use task::TaskActiveMark;
 pub use text_links::TextLink;
+pub use transform::{InputEdit, InputTransform, parse_with_transform};
 #[cfg(feature = "mermaid")] pub(crate) use style::DiagramPaint;
 
 use crate::budget::Budget;
 use crate::syntax::{Highlighter, SyntaxTheme};
 pub use crate::syntax::Syntax;
 use links::{CodeLink, LinkHelp, LinkLook, LinkRing, LinkTargets, LinkWire};
-pub use cache::{parse_cached, parse_cached_with};
+pub use cache::{parse_cached, parse_cached_with, parse_cached_with_transform};
 #[cfg(test)]
 use memo::{block_builds, reset_block_builds};
 pub use highlight::{Highlight, HighlightItem};
@@ -115,8 +117,8 @@ pub use parser::{parse, parse_with};
 
 use autolink::autolink_inline;
 #[cfg(test)]
-use cache::{CACHE, PARSES, REPARSED_BLOCKS, STREAMS, doc_cached, stream_cached, stream_cached_with_meta};
-use cache::{doc_cached_with_meta, stream_cached_with_chunks};
+use cache::{CACHE, PARSES, REPARSED_BLOCKS, STREAMS, doc_cached, doc_cached_with_meta, stream_cached, stream_cached_with_meta};
+use cache::{doc_cached_with_transform, stream_cached_with_transform};
 use task::{TaskPaint, TaskState, active_box, active_mark};
 use parser::{BlockMap, CLOSE, Cut, LINK_CLOSE, PAD, ParsedDoc, Source, SpanMap, parse_doc_with, unpadded};
 #[cfg(test)]
@@ -289,6 +291,7 @@ pub struct Markdown {
     block_keys: Vec<(usize, String)>,
     highlights: Vec<(Vec<Range<usize>>, Highlight)>,
     dialect: Dialect,
+    input_transform: Option<InputTransform>,
     reveal: f32,
     streaming: bool,
     on_link: Option<LinkWire>,
@@ -337,7 +340,7 @@ thread_local! {
 
 impl Markdown {
     pub fn new(src: impl Into<String>) -> Markdown {
-        Markdown { src: src.into(), style: None, block_keys: Vec::new(), highlights: Vec::new(), dialect: Dialect::default(), reveal: -1.0, streaming: false, on_link: None, on_link_secondary: None, on_link_hover: None, link_menu: true, link_look: None, link_help: None, link_ring: None, link_targets: None, code_link: None, text_links: None,
+        Markdown { src: src.into(), style: None, block_keys: Vec::new(), highlights: Vec::new(), dialect: Dialect::default(), input_transform: None, reveal: -1.0, streaming: false, on_link: None, on_link_secondary: None, on_link_hover: None, link_menu: true, link_look: None, link_help: None, link_ring: None, link_targets: None, code_link: None, text_links: None,
             on_task: None, tasks_read_only: false, selectable: false, copy_source: false, scroll_wide: false, wrap_code: false, wrap_anywhere: false, tentative: None, highlighter: Highlighter::builtin(),
             #[cfg(feature = "mermaid")]
             diagram_frame: None,
@@ -689,6 +692,7 @@ impl Markdown {
             && self.link_ring.is_none()
             && self.link_targets.is_none()
             && self.code_link.is_none()
+            && self.input_transform.is_none()
             && self.text_links.is_none()
             && self.on_task.is_none()
             && !(self.selectable && self.copy_source)
@@ -733,11 +737,12 @@ impl Markdown {
     fn render_uncached(mut self, style: &MarkdownStyle) -> El {
         #[cfg(test)]
         RENDERS.with(|n| n.set(n.get() + 1));
+        let transform = self.input_transform.as_ref();
         let ((blocks, sources, tasks, starts, maps), orig_meta, orig_chunks) = if self.streaming {
-            let (doc, meta, chunks) = stream_cached_with_chunks(&self.src, self.dialect);
+            let (doc, meta, chunks) = stream_cached_with_transform(&self.src, self.dialect, transform);
             (doc, meta, Some(chunks))
         } else {
-            let (doc, meta) = doc_cached_with_meta(&self.src, self.dialect);
+            let (doc, meta) = doc_cached_with_transform(&self.src, self.dialect, transform);
             (doc, meta, None)
         };
         let (blocks, maps, meta) = match &self.text_links {

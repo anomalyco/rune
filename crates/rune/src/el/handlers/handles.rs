@@ -369,13 +369,16 @@ impl fmt::Debug for ValueHandler {
 
 /// Opaque, cheaply cloneable single-`Rc` mutable projection to a [`TextEdit`] in app state.
 ///
-/// Fits [`El::on_edit_handler`].
+/// Fits [`El::on_edit_handler`]. Lenses built with [`Self::new_opt`] or [`Self::from_erased_opt`]
+/// may return `None` when the target [`TextEdit`] has gone away (for example a closed dialog or
+/// removed row); the runtime then drops the event for that field without mutating state.
 ///
 /// ```
 /// use rune::{EditLens, TextEdit};
 ///
-/// struct App { draft: TextEdit }
+/// struct App { draft: TextEdit, note: Option<TextEdit> }
 /// let _typed = EditLens::new(|s: &mut App| &mut s.draft);
+/// let _fallible = EditLens::new_opt(|s: &mut App| s.note.as_mut());
 /// let _erased = EditLens::from_erased(|s| &mut s.downcast::<App>().draft);
 /// ```
 #[derive(Clone)]
@@ -388,6 +391,18 @@ impl EditLens {
     /// the returned borrow lifetime to `&mut S`.
     #[inline]
     pub fn new<S: 'static>(f: impl for<'a> Fn(&'a mut S) -> &'a mut TextEdit + 'static) -> Self {
+        Self(Rc::new(edit_fn(move |s| Some(f(downcast::<S>(s))))))
+    }
+
+    /// Creates a fallible `EditLens` for state type `S`. Returning `None` declines the event or
+    /// focus sync when the [`TextEdit`] no longer exists in `S`, as if the field were disabled.
+    ///
+    /// Wrap a capturing closure in [`edit_access_opt`](crate::edit_access_opt) if Rust needs help
+    /// tying the returned borrow lifetime to `&mut S`.
+    #[inline]
+    pub fn new_opt<S: 'static>(
+        f: impl for<'a> Fn(&'a mut S) -> Option<&'a mut TextEdit> + 'static,
+    ) -> Self {
         Self(Rc::new(edit_fn(move |s| f(downcast::<S>(s)))))
     }
 
@@ -395,12 +410,36 @@ impl EditLens {
     /// borrow to `StateAccess<'a>`.
     #[inline]
     pub fn from_erased(f: impl for<'a> Fn(StateAccess<'a>) -> &'a mut TextEdit + 'static) -> Self {
+        Self(Rc::new(edit_fn(move |s| Some(f(StateAccess::new(s))))))
+    }
+
+    /// Creates a fallible `EditLens` directly over [`StateAccess`], tying the returned
+    /// `Option<&'a mut TextEdit>` borrow to `StateAccess<'a>`.
+    #[inline]
+    pub fn from_erased_opt(
+        f: impl for<'a> Fn(StateAccess<'a>) -> Option<&'a mut TextEdit> + 'static,
+    ) -> Self {
         Self(Rc::new(edit_fn(move |s| f(StateAccess::new(s)))))
     }
 
     /// Projects the mutable [`TextEdit`] from `state`, preserving the `'a` borrow lifetime.
+    ///
+    /// # Panics
+    ///
+    /// Panics if a fallible lens (created with [`Self::new_opt`] or [`Self::from_erased_opt`])
+    /// returns `None`. Use [`Self::try_call`] when the lens may decline.
     #[inline]
     pub fn call<'a>(&self, state: StateAccess<'a>) -> &'a mut TextEdit {
+        match self.try_call(state) {
+            Some(edit) => edit,
+            None => panic!("EditLens returned None; use EditLens::try_call for fallible lenses"),
+        }
+    }
+
+    /// Projects the mutable [`TextEdit`] from `state` if present, returning `None` when a
+    /// fallible lens declines.
+    #[inline]
+    pub fn try_call<'a>(&self, state: StateAccess<'a>) -> Option<&'a mut TextEdit> {
         (self.0)(state.into_inner())
     }
 

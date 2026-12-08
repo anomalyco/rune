@@ -434,7 +434,16 @@ impl RuntimeCore {
             tx.local_only = true;
             return true;
         }
-        let Some(i) = self.focused_index() else { return false; };
+        let Some(i) = self.focused_index() else {
+            if !ev.mods.shift
+                && self.focused_input().is_none()
+                && self.directional_focus_enter_unfocused(app, ev, layer_scope, tx)
+            {
+                tx.local_only = true;
+                return true;
+            }
+            return false;
+        };
         if !self.can_focus(i) { return false; }
         // Past Tab, a Shift-modified key navigates and presses nothing: it goes on to the app.
         // Typed text still type-selects (Shift-A is "A").

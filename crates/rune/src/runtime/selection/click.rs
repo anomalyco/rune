@@ -296,10 +296,12 @@ impl Drop for StateOverrideGuard<'_> {
         }
         if std::thread::panicking() {
             drop(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                self.saved.restore((self.access)(self.app.states()));
+                if let Some(edit) = (self.access)(self.app.states()) {
+                    self.saved.restore(edit);
+                }
             })));
-        } else {
-            self.saved.restore((self.access)(self.app.states()));
+        } else if let Some(edit) = (self.access)(self.app.states()) {
+            self.saved.restore(edit);
         }
     }
 }
@@ -407,8 +409,10 @@ impl RuntimeCore {
         // rest layout.
         let jn = &self.tree.nodes[ji];
         let path = jn.path.clone();
+        let click_slop = jn.handlers.click_slop.filter(|_| !touch);
         let d = self.down_drag(ji, x, y, clicks, touch);
         let mut held = capture::Held::new(path, d, crate::PointerButton::Primary, (x, y), down_at, second, None).on_link(link).activation(activation).velocity(self.start_drag_velocity(touch));
+        held.click_slop = click_slop;
         held.touch = touch;
         self.pointer.hold_press(held);
     }
@@ -428,7 +432,7 @@ impl RuntimeCore {
             return;
         }
         let Some(path) = self.edit.input_click.dragging_path().map(str::to_owned) else { return };
-        if self.pointer.press_held().is_some_and(|h| !press_run::within_drag_slop(h.at, (x, y), h.touch)) {
+        if self.pointer.press_held().is_some_and(|h| !h.within_slop((x, y))) {
             self.edit.input_click.presses.clear();
         }
         if self.tree.find_path(&path, |i| !self.subtree_exiting(i) && self.tree.nodes[i].input.is_some()).is_none() {
@@ -503,10 +507,14 @@ impl RuntimeCore {
             && self.allowed(i)
             && let Some(f) = self.tree.nodes[i].input.as_deref().and_then(|inp| inp.on_input_press.clone())
         {
-            let composing = self.tree.nodes[i].input.as_deref().is_some_and(|inp| {
-                inp.edit.preedit().is_some()
-                    || inp.access.as_ref().is_some_and(|access| access(app.states()).preedit().is_some())
-            });
+            let live = match self.tree.nodes[i].input.as_deref().and_then(|inp| inp.access.clone()) {
+                Some(access) => match access(app.states()) {
+                    Some(e) => e.preedit().is_some(),
+                    None => { self.edit.drop_input_drag(); return false; }
+                },
+                None => false,
+            };
+            let composing = live || self.tree.nodes[i].input.as_deref().is_some_and(|inp| inp.edit.preedit().is_some());
             if !composing {
                 let press = self.build_input_press(i, x, y, mods, u32::from(clicks), touch);
                 let prev_mods = std::mem::replace(&mut one.mods, mods);
@@ -533,6 +541,10 @@ impl RuntimeCore {
         let s = self.env.scale;
         match step {
             Step::Down { clicks, mods, touch, .. } => {
+                if access(app.states()).is_none() {
+                    self.edit.drop_input_drag();
+                    return false;
+                }
                 let shift = mods.shift;
                 self.set_focus(app, Some(path), false);
                 if touch
@@ -546,7 +558,10 @@ impl RuntimeCore {
                 // the composition in place.
                 self.finish_ime(app, one, true);
                 let changed_sel = {
-                    let e = access(app.states());
+                    let Some(e) = access(app.states()) else {
+                        self.edit.drop_input_drag();
+                        return false;
+                    };
                     e.set_single_line(single);
                     e.break_history_group();
                     e.clear_typing_style();
@@ -602,7 +617,10 @@ impl RuntimeCore {
                     return false;
                 }
                 let changed_sel = {
-                    let e = access(app.states());
+                    let Some(e) = access(app.states()) else {
+                        self.edit.drop_input_drag();
+                        return false;
+                    };
                     e.set_single_line(single);
                     if e.preedit().is_some() {
                         self.edit.clear_input_click();

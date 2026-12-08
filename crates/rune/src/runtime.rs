@@ -14,6 +14,7 @@ use std::rc::Rc;
 use std::sync::Arc;
 
 use parley::Layout;
+#[cfg(test)]
 use parley::editing::Cursor;
 use parley::layout::Affinity;
 use rune_motion::{
@@ -65,10 +66,10 @@ pub(crate) mod anchor;
 mod api;
 mod commit;
 mod cx;
-pub(crate) use cx::PrimaryPointer;
+pub(crate) use cx::{PrimaryPointer, viewport::ViewportMetrics};
 mod drag_out_host;
 mod edge_pump;
-mod elements;
+pub(crate) mod elements;
 pub(crate) mod event_log;
 mod font_families;
 mod frame;
@@ -76,6 +77,7 @@ mod frame;
 mod hot_state;
 mod init;
 mod input;
+pub use input::arena as gesture_arena;
 #[cfg(any(target_os = "ios", test))]
 pub(crate) use input::app_ime::{KeyboardEdit, KeyboardTarget};
 #[cfg(any(target_os = "ios", test))]
@@ -92,6 +94,7 @@ use node_index::NodeIndex;
 mod paint;
 pub(crate) use paint::build::drag_preview::PreparedDragPreview;
 pub use paint::ScaledPaint;
+pub use paint::{FrameSnapshot, PaintCluster, PaintCommand, PaintTextRun, RoundedBox, SnapshotFrame, UnsupportedPaint};
 pub(crate) use paint::SubtreeCapture;
 mod paint_probe;
 pub(crate) mod panic_recovery;
@@ -99,7 +102,7 @@ mod pick;
 mod playground;
 mod rect;
 mod rest;
-pub use rest::register_thread_rest_hook;
+pub use rest::{is_live_commit, register_thread_rest_hook, runtime_commit_generation, runtime_slot};
 mod scroll;
 pub(crate) mod selection;
 pub(crate) mod shared_state;
@@ -238,6 +241,7 @@ pub(crate) use anchor::anchor_position;
 use anchor::{anchor_ancestors, anchor_index, anchor_index_live, anchor_index_live_in, step_up};
 pub use cx::{Cx, Env, Waker, commit_generation};
 pub use cx::display_features::{DISPLAY_FEATURES_ENV, DisplayFeature, DisplayFeatureKind, DisplayFeatureOcclusion, DisplayFeatureOrientation, DisplayFeatureState};
+pub use cx::edr_headroom::EdrHeadroom;
 pub use cx::provided::{Provided, provided};
 pub(crate) use cx::provided::{ScopeNode, capture_provided, with_provided};
 pub(crate) use cx::caret_of;
@@ -247,7 +251,7 @@ pub use input::focus::access_keys::keyboard_cues_visible;
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) use frame::scene_setup::downcast_scene_windows;
 pub(crate) use frame::scene_setup::{SceneSetup, with_scene_clock, with_scene_setup, with_scene_setup_windows};
-pub use elements::{ClickError, ElementInfo, MatchedHandover, Pose, ResolvedTextStyle};
+pub use elements::{ClickError, ElementInfo, FlexAlign, FlexInfo, FlexJustify, FrameDamage, MatchedHandover, Occluder, Pose, PresentedDamage, ResolvedTextStyle};
 pub use panic_recovery::{PanicPhase, PanicReport};
 pub use pick::{Pick, Picked};
 #[cfg(debug_assertions)]

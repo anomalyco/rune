@@ -75,7 +75,14 @@ impl Scene {
             self.remove(from);
             let mut entrance = self.enter_anim(b);
             entrance.preserve_reduced_easing = false;
-            let acts = self.nodes[b].phase_step(&mut self.exiting, PhaseEvent::FadeIn { entrance });
+            let fx_entrance = self
+                .enter_opacity_anim(b)
+                .or_else(|| self.presence_opacity_track(b).map(|_| entrance))
+                .map(|mut a| {
+                    a.preserve_reduced_easing = false;
+                    a
+                });
+            let acts = self.nodes[b].phase_step(&mut self.exiting, PhaseEvent::FadeIn { entrance, fx_entrance });
             self.apply(b, acts);
             return;
         }

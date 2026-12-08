@@ -125,7 +125,7 @@ impl Intent {
             x if x == prop::RADIUS.id => Self::SHAPE,
             x if x == prop::FILL.id => Self::CONTENTS,
             x if x == prop::MASK.id => Self::REVEAL,
-            x if x == prop::PRESENCE.id => Self::TRANSITION | Self::OPACITY,
+            x if x == prop::PRESENCE.id || x == prop::PRESENCE_OPACITY.id => Self::TRANSITION | Self::OPACITY,
             _ => Self::CONTENTS,
         }
     }

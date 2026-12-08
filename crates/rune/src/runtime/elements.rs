@@ -2,7 +2,13 @@
 //! `text_offset_at`). Point picking lives in `runtime/pick.rs`.
 use super::*;
 
+pub(crate) mod inspect;
+mod occluders;
 mod queries;
+pub use inspect::{FlexAlign, FlexInfo, FlexJustify, FrameDamage, PresentedDamage};
+pub(in crate::runtime) use inspect::LastDamage;
+pub(in crate::runtime) use occluders::tooltip_occluder;
+pub use occluders::Occluder;
 pub use queries::ClickError;
 
 /// Resolved typography of a text element ([`ElementInfo::text_style`]).
@@ -69,6 +75,17 @@ pub struct ElementInfo {
     pub text_style: Option<ResolvedTextStyle>,
     /// Padding plus border `[left, top, right, bottom]` in window points: text draws inside it.
     pub inset: [f32; 4],
+    /// Authored margin `[left, top, right, bottom]` resolved to window points (`[0.0; 4]` on
+    /// exiting or synthetic entries). Matches [`Self::inset`]'s edge order, with horizontal edges
+    /// swapped for flowing children inside an RTL parent.
+    pub margin: [f32; 4],
+    /// Authored flex layout properties for live `Display::Flex` elements; `None` for grid, block,
+    /// hidden, exiting, and synthetic entries.
+    pub layout: Option<FlexInfo>,
+    /// Innermost enclosing [`memo`](crate::memo) or [`region`](crate::region) full nested path
+    /// (e.g. `"outer/inner"`) and env-mixed version hash. Internal `cached()` wrappers are omitted;
+    /// `None` outside any memo/region or on synthetic entries.
+    pub memo: Option<(String, u64)>,
     /// Laid-out text `[width, height]` in window points (`None` for non-text elements and secure text).
     pub text_size: Option<[f32; 2]>,
     /// Whether this text element wraps lines ([`El::wrap`]).
@@ -130,10 +147,17 @@ pub struct ElementInfo {
     pub item_selected: bool,
     /// Whether the element is still changing ([`El::busy`], ARIA `aria-busy`).
     pub busy: bool,
-    /// How far [`El::sticky_top`], [`El::sticky_bottom`] or [`El::sticky_left`] moved it from
-    /// where scrolling put it this frame, in points: down for a stuck header, up for a stuck
-    /// footer, right for a stuck left element, 0 when it isn't stuck. `rect` already includes it.
+    /// How far [`El::sticky_top`], [`El::sticky_bottom`], [`El::sticky_left`] or
+    /// [`El::sticky_right`] moved it from where scrolling put it this frame, in points: vertical
+    /// shift when non-zero, otherwise horizontal shift (for backward compatibility; see
+    /// `stuck_xy` for simultaneous two-axis sticky shifts). `rect` already includes it.
     pub stuck: f32,
+    /// Per-axis sticky shift `[dx, dy]` this frame, in points: positive `dx` shifts right
+    /// (`sticky_left` in LTR or `sticky_right` mirrored in RTL), negative `dx` shifts left
+    /// (`sticky_right` in LTR or `sticky_left` mirrored in RTL), positive `dy` shifts down
+    /// (`sticky_top`), negative `dy` shifts up (`sticky_bottom`). `[0.0, 0.0]` when not stuck.
+    /// `rect` already includes it.
+    pub stuck_xy: [f32; 2],
     /// True when this visible [`El::system_material`](crate::El::system_material) element
     /// exceeded the window's native material cap ([`App::max_native_materials`](crate::App::max_native_materials),
     /// default [`MAX_NATIVE_MATERIALS`](crate::MAX_NATIVE_MATERIALS)) on the last frame and drew
@@ -307,7 +331,7 @@ impl RuntimeCore {
         }
         let store = self.scene.store();
         let animating = |id: NodeId| store.is_animating(id, prop::FRAME) || store.is_animating(id, prop::TRAVEL)
-            || store.is_animating(id, prop::PRESENCE) || store.is_animating(id, prop::OFFSET) || store.is_animating(id, prop::SCALE) || store.is_animating(id, P_PRESS_SCALE) || store.is_animating(id, P_PRESS_OX) || store.is_animating(id, P_PRESS_OY)
+            || store.is_animating(id, prop::PRESENCE) || store.is_animating(id, prop::PRESENCE_OPACITY) || store.is_animating(id, prop::OFFSET) || store.is_animating(id, prop::SCALE) || store.is_animating(id, P_PRESS_SCALE) || store.is_animating(id, P_HOVER_SCALE) || store.is_animating(id, P_GROUP_SCALE) || store.is_animating(id, P_PRESS_OX) || store.is_animating(id, P_PRESS_OY)
             || store.is_animating(id, P_SCALE) || store.is_animating(id, P_W_FRAC) || store.is_animating(id, P_H_FRAC) || store.is_animating(id, P_LIVE_W) || store.is_animating(id, P_LIVE_H) || store.is_animating(id, prop::ROTATION) || paint_pose_springing(store, id)
             || (!self.reduced_motion && self.motion.loop_active(id, store.node_time(id)));
         let sel_ranges = self.selection_ranges();
@@ -443,6 +467,15 @@ impl RuntimeCore {
                     let h = l.spec_height_with_mode(spec.style, s, spec.exact_lines, spec.cold.line_height_mode) / s;
                     Some([w, h])
                 }).flatten();
+                let layout_info = if !exiting
+                    && i < self.commit.memo.present_len
+                    && self.commit.layout.mounted_node_index(n.id.0).is_some()
+                {
+                    let parent_node = n.parent.and_then(|pi| self.tree.nodes.get(pi));
+                    inspect::margin_and_flex(self.commit.layout.style(n.taffy), n, parent_node, self.viewport.0)
+                } else {
+                    ([0.0; 4], None)
+                };
                 Some(ElementInfo {
                     trace_name: n.trace_name,
                     trace_namespace: n.trace_namespace,
@@ -497,6 +530,9 @@ impl RuntimeCore {
                         }
                     }),
                     inset: n.inset,
+                    margin: layout_info.0,
+                    layout: layout_info.1,
+                    memo: inspect::innermost_memo(&self.tree.nodes, i),
                     text_size,
                     wrap: n.text.as_ref().is_some_and(|t| t.wrap),
                     truncate: n.text.as_ref().is_some_and(|t| t.truncate || t.truncate_fade || t.max_lines > 0),
@@ -528,7 +564,8 @@ impl RuntimeCore {
                     expanded: n.a11y.expanded,
                     item_selected: n.focus.selected,
                     busy: n.a11y.more.as_deref().is_some_and(|m| m.busy),
-                    stuck: self.scroll.stuck.get(i).copied().unwrap_or(0.0),
+                    stuck: sticky::scalar_stuck(self.scroll.stuck.get(i).copied().unwrap_or([0.0; 2])),
+                    stuck_xy: self.scroll.stuck.get(i).copied().unwrap_or([0.0; 2]),
                     material_fallback: self.paint.material_fallback(n.id),
                     virtual_extent: self.commit.virtuals.contains_key(&n.path) && n.vis.fill.a == 0.0
                         && n.vis.border_width() == 0.0 && n.vis.shadows.is_empty() && n.text.is_none() && n.vis.icon.is_none(),
@@ -548,12 +585,12 @@ impl RuntimeCore {
                 key: Some(path.clone()), test_id: None, path, role: "text", label: None, text: None,
                 rect: [r.x, r.y, r.w, r.h], target: [t.x, t.y, t.w, t.h],
                 opacity: f.source_alpha, layer_opacity: 1.0, scale: 1.0, blur: 0.0, backdrop_blur: 0.0, radius: 0.0, fill: Color::TRANSPARENT, border_color: None, text_color: None, text_style: None,
-                inset: [0.0; 4], text_size: None, wrap: false, truncate: false, text_cut: false, clips: false, scroll_axes: [false, false], raised: false,
+                inset: [0.0; 4], margin: [0.0; 4], layout: None, memo: None, text_size: None, wrap: false, truncate: false, text_cut: false, clips: false, scroll_axes: [false, false], raised: false,
                 hover: 0.0, press: 0.0, moving: true, parent: None,
                 visible: [r.x.max(c[0]), r.y.max(c[1]), (r.edges()[2].min(c[2]) - r.x.max(c[0])).max(0.0),
                     (r.edges()[3].min(c[3]) - r.y.max(c[1])).max(0.0)],
                 revealing: true, in_growing_row: false, scrolling: false, scrolled: [0.0; 2], virtual_extent: false, live_intent: 0, caret: None, edit_range: None, drag_out: false,
-                help: None, description: None, selected: None, level: None, expanded: None, item_selected: false, busy: false, stuck: 0.0, material_fallback: false,
+                help: None, description: None, selected: None, level: None, expanded: None, item_selected: false, busy: false, stuck: 0.0, stuck_xy: [0.0; 2], material_fallback: false,
             });
         }
         self.link_elements(&mut elements);
@@ -564,6 +601,7 @@ impl RuntimeCore {
     pub(super) fn run_pick_reads(&mut self, app: &mut dyn AppDriver, tx: &mut Tx) {
         self.capture_highlight_read_anchors(tx);
         let mut elements: Option<Vec<ElementInfo>> = None;
+        let mut frame_damage: Option<FrameDamage> = None;
         let mut ran_shared = false;
         for read in tx.take_cold(|cold| &mut cold.pick_reads) {
             // Run on the caller's `tx` so callbacks can inspect or replace it (e.g. discarding an
@@ -591,6 +629,9 @@ impl RuntimeCore {
                 }
                 crate::el::PickRead::Elements { f } => {
                     if let Some(f) = f.take() { let list = elements.get_or_insert_with(|| this.elements()); f(app.states(), list, out); this.commit.dirty = true; }
+                }
+                crate::el::PickRead::FrameDamage { f } => {
+                    if let Some(f) = f.take() { let dmg = frame_damage.get_or_insert_with(|| this.frame_damage()); f(app.states(), dmg, out); this.commit.dirty = true; }
                 }
                 crate::el::PickRead::Layout { key, f } => {
                     if let Some(f) = f.take() { let rect = this.window_layout_now(&key); f(app.states(), rect, out); this.commit.dirty = true; }
@@ -628,8 +669,8 @@ impl RuntimeCore {
     /// ramping linearly over [`sticky::SHADOW_RAMP`] points of sticky shift).
     pub(in crate::runtime) fn stuck_shadow_alpha(&self, i: usize) -> f32 {
         if !self.tree.has_sticky { return 0.0; }
-        let stuck = self.scroll.stuck.get(i).copied().unwrap_or(0.0);
-        (stuck.abs() / sticky::SHADOW_RAMP).min(1.0)
+        let stuck = self.scroll.stuck.get(i).copied().unwrap_or([0.0; 2]);
+        (sticky::max_stuck(stuck) / sticky::SHADOW_RAMP).min(1.0)
     }
 
     /// Presented shadows for node `i`: sprung `El::box_shadow`s followed by active
@@ -663,6 +704,29 @@ impl RuntimeCore {
             self.scene.presented(n.id)?;
             let shadows = self.presented_shadows_at(i);
             (!shadows.is_empty()).then(|| (n.path.clone(), shadows))
+        }).collect()
+    }
+
+    /// Unscaled local first-baseline offset (layout points from the element's top border edge)
+    /// for each presented node that produced one, keyed by element path, for `--tree` JSON.
+    pub(crate) fn presented_baselines_by_path(&self) -> HashMap<String, f32> {
+        let s = self.env.scale;
+        self.tree.nodes.iter().enumerate().filter_map(|(i, n)| {
+            self.scene.presented(n.id)?;
+            let mounted = self.commit.layout.mounted_node_index(n.id.0) == Some(i);
+            let local_b = mounted
+                .then(|| self.commit.layout.first_baseline(n.taffy))
+                .flatten()
+                .or_else(|| {
+                    let spec = n.text.as_deref()?;
+                    let flow = n.text_layout.as_ref()?.view();
+                    let base_px = flow.first_baseline()?;
+                    let th = commit::text_layout::text_height(spec, flow, s) / s;
+                    let oy = commit::text_layout::text_y(spec, n.inset[1], n.local.h - n.inset[3], th);
+                    let b = oy + base_px / s;
+                    b.is_finite().then_some(b)
+                })?;
+            Some((n.path.clone(), local_b))
         }).collect()
     }
 

@@ -81,25 +81,26 @@ pub(crate) use direction::{DirEffect, DirEvent, Flow, Pin, mirror_anchor, mirror
 pub use drop::{DropDescription, DropDescriptionKind, DropFeedback, DropInfo, FileDragId};
 pub(crate) use drop::{DropHoverFn, DropSpec};
 pub(crate) use focus::{FocusSpec, ModalSpec, PressFocus};
+pub(crate) use handlers::ActionFn;
 pub(crate) use handler_set::{CustomA11yAction, FarFromBottomBasis, Handlers, IntersectionObserver};
 pub use grid::{GridRow, grid};
 pub use handlers::{
-    A11yActionHandler, AcceptsDragHandler, AcceptsPayloadHandler, AnyPressHandler, BoolHandler,
+    A11yActionHandler, AcceptsDragHandler, AcceptsPayloadHandler, ActionHandler, AnyPressHandler, BoolHandler,
     ButtonHandler, Drag, DragEndHandler, DragHandler, DragPayloadHandler, DragPreviewHandler,
     DropFileHandlesHandler, DropFilesHandler, DropTextHandler, EditLens, FieldMenuBuildHandler,
     FieldMenuPickHandler, InputCopyHandler, InputPasteHandler, InputPressHandler, KeyHandler,
     LayoutHandler, LinkHandler, LinkHoverHandler, LinkSecondaryHandler, MagnifyHandler,
     PasteContentHandler, PasteHandler, PayloadDragEndHandler, PayloadDragStartHandler,
     PayloadDropHandler, PayloadHoverHandler, Phase, PhysicalInputHandler, PillPressHandler,
-    PointerEvent, PointerHandler, PointerPress, RotateHandler, ScrollBoolHandler,
+    PointerEvent, PointerHandler, PointerPress, RotateHandler, ScrollBoolHandler, ScrollSnapHandler,
     SelectionChangeHandler, SmartMagnifyHandler, SpellcheckLanguagesHandler, StepHandler, SwipeEdge,
-    TxHandler, ValueHandler, VisibleRowsHandler, WheelHandler,
+    TouchHandler, TxHandler, ValueHandler, VisibleRowsHandler, WheelHandler,
 };
 pub(crate) use handlers::{A11yActionFn, AnyPressFn, DragEndFn, DragFn, DragOutFn, InputKeyFn, PointerFn, PointerMotionFn, PressFn, SetValueFn, StepFn, StepLimitFn, WindowDrag};
 pub use help::{HelpKey, TextHelp};
 pub(crate) use help::{HELP_KEY, HELP_ROW, HelpKeyIcon, help_words};
 pub use input::{Autofill, InputMode, InputSpec, TextGeometryLine, auto_grow, edit_access, text_input};
-pub use text::InputPress;
+pub use text::{InputPress, edit_access_opt};
 pub(crate) use input::InputModelFlags;
 pub use items::VirtualItems;
 pub use layout::GridTrack;
@@ -112,8 +113,8 @@ pub use rune_motion::Cycle;
 pub use scroll::DragAutoScroll;
 pub(crate) use scroll::FadeStyle;
 pub use scroll::ScrollFade;
-pub use scroll::ScrollSpec;
-pub(crate) use scroll::{AtBottomFn, ScrollAxes, ScrollEdges, VisibleRowsFn};
+pub use scroll::{ScrollSnapAlign, ScrollSnapAxis, ScrollSnapStop, ScrollSnapType, ScrollSpec};
+pub(crate) use scroll::{AtBottomFn, ScrollAxes, ScrollEdges, ScrollSnapFn, ScrollSnapSpec, VisibleRowsFn};
 pub(crate) use selection_scope::{apply_selection_off, selection_off};
 pub use selection_style::{CaretStyle, SelectionStyle};
 pub use shader::ElementShader;
@@ -129,14 +130,14 @@ pub use text_spec::TextSpec;
 pub use text_spec::TextStroke;
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) use tx::PreparedRequest;
-pub(crate) use tx::{Commit, FocusAsk, MenuReturnFocusOp, FullScreenRequest, HoverSnapshot, InputVisualSnapshot, InputVisualSource, KeyedWake, KeyedWakeOp, MotionSource, SelectRequest, SharedWindowRequest, SubtreeCaptureFn, SubtreeCaptureRequest, TraceCalls, innermost_hover_key, normalize_wake_deadline};
+pub(crate) use tx::{Commit, FocusAsk, MenuReturnFocusOp, FullScreenRequest, HoverSnapshot, InputVisualSnapshot, InputVisualSource, KeyedWake, KeyedWakeOp, KeymapSnapshot, KeymapTxOp, MotionSource, SelectRequest, SharedWindowRequest, SubtreeCaptureFn, SubtreeCaptureRequest, TraceCalls, innermost_hover_key, normalize_wake_deadline};
 pub use tx::{PressActivation, ScrollGlide, Shell, Tx, WakeKey};
 #[cfg(feature = "test-support")]
 pub use tx::{FocusKind, FocusRequest, KeyedWakeKind, KeyedWakeRequest, Requested, RevealRequest};
 pub(crate) use visual::{PaintContain, PassiveShapeMode, ShapeBuilder, VisualFlags};
 pub use visual::{Visual, VisualCold};
-pub(crate) use visuals::{GradientGeometry, RadialGradient};
-pub use visuals::{Outline, RadialRadius, Shadow};
+pub(crate) use visuals::{GradientGeometry, RadialGradient, ScreenUnitOverride};
+pub use visuals::{Outline, RadialRadius, ScaleMode, ScreenScale, Shadow};
 
 /// Transparent glyph-less text layer backed by app-placed character boxes
 /// ([`PositionedText`](crate::PositionedText)), for selectable, copyable, and accessible text over
@@ -170,7 +171,7 @@ pub fn positioned_text(text: &crate::text::PositionedText) -> El {
     e
 }
 
-pub(crate) type EditFn = Rc<dyn for<'a> Fn(crate::states::States<'a>) -> &'a mut TextEdit>;
+pub(crate) type EditFn = Rc<dyn for<'a> Fn(crate::states::States<'a>) -> Option<&'a mut TextEdit>>;
 
 /// A growth stack (the session timeline): children are rows whose heights ease on `spring`
 /// with per-second speed limits; positions derive from the presented heights above. Rows an
@@ -367,6 +368,7 @@ pub(crate) type PickStackFn = Box<dyn FnOnce(crate::states::States<'_>, Vec<crat
 pub(crate) type TextOffsetFn = Box<dyn FnOnce(crate::states::States<'_>, Option<usize>, &mut Tx)>;
 pub(crate) type TextLineFn = Box<dyn FnOnce(crate::states::States<'_>, Option<crate::TextLine>, &mut Tx)>;
 pub(crate) type ElementsReadFn = Box<dyn FnOnce(crate::states::States<'_>, &[crate::ElementInfo], &mut Tx)>;
+pub(crate) type FrameDamageReadFn = Box<dyn FnOnce(crate::states::States<'_>, &crate::FrameDamage, &mut Tx)>;
 pub(crate) type LayoutReadFn = Box<dyn FnOnce(crate::states::States<'_>, Option<[f32; 4]>, &mut Tx)>;
 pub(crate) type PresentedReadFn = Box<dyn FnOnce(crate::states::States<'_>, Option<([f32; 4], f32)>, &mut Tx)>;
 pub(crate) type AnchorReadFn = Box<dyn FnOnce(crate::states::States<'_>, Option<(String, f32)>, &mut Tx)>;
@@ -401,6 +403,9 @@ pub(crate) enum PickRead {
     Elements {
         f: Rc<std::cell::Cell<Option<ElementsReadFn>>>,
     },
+    FrameDamage {
+        f: Rc<std::cell::Cell<Option<FrameDamageReadFn>>>,
+    },
     Layout {
         key: String,
         f: Rc<std::cell::Cell<Option<LayoutReadFn>>>,
@@ -422,6 +427,7 @@ impl std::fmt::Debug for PickRead {
             Self::TextOffset { .. } => f.write_str("PickRead::TextOffset"),
             Self::TextLine { .. } => f.write_str("PickRead::TextLine"),
             Self::Elements { .. } => f.write_str("PickRead::Elements"),
+            Self::FrameDamage { .. } => f.write_str("PickRead::FrameDamage"),
             Self::Layout { .. } => f.write_str("PickRead::Layout"),
             Self::Presented { .. } => f.write_str("PickRead::Presented"),
             Self::Anchor { .. } => f.write_str("PickRead::Anchor"),

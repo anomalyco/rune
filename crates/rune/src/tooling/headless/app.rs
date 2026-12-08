@@ -7,7 +7,7 @@ use crate::app::Shared;
 use crate::compose::Compositor;
 use crate::el::Tx;
 use crate::runtime::{AppDriver, HostRuntime, RuntimeCore, SharedWindowDefaults, Waker};
-use crate::tooling::{Kind, script_input};
+use crate::tooling::{Kind, script_input_at};
 
 pub(super) type HeadlessRenderArgs<'a> = crate::frame::compositor::CompositorArgs<'a>;
 
@@ -17,6 +17,7 @@ pub(super) trait HeadlessApp {
     fn with_driver(&mut self, f: &mut dyn FnMut(&mut RuntimeCore, &mut dyn AppDriver));
     fn run_reopen(&mut self);
     fn run_power(&mut self, event: crate::PowerEvent);
+    fn run_clipboard_change(&mut self);
     fn run_close_request(&mut self) -> crate::CloseResponse;
     fn run_on_close(&mut self);
     fn run_on_quit(&mut self);
@@ -61,8 +62,12 @@ impl dyn HeadlessApp + '_ {
     pub(super) fn resolve_popup(&mut self, picked: Option<&str>) -> Result<(), crate::PopupMenuError> {
         self.driver(|rt, app| rt.resolve_popup(app, picked))
     }
+    #[cfg(test)]
     pub(super) fn script_input(&mut self, kind: &Kind, at: (f32, f32)) {
-        self.driver(|rt, app| { script_input(rt, app, kind, at); });
+        self.driver(|rt, app| { script_input_at(rt, app, kind, at, None); });
+    }
+    pub(super) fn script_input_at(&mut self, kind: &Kind, at: (f32, f32), t: f64) {
+        self.driver(|rt, app| { script_input_at(rt, app, kind, at, Some(t)); });
     }
     pub(super) fn set_live_visible(&mut self, visible: bool) {
         self.driver(|rt, app| rt.set_live_visible(app, visible));
@@ -98,6 +103,7 @@ pub(super) struct TypedHeadlessApp<S: 'static> {
     pub(super) keep_visible_during_quit_cleanup: bool,
     pub(super) on_reopen: Option<fn(&mut S, bool, &mut Tx) -> bool>,
     pub(super) on_power: Option<crate::power::OnPower<S>>,
+    pub(super) on_clipboard_change: Option<crate::clipboard::watch::OnClipboardChange<S>>,
     pub(super) on_open_url: Option<crate::open_url::incoming::OnOpenUrl<S>>,
     pub(super) on_open_files: Option<crate::open_url::incoming::OnOpenFiles<S>>,
     pub(super) on_services: crate::app::service::ServiceHandlers<S>,
@@ -116,6 +122,9 @@ impl<S: 'static> HeadlessApp for TypedHeadlessApp<S> {
     }
     fn run_power(&mut self, event: crate::PowerEvent) {
         if let Some(f) = self.on_power { self.rt.update(|s, tx| f(s, event, tx)); }
+    }
+    fn run_clipboard_change(&mut self) {
+        if let Some(f) = self.on_clipboard_change { self.rt.update(|s, tx| f(s, tx)); }
     }
     fn run_close_request(&mut self) -> crate::CloseResponse {
         let decision = match self.on_close_request {

@@ -49,6 +49,9 @@ pub(crate) struct WheelInput {
     pub page: bool,
     pub mods: crate::Mods,
     pub phase: crate::GesturePhase,
+    /// True when the system cancelled the gesture (`TouchPhase::Cancelled`), paired with
+    /// `GesturePhase::Ended`.
+    pub cancelled: bool,
     pub precise: bool,
     pub notch: bool,
     /// Whether Ctrl+wheel tries `pinch_wheel` before scrolling.
@@ -250,13 +253,23 @@ pub(crate) fn web_touch_end_activate(rt: &RuntimeCore, document: bool, ended_in_
     }
 }
 
-/// Maps a winit touch/gesture phase to Rune's `GesturePhase`.
-pub(crate) fn gesture_phase(phase: TouchPhase) -> crate::GesturePhase {
+/// Maps a winit touch/gesture phase to Rune's `(GesturePhase, cancelled)`.
+///
+/// `TouchPhase::Cancelled` keeps `GesturePhase::Ended` so exhaustive matches on
+/// `GesturePhase` remain unchanged while setting `cancelled = true`.
+pub(crate) fn gesture_step(phase: TouchPhase) -> (crate::GesturePhase, bool) {
     match phase {
-        TouchPhase::Started => crate::GesturePhase::Began,
-        TouchPhase::Moved => crate::GesturePhase::Moved,
-        TouchPhase::Ended | TouchPhase::Cancelled => crate::GesturePhase::Ended,
+        TouchPhase::Started => (crate::GesturePhase::Began, false),
+        TouchPhase::Moved => (crate::GesturePhase::Moved, false),
+        TouchPhase::Ended => (crate::GesturePhase::Ended, false),
+        TouchPhase::Cancelled => (crate::GesturePhase::Ended, true),
     }
+}
+
+/// Maps a winit touch/gesture phase to Rune's `GesturePhase`.
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) fn gesture_phase(phase: TouchPhase) -> crate::GesturePhase {
+    gesture_step(phase).0
 }
 
 /// Returns `(drop, dirty)` for a legacy mouse event: drops it while a finger is active or when
@@ -564,3 +577,7 @@ mod wheel_tests;
 #[cfg(test)]
 #[path = "host_events_ime_tests.rs"]
 mod ime_tests;
+
+#[cfg(test)]
+#[path = "gesture_cancel_tests.rs"]
+mod gesture_cancel_tests;

@@ -192,6 +192,7 @@ impl RuntimeCore {
 
     fn secondary_down_inner(&mut self, x: f32, y: f32, platform: SecondaryPlatform, touch: bool) {
         self.kbd.access_keys.disarm_alt_tap();
+        self.cancel_pending_keymap();
         if !self.pointer.is_touch_input() {
             self.sync_primary_pointer(cx::PrimaryPointer::Hover);
         }
@@ -285,6 +286,7 @@ impl RuntimeCore {
             .drag_handler(drag_handler)
             .activation(activation)
             .velocity(self.start_drag_velocity(touch));
+        held.click_slop = self.tree.nodes[di].handlers.click_slop.filter(|_| !touch);
         held.touch = touch;
         self.pointer.hold_press(held);
         true

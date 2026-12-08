@@ -145,6 +145,9 @@ pub struct VisualCold {
     pub(crate) child_exit: Option<Box<Transition>>,
     /// `El::child_exit_motion`: explicit exit curve override for children removed in a commit.
     pub(crate) child_exit_motion: Option<Box<Anim>>,
+    /// `El::child_exit_opacity_motion`: explicit exit effects curve override (`opacity` and `blur`)
+    /// for children removed in a commit.
+    pub(crate) child_exit_opacity_motion: Option<Box<Anim>>,
     /// `El::enter_delay`: seconds a new element holds its insertion effect before entering.
     pub(crate) enter_delay: f32,
     /// `El::motion_intent`: authored motion traits inherited by this subtree.
@@ -178,6 +181,10 @@ pub struct VisualCold {
     pub(crate) hover_brightness: Option<f32>,
     /// `El::press_brightness`: target brightness multiplier while pressed.
     pub(crate) press_brightness: Option<f32>,
+    /// `El::hover_scale`: target scale multiplier while hovered or keyboard-focused.
+    pub(crate) hover_scale: Option<f32>,
+    /// `El::group_scale`: target scale multiplier while the nearest ancestor hover group is lit.
+    pub(crate) group_scale: Option<f32>,
     /// `El::brightness_motion`: curve override for `El::brightness` changes.
     pub(crate) brightness_motion: Option<Box<Anim>>,
     /// `El::paint_contained` / `El::paint_contained_self`: pixel-snapping containment mode.
@@ -209,6 +216,9 @@ pub struct VisualCold {
     pub(crate) mirror_rtl: bool,
     /// `El::paint_order`: where it paints among its siblings; 0 is tree order.
     pub(crate) paint_order: i16,
+    /// Per-element tri-state overrides for screen-unit scaling (`El::scale_mode`,
+    /// `El::live_scale_screen`, `El::non_scaling_strokes`, `El::screen_text`).
+    pub(crate) screen_units: crate::el::ScreenUnitOverride,
 }
 
 impl Empty for VisualCold {
@@ -270,6 +280,7 @@ impl Empty for VisualCold {
         rotate_motion: None,
         child_exit: None,
         child_exit_motion: None,
+        child_exit_opacity_motion: None,
         enter_delay: 0.0,
         motion_intent: crate::el::motion::MotionIntent::NONE,
         instant_motion: false,
@@ -286,6 +297,8 @@ impl Empty for VisualCold {
         brightness: 1.0,
         hover_brightness: None,
         press_brightness: None,
+        hover_scale: None,
+        group_scale: None,
         brightness_motion: None,
         paint_contain: None,
         motion_snaps: false,
@@ -300,6 +313,7 @@ impl Empty for VisualCold {
         mark: 0,
         mirror_rtl: false,
         paint_order: 0,
+        screen_units: crate::el::ScreenUnitOverride::INHERIT,
     };
 }
 
@@ -418,6 +432,16 @@ impl Visual {
         }
     }
 
+    /// Resolves inherited [`ScreenScale`](crate::el::ScreenScale) flags against this element's
+    /// optional per-element overrides without allocating `VisualCold`.
+    #[inline]
+    pub(crate) fn resolve_screen_units(&self, inherited: crate::el::ScreenScale) -> crate::el::ScreenScale {
+        match self.cold.get() {
+            Some(c) => c.screen_units.resolve(inherited),
+            None => inherited,
+        }
+    }
+
     #[inline]
     pub(crate) fn has_shape(&self) -> bool {
         self.cold.get().is_some_and(|c| c.shape.is_some() || c.shape_builder.is_some())
@@ -502,6 +526,13 @@ impl Visual {
     pub(crate) fn tracks_hover_paint(&self) -> bool {
         self.hover().a > 0.0
             || self.cold.get().is_some_and(|c| c.hover_fill.is_some() || c.hover_border.is_some() || c.hover_brightness.is_some())
+    }
+
+    /// Whether hover or an ancestor hover group scales this element (`El::hover_scale` or
+    /// `El::group_scale`).
+    #[inline]
+    pub(crate) fn tracks_hover_scale(&self) -> bool {
+        self.cold.get().is_some_and(|c| c.hover_scale.is_some() || c.group_scale.is_some())
     }
 
     /// Whether a press on it shows (`El::press`, `El::press_color`, `El::press_fill`,

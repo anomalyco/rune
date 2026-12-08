@@ -60,8 +60,49 @@ impl<T> Derived<T> {
     /// closure uses. A panicking computation leaves the previous entry intact and restores
     /// the enclosing read recorder; the next call can retry.
     /// Re-entering this cache during computation panics, including mutual recursion.
-    #[expect(clippy::expect_used, reason = "re-entrancy is a programming error and must unwind rather than overflow")]
     pub fn get_or_compute(&self, key: impl Hash, compute: impl FnOnce() -> T) -> Rc<T> {
+        self.compute_entry(key, compute, None)
+    }
+
+    /// Like [`get`](Self::get), but when recomputed to a value equal to the previously cached one,
+    /// reuses the existing `Rc<T>` allocation instead of allocating a new one.
+    ///
+    /// Upstream tracked reads are still forwarded to any enclosing `region` or `Derived` scope so
+    /// pull-based outer consumers never pin to a stale output. Callers wanting outer-region cutoff
+    /// can compare [`Rc::ptr_eq`] or evaluate outside the region and pass the value to
+    /// `region_with`. Do not read or return a freshly created `Tracked` inside `compute` whose
+    /// drop would invalidate the enclosing region.
+    pub fn get_eq(&self, compute: impl FnOnce() -> T) -> Rc<T>
+    where
+        T: PartialEq,
+    {
+        self.get_or_compute_eq((), compute)
+    }
+
+    /// Like [`get_or_compute`](Self::get_or_compute), but when recomputed to a value equal to the
+    /// previously cached one, reuses the existing `Rc<T>` allocation instead of allocating a new
+    /// one.
+    ///
+    /// Upstream tracked reads are still forwarded to any enclosing `region` or `Derived` scope so
+    /// pull-based outer consumers never pin to a stale output. The equality comparison runs outside
+    /// the internal `RefCell` borrow with tracked read recording paused so nested `Tracked` fields
+    /// inside a discarded value do not attach spurious dependencies and unwinding inside `eq` or
+    /// `Drop` cannot collide with an active borrow. Do not read or return a freshly created
+    /// `Tracked` inside `compute` whose drop would invalidate the enclosing region.
+    pub fn get_or_compute_eq(&self, key: impl Hash, compute: impl FnOnce() -> T) -> Rc<T>
+    where
+        T: PartialEq,
+    {
+        self.compute_entry(key, compute, Some(PartialEq::eq))
+    }
+
+    #[expect(clippy::expect_used, reason = "re-entrancy is a programming error and must unwind rather than overflow")]
+    fn compute_entry(
+        &self,
+        key: impl Hash,
+        compute: impl FnOnce() -> T,
+        eq: Option<fn(&T, &T) -> bool>,
+    ) -> Rc<T> {
         let mut hasher = rustc_hash::FxHasher::default();
         key.hash(&mut hasher);
         let key = hasher.finish();
@@ -73,8 +114,35 @@ impl<T> Derived<T> {
         }
         let mut slot = self.entry.try_borrow_mut().expect("Derived re-entered while computing");
         let (value, reads) = tracked_reads(compute);
+        if let Some(eq_fn) = eq {
+            let prev_rc = slot.as_ref().map(|entry| Rc::clone(&entry.value));
+            drop(slot);
+            let same = prev_rc.as_ref().is_some_and(|prev| {
+                let _paused = crate::tracked::Paused::new();
+                eq_fn(prev, &value)
+            });
+            let mut slot = self.entry.try_borrow_mut().expect("Derived re-entered while computing");
+            let (out, prev, discarded) = if same
+                && let Some(ref kept) = prev_rc
+                && let Some(entry) = slot.as_mut()
+                && Rc::ptr_eq(&entry.value, kept)
+            {
+                entry.key = key;
+                entry.reads = reads;
+                (Rc::clone(kept), None, Some(value))
+            } else {
+                let out = Rc::new(value);
+                let prev = slot.replace(Entry { key, reads, value: Rc::clone(&out) });
+                (out, prev, None)
+            };
+            drop(slot);
+            drop(prev_rc);
+            drop(prev);
+            drop(discarded);
+            return out;
+        }
         let value = Rc::new(value);
-        let prev = slot.replace(Entry { key, reads, value: value.clone() });
+        let prev = slot.replace(Entry { key, reads, value: Rc::clone(&value) });
         drop(slot);
         drop(prev);
         value

@@ -48,6 +48,14 @@ impl PopupFallbackState {
     pub(crate) fn is_active(&self) -> bool {
         !matches!(self, Self::Idle)
     }
+
+    /// Whether a fallback menu is currently open and still waiting for `Tx::resolve_popup_menu`.
+    /// Returns `false` once answered (including during `DeferredPick` while a closing modal
+    /// unmounts) or dismissed by Rune.
+    #[inline]
+    pub(crate) fn is_open(&self) -> bool {
+        matches!(self, Self::Open { .. })
+    }
 }
 
 /// Events that drive [`step`].
@@ -165,6 +173,36 @@ impl RuntimeCore {
         !cfg!(target_arch = "wasm32") && (self.host.in_window_popup_menus || !crate::popup_menu_supported())
     }
 
+    /// Advances `self.host.popup_fallback` via [`step`], keeping the live open flags in sync
+    /// and marking the view dirty whenever the open state flips.
+    fn step_popup_fallback(&mut self, event: PopupFallbackEvent) -> Effects<PopupFallbackEffect> {
+        let was_open = self.host.popup_fallback.is_open();
+        let effects = step(&mut self.host.popup_fallback, &mut self.host.popup_fallback_seq, event);
+        let is_open = self.host.popup_fallback.is_open();
+        if was_open != is_open {
+            self.host.popup_fallback_open.set(is_open);
+            if !is_open && let Some(flag) = self.host.popup_fallback_request_open.take() {
+                flag.set(false);
+            }
+            self.commit.dirty = true;
+        }
+        effects
+    }
+
+    /// Resets `self.host.popup_fallback` to `Idle`, clearing live open flags and marking the
+    /// view dirty when a fallback menu was open.
+    pub(in crate::runtime) fn clear_popup_fallback(&mut self) {
+        let was_open = self.host.popup_fallback.is_open();
+        self.host.popup_fallback = PopupFallbackState::Idle;
+        self.host.popup_fallback_open.set(false);
+        if let Some(flag) = self.host.popup_fallback_request_open.take() {
+            flag.set(false);
+        }
+        if was_open {
+            self.commit.dirty = true;
+        }
+    }
+
     /// Latches `Tx::resolve_popup_menu` during request latching.
     ///
     /// Unknown or disabled item ids are ignored and leave the menu open. Dismissals (`None`)
@@ -185,11 +223,7 @@ impl RuntimeCore {
             if !item.enabled { return; }
         }
         let defer = picked.is_some() && self.active_modal().is_some();
-        let effects = step(
-            &mut self.host.popup_fallback,
-            &mut self.host.popup_fallback_seq,
-            PopupFallbackEvent::Resolve { picked, defer },
-        );
+        let effects = self.step_popup_fallback(PopupFallbackEvent::Resolve { picked, defer });
         if defer && matches!(self.host.popup_fallback, PopupFallbackState::DeferredPick { .. }) {
             self.commit.dirty = true;
             return;
@@ -212,11 +246,7 @@ impl RuntimeCore {
         }
         if !crate::compose::offscreen_dialogs_suppressed() {
             if self.host.popup_fallback.is_active() {
-                let effects = step(
-                    &mut self.host.popup_fallback,
-                    &mut self.host.popup_fallback_seq,
-                    PopupFallbackEvent::Supersede,
-                );
+                let effects = self.step_popup_fallback(PopupFallbackEvent::Supersede);
                 for effect in effects {
                     if let PopupFallbackEffect::Resolve(picked) = effect {
                         // Dismissing an open menu with None before superseding; ignore if already closed.
@@ -237,11 +267,7 @@ impl RuntimeCore {
         if !self.host.popup_fallback.is_active() {
             return;
         }
-        let effects = step(
-            &mut self.host.popup_fallback,
-            &mut self.host.popup_fallback_seq,
-            PopupFallbackEvent::Dismiss,
-        );
+        let effects = self.step_popup_fallback(PopupFallbackEvent::Dismiss);
         for effect in effects {
             if let PopupFallbackEffect::Resolve(picked) = effect {
                 // Dismissing on window blur; ignore if already closed.
@@ -262,11 +288,7 @@ impl RuntimeCore {
             return;
         };
         let field_missing = field_path.as_deref().is_some_and(|p| self.live(p).is_none());
-        let effects = step(
-            &mut self.host.popup_fallback,
-            &mut self.host.popup_fallback_seq,
-            PopupFallbackEvent::PostCommit,
-        );
+        let effects = self.step_popup_fallback(PopupFallbackEvent::PostCommit);
         for effect in effects {
             if let PopupFallbackEffect::Resolve(picked) = effect {
                 let effective = if field_missing { None } else { picked };
@@ -304,7 +326,7 @@ impl RuntimeCore {
             _ => None,
         };
         if let Some(ev) = auto_event {
-            let effects = step(&mut self.host.popup_fallback, &mut self.host.popup_fallback_seq, ev);
+            let effects = self.step_popup_fallback(ev);
             for effect in effects {
                 if let PopupFallbackEffect::Resolve(picked) = effect {
                     let mut post_tx = self.transaction(app);
@@ -395,13 +417,12 @@ impl RuntimeCore {
             }
             Some(Some(show)) => {
                 let request = PopupMenuRequest::from_show(&show, anchor, self.zoom());
-                let effects = step(
-                    &mut self.host.popup_fallback,
-                    &mut self.host.popup_fallback_seq,
+                let effects = self.step_popup_fallback(
                     PopupFallbackEvent::Open { anchor_key, field_path, queued_behind },
                 );
                 for effect in effects {
                     if matches!(effect, PopupFallbackEffect::Deliver) {
+                        self.host.popup_fallback_request_open = Some(request.open_flag());
                         let mut one = self.transaction(app);
                         one.cold_mut().popup_menu_opened = true;
                         if self.panic_recovery_enabled() {
@@ -480,3 +501,7 @@ impl RuntimeCore {
 #[cfg(test)]
 #[path = "popup_fallback_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "popup_fallback_open_tests.rs"]
+mod open_tests;

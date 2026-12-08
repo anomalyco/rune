@@ -399,6 +399,7 @@ impl CachedStream {
 
 #[cfg(feature = "syntax")]
 thread_local! {
+    // Pure font-independent syntax lexers shared across windows; rested once all runtimes rest.
     static LEXERS: RefCell<Lexers> = {
         rune::register_thread_rest_hook(rest_syntax_cache);
         RefCell::new(Lexers::default())
@@ -548,8 +549,7 @@ impl Lexers {
     }
 
     fn rest(&mut self) {
-        let now = rune::commit_generation();
-        self.streams.retain(|s| now > 0 && s.commit == now);
+        self.streams.retain(|s| rune::is_live_commit(s.commit));
         self.streams.shrink_to_fit();
         self.last.clear();
         self.last.shrink_to_fit();
@@ -691,6 +691,7 @@ fn rest_syntax_cache() {
 }
 
 thread_local! {
+    // Pure font-independent syntax highlight spans shared across windows; rested once all runtimes rest.
     static CACHE: RefCell<Budget<u64, Entry>> = {
         rune::register_thread_rest_hook(rest_syntax_cache);
         RefCell::new(Budget::with_gauge(CACHE_BYTES, &SYNTAX_GAUGE))

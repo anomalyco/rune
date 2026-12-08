@@ -6,7 +6,7 @@
 #![allow(unsafe_code)]
 
 use super::super::{Kind, MediaSource};
-use crate::native_surface::{ByteFrame, ColorInfo, Format, Matrix, Orient, Transfer};
+use crate::native_surface::{ByteFrame, ColorInfo, Format, Orient};
 use std::path::{Component, Path, PathBuf, Prefix};
 use std::sync::OnceLock;
 use windows::Win32::Foundation::HMODULE;
@@ -495,14 +495,16 @@ pub(super) unsafe fn picture(t: &IMFMediaType) -> Result<Picture, String> {
             Ok(()) => super::machine::clamp_aperture(coded, area.OffsetX.value, area.OffsetY.value, area.Area.cx, area.Area.cy),
             Err(_) => (0, 0, coded.0 & !1, coded.1 & !1),
         };
-        let full = t.GetUINT32(&MF_MT_VIDEO_NOMINAL_RANGE).is_ok_and(|r| r == MFNominalRange_0_255.0 as u32);
-        // Unknown matrices follow the picture's size, as browsers do: SD is BT.601.
-        let matrix = match t.GetUINT32(&MF_MT_YUV_MATRIX).map(|m| m as i32) {
-            Ok(m) if m == MFVideoTransferMatrix_BT601.0 => Matrix::Bt601,
-            Ok(m) if m == MFVideoTransferMatrix_BT709.0 => Matrix::Bt709,
-            _ if crop.3 < 720 => Matrix::Bt601,
-            _ => Matrix::Bt709,
+        const _: () = {
+            assert!(MFNominalRange_0_255.0 == 1);
+            assert!(MFVideoTransferMatrix_BT709.0 == 1);
+            assert!(MFVideoTransferMatrix_BT601.0 == 2);
         };
+        let (format, color) = super::machine::mf_picture_color(
+            t.GetUINT32(&MF_MT_VIDEO_NOMINAL_RANGE).ok(),
+            t.GetUINT32(&MF_MT_YUV_MATRIX).ok().map(|m| m as i32),
+            crop.3,
+        );
         let par = t.GetUINT64(&MF_MT_PIXEL_ASPECT_RATIO).ok().map(|p| ((p >> 32) as f64, (p as u32) as f64)).filter(|(n, d)| *n > 0.0 && *d > 0.0);
         let width = par.map_or(crop.2 as f64, |(n, d)| crop.2 as f64 * n / d).round() as u32;
         let orient = rotation(t.GetUINT32(&MF_MT_VIDEO_ROTATION).unwrap_or(0));
@@ -512,8 +514,8 @@ pub(super) unsafe fn picture(t: &IMFMediaType) -> Result<Picture, String> {
             coded,
             crop,
             natural: (natural[0], natural[1]),
-            format: if full { Format::Nv12Full } else { Format::Nv12Video },
-            color: ColorInfo { matrix, transfer: Transfer::Bt709, gamut: rune_image::ColorGamut::Srgb },
+            format,
+            color,
             orient,
             frame_duration: rate.map(|(n, d)| d / n),
         })

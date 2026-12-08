@@ -19,11 +19,28 @@ static BT709_TO_SRGB: LazyLock<[u8; LUT_STEPS + 1]> = LazyLock::new(|| {
 });
 
 #[inline]
+fn f16_to_f32(h: u16) -> f32 {
+    let h = u32::from(h);
+    let sign = (h & 0x8000) << 16;
+    let exp = (h >> 10) & 0x1f;
+    let mant = h & 0x03ff;
+    let bits = if exp == 0 {
+        sign | (mant as f32 * (1.0 / 16_777_216.0)).to_bits()
+    } else if exp == 31 {
+        sign | 0x7f80_0000 | (mant << 13) | if mant != 0 { 0x0040_0000 } else { 0 }
+    } else {
+        sign | ((exp + 112) << 23) | (mant << 13)
+    };
+    f32::from_bits(bits)
+}
+
+#[inline]
 fn encode_channel(v: f32, transfer: Transfer, lut: &[u8; LUT_STEPS + 1]) -> u8 {
     let x = v.clamp(0.0, 1.0);
     match transfer {
         Transfer::Srgb => (x * 255.0).round() as u8,
         Transfer::Bt709 => lut[(x * LUT_STEPS as f32).round() as usize],
+        Transfer::Linear => (rune_core::color::srgb_encode(x).clamp(0.0, 1.0) * 255.0).round() as u8,
     }
 }
 
@@ -124,13 +141,36 @@ pub(crate) fn byte_frame_to_rgba(frame: &ByteFrame, orient: Orient) -> Result<(u
                             out[dst + 2] = src[si];
                             out[dst + 3] = 255;
                         }
-                        Transfer::Bt709 => {
+                        Transfer::Bt709 | Transfer::Linear => {
                             out[dst] = encode_channel(src[si + 2] as f32 / 255.0, transfer, lut);
                             out[dst + 1] = encode_channel(src[si + 1] as f32 / 255.0, transfer, lut);
                             out[dst + 2] = encode_channel(src[si] as f32 / 255.0, transfer, lut);
                             out[dst + 3] = 255;
                         }
                     }
+                }
+            }
+            Ok((uw_u32, uh_u32, out))
+        }
+        Format::Rgba16Float => {
+            let src = &frame.planes[0];
+            if src.len() < bw.saturating_mul(bh).saturating_mul(8) {
+                return Err("decoded Rgba16Float buffer is truncated".into());
+            }
+            let mut out = vec![0u8; uw * uh * 4];
+            for y in 0..uh {
+                let row_off = y * uw * 4;
+                for x in 0..uw {
+                    let (sx, sy) = source_coord(orient, bw, bh, x, y);
+                    let si = (sy * bw + sx) * 8;
+                    let dst = row_off + x * 4;
+                    let r = f16_to_f32(u16::from_le_bytes([src[si], src[si + 1]]));
+                    let g = f16_to_f32(u16::from_le_bytes([src[si + 2], src[si + 3]]));
+                    let b = f16_to_f32(u16::from_le_bytes([src[si + 4], src[si + 5]]));
+                    out[dst] = encode_channel(r, transfer, lut);
+                    out[dst + 1] = encode_channel(g, transfer, lut);
+                    out[dst + 2] = encode_channel(b, transfer, lut);
+                    out[dst + 3] = 255;
                 }
             }
             Ok((uw_u32, uh_u32, out))

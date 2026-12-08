@@ -256,6 +256,7 @@ mod live {
                 materials: crate::system_material::macos::Materials::new(),
                 help: Default::default(),
                 full_screen,
+                edr_observer: None,
                 fn_key,
                 media_keys,
                 prime,
@@ -413,7 +414,9 @@ mod live {
             self.host.frame_reports.latch_input();
             let now = crate::time::now();
             self.now = Some(now);
+            let _ = self.host.flush_edr_for_frame();
             let (animating, dt) = self.host.app.clock_advance(&mut self.host.clock, now, self.hidden);
+            self.host.ensure_edr_observer();
             let _ = self.host.app.rt_mut().take_hold_frame();
             crate::marks::mark_once(&FIRST_LAYOUT, "frame.first.layout");
             StepInfo {
@@ -586,6 +589,9 @@ mod live {
         ) -> Instant {
             self.encoded = self.host.frame_reports.stamp();
             crate::window::frame_presented();
+            if let Some(rects) = prepared.as_deref() {
+                self.host.app.rt_mut().record_presented_damage_u32(rects);
+            }
             if prepared.is_some()
                 && let Some(l) = self.host.win.as_mut()
             {

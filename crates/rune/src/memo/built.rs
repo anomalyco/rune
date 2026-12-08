@@ -54,6 +54,9 @@ impl El {
         let whole = !self.flags.has(ElFlags::MEMO_EXTENDED);
         self.flags.set(ElFlags::MEMO_EXTENDED, false);
         if let Some(built) = self.memo.take() {
+            if let Some(identity) = &built.identity {
+                self.cold_mut().memo_identity = Some(identity.clone());
+            }
             if built.children.has_virtual || built.root.flags.has(ElFlags::HAS_VIRTUAL) {
                 self.flags.set(ElFlags::HAS_VIRTUAL, true);
                 // Its virtual lists mount their rows into the copy: flattening records the copy
@@ -224,6 +227,8 @@ pub(crate) fn has_focused_input(el: &El) -> bool {
 /// children placeholders share.
 pub(crate) struct Built {
     pub(crate) id: u64,
+    /// Full nested memo path and env-mixed version hash for `memo` / `region` (`None` for internal `cached`).
+    pub(crate) identity: Option<(Rc<str>, u64)>,
     pub(crate) reusable: bool,
     /// Whether the root or any descendant carries `El::bind_path`.
     pub(crate) has_path_bind: bool,
@@ -248,7 +253,7 @@ pub(crate) struct Built {
 static NEXT_BUILT_ID: AtomicU64 = AtomicU64::new(1);
 
 impl Built {
-    pub(super) fn new(mut el: El, scale: f32, region: bool) -> (Rc<Built>, Option<String>) {
+    pub(super) fn new(mut el: El, scale: f32, region: bool, identity: Option<(Rc<str>, u64)>) -> (Rc<Built>, Option<String>) {
         let key = el.key.take_string();
         el.flags.set(ElFlags::MEMO_EXTENDED, false);
         let (shared, shared_bytes, child_max_sub) = if el.children.is_empty() && let Some(built) = el.memo.take() {
@@ -296,7 +301,7 @@ impl Built {
         let id = NEXT_BUILT_ID.fetch_add(1, Ordering::Relaxed);
         (
             Rc::new(Built {
-                id, reusable, has_path_bind, has_pixels, has_surface, region,
+                id, identity, reusable, has_path_bind, has_pixels, has_surface, region,
                 own_bytes, max_subtree_bytes, root: el, children: shared,
             }),
             key,

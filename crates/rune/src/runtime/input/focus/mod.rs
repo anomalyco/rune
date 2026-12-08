@@ -149,7 +149,8 @@ fn input_needs_sync(input: &crate::el::InputSpec, focused: bool, sync_single_lin
 
 /// Pushes focus (and a secure flag) into an input's app-owned editor and mirrors it back.
 /// When `select_all` is true and no IME composition is active, selects the entire buffer.
-fn sync_input_focus(input: &mut crate::el::InputSpec, states: crate::states::States<'_>, focused: bool, select_all: bool) -> bool {
+/// Returns `None` when a fallible edit lens declines (target `TextEdit` is gone).
+fn sync_input_focus(input: &mut crate::el::InputSpec, states: crate::states::States<'_>, focused: bool, select_all: bool) -> Option<bool> {
     let Some(access) = &input.access else {
         input.edit.focused = focused;
         if select_all && !input.edit.is_composing() {
@@ -159,9 +160,9 @@ fn sync_input_focus(input: &mut crate::el::InputSpec, states: crate::states::Sta
             }
         }
         input.model_flags.focused = focused;
-        return false;
+        return Some(false);
     };
-    let edit = access(states);
+    let edit = access(states)?;
     let mut changed = false;
     if input.edit.is_secure() && !edit.is_secure() {
         edit.set_secure(true);
@@ -211,7 +212,7 @@ fn sync_input_focus(input: &mut crate::el::InputSpec, states: crate::states::Sta
         text.clone_from(&edit.text);
         input.edit.text = text;
     }
-    changed
+    Some(changed)
 }
 
 /// Whether node `i` in `nodes` is a landmark F6 cycles between.
@@ -521,6 +522,9 @@ mod keyboard_only_tests;
 
 #[cfg(test)]
 mod no_rescue_tests;
+
+#[cfg(test)]
+mod group_ring_tests;
 
 #[cfg(test)]
 mod ring_tests;

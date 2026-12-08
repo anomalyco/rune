@@ -10,8 +10,12 @@ impl View {
     pub(super) fn unified(&self, st: &DiffState, i: usize, f: usize, c: Cell<'_>, highlights: Vec<TextHighlight>) -> El {
         let l = &self.look;
         let selected = st.row_selected(i, None);
+        let is_cursor = st.row_cursor(i).is_some();
         let tints = l.tints(c.kind);
-        let fill = if selected { l.selected } else { tints.map_or(l.bg, |t| t.line) };
+        let base_fill = if selected { l.selected } else { tints.map_or(l.bg, |t| t.line) };
+        let fill = if is_cursor { crate::over(l.hover, base_fill) } else { base_fill };
+        let base_gutter = l.gutter_fill(c.kind, selected);
+        let gutter_fill = if is_cursor { crate::over(l.hover, base_gutter) } else { base_gutter };
         let digits = st.digits(f);
         let copy = match c.kind {
             LineKind::Context => true,
@@ -25,17 +29,17 @@ impl View {
             .key("gutter")
             .self_stretch()
             .items_stretch()
-            .fill(l.gutter_fill(c.kind, selected))
+            .fill(gutter_fill)
             .child(self.bar(c.kind))
-            .child(self.number(st, i, f, c.old, Side::Old, c.kind, selected, digits).key("no"))
-            .child(self.number(st, i, f, c.new, Side::New, c.kind, selected, digits).key("nn"));
+            .child(self.number(st, i, f, c.old, Side::Old, c.kind, selected, is_cursor, digits).key("no"))
+            .child(self.number(st, i, f, c.new, Side::New, c.kind, selected, is_cursor, digits).key("nn"));
         if let Some(at) = self.unified_comment_target(f, c) {
-            gutter = gutter.child(self.plus(f, at).absolute(BAR + 2.0 * l.number_w(digits) - 10.0, l.plus_y()));
+            gutter = gutter.child(self.plus(f, at, is_cursor).absolute(BAR + 2.0 * l.number_w(digits) - 10.0, l.plus_y()));
         }
         if !st.wraps() {
             gutter = gutter.sticky_left(0.0);
         }
-        l.apply_hover_motion(
+        let mut line = l.apply_hover_motion(
             row()
                 .w_full()
                 .min_h(l.line_h())
@@ -44,10 +48,15 @@ impl View {
                 .hover(l.hover)
                 .hover_group()
                 .role("listitem")
+                .focus_selected(selected)
                 .label(self.cell_label(&c))
                 .child(gutter)
-                .child(self.code(st, f, &c, copy, hover_side, &st.keys[i], highlights).key("code")),
-        )
+                .child(self.code_or_field(st, f, &c, copy, hover_side, &st.keys[i], highlights).key("code")),
+        );
+        if is_cursor {
+            line = line.outline(1.0, -1.0, l.focus);
+        }
+        line
     }
 
     pub(super) fn split<'a>(
@@ -71,7 +80,9 @@ impl View {
             // An unchanged line shows on both sides as context.
             let kind = c.kind;
             let selected = st.row_selected(i, Some(side));
-            let fill = if selected { l.selected } else { l.tints(kind).map_or(l.bg, |t| t.line) };
+            let is_cursor = st.row_cursor(i) == Some(side);
+            let base_fill = if selected { l.selected } else { l.tints(kind).map_or(l.bg, |t| t.line) };
+            let fill = if is_cursor { crate::over(l.hover, base_fill) } else { base_fill };
             let n = if side == Side::Old { c.old } else { c.new };
             let mut cell = c;
             if kind == LineKind::Context
@@ -83,12 +94,16 @@ impl View {
             let number = n.unwrap_or_else(|| cell.source().1);
             h = l.apply_hover_motion(h.fill(fill).hover(l.hover).hover_group())
                 .role("listitem")
+                .focus_selected(selected)
                 .label(self.label(DiffLabel::Line { kind: cell.kind, number, text: cell.text }))
                 .child(self.bar(kind))
-                .child(self.number(st, i, f, n, side, kind, selected, digits).key("n"))
-                .child(self.code(st, f, &cell, copy, side, &st.keys[i], side_hl).key("code"));
+                .child(self.number(st, i, f, n, side, kind, selected, is_cursor, digits).key("n"))
+                .child(self.code_or_field(st, f, &cell, copy, side, &st.keys[i], side_hl).key("code"));
             if let Some(at) = n.map(|n| LineRef::new(side, n)).filter(|&at| self.bind.can_comment(f, at)) {
-                h = h.child(self.plus(f, at).absolute(BAR + l.number_w(digits) - 10.0, l.plus_y()));
+                h = h.child(self.plus(f, at, is_cursor).absolute(BAR + l.number_w(digits) - 10.0, l.plus_y()));
+            }
+            if is_cursor {
+                h = h.outline(1.0, -1.0, l.focus);
             }
             h
         };
@@ -118,12 +133,13 @@ impl View {
     /// A line-number cell: pressing it selects the line, shift-pressing extends the selection
     /// to it, and dragging down the numbers selects the lines passed.
     #[allow(clippy::too_many_arguments)]
-    fn number(&self, st: &DiffState, i: usize, f: usize, n: Option<u32>, side: Side, kind: LineKind, selected: bool, digits: u32) -> El {
+    fn number(&self, st: &DiffState, i: usize, f: usize, n: Option<u32>, side: Side, kind: LineKind, selected: bool, cursor: bool, digits: u32) -> El {
         let l = &self.look;
         let unified = st.mode() == DiffMode::Unified;
         let mut c = row().w(l.number_w(digits)).min_h(l.line_h()).self_stretch().px(8.0).justify_end().items_start().a11y_hidden();
         if !unified {
-            c = c.fill(l.gutter_fill(kind, selected));
+            let base = l.gutter_fill(kind, selected);
+            c = c.fill(if cursor { crate::over(l.hover, base) } else { base });
         }
         if let Some(n) = n {
             let color = if selected { l.text } else { l.tints(kind).map_or(l.faint, |t| t.number) };
@@ -137,26 +153,28 @@ impl View {
         self.bind.bind_number_drag(c.cursor(Cursor::Pointer), GutterDrag { file: f, at, side, unified, row_at: i as u32 })
     }
 
-    /// The "+" that appears by the numbers of the hovered line.
-    fn plus(&self, f: usize, at: LineRef) -> El {
+    /// The "+" that appears by the numbers of the hovered or cursor line.
+    fn plus(&self, f: usize, at: LineRef, visible: bool) -> El {
         let l = &self.look;
-        let button = row()
+        let mut button = row()
             .key("plus")
             .size(l.glyph(16.0), l.glyph(16.0))
             .center()
             .radius(4.0)
             .fill(l.accent)
-            .group_opacity(0.0, 1.0)
             .cursor(Cursor::Pointer)
             .role("button")
             .label(self.label(DiffLabel::CommentLine))
             .child(icon(&PLUS, l.glyph(12.0)).color(l.on_accent));
+        if !visible {
+            button = button.group_opacity(0.0, 1.0);
+        }
         self.bind.bind_plus(button, f, at)
     }
 
     /// The code of a line: syntax colours under word changes, tabs padded to four columns.
     #[allow(clippy::too_many_arguments)]
-    fn code(&self, st: &DiffState, f: usize, c: &Cell<'_>, copy: bool, side: Side, row_key: &str, highlights: Vec<TextHighlight>) -> El {
+    pub(super) fn code(&self, st: &DiffState, f: usize, c: &Cell<'_>, copy: bool, side: Side, row_key: &str, highlights: Vec<TextHighlight>) -> El {
         let l = &self.look;
         let (src, n) = match (side, c.old, c.new) {
             (Side::Old, Some(n), _) => (Side::Old, n),

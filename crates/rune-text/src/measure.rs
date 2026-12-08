@@ -300,6 +300,18 @@ pub(crate) fn note_script_fallbacks(map: &ScriptFallbackMap) {
 /// guard has an epoch in its own scope, distinct from the process-wide epoch and from other
 /// guards, so caches keyed on it never mix scopes or invalidate on another thread's `TextSystem`.
 pub fn font_epoch() -> u64 {
+    if OVERRIDE.with_borrow(Option::is_none)
+        && let Some(lent_epoch) = LENT.with(|cell| {
+            cell.try_borrow().ok().and_then(|slot| {
+                let t = slot.as_ref()?;
+                (t.is_isolated() || t.has_measurer()).then(|| {
+                    (3u64 << 62) | ((t.instance_id & 0x3FFF_FFFF) << 32) | (t.text_epoch() & 0xFFFF_FFFF)
+                })
+            })
+        })
+    {
+        return lent_epoch;
+    }
     let faces = crate::fonts::full_faces::count() as u64;
     let base = OVERRIDE.with_borrow(|o| match o {
         Some(f) => epoch_of(f),
@@ -485,6 +497,22 @@ pub fn measure_lines_with(
         return Vec::new();
     }
     with_text(|t| {
+        if t.has_measurer() {
+            let (width, wrap) = custom_width_wrap(max_width, options.is_wrap_anywhere());
+            if let Some(m) = t.try_measure_custom(
+                text, style, width, wrap, options.alignment(),
+                options.line_height_mode_value(), true, options.mono_tab_columns_value(), 1.0,
+            ) {
+                let bytes = text.as_bytes();
+                return m.lines.into_iter().map(|line| {
+                    let mut r = line.bytes;
+                    while r.end > r.start && matches!(bytes.get(r.end - 1), Some(b'\n' | b'\r')) {
+                        r.end -= 1;
+                    }
+                    (r, line.baseline)
+                }).collect();
+            }
+        }
         let l = t.layout_rich_with(text, &[], style, 1.0, max_width, options);
         l.lines()
             .map(|line| {
@@ -514,6 +542,20 @@ pub fn measure_with(
 
 /// Like [`measure_with`], applying per-range [`SpanStyle`] font family and OpenType feature
 /// overrides (matching `El::span_family` / `El::span_features` / `El::span_style`).
+fn custom_width_wrap(max_width: Option<f32>, wrap_anywhere: bool) -> (crate::TextWidth, crate::PlainWrap) {
+    match max_width {
+        None => (crate::TextWidth::MaxContent, crate::PlainWrap::NoWrap),
+        Some(w) if w <= 0.0 => (
+            crate::TextWidth::MinContent,
+            if wrap_anywhere { crate::PlainWrap::Anywhere } else { crate::PlainWrap::Word },
+        ),
+        Some(w) => (
+            crate::TextWidth::AtMost(w),
+            if wrap_anywhere { crate::PlainWrap::Anywhere } else { crate::PlainWrap::Word },
+        ),
+    }
+}
+
 pub fn measure_styled(
     text: &str,
     spans: &[Span],
@@ -523,6 +565,16 @@ pub fn measure_styled(
     options: RichLayoutOptions,
 ) -> (f32, f32) {
     with_text(|t| {
+        if t.has_measurer() && spans.is_empty() && span_styles.is_empty() {
+            let (width, wrap) = custom_width_wrap(max_width, options.is_wrap_anywhere());
+            if let Some(m) = t.try_measure_custom(
+                text, style, width, wrap, options.alignment(),
+                options.line_height_mode_value(), true, options.mono_tab_columns_value(), 1.0,
+            ) {
+                let w = if max_width.is_some() { m.width() } else { m.full_width() };
+                return (crate::text_width(w), m.spec_height_px(style, 1.0, true, options.line_height_mode_value()));
+            }
+        }
         let l = t.layout_rich_styled(text, spans, span_styles, style, 1.0, max_width, options);
         // Spaces hanging past a wrapped line's end take no room, as the runtime measures them.
         let w = if max_width.is_some() { l.width() } else { l.full_width() };
@@ -624,7 +676,16 @@ pub fn content_widths_styled(
 /// The advance in points of `text` set on one line in `style`, unrounded: how much wider a row
 /// of `El::advance_in` cells gets for it, to within a device pixel.
 pub fn advance(text: &str, style: TextStyle) -> f32 {
-    with_text(|t| t.layout_rich(text, &[], style, 1.0, None).full_width())
+    with_text(|t| {
+        if let Some(m) = t.try_measure_custom(
+            text, style, crate::TextWidth::MaxContent, crate::PlainWrap::NoWrap,
+            parley::Alignment::Start, crate::LineHeightMode::Relative, true,
+            crate::DEFAULT_MONO_TAB_COLUMNS, 1.0,
+        ) {
+            return m.full_width();
+        }
+        t.layout_rich(text, &[], style, 1.0, None).full_width()
+    })
 }
 
 /// Where each line of `text` starts (byte offsets), set in the sans family at `size` points and

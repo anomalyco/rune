@@ -437,6 +437,9 @@ unsafe fn run_event(
                 }
                 Effect::KeysLost => inner.app.keys_lost(),
                 Effect::DrawFrame { target_timestamp } => {
+                    // iOS has no headroom-change notification (WWDC22 10113); poll per frame.
+                    // SAFETY: `view` is a live `RuneView` on UIKit's main thread.
+                    inner.app.sync_edr_headroom(unsafe { uiview::read_edr_headroom(view) });
                     #[cfg(feature = "accessibility")]
                     if let Some((rt, name)) = inner.app.runtime_core_mut() {
                         let _ = inner.a11y.receive(rt, name);

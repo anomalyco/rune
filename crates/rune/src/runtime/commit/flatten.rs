@@ -232,6 +232,7 @@ fn prepare_text(
         ^ (u64::from(input.is_some_and(|i| i.edit.is_revealed()) || t.cold.secure_revealed) << 3)
         ^ (u64::from(t.wrap_anywhere()) << 4) ^ (u64::from(t.greedy()) << 5) ^ (u64::from(t.by_line) << 6)
         ^ ((t.elide() as u64) << 7)
+        ^ match t.cold.align_y { Align::Start => 0, Align::Center => 1u64 << 9, Align::End => 2u64 << 9 }
         ^ if t.cold.text_indent == 0.0 { 0 } else { u64::from(t.cold.text_indent.to_bits()).wrapping_mul(0x517c_c1b7_2722_0a95) }
         ^ match t.cold.hanging_indent.hash_bits() { (0, 0) => 0, (tag, bits) => (u64::from(bits) | (u64::from(tag) << 32)).wrapping_mul(0x9e37_79b9_7f4a_7c15) }
         ^ t.cold.advance_in.as_ref().map_or(0, |(run, at)| run.hash.rotate_left(3) ^ (*at as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15))
@@ -306,16 +307,18 @@ fn inherit_hover_within_slow(
 
 #[inline(always)]
 fn needs_node_cold(c: &crate::el::ElCold, meta: &ColdMeta) -> bool {
-    let base = meta.trace_namespace.is_some() || meta.pixel_aspect.is_some() || meta.aspect_fit.is_some()
+    let base = meta.trace_namespace.is_some() || meta.memo.is_some() || meta.pixel_aspect.is_some() || meta.aspect_fit.is_some()
         || meta.input.is_some() || !meta.focus.is_empty()
         || meta.static_scale.to_bits() != 1.0f32.to_bits()
         || meta.time_scale.to_bits() != 1.0f32.to_bits()
         || c.label.is_some() || c.help.is_some() || c.transition.is_some()
         || !c.live.is_empty() || c.scroll.is_some() || c.matched.is_some()
         || c.wheel_scrolls.is_some()
+        || c.stick_bottom_stop.is_some()
+        || c.scroll_snap.is_some()
         || c.above.is_some() || c.above_boundary.is_some() || c.span_y_of.is_some() || c.growth.is_some() || c.sticky.is_some()
         || c.trace_name.is_some() || c.ride_bottom.is_some() || c.looping.is_some() || c.loop_times.is_some() || c.frame_motion.is_some() || c.opacity_motion.is_some()
-        || c.transition_motion.is_some() || c.enter_in_instant || c.matched_motion.is_some()
+        || c.transition_motion.is_some() || c.transition_opacity_motion.is_some() || c.enter_in_instant || c.matched_motion.is_some()
         || c.lead.is_some() || c.glide.is_some() || c.material.is_some()
         || c.help_cut || c.help_cut_target.is_some() || c.help_cut_rest != 0 || c.help_side.is_some() || c.help_delay.is_some() || c.help_anchor.is_some() || c.help_open || !c.data.is_empty()
         || c.trailing_space_on_double_click.is_some()
@@ -337,11 +340,12 @@ fn node_cold_meta_only(meta: ColdMeta) -> NodeCold {
         time_scale: meta.time_scale,
         trace_name: None, trace_namespace: meta.trace_namespace, ride_bottom: None, label: None, live: Vec::new(),
         run_layout: None, tabular_layout: None, live_text_seen: None, live_placeholder: None, looping: None, loop_times: None, frame_motion: None, opacity_motion: None, lead: None,
-        transition: None, transition_motion: None, enter_in_instant: false, matched: None, matched_motion: None, above: None, above_boundary: None, span_y_of: None, resolved_anchor: None, scroll: None, scroll_axes: crate::el::ScrollAxes::Y,
-        scroll_edges: crate::el::ScrollEdges::default(), wheel_scrolls: None, sticky: None, growth: None, glide: None,
+        transition: None, transition_motion: None, transition_opacity_motion: None, enter_in_instant: false, matched: None, matched_motion: None, above: None, above_boundary: None, span_y_of: None, resolved_anchor: None, scroll: None, scroll_axes: crate::el::ScrollAxes::Y,
+        scroll_edges: crate::el::ScrollEdges::default(), wheel_scrolls: None, stick_bottom_stop: None, scroll_snap: None, sticky: None, growth: None, glide: None,
         a11y: crate::el::A11y::EMPTY, pixel_aspect: meta.pixel_aspect, aspect_fit: meta.aspect_fit,
         material: None, help: None, help_icons: Vec::new(), help_cut: false, help_cut_target: None, help_cut_rest: 0, help_side: None, help_delay: None, help_anchor: None, help_open: false, data: Vec::new(),
         trailing_space_on_double_click: None,
+        memo: meta.memo,
         #[cfg(debug_assertions)]
         scroll_source: None,
     }
@@ -370,17 +374,20 @@ macro_rules! node_cold_from {
             run_layout: None, tabular_layout: None, live_text_seen: None, live_placeholder: None,
             looping: take_field!($mode, $c.looping), loop_times: $c.loop_times, frame_motion: take_field!($mode, $c.frame_motion),
             opacity_motion: take_field!($mode, $c.opacity_motion), lead: $c.lead,
-            transition: take_field!($mode, $c.transition), transition_motion: take_field!($mode, $c.transition_motion),
+            transition: take_field!($mode, $c.transition), transition_motion: take_field!($mode, $c.transition_motion), transition_opacity_motion: take_field!($mode, $c.transition_opacity_motion),
             enter_in_instant: $c.enter_in_instant,
             matched, matched_motion: take_field!($mode, $c.matched_motion), above, above_boundary: take_field!($mode, $c.above_boundary), span_y_of: take_field!($mode, $c.span_y_of), resolved_anchor: None,
             scroll: $c.scroll, scroll_axes: $c.scroll_axes, scroll_edges: $c.scroll_edges,
             wheel_scrolls: take_field!($mode, $c.wheel_scrolls),
+            stick_bottom_stop: take_field!($mode, $c.stick_bottom_stop),
+            scroll_snap: take_field!($mode, $c.scroll_snap),
             sticky: take_field!($mode, $c.sticky), growth: take_field!($mode, $c.growth),
             glide: $c.glide, a11y: take_field!($mode, $c.a11y),
             pixel_aspect: $m.pixel_aspect, aspect_fit: $m.aspect_fit, material: $c.material,
             help: take_field!($mode, $c.help), help_icons: take_field!($mode, $c.help_icons), help_cut: $c.help_cut, help_cut_target: take_field!($mode, $c.help_cut_target), help_cut_rest: $c.help_cut_rest, help_side, help_delay: $c.help_delay, help_anchor: take_field!($mode, $c.help_anchor), help_open: $c.help_open,
             data: take_field!($mode, $c.data),
             trailing_space_on_double_click: $c.trailing_space_on_double_click,
+            memo: $m.memo,
             #[cfg(debug_assertions)]
             scroll_source: $c.scroll_source,
         }
@@ -480,6 +487,11 @@ fn flatten_node<E: FlattenEl>(mut el: E, at: Place, t: &mut FlattenTarget<'_, '_
     let instant_changes = flags.has(ElFlags::INSTANT_CHANGES) || (parent.is_some_and(|p| t.nodes[p].instant_changes()) && !animated_changes);
     let instant_entrances = el_ref.cold.instant_entrances || parent.is_some_and(|p| t.nodes[p].instant_entrances());
     let trace_namespace = el_ref.cold.trace_namespace.or_else(|| parent.and_then(|p| t.nodes[p].trace_namespace));
+    let memo = el_ref.memo.as_ref().and_then(|b| b.identity.clone()).or_else(|| {
+        el_ref.cold.get().and_then(|c| {
+            c.expanded_memo.as_ref().and_then(|b| b.identity.clone()).or_else(|| c.memo_identity.clone())
+        })
+    });
     let parent_flow = parent.map_or(crate::el::Flow::Ltr, |p| t.nodes[p].flow);
     let (flow, dir_effect) = crate::el::step_direction(parent_flow, crate::el::DirEvent::of(el_ref));
     let directed = flags.dir().is_some() || parent.is_some_and(|p| t.nodes[p].directed());
@@ -626,6 +638,7 @@ fn flatten_node<E: FlattenEl>(mut el: E, at: Place, t: &mut FlattenTarget<'_, '_
     };
     let cold = if E::cold_is_empty(&cold)
         && trace_namespace.is_none()
+        && memo.is_none()
         && pixel_aspect.is_none()
         && aspect_fit.is_none()
         && input.is_none()
@@ -635,7 +648,7 @@ fn flatten_node<E: FlattenEl>(mut el: E, at: Place, t: &mut FlattenTarget<'_, '_
     {
         crate::cold::Cold::default()
     } else {
-        E::pack_cold(cold, ColdMeta { trace_namespace, mirror, pixel_aspect, aspect_fit, input, focus, static_scale, time_scale })
+        E::pack_cold(cold, ColdMeta { trace_namespace, memo, mirror, pixel_aspect, aspect_fit, input, focus, static_scale, time_scale })
     };
     let mut node_flags = types::NodeFlags::default();
     node_flags.set_in_row(in_row);
@@ -656,6 +669,8 @@ fn flatten_node<E: FlattenEl>(mut el: E, at: Place, t: &mut FlattenTarget<'_, '_
     node_flags.set_ime_option_as_alt(option_as_alt);
     node_flags.set_ime_purpose(ime_purpose);
     node_flags.set(types::NodeFlags::IN_FLOW, in_flow);
+    node_flags.set(types::NodeFlags::REBUILT, true);
+    node_flags.set(types::NodeFlags::REPAINTED, true);
     t.nodes.push(Node {
         id, path, key, role, parent, text, text_layout: None,
         handlers, cold, vis, hover_within, text_epoch: 0,

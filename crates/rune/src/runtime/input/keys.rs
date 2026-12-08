@@ -12,8 +12,7 @@ impl RuntimeCore {
     }
 
     fn route_key_inner(&mut self, app: &mut dyn AppDriver, ev: &KeyEvent, repeat: bool, one: &mut Tx) -> input::KeyOutcome {
-        use input::KeyOutcome::{Handled, Ignored, Local, Scrolled};
-        let physical_key = one.physical_key;
+        use input::KeyOutcome::{Handled, Ignored};
         one.by_keys = true;
         self.refresh_tx_focus(one);
         if matches!(ev.key, crate::Key::Modifier { .. }) { return if !repeat && self.route_modifier(app, ev, one) { Handled } else { Ignored }; }
@@ -32,14 +31,36 @@ impl RuntimeCore {
         if key_releases::is_ime_key(&ev.key) && composing { return Handled; }
         // The window's keymap, before anything that has focus (`App::on_key_capture`).
         if app.has_on_key_capture() && !composing && !app.playground_typing() && Tx::took(app.on_key_capture(ev, one), one) {
+            self.cancel_pending_keymap();
             return Handled;
         }
         let active_layer = self.active_key_layer();
         let layer_scope = active_layer.filter(|&l| self.focus_inside_layer(l));
         if let Some(layer) = active_layer && layer_scope.is_none() && self.run_key_layer(app, layer, ev, one) {
+            self.cancel_pending_keymap();
             return Handled;
         }
-        if self.element_key_preview(app, ev, one, layer_scope) { return Handled; }
+        if self.element_key_preview(app, ev, one, layer_scope) { self.cancel_pending_keymap(); return Handled; }
+        if !composing && !app.playground_typing() && let Some(outcome) = self.route_keymap_key(app, ev, repeat, one, layer_scope) {
+            return outcome;
+        }
+        self.route_key_after_keymap(app, ev, repeat, one, layer_scope, shown, app_first)
+    }
+
+    /// Remainder of `route_key_inner` after the opt-in [`crate::Keymap`] engine, also called when
+    /// replaying buffered multi-keystroke prefix keys on mismatch or timeout (skipping keymap).
+    pub(in crate::runtime) fn route_key_after_keymap(
+        &mut self,
+        app: &mut dyn AppDriver,
+        ev: &KeyEvent,
+        repeat: bool,
+        one: &mut Tx,
+        layer_scope: Option<usize>,
+        shown: bool,
+        app_first: bool,
+    ) -> input::KeyOutcome {
+        use input::KeyOutcome::{Handled, Ignored, Local, Scrolled};
+        let physical_key = one.physical_key;
         if self.element_key(app, ev, one, layer_scope) { return Handled; }
         one.physical_key = None;
         if self.default_button_key(app, ev, one, layer_scope) { return Handled; }
@@ -194,7 +215,7 @@ impl RuntimeCore {
         });
         self.with_focused_state(app, |mut state, access, tx| {
             let (secure, has_selection) = {
-                let edit = access(state.reborrow());
+                let Some(edit) = access(state.reborrow()) else { return EditOutcome::default(); };
                 edit.sync_invariants();
                 (focused_secure || edit.is_secure(), edit.has_any_selection())
             };
@@ -207,7 +228,7 @@ impl RuntimeCore {
             if let Some(content) = custom {
                 tx.copy_rich(content);
             } else {
-                let edit = access(state.reborrow());
+                let Some(edit) = access(state.reborrow()) else { return EditOutcome::default(); };
                 edit.sync_invariants();
                 if focused_secure || edit.is_secure() {
                     return EditOutcome::default();
@@ -231,11 +252,8 @@ impl RuntimeCore {
                     }
                 }
             }
-            if cut {
-                let edit = access(state);
-                if !focused_secure && !edit.is_secure() {
-                    edit.insert("");
-                }
+            if cut && let Some(edit) = access(state) && !focused_secure && !edit.is_secure() {
+                edit.insert("");
             }
             EditOutcome::default()
         }, one)
@@ -260,7 +278,7 @@ impl RuntimeCore {
             && (need_before || self.focused_index().is_some());
         let (before, visual) = match (&access, can_read_live) {
             (Some(access), true) => {
-                let edit = access(app.states());
+                let Some(edit) = access(app.states()) else { return false };
                 let before = need_before
                     .then(|| self.kbd.focus.owned().map(|path| selection::caret::CaretFollowCheck::new(path, edit)))
                     .flatten();
@@ -275,8 +293,9 @@ impl RuntimeCore {
         };
         let prev_visual = one.replace_input_visual(visual);
         let took = if let Some((access, budget)) = access.as_ref().zip(input_budget) {
+            let Some(edit) = access(app.states()) else { one.replace_input_visual(prev_visual); return false; };
             let overrides = selection::click::ViewEditOverrides { input_budget: Some(budget), ..Default::default() };
-            let saved = selection::click::SavedEditOverrides::apply(access(app.states()), overrides);
+            let saved = selection::click::SavedEditOverrides::apply(edit, overrides);
             let guard = selection::click::StateOverrideGuard::new(app, access, saved);
             Tx::took(f(guard.app.states(), ev, one), one)
         } else {
@@ -319,7 +338,8 @@ impl RuntimeCore {
             .or_else(|| self.pointer.pos.and_then(|(x, y)| self.scroll_at(x, y)).and_then(|id| self.tree.node_index.get(&id).copied()).and_then(around))
             .or_else(|| (0..self.tree.nodes.len()).find(|&i| pageable(i)));
         let Some(i) = i else { return false };
-        if !self.page_to(i, |offset, max, page| match ev.key { PageUp => offset - page, PageDown => offset + page, Home => 0.0, _ => max }) { return false; }
+        let directional = matches!(ev.key, PageUp | PageDown);
+        if !self.page_to_dyn_mode(i, crate::ScrollSource::Direct, directional, &mut |offset, max, page| match ev.key { PageUp => offset - page, PageDown => offset + page, Home => 0.0, _ => max }) { return false; }
         log_event!(self, "page {:?}", ev.key);
         true
     }
@@ -369,13 +389,16 @@ impl RuntimeCore {
     }
 
     fn page_to_dyn(&mut self, i: usize, source: crate::ScrollSource, to: &mut dyn FnMut(f64, f64, f64) -> f64) -> bool {
+        self.page_to_dyn_mode(i, source, true, to)
+    }
+    fn page_to_dyn_mode(&mut self, i: usize, source: crate::ScrollSource, directional: bool, to: &mut dyn FnMut(f64, f64, f64) -> f64) -> bool {
         self.release_hover_hold();
         self.drop_scroll_holds();
         let (id, page, stick) = (self.tree.nodes[i].id, f64::from(self.tree.nodes[i].local.h * 0.9), self.tree.nodes[i].scroll.is_some_and(|s| s.stick_bottom));
+        let Some((before, max, raw)) = self.scroll.scrolls.get_mut(&id).map(|st| { st.fold_slack(); (st.offset, st.max, to(st.offset, st.max, page).clamp(0.0, st.max)) }) else { return false };
+        let snapped = self.snap_step_target(i, false, before, raw, max, (raw - before).signum(), directional && raw != before);
         let Some(st) = self.scroll.scrolls.get_mut(&id) else { return false };
-        st.fold_slack();
-        let before = st.offset;
-        st.offset = to(st.offset, st.max, page).clamp(0.0, st.max);
+        st.offset = snapped;
         st.moved();
         if (st.offset - before).abs() > 1e-6 { st.note_source(source); }
         st.land(stick);
@@ -393,13 +416,21 @@ impl RuntimeCore {
         }
         let (mut spec, w) = (n.text.clone()?, n.target[2] - n.target[0] - n.inset[0] - n.inset[2]);
         spec.replace_content(n.input.as_ref()?.edit.display().0);
-        Some(TextLayout::Single(self.text.layout_for_spec(&spec.as_text_input(s, false), s, spec.wrap.then_some(w * s), line_alignment(&spec))))
+        let input = spec.as_text_input(s, false);
+        if self.text.has_measurer() {
+            let tw = if spec.wrap { crate::text::TextWidth::AtMost(w.max(0.0)) } else { crate::text::TextWidth::MaxContent };
+            let pw = crate::runtime::commit::text_layout::plain_wrap(&spec);
+            if let Some(custom) = self.text.try_layout_custom(&input, tw, pw, line_alignment(&spec), spec.exact_lines, s) {
+                return Some(custom);
+            }
+        }
+        Some(TextLayout::Single(self.text.layout_for_spec(&input, s, spec.wrap.then_some(w * s), line_alignment(&spec))))
     }
 
     #[inline]
     pub(crate) fn with_focused(&mut self, app: &mut dyn AppDriver, f: impl FnOnce(&mut crate::edit::TextEdit) -> EditOutcome, tx: &mut Tx) -> bool {
         let mut f = Some(f);
-        self.with_focused_state_dyn(app, &mut |state, access, _| f.take().expect("focused edit runs once")(access(state)), tx)
+        self.with_focused_state_dyn(app, &mut |state, access, _| access(state).map_or_else(EditOutcome::default, f.take().expect("focused edit runs once")), tx)
     }
 
     /// [`Self::with_focused`] for an edit that needs the app state (an app's paste hook).
@@ -434,19 +465,18 @@ impl RuntimeCore {
             return false;
         };
         let Some(access) = access else { return false };
-        let field_local = self.focused_input_local_only();
-        self.edit.input_click.clear_last();
-        let saved_overrides = {
-            let edit = access(app.states());
+        let Some((saved_overrides, before, before_sel)) = access(app.states()).map(|edit| {
             edit.set_single_line(single_line);
             if secure && !edit.is_secure() { edit.set_secure(true); }
             if let Some(rev) = revealed_override { edit.set_revealed(rev); }
             if let Some(line_home_end) = line_home_end_override { edit.set_line_home_end(line_home_end); }
-            crate::runtime::selection::click::SavedEditOverrides::apply(edit, overrides)
-        };
+            let saved = crate::runtime::selection::click::SavedEditOverrides::apply(edit, overrides);
+            let before = change.as_ref().map(|_| zeroize::Zeroizing::new(edit.text.clone()));
+            (saved, before, edit.carets())
+        }) else { return false };
+        let field_local = self.focused_input_local_only();
+        self.edit.input_click.clear_last();
         let guard = crate::runtime::selection::click::StateOverrideGuard::new(app, &access, saved_overrides);
-        let before = change.as_ref().map(|_| zeroize::Zeroizing::new(access(guard.app.states()).text.clone()));
-        let before_sel = access(guard.app.states()).carets();
         let prev_commit = tx.commit;
         let mut out = f(guard.app.states(), guard.access, tx);
         drop(guard);
@@ -457,16 +487,13 @@ impl RuntimeCore {
         self.edit.caret_follow = true;
         self.edit.caret_blink.activity();
         if let Some(change) = change
-            && before.as_ref().map(|s| s.as_str()) != Some(access(app.states()).text.as_str())
+            && access(app.states()).is_some_and(|e| before.as_ref().map(|s| s.as_str()) != Some(e.text.as_str()))
         {
             change(app.states(), tx);
-            access(app.states()).mark_edited();
+            if let Some(edit) = access(app.states()) { edit.mark_edited(); }
         }
-        let (after_sel, _has_sel) = {
-            let e = access(app.states());
-            (e.carets(), e.has_any_selection())
-        };
-        if before_sel != after_sel {
+        let after = access(app.states()).map(|e| (e.carets(), e.has_any_selection()));
+        if let Some((after_sel, _has_sel)) = after && before_sel != after_sel {
             if let Some(selection_change) = selection_change {
                 selection_change(app.states(), tx);
             }
@@ -507,7 +534,7 @@ impl RuntimeCore {
     pub(in crate::runtime) fn composing(&mut self, app: &mut dyn AppDriver) -> bool {
         let Some(access) = self.focused_input().map(|i| i.access.clone()) else { return self.app_ime_composing(app) };
         match access {
-            Some(access) => access(app.states()).preedit().is_some(),
+            Some(access) => access(app.states()).is_some_and(|e| e.preedit().is_some()),
             None => self.focused_input().is_some_and(|i| i.edit.preedit().is_some()),
         }
     }

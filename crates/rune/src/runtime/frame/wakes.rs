@@ -160,6 +160,7 @@ impl RuntimeCore {
     /// until the window has focus again. A hidden host steps `hidden_timer_frame` while
     /// `keys_queued` to deliver them.
     pub(crate) fn keys_lost(&mut self) {
+        self.cancel_pending_keymap();
         if std::mem::replace(&mut self.kbd.keys_lost, true) { return; }
         self.physical_input(crate::PhysicalInput::FocusLost);
     }
@@ -169,7 +170,7 @@ impl RuntimeCore {
     /// to the front can hide the window, and its result still has to reach the app.
     pub(crate) fn keys_queued(&self) -> bool {
         self.has_share_answers()
-            || self.frame.queue.iter().any(|a| matches!(a, Action::Physical(..) | Action::Key { .. } | Action::KeyUp(_) | Action::WindowFocus(_) | Action::Files(_) | Action::FileDialog(..) | Action::Shared(..) | Action::UserPresence(..) | Action::UrlOpened(..)))
+            || self.frame.queue.iter().any(|a| matches!(a, Action::Physical(..) | Action::Key { .. } | Action::KeyUp(_) | Action::Keymap(_) | Action::WindowFocus(_) | Action::Files(_) | Action::FileDialog(..) | Action::Shared(..) | Action::UserPresence(..) | Action::UrlOpened(..)))
     }
 
     /// Host time on the logical clock.
@@ -271,8 +272,10 @@ impl RuntimeCore {
     fn poll_wake_deadline_with(&self, next_frame_wake: Option<f64>) -> Option<f64> {
         next_frame_wake.into_iter()
             .chain(self.pointer.touch_hold_deadline())
+            .chain(self.pointer.mouse_long_press_deadline())
             .chain(self.pointer.help_wake_deadline(self.clock))
             .chain(self.pointer.press_repeat_deadline())
+            .chain(self.kbd.keymap.pending_deadline())
             .min_by(f64::total_cmp)
     }
 

@@ -110,9 +110,9 @@ pub(super) struct Bridge {
     scroll_x: Vec<(String, f32, bool)>,
     /// The IME area the page's text field was last put at.
     caret: Option<[f32; 4]>,
-    /// Latest unzoomed visual viewport band `[top, bottom, layout_h]` and last value synced to JS.
-    visual_viewport: Option<[f32; 3]>,
-    visual_viewport_sent: Option<[f32; 3]>,
+    /// Latest unzoomed visual viewport band `[top, bottom, layout_h]`, last synced value, and keyboard tracker.
+    visual_viewport: Option<[f32; 3]>, visual_viewport_sent: Option<[f32; 3]>,
+    embedded_viewport: bool, viewport_kb: web_math::viewport_keyboard::WebViewportKeyboard,
     /// `Tx::announce`'s calls the page's live regions have said.
     announced: u32,
     /// Explicit state machine scheduling deferred/off-rAF mirror flushes.
@@ -151,7 +151,7 @@ impl Bridge {
         let handle = mount(canvas, callback.as_ref().unchecked_ref(), embedded, fit_height, document, test_id_attr, automation);
         Self { handle, _callback: callback, dispose_viewport, mods: ModifiersState::empty(), is_mac: is_mac(), control_click: false,
             mirror: Default::default(), a11y: Default::default(),
-            copy_cache: String::new(), fit_height, document, page: None, scroll_x: Vec::new(), caret: None, visual_viewport: None, visual_viewport_sent: None, announced: 0, a11y_seq: Default::default(), a11y_schedule: Default::default(), families: Default::default(), media_keys: false, autoscroll: false }
+            copy_cache: String::new(), fit_height, document, page: None, scroll_x: Vec::new(), caret: None, visual_viewport: None, visual_viewport_sent: None, embedded_viewport: embedded || document, viewport_kb: Default::default(), announced: 0, a11y_seq: Default::default(), a11y_schedule: Default::default(), families: Default::default(), media_keys: false, autoscroll: false }
     }
 
     /// The first frame is on screen: a page swaps its static export for the live mirror.
@@ -311,34 +311,33 @@ impl Running {
         true
     }
 
+    pub(super) fn set_surface_viewport(&mut self, viewport: (f32, f32), scale: f32) {
+        self.app.rt_mut().set_viewport(viewport, scale);
+        if self.input.viewport_kb.on_surface_resize(viewport.0, viewport.1) { self.app.rt_mut().clear_web_resized_viewport(); }
+    }
+
     fn apply_viewport(&mut self, event: &serde_json::Value, window: &Arc<Window>) -> bool {
         let insets = std::array::from_fn(|i| event["insets"][i].as_f64().unwrap_or(0.0).max(0.0) as f32);
         let h = event["h"].as_f64().unwrap_or(0.0).max(0.0) as f32;
         let visual = web_math::platform_events::parse_visual_viewport(&event["visual"]);
-        let visual_y = visual
-            .filter(|&[top, bottom, layout_h]| top > 1.0 || layout_h - bottom > 1.0)
-            .map(|[top, bottom, _]| (top, bottom));
         let visual_moved = self.input.visual_viewport != visual;
-        if visual_moved {
-            self.input.visual_viewport = visual;
-            self.app.rt_mut().set_visual_viewport_y(visual_y);
-        }
-        // A phone reports the visual viewport on every scroll frame as its toolbar moves;
-        // skip work unless safe area, largest viewport, or visual keyboard band moved.
-        let moved = LARGE_VIEWPORT.replace(h) != h;
-        let insets_moved = INSETS.replace(insets) != insets;
+        self.input.visual_viewport = visual;
+        let (phys, scale) = (window.inner_size(), (window.scale_factor() as f32).max(1e-3));
+        let text_focused = self.app.rt().web_has_text_proxy_focus();
+        let applied = web_math::viewport_keyboard::apply_web_viewport(self.app.rt_mut(), &mut self.input.viewport_kb, web_math::viewport_keyboard::WebViewportSample {
+            layout_w: phys.width as f32 / scale, layout_h: phys.height as f32 / scale, large_h: h,
+            visual, embedded: self.input.embedded_viewport, hover_none: hover_none(), text_focused,
+        });
+        let (moved, insets_moved) = (LARGE_VIEWPORT.replace(h) != h, INSETS.replace(insets) != insets);
         if !insets_moved && !moved {
-            if !visual_moved { return false; }
-            if self.app.rt().web_has_text_proxy_focus() {
-                if visual_y.is_some() { self.app.rt_mut().request_caret_follow(); }
-                return true;
-            }
+            if !visual_moved && !applied.needs_frame { return false; }
+            if text_focused && visual_moved && applied.has_visual_band { self.app.rt_mut().request_caret_follow(); }
+            if applied.needs_frame || text_focused { return true; }
             self.input.visual_viewport_sent = visual;
-            let [top, bottom, layout_h] = visual.unwrap_or([0.0; 3]);
-            sync_visual_viewport(&self.input.handle, top, bottom, layout_h);
+            let [top, bottom, layout_h] = visual.unwrap_or([0.0; 3]); sync_visual_viewport(&self.input.handle, top, bottom, layout_h);
             return false;
         }
-        if moved { self.resize_surface(window, window.inner_size(), window.scale_factor() as f32); }
+        if moved { self.resize_surface(window, phys, scale); }
         self.app.rt_mut().invalidate();
         true
     }
@@ -346,6 +345,7 @@ impl Running {
     fn apply_primary_pointer(&mut self, event: &serde_json::Value) -> bool {
         let pointer = web_math::platform_events::parse_primary_pointer(event);
         if PRIMARY_POINTER.replace(pointer) == pointer { return false; }
+        if pointer == PrimaryPointer::Hover && self.input.viewport_kb.reset_for_hover() { self.app.rt_mut().clear_web_resized_viewport(); }
         self.app.rt_mut().invalidate();
         true
     }
@@ -458,8 +458,8 @@ impl Running {
             // Startup snapshot combining viewport, motion, primary pointer, contrast, focus and
             // visibility so cold boot runs at most one synchronous `app.frame(0.0)` pass.
             Some("init") => {
-                let viewport_changed = self.apply_viewport(event, window);
                 let pointer_changed = self.apply_primary_pointer(event);
+                let viewport_changed = self.apply_viewport(event, window);
                 let init = self.app.apply_init(&self.shared, event, viewport_changed, pointer_changed);
                 self.finish_focus(init.focus, window);
                 if init.clear_presented { self.last_presented = None; }
@@ -722,10 +722,9 @@ impl Running {
                 // Browsers give WheelEvent no gesture phase (always Moved), matching unphased
                 // desktop mouse wheels so WheelLock uses its idle timeout.
                 let points = self.app.rt().wheel_line().unwrap_or(crate::runtime::LINE_POINTS);
-                let input = crate::input::host_events::web_mouse_wheel_input(
-                    *delta,
-                    crate::input::host_events::gesture_phase(*phase),
-                    scale,
+                let (phase, cancelled) = crate::input::host_events::gesture_step(*phase);
+                let input = crate::input::host_events::web_mouse_wheel_input_with_cancel(
+                    *delta, phase, cancelled, scale,
                     crate::window::map_mods(self.input.mods),
                     self.input.is_mac,
                     points,

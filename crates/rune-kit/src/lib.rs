@@ -15,6 +15,7 @@
 
 #![forbid(unsafe_code)]
 
+pub mod ansi_log;
 mod budget;
 mod chart;
 pub mod code_editor;
@@ -32,8 +33,10 @@ pub mod math;
 pub mod mermaid;
 #[cfg(feature = "markdown")]
 pub mod notes;
+pub mod number_pad;
 mod overlays;
 mod scroll_bar;
+mod scroll_overflow;
 pub mod search;
 pub mod shell;
 pub mod sortable;
@@ -41,14 +44,35 @@ pub mod swipe_row;
 pub mod syntax;
 mod tokens;
 mod tree;
+pub mod wheel_picker;
 pub mod zoom_pan;
 
+pub use ansi_log::AnsiColor;
+pub use ansi_log::AnsiLine;
+pub use ansi_log::AnsiLog;
+pub use ansi_log::AnsiLogView;
+pub use ansi_log::AnsiMatch;
+pub use ansi_log::AnsiPalette;
+pub use ansi_log::AnsiResolved;
+pub use ansi_log::AnsiRun;
+pub use ansi_log::AnsiStyle;
+pub use ansi_log::AnsiUnderline;
+pub use ansi_log::LogView;
 pub use chart::BarChart;
 pub use chart::LineChart;
 pub use code_editor::CodeEditor;
+pub use code_editor::CodeLayoutHandle;
+pub use code_editor::CodeLayoutOptions;
+pub use code_editor::CodeLayoutSnapshot;
 pub use code_editor::CodeView;
+pub use code_editor::FOLD_LANE_WIDTH;
+pub use code_editor::FoldMap;
+pub use code_editor::FoldRange;
 pub use code_editor::IndentStyle;
 pub use code_editor::LineNumberGutter;
+pub use code_editor::SourceAnchor;
+pub use code_editor::VisibleLineMetrics;
+pub use code_editor::VisualRow;
 pub use containers::accordion::Accordion;
 pub use containers::accordion::AccordionItem;
 pub use containers::badge::Badge;
@@ -186,6 +210,10 @@ pub use markdown::Highlight;
 #[cfg(feature = "markdown")]
 pub use markdown::ImageFrame;
 #[cfg(feature = "markdown")]
+pub use markdown::InputEdit;
+#[cfg(feature = "markdown")]
+pub use markdown::InputTransform;
+#[cfg(feature = "markdown")]
 pub use markdown::Markdown;
 #[cfg(feature = "markdown")]
 pub use markdown::MarkdownStyle;
@@ -201,6 +229,13 @@ pub use markdown::TaskActiveMark;
 pub use markdown::TextLink;
 #[cfg(feature = "markdown")]
 pub use notes::Note;
+pub use number_pad::{
+    BackspaceHold, DatePadBuffer, DateTimePadBuffer, NumberPad, NumberPadEffect, NumberPadEvent,
+    NumberPadHaptics, NumberPadHoldConfig, NumberPadPhase, NumberPadState, NumericEntryConfig,
+    PadActionPlacement, PadAppearance, PadEntryOutcome, PadKey, StringEditOutcome, TimePadBuffer,
+    apply_pad_key_to_string, date_disabled_digits, date_time_disabled_digits, key_event_to_pad_key,
+    pad_key_to_key_event, time_disabled_digits,
+};
 pub use overlays::combobox::Combobox;
 pub use overlays::combobox::ComboboxEffect;
 pub use overlays::combobox::ComboboxEvent;
@@ -258,6 +293,7 @@ pub use overlays::toast::stack::ToastTimer;
 pub use scroll_bar::ScrollBar;
 pub use scroll_bar::ScrollBarStyle;
 pub use scroll_bar::scroll_bar;
+pub use scroll_overflow::ScrollOverflow;
 pub use shell::Dock;
 pub use shell::DockAxis;
 pub use shell::DockBranch;
@@ -382,6 +418,17 @@ pub use tree::TreeRow;
 pub use tree::TreeStyle;
 pub use tree::file_icon;
 pub use tree::natural_cmp;
+pub use wheel_picker::DateWheel;
+pub use wheel_picker::DateWheelState;
+pub use wheel_picker::RowLook;
+pub use wheel_picker::TimeWheel;
+pub use wheel_picker::TimeWheelState;
+pub use wheel_picker::WheelIndicatorStyle;
+pub use wheel_picker::WheelOption;
+pub use wheel_picker::WheelPhase;
+pub use wheel_picker::WheelPicker;
+pub use wheel_picker::WheelPickerState;
+pub use wheel_picker::WheelRole;
 pub use zoom_pan::Canvas;
 pub use zoom_pan::ZoomPan;
 
@@ -449,3 +496,7 @@ pub fn over(top: Color, bottom: Color) -> Color {
 #[cfg(test)]
 #[path = "headless_parity_tests.rs"]
 mod headless_parity_tests;
+
+#[cfg(test)]
+#[path = "runtime_isolation_tests.rs"]
+mod runtime_isolation_tests;

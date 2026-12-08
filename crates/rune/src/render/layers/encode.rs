@@ -102,6 +102,14 @@ impl Renderer {
         Some((None, clip))
     }
 
+    /// Whether `target` (an isolated layer pass) runs an `El::shader` pass on its contents.
+    pub(in crate::render) fn layer_has_shader(&self, target: Option<usize>) -> bool {
+        target.is_some_and(|p| {
+            self.layers.plan.get(p).is_some_and(|l| l.shader.is_some())
+                || self.layers.targets.get(p).and_then(Option::as_ref).is_some_and(|t| t.shader.as_ref().is_some_and(|s| s.active()))
+        })
+    }
+
     /// Origin and size of a pass's target: a layer's bounds, or the frame viewport.
     pub(in crate::render) fn target_frame(&self, target: Option<usize>) -> ([f32; 2], [u32; 2]) {
         match target {

@@ -13,7 +13,7 @@ use std::sync::atomic::AtomicU32;
 use objc2_foundation::NSString;
 #[cfg(debug_assertions)]
 use objc2_metal::MTLEvent;
-use objc2::runtime::ProtocolObject;
+use objc2::runtime::{AnyObject, ProtocolObject, Sel};
 use objc2_metal::{MTLCommandQueue, MTLDepthStencilDescriptor, MTLDepthStencilState, MTLDevice, MTLGPUFamily, MTLLanguageVersion, MTLLibrary, MTLSharedEvent};
 use parking_lot::Mutex;
 use wgpu::custom::*;
@@ -61,6 +61,8 @@ pub(crate) struct Shared {
     builtin_disabled: AtomicBool,
     /// Whether sampled textures on this device use `MTLStorageMode::Shared` (`crate::shared_texture`).
     shared_textures: AtomicBool,
+    /// Active per-device color render target limit (`<= 8` on `Apple2+`/`Mac2`/`Metal3`, `<= 4` on `Apple1`).
+    pub(super) max_color_attachments: usize,
     pub(super) state: Mutex<State>,
     /// Buffers alive, for `Device::get_internal_counters`.
     pub(super) buffers: Arc<AtomicIsize>,
@@ -314,10 +316,56 @@ pub(crate) struct MetalDevice {
     limits: wgpu::Limits,
 }
 
+fn device_class_responds_to(device: &ProtocolObject<dyn MTLDevice>, sel: Sel) -> bool {
+    AnyObject::class(device.as_ref()).responds_to(sel)
+}
+
+/// Queries `-[MTLDevice supports32BitFloatFiltering]` when the OS and device class expose it.
+pub(super) fn probe_float32_filtering(raw: &ProtocolObject<dyn MTLDevice>) -> Option<bool> {
+    (objc2::available!(macos = 11.0, ios = 14.0, tvos = 16.0, visionos = 1.0)
+        && device_class_responds_to(raw, objc2::sel!(supports32BitFloatFiltering)))
+        .then(|| raw.supports32BitFloatFiltering())
+}
+
+/// Queries `-[MTLDevice supportsBCTextureCompression]` when the OS and device class expose it.
+pub(super) fn probe_bc_texture_compression(raw: &ProtocolObject<dyn MTLDevice>) -> Option<bool> {
+    (objc2::available!(macos = 11.0, ios = 16.4, tvos = 16.4, visionos = 1.0)
+        && device_class_responds_to(raw, objc2::sel!(supportsBCTextureCompression)))
+        .then(|| raw.supportsBCTextureCompression())
+}
+
+/// Probes the hardware and MSL capabilities of `device`.
+pub(super) fn capabilities(device: &Obj<dyn MTLDevice>) -> crate::features::MetalCapabilities {
+    let raw = &**device;
+    let float32_filtering = probe_float32_filtering(raw);
+    let bc_texture_compression = probe_bc_texture_compression(raw);
+    crate::features::MetalCapabilities {
+        timestamp_query: super::query::supported(device),
+        apple1: raw.supportsFamily(MTLGPUFamily::Apple1),
+        apple2: raw.supportsFamily(MTLGPUFamily::Apple2),
+        apple3: raw.supportsFamily(MTLGPUFamily::Apple3),
+        apple6: raw.supportsFamily(MTLGPUFamily::Apple6),
+        apple9: raw.supportsFamily(MTLGPUFamily::Apple9),
+        mac2: raw.supportsFamily(MTLGPUFamily::Mac2),
+        metal3: raw.supportsFamily(MTLGPUFamily::Metal3),
+        float32_filtering,
+        bc_texture_compression,
+        msl_version: msl_version(raw).0,
+    }
+}
+
 pub(super) fn new(
     device: Obj<dyn MTLDevice>,
+    caps: crate::features::MetalCapabilities,
+    supported_features: wgpu::Features,
     desc: &wgpu::DeviceDescriptor<'_>,
 ) -> Result<(MetalDevice, MetalQueue), wgpu::RequestDeviceError> {
+    let unsupported = desc.required_features - supported_features;
+    if !unsupported.is_empty() {
+        return Err(wgpu::RequestDeviceError::from_message(format!(
+            "Metal device does not support required features: {unsupported:?}",
+        )));
+    }
     let queue = device.newCommandQueue().ok_or_else(|| {
         wgpu::RequestDeviceError::from_message("Metal device could not create a command queue".into())
     })?;
@@ -330,16 +378,19 @@ pub(super) fn new(
         event.setLabel(Some(&NSString::from_str("rune metal event")));
     }
     let shared_textures = AtomicBool::new(crate::shared_texture::device_supports_shared_textures(
-        device.supportsFamily(MTLGPUFamily::Apple1),
+        caps.apple1,
         &device.name().to_string(),
     ));
-    let msl = AtomicU16::new(crate::msl_version::encode_msl_version(msl_version(&device).0));
+    let hw_max_color = crate::features::max_color_attachments(caps);
+    let max_color_attachments = desc.required_limits.max_color_attachments.min(hw_max_color);
+    let msl = AtomicU16::new(crate::msl_version::encode_msl_version(caps.msl_version));
     let shared = Arc::new(Shared {
         queue,
         event,
         msl,
         builtin_disabled: AtomicBool::new(false),
         shared_textures,
+        max_color_attachments: max_color_attachments as usize,
         state: Mutex::new(State::default()),
         buffers: Arc::default(),
         bind_groups: Arc::default(),
@@ -357,7 +408,9 @@ pub(super) fn new(
         faults: AtomicU32::new(0),
         device,
     });
-    let device = MetalDevice { shared: shared.clone(), features: desc.required_features, limits: desc.required_limits.clone() };
+    let mut limits = desc.required_limits.clone();
+    limits.max_color_attachments = max_color_attachments;
+    let device = MetalDevice { shared: shared.clone(), features: desc.required_features, limits };
     Ok((device, MetalQueue(shared)))
 }
 
@@ -426,7 +479,7 @@ impl DeviceInterface for MetalDevice {
         DispatchBuffer::custom(MetalBuffer::new(&self.shared, desc.size, desc.usage, desc.label))
     }
     fn create_texture(&self, desc: &wgpu::TextureDescriptor<'_>) -> DispatchTexture {
-        let texture = MetalTexture::new(&self.shared, desc);
+        let texture = MetalTexture::new(&self.shared, self.features, desc);
         let raw = texture.raw.clone();
         if !raw.is_valid() {
             return DispatchTexture::custom(texture);

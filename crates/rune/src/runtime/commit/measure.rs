@@ -107,6 +107,7 @@ impl RuntimeCore {
         self.commit.note_view_commit();
         let _blend = crate::theme::scope(self.paint.srgb_blend());
         let _bars = crate::platform::scroll_bars::scope(self.host.scroll_bars.state, self.host.scroll_bars.runtime_id);
+        let _companion = self.host.companion.scope(self.commit.commits.saturating_add(1));
         let selection = self.selection_by_path();
         let (m, text) = self.measurement(app, true);
         Measured { selection, ..m.finish_from(text, tx, 1) }
@@ -118,6 +119,7 @@ impl RuntimeCore {
         if committing { self.commit.note_view_commit(); }
         let _blend = crate::theme::scope(self.paint.srgb_blend());
         let _bars = crate::platform::scroll_bars::scope(self.host.scroll_bars.state, self.host.scroll_bars.runtime_id);
+        let _companion = self.host.companion.scope(self.commit.commits.saturating_add(1));
         let selection = self.selection_by_path();
         let (m, text) = self.measurement(app, committing);
         Measured { selection, ..m.finish(text, tx) }
@@ -130,6 +132,7 @@ impl RuntimeCore {
             app,
             viewport: self.viewport,
             window_size: self.cx_window_size(),
+            viewport_metrics: self.cx_viewport_metrics(),
             content_sizing: self.host.content_sizing,
             content_limits: (
                 self.host.content_limits.0.map(|(w, h)| (w / self.host.zoom.k, h / self.host.zoom.k)),
@@ -142,6 +145,7 @@ impl RuntimeCore {
             wm_state_read: false,
             primary_pointer: self.host.primary_pointer,
             primary_pointer_read: false,
+            edr_headroom_read: false,
             app_drag_pointer: crate::app_drag::is_globally_active().then(|| self.app_drag_window_pointer()).flatten().map(|(x, y)| [x, y]),
             app_drag_read: 0,
             layout_seen: self.commit.layout_seen.rects.clone(),
@@ -265,7 +269,7 @@ impl Measurement<'_> {
     ) -> (El, cx::CxCore, crate::memo::Guard) {
         let fallback_emptied = emptied.emptied();
         let cx = fresh_cx(self);
-        let memo = crate::memo::enter(emptied, self.env, self.system_accent, self.system_reduced_motion, self.system_reduced_transparency, self.system_increased_contrast, self.languages_gen, crate::theme::blends_srgb(), self.memo_chrome_bits(), self.window_size, cx.caret.clone(), cx.layout.clone());
+        let memo = crate::memo::enter(emptied, self.env, self.system_accent, self.system_reduced_motion, self.system_reduced_transparency, self.system_increased_contrast, self.languages_gen, crate::theme::blends_srgb(), self.memo_chrome_bits(), self.window_size, self.viewport_metrics, cx.caret.clone(), cx.layout.clone());
         if self.app.has_panic_fallback() {
             let built = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 crate::text::lend(&mut *text, || {
@@ -281,7 +285,7 @@ impl Measurement<'_> {
             drop(memo);
             self.abandon_build_staging();
             let cx = fresh_cx(self);
-            let memo = crate::memo::enter(fallback_emptied, self.env, self.system_accent, self.system_reduced_motion, self.system_reduced_transparency, self.system_increased_contrast, self.languages_gen, crate::theme::blends_srgb(), self.memo_chrome_bits(), self.window_size, cx.caret.clone(), cx.layout.clone());
+            let memo = crate::memo::enter(fallback_emptied, self.env, self.system_accent, self.system_reduced_motion, self.system_reduced_transparency, self.system_increased_contrast, self.languages_gen, crate::theme::blends_srgb(), self.memo_chrome_bits(), self.window_size, self.viewport_metrics, cx.caret.clone(), cx.layout.clone());
             let (root, cx) = crate::text::lend(&mut *text, || {
                 let (root, cx) = self.wrap_root_chrome(panic_recovery::default_fallback_view(report, self.env), cx);
                 (self.build_tree(root, tx, force_all, keep_windows), cx)
@@ -358,6 +362,7 @@ impl Measurement<'_> {
             window_size_read: Some(self.window_size_read),
             wm_state_read: Some(self.wm_state_read),
             primary_pointer_read: Some(self.primary_pointer_read),
+            edr_headroom_read: Some(self.edr_headroom_read),
             app_drag_read: Some(commit::AppDragCommitRead { mask: self.app_drag_read, drag: crate::app_drag::global_id().map(|id| (id, self.app_drag_pointer)) }),
             layout_reads: self.layout_reads,
             memo_flattened: Some(memo_pending),
@@ -400,6 +405,7 @@ impl Measurement<'_> {
             zoom: 1.0,
             defaults: Default::default(),
             window_size: this.window_size,
+            viewport_metrics: this.viewport_metrics,
             window_size_read: std::cell::Cell::new(false),
             caret: this.caret.clone(),
             caret_read: std::cell::Cell::new(false),
@@ -411,6 +417,10 @@ impl Measurement<'_> {
             app_drag_read: std::cell::Cell::new(0),
             safe_area: this.safe_area,
             keyboard_inset: this.keyboard_inset,
+            popup_fallback_open: this.popup_fallback_open.clone(),
+            keymap: this.keymap.clone(),
+            edr_headroom: this.edr_headroom.clone(),
+            edr_headroom_read: std::cell::Cell::new(false),
             display_features: this.display_features.clone(),
             layout: this.layout_seen.clone(),
             layout_reads: Default::default(),
@@ -427,7 +437,7 @@ impl Measurement<'_> {
                 let cache = std::mem::take(self.memo);
                 self.build_fallback_view(&report, text, tx, force_all, keep_windows, cache, fresh_cx)
             } else {
-                let memo = crate::memo::enter(std::mem::take(self.memo), self.env, self.system_accent, self.system_reduced_motion, self.system_reduced_transparency, self.system_increased_contrast, self.languages_gen, crate::theme::blends_srgb(), self.memo_chrome_bits(), self.window_size, cx.caret.clone(), cx.layout.clone());
+                let memo = crate::memo::enter(std::mem::take(self.memo), self.env, self.system_accent, self.system_reduced_motion, self.system_reduced_transparency, self.system_increased_contrast, self.languages_gen, crate::theme::blends_srgb(), self.memo_chrome_bits(), self.window_size, self.viewport_metrics, cx.caret.clone(), cx.layout.clone());
                 // The view and the rows it builds measure text with the window's own text system.
                 // Index-built rows run the app's closures in `build_tree`, so panics there recover
                 // the same way as panics in `view`.
@@ -474,7 +484,7 @@ impl Measurement<'_> {
                         let emptied = emptied.unwrap();
                         let fallback_emptied = emptied.emptied();
                         let cx = fresh_cx(self);
-                        let memo = crate::memo::enter(emptied, self.env, self.system_accent, self.system_reduced_motion, self.system_reduced_transparency, self.system_increased_contrast, self.languages_gen, crate::theme::blends_srgb(), self.memo_chrome_bits(), self.window_size, cx.caret.clone(), cx.layout.clone());
+                        let memo = crate::memo::enter(emptied, self.env, self.system_accent, self.system_reduced_motion, self.system_reduced_transparency, self.system_increased_contrast, self.languages_gen, crate::theme::blends_srgb(), self.memo_chrome_bits(), self.window_size, self.viewport_metrics, cx.caret.clone(), cx.layout.clone());
                         if recover {
                             match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| crate::text::lend(&mut *text, || {
                                 let (root, cx) = crate::hot::original_only(|| self.root_view(cx));
@@ -519,6 +529,7 @@ impl Measurement<'_> {
             self.window_size_read = cx.window_size_read.get() || replayed.window_size;
             self.wm_state_read = cx.wm_state_read.get();
             self.primary_pointer_read = cx.primary_pointer_read.get();
+            self.edr_headroom_read = cx.edr_headroom_read.get() || replayed.edr_headroom;
             self.app_drag_read = cx.app_drag_read.get();
             self.layout_reads = cx.layout_reads.take();
             for read in replayed.layout { layout_read::note_read_at(&mut self.layout_reads, &read.key, read.same, read.at); }

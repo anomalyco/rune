@@ -186,7 +186,7 @@ impl Renderer {
         let first = self.effects.partition_point(|(at, _)| *at < range.start);
         let mut cursor = range.start;
         for (at, instance) in self.effects[first..].iter().take_while(|(at, _)| *at < range.end) {
-            self.draw_instances(pass, format, cursor..*at + 1, target);
+            self.draw_instances(pass, format, cursor..*at + 1, target, range.end);
             cursor = *at + 1;
             if instance.kind() == Some(Kind::BackdropBlur) {
                 self.draw_backdrop_blur(pass, format, *at, instance, target);
@@ -227,13 +227,17 @@ impl Renderer {
             pass.set_viewport(0.0, 0.0, size[0] as f32, size[1] as f32, 0.0, 1.0);
             pass.set_scissor(outer, size);
         }
-        self.draw_instances(pass, format, cursor..range.end, target);
+        self.draw_instances(pass, format, cursor..range.end, target, range.end);
     }
 
-    fn draw_instances(&self, pass: &mut wgpu::RenderPass<'_>, format: wgpu::TextureFormat, range: std::ops::Range<u32>, target: Option<usize>) {
+    fn draw_instances(&self, pass: &mut wgpu::RenderPass<'_>, format: wgpu::TextureFormat, range: std::ops::Range<u32>, target: Option<usize>, cull_end: u32) {
         if range.is_empty() {
             return;
         }
+        let cull_active = self.springs.is_none()
+            && self.layer_blend(target) != Blend::PlusLighter
+            && !self.layer_has_shader(target)
+            && !self.uploads.occlusion.is_empty();
         let frame_pipeline = self.draw_pipeline(format, target);
         let lcd_pipeline = match &self.lcd {
             variant::Lcd::Built(lcd) => Some(lcd),
@@ -265,51 +269,66 @@ impl Renderer {
         #[cfg(feature = "frame-profile")]
         let force_split = pinned_forced() == Some(true);
         let mut bound: Option<&wgpu::RenderPipeline> = None;
-        if let Some(properties) = &self.springs { pass.set_bind_group(1, &properties.group, &[]); }
-        pass.set_vertex_buffer(0, self.instances.slice(..));
+        let mut bound_group: Option<BatchBind> = None;
+        let mut vertex_bound = false;
         let start = self.image_batches.partition_point(|(batch, _)| batch.end <= range.start);
         for (batch, bind_kind) in self.image_batches[start..].iter().take_while(|(batch, _)| batch.start < range.end) {
-            let bind = match (*bind_kind, target) {
-                (BatchBind::Image(page), Some(index)) => {
-                    let t = self.layers.targets[index].as_ref().unwrap();
-                    t.images.get(page).and_then(Option::as_ref).unwrap_or(&t.base)
-                }
-                (BatchBind::Image(page), None) => {
-                    self.images.get(page).and_then(Option::as_ref).map_or(&self.bind_group, |(_, bind)| bind)
-                }
-                (BatchBind::Glyph(page), Some(index)) => {
-                    let t = self.layers.targets[index].as_ref().unwrap();
-                    t.glyphs.get(page).and_then(Option::as_ref).unwrap_or(&t.base)
-                }
-                (BatchBind::Glyph(page), None) => {
-                    self.atlas_pages.get(page).map_or(&self.bind_group, |(_, bind)| bind)
-                }
-            };
-            pass.set_bind_group(0, bind, &[]);
             let span = batch.start.max(range.start)..batch.end.min(range.end);
-            #[cfg(feature = "frame-profile")]
-            let span_len = span.end - span.start;
-            // A span whose pipelines alternate (a chip behind each token, a terminal's cell backgrounds
-            // between its glyphs) draws in one call with `frame_pipeline`: a draw and a pipeline switch
-            // per run cost more than the smaller shader saves.
-            #[cfg_attr(not(feature = "frame-profile"), allow(unused_variables))]
-            let is_split = emit_span_draws(&self.kinds, span, pinned_ready, is_lcd_pass, force_split, |run, slot| {
-                let pipeline = match (pinned_slice, slot) {
-                    (None, _) => frame_pipeline,
-                    (Some(p), RunPipeline::PinnedRect) => p.first().and_then(Option::as_ref).unwrap_or(&self.pipeline),
-                    (Some(p), RunPipeline::PinnedShadow) => p.get(1).and_then(Option::as_ref).unwrap_or(&self.pipeline),
-                    (Some(p), RunPipeline::PinnedGlyph) => p.get(2).and_then(Option::as_ref).unwrap_or(&self.pipeline),
-                    (Some(_), RunPipeline::General) => &self.pipeline,
-                    (Some(_), RunPipeline::Lcd) => lcd_pipeline.unwrap_or(frame_pipeline),
-                };
-                if !bound.is_some_and(|b| std::ptr::eq(b, pipeline)) {
-                    pass.set_pipeline(pipeline);
-                    bound = Some(pipeline);
+            let mut draw_vis = |vis: std::ops::Range<u32>| {
+                if !vertex_bound {
+                    if let Some(properties) = &self.springs { pass.set_bind_group(1, &properties.group, &[]); }
+                    pass.set_vertex_buffer(0, self.instances.slice(..));
+                    vertex_bound = true;
                 }
-                pass.draw(0..4, run);
-            });
-            #[cfg(feature = "frame-profile")]
-            PINNED_DRAWN[usize::from(is_split)].fetch_add(u64::from(span_len), std::sync::atomic::Ordering::Relaxed);
+                if bound_group != Some(*bind_kind) {
+                    let bind = match (*bind_kind, target) {
+                        (BatchBind::Image(page), Some(index)) => {
+                            let t = self.layers.targets[index].as_ref().unwrap();
+                            t.images.get(page).and_then(Option::as_ref).unwrap_or(&t.base)
+                        }
+                        (BatchBind::Image(page), None) => {
+                            self.images.get(page).and_then(Option::as_ref).map_or(&self.bind_group, |(_, bind)| bind)
+                        }
+                        (BatchBind::Glyph(page), Some(index)) => {
+                            let t = self.layers.targets[index].as_ref().unwrap();
+                            t.glyphs.get(page).and_then(Option::as_ref).unwrap_or(&t.base)
+                        }
+                        (BatchBind::Glyph(page), None) => {
+                            self.atlas_pages.get(page).map_or(&self.bind_group, |(_, bind)| bind)
+                        }
+                    };
+                    pass.set_bind_group(0, bind, &[]);
+                    bound_group = Some(*bind_kind);
+                }
+                #[cfg(feature = "frame-profile")]
+                let span_len = vis.end - vis.start;
+                // A span whose pipelines alternate (a chip behind each token, a terminal's cell backgrounds
+                // between its glyphs) draws in one call with `frame_pipeline`: a draw and a pipeline switch
+                // per run cost more than the smaller shader saves.
+                #[cfg_attr(not(feature = "frame-profile"), allow(unused_variables))]
+                let is_split = emit_span_draws(&self.kinds, vis, pinned_ready, is_lcd_pass, force_split, |run, slot| {
+                    let pipeline = match (pinned_slice, slot) {
+                        (None, _) => frame_pipeline,
+                        (Some(p), RunPipeline::PinnedRect) => p.first().and_then(Option::as_ref).unwrap_or(&self.pipeline),
+                        (Some(p), RunPipeline::PinnedShadow) => p.get(1).and_then(Option::as_ref).unwrap_or(&self.pipeline),
+                        (Some(p), RunPipeline::PinnedGlyph) => p.get(2).and_then(Option::as_ref).unwrap_or(&self.pipeline),
+                        (Some(_), RunPipeline::General) => &self.pipeline,
+                        (Some(_), RunPipeline::Lcd) => lcd_pipeline.unwrap_or(frame_pipeline),
+                    };
+                    if !bound.is_some_and(|b| std::ptr::eq(b, pipeline)) {
+                        pass.set_pipeline(pipeline);
+                        bound = Some(pipeline);
+                    }
+                    pass.draw(0..4, run);
+                });
+                #[cfg(feature = "frame-profile")]
+                PINNED_DRAWN[usize::from(is_split)].fetch_add(u64::from(span_len), std::sync::atomic::Ordering::Relaxed);
+            };
+            if cull_active {
+                self.uploads.occlusion.for_each_visible(span, cull_end, draw_vis);
+            } else {
+                draw_vis(span);
+            }
         }
     }
 

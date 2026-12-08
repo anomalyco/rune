@@ -176,6 +176,55 @@ unsafe fn read_display_scale_inputs(view: &AnyObject) -> scale::DisplayScaleInpu
     }
 }
 
+/// Reads the hosting `UIScreen`'s Extended Dynamic Range headroom (`currentEDRHeadroom` and
+/// `potentialEDRHeadroom`, available on iOS 16+), returning [`crate::EdrHeadroom::SDR`] when
+/// the view has no screen yet or runs on an older OS without those selectors.
+pub(super) unsafe fn read_edr_headroom(view: &AnyObject) -> crate::EdrHeadroom {
+    // SAFETY: `UIView.window` is a standard main-thread property returning `UIWindow *`.
+    let window: *mut AnyObject = unsafe { msg_send![view, window] };
+    if window.is_null() {
+        return crate::EdrHeadroom::SDR;
+    }
+    let mut screen: *mut AnyObject = std::ptr::null_mut();
+    // SAFETY: `window` is a live `UIWindow *` on the main thread; prefer `windowScene.screen`
+    // (iOS 13+) over deprecated `UIScreen.mainScreen`.
+    let has_scene: bool = unsafe { msg_send![window, respondsToSelector: sel!(windowScene)] };
+    if has_scene {
+        // SAFETY: `window` responded `YES` to `windowScene` on the main thread.
+        let scene: *mut AnyObject = unsafe { msg_send![window, windowScene] };
+        if !scene.is_null() {
+            // SAFETY: `scene` is a live `UIWindowScene *` on the main thread.
+            let has_screen: bool = unsafe { msg_send![scene, respondsToSelector: sel!(screen)] };
+            if has_screen {
+                // SAFETY: `scene` responded `YES` to `screen` on the main thread.
+                screen = unsafe { msg_send![scene, screen] };
+            }
+        }
+    }
+    if screen.is_null() {
+        // SAFETY: `UIWindow.screen` is a standard main-thread property returning `UIScreen *`.
+        screen = unsafe { msg_send![window, screen] };
+    }
+    if screen.is_null() {
+        return crate::EdrHeadroom::SDR;
+    }
+    // SAFETY: `screen` is a live `UIScreen *` on the main thread; `currentEDRHeadroom` is iOS 16+.
+    let has_current: bool = unsafe { msg_send![screen, respondsToSelector: sel!(currentEDRHeadroom)] };
+    if !has_current {
+        return crate::EdrHeadroom::SDR;
+    }
+    // SAFETY: `screen` responded `YES` to `currentEDRHeadroom` on the main thread.
+    let current: CGFloat = unsafe { msg_send![screen, currentEDRHeadroom] };
+    // SAFETY: `screen` is a live `UIScreen *` on the main thread; `potentialEDRHeadroom` is iOS 16+.
+    let has_potential: bool = unsafe { msg_send![screen, respondsToSelector: sel!(potentialEDRHeadroom)] };
+    let potential = has_potential.then(|| {
+        // SAFETY: `screen` responded `YES` to `potentialEDRHeadroom` on the main thread.
+        let v: CGFloat = unsafe { msg_send![screen, potentialEDRHeadroom] };
+        v
+    });
+    crate::EdrHeadroom::from_raw_apple(current, potential, None)
+}
+
 /// Resolves the authoritative backing scale factor for `view` and updates both
 /// `UIView.contentScaleFactor` and `CAMetalLayer.contentsScale` when they differ.
 ///

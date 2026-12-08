@@ -173,14 +173,17 @@ impl RuntimeCore {
         if kind == CommitKind::Remount {
             let _blend = crate::theme::scope(self.paint.srgb_blend());
             let _bars = crate::platform::scroll_bars::scope(self.host.scroll_bars.state, self.host.scroll_bars.runtime_id);
+            let _companion = self.host.companion.scope(self.commit.commits.saturating_add(1));
             let reads = self.commit.layout_seen.reads.clone();
             let caret_read = self.edit.caret_watch;
             let window_size_read = self.commit.reuse.window_size_read;
+            let edr_headroom_read = self.host.edr_headroom_read;
             let selection = self.selection_by_path();
             let (mut m, text) = self.measurement(app, true);
             m.layout_reads = reads;
             m.caret_read = caret_read;
             m.window_size_read = window_size_read;
+            m.edr_headroom_read = edr_headroom_read;
             return match m.remount_virtuals(text) {
                 commit::remount::RemountOutcome::Measured(measured) => Measured { selection, ..measured },
                 commit::remount::RemountOutcome::Retry => {
@@ -218,6 +221,7 @@ impl Measurement<'_> {
                 // A by-paragraph field's goes with it, to re-break its paragraphs from.
                 let kept = slot.text_layout.take().filter(|l| matches!(l, TextLayout::Paragraphs(_)));
                 let mut copy = Node { text_layout: kept, epoch: crate::runtime::paint_keep::next_epoch(), ..slot.clone() };
+                copy.clear_commit_marks();
                 copy.set_elided(None);
                 copy.set_virtual_mount(false);
                 copy.clear_run_layout();
@@ -297,6 +301,7 @@ impl Measurement<'_> {
             window_size_read: None,
             wm_state_read: None,
             primary_pointer_read: None,
+            edr_headroom_read: None,
             app_drag_read: None,
             layout_reads: self.layout_reads,
             memo_flattened: None,
@@ -664,6 +669,17 @@ fn lay_out_text_inner(text: &mut TextSystem, n: &mut Node, w: f32, scale: f32, l
         n.text_epoch = text.text_epoch();
         return;
     }
+    if !live && text.has_measurer() {
+        let input = spec.as_text_input(scale, is_input);
+        let tw = if spec.wrap { crate::text::TextWidth::AtMost(w.max(0.0)) } else { crate::text::TextWidth::MaxContent };
+        let pw = super::text_layout::plain_wrap(spec);
+        if let Some(custom) = text.try_layout_custom(&input, tw, pw, line_alignment(spec), spec.exact_lines, scale) {
+            n.text_layout = Some(custom);
+            n.set_elided(None);
+            n.text_epoch = text.text_epoch();
+            return;
+        }
+    }
     let wrap = spec.wrap.then_some(w * scale + super::text_layout::FIT_SLACK);
     // A by-paragraph field keeps what its last layout (still on it) shares with this one.
     let mut layout = if live {
@@ -673,6 +689,12 @@ fn lay_out_text_inner(text: &mut TextSystem, n: &mut Node, w: f32, scale: f32, l
             TextLayout::Single(l) => l,
             TextLayout::Columns(c) => {
                 n.text_layout = Some(TextLayout::Columns(c));
+                n.set_elided(None);
+                n.text_epoch = text.text_epoch();
+                return;
+            }
+            TextLayout::Custom(c) => {
+                n.text_layout = Some(TextLayout::Custom(c));
                 n.set_elided(None);
                 n.text_epoch = text.text_epoch();
                 return;

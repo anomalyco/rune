@@ -77,6 +77,8 @@ pub(crate) trait Member {
     fn reopen_hook(&mut self, has_visible_windows: bool) -> bool;
     /// Runs `App::on_power` if live.
     fn power_hook(&mut self, _event: crate::PowerEvent) {}
+    /// Runs `App::on_clipboard_change` if live.
+    fn clipboard_change_hook(&mut self) {}
     /// Applies mid-run host accessibility preference overrides if live.
     fn apply_prefs(&mut self, _prefs: crate::tooling::LivePrefs) {}
     /// Shows it in front with the keyboard, as the default reopen.
@@ -114,6 +116,7 @@ pub(super) trait DesktopApp {
     fn run_on_close(&mut self);
     fn run_on_reopen(&mut self, has_visible_windows: bool) -> bool;
     fn run_on_power(&mut self, event: crate::PowerEvent);
+    fn run_on_clipboard_change(&mut self);
     fn drain_updates(&mut self, menus: &mut crate::native_menu::MenuGuard) -> WindowRequests;
     fn has_updates(&self) -> bool;
     fn is_shared_stale(&self) -> bool;
@@ -164,6 +167,7 @@ pub(super) struct TypedDesktopApp<S: 'static> {
     pub(super) on_close: Option<fn(&mut S, &mut crate::Tx)>,
     pub(super) on_reopen: Option<fn(&mut S, bool, &mut crate::Tx) -> bool>,
     pub(super) on_power: Option<crate::power::OnPower<S>>,
+    pub(super) on_clipboard_change: Option<crate::clipboard::watch::OnClipboardChange<S>>,
 }
 
 impl<S: 'static> DesktopApp for TypedDesktopApp<S> {
@@ -195,6 +199,9 @@ impl<S: 'static> DesktopApp for TypedDesktopApp<S> {
     }
     fn run_on_power(&mut self, event: crate::PowerEvent) {
         if let Some(f) = self.on_power { self.rt.update(|s, tx| f(s, event, tx)); }
+    }
+    fn run_on_clipboard_change(&mut self) {
+        if let Some(f) = self.on_clipboard_change { self.rt.update(|s, tx| f(s, tx)); }
     }
     fn drain_updates(&mut self, menus: &mut crate::native_menu::MenuGuard) -> WindowRequests {
         let reqs = self.shared.drain(|f| {
@@ -322,8 +329,8 @@ impl Window {
         let on_frame_observation = app.observability.on_frame_observation.take().map(crate::frame::stage::ObservationSlot::new);
         let keep_awake = app.keep_awake;
         let color_scheme = app.color_scheme;
-        let (open, keep_running, fit_height, centered, resize_anchor, aspect_ratio, on_close_request, on_quit_request, on_close, on_reopen, on_power) = (
-            app.open, app.keep_running, app.fit_content_height, app.placement.centered, app.resize_anchor, app.aspect_ratio, app.on_close_request, app.on_quit_request, app.on_close, app.on_reopen, app.on_power,
+        let (open, keep_running, fit_height, centered, resize_anchor, aspect_ratio, on_close_request, on_quit_request, on_close, on_reopen, on_power, on_clipboard_change) = (
+            app.open, app.keep_running, app.fit_content_height, app.placement.centered, app.resize_anchor, app.aspect_ratio, app.on_close_request, app.on_quit_request, app.on_close, app.on_reopen, app.on_power, app.on_clipboard_change,
         );
         let native = std::mem::take(&mut app.macos_window);
         let (chrome, titlebar) = (app.chrome, app.titlebar);
@@ -357,7 +364,7 @@ impl Window {
             Some(ss) => HostRuntime::from_owned_with_shared(rt, ss, Arc::new(|| {}), shared_defaults.clone()),
             None => HostRuntime::Owned(rt),
         };
-        let typed = Box::new(TypedDesktopApp { rt, shared, shared_defaults: Some(shared_defaults), comp, on_close_request, on_quit_request, on_close, on_reopen, on_power });
+        let typed = Box::new(TypedDesktopApp { rt, shared, shared_defaults: Some(shared_defaults), comp, on_close_request, on_quit_request, on_close, on_reopen, on_power, on_clipboard_change });
         Ok(Self::from_app(typed, WindowInit {
             key,
             shared_core,

@@ -270,6 +270,7 @@ pub(super) struct RefScratch<'a> {
 
 pub(super) struct ColdMeta {
     pub(super) trace_namespace: Option<(&'static str, &'static str)>,
+    pub(super) memo: Option<(Rc<str>, u64)>,
     pub(super) mirror: bool,
     pub(super) pixel_aspect: Option<f32>,
     pub(super) aspect_fit: Option<Box<(f32, CompactStyle)>>,

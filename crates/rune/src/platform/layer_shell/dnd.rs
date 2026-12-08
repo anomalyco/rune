@@ -231,10 +231,10 @@ impl DndState {
                 let done_tx = self.writer_done_tx.clone();
                 let reply_pending = self.reply_pending.clone();
                 let wake = self.wake.clone();
-                if let Some(writer) = ActiveWriter::spawn(
+                if let Some(writer) = ActiveWriter::spawn_lazy(
                     "rune-layer-drag-write",
                     fd,
-                    payload,
+                    move || payload.resolve(),
                     MAX_PIPE_WRITE_BYTES,
                     PIPE_WRITE_TIMEOUT,
                     move || {

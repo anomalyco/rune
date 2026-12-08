@@ -16,6 +16,9 @@ macro_rules! measurement {
             chrome: $core.host.titlebar.insets.zoomed($core.host.zoom.k),
             safe_area: $core.safe_area(),
             keyboard_inset: $core.keyboard_inset(), keyboard_cues: $core.kbd.access_keys.show_cues(),
+            popup_fallback_open: $core.host.popup_fallback_open.clone(),
+            keymap: $core.kbd.keymap.cx_cell(),
+            edr_headroom: $core.host.edr_headroom.clone(),
             display_features: $core.host.display_features.clone(),
             maximized: $core.host.maximized,
             full_screen: $core.host.full_screen,
@@ -174,7 +177,7 @@ pub(crate) struct CommitState {
     reuse: relayout::Reuse,
     pub(in crate::runtime) layout: LayoutEngine,
     layout_gauge: procwatch::Lease,
-    memo: crate::memo::MemoCache,
+    pub(in crate::runtime) memo: crate::memo::MemoCache,
     apply_scratch: apply_scratch::ApplyScratch,
     pub(in crate::runtime) watch: crate::tooling::perf_warn::Watch,
     /// Opt-in tooling checks. None keeps release commits free of key traversal/allocation.
@@ -585,6 +588,7 @@ pub(super) struct Measurement<'a> {
     pub(super) window_key: Option<Rc<str>>,
     pub(super) viewport: (f32, f32),
     pub(super) window_size: (f32, f32),
+    pub(super) viewport_metrics: cx::viewport::ViewportMetrics,
     pub(super) content_sizing: crate::ContentSizing,
     pub(super) content_limits: crate::overlay::sizing::SizeLimits,
     pub(super) system_reduced_motion: bool,
@@ -594,6 +598,9 @@ pub(super) struct Measurement<'a> {
     pub(super) chrome: crate::ChromeInsets,
     pub(super) safe_area: [f32; 4],
     pub(super) keyboard_inset: f32,
+    pub(super) popup_fallback_open: Rc<std::cell::Cell<bool>>,
+    pub(super) keymap: Rc<input::keymap::KeymapCxCell>,
+    pub(super) edr_headroom: Rc<std::cell::Cell<crate::EdrHeadroom>>,
     pub(super) display_features: Option<Rc<[crate::DisplayFeature]>>,
     pub(super) maximized: bool,
     pub(super) full_screen: bool,
@@ -665,6 +672,7 @@ pub(super) struct Measurement<'a> {
     pub(super) wm_state_read: bool,
     pub(super) primary_pointer: cx::PrimaryPointer,
     pub(super) primary_pointer_read: bool,
+    pub(super) edr_headroom_read: bool,
     pub(super) app_drag_pointer: Option<[f32; 2]>,
     pub(super) app_drag_read: u8,
     pub(super) layout_seen: layout_read::LayoutRects,
@@ -689,6 +697,7 @@ pub(super) struct Measured {
     pub(super) window_size_read: Option<bool>,
     pub(super) wm_state_read: Option<bool>,
     pub(super) primary_pointer_read: Option<bool>,
+    pub(super) edr_headroom_read: Option<bool>,
     pub(super) app_drag_read: Option<AppDragCommitRead>,
     pub(super) layout_reads: layout_read::LayoutReads,
     pub(super) memo_flattened: Option<Vec<memo_reuse::PendingFlat>>,
@@ -709,7 +718,9 @@ impl RuntimeCore {
         let budget = crate::tooling::perf_warn::budget::Commit::start();
         self.apply_playground(app);
         let _history = crate::memo::snapshot::enter();
-        COMMITS.set(COMMITS.get() + 1);
+        let global_commit = COMMITS.get() + 1;
+        COMMITS.set(global_commit);
+        self.host.companion.note_commit(global_commit);
         #[cfg(debug_assertions)]
         { self.commit.last_commit_clock = self.clock; }
         self.commit.memo_since = self.commit.memo.next_pass();
@@ -726,6 +737,7 @@ impl RuntimeCore {
         self.note_drawn_rows();
         self.capture_resize_proportions(tx);
         self.commit.apply_scratch.released_layouts.clear();
+        self.prepare_keymap_cx();
         let mut measured = self.measure_commit(app, tx);
         // A new zoom lays the view out again at the scale and size it gives, in this commit.
         if self.apply_zoom(measured.zoom) {
@@ -748,10 +760,11 @@ impl RuntimeCore {
             measured = self.settle_layout_reads(app, measured, tx);
         }
         self.finish_resize_proportions();
-        let mut focus_follow_up = self.apply(app, measured, tx);
+        let mut focus_follow_up = self.apply(app, measured, tx) | self.sync_keymap_after_commit();
         for _ in 0..2 {
             if !focus_follow_up { break; }
             let follow_tx = Tx { commit: Commit::Instant, ..Tx::default() };
+            self.prepare_keymap_cx();
             let mut next_measured = self.measure_commit(app, &follow_tx);
             next_measured = self.settle_layout_reads(app, next_measured, &follow_tx);
             for _ in 0..4 {
@@ -761,7 +774,7 @@ impl RuntimeCore {
                 next_measured = self.settle_layout_reads(app, next_measured, &follow_tx);
                 if self.kbd.focus_request.is_none() { break; }
             }
-            focus_follow_up = self.apply(app, next_measured, &follow_tx);
+            focus_follow_up = self.apply(app, next_measured, &follow_tx) | self.sync_keymap_after_commit();
         }
         self.resolve_caret_follow();
         self.scene.keep_flights(false);

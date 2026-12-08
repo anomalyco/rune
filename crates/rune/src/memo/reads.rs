@@ -1,6 +1,7 @@
 //! Layout, caret, selection and [`Tracked`](crate::Tracked) reads recorded inside a memo build,
 //! validated on reuse, and replayed toward the enclosing view.
 
+use std::cell::Cell;
 use std::rc::Rc;
 
 use crate::runtime::layout_read::{
@@ -25,6 +26,17 @@ pub(super) enum Read {
     FieldSelection(String, Rc<[[f32; 4]]>),
     /// A `Cx::window_size` read, and the content size in view points it returned.
     WindowSize((f32, f32)),
+    /// A `Cx::visible_viewport` read, and the unoccluded rect in view points it returned.
+    VisibleViewport([f32; 4]),
+    /// A `Cx::unoccluded_viewport_size` read, and the pre-keyboard size in view points it returned.
+    UnoccludedViewportSize((f32, f32)),
+    /// A `Cx::keyboard_resizes_viewport` read, and the flag it returned.
+    KeyboardResizesViewport(bool),
+    /// A `Cx::popup_menu_fallback_open` or `PopupMenuRequest::is_open` read: its live shared flag
+    /// and the open state it returned.
+    PopupOpen(Rc<Cell<bool>>, bool),
+    /// A `Cx::edr_headroom` read: its live shared cell and the sanitized headroom it returned.
+    EdrHeadroom(Rc<Cell<crate::EdrHeadroom>>, crate::EdrHeadroom),
 }
 
 impl PartialEq for Read {
@@ -36,6 +48,11 @@ impl PartialEq for Read {
             (Read::Selection(a), Read::Selection(b)) => a == b,
             (Read::FieldSelection(a, x), Read::FieldSelection(b, y)) => a == b && x == y,
             (Read::WindowSize(a), Read::WindowSize(b)) => a == b,
+            (Read::VisibleViewport(a), Read::VisibleViewport(b)) => a == b,
+            (Read::UnoccludedViewportSize(a), Read::UnoccludedViewportSize(b)) => a == b,
+            (Read::KeyboardResizesViewport(a), Read::KeyboardResizesViewport(b)) => a == b,
+            (Read::PopupOpen(a, x), Read::PopupOpen(b, y)) => Rc::ptr_eq(a, b) && x == y,
+            (Read::EdrHeadroom(a, x), Read::EdrHeadroom(b, y)) => Rc::ptr_eq(a, b) && x == y,
             _ => false,
         }
     }
@@ -46,6 +63,7 @@ pub(super) struct Seen {
     pub(super) caret: Option<(String, [f32; 4])>,
     pub(super) layout: LayoutRects,
     pub(super) window_size: (f32, f32),
+    pub(super) viewport_metrics: crate::runtime::ViewportMetrics,
 }
 
 impl Seen {
@@ -58,12 +76,17 @@ impl Seen {
             Read::Selection(boxes) => !boxes_moved(boxes, &self.layout.selection),
             Read::FieldSelection(key, boxes) => !boxes_moved(boxes, field_selection_of(&self.layout.field_selection, key)),
             Read::WindowSize(size) => self.window_size == *size,
+            Read::VisibleViewport(rect) => self.viewport_metrics.visible == *rect,
+            Read::UnoccludedViewportSize(size) => self.viewport_metrics.unoccluded == *size,
+            Read::KeyboardResizesViewport(resizes) => self.viewport_metrics.keyboard_resizes == *resizes,
+            Read::PopupOpen(flag, open) => flag.get() == *open,
+            Read::EdrHeadroom(cell, value) => cell.get() == *value,
         }
     }
 }
 
 /// Each cell once, at the latest version a frame recorded for it.
-pub(super) fn dedup_states(states: &mut Vec<(u32, u64)>) {
+pub(super) fn dedup_states(states: &mut Vec<(u64, u64)>) {
     if states.len() < 2 || states.windows(2).all(|w| w[0].0 < w[1].0) {
         return;
     }
@@ -81,13 +104,18 @@ pub(super) fn replay_cx(cx: &[Read], replayed: &mut Replayed) {
             Read::AnchorPlacement(k, _) => note_read(&mut replayed.layout, &anchor_key(k), None),
             Read::Selection(_) => note_read(&mut replayed.layout, SELECTION, None),
             Read::FieldSelection(k, _) => note_read(&mut replayed.layout, &field_selection_key(k), None),
-            Read::WindowSize(_) => replayed.window_size = true,
+            Read::WindowSize(_)
+            | Read::VisibleViewport(_)
+            | Read::UnoccludedViewportSize(_)
+            | Read::KeyboardResizesViewport(_) => replayed.window_size = true,
+            Read::PopupOpen(..) => {}
+            Read::EdrHeadroom(..) => replayed.edr_headroom = true,
         }
     }
 }
 
 /// Appends `cx` and `states` reads to the innermost building memo/region frame, if any.
-pub(super) fn note_reads(frames: &mut [Reads], cx: &[Read], states: &[(u32, u64)], deferred: &[super::deferred::Deferred]) {
+pub(super) fn note_reads(frames: &mut [Reads], cx: &[Read], states: &[(u64, u64)], deferred: &[super::deferred::Deferred]) {
     let Some(frame) = frames.last_mut() else { return };
     if !states.is_empty() {
         frame.states.extend_from_slice(states);
@@ -109,12 +137,39 @@ pub(super) fn note_reads(frames: &mut [Reads], cx: &[Read], states: &[(u32, u64)
 pub(crate) struct Replayed {
     pub(crate) caret: bool,
     pub(crate) window_size: bool,
+    pub(crate) edr_headroom: bool,
     pub(crate) layout: crate::runtime::layout_read::LayoutReads,
 }
 
 /// Records a `Cx::window_size` read for the memo building, if any.
 pub(crate) fn read_window_size(size: (f32, f32)) {
     record(|| Read::WindowSize(size));
+}
+
+/// Records a `Cx::visible_viewport` read for the memo building, if any.
+pub(crate) fn read_visible_viewport(rect: [f32; 4]) {
+    record(|| Read::VisibleViewport(rect));
+}
+
+/// Records a `Cx::unoccluded_viewport_size` read for the memo building, if any.
+pub(crate) fn read_unoccluded_viewport_size(size: (f32, f32)) {
+    record(|| Read::UnoccludedViewportSize(size));
+}
+
+/// Records a `Cx::keyboard_resizes_viewport` read for the memo building, if any.
+pub(crate) fn read_keyboard_resizes_viewport(resizes: bool) {
+    record(|| Read::KeyboardResizesViewport(resizes));
+}
+
+/// Records a `Cx::popup_menu_fallback_open` or `PopupMenuRequest::is_open` read for the memo
+/// building, if any.
+pub(crate) fn read_popup_open(flag: &Rc<Cell<bool>>, open: bool) {
+    record(|| Read::PopupOpen(Rc::clone(flag), open));
+}
+
+/// Records a `Cx::edr_headroom` read for the memo building, if any.
+pub(crate) fn read_edr_headroom(cell: &Rc<Cell<crate::EdrHeadroom>>, value: crate::EdrHeadroom) {
+    record(|| Read::EdrHeadroom(Rc::clone(cell), value));
 }
 
 /// Records a `Cx::caret` read for the memo building, if any.
@@ -266,7 +321,7 @@ fn record(read: impl FnOnce() -> Read) {
 #[derive(Default, Clone)]
 pub(crate) struct Reads {
     pub(super) cx: Vec<Read>,
-    pub(super) states: Vec<(u32, u64)>,
+    pub(super) states: Vec<(u64, u64)>,
     pub(super) deferred: Vec<super::deferred::Deferred>,
 }
 
@@ -283,7 +338,7 @@ impl Reads {
     }
 
     pub(super) fn holds(&self, seen: Option<&Seen>) -> bool {
-        crate::tracked::all_hold(&self.states)
+        crate::tracked::all_hold_generational(&self.states)
             && seen.is_none_or(|s| self.cx.iter().all(|r| s.holds(r)))
             && self.deferred.iter().all(|r| r.holds(seen))
     }
@@ -308,7 +363,7 @@ fn begin_recording() -> bool {
     SCOPES.with_borrow_mut(|scopes| scopes.last_mut().filter(|s| !s.verifying).map(|s| s.reads.push(Reads::default())).is_some())
 }
 
-fn end_recording(framed: bool, states: Vec<(u32, u64)>) -> Reads {
+fn end_recording(framed: bool, states: Vec<(u64, u64)>) -> Reads {
     let mut reads = SCOPES.with_borrow_mut(|scopes| scopes.last_mut().filter(|_| framed).and_then(|s| s.reads.pop())).unwrap_or_default();
     reads.states.extend(states);
     dedup_states(&mut reads.states);
@@ -328,7 +383,7 @@ pub(crate) fn recording_with<R>(tracked: bool, f: impl FnOnce() -> R) -> (R, Rea
     let tracked_scope = tracked.then(crate::tracked::ReadScope::new);
     let paused = (!tracked).then(crate::tracked::Paused::new);
     let out = f();
-    let states = tracked_scope.map(|s| s.finish()).unwrap_or_default();
+    let states = tracked_scope.map(|s| s.finish_generational()).unwrap_or_default();
     drop(paused);
     (out, scope.finish(states))
 }
@@ -336,7 +391,7 @@ pub(crate) fn recording_with<R>(tracked: bool, f: impl FnOnce() -> R) -> (R, Rea
 struct Recording(bool);
 
 impl Recording {
-    fn finish(mut self, states: Vec<(u32, u64)>) -> Reads {
+    fn finish(mut self, states: Vec<(u64, u64)>) -> Reads {
         end_recording(std::mem::take(&mut self.0), states)
     }
 }

@@ -15,7 +15,7 @@ struct Uniforms {
     radii: [f32; 4],
     clip: [f32; 4],
     fade: [u32; 4],
-    // format (0 BGRA, 1 video NV12, 2 full NV12), matrix+gamut (bit 0: 0 BT.601 / 1 BT.709; bit 1: 0 sRGB / 2 Display P3), transfer (0 sRGB->lin, 1 BT.709->lin, 2 sRGB blend + sRGB src, 3 sRGB blend + BT.709 src), alpha
+    // format (0 RGB single-plane [BGRA/Rgba16Float], 1 video NV12, 2 full NV12), matrix+gamut (bit 0: 0 BT.601 / 1 BT.709; bit 1: 0 sRGB / 2 Display P3), transfer (0 sRGB->lin, 1 BT.709->lin, 2 passthrough / sRGB blend + sRGB src, 3 sRGB blend + BT.709 src), alpha
     color: [f32; 4],
     // Exact mapping flag, source dimensions, horizontal mirror flag.
     sampling: [f32; 4],
@@ -37,6 +37,30 @@ const _: () = {
 };
 
 pub(super) const UNIFORM_BYTES: usize = std::mem::size_of::<Uniforms>();
+
+pub(super) fn color_uniform(format: Format, color: ColorInfo, srgb_blend: bool, opacity: f32) -> [f32; 4] {
+    [
+        match format {
+            Format::Bgra | Format::Rgba16Float => 0.0,
+            Format::Nv12Video => 1.0,
+            Format::Nv12Full => 2.0,
+        },
+        (if color.matrix == Matrix::Bt709 { 1.0 } else { 0.0 })
+            + (if color.gamut == ColorGamut::DisplayP3 { 2.0 } else { 0.0 }),
+        match (srgb_blend, color.transfer) {
+            (false, Transfer::Srgb) => 0.0,
+            (false, Transfer::Bt709) => 1.0,
+            (true, Transfer::Srgb) => 2.0,
+            (true, Transfer::Bt709) => 3.0,
+            // `video.wgsl` is intentionally left untouched here (unclamped HDR / PQ / HLG shader
+            // support and DXBC regeneration are tracked in #4627). Code `2.0` passes sRGB-gamut
+            // values through without applying an SDR decode curve (`video.wgsl` still clamps to
+            // 0..=1 until #4627).
+            (_, Transfer::Linear) => 2.0,
+        },
+        opacity,
+    ]
+}
 
 /// Tracks the uniform bytes last uploaded to `Prepared::uniform` alongside the
 /// `Staging::lost()` counter at upload time so identical frames skip redundant GPU writes
@@ -156,22 +180,7 @@ impl SurfaceRenderer {
                 radii: d.radii,
                 clip: d.clip,
                 fade: d.fade,
-                color: [
-                    match f.format {
-                        Format::Bgra => 0.0,
-                        Format::Nv12Video => 1.0,
-                        Format::Nv12Full => 2.0,
-                    },
-                    (if f.color.matrix == Matrix::Bt709 { 1.0 } else { 0.0 })
-                        + (if f.color.gamut == ColorGamut::DisplayP3 { 2.0 } else { 0.0 }),
-                    match (self.srgb_blend, f.color.transfer) {
-                        (false, Transfer::Srgb) => 0.0,
-                        (false, Transfer::Bt709) => 1.0,
-                        (true, Transfer::Srgb) => 2.0,
-                        (true, Transfer::Bt709) => 3.0,
-                    },
-                    d.opacity,
-                ],
+                color: color_uniform(f.format, f.color, self.srgb_blend, d.opacity),
                 sampling: [if exact { 1.0 } else { 0.0 }, sampling_dims[0], sampling_dims[1], if mirrored { 1.0 } else { 0.0 }],
                 orient: f.orient.0.map(f32::from),
             };

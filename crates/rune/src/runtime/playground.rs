@@ -29,6 +29,40 @@ impl RuntimeCore {
         self.commit.dirty = true;
     }
 
+    /// Clears focus and ephemeral popups while the previous stage is still alive, restores
+    /// `time_scale` to the app baseline, resets the playground without invoking `keep`, and
+    /// queues `story`/`variant` for the next headless `--plan` shot's frame 0 commit.
+    pub(crate) fn prepare_plan_shot(
+        &mut self,
+        app: &mut dyn AppDriver,
+        story: &str,
+        variant: Option<&str>,
+    ) -> Result<(), String> {
+        let was_open = match app.playground() {
+            Some(p) => {
+                p.check_story(story, variant)?;
+                p.is_open()
+            }
+            None => return Err("--plan requires an enabled App::playground".into()),
+        };
+        if self.kbd.focus.path().is_some() {
+            self.set_focus(app, None, false);
+        }
+        self.cancel_popups(app);
+        self.cancel_file_dialogs(app);
+        self.cancel_shares(app);
+        self.cancel_user_presence(app);
+        if let Some(p) = app.playground_mut() {
+            if was_open {
+                self.time_scale = p.app_time_scale();
+                p.reset_story_time_scale();
+            }
+            p.reset_for_plan_shot(story, variant)?;
+        }
+        self.commit.dirty = true;
+        Ok(())
+    }
+
     /// Applies queued playground requests. Focus leaves the old stage first, while the states
     /// its fields were built for are still there; a replay keeps it in the side column.
     pub(super) fn apply_playground(&mut self, app: &mut dyn AppDriver) {

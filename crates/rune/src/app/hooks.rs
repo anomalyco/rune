@@ -415,6 +415,16 @@ impl<S: 'static> App<S> {
         self
     }
 
+    /// Runs on the UI thread when the OS clipboard changes. Strictly opt-in: no listener or
+    /// background watcher runs unless registered (Windows `WM_CLIPBOARDUPDATE`, macOS 250 ms
+    /// `NSPasteboard.changeCount` poll, Linux Wayland data-control / focused `wl_data_device`
+    /// / X11 `XFixes`, iOS `UIPasteboardChangedNotification`, Android listener; no-op on web).
+    /// Headless scripts deliver it with `{"clipboard_change": true}`.
+    pub fn on_clipboard_change(mut self, f: fn(&mut S, &mut Tx)) -> Self {
+        self.on_clipboard_change = Some(f);
+        self
+    }
+
     /// macOS: runs on the main thread with each link the system opens with this app
     /// (`myapp://...`, from `open`, a browser or another app), including the one that launched
     /// it, which runs before the window's first frame. Each runs in arrival order as an

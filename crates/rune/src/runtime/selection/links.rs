@@ -74,7 +74,7 @@ fn link_hit_candidates<'a>(
         x >= ox + (x0 - 0.5) as f32 / px - eps && x <= ox + (x1 + 0.5) as f32 / px + eps
     };
     let para_count = match flow {
-        TextFlow::Single(_) | TextFlow::Columns(_) => 1,
+        TextFlow::Single(_) | TextFlow::Columns(_) | TextFlow::Custom(_) => 1,
         TextFlow::Paragraphs(pl) => pl.paragraphs.len(),
     };
     let py = (y - oy) * px;
@@ -725,11 +725,11 @@ impl RuntimeCore {
                 let (x1, y1) = (r[2].min(v[0] + v[2]), r[3].min(v[1] + v[3]));
                 let words = (!spec.redacted).then(|| spec.inner_source_slice(l.start, l.end).map(str::to_owned)).flatten();
                 elements.push(ElementInfo {
-                    backdrop_blur: 0.0, stuck: 0.0,
+                    backdrop_blur: 0.0, stuck: 0.0, stuck_xy: [0.0; 2],
                     material_fallback: false,
                     border_color: None,
                     description: None,
-                    inset: [0.0; 4],
+                    inset: [0.0; 4], margin: [0.0; 4], layout: None, memo: None,
                     text_size: None,
                     wrap: false,
                     truncate: false,

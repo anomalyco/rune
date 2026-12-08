@@ -327,9 +327,9 @@ impl RuntimeCore {
         let (x0, x1) = (t[0] + n.inset[0], t[2] - n.inset[2]);
         let (y0, y1) = (y + n.inset[1], y + (t[3] - t[1]) - n.inset[3]);
         let mut x = text_x(spec, x0, x1, tw, layout.flow());
-        if inp.single_line && let Some(l) = laid.single() {
+        if inp.single_line && (laid.single().is_some() || laid.custom().is_some()) {
             let prev = self.edit.single_line_scroll(&n.path);
-            x -= single_line_offset(prev, inp, &spec.content, l, s, (x1 - x0) * s) / s;
+            x -= single_line_offset(prev, inp, &spec.content, layout, s, (x1 - x0) * s) / s;
         }
         [x, text_y(spec, y0, y1, text_height(spec, layout, s) / s)]
     }
@@ -447,7 +447,12 @@ impl RuntimeCore {
     /// clear of an on-screen keyboard without resizing the layout viewport.
     #[cfg(any(target_arch = "wasm32", test))]
     pub(crate) fn set_visual_viewport_y(&mut self, band: Option<(f32, f32)>) {
-        self.host.visual_viewport_y = band;
+        if self.host.visual_viewport_y != band {
+            self.host.visual_viewport_y = band;
+            if self.commit.window_size_read() {
+                self.commit.dirty = true;
+            }
+        }
     }
 
     /// Requests `follow_caret` on the next frame so an already-focused field scrolls into the

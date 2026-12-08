@@ -8,7 +8,7 @@ use std::cell::RefCell;
 use std::collections::HashMap;
 use std::ops::Range;
 
-use super::{Block, BlockMap, Dialect, Highlight, HighlightItem, Markdown, PAD, Source, SpanMap, doc_cached_with_meta};
+use super::{Block, BlockMap, Dialect, Highlight, HighlightItem, InputTransform, Markdown, PAD, Source, SpanMap, doc_cached_with_transform};
 
 /// Case sensitivity for [`find`] (and [`Markdown::find`]).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
@@ -69,10 +69,33 @@ pub fn find(src: &str, query: &str, case: Case) -> Vec<Vec<Range<usize>>> {
 /// Use this when the view enables parse-time options such as [`Markdown::html_as_text`] or
 /// [`Markdown::hard_breaks`] so search matches the text that draws.
 pub fn find_with(src: &str, query: &str, case: Case, dialect: Dialect) -> Vec<Vec<Range<usize>>> {
+    find_impl(src, query, case, dialect, None)
+}
+
+/// [`find_with`] over `src` after applying `transform`, sharing the parse cache with [`Markdown`].
+///
+/// Returned ranges refer to UTF-8 bytes of the original un-transformed `src`.
+pub fn find_with_transform(
+    src: &str,
+    query: &str,
+    case: Case,
+    dialect: Dialect,
+    transform: &InputTransform,
+) -> Vec<Vec<Range<usize>>> {
+    find_impl(src, query, case, dialect, Some(transform))
+}
+
+fn find_impl(
+    src: &str,
+    query: &str,
+    case: Case,
+    dialect: Dialect,
+    transform: Option<&InputTransform>,
+) -> Vec<Vec<Range<usize>>> {
     if src.is_empty() || query.is_empty() {
         return Vec::new();
     }
-    let ((blocks, sources, _, _, maps), _) = doc_cached_with_meta(src, dialect);
+    let ((blocks, sources, _, _, maps), _) = doc_cached_with_transform(src, dialect, transform);
     let needle = Needle::new(query, case);
     let mut out = Vec::new();
     find_in_blocks(src, &blocks, &sources, &maps, &needle, &mut out);
@@ -88,6 +111,18 @@ impl Markdown {
     /// Finds non-overlapping matches of `query` in `src` parsed under `dialect` (see [`find_with`]).
     pub fn find_with(src: &str, query: &str, case: Case, dialect: Dialect) -> Vec<Vec<Range<usize>>> {
         find_with(src, query, case, dialect)
+    }
+
+    /// Finds non-overlapping matches of `query` in `src` parsed under `dialect` with `transform`
+    /// (see [`find_with_transform`]).
+    pub fn find_with_transform(
+        src: &str,
+        query: &str,
+        case: Case,
+        dialect: Dialect,
+        transform: &InputTransform,
+    ) -> Vec<Vec<Range<usize>>> {
+        find_with_transform(src, query, case, dialect, transform)
     }
 }
 
@@ -228,8 +263,7 @@ fn rest_supported() {
 
 #[cfg(feature = "mermaid")]
 thread_local! {
-    /// The last answers to whether a fence draws, by its source. Search runs again on every
-    /// keystroke, and parsing a diagram is the expensive half of asking.
+    // Pure font-independent Mermaid support memo shared across windows and keystroke search; rested when all runtimes rest.
     static SUPPORTED: RefCell<SupportedMemo> = RefCell::new(SupportedMemo::new());
 }
 
@@ -406,7 +440,17 @@ impl Rendered {
 
     /// `src`'s rendered blocks parsed under `dialect`, sharing the parse cache with [`Markdown`].
     pub fn new_with(src: &str, dialect: Dialect) -> Self {
-        let ((blocks, sources, _, _, maps), _) = doc_cached_with_meta(src, dialect);
+        Self::new_impl(src, dialect, None)
+    }
+
+    /// `src`'s rendered blocks parsed under `dialect` with `transform`, sharing the parse cache
+    /// with [`Markdown`]. Source ranges map back to the original un-transformed `src`.
+    pub fn new_with_transform(src: &str, dialect: Dialect, transform: &InputTransform) -> Self {
+        Self::new_impl(src, dialect, Some(transform))
+    }
+
+    fn new_impl(src: &str, dialect: Dialect, transform: Option<&InputTransform>) -> Self {
+        let ((blocks, sources, _, _, maps), _) = doc_cached_with_transform(src, dialect, transform);
         let mut out = Vec::new();
         let mut next_source = 0usize;
         each_text(&blocks, &sources, &mut next_source, &maps, &mut |text, map| {

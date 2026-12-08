@@ -34,6 +34,9 @@ impl Default for ElementInfo {
             text_color: None,
             text_style: None,
             inset: [0.0; 4],
+            margin: [0.0; 4],
+            layout: Some(crate::FlexInfo::default()),
+            memo: None,
             text_size: None,
             wrap: false,
             truncate: false,
@@ -63,6 +66,7 @@ impl Default for ElementInfo {
             item_selected: false,
             busy: false,
             stuck: 0.0,
+            stuck_xy: [0.0; 2],
             material_fallback: false,
         }
     }

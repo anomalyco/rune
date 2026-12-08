@@ -173,10 +173,14 @@ fn keep_awake_win32_execution_state_flags() {
 }
 
 #[cfg(target_os = "windows")]
+static WIN32_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+#[cfg(target_os = "windows")]
 #[test]
 fn keep_awake_win32_guard_refcount_acquire_and_drop() {
     use super::win32::{Win32Guard, thread_refcount};
 
+    let _serial = crate::sync::lock_unpoisoned(&WIN32_TEST_LOCK);
     assert_eq!(thread_refcount(), 0);
     let mut g1 = Win32Guard::acquire().expect("first SetThreadExecutionState hold");
     assert_eq!(thread_refcount(), 1);
@@ -292,4 +296,396 @@ fn keep_awake_window_handle_queues_events_and_tracks_state() {
     let seeded = WindowHandle::new("wall");
     seeded.seed_keep_awake(true);
     assert!(seeded.keeps_awake());
+}
+
+#[test]
+fn keep_awake_dual_refcount_independent_overlap_and_clean_downgrade() {
+    use super::KeepAwakeScope;
+    use super::machine::{
+        DualRefCountEffect, DualRefCountEvent, DualRefCountState, EffectiveLevel,
+        step_dual_refcount,
+    };
+
+    let mut rc = DualRefCountState::new();
+    let step_rc = |s: &mut DualRefCountState, ev: DualRefCountEvent| -> Vec<DualRefCountEffect> {
+        step_dual_refcount(s, ev).into_iter().collect()
+    };
+
+    assert!(rc.is_idle());
+    assert_eq!(rc.level(), EffectiveLevel::None);
+    assert_eq!((rc.system_count(), rc.display_count()), (0, 0));
+
+    // Acquiring only System transitions None -> System (never Display).
+    assert_eq!(
+        step_rc(&mut rc, DualRefCountEvent::Acquire(KeepAwakeScope::System)),
+        vec![DualRefCountEffect::SetLevel(EffectiveLevel::System)]
+    );
+    assert_eq!(rc.level(), EffectiveLevel::System);
+    assert_eq!((rc.system_count(), rc.display_count()), (1, 0));
+
+    // Second System hold increments refcount without redundant OS transition.
+    assert!(step_rc(&mut rc, DualRefCountEvent::Acquire(KeepAwakeScope::System)).is_empty());
+    assert_eq!((rc.system_count(), rc.display_count()), (2, 0));
+
+    // Overlapping Display hold upgrades System -> Display.
+    assert_eq!(
+        step_rc(&mut rc, DualRefCountEvent::Acquire(KeepAwakeScope::Display)),
+        vec![DualRefCountEffect::SetLevel(EffectiveLevel::Display)]
+    );
+    assert_eq!(rc.level(), EffectiveLevel::Display);
+    assert_eq!((rc.system_count(), rc.display_count()), (2, 1));
+
+    // Second Display hold stays at Display with no redundant transition.
+    assert!(step_rc(&mut rc, DualRefCountEvent::Acquire(KeepAwakeScope::Display)).is_empty());
+    assert_eq!((rc.system_count(), rc.display_count()), (2, 2));
+
+    // Releasing one System hold while Display is active leaves level at Display.
+    assert!(step_rc(&mut rc, DualRefCountEvent::Release(KeepAwakeScope::System)).is_empty());
+    assert_eq!(rc.level(), EffectiveLevel::Display);
+    assert_eq!((rc.system_count(), rc.display_count()), (1, 2));
+
+    // Releasing first Display hold keeps Display active.
+    assert!(step_rc(&mut rc, DualRefCountEvent::Release(KeepAwakeScope::Display)).is_empty());
+    assert_eq!(rc.level(), EffectiveLevel::Display);
+    assert_eq!((rc.system_count(), rc.display_count()), (1, 1));
+
+    // Releasing last Display hold while System remains downgrades directly to System (not None).
+    assert_eq!(
+        step_rc(&mut rc, DualRefCountEvent::Release(KeepAwakeScope::Display)),
+        vec![DualRefCountEffect::SetLevel(EffectiveLevel::System)]
+    );
+    assert_eq!(rc.level(), EffectiveLevel::System);
+    assert_eq!((rc.system_count(), rc.display_count()), (1, 0));
+
+    // Releasing last System hold clears back to None.
+    assert_eq!(
+        step_rc(&mut rc, DualRefCountEvent::Release(KeepAwakeScope::System)),
+        vec![DualRefCountEffect::SetLevel(EffectiveLevel::None)]
+    );
+    assert!(rc.is_idle());
+    assert_eq!(rc.level(), EffectiveLevel::None);
+}
+
+#[test]
+fn keep_awake_dual_refcount_display_first_and_failure_rollbacks() {
+    use super::KeepAwakeScope;
+    use super::machine::{
+        DualRefCountEffect, DualRefCountEvent, DualRefCountState, EffectiveLevel,
+        step_dual_refcount,
+    };
+
+    let mut rc = DualRefCountState::default();
+    let step_rc = |s: &mut DualRefCountState, ev: DualRefCountEvent| -> Vec<DualRefCountEffect> {
+        step_dual_refcount(s, ev).into_iter().collect()
+    };
+
+    // Spurious releases and rollbacks on Idle are no-ops.
+    assert!(step_rc(&mut rc, DualRefCountEvent::Release(KeepAwakeScope::System)).is_empty());
+    assert!(step_rc(&mut rc, DualRefCountEvent::Release(KeepAwakeScope::Display)).is_empty());
+    assert!(step_rc(&mut rc, DualRefCountEvent::AcquireFailed(KeepAwakeScope::System)).is_empty());
+    assert!(step_rc(&mut rc, DualRefCountEvent::AcquireFailed(KeepAwakeScope::Display)).is_empty());
+    assert!(rc.is_idle());
+
+    // Failed initial System acquire rolls back to Idle.
+    assert_eq!(
+        step_rc(&mut rc, DualRefCountEvent::Acquire(KeepAwakeScope::System)),
+        vec![DualRefCountEffect::SetLevel(EffectiveLevel::System)]
+    );
+    assert!(step_rc(&mut rc, DualRefCountEvent::AcquireFailed(KeepAwakeScope::System)).is_empty());
+    assert!(rc.is_idle());
+
+    // Succeed System, then fail upgrading to Display -> rolls back to System without clearing it.
+    assert_eq!(
+        step_rc(&mut rc, DualRefCountEvent::Acquire(KeepAwakeScope::System)),
+        vec![DualRefCountEffect::SetLevel(EffectiveLevel::System)]
+    );
+    assert_eq!(
+        step_rc(&mut rc, DualRefCountEvent::Acquire(KeepAwakeScope::Display)),
+        vec![DualRefCountEffect::SetLevel(EffectiveLevel::Display)]
+    );
+    assert!(step_rc(&mut rc, DualRefCountEvent::AcquireFailed(KeepAwakeScope::Display)).is_empty());
+    assert_eq!((rc.system_count(), rc.display_count()), (1, 0));
+    assert_eq!(rc.level(), EffectiveLevel::System);
+    assert_eq!(
+        step_rc(&mut rc, DualRefCountEvent::Release(KeepAwakeScope::System)),
+        vec![DualRefCountEffect::SetLevel(EffectiveLevel::None)]
+    );
+
+    // Display-first: acquiring and releasing System underneath emits no extra transitions.
+    assert_eq!(
+        step_rc(&mut rc, DualRefCountEvent::Acquire(KeepAwakeScope::Display)),
+        vec![DualRefCountEffect::SetLevel(EffectiveLevel::Display)]
+    );
+    assert!(step_rc(&mut rc, DualRefCountEvent::Acquire(KeepAwakeScope::System)).is_empty());
+    assert_eq!((rc.system_count(), rc.display_count()), (1, 1));
+    assert!(step_rc(&mut rc, DualRefCountEvent::Release(KeepAwakeScope::System)).is_empty());
+    assert_eq!((rc.system_count(), rc.display_count()), (0, 1));
+    assert_eq!(
+        step_rc(&mut rc, DualRefCountEvent::Release(KeepAwakeScope::Display)),
+        vec![DualRefCountEffect::SetLevel(EffectiveLevel::None)]
+    );
+    assert!(rc.is_idle());
+}
+
+#[test]
+fn keep_awake_win32_execution_state_for_level_omits_display_on_system_only() {
+    use super::machine::EffectiveLevel;
+    use super::win32::execution_state_for_level;
+
+    assert_eq!(execution_state_for_level(EffectiveLevel::None), ES_CONTINUOUS);
+    assert_eq!(execution_state_for_level(EffectiveLevel::None), 0x8000_0000);
+
+    let system = execution_state_for_level(EffectiveLevel::System);
+    assert_eq!(system, ES_CONTINUOUS | ES_SYSTEM_REQUIRED);
+    assert_eq!(system, 0x8000_0001);
+    assert_eq!(
+        system & ES_DISPLAY_REQUIRED,
+        0,
+        "System-only hold must never assert ES_DISPLAY_REQUIRED"
+    );
+
+    let display = execution_state_for_level(EffectiveLevel::Display);
+    assert_eq!(display, ES_CONTINUOUS | ES_DISPLAY_REQUIRED | ES_SYSTEM_REQUIRED);
+    assert_eq!(display, 0x8000_0003);
+}
+
+#[test]
+fn keep_awake_macos_assertion_type_and_default_reason_mapping() {
+    use super::KeepAwakeScope;
+    use super::macos::{
+        K_IOPM_ASSERTION_TYPE_PREVENT_USER_IDLE_DISPLAY_SLEEP,
+        K_IOPM_ASSERTION_TYPE_PREVENT_USER_IDLE_SYSTEM_SLEEP, assertion_type, default_reason,
+    };
+
+    assert_eq!(
+        assertion_type(KeepAwakeScope::System),
+        "PreventUserIdleSystemSleep"
+    );
+    assert_eq!(
+        assertion_type(KeepAwakeScope::System),
+        K_IOPM_ASSERTION_TYPE_PREVENT_USER_IDLE_SYSTEM_SLEEP
+    );
+    assert_eq!(
+        assertion_type(KeepAwakeScope::Display),
+        "PreventUserIdleDisplaySleep"
+    );
+    assert_eq!(
+        assertion_type(KeepAwakeScope::Display),
+        K_IOPM_ASSERTION_TYPE_PREVENT_USER_IDLE_DISPLAY_SLEEP
+    );
+    assert_ne!(
+        assertion_type(KeepAwakeScope::System),
+        assertion_type(KeepAwakeScope::Display)
+    );
+    assert!(!default_reason(KeepAwakeScope::System).is_empty());
+    assert!(!default_reason(KeepAwakeScope::Display).is_empty());
+}
+
+#[test]
+fn keep_awake_linux_logind_and_portal_flag_mapping() {
+    use super::KeepAwakeScope;
+    use super::linux::{
+        LOGIN1_DEST, LOGIN1_MANAGER_IFACE, LOGIN1_MODE_BLOCK, LOGIN1_PATH, LOGIN1_WHAT_SLEEP,
+        PORTAL_INHIBIT_IDLE, PORTAL_INHIBIT_IFACE, PORTAL_INHIBIT_LOGOUT, PORTAL_INHIBIT_SUSPEND,
+        PORTAL_INHIBIT_USER_SWITCH, PORTAL_REQUEST_IFACE, logind_inhibit_what, normalize_app_name,
+        normalize_reason, portal_inhibit_flags,
+    };
+
+    assert_eq!(LOGIN1_DEST, "org.freedesktop.login1");
+    assert_eq!(LOGIN1_PATH, "/org/freedesktop/login1");
+    assert_eq!(LOGIN1_MANAGER_IFACE, "org.freedesktop.login1.Manager");
+    assert_eq!(LOGIN1_WHAT_SLEEP, "sleep");
+    assert_eq!(LOGIN1_MODE_BLOCK, "block");
+    assert_eq!(PORTAL_INHIBIT_IFACE, "org.freedesktop.portal.Inhibit");
+    assert_eq!(PORTAL_REQUEST_IFACE, "org.freedesktop.portal.Request");
+
+    assert_eq!(logind_inhibit_what(KeepAwakeScope::System), Some("sleep"));
+    assert_eq!(logind_inhibit_what(KeepAwakeScope::Display), None);
+
+    // System-only portal flag must only inhibit suspend (4), never idle/display (8), logout, or switch.
+    let sys_flags = portal_inhibit_flags(KeepAwakeScope::System);
+    assert_eq!(sys_flags, PORTAL_INHIBIT_SUSPEND);
+    assert_eq!(sys_flags, 4);
+    assert_eq!(sys_flags & PORTAL_INHIBIT_IDLE, 0);
+    assert_eq!(sys_flags & PORTAL_INHIBIT_LOGOUT, 0);
+    assert_eq!(sys_flags & PORTAL_INHIBIT_USER_SWITCH, 0);
+
+    let disp_flags = portal_inhibit_flags(KeepAwakeScope::Display);
+    assert_eq!(disp_flags, PORTAL_INHIBIT_SUSPEND | PORTAL_INHIBIT_IDLE);
+    assert_eq!(disp_flags, 12);
+
+    assert_eq!(normalize_app_name(""), "rune");
+    assert_eq!(normalize_app_name("   "), "rune");
+    assert_eq!(normalize_app_name(" com.example.app "), "com.example.app");
+
+    assert_eq!(normalize_reason(KeepAwakeScope::System, ""), "Keeping system awake");
+    assert_eq!(normalize_reason(KeepAwakeScope::System, "  "), "Keeping system awake");
+    assert_eq!(normalize_reason(KeepAwakeScope::Display, ""), "Keeping display awake");
+    assert_eq!(normalize_reason(KeepAwakeScope::System, " Building "), "Building");
+}
+
+#[test]
+fn keep_awake_guard_traits_error_display_and_core_type_sizes() {
+    use super::{KeepAwakeError, KeepAwakeGuard, KeepAwakeScope, keep_awake_supported};
+
+    fn assert_send_sync<T: Send + Sync>() {}
+    assert_send_sync::<KeepAwakeGuard>();
+    assert_send_sync::<KeepAwakeScope>();
+    assert_send_sync::<KeepAwakeError>();
+
+    assert_eq!(std::mem::size_of::<crate::El>(), 192);
+    assert!(std::mem::size_of::<crate::Tx>() <= 400);
+
+    let unsupported = KeepAwakeError::Unsupported("no backend".into());
+    assert!(unsupported.to_string().contains("no backend"));
+    let failed = KeepAwakeError::Failed("power manager error".into());
+    assert!(failed.to_string().contains("power manager error"));
+
+    let expected_supported = cfg!(any(
+        target_os = "macos",
+        target_os = "windows",
+        all(target_os = "linux", feature = "dbus"),
+    ));
+    assert_eq!(keep_awake_supported(KeepAwakeScope::System), expected_supported);
+    assert_eq!(keep_awake_supported(KeepAwakeScope::Display), expected_supported);
+}
+
+#[cfg(target_os = "windows")]
+#[test]
+fn keep_awake_win32_system_and_display_overlap_downgrade_and_cross_thread_drop() {
+    use super::{KeepAwakeGuard, KeepAwakeScope};
+    use super::win32::{Win32Guard, active_counts};
+
+    let _serial = crate::sync::lock_unpoisoned(&WIN32_TEST_LOCK);
+    assert_eq!(active_counts(), (0, 0));
+
+    let mut sys = KeepAwakeGuard::system("Background build").expect("acquire system hold");
+    assert_eq!(sys.scope(), KeepAwakeScope::System);
+    assert!(sys.is_active());
+    assert_eq!(active_counts(), (1, 0));
+
+    // Window-scoped display hold shares the same worker & independent display refcount.
+    let win_disp = Win32Guard::acquire().expect("acquire window display hold");
+    assert_eq!(active_counts(), (1, 1));
+
+    let standalone_disp =
+        KeepAwakeGuard::display("Presenting").expect("acquire standalone display hold");
+    assert_eq!(standalone_disp.scope(), KeepAwakeScope::Display);
+    assert_eq!(active_counts(), (1, 2));
+
+    // Drop window display hold (simulates Event::Hidden); display still 1, system still 1.
+    drop(win_disp);
+    assert_eq!(active_counts(), (1, 1));
+
+    // Drop standalone display hold from another thread -> downgrades cleanly to (1, 0).
+    std::thread::spawn(move || drop(standalone_disp))
+        .join()
+        .expect("drop thread must not panic");
+    assert_eq!(active_counts(), (1, 0));
+    assert!(sys.is_active());
+
+    // Explicit release is idempotent and clears back to (0, 0).
+    sys.release();
+    assert!(!sys.is_active());
+    assert_eq!(active_counts(), (0, 0));
+    sys.release();
+    assert_eq!(active_counts(), (0, 0));
+}
+
+#[cfg(target_os = "macos")]
+static MAC_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+#[cfg(target_os = "macos")]
+#[test]
+fn keep_awake_macos_system_and_display_overlap_downgrade_and_cross_thread_drop() {
+    use super::{KeepAwakeGuard, KeepAwakeScope};
+    use super::macos::{MacGuard, active_counts};
+
+    let _serial = crate::sync::lock_unpoisoned(&MAC_TEST_LOCK);
+    assert_eq!(active_counts(), (0, 0));
+
+    let mut sys = KeepAwakeGuard::system("Background indexing").expect("acquire system assertion");
+    assert_eq!(sys.scope(), KeepAwakeScope::System);
+    assert!(sys.is_active());
+    assert_eq!(active_counts(), (1, 0));
+
+    let win_disp = MacGuard::acquire("Window keep awake").expect("acquire window display assertion");
+    assert_eq!(active_counts(), (1, 1));
+
+    let standalone_disp =
+        KeepAwakeGuard::display("Slide show").expect("acquire standalone display assertion");
+    assert_eq!(standalone_disp.scope(), KeepAwakeScope::Display);
+    assert_eq!(active_counts(), (1, 2));
+
+    drop(win_disp);
+    assert_eq!(active_counts(), (1, 1));
+
+    // Release Display from another thread -> System assertion stays active.
+    std::thread::spawn(move || drop(standalone_disp))
+        .join()
+        .expect("drop thread must not panic");
+    assert_eq!(active_counts(), (1, 0));
+    assert!(sys.is_active());
+
+    sys.release();
+    assert!(!sys.is_active());
+    assert_eq!(active_counts(), (0, 0));
+    sys.release();
+    assert_eq!(active_counts(), (0, 0));
+}
+
+#[cfg(all(target_os = "linux", feature = "dbus"))]
+static LINUX_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+#[cfg(all(target_os = "linux", feature = "dbus"))]
+#[test]
+fn keep_awake_linux_system_and_display_refcounts_are_independent() {
+    use super::{KeepAwakeGuard, KeepAwakeScope};
+    use super::linux::active_counts;
+
+    let _serial = crate::sync::lock_unpoisoned(&LINUX_TEST_LOCK);
+    assert_eq!(active_counts(), (0, 0));
+
+    let mut sys1 = KeepAwakeGuard::system("Background job 1").expect("acquire system hold 1");
+    assert_eq!(sys1.scope(), KeepAwakeScope::System);
+    assert!(sys1.is_active());
+    assert_eq!(active_counts(), (1, 0));
+
+    let sys2 = KeepAwakeGuard::system("Background job 2").expect("acquire system hold 2");
+    assert_eq!(active_counts(), (2, 0));
+
+    let disp = KeepAwakeGuard::display("Kiosk view").expect("acquire display hold");
+    assert_eq!(disp.scope(), KeepAwakeScope::Display);
+    assert_eq!(active_counts(), (2, 1));
+
+    drop(disp);
+    assert_eq!(active_counts(), (2, 0));
+
+    sys1.release();
+    assert!(!sys1.is_active());
+    assert_eq!(active_counts(), (1, 0));
+    sys1.release();
+    assert_eq!(active_counts(), (1, 0));
+
+    std::thread::spawn(move || drop(sys2))
+        .join()
+        .expect("drop thread must not panic");
+    assert_eq!(active_counts(), (0, 0));
+}
+
+#[cfg(all(target_os = "linux", not(feature = "dbus")))]
+#[test]
+fn keep_awake_linux_without_dbus_returns_unsupported() {
+    use super::{KeepAwakeError, KeepAwakeGuard, KeepAwakeScope, keep_awake_supported};
+
+    assert!(!keep_awake_supported(KeepAwakeScope::System));
+    assert!(!keep_awake_supported(KeepAwakeScope::Display));
+    assert!(matches!(
+        KeepAwakeGuard::system("build"),
+        Err(KeepAwakeError::Unsupported(_))
+    ));
+    assert!(matches!(
+        KeepAwakeGuard::display("kiosk"),
+        Err(KeepAwakeError::Unsupported(_))
+    ));
 }

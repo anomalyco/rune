@@ -202,6 +202,10 @@ impl Host {
         self.idle = true;
         self.app.set_live_visible(true);
         *crate::sync::lock_unpoisoned(&self.native_handle.native.window) = Arc::downgrade(&window);
+        #[cfg(target_os = "linux")]
+        if let Some(app_id) = self.app_id.as_deref() {
+            crate::taskbar::linux::register_window_app_id(u64::from(window.id()), app_id);
+        }
         self.native_handle.native.number.store(native_window_number(&window).unwrap_or(0), Ordering::Release);
         self.native_handle.native.concealed.store(false, Ordering::Release);
         self.win = Some(Win {
@@ -497,8 +501,10 @@ impl FrameHost for CpuWindowFrame<'_> {
     fn submit_and_present(&mut self, prepared: Option<Vec<[u32; 4]>>, _info: &StepInfo) -> Instant {
         self.encoded = self.host.frame_reports.stamp();
         crate::window::frame_presented();
-        if prepared.is_some() {
-            let ids = self.host.app.rt_mut().take_after_presented();
+        if let Some(rects) = prepared.as_deref() {
+            let rt = self.host.app.rt_mut();
+            rt.record_presented_damage_u32(rects);
+            let ids = rt.take_after_presented();
             self.host.record_window_presented(ids, Some(crate::frame::after_presented::WaitKind::NextTurn { ready: false }));
         }
         if prepared.is_some() && let Some(l) = self.host.win.as_mut() {

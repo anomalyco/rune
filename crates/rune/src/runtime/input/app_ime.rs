@@ -242,6 +242,7 @@ impl RuntimeCore {
         }
         let active = !matches!(ev, Ime::Enabled | Ime::Disabled)
             && (composing || matches!(&ev, Ime::Preedit(s, ..) | Ime::Commit(s) if !s.is_empty()));
+        if active { self.cancel_pending_keymap(); }
         let ran = if app_target {
             let r = self.app_ime_event(app, &ev, one);
             if self.edit.app_ime_composing() {

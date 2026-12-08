@@ -107,22 +107,27 @@ unsafe fn forward_presses(
             continue;
         }
         // `UIPress.key` (`UIKey *`) is non-nil for hardware keyboard presses on iOS 13.4+ and nil
-        // for non-keyboard presses (hardware volume, remote, game controller).
+        // for non-keyboard presses (remote D-pad/select/menu, game controller, hardware volume).
         let key_obj: *mut AnyObject = unsafe { msg_send![press, key] };
-        if key_obj.is_null() {
-            unhandled_ptrs.push(press);
-            continue;
-        }
-        let hid_usage: isize = unsafe { msg_send![key_obj, keyCode] };
-        let modifier_flags: isize = unsafe { msg_send![key_obj, modifierFlags] };
-        let chars_ptr: *mut NSString = unsafe { msg_send![key_obj, characters] };
-        let chars_unmod_ptr: *mut NSString =
-            unsafe { msg_send![key_obj, charactersIgnoringModifiers] };
-        let raw = RawUiKey {
-            hid_usage,
-            modifier_flags,
-            characters: unsafe { read_ns_string(chars_ptr) },
-            characters_ignoring_modifiers: unsafe { read_ns_string(chars_unmod_ptr) },
+        let raw = if key_obj.is_null() {
+            let press_type: isize = unsafe { msg_send![press, type] };
+            let Some(fallback) = super::keys::raw_ui_key_from_press_type(press_type) else {
+                unhandled_ptrs.push(press);
+                continue;
+            };
+            fallback
+        } else {
+            let hid_usage: isize = unsafe { msg_send![key_obj, keyCode] };
+            let modifier_flags: isize = unsafe { msg_send![key_obj, modifierFlags] };
+            let chars_ptr: *mut NSString = unsafe { msg_send![key_obj, characters] };
+            let chars_unmod_ptr: *mut NSString =
+                unsafe { msg_send![key_obj, charactersIgnoringModifiers] };
+            RawUiKey {
+                hid_usage,
+                modifier_flags,
+                characters: unsafe { read_ns_string(chars_ptr) },
+                characters_ignoring_modifiers: unsafe { read_ns_string(chars_unmod_ptr) },
+            }
         };
         let ev = match kind {
             PressKind::Began => Event::KeyDown(raw),

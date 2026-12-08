@@ -342,3 +342,157 @@ fn styled_combobox_shares_headless_state_types_and_filter_contract() {
     let rt = Runtime::new(Parity { combo: state, opts }, view, (400.0, 320.0), Env::new(true, 1.0));
     assert!(rt.state.combo.is_open());
 }
+
+fn find_a11y<'a>(v: &'a serde_json::Value, key: &str) -> Option<&'a serde_json::Value> {
+    if v.get("key").and_then(|k| k.as_str()) == Some(key) {
+        return Some(v);
+    }
+    v.get("children")?.as_array()?.iter().find_map(|c| find_a11y(c, key))
+}
+
+fn search_active_descendant<S>(rt: &Runtime<S>) -> Option<String> {
+    let tree = rt.accessibility_json();
+    let search = find_a11y(&tree, "search")?;
+    let input = find_a11y(search, "input").unwrap_or(search);
+    input.get("activeDescendant").and_then(|v| v.as_str()).map(str::to_owned)
+}
+
+fn send_key<S>(rt: &mut Runtime<S>, key: Key) {
+    rt.key(KeyEvent { key, mods: Mods::default() });
+    for _ in 0..3 {
+        rt.frame(1.0 / 60.0);
+    }
+}
+
+#[test]
+fn combobox_hover_and_wheel_scroll_zero_commits_and_decoupled_from_keyboard_active() {
+    struct App {
+        combo: ComboboxState,
+        options: Vec<ComboboxOption>,
+        current: Option<String>,
+        chosen: Vec<String>,
+        builds: Rc<Cell<usize>>,
+    }
+    fn view(s: &App, _: &mut Cx<App>) -> El {
+        s.builds.set(s.builds.get() + 1);
+        let k = Kit::neutral(true);
+        let mut layer = Vec::new();
+        let trigger = Combobox::new("hc", &s.combo, &s.options, |s: &mut App| &mut s.combo)
+            .label("Model")
+            .current(s.current.as_deref())
+            .max_height(168.0)
+            .on_choose(|s: &mut App, id, _| {
+                s.current = Some(id.to_owned());
+                s.chosen.push(id.to_owned());
+            })
+            .build(&k, &mut layer);
+        root(col().w_full().h_full().padding(16.0).child(trigger), layer)
+    }
+
+    let options: Vec<_> = (0..25)
+        .map(|i| ComboboxOption::new(format!("opt-{i}"), format!("Option {i}")).disabled(i == 2))
+        .collect();
+    let builds = Rc::new(Cell::new(0));
+    let mut rt = Runtime::new(
+        App {
+            combo: ComboboxState::default(),
+            options,
+            current: Some("opt-0".into()),
+            chosen: Vec::new(),
+            builds: builds.clone(),
+        },
+        view,
+        (480.0, 420.0),
+        Env::new(true, 1.0),
+    );
+    rt.frame(0.0);
+    let (tx, ty) = rt.find("hc-value-trigger").expect("trigger");
+    rt.pointer_down(tx, ty);
+    rt.pointer_up(tx, ty);
+    for _ in 0..40 {
+        rt.frame(1.0 / 60.0);
+    }
+    assert!(rt.state.combo.is_open());
+    assert_eq!(rt.state.combo.active(), Some("opt-0"));
+    assert_eq!(search_active_descendant(&rt).as_deref(), Some("hc-option-opt-0"));
+
+    let settled = builds.get();
+
+    // Sweeping the pointer across enabled and disabled options causes zero view commits and leaves
+    // keyboard active + aria-activedescendant untouched.
+    for i in [1, 2, 3, 4, 5, 3] {
+        let (x, y) = rt.find(&format!("hc-option-opt-{i}")).unwrap_or_else(|| panic!("opt-{i}"));
+        rt.pointer_move(x, y);
+        rt.frame(1.0 / 60.0);
+    }
+    assert_eq!(builds.get(), settled, "Combobox pointer hover must not commit the view");
+    assert_eq!(rt.state.combo.active(), Some("opt-0"));
+    assert_eq!(search_active_descendant(&rt).as_deref(), Some("hc-option-opt-0"));
+
+    // Wheel scrolling under a stationary pointer also triggers zero view commits.
+    let (wx, wy) = rt.find("hc-option-opt-3").expect("opt-3");
+    let before_y = find_el(&rt, "hc-option-opt-0").rect[1];
+    rt.wheel(wx, wy, -200.0);
+    for _ in 0..30 {
+        rt.frame(1.0 / 60.0);
+    }
+    let scrolled = rt
+        .elements()
+        .into_iter()
+        .find(|e| e.key.as_deref() == Some("hc-option-opt-0") && !e.exiting)
+        .is_none_or(|e| e.rect[1] < before_y - 10.0);
+    assert!(scrolled, "wheel scroll should scroll the combobox list");
+    assert_eq!(builds.get(), settled, "Combobox wheel scroll must not commit the view");
+    assert_eq!(rt.state.combo.active(), Some("opt-0"));
+
+    // Keyboard navigation updates active + aria-activedescendant cleanly while pointer rests.
+    send_key(&mut rt, Key::Down);
+    assert_eq!(rt.state.combo.active(), Some("opt-1"));
+    assert_eq!(search_active_descendant(&rt).as_deref(), Some("hc-option-opt-1"));
+    send_key(&mut rt, Key::Down);
+    assert_eq!(rt.state.combo.active(), Some("opt-3"), "skips disabled opt-2");
+    send_key(&mut rt, Key::Up);
+    assert_eq!(rt.state.combo.active(), Some("opt-1"));
+    send_key(&mut rt, Key::End);
+    assert_eq!(rt.state.combo.active(), Some("opt-24"));
+    send_key(&mut rt, Key::Home);
+    assert_eq!(rt.state.combo.active(), Some("opt-0"));
+    send_key(&mut rt, Key::Down);
+    assert_eq!(rt.state.combo.active(), Some("opt-1"));
+
+    // Hovering a different row before pressing Enter does not hijack Enter's selection.
+    let before_hover = builds.get();
+    let (x4, y4) = rt.find("hc-option-opt-4").expect("opt-4");
+    rt.pointer_move(x4, y4);
+    rt.frame(1.0 / 60.0);
+    assert_eq!(builds.get(), before_hover);
+    send_key(&mut rt, Key::Enter);
+    assert!(!rt.state.combo.is_open());
+    assert_eq!(rt.state.chosen, vec!["opt-1"]);
+
+    // Reopen, rest pointer on opt-4, and type a filter: stationary cursor must not hijack active.
+    rt.pointer_down(tx, ty);
+    rt.pointer_up(tx, ty);
+    for _ in 0..40 {
+        rt.frame(1.0 / 60.0);
+    }
+    let (x4, y4) = rt.find("hc-option-opt-4").expect("opt-4 reopened");
+    rt.pointer_move(x4, y4);
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.state.combo.active(), Some("opt-1"));
+    send_key(&mut rt, Key::Text("Option 2".into()));
+    assert_eq!(rt.state.combo.active(), None, "stationary cursor must not set active after filtering");
+    assert_eq!(search_active_descendant(&rt).as_deref(), Some("hc-option-opt-20"));
+
+    // Clicking a hovered option still picks that clicked option even when distinct from active.
+    let (x23, y23) = rt.find("hc-option-opt-23").expect("opt-23");
+    rt.pointer_move(x23, y23);
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.state.combo.active(), None);
+    assert_eq!(search_active_descendant(&rt).as_deref(), Some("hc-option-opt-20"));
+    rt.pointer_down(x23, y23);
+    rt.pointer_up(x23, y23);
+    rt.frame(0.0);
+    assert!(!rt.state.combo.is_open());
+    assert_eq!(rt.state.chosen, vec!["opt-1", "opt-23"]);
+}

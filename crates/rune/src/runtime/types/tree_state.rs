@@ -33,6 +33,10 @@ pub(crate) struct TreeState {
     pub(in crate::runtime) has_hover_share: bool,
     pub(in crate::runtime) has_hover_change: bool,
     pub(in crate::runtime) has_group_motion: bool,
+    /// Some element sets `El::hover_scale`.
+    pub(in crate::runtime) has_hover_scale: bool,
+    /// Some element sets `El::group_scale`.
+    pub(in crate::runtime) has_group_scale: bool,
     pub(in crate::runtime) has_hover_or_press_visuals: bool,
     pub(in crate::runtime) has_live_pixels: bool,
     /// Some element is marked `El::disabled` or `El::aria_disabled`.
@@ -181,6 +185,8 @@ impl TreeState {
             has_hover_share: false,
             has_hover_change: false,
             has_group_motion: false,
+            has_hover_scale: false,
+            has_group_scale: false,
             has_hover_or_press_visuals: false,
             has_live_pixels: false,
             has_disabled: false,

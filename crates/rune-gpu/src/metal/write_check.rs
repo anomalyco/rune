@@ -75,6 +75,9 @@ impl Span {
 
     /// The same bytes once copied out of the data on their own, so they start at zero.
     pub(super) fn rebased(self) -> Span { Span { offset: 0, end: self.end - self.offset, ..self } }
+
+    /// A zero-based span for tightly packed or adjusted-stride staging bytes.
+    pub(super) fn packed(len: usize, row: usize, image: usize) -> Span { Span { offset: 0, end: len, row, image } }
 }
 
 /// Why a write or copy was refused; wgpu-core reports each as a validation error.

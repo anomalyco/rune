@@ -52,6 +52,80 @@ impl<S> Cx<S> {
     /// ```
     #[inline(always)]
     pub fn window_size(&self) -> (f32, f32) { self.core.window_size() }
+    /// The currently visible, unoccluded viewport rectangle `[x, y, width, height]` in view
+    /// points (same coordinate space as [`Self::window_size`], divided by [`Self::zoom`]).
+    ///
+    /// - **Desktop, headless defaults, and closed keyboards**: `[0.0, 0.0, w, h]` matching
+    ///   [`Self::window_size`].
+    /// - **Overlay keyboards on Android, iOS, and Web** (mobile Safari, Chrome Android
+    ///   `resizes-visual`): tracks the unoccluded region inside [`Self::window_size`], including
+    ///   any vertical `visualViewport.offsetTop` pan on Web while ignoring pinch-zoom
+    ///   (`scale > 1.01`).
+    /// - **Layout-resizing mobile browsers** (Firefox Android, Chrome Android
+    ///   `interactive-widget=resizes-content`): `[0.0, 0.0, w, h]` matching the already-shrunken
+    ///   [`Self::window_size`]. Pair with [`Self::unoccluded_viewport_size`] for the stable
+    ///   pre-keyboard height and [`Self::keyboard_resizes_viewport`] to detect resize mode.
+    ///
+    /// Lazy read-tracked: views, `memo`, and `region` scopes that read this rebuild automatically
+    /// when the visible rect changes, while unrelated memos stay cached.
+    ///
+    /// ```
+    /// # use rune::{Cx, El, Env, Runtime, col, el};
+    /// fn view(_: &(), cx: &mut Cx<()>) -> El {
+    ///     let [x, y, w, h] = cx.visible_viewport();
+    ///     col().child(el().key(if [x, y, w, h] == [0.0, 0.0, 390.0, 544.0] { "ok" } else { "bad" }).size(10.0, 10.0))
+    /// }
+    /// let mut rt = Runtime::new((), view, (390.0, 844.0), Env::default());
+    /// rt.set_keyboard_inset(300.0);
+    /// rt.frame(0.0);
+    /// assert!(rt.find("ok").is_some());
+    /// ```
+    #[inline(always)]
+    pub fn visible_viewport(&self) -> [f32; 4] { self.core.visible_viewport() }
+    /// The stable pre-keyboard layout viewport size `(width, height)` in view points (matching
+    /// [`Self::window_size`], divided by [`Self::zoom`]).
+    ///
+    /// Equals [`Self::window_size`] on desktop, headless defaults, and overlay-keyboard hosts
+    /// (Android `adjustNothing`, iOS, mobile Safari, Chrome Android `resizes-visual`). On mobile
+    /// web browsers that shrink `window.innerHeight` when the software keyboard opens (such as
+    /// Firefox Android or Chrome Android `interactive-widget=resizes-content`), this retains the
+    /// pre-keyboard layout viewport size so responsive height breakpoints do not flip while
+    /// typing. Resets cleanly on orientation / width changes, keyboard dismiss, and desktop
+    /// window resizes.
+    ///
+    /// Lazy read-tracked: views, `memo`, and `region` scopes that read this rebuild only when the
+    /// stable size itself changes.
+    ///
+    /// ```
+    /// # use rune::{Cx, El, Env, Runtime, el};
+    /// fn view(_: &(), cx: &mut Cx<()>) -> El {
+    ///     let (w, h) = cx.unoccluded_viewport_size();
+    ///     el().key(if h >= 700.0 { "tall" } else { "short" }).size(w, 10.0)
+    /// }
+    /// let mut rt = Runtime::new((), view, (390.0, 460.0), Env::default());
+    /// rt.set_unoccluded_viewport_size(Some((390.0, 844.0)));
+    /// rt.set_keyboard_resizes_viewport(true);
+    /// rt.frame(0.0);
+    /// assert!(rt.find("tall").is_some());
+    /// ```
+    #[inline(always)]
+    pub fn unoccluded_viewport_size(&self) -> (f32, f32) { self.core.unoccluded_viewport_size() }
+    /// Whether the host currently shrank the root layout viewport ([`Self::window_size`]) to make
+    /// room for the software keyboard rather than overlaying it.
+    ///
+    /// Returns `true` while a layout-resizing mobile browser (Firefox Android or Chrome Android
+    /// under `interactive-widget=resizes-content`) has shrunk `window.innerHeight` for the
+    /// keyboard, or when set via
+    /// [`Runtime::set_keyboard_resizes_viewport`](crate::Runtime::set_keyboard_resizes_viewport).
+    /// In that mode [`Self::keyboard_inset`] stays `0.0` so existing views and bottom sheets never
+    /// double-pad, while [`Self::unoccluded_viewport_size`] preserves the pre-keyboard size.
+    /// Returns `false` on desktop, when the keyboard is closed, and on overlay hosts (iOS,
+    /// Android `adjustNothing`, mobile Safari, Chrome Android `resizes-visual`).
+    ///
+    /// Lazy read-tracked: views, `memo`, and `region` scopes that read this rebuild automatically
+    /// when it changes.
+    #[inline(always)]
+    pub fn keyboard_resizes_viewport(&self) -> bool { self.core.keyboard_resizes_viewport() }
     /// Points from the window's leading edge to the trailing edge of the macOS traffic lights
     /// drawn over the content, for a top bar's leading inset: 0 when nothing is drawn there (full
     /// screen, a titled window whose content starts below its titlebar, other platforms). On
@@ -273,6 +347,35 @@ impl<S> Cx<S> {
     /// ```
     #[inline(always)]
     pub fn window_backdrop(&self) -> crate::WindowBackdrop { self.core.window_backdrop() }
+    /// Whether a fallback pop-up menu handed to
+    /// [`App::on_popup_menu`](crate::App::on_popup_menu) is currently open and still waiting for
+    /// [`Tx::resolve_popup_menu`](crate::Tx::resolve_popup_menu).
+    ///
+    /// Returns `false` before any menu is delivered, once answered via
+    /// [`Tx::resolve_popup_menu`](crate::Tx::resolve_popup_menu) (including immediately while a
+    /// closing modal waits for commit before executing a pick), or once Rune dismisses it (on
+    /// window blur, anchor element removal, a superseding menu request, or window cancellation).
+    /// For per-request liveness across superseding menus, see
+    /// [`PopupMenuRequest::is_open`](crate::PopupMenuRequest::is_open).
+    ///
+    /// Views and `memo` / `memo::region` scopes that read this rebuild automatically when the
+    /// open state changes; unrelated memos stay cached.
+    ///
+    /// ```
+    /// # use rune::{Cx, El, Env, Runtime, el};
+    /// fn view(_: &(), cx: &mut Cx<()>) -> El {
+    ///     el().key(if cx.popup_menu_fallback_open() { "open" } else { "closed" }).w(100.0).h(20.0)
+    /// }
+    /// let mut rt = Runtime::new((), view, (200.0, 100.0), Env::default());
+    /// rt.frame(0.0);
+    /// assert!(rt.find("closed").is_some());
+    /// ```
+    #[inline]
+    pub fn popup_menu_fallback_open(&self) -> bool {
+        let open = self.core.popup_fallback_open.get();
+        crate::memo::read_popup_open(&self.core.popup_fallback_open, open);
+        open
+    }
     /// Whether the active surface and OS/compositor can currently activate `backdrop`, even while
     /// [`WindowBackdrop::None`](crate::WindowBackdrop::None) is selected.
     ///

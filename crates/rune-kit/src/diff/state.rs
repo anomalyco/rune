@@ -5,14 +5,19 @@ use std::cell::RefCell;
 use std::collections::HashMap;
 
 use super::copy::CopySide;
+use super::edit::Editing;
 use super::model::{FileDiff, Side};
 use crate::line_selection::{Column, LineEvent, LinePoint, LineSelection, Lines};
 use crate::syntax::Highlighter;
 
 mod chunks;
+mod cursor;
+mod edit;
 mod layout;
 mod measure;
 mod nav;
+
+pub use cursor::DiffAction;
 
 use chunks::ChunkCache;
 use layout::gaps;
@@ -136,12 +141,21 @@ pub(crate) enum Row {
     Line { f: u32, h: u32, i: u32 },
     /// Split mode: removed line `del` beside added line `add`, both of hunk `h`.
     Pair { f: u32, h: u32, del: u32, add: u32 },
+    /// Empty trailing new-side line kept visible while editing (e.g. an empty file or after
+    /// breaking a line that lacks a trailing newline).
+    EditTail { f: u32, new: u32 },
 }
 
 impl Row {
     pub(crate) fn file(self) -> usize {
         match self {
-            Row::File(f) | Row::Note(f) | Row::Gap { f, .. } | Row::Ctx { f, .. } | Row::Line { f, .. } | Row::Pair { f, .. } => f as usize,
+            Row::File(f)
+            | Row::Note(f)
+            | Row::Gap { f, .. }
+            | Row::Ctx { f, .. }
+            | Row::Line { f, .. }
+            | Row::Pair { f, .. }
+            | Row::EditTail { f, .. } => f as usize,
         }
     }
 }
@@ -174,6 +188,14 @@ pub struct DiffState {
     by_line: HashMap<(u32, Side, u32), Vec<u32>>,
     /// The selected lines and the gesture on the line numbers making them.
     lines: LineSelection<DiffLine>,
+    /// Active keyboard line cursor, when present in the current rows.
+    cursor: Option<DiffLine>,
+    /// Preferred side when stepping vertically across two-sided rows in split mode.
+    cursor_side: Side,
+    /// Cursor saved at pointer-down on line numbers, restored if the drag is cancelled.
+    cursor_before_drag: Option<DiffLine>,
+    /// Whether the last built view installed an annotation builder (affects `cursor_key`).
+    has_annotation: std::cell::Cell<bool>,
     /// The side text selection copies, which follows the pointer.
     copy: CopySide,
     highlighter: Highlighter,
@@ -211,6 +233,8 @@ pub struct DiffState {
     /// The visible file last reported to the app.
     reported: Option<usize>,
     nav: Option<u32>,
+    /// The file being edited in place, if any ([`DiffState::start_edit`]).
+    edit: Option<Editing>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -241,6 +265,10 @@ impl DiffState {
             annotations: Vec::new(),
             by_line: HashMap::new(),
             lines: LineSelection::default(),
+            cursor: None,
+            cursor_side: Side::New,
+            cursor_before_drag: None,
+            has_annotation: std::cell::Cell::new(false),
             copy: CopySide::default(),
             highlighter: Highlighter::builtin(),
             chunks: RefCell::new(ChunkCache::default()),
@@ -266,46 +294,36 @@ impl DiffState {
             visible: 0,
             reported: None,
             nav: None,
+            edit: None,
         };
         s.set_files(files);
         s
     }
 
     /// Show `files` instead, every range collapsed again and the selection cleared.
-    /// Annotations stay; drop or remap them with [`DiffState::set_annotations`].
+    /// Annotations stay; drop or remap them with [`DiffState::set_annotations`]. A file being
+    /// edited stays active when `files` contains it with the same new-side text (such as a diff
+    /// reloaded after a save); otherwise editing ends.
     pub fn set_files(&mut self, files: Vec<FileDiff>) {
+        let edit = self.edit.take().and_then(|e| {
+            let i = files.iter().position(|f| e.matches(f))?;
+            e.carry(i, &files[i])
+        });
         self.ui = files.iter().map(|f| FileUi { collapsed: false, revealed: vec![(0, 0); f.hunks.len() + 1] }).collect();
-        self.side_lines = files
-            .iter()
-            .map(|f| {
-                f.hunks
-                    .iter()
-                    .map(|h| {
-                        let on = |side: Side| (0..h.lines.len() as u32).filter(|&i| h.lines[i as usize].number(side).is_some()).collect();
-                        [on(Side::Old), on(Side::New)]
-                    })
-                    .collect()
-            })
-            .collect();
-        self.hunks_ordered = files
-            .iter()
-            .zip(&self.side_lines)
-            .map(|(f, sl)| {
-                let ordered = |side: Side| {
-                    let counts_match = f.hunks.iter().zip(sl).all(|(h, s)| {
-                        let count = if side == Side::Old { h.old_count } else { h.new_count };
-                        s[side as usize].len() == count as usize
-                    });
-                    counts_match && f.hunks.windows(2).all(|w| w[0].end_u64(side) <= w[1].first_u64(side))
-                };
-                [ordered(Side::Old), ordered(Side::New)]
-            })
-            .collect();
+        self.side_lines = files.iter().map(side_lines).collect();
+        self.hunks_ordered = files.iter().zip(&self.side_lines).map(|(f, sl)| hunks_ordered(f, sl)).collect();
         self.gaps = files.iter().map(gaps).collect();
-        self.digits = files.iter().map(|f| f.last_line().max(1).ilog10() + 1).map(|d| d.max(3)).collect();
+        self.digits = files.iter().map(digits).collect();
         *self.file_widths.borrow_mut() = None;
         self.files = files;
+        if let Some(e) = &edit {
+            self.reveal_all(e.file);
+        }
+        self.edit = edit;
         self.set_selection(None);
+        self.cursor = None;
+        self.cursor_before_drag = None;
+        self.cursor_side = Side::New;
         self.chunks.borrow_mut().clear();
         self.visible = 0;
         self.reported = None;
@@ -350,7 +368,11 @@ impl DiffState {
         if self.mode != DiffMode::Split {
             return None;
         }
-        self.files.get(file)?.sole_side()
+        let side = self.files.get(file)?.sole_side()?;
+        if side == Side::Old && self.editing() == Some(file) {
+            return None;
+        }
+        Some(side)
     }
 
     pub fn wrap(&self) -> bool {
@@ -435,6 +457,16 @@ impl DiffState {
         self.by_line.get(&(file as u32, at.side, at.line)).into_iter().flatten().map(|&i| &self.annotations[i as usize])
     }
 
+    pub(crate) fn row_has_annotations(&self, r: Row) -> bool {
+        if self.annotations.is_empty() {
+            return false;
+        }
+        let f = r.file();
+        [Side::Old, Side::New]
+            .into_iter()
+            .any(|side| self.row_line(r, side).is_some_and(|n| self.annotations_at(f, LineRef::new(side, n)).next().is_some()))
+    }
+
     fn index_annotations(&mut self) {
         self.by_line.clear();
         for (i, a) in self.annotations.iter().enumerate() {
@@ -494,23 +526,39 @@ impl DiffState {
     /// A press on line `at`'s number: a new selection, or with `shift` one extended to it.
     /// Pressing the one selected line clears it on release, unless the press drags.
     pub(crate) fn press_line(&mut self, file: usize, at: LineRef, shift: bool) {
-        let event = LineEvent::Press { at: DiffLine { file, at }, column: Column::Numbers, shift };
+        self.cursor_before_drag = self.cursor;
+        let point = DiffLine { file, at };
+        let event = LineEvent::Press { at: point, column: Column::Numbers, shift };
         let row_of = &self.row_of;
         let _ = self.lines.step(event, |p| row_of.get(&(p.file as u32, p.at.side, p.at.line)).copied());
+        if self.cursor_valid(point) {
+            self.cursor = Some(point);
+            self.cursor_side = at.side;
+        }
     }
 
     /// The pointer, dragging from a line number, reached line `at`.
     pub(crate) fn drag_to(&mut self, file: usize, at: LineRef) {
-        let _ = self.lines.step(LineEvent::Move { at: DiffLine { file, at } }, |_| None);
+        let point = DiffLine { file, at };
+        let _ = self.lines.step(LineEvent::Move { at: point }, |_| None);
+        if self.lines.tracking() && self.cursor_valid(point) {
+            self.cursor = Some(point);
+            self.cursor_side = at.side;
+        }
     }
 
     /// The press on the line numbers ended: the selection it leaves.
     pub(crate) fn release_line(&mut self) -> Option<LineRange> {
+        self.cursor_before_drag = None;
         let _ = self.lines.step(LineEvent::Release, |_| None);
         self.selection()
     }
 
     pub(crate) fn cancel_line(&mut self) {
+        self.cursor = self.cursor_before_drag.take();
+        if let Some(c) = self.cursor {
+            self.cursor_side = c.at.side;
+        }
         let _ = self.lines.step(LineEvent::Cancel, |_| None);
     }
 
@@ -538,6 +586,38 @@ impl DiffState {
     }
 }
 
+/// Per hunk, per side: the index in the hunk of each of its lines on that side.
+fn side_lines(f: &FileDiff) -> Vec<[Vec<u32>; 2]> {
+    f.hunks
+        .iter()
+        .map(|h| {
+            let on = |side: Side| (0..h.lines.len() as u32).filter(|&i| h.lines[i as usize].number(side).is_some()).collect();
+            [on(Side::Old), on(Side::New)]
+        })
+        .collect()
+}
+
+/// Per side: whether `f`'s hunks are sorted, disjoint, and match their line counts.
+fn hunks_ordered(f: &FileDiff, sl: &[[Vec<u32>; 2]]) -> [bool; 2] {
+    let ordered = |side: Side| {
+        let counts_match = f.hunks.iter().zip(sl).all(|(h, s)| {
+            let count = if side == Side::Old { h.old_count } else { h.new_count };
+            s[side as usize].len() == count as usize
+        });
+        counts_match && f.hunks.windows(2).all(|w| w[0].end_u64(side) <= w[1].first_u64(side))
+    };
+    [ordered(Side::Old), ordered(Side::New)]
+}
+
+/// The digits `f`'s line numbers take (at least three).
+fn digits(f: &FileDiff) -> u32 {
+    (f.last_line().max(1).ilog10() + 1).max(3)
+}
+
+#[cfg(test)]
+mod cursor_tests;
+#[cfg(test)]
+mod edit_tests;
 #[cfg(test)]
 mod key_tests;
 #[cfg(test)]

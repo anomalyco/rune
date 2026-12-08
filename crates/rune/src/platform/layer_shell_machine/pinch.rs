@@ -27,8 +27,8 @@ pub(crate) enum Event {
 /// Incremental gesture events for Rune's `on_magnify` and `on_rotate` handlers.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) enum Effect {
-    Pinch { delta: f64, phase: crate::GesturePhase },
-    Rotate { degrees: f32, phase: crate::GesturePhase },
+    Pinch { delta: f64, phase: crate::GesturePhase, cancelled: bool },
+    Rotate { degrees: f32, phase: crate::GesturePhase, cancelled: bool },
 }
 
 /// Converts Wayland's cumulative pinch `scale` (relative to `begin`, initially `1.0`) into an
@@ -63,20 +63,20 @@ pub(crate) fn step(state: &mut State, event: Event) -> Effects<Effect> {
     match event {
         Event::Begin => {
             if let State::Active { rotated, .. } = *state {
-                effects.push(Effect::Pinch { delta: 0.0, phase: crate::GesturePhase::Ended });
+                effects.push(Effect::Pinch { delta: 0.0, phase: crate::GesturePhase::Ended, cancelled: true });
                 if rotated {
-                    effects.push(Effect::Rotate { degrees: 0.0, phase: crate::GesturePhase::Ended });
+                    effects.push(Effect::Rotate { degrees: 0.0, phase: crate::GesturePhase::Ended, cancelled: true });
                 }
             }
             *state = State::Active { prev_scale: 1.0, rotated: false };
-            effects.push(Effect::Pinch { delta: 0.0, phase: crate::GesturePhase::Began });
+            effects.push(Effect::Pinch { delta: 0.0, phase: crate::GesturePhase::Began, cancelled: false });
         }
         Event::Update { scale, rotation_cw_deg } => {
             let State::Active { prev_scale, rotated } = state else {
                 return effects;
             };
             if let Some(delta) = scale_delta(prev_scale, scale) {
-                effects.push(Effect::Pinch { delta, phase: crate::GesturePhase::Moved });
+                effects.push(Effect::Pinch { delta, phase: crate::GesturePhase::Moved, cancelled: false });
             }
             if let Some(degrees) = rotation_delta(rotation_cw_deg) {
                 let phase = if !*rotated {
@@ -85,17 +85,27 @@ pub(crate) fn step(state: &mut State, event: Event) -> Effects<Effect> {
                 } else {
                     crate::GesturePhase::Moved
                 };
-                effects.push(Effect::Rotate { degrees, phase });
+                effects.push(Effect::Rotate { degrees, phase, cancelled: false });
             }
         }
-        Event::End { cancelled: _ } | Event::Reset => {
+        Event::End { cancelled } => {
             let State::Active { rotated, .. } = *state else {
                 return effects;
             };
             *state = State::Idle;
-            effects.push(Effect::Pinch { delta: 0.0, phase: crate::GesturePhase::Ended });
+            effects.push(Effect::Pinch { delta: 0.0, phase: crate::GesturePhase::Ended, cancelled });
             if rotated {
-                effects.push(Effect::Rotate { degrees: 0.0, phase: crate::GesturePhase::Ended });
+                effects.push(Effect::Rotate { degrees: 0.0, phase: crate::GesturePhase::Ended, cancelled });
+            }
+        }
+        Event::Reset => {
+            let State::Active { rotated, .. } = *state else {
+                return effects;
+            };
+            *state = State::Idle;
+            effects.push(Effect::Pinch { delta: 0.0, phase: crate::GesturePhase::Ended, cancelled: true });
+            if rotated {
+                effects.push(Effect::Rotate { degrees: 0.0, phase: crate::GesturePhase::Ended, cancelled: true });
             }
         }
     }

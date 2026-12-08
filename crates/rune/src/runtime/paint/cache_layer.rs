@@ -106,6 +106,7 @@ pub(in crate::runtime) struct NodeCache {
     pub(in crate::runtime) rel_bounds: [f32; 4],
     pub(in crate::runtime) glyphs: usize,
     pub(in crate::runtime) commit_gen: u64,
+    pub(in crate::runtime) has_screen_units: bool,
     /// `El::system_material` draws recorded while painting this cached layer; empty (zero heap
     /// allocation) for cached subtrees with no material elements.
     pub(in crate::runtime) materials: Vec<CachedMaterial>,
@@ -133,6 +134,7 @@ pub(in crate::runtime) struct ActiveCache {
     /// hover group and the window-wide state in `build`'s paint hash.
     pub(in crate::runtime) paint_hash: u64,
     pub(in crate::runtime) pass: RasterPass,
+    pub(in crate::runtime) has_screen_units: bool,
 }
 
 impl NodeCache {
@@ -149,14 +151,14 @@ impl NodeCache {
     #[inline]
     #[allow(clippy::too_many_arguments)]
     pub(in crate::runtime) fn open(&self, eff_scale: f32, s: f32, settled: bool, now: f64, commit_gen: u64,
-        is_resident: bool, scale_motion: ScaleMotion, paint_hash: u64, check: impl FnOnce() -> bool,
+        is_resident: bool, scale_motion: ScaleMotion, allow_scale_elide: bool, paint_hash: u64, check: impl FnOnce() -> bool,
         glyph_start: usize) -> (ScaleSettle, RasterPass, Option<AnotherFrame>) {
         let env_same = (s - self.env_scale).abs() <= 1e-4 && !settled;
         let mut scale = self.scale;
         let scale_diff = (eff_scale - self.raster_scale).abs() > 1e-4;
         let same_commit = commit_gen == self.commit_gen;
-        let eligible = same_commit && scale_diff && env_same && is_resident && matches!(self.phase, RasterPhase::Raster { .. });
-        let pending = scale.step(eff_scale, now, !env_same, 1e-4, eligible);
+        let eligible = allow_scale_elide && same_commit && scale_diff && env_same && is_resident && matches!(self.phase, RasterPhase::Raster { .. });
+        let pending = scale.step(eff_scale, now, !env_same || !allow_scale_elide, 1e-4, eligible);
         let scale_settling = eligible && (matches!(pending, Effects::One(_)) || scale_motion == ScaleMotion::Moving);
         // A commit can change any paint property. Never use a partial
         // model hash to skip checking the actual emitted draw output.
@@ -225,7 +227,7 @@ impl RuntimeCore {
                     entered_by_keys: self.kbd.focus.entered_by_keys(),
                     force_rings: self.commit.defaults.force_focus_rings,
                     path,
-                    last_seg: keyboard.then(|| path.rsplit('/').next()).flatten(),
+                    last_seg: path.rsplit('/').next(),
                 }
             });
             let store = self.scene.store();
@@ -305,11 +307,11 @@ impl RuntimeCore {
                 } else {
                     None
                 };
-                if n.vis.tracks_hover_paint() || n.vis_flags.hover_group() || n.vis.tracks_press() || n.vis.cold.get().is_some_and(|c| c.group_motion.is_some()) || n.vis.brightness != 1.0 || self.scene.store().has(n.id, P_BRIGHTNESS) || n.handlers.get().is_some_and(|h| h.press_scale.is_some() || h.press_offset.is_some()) || links || shape_rev.is_some() {
+                if n.vis.tracks_hover_paint() || n.vis.tracks_hover_scale() || n.vis_flags.hover_group() || n.vis.tracks_press() || n.vis.cold.get().is_some_and(|c| c.group_motion.is_some()) || n.vis.brightness != 1.0 || self.scene.store().has(n.id, P_BRIGHTNESS) || n.handlers.get().is_some_and(|h| h.press_scale.is_some() || h.press_offset.is_some()) || links || shape_rev.is_some() {
                     let mut ph = rune_motion::Fx::default();
                     ph.write_u8(CACHE_TAG_NODE);
                     ph.write_u64(n.id.0);
-                    for prop in [P_HOVER, P_GROUP_LIT, P_PRESS, P_PRESS_SCALE, P_PRESS_OX, P_PRESS_OY, P_BRIGHTNESS] {
+                    for prop in [P_HOVER, P_GROUP_LIT, P_HOVER_SCALE, P_GROUP_SCALE, P_PRESS, P_PRESS_SCALE, P_PRESS_OX, P_PRESS_OY, P_BRIGHTNESS] {
                         ph.write_u32(self.scene.get(n.id, prop).unwrap_or(0.0).to_bits());
                     }
                     if links { self.link_states(i).hash(&mut ph); }
@@ -427,15 +429,20 @@ impl RuntimeCore {
         if let Some(fc) = n.focus.get() {
             if fc.ring.is_some() {
                 if let Some(key) = fc.ring_for.as_deref() {
-                    if f.last_seg.is_some_and(|seg| element_path::segment_matches_key(seg, key)) {
+                    if (fc.ring_always || f.keyboard)
+                        && f.last_seg.is_some_and(|seg| element_path::segment_matches_key(seg, key))
+                    {
                         mask |= 1 << 1;
                     }
                 } else if fc.within {
-                    if self.focus_within(i) && (!fc.within_keyboard || f.entered_by_keys) {
+                    if self.within_ring_active(i, fc, f.entered_by_keys) {
                         mask |= 1 << 2;
                     }
-                } else if !f.force_rings && f.keyboard && self.focus_ring_visible(i) {
-                    mask |= 1 << 4;
+                } else if !f.force_rings
+                    && (fc.ring_always || f.keyboard)
+                    && self.focus_ring_owner_focused(i)
+                {
+                    mask |= if fc.ring_always { 1 << 7 } else { 1 << 4 };
                 }
             }
             if fc.flat_within && self.focus_within(i) {
@@ -654,6 +661,7 @@ impl state::PaintState {
             rel_bounds,
             glyphs,
             commit_gen,
+            has_screen_units: ac.has_screen_units,
             materials: cached_materials,
         });
         if is_resident && surfaces.len() == surface_start {

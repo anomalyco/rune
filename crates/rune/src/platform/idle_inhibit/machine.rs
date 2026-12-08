@@ -148,15 +148,15 @@ pub(crate) fn step(state: &mut State, event: Event) -> Effects<Effect> {
     }
 }
 
-/// Shared reference-counting state machine for thread- or process-scoped keep-awake APIs
-/// (Windows `SetThreadExecutionState` and Linux X11 `org.freedesktop.ScreenSaver`).
+/// Shared reference-counting state machine for single-scope keep-awake APIs
+/// (Linux D-Bus `org.freedesktop.ScreenSaver`, `systemd-logind`, and `org.freedesktop.portal.Inhibit`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-#[cfg_attr(not(any(target_os = "windows", all(target_os = "linux", feature = "dbus", x11), test)), allow(dead_code))]
+#[cfg_attr(not(any(all(target_os = "linux", feature = "dbus"), test)), allow(dead_code))]
 pub(crate) enum RefCountState {
-    /// No window currently holds an active request.
+    /// No caller currently holds an active request.
     #[default]
     Idle,
-    /// `count >= 1` windows currently hold an active request.
+    /// `count >= 1` callers currently hold an active request.
     Active { count: usize },
 }
 
@@ -173,11 +173,11 @@ impl RefCountState {
 
 /// Inputs driving [`step_refcount`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[cfg_attr(not(any(target_os = "windows", all(target_os = "linux", feature = "dbus", x11), test)), allow(dead_code))]
+#[cfg_attr(not(any(all(target_os = "linux", feature = "dbus"), test)), allow(dead_code))]
 pub(crate) enum RefCountEvent {
-    /// One window acquired a hold.
+    /// One caller acquired a hold.
     Acquire,
-    /// One window released a previously acquired hold.
+    /// One caller released a previously acquired hold.
     Release,
     /// The OS call triggered by [`RefCountEffect::Engage`] failed; roll back the increment.
     AcquireFailed,
@@ -185,7 +185,7 @@ pub(crate) enum RefCountEvent {
 
 /// OS-level transition emitted by [`step_refcount`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[cfg_attr(not(any(target_os = "windows", all(target_os = "linux", feature = "dbus", x11), test)), allow(dead_code))]
+#[cfg_attr(not(any(all(target_os = "linux", feature = "dbus"), test)), allow(dead_code))]
 pub(crate) enum RefCountEffect {
     /// Transitioned `0 -> 1`: engage the shared OS hold.
     Engage,
@@ -194,7 +194,7 @@ pub(crate) enum RefCountEffect {
 }
 
 /// Advances `state` on `event` and returns the shared OS transition to perform, if any.
-#[cfg_attr(not(any(target_os = "windows", all(target_os = "linux", feature = "dbus", x11), test)), allow(dead_code))]
+#[cfg_attr(not(any(all(target_os = "linux", feature = "dbus"), test)), allow(dead_code))]
 pub(crate) fn step_refcount(
     state: &mut RefCountState,
     event: RefCountEvent,
@@ -228,5 +228,134 @@ pub(crate) fn step_refcount(
             }
             Effects::none()
         }
+    }
+}
+
+/// Combined inhibition level derived from overlapping `System` and `Display` reference counts.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+#[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
+pub(crate) enum EffectiveLevel {
+    /// No holds active; display and system may sleep normally.
+    #[default]
+    None,
+    /// At least one `System` hold and zero `Display` holds; keep the system awake while allowing
+    /// the display to dim, turn off, and lock normally.
+    System,
+    /// At least one `Display` hold (with zero or more concurrent `System` holds); keep both the
+    /// display and system awake.
+    Display,
+}
+
+/// Independent reference counts for concurrent [`super::KeepAwakeScope::System`] and
+/// [`super::KeepAwakeScope::Display`] holds sharing one OS state (such as Windows
+/// `SetThreadExecutionState`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
+pub(crate) struct DualRefCountState {
+    system: usize,
+    display: usize,
+}
+
+impl DualRefCountState {
+    /// Creates an idle dual reference count state with zero active holds.
+    #[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
+    pub(crate) const fn new() -> Self {
+        Self { system: 0, display: 0 }
+    }
+
+    /// Combined [`EffectiveLevel`] implied by the current `(system, display)` counts.
+    #[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
+    pub(crate) const fn level(self) -> EffectiveLevel {
+        if self.display > 0 {
+            EffectiveLevel::Display
+        } else if self.system > 0 {
+            EffectiveLevel::System
+        } else {
+            EffectiveLevel::None
+        }
+    }
+
+    /// Active `System` hold count.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) const fn system_count(self) -> usize {
+        self.system
+    }
+
+    /// Active `Display` hold count.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) const fn display_count(self) -> usize {
+        self.display
+    }
+
+    /// Returns `true` when neither `System` nor `Display` holds are active.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) const fn is_idle(self) -> bool {
+        self.system == 0 && self.display == 0
+    }
+}
+
+/// Inputs driving [`step_dual_refcount`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
+pub(crate) enum DualRefCountEvent {
+    /// One caller acquired a hold for the given scope.
+    Acquire(super::KeepAwakeScope),
+    /// One caller released a previously acquired hold for the given scope.
+    Release(super::KeepAwakeScope),
+    /// The OS transition triggered by [`DualRefCountEffect::SetLevel`] failed during `Acquire`;
+    /// roll back that increment without emitting another OS transition.
+    AcquireFailed(super::KeepAwakeScope),
+}
+
+/// OS-level transition emitted by [`step_dual_refcount`] whenever [`EffectiveLevel`] changes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
+pub(crate) enum DualRefCountEffect {
+    /// Apply the updated combined inhibition level to the OS backend.
+    SetLevel(EffectiveLevel),
+}
+
+/// Advances `state` on `event` and emits [`DualRefCountEffect::SetLevel`] only when the combined
+/// [`EffectiveLevel`] changes (for example downgrading `Display -> System` in one transition when
+/// the last display hold releases while a system hold remains).
+#[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
+pub(crate) fn step_dual_refcount(
+    state: &mut DualRefCountState,
+    event: DualRefCountEvent,
+) -> Effects<DualRefCountEffect> {
+    let before = state.level();
+    match event {
+        DualRefCountEvent::Acquire(super::KeepAwakeScope::System) => {
+            state.system = state.system.saturating_add(1);
+        }
+        DualRefCountEvent::Acquire(super::KeepAwakeScope::Display) => {
+            state.display = state.display.saturating_add(1);
+        }
+        DualRefCountEvent::Release(super::KeepAwakeScope::System) => {
+            if state.system == 0 {
+                return Effects::none();
+            }
+            state.system -= 1;
+        }
+        DualRefCountEvent::Release(super::KeepAwakeScope::Display) => {
+            if state.display == 0 {
+                return Effects::none();
+            }
+            state.display -= 1;
+        }
+        DualRefCountEvent::AcquireFailed(super::KeepAwakeScope::System) => {
+            state.system = state.system.saturating_sub(1);
+            return Effects::none();
+        }
+        DualRefCountEvent::AcquireFailed(super::KeepAwakeScope::Display) => {
+            state.display = state.display.saturating_sub(1);
+            return Effects::none();
+        }
+    }
+    let after = state.level();
+    if after != before {
+        Effects::one(DualRefCountEffect::SetLevel(after))
+    } else {
+        Effects::none()
     }
 }

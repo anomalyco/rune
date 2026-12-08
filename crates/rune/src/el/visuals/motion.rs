@@ -13,7 +13,7 @@ impl El {
     /// scales with its drawn rect—or the scaled subtree will paint over siblings and take their
     /// presses. A change springs on the element's layout
     /// spring (or [`Self::scale_motion`]); under Reduce Motion, and in an instant transaction, it
-    /// lands at once. Multiplies with transitions, `live_scale` and `press_scale`. Anything not
+    /// lands at once. Multiplies with transitions, `live_scale`, `hover_scale`, `group_scale` and `press_scale`. Anything not
     /// finite or below zero is `1.0`.
     pub fn scale(mut self, k: f32) -> Self {
         self.scale = if k.is_finite() && k >= 0.0 { k } else { 1.0 };
@@ -83,7 +83,7 @@ impl El {
     /// The point this element scales and rotates about, in units of its own size: `(0.5, 0.5)`
     /// (the default) is its centre, `(0.5, 1.0)` the middle of its bottom edge, which stays put
     /// while a keycap sinks. Like SwiftUI's `anchor:`. [`Self::scale`], [`Self::rotate`],
-    /// `live_scale`, `live_w_frac`, `live_h_frac`, `live_rotation`, `press_scale` and a transition's scale all pivot here once it's set;
+    /// `live_scale`, `live_w_frac`, `live_h_frac`, `live_rotation`, `hover_scale`, `group_scale`, `press_scale` and a transition's scale all pivot here once it's set;
     /// [`Self::offset`] ignores it. Values outside 0..1 pivot outside the element; anything not
     /// finite is the centre.
     pub fn origin(mut self, x: f32, y: f32) -> Self {
@@ -201,7 +201,7 @@ impl El {
     }
 
     /// Curves of this element's own for its [`Self::group_opacity`], [`Self::group_color`],
-    /// [`Self::group_fill`], and [`Self::group_border`]:
+    /// [`Self::group_fill`], [`Self::group_border`], and [`Self::group_scale`]:
     /// `enter` when its hover group lights or keyboard focus shows it, `exit` when neither
     /// does any more. Without it the element follows its group's hover track, so everything
     /// the group reveals moves on the group's curves ([`Self::hover_motion`]); with it, one

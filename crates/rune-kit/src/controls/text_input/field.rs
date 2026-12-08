@@ -105,6 +105,12 @@ impl TextField {
         self.edits.edit(f);
         self
     }
+    /// Fallible [`Self::on_edit`] ([`El::on_edit_opt`](rune::El::on_edit_opt)): returning `None`
+    /// drops events and focus sync for this field when its [`TextEdit`] is gone.
+    pub fn on_edit_opt<S: 'static>(mut self, f: impl for<'a> Fn(&'a mut S) -> Option<&'a mut TextEdit> + 'static) -> Self {
+        self.edits.edit_opt(f);
+        self
+    }
     /// Called when the user submits the focused field with Return (`El::on_submit`). Skipped when disabled.
     /// ```
     /// # use rune::{TextEdit, Tx};

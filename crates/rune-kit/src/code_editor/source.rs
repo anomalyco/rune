@@ -4,14 +4,21 @@
 use std::hash::Hash;
 use std::panic::Location;
 
+use std::borrow::Cow;
+use std::ops::Range;
+
 use rune::{
-    Color, El, LineFill, MotionIntent, SelectionStyle, Span, Spring, TextHighlight, TextStyle,
+    Color, El, LineFill, MotionIntent, SelectionStyle, Span, Spring, TextHighlight, TextStyle, Tx,
     col, el, rich, row, text,
 };
 
+use super::anchor::{CodeLayoutHandle, CodeLayoutOptions, CodeLayoutSnapshot};
+use super::fold::{
+    FoldMap, FoldRange, FoldToggleFn, erase_fold_toggle, resolve_line_starts, strip_byte_ranges,
+};
 use super::gutter::{
-    GutterOptions, GutterPlan, active_line_bg, build_gutter, cached_wrap_width,
-    resolve_gutter_width, update_wrap_width,
+    GutterOptions, GutterPlan, active_line_bg, build_gutter, gutter_caches_slot,
+    resolve_gutter_width_with_folds,
 };
 use super::highlight::{HighlightSource, resolve_spans};
 use super::view::wrap_scroll_content;
@@ -84,6 +91,9 @@ pub struct CodeView<'a> {
     text_highlights: Vec<TextHighlight>,
     selection_color: Option<Color>,
     selection_style: Option<SelectionStyle>,
+    folds: Vec<FoldRange>,
+    on_fold_toggle: Option<FoldToggleFn>,
+    layout_handle: Option<CodeLayoutHandle>,
 }
 
 impl<'a> CodeView<'a> {
@@ -125,6 +135,9 @@ impl<'a> CodeView<'a> {
             text_highlights: Vec::new(),
             selection_color: None,
             selection_style: None,
+            folds: Vec::new(),
+            on_fold_toggle: None,
+            layout_handle: None,
         }
     }
 
@@ -380,6 +393,36 @@ impl<'a> CodeView<'a> {
         self
     }
 
+    /// Sets collapsible 0-based logical line ranges concealed via [`El::conceal`](rune::El::conceal)
+    /// without mutating the borrowed `source` slice.
+    pub fn folds(mut self, folds: &[FoldRange]) -> Self {
+        self.folds = folds.to_vec();
+        self
+    }
+
+    /// Appends a single collapsible 0-based [`FoldRange`].
+    pub fn fold(mut self, fold: FoldRange) -> Self {
+        self.folds.push(fold);
+        self
+    }
+
+    /// Invoked with the 0-based source `start_line` when a gutter fold disclosure button is
+    /// pressed.
+    pub fn on_fold_toggle<S: 'static>(
+        mut self,
+        f: impl Fn(&mut S, usize, &mut Tx) + 'static,
+    ) -> Self {
+        self.on_fold_toggle = Some(erase_fold_toggle(f));
+        self
+    }
+
+    /// Attaches a [`CodeLayoutHandle`] that receives the latest settled [`CodeLayoutSnapshot`]
+    /// and internal scroll viewport offset for source-position anchor reads and restoration.
+    pub fn layout_handle(mut self, handle: &CodeLayoutHandle) -> Self {
+        self.layout_handle = Some(handle.clone());
+        self
+    }
+
     /// Builds the read-only code view element tree using tokens from `k`.
     pub fn build(self, k: &Kit) -> El {
         let c = &k.c;
@@ -396,37 +439,64 @@ impl<'a> CodeView<'a> {
             self.language.as_deref(),
             self.width.map(f32::to_bits),
         ));
-        let runtime_id = rune::current_runtime_id();
         let explicit_wrap_width = self.wrap_width;
 
-        let plan = if self.line_numbers || self.active_line.is_some() {
-            let line_starts = self.line_starts.filter(|s| !s.is_empty());
-            let line_count = line_starts.map_or_else(
+        let line_starts = self.line_starts.filter(|s| !s.is_empty());
+        let need_meta = !self.folds.is_empty() || self.layout_handle.is_some();
+        let line_count = if self.line_numbers || self.active_line.is_some() || need_meta {
+            line_starts.map_or_else(
                 || self.source.bytes().filter(|&b| b == b'\n').count() + 1,
                 <[usize]>::len,
-            );
-            let wrap_width = if self.wrap {
-                explicit_wrap_width
-                    .or_else(|| cached_wrap_width(runtime_id, site_key))
-                    .or_else(|| {
-                        let estimated_gutter = if self.line_numbers {
-                            resolve_gutter_width(
-                                self.first_line,
-                                line_count,
-                                style,
-                                self.gutter_digits,
-                                self.gutter_width,
-                            )
-                        } else {
-                            0.0
-                        };
-                        self.width.map(|w| (w - estimated_gutter - 2.0 * pad_x).max(1.0))
-                    })
+            )
+        } else {
+            0
+        };
+        let fold_map = if !self.folds.is_empty() {
+            FoldMap::new(line_count, &self.folds)
+        } else {
+            FoldMap::empty(line_count)
+        };
+        let has_folds = fold_map.has_folds();
+        let resolved_starts = (fold_map.has_collapsed() || self.layout_handle.is_some())
+            .then(|| resolve_line_starts(self.source, line_starts));
+        let concealed: Vec<Range<usize>> = if fold_map.has_collapsed() {
+            let starts = resolved_starts.as_deref().unwrap_or(&[]);
+            fold_map.concealed_byte_ranges_with_starts(self.source, starts)
+        } else {
+            Vec::new()
+        };
+
+        let gutter_slot = (self.wrap && explicit_wrap_width.is_none()).then(gutter_caches_slot);
+        let cached_w = gutter_slot.as_ref().and_then(|s| s.borrow().wrap_width(site_key));
+        let wrap_width = if self.wrap && (self.line_numbers || self.active_line.is_some() || self.layout_handle.is_some()) {
+            explicit_wrap_width.or(cached_w).or_else(|| {
+                let estimated_gutter = if self.line_numbers {
+                    resolve_gutter_width_with_folds(
+                        self.first_line,
+                        line_count,
+                        style,
+                        self.gutter_digits,
+                        self.gutter_width,
+                        has_folds,
+                    )
+                } else {
+                    0.0
+                };
+                self.width.map(|w| (w - estimated_gutter - 2.0 * pad_x).max(1.0))
+            })
+        } else {
+            None
+        };
+
+        let plan = if self.line_numbers || self.active_line.is_some() {
+            let display_text = if concealed.is_empty() {
+                Cow::Borrowed(self.source)
             } else {
-                None
+                strip_byte_ranges(self.source, &concealed)
             };
-            GutterPlan::build_with(
+            GutterPlan::build_with_folds(
                 self.source,
+                &display_text,
                 line_count,
                 style,
                 GutterOptions {
@@ -439,10 +509,31 @@ impl<'a> CodeView<'a> {
                     line_starts,
                     format_numbers: self.line_numbers,
                 },
+                has_folds.then_some(&fold_map),
             )
         } else {
             GutterPlan::default()
         };
+
+        if let Some(handle) = &self.layout_handle {
+            let starts = resolved_starts
+                .unwrap_or_else(|| resolve_line_starts(self.source, line_starts));
+            let wrap_settled = !self.wrap || explicit_wrap_width.is_some() || cached_w.is_some();
+            let snapshot = CodeLayoutSnapshot::build_with_folds(
+                self.source,
+                starts,
+                fold_map,
+                CodeLayoutOptions {
+                    style,
+                    first_line: self.first_line,
+                    pad_y,
+                    wrap_width,
+                    wrap_anywhere: self.wrap_anywhere,
+                    line_starts,
+                },
+            );
+            handle.publish_snapshot(snapshot, wrap_settled);
+        }
 
         let spans = if self.highlighter.is_some() || self.language.is_some() {
             let theme = self.syntax_theme.unwrap_or_else(|| SyntaxTheme::from_kit(k));
@@ -488,6 +579,12 @@ impl<'a> CodeView<'a> {
         }
         if !self.wrap {
             code = code.nowrap();
+            if let Some(h) = self.layout_handle.clone() {
+                code = code.on_layout_any(move |rect, tx| {
+                    h.record_text_rect(rect, true);
+                    tx.live_only();
+                });
+            }
         } else {
             code = if self.wrap_anywhere {
                 code.wrap_anywhere().wrap_greedy()
@@ -497,11 +594,21 @@ impl<'a> CodeView<'a> {
             if self.by_line {
                 code = code.by_line();
             }
-            if explicit_wrap_width.is_none() {
+            if let Some(slot) = gutter_slot {
+                let h = self.layout_handle.clone();
                 code = code.on_layout_any(move |rect, tx| {
-                    if !update_wrap_width(runtime_id, site_key, rect[2]) {
+                    let changed = slot.borrow_mut().update_wrap_width(site_key, rect[2]);
+                    if let Some(handle) = &h {
+                        handle.record_text_rect(rect, !changed);
+                    }
+                    if !changed {
                         tx.live_only();
                     }
+                });
+            } else if let Some(h) = self.layout_handle.clone() {
+                code = code.on_layout_any(move |rect, tx| {
+                    h.record_text_rect(rect, true);
+                    tx.live_only();
                 });
             }
         }
@@ -510,6 +617,9 @@ impl<'a> CodeView<'a> {
         }
         if !self.text_highlights.is_empty() {
             code = code.text_highlights(self.text_highlights);
+        }
+        if !concealed.is_empty() {
+            code = code.conceal(concealed);
         }
 
         let active_bg = self.active_line.map(|_| active_line_bg(k));
@@ -553,7 +663,16 @@ impl<'a> CodeView<'a> {
 
         let mut body = row().key("body").w_full().items_stretch();
         if self.line_numbers {
-            body = body.child(build_gutter(k, &plan, style, pad_y, min_inner, active_bg));
+            body = body.child(build_gutter(
+                k,
+                &plan,
+                style,
+                pad_y,
+                min_inner,
+                active_bg,
+                self.on_fold_toggle.as_ref(),
+                false,
+            ));
         }
         body = body.child(code_slot);
 
@@ -565,6 +684,7 @@ impl<'a> CodeView<'a> {
             line_px,
             pad_y,
             bar_style,
+            self.layout_handle.as_ref(),
         );
 
         let mut root = col().role("code").child(content);

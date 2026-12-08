@@ -189,7 +189,7 @@ enum WheelPhase {
     /// The platform ended it at `at`. `from` is the phase it had then: a gesture that started
     /// unphased still picks its axis afresh, and one that ended as momentum never begins its
     /// own momentum.
-    Ended { at: f64, from: GestureKind },
+    Ended { at: f64, from: GestureKind, cancelled: bool },
 }
 
 /// The phase a gesture had when the platform ended it.
@@ -224,12 +224,9 @@ impl WheelPhase {
     }
 
     /// When the platform ended it, while that is what happened last.
-    fn ended(self) -> Option<f64> {
-        match self {
-            WheelPhase::Ended { at, .. } => Some(at),
-            _ => None,
-        }
-    }
+    fn ended(self) -> Option<f64> { match self { WheelPhase::Ended { at, .. } => Some(at), _ => None } }
+    /// When the platform ended it normally (not cancelled), so OS momentum may follow.
+    fn ended_for_momentum(self) -> Option<f64> { match self { WheelPhase::Ended { at, cancelled: false, .. } => Some(at), _ => None } }
 
     /// The same live phase, with its last delta at `now`.
     fn moving(self, now: f64) -> Self {
@@ -373,21 +370,21 @@ impl WheelLock {
     /// is the momentum of one that just ended (`os_momentum`: macOS sends its own momentum phase;
     /// hosts with synthesized momentum start a fresh gesture on every `Began`).
     fn began(&mut self, now: f64, active: bool, queued: bool, pending: Option<Attempt>, os_momentum: bool) {
-        let momentum = os_momentum && !self.phase.momentum() && (active || queued) && self.phase.ended().is_some_and(|e| now - e <= MOMENTUM_GAP);
+        let momentum = os_momentum && !self.phase.momentum() && (active || queued) && self.phase.ended_for_momentum().is_some_and(|e| now - e <= MOMENTUM_GAP);
         // A new touch is a new run; its momentum keeps the one it has.
         if !momentum { self.restart(pending); self.vertical = None; }
         self.phase = if momentum { WheelPhase::Momentum { at: now } } else { WheelPhase::Phased { at: now } };
     }
 
-    /// The platform ended the gesture at `now`, keeping the phase it had.
-    fn ended_at(&mut self, now: f64) {
+    /// The platform ended (or cancelled) the gesture at `now`, keeping the phase it had.
+    fn ended_at(&mut self, now: f64, cancelled: bool) {
         let from = match self.phase {
             WheelPhase::Unphased { .. } => GestureKind::Unphased,
             WheelPhase::Phased { .. } => GestureKind::Phased,
             WheelPhase::Momentum { .. } => GestureKind::Momentum,
             WheelPhase::Ended { from, .. } => from,
         };
-        self.phase = WheelPhase::Ended { at: now, from };
+        self.phase = WheelPhase::Ended { at: now, from, cancelled };
     }
 
     /// The window lost the pointer or focus: a gesture in progress won't report its end here.
@@ -504,8 +501,8 @@ impl requests::ScrollTables {
     }
 
     #[inline]
-    pub(super) fn wheel_ended_at(&mut self, now: f64) {
-        self.wheel_lock.ended_at(now);
+    pub(super) fn wheel_ended_at(&mut self, now: f64, cancelled: bool) {
+        self.wheel_lock.ended_at(now, cancelled);
     }
 
     #[inline]
@@ -587,9 +584,7 @@ impl RuntimeCore {
                     }
                 }
             }
-            if ev.phase == crate::GesturePhase::Ended {
-                self.trackpad_ended(self.now_clock());
-            }
+            if ev.phase == crate::GesturePhase::Ended { if ev.cancelled { self.trackpad_lost(); } else { self.trackpad_ended(self.now_clock()); } }
             return;
         }
         if dx == 0.0 && dy == 0.0 { return; }
@@ -603,7 +598,7 @@ impl RuntimeCore {
         // go, a tilt, a second device), so it picks afresh rather than being dropped.
         let Some((horizontal, dx, dy)) = self.wheel_scroll_pick(gesture, ev, phased, false, start) else { return };
         if horizontal {
-            if dx != 0.0 { self.wheel_x(gesture, x, y, dx, ev.notch, ev.momentum, start); }
+            if dx != 0.0 { self.wheel_x(gesture, x, y, dx, ev.notch, ev.momentum, phased, start); }
         } else if dy != 0.0 {
             if ev.notch {
                 self.wheel_notch(x, y, dy, ev.mods, phased, start)
@@ -662,12 +657,16 @@ impl RuntimeCore {
         }
     }
 
-    /// The platform ended a trackpad gesture (`TouchPhase::Ended` or `Cancelled`).
-    pub fn wheel_ended(&mut self) {
+    /// The platform ended a trackpad gesture normally (`TouchPhase::Ended`).
+    pub fn wheel_ended(&mut self) { self.finish_wheel(false); }
+    /// The platform cancelled a trackpad gesture (`TouchPhase::Cancelled`): ends without momentum.
+    pub(crate) fn wheel_cancelled(&mut self) { self.finish_wheel(true); }
+    fn finish_wheel(&mut self, cancelled: bool) {
         let now = self.now_clock();
-        self.scroll.wheel_ended_at(now);
+        self.scroll.wheel_ended_at(now, cancelled);
+        self.finish_phased_wheel_snaps();
         if self.scroll.trackpad_momentum() && !self.wheel_queued(None) {
-            self.trackpad_ended(now);
+            if cancelled { self.trackpad_lost(); } else { self.trackpad_ended(now); }
         }
     }
 
@@ -675,6 +674,7 @@ impl RuntimeCore {
     pub(in crate::runtime) fn wheel_lost(&mut self) {
         let pending = self.wheel_pending();
         self.scroll.wheel_lost(pending);
+        self.finish_phased_wheel_snaps();
         self.trackpad_lost();
     }
 
@@ -682,7 +682,7 @@ impl RuntimeCore {
     /// `dx` points: 1:1, or for whole notches of a wheel eased there as the vertical axis does
     /// (`Self::wheel_notch`).
     #[allow(clippy::too_many_arguments)]
-    fn wheel_x(&mut self, gesture: Attempt, x: f32, y: f32, dx: f32, notch: bool, momentum: bool, start: crate::runtime::gesture_dispatch::WheelStart) {
+    fn wheel_x(&mut self, gesture: Attempt, x: f32, y: f32, dx: f32, notch: bool, momentum: bool, phased: bool, start: crate::runtime::gesture_dispatch::WheelStart) {
         let latched = match self.scroll.wheel_lock.owner_of(gesture) { Some(WheelOwner::Horizontal(id)) => Some(*id), _ => None }.filter(|id| {
             self.tree.node_index.get(id).is_some_and(|&i| self.is_scroll_viewport(i, true))
         });
@@ -705,7 +705,10 @@ impl RuntimeCore {
             let easing = matches!(st.x.motion, XMotion::Wheel(_));
             let mut curve = match st.x.motion { XMotion::Wheel(c) => c, _ => scroll_wheel::WheelEase::still(st.x.offset, curve_cfg) };
             curve.follow(st.x.offset);
-            let to = (curve.target() + st.x.toward(f64::from(dx))).clamp(0.0, st.x.max);
+            let (base, delta, max) = (curve.target(), st.x.toward(f64::from(dx)), st.x.max);
+            let raw_to = (base + delta).clamp(0.0, max);
+            let to = self.tree.node_index.get(&id).copied().map_or(raw_to, |vi| self.snap_step_target(vi, true, base, raw_to, max, delta.signum(), delta != 0.0));
+            let Some(st) = self.scroll.scrolls.get_mut(&id) else { self.release_hover_hold(); self.dismiss_help_on_scroll(); return; };
             let moved = curve.retarget_with(to, scale, curve_cfg);
             if moved {
                 st.x.motion = XMotion::Wheel(curve);
@@ -723,13 +726,15 @@ impl RuntimeCore {
             }
             return;
         }
-        st.x.offset = (st.x.offset + st.x.toward(f64::from(dx))).clamp(0.0, st.x.max);
+        let delta = st.x.toward(f64::from(dx));
+        st.x.offset = (st.x.offset + delta).clamp(0.0, st.x.max);
         st.x.motion = XMotion::Rest;
         st.moved();
         let moved = st.x.offset != before;
         if moved {
             st.note_source(if momentum { crate::ScrollSource::Momentum } else { crate::ScrollSource::Direct });
         }
+        self.note_wheel_direct_snap(id, true, before, delta, phased);
         self.release_hover_hold();
         self.dismiss_help_on_scroll();
         log_event!(self, "wheel-x {dx:.1}");
@@ -749,8 +754,8 @@ impl RuntimeCore {
         self.release_hover_hold();
         self.dismiss_help_on_scroll();
         let Some(id) = self.scroll_at_axis(x, y, true) else { return };
-        if let Some(st) = self.scroll.scrolls.get_mut(&id) {
-            st.x.motion = XMotion::Momentum(st.x.toward(f64::from(vx)) as f32);
+        if let Some(v) = self.scroll.scrolls.get(&id).map(|st| st.x.toward(f64::from(vx)) as f32) {
+            if !self.start_snap_fling(id, true, v) && let Some(st) = self.scroll.scrolls.get_mut(&id) { st.x.motion = XMotion::Momentum(v); }
             log_event!(self, "fling-x {vx:.0}");
             if vx != 0.0 { self.pointer.scroll_cancels_press(&self.tree, id); }
         }

@@ -124,6 +124,7 @@ impl DiffState {
                 let i = if side == Side::Old { del } else { add };
                 self.files[f as usize].hunks[h as usize].lines[i as usize].number(side)
             }
+            Row::EditTail { new, .. } => (side == Side::New).then_some(new),
             _ => None,
         }
     }
@@ -143,41 +144,67 @@ impl DiffState {
                 continue;
             }
             if file.hunks.is_empty() {
-                rows.push(Row::Note(fu));
-                continue;
+                if self.editing() == Some(f) {
+                    let n = file.new_len().unwrap_or(0).min(file.old_len().unwrap_or(u32::MAX));
+                    rows.extend((1..=n).map(|k| Row::Ctx { f: fu, old: k, new: k }));
+                } else {
+                    rows.push(Row::Note(fu));
+                    continue;
+                }
+            } else {
+                for gap in 0..=file.hunks.len() {
+                    let g = self.gaps[f][gap];
+                    let (top, bottom) = self.ui[f].revealed[gap];
+                    let top = g.len.map_or(top, |n| top.min(n));
+                    let bottom = g.len.map_or(0, |n| bottom.min(n.saturating_sub(top)));
+                    let ctx = |k: u32| Row::Ctx { f: fu, old: g.old.saturating_add(k), new: g.new.saturating_add(k) };
+                    rows.extend((0..top).map(ctx));
+                    let hidden = g.len.map(|n| n.saturating_sub(top.saturating_add(bottom)));
+                    let first_row = rows.len() as u32;
+                    if hidden.is_some_and(|n| n > 0) {
+                        rows.push(Row::Gap { f: fu, gap: gap as u32 });
+                    }
+                    if let Some(n) = g.len {
+                        rows.extend((n - bottom..n).map(ctx));
+                    }
+                    let Some(h) = file.hunks.get(gap) else { break };
+                    let hu = gap as u32;
+                    match self.mode {
+                        DiffMode::Split => rows.extend(h.split_rows().map(|r| match r {
+                            SplitRow::Pair { del, add } => Row::Pair { f: fu, h: hu, del: del as u32, add: add as u32 },
+                            SplitRow::Line(i) => Row::Line { f: fu, h: hu, i: i as u32 },
+                        })),
+                        DiffMode::Unified => rows.extend((0..h.lines.len() as u32).map(|i| Row::Line { f: fu, h: hu, i })),
+                    }
+                    if rows.len() > first_row as usize {
+                        self.hunk_rows.push(first_row);
+                    }
+                }
             }
-            for gap in 0..=file.hunks.len() {
-                let g = self.gaps[f][gap];
-                let (top, bottom) = self.ui[f].revealed[gap];
-                let top = g.len.map_or(top, |n| top.min(n));
-                let bottom = g.len.map_or(0, |n| bottom.min(n.saturating_sub(top)));
-                let ctx = |k: u32| Row::Ctx { f: fu, old: g.old.saturating_add(k), new: g.new.saturating_add(k) };
-                rows.extend((0..top).map(ctx));
-                let hidden = g.len.map(|n| n.saturating_sub(top.saturating_add(bottom)));
-                let first_row = rows.len() as u32;
-                if hidden.is_some_and(|n| n > 0) {
-                    rows.push(Row::Gap { f: fu, gap: gap as u32 });
-                }
-                if let Some(n) = g.len {
-                    rows.extend((n - bottom..n).map(ctx));
-                }
-                let Some(h) = file.hunks.get(gap) else { break };
-                let hu = gap as u32;
-                match self.mode {
-                    DiffMode::Split => rows.extend(h.split_rows().map(|r| match r {
-                        SplitRow::Pair { del, add } => Row::Pair { f: fu, h: hu, del: del as u32, add: add as u32 },
-                        SplitRow::Line(i) => Row::Line { f: fu, h: hu, i: i as u32 },
-                    })),
-                    DiffMode::Unified => rows.extend((0..h.lines.len() as u32).map(|i| Row::Line { f: fu, h: hu, i })),
-                }
-                if rows.len() > first_row as usize {
-                    self.hunk_rows.push(first_row);
+            if let Some(e) = &self.edit && e.file == f {
+                let last_new = rows
+                    .iter()
+                    .rev()
+                    .take_while(|r| r.file() == f)
+                    .filter_map(|&r| self.row_line(r, Side::New))
+                    .max()
+                    .unwrap_or(0);
+                let total = e.line_count();
+                if last_new < total {
+                    rows.extend((last_new + 1..=total).map(|new| Row::EditTail { f: fu, new }));
                 }
             }
         }
         self.row_of.clear();
+        for (i, &r) in rows.iter().enumerate() {
+            for side in [Side::Old, Side::New] {
+                if let Some(n) = self.row_line(r, side) {
+                    self.row_of.insert((r.file() as u32, side, n), i as u32);
+                }
+            }
+        }
         let mut seen: HashMap<(u32, u8, u32), u32> = HashMap::with_capacity(rows.len());
-        let keys: Vec<String> = rows
+        let mut keys: Vec<String> = rows
             .iter()
             .map(|&r| {
                 let slot = self.key_slot(r);
@@ -187,6 +214,11 @@ impl DiffState {
                 if *count == 1 { base } else { format!("{base}#{}", *count - 1) }
             })
             .collect();
+        if let Some(e) = &self.edit
+            && let Some(&r) = self.row_of.get(&(e.file as u32, Side::New, e.line))
+        {
+            keys[r as usize] = super::edit::edit_row_key(e.file);
+        }
         if !self.visible_rows.is_empty() {
             if let Some(top) = self.keys.get(self.visible_rows.start)
                 && let Some(start) = keys.iter().position(|k| k == top)
@@ -200,14 +232,8 @@ impl DiffState {
         self.keys = keys;
         static KEYS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
         self.keys_rev = KEYS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        for (i, &r) in rows.iter().enumerate() {
-            for side in [Side::Old, Side::New] {
-                if let Some(n) = self.row_line(r, side) {
-                    self.row_of.insert((r.file() as u32, side, n), i as u32);
-                }
-            }
-        }
         self.rows = rows;
+        self.prune_cursor();
     }
 
     /// A row's identity tuple: identical for an unchanged or removed line in both modes, so
@@ -227,6 +253,7 @@ impl DiffState {
                 }
             }
             Row::Pair { f, h, del, .. } => (f, 4, self.files[f as usize].hunks[h as usize].lines[del as usize].old.unwrap_or(0)),
+            Row::EditTail { f, new } => (f, 5, new),
         }
     }
 }
