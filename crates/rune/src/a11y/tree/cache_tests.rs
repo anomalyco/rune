@@ -108,6 +108,20 @@ fn step_and_assert<S: 'static>(
     update
 }
 
+fn focus_no_commit<S: 'static>(rt: &mut Runtime<S>, key: &str, keyboard: bool) {
+    let path = rt
+        .core()
+        .tree
+        .nodes
+        .iter()
+        .find(|n| n.key.as_deref() == Some(key))
+        .unwrap_or_else(|| panic!("missing node keyed {key:?}"))
+        .path
+        .clone();
+    let (core, mut app) = rt.split_mut();
+    core.set_focus(&mut app, Some(path), keyboard);
+}
+
 fn make_card(card_idx: usize, body: &str) -> El {
     let mut card = col()
         .key(format!("card-{card_idx}"))
@@ -261,10 +275,7 @@ fn focus_only_fast_path_and_readonly_input_focus_invalidation() {
     let (mut link, mut mirror) = activate_mirror(&mut rt);
 
     let commits_before = rt.stats.commits;
-    rt.update_if(|_, tx| {
-        tx.focus("btn-7", false);
-        false
-    });
+    focus_no_commit(&mut rt, "btn-7", false);
     let update = step_and_assert(&mut rt, &mut link, &mut mirror, "focus btn-7");
     assert_eq!(rt.stats.commits, commits_before);
     let stats = rt.core().a11y_last_walk_stats();
@@ -274,12 +285,16 @@ fn focus_only_fast_path_and_readonly_input_focus_invalidation() {
     assert!(update.nodes.is_empty());
     assert_eq!(update.focus, mirror.by_key("btn-7").unwrap().0);
 
-    // Move focus via Tab.
+    // Move focus via Tab (commits via KeyOutcome::Handled, so cached walk skips clean nodes).
     super::super::tests_support::press_key(&mut rt, Key::Tab);
     let update2 = link.service(&mut rt, "Window").expect("tab focus update");
     mirror.apply(update2.clone());
     mirror.assert_matches_full(&rt, "tab to btn-8");
-    assert!(rt.core().a11y_last_walk_stats().focus_only);
+    let tab_stats = rt.core().a11y_last_walk_stats();
+    assert!(!tab_stats.focus_only);
+    assert!(tab_stats.nodes_skipped >= 20, "tab commit must skip clean nodes: {tab_stats:?}");
+    assert_eq!(tab_stats.content_hashed, 0);
+    assert!(update2.nodes.is_empty());
     assert_eq!(update2.focus, mirror.by_key("btn-8").unwrap().0);
 
     // With a read-only input (no access fn), `sync_input_focus` mutates `input.edit.focused` in
@@ -297,11 +312,10 @@ fn focus_only_fast_path_and_readonly_input_focus_invalidation() {
     let mut rt_in = Runtime::new(WithInput { ro: TextEdit::new("hello") }, view_input, (300.0, 600.0), Env::new(true, 1.0));
     rt_in.frame(0.0);
     let (mut link_in, mut mirror_in) = activate_mirror(&mut rt_in);
-    rt_in.update_if(|_, tx| {
-        tx.focus("ro-field", false);
-        false
-    });
+    let ro_commits = rt_in.stats.commits;
+    focus_no_commit(&mut rt_in, "ro-field", false);
     step_and_assert(&mut rt_in, &mut link_in, &mut mirror_in, "focus readonly input");
+    assert_eq!(rt_in.stats.commits, ro_commits);
     let in_stats = rt_in.core().a11y_last_walk_stats();
     assert!(!in_stats.focus_only);
     assert!(in_stats.subtrees_skipped >= 10, "sibling cards still skipped: {in_stats:?}");
@@ -628,12 +642,12 @@ fn relations_inherited_flags_set_size_and_exiting_tail_parity() {
                 .role("tree")
                 .size(200.0, 80.0)
                 .child(memo("wrap-a", 1u64, || {
-                    col().child(row().key("t-1").role("treeitem").label("T1").level(1).position_in_set(1, 4).size(80.0, 16.0))
+                    col().role("none").child(row().key("t-1").role("treeitem").label("T1").level(1).position_in_set(1, 4).size(80.0, 16.0))
                         .child(row().key("t-2").role("treeitem").label("T2").level(2).position_in_set(1, 9).size(80.0, 16.0))
                 }))
                 .child(memo("wrap-b", s.item_b_size, || {
                     let sz = s.item_b_size;
-                    col().child(row().key("t-3").role("treeitem").label("T3").level(1).position_in_set(2, sz).size(80.0, 16.0))
+                    col().role("none").child(row().key("t-3").role("treeitem").label("T3").level(1).position_in_set(2, sz).size(80.0, 16.0))
                 })),
         );
 
@@ -828,7 +842,7 @@ fn modal_live_mute_scroll_bounds_and_announce_queue_preserved() {
 
     step_and_assert(&mut rt, &mut link, &mut mirror, "announce queued polite second");
     let ann2 = mirror.nodes.get(&ANNOUNCER).expect("announcer node");
-    assert_eq!(ann2.label(), Some("polite note"));
+    assert_eq!(ann2.label().map(|s| s.trim_end_matches('\u{200B}')), Some("polite note"));
     assert_eq!(ann2.live(), Some(Live::Polite));
     assert_eq!(rt.core().a11y_last_walk_stats().content_hashed, 0);
 }
@@ -846,7 +860,7 @@ fn help_cut_target_and_live_offset_bypass_focus_only() {
                 .role("tab")
                 .label("Tab")
                 .focusable(true)
-                .hover_group()
+                .hover_group_pointer()
                 .size(120.0, 44.0)
                 .help_when_descendant_truncated("title", "Full tab tooltip", None)
                 .child(
@@ -878,9 +892,10 @@ fn help_cut_target_and_live_offset_bypass_focus_only() {
     assert_eq!(mirror.by_key("tab-card").unwrap().1.description(), None);
 
     let commits = rt.stats.commits;
-    rt.update_if(|_, tx| { tx.focus("tab-card", true); false });
+    focus_no_commit(&mut rt, "tab-card", true);
     step_and_assert(&mut rt, &mut link, &mut mirror, "focus flips help_cut_target opacity");
     assert_eq!(rt.stats.commits, commits);
+    assert!(!rt.animating, "pointer hover group must not animate on keyboard focus");
     let st = rt.core().a11y_last_walk_stats();
     assert!(!st.focus_only, "help_cut_target must bypass focus_only: {st:?}");
     assert!(st.subtrees_skipped >= 6, "sibling cards still skipped: {st:?}");
@@ -907,7 +922,7 @@ fn help_cut_target_and_live_offset_bypass_focus_only() {
 
     let lo_commits = rt_lo.stats.commits;
     offset.set([50.0, 12.0]);
-    rt_lo.update_if(|_, tx| { tx.focus("btn-b", false); false });
+    focus_no_commit(&mut rt_lo, "btn-b", false);
     step_and_assert(&mut rt_lo, &mut link_lo, &mut mirror_lo, "live_offset + focus move");
     assert_eq!(rt_lo.stats.commits, lo_commits);
     let lo_st = rt_lo.core().a11y_last_walk_stats();
