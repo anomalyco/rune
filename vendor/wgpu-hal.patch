@@ -4893,7 +4893,7 @@ index 3ea853e..b3a6217 100644
 +    }
 +}
 diff --git a/src/vulkan/instance.rs b/src/vulkan/instance.rs
-index 1775875..cec4173 100644
+index 1775875..0ca614f 100644
 --- a/src/vulkan/instance.rs
 +++ b/src/vulkan/instance.rs
 @@ -230,7 +230,14 @@ impl super::Instance {
@@ -4968,7 +4968,21 @@ index 1775875..cec4173 100644
              }),
          })
      }
-@@ -625,6 +666,30 @@ impl super::Instance {
+@@ -454,7 +495,12 @@ impl super::Instance {
+                 .display(display)
+                 .surface(surface);
+ 
+-            unsafe { w_loader.create_wayland_surface(&info, None) }.expect("WaylandSurface failed")
++            unsafe { w_loader.create_wayland_surface(&info, None) }.map_err(|e| {
++                crate::InstanceError::with_source(
++                    String::from("vkCreateWaylandSurfaceKHR failed"),
++                    e,
++                )
++            })?
+         };
+ 
+         Ok(self.create_surface_from_vk_surface_khr(surface, None))
+@@ -625,6 +671,30 @@ impl super::Instance {
                  },
              );
  
@@ -4999,7 +5013,7 @@ index 1775875..cec4173 100644
          let mut extensions = Self::desired_extensions(&entry, instance_api_version, desc.flags)?;
          let mut create_info = vk::InstanceCreateInfo::default();
  
-@@ -830,6 +895,17 @@ impl super::Instance {
+@@ -830,6 +900,17 @@ impl super::Instance {
                  create_info = create_info.push_next(&mut validation_features);
              }
  
@@ -5017,7 +5031,7 @@ index 1775875..cec4173 100644
              unsafe {
                  profiling::scope!("vkCreateInstance");
                  entry.create_instance(&create_info, None)
-@@ -842,8 +918,13 @@ impl super::Instance {
+@@ -842,8 +923,13 @@ impl super::Instance {
              })?
          };
  
@@ -5032,7 +5046,7 @@ index 1775875..cec4173 100644
                  entry,
                  vk_instance,
                  instance_api_version,
-@@ -854,6 +935,8 @@ impl super::Instance {
+@@ -854,6 +940,8 @@ impl super::Instance {
                  desc.memory_budget_thresholds,
                  has_nv_optimus,
                  None,
@@ -5041,7 +5055,7 @@ index 1775875..cec4173 100644
              )
          }
      }
-@@ -1049,3 +1132,199 @@ impl crate::Surface for super::Surface {
+@@ -1049,3 +1137,199 @@ impl crate::Surface for super::Surface {
          };
      }
  }
