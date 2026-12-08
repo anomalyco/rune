@@ -763,19 +763,20 @@ fn gpu_rejected_arm_loop_fallback_replans_layers_and_clears_loop_units() {
     let atlas = &mut rt.core_mut().text.atlas;
     let mut renderer = Renderer::new(&gpu.device, OFFSCREEN_FORMAT);
 
-    // Adjacent turned layer (180 deg around (120, 80): local [20..50], screen [190..220]) and middle swatch.
-    // Even without 16+ spacer rects, gap_barrier keeps the turned layer out of the middle run.
+    // Adjacent turned layer (180 deg around (120, 80): local [20..50, 60..90], screen [190..220, 70..100];
+    // `units_into` unions both to ~[19, 59, 221, 101]) and swatch placed below that union inside height 160.
+    // Even without 16+ spacer rects, gap_barrier keeps the turned layer out of the swatch run.
     let mut insts = vec![
         rect_inst([0.0, 0.0, size.0 as f32, size.1 as f32], [0.08, 0.1, 0.14, 1.0]),
         Instance::begin_layer([20.0, 60.0, 30.0, 30.0], NO_CLIP, LayerSpec::default())
             .turned(std::f32::consts::PI, [120.0, 80.0]),
         rect_inst([20.0, 60.0, 30.0, 30.0], [1.0, 0.5, 0.1, 1.0]),
         Instance::end_layer(),
-        rect_inst([100.0, 68.0, 24.0, 24.0], [0.9, 0.1, 0.5, 1.0]),
+        rect_inst([100.0, 120.0, 24.0, 24.0], [0.9, 0.1, 0.5, 1.0]),
     ];
     let child_idx = 2u32;
     let mid_idx = 4u32;
-    let mid_dirty = [[98u32, 66, 28, 28]];
+    let mid_dirty = [[98u32, 118, 28, 28]];
 
     // Frame 1: seed kept frame and held instances.
     renderer.next_instances(1, None);
