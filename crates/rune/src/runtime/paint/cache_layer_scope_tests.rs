@@ -4,10 +4,10 @@
 //! with exact CPU-rendered pixel parity against an uncached reference runtime.
 
 use super::*;
-use crate::render::cpu_boot::{self, CpuPainter, Scene as CpuScene, Target};
+use crate::render::cpu_boot::{CpuPainter, Scene as CpuScene, Target};
 use crate::runtime::selectable::phase::{Event as SelEvent, Selection};
 use crate::{
-    Anim, Key, KeyEvent, Live, Mods, ScrollSpec, SelectionStyle, SystemMaterial, TextEdit,
+    Anim, Live, ScrollSpec, SelectionStyle, SystemMaterial, TextEdit,
     TextMark, TextStyle, col, el, row, text, text_input,
 };
 
@@ -96,16 +96,32 @@ fn assert_repainted<S: 'static>(rt: &Runtime<S>, id: NodeId, label: &str) {
     assert!(repainted, "{label}: expected cached subtree to invalidate (Paint or Live), but it stayed Elide");
 }
 
+/// Renders via `CpuPainter` (whose `LayerCache` rasterizes `El::cache()` layers directly in
+/// premultiplied sRGB `Bgra8Unorm` rather than `cpu_boot::paint`'s transient `f16` layer path).
 fn render_cpu<S: 'static>(rt: &Runtime<S>, w: u32, h: u32) -> Vec<u8> {
     let mut px = vec![0u8; (w * h * 4) as usize];
     let scene = CpuScene::new(&rt.instances, &rt.text.atlas, &rt.images, (w, h), [0.0, 0.0, 0.0, 1.0])
         .srgb_blend(true);
-    cpu_boot::paint(&scene, &mut Target::new(&mut px, w, h), 1).expect("cpu_boot paints");
+    CpuPainter::new(1).paint(&scene, &mut Target::new(&mut px, w, h)).expect("cpu_boot paints");
     px
 }
 
-fn tab_key() -> KeyEvent {
-    KeyEvent { key: Key::Tab, mods: Mods::default() }
+/// Compares cached vs. uncached CPU-rendered BGRA8 frames concisely (avoiding full-buffer panic
+/// dumps). Allows ±1 LSB per channel for offscreen translucent `Bgra8Unorm` blending.
+fn assert_pixels_eq(got: &[u8], want: &[u8], w: u32, label: &str) {
+    assert_eq!(got.len(), want.len(), "{label}: buffer length mismatch");
+    let (mut diffs, mut max_diff, mut first) = (0usize, 0u8, None);
+    for (i, (g, r)) in got.chunks_exact(4).zip(want.chunks_exact(4)).enumerate() {
+        let d = g.iter().zip(r).map(|(a, b)| a.abs_diff(*b)).max().unwrap_or(0);
+        if d > 1 {
+            diffs += 1;
+            max_diff = max_diff.max(d);
+            first.get_or_insert((i as u32 % w, i as u32 / w, [g[0], g[1], g[2], g[3]], [r[0], r[1], r[2], r[3]]));
+        }
+    }
+    if let Some((x, y, g, r)) = first {
+        panic!("{label}: {diffs} px differ by >1 (max_diff={max_diff}), first at ({x},{y}) got={g:?} want={r:?}");
+    }
 }
 
 fn set_selection<S: 'static>(rt: &mut Runtime<S>, key: &str, content: &str, range: (usize, usize)) {
@@ -134,6 +150,7 @@ fn unrelated_sibling_hover_focus_scroll_selection_and_caret_blink_preserve_elide
             .fill(PANEL)
             .hover_fill(RED)
             .hover_motion(Anim::INSTANT, Anim::INSTANT)
+            .on_press_tx(|_: &mut S, tx| tx.live_only())
             .on_hover_change_any(|_, tx| tx.live_only());
         let outside_btn_a = el().key("outside-btn-a").absolute(150.0, 40.0).size(80.0, 24.0).focusable(true).fill(PANEL);
         let outside_btn_b = el().key("outside-btn-b").absolute(240.0, 40.0).size(80.0, 24.0).focusable(true).fill(PANEL);
@@ -195,6 +212,8 @@ fn unrelated_sibling_hover_focus_scroll_selection_and_caret_blink_preserve_elide
     let card_id = node_id(&rt, "card");
     let scroll_y_id = node_id(&rt, "outside-scroll");
     let scroll_x_id = node_id(&rt, "outside-scroll-x");
+    let outside_btn_a_path = node_path(&rt, "outside-btn-a");
+    let outside_btn_b_path = node_path(&rt, "outside-btn-b");
     let outside_text_path = node_path(&rt, "outside-text");
     let outside_caret_path = node_path(&rt, "outside-caret");
     let outside_input_path = node_path(&rt, "outside-input");
@@ -214,14 +233,15 @@ fn unrelated_sibling_hover_focus_scroll_selection_and_caret_blink_preserve_elide
     assert_eq!(rt.stats.commits, commits0);
     assert_elided(&rt, card_id, base_hash, "hover outside leave");
 
-    // 2. Moving keyboard focus among unrelated siblings preserves Elide.
-    rt.key(tab_key());
+    // 2. Moving keyboard focus among unrelated siblings preserves Elide (use `set_focus` to
+    // avoid `Action::Key` Tab's own local commit so `same_commit` elision is exercised).
+    rt.set_focus(Some(outside_btn_a_path), true);
     frame_painted(&mut rt, 1.0 / 60.0, "focus outside-btn-a");
     assert_eq!(rt.focused_key().as_deref(), Some("outside-btn-a"));
     assert_eq!(rt.stats.commits, commits0);
     assert_elided(&rt, card_id, base_hash, "focus outside-btn-a");
 
-    rt.key(tab_key());
+    rt.set_focus(Some(outside_btn_b_path), true);
     frame_painted(&mut rt, 1.0 / 60.0, "focus outside-btn-b");
     assert_eq!(rt.focused_key().as_deref(), Some("outside-btn-b"));
     assert_eq!(rt.stats.commits, commits0);
@@ -234,6 +254,7 @@ fn unrelated_sibling_hover_focus_scroll_selection_and_caret_blink_preserve_elide
     assert_eq!(rt.stats.commits, commits0);
     assert_elided(&rt, card_id, base_hash, "scroll unrelated vertical");
 
+    rt.wheel_ended();
     rt.wheel_xy(310.0, 110.0, -40.0, 0.0);
     frame_painted(&mut rt, 1.0 / 60.0, "scroll unrelated horizontal");
     assert!(rt.scroll.scrolls.get(&scroll_x_id).is_some_and(|st| st.x.offset > 0.0));
@@ -247,12 +268,16 @@ fn unrelated_sibling_hover_focus_scroll_selection_and_caret_blink_preserve_elide
     assert_elided(&rt, card_id, base_hash, "select outside range 0..5");
 
     set_selection(&mut rt, "outside-text", "hello outside text", (0, 13));
-    rt.window_focus(false);
+    // Flip `window_focused` directly (avoiding `window_focus()`'s `commit.dirty = true` for
+    // active selections in `wakes.rs`) to exercise non-commit scoped `paint_hash` elision.
+    rt.core_mut().host.window_focused = Some(false);
     frame_painted(&mut rt, 1.0 / 60.0, "select outside window blur");
+    assert_eq!(rt.stats.commits, commits0);
     assert_elided(&rt, card_id, base_hash, "select outside window blur");
-    rt.window_focus(true);
+    rt.core_mut().host.window_focused = Some(true);
     rt.core_mut().select_step(SelEvent::Clear);
     frame_painted(&mut rt, 1.0 / 60.0, "select outside clear");
+    assert_eq!(rt.stats.commits, commits0);
     assert_elided(&rt, card_id, base_hash, "select outside clear");
 
     // 5. Marks on an unrelated sibling preserve Elide.
@@ -395,10 +420,10 @@ fn inside_hover_press_and_ancestor_press_color_invalidate_accurately() {
     // Release and compare full-window CPU pixels against uncached reference.
     rt_c.pointer_up(30.0, 24.0);
     rt_u.pointer_up(30.0, 24.0);
-    rt_c.text.atlas.resident_caches.remove(&press_card_id.0);
+    rt_c.text.atlas.resident_caches.clear();
     frame_painted(&mut rt_c, 1.0 / 60.0, "release inside card");
     rt_u.frame(1.0 / 60.0);
-    assert_eq!(render_cpu(&rt_c, 200, 60), render_cpu(&rt_u, 200, 60), "pixels match after inside press/release");
+    assert_pixels_eq(&render_cpu(&rt_c, 200, 60), &render_cpu(&rt_u, 200, 60), 200, "pixels match after inside press/release");
 
     // Press ancestor `press-parent` (`press_color`): nested `press-card` invalidates, `card` elides.
     rt_c.pointer_move(140.0, 24.0);
@@ -502,7 +527,7 @@ fn inside_focus_focus_within_hover_group_focus_and_cross_boundary_focus_invalida
         rt_u.frame(1.0 / 60.0);
         assert_eq!(rt_c.stats.commits, commits0, "{label}: 0 commits");
         assert_repainted(rt_c, card_id, label);
-        assert_eq!(render_cpu(rt_c, 260, 160), render_cpu(rt_u, 260, 160), "{label}: pixel parity");
+        assert_pixels_eq(&render_cpu(rt_c, 260, 160), &render_cpu(rt_u, 260, 160), 260, &format!("{label}: pixel parity"));
     };
 
     // 1. Pointer focus inside `card` -> triggers `focus_within_ring` + `focus_within_flat`.
@@ -566,7 +591,7 @@ fn cached_child_inheriting_ancestor_focus_fill_invalidates_on_owner_focus() {
     frame_painted(&mut rt_c, 1.0 / 60.0, "focus enclosing owner");
     rt_u.frame(1.0 / 60.0);
     assert_repainted(&rt_c, inner_id, "owner focus invalidates nested focus_fill cache");
-    assert_eq!(render_cpu(&rt_c, 180, 40), render_cpu(&rt_u, 180, 40), "owner focus_fill pixel parity");
+    assert_pixels_eq(&render_cpu(&rt_c, 180, 40), &render_cpu(&rt_u, 180, 40), 180, "owner focus_fill pixel parity");
 }
 
 #[test]
@@ -634,17 +659,19 @@ fn inside_vertical_and_horizontal_scroll_invalidate_accurately() {
     rt_u.frame(1.0 / 60.0);
     assert_eq!(rt_c.stats.commits, commits0);
     assert_repainted(&rt_c, card_id, "inner vertical scroll");
-    assert_eq!(render_cpu(&rt_c, 280, 80), render_cpu(&rt_u, 280, 80), "inner vertical scroll pixels");
+    assert_pixels_eq(&render_cpu(&rt_c, 280, 80), &render_cpu(&rt_u, 280, 80), 280, "inner vertical scroll pixels");
 
     // Inner horizontal scroll invalidates and matches uncached pixels.
     arm_elide(&mut rt_c, card_id);
+    rt_c.wheel_ended();
+    rt_u.wheel_ended();
     rt_c.wheel_xy(120.0, 40.0, -35.0, 0.0);
     rt_u.wheel_xy(120.0, 40.0, -35.0, 0.0);
     frame_painted(&mut rt_c, 1.0 / 60.0, "inner horizontal scroll");
     rt_u.frame(1.0 / 60.0);
     assert_eq!(rt_c.stats.commits, commits0);
     assert_repainted(&rt_c, card_id, "inner horizontal scroll");
-    assert_eq!(render_cpu(&rt_c, 280, 80), render_cpu(&rt_u, 280, 80), "inner horizontal scroll pixels");
+    assert_pixels_eq(&render_cpu(&rt_c, 280, 80), &render_cpu(&rt_u, 280, 80), 280, "inner horizontal scroll pixels");
 
     // Sibling scroll outside preserves Elide.
     let base_hash = arm_elide(&mut rt_c, card_id);
@@ -722,7 +749,7 @@ fn inside_selection_marks_caret_blink_and_input_scroll_invalidate_accurately() {
     rt_u.frame(1.0 / 60.0);
     assert_eq!(rt_c.stats.commits, commits0);
     assert_repainted(&rt_c, card_id, "inside selection enter");
-    assert_eq!(render_cpu(&rt_c, 220, 110), render_cpu(&rt_u, 220, 110), "inside selection enter pixels");
+    assert_pixels_eq(&render_cpu(&rt_c, 220, 110), &render_cpu(&rt_u, 220, 110), 220, "inside selection enter pixels");
 
     arm_elide(&mut rt_c, card_id);
     rt_c.window_focus(false);
@@ -730,7 +757,7 @@ fn inside_selection_marks_caret_blink_and_input_scroll_invalidate_accurately() {
     frame_painted(&mut rt_c, 1.0 / 60.0, "inside selection window blur");
     rt_u.frame(1.0 / 60.0);
     assert_repainted(&rt_c, card_id, "inside selection window blur");
-    assert_eq!(render_cpu(&rt_c, 220, 110), render_cpu(&rt_u, 220, 110), "inside selection inactive pixels");
+    assert_pixels_eq(&render_cpu(&rt_c, 220, 110), &render_cpu(&rt_u, 220, 110), 220, "inside selection inactive pixels");
 
     arm_elide(&mut rt_c, card_id);
     rt_c.window_focus(true);
@@ -740,7 +767,7 @@ fn inside_selection_marks_caret_blink_and_input_scroll_invalidate_accurately() {
     frame_painted(&mut rt_c, 1.0 / 60.0, "inside selection clear");
     rt_u.frame(1.0 / 60.0);
     assert_repainted(&rt_c, card_id, "inside selection clear");
-    assert_eq!(render_cpu(&rt_c, 220, 110), render_cpu(&rt_u, 220, 110), "inside selection clear pixels");
+    assert_pixels_eq(&render_cpu(&rt_c, 220, 110), &render_cpu(&rt_u, 220, 110), 220, "inside selection clear pixels");
 
     // 2. Marks inside `card` invalidate cleanly.
     arm_elide(&mut rt_c, card_id);
@@ -749,7 +776,7 @@ fn inside_selection_marks_caret_blink_and_input_scroll_invalidate_accurately() {
     frame_painted(&mut rt_c, 1.0 / 60.0, "inside mark add");
     frame_painted(&mut rt_u, 1.0 / 60.0, "inside mark add uncached");
     assert_repainted(&rt_c, card_id, "inside mark add");
-    assert_eq!(render_cpu(&rt_c, 220, 110), render_cpu(&rt_u, 220, 110), "inside mark pixels");
+    assert_pixels_eq(&render_cpu(&rt_c, 220, 110), &render_cpu(&rt_u, 220, 110), 220, "inside mark pixels");
     rt_c.commit.defaults.marks = std::rc::Rc::from([]);
     rt_u.commit.defaults.marks = std::rc::Rc::from([]);
     frame_painted(&mut rt_c, 1.0 / 60.0, "inside mark clear");
@@ -763,21 +790,21 @@ fn inside_selection_marks_caret_blink_and_input_scroll_invalidate_accurately() {
     frame_painted(&mut rt_u, 0.0, "inside caret browse focus uncached");
     assert_repainted(&rt_c, card_id, "inside caret browse focus");
     assert!(rt_c.edit.caret_blink.is_visible());
-    assert_eq!(render_cpu(&rt_c, 220, 110), render_cpu(&rt_u, 220, 110), "inside caret visible pixels");
+    assert_pixels_eq(&render_cpu(&rt_c, 220, 110), &render_cpu(&rt_u, 220, 110), 220, "inside caret visible pixels");
 
     for _ in 0..11 {
         frame_painted(&mut rt_c, 0.05, "inside caret blink tick off");
         frame_painted(&mut rt_u, 0.05, "inside caret blink tick off uncached");
     }
     assert!(!rt_c.edit.caret_blink.is_visible(), "inside caret blinked off");
-    assert_eq!(render_cpu(&rt_c, 220, 110), render_cpu(&rt_u, 220, 110), "inside caret hidden pixels");
+    assert_pixels_eq(&render_cpu(&rt_c, 220, 110), &render_cpu(&rt_u, 220, 110), 220, "inside caret hidden pixels");
 
     for _ in 0..10 {
         frame_painted(&mut rt_c, 0.05, "inside caret blink tick on");
         frame_painted(&mut rt_u, 0.05, "inside caret blink tick on uncached");
     }
     assert!(rt_c.edit.caret_blink.is_visible(), "inside caret blinked back on");
-    assert_eq!(render_cpu(&rt_c, 220, 110), render_cpu(&rt_u, 220, 110), "inside caret re-visible pixels");
+    assert_pixels_eq(&render_cpu(&rt_c, 220, 110), &render_cpu(&rt_u, 220, 110), 220, "inside caret re-visible pixels");
 
     // Window blur deactivates blink so `card` caches solid; refocus must invalidate to re-arm blink.
     rt_c.window_focus(false);
@@ -806,7 +833,7 @@ fn global_live_layout_gen_theme_and_scale_still_invalidate_cached_subtree() {
         w: Live<f32>,
     }
     fn view(s: &S, _: &mut Cx<S>) -> El {
-        col()
+        let pane = col()
             .key("pane")
             .w(100.0)
             .h(48.0)
@@ -818,7 +845,8 @@ fn global_live_layout_gen_theme_and_scale_still_invalidate_cached_subtree() {
                     .cache()
                     .fill(Color { r: 0.2, g: 0.3, b: 0.5, a: 0.8 })
                     .system_material(SystemMaterial::Popover),
-            )
+            );
+        row().size(240.0, 60.0).child(pane)
     }
     let mut rt = Runtime::new(S { w: Live::new(100.0) }, view, (240.0, 60.0), Env::new(true, 1.0));
     rt.check_live_only(false);
@@ -905,8 +933,7 @@ fn tall_cached_text_root_elides_on_ancestor_scroll_without_blank_newly_exposed_l
     let want = render_cpu(&rt_u, 160, 100);
     let bright_px = want.chunks_exact(4).filter(|px| px[0] > 200 && px[1] > 200 && px[2] > 200).count();
     assert!(bright_px > 50, "expected visible newly exposed glyphs after scroll, found {bright_px}");
-    let max_diff = buf_c.iter().zip(&want).map(|(a, b)| a.abs_diff(*b)).max().unwrap_or(0);
-    assert!(max_diff <= 1, "scrolled tall text().cache() pixels differ from uncached (max_diff={max_diff})");
+    assert_pixels_eq(&buf_c, &want, 160, "scrolled tall text().cache() pixels");
 }
 
 #[test]
@@ -963,5 +990,5 @@ fn cached_card_with_offscreen_backdrop_blur_or_clip_in_scroll_descendant_renders
         rt_c.instances.iter().any(|q| q.params[1] == crate::render::KIND_BACKDROP_BLUR),
         "backdrop_blur appears once scrolled into view"
     );
-    assert_eq!(render_cpu(&rt_c, 160, 100), render_cpu(&rt_u, 160, 100), "scrolled backdrop_blur pixel parity");
+    assert_pixels_eq(&render_cpu(&rt_c, 160, 100), &render_cpu(&rt_u, 160, 100), 160, "scrolled backdrop_blur pixel parity");
 }
