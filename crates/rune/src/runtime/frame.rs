@@ -567,7 +567,7 @@ impl RuntimeCore {
         self.paint.fast.frame_quiet = !ran && !handler_ran && !pointer_hover && !drag_cancelled
             && !ran_layout && !read_moved && !spell_marked && !live_woke && !live_pending
             && !live_animating && !live_size.relaid_out && !self.settled && self.commit.commits == commits0;
-        let mut animating = self.step_motion(app, dt, instant_scroll) || live_animating;
+        let mut animating = self.step_motion(app, dt, instant_scroll) || live_animating || live_size.layout_reads_moved;
         self.paint.fast.frame_quiet = false;
         if self.deliver_popup_menu_fallback_after_paint(app, &mut tx, Some(&mut end_of_frame)) {
             animating |= self.step_motion(app, 0.0, true);

@@ -217,6 +217,8 @@ impl EmitCtx<'_> {
             path_ids: &mut *self.path_ids,
             next_id: &mut *self.next_id,
             foreground: self.foreground,
+            live_clock: None,
+            lands: false,
             missed_virtual_memo: false,
         };
         let res = flatten::flatten_with_buf(

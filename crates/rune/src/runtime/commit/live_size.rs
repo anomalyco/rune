@@ -26,10 +26,10 @@ pub(in crate::runtime) fn sanitize_live_size(v: f32) -> Option<f32> {
 }
 
 /// One pending Taffy dimension patch queued by `latch_live` or an active `P_LIVE_W`/`P_LIVE_H`
-/// spring step.
+/// spring step. Keyed by stable `NodeId` so an intervening commit can never patch the wrong node.
 #[derive(Clone, Copy, Debug)]
 pub(in crate::runtime) struct LiveSizePatch {
-    pub(in crate::runtime) node: usize,
+    pub(in crate::runtime) id: NodeId,
     pub(in crate::runtime) is_height: bool,
     pub(in crate::runtime) value: f32,
 }
@@ -42,6 +42,9 @@ pub(in crate::runtime) struct LiveSizeResult {
     /// True when a virtual list / grid crossed its mounted window or column count and needs a
     /// follow-up virtual remount / relayout commit in this frame.
     pub(in crate::runtime) needs_virtual_commit: bool,
+    /// True when a view-registered `Cx::layout*` / `memo::layout_size` read moved during the
+    /// in-place relayout so `commit.dirty` was set and a follow-up frame must run.
+    pub(in crate::runtime) layout_reads_moved: bool,
 }
 
 impl RuntimeCore {
@@ -52,9 +55,13 @@ impl RuntimeCore {
             return LiveSizeResult::default();
         }
         let mut patches = std::mem::take(&mut self.frame.live_size_patches);
-        let res = self.run_live_size_patches(app, &patches);
+        let mut res = self.run_live_size_patches(app, &patches);
         patches.clear();
         self.frame.live_size_patches = patches;
+        if res.relaid_out && !self.commit.layout_seen.is_empty() && self.layout_reads_moved() {
+            self.commit.dirty = true;
+            res.layout_reads_moved = true;
+        }
         res
     }
 
@@ -83,7 +90,7 @@ impl RuntimeCore {
                     any_running = true;
                 }
                 if let Some(v) = self.scene.get(n.id, prop).and_then(sanitize_live_size) {
-                    self.frame.live_size_patches.push(LiveSizePatch { node: i, is_height, value: v });
+                    self.frame.live_size_patches.push(LiveSizePatch { id: n.id, is_height, value: v });
                 }
             }
         }
@@ -91,31 +98,25 @@ impl RuntimeCore {
         self.apply_live_sizes(app)
     }
 
-    /// Debug-mode `Tx::live_only` verification helper: applies pending `live_width`/`live_height`
-    /// sources before snapshotting `view_print` so a legitimate live-size drag never triggers a
-    /// false-positive stale-view warning while real state mutations are still caught.
+    /// Debug-mode `Tx::live_only` verification helper: applies pending unsmoothed/tween
+    /// `live_width`/`live_height` sources (matching `flatten.rs`'s seeding rule, where in-flight
+    /// `enter.is_some()` smoothed bindings keep their previous laid-out length) before
+    /// snapshotting `view_print` so a legitimate live-size drag never triggers a false-positive
+    /// stale-view warning while real state mutations are still caught.
     #[cfg(debug_assertions)]
     pub(in crate::runtime) fn sync_live_sizes_for_check(&mut self, app: &dyn ViewDriver) -> bool {
         let lists = self.node_lists();
         let clock = self.clock;
         for &i in &lists.live {
-            let Some(n) = self.tree.nodes.get_mut(i) else { continue };
-            let Some(cold) = n.cold.get_mut_if_some() else { continue };
-            for b in &mut cold.live {
+            let Some(n) = self.tree.nodes.get(i) else { continue };
+            let Some(cold) = n.cold.get() else { continue };
+            for b in &cold.live {
                 if !b.property.is_layout_size() || b.enter.is_some() {
                     continue;
                 }
                 let is_height = b.property == crate::live::Property::Height;
-                if let Some(v) = b.peek_f32().and_then(sanitize_live_size) {
-                    self.frame.live_size_patches.push(LiveSizePatch { node: i, is_height, value: v });
-                } else {
-                    let mut probe = b.clone();
-                    if let (Some(crate::live::LatchOp::Snap(bits)), _) = probe.read(&self.frame.live_clock, clock) {
-                        use crate::live::LiveValue;
-                        if let Some(v) = sanitize_live_size(f32::decode(bits)) {
-                            self.frame.live_size_patches.push(LiveSizePatch { node: i, is_height, value: v });
-                        }
-                    }
+                if let Some(v) = sanitize_live_size(b.peek_f32_at(&self.frame.live_clock, clock)) {
+                    self.frame.live_size_patches.push(LiveSizePatch { id: n.id, is_height, value: v });
                 }
             }
         }
@@ -129,16 +130,91 @@ impl RuntimeCore {
         }
         let fits_w = self.host.content_sizing.fits_width();
         let fits_h = self.host.content_sizing.fits_height();
-        let mut any_dirty = false;
+
+        // Check whether any valid patch changes a node's authored/current Taffy dimension before
+        // touching `prev_above_fit` or running layout.
+        let mut would_dirty = false;
         for &patch in patches {
-            if patch.node >= present_len {
+            let Some(&idx) = self.tree.node_index.get(&patch.id) else { continue };
+            if idx >= present_len || (idx == 0 && ((!patch.is_height && !fits_w) || (patch.is_height && !fits_h))) {
                 continue;
             }
-            if patch.node == 0 && ((!patch.is_height && !fits_w) || (patch.is_height && !fits_h)) {
+            let n = &self.tree.nodes[idx];
+            if n.id != patch.id || !self.scene.contains(n.id) || self.is_exiting(n.id) {
                 continue;
             }
-            let n = &self.tree.nodes[patch.node];
-            if !self.scene.contains(n.id) || self.is_exiting(n.id) {
+            let dim = length(patch.value);
+            let cur = self
+                .commit
+                .reuse
+                .above_fit_styles
+                .iter()
+                .find_map(|(i, st)| (*i == idx).then_some(st))
+                .unwrap_or_else(|| self.commit.layout.style(n.taffy));
+            let same = if patch.is_height { cur.size().height == dim } else { cur.size().width == dim };
+            if !same {
+                would_dirty = true;
+                break;
+            }
+        }
+        if !would_dirty {
+            return LiveSizeResult::default();
+        }
+
+        let content_sizing = self.host.content_sizing;
+        let content_limits = (
+            self.host.content_limits.0.map(|(w, h)| (w / self.host.zoom.k, h / self.host.zoom.k)),
+            self.host.content_limits.1.map(|(w, h)| (w / self.host.zoom.k, h / self.host.zoom.k)),
+        );
+
+        let has_virtual_lists = !self.commit.virtuals.is_empty();
+        let has_virtual_items = !self.commit.virtual_items.is_empty();
+        // Record previous `v.before` per growth-row virtual list so only lists whose spacer
+        // actually moved re-land their direct children's scene frames.
+        let prev_before: Vec<(String, f32)> = if has_virtual_lists {
+            self.commit
+                .virtuals
+                .iter()
+                .filter(|(_, v)| v.uses_growth_rows())
+                .map(|(p, v)| (p.clone(), v.before))
+                .collect()
+        } else {
+            Vec::new()
+        };
+        // Reuse `Measurement::anchor_virtuals` before swapping `self.tree.nodes` out.
+        if has_virtual_lists {
+            self.light_measurement(app, content_sizing, content_limits).anchor_virtuals();
+        }
+
+        let mut prev = std::mem::take(&mut self.frame.live_size_prev);
+        prev.clear();
+        prev.reserve(present_len);
+        for n in &self.tree.nodes[..present_len] {
+            prev.push((n.local, n.inset));
+        }
+
+        let mut prev_above_fit = std::mem::take(&mut self.commit.reuse.above_fit_styles);
+        // Restore authored unclamped styles on fitted anchored overlays *before* patching
+        // `live_width`/`live_height`, so a live-sized `anchored_fit` popover keeps its new size.
+        for (i, orig) in &prev_above_fit {
+            if let Some(n) = self.tree.nodes[..present_len].get(*i) {
+                self.commit.layout.set_style_and_mark_ancestors(
+                    n.taffy,
+                    orig.clone(),
+                    std::iter::successors(n.parent, |&p| self.tree.nodes[p].parent)
+                        .map(|p| self.tree.nodes[p].taffy),
+                );
+            }
+        }
+
+        // Apply the live dimension patches onto the restored Taffy styles.
+        for &patch in patches {
+            let Some(&idx) = self.tree.node_index.get(&patch.id) else { continue };
+            if idx >= present_len || (idx == 0 && ((!patch.is_height && !fits_w) || (patch.is_height && !fits_h))) {
+                continue;
+            }
+            let n = &self.tree.nodes[idx];
+            if n.id != patch.id || !self.scene.contains(n.id) || self.is_exiting(n.id) {
                 continue;
             }
             let dim = length(patch.value);
@@ -159,44 +235,16 @@ impl RuntimeCore {
                 std::iter::successors(n.parent, |&p| self.tree.nodes[p].parent)
                     .map(|p| self.tree.nodes[p].taffy),
             );
-            any_dirty = true;
-        }
-        if !any_dirty {
-            return LiveSizeResult::default();
-        }
-
-        let mut prev = std::mem::take(&mut self.frame.live_size_prev);
-        prev.clear();
-        prev.reserve(present_len);
-        for n in &self.tree.nodes[..present_len] {
-            prev.push((n.local, n.inset));
         }
 
         let mut taffy = std::mem::replace(&mut self.commit.layout, LayoutEngine::with_capacity(0));
         let mut all_nodes = std::mem::take(&mut self.tree.nodes);
-        let prev_above_fit = std::mem::take(&mut self.commit.reuse.above_fit_styles);
 
         let scale = self.env.scale;
         let viewport = self.viewport;
-        let content_sizing = self.host.content_sizing;
-        let content_limits = (
-            self.host.content_limits.0.map(|(w, h)| (w / self.host.zoom.k, h / self.host.zoom.k)),
-            self.host.content_limits.1.map(|(w, h)| (w / self.host.zoom.k, h / self.host.zoom.k)),
-        );
         let root_id = all_nodes[0].taffy;
         let orig_root_style = fits_w.then(|| taffy.style(root_id).clone());
 
-        // Restore authored unclamped styles on fitted anchored overlays and room styles on
-        // `aspect_fit` elements so layout re-fits both accurately.
-        for (i, orig) in &prev_above_fit {
-            if let Some(n) = all_nodes[..present_len].get(*i) {
-                taffy.set_style_and_mark_ancestors(
-                    n.taffy,
-                    orig.clone(),
-                    std::iter::successors(n.parent, |&p| all_nodes[p].parent).map(|p| all_nodes[p].taffy),
-                );
-            }
-        }
         for i in 0..present_len {
             if let Some(fit) = all_nodes[i].cold.get().and_then(|c| c.aspect_fit.as_deref()) {
                 let parent_row = all_nodes[i].parent.is_some_and(|p| {
@@ -219,25 +267,12 @@ impl RuntimeCore {
             );
         }
 
-        // Anchor virtual lists before layout so rows above the reader that rewrap preserve scroll.
-        let has_virtuals = !self.commit.virtuals.is_empty();
-        if has_virtuals {
-            for v in self.commit.virtuals.values_mut() {
-                let scroll = self.tree.path_ids.get(&v.scroll_path).and_then(|id| self.scroll.scrolls.get(id));
-                let sticky = || all_nodes[..present_len].iter().find(|n| n.path == v.scroll_path).and_then(|n| n.scroll).is_some_and(|s| s.stick_bottom);
-                let held = if v.horizontal { false } else { scroll.map_or_else(sticky, |s| s.pinned()) };
-                let raw = if v.horizontal { scroll.map_or(0.0, |s| s.x.offset as f32) } else { scroll.map_or(0.0, |s| s.offset as f32) };
-                let (offset, pinned) = v.locate(raw, held);
-                v.anchor = if pinned || v.passed() || v.no_anchor { None } else { v.first_visible(offset.min(v.max_offset()), |_| true) };
-            }
-        }
-
         let room = Size {
             width: if fits_w { AvailableSpace::MaxContent } else { AvailableSpace::Definite(viewport.0) },
             height: if fits_h { AvailableSpace::MaxContent } else { AvailableSpace::Definite(viewport.1) },
         };
+        prev_above_fit.clear();
         let mut above_fit_styles = prev_above_fit;
-        above_fit_styles.clear();
         let mut needs_virtual_commit = false;
 
         for attempt in 0..2 {
@@ -335,7 +370,9 @@ impl RuntimeCore {
                     && !seq_cols_h_changed
                     && (!width_sensitive || new_w == old_w)
                 {
-                    if needs_inline && (new_w != old_w || nodes[i].local.h != old_local.h) {
+                    // Inline children are detached from Taffy so `place()` resets them to `(0, 0)`:
+                    // always re-place them, even when the enclosing paragraph's size stayed fixed.
+                    if needs_inline {
                         inline::place_inline_children(&mut taffy, &mut self.text, nodes, i, scale);
                     }
                     continue;
@@ -417,9 +454,9 @@ impl RuntimeCore {
             }
         }
 
-        if has_virtuals {
+        if has_virtual_lists || has_virtual_items {
             let mut m = self.light_measurement(app, content_sizing, content_limits);
-            let retry = m.measure_virtuals(&all_nodes[..present_len], false, None);
+            let retry = has_virtual_lists && m.measure_virtuals(&all_nodes[..present_len], false, None);
             if retry || m.windows_move() {
                 needs_virtual_commit = true;
             }
@@ -479,29 +516,42 @@ impl RuntimeCore {
             }
         }
 
-        // Sync only changed node frames directly into Scene.
+        // Sync only changed node frames (and direct children of growth-row virtual lists whose
+        // `before` spacer shifted) so unrelated in-flight frame springs stay untouched.
         for i in 0..present_len {
             let n = &all_nodes[i];
             if n.has_live_rect() {
                 continue;
             }
             let mut scene_rect = n.local;
-            if has_virtuals
+            let mut before_changed = false;
+            if has_virtual_lists
                 && let Some(p) = n.parent
                 && let Some(v) = self.commit.virtuals.get(&all_nodes[p].path)
                 && v.uses_growth_rows()
             {
                 scene_rect.y -= v.before;
+                before_changed = prev_before
+                    .iter()
+                    .find(|(path, _)| path == &all_nodes[p].path)
+                    .is_none_or(|&(_, old_b)| old_b.to_bits() != v.before.to_bits());
             }
-            if scene_rect != prev[i].0 || has_virtuals {
+            if n.local != prev[i].0 || before_changed {
                 self.scene.land_frame(n.id, scene_rect);
             }
         }
 
-        // Land bottom-follow slack on scroll viewports so `stick_bottom` tracks without lag.
+        // Land bottom-follow slack only on scroll viewports whose own box or direct content changed.
         if !self.scroll.scrolls.is_empty() {
             for i in 0..present_len {
-                if all_nodes[i].scroll.is_some()
+                if all_nodes[i].scroll.is_none() {
+                    continue;
+                }
+                let moved = all_nodes[i].local != prev[i].0
+                    || (i + 1..present_len)
+                        .take_while(|&j| all_nodes[j].parent.is_some_and(|p| p >= i))
+                        .any(|j| all_nodes[j].parent == Some(i) && all_nodes[j].local != prev[j].0);
+                if moved
                     && let Some(st) = self.scroll.scrolls.get_mut(&all_nodes[i].id)
                 {
                     st.slack = scroll_bottom::Slack::landed(viewport);
@@ -523,13 +573,14 @@ impl RuntimeCore {
         // in place and stay within the stale cache byte budget.
         self.text.end_commit();
         self.commit.text_epoch = self.text.text_epoch();
-        // Notify AccessKit and idle-paint stamp of updated layout/text geometry.
+        // Notify AccessKit, idle-paint stamp, and `El::cache()` layers of updated layout geometry.
         self.frame.live_text_gen = self.frame.live_text_gen.wrapping_add(1);
+        self.frame.live_layout_gen = self.frame.live_layout_gen.wrapping_add(1);
 
-        LiveSizeResult { relaid_out: true, needs_virtual_commit }
+        LiveSizeResult { relaid_out: true, needs_virtual_commit, layout_reads_moved: false }
     }
 
-    /// Zero-allocation `Measurement` view used only for `place`, `fit_anchored`,
+    /// Zero-allocation `Measurement` view used only for `anchor_virtuals`, `place`, `fit_anchored`,
     /// `measure_virtuals`, and `windows_move` during in-place live resizing.
     fn light_measurement<'a>(
         &'a mut self,
@@ -573,6 +624,7 @@ impl RuntimeCore {
             titlebar: self.titlebar_set(),
             commits: self.commit.commits,
             clock: self.clock,
+            live_clock: &self.frame.live_clock,
             app,
             viewport: self.viewport,
             window_size: self.cx_window_size(),
@@ -625,3 +677,6 @@ impl RuntimeCore {
 #[cfg(test)]
 #[path = "live_size_tests.rs"]
 mod tests;
+#[cfg(test)]
+#[path = "live_size_review_tests.rs"]
+mod review_tests;

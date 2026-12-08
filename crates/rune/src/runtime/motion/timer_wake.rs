@@ -120,6 +120,7 @@ pub(crate) struct FrameState {
     /// Incremented once per frame when `latch_live` mutates an in-scene, non-secure `LiveText`
     /// in place without a commit, so accessibility stamps notice in O(1).
     pub(crate) live_text_gen: u64,
+    pub(in crate::runtime) live_layout_gen: u64,
     pub(in crate::runtime) live_size_patches: Vec<commit::live_size::LiveSizePatch>,
     pub(in crate::runtime) live_size_prev: Vec<(MRect, [f32; 4])>,
     pub(in crate::runtime) live_size_springs: bool,
@@ -171,6 +172,7 @@ impl FrameState {
             live_subscriptions: HashMap::default(),
             live_only_skips: 0,
             live_text_gen: 0,
+            live_layout_gen: 0,
             live_size_patches: Vec::new(),
             live_size_prev: Vec::new(),
             live_size_springs: false,
@@ -351,7 +353,7 @@ impl FrameState {
 
     pub(in crate::runtime) fn rest(&mut self) {
         crate::runtime::rest::shrink_map(&mut self.live_subscriptions, 16);
-        crate::runtime::rest::shrink_clear(&mut self.live_size_patches, 8);
+        crate::runtime::rest::shrink_vec(&mut self.live_size_patches, 8);
         crate::runtime::rest::shrink_clear(&mut self.live_size_prev, 64);
     }
 

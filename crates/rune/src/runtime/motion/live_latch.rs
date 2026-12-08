@@ -507,7 +507,7 @@ impl timer_wake::FrameState {
                                 LatchOp::Snap(b) | LatchOp::Set(b) | LatchOp::Moving { to: b, .. } | LatchOp::Pulse { rest: b, .. } => b,
                             };
                             if let Some(v) = sanitize(f32::decode(bits)) {
-                                self.live_size_patches.push(super::super::commit::live_size::LiveSizePatch { node: i, is_height, value: v });
+                                self.live_size_patches.push(super::super::commit::live_size::LiveSizePatch { id: node.id, is_height, value: v });
                             }
                         } else {
                             let prop = if is_height { P_LIVE_H } else { P_LIVE_W };
@@ -524,7 +524,7 @@ impl timer_wake::FrameState {
                                 );
                                 self.live_size_springs = true;
                                 if let Some(v) = scene.get(node.id, prop).and_then(sanitize) {
-                                    self.live_size_patches.push(super::super::commit::live_size::LiveSizePatch { node: i, is_height, value: v });
+                                    self.live_size_patches.push(super::super::commit::live_size::LiveSizePatch { id: node.id, is_height, value: v });
                                 }
                             }
                         }

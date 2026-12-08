@@ -554,6 +554,8 @@ impl Measurement<'_> {
                     path_ids: &mut *self.path_ids,
                     next_id: &mut *self.next_id,
                     foreground: self.defaults.foreground,
+                    live_clock: Some((self.live_clock, self.clock)),
+                    lands: tx.commit.lands(),
                     missed_virtual_memo: false,
                 };
                 let (root_id, _) = flatten::flatten_with_buf(

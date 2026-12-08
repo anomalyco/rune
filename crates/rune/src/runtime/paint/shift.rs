@@ -174,6 +174,7 @@ pub(super) fn note_painted(rt: &mut RuntimeCore, i: usize, info: ShiftNode) {
     }
 
     let inner_clip = n.vis.clip.is_some()
+        || n.scroll.is_some()
         || n.elided.is_some()
         || n.text.as_ref().is_some_and(|t| t.truncate || t.truncate_fade || t.cold.live.is_some());
     let mut flags = 0u8;
@@ -211,7 +212,7 @@ pub(super) fn fold_into_parent(nodes: &[Node], shift: &mut [ShiftRec], rec: Pain
     parent.bounds = union_bounds(parent.bounds, child.bounds);
     parent.cull = union_bounds(parent.cull, child.cull);
     parent.flags |= child.flags & (ANY_SEEN | INNER_CLIP | INNER_HOVER | CLIP_HIT | HAS_HIT);
-    if nodes[p].vis.clip.is_some() && (child.flags & HAS_HIT) != 0 {
+    if (nodes[p].vis.clip.is_some() || nodes[p].scroll.is_some()) && (child.flags & HAS_HIT) != 0 {
         parent.flags |= CLIP_HIT;
     }
     parent.flags &= child.flags | !(SHIFT_VIS | SHIFT_OFF);
@@ -256,6 +257,7 @@ pub(super) fn plan(
     };
     let clip_axes = super::reclip::changed_axes(old_outer_clip, pinh.clip, old_outer_paint_clip, pinh.paint_clip);
     let clip_changed = clip_axes != 0;
+    if clip_changed && super::reclip::blocked_by_sticky(rt, i) { return None; }
     let ddx = pinh.dx - sr.origin[0];
     let ddy = pinh.dy - sr.origin[1];
     if (ddx == 0.0 && ddy == 0.0 && !clip_changed) || !ddx.is_finite() || !ddy.is_finite() {
@@ -335,7 +337,7 @@ pub(super) fn plan(
         }
         ShiftMode::Offscreen
     } else {
-        if (sr.flags & SHIFT_VIS) == 0 {
+        if (sr.flags & SHIFT_VIS) == 0 || (clip_changed && super::reclip::blocked_by_mask_or_fade(pcold)) {
             return None;
         }
         if (sr.flags & INNER_CLIP) != 0 {
@@ -363,11 +365,11 @@ pub(super) fn plan(
         }
         if let Some((mask, radii)) = pcold.rounded {
             let e = radii.map(crate::render::corner_extent);
-            if ddx != 0.0 || (clip_axes & 1) != 0 {
+            if ddx != 0.0 {
                 safe[0] = safe[0].max(mask[0] + e[0].max(e[3]));
                 safe[2] = safe[2].min(mask[2] - e[1].max(e[2]));
             }
-            if ddy != 0.0 || (clip_axes & 2) != 0 {
+            if ddy != 0.0 {
                 safe[1] = safe[1].max(mask[1] + e[0].max(e[1]));
                 safe[3] = safe[3].min(mask[3] - e[2].max(e[3]));
             }
@@ -616,7 +618,7 @@ pub(super) fn copy_shifted(rt: &mut RuntimeCore, i: usize, o: usize, end: usize,
                 let n = &rt.tree.nodes[idx];
                 let mut pc = if d == 0 { plan.outer_paint_clip } else { rt.paint.inh_scratch[n.parent.unwrap()].paint_clip };
                 let lc = if d == 0 { plan.outer_clip } else { rt.paint.inh_scratch[n.parent.unwrap()].clip };
-                if n.vis.clip.is_some() {
+                if n.vis.clip.is_some() || n.scroll.is_some() {
                     let nr = [new_drawn[0] * s, new_drawn[1] * s, (new_drawn[0] + new_drawn[2]) * s, (new_drawn[1] + new_drawn[3]) * s];
                     pc = intersect(nr, pc);
                 }
@@ -780,6 +782,7 @@ pub(super) fn check_shifted(rt: &mut RuntimeCore, r: usize, o: usize, plan: Shif
         });
         if sticky_differ { differ.push("sticky frames"); }
     }
+    if plan.clip_changed && plan.mode == ShiftMode::Visible && super::reclip::visible_inh_clips_differ(&rt.paint.inh_scratch[r..r + len], &k.inh[o..o + len], plan.old_outer_clip, plan.outer_clip, plan.old_outer_paint_clip, plan.outer_paint_clip, (plan.flags & INNER_CLIP) != 0, plan.shift_x, plan.shift_y) { differ.push("inh clips"); }
     if rt.hit.overlay_hits[range(now.overlay)] != k.overlay[range(was.overlay)] { differ.push("overlay hits"); }
     if now.glyphs[1] - now.glyphs[0] != was.glyphs[1] - was.glyphs[0] { differ.push("glyph count"); }
     if k.pages[range(now.pages)] != k.prev_pages[range(was.pages)] { differ.push("atlas pages"); }

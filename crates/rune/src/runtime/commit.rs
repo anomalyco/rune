@@ -40,7 +40,7 @@ macro_rules! measurement {
             defaults: $core.commit.defaults.clone(),
             titlebar: $core.titlebar_set(),
             commits: $core.commit.commits,
-            clock: $core.clock,
+            clock: $core.clock, live_clock: &$core.frame.live_clock,
             $($rest)*
         }
     };
@@ -658,7 +658,7 @@ pub(super) struct Measurement<'a> {
     pub(super) layout_reads: layout_read::LayoutReads,
     pub(super) released_layouts: &'a mut Vec<Option<(NodeId, crate::text::LayoutId)>>,
     pub(super) panic: &'a mut panic_recovery::PanicRecovery,
-    pub(super) keyboard_cues: bool, pub(super) clock: f64,
+    pub(super) keyboard_cues: bool, pub(super) clock: f64, pub(super) live_clock: &'a Arc<()>,
 }
 
 /// Owned result of completed measurement. Scene mutation consumes this once; retries never

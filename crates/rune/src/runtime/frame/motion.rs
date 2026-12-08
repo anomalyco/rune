@@ -70,7 +70,24 @@ impl RuntimeCore {
         self.step_scroll_by(step as f32, true);
     }
 
-    pub(in crate::runtime) fn step_motion(&mut self, app: &dyn ViewDriver, dt: f64, instant_scroll: bool) -> bool {
+    fn finish_live_size_in_motion(
+        &mut self,
+        app: &mut dyn AppDriver,
+        res: commit::live_size::LiveSizeResult,
+        animating: &mut bool,
+        sources: &mut u16,
+    ) -> bool {
+        if res.needs_virtual_commit {
+            self.commit_virtual_scroll(app, &Tx::default());
+        }
+        if res.layout_reads_moved {
+            *animating = true;
+            *sources |= AnimSource::LIVE;
+        }
+        res.relaid_out || res.needs_virtual_commit
+    }
+
+    pub(in crate::runtime) fn step_motion(&mut self, app: &mut dyn AppDriver, dt: f64, instant_scroll: bool) -> bool {
         self.motion.loops_stepped();
         let step = dt * self.time_scale as f64;
         self.motion.begin_slack_step(step as f32);
@@ -98,11 +115,8 @@ impl RuntimeCore {
         }
         if self.frame.live_size_springs {
             let anim_size = self.apply_animated_live_sizes(app);
-            if anim_size.relaid_out {
+            if self.finish_live_size_in_motion(app, anim_size, &mut animating, &mut sources) {
                 self.scene.present();
-            }
-            if anim_size.needs_virtual_commit {
-                self.commit.relayout = true;
             }
         }
         land_group_fades(&mut self.scene, &mut self.tree.nodes, &self.tree.node_index);
@@ -119,6 +133,8 @@ impl RuntimeCore {
                 animating = true;
                 waits = None;
             }
+            let gate_size = self.apply_live_sizes(app);
+            self.finish_live_size_in_motion(app, gate_size, &mut animating, &mut sources);
             self.scene.present();
         }
         let mut source = |on: bool, bit: u16| { if on { sources |= bit; } on };
@@ -139,6 +155,13 @@ impl RuntimeCore {
             let took = self.take_live_wake();
             let live = self.latch_live(took);
             if live { sources |= AnimSource::LIVE; }
+            let scroll_size = self.apply_live_sizes(app);
+            if scroll_size.needs_virtual_commit {
+                self.commit_virtual_scroll(app, &Tx::default());
+            }
+            if scroll_size.layout_reads_moved {
+                sources |= AnimSource::LIVE;
+            }
             let running = self.scene.store().running();
             waits = running.then(|| self.scene.store().waiting_until()).flatten();
             if running && waits.is_none() { sources |= AnimSource::TRACKS; } else { sources &= !AnimSource::TRACKS; }

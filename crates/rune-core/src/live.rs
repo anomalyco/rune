@@ -45,6 +45,11 @@ impl Linear {
         starts.push((clock, now));
         now
     }
+    fn peek_start(&self, clock: &Arc<()>, now: f64) -> f64 {
+        let starts = lock_unpoisoned(&self.starts);
+        let clock = Arc::downgrade(clock);
+        starts.iter().find(|(c, _)| c.ptr_eq(&clock)).map_or(now, |&(_, s)| s)
+    }
     fn sample(&self, to: u128, elapsed: f64) -> (u128, bool) {
         let t = if self.duration == 0.0 { 1.0 } else { (elapsed / self.duration).clamp(0.0, 1.0) };
         if t >= 1.0 { return (to, false); }
@@ -459,6 +464,21 @@ impl Bound {
     /// Current resting scalar value for a non-tween `f32` binding, without advancing `seen`.
     pub fn peek_f32(&self) -> Option<f32> {
         self.source.linear.is_none().then(|| f32::decode(self.source.value.load(Ordering::Acquire)))
+    }
+    /// Current scalar value for an `f32` binding, sampling linear tweens at `now` without
+    /// mutating start times or advancing `seen`.
+    pub fn peek_f32_at(&self, clock: &Arc<()>, now: f64) -> f32 {
+        let bits = self.source.value.load(Ordering::Acquire);
+        if let Some(linear) = &self.source.linear {
+            let (sampled, _) = linear.sample(bits, now - linear.peek_start(clock, now));
+            return f32::decode(sampled);
+        }
+        f32::decode(bits)
+    }
+    /// Whether this binding is backed by a linear [`Tween`].
+    #[inline]
+    pub fn is_tween(&self) -> bool {
+        self.source.linear.is_some()
     }
     pub fn read(&mut self, clock: &Arc<()>, now: f64) -> (Option<LatchOp>, bool) {
         let mut seq = self.source.seq.load(Ordering::Acquire);
