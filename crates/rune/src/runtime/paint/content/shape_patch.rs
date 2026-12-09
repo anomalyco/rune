@@ -148,6 +148,13 @@ impl PaintFastState {
         crate::runtime::rest::shrink_clear(&mut self.splice_scratch, 32);
     }
 
+    pub(in crate::runtime) fn release_hidden(&mut self) {
+        self.idle_stamp = None;
+        self.pending_shape_slot = None;
+        self.shape_slots = Vec::new();
+        self.splice_scratch = Vec::new();
+    }
+
     fn upsert_slot(&mut self, slot: VersionedShapeSlot) {
         if let Some(existing) = self.shape_slots.iter_mut().find(|s| s.node_id == slot.node_id) {
             *existing = slot;

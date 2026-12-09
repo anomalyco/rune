@@ -123,3 +123,33 @@ pub(super) fn near_coord(a: f32, b: f32, ref_mag: f32) -> bool {
 pub(super) fn near_rect(a: [f32; 4], b: [f32; 4], ref_r: [f32; 4], pow2: bool) -> bool {
     if pow2 { (0..4).all(|e| a[e].is_finite() && a[e] == b[e]) } else { (0..4).all(|e| near_coord(a[e], b[e], ref_r[e])) }
 }
+
+impl super::PaintKeep {
+    /// Drops all retained paint-keep swap arenas, records, and scratch buffers when the window
+    /// releases its GPU while hidden (`RuntimeCore::release_hidden`), preserving frame/cycle
+    /// counters and debug/test verification flags.
+    pub(in crate::runtime) fn release_hidden(&mut self) {
+        let frame = self.frame;
+        let mut cycles = std::mem::take(&mut self.cycles);
+        cycles.rest();
+        #[cfg(debug_assertions)]
+        let (check_mismatches, verify_mismatches, strict_check) =
+            (self.check_mismatches, self.verify_mismatches, self.strict_check);
+        #[cfg(test)]
+        let (force_copy, allow_check_mismatch) = (self.force_copy, self.allow_check_mismatch);
+        *self = Self::default();
+        self.frame = frame;
+        self.cycles = cycles;
+        #[cfg(debug_assertions)]
+        {
+            self.check_mismatches = check_mismatches;
+            self.verify_mismatches = verify_mismatches;
+            self.strict_check = strict_check;
+        }
+        #[cfg(test)]
+        {
+            self.force_copy = force_copy;
+            self.allow_check_mismatch = allow_check_mismatch;
+        }
+    }
+}

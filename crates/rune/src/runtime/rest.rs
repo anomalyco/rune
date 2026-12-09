@@ -347,6 +347,17 @@ impl hit::HitState {
         self.clear_disabled_cursor_cache();
         self.clear_grids();
     }
+
+    pub(super) fn release_hidden(&mut self) {
+        self.hits = Vec::new();
+        self.wheel_hits = Vec::new();
+        self.overlay_hits = Vec::new();
+        self.help_hits = Vec::new();
+        self.help_held = None;
+        self.drop_hits = Vec::new();
+        self.clear_disabled_cursor_cache();
+        self.clear_grids();
+    }
 }
 
 impl requests::ScrollTables {
@@ -446,6 +457,37 @@ impl RuntimeCore {
         self.text.release_masks();
         self.paint.text_quads.clear();
         self.paint.gradient_glyphs.clear();
+    }
+
+    /// Releases CPU glyph/icon/image atlas backing stores and rest-retained text, layout, paint,
+    /// and hit-test caches when a closed/hidden window drops its GPU (`Host::release`,
+    /// `release_gpu_when_closed`). Preserves node identities, focus, scroll offsets, editing
+    /// state, scene tracks, and background timers/wakes, and marks the view dirty so the next
+    /// `build_for_show()` or visible frame rebuilds and re-uploads cleanly on reopen.
+    pub(crate) fn release_hidden(&mut self) {
+        self.drop_images();
+        for node in &mut self.tree.nodes {
+            if node.has_text() {
+                node.set_text_layout(None);
+                node.set_text_epoch(0);
+            }
+        }
+        self.tree.spare_nodes = Vec::new();
+        self.tree.built_ids = Vec::new();
+        self.tree.built = false;
+        self.instances = Vec::new();
+        self.marks = Vec::new();
+        self.surfaces = Vec::new();
+        self.motion.clear_flights();
+        self.text.release_hidden();
+        self.paint.release_hidden();
+        self.hit.release_hidden();
+        self.commit.clear_memo();
+        self.commit.layout = LayoutEngine::with_capacity(0);
+        self.commit.rest();
+        self.commit.dirty = true;
+        self.commit.relayout = true;
+        self.tree.sync_nodes_gauge();
     }
 
     fn shrink_frame_tables(&mut self, idle_rest: bool) {

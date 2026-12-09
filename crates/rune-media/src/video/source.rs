@@ -94,7 +94,7 @@ impl MediaStream {
     }
 
     /// The whole stream.
-    #[cfg_attr(not(any(target_os = "macos", all(target_arch = "wasm32", target_os = "unknown", feature = "web-video"))), allow(dead_code))]
+    #[cfg_attr(not(any(all(target_os = "macos", feature = "macos-media"), all(target_arch = "wasm32", target_os = "unknown", feature = "web-video"))), allow(dead_code))]
     pub(crate) fn read_to_end(&self) -> io::Result<Vec<u8>> {
         let len = self.len();
         let mut out = vec![0u8; usize::try_from(len).map_err(|_| io::Error::other("media stream is too long"))?];
@@ -110,7 +110,7 @@ impl MediaStream {
         Ok(out)
     }
 
-    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    #[cfg_attr(not(all(target_os = "macos", feature = "macos-media")), allow(dead_code))]
     pub(crate) fn byte_stream(&self) -> &Arc<dyn ByteStream> {
         &self.stream
     }

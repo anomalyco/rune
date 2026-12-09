@@ -65,6 +65,12 @@ impl AnyWindowSpec {
     #[cfg_attr(not(any(feature = "tooling", debug_assertions)), allow(dead_code))]
     pub(crate) fn is_overlay(&self) -> bool { self.0.is_overlay() }
 
+    /// Whether this window (or any attached secondary window/overlay) creates or prewarms a
+    /// native surface at launch rather than starting completely windowless.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg_attr(any(target_os = "android", target_os = "ios"), allow(dead_code))]
+    pub(crate) fn opens_at_launch(&self) -> bool { self.0.opens_at_launch() }
+
     /// Wraps a native [`OverlayHost`](crate::overlay::OverlayHost) for headless hosting.
     #[cfg(not(target_arch = "wasm32"))]
 #[cfg_attr(not(any(feature = "tooling", debug_assertions)), allow(dead_code))]
@@ -200,6 +206,9 @@ trait ErasedWindow {
     #[cfg(not(target_arch = "wasm32"))]
     fn collect_service_messages(&self, _out: &mut Vec<String>) {}
     #[cfg(not(target_arch = "wasm32"))]
+    #[cfg_attr(any(target_os = "android", target_os = "ios"), allow(dead_code))]
+    fn opens_at_launch(&self) -> bool;
+    #[cfg(not(target_arch = "wasm32"))]
     fn start(self: Box<Self>, inherited: crate::tooling::Args, cx: crate::window::Start<'_>) -> Option<Box<dyn crate::window::AnyHost>>;
     #[cfg(any(target_os = "android", test))]
     fn wants_mobile_prewarm(&self, env_cpu_first: Option<&str>) -> bool;
@@ -238,6 +247,8 @@ impl<S: 'static> ErasedWindow for Erased<S> {
             win.collect_service_messages(out);
         }
     }
+    #[cfg(not(target_arch = "wasm32"))]
+    fn opens_at_launch(&self) -> bool { self.spec.app.opens_at_launch() }
     fn into_shared_any(self: Box<Self>) -> Result<Box<dyn std::any::Any>, Box<dyn ErasedWindow>> { Err(self) }
     fn take_windows(&mut self) -> Vec<AnyWindowSpec> { std::mem::take(&mut self.spec.app.windows) }
     #[cfg_attr(not(any(feature = "tooling", debug_assertions)), allow(dead_code))]
@@ -346,6 +357,8 @@ struct ErasedShared<S: 'static> {
 
 impl<S: 'static> ErasedWindow for ErasedShared<S> {
     fn key(&self) -> &str { &self.spec.key }
+    #[cfg(not(target_arch = "wasm32"))]
+    fn opens_at_launch(&self) -> bool { self.spec.options.visible }
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     fn reject(self: Box<Self>, reason: String) {
         self.handle.mark_closed(Some(reason));
@@ -437,6 +450,8 @@ struct ErasedOverlay(crate::overlay::OverlayHost);
 #[cfg_attr(not(any(feature = "tooling", debug_assertions)), allow(dead_code))]
 impl ErasedWindow for ErasedOverlay {
     fn key(&self) -> &str { self.0.name() }
+    #[cfg(not(target_arch = "wasm32"))]
+    fn opens_at_launch(&self) -> bool { crate::overlay::PendingOverlay::opens_at_launch(&self.0) }
     fn reject(self: Box<Self>, reason: String) { self.0.reject_headless(reason); }
     fn is_overlay(&self) -> bool { true }
     fn into_shared_any(self: Box<Self>) -> Result<Box<dyn std::any::Any>, Box<dyn ErasedWindow>> { Err(self) }
