@@ -462,19 +462,11 @@ impl Renderer {
         if let Some(next) = step_budget_sync(&mut self.layers.budget_sync, self.layers.cache_budget, bpp) {
             self.layers.cache_budget = next;
         }
-        // `layer_format()` is 4 B/px (SDR) or 8 B/px (HDR), so `spare_cap <= SPARE_BYTES`.
         let spare_cap = spare_bytes_for_bpp(bpp);
-        let mut parked = false;
         while self.layers.targets.len() > self.layers.plan.len() {
-            if let Some(t) = self.layers.targets.pop().flatten()
-                && Self::target_bytes(&t) <= spare_cap
-            {
-                self.layers.park(t);
-                parked = true;
+            if let Some(t) = self.layers.targets.pop().flatten() {
+                self.layers.park(t, spare_cap);
             }
-        }
-        if parked {
-            self.layers.trim_spare(spare_cap);
         }
         self.layers.targets.resize_with(self.layers.plan.len(), || None);
         if !self.layers.plan.is_empty() || !self.layers.retained.is_empty() {

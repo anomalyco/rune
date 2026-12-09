@@ -638,6 +638,8 @@ fn sdr_layer_opacity_gamma_and_sdr_hdr_format_switch() {
 fn cached_target_count_cap_prevents_descriptor_exhaustion() {
     let Some(gpu) = Gpu::test_headless() else { return };
     let mut renderer = Renderer::new(&gpu.device, OFFSCREEN_FORMAT);
+    // Raise byte budget above 32 MiB so MAX_RETAINED_TARGETS = 1,024 is the active limiter on SDR.
+    renderer.set_cache_budget(64 * 1024 * 1024);
     let mut atlas = crate::text::TextSystem::default().atlas;
     let target = crate::render::Offscreen::new(&gpu.device, 256, 256);
 
@@ -940,17 +942,19 @@ fn sdr_and_hdr_default_layer_budgets_scale_with_bpp_and_preserve_override() {
     renderer.prepare(&gpu.device, &gpu.queue, &mut atlas, &[], (64, 64));
     assert_eq!(renderer.cache_budget(), 32 * 1024 * 1024);
 
-    // 4. Explicit set_cache_budget override is preserved across SDR <-> HDR format switches.
+    // 4. Default budget is accurate immediately on construction and format switches before prepare().
     let mut custom = Renderer::new(&gpu.device, wgpu::TextureFormat::Bgra8Unorm);
-    let override_bytes = 12 * 1024 * 1024;
-    custom.set_cache_budget(override_bytes);
+    assert_eq!(custom.cache_budget(), 16 * 1024 * 1024);
+    // Explicit override equal to DEFAULT_CACHE_BUDGET (32 MiB) before first SDR prepare must stick.
+    custom.set_cache_budget(DEFAULT_CACHE_BUDGET);
     custom.prepare(&gpu.device, &gpu.queue, &mut atlas, &[], (64, 64));
-    assert_eq!(custom.cache_budget(), override_bytes);
-    custom.set_format(&gpu.device, wgpu::TextureFormat::Rgba16Float);
-    custom.prepare(&gpu.device, &gpu.queue, &mut atlas, &[], (64, 64));
-    assert_eq!(custom.cache_budget(), override_bytes);
-    custom.set_format(&gpu.device, wgpu::TextureFormat::Bgra8Unorm);
-    custom.prepare(&gpu.device, &gpu.queue, &mut atlas, &[], (64, 64));
-    assert_eq!(custom.cache_budget(), override_bytes);
+    assert_eq!(custom.cache_budget(), DEFAULT_CACHE_BUDGET);
+    // Explicit override equal to SDR default (16 MiB) must stick across SDR -> HDR switch.
+    let mut pinned = Renderer::new(&gpu.device, wgpu::TextureFormat::Bgra8Unorm);
+    pinned.prepare(&gpu.device, &gpu.queue, &mut atlas, &[], (64, 64));
+    pinned.set_cache_budget(16 * 1024 * 1024);
+    pinned.set_format(&gpu.device, wgpu::TextureFormat::Rgba16Float);
+    assert_eq!(pinned.cache_budget(), 16 * 1024 * 1024);
+    pinned.prepare(&gpu.device, &gpu.queue, &mut atlas, &[], (64, 64));
+    assert_eq!(pinned.cache_budget(), 16 * 1024 * 1024);
 }
-
