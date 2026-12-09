@@ -6,7 +6,7 @@ use crate::{
     TextStyle, col, el, row, text, text_input,
 };
 
-const DT: f32 = 1.0 / 60.0;
+const DT: f64 = 1.0 / 60.0;
 
 fn assert_layout_parity<S: 'static>(rt_iso: &Runtime<S>, rt_full: &Runtime<S>, label: &str) {
     let iso_nodes = &rt_iso.core().tree.nodes;
