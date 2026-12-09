@@ -39,7 +39,7 @@ fn outline_glyph(mode: f32) -> Instance {
 fn collect_draws(
     kinds: &[RunKind],
     span: std::ops::Range<u32>,
-    pinned: Option<[bool; 6]>,
+    pinned: Option<[bool; super::variant::PINNED_SLOTS]>,
     lcd_pass: bool,
     force_split: bool,
 ) -> (bool, Vec<(std::ops::Range<u32>, RunPipeline)>) {
