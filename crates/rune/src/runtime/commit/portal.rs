@@ -648,5 +648,9 @@ impl RuntimeCore {
 mod tests;
 
 #[cfg(test)]
+#[path = "portal_lifecycle_tests.rs"]
+mod lifecycle_tests;
+
+#[cfg(test)]
 #[path = "portal_regression_tests.rs"]
 mod regression_tests;
