@@ -105,18 +105,28 @@ impl RuntimeCore {
         true
     }
 
-    /// Before `apply` mutates `self.scene` and replaces `self.tree.nodes`: if the held press's
-    /// path left `nodes` only because a sibling shifted an unkeyed ancestor's index, returns its
-    /// unique new path so the press follows the element across the commit.
+    /// Before `apply` mutates `self.scene` and replaces `self.tree.nodes`: if the held press's or
+    /// active `on_long_press_drag`'s path left `nodes` only because a sibling shifted an unkeyed
+    /// ancestor's index, returns its unique new path so the gesture follows the element across
+    /// the commit.
     pub(in crate::runtime) fn rebound_press_path(&self, nodes: &[Node]) -> Option<String> {
-        let held = self.pointer.press.held()?;
-        if nodes.iter().any(|n| n.path == held.path) { return None; }
-        let (is_drag, button) = (held.drag_handler.is_some(), held.button);
+        let (old_path, long_press_drag, is_drag, button) = if let Some(held) = self.pointer.press.held() {
+            (held.path.as_str(), false, held.drag_handler.is_some(), held.button)
+        } else if let Some(path) = self.pointer.long_press.active_drag_path() {
+            (path, true, false, crate::PointerButton::Primary)
+        } else {
+            return None;
+        };
+        if nodes.iter().any(|n| n.path == old_path) { return None; }
         let matches = |n: &Node| {
-            selectable::same_keyed_path(&held.path, &n.path)
-                && (!is_drag || (n.handlers.on_drag.is_some() && !self.drags_out(n)
-                    && (button == crate::PointerButton::Primary
-                        || n.handlers.gestures.as_ref().is_some_and(|g| g.buttons & button.bit() != 0))))
+            selectable::same_keyed_path(old_path, &n.path)
+                && if long_press_drag {
+                    n.handlers.long_press.as_deref().is_some_and(|s| s.on_drag.is_some())
+                } else {
+                    !is_drag || (n.handlers.on_drag.is_some() && !self.drags_out(n)
+                        && (button == crate::PointerButton::Primary
+                            || n.handlers.gestures.as_ref().is_some_and(|g| g.buttons & button.bit() != 0)))
+                }
         };
         let mut found = nodes.iter().filter(|n| matches(n));
         let next = found.next()?;
