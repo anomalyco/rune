@@ -218,14 +218,13 @@ pub(super) fn read(pb: &NSPasteboard, all: bool) -> Option<ClipboardContent> {
         let image = if all { read_image(pb) } else { None };
         let files = if all { read_files(pb) } else { Vec::new() };
         let html = html.or_else(|| rtf.as_deref().and_then(|rtf| rtf_to_html(rtf)));
-        let has_forms = text.is_some() || html.is_some() || rtf.is_some() || image.is_some() || !files.is_empty();
         ClipboardContent::from_read_forms(ReadForms {
             text,
             html,
             rtf: rtf.map(|rtf| String::from_utf8_lossy(&rtf).into_owned()),
             image,
             files,
-            offered_types: if all && has_forms { available_formats(pb) } else { Vec::new() },
+            offered_types: if all { available_formats(pb) } else { Vec::new() },
             ..ReadForms::default()
         })
     })
@@ -485,5 +484,33 @@ mod tests {
         bomb.extend_from_slice(&[0x01, 0x01, 0x03, 0x00, 0x01, 0x00, 0x00, 0x00, 0xff, 0xff, 0x00, 0x00]);
         assert!(!tiff_dimensions_ok(&bomb));
         assert!(tiff_to_png(&bomb).is_none());
+    }
+
+    #[test]
+    fn read_all_preserves_offered_types_for_custom_and_undecoded_pasteboards() {
+        let Some(pb) = test_pasteboard::unique() else { return };
+        let custom_uti = "com.example.rune-offered-only";
+        let offer = ClipboardOffer::new().mime(custom_uti, b"payload".to_vec());
+        write_offer(&pb, &offer).unwrap();
+        assert!(read(&pb, false).is_none(), "all=false omits custom-only pasteboard");
+        let custom_only = read(&pb, true).expect("all=true preserves offered_types for custom-only pasteboard");
+        assert!(custom_only.is_empty());
+        assert!(!custom_only.has_plain());
+        assert!(custom_only.offered_types().iter().any(|t| t == custom_uti));
+        assert_eq!(custom_only.offered_types(), available_formats(&pb).as_slice());
+        assert!(custom_only.text_forms().is_none());
+        assert_eq!(read_format(&pb, custom_uti).as_deref(), Some(b"payload".as_slice()));
+
+        let undecoded_png = ClipboardOffer::new().mime(MIME_PNG, b"not-a-png".to_vec());
+        write_offer(&pb, &undecoded_png).unwrap();
+        assert!(read(&pb, false).is_none(), "all=false omits undecoded image pasteboard");
+        let bad_png = read(&pb, true).expect("all=true preserves offered_types when PNG decode fails");
+        assert!(bad_png.image().is_none());
+        assert!(bad_png.is_empty());
+        assert!(!bad_png.has_plain());
+        assert!(bad_png.offered_types().iter().any(|t| t == MIME_PNG));
+
+        pb.clearContents();
+        assert!(read(&pb, true).is_none(), "cleared pasteboard returns None");
     }
 }

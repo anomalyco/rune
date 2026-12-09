@@ -615,3 +615,160 @@ fn x11_atom_cache_caps_dynamic_entries_at_512_and_never_evicts_core_atoms() {
         assert_eq!(cache.get_name(1000 + kept), Some(name.as_str()));
     }
 }
+
+#[test]
+fn from_read_forms_preserves_offered_types_when_no_builtin_form_decoded() {
+    assert_eq!(ClipboardContent::from_read_forms(ReadForms::default()), None);
+
+    let custom = ClipboardContent::from_read_forms(ReadForms {
+        offered_types: vec!["image/webp".into(), "application/x-custom".into()],
+        ..ReadForms::default()
+    })
+    .expect("custom-only offered_types preserved");
+    assert_eq!(custom.text(), "");
+    assert!(custom.is_empty());
+    assert!(!custom.is_rich());
+    assert!(!custom.has_plain());
+    assert_eq!(custom.offered_types(), &["image/webp", "application/x-custom"]);
+    assert!(custom.text_forms().is_none());
+
+    let rejected = ClipboardContent::from_read_forms(ReadForms {
+        html: Some(String::new()),
+        rtf: Some("x".repeat(html::MAX_RICH_BYTES + 1)),
+        png: Some(b"not-a-png".to_vec()),
+        offered_types: vec![MIME_PNG.into(), MIME_HTML.into(), "text/rtf".into()],
+        ..ReadForms::default()
+    })
+    .expect("rejected built-in forms keep offered_types");
+    assert!(rejected.html().is_none());
+    assert!(rejected.rtf().is_none());
+    assert!(rejected.image().is_none());
+    assert!(rejected.is_empty());
+    assert!(!rejected.has_plain());
+    assert_eq!(rejected.offered_types(), &[MIME_PNG, MIME_HTML, "text/rtf"]);
+    assert!(rejected.text_forms().is_none());
+
+    let empty_text = ClipboardContent::from_read_forms(ReadForms {
+        text: Some(Zeroizing::new(String::new())),
+        offered_types: vec![MIME_TEXT_UTF8.into()],
+        ..ReadForms::default()
+    })
+    .expect("explicit empty plain text preserved");
+    assert!(empty_text.is_empty());
+    assert!(empty_text.has_plain(), "explicit empty text stays plain-pasteable");
+    assert_eq!(empty_text.offered_types(), &[MIME_TEXT_UTF8]);
+    assert!(empty_text.text_forms().is_some());
+}
+
+#[test]
+fn assemble_offered_content_preserves_offered_types_for_custom_and_undecoded_formats() {
+    let custom_types = vec!["image/webp".into(), "application/x-diagram".into()];
+    let mut queries = 0usize;
+    let custom = assemble_offered_content(custom_types.clone(), true, |_, _| {
+        queries += 1;
+        None
+    })
+    .expect("all=true keeps custom-only offered_types");
+    assert_eq!(queries, 0, "unrecognized MIME types are not eagerly fetched");
+    assert!(custom.is_empty());
+    assert!(!custom.has_plain());
+    assert_eq!(custom.offered_types(), &["image/webp", "application/x-diagram"]);
+    assert!(custom.text_forms().is_none());
+    assert_eq!(assemble_offered_content(custom_types, false, |_, _| None), None);
+
+    let bad_png = assemble_offered_content(vec![MIME_PNG.into()], true, |_, _| {
+        Some(b"corrupt".to_vec())
+    })
+    .expect("all=true keeps offered_types when PNG validation fails");
+    assert!(bad_png.image().is_none());
+    assert!(bad_png.is_empty());
+    assert!(!bad_png.has_plain());
+    assert_eq!(bad_png.offered_types(), &[MIME_PNG]);
+    assert_eq!(
+        assemble_offered_content(vec![MIME_PNG.into()], false, |_, _| unreachable!("PNG skipped when all=false")),
+        None
+    );
+
+    let bad_utf8 = assemble_offered_content(vec![MIME_TEXT_UTF8.into()], true, |_, _| {
+        Some(vec![0xff, 0xfe])
+    })
+    .expect("all=true keeps offered_types when UTF-8 decoding fails");
+    assert_eq!(bad_utf8.text(), "");
+    assert!(bad_utf8.is_empty());
+    assert!(!bad_utf8.has_plain());
+    assert_eq!(bad_utf8.offered_types(), &[MIME_TEXT_UTF8]);
+    assert!(bad_utf8.text_forms().is_none());
+    assert_eq!(
+        assemble_offered_content(vec![MIME_TEXT_UTF8.into()], false, |_, _| Some(vec![0xff, 0xfe])),
+        None
+    );
+}
+
+#[test]
+fn offered_only_clipboard_read_and_declined_paste_hook_preserve_selection() {
+    struct State {
+        edit: crate::TextEdit,
+        reads: Vec<(bool, Vec<String>)>,
+        hook_offered: Vec<Vec<String>>,
+        plain_pastes: Vec<String>,
+    }
+    fn view(s: &State, _: &mut crate::Cx<State>) -> El {
+        let field = crate::text_input(&s.edit, crate::TextStyle::new(14.0, 400.0))
+            .key("field")
+            .size(160.0, 32.0)
+            .on_edit(|s: &mut State| &mut s.edit)
+            .on_input_paste(|s: &mut State, content, _| {
+                s.hook_offered.push(content.offered_types().to_vec());
+                false
+            });
+        el().size(200.0, 60.0)
+            .on_paste(|s: &mut State, text, _| s.plain_pastes.push(text.to_owned()))
+            .child(field)
+    }
+
+    let mut edit = crate::TextEdit::new("keep");
+    edit.anchor = 0;
+    edit.focus = edit.text.len();
+    edit.focused = true;
+    let board = memory();
+    let mut rt = Runtime::new(
+        State { edit, reads: Vec::new(), hook_offered: Vec::new(), plain_pastes: Vec::new() },
+        view,
+        (200.0, 60.0),
+        Env::default(),
+    );
+    rt.use_clipboard(&board);
+    rt.frame(0.0);
+
+    board.set_offer(ClipboardOffer::new().mime(MIME_PNG, b"not-a-png".to_vec()));
+    assert!(board.text().is_none(), "undecoded PNG offer has no plain text");
+
+    rt.update(|_, tx| {
+        tx.read_clipboard(|s: &mut State, content, _| {
+            s.reads.push((content.is_empty(), content.offered_types().to_vec()));
+        });
+        tx.request_paste();
+    });
+    rt.frame(1.0 / 60.0);
+
+    assert_eq!(rt.state.reads, vec![(true, vec![MIME_PNG.to_owned()])]);
+    assert_eq!(rt.state.hook_offered, vec![vec![MIME_PNG.to_owned()]]);
+    assert_eq!(rt.state.edit.text, "keep", "declined hook must not overwrite selection with empty text");
+    assert_eq!((rt.state.edit.anchor, rt.state.edit.focus), (0, 4));
+    assert!(rt.state.plain_pastes.is_empty());
+
+    // Lazy custom format returning None also remains offered-only with no fabricated plain text.
+    board.set_offer(ClipboardOffer::new().mime_lazy("image/webp", || None));
+    assert!(board.text().is_none());
+    rt.update(|s, _| s.edit.focused = false);
+    rt.frame(2.0 / 60.0);
+    rt.update(|_, tx| {
+        tx.read_clipboard(|s: &mut State, content, _| {
+            s.reads.push((content.is_empty(), content.offered_types().to_vec()));
+        });
+        tx.request_paste();
+    });
+    rt.frame(3.0 / 60.0);
+    assert_eq!(rt.state.reads.last(), Some(&(true, vec!["image/webp".to_owned()])));
+    assert!(rt.state.plain_pastes.is_empty(), "plain root on_paste must not fire for offered-only content");
+}

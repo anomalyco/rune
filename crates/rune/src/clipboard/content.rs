@@ -36,6 +36,10 @@ pub struct ClipboardContent {
     custom: Vec<(String, Arc<[u8]>)>,
     offered_types: Vec<String>,
     pub(super) own_pills: bool,
+    /// True when the clipboard advertised types (`offered_types`) without any decoded form
+    /// (not even empty plain text). Keeps `has_plain()` false and `text_forms()` returning
+    /// `None` while `is_empty()` remains true.
+    offered_only: bool,
 }
 impl PartialEq for ClipboardContent {
     fn eq(&self, other: &Self) -> bool {
@@ -46,7 +50,7 @@ impl PartialEq for ClipboardContent {
 impl Eq for ClipboardContent {}
 
 /// Raw clipboard forms as a backend read them, before the size caps and image validation.
-#[cfg_attr(any(target_arch = "wasm32", target_os = "windows"), allow(dead_code))]
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
 #[derive(Default)]
 pub(crate) struct ReadForms {
     pub(crate) text: Option<Zeroizing<String>>,
@@ -67,15 +71,18 @@ impl ClipboardContent {
     /// Assembles clipboard content from raw forms, enforcing [`MAX_RICH_BYTES`](super::html::MAX_RICH_BYTES)
     /// for HTML and RTF and [`MAX_IMAGE_BYTES`] for a PNG image in one place.
     ///
-    /// `None` when the backend read no form at all; an empty text is still a form.
-    #[cfg_attr(any(target_arch = "wasm32", target_os = "windows"), allow(dead_code))]
+    /// `None` when the backend read no form and received no `offered_types`; an empty text is
+    /// still a form. When only `offered_types` is non-empty, returns an empty content carrying
+    /// those advertised types with `has_plain() == false` and `text_forms() == None`.
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     pub(crate) fn from_read_forms(forms: ReadForms) -> Option<Self> {
         let ReadForms { text, html, rtf, png, image, files, offered_types } = forms;
         let html = html.filter(|h| !h.is_empty() && h.len() <= super::html::MAX_RICH_BYTES);
         let rtf = rtf.filter(|r| !r.is_empty() && r.len() <= super::html::MAX_RICH_BYTES);
         let image = image.or_else(|| png.and_then(ClipboardImage::from_png));
         if text.is_none() && html.is_none() && rtf.is_none() && image.is_none() && files.is_empty() {
-            return None;
+            return (!offered_types.is_empty())
+                .then(|| Self::default().with_offered_types(offered_types).into_offered_only());
         }
         let mut content = Self::from(text.unwrap_or_default()).with_files(files);
         if let Some(html) = html { content = content.with_html(html); }
@@ -126,6 +133,10 @@ impl ClipboardContent {
         self.offered_types = types;
         self
     }
+    pub(crate) fn into_offered_only(mut self) -> Self {
+        self.offered_only = true;
+        self
+    }
     pub fn text(&self) -> &str { &self.text }
     pub fn html(&self) -> Option<&str> { self.html.as_deref().map(String::as_str) }
     pub fn rtf(&self) -> Option<&str> { self.rtf.as_deref().map(String::as_str) }
@@ -174,6 +185,9 @@ impl ClipboardContent {
     /// None when the image or files were all it had, so a paste of them alone changes nothing;
     /// genuinely empty text stays.
     pub(super) fn text_forms(mut self) -> Option<Self> {
+        if self.offered_only && !self.is_rich() {
+            return None;
+        }
         let had = !self.is_empty();
         self.image = None;
         self.files.clear();
@@ -182,9 +196,12 @@ impl ClipboardContent {
         (!had || !self.is_empty()).then_some(self)
     }
     /// Plain consumers (a field without an `on_input_paste`, a text `on_paste`) take it: it
-    /// has text, or nothing else. Rich-only content (an HTML clipboard with no plain text)
-    /// reaches only rich hooks, as before it reached no one.
-    pub(crate) fn has_plain(&self) -> bool { !self.text.is_empty() || !self.is_rich() }
+    /// has text, or nothing else (excluding offered-types-only reads that decoded no text form).
+    /// Rich-only content (an HTML clipboard with no plain text) reaches only rich hooks, as before
+    /// it reached no one.
+    pub(crate) fn has_plain(&self) -> bool {
+        !self.offered_only && (!self.text.is_empty() || !self.is_rich())
+    }
 }
 impl From<String> for ClipboardContent {
     fn from(text: String) -> Self { Self::new(text) }

@@ -435,29 +435,34 @@ impl Backend for arboard::Clipboard {
     fn content(&mut self, all: bool) -> Option<ClipboardContent> {
         general_pasteboard().and_then(|pb| macos::read(&pb, all))
     }
-    /// Text, HTML, and with `all` an image and files; RTF isn't read here. Windows and Linux
-    /// images come through arboard as pixels (Windows `PNG` or `CF_DIBV5`, Linux `image/png`),
-    /// encoded as PNG again.
+    /// Text, HTML, and with `all` an image, files, and (on Windows) advertised MIME formats; RTF
+    /// isn't read here. Windows and Linux images come through arboard as pixels (Windows `PNG` or
+    /// `CF_DIBV5`, Linux `image/png`), encoded as PNG again.
     #[cfg(not(target_os = "macos"))]
     fn content(&mut self, all: bool) -> Option<ClipboardContent> {
         let text = self.text();
         #[cfg(target_os = "windows")]
-        let html = super::windows::win32::read_html().or_else(|| self.get().html().ok()).filter(|h| !h.is_empty() && h.len() <= html::MAX_RICH_BYTES);
+        let html = super::windows::win32::read_html().or_else(|| self.get().html().ok());
         #[cfg(not(target_os = "windows"))]
-        let html = self.get().html().ok().filter(|h| !h.is_empty() && h.len() <= html::MAX_RICH_BYTES);
+        let html = self.get().html().ok();
         #[cfg(any(target_os = "windows", all(unix, not(any(target_os = "ios", target_os = "android")))))]
         let image = all.then(|| self.get_image().ok()).flatten()
             .and_then(|i| u32::try_from(i.width).ok().zip(u32::try_from(i.height).ok()).and_then(|(w, h)| ClipboardImage::from_rgba(w, h, &i.bytes)));
         #[cfg(not(any(target_os = "windows", all(unix, not(any(target_os = "ios", target_os = "android"))))))]
         let image: Option<ClipboardImage> = None;
         let files = if all { self.get().file_list().unwrap_or_default() } else { Vec::new() };
-        if text.is_none() && html.is_none() && image.is_none() && files.is_empty() { return None; }
-        let mut content = ClipboardContent::from(text.unwrap_or_default()).with_files(files);
-        if let Some(html) = html { content = content.with_html(html); }
-        if let Some(image) = image { content = content.with_image(image); }
         #[cfg(target_os = "windows")]
-        if all { content = content.with_offered_types(super::windows::win32::available_formats()); }
-        Some(content)
+        let offered_types = if all { super::windows::win32::available_formats() } else { Vec::new() };
+        #[cfg(not(target_os = "windows"))]
+        let offered_types = Vec::new();
+        ClipboardContent::from_read_forms(ReadForms {
+            text,
+            html,
+            image,
+            files,
+            offered_types,
+            ..ReadForms::default()
+        })
     }
     fn available_formats(&mut self) -> Vec<String> {
         #[cfg(target_os = "macos")]

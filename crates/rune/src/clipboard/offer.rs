@@ -301,7 +301,8 @@ impl ClipboardOffer {
     /// Materializes a [`ClipboardContent`] projection of this offer for platforms and memory
     /// clipboards that inspect standard forms alongside custom MIME types.
     pub(crate) fn to_content(&self) -> ClipboardContent {
-        let mut content = ClipboardContent::new(self.resolve_text().unwrap_or_default());
+        let resolved_text = self.resolve_text();
+        let mut content = ClipboardContent::new(resolved_text.as_deref().unwrap_or_default());
         if let Some(html) = self.resolve(MIME_HTML).and_then(|b| String::from_utf8(b).ok()) {
             content = content.with_html(html);
         }
@@ -327,7 +328,12 @@ impl ClipboardOffer {
                 content = content.with_type(entry.mime.clone(), bytes);
             }
         }
-        content.with_offered_types(self.format_names())
+        let content = content.with_offered_types(self.format_names());
+        if resolved_text.is_none() && !content.is_rich() && !content.offered_types().is_empty() {
+            content.into_offered_only()
+        } else {
+            content
+        }
     }
 }
 

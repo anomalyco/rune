@@ -204,6 +204,32 @@ fn ios_assemble_content_validates_png_caps_rich_forms_and_tracks_offered_types()
     assert_eq!(rich.text(), "hi");
     assert_eq!(rich.html(), Some("<b>hi</b>"));
     assert_eq!(rich.rtf(), Some(r"{\rtf1 hi}"));
+
+    let custom_only = assemble_content(
+        None,
+        None,
+        None,
+        None,
+        vec!["public.webp".into(), "com.example.custom".into()],
+    )
+    .expect("offered-types-only iOS pasteboard preserved");
+    assert!(custom_only.is_empty());
+    assert!(!custom_only.has_plain());
+    assert_eq!(custom_only.offered_types(), &["public.webp", "com.example.custom"]);
+    assert!(custom_only.text_forms().is_none());
+
+    let bad_png = assemble_content(
+        None,
+        None,
+        None,
+        Some(b"not-a-png".to_vec()),
+        vec!["image/png".into()],
+    )
+    .expect("undecoded PNG preserves offered_types");
+    assert!(bad_png.image().is_none());
+    assert!(bad_png.is_empty());
+    assert!(!bad_png.has_plain());
+    assert_eq!(bad_png.offered_types(), &["image/png"]);
 }
 
 /// Proves the iOS 16+ privacy contract: while holding a `SecretCopy` or an `on_lost` offer,
