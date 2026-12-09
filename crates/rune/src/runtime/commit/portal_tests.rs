@@ -91,7 +91,7 @@ fn assert_a11y_single_parent_invariant(tree: &TreeUpdate) {
     let by_id: HashMap<AkId, &AkNode> = tree.nodes.iter().map(|(id, n)| (*id, n)).collect();
     assert_eq!(by_id.len(), tree.nodes.len(), "duplicate NodeIds emitted in TreeUpdate");
     let mut parent_of: HashMap<AkId, AkId> = HashMap::new();
-    for &(pid, node) in &tree.nodes {
+    for &(pid, ref node) in &tree.nodes {
         for &cid in node.children() {
             assert!(by_id.contains_key(&cid), "dangling child id {cid:?} under {pid:?}");
             if let Some(prev) = parent_of.insert(cid, pid) {
