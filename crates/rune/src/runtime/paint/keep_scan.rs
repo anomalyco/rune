@@ -404,6 +404,7 @@ pub(super) fn static_ok(n: &Node) -> bool {
     let vis_cold_ok = n.vis.cold.get().is_none_or(|vc| {
         vc.backdrop_blur <= 0.0
             && !vc.clip_in_scroll
+            && !vc.clip_fade_while_moving
             && vc.effect.is_none()
             && vc.shader.is_none() && vc.mask.is_none()
             && vc.web_image.is_none()

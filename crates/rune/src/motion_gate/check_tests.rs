@@ -534,3 +534,36 @@ fn transient_dwell_catches_brief_flap_and_allows_streaming_append() {
     let r_brief = rec(vec![("hint", brief)], 60);
     assert!(kinds(&r_brief).contains(&"transient-dwell"), "{:?}", check(&r_brief));
 }
+
+#[test]
+fn assert_invariant_emits_coalesced_finding_on_failure_and_nothing_when_ok() {
+    let still: Vec<_> = (0..10).map(|k| (k, [0.0, 0.0, 80.0, 20.0], 1.0)).collect();
+    let mut r = rec(vec![("root/hdr", still)], 10);
+    r.assert_invariant("root/hdr", true, "header stays visible");
+    assert!(!kinds(&r).contains(&"invariant"));
+
+    r.frames = 4;
+    r.assert_invariant("root/hdr", false, "header clipped above row");
+    r.frames = 5;
+    r.assert_invariant("root/hdr", false, "header clipped above row");
+    let findings = check(&r);
+    let inv: Vec<_> = findings.iter().filter(|f| f.kind == "invariant").collect();
+    assert_eq!(inv.len(), 1, "{findings:?}");
+    assert_eq!(inv[0].frame, 3);
+    assert_eq!(inv[0].element, "root/hdr");
+    assert!(inv[0].detail.contains("header clipped above row") && inv[0].detail.contains("1 later frames"), "{:?}", inv[0]);
+
+    // A one-frame offscreen scroll-origin rebase (lift handed off to `scrolled` while screen `y`
+    // stays continuous) must not fabricate a `reversal` on the lifted child.
+    let mut rebase = rec(
+        vec![(
+            "turn/steps",
+            (0..30).map(|k| (k, [0.0, 500.0 - 8.0 * (k.min(20) as f32), 200.0, 400.0], 1.0)).collect(),
+        )],
+        30,
+    );
+    for (k, s) in &mut rebase.tracks[0].frames {
+        s.scrolled = [0.0, if *k < 20 { 4.0 * (*k as f32) } else { 80.0 + 160.0 }];
+    }
+    assert!(!kinds(&rebase).contains(&"reversal"), "{:?}", check(&rebase));
+}

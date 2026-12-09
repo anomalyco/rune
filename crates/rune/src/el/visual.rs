@@ -107,6 +107,9 @@ pub struct VisualCold {
     /// `El::clip_in_scroll`: clamps this element's rounded clip mask along the scrolling axes of
     /// its nearest scroll viewport ancestor.
     pub(crate) clip_in_scroll: bool,
+    /// `El::clip_fade_while_moving`: applies `clip`'s soft fade ramps only while a descendant in
+    /// this element's subtree animates `prop::OFFSET` or `prop::PRESENCE`.
+    pub(crate) clip_fade_while_moving: bool,
     /// Round holes through this element and its subtree (`El::cutout_circle`,
     /// `El::cutout_circles`): centre x and y from the element's top-left, and the radii clear
     /// within and whole from, in points.
@@ -296,6 +299,7 @@ impl Empty for VisualCold {
         clip_radius: None,
         clip_corners: None,
         clip_in_scroll: false,
+        clip_fade_while_moving: false,
         cutouts: Vec::new(),
         icon: None,
         icon_inked: false,
