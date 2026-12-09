@@ -665,22 +665,25 @@ fn virtual_desktop_member_reports_srgb_blend_across_runtime_toggles() {
 
 #[test]
 fn desktop_translucent_srgb_windows_composite_in_srgb_leaving_linear_unchanged() {
-    if !crate::render::Gpu::test_adapter_available() { return; }
-    let _turn = crate::tooling::headless_run::test_turn();
-    let dir = std::env::temp_dir().join(format!("rune-desktop-srgb-{}", std::process::id()));
-    std::fs::create_dir_all(&dir).unwrap();
-
-    let srgb_color = |rgb: [u8; 3], a: f32| crate::Color {
-        r: crate::color::srgb_decode(f32::from(rgb[0]) / 255.0),
-        g: crate::color::srgb_decode(f32::from(rgb[1]) / 255.0),
-        b: crate::color::srgb_decode(f32::from(rgb[2]) / 255.0),
-        a,
-    };
-    let make_win = |key: &'static str, color: crate::Color, srgb: bool, pos: (i32, i32), size: (u32, u32)| {
+    fn srgb_color(rgb: [u8; 3], a: f32) -> crate::Color {
+        crate::Color {
+            r: crate::color::srgb_decode(f32::from(rgb[0]) / 255.0),
+            g: crate::color::srgb_decode(f32::from(rgb[1]) / 255.0),
+            b: crate::color::srgb_decode(f32::from(rgb[2]) / 255.0),
+            a,
+        }
+    }
+    fn make_win(
+        key: &'static str,
+        init: fn() -> crate::Color,
+        srgb: bool,
+        pos: (i32, i32),
+        size: (u32, u32),
+    ) -> crate::WindowSpec<crate::Color> {
         let spec = crate::AppSpec::new(
             key,
             (1.0, 1.0),
-            move || color,
+            init,
             |c, _| crate::el().w_full().h_full().fill(*c),
         );
         crate::WindowSpec::new(key, spec)
@@ -693,7 +696,14 @@ fn desktop_translucent_srgb_windows_composite_in_srgb_leaving_linear_unchanged()
                     .physical_size(size)
                     .macos(|m| m.shadow(false)),
             )
-    };
+    }
+    const WHITE_HALF: crate::Color = crate::Color { r: 1.0, g: 1.0, b: 1.0, a: 0.5 };
+    const SRC: [u8; 3] = [220, 140, 80];
+
+    if !crate::render::Gpu::test_adapter_available() { return; }
+    let _turn = crate::tooling::headless_run::test_turn();
+    let dir = std::env::temp_dir().join(format!("rune-desktop-srgb-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
     let render_case = |name: &str, size: (u32, u32), bg: [u8; 3], wins: Vec<crate::WindowSpec<crate::Color>>| {
         let backdrop = dir.join(format!("{name}-bg.png"));
         let snap = dir.join(format!("{name}-out.png"));
@@ -745,7 +755,7 @@ fn desktop_translucent_srgb_windows_composite_in_srgb_leaving_linear_unchanged()
         "paper",
         (64, 64),
         [243, 243, 243],
-        vec![make_win("veil", srgb_color([243, 243, 243], 0.46), true, (16, 16), (32, 32))],
+        vec![make_win("veil", || srgb_color([243, 243, 243], 0.46), true, (16, 16), (32, 32))],
     );
     assert_eq!(paper.get_pixel(4, 4).0, [243, 243, 243, 255], "backdrop outside window unchanged");
     for y in 16..48 {
@@ -755,35 +765,33 @@ fn desktop_translucent_srgb_windows_composite_in_srgb_leaving_linear_unchanged()
     }
 
     // 2. 50% white over black: sRGB-blended matches premultiplied sRGB (~128), linear stays ~188.
-    let white_half = crate::Color { r: 1.0, g: 1.0, b: 1.0, a: 0.5 };
     let over_black = render_case(
         "black",
         (64, 32),
         [0, 0, 0],
         vec![
-            make_win("srgb", white_half, true, (4, 4), (24, 24)),
-            make_win("linear", white_half, false, (36, 4), (24, 24)),
+            make_win("srgb", || WHITE_HALF, true, (4, 4), (24, 24)),
+            make_win("linear", || WHITE_HALF, false, (36, 4), (24, 24)),
         ],
     );
     assert_close(over_black.get_pixel(16, 16).0, premult_srgb_over([255, 255, 255], 0.5, [0, 0, 0]), 1, "50% white sRGB over black");
     assert_close(over_black.get_pixel(48, 16).0, linear_over([255, 255, 255], 0.5, [0, 0, 0]), 1, "50% white linear over black");
 
     // 3. Mixed sRGB, linear, and opaque windows over a coloured backdrop in one desktop frame.
-    let src = [220, 140, 80];
     let bg = [60, 120, 200];
     let mixed = render_case(
         "mixed",
         (96, 32),
         bg,
         vec![
-            make_win("srgb", srgb_color(src, 0.4), true, (4, 4), (24, 24)),
-            make_win("linear", srgb_color(src, 0.4), false, (36, 4), (24, 24)),
-            make_win("opaque", srgb_color(src, 1.0), true, (68, 4), (24, 24)),
+            make_win("srgb", || srgb_color(SRC, 0.4), true, (4, 4), (24, 24)),
+            make_win("linear", || srgb_color(SRC, 0.4), false, (36, 4), (24, 24)),
+            make_win("opaque", || srgb_color(SRC, 1.0), true, (68, 4), (24, 24)),
         ],
     );
-    assert_close(mixed.get_pixel(16, 16).0, premult_srgb_over(src, 0.4, bg), 1, "translucent sRGB over colour");
-    assert_close(mixed.get_pixel(48, 16).0, linear_over(src, 0.4, bg), 1, "translucent linear over colour");
-    assert_close(mixed.get_pixel(80, 16).0, [src[0], src[1], src[2], 255], 1, "opaque sRGB window");
+    assert_close(mixed.get_pixel(16, 16).0, premult_srgb_over(SRC, 0.4, bg), 1, "translucent sRGB over colour");
+    assert_close(mixed.get_pixel(48, 16).0, linear_over(SRC, 0.4, bg), 1, "translucent linear over colour");
+    assert_close(mixed.get_pixel(80, 16).0, [SRC[0], SRC[1], SRC[2], 255], 1, "opaque sRGB window");
 
     // 4. Overlapping translucent sRGB window over same-coloured opaque window shows no dark dip.
     let overlap = render_case(
@@ -791,8 +799,8 @@ fn desktop_translucent_srgb_windows_composite_in_srgb_leaving_linear_unchanged()
         (64, 64),
         [20, 20, 20],
         vec![
-            make_win("base", srgb_color([243, 243, 243], 1.0), true, (8, 8), (48, 48)),
-            make_win("top", srgb_color([243, 243, 243], 0.46), true, (16, 16), (32, 32)),
+            make_win("base", || srgb_color([243, 243, 243], 1.0), true, (8, 8), (48, 48)),
+            make_win("top", || srgb_color([243, 243, 243], 0.46), true, (16, 16), (32, 32)),
         ],
     );
     assert_close(overlap.get_pixel(12, 12).0, [243, 243, 243, 255], 1, "base paper window");
