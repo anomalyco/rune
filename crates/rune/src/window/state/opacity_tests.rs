@@ -356,6 +356,7 @@ fn tx_set_window_opacity_latches_clamped_value_and_resolved_spring() {
     );
 
     rt.set_system_reduced_motion(true);
+    rt.frame(0.0);
     rt.update(|_, tx| {
         tx.motion(motion_s);
         tx.set_window_opacity(0.25);
