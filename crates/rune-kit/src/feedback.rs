@@ -119,12 +119,12 @@ impl Loader {
         self
     }
     /// Sample rate in Hz for the rotating arc (`30.0` Hz by default, matching
-    /// [`rune_motion::AnimRate::DEFAULT_ICON_FPS`]). Forwarded to [`rune_motion::LoopSpec::fps`]:
-    /// positive finite values clamp to `>= 1.0` Hz and wake on their own timer;
-    /// `Cycle::DISPLAY_RATE` (`0.0`), non-positive, or non-finite values sample on every display
-    /// frame.
+    /// [`rune_motion::AnimRate::DEFAULT_ICON_FPS`]). Follows
+    /// [`rune_motion::AnimRate::from_fps`]: positive finite values clamp to `>= 1.0` Hz and wake
+    /// on their own timer; `Cycle::DISPLAY_RATE` (`0.0`), non-positive, or non-finite values
+    /// sample on every display frame.
     pub fn fps(mut self, fps: f32) -> Self {
-        self.fps = fps;
+        self.fps = rune_motion::AnimRate::from_fps(fps).fps();
         self
     }
     /// Full-turn period in seconds (`0.9` s by default). Non-positive or non-finite values fall

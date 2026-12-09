@@ -62,17 +62,28 @@ fn default_loader_runs_at_30fps_with_900ms_period() {
     assert!((rt.ambient.expect("ambient interval") - expected_dt as f32).abs() < 1e-6);
     assert_eq!(arc_turn(&rt), 0.0);
 
-    // Half a 0.9 s period is a half turn (pi radians).
+    // Step via the 30 Hz timer wakes over 1 s: 30 wakes, zero view rebuilds, exact 0.9 s period.
     let commits = rt.stats.commits;
-    for _ in 0..9 {
-        assert!(!rt.frame(0.05));
+    let mut frames = 0usize;
+    let mut prev = arc_turn(&rt);
+    while let Some(due) = rt.wake_deadline() {
+        if due > 1.0 + 1e-9 {
+            break;
+        }
+        let dt = due - rt.clock;
+        assert!(!rt.frame(dt), "default Loader stays timer-driven on wake {frames}");
+        frames += 1;
+        let turn = arc_turn(&rt);
+        let expected = ((due / 0.9) % 1.0) as f32 * std::f32::consts::TAU;
+        assert!(
+            angle_diff(turn, expected) < 1e-3,
+            "wake {frames} at {due:.4}s: turn {turn} != expected {expected}"
+        );
+        assert_ne!(turn, prev, "arc angle advances on each 30 fps wake");
+        prev = turn;
     }
+    assert_eq!(frames, 30, "default 30 fps Loader draws 30 timer wakes over 1 second");
     assert_eq!(rt.stats.commits, commits, "timer wakes must not rebuild the view");
-    assert!(
-        angle_diff(arc_turn(&rt), std::f32::consts::PI) < 1e-3,
-        "default period is 0.9 s: got {} rad at t=0.45 s",
-        arc_turn(&rt)
-    );
 
     for (label, state) in [
         ("offscreen", S { y: 200.0, ..S::base() }),
