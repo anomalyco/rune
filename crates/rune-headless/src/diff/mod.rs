@@ -24,13 +24,15 @@ pub use model::{
     DiffBacking, DiffOptions, FileDiff, FileStatus, Hunk, Line, LineKind, LineRef, Side,
 };
 pub use pairs::{SplitRow, pair_lines};
-pub use parse::parse;
+pub use parse::{parse, parse_folded};
 pub use rows::{
     DiffHighlight, DiffKeyAction, DiffLineRange, DiffLineRef, DiffMode, DiffVisibleRow,
 };
 pub use state::DiffState;
 pub use words::word_diff;
 
+#[cfg(test)]
+mod fold_tests;
 #[cfg(test)]
 mod model_tests;
 #[cfg(test)]
