@@ -1,5 +1,5 @@
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, OnceLock};
+use std::sync::Arc;
 
 use rune_core::live::{Subscription, Wake};
 
@@ -38,11 +38,7 @@ impl WakeProbe {
 }
 
 fn pending_image(seed: u8) -> Image {
-    let state = Arc::new(State {
-        id: [seed; 32],
-        pixels: Pixels::new(),
-        decoded: OnceLock::new(),
-    });
+    let state = Arc::new(State::new([seed; 32], Pixels::new()));
     Image::new(state)
 }
 
