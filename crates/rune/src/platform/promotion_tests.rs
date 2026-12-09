@@ -545,7 +545,7 @@ mod test_mocks {
         }
     }
 
-    struct MockLinkIvars {
+    pub(super) struct MockLinkIvars {
         rec: Arc<MockLinkRecorder>,
     }
 
@@ -599,7 +599,7 @@ mod test_mocks {
         }
     }
 
-    struct MockViewIvars {
+    pub(super) struct MockViewIvars {
         rec: Arc<MockLinkRecorder>,
         return_nil: bool,
     }
