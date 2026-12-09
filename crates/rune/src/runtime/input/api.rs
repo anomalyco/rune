@@ -337,6 +337,12 @@ impl<S: 'static> Runtime<S> {
     #[cfg(test)]
     #[inline(always)]
     pub(crate) fn paste_result(&mut self, target: Option<String>, content: crate::ClipboardContent) { self.core_mut().paste_result(target, content); }
+    #[cfg(test)]
+    #[inline(always)]
+    pub(crate) fn paste_result_queued(&mut self, id: u64, content: Option<crate::ClipboardContent>) -> bool { self.core_mut().paste_result_queued(id, content) }
+    #[cfg(test)]
+    #[inline(always)]
+    pub(crate) fn cancel_pending_pastes(&mut self) { self.core_mut().cancel_pending_pastes(); }
     #[inline(always)]
     pub fn has_secure_focus(&self) -> bool { self.core().has_secure_focus() }
     #[inline(always)]
