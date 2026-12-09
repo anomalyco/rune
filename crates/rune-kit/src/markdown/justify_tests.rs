@@ -2,9 +2,12 @@
 
 use rune::{Cx, Env, Runtime, col};
 
+use super::render::{ParaJustify, capture_para_justifies, tail_para_closed};
 use super::*;
 
 const PARA: &str = "Locking lines while text streams in loses most of total-fit's advantage. Justification needs the whole paragraph, so finished text sets each paragraph with total-fit, and streaming text holds each paragraph until it ends, then reveals it line by line in its final positions.";
+
+const SETTLED_PARA: &str = "Earlier paragraphs already settled before the live tail began. Their line breaks come from the global total-fit solver and stay cached across subsequent streamed token appends.";
 
 fn height(src: String, justify: bool, reveal: Option<f32>) -> f32 {
     struct State {
@@ -18,6 +21,84 @@ fn height(src: String, justify: bool, reveal: Option<f32>) -> f32 {
     let mut rt = Runtime::new(State { src, justify, reveal }, view, (360.0, 900.0), Env::new(true, 1.0));
     rt.frame(0.0);
     rt.elements().into_iter().find(|e| e.key.as_deref() == Some("md")).expect("markdown").rect[3]
+}
+
+fn last_inline_map(map: &BlockMap) -> Option<&SpanMap> {
+    match map {
+        BlockMap::Inline(m) => Some(m),
+        BlockMap::Quote(inner) => inner.last().and_then(last_inline_map),
+        BlockMap::List(items) => items.last().and_then(|item| item.last()).and_then(last_inline_map),
+        _ => None,
+    }
+}
+
+fn render_justifies(md: Markdown, style: &MarkdownStyle) -> Vec<(String, ParaJustify)> {
+    let (el, log) = capture_para_justifies(|| md.render(style));
+    drop(el);
+    log
+}
+
+fn word_prefixes(s: &str) -> Vec<&str> {
+    let mut out = Vec::new();
+    for (i, b) in s.bytes().enumerate() {
+        if b == b' ' && i > 0 {
+            out.push(&s[..i]);
+        }
+    }
+    out.push(s);
+    out
+}
+
+struct StreamState {
+    src: String,
+    width: f32,
+    streaming: bool,
+    justify: bool,
+    reveal: Option<f32>,
+}
+
+fn stream_view(s: &StreamState, _: &mut Cx<StreamState>) -> El {
+    let style = MarkdownStyle::neutral(true);
+    col().w(s.width).child(
+        Markdown::new(s.src.as_str())
+            .streaming(s.streaming)
+            .justify(s.justify)
+            .reveal_lines(s.reveal)
+            .render(&style)
+            .key("md"),
+    )
+}
+
+fn text_line_starts<S: 'static>(rt: &Runtime<S>, expected_text: &str, line_px: f32) -> (Vec<usize>, f32) {
+    let Some(info) = rt
+        .elements()
+        .into_iter()
+        .find(|e| !e.exiting && e.text.as_deref() == Some(expected_text))
+    else {
+        panic!("missing text element for {expected_text:?}");
+    };
+    let n = (info.rect[3] / line_px).round().max(1.0) as usize;
+    let mut starts = Vec::with_capacity(n);
+    for k in 0..n {
+        let y = info.rect[1] + (k as f32 + 0.5) * line_px;
+        let Some(at) = rt.text_offset_at(&info.path, info.rect[0], y) else {
+            panic!("missing text_offset_at on line {k} of {:?}", info.path);
+        };
+        starts.push(at);
+    }
+    (starts, info.rect[3])
+}
+
+fn layout_once(src: &str, expected_text: &str, width: f32, streaming: bool, justify: bool, reveal: Option<f32>) -> (Vec<usize>, f32) {
+    let line_px = MarkdownStyle::neutral(true).body.line_px();
+    let mut rt = Runtime::new(
+        StreamState { src: src.to_owned(), width, streaming, justify, reveal },
+        stream_view,
+        (width + 40.0, 2000.0),
+        Env::new(true, 1.0),
+    );
+    rt.frame(0.0);
+    text_line_starts(&rt, expected_text, line_px)
 }
 
 #[test]
@@ -50,4 +131,432 @@ fn reveal_lines_shows_the_last_paragraphs_first_lines_and_grows_with_them() {
     assert!((two - one - line).abs() < 0.5, "a line more shows a line taller: {one} {two} ({line})");
     assert!(half > one && half < two, "a fraction shows part of the next line: {one} {half} {two}");
     assert_eq!(height(src, true, Some(100.0)), full, "more lines than it has shows it all");
+}
+
+#[test]
+fn tail_para_closed_distinguishes_open_continuations_from_blank_lines() {
+    let open_cases = [
+        ("Hello world", false),
+        ("Hello world\n", false),
+        ("Hello world\n   ", false),
+        ("Hello world\\\n", false),
+        ("Hello world  \n", false),
+        ("Hello *world", false),
+        ("Hello *world*", false),
+        ("Hello `code`", false),
+        ("Hello **", false),
+        ("Hello world\n| a", false),
+        ("Hello world\n| a |\n", false),
+        ("- Hello world\n", false),
+        ("> Hello world\n", true),
+        ("> Hello world\n>", true),
+    ];
+    for (src, quoted) in open_cases {
+        let maps = parse_streaming_with(src, Dialect::default()).5;
+        let map = maps.last().and_then(last_inline_map);
+        assert!(!tail_para_closed(src, map, quoted), "expected open tail for {src:?} (quoted={quoted})");
+    }
+
+    let closed_cases = [
+        ("Hello world\n\n", false),
+        ("Hello world\r\n\r\n", false),
+        ("Hello world\n  \t \n", false),
+        ("Hello world\n\n   ", false),
+        ("Hello *world*\n\n", false),
+        ("Hello `code`\n\n", false),
+        ("Hello [docs](https://example.com)\n\n", false),
+        ("Hello world\\\n\n", false),
+        ("Hello world\n\n| a", false),
+        ("Hello world\n\n| a |\n", false),
+        ("Hello world\n\n**", false),
+        ("- Hello world\n\n", false),
+        ("- Hello world\n\n  ", false),
+        ("> Hello world\n>\n", true),
+        ("> Hello world\n>   \r\n", true),
+        ("> Hello world\n\n", true),
+    ];
+    for (src, quoted) in closed_cases {
+        let maps = parse_streaming_with(src, Dialect::default()).5;
+        let map = maps.last().and_then(last_inline_map);
+        assert!(tail_para_closed(src, map, quoted), "expected closed tail for {src:?} (quoted={quoted})");
+    }
+
+    let synthetic = SpanMap(vec![(0..11, 0..11)], Box::new([]));
+    assert!(!tail_para_closed("Hello world\n>\n", Some(&synthetic), false));
+    assert!(!tail_para_closed("Hello world\n\n", None, false));
+    assert!(!tail_para_closed("Hello world\n\n", Some(&SpanMap::default()), false));
+    assert!(!tail_para_closed("hi", Some(&SpanMap(vec![(0..99, 0..2)], Box::new([]))), false));
+    assert!(!tail_para_closed("é\n\n", Some(&SpanMap(vec![(0..1, 0..1)], Box::new([]))), false));
+}
+
+#[test]
+fn streaming_justify_dispatches_greedy_only_on_active_open_tail() {
+    let style = MarkdownStyle::neutral(true);
+
+    // Default unjustified streaming stays ragged everywhere.
+    let ragged = render_justifies(
+        Markdown::new("Unjust settled one two.\n\nUnjust live three four").streaming(true),
+        &style,
+    );
+    assert_eq!(
+        ragged,
+        vec![
+            ("Unjust settled one two.".to_owned(), ParaJustify::Ragged),
+            ("Unjust live three four".to_owned(), ParaJustify::Ragged),
+        ]
+    );
+
+    // Static justified document keeps total-fit on eligible prose and ragged on headings/single-word/code-quotes.
+    let static_log = render_justifies(
+        Markdown::new("# Static heading words\n\nStatic body words\n\nSolo\n\n> Plain quote words\n\n> Quote with `x` code")
+            .justify(true),
+        &style,
+    );
+    assert_eq!(static_log[0].1, ParaJustify::Ragged);
+    assert_eq!(static_log[1].1, ParaJustify::TotalFit);
+    assert_eq!(static_log[2].1, ParaJustify::Ragged);
+    assert_eq!(static_log[3].1, ParaJustify::TotalFit);
+    assert_eq!(static_log[4].1, ParaJustify::Ragged);
+
+    // Streaming justified document: settled block uses total-fit, open tail uses greedy.
+    let split = render_justifies(
+        Markdown::new("Guard settled alpha beta.\n\nGuard open gamma delta")
+            .streaming(true)
+            .justify(true),
+        &style,
+    );
+    assert_eq!(
+        split,
+        vec![
+            ("Guard settled alpha beta.".to_owned(), ParaJustify::TotalFit),
+            ("Guard open gamma delta".to_owned(), ParaJustify::Greedy),
+        ]
+    );
+
+    // Single trailing newline keeps greedy; blank line closes the tail into total-fit.
+    let soft = render_justifies(
+        Markdown::new("Guard soft newline alpha beta\n").streaming(true).justify(true),
+        &style,
+    );
+    assert_eq!(soft, vec![("Guard soft newline alpha beta".to_owned(), ParaJustify::Greedy)]);
+
+    let blank = render_justifies(
+        Markdown::new("Guard blank line alpha beta\n\n").streaming(true).justify(true),
+        &style,
+    );
+    assert_eq!(blank, vec![("Guard blank line alpha beta".to_owned(), ParaJustify::TotalFit)]);
+
+    // List items and block quotes guard only the deepest active tail paragraph.
+    let list_log = render_justifies(
+        Markdown::new("- Guard list settled alpha beta\n- Guard list open gamma delta")
+            .streaming(true)
+            .justify(true),
+        &style,
+    );
+    assert_eq!(
+        list_log,
+        vec![
+            ("Guard list settled alpha beta".to_owned(), ParaJustify::TotalFit),
+            ("Guard list open gamma delta".to_owned(), ParaJustify::Greedy),
+        ]
+    );
+    let list_closed = render_justifies(
+        Markdown::new("- Guard list closed alpha beta\n\n").streaming(true).justify(true),
+        &style,
+    );
+    assert_eq!(list_closed, vec![("Guard list closed alpha beta".to_owned(), ParaJustify::TotalFit)]);
+
+    let quote_log = render_justifies(
+        Markdown::new("> Guard quote settled alpha beta\n>\n> Guard quote open gamma delta")
+            .streaming(true)
+            .justify(true),
+        &style,
+    );
+    assert_eq!(
+        quote_log,
+        vec![
+            ("Guard quote settled alpha beta".to_owned(), ParaJustify::TotalFit),
+            ("Guard quote open gamma delta".to_owned(), ParaJustify::Greedy),
+        ]
+    );
+    let quote_closed = render_justifies(
+        Markdown::new("> Guard quote closed alpha beta\n>\n").streaming(true).justify(true),
+        &style,
+    );
+    assert_eq!(quote_closed, vec![("Guard quote closed alpha beta".to_owned(), ParaJustify::TotalFit)]);
+
+    let quote_code = render_justifies(
+        Markdown::new("> Guard quote code `x` tail").streaming(true).justify(true),
+        &style,
+    );
+    assert_eq!(quote_code.len(), 1);
+    assert_eq!(quote_code[0].1, ParaJustify::Ragged);
+
+    // An empty unclosed code fence after a paragraph closes that paragraph.
+    let before_fence = render_justifies(
+        Markdown::new("Guard fence settled alpha beta\n```\n").streaming(true).justify(true),
+        &style,
+    );
+    assert_eq!(before_fence, vec![("Guard fence settled alpha beta".to_owned(), ParaJustify::TotalFit)]);
+
+    // Explicit `reveal_lines` preserves total-fit on the last paragraph even when `streaming(true)`.
+    let reveal_log = render_justifies(
+        Markdown::new("Guard reveal intro words.\n\nGuard reveal tail alpha beta gamma")
+            .streaming(true)
+            .justify(true)
+            .reveal_lines(Some(1.5)),
+        &style,
+    );
+    assert_eq!(
+        reveal_log,
+        vec![
+            ("Guard reveal intro words.".to_owned(), ParaJustify::TotalFit),
+            ("Guard reveal tail alpha beta gamma".to_owned(), ParaJustify::TotalFit),
+        ]
+    );
+
+    // With an active `InputTransform`, trailing raw blank lines stay conservative until settled.
+    let identity = InputTransform::new(|_: &str| Vec::<InputEdit>::new()).key(4684u64);
+    let tx_tail = render_justifies(
+        Markdown::new("Guard transform tail alpha beta\n\n")
+            .streaming(true)
+            .justify(true)
+            .input_transform(identity.clone()),
+        &style,
+    );
+    assert_eq!(tx_tail, vec![("Guard transform tail alpha beta".to_owned(), ParaJustify::Greedy)]);
+
+    let tx_split = render_justifies(
+        Markdown::new("Guard transform settled alpha beta\n\nGuard transform next gamma delta")
+            .streaming(true)
+            .justify(true)
+            .input_transform(identity.clone()),
+        &style,
+    );
+    assert_eq!(
+        tx_split,
+        vec![
+            ("Guard transform settled alpha beta".to_owned(), ParaJustify::TotalFit),
+            ("Guard transform next gamma delta".to_owned(), ParaJustify::Greedy),
+        ]
+    );
+
+    let tx_done = render_justifies(
+        Markdown::new("Guard transform done alpha beta\n\n")
+            .streaming(false)
+            .justify(true)
+            .input_transform(identity),
+        &style,
+    );
+    assert_eq!(tx_done, vec![("Guard transform done alpha beta".to_owned(), ParaJustify::TotalFit)]);
+}
+
+#[test]
+fn streaming_justify_keeps_settled_blocks_memoized_and_chunked_tail_greedy() {
+    let settled_count = render::LEAF_SIZE + 2;
+    let mut initial_src: String = (0..settled_count)
+        .map(|i| format!("Chunked justify guard paragraph {i:03} with words.\n\n"))
+        .collect();
+    initial_src.push_str("Chunked justify live tail one two");
+
+    let mut rt = Runtime::new(
+        StreamState { src: initial_src, width: 320.0, streaming: true, justify: true, reveal: None },
+        stream_view,
+        (360.0, 2000.0),
+        Env::new(true, 1.0),
+    );
+    let (drew_initial, initial) = capture_para_justifies(|| rt.frame(0.0));
+    assert!(drew_initial);
+    assert_eq!(initial.len(), settled_count + 1);
+    assert!(initial[..settled_count].iter().all(|(_, m)| *m == ParaJustify::TotalFit));
+    assert_eq!(initial[settled_count].1, ParaJustify::Greedy);
+
+    rt.update(|s, tx| {
+        s.src.push_str(" three");
+        tx.instant();
+    });
+    let (drew_grown, grown) = capture_para_justifies(|| rt.frame(1.0 / 60.0));
+    assert!(drew_grown);
+    assert_eq!(grown, vec![("Chunked justify live tail one two three".to_owned(), ParaJustify::Greedy)]);
+
+    rt.update(|s, tx| {
+        s.src.push_str("\n\n");
+        tx.instant();
+    });
+    let (drew_closed, closed) = capture_para_justifies(|| rt.frame(1.0 / 60.0));
+    assert!(drew_closed);
+    assert_eq!(closed, vec![("Chunked justify live tail one two three".to_owned(), ParaJustify::TotalFit)]);
+}
+
+#[test]
+fn streaming_justify_keeps_closed_line_starts_stable_and_upgrades_on_close() {
+    let line_px = MarkdownStyle::neutral(true).body.line_px();
+    let prefixes = word_prefixes(PARA);
+
+    for width in [200.0f32, 240.0, 280.0] {
+        let static_fit = layout_once(PARA, PARA, width, false, true, None);
+        let reveal_fit = layout_once(PARA, PARA, width, true, true, Some(100.0));
+        assert_eq!(reveal_fit, static_fit, "width={width}: reveal_lines must keep total-fit");
+
+        let mut rt = Runtime::new(
+            StreamState { src: prefixes[0].to_owned(), width, streaming: true, justify: true, reveal: None },
+            stream_view,
+            (width + 40.0, 2000.0),
+            Env::new(true, 1.0),
+        );
+        rt.frame(0.0);
+        let mut prev = text_line_starts(&rt, prefixes[0], line_px).0;
+
+        for &prefix in &prefixes[1..] {
+            rt.update(|s, tx| {
+                s.src.clear();
+                s.src.push_str(prefix);
+                tx.instant();
+            });
+            rt.frame(1.0 / 60.0);
+            let (cur, cur_h) = text_line_starts(&rt, prefix, line_px);
+            assert!(cur.windows(2).all(|w| w[0] < w[1]), "width={width}: strictly increasing line starts {cur:?}");
+            if prev.len() >= 2 {
+                let closed = prev.len() - 1;
+                assert!(
+                    cur.len() >= prev.len() && cur[..closed] == prev[..closed],
+                    "width={width}: closed line starts shifted on {prefix:?}: prev={prev:?} cur={cur:?}",
+                );
+            }
+            let (greedy, greedy_h) = layout_once(prefix, prefix, width, true, false, None);
+            assert_eq!(cur, greedy, "width={width}: live tail must match greedy breaks on {prefix:?}");
+            assert!((cur_h - greedy_h).abs() < 0.01, "width={width}: live tail height {cur_h} != greedy {greedy_h}");
+            prev = cur;
+        }
+        assert!(prev.len() >= 3, "width={width}: expected multi-line wrap, got {prev:?}");
+
+        // Closing the tail with a blank line upgrades it to total-fit while still streaming.
+        rt.update(|s, tx| {
+            s.src.push_str("\n\n");
+            tx.instant();
+        });
+        rt.frame(1.0 / 60.0);
+        let closed_blank = text_line_starts(&rt, PARA, line_px);
+        assert_eq!(closed_blank, static_fit, "width={width}: blank line should upgrade tail to total-fit");
+
+        // Starting a new paragraph leaves the just-closed paragraph untouched.
+        rt.update(|s, tx| {
+            s.src.push_str("Following live tail.");
+            tx.instant();
+        });
+        rt.frame(1.0 / 60.0);
+        let after_next = text_line_starts(&rt, PARA, line_px);
+        assert_eq!(after_next, static_fit, "width={width}: settled paragraph must remain total-fit");
+
+        // Flipping `streaming(false)` directly without a blank line also upgrades to total-fit.
+        let mut direct = Runtime::new(
+            StreamState { src: PARA.to_owned(), width, streaming: true, justify: true, reveal: None },
+            stream_view,
+            (width + 40.0, 2000.0),
+            Env::new(true, 1.0),
+        );
+        direct.frame(0.0);
+        direct.update(|s, tx| {
+            s.streaming = false;
+            tx.instant();
+        });
+        direct.frame(1.0 / 60.0);
+        assert_eq!(
+            text_line_starts(&direct, PARA, line_px),
+            static_fit,
+            "width={width}: streaming(false) must upgrade open tail to total-fit",
+        );
+    }
+}
+
+#[test]
+fn streaming_justify_keeps_atoms_whole_and_nested_tails_stable() {
+    let line_px = MarkdownStyle::neutral(true).body.line_px();
+    let atom_src = "Streamed line keeping `bun run check` and [the docs](https://example.com) whole while words keep arriving";
+    let blocks = parse_streaming_with(atom_src, Dialect::default()).0;
+    let [Block::Para(inl)] = blocks.as_slice() else { panic!("expected single para: {blocks:?}") };
+    let atoms = super::render::atoms_of(inl);
+    assert_eq!(atoms.len(), 2);
+
+    for width in [180.0f32, 210.0, 240.0, 270.0] {
+        let (starts, _) = layout_once(atom_src, &inl.text, width, true, true, None);
+        for &at in &starts {
+            for r in &atoms {
+                assert!(
+                    !(at > r.start && at < r.end),
+                    "width={width}: line start {at} split atom {r:?} in {:?}",
+                    inl.text,
+                );
+            }
+        }
+    }
+
+    let prefixes = word_prefixes(PARA);
+    let width = 260.0;
+
+    // Nested list: settled first item stays total-fit; active last item keeps closed breaks stable.
+    let list_settled_fit = layout_once(
+        &format!("- {SETTLED_PARA}\n- placeholder"),
+        SETTLED_PARA,
+        width,
+        false,
+        true,
+        None,
+    );
+    let mut list_rt = Runtime::new(
+        StreamState { src: format!("- {SETTLED_PARA}\n- {}", prefixes[0]), width, streaming: true, justify: true, reveal: None },
+        stream_view,
+        (width + 40.0, 2000.0),
+        Env::new(true, 1.0),
+    );
+    list_rt.frame(0.0);
+    let mut prev_list = text_line_starts(&list_rt, prefixes[0], line_px).0;
+    for &prefix in &prefixes[1..] {
+        list_rt.update(|s, tx| {
+            s.src = format!("- {SETTLED_PARA}\n- {prefix}");
+            tx.instant();
+        });
+        list_rt.frame(1.0 / 60.0);
+        assert_eq!(text_line_starts(&list_rt, SETTLED_PARA, line_px), list_settled_fit);
+        let cur = text_line_starts(&list_rt, prefix, line_px).0;
+        if prev_list.len() >= 2 {
+            let closed = prev_list.len() - 1;
+            assert!(cur.len() >= prev_list.len() && cur[..closed] == prev_list[..closed]);
+        }
+        prev_list = cur;
+    }
+    assert!(prev_list.len() >= 3);
+
+    // Nested block quote: settled first paragraph stays total-fit; active tail keeps closed breaks stable.
+    let quote_settled_fit = layout_once(
+        &format!("> {SETTLED_PARA}\n>\n> placeholder"),
+        SETTLED_PARA,
+        width,
+        false,
+        true,
+        None,
+    );
+    let mut quote_rt = Runtime::new(
+        StreamState { src: format!("> {SETTLED_PARA}\n>\n> {}", prefixes[0]), width, streaming: true, justify: true, reveal: None },
+        stream_view,
+        (width + 40.0, 2000.0),
+        Env::new(true, 1.0),
+    );
+    quote_rt.frame(0.0);
+    let mut prev_quote = text_line_starts(&quote_rt, prefixes[0], line_px).0;
+    for &prefix in &prefixes[1..] {
+        quote_rt.update(|s, tx| {
+            s.src = format!("> {SETTLED_PARA}\n>\n> {prefix}");
+            tx.instant();
+        });
+        quote_rt.frame(1.0 / 60.0);
+        assert_eq!(text_line_starts(&quote_rt, SETTLED_PARA, line_px), quote_settled_fit);
+        let cur = text_line_starts(&quote_rt, prefix, line_px).0;
+        if prev_quote.len() >= 2 {
+            let closed = prev_quote.len() - 1;
+            assert!(cur.len() >= prev_quote.len() && cur[..closed] == prev_quote[..closed]);
+        }
+        prev_quote = cur;
+    }
+    assert!(prev_quote.len() >= 3);
 }

@@ -85,6 +85,71 @@ fn pad_style(font: TextStyle, pad: f32) -> PadStyle {
     style
 }
 
+/// How [`Renderer::para`] breaks and aligns lines of a paragraph.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(in crate::markdown) enum ParaJustify {
+    /// Greedy line breaks, ragged right (default, headings, and block quotes with inline code).
+    Ragged,
+    /// Greedy line breaks with flush-justified closed lines and non-breaking code/link atoms:
+    /// avoids re-running global total-fit reflow on an actively extending streaming tail.
+    Greedy,
+    /// Total-fit (Knuth–Plass) justification with non-breaking code/link atoms.
+    TotalFit,
+}
+
+#[cfg(test)]
+thread_local! {
+    static PARA_JUSTIFY_LOG: RefCell<Option<Vec<(String, ParaJustify)>>> = const { RefCell::new(None) };
+}
+
+#[cfg(test)]
+fn record_para_justify(text: &str, mode: ParaJustify) {
+    PARA_JUSTIFY_LOG.with(|log| {
+        if let Some(entries) = log.borrow_mut().as_mut() {
+            entries.push((text.to_owned(), mode));
+        }
+    });
+}
+
+#[cfg(test)]
+pub(in crate::markdown) fn capture_para_justifies<R>(f: impl FnOnce() -> R) -> (R, Vec<(String, ParaJustify)>) {
+    struct Reset(Option<Vec<(String, ParaJustify)>>);
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            PARA_JUSTIFY_LOG.with(|log| *log.borrow_mut() = self.0.take());
+        }
+    }
+    let prev = PARA_JUSTIFY_LOG.with(|log| log.borrow_mut().replace(Vec::new()));
+    let guard = Reset(prev);
+    let out = f();
+    let captured = PARA_JUSTIFY_LOG.with(|log| log.borrow_mut().take()).unwrap_or_default();
+    drop(guard);
+    (out, captured)
+}
+
+/// Whether the document's trailing `Block::Para` has already been closed by a terminated blank
+/// line (or empty quote line inside a block quote) in `src`, so further streamed appends cannot
+/// extend it.
+pub(in crate::markdown) fn tail_para_closed(src: &str, map: Option<&SpanMap>, quoted: bool) -> bool {
+    let Some(end) = map.and_then(|m| m.0.iter().map(|(s, _)| s.end).max()) else {
+        return false;
+    };
+    let Some(rest) = src.get(end..) else {
+        return false;
+    };
+    let Some(after_line) = rest.find('\n').map(|i| &rest[i + 1..]) else {
+        return false;
+    };
+    let Some(last_nl) = after_line.rfind('\n') else {
+        return false;
+    };
+    after_line[..last_nl].split('\n').any(|line| {
+        line.trim_end_matches('\r')
+            .bytes()
+            .all(|b| matches!(b, b' ' | b'\t') || (quoted && b == b'>'))
+    })
+}
+
 /// What a justified paragraph keeps whole: each inline code span with its padding, and each
 /// link's label.
 pub(in crate::markdown) fn atoms(inl: &Inline) -> Vec<std::ops::Range<usize>> {
@@ -329,22 +394,48 @@ impl Renderer<'_> {
         }
     }
 
-    pub(in crate::markdown) fn para(&self, inl: &Inline, map: Option<&SpanMap>, style: TextStyle, color: Color, justify: bool) -> El {
+    /// Justification mode for a `Block::Para`: keeps greedy breaks on an actively growing
+    /// streaming tail (without [`Markdown::reveal_lines`]) and applies total-fit to settled
+    /// blocks, closed trailing paragraphs, whole documents, and line-revealed paragraphs.
+    pub(in crate::markdown) fn para_justify(&self, open_tail: bool, map: Option<&SpanMap>) -> ParaJustify {
+        if !self.justify {
+            return ParaJustify::Ragged;
+        }
+        let live_tail = open_tail
+            && self.streaming
+            && self.reveal_lines.is_none()
+            && (self.input_transform.is_some()
+                || !tail_para_closed(&self.src, map, self.flow.get().quoted));
+        if live_tail {
+            ParaJustify::Greedy
+        } else {
+            ParaJustify::TotalFit
+        }
+    }
+
+    pub(in crate::markdown) fn para(&self, inl: &Inline, map: Option<&SpanMap>, style: TextStyle, color: Color, justify: ParaJustify) -> El {
         let resolved = self.resolve_links(inl);
         // Lines keep their own 22.4 points, as a page's do, so a long list doesn't drift a
-        // point per item.
-        // Greedy wrapping matches browser prose layout and guarantees a streamed reply never
-        // re-breaks lines or changes height on the frame streaming ends.
+        // point per item. Unjustified prose stays greedy; opted-in justification also keeps
+        // greedy breaks on an actively growing streaming tail so earlier closed lines stay put
+        // until the paragraph closes, then applies total-fit justification.
         let (spans, span_styles) = self.spans_resolved(&resolved, style);
         let mut e = rich(inl.text.clone(), spans).font(style).color(color).exact_lines();
         if !span_styles.is_empty() {
             e = e.span_styles(span_styles);
         }
         let code = inl.spans.iter().any(|s| matches!(s.2, Style::Code));
-        e = if justify && inl.text.contains(' ') && !(code && self.flow.get().quoted) {
-            e.justify_total_fit().no_wrap_ranges(atoms(&resolved))
+        let effective = if inl.text.contains(' ') && !(code && self.flow.get().quoted) {
+            justify
         } else {
-            e.wrap_greedy()
+            ParaJustify::Ragged
+        };
+        #[cfg(test)]
+        record_para_justify(&inl.text, effective);
+        e = match effective {
+            ParaJustify::TotalFit => e.justify_total_fit().no_wrap_ranges(atoms(&resolved)),
+            ParaJustify::Greedy => e.justify().wrap_greedy().no_wrap_ranges(atoms(&resolved)),
+            ParaJustify::Ragged => e.wrap_greedy(),
         };
         if self.wrap_anywhere {
             e = e.wrap_anywhere();
