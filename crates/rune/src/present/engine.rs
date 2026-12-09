@@ -38,7 +38,7 @@ pub(crate) struct PresenterEngine {
     scene: CommittedScene,
     history: PresentedFrameRing,
     #[cfg(not(target_arch = "wasm32"))]
-    ring_deltas: Vec<RingDelta>,
+    ring_deltas: Option<Vec<RingDelta>>,
     /// Separate GPU in-flight fence tracker decoupled from `history` so idle hit-test frames
     /// never pin removed textures indefinitely.
     in_flight_gpu_fences: VecDeque<(FrameId, Vec<ResourceFence>)>,
@@ -65,7 +65,7 @@ impl PresenterEngine {
                 true,
             ),
             #[cfg(not(target_arch = "wasm32"))]
-            ring_deltas: Vec::new(),
+            ring_deltas: None,
             in_flight_gpu_fences: VecDeque::with_capacity(config.safe_max_in_flight_gpu_frames()),
             scene: CommittedScene::new(
                 viewport,
@@ -112,9 +112,24 @@ impl PresenterEngine {
     }
 
     #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn enable_ring_deltas(&mut self) {
+        if self.ring_deltas.is_none() {
+            self.ring_deltas = Some(Vec::new());
+        }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[inline]
+    fn push_ring_delta(&mut self, delta: RingDelta) {
+        if let Some(deltas) = &mut self.ring_deltas {
+            deltas.push(delta);
+        }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
     #[inline]
     pub(crate) fn drain_ring_deltas(&mut self) -> impl Iterator<Item = RingDelta> + '_ {
-        self.ring_deltas.drain(..)
+        self.ring_deltas.iter_mut().flat_map(|v| v.drain(..))
     }
 
     #[cfg(not(target_arch = "wasm32"))]
@@ -163,7 +178,7 @@ impl PresenterEngine {
         let updated = self.history.set_target_present(frame_id, target_present_s);
         #[cfg(not(target_arch = "wasm32"))]
         if updated {
-            self.ring_deltas.push(RingDelta::SetTargetPresent {
+            self.push_ring_delta(RingDelta::SetTargetPresent {
                 frame_id,
                 target_present_s,
             });
@@ -532,7 +547,7 @@ impl PresenterEngine {
             {
                 if self.history.confirm(id, t) {
                     #[cfg(not(target_arch = "wasm32"))]
-                    self.ring_deltas.push(RingDelta::Confirm {
+                    self.push_ring_delta(RingDelta::Confirm {
                         frame_id: id,
                         actual_present_s: t,
                     });
@@ -561,7 +576,7 @@ impl PresenterEngine {
             if let PresentEffect::RecordDiscarded { frame_id: id } = effect {
                 if self.history.discard(id) {
                     #[cfg(not(target_arch = "wasm32"))]
-                    self.ring_deltas.push(RingDelta::Discard { frame_id: id });
+                    self.push_ring_delta(RingDelta::Discard { frame_id: id });
                     self.stats.discarded_frames = self.stats.discarded_frames.saturating_add(1);
                     let mut released = Vec::new();
                     if let Some(pos) = self
@@ -687,7 +702,9 @@ impl PresenterEngine {
         let frame = Arc::new(outcome.frame);
         let _ = self.history.push(Arc::clone(&frame));
         #[cfg(not(target_arch = "wasm32"))]
-        self.ring_deltas.push(RingDelta::Push(Arc::clone(&frame)));
+        if let Some(deltas) = &mut self.ring_deltas {
+            deltas.push(RingDelta::Push(Arc::clone(&frame)));
+        }
         frame
     }
 
@@ -711,22 +728,23 @@ impl PresenterEngine {
                 self.scene.set_surface_gen(surface_gen);
                 self.history.invalidate_surface(surface_gen);
                 #[cfg(not(target_arch = "wasm32"))]
-                self.ring_deltas
-                    .push(RingDelta::InvalidateSurface(surface_gen));
+                self.push_ring_delta(RingDelta::InvalidateSurface(surface_gen));
                 self.drain_in_flight_gpu_fences();
             }
             PresentEffect::InvalidateDevice { device_gen } => {
                 self.scene.set_device_gen(device_gen);
                 self.history.invalidate_device(device_gen);
                 #[cfg(not(target_arch = "wasm32"))]
-                self.ring_deltas
-                    .push(RingDelta::InvalidateDevice(device_gen));
+                self.push_ring_delta(RingDelta::InvalidateDevice(device_gen));
                 self.drain_in_flight_gpu_fences();
             }
             PresentEffect::ReleaseAllResources => {
                 self.history.clear();
                 #[cfg(not(target_arch = "wasm32"))]
-                self.ring_deltas.push(RingDelta::DrainAll);
+                if let Some(deltas) = &mut self.ring_deltas {
+                    deltas.clear();
+                    deltas.push(RingDelta::DrainAll);
+                }
                 let mut released = Vec::new();
                 while let Some((_, fences)) = self.in_flight_gpu_fences.pop_front() {
                     self.fences.unpin_many(&fences, &mut released);

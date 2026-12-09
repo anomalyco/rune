@@ -57,6 +57,7 @@ pub struct CommittedScene {
     scratch_visuals: FxHashMap<RetainedLayerId, PrevLayerVisual>,
     full_damage_pending: bool,
     targets: Arc<TargetRegistry>,
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     targets_gen: u64,
     gauge: SceneGauge,
 }

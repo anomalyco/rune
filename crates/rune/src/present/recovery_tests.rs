@@ -686,3 +686,80 @@ fn threaded_presenter_emits_one_frame_per_consecutive_patch_burst() {
     assert!((last.layer(RetainedLayerId(1)).unwrap().translation.x - 50.0).abs() < 1e-3);
     presenter.shutdown();
 }
+
+#[test]
+fn inline_presenter_frees_evicted_frames_without_retaining_ring_deltas() {
+    use std::sync::Arc;
+
+    let vp = PresentRect::new(0.0, 0.0, 400.0, 300.0);
+    let mut presenter =
+        InlinePresenter::new(PresenterConfig::default().with_history_capacity(8), vp, 1.0);
+    let layer = RetainedLayerDesc::new(
+        RetainedLayerId(1),
+        TargetGeneration(1),
+        PresentRect::new(0.0, 0.0, 50.0, 50.0),
+        vp,
+    );
+    let f0 = presenter
+        .apply_snapshot(
+            SceneSnapshot::new(
+                SceneGeneration(1),
+                SurfaceGeneration(1),
+                DeviceGeneration(1),
+                1,
+                vp,
+                1.0,
+                vec![layer],
+            ),
+            0.0,
+        )
+        .unwrap();
+    let weak_first = Arc::downgrade(&f0);
+    drop(f0);
+
+    let mut weak_mid = None;
+    let mut weak_last = None;
+    for seq in 1..=1_000u64 {
+        let patch = ScenePatch::new(
+            seq,
+            SceneGeneration(seq + 1),
+            SurfaceGeneration(1),
+            DeviceGeneration(1),
+        )
+        .with_property(PropertyUpdate::SetTranslation {
+            id: RetainedLayerId(1),
+            target: Vec2::new((seq % 200) as f32, 0.0),
+            spring: None,
+        });
+        let frame = presenter
+            .apply_patch(patch, seq as f64 * 0.008)
+            .unwrap()
+            .unwrap();
+        if seq == 500 {
+            weak_mid = Some(Arc::downgrade(&frame));
+        }
+        if seq == 1_000 {
+            weak_last = Some(Arc::downgrade(&frame));
+        }
+    }
+
+    assert_eq!(presenter.history_len(), 8);
+    assert!(
+        weak_first.upgrade().is_none(),
+        "initial evicted frame must be freed when ring deltas are disabled"
+    );
+    assert!(
+        weak_mid.unwrap().upgrade().is_none(),
+        "mid-run evicted frame must be freed after 1,000 inline frames"
+    );
+    assert!(
+        weak_last.as_ref().unwrap().upgrade().is_some(),
+        "latest frame remains retained in bounded history ring"
+    );
+
+    presenter.shutdown();
+    assert!(
+        weak_last.unwrap().upgrade().is_none(),
+        "shutdown releases final retained frame"
+    );
+}

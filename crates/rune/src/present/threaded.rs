@@ -229,7 +229,8 @@ impl ThreadedPresenter {
         let thread = std::thread::Builder::new()
             .name("rune present-scene".into())
             .spawn(move || {
-                let engine = PresenterEngine::new(config, viewport, dpi_scale, measure_cpu);
+                let mut engine = PresenterEngine::new(config, viewport, dpi_scale, measure_cpu);
+                engine.enable_ring_deltas();
                 super::worker::run_worker(engine, pacing, &inbox_w, &pub_w, on_frame);
             })?;
 
