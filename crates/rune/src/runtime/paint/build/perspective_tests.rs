@@ -163,7 +163,7 @@ fn positive_rotate_y_turns_right_edge_away_left_edge_nearer_and_hits_projected_q
     assert!(approx(info.rect[0] + info.rect[2], tr[0], 0.02), "{:?} vs {tr:?}", info.rect);
     assert!(approx(info.rect[1] + info.rect[3], bl[1], 0.02), "{:?} vs {bl:?}", info.rect);
 
-    let card = rt_default.core().live_index("card").unwrap();
+    let card = rt_default.core().tree.selects_index("card").unwrap();
     // Just inside the enlarged near bottom-left edge (below upright y = 100.0).
     assert_eq!(rt_default.core().top_hit(tl[0] + 2.0, bl[1] - 1.0), Some(card), "enlarged near bottom-left must hit");
     // Outside foreshortened far top-right edge (inside upright [100..300, 0..100] but above tr[1] ≈ 2.38).
@@ -220,7 +220,7 @@ fn negative_rotate_y_and_custom_origin_and_hidpi_scale() {
     }
 
     // Negative rotate_y turns right edge nearer (y < 100 hits) and left edge away (y = 100.5 misses).
-    let neg = rt1.core().live_index("neg").unwrap();
+    let neg = rt1.core().tree.selects_index("neg").unwrap();
     let tr = project_y(100.0, -50.0, -FRAC_PI_6, 1000.0, [200.0, 150.0]);
     let tl = project_y(-100.0, -50.0, -FRAC_PI_6, 1000.0, [200.0, 150.0]);
     assert_eq!(rt1.core().top_hit(tr[0] - 2.0, tr[1] + 1.0), Some(neg));
@@ -267,7 +267,7 @@ fn css_composition_order_with_rotate_z_and_negative_scale_mirroring() {
     );
     rt.frame(0.0);
 
-    let combo = rt.core().live_index("combo").unwrap();
+    let combo = rt.core().tree.selects_index("combo").unwrap();
     // Top edge (u = -100, w = 0.95): horizontal half-span = 50 / 0.95 = 52.63 -> x in [147.37, 252.63].
     let top_y = 200.0 - (100.0 * FRAC_PI_6.cos()) / 0.95;
     // Bottom edge (u = +100, w = 1.05): horizontal half-span = 50 / 1.05 = 47.62 -> x in [152.38, 247.62].
@@ -276,7 +276,7 @@ fn css_composition_order_with_rotate_z_and_negative_scale_mirroring() {
     assert_eq!(rt.core().top_hit(251.0, bot_y - 2.0), None, "far bottom edge is narrower");
 
     // Negative determinant mirroring (`scale_xy(-1, 1)`) must still keep `inv_w > 0` valid!
-    let mir = rt.core().live_index("mirrored").unwrap();
+    let mir = rt.core().tree.selects_index("mirrored").unwrap();
     assert_eq!(rt.core().top_hit(150.0, 180.0), Some(mir), "mirrored centre must hit");
     let [lx, ly] = rt.core().to_local(mir, 150.0, 180.0);
     assert!(approx(lx, 50.0, 1e-2) && approx(ly, 30.0, 1e-2), "mirrored centre local ({lx}, {ly})");
@@ -309,7 +309,7 @@ fn backface_and_edge_on_angles_cull_paint_bounds_hits_and_selection_while_tau_dr
         let info = rt.elements().into_iter().find(|e| e.key.as_deref() == Some("card")).unwrap();
         assert_eq!((info.rect[2], info.rect[3]), (0.0, 0.0), "angle {culled}: rect must be empty: {:?}", info.rect);
         assert_eq!(rt.core().top_hit(110.0, 90.0), None, "angle {culled}: must not hit");
-        let lbl = rt.core().live_index("card/label").unwrap();
+        let lbl = rt.core().tree.selects_index("card/label").unwrap();
         assert!(rt.core().is_text_hidden(lbl), "angle {culled}: backface text must be hidden from selection");
     }
 
@@ -326,7 +326,7 @@ fn backface_and_edge_on_angles_cull_paint_bounds_hits_and_selection_while_tau_dr
     );
     rt_tau.frame(0.0);
     assert!(rt_tau.instances.iter().all(|q| !q.is_perspective_layer()), "TAU should skip perspective layer");
-    let card = rt_tau.core().live_index("card").unwrap();
+    let card = rt_tau.core().tree.selects_index("card").unwrap();
     assert_eq!(rt_tau.core().top_hit(110.0, 90.0), Some(card));
 }
 
@@ -459,7 +459,7 @@ fn live_rotate_y_updates_without_commit_supports_smooth_and_restores_on_unbind()
     assert!(smooth_mid > 0.0 && smooth_mid < FRAC_PI_6, "expected mid-spring, got {smooth_mid}");
 
     // Hit testing reflects the live projected quad.
-    let card = rt.core().live_index("card").unwrap();
+    let card = rt.core().tree.selects_index("card").unwrap();
     let tr = project_y(100.0, -50.0, FRAC_PI_6, 1000.0, [200.0, 150.0]);
     assert_eq!(rt.core().top_hit(tr[0] - 2.0, 100.5), None);
     assert_eq!(rt.core().top_hit(tr[0] - 2.0, tr[1] + 2.0), Some(card));
@@ -604,7 +604,7 @@ fn nested_perspective_layers_compose_hit_testing() {
         Env::new(false, 1.0),
     );
     rt.frame(0.0);
-    let inner = rt.core().live_index("outer/inner").unwrap();
+    let inner = rt.core().tree.selects_index("outer/inner").unwrap();
     // Outer rotates inner's perspective trapezoid 90° CW about (200, 200):
     // near left edge moves to the top (wider, half-span ≈ 52.63); far right moves to bottom (≈ 47.62).
     let top_y = 200.0 - (100.0 * FRAC_PI_6.cos()) / 0.95;
