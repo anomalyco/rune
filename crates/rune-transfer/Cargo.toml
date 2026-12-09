@@ -42,7 +42,7 @@ libc = { workspace = true }
 arboard = { version = "3.6", default-features = false }
 block2 = { workspace = true }
 objc2 = { workspace = true }
-objc2-core-foundation = { workspace = true, features = ["std", "CFCGTypes", "CFString", "objc2"] }
+objc2-core-foundation = { workspace = true, features = ["std", "CFCGTypes", "CFData", "CFDictionary", "CFNumber", "CFString", "objc2"] }
 objc2-foundation = { workspace = true, features = ["std", "NSArray", "NSAttributedString", "NSData", "NSDictionary", "NSEnumerator", "NSError", "NSGeometry", "NSObject", "NSOperation", "NSRange", "NSString", "NSURL", "NSValue", "block2", "objc2-core-foundation"] }
 objc2-app-kit = { workspace = true, features = ["std", "bitflags", "block2", "objc2-core-foundation", "NSApplication", "NSAttributedString", "NSBitmapImageRep", "NSDragging", "NSDraggingItem", "NSDraggingSession", "NSEvent", "NSFilePromiseProvider", "NSGraphicsContext", "NSImage", "NSImageRep", "NSPasteboard", "NSPasteboardItem", "NSResponder", "NSView", "NSWindow"] }
 
