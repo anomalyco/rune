@@ -75,6 +75,11 @@ impl LongPressState {
     }
 
     #[inline]
+    pub(super) fn active_drag_path(&self) -> Option<&str> {
+        self.active_drag.as_ref().map(|a| a.path.as_str())
+    }
+
+    #[inline]
     pub(super) fn is_active(&self) -> bool {
         self.mouse_armed.is_some() || self.active_drag.is_some()
     }

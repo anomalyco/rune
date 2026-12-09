@@ -280,7 +280,10 @@ impl super::Renderer {
         self.set_layer_motion_blurs(rt.layer_motion_blurs());
         let byte_source = self.srgb_blend && matches!(self.format, wgpu::TextureFormat::Bgra8Unorm | wgpu::TextureFormat::Rgba8Unorm);
         self.uploads.invalidate_ui_baseline();
+        let prev_sync = self.layers.sync_element_shaders;
+        self.layers.sync_element_shaders = true;
         self.prepare_with_precision(device, queue, &mut rt.text.atlas, &rt.instances, size, byte_source);
+        self.layers.sync_element_shaders = prev_sync;
         let mut encoder = device.create_command_encoder(&Default::default());
         self.draw(&mut encoder, &target.view, rt.clear_color());
         target.copy(&mut encoder);

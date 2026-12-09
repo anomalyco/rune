@@ -685,3 +685,268 @@ fn web_host_context_menu_policy_uses_confirming_timer_for_long_press_targets() {
     assert_eq!((rt.state.lp, rt.state.sec), (1, 1));
     rt.touch(2, TouchPhase::Ended, 150.0, 50.0, now + 0.1);
 }
+
+#[test]
+fn active_long_press_drag_preserves_capture_hover_within_cursor_and_stamp() {
+    use crate::runtime::motion::props::P_HOVER;
+    use crate::{Color, Cursor};
+
+    #[derive(Default)]
+    struct S {
+        show_card: bool,
+        drag_phases: Vec<Phase>,
+        bg_hovered_in_tx: Vec<bool>,
+        group_hover: Vec<bool>,
+        card_hover: Vec<bool>,
+        bg_on_hover: usize,
+        bg_hover_change: Vec<bool>,
+    }
+
+    fn view(s: &S, _: &mut Cx<S>) -> El {
+        let mut root = col().size(240.0, 120.0);
+        if s.show_card {
+            root = root.child(
+                col()
+                    .key("card-group")
+                    .absolute(0.0, 0.0)
+                    .size(100.0, 100.0)
+                    .on_hover_change(|s: &mut S, inside, _| s.group_hover.push(inside))
+                    .child(
+                        el().key("drag-card")
+                            .size(100.0, 100.0)
+                            .cursor(Cursor::Grabbing)
+                            .long_press_delay(Duration::from_millis(250))
+                            .on_hover_change(|s: &mut S, inside, _| s.card_hover.push(inside))
+                            .on_long_press_drag(|s: &mut S, d: &mut Drag, tx| {
+                                s.drag_phases.push(d.phase);
+                                s.bg_hovered_in_tx.push(tx.is_hovered("bg"));
+                            }),
+                    ),
+            );
+        }
+        root.child(
+            el().key("bg")
+                .absolute(120.0, 0.0)
+                .size(100.0, 100.0)
+                .hover(Color::WHITE)
+                .cursor(Cursor::Pointer)
+                .on_hover(|s: &mut S| s.bg_on_hover += 1)
+                .on_hover_change(|s: &mut S, inside, _| s.bg_hover_change.push(inside)),
+        )
+    }
+
+    let bg_hover_target = |rt: &Runtime<S>| -> f32 {
+        let id = rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some("bg")).unwrap().id;
+        rt.scene.store().target(id, P_HOVER).unwrap_or(0.0)
+    };
+
+    let mut rt = Runtime::new(S { show_card: true, ..S::default() }, view, (240.0, 120.0), Env::default());
+    rt.frame(0.0);
+
+    // Hover card before pressing.
+    rt.pointer_move(40.0, 40.0);
+    rt.frame(0.0);
+    assert_eq!(rt.state.group_hover, [true]);
+    assert_eq!(rt.state.card_hover, [true]);
+    assert_eq!(rt.cursor(), Cursor::Grabbing);
+    let stamp_idle = rt.core().interaction_stamp();
+    assert_eq!(stamp_idle.captured_hash, None);
+    assert_eq!(stamp_idle.hover_captured_hash, None);
+
+    // Activate on_long_press_drag: capture, hover_captured_path, cursor, and InteractionStamp stay bound.
+    rt.pointer_down(40.0, 40.0);
+    rt.frame(0.25);
+    assert_eq!(rt.state.drag_phases, [Phase::Down]);
+    assert!(rt.pointer_captured());
+    let drag_path = rt.core().pointer.captured_path().expect("active drag must expose captured_path").to_owned();
+    assert!(drag_path.ends_with("/drag-card"), "unexpected captured path: {drag_path}");
+    assert_eq!(rt.core().hover_captured_path(), Some(drag_path.as_str()));
+    let stamp_active = rt.core().interaction_stamp();
+    assert!(stamp_active.captured_hash.is_some());
+    assert_eq!(stamp_active.hover_captured_hash, stamp_active.captured_hash);
+    assert_ne!(stamp_active.captured_hash, stamp_idle.captured_hash);
+
+    // Drag over background sibling: sibling must not receive hover, hover visuals, or override cursor;
+    // ancestor and dragged element keep hover-within retention.
+    rt.pointer_move(160.0, 40.0);
+    rt.frame(0.05);
+    assert_eq!(rt.state.drag_phases, [Phase::Down, Phase::Move]);
+    assert_eq!(rt.state.bg_on_hover, 0);
+    assert!(rt.state.bg_hover_change.is_empty());
+    assert_eq!(rt.state.bg_hovered_in_tx, [false, false]);
+    assert_eq!(bg_hover_target(&rt), 0.0);
+    assert_eq!(rt.state.group_hover, [true], "ancestor hover-within must persist during active drag");
+    assert_eq!(rt.state.card_hover, [true], "dragged element hover-within must persist during active drag");
+    assert_eq!(rt.cursor(), Cursor::Grabbing);
+    assert_eq!(rt.core().cursor_path(), Some(drag_path.as_str()));
+
+    // Drop over sibling: capture and stamp clear, hover-within releases, sibling receives hover & cursor.
+    rt.pointer_up(160.0, 40.0);
+    rt.frame(0.0);
+    assert_eq!(rt.state.drag_phases, [Phase::Down, Phase::Move, Phase::Up]);
+    assert!(!rt.pointer_captured());
+    assert_eq!(rt.core().pointer.captured_path(), None);
+    assert_eq!(rt.core().hover_captured_path(), None);
+    let stamp_after_drop = rt.core().interaction_stamp();
+    assert_eq!(stamp_after_drop.captured_hash, None);
+    assert_eq!(stamp_after_drop.hover_captured_hash, None);
+    assert_eq!(rt.state.group_hover, [true, false]);
+    assert_eq!(rt.state.card_hover, [true, false]);
+    assert_eq!(rt.state.bg_on_hover, 1);
+    assert_eq!(rt.state.bg_hover_change, [true]);
+    assert_eq!(bg_hover_target(&rt), 1.0);
+    assert_eq!(rt.cursor(), Cursor::Pointer);
+
+    // Escape mid-drag releases capture, hover, cursor, and stamp cleanly.
+    rt.pointer_move(40.0, 40.0);
+    rt.frame(0.0);
+    rt.pointer_down(40.0, 40.0);
+    rt.frame(0.25);
+    rt.pointer_move(160.0, 40.0);
+    rt.frame(0.05);
+    assert_eq!(rt.cursor(), Cursor::Grabbing);
+    assert_eq!(bg_hover_target(&rt), 0.0);
+    rt.key(KeyEvent { key: Key::Escape, mods: Mods::default() });
+    rt.frame(0.0);
+    assert!(!rt.pointer_captured());
+    assert_eq!(rt.core().pointer.captured_path(), None);
+    assert_eq!(rt.core().hover_captured_path(), None);
+    let stamp_after_esc = rt.core().interaction_stamp();
+    assert_eq!(stamp_after_esc.captured_hash, None);
+    assert_eq!(stamp_after_esc.hover_captured_hash, None);
+    assert_eq!(rt.cursor(), Cursor::Pointer);
+    assert_eq!(bg_hover_target(&rt), 1.0);
+    rt.pointer_up(160.0, 40.0);
+    rt.frame(0.0);
+
+    // Unmount mid-drag releases capture, hover, cursor, and stamp cleanly.
+    rt.pointer_move(40.0, 40.0);
+    rt.frame(0.0);
+    rt.pointer_down(40.0, 40.0);
+    rt.frame(0.25);
+    rt.pointer_move(160.0, 40.0);
+    rt.frame(0.05);
+    assert_eq!(rt.cursor(), Cursor::Grabbing);
+    assert_eq!(bg_hover_target(&rt), 0.0);
+    rt.update(|s, _| s.show_card = false);
+    rt.frame(0.0);
+    rt.frame(0.0);
+    assert!(!rt.pointer_captured());
+    assert_eq!(rt.core().pointer.captured_path(), None);
+    assert_eq!(rt.core().hover_captured_path(), None);
+    let stamp_after_unmount = rt.core().interaction_stamp();
+    assert_eq!(stamp_after_unmount.captured_hash, None);
+    assert_eq!(stamp_after_unmount.hover_captured_hash, None);
+    assert_eq!(rt.cursor(), Cursor::Pointer);
+    assert_eq!(bg_hover_target(&rt), 1.0);
+    rt.pointer_up(160.0, 40.0);
+    rt.frame(0.0);
+}
+
+#[test]
+fn active_long_press_drag_rebinds_path_across_unkeyed_sibling_shift() {
+    use crate::Cursor;
+
+    #[derive(Default)]
+    struct S {
+        insert_banner: bool,
+        events: Vec<(Phase, f32, f32, bool)>,
+    }
+
+    fn view(s: &S, _: &mut Cx<S>) -> El {
+        let mut root = col().size(200.0, 260.0);
+        if s.insert_banner {
+            // Unkeyed sibling shifts the unkeyed wrapper below, exercising rebind_press_path.
+            root = root.child(el().h(40.0));
+        }
+        root.child(
+            col().child(
+                el().key("drag-card")
+                    .size(100.0, 80.0)
+                    .cursor(Cursor::Grabbing)
+                    .long_press_delay(Duration::from_millis(250))
+                    .on_long_press_drag(|s: &mut S, d: &mut Drag, _| {
+                        s.events.push((d.phase, d.x, d.y, d.cancelled()));
+                    }),
+            ),
+        )
+        .child(el().key("bg").absolute(120.0, 0.0).size(80.0, 260.0).cursor(Cursor::Pointer))
+    }
+
+    let mut rt = Runtime::new(S::default(), view, (200.0, 260.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+
+    // 1. Mouse: activate drag, insert unkeyed sibling before unkeyed wrapper, verify rebind keeps drag live.
+    rt.pointer_down(30.0, 50.0);
+    rt.frame(0.25);
+    assert_eq!(rt.state.events, [(Phase::Down, 30.0, 50.0, false)]);
+    let old_path = rt.core().pointer.captured_path().unwrap().to_owned();
+    let old_stamp = rt.core().interaction_stamp();
+
+    rt.update(|s, tx| {
+        s.insert_banner = true;
+        tx.instant();
+    });
+    rt.frame(0.0);
+    assert!(rt.pointer_captured(), "sibling shift must rebind active_drag instead of cancelling");
+    assert_eq!(rt.state.events.len(), 1, "rebind must not emit cancelled Up");
+    let new_path = rt.core().pointer.captured_path().unwrap().to_owned();
+    assert_ne!(new_path, old_path);
+    assert!(new_path.ends_with("/drag-card"));
+    assert_eq!(rt.core().hover_captured_path(), Some(new_path.as_str()));
+    let new_stamp = rt.core().interaction_stamp();
+    assert!(new_stamp.captured_hash.is_some());
+    assert_ne!(new_stamp.captured_hash, old_stamp.captured_hash);
+    assert_eq!(new_stamp.hover_captured_hash, new_stamp.captured_hash);
+
+    // Dragging over sibling after rebind uses shifted local coords (90 - 40 = 50) and keeps cursor locked.
+    rt.pointer_move(150.0, 90.0);
+    rt.frame(0.05);
+    assert_eq!(rt.cursor(), Cursor::Grabbing);
+    assert_eq!(rt.core().cursor_path(), Some(new_path.as_str()));
+    rt.pointer_up(150.0, 90.0);
+    rt.frame(0.0);
+    assert_eq!(
+        rt.state.events,
+        [
+            (Phase::Down, 30.0, 50.0, false),
+            (Phase::Move, 150.0, 50.0, false),
+            (Phase::Up, 150.0, 50.0, false),
+        ]
+    );
+    assert_eq!(rt.core().pointer.captured_path(), None);
+    assert_eq!(rt.cursor(), Cursor::Pointer);
+
+    // 2. Touch: active drag also rebinds across unkeyed sibling removal without cancelling.
+    rt.state.events.clear();
+    let now = rt.clock();
+    rt.touch(1, TouchPhase::Started, 30.0, 60.0, now);
+    rt.frame(0.25);
+    assert_eq!(rt.state.events, [(Phase::Down, 30.0, 20.0, false)]);
+    let touch_old = rt.core().pointer.captured_path().unwrap().to_owned();
+
+    rt.update(|s, tx| {
+        s.insert_banner = false;
+        tx.instant();
+    });
+    rt.frame(0.0);
+    assert!(rt.pointer_captured());
+    assert_eq!(rt.state.events.len(), 1);
+    let touch_new = rt.core().pointer.captured_path().unwrap().to_owned();
+    assert_ne!(touch_new, touch_old);
+    assert!(touch_new.ends_with("/drag-card"));
+
+    rt.touch(1, TouchPhase::Moved, 70.0, 55.0, now + 0.30);
+    rt.frame(0.05);
+    rt.touch(1, TouchPhase::Ended, 70.0, 55.0, now + 0.35);
+    rt.frame(0.0);
+    assert_eq!(
+        rt.state.events,
+        [
+            (Phase::Down, 30.0, 20.0, false),
+            (Phase::Move, 70.0, 55.0, false),
+            (Phase::Up, 70.0, 55.0, false),
+        ]
+    );
+    assert_eq!(rt.core().pointer.captured_path(), None);
+}

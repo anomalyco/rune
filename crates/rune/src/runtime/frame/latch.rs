@@ -100,6 +100,19 @@ impl RuntimeCore {
         self.latch_after_picks(app, tx);
     }
 
+    /// Latches any `Tx::request_paste` calls from `tx` into the bounded FIFO paste queue so
+    /// subsequent keystrokes in the same frame buffer behind them.
+    pub(in crate::runtime) fn latch_paste_requests(&mut self, tx: &mut Tx) {
+        let count = tx.take_cold(|cold| &mut cold.paste);
+        if count == 0 {
+            return;
+        }
+        let target = self.paste_target();
+        for _ in 0..count {
+            self.queue_paste_request(target.clone());
+        }
+    }
+
     /// Latches programmatic focus requests (`Tx::blur`, `Tx::focus*`) so the next commit's
     /// `sync_requested_focus` applies them against the new view's accessors.
     pub(in crate::runtime) fn latch_focus(&mut self, tx: &mut Tx) {
@@ -226,7 +239,7 @@ impl RuntimeCore {
                 .filter(|(_, pills)| !pills.is_empty());
             self.copy_request = Some(copy);
         }
-        if tx.take_cold(|cold| &mut cold.paste) { self.edit.paste_request = Some(self.paste_target()); }
+        self.latch_paste_requests(tx);
         let primary = tx.take_cold(|cold| &mut cold.primary_selection);
         #[cfg(any(target_os = "linux", test))]
         if let Some(provider) = primary { self.offer_primary(app, provider); }

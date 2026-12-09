@@ -2,8 +2,8 @@
 //! device.
 
 use super::{
-    BatchBind, Instance, Renderer, RunKind, backdrop_blur, breaker, dxbc, effect_warm, fill, layers, pass::Backdrop,
-    shader_check, upload, variant,
+    BatchBind, Instance, Renderer, RunKind, backdrop_blur, breaker, dxbc, effect_warm,
+    element_shader, fill, layers, pass::Backdrop, shader_check, upload, variant,
 };
 
 use super::damaged;
@@ -15,6 +15,7 @@ use super::damaged;
 pub(crate) struct WarmRenderer {
     pub(super) effect_warm: effect_warm::EffectWarm,
     pub(super) pinned_building: variant::PinnedState,
+    pub(super) element_shader_worker: element_shader::CompileWorker,
     pub(super) first_frame_submitted: std::sync::atomic::AtomicBool,
     pub(super) surfaces_building: Option<crate::native_surface::Building>,
     pub(super) pipeline: wgpu::RenderPipeline,
@@ -95,6 +96,7 @@ impl Renderer {
             pinned,
             pinned_extra,
             pinned_building,
+            element_shader_worker,
             kinds,
             lcd_frame,
             frame_wake,
@@ -148,6 +150,7 @@ impl Renderer {
             pinned,
             pinned_extra,
             pinned_building,
+            element_shader_worker,
             kinds,
             lcd_frame,
             frame_wake,
@@ -232,6 +235,7 @@ impl Renderer {
             pinned,
             pinned_extra,
             pinned_building,
+            element_shader_worker,
             kinds,
             lcd_frame,
             frame_wake,
@@ -283,6 +287,7 @@ impl Renderer {
             pinned,
             pinned_extra,
             pinned_building,
+            element_shader_worker,
             kinds,
             lcd_frame,
             frame_wake,

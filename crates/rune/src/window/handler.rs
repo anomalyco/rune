@@ -72,6 +72,8 @@ impl ApplicationHandler<WakeEvent> for Windows {
             let _handling = crate::quit::handling();
             let Some(factory) = this.factory.take() else { return };
             crate::marks::mark("loop.resumed");
+            #[cfg(all(feature = "accessibility", target_os = "macos"))]
+            crate::a11y::install_macos_app_accessibility();
             let wayland = is_wayland(event_loop);
             let displays = displays::collect(event_loop);
             let specs = crate::windows::flatten(factory(&displays));

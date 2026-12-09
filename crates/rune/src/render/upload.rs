@@ -738,6 +738,20 @@ impl Renderer {
         self.surfaces.is_none() && self.surfaces_building.is_some()
     }
 
+    /// Whether any custom `El::shader` pipeline for a visible element is still compiling off the
+    /// UI thread, so the frame drew unshaded and must not settle `Presented` until the wake fires.
+    #[cfg_attr(any(target_arch = "wasm32", target_os = "android", target_os = "ios"), allow(dead_code))]
+    pub(crate) fn element_shaders_pending(&self) -> bool {
+        self.layers.element_shaders.as_ref().is_some_and(super::element_shader::Cache::checking)
+    }
+
+    /// Whether any background pipeline compilation (native surfaces or custom `El::shader`) caused
+    /// this frame to draw a fallback and must keep `Presented` invalidated until redraw.
+    #[cfg_attr(any(target_arch = "wasm32", target_os = "android", target_os = "ios"), allow(dead_code))]
+    pub(crate) fn async_pipelines_pending(&self) -> bool {
+        self.surfaces_pending() || self.element_shaders_pending()
+    }
+
     /// Punches these native surfaces' places out of the window's pixels from the next
     /// `prepare_surfaces` on, for clips shown on their own layer underneath (Windows).
     #[cfg(target_os = "windows")]

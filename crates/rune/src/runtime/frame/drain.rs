@@ -124,8 +124,20 @@ impl RuntimeCore {
         drag_cancelled: &mut bool,
         #[cfg(debug_assertions)] ran_other: &mut bool,
     ) {
-        let mut iter = queue.into_iter();
-        while let Some(Queued { action, at, input, press_activation, a11y_fence }) = iter.next() {
+        let mut pending_actions = queue.into_deque();
+        while let Some(queued) = pending_actions.pop_front() {
+            if tx.cold().is_some_and(|cold| cold.paste > 0) {
+                self.latch_paste_requests(tx);
+            }
+            if self.edit.paste_queue.should_buffer(&queued.action) {
+                if let Some(flushed) = self.edit.paste_queue.buffer_or_overflow(queued) {
+                    for item in flushed.into_iter().rev() {
+                        pending_actions.push_front(item);
+                    }
+                }
+                continue;
+            }
+            let Queued { action, at, input, press_activation, a11y_fence } = queued;
             if let Some(fence) = a11y_fence && !self.verify_queued_a11y_fence(fence) {
                 continue;
             }
@@ -239,7 +251,7 @@ impl RuntimeCore {
                 #[cfg(debug_assertions)]
                 let checks = self.frame.live_checks();
                 if matches!(action, Action::Physical(crate::PhysicalInput::Modifiers(_), _, _)) {
-                    self.kbd.set_defer_modifier_releases(input::modifier_keys::upcoming_physical_releases(iter.as_slice()));
+                    self.kbd.set_defer_modifier_releases(input::modifier_keys::upcoming_physical_releases(pending_actions.make_contiguous()));
                 }
                 let res = self.run_action(app, action, press_activation, tx);
                 #[cfg(debug_assertions)]

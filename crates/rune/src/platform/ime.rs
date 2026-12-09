@@ -261,6 +261,27 @@ pub(crate) const fn windows_should_cancel_ime(focused_hwnd: isize, window_hwnd: 
     window_hwnd != 0 && focused_hwnd == window_hwnd
 }
 
+/// Win32 `WM_IME_COMPOSITION` `lParam` bit flags matching `windows_sys::Win32::UI::Input::Ime`.
+#[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
+pub(crate) const WINDOWS_GCS_COMPSTR: u32 = 0x0008;
+#[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
+pub(crate) const WINDOWS_GCS_COMPATTR: u32 = 0x0010;
+#[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
+pub(crate) const WINDOWS_GCS_COMPCLAUSE: u32 = 0x0020;
+#[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
+pub(crate) const WINDOWS_GCS_CURSORPOS: u32 = 0x0080;
+
+/// Whether a Win32 `WM_IME_COMPOSITION` `lParam` carries any preedit text, caret, attribute, or
+/// clause update (`GCS_COMPSTR | GCS_CURSORPOS | GCS_COMPATTR | GCS_COMPCLAUSE`).
+#[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
+pub(crate) const fn windows_composition_has_preedit_update(lparam: isize) -> bool {
+    const MASK: u32 = WINDOWS_GCS_COMPSTR
+        | WINDOWS_GCS_CURSORPOS
+        | WINDOWS_GCS_COMPATTR
+        | WINDOWS_GCS_COMPCLAUSE;
+    (lparam as u32 & MASK) != 0
+}
+
 /// Drops the window's open composition, if any.
 #[cfg(target_os = "windows")]
 #[allow(unsafe_code)]
@@ -428,3 +449,6 @@ mod tests;
 #[cfg(test)]
 #[path = "ime/isolation_tests.rs"]
 mod isolation_tests;
+#[cfg(test)]
+#[path = "ime/windows_composition_tests.rs"]
+mod windows_composition_tests;

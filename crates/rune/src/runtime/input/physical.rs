@@ -13,6 +13,13 @@ fn pair_text(event: &mut PhysicalInput, key: Option<&KeyEvent>) {
 
 pub(in crate::runtime) struct Fallback { key: KeyEvent, base: Option<char>, unhandled: Option<Unhandled> }
 
+impl Fallback {
+    #[inline]
+    pub(in crate::runtime) fn key(&self) -> &KeyEvent {
+        &self.key
+    }
+}
+
 /// What a window does with a logical key no handler took: close or minimize as its title-bar
 /// button would, or run a menu item. A standard ⌘W or ⌘M item, Windows' Alt+F4 close chord, or an
 /// app's item marked `MenuItem::keys_first`, asks for it, so an app's own binding wins. On

@@ -44,7 +44,23 @@ struct Out {
 @vertex
 fn vs(i: In) -> Out {
     let corner = vec2<f32>(f32(i.vi & 1u), f32(i.vi >> 1u));
-    let p = i.rect.xy - vec2<f32>(1.0) + corner * (i.rect.zw + vec2<f32>(2.0));
+    var lo = i.rect.xy - vec2<f32>(1.0);
+    var hi = lo + (i.rect.zw + vec2<f32>(2.0));
+    // Clip the axis-aligned quad against `i.clip` (±1 px AA apron); `fs` derives UVs from `i.pos.xy`.
+    let clip_finite = all((bitcast<vec4<u32>>(i.clip) & vec4<u32>(0x7F800000u)) < vec4<u32>(0x71000000u));
+    let quad_finite = all((bitcast<vec4<u32>>(vec4<f32>(lo, hi)) & vec4<u32>(0x7F800000u)) < vec4<u32>(0x7F800000u));
+    if (clip_finite && quad_finite) {
+        if (i.clip.z <= i.clip.x || i.clip.w <= i.clip.y) {
+            hi = lo;
+        } else {
+            lo = max(lo, i.clip.xy - vec2<f32>(1.0));
+            hi = min(hi, i.clip.zw + vec2<f32>(1.0));
+            if (hi.x <= lo.x || hi.y <= lo.y) {
+                hi = lo;
+            }
+        }
+    }
+    let p = select(lo, hi, corner > vec2<f32>(0.5));
     let size_px = select(g.viewport, projection.zw, projection.z > 0.0);
     let local = p - projection.xy;
     var o: Out;

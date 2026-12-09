@@ -202,9 +202,18 @@ pub(crate) fn native_worker_started() -> bool {
     rune_transfer::clipboard::native_worker_started()
 }
 
+#[cfg(any(test, target_arch = "wasm32"))]
 fn paste_purpose(rt: &crate::runtime::RuntimeCore, target: Option<String>) -> Purpose {
     let forms = rt.paste_forms(target.as_deref());
     Purpose::Paste(target, forms)
+}
+
+fn paste_queued_purpose(
+    rt: &crate::runtime::RuntimeCore,
+    req: crate::runtime::PasteRequest,
+) -> Purpose {
+    let forms = rt.paste_forms(req.target.as_deref());
+    Purpose::PasteQueued { id: req.id, forms }
 }
 
 pub(crate) struct Client {
@@ -323,8 +332,8 @@ impl Client {
                 );
             }
         }
-        if let Some(target) = pending.paste {
-            self.read_for(paste_purpose(rt, target));
+        for paste in pending.pastes {
+            self.read_for(paste_queued_purpose(rt, paste));
         }
         for id in pending.reads {
             self.read_for(Purpose::Read(id));
@@ -398,8 +407,7 @@ impl Client {
     pub(crate) fn receive_core(&self, rt: &mut crate::runtime::RuntimeCore) -> bool {
         let mut received = self.changed.swap(false, Ordering::SeqCst);
         for reply in self.replies.try_iter() {
-            deliver(rt, reply);
-            received = true;
+            received |= deliver(rt, reply);
         }
         // The primary selection's text is wanted: the next frame builds it (`serve_primary`).
         #[cfg(target_os = "linux")]
@@ -410,20 +418,43 @@ impl Client {
     }
 }
 
-fn deliver(rt: &mut crate::runtime::RuntimeCore, reply: Reply) {
+fn deliver(rt: &mut crate::runtime::RuntimeCore, reply: Reply) -> bool {
     match reply {
         Reply::Content {
             purpose: Purpose::Paste(target, _),
             content,
-        } => rt.paste_result(target, content),
+        } => {
+            rt.paste_result(target, content);
+            true
+        }
+        Reply::Content {
+            purpose: Purpose::PasteQueued { id, .. },
+            content,
+        } => rt.paste_result_queued(id, Some(content)),
+        Reply::PasteEmpty { id } => rt.paste_result_queued(id, None),
         Reply::Content {
             purpose: Purpose::Read(id),
             content,
-        } => rt.read_result(id, content),
-        Reply::PrimaryText { id, text } => rt.primary_read_result(id, text),
-        Reply::CopyImage { id, result } => rt.copy_image_result(id, result),
-        Reply::Formats { id, formats } => rt.formats_result(id, formats),
-        Reply::FormatData { id, data } => rt.format_read_result(id, data),
+        } => {
+            rt.read_result(id, content);
+            true
+        }
+        Reply::PrimaryText { id, text } => {
+            rt.primary_read_result(id, text);
+            true
+        }
+        Reply::CopyImage { id, result } => {
+            rt.copy_image_result(id, result);
+            true
+        }
+        Reply::Formats { id, formats } => {
+            rt.formats_result(id, formats);
+            true
+        }
+        Reply::FormatData { id, data } => {
+            rt.format_read_result(id, data);
+            true
+        }
     }
 }
 
@@ -455,54 +486,55 @@ fn flush_to_memory(rt: &mut crate::runtime::RuntimeCore, m: &MemoryClipboard) {
         m.handle(Request::Write(copy, None));
         if let Some(rx) = copy_rx {
             for reply in rx.try_iter() {
-                deliver(rt, reply);
+                drop(deliver(rt, reply));
             }
         }
     }
-    let paste = pending.paste.map(|target| paste_purpose(rt, target));
-    let reads = paste
+    let pastes = pending
+        .pastes
         .into_iter()
-        .chain(pending.reads.into_iter().map(Purpose::Read));
+        .map(|req| paste_queued_purpose(rt, req));
+    let reads = pastes.chain(pending.reads.into_iter().map(Purpose::Read));
     for purpose in reads.collect::<Vec<_>>() {
         if let Some(reply) = m.answer(purpose) {
-            deliver(rt, reply);
+            drop(deliver(rt, reply));
         }
     }
     for id in pending.format_lists {
-        deliver(
+        drop(deliver(
             rt,
             Reply::Formats {
                 id,
                 formats: m.available_formats(),
             },
-        );
+        ));
     }
     for (id, mime) in pending.format_reads {
-        deliver(
+        drop(deliver(
             rt,
             Reply::FormatData {
                 id,
                 data: m.read_format(&mime),
             },
-        );
+        ));
     }
     for id in pending.primary_reads {
-        deliver(
+        drop(deliver(
             rt,
             Reply::PrimaryText {
                 id,
                 text: m.primary_text(),
             },
-        );
+        ));
     }
     for (id, mime) in pending.primary_format_reads {
-        deliver(
+        drop(deliver(
             rt,
             Reply::FormatData {
                 id,
                 data: m.read_primary_format(&mime),
             },
-        );
+        ));
     }
 }
 

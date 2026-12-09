@@ -85,8 +85,8 @@ pub(crate) struct TextInputState {
     /// Linux's primary selection (`runtime/input/primary_selection.rs`).
     #[cfg(any(target_os = "linux", test))]
     pub(crate) primary: primary_selection::PrimarySelection,
-    // Outer None: no read; inner None: app-level paste rather than a focused editor.
-    pub(crate) paste_request: Option<Option<String>>,
+    /// Bounded FIFO paste queue and keystroke ordering barrier (`runtime/input/paste.rs`).
+    pub(crate) paste_queue: crate::runtime::input::paste::PasteQueue,
     /// `Tx::read_clipboard` reads for the shell to start, by id.
     pub(crate) read_requests: Vec<u64>,
     /// `Tx::clipboard_formats` requests for the shell to start, by id.
@@ -152,7 +152,7 @@ impl TextInputState {
             spell_watch: None,
             #[cfg(any(target_os = "linux", test))]
             primary: Default::default(),
-            paste_request: None,
+            paste_queue: crate::runtime::input::paste::PasteQueue::default(),
             read_requests: Vec::new(),
             format_list_requests: Vec::new(),
             format_read_requests: Vec::new(),
@@ -528,7 +528,7 @@ impl RuntimeCore {
     pub(crate) fn take_clipboard_requests(&mut self) -> PendingClipboardRequests {
         PendingClipboardRequests {
             clear_secret: std::mem::take(&mut self.edit.clear_secret_request),
-            paste: self.edit.paste_request.take(),
+            pastes: self.edit.paste_queue.take_outbound(),
             reads: std::mem::take(&mut self.edit.read_requests),
             format_lists: std::mem::take(&mut self.edit.format_list_requests),
             format_reads: std::mem::take(&mut self.edit.format_read_requests),
@@ -553,7 +553,7 @@ impl RuntimeCore {
 /// Pending clipboard clear and read requests drained by a clipboard backend in one step.
 pub(crate) struct PendingClipboardRequests {
     pub(crate) clear_secret: bool,
-    pub(crate) paste: Option<Option<String>>,
+    pub(crate) pastes: Vec<crate::runtime::input::paste::PasteRequest>,
     pub(crate) reads: Vec<u64>,
     pub(crate) format_lists: Vec<u64>,
     pub(crate) format_reads: Vec<(u64, String)>,

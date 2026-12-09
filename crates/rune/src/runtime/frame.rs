@@ -302,7 +302,8 @@ impl RuntimeCore {
         let due_help = self.pointer.help_wait_due(self.clock);
         let due_repeat = self.pointer.press_repeat_due(self.clock);
         let due_keymap = self.kbd.keymap.pending_due(self.clock);
-        self.frame.idle_frame_begins(self.animating, polled || due.any() || due_touch || due_arena || due_help || due_repeat || due_keymap, live_woke);
+        let due_paste = self.edit.paste_queue.pending_due(self.clock);
+        self.frame.idle_frame_begins(self.animating, polled || due.any() || due_touch || due_arena || due_help || due_repeat || due_keymap || due_paste, live_woke);
         self.frame.drain_due_wakes(due);
         self.fire_hover_delays();
         self.fire_press_repeat();
@@ -313,6 +314,7 @@ impl RuntimeCore {
         self.fire_touch_hold(app);
         self.fire_mouse_long_press();
         self.fire_keymap_timeout();
+        self.fire_paste_timeout();
         // Marks are paint's (`paint::content`), and this frame paints: a pause that ends or words
         // the checker brought back show without the view running again.
         let (wake, spell_marked) = crate::spell::pause::tick(&mut self.edit.spell_watch, self.clock);

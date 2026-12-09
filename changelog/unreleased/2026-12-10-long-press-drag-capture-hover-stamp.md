@@ -1,0 +1,1 @@
+- **Long-press drag pointer capture, hover, cursor, path rebind, and interaction stamp (`rune`):** Preserved `captured_path()`, `hover_captured_path()`, ancestor `hover_within` retention, cursor locking, unkeyed sibling path rebinding, and `InteractionStamp` capture hashes while `El::on_long_press_drag` is active, releasing them cleanly on drop, Escape, or unmount (#5064).

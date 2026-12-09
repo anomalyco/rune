@@ -236,6 +236,10 @@ pub(in crate::runtime) struct Touch {
     pub(in crate::runtime) event_time: Option<f64>,
     /// Event timestamp when the current single-finger touch started.
     pub(in crate::runtime) down_time: f64,
+    /// Host-scoped pointer telemetry captured for the active single-finger touch so timer-fired
+    /// holds (`on_long_press`, `on_long_press_drag`, long-press `on_secondary_press_local`) keep
+    /// pressure and contact metrics.
+    down_telemetry: Option<crate::el::PointerTelemetry>,
     /// Pre-slop velocity history handed across `CancelPointer` when a touch enters `Mode::Edge`.
     pub(in crate::runtime) pending_edge_vel: Option<Box<super::pointer::velocity::DragVelocity>>,
     /// Active `El::on_edge_drag` target and fallback handler, kept in lockstep with `Mode::Edge`.
@@ -570,6 +574,7 @@ impl RuntimeCore {
         let _ = self.apply_hold_effects(hold_effects);
         self.pointer.touch.down_mods = self.kbd.held_mods;
         self.pointer.touch.down_time = time;
+        self.pointer.touch.down_telemetry = self.scoped_pointer_telemetry();
         let effects = step_touch(&mut self.pointer.touch.state, TouchInput::StartSingle { id, pos: (x, y), time, mode });
         self.apply_touch_effects(app, effects);
     }
@@ -583,11 +588,14 @@ impl RuntimeCore {
             self.pointer.touch.event_time = None;
             return;
         }
-        if self.pointer.touch.state.single().is_some_and(|f| f.id == id)
-            && let Some(held) = self.pointer.press.held_mut().filter(|h| h.touch)
-        {
-            let (dx, dy) = (x - held.at.0, y - held.at.1);
-            held.vel.record(Some(time), runtime_now, dx, dy);
+        if self.pointer.touch.state.single().is_some_and(|f| f.id == id) {
+            if let Some(telemetry) = self.scoped_pointer_telemetry() {
+                self.pointer.touch.down_telemetry = Some(telemetry);
+            }
+            if let Some(held) = self.pointer.press.held_mut().filter(|h| h.touch) {
+                let (dx, dy) = (x - held.at.0, y - held.at.1);
+                held.vel.record(Some(time), runtime_now, dx, dy);
+            }
         }
         let slop = self.pointer.touch.state.single_slop_query(id, (x, y)).map(|(origin, horizontal_bias, scroll)| {
             let (press_drags, drag_axis) = (self.press_drags(), self.press_drag_axis());
@@ -628,6 +636,9 @@ impl RuntimeCore {
         }
         let effects = step_touch(&mut self.pointer.touch.state, TouchInput::End { id, pos: (x, y), time, cancelled });
         self.apply_touch_effects(app, effects);
+        if !self.pointer.touch.state.is_active() {
+            self.pointer.touch.down_telemetry = None;
+        }
     }
 
     /// A finger still within the slop when its long press is due: under `DirectTimer` it fires
@@ -684,10 +695,17 @@ impl RuntimeCore {
     /// `drag_payload` / `on_drag_payload` source that yields `Some(payload)` (with a medium
     /// impact haptic tick), or otherwise into a secondary click where the finger went down.
     fn commit_touch_hold(&mut self, app: &dyn ViewDriver) {
-        let pending = self.pointer.touch.state.single().and_then(|f| matches!(f.mode, Mode::Pending { .. }).then_some(f.pos));
-        let (lift_drag, secondary) = self.resolve_touch_hold(app, pending);
-        let effects = step_touch(&mut self.pointer.touch.state, TouchInput::HoldFired { lift_drag, secondary });
-        self.apply_touch_effects(app, effects);
+        let run = |rt: &mut Self| {
+            let pending = rt.pointer.touch.state.single().and_then(|f| matches!(f.mode, Mode::Pending { .. }).then_some(f.pos));
+            let (lift_drag, secondary) = rt.resolve_touch_hold(app, pending);
+            let effects = step_touch(&mut rt.pointer.touch.state, TouchInput::HoldFired { lift_drag, secondary });
+            rt.apply_touch_effects(app, effects);
+        };
+        if let Some(telemetry) = self.pointer.touch.down_telemetry {
+            self.with_pointer_telemetry(telemetry, run);
+        } else {
+            run(self);
+        }
     }
 
     /// Attempts to lift a pending in-app payload drag on touch long-press at `at`.

@@ -121,9 +121,13 @@ impl Route {
 #[derive(Clone, Debug, PartialEq)]
 #[doc(hidden)]
 pub enum Purpose {
-    /// Cmd/Ctrl-V or `Tx::request_paste`, for this focused field or (`None`) the app, and the
+    /// Primary-selection or untagged paste, for this focused field or (`None`) the app, and the
     /// forms that target takes.
     Paste(Option<String>, Forms),
+    /// Ordered interactive paste (`Cmd/Ctrl+V`, `EditAction::Paste`, `Tx::request_paste`) with a
+    /// monotonic request id. Always answers (`Reply::Content` or `Reply::PasteEmpty`) so the
+    /// runtime can release buffered keystrokes immediately on an empty or failed clipboard read.
+    PasteQueued { id: u64, forms: Forms },
     /// `Tx::read_clipboard`'s callback with this id. It always hears back, empty or not.
     Read(u64),
 }
@@ -142,6 +146,7 @@ pub enum Forms {
 #[doc(hidden)]
 pub enum Reply {
     Content { purpose: Purpose, content: ClipboardContent },
+    PasteEmpty { id: u64 },
     PrimaryText { id: u64, text: Option<String> },
     CopyImage { id: u64, result: Result<(), CopyImageError> },
     Formats { id: u64, formats: Vec<String> },
@@ -197,10 +202,13 @@ pub enum Request {
 }
 impl Purpose {
     pub fn forms(&self) -> Forms {
-        match self { Purpose::Paste(_, forms) => *forms, Purpose::Read(_) => Forms::All }
+        match self {
+            Purpose::Paste(_, forms) | Purpose::PasteQueued { forms, .. } => *forms,
+            Purpose::Read(_) => Forms::All,
+        }
     }
-    /// Reads what this purpose needs from `cb` and what to send back: a paste skips an empty
-    /// clipboard.
+    /// Reads what this purpose needs from `cb` and what to send back: an untagged paste skips an
+    /// empty clipboard; a queued paste answers with `Reply::PasteEmpty`.
     fn answer<B: Backend>(self, cb: &mut B) -> Option<Reply> {
         let content = match self.forms() {
             Forms::Text => cb.text().map(ClipboardContent::from),
@@ -211,6 +219,10 @@ impl Purpose {
     pub fn reply(self, content: Option<ClipboardContent>) -> Option<Reply> {
         let content = match self {
             Purpose::Paste(..) => content?,
+            Purpose::PasteQueued { id, .. } => match content {
+                Some(content) => content,
+                None => return Some(Reply::PasteEmpty { id }),
+            },
             Purpose::Read(_) => content.unwrap_or_default(),
         };
         Some(Reply::Content { purpose: self, content: content.untrusted() })

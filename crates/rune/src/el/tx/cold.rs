@@ -210,7 +210,6 @@ tx_cold_fields! {
         or {
             /// `Tx::unclipped_flights`.
             unclipped_flights: bool,
-            paste: bool,
             /// `Tx::request_urgent_frame`: arms one-shot urgent frame admission on macOS.
             urgent_frame: bool,
             /// User-initiated close request (macOS unhandled ⌘W / Window › Close, assistive activation of
@@ -313,6 +312,8 @@ tx_cold_fields! {
             /// `Tx::resolve_popup_menu`: `Some(Some(id))` picks an item, `Some(None)` dismisses.
             popup_menu_resolution: Option<Option<String>>,
             window_frame: Option<crate::window::frame::FrameRequest>,
+            /// Number of `Tx::request_paste` calls queued in this transaction (saturating).
+            paste: u8,
             clear_secret: bool,
             copy: Option<crate::ClipboardWrite>,
             copy_image_callback: Option<CopyImageCallback>,
@@ -375,6 +376,7 @@ impl TxCold {
             popup_menu_opened,
             popup_menu_resolution,
             window_frame,
+            paste,
             clear_secret,
             copy,
             copy_image_callback,
@@ -410,6 +412,7 @@ impl TxCold {
         if let Some(request) = window_frame {
             self.window_frame = Some(self.window_frame.unwrap_or_default().merge(request));
         }
+        self.paste = self.paste.saturating_add(paste);
         if clear_secret && self.copy.as_ref().is_some_and(crate::ClipboardWrite::is_secret) { self.copy = None; }
         self.clear_secret |= clear_secret;
         if copy.is_some() {

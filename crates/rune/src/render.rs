@@ -94,6 +94,8 @@ mod residency_tests;
 #[cfg(test)]
 pub(crate) use prewarm_tests::lock_prewarm_for_test;
 #[cfg(test)]
+mod vs_clip_tests;
+#[cfg(test)]
 #[path = "render/warm_tests.rs"]
 mod warm_tests;
 #[cfg(all(test, not(target_arch = "wasm32")))]
@@ -476,6 +478,9 @@ pub struct Renderer {
     /// its Drop cancels remaining slots and joins every worker before GPU resources or the process
     /// tear down.
     pinned_building: variant::PinnedState,
+    /// Background custom `El::shader` pipeline compiler: listed ahead of GPU handles so its Drop
+    /// cancels queued shaders and joins the worker before GPU resources or the process tear down.
+    element_shader_worker: element_shader::CompileWorker,
     first_frame_submitted: std::sync::atomic::AtomicBool,
     surfaces: Option<crate::native_surface::SurfaceRenderer>,
     /// Per-device native surface texture importer for compositors (`surface_texture`), adopted
