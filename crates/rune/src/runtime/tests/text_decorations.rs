@@ -241,13 +241,14 @@ fn text_input_styled_decorations_remap_ime_secure_case_isolate_paragraphs_and_li
     struct App {
         edit: TextEdit,
         secure: bool,
+        deco: TextDecoration,
     }
     let deco = TextDecoration::underline(2..8).wavy().color(RED).thickness(1.5).offset(1.0);
-    let view = move |s: &App, _: &mut Cx<App>| {
+    let view = |s: &App, _: &mut Cx<App>| {
         let mut field = text_input(&s.edit, TextStyle::new(14.0, 400.0).lh(20.0))
             .key("field")
             .w(240.0)
-            .text_decoration(deco)
+            .text_decoration(s.deco)
             .color(Color::WHITE);
         if s.secure {
             field = field.secure();
@@ -255,7 +256,7 @@ fn text_input_styled_decorations_remap_ime_secure_case_isolate_paragraphs_and_li
         col().child(field)
     };
     let mut rt = Runtime::new(
-        App { edit: TextEdit::new("hello world"), secure: false },
+        App { edit: TextEdit::new("hello world"), secure: false, deco },
         view,
         (300.0, 80.0),
         Env::new(true, 1.0),
