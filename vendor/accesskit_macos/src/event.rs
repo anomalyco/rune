@@ -315,6 +315,23 @@ impl TreeChangeHandler for EventGenerator {
         {
             self.enqueue_selected_rows_change_if_needed(new_node);
         }
+        // Rune (vendor/accesskit_macos.patch): notify VoiceOver when an outline or treegrid row
+        // expands or collapses (`AXRowExpanded` / `AXRowCollapsed`).
+        if old_filter_result == FilterResult::Include
+            && matches!(new_node.role(), Role::TreeItem | Role::Row)
+        {
+            match (old_node.data().is_expanded(), new_node.data().is_expanded()) {
+                (Some(false), Some(true)) => self.events.push(QueuedEvent::Generic {
+                    node_id,
+                    notification: unsafe { NSAccessibilityRowExpandedNotification },
+                }),
+                (Some(true), Some(false)) => self.events.push(QueuedEvent::Generic {
+                    node_id,
+                    notification: unsafe { NSAccessibilityRowCollapsedNotification },
+                }),
+                _ => {}
+            }
+        }
     }
 
     fn focus_moved(&mut self, _old_node: Option<&NodeRef>, new_node: Option<&NodeRef>) {
@@ -332,5 +349,113 @@ impl TreeChangeHandler for EventGenerator {
             self.enqueue_selected_rows_change_if_needed(node);
         }
         self.events.push(QueuedEvent::NodeDestroyed(node.id()));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::context::ActionHandlerWrapper;
+    use accesskit::{ActionHandler, ActionRequest, Node, NodeId, TreeId, TreeInfo, TreeUpdate};
+    use accesskit_consumer::Tree;
+    use objc2::rc::WeakId;
+    use objc2_foundation::MainThreadMarker;
+
+    struct NoopActions;
+    impl ActionHandler for NoopActions {
+        fn do_action(&mut self, _request: ActionRequest) {}
+    }
+
+    fn make_context(update: TreeUpdate) -> Rc<Context> {
+        let tree = Tree::new(update, true);
+        Context::new(
+            WeakId::default(),
+            tree,
+            Rc::new(ActionHandlerWrapper::new(NoopActions)),
+            unsafe { MainThreadMarker::new_unchecked() },
+        )
+    }
+
+    fn notifications(ctx: &Rc<Context>, update: TreeUpdate) -> Vec<(NodeId, String)> {
+        let mut events_gen = EventGenerator::new(Rc::clone(ctx));
+        ctx.tree
+            .borrow_mut()
+            .update_and_process_changes(update, &mut events_gen);
+        let events = events_gen.into_result().events;
+        let tree = ctx.tree.borrow();
+        let state = tree.state();
+        events
+            .into_iter()
+            .filter_map(|ev| match ev {
+                QueuedEvent::Generic {
+                    node_id,
+                    notification,
+                } => {
+                    let (local, _) = state.locate_node(node_id)?;
+                    Some((local, notification.to_string()))
+                }
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn row_expand_and_collapse_post_ax_notifications() {
+        let mut root = Node::new(Role::Window);
+        root.set_children(vec![NodeId(1), NodeId(4)]);
+        let mut tree = Node::new(Role::Tree);
+        tree.set_children(vec![NodeId(2), NodeId(3)]);
+        let mut branch = Node::new(Role::TreeItem);
+        branch.set_level(0);
+        branch.set_expanded(false);
+        let mut leaf = Node::new(Role::TreeItem);
+        leaf.set_level(1);
+        let mut btn = Node::new(Role::Button);
+        btn.set_expanded(false);
+
+        let ctx = make_context(TreeUpdate {
+            nodes: vec![
+                (NodeId(0), root),
+                (NodeId(1), tree),
+                (NodeId(2), branch),
+                (NodeId(3), leaf),
+                (NodeId(4), btn),
+            ],
+            tree: Some(TreeInfo::new(NodeId(0))),
+            tree_id: TreeId::ROOT,
+            focus: NodeId(2),
+        });
+
+        // Expand branch row -> AXRowExpanded; expand button -> no AXRowExpanded.
+        let mut branch_open = Node::new(Role::TreeItem);
+        branch_open.set_level(0);
+        branch_open.set_expanded(true);
+        let mut btn_open = Node::new(Role::Button);
+        btn_open.set_expanded(true);
+        let notes = notifications(
+            &ctx,
+            TreeUpdate {
+                nodes: vec![(NodeId(2), branch_open), (NodeId(4), btn_open)],
+                tree: None,
+                tree_id: TreeId::ROOT,
+                focus: NodeId(2),
+            },
+        );
+        assert_eq!(notes, vec![(NodeId(2), "AXRowExpanded".to_string())]);
+
+        // Collapse branch row -> AXRowCollapsed.
+        let mut branch_closed = Node::new(Role::TreeItem);
+        branch_closed.set_level(0);
+        branch_closed.set_expanded(false);
+        let notes = notifications(
+            &ctx,
+            TreeUpdate {
+                nodes: vec![(NodeId(2), branch_closed)],
+                tree: None,
+                tree_id: TreeId::ROOT,
+                focus: NodeId(2),
+            },
+        );
+        assert_eq!(notes, vec![(NodeId(2), "AXRowCollapsed".to_string())]);
     }
 }

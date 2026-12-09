@@ -11,8 +11,8 @@
 #![allow(non_upper_case_globals)]
 
 use accesskit::{
-    Action, ActionData, ActionRequest, AriaCurrent, Orientation, Role, TextAlign, TextSelection,
-    Toggled,
+    Action, ActionData, ActionRequest, AriaCurrent, Orientation, Rect, Role, TextAlign,
+    TextSelection, Toggled,
 };
 use accesskit_consumer::{FilterResult, FullNodeId, NodeRef, Tree};
 use objc2::{
@@ -53,6 +53,155 @@ fn cell_range(node: &NodeRef, row: bool) -> Option<NSRange> {
         (d.column_index(), d.column_span())
     };
     index.map(|i| NSRange::new(i, span.unwrap_or(1).max(1)))
+}
+
+/// Rune (vendor/accesskit_macos.patch): outline/table row helpers for AppKit's `AXIndex`,
+/// `AXDisclosureLevel`, `AXDisclosing`, `AXExpanded`, and `AXVisibleRows`.
+fn is_row_role(role: Role) -> bool {
+    matches!(role, Role::Row | Role::TreeItem)
+}
+
+fn is_table_role(role: Role) -> bool {
+    matches!(role, Role::Table | Role::Grid | Role::TreeGrid)
+}
+
+fn supports_rows(node: &NodeRef) -> bool {
+    NodeWrapper(node).is_container_with_selectable_children() || is_table_role(node.role())
+}
+
+fn is_visible_rows_container(node: &NodeRef) -> bool {
+    matches!(
+        node.role(),
+        Role::Tree | Role::Table | Role::Grid | Role::TreeGrid | Role::ListBox
+    )
+}
+
+fn collect_tree_rows<'a>(node: &NodeRef<'a>, out: &mut Vec<NodeRef<'a>>) {
+    for child in node.filtered_children(&filter) {
+        match child.role() {
+            Role::Tree => {}
+            Role::TreeItem => {
+                out.push(child);
+                collect_tree_rows(&child, out);
+            }
+            _ => collect_tree_rows(&child, out),
+        }
+    }
+}
+
+fn collect_table_rows<'a>(node: &NodeRef<'a>, out: &mut Vec<NodeRef<'a>>) {
+    for child in node.filtered_children(&filter) {
+        match child.role() {
+            Role::Row => out.push(child),
+            Role::Table | Role::Grid | Role::TreeGrid | Role::Tree => {}
+            _ => collect_table_rows(&child, out),
+        }
+    }
+}
+
+fn container_rows<'a>(node: &NodeRef<'a>) -> Vec<NodeRef<'a>> {
+    let mut rows = Vec::new();
+    match node.role() {
+        Role::Tree => collect_tree_rows(node, &mut rows),
+        Role::Table | Role::Grid | Role::TreeGrid => collect_table_rows(node, &mut rows),
+        _ => rows.extend(node.items(filter)),
+    }
+    rows
+}
+
+fn row_container<'a>(node: &NodeRef<'a>) -> Option<NodeRef<'a>> {
+    let mut cur = node.filtered_parent(&filter);
+    while let Some(parent) = cur {
+        match (node.role(), parent.role()) {
+            (Role::TreeItem, Role::Tree) => return Some(parent),
+            (Role::TreeItem, Role::Table | Role::Grid | Role::TreeGrid) => return None,
+            (Role::Row, Role::Table | Role::Grid | Role::TreeGrid) => return Some(parent),
+            (Role::Row, Role::Tree) => return None,
+            _ => cur = parent.filtered_parent(&filter),
+        }
+    }
+    None
+}
+
+fn row_index(node: &NodeRef) -> Option<NSInteger> {
+    if !is_row_role(node.role()) {
+        return None;
+    }
+    if let Some(index) = node.data().row_index() {
+        return NSInteger::try_from(index).ok();
+    }
+    let container = row_container(node)?;
+    let pos = container_rows(&container)
+        .into_iter()
+        .position(|row| row.id() == node.id())?;
+    NSInteger::try_from(pos).ok()
+}
+
+/// AccessKit stores `level` 0-based (matching AppKit's 0-based `AXDisclosureLevel`, where
+/// VoiceOver reads 0 as "level 1"). Outline rows without an explicit `level` fall back to
+/// their nesting depth among ancestor `TreeItem`s inside the enclosing `Tree`.
+fn disclosure_level(node: &NodeRef) -> Option<NSInteger> {
+    match node.role() {
+        Role::TreeItem => {
+            let level = node.level().unwrap_or_else(|| {
+                let mut depth = 0usize;
+                let mut cur = node.filtered_parent(&filter);
+                while let Some(parent) = cur {
+                    match parent.role() {
+                        Role::TreeItem => depth += 1,
+                        Role::Tree => break,
+                        _ => {}
+                    }
+                    cur = parent.filtered_parent(&filter);
+                }
+                depth
+            });
+            NSInteger::try_from(level).ok()
+        }
+        Role::Row => node.level().and_then(|l| NSInteger::try_from(l).ok()),
+        _ => None,
+    }
+}
+
+fn is_disclosing_row(node: &NodeRef) -> bool {
+    is_row_role(node.role()) && node.data().is_expanded().is_some()
+}
+
+fn supports_disclosing_action(node: &NodeRef) -> bool {
+    is_disclosing_row(node)
+        && (node.supports_action(Action::Expand, &filter)
+            || node.supports_action(Action::Collapse, &filter))
+}
+
+fn is_expandable_control(node: &NodeRef) -> bool {
+    !is_row_role(node.role()) && node.data().is_expanded().is_some()
+}
+
+fn effective_clip_rect(node: &NodeRef) -> Option<Rect> {
+    let mut clip: Option<Rect> = None;
+    let mut cur = Some(*node);
+    while let Some(ancestor) = cur {
+        if ancestor.clips_children() {
+            if let Some(bbox) = ancestor.bounding_box() {
+                clip = Some(match clip {
+                    Some(existing) => existing.intersect(bbox),
+                    None => bbox,
+                });
+            }
+        }
+        cur = ancestor.parent();
+    }
+    clip
+}
+
+fn is_row_visible(row: &NodeRef, clip: Option<Rect>) -> bool {
+    if row.is_hidden() {
+        return false;
+    }
+    match (clip, row.bounding_box()) {
+        (Some(clip), Some(bbox)) => !bbox.intersect(clip).is_empty(),
+        _ => true,
+    }
 }
 
 /// Rune: bytes `a..b` of a long field's value ([`long_text`]) as AppKit's range.
@@ -1323,15 +1472,89 @@ declare_class!(
             self.resolve(|node| cell_range(node, false)).flatten().unwrap_or(NSRange::new(0, 0))
         }
 
+        // Rune (vendor/accesskit_macos.patch): outline and table row attributes (`AXIndex`,
+        // `AXDisclosureLevel`, `AXDisclosing`, `AXExpanded`).
+        #[method(accessibilityIndex)]
+        fn row_index(&self) -> NSInteger {
+            self.resolve(row_index).flatten().unwrap_or(0)
+        }
+
+        #[method(accessibilityDisclosureLevel)]
+        fn disclosure_level(&self) -> NSInteger {
+            self.resolve(disclosure_level).flatten().unwrap_or(0)
+        }
+
+        #[method(isAccessibilityDisclosed)]
+        fn is_disclosed(&self) -> bool {
+            self.resolve(|node| {
+                is_disclosing_row(node) && node.data().is_expanded().unwrap_or(false)
+            })
+            .unwrap_or(false)
+        }
+
+        #[method(setAccessibilityDisclosed:)]
+        fn set_disclosed(&self, disclosed: bool) {
+            self.resolve_with_context(|node, tree, context| {
+                if !is_disclosing_row(node) {
+                    return;
+                }
+                if node.data().is_expanded() == Some(disclosed) {
+                    return;
+                }
+                let action = if disclosed {
+                    Action::Expand
+                } else {
+                    Action::Collapse
+                };
+                if !node.supports_action(action, &filter) {
+                    return;
+                }
+                if let Some((target_node, target_tree)) = tree.state().locate_node(node.id()) {
+                    context.do_action(ActionRequest {
+                        action,
+                        target_tree,
+                        target_node,
+                        data: None,
+                    });
+                }
+            });
+        }
+
+        #[method(isAccessibilityExpanded)]
+        fn is_expanded(&self) -> bool {
+            self.resolve(|node| {
+                is_expandable_control(node) && node.data().is_expanded().unwrap_or(false)
+            })
+            .unwrap_or(false)
+        }
+
         #[method_id(accessibilityRows)]
         fn rows(&self) -> Option<Id<NSArray<PlatformNode>>> {
             self.resolve_with_context(|node, _, context| {
-                let wrapper = NodeWrapper(node);
-                if !wrapper.is_container_with_selectable_children() {
+                if !supports_rows(node) {
                     return None;
                 }
-                let platform_nodes = node
-                    .items(filter)
+                let platform_nodes = container_rows(node)
+                    .into_iter()
+                    .map(|child| context.get_or_create_platform_node(child.id()))
+                    .collect::<Vec<Id<PlatformNode>>>();
+                Some(NSArray::from_vec(platform_nodes))
+            })
+            .flatten()
+        }
+
+        // Rune (vendor/accesskit_macos.patch): visible rows (`AXVisibleRows`) for outlines,
+        // tables, grids, treegrids and listboxes, filtered by visibility and any clipping bounds.
+        #[method_id(accessibilityVisibleRows)]
+        fn visible_rows(&self) -> Option<Id<NSArray<PlatformNode>>> {
+            self.resolve_with_context(|node, _, context| {
+                if !is_visible_rows_container(node) {
+                    return None;
+                }
+                let clip = effective_clip_rect(node);
+                let platform_nodes = container_rows(node)
+                    .into_iter()
+                    .filter(|row| is_row_visible(row, clip))
                     .map(|child| context.get_or_create_platform_node(child.id()))
                     .collect::<Vec<Id<PlatformNode>>>();
                 Some(NSArray::from_vec(platform_nodes))
@@ -1346,8 +1569,8 @@ declare_class!(
                 if !wrapper.is_container_with_selectable_children() {
                     return None;
                 }
-                let platform_nodes = node
-                    .items(filter)
+                let platform_nodes = container_rows(node)
+                    .into_iter()
                     .filter(|item| item.is_selected() == Some(true))
                     .map(|child| context.get_or_create_platform_node(child.id()))
                     .collect::<Vec<Id<PlatformNode>>>();
@@ -1532,11 +1755,30 @@ declare_class!(
                     let wrapper = NodeWrapper(node);
                     return wrapper.is_item_like();
                 }
-                if selector == sel!(accessibilityRows)
-                    || selector == sel!(accessibilitySelectedRows)
-                {
+                if selector == sel!(accessibilityRows) {
+                    return supports_rows(node);
+                }
+                if selector == sel!(accessibilityVisibleRows) {
+                    return is_visible_rows_container(node);
+                }
+                if selector == sel!(accessibilitySelectedRows) {
                     let wrapper = NodeWrapper(node);
-                    return wrapper.is_container_with_selectable_children()
+                    return wrapper.is_container_with_selectable_children();
+                }
+                if selector == sel!(accessibilityIndex) {
+                    return row_index(node).is_some();
+                }
+                if selector == sel!(accessibilityDisclosureLevel) {
+                    return disclosure_level(node).is_some();
+                }
+                if selector == sel!(isAccessibilityDisclosed) {
+                    return is_disclosing_row(node);
+                }
+                if selector == sel!(setAccessibilityDisclosed:) {
+                    return supports_disclosing_action(node);
+                }
+                if selector == sel!(isAccessibilityExpanded) {
+                    return is_expandable_control(node);
                 }
                 if selector == sel!(setAccessibilitySelected:)
                     || selector == sel!(accessibilityPerformPick)
@@ -1645,5 +1887,441 @@ impl PlatformNode {
                 .collect::<Vec<Id<PlatformNode>>>();
             NSArray::from_vec(platform_nodes)
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::context::ActionHandlerWrapper;
+    use accesskit::{ActionHandler, Node, NodeId, TreeId, TreeInfo, TreeUpdate};
+    use objc2::{msg_send, rc::WeakId, runtime::Bool};
+    use objc2_foundation::MainThreadMarker;
+
+    struct RecordingActions(Rc<RefCell<Vec<ActionRequest>>>);
+
+    impl ActionHandler for RecordingActions {
+        fn do_action(&mut self, request: ActionRequest) {
+            self.0.borrow_mut().push(request);
+        }
+    }
+
+    fn make_context(update: TreeUpdate) -> (Rc<Context>, Rc<RefCell<Vec<ActionRequest>>>) {
+        let actions = Rc::new(RefCell::new(Vec::new()));
+        let tree = Tree::new(update, true);
+        let ctx = Context::new(
+            WeakId::default(),
+            tree,
+            Rc::new(ActionHandlerWrapper::new(RecordingActions(Rc::clone(&actions)))),
+            unsafe { MainThreadMarker::new_unchecked() },
+        );
+        (ctx, actions)
+    }
+
+    fn find_full_id(node: NodeRef<'_>, target: NodeId) -> Option<FullNodeId> {
+        if node.locate().0 == target {
+            return Some(node.id());
+        }
+        for child in node.children() {
+            if let Some(found) = find_full_id(child, target) {
+                return Some(found);
+            }
+        }
+        None
+    }
+
+    fn platform_node(ctx: &Rc<Context>, target: NodeId) -> Id<PlatformNode> {
+        let id = {
+            let tree = ctx.tree.borrow();
+            find_full_id(tree.state().root(), target)
+                .unwrap_or_else(|| panic!("missing node {target:?}"))
+        };
+        ctx.get_or_create_platform_node(id)
+    }
+
+    fn allowed(node: &PlatformNode, selector: Sel) -> bool {
+        let ok: Bool = unsafe { msg_send![node, isAccessibilitySelectorAllowed: selector] };
+        ok.as_bool()
+    }
+
+    fn ax_index(node: &PlatformNode) -> NSInteger {
+        unsafe { msg_send![node, accessibilityIndex] }
+    }
+
+    fn ax_disclosure_level(node: &PlatformNode) -> NSInteger {
+        unsafe { msg_send![node, accessibilityDisclosureLevel] }
+    }
+
+    fn ax_disclosed(node: &PlatformNode) -> bool {
+        let ok: Bool = unsafe { msg_send![node, isAccessibilityDisclosed] };
+        ok.as_bool()
+    }
+
+    fn set_ax_disclosed(node: &PlatformNode, disclosed: bool) {
+        unsafe {
+            let () = msg_send![node, setAccessibilityDisclosed: Bool::new(disclosed)];
+        }
+    }
+
+    fn ax_expanded(node: &PlatformNode) -> bool {
+        let ok: Bool = unsafe { msg_send![node, isAccessibilityExpanded] };
+        ok.as_bool()
+    }
+
+    fn ax_rows(node: &PlatformNode) -> Option<Id<NSArray<PlatformNode>>> {
+        unsafe { msg_send_id![node, accessibilityRows] }
+    }
+
+    fn ax_visible_rows(node: &PlatformNode) -> Option<Id<NSArray<PlatformNode>>> {
+        unsafe { msg_send_id![node, accessibilityVisibleRows] }
+    }
+
+    fn ax_selected_rows(node: &PlatformNode) -> Option<Id<NSArray<PlatformNode>>> {
+        unsafe { msg_send_id![node, accessibilitySelectedRows] }
+    }
+
+    fn row_ids(rows: &NSArray<PlatformNode>, ctx: &Rc<Context>) -> Vec<NodeId> {
+        let tree = ctx.tree.borrow();
+        let state = tree.state();
+        (0..rows.len())
+            .map(|i| {
+                let r = rows.get(i).unwrap();
+                state.locate_node(r.ivars().node_id).unwrap().0
+            })
+            .collect()
+    }
+
+    #[test]
+    fn outline_rows_answer_index_disclosure_level_disclosing_and_visible_rows() {
+        let mut root = Node::new(Role::Window);
+        root.set_children(vec![NodeId(1), NodeId(10), NodeId(11), NodeId(12), NodeId(13)]);
+
+        let mut tree = Node::new(Role::Tree);
+        tree.set_children(vec![NodeId(2), NodeId(3), NodeId(4), NodeId(5)]);
+
+        let mut r0 = Node::new(Role::TreeItem);
+        r0.set_level(0);
+        r0.set_expanded(true);
+        r0.set_selected(true);
+        r0.add_action(Action::Collapse);
+
+        let mut r1 = Node::new(Role::TreeItem);
+        r1.set_level(1);
+
+        let mut r2 = Node::new(Role::TreeItem);
+        r2.set_level(1);
+        r2.set_expanded(false);
+        r2.add_action(Action::Expand);
+
+        let mut r3 = Node::new(Role::TreeItem);
+        r3.set_level(0);
+
+        let mut heading = Node::new(Role::Heading);
+        heading.set_level(1);
+
+        let mut disclosure_btn = Node::new(Role::Button);
+        disclosure_btn.set_expanded(true);
+
+        let plain_btn = Node::new(Role::Button);
+
+        let mut orphan_item = Node::new(Role::TreeItem);
+        orphan_item.set_level(0);
+
+        let (ctx, actions) = make_context(TreeUpdate {
+            nodes: vec![
+                (NodeId(0), root),
+                (NodeId(1), tree),
+                (NodeId(2), r0),
+                (NodeId(3), r1),
+                (NodeId(4), r2),
+                (NodeId(5), r3),
+                (NodeId(10), heading),
+                (NodeId(11), disclosure_btn),
+                (NodeId(12), plain_btn),
+                (NodeId(13), orphan_item),
+            ],
+            tree: Some(TreeInfo::new(NodeId(0))),
+            tree_id: TreeId::ROOT,
+            focus: NodeId(2),
+        });
+
+        let outline = platform_node(&ctx, NodeId(1));
+        assert!(allowed(&outline, sel!(accessibilityRows)));
+        assert!(allowed(&outline, sel!(accessibilityVisibleRows)));
+        assert!(allowed(&outline, sel!(accessibilitySelectedRows)));
+        assert!(!allowed(&outline, sel!(accessibilityIndex)));
+        assert!(!allowed(&outline, sel!(accessibilityDisclosureLevel)));
+        assert!(!allowed(&outline, sel!(isAccessibilityDisclosed)));
+        assert!(!allowed(&outline, sel!(isAccessibilityExpanded)));
+
+        let all_rows = ax_rows(&outline).expect("AXRows");
+        let vis_rows = ax_visible_rows(&outline).expect("AXVisibleRows");
+        let sel_rows = ax_selected_rows(&outline).expect("AXSelectedRows");
+        let expected = vec![NodeId(2), NodeId(3), NodeId(4), NodeId(5)];
+        assert_eq!(row_ids(&all_rows, &ctx), expected);
+        assert_eq!(row_ids(&vis_rows, &ctx), expected);
+        assert_eq!(row_ids(&sel_rows, &ctx), vec![NodeId(2)]);
+
+        // Row 0: expanded top-level branch (level 0, index 0).
+        let n0 = platform_node(&ctx, NodeId(2));
+        assert!(allowed(&n0, sel!(accessibilityIndex)));
+        assert!(allowed(&n0, sel!(accessibilityDisclosureLevel)));
+        assert!(allowed(&n0, sel!(isAccessibilityDisclosed)));
+        assert!(allowed(&n0, sel!(setAccessibilityDisclosed:)));
+        assert!(!allowed(&n0, sel!(isAccessibilityExpanded)));
+        assert!(!allowed(&n0, sel!(accessibilityVisibleRows)));
+        assert_eq!(ax_index(&n0), 0);
+        assert_eq!(ax_disclosure_level(&n0), 0);
+        assert!(ax_disclosed(&n0));
+
+        // Row 1: leaf child (level 1, index 1) — not disclosing, not expanded.
+        let n1 = platform_node(&ctx, NodeId(3));
+        assert!(allowed(&n1, sel!(accessibilityIndex)));
+        assert!(allowed(&n1, sel!(accessibilityDisclosureLevel)));
+        assert!(!allowed(&n1, sel!(isAccessibilityDisclosed)));
+        assert!(!allowed(&n1, sel!(setAccessibilityDisclosed:)));
+        assert!(!allowed(&n1, sel!(isAccessibilityExpanded)));
+        assert_eq!(ax_index(&n1), 1);
+        assert_eq!(ax_disclosure_level(&n1), 1);
+
+        // Row 2: collapsed child branch (level 1, index 2).
+        let n2 = platform_node(&ctx, NodeId(4));
+        assert!(allowed(&n2, sel!(isAccessibilityDisclosed)));
+        assert!(allowed(&n2, sel!(setAccessibilityDisclosed:)));
+        assert!(!allowed(&n2, sel!(isAccessibilityExpanded)));
+        assert_eq!(ax_index(&n2), 2);
+        assert_eq!(ax_disclosure_level(&n2), 1);
+        assert!(!ax_disclosed(&n2));
+
+        // Row 3: top-level leaf (level 0, index 3).
+        let n3 = platform_node(&ctx, NodeId(5));
+        assert_eq!(ax_index(&n3), 3);
+        assert_eq!(ax_disclosure_level(&n3), 0);
+
+        // Setting AXDisclosing dispatches Collapse / Expand only on state change.
+        set_ax_disclosed(&n0, true);
+        assert!(actions.borrow().is_empty());
+        set_ax_disclosed(&n0, false);
+        set_ax_disclosed(&n2, true);
+        let recorded: Vec<(NodeId, Action)> = actions
+            .borrow()
+            .iter()
+            .map(|r| (r.target_node, r.action))
+            .collect();
+        assert_eq!(
+            recorded,
+            vec![(NodeId(2), Action::Collapse), (NodeId(4), Action::Expand)]
+        );
+
+        // Heading with level does NOT claim AXDisclosureLevel or AXIndex.
+        let h = platform_node(&ctx, NodeId(10));
+        assert!(!allowed(&h, sel!(accessibilityDisclosureLevel)));
+        assert!(!allowed(&h, sel!(accessibilityIndex)));
+        assert!(!allowed(&h, sel!(isAccessibilityDisclosed)));
+        assert!(!allowed(&h, sel!(isAccessibilityExpanded)));
+
+        // Non-row expandable button claims AXExpanded, not AXDisclosing.
+        let db = platform_node(&ctx, NodeId(11));
+        assert!(allowed(&db, sel!(isAccessibilityExpanded)));
+        assert!(ax_expanded(&db));
+        assert!(!allowed(&db, sel!(isAccessibilityDisclosed)));
+        assert!(!allowed(&db, sel!(accessibilityIndex)));
+        assert!(!allowed(&db, sel!(accessibilityDisclosureLevel)));
+
+        // Plain button claims none of these selectors.
+        let pb = platform_node(&ctx, NodeId(12));
+        assert!(!allowed(&pb, sel!(isAccessibilityExpanded)));
+        assert!(!allowed(&pb, sel!(isAccessibilityDisclosed)));
+        assert!(!allowed(&pb, sel!(accessibilityIndex)));
+        assert!(!allowed(&pb, sel!(accessibilityDisclosureLevel)));
+        assert!(!allowed(&pb, sel!(accessibilityVisibleRows)));
+
+        // Orphan TreeItem outside any Tree has no AXIndex.
+        let orphan = platform_node(&ctx, NodeId(13));
+        assert!(!allowed(&orphan, sel!(accessibilityIndex)));
+        assert!(allowed(&orphan, sel!(accessibilityDisclosureLevel)));
+    }
+
+    #[test]
+    fn clipped_outline_filters_visible_rows_by_viewport_and_hidden_state() {
+        let mut root = Node::new(Role::Window);
+        root.set_children(vec![NodeId(1)]);
+
+        let mut scroll = Node::new(Role::ScrollView);
+        scroll.set_clips_children();
+        scroll.set_bounds(Rect::new(0.0, 0.0, 200.0, 40.0));
+        scroll.set_children(vec![NodeId(2)]);
+
+        let mut tree = Node::new(Role::Tree);
+        tree.set_bounds(Rect::new(0.0, -20.0, 200.0, 80.0));
+        tree.set_children(vec![NodeId(3), NodeId(4), NodeId(5), NodeId(6), NodeId(7)]);
+
+        let row_at = |y0: f64, y1: f64| {
+            let mut n = Node::new(Role::TreeItem);
+            n.set_level(0);
+            n.set_bounds(Rect::new(0.0, y0, 200.0, y1));
+            n
+        };
+        let r_above = row_at(-20.0, 0.0);
+        let r_vis1 = row_at(0.0, 20.0);
+        let mut r_hidden_focused = row_at(10.0, 30.0);
+        r_hidden_focused.set_hidden();
+        let r_vis2 = row_at(20.0, 40.0);
+        let r_below = row_at(40.0, 60.0);
+
+        let (ctx, _) = make_context(TreeUpdate {
+            nodes: vec![
+                (NodeId(0), root),
+                (NodeId(1), scroll),
+                (NodeId(2), tree),
+                (NodeId(3), r_above),
+                (NodeId(4), r_vis1),
+                (NodeId(5), r_hidden_focused),
+                (NodeId(6), r_vis2),
+                (NodeId(7), r_below),
+            ],
+            tree: Some(TreeInfo::new(NodeId(0))),
+            tree_id: TreeId::ROOT,
+            focus: NodeId(5),
+        });
+
+        let outline = platform_node(&ctx, NodeId(2));
+        let all = ax_rows(&outline).expect("AXRows");
+        assert_eq!(
+            row_ids(&all, &ctx),
+            vec![NodeId(3), NodeId(4), NodeId(5), NodeId(6), NodeId(7)]
+        );
+        let vis = ax_visible_rows(&outline).expect("AXVisibleRows");
+        assert_eq!(row_ids(&vis, &ctx), vec![NodeId(4), NodeId(6)]);
+    }
+
+    #[test]
+    fn treegrid_and_table_rows_expose_index_level_disclosing_and_visible_rows() {
+        let mut root = Node::new(Role::Window);
+        root.set_children(vec![NodeId(1), NodeId(20)]);
+
+        let mut tg = Node::new(Role::TreeGrid);
+        tg.set_children(vec![NodeId(2), NodeId(3)]);
+
+        let mut header = Node::new(Role::Row);
+        header.set_children(vec![NodeId(4)]);
+        let hdr_cell = Node::new(Role::ColumnHeader);
+
+        let mut body = Node::new(Role::RowGroup);
+        body.set_children(vec![NodeId(5), NodeId(6)]);
+
+        let mut row1 = Node::new(Role::Row);
+        row1.set_level(0);
+        row1.set_expanded(true);
+        row1.set_selected(true);
+
+        let mut row2 = Node::new(Role::Row);
+        row2.set_level(1);
+        row2.set_row_index(42);
+
+        let mut list = Node::new(Role::ListBox);
+        list.set_children(vec![NodeId(21)]);
+        let opt = Node::new(Role::ListBoxOption);
+
+        let (ctx, _) = make_context(TreeUpdate {
+            nodes: vec![
+                (NodeId(0), root),
+                (NodeId(1), tg),
+                (NodeId(2), header),
+                (NodeId(3), body),
+                (NodeId(4), hdr_cell),
+                (NodeId(5), row1),
+                (NodeId(6), row2),
+                (NodeId(20), list),
+                (NodeId(21), opt),
+            ],
+            tree: Some(TreeInfo::new(NodeId(0))),
+            tree_id: TreeId::ROOT,
+            focus: NodeId(5),
+        });
+
+        let grid = platform_node(&ctx, NodeId(1));
+        assert!(allowed(&grid, sel!(accessibilityRows)));
+        assert!(allowed(&grid, sel!(accessibilityVisibleRows)));
+        assert_eq!(
+            row_ids(&ax_rows(&grid).unwrap(), &ctx),
+            vec![NodeId(2), NodeId(5), NodeId(6)]
+        );
+        assert_eq!(
+            row_ids(&ax_selected_rows(&grid).unwrap(), &ctx),
+            vec![NodeId(5)]
+        );
+
+        let hdr = platform_node(&ctx, NodeId(2));
+        assert_eq!(ax_index(&hdr), 0);
+        assert!(!allowed(&hdr, sel!(accessibilityDisclosureLevel)));
+        assert!(!allowed(&hdr, sel!(isAccessibilityDisclosed)));
+
+        let r1 = platform_node(&ctx, NodeId(5));
+        assert_eq!(ax_index(&r1), 1);
+        assert_eq!(ax_disclosure_level(&r1), 0);
+        assert!(allowed(&r1, sel!(isAccessibilityDisclosed)));
+        assert!(ax_disclosed(&r1));
+
+        // Explicit virtual row_index overrides mounted position.
+        let r2 = platform_node(&ctx, NodeId(6));
+        assert_eq!(ax_index(&r2), 42);
+        assert_eq!(ax_disclosure_level(&r2), 1);
+        assert!(!allowed(&r2, sel!(isAccessibilityDisclosed)));
+
+        // ListBox exposes AXVisibleRows with its options.
+        let lb = platform_node(&ctx, NodeId(20));
+        assert!(allowed(&lb, sel!(accessibilityVisibleRows)));
+        assert_eq!(row_ids(&ax_visible_rows(&lb).unwrap(), &ctx), vec![NodeId(21)]);
+    }
+
+    #[test]
+    fn nested_tree_items_compute_preorder_index_and_implicit_depth() {
+        let mut root = Node::new(Role::Window);
+        root.set_children(vec![NodeId(1)]);
+        let mut tree = Node::new(Role::Tree);
+        tree.set_children(vec![NodeId(2), NodeId(5)]);
+        let mut a = Node::new(Role::TreeItem);
+        a.set_children(vec![NodeId(3)]);
+        let mut a1 = Node::new(Role::TreeItem);
+        a1.set_children(vec![NodeId(4)]);
+        let a1a = Node::new(Role::TreeItem);
+        let b = Node::new(Role::TreeItem);
+
+        let (ctx, _) = make_context(TreeUpdate {
+            nodes: vec![
+                (NodeId(0), root),
+                (NodeId(1), tree),
+                (NodeId(2), a),
+                (NodeId(3), a1),
+                (NodeId(4), a1a),
+                (NodeId(5), b),
+            ],
+            tree: Some(TreeInfo::new(NodeId(0))),
+            tree_id: TreeId::ROOT,
+            focus: NodeId(2),
+        });
+
+        let outline = platform_node(&ctx, NodeId(1));
+        assert_eq!(
+            row_ids(&ax_rows(&outline).unwrap(), &ctx),
+            vec![NodeId(2), NodeId(3), NodeId(4), NodeId(5)]
+        );
+        assert_eq!(
+            (ax_index(&platform_node(&ctx, NodeId(2))), ax_disclosure_level(&platform_node(&ctx, NodeId(2)))),
+            (0, 0)
+        );
+        assert_eq!(
+            (ax_index(&platform_node(&ctx, NodeId(3))), ax_disclosure_level(&platform_node(&ctx, NodeId(3)))),
+            (1, 1)
+        );
+        assert_eq!(
+            (ax_index(&platform_node(&ctx, NodeId(4))), ax_disclosure_level(&platform_node(&ctx, NodeId(4)))),
+            (2, 2)
+        );
+        assert_eq!(
+            (ax_index(&platform_node(&ctx, NodeId(5))), ax_disclosure_level(&platform_node(&ctx, NodeId(5)))),
+            (3, 0)
+        );
     }
 }
