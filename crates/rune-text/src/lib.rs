@@ -79,6 +79,8 @@ pub use fonts::collate::compare_names;
 pub use fonts::face_weights;
 pub use fonts::face_weights::FaceWeights;
 pub use fonts::face_weights::set_face_weights;
+#[doc(hidden)]
+pub use fonts::fallback::is_keyboard_symbol;
 pub use fonts::fallback::is_pictographic;
 #[doc(hidden)]
 pub use fonts::families::choose_emoji_family;

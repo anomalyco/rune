@@ -251,6 +251,7 @@ impl RuntimeCore {
             for bb in flow.inline_range_boxes((a as usize).min(len), (b as usize).min(len)) {
                 out.push((k, [ox + bb.x0 as f32 / px, oy + bb.y0 as f32 / px, ox + bb.x1 as f32 / px, oy + bb.y1 as f32 / px]));
             }
+            super::highlights::push_replaced_inline_boxes(n, spec, flow, (a as usize).min(len), (b as usize).min(len), ox, oy, px, k, &mut out);
         }
         out
     }
@@ -283,6 +284,7 @@ impl RuntimeCore {
             for (bb, _) in flow.range_boxes((a as usize).min(len), (b as usize).min(len), false) {
                 out.push((k, [ox + bb.x0 as f32 / px, oy + bb.y0 as f32 / px, ox + bb.x1 as f32 / px, oy + bb.y1 as f32 / px]));
             }
+            super::highlights::push_replaced_inline_boxes(n, spec, flow, (a as usize).min(len), (b as usize).min(len), ox, oy, px, k, &mut out);
         }
         out
     }

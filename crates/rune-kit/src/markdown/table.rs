@@ -559,7 +559,9 @@ impl Renderer<'_> {
                 Align::End if dir.is_some() && dir != table_dir => Align::Start,
                 a => a,
             };
-            let (spans, span_styles) = self.spans_resolved(&resolved, font);
+            let shortcuts = self.shortcut_hits(&resolved);
+            let highlights = self.text_highlights_ranked(&inl.text, maps.get(j));
+            let (spans, span_styles) = self.spans_resolved_with_shortcuts(&resolved, &shortcuts, font);
             let mut cell_text = rich(inl.text.clone(), spans).font(font).color(color).align(align).wrap_greedy();
             if !span_styles.is_empty() {
                 cell_text = cell_text.span_styles(span_styles);
@@ -567,9 +569,15 @@ impl Renderer<'_> {
             if self.wrap_anywhere {
                 cell_text = cell_text.wrap_anywhere();
             }
-            let content = self
-                .with_reveal(self.with_emoji(self.with_math(cell_text, inl, font, color), inl, font))
-                .w_full();
+            let content = self.with_shortcuts(
+                self.with_emoji(self.with_math(cell_text, inl, font, color), inl, font),
+                &shortcuts,
+                &resolved,
+                &highlights,
+                font,
+                color,
+            );
+            let content = self.with_reveal(content).w_full();
             let content = super::bidi::directed(super::bidi::isolated(content, inl), dir);
             // Full width: each column's share of the row is its share of the natural width, so
             // a wider row widens columns in proportion and a narrower one shrinks them as
@@ -598,7 +606,7 @@ impl Renderer<'_> {
             if live_cols {
                 cell = cell.animate_layout().animated_changes().frame_motion(col_spring);
             }
-            let cell = cell.child(self.select_inline_resolved(content, &resolved, maps.get(j)));
+            let cell = cell.child(self.select_inline_resolved(content, &resolved, highlights.into_iter().map(|(th, _)| th).collect()));
             let col_rule = self.s.table_col_rule.filter(|_| j > 0);
             if widest_first && full {
                 let share = natural / total;

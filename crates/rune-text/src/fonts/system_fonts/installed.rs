@@ -513,7 +513,6 @@ pub(super) fn finalize(raw: Vec<RawFamily>) -> Vec<InstalledFamily> {
 }
 
 /// Reads the raw 16-byte SFNT table directory records for face `index` of an SFNT or TTC stream.
-#[cfg_attr(not(any(all(unix, not(target_vendor = "apple")), test)), allow(dead_code))]
 fn sfnt_table_records(r: &mut (impl Read + Seek), index: u32) -> Option<Vec<u8>> {
     let mut magic = [0u8; 4];
     r.read_exact(&mut magic).ok()?;
@@ -549,7 +548,6 @@ fn sfnt_table_records(r: &mut (impl Read + Seek), index: u32) -> Option<Vec<u8>>
     Some(records)
 }
 
-#[cfg_attr(not(any(all(unix, not(target_vendor = "apple")), test)), allow(dead_code))]
 fn tables_is_monospace(
     r: &mut (impl Read + Seek),
     post_table: Option<(u64, u32)>,
@@ -583,7 +581,6 @@ fn tables_is_monospace(
 /// Whether face `index` of an SFNT or TrueType collection stream is marked fixed-pitch in its
 /// `post` table (`isFixedPitch != 0`) or monospaced in its `OS/2` PANOSE classification
 /// (`bFamilyType == 2 && bProportion == 9`). Reads only the table directory and small headers.
-#[cfg_attr(not(any(all(unix, not(target_vendor = "apple"), not(target_os = "android")), test)), allow(dead_code))]
 pub(super) fn reader_is_monospace(r: &mut (impl Read + Seek), index: u32) -> bool {
     let Some(records) = sfnt_table_records(r, index) else {
         return false;

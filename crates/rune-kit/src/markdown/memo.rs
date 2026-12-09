@@ -743,7 +743,7 @@ impl Renderer<'_> {
 
     pub(super) fn table_row_width_key(
         &self, cells: &[Inline], pre: Option<&PreRow>, n: usize,
-        fkey: &(u32, u32, u32, u32, String), inline_code_key: (u32, u32, u32, u32), epoch: u64,
+        fkey: &(u32, u32, u32, u32, String), inline_code_key: (u32, u32, u32, u32, bool, Family), epoch: u64,
     ) -> (u64, u64) {
         let mut h = PairHasher::new();
         (n, fkey, inline_code_key, epoch, cells.len().min(n)).hash(&mut h);

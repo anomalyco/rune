@@ -138,6 +138,8 @@ impl Renderer<'_> {
             self.s.inline_code_weight.to_bits(),
             self.s.inline_code_pad.to_bits(),
             self.s.strong_weight.to_bits(),
+            self.s.shortcut_keycaps,
+            self.s.body.family,
         );
         let head_fkey = font_key(head);
         let body_fkey = font_key(body);
@@ -175,7 +177,8 @@ impl Renderer<'_> {
                     continue;
                 }
                 let resolved = self.resolve_links(inl);
-                let (spans, span_styles) = self.spans_resolved(&resolved, font);
+                let shortcuts = self.shortcut_hits(&resolved);
+                let (spans, span_styles) = self.spans_resolved_with_shortcuts(&resolved, &shortcuts, font);
                 // Unrounded, as a browser's table layout sums them; a hair over, so a cell at
                 // its column's natural width never wraps its last word.
                 let raw_widths = if span_styles.is_empty() {
@@ -184,11 +187,12 @@ impl Renderer<'_> {
                     rune::text::content_widths_styled(&inl.text, &spans, &span_styles, font, rune::text::RichLayoutOptions::default())
                 };
                 let (min, max) = self.emoji_content_widths(inl, font, raw_widths);
+                let (min, max) = self.shortcut_content_widths(&resolved, &spans, &shortcuts, font, (min, max));
                 // Closed code spans keep their non-hanging `CLOSE` padding in `inl.text`, so
                 // `content_widths` already counts it; only a streaming open code span whose
                 // closing pad was dropped by `stream::drop_closing_pad` still needs it added.
                 let in_link = |a: usize, b: usize| resolved.links.iter().any(|l| l.0 <= a && b <= l.1);
-                let open_end = resolved.spans.iter().any(|c| c.2 == Style::Code && c.1 >= resolved.text.len() && !in_link(c.0, c.1));
+                let open_end = resolved.spans.iter().any(|c| c.2 == Style::Code && c.1 >= resolved.text.len() && !in_link(c.0, c.1) && !shortcuts.iter().any(|h| h.code_range == (c.0..c.1)));
                 let pad = if open_end { self.s.inline_code_pad } else { 0.0 };
                 natural[j] = max + pad + 0.01;
                 fit[j] = min + pad + 0.01;

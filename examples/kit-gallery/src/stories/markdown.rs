@@ -306,3 +306,24 @@ pub(super) fn markdown_wrap_and_frames(_: &G, k: &Kit, _: &mut Vec<El>) -> El {
         .child(row().gap(16.0).child(panel("Default (clips overflow)", false)).child(panel("wrap_anywhere(true)", true)))
         .child(col().w_full().gap(6.0).child(caption(k, "Custom diff_frame + independent code_frame")).child(framed))
 }
+pub const SHORTCUT_SPANS: rune_knobs::Knob =
+    rune_knobs::Knob::choice("Shortcut spans", &["Keycaps", "Code"], 0)
+        .about("Render shortcut-only inline code spans as keycap chips or inline code boxes");
+
+pub const SHORTCUT_KNOB_GROUPS: &[rune_knobs::Group] = &[
+    rune_knobs::Group::new("Markdown", "md-shortcuts", &[SHORTCUT_SPANS]),
+];
+
+const SHORTCUTS_SAMPLE: &str = "Open `⌘⇧K › Composer chrome` to compare presets, press `⌥⌘K` to toggle live tuning, `⌘⏎` to send the prompt, or `Esc` to dismiss.";
+
+pub(super) fn markdown_shortcuts(s: &G, k: &Kit, _: &mut Vec<El>) -> El {
+    let keycaps = s.knobs.get(&SHORTCUT_SPANS) < 0.5;
+    let style = MarkdownStyle::from_kit(k)
+        .inline_code_font(1.0, 530.0)
+        .inline_code_pad(4.0)
+        .shortcut_keycaps(keycaps);
+    col()
+        .key("md-shortcuts")
+        .w(492.0)
+        .child(Markdown::new(SHORTCUTS_SAMPLE).selectable(true).style(style).build(k))
+}

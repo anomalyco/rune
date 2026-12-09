@@ -74,11 +74,11 @@ impl TextSystem {
 
     /// Shapes and breaks `spec` at `scale`, `max_width` and `align`, retaining the result per `keep`.
     pub(crate) fn layout_input(&mut self, spec: &TextInput<'_>, scale: f32, max_width: Option<f32>, align: Alignment, keep: Keep) -> Rc<Layout<Ink>> {
-        self.layout_input_mode(spec, scale, max_width, align, keep, false, true)
+        self.layout_input_mode(spec, scale, max_width, align, keep, false, true, true)
     }
 
     #[allow(clippy::too_many_arguments)]
-    pub(crate) fn layout_input_mode(&mut self, spec: &TextInput<'_>, scale: f32, max_width: Option<f32>, align: Alignment, keep: Keep, no_wrap_analysis: bool, stamp_id: bool) -> Rc<Layout<Ink>> {
+    pub(crate) fn layout_input_mode(&mut self, spec: &TextInput<'_>, scale: f32, max_width: Option<f32>, align: Alignment, keep: Keep, no_wrap_analysis: bool, stamp_id: bool, allow_keyboard_route: bool) -> Rc<Layout<Ink>> {
         let byte_order = spec.is_byte_order();
         let (shape, text, spans, blocks, text_indent, hanging_indent, pills, span_boxes, inline_boxes, no_wrap_ranges, span_styles, element_features, style, wrap_anywhere, pretty, base) =
             (spec.shape_key, spec.content, spec.spans, spec.blocks, spec.text_indent, spec.hanging_indent, spec.pills, spec.span_boxes, spec.inline_boxes, spec.no_wrap_ranges, spec.span_styles, spec.element_features, spec.style, spec.wrap_anywhere, spec.pretty, spec.base());
@@ -251,7 +251,13 @@ impl TextSystem {
             self.load_installed(list);
         }
         self.load_span_and_script_families(&flat_styles, &script_runs);
-        let routes = fallback::routes(text);
+        let mut routes = fallback::routes(text);
+        if !allow_keyboard_route || matches!(style.family, Family::Mono | Family::SystemMono | Family::Named(_)) {
+            routes.retain(|(_, r)| *r != Route::Keyboard);
+        } else if !flat_styles.is_empty() {
+            let named: Vec<_> = flat_styles.iter().filter(|s| matches!(s.span_family(), Some(crate::SpanFamily::Named(_)))).map(crate::SpanStyle::range).collect();
+            fallback::strip_keyboard_routes(&mut routes, &named);
+        }
         let language = language::of_text(text, self.language);
         let mono_spans = if has_mono_span && (!text.is_ascii() || !flat_styles.is_empty()) {
             SpanMap::new(spans.iter().filter(|s| s.mono).map(|s| (s.start as usize..s.end as usize, ())))
@@ -371,6 +377,11 @@ impl TextSystem {
         } else {
             Vec::new()
         };
+        let keyboard_families = if routes.iter().any(|(_, r)| *r == Route::Keyboard) {
+            self.keyboard_family_names()
+        } else {
+            Vec::new()
+        };
         // Code never takes ligatures (`->` stays two characters); later features override earlier.
         let off = [b"liga", b"clig", b"calt", b"dlig"].map(|tag| parley::FontFeature::new(parley::setting::Tag::new(tag), 0));
         let has_resolved = !flat_styles.is_empty() || !script_runs.is_empty() || self.script_fallbacks.contains_key(b"Zmth");
@@ -390,8 +401,8 @@ impl TextSystem {
         // Routed clusters try their preferred font(s) first, then the run's own stack (mono spans
         // included). For `Route::Emoji`, any colour emoji family explicitly selected by the app
         // precedes the system emoji fallback so monochrome text fonts still cannot steal emoji.
-        // Each of the four {math, emoji} × {sans, mono} stacks is built at most once.
-        let mut stacks: [Option<Vec<FontFamilyName<'_>>>; 4] = Default::default();
+        // Each of the six {math, emoji, keyboard} × {sans, mono} stacks is built at most once.
+        let mut stacks: [Option<Vec<FontFamilyName<'_>>>; 6] = Default::default();
         let mut routed = Vec::new();
         for (range, route) in routes {
             let mono_span = mono_spans.overlaps(range.clone());
@@ -438,6 +449,15 @@ impl TextSystem {
                             )
                             .chain(base.iter().cloned())
                             .collect()
+                    });
+                    routed.push((range, stack));
+                }
+                Route::Keyboard => {
+                    if keyboard_families.is_empty() { continue; }
+                    let stack = 4 + mono_span as usize;
+                    stacks[stack].get_or_insert_with(|| {
+                        let base = if mono_span { mono } else { sans };
+                        keyboard_families.iter().map(|n| FontFamilyName::named(n.as_str())).chain(base.iter().cloned()).collect()
                     });
                     routed.push((range, stack));
                 }

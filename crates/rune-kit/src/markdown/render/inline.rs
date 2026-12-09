@@ -176,10 +176,17 @@ impl Renderer<'_> {
 
     #[cfg(test)]
     pub(in crate::markdown) fn spans(&self, inl: &Inline, font: TextStyle) -> Vec<Span> {
-        self.spans_resolved(&self.resolve_links(inl), font).0
+        let resolved = self.resolve_links(inl);
+        let shortcuts = self.shortcut_hits(&resolved);
+        self.spans_resolved_with_shortcuts(&resolved, &shortcuts, font).0
     }
 
-    pub(in crate::markdown) fn spans_resolved(&self, inl: &Inline, font: TextStyle) -> (Vec<Span>, Vec<rune::SpanStyle>) {
+    pub(in crate::markdown) fn spans_resolved_with_shortcuts(
+        &self,
+        inl: &Inline,
+        shortcuts: &[super::super::shortcuts::ShortcutHit],
+        font: TextStyle,
+    ) -> (Vec<Span>, Vec<rune::SpanStyle>) {
         let s = &self.s;
         let base = font.size;
         let code_ranges = self.code_link_ranges(inl);
@@ -205,6 +212,14 @@ impl Renderer<'_> {
         for &(a, b, st) in &inl.spans {
             if matches!(st, Style::Link | Style::Strike | Style::Math) {
                 continue;
+            }
+            if !shortcuts.is_empty() {
+                if st == Style::Code && shortcuts.iter().any(|h| h.code_range == (a..b)) {
+                    continue;
+                }
+                if st == Style::CodePad && shortcuts.iter().any(|h| h.matches_pad(a..b)) {
+                    continue;
+                }
             }
             let (a32, b32) = (a as u32, b as u32);
             let in_link = links
@@ -325,20 +340,25 @@ impl Renderer<'_> {
         th
     }
 
-    pub(super) fn text_highlights_for(&self, text: &str, map: Option<&SpanMap>) -> Vec<TextHighlight> {
+    pub(in crate::markdown) fn text_highlights_ranked(&self, text: &str, map: Option<&SpanMap>) -> Vec<(TextHighlight, u8)> {
         let Some(map) = map.filter(|_| !self.highlights.is_empty()) else { return Vec::new() };
         let mut out = Vec::new();
         for (idx, (src_ranges, hl)) in self.highlights.iter().enumerate() {
             let mapped = map.map_ranges(src_ranges, text);
             let Some((last, prefix)) = mapped.split_last() else { continue };
+            let rank = if hl.current { 3 } else if hl.key.is_some() { 2 } else if hl.ring.is_some() { 1 } else { 0 };
             let base = self.text_highlight_template(idx, hl);
             out.reserve(mapped.len());
             for r in prefix {
-                out.push(base.clone().with_range(r.clone()));
+                out.push((base.clone().with_range(r.clone()), rank));
             }
-            out.push(base.with_range(last.clone()));
+            out.push((base.with_range(last.clone()), rank));
         }
         out
+    }
+
+    pub(in crate::markdown) fn text_highlights_for(&self, text: &str, map: Option<&SpanMap>) -> Vec<TextHighlight> {
+        self.text_highlights_ranked(text, map).into_iter().map(|(th, _)| th).collect()
     }
 
     /// `e`, a text, selectable when the markdown is (after its links, so it shows the I-beam).
@@ -348,13 +368,18 @@ impl Renderer<'_> {
 
     /// `e`, the text of `inl` (already resolved via [`Self::resolve_links`]), with its
     /// strikethroughs, highlights, links and selectable, copying without inline code's padding.
-    pub(in crate::markdown) fn select_inline_resolved(&self, mut e: El, inl: &Inline, map: Option<&SpanMap>) -> El {
+    pub(in crate::markdown) fn select_inline_resolved(
+        &self,
+        mut e: El,
+        inl: &Inline,
+        highlights: Vec<TextHighlight>,
+    ) -> El {
         for &(a, b, st) in &inl.spans {
             if matches!(st, Style::Strike) {
                 e = e.strike(a, b, None);
             }
         }
-        e = e.text_highlights(self.text_highlights_for(&inl.text, map));
+        e = e.text_highlights(highlights);
         let e = self.select(self.wire_link_resolved(self.link_icons(e, inl), inl));
         if !self.selectable { return e; }
         inl.spans.iter().filter(|s| matches!(s.2, Style::CodePad)).fold(e, |e, s| e.uncopied(s.0..s.1))
@@ -415,11 +440,13 @@ impl Renderer<'_> {
 
     pub(in crate::markdown) fn para(&self, inl: &Inline, map: Option<&SpanMap>, style: TextStyle, color: Color, justify: ParaJustify) -> El {
         let resolved = self.resolve_links(inl);
+        let shortcuts = self.shortcut_hits(&resolved);
+        let highlights = self.text_highlights_ranked(&inl.text, map);
         // Lines keep their own 22.4 points, as a page's do, so a long list doesn't drift a
         // point per item. Unjustified prose stays greedy; opted-in justification also keeps
         // greedy breaks on an actively growing streaming tail so earlier closed lines stay put
         // until the paragraph closes, then applies total-fit justification.
-        let (spans, span_styles) = self.spans_resolved(&resolved, style);
+        let (spans, span_styles) = self.spans_resolved_with_shortcuts(&resolved, &shortcuts, style);
         let mut e = rich(inl.text.clone(), spans).font(style).color(color).exact_lines();
         if !span_styles.is_empty() {
             e = e.span_styles(span_styles);
@@ -440,7 +467,8 @@ impl Renderer<'_> {
         if self.wrap_anywhere {
             e = e.wrap_anywhere();
         }
-        let e = self.with_reveal(self.with_emoji(self.with_math(e, inl, style, color), inl, style)).w_full();
+        let e = self.with_shortcuts(self.with_emoji(self.with_math(e, inl, style, color), inl, style), &shortcuts, &resolved, &highlights, style, color);
+        let e = self.with_reveal(e).w_full();
         let e = bidi::directed(bidi::isolated(e, inl), bidi::inline_dir(inl));
         // A copy puts a blank line around a paragraph, one newline around a list item's first
         // with its marker before it.
@@ -448,6 +476,6 @@ impl Renderer<'_> {
             Some((cols, lead, before)) => e.copy_prefix(format!("{}{}", " ".repeat(cols), lead.marker())).copy_breaks(before, 1),
             None => e.copy_breaks(2, 2),
         };
-        self.select_inline_resolved(e, &resolved, map)
+        self.select_inline_resolved(e, &resolved, highlights.into_iter().map(|(th, _)| th).collect())
     }
 }

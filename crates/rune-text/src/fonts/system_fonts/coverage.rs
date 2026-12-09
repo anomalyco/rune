@@ -117,7 +117,7 @@ fn faces_cover(faces: &[(Blob<u8>, CharmapIndex)], ch: char) -> bool {
 impl TextSystem {
     /// Whether family `id`'s default (or first) face carries a colour glyph table (`COLR`, `CBDT`
     /// or `sbix`), cached per `FamilyId` and read through `source_cache`.
-    fn is_color_family(&mut self, id: FamilyId) -> bool {
+    pub(super) fn is_color_family(&mut self, id: FamilyId) -> bool {
         if let Some(&cached) = self.fallbacks.color_families.get(&id) {
             return cached;
         }
@@ -366,6 +366,9 @@ impl TextSystem {
         let mut preferred_emoji_cov: Option<FamilyCoverage> = None;
         let mut selected_color_primary: Option<FamilyCoverage> = None;
         let mut selected_color_mono: Option<FamilyCoverage> = None;
+        let mut keyboard_cov: Option<FamilyCoverage> = None;
+        #[cfg(target_vendor = "apple")]
+        let mut keyboard_apple_cov: Option<FamilyCoverage> = None;
         let mut span_covs: Vec<(std::ops::Range<usize>, FamilyCoverage)> = span_styles
             .iter()
             .filter_map(|s| {
@@ -394,7 +397,7 @@ impl TextSystem {
             }
             let route = routes.get(route_cursor).filter(|(r, _)| r.start <= idx).map(|(_, r)| *r);
             let mut has_span_family = false;
-            if route != Some(fallback::Route::Emoji) {
+            if !matches!(route, Some(fallback::Route::Emoji | fallback::Route::Keyboard)) {
                 if let Some((_, cov)) = span_covs.iter_mut().find(|(r, _)| r.start <= idx && idx < r.end) {
                     has_span_family = true;
                     if cov.covers(&mut self.font_cx, ch) {
@@ -548,7 +551,17 @@ impl TextSystem {
             if needs_no_font(ch) {
                 continue;
             }
-            let covered = if has_span_family {
+            let covered = if route == Some(fallback::Route::Keyboard) {
+                #[cfg(target_vendor = "apple")]
+                let cov = if !self.fallbacks.symbols && super::keyboard::prefers_apple_ui_symbol(ch) {
+                    keyboard_apple_cov.get_or_insert_with(|| FamilyCoverage::from_ids(self.keyboard_coverage_ids(true), attributes))
+                } else {
+                    keyboard_cov.get_or_insert_with(|| FamilyCoverage::from_ids(self.keyboard_coverage_ids(false), attributes))
+                };
+                #[cfg(not(target_vendor = "apple"))]
+                let cov = keyboard_cov.get_or_insert_with(|| FamilyCoverage::from_ids(self.keyboard_coverage_ids(false), attributes));
+                cov.covers(&mut self.font_cx, ch)
+            } else if has_span_family {
                 false
             } else {
                 let in_mono = !mono_spans.is_empty() && mono_spans.get(idx).is_some();
@@ -569,7 +582,9 @@ impl TextSystem {
                         && !segoe_upgrade.contains(segoe)
                     {
                         let in_mono = !mono_spans.is_empty() && mono_spans.get(idx).is_some();
-                        let primary_only = if in_mono && style.family != rune_core::tok::Family::Mono {
+                        let primary_only = if route == Some(fallback::Route::Keyboard) {
+                            false
+                        } else if in_mono && style.family != rune_core::tok::Family::Mono {
                             let cov = mono_no_sym_cov.get_or_insert_with(|| {
                                 FamilyCoverage::from_ids(
                                     self.active_family_ids_inner(style.family, true, false),
@@ -689,18 +704,23 @@ impl TextSystem {
                 return;
             }
             let mut symbols_ready = self.fallbacks.symbols;
+            let mut kb_cov: Option<FamilyCoverage> = None;
             if !missing.is_empty() {
                 if !symbols_ready {
                     symbols_ready = self.load_symbol_families_maybe_async(false);
                 }
                 if symbols_ready {
-                    // Skip the platform fallback scan for characters already covered by the non-emoji
-                    // symbol families just loaded (avoids a second synchronous fallback load on Linux/macOS).
                     let non_emoji = SYMBOL_FAMILIES.iter().copied().filter(|f| self.emoji != Some(*f) && !f.contains("Emoji"));
                     let mut sym_cov = FamilyCoverage::from_names(&mut self.font_cx.collection, &self.family_aliases, non_emoji, attributes);
-                    missing.retain(|&ch| !sym_cov.covers(&mut self.font_cx, ch));
-                    // What the symbol families lack (Ethiopic, Khmer, Tibetan...): the platform's own
-                    // fallback, once per character.
+                    let kc = kb_cov.get_or_insert_with(|| FamilyCoverage::from_ids(self.keyboard_coverage_ids(false), attributes));
+                    missing.retain(|&ch| {
+                        let by_kb = fallback::is_keyboard_symbol(ch) && kc.covers(&mut self.font_cx, ch);
+                        let by_sym = !by_kb && sym_cov.covers(&mut self.font_cx, ch);
+                        if by_sym && fallback::is_keyboard_symbol(ch) {
+                            self.fallbacks.asked.insert(ch);
+                        }
+                        !by_kb && !by_sym
+                    });
                     if !missing.is_empty() {
                         self.load_missing_chars_maybe_async(
                             missing,
@@ -713,12 +733,15 @@ impl TextSystem {
                     }
                 }
             }
-            // Load the math fallback only when a non-emoji symbol in `needs_symbols` is still
-            // uncovered after primary and non-emoji symbol fallbacks.
             if symbols_ready && self.math.is_none() && !symbol_math_chars.is_empty() {
                 let non_emoji: Vec<&'static str> = self.symbol_families.iter().copied().filter(|f| self.emoji != Some(*f) && !f.contains("Emoji")).collect();
                 let mut sym_cov = FamilyCoverage::from_names(&mut self.font_cx.collection, &self.family_aliases, non_emoji, attributes);
-                if symbol_math_chars.iter().any(|&ch| !sym_cov.covers(&mut self.font_cx, ch)) {
+                let any_uncovered = symbol_math_chars.iter().any(|&ch| {
+                    !sym_cov.covers(&mut self.font_cx, ch)
+                        && !(fallback::is_keyboard_symbol(ch)
+                            && kb_cov.get_or_insert_with(|| FamilyCoverage::from_ids(self.keyboard_coverage_ids(false), attributes)).covers(&mut self.font_cx, ch))
+                });
+                if any_uncovered {
                     let _ = self.load_math_maybe_async();
                 }
             }
