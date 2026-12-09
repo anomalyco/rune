@@ -59,16 +59,31 @@ pub(super) struct IconKey {
 
 #[derive(Clone, Copy)]
 pub(super) struct AtlasGlyph {
-    pub(super) page: u16,
-    pub(super) x: u32,
-    pub(super) y: u32,
+    pub(super) x: u16,
+    pub(super) y: u16,
     /// Texels wide: three a pixel for a subpixel mask (`lcd`).
-    pub(super) w: u32,
-    pub(super) h: u32,
-    pub(super) left: i32,
-    pub(super) top: i32,
+    pub(super) w: u16,
+    pub(super) h: u16,
+    pub(super) left: i16,
+    pub(super) top: i16,
+    pub(super) page: u8,
     /// A subpixel mask: three coverages a pixel, red to blue.
     pub(super) lcd: bool,
+}
+
+#[cfg(target_pointer_width = "64")]
+const _: () = assert!(size_of::<AtlasGlyph>() <= 16);
+
+impl AtlasGlyph {
+    #[inline]
+    pub(super) fn new(page: usize, x: u32, y: u32, w: u32, h: u32, left: i32, top: i32, lcd: bool) -> Self {
+        debug_assert!(page <= usize::from(u8::MAX) && x <= ATLAS_SIZE && y <= ATLAS_SIZE && w <= ATLAS_SIZE && h <= ATLAS_SIZE);
+        let clamp = |v: i32| v.clamp(i32::from(i16::MIN), i32::from(i16::MAX)) as i16;
+        Self { x: x as u16, y: y as u16, w: w as u16, h: h as u16, left: clamp(left), top: clamp(top), page: page as u8, lcd }
+    }
+
+    #[inline]
+    pub(super) fn texels(self) -> u32 { u32::from(self.w) * u32::from(self.h) }
 }
 
 /// Steady-state shelf pages (page 0 + one secondary page for ping-pong eviction).
@@ -83,6 +98,8 @@ pub(super) const MAX_BLANKS: usize = 2048;
 pub(super) const MAX_EMPTY_ICONS: usize = 1024;
 /// CPU byte budget for cached RGBA colour glyphs (`color_pixels`) before frame-boundary eviction.
 pub(super) const COLOR_GLYPH_BUDGET: usize = 8 * 1024 * 1024;
+/// Soft byte floor for active-trim (`trim_unused`) eviction of unshown RGBA colour glyphs.
+pub(super) const COLOR_GLYPH_IDLE_BUDGET: usize = 1024 * 1024;
 
 /// A shelf's use, relative to the frame now in progress: `LastFrame` means it drew a frame ago
 /// and has not been asked for anything since.
@@ -494,10 +511,9 @@ impl Atlas {
     }
 
     pub(super) fn evict_page(&mut self, page: usize) {
-        let p16 = page as u16;
         let (mut blanks, mut outline_fills) = (0, false);
         self.map.retain(|_, v| {
-            let keep = v.mask().is_none_or(|g| g.page != p16);
+            let keep = v.mask().is_none_or(|g| usize::from(g.page) != page);
             if keep {
                 blanks += matches!(v, Residency::Blank) as usize;
                 outline_fills |= v.outline_filled();
@@ -511,7 +527,7 @@ impl Atlas {
         if let Some(queue) = self.fills.get_mut(page) { queue.clear(); }
         let mut empty_icons = 0;
         self.icons.retain(|_, v| {
-            let keep = v.is_none_or(|g| g.page != p16);
+            let keep = v.is_none_or(|g| usize::from(g.page) != page);
             if keep && v.is_none() { empty_icons += 1; }
             keep
         });
@@ -720,7 +736,7 @@ impl Atlas {
         }
         self.rasterized += 1;
         self.touch(page as u16, w * h);
-        Some(AtlasGlyph { page: page as u16, x: ax, y: ay, w, h, left, top, lcd: false })
+        Some(AtlasGlyph::new(page, ax, ay, w, h, left, top, false))
     }
 
     /// Borrow of this atlas restricted to in-place icon slot updates (`loop_step`).
@@ -735,7 +751,7 @@ impl Atlas {
         let side = px + 2;
         let (page, ax, ay) = self.alloc(side, side)?;
         let epoch = self.page_gen(page as u16);
-        let slot = AtlasGlyph { page: page as u16, x: ax, y: ay, w: side, h: side, left: 0, top: 0, lcd: false };
+        let slot = AtlasGlyph::new(page, ax, ay, side, side, 0, 0, false);
         let record_cpu = !(self.backing == AtlasBacking::Gpu
             && !self.sparse(page).is_some_and(|s| s.external_data)
             && self.page_data(page).is_none_or(<[u8]>::is_empty));
@@ -745,7 +761,7 @@ impl Atlas {
             self.sync_gauge();
         }
         self.write_bordered_pixels(slot, px, cov);
-        self.touch(slot.page, side * side);
+        self.touch(u16::from(slot.page), side * side);
         self.rasterized += 1;
         Some((slot, epoch))
     }
@@ -753,11 +769,11 @@ impl Atlas {
     /// Rewrites an existing `(px + 2) × (px + 2)` bordered icon slot in place if its page has not
     /// been evicted since allocation. Marks only the slot's row band dirty on the glyph atlas.
     pub(super) fn write_bordered(&mut self, slot: AtlasGlyph, page_gen: u64, px: u32, cov: &[u8]) -> bool {
-        if slot.w != px + 2 || slot.h != px + 2 || self.page_gen(slot.page) != page_gen {
+        if u32::from(slot.w) != px + 2 || u32::from(slot.h) != px + 2 || self.page_gen(u16::from(slot.page)) != page_gen {
             return false;
         }
         self.write_bordered_pixels(slot, px, cov);
-        self.touch(slot.page, slot.w * slot.h);
+        self.touch(u16::from(slot.page), slot.texels());
         true
     }
 
@@ -775,7 +791,7 @@ impl InPlaceAtlas<'_> {
     pub(super) fn page_gen(&self, page: u16) -> u64 { self.0.page_gen(page) }
     pub(super) fn upload_gen(&self) -> u64 { self.0.upload_gen }
     pub(super) fn write_bordered(&mut self, slot: AtlasGlyph, page_gen: u64, px: u32, cov: &[u8]) -> bool {
-        if slot.w != px + 2 || slot.h != px + 2 || self.0.page_gen(slot.page) != page_gen {
+        if u32::from(slot.w) != px + 2 || u32::from(slot.h) != px + 2 || self.0.page_gen(u16::from(slot.page)) != page_gen {
             return false;
         }
         self.0.write_bordered_pixels(slot, px, cov);

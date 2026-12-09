@@ -277,7 +277,7 @@ impl TextSystem {
             Some(e) => {
                 let mask = e.mask();
                 if let Some(a) = mask {
-                    self.atlas.touch(a.page, a.w * a.h);
+                    self.atlas.touch(u16::from(a.page), a.texels());
                 }
                 mask
             }
@@ -433,7 +433,7 @@ impl TextSystem {
         }
         if let Some(entry) = self.atlas.map.get(&key) {
             if let Some(a) = entry.mask() {
-                self.atlas.touch(a.page, a.w * a.h);
+                self.atlas.touch(u16::from(a.page), a.texels());
                 out.push(atlas_quad(a, fx, fy, ink, byte));
             }
             return Placed::Other;
@@ -513,10 +513,10 @@ pub(crate) enum Placed {
 /// The quad of atlas mask `a` for a pen at whole-pixel x `fx` and baseline `gy`.
 pub(crate) fn atlas_quad(a: AtlasGlyph, fx: f32, gy: f32, ink: u32, byte: u32) -> GlyphQuad {
     // A subpixel mask is three texels a pixel.
-    let w = if a.lcd { a.w / 3 } else { a.w };
+    let w = if a.lcd { u32::from(a.w) / 3 } else { u32::from(a.w) };
     GlyphQuad {
-        rect: [fx + a.left as f32, gy.round() - a.top as f32, w as f32, a.h as f32],
-        uv: [a.x as f32, (a.page as u32 * ATLAS_SIZE + a.y) as f32],
+        rect: [fx + f32::from(a.left), gy.round() - f32::from(a.top), w as f32, f32::from(a.h)],
+        uv: [f32::from(a.x), (u32::from(a.page) * ATLAS_SIZE + u32::from(a.y)) as f32],
         ink,
         byte,
         color: 0,

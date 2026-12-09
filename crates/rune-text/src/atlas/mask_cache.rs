@@ -170,6 +170,8 @@ fn decode(bytes: &[u8], stamp: Option<u64>) -> Option<MaskCache> {
 
 /// The masks offered for the text systems made from now on, and those already running.
 static OFFERED: Mutex<Option<Arc<MaskCache>>> = Mutex::new(None);
+/// Fast lock-free mirror of `OFFERED.is_some()`, updated under the `OFFERED` lock.
+static HAS_OFFERED: AtomicBool = AtomicBool::new(false);
 /// Where text systems hand the masks they save.
 static SINK: OnceLock<fn(Vec<u8>)> = OnceLock::new();
 
@@ -177,8 +179,29 @@ static SINK: OnceLock<fn(Vec<u8>)> = OnceLock::new();
 /// got them): decoded here, on the caller's thread. Call it as early as the bytes are read, on
 /// any thread; a text system takes it at its next frame, the first one included.
 pub fn offer(bytes: &[u8]) {
-    let cache = MaskCache::decode(bytes);
-    *OFFERED.lock().unwrap_or_else(|e| e.into_inner()) = Some(Arc::new(cache));
+    set_offered(MaskCache::decode(bytes));
+}
+
+fn set_offered(cache: MaskCache) {
+    let mut guard = OFFERED.lock().unwrap_or_else(|e| e.into_inner());
+    if cache.is_empty() {
+        *guard = None;
+        HAS_OFFERED.store(false, Ordering::Release);
+    } else {
+        *guard = Some(Arc::new(cache));
+        HAS_OFFERED.store(true, Ordering::Release);
+    }
+}
+
+/// Drops the process-wide offered boot snapshot once startup has settled so its decoded buffer
+/// does not stay pinned for the rest of the process lifetime.
+fn clear_offered() {
+    if !HAS_OFFERED.load(Ordering::Acquire) {
+        return;
+    }
+    let mut guard = OFFERED.lock().unwrap_or_else(|e| e.into_inner());
+    *guard = None;
+    HAS_OFFERED.store(false, Ordering::Release);
 }
 
 /// Where text systems hand the masks to keep: `sink` gets the encoded bytes on a thread of the
@@ -277,6 +300,31 @@ pub(crate) struct Masks {
     saving: Saving,
 }
 
+impl Masks {
+    /// Drops this text system's retained boot-time mask snapshot (and clears the process-wide
+    /// `OFFERED` slot) once startup saving has completed, or on idle `rest()` when no save sink
+    /// or build stamp is active.
+    pub(crate) fn trim(&mut self, idle_rest: bool) {
+        if let Saving::Writing { ref done, placed } = self.saving
+            && done.load(Ordering::Acquire)
+        {
+            self.saving = Saving::Written { at: rune_core::time::now(), placed };
+        }
+        let settled = matches!(self.saving, Saving::Written { .. })
+            || (idle_rest && (SINK.get().is_none() || build_stamp().is_none()));
+        if settled {
+            self.offered = None;
+            clear_offered();
+        } else if !HAS_OFFERED.load(Ordering::Acquire) {
+            self.offered = None;
+        }
+    }
+
+    pub(crate) fn drop_offered(&mut self) {
+        self.offered = None;
+    }
+}
+
 #[cfg(test)]
 impl Masks {
     pub(crate) fn has_icon_key(&self, key: IconCacheKey) -> bool {
@@ -350,7 +398,10 @@ impl TextSystem {
     /// write when it's due. Returns when the window should wake for the first write.
     #[doc(hidden)]
     pub fn mask_cache_frame(&mut self, frame: bool) -> Option<std::time::Duration> {
-        if self.masks.offered.is_none() {
+        if self.masks.offered.is_none()
+            && !matches!(self.masks.saving, Saving::Written { .. })
+            && HAS_OFFERED.load(Ordering::Acquire)
+        {
             self.masks.offered = OFFERED.lock().unwrap_or_else(|e| e.into_inner()).clone();
         }
         let &sink = SINK.get()?;
@@ -364,6 +415,10 @@ impl TextSystem {
                 SavingEffect::Write => write = true,
                 SavingEffect::WakeIn(after) => wake = Some(after),
             }
+        }
+        if matches!(self.masks.saving, Saving::Written { .. }) {
+            self.masks.offered = None;
+            clear_offered();
         }
         if !write { return wake; }
         let Some(stamp) = build_stamp() else { return wake };
@@ -389,12 +444,14 @@ impl TextSystem {
             match *residency {
                 Residency::Blank => items.push((*key, Item::Blank)),
                 Residency::Uploaded(g) => {
-                    let Some(bytes) = self.atlas.copy_mask_bytes(g.page as usize, g.x, g.y, g.w, g.h) else { continue };
-                    items.push((*key, Item::Bytes(Mask { w: g.w, h: g.h, left: g.left, top: g.top, lcd: g.lcd, color: false }, bytes)));
+                    let (x, y, w, h) = (u32::from(g.x), u32::from(g.y), u32::from(g.w), u32::from(g.h));
+                    let Some(bytes) = self.atlas.copy_mask_bytes(usize::from(g.page), x, y, w, h) else { continue };
+                    items.push((*key, Item::Bytes(Mask { w, h, left: i32::from(g.left), top: i32::from(g.top), lcd: g.lcd, color: false }, bytes)));
                 }
                 Residency::Pending(g, fill) | Residency::Filled(g, fill) => {
-                    items.push((*key, Item::Fill(Mask { w: g.w, h: g.h, left: g.left, top: g.top, lcd: g.lcd, color: false }, fills.len())));
-                    fills.push(QueuedFill { rect: [g.x, g.y, g.w, g.h], fill });
+                    let (x, y, w, h) = (u32::from(g.x), u32::from(g.y), u32::from(g.w), u32::from(g.h));
+                    items.push((*key, Item::Fill(Mask { w, h, left: i32::from(g.left), top: i32::from(g.top), lcd: g.lcd, color: false }, fills.len())));
+                    fills.push(QueuedFill { rect: [x, y, w, h], fill });
                 }
             }
         }
@@ -414,8 +471,8 @@ impl TextSystem {
                 icons.push((stable, Item::Blank));
                 continue;
             };
-            let px = g.w.saturating_sub(2);
-            let Some(bytes) = self.atlas.copy_mask_bytes(g.page as usize, g.x + 1, g.y + 1, px, px) else { continue };
+            let px = u32::from(g.w).saturating_sub(2);
+            let Some(bytes) = self.atlas.copy_mask_bytes(usize::from(g.page), u32::from(g.x) + 1, u32::from(g.y) + 1, px, px) else { continue };
             icons.push((stable, Item::Bytes(Mask { w: px, h: px, left: 0, top: 0, lcd: false, color: false }, bytes)));
         }
         let store = (!fills.is_empty()).then(|| outline::OutlineStore::from_texels(self.atlas.outlines.used_texels().to_vec()));

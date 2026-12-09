@@ -484,3 +484,34 @@ fn caches_gauge_tracks_glyph_tabular_and_animated_icons_and_trims_unused_anim_sl
     }
     assert!(text.has_animated_icons(), "compiled plan stays cached for IconKind classification");
 }
+
+#[cfg(target_os = "windows")]
+#[test]
+fn rest_releases_direct_write_faces_and_sources_and_reloads_lazily() {
+    let mut text = TextSystem::default();
+    text.set_font_smoothing(crate::FontSmoothing::DirectWrite);
+    text.set_glyph_inks(rune_core::color::Color::WHITE, &[]);
+    let style = TextStyle::new(16.0, 400.0);
+    let layout = text.layout_rich("Hello DirectWrite", &[], style, 1.0, None);
+    let mut quads = Vec::new();
+    text.glyphs_in_band(&layout, [0.0, 0.0], 1.0, false, 0.0..100.0, &mut quads);
+    assert!(!quads.is_empty());
+
+    let (faces, sources) = text.windows.direct_write_cached_counts();
+    assert!(faces > 0 && sources > 0, "DirectWrite populated cached COM faces and sources");
+
+    // Soft trim_unused() keeps active COM handles warm during sustained drawing.
+    text.trim_unused();
+    assert_eq!(text.windows.direct_write_cached_counts(), (faces, sources));
+
+    // Idle rest() clears COM faces and sources; next raster miss reloads lazily.
+    text.rest();
+    assert_eq!(text.windows.direct_write_cached_counts(), (0, 0));
+
+    text.release_masks();
+    quads.clear();
+    text.glyphs_in_band(&layout, [0.0, 0.0], 1.0, false, 0.0..100.0, &mut quads);
+    assert!(!quads.is_empty());
+    let (reloaded_faces, reloaded_sources) = text.windows.direct_write_cached_counts();
+    assert!(reloaded_faces > 0 && reloaded_sources > 0);
+}

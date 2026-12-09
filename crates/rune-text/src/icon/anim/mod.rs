@@ -291,7 +291,7 @@ impl AnimatedIcons {
         let key = slot_key(icon_ptr, px, size, facing, scale_q, rate, plan.has_indefinite, playback, scope_id);
         let Some(entry) = self.slots.get(&key) else { return false };
         entry.slots.iter().all(|slot| {
-            slot.is_some_and(|(s, epoch)| s.w == px + 2 && s.h == px + 2 && atlas.page_gen(s.page) == epoch)
+            slot.is_some_and(|(s, epoch)| u32::from(s.w) == px + 2 && u32::from(s.h) == px + 2 && atlas.page_gen(u16::from(s.page)) == epoch)
         })
     }
 
@@ -601,7 +601,7 @@ impl AnimatedIcons {
         }
         if let Some(entry) = self.slots.get_mut(&key)
             && let Some((slot, epoch)) = entry.slots[entry.cur as usize]
-            && atlas.page_gen(slot.page) == epoch
+            && atlas.page_gen(u16::from(slot.page)) == epoch
             && entry.can_reuse(t, sample_t, input.playback, hold_end)
         {
             entry.used = true;
@@ -626,7 +626,7 @@ impl AnimatedIcons {
             let (valid_cur, same_cov, next_idx, upload_gen) = {
                 let entry = self.slots.get(&key)?;
                 let cur_slot = entry.slots[entry.cur as usize];
-                let valid_cur = cur_slot.filter(|&(s, g)| atlas.page_gen(s.page) == g);
+                let valid_cur = cur_slot.filter(|&(s, g)| atlas.page_gen(u16::from(s.page)) == g);
                 let same_cov = valid_cur.is_some() && entry.last_cov.as_slice() == self.scratch_cov.as_slice();
                 let next_idx = match valid_cur {
                     Some(_) if entry.pending_upload(atlas.upload_gen) => entry.cur as usize,
@@ -665,9 +665,9 @@ impl AnimatedIcons {
                 }
             };
             if let Some((other, epoch)) = self.slots.get(&key)?.slots[1 - next_idx]
-                && atlas.page_gen(other.page) == epoch
+                && atlas.page_gen(u16::from(other.page)) == epoch
             {
-                atlas.touch(other.page, other.w * other.h);
+                atlas.touch(u16::from(other.page), other.texels());
             }
             self.record_written(key, next_idx, use_seq, t, sample_t, hold_end, input.playback, state, upload_gen)?;
             self.store_probed(key, eval.probed, eval.changes_every_tick);
@@ -676,7 +676,7 @@ impl AnimatedIcons {
 
         let first = atlas.put_bordered(px, &self.scratch_cov)?;
         let (slots, active) = match atlas.put_bordered(px, &self.scratch_cov) {
-            Some(second) if atlas.page_gen(first.0.page) == first.1 => ([Some(first), Some(second)], first),
+            Some(second) if atlas.page_gen(u16::from(first.0.page)) == first.1 => ([Some(first), Some(second)], first),
             Some(second) => ([Some(second), None], second),
             None => ([Some(first), None], first),
         };
@@ -748,7 +748,7 @@ impl AnimatedIcons {
         }
         if let Some(entry) = self.slots.get_mut(&key)
             && let Some((slot, epoch)) = entry.slots[entry.cur as usize]
-            && atlas.page_gen(slot.page) == epoch
+            && atlas.page_gen(u16::from(slot.page)) == epoch
             && entry.can_reuse(t, sample_t, input.playback, hold_end)
         {
             entry.used = true;
@@ -769,7 +769,7 @@ impl AnimatedIcons {
 
         let (cur_slot, same_cov, next_idx) = {
             let entry = self.slots.get(&key)?;
-            let (cur_slot, _) = entry.slots[entry.cur as usize].filter(|&(s, g)| atlas.page_gen(s.page) == g)?;
+            let (cur_slot, _) = entry.slots[entry.cur as usize].filter(|&(s, g)| atlas.page_gen(u16::from(s.page)) == g)?;
             let same_cov = entry.last_cov.as_slice() == self.scratch_cov.as_slice();
             let next_idx = if entry.pending_upload(upload_gen) { entry.cur as usize } else { 1 - entry.cur as usize };
             (cur_slot, same_cov, next_idx)

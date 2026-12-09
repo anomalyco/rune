@@ -17,10 +17,10 @@ fn slots(text: &mut TextSystem) -> Vec<Vec<u8>> {
         let short = ((size.0 as f32 - size.1) * 64.0).round() as u32;
         let key = super::super::IconKey { icon: IconCacheKey::Static(&ICON as *const Icon as usize), size: size.0 | (short << 24) | (u32::from(facing == Facing::Mirrored) << 31), stroke_scale: crate::icon::stroke_scale::DEFAULT_STROKE_SCALE_Q };
         let g = text.atlas.icons[&key].expect("placed");
-        let page = text.atlas.page_data(g.page as usize).expect("its page");
-        (0..g.h).flat_map(|row| {
-            let at = ((g.y + row) * ATLAS_SIZE + g.x) as usize;
-            page[at..at + g.w as usize].iter().copied()
+        let page = text.atlas.page_data(usize::from(g.page)).expect("its page");
+        (0..u32::from(g.h)).flat_map(|row| {
+            let at = ((u32::from(g.y) + row) * ATLAS_SIZE + u32::from(g.x)) as usize;
+            page[at..at + usize::from(g.w)].iter().copied()
         }).collect()
     }).collect()
 }
@@ -93,11 +93,11 @@ fn saved_icons_keep_distinct_stroke_scales_apart() {
         let (scale_q, _) = crate::icon::stroke_scale::quantize(scale);
         let key = super::super::IconKey { icon: IconCacheKey::Static(&STROKED as *const Icon as usize), size: 24, stroke_scale: scale_q };
         let g = text.atlas.icons[&key].expect("entry");
-        let page = text.atlas.page_data(g.page as usize).expect("page");
+        let page = text.atlas.page_data(usize::from(g.page)).expect("page");
         let _ = q;
-        (0..g.h).flat_map(|row| {
-            let at = ((g.y + row) * ATLAS_SIZE + g.x) as usize;
-            page[at..at + g.w as usize].iter().copied()
+        (0..u32::from(g.h)).flat_map(|row| {
+            let at = ((u32::from(g.y) + row) * ATLAS_SIZE + u32::from(g.x)) as usize;
+            page[at..at + usize::from(g.w)].iter().copied()
         }).collect()
     };
 
@@ -190,4 +190,72 @@ fn blank_entries_count_toward_snapshot_budget() {
     );
     let cache = decode(&encoded, Some(11)).expect("valid bounded cache");
     assert_eq!(cache.len(), BUDGET / ENTRY_BYTES);
+}
+
+/// Global `OFFERED` and per-`TextSystem` boot snapshots drop once startup settles (`Saving::Written`
+/// or idle `rest()`), while multi-window burst launches share the snapshot before settling and
+/// later windows still rasterize cleanly after release.
+#[test]
+fn offered_mask_cache_releases_after_settle_and_rest() {
+    static TEST_LOCK: Mutex<()> = Mutex::new(());
+    let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+
+    let mut source = TextSystem::default();
+    let drawn = slots(&mut source);
+    let encoded = source.mask_snapshot(13).encode();
+    let decoded = decode(&encoded, Some(13)).expect("valid snapshot");
+    assert_eq!(decoded.len(), ASKS.len());
+
+    // Publish into global OFFERED and warm two burst-startup windows.
+    set_offered(decoded);
+    assert!(HAS_OFFERED.load(Ordering::Acquire));
+
+    let mut win1 = TextSystem::default();
+    let mut win2 = TextSystem::default();
+    let _ = win1.mask_cache_frame(true);
+    let _ = win2.mask_cache_frame(true);
+    assert!(win1.masks.offered.is_some());
+    assert!(win2.masks.offered.is_some());
+    let weak = Arc::downgrade(win1.masks.offered.as_ref().expect("win1 offered"));
+
+    // Soft trim_unused() before Writing completes keeps OFFERED alive for startup warming.
+    win1.trim_unused();
+    assert!(HAS_OFFERED.load(Ordering::Acquire));
+    assert!(win1.masks.offered.is_some());
+
+    // Once win1 finishes writing (done == true), trim_unused() advances Writing -> Written and
+    // clears both win1.masks.offered and process-wide OFFERED.
+    win1.masks.saving.writing(Arc::new(AtomicBool::new(true)), 1);
+    win1.trim_unused();
+    assert!(matches!(win1.masks.saving, Saving::Written { .. }));
+    assert!(win1.masks.offered.is_none());
+    assert!(!HAS_OFFERED.load(Ordering::Acquire));
+    assert!(OFFERED.lock().unwrap_or_else(|e| e.into_inner()).is_none());
+
+    // win2 releases its clone on rest() once OFFERED is gone, dropping the MaskCache allocation.
+    win2.rest();
+    assert!(win2.masks.offered.is_none());
+    assert!(weak.upgrade().is_none(), "last Arc<MaskCache> must drop after rest()");
+
+    // A later window opened post-boot starts cleanly with no offered snapshot and draws identically.
+    let mut late = TextSystem::default();
+    let _ = late.mask_cache_frame(true);
+    assert!(late.masks.offered.is_none());
+    assert_eq!(slots(&mut late), drawn);
+
+    // Without a save sink / build stamp, idle rest() alone also releases OFFERED.
+    let decoded2 = decode(&encoded, Some(13)).expect("valid snapshot");
+    set_offered(decoded2);
+    let mut win3 = TextSystem::default();
+    let _ = win3.mask_cache_frame(true);
+    let weak2 = Arc::downgrade(win3.masks.offered.as_ref().expect("win3 offered"));
+    if SINK.get().is_none() || build_stamp().is_none() {
+        win3.rest();
+        assert!(win3.masks.offered.is_none());
+        assert!(!HAS_OFFERED.load(Ordering::Acquire));
+        assert!(weak2.upgrade().is_none());
+    } else {
+        clear_offered();
+        win3.rest();
+    }
 }

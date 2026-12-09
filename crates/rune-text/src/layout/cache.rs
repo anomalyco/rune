@@ -411,10 +411,15 @@ impl TextSystem {
         shrink_vec(&mut self.cluster_scratch, 64);
         shrink_vec(&mut self.ink_spans, 64);
         shrink_vec(&mut self.coords_scratch, 32);
+        let idle_rest = !keep_held;
         self.atlas.trim_unused();
+        self.masks.trim(idle_rest);
         self.paths.trim();
-        self.windows.trim();
+        self.windows.trim(idle_rest);
         self.apple.trim();
+        if idle_rest || self.color_bytes > crate::atlas::COLOR_GLYPH_IDLE_BUDGET {
+            self.evict_unused_color_glyphs(true);
+        }
         shrink_map(&mut self.color_glyphs, 16);
         shrink_vec(&mut self.color_pixels, 16);
         shrink_vec(&mut self.color_used, 16);
@@ -423,6 +428,9 @@ impl TextSystem {
         self.animated_icons.trim(keep_held);
         self.dynamic_icons.trim();
         self.glyph_cache.drop_orphans();
+        if idle_rest && !self.isolated {
+            crate::fonts::system_fonts::blobs::trim_idle();
+        }
         crate::measure::rest();
     }
 

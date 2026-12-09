@@ -173,11 +173,28 @@ impl DirectWrite {
         Some((face.clone()?, mode, em))
     }
 
-    pub(crate) fn trim(&mut self) {
+    pub(crate) fn trim(&mut self, idle_rest: bool) {
         self.scratch.clear();
         if self.scratch.capacity() > 4096 {
             self.scratch.shrink_to(4096);
         }
+        if idle_rest {
+            // Release faces before sources (faces reference files served by the loader).
+            // Any later glyph miss lazily recreates only the source and face it needs.
+            self.faces.clear();
+            self.sources.clear();
+            if self.faces.capacity() > 16 {
+                self.faces.shrink_to(0);
+            }
+            if self.sources.capacity() > 16 {
+                self.sources.shrink_to(0);
+            }
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn cached_counts(&self) -> (usize, usize) {
+        (self.faces.len(), self.sources.len())
     }
 
     fn source(&self, font: &FontRef<'_>, blob: &parley::fontique::Blob<u8>, index: u32) -> Option<Source> {

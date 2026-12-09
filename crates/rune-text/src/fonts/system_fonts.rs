@@ -17,7 +17,7 @@ mod apple_names;
 #[cfg(test)]
 mod apple_names_tests;
 mod async_load;
-mod blobs;
+pub(crate) mod blobs;
 #[cfg(any(target_vendor = "apple", test))]
 mod chinese;
 #[cfg(test)]
