@@ -523,6 +523,20 @@ impl LayoutStore {
         &self.slots[id.0 as usize].style
     }
 
+    /// Returns the stored style for `(key, id)` when `id` is still mounted for `key` in the
+    /// current commit, or `None` if `id` was retired, recycled, or invalidated by compaction.
+    #[inline]
+    pub fn mounted_style(&self, key: u64, id: SlotId) -> Option<&CompactStyle> {
+        let idx = id.0 as usize;
+        if self.by_key.get(&key) == Some(&id.0)
+            && self.node_idx.get(idx).copied().is_some_and(|n| n != UNMOUNTED)
+        {
+            self.slots.get(idx).map(|s| &s.style)
+        } else {
+            None
+        }
+    }
+
     #[inline(always)]
     pub fn box_layout(&self, id: SlotId) -> BoxLayout {
         self.slots[id.0 as usize].box_layout
@@ -738,5 +752,41 @@ mod store_tests {
 
         store.mark_all_dirty();
         assert_eq!(store.first_baseline(root), None);
+    }
+
+    #[test]
+    fn mounted_style_rejects_retired_and_compacted_slots() {
+        use crate::style::CompactStyle;
+
+        let mut store = LayoutStore::new();
+        store.begin_commit();
+        let mut stale_slot = None;
+        let mark_root = store.begin_children();
+        for i in 1..=200u64 {
+            let m = store.begin_children();
+            let (s, _) = store.sync_node(i + 1, i as u32, CompactStyle::default(), None, false, m, false);
+            if i == 200 {
+                stale_slot = Some((i + 1, s));
+            }
+            store.push_child(s);
+        }
+        let (mut root, _) = store.sync_node(1, 0, CompactStyle::default(), None, false, mark_root, false);
+        store.end_commit(&mut root, |_, _| {});
+        let (stale_key, stale_id) = stale_slot.unwrap();
+        assert!(store.mounted_style(stale_key, stale_id).is_some());
+
+        // Drop all 200 children so compaction shrinks `slots` well below `stale_id`.
+        store.begin_commit();
+        let mark_root = store.begin_children();
+        let (mut root2, _) = store.sync_node(1, 0, CompactStyle::default(), None, false, mark_root, false);
+        store.end_commit(&mut root2, |_, _| {});
+        assert!(
+            (stale_id.0 as usize) >= store.slots.len(),
+            "compaction should shrink slots below stale_id ({} >= {})",
+            stale_id.0,
+            store.slots.len()
+        );
+        assert!(store.mounted_style(stale_key, stale_id).is_none());
+        assert!(store.mounted_style(1, root2).is_some());
     }
 }

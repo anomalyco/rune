@@ -321,6 +321,19 @@ impl BaselineLayoutStore {
     }
 
     #[inline]
+    pub fn mounted_style(&self, key: u64, id: SlotId) -> Option<&CompactStyle> {
+        if self.by_key.get(&key) == Some(&id.0) {
+            self.slots
+                .get(id.0 as usize)
+                .and_then(Option::as_ref)
+                .filter(|s| s.used)
+                .map(|s| &s.style)
+        } else {
+            None
+        }
+    }
+
+    #[inline]
     pub fn box_layout(&self, id: SlotId) -> BoxLayout {
         let tid = self.slots[id.0 as usize].as_ref().unwrap().taffy_id;
         BoxLayout::from_taffy(self.tree.layout(tid).unwrap())

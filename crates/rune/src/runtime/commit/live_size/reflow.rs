@@ -46,24 +46,31 @@ fn is_ancestor_or_eq(nodes: &[Node], anc: usize, mut node: usize) -> bool {
 }
 
 fn is_independent_ancestor(taffy: &LayoutEngine, nodes: &[Node], idx: usize) -> bool {
-    let n = &nodes[idx];
+    let Some(n) = nodes.get(idx) else {
+        return false;
+    };
     if n.virtual_list() || n.virtual_items() {
         return false;
     }
     if n.cold.get().is_some_and(|c| c.aspect_fit.is_some() || c.growth.is_some()) {
         return false;
     }
-    let st = taffy.style(n.taffy);
+    let Some(st) = taffy.mounted_style(n.id.0, n.taffy) else {
+        return false;
+    };
     if st.display() == Display::None || st.aspect_ratio().is_some() {
         return false;
     }
     if st.align_self() == Some(taffy::style::AlignSelf::BASELINE) {
         return false;
     }
-    if let Some(p) = n.parent()
-        && FlexboxContainerStyle::align_items(taffy.style(nodes[p].taffy)) == AlignItems::BASELINE
-    {
-        return false;
+    if let Some(p) = n.parent() {
+        let Some(pst) = nodes.get(p).and_then(|pn| taffy.mounted_style(pn.id.0, pn.taffy)) else {
+            return false;
+        };
+        if FlexboxContainerStyle::align_items(pst) == AlignItems::BASELINE {
+            return false;
+        }
     }
     let bl = taffy.box_layout(n.taffy);
     matches_definite_length(st.size().width, bl.w) && matches_definite_length(st.size().height, bl.h)
@@ -93,6 +100,7 @@ pub(super) fn find_reflow_subroot(
             || nodes[idx].id != r.id
             || !scene.contains(r.id)
             || (exiting_any && matches!(scene.phase(r.id), Some(PresencePhase::Exiting { .. })))
+            || taffy.mounted_node_index(r.id.0) != Some(idx)
         {
             continue;
         }
@@ -394,6 +402,7 @@ impl RuntimeCore {
                 || all_nodes[idx].id != r.id
                 || !self.scene.contains(r.id)
                 || (exiting_any && matches!(self.scene.phase(r.id), Some(PresencePhase::Exiting { .. })))
+                || taffy.mounted_node_index(r.id.0) != Some(idx)
             {
                 continue;
             }
