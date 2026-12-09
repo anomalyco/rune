@@ -192,6 +192,16 @@ fn icu() -> Option<&'static Icu> {
     .as_ref()
 }
 
+// `libc` 0.2 exports `newlocale`/`freelocale`/`locale_t`/`LC_COLLATE_MASK` on Unix targets but
+// omits POSIX.1-2008 `strcoll_l`, so declare the standard `<string.h>` symbol directly.
+unsafe extern "C" {
+    fn strcoll_l(
+        s1: *const libc::c_char,
+        s2: *const libc::c_char,
+        locale: libc::locale_t,
+    ) -> libc::c_int;
+}
+
 struct PosixLocale(libc::locale_t);
 
 impl PosixLocale {
@@ -206,8 +216,8 @@ impl PosixLocale {
         // Reject `C`, `POSIX`, `C.UTF-8`, and musl's byte-wise `strcmp` stub.
         // SAFETY: `loc.0` is a live `locale_t` and all literals are NUL-terminated UTF-8.
         let is_linguistic = unsafe {
-            libc::strcoll_l(c"a".as_ptr(), c"Z".as_ptr(), loc.0) < 0
-                && libc::strcoll_l(c"é".as_ptr(), c"z".as_ptr(), loc.0) < 0
+            strcoll_l(c"a".as_ptr(), c"Z".as_ptr(), loc.0) < 0
+                && strcoll_l(c"é".as_ptr(), c"z".as_ptr(), loc.0) < 0
         };
         is_linguistic.then_some(loc)
     }
@@ -231,7 +241,7 @@ impl PosixLocale {
                     // SAFETY: `self.0` is a live thread-local `locale_t`; both buffers are
                     // NUL-terminated (source segments had no `\0` and lowercasing adds none).
                     let order = unsafe {
-                        libc::strcoll_l(
+                        strcoll_l(
                             buf_a.as_ptr().cast::<libc::c_char>(),
                             buf_b.as_ptr().cast::<libc::c_char>(),
                             self.0,
