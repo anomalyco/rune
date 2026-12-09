@@ -20,7 +20,6 @@ fn submit_shared_path(
     surface.push_gpu_frame(frame.with_orient(orient).with_color(ColorInfo::default()), seq)
 }
 
-#[test]
 #[allow(dead_code)]
 fn attach_optional_fence(frame: GpuFrame, fence: Option<ProducerFence>) -> GpuFrame {
     match fence {
