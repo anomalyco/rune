@@ -4,14 +4,14 @@ use rune::Color;
 #[derive(Clone, Copy, Debug)]
 pub struct Style {
     pub bg: Color,
-    /// Wells: the preset tray.
+    /// Wells: the preset tray, group picker and choice triggers.
     pub inset: Color,
-    /// The selected preset chip.
+    /// The selected chip or active trigger.
     pub raised: Color,
     pub fg: Color,
     /// Labels and readouts.
     pub fg2: Color,
-    /// Group tabs at rest, icons, hints.
+    /// Secondary labels, icons, hints.
     pub fg3: Color,
     /// A card of rows.
     pub fill: Color,
@@ -45,8 +45,8 @@ impl Style {
             fg2: h("#c4c4c6"),
             fg3: h("#8a8a8d"),
             fill: h("#29292b"),
-            fill_hover: h("#2f2f31"),
-            fill_selected: h("#363638"),
+            fill_hover: h("#313134"),
+            fill_selected: h("#38383b"),
             slider: h("#5a5a5c"),
             slider_hover: h("#626264"),
             slider_active: h("#6e6e70"),
@@ -59,27 +59,27 @@ impl Style {
         }
     }
 
-    /// The light look: white card, dark text, grey fills.
+    /// The light look: white card, dark text, monochrome grey fills.
     pub fn light() -> Self {
         let h = |s: &str| rune::color::hex(s).unwrap_or(Color::WHITE);
         Self {
             bg: h("#ffffff"),
-            inset: h("#ececee"),
+            inset: h("#ebebee"),
             raised: h("#ffffff"),
             fg: h("#1d1d1f"),
             fg2: h("#4a4a4d"),
-            fg3: h("#8a8a8d"),
-            fill: h("#f3f3f5"),
-            fill_hover: h("#ececee"),
-            fill_selected: h("#e4e4e7"),
+            fg3: h("#86868b"),
+            fill: h("#f4f4f6"),
+            fill_hover: h("#e2e2e6"),
+            fill_selected: h("#d9d9de"),
             slider: h("#dcdce0"),
-            slider_hover: h("#d3d3d8"),
-            slider_active: h("#c8c8ce"),
+            slider_hover: h("#d2d2d7"),
+            slider_active: h("#c6c6cc"),
             handle: h("#1d1d1f"),
-            border: h("#e2e2e5"),
+            border: h("#dedee3"),
             rule: Color::BLACK.alpha(0.05),
-            rim: h("#ffffff"),
-            shadow: Color::BLACK.alpha(0.18),
+            rim: h("#e5e5ea"),
+            shadow: Color::BLACK.alpha(0.16),
             outline: Color::BLACK.alpha(0.45),
         }
     }

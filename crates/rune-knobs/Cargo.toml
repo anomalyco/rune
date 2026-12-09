@@ -3,7 +3,7 @@ name = "rune-knobs"
 version = "0.0.1"
 edition.workspace = true
 license.workspace = true
-description = "Live tuning values for Rune apps: knobs in groups, and the ⌘⇧K panel that tunes them."
+description = "Live tuning values for Rune apps: knobs in groups, and the ⌃⌥⌘K panel that tunes them."
 
 [dependencies]
 rune = { workspace = true }

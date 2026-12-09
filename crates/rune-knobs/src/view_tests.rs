@@ -31,6 +31,22 @@ fn settle(rt: &mut Runtime<T>) {
     }
 }
 
+fn click(rt: &mut Runtime<T>, key: &str) {
+    let (x, y) = rt.find(key).unwrap_or_else(|| panic!("no {key}"));
+    rt.pointer_move(x, y);
+    settle(rt);
+    rt.pointer_down(x, y);
+    rt.pointer_up(x, y);
+    settle(rt);
+}
+
+fn press(rt: &mut Runtime<T>, key: rune::Key, shift: bool) {
+    let mut ev = rune::KeyEvent { key, mods: Default::default() };
+    ev.mods.shift = shift;
+    rt.key(ev);
+    settle(rt);
+}
+
 #[test]
 fn hover_outlines_the_smallest_region_and_a_click_opens_its_knobs() {
     let mut s = T { knobs: Knobs::default() };
@@ -52,41 +68,19 @@ fn hover_outlines_the_smallest_region_and_a_click_opens_its_knobs() {
     assert_eq!(rt.state.knobs.group.as_deref(), Some("Inner"));
     assert!(rt.find("knobs-knob-0").is_some());
 
-    let (x, y) = rt.find("knobs-random").unwrap();
-    rt.pointer_move(x, y);
-    settle(&mut rt);
-    rt.pointer_down(x, y);
-    rt.pointer_up(x, y);
-    settle(&mut rt);
+    click(&mut rt, "knobs-random");
     assert!(rt.state.knobs.values.contains_key("Inner gap"));
     assert!(rt.state.knobs.can_undo());
 
-    let (x, y) = rt.find("knobs-tab-2").unwrap();
-    rt.pointer_move(x, y);
-    settle(&mut rt);
-    rt.pointer_down(x, y);
-    rt.pointer_up(x, y);
-    settle(&mut rt);
+    click(&mut rt, "knobs-group");
+    assert!(rt.find("knobs-group-menu").is_some());
+    click(&mut rt, "knobs-group-hit-2");
     assert_eq!(rt.state.knobs.group.as_deref(), Some("Right"));
-}
-
-fn click(rt: &mut Runtime<T>, key: &str) {
-    let (x, y) = rt.find(key).unwrap();
-    rt.pointer_move(x, y);
-    settle(rt);
-    rt.pointer_down(x, y);
-    rt.pointer_up(x, y);
-    settle(rt);
-}
-fn press(rt: &mut Runtime<T>, key: rune::Key, shift: bool) {
-    let mut ev = rune::KeyEvent { key, mods: Default::default() };
-    ev.mods.shift = shift;
-    rt.key(ev);
-    settle(rt);
+    assert!(rt.find("knobs-group-menu").is_none());
 }
 
 #[test]
-fn opens_on_a_group_and_outlines_only_on_tab_hover() {
+fn opens_on_a_group_and_outlines_only_when_hovering_group_picker_rows() {
     let mut s = T { knobs: Knobs::default() };
     s.knobs.show();
     let mut rt = Runtime::new(s, view, (1000.0, 700.0), Env::new(true, 1.0));
@@ -97,9 +91,12 @@ fn opens_on_a_group_and_outlines_only_on_tab_hover() {
     rt.pointer_move(x, y);
     settle(&mut rt);
     assert!(rt.find("knobs-outline").is_none(), "no outline over a knob");
-    let (x, y) = rt.find("knobs-tab-1").unwrap();
+
+    click(&mut rt, "knobs-group");
+    let (x, y) = rt.find("knobs-group-hit-1").unwrap();
     rt.pointer_move(x, y);
     settle(&mut rt);
+    assert_eq!(rt.state.knobs.hover.as_deref(), Some("Inner"));
     assert!(rt.find("knobs-outline").is_some());
 }
 
@@ -162,6 +159,299 @@ fn moving_inside_one_region_while_picking_builds_nothing() {
     assert!(rt.stats.commits > commits);
     let (outline, region) = (rt.find("knobs-outline").unwrap(), rt.find("left").unwrap());
     assert!((outline.0 - region.0).abs() < 0.5 && (outline.1 - region.1).abs() < 0.5);
+}
+
+mod scale_and_menus {
+    use super::*;
+
+    const SPEED: Knob = Knob::new("Speed", 0.25, 4.0, 1.0).step(0.05);
+    const SLOW: Knob = Knob::choice("Slow motion", &["Off", "On"], 0);
+    const CAPSULE: Knob = Knob::new("Capsule radius", 0.0, 24.0, 12.0);
+    const CHROME_EDGE: Knob = Knob::choice("Chrome border", &["Hairline", "Ring", "None"], 0);
+    const DOCK_MAX: Knob = Knob::new("Dock max height", 160.0, 520.0, 320.0).step(8.0);
+    const STREAM_PACE: Knob = Knob::new("Stream pace", 0.5, 2.0, 1.0);
+    const TABLE_LOOK: Knob = Knob::choice(
+        "Table surface",
+        &["Flat", "Console v2", "Tonal tray", "Hairline", "Minimal", "Card"],
+        1,
+    );
+    const TABLE_DENSITY: Knob = Knob::choice("Table density", &["Compact", "Balanced", "Roomy"], 1).label("Density");
+    const CELL_PAD: Knob = Knob::new("Cell padding", 4.0, 20.0, 10.0).step(1.0);
+
+    const MANY_GROUPS: &[Group] = &[
+        Group::new("Global", "left", &[SPEED, SLOW]),
+        Group::new("Composer", "inner", &[CAPSULE]),
+        Group::new("Composer chrome", "inner", &[CHROME_EDGE]).under("Composer"),
+        Group::new("Question dock", "inner", &[DOCK_MAX]),
+        Group::new("Timeline", "right", &[STREAM_PACE]),
+        Group::new("Timeline spacing", "right", &[L]).under("Timeline"),
+        Group::new("Timeline headers", "right", &[I]).under("Timeline"),
+        Group::new("Tables", "right", &[TABLE_LOOK, TABLE_DENSITY, CELL_PAD]),
+        Group::new("Scroll bar", "right", &[R]),
+        Group::new("Tool groups", "right", &[L]),
+        Group::new("Working", "right", &[I]),
+        Group::new("Terminal", "right", &[R]),
+        Group::new("Header", "left", &[L]),
+        Group::new("Dividers", "left", &[I]),
+        Group::new("Copy", "left", &[R]),
+        Group::new("Popover", "left", &[L]),
+    ];
+
+    fn many_view(s: &T, _: &mut Cx<T>) -> El {
+        el().key("root")
+            .w_full()
+            .h_full()
+            .child(
+                row()
+                    .key("cols")
+                    .w_full()
+                    .h_full()
+                    .child(col().key("left").w(400.0).h_full().child(el().key("inner").w(200.0).h(200.0)))
+                    .child(col().key("right").grow(1.0).h_full()),
+            )
+            .child(layer(&s.knobs, MANY_GROUPS, Style::dark(), |s: &mut T| &mut s.knobs))
+    }
+
+    fn key_rect(rt: &Runtime<T>, key: &str) -> [f32; 4] {
+        rt.elements()
+            .into_iter()
+            .find(|e| e.key.as_deref() == Some(key))
+            .unwrap_or_else(|| panic!("no {key}"))
+            .rect
+    }
+
+    #[test]
+    fn searchable_group_picker_handles_many_groups_and_knob_queries_without_layout_shift() {
+        let mut s = T { knobs: Knobs::default() };
+        s.knobs.show();
+        let mut rt = Runtime::new(s, many_view, (1000.0, 760.0), Env::new(true, 2.0));
+        settle(&mut rt);
+
+        let panel_before = key_rect(&rt, "knobs-panel");
+        let picker_before = key_rect(&rt, "knobs-group");
+        let card_before = key_rect(&rt, "knobs-card");
+        assert_eq!(panel_before[2], 300.0);
+        assert!(
+            picker_before[0] >= panel_before[0]
+                && picker_before[0] + picker_before[2] <= panel_before[0] + panel_before[2] + 0.01,
+            "group picker stays inside the 300 pt panel: {picker_before:?} vs {panel_before:?}",
+        );
+
+        // Opening the group picker mounts all 16 groups out-of-flow with zero panel layout shift.
+        click(&mut rt, "knobs-group");
+        assert!(rt.find("knobs-group-menu").is_some());
+        assert!(rt.find("knobs-group-hit-15").is_some(), "all 16 groups are reachable");
+        assert_eq!(key_rect(&rt, "knobs-panel"), panel_before);
+        assert_eq!(key_rect(&rt, "knobs-group"), picker_before);
+        assert_eq!(key_rect(&rt, "knobs-card"), card_before);
+
+        // Typing filters across group names and knob titles; Enter jumps straight to that knob's group.
+        for ch in "cell pad".chars() {
+            rt.key(rune::KeyEvent { key: rune::Key::Text(ch.to_string()), mods: Default::default() });
+        }
+        settle(&mut rt);
+        assert_eq!(rt.state.knobs.hover.as_deref(), Some("Tables"), "top match outlines its group");
+        press(&mut rt, rune::Key::Enter, false);
+        assert_eq!(rt.state.knobs.group.as_deref(), Some("Tables"));
+        assert_eq!(rt.state.knobs.cursor, 2, "cursor lands on Cell padding");
+        assert!(rt.find("knobs-group-menu").is_none());
+
+        // Focus returns to `knobs-panel` after Enter without an extra click, so `/` reopens the picker.
+        press(&mut rt, rune::Key::Text("/".into()), false);
+        assert!(rt.find("knobs-group-menu").is_some());
+        press(&mut rt, rune::Key::Escape, false);
+        assert!(rt.find("knobs-group-menu").is_none());
+        assert!(rt.state.knobs.open, "first Esc kept the panel open");
+    }
+
+    #[test]
+    fn multi_choice_dropdown_opens_without_layout_shift_and_picks_options() {
+        let mut s = T { knobs: Knobs::default() };
+        s.knobs.show();
+        s.knobs.pick("Tables");
+        let mut rt = Runtime::new(s, many_view, (1000.0, 760.0), Env::new(true, 2.0));
+        settle(&mut rt);
+
+        // 6-option `Table surface` renders as a compact single-row dropdown trigger; 3-option
+        // `Table density` stays an inline segmented control.
+        let dropdown_row = key_rect(&rt, "knobs-knob-0");
+        let segmented_row = key_rect(&rt, "knobs-knob-1");
+        assert_eq!(dropdown_row[3], 36.0);
+        assert_eq!(segmented_row[3], 36.0);
+        assert!(rt.find("knobs-choice-7-0").is_some(), "dropdown trigger mounted");
+        assert!(rt.find("opt-2").is_some(), "segmented option mounted");
+
+        let panel_before = key_rect(&rt, "knobs-panel");
+        let card_before = key_rect(&rt, "knobs-card");
+
+        // Opening the dropdown causes zero layout shift.
+        click(&mut rt, "knobs-choice-7-0");
+        assert!(rt.find("knobs-choice-menu").is_some());
+        assert!(rt.find("knobs-opt-5").is_some());
+        assert_eq!(key_rect(&rt, "knobs-panel"), panel_before);
+        assert_eq!(key_rect(&rt, "knobs-card"), card_before);
+
+        // Clicking an option selects it and closes the menu.
+        click(&mut rt, "knobs-opt-3");
+        assert_eq!(rt.state.knobs.get(&TABLE_LOOK), 3.0);
+        assert!(rt.find("knobs-choice-menu").is_none());
+
+        // Keyboard arrows + Enter and outside click also drive and dismiss the dropdown.
+        click(&mut rt, "knobs-choice-7-0");
+        press(&mut rt, rune::Key::Down, false);
+        press(&mut rt, rune::Key::Enter, false);
+        assert_eq!(rt.state.knobs.get(&TABLE_LOOK), 4.0);
+        assert!(rt.find("knobs-choice-menu").is_none());
+
+        click(&mut rt, "knobs-choice-7-0");
+        assert!(rt.find("knobs-choice-menu").is_some());
+        rt.pointer_down(40.0, 40.0);
+        rt.pointer_up(40.0, 40.0);
+        settle(&mut rt);
+        assert!(rt.find("knobs-choice-menu").is_none(), "outside click dismisses dropdown");
+        assert!(rt.state.knobs.open, "panel remains open");
+    }
+
+    fn focused_key<S: 'static>(rt: &Runtime<S>) -> Option<String> {
+        rt.elements().into_iter().find(|e| e.focused).and_then(|e| e.key)
+    }
+
+    #[test]
+    fn group_picker_restores_focus_under_keyboard_focus_only() {
+        fn kfo_view(s: &T, cx: &mut Cx<T>) -> El {
+            cx.keyboard_focus_only();
+            many_view(s, cx)
+        }
+
+        let mut s = T { knobs: Knobs::default() };
+        s.knobs.show();
+        let mut rt = Runtime::new(s, kfo_view, (1000.0, 760.0), Env::new(true, 2.0));
+        settle(&mut rt);
+
+        click(&mut rt, "knobs-group");
+        assert_eq!(focused_key(&rt).as_deref(), Some("knobs-group-input"));
+        for ch in "cell pad".chars() {
+            rt.key(rune::KeyEvent { key: rune::Key::Text(ch.to_string()), mods: Default::default() });
+        }
+        settle(&mut rt);
+        press(&mut rt, rune::Key::Enter, false);
+        assert_eq!(rt.state.knobs.group.as_deref(), Some("Tables"));
+        assert_eq!(focused_key(&rt).as_deref(), Some("knobs-panel"));
+
+        // Without clicking the panel again, `/` reopens the picker and Esc returns focus to `knobs-panel`.
+        press(&mut rt, rune::Key::Text("/".into()), false);
+        assert!(rt.find("knobs-group-menu").is_some());
+        press(&mut rt, rune::Key::Escape, false);
+        assert!(rt.find("knobs-group-menu").is_none());
+        assert_eq!(focused_key(&rt).as_deref(), Some("knobs-panel"));
+
+        press(&mut rt, rune::Key::Right, false);
+        assert_eq!(rt.state.knobs.get(&CELL_PAD), 11.0);
+    }
+
+    #[test]
+    fn inline_group_picker_restores_focus_to_playground_slot_and_leaves_digits_to_variants() {
+        #[derive(Default)]
+        struct P {
+            knobs: Knobs,
+            variant: usize,
+        }
+
+        fn stage(_: &P, _: &mut Cx<P>) -> El {
+            el().key("stage").w(120.0).h(80.0)
+        }
+
+        fn side_col(s: &P, active: bool, _: &mut Cx<P>) -> El {
+            inline(&s.knobs, MANY_GROUPS, Style::dark(), |s: &mut P| &mut s.knobs, active)
+        }
+
+        let story = rune::Story::new("Demo/Inline", P::default, stage)
+            .variant("First", |s| s.variant = 1)
+            .variant("Second", |s| s.variant = 2)
+            .side_keys(side_col, crate::side_key(MANY_GROUPS, |s: &mut P| &mut s.knobs));
+        let spec = rune::AppSpec::new("InlineTest", (900.0, 640.0), P::default, stage);
+        let mut rt = rune::App::new(spec)
+            .playground(rune::Playground::new().story(story))
+            .headless_runtime((900.0, 640.0), Env::new(true, 1.0));
+        rt.open_playground("demo-inline", None);
+        for _ in 0..4 {
+            rt.frame(1.0 / 60.0);
+        }
+
+        let send = |rt: &mut Runtime<P>, key: rune::Key| {
+            rt.key(rune::KeyEvent { key, mods: Default::default() });
+            for _ in 0..4 {
+                rt.frame(1.0 / 60.0);
+            }
+        };
+
+        // Move keyboard focus from the playground story list into `playground-slot-0`.
+        send(&mut rt, rune::Key::Right);
+        assert_eq!(focused_key(&rt).as_deref(), Some("playground-slot-0"));
+
+        // `/` opens Menu::Groups; Enter picks the filtered group and restores focus to `playground-slot-0`.
+        send(&mut rt, rune::Key::Text("/".into()));
+        assert_eq!(focused_key(&rt).as_deref(), Some("knobs-group-input"));
+        for ch in "tables".chars() {
+            send(&mut rt, rune::Key::Text(ch.to_string()));
+        }
+        send(&mut rt, rune::Key::Enter);
+        assert_eq!(
+            rt.playground_state::<P>().and_then(|s| s.knobs.group.clone()).as_deref(),
+            Some("Tables"),
+        );
+        assert_eq!(focused_key(&rt).as_deref(), Some("playground-slot-0"));
+
+        // Esc from Menu::Groups also restores focus to `playground-slot-0`.
+        send(&mut rt, rune::Key::Text("/".into()));
+        assert!(rt.find("knobs-group-menu").is_some());
+        send(&mut rt, rune::Key::Escape);
+        assert!(rt.find("knobs-group-menu").is_none());
+        assert_eq!(focused_key(&rt).as_deref(), Some("playground-slot-0"));
+
+        // When no menu is open, `1`–`9` stay available to Playground variants even on a choice row.
+        send(&mut rt, rune::Key::Down); // Table density (choice)
+        send(&mut rt, rune::Key::Text("2".into()));
+        assert_eq!(rt.playground_state::<P>().map(|s| s.variant), Some(2));
+    }
+
+    #[test]
+    fn keyboard_opens_dropdown_and_digits_pick_choices_in_layer() {
+        let mut s = T { knobs: Knobs::default() };
+        s.knobs.show();
+        s.knobs.pick("Tables");
+        let mut rt = Runtime::new(s, many_view, (1000.0, 760.0), Env::new(true, 2.0));
+        settle(&mut rt);
+
+        click(&mut rt, "knobs-head");
+        assert_eq!(rt.state.knobs.cursor, 0);
+
+        // Enter opens Shape::Dropdown from the keyboard; Down + Enter picks an option.
+        press(&mut rt, rune::Key::Enter, false);
+        assert!(rt.find("knobs-choice-menu").is_some());
+        press(&mut rt, rune::Key::Down, false);
+        press(&mut rt, rune::Key::Enter, false);
+        assert_eq!(rt.state.knobs.get(&TABLE_LOOK), 2.0);
+        assert!(rt.find("knobs-choice-menu").is_none());
+
+        // Space also opens Shape::Dropdown, and 1–9 selects an option and closes it.
+        press(&mut rt, rune::Key::Text(" ".into()), false);
+        assert!(rt.find("knobs-choice-menu").is_some());
+        press(&mut rt, rune::Key::Text("5".into()), false);
+        assert_eq!(rt.state.knobs.get(&TABLE_LOOK), 4.0);
+        assert!(rt.find("knobs-choice-menu").is_none());
+
+        // On an inline segmented choice in `layer`, 1–9 picks directly and Enter anchors cleanly.
+        press(&mut rt, rune::Key::Down, false);
+        assert_eq!(rt.state.knobs.cursor, 1);
+        press(&mut rt, rune::Key::Text("3".into()), false);
+        assert_eq!(rt.state.knobs.get(&TABLE_DENSITY), 2.0);
+        press(&mut rt, rune::Key::Enter, false);
+        assert!(rt.find("knobs-choice-7-1").is_some());
+        assert!(rt.find("knobs-choice-menu").is_some());
+        press(&mut rt, rune::Key::Escape, false);
+        assert!(rt.find("knobs-choice-menu").is_none());
+    }
 }
 
 mod inline_width {
@@ -263,14 +553,24 @@ mod inline_width {
     }
 
     #[test]
-    fn a_choice_that_does_not_fit_beside_its_label_wraps_to_a_grid_when_narrow() {
+    fn a_choice_with_many_or_wide_options_collapses_to_a_single_row_dropdown() {
         let wide = rects(300.0);
         let narrow = rects(200.0);
-        assert!(rect(&narrow, "knobs-knob-3")[3] > rect(&wide, "knobs-knob-3")[3] - 0.01);
-        assert!(
-            rect(&narrow, "knobs-knob-3")[3] > 40.0,
-            "the five options sit under their label"
-        );
+        // 5-option `MANY` is always a single-row dropdown.
+        assert_eq!(rect(&wide, "knobs-knob-3")[3], 36.0);
+        assert_eq!(rect(&narrow, "knobs-knob-3")[3], 36.0);
+        // 3-option `PICK` fits segmented at 300 pt, and collapses to a single-row dropdown at 200 pt.
+        assert!(wide.iter().any(|e| e.key.as_deref() == Some("opt-1")));
+        assert!(narrow.iter().any(|e| e.key.as_deref() == Some("knobs-choice-0-2")));
+        assert_eq!(rect(&narrow, "knobs-knob-2")[3], 36.0);
+
+        // An inactive inline panel renders no 1–9 digit badges even after keyboard interaction.
+        let knobs = Knobs { kbd: true, cursor: 2, ..Default::default() };
+        let mut rt = Runtime::new(W { knobs, w: 300.0 }, inline_view, (400.0, 700.0), Env::new(true, 1.0));
+        for _ in 0..4 {
+            rt.frame(1.0 / 60.0);
+        }
+        assert!(!rt.elements().iter().any(|e| e.key.as_deref() == Some("digit")));
     }
 
     #[test]
