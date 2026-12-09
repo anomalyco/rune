@@ -274,6 +274,23 @@ impl Renderer {
         atlas.outlines.limit_rows(self.max_texture_dim);
     }
 
+    /// Marks Windfoil permanently unavailable on a Classic renderer after an external link check
+    /// (such as WebGL2 deferred `KHR_parallel_shader_compile` polling) rejected the Windfoil
+    /// shader. Leaves the renderer in [`Uber::Unavailable`] (`Support::Unavailable`) so
+    /// `attach_text` and `prepare` stay Classic without retrying Windfoil or adopting a cached
+    /// Windfoil pipeline when `atlas.outlines.has_records()` becomes true.
+    #[cfg(any(target_arch = "wasm32", test))]
+    #[cfg_attr(all(target_arch = "wasm32", not(feature = "webgl")), allow(dead_code))]
+    pub(crate) fn mark_windfoil_unavailable(&mut self) {
+        debug_assert!(
+            !matches!(self.uber, Uber::Windfoil { .. }),
+            "cannot mark Windfoil unavailable on a Windfoil renderer",
+        );
+        if matches!(self.uber, Uber::Classic) {
+            self.uber = Uber::Unavailable;
+        }
+    }
+
     /// Steps the shader machine `state` on `event`, carrying out each effect (building Windfoil
     /// feeds `Built` or `Refused` back in) until none is left; with the Windfoil pipeline it
     /// built on the way, if it built one.
