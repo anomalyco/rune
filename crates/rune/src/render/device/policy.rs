@@ -71,7 +71,7 @@ pub(crate) fn choose_gpu_backend(backend: crate::GpuBackend) {
 ///
 /// ```no_run
 /// rune::set_gpu_memory_policy(rune::GpuMemoryPolicy::Manual {
-///     block_size: (4 * 1024 * 1024)..(8 * 1024 * 1024),
+///     block_size: (4 * 1024 * 1024)..(4 * 1024 * 1024),
 /// });
 /// ```
 pub fn set_gpu_memory_policy(policy: crate::GpuMemoryPolicy) {

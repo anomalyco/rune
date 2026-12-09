@@ -560,7 +560,7 @@ impl<S: 'static> App<S> {
     ///
     /// App::new(AppSpec::new("Low memory", (640.0, 480.0), || (), |_, _| el()))
     ///     .gpu_memory_policy(GpuMemoryPolicy::Manual {
-    ///         block_size: (4 * 1024 * 1024)..(8 * 1024 * 1024),
+    ///         block_size: (4 * 1024 * 1024)..(4 * 1024 * 1024),
     ///     })
     ///     .run();
     /// ```

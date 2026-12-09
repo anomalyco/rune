@@ -7,17 +7,18 @@ use std::ops::Range;
 use std::sync::Mutex;
 
 /// Default suballocated device-memory block-size range for [`GpuMemoryPolicy::MemoryUsage`]
-/// (`4 MiB..16 MiB` device; on Vulkan, `wgpu-hal` derives half, clamped to `4 MiB..8 MiB`, for
+/// (`4 MiB..8 MiB` device; on Vulkan, `wgpu-hal` derives half, clamped to `4 MiB..4 MiB`, for
 /// host-visible blocks, while on D3D12 vendored `wgpu-hal` allocates host-visible buffers as
 /// committed resources via `CreateCommittedResource` and applies this range to `GpuOnly` heaps).
 ///
 /// Both device bounds and their halved, clamped host bounds are multiples of `4 MiB` so `gpu-allocator`
 /// never rounds up or emits alignment warnings. Compared with wgpu's built-in
-/// `MemoryHints::MemoryUsage` (`8 MiB..64 MiB` device, `4 MiB..32 MiB` host), capping at
-/// `16 MiB` device / `8 MiB` host stops transient 2D UI bursts from grabbing `32 MiB` CPU-mapped
-/// (Vulkan) or `64 MiB` device heaps that remain pinned as the allocator's last general block,
-/// while resources larger than the active block size use dedicated heaps that free immediately.
-pub const MEMORY_USAGE_BLOCK_SIZE: Range<u64> = (4 * 1024 * 1024)..(16 * 1024 * 1024);
+/// `MemoryHints::MemoryUsage` (`8 MiB..64 MiB` device, `4 MiB..32 MiB` host) and the previous
+/// `4 MiB..16 MiB` cap, capping at `8 MiB` device / `4 MiB` host halves the maximum pinned
+/// `GpuOnly` burst heap on D3D12/Vulkan (and its Windows WDDM paging shadow commit) and fixes
+/// Vulkan host blocks at `4 MiB` instead of growing to `8 MiB`, while transient `> 8 MiB`
+/// full-viewport targets use dedicated allocations that release immediately on drop.
+pub const MEMORY_USAGE_BLOCK_SIZE: Range<u64> = (4 * 1024 * 1024)..(8 * 1024 * 1024);
 
 /// Startup GPU memory suballocation policy for wgpu devices.
 ///
@@ -29,7 +30,7 @@ pub const MEMORY_USAGE_BLOCK_SIZE: Range<u64> = (4 * 1024 * 1024)..(16 * 1024 * 
 /// (WebGPU and WebGL2) ignore it.
 ///
 /// The default is [`Self::MemoryUsage`], which caps suballocation blocks at
-/// [`MEMORY_USAGE_BLOCK_SIZE`] (`4 MiB..16 MiB` device on D3D12/Vulkan, and `4 MiB..8 MiB` host
+/// [`MEMORY_USAGE_BLOCK_SIZE`] (`4 MiB..8 MiB` device on D3D12/Vulkan, and `4 MiB..4 MiB` host
 /// on Vulkan; D3D12 uses committed host-visible buffers).
 ///
 /// In [`Self::MemoryUsage`] and [`Self::Manual`], `block_size` bounds the suballocator's shared
@@ -42,7 +43,7 @@ pub const MEMORY_USAGE_BLOCK_SIZE: Range<u64> = (4 * 1024 * 1024)..(16 * 1024 * 
 /// use rune_gpu::GpuMemoryPolicy;
 ///
 /// let policy = GpuMemoryPolicy::Manual {
-///     block_size: (4 * 1024 * 1024)..(8 * 1024 * 1024),
+///     block_size: (4 * 1024 * 1024)..(16 * 1024 * 1024),
 /// };
 /// assert_eq!(GpuMemoryPolicy::default(), GpuMemoryPolicy::MemoryUsage);
 /// assert_ne!(policy, GpuMemoryPolicy::default());
@@ -50,8 +51,8 @@ pub const MEMORY_USAGE_BLOCK_SIZE: Range<u64> = (4 * 1024 * 1024)..(16 * 1024 * 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub enum GpuMemoryPolicy {
     /// Favor lower reserved GPU memory (Rune's default: `MemoryHints::Manual` with
-    /// [`MEMORY_USAGE_BLOCK_SIZE`], giving `4 MiB..16 MiB` device blocks and, on Vulkan,
-    /// `4 MiB..8 MiB` host blocks; D3D12 uses committed host-visible buffers).
+    /// [`MEMORY_USAGE_BLOCK_SIZE`], giving `4 MiB..8 MiB` device blocks and, on Vulkan,
+    /// `4 MiB..4 MiB` host blocks; D3D12 uses committed host-visible buffers).
     #[default]
     MemoryUsage,
     /// Favor throughput with larger suballocation blocks (wgpu's `MemoryHints::Performance`).
