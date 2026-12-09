@@ -320,7 +320,7 @@ struct Store {
     fill_pipelines: BoundedList<UberKey, wgpu::RenderPipeline>,
     lcd_shaders: BoundedList<bool, dxbc::Shaders>,
     lcd_pipelines: BoundedList<LcdPipelineKey, wgpu::RenderPipeline>,
-    #[cfg(target_os = "windows")]
+    #[cfg(any(target_os = "windows", target_os = "android", target_os = "linux"))]
     pinned: BoundedList<(wgpu::TextureFormat, bool), Vec<Option<wgpu::RenderPipeline>>>,
     layer_blur: BoundedList<(wgpu::TextureFormat, bool), layer_blur::Pipeline>,
     backdrop_blur_base: BoundedList<(wgpu::TextureFormat, bool), BackdropBlurBase>,
