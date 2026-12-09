@@ -155,6 +155,7 @@ impl RuntimeCore {
         self.host.titlebar.action = None;
         let prev_pos = self.pointer.pos;
         self.pointer.pos = Some((x, y));
+        self.pointer.telemetry.last_metrics = self.pointer.telemetry.active.and_then(|t| t.metrics);
         let target = self.primary_target(x, y);
         if !touch {
             let defer_ime_to_input_down = !self.edit.app_ime_composing()
@@ -351,6 +352,7 @@ impl RuntimeCore {
         }
         if let Some(left) = self.finish_long_press_drag_on_up(x, y) {
             self.pointer.pos = Some((x, y));
+            self.pointer.telemetry.last_metrics = self.pointer.telemetry.active.and_then(|t| t.metrics);
             if self.in_viewport(x, y) {
                 self.pointer.set_left(false);
             }
