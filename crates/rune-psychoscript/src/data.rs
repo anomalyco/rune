@@ -104,6 +104,23 @@ impl Data {
         to_val_inner(self, ctx, 0)
     }
 
+    /// Returns `Some(total_bytes)` if this value is or contains at least one [`Data::Bytes`]
+    /// payload (summing byte lengths with saturation across nested lists and maps), or `None` if
+    /// no binary payload is present.
+    ///
+    /// Scalars, strings, and empty containers return `None` immediately with zero heap allocation.
+    pub(crate) fn binary_payload(&self) -> Option<usize> {
+        match self {
+            Data::Nil | Data::Bool(_) | Data::Integer(_) | Data::Number(_) | Data::String(_) => {
+                None
+            }
+            Data::Bytes(b) => Some(b.len()),
+            Data::List(items) if items.is_empty() => None,
+            Data::Map(fields) if fields.is_empty() => None,
+            Data::List(_) | Data::Map(_) => binary_payload_nested(self),
+        }
+    }
+
     /// Decodes into a host record via serde.
     #[cfg(feature = "serde")]
     pub fn decode<T: serde::de::DeserializeOwned>(&self) -> Result<T, serde_json::Error> {
@@ -150,6 +167,74 @@ impl Data {
                     .collect(),
             ),
         }
+    }
+}
+
+/// Recursion depth before [`Data::binary_payload`] spills to an explicit heap stack.
+const BINARY_SCAN_INLINE_DEPTH: usize = 16;
+
+fn binary_payload_nested(root: &Data) -> Option<usize> {
+    let mut found = false;
+    let mut total = 0usize;
+    let mut spill = Vec::new();
+    scan_binary_inline(root, 0, &mut found, &mut total, &mut spill);
+    while let Some(node) = spill.pop() {
+        match node {
+            Data::Bytes(b) => {
+                found = true;
+                total = total.saturating_add(b.len());
+            }
+            Data::List(items) => {
+                for item in items {
+                    if matches!(item, Data::Bytes(_) | Data::List(_) | Data::Map(_)) {
+                        spill.push(item);
+                    }
+                }
+            }
+            Data::Map(fields) => {
+                for value in fields.values() {
+                    if matches!(value, Data::Bytes(_) | Data::List(_) | Data::Map(_)) {
+                        spill.push(value);
+                    }
+                }
+            }
+            Data::Nil | Data::Bool(_) | Data::Integer(_) | Data::Number(_) | Data::String(_) => {}
+        }
+    }
+    found.then_some(total)
+}
+
+fn scan_binary_inline<'a>(
+    node: &'a Data,
+    depth: usize,
+    found: &mut bool,
+    total: &mut usize,
+    spill: &mut Vec<&'a Data>,
+) {
+    match node {
+        Data::Bytes(b) => {
+            *found = true;
+            *total = total.saturating_add(b.len());
+        }
+        Data::List(items) => {
+            if depth >= BINARY_SCAN_INLINE_DEPTH {
+                spill.push(node);
+                return;
+            }
+            for item in items {
+                scan_binary_inline(item, depth + 1, found, total, spill);
+            }
+        }
+        Data::Map(fields) => {
+            if depth >= BINARY_SCAN_INLINE_DEPTH {
+                spill.push(node);
+                return;
+            }
+            for value in fields.values() {
+                scan_binary_inline(value, depth + 1, found, total, spill);
+            }
+        }
+        Data::Nil | Data::Bool(_) | Data::Integer(_) | Data::Number(_) | Data::String(_) => {}
     }
 }
 

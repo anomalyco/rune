@@ -8,6 +8,7 @@ use crate::bridge::{HostCtx, Val};
 use rune::{Shadow, TextStyle, Tx};
 
 use crate::error::JsResult;
+use crate::workers::CompletionLimits;
 /// Severity of a log entry recorded by a [`Script`](crate::Script).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum LogLevel {
@@ -100,6 +101,7 @@ pub struct ScriptOptions {
     pub(crate) nodes: Vec<HostNode>,
     pub(crate) time_limit: Duration,
     pub(crate) memory_limit: usize,
+    pub(crate) completion_limits: CompletionLimits,
     pub(crate) on_log: Option<Rc<LogFn>>,
     pub(crate) text: TextStyle,
     pub(crate) weights: [f32; 4],
@@ -120,6 +122,7 @@ impl Default for ScriptOptions {
             nodes: Vec::new(),
             time_limit: Duration::from_millis(250),
             memory_limit: 64 << 20,
+            completion_limits: CompletionLimits::DEFAULT,
             on_log: None,
             text: TextStyle::new(13.0, 400.0),
             weights: [400.0, 500.0, 600.0, 700.0],
@@ -205,6 +208,12 @@ impl ScriptOptions {
     /// Reachable heap memory limit in bytes (default 64 MiB).
     pub fn memory_limit(mut self, bytes: usize) -> Self {
         self.memory_limit = bytes;
+        self
+    }
+
+    /// Admission limits for queued binary async completions (default 64 entries / 256 MiB).
+    pub fn completion_limits(mut self, limits: CompletionLimits) -> Self {
+        self.completion_limits = limits;
         self
     }
 

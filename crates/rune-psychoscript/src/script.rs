@@ -28,6 +28,12 @@ pub struct Script {
     pub(crate) inner: Rc<Inner>,
 }
 
+impl Drop for Script {
+    fn drop(&mut self) {
+        self.inner.shared.close();
+    }
+}
+
 pub(crate) struct Inner {
     pub(crate) weak: Weak<Inner>,
     name: Rc<str>,
@@ -326,6 +332,7 @@ impl Inner {
         let palette = options.palette.clone();
         let shadows = options.shadows.clone();
         let event_router = options.event_router.clone();
+        let completion_limits = options.completion_limits;
         Rc::new_cyclic(|weak| Inner {
             weak: weak.clone(),
             name: name.into(),
@@ -351,7 +358,7 @@ impl Inner {
             log: RefCell::new(VecDeque::new()),
             warned: Rc::default(),
             nodes,
-            shared: Arc::default(),
+            shared: Arc::new(Shared::new(completion_limits)),
             scroll: RefCell::new(ScrollState::default()),
             spare: RefCell::new(None),
             #[cfg(all(feature = "watch", not(target_arch = "wasm32")))]
@@ -725,6 +732,7 @@ impl Inner {
         };
         let (vm, loader) = Vm::new(base, &compiled, self.clock.get())?;
         let vm = Rc::new(vm);
+        let staging = self.shared.begin_staging(vm.id);
 
         self.timed(&vm, |vm, session| -> Result<(), ScriptError> {
             session
@@ -770,6 +778,7 @@ impl Inner {
 
         self.timed(&vm, |_, session| task::drain_defers(session));
         *self.vm.borrow_mut() = Some(vm);
+        staging.commit();
         *self.compiled.borrow_mut() = Some(compiled);
         *self.failed.borrow_mut() = None;
         self.warned.borrow_mut().clear();
@@ -872,6 +881,7 @@ impl Inner {
                 w.shrink_to(cap);
             }
         }
+        self.shared.trim();
     }
 }
 

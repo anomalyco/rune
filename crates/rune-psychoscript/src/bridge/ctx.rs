@@ -464,8 +464,8 @@ impl<'a> HostCtx<'a> {
             let Some(settle) = ctx.pin_fn(args.get(0)) else {
                 return Err(ctx.type_error("async submit missing settle"));
             };
-            let done = shared.job();
-            let job_id = done.id;
+            let done = shared.job_for(ctx.vm_id());
+            let job_id = done.id();
             ctx.with_user_data_mut::<Sched, _>(|s| s.register_job(job_id, settle));
             if let Err(err) = f(ctx, args.tail(), done) {
                 if let Some(Some(handle)) =
