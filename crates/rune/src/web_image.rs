@@ -134,7 +134,7 @@ impl<S> Runtime<S> {
     /// Visible [`El::web_image`] / [`El::web_image_fit`] elements from the last built frame, in
     /// paint order and CSS pixels.
     pub fn web_images(&self) -> &[WebImageDraw] {
-        self.core().paint.web_images()
+        self.core().web_images()
     }
 }
 

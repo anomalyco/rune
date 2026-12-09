@@ -256,7 +256,7 @@ fn pure_local_focus_hover_focus_and_blur_do_not_wake_peers() {
         core.pointer_up(app, c1x, c1y);
         core.frame(app, 1.0 / 60.0);
     });
-    assert!(host_a.core().kbd.focus.path().is_some_and(|p| p.ends_with("ctrl-1")));
+    assert!(host_a.core().semantic_view().focus_path().is_some_and(|p| p.ends_with("ctrl-1")));
     assert_eq!(wakes_b.load(Ordering::Relaxed), 0, "FocusControl must not wake peer");
     assert!(!host_b.is_shared_stale());
 
@@ -278,7 +278,7 @@ fn pure_local_focus_hover_focus_and_blur_do_not_wake_peers() {
         core.pointer_up(app, ex, ey);
         core.frame(app, 1.0 / 60.0);
     });
-    assert!(host_a.core().kbd.focus.path().is_none());
+    assert!(host_a.core().semantic_view().focus_path().is_none());
     assert_eq!(wakes_b.load(Ordering::Relaxed), 0, "Blur must not wake peer");
     assert!(!host_b.is_shared_stale());
 

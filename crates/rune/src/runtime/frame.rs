@@ -3,6 +3,7 @@ use super::*;
 
 pub(in crate::runtime) mod drain;
 mod hidden;
+mod host_bridge;
 pub(in crate::runtime) mod idle_paint;
 mod latch;
 mod motion;

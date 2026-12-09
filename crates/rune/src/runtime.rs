@@ -582,9 +582,9 @@ runtime_core_fields! {
     /// Paint scratch buffers, reuse record, layer caches, text quads and paint outputs.
     pub(crate) paint: paint_state::PaintState,
     /// Render-side growth stacks, reveals, flights, loops and rewind capture.
-    pub(crate) motion: tracks::MotionState,
+    motion: tracks::MotionState,
     /// Scroll viewports, wheel axis locking, scroll requests and sticky headers.
-    pub(crate) scroll: requests::ScrollTables,
+    scroll: requests::ScrollTables,
     /// Retained animation scene (internal; planned `pub(crate)` in `#4055`).
     pub scene: Scene,
     /// Action queue, pending `Tx`, wake deadlines, live latch, tracing and hot reload.
@@ -594,7 +594,7 @@ runtime_core_fields! {
     /// Pointer position, capture, hover/tooltip tracking, touch, autoscroll and file/OS drags.
     pointer: capture::PointerState,
     /// Keyboard focus, modal focus/scope, type-select, held keys and modifier tracking.
-    pub(crate) kbd: focus_machine::KeyboardState,
+    kbd: focus_machine::KeyboardState,
 
     pub surfaces: Vec<crate::native_surface::SurfaceDraw>,
     /// RGBA images elements show (`El::pixels`), uploaded by the renderer.

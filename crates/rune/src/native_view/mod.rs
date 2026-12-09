@@ -32,7 +32,6 @@ pub(crate) mod focus;
 pub(crate) mod ios;
 #[cfg(target_os = "macos")]
 pub(crate) mod macos;
-mod paint;
 #[cfg(not(any(target_os = "macos", target_os = "ios")))]
 mod stub;
 
@@ -440,7 +439,7 @@ impl<S: 'static> crate::Runtime<S> {
     /// assert_eq!(draw.points(rt.window_scale()), ([0.0, 0.0, 120.0, 80.0], None, 10.0));
     /// ```
     pub fn native_views(&self) -> &[NativeViewDraw] {
-        self.core().paint.native_views()
+        self.core().native_views()
     }
 }
 
@@ -452,7 +451,7 @@ impl<S: 'static> crate::Runtime<S> {
 #[cfg_attr(not(any(target_os = "macos", target_os = "ios", test)), allow(dead_code))]
 #[inline]
 pub(crate) fn present_draws(rt: &crate::runtime::RuntimeCore) -> (&[NativeViewDraw], f32) {
-    (rt.paint.native_views(), rt.window_scale())
+    (rt.native_views(), rt.window_scale())
 }
 
 /// Splits a draw's window-point full `rect` and optional visible `clip` into:

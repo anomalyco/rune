@@ -141,15 +141,15 @@ fn android_touch_pipeline_drives_tap_batched_fling_and_400ms_long_press() {
     }
     feed(&mut rt, ACTION_UP, 0, 0, 180.0 * scale, 180.0 * scale, 2_044);
     rt.frame(1.0 / 60.0);
-    let lifted = rt.scroll.scrolls[&list_id].offset;
+    let lifted = rt.core().semantic_view().scroll_state(list_id).unwrap().offset;
     assert!(lifted >= 100.0, "list followed finger during batched move: {lifted}");
     for _ in 0..20 {
         rt.frame(1.0 / 60.0);
     }
     assert!(
-        rt.scroll.scrolls[&list_id].offset > lifted + 40.0,
+        rt.core().semantic_view().scroll_state(list_id).unwrap().offset > lifted + 40.0,
         "list coasted on momentum after lift: {} vs {lifted}",
-        rt.scroll.scrolls[&list_id].offset
+        rt.core().semantic_view().scroll_state(list_id).unwrap().offset
     );
 }
 

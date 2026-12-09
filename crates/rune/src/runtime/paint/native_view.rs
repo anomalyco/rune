@@ -1,21 +1,32 @@
 //! Per-frame collection of visible `El::native_view` placements in physical device pixels.
 
-use super::NativeViewDraw;
-use crate::runtime::RuntimeCore;
+use super::*;
+use crate::native_view::NativeViewDraw;
 
 /// Intersects two `[x0, y0, x1, y1]` edge boxes.
 #[inline]
 fn intersect_edges(a: [f32; 4], b: [f32; 4]) -> [f32; 4] {
-    [a[0].max(b[0]), a[1].max(b[1]), a[2].min(b[2]), a[3].min(b[3])]
+    [
+        a[0].max(b[0]),
+        a[1].max(b[1]),
+        a[2].min(b[2]),
+        a[3].min(b[3]),
+    ]
 }
 
 impl RuntimeCore {
+    /// Visible `El::native_view` elements of the last built frame, in paint order and physical pixels.
+    #[inline]
+    pub(crate) fn native_views(&self) -> &[NativeViewDraw] {
+        self.paint.native_views()
+    }
+
     /// Computes physical-pixel rect, effective rectangular clip (including scroll/ancestor clips
     /// and window viewport), corner radius, opacity, and `inert` flag for a painted
     /// `El::native_view` node, pushing a [`NativeViewDraw`] when visible and not covered by an
     /// active modal.
     #[allow(clippy::too_many_arguments)]
-    pub(crate) fn record_native_view_draw(
+    pub(super) fn record_native_view_draw(
         &mut self,
         i: usize,
         r: [f32; 4],
@@ -52,7 +63,10 @@ impl RuntimeCore {
         }
         let (box_edges, hard_clip) = match turned {
             Some((bbox, outer_clip)) => (bbox, intersect_edges(outer_clip, vp)),
-            None => (r, intersect_edges(intersect_edges(pinh_clip, content_clip), vp)),
+            None => (
+                r,
+                intersect_edges(intersect_edges(pinh_clip, content_clip), vp),
+            ),
         };
         let visible = intersect_edges(box_edges, hard_clip);
         if visible[2] <= visible[0] || visible[3] <= visible[1] {

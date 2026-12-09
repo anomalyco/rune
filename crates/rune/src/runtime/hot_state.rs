@@ -20,4 +20,9 @@ impl RuntimeCore {
     pub(crate) fn hot_scrolls(&self) -> Vec<(String, f64)> {
         self.tree.hot_scrolls(&self.scroll.scrolls)
     }
+
+    #[inline]
+    pub(crate) fn hot_motion(&self) -> Vec<(String, [f32; 4], [f32; 4])> {
+        self.tree.hot_motion(&self.scene)
+    }
 }

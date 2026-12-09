@@ -420,4 +420,10 @@ impl RuntimeCore {
         if self.frame.tracing_channels() { event_log::push(&mut self.events, event.to_string()); }
         if let Some(trace) = self.scene.trace_mut() { trace.event(event); }
     }
+
+    /// Drops this runtime's cached subtrees whose memo id starts with `prefix`, then invalidates.
+    pub(crate) fn invalidate_memos_by_prefix(&mut self, prefix: &str) {
+        self.commit.evict_memo_prefix(prefix);
+        self.invalidate();
+    }
 }

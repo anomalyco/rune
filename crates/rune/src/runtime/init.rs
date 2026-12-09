@@ -50,4 +50,61 @@ impl RuntimeCore {
             _core_end: CoreEnd,
         }
     }
+
+    pub(crate) fn configure_core(&mut self, core: crate::app::config::CoreConfig) {
+        let crate::app::config::CoreConfig {
+            in_window_popup_menus,
+            modifier_keys,
+            media_keys,
+            keymap,
+            tab_visits_controls,
+            srgb_blend,
+            font_smoothing,
+            respect_user_font_smoothing,
+            emoji_family,
+            script_fallbacks,
+            max_native_materials,
+            wheel_glide,
+            wheel_curve,
+            wheel_line,
+            trackpad_momentum,
+            test_id_attribute,
+            dev_stats,
+            scene_setup,
+            recover_panics,
+        } = core;
+        self.commit.panic.set_enabled(recover_panics);
+        self.set_in_window_popup_menus(in_window_popup_menus);
+        self.set_modifier_keys(modifier_keys);
+        self.set_media_keys(media_keys);
+        if let Some(km) = keymap { self.set_keymap(km); }
+        self.set_tab_visits_controls(tab_visits_controls);
+        self.set_srgb_blend(srgb_blend);
+        self.set_respect_user_font_smoothing(respect_user_font_smoothing);
+        self.set_font_smoothing(font_smoothing);
+        if let Some(emoji) = emoji_family {
+            self.set_emoji_family(Some(&emoji));
+        }
+        if !script_fallbacks.is_empty() {
+            self.set_script_fallback_map(script_fallbacks);
+        }
+        self.set_max_native_materials(max_native_materials);
+        self.set_wheel_glide(wheel_glide);
+        self.set_wheel_curve(wheel_curve);
+        self.set_wheel_line(wheel_line);
+        if let Some(on) = trackpad_momentum {
+            self.set_trackpad_momentum(on);
+        }
+        self.host.test_id_attribute = test_id_attribute;
+        self.host.set_app_stats(dev_stats);
+        if let Some(setup) = scene_setup {
+            self.frame.merge_scene_setup(setup);
+        }
+    }
+
+    /// Effective HTML attribute name for `El::test_id` (`App::test_id_attribute`, default `"data-testid"`).
+    #[inline]
+    pub(crate) fn test_id_attribute(&self) -> &str {
+        self.host.test_id_attribute.as_deref().unwrap_or(crate::app::DEFAULT_TEST_ID_ATTRIBUTE)
+    }
 }

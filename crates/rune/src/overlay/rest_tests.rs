@@ -729,12 +729,12 @@ fn text_flight_in_the_air_does_not_hold_released_overlay_masks() {
     overlay.rt.frame(0.0);
     overlay.rt.key(crate::KeyEvent { key: crate::Key::Enter, mods: Default::default() });
     overlay.rt.frame(1.0 / 60.0);
-    assert_eq!(overlay.rt.motion.text_flight_count(), 1, "text flight is in the air");
+    assert_eq!(overlay.rt.core().text_flight_count(), 1, "text flight is in the air");
     assert!(!overlay.rt.text.atlas.data.is_empty());
 
     // Hiding clears the in-flight text flight and releases every mask page and outline record.
     overlay.hide();
-    assert_eq!(overlay.rt.motion.text_flight_count(), 0, "hide clears active text flights");
+    assert_eq!(overlay.rt.core().text_flight_count(), 0, "hide clears active text flights");
     assert!(overlay.rt.text.atlas.data.is_empty(), "text flight does not hold atlas masks");
     assert!(!overlay.rt.text.atlas.outlines.has_records(), "hide releases outline records too");
     assert_eq!(overlay.rt.text.atlas.glyph_entries(), 0);
@@ -749,5 +749,5 @@ fn text_flight_in_the_air_does_not_hold_released_overlay_masks() {
     overlay.rt.frame(0.0);
     assert!(!overlay.rt.text.atlas.data.is_empty(), "show places glyph masks again");
     assert!(overlay.rt.text.atlas.glyph_entries() > 0);
-    assert_eq!(overlay.rt.motion.text_flight_count(), 0);
+    assert_eq!(overlay.rt.core().text_flight_count(), 0);
 }

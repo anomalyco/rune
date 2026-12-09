@@ -39,7 +39,7 @@ fn take_cmd<S: 'static>(rt: &mut Runtime<S>) -> Option<ResponderCommand> {
 }
 
 fn owner<S: 'static>(rt: &Runtime<S>) -> KeyboardOwner {
-    rt.core().kbd.native_view_focus.owner()
+    rt.core().native_view_focus_owner()
 }
 
 fn has_default_ring<S: 'static>(rt: &Runtime<S>) -> bool {

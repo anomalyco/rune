@@ -9,7 +9,7 @@ impl OverlayCore {
     /// without waiting for a drawn frame.
     #[cfg(any(test, target_os = "linux"))]
     pub(in crate::overlay) fn primary_due(&mut self, app: &mut dyn OverlayApp) {
-        if !app.rt().edit.primary.wanted { return; }
+        if !app.rt().primary_selection_wanted() { return; }
         app.driver(|rt, app| rt.serve_primary(app));
         self.clipboard.flush_core(app.rt_mut());
     }

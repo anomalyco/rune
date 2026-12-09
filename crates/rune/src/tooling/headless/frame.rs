@@ -629,7 +629,7 @@ impl<F: FnMut(FrameShot, Vec<u8>) -> Result<(), String>> FrameHost for HeadlessF
                 events: self.fp_events,
                 allocations: procwatch::alloc::thread_allocations() - self.fp_alloc0,
                 commits: rt.stats.commits - self.fp_commits0,
-                why: rt.commit.take_commit_why(),
+                why: rt.take_commit_why(),
                 shaped: rt.stats.shaped,
                 animating: info.animating,
                 cpu_ms,

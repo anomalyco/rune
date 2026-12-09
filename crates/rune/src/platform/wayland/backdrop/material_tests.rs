@@ -618,7 +618,7 @@ fn toplevel_unprompted_update_snaps_while_tx_animated_springs_with_blur_region()
     }
 
     let mut toplevel = Runtime::new(false, card_view, (760.0, 480.0), Env::new(true, 1.0));
-    toplevel.motion.enable_motion_needs_cause();
+    toplevel.core_mut().enable_motion_needs_cause();
     toplevel.core_mut().set_wayland_blur_materials(true);
     toplevel.frame(0.0);
     assert!((toplevel.core().paint.wayland_material_blurs()[0].rect[0] - 70.0).abs() < 1.0);

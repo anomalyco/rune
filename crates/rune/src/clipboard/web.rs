@@ -60,10 +60,11 @@ impl Client {
         });
     }
     pub(crate) fn flush_core(&self, rt: &mut crate::runtime::RuntimeCore) {
-        if rt.edit.has_clipboard() { return flush_memory(rt); }
+        if rt.has_memory_clipboard() { return flush_memory(rt); }
         #[cfg(test)]
         if let Some(m) = &self.memory { return flush_to_memory(rt, m); }
-        rt.edit.clear_secret_request = false;
+        let pending = rt.take_clipboard_requests();
+        let _ = pending.clear_secret;
         if let Some(copy) = rt.copy_request.take() {
             if copy.is_secret() {
                 if let Some(slot) = copy.slot() {
@@ -207,18 +208,18 @@ impl Client {
                 }
             }
         }
-        if let Some(target) = rt.edit.paste_request.take() { self.read_for(Purpose::paste(rt, target)); }
-        for id in std::mem::take(&mut rt.edit.read_requests) { self.read_for(Purpose::Read(id)); }
-        for id in std::mem::take(&mut rt.edit.format_list_requests) {
+        if let Some(target) = pending.paste { self.read_for(Purpose::paste(rt, target)); }
+        for id in pending.reads { self.read_for(Purpose::Read(id)); }
+        for id in pending.format_lists {
             if self.sender.send(Reply::Formats { id, formats: Vec::new() }).is_ok() { (self.wake)(); }
         }
-        for (id, _mime) in std::mem::take(&mut rt.edit.format_read_requests) {
+        for (id, _mime) in pending.format_reads {
             if self.sender.send(Reply::FormatData { id, data: None }).is_ok() { (self.wake)(); }
         }
-        for id in std::mem::take(&mut rt.edit.primary_read_requests) {
+        for id in pending.primary_reads {
             if self.sender.send(Reply::PrimaryText { id, text: None }).is_ok() { (self.wake)(); }
         }
-        for (id, _mime) in std::mem::take(&mut rt.edit.primary_format_read_requests) {
+        for (id, _mime) in pending.primary_format_reads {
             if self.sender.send(Reply::FormatData { id, data: None }).is_ok() { (self.wake)(); }
         }
     }

@@ -280,122 +280,143 @@ pub(crate) struct Sharing {
     answered: Rc<RefCell<Vec<(u64, ShareResult)>>>,
 }
 
-impl crate::runtime::RuntimeCore {
-    pub(crate) fn request_share(&mut self, request: Request) {
-        let sharing = &mut self.host.sharing;
-        sharing.next += 1;
-        let id = sharing.next;
-        sharing.callbacks.push((id, request.on_done));
-        self.share_step(Event::Asked(Pending {
-            id,
-            share: request.share,
-            anchor: request.anchor,
-        }));
-        if self.host.native_overlay {
-            self.refuse_share("overlays cannot show a share sheet");
+impl Sharing {
+    pub(crate) fn request(
+        &mut self,
+        request: Request,
+        native_overlay: bool,
+        mut on_answer: impl FnMut(DoneFn, ShareResult),
+    ) {
+        self.next += 1;
+        let id = self.next;
+        self.callbacks.push((id, request.on_done));
+        self.step_with(
+            Event::Asked(Pending {
+                id,
+                share: request.share,
+                anchor: request.anchor,
+            }),
+            &mut on_answer,
+        );
+        if native_overlay {
+            self.refuse("overlays cannot show a share sheet", on_answer);
         }
     }
 
-    pub(crate) fn share_requested(&self) -> bool {
-        matches!(self.host.sharing.state, State::Requested(_))
+    #[inline]
+    pub(crate) fn is_requested(&self) -> bool {
+        matches!(self.state, State::Requested(_))
     }
 
     /// Whether a host has queued a share answer that hasn't been drained into `frame.queue` yet.
-    pub(crate) fn has_share_answers(&self) -> bool {
-        !self.host.sharing.answered.borrow().is_empty()
+    #[inline]
+    pub(crate) fn has_answers(&self) -> bool {
+        !self.answered.borrow().is_empty()
+    }
+
+    #[cfg(any(test, target_os = "ios", target_os = "macos", target_arch = "wasm32"))]
+    #[inline]
+    pub(crate) fn requested_anchor(&self) -> Option<&PopupAnchor> {
+        let State::Requested(p) = &self.state else {
+            return None;
+        };
+        Some(&p.anchor)
     }
 
     /// The share for the host to show, marked shown, with its answer's way back.
     #[cfg(any(test, target_os = "ios", target_os = "macos", target_arch = "wasm32"))]
-    pub(crate) fn take_share(&mut self, wake: Waker) -> Option<Shown> {
-        let State::Requested(p) = &self.host.sharing.state else {
+    pub(crate) fn take(
+        &mut self,
+        wake: Waker,
+        anchor: Option<[f32; 4]>,
+        on_answer: impl FnMut(DoneFn, ShareResult),
+    ) -> Option<Shown> {
+        let State::Requested(p) = &self.state else {
             return None;
         };
         let (id, share) = (p.id, p.share.clone());
-        let anchor = match &p.anchor {
-            PopupAnchor::Key(key) => self.anchor_rect(key),
-            &PopupAnchor::Point(x, y) => Some([x, y, 0.0, 0.0]),
-        };
-        let anchor = anchor.map(|r| self.host.to_window(r));
-        self.share_step(Event::Shown);
+        self.step_with(Event::Shown, on_answer);
         Some(Shown {
             share,
             anchor,
             reply: Reply {
                 id,
-                answered: self.host.sharing.answered.clone(),
+                answered: self.answered.clone(),
                 wake,
             },
         })
     }
 
     /// Answers a share this host can't show.
-    pub(crate) fn refuse_share(&mut self, why: &str) {
-        if !matches!(self.host.sharing.state, State::Idle) {
-            self.share_step(Event::Refused(why.into()));
+    pub(crate) fn refuse(&mut self, why: &str, on_answer: impl FnMut(DoneFn, ShareResult)) {
+        if !matches!(self.state, State::Idle) {
+            self.step_with(Event::Refused(why.into()), on_answer);
         }
     }
 
     /// Closes the native pickers showing this runtime's shares, which it answers itself.
     #[cfg(target_os = "macos")]
-    pub(crate) fn forget_native_shares(&self) {
-        macos::forget(&self.host.sharing);
+    pub(crate) fn forget_native(&self) {
+        macos::forget(self);
     }
 
-    pub(crate) fn dismiss_share(&mut self) {
-        self.answer_share(Ok(None));
+    pub(crate) fn dismiss(&mut self, on_answer: impl FnMut(DoneFn, ShareResult)) {
+        self.answer(Ok(None), on_answer);
     }
 
-    pub(crate) fn drop_shares(&mut self) {
-        self.host.sharing.state = State::Idle;
-        self.host.sharing.callbacks.clear();
+    pub(crate) fn drop_all(&mut self) {
+        self.state = State::Idle;
+        self.callbacks.clear();
     }
 
-    /// Queues what the hosts' sheets answered since the last frame. Returns `true` when at least
-    /// one active share answer was enqueued.
-    pub(crate) fn take_share_answers(&mut self) -> bool {
-        let answered = std::mem::take(&mut *self.host.sharing.answered.borrow_mut());
+    /// Drains what the hosts' sheets answered since the last frame. Returns `true` when at least
+    /// one active share answer was delivered to `on_answer`.
+    pub(crate) fn take_answers(&mut self, mut on_answer: impl FnMut(DoneFn, ShareResult)) -> bool {
+        let answered = std::mem::take(&mut *self.answered.borrow_mut());
         let mut any = false;
         for (id, result) in answered {
-            any |= self.share_step(Event::Answered(id, result));
+            any |= self.step_with(Event::Answered(id, result), &mut on_answer);
         }
         any
     }
 
-    pub(crate) fn share_json(&self) -> Option<serde_json::Value> {
-        match &self.host.sharing.state {
+    pub(crate) fn to_json(&self) -> Option<serde_json::Value> {
+        match &self.state {
             State::Idle => None,
             State::Requested(p) | State::Showing(p) => Some(p.share.to_json()),
         }
     }
 
-    pub(crate) fn resolve_share(&mut self, result: ShareResult) -> Result<(), ShareError> {
-        if self.answer_share(result) {
+    pub(crate) fn resolve(
+        &mut self,
+        result: ShareResult,
+        on_answer: impl FnMut(DoneFn, ShareResult),
+    ) -> Result<(), ShareError> {
+        if self.answer(result, on_answer) {
             Ok(())
         } else {
             Err(ShareError::Failed("no share sheet is open".into()))
         }
     }
 
-    fn answer_share(&mut self, result: ShareResult) -> bool {
-        let id = match &self.host.sharing.state {
+    fn answer(&mut self, result: ShareResult, mut on_answer: impl FnMut(DoneFn, ShareResult)) -> bool {
+        let id = match &self.state {
             State::Idle => return false,
             State::Requested(p) | State::Showing(p) => p.id,
         };
-        if matches!(self.host.sharing.state, State::Requested(_)) {
-            self.share_step(Event::Shown);
+        if matches!(self.state, State::Requested(_)) {
+            self.step_with(Event::Shown, &mut on_answer);
         }
-        self.share_step(Event::Answered(id, result));
+        self.step_with(Event::Answered(id, result), &mut on_answer);
         true
     }
 
-    fn share_step(&mut self, event: Event) -> bool {
+    fn step_with(&mut self, event: Event, mut on_answer: impl FnMut(DoneFn, ShareResult)) -> bool {
         let mut queued = false;
-        for Effect::Answer(id, result) in step(&mut self.host.sharing.state, event) {
-            let callbacks = &mut self.host.sharing.callbacks;
-            if let Some(i) = callbacks.iter().position(|(c, _)| *c == id) {
-                let (_, f) = callbacks.swap_remove(i);
-                self.share_done(f, result);
+        for Effect::Answer(id, result) in step(&mut self.state, event) {
+            if let Some(i) = self.callbacks.iter().position(|(c, _)| *c == id) {
+                let (_, f) = self.callbacks.swap_remove(i);
+                on_answer(f, result);
                 queued = true;
             }
         }

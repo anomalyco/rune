@@ -49,7 +49,7 @@ pub(in crate::window) fn sync_platform_core(l: &mut Win, rt: &mut RuntimeCore, s
         let no_drag = l.window.fullscreen().is_some() || rt.has_window_modal();
         if l.native.drag_sync.needs_update(
             rt.commit_generation(),
-            rt.tree.drag_hit_gen,
+            rt.drag_hit_gen(),
             rt.zoom(),
             rt.env.scale,
             rt.viewport,

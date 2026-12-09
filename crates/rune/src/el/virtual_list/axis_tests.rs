@@ -5,7 +5,7 @@ use crate::{Cx, El, Env, GrowthSpec, Runtime, ScrollSpec, col, el, row, text};
 
 fn scroll_x_of<S: 'static>(rt: &Runtime<S>, key: &str) -> (f64, f64) {
     let n = rt.core().tree.nodes.iter().find(|n| n.key.as_deref() == Some(key)).expect("scroll node");
-    let st = rt.core().scroll.scrolls.get(&n.id).expect("scroll state");
+    let st = rt.core().semantic_view().scroll_state(n.id).expect("scroll state");
     (st.x.offset, st.x.max)
 }
 
@@ -216,7 +216,7 @@ fn virtual_grid_mounts_visible_rows_remounts_and_reflows_on_resize() {
         rt.frame(1.0 / 60.0);
     }
     let scroll_node = rt.core().tree.nodes.iter().find(|n| n.key.as_deref() == Some("scroll")).unwrap();
-    let scroll_y = rt.core().scroll.scrolls[&scroll_node.id].offset as f32;
+    let scroll_y = rt.core().semantic_view().scroll_state(scroll_node.id).unwrap().offset as f32;
     let reflowed: Vec<_> = rt
         .elements()
         .into_iter()

@@ -486,6 +486,58 @@ impl RuntimeCore {
         let next = next.map(|(i, r)| (nodes[i].path.as_str(), r));
         self.edit.set_caret_if_moved(next)
     }
+
+    #[inline]
+    pub(crate) fn use_clipboard(&mut self, clipboard: &crate::clipboard::MemoryClipboard) {
+        self.edit.set_clipboard(clipboard.clone());
+    }
+
+    #[inline]
+    pub(crate) fn has_memory_clipboard(&self) -> bool {
+        self.edit.has_clipboard()
+    }
+
+    #[inline]
+    pub(crate) fn memory_clipboard(&self) -> Option<&crate::clipboard::MemoryClipboard> {
+        self.edit.clipboard()
+    }
+
+    /// Drains pending clipboard clear/read queues without copying or reallocating.
+    #[inline]
+    pub(crate) fn take_clipboard_requests(&mut self) -> PendingClipboardRequests {
+        PendingClipboardRequests {
+            clear_secret: std::mem::take(&mut self.edit.clear_secret_request),
+            paste: self.edit.paste_request.take(),
+            reads: std::mem::take(&mut self.edit.read_requests),
+            format_lists: std::mem::take(&mut self.edit.format_list_requests),
+            format_reads: std::mem::take(&mut self.edit.format_read_requests),
+            primary_reads: std::mem::take(&mut self.edit.primary_read_requests),
+            primary_format_reads: std::mem::take(&mut self.edit.primary_format_read_requests),
+        }
+    }
+
+    #[cfg(any(target_os = "linux", all(test, not(target_arch = "wasm32"))))]
+    #[inline]
+    pub(crate) fn primary_selection_wanted(&self) -> bool {
+        self.edit.primary.wanted
+    }
+
+    #[cfg(target_os = "linux")]
+    #[inline]
+    pub(crate) fn primary_selection_mut(&mut self) -> &mut primary_selection::PrimarySelection {
+        &mut self.edit.primary
+    }
+}
+
+/// Pending clipboard clear and read requests drained by a clipboard backend in one step.
+pub(crate) struct PendingClipboardRequests {
+    pub(crate) clear_secret: bool,
+    pub(crate) paste: Option<Option<String>>,
+    pub(crate) reads: Vec<u64>,
+    pub(crate) format_lists: Vec<u64>,
+    pub(crate) format_reads: Vec<(u64, String)>,
+    pub(crate) primary_reads: Vec<u64>,
+    pub(crate) primary_format_reads: Vec<(u64, String)>,
 }
 
 #[cfg(test)]

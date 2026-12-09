@@ -236,63 +236,22 @@ fn valid_authority(authority: &str) -> bool {
     port.is_none_or(|p| !p.is_empty() && p.parse::<u16>().is_ok())
 }
 
-impl crate::runtime::HostState {
-    /// Opens `link`, or records it off a window, where it counts as taken.
-    pub(crate) fn open_link(&mut self, link: &Link) -> Result<(), OpenUrlError> {
-        if !self.open_urls_natively {
-            self.push_url_request(link.url.clone());
-            return Ok(());
-        }
-        #[cfg(target_arch = "wasm32")]
-        let opened = if link.same_tab { crate::platform::web::open_url_same_tab(&link.url).map_err(OpenUrlError::Failed) } else { open(&link.url) };
-        #[cfg(not(target_arch = "wasm32"))]
-        let opened = open(&link.url);
-        if let Err(e) = &opened { eprintln!("rune: open_url({}): {e}", link.url); }
-        opened
-    }
-
-    /// Opens `link` on Unix desktop with an optional Wayland `XDG_ACTIVATION_TOKEN`, or records
-    /// it off a live window.
-    #[cfg(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android"))))]
-    pub(crate) fn open_link_with_token(&mut self, link: &Link, token: Option<&str>) -> Result<(), OpenUrlError> {
-        if !self.open_urls_natively {
-            self.push_url_request(link.url.clone());
-            return Ok(());
-        }
-        let opened = wayland::open_xdg(&link.url, token);
-        if let Err(e) = &opened { eprintln!("rune: open_url({}): {e}", link.url); }
-        opened
-    }
+/// Opens `link` through the platform handler (or browser on web) and logs failures.
+pub(crate) fn open_system(link: &Link) -> Result<(), OpenUrlError> {
+    #[cfg(target_arch = "wasm32")]
+    let opened = if link.same_tab { crate::platform::web::open_url_same_tab(&link.url).map_err(OpenUrlError::Failed) } else { open(&link.url) };
+    #[cfg(not(target_arch = "wasm32"))]
+    let opened = open(&link.url);
+    if let Err(e) = &opened { eprintln!("rune: open_url({}): {e}", link.url); }
+    opened
 }
 
-impl crate::runtime::RuntimeCore {
-    pub(crate) fn open_urls(&mut self, links: Vec<Link>) {
-        if crate::compose::offscreen_dialogs_suppressed() {
-            if !links.is_empty() {
-                self.host.note_offscreen_url_refused();
-            }
-            for link in links {
-                if let Some(f) = link.opened.as_ref().and_then(Opened::take) {
-                    self.host.push_offscreen_url_refusal(f);
-                }
-            }
-            return;
-        }
-        if self.host.defer_open_urls && self.host.open_urls_natively {
-            self.host.push_pending_open_urls(links);
-            return;
-        }
-        self.open_urls_with(links, crate::runtime::HostState::open_link);
-    }
-
-    /// `open_urls` with the opener as a seam, for tests: each `Tx::open_url_then` callback is
-    /// queued with its link's result.
-    pub(crate) fn open_urls_with(&mut self, links: Vec<Link>, mut open: impl FnMut(&mut crate::runtime::HostState, &Link) -> Result<(), OpenUrlError>) {
-        for link in links {
-            let result = open(&mut self.host, &link);
-            if let Some(f) = link.opened.as_ref().and_then(Opened::take) { self.url_opened(f, result); }
-        }
-    }
+/// Opens `link` on Unix desktop with an optional Wayland `XDG_ACTIVATION_TOKEN` and logs failures.
+#[cfg(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android"))))]
+pub(crate) fn open_system_with_token(link: &Link, token: Option<&str>) -> Result<(), OpenUrlError> {
+    let opened = wayland::open_xdg(&link.url, token);
+    if let Err(e) = &opened { eprintln!("rune: open_url({}): {e}", link.url); }
+    opened
 }
 
 #[cfg(target_arch = "wasm32")]

@@ -181,23 +181,10 @@ impl<S: 'static> crate::AppHandle<S> {
     }
 }
 
-impl crate::runtime::HostState {
-    /// Claims each scheme with the system in a live window, or records it in a headless run.
-    pub(crate) fn claim_url_schemes(&mut self, claims: Vec<Claim>) {
-        for Claim { scheme, reply } in claims {
-            if self.open_urls_natively {
-                register(scheme, reply);
-            } else {
-                self.push_url_scheme_request(scheme);
-                reply.send(Ok(()));
-            }
-        }
-    }
-}
 
 #[cfg(target_os = "macos")]
 #[allow(unsafe_code)]
-fn register(scheme: String, reply: Reply) {
+pub(crate) fn register(scheme: String, reply: Reply) {
     use objc2::rc::{Retained, autoreleasepool};
     use objc2::runtime::{AnyObject, Bool};
     use objc2::{class, msg_send, sel};
@@ -238,7 +225,7 @@ fn register(scheme: String, reply: Reply) {
 }
 
 #[cfg(target_os = "windows")]
-fn register(scheme: String, reply: Reply) {
+pub(crate) fn register(scheme: String, reply: Reply) {
     // Registry writes go through antivirus filters; keep them off the UI thread.
     let answer = reply.clone();
     let spawned = rune_core::task::spawn("rune url scheme", move || answer.send(write_registry(&scheme)));
@@ -261,7 +248,7 @@ fn write_registry(scheme: &str) -> Result<(), UrlSchemeError> {
 }
 
 #[cfg(not(any(target_os = "macos", target_os = "windows")))]
-fn register(_: String, reply: Reply) {
+pub(crate) fn register(_: String, reply: Reply) {
     reply.send(Err(UrlSchemeError::Unsupported("this platform has no per-app default URL scheme handler Rune can set".into())));
 }
 

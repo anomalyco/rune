@@ -233,12 +233,6 @@ impl MemoCache {
     }
 }
 
-impl crate::runtime::RuntimeCore {
-    pub(crate) fn invalidate_memos_by_prefix(&mut self, prefix: &str) {
-        self.commit.evict_memo_prefix(prefix);
-        self.invalidate();
-    }
-}
 
 struct Scope {
     /// Debug comparison can query the environment but never changes cache or dependency state.

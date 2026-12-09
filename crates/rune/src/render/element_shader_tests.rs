@@ -155,14 +155,14 @@ fn clock_is_opt_in_and_sleeps_when_static_or_hidden() {
     let mut rt_static = Runtime::new((), view_static, (64.0, 64.0), Env::new(true, 1.0));
     assert!(!rt_static.frame(0.1), "static shader must let the window go idle");
     assert_eq!(rt_static.core().element_shaders()[0].time, 0.0);
-    assert_eq!(rt_static.core().motion.anim_sources() & AnimSource::SHADER_CLOCK, 0);
+    assert_eq!(rt_static.core().anim_sources() & AnimSource::SHADER_CLOCK, 0);
 
     fn view_clock(_: &(), _: &mut Cx<()>) -> El {
         el().size(32.0, 32.0).fill(Color::WHITE).shader(ElementShader::new(CLOCK_RED_WGSL).with_clock())
     }
     let mut rt_clock = Runtime::new((), view_clock, (64.0, 64.0), Env::new(true, 1.0));
     assert!(rt_clock.frame(0.25), "opt-in clock shader keeps animating while visible");
-    assert_ne!(rt_clock.core().motion.anim_sources() & AnimSource::SHADER_CLOCK, 0);
+    assert_ne!(rt_clock.core().anim_sources() & AnimSource::SHADER_CLOCK, 0);
     let t0 = rt_clock.core().element_shaders()[0].time;
     assert!((t0 - 0.25).abs() < 1e-4, "expected time ~0.25, got {t0}");
     assert!(rt_clock.frame(0.5));

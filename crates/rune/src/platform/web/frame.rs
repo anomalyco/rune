@@ -112,7 +112,7 @@ impl Running {
     }
 
     pub(super) fn sync_web_images(&mut self) {
-        self.web_images.sync(&self.input.handle, self.app.rt().paint.web_images());
+        self.web_images.sync(&self.input.handle, self.app.rt().web_images());
     }
 
     /// Applies the window and host requests a frame owes, then flushes the clipboard work they

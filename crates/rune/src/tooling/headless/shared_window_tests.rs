@@ -154,14 +154,14 @@ fn shared_window_state_syncs_wakes_peers_and_drops_secondary_cleanly() {
         core.frame(app, 1.0 / 60.0);
     });
     assert!(
-        host_a.core().kbd.focus.path().is_some_and(|p| p.ends_with("a-field")),
+        host_a.core().semantic_view().focus_path().is_some_and(|p| p.ends_with("a-field")),
         "Window A keeps its own focus: {:?}",
-        host_a.core().kbd.focus.path()
+        host_a.core().semantic_view().focus_path()
     );
     assert!(
-        host_b.core().kbd.focus.path().is_some_and(|p| p.ends_with("b-field")),
+        host_b.core().semantic_view().focus_path().is_some_and(|p| p.ends_with("b-field")),
         "Window B keeps its own focus: {:?}",
-        host_b.core().kbd.focus.path()
+        host_b.core().semantic_view().focus_path()
     );
     assert!(host_a.is_shared_stale(), "text input mutation in B marks A stale");
     host_a.with_driver(&mut |core, app| { core.frame(app, 1.0 / 60.0); });

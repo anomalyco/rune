@@ -566,7 +566,7 @@ fn motion_runtime(initial: bool) -> crate::Runtime<bool> {
         (200.0, 200.0),
         crate::Env::new(true, 1.0),
     );
-    rt.motion.enable_motion_needs_cause();
+    rt.core_mut().enable_motion_needs_cause();
     rt.frame.enable_trace_channels(true);
     let _first_animating = rt.frame(0.0);
     assert_eq!(rt.commit.take_commit_kind(), Some("unprompted"));
