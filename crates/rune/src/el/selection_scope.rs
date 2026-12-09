@@ -61,6 +61,37 @@ impl El {
         self.cold_mut().trailing_space_on_double_click = Some(on);
         self
     }
+
+    /// Keeps [`El::selectable`] read-only text in this element (or subtree) pinned to a snapshot
+    /// of its displayed value while a selection gesture is armed, dragging, or holding a non-empty
+    /// selection.
+    ///
+    /// Off by default (`false`). When enabled on a selectable read-only text element (or on an
+    /// ancestor such as an [`El::selection_group`]), pressing down captures the displayed text
+    /// before the first drag movement so updates arriving mid-press or before Copy—from rebuilt
+    /// views, [`El::live_text`], or [`El::live_text_reflow`]—keep displayed characters, laid-out
+    /// geometry, highlight, clipboard copy, and accessibility text pinned while unselected
+    /// siblings redraw normally. Clearing the selection, cancelling the gesture, releasing a bare
+    /// click without selecting, moving focus elsewhere, turning the flag off, or unmounting
+    /// immediately releases the snapshot and reveals the latest committed value.
+    ///
+    /// A stable [`El::key`] is recommended when sibling order can change while selected. Ignored
+    /// on [`El::secure`] elements and editable [`text_input`](crate::text_input) fields. Pass
+    /// `false` on a descendant under a `true` ancestor to opt that descendant back out.
+    ///
+    /// ```
+    /// use rune::{El, text};
+    ///
+    /// let count = 1234;
+    /// let _counter: El = text(format!("{count}"))
+    ///     .key("counter")
+    ///     .selectable(true)
+    ///     .freeze_while_selected(true);
+    /// ```
+    pub fn freeze_while_selected(mut self, on: bool) -> Self {
+        self.cold_mut().freeze_while_selected = Some(on);
+        self
+    }
 }
 
 /// Whether an element with `own` ([`El::selection_enabled`]) under a parent with `parent_off`
@@ -68,6 +99,13 @@ impl El {
 #[inline(always)]
 pub(crate) fn selection_off(own: Option<bool>, parent_off: bool) -> bool {
     own.map_or(parent_off, |on| !on)
+}
+
+/// Whether an element with `own` ([`El::freeze_while_selected`]) under a parent with
+/// `parent_on` freezes selectable read-only text while selected.
+#[inline(always)]
+pub(crate) fn freeze_selected(own: Option<bool>, parent_on: bool) -> bool {
+    own.unwrap_or(parent_on)
 }
 
 /// Turns off `text`'s selection inside an off subtree, and the I-beam [`El::selectable`] gave

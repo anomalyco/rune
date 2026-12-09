@@ -524,6 +524,7 @@ impl RuntimeCore {
                 }
             }
         }
+        self.sync_frozen_selection();
         self.remember_pick();
     }
 
@@ -721,7 +722,7 @@ impl RuntimeCore {
     /// changed what it selected, or whose texts between its ends changed.
     pub(crate) fn prune_text_selection(&mut self) {
         if self.is_host_selection() { self.prune_host_selection(); return; }
-        if self.edit.selectable.phase.selection().is_none() { return; }
+        if self.edit.selectable.phase.selection().is_none() { self.sync_frozen_selection(); return; }
         let mut rebind = false;
         if self.selection_holder_end().is_none()
             && let Some(sel) = self.edit.selectable.phase.selection().filter(|s| s.anchor_end.is_none())
@@ -772,6 +773,7 @@ impl RuntimeCore {
             }
         }
         self.sync_selection_pins();
+        self.sync_frozen_selection();
     }
 
     /// Selects from the start of `first` to the end of `last` (mounted or offscreen).

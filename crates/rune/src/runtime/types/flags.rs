@@ -47,6 +47,8 @@ impl NodeFlags {
     pub(in crate::runtime) const REBUILT: u32 = 1 << 28;
     /// Subset of `REBUILT` whose paint epoch changed after `preserve_unchanged_epochs`.
     pub(in crate::runtime) const REPAINTED: u32 = 1 << 29;
+    /// Inside an `El::freeze_while_selected(true)` subtree no `false` opts out of.
+    pub(in crate::runtime) const FREEZE_WHILE_SELECTED: u32 = 1 << 30;
 
     const COMMIT_MARKS: u32 = Self::REBUILT | Self::REPAINTED;
 
@@ -57,7 +59,8 @@ impl NodeFlags {
         | Self::PIN_PHYSICAL
         | Self::SCALE_TRACK
         | Self::GROUP_FADE
-        | Self::IN_FLOW;
+        | Self::IN_FLOW
+        | Self::FREEZE_WHILE_SELECTED;
 
     #[inline(always)]
     pub(in crate::runtime) const fn moved_stub(old: Self) -> Self {

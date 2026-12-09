@@ -17,6 +17,7 @@ pub(crate) struct InheritedFlatten {
     pub(in crate::runtime) inert: bool,
     /// The parent's `El::selection_enabled(false)` subtree.
     pub(in crate::runtime) selection_off: bool,
+    pub(in crate::runtime) freeze_while_selected: bool,
     /// The parent's flow (`El::dir`).
     pub(in crate::runtime) flow: crate::el::Flow,
     pub(in crate::runtime) directed: bool,
@@ -388,6 +389,8 @@ pub(in crate::runtime) struct MemoFlattenCtx<'a> {
     /// Set when flattening falls through on an unexpanded `HAS_VIRTUAL` memo placeholder whose
     /// virtual lists `keeps_windows` skipped populating.
     pub(in crate::runtime) missed_virtual_memo: bool,
+    pub(in crate::runtime) frozen_texts: Option<&'a crate::runtime::selectable::freeze::FrozenMap>,
+    pub(in crate::runtime) frozen_applied: usize,
 }
 
 pub(in crate::runtime) fn inherited_for(
@@ -413,6 +416,7 @@ pub(in crate::runtime) fn inherited_for(
             instant_entrances,
             inert,
             selection_off: parent.is_some_and(|p| nodes[p].selection_off),
+            freeze_while_selected: parent.is_some_and(|p| nodes[p].freeze_while_selected()),
             flow: parent.map_or(crate::el::Flow::Ltr, |p| nodes[p].flow),
             directed: parent.is_some_and(|p| nodes[p].directed()),
             trace_namespace,

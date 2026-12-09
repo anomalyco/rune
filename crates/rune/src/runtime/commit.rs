@@ -707,6 +707,7 @@ pub(super) struct Measurement<'a> {
     pub(super) layout_reads: layout_read::LayoutReads,
     pub(super) released_layouts: &'a mut Vec<Option<(NodeId, crate::text::LayoutId)>>,
     pub(super) panic: &'a mut panic_recovery::PanicRecovery,
+    pub(super) frozen_texts: Option<&'a selectable::freeze::FrozenMap>,
     pub(super) keyboard_cues: bool, pub(super) clock: f64, pub(super) live_clock: &'a Arc<()>,
 }
 
@@ -784,7 +785,7 @@ impl RuntimeCore {
         self.track_focused_rows();
         #[cfg(debug_assertions)]
         if COMMITS.get() % 16 == 1 { self.a11y_warn_nameless(); }
-        self.prune_text_selection();
+        self.prune_text_selection_and_unfreeze(app);
         self.flush_pending_panic_hook(app);
         budget.end(self.commit.watch.cause);
     }

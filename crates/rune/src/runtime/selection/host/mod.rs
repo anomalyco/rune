@@ -144,6 +144,7 @@ impl RuntimeCore {
         self.edit.selectable.phase = phase::Phase::Placed(sel);
         self.edit.selectable.bump_revision();
         self.sync_selection_pins();
+        self.sync_frozen_selection();
         self.edit.selectable.mounted_between.clear();
         self.commit.dirty = true;
         true

@@ -167,6 +167,7 @@ impl RuntimeCore {
             kept_lists: Vec::new(),
             released_layouts: &mut released_layouts,
             panic: &mut panic,
+            frozen_texts: None,
         });
         drop(m.finish(&mut self.text, &Tx::default()));
         self.text.keep_prepared(&before, PREPARE_BYTES)

@@ -29,6 +29,8 @@ mod copy_html;
 mod copy_join;
 #[path = "edge_scroll.rs"]
 pub(crate) mod edge_scroll;
+#[path = "freeze.rs"]
+pub(crate) mod freeze;
 #[path = "phase.rs"]
 pub(crate) mod phase;
 #[path = "toolbar.rs"]
@@ -561,6 +563,7 @@ impl RuntimeCore {
         };
         if !same { self.edit.selectable.bump_revision(); }
         self.carry_select(effects);
+        self.sync_frozen_selection();
     }
 
     fn carry_select(&mut self, effects: crate::machine::Effects<phase::Effect>) {
@@ -693,6 +696,7 @@ impl RuntimeCore {
         let effects = phase::step(&mut self.edit.selectable.phase, phase::Event::Drag { anchor, focus, reach });
         if !effects.is_empty() { self.edit.selectable.bump_revision(); }
         self.carry_select(effects);
+        self.sync_frozen_selection();
     }
 
     /// Cmd+C (Ctrl+C elsewhere) copies a non-empty selection and Cmd+A selects all of the text

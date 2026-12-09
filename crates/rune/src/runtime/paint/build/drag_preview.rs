@@ -238,7 +238,7 @@ impl RuntimeCore {
             committing: false, committed: &empty_committed, committed_lists: &empty_lists,
             pending: Vec::new(), reused: Vec::new(),
             path_ids: &mut path_ids, next_id: &mut next_id,
-            foreground: self.commit.defaults.foreground, live_clock: Some((&self.frame.live_clock, self.clock)), lands: false, missed_virtual_memo: false,
+            foreground: self.commit.defaults.foreground, live_clock: Some((&self.frame.live_clock, self.clock)), lands: false, missed_virtual_memo: false, frozen_texts: None, frozen_applied: 0,
         };
         let (root_id, _) = flatten::flatten_with_buf(
             el,

@@ -122,7 +122,7 @@ pub(crate) use scroll::FadeStyle;
 pub use scroll::ScrollFade;
 pub use scroll::{ScrollSnapAlign, ScrollSnapAxis, ScrollSnapStop, ScrollSnapType, ScrollSpec};
 pub(crate) use scroll::{AtBottomFn, ScrollAxes, ScrollEdges, ScrollSnapFn, ScrollSnapSpec, VisibleRowsFn};
-pub(crate) use selection_scope::{apply_selection_off, selection_off};
+pub(crate) use selection_scope::{apply_selection_off, freeze_selected, selection_off};
 pub use selection_style::{CaretStyle, SelectionStyle};
 pub use shader::ElementShader;
 pub use shader::MAX_SHADER_UNIFORM_BYTES;

@@ -41,6 +41,8 @@ pub(in crate::runtime) struct TextSel {
     /// Canonical tree paths of `El::selection_group` nodes whose Rune highlight and selectable
     /// `touch_selection_snapshot` are hidden while an embedding host draws native selection UI.
     pub(in crate::runtime) hidden_ui_groups: HashSet<String>,
+    /// Active frozen read-only text snapshots (`El::freeze_while_selected`), keyed by path.
+    pub(in crate::runtime) frozen_texts: super::freeze::FrozenMap,
 }
 
 impl TextSel {
@@ -66,6 +68,7 @@ impl Default for TextSel {
             edge_scroll_rev: 0,
             host_scroll_delta: [0.0, 0.0],
             hidden_ui_groups: HashSet::default(),
+            frozen_texts: HashMap::default(),
         }
     }
 }

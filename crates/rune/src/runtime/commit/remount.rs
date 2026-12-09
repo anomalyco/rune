@@ -134,6 +134,7 @@ impl Measurement<'_> {
             let list_group = v.selection.scope.group_path.clone();
             let inert = v.selection.scope.inert;
             let selection_off = v.selection.scope.selection_off;
+            let freeze_while_selected = v.selection.scope.freeze_while_selected;
             // Cleared in place: a later plan that falls back keeps this list's buffers too.
             v.selection.pins.clear_texts();
             let rows = v.selection.pins.source().and_then(|s| s.rebuild())
@@ -182,6 +183,7 @@ impl Measurement<'_> {
                 list_group,
                 inert,
                 selection_off,
+                freeze_while_selected,
                 quiet: Vec::new(),
                 built_rows: Vec::new(),
                 keep_flat,
@@ -372,6 +374,7 @@ impl Measurement<'_> {
                         let row = build_indexed_row(&plan.rows, state, &plan.path, &v.keys[i], i, self.key_warnings);
                         measure::collect_virtual_inputs(&row, &plan.path, i, plan.inert, self.virtual_inputs);
                         if plan.pinned.contains(&i) {
+                            let before = v.selection.pins.texts().len();
                             selectable::virtual_selection::collect_row_into_pins(
                                 &mut v.selection.pins,
                                 &row,
@@ -382,6 +385,9 @@ impl Measurement<'_> {
                                 plan.inert,
                                 plan.selection_off,
                             );
+                            if let Some(fm) = self.frozen_texts && let Some((texts, _)) = v.selection.pins.text_buffers() {
+                                selectable::freeze::apply_frozen_offscreen(&row, &plan.path, &v.keys[i], plan.freeze_while_selected, fm, &mut texts[before..]);
+                            }
                         }
                     }
                     for &i in &plan.pinned {
@@ -389,6 +395,7 @@ impl Measurement<'_> {
                             continue;
                         }
                         let row = build_indexed_row(&plan.rows, state, &plan.path, &v.keys[i], i, self.key_warnings);
+                        let before = v.selection.pins.texts().len();
                         selectable::virtual_selection::collect_row_into_pins(
                             &mut v.selection.pins,
                             &row,
@@ -399,6 +406,9 @@ impl Measurement<'_> {
                             plan.inert,
                             plan.selection_off,
                         );
+                        if let Some(fm) = self.frozen_texts && let Some((texts, _)) = v.selection.pins.text_buffers() {
+                            selectable::freeze::apply_frozen_offscreen(&row, &plan.path, &v.keys[i], plan.freeze_while_selected, fm, &mut texts[before..]);
+                        }
                     }
                     let mounted_iter = plan.mounted_indices();
                     for (pos, row_i) in mounted_iter.enumerate() {
@@ -525,6 +535,7 @@ impl Measurement<'_> {
             path_ids: self.path_ids,
             next_id: self.next_id,
             foreground: self.defaults.foreground,
+            frozen_texts: self.frozen_texts,
             scale,
             virtuals: self.virtuals,
             on_spine: &on_spine,

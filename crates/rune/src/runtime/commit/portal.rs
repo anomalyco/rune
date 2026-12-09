@@ -76,6 +76,7 @@ struct AuthorCtx {
     inert: bool,
     disabled: bool,
     selection_off: bool,
+    freeze_while_selected: bool,
     group: Option<Rc<str>>,
     flow: Flow,
     directed: bool,
@@ -91,6 +92,7 @@ impl Default for AuthorCtx {
             inert: false,
             disabled: false,
             selection_off: false,
+            freeze_while_selected: false,
             group: None,
             flow: Flow::Ltr,
             directed: false,
@@ -136,6 +138,7 @@ fn collect_portals(
             inert: meta.owner_inert || ctx.inert,
             disabled: ctx.disabled,
             selection_off: meta.owner_selection_off || ctx.selection_off,
+            freeze_while_selected: meta.owner_freeze_while_selected || ctx.freeze_while_selected,
             group: ctx.group.clone(),
             flow: if meta.owner_directed {
                 meta.owner_flow
@@ -161,6 +164,7 @@ fn collect_portals(
     let (
         disabled_own,
         selection_enabled,
+        freeze_own,
         animated_changes,
         instant_entrances_own,
         trace_ns_own,
@@ -170,16 +174,18 @@ fn collect_portals(
         Some(c) => (
             c.focus.disabled,
             c.selection_enabled,
+            c.freeze_while_selected,
             c.animated_changes,
             c.instant_entrances,
             c.trace_namespace,
             c.motion,
             c.portal.as_deref().is_some_and(|p| !p.portals.is_empty()),
         ),
-        None => (false, None, false, false, None, None, false),
+        None => (false, None, None, false, false, None, None, false),
     };
     let disabled = disabled_own || base_ctx.disabled;
     let selection_off = crate::el::selection_off(selection_enabled, base_ctx.selection_off);
+    let freeze_while_selected = crate::el::freeze_selected(freeze_own, base_ctx.freeze_while_selected);
     let group = if flags.has(ElFlags::SELECTION_GROUP) {
         Some(Rc::from(path_buf.as_str()))
     } else {
@@ -194,6 +200,7 @@ fn collect_portals(
         inert,
         disabled,
         selection_off,
+        freeze_while_selected,
         group,
         flow,
         directed,
@@ -380,6 +387,7 @@ fn finalize_portal_content(
         fallback,
         owner_inert: ctx.inert,
         owner_selection_off: ctx.selection_off,
+        owner_freeze_while_selected: ctx.freeze_while_selected,
         owner_flow: ctx.flow,
         owner_directed: ctx.directed,
         owner_instant_changes: ctx.instant_changes,
@@ -406,6 +414,7 @@ fn finalize_portal_content(
             ctx.inert,
             ctx.disabled,
             ctx.selection_off,
+            ctx.freeze_while_selected,
             ctx.group.as_deref(),
             false,
             keep_windows,
