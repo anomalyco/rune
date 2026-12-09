@@ -152,11 +152,13 @@ pub(crate) fn long_text<'a>(node: &NodeRef<'a>) -> Option<(Text<'a>, &'a TextSel
 
 /// Content fingerprint from Rune's `\x1frune-lines` child container, or `0` when absent.
 pub(crate) fn content_key(node: &NodeRef) -> u64 {
-    node.children()
-        .find(|c| {
-            c.role() == Role::GenericContainer && c.data().class_name() == Some(LINES_BOX_CLASS)
-        })
-        .and_then(|box_node| box_node.author_id())
+    let Some(box_node) = node.children().find(|c| {
+        c.role() == Role::GenericContainer && c.data().class_name() == Some(LINES_BOX_CLASS)
+    }) else {
+        return 0;
+    };
+    box_node
+        .author_id()
         .and_then(|s| s.split_once(':'))
         .and_then(|(k, _)| u64::from_str_radix(k, 16).ok())
         .unwrap_or(0)

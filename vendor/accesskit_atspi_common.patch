@@ -181,10 +181,10 @@ index 066ab9f..081a4fe 100644
  #[cfg(feature = "simplified-api")]
 diff --git a/src/long_text.rs b/src/long_text.rs
 new file mode 100644
-index 0000000..71c90eb
+index 0000000..ce4be46
 --- /dev/null
 +++ b/src/long_text.rs
-@@ -0,0 +1,1083 @@
+@@ -0,0 +1,1085 @@
 +// Rune (vendor/accesskit_atspi_common.patch): a text field too long for its toolkit to publish
 +// text runs (Rune stops at 64 KiB) keeps its AT-SPI Text / EditableText interfaces and selection.
 +// The toolkit marks such a field by putting its selection on the field itself, as UTF-8 byte
@@ -339,11 +339,13 @@ index 0000000..71c90eb
 +
 +/// Content fingerprint from Rune's `\x1frune-lines` child container, or `0` when absent.
 +pub(crate) fn content_key(node: &NodeRef) -> u64 {
-+    node.children()
-+        .find(|c| {
-+            c.role() == Role::GenericContainer && c.data().class_name() == Some(LINES_BOX_CLASS)
-+        })
-+        .and_then(|box_node| box_node.author_id())
++    let Some(box_node) = node.children().find(|c| {
++        c.role() == Role::GenericContainer && c.data().class_name() == Some(LINES_BOX_CLASS)
++    }) else {
++        return 0;
++    };
++    box_node
++        .author_id()
 +        .and_then(|s| s.split_once(':'))
 +        .and_then(|(k, _)| u64::from_str_radix(k, 16).ok())
 +        .unwrap_or(0)
