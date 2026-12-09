@@ -461,7 +461,7 @@ fn text_quads_heap_gauge_tracks_insert_remove_rest_clear_and_drop() {
     // Remove stashes spare buffer; `rest` drops spare and unmounted entries.
     tq.remove(NodeId(2), 0);
     let after_remove = tq.gauge_bytes();
-    tq.rest(|id| id == NodeId(1));
+    tq.rest(true, |id| id == NodeId(1));
     assert!(tq.gauge_bytes() <= after_remove);
 
     #[cfg(not(target_arch = "wasm32"))]
@@ -475,4 +475,83 @@ fn text_quads_heap_gauge_tracks_insert_remove_rest_clear_and_drop() {
     assert!(super::TEXT_QUADS_GAUGE.get() >= tq.gauge_bytes() as i64);
     assert_eq!(super::TEXT_QUADS_GAUGE.kind(), procwatch::GaugeKind::Heap);
     drop(tq);
+}
+
+#[test]
+fn text_quads_rest_evicts_offscreen_and_stale_pieces_and_enforces_idle_cap() {
+    let sample = Instance {
+        rect: [20.0, 30.0, 8.0, 12.0],
+        radii: [0.0; 4],
+        fill: [1.0; 4],
+        border: [0.0; 4],
+        params: [0.0, KIND_GLYPH, 0.0, 1.0],
+        uv: [0.0, 0.0, 0.1, 0.1],
+        clip: [0.0, 0.0, 200.0, 200.0],
+        fade: [0; 4],
+    };
+    let meta = QuadMeta {
+        key: 9,
+        origin: [20.0, 30.0],
+        cull: [28.0, 42.0, 20.0, 30.0],
+        bounds: [20.0, 30.0, 28.0, 42.0],
+        margin: 40.0,
+        lead: [0.0, 0.0],
+        ltr_unindented: true,
+    };
+    let clip = [0.0, 0.0, 200.0, 200.0];
+    let layout_id = LayoutId::default();
+    let mut tq = TextQuads::new();
+
+    // Frame 1: visible single-piece node (1), multi-piece node (2, piece 0), off-screen node (3).
+    tq.begin_frame();
+    tq.insert(NodeId(1), 0, layout_id, meta, true, &[sample; 12], &[(0, 12)]);
+    // Overwrite with fewer glyphs to leave Vec slack (cap > len) before idle rest.
+    tq.insert(NodeId(1), 0, layout_id, meta, true, &[sample; 7], &[(0, 7)]);
+    tq.insert(NodeId(2), 0, layout_id, meta, true, &[sample; 16], &[(0, 16)]);
+    tq.insert(NodeId(3), 0, layout_id, meta, true, &[sample; 32], &[(0, 32)]);
+
+    // Frame 2: multi-piece node (2) scrolls to piece 1; node (1) stays visible via PaintKeep.
+    tq.begin_frame();
+    tq.insert(NodeId(2), 1, layout_id, meta, true, &[sample; 10], &[(0, 10)]);
+    assert_eq!(tq.len(), 4);
+
+    // Active soft trim (idle_rest = false) preserves all live nodes including off-screen (3)
+    // and scrolled-off piece (2, 0).
+    tq.rest(false, |_| true);
+    assert_eq!(tq.len(), 4);
+
+    let bytes_before = tq.bytes();
+    let gauge_before = tq.gauge_bytes();
+
+    // Idle rest (idle_rest = true) drops off-screen node (3), drops stale piece (2, 0),
+    // keeps visible node (1) and active piece (2, 1), and reclaims per-entry Vec slack.
+    tq.rest(true, |id| id == NodeId(1) || id == NodeId(2));
+    assert_eq!(tq.len(), 2);
+    assert!(tq.bytes() < bytes_before);
+    assert!(tq.get(NodeId(1), 0, layout_id, 9, [20.0, 30.0], clip, 1.0, 1.0).is_some());
+    assert!(tq.get(NodeId(2), 1, layout_id, 9, [20.0, 30.0], clip, 1.0, 1.0).is_some());
+    assert!(tq.get(NodeId(2), 0, layout_id, 9, [20.0, 30.0], clip, 1.0, 1.0).is_none());
+    assert!(tq.get(NodeId(3), 0, layout_id, 9, [20.0, 30.0], clip, 1.0, 1.0).is_none());
+    assert_eq!(tq.instance_ptr_and_cap(NodeId(1), 0).unwrap().1, 7, "idle rest shrinks Vec slack");
+    if procwatch::gauges_enabled() {
+        assert!(tq.gauge_bytes() < gauge_before);
+    }
+
+    // Idle cap: even if > IDLE_TEXT_QUAD_BYTES of visible nodes are cached, idle rest bounds it.
+    let big = vec![sample; 1024]; // ~57 KiB per entry
+    for i in 10..40u64 {
+        tq.insert(NodeId(i), 0, layout_id, meta, true, &big, &[(0, 1024)]);
+    }
+    assert!(tq.bytes() > IDLE_TEXT_QUAD_BYTES);
+    tq.rest(true, |_| true);
+    assert!(tq.bytes() <= IDLE_TEXT_QUAD_BYTES, "idle rest exceeded cap: {}", tq.bytes());
+    assert!(tq.len() <= IDLE_TEXT_QUAD_ENTRIES);
+
+    // Empty idle rest releases the backing map so gauge drops to 0.
+    tq.rest(true, |_| false);
+    assert_eq!(tq.len(), 0);
+    assert_eq!(tq.bytes(), 0);
+    if procwatch::gauges_enabled() {
+        assert_eq!(tq.gauge_bytes(), 0);
+    }
 }

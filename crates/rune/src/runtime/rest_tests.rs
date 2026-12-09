@@ -703,3 +703,173 @@ fn companion_store_isolates_rests_drops_and_gates_thread_rest_hooks() {
     .join()
     .unwrap();
 }
+
+#[test]
+fn runtime_rest_evicts_offscreen_text_quads_and_keeps_visible_text_warm() {
+    use crate::{Color, ScrollSpec, TextStyle};
+
+    const LINE: &str = "Amber lantern orchard quiet harbor, copper meadow signal drift. ";
+    fn scrolled_view(_: &(), _: &mut Cx<()>) -> El {
+        col()
+            .key("scroll")
+            .size(320.0, 160.0)
+            .scroll(ScrollSpec { stick_bottom: false })
+            .children((0..30).map(|i| {
+                text(format!("{i}. {}", LINE.repeat(3)))
+                    .key(format!("p{i}"))
+                    .font(TextStyle::new(13.0, 400.0))
+                    .color(Color::WHITE)
+                    .w_full()
+            }))
+    }
+
+    let mut rt = Runtime::new((), scrolled_view, (320.0, 160.0), Env::new(true, 2.0));
+    #[cfg(debug_assertions)]
+    rt.set_paint_keep_strict(true);
+    rt.frame(0.0);
+
+    // Scroll far enough down that early paragraphs are mounted but scrolled off-screen.
+    for _ in 0..16 {
+        rt.wheel(160.0, 80.0, -8.0);
+        rt.frame(1.0 / 60.0);
+    }
+    for _ in 0..40 {
+        if !rt.frame(1.0 / 60.0) {
+            break;
+        }
+    }
+
+    let quads_before = rt.paint.text_quads.len();
+    let bytes_before = rt.paint.text_quads.bytes();
+    assert!(quads_before >= 10, "expected top + scrolled paragraphs cached, got {quads_before}");
+
+    // Active soft trim_unused() keeps off-screen mounted text quads warm while scrolling.
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        rt.core_mut().trim_unused();
+        assert_eq!(rt.paint.text_quads.len(), quads_before);
+    }
+
+    let before_inst: Vec<u8> = bytemuck::cast_slice(&rt.instances).to_vec();
+
+    // Idle rest() evicts off-screen mounted TextQuads entries while keeping visible ones warm.
+    rt.rest();
+    let quads_after = rt.paint.text_quads.len();
+    assert!(quads_after > 0, "visible on-screen text quads must stay warm across rest()");
+    assert!(
+        quads_after < quads_before,
+        "off-screen mounted text quads must evict at rest(): before={quads_before}, after={quads_after}"
+    );
+    assert!(rt.paint.text_quads.bytes() < bytes_before);
+    assert!(rt.paint.text_quads.bytes() <= super::paint::quads::IDLE_TEXT_QUAD_BYTES);
+
+    // Waking renders bit-for-bit identical instances with zero PaintKeep mismatches.
+    rt.frame(1.0 / 60.0);
+    let after_inst: Vec<u8> = bytemuck::cast_slice(&rt.instances).to_vec();
+    assert_eq!(after_inst, before_inst, "visible frame renders identically after rest()");
+}
+
+#[test]
+fn runtime_rest_preserves_visible_glyph_cache_after_paint_keep_and_text_quads_frames() {
+    use crate::{Color, ScrollSpec, TextStyle};
+
+    const LINE: &str = "Amber lantern orchard quiet harbor, copper meadow signal drift. ";
+    struct S {
+        badge: bool,
+    }
+    fn view(s: &S, _: &mut Cx<S>) -> El {
+        let dot_bg = if s.badge { Color::WHITE } else { Color::BLACK };
+        col()
+            .key("root")
+            .size(320.0, 200.0)
+            .child(el().key("badge").size(12.0, 12.0).fill(dot_bg))
+            .child(
+                col()
+                    .key("scroll")
+                    .size(320.0, 180.0)
+                    .scroll(ScrollSpec { stick_bottom: false })
+                    .children((0..30).map(|i| {
+                        text(format!("{i}. {}", LINE.repeat(3)))
+                            .key(format!("p{i}"))
+                            .font(TextStyle::new(13.0, 400.0))
+                            .color(Color::WHITE)
+                            .w_full()
+                    })),
+            )
+    }
+
+    let mut rt = Runtime::new(S { badge: false }, view, (320.0, 200.0), Env::new(true, 2.0));
+    #[cfg(debug_assertions)]
+    rt.set_paint_keep_strict(true);
+    rt.frame(0.0);
+
+    // Scroll down so early paragraphs stay mounted off-screen while later paragraphs are visible.
+    for _ in 0..16 {
+        rt.wheel(160.0, 100.0, -8.0);
+        rt.frame(1.0 / 60.0);
+    }
+    for _ in 0..40 {
+        if !rt.frame(1.0 / 60.0) {
+            break;
+        }
+    }
+
+    // Trigger an unrelated visual change so glyph_cache.frame advances while every visible
+    // paragraph is served from PaintKeep / TextQuads without calling GlyphCache.
+    let flat_before_tick = rt.text.glyph_cache.flattened;
+    rt.update(|s, _| s.badge = true);
+    rt.frame(1.0 / 60.0);
+    assert_eq!(
+        rt.text.glyph_cache.flattened, flat_before_tick,
+        "unrelated repaint must not re-flatten visible paragraphs"
+    );
+
+    let glyph_before = rt.text.glyph_cache.len();
+    let glyph_bytes_before = rt.text.glyph_cache.bytes();
+    assert!(glyph_before >= 10, "expected off-screen + visible GlyphCache entries, got {glyph_before}");
+
+    let before_inst: Vec<u8> = bytemuck::cast_slice(&rt.instances).to_vec();
+    let visible_layout = rt
+        .tree
+        .nodes
+        .iter()
+        .enumerate()
+        .find_map(|(i, n)| {
+            rt.paint.was_seen(i, false)
+                .then(|| n.text_layout().and_then(crate::text::TextLayout::single).cloned())
+                .flatten()
+        })
+        .expect("at least one visible single-layout text node");
+
+    // Idle rest() keeps visible layouts warm in GlyphCache while evicting off-screen layouts.
+    rt.rest();
+    let glyph_after = rt.text.glyph_cache.len();
+    assert!(glyph_after > 0, "visible GlyphCache entries must stay warm after PaintKeep/TextQuads frames");
+    assert!(
+        glyph_after < glyph_before,
+        "cold off-screen GlyphCache entries must evict at rest(): before={glyph_before}, after={glyph_after}"
+    );
+    assert!(rt.text.glyph_cache.bytes() < glyph_bytes_before);
+
+    // Replaying the visible layout directly hits GlyphCache with zero Parley re-flattening.
+    let flat_after_rest = rt.text.glyph_cache.flattened;
+    let mut replay_out = Vec::new();
+    rt.text.set_glyph_inks(Color::WHITE, &[]);
+    rt.text.glyphs_in_band_cached(
+        &visible_layout,
+        [0.0, 0.0],
+        1.0,
+        false,
+        f32::NEG_INFINITY..f32::INFINITY,
+        &mut replay_out,
+    );
+    assert_eq!(
+        rt.text.glyph_cache.flattened, flat_after_rest,
+        "visible layout must stay warm in GlyphCache across rest()"
+    );
+
+    // Waking renders bit-for-bit identical instances with zero PaintKeep mismatches.
+    rt.frame(1.0 / 60.0);
+    let after_inst: Vec<u8> = bytemuck::cast_slice(&rt.instances).to_vec();
+    assert_eq!(after_inst, before_inst, "visible frame renders identically after rest()");
+}

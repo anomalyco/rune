@@ -538,3 +538,173 @@ fn rest_evicts_unshown_color_pixels_and_keeps_active_working_set() {
     assert_eq!(after[1][8], 1);
     assert_eq!(&ts.color_glyph(1).rgba()[..4], &active_rgba);
 }
+
+/// `TextSystem::rest()` evicts cold off-screen `GlyphCache` entries not painted on the latest
+/// frame even when their `Rc<Layout>` is still held, shrinks over-allocated entry/table buffers,
+/// syncs the `rune.text.caches` gauge, and keeps latest-frame visible entries warm for zero-reflat
+/// identical wake replay. Active `trim_unused()` keeps cold live entries warm for scrolling.
+#[test]
+fn rest_evicts_cold_glyph_cache_entries_preserves_latest_frame_and_shrinks_buffers() {
+    let mut ts = TextSystem::default();
+    ts.set_glyph_inks(Color::WHITE, &[]);
+    let all = f32::NEG_INFINITY..f32::INFINITY;
+
+    // Frame 1: paint 30 off-screen paragraphs (kept strongly referenced) and one large temp layout
+    // whose spare buffer will over-allocate the hot entry on frame 2.
+    ts.begin_frame();
+    let mut cold = Vec::new();
+    for i in 0..30 {
+        let l = ts.layout_rich(
+            &format!("cold paragraph {i} {}", PROSE.repeat(3)),
+            &[],
+            TextStyle::new(13.0, 400.0),
+            2.0,
+            Some(280.0),
+        );
+        let _ = cached(&mut ts, &l, [0.0, 0.0], 1.0, false, all.clone());
+        cold.push(l);
+    }
+    let big_temp = Rc::new(
+        (*ts.layout_rich(&PROSE.repeat(12), &[], TextStyle::new(13.0, 400.0), 2.0, Some(280.0)))
+            .clone(),
+    );
+    let _ = cached(&mut ts, &big_temp, [0.0, 0.0], 1.0, false, all.clone());
+    drop(big_temp);
+
+    // Frame 2: big_temp retires into spare; hot paragraph reuses spare (creating Vec slack) and
+    // is the ONLY layout painted on the latest frame.
+    ts.begin_frame();
+    let hot = ts.layout_rich("Visible header line", &[], TextStyle::new(14.0, 500.0), 2.0, None);
+    let want_hot = direct(&mut ts, &hot, [8.0, 12.0], 1.0, false, all.clone());
+    assert_eq!(cached(&mut ts, &hot, [8.0, 12.0], 1.0, false, all.clone()), want_hot);
+    assert_eq!(ts.glyph_cache.len(), 31);
+
+    // Active soft trim_unused() keeps cold live entries warm so scrolling never stutters.
+    ts.trim_unused();
+    assert_eq!(ts.glyph_cache.len(), 31, "trim_unused must keep live cold entries warm");
+
+    let bytes_before = ts.glyph_cache.bytes();
+    let gauge_before = ts.glyph_cache.gauge_bytes();
+
+    // Idle rest() evicts all 30 cold entries, keeps the latest-frame hot entry, and shrinks slack.
+    ts.rest();
+    assert_eq!(ts.glyph_cache.len(), 1, "only latest-frame entry survives idle rest");
+    assert!(ts.glyph_cache.bytes() < bytes_before / 10);
+    assert_eq!(
+        ts.glyph_cache.bytes(),
+        ts.glyph_cache.entries.values().map(Entry::size).sum::<usize>()
+    );
+    let hot_entry = ts.glyph_cache.entries.values().next().expect("hot entry kept");
+    assert_eq!(hot_entry.glyphs.capacity(), hot_entry.glyphs.len());
+    assert_eq!(hot_entry.lines.capacity(), hot_entry.lines.len());
+    assert_eq!(hot_entry.faces.capacity(), hot_entry.faces.len());
+    assert_eq!(hot_entry.coords.capacity(), hot_entry.coords.len());
+    if procwatch::gauges_enabled() {
+        assert!(ts.glyph_cache.gauge_bytes() < gauge_before);
+        assert_eq!(ts.glyph_cache.gauge_bytes(), ts.glyph_cache.retained_bytes());
+    }
+
+    // Repeated rest() before the next frame is idempotent and keeps the visible entry warm.
+    ts.rest();
+    assert_eq!(ts.glyph_cache.len(), 1);
+
+    // Wake replay on the visible hot layout walks zero Parley lines and matches direct emission.
+    let flat_before = ts.glyph_cache.flattened;
+    assert_eq!(cached(&mut ts, &hot, [8.0, 12.0], 1.0, false, all.clone()), want_hot);
+    assert_eq!(ts.glyph_cache.flattened, flat_before, "hot entry replays without re-flattening");
+
+    // Cold paragraph scrolled back into view re-flattens cleanly and matches direct emission.
+    let want_cold = direct(&mut ts, &cold[0], [0.0, 0.0], 1.0, false, all.clone());
+    assert_eq!(cached(&mut ts, &cold[0], [0.0, 0.0], 1.0, false, all), want_cold);
+
+    // Resting after a frame that painted no GlyphCache entries releases the map completely.
+    ts.begin_frame();
+    ts.rest();
+    assert_eq!(ts.glyph_cache.len(), 0);
+    assert_eq!(ts.glyph_cache.bytes(), 0);
+    assert_eq!(ts.glyph_cache.entries.capacity(), 0);
+    if procwatch::gauges_enabled() {
+        assert_eq!(ts.glyph_cache.gauge_bytes(), 0);
+    }
+}
+
+/// Even when a single frame paints more than `IDLE_BYTES` of distinct paragraphs, `TextSystem::rest()`
+/// caps retained `GlyphCache` storage to `IDLE_BYTES` / `IDLE_ENTRIES` and syncs `gauge_bytes()`.
+#[test]
+fn rest_caps_glyph_cache_to_idle_budget_on_large_frame() {
+    let mut ts = TextSystem::default();
+    ts.set_glyph_inks(Color::WHITE, &[]);
+    let all = f32::NEG_INFINITY..f32::INFINITY;
+    ts.begin_frame();
+
+    let mut held = Vec::new();
+    for i in 0..80 {
+        let l = ts.layout_rich(
+            &format!("block {i} {}", PROSE.repeat(10)),
+            &[],
+            TextStyle::new(13.0, 400.0),
+            2.0,
+            Some(300.0),
+        );
+        let _ = cached(&mut ts, &l, [0.0, 0.0], 1.0, false, all.clone());
+        held.push(l);
+        if ts.glyph_cache.bytes() > IDLE_BYTES + (512 << 10) {
+            break;
+        }
+    }
+    assert!(
+        ts.glyph_cache.bytes() > IDLE_BYTES,
+        "expected > IDLE_BYTES before rest, got {}",
+        ts.glyph_cache.bytes()
+    );
+
+    // Soft trim keeps the active working set above IDLE_BYTES.
+    ts.trim_unused();
+    assert!(ts.glyph_cache.bytes() > IDLE_BYTES);
+
+    // Idle rest caps retained bytes and entry count cleanly.
+    ts.rest();
+    assert!(
+        ts.glyph_cache.bytes() <= IDLE_BYTES,
+        "idle rest byte cap exceeded: {} > {IDLE_BYTES}",
+        ts.glyph_cache.bytes()
+    );
+    assert!(ts.glyph_cache.len() <= IDLE_ENTRIES);
+    assert_eq!(
+        ts.glyph_cache.bytes(),
+        ts.glyph_cache.entries.values().map(Entry::size).sum::<usize>()
+    );
+    if procwatch::gauges_enabled() {
+        assert_eq!(ts.glyph_cache.gauge_bytes(), ts.glyph_cache.retained_bytes());
+    }
+    drop(held);
+}
+
+/// `TextSystem::touch_glyph_cache_layout` preserves a visible layout's cached glyph runs across
+/// `rest()` even when a later frame advanced `glyph_cache.frame` without re-querying `GlyphCache`.
+#[test]
+fn touch_glyph_cache_layout_preserves_visible_entries_across_advanced_frame_rest() {
+    let mut ts = TextSystem::default();
+    ts.set_glyph_inks(Color::WHITE, &[]);
+    let all = f32::NEG_INFINITY..f32::INFINITY;
+
+    ts.begin_frame();
+    let visible = ts.layout_rich("Visible kept text", &[], TextStyle::new(14.0, 400.0), 2.0, None);
+    let cold = ts.layout_rich(&PROSE.repeat(2), &[], TextStyle::new(13.0, 400.0), 2.0, Some(260.0));
+    let want_vis = direct(&mut ts, &visible, [0.0, 0.0], 1.0, false, all.clone());
+    assert_eq!(cached(&mut ts, &visible, [0.0, 0.0], 1.0, false, all.clone()), want_vis);
+    let _ = cached(&mut ts, &cold, [0.0, 0.0], 1.0, false, all.clone());
+    assert_eq!(ts.glyph_cache.len(), 2);
+
+    // Advance frame without calling GlyphCache for either layout (models a PaintKeep/TextQuads frame).
+    ts.begin_frame();
+    let tl = TextLayout::Single(Rc::clone(&visible));
+    ts.touch_glyph_cache_layout(&tl);
+    ts.rest();
+
+    assert_eq!(ts.glyph_cache.len(), 1, "touched visible layout stays warm; untouched cold evicts");
+    let flat_before = ts.glyph_cache.flattened;
+    assert_eq!(cached(&mut ts, &visible, [0.0, 0.0], 1.0, false, all), want_vis);
+    assert_eq!(ts.glyph_cache.flattened, flat_before, "touched layout replays with zero re-flattening");
+    drop(cold);
+}
