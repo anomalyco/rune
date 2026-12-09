@@ -47,6 +47,8 @@ pub(crate) trait Member {
     /// Corner radius in points.
     fn radius(&self) -> f32;
     fn shadow(&self) -> bool;
+    /// True when this window renders premultiplied sRGB bytes into `Slot::srgb_blend_view`.
+    fn srgb_blend(&self) -> bool { true }
     fn features(&self) -> wgpu::Features;
     fn take_initial_gpu(&mut self) -> Option<Arc<Gpu>> { None }
     fn take_frame_sink(&mut self) -> Option<Box<dyn crate::tooling::FrameSink>> { None }

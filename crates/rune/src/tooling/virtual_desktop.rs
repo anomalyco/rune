@@ -10,7 +10,7 @@ use serde_json::json;
 
 use crate::AnyWindowSpec;
 use crate::desktop::displays::VirtualDesktop;
-use crate::render::{Gpu, OFFSCREEN_FORMAT_LINEAR, Offscreen, Renderer};
+use crate::render::{Gpu, OFFSCREEN_FORMAT_LINEAR, Renderer};
 use crate::tooling::headless_run::WindowFrame;
 use crate::tooling::{Args, Ev, Kind, Pos, Shot, StartError, Timeline, Trace};
 
@@ -23,7 +23,7 @@ mod shared;
 mod tests;
 mod window;
 
-use composite::{Composite, DOWN, KEY_SHADOW, SHADOW, Slot, Uniform, pixels};
+use composite::{Composite, DOWN, KEY_SHADOW, SHADOW, Slot, Target, Uniform, pixels};
 pub(crate) use window::{Changes, Member, Window};
 
 /// Bound on rounds of windows asking things of each other within one frame.
@@ -472,8 +472,8 @@ pub(crate) fn run(windows: Vec<AnyWindowSpec>, mut selected: Option<usize>, args
     if let Some(path) = &args.video {
         writer.video(path, args.video_rate(), args.seekable).map_err(StartError::Headless)?;
     }
-    let target = Offscreen::with_format(&gpu.device, wp, hp, OFFSCREEN_FORMAT_LINEAR);
-    let mut readback = crate::tooling::record::Readback::new(&gpu.device, &target, crate::tooling::record::DEPTH);
+    let target = Target::new(&gpu.device, wp, hp);
+    let mut readback = crate::tooling::record::Readback::with_format(&gpu.device, wp, hp, OFFSCREEN_FORMAT_LINEAR, true, crate::tooling::record::DEPTH);
     let mut in_flight = crate::tooling::record::InFlight::new(crate::tooling::record::DEPTH);
     let mut slots: Vec<Option<Slot>> = (0..desk.members.len()).map(|_| None).collect();
     let mut overlay = overlay_renderer.map(|renderer| -> Result<_, String> {
@@ -543,7 +543,7 @@ pub(crate) fn run(windows: Vec<AnyWindowSpec>, mut selected: Option<usize>, args
     let mut next_ev = 0;
     let mut last_down = (0.0f32, 0.0f32);
     let mut drag_target: Option<(f32, f32)> = None;
-    let mut drawn: Vec<(usize, bool)> = Vec::with_capacity(n);
+    let mut drawn: Vec<(usize, bool, bool)> = Vec::with_capacity(n);
     for k in 0..=last_frame {
         let real_t = k as f64 * dt;
         let frame_start = crate::time::now();
@@ -689,10 +689,10 @@ pub(crate) fn run(windows: Vec<AnyWindowSpec>, mut selected: Option<usize>, args
                 radius: desk.members[i].radius() * scale, pad: slot.pad as f32, sigma: sigma * scale / DOWN as f32,
                 opacity, _unused: [0.0; 2],
             });
-            drawn.push((i, desk.members[i].shadow()));
+            drawn.push((i, desk.members[i].shadow(), desk.members[i].srgb_blend()));
         }
         let mut enc = gpu.device.create_command_encoder(&Default::default());
-        comp.draw(&mut enc, &target.view, drawn.iter().map(|&(i, shadow)| (slots[i].as_ref().unwrap(), shadow)));
+        comp.draw(&mut enc, &target, drawn.iter().map(|&(i, shadow, srgb)| (slots[i].as_ref().unwrap(), shadow, srgb)));
         if let Some((ov, ui)) = overlay.as_mut() {
             let app_dark = key.and_then(|i| desk.members[i].backdrop_dark()).unwrap_or(dark);
             let ort = ov.frame(real_t, step, app_dark);
@@ -715,7 +715,7 @@ pub(crate) fn run(windows: Vec<AnyWindowSpec>, mut selected: Option<usize>, args
         let want_pixels = shot.dump || shot.video || shot.sink || shot.snap || first_pixels;
         if want_pixels {
             for (shot, px) in readback.try_make_room(&gpu.device).map_err(StartError::Headless)? { deliver(shot, px)?; }
-            readback.copy(&mut enc, &target, shot);
+            readback.copy_texture(&mut enc, target.texture(), shot);
         }
         in_flight.push(gpu.queue.submit([enc.finish()]));
         if want_pixels { readback.submitted(); }
