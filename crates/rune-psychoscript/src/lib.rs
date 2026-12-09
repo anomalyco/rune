@@ -149,6 +149,14 @@ pub use ui::props::prop_names;
 #[cfg(feature = "runtime")]
 pub use vm::Host;
 #[cfg(feature = "runtime")]
+pub use workers::BudgetExceeded;
+#[cfg(feature = "runtime")]
+pub use workers::CompleteError;
+#[cfg(feature = "runtime")]
 pub use workers::Completer;
+#[cfg(feature = "runtime")]
+pub use workers::CompletionLimits;
+#[cfg(feature = "runtime")]
+pub use workers::CompletionUsage;
 #[cfg(feature = "runtime")]
 pub use workers::spawn_blocking;
