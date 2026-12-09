@@ -45,16 +45,16 @@ fn canon_bits(v: f32) -> u32 {
 }
 
 #[inline]
-fn clamp_velocity(v: [f32; 2], max_radius: f32) -> [f32; 2] {
-    let len = v[0].hypot(v[1]);
-    if !len.is_finite() || len <= 0.0 || max_radius <= 0.0 {
-        return [0.0, 0.0];
+fn clamp_velocity_with_len(v: [f32; 2], max_radius: f32) -> ([f32; 2], f32) {
+    let raw_len = v[0].hypot(v[1]);
+    if !raw_len.is_finite() || raw_len <= 0.0 || max_radius <= 0.0 {
+        return ([0.0, 0.0], 0.0);
     }
-    if len > max_radius {
-        let s = max_radius / len;
-        [v[0] * s, v[1] * s]
+    if raw_len > max_radius {
+        let s = max_radius / raw_len;
+        ([v[0] * s, v[1] * s], max_radius)
     } else {
-        v
+        (v, raw_len)
     }
 }
 
@@ -161,8 +161,7 @@ impl LayerMotionBlurDraw {
         let mut max_vx = 0.0f32;
         let mut max_vy = 0.0f32;
         for p in probes {
-            let v = clamp_velocity(eval_affine_velocity(p, pivot, offset, linear), max_radius);
-            let len = v[0].hypot(v[1]);
+            let (v, len) = clamp_velocity_with_len(eval_affine_velocity(p, pivot, offset, linear), max_radius);
             if len > max_len {
                 max_len = len;
             }
@@ -242,17 +241,22 @@ impl LayerMotionBlurDraw {
         );
     }
 
+    #[cfg_attr(not(test), allow(dead_code))]
+    #[inline]
+    fn velocity_and_len_at(&self, pos: [f32; 2]) -> ([f32; 2], f32) {
+        clamp_velocity_with_len(eval_affine_velocity(pos, self.pivot, self.offset, self.linear), self.max_radius)
+    }
+
     /// Clamped screen-space smear vector `[vx, vy]` in device pixels at `pos`, matching WGSL `fs`.
     #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn velocity_at(&self, pos: [f32; 2]) -> [f32; 2] {
-        clamp_velocity(eval_affine_velocity(pos, self.pivot, self.offset, self.linear), self.max_radius)
+        self.velocity_and_len_at(pos).0
     }
 
     /// Adaptive shutter tap count at `pos`, matching WGSL `fs` (`1` when `< MIN_MOTION_BLUR_PX`).
     #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn tap_count_at(&self, pos: [f32; 2]) -> u32 {
-        let v = self.velocity_at(pos);
-        let len = v[0].hypot(v[1]);
+        let (_, len) = self.velocity_and_len_at(pos);
         if len < MIN_MOTION_BLUR_PX {
             1
         } else {
@@ -279,8 +283,7 @@ impl LayerMotionBlurDraw {
         let inside = |p: [f32; 2]| -> f32 {
             if p[0] >= x && p[0] < x + w && p[1] >= y && p[1] < y + h { 1.0 } else { 0.0 }
         };
-        let v = self.velocity_at(pos);
-        let len = v[0].hypot(v[1]);
+        let (v, len) = self.velocity_and_len_at(pos);
         if len < MIN_MOTION_BLUR_PX {
             return inside(pos);
         }
