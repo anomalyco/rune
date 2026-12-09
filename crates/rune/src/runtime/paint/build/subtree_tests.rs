@@ -565,8 +565,11 @@ fn gpu_subtree_capture_matches_full_frame_for_mask_linear_and_linear_blend() {
     use crate::color::srgb_decode;
     use crate::render::{Gpu, OFFSCREEN_FORMAT, OFFSCREEN_FORMAT_LINEAR, Offscreen, Renderer};
 
+    fn srgb_color(r: f32, g: f32, b: f32) -> Color {
+        Color { r: srgb_decode(r), g: srgb_decode(g), b: srgb_decode(b), a: 1.0 }
+    }
+
     let Some(gpu) = Gpu::test_headless() else { return };
-    let srgb_color = |r, g, b| Color { r: srgb_decode(r), g: srgb_decode(g), b: srgb_decode(b), a: 1.0 };
 
     for (srgb_blend, format, label) in [
         (true, OFFSCREEN_FORMAT, "srgb_blend"),
@@ -575,7 +578,7 @@ fn gpu_subtree_capture_matches_full_frame_for_mask_linear_and_linear_blend() {
         let scale = 2u32;
         let mut rt = Runtime::new(
             (),
-            move |_, _| {
+            |_, _| {
                 el().size(200.0, 120.0)
                     // Decoy live masked layer at instance index 0 with opposite vertical ramp.
                     .child(
