@@ -220,7 +220,7 @@ impl Renderer {
             effects: Vec::new(),
             backdrops: Vec::new(),
             backdrop_used: false,
-            backdrop_filter_backend: backdrop_blur::BackdropFilterBackend::Auto,
+            backdrop_filter_backend: super::BackdropFilterBackend::Auto,
             backdrop_blur: None,
             breakers: Default::default(),
             uber_check,
