@@ -482,7 +482,7 @@ impl RuntimeCore {
             self.sync_primary_pointer(pointer);
         }
         let start = self.frame.queue.len();
-        let dispatch = |rt: &mut Self| match phase {
+        let mut dispatch = |rt: &mut Self| match phase {
             TouchPhase::Started => rt.touch_down(app, id, x, y, time),
             TouchPhase::Moved => rt.touch_move(app, id, x, y, time),
             TouchPhase::Ended | TouchPhase::Cancelled => {
