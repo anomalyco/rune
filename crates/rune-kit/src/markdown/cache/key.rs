@@ -72,17 +72,7 @@ impl<'a> LookupKey<'a> {
     ) -> Self {
         let mut h = builder.build_hasher();
         write_src_bytes(&mut h, src.as_bytes());
-        Self::from_hasher(src, dialect, transform_id, h)
-    }
-
-    #[inline]
-    pub(super) fn from_hasher(
-        src: &'a str,
-        dialect: Dialect,
-        transform_id: Option<(u64, u64)>,
-        src_hasher: DefaultHasher,
-    ) -> Self {
-        let hash = finish_key_hash(src_hasher, dialect, transform_id);
+        let hash = finish_key_hash(h, dialect, transform_id);
         Self { src, dialect, transform_id, hash }
     }
 }

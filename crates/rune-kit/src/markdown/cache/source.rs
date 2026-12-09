@@ -28,10 +28,16 @@ use super::key::SOURCE_COPIED_BYTES;
 ///   to exact content-compare / full parsing.
 ///
 /// # Caller contract
-/// Within a single `(source_id, epoch)`, increasing `len` asserts that `src[..prev_len]` is
-/// byte-for-byte identical to the previous source presented for `(source_id, epoch)`. The caller
-/// must advance `epoch` whenever any byte before the previous end is rewritten, replaced,
-/// truncated, or refreshed from a snapshot.
+/// - **One `StreamSourceKey` per view:** assign a distinct `source_id` to each mounted view or
+///   pane so two views rendering different lengths of the same underlying buffer do not contend
+///   for the same cache slot.
+/// - **Append-only within an epoch:** within a single `(source_id, epoch)`, increasing `len`
+///   asserts that `src[..prev_len]` is byte-for-byte identical to the previous source presented
+///   for `(source_id, epoch)`. Advance `epoch` whenever any byte before the previous end is
+///   rewritten, replaced, truncated, or refreshed from a snapshot.
+/// - **Non-identity [`InputTransform`](super::super::InputTransform):** identity transforms stay
+///   on the incremental verified-append fast path; any transform that emits edits falls back
+///   cleanly to an exact full parse so cross-boundary edits remain bit-identical.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct StreamSourceKey {
     /// Stable document / session-part identity separating concurrent or interleaved streams.

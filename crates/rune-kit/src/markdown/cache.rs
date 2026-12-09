@@ -112,9 +112,11 @@ pub(super) struct Cache {
 impl Cache {
     fn new(bytes: usize) -> Self {
         rune::register_thread_rest_hook(rest_caches);
+        let verified_bytes = (bytes / 4).clamp(1, STREAM_BYTES);
+        let docs_bytes = bytes.saturating_sub(verified_bytes).max(1);
         Cache {
-            docs: Budget::with_gauge(bytes, &MARKDOWN_GAUGE),
-            verified: verified::VerifiedCache::new(verified::MAX_VERIFIED_ENTRIES, bytes),
+            docs: Budget::with_gauge(docs_bytes, &MARKDOWN_GAUGE),
+            verified: verified::VerifiedCache::new(verified::MAX_VERIFIED_ENTRIES, verified_bytes),
             recent: VecDeque::new(),
             max_len: 0,
             hash_builder: RandomState::new(),

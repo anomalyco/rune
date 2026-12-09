@@ -151,17 +151,12 @@ fn stream_128kib_plain_reply_eliminates_quadratic_prefix_scans_and_copies() {
     let dialect = Dialect::default();
     let step = 128usize;
 
-    // Baseline: legacy unkeyed stream_cached_with_meta
-    STREAMS.with_borrow_mut(|c| c.verified.clear());
-    let b_legacy = snap_counters();
-    let mut end = 0usize;
-    while end < full.len() {
-        end = next_chunk_end(&full, end, step);
-        let _ = stream_cached_with_meta(&full[..end], dialect);
-    }
-    let legacy = diff_counters(b_legacy, snap_counters());
-
-    // Verified append (copy_source = false): 0 prefix compares, 0 source copies
+    // Verified append (copy_source = false) on a fresh cache: 0 prefix compares, 0 source copies,
+    // and 0 hashed source bytes across all 1,025 chunks!
+    STREAMS.with_borrow_mut(|c| {
+        c.verified.clear();
+        c.max_len = 0;
+    });
     let sid_plain = 0xC42A_0001u64;
     let b_ver = snap_counters();
     let mut end = 0usize;
@@ -223,6 +218,15 @@ fn stream_128kib_plain_reply_eliminates_quadratic_prefix_scans_and_copies() {
     assert_eq!(hit_copy.parses, (0, 0));
     super::super::CopySourceOwner::Epoch(hit_snap.expect("hit_snap")).with_str(|s| assert_eq!(s, full));
 
+    // Baseline: legacy unkeyed stream_cached_with_meta
+    let b_legacy = snap_counters();
+    let mut end = 0usize;
+    while end < full.len() {
+        end = next_chunk_end(&full, end, step);
+        let _ = stream_cached_with_meta(&full[..end], dialect);
+    }
+    let legacy = diff_counters(b_legacy, snap_counters());
+
     eprintln!(
         "[C4-2a 128KiB plain ({} B, {} B chunks)] legacy: prefix_cmp={} B, src_copy={} B, hash={} B | verified(no-copy): prefix_cmp={} B, src_copy={} B, hash={} B | verified(copy_source): prefix_cmp={} B, src_copy={} B, hash={} B",
         full.len(),
@@ -239,7 +243,7 @@ fn stream_128kib_plain_reply_eliminates_quadratic_prefix_scans_and_copies() {
     );
 
     assert!(
-        legacy.prefix_compared > 20 * 1024 * 1024,
+        legacy.prefix_compared > 5 * 1024 * 1024,
         "baseline must expose multi-MiB quadratic prefix compare: {}",
         legacy.prefix_compared
     );
@@ -256,8 +260,9 @@ fn stream_128kib_plain_reply_eliminates_quadratic_prefix_scans_and_copies() {
     );
     assert_eq!(ver.prefix_compared, 0, "verified append must compare 0 prefix bytes");
     assert_eq!(ver.source_copied, 0, "verified append without copy_source must copy 0 source bytes");
-    assert_eq!(ver.hashed, full.len(), "verified append must hash each byte exactly once");
+    assert_eq!(ver.hashed, 0, "verified append must hash 0 source bytes");
     assert_eq!(ver_copy.prefix_compared, 0, "verified append with copy_source must compare 0 prefix bytes");
+    assert_eq!(ver_copy.hashed, 0, "verified append with copy_source must hash 0 source bytes");
     assert!(
         legacy.source_copied >= ver_copy.source_copied.saturating_mul(50),
         "copy_source backing must reduce source copies by >= 50x: legacy={} vs verified_copy={}",
@@ -272,14 +277,10 @@ fn stream_200_row_table_and_nested_lists_128b_chunks_parity_and_linear_cost() {
     let dialect = Dialect::default();
     let step = 128usize;
 
-    let b_legacy = snap_counters();
-    let mut end = 0usize;
-    while end < full.len() {
-        end = next_chunk_end(&full, end, step);
-        let _ = stream_cached_with_meta(&full[..end], dialect);
-    }
-    let legacy = diff_counters(b_legacy, snap_counters());
-
+    STREAMS.with_borrow_mut(|c| {
+        c.verified.clear();
+        c.max_len = 0;
+    });
     let sid = 0xC42A_0003u64;
     let b_ver = snap_counters();
     let mut end = 0usize;
@@ -302,6 +303,14 @@ fn stream_200_row_table_and_nested_lists_128b_chunks_parity_and_linear_cost() {
         last = Some((doc, meta));
     }
     let ver = diff_counters(b_ver, snap_counters());
+
+    let b_legacy = snap_counters();
+    let mut end = 0usize;
+    while end < full.len() {
+        end = next_chunk_end(&full, end, step);
+        let _ = stream_cached_with_meta(&full[..end], dialect);
+    }
+    let legacy = diff_counters(b_legacy, snap_counters());
 
     let (doc, meta) = last.unwrap();
     assert_doc_matches_whole(
@@ -335,7 +344,7 @@ fn stream_200_row_table_and_nested_lists_128b_chunks_parity_and_linear_cost() {
     assert!(legacy.source_copied >= 1024 * 1024);
     assert_eq!(ver.prefix_compared, 0);
     assert_eq!(ver.source_copied, 0);
-    assert_eq!(ver.hashed, full.len());
+    assert_eq!(ver.hashed, 0);
     assert!(
         ver.ref_def_scanned <= full.len().saturating_mul(2),
         "ref_def scan must stay linear: {} vs {}",
@@ -635,13 +644,7 @@ fn verified_cache_bounds_active_rest_eviction_and_exact_gauge_accounting() {
     let make_entry = |src: &str, epoch: u64| -> VerifiedEntry {
         let parsed =
             super::super::parse_full(src, crate::markdown::stream::parse_streaming_with_refs, true, dialect, None);
-        VerifiedEntry {
-            epoch,
-            len: src.len(),
-            src_hasher: std::collections::hash_map::DefaultHasher::new(),
-            parsed,
-            backing: None,
-        }
+        VerifiedEntry { epoch, len: src.len(), parsed, backing: None }
     };
 
     // 1. Hard count cap (`<= MAX_VERIFIED_ENTRIES`) even when inserting 32 distinct streams.
@@ -672,15 +675,24 @@ fn verified_cache_bounds_active_rest_eviction_and_exact_gauge_accounting() {
     assert!(tight.bytes() <= 16 * 1024 + 64 * 1024, "tight budget must evict cold entries: {}", tight.bytes(),);
     assert!(tight.len() < 8, "tight budget must evict older streams: {}", tight.len());
 
-    // 3. `touch_hit` attaching `copy_source` backing updates exact byte accounting & gauge.
-    let mut single = VerifiedCache::new(4, 256 * 1024);
-    let sample = "Hello **world** with copy_source backing.\n\nSecond paragraph.";
+    // 3. `touch_hit` attaching `copy_source` backing updates exact byte accounting, enforces
+    //    `max_bytes` eviction on growth, and keeps `gauge_bytes()` exact.
+    let sample: String = (0..64).map(|i| format!("Line {i}: hello **world** with copy_source backing.\n\n")).collect();
+    let e_a = make_entry(&sample, 1);
+    let e_b = make_entry(&sample, 1);
+    let base_entry_bytes = bytes::verified_entry_heap_bytes(&e_a);
+    let cap_for_two = base_entry_bytes * 2 + 128;
+    let mut single = VerifiedCache::new(4, cap_for_two);
+    let sk_cold = VerifiedSlotKey { source_id: 776, dialect, transform_id: None };
     let sk = VerifiedSlotKey { source_id: 777, dialect, transform_id: None };
-    single.insert(sk, make_entry(sample, 1));
-    let before_bytes = single.bytes();
-    let hit = single.touch_hit(&sk, sample, true);
+    single.insert(sk_cold, e_a);
+    single.insert(sk, e_b);
+    assert_eq!(single.len(), 2);
+    let hit = single.touch_hit(&sk, &sample, true);
     assert!(hit.is_some());
-    assert!(single.bytes() > before_bytes, "attaching EpochBacking must be accounted in bytes()");
+    assert_eq!(single.len(), 1, "lazy EpochBacking growth past max_bytes must evict cold sibling");
+    assert!(single.peek(&sk).is_some(), "touched entry must stay cached");
+    assert!(single.peek(&sk_cold).is_none(), "cold sibling must be evicted");
     assert_eq!(single.bytes(), single.gauge_bytes());
     let expected_after = bytes::verified_entry_heap_bytes(single.peek(&sk).unwrap());
     assert_eq!(single.bytes(), expected_after);

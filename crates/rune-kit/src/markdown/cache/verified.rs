@@ -9,14 +9,12 @@
 use std::cell::RefCell;
 use std::cmp::Ordering;
 use std::collections::HashMap;
-use std::collections::hash_map::DefaultHasher;
-use std::hash::BuildHasher;
 use std::rc::Rc;
 
 use super::super::{Dialect, InputTransform, ParsedDoc};
 #[cfg(test)]
 use super::REPARSED_BLOCKS;
-use super::key::{CacheLookup, LookupKey, write_src_bytes};
+use super::key::CacheLookup;
 use super::source::{CopySourceSnap, EpochBacking, StreamSourceKey};
 use super::{
     CACHE, Cache, Chunks, Doc, ExtendPlan, MARKDOWN_GAUGE, Meta, Parsed, STREAMS, bytes, cached_in,
@@ -88,7 +86,6 @@ pub(super) fn resolve_stream(existing: Option<(u64, usize)>, key: StreamSourceKe
 pub(super) struct VerifiedEntry {
     pub(super) epoch: u64,
     pub(super) len: usize,
-    pub(super) src_hasher: DefaultHasher,
     pub(super) parsed: Parsed,
     /// Optional append-only backing populated only when `copy_source` is requested on a borrowed
     /// streaming source, so `selection_copy` snapshots stay `O(delta)` amortized without copying
@@ -146,29 +143,40 @@ impl VerifiedCache {
         need_copy_backing: bool,
     ) -> Option<(Doc, Meta, Chunks, Option<CopySourceSnap>)> {
         let now = rune::commit_generation();
-        let slot = self.map.get_mut(key)?;
-        self.clock += 1;
-        slot.used = self.clock;
-        slot.commit = now;
-        let snap = if need_copy_backing {
-            let backing = match &slot.entry.backing {
-                Some(b) if b.borrow().buf.len() >= src.len() => Rc::clone(b),
-                _ => {
-                    let b = EpochBacking::from_str(src);
-                    slot.entry.backing = Some(Rc::clone(&b));
-                    let new_bytes = bytes::verified_entry_heap_bytes(&slot.entry);
-                    self.bytes = self.bytes.saturating_sub(slot.bytes) + new_bytes;
-                    slot.bytes = new_bytes;
-                    b
-                }
+        let (doc, meta, chunks, snap, grew) = {
+            let slot = self.map.get_mut(key)?;
+            self.clock += 1;
+            slot.used = self.clock;
+            slot.commit = now;
+            let mut grew = false;
+            let snap = if need_copy_backing {
+                let backing = match &slot.entry.backing {
+                    Some(b) if b.borrow().buf.len() >= src.len() => Rc::clone(b),
+                    _ => {
+                        let b = EpochBacking::from_str(src);
+                        slot.entry.backing = Some(Rc::clone(&b));
+                        let new_bytes = bytes::verified_entry_heap_bytes(&slot.entry);
+                        self.bytes = self.bytes.saturating_sub(slot.bytes) + new_bytes;
+                        slot.bytes = new_bytes;
+                        grew = true;
+                        b
+                    }
+                };
+                Some(CopySourceSnap::new(&backing, src.len()))
+            } else {
+                None
             };
-            Some(CopySourceSnap::new(&backing, src.len()))
-        } else {
-            None
+            (
+                slot.entry.parsed.doc.clone(),
+                slot.entry.parsed.meta.clone(),
+                slot.entry.parsed.chunks.clone(),
+                snap,
+                grew,
+            )
         };
-        let doc = slot.entry.parsed.doc.clone();
-        let meta = slot.entry.parsed.meta.clone();
-        let chunks = slot.entry.parsed.chunks.clone();
+        if grew && self.bytes > self.max_bytes {
+            self.evict(now, *key);
+        }
         self.sync_gauge();
         Some((doc, meta, chunks, snap))
     }
@@ -349,7 +357,7 @@ enum BorrowOutcome {
     Hit((Doc, Meta, Chunks, Option<CopySourceSnap>)),
     InvalidProof,
     Extend { entry: VerifiedEntry, prev_len: usize, plan: Option<ExtendPlan> },
-    Fresh { docs_hit: Option<Parsed>, src_hasher: DefaultHasher },
+    Fresh { docs_hit: Option<Parsed> },
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -374,43 +382,39 @@ fn cached_verified_in(
                 if let Some(hit) = c.verified.touch_hit(&slot_key, src, need_copy_backing) {
                     BorrowOutcome::Hit(hit)
                 } else {
-                    let mut h = c.hash_builder.build_hasher();
-                    write_src_bytes(&mut h, src.as_bytes());
-                    BorrowOutcome::Fresh { docs_hit: None, src_hasher: h }
+                    BorrowOutcome::Fresh { docs_hit: None }
                 }
             }
             StreamResolution::VerifiedAppend { prev_len } => {
                 if let Some(entry) = c.verified.take(&slot_key) {
                     // Only attempt incremental extension when the prior parse was not rewritten by
-                    // a non-identity `InputTransform`.
+                    // a non-identity `InputTransform`. Pass `false` for `has_transform` because
+                    // `ExtendPlan::DeepTail` falls back straight to `parse_full` on non-identity
+                    // edits and does not use `cut_fallback`.
                     let plan = if entry.parsed.edited {
                         None
                     } else {
                         let allow_deep_tail = streaming;
                         let allow_table_tail = transform.is_none();
-                        let has_transform = transform.is_some();
-                        plan_extend(&entry.parsed, prev_len, src, allow_deep_tail, allow_table_tail, has_transform)
+                        plan_extend(&entry.parsed, prev_len, src, allow_deep_tail, allow_table_tail, false)
                     };
                     BorrowOutcome::Extend { entry, prev_len, plan }
                 } else {
-                    let mut h = c.hash_builder.build_hasher();
-                    write_src_bytes(&mut h, src.as_bytes());
-                    BorrowOutcome::Fresh { docs_hit: None, src_hasher: h }
+                    BorrowOutcome::Fresh { docs_hit: None }
                 }
             }
             StreamResolution::Miss | StreamResolution::EpochMismatch | StreamResolution::ShorterPrefix => {
                 // Drop any stale verified slot (leaving earlier `CopySourceSnap`s immutable).
                 let _ = c.verified.take(&slot_key);
-                let mut h = c.hash_builder.build_hasher();
-                write_src_bytes(&mut h, src.as_bytes());
-                // Check exact content-compare cache before doing a full parse.
+                // Probe the exact content-compare cache only when an entry of this length can
+                // exist, avoiding hashing `src` on guaranteed misses.
                 let docs_hit = if src.len() <= c.max_len {
-                    let lookup = LookupKey::from_hasher(src, dialect, transform_id, h.clone());
+                    let lookup = c.lookup_key(src, dialect, transform_id);
                     c.docs.get(&lookup as &dyn CacheLookup).cloned()
                 } else {
                     None
                 };
-                BorrowOutcome::Fresh { docs_hit, src_hasher: h }
+                BorrowOutcome::Fresh { docs_hit }
             }
         }
     });
@@ -422,8 +426,6 @@ fn cached_verified_in(
             (doc, meta, chunks, None)
         }
         BorrowOutcome::Extend { mut entry, prev_len, plan } => {
-            // Hash only the appended delta in `O(delta)` (zero full-prefix `starts_with`!).
-            write_src_bytes(&mut entry.src_hasher, &src.as_bytes()[prev_len..]);
             let (backing, snap) = if need_copy_backing {
                 let b = match entry.backing.take() {
                     Some(b) if b.borrow().buf.len() == prev_len => {
@@ -482,12 +484,11 @@ fn cached_verified_in(
                 .unwrap_or_else(|| parse_full(src, parse, streaming, dialect, transform));
 
             let out = (parsed.doc.clone(), parsed.meta.clone(), parsed.chunks.clone(), snap);
-            let next_entry =
-                VerifiedEntry { epoch: key.epoch, len: src.len(), src_hasher: entry.src_hasher, parsed, backing };
+            let next_entry = VerifiedEntry { epoch: key.epoch, len: src.len(), parsed, backing };
             tls.with_borrow_mut(|c| c.verified.insert(slot_key, next_entry));
             out
         }
-        BorrowOutcome::Fresh { docs_hit, src_hasher } => {
+        BorrowOutcome::Fresh { docs_hit } => {
             let parsed = docs_hit.unwrap_or_else(|| parse_full(src, parse, streaming, dialect, transform));
             let (backing, snap) = if need_copy_backing {
                 let b = EpochBacking::from_str(src);
@@ -497,7 +498,7 @@ fn cached_verified_in(
                 (None, None)
             };
             let out = (parsed.doc.clone(), parsed.meta.clone(), parsed.chunks.clone(), snap);
-            let next_entry = VerifiedEntry { epoch: key.epoch, len: src.len(), src_hasher, parsed, backing };
+            let next_entry = VerifiedEntry { epoch: key.epoch, len: src.len(), parsed, backing };
             tls.with_borrow_mut(|c| c.verified.insert(slot_key, next_entry));
             out
         }
