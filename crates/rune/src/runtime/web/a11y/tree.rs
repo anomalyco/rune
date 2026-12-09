@@ -82,7 +82,7 @@ impl RuntimeCore {
                 Some(m) => !n.inert && m.visible(j),
                 None => self.allowed(j),
             };
-            if !modal_ok || self.subtree_exiting(j) || n.vis.opacity <= 0.01
+            if !modal_ok || n.hidden || self.subtree_exiting(j) || n.vis.opacity <= 0.01
                 || (j > root && (n.a11y.hidden || n.handlers.on_press.is_some() || n.role() == "button" || roles::web_control_role(n.role()).is_some()))
             {
                 j = if j > root { self.subtree_end(j).min(end) } else { j + 1 };
@@ -162,7 +162,7 @@ impl RuntimeCore {
             {
                 // Non-modal ancestors holding an open modal or kept popup trigger are entered
                 // silently; everything else outside the modal is omitted.
-                if !n.inert && !self.subtree_exiting(i) && n.vis.opacity > 0.01 && !n.a11y.hidden && mask.ancestor[i] {
+                if !n.inert && !n.hidden && !self.subtree_exiting(i) && n.vis.opacity > 0.01 && !n.a11y.hidden && mask.ancestor[i] {
                     i += 1;
                 } else {
                     i = end;
@@ -170,7 +170,7 @@ impl RuntimeCore {
                 last_flow_parent = None;
                 continue;
             }
-            if n.inert || self.subtree_exiting(i) || n.vis.opacity <= 0.01 || n.a11y.hidden
+            if n.inert || n.hidden || self.subtree_exiting(i) || n.vis.opacity <= 0.01 || n.a11y.hidden
                 || n.role() == "list-marker"
                 || crate::runtime::commit::inline::is_elided_inline_child(&self.tree.nodes, i)
             {

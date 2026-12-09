@@ -593,4 +593,13 @@ impl RuntimeCore {
         self.paint.fast.last_build_interaction = build_changed;
         build_changed
     }
+
+    #[inline]
+    pub(super) fn skip_hidden_paint_node(&mut self, i: usize, mut pinh: Inh) {
+        pinh.set_anchor_hidden(true);
+        self.paint.inh_scratch[i] = pinh;
+        self.paint.drawn[i] = [0.0; 4];
+        self.paint.seen[i] = false;
+        self.keep_painted(i, false, None);
+    }
 }

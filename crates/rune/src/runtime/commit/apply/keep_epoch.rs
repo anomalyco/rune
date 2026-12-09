@@ -603,7 +603,7 @@ fn same_node(
     let Node {
         id, path: _, key, text_node,
         handlers, cold, vis, hover_within, target: _, local, inset, motion,
-        taffy: _, epoch: _, flags, parent_idx: _, role_tag, vis_flags, inert, selection_off, flow,
+        taffy: _, epoch: _, flags, parent_idx: _, role_tag, vis_flags, hidden, inert, selection_off, flow,
     } = new;
 
     // Moved stubs and text inputs never count as unchanged.
@@ -616,6 +616,7 @@ fn same_node(
         || old.role_tag != *role_tag
         || !old.flags.same_for_epoch(*flags)
         || old.vis_flags != *vis_flags
+        || old.hidden != *hidden
         || old.inert != *inert
         || old.selection_off != *selection_off
         || old.flow != *flow

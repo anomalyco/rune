@@ -20,6 +20,7 @@ mod fold_glide;
 mod glyph_replay;
 mod group_member;
 mod group_opacity;
+mod hidden;
 mod hold_layout;
 mod hover_scale;
 mod icon_anim_fps;

@@ -498,7 +498,8 @@ fn node_geom_hash(view: SemanticView<'_>, i: usize, n: &Node, modal_mask: Option
         | (u16::from(view.allowed(i)) << 5)
         | (u16::from(modal_mask.is_some() && view.is_scoped_modal(i)) << 6)
         | (u16::from(n.text_cut(view.scale())) << 7)
-        | (u16::from(n.target == [0.0; 4]) << 8);
+        | (u16::from(n.target == [0.0; 4]) << 8)
+        | (u16::from(n.hidden) << 9);
     flags.hash(&mut h);
     h.finish()
 }
@@ -525,7 +526,7 @@ fn step_child_inh(view: SemanticView<'_>, p: usize, up: &InhState, post: Walk, s
         walk: cw,
         anc_a11y_disabled,
         anc_focus_disabled: up.anc_focus_disabled || pn.focus.disabled,
-        anc_invisible: up.anc_invisible || pn.inert || pn.vis.opacity <= 0.0,
+        anc_invisible: up.anc_invisible || pn.inert || pn.hidden || pn.vis.opacity <= 0.0,
         anc_exiting: up.anc_exiting || view.is_exiting(pn.id),
         anc_read_only: up.anc_read_only || pn.a11y.more.as_ref().is_some_and(|m| m.read_only),
         anc_secondary_press,

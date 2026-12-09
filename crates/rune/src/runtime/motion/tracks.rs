@@ -514,7 +514,7 @@ impl MotionState {
         if any_loop || !self.loops.is_empty() {
             for n in nodes {
                 let t = if time_scaled { scene.store().node_time(n.id) } else { t };
-                if let Some(&spec) = n.looping.as_deref() {
+                if !n.hidden && let Some(&spec) = n.looping.as_deref() {
                     let times = n.cold.get().and_then(|c| c.loop_times);
                     let start = self.loop_start(scene, n.id, t);
                     let track = self.loops.entry(n.id).and_modify(|l| { l.retime_with_times(spec, times, t); l.enabled(true, t); })
@@ -548,17 +548,15 @@ impl MotionState {
         reduced_motion: bool,
     ) {
         for (id, track) in &self.loops {
+            let Some(n) = node_index.get(id).map(|&i| &nodes[i]) else { continue };
+            if n.hidden { continue; }
             let now = scene.store().node_time(*id);
-            if let Some([x, y]) = track.offset(now, reduced_motion)
-                && let Some(n) = node_index.get(id).map(|&i| &nodes[i])
-            {
+            if let Some([x, y]) = track.offset(now, reduced_motion) {
                 let offset = rune_motion::Vec2::new(x * n.local.w, y * n.local.h);
                 if scene.get(*id, prop::OFFSET) != Some(offset) {
                     scene.set(*id, prop::OFFSET, offset);
                 }
-            } else if let Some(([x, y], turn)) = track.motion(now, reduced_motion)
-                && let Some(n) = node_index.get(id).map(|&i| &nodes[i])
-            {
+            } else if let Some(([x, y], turn)) = track.motion(now, reduced_motion) {
                 let playing = track.active(now);
                 let live = |p: crate::live::Property| n.live.iter().any(|b| b.property == p);
                 if !live(crate::live::Property::Offset) {
@@ -1027,7 +1025,7 @@ impl RuntimeCore {
         let lists = self.node_lists();
         for &i in &lists.scrolls {
             let Some(sp) = self.tree.nodes[i].scroll else { continue };
-            if self.subtree_exiting(i) { continue; }
+            if self.tree.nodes[i].hidden || self.subtree_exiting(i) { continue; }
             let id = self.tree.nodes[i].id;
             let axes = self.tree.nodes[i].scroll_axes;
             if axes.x() { moving |= self.step_scroll_x(i, dt, catch_up); }

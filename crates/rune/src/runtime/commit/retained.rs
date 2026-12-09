@@ -257,6 +257,7 @@ impl Measurement<'_> {
             let direct_in_growth = container.in_row() == RowLayout::Free
                 && container.parent().is_some_and(|p| self.nodes[p].growth.is_some());
             if direct_in_growth
+                || container.hidden
                 || container.scroll.is_some()
                 || container.growth.is_some()
                 || container.virtual_list()
@@ -667,7 +668,7 @@ impl Measurement<'_> {
         if bounds_ok && (!self.virtuals.is_empty() || !self.virtual_items.is_empty()) {
             let saved_scrolls = self.scrolls.clone();
             let saved_touch = *self.touch_scroll;
-            if self.measure_virtuals(&nodes, false, None) || self.windows_move() {
+            if self.measure_virtuals(&nodes, false, None) || self.windows_move(&nodes) {
                 *self.scrolls = saved_scrolls;
                 *self.touch_scroll = saved_touch;
                 bounds_ok = false;

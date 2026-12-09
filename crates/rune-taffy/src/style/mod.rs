@@ -129,6 +129,17 @@ fn rect_is_auto_lpa(r: &Rect<LengthPercentageAuto>) -> bool {
 }
 
 #[inline(always)]
+fn has_grid_container_fields(s: &Style) -> bool {
+    !s.grid_template_rows.is_empty()
+        || !s.grid_template_columns.is_empty()
+        || !s.grid_auto_rows.is_empty()
+        || !s.grid_auto_columns.is_empty()
+        || s.grid_template_areas.is_some()
+        || !s.grid_template_column_names.is_empty()
+        || !s.grid_template_row_names.is_empty()
+}
+
+#[inline(always)]
 fn has_cold_fields(s: &Style) -> bool {
     s.display == Display::Grid
         || s.aspect_ratio.is_some()
@@ -148,13 +159,7 @@ fn has_cold_fields(s: &Style) -> bool {
         || s.grid_auto_flow != GridAutoFlow::Row
         || s.grid_row != Line { start: GridPlacement::Auto, end: GridPlacement::Auto }
         || s.grid_column != Line { start: GridPlacement::Auto, end: GridPlacement::Auto }
-        || !s.grid_template_rows.is_empty()
-        || !s.grid_template_columns.is_empty()
-        || !s.grid_auto_rows.is_empty()
-        || !s.grid_auto_columns.is_empty()
-        || s.grid_template_areas.is_some()
-        || !s.grid_template_column_names.is_empty()
-        || !s.grid_template_row_names.is_empty()
+        || has_grid_container_fields(s)
 }
 
 #[inline(always)]
@@ -474,6 +479,11 @@ impl CompactStyle {
     #[inline(always)]
     pub fn display(&self) -> Display {
         decode_display(self.mode_flags)
+    }
+
+    #[inline(always)]
+    pub const fn is_hidden(&self) -> bool {
+        (self.mode_flags & MODE_DISPLAY_MASK) == encode_display(Display::None)
     }
 
     #[inline(always)]

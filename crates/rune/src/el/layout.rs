@@ -208,6 +208,36 @@ impl El {
         self.style.set_height(Dimension::fit_content());
         self
     }
+    /// Hides this element and its entire subtree without unmounting it (like CSS `display: none`
+    /// with retained state).
+    ///
+    /// When `hidden` is `true`:
+    /// - **Layout:** takes zero space (`0×0`) and is excluded from parent flex/grid flow and gaps.
+    /// - **State retention:** keeps the element and its descendants mounted so scroll offsets,
+    ///   [`memo`](crate::memo) caches, virtual list row measurements, and text-field state survive
+    ///   `hidden(true) -> hidden(false)` without cold rebuilds.
+    /// - **Paint, input, focus, and accessibility:** emits zero paint instances, pauses running
+    ///   loops and native views, blocks pointer hit-testing and text selection, removes the subtree
+    ///   from Tab order (blurring any focus currently inside it), and omits it from AccessKit, the
+    ///   web accessibility mirror, and static HTML export.
+    /// - **Reveal:** setting `hidden(false)` snaps the subtree directly to its restored rect
+    ///   instead of springing in from `0×0`, while visible siblings still reflow with their own
+    ///   [`El::motion`].
+    ///
+    /// Use [`El::a11y_hidden`] to hide decorative elements only from assistive technology while
+    /// still painting them, or [`El::inert`] to keep an element laid out and painted while making
+    /// it non-interactive.
+    #[inline]
+    pub fn hidden(mut self, hidden: bool) -> Self {
+        self.set_hidden(hidden);
+        self
+    }
+    /// [`El::hidden`] in place.
+    #[inline]
+    pub fn set_hidden(&mut self, hidden: bool) -> &mut Self {
+        self.style.set_hidden(hidden);
+        self
+    }
 }
 
 /// One track of an [`El::grid_columns`] or [`El::grid_rows`] grid: given its `share` of the
