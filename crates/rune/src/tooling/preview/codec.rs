@@ -556,7 +556,7 @@ fn security_from_json(obj: &Map<String, Value>) -> Result<SecurityPolicy, String
             let h = as_object(v, &format!("security.recommended_headers[{i}]"))?;
             Ok((req_str(h, "name")?, req_str(h, "value")?))
         })
-        .collect::<Result<Vec<_>, _>>()?;
+        .collect::<Result<Vec<_>, String>>()?;
     Ok(SecurityPolicy {
         meta_csp: req_str(obj, "meta_csp")?,
         frame_csp: req_str(obj, "frame_csp")?,
