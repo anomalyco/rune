@@ -15,15 +15,14 @@ fn register_font(ts: &mut TextSystem, bytes: Vec<u8>) {
     ts.fallbacks.clear_color_family_cache();
 }
 
-fn shaped_run_families(ts: &mut TextSystem, text: &str, spans: &[Span], style: TextStyle) -> Vec<(String, String)> {
-    let layout = ts.layout_rich(text, spans, style, 2.0, None);
+fn layout_run_families(ts: &TextSystem, text: &str, layout: &parley::Layout<crate::Ink>) -> Vec<(String, String)> {
     let mut out = Vec::new();
     for line in layout.lines() {
         for item in line.items() {
             if let PositionedLayoutItem::GlyphRun(gr) = item {
                 let run = gr.run();
                 let slice = text.get(run.text_range()).unwrap_or_default().to_owned();
-                let fam = family_name_of_blob(ts, run.font().data.as_ref(), run.font().index);
+                let fam = family_name_of_blob(run.font().data.as_ref(), run.font().index);
                 for g in gr.glyphs() {
                     assert_ne!(g.id, 0, "unexpected .notdef in {slice:?} ({fam})");
                 }
@@ -31,10 +30,16 @@ fn shaped_run_families(ts: &mut TextSystem, text: &str, spans: &[Span], style: T
             }
         }
     }
+    let _ = ts;
     out
 }
 
-fn family_name_of_blob(ts: &mut TextSystem, bytes: &[u8], index: u32) -> String {
+fn shaped_run_families(ts: &mut TextSystem, text: &str, spans: &[Span], style: TextStyle) -> Vec<(String, String)> {
+    let layout = ts.layout_rich(text, spans, style, 2.0, None);
+    layout_run_families(ts, text, &layout)
+}
+
+fn family_name_of_blob(bytes: &[u8], index: u32) -> String {
     use skrifa::MetadataProvider;
     use skrifa::string::StringId;
     if let Ok(face) = skrifa::FontRef::from_index(bytes, index) {
@@ -47,15 +52,14 @@ fn family_name_of_blob(ts: &mut TextSystem, bytes: &[u8], index: u32) -> String 
             }
         }
     }
-    let _ = ts;
     String::new()
 }
 
 #[test]
-fn routes_keyboard_symbols_while_keeping_fe0f_emoji_on_emoji_route() {
-    let text = "Press ⌘⇧K or ↩, not ↩\u{FE0F} or ⏏\u{FE0F}, then Esc ⎋ ⇥ ←→↑↓";
+fn routes_keyboard_symbols_with_fe0e_attached_and_excludes_plain_arrows() {
+    let text = "Press ⌘⇧K, ↩\u{FE0E}, ⏏\u{FE0E}, not ↩\u{FE0F} or ⏏\u{FE0F}, then ⎋ ⇥ A → B ←↑↓↖↘";
     let got = fallback::routes(text);
-    for sym in ["⌘⇧", "↩", "⎋", "⇥", "←→↑↓"] {
+    for sym in ["⌘⇧", "↩\u{FE0E}", "⏏\u{FE0E}", "⎋", "⇥"] {
         let start = text.find(sym).unwrap();
         let end = start + sym.len();
         assert!(
@@ -71,15 +75,21 @@ fn routes_keyboard_symbols_while_keeping_fe0f_emoji_on_emoji_route() {
             "expected {emo:?} ({start}..{end}) on Route::Emoji, got {got:?}",
         );
     }
+    for arrow in ['←', '→', '↑', '↓', '↖', '↘'] {
+        let start = text.find(arrow).unwrap();
+        let end = start + arrow.len_utf8();
+        assert!(
+            !got.iter().any(|(r, _)| r.start < end && start < r.end),
+            "plain arrow {arrow:?} must not be routed: {got:?}",
+        );
+    }
 }
 
 #[test]
-fn fixed_pitch_code_font_with_keyboard_symbols_yields_to_proportional_ui_face() {
-    // Synthetic fixed-pitch font (cloned from IBM Plex Mono, `post.isFixedPitch = 1`) that maps
-    // every keyboard symbol plus ASCII so without `Route::Keyboard` it would steal `⌘⇧K › Chrome`.
+fn inline_code_routes_dedicated_key_glyphs_while_grids_mono_named_and_arrows_stay_put() {
     let mut mapped: Vec<char> = (' '..='~').collect();
     mapped.extend([
-        '›', '⌘', '⇧', '⌥', '⌃', '⏎', '↩', '↵', '⌫', '⌦', '⎋', '⇥', '⇪', '←', '→', '↑', '↓',
+        '›', '⌘', '⇧', '⌥', '⌃', '⏎', '↩', '↵', '⌫', '⌦', '⎋', '⇥', '⇪', '←', '→', '↑', '↓', '↖', '↘',
     ]);
     let fake_mono = make_test_font("NarrowMono", &mapped, false);
 
@@ -87,66 +97,101 @@ fn fixed_pitch_code_font_with_keyboard_symbols_yields_to_proportional_ui_face() 
     register_font(&mut ts, fake_mono);
     ts.apply_families("Inter", "NarrowMono");
 
-    let text = "Open ⌘⇧K › Composer chrome and press ⏎ ⌫ ⎋ ⇥ ← → ↑ ↓";
-    let code_end = "Open ⌘⇧K › Composer chrome".len();
+    let text = "Open ⌘⇧K › Chrome → next and press ⏎ ⌫ ⎋ ⇥ ← → ↑ ↓";
+    let code_end = "Open ⌘⇧K › Chrome → next".len();
     let code_span = [Span::new(5, code_end).mono()];
     let runs = shaped_run_families(&mut ts, text, &code_span, TextStyle::new(14.0, 400.0));
-
-    // ASCII letters inside the mono span still use `NarrowMono`, while keyboard glyphs never do.
     assert!(
-        runs.iter().any(|(s, fam)| s.contains("K › Composer chrome") && fam == "NarrowMono"),
-        "mono span ASCII should stay in NarrowMono: {runs:?}",
+        runs.iter().any(|(s, fam)| s.contains("K › Chrome → next") && fam == "NarrowMono"),
+        "mono span ASCII and plain arrow should stay in NarrowMono: {runs:?}",
     );
-    for sym in ['⌘', '⇧', '⏎', '⌫', '⎋', '⇥', '←', '→', '↑', '↓'] {
+    for sym in ['⌘', '⇧', '⏎', '⌫', '⎋', '⇥'] {
         for (slice, fam) in runs.iter().filter(|(s, _)| s.contains(sym)) {
             assert_ne!(
                 fam, "NarrowMono",
-                "keyboard symbol {sym:?} in {slice:?} must not shape with fixed-pitch NarrowMono: {runs:?}",
+                "dedicated keyboard symbol {sym:?} in {slice:?} must yield to UI face: {runs:?}",
             );
         }
     }
+    for arrow in ['←', '↑', '↓'] {
+        let fam = &runs.iter().find(|(s, _)| s.contains(arrow)).unwrap().1;
+        assert_eq!(fam, "Inter", "prose arrow {arrow:?} must stay in Inter: {runs:?}");
+    }
 
-    // Even a top-level `Family::Mono` style or an explicit `SpanStyle::family(Named("NarrowMono"))`
-    // routes keyboard symbols away from the fixed-pitch font.
-    let mono_runs = shaped_run_families(
+    let mono_runs = shaped_run_families(&mut ts, "⌘⇧K ⌥⌘K ⌘⏎ ←→", &[], TextStyle::new(13.0, 400.0).mono());
+    assert!(
+        mono_runs.iter().all(|(_, fam)| fam == "NarrowMono"),
+        "top-level Family::Mono must stay strictly in NarrowMono: {mono_runs:?}",
+    );
+
+    let grid_spans = [Span::new(0, "⌘⇧K ⏎".len()).mono()];
+    let grid_input = TextInput::plain("⌘⇧K ⏎", &grid_spans, TextStyle::new(13.0, 400.0));
+    let grid_laid = ts.layout_grid_spec(&grid_input, 2.0, None, parley::Alignment::Start);
+    let grid_runs = layout_run_families(&ts, "⌘⇧K ⏎", &grid_laid);
+    assert!(
+        grid_runs.iter().all(|(_, fam)| fam == "NarrowMono"),
+        "layout_grid_spec must never override fixed-pitch font: {grid_runs:?}",
+    );
+
+    let named_runs = shaped_run_families(
         &mut ts,
-        "⌘⇧K ⌥⌘K ⌘⏎",
+        "⌘⇧K",
         &[],
-        TextStyle::new(13.0, 400.0).mono(),
+        TextStyle { family: Family::Named("NarrowMono"), ..TextStyle::new(14.0, 400.0) },
     );
     assert!(
-        mono_runs.iter().any(|(s, fam)| s.contains('K') && fam == "NarrowMono"),
-        "top-level mono ASCII should stay in NarrowMono: {mono_runs:?}",
+        named_runs.iter().all(|(_, fam)| fam == "NarrowMono"),
+        "Family::Named must not be overridden: {named_runs:?}",
     );
-    for sym in ['⌘', '⇧', '⌥', '⏎'] {
-        for (slice, fam) in mono_runs.iter().filter(|(s, _)| s.contains(sym)) {
-            assert_ne!(
-                fam, "NarrowMono",
-                "top-level mono keyboard symbol {sym:?} in {slice:?} must bypass NarrowMono: {mono_runs:?}",
-            );
-        }
-    }
 
-    let span_styles = [SpanStyle::new(0, "⌘⇧K".len()).family(SpanFamily::Named("NarrowMono".into()))];
-    let mut spec = TextInput::plain("⌘⇧K", &[], TextStyle { family: Family::Sans, ..TextStyle::new(14.0, 400.0) });
+    let cmd_len = '⌘'.len_utf8();
+    let span_styles = [SpanStyle::new(0, cmd_len).family(SpanFamily::Named("NarrowMono".into()))];
+    let mut spec = TextInput::plain("⌘⇧K", &[], TextStyle::new(14.0, 400.0));
     spec.span_styles = &span_styles;
     let laid = ts.layout_input(&spec, 2.0, None, parley::Alignment::Start, crate::Keep::Owned);
-    for line in laid.lines() {
-        for item in line.items() {
-            if let PositionedLayoutItem::GlyphRun(gr) = item {
-                let slice = &"⌘⇧K"[gr.run().text_range()];
-                let fam = family_name_of_blob(&mut ts, gr.run().font().data.as_ref(), gr.run().font().index);
-                if slice.contains('⌘') || slice.contains('⇧') {
-                    assert_ne!(fam, "NarrowMono", "SpanFamily::Named mono must not steal {slice:?}");
-                }
-            }
-        }
-    }
+    let split_runs = layout_run_families(&ts, "⌘⇧K", &laid);
+    let cmd_fam = &split_runs.iter().find(|(s, _)| s.contains('⌘')).unwrap().1;
+    let shift_fam = &split_runs.iter().find(|(s, _)| s.contains('⇧')).unwrap().1;
+    assert_eq!(cmd_fam, "NarrowMono", "SpanFamily::Named must keep NarrowMono for ⌘: {split_runs:?}");
+    assert_ne!(shift_fam, "NarrowMono", "unlabelled ⇧ beside SpanFamily::Named should still route: {split_runs:?}");
+}
+
+#[test]
+fn monospace_only_symbol_fallback_does_not_loop_or_load_math() {
+    let mono_sym = make_test_font("MonoSymFallback", &[' ', '⌤'], false);
+    let mut ts = TextSystem::new_local(&[], ("Inter", "IBM Plex Mono"));
+    register_font(&mut ts, mono_sym);
+    ts.fallbacks.symbols = true;
+    ts.symbol_families.push("MonoSymFallback");
+
+    let style = TextStyle::new(14.0, 400.0);
+    let _ = ts.layout_rich("Press ⌤ and ⇥", &[], style, 1.0, None);
+    assert!(ts.fallbacks.asked.is_empty(), "covered monospace fallback must not query platform fallback: {:?}", ts.fallbacks.asked);
+    assert!(ts.math.is_none(), "keyboard symbol covered by symbol/sans fallback must not load math");
+
+    let cov_ids = ts.keyboard_coverage_ids(false);
+    let mut cov = super::coverage::FamilyCoverage::from_ids(cov_ids, parley::fontique::Attributes::default());
+    assert!(cov.covers(&mut ts.font_cx, '⌤'), "keyboard_coverage_ids must include loaded monospace symbol fallback");
+    assert!(cov.covers(&mut ts.font_cx, '⇥'), "keyboard_coverage_ids must include Inter for ⇥");
 }
 
 #[cfg(target_os = "macos")]
 #[test]
-fn macos_shapes_keyboard_symbols_with_sf_pro_across_prose_and_code_without_apple_symbols_shift() {
+fn macos_plain_arrows_and_non_sf_key_symbols_do_not_eagerly_load_symbol_families() {
+    let mut ts = TextSystem::new_local(&[], ("Inter", "IBM Plex Mono"));
+    assert!(!ts.fallbacks.symbols);
+    let style = TextStyle::new(14.0, 400.0);
+    let runs = shaped_run_families(&mut ts, "A → B ← C ↑ D ↓ E ↖ F ↘ ⇥ ↩ ↵", &[], style);
+    assert!(
+        !ts.fallbacks.symbols,
+        "plain arrows and Inter-covered non-SF symbols must not eagerly load SYMBOL_FAMILIES on frame 0",
+    );
+    assert!(runs.iter().all(|(_, fam)| fam == "Inter"), "expected all glyphs in Inter: {runs:?}");
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn macos_shapes_keyboard_symbols_with_sf_pro_across_prose_and_inline_code() {
     let mut mapped: Vec<char> = (' '..='~').collect();
     mapped.extend(['›', '⌘', '⇧', '⌥', '⌃', '⏎', '⌫', '⌦', '⎋', '⇥', '⇪', '←', '→', '↑', '↓']);
     let fake_mono = make_test_font("NarrowMono", &mapped, false);
@@ -156,16 +201,12 @@ fn macos_shapes_keyboard_symbols_with_sf_pro_across_prose_and_code_without_apple
     ts.apply_families("Inter", "NarrowMono");
 
     let style = TextStyle::new(14.0, 400.0);
-    let prose = shaped_run_families(&mut ts, "⌘ ⇧ ⌥ ⌃ ⏎ ⌫ ⌦ ⎋ ⇪ ← → ↑ ↓ ⇥", &[], style);
-    let mono = shaped_run_families(
-        &mut ts,
-        "⌘ ⇧ ⌥ ⌃ ⏎ ⌫ ⌦ ⎋ ⇪ ← → ↑ ↓ ⇥",
-        &[Span::new(0, "⌘ ⇧ ⌥ ⌃ ⏎ ⌫ ⌦ ⎋ ⇪ ← → ↑ ↓ ⇥".len()).mono()],
-        style,
-    );
+    let sample = "⌘ ⇧ ⌥ ⌃ ⏎ ⌫ ⌦ ⎋ ⇪ ⇥ ← → ↑ ↓";
+    let prose = shaped_run_families(&mut ts, sample, &[], style);
+    let inline_mono = shaped_run_families(&mut ts, sample, &[Span::new(0, sample.len()).mono()], style);
 
-    for sym in ['⌘', '⇧', '⌥', '⌃', '⏎', '⌫', '⌦', '⎋', '⇪', '←', '→', '↑', '↓'] {
-        for (kind, runs) in [("prose", &prose), ("mono", &mono)] {
+    for sym in ['⌘', '⇧', '⌥', '⌃', '⏎', '⌫', '⌦', '⎋', '⇪'] {
+        for (kind, runs) in [("prose", &prose), ("inline_mono", &inline_mono)] {
             let fam = &runs
                 .iter()
                 .find(|(s, _)| s.contains(sym))
@@ -177,10 +218,13 @@ fn macos_shapes_keyboard_symbols_with_sf_pro_across_prose_and_code_without_apple
             );
         }
     }
-    // `.SF NS` lacks `⇥`; proportional `Inter` must take `⇥` ahead of `Apple Symbols`.
-    for (kind, runs) in [("prose", &prose), ("mono", &mono)] {
+    for (kind, runs) in [("prose", &prose), ("inline_mono", &inline_mono)] {
         let tab_fam = &runs.iter().find(|(s, _)| s.contains('⇥')).unwrap().1;
         assert_eq!(tab_fam, "Inter", "{kind} '⇥' should fall through SF Pro to Inter, not Apple Symbols");
+    }
+    for arrow in ['←', '→', '↑', '↓'] {
+        assert_eq!(prose.iter().find(|(s, _)| s.contains(arrow)).unwrap().1, "Inter");
+        assert_eq!(inline_mono.iter().find(|(s, _)| s.contains(arrow)).unwrap().1, "NarrowMono");
     }
     assert!(ts.fallbacks.asked.is_empty(), "covered keyboard symbols must not ask per-char CoreText fallback: {:?}", ts.fallbacks.asked);
     assert!(ts.emoji.is_none(), "keyboard symbols must not load Apple Color Emoji");

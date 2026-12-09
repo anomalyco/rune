@@ -57,3 +57,21 @@ fn a_hit_checks_the_text_and_style_not_only_the_hash() {
     cache.insert(7, "I", style, None);
     assert_eq!((cache.get(7, "I", style), cache.entries.len(), cache.order.len()), (Some(None), 1, 1));
 }
+
+#[test]
+fn ink_invalidates_when_lent_non_isolated_text_epoch_advances() {
+    let style = TextStyle::new(14.0, 400.0);
+    let mut ts = crate::TextSystem::new_local(&[], ("Inter", "IBM Plex Mono"));
+    assert!(!ts.is_isolated(), "test targets live non-isolated window TextSystem");
+
+    let (ep0, first) = super::super::lend(&mut ts, || (super::super::ink_epoch(), ink("H", style)));
+    assert!(first.is_some());
+    let ep_same = super::super::lend(&mut ts, super::super::ink_epoch);
+    assert_eq!(ep0, ep_same);
+
+    // Simulates async fallback arrival (`follow_async_fallbacks` calls `drop_shaped()`).
+    ts.drop_shaped();
+    let (ep1, after) = super::super::lend(&mut ts, || (super::super::ink_epoch(), ink("H", style)));
+    assert_ne!(ep0, ep1, "ink_epoch must advance when lent non-isolated text_epoch bumps");
+    assert_eq!(first, after);
+}

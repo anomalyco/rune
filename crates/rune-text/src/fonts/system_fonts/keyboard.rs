@@ -1,11 +1,11 @@
 //! Keyboard modifier and key-symbol font stack resolution (`Route::Keyboard`).
 //!
-//! Fixed-pitch code fonts such as `OpenMono` map keyboard glyphs (`⌘`, `⇧`, `⌥`, `⌃`, `⏎`, `⌫`,
-//! `⎋`, `⇥`, `⇪`, arrows) into narrow cell-fitted boxes whose `⇧`, `↵`, and vertical arrows draw
-//! tall, thin, and below the baseline. Routing keyboard symbol clusters through the platform's UI
-//! symbol face (`.SF NS` / `.SF UI` on Apple platforms) followed by proportional UI sans families
-//! (`Inter`) and non-emoji symbol fallbacks gives prose, keycaps, and code runs one consistent,
-//! baseline-matched glyph set.
+//! Some monospace fonts map keyboard glyphs (`⌘`, `⇧`, `⌥`, `⌃`, `⏎`, `⌫`, `⎋`, `⇥`, `⇪`)
+//! into narrow cell-fitted boxes that draw tall, thin, and off the baseline. Routing dedicated
+//! keyboard symbol clusters in proportional UI text and inline code spans through the platform's
+//! UI symbol face (`.SF NS` / `.SF UI` on Apple platforms) followed by proportional UI sans
+//! families (`Inter`) and non-emoji symbol fallbacks gives prose, keycaps, and inline code one
+//! consistent, baseline-matched glyph set.
 
 use parley::{FontFamilyName, fontique::FamilyId};
 
@@ -13,6 +13,14 @@ use crate::{TextSystem, family_list};
 
 #[cfg(target_vendor = "apple")]
 use super::SLOT_FALLBACK_FAMILIES;
+
+/// Whether Apple's UI font (`.SF NS` / `.SF UI`) defines `ch`, so loading `SYMBOL_FAMILIES`
+/// upgrades it over bundled `Inter`. Glyphs SF Pro lacks (`↩ ↵ ⇥ ⇤ ⇞ ⇟`) stay on `Inter` on
+/// frame 0 without waking system fallbacks.
+#[cfg(target_vendor = "apple")]
+pub(super) fn prefers_apple_ui_symbol(ch: char) -> bool {
+    matches!(ch, '⌘' | '⇧' | '⌥' | '⌃' | '⏎' | '⌫' | '⌦' | '⎋' | '⇪' | '⌧' | '⏏')
+}
 use super::coverage::push_named_ids;
 
 impl TextSystem {
@@ -107,16 +115,25 @@ impl TextSystem {
     }
 
     /// `FamilyId`s counted as already covering a `Route::Keyboard` character during
-    /// `load_fallbacks`. On Apple platforms, bundled `Inter` does not short-circuit loading
-    /// `SYMBOL_FAMILIES` before `.SF NS` / `.SF UI` has been loaded.
-    pub(super) fn keyboard_coverage_ids(&mut self) -> Vec<FamilyId> {
+    /// `load_fallbacks`.
+    ///
+    /// On Apple platforms, when `prefer_apple_ui` is true and `SYMBOL_FAMILIES` has not loaded
+    /// yet, only `.SF NS` / `.SF UI` satisfies coverage so glyphs SF Pro defines load it instead
+    /// of short-circuiting on bundled `Inter`. Glyphs SF Pro lacks (`↩ ↵ ⇥ ⇤ ⇞ ⇟`) pass
+    /// `prefer_apple_ui = false` so `Inter` covers them without eager fallback loading.
+    ///
+    /// Once `SYMBOL_FAMILIES` is loaded, non-emoji `symbol_families` (including fixed-pitch
+    /// last-resort families such as `DejaVu Sans Mono` or `Menlo`) also count as covered because
+    /// `Route::Keyboard` chains the run's base stack after `keyboard_families`, preventing a
+    /// repeated `TextStage::SystemFallback` loop on every shape call.
+    pub(super) fn keyboard_coverage_ids(&mut self, prefer_apple_ui: bool) -> Vec<FamilyId> {
         #[cfg(target_vendor = "apple")]
-        {
+        if prefer_apple_ui && !self.fallbacks.symbols {
             #[cfg(all(test, not(target_arch = "wasm32")))]
             let apple_mode = self.windows_fast_path_dir().is_none();
             #[cfg(not(all(test, not(target_arch = "wasm32"))))]
             let apple_mode = true;
-            if apple_mode && !self.fallbacks.symbols {
+            if apple_mode {
                 let mut apple_ui = Vec::new();
                 push_named_ids(
                     &mut self.font_cx.collection,
@@ -131,7 +148,25 @@ impl TextSystem {
                 return out;
             }
         }
-        self.keyboard_family_ids()
+        #[cfg(not(target_vendor = "apple"))]
+        let _ = prefer_apple_ui;
+
+        let mut out = self.keyboard_family_ids();
+        if self.fallbacks.symbols {
+            let mut extra = Vec::new();
+            let names = self
+                .symbol_families
+                .iter()
+                .copied()
+                .filter(|f| self.emoji != Some(*f) && !f.contains("Emoji"));
+            push_named_ids(&mut self.font_cx.collection, &self.family_aliases, names, &mut extra);
+            for id in extra {
+                if !out.contains(&id) && !self.is_color_family(id) {
+                    out.push(id);
+                }
+            }
+        }
+        out
     }
 
     /// Resolved family names for `Route::Keyboard`, in shaping order.

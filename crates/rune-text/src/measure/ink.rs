@@ -66,8 +66,8 @@ struct Cache {
     entries: HashMap<u64, Entry>,
     order: VecDeque<u64>,
     bytes: usize,
-    /// The [`super::font_epoch`] the entries were measured in.
-    epoch: u64,
+    /// The [`super::ink_epoch`] the entries were measured in.
+    epoch: super::InkEpoch,
 }
 
 impl Cache {
@@ -106,7 +106,7 @@ thread_local! {
 /// a raster of each glyph at 8× size.
 pub fn ink(text: &str, style: TextStyle) -> Option<TextInk> {
     let key = Cache::key(text, style);
-    let epoch = super::font_epoch();
+    let epoch = super::ink_epoch();
     let hit = CACHE.with_borrow_mut(|c| {
         if c.epoch != epoch {
             *c = Cache { epoch, ..Cache::default() };
@@ -159,7 +159,13 @@ pub fn ink(text: &str, style: TextStyle) -> Option<TextInk> {
         }
         acc.done()
     });
-    CACHE.with_borrow_mut(|c| c.insert(key, text, style, found));
+    let epoch_after = super::ink_epoch();
+    CACHE.with_borrow_mut(|c| {
+        if c.epoch != epoch_after {
+            *c = Cache { epoch: epoch_after, ..Cache::default() };
+        }
+        c.insert(key, text, style, found);
+    });
     found
 }
 

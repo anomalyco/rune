@@ -15,9 +15,9 @@ pub(crate) enum Route {
     /// A grapheme that draws as an emoji (`is_emoji`: `U+FE0F`, or emoji by default) (`❤️`, `☀️`, `✔️`): the colour
     /// emoji font first, so a text font with a plain `❤` doesn't take it.
     Emoji,
-    /// Keyboard modifier and key-symbol glyphs (`⌘`, `⇧`, `⌥`, `⌃`, `⏎`, `⌫`, `⎋`, `⇥`, `⇪`,
-    /// arrows): the platform's UI symbol face and proportional sans stack first, so code fonts with
-    /// narrow off-baseline symbol glyphs match prose and keycaps.
+    /// Dedicated keyboard modifier and key-symbol glyphs (`⌘`, `⇧`, `⌥`, `⌃`, `⏎`, `⌫`, `⎋`,
+    /// `⇥`, `⇪`, ...): the platform's UI symbol face and proportional sans stack first, so inline
+    /// code spans match prose and keycaps without shifting monospace/terminal grids or plain arrows.
     Keyboard,
 }
 
@@ -113,15 +113,19 @@ pub(crate) fn is_math_alphanumeric(ch: char) -> bool {
         | 0x212F..=0x2131 | 0x2133..=0x2134 | 0x2145..=0x2149)
 }
 
-/// Keyboard modifier and key-symbol glyphs (`⌘ ⇧ ⌥ ⌃ ⏎ ↩ ↵ ⌫ ⌦ ⎋ ⇥ ⇤ ⇪ ← → ↑ ↓ ↖ ↘ ⇞ ⇟ ⌤ ⌧ ⏏`).
-pub(crate) fn is_keyboard_symbol(ch: char) -> bool {
+/// Dedicated keyboard modifier and key-symbol glyphs
+/// (`⌘ ⇧ ⌥ ⌃ ⏎ ↩ ↵ ⌫ ⌦ ⎋ ⇥ ⇤ ⇪ ⇞ ⇟ ⌤ ⌧ ⏏`).
+///
+/// Plain directional arrows (`← → ↑ ↓ ↖ ↘`) are excluded so prose (`"A → B"`) stays in the
+/// primary sans face, directional arrows stay consistent with `↗ ↙ ↔ ↕ ↪`, and plain arrows
+/// never trigger eager system symbol fallback loading.
+pub fn is_keyboard_symbol(ch: char) -> bool {
     matches!(
         ch,
         '⌘' | '⇧' | '⌥' | '⌃'
             | '⏎' | '↩' | '↵'
             | '⌫' | '⌦' | '⎋'
             | '⇥' | '⇤' | '⇪'
-            | '←' | '→' | '↑' | '↓' | '↖' | '↘'
             | '⇞' | '⇟' | '⌤' | '⌧' | '⏏'
     )
 }
@@ -153,20 +157,57 @@ pub(crate) fn routes(text: &str) -> Vec<(Range<usize>, Route)> {
         Some((last, r)) if *r == route && last.end == range.start => last.end = range.end,
         _ => out.push((range, route)),
     };
-    // Whole graphemes, so a ZWJ sequence with an `FE0F` inside keeps one font.
+    // Whole graphemes, so a ZWJ sequence with `FE0F` or a keyboard glyph with `FE0E` keeps one font.
     for (i, g) in text.grapheme_indices(true) {
         if is_emoji(g) {
             push(i..i + g.len(), Route::Emoji);
             continue;
         }
+        if g.chars().any(is_keyboard_symbol) {
+            push(i..i + g.len(), Route::Keyboard);
+            continue;
+        }
         for (j, ch) in g.char_indices() {
             if is_math_alphanumeric(ch) {
                 push(i + j..i + j + ch.len_utf8(), Route::Math);
-            } else if is_keyboard_symbol(ch) {
-                push(i + j..i + j + ch.len_utf8(), Route::Keyboard);
             }
         }
     }
     out
+}
+
+/// Removes or splits `Route::Keyboard` entries where they overlap sorted, disjoint `excluded`
+/// byte ranges (for example explicit `SpanFamily::Named(...)` overrides).
+pub(crate) fn strip_keyboard_routes(routes: &mut Vec<(Range<usize>, Route)>, excluded: &[Range<usize>]) {
+    if excluded.is_empty() || !routes.iter().any(|(_, r)| *r == Route::Keyboard) {
+        return;
+    }
+    let prev = std::mem::take(routes);
+    routes.reserve(prev.len());
+    for (range, route) in prev {
+        if route != Route::Keyboard {
+            routes.push((range, route));
+            continue;
+        }
+        let mut cursor = range.start;
+        for ex in excluded {
+            if ex.end <= cursor {
+                continue;
+            }
+            if ex.start >= range.end {
+                break;
+            }
+            if ex.start > cursor {
+                routes.push((cursor..ex.start, Route::Keyboard));
+            }
+            cursor = cursor.max(ex.end);
+            if cursor >= range.end {
+                break;
+            }
+        }
+        if cursor < range.end {
+            routes.push((cursor..range.end, Route::Keyboard));
+        }
+    }
 }
 

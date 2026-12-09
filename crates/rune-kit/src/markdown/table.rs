@@ -560,7 +560,7 @@ impl Renderer<'_> {
                 a => a,
             };
             let shortcuts = self.shortcut_hits(&resolved);
-            let highlights = self.text_highlights_for(&inl.text, maps.get(j));
+            let highlights = self.text_highlights_ranked(&inl.text, maps.get(j));
             let (spans, span_styles) = self.spans_resolved_with_shortcuts(&resolved, &shortcuts, font);
             let mut cell_text = rich(inl.text.clone(), spans).font(font).color(color).align(align).wrap_greedy();
             if !span_styles.is_empty() {
@@ -575,6 +575,7 @@ impl Renderer<'_> {
                 &resolved,
                 &highlights,
                 font,
+                color,
             );
             let content = self.with_reveal(content).w_full();
             let content = super::bidi::directed(super::bidi::isolated(content, inl), dir);
@@ -605,7 +606,7 @@ impl Renderer<'_> {
             if live_cols {
                 cell = cell.animate_layout().animated_changes().frame_motion(col_spring);
             }
-            let cell = cell.child(self.select_inline_resolved(content, &resolved, highlights));
+            let cell = cell.child(self.select_inline_resolved(content, &resolved, highlights.into_iter().map(|(th, _)| th).collect()));
             let col_rule = self.s.table_col_rule.filter(|_| j > 0);
             if widest_first && full {
                 let share = natural / total;

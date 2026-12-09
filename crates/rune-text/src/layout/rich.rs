@@ -454,7 +454,7 @@ impl TextSystem {
     ) -> Rc<Layout<Ink>> {
         let keep = if spec.redacted { Keep::Secret } else { Keep::Owned };
         let no_wrap = max_width.is_none() && !cfg!(target_arch = "wasm32");
-        self.layout_input_mode(&TextInput { shape_key: None, ..*spec }, scale, max_width, align, keep, no_wrap, false)
+        self.layout_input_mode(&TextInput { shape_key: None, ..*spec }, scale, max_width, align, keep, no_wrap, false, false)
     }
 
     /// [`Self::layout_blocks_inner`] of a cut of `spec`'s content, in its direction.

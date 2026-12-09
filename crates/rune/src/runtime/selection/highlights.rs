@@ -268,3 +268,56 @@ impl RuntimeCore {
         }
     }
 }
+
+/// Emits window-point rects for any positive-width `El::inline` boxes anchored on a zero-advance
+/// `U+2060` display-projection placeholder inside drawn byte range `a..b`, so highlight queries
+/// (`read_highlights_after_layout`, `find_highlight_box`, `Cx::layout`, `"mark"` elements) stay
+/// addressable when a match falls inside an inline replacement such as a shortcut keycap group.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn push_replaced_inline_boxes(
+    n: &Node,
+    spec: &TextSpec,
+    flow: TextFlow<'_>,
+    a: usize,
+    b: usize,
+    ox: f32,
+    oy: f32,
+    px: f32,
+    k: usize,
+    out: &mut Vec<(usize, [f32; 4])>,
+) {
+    if spec.cold.inline_boxes.is_empty() || spec.cold.source.is_none() || a >= b {
+        return;
+    }
+    let content = spec.display_str(n.input.as_deref());
+    for piece in flow.pieces() {
+        for li in piece.line_range() {
+            let Some(line) = piece.layout.get(li) else { continue };
+            for item in line.items() {
+                let parley::PositionedLayoutItem::InlineBox(ib) = item else { continue };
+                if ib.id & crate::text::INLINE_BOX == 0 || ib.width <= 0.0 {
+                    continue;
+                }
+                let Some(meta) = piece.layout.inline_boxes().find(|m| m.id == ib.id) else {
+                    continue;
+                };
+                let at = piece.content(meta.index);
+                if at < a || at >= b {
+                    continue;
+                }
+                let orig_at = n.elided.map_or(at, |e| e.content(at));
+                if content.get(orig_at..).is_some_and(|s| s.starts_with('\u{2060}')) {
+                    out.push((
+                        k,
+                        [
+                            ox + (piece.x + ib.x) / px,
+                            oy + (piece.y + ib.y) / px,
+                            ox + (piece.x + ib.x + ib.width) / px,
+                            oy + (piece.y + ib.y + ib.height) / px,
+                        ],
+                    ));
+                }
+            }
+        }
+    }
+}

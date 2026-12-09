@@ -333,6 +333,30 @@ pub fn font_epoch() -> u64 {
     combine_face_epoch(base, faces)
 }
 
+/// Cache stamp for [`ink`], combining [`font_epoch`] with the active lent [`TextSystem`]'s
+/// identity and `text_epoch` so async fallback arrival invalidates live non-isolated windows.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) struct InkEpoch {
+    font: u64,
+    instance: u64,
+    text: u64,
+}
+
+pub(super) fn ink_epoch() -> InkEpoch {
+    let font = font_epoch();
+    let (instance, text) = if OVERRIDE.with_borrow(Option::is_none) {
+        LENT.with(|cell| {
+            cell.try_borrow()
+                .ok()
+                .and_then(|slot| slot.as_ref().map(|t| (t.instance_id, t.text_epoch())))
+                .unwrap_or((0, 0))
+        })
+    } else {
+        (0, 0)
+    };
+    InkEpoch { font, instance, text }
+}
+
 fn epoch_of(f: &Fonts) -> u64 {
     if f.scope == 0 { f.generation } else { 1 << 63 | f.scope << 32 | (f.generation & 0xFFFF_FFFF) }
 }

@@ -340,20 +340,25 @@ impl Renderer<'_> {
         th
     }
 
-    pub(in crate::markdown) fn text_highlights_for(&self, text: &str, map: Option<&SpanMap>) -> Vec<TextHighlight> {
+    pub(in crate::markdown) fn text_highlights_ranked(&self, text: &str, map: Option<&SpanMap>) -> Vec<(TextHighlight, u8)> {
         let Some(map) = map.filter(|_| !self.highlights.is_empty()) else { return Vec::new() };
         let mut out = Vec::new();
         for (idx, (src_ranges, hl)) in self.highlights.iter().enumerate() {
             let mapped = map.map_ranges(src_ranges, text);
             let Some((last, prefix)) = mapped.split_last() else { continue };
+            let rank = if hl.current { 3 } else if hl.key.is_some() { 2 } else if hl.ring.is_some() { 1 } else { 0 };
             let base = self.text_highlight_template(idx, hl);
             out.reserve(mapped.len());
             for r in prefix {
-                out.push(base.clone().with_range(r.clone()));
+                out.push((base.clone().with_range(r.clone()), rank));
             }
-            out.push(base.with_range(last.clone()));
+            out.push((base.with_range(last.clone()), rank));
         }
         out
+    }
+
+    pub(in crate::markdown) fn text_highlights_for(&self, text: &str, map: Option<&SpanMap>) -> Vec<TextHighlight> {
+        self.text_highlights_ranked(text, map).into_iter().map(|(th, _)| th).collect()
     }
 
     /// `e`, a text, selectable when the markdown is (after its links, so it shows the I-beam).
@@ -436,7 +441,7 @@ impl Renderer<'_> {
     pub(in crate::markdown) fn para(&self, inl: &Inline, map: Option<&SpanMap>, style: TextStyle, color: Color, justify: ParaJustify) -> El {
         let resolved = self.resolve_links(inl);
         let shortcuts = self.shortcut_hits(&resolved);
-        let highlights = self.text_highlights_for(&inl.text, map);
+        let highlights = self.text_highlights_ranked(&inl.text, map);
         // Lines keep their own 22.4 points, as a page's do, so a long list doesn't drift a
         // point per item. Unjustified prose stays greedy; opted-in justification also keeps
         // greedy breaks on an actively growing streaming tail so earlier closed lines stay put
@@ -462,7 +467,7 @@ impl Renderer<'_> {
         if self.wrap_anywhere {
             e = e.wrap_anywhere();
         }
-        let e = self.with_shortcuts(self.with_emoji(self.with_math(e, inl, style, color), inl, style), &shortcuts, &resolved, &highlights, style);
+        let e = self.with_shortcuts(self.with_emoji(self.with_math(e, inl, style, color), inl, style), &shortcuts, &resolved, &highlights, style, color);
         let e = self.with_reveal(e).w_full();
         let e = bidi::directed(bidi::isolated(e, inl), bidi::inline_dir(inl));
         // A copy puts a blank line around a paragraph, one newline around a list item's first
@@ -471,6 +476,6 @@ impl Renderer<'_> {
             Some((cols, lead, before)) => e.copy_prefix(format!("{}{}", " ".repeat(cols), lead.marker())).copy_breaks(before, 1),
             None => e.copy_breaks(2, 2),
         };
-        self.select_inline_resolved(e, &resolved, highlights)
+        self.select_inline_resolved(e, &resolved, highlights.into_iter().map(|(th, _)| th).collect())
     }
 }

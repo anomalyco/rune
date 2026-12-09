@@ -359,6 +359,18 @@ pub(crate) fn cursor_from_point_in_lines(
                 return Cursor::from_byte_index(layout, ib.index, aff);
             }
             if b.id & INLINE_BOX != 0 {
+                // An inline box replacing an authored run via a zero-advance placeholder cluster
+                // (e.g. U+2060) splits hit-testing at its midpoint so partial drags include it.
+                if let Some(cl) = parley::Cluster::from_byte_index(layout, ib.index)
+                    && cl.advance() == 0.0
+                    && cl.text_range().start == ib.index
+                    && cl.text_range().end > ib.index
+                {
+                    let trailing = if cl.is_rtl() { x < b.x + b.width * 0.5 } else { x > b.x + b.width * 0.5 };
+                    if trailing {
+                        return Cursor::from_byte_index(layout, cl.text_range().end, Affinity::Upstream);
+                    }
+                }
                 let aff = if r.start <= r.end
                     && ib.index == r.end
                     && line.break_reason() != BreakReason::Explicit
