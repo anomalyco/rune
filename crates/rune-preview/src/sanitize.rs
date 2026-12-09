@@ -1,9 +1,6 @@
 #![forbid(unsafe_code)]
 
 //! Fixed-point HTML snapshot sanitization, inline `<style>` escaping, and SVG still validation.
-//!
-//! Shared across `rune` and `rune-cli` via `#[path]`: must remain free of `crate::` imports
-//! (use only `std` and `super::`).
 
 const MAX_SANITIZE_PASSES: usize = 16;
 

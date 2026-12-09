@@ -2,9 +2,6 @@
 
 //! Pure static-first HTML rendering for fixture-backed story preview bundles.
 //!
-//! Shared across `rune` and `rune-cli` via `#[path]`: must remain free of `crate::` imports
-//! (use only `std` and `super::`).
-//!
 //! Every user-supplied string is escaped via [`escape_html`]. `index.html` contains zero inline
 //! `<script>` or inline `<style>` tags and always derives its CSP, sandbox, and referrer policy
 //! deterministically from [`build_security_policy`] rather than trusting deserialized strings.
@@ -128,9 +125,9 @@ pub fn render_index_html(manifest: &PreviewManifest) -> String {
     .ok();
 
     if let Some(spec) = &manifest.interactive {
-        write!(
+        writeln!(
             out,
-            "<script defer src=\"{}\"></script>\n",
+            "<script defer src=\"{}\"></script>",
             escape_html(&spec.loader_js)
         )
         .ok();
@@ -175,9 +172,9 @@ fn render_header(out: &mut String, manifest: &PreviewManifest) {
 }
 
 fn push_chip(out: &mut String, label: &str, value: &str) {
-    write!(
+    writeln!(
         out,
-        "<span class=\"chip\"><strong>{}:</strong> {}</span>\n",
+        "<span class=\"chip\"><strong>{}:</strong> {}</span>",
         escape_html(label),
         escape_html(value),
     )
@@ -253,9 +250,9 @@ fn render_kpis(out: &mut String, manifest: &PreviewManifest) {
 }
 
 fn push_kpi(out: &mut String, label: &str, value: &str, sub: &str) {
-    write!(
+    writeln!(
         out,
-        "<div class=\"kpi\"><div class=\"kpi-lbl\">{}</div><div class=\"kpi-val\">{}</div><div class=\"kpi-sub\">{}</div></div>\n",
+        "<div class=\"kpi\"><div class=\"kpi-lbl\">{}</div><div class=\"kpi-val\">{}</div><div class=\"kpi-sub\">{}</div></div>",
         escape_html(label),
         escape_html(value),
         escape_html(sub),
@@ -285,9 +282,9 @@ fn render_interactive_spec_card(
     spec: &InteractiveSpec,
 ) {
     let sc = &manifest.scenario;
-    write!(
+    writeln!(
         out,
-        "<section class=\"interactive-card\" id=\"rune-interactive\" data-state=\"awaiting-probe\" data-entry=\"{entry}\" data-wasm=\"{wasm}\" data-bytes=\"{bytes}\" data-requires-jspi=\"{jspi}\" data-requires-webgpu=\"{webgpu}\" data-supports-webgl2=\"{webgl2}\" data-story=\"{story}\" data-seed=\"{seed}\" data-clock=\"{clock}\" data-mount-id=\"{mount}\">\n",
+        "<section class=\"interactive-card\" id=\"rune-interactive\" data-state=\"awaiting-probe\" data-entry=\"{entry}\" data-wasm=\"{wasm}\" data-bytes=\"{bytes}\" data-requires-jspi=\"{jspi}\" data-requires-webgpu=\"{webgpu}\" data-supports-webgl2=\"{webgl2}\" data-story=\"{story}\" data-seed=\"{seed}\" data-clock=\"{clock}\" data-mount-id=\"{mount}\">",
         entry = escape_html(&spec.entry_js),
         wasm = escape_html(&spec.wasm_asset),
         bytes = spec.total_bytes,
@@ -318,9 +315,9 @@ fn render_interactive_spec_card(
         out.push_str("<span class=\"chip chip-wn\">oversized (&gt; 2 MiB)</span>\n");
     }
     out.push_str("</div>\n<div>\n");
-    write!(
+    writeln!(
         out,
-        "<button type=\"button\" class=\"btn\" id=\"rune-try-interactive\" disabled>Try interactive ({})</button>\n",
+        "<button type=\"button\" class=\"btn\" id=\"rune-try-interactive\" disabled>Try interactive ({})</button>",
         escape_html(&format_bytes(spec.total_bytes)),
     )
     .ok();
@@ -336,9 +333,9 @@ fn render_interactive_spec_card(
     } else {
         "Nothing downloads until you click Try interactive. Requires JavaScript, HTTP(S) origin, and WebAssembly + WebGPU/WebGL2. Unsupported browsers retain the static before/after comparison and recorded action trace below.".to_owned()
     };
-    write!(
+    writeln!(
         out,
-        "<p class=\"interactive-status\" id=\"rune-interactive-status\" role=\"status\">{}</p>\n",
+        "<p class=\"interactive-status\" id=\"rune-interactive-status\" role=\"status\">{}</p>",
         escape_html(&default_status),
     )
     .ok();
@@ -373,9 +370,9 @@ fn render_compare_shell(out: &mut String, manifest: &PreviewManifest, has_baseli
         "<input class=\"vp-radio\" type=\"radio\" name=\"rune-vp\" id=\"vp-all\" checked>\n",
     );
     for idx in 0..manifest.viewports.len() {
-        write!(
+        writeln!(
             out,
-            "<input class=\"vp-radio\" type=\"radio\" name=\"rune-vp\" id=\"vp-{idx}\">\n"
+            "<input class=\"vp-radio\" type=\"radio\" name=\"rune-vp\" id=\"vp-{idx}\">"
         )
         .ok();
     }
@@ -393,9 +390,9 @@ fn render_compare_shell(out: &mut String, manifest: &PreviewManifest, has_baseli
     out.push_str("<div class=\"tab-group\" role=\"group\" aria-label=\"Viewport width\">\n");
     out.push_str("<label class=\"tab-btn\" for=\"vp-all\">All widths</label>\n");
     for (idx, vp) in manifest.viewports.iter().enumerate() {
-        write!(
+        writeln!(
             out,
-            "<label class=\"tab-btn\" for=\"vp-{idx}\">{}px</label>\n",
+            "<label class=\"tab-btn\" for=\"vp-{idx}\">{}px</label>",
             vp.width_px
         )
         .ok();
@@ -460,9 +457,9 @@ fn render_viewport_panel(
         }
     }
     if vp.omitted_input_nodes > 0 || vp.omitted_secure_nodes > 0 {
-        write!(
+        writeln!(
             out,
-            "<span class=\"chip chip-wn\">omitted inputs: {}, secure: {}</span>\n",
+            "<span class=\"chip chip-wn\">omitted inputs: {}, secure: {}</span>",
             vp.omitted_input_nodes, vp.omitted_secure_nodes
         )
         .ok();
@@ -522,9 +519,9 @@ fn render_frame_card(
         let alt = escape_html(&format!(
             "{label} rendered still for {story} at {width_px}px"
         ));
-        write!(
+        writeln!(
             out,
-            "<img class=\"still-img\" src=\"{escaped_still}\" alt=\"{alt}\" loading=\"lazy\" decoding=\"async\">\n"
+            "<img class=\"still-img\" src=\"{escaped_still}\" alt=\"{alt}\" loading=\"lazy\" decoding=\"async\">"
         )
         .ok();
     }
@@ -564,9 +561,9 @@ fn render_diff_panel(out: &mut String, manifest: &PreviewManifest) {
         } else {
             "html+css-changed"
         };
-        write!(
+        writeln!(
             out,
-            "<tr><td class=\"mono\">{}px</td><td class=\"mono\">{status}</td><td class=\"num\">{}</td><td class=\"num\">{}</td><td class=\"num\">{}</td><td class=\"num\">{} B</td><td class=\"num\">{} B</td><td class=\"num\">+{} / -{}</td><td class=\"num\">+{} / -{}</td></tr>\n",
+            "<tr><td class=\"mono\">{}px</td><td class=\"mono\">{status}</td><td class=\"num\">{}</td><td class=\"num\">{}</td><td class=\"num\">{}</td><td class=\"num\">{} B</td><td class=\"num\">{} B</td><td class=\"num\">+{} / -{}</td><td class=\"num\">+{} / -{}</td></tr>",
             d.width_px,
             d.baseline_nodes,
             d.head_nodes,
@@ -604,7 +601,7 @@ fn render_diff_panel(out: &mut String, manifest: &PreviewManifest) {
                 } else {
                     "sample-rem"
                 };
-                write!(out, "<li class=\"{cls}\">{}</li>\n", escape_html(sample)).ok();
+                writeln!(out, "<li class=\"{cls}\">{}</li>", escape_html(sample)).ok();
             }
             out.push_str("</ul>\n");
         }
@@ -625,9 +622,9 @@ fn render_actions_panel(out: &mut String, actions: &[ActionStep]) {
         out.push_str("<p class=\"note-text\">Declared action sequence metadata attached via <code>--script</code>. Live <code>--html</code> captures export the settled initial scene without executing script steps automatically unless pre-captured via a scripted run.</p>\n");
         out.push_str("<table>\n<thead><tr><th class=\"num\">#</th><th class=\"num\">t (s)</th><th>Action</th><th>Target</th><th>Detail</th></tr></thead>\n<tbody>\n");
         for step in actions {
-            write!(
+            writeln!(
                 out,
-                "<tr><td class=\"num\">{}</td><td class=\"num\">{:.3}</td><td class=\"mono\">{}</td><td class=\"mono\">{}</td><td>{}</td></tr>\n",
+                "<tr><td class=\"num\">{}</td><td class=\"num\">{:.3}</td><td class=\"mono\">{}</td><td class=\"mono\">{}</td><td>{}</td></tr>",
                 step.index + 1,
                 step.t_secs,
                 escape_html(&step.kind),
@@ -654,9 +651,9 @@ fn render_handoff_panel(out: &mut String, manifest: &PreviewManifest) {
         let disp = format_opt_metric(h.visual_displacement_px, " px");
         let cls = format_opt_metric(h.browser_cls, "");
         let present = format_opt_metric(h.first_present_ms, " ms");
-        write!(
+        writeln!(
             out,
-            "<tr><td class=\"mono\">{}px</td><td class=\"mono\">{}</td><td class=\"num\">{}</td><td class=\"num\">{}</td><td class=\"num\">{}</td><td>{}</td></tr>\n",
+            "<tr><td class=\"mono\">{}px</td><td class=\"mono\">{}</td><td class=\"num\">{}</td><td class=\"num\">{}</td><td class=\"num\">{}</td><td>{}</td></tr>",
             h.viewport_width_px,
             escape_html(&h.font_pack_id),
             escape_html(&disp),
@@ -670,7 +667,7 @@ fn render_handoff_panel(out: &mut String, manifest: &PreviewManifest) {
     if !manifest.notes.is_empty() {
         out.push_str("<ul class=\"samples\">\n");
         for note in &manifest.notes {
-            write!(out, "<li>{}</li>\n", escape_html(note)).ok();
+            writeln!(out, "<li>{}</li>", escape_html(note)).ok();
         }
         out.push_str("</ul>\n");
     }
@@ -706,9 +703,9 @@ fn render_assets_panel(out: &mut String, assets: &[HashedAsset]) {
         } else {
             &asset.blake3
         };
-        write!(
+        writeln!(
             out,
-            "<tr><td class=\"mono\"><code>{path}</code></td><td class=\"mono\">{role}</td><td class=\"mono\">{delivery}</td><td class=\"mono\">{mime}</td><td class=\"num\">{size}</td><td class=\"mono\" title=\"{full}\">{short}…</td></tr>\n",
+            "<tr><td class=\"mono\"><code>{path}</code></td><td class=\"mono\">{role}</td><td class=\"mono\">{delivery}</td><td class=\"mono\">{mime}</td><td class=\"num\">{size}</td><td class=\"mono\" title=\"{full}\">{short}…</td></tr>",
             path = escape_html(&asset.path),
             role = escape_html(asset.role.as_str()),
             mime = escape_html(&asset.media_type),
@@ -723,31 +720,31 @@ fn render_assets_panel(out: &mut String, assets: &[HashedAsset]) {
 
 fn render_security_panel(out: &mut String, sec: &super::manifest::SecurityPolicy) {
     out.push_str("<details class=\"panel\">\n<summary><span>Security &amp; origin isolation</span><span class=\"mono\">sandbox=&quot;&quot; · no-referrer</span></summary>\n<div class=\"panel-body\">\n");
-    write!(
+    writeln!(
         out,
-        "<p class=\"note-text\">{}</p>\n",
+        "<p class=\"note-text\">{}</p>",
         escape_html(&sec.origin_isolation_note)
     )
     .ok();
     out.push_str(
         "<table>\n<thead><tr><th>Control / Header</th><th>Value</th></tr></thead>\n<tbody>\n",
     );
-    write!(
+    writeln!(
         out,
-        "<tr><td class=\"mono\">meta CSP</td><td class=\"mono\">{}</td></tr>\n",
+        "<tr><td class=\"mono\">meta CSP</td><td class=\"mono\">{}</td></tr>",
         escape_html(&sec.meta_csp)
     )
     .ok();
-    write!(
+    writeln!(
         out,
-        "<tr><td class=\"mono\">snapshot frame CSP</td><td class=\"mono\">{}</td></tr>\n",
+        "<tr><td class=\"mono\">snapshot frame CSP</td><td class=\"mono\">{}</td></tr>",
         escape_html(&sec.frame_csp)
     )
     .ok();
     for (name, value) in &sec.recommended_headers {
-        write!(
+        writeln!(
             out,
-            "<tr><td class=\"mono\">{}</td><td class=\"mono\">{}</td></tr>\n",
+            "<tr><td class=\"mono\">{}</td><td class=\"mono\">{}</td></tr>",
             escape_html(name),
             escape_html(value),
         )

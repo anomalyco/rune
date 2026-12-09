@@ -112,6 +112,7 @@ impl TempCaptureDir {
             let suffix = &hex.as_str()[..16];
             let dir = base.join(format!("rune-preview-cap-{pid}-{suffix}"));
 
+            #[cfg_attr(not(unix), allow(unused_mut))]
             let mut builder = DirBuilder::new();
             #[cfg(unix)]
             {

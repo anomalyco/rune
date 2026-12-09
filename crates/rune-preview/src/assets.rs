@@ -2,9 +2,6 @@
 
 //! External content-addressed stylesheet and on-demand interactive loader script for
 //! static-first story preview bundles.
-//!
-//! Shared across `rune` and `rune-cli` via `#[path]`: must remain free of `crate::` imports
-//! (use only `std` and `super::`).
 
 use std::fmt::Write;
 

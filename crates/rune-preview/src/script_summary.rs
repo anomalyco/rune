@@ -1,9 +1,6 @@
 #![forbid(unsafe_code)]
 
 //! Bounded summarization of Rune `--script` JSON documents into declared [`ActionStep`] metadata.
-//!
-//! Shared across `rune` and `rune-cli` via `#[path]`: must remain free of `crate::` imports
-//! (use only `std`, `serde_json`, and `super::`).
 
 use serde_json::Value;
 

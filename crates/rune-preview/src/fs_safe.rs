@@ -1,9 +1,6 @@
 #![forbid(unsafe_code)]
 
 //! Safe, symlink-rejecting, TOCTOU-bounded filesystem helpers with a running bundle byte budget.
-//!
-//! Shared across `rune` and `rune-cli` via `#[path]`: must remain free of `crate::` imports
-//! (use only `std`, `libc` under `#[cfg(unix)]`, and `super::`).
 
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};

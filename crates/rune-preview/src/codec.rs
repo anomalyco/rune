@@ -1,9 +1,6 @@
 #![forbid(unsafe_code)]
 
 //! Deterministic JSON serialization and bounded parsing for [`PreviewManifest`].
-//!
-//! Shared across `rune` and `rune-cli` via `#[path]`: must remain free of `crate::` imports
-//! (use only `std`, `serde_json`, and `super::`).
 
 use serde_json::{Map, Value, json};
 
