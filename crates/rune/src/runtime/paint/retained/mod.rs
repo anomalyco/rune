@@ -669,7 +669,7 @@ impl RuntimeCore {
     /// host pulls a fresher background frame right before GPU upload.
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     pub(crate) fn sync_retained_present_for_upload(&mut self) -> bool {
-        if self.has_post_composite_overlays() {
+        if self.has_post_composite_overlays() || self.commit.relayout {
             return false;
         }
         let Some(mut bridge) = self.paint.present.take() else {
