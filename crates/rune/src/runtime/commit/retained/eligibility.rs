@@ -117,15 +117,16 @@ pub(super) fn has_definite_size(style: &CompactStyle) -> bool {
     is_len(sz.width) && is_len(sz.height)
 }
 
-pub(super) fn repair_child_keys(child: &mut El, parent_path: &str, key_warnings: &mut Option<Vec<String>>) {
+pub(super) fn repair_child_keys(
+    child: &mut El,
+    parent_path: &str,
+    key_diagnostics: &mut crate::input::key_diagnostics::KeyDiagnostics,
+) {
     if crate::input::key_diagnostics::clean(child) {
         return;
     }
     let duplicates = crate::input::key_diagnostics::repair_at(child, parent_path);
-    match key_warnings.as_mut() {
-        Some(out) => out.extend(duplicates.into_iter().map(|d| d.message)),
-        None => crate::input::key_diagnostics::warn_once(&duplicates),
-    }
+    key_diagnostics.record_duplicates(duplicates);
 }
 
 /// Moves `range` out of `old_nodes` into `nodes`, cloning only `input.is_some()` slots so
