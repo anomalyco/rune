@@ -2,15 +2,42 @@
 use super::*;
 use rune::PointerPress;
 
-pub(super) type LinkWire = (Rc<dyn Fn(El) -> El>, Option<std::any::TypeId>);
+pub(super) struct LinkWire {
+    pub(super) wire: Rc<dyn Fn(El) -> El>,
+    pub(super) type_id: std::any::TypeId,
+    pub(super) captures: bool,
+}
 pub(super) type LinkLook = Rc<dyn Fn(&str) -> Option<(Span, LinkPaint)>>;
 pub(super) type LinkRing = Rc<dyn Fn(&str) -> Option<(Color, f32)>>;
-pub(super) type LinkHelp = Rc<dyn Fn(&str) -> Option<String>>;
+pub(super) type LinkHelp = (Rc<dyn Fn(&str) -> Option<String>>, std::any::TypeId);
 pub(super) type LinkTargets = Rc<dyn Fn(&str) -> bool>;
 pub(super) type CodeLink = (Rc<dyn Fn(&str) -> Option<String>>, Color);
 
-fn fn_tag<F: 'static>(_: &F) -> Option<std::any::TypeId> {
-    (std::mem::size_of::<F>() == 0).then(std::any::TypeId::of::<F>)
+/// Explicit caller-supplied cache keys for capturing link callbacks, so settled blocks and
+/// 32-block chunks containing links stay memoised across streaming tokens and invalidate only
+/// when the key changes.
+#[derive(Default)]
+pub(super) struct LinkMemoKeys {
+    pub(super) on_link: Option<u64>,
+    pub(super) on_link_secondary: Option<u64>,
+    pub(super) on_link_hover: Option<u64>,
+    pub(super) link_help: Option<u64>,
+    pub(super) link_favicon: Option<u64>,
+}
+
+pub(super) fn type_id_of<F: 'static>(_: &F) -> std::any::TypeId {
+    std::any::TypeId::of::<F>()
+}
+
+fn fn_meta<F: 'static>(_: &F) -> (std::any::TypeId, bool) {
+    (std::any::TypeId::of::<F>(), std::mem::size_of::<F>() != 0)
+}
+
+fn wire_memoable(wire: Option<&LinkWire>, key: Option<u64>) -> bool {
+    match wire {
+        None => true,
+        Some(w) => !w.captures || key.is_some(),
+    }
 }
 
 impl Markdown {
@@ -26,15 +53,24 @@ impl Markdown {
     /// commit (an app's own `scheme:id` links, say). Replaces any earlier `on_link` or `on_link_tx`
     /// handler (the later call wins).
     pub fn on_link_tx<S: 'static>(mut self, f: impl Fn(&mut S, &str, &mut Tx) + 'static) -> Self {
-        let tag = fn_tag(&f);
+        let (type_id, captures) = fn_meta(&f);
         let f = Rc::new(f);
-        self.on_link = Some((
-            Rc::new(move |e: El| {
+        self.on_link = Some(LinkWire {
+            wire: Rc::new(move |e: El| {
                 let f = f.clone();
                 e.on_link(move |s: &mut S, url, tx| f(s, url, tx))
             }),
-            tag,
-        ));
+            type_id,
+            captures,
+        });
+        self
+    }
+    /// Cache key for [`Self::on_link`] / [`Self::on_link_tx`]: pass everything a capturing
+    /// handler depends on (such as a session or message ID) so settled blocks and chunks with
+    /// links stay memoised across streaming tokens and rebuild only when the key changes.
+    /// Non-capturing handlers stay memoised automatically without a key.
+    pub fn on_link_key(mut self, key: impl Hash) -> Self {
+        self.link_keys.on_link = Some(crate::syntax::hash_of(key));
         self
     }
     /// Whether right-clicking (or pressing the context-menu key on) a Markdown link with a real
@@ -64,15 +100,23 @@ impl Markdown {
     /// press from the menus of the elements around the Markdown, which still get right-clicks
     /// elsewhere in the text. Links show a hand and are Tab stops with this alone, too.
     pub fn on_link_secondary<S: 'static>(mut self, f: impl Fn(&mut S, &str, PointerPress, &mut Tx) + 'static) -> Self {
-        let tag = fn_tag(&f);
+        let (type_id, captures) = fn_meta(&f);
         let f = Rc::new(f);
-        self.on_link_secondary = Some((
-            Rc::new(move |e: El| {
+        self.on_link_secondary = Some(LinkWire {
+            wire: Rc::new(move |e: El| {
                 let f = f.clone();
                 e.on_link_secondary(move |s: &mut S, url, p, tx| f(s, url, p, tx))
             }),
-            tag,
-        ));
+            type_id,
+            captures,
+        });
+        self
+    }
+    /// Cache key for [`Self::on_link_secondary`]: pass everything a capturing handler depends on
+    /// so settled blocks and chunks with links stay memoised across streaming tokens and rebuild
+    /// only when the key changes.
+    pub fn on_link_secondary_key(mut self, key: impl Hash) -> Self {
+        self.link_keys.on_link_secondary = Some(crate::syntax::hash_of(key));
         self
     }
     /// Called when the pointer enters, switches between, or leaves any rendered link (mirroring
@@ -108,15 +152,23 @@ impl Markdown {
         mut self,
         f: impl Fn(&mut S, Option<&str>, Option<[f32; 4]>, &mut Tx) + 'static,
     ) -> Self {
-        let tag = fn_tag(&f);
+        let (type_id, captures) = fn_meta(&f);
         let f = Rc::new(f);
-        self.on_link_hover = Some((
-            Rc::new(move |e: El| {
+        self.on_link_hover = Some(LinkWire {
+            wire: Rc::new(move |e: El| {
                 let f = f.clone();
                 e.on_link_hover(move |s: &mut S, url, rect, tx| f(s, url, rect, tx))
             }),
-            tag,
-        ));
+            type_id,
+            captures,
+        });
+        self
+    }
+    /// Cache key for [`Self::on_link_hover`]: pass everything a capturing handler depends on so
+    /// settled blocks and chunks with links stay memoised across streaming tokens and rebuild
+    /// only when the key changes.
+    pub fn on_link_hover_key(mut self, key: impl Hash) -> Self {
+        self.link_keys.on_link_hover = Some(crate::syntax::hash_of(key));
         self
     }
     /// A look for some links by destination. `f` returns `None` for the default look
@@ -141,7 +193,15 @@ impl Markdown {
     /// the pointer rests on the link ([`Link::help`]): where it goes, say. Links take it only
     /// with a handler ([`Self::on_link`], [`Self::on_link_secondary`], or [`Self::on_link_hover`]).
     pub fn link_help(mut self, f: impl Fn(&str) -> Option<String> + 'static) -> Self {
-        self.link_help = Some(Rc::new(f));
+        let tid = type_id_of(&f);
+        self.link_help = Some((Rc::new(f), tid));
+        self
+    }
+    /// Cache key for [`Self::link_help`]: pass everything the tooltip callback depends on beyond
+    /// the URL (such as the UI locale or revision) so settled blocks and chunks with links stay
+    /// memoised without re-querying every URL per frame, rebuilding only when the key changes.
+    pub fn link_help_key(mut self, key: impl Hash) -> Self {
+        self.link_keys.link_help = Some(crate::syntax::hash_of(key));
         self
     }
     /// Which link destinations render as links (`true` keeps the link; `false` draws its label
@@ -316,7 +376,7 @@ impl Renderer<'_> {
             None => LinkPaint::new().underline(self.s.accent),
         };
         let hover = |url: &str| self.link_look.as_ref().and_then(|f| f(url)).map_or(default, |l| l.1);
-        let help = |url: &str| self.link_help.as_ref().and_then(|f| f(url)).unwrap_or_default();
+        let help = |url: &str| self.link_help.as_ref().and_then(|(f, _)| f(url)).unwrap_or_default();
         let code_ranges = self.code_link_ranges(inl);
         let hover_at = |a: usize, b: usize, url: &str| match self.code_link_color_in(a, b, &code_ranges, &inl.links) {
             Some(c) => LinkPaint::new().underline(c.alpha(0.4)),
@@ -324,9 +384,45 @@ impl Renderer<'_> {
         };
         let e = inl.links.iter().fold(e, |e, (a, b, url)| e.link(Link::new(*a..*b, url.clone()).hover(hover_at(*a, *b, url)).help(help(url))));
         let e = if self.link_menu { e } else { e.link_menu(false) };
-        let e = match &self.on_link { Some((f, _)) => f(e), None => e };
-        let e = match &self.on_link_secondary { Some((f, _)) => f(e), None => e };
-        match &self.on_link_hover { Some((f, _)) => f(e), None => e }
+        let e = match &self.on_link { Some(w) => (w.wire)(e), None => e };
+        let e = match &self.on_link_secondary { Some(w) => (w.wire)(e), None => e };
+        match &self.on_link_hover { Some(w) => (w.wire)(e), None => e }
+    }
+
+    /// Whether blocks or chunks containing links can be memoised: non-capturing link handlers
+    /// qualify automatically, while capturing handlers require an explicit `*_key`.
+    pub(super) fn can_memo_links(&self, has_links: bool) -> bool {
+        !has_links
+            || (wire_memoable(self.on_link.as_ref(), self.link_keys.on_link)
+                && wire_memoable(self.on_link_secondary.as_ref(), self.link_keys.on_link_secondary)
+                && wire_memoable(self.on_link_hover.as_ref(), self.link_keys.on_link_hover))
+    }
+
+    /// Whether any per-URL link callback lacks an explicit memo key and must be queried per URL
+    /// (preventing chunk-level memoisation of link-bearing chunks).
+    pub(super) fn has_unkeyed_link_url_callbacks(&self) -> bool {
+        self.link_look.is_some()
+            || self.link_ring.is_some()
+            || (self.link_help.is_some() && self.link_keys.link_help.is_none())
+            || (self.s.link_icon.is_some()
+                && self.link_favicon.is_some()
+                && self.link_keys.link_favicon.is_none())
+    }
+
+    /// Mixes link handler identities and explicit link callback keys into a link-bearing block
+    /// or chunk memo digest.
+    pub(super) fn hash_link_keys(&self, h: &mut memo::PairHasher) {
+        (
+            self.on_link.as_ref().map(|w| (w.type_id, self.link_keys.on_link)),
+            self.on_link_secondary.as_ref().map(|w| (w.type_id, self.link_keys.on_link_secondary)),
+            self.on_link_hover.as_ref().map(|w| (w.type_id, self.link_keys.on_link_hover)),
+            self.link_help.as_ref().map(|(_, tid)| self.link_keys.link_help.map(|k| (*tid, k))),
+            self.s
+                .link_icon
+                .and_then(|_| self.link_favicon.as_ref())
+                .map(|(_, tid)| self.link_keys.link_favicon.map(|k| (*tid, k))),
+        )
+            .hash(h);
     }
 }
 

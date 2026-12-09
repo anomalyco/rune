@@ -192,6 +192,22 @@ fn builtin_rc(lang: Option<&str>, code: &str) -> Rc<[Highlight]> {
     }
 }
 
+fn builtin_streaming_rc(lang: Option<&str>, code: &str) -> Rc<[Highlight]> {
+    #[cfg(feature = "syntax")]
+    {
+        let Some(lang) = lang.and_then(Lang::from_name).filter(|&l| l != Lang::PLAIN) else { return Rc::from([]) };
+        if code.is_empty() {
+            return Rc::from([]);
+        }
+        LEXERS.with_borrow_mut(|l| l.highlights_streaming_rc(lang, code))
+    }
+    #[cfg(not(feature = "syntax"))]
+    {
+        let _ = (lang, code);
+        Rc::from([])
+    }
+}
+
 /// The kind Desktop's highlight theme (`highlight-theme.tsx`) colours a lexer token as: its
 /// capture name's, or failing that its nearest parent's (`keyword.control` is `keyword`).
 /// `None` for text drawn in the code's own colour (embedded code, emphasis, JSX text).
@@ -334,6 +350,23 @@ impl Highlighter {
         out
     }
 
+    /// Highlights a still-growing streaming code prefix (up to the first 128 KiB, cut at a line
+    /// end) without inserting superseded live prefixes into the settled highlight cache.
+    ///
+    /// For [`Highlighter::builtin`], this streams directly through the bounded incremental lexer
+    /// cache so live streaming fences never evict settled code blocks from the main cache. Custom
+    /// highlighters delegate to [`Self::highlight`] so unchanged mid-line prefixes stay cached.
+    pub fn highlight_streaming(&self, lang: Option<&str>, code: &str) -> Rc<[Highlight]> {
+        if self.f.is_some() {
+            return self.highlight(lang, code);
+        }
+        let code = &code[..coloured_len(code)];
+        if code.is_empty() {
+            return Rc::from([]);
+        }
+        builtin_streaming_rc(lang, code)
+    }
+
     /// Whether this is [`Highlighter::builtin`], which leaves languages [`known`] doesn't list plain.
     pub fn is_builtin(&self) -> bool {
         self.f.is_none()
@@ -408,6 +441,20 @@ pub(crate) fn hash_of(v: impl Hash) -> u64 {
     let mut h = DefaultHasher::new();
     v.hash(&mut h);
     h.finish()
+}
+
+#[cfg(test)]
+pub(crate) fn cache_stats() -> (usize, usize) {
+    CACHE.with_borrow(|c| (c.keys().count(), c.bytes()))
+}
+
+#[cfg(test)]
+pub(crate) fn cache_contains(lang: Option<&str>, code: &str) -> bool {
+    let code = &code[..coloured_len(code)];
+    let key = hash_of((0u64, lang, code));
+    CACHE.with_borrow(|c| {
+        c.peek(&key).is_some_and(|e| e.id == 0 && e.lang.as_deref() == lang && e.src == code)
+    })
 }
 
 #[cfg(test)]

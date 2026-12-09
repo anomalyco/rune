@@ -300,3 +300,329 @@ fn frame_keys_memoise_settled_code_and_mermaid_blocks_across_streaming_tail() {
     rt.frame(3.0 / 60.0);
     assert_eq!((code_calls.get(), diag_calls.get()), (0, 1), "only mermaid block should rebuild");
 }
+
+#[test]
+fn link_keys_enable_can_memo_links_while_unkeyed_capturing_handlers_stay_safe() {
+    let style = MarkdownStyle::neutral(true);
+    let check = |md: &Markdown| {
+        let r = test_renderer(md, &style, Rc::new(Vec::new()), Rc::new(Vec::new()));
+        (r.can_memo_links(false), r.can_memo_links(true))
+    };
+
+    // Non-capturing handlers stay memoised automatically without keys.
+    let non_cap = Markdown::new("")
+        .on_link(|_: &mut (), _| {})
+        .on_link_secondary(|_: &mut (), _, _, _| {})
+        .on_link_hover(|_: &mut (), _, _, _| {});
+    assert_eq!(check(&non_cap), (true, true));
+
+    // Capturing handlers WITHOUT keys disable memoisation for link-bearing blocks only.
+    let tag = 7u64;
+    let cap_click = Markdown::new("").on_link_tx(move |_: &mut (), _, _| { std::hint::black_box(tag); });
+    let cap_sec = Markdown::new("").on_link_secondary(move |_: &mut (), _, _, _| { std::hint::black_box(tag); });
+    let cap_hover = Markdown::new("").on_link_hover(move |_: &mut (), _, _, _| { std::hint::black_box(tag); });
+    assert_eq!(check(&cap_click), (true, false));
+    assert_eq!(check(&cap_sec), (true, false));
+    assert_eq!(check(&cap_hover), (true, false));
+
+    // Capturing handlers WITH keys re-enable memoisation regardless of builder call order.
+    let keyed_after = Markdown::new("")
+        .on_link_tx(move |_: &mut (), _, _| { std::hint::black_box(tag); })
+        .on_link_key(tag)
+        .on_link_secondary(move |_: &mut (), _, _, _| { std::hint::black_box(tag); })
+        .on_link_secondary_key(tag)
+        .on_link_hover(move |_: &mut (), _, _, _| { std::hint::black_box(tag); })
+        .on_link_hover_key(tag);
+    let keyed_before = Markdown::new("")
+        .on_link_key(tag)
+        .on_link_tx(move |_: &mut (), _, _| { std::hint::black_box(tag); })
+        .on_link_secondary_key(tag)
+        .on_link_secondary(move |_: &mut (), _, _, _| { std::hint::black_box(tag); })
+        .on_link_hover_key(tag)
+        .on_link_hover(move |_: &mut (), _, _, _| { std::hint::black_box(tag); });
+    assert_eq!(check(&keyed_after), (true, true));
+    assert_eq!(check(&keyed_before), (true, true));
+
+    // If any single capturing handler lacks a key, link blocks stay safely un-memoised.
+    let partial = Markdown::new("")
+        .on_link_tx(move |_: &mut (), _, _| { std::hint::black_box(tag); })
+        .on_link_key(tag)
+        .on_link_secondary(move |_: &mut (), _, _, _| { std::hint::black_box(tag); });
+    assert_eq!(check(&partial), (true, false));
+}
+
+#[test]
+fn capturing_link_callbacks_with_keys_memoise_blocks_and_chunks_and_invalidate_on_key_change() {
+    use super::memo::{block_builds, reset_block_builds};
+    use super::render::{memo_lookups, reset_memo_lookups};
+
+    struct State {
+        src: String,
+        link_key: u64,
+        sec_key: u64,
+        hover_key: u64,
+        help_key: u64,
+        fav_key: u64,
+        clicks: Vec<(u64, String)>,
+        secondaries: Vec<(u64, String)>,
+        hovers: Vec<(u64, Option<String>)>,
+        help_calls: Rc<std::cell::Cell<usize>>,
+        fav_calls: Rc<std::cell::Cell<usize>>,
+        style: MarkdownStyle,
+    }
+
+    // 66 settled blocks = two 32-block chunks (c0 has links in para/heading/list/table,
+    // c1 is link-free) + 2 blocks in c2 + 1 open streaming tail.
+    let mut src = String::from(
+        "Read [Docs](https://docs.example.test/guide) now.\n\n\
+         ## See [Spec](https://spec.example.test/v1)\n\n\
+         - Item with [Crate](https://crate.example.test/a)\n\n\
+         | Col | Link |\n| --- | --- |\n| row | [Cell](https://cell.example.test/r) |\n\n",
+    );
+    for i in 4..66 {
+        src.push_str(&format!("Plain settled paragraph {i}.\n\n"));
+    }
+    src.push_str("Streaming tail:");
+
+    let help_calls = Rc::new(std::cell::Cell::new(0));
+    let fav_calls = Rc::new(std::cell::Cell::new(0));
+    let mut rt = Runtime::new(
+        State {
+            src,
+            link_key: 1,
+            sec_key: 1,
+            hover_key: 1,
+            help_key: 1,
+            fav_key: 1,
+            clicks: Vec::new(),
+            secondaries: Vec::new(),
+            hovers: Vec::new(),
+            help_calls: help_calls.clone(),
+            fav_calls: fav_calls.clone(),
+            style: MarkdownStyle::neutral(true).link_icons(14.0, 4.0),
+        },
+        |s: &State, _| {
+            let (lk, sk, hk, hpk, fk) = (s.link_key, s.sec_key, s.hover_key, s.help_key, s.fav_key);
+            let hc = s.help_calls.clone();
+            let fc = s.fav_calls.clone();
+            let px = rune::Pixels::new();
+            px.set(2, 2, vec![fk as u8; 16]);
+            let md = Markdown::new(&s.src)
+                .streaming(true)
+                .on_link_tx(move |st: &mut State, url, _| st.clicks.push((lk, url.to_owned())))
+                .on_link_key(lk)
+                .on_link_secondary(move |st: &mut State, url, _, _| st.secondaries.push((sk, url.to_owned())))
+                .on_link_secondary_key(sk)
+                .on_link_hover(move |st: &mut State, url, _, _| st.hovers.push((hk, url.map(str::to_owned))))
+                .on_link_hover_key(hk)
+                .link_help(move |url| {
+                    hc.set(hc.get() + 1);
+                    Some(format!("help-v{hpk}:{url}"))
+                })
+                .link_help_key(hpk)
+                .link_favicon(move |_| {
+                    fc.set(fc.get() + 1);
+                    Some(px.clone())
+                })
+                .link_favicon_key(fk);
+            col().w(680.0).child(md.render(&s.style).key("md"))
+        },
+        (720.0, 3200.0),
+        Env::new(true, 1.0),
+    );
+    rt.frame(0.0);
+    assert!(help_calls.get() > 0 && fav_calls.get() > 0);
+
+    // Streaming token append: ZERO settled block rebuilds, 2 full chunks + 2 blocks = 4 lookups,
+    // and ZERO re-queries of keyed link_help / link_favicon!
+    reset_block_builds();
+    reset_memo_lookups();
+    help_calls.set(0);
+    fav_calls.set(0);
+    rt.update(|s, _| s.src.push_str(" token1"));
+    rt.frame(1.0 / 60.0);
+    assert_eq!(block_builds(), 0, "settled link blocks and chunks must stay memoised across streaming tokens");
+    assert_eq!(memo_lookups(), 4, "c0 (with links) + c1 (plain) + b64 + b65 = 4 memo lookups");
+    assert_eq!((help_calls.get(), fav_calls.get()), (0, 0), "keyed link_help/link_favicon must not re-run on memo hit");
+
+    // Verify wired handlers and tooltip on the memoised link in c0.
+    let (lx, ly) = rt.find("https://docs.example.test/guide").expect("guide link");
+    rt.pointer_down(lx, ly);
+    rt.pointer_up(lx, ly);
+    rt.frame(2.0 / 60.0);
+    assert_eq!(rt.state.clicks, [(1, "https://docs.example.test/guide".into())]);
+    rt.secondary_down(lx, ly);
+    rt.secondary_up(lx, ly);
+    rt.frame(3.0 / 60.0);
+    assert_eq!(rt.state.secondaries, [(1, "https://docs.example.test/guide".into())]);
+    rt.pointer_move(lx, ly);
+    rt.frame(4.0 / 60.0);
+    assert_eq!(rt.state.hovers.last(), Some(&(1, Some("https://docs.example.test/guide".into()))));
+    let help_of = |rt: &Runtime<State>| {
+        rt.elements()
+            .into_iter()
+            .find(|e| e.role == "link" && e.key.as_deref() == Some("https://docs.example.test/guide"))
+            .and_then(|e| e.help)
+    };
+    assert_eq!(help_of(&rt).as_deref(), Some("help-v1:https://docs.example.test/guide"));
+
+    // Changing on_link_key invalidates ONLY link-bearing chunk c0 (32 blocks + 1..=2 inner table
+    // rows; link-free c1 and b64/b65 stay cached) and updates the live click closure.
+    let assert_only_c0 = |builds: usize, what: &str| {
+        assert!(
+            (32..=34).contains(&builds),
+            "only link-bearing c0 should rebuild on {what} (c1 must stay cached), got {builds}"
+        );
+    };
+    reset_block_builds();
+    rt.update(|s, _| s.link_key = 2);
+    rt.frame(5.0 / 60.0);
+    assert_only_c0(block_builds(), "on_link_key");
+    rt.pointer_down(lx, ly);
+    rt.pointer_up(lx, ly);
+    rt.frame(6.0 / 60.0);
+    assert_eq!(rt.state.clicks.last(), Some(&(2, "https://docs.example.test/guide".into())));
+
+    // Changing on_link_secondary_key invalidates c0 and updates the right-click closure.
+    reset_block_builds();
+    rt.update(|s, _| s.sec_key = 2);
+    rt.frame(7.0 / 60.0);
+    assert_only_c0(block_builds(), "on_link_secondary_key");
+    rt.secondary_down(lx, ly);
+    rt.secondary_up(lx, ly);
+    rt.frame(8.0 / 60.0);
+    assert_eq!(rt.state.secondaries.last(), Some(&(2, "https://docs.example.test/guide".into())));
+
+    // Changing on_link_hover_key invalidates c0 and updates the hover closure.
+    rt.pointer_move(0.0, 0.0);
+    rt.frame(9.0 / 60.0);
+    reset_block_builds();
+    rt.update(|s, _| s.hover_key = 2);
+    rt.frame(10.0 / 60.0);
+    assert_only_c0(block_builds(), "on_link_hover_key");
+    rt.pointer_move(lx, ly);
+    rt.frame(11.0 / 60.0);
+    assert_eq!(rt.state.hovers.last(), Some(&(2, Some("https://docs.example.test/guide".into()))));
+
+    // Changing link_help_key invalidates c0 and updates tooltip text.
+    reset_block_builds();
+    help_calls.set(0);
+    rt.update(|s, _| s.help_key = 2);
+    rt.frame(12.0 / 60.0);
+    assert_only_c0(block_builds(), "link_help_key");
+    assert!(help_calls.get() > 0);
+    assert_eq!(help_of(&rt).as_deref(), Some("help-v2:https://docs.example.test/guide"));
+
+    // Changing link_favicon_key invalidates c0 and re-queries link_favicon.
+    reset_block_builds();
+    fav_calls.set(0);
+    rt.update(|s, _| s.fav_key = 2);
+    rt.frame(13.0 / 60.0);
+    assert_only_c0(block_builds(), "link_favicon_key");
+    assert!(fav_calls.get() > 0);
+}
+
+#[test]
+fn unkeyed_capturing_link_handler_stays_unmemoised_and_never_serves_stale_capture() {
+    use super::memo::{block_builds, reset_block_builds};
+
+    struct State {
+        src: String,
+        tag: u64,
+        clicked: Vec<u64>,
+        style: MarkdownStyle,
+    }
+    let mut rt = Runtime::new(
+        State {
+            src: "Plain settled paragraph.\n\nSee [Link](https://example.test/a).\n\nTail:".into(),
+            tag: 1,
+            clicked: Vec::new(),
+            style: MarkdownStyle::neutral(true),
+        },
+        |s: &State, _| {
+            let tag = s.tag;
+            col().w(480.0).child(
+                Markdown::new(&s.src)
+                    .streaming(true)
+                    .on_link_tx(move |st: &mut State, _, _| st.clicked.push(tag))
+                    .render(&s.style)
+                    .key("md"),
+            )
+        },
+        (520.0, 400.0),
+        Env::new(true, 1.0),
+    );
+    rt.frame(0.0);
+
+    // Updating the captured tag without a key must NOT serve a stale closure, while the plain
+    // settled paragraph stays memoised (0 memoised block rebuilds).
+    reset_block_builds();
+    rt.update(|s, _| {
+        s.tag = 2;
+        s.src.push_str(" more");
+    });
+    rt.frame(1.0 / 60.0);
+    assert_eq!(block_builds(), 0, "plain settled block still hits memo; link block builds uncached");
+
+    let (x, y) = rt.find("https://example.test/a").expect("link");
+    rt.pointer_down(x, y);
+    rt.pointer_up(x, y);
+    rt.frame(2.0 / 60.0);
+    assert_eq!(rt.state.clicked, [2], "unkeyed capturing closure must always observe latest capture");
+}
+
+#[cfg(feature = "syntax")]
+#[test]
+fn streaming_open_code_fence_keeps_settled_syntax_cache_clean_until_closed() {
+    let settled_code = "fn settled_cached_fn(n: usize) -> usize { n * 2 }";
+    let settled_prefix = format!("```rust\n{settled_code}\n```\n\n```rust\n");
+    let mut rt = Runtime::new(
+        settled_prefix,
+        |s: &String, _| {
+            col().w(680.0).child(
+                Markdown::new(s.as_str())
+                    .streaming(true)
+                    .render(&MarkdownStyle::neutral(true))
+                    .key("md"),
+            )
+        },
+        (720.0, 800.0),
+        Env::new(true, 1.0),
+    );
+    rt.frame(0.0);
+    assert!(
+        crate::syntax::cache_contains(Some("rust"), settled_code),
+        "closed first code fence must be cached in syntax::CACHE"
+    );
+    let (entries_before, bytes_before) = crate::syntax::cache_stats();
+
+    // Stream lines + mid-line tokens into the open second fence.
+    let mut t = 1.0 / 60.0;
+    for i in 0..24 {
+        rt.update(|s, _| s.push_str(&format!("let v_{i} = ")));
+        rt.frame(t);
+        t += 1.0 / 60.0;
+        rt.update(|s, _| s.push_str(&format!("{i} + 1;\n")));
+        rt.frame(t);
+        t += 1.0 / 60.0;
+    }
+    assert_eq!(
+        crate::syntax::cache_stats(),
+        (entries_before, bytes_before),
+        "live open fence streaming must not insert superseded prefixes into syntax::CACHE"
+    );
+    assert!(
+        crate::syntax::cache_contains(Some("rust"), settled_code),
+        "settled first code fence must stay in syntax::CACHE"
+    );
+
+    // Closing the second fence settles it and caches its final source once.
+    let mut expected_second: String = (0..24).map(|i| format!("let v_{i} = {i} + 1;\n")).collect();
+    expected_second.pop(); // parser strips trailing newline of a closed fence
+    rt.update(|s, _| s.push_str("```\n"));
+    rt.frame(t);
+    assert!(
+        crate::syntax::cache_contains(Some("rust"), &expected_second),
+        "closed second code fence must be cached once settled"
+    );
+}

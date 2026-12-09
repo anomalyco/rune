@@ -402,6 +402,26 @@ impl Lexers {
         out.into()
     }
 
+    /// Highlights a live, still-growing code prefix through [`CachedStream`] without inserting
+    /// superseded prefixes into [`super::CACHE`].
+    pub(super) fn highlights_streaming_rc(&mut self, lang: Lang, code: &str) -> Rc<[Highlight]> {
+        if let Some(i) = self.find_stream(lang, code) {
+            self.streams[i].update(code);
+            let out = self.streams[i].rc();
+            self.evict_streams();
+            return out;
+        }
+        if code.contains('\n') {
+            self.last.retain(|(l, prev)| !(*l == lang && code.starts_with(prev.as_str())));
+            let mut cs = CachedStream::from_code(lang, code);
+            let out = cs.rc();
+            self.streams.push(cs);
+            self.evict_streams();
+            return out;
+        }
+        self.highlights_rc(lang, code)
+    }
+
     pub(super) fn rest(&mut self) {
         self.whole.shrink_idle();
         self.streams.retain(|s| rune::is_live_commit(s.commit));

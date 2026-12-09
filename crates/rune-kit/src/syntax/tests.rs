@@ -508,3 +508,75 @@ fn lexers_rest_releases_whole_highlighter_memory_and_updates_gauge() {
         }
     });
 }
+
+#[cfg(feature = "syntax")]
+#[test]
+fn highlight_streaming_matches_reference_reuses_midline_rc_and_never_evicts_settled_cache() {
+    reset_lexers_and_count();
+    CACHE.with_borrow_mut(|c| {
+        let keys: Vec<u64> = c.keys().copied().collect();
+        for k in keys {
+            c.remove(&k);
+        }
+    });
+
+    // Seed the settled CACHE close to its 2 MiB budget with settled blocks.
+    let mut settled_blocks = Vec::new();
+    let mut settled_rcs = Vec::new();
+    let filler = "let item = compute(alpha, beta) + 1; // settled line\n".repeat(120);
+    for i in 0..160 {
+        let code = format!("// settled block {i}\n{filler}");
+        let rc = Highlighter::builtin().highlight(Some("rust"), &code);
+        settled_blocks.push(code);
+        settled_rcs.push(rc);
+        if cache_stats().1 > (CACHE_BYTES * 3) / 4 {
+            break;
+        }
+    }
+    let (entries_before, bytes_before) = cache_stats();
+    assert!(bytes_before > CACHE_BYTES / 2, "expected settled cache seeded > 1 MiB, got {bytes_before}");
+
+    // Stream a growing code block across 220 lines (would exceed 2 MiB cumulative if every
+    // superseded prefix were inserted into CACHE).
+    let mut live = String::new();
+    let mut prev_rc: Option<Rc<[Highlight]>> = None;
+    for i in 0..220 {
+        live.push_str(&format!("fn step_{i}(x: usize) -> usize {{ x + {i} }} // line {i}\n"));
+        let hl = Highlighter::builtin().highlight_streaming(Some("rust"), &live);
+        if i == 0 || i == 1 || i == 50 || i == 219 {
+            assert_eq!(hl.as_ref(), reference_builtin(Some("rust"), &live).as_slice(), "parity at line {i}");
+        }
+        // Repeated mid-line frames with the exact same coloured prefix reuse `Rc<[Highlight]>`
+        // directly from CachedStream without re-lexing or reallocating.
+        let again = Highlighter::builtin().highlight_streaming(Some("rust"), &live);
+        assert!(Rc::ptr_eq(&hl, &again), "unchanged prefix at line {i} must reuse Rc<[Highlight]>");
+        if let Some(prev) = prev_rc.take() {
+            assert!(!Rc::ptr_eq(&prev, &hl), "new line {i} must produce updated highlights");
+        }
+        prev_rc = Some(hl);
+    }
+
+    // Streaming prefixes must NOT pollute CACHE or evict ANY settled block.
+    assert_eq!(
+        cache_stats(),
+        (entries_before, bytes_before),
+        "highlight_streaming must not insert superseded prefixes into CACHE"
+    );
+    for (code, expected_rc) in settled_blocks.iter().zip(&settled_rcs) {
+        assert!(cache_contains(Some("rust"), code), "settled block must remain in CACHE");
+        let hit = Highlighter::builtin().highlight(Some("rust"), code);
+        assert!(Rc::ptr_eq(&hit, expected_rc), "settled block must return original cached Rc");
+    }
+
+    // Custom highlighters still delegate through highlight() so repeated mid-line prefixes cache.
+    let calls = Rc::new(Cell::new(0usize));
+    let calls_c = calls.clone();
+    let custom = Highlighter::new(move |_, code| {
+        calls_c.set(calls_c.get() + 1);
+        vec![(0..code.len().min(2), Paint::Kind(Syntax::Keyword))]
+    });
+    let a = custom.highlight_streaming(Some("custom"), "let a = 1;\n");
+    let b = custom.highlight_streaming(Some("custom"), "let a = 1;\n");
+    assert!(Rc::ptr_eq(&a, &b));
+    assert_eq!(calls.get(), 1);
+}

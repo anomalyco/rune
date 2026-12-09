@@ -312,6 +312,7 @@ pub struct Markdown {
     on_link: Option<LinkWire>,
     on_link_secondary: Option<LinkWire>,
     on_link_hover: Option<LinkWire>,
+    link_keys: links::LinkMemoKeys,
     link_menu: bool,
     link_look: Option<LinkLook>,
     link_help: Option<LinkHelp>,
@@ -355,7 +356,7 @@ thread_local! {
 
 impl Markdown {
     pub fn new(src: impl Into<String>) -> Markdown {
-        Markdown { src: src.into(), style: None, block_keys: Vec::new(), highlights: Vec::new(), dialect: Dialect::default(), input_transform: None, reveal: -1.0, streaming: false, on_link: None, on_link_secondary: None, on_link_hover: None, link_menu: true, link_look: None, link_help: None, link_ring: None, link_targets: None, code_link: None, text_links: None,
+        Markdown { src: src.into(), style: None, block_keys: Vec::new(), highlights: Vec::new(), dialect: Dialect::default(), input_transform: None, reveal: -1.0, streaming: false, on_link: None, on_link_secondary: None, on_link_hover: None, link_keys: links::LinkMemoKeys::default(), link_menu: true, link_look: None, link_help: None, link_ring: None, link_targets: None, code_link: None, text_links: None,
             on_task: None, tasks_read_only: false, selectable: false, copy_source: false, scroll_wide: false, wrap_code: false, wrap_anywhere: false, tentative: None, highlighter: Highlighter::builtin(),
             #[cfg(feature = "mermaid")]
             diagram_frame: None,
@@ -808,9 +809,8 @@ impl Markdown {
             bidi::directed(r.blocks_with_chunks(&blocks, Some(&meta), chunks.as_deref(), &maps, &keys, true, &dirs), root_dir).selection_group(self.selectable)
         });
         if !(self.selectable && self.copy_source) { return root; }
-        let names: Rc<[String]> = if chunked { Rc::from([]) } else { rendered_keys(blocks.len(), &keys).into() };
-        let src: Rc<str> = self.src.into();
-        root.selection_copy(move |sel| source_copy(&src, &starts, &names, chunked, sel))
+        let names = if chunked { Vec::new() } else { rendered_keys(blocks.len(), &keys) };
+        root.selection_copy(move |sel| source_copy(&self.src, &starts, &names, chunked, sel))
     }
 }
 
