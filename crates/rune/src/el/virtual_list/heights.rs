@@ -365,6 +365,9 @@ impl HeightsCache {
     pub(crate) fn clear_stamp(&mut self) {
         self.known.clear_stamp();
         self.estimates.clear_stamp();
+        if let super::reconcile::ReconcileState::Pending(p) = &mut self.reconcile {
+            p.invalidate_keys();
+        }
     }
 
     #[inline]
@@ -433,6 +436,9 @@ impl VirtualList {
         shared_scroll_cross_bound: Option<f32>,
         state_unchanged: bool,
     ) -> bool {
+        if self.heights_cache.is_pending() || self.extents.has_stale() {
+            return false;
+        }
         let cross_bits = committed_cross
             .filter(|&c| c > 0.0 && c.is_finite())
             .map(norm_f32_bits);
@@ -712,7 +718,11 @@ impl VirtualList {
     pub(crate) fn clear_known_heights(&mut self) -> bool {
         self.heights_cache.known.clear_all();
         self.heights_cache.known_count = 0;
+        if let super::reconcile::ReconcileState::Pending(p) = &mut self.heights_cache.reconcile {
+            p.clear_known_layer();
+        }
         if self.known.is_empty() {
+            self.finish_reconcile_if_clean();
             return false;
         }
         let mut changed = false;
@@ -729,6 +739,7 @@ impl VirtualList {
             }
         }
         dirty.flush(self);
+        self.finish_reconcile_if_clean();
         changed
     }
 

@@ -353,5 +353,6 @@ impl super::VirtualList {
         if row >= self.measured.len() { return; }
         self.set_measured_slot(row, Some(height));
         self.extents.set_extent(row, f64::from(height));
+        self.finish_reconcile_if_clean();
     }
 }

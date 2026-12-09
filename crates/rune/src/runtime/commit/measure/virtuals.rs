@@ -88,14 +88,20 @@ impl Measurement<'_> {
     /// is the scroll viewport `el` is the content of.
     #[allow(clippy::too_many_arguments)]
     pub(in crate::runtime::commit) fn window_tree(&mut self, el: &mut El, parent: &str, index: usize, scroll: Option<ScrollCtx<'_>>, tx: &Tx, force_all: bool, bounds_xy: (f32, f32), inert: bool, disabled: bool, selection_off: bool, group: Option<&str>, parent_sx: bool, keep_windows: bool, in_region: bool) {
+        self.window_tree_inner(el, parent, index, scroll, tx, force_all, bounds_xy, inert, disabled, selection_off, group, parent_sx, keep_windows, in_region, crate::el::Flow::Ltr);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn window_tree_inner(&mut self, el: &mut El, parent: &str, index: usize, scroll: Option<ScrollCtx<'_>>, tx: &Tx, force_all: bool, bounds_xy: (f32, f32), inert: bool, disabled: bool, selection_off: bool, group: Option<&str>, parent_sx: bool, keep_windows: bool, in_region: bool, parent_flow: crate::el::Flow) {
         if !el.flags.has(ElFlags::HAS_VIRTUAL) {
             return;
         }
+        let (flow, _) = crate::el::step_direction(parent_flow, crate::el::DirEvent::of(el));
         let path = node_path(parent, el.key.as_deref(), index);
         // A memo reused whole whose lists mount what the last commit did stays a placeholder,
         // so flattening reuses its nodes, rows included. Flattening skips memo reuse for a direct
         // child of a horizontal scroll viewport (`parent_sx`), so those must expand here.
-        if keep_windows && !parent_sx && self.keeps_windows(el, &path, scroll, tx, force_all, bounds_xy, group) {
+        if keep_windows && !parent_sx && self.keeps_windows(el, &path, scroll, tx, force_all, bounds_xy, group, parent_flow) {
             return;
         }
         let memo_region = el.memo.as_ref().map(|b| b.region);
@@ -120,7 +126,7 @@ impl Measurement<'_> {
         if let Some(estimate) = el.cold.virtual_estimate {
             assert!(!is_virtual_items, "element at {path:?} cannot combine `.virtual_items(..)` with `.virtualize(..)` / `.virtual_rows(..)`");
             let can_flat_list = !parent_sx && in_region && (!had_memo || root_matches);
-            if keep_windows && can_flat_list && self.keeps_list_window(el, &path, estimate, scroll, bound_w, tx, force_all, group) {
+            if keep_windows && can_flat_list && self.keeps_list_window(el, &path, estimate, scroll, bound_w, tx, force_all, group, flow) {
                 return;
             }
             let record_list_id = (can_flat_list && crate::memo::el_flatten_reusable(el))
@@ -128,7 +134,7 @@ impl Measurement<'_> {
                 .flatten();
             let w = match self.windowed.remove(&path) {
                 Some(w) => w,
-                None => self.window(el, &path, estimate, scroll, bound_w, tx, force_all),
+                None => self.window(el, &path, estimate, scroll, bound_w, tx, force_all, flow),
             };
             let source = el.cold.get_mut_if_some().and_then(|c| c.virtual_rows.take());
             for (i, key) in w.renamed {
@@ -177,8 +183,8 @@ impl Measurement<'_> {
             );
         let sole_in_flow_idx = scroll_allows_sole.then(|| sole_in_flow_child_index(&el.children)).flatten();
         let scroll = match el.cold.scroll {
-            Some(s) => Some(ScrollCtx::from_el(path.as_str(), s.stick_bottom, el, bound_w, bound)),
-            None => scroll.map(|sc| ScrollCtx { nested: sc.nested || is_virtual, sole_child: false, ..sc }),
+            Some(s) => Some(ScrollCtx::from_el(path.as_str(), s.stick_bottom, el, bound_w, bound, flow)),
+            None => scroll.map(|sc| ScrollCtx { nested: sc.nested || is_virtual, sole_child: false, rtl: sc.rtl || flow == crate::el::Flow::Rtl, ..sc }),
         };
         let child_sx = el.cold.scroll.is_some() && el.cold.scroll_axes.x();
         let child_group = if el.flags.has(ElFlags::SELECTION_GROUP) { Some(path.as_str()) } else { group };
@@ -189,7 +195,7 @@ impl Measurement<'_> {
                 ..sc
             });
             let cb = (bounds_x.of(child), bounds.of(child));
-            self.window_tree(child, &path, i, child_scroll, tx, force_all, cb, inert, disabled, selection_off, child_group, child_sx, keep_windows, in_region);
+            self.window_tree_inner(child, &path, i, child_scroll, tx, force_all, cb, inert, disabled, selection_off, child_group, child_sx, keep_windows, in_region, flow);
         }
     }
 
@@ -197,7 +203,7 @@ impl Measurement<'_> {
     /// offset its anchor keeps and the rows it culls. Reads `el` only: the caller applies the
     /// padding, the renamed keys and the rows.
     #[allow(clippy::too_many_arguments)]
-    fn window(&mut self, el: &El, path: &str, estimate: f32, scroll: Option<ScrollCtx<'_>>, el_bound_w: f32, tx: &Tx, force_all: bool) -> Window {
+    fn window(&mut self, el: &El, path: &str, estimate: f32, scroll: Option<ScrollCtx<'_>>, el_bound_w: f32, tx: &Tx, force_all: bool, flow: crate::el::Flow) -> Window {
         let grid_spec = el.cold.virtual_grid.filter(|g| g.is_active());
         let horizontal = crate::el::virtual_list::resolve_horizontal(el, scroll.map(|s| s.axes));
         if !horizontal && grid_spec.is_none() {
@@ -423,9 +429,8 @@ impl Measurement<'_> {
         let committed_cross = list.map(|li| if horizontal { self.nodes[li].local.h } else { self.nodes[li].local.w });
         let heights_key = keeps::known_heights_key(park_env, el.cold.virtual_row_heights_version, whole_rows, horizontal, el_bound_w, scroll_bound_w, scroll_bound, committed_cross);
         let allow_skip = !restored && (self.state_unchanged || !self.pass.trusts_estimates());
-        let is_rtl = scroll_ctx.rtl
-            || el.flags.dir() == Some(crate::Direction::Rtl)
-            || list.is_some_and(|li| self.nodes[li].flow == crate::el::Flow::Rtl)
+        let is_rtl = flow == crate::el::Flow::Rtl
+            || scroll_ctx.rtl
             || matches!(el.style.flex_direction(), taffy::style::FlexDirection::RowReverse | taffy::style::FlexDirection::ColumnReverse);
         let exact_need = exact_need_for_virtual(v, path, scroll_path, tx, self.scroll_requests);
         let (heights_changed, estimates_changed) = v.sync_extents_checked(
@@ -503,13 +508,13 @@ impl Measurement<'_> {
     /// and no focused or selected row built off screen. Its lists are windowed either way, once:
     /// when it can't stay, `window_tree` applies these windows to the expanded subtree.
     #[allow(clippy::too_many_arguments)]
-    fn keeps_windows(&mut self, el: &El, path: &str, scroll: Option<ScrollCtx<'_>>, tx: &Tx, force_all: bool, bounds_xy: (f32, f32), group: Option<&str>) -> bool {
+    fn keeps_windows(&mut self, el: &El, path: &str, scroll: Option<ScrollCtx<'_>>, tx: &Tx, force_all: bool, bounds_xy: (f32, f32), group: Option<&str>, parent_flow: crate::el::Flow) -> bool {
         let Some(built) = el.memo_built() else { return false };
         if !built.region || !built.reusable || built.has_retained || self.retained.has_under(path) || force_all || !matches!(self.pass, Pass::First) || !crate::memo::flattened(built.id) || !memo_reuse::same_root_el(el, built, false) {
             return false;
         }
         let mut lists = Vec::new();
-        if !windowed_lists(el, path, scroll, bounds_xy, group, &mut lists) {
+        if !windowed_lists(el, path, scroll, bounds_xy, group, parent_flow, &mut lists) {
             return false;
         }
         // An outer memo that couldn't stay windowed these lists already: they apply as picked.
@@ -522,12 +527,12 @@ impl Measurement<'_> {
         let mut all_kept = true;
         let mut kept = Vec::with_capacity(lists.len());
         let mut outer_meta = Vec::with_capacity(if nested_candidates.is_empty() { 0 } else { lists.len() });
-        for (list_path, list_el, list_scroll, list_bound_w, list_group) in lists {
+        for (list_path, list_el, list_scroll, list_bound_w, list_group, list_flow) in lists {
             let Some(estimate) = list_el.cold.virtual_estimate else { return false };
             let held = self.virtuals.get(&list_path).is_some_and(|v| {
                 v.mounted.is_some() && v.selection.scope.group_path.as_deref() == list_group.as_deref() && v.row_reads.hold()
             });
-            let w = self.window(list_el, &list_path, estimate, list_scroll.as_ref().map(OwnedScrollCtx::as_ref), list_bound_w, tx, force_all);
+            let w = self.window(list_el, &list_path, estimate, list_scroll.as_ref().map(OwnedScrollCtx::as_ref), list_bound_w, tx, force_all, list_flow);
             let v = self.virtuals.get_mut(&list_path).expect("windowed");
             all_kept &= keeps::keeps_mounted(v, &list_path, held, w.same, self.focused);
             self.windowed.insert(list_path.clone(), w);
@@ -548,7 +553,7 @@ impl Measurement<'_> {
     /// Keeps a single `virtual_rows` list's mounted rows inside a kept `region` whose enclosing
     /// placeholder could not stay whole (e.g. a sibling `text_input` or another list that moved).
     #[allow(clippy::too_many_arguments)]
-    fn keeps_list_window(&mut self, el: &mut El, path: &str, estimate: f32, scroll: Option<ScrollCtx<'_>>, el_bound_w: f32, tx: &Tx, force_all: bool, group: Option<&str>) -> bool {
+    fn keeps_list_window(&mut self, el: &mut El, path: &str, estimate: f32, scroll: Option<ScrollCtx<'_>>, el_bound_w: f32, tx: &Tx, force_all: bool, group: Option<&str>, flow: crate::el::Flow) -> bool {
         let Some(rows_id) = el.cold.virtual_rows.as_ref().map(|r| r.id) else { return false };
         if self.retained.has_under(path) || force_all || !matches!(self.pass, Pass::First) || !crate::memo::flattened_list(rows_id.get()) || !crate::memo::el_flatten_reusable(el) {
             return false;
@@ -562,7 +567,7 @@ impl Measurement<'_> {
         });
         let w = match self.windowed.remove(path) {
             Some(w) => w,
-            None => self.window(el, path, estimate, scroll, el_bound_w, tx, force_all),
+            None => self.window(el, path, estimate, scroll, el_bound_w, tx, force_all, flow),
         };
         let v = self.virtuals.get_mut(path).expect("windowed");
         if !keeps::keeps_mounted(v, path, held, w.same, self.focused) {
@@ -755,10 +760,10 @@ pub(in crate::runtime::commit) struct ScrollCtx<'a> {
 }
 
 impl<'a> ScrollCtx<'a> {
-    fn from_el(path: &'a str, sticky: bool, el: &El, bound_w: f32, bound: f32) -> Self {
+    fn from_el(path: &'a str, sticky: bool, el: &El, bound_w: f32, bound: f32, flow: crate::el::Flow) -> Self {
         let (exact_w, exact_h) = resize_proportion::exact_size(&el.style);
         let e = el.cold.scroll_edges;
-        Self { path, sticky, axes: el.cold.scroll_axes, bound_w, bound, exact_w, exact_h, nested: false, sole_child: true, no_anchor: e.no_anchor, anchor: e.anchor, resize_proportion: e.resize_proportion, rtl: el.flags.dir() == Some(crate::Direction::Rtl) }
+        Self { path, sticky, axes: el.cold.scroll_axes, bound_w, bound, exact_w, exact_h, nested: false, sole_child: true, no_anchor: e.no_anchor, anchor: e.anchor, resize_proportion: e.resize_proportion, rtl: flow == crate::el::Flow::Rtl }
     }
 }
 
@@ -810,7 +815,9 @@ fn exact_need_for_virtual(
         }
     }
     let Some(cold) = tx.cold().filter(|c| c.scrolls()) else { return need };
-    if cold.scroll_bottom.iter().any(|(k, _)| crate::el::virtual_list::VirtualList::path_matches_selector(scroll_path, k) || crate::el::virtual_list::VirtualList::path_matches_selector(list_path, k)) {
+    if cold.scroll_bottom.iter().any(|(k, _)| crate::el::virtual_list::VirtualList::path_matches_selector(scroll_path, k) || crate::el::virtual_list::VirtualList::path_matches_selector(list_path, k))
+        || cold.scroll_pages.iter().any(|(k, ..)| crate::el::virtual_list::VirtualList::path_matches_selector(scroll_path, k) || crate::el::virtual_list::VirtualList::path_matches_selector(list_path, k))
+    {
         return ExactNeed::All;
     }
     for r in &cold.scroll_to {
@@ -834,12 +841,13 @@ fn exact_need_for_virtual(
     need
 }
 
-type WindowedList<'e> = (String, &'e El, Option<OwnedScrollCtx>, f32, Option<String>);
+type WindowedList<'e> = (String, &'e El, Option<OwnedScrollCtx>, f32, Option<String>, crate::el::Flow);
 
-fn windowed_lists<'e>(el: &'e El, path: &str, scroll: Option<ScrollCtx<'_>>, bounds_xy: (f32, f32), group: Option<&str>, out: &mut Vec<WindowedList<'e>>) -> bool {
+fn windowed_lists<'e>(el: &'e El, path: &str, scroll: Option<ScrollCtx<'_>>, bounds_xy: (f32, f32), group: Option<&str>, parent_flow: crate::el::Flow, out: &mut Vec<WindowedList<'e>>) -> bool {
     if !el.flags.has(ElFlags::HAS_VIRTUAL) {
         return true;
     }
+    let (flow, _) = crate::el::step_direction(parent_flow, crate::el::DirEvent::of(el));
     let kids: &[El] = match el.memo_children() {
         Some(m) if el.children.is_empty() && !el.flags.has(ElFlags::MEMO_EXTENDED) => &m.children,
         Some(_) => return false,
@@ -856,7 +864,7 @@ fn windowed_lists<'e>(el: &'e El, path: &str, scroll: Option<ScrollCtx<'_>>, bou
         if el.cold.virtual_rows.is_none() {
             return false;
         }
-        out.push((path.to_owned(), el, scroll.map(OwnedScrollCtx::from_ctx), bound_w, child_group.map(str::to_owned)));
+        out.push((path.to_owned(), el, scroll.map(OwnedScrollCtx::from_ctx), bound_w, child_group.map(str::to_owned), flow));
     }
     let scrolls_y = el.cold.scroll.is_some() && el.cold.scroll_axes.y();
     let scrolls_x = el.cold.scroll.is_some() && el.cold.scroll_axes.x();
@@ -873,15 +881,15 @@ fn windowed_lists<'e>(el: &'e El, path: &str, scroll: Option<ScrollCtx<'_>>, bou
         );
     let sole_in_flow_idx = scroll_allows_sole.then(|| sole_in_flow_child_index(kids)).flatten();
     let scroll = match el.cold.scroll {
-        Some(s) => Some(ScrollCtx::from_el(path, s.stick_bottom, el, bound_w, bound)),
-        None => scroll.map(|sc| ScrollCtx { nested: sc.nested || is_virtual, sole_child: false, ..sc }),
+        Some(s) => Some(ScrollCtx::from_el(path, s.stick_bottom, el, bound_w, bound, flow)),
+        None => scroll.map(|sc| ScrollCtx { nested: sc.nested || is_virtual, sole_child: false, rtl: sc.rtl || flow == crate::el::Flow::Rtl, ..sc }),
     };
     kids.iter().enumerate().filter(|(_, c)| c.flags.has(ElFlags::HAS_VIRTUAL)).all(|(i, child)| {
         let child_scroll = scroll.map(|sc| ScrollCtx {
             sole_child: sc.sole_child && sole_in_flow_idx == Some(i),
             ..sc
         });
-        windowed_lists(child, &node_path(path, child.key.as_deref(), i), child_scroll, (bounds_x.of(child), bounds.of(child)), child_group, out)
+        windowed_lists(child, &node_path(path, child.key.as_deref(), i), child_scroll, (bounds_x.of(child), bounds.of(child)), child_group, flow, out)
     })
 }
 

@@ -143,6 +143,21 @@ impl LeafGens {
         if take == 0 {
             return;
         }
+        if self_len == 0 {
+            *self = match other {
+                Self::Uniform(g) => Self::Uniform(g),
+                Self::Mixed(v) => {
+                    let mut out = Self::Mixed(if skip_first {
+                        v.into_iter().skip(1).collect()
+                    } else {
+                        v
+                    });
+                    out.collapse();
+                    out
+                }
+            };
+            return;
+        }
         match (&mut *self, other) {
             (Self::Uniform(a), Self::Uniform(b)) if *a == b => {}
             (Self::Uniform(a), Self::Uniform(b)) => {
@@ -234,14 +249,14 @@ pub(super) fn raw_extent_and_gen(node: &Node, index: usize) -> Option<(f64, u32)
     }
 }
 
-/// Returns the first contiguous run range inside `query` whose generation is strictly less than
-/// `current_gen`, skipping fresh subtrees in `O(1)` via `Summary::min_gen`.
+/// Returns the first contiguous run range and its generation inside `query` whose generation is
+/// strictly less than `current_gen`, skipping fresh subtrees in `O(1)` via `Summary::min_gen`.
 pub(super) fn first_stale_in_node(
     node: &Node,
     base: usize,
     query: Range<usize>,
     current_gen: u32,
-) -> Option<Range<usize>> {
+) -> Option<(Range<usize>, u32)> {
     let s = node.summary();
     let end = base + s.count;
     if s.min_gen >= current_gen || query.start >= end || query.end <= base {
@@ -252,8 +267,9 @@ pub(super) fn first_stale_in_node(
             let mut pos = base;
             for (i, &r) in runs.iter().enumerate() {
                 let run_end = pos + r.count;
-                if run_end > query.start && pos < query.end && gens.get(i) < current_gen {
-                    return Some(pos.max(query.start)..run_end.min(query.end));
+                let run_gen = gens.get(i);
+                if run_end > query.start && pos < query.end && run_gen < current_gen {
+                    return Some((pos.max(query.start)..run_end.min(query.end), run_gen));
                 }
                 pos = run_end;
                 if pos >= query.end {

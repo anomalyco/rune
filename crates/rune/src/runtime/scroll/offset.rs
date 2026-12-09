@@ -139,6 +139,7 @@ impl RuntimeCore {
     /// it that scrolls an axis it asks for, clamped to its content. Axes the viewport doesn't
     /// scroll are left alone.
     pub(in crate::runtime) fn scroll_to_offsets(&mut self, app: &mut dyn AppDriver, requests: Vec<ScrollRequest>) {
+        self.resolve_stale_virtuals_for_offsets(app, &requests);
         // This frame's commit may have changed the content: measure the extent first.
         self.step_scroll(0.0);
         let animate = !self.reduced_motion && !self.settled;

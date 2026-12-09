@@ -151,7 +151,6 @@ impl RowExtentIndex {
     pub(crate) fn is_empty(&self) -> bool { matches!(self.root, Root::Empty) }
 
     /// Active generation counter (`O(1)`). Runs with generation `< self.generation()` are stale.
-    #[cfg(test)]
     #[inline]
     pub(crate) fn generation(&self) -> u32 { self.generation }
 
@@ -187,9 +186,9 @@ impl RowExtentIndex {
         self.raw_extent_and_gen_of(index).is_some_and(|(_, g)| g < self.generation)
     }
 
-    /// Returns the first contiguous stale run range intersecting `range`, in `O(log N)` (`O(1)` when
-    /// no stale rows exist).
-    pub(crate) fn first_stale_in(&self, range: Range<usize>) -> Option<Range<usize>> {
+    /// Returns the first contiguous stale run range and its generation intersecting `range`,
+    /// in `O(log N)` (`O(1)` when no stale rows exist).
+    pub(crate) fn first_stale_with_gen(&self, range: Range<usize>) -> Option<(Range<usize>, u32)> {
         let len = self.len();
         let lo = range.start.min(len);
         let hi = range.end.min(len);
@@ -198,9 +197,22 @@ impl RowExtentIndex {
         }
         match &self.root {
             Root::Empty => None,
-            Root::Single(_, g) => (*g < self.generation).then_some(lo..hi),
+            Root::Single(_, g) => (*g < self.generation).then_some((lo..hi, *g)),
             Root::Tree(n) => first_stale_in_node(n, 0, lo..hi, self.generation),
         }
+    }
+
+    /// Returns the first contiguous stale run range intersecting `range`, in `O(log N)` (`O(1)` when
+    /// no stale rows exist).
+    #[inline]
+    pub(crate) fn first_stale_in(&self, range: Range<usize>) -> Option<Range<usize>> {
+        self.first_stale_with_gen(range).map(|(r, _)| r)
+    }
+
+    /// Sets the active generation directly for testing `u32::MAX` wraparound normalization.
+    #[cfg(test)]
+    pub(crate) fn set_generation_for_test(&mut self, generation: u32) {
+        self.generation = generation;
     }
 
     /// Returns the last contiguous stale run range intersecting `range`, in `O(log N)` (`O(1)` when
@@ -378,18 +390,23 @@ impl RowExtentIndex {
                     *run_gen = target_gen;
                 } else {
                     let mut runs = Vec::with_capacity(3);
-                    let mut gens = Vec::with_capacity(3);
                     if index > 0 {
                         runs.push(Run { count: index, extent: orig.extent });
-                        gens.push(orig_gen);
                     }
                     runs.push(Run { count: 1, extent: target_raw });
-                    gens.push(target_gen);
                     if index + 1 < orig.count {
                         runs.push(Run { count: orig.count - index - 1, extent: orig.extent });
-                        gens.push(orig_gen);
                     }
-                    self.root = Root::Tree(Box::new(Node::leaf_with_gens(runs, LeafGens::Mixed(gens))));
+                    let leaf = if orig_gen == target_gen {
+                        Node::leaf_uniform(runs, target_gen)
+                    } else {
+                        let mut gens = Vec::with_capacity(runs.len());
+                        if index > 0 { gens.push(orig_gen); }
+                        gens.push(target_gen);
+                        if index + 1 < orig.count { gens.push(orig_gen); }
+                        Node::leaf_with_gens(runs, LeafGens::Mixed(gens))
+                    };
+                    self.root = Root::Tree(Box::new(leaf));
                 }
                 orig.extent
             }

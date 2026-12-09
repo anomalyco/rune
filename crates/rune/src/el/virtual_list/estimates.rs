@@ -88,7 +88,11 @@ impl VirtualList {
     pub(crate) fn clear_row_estimates(&mut self) -> bool {
         self.heights_cache.estimates.clear_all();
         self.heights_cache.estimates_count = 0;
+        if let super::reconcile::ReconcileState::Pending(p) = &mut self.heights_cache.reconcile {
+            p.clear_estimates_layer();
+        }
         if self.estimates.is_empty() {
+            self.finish_reconcile_if_clean();
             return false;
         }
         let mut heights_changed = false;
@@ -105,6 +109,7 @@ impl VirtualList {
             }
         }
         dirty.flush(self);
+        self.finish_reconcile_if_clean();
         heights_changed
     }
 

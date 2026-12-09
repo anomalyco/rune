@@ -298,6 +298,7 @@ impl VirtualList {
     /// Rebuilds `self.extents` bottom-up in `O(N)` with tightly packed B-tree leaves from the
     /// current `measured` / `known` / `estimates` layers.
     pub(super) fn rebuild_extents(&mut self) {
+        self.clear_stale_measured_if_pending();
         let rows = self.measured.len();
         let mut builder = ExtentBuilder::new();
         for r in 0..rows {
@@ -309,6 +310,7 @@ impl VirtualList {
         }
         self.extents = builder.finish(f64::from(self.estimate), f64::from(self.gap));
         self.heights_cache.clear_reconcile();
+        debug_assert_eq!(self.extents.has_stale(), self.heights_cache.is_pending());
     }
 
     /// Whether this list rebases Taffy padding to window-local coordinates for wide `f64` precision.
@@ -434,6 +436,7 @@ impl VirtualList {
         if range.is_empty() && added == 0 {
             return Some(offset.and_then(|o| self.capture_anchor_in_viewport(o, |_| true)));
         }
+        self.materialize_pending();
         let survives = |k: &str| self.index_of(k).is_some_and(|i| !range.contains(&i));
         let anchor = if self.no_anchor {
             None

@@ -48,9 +48,10 @@ pub(super) enum LayerSyncMode {
 pub(super) enum MeasuredStalePolicy {
     /// Keep existing `measured[r]` (e.g. `virtual_row_estimates` changes never clear `measured`).
     Keep,
-    /// Clear stale offscreen `measured[r]` as each stale block is reconciled (e.g. cross-width or
-    /// display-scale invalidation on a large list).
-    ClearOnReconcile,
+    /// Clear `measured[r]` only for rows whose `RowExtentIndex` run generation is strictly older
+    /// than the cutoff (`run_gen < cutoff`). Rows freshly measured at `>= cutoff` stay preserved
+    /// even if a subsequent commit advances `extents.generation()` to resync `known` / `estimates`.
+    ClearOlderThan(u32),
 }
 
 /// Exact prefix resolution requested before returning from [`VirtualList::sync_extents_checked`].
@@ -169,6 +170,30 @@ impl PendingReconcile {
     }
 
     #[inline]
+    pub(super) fn invalidate_keys(&mut self) {
+        self.known_key = None;
+        self.estimates_key = None;
+    }
+
+    #[inline]
+    pub(super) fn clear_known_layer(&mut self) {
+        self.known_mode = LayerSyncMode::UpToDate;
+        self.known_key = None;
+        self.known_id = None;
+        self.known_cb = None;
+        self.known_reads = Default::default();
+    }
+
+    #[inline]
+    pub(super) fn clear_estimates_layer(&mut self) {
+        self.estimates_mode = LayerSyncMode::UpToDate;
+        self.estimates_key = None;
+        self.estimates_id = None;
+        self.estimates_cb = None;
+        self.estimates_reads = Default::default();
+    }
+
+    #[inline]
     fn layer_matches(
         stored_key: Option<KnownHeightsKey>,
         stored_id: Option<NonZeroU64>,
@@ -214,7 +239,6 @@ impl ChunkOutcome {
 
 impl VirtualList {
     /// Whether this list currently has any old-generation offscreen blocks pending reconciliation.
-    #[cfg(test)]
     #[inline]
     pub(crate) fn has_stale_extents(&self) -> bool {
         self.extents.has_stale()
@@ -310,9 +334,16 @@ impl VirtualList {
             let kc = self.clear_known_heights();
             let ec = self.clear_row_estimates();
             if self.heights_cache.is_pending() {
+                if ctx.force_eager || self.grid_cols > 0 || rows <= LAZY_RECONCILE_THRESHOLD {
+                    let changed = self.resolve_all_stale(state);
+                    debug_assert_eq!(self.extents.has_stale(), self.heights_cache.is_pending());
+                    return (kc || changed, ec);
+                }
                 let (pk, pe) = self.reconcile_measured_only(state, &ctx);
+                debug_assert_eq!(self.extents.has_stale(), self.heights_cache.is_pending());
                 return (kc || pk, ec || pe);
             }
+            debug_assert_eq!(self.extents.has_stale(), self.heights_cache.is_pending());
             return (kc, ec);
         }
 
@@ -359,7 +390,7 @@ impl VirtualList {
             && has_prior;
 
         if !use_lazy {
-            self.heights_cache.reconcile = ReconcileState::Clean;
+            self.materialize_pending();
             let kc = self.sync_known_heights_checked(
                 heights,
                 state,
@@ -376,6 +407,7 @@ impl VirtualList {
                 ctx.appended_from,
                 ctx.allow_unchanged_skip,
             );
+            debug_assert_eq!(self.extents.has_stale(), self.heights_cache.is_pending());
             return (kc, ec);
         }
 
@@ -405,7 +437,7 @@ impl VirtualList {
         }
 
         let len = self.keys.len();
-        let (need_new_gen, next_known_mode, next_est_mode, carried_measured_policy) = self
+        let (need_new_gen, next_known_mode, next_est_mode, mut carried_measured_policy) = self
             .classify_lazy_transition(
                 heights,
                 heights_key,
@@ -416,6 +448,10 @@ impl VirtualList {
             );
 
         if need_new_gen {
+            if self.extents.generation() >= u32::MAX - 2 {
+                self.materialize_pending();
+                carried_measured_policy = MeasuredStalePolicy::Keep;
+            }
             let generation = self.extents.invalidate_generation();
             if next_known_mode == LayerSyncMode::Deferred {
                 self.heights_cache.known.clear_stamp();

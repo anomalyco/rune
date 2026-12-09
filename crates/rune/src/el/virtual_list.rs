@@ -288,6 +288,7 @@ impl VirtualList {
             self.finish_rekey(keys, places, vec![None; row_len], Vec::new(), Vec::new(), Vec::new(), vec![commit; n], extents);
             return (None, renamed);
         }
+        self.materialize_pending();
         let mut places = Places::with_capacity(n);
         let (track_known, track_est, track_no_anchor) = (grid_cols == 0 && !self.known.is_empty(), grid_cols == 0 && !self.estimates.is_empty(), !self.row_no_anchor.is_empty());
         let (mut born, mut extents_builder, mut measured, mut known, mut estimates, mut row_no_anchor) = (
@@ -488,6 +489,7 @@ impl VirtualList {
         let Some(i) = self.index_of(key) else { return };
         self.set_measured_slot(i, Some(height));
         self.extents.set_extent(i, f64::from(height));
+        self.finish_reconcile_if_clean();
     }
 
     #[inline]
@@ -801,6 +803,9 @@ mod extent_index_tests;
 
 #[cfg(test)]
 mod heights_tests;
+
+#[cfg(test)]
+mod lazy_resize_edge_tests;
 
 #[cfg(test)]
 mod lazy_resize_tests;

@@ -136,7 +136,6 @@ impl VirtualList {
 
     /// Resolves every stale block in `0..=target_row` before exact navigation, accessibility, or
     /// `scroll_into_view` queries `prefix(target_row)` or `extent_of(target_row)`.
-    #[cfg(test)]
     pub(crate) fn resolve_prefix_through(
         &mut self,
         target_row: usize,
@@ -144,22 +143,67 @@ impl VirtualList {
     ) -> bool {
         if !self.extents.has_stale() {
             self.finish_reconcile_if_clean();
+            debug_assert_eq!(self.extents.has_stale(), self.heights_cache.is_pending());
             return false;
         }
         let out = self.reconcile_exact_prefix(target_row, state);
-        self.heights_cache.last_stats.exact_visited += out.visited;
+        #[cfg(test)]
+        {
+            self.heights_cache.last_stats.exact_visited += out.visited;
+        }
         self.finish_reconcile_if_clean();
+        debug_assert_eq!(self.extents.has_stale(), self.heights_cache.is_pending());
         out.known_changed || out.estimates_changed
     }
 
     /// Resolves every remaining stale block in the list (e.g. for exact `extent()` / bottom jumps).
-    #[cfg(test)]
     pub(crate) fn resolve_all_stale(&mut self, state: StatesRef<'_>) -> bool {
         let rows = self.row_count();
         if rows == 0 {
+            self.finish_reconcile_if_clean();
             return false;
         }
         self.resolve_prefix_through(rows - 1, state)
+    }
+
+    /// Clears stale `self.measured[r]` rows under `MeasuredStalePolicy::ClearOlderThan(cutoff)`
+    /// without touching freshly measured rows at `run_gen >= cutoff`.
+    pub(in crate::el::virtual_list) fn clear_stale_measured_if_pending(&mut self) {
+        let cutoff = match &self.heights_cache.reconcile {
+            ReconcileState::Pending(p) => match p.measured_policy {
+                MeasuredStalePolicy::ClearOlderThan(c) => c,
+                MeasuredStalePolicy::Keep => return,
+            },
+            ReconcileState::Clean => return,
+        };
+        let rows = self.row_count();
+        let mut cursor = 0usize;
+        while cursor < rows
+            && let Some((stale, run_gen)) = self.extents.first_stale_with_gen(cursor..rows)
+        {
+            if run_gen < cutoff {
+                for r in stale.start..stale.end {
+                    self.set_measured_slot(r, None);
+                }
+            }
+            cursor = stale.end;
+        }
+    }
+
+    /// Canonical exit transition from `ReconcileState::Pending` -> `ReconcileState::Clean`.
+    ///
+    /// Clears stale `measured[r]` rows under `ClearOlderThan(cutoff)`, rebuilds `self.extents`
+    /// cleanly if any old-generation runs remain, and establishes `!has_stale() && !is_pending()`.
+    pub(in crate::el::virtual_list) fn materialize_pending(&mut self) {
+        if !self.heights_cache.is_pending() && !self.extents.has_stale() {
+            return;
+        }
+        self.clear_stale_measured_if_pending();
+        self.heights_cache.reconcile = ReconcileState::Clean;
+        if self.extents.has_stale() {
+            self.rebuild_extents();
+        }
+        debug_assert_eq!(self.extents.has_stale(), self.heights_cache.is_pending());
     }
 
     pub(super) fn reconcile_exact_prefix(
@@ -364,14 +408,25 @@ impl VirtualList {
             return ChunkOutcome::default();
         };
         let StaleApprox::PriorExtent = p.approx;
-        let _gen = p.generation;
+        debug_assert_eq!(p.generation, self.extents.generation());
         let known_mode = p.known_mode;
         let est_mode = p.estimates_mode;
         let measured_policy = p.measured_policy;
-        let known_whole = p.known_key.is_some_and(|k| k.whole_rows);
-        let est_whole = p.estimates_key.is_some_and(|k| k.whole_rows);
+        let known_whole = p
+            .known_key
+            .or(p.estimates_key)
+            .is_some_and(|k| k.whole_rows);
+        let est_whole = p
+            .estimates_key
+            .or(p.known_key)
+            .is_some_and(|k| k.whole_rows);
         let known_cb = p.known_cb.clone();
         let est_cb = p.estimates_cb.clone();
+        if (known_mode == LayerSyncMode::Deferred && known_cb.is_none())
+            || (est_mode == LayerSyncMode::Deferred && est_cb.is_none())
+        {
+            return ChunkOutcome::default();
+        }
         let prev_known_reads = p.known_reads.clone();
         let prev_est_reads = p.estimates_reads.clone();
 
@@ -382,7 +437,7 @@ impl VirtualList {
         let mut new_est_reads: Option<crate::tracked::Reads> = None;
 
         while cursor < hi && remaining > 0 {
-            let Some(stale) = self.extents.first_stale_in(cursor..hi) else {
+            let Some((stale, run_gen)) = self.extents.first_stale_with_gen(cursor..hi) else {
                 break;
             };
             let chunk_len = stale.len().min(remaining).min(RESOLVE_BATCH_CAP);
@@ -390,7 +445,9 @@ impl VirtualList {
             batch.clear();
             batch.reserve(chunk_len);
 
-            if measured_policy == MeasuredStalePolicy::ClearOnReconcile {
+            if let MeasuredStalePolicy::ClearOlderThan(cutoff) = measured_policy
+                && run_gen < cutoff
+            {
                 for r in stale.start..chunk_end {
                     if self.set_measured_slot(r, None).is_some() {
                         outcome.known_changed = true;
@@ -508,7 +565,7 @@ impl VirtualList {
     }
 
     pub(in crate::el::virtual_list) fn finish_reconcile_if_clean(&mut self) {
-        if self.extents.has_stale() {
+        if !self.heights_cache.is_pending() || self.extents.has_stale() {
             return;
         }
         let prev = std::mem::replace(&mut self.heights_cache.reconcile, ReconcileState::Clean);
@@ -539,36 +596,73 @@ impl VirtualList {
         }
     }
 
-    /// Initiates lazy `ClearOnReconcile` invalidation of offscreen `measured` rows on large lists.
-    /// Keeps mounted rows (and `pinned_header`) fresh at the new generation in `O(mounted_rows)`.
+    /// Initiates lazy `ClearOlderThan(cutoff)` invalidation of offscreen `measured` rows on large
+    /// lists. When `keep_mounted` is true, mounted measured rows (and `pinned_header`) are tagged at
+    /// `cutoff` in `O(mounted_rows)` so neither this pass nor a subsequent callback resync wipes
+    /// their fresh layout measurements; if a callback layer is already `Deferred`, one additional
+    /// generation bump keeps mounted rows eligible for callback reconciliation while preserving
+    /// their `measured[r]` against `ClearOlderThan(cutoff)`.
     pub(in crate::el::virtual_list) fn invalidate_measured_lazy(&mut self, keep_mounted: bool) {
-        let generation = self.extents.invalidate_generation();
+        if self.extents.generation() >= u32::MAX - 2 {
+            self.materialize_pending();
+        }
+        let has_deferred = matches!(
+            &self.heights_cache.reconcile,
+            ReconcileState::Pending(p)
+                if p.known_mode == LayerSyncMode::Deferred
+                    || p.estimates_mode == LayerSyncMode::Deferred
+        );
+        let cutoff = self.extents.invalidate_generation();
         if keep_mounted {
             let mounted = self.mounted_row_range();
             let rows = self.row_count();
             let lo = mounted.start.min(rows);
             let hi = mounted.end.min(rows);
-            if lo < hi {
-                let fresh: Vec<Option<f64>> = (lo..hi)
-                    .map(|r| {
-                        self.measured[r]
-                            .or_else(|| self.known_height(r))
-                            .or_else(|| self.row_estimate(r))
-                            .map(f64::from)
-                    })
-                    .collect();
-                self.extents.replace_range_fresh(lo..hi, fresh);
-            }
-            if let Some(h) = self.pinned_header.map(|i| self.row_of_item(i))
-                && h < rows
-            {
-                self.sync_row_extent(h);
+            if has_deferred {
+                for r in lo..hi {
+                    if let Some(h) = self.measured[r] {
+                        self.extents.set_extent(r, f64::from(h));
+                    }
+                }
+                if let Some(h) = self.pinned_header.map(|i| self.row_of_item(i))
+                    && h < rows
+                    && let Some(mh) = self.measured[h]
+                {
+                    self.extents.set_extent(h, f64::from(mh));
+                }
+            } else {
+                if lo < hi {
+                    let fresh: Vec<Option<f64>> = (lo..hi)
+                        .map(|r| {
+                            self.measured[r]
+                                .or_else(|| self.known_height(r))
+                                .or_else(|| self.row_estimate(r))
+                                .map(f64::from)
+                        })
+                        .collect();
+                    self.extents.replace_range_fresh(lo..hi, fresh);
+                }
+                if let Some(h) = self.pinned_header.map(|i| self.row_of_item(i))
+                    && h < rows
+                {
+                    self.sync_row_extent(h);
+                }
             }
         }
+        let generation = if keep_mounted && has_deferred {
+            self.extents.invalidate_generation()
+        } else {
+            cutoff
+        };
         match &mut self.heights_cache.reconcile {
             ReconcileState::Pending(p) => {
                 p.generation = generation;
-                p.measured_policy = MeasuredStalePolicy::ClearOnReconcile;
+                p.measured_policy = match p.measured_policy {
+                    MeasuredStalePolicy::Keep => MeasuredStalePolicy::ClearOlderThan(cutoff),
+                    MeasuredStalePolicy::ClearOlderThan(prev) => {
+                        MeasuredStalePolicy::ClearOlderThan(prev.max(cutoff))
+                    }
+                };
             }
             ReconcileState::Clean => {
                 self.heights_cache.reconcile =
@@ -577,7 +671,7 @@ impl VirtualList {
                         approx: StaleApprox::PriorExtent,
                         known_mode: LayerSyncMode::UpToDate,
                         estimates_mode: LayerSyncMode::UpToDate,
-                        measured_policy: MeasuredStalePolicy::ClearOnReconcile,
+                        measured_policy: MeasuredStalePolicy::ClearOlderThan(cutoff),
                         known_key: None,
                         estimates_key: None,
                         known_id: None,
@@ -591,5 +685,6 @@ impl VirtualList {
             }
         }
         self.finish_reconcile_if_clean();
+        debug_assert_eq!(self.extents.has_stale(), self.heights_cache.is_pending());
     }
 }
