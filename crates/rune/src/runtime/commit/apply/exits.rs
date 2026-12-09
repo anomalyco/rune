@@ -411,11 +411,14 @@ fn plan_hold_layout_collapses(
 // Kept inlined into `RuntimeCore::apply` so the common path with no live bindings stays a
 // tight scan without an extra call frame.
 #[inline]
+#[allow(clippy::too_many_arguments)]
 pub(super) fn carry_live_bindings(
     node_index: &NodeIndex,
     scene: &mut Scene,
     nodes: &mut [Node],
     old_nodes: &[Node],
+    reused: &[memo_reuse::ReusedSpan],
+    spans_scratch: &mut Vec<(usize, usize)>,
     tx: &Tx,
 ) {
     // A node reused from the last commit keeps its bindings' latches, which a commit that
@@ -427,8 +430,9 @@ pub(super) fn carry_live_bindings(
             }
         }
     }
-    for old in old_nodes {
-        if old.cold.get().and_then(|c| c.rare.get()).is_none_or(|r| r.live.is_empty()) { continue; }
+    memo_reuse::any_outside_old_spans(old_nodes.len(), nodes.len(), reused, true, spans_scratch, |oi| {
+        let old = &old_nodes[oi];
+        if old.cold.get().and_then(|c| c.rare.get()).is_none_or(|r| r.live.is_empty()) { return false; }
         if let Some(&i) = node_index.get(&old.id) {
             let mut kept = paint_tracks::LiveColors::default();
             let mut kept_range = false;
@@ -471,7 +475,8 @@ pub(super) fn carry_live_bindings(
                 }
             }
         }
-    }
+        false
+    });
 }
 
 #[allow(clippy::too_many_arguments)]

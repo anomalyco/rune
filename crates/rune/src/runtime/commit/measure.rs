@@ -126,7 +126,18 @@ impl RuntimeCore {
 
     pub(in crate::runtime) fn measurement<'a>(&'a mut self, app: &'a dyn ViewDriver, committing: bool) -> (Measurement<'a>, &'a mut TextSystem) {
         let hold_windows = self.checking_live_only();
+        let summary_ok = self.commit.apply_scratch.prev_summary.matches(
+            self.tree.nodes_gen(),
+            self.commit.memo.present_len,
+            self.tree.nodes.len(),
+            self.tree.nodes.as_ptr() as usize,
+        );
         self.tree.nodes_changed();
+        if summary_ok {
+            self.commit.apply_scratch.prev_summary.advance_gen(self.tree.nodes_gen(), committing);
+        } else {
+            self.commit.apply_scratch.prev_summary.invalidate();
+        }
         let m = measurement!(self, {
             app,
             viewport: self.viewport,
