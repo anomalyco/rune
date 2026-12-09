@@ -655,7 +655,7 @@ fn memory_export_includes_trailing_anon_rss_column_some_and_null() {
 
 #[test]
 fn export_residency_stays_separate_from_heap_breakdown_and_os_rows() {
-    let base = Instant::now();
+    let base = rune::time::now();
     let mon = WindowMonitor::new(MonitorConfig::default()).unwrap();
     let mut snap = rune::render::WindowResidency::new(3, 99);
     snap.owner_mut(rune::render::ResourceOwner::LayerSurfaces).add_evictable(8 << 20, 0, 2);
