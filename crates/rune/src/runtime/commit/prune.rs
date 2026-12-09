@@ -218,7 +218,6 @@ impl RuntimeCore {
         if prune_paths {
             self.prune_path_ids();
         }
-        self.refresh_modal_index();
         any_loop
     }
 
@@ -251,6 +250,7 @@ impl RuntimeCore {
         self.commit.apply_scratch.remap = remap;
         self.prune_detached_tables(false);
         if !self.paint.layer_paint_order().is_empty() || !self.motion.flying.is_empty() || self.tree.has_sticky || self.tree.has_raise || self.tree.has_paint_order || self.tree.has_above || self.tree.has_portal { self.update_layer_paint_order(); }
+        self.refresh_modal_index();
         // A removed element's live sources (a `Pixels` stream) stop waking this window.
         if self.frame.has_live_subscriptions() {
             let keep = self.frame.live.dirty();

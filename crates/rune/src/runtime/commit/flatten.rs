@@ -485,7 +485,7 @@ fn flatten_node<E: FlattenEl>(mut el: E, at: Place, t: &mut FlattenTarget<'_, '_
     let prev_len = t.path_buf.len();
     let saved_path = if let Some(meta) = portal_meta {
         let saved = std::mem::take(t.path_buf);
-        super::path::push_portal_root(t.path_buf, &meta.owner_path, meta.ordinal, el_ref.key.as_deref());
+        super::path::push_portal_root(t.path_buf, &meta.owner_path, meta.slot, el_ref.key.as_deref());
         Some(saved)
     } else {
         push_segment(t.path_buf, el_ref.key.as_deref(), index);

@@ -762,6 +762,7 @@ impl RuntimeCore {
         let any_loop = self.prune_detached_tables(true);
         if self.tree.nodes.len() > present_len || !self.motion.flying.is_empty() || landed || self.tree.has_sticky || self.tree.has_raise || self.tree.has_paint_order || self.tree.has_above || self.tree.has_portal { self.update_layer_paint_order(); }
         else { self.paint.clear_layer_paint_order(); }
+        self.refresh_modal_index();
         self.tree.built = false;
         self.subscribe_live();
         if let Some(path) = rebound_press { self.pointer.rebind_press_path(&path); }

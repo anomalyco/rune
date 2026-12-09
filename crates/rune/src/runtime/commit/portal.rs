@@ -1,19 +1,23 @@
 //! Same-window inline portal relocation, diagnostics, and split-tree owner/escape-band helpers.
 //!
 //! Runs inside [`Measurement::build_tree`] after virtual list windowing and before flattening:
-//! extracts [`El::portal`](crate::El::portal) attachments from their logical owners in DFS
-//! pre-order, resolves each against the live [`El::overlay_target`](crate::El::overlay_target)
-//! hosts in the same window (excluding targets nested inside the extracted portal itself so
-//! self-cycles are impossible), and attaches each portal root once into its target (or the
-//! window's root layer with a deduplicated diagnostic warning when no matching target exists).
+//! checks the per-thread `portal_gen` counter in `O(1)` (skipping any commit that built no
+//! [`El::portal`](crate::El::portal) and hit no portal-bearing memo), then extracts portal
+//! attachments in one linear DFS pre-order pass using a single reusable `path_buf`, resolves each
+//! against the live [`El::overlay_target`](crate::El::overlay_target) hosts in the same window
+//! (excluding targets nested inside the extracted portal itself so self-cycles are impossible),
+//! and attaches each portal root once into its target (or the window's root layer with a
+//! deduplicated diagnostic warning when no matching target exists).
 
+use std::collections::VecDeque;
 use std::rc::Rc;
 
 use rune_motion::Spring;
 
+use super::path::{portal_prefix, push_portal_root, push_segment};
 use super::*;
-use super::path::{node_path, portal_prefix, push_portal_root};
-use crate::el::{ElFlags, EscapeBand, Flow, OverlayTarget, PortalMeta};
+use crate::el::portal::{overlay_target_gen, portal_gen, scan_portal_flags};
+use crate::el::{ElFlags, EscapeBand, Flow, OverlayTarget, PortalMeta, PortalSlot};
 
 /// Maximum retained portal warning strings / deduplication keys per window.
 pub(in crate::runtime) const MAX_PORTAL_WARNINGS: usize = 64;
@@ -28,6 +32,9 @@ pub(in crate::runtime) struct PortalWarnings {
     current: Vec<String>,
     /// Bounded deduplication set of already-printed warning keys so repeated frames do not spam stderr.
     printed: HashSet<String>,
+    /// Number of commits that actually ran a tree relocation scan (for `O(1)` fast-path tests).
+    #[cfg(test)]
+    scans: u64,
 }
 
 impl PortalWarnings {
@@ -52,16 +59,24 @@ impl PortalWarnings {
         &self.current
     }
 
+    #[cfg(test)]
+    #[inline]
+    pub(in crate::runtime) fn scans(&self) -> u64 {
+        self.scans
+    }
+
     pub(in crate::runtime) fn rest(&mut self) {
         crate::runtime::rest::shrink_vec(&mut self.current, 8);
         crate::runtime::rest::shrink_set(&mut self.printed, 16);
     }
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 struct AuthorCtx {
     inert: bool,
+    disabled: bool,
     selection_off: bool,
+    group: Option<Rc<str>>,
     flow: Flow,
     directed: bool,
     instant_changes: bool,
@@ -74,7 +89,9 @@ impl Default for AuthorCtx {
     fn default() -> Self {
         Self {
             inert: false,
+            disabled: false,
             selection_off: false,
+            group: None,
             flow: Flow::Ltr,
             directed: false,
             instant_changes: false,
@@ -89,7 +106,7 @@ struct ExtractedPortal {
     target: OverlayTarget,
     content: El,
     owner_path: Rc<str>,
-    ordinal: u32,
+    slot: PortalSlot,
     ctx: AuthorCtx,
 }
 
@@ -98,60 +115,76 @@ struct TargetHost {
     escape_band: Option<EscapeBand>,
 }
 
-/// Fast-path scan checking whether `el` or any descendant (skipping memos without portals in O(1))
-/// holds an unextracted [`El::portal`] attachment.
-fn contains_portal(el: &El) -> bool {
-    el.cold.get().is_some_and(|c| c.portal.as_deref().is_some_and(|p| !p.portals.is_empty()))
-        || el.memo_children().is_some_and(|m| m.has_portal)
-        || el.children.iter().any(contains_portal)
-}
-
 fn collect_portals(
     el: &mut El,
-    parent_path: &str,
+    path_buf: &mut String,
     index: usize,
-    ctx: AuthorCtx,
+    ctx: &AuthorCtx,
+    warnings: &mut Option<&mut PortalWarnings>,
     out: &mut Vec<ExtractedPortal>,
 ) {
-    let (path, base_ctx) = if let Some(meta) = el
+    let prev_len = path_buf.len();
+    let (saved_path, base_ctx) = if let Some(meta) = el
         .cold
         .get()
         .and_then(|c| c.portal.as_deref())
         .and_then(|p| p.meta.as_ref())
     {
-        let mut p = String::new();
-        push_portal_root(&mut p, &meta.owner_path, meta.ordinal, el.key.as_deref());
+        let saved = std::mem::take(path_buf);
+        push_portal_root(path_buf, &meta.owner_path, meta.slot, el.key.as_deref());
         let b = AuthorCtx {
             inert: meta.owner_inert || ctx.inert,
+            disabled: ctx.disabled,
             selection_off: meta.owner_selection_off || ctx.selection_off,
-            flow: if meta.owner_directed { meta.owner_flow } else { ctx.flow },
+            group: ctx.group.clone(),
+            flow: if meta.owner_directed {
+                meta.owner_flow
+            } else {
+                ctx.flow
+            },
             directed: meta.owner_directed || ctx.directed,
             instant_changes: meta.owner_instant_changes || ctx.instant_changes,
             instant_entrances: meta.owner_instant_entrances || ctx.instant_entrances,
             trace_namespace: meta.owner_trace_namespace.or(ctx.trace_namespace),
             motion: meta.owner_motion.or(ctx.motion),
         };
-        (p, b)
+        (Some(saved), b)
     } else {
-        (node_path(parent_path, el.key.as_deref(), index), ctx)
+        push_segment(path_buf, el.key.as_deref(), index);
+        (None, ctx.clone())
     };
 
     let flags = el.flags;
     let (flow, _) = crate::el::step_direction(base_ctx.flow, crate::el::DirEvent::of(el));
     let directed = flags.dir().is_some() || base_ctx.directed;
     let inert = flags.has(ElFlags::INERT) || base_ctx.inert;
-    let (selection_enabled, animated_changes, instant_entrances_own, trace_ns_own, motion_own) =
-        match el.cold.get() {
-            Some(c) => (
-                c.selection_enabled,
-                c.animated_changes,
-                c.instant_entrances,
-                c.trace_namespace,
-                c.motion,
-            ),
-            None => (None, false, false, None, None),
-        };
+    let (
+        disabled_own,
+        selection_enabled,
+        animated_changes,
+        instant_entrances_own,
+        trace_ns_own,
+        motion_own,
+        has_own_portals,
+    ) = match el.cold.get() {
+        Some(c) => (
+            c.focus.disabled,
+            c.selection_enabled,
+            c.animated_changes,
+            c.instant_entrances,
+            c.trace_namespace,
+            c.motion,
+            c.portal.as_deref().is_some_and(|p| !p.portals.is_empty()),
+        ),
+        None => (false, None, false, false, None, None, false),
+    };
+    let disabled = disabled_own || base_ctx.disabled;
     let selection_off = crate::el::selection_off(selection_enabled, base_ctx.selection_off);
+    let group = if flags.has(ElFlags::SELECTION_GROUP) {
+        Some(Rc::from(path_buf.as_str()))
+    } else {
+        base_ctx.group
+    };
     let instant_changes =
         flags.has(ElFlags::INSTANT_CHANGES) || (base_ctx.instant_changes && !animated_changes);
     let instant_entrances = instant_entrances_own || base_ctx.instant_entrances;
@@ -159,7 +192,9 @@ fn collect_portals(
     let motion = motion_own.or(base_ctx.motion);
     let next_ctx = AuthorCtx {
         inert,
+        disabled,
         selection_off,
+        group,
         flow,
         directed,
         instant_changes,
@@ -168,20 +203,54 @@ fn collect_portals(
         motion,
     };
 
-    if el.cold.get().is_some_and(|c| c.portal.as_deref().is_some_and(|p| !p.portals.is_empty()))
+    if has_own_portals
         && let Some(c) = el.cold.get_mut_if_some()
         && let Some(p) = c.portal.as_deref_mut()
     {
         let drained = std::mem::take(&mut p.portals);
         p.owns_portal = true;
-        let owner_path: Rc<str> = Rc::from(path.as_str());
-        for (ordinal, entry) in drained.into_iter().enumerate() {
+        let owner_path: Rc<str> = Rc::from(path_buf.as_str());
+        let multi = drained.len() > 1;
+        let mut unkeyed_ordinal = 0u32;
+        let mut key_counts: Vec<(String, u32)> = Vec::new();
+        for entry in drained {
+            let slot = match entry.content.key.as_deref() {
+                Some(_) if !multi => PortalSlot::Keyed { dup: 0 },
+                Some(k) => {
+                    let dup = if let Some((_, count)) =
+                        key_counts.iter_mut().find(|(seen, _)| seen == k)
+                    {
+                        let d = *count;
+                        *count = count.saturating_add(1);
+                        d
+                    } else {
+                        key_counts.push((k.to_owned(), 1));
+                        0
+                    };
+                    if dup > 0
+                        && let Some(w) = warnings.as_deref_mut()
+                    {
+                        w.warn(
+                            format!("dup-key:{owner_path}:{k}:{dup}"),
+                            format!(
+                                "rune: duplicate El::portal key {k:?} on owner {owner_path:?}; disambiguating as #p{dup}"
+                            ),
+                        );
+                    }
+                    PortalSlot::Keyed { dup }
+                }
+                None => {
+                    let ordinal = unkeyed_ordinal;
+                    unkeyed_ordinal = unkeyed_ordinal.saturating_add(1);
+                    PortalSlot::Unkeyed { ordinal }
+                }
+            };
             out.push(ExtractedPortal {
                 target: entry.target,
                 content: entry.content,
                 owner_path: Rc::clone(&owner_path),
-                ordinal: ordinal as u32,
-                ctx: next_ctx,
+                slot,
+                ctx: next_ctx.clone(),
             });
         }
     }
@@ -191,16 +260,14 @@ fn collect_portals(
     }
     let shared_len = el.memo_children().map_or(0, |m| m.children.len());
     for (j, child) in el.children.iter_mut().enumerate() {
-        if contains_portal(child) {
-            collect_portals(child, &path, shared_len + j, next_ctx, out);
-        }
+        collect_portals(child, path_buf, shared_len + j, &next_ctx, warnings, out);
     }
-}
 
-fn contains_overlay_target(el: &El) -> bool {
-    el.cold.get().is_some_and(|c| c.portal.as_deref().is_some_and(|p| p.overlay_target.is_some()))
-        || el.memo_children().is_some_and(|m| m.has_overlay_target)
-        || el.children.iter().any(contains_overlay_target)
+    if let Some(saved) = saved_path {
+        *path_buf = saved;
+    } else {
+        path_buf.truncate(prev_len);
+    }
 }
 
 fn collect_targets(
@@ -225,7 +292,10 @@ fn collect_targets(
         .map(OverlayTarget::name)
         && !name.is_empty()
     {
-        let host = TargetHost { cursor: cursor.clone(), escape_band: band };
+        let host = TargetHost {
+            cursor: cursor.clone(),
+            escape_band: band,
+        };
         if targets.insert(name.to_owned(), host).is_some()
             && let Some(w) = warnings.as_deref_mut()
         {
@@ -242,11 +312,9 @@ fn collect_targets(
         el.expand_memo();
     }
     for (j, child) in el.children.iter_mut().enumerate() {
-        if contains_overlay_target(child) {
-            cursor.push(j);
-            collect_targets(child, band, cursor, targets, warnings);
-            cursor.pop();
-        }
+        cursor.push(j);
+        collect_targets(child, band, cursor, targets, warnings);
+        cursor.pop();
     }
 }
 
@@ -268,7 +336,10 @@ fn host_at_mut<'a>(mut cur: &'a mut El, cursor: &[usize]) -> &'a mut El {
 }
 
 fn ensure_out_of_flow(content: &mut El) {
-    if !matches!(content.style.position(), Position::Absolute | Position::Fixed) {
+    if !matches!(
+        content.style.position(),
+        Position::Absolute | Position::Fixed
+    ) {
         content.style.set_position_absolute();
     }
 }
@@ -284,7 +355,13 @@ fn finalize_portal_content(
     bounds_xy: (f32, f32),
     keep_windows: bool,
 ) -> El {
-    let ExtractedPortal { target, mut content, owner_path, ordinal, ctx } = extracted;
+    let ExtractedPortal {
+        target,
+        mut content,
+        owner_path,
+        slot,
+        ctx,
+    } = extracted;
     let duplicates = crate::input::key_diagnostics::repair(&mut content);
     if !duplicates.is_empty() {
         match meas.key_warnings.as_mut() {
@@ -298,7 +375,7 @@ fn finalize_portal_content(
     content.cold_mut().portal_mut().meta = Some(PortalMeta {
         target,
         owner_path: Rc::clone(&owner_path),
-        ordinal,
+        slot,
         fallback,
         owner_inert: ctx.inert,
         owner_selection_off: ctx.selection_off,
@@ -311,7 +388,7 @@ fn finalize_portal_content(
         target_escape_band,
     });
     if content.flags.has(ElFlags::HAS_VIRTUAL) {
-        let prefix = portal_prefix(&owner_path, ordinal);
+        let prefix = portal_prefix(&owner_path, slot);
         meas.window_tree(
             &mut content,
             &prefix,
@@ -321,9 +398,9 @@ fn finalize_portal_content(
             force_all,
             bounds_xy,
             ctx.inert,
-            false,
+            ctx.disabled,
             ctx.selection_off,
-            None,
+            ctx.group.as_deref(),
             false,
             keep_windows,
             false,
@@ -335,6 +412,10 @@ fn finalize_portal_content(
 /// Relocates every inline [`El::portal`] subtree in `root` into its matching same-window
 /// [`El::overlay_target`] container (or falls back safely to the window root layer with a
 /// deduplicated diagnostic when no non-cyclic target matches).
+///
+/// `marks` holds `(portal_gen, overlay_target_gen)` captured immediately before the view ran so
+/// commits that neither attached a portal nor hit a portal-bearing memo return in `O(1)`.
+#[allow(clippy::too_many_arguments)]
 pub(super) fn relocate_portals(
     meas: &mut Measurement<'_>,
     root: &mut El,
@@ -342,27 +423,53 @@ pub(super) fn relocate_portals(
     force_all: bool,
     bounds_xy: (f32, f32),
     keep_windows: bool,
+    marks: (u64, u64),
 ) {
     if let Some(w) = meas.portal_warnings.as_deref_mut() {
         w.begin_commit();
     }
-    if !crate::el::portal::any_portal_created() || !contains_portal(root) {
+    let (portal_start, target_start) = marks;
+    if portal_gen() == portal_start {
         return;
+    }
+    #[cfg(test)]
+    if let Some(w) = meas.portal_warnings.as_deref_mut() {
+        w.scans = w.scans.saturating_add(1);
     }
     let mut extracted = Vec::new();
     let mut targets: HashMap<String, TargetHost> = HashMap::default();
     let mut cursor = Vec::new();
+    let mut path_buf = String::with_capacity(128);
+    let mut any_target_seen = overlay_target_gen() != target_start;
+    let mut any_nested_portal = true;
+
     for _round in 0..MAX_PORTAL_DEPTH {
         extracted.clear();
-        collect_portals(root, "", 0, AuthorCtx::default(), &mut extracted);
+        path_buf.clear();
+        let default_ctx = AuthorCtx::default();
+        collect_portals(
+            root,
+            &mut path_buf,
+            0,
+            &default_ctx,
+            &mut meas.portal_warnings,
+            &mut extracted,
+        );
         if extracted.is_empty() {
             return;
         }
         targets.clear();
         cursor.clear();
-        if contains_overlay_target(root) {
-            collect_targets(root, None, &mut cursor, &mut targets, &mut meas.portal_warnings);
+        if any_target_seen {
+            collect_targets(
+                root,
+                None,
+                &mut cursor,
+                &mut targets,
+                &mut meas.portal_warnings,
+            );
         }
+        any_nested_portal = false;
         let fb = fallback_cursor(root);
         for item in extracted.drain(..) {
             let name = item.target.name();
@@ -402,12 +509,19 @@ pub(super) fn relocate_portals(
                 bounds_xy,
                 keep_windows,
             );
+            let (child_portal, child_target) = scan_portal_flags(&content);
+            any_nested_portal |= child_portal;
+            any_target_seen |= child_target;
             host_at_mut(root, dest).push_child(content);
         }
+        if !any_nested_portal {
+            return;
+        }
     }
-    // Depth cap hit (pathological deep/self-generating portal chain): drain anything remaining into
-    // the window root fallback layer so no portal content is silently dropped or loops forever.
-    if contains_portal(root) {
+
+    // Depth cap hit (pathological deep portal chain): drain remaining portals in FIFO declaration
+    // order into the window root fallback layer so no portal content is dropped or loops forever.
+    if any_nested_portal {
         if let Some(w) = meas.portal_warnings.as_deref_mut() {
             w.warn(
                 "depth".to_owned(),
@@ -416,13 +530,33 @@ pub(super) fn relocate_portals(
                 ),
             );
         }
-        let mut stack = Vec::new();
-        collect_portals(root, "", 0, AuthorCtx::default(), &mut stack);
+        let mut initial = Vec::new();
+        path_buf.clear();
+        let default_ctx = AuthorCtx::default();
+        collect_portals(
+            root,
+            &mut path_buf,
+            0,
+            &default_ctx,
+            &mut meas.portal_warnings,
+            &mut initial,
+        );
+        let mut queue: VecDeque<ExtractedPortal> = initial.into();
+        let mut nested = Vec::new();
         let fb = fallback_cursor(root);
-        while let Some(mut item) = stack.pop() {
-            if contains_portal(&item.content) {
-                let prefix = portal_prefix(&item.owner_path, item.ordinal);
-                collect_portals(&mut item.content, &prefix, 0, item.ctx, &mut stack);
+        while let Some(mut item) = queue.pop_front() {
+            if scan_portal_flags(&item.content).0 {
+                nested.clear();
+                path_buf = portal_prefix(&item.owner_path, item.slot);
+                collect_portals(
+                    &mut item.content,
+                    &mut path_buf,
+                    0,
+                    &item.ctx,
+                    &mut meas.portal_warnings,
+                    &mut nested,
+                );
+                queue.extend(nested.drain(..));
             }
             let content = finalize_portal_content(
                 meas,
@@ -440,19 +574,31 @@ pub(super) fn relocate_portals(
 }
 
 /// Effective explicit [`EscapeBand`] on node `i`: its own [`El::escape_band`](crate::El::escape_band),
-/// else the nearest ancestor's explicit band or a portal root's inherited `OverlayTarget` band.
-#[inline]
-pub(in crate::runtime) fn effective_escape_band(nodes: &[Node], mut i: usize) -> Option<EscapeBand> {
+/// else the nearest ancestor's explicit band, a portal root's inherited `OverlayTarget` band, or
+/// (when the target host is unbanded) the logical owner's enclosing band.
+pub(in crate::runtime) fn effective_escape_band(
+    tree: &types::TreeState,
+    mut i: usize,
+) -> Option<EscapeBand> {
+    let nodes = &tree.nodes;
     let mut limit = nodes.len();
     while limit > 0 {
         limit -= 1;
-        let n = &nodes[i];
+        let n = nodes.get(i)?;
         if let Some(p) = n.cold.get().and_then(|c| c.portal.as_deref()) {
             if let Some(band) = p.escape_band {
                 return Some(band);
             }
-            if let Some(band) = p.meta.as_ref().and_then(|m| m.target_escape_band) {
-                return Some(band);
+            if let Some(meta) = p.meta.as_ref() {
+                if let Some(band) = meta.target_escape_band {
+                    return Some(band);
+                }
+                if let Some(owner_idx) = tree.index_of_path(&meta.owner_path)
+                    && owner_idx != i
+                {
+                    i = owner_idx;
+                    continue;
+                }
             }
         }
         let Some(parent) = n.parent else { break };
@@ -475,7 +621,9 @@ impl RuntimeCore {
     pub(crate) fn enclosing_portal_owner_index(&self, i: usize) -> Option<usize> {
         let mut cur = Some(i);
         let mut limit = self.tree.nodes.len();
-        while let Some(a) = cur && limit > 0 {
+        while let Some(a) = cur
+            && limit > 0
+        {
             limit -= 1;
             if let Some(oi) = portal_owner_index(&self.tree, a)
                 && !self.tree.is_descendant(oi, i)
@@ -498,3 +646,7 @@ impl RuntimeCore {
 #[cfg(test)]
 #[path = "portal_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "portal_regression_tests.rs"]
+mod regression_tests;

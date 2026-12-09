@@ -259,6 +259,54 @@ impl Measurement<'_> {
             }
         }
 
+        // Scroll-only remount bypasses `relocate_portals`: fall back to a full rebuild whenever
+        // any leaving or rebuilt row/item owns a portal, hosts an `OverlayTarget`, or is referenced
+        // as the logical owner of a mounted portal root.
+        let nodes = &*self.nodes;
+        let mut portal_owners: Option<Vec<&str>> = None;
+        let mut range_has_portal = |rs: usize, re: usize| -> bool {
+            let Some(row_node) = nodes.get(rs) else { return false };
+            if nodes[rs..re].iter().any(Node::has_portal_state) {
+                return true;
+            }
+            let owners = portal_owners.get_or_insert_with(|| {
+                nodes.iter().filter_map(Node::portal_owner_path).collect()
+            });
+            if owners.is_empty() {
+                return false;
+            }
+            let row_path = row_node.path.as_str();
+            owners.iter().any(|&owner| {
+                owner == row_path
+                    || owner.strip_prefix(row_path).is_some_and(|rest| rest.starts_with('/'))
+            })
+        };
+        for plan in &plans {
+            match plan {
+                Plan::List(plan) => {
+                    let keys = &self.virtuals[&plan.path].keys;
+                    for (key, &(rs, re)) in &plan.mounted_rows {
+                        let stays = plan.mounted_indices().any(|row_i| {
+                            &keys[row_i] == key
+                                && plan.can_reuse_row(self.nodes, self.layout, key, row_i)
+                        });
+                        if !stays && range_has_portal(rs, re) {
+                            self.virtual_items.clear_staged();
+                            return RemountOutcome::Fallback;
+                        }
+                    }
+                }
+                Plan::Items(plan) => {
+                    for (key, &(is, ie)) in &plan.mounted_items {
+                        if !plan.next_mounted.contains(key) && range_has_portal(is, ie) {
+                            self.virtual_items.clear_staged();
+                            return RemountOutcome::Fallback;
+                        }
+                    }
+                }
+            }
+        }
+
         let mut kept_rows = HashSet::default();
         for plan in &plans {
             match plan {
@@ -356,8 +404,14 @@ impl Measurement<'_> {
                         if !plan.can_reuse_row(self.nodes, self.layout, key, row_i) {
                             #[cfg(debug_assertions)]
                             v.check_append_row_key(&plan.path, row_i, self.commits, |i| (plan.rows.key)(state, i));
+                            let p_before = crate::el::portal::portal_gen();
+                            let t_before = crate::el::portal::overlay_target_gen();
                             let mut row = build_indexed_row(&plan.rows, state, &plan.path, key, row_i, self.key_warnings);
-                            if row.flags.has(crate::el::ElFlags::HAS_VIRTUAL) {
+                            if row.flags.has(crate::el::ElFlags::HAS_VIRTUAL)
+                                || ((crate::el::portal::portal_gen() != p_before
+                                    || crate::el::portal::overlay_target_gen() != t_before)
+                                    && crate::el::portal::scan_portal_flags(&row) != (false, false))
+                            {
                                 nested_virtual = true;
                                 break;
                             }
@@ -373,8 +427,14 @@ impl Measurement<'_> {
                 Plan::Items(plan) => {
                     for (pos, key) in plan.next_mounted.iter().enumerate() {
                         if !plan.mounted_items.contains_key(key) {
+                            let p_before = crate::el::portal::portal_gen();
+                            let t_before = crate::el::portal::overlay_target_gen();
                             let item = virtual_items::build_item_el(&*plan.source, &plan.path, key, self.key_warnings);
-                            if item.flags.has(crate::el::ElFlags::HAS_VIRTUAL) {
+                            if item.flags.has(crate::el::ElFlags::HAS_VIRTUAL)
+                                || ((crate::el::portal::portal_gen() != p_before
+                                    || crate::el::portal::overlay_target_gen() != t_before)
+                                    && crate::el::portal::scan_portal_flags(&item) != (false, false))
+                            {
                                 nested_virtual = true;
                                 break;
                             }

@@ -284,6 +284,7 @@ pub(in crate::runtime) fn nodes_reusable(slice: &[Node]) -> bool {
             && n.cold.get().is_none_or(|c| {
                 c.aspect_fit.is_none()
                     && c.above.is_none()
+                    && c.portal.is_none()
                     && (c.growth.is_none() || n.virtual_list())
             })
     })

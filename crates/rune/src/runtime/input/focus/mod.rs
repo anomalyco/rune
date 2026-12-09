@@ -352,12 +352,34 @@ fn modal_logically_inside(
     false
 }
 
-/// Selects the topmost whole-window modal: logically nested modals beat their enclosing modal
-/// (even when an `OverlayTarget` precedes it in tree order), then higher `EscapeBand::rank()`,
-/// then later tree index.
+/// Whether modal `candidate` stacks above modal `current`: logical nesting wins first (so a
+/// modal portaled from inside `current` always tops `current` even when its `OverlayTarget`
+/// precedes `current` in tree order), then higher presented paint order (never `EscapeBand`,
+/// which governs Escape dismissal order only).
+fn modal_beats(
+    nodes: &[Node],
+    candidate: usize,
+    current: usize,
+    paint_pos: &impl Fn(usize) -> usize,
+    is_exiting: &impl Fn(usize) -> bool,
+    is_unmounted: &impl Fn(usize) -> bool,
+) -> bool {
+    let cand_in_cur = modal_logically_inside(nodes, candidate, current, is_exiting, is_unmounted);
+    let cur_in_cand = modal_logically_inside(nodes, current, candidate, is_exiting, is_unmounted);
+    if cand_in_cur && !cur_in_cand {
+        true
+    } else if cur_in_cand && !cand_in_cur {
+        false
+    } else {
+        paint_pos(candidate) >= paint_pos(current)
+    }
+}
+
+/// Selects the topmost whole-window modal using [`modal_beats`] (logical nesting, then paint order).
 fn pick_top_window_modal(
     nodes: &[Node],
     all: &[(usize, Option<usize>)],
+    paint_pos: &impl Fn(usize) -> usize,
     is_exiting: &impl Fn(usize) -> bool,
     is_unmounted: &impl Fn(usize) -> bool,
 ) -> Option<usize> {
@@ -366,23 +388,8 @@ fn pick_top_window_modal(
         if host.is_some() { continue; }
         best = Some(match best {
             None => idx,
-            Some(cur) => {
-                let idx_in_cur = modal_logically_inside(nodes, idx, cur, is_exiting, is_unmounted);
-                let cur_in_idx = modal_logically_inside(nodes, cur, idx, is_exiting, is_unmounted);
-                if idx_in_cur && !cur_in_idx {
-                    idx
-                } else if cur_in_idx && !idx_in_cur {
-                    cur
-                } else {
-                    let rb = crate::runtime::commit::portal::effective_escape_band(nodes, idx)
-                        .unwrap_or(crate::EscapeBand::DEFAULT)
-                        .rank();
-                    let ra = crate::runtime::commit::portal::effective_escape_band(nodes, cur)
-                        .unwrap_or(crate::EscapeBand::DEFAULT)
-                        .rank();
-                    if rb >= ra { idx } else { cur }
-                }
-            }
+            Some(cur) if modal_beats(nodes, idx, cur, paint_pos, is_exiting, is_unmounted) => idx,
+            Some(cur) => cur,
         });
     }
     best
@@ -447,7 +454,7 @@ fn collect_surface_nodes(nodes: &[Node], index: usize, own: &[bool]) -> Vec<usiz
     for (j, n) in nodes.iter().enumerate() {
         if j == index || !own[j] { continue; }
         if n.above.is_some()
-            || n.portal_meta().is_some()
+            || n.is_portal_surface()
             || n.handlers.get().is_some_and(crate::el::Handlers::takes_hit)
             || n.focus.get().is_some_and(|f| f.enabled)
         {
@@ -481,16 +488,18 @@ impl ModalScope {
     fn build(
         nodes: &[Node],
         nodes_gen: u64,
+        paint_order: &[usize],
         is_exiting: impl Fn(usize) -> bool,
         is_unmounted: impl Fn(usize) -> bool,
     ) -> Option<Self> {
-        Self::build_from(nodes, nodes_gen, 0..nodes.len(), is_exiting, is_unmounted)
+        Self::build_from(nodes, nodes_gen, 0..nodes.len(), paint_order, is_exiting, is_unmounted)
     }
 
     fn build_from(
         nodes: &[Node],
         nodes_gen: u64,
         candidates: impl Iterator<Item = usize>,
+        paint_order: &[usize],
         is_exiting: impl Fn(usize) -> bool,
         is_unmounted: impl Fn(usize) -> bool,
     ) -> Option<Self> {
@@ -502,7 +511,17 @@ impl ModalScope {
             all.push((i, host));
         }
         if all.is_empty() { return None; }
-        let window_modal = pick_top_window_modal(nodes, &all, &is_exiting, &is_unmounted);
+        let paint_ranks: Vec<(usize, usize)> = if all.len() >= 2 && !paint_order.is_empty() {
+            all.iter()
+                .map(|&(idx, _)| (idx, paint_order.iter().position(|&p| p == idx).unwrap_or(idx)))
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let paint_pos = |idx: usize| -> usize {
+            paint_ranks.iter().find(|&&(k, _)| k == idx).map_or(idx, |&(_, pos)| pos)
+        };
+        let window_modal = pick_top_window_modal(nodes, &all, &paint_pos, &is_exiting, &is_unmounted);
         let mut layers = Vec::new();
         let (mut members, has_window_modal) = if let Some(w) = window_modal {
             let own = build_own_mask(nodes, w, &is_exiting, &is_unmounted);
@@ -528,7 +547,9 @@ impl ModalScope {
         for &(m, h) in &all {
             let Some(h) = h else { continue };
             if let Some(slot) = by_host.iter_mut().find(|(eh, _)| *eh == h) {
-                slot.1 = m;
+                if modal_beats(nodes, m, slot.1, &paint_pos, &is_exiting, &is_unmounted) {
+                    slot.1 = m;
+                }
             } else {
                 by_host.push((h, m));
             }

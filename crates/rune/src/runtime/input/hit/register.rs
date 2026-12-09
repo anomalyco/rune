@@ -60,7 +60,7 @@ impl RuntimeCore {
         if (self.hit.hits_len() > hits_before
             || n.scroll.is_some()
             || n.above.is_some()
-            || n.portal_meta().is_some()
+            || n.is_portal_surface()
             || n.vis_flags.raise()
             || n.sticky.is_some()
             || n.handlers.get().is_some_and(|h| h.edge_drags.is_some()))

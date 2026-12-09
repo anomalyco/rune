@@ -129,7 +129,7 @@ impl RuntimeCore {
         } else {
             self.kbd.modal_scope.as_ref().and_then(|scope| {
                 scope.layers.iter().enumerate().max_by_key(|&(pos, layer)| {
-                    let rank = crate::runtime::commit::portal::effective_escape_band(&self.tree.nodes, layer.index)
+                    let rank = crate::runtime::commit::portal::effective_escape_band(&self.tree, layer.index)
                         .unwrap_or(crate::EscapeBand::DEFAULT)
                         .rank();
                     (rank, pos)

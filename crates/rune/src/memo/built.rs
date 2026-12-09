@@ -120,16 +120,17 @@ fn prekey_text_shapes(el: &mut El, scale: f32) {
     }
 }
 
-fn el_has_portal(el: &El) -> bool {
-    el.cold.get().is_some_and(|c| c.portal.as_deref().is_some_and(|p| !p.portals.is_empty()))
-        || el.memo_children().is_some_and(|m| m.has_portal)
-        || el.children.iter().any(el_has_portal)
-}
-
-fn el_has_overlay_target(el: &El) -> bool {
-    el.cold.get().is_some_and(|c| c.portal.as_deref().is_some_and(|p| p.overlay_target.is_some()))
-        || el.memo_children().is_some_and(|m| m.has_overlay_target)
-        || el.children.iter().any(el_has_overlay_target)
+fn children_portal_flags(children: &[El]) -> (bool, bool) {
+    let (mut has_portal, mut has_target) = (false, false);
+    for child in children {
+        let (p, t) = crate::el::portal::scan_portal_flags(child);
+        has_portal |= p;
+        has_target |= t;
+        if has_portal && has_target {
+            break;
+        }
+    }
+    (has_portal, has_target)
 }
 
 fn has_path_bind(el: &El) -> bool {
@@ -279,6 +280,10 @@ pub(crate) struct Built {
     pub(crate) has_pixels: bool,
     /// Whether the root or any descendant holds a `NativeSurface` / video stream handle.
     pub(crate) has_surface: bool,
+    /// Whether the root or any descendant carries an inline [`El::portal`] attachment.
+    pub(crate) has_portal: bool,
+    /// Whether the root or any descendant declares a non-empty [`El::overlay_target`] host.
+    pub(crate) has_overlay_target: bool,
     /// Built by a [`region`](super::region): what it shows is what it read, so its virtual lists'
     /// rows can be kept with it while their reads hold.
     pub(crate) region: bool,
@@ -311,8 +316,7 @@ impl Built {
             let focused_input = children.iter().any(has_focused_input);
             let duplicate_keys = crate::input::key_diagnostics::memo_children_have_duplicates(&el, &children);
             let has_virtual = children.iter().any(|c| c.flags.has(ElFlags::HAS_VIRTUAL));
-            let has_portal = children.iter().any(el_has_portal);
-            let has_overlay_target = children.iter().any(el_has_overlay_target);
+            let (has_portal, has_overlay_target) = children_portal_flags(&children);
             let reusable = !duplicate_keys && children.iter().all(el_flatten_reusable);
             let has_path_bind = children.iter().any(has_path_bind);
             let has_pixels = children.iter().any(el_has_pixels);
@@ -347,11 +351,18 @@ impl Built {
             .saturating_add(root_bytes)
             .saturating_add(shared_bytes);
         let max_subtree_bytes = own_bytes.max(root_max_sub).max(child_max_sub);
+        let (root_has_portal, root_has_target) = el
+            .cold
+            .get()
+            .and_then(|c| c.portal.as_deref())
+            .map_or((false, false), |p| (!p.portals.is_empty(), p.overlay_target.is_some()));
+        let has_portal = shared.has_portal || root_has_portal;
+        let has_overlay_target = shared.has_overlay_target || root_has_target;
         let id = NEXT_BUILT_ID.fetch_add(1, Ordering::Relaxed);
         (
             Rc::new(Built {
-                id, identity, reusable, has_path_bind, has_pixels, has_surface, region,
-                own_bytes, max_subtree_bytes, root: el, children: shared,
+                id, identity, reusable, has_path_bind, has_pixels, has_surface, has_portal,
+                has_overlay_target, region, own_bytes, max_subtree_bytes, root: el, children: shared,
             }),
             key,
         )
@@ -362,6 +373,12 @@ impl Built {
     // units so callers avoid copying the `key` argument into a temporary before the call.
     #[inline]
     pub(super) fn placeholder(self: &Rc<Self>, key: Option<String>) -> El {
+        if self.has_portal {
+            crate::el::portal::note_portal_seen();
+        }
+        if self.has_overlay_target {
+            crate::el::portal::note_overlay_target_seen();
+        }
         let mut el = self.root.clone();
         el.key.replace_text(key);
         if self.children.has_virtual {

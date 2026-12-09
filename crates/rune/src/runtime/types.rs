@@ -267,6 +267,37 @@ impl Node {
         self.cold.get().and_then(|c| c.portal.as_deref()).is_some_and(|p| p.owns_portal)
     }
 
+    /// Whether this node participates in portal ownership, target hosting, or relocated root state.
+    #[inline]
+    pub(crate) fn has_portal_state(&self) -> bool {
+        self.cold.get().and_then(|c| c.portal.as_deref()).is_some_and(|p| {
+            p.owns_portal || p.overlay_target.is_some() || p.meta.is_some()
+        })
+    }
+
+    /// Whether this node is a relocated portal root with visible surface paint or interactive hit
+    /// semantics (transparent full-window layout wrappers return `false` so they do not steal wheel
+    /// scrolling or swallow modal outside-click dismissal).
+    #[inline]
+    pub(crate) fn is_portal_surface(&self) -> bool {
+        self.portal_meta().is_some()
+            && !self.above.as_ref().is_some_and(|a| a.backdrop)
+            && (self.vis_flags.hit()
+                || self.vis.fill.a > 0.0
+                || self.vis.border_width() > 0.0
+                || self.cold.get().is_some_and(|c| c.material.is_some())
+                || self.vis.cold.get().is_some_and(|v| {
+                    v.gradient.is_some()
+                        || v.radial.is_some()
+                        || v.pixels.is_some()
+                        || v.surface.is_some()
+                        || v.shape.is_some()
+                        || v.shape_builder.is_some()
+                })
+                || self.handlers.get().is_some_and(crate::el::Handlers::takes_hit)
+                || self.focus.get().is_some_and(|f| f.enabled))
+    }
+
     /// Whether a live `Rect` binding (`El::live_rect`) owns this node's scene frame.
     #[inline]
     pub(super) fn has_live_rect(&self) -> bool {

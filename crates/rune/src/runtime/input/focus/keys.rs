@@ -53,7 +53,12 @@ impl RuntimeCore {
             }
             _ => return false,
         };
-        let mut handlers: Vec<_> = std::iter::successors(Some(i), |&j| self.tree.nodes[j].parent)
+        // Step through a portal root's logical owner so `on_key_preview` aligns with `key_layer`
+        // and `focus_within`, stopping at modal (`allowed`), exiting, or `layer_scope` boundaries.
+        let mut handlers: Vec<_> = std::iter::successors(Some(i), |&j| {
+            crate::runtime::commit::portal::portal_owner_index(&self.tree, j).or(self.tree.nodes[j].parent)
+        })
+            .take(self.tree.nodes.len())
             .take_while(|&j| self.allowed(j) && !self.subtree_exiting(j) && layer_scope.is_none_or(|l| self.node_inside_layer(j, l)))
             .filter_map(|j| Some((j, self.tree.nodes[j].focus.key_preview.clone()?)))
             .collect();
@@ -80,7 +85,10 @@ impl RuntimeCore {
     pub(in crate::runtime) fn element_key(&mut self, app: &mut dyn AppDriver, ev: &KeyEvent, tx: &mut Tx, layer_scope: Option<usize>) -> bool {
         let Some(i) = self.focused_index() else { return false };
         if !self.can_focus(i) || self.focused_input().is_some() { return false; }
-        let handlers: Vec<_> = std::iter::successors(Some(i), |&j| self.tree.nodes[j].parent)
+        let handlers: Vec<_> = std::iter::successors(Some(i), |&j| {
+            crate::runtime::commit::portal::portal_owner_index(&self.tree, j).or(self.tree.nodes[j].parent)
+        })
+            .take(self.tree.nodes.len())
             .take_while(|&j| self.allowed(j) && !self.subtree_exiting(j) && layer_scope.is_none_or(|l| self.node_inside_layer(j, l)))
             .filter_map(|j| Some((j, self.tree.nodes[j].focus.key.clone()?)))
             .collect();
@@ -186,7 +194,7 @@ impl RuntimeCore {
             if self.tree.nodes[i].handlers.get().and_then(|h| h.on_escape.as_ref()).is_none() {
                 return;
             }
-            let explicit = crate::runtime::commit::portal::effective_escape_band(&self.tree.nodes, i);
+            let explicit = crate::runtime::commit::portal::effective_escape_band(&self.tree, i);
             let rank = explicit.unwrap_or(crate::EscapeBand::DEFAULT).rank();
             let pos = order_pos(i);
             if best.is_none_or(|(_, br, _, bp)| (rank, pos) > (br, bp)) {
@@ -208,7 +216,7 @@ impl RuntimeCore {
         let Some((i, surface_rank, surface_explicit, _)) = best else { return false };
         if surface_explicit
             && let Some(modal_idx) = self.escape_modal()
-            && let Some(modal_band) = crate::runtime::commit::portal::effective_escape_band(&self.tree.nodes, modal_idx)
+            && let Some(modal_band) = crate::runtime::commit::portal::effective_escape_band(&self.tree, modal_idx)
             && modal_band.rank() > surface_rank
         {
             return false;

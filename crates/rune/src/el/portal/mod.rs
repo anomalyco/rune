@@ -9,22 +9,79 @@
 //! relation without duplicating accessibility tree children).
 
 use std::borrow::Cow;
+use std::cell::Cell;
 use std::fmt;
 use std::rc::Rc;
-use std::sync::atomic::{AtomicBool, Ordering};
 
 use rune_motion::Spring;
 
 use crate::el::{El, Flow};
 
-/// Process-wide fast-path flag flipped the first time any [`El::portal`] is constructed so apps
-/// without inline portals skip portal tree scanning with a single relaxed atomic load.
-static PORTAL_CREATED: AtomicBool = AtomicBool::new(false);
+thread_local! {
+    /// Per-thread monotonic counter incremented whenever an [`El::portal`] is attached (or a memo
+    /// placeholder carrying one is returned), sampled around each view build so commits without
+    /// portals skip relocation in `O(1)` even after a transient portal opened and closed earlier.
+    static PORTAL_GEN: Cell<u64> = const { Cell::new(0) };
+    /// Per-thread monotonic counter incremented whenever a non-empty [`El::overlay_target`] is
+    /// declared (or a memo placeholder carrying one is returned).
+    static OVERLAY_TARGET_GEN: Cell<u64> = const { Cell::new(0) };
+}
 
-/// Whether [`El::portal`] has been called in this process.
+/// Records that an [`El::portal`] entered the element tree being built on this thread.
 #[inline]
-pub(crate) fn any_portal_created() -> bool {
-    PORTAL_CREATED.load(Ordering::Relaxed)
+pub(crate) fn note_portal_seen() {
+    PORTAL_GEN.with(|c| c.set(c.get().wrapping_add(1)));
+}
+
+/// Records that a non-empty [`El::overlay_target`] entered the element tree being built on this
+/// thread.
+#[inline]
+pub(crate) fn note_overlay_target_seen() {
+    OVERLAY_TARGET_GEN.with(|c| c.set(c.get().wrapping_add(1)));
+}
+
+/// Snapshot of this thread's portal-construction counter.
+#[inline]
+pub(crate) fn portal_gen() -> u64 {
+    PORTAL_GEN.with(Cell::get)
+}
+
+/// Snapshot of this thread's overlay-target-construction counter.
+#[inline]
+pub(crate) fn overlay_target_gen() -> u64 {
+    OVERLAY_TARGET_GEN.with(Cell::get)
+}
+
+/// Single-pass scan returning `(has_portal, has_overlay_target)` for `el` and its descendants,
+/// skipping cached memo subtrees in `O(1)` and stopping as soon as both flags are `true`.
+pub(crate) fn scan_portal_flags(el: &El) -> (bool, bool) {
+    let mut found = (false, false);
+    scan_portal_flags_into(el, &mut found);
+    found
+}
+
+fn scan_portal_flags_into(el: &El, found: &mut (bool, bool)) {
+    if let Some(p) = el.cold.get().and_then(|c| c.portal.as_deref()) {
+        if !p.portals.is_empty() {
+            found.0 = true;
+        }
+        if p.overlay_target.is_some() {
+            found.1 = true;
+        }
+    }
+    if let Some(m) = el.memo_children() {
+        found.0 |= m.has_portal;
+        found.1 |= m.has_overlay_target;
+    }
+    if found.0 && found.1 {
+        return;
+    }
+    for child in &el.children {
+        scan_portal_flags_into(child, found);
+        if found.0 && found.1 {
+            return;
+        }
+    }
 }
 
 /// Named same-window host layer that receives overlays authored inline with [`El::portal`].
@@ -51,13 +108,17 @@ impl OverlayTarget {
     /// Creates a compile-time named overlay target.
     #[inline]
     pub const fn new(name: &'static str) -> Self {
-        Self { name: Cow::Borrowed(name) }
+        Self {
+            name: Cow::Borrowed(name),
+        }
     }
 
     /// Creates an overlay target from a runtime string.
     #[inline]
     pub fn owned(name: impl Into<String>) -> Self {
-        Self { name: Cow::Owned(name.into()) }
+        Self {
+            name: Cow::Owned(name.into()),
+        }
     }
 
     /// The target's name within the window.
@@ -97,8 +158,9 @@ impl fmt::Display for OverlayTarget {
 /// Dismissal precedence band for [`El::on_escape`] and [`El::modal`] surfaces (and as a default
 /// band declared on an [`El::overlay_target`] host container).
 ///
-/// Higher [`rank`](Self::rank) values dismiss before lower ones; ties break by topmost paint /
-/// tree order. Unbanded surfaces sit at [`EscapeBand::DEFAULT`] (rank `0`).
+/// Governs Escape dismissal order only (modal isolation and hit-testing stack strictly by logical
+/// nesting and paint order). Higher [`rank`](Self::rank) values dismiss before lower ones; ties
+/// break by topmost paint/tree order. Unbanded surfaces sit at [`EscapeBand::DEFAULT`] (rank `0`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct EscapeBand {
     name: &'static str,
@@ -147,6 +209,17 @@ impl fmt::Display for EscapeBand {
     }
 }
 
+/// Injective logical-path addressing slot for a relocated portal under its owner element.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum PortalSlot {
+    /// Keyed portal content: `{owner}/#p/{escaped_key}` when `dup == 0`, or
+    /// `{owner}/#p{dup}/{escaped_key}` when `dup >= 1` disambiguates duplicate keys on one owner.
+    Keyed { dup: u32 },
+    /// Unkeyed portal content: `{owner}/#p{ordinal}/#0` (zero-based among unkeyed portals on that
+    /// owner, so toggling a keyed sibling never shifts unkeyed indices and vice versa).
+    Unkeyed { ordinal: u32 },
+}
+
 /// One inline portal attachment queued on an [`El`] until commit relocates it.
 #[derive(Clone)]
 pub(crate) struct PortalEntry {
@@ -162,8 +235,8 @@ pub(crate) struct PortalMeta {
     pub(crate) target: OverlayTarget,
     /// Full tree path of the logical owner where [`El::portal`] was authored.
     pub(crate) owner_path: Rc<str>,
-    /// Zero-based ordinal among [`El::portal`] attachments on that owner element.
-    pub(crate) ordinal: u32,
+    /// Key-addressed or unkeyed-ordinal slot under `owner_path`.
+    pub(crate) slot: PortalSlot,
     /// `true` when no live non-cyclic [`OverlayTarget`] matched and the portal fell back to the
     /// window's root layer instead of dropping content or focus.
     #[allow(dead_code)]
@@ -197,8 +270,8 @@ pub(crate) struct ElPortalCold {
     pub(crate) meta: Option<PortalMeta>,
     pub(crate) escape_band: Option<EscapeBand>,
     /// Marked `true` on the logical owner after commit extracts one or more portals from it so
-    /// incremental accessibility caching refreshes its `aria-owns` list when portals open, close,
-    /// or become occluded.
+    /// incremental accessibility caching refreshes its relations when portals open, close, or
+    /// become occluded.
     pub(crate) owns_portal: bool,
 }
 
@@ -240,7 +313,6 @@ impl ElPortalCold {
 /// at 256 bytes.
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct NodePortalCold {
-    #[allow(dead_code)]
     pub(crate) overlay_target: Option<OverlayTarget>,
     pub(crate) meta: Option<PortalMeta>,
     pub(crate) escape_band: Option<EscapeBand>,
@@ -250,7 +322,8 @@ pub(crate) struct NodePortalCold {
 impl crate::el::ElCold {
     #[inline]
     pub(crate) fn portal_mut(&mut self) -> &mut ElPortalCold {
-        self.portal.get_or_insert_with(|| Box::new(ElPortalCold::default()))
+        self.portal
+            .get_or_insert_with(|| Box::new(ElPortalCold::default()))
     }
 }
 
@@ -272,6 +345,7 @@ impl El {
             }
             return self;
         }
+        note_overlay_target_seen();
         self.cold_mut().portal_mut().overlay_target = Some(target);
         self
     }
@@ -285,11 +359,13 @@ impl El {
     /// - **Logical context and lifetime** follow this call site: `content` is evaluated under the
     ///   active [`Cx::provide`](crate::Cx::provide) and [`memo`](crate::memo) scope, inherits
     ///   authoring-site direction (`El::dir`), inertness, selection disablement, and instant-change
-    ///   flags, keeps a stable path under `self` (so two triggers sharing a target never collide),
-    ///   keeps `self`'s `focus_within` active while focused, joins `self`'s enclosing modal surface,
-    ///   and unmounts cleanly when `self` unmounts.
+    ///   flags, keeps a stable key-addressed path under `self` (so hiding an earlier sibling portal
+    ///   never remounts a keyed portal, and two triggers sharing a target never collide), keeps
+    ///   `self`'s `focus_within` active while focused, joins `self`'s enclosing modal surface, and
+    ///   unmounts cleanly when `self` unmounts.
     /// - **Accessibility** emits `content` **once** under `target` (never duplicated as a physical
-    ///   child of `self`) and adds an explicit `aria-owns` relation on `self` pointing to `content`.
+    ///   child of `self`) and links `self` to `content` via `aria-owns` in AccessKit (and
+    ///   non-reparenting `aria-controls` in the web DOM mirror).
     /// - **Missing target fallback:** if no matching non-cyclic [`El::overlay_target`] is mounted
     ///   in the window, `content` falls back to the window's root layer (out of flow) and records
     ///   a deduplicated diagnostic via [`Runtime::portal_warnings`](crate::Runtime::portal_warnings)
@@ -298,7 +374,7 @@ impl El {
     /// Calling `.portal(...)` multiple times on the same element mounts each overlay in
     /// declaration order (for example, a dismiss scrim followed by a popover surface).
     pub fn portal(mut self, target: impl Into<OverlayTarget>, content: El) -> Self {
-        PORTAL_CREATED.store(true, Ordering::Relaxed);
+        note_portal_seen();
         self.cold_mut().portal_mut().portals.push(PortalEntry {
             target: target.into(),
             content,
@@ -309,9 +385,11 @@ impl El {
     /// Assigns an explicit [`EscapeBand`] dismissal precedence to this element.
     ///
     /// On an [`El::on_escape`] or [`El::modal`] surface, higher [`EscapeBand::rank`] dismisses
-    /// first, with ties broken by topmost paint/tree order. On an [`El::overlay_target`] host (or
-    /// any container), sets the default band inherited by descendant and portaled surfaces unless
-    /// they specify their own [`El::escape_band`].
+    /// first, with ties broken by topmost paint/tree order (modal stacking itself follows logical
+    /// nesting and paint order). On an [`El::overlay_target`] host (or any container), sets the
+    /// default band inherited by descendant and portaled surfaces unless they specify their own
+    /// [`El::escape_band`]. When an `OverlayTarget` is unbanded, portaled surfaces fall back to
+    /// their logical owner's enclosing band.
     pub fn escape_band(mut self, band: EscapeBand) -> Self {
         self.cold_mut().portal_mut().escape_band = Some(band);
         self

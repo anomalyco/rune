@@ -195,7 +195,14 @@ impl Measurement<'_> {
     }
 
     /// Checks the view's keys and builds the virtual windows, index-built rows included.
-    pub(in crate::runtime) fn build_tree(&mut self, mut root: El, tx: &Tx, force_all: bool, keep_windows: bool) -> El {
+    pub(in crate::runtime) fn build_tree(
+        &mut self,
+        mut root: El,
+        tx: &Tx,
+        force_all: bool,
+        keep_windows: bool,
+        portal_marks: (u64, u64),
+    ) -> El {
         // Two siblings with one key would share a layout node, which Taffy panics on. Rename the
         // later ones so every build, debug or release, lays out; --tree still lists them.
         let duplicates = crate::input::key_diagnostics::repair(&mut root);
@@ -208,7 +215,7 @@ impl Measurement<'_> {
         let bound_w = if self.content_sizing.fits_width() { f32::INFINITY } else { self.viewport.0 };
         let bound = if self.content_sizing.fits_height() { f32::INFINITY } else { self.viewport.1 };
         self.window_tree(&mut root, "", 0, None, tx, force_all, (bound_w, bound), false, false, false, None, false, keep_windows, false);
-        portal::relocate_portals(self, &mut root, tx, force_all, (bound_w, bound), keep_windows);
+        portal::relocate_portals(self, &mut root, tx, force_all, (bound_w, bound), keep_windows, portal_marks);
         root
     }
 
@@ -275,10 +282,11 @@ impl Measurement<'_> {
         if self.app.has_panic_fallback() {
             let built = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 crate::text::lend(&mut *text, || {
+                    let marks = (crate::el::portal::portal_gen(), crate::el::portal::overlay_target_gen());
                     let (root, cx) = self.app.panic_fallback(report, cx, self.viewport)
                         .expect("has_panic_fallback guarantees Some");
                     let (root, cx) = self.wrap_root_chrome(root, cx);
-                    (self.build_tree(root, tx, force_all, keep_windows), cx)
+                    (self.build_tree(root, tx, force_all, keep_windows, marks), cx)
                 })
             }));
             if let Ok((root, cx)) = built {
@@ -289,14 +297,16 @@ impl Measurement<'_> {
             let cx = fresh_cx(self);
             let memo = crate::memo::enter(fallback_emptied, self.env, self.system_accent, self.system_reduced_motion, self.system_reduced_transparency, self.system_increased_contrast, self.languages_gen, crate::theme::blends_srgb(), self.memo_chrome_bits(), self.window_size, self.viewport_metrics, cx.caret.clone(), cx.layout.clone());
             let (root, cx) = crate::text::lend(&mut *text, || {
+                let marks = (crate::el::portal::portal_gen(), crate::el::portal::overlay_target_gen());
                 let (root, cx) = self.wrap_root_chrome(panic_recovery::default_fallback_view(report, self.env), cx);
-                (self.build_tree(root, tx, force_all, keep_windows), cx)
+                (self.build_tree(root, tx, force_all, keep_windows, marks), cx)
             });
             return (root, cx, memo);
         }
         let (root, cx) = crate::text::lend(&mut *text, || {
+            let marks = (crate::el::portal::portal_gen(), crate::el::portal::overlay_target_gen());
             let (root, cx) = self.wrap_root_chrome(panic_recovery::default_fallback_view(report, self.env), cx);
-            (self.build_tree(root, tx, force_all, keep_windows), cx)
+            (self.build_tree(root, tx, force_all, keep_windows, marks), cx)
         });
         (root, cx, memo)
     }
@@ -446,8 +456,9 @@ impl Measurement<'_> {
                 #[cfg(not(feature = "hot"))]
                 let built = if recover {
                     match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| crate::text::lend(&mut *text, || {
+                        let marks = (crate::el::portal::portal_gen(), crate::el::portal::overlay_target_gen());
                         let (root, cx) = self.root_view(cx);
-                        (self.build_tree(root, tx, force_all, keep_windows), cx)
+                        (self.build_tree(root, tx, force_all, keep_windows, marks), cx)
                     }))) {
                         Ok((root, cx)) => {
                             self.panic.note_healthy_build(self.clock);
@@ -463,15 +474,17 @@ impl Measurement<'_> {
                     }
                 } else {
                     let (root, cx) = crate::text::lend(&mut *text, || {
+                        let marks = (crate::el::portal::portal_gen(), crate::el::portal::overlay_target_gen());
                         let (root, cx) = self.root_view(cx);
-                        (self.build_tree(root, tx, force_all, keep_windows), cx)
+                        (self.build_tree(root, tx, force_all, keep_windows, marks), cx)
                     });
                     (root, cx, memo)
                 };
                 #[cfg(feature = "hot")]
                 let built = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| crate::text::lend(&mut *text, || {
+                    let marks = (crate::el::portal::portal_gen(), crate::el::portal::overlay_target_gen());
                     let (root, cx) = self.root_view(cx);
-                    (self.build_tree(root, tx, force_all, keep_windows), cx)
+                    (self.build_tree(root, tx, force_all, keep_windows, marks), cx)
                 }))) {
                     Ok((root, cx)) => {
                         if recover { self.panic.note_healthy_build(self.clock); }
@@ -489,8 +502,9 @@ impl Measurement<'_> {
                         let memo = crate::memo::enter(emptied, self.env, self.system_accent, self.system_reduced_motion, self.system_reduced_transparency, self.system_increased_contrast, self.languages_gen, crate::theme::blends_srgb(), self.memo_chrome_bits(), self.window_size, self.viewport_metrics, cx.caret.clone(), cx.layout.clone());
                         if recover {
                             match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| crate::text::lend(&mut *text, || {
+                                let marks = (crate::el::portal::portal_gen(), crate::el::portal::overlay_target_gen());
                                 let (root, cx) = crate::hot::original_only(|| self.root_view(cx));
-                                (crate::hot::original_only(|| self.build_tree(root, tx, force_all, keep_windows)), cx)
+                                (crate::hot::original_only(|| self.build_tree(root, tx, force_all, keep_windows, marks)), cx)
                             }))) {
                                 Ok((root, cx)) => {
                                     self.panic.note_healthy_build(self.clock);
@@ -505,8 +519,9 @@ impl Measurement<'_> {
                                 }
                             }
                         } else {
+                            let marks = (crate::el::portal::portal_gen(), crate::el::portal::overlay_target_gen());
                             let (root, cx) = crate::hot::original_only(|| self.root_view(cx));
-                            (crate::hot::original_only(|| self.build_tree(root, tx, force_all, keep_windows)), cx, memo)
+                            (crate::hot::original_only(|| self.build_tree(root, tx, force_all, keep_windows, marks)), cx, memo)
                         }
                     }
                 };

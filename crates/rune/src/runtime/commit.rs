@@ -447,6 +447,12 @@ impl CommitState {
         self.portal_warnings.warnings()
     }
 
+    #[cfg(test)]
+    #[inline]
+    pub(crate) fn portal_relocation_scans(&self) -> u64 {
+        self.portal_warnings.scans()
+    }
+
     #[inline]
     pub(in crate::runtime) fn push_key_warning(&mut self, msg: impl FnOnce() -> String) {
         if let Some(warnings) = self.key_warnings.as_mut() {
