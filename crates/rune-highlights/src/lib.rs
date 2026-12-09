@@ -128,12 +128,12 @@ impl Token {
 /// One instance of the lexers: their memory, reused from call to call. Not shared between
 /// threads; make one per thread.
 pub struct Highlighter {
-    wasm: Wasm,
+    wasm: Option<Wasm>,
 }
 
-/// Memory a highlighter keeps after a large source; past this it starts over, as Highlights'
-/// own host does.
-const KEEP_PAGES: usize = 128;
+/// Maximum linear memory (32 × 64 KiB = 2 MiB) a highlighter retains after a large source;
+/// past this it releases the buffer so one large snippet does not stay resident across small calls.
+const KEEP_PAGES: usize = 32;
 
 /// Where the source starts in the module's memory, and the room it needs after its end.
 const INPUT: usize = PAGE;
@@ -144,8 +144,22 @@ const SLACK: usize = 96;
 const RECORDS: u8 = 3;
 
 impl Highlighter {
+    /// Creates a highlighter whose WebAssembly linear memory is allocated lazily on the first
+    /// non-empty, non-plain [`highlight`](Self::highlight) call.
     pub fn new() -> Highlighter {
-        Highlighter { wasm: Wasm::new() }
+        Highlighter { wasm: None }
+    }
+
+    /// Heap bytes currently owned by the backing WebAssembly linear memory (`0` before first use
+    /// or after [`shrink_idle`](Self::shrink_idle)).
+    pub fn heap_bytes(&self) -> usize {
+        self.wasm.as_ref().map_or(0, |w| w.mem.capacity())
+    }
+
+    /// Releases the backing WebAssembly linear memory while idle. The next non-empty
+    /// [`highlight`](Self::highlight) call re-initializes it lazily.
+    pub fn shrink_idle(&mut self) {
+        self.wasm = None;
     }
 
     /// `src`'s tokens as `lang` lexes them: byte ranges in order, not overlapping, without the
@@ -155,11 +169,12 @@ impl Highlighter {
         if lang == Lang::PLAIN || src.is_empty() {
             return Vec::new();
         }
-        let records = catch_unwind(AssertUnwindSafe(|| self.records(lang, src)));
-        if self.wasm.mem.len() > KEEP_PAGES * PAGE {
-            self.wasm = Wasm::new();
+        let wasm = self.wasm.get_or_insert_with(Wasm::new);
+        let result = catch_unwind(AssertUnwindSafe(|| records(wasm, lang, src)));
+        if self.wasm.as_ref().is_some_and(|w| w.mem.capacity() > KEEP_PAGES * PAGE) {
+            self.wasm = None;
         }
-        match records {
+        match result {
             Ok(r) => {
                 let mut out = Vec::new();
                 push_runs(&mut out, src, &r, 0);
@@ -167,14 +182,10 @@ impl Highlighter {
             }
             // A trap is a bug in the lexers; the code draws plain rather than taking the app down.
             Err(_) => {
-                self.wasm = Wasm::new();
+                self.wasm = None;
                 Vec::new()
             }
         }
-    }
-
-    fn records(&mut self, lang: Lang, src: &str) -> Vec<u32> {
-        records(&mut self.wasm, lang, src)
     }
 }
 

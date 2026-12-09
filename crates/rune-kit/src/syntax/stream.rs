@@ -267,13 +267,13 @@ thread_local! {
 /// The thread's lexers: one reusable one-shot lexer for small stateless snippets, and a small LRU
 /// of [`SyntaxSession`]-backed [`CachedStream`]s for growing sources (streaming code blocks).
 pub(super) struct Lexers {
-    whole: rune_highlights::Highlighter,
+    pub(super) whole: rune_highlights::Highlighter,
     /// Active streaming sources (MRU at the back), bounded by `MAX_STREAMS` and `STREAM_CACHE_BYTES`.
     pub(super) streams: Vec<CachedStream>,
     /// Recent whole sources (MRU at the back), to spot ones that grow into streams.
     pub(super) last: Vec<(Lang, String)>,
-    /// Tracks disjoint wrapper memory (`extra_bytes` + `last`); each `SyntaxSession` owns its own
-    /// `procwatch::Lease` on [`SYNTAX_GAUGE`].
+    /// Tracks disjoint lexer memory (`whole` linear memory + `extra_bytes` + `last`); each
+    /// `SyntaxSession` owns its own `procwatch::Lease` on [`SYNTAX_GAUGE`].
     pub(super) gauge: procwatch::Lease,
 }
 
@@ -348,9 +348,13 @@ impl Lexers {
     }
 
     fn sync_gauge(&mut self) {
+        if !procwatch::gauges_enabled() {
+            return;
+        }
+        let whole = self.whole.heap_bytes();
         let extra: usize = self.streams.iter().map(CachedStream::extra_bytes).sum();
         let last: usize = self.last.iter().map(|(_, s)| s.capacity()).sum();
-        self.gauge.set(extra.saturating_add(last));
+        self.gauge.set(whole.saturating_add(extra).saturating_add(last));
     }
 
     fn evict_streams(&mut self) {
@@ -390,8 +394,8 @@ impl Lexers {
             return out;
         }
         // 3. One-shot snippet: reuse single Wasm buffer and remember to spot growth next call.
-        self.remember_last(lang, code);
         let tokens = self.whole.highlight(lang, code);
+        self.remember_last(lang, code);
         let mut out = Vec::with_capacity(tokens.len().min(MAX_TOKENS));
         let mut capped = false;
         push_highlights(&mut out, &mut capped, &tokens);
@@ -399,6 +403,7 @@ impl Lexers {
     }
 
     pub(super) fn rest(&mut self) {
+        self.whole.shrink_idle();
         self.streams.retain(|s| rune::is_live_commit(s.commit));
         self.streams.shrink_to_fit();
         for s in &mut self.streams {
