@@ -348,6 +348,28 @@ impl<'a> HostCtx<'a> {
         self.raw.borrow_mut().array_get(a, index)
     }
 
+    /// Reads `a[index]`, returning any thrown JS getter exception instead of swallowing it.
+    #[inline]
+    pub(crate) fn try_array_get(&self, a: Val, index: usize) -> Result<Val, Val> {
+        if !self.is_array(a) {
+            return Ok(Val::Undefined);
+        }
+        self.raw.borrow_mut().try_array_get(a, index)
+    }
+
+    /// Current temporary slot watermark for this call frame.
+    #[inline]
+    pub(crate) fn slot_mark(&self) -> usize {
+        self.raw.borrow().slot_mark()
+    }
+
+    /// Reclaims temporary `Val::Slot` entries interned after `mark`.
+    /// Callers must ensure no `Val` allocated after `mark` is used afterward.
+    #[inline]
+    pub(crate) fn truncate_slots(&self, mark: usize) {
+        self.raw.borrow_mut().truncate_slots(mark);
+    }
+
     #[inline]
     pub fn array_push(&mut self, a: Val, item: Val) {
         if self.is_array(a) {

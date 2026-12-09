@@ -9,7 +9,9 @@ use rune::{El, GrowthSpec, col};
 use rustc_hash::FxHashMap;
 
 use super::props::{self, Atom, Props, Value};
-use super::view::{mix, mix_salt, tag_id, version_hash};
+use super::view::{
+    MAX_LIST_VERSION_ITEMS, mix, mix_salt, prefixed_id, version_hash, version_hash_budget,
+};
 use super::{Callback, Event, top, wrap_handle};
 use crate::script::Inner;
 
@@ -58,87 +60,101 @@ pub(crate) fn ui_virtual_list(ctx: &mut HostCtx<'_>, args: DirectArgs<'_>) -> Re
             if err.is_some() {
                 return;
             }
-            let owned = props::read(ctx, val);
-            let v = owned.as_ref();
-            match (props::atom(name), v) {
-                (Some(Atom::Count), Value::Num(n)) => {
-                    if !(n.is_finite() && (0.0..=1_000_000.0).contains(&n)) {
-                        err = Some("ui.virtualList count must be 0..1000000".into());
-                    } else {
-                        count = n as usize;
-                    }
-                }
-                (Some(Atom::EstimatedRowHeight), Value::Num(n)) => {
-                    if !(n.is_finite() && (1.0..=100_000.0).contains(&n)) {
-                        err = Some("ui.virtualList estimatedRowHeight must be 1..100000".into());
-                    } else {
-                        estimate = n as f32;
-                    }
-                }
-                (Some(Atom::RowVersions), _) if ctx.is_array(val) => row_versions_val = Some(val),
-                (Some(Atom::RowVersions), Value::Nil) => {}
-                (Some(Atom::Version), _) => match version_hash(ctx, val) {
+            match props::atom(name) {
+                Some(Atom::RowVersions) if ctx.is_array(val) => row_versions_val = Some(val),
+                Some(Atom::RowVersions) if val.is_nullish() => {}
+                Some(Atom::Version) => match version_hash(ctx, val) {
                     Ok(h) => version = Some(h),
                     Err(e) => err = Some(e),
                 },
-                (Some(Atom::RenderRow), Value::Func) => render_val = Some(val),
-                (Some(Atom::RowKey), Value::Func) => row_key_val = Some(val),
-                (Some(Atom::RowKey), Value::Nil) => {}
-                (Some(Atom::OnVisibleRows), Value::Func) => visible_val = Some(val),
-                (Some(Atom::OnVisibleRows), Value::Nil) => {}
-                (Some(Atom::OnScroll), Value::Func) => scroll_val = Some(val),
-                (Some(Atom::OnScroll), Value::Nil) => {}
-                (Some(Atom::OnScroll), other) => {
-                    err = Some(format!(
-                        "onScroll must be a function, got {}",
-                        props::name(other)
-                    ));
-                }
-                (Some(Atom::ScrollToIndex), Value::Nil) => scroll_to_index = Some(None),
-                (Some(Atom::ScrollToIndex), Value::Num(n)) if n.is_finite() => {
-                    scroll_to_index = Some(Some(n.trunc() as i64));
-                }
-                (Some(Atom::ScrollToIndex), _) => {
-                    err = Some("ui.virtualList scrollToIndex must be a number".into());
-                }
-                (Some(Atom::Gap), Value::Num(n)) => {
-                    if !(n.is_finite() && (0.0..=100_000.0).contains(&n)) {
-                        err = Some("ui.virtualList gap must be 0..100000".into());
-                    } else {
-                        gap = n as f32;
+                Some(Atom::ScrollY) => match val.as_bool() {
+                    Some(b) => own = b,
+                    None => {
+                        if let Err(e) = p.decode_val(&mut list, ctx, Atom::ScrollY, val, &env, false) {
+                            err = Some(e);
+                        }
+                    }
+                },
+                Some(Atom::Key) => {
+                    if let Some(s) = ctx.as_str(val) {
+                        key = Some(s);
+                    } else if let Some(n) = val.as_f64() {
+                        key = Some(props::format_num(n));
+                    } else if let Err(e) = p.decode_val(&mut list, ctx, Atom::Key, val, &env, false) {
+                        err = Some(e);
                     }
                 }
-                (Some(Atom::ScrollY), Value::Bool(b)) => own = b,
-                (Some(Atom::Key), Value::Str(s)) => key = Some(s.to_owned()),
-                (Some(Atom::Key), Value::Num(n)) => key = Some(props::format_num(n)),
-                (
-                    Some(
-                        atom @ (Atom::Count
-                        | Atom::EstimatedRowHeight
-                        | Atom::RenderRow
-                        | Atom::RowKey
-                        | Atom::RowVersions
-                        | Atom::OnVisibleRows
-                        | Atom::Gap),
-                    ),
-                    other,
-                ) => {
-                    err = Some(format!(
-                        "ui.virtualList {atom:?} can't be a {}",
-                        props::name(other)
-                    ));
-                }
-                (Some(Atom::OnPress), _) => {
+                Some(Atom::OnPress) => {
                     if let Err(e) = super::unknown_prop(&env, Some("virtualList"), "onPress") {
                         err = Some(e);
                     }
                 }
-                (Some(atom), _) => {
+                Some(
+                    atom @ (Atom::Count
+                    | Atom::EstimatedRowHeight
+                    | Atom::RowVersions
+                    | Atom::RenderRow
+                    | Atom::RowKey
+                    | Atom::OnVisibleRows
+                    | Atom::OnScroll
+                    | Atom::ScrollToIndex
+                    | Atom::Gap),
+                ) => props::with_value(ctx, val, |v| match (atom, v) {
+                    (Atom::Count, Value::Num(n)) => {
+                        if !(n.is_finite() && (0.0..=1_000_000.0).contains(&n)) {
+                            err = Some("ui.virtualList count must be 0..1000000".into());
+                        } else {
+                            count = n as usize;
+                        }
+                    }
+                    (Atom::EstimatedRowHeight, Value::Num(n)) => {
+                        if !(n.is_finite() && (1.0..=100_000.0).contains(&n)) {
+                            err =
+                                Some("ui.virtualList estimatedRowHeight must be 1..100000".into());
+                        } else {
+                            estimate = n as f32;
+                        }
+                    }
+                    (Atom::RenderRow, Value::Func) => render_val = Some(val),
+                    (Atom::RowKey, Value::Func) => row_key_val = Some(val),
+                    (Atom::RowKey, Value::Nil) => {}
+                    (Atom::OnVisibleRows, Value::Func) => visible_val = Some(val),
+                    (Atom::OnVisibleRows, Value::Nil) => {}
+                    (Atom::OnScroll, Value::Func) => scroll_val = Some(val),
+                    (Atom::OnScroll, Value::Nil) => {}
+                    (Atom::OnScroll, other) => {
+                        err = Some(format!(
+                            "onScroll must be a function, got {}",
+                            props::name(other)
+                        ));
+                    }
+                    (Atom::ScrollToIndex, Value::Nil) => scroll_to_index = Some(None),
+                    (Atom::ScrollToIndex, Value::Num(n)) if n.is_finite() => {
+                        scroll_to_index = Some(Some(n.trunc() as i64));
+                    }
+                    (Atom::ScrollToIndex, _) => {
+                        err = Some("ui.virtualList scrollToIndex must be a number".into());
+                    }
+                    (Atom::Gap, Value::Num(n)) => {
+                        if !(n.is_finite() && (0.0..=100_000.0).contains(&n)) {
+                            err = Some("ui.virtualList gap must be 0..100000".into());
+                        } else {
+                            gap = n as f32;
+                        }
+                    }
+                    (atom, other) => {
+                        err = Some(format!(
+                            "ui.virtualList {atom:?} can't be a {}",
+                            props::name(other)
+                        ));
+                    }
+                }),
+                Some(atom) => {
                     if let Err(e) = p.decode_val(&mut list, ctx, atom, val, &env, false) {
                         err = Some(e);
                     }
                 }
-                (None, _) => {
+                None => {
                     if let Err(e) = super::unknown_prop(&env, Some("virtualList"), name) {
                         err = Some(e);
                     }
@@ -176,11 +192,15 @@ pub(crate) fn ui_virtual_list(ctx: &mut HostCtx<'_>, args: DirectArgs<'_>) -> Re
                         let resolved_row_key = match row_key_val {
                             Some(f) => {
                                 match ctx.call_fn_val(f, Val::UNDEFINED, &[Val::from(idx)]) {
-                                    Ok(v) => match props::read(ctx, v).as_ref() {
-                                        Value::Str(s) => s.to_owned(),
-                                        Value::Num(n) => props::format_num(n),
-                                        _ => idx.to_string(),
-                                    },
+                                    Ok(v) => {
+                                        if let Some(s) = ctx.as_str(v) {
+                                            s
+                                        } else if let Some(n) = v.as_f64() {
+                                            props::format_num(n)
+                                        } else {
+                                            idx.to_string()
+                                        }
+                                    }
                                     Err(_) => idx.to_string(),
                                 }
                             }
@@ -213,7 +233,7 @@ pub(crate) fn ui_virtual_list(ctx: &mut HostCtx<'_>, args: DirectArgs<'_>) -> Re
             key: row_key,
             visible,
             gap,
-            id: tag_id(format!("{}{key}", env.prefix), env.event_tag).into(),
+            id: prefixed_id(&env.prefix, &key, env.event_tag).into(),
             inline: !own,
             dark: env.dark,
             reduced_motion: env.reduced_motion,
@@ -245,10 +265,15 @@ fn read_versions(ctx: &HostCtx<'_>, arr: Val, count: usize) -> Result<Vec<u64>, 
     }
     let len = raw_len.min(count);
     let mut out = Vec::with_capacity(len.min(1024));
+    let mut total_budget = MAX_LIST_VERSION_ITEMS;
     for i in 0..len {
-        let item = ctx.array_get(arr, i).unwrap_or(Val::UNDEFINED);
-        let h =
-            version_hash(ctx, item).map_err(|e| format!("ui.virtualList rowVersions[{i}]: {e}"))?;
+        let mark = ctx.slot_mark();
+        let res = (|| {
+            let item = ctx.try_array_get(arr, i).map_err(|e| ctx.format_val(e))?;
+            version_hash_budget(ctx, item, &mut total_budget)
+        })();
+        ctx.truncate_slots(mark);
+        let h = res.map_err(|e| format!("ui.virtualList rowVersions[{i}]: {e}"))?;
         out.push(h);
     }
     Ok(out)
@@ -259,32 +284,60 @@ fn cached_row_key(
     count: usize,
     i: usize,
     compute_batch: impl FnOnce(usize, usize) -> Option<Vec<String>>,
-) -> String {
+) -> Rc<str> {
     if let Some(cached) = cache.borrow().get(&i) {
-        return cached.to_string();
+        return Rc::clone(cached);
     }
     if i >= count {
-        return i.to_string();
+        return Rc::from(i.to_string());
     }
     let start = (i / ROW_KEY_BATCH) * ROW_KEY_BATCH;
     let end = (start + ROW_KEY_BATCH).min(count);
     match compute_batch(start, end) {
         Some(batch) => {
-            let target = batch
-                .get(i - start)
-                .cloned()
-                .unwrap_or_else(|| i.to_string());
+            let mut target: Option<Rc<str>> = None;
             let mut map = cache.borrow_mut();
             for (offset, key) in batch.into_iter().enumerate() {
-                if map.len() >= KEY_CACHE_CAP {
-                    break;
+                let idx = start + offset;
+                let is_target = idx == i;
+                let can_cache = map.len() < KEY_CACHE_CAP;
+                if !is_target && !can_cache {
+                    if target.is_some() {
+                        break;
+                    }
+                    continue;
                 }
-                map.insert(start + offset, Rc::from(key.as_str()));
+                let rc: Rc<str> = Rc::from(key);
+                if is_target {
+                    if can_cache {
+                        map.insert(idx, Rc::clone(&rc));
+                    }
+                    target = Some(rc);
+                } else {
+                    map.insert(idx, rc);
+                }
             }
-            target
+            target.unwrap_or_else(|| Rc::from(i.to_string()))
         }
-        None => i.to_string(),
+        None => Rc::from(i.to_string()),
     }
+}
+
+fn row_memo_id(prefix: &str, key: &str) -> String {
+    let mut out = String::with_capacity(prefix.len() + 1 + key.len());
+    out.push_str(prefix);
+    out.push('/');
+    out.push_str(key);
+    out
+}
+
+fn row_memo_index_id(prefix: &str, i: usize) -> String {
+    use std::fmt::Write as _;
+    let mut out = String::with_capacity(prefix.len() + 21);
+    out.push_str(prefix);
+    out.push('/');
+    write!(out, "{i}").ok();
+    out
 }
 
 pub(crate) fn attach<S: 'static>(list: El, spec: Spec) -> El {
@@ -310,6 +363,8 @@ pub(crate) fn attach<S: 'static>(list: El, spec: Spec) -> El {
                         script.around_read(s, || script.row_keys_batch(cb, start, end))
                     })
                 })
+                .as_ref()
+                .to_owned()
                 .into(),
                 None => i.to_string().into(),
             },
@@ -319,20 +374,22 @@ pub(crate) fn attach<S: 'static>(list: El, spec: Spec) -> El {
                 };
                 script
                     .around_read(s, || {
-                        let key = match &rows.key {
-                            Some(cb) => cached_row_key(&rows_cache, rows.count, i, |start, end| {
+                        let key = rows.key.as_ref().map(|cb| {
+                            cached_row_key(&rows_cache, rows.count, i, |start, end| {
                                 Some(script.row_keys_batch(cb, start, end))
-                            }),
-                            None => i.to_string(),
+                            })
+                        });
+                        let make_id = || match &key {
+                            Some(k) => row_memo_id(&rows.id, k),
+                            None => row_memo_index_id(&rows.id, i),
                         };
-                        let id = format!("{}/{key}", rows.id);
                         let version = rows
                             .row_versions
                             .as_ref()
                             .and_then(|vs| vs.get(i).copied())
                             .unwrap_or(rows.version);
-                        rune::memo::memo_with_hash(id.clone(), version, || {
-                            script.row::<S>(&rows, i).key(id)
+                        rune::memo::memo_with_hash(make_id(), version, || {
+                            script.row::<S>(&rows, i).key(make_id())
                         })
                     })
                     .unwrap_or_else(rune::el)

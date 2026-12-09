@@ -10,18 +10,24 @@ use super::nodes::take_node_or_fragment;
 use super::props::{self, Value};
 use super::{top, wrap_handle};
 
+/// Maximum nesting depth for array memo version keys (also stops cyclic JS arrays).
+const MAX_VERSION_DEPTH: usize = 8;
+/// Maximum total units (elements + string chunks) visited across one memo version key.
+const MAX_VERSION_ITEMS: usize = 4096;
+/// Maximum total units visited across all items in one `ui.each` or `ui.virtualList` `rowVersions`.
+pub(crate) const MAX_LIST_VERSION_ITEMS: usize = 1_048_576;
+/// String bytes per extra budget unit (`1 + len / 256` total units per string).
+const VERSION_STR_CHUNK_BYTES: usize = 256;
+
 /// `view.Memo(key, version, build)`: caches the rendered subtree by `(key, version)`.
 pub(crate) fn view_memo(ctx: &mut HostCtx<'_>, args: DirectArgs<'_>) -> Result<Val, Val> {
-    let key_str = match props::read(ctx, args.get(0)).as_ref() {
-        Value::Str(s) => s.to_owned(),
-        Value::Num(n) => props::format_num(n),
-        other => {
-            return Err(ctx.error(&format!(
-                "view.Memo key must be a string or number, got {}",
-                props::name(other)
-            )));
-        }
-    };
+    let key_val = args.get(0);
+    if !key_val.is_str() && key_val.as_f64().is_none() {
+        let what = props::with_value(ctx, key_val, props::name);
+        return Err(ctx.error(&format!(
+            "view.Memo key must be a string or number, got {what}"
+        )));
+    }
     let version = version_hash(ctx, args.get(1)).map_err(|m| ctx.error(&m))?;
     let build_fn = args.get(2);
     if !ctx.is_fn(build_fn) {
@@ -42,10 +48,15 @@ pub(crate) fn view_memo(ctx: &mut HostCtx<'_>, args: DirectArgs<'_>) -> Result<V
         return Err(ctx.error("view.Memo can only be called while rendering"));
     };
 
+    let memo_key = prefixed_val_id(ctx, key_val, &prefix, event_tag).map_err(|what| {
+        ctx.error(&format!(
+            "view.Memo key must be a string or number, got {what}"
+        ))
+    })?;
     let mut failed: Option<String> = None;
-    let memo_key = prefixed_id(&prefix, &key_str, event_tag);
     let el = rune::memo::memo_with_hash(memo_key, mix(version, salt), || {
-        let id = prefixed_id(&prefix, &key_str, event_tag);
+        // `key_val` is `args.get(0)` (rooted on the JS call stack) and read before invoking JS.
+        let id = prefixed_val_id(ctx, key_val, &prefix, event_tag).unwrap_or_default();
         build_el(ctx, build_fn, &[], &mut failed, "view.Memo build").key(id)
     });
     if let Some(message) = failed {
@@ -99,41 +110,40 @@ pub(crate) fn ui_each(ctx: &mut HostCtx<'_>, args: DirectArgs<'_>) -> Result<Val
         return Err(ctx.error("ui.each can only be called while rendering"));
     };
 
-    let key_field = ctx.as_str(key_by);
-    let ver_field = ctx.as_str(ver_by);
     const MAX_ITEMS: usize = 100_000;
     let len = ctx.array_len(items).unwrap_or(0);
     if len > MAX_ITEMS {
         return Err(ctx.error(&format!("ui.each: too many items ({len}; max {MAX_ITEMS})")));
     }
+    if len == 0 {
+        return Ok(ctx.new_array_from(&[]));
+    }
+    let key_field = ctx.as_str(key_by);
+    let ver_field = ctx.as_str(ver_by);
+    let each_prefix = format!("{prefix}{surface}:each:{each_seq}:");
+    let mut id_buf = String::with_capacity(each_prefix.len() + 32);
     let mut handles: Vec<u64> = Vec::with_capacity(len.min(1024));
+    let mut total_budget = MAX_LIST_VERSION_ITEMS;
 
     for i in 0..len {
-        let item = ctx.array_get(items, i).unwrap_or(Val::UNDEFINED);
+        let item = ctx.try_array_get(items, i)?;
         let key_val =
             eval_picker(ctx, item, i, key_by, key_field.as_deref()).map_err(|m| ctx.error(&m))?;
-        let item_key = match props::read(ctx, key_val).as_ref() {
-            Value::Str(s) => s.to_owned(),
-            Value::Num(n) => props::format_num(n),
-            other => {
-                return Err(ctx.error(&format!(
-                    "ui.each: item {i}'s key must be a string or a number, got {}",
-                    props::name(other)
-                )));
-            }
-        };
+        write_prefixed_val_id(&mut id_buf, ctx, key_val, &each_prefix, event_tag).map_err(
+            |what| {
+                ctx.error(&format!(
+                    "ui.each: item {i}'s key must be a string or a number, got {what}"
+                ))
+            },
+        )?;
         let ver_val =
             eval_picker(ctx, item, i, ver_by, ver_field.as_deref()).map_err(|m| ctx.error(&m))?;
-        let version = version_hash(ctx, ver_val)
+        let version = version_hash_budget(ctx, ver_val, &mut total_budget)
             .map_err(|e| ctx.error(&format!("ui.each: item {i}: {e}")))?;
 
         let mut failed: Option<String> = None;
-        let memo_id = tag_id(
-            format!("{prefix}{surface}:each:{each_seq}:{item_key}"),
-            event_tag,
-        );
-        let id = memo_id.clone();
-        let el = rune::memo::memo_with_hash(memo_id, mix(version, salt), || {
+        let el = rune::memo::memo_with_hash(id_buf.as_str(), mix(version, salt), || {
+            let id = String::from(id_buf.as_str());
             build_el(
                 ctx,
                 build_fn,
@@ -198,32 +208,200 @@ fn build_el(
     }
 }
 
-/// Hashes a memo version value: null/undefined, boolean, number, or string.
+/// Fixed-width 64-bit nonlinear mixer (identical on native and `wasm32`).
+///
+/// Uses the bijective SplitMix64 finalizer at every step so ordered tuples of IEEE-754 floats
+/// (where small integers differ only in high bits) avalanche across all 64 bits.
+struct VersionHasher {
+    state: u64,
+}
+
+impl VersionHasher {
+    #[inline]
+    const fn new() -> Self {
+        Self {
+            state: 0x243F_6A88_85A3_08D3,
+        }
+    }
+
+    #[inline]
+    const fn mix64(mut x: u64) -> u64 {
+        x = (x ^ (x >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        x = (x ^ (x >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        x ^ (x >> 31)
+    }
+
+    #[inline]
+    fn write_u64(&mut self, word: u64) {
+        let next = self
+            .state
+            .wrapping_add(0x9E37_79B9_7F4A_7C15)
+            ^ Self::mix64(word.wrapping_add(0x517C_C1B7_2722_0A95));
+        self.state = Self::mix64(next);
+    }
+
+    #[inline]
+    fn write_tag(&mut self, tag: u8) {
+        self.write_u64(u64::from(tag));
+    }
+
+    #[inline]
+    fn write_bytes(&mut self, bytes: &[u8]) {
+        self.write_u64(bytes.len() as u64);
+        let mut chunks = bytes.chunks_exact(8);
+        for chunk in &mut chunks {
+            let mut buf = [0u8; 8];
+            buf.copy_from_slice(chunk);
+            self.write_u64(u64::from_le_bytes(buf));
+        }
+        let rem = chunks.remainder();
+        if !rem.is_empty() {
+            let mut buf = [0u8; 8];
+            buf[..rem.len()].copy_from_slice(rem);
+            self.write_u64(u64::from_le_bytes(buf));
+        }
+    }
+
+    #[inline]
+    const fn finish(self) -> u64 {
+        Self::mix64(self.state)
+    }
+}
+
+struct VersionBudget<'a> {
+    item: usize,
+    total: &'a mut usize,
+}
+
+impl VersionBudget<'_> {
+    #[inline]
+    fn spend(&mut self, cost: usize) -> Result<(), String> {
+        if cost > self.item {
+            return Err(format!(
+                "a memo version exceeds max per-key budget ({MAX_VERSION_ITEMS})"
+            ));
+        }
+        if cost > *self.total {
+            return Err(format!(
+                "memo versions exceed max aggregate budget ({MAX_LIST_VERSION_ITEMS})"
+            ));
+        }
+        self.item -= cost;
+        *self.total -= cost;
+        Ok(())
+    }
+}
+
+/// Canonical IEEE-754 bit pattern so `-0.0` hashes identically to `+0.0` (matching JS `===`)
+/// and any `NaN` payload hashes consistently across frames.
+#[inline]
+fn canonical_f64_bits(n: f64) -> u64 {
+    if n == 0.0 {
+        0.0_f64.to_bits()
+    } else if n.is_nan() {
+        f64::NAN.to_bits()
+    } else {
+        n.to_bits()
+    }
+}
+
+/// Hashes a memo version value: null/undefined, boolean, number, string, or nested JS arrays
+/// thereof (up to [`MAX_VERSION_DEPTH`] nesting levels and [`MAX_VERSION_ITEMS`] total units).
+///
+/// Uses a fixed-width 64-bit SplitMix64 mixer with per-kind domain tags and length prefixes so
+/// `[1, 23] != [12, 3]`, `[0, 2] != [2, 0]`, `"12" != 12`, `[1, "a"] != "1:a"`, and
+/// `["ab", "c"] != ["a", "bc"]` on both native and `wasm32`.
 pub(crate) fn version_hash(ctx: &HostCtx<'_>, v: Val) -> Result<u64, String> {
-    let mut h = rustc_hash::FxHasher::default();
+    let mut total = MAX_VERSION_ITEMS;
+    version_hash_budget(ctx, v, &mut total)
+}
+
+/// Like [`version_hash`], charging visited elements and long strings (`1 + len / 256` units)
+/// against a shared cross-item `total_budget` (while still enforcing [`MAX_VERSION_ITEMS`] per
+/// key and [`MAX_VERSION_DEPTH`] nesting) and rolling back temporary `HostCtx` value slots.
+pub(crate) fn version_hash_budget(
+    ctx: &HostCtx<'_>,
+    v: Val,
+    total_budget: &mut usize,
+) -> Result<u64, String> {
+    let mut h = VersionHasher::new();
+    let mut budgets = VersionBudget {
+        item: MAX_VERSION_ITEMS,
+        total: total_budget,
+    };
+    let mark = ctx.slot_mark();
+    let res = (|| {
+        if !ctx.is_array(v) {
+            budgets.spend(1)?;
+        }
+        hash_version(ctx, v, 0, &mut budgets, &mut h)
+    })();
+    ctx.truncate_slots(mark);
+    res?;
+    Ok(h.finish())
+}
+
+fn hash_version(
+    ctx: &HostCtx<'_>,
+    v: Val,
+    depth: usize,
+    budgets: &mut VersionBudget<'_>,
+    h: &mut VersionHasher,
+) -> Result<(), String> {
+    if ctx.is_array(v) {
+        if depth >= MAX_VERSION_DEPTH {
+            return Err(format!(
+                "a memo version array exceeds max nesting depth ({MAX_VERSION_DEPTH})"
+            ));
+        }
+        let len = ctx.array_len(v).unwrap_or(0);
+        if len == 0 {
+            if depth == 0 {
+                budgets.spend(1)?;
+            }
+        } else {
+            budgets.spend(len)?;
+        }
+        h.write_tag(4);
+        h.write_u64(len as u64);
+        for i in 0..len {
+            let item = ctx.try_array_get(v, i).map_err(|e| ctx.format_val(e))?;
+            hash_version(ctx, item, depth + 1, budgets, h)?;
+        }
+        h.write_tag(0xFE);
+        return Ok(());
+    }
     props::with_value(ctx, v, |val| match val {
         Value::Nil => {
-            0u8.hash(&mut h);
+            h.write_tag(0);
             Ok(())
         }
         Value::Bool(b) => {
-            (1u8, b).hash(&mut h);
+            h.write_tag(1);
+            h.write_u64(u64::from(b));
             Ok(())
         }
         Value::Num(n) => {
-            (2u8, n.to_bits()).hash(&mut h);
+            h.write_tag(2);
+            h.write_u64(canonical_f64_bits(n));
             Ok(())
         }
         Value::Str(s) => {
-            (3u8, s).hash(&mut h);
+            // Base unit (1) was already reserved by the caller or parent array; charge extra
+            // chunks for long strings (`1 + len / 256` total).
+            let extra = s.len() / VERSION_STR_CHUNK_BYTES;
+            if extra > 0 {
+                budgets.spend(extra)?;
+            }
+            h.write_tag(3);
+            h.write_bytes(s.as_bytes());
             Ok(())
         }
         other => Err(format!(
-            "a memo version must be null, undefined, a boolean, a number or a string, got {}",
+            "a memo version must be null, undefined, a boolean, a number, a string, or an array of them, got {}",
             props::name(other)
         )),
-    })?;
-    Ok(h.finish())
+    })
 }
 
 pub(crate) fn mix(version: u64, salt: u64) -> u64 {
@@ -244,27 +422,77 @@ pub(crate) fn mix_salt(salt: u64, dark: bool, reduced_motion: bool, event_tag: O
     h.finish()
 }
 
-/// Appends `@<tag>` to a memo ID when `event_tag` is active so rendering the same surface or
-/// memo key under two different tags in the same frame never collides in `rune::memo`.
-pub(crate) fn tag_id(base: String, event_tag: Option<u64>) -> String {
-    match event_tag {
-        Some(tag) => format!("{base}@{tag}"),
-        None => base,
-    }
-}
-
 /// Builds `<prefix><name>` (plus `@<tag>` when `event_tag` is active) in a single allocation
 /// without `format!` overhead, so rendering the same surface or memo key under two different tags
 /// in the same frame never collides in `rune::memo`.
 pub(crate) fn prefixed_id(prefix: &str, name: &str, event_tag: Option<u64>) -> String {
-    use std::fmt::Write as _;
     let extra = if event_tag.is_some() { 21 } else { 0 };
     let mut out = String::with_capacity(prefix.len() + name.len() + extra);
     out.push_str(prefix);
     out.push_str(name);
+    append_event_tag(&mut out, event_tag);
+    out
+}
+
+/// Builds `<prefix><key>` (plus optional `@<tag>`) directly from a borrowed JS string or number
+/// in a single allocation, without intermediate `String` copies.
+fn prefixed_val_id(
+    ctx: &HostCtx<'_>,
+    key_val: Val,
+    prefix: &str,
+    event_tag: Option<u64>,
+) -> Result<String, &'static str> {
+    props::with_value(ctx, key_val, |val| match val {
+        Value::Str(s) => Ok(prefixed_id(prefix, s, event_tag)),
+        Value::Num(n) => {
+            let extra = if event_tag.is_some() { 21 } else { 0 };
+            let mut out = String::with_capacity(prefix.len() + 24 + extra);
+            out.push_str(prefix);
+            props::push_num(&mut out, n);
+            append_event_tag(&mut out, event_tag);
+            Ok(out)
+        }
+        other => Err(props::name(other)),
+    })
+}
+
+/// Writes `<prefix><key>` (plus optional `@<tag>`) into a reusable scratch buffer from a borrowed
+/// JS string or number.
+fn write_prefixed_val_id(
+    out: &mut String,
+    ctx: &HostCtx<'_>,
+    key_val: Val,
+    prefix: &str,
+    event_tag: Option<u64>,
+) -> Result<(), &'static str> {
+    props::with_value(ctx, key_val, |val| match val {
+        Value::Str(s) => {
+            out.clear();
+            out.push_str(prefix);
+            out.push_str(s);
+            append_event_tag(out, event_tag);
+            Ok(())
+        }
+        Value::Num(n) => {
+            out.clear();
+            out.push_str(prefix);
+            props::push_num(out, n);
+            append_event_tag(out, event_tag);
+            Ok(())
+        }
+        other => Err(props::name(other)),
+    })
+}
+
+#[inline]
+fn append_event_tag(out: &mut String, event_tag: Option<u64>) {
+    use std::fmt::Write as _;
     if let Some(tag) = event_tag {
         out.push('@');
         write!(out, "{tag}").ok();
     }
-    out
 }
+
+#[cfg(test)]
+#[path = "view_tests.rs"]
+mod tests;

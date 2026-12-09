@@ -5,7 +5,7 @@ use std::rc::Rc;
 use crate::bridge::{DirectArgs, HostCtx, Val};
 use rune::{El, col, el, row, spacer, text};
 
-use super::props::{self, Atom, OwnedValue, Props, Value};
+use super::props::{self, Atom, Props, Value};
 use super::{Callback, Env, Frame, Reuse, Slots, top, unwrap_handle, wrap_handle};
 
 type BuiltinFn = fn(&mut HostCtx<'_>, DirectArgs<'_>) -> Result<Val, Val>;
@@ -155,61 +155,67 @@ fn ui_text(ctx: &mut HostCtx<'_>, args: DirectArgs<'_>) -> Result<Val, Val> {
 
 /// Interpolates `{1}`, `{2}`... placeholders in argument 0 from arguments starting at `values_start`.
 fn words(ctx: &HostCtx<'_>, args: DirectArgs<'_>, values_start: usize) -> Result<String, String> {
-    let template = match props::read(ctx, args.get(0)) {
-        OwnedValue::Str(s) => {
-            if args.len() <= values_start {
-                return Ok(s);
-            }
-            s
+    let first = args.get(0);
+    if args.len() <= values_start {
+        if let Some(s) = ctx.as_str(first) {
+            return Ok(s);
         }
-        OwnedValue::Num(n) => return Ok(props::format_num(n)),
-        other => {
-            return Err(format!(
-                "ui.text needs a string, got {}",
-                props::name(other.as_ref())
-            ));
+        if let Some(n) = first.as_f64() {
+            return Ok(props::format_num(n));
         }
-    };
-    let count = args.len() - values_start;
-    let mut out = String::with_capacity(template.len() + 8 * count);
-    let mut rest = template.as_str();
-    while let Some(open) = rest.find('{') {
-        out.push_str(&rest[..open]);
-        let after = &rest[open + 1..];
-        let digits = after.bytes().take_while(u8::is_ascii_digit).count();
-        if digits == 0 || after.as_bytes().get(digits) != Some(&b'}') {
-            out.push('{');
-            rest = after;
-            continue;
-        }
-        let written = &after[..digits];
-        let at = written
-            .parse::<usize>()
-            .ok()
-            .and_then(|n| n.checked_sub(1))
-            .and_then(|k| values_start.checked_add(k))
-            .filter(|&at| at < args.len());
-        let Some(at) = at else {
-            return Err(format!("ui.text: {{{written}}} has no value"));
-        };
-        props::with_value(ctx, args.get(at), |val| match val {
-            Value::Str(s) => {
-                out.push_str(s);
-                Ok(())
-            }
-            Value::Num(n) => {
-                props::push_num(&mut out, n);
-                Ok(())
-            }
-            other => Err(format!(
-                "ui.text: {{{written}}} must be a string or a number, got {}",
-                props::name(other)
-            )),
-        })?;
-        rest = &after[digits + 1..];
+        let what = props::with_value(ctx, first, props::name);
+        return Err(format!("ui.text needs a string, got {what}"));
     }
-    out.push_str(rest);
-    Ok(out)
+    if let Some(n) = first.as_f64() {
+        return Ok(props::format_num(n));
+    }
+    if !first.is_str() {
+        let what = props::with_value(ctx, first, props::name);
+        return Err(format!("ui.text needs a string, got {what}"));
+    }
+    ctx.with_str(first, |template| {
+        let count = args.len() - values_start;
+        let mut out = String::with_capacity(template.len() + 8 * count);
+        let mut rest = template;
+        while let Some(open) = rest.find('{') {
+            out.push_str(&rest[..open]);
+            let after = &rest[open + 1..];
+            let digits = after.bytes().take_while(u8::is_ascii_digit).count();
+            if digits == 0 || after.as_bytes().get(digits) != Some(&b'}') {
+                out.push('{');
+                rest = after;
+                continue;
+            }
+            let written = &after[..digits];
+            let at = written
+                .parse::<usize>()
+                .ok()
+                .and_then(|n| n.checked_sub(1))
+                .and_then(|k| values_start.checked_add(k))
+                .filter(|&at| at < args.len());
+            let Some(at) = at else {
+                return Err(format!("ui.text: {{{written}}} has no value"));
+            };
+            props::with_value(ctx, args.get(at), |val| match val {
+                Value::Str(s) => {
+                    out.push_str(s);
+                    Ok(())
+                }
+                Value::Num(n) => {
+                    props::push_num(&mut out, n);
+                    Ok(())
+                }
+                other => Err(format!(
+                    "ui.text: {{{written}}} must be a string or a number, got {}",
+                    props::name(other)
+                )),
+            })?;
+            rest = &after[digits + 1..];
+        }
+        out.push_str(rest);
+        Ok(out)
+    })
+    .unwrap_or_else(|| Err("ui.text needs a string, got null".into()))
 }
 
 /// Whether `v` is a props object (plain object, not an array, not nullish).
@@ -617,25 +623,19 @@ impl Iterator for Children<'_, '_> {
                     }
                 }
             }
-            match props::read(self.ctx, item).as_ref() {
-                Value::Str(s) => {
-                    let mut t = text(s.to_owned());
-                    t.set_color(self.env.text_color());
-                    return Some(t);
-                }
-                Value::Num(n) => {
-                    let mut t = text(props::format_num(n));
-                    t.set_color(self.env.text_color());
-                    return Some(t);
-                }
-                other => {
-                    *self.failed = Some(format!(
-                        "child {i} is a {}, not a ui node",
-                        props::name(other)
-                    ));
-                    return None;
-                }
+            if let Some(s) = self.ctx.as_str(item) {
+                let mut t = text(s);
+                t.set_color(self.env.text_color());
+                return Some(t);
             }
+            if let Some(n) = item.as_f64() {
+                let mut t = text(props::format_num(n));
+                t.set_color(self.env.text_color());
+                return Some(t);
+            }
+            let what = props::with_value(self.ctx, item, props::name);
+            *self.failed = Some(format!("child {i} is a {what}, not a ui node"));
+            return None;
         }
         None
     }

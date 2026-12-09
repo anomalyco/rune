@@ -43,6 +43,7 @@ pub(crate) struct Vm {
     pub(crate) last_dark: Cell<Option<bool>>,
     pub(crate) last_reduced_motion: Cell<Option<bool>>,
     pub(crate) templates: Rc<RefCell<crate::ui::Templates>>,
+    pub(crate) colors: Rc<RefCell<crate::ui::ColorCache>>,
     signals: Rc<RefCell<FxHashMap<String, FnHandle>>>,
     pub(crate) run_task: FnHandle,
     dispose_abort: FnHandle,
@@ -385,6 +386,7 @@ impl Vm {
             last_dark: Cell::new(None),
             last_reduced_motion: Cell::new(None),
             templates: Rc::default(),
+            colors: Rc::default(),
             signals,
             run_task,
             dispose_abort,
@@ -486,6 +488,9 @@ impl Vm {
     pub(crate) fn trim_host_tables(&self, dark: bool, reduced_motion: bool) {
         if let Ok(mut templates) = self.templates.try_borrow_mut() {
             templates.trim(dark, reduced_motion);
+        }
+        if let Ok(mut colors) = self.colors.try_borrow_mut() {
+            colors.trim();
         }
         if let Ok(mut signals) = self.signals.try_borrow_mut() {
             let cap = signals.len().saturating_mul(2).max(8);

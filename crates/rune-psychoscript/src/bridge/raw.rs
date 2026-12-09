@@ -84,6 +84,19 @@ impl<'a> ValBuf<'a> {
             self.overflow.get(idx - INLINE_VALS).copied()
         }
     }
+
+    #[inline]
+    fn len(&self) -> usize {
+        self.len
+    }
+
+    #[inline]
+    fn truncate(&mut self, mark: usize) {
+        if mark < self.len {
+            self.overflow.truncate(mark.saturating_sub(INLINE_VALS));
+            self.len = mark;
+        }
+    }
 }
 
 pub(crate) struct RawCtx<'a, 'b> {
@@ -194,6 +207,9 @@ pub(crate) trait RawHost {
     fn obj_id(&self, o: Val) -> Option<u64>;
     fn array_len(&mut self, a: Val) -> Option<usize>;
     fn array_get(&mut self, a: Val, index: usize) -> Option<Val>;
+    fn try_array_get(&mut self, a: Val, index: usize) -> Result<Val, Val>;
+    fn slot_mark(&self) -> usize;
+    fn truncate_slots(&mut self, mark: usize);
     fn array_push(&mut self, a: Val, item: Val);
     fn set_global(&mut self, name: &str, v: Val);
     fn get_global(&mut self, name: &str) -> Option<Val>;
@@ -372,10 +388,30 @@ impl RawHost for RawCtx<'_, '_> {
     }
 
     fn array_get(&mut self, a: Val, index: usize) -> Option<Val> {
-        let idx = u32::try_from(index).ok()?;
+        u32::try_from(index)
+            .ok()
+            .and_then(|_| self.try_array_get(a, index).ok())
+    }
+
+    fn try_array_get(&mut self, a: Val, index: usize) -> Result<Val, Val> {
+        let Ok(idx) = u32::try_from(index) else {
+            return Ok(Val::Undefined);
+        };
         let ia = self.to_inner(a);
-        let got = self.inner.get_index(ia, idx).ok()?;
-        Some(self.intern(got))
+        match self.inner.get_index(ia, idx) {
+            Ok(got) => Ok(self.intern(got)),
+            Err(err) => Err(self.intern(err)),
+        }
+    }
+
+    #[inline]
+    fn slot_mark(&self) -> usize {
+        self.vals.len()
+    }
+
+    #[inline]
+    fn truncate_slots(&mut self, mark: usize) {
+        self.vals.truncate(mark);
     }
 
     fn array_push(&mut self, a: Val, item: Val) {
