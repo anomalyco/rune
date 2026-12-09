@@ -150,12 +150,10 @@ pub(super) fn mark_links_dirty(tree: &crate::runtime::types::TreeState, k: &mut 
 }
 
 /// Marks every raised or lifted-anchor subtree and its ancestor chain in `k.lifted_excl` so
-/// Pass-0 siblings with no lifted descendants record and copy cleanly, and records the rightmost
-/// Pass-0 spine (`k.lifted_spine`) in case an open paint layer on it closes before `keep_close`.
+/// Pass-0 siblings with no lifted descendants record and copy cleanly.
 pub(super) fn prepare_lifted(rt: &mut RuntimeCore, tree_order: bool) {
     let nodes = &rt.tree.nodes;
     let n = nodes.len();
-    let order = &rt.paint.layer_paint_order;
     let lifted_anchors = &rt.paint.lifted_anchors;
     let is_lifted_root = |i: usize| {
         nodes[i].vis_flags.raise() || (tree_order && lifted_anchors.binary_search(&i).is_ok())
@@ -169,18 +167,9 @@ pub(super) fn prepare_lifted(rt: &mut RuntimeCore, tree_order: bool) {
         }
     }
     for i in (0..n).rev() {
-        if k.lifted_excl[i] && let Some(p) = nodes[i].parent() { k.lifted_excl[p] = true; }
-    }
-    k.lifted_spine.clear();
-    let last_pass0 = if tree_order {
-        order.iter().position(|&i| is_lifted_root(i)).and_then(|pos| pos.checked_sub(1)).map(|p| order[p])
-    } else {
-        (0..n).find(|&i| is_lifted_root(i)).and_then(|i| i.checked_sub(1))
-    };
-    let mut cur = last_pass0;
-    while let Some(a) = cur {
-        k.lifted_spine.push(a);
-        cur = nodes[a].parent();
+        if k.lifted_excl[i] && let Some(p) = nodes[i].parent() {
+            k.lifted_excl[p] = true;
+        }
     }
 }
 
@@ -568,15 +557,25 @@ impl PaintKeep {
         let nf = (live_nodes.saturating_mul(2)).max(64);
         let scratch_nf = if idle_rest { 64 } else { nf };
         let inst_floor = if idle_rest { 256 } else { live_inst.max(256) };
-        shrink_vec(&mut self.recs, nf); shrink_vec(&mut self.shift, nf);
-        shrink_vec(&mut self.pages, 64); shrink_vec(&mut self.images, 64); shrink_vec(&mut self.moved, 64);
-        shrink_clear(&mut self.prev, scratch_nf); shrink_clear(&mut self.prev_shift, scratch_nf);
-        shrink_clear(&mut self.prev_pages, 64); shrink_clear(&mut self.prev_images, 64);
-        shrink_clear(&mut self.instances, inst_floor); shrink_clear(&mut self.marks, inst_floor);
+        shrink_vec(&mut self.recs, nf);
+        shrink_vec(&mut self.shift, nf);
+        shrink_vec(&mut self.pages, 64);
+        shrink_vec(&mut self.images, 64);
+        shrink_vec(&mut self.moved, 64);
+        shrink_clear(&mut self.prev, scratch_nf);
+        shrink_clear(&mut self.prev_shift, scratch_nf);
+        shrink_clear(&mut self.prev_pages, 64);
+        shrink_clear(&mut self.prev_images, 64);
+        shrink_clear(&mut self.instances, inst_floor);
+        shrink_clear(&mut self.marks, inst_floor);
         for v in [&mut self.hits, &mut self.wheel] { shrink_clear(v, scratch_nf); }
-        shrink_clear(&mut self.overlay, 32); shrink_clear(&mut self.help, 32); shrink_clear(&mut self.drop, 32);
-        shrink_clear(&mut self.drawn, scratch_nf); shrink_clear(&mut self.drawn_scale, scratch_nf);
-        shrink_clear(&mut self.inh, scratch_nf); shrink_clear(&mut self.inh_cold, 32);
+        shrink_clear(&mut self.overlay, 32);
+        shrink_clear(&mut self.help, 32);
+        shrink_clear(&mut self.drop, 32);
+        shrink_clear(&mut self.drawn, scratch_nf);
+        shrink_clear(&mut self.drawn_scale, scratch_nf);
+        shrink_clear(&mut self.inh, scratch_nf);
+        shrink_clear(&mut self.inh_cold, 32);
         shrink_clear(&mut self.sticky_frame, 32);
         for v in [&mut self.seen, &mut self.moved_at, &mut self.clean, &mut self.fits, &mut self.ranged, &mut self.keep_at, &mut self.lifted_excl] {
             shrink_clear(v, scratch_nf);
@@ -584,7 +583,6 @@ impl PaintKeep {
         for v in [&mut self.old, &mut self.end] { shrink_clear(v, scratch_nf); }
         shrink_clear(&mut self.own_at, scratch_nf);
         shrink_clear(&mut self.open, 64);
-        for v in [&mut self.lifted_spine, &mut self.layer_open] { shrink_clear(v, 16); }
         self.fits_stamp = None;
         self.base_cache = None;
         self.by_id.clear();

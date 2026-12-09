@@ -17,21 +17,9 @@ impl RuntimeCore {
         let s = self.env.scale;
         let snap_px = |v: f32| grid(v, s) * s;
         let finish::PaintFrameInit {
-            video_clock,
-            mut video_signature,
-            n_nodes,
-            sel_ranges,
-            mark_ranges,
-            now,
-            vp,
-            mut glyph_count,
-            mut ambient,
-            mut layers,
-            paint_state_hash,
-            flying,
-            tree_order,
-            default_ring,
-            mut active_cache,
+            video_clock, mut video_signature, n_nodes, sel_ranges, mark_ranges,
+            now, vp, mut glyph_count, mut ambient, mut layers,
+            paint_state_hash, flying, tree_order, default_ring, mut active_cache,
         } = self.begin_paint_frame(s);
         // One past the subtree the last one copied from the last paint.
         let mut skip_to = 0;
@@ -51,6 +39,7 @@ impl RuntimeCore {
             let lift = is_flight && !flight_in_place;
             let raised = (self.tree.nodes[i].vis_flags.raise() || (tree_order && self.paint.is_lifted_anchor(i))) && !lift;
             if lift || raised {
+                self.keep_close(None, &mut layers, &mut active_cache, &mut glyph_count);
                 self.close_layers(None, &mut layers, &mut active_cache, &mut glyph_count);
             }
             self.keep_close(Some(node_parent), &mut layers, &mut active_cache, &mut glyph_count);
