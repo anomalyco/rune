@@ -808,6 +808,7 @@ fn desktop_translucent_srgb_windows_composite_in_srgb_leaving_linear_unchanged()
     assert_close(overlap.get_pixel(32, 32).0, [243, 243, 243, 255], 1, "translucent paper over paper");
 
     std::fs::remove_dir_all(&dir).unwrap();
+}
 
 #[test]
 fn virtual_desktop_window_opacity_spring_binding_and_zero_hit_passthrough() {
