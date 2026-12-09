@@ -147,8 +147,8 @@ pub(super) fn parse_descriptor_bytes(bytes: &[u8]) -> PromisedGroup {
         let decoded = String::from_utf16_lossy(&name_buf[..name_len]);
         let sanitized = sanitize_promise_name(&decoded);
         let size_hint = if flags & (FD_FILESIZE.0 as u32) != 0 {
-            let high = u64::from({ fd.nFileSizeHigh });
-            let low = u64::from({ fd.nFileSizeLow });
+            let high = u64::from(fd.nFileSizeHigh);
+            let low = u64::from(fd.nFileSizeLow);
             Some((high << 32) | low)
         } else {
             None
@@ -243,7 +243,7 @@ fn has_file_contents(data: &IDataObject, contents_fmt: u16, first_lindex: i32) -
     }
     let fallback = FORMATETC { lindex: -1, ..query };
     // SAFETY: read-only COM format probe for sources advertising `lindex = -1`.
-    unsafe { data.QueryGetData(&fallback) } == S_OK
+    unsafe { data.QueryGetData(&fallback) == S_OK }
 }
 
 /// Lazily fetches each entry's `FileContents` from `data` into a fresh receiver-owned temporary
