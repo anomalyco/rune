@@ -376,12 +376,12 @@ fn report() -> String {
         out.push('\n');
     }
     out.push_str("section nt-heaps\n");
-    for (heap, regions, busy, blocks, big) in os::nt_heaps() {
-        writeln!(out, "ntheap {heap:x} busy {busy} blocks {blocks}").ok();
-        for (base, committed, uncommitted) in regions {
+    for heap in os::nt_heaps() {
+        writeln!(out, "ntheap {:x} busy {} blocks {}", heap.handle, heap.busy, heap.blocks).ok();
+        for (base, committed, uncommitted) in heap.regions {
             writeln!(out, "region {base:x} {committed} {uncommitted}").ok();
         }
-        for (at, size) in big {
+        for (at, size) in heap.big {
             writeln!(out, "big {at:x} {size}").ok();
         }
     }
@@ -422,6 +422,180 @@ impl Drop for Taken {
         self.0.extend(added);
         *queue = std::mem::take(&mut self.0);
     }
+}
+
+/// Win32 `PROCESS_HEAP_ENTRY::wFlags` constants, big-block cutoff, and fixed walk buffer limits.
+#[cfg(any(windows, test))]
+const PROCESS_HEAP_REGION: u16 = 0x0001;
+#[cfg(any(windows, test))]
+const PROCESS_HEAP_ENTRY_BUSY: u16 = 0x0004;
+#[cfg(any(windows, test))]
+const NT_HEAP_BIG_BLOCK: usize = 256 << 10;
+#[cfg(any(windows, test))]
+const NT_HEAP_STACK_REGIONS: usize = 512;
+#[cfg(any(windows, test))]
+const NT_HEAP_STACK_BIG: usize = 1024;
+#[cfg(any(windows, test))]
+const NT_HEAP_MAX_REGIONS: usize = 16_384;
+#[cfg(any(windows, test))]
+const NT_HEAP_MAX_BIG: usize = 32_768;
+#[cfg(any(windows, test))]
+const NT_HEAP_RETRY_SLACK: usize = 64;
+
+#[cfg(any(windows, test))]
+type HeapRegion = (usize, u32, u32);
+#[cfg(any(windows, test))]
+type HeapBigBlock = (usize, usize);
+
+/// Fields copied out of one Win32 `PROCESS_HEAP_ENTRY` record.
+#[cfg(any(windows, test))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct HeapWalkEntry { data: usize, size: usize, flags: u16, committed: u32, uncommitted: u32 }
+
+/// One NT heap's collected summary, materialized into `Vec`s strictly after `HeapUnlock`.
+#[cfg(any(windows, test))]
+#[derive(Debug, PartialEq, Eq)]
+struct NtHeap {
+    handle: usize,
+    regions: Vec<HeapRegion>,
+    busy: u64,
+    blocks: u64,
+    big: Vec<HeapBigBlock>,
+    #[cfg(test)]
+    regions_dropped: usize,
+    #[cfg(test)]
+    big_dropped: usize,
+}
+
+#[cfg(any(windows, test))]
+impl NtHeap {
+    fn from_pass(handle: usize, regions: Vec<HeapRegion>, big: Vec<HeapBigBlock>, s: HeapWalkStats) -> Self {
+        Self {
+            handle,
+            regions,
+            busy: s.busy,
+            blocks: s.blocks,
+            big,
+            #[cfg(test)]
+            regions_dropped: s.regions_dropped,
+            #[cfg(test)]
+            big_dropped: s.big_dropped,
+        }
+    }
+}
+
+/// Counts produced by one locked `HeapWalk` pass into caller-owned fixed slices.
+#[cfg(any(windows, test))]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct HeapWalkStats {
+    regions_len: usize,
+    regions_dropped: usize,
+    big_len: usize,
+    big_dropped: usize,
+    busy: u64,
+    blocks: u64,
+}
+
+/// Releases a locked NT heap on drop so even an unwinding walk never leaves a process heap locked.
+#[cfg(any(windows, test))]
+struct HeapLockGuard<H: Copy, U: FnMut(H)> { handle: H, unlock: U }
+
+#[cfg(any(windows, test))]
+impl<H: Copy, U: FnMut(H)> HeapLockGuard<H, U> {
+    fn acquire(handle: H, lock: impl FnOnce(H) -> bool, unlock: U) -> Option<Self> {
+        // Not `then_some`: constructing eagerly would drop and call `unlock` when `lock` fails.
+        if lock(handle) { Some(Self { handle, unlock }) } else { None }
+    }
+}
+
+#[cfg(any(windows, test))]
+impl<H: Copy, U: FnMut(H)> Drop for HeapLockGuard<H, U> {
+    fn drop(&mut self) { (self.unlock)(self.handle); }
+}
+
+/// Aggregates `HeapWalk` entries into fixed slices and scalar counters without heap allocation.
+#[cfg(any(windows, test))]
+struct HeapWalkAcc<'a> { regions: &'a mut [HeapRegion], big: &'a mut [HeapBigBlock], stats: HeapWalkStats }
+
+#[cfg(any(windows, test))]
+impl<'a> HeapWalkAcc<'a> {
+    fn new(regions: &'a mut [HeapRegion], big: &'a mut [HeapBigBlock]) -> Self {
+        Self { regions, big, stats: HeapWalkStats::default() }
+    }
+
+    fn record(&mut self, entry: HeapWalkEntry) {
+        if entry.flags & PROCESS_HEAP_REGION != 0 {
+            if let Some(slot) = self.regions.get_mut(self.stats.regions_len) {
+                *slot = (entry.data, entry.committed, entry.uncommitted);
+                self.stats.regions_len += 1;
+            } else {
+                self.stats.regions_dropped = self.stats.regions_dropped.saturating_add(1);
+            }
+        } else if entry.flags & PROCESS_HEAP_ENTRY_BUSY != 0 {
+            self.stats.busy = self.stats.busy.saturating_add(entry.size as u64);
+            self.stats.blocks = self.stats.blocks.saturating_add(1);
+            if entry.size >= NT_HEAP_BIG_BLOCK {
+                if let Some(slot) = self.big.get_mut(self.stats.big_len) {
+                    *slot = (entry.data, entry.size);
+                    self.stats.big_len += 1;
+                } else {
+                    self.stats.big_dropped = self.stats.big_dropped.saturating_add(1);
+                }
+            }
+        }
+    }
+}
+
+/// Locks `handle` via [`HeapLockGuard`] and drains `next_entry` into fixed slices without
+/// allocating. Returns `None` if `lock` returns `false`, without invoking `unlock` or `next_entry`.
+#[cfg(any(windows, test))]
+fn walk_locked_heap<H: Copy>(
+    handle: H,
+    regions: &mut [HeapRegion],
+    big: &mut [HeapBigBlock],
+    lock: impl FnOnce(H) -> bool,
+    unlock: impl FnMut(H),
+    mut next_entry: impl FnMut(H) -> Option<HeapWalkEntry>,
+) -> Option<HeapWalkStats> {
+    let _guard = HeapLockGuard::acquire(handle, lock, unlock)?;
+    let mut acc = HeapWalkAcc::new(regions, big);
+    while let Some(entry) = next_entry(handle) { acc.record(entry); }
+    Some(acc.stats)
+}
+
+#[cfg(any(windows, test))]
+fn try_zeroed_vec<T: Copy>(zero: T, len: usize) -> Option<Vec<T>> {
+    let mut buf = Vec::new();
+    buf.try_reserve_exact(len).ok()?;
+    buf.resize(len, zero);
+    Some(buf)
+}
+
+/// Walks `handle` into fixed stack slices first; on saturation, allocates bounded scratch `Vec`s
+/// after unlock and runs one retry pass into their fixed slices before truncating after unlock.
+#[cfg(any(windows, test))]
+fn collect_nt_heap<H: Copy>(
+    handle: H,
+    handle_addr: usize,
+    stack_regions: &mut [HeapRegion],
+    stack_big: &mut [HeapBigBlock],
+    mut walk: impl FnMut(H, &mut [HeapRegion], &mut [HeapBigBlock]) -> Option<HeapWalkStats>,
+) -> Option<NtHeap> {
+    let first = walk(handle, stack_regions, stack_big)?;
+    let need_retry = (first.regions_dropped > 0 && stack_regions.len() < NT_HEAP_MAX_REGIONS)
+        || (first.big_dropped > 0 && stack_big.len() < NT_HEAP_MAX_BIG);
+    if need_retry {
+        let r_cap = first.regions_len.saturating_add(first.regions_dropped).saturating_add(NT_HEAP_RETRY_SLACK).min(NT_HEAP_MAX_REGIONS);
+        let b_cap = first.big_len.saturating_add(first.big_dropped).saturating_add(NT_HEAP_RETRY_SLACK).min(NT_HEAP_MAX_BIG);
+        if let (Some(mut regions), Some(mut big)) = (try_zeroed_vec((0usize, 0u32, 0u32), r_cap), try_zeroed_vec((0usize, 0usize), b_cap))
+            && let Some(second) = walk(handle, &mut regions, &mut big)
+        {
+            regions.truncate(second.regions_len);
+            big.truncate(second.big_len);
+            return Some(NtHeap::from_pass(handle_addr, regions, big, second));
+        }
+    }
+    Some(NtHeap::from_pass(handle_addr, stack_regions[..first.regions_len].to_vec(), stack_big[..first.big_len].to_vec(), first))
 }
 
 /// Runs `f` on this thread without sampling what it allocates or frees (the dump's own work).
@@ -508,38 +682,62 @@ mod os {
     /// A heap's regions, the bytes and blocks in use, and blocks of 256 KiB or more (which the
     /// heap makes with VirtualAlloc of their own), per heap of the process (the C runtime's, the
     /// GPU driver's and the system DLLs' heaps).
-    #[allow(clippy::type_complexity)]
-    pub(super) fn nt_heaps() -> Vec<(usize, Vec<(usize, u32, u32)>, u64, u64, Vec<(usize, usize)>)> {
-        let mut heaps = vec![std::ptr::null_mut(); 256];
-        // SAFETY: the buffer holds as many handles as passed.
+    ///
+    /// Never allocates through the global allocator between `HeapLock` and `HeapUnlock`: the
+    /// default process heap is one of the handles walked, so allocating mid-walk would mutate it
+    /// under `HeapWalk`. `HeapUnlock` runs via `HeapLockGuard` even on unwind.
+    pub(super) fn nt_heaps() -> Vec<super::NtHeap> {
+        let mut heaps = [std::ptr::null_mut(); 256];
+        // SAFETY: `heaps` holds `heaps.len()` handle slots, matching the count passed.
         let n = unsafe { GetProcessHeaps(heaps.len() as u32, heaps.as_mut_ptr()) } as usize;
-        heaps.truncate(n.min(256));
-        heaps
-            .into_iter()
-            .map(|h| {
-                let (mut regions, mut busy, mut blocks, mut big) = (Vec::new(), 0u64, 0u64, Vec::new());
-                let null = std::ptr::null_mut();
-                let mut e = HeapEntry { data: null, size: 0, overhead: 0, region_index: 0, flags: 0, committed: 0, uncommitted: 0, first_block: null, last_block: null };
-                // SAFETY: a heap of this process, locked while it's walked; `e` starts with a null `data`.
-                unsafe {
-                    HeapLock(h);
-                    while HeapWalk(h, &mut e) != 0 {
-                        let (data, size) = (e.data as usize, e.size as usize);
-                        if e.flags & 1 != 0 {
-                            regions.push((data, e.committed, e.uncommitted));
-                        } else if e.flags & 4 != 0 {
-                            busy += size as u64;
-                            blocks += 1;
-                            if size >= 256 << 10 {
-                                big.push((data, size));
-                            }
-                        }
-                    }
-                    HeapUnlock(h);
-                }
-                (h as usize, regions, busy, blocks, big)
-            })
-            .collect()
+        let mut stack_regions = [(0usize, 0u32, 0u32); super::NT_HEAP_STACK_REGIONS];
+        let mut stack_big = [(0usize, 0usize); super::NT_HEAP_STACK_BIG];
+        let mut out = Vec::new();
+        for &h in &heaps[..n.min(heaps.len())] {
+            if h.is_null() {
+                continue;
+            }
+            let summary = super::collect_nt_heap(
+                h,
+                h as usize,
+                &mut stack_regions,
+                &mut stack_big,
+                |handle, regions, big| {
+                    let null = std::ptr::null_mut();
+                    let mut e = HeapEntry { data: null, size: 0, overhead: 0, region_index: 0, flags: 0, committed: 0, uncommitted: 0, first_block: null, last_block: null };
+                    super::walk_locked_heap(
+                        handle,
+                        regions,
+                        big,
+                        |h| {
+                            // SAFETY: `h` is a non-null heap handle returned by `GetProcessHeaps`;
+                            // paired with `HeapUnlock` via `HeapLockGuard` on exit or unwind.
+                            unsafe { HeapLock(h) != 0 }
+                        },
+                        |h| {
+                            // SAFETY: `HeapLockGuard` only calls this after `HeapLock(h)` succeeded.
+                            unsafe { HeapUnlock(h); }
+                        },
+                        |h| {
+                            // SAFETY: `h` is locked by `HeapLockGuard`; `e.data` starts null and is
+                            // preserved across consecutive `HeapWalk` calls.
+                            let ok = unsafe { HeapWalk(h, &mut e) };
+                            (ok != 0).then(|| super::HeapWalkEntry {
+                                data: e.data as usize,
+                                size: e.size as usize,
+                                flags: e.flags,
+                                committed: e.committed,
+                                uncommitted: e.uncommitted,
+                            })
+                        },
+                    )
+                },
+            );
+            if let Some(summary) = summary {
+                out.push(summary);
+            }
+        }
+        out
     }
 
     pub(super) fn modules() -> Vec<(usize, usize, String)> {

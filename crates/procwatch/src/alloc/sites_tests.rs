@@ -305,3 +305,304 @@ fn hashes_stay_inside_their_tables_at_this_width() {
     assert_ne!(site_hash(&[0x10, 0x20]), site_hash(&[0x20, 0x10]));
     assert_eq!(size_of::<Live>(), 3 * size_of::<usize>());
 }
+
+#[test]
+fn heap_lock_guard_skips_unlock_on_failed_lock_and_unlocks_on_drop_and_unwind() {
+    let unlocks = Cell::new(0usize);
+    let last_unlocked = Cell::new(0usize);
+    let walked = Cell::new(0usize);
+    let mut regions = [(0usize, 0u32, 0u32); 2];
+    let mut big = [(0usize, 0usize); 2];
+
+    // Failed lock must neither construct/drop a guard (no unlock) nor step the walker.
+    let skipped = walk_locked_heap(
+        0x1111usize,
+        &mut regions,
+        &mut big,
+        |_| false,
+        |h| {
+            unlocks.set(unlocks.get() + 1);
+            last_unlocked.set(h);
+        },
+        |_| {
+            walked.set(walked.get() + 1);
+            None
+        },
+    );
+    assert_eq!(skipped, None);
+    assert_eq!(unlocks.get(), 0);
+    assert_eq!(walked.get(), 0);
+
+    // Normal guard drop unlocks once with the acquired handle.
+    let guard = HeapLockGuard::acquire(
+        0x2222usize,
+        |_| true,
+        |h| {
+            unlocks.set(unlocks.get() + 1);
+            last_unlocked.set(h);
+        },
+    );
+    assert!(guard.is_some());
+    assert_eq!(unlocks.get(), 0);
+    drop(guard);
+    assert_eq!(unlocks.get(), 1);
+    assert_eq!(last_unlocked.get(), 0x2222);
+
+    // Panic during walk still runs `HeapLockGuard::drop` and unlocks once.
+    let panicked = catch_unwind(AssertUnwindSafe(|| {
+        walk_locked_heap(
+            0x3333usize,
+            &mut regions,
+            &mut big,
+            |_| true,
+            |h| {
+                unlocks.set(unlocks.get() + 1);
+                last_unlocked.set(h);
+            },
+            |_| panic!("simulated walk unwind"),
+        )
+    }));
+    assert!(panicked.is_err());
+    assert_eq!(unlocks.get(), 2);
+    assert_eq!(last_unlocked.get(), 0x3333);
+}
+
+#[test]
+fn walk_locked_heap_records_entries_without_heap_allocations() {
+    let entries = [
+        HeapWalkEntry { data: 0x1000, size: 0, flags: PROCESS_HEAP_REGION, committed: 4096, uncommitted: 8192 },
+        // Uncommitted / unflagged entries are ignored.
+        HeapWalkEntry { data: 0x2000, size: 512 << 10, flags: 0x0002, committed: 0, uncommitted: 0 },
+        // Region flag takes precedence over busy flag.
+        HeapWalkEntry {
+            data: 0x3000,
+            size: 512 << 10,
+            flags: PROCESS_HEAP_REGION | PROCESS_HEAP_ENTRY_BUSY,
+            committed: 16384,
+            uncommitted: 0,
+        },
+        // One byte under the big-block threshold: counted in busy/blocks only.
+        HeapWalkEntry { data: 0x4000, size: NT_HEAP_BIG_BLOCK - 1, flags: PROCESS_HEAP_ENTRY_BUSY, committed: 0, uncommitted: 0 },
+        // Exactly at the threshold: counted and recorded in `big`.
+        HeapWalkEntry { data: 0x5000, size: NT_HEAP_BIG_BLOCK, flags: PROCESS_HEAP_ENTRY_BUSY, committed: 0, uncommitted: 0 },
+        // Above the threshold with extra flags set.
+        HeapWalkEntry {
+            data: 0x6000,
+            size: NT_HEAP_BIG_BLOCK + 128,
+            flags: PROCESS_HEAP_ENTRY_BUSY | 0x0010,
+            committed: 0,
+            uncommitted: 0,
+        },
+    ];
+    let mut regions = [(0usize, 0u32, 0u32); 4];
+    let mut big = [(0usize, 0usize); 4];
+    let locked = Cell::new(false);
+    let allocs_at_lock = Cell::new(0u64);
+    let allocs_during_lock = Cell::new(u64::MAX);
+    let mut idx = 0usize;
+
+    let stats = walk_locked_heap(
+        0xBEEFusize,
+        &mut regions,
+        &mut big,
+        |_| {
+            locked.set(true);
+            allocs_at_lock.set(super::super::thread_allocations());
+            true
+        },
+        |_| {
+            allocs_during_lock.set(super::super::thread_allocations() - allocs_at_lock.get());
+            locked.set(false);
+        },
+        |h| {
+            assert_eq!(h, 0xBEEF);
+            assert!(locked.get(), "next_entry ran without heap lock held");
+            let item = entries.get(idx).copied();
+            idx += 1;
+            item
+        },
+    )
+    .expect("lock succeeded");
+
+    assert!(!locked.get(), "heap lock leaked after walk");
+    assert_eq!(allocs_during_lock.get(), 0, "global allocator called while heap lock was held");
+    assert_eq!(stats.regions_len, 2);
+    assert_eq!(stats.regions_dropped, 0);
+    assert_eq!(&regions[..stats.regions_len], &[(0x1000, 4096, 8192), (0x3000, 16384, 0)]);
+    assert_eq!(stats.big_len, 2);
+    assert_eq!(stats.big_dropped, 0);
+    assert_eq!(&big[..stats.big_len], &[(0x5000, NT_HEAP_BIG_BLOCK), (0x6000, NT_HEAP_BIG_BLOCK + 128)]);
+    assert_eq!(stats.blocks, 3);
+    assert_eq!(stats.busy, (3 * NT_HEAP_BIG_BLOCK + 127) as u64);
+}
+
+#[test]
+fn walk_locked_heap_saturates_fixed_buffers_and_preserves_scalar_totals() {
+    let entries = [
+        HeapWalkEntry { data: 0x10, size: 0, flags: PROCESS_HEAP_REGION, committed: 1, uncommitted: 2 },
+        HeapWalkEntry { data: 0x20, size: 0, flags: PROCESS_HEAP_REGION, committed: 3, uncommitted: 4 },
+        HeapWalkEntry { data: 0x30, size: 0, flags: PROCESS_HEAP_REGION, committed: 5, uncommitted: 6 },
+        HeapWalkEntry { data: 0x40, size: 0, flags: PROCESS_HEAP_REGION, committed: 7, uncommitted: 8 },
+        HeapWalkEntry { data: 0x100, size: 64, flags: PROCESS_HEAP_ENTRY_BUSY, committed: 0, uncommitted: 0 },
+        HeapWalkEntry { data: 0x200, size: NT_HEAP_BIG_BLOCK, flags: PROCESS_HEAP_ENTRY_BUSY, committed: 0, uncommitted: 0 },
+        HeapWalkEntry { data: 0x300, size: NT_HEAP_BIG_BLOCK * 2, flags: PROCESS_HEAP_ENTRY_BUSY, committed: 0, uncommitted: 0 },
+        HeapWalkEntry { data: 0x400, size: NT_HEAP_BIG_BLOCK * 3, flags: PROCESS_HEAP_ENTRY_BUSY, committed: 0, uncommitted: 0 },
+        HeapWalkEntry { data: 0x500, size: 32, flags: PROCESS_HEAP_ENTRY_BUSY, committed: 0, uncommitted: 0 },
+    ];
+    let mut regions = [(0usize, 0u32, 0u32); 2];
+    let mut big = [(0usize, 0usize); 1];
+    let before = Cell::new(0u64);
+    let delta = Cell::new(u64::MAX);
+    let mut idx = 0usize;
+
+    let stats = walk_locked_heap(
+        7usize,
+        &mut regions,
+        &mut big,
+        |_| {
+            before.set(super::super::thread_allocations());
+            true
+        },
+        |_| delta.set(super::super::thread_allocations() - before.get()),
+        |_| {
+            let item = entries.get(idx).copied();
+            idx += 1;
+            item
+        },
+    )
+    .expect("lock succeeded");
+
+    assert_eq!(delta.get(), 0, "saturation path must not allocate under heap lock");
+    assert_eq!(stats.regions_len, 2);
+    assert_eq!(stats.regions_dropped, 2);
+    assert_eq!(&regions[..stats.regions_len], &[(0x10, 1, 2), (0x20, 3, 4)]);
+    assert_eq!(stats.big_len, 1);
+    assert_eq!(stats.big_dropped, 2);
+    assert_eq!(&big[..stats.big_len], &[(0x200, NT_HEAP_BIG_BLOCK)]);
+    assert_eq!(stats.blocks, 5);
+    assert_eq!(stats.busy, (6 * NT_HEAP_BIG_BLOCK + 96) as u64);
+
+    // Scalar accumulator saturates instead of panicking on overflow under `HeapLock`.
+    let mut acc = HeapWalkAcc::new(&mut regions, &mut big);
+    acc.stats.busy = u64::MAX - 10;
+    acc.stats.blocks = u64::MAX;
+    acc.record(HeapWalkEntry { data: 0x900, size: 64, flags: PROCESS_HEAP_ENTRY_BUSY, committed: 0, uncommitted: 0 });
+    assert_eq!(acc.stats.busy, u64::MAX);
+    assert_eq!(acc.stats.blocks, u64::MAX);
+}
+
+#[test]
+fn collect_nt_heap_retries_after_unlock_when_stack_scratch_saturates() {
+    const {
+        assert!(NT_HEAP_STACK_REGIONS > 0 && NT_HEAP_STACK_REGIONS <= NT_HEAP_MAX_REGIONS);
+        assert!(NT_HEAP_STACK_BIG > 0 && NT_HEAP_STACK_BIG <= NT_HEAP_MAX_BIG);
+    }
+
+    let entries = [
+        HeapWalkEntry { data: 0x1, size: 0, flags: PROCESS_HEAP_REGION, committed: 10, uncommitted: 20 },
+        HeapWalkEntry { data: 0x2, size: 0, flags: PROCESS_HEAP_REGION, committed: 30, uncommitted: 40 },
+        HeapWalkEntry { data: 0x3, size: 0, flags: PROCESS_HEAP_REGION, committed: 50, uncommitted: 60 },
+        HeapWalkEntry { data: 0xA, size: NT_HEAP_BIG_BLOCK, flags: PROCESS_HEAP_ENTRY_BUSY, committed: 0, uncommitted: 0 },
+        HeapWalkEntry { data: 0xB, size: NT_HEAP_BIG_BLOCK + 1, flags: PROCESS_HEAP_ENTRY_BUSY, committed: 0, uncommitted: 0 },
+        HeapWalkEntry { data: 0xC, size: NT_HEAP_BIG_BLOCK + 2, flags: PROCESS_HEAP_ENTRY_BUSY, committed: 0, uncommitted: 0 },
+    ];
+
+    // Tiny stack slices force a single unlocked retry with pre-allocated Vec slices.
+    let mut stack_regions = [(0usize, 0u32, 0u32); 1];
+    let mut stack_big = [(0usize, 0usize); 1];
+    let passes = Cell::new(0usize);
+    let locked = Cell::new(false);
+    let allocs_while_locked = Cell::new(0u64);
+
+    let full = collect_nt_heap(0x42usize, 0x42, &mut stack_regions, &mut stack_big, |h, r, b| {
+        assert!(!locked.get(), "previous pass left heap lock held before retry allocation");
+        passes.set(passes.get() + 1);
+        let mut idx = 0usize;
+        let before = Cell::new(0u64);
+        walk_locked_heap(
+            h,
+            r,
+            b,
+            |_| {
+                locked.set(true);
+                before.set(super::super::thread_allocations());
+                true
+            },
+            |_| {
+                allocs_while_locked.set(allocs_while_locked.get() + (super::super::thread_allocations() - before.get()));
+                locked.set(false);
+            },
+            |_| {
+                let item = entries.get(idx).copied();
+                idx += 1;
+                item
+            },
+        )
+    })
+    .expect("first pass succeeded");
+
+    assert!(!locked.get());
+    assert_eq!(passes.get(), 2);
+    assert_eq!(allocs_while_locked.get(), 0, "neither locked pass may allocate");
+    assert_eq!(full.handle, 0x42);
+    assert_eq!(full.regions, [(0x1, 10, 20), (0x2, 30, 40), (0x3, 50, 60)]);
+    assert_eq!(full.big, [(0xA, NT_HEAP_BIG_BLOCK), (0xB, NT_HEAP_BIG_BLOCK + 1), (0xC, NT_HEAP_BIG_BLOCK + 2)]);
+    assert_eq!(full.blocks, 3);
+    assert_eq!(full.busy, (3 * NT_HEAP_BIG_BLOCK + 3) as u64);
+    assert_eq!(full.regions_dropped, 0);
+    assert_eq!(full.big_dropped, 0);
+
+    // If the retry pass cannot re-lock the heap, keep the first-pass stack snapshot.
+    let retry_passes = Cell::new(0usize);
+    let fallback = collect_nt_heap(0x43usize, 0x43, &mut stack_regions, &mut stack_big, |h, r, b| {
+        let pass = retry_passes.get() + 1;
+        retry_passes.set(pass);
+        let mut idx = 0usize;
+        walk_locked_heap(
+            h,
+            r,
+            b,
+            |_| pass == 1,
+            |_| {},
+            |_| {
+                let item = entries.get(idx).copied();
+                idx += 1;
+                item
+            },
+        )
+    })
+    .expect("falls back to first pass snapshot");
+    assert_eq!(retry_passes.get(), 2);
+    assert_eq!(fallback.regions, [(0x1, 10, 20)]);
+    assert_eq!(fallback.regions_dropped, 2);
+    assert_eq!(fallback.big, [(0xA, NT_HEAP_BIG_BLOCK)]);
+    assert_eq!(fallback.big_dropped, 2);
+    assert_eq!(fallback.blocks, 3);
+
+    // Fast path: when stack buffers fit everything, only one pass runs.
+    let mut roomy_regions = [(0usize, 0u32, 0u32); 4];
+    let mut roomy_big = [(0usize, 0usize); 4];
+    let single_passes = Cell::new(0usize);
+    let fast = collect_nt_heap(0x44usize, 0x44, &mut roomy_regions, &mut roomy_big, |h, r, b| {
+        single_passes.set(single_passes.get() + 1);
+        let mut idx = 0usize;
+        walk_locked_heap(h, r, b, |_| true, |_| {}, |_| {
+            let item = entries.get(idx).copied();
+            idx += 1;
+            item
+        })
+    })
+    .expect("fast pass succeeded");
+    assert_eq!(single_passes.get(), 1);
+    assert_eq!(fast.regions.len(), 3);
+    assert_eq!(fast.big.len(), 3);
+
+    // Lock failure on pass 1 returns None immediately without retrying.
+    let fail_passes = Cell::new(0usize);
+    let failed = collect_nt_heap(0x45usize, 0x45, &mut roomy_regions, &mut roomy_big, |_, _, _| {
+        fail_passes.set(fail_passes.get() + 1);
+        None
+    });
+    assert_eq!(failed, None);
+    assert_eq!(fail_passes.get(), 1);
+}
