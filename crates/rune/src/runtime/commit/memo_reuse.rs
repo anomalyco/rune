@@ -281,11 +281,11 @@ pub(in crate::runtime) fn nodes_reusable(slice: &[Node]) -> bool {
         !n.is_secure()
             && !n.virtual_items()
             && n.handlers.get().is_none_or(|h| h.modal.is_none())
-            && n.cold.get().is_none_or(|c| {
-                c.aspect_fit.is_none()
-                    && c.above.is_none()
-                    && c.portal.is_none()
-                    && (c.growth.is_none() || n.virtual_list())
+            && n.cold.get().and_then(|c| c.rare.get()).is_none_or(|r| {
+                r.aspect_fit.is_none()
+                    && r.above.is_none()
+                    && r.portal.is_none()
+                    && (r.growth.is_none() || n.virtual_list())
             })
     })
 }

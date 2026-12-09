@@ -421,17 +421,19 @@ pub(super) fn carry_live_bindings(
     // A node reused from the last commit keeps its bindings' latches, which a commit that
     // lands drops as a rebuilt node's are (below).
     if tx.commit.lands() {
-        for n in nodes.iter_mut().filter(|n| n.cold.get().is_some_and(|c| !c.live.is_empty())) {
-            if let Some(cold) = n.cold.get_mut_if_some() { cold.live.iter_mut().for_each(|b| b.seen = None); }
+        for n in nodes.iter_mut().filter(|n| n.cold.get().and_then(|c| c.rare.get()).is_some_and(|r| !r.live.is_empty())) {
+            if let Some(rare) = n.cold.get_mut_if_some().and_then(|c| c.rare.get_mut_if_some()) {
+                rare.live.iter_mut().for_each(|b| b.seen = None);
+            }
         }
     }
     for old in old_nodes {
-        if old.cold.get().is_none_or(|c| c.live.is_empty()) { continue; }
+        if old.cold.get().and_then(|c| c.rare.get()).is_none_or(|r| r.live.is_empty()) { continue; }
         if let Some(&i) = node_index.get(&old.id) {
             let mut kept = paint_tracks::LiveColors::default();
             let mut kept_range = false;
-            if let Some(cold) = nodes[i].cold.get_mut_if_some() {
-                for bound in &mut cold.live {
+            if let Some(rare) = nodes[i].cold.get_mut_if_some().and_then(|c| c.rare.get_mut_if_some()) {
+                for bound in &mut rare.live {
                     if let Some(previous) = old.live.iter().find(|b| b.property == bound.property && Arc::ptr_eq(&b.source, &bound.source)) {
                         // Tweens on layout size clear `seen` so even unseeded contexts (e.g. fitted roots)
                         // re-apply the current or finished tween value on the upcoming latch pass.
@@ -582,12 +584,15 @@ pub(super) fn retire_removed_nodes(
             scene.remove(old.id);
         }
         old.set_parent(old_parent_id.and_then(|pid| node_index.get(&pid).copied()));
-        if let Some(cold) = old.cold.get_mut_if_some() { cold.live.clear(); cold.native_view = None; }
+        if let Some(rare) = old.cold.get_mut_if_some().and_then(|c| c.rare.get_mut_if_some()) {
+            rare.live.clear();
+            rare.native_view = None;
+        }
         // Exit visuals outlive their model. Never call an accessor captured by
         // a deleted row while normalizing a later focus change.
-        if old.cold.get().is_some_and(|c| c.input.is_some()) {
+        if old.cold.get().and_then(|c| c.rare.get()).is_some_and(|r| r.input.is_some()) {
             let cold = &mut *old.cold;
-            if let Some(input) = cold.input.as_deref_mut() {
+            if let Some(input) = cold.rare.get_mut_if_some().and_then(|r| r.input.as_deref_mut()) {
                 let was_revealed = input.edit.masking() == crate::edit::Masking::Shown;
                 input.access = None;
                 input.key = None;

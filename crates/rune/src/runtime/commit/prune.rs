@@ -36,26 +36,28 @@ impl RuntimeCore {
         let mut fade_stops: Option<[f32; 2]> = None;
         for (node_idx, n) in self.tree.nodes.iter().enumerate() {
             input_indices.preorder &= n.parent().is_none_or(|p| p < node_idx);
-            if n.input.is_some() {
-                input_indices.inputs.push(node_idx);
-            }
             dissolve |= n.vis_flags.blend() == crate::render::Blend::PlusLighter;
             cache |= n.vis_flags.cache();
             if let Some(c) = n.cold.get() {
-                pix |= c.pixel_aspect.is_some();
-                sticky |= c.sticky.as_deref().is_some_and(crate::el::Sticky::has_edge);
-                if let Some(a) = c.above.as_ref() {
-                    above = true;
-                    if !a.backdrop {
-                        input_indices.above_overlays.push(node_idx);
-                    }
-                }
-                if c.portal.as_deref().is_some_and(|p| p.meta.is_some()) {
-                    has_portal = true;
-                    input_indices.portal_roots.push(node_idx);
-                }
-                any_loop |= c.looping.is_some();
                 disabled |= c.a11y.disabled;
+                if let Some(r) = c.rare.get() {
+                    if r.input.is_some() {
+                        input_indices.inputs.push(node_idx);
+                    }
+                    pix |= r.pixel_aspect.is_some();
+                    sticky |= r.sticky.as_deref().is_some_and(crate::el::Sticky::has_edge);
+                    if let Some(a) = r.above.as_ref() {
+                        above = true;
+                        if !a.backdrop {
+                            input_indices.above_overlays.push(node_idx);
+                        }
+                    }
+                    if r.portal.as_deref().is_some_and(|p| p.meta.is_some()) {
+                        has_portal = true;
+                        input_indices.portal_roots.push(node_idx);
+                    }
+                    any_loop |= r.looping.is_some();
+                }
             }
             let mut press_hand = false;
             let mut has_on_press = false;

@@ -224,9 +224,9 @@ impl timer_wake::FrameState {
     ) {
         for &i in live {
             if let Some(node) = nodes.get_mut(i)
-                && let Some(cold) = node.cold.get_mut_if_some()
+                && let Some(rare) = node.cold.get_mut_if_some().and_then(|c| c.rare.get_mut_if_some())
             {
-                for bound in &mut cold.live { bound.attach(&self.live_clock, clock); }
+                for bound in &mut rare.live { bound.attach(&self.live_clock, clock); }
             }
         }
         if live.is_empty() && !has_live_pixels && self.live_subscriptions.is_empty() {
@@ -307,16 +307,18 @@ impl timer_wake::FrameState {
                 let node = &mut nodes[i];
                 if let Some(tn) = node.text_node.as_deref_mut()
                     && let Some(live) = tn.spec.cold.live.clone()
+                    && live.is_dirty(node.cold.get().and_then(|c| c.rare.get()).and_then(|r| r.live_text_seen))
                 {
                     let spec = &mut tn.spec;
                     let cold = &mut *node.cold;
-                    let seen = &mut cold.live_text_seen;
+                    let rare = &mut *cold.rare;
+                    let seen = &mut rare.live_text_seen;
                     if let Some((live_text, instant)) = live.read_mode(seen) {
                         let can_reflow = spec.cold.live_reflow
                             && scene.contains(node.id)
                             && !(exiting_any && matches!(scene.phase(node.id), Some(PresencePhase::Exiting { .. })));
                         if spec.source_text() != &*live_text {
-                            if !spec.cold.live_reflow && cold.live_placeholder.is_none() {
+                            if !spec.cold.live_reflow && rare.live_placeholder.is_none() {
                                 let (single_line_size, single_line_baseline) = (!spec.wrap && cold.elided.is_none())
                                     .then(|| {
                                         let TextLayout::Single(l) = tn.layout.as_ref()? else { return None };
@@ -332,7 +334,7 @@ impl timer_wake::FrameState {
                                     })
                                     .flatten()
                                     .unwrap_or((None, None));
-                                cold.live_placeholder = Some(Box::new(crate::runtime::types::LivePlaceholder {
+                                rare.live_placeholder = Some(Box::new(crate::runtime::types::LivePlaceholder {
                                     content: spec.content.clone(),
                                     shape: spec.shape(),
                                     inline_boxes: spec.cold.inline_boxes.clone(),
@@ -354,10 +356,10 @@ impl timer_wake::FrameState {
                                 let tabular_ok = spec.cold.text_indent == 0.0 && spec.cold.hanging_indent.is_none() && spec.cold.line_layouts.is_empty()
                                     && spec.dir() != crate::text::TextDir::Fixed(crate::el::Flow::Rtl);
                                 if tabular_ok {
-                                    let layout = text.layout_live_tabular_into(&spec.content, spec.style, scale, &mut cold.tabular_layout);
+                                    let layout = text.layout_live_tabular_into(&spec.content, spec.style, scale, &mut rare.tabular_layout);
                                     tn.layout = Some(TextLayout::Single(layout));
                                 } else {
-                                    cold.tabular_layout = None;
+                                    rare.tabular_layout = None;
                                     tn.layout = Some(TextLayout::Single(text.layout_live(&spec.content, spec.style, scale)));
                                 }
                                 tn.epoch = text.text_epoch();
@@ -379,7 +381,7 @@ impl timer_wake::FrameState {
                                 }
                             } else if can_reflow && !is_fixed_box {
                                 // Defer re-wrapping/elision until after Taffy assigns the new box width.
-                                cold.tabular_layout = None;
+                                rare.tabular_layout = None;
                                 cold.elided = None;
                                 node.set_text_layout(None);
                                 deferred_reflow = true;
@@ -389,7 +391,7 @@ impl timer_wake::FrameState {
                                     snap_only: false,
                                 });
                             } else {
-                                cold.tabular_layout = None;
+                                rare.tabular_layout = None;
                                 layout_text_in_place = true;
                             }
                         } else if can_reflow && instant && scene.store().running() {
@@ -416,7 +418,8 @@ impl timer_wake::FrameState {
             }
             let node = &mut nodes[i];
             let Some(cold) = node.cold.get_mut_if_some() else { continue };
-            for bound in &mut cold.live {
+            let Some(rare) = cold.rare.get_mut_if_some() else { continue };
+            for bound in &mut rare.live {
                 let (op, active_now) = bound.read(&self.live_clock, clock);
                 active |= active_now;
                 let Some(op) = op else { continue };

@@ -2,10 +2,12 @@
 use super::*;
 
 mod flags;
+mod node_cold;
 mod node_pack;
 mod tree_state;
 
 pub(crate) use flags::NodeFlags;
+pub(crate) use node_cold::{NodeCold, NodeRare};
 pub(crate) use node_pack::{NodePath, NodeText, ParentIdx};
 pub(crate) use tree_state::TreeState;
 
@@ -36,160 +38,6 @@ pub(in crate::runtime) struct LivePlaceholder {
     /// Cached first-line baseline offset from the layout top edge in logical points matching
     /// `single_line_size`.
     pub(in crate::runtime) single_line_baseline: Option<f32>,
-}
-
-/// Rarely set per-node metadata, motion overrides, accessibility, live bindings and container
-/// specs, kept behind `Cold<NodeCold>` so `Node` fits in 192 bytes (three cache lines).
-#[derive(Clone)]
-pub(crate) struct NodeCold {
-    /// Non-canonical role name read when `Node::role_tag == RoleTag::CUSTOM`.
-    pub(super) custom_role: Option<&'static str>,
-    /// Where `text_layout` cut the text for `El::truncate` and its kin.
-    pub(crate) elided: Option<Elision>,
-    pub(crate) input: Option<Box<InputSpec>>,
-    pub(crate) focus: crate::cold::Cold<crate::el::FocusSpec>,
-    /// `El::scale`: a factor on the element's own scale, springing on `P_SCALE`.
-    pub(super) static_scale: f32,
-    /// `El::time_scale`: this element's own factor; the scene multiplies ancestors' in.
-    pub(super) time_scale: f32,
-    pub trace_name: Option<&'static str>,
-    pub trace_namespace: Option<(&'static str, &'static str)>,
-    pub(super) ride_bottom: Option<f32>,
-    pub label: Option<std::borrow::Cow<'static, str>>,
-    pub(super) live: Vec<crate::live::Bound>,
-    /// The run a cell measures and draws from (see `El::advance_in`).
-    pub(super) run_layout: Option<Rc<crate::text::RunLayout>>,
-    /// Verified tabular-digit glyph substitution for a single-line `LiveText` node.
-    pub(super) tabular_layout: Option<Rc<crate::text::TabularGlyphs>>,
-    pub(super) live_text_seen: Option<u128>,
-    /// Authored placeholder preserved once `LiveText` overwrites `TextSpec::content`, so layout
-    /// re-measures keep the reserved placeholder size.
-    pub(super) live_placeholder: Option<Box<LivePlaceholder>>,
-    pub(super) looping: Option<Box<rune_motion::LoopSpec>>,
-    pub(super) loop_times: Option<u32>,
-    pub(super) frame_motion: Option<Box<rune_motion::Anim>>,
-    pub(super) opacity_motion: Option<Box<rune_motion::Anim>>,
-    pub(super) lead: Option<(Spring, Spring)>,
-    pub(super) transition: Option<Box<Transition>>,
-    pub(super) transition_motion: Option<Box<(rune_motion::Anim, rune_motion::Anim)>>,
-    pub(super) transition_opacity_motion: Option<Box<(rune_motion::Anim, rune_motion::Anim)>>,
-    pub(super) enter_in_instant: bool,
-    /// `El::matched` id, with the element's own (not inherited) layout spring.
-    pub(super) matched: Option<(Rc<str>, Option<Spring>)>,
-    pub(super) matched_motion: Option<Box<rune_motion::Anim>>,
-    pub(super) above: Option<crate::el::Anchor>,
-    pub(super) above_boundary: Option<String>,
-    pub(crate) portal: Option<Box<crate::el::NodePortalCold>>,
-    pub(super) span_y_of: Option<Rc<str>>,
-    pub(super) resolved_anchor: Option<(crate::Side, crate::Align)>,
-    pub(crate) scroll: Option<ScrollSpec>,
-    pub(super) scroll_axes: crate::el::ScrollAxes,
-    pub(super) scroll_edges: crate::el::ScrollEdges,
-    /// `El::wheel_scrolls`: the viewport a wheel over this node scrolls, in place of what it
-    /// starts on.
-    pub(super) wheel_scrolls: Option<Box<str>>,
-    /// `El::stick_bottom_stop_at`: `(target_key, top_offset)` guard that detaches `stick_bottom`
-    /// before clamping to the bottom pushes `target_key` above `viewport.top + top_offset`.
-    pub(super) stick_bottom_stop: Option<(Rc<str>, f32)>,
-    /// Cold CSS Scroll Snap viewport and/or item spec (`El::scroll_snap_*`, `scroll_padding*`).
-    pub(super) scroll_snap: Option<Box<crate::el::ScrollSnapSpec>>,
-    /// `El::sticky_top`, `El::sticky_bottom` and `El::stuck_shadow`.
-    pub(super) sticky: Option<Box<crate::el::Sticky>>,
-    pub(super) growth: Option<Box<GrowthSpec>>,
-    pub(super) glide: Option<crate::growth::FoldGlide>,
-    pub(crate) a11y: crate::el::A11y,
-    /// The image ratio this picture's layout took, when it sizes one side from its pixels.
-    pub(super) pixel_aspect: Option<f32>,
-    /// `El::aspect_fit`: the ratio and the element's own style, which the fitted size replaces.
-    pub(super) aspect_fit: Option<Box<(f32, CompactStyle)>>,
-    pub(super) material: Option<(crate::SystemMaterial, crate::MaterialParams)>,
-    pub(crate) native_view: Option<crate::NativeView>,
-    /// `El::help`.
-    pub(crate) help: Option<String>,
-    /// Per-keycap icons for `El::help_keys`.
-    pub(crate) help_icons: Vec<(u32, crate::el::HelpKeyIcon)>,
-    /// `El::help_when_truncated`.
-    pub(crate) help_cut: bool,
-    /// Relative descendant key path whose visible text node gates `help_cut`.
-    pub(crate) help_cut_target: Option<String>,
-    /// Byte offset inside `help` of trailing rows kept visible when untruncated (`0` = none).
-    pub(crate) help_cut_rest: usize,
-    /// `El::help_side`.
-    pub(super) help_side: Option<crate::Side>,
-    /// `El::help_delay`.
-    pub(super) help_delay: Option<f64>,
-    /// `El::help_anchor`.
-    pub(super) help_anchor: Option<String>,
-    /// `El::help_open`.
-    pub(super) help_open: bool,
-    /// `El::data`.
-    pub(super) data: Vec<crate::el::data::ElData>,
-    /// `El::trailing_space_on_double_click`.
-    pub(in crate::runtime) trailing_space_on_double_click: Option<bool>,
-    /// Public `memo` / `region` `(path, version)` identity stamped on a memo root node.
-    pub(super) memo: Option<(Rc<str>, u64)>,
-    #[cfg(debug_assertions)]
-    pub(super) scroll_source: Option<&'static std::panic::Location<'static>>,
-}
-
-impl crate::cold::Empty for NodeCold {
-    const EMPTY: &'static Self = &NodeCold {
-        custom_role: None,
-        elided: None,
-        input: None,
-        focus: crate::cold::Cold::NONE,
-        static_scale: 1.0,
-        time_scale: 1.0,
-        trace_name: None,
-        trace_namespace: None,
-        ride_bottom: None,
-        label: None,
-        live: Vec::new(),
-        run_layout: None,
-        tabular_layout: None,
-        live_text_seen: None,
-        live_placeholder: None,
-        looping: None,
-        loop_times: None,
-        frame_motion: None,
-        opacity_motion: None,
-        lead: None,
-        transition: None,
-        transition_motion: None,
-        transition_opacity_motion: None,
-        enter_in_instant: false,
-        matched: None,
-        matched_motion: None,
-        above: None, above_boundary: None, portal: None, span_y_of: None, resolved_anchor: None,
-        scroll: None,
-        scroll_axes: crate::el::ScrollAxes::Y,
-        scroll_edges: crate::el::ScrollEdges { fade: 0.0, fade_style: crate::el::FadeStyle::SMOOTH, margin: 0.0, anchor: false, no_anchor: false, resize_proportion: false, x_wheel: false, drag_auto_scroll: None },
-        wheel_scrolls: None,
-        stick_bottom_stop: None,
-        scroll_snap: None,
-        sticky: None,
-        growth: None,
-        glide: None,
-        a11y: crate::el::A11y::EMPTY,
-        pixel_aspect: None,
-        aspect_fit: None,
-        material: None,
-        native_view: None,
-        help: None,
-        help_icons: Vec::new(),
-        help_cut: false,
-        help_cut_target: None,
-        help_cut_rest: 0,
-        help_side: None,
-        help_delay: None,
-        help_anchor: None,
-        help_open: false,
-        data: Vec::new(),
-        trailing_space_on_double_click: None,
-        memo: None,
-        #[cfg(debug_assertions)]
-        scroll_source: None,
-    };
 }
 
 #[derive(Clone)]
@@ -256,7 +104,7 @@ impl Node {
     /// Relocated inline portal metadata when this node is an [`El::portal`](crate::El::portal) root.
     #[inline]
     pub(crate) fn portal_meta(&self) -> Option<&crate::el::PortalMeta> {
-        self.cold.get().and_then(|c| c.portal.as_deref()).and_then(|p| p.meta.as_ref())
+        self.cold.get().and_then(|c| c.rare.get()).and_then(|r| r.portal.as_deref()).and_then(|p| p.meta.as_ref())
     }
 
     /// Full logical owner path when this node is a relocated [`El::portal`](crate::El::portal) root.
@@ -268,13 +116,13 @@ impl Node {
     /// Whether one or more [`El::portal`](crate::El::portal) attachments were authored on this node.
     #[inline]
     pub(crate) fn owns_portal(&self) -> bool {
-        self.cold.get().and_then(|c| c.portal.as_deref()).is_some_and(|p| p.owns_portal)
+        self.cold.get().and_then(|c| c.rare.get()).and_then(|r| r.portal.as_deref()).is_some_and(|p| p.owns_portal)
     }
 
     /// Whether this node participates in portal ownership, target hosting, or relocated root state.
     #[inline]
     pub(crate) fn has_portal_state(&self) -> bool {
-        self.cold.get().and_then(|c| c.portal.as_deref()).is_some_and(|p| {
+        self.cold.get().and_then(|c| c.rare.get()).and_then(|r| r.portal.as_deref()).is_some_and(|p| {
             p.owns_portal || p.overlay_target.is_some() || p.meta.is_some()
         })
     }
@@ -289,7 +137,7 @@ impl Node {
             && (self.vis_flags.hit()
                 || self.vis.fill.a > 0.0
                 || self.vis.border_width() > 0.0
-                || self.cold.get().is_some_and(|c| c.material.is_some())
+                || self.cold.get().and_then(|c| c.rare.get()).is_some_and(|r| r.material.is_some())
                 || self.vis.cold.get().is_some_and(|v| {
                     v.gradient.is_some()
                         || v.radial.is_some()
@@ -305,20 +153,20 @@ impl Node {
     /// Whether a live `Rect` binding (`El::live_rect`) owns this node's scene frame.
     #[inline]
     pub(super) fn has_live_rect(&self) -> bool {
-        self.cold.get().is_some_and(|c| c.live.iter().any(|b| b.property == crate::live::Property::Rect))
+        self.cold.get().and_then(|c| c.rare.get()).is_some_and(|r| r.live.iter().any(|b| b.property == crate::live::Property::Rect))
     }
 
     #[inline]
     pub(super) fn clear_run_layout(&mut self) {
-        if self.cold.get().is_some_and(|c| c.run_layout.is_some()) {
-            self.cold_mut().run_layout = None;
+        if self.cold.get().and_then(|c| c.rare.get()).is_some_and(|r| r.run_layout.is_some()) {
+            self.cold_mut().rare_mut().run_layout = None;
         }
     }
 
     #[inline]
     pub(super) fn clear_tabular_layout(&mut self) {
-        if self.cold.get().is_some_and(|c| c.tabular_layout.is_some()) {
-            self.cold_mut().tabular_layout = None;
+        if self.cold.get().and_then(|c| c.rare.get()).is_some_and(|r| r.tabular_layout.is_some()) {
+            self.cold_mut().rare_mut().tabular_layout = None;
         }
     }
 
@@ -331,8 +179,8 @@ impl Node {
 
     #[inline]
     pub(super) fn input_mut(&mut self) -> Option<&mut InputSpec> {
-        if self.cold.get().is_some_and(|c| c.input.is_some()) {
-            self.cold_mut().input.as_deref_mut()
+        if self.cold.get().and_then(|c| c.rare.get()).is_some_and(|r| r.input.is_some()) {
+            self.cold_mut().rare_mut().input.as_deref_mut()
         } else {
             None
         }
@@ -452,20 +300,20 @@ impl Node {
 
     #[inline]
     pub(crate) fn has_live_range(&self) -> bool {
-        self.cold.get().is_some_and(|c| {
-            c.live.iter().any(|b| b.property == crate::live::Property::RangeValue)
+        self.cold.get().and_then(|c| c.rare.get()).is_some_and(|r| {
+            r.live.iter().any(|b| b.property == crate::live::Property::RangeValue)
         })
     }
 
     #[inline]
     pub(crate) fn has_help_cut_target(&self) -> bool {
-        self.cold.get().is_some_and(|c| c.help_cut && c.help_cut_target.is_some())
+        self.cold.get().is_some_and(|c| c.help_cut && c.rare.get().is_some_and(|r| r.help_cut_target.is_some()))
     }
 
     #[inline]
     pub(crate) fn has_live_geometry(&self) -> bool {
-        self.cold.get().is_some_and(|c| {
-            c.live.iter().any(|b| {
+        self.cold.get().and_then(|c| c.rare.get()).is_some_and(|r| {
+            r.live.iter().any(|b| {
                 !b.property.is_color()
                     && !matches!(
                         b.property,
@@ -484,8 +332,8 @@ impl Node {
     /// Whether this node sets `El::aspect_fit` or a fitted anchored overlay (`anchored_fit`).
     #[inline]
     pub(crate) fn has_aspect_or_above_fit(&self) -> bool {
-        self.cold.get().is_some_and(|c| {
-            c.aspect_fit.is_some() || c.above.as_ref().is_some_and(|a| a.fit)
+        self.cold.get().and_then(|c| c.rare.get()).is_some_and(|r| {
+            r.aspect_fit.is_some() || r.above.as_ref().is_some_and(|a| a.fit)
         })
     }
 

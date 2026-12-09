@@ -118,15 +118,17 @@ impl RuntimeCore {
             if let Some(tn) = n.text_node.as_deref_mut()
                 && tn.spec.cold.live_reflow
                 && let Some(live) = tn.spec.cold.live.clone()
-                && live.is_dirty(n.cold.get().and_then(|c| c.live_text_seen))
-                && let Some((cur, _)) = live.read_mode(&mut n.cold.live_text_seen)
+                && live.is_dirty(n.cold.get().and_then(|c| c.rare.get()).and_then(|r| r.live_text_seen))
+                && let Some((cur, _)) = live.read_mode(&mut n.cold.rare_mut().live_text_seen)
                 && tn.spec.source_text() != &*cur
             {
                 tn.spec.replace_content(cur.to_string());
                 tn.spec.remap_inline_boxes_for_live();
                 tn.spec.apply_case();
                 let cold = &mut *n.cold;
-                cold.tabular_layout = None;
+                if let Some(rare) = cold.rare.get_mut_if_some() {
+                    rare.tabular_layout = None;
+                }
                 cold.elided = None;
                 tn.layout = None;
                 self.frame.live_text_reflows.push(LiveTextReflow {

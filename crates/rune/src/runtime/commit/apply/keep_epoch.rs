@@ -488,38 +488,35 @@ fn same_handlers(a: &crate::cold::Cold<crate::el::Handlers>, b: &crate::cold::Co
         && a.local_only == *local_only
 }
 
-fn same_node_cold(a: &crate::cold::Cold<NodeCold>, b: &crate::cold::Cold<NodeCold>) -> bool {
+fn same_node_rare(
+    a: &crate::cold::Cold<crate::runtime::types::NodeRare>,
+    b: &crate::cold::Cold<crate::runtime::types::NodeRare>,
+) -> bool {
     if crate::cold::Cold::ptr_eq(a, b) {
         return a.input.is_none() && a.live.is_empty() && a.live_placeholder.is_none();
     }
-    let NodeCold {
-        custom_role, elided, input, focus, static_scale, time_scale,
-        trace_name, trace_namespace, ride_bottom, label, live, run_layout, tabular_layout,
-        live_text_seen, live_placeholder, looping, loop_times, frame_motion, opacity_motion, lead,
-        transition, transition_motion, transition_opacity_motion, enter_in_instant, matched, matched_motion, above,
-        above_boundary, portal, span_y_of, resolved_anchor, scroll, scroll_axes, scroll_edges, wheel_scrolls, stick_bottom_stop, scroll_snap, sticky,
-        growth, glide, a11y, pixel_aspect, aspect_fit, material, native_view, help, help_icons, help_cut,
-        help_cut_target, help_cut_rest, help_side, help_delay, help_anchor, help_open, data, trailing_space_on_double_click,
-        memo: _,
+    let crate::runtime::types::NodeRare {
+        custom_role, input, trace_name, trace_namespace, ride_bottom, live, run_layout,
+        tabular_layout, live_text_seen, live_placeholder, looping, loop_times, frame_motion,
+        opacity_motion, lead, transition_motion, transition_opacity_motion, enter_in_instant,
+        matched, matched_motion, above, above_boundary, portal, span_y_of, resolved_anchor,
+        scroll_edges, wheel_scrolls, stick_bottom_stop, scroll_snap, sticky, growth, glide,
+        pixel_aspect, aspect_fit, material, native_view, help_icons, help_cut_target,
+        help_cut_rest, help_delay, help_anchor, data,
         #[cfg(debug_assertions)]
         scroll_source: _,
     } = &**b;
-    // Live bindings and latched LiveText placeholders never count as the same.
+    // Text inputs, live bindings, and latched LiveText placeholders never count as the same.
     a.input.is_none()
         && input.is_none()
-        && a.custom_role == *custom_role
-        && a.elided == *elided
-        && a.static_scale.to_bits() == static_scale.to_bits()
-        && a.time_scale.to_bits() == time_scale.to_bits()
-        && same_focus(&a.focus, focus)
         && a.live.is_empty()
         && live.is_empty()
         && a.live_placeholder.is_none()
         && live_placeholder.is_none()
+        && a.custom_role == *custom_role
         && a.trace_name == *trace_name
         && a.trace_namespace == *trace_namespace
         && opt_f32_bits(a.ride_bottom, *ride_bottom)
-        && a.label == *label
         && opt_rc_eq(&a.run_layout, run_layout)
         && opt_rc_eq(&a.tabular_layout, tabular_layout)
         && a.live_text_seen == *live_text_seen
@@ -528,7 +525,6 @@ fn same_node_cold(a: &crate::cold::Cold<NodeCold>, b: &crate::cold::Cold<NodeCol
         && opt_box_eq(&a.frame_motion, frame_motion)
         && opt_box_eq(&a.opacity_motion, opacity_motion)
         && a.lead == *lead
-        && opt_box_eq(&a.transition, transition)
         && opt_box_eq(&a.transition_motion, transition_motion)
         && opt_box_eq(&a.transition_opacity_motion, transition_opacity_motion)
         && a.enter_in_instant == *enter_in_instant
@@ -539,8 +535,6 @@ fn same_node_cold(a: &crate::cold::Cold<NodeCold>, b: &crate::cold::Cold<NodeCol
         && opt_box_eq(&a.portal, portal)
         && a.span_y_of == *span_y_of
         && a.resolved_anchor == *resolved_anchor
-        && a.scroll == *scroll
-        && a.scroll_axes == *scroll_axes
         && a.scroll_edges == *scroll_edges
         && a.wheel_scrolls == *wheel_scrolls
         && a.stick_bottom_stop == *stick_bottom_stop
@@ -548,23 +542,44 @@ fn same_node_cold(a: &crate::cold::Cold<NodeCold>, b: &crate::cold::Cold<NodeCol
         && opt_box_eq(&a.sticky, sticky)
         && opt_box_eq(&a.growth, growth)
         && a.glide == *glide
-        && a.a11y == *a11y
         && opt_f32_bits(a.pixel_aspect, *pixel_aspect)
         && a.aspect_fit == *aspect_fit
         && a.material == *material
         && a.native_view == *native_view
-        && a.help == *help
         && a.help_icons == *help_icons
-        && a.help_cut == *help_cut
         && a.help_cut_target == *help_cut_target
         && a.help_cut_rest == *help_cut_rest
-        && a.help_side == *help_side
         && a.help_delay.map(f64::to_bits) == help_delay.map(f64::to_bits)
         && a.help_anchor == *help_anchor
-        && a.help_open == *help_open
         && a.data.len() == data.len()
         && a.data.iter().zip(data).all(|(x, y)| std::sync::Arc::ptr_eq(x, y))
+}
+
+fn same_node_cold(a: &crate::cold::Cold<NodeCold>, b: &crate::cold::Cold<NodeCold>) -> bool {
+    if crate::cold::Cold::ptr_eq(a, b) {
+        return a.rare.get().is_none_or(|r| {
+            r.input.is_none() && r.live.is_empty() && r.live_placeholder.is_none()
+        });
+    }
+    let NodeCold {
+        rare, elided, label, a11y, memo: _, help, focus, transition, static_scale, time_scale,
+        scroll, scroll_axes, help_cut, help_open, help_side, trailing_space_on_double_click,
+    } = &**b;
+    a.elided == *elided
+        && a.static_scale.to_bits() == static_scale.to_bits()
+        && a.time_scale.to_bits() == time_scale.to_bits()
+        && same_focus(&a.focus, focus)
+        && a.label == *label
+        && opt_box_eq(&a.transition, transition)
+        && a.scroll == *scroll
+        && a.scroll_axes == *scroll_axes
+        && a.a11y == *a11y
+        && a.help == *help
+        && a.help_cut == *help_cut
+        && a.help_side == *help_side
+        && a.help_open == *help_open
         && a.trailing_space_on_double_click == *trailing_space_on_double_click
+        && same_node_rare(&a.rare, rare)
 }
 
 fn same_node(

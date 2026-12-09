@@ -372,7 +372,7 @@ impl Measurement<'_> {
                         (x, y) = (ax, ay);
                         nodes[i].local.x = x - px;
                         nodes[i].local.y = y - py;
-                        nodes[i].cold_mut().resolved_anchor = Some((side, align));
+                        nodes[i].cold_mut().rare_mut().resolved_anchor = Some((side, align));
                     } else {
                         deferred.push((i, j, b));
                     }
@@ -380,8 +380,10 @@ impl Measurement<'_> {
                     // Never leave an unresolved anchored overlay at (0, 0) of the window.
                     nodes[i].local.x = 0.0;
                     nodes[i].local.y = 0.0;
-                    if nodes[i].cold.get().is_some_and(|c| c.resolved_anchor.is_some()) {
-                        nodes[i].cold_mut().resolved_anchor = None;
+                    if let Some(rare) = nodes[i].cold.get_mut_if_some().and_then(|c| c.rare.get_mut_if_some())
+                        && rare.resolved_anchor.is_some()
+                    {
+                        rare.resolved_anchor = None;
                     }
                     resolved = false;
                 }
@@ -460,7 +462,7 @@ impl Measurement<'_> {
                 nodes[i].local.x = x - px;
                 nodes[i].local.y = y - py;
                 nodes[i].target = [x, y, x + w, y + h];
-                nodes[i].cold_mut().resolved_anchor = Some((side, align));
+                nodes[i].cold_mut().rare_mut().resolved_anchor = Some((side, align));
                 for c in i + 1..nodes.len() {
                     let Some(p) = nodes[c].parent() else { break };
                     if p < i { break; }
@@ -477,8 +479,10 @@ impl Measurement<'_> {
                     nodes[i].local.x = 0.0;
                     nodes[i].local.y = 0.0;
                     nodes[i].target = [0.0; 4];
-                    if nodes[i].cold.get().is_some_and(|c| c.resolved_anchor.is_some()) {
-                        nodes[i].cold_mut().resolved_anchor = None;
+                    if let Some(rare) = nodes[i].cold.get_mut_if_some().and_then(|c| c.rare.get_mut_if_some())
+                        && rare.resolved_anchor.is_some()
+                    {
+                        rare.resolved_anchor = None;
                     }
                 }
                 break;
