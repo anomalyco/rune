@@ -15,7 +15,7 @@ fn find_el<'a>(els: &'a [crate::ElementInfo], key: &str) -> Option<&'a crate::El
     els.iter().find(|e| e.key.as_deref() == Some(key) && !e.exiting)
 }
 
-fn focused_key(rt: &Runtime<impl 'static>) -> Option<String> {
+fn focused_key<S: 'static>(rt: &Runtime<S>) -> Option<String> {
     rt.elements()
         .into_iter()
         .find(|e| e.focused && !e.exiting)
