@@ -60,14 +60,7 @@ pub(crate) fn left_to_app() -> bool {
 
 #[cfg(target_os = "macos")]
 pub(crate) fn reduced_motion() -> bool {
-    use objc2::{class, msg_send};
-    // SAFETY: NSWorkspace's shared instance lives for the process; these selectors return
-    // an object pointer and Objective-C BOOL respectively. Native hosts call on the UI thread.
-    unsafe {
-        let workspace: *mut objc2::runtime::AnyObject = msg_send![class!(NSWorkspace), sharedWorkspace];
-        let reduced: objc2::runtime::Bool = msg_send![workspace, accessibilityDisplayShouldReduceMotion];
-        reduced.as_bool()
-    }
+    objc2_app_kit::NSWorkspace::sharedWorkspace().accessibilityDisplayShouldReduceMotion()
 }
 
 #[cfg(target_os = "windows")]
@@ -603,14 +596,7 @@ pub(crate) fn increased_contrast_with(has_contrast: bool) -> bool {
     #[cfg(target_os = "macos")]
     {
         let _ = has_contrast;
-        use objc2::{class, msg_send};
-        // SAFETY: NSWorkspace's shared instance lives for the process; the selector returns an
-        // Objective-C BOOL. Native hosts call on the UI thread.
-        unsafe {
-            let workspace: *mut objc2::runtime::AnyObject = msg_send![class!(NSWorkspace), sharedWorkspace];
-            let more: objc2::runtime::Bool = msg_send![workspace, accessibilityDisplayShouldIncreaseContrast];
-            more.as_bool()
-        }
+        objc2_app_kit::NSWorkspace::sharedWorkspace().accessibilityDisplayShouldIncreaseContrast()
     }
     #[cfg(target_os = "windows")]
     { has_contrast }
@@ -653,14 +639,7 @@ pub(crate) fn reduced_transparency() -> bool {
     if reduced_transparency_preset() { return true; }
     #[cfg(target_os = "macos")]
     {
-        use objc2::{class, msg_send};
-        // SAFETY: NSWorkspace's shared instance lives for the process; the selector returns an
-        // Objective-C BOOL. Native hosts call on the UI thread.
-        unsafe {
-            let workspace: *mut objc2::runtime::AnyObject = msg_send![class!(NSWorkspace), sharedWorkspace];
-            let reduced: objc2::runtime::Bool = msg_send![workspace, accessibilityDisplayShouldReduceTransparency];
-            reduced.as_bool()
-        }
+        objc2_app_kit::NSWorkspace::sharedWorkspace().accessibilityDisplayShouldReduceTransparency()
     }
     #[cfg(target_os = "windows")]
     { transparency::read_windows() }
@@ -848,14 +827,8 @@ pub(crate) fn window_dark(window: &std::sync::Arc<winit::window::Window>, theme:
 /// and lists, as in AppKit. Windows and Linux always Tab through every control.
 #[cfg(target_os = "macos")]
 pub(crate) fn full_keyboard_access() -> bool {
-    use objc2::{class, msg_send};
-    // SAFETY: NSApplication's shared instance lives for the process; the selector returns an
-    // Objective-C BOOL. Native hosts call on the UI thread.
-    unsafe {
-        let app: *mut objc2::runtime::AnyObject = msg_send![class!(NSApplication), sharedApplication];
-        let enabled: objc2::runtime::Bool = msg_send![app, isFullKeyboardAccessEnabled];
-        enabled.as_bool()
-    }
+    objc2::MainThreadMarker::new()
+        .is_some_and(|mtm| objc2_app_kit::NSApplication::sharedApplication(mtm).isFullKeyboardAccessEnabled())
 }
 
 #[cfg(not(target_os = "macos"))]

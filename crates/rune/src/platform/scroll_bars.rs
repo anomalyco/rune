@@ -395,84 +395,78 @@ pub(crate) fn notify_wm_setting_change() {
 #[allow(unsafe_code)]
 mod mac {
     use super::{SystemScrollBars, parse_show_scroll_bars};
-    use objc2::{MainThreadMarker, class, msg_send, rc::Retained, runtime::{AnyObject, Bool}};
-    use objc2_foundation::{NSString, NSUserDefaults};
-    use std::{cell::Cell, sync::Mutex};
-
-    const OVERLAY_STYLE: isize = 1;
+    use objc2::MainThreadMarker;
+    use objc2_app_kit::{
+        NSApplication, NSPreferredScrollerStyleDidChangeNotification, NSScroller, NSScrollerStyle,
+    };
+    use objc2_foundation::{NSNotification, NSNotificationCenter, NSString, NSUserDefaults};
+    use std::{cell::Cell, ptr::NonNull, sync::Mutex};
 
     static CURRENT: Mutex<Option<SystemScrollBars>> = Mutex::new(None);
 
     pub(super) fn current() -> SystemScrollBars {
         let mut cur = CURRENT.lock().unwrap_or_else(|e| e.into_inner());
-        if cur.is_none() && MainThreadMarker::new().is_some() {
-            *cur = Some(read());
+        if cur.is_none() && let Some(mtm) = MainThreadMarker::new() {
+            *cur = Some(read(mtm));
         }
         cur.unwrap_or_default()
     }
 
     pub(super) fn reread() -> SystemScrollBars {
         let mut cur = CURRENT.lock().unwrap_or_else(|e| e.into_inner());
-        if MainThreadMarker::new().is_some() {
-            *cur = Some(read());
+        if let Some(mtm) = MainThreadMarker::new() {
+            *cur = Some(read(mtm));
         }
         cur.unwrap_or_default()
     }
 
-    fn read() -> SystemScrollBars {
-        // SAFETY: main thread (`MainThreadMarker` checked by callers); `standardUserDefaults`
-        // returns a valid shared instance and `NSScroller.preferredScrollerStyle` returns NSInteger.
-        unsafe {
-            let pref = NSUserDefaults::standardUserDefaults()
-                .stringForKey(&NSString::from_str("AppleShowScrollBars"))
-                .map(|s| s.to_string());
-            let style: isize = msg_send![class!(NSScroller), preferredScrollerStyle];
-            let jump_to_click = NSUserDefaults::standardUserDefaults()
-                .boolForKey(&NSString::from_str("AppleScrollerPagingBehavior"));
-            SystemScrollBars {
-                bars: parse_show_scroll_bars(pref.as_deref()),
-                scroller_overlay: style == OVERLAY_STYLE,
-                jump_to_click,
-            }
+    fn read(mtm: MainThreadMarker) -> SystemScrollBars {
+        let defaults = NSUserDefaults::standardUserDefaults();
+        let pref = defaults
+            .stringForKey(&NSString::from_str("AppleShowScrollBars"))
+            .map(|s| s.to_string());
+        let style = NSScroller::preferredScrollerStyle(mtm);
+        let jump_to_click = defaults.boolForKey(&NSString::from_str("AppleScrollerPagingBehavior"));
+        SystemScrollBars {
+            bars: parse_show_scroll_bars(pref.as_deref()),
+            scroller_overlay: style == NSScrollerStyle::Overlay,
+            jump_to_click,
         }
     }
 
     pub(super) fn watch() {
         thread_local! { static WATCHING: Cell<bool> = const { Cell::new(false) }; }
-        if MainThreadMarker::new().is_none() || WATCHING.replace(true) {
+        let Some(mtm) = MainThreadMarker::new() else {
+            return;
+        };
+        if WATCHING.replace(true) {
             return;
         }
-        *CURRENT.lock().unwrap_or_else(|e| e.into_inner()) = Some(read());
-        let block = block2::RcBlock::new(|_: *mut AnyObject| {
-            *CURRENT.lock().unwrap_or_else(|e| e.into_inner()) = Some(read());
-            // SAFETY: main thread (the observer has no queue, and AppKit posts this there);
-            // `windows` is an NSArray of NSWindow, each with a content view or nil.
-            unsafe {
-                let app: *mut AnyObject = msg_send![class!(NSApplication), sharedApplication];
-                let windows: *mut AnyObject = msg_send![app, windows];
-                let count: usize = msg_send![windows, count];
-                for i in 0..count {
-                    let window: *mut AnyObject = msg_send![windows, objectAtIndex: i];
-                    let view: *mut AnyObject = msg_send![window, contentView];
-                    if !view.is_null() {
-                        let _: () = msg_send![view, setNeedsDisplay: Bool::YES];
-                    }
+        *CURRENT.lock().unwrap_or_else(|e| e.into_inner()) = Some(read(mtm));
+        let block = block2::RcBlock::new(|_: NonNull<NSNotification>| {
+            let Some(mtm) = MainThreadMarker::new() else {
+                return;
+            };
+            *CURRENT.lock().unwrap_or_else(|e| e.into_inner()) = Some(read(mtm));
+            for window in NSApplication::sharedApplication(mtm).windows().iter() {
+                if let Some(view) = window.contentView() {
+                    view.setNeedsDisplay(true);
                 }
             }
         });
-        // SAFETY: main thread; the observer lives for the process, so its token is leaked.
-        unsafe {
-            let center: Retained<AnyObject> = msg_send![class!(NSNotificationCenter), defaultCenter];
-            let name = NSString::from_str("NSPreferredScrollerStyleDidChangeNotification");
-            let token: Option<Retained<AnyObject>> = msg_send![
-                &*center,
-                addObserverForName: &*name,
-                object: std::ptr::null::<AnyObject>(),
-                queue: std::ptr::null::<AnyObject>(),
-                usingBlock: &*block
-            ];
-            std::mem::forget(token);
-        }
+        let center = NSNotificationCenter::defaultCenter();
+        // SAFETY: `NSPreferredScrollerStyleDidChangeNotification` is an immutable AppKit constant;
+        // nil object/queue observes synchronously and `block` checks `MainThreadMarker` and owns
+        // no non-`Send` state. The observer lives for the process, so its token is leaked.
+        let token = unsafe {
+            center.addObserverForName_object_queue_usingBlock(
+                Some(NSPreferredScrollerStyleDidChangeNotification),
+                None,
+                None,
+                &block,
+            )
+        };
+        std::mem::forget(token);
     }
 }
 
