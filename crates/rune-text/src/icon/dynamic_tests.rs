@@ -206,7 +206,7 @@ fn clear_retain_trim_hysteresis_and_generation_monotonicity() {
         shrink_min_capacity: 8,
     });
     let mut ids = Vec::new();
-    for i in 0..128 {
+    for i in 0..128usize {
         let name = if i.is_multiple_of(2) {
             format!("plugin-a/{i}")
         } else {
@@ -308,7 +308,7 @@ fn text_system_dynamic_icons_skip_disk_mask_cache_and_bound_derived_caches() {
     }
 
     // Dynamic kind classifications stay strictly bounded across churn.
-    for i in 0..1400 {
+    for i in 0..1400usize {
         let ic = OwnedIcon::from_parts(format!("churn-{i}"), 16.0, CHECK_BODY);
         let _ = text.icon_kind_source(&IconSource::from(ic));
         if i.is_multiple_of(300) {

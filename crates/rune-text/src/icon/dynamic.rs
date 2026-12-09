@@ -14,7 +14,7 @@ use rune_image::{SanitizedSvg, SvgDiagnostic, SvgLimits, admit_icon_svg, sanitiz
 mod cache;
 
 #[cfg(test)]
-pub(super) use cache::DYNAMIC_ICONS_GAUGE;
+use cache::DYNAMIC_ICONS_GAUGE;
 pub use cache::{DynamicIconCache, DynamicIconError, DynamicIconId, DynamicIconLimits};
 
 use super::Icon;
