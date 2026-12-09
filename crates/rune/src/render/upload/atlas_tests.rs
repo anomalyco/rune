@@ -14,7 +14,15 @@ fn outlined(atlas: &mut crate::text::Atlas) {
     atlas.outlines = OutlineStore::from_texels(vec![[0; 4]; WIDTH as usize]);
 }
 
+/// Bytes `Staging::write_texture_rect` charges for a `w × h` R8 rect: exact when direct
+/// texture writes ran (`now.direct > before.direct`), otherwise rows padded to 256 B.
+fn staged_rect_bytes(w: u64, h: u64, direct: bool) -> u64 {
+    let row = if direct { w } else { w.next_multiple_of(u64::from(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT)) };
+    row * h
+}
+
 /// Page `texture`'s texels, `ATLAS_SIZE` bytes a row.
+#[cfg(not(target_arch = "wasm32"))]
 fn read_page(device: &wgpu::Device, queue: &wgpu::Queue, texture: &wgpu::Texture) -> Vec<u8> {
     let rows = texture.height();
     let buffer = device.create_buffer(&wgpu::BufferDescriptor {
@@ -42,6 +50,7 @@ fn read_page(device: &wgpu::Device, queue: &wgpu::Queue, texture: &wgpu::Texture
 }
 
 /// The GPU page and the atlas's reconstructed alpha page hold the same texels for every placed row.
+#[cfg(not(target_arch = "wasm32"))]
 fn assert_page_matches(device: &wgpu::Device, queue: &wgpu::Queue, texture: &wgpu::Texture, atlas: &crate::text::Atlas, page: usize, what: &str) {
     let rows = atlas.page_rows(page) as usize * ATLAS_SIZE as usize;
     let gpu = read_page(device, queue, texture);
@@ -74,7 +83,10 @@ fn a_small_icon_update_uploads_only_its_rectangle() {
     assert!(uploaded < full_rows, "a localized icon sends {uploaded} bytes, not {rows} full rows ({full_rows})");
 
     renderer.submit_uploads();
-    assert_page_matches(device, queue, &renderer.atlas, &text.atlas, 0, "two icons");
+    #[cfg(not(target_arch = "wasm32"))]
+    if gpu.backend() != wgpu::Backend::Noop {
+        assert_page_matches(device, queue, &renderer.atlas, &text.atlas, 0, "two icons");
+    }
 }
 
 /// The first page grows while the second holds a tall icon: only page 0's rows go up again, page
@@ -109,7 +121,8 @@ fn a_page_zero_growth_resends_that_page_only() {
     assert_eq!(text.atlas.backing(), crate::text::AtlasBacking::Gpu);
     assert!(text.atlas.data.is_empty() && text.atlas.pages[0].data.is_empty(), "flat CPU shadows stay dropped");
     let uploaded = now.bytes - before.bytes;
-    let expected_icon_bytes = (1044u64 + 4) * (1044u64 + 4);
+    let direct = now.direct > before.direct;
+    let expected_icon_bytes = staged_rect_bytes(1044 + 4, 1044 + 4, direct);
     assert_eq!(
         uploaded,
         expected_icon_bytes,
@@ -117,8 +130,11 @@ fn a_page_zero_growth_resends_that_page_only() {
     );
 
     renderer.submit_uploads();
-    assert_page_matches(device, queue, &renderer.atlas, &text.atlas, 0, "page 0 after growth");
-    assert_page_matches(device, queue, &renderer.atlas_pages[0].0, &text.atlas, 1, "page 1 untouched by the growth");
+    #[cfg(not(target_arch = "wasm32"))]
+    if gpu.backend() != wgpu::Backend::Noop {
+        assert_page_matches(device, queue, &renderer.atlas, &text.atlas, 0, "page 0 after growth");
+        assert_page_matches(device, queue, &renderer.atlas_pages[0].0, &text.atlas, 1, "page 1 untouched by the growth");
+    }
 }
 
 /// Secondary glyph atlas pages start at `ATLAS_START_ROWS` (512 KiB) instead of allocating a full
@@ -152,7 +168,8 @@ fn secondary_atlas_page_grows_lazily_without_resending_page_zero() {
     renderer.prepare(device, queue, &mut text.atlas, &[], SIZE);
     let now = renderer.uploads.stats();
     assert_eq!(renderer.atlas_pages[0].0.height(), ATLAS_START_ROWS * 2, "page 1 doubled to 512 rows");
-    let expected_page1_bytes = (160u64 + 4) * (160u64 + 4) + (300u64 + 4) * (300u64 + 4);
+    let direct = now.direct > before.direct;
+    let expected_page1_bytes = staged_rect_bytes(160 + 4, 160 + 4, direct) + staged_rect_bytes(300 + 4, 300 + 4, direct);
     assert_eq!(
         now.bytes - before.bytes,
         expected_page1_bytes,
@@ -160,8 +177,10 @@ fn secondary_atlas_page_grows_lazily_without_resending_page_zero() {
     );
 
     renderer.submit_uploads();
-    assert_page_matches(device, queue, &renderer.atlas, &text.atlas, 0, "page 0 untouched by page 1 growth");
-    assert_page_matches(device, queue, &renderer.atlas_pages[0].0, &text.atlas, 1, "page 1 after lazy growth");
+    if gpu.backend() != wgpu::Backend::Noop {
+        assert_page_matches(device, queue, &renderer.atlas, &text.atlas, 0, "page 0 untouched by page 1 growth");
+        assert_page_matches(device, queue, &renderer.atlas_pages[0].0, &text.atlas, 1, "page 1 after lazy growth");
+    }
 }
 
 /// Visible idle rest (`give_back(false)`) frees `Uploads::atlas_rect` scratch memory, and a
@@ -257,8 +276,11 @@ fn direct_dirty_mutation_uploads_full_width_pixels() {
     let uploaded = renderer.uploads.stats().bytes - before;
     assert_eq!(uploaded, u64::from(ATLAS_SIZE), "direct dirty row uploads full width");
     renderer.submit_uploads();
-    let gpu_px = read_page(device, queue, &renderer.atlas);
-    assert_eq!(gpu_px[50 * ATLAS_SIZE as usize + 500], 231, "column 500 reached GPU page");
+    #[cfg(not(target_arch = "wasm32"))]
+    if gpu.backend() != wgpu::Backend::Noop {
+        let gpu_px = read_page(device, queue, &renderer.atlas);
+        assert_eq!(gpu_px[50 * ATLAS_SIZE as usize + 500], 231, "column 500 reached GPU page");
+    }
 }
 
 /// A fresh renderer's first upload of a small icon sends only its narrow rectangle, not full rows.
@@ -342,7 +364,10 @@ fn fill_masks_tracks_dirty_rect_for_sub_rect_and_byte_exact_handover() {
         "handover sends sub-rect ({atlas_bytes} bytes), not {rows} full rows ({full_rows})",
     );
     renderer.submit_uploads();
-    assert_page_matches(device, queue, &renderer.atlas, &hand.atlas, 0, "cpu_boot handover (icon + fill_masks)");
+    #[cfg(not(target_arch = "wasm32"))]
+    if gpu.backend() != wgpu::Backend::Noop {
+        assert_page_matches(device, queue, &renderer.atlas, &hand.atlas, 0, "cpu_boot handover (icon + fill_masks)");
+    }
 
     // 3. Handover to a brand-new `Renderer::new` (no prior `warm_frame`) with overflow onto page 1
     // (two tall icons fill page 0, then `fill_masks` writes glyphs onto page 1) also lands
@@ -362,8 +387,11 @@ fn fill_masks_tracks_dirty_rect_for_sub_rect_and_byte_exact_handover() {
     let mut fresh = Renderer::new(device, OFFSCREEN_FORMAT);
     fresh.prepare(device, queue, &mut multi.atlas, &[], SIZE);
     fresh.submit_uploads();
-    assert_page_matches(device, queue, &fresh.atlas, &multi.atlas, 0, "fresh handover page 0");
-    assert_page_matches(device, queue, &fresh.atlas_pages[0].0, &multi.atlas, 1, "fresh handover page 1");
+    #[cfg(not(target_arch = "wasm32"))]
+    if gpu.backend() != wgpu::Backend::Noop {
+        assert_page_matches(device, queue, &fresh.atlas, &multi.atlas, 0, "fresh handover page 0");
+        assert_page_matches(device, queue, &fresh.atlas_pages[0].0, &multi.atlas, 1, "fresh handover page 1");
+    }
 }
 
 /// Explicit `Atlas::dirty` rows with no shelf placement survive Windfoil texture replacement
@@ -426,6 +454,7 @@ fn gpu_prepare_drops_flat_cpu_page_shadows_and_survives_invalidate() {
     assert!(text.atlas.data.is_empty() && text.atlas.data.capacity() == 0);
     renderer.prepare(device, queue, &mut text.atlas, &[], SIZE);
     renderer.submit_uploads();
+    #[cfg(not(target_arch = "wasm32"))]
     if gpu.backend() != wgpu::Backend::Noop {
         assert_page_matches(device, queue, &renderer.atlas, &text.atlas, 0, "incremental GPU-backed upload");
     }
@@ -437,6 +466,7 @@ fn gpu_prepare_drops_flat_cpu_page_shadows_and_survives_invalidate() {
     recovered.prepare(device, queue, &mut text.atlas, &[], SIZE);
     recovered.submit_uploads();
     assert!(text.atlas.data.is_empty() && text.atlas.data.capacity() == 0);
+    #[cfg(not(target_arch = "wasm32"))]
     if gpu.backend() != wgpu::Backend::Noop {
         assert_page_matches(device, queue, &recovered.atlas, &text.atlas, 0, "recovered after invalidate");
     }

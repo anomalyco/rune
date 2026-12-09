@@ -52,7 +52,9 @@ fn reserve_never_allocates_cpu_page_shadow_even_across_overflow_pages() {
         "overflow page CPU shadows stay 0 B",
     );
     assert_eq!(atlas.cpu_bytes(), 0);
-    assert_eq!(atlas.gauge.bytes(), 0);
+    if procwatch::gauges_enabled() {
+        assert_eq!(atlas.gauge.bytes(), 0);
+    }
 }
 
 #[test]
@@ -81,7 +83,9 @@ fn release_cpu_pages_drops_flat_shadows_and_migrates_live_masks() {
         "migrated sparse bytes stay tiny: {} B (down from {cpu_before} B)",
         atlas.cpu_bytes(),
     );
-    assert_eq!(atlas.gauge.bytes(), atlas.cpu_bytes());
+    if procwatch::gauges_enabled() {
+        assert_eq!(atlas.gauge.bytes(), atlas.cpu_bytes());
+    }
 
     let reconstructed = atlas.read_page_alpha(0);
     let rows = atlas.page_rows(0) as usize * ATLAS_SIZE as usize;
@@ -231,7 +235,9 @@ fn gpu_backed_copy_glyph_mask_evict_and_release_masks_recover_cleanly() {
     // Evicting page 0 drops sparse bytes and gauge to 0 immediately.
     atlas.evict_page(0);
     assert_eq!(atlas.cpu_bytes(), 0);
-    assert_eq!(atlas.gauge.bytes(), 0);
+    if procwatch::gauges_enabled() {
+        assert_eq!(atlas.gauge.bytes(), 0);
+    }
 
     // Re-populating and calling release_masks frees everything and resets backing to Cpu.
     assert!(atlas.put(8, 8, &[9u8; 64], 0, 0).is_some());
@@ -239,7 +245,9 @@ fn gpu_backed_copy_glyph_mask_evict_and_release_masks_recover_cleanly() {
     atlas.release_masks();
     assert_eq!(atlas.backing(), AtlasBacking::Cpu);
     assert_eq!(atlas.cpu_bytes(), 0);
-    assert_eq!(atlas.gauge.bytes(), 0);
+    if procwatch::gauges_enabled() {
+        assert_eq!(atlas.gauge.bytes(), 0);
+    }
 }
 
 #[test]
@@ -253,4 +261,47 @@ fn external_direct_data_page_is_preserved_across_release_cpu_pages() {
     atlas.release_cpu_pages();
     assert_eq!(atlas.data.len(), len, "external-only page shadow must not be dropped");
     assert_eq!(atlas.data[10 * ATLAS_SIZE as usize + 5], 240);
+}
+
+#[test]
+fn set_backing_cpu_materializes_sparse_pages_and_mixed_external_writes_preserve_sparse_masks() {
+    let mut atlas = Atlas::new();
+    atlas.release_cpu_pages();
+    let icon_a = vec![111u8; 16];
+    let (slot, _) = atlas.put_bordered(4, &icon_a).expect("bordered icon in Gpu mode");
+    let mut scratch = Vec::new();
+    atlas.drain_sparse_uploads(0, false, &mut scratch, |_, _, _, _, _| {});
+    assert!(atlas.data.is_empty());
+
+    // 1. set_backing(Cpu) materializes sparse masks back into flat page.data (CPU fallback path).
+    atlas.set_backing(AtlasBacking::Cpu);
+    assert_eq!(atlas.backing(), AtlasBacking::Cpu);
+    assert!(!atlas.data.is_empty());
+    assert!(!atlas.has_sparse_masks(0));
+    let px = ((slot.y + 1) * ATLAS_SIZE + slot.x + 1) as usize;
+    assert_eq!(&atlas.data[px..px + 4], &[111u8; 4]);
+
+    // 2. Back to Gpu, resend + drain clears resent_by_atlas, then external page.data write preserves
+    //    existing sparse masks AND merges any pending sparse mask without sticking page_needs_upload.
+    atlas.set_backing(AtlasBacking::Gpu);
+    atlas.resend_page(0);
+    atlas.drain_sparse_uploads(0, false, &mut scratch, |_, _, _, _, _| {});
+    assert!(!atlas.sparse.resent_by_atlas, "drain_sparse_uploads clears resent_by_atlas");
+
+    let pending_glyph = atlas.put(4, 4, &[77u8; 16], 0, 0).expect("pending sparse glyph");
+    atlas.data.resize((ATLAS_SIZE * 64) as usize, 0);
+    atlas.data[50 * ATLAS_SIZE as usize + 500] = 231;
+    atlas.dirty = Some((50, 51));
+
+    let rect = atlas.take_dirty_rect(0).expect("dirty rect covers external + pending sparse");
+    assert_eq!(rect.0, 0);
+    assert_eq!(rect.2, ATLAS_SIZE);
+    assert!(rect.3 >= 51);
+    assert!(!atlas.page_needs_upload(0), "pending sparse queue cleared when merged into page.data");
+    assert_eq!(&atlas.data[px..px + 4], &[111u8; 4], "resident sparse icon preserved in page.data");
+    let g_px = (pending_glyph.y * ATLAS_SIZE + pending_glyph.x) as usize;
+    assert_eq!(&atlas.data[g_px..g_px + 4], &[77u8; 4], "pending sparse glyph merged into page.data");
+    assert_eq!(atlas.data[50 * ATLAS_SIZE as usize + 500], 231, "external row 50 write preserved");
+    atlas.release_cpu_pages();
+    assert!(!atlas.data.is_empty(), "external_data latched after non-atlas dirty edit");
 }

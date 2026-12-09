@@ -368,6 +368,9 @@ impl Atlas {
     /// known.
     #[doc(hidden)]
     pub fn take_dirty_rect(&mut self, page: usize) -> Option<(u32, u32, u32, u32)> {
+        if self.page_data(page).is_some_and(|d| !d.is_empty()) {
+            self.merge_sparse_into_cpu_page(page);
+        }
         let (data_non_empty, dirty, dirty_rect, shelf, sparse) = if page == 0 {
             (!self.data.is_empty(), &mut self.dirty, &mut self.dirty_rect, &mut self.shelf, &mut self.sparse)
         } else {
@@ -708,6 +711,7 @@ impl Atlas {
             data[bot_row + x0..bot_row + x1].fill(0);
             sparse.record_cpu_slot(ax, ay, w, h, false);
             mark_dirty(dirty, dirty_rect, (x0 as u32, y0, x1 as u32, y1));
+            self.sync_gauge();
         }
         self.rasterized += 1;
         self.touch(page as u16, w * h);
@@ -733,6 +737,7 @@ impl Atlas {
         if record_cpu {
             if page == 0 { self.sparse.record_cpu_slot(ax, ay, px, px, true); }
             else { self.pages[page - 1].sparse.record_cpu_slot(ax, ay, px, px, true); }
+            self.sync_gauge();
         }
         self.write_bordered_pixels(slot, px, cov);
         self.touch(slot.page, side * side);

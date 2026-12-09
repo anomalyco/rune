@@ -57,7 +57,9 @@ fn shrink_map<K: Eq + std::hash::Hash, V, S: std::hash::BuildHasher>(
 impl Atlas {
     #[inline]
     pub(super) fn sync_gauge(&mut self) {
-        self.gauge.set(self.cpu_bytes());
+        if procwatch::gauges_enabled() {
+            self.gauge.set(self.cpu_bytes());
+        }
     }
 
     /// Shrinks post-eviction glyph atlas CPU shadow buffers, lookup tables, fill queues, and the

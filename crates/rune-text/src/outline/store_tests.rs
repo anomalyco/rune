@@ -205,8 +205,8 @@ fn bounded_chunk_growth_avoids_geometric_doubling_and_trim_unused_reclaims_spare
         bbox: [0.0; 4],
         upem: 1000.0,
     };
-    // Push 65 rows (1,040 KiB of texels): bounded 4-row growth keeps capacity <= 68 rows
-    // instead of Vec's 2x doubling to 128 rows (2 MiB).
+    // Push 65 rows (1,040 KiB of texels): bounded proportional growth (+25%, clamped 4..=64 rows)
+    // stays well below Vec's 2x doubling to 128 rows (2 MiB).
     for i in 0..65u32 {
         assert!(matches!(
             store.glyph(key(1000 + i), || Some(Built { texels: one_row.texels.clone(), ..one_row })),
@@ -215,9 +215,10 @@ fn bounded_chunk_growth_avoids_geometric_doubling_and_trim_unused_reclaims_spare
     }
     let rows = store.rows() as usize;
     assert_eq!(rows, 66);
+    let max_rows = rows + (rows / 4).clamp(OUTLINE_GROW_ROWS, OUTLINE_MAX_GROW_ROWS) + 1;
     assert!(
-        store.texels.capacity() <= (rows + OUTLINE_GROW_ROWS) * WIDTH as usize,
-        "bounded chunk growth must not 2x-double past 64 KiB slack: cap={} rows={rows}",
+        store.texels.capacity() <= max_rows * WIDTH as usize,
+        "proportional bounded growth must cap spare capacity <= 25%: cap={} rows={rows}",
         store.texels.capacity(),
     );
     assert_eq!(store.gauge.bytes(), store.texels.capacity() * std::mem::size_of::<[u32; 4]>());
@@ -288,4 +289,15 @@ fn drain_dirty_rects_uploads_exact_sub_row_and_multi_row_deltas() {
     });
     assert!(!rects.is_empty());
     assert_eq!(&gpu[..store.used_texels().len()], store.used_texels());
+
+    // 4. Unpadded partial-row from_texels rounds rows() up and never panics in take_dirty/drain.
+    let mut partial = OutlineStore::from_texels(vec![[9, 8, 7, 6]; 50]);
+    assert_eq!(partial.rows(), 1, "50 texels needs 1 texture row");
+    partial.invalidate();
+    let mut partial_rects = Vec::new();
+    partial.drain_dirty_rects(|x, y, w, h, b| partial_rects.push((x, y, w, h, b.len())));
+    assert_eq!(partial_rects, vec![(0, 0, 50, 1, 50 * 16)]);
+    partial.invalidate();
+    let (y0, bytes) = partial.take_dirty().expect("partial take_dirty");
+    assert_eq!((y0, bytes.len()), (0, 50 * 16));
 }

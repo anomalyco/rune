@@ -247,6 +247,7 @@ impl Renderer {
         scratch: &mut Vec<u8>,
     ) {
         if atlas.page_data(page).is_some_and(|d| !d.is_empty()) {
+            atlas.merge_sparse_into_cpu_page(page);
             if let Some(rect) = atlas.take_dirty_rect(page) {
                 atlas.rows_uploaded(page, (rect.1, rect.3));
                 let data = atlas.page_data(page).unwrap_or(&[]);
@@ -256,6 +257,9 @@ impl Renderer {
             atlas.drain_sparse_uploads(page, force_full, scratch, |x, y, w, h, bytes| {
                 staging.write_texture_rect(texture, x, y, w, h, bytes);
             });
+        }
+        if scratch.capacity() > RECT_GATHER_MAX {
+            *scratch = Vec::new();
         }
     }
 

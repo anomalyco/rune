@@ -67,19 +67,20 @@ impl SparseEntry {
     }
 
     #[inline]
+    fn inner_origin(self) -> (u16, u16) {
+        if self.bordered { (self.x + 1, self.y + 1) } else { (self.x, self.y) }
+    }
+
+    #[inline]
     fn slice<'a>(self, slab: &'a [u8]) -> &'a [u8] {
         let start = self.off as usize;
         &slab[start..start + self.len()]
     }
 
     #[inline]
-    fn matches_inner(self, x: u32, y: u32, w: u32, h: u32) -> bool {
-        let (ix, iy) = if self.bordered {
-            (u32::from(self.x) + 1, u32::from(self.y) + 1)
-        } else {
-            (u32::from(self.x), u32::from(self.y))
-        };
-        ix == x && iy == y && u32::from(self.w) == w && u32::from(self.h) == h
+    fn upload_rows(self) -> (u32, u32) {
+        let pad: u32 = if self.bordered { 3 } else { 1 };
+        (u32::from(self.y) - 1, (u32::from(self.y) + u32::from(self.h) + pad).min(ATLAS_SIZE))
     }
 }
 
@@ -89,6 +90,8 @@ pub(super) struct SparsePage {
     entries: Vec<SparseEntry>,
     slab: Vec<u8>,
     pending: Vec<u32>,
+    /// O(1) lookup from inner mask origin `(ix, iy)` to entry index in `entries`.
+    index: crate::FxHashMap<(u16, u16), u32>,
     /// True when the page's full sparse contents must be uploaded on the next GPU pass (new or
     /// grown texture, `invalidate()`, `resend_page()`, or `resend_rows()`).
     pub(super) full_resend: bool,
@@ -109,6 +112,7 @@ impl SparsePage {
         self.slab.capacity()
             .saturating_add(self.entries.capacity().saturating_mul(size_of::<SparseEntry>()))
             .saturating_add(self.pending.capacity().saturating_mul(size_of::<u32>()))
+            .saturating_add(self.index.capacity().saturating_mul(size_of::<((u16, u16), u32)>()))
             .saturating_add(self.cpu_slots.capacity().saturating_mul(size_of::<CpuSlot>()))
     }
 
@@ -126,6 +130,7 @@ impl SparsePage {
         self.entries = Vec::new();
         self.slab = Vec::new();
         self.pending = Vec::new();
+        self.index = Default::default();
         self.cpu_slots = Vec::new();
         self.full_resend = false;
         self.resent_by_atlas = false;
@@ -167,22 +172,25 @@ impl SparsePage {
             if w == 0 || h == 0 || ix + w > stride || iy + h > max_rows {
                 continue;
             }
-            if let Some(existing) = self.entries.iter().rposition(|e| {
-                e.x == s.x && e.y == s.y && e.w == s.w && e.h == s.h && e.bordered == s.bordered
-            }) {
-                let off = self.entries[existing].off as usize;
-                for row in 0..h {
-                    let src = (iy + row) * stride + ix;
-                    let dst = off + row * w;
-                    self.slab[dst..dst + w].copy_from_slice(&data[src..src + w]);
+            let key = (ix as u16, iy as u16);
+            if let Some(&existing) = self.index.get(&key) {
+                let e = self.entries[existing as usize];
+                if e.x == s.x && e.y == s.y && e.w == s.w && e.h == s.h && e.bordered == s.bordered {
+                    let off = e.off as usize;
+                    for row in 0..h {
+                        let src = (iy + row) * stride + ix;
+                        let dst = off + row * w;
+                        self.slab[dst..dst + w].copy_from_slice(&data[src..src + w]);
+                    }
+                    continue;
                 }
-                continue;
             }
             let off = self.slab.len() as u32;
             for row in 0..h {
                 let src = (iy + row) * stride + ix;
                 self.slab.extend_from_slice(&data[src..src + w]);
             }
+            let idx = self.entries.len() as u32;
             self.entries.push(SparseEntry {
                 x: s.x,
                 y: s.y,
@@ -192,6 +200,7 @@ impl SparsePage {
                 pending: false,
                 off,
             });
+            self.index.insert(key, idx);
         }
     }
 
@@ -202,7 +211,7 @@ impl SparsePage {
         let off = self.slab.len() as u32;
         self.slab.extend_from_slice(&src[..len]);
         let idx = self.entries.len() as u32;
-        self.entries.push(SparseEntry {
+        let entry = SparseEntry {
             x: x as u16,
             y: y as u16,
             w: w as u16,
@@ -210,7 +219,9 @@ impl SparsePage {
             bordered,
             pending: true,
             off,
-        });
+        };
+        self.index.insert(entry.inner_origin(), idx);
+        self.entries.push(entry);
         self.pending.push(idx);
     }
 
@@ -219,18 +230,20 @@ impl SparsePage {
     pub(super) fn update_bordered(&mut self, x: u32, y: u32, px: u32, cov: &[u8]) {
         let len = (px as usize) * (px as usize);
         debug_assert!(cov.len() >= len);
-        if let Some(idx) = self.entries.iter().rposition(|e| {
-            e.bordered && u32::from(e.x) == x && u32::from(e.y) == y && u32::from(e.w) == px && u32::from(e.h) == px
-        }) {
-            let off = self.entries[idx].off as usize;
-            self.slab[off..off + len].copy_from_slice(&cov[..len]);
-            if !self.entries[idx].pending {
-                self.entries[idx].pending = true;
-                self.pending.push(idx as u32);
+        let key = ((x + 1) as u16, (y + 1) as u16);
+        if let Some(&idx) = self.index.get(&key) {
+            let e = &mut self.entries[idx as usize];
+            if e.bordered && u32::from(e.x) == x && u32::from(e.y) == y && u32::from(e.w) == px && u32::from(e.h) == px {
+                let off = e.off as usize;
+                self.slab[off..off + len].copy_from_slice(&cov[..len]);
+                if !e.pending {
+                    e.pending = true;
+                    self.pending.push(idx);
+                }
+                return;
             }
-        } else {
-            self.push(x, y, px, px, true, cov);
         }
+        self.push(x, y, px, px, true, cov);
     }
 
     /// Drains pending or full-page uploads into `upload(x, y, w, h, bytes)`, releasing the
@@ -260,11 +273,62 @@ impl SparsePage {
     }
 
     pub(super) fn find_mask(&self, x: u32, y: u32, w: u32, h: u32) -> Option<&[u8]> {
-        self.entries
-            .iter()
-            .rev()
-            .find(|e| e.matches_inner(x, y, w, h))
-            .map(|e| e.slice(&self.slab))
+        let &idx = self.index.get(&(u16::try_from(x).ok()?, u16::try_from(y).ok()?))?;
+        let e = self.entries[idx as usize];
+        (u32::from(e.w) == w && u32::from(e.h) == h).then(|| e.slice(&self.slab))
+    }
+
+    /// Blits every live sparse mask into flat `data` (skipping rows inside `skip_rows` so an
+    /// external caller's pending rows are never overwritten), records their `cpu_slots`, clears
+    /// sparse storage and `pending`, and returns the union row band of any masks that were
+    /// still pending GPU upload.
+    pub(super) fn merge_into_cpu_data(
+        &mut self,
+        data: &mut Vec<u8>,
+        skip_rows: Option<(u32, u32)>,
+    ) -> Option<(u32, u32)> {
+        self.full_resend = false;
+        self.pending = Vec::new();
+        self.index = Default::default();
+        let entries = std::mem::take(&mut self.entries);
+        let slab = std::mem::take(&mut self.slab);
+        if entries.is_empty() {
+            return None;
+        }
+        let max_y1 = entries.iter().map(|e| e.upload_rows().1).max().unwrap_or(0);
+        if max_y1 > 0 {
+            super::trim::ensure_rows(data, max_y1);
+        }
+        let stride = ATLAS_SIZE as usize;
+        let max_rows = (data.len() / stride) as u32;
+        let skipped = |y: u32| skip_rows.is_some_and(|(a, b)| y >= a && y < b);
+        let mut pending_rows = None;
+        for e in entries {
+            self.cpu_slots.push(CpuSlot { x: e.x, y: e.y, w: e.w, h: e.h, bordered: e.bordered });
+            if e.pending {
+                pending_rows = union_rows(pending_rows, Some(e.upload_rows()));
+            }
+            let (ax, ay, w, h) = (u32::from(e.x), u32::from(e.y), u32::from(e.w), u32::from(e.h));
+            let pad: u32 = if e.bordered { 2 } else { 1 };
+            let x0 = (ax - 1) as usize;
+            let x1 = (ax + w + pad * 2 - 1) as usize;
+            let (y_top, y_bot) = (ay - 1, (ay + h + pad * 2 - 1).min(max_rows));
+            for gy in y_top..y_bot {
+                if skipped(gy) { continue; }
+                let row_start = gy as usize * stride;
+                data[row_start + x0..row_start + x1].fill(0);
+            }
+            let (ix, iy) = if e.bordered { (ax + 1, ay + 1) } else { (ax, ay) };
+            let src = e.slice(&slab);
+            let (w_u, h_u) = (w as usize, h as usize);
+            for row in 0..h_u {
+                let gy = iy + row as u32;
+                if gy >= max_rows || skipped(gy) { continue; }
+                let dst = gy as usize * stride + ix as usize;
+                data[dst..dst + w_u].copy_from_slice(&src[row * w_u..(row + 1) * w_u]);
+            }
+        }
+        pending_rows
     }
 
     pub(super) fn blit_into(&self, out: &mut [u8]) {
@@ -293,6 +357,7 @@ impl SparsePage {
             if self.entries.capacity() > 0 { self.entries = Vec::new(); }
             if self.slab.capacity() > 0 { self.slab = Vec::new(); }
             if self.pending.capacity() > 0 { self.pending = Vec::new(); }
+            if self.index.capacity() > 0 { self.index = Default::default(); }
             return;
         }
         if self.pending.is_empty() && self.pending.capacity() > 0 {
@@ -305,6 +370,10 @@ impl SparsePage {
         let entries_keep = self.entries.len().saturating_mul(2).max(32);
         if self.entries.capacity() > entries_keep {
             self.entries.shrink_to(entries_keep);
+        }
+        let idx_keep = self.index.len().saturating_mul(2).max(32);
+        if self.index.capacity() > idx_keep {
+            self.index.shrink_to(idx_keep);
         }
     }
 }
@@ -429,7 +498,48 @@ impl Atlas {
         let bot = (y + h) as usize * ATLAS_SIZE as usize;
         data[bot + x0..bot + x1].fill(0);
         sparse.record_cpu_slot(x, y, w, h, false);
+        self.sync_gauge();
         self.mark_dirty_rect(page, (x - 1, y - 1, x + w + 1, y + h + 1));
+    }
+
+    /// Switches between flat CPU page shadows ([`AtlasBacking::Cpu`]) and compact GPU-backed
+    /// sparse storage ([`AtlasBacking::Gpu`]). Switching back to `Cpu` materializes any live
+    /// sparse masks into `page.data` so the CPU painter can borrow them directly.
+    #[doc(hidden)]
+    pub fn set_backing(&mut self, backing: AtlasBacking) {
+        match backing {
+            AtlasBacking::Gpu => self.release_cpu_pages(),
+            AtlasBacking::Cpu => {
+                self.backing = AtlasBacking::Cpu;
+                for page in 0..self.page_count() {
+                    self.merge_sparse_into_cpu_page(page);
+                }
+                self.sync_gauge();
+            }
+        }
+    }
+
+    /// Blits any live sparse masks on `page` into `page.data` (preserving pending external dirty
+    /// rows) and clears sparse storage so mixed external/CPU writes never lose resident masks or
+    /// leave stale `pending` uploads behind.
+    #[doc(hidden)]
+    pub fn merge_sparse_into_cpu_page(&mut self, page: usize) {
+        let (data, dirty, dirty_rect, sparse) = if page == 0 {
+            (&mut self.data, &mut self.dirty, &mut self.dirty_rect, &mut self.sparse)
+        } else if let Some(p) = self.pages.get_mut(page - 1) {
+            (&mut p.data, &mut p.dirty, &mut p.dirty_rect, &mut p.sparse)
+        } else {
+            return;
+        };
+        if !sparse.has_masks() && !sparse.has_pending_work() {
+            return;
+        }
+        let skip = (!data.is_empty()).then(|| clamp_rows(*dirty)).flatten();
+        if let Some(pending_rows) = sparse.merge_into_cpu_data(data, skip) {
+            *dirty = union_rows(*dirty, Some(pending_rows));
+            *dirty_rect = None;
+        }
+        self.sync_gauge();
     }
 
     /// Migrates all non-external pages to [`AtlasBacking::Gpu`] and drops their flat `2048 × H`
@@ -480,6 +590,7 @@ impl Atlas {
         };
         let raw_dirty = dirty.take();
         let tracked = dirty_rect.take();
+        sparse.resent_by_atlas = false;
         let clamped = clamp_rows(raw_dirty);
         if tracked.is_none() && !shelf.non_empty() {
             shelf.evicted = false;

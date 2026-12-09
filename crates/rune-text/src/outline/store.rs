@@ -23,8 +23,10 @@ static OUTLINE_GAUGE: procwatch::Gauge = procwatch::Gauge::heap("rune.text.outli
 pub const WIDTH: u32 = 1024;
 /// Rows the store may fill (32 MiB of texels) before it starts again.
 const MAX_ROWS: u32 = 2048;
-/// Bounded growth step (4 rows = 64 KiB) so `texels` avoids 2× geometric `Vec` over-allocation.
+/// Minimum bounded growth headroom (4 rows = 64 KiB) and maximum cap (64 rows = 1 MiB)
+/// so `texels` grows logarithmically without 2× geometric over-allocation.
 const OUTLINE_GROW_ROWS: usize = 4;
+const OUTLINE_MAX_GROW_ROWS: usize = 64;
 /// Hard cap on entries in `OutlineStore::glyphs` (both outlined glyphs and cached `None` misses).
 const MAX_GLYPHS: usize = 32_768;
 /// Cap on cached `None` (empty/failed) entries before pruning them in place without invalidating
@@ -492,9 +494,9 @@ impl OutlineStore {
         if self.used > (self.max_rows * WIDTH) as usize { self.full = true; }
     }
 
-    /// Rows the texture needs.
+    /// Rows the texture needs (rounding up any partial last row from `from_texels`).
     #[doc(hidden)]
-    pub fn rows(&self) -> u32 { (self.texels.len() / WIDTH as usize) as u32 }
+    pub fn rows(&self) -> u32 { (self.texels.len() as u32).div_ceil(WIDTH) }
 
     /// Discards pending dirty tracking without uploading (used when rows exceed a device limit).
     #[doc(hidden)]
@@ -543,8 +545,10 @@ impl OutlineStore {
         let y0 = (start / WIDTH as usize) as u32;
         let y1 = (end as u32).div_ceil(WIDTH).min(self.rows());
         if y1 <= y0 { return None; }
-        let rows = &self.texels[(y0 * WIDTH) as usize..(y1 * WIDTH) as usize];
-        Some((y0, bytemuck::cast_slice(rows)))
+        let start_idx = (y0 * WIDTH) as usize;
+        let end_idx = ((y1 * WIDTH) as usize).min(self.texels.len());
+        if end_idx <= start_idx { return None; }
+        Some((y0, bytemuck::cast_slice(&self.texels[start_idx..end_idx])))
     }
 
     /// Marks every used texel for upload (a new texture or lost staging).
@@ -575,8 +579,15 @@ fn push_texels(
     if end > buf.len() {
         let new_len = end.next_multiple_of(WIDTH as usize);
         if new_len > buf.capacity() {
-            let step = OUTLINE_GROW_ROWS * WIDTH as usize;
-            let target_cap = new_len.next_multiple_of(step).min(limit).max(new_len);
+            let extra = (new_len / 4).clamp(
+                OUTLINE_GROW_ROWS * WIDTH as usize,
+                OUTLINE_MAX_GROW_ROWS * WIDTH as usize,
+            );
+            let target_cap = new_len
+                .saturating_add(extra)
+                .next_multiple_of(WIDTH as usize)
+                .min(limit)
+                .max(new_len);
             buf.reserve_exact(target_cap.saturating_sub(buf.len()));
         }
         buf.resize(new_len, [0; 4]);
