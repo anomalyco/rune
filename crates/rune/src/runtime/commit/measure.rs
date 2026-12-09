@@ -460,6 +460,11 @@ impl Measurement<'_> {
         let fresh_cx = |this: &Self| this.fresh_cx();
         let mut keep_windows = true;
         loop {
+            if self.committing {
+                // Drain queued retained invalidations before `view()` reads state so concurrent
+                // worker invalidations arriving mid-build survive for the next frame.
+                self.retained.clear_pending();
+            }
             let cx = fresh_cx(self);
             let recover = self.panic.enabled();
             let emptied = (cfg!(feature = "hot") || recover).then(|| self.memo.emptied());

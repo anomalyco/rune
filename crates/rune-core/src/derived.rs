@@ -1,10 +1,18 @@
 //! A single, owned cache entry computed from tracked state.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::hash::{Hash, Hasher};
 use std::rc::Rc;
 
 use crate::tracked::{Reads, tracked_reads};
+
+struct DerivedActive<'a>(&'a Cell<bool>);
+
+impl Drop for DerivedActive<'_> {
+    fn drop(&mut self) {
+        self.0.set(false);
+    }
+}
 
 /// A value recomputed only when its key or a [`Tracked`](crate::Tracked) input changes.
 ///
@@ -34,6 +42,7 @@ use crate::tracked::{Reads, tracked_reads};
 /// assert_eq!(&*joined, "Ada / Grace / Linus");
 /// ```
 pub struct Derived<T> {
+    active: Cell<bool>,
     entry: RefCell<Option<Entry<T>>>,
 }
 
@@ -46,7 +55,7 @@ struct Entry<T> {
 impl<T> Derived<T> {
     /// An empty cache. No computation or allocation happens until the first get.
     pub const fn new() -> Self {
-        Self { entry: RefCell::new(None) }
+        Self { active: Cell::new(false), entry: RefCell::new(None) }
     }
 
     /// Reuse the value while every tracked input still holds.
@@ -106,11 +115,34 @@ impl<T> Derived<T> {
         let mut hasher = rustc_hash::FxHasher::default();
         key.hash(&mut hasher);
         let key = hasher.finish();
-        if let Some(entry) = self.entry.try_borrow().expect("Derived re-entered while computing").as_ref()
-            && entry.key == key && !entry.reads.changed()
-        {
-            entry.reads.read();
-            return entry.value.clone();
+        assert!(!self.active.get(), "Derived re-entered while computing");
+        let deps_to_validate = {
+            let borrow = self.entry.try_borrow().expect("Derived re-entered while computing");
+            match borrow.as_ref() {
+                Some(entry) if entry.key == key && !entry.reads.keys_changed() => {
+                    if !entry.reads.has_deps() {
+                        entry.reads.read();
+                        return entry.value.clone();
+                    }
+                    // Release `self.entry` borrow before pull-validating upstream `Selector`s so
+                    // selector re-entry cannot trigger `BorrowMutError`.
+                    Some(entry.reads.clone())
+                }
+                _ => None,
+            }
+        };
+        if let Some(reads) = deps_to_validate {
+            self.active.set(true);
+            let _guard = DerivedActive(&self.active);
+            if !reads.changed() {
+                let borrow = self.entry.try_borrow().expect("Derived re-entered while computing");
+                if let Some(entry) = borrow.as_ref()
+                    && entry.key == key
+                {
+                    entry.reads.read();
+                    return entry.value.clone();
+                }
+            }
         }
         let mut slot = self.entry.try_borrow_mut().expect("Derived re-entered while computing");
         let (value, reads) = tracked_reads(compute);

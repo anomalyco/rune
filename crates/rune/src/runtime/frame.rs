@@ -439,7 +439,7 @@ impl RuntimeCore {
         let settling = self.commit.is_settling();
         let has_scroll_request = tx.scroll_asked() || self.edit.caret_follow;
         let retained_dirty = self.commit.retained.prune_and_has_live();
-        let shifted = !(self.commit.dirty || self.commit.relayout || settling || retained_dirty) && self.virtual_window_changed();
+        let shifted = !(self.commit.dirty || self.commit.relayout || settling) && self.virtual_window_changed();
         // When a scroll request is about to move viewports and nothing else needs a commit,
         // wait for the request so we remount once at the new offset instead of filling the old one.
         let defer_shift = shifted && !ran && !ran_layout && !read_moved && !tx.commit.lands() && has_scroll_request;

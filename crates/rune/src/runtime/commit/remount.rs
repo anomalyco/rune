@@ -56,6 +56,7 @@ impl Measurement<'_> {
                 self.path_ids,
                 self.node_index,
                 self.virtual_items,
+                self.retained,
                 path,
                 v,
             )
@@ -196,6 +197,7 @@ impl Measurement<'_> {
                     self.node_index,
                     self.virtuals,
                     self.virtual_items,
+                    self.retained,
                     path,
                 )
                 .is_none()
@@ -458,7 +460,7 @@ impl Measurement<'_> {
         let (memo, replayed) = memo.finish();
         drop(view_time);
         *self.memo = memo;
-        if nested_virtual {
+        if nested_virtual || replayed.retained_seen {
             self.virtual_items.clear_staged();
             return RemountOutcome::Fallback;
         }

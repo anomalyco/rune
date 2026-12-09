@@ -87,7 +87,8 @@ pub(crate) struct RetainedRegistry {
     pub(crate) path_to_id: HashMap<String, u64>,
     staged: Vec<StagedRegion>,
     env_stamp: Option<EnvStamp>,
-    pub(crate) has_aspect_fit: bool,
+    /// True when the committed tree contains any `aspect_fit` or `anchored_fit` node.
+    pub(crate) has_non_reusable_global: bool,
     pub(crate) has_redacted: bool,
     pub(crate) stats: RetainedStats,
     gauge: procwatch::Lease,
@@ -104,7 +105,7 @@ impl Default for RetainedRegistry {
             path_to_id: HashMap::default(),
             staged: Vec::new(),
             env_stamp: None,
-            has_aspect_fit: false,
+            has_non_reusable_global: false,
             has_redacted: false,
             stats: RetainedStats::default(),
             gauge: procwatch::Lease::empty(&RETAINED_GAUGE),
@@ -236,27 +237,43 @@ impl RetainedRegistry {
         }
     }
 
+    /// Whether any currently mounted region sits at or under `prefix` (`O(1)` when empty).
+    #[inline]
+    pub(crate) fn has_under(&self, prefix: &str) -> bool {
+        if self.path_to_id.is_empty() {
+            return false;
+        }
+        self.path_to_id.keys().any(|p| {
+            p == prefix
+                || p.strip_prefix(prefix)
+                    .is_some_and(|rest| rest.starts_with('/'))
+        })
+    }
+
     fn cache_global_node_flags(&mut self, present_nodes: &[Node]) {
         if self.mounted.is_empty() {
-            self.has_aspect_fit = false;
+            self.has_non_reusable_global = false;
             self.has_redacted = false;
             return;
         }
-        let mut aspect = false;
+        let mut non_reusable = false;
         let mut redacted = false;
         for n in present_nodes {
-            aspect |= n.has_aspect_fit();
+            non_reusable |= n.has_aspect_or_above_fit();
             redacted |= n.text.as_ref().is_some_and(|t| t.redacted);
-            if aspect && redacted {
+            if non_reusable && redacted {
                 break;
             }
         }
-        self.has_aspect_fit = aspect;
+        self.has_non_reusable_global = non_reusable;
         self.has_redacted = redacted;
     }
 
     /// Commits regions staged during a full `Rebuild`, immediately disconnecting any logically
     /// unmounted regions while leaving their visual exit nodes in `Scene`.
+    ///
+    /// Does **not** clear `self.ingress`: pending entries were drained before `view()` ran, so
+    /// concurrent worker invalidations that arrived mid-build remain queued for the next frame.
     pub(crate) fn commit_staged(
         &mut self,
         present_nodes: &[Node],
@@ -280,7 +297,10 @@ impl RetainedRegistry {
             let same_path = prev_entry
                 .as_ref()
                 .is_some_and(|old| old.path == item.path);
-            let generation = hub.mount(self.window_id, same_path, &self.ingress, wake);
+            let Some(generation) = hub.mount(self.window_id, same_path, &self.ingress, wake) else {
+                // Already mounted in another live window: keep first window's mount intact.
+                continue;
+            };
             self.path_to_id.insert(item.path.clone(), item.id);
             self.mounted.insert(
                 item.id,
@@ -308,8 +328,6 @@ impl RetainedRegistry {
             }
         }
 
-        // A full rebuild already rebuilt every mounted region against the latest `&S`.
-        self.ingress.clear();
         self.env_stamp = Some(env_stamp);
         self.cache_global_node_flags(present_nodes);
         self.sync_gauge();
@@ -398,8 +416,14 @@ impl RetainedRegistry {
                     .capacity()
                     .saturating_mul(std::mem::size_of::<StagedRegion>()),
             );
+        for path_key in self.path_to_id.keys() {
+            bytes = bytes.saturating_add(path_key.capacity());
+        }
         for entry in self.mounted.values() {
             bytes = bytes.saturating_add(entry.path.capacity());
+            if let Some(hub) = entry.hub.upgrade() {
+                bytes = bytes.saturating_add(hub.approx_bytes());
+            }
             #[cfg(debug_assertions)]
             {
                 bytes = bytes.saturating_add(

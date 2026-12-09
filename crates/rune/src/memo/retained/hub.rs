@@ -102,12 +102,18 @@ struct CleanupEntry {
     callback: Box<dyn FnOnce() + Send + 'static>,
 }
 
+/// Maximum number of concurrent [`RetainedRegion::on_unmount`](super::RetainedRegion::on_unmount)
+/// cleanups permitted on a single mount generation so long-lived mounts cannot grow without bound.
+pub(crate) const MAX_CLEANUPS_PER_MOUNT: usize = 256;
+
 #[derive(Default)]
 struct HubState {
     phase: MountPhase,
     sink: Option<MountedSink>,
     cleanups: Vec<CleanupEntry>,
     next_cleanup_id: u64,
+    #[cfg(debug_assertions)]
+    warned_dual_window: bool,
 }
 
 pub(crate) struct RegionHub {
@@ -180,17 +186,36 @@ impl RegionHub {
         true
     }
 
+    /// Mounts this hub onto `window_id`. Returns `None` without tearing down the existing owner
+    /// when this region is already actively mounted in a **different** live window (preventing
+    /// cross-window mount ping-pong).
     pub(super) fn mount(
         &self,
         window_id: u64,
         same_path: bool,
         queue: &Arc<IngressQueue>,
         wake: &Arc<crate::live::Wake>,
-    ) -> u64 {
+    ) -> Option<u64> {
         let mut old_sink: Option<MountedSink> = None;
         let mut cleanups: Vec<CleanupEntry> = Vec::new();
         let active_gen = {
             let mut state = lock_unpoisoned(&self.state);
+            if matches!(state.phase, MountPhase::Mounted { .. })
+                && let Some(existing) = state.sink.as_ref()
+                && existing.window_id != window_id
+                && existing.queue.strong_count() > 0
+            {
+                #[cfg(debug_assertions)]
+                if !state.warned_dual_window {
+                    state.warned_dual_window = true;
+                    eprintln!(
+                        "rune: RetainedRegion #{} is already mounted in another live window; \
+                         keeping the first window's mount and rendering normally in the second.",
+                        self.id
+                    );
+                }
+                return None;
+            }
             let same_window = state.sink.as_ref().is_some_and(|s| s.window_id == window_id);
             let event = if same_window && same_path {
                 MountEvent::MountSamePath
@@ -216,13 +241,17 @@ impl RegionHub {
                             queue: Arc::downgrade(queue),
                             wake: Arc::downgrade(wake),
                         });
+                        #[cfg(debug_assertions)]
+                        {
+                            state.warned_dual_window = false;
+                        }
                         self.generation.store(generation, Ordering::Release);
                     }
                 }
             }
             match state.phase {
-                MountPhase::Mounted { generation } => generation,
-                MountPhase::Unmounted { last_gen } => last_gen,
+                MountPhase::Mounted { generation } => Some(generation),
+                MountPhase::Unmounted { .. } => None,
             }
         };
         if let Some(sink) = old_sink
@@ -234,6 +263,12 @@ impl RegionHub {
             (entry.callback)();
         }
         active_gen
+    }
+
+    pub(super) fn approx_bytes(&self) -> usize {
+        let state = lock_unpoisoned(&self.state);
+        std::mem::size_of::<Self>()
+            .saturating_add(state.cleanups.capacity().saturating_mul(std::mem::size_of::<CleanupEntry>()))
     }
 
     pub(super) fn refresh_waker(&self, window_id: u64, wake: &Arc<crate::live::Wake>) {
@@ -285,7 +320,9 @@ impl RegionHub {
         let sub = {
             let mut state = lock_unpoisoned(&self.state);
             match state.phase {
-                MountPhase::Mounted { generation } => {
+                MountPhase::Mounted { generation }
+                    if state.cleanups.len() < MAX_CLEANUPS_PER_MOUNT =>
+                {
                     state.next_cleanup_id = state.next_cleanup_id.wrapping_add(1).max(1);
                     let cleanup_id = state.next_cleanup_id;
                     state.cleanups.push(CleanupEntry { id: cleanup_id, callback: cleanup });
@@ -295,7 +332,7 @@ impl RegionHub {
                         cleanup_id,
                     })
                 }
-                MountPhase::Unmounted { .. } => {
+                _ => {
                     rejected = Some(cleanup);
                     None
                 }
@@ -311,11 +348,16 @@ impl RegionHub {
             if !matches!(state.phase, MountPhase::Mounted { generation: g } if g == generation) {
                 return false;
             }
-            state
+            let item = state
                 .cleanups
                 .iter()
                 .position(|c| c.id == cleanup_id)
-                .map(|idx| state.cleanups.swap_remove(idx))
+                .map(|idx| state.cleanups.swap_remove(idx));
+            let cap = (state.cleanups.len().saturating_mul(2)).max(8);
+            if state.cleanups.capacity() > cap {
+                state.cleanups.shrink_to(cap);
+            }
+            item
         };
         let found = removed.is_some();
         drop(removed);

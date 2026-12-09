@@ -582,6 +582,7 @@ impl CommitState {
         old_nodes: &mut [Node],
         spare_nodes: &mut Vec<Node>,
         mut measured: Measured,
+        retained_reason: crate::memo::retained::RetainedFallbackReason,
     ) {
         memo_reuse::restore_moved_nodes(old_nodes, &mut measured.nodes, &measured.memo_reused, &measured.taken_paths);
         measured.nodes.clear();
@@ -598,7 +599,7 @@ impl CommitState {
         self.virtual_items.clear_staged();
         self.retained.clear_staged();
         if measured.kind == relayout::CommitKind::Retained {
-            self.retained.note_fallback(crate::memo::retained::RetainedFallbackReason::LayoutBoundsChanged);
+            self.retained.note_fallback(retained_reason);
         }
         self.layout = measured.layout;
     }
@@ -773,7 +774,7 @@ impl RuntimeCore {
         let mut measured = self.measure_commit(app, tx);
         // A new zoom lays the view out again at the scale and size it gives, in this commit.
         if self.apply_zoom(measured.zoom) {
-            self.discard_measured(measured);
+            self.discard_measured_for(measured, crate::memo::retained::RetainedFallbackReason::EnvironmentChanged);
             measured = self.measure_commit(app, tx);
         }
         self.kbd.focus_before_commit = self.kbd.focus.owned();
@@ -781,13 +782,13 @@ impl RuntimeCore {
         measured = self.settle_layout_reads(app, measured, tx);
         for _ in 0..4 {
             if !self.sync_requested_focus(app, &mut measured.nodes, measured.defaults.no_focus_rescue) { break; }
-            self.discard_measured(measured);
+            self.discard_measured_for(measured, crate::memo::retained::RetainedFallbackReason::FocusOrIme);
             measured = self.measure(app, tx);
             measured = self.settle_layout_reads(app, measured, tx);
             if self.kbd.focus_request.is_none() { break; }
         }
         if measured.caret_read && self.caret_moved(Some(&measured.nodes)) {
-            self.discard_measured(measured);
+            self.discard_measured_for(measured, crate::memo::retained::RetainedFallbackReason::FocusOrIme);
             measured = self.measure(app, tx);
             measured = self.settle_layout_reads(app, measured, tx);
         }
@@ -801,7 +802,7 @@ impl RuntimeCore {
             next_measured = self.settle_layout_reads(app, next_measured, &follow_tx);
             for _ in 0..4 {
                 if !self.sync_requested_focus(app, &mut next_measured.nodes, next_measured.defaults.no_focus_rescue) { break; }
-                self.discard_measured(next_measured);
+                self.discard_measured_for(next_measured, crate::memo::retained::RetainedFallbackReason::FocusOrIme);
                 next_measured = self.measure(app, &follow_tx);
                 next_measured = self.settle_layout_reads(app, next_measured, &follow_tx);
                 if self.kbd.focus_request.is_none() { break; }
@@ -843,9 +844,14 @@ impl RuntimeCore {
     /// commit pass re-measures.
     #[inline]
     pub(super) fn discard_measured(&mut self, measured: Measured) {
+        self.discard_measured_for(measured, crate::memo::retained::RetainedFallbackReason::GlobalBlocked);
+    }
+
+    #[inline]
+    pub(super) fn discard_measured_for(&mut self, measured: Measured, reason: crate::memo::retained::RetainedFallbackReason) {
         let was_retained = measured.kind == relayout::CommitKind::Retained;
         self.tree.nodes_changed();
-        self.commit.discard_measured(&mut self.tree.nodes, &mut self.tree.spare_nodes, measured);
+        self.commit.discard_measured(&mut self.tree.nodes, &mut self.tree.spare_nodes, measured, reason);
         if was_retained {
             self.tree.node_index.rebuild(self.tree.nodes.len());
             for (i, n) in self.tree.nodes.iter().enumerate() {

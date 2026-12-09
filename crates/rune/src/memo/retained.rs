@@ -3,7 +3,7 @@
 //! A `RetainedRegion` owns an explicit generation-fenced mount handle (`Send + Sync`, unique owner)
 //! and mounts an **owned repeatable builder** (`'static` closure/fn taking fresh read-only `&S` and
 //! `&mut Cx<S>` — never a render-stack borrow) onto a keyed container element via
-//! [`RetainedRegion::view`], [`RetainedRegion::view_from`], [`RetainedRegion::view_erased`], or
+//! [`RetainedRegion::view`], [`RetainedRegion::view_from`], or
 //! [`El::retained`].
 //!
 //! When an isolated invalidation marks only fixed-footprint `RetainedRegion`(s) dirty (and no root
@@ -30,9 +30,11 @@ use crate::runtime::{Cx, CxCore, ScopeNode, capture_provided};
 mod hub;
 mod registry;
 
+#[cfg(test)]
+pub(crate) use hub::MAX_CLEANUPS_PER_MOUNT;
 pub(crate) use hub::RegionHub;
 pub(crate) use registry::{EnvStamp, RetainedRegistry, StagedRegion};
-use crate::states::{StateRef, StatesRef, downcast_ref};
+use crate::states::{StatesRef, downcast_ref};
 
 pub(super) static NEXT_REGION_ID: AtomicU64 = AtomicU64::new(1);
 
@@ -400,7 +402,8 @@ impl RetainedRegion {
     /// unmounts (even while visual exit animations continue) or when this [`RetainedRegion`]
     /// drops.
     ///
-    /// Returns `None` (dropping `cleanup` without calling it) if not currently mounted.
+    /// Returns `None` (dropping `cleanup` without calling it) if not currently mounted or if
+    /// this mount already holds the bounded cleanup cap (`256`).
     pub fn on_unmount(&self, cleanup: impl FnOnce() + Send + 'static) -> Option<RegionSubscription> {
         self.hub.add_cleanup(Box::new(cleanup))
     }
@@ -428,17 +431,16 @@ impl RetainedRegion {
         project: impl for<'a> Fn(&'a S) -> &'a I + 'static,
         build: impl Fn(&I, &mut Cx<S>) -> El + 'static,
     ) -> El {
-        crate::el().key(key).retained_from(self, project, build)
-    }
-
-    /// Type-erased counterpart to [`view`](Self::view) receiving [`StateRef`] and `&mut Cx<()>`.
-    #[cfg_attr(debug_assertions, track_caller)]
-    pub fn view_erased(
-        &self,
-        key: impl Into<String>,
-        build: impl Fn(StateRef<'_>, &mut Cx<()>) -> El + 'static,
-    ) -> El {
-        crate::el().key(key).retained_erased(self, build)
+        let builder: RetainedBuilderFn = Rc::new(move |states, core| {
+            let state = downcast_ref::<S>(states);
+            let input = project(state);
+            let mut cx = Cx::<S>::from_core(core);
+            let el = build(input, &mut cx);
+            (el, cx.core)
+        });
+        let mut el = crate::el().key(key);
+        el.cold_mut().retained = Some(self.make_spec(builder));
+        el
     }
 
     fn make_spec(&self, builder: RetainedBuilderFn) -> Rc<RetainedSpec> {
@@ -456,8 +458,10 @@ impl El {
     /// Marks this element as the keyed host container of `region`, whose child is built by the
     /// owned repeatable builder `build` on both full rebuilds and isolated region splices.
     ///
-    /// Do not add separate static `.child(...)` items on the same container; containers with extra
-    /// static children automatically fall back to full `view()` rebuilds.
+    /// Use this when you need a specific host container (such as `row()` or `col()`); otherwise
+    /// prefer [`RetainedRegion::view`] or [`RetainedRegion::view_from`]. Do not add separate
+    /// static `.child(...)` items on the same container; containers with extra static children
+    /// automatically fall back to full `view()` rebuilds.
     pub fn retained<S: 'static>(
         mut self,
         region: &RetainedRegion,
@@ -467,39 +471,6 @@ impl El {
             let state = downcast_ref::<S>(states);
             let mut cx = Cx::<S>::from_core(core);
             let el = build(state, &mut cx);
-            (el, cx.core)
-        });
-        self.cold_mut().retained = Some(region.make_spec(builder));
-        self
-    }
-
-    /// Like [`El::retained`], projecting a narrower read-only `&I` from fresh `&S` on every build.
-    pub fn retained_from<S: 'static, I: ?Sized + 'static>(
-        mut self,
-        region: &RetainedRegion,
-        project: impl for<'a> Fn(&'a S) -> &'a I + 'static,
-        build: impl Fn(&I, &mut Cx<S>) -> El + 'static,
-    ) -> Self {
-        let builder: RetainedBuilderFn = Rc::new(move |states, core| {
-            let state = downcast_ref::<S>(states);
-            let input = project(state);
-            let mut cx = Cx::<S>::from_core(core);
-            let el = build(input, &mut cx);
-            (el, cx.core)
-        });
-        self.cold_mut().retained = Some(region.make_spec(builder));
-        self
-    }
-
-    /// Type-erased counterpart to [`El::retained`].
-    pub fn retained_erased(
-        mut self,
-        region: &RetainedRegion,
-        build: impl Fn(StateRef<'_>, &mut Cx<()>) -> El + 'static,
-    ) -> Self {
-        let builder: RetainedBuilderFn = Rc::new(move |states, core| {
-            let mut cx = Cx::<()>::from_core(core);
-            let el = build(StateRef::new(states), &mut cx);
             (el, cx.core)
         });
         self.cold_mut().retained = Some(region.make_spec(builder));

@@ -54,6 +54,10 @@ impl Measurement<'_> {
             return;
         }
         self.expand_retained_node(root, "", 0, cx_out, 0);
+        // Any nested `RetainedRegion` constructed during expansion was already expanded
+        // recursively above; clear the flag so the post-`window_tree` pass stays an O(1) no-op
+        // unless `window_tree` itself built a retained region inside a virtual row.
+        let _ = crate::memo::take_retained_seen();
     }
 
     fn expand_retained_node(
@@ -80,7 +84,11 @@ impl Measurement<'_> {
         let path = node_path(parent, el.key.as_deref(), index);
         let mut child_has_virtual = el.flags.has(ElFlags::HAS_VIRTUAL);
 
-        if let Some(spec) = el.cold.get().and_then(|c| c.retained.clone()) {
+        // Consume `retained` on expansion (`take()`) so a second pass after `window_tree` never
+        // re-expands this container or pushes a duplicate child. `Built::placeholder` and
+        // `expand_memo` already cloned cached memo elements before reaching here, so `MemoCache`
+        // keeps its original descriptor intact for future warm hits.
+        if let Some(spec) = el.cold.get_mut_if_some().and_then(|c| c.retained.take()) {
             let had_static_children = !el.children.is_empty();
             let had_on_path = el.cold.get().is_some_and(|c| c.on_path.is_some());
             let mut sub_cx = self.fresh_cx();
@@ -100,7 +108,8 @@ impl Measurement<'_> {
                     })
                 })
             });
-            repair_child_keys(&mut child, &path, self.key_warnings);
+            let child_path = node_path(&path, child.key.as_deref(), el.children.len());
+            repair_child_keys(&mut child, &child_path, self.key_warnings);
             #[cfg(debug_assertions)]
             let snapshot = {
                 let mut out = Vec::new();
@@ -117,6 +126,9 @@ impl Measurement<'_> {
                 child_has_virtual = true;
             }
             el.children.push(child);
+            if had_static_children {
+                repair_child_keys(el, &path, self.key_warnings);
+            }
             self.retained.stage(StagedRegion {
                 id: spec.id,
                 path: path.clone(),
@@ -154,7 +166,7 @@ impl Measurement<'_> {
         if ingress_order.is_empty() {
             return SpliceOutcome::Fallback;
         }
-        if self.retained.has_aspect_fit || self.retained.has_redacted {
+        if self.retained.has_non_reusable_global || self.retained.has_redacted {
             self.retained
                 .note_fallback(RetainedFallbackReason::UnsupportedSubtree);
             return SpliceOutcome::Fallback;
@@ -410,6 +422,11 @@ impl Measurement<'_> {
             layout_read::note_read_at(&mut self.layout_reads, &read.key, read.same, read.at);
         }
 
+        // Anchor scrolled virtual lists while `self.nodes` still holds live scroll viewports,
+        // so `measure_virtuals` does not re-apply a stale `anchor_delta()` on sibling transcripts.
+        if !self.virtuals.is_empty() {
+            self.anchor_virtuals();
+        }
         // Builders ran in deterministic ingress order above; now sort plans by tree pre-order for
         // linear emission into the dense `Vec<Node>` buffer.
         plans.sort_unstable_by_key(|p| p.old_idx);
@@ -600,12 +617,10 @@ impl Measurement<'_> {
         let (layout, mut nodes, above_fit_styles) =
             self.solve(text, taffy, root_id, nodes, &reused);
 
-        let mut bounds_ok = !self.measure_virtuals(&nodes, false, None);
-        if bounds_ok && too_many_siblings {
-            bounds_ok = plans
+        let mut bounds_ok = !too_many_siblings
+            || plans
                 .iter()
                 .all(|p| has_definite_size(layout.style(nodes[p.new_idx].taffy)));
-        }
         if bounds_ok {
             bounds_ok = plans.iter().all(|p| {
                 rect_close(self.nodes[p.old_idx].local, nodes[p.new_idx].local)
@@ -623,6 +638,15 @@ impl Measurement<'_> {
                 rect_close(self.nodes[oi].local, nodes[ni].local)
                     && arr_close(self.nodes[oi].target, nodes[ni].target)
             });
+        }
+        if bounds_ok && (!self.virtuals.is_empty() || !self.virtual_items.is_empty()) {
+            let saved_scrolls = self.scrolls.clone();
+            let saved_touch = *self.touch_scroll;
+            if self.measure_virtuals(&nodes, false, None) || self.windows_move() {
+                *self.scrolls = saved_scrolls;
+                *self.touch_scroll = saved_touch;
+                bounds_ok = false;
+            }
         }
 
         if !bounds_ok {

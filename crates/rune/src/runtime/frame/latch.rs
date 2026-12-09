@@ -57,7 +57,8 @@ impl RuntimeCore {
             self.latch_requests(app, &mut one);
             None
         };
-        stale |= self.frame.queue.len() > queued_before || self.commit.retained.has_pending_live();
+        let retained_pending = self.commit.retained.has_pending_live();
+        stale |= self.frame.queue.len() > queued_before || retained_pending;
         if !changed && !self.needs_commit() && !one.frame_work() && self.frame.queue.len() == queued_before {
             let rechecks = one.take_cold(|cold| &mut cold.recheck_held_drag);
             stale |= self.arm_recheck_held_drags(rechecks);
@@ -72,7 +73,7 @@ impl RuntimeCore {
         self.cancel_timer_frame();
         merge(&mut self.frame.pending, one);
         self.commit.dirty |= changed;
-        if changed && !local_only {
+        if (changed || retained_pending) && !local_only {
             app.notify_state_changed();
         }
         if changed && !self.live_visible() {

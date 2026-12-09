@@ -268,7 +268,12 @@ impl RuntimeCore {
         {
             return Some(RetainedFallbackReason::EnvironmentChanged);
         }
-        if !self.tree.aspect_snap.is_empty() || !relayout::pixel_aspects_unchanged(&self.tree) {
+        if !self.tree.aspect_snap.is_empty()
+            || !relayout::pixel_aspects_unchanged(&self.tree)
+            || !self.commit.reuse.above_fit_styles.is_empty()
+            || self.commit.retained.has_non_reusable_global
+            || self.commit.retained.has_redacted
+        {
             return Some(RetainedFallbackReason::UnsupportedSubtree);
         }
         None

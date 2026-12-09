@@ -41,19 +41,17 @@ use slab::{
 /// Pull-validated dependency node recorded in a [`Reads`] scope (implemented by [`Selector`](crate::Selector)).
 pub(crate) trait PullDep {
     /// Pull-validates the dependency (updating dynamic edges even on equality cutoff) and returns
-    /// its current output revision when it matches `expected_key`, or `None` if uninitialized,
-    /// evicted by another key, or unvalidated with dirty upstream inputs.
-    fn validated_rev(&self, expected_key: u64) -> Option<u64>;
+    /// its current validated output revision, or `None` if cleared/uninitialized.
+    fn validated_rev(&self) -> Option<u64>;
 }
 
-/// Weak dependency edge to a pull-validated [`Selector`](crate::Selector) at a recorded `(key, rev)`.
+/// Weak dependency edge to a pull-validated [`Selector`](crate::Selector) at a recorded `rev`.
 ///
 /// Never keeps the upstream selector alive; once dropped, [`holds`](Self::holds) returns `false`.
 #[doc(hidden)]
 #[derive(Clone)]
 pub struct RecordedDep {
     id: u64,
-    key: u64,
     rev: u64,
     dep: Weak<dyn PullDep>,
 }
@@ -62,7 +60,6 @@ impl std::fmt::Debug for RecordedDep {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("RecordedDep")
             .field("id", &self.id)
-            .field("key", &self.key)
             .field("rev", &self.rev)
             .field("alive", &(self.dep.strong_count() > 0))
             .finish()
@@ -71,20 +68,14 @@ impl std::fmt::Debug for RecordedDep {
 
 impl RecordedDep {
     #[inline]
-    pub(crate) fn new(id: u64, key: u64, rev: u64, dep: Weak<dyn PullDep>) -> Self {
-        Self { id, key, rev, dep }
+    pub(crate) fn new(id: u64, rev: u64, dep: Weak<dyn PullDep>) -> Self {
+        Self { id, rev, dep }
     }
 
     /// Unique monotonic id of the upstream selector.
     #[inline]
     pub fn id(&self) -> u64 {
         self.id
-    }
-
-    /// Key hash recorded when the upstream selector was read.
-    #[inline]
-    pub fn key(&self) -> u64 {
-        self.key
     }
 
     /// Output revision recorded when the upstream selector was read.
@@ -97,28 +88,56 @@ impl RecordedDep {
     /// matches the recorded one.
     #[inline]
     pub fn holds(&self) -> bool {
-        self.dep
-            .upgrade()
-            .and_then(|d| d.validated_rev(self.key))
-            == Some(self.rev)
+        self.dep.upgrade().and_then(|d| d.validated_rev()) == Some(self.rev)
     }
 }
 
-/// Deduplicates recorded selector dependencies, keeping the latest recorded revision per `(id, key)`.
+/// Deduplicates recorded selector dependencies while **preserving exact first-read order**,
+/// keeping the latest observed revision for repeated reads of the same selector.
+///
+/// Preserving first-read order is required for short-circuit conditional reads such as
+/// `if *valid.read() { *item.read() }`: sorting by id could validate `item` before `valid`.
 #[doc(hidden)]
 pub fn dedup_deps(deps: &mut Vec<RecordedDep>) {
-    if deps.len() < 2
-        || deps
-            .windows(2)
-            .all(|w| (w[0].id, w[0].key) < (w[1].id, w[1].key))
-    {
+    if deps.len() < 2 {
         return;
     }
-    deps.sort_unstable_by_key(|d| (d.id, d.key, std::cmp::Reverse(d.rev)));
-    deps.dedup_by_key(|d| (d.id, d.key));
+    if deps.len() <= 16 {
+        let mut write = 0usize;
+        for read in 0..deps.len() {
+            let id = deps[read].id;
+            if let Some(prev) = deps[..write].iter().position(|d| d.id == id) {
+                if deps[read].rev > deps[prev].rev {
+                    deps[prev] = deps[read].clone();
+                }
+            } else {
+                if write != read {
+                    deps.swap(write, read);
+                }
+                write += 1;
+            }
+        }
+        deps.truncate(write);
+        return;
+    }
+    let mut seen: crate::HashMap<u64, usize> =
+        crate::HashMap::with_capacity_and_hasher(deps.len(), Default::default());
+    let mut out = Vec::with_capacity(deps.len());
+    for dep in deps.drain(..) {
+        if let Some(&idx) = seen.get(&dep.id) {
+            if dep.rev > out[idx].rev {
+                out[idx] = dep;
+            }
+        } else {
+            seen.insert(dep.id, out.len());
+            out.push(dep);
+        }
+    }
+    *deps = out;
 }
 
-/// Whether every recorded pull-validated selector dependency still holds at its recorded revision.
+/// Whether every recorded pull-validated selector dependency still holds at its recorded revision,
+/// evaluated strictly in first-read order and short-circuiting at the first mismatch.
 #[doc(hidden)]
 pub fn all_deps_hold(deps: &[RecordedDep]) -> bool {
     deps.iter().all(RecordedDep::holds)
@@ -133,10 +152,27 @@ struct ReadFrame {
 thread_local! {
     /// Each slot's version on this thread, paged to avoid gap allocations; an unwritten live cell is at 0.
     static VERSIONS: RefCell<VersionTable> = const { RefCell::new(VersionTable::new()) };
+    /// Monotonic per-thread mutation epoch (starts at 1; bumped on every local write, drop, or selector invalidation).
+    static WRITE_EPOCH: Cell<u64> = const { Cell::new(1) };
     /// How many regions are building: reads are recorded only inside one.
     static RECORDING: Cell<u32> = const { Cell::new(0) };
     /// The cells and pull-validated selectors read by each building region, innermost last.
     static READS: RefCell<Vec<ReadFrame>> = const { RefCell::new(Vec::new()) };
+}
+
+/// Bumps this thread's reactive mutation epoch (`0` is reserved as "never verified").
+#[inline]
+pub(crate) fn bump_epoch() {
+    WRITE_EPOCH
+        .try_with(|e| e.set(e.get().wrapping_add(1).max(1)))
+        .ok();
+}
+
+/// Combined `(local_write_epoch, global_drop_epoch)` stamp for O(1) per-epoch selector validation memoization.
+#[inline]
+pub(crate) fn current_epoch() -> (u64, u64) {
+    let local = WRITE_EPOCH.try_with(Cell::get).unwrap_or(0);
+    (local, slab::drop_epoch())
 }
 
 /// A value whose reads and writes `region`s see. Use it like the value:
@@ -417,6 +453,7 @@ impl<'de, T: serde::Deserialize<'de>> serde::Deserialize<'de> for Tracked<T> {
 }
 
 fn bump(key: CellKey) {
+    bump_epoch();
     // Skip once this thread's table is gone during TLS teardown: nothing can read versions after.
     VERSIONS
         .try_with(|v| {
@@ -433,6 +470,7 @@ fn bump(key: CellKey) {
 }
 
 fn mark_dropped(key: CellKey) {
+    bump_epoch();
     // Update an existing TLS entry without allocating a new page for cells never written on this
     // thread (`SLOT_GENS` already captures liveness across all threads). Skips cleanly once this
     // thread's table is gone during TLS teardown.
@@ -594,19 +632,31 @@ pub struct Reads {
 }
 
 impl Reads {
-    /// Whether any value read was written or dropped since, or any pull-validated
-    /// [`Selector`](crate::Selector) dependency advanced its output revision.
-    pub fn changed(&self) -> bool {
-        let keys_changed = !self.keys.is_empty()
+    /// Whether any raw [`Tracked`] key read was written or dropped since, without invoking
+    /// pull-validated [`Selector`](crate::Selector) closures.
+    #[inline]
+    pub(crate) fn keys_changed(&self) -> bool {
+        !self.keys.is_empty()
             && VERSIONS
                 .try_with(|v| {
                     let v = v.borrow();
                     self.keys.iter().any(|&(key, version)| !entry_holds(&v, key, version))
                 })
-                .unwrap_or(false);
+                .unwrap_or(false)
+    }
+
+    /// Whether this record includes any pull-validated [`Selector`](crate::Selector) dependencies.
+    #[inline]
+    pub(crate) fn has_deps(&self) -> bool {
+        !self.deps.is_empty()
+    }
+
+    /// Whether any value read was written or dropped since, or any pull-validated
+    /// [`Selector`](crate::Selector) dependency advanced its output revision.
+    pub fn changed(&self) -> bool {
         // Check pull-validated selector deps only after releasing `VERSIONS` borrow so selector
         // recomputation can read or bump tracked state without colliding with TLS borrows.
-        keys_changed || (!self.deps.is_empty() && !all_deps_hold(&self.deps))
+        self.keys_changed() || (!self.deps.is_empty() && !all_deps_hold(&self.deps))
     }
 
     /// Counts the values as read again, by a region building around a caller that reuses what

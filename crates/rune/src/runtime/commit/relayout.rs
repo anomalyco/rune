@@ -116,6 +116,7 @@ impl RuntimeCore {
         if self.commit.retained.has_pending_live() {
             if self.commit.state_unchanged
                 && !self.commit.relayout
+                && self.commit.watch.cause & CommitWhy::VIRTUAL == 0
                 && self.retained_global_blocker(tx).is_none()
             {
                 return (CommitKind::Retained, None);
@@ -232,15 +233,23 @@ impl RuntimeCore {
         }
         if self.commit.retained.has_pending_live() {
             if self.commit.watch.cause & CommitWhy::RETAINED != 0 {
-                let reason = if self.commit.relayout {
-                    crate::memo::retained::RetainedFallbackReason::EnvironmentChanged
-                } else {
-                    self.retained_global_blocker(tx)
-                        .unwrap_or(crate::memo::retained::RetainedFallbackReason::GlobalBlocked)
-                };
-                self.commit.retained.note_fallback(reason);
+                let env_changed = self.commit.relayout
+                    || !self.commit.retained.env_matches(self.retained_env_stamp())
+                    || self.commit.reuse.scale != self.env.scale
+                    || self.commit.reuse.srgb != Some(self.paint.srgb_blend())
+                    || self.a11y_view_changed();
+                if env_changed {
+                    self.commit.retained.note_fallback(crate::memo::retained::RetainedFallbackReason::EnvironmentChanged);
+                } else if self.commit.state_unchanged {
+                    let reason = if self.commit.watch.cause & CommitWhy::VIRTUAL != 0 {
+                        crate::memo::retained::RetainedFallbackReason::LayoutBoundsChanged
+                    } else {
+                        self.retained_global_blocker(tx)
+                            .unwrap_or(crate::memo::retained::RetainedFallbackReason::GlobalBlocked)
+                    };
+                    self.commit.retained.note_fallback(reason);
+                }
             }
-            self.commit.retained.clear_pending();
             self.commit.set_state_unchanged(false);
         }
         // A full view rebuild resets any stalled virtual_items fill so fresh app state can fill.
