@@ -78,7 +78,7 @@ pub(super) fn find(shared: &Shared, key: &str) -> Option<Compiled> {
     let (_, name, sized, workgroup, workgroup_memory) = FUNCTIONS[at];
     let library = shared.builtin.get_or_init(|| library(shared, LIBRARY).ok()).as_ref()?;
     let function = function(library, name).ok()?;
-    let sized = sized.iter().map(|&(group, binding)| naga::ResourceBinding { group, binding }).collect();
+    let sized = sized.iter().map(|&(group, binding)| (naga::ResourceBinding { group, binding }, 0)).collect();
     Some(Compiled { function, sized, workgroup, workgroup_memory: workgroup_memory.to_vec(), from_builtin: true })
 }
 
@@ -94,7 +94,7 @@ pub(super) fn capture(ir: &Ir, point: &Point<'_>, resources: &msl::EntryPointRes
     let msl = translate(ir, point, resources, points, (3, 0)).unwrap_or_else(|e| panic!("{e}"));
     let split = msl.source.rfind("#include").and_then(|at| msl.source[at..].find('\n').map(|n| at + n + 1)).unwrap_or(0);
     let (head, body) = msl.source.split_at(split);
-    let sized: Vec<String> = msl.sized.iter().map(|b| format!("({}, {})", b.group, b.binding)).collect();
+    let sized: Vec<String> = msl.sized.iter().map(|(b, _)| format!("({}, {})", b.group, b.binding)).collect();
     let workgroup_memory: Vec<String> = msl.workgroup_memory.iter().map(|n| n.to_string()).collect();
     let [x, y, z] = msl.workgroup;
     // Pipelines whose MSL is the same share one function.

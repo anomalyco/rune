@@ -6,6 +6,8 @@
 
 pub mod backend;
 #[cfg(any(test, all(target_vendor = "apple", feature = "metal-backend")))]
+mod binding_array;
+#[cfg(any(test, all(target_vendor = "apple", feature = "metal-backend")))]
 mod bundle_check;
 pub mod configure;
 #[cfg(any(target_os = "windows", test))]

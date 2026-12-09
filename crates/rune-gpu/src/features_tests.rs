@@ -153,6 +153,7 @@ fn apple_silicon_m3_and_m4_macos_offer_all_features_including_compression() {
         metal3: true,
         float32_filtering: Some(true),
         bc_texture_compression: Some(true),
+        argument_buffers_tier2: true,
         msl_version: (4, 0),
     };
     let offered = metal_features(m3_max);
@@ -188,6 +189,7 @@ fn apple_silicon_m1_and_m2_macos_and_capture_proxy_offer_all_features() {
         metal3: true,
         float32_filtering: Some(true),
         bc_texture_compression: Some(true),
+        argument_buffers_tier2: true,
         msl_version: (3, 2),
     };
     let expected = METAL_FEATURES - wgpu::Features::TIMESTAMP_QUERY_INSIDE_PASSES;
@@ -223,6 +225,7 @@ fn ios_apple_gpu_families_gate_float32_rg11b10_and_compression_accurately() {
         metal3: true,
         float32_filtering: None,
         bc_texture_compression: Some(false),
+        argument_buffers_tier2: true,
         msl_version: (3, 2),
     };
     let a17_features = metal_features(a17);
@@ -251,6 +254,7 @@ fn ios_apple_gpu_families_gate_float32_rg11b10_and_compression_accurately() {
         metal3: true,
         float32_filtering: Some(false),
         bc_texture_compression: Some(false),
+        argument_buffers_tier2: true,
         msl_version: (3, 1),
     };
     let a15_features = metal_features(a15);
@@ -264,6 +268,7 @@ fn ios_apple_gpu_families_gate_float32_rg11b10_and_compression_accurately() {
     let a12 = MetalCapabilities {
         apple6: false,
         metal3: false,
+        argument_buffers_tier2: false,
         ..a15
     };
     let a12_features = metal_features(a12);
@@ -290,6 +295,7 @@ fn ios_apple_gpu_families_gate_float32_rg11b10_and_compression_accurately() {
         metal3: false,
         float32_filtering: Some(false),
         bc_texture_compression: Some(false),
+        argument_buffers_tier2: false,
         msl_version: (2, 3),
     };
     let a8_features = metal_features(a8);
@@ -332,6 +338,7 @@ fn intel_amd_and_legacy_mac_gpus_never_falsely_advertise_unsupported_features() 
         metal3: false,
         float32_filtering: Some(true),
         bc_texture_compression: Some(true),
+        argument_buffers_tier2: true,
         msl_version: (3, 1),
     };
     let intel_features = metal_features(intel_mac2);
@@ -386,6 +393,7 @@ fn paravirtual_gpu_and_low_msl_version_gating() {
         metal3: false,
         float32_filtering: Some(false),
         bc_texture_compression: Some(false),
+        argument_buffers_tier2: false,
         msl_version: (3, 1),
     };
     let pv_features = metal_features(pv_no_filter);

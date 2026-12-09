@@ -14,7 +14,7 @@ use objc2_foundation::NSString;
 #[cfg(debug_assertions)]
 use objc2_metal::MTLEvent;
 use objc2::runtime::{AnyObject, ProtocolObject, Sel};
-use objc2_metal::{MTLCommandQueue, MTLDepthStencilDescriptor, MTLDepthStencilState, MTLDevice, MTLGPUFamily, MTLLanguageVersion, MTLLibrary, MTLSharedEvent};
+use objc2_metal::{MTLArgumentBuffersTier, MTLCommandQueue, MTLDepthStencilDescriptor, MTLDepthStencilState, MTLDevice, MTLGPUFamily, MTLLanguageVersion, MTLLibrary, MTLSharedEvent};
 use parking_lot::Mutex;
 use wgpu::custom::*;
 
@@ -46,6 +46,7 @@ pub(super) mod fault {
     pub(crate) const COMPUTE_ENCODER: u32 = 1 << 14;
     pub(crate) const OCCLUSION_BUFFER: u32 = 1 << 15;
     pub(crate) const TIMESTAMP_SCRATCH: u32 = 1 << 16;
+    pub(crate) const ARGUMENT_BUFFER: u32 = 1 << 17;
 }
 
 /// The device, its one queue, the event every command buffer signals on completion, and the
@@ -71,8 +72,10 @@ pub(crate) struct Shared {
     pub(super) sample_counts: crate::features::SampleCounts,
     /// Whether `device` supports native indirect draw/dispatch argument buffers (`Apple3+`, `Mac2`, or `Metal3`).
     pub(super) supports_indirect: bool,
-    /// Features enabled when this device was requested (used by blit mipgen, bundle, and query checks).
+    /// Features enabled when this device was requested (used by blit mipgen, bundle, binding-array, and query checks).
     pub(super) device_features: wgpu::Features,
+    /// Active per-device binding-array limits clamped to hardware capabilities.
+    pub(super) binding_array_limits: crate::binding_array::BindingArrayLimits,
     /// Hardware counter-sampling points probed from `device`.
     pub(super) counter_caps: super::query::CounterCaps,
     /// Nanoseconds per timestamp counter tick (`83.333` on Intel Macs, `1.0` elsewhere).
@@ -397,11 +400,19 @@ pub(super) fn probe_bc_texture_compression(raw: &ProtocolObject<dyn MTLDevice>) 
         .then(|| raw.supportsBCTextureCompression())
 }
 
+/// Queries whether `-[MTLDevice argumentBuffersSupport]` reports Tier 2 or higher.
+pub(super) fn probe_argument_buffers_tier2(raw: &ProtocolObject<dyn MTLDevice>) -> bool {
+    objc2::available!(macos = 10.13, ios = 11.0, tvos = 11.0, visionos = 1.0)
+        && device_class_responds_to(raw, objc2::sel!(argumentBuffersSupport))
+        && raw.argumentBuffersSupport() >= MTLArgumentBuffersTier::Tier2
+}
+
 /// Probes the hardware and MSL capabilities of `device`.
 pub(super) fn capabilities(device: &Obj<dyn MTLDevice>) -> crate::features::MetalCapabilities {
     let raw = &**device;
     let float32_filtering = probe_float32_filtering(raw);
     let bc_texture_compression = probe_bc_texture_compression(raw);
+    let argument_buffers_tier2 = probe_argument_buffers_tier2(raw);
     let counter = super::query::probe_counter_caps(raw);
     crate::features::MetalCapabilities {
         timestamp_query: counter.timestamp_stage,
@@ -418,6 +429,7 @@ pub(super) fn capabilities(device: &Obj<dyn MTLDevice>) -> crate::features::Meta
         metal3: raw.supportsFamily(MTLGPUFamily::Metal3),
         float32_filtering,
         bc_texture_compression,
+        argument_buffers_tier2,
         msl_version: msl_version(raw).0,
     }
 }
@@ -461,11 +473,24 @@ pub(super) fn new(
     let hw_max_color = crate::features::max_color_attachments(caps);
     let max_color_attachments = desc.required_limits.max_color_attachments.min(hw_max_color);
     let apple4 = device.supportsFamily(MTLGPUFamily::Apple4);
+    let apple7 = device.supportsFamily(MTLGPUFamily::Apple7);
     let hw_max_bytes = crate::features::max_color_attachment_bytes_per_sample(apple4, caps);
     let max_color_attachment_bytes_per_sample = desc
         .required_limits
         .max_color_attachment_bytes_per_sample
         .min(hw_max_bytes);
+    let hw_max_array_elements = crate::binding_array::max_elements_per_shader_stage(apple4, caps);
+    let hw_max_array_samplers = crate::binding_array::max_sampler_elements_per_shader_stage(apple7, caps);
+    let binding_array_limits = crate::binding_array::BindingArrayLimits {
+        max_elements_per_shader_stage: desc
+            .required_limits
+            .max_binding_array_elements_per_shader_stage
+            .min(hw_max_array_elements),
+        max_sampler_elements_per_shader_stage: desc
+            .required_limits
+            .max_binding_array_sampler_elements_per_shader_stage
+            .min(hw_max_array_samplers),
+    };
     let sample_counts = crate::features::SampleCounts {
         x2: device.supportsTextureSampleCount(2),
         x4: device.supportsTextureSampleCount(4),
@@ -484,6 +509,7 @@ pub(super) fn new(
         sample_counts,
         supports_indirect,
         device_features: desc.required_features,
+        binding_array_limits,
         counter_caps,
         timestamp_period,
         state: Mutex::new(State::default()),
@@ -507,6 +533,8 @@ pub(super) fn new(
     });
     let mut limits = desc.required_limits.clone();
     limits.max_color_attachments = max_color_attachments;
+    limits.max_binding_array_elements_per_shader_stage = binding_array_limits.max_elements_per_shader_stage;
+    limits.max_binding_array_sampler_elements_per_shader_stage = binding_array_limits.max_sampler_elements_per_shader_stage;
     let device = MetalDevice { shared: shared.clone(), features: desc.required_features, limits };
     Ok((device, MetalQueue(shared)))
 }

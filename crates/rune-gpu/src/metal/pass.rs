@@ -133,7 +133,7 @@ fn resolve_lazy_load_op<V>(
 }
 
 #[inline]
-fn note_vertex_slot_clobber(metal_slot: usize, vertex_clobbered: &mut u8) {
+pub(super) fn note_vertex_slot_clobber(metal_slot: usize, vertex_clobbered: &mut u8) {
     let first_vertex = vertex_slot(VERTEX_SLOTS as u32 - 1);
     if metal_slot >= first_vertex && metal_slot < 31 {
         *vertex_clobbered |= 1u8 << (30 - metal_slot);
@@ -425,15 +425,9 @@ impl MetalPass {
             for (s, sized) in pipeline.sized.iter().enumerate() {
                 let Some(slot) = layout.stages[s].sizes_buffer else { continue };
                 if sized.is_empty() { continue }
-                self.sizes_scratch.clear();
-                for b in sized {
-                    let size = self.groups.get(b.group as usize)
-                        .and_then(|slot| slot.group.as_ref())
-                        .and_then(|g| g.sizes.iter().find(|(at, _)| *at == b.binding))
-                        .map_or(0, |&(_, size)| size);
-                    self.sizes_scratch.push(size);
+                if !super::arg_buffer::upload_render_sizes(&self.rec, enc, s, slot, &self.groups, sized, &mut self.sizes_scratch, &mut self.keep, &mut self.vertex_clobbered) {
+                    return false;
                 }
-                bytes(enc, s, self.sizes_scratch.as_slice(), slot, &mut self.vertex_clobbered);
             }
         }
         // No more than the layout declares, whatever `set_immediates` wrote past it.
@@ -508,7 +502,9 @@ fn apply(
                 if s == 0 { raw.setVertexSamplerState_atIndex(Some(sampler), at) } else { raw.setFragmentSamplerState_atIndex(Some(sampler), at) }
             }
         }
+        super::arg_buffer::apply_render(raw, s, base.buffers, &binds.arg_buffers, vertex_clobbered);
     }
+    super::arg_buffer::use_render_resources(raw, &group.indirect_resources);
     true
 }
 

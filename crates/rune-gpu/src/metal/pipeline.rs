@@ -22,7 +22,7 @@ use super::derive::{self, Use};
 use super::format::{try_pixel_format, try_vertex_format};
 use super::layout::{LayoutRaw, PipelineLayout};
 use super::resource::{Live, compare};
-use super::shader::{Stage, compile};
+use super::shader::{CompileError, Stage, compile};
 use super::{Obj, Shared, send_sync};
 
 /// Metal's buffer slots per stage; vertex buffers count down from the last.
@@ -49,8 +49,8 @@ pub(crate) struct PipelineRaw {
     pub(super) pass_context: crate::bundle_check::PassContext,
     pub(super) writes_depth: bool,
     pub(super) writes_stencil: bool,
-    /// Per stage, the bindings whose lengths its sizes buffer holds.
-    pub(super) sized: [Vec<naga::ResourceBinding>; 2],
+    /// Per stage, the `(binding, array_index)` entries whose lengths its sizes buffer holds.
+    pub(super) sized: [Vec<(naga::ResourceBinding, u32)>; 2],
     _live: Option<Live>,
 }
 send_sync!(PipelineRaw);
@@ -65,6 +65,12 @@ struct PipelineError {
 impl PipelineError {
     fn validation(message: String) -> Self { Self { validation: true, message } }
     fn internal(message: String) -> Self { Self { validation: false, message } }
+    fn from_compile(err: CompileError) -> Self {
+        match err {
+            CompileError::Validation(msg) => Self::validation(msg),
+            CompileError::Internal(msg) => Self::internal(msg),
+        }
+    }
 }
 
 fn blend_factor(factor: wgpu::BlendFactor) -> MTLBlendFactor {
@@ -240,7 +246,7 @@ pub(super) fn create(shared: &Arc<Shared>, desc: &wgpu::RenderPipelineDescriptor
         None => {
             let vertex = Use { module: desc.vertex.module, entry: desc.vertex.entry_point, kind: naga::ShaderStage::Vertex };
             let fragment = desc.fragment.as_ref().map(|f| Use { module: f.module, entry: f.entry_point, kind: naga::ShaderStage::Fragment });
-            derive::layout(&[Some(vertex), fragment].into_iter().flatten().collect::<Vec<_>>(), shared.device_features)
+            derive::layout(&[Some(vertex), fragment].into_iter().flatten().collect::<Vec<_>>(), shared.device_features, shared.binding_array_limits)
         }
     };
     let (class, primitive) = topology(desc.primitive.topology);
@@ -249,18 +255,18 @@ pub(super) fn create(shared: &Arc<Shared>, desc: &wgpu::RenderPipelineDescriptor
     #[cfg(debug_assertions)]
     if let Some(label) = desc.label { d.setLabel(Some(&NSString::from_str(label))); }
     let max_targets = shared.max_color_attachments;
-    type Built = (Obj<dyn MTLRenderPipelineState>, Option<(Obj<dyn MTLDepthStencilState>, wgpu::DepthBiasState)>, [Vec<naga::ResourceBinding>; 2]);
+    type Built = (Obj<dyn MTLRenderPipelineState>, Option<(Obj<dyn MTLDepthStencilState>, wgpu::DepthBiasState)>, [Vec<(naga::ResourceBinding, u32)>; 2]);
     let built = layout.map_err(PipelineError::validation).and_then(|layout| (|| -> Result<Built, PipelineError> {
         let vertex = Stage { module: desc.vertex.module, entry: desc.vertex.entry_point, constants: desc.vertex.compilation_options.constants,
             kind: naga::ShaderStage::Vertex };
-        let vs = compile(shared, &vertex, &layout.stages[0], points).map_err(PipelineError::internal)?;
+        let vs = compile(shared, &vertex, &layout, 0, points).map_err(PipelineError::from_compile)?;
         let mut used_builtin = vs.from_builtin;
         d.setVertexFunction(Some(&vs.function));
         let mut sized = [vs.sized, Vec::new()];
         if let Some(fragment) = &desc.fragment {
             let stage = Stage { module: fragment.module, entry: fragment.entry_point, constants: fragment.compilation_options.constants,
                 kind: naga::ShaderStage::Fragment };
-            let fs = compile(shared, &stage, &layout.stages[1], points).map_err(PipelineError::internal)?;
+            let fs = compile(shared, &stage, &layout, 1, points).map_err(PipelineError::from_compile)?;
             used_builtin |= fs.from_builtin;
             d.setFragmentFunction(Some(&fs.function));
             sized[1] = fs.sized;
@@ -329,13 +335,13 @@ pub(super) fn create(shared: &Arc<Shared>, desc: &wgpu::RenderPipelineDescriptor
             Ok(state) => state,
             Err(err) if used_builtin => {
                 shared.disable_builtin();
-                let vs = compile(shared, &vertex, &layout.stages[0], points).map_err(PipelineError::internal)?;
+                let vs = compile(shared, &vertex, &layout, 0, points).map_err(PipelineError::from_compile)?;
                 d.setVertexFunction(Some(&vs.function));
                 sized[0] = vs.sized;
                 if let Some(fragment) = &desc.fragment {
                     let stage = Stage { module: fragment.module, entry: fragment.entry_point, constants: fragment.compilation_options.constants,
                         kind: naga::ShaderStage::Fragment };
-                    let fs = compile(shared, &stage, &layout.stages[1], points).map_err(PipelineError::internal)?;
+                    let fs = compile(shared, &stage, &layout, 1, points).map_err(PipelineError::from_compile)?;
                     d.setFragmentFunction(Some(&fs.function));
                     sized[1] = fs.sized;
                 }

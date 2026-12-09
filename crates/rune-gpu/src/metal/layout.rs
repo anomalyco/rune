@@ -9,7 +9,7 @@
 use std::sync::Arc;
 use std::sync::atomic::AtomicUsize;
 
-use objc2_metal::{MTLSamplerState, MTLTexture};
+use objc2_metal::{MTLBuffer, MTLSamplerState, MTLTexture};
 use wgpu::custom::*;
 use wgpu::naga::{self, back::msl};
 
@@ -53,12 +53,29 @@ pub(crate) struct LayoutRaw {
     /// Each group's first slots, per stage.
     pub(super) bases: Vec<[Counts; 3]>,
     pub(super) stages: [msl::EntryPointResources; 3],
+    /// Declared element counts for storage buffer `binding_array` entries, for Naga's
+    /// `_mslBufferSizes` layout.
+    pub(super) binding_array_lengths: naga::FastHashMap<naga::ResourceBinding, u32>,
     pub(super) immediates: u32,
-    /// Each group's entries, for `get_bind_group_layout`.
+    /// Each group's entries, for `get_bind_group_layout` and binding-array validation.
     groups: Vec<Arc<[wgpu::BindGroupLayoutEntry]>>,
 }
 
 impl LayoutRaw {
+    /// Returns the layout entry at `(group, binding)`, if present.
+    pub(super) fn entry(&self, group: u32, binding: u32) -> Option<&wgpu::BindGroupLayoutEntry> {
+        let entries = self.groups.get(group as usize)?;
+        entries
+            .binary_search_by_key(&binding, |e| e.binding)
+            .ok()
+            .map(|i| &entries[i])
+    }
+
+    /// Whether any entry in this pipeline layout declares a binding array (`count: Some(_)`).
+    pub(super) fn has_binding_arrays(&self) -> bool {
+        self.groups.iter().any(|g| g.iter().any(|e| e.count.is_some()))
+    }
+
     /// Group `index`'s layout, as a pipeline made with this layout hands it out. Reports a
     /// validation error and returns an invalid empty layout if `index` is out of bounds.
     pub(super) fn group(&self, shared: &Shared, index: u32) -> DispatchBindGroupLayout {
@@ -87,8 +104,16 @@ pub(crate) struct GroupRaw {
     /// Number of dynamic buffer offsets expected when binding this group.
     pub(super) dynamic_count: usize,
     pub(super) stages: [StageBinds; 3],
-    /// Storage buffers' bound lengths by binding, which the sizes buffer reports.
-    pub(super) sizes: Vec<(u32, u32)>,
+    /// Storage buffers' bound lengths by `(binding, array_index, byte_size)`, which the sizes
+    /// buffer reports (`array_index == 0` for non-array storage buffers).
+    pub(super) sizes: Vec<(u32, u32, u32)>,
+    /// Deduplicated indirect textures and pinned buffers referenced through Tier 2 argument
+    /// buffers, retained here and declared via `useResource:` on render/compute encoders.
+    pub(super) indirect_resources: Vec<super::arg_buffer::ResourceUse>,
+    /// Samplers referenced via `gpuResourceID()` inside Tier 2 argument buffers (not `MTLResource`,
+    /// so not passed to `useResource:`, but retained until GPU execution completes).
+    #[allow(dead_code, reason = "held to keep samplers referenced via gpuResourceID alive")]
+    pub(super) retained_samplers: Vec<Obj<dyn MTLSamplerState>>,
     /// In-flight usage counters of shared textures bound by this group.
     pub(super) texture_uses: Vec<Arc<AtomicUsize>>,
     /// Lazy-cleared Private render-target views bound by this group (empty for Classic/image groups).
@@ -103,6 +128,8 @@ pub(crate) struct GroupRaw {
 #[derive(Debug, Default)]
 pub(super) struct StageBinds {
     pub(super) buffers: Vec<BufferBind>,
+    /// Immutable Tier 2 binding-array argument buffers at relative stage buffer slots.
+    pub(super) arg_buffers: Vec<(u8, Obj<dyn MTLBuffer>)>,
     pub(super) textures: Vec<(u8, Obj<dyn MTLTexture>)>,
     pub(super) samplers: Vec<(u8, Obj<dyn MTLSamplerState>)>,
 }
@@ -120,9 +147,17 @@ pub(super) struct BufferBind {
 send_sync!(GroupRaw);
 
 /// The bind target an entry takes in a stage, advancing `counts` with overflow checks.
-fn try_target(ty: &wgpu::BindingType, counts: &mut Counts) -> Result<msl::BindTarget, String> {
+fn try_target(entry: &wgpu::BindGroupLayoutEntry, counts: &mut Counts) -> Result<msl::BindTarget, String> {
     let mut target = msl::BindTarget::default();
-    match *ty {
+    if entry.count.is_some() {
+        let Some(next) = counts.buffers.checked_add(1) else {
+            return Err("stage buffer binding slots exceed maximum (255)".into());
+        };
+        target.buffer = Some(counts.buffers);
+        counts.buffers = next;
+        return Ok(target);
+    }
+    match entry.ty {
         wgpu::BindingType::Buffer { ty, .. } => {
             let Some(next) = counts.buffers.checked_add(1) else {
                 return Err("stage buffer binding slots exceed maximum (255)".into());
@@ -170,7 +205,7 @@ fn try_target(ty: &wgpu::BindingType, counts: &mut Counts) -> Result<msl::BindTa
 
 /// Records shared-texture usage tracking, lazy-clear tracking, and foreign owner retention for
 /// `view` on `group`, deduplicating repeated references.
-fn track_view(group: &mut GroupRaw, view: &ViewRaw) {
+pub(super) fn track_view(group: &mut GroupRaw, view: &ViewRaw) {
     if let Some(uses) = &view.uses
         && !group.texture_uses.iter().any(|u| Arc::ptr_eq(u, uses))
     {
@@ -206,9 +241,15 @@ impl BindGroupLayout {
                 shared.report(wgpu::ErrorFilter::Validation, msg);
                 return Self::invalid();
             }
-            if entry.count.is_some() {
-                super::unsupported!("binding arrays");
-            }
+        }
+        if let Err(msg) = crate::binding_array::validate_layout_entries(
+            &entries,
+            device_features,
+            shared.binding_array_limits,
+            label,
+        ) {
+            shared.report(wgpu::ErrorFilter::Validation, msg);
+            return Self::invalid();
         }
         BindGroupLayout { entries: entries.into(), valid: true }
     }
@@ -231,6 +272,7 @@ impl PipelineLayout {
                 invalid: true,
                 bases: Vec::new(),
                 stages: Default::default(),
+                binding_array_lengths: Default::default(),
                 immediates: 0,
                 groups: Vec::new(),
             }),
@@ -255,6 +297,16 @@ impl PipelineLayout {
                 },
             }
         }
+        if !groups.iter().flatten().any(|l| !l.valid)
+            && let Err(msg) = crate::binding_array::validate_pipeline_layout_entries(
+                groups.iter().flatten().map(|l| l.entries.as_ref()),
+                shared.binding_array_limits,
+                label,
+            )
+        {
+            shared.report(wgpu::ErrorFilter::Validation, msg);
+            return Self::invalid();
+        }
         match Self::try_from_groups(&groups, desc.immediate_size) {
             Ok(layout) => layout,
             Err(msg) => {
@@ -271,6 +323,7 @@ impl PipelineLayout {
             invalid: false,
             bases: Vec::new(),
             stages: Default::default(),
+            binding_array_lengths: Default::default(),
             immediates: 0,
             groups: Vec::new(),
         })
@@ -282,6 +335,7 @@ impl PipelineLayout {
         }
         let mut counts = [Counts::default(); 3];
         let mut stages: [msl::EntryPointResources; 3] = Default::default();
+        let mut binding_array_lengths = naga::FastHashMap::default();
         let mut storage = [false; 3];
         if immediate_size > 0 {
             for (s, resources) in stages.iter_mut().enumerate() {
@@ -297,10 +351,14 @@ impl PipelineLayout {
             let Some(layout) = layout else { continue };
             for entry in layout.entries.iter() {
                 let binding = naga::ResourceBinding { group: group as u32, binding: entry.binding };
+                let is_storage = matches!(entry.ty, wgpu::BindingType::Buffer { ty: wgpu::BufferBindingType::Storage { .. }, .. });
+                if let Some(count) = entry.count && is_storage {
+                    binding_array_lengths.insert(binding, count.get());
+                }
                 for (s, stage) in STAGES.iter().enumerate() {
                     if !entry.visibility.contains(*stage) { continue }
-                    storage[s] |= matches!(entry.ty, wgpu::BindingType::Buffer { ty: wgpu::BufferBindingType::Storage { .. }, .. });
-                    stages[s].resources.insert(binding, try_target(&entry.ty, &mut counts[s])?);
+                    storage[s] |= is_storage;
+                    stages[s].resources.insert(binding, try_target(entry, &mut counts[s])?);
                 }
             }
         }
@@ -308,7 +366,7 @@ impl PipelineLayout {
             if storage[s] { stages[s].sizes_buffer = Some(counts[s].buffers); }
         }
         Ok(PipelineLayout {
-            raw: Arc::new(LayoutRaw { invalid: false, bases, stages, immediates: immediate_size, groups: entries }),
+            raw: Arc::new(LayoutRaw { invalid: false, bases, stages, binding_array_lengths, immediates: immediate_size, groups: entries }),
         })
     }
 }
@@ -346,6 +404,12 @@ impl BindGroup {
                 return BindGroup { raw: Arc::new(group) };
             };
             let resource = &found.resource;
+            if entry.count.is_some() {
+                if !super::arg_buffer::bind_array_entry(shared, &mut group, &mut counts, entry, resource, label) {
+                    return BindGroup { raw: Arc::new(group) };
+                }
+                continue;
+            }
             let dynamic_index = match entry.ty {
                 wgpu::BindingType::Buffer { has_dynamic_offset: true, .. } => { dynamic += 1; Some(dynamic - 1) }
                 _ => None,
@@ -384,7 +448,7 @@ impl BindGroup {
                 }
                 for (s, stage) in STAGES.iter().enumerate() {
                     if !entry.visibility.contains(*stage) { continue }
-                    let slot = match try_target(&entry.ty, &mut counts[s]) {
+                    let slot = match try_target(entry, &mut counts[s]) {
                         Ok(slot) => slot,
                         Err(msg) => {
                             shared.report(wgpu::ErrorFilter::Validation, format!("{label}: {msg}"));
@@ -412,7 +476,26 @@ impl BindGroup {
 
             if let (wgpu::BindingType::Buffer { ty: wgpu::BufferBindingType::Storage { .. }, .. }, wgpu::BindingResource::Buffer(b)) = (&entry.ty, resource) {
                 let size = b.size.map_or_else(|| b.buffer.size().saturating_sub(b.offset), |s| s.get());
-                group.sizes.push((entry.binding, u32::try_from(size).unwrap_or(u32::MAX)));
+                group.sizes.push((entry.binding, 0, u32::try_from(size).unwrap_or(u32::MAX)));
+            }
+            if let Some(actual) = match resource {
+                wgpu::BindingResource::TextureViewArray(a) => Some(a.len()),
+                wgpu::BindingResource::SamplerArray(a) => Some(a.len()),
+                wgpu::BindingResource::BufferArray(a) => Some(a.len()),
+                wgpu::BindingResource::AccelerationStructureArray(a) => Some(a.len()),
+                _ => None,
+            } {
+                if let Err(msg) = crate::binding_array::validate_array_binding_len(
+                    shared.device_features,
+                    entry.count,
+                    actual,
+                    entry.binding,
+                    label,
+                ) {
+                    shared.report(wgpu::ErrorFilter::Validation, msg);
+                }
+                group.invalid = true;
+                return BindGroup { raw: Arc::new(group) };
             }
             if let wgpu::BindingResource::TextureView(v) = resource
                 && let Some(mv) = v.as_custom::<MetalView>()
@@ -422,7 +505,7 @@ impl BindGroup {
             }
             for (s, stage) in STAGES.iter().enumerate() {
                 if !entry.visibility.contains(*stage) { continue }
-                let slot = match try_target(&entry.ty, &mut counts[s]) {
+                let slot = match try_target(entry, &mut counts[s]) {
                     Ok(slot) => slot,
                     Err(msg) => {
                         shared.report(wgpu::ErrorFilter::Validation, format!("{label}: {msg}"));
@@ -497,7 +580,7 @@ impl BindGroup {
                             group.invalid = true;
                             return BindGroup { raw: Arc::new(group) };
                         };
-                        let Some(raw) = &ms.raw.0 else {
+                        let Some(raw) = &ms.raw.raw else {
                             group.invalid = true;
                             continue;
                         };

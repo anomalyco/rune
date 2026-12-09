@@ -115,7 +115,11 @@ pub(crate) struct MetalView {
 }
 
 #[derive(Debug)]
-pub(crate) struct SamplerRaw(pub(super) Option<Obj<dyn MTLSamplerState>>);
+pub(crate) struct SamplerRaw {
+    pub(super) raw: Option<Obj<dyn MTLSamplerState>>,
+    pub(super) device_id: usize,
+    pub(super) supports_argument_buffers: bool,
+}
 
 #[derive(Debug)]
 pub(crate) struct MetalSampler {
@@ -626,6 +630,10 @@ impl MetalSampler {
             Some(wgpu::SamplerBorderColor::OpaqueWhite) => MTLSamplerBorderColor::OpaqueWhite,
             _ => MTLSamplerBorderColor::TransparentBlack,
         });
+        let supports_argument_buffers = shared.device_features.contains(wgpu::Features::TEXTURE_BINDING_ARRAY);
+        if supports_argument_buffers {
+            d.setSupportArgumentBuffers(true);
+        }
         #[cfg(debug_assertions)]
         if let Some(label) = desc.label { d.setLabel(Some(&NSString::from_str(label))); }
         #[cfg(test)]
@@ -637,7 +645,13 @@ impl MetalSampler {
             let name = desc.label.unwrap_or("sampler");
             shared.report(wgpu::ErrorFilter::OutOfMemory, format!("{name}: Metal could not create sampler state"));
         }
-        MetalSampler { raw: Arc::new(SamplerRaw(raw)) }
+        MetalSampler {
+            raw: Arc::new(SamplerRaw {
+                raw,
+                device_id: shared.device_id(),
+                supports_argument_buffers,
+            }),
+        }
     }
 }
 
