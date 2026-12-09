@@ -170,6 +170,31 @@ pub(super) fn align_offset(port: (f64, f64), area: (f64, f64), align: ScrollSnap
     Some(if raw.is_finite() { raw.clamp(0.0, max.max(0.0)) } else { 0.0 })
 }
 
+/// Valid covering scroll-offset range `(lo, hi)` in `[0.0, max]` when `area` exceeds `port`
+/// along one axis (CSS Scroll Snap Level 1 §5.3).
+#[inline]
+pub(super) fn covering_range(port: (f64, f64), area: (f64, f64), align: ScrollSnapAlign, max: f64) -> Option<(f64, f64)> {
+    if align == ScrollSnapAlign::None { return None; }
+    let (port_len, area_len) = (port.1 - port.0, area.1 - area.0);
+    if !port_len.is_finite() || !area_len.is_finite() || port_len <= TIE_EPS || area_len <= port_len + TIE_EPS { return None; }
+    let max = max.max(0.0);
+    let (lo, hi) = ((area.0 - port.0).clamp(0.0, max), (area.1 - port.1).clamp(0.0, max));
+    (lo.is_finite() && hi.is_finite() && hi > lo + TIE_EPS).then_some((lo, hi))
+}
+
+/// Resolves `(offset, covering)` for `intended`: inside `[lo, hi]` snaps in place for both
+/// `Mandatory` and `Proximity`; outside clamps to `[lo, hi]` for `Mandatory` or uses `align`.
+#[inline]
+pub(super) fn snap_target_offset(
+    port: (f64, f64), area: (f64, f64), align: ScrollSnapAlign, max: f64, intended: f64, mandatory: bool,
+) -> Option<(f64, Option<(f64, f64)>)> {
+    let cov = covering_range(port, area, align, max);
+    if let Some((lo, hi)) = cov && intended.is_finite() && (mandatory || (intended >= lo - TIE_EPS && intended <= hi + TIE_EPS)) {
+        return Some((intended.clamp(lo, hi), cov));
+    }
+    Some((align_offset(port, area, align, max)?, cov))
+}
+
 /// Proximity capture distance (points) for a snapport extent, or `INFINITY` for mandatory.
 #[inline]
 pub(super) fn proximity_threshold(snap_type: ScrollSnapType, port: (f64, f64)) -> f64 {
@@ -277,6 +302,7 @@ impl RuntimeCore {
         node_id: NodeId,
         h: bool,
         max: f64,
+        intended: f64,
         cross_state: Option<(f64, f64)>,
     ) -> Option<SnapHit> {
         let &j = self.tree.node_index.get(&node_id)?;
@@ -303,7 +329,8 @@ impl RuntimeCore {
         }
         let (a0, a1) = axis_snap_area(vn.target, cn.target, cspec.margin, vn.flow, h);
         let area = if h { (a0, a1) } else { (a0 + v_origin, a1 + v_origin) };
-        Some(SnapHit { id: node_id, offset: align_offset(port, area, cspec.align(h), max)? })
+        let (offset, _) = snap_target_offset(port, area, cspec.align(h), max, intended, true)?;
+        Some(SnapHit { id: node_id, offset })
     }
 
     /// Selects the winning snap target along axis `h` for viewport `v` with zero allocations.
@@ -343,7 +370,7 @@ impl RuntimeCore {
                     let carea = if !h { (c0, c1) } else { (c0 + v_origin, c1 + v_origin) };
                     if !cross_overlaps(cport, cx, carea) { return; }
                     if vspec.snap_type.snaps(!h)
-                        && let Some(co) = align_offset(cport, carea, cspec.align(!h), cmax)
+                        && let Some((co, _)) = snap_target_offset(cport, carea, cspec.align(!h), cmax, cx, mandatory)
                     {
                         (co - cx).abs()
                     } else {
@@ -354,28 +381,34 @@ impl RuntimeCore {
             };
             let (a0, a1) = axis_snap_area(vn.target, cn.target, cspec.margin, vn.flow, h);
             let area = if h { (a0, a1) } else { (a0 + v_origin, a1 + v_origin) };
-            let Some(offset) = align_offset(port, area, align, max) else { return };
+            let Some((offset, cov)) = snap_target_offset(port, area, align, max, intended, mandatory) else { return };
             let hit = SnapHit { id: cn.id, offset };
             let dist = (offset - intended).abs();
             let pref = preferred == Some(cn.id);
             if dist <= threshold + TIE_EPS && is_better(dist, cross, pref, best_any) {
                 best_any = Some((hit, dist, cross, pref));
             }
-            if let Some((start, dir)) = dir_filter
-                && if dir > 0.0 { offset > start + DIR_EPS } else { offset < start - DIR_EPS }
-            {
-                if dist <= threshold + TIE_EPS && is_better(dist, cross, pref, best_dir) {
+            if let Some((start, dir)) = dir_filter {
+                let in_cov = cov.is_some_and(|(lo, hi)| {
+                    intended >= lo - TIE_EPS && intended <= hi + TIE_EPS
+                        && if dir > 0.0 { intended >= start && hi > start + DIR_EPS } else { intended <= start && lo < start - DIR_EPS }
+                });
+                let in_dir = in_cov || if dir > 0.0 { offset > start + DIR_EPS } else { offset < start - DIR_EPS };
+                if in_dir && dist <= threshold + TIE_EPS && is_better(dist, cross, pref, best_dir) {
                     best_dir = Some((hit, dist, cross, pref));
                 }
-                if cspec.stop == ScrollSnapStop::Always
-                    && first_always.is_none_or(|(p, pc, pp)| {
-                        let nearer = if dir > 0.0 { offset + TIE_EPS < p.offset } else { offset > p.offset + TIE_EPS };
-                        nearer
-                            || ((offset - p.offset).abs() <= TIE_EPS
-                                && (cross + TIE_EPS < pc || ((cross - pc).abs() <= TIE_EPS && pref && !pp)))
-                    })
-                {
-                    first_always = Some((hit, cross, pref));
+                if cspec.stop == ScrollSnapStop::Always {
+                    let stop_off = cov.map_or(offset, |(lo, hi)| if dir > 0.0 { lo } else { hi });
+                    if (if dir > 0.0 { stop_off > start + DIR_EPS } else { stop_off < start - DIR_EPS })
+                        && first_always.is_none_or(|(p, pc, pp)| {
+                            let nearer = if dir > 0.0 { stop_off + TIE_EPS < p.offset } else { stop_off > p.offset + TIE_EPS };
+                            nearer
+                                || ((stop_off - p.offset).abs() <= TIE_EPS
+                                    && (cross + TIE_EPS < pc || ((cross - pc).abs() <= TIE_EPS && pref && !pp)))
+                        })
+                    {
+                        first_always = Some((SnapHit { id: cn.id, offset: stop_off }, cross, pref));
+                    }
                 }
             }
         });
@@ -598,7 +631,7 @@ impl RuntimeCore {
         if moving {
             if layout_changed && is_snap_glide
                 && let Some(tid) = prev_target
-                && let Some(hit) = self.candidate_for_node(i, tid, h, max, None)
+                && let Some(hit) = self.candidate_for_node(i, tid, h, max, prev_settled.unwrap_or(cur), None)
                 && let Some(st) = self.scroll.scrolls.get_mut(&id)
             {
                 st.snap.set_target(h, Some(hit.id), Some(hit.offset));
@@ -623,7 +656,7 @@ impl RuntimeCore {
             if keep_prev {
                 let cross_check = if snap_type.snaps(!h) { None } else { cross };
                 let hit = prev_target
-                    .and_then(|tid| self.candidate_for_node(i, tid, h, max, cross_check))
+                    .and_then(|tid| self.candidate_for_node(i, tid, h, max, cur, cross_check))
                     .or_else(|| self.resolve_snap_axis(i, h, max, SnapStrategy::Nearest { intended: cur }, prev_target, cross));
                 let moved = self.scroll.scrolls.get_mut(&id).is_some_and(|st| apply_sync_hit(st, h, cur, hit));
                 return (false, moved, false);
@@ -676,7 +709,7 @@ impl RuntimeCore {
             let (cur, max) = if h { (st.x.offset, st.x.max) } else { (st.offset, st.max) };
             let cross = self.cross_axis_state(i, h, st);
             let cached = st.snap.target(h);
-            if let Some(tid) = cached && self.candidate_for_node(i, tid, h, max, cross).is_some_and(|hit| (hit.offset - cur).abs() <= SETTLE_EPS) {
+            if let Some(tid) = cached && self.candidate_for_node(i, tid, h, max, cur, cross).is_some_and(|hit| (hit.offset - cur).abs() <= SETTLE_EPS) {
                 return Some(tid);
             }
             self.resolve_snap_axis(i, h, max, SnapStrategy::Nearest { intended: cur }, cached, cross)
@@ -698,7 +731,10 @@ impl RuntimeCore {
                     let (ay0, ay1) = axis_snap_area(vn.target, cn.target, cspec.margin, vn.flow, false);
                     let ay = (ay0 + v_origin, ay1 + v_origin);
                     if !cross_overlaps(px, cx, ax) || !cross_overlaps(py, cy, ay) { return; }
-                    let (Some(ox), Some(oy)) = (align_offset(px, ax, cspec.align_x, st.x.max), align_offset(py, ay, cspec.align_y, st.max)) else { return };
+                    let (Some((ox, _)), Some((oy, _))) = (
+                        snap_target_offset(px, ax, cspec.align_x, st.x.max, cx, true),
+                        snap_target_offset(py, ay, cspec.align_y, st.max, cy, true),
+                    ) else { return };
                     let (dx, dy) = ((ox - st.x.offset).abs(), (oy - st.offset).abs());
                     if dx <= SETTLE_EPS && dy <= SETTLE_EPS && joint.is_none_or(|(_, b)| dx + dy + TIE_EPS < b) {
                         joint = Some((cn.id, dx + dy));
@@ -747,3 +783,7 @@ impl RuntimeCore {
 #[cfg(test)]
 #[path = "snap_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "snap_covering_tests.rs"]
+mod covering_tests;

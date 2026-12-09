@@ -8,7 +8,7 @@ use std::cell::Cell;
 
 // Single state type shared across runtime tests to avoid extra `Runtime<S>` monomorphisations.
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum LayoutKind {
+pub(super) enum LayoutKind {
     Vertical,
     Horizontal,
     Grid,
@@ -18,18 +18,18 @@ enum LayoutKind {
 }
 
 #[derive(Clone)]
-struct ItemCfg {
-    key: Option<String>,
-    w: f32,
-    h: f32,
-    align_x: ScrollSnapAlign,
-    align_y: ScrollSnapAlign,
-    stop: ScrollSnapStop,
-    margin: [f32; 4],
+pub(super) struct ItemCfg {
+    pub(super) key: Option<String>,
+    pub(super) w: f32,
+    pub(super) h: f32,
+    pub(super) align_x: ScrollSnapAlign,
+    pub(super) align_y: ScrollSnapAlign,
+    pub(super) stop: ScrollSnapStop,
+    pub(super) margin: [f32; 4],
 }
 
 impl ItemCfg {
-    fn new(key: &str, w: f32, h: f32, align: ScrollSnapAlign) -> Self {
+    pub(super) fn new(key: &str, w: f32, h: f32, align: ScrollSnapAlign) -> Self {
         Self {
             key: Some(key.to_string()),
             w,
@@ -42,26 +42,26 @@ impl ItemCfg {
     }
 }
 
-struct State {
-    kind: LayoutKind,
-    vp_w: f32,
-    vp_h: f32,
-    snap_type: ScrollSnapType,
-    inner_snap_type: ScrollSnapType,
-    padding: Option<[f32; 4]>,
-    legacy_margin: f32,
-    dir: Direction,
-    x_wheel: bool,
-    focusable: bool,
-    items: Vec<ItemCfg>,
-    lanes: Vec<Vec<ItemCfg>>,
-    trailing: f32,
-    rebuild_on_snap: bool,
-    use_erased_handler: bool,
-    erased_handler: Option<ScrollSnapHandler>,
-    snaps: Vec<Option<String>>,
-    sources: Rc<std::cell::RefCell<Vec<ScrollSource>>>,
-    builds: Cell<usize>,
+pub(super) struct State {
+    pub(super) kind: LayoutKind,
+    pub(super) vp_w: f32,
+    pub(super) vp_h: f32,
+    pub(super) snap_type: ScrollSnapType,
+    pub(super) inner_snap_type: ScrollSnapType,
+    pub(super) padding: Option<[f32; 4]>,
+    pub(super) legacy_margin: f32,
+    pub(super) dir: Direction,
+    pub(super) x_wheel: bool,
+    pub(super) focusable: bool,
+    pub(super) items: Vec<ItemCfg>,
+    pub(super) lanes: Vec<Vec<ItemCfg>>,
+    pub(super) trailing: f32,
+    pub(super) rebuild_on_snap: bool,
+    pub(super) use_erased_handler: bool,
+    pub(super) erased_handler: Option<ScrollSnapHandler>,
+    pub(super) snaps: Vec<Option<String>>,
+    pub(super) sources: Rc<std::cell::RefCell<Vec<ScrollSource>>>,
+    pub(super) builds: Cell<usize>,
 }
 
 impl Default for State {
@@ -111,7 +111,7 @@ fn build_item(it: &ItemCfg) -> El {
     node
 }
 
-fn view(s: &State, _: &mut Cx<State>) -> El {
+pub(super) fn view(s: &State, _: &mut Cx<State>) -> El {
     s.builds.set(s.builds.get() + 1);
     let mut vp = col().key("vp").size(s.vp_w, s.vp_h).dir(s.dir);
     vp = match s.kind {
@@ -246,7 +246,7 @@ fn view(s: &State, _: &mut Cx<State>) -> El {
     col().w_full().h_full().child(vp)
 }
 
-fn vp_id(rt: &Runtime<State>) -> NodeId {
+pub(super) fn vp_id(rt: &Runtime<State>) -> NodeId {
     node_id(rt, "vp")
 }
 
@@ -254,15 +254,15 @@ fn node_id(rt: &Runtime<State>, key: &str) -> NodeId {
     rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some(key)).expect("key present").id
 }
 
-fn off_y(rt: &Runtime<State>) -> f64 {
+pub(super) fn off_y(rt: &Runtime<State>) -> f64 {
     rt.scroll.scrolls[&vp_id(rt)].offset
 }
 
-fn off_x(rt: &Runtime<State>) -> f64 {
+pub(super) fn off_x(rt: &Runtime<State>) -> f64 {
     rt.scroll.scrolls[&vp_id(rt)].x.offset
 }
 
-fn run_frames(rt: &mut Runtime<State>, n: usize) {
+pub(super) fn run_frames(rt: &mut Runtime<State>, n: usize) {
     for _ in 0..n {
         rt.frame(1.0 / 60.0);
     }
@@ -766,7 +766,7 @@ fn non_snap_scroller_is_unchanged_and_has_zero_snap_list_entries() {
     assert!(off_y(&rt) > 137.0);
 }
 
-fn item_xy(key: Option<&str>, w: f32, h: f32, align_x: ScrollSnapAlign, align_y: ScrollSnapAlign, stop: ScrollSnapStop) -> ItemCfg {
+pub(super) fn item_xy(key: Option<&str>, w: f32, h: f32, align_x: ScrollSnapAlign, align_y: ScrollSnapAlign, stop: ScrollSnapStop) -> ItemCfg {
     ItemCfg { key: key.map(str::to_string), w, h, align_x, align_y, stop, margin: [0.0; 4] }
 }
 
