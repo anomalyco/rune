@@ -285,16 +285,20 @@ impl paint_state::PaintState {
 }
 
 impl types::TreeState {
-    pub(super) fn rest(&mut self) {
+    pub(super) fn rest(&mut self, idle_rest: bool) {
         let live = self.nodes.len();
         let input_fresh = self.fresh_input_indices().is_some();
         shrink_vec(&mut self.nodes, 64);
-        // Keep spare_nodes large enough to ping-pong the current tree without reallocating on
-        // the next commit, while releasing excess capacity from an earlier large view.
-        self.spare_nodes.clear();
-        let spare_cap = live.max(64);
-        if self.spare_nodes.capacity() > spare_cap.saturating_mul(2) {
-            self.spare_nodes.shrink_to(spare_cap);
+        // On periodic active trims keep spare_nodes large enough to ping-pong the current tree
+        // without reallocating on the next commit; on true idle rest release it completely.
+        if idle_rest {
+            self.spare_nodes = Vec::new();
+        } else {
+            self.spare_nodes.clear();
+            let spare_cap = live.max(64);
+            if self.spare_nodes.capacity() > spare_cap.saturating_mul(2) {
+                self.spare_nodes.shrink_to(spare_cap);
+            }
         }
         self.node_index.rest(&self.nodes);
         shrink_vec(&mut self.built_ids, 64);
@@ -462,7 +466,7 @@ impl RuntimeCore {
         // Release `spare_nodes` before trimming text/images so stale `Rc<Layout>` references from
         // prior commits drop their strong counts on this pass.
         self.prune_path_ids();
-        self.tree.rest();
+        self.tree.rest(false);
         self.commit.trim_unused();
         self.text.trim_unused();
         self.images.trim_unused();
@@ -476,7 +480,7 @@ impl RuntimeCore {
     /// [`Self::drop_images`] first so retained `Pixels` references and CPU image atlas pages go too.
     pub(crate) fn rest(&mut self) {
         self.prune_path_ids();
-        self.tree.rest();
+        self.tree.rest(true);
         self.commit.rest();
         self.text.rest();
         self.images.rest();

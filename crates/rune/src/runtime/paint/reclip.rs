@@ -109,6 +109,7 @@ pub(super) fn patch_inh_clips(
 /// Fractional-scale rounding tolerance for `check_shifted`: preserves the `1e-4` pt floor near
 /// the origin and scales by 4 `f32` ULPs of the dominant coordinate magnitude so ordinary rounding
 /// on large coordinates does not false-trip while real subpixel shifts remain rejected.
+#[cfg(any(debug_assertions, test))]
 #[inline(always)]
 pub(super) fn near_coord(a: f32, b: f32, ref_mag: f32) -> bool {
     if !a.is_finite() || !b.is_finite() { return false; }
@@ -117,6 +118,7 @@ pub(super) fn near_coord(a: f32, b: f32, ref_mag: f32) -> bool {
     (a - b).abs() <= 1e-4_f32.max(4.0 * ulp)
 }
 
+#[cfg(any(debug_assertions, test))]
 #[inline(always)]
 pub(super) fn near_rect(a: [f32; 4], b: [f32; 4], ref_r: [f32; 4], pow2: bool) -> bool {
     if pow2 { (0..4).all(|e| a[e].is_finite() && a[e] == b[e]) } else { (0..4).all(|e| near_coord(a[e], b[e], ref_r[e])) }

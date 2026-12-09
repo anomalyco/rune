@@ -103,11 +103,12 @@ impl Uploads {
         self.occlusion.give_back();
         self.sync_gauge();
     }
-    /// Shrinks excess instance-shadow capacity and releases empty `lists` scratch at visible rest (`give_back(false)`).
+    /// Shrinks excess instance-shadow capacity and releases `atlas_rect` and empty `lists`/`promoted` scratch at visible rest (`give_back(false)`).
     #[cfg(not(target_arch = "wasm32"))]
     pub(super) fn shrink_idle(&mut self) {
         let target = self.instances.len().max(256);
         if self.instances.capacity() > target.saturating_mul(2) { self.instances.shrink_to(target); }
+        self.atlas_rect = Vec::new();
         if self.lists.is_empty() { self.lists = Vec::new(); }
         if self.promoted.is_empty() { self.promoted = Vec::new(); }
         self.sync_gauge();

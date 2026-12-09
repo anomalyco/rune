@@ -436,6 +436,7 @@ pub(in crate::runtime) fn inh_keys(p: &Inh, c: &InhCold, is_default_cold: bool) 
 }
 
 /// The bits of what a node inherits, resolving `p.cold` against `cold_table`.
+#[cfg(debug_assertions)]
 pub(in crate::runtime) fn inh_key(p: &Inh, cold_table: &[InhCold]) -> u64 {
     match p.cold.checked_sub(1).and_then(|k| cold_table.get(k as usize)) {
         Some(c) => inh_keys(p, c, false).0,

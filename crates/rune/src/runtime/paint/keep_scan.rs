@@ -500,44 +500,48 @@ impl PaintKeep {
     pub(in crate::runtime) fn rest(&mut self, live_nodes: usize, live_inst: usize, idle_rest: bool) {
         use crate::runtime::rest::{shrink_clear, shrink_map, shrink_vec};
         let nf = (live_nodes.saturating_mul(2)).max(64);
+        let scratch_nf = if idle_rest { 64 } else { nf };
         let inst_floor = if idle_rest { 256 } else { live_inst.max(256) };
         shrink_vec(&mut self.recs, nf);
         shrink_vec(&mut self.shift, nf);
         shrink_vec(&mut self.pages, 64);
         shrink_vec(&mut self.images, 64);
         shrink_vec(&mut self.moved, 64);
-        shrink_clear(&mut self.prev, nf);
-        shrink_clear(&mut self.prev_shift, nf);
+        shrink_clear(&mut self.prev, scratch_nf);
+        shrink_clear(&mut self.prev_shift, scratch_nf);
         shrink_clear(&mut self.prev_pages, 64);
         shrink_clear(&mut self.prev_images, 64);
         shrink_clear(&mut self.instances, inst_floor);
         shrink_clear(&mut self.marks, inst_floor);
-        shrink_clear(&mut self.hits, nf);
-        shrink_clear(&mut self.wheel, nf);
+        shrink_clear(&mut self.hits, scratch_nf);
+        shrink_clear(&mut self.wheel, scratch_nf);
         shrink_clear(&mut self.overlay, 32);
         shrink_clear(&mut self.help, 32);
         shrink_clear(&mut self.drop, 32);
-        shrink_clear(&mut self.drawn, nf);
-        shrink_clear(&mut self.drawn_scale, nf);
-        shrink_clear(&mut self.seen, nf);
-        shrink_clear(&mut self.inh, nf);
+        shrink_clear(&mut self.drawn, scratch_nf);
+        shrink_clear(&mut self.drawn_scale, scratch_nf);
+        shrink_clear(&mut self.seen, scratch_nf);
+        shrink_clear(&mut self.inh, scratch_nf);
         shrink_clear(&mut self.inh_cold, 32);
         shrink_clear(&mut self.sticky_frame, 32);
-        shrink_clear(&mut self.moved_at, nf);
-        shrink_clear(&mut self.old, nf);
+        shrink_clear(&mut self.moved_at, scratch_nf);
+        shrink_clear(&mut self.old, scratch_nf);
         self.fits_stamp = None;
         self.base_cache = None;
-        shrink_clear(&mut self.end, nf);
-        shrink_clear(&mut self.clean, nf);
-        shrink_clear(&mut self.fits, nf);
-        shrink_clear(&mut self.ranged, nf);
-        shrink_clear(&mut self.own_at, nf);
-        shrink_clear(&mut self.keep_at, nf);
+        shrink_clear(&mut self.end, scratch_nf);
+        shrink_clear(&mut self.clean, scratch_nf);
+        shrink_clear(&mut self.fits, scratch_nf);
+        shrink_clear(&mut self.ranged, scratch_nf);
+        shrink_clear(&mut self.own_at, scratch_nf);
+        shrink_clear(&mut self.keep_at, scratch_nf);
         shrink_clear(&mut self.open, 64);
         self.by_id.clear();
-        shrink_map(&mut self.by_id, nf);
-        shrink_clear(&mut self.verify, nf);
-        shrink_clear(&mut self.verify_shift, nf);
+        shrink_map(&mut self.by_id, scratch_nf);
+        #[cfg(debug_assertions)]
+        {
+            shrink_clear(&mut self.verify, scratch_nf);
+            shrink_clear(&mut self.verify_shift, scratch_nf);
+        }
         self.cycles.rest();
     }
 
@@ -617,12 +621,11 @@ impl state::PaintState {
 
     #[inline]
     pub(in crate::runtime) fn material_flags_bits(&self) -> u8 {
-        let mut bits = (self.native_materials as u8) | ((self.wayland_blur_materials as u8) << 1);
         #[cfg(any(test, all(target_os = "windows", feature = "windows-system-material")))]
-        {
-            bits |= (self.windows_acrylic_materials as u8) << 2;
-        }
-        bits
+        let acrylic = (self.windows_acrylic_materials as u8) << 2;
+        #[cfg(not(any(test, all(target_os = "windows", feature = "windows-system-material"))))]
+        let acrylic = 0;
+        (self.native_materials as u8) | ((self.wayland_blur_materials as u8) << 1) | acrylic
     }
 
     /// Whether the next paint has been forced fresh via `PaintKeep::off_once`.

@@ -126,9 +126,9 @@ pub(in crate::runtime) struct PaintKeep {
     /// Viewport bounds in device pixels for this paint pass.
     vp: [f32; 4],
     /// Debug builds: the last paint's index of a subtree painted to check its copy.
-    verify: Vec<u32>,
-    verify_shift: Vec<Option<shift::ShiftPlan>>,
-    verify_span: (usize, usize),
+    #[cfg(debug_assertions)] verify: Vec<u32>,
+    #[cfg(debug_assertions)] verify_shift: Vec<Option<shift::ShiftPlan>>,
+    #[cfg(debug_assertions)] verify_span: (usize, usize),
     /// Tests: execute actual keep copies instead of the debug-only verify pass.
     #[cfg(test)]
     pub(in crate::runtime) force_copy: bool,
@@ -192,37 +192,31 @@ impl PaintKeep {
     /// Debug builds: records a self-check mismatch, writes the diagnostic to stderr, and panics
     /// when strict mode is active. Cold path: healthy debug frames never call this, and release
     /// builds compile it out.
+    #[cfg(debug_assertions)]
     #[cold]
     #[inline(never)]
     pub(super) fn record_mismatch(&mut self, shifted: bool, path: &str, differ: &[&str]) {
-        #[cfg(debug_assertions)]
-        {
-            if shifted {
-                self.verify_mismatches += 1;
-            } else {
-                self.check_mismatches += 1;
-            }
-            let kind = if shifted { " (scroll)" } else { "" };
-            let joined = differ.join(", ");
-            eprintln!(
-                "rune: paint keep{kind}: {path} would have copied what differs: {joined} (set RUNE_PAINT_KEEP_STRICT=1 to panic)"
-            );
-            #[cfg(test)]
-            let allowed = self.allow_check_mismatch;
-            #[cfg(not(test))]
-            let allowed = false;
-            if !allowed {
-                let env = rune_core::env::var("RUNE_PAINT_KEEP_STRICT");
-                if should_panic_on_mismatch(self.strict_check, cfg!(test), env.as_deref()) {
-                    panic!(
-                        "rune: paint keep{kind}: {path} would have copied what differs: {joined} (set RUNE_PAINT_KEEP_STRICT=1 to panic)"
-                    );
-                }
-            }
+        if shifted {
+            self.verify_mismatches += 1;
+        } else {
+            self.check_mismatches += 1;
         }
-        #[cfg(not(debug_assertions))]
-        {
-            let _ = (shifted, path, differ);
+        let kind = if shifted { " (scroll)" } else { "" };
+        let joined = differ.join(", ");
+        eprintln!(
+            "rune: paint keep{kind}: {path} would have copied what differs: {joined} (set RUNE_PAINT_KEEP_STRICT=1 to panic)"
+        );
+        #[cfg(test)]
+        let allowed = self.allow_check_mismatch;
+        #[cfg(not(test))]
+        let allowed = false;
+        if !allowed {
+            let env = rune_core::env::var("RUNE_PAINT_KEEP_STRICT");
+            if should_panic_on_mismatch(self.strict_check, cfg!(test), env.as_deref()) {
+                panic!(
+                    "rune: paint keep{kind}: {path} would have copied what differs: {joined} (set RUNE_PAINT_KEEP_STRICT=1 to panic)"
+                );
+            }
         }
     }
 }
@@ -249,7 +243,9 @@ fn bits(h: &mut rune_motion::Fx, v: &[f32]) {
     }
 }
 
-pub(super) use inh::{inh_key, inh_keys};
+#[cfg(debug_assertions)]
+pub(super) use inh::inh_key;
+pub(super) use inh::inh_keys;
 pub(super) use shift::inh_key_from_base;
 
 /// Inherited state keys for node `i`, folding the enclosing scroll viewport's sticky band
@@ -365,11 +361,11 @@ impl RuntimeCore {
         k.key = key;
         k.vp = vp;
         let n = self.tree.nodes.len();
-        k.verify.clear();
-        k.verify.resize(n, NONE);
-        k.verify_shift.clear();
-        k.verify_shift.resize(n, None);
-        k.verify_span = (0, 0);
+        #[cfg(debug_assertions)] {
+            k.verify.clear(); k.verify.resize(n, NONE);
+            k.verify_shift.clear(); k.verify_shift.resize(n, None);
+            k.verify_span = (0, 0);
+        }
         if !k.recording {
             scan::sync_focus_stamp(k, cur_focus, cur_focus_flags, cur_default_ring);
             return;
@@ -509,13 +505,14 @@ impl RuntimeCore {
         let r = k.prev[o];
         let end = k.end[i] as usize;
         if !r.keep || r.end as usize - o != end - i { return None; }
-        #[cfg(test)]
+        #[cfg(all(debug_assertions, test))]
         let force_copy = k.force_copy;
-        #[cfg(not(test))]
+        #[cfg(all(debug_assertions, not(test)))]
         let force_copy = false;
         let imgs = r.images[0] as usize..r.images[1] as usize;
         if r.inh == inh {
-            if cfg!(debug_assertions) && !force_copy {
+            #[cfg(debug_assertions)]
+            if !force_copy {
                 if !self.paint.keep.prev_images[imgs].iter().all(|h| self.images.can_hold(h)) { return None; }
                 // Checked as one: what it holds paints as it does, inside it.
                 let (a, b) = self.paint.keep.verify_span;
@@ -534,10 +531,9 @@ impl RuntimeCore {
         }
         let pcold = pcold_buf.unwrap_or_else(|| self.paint.inh_cold_of(pinh));
         let plan = shift::plan(self, i, o, pinh, pcold, inh, inh_base)?;
-        if cfg!(debug_assertions) && !force_copy {
-            if plan.mode == shift::ShiftMode::Visible && !self.paint.keep.prev_images[imgs].iter().all(|h| self.images.can_hold(h)) {
-                return None;
-            }
+        #[cfg(debug_assertions)]
+        if !force_copy {
+            if plan.mode == shift::ShiftMode::Visible && !self.paint.keep.prev_images[imgs].iter().all(|h| self.images.can_hold(h)) { return None; }
             let (a, b) = self.paint.keep.verify_span;
             if !(a..b).contains(&i) {
                 self.paint.keep.verify[i] = o as u32;
@@ -730,12 +726,10 @@ impl RuntimeCore {
                 k.recs[p].keep &= closed.keep;
                 shift::fold_into_parent(&self.tree.nodes, &mut k.shift, closed, r, p);
             }
-            if cfg!(debug_assertions) && self.paint.keep.verify.get(r).is_some_and(|&o| o != NONE) {
-                self.keep_check(r);
-            }
+            #[cfg(debug_assertions)]
+            if self.paint.keep.verify.get(r).is_some_and(|&o| o != NONE) { self.keep_check(r); }
         }
     }
-
 
     /// The end of a paint: what was moved is painted, and what wasn't kept is said.
     pub(in crate::runtime) fn keep_end(&mut self) {
@@ -774,6 +768,7 @@ impl RuntimeCore {
     }
 
     /// Debug builds: subtree `r` painted what its copy from the last paint would have.
+    #[cfg(debug_assertions)]
     fn keep_check(&mut self, r: usize) {
         let o = self.paint.keep.verify[r] as usize;
         if let Some(plan) = self.paint.keep.verify_shift[r] {
@@ -811,6 +806,7 @@ impl RuntimeCore {
     }
 
     /// Whether a debug check mismatch is explained by a held image changing after `keep_or_paint`'s `can_hold`.
+    #[cfg(debug_assertions)]
     pub(super) fn held_images_raced(&self, was_images: [u32; 2], differ: &[&str]) -> bool {
         let imgs = was_images[0] as usize..was_images[1] as usize;
         !imgs.is_empty() && differ.contains(&"held images")

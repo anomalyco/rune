@@ -324,6 +324,7 @@ fn held_header_after_dropping_sticky_never_copies_stale_paint() {
     }
 }
 
+#[cfg(debug_assertions)]
 #[test]
 fn record_mismatch_counts_both_plain_and_scroll_and_enforces_strict_policy() {
     // Downstream debug builds (is_test = false) must never panic by default.
