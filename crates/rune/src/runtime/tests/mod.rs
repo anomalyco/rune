@@ -107,6 +107,7 @@ mod titlebar_press;
 mod trailing_last_line;
 mod transparent;
 mod unseen_entrances;
+mod vector_scene;
 mod walk_support;
 mod animated_image_pause;
 mod window_wake;

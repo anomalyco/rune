@@ -30,6 +30,7 @@ pub mod theme;
 pub mod time;
 pub mod tok;
 pub mod tracked;
+pub mod vector;
 
 pub use color::Color;
 pub use color::oklch;
@@ -74,6 +75,7 @@ pub use tracked::Reads;
 pub use tracked::Tracked;
 pub use tracked::TrackedToken;
 pub use tracked::tracked_reads;
+pub use vector::{Affine2, MorphPath, ResolvedPaint, ShapeSink, Track, TrackActivity, TrackEasing, TrackKey, Transform2D, VectorFill, VectorFit, VectorGeometry, VectorGroup, VectorLerp, VectorNode, VectorPaint, VectorPlayer, VectorScene, VectorShape, VectorSink, VectorStep, VectorStroke};
 
 /// Wakes the shell from another thread (new data arrived); a no-op headless.
 pub type Waker = std::sync::Arc<dyn Fn() + Send + Sync>;

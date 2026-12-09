@@ -614,6 +614,16 @@ pub fn canvas_with_live(
     e
 }
 
+/// Paints a retained [`VectorScene`](crate::VectorScene) sampled at `time_secs` with its `view_box`.
+pub fn canvas_vector(scene: &crate::VectorScene, time_secs: f64) -> El {
+    canvas(scene.sample_shape(time_secs))
+}
+
+/// Paints a retained [`VectorScene`](crate::VectorScene) sampled at `time_secs` fitted to layout bounds.
+pub fn canvas_vector_fit(scene: std::sync::Arc<crate::VectorScene>, time_secs: f64, fit: crate::VectorFit) -> El {
+    canvas_with(move |size, _| scene.sample_shape_in(size, time_secs, fit))
+}
+
 impl El {
 
     /// Bind opacity directly to a latest-wins value, without rebuilding or laying out the view.
