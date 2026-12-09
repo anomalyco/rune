@@ -33,4 +33,4 @@ jobs:
           cache-on-failure: true
       - run: cargo clippy --workspace --all-targets
       - name: Clippy rune-perf-monitor ui feature
-        run: cargo clippy -p rune-perf-monitor --features ui --all-targets -- -D warnings
+        run: cargo clippy -p rune-perf-monitor --features ui --all-targets --no-deps -- -D warnings

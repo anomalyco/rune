@@ -218,7 +218,7 @@ pub(crate) fn render_right_full<S: 'static>(ctx: &PanelViewCtx<'_, S>) -> El {
     };
     let alloc_h = 15.0f32;
     let plot_h = (frame_h - 117.0).max(34.0);
-    let ring_size = if inner_w >= 300.0 {
+    let ring_size: f32 = if inner_w >= 300.0 {
         84.0
     } else if inner_w >= 230.0 {
         68.0

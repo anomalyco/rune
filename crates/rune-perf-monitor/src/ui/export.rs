@@ -4,7 +4,7 @@
 //! [`PanelSnapshot`] plus optional [`PerfAttribution`] into portable, app-agnostic reports.
 
 use std::fmt::{self, Write as _};
-use std::io::{self, Write as _};
+use std::io;
 
 use crate::json_fmt::write_json_str;
 use crate::ui::PerfAttribution;
