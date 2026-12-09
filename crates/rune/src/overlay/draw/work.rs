@@ -207,7 +207,7 @@ pub(in crate::overlay) fn prepare_render(overlay: &mut OverlayFrame<'_>, drawabl
     {
         let rt = overlay.app.rt_mut();
         prepare_gpu_resources(renderer, gpu, rt, size, true);
-        renderer.next_instances(rt.paint_count(), overlay.looped.clone());
+        renderer.next_instances(rt.paint_count(), overlay.looped.clone(), &rt.instances);
     }
     let encoder = create_frame_encoder(gpu);
     // On a loop-only frame, redraw only where the loop drew into the renderer's kept frame and

@@ -37,9 +37,8 @@ pub(super) struct Uploads {
     srgb: Option<(bool, bool, [u32; 2])>,
     /// `Staging::lost` as last seen by `prepare` and by `upload_images`.
     lost: (u64, u64),
-    /// The paint the next `prepare`'s instances come from, and which of them alone changed
-    /// since the last `prepare` of that paint (`Renderer::next_instances`).
-    next: Option<(u64, Option<Vec<u32>>)>,
+    /// `(paint, patched, (ptr, len))` of the next live UI frame (`Renderer::next_instances`).
+    next: Option<(u64, Option<Vec<u32>>, (usize, usize))>,
     /// The paint `instances` came from, when the last `prepare` was told it.
     held_paint: Option<u64>,
     /// The last `prepare` wrote only a loop-only frame's slots.
@@ -73,6 +72,7 @@ impl Uploads {
         self.held_paint = None;
         self.occlusion.invalidate();
     }
+    pub(super) fn invalidate_ui_baseline(&mut self) { self.ui_instances_valid = false; self.held_paint = None; self.next = None; }
 
     pub(super) fn staging(&mut self, device: &wgpu::Device, queue: &wgpu::Queue) -> Staging {
         self.staging.get_or_insert_with(|| Staging::new(device, queue)).clone()
@@ -358,7 +358,9 @@ impl Renderer {
             all.extend_from_slice(l);
             ranges.push(a..all.len() as u32);
         }
+        self.uploads.next = None;
         self.prepare(device, queue, atlas, &all, viewport);
+        self.uploads.invalidate_ui_baseline();
         all.clear();
         self.uploads.lists = all;
         ranges
@@ -384,9 +386,10 @@ impl Renderer {
         instances: &[Instance],
         viewport: (u32, u32),
     ) {
-        // A caller may draw these lists into several different formats with draw_range.
-        self.prepare_with_precision(device, queue, atlas, instances, viewport, false);
-        self.uploads.ui_instances_valid = false;
+        // Preserve UI baseline when a Compositor::partial_frames() passes the exact expected UI slice.
+        let matched = self.prepare_with_precision(device, queue, atlas, instances, viewport, false);
+        self.uploads.ui_instances_valid = matched;
+        if !matched { self.uploads.held_paint = None; }
     }
 
     /// The default UI pass draws the root into one known target. Its float intermediate layers
@@ -394,12 +397,12 @@ impl Renderer {
     pub(crate) fn prepare_ui(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, atlas: &mut Atlas,
         instances: &[Instance], viewport: (u32, u32)) {
         let bytes = self.srgb_blend && matches!(self.format, wgpu::TextureFormat::Bgra8Unorm | wgpu::TextureFormat::Rgba8Unorm);
-        self.prepare_with_precision(device, queue, atlas, instances, viewport, bytes);
+        let _ = self.prepare_with_precision(device, queue, atlas, instances, viewport, bytes);
         self.uploads.ui_instances_valid = true;
     }
 
     pub(super) fn prepare_with_precision(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, atlas: &mut Atlas,
-        instances: &[Instance], viewport: (u32, u32), byte_source: bool) {
+        instances: &[Instance], viewport: (u32, u32), byte_source: bool) -> bool {
         if self.springs.is_some() { assert_eq!(instances.len(), self.spring_instances); }
         // The pinned pipelines (`variant::start_pinned`): asked for at the first prepare, taken once their thread has them.
         if self.pinned.is_none() && self.pinned_building.is_none() { self.start_pinned(device); }
@@ -490,7 +493,7 @@ impl Renderer {
         if self.instances.ensure(device, instances.len()) {
             self.uploads.forget_instances();
         }
-        self.write_instances(&staging, instances);
+        let matched_ui = self.write_instances(&staging, instances);
         // Geometry uploads must preserve a presentation timestamp already latched this frame.
         if self.uploads.viewport.swap(pack(viewport), Ordering::Relaxed) != pack(viewport) {
             staging.write_buffer(&self.globals, std::mem::offset_of!(Globals, viewport) as u64, bytemuck::cast_slice(&[viewport.0 as f32, viewport.1 as f32]));
@@ -530,6 +533,7 @@ impl Renderer {
         }
         #[cfg(all(feature = "alloc-sites", not(target_arch = "wasm32")))]
         self.report_pools();
+        matched_ui
     }
 
     /// A window's or overlay's first native surface: its renderer's pipeline compiles on a thread
@@ -693,12 +697,15 @@ impl Renderer {
     /// at a time. Spans less than a block apart merge, so a scroll writes one span and a frame
     /// where a few instances move writes only those. A span whose `params` changed asks `prepare`
     /// to batch again.
-    fn write_instances(&mut self, staging: &Staging, instances: &[Instance]) {
-        let next = self.uploads.next.take();
+    fn write_instances(&mut self, staging: &Staging, instances: &[Instance]) -> bool {
+        let id = (instances.as_ptr() as usize, instances.len());
+        let next = self.uploads.next.take().filter(|(_, _, expected)| *expected == id);
+        let matched_ui = next.is_some();
         self.uploads.patched = false;
-        if let Some((paint, Some(patched))) = &next && self.uploads.held_paint == Some(*paint) && instances.len() == self.uploads.instances.len() {
+        if let Some((paint, Some(patched), _)) = &next && self.uploads.ui_instances_valid && self.uploads.held_paint == Some(*paint) && instances.len() == self.uploads.instances.len() {
             self.uploads.patched = true;
-            return self.write_patched(staging, instances, patched);
+            self.write_patched(staging, instances, patched);
+            return true;
         }
         self.uploads.held_paint = next.map(|n| n.0);
         let held = &mut self.uploads.instances;
@@ -722,6 +729,7 @@ impl Renderer {
         if let Some(span) = open { rebatch |= Self::write_span(self.instances.buffer(), held, staging, instances, span); }
         self.uploads.batched &= !rebatch;
         if changed { self.uploads.occlusion.invalidate(); }
+        matched_ui
     }
 
     /// Writes only `patched` (ascending): the instances a loop-only frame changed (a dot's colour,
@@ -761,16 +769,13 @@ impl Renderer {
     pub(crate) fn last_instances(&self) -> Option<&[Instance]> {
         self.uploads.ui_instances_valid.then_some(&self.uploads.instances[..])
     }
-    /// The instances the buffer holds, when they are paint `paint`'s and `len` of them.
     #[cfg(not(target_arch = "wasm32"))]
     pub(super) fn held_instances(&self, paint: u64, len: usize) -> Option<&[Instance]> {
-        (self.uploads.held_paint == Some(paint) && self.uploads.instances.len() == len).then_some(&self.uploads.instances[..])
+        (self.uploads.ui_instances_valid && self.uploads.held_paint == Some(paint) && self.uploads.instances.len() == len).then_some(&self.uploads.instances[..])
     }
-
-    /// The next `prepare`'s instances are paint `paint`'s (`runtime/paint/cycle.rs`). With
-    /// `patched`, only those instances changed since the last `prepare` of the same paint.
-    pub(crate) fn next_instances(&mut self, paint: u64, patched: Option<Vec<u32>>) {
-        self.uploads.next = Some((paint, patched));
+    /// Tags the next `prepare` matching `instances`'s `(ptr, len)` as live UI `paint` (with optional `patched` slots).
+    pub(crate) fn next_instances(&mut self, paint: u64, patched: Option<Vec<u32>>, instances: &[Instance]) {
+        self.uploads.next = Some((paint, patched, (instances.as_ptr() as usize, instances.len())));
     }
 
     /// Adds `span` to the open span if it is less than a block past it, or writes the open span

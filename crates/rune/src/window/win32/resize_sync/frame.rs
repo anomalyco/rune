@@ -183,7 +183,7 @@ fn run_drag_frame_inner<S: DragSeam>(
         prepare_gpu_resources_with(renderer, gpu, rt, size, true, |renderer, _rt| {
             renderer.set_punched_surfaces(Vec::new());
         });
-        renderer.next_instances(rt.paint_count(), None);
+        renderer.next_instances(rt.paint_count(), None, &rt.instances);
     }
     profile.mark_uploaded();
 

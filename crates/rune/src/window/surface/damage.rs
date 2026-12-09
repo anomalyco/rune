@@ -139,13 +139,14 @@ impl Damage {
         if !self.current(size, clear, swap) {
             return Err("a new swap chain");
         }
+        let Some(last) = prev else { return Err("no previous frame"); };
         if !self.shape.is_some_and(|s| s.atlas_resets == atlas.resets)
             || self.atlas_rasterized != atlas.rasterized
             || atlas.pending_fills
         {
             return Err("glyph atlas");
         }
-        if atlas.dirty_rows && !prev.is_some_and(|last| any_patched_differs(last, instances, patched)) {
+        if atlas.dirty_rows && !any_patched_differs(last, instances, patched) {
             return Err("glyph atlas");
         }
         Ok(())

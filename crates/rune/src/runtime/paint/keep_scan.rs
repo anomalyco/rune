@@ -493,9 +493,10 @@ impl PaintKeep {
 
     /// Releases excess capacity in `PaintKeep`'s stale swap buffers and live record arrays at rest
     /// while keeping the last paint's `recs`/`shift`/`pages` intact for the next paint.
-    pub(in crate::runtime) fn rest(&mut self, live_nodes: usize, _live_inst: usize) {
+    pub(in crate::runtime) fn rest(&mut self, live_nodes: usize, live_inst: usize, idle_rest: bool) {
         use crate::runtime::rest::{shrink_clear, shrink_map, shrink_vec};
         let nf = (live_nodes.saturating_mul(2)).max(64);
+        let inst_floor = if idle_rest { 256 } else { live_inst.max(256) };
         shrink_vec(&mut self.recs, nf);
         shrink_vec(&mut self.shift, nf);
         shrink_vec(&mut self.pages, 64);
@@ -505,8 +506,8 @@ impl PaintKeep {
         shrink_clear(&mut self.prev_shift, nf);
         shrink_clear(&mut self.prev_pages, 64);
         shrink_clear(&mut self.prev_images, 64);
-        shrink_clear(&mut self.instances, 256);
-        shrink_clear(&mut self.marks, 256);
+        shrink_clear(&mut self.instances, inst_floor);
+        shrink_clear(&mut self.marks, inst_floor);
         shrink_clear(&mut self.hits, nf);
         shrink_clear(&mut self.wheel, nf);
         shrink_clear(&mut self.overlay, 32);
@@ -674,6 +675,7 @@ pub(in crate::runtime::paint) fn rest_paint_state(
     ps: &mut state::PaintState,
     live_nodes: usize,
     live_inst: usize,
+    idle_rest: bool,
     tree: &types::TreeState,
 ) {
     use crate::runtime::rest::{shrink_clear, shrink_map, shrink_set, shrink_vec};
@@ -743,7 +745,7 @@ pub(in crate::runtime::paint) fn rest_paint_state(
     ps.text_quads.rest(|id| tree.node_index.contains_key(&id));
     ps.gradient_glyphs.rest();
     ps.fast.rest(tree);
-    ps.keep.rest(live_nodes, live_inst);
+    ps.keep.rest(live_nodes, live_inst, idle_rest);
 }
 
 impl RuntimeCore {

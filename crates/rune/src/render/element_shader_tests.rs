@@ -508,6 +508,7 @@ fn fs_main(in: RuneShaderIn) -> @location(0) vec4<f32> {
         damage.plan_with(renderer.last_instances(), &rt.instances, size, clear, 1, GlyphAtlas::of(&rt.text.atlas), true, false),
         Plan::All(_),
     ));
+    let prev = rt.instances.clone();
     renderer.render_runtime_to_offscreen(&gpu.device, &gpu.queue, &target, &mut rt);
     assert!(!renderer.layers.in_place(), "active El::shader layer must not report in_place");
     assert_eq!(renderer.redraws_in_place(false), Err("layer"));
@@ -525,7 +526,7 @@ fn fs_main(in: RuneShaderIn) -> @location(0) vec4<f32> {
     rt.settle_all();
     rt.frame(1.0 / 60.0);
     let Plan::Part { draw, .. } =
-        damage.plan_with(renderer.last_instances(), &rt.instances, size, clear, 1, GlyphAtlas::of(&rt.text.atlas), true, false)
+        damage.plan_with(Some(&prev), &rt.instances, size, clear, 1, GlyphAtlas::of(&rt.text.atlas), true, false)
     else {
         panic!("expected Damage::plan to isolate the small child update");
     };

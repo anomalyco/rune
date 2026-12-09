@@ -421,7 +421,7 @@ fn arm_loop_and_give_back_respect_restore_via_copy_on_copy_dst_target() {
             let readback = rune_staging::Readback::new(&gpu.device, "damaged-loop-readback", size.0, size.1, 4);
             let clear = rt.clear_color();
             renderer.set_fade_stops(rt.fade_stops());
-            renderer.next_instances(rt.core().paint_count(), looped.clone());
+            renderer.next_instances(rt.core().paint_count(), looped.clone(), &rt.instances);
             let atlas = GlyphAtlas::of(&rt.text.atlas);
             let mut used_loop = false;
             if let Some(p) = looped.as_deref()

@@ -543,7 +543,7 @@ fn arm_loop_partial_redraw_presents_full_drawable_across_copy_and_blit_paths() {
             let readback = rune_staging::Readback::new(&gpu.device, "arm-loop-readback", size.0, size.1, 4);
             let clear = rt.clear_color();
             renderer.set_fade_stops(rt.fade_stops());
-            renderer.next_instances(rt.core().paint_count(), looped.cloned());
+            renderer.next_instances(rt.core().paint_count(), looped.cloned(), &rt.instances);
             let atlas = GlyphAtlas::of(&rt.text.atlas);
             let mut used_arm_loop = false;
             if let Some(p) = looped
@@ -822,7 +822,7 @@ fn arm_loop_transparent_overlay_rotating_icon_matches_fresh_across_copy_and_blit
             let readback = rune_staging::Readback::new(&gpu.device, "overlay-arm-loop-readback", size.0, size.1, 4);
             let clear = [0.0; 4];
             renderer.set_fade_stops(rt.fade_stops());
-            renderer.next_instances(rt.core().paint_count(), looped.cloned());
+            renderer.next_instances(rt.core().paint_count(), looped.cloned(), &rt.instances);
             let atlas = GlyphAtlas::of(&rt.text.atlas);
             let mut used_arm_loop = false;
             if let Some(p) = looped

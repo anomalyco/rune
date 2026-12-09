@@ -174,20 +174,25 @@ fn prepare_text(
         let keep_revealed_deco = input.is_none() && t.cold.secure_revealed;
         t.selectable = false;
         if let Some(cold) = t.cold.get_mut_if_some() {
-            let (strikes, highlights) = if keep_revealed_deco {
-                (std::mem::take(&mut cold.strikes), std::mem::take(&mut cold.highlights))
-            } else {
-                (Vec::new(), Vec::new())
-            };
-            cold.clear_content_ranges(true);
-            cold.strikes = strikes;
-            cold.highlights = highlights;
-            cold.trailing_last_line = None;
             cold.text_indent = 0.0;
-            cold.hanging_indent = crate::text::HangingIndent::None;
-            cold.line_layouts.clear();
-            cold.advance_in = None;
-            cold.live = None;
+            if cold.rare.get().is_some() {
+                let (strikes, highlights) = if keep_revealed_deco {
+                    let rare = &mut *cold.rare;
+                    (std::mem::take(&mut rare.strikes), std::mem::take(&mut rare.highlights))
+                } else {
+                    (Vec::new(), Vec::new())
+                };
+                cold.clear_content_ranges(true);
+                if let Some(rare) = cold.rare.get_mut_if_some() {
+                    rare.strikes = strikes;
+                    rare.highlights = highlights;
+                    rare.trailing_last_line = None;
+                    rare.hanging_indent = crate::text::HangingIndent::None;
+                    rare.line_layouts.clear();
+                    rare.advance_in = None;
+                    rare.live = None;
+                }
+            }
         }
     }
     if input.is_some_and(|i| i.edit.is_hidden_multiline()) && let Some(t) = text {

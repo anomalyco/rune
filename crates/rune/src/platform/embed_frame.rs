@@ -509,7 +509,7 @@ impl EmbedDamage {
         self.pending = true;
         let images_changed = rt.images.pages.iter().any(|p| p.dirty.is_some());
         host_step::prepare_gpu_resources(renderer, gpu, rt, target.size, true);
-        renderer.next_instances(rt.paint_count(), None);
+        renderer.next_instances(rt.paint_count(), None, &rt.instances);
         renderer.arm_for_compositor(false);
         let in_place = !target.has_alpha && !images_changed && !target.has_compositor && !gpu.forces_whole_frames();
         let clear = rt.clear_color();

@@ -129,13 +129,13 @@ impl Drop for TextSpec {
     fn drop(&mut self) {
         if self.redacted {
             wipe_string(&mut self.content);
-            if let Some(cold) = self.cold.get_mut_if_some() {
-                if let Some(src) = &mut cold.source {
+            if let Some(rare) = self.cold.get_mut_if_some().and_then(|c| c.rare.get_mut_if_some()) {
+                if let Some(src) = &mut rare.source {
                     wipe_string(&mut src.text);
                 }
-                wipe_replacements(&mut cold.replacements);
-                wipe_replacements(&mut cold.a11y_replacements);
-                wipe_replacements(&mut cold.source_a11y_replacements);
+                wipe_replacements(&mut rare.replacements);
+                wipe_replacements(&mut rare.a11y_replacements);
+                wipe_replacements(&mut rare.source_a11y_replacements);
             }
         }
     }
@@ -515,10 +515,12 @@ impl TextSpec {
             cold.secure_revealed = false;
             cold.clear_content_ranges(true);
             cold.text_indent = 0.0;
-            cold.hanging_indent = crate::text::HangingIndent::None;
-            cold.line_layouts.clear();
             cold.mono_tab_columns = crate::text::DEFAULT_MONO_TAB_COLUMNS;
-            cold.line_height_mode = crate::text::LineHeightMode::Relative;
+            if let Some(rare) = cold.rare.get_mut_if_some() {
+                rare.hanging_indent = crate::text::HangingIndent::None;
+                rare.line_layouts.clear();
+                rare.line_height_mode = crate::text::LineHeightMode::Relative;
+            }
         }
         self.wrap = false;
         self.set_wrap_anywhere(false);
@@ -532,13 +534,13 @@ impl TextSpec {
         self.clear_shape();
         if self.redacted {
             self.set_case(None);
-            if let Some(cold) = self.cold.get_mut_if_some() {
-                cold.case_ranges.clear();
-                cold.concealed.clear();
-                wipe_replacements(&mut cold.replacements);
-                wipe_replacements(&mut cold.a11y_replacements);
-                wipe_replacements(&mut cold.source_a11y_replacements);
-                cold.source_uncopied.clear();
+            if let Some(rare) = self.cold.get_mut_if_some().and_then(|c| c.rare.get_mut_if_some()) {
+                rare.case_ranges.clear();
+                rare.concealed.clear();
+                wipe_replacements(&mut rare.replacements);
+                wipe_replacements(&mut rare.a11y_replacements);
+                wipe_replacements(&mut rare.source_a11y_replacements);
+                rare.source_uncopied.clear();
             }
             return;
         }

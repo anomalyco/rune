@@ -128,47 +128,47 @@ fn paragraph(t: &TextSpec, k: usize, (a, b): (usize, usize), last: bool, e: &mut
     if !t.cold.is_empty() {
         let cold = &mut *p.cold;
         if let Some(src_rare) = t.cold.rare.get() {
-        let rare = &mut *cold.rare;
-        rare.links = src_rare.links.iter().filter_map(|l| clip(l.start, l.end).map(|(start, end)| Link { start, end, ..l.clone() })).collect();
-        rare.helps = src_rare.helps.iter().filter_map(|h| clip(h.start, h.end).map(|(start, end)| crate::el::TextHelp { start, end, ..h.clone() })).collect();
-        rare.uncopied = src_rare.uncopied.iter().filter_map(|&(s, e)| clip(s, e)).collect();
-        rare.rings = src_rare.rings.iter().filter_map(|&(s, e, c, w)| clip(s, e).map(|(s, e)| (s, e, c, w))).collect();
-        rare.strikes = src_rare.strikes.iter().filter_map(|&(s, e, c)| clip(s, e).map(|(s, e)| (s, e, c))).collect();
-        rare.double_strikes = src_rare.double_strikes.iter().filter_map(|&(s, e, c)| clip(s, e).map(|(s, e)| (s, e, c))).collect();
-        rare.double_underlines = src_rare.double_underlines.iter().filter_map(|&(s, e, c)| clip(s, e).map(|(s, e)| (s, e, c))).collect();
-        rare.overlines = src_rare.overlines.iter().filter_map(|&(s, e, c)| clip(s, e).map(|(s, e)| (s, e, c))).collect();
-        rare.no_wrap_ranges = src_rare.no_wrap_ranges.iter().filter_map(|&(s, e)| clip(s, e)).collect();
-        rare.case_ranges = src_rare.case_ranges.iter().filter_map(|&(s, e, c)| clip(s, e).map(|(s, e)| (s, e, c))).collect();
-        rare.concealed = src_rare.concealed.iter().filter_map(|&(s, e)| clip(s, e)).collect();
-        rare.replacements = src_rare.replacements.iter().filter(|(s, e, _)| a32 <= *s && *e <= b32).map(|(s, e, r)| (s - a32, e - a32, r.clone())).collect();
-        rare.source_uncopied = src_rare.source_uncopied.iter().filter_map(|&(s, e)| clip(s, e)).collect();
-        rare.a11y_replacements = src_rare.a11y_replacements.iter().filter(|(s, e, _)| a32 <= *s && *e <= b32).map(|(s, e, r)| (s - a32, e - a32, r.clone())).collect();
-        rare.source_a11y_replacements = src_rare.source_a11y_replacements.iter().filter(|(s, e, _)| a32 <= *s && *e <= b32).map(|(s, e, r)| (s - a32, e - a32, r.clone())).collect();
-        rare.span_styles = src_rare.span_styles.iter().filter_map(|s| clip(s.start(), s.end()).map(|(a, b)| s.with_range(a, b))).collect();
-        rare.span_boxes = src_rare.span_boxes.iter().filter_map(|b| {
-            let (start, end) = clip(b.start, b.end)?;
-            let (cs, ce) = (b.start < a32, b.end > b32);
-            let mut style = b.style;
-            if cs || ce {
-                let c = style.corner_radii();
-                style = style
-                    .pad_x(if cs { 0.0 } else { style.pad_left() }, if ce { 0.0 } else { style.pad_right() })
-                    .corners([
-                        if cs { 0.0 } else { c[0] },
-                        if ce { 0.0 } else { c[1] },
-                        if ce { 0.0 } else { c[2] },
-                        if cs { 0.0 } else { c[3] },
-                    ]);
-            }
-            Some(crate::text::SpanBoxRun { start, end, style })
-        }).collect();
-        rare.highlights = src_rare.highlights.iter().filter_map(|h| clip(h.start, h.end).map(|(start, end)| crate::text::TextHighlight { start, end, ..h.clone() })).collect();
-        rare.line_fills = src_rare.line_fills.iter().filter_map(|f| clip(f.start, f.end).map(|(start, end)| crate::el::LineFill { start, end, ..*f })).collect();
-        // A chip lies inside one line; one across a newline has no paragraph to sit in.
-        rare.pills = src_rare.pills.iter().filter(|c| a32 <= c.start && c.end <= b32).map(|c| crate::text::PillChip { start: c.start - a32, end: c.end - a32, ..c.clone() }).collect();
-        rare.blocks = src_rare.blocks.get(k).copied().into_iter().collect();
-        rare.line_layouts = src_rare.line_layouts.get(k).copied().filter(|l| !l.is_default()).into_iter().collect();
-        rare.soft_breaks.clear();
+            let rare = &mut *cold.rare;
+            rare.links = src_rare.links.iter().filter_map(|l| clip(l.start, l.end).map(|(start, end)| Link { start, end, ..l.clone() })).collect();
+            rare.helps = src_rare.helps.iter().filter_map(|h| clip(h.start, h.end).map(|(start, end)| crate::el::TextHelp { start, end, ..h.clone() })).collect();
+            rare.uncopied = src_rare.uncopied.iter().filter_map(|&(s, e)| clip(s, e)).collect();
+            rare.rings = src_rare.rings.iter().filter_map(|&(s, e, c, w)| clip(s, e).map(|(s, e)| (s, e, c, w))).collect();
+            rare.strikes = src_rare.strikes.iter().filter_map(|&(s, e, c)| clip(s, e).map(|(s, e)| (s, e, c))).collect();
+            rare.double_strikes = src_rare.double_strikes.iter().filter_map(|&(s, e, c)| clip(s, e).map(|(s, e)| (s, e, c))).collect();
+            rare.double_underlines = src_rare.double_underlines.iter().filter_map(|&(s, e, c)| clip(s, e).map(|(s, e)| (s, e, c))).collect();
+            rare.overlines = src_rare.overlines.iter().filter_map(|&(s, e, c)| clip(s, e).map(|(s, e)| (s, e, c))).collect();
+            rare.no_wrap_ranges = src_rare.no_wrap_ranges.iter().filter_map(|&(s, e)| clip(s, e)).collect();
+            rare.case_ranges = src_rare.case_ranges.iter().filter_map(|&(s, e, c)| clip(s, e).map(|(s, e)| (s, e, c))).collect();
+            rare.concealed = src_rare.concealed.iter().filter_map(|&(s, e)| clip(s, e)).collect();
+            rare.replacements = src_rare.replacements.iter().filter(|(s, e, _)| a32 <= *s && *e <= b32).map(|(s, e, r)| (s - a32, e - a32, r.clone())).collect();
+            rare.source_uncopied = src_rare.source_uncopied.iter().filter_map(|&(s, e)| clip(s, e)).collect();
+            rare.a11y_replacements = src_rare.a11y_replacements.iter().filter(|(s, e, _)| a32 <= *s && *e <= b32).map(|(s, e, r)| (s - a32, e - a32, r.clone())).collect();
+            rare.source_a11y_replacements = src_rare.source_a11y_replacements.iter().filter(|(s, e, _)| a32 <= *s && *e <= b32).map(|(s, e, r)| (s - a32, e - a32, r.clone())).collect();
+            rare.span_styles = src_rare.span_styles.iter().filter_map(|s| clip(s.start(), s.end()).map(|(a, b)| s.with_range(a, b))).collect();
+            rare.span_boxes = src_rare.span_boxes.iter().filter_map(|b| {
+                let (start, end) = clip(b.start, b.end)?;
+                let (cs, ce) = (b.start < a32, b.end > b32);
+                let mut style = b.style;
+                if cs || ce {
+                    let c = style.corner_radii();
+                    style = style
+                        .pad_x(if cs { 0.0 } else { style.pad_left() }, if ce { 0.0 } else { style.pad_right() })
+                        .corners([
+                            if cs { 0.0 } else { c[0] },
+                            if ce { 0.0 } else { c[1] },
+                            if ce { 0.0 } else { c[2] },
+                            if cs { 0.0 } else { c[3] },
+                        ]);
+                }
+                Some(crate::text::SpanBoxRun { start, end, style })
+            }).collect();
+            rare.highlights = src_rare.highlights.iter().filter_map(|h| clip(h.start, h.end).map(|(start, end)| crate::text::TextHighlight { start, end, ..h.clone() })).collect();
+            rare.line_fills = src_rare.line_fills.iter().filter_map(|f| clip(f.start, f.end).map(|(start, end)| crate::el::LineFill { start, end, ..*f })).collect();
+            // A chip lies inside one line; one across a newline has no paragraph to sit in.
+            rare.pills = src_rare.pills.iter().filter(|c| a32 <= c.start && c.end <= b32).map(|c| crate::text::PillChip { start: c.start - a32, end: c.end - a32, ..c.clone() }).collect();
+            rare.blocks = src_rare.blocks.get(k).copied().into_iter().collect();
+            rare.line_layouts = src_rare.line_layouts.get(k).copied().filter(|l| !l.is_default()).into_iter().collect();
+            rare.soft_breaks.clear();
         }
         if k > 0 {
             cold.text_indent = 0.0;

@@ -215,7 +215,7 @@ pub(crate) struct TrailingLastLine {
     pub(crate) child: u32,
 }
 
-/// Common cold scalars kept inline (~64 B) so texts that only set `selection_color`,
+/// Common cold scalars kept inline (<= 96 B) so texts that only set `selection_color`,
 /// `copy_breaks`, `copy_prefix`, or `span_radius` avoid allocating the ~1.2 KiB [`TextRare`] tables.
 /// Rare fields auto-deref through `rare: Cold<TextRare>` with zero allocation on reads.
 #[derive(Clone)]

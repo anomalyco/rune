@@ -340,7 +340,7 @@ impl RuntimeCore {
         let Some(mut i) = self.cursor_origin(x, y) else {
             return crate::el::Cursor::Default;
         };
-        if self.tree.nodes[i].handlers.cursor.is_none()
+        if self.explicit_cursor(i).is_none()
             && (self.tree.nodes[i].input.is_some() || self.tree.nodes[i].role == "textbox")
             && !self.disabled_textbox(i)
         {

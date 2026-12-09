@@ -215,7 +215,7 @@ fn render_exact_reference(
     crate::frame::host_step::prepare_gpu_resources_with(renderer, gpu, rt, size, true, |r, _| {
         r.set_punched_surfaces(Vec::new());
     });
-    renderer.next_instances(rt.paint_count(), None);
+    renderer.next_instances(rt.paint_count(), None, &rt.instances);
     let mut encoder = gpu.device.create_command_encoder(&Default::default());
     let clear = rt.clear_color();
     crate::frame::host_step::draw_ui(renderer, gpu, &mut encoder, &view, rt, size, clear);

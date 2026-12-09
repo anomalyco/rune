@@ -504,7 +504,7 @@ fn renderer_updates_occlusion_without_rebatching_and_disables_for_springs() {
         opaque_rect(50.0, 50.0, 40.0, 40.0),
         opaque_rect(0.0, 0.0, 300.0, 250.0),
     ];
-    renderer.next_instances(1, None);
+    renderer.next_instances(1, None, &scene);
     renderer.prepare(device, queue, &mut text.atlas, &scene, viewport);
     assert_eq!(renderer.uploads.occlusion.culled_count(), 1);
     let batches_after_1 = renderer.uploads.batch_runs;
@@ -522,12 +522,12 @@ fn renderer_updates_occlusion_without_rebatching_and_disables_for_springs() {
 
     // Moving it back re-culls; patching its alpha to 0.5 via loop-only `write_patched` un-culls.
     scene[1].rect[0] = 0.0;
-    renderer.next_instances(2, None);
+    renderer.next_instances(2, None, &scene);
     renderer.prepare(device, queue, &mut text.atlas, &scene, viewport);
     assert_eq!(renderer.uploads.occlusion.culled_count(), 1);
 
     scene[1].fill[3] = 0.5;
-    renderer.next_instances(2, Some(vec![1]));
+    renderer.next_instances(2, Some(vec![1]), &scene);
     renderer.prepare(device, queue, &mut text.atlas, &scene, viewport);
     assert_eq!(renderer.uploads.occlusion.culled_count(), 0, "patched translucent modal must not cull");
 

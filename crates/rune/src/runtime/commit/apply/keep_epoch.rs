@@ -92,7 +92,7 @@ fn same_text_help(a: &crate::el::TextHelp, b: &crate::el::TextHelp) -> bool {
 
 fn same_text_rare(a: &crate::cold::Cold<crate::el::TextRare>, b: &crate::cold::Cold<crate::el::TextRare>) -> bool {
     if crate::cold::Cold::ptr_eq(a, b) {
-        return a.live.is_none();
+        return a.live.is_none() && a.advance_in.is_none();
     }
     let crate::el::TextRare {
         source, live,

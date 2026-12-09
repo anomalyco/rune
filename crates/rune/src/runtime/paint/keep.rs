@@ -306,7 +306,8 @@ impl RuntimeCore {
         std::mem::swap(&mut k.images, &mut k.prev_images);
         // The other pairs too, as the instances above: a paint that grows one buffer doesn't
         // leave the frame after it to grow the other.
-        twin(&mut self.marks, &k.marks);
+        self.marks.clear();
+        self.marks.reserve(k.marks.len());
         twin(&mut self.hit.hits, &k.hits);
         twin(&mut self.hit.wheel_hits, &k.wheel);
         twin(&mut self.hit.overlay_hits, &k.overlay);
