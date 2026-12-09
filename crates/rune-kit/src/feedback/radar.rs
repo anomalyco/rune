@@ -17,12 +17,13 @@ pub(super) const LOOP: f32 = 1.8;
 const DIM: f64 = 0.2;
 /// The trail's ease-in-out fade over 48% of the loop, sampled every 4%, from a level below the head's.
 const FADE: [f64; 13] = [1.0, 0.987, 0.934, 0.812, 0.599, 0.384, 0.238, 0.143, 0.081, 0.041, 0.017, 0.004, 0.0];
-/// Default sample rate in Hz when only Soft Radar moves: 30 fps preserves >99.5% of the 1.8 s
-/// waveform's AC energy (99.0% Nyquist is 24.4 fps, 99.5% is 30.0 fps), divides the 1.8 s loop
-/// into 54 exact frames, divides 60/120/180/240 Hz displays evenly, and matches
-/// `AnimRate::DEFAULT_ICON_FPS`. Callers that want uncapped display-rate sampling can pass
+/// Default sample rate in Hz when only Soft Radar moves, matching
+/// `rune_motion::AnimRate::DEFAULT_ICON_FPS` (`30.0` Hz). Drives a free-running timer (nominal 54
+/// frames per 1.8 s loop; wall-clock `Cycle::sample` prevents phase drift) rather than locking to
+/// vsync. Tradeoff from #3420: late wakes or other concurrent animations can cause occasional
+/// uneven refresh holds or temporary rate shifts; callers wanting every display refresh can use
 /// `Spinner::fps(Cycle::DISPLAY_RATE)`.
-pub(super) const DEFAULT_FPS: f32 = 30.0;
+pub(super) const DEFAULT_FPS: f32 = rune_motion::AnimRate::DEFAULT_ICON_FPS;
 
 /// One dot in the 16-unit box: where it sits, its opacity under reduced motion (the sweep frozen
 /// a fifth of the way in) and, unless it's the steady centre, its loop.

@@ -60,9 +60,9 @@ fn soft_radar_defaults_to_30fps_and_spinners_stay_in_phase() {
     let mut last = dots(&rt).0;
     let mut frames = 0usize;
     let mut changed = 0usize;
-    // `rearm_loop_wake` advances by `f32`-rounded `ambient` (1/30 s rounds up by ~1.7 ns).
+    // `rt.frame()` advances in `f64` via `schedule_loop_wake`, matching `loader_rate.rs`.
     while let Some(due) = rt.wake_deadline() {
-        if due > 1.0 + 1e-4 {
+        if due > 1.0 + 1e-9 {
             break;
         }
         let dt = due - rt.clock;
@@ -94,7 +94,7 @@ fn soft_radar_fps_builder_overrides_and_normalizes_edge_values() {
     assert!((slow.wake_deadline().expect("1 Hz wake") - 1.0).abs() < 1e-9);
 
     // Cycle::DISPLAY_RATE, non-positive, and non-finite values sample on every display frame.
-    for raw in [Cycle::DISPLAY_RATE, -5.0, f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+    for raw in [Cycle::DISPLAY_RATE, -0.0, -5.0, f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
         let mut r = Runtime::new(S { fps: Some(raw), ..S::base() }, view, (200.0, 100.0), Env::new(true, 2.0));
         assert!(r.frame(0.0), "fps({raw:?}) rides the display link");
         assert_eq!(r.wake_deadline(), None, "fps({raw:?}) arms no timer wake");
