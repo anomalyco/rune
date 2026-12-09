@@ -91,7 +91,7 @@ pub(super) struct SelectorInner<T> {
     pub(super) id: u64,
     pub(super) label: Option<Rc<str>>,
     pub(super) dirty: Cell<bool>,
-    /// Reactive mutation epoch `(local_write_epoch, global_drop_epoch)` when `Valid` was last proven clean.
+    /// Reactive mutation epoch `(local_selector_epoch, global_tracked_epoch)` when `Valid` was last proven clean.
     pub(super) verified_epoch: Cell<(u64, u64)>,
     pub(super) output_rev: Cell<u64>,
     pub(super) evaluations: Cell<u64>,
