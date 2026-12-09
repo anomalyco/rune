@@ -274,9 +274,17 @@ pub fn canonical_security_policy(has_interactive: bool) -> SecurityPolicy {
         "default-src 'none'; style-src 'self'; img-src 'self'; font-src 'self'; frame-src 'self'; base-uri 'none'; form-action 'none'"
             .to_owned()
     };
-    let header_csp = format!("{meta_csp}; frame-ancestors 'self'");
+    let page_header_csp = format!("{meta_csp}; frame-ancestors 'none'");
+    let frame_header_csp = format!("{frame_csp}; frame-ancestors 'self'");
     let recommended_headers = vec![
-        ("Content-Security-Policy".to_owned(), header_csp),
+        (
+            "Content-Security-Policy (index.html)".to_owned(),
+            page_header_csp,
+        ),
+        (
+            "Content-Security-Policy (assets/*-frame-*.html)".to_owned(),
+            frame_header_csp,
+        ),
         ("Referrer-Policy".to_owned(), "no-referrer".to_owned()),
         ("X-Content-Type-Options".to_owned(), "nosniff".to_owned()),
         (
@@ -306,7 +314,7 @@ pub fn canonical_security_policy(has_interactive: bool) -> SecurityPolicy {
         iframe_sandbox: String::new(),
         referrer_policy: "no-referrer".to_owned(),
         recommended_headers,
-        origin_isolation_note: "Host shared PR preview bundles on a dedicated sandbox origin separate from application cookies, storage, and API credentials. Static snapshots render exclusively inside opaque sandboxed iframes (sandbox=\"\") with scripts and external network requests blocked. Recommended headers use frame-ancestors 'self' so embedded snapshot frames load cleanly (index.html itself may use frame-ancestors 'none' when per-path headers are supported).".to_owned(),
+        origin_isolation_note: "Host shared PR preview bundles on a dedicated sandbox origin separate from application cookies, storage, and API credentials. Static snapshots render exclusively inside opaque sandboxed iframes (sandbox=\"\") with scripts and external network requests blocked. Apply the scoped Content-Security-Policy headers separately: index.html uses frame-ancestors 'none' (and style-src 'self' when static-only), while assets/*-frame-*.html uses style-src 'unsafe-inline' and frame-ancestors 'self' so embedded snapshot frames render their inlined stylesheet.".to_owned(),
     }
 }
 

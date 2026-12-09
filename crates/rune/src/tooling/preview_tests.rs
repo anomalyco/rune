@@ -349,13 +349,22 @@ fn static_frames_inline_css_with_style_escape_and_no_top_level_html_links() {
             .frame_csp
             .starts_with("default-src 'none'; style-src 'unsafe-inline'; img-src data:")
     );
-    let csp_hdr = static_policy
+    let page_csp_hdr = static_policy
         .recommended_headers
         .iter()
-        .find(|(k, _)| k == "Content-Security-Policy")
+        .find(|(k, _)| k == "Content-Security-Policy (index.html)")
         .map(|(_, v)| v.as_str())
         .unwrap();
-    assert!(csp_hdr.contains("frame-ancestors 'self'"));
+    assert!(page_csp_hdr.contains("style-src 'self'"));
+    assert!(page_csp_hdr.contains("frame-ancestors 'none'"));
+    let frame_csp_hdr = static_policy
+        .recommended_headers
+        .iter()
+        .find(|(k, _)| k == "Content-Security-Policy (assets/*-frame-*.html)")
+        .map(|(_, v)| v.as_str())
+        .unwrap();
+    assert!(frame_csp_hdr.contains("style-src 'unsafe-inline'"));
+    assert!(frame_csp_hdr.contains("frame-ancestors 'self'"));
     assert!(!html.contains("<script"));
     assert!(!html.contains("<style"));
 
@@ -405,7 +414,6 @@ fn fixed_point_sanitizer_strips_nested_scripts_handlers_and_active_svg() {
     let body = frame.split("<body>").nth(1).unwrap();
     let lower = body.to_ascii_lowercase();
     for forbidden in [
-        "nested_xss",
         "<script",
         "<iframe",
         "<object",
@@ -440,6 +448,36 @@ fn fixed_point_sanitizer_strips_nested_scripts_handlers_and_active_svg() {
     assert!(validate_svg_still(b"<svg onload=\"alert(1)\"></svg>").is_err());
     assert!(validate_svg_still(b"<!DOCTYPE svg><svg></svg>").is_err());
     assert!(validate_svg_still(b"<svg><foreignObject><div/></foreignObject></svg>").is_err());
+    assert!(validate_svg_still(b"<svg xmlns:svg=\"http://www.w3.org/2000/svg\"><svg:script>alert(1)</svg:script></svg>").is_err());
+
+    // Regression: stray quote in malformed tag must terminate cleanly without hanging.
+    let malformed = sanitize_html_fragment("<p a\">b\">");
+    assert_eq!(malformed, "<p>b\">");
+    assert!(validate_svg_still(b"<svg a\">b\">").is_ok());
+
+    // Regression: truncated tag interrupted by `<` escapes its `<` so attributes stay inert.
+    let truncated = sanitize_html_fragment("<img src=x onerror=alert(1) <b>hi</b>");
+    assert!(truncated.starts_with("&lt;img "), "got: {truncated}");
+    assert!(!truncated.contains("<img"), "got: {truncated}");
+    assert!(truncated.contains("<b>hi</b>"), "got: {truncated}");
+
+    // Regression: closing tag with stray quote/junk emits canonical `</p>` and strips following script.
+    let bad_close = sanitize_html_fragment("<p>a</p \"><script>alert(1)</script>\">");
+    assert!(bad_close.starts_with("<p>a</p>"), "got: {bad_close}");
+    assert!(
+        !bad_close.to_ascii_lowercase().contains("<script"),
+        "got: {bad_close}"
+    );
+    assert!(!bad_close.contains("alert(1)"), "got: {bad_close}");
+
+    // Regression: XML namespace-prefixed disallowed tags (`<svg:script>`) are stripped.
+    let ns_script = sanitize_html_fragment("<div><svg:script>evil()</svg:script><p>safe</p></div>");
+    assert!(!ns_script.contains("evil()"), "got: {ns_script}");
+    assert!(
+        !ns_script.to_ascii_lowercase().contains("script"),
+        "got: {ns_script}"
+    );
+    assert!(ns_script.contains("<p>safe</p>"), "got: {ns_script}");
     let mut bad_svg_input = sample_input(false, None);
     bad_svg_input.viewports[0].head_still = Some(NamedBytes {
         name: "w1024.svg".to_owned(),

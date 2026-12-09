@@ -514,7 +514,7 @@ fn render_frame_card(
     // strictly inside `<iframe sandbox="" referrerpolicy="no-referrer">`.
     write!(
         out,
-        "<figure class=\"frame-card {class_name}\">\n<figcaption><span>{label} · {width_px}px</span><span>isolated · sandbox=&quot;&quot;</span></figcaption>\n<div class=\"frame-scroll\">\n<iframe sandbox=\"\" referrerpolicy=\"no-referrer\" loading=\"lazy\" width=\"{width_px}\" height=\"{height_px}\" src=\"{escaped_path}\" title=\"{iframe_title}\"></iframe>\n",
+        "<figure class=\"frame-card {class_name}\">\n<figcaption><span>{label} · {width_px}px</span><span>isolated · sandbox=&quot;&quot; · data: URLs stripped</span></figcaption>\n<div class=\"frame-scroll\">\n<iframe sandbox=\"\" referrerpolicy=\"no-referrer\" loading=\"lazy\" width=\"{width_px}\" height=\"{height_px}\" src=\"{escaped_path}\" title=\"{iframe_title}\"></iframe>\n",
     )
     .ok();
     if let Some(still) = still_path {
@@ -648,7 +648,7 @@ fn render_handoff_panel(out: &mut String, manifest: &PreviewManifest) {
         manifest.handoff.len()
     )
     .ok();
-    out.push_str("<p class=\"note-text\">Static HTML export performs a visual handoff when an interactive canvas mounts; it is not universal zero-CLS hydration. Measurements below apply strictly to the declared story, viewport width, and font pack. Fixture ID, font pack ID, seed, and virtual clock values in the header are recorded metadata unless enforced by the capture harness. Visual handoff displacement is tracked separately from browser CLS because canvas contents can shift inside a stationary rectangle without reporting layout shift.</p>\n");
+    out.push_str("<p class=\"note-text\">Static HTML export performs a visual handoff when an interactive canvas mounts; it is not universal zero-CLS hydration. Measurements below apply strictly to the declared story, viewport width, and font pack. Fixture ID, font pack ID, seed, and virtual clock values in the header are recorded metadata unless enforced by the capture harness. Omitted input/secure node counts are measured only during direct capture_app exports and are unavailable (unknown, recorded as 0) for pre-captured or CLI --app-bin/--html imports. Visual handoff displacement is tracked separately from browser CLS because canvas contents can shift inside a stationary rectangle without reporting layout shift.</p>\n");
     out.push_str("<table>\n<thead><tr><th>Viewport</th><th>Font pack</th><th class=\"num\">Visual displacement</th><th class=\"num\">Browser CLS</th><th class=\"num\">First present</th><th>Note</th></tr></thead>\n<tbody>\n");
     for h in &manifest.handoff {
         let disp = format_opt_metric(h.visual_displacement_px, " px");
