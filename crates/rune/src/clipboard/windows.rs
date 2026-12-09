@@ -7,11 +7,23 @@ use super::offer::{MIME_HTML, MIME_PNG, MIME_RTF, MIME_TEXT_PLAIN, MIME_TEXT_UTF
 
 /// Standard Windows clipboard format IDs (`WinUser.h`).
 #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+pub(crate) const CF_DIB: u32 = 8;
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
 pub(crate) const CF_UNICODETEXT: u32 = 13;
 #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
 pub(crate) const CF_HDROP: u32 = 15;
 #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
 pub(crate) const CF_DIBV5: u32 = 17;
+
+const BI_RGB: u32 = 0;
+const BI_BITFIELDS: u32 = 3;
+const BI_ALPHABITFIELDS: u32 = 6;
+const PROFILE_LINKED: u32 = 0x4C49_4E4B;
+const PROFILE_EMBEDDED: u32 = 0x4D42_4544;
+const MASK_R_BGRA: u32 = 0x00FF_0000;
+const MASK_G_BGRA: u32 = 0x0000_FF00;
+const MASK_B_BGRA: u32 = 0x0000_00FF;
+const MASK_A_BGRA: u32 = 0xFF00_0000;
 
 /// Mapping of a MIME type onto its canonical Windows clipboard format.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -143,7 +155,6 @@ pub(crate) fn unpack_hdrop(raw: &[u8]) -> Vec<PathBuf> {
 /// alongside the registered `"PNG"` format.
 pub(crate) fn pack_dibv5(width: u32, height: u32, rgba: &[u8]) -> Option<Vec<u8>> {
     const HEADER: usize = 124;
-    const BI_BITFIELDS: u32 = 3;
     const LCS_SRGB: u32 = 0x7352_4742;
     const LCS_GM_IMAGES: u32 = 4;
     if width == 0 || height == 0 {
@@ -185,6 +196,160 @@ pub(crate) fn pack_dibv5(width: u32, height: u32, rgba: &[u8]) -> Option<Vec<u8>
     Some(out)
 }
 
+#[inline]
+fn read_u16_le(raw: &[u8], at: usize) -> u16 { u16::from_le_bytes([raw[at], raw[at + 1]]) }
+#[inline]
+fn read_u32_le(raw: &[u8], at: usize) -> u32 { u32::from_le_bytes([raw[at], raw[at + 1], raw[at + 2], raw[at + 3]]) }
+#[inline]
+fn read_i32_le(raw: &[u8], at: usize) -> i32 { i32::from_le_bytes([raw[at], raw[at + 1], raw[at + 2], raw[at + 3]]) }
+
+#[derive(Clone, Copy)]
+struct MaskChannel { mask: u32, shift: u32, max: u32 }
+
+impl MaskChannel {
+    fn from_mask(mask: u32, allowed: u32) -> Option<Self> {
+        if mask == 0 { return Some(Self { mask: 0, shift: 0, max: 0 }); }
+        if mask & !allowed != 0 { return None; }
+        let shift = mask.trailing_zeros();
+        let max = mask >> shift;
+        (max & max.wrapping_add(1) == 0).then_some(Self { mask, shift, max })
+    }
+    #[inline]
+    fn extract(self, pixel: u32) -> u8 {
+        if self.max == 0 { return 0; }
+        let v = (pixel & self.mask) >> self.shift;
+        if self.max == 0xFF { v as u8 } else { ((u64::from(v) * 255 + u64::from(self.max) / 2) / u64::from(self.max)) as u8 }
+    }
+}
+
+fn parse_dib_masks(raw: &[u8], header_size: usize, bpp: u16, comp: u32) -> Option<([u32; 4], usize)> {
+    match (bpp, comp) {
+        (24, BI_RGB) => Some(([MASK_R_BGRA, MASK_G_BGRA, MASK_B_BGRA, 0], 0)),
+        (16, BI_RGB) => Some(([0x7C00, 0x03E0, 0x001F, 0], 0)),
+        // Chromium/Electron write BI_RGB V4/V5 headers with bV5AlphaMask = 0xFF00_0000 and real alpha bytes.
+        (32, BI_RGB) => Some(([
+            MASK_R_BGRA, MASK_G_BGRA, MASK_B_BGRA,
+            if header_size >= 56 && read_u32_le(raw, 52) == MASK_A_BGRA { MASK_A_BGRA } else { 0 },
+        ], 0)),
+        (16 | 32, BI_BITFIELDS) if raw.len() >= 52 => Some(([
+            read_u32_le(raw, 40), read_u32_le(raw, 44), read_u32_le(raw, 48),
+            if header_size >= 56 { read_u32_le(raw, 52) } else { 0 },
+        ], usize::from(header_size == 40) * 12)),
+        (16 | 32, BI_ALPHABITFIELDS) if (header_size == 40 || header_size >= 56) && raw.len() >= 56 => Some(([
+            read_u32_le(raw, 40), read_u32_le(raw, 44), read_u32_le(raw, 48), read_u32_le(raw, 52),
+        ], usize::from(header_size == 40) * 16)),
+        _ => None,
+    }
+}
+
+fn resolve_dib_pixel_offset(raw: &[u8], header_size: usize, comp: u32, base: usize, pixel_bytes: usize) -> Option<usize> {
+    let profile = if header_size == 124 && matches!(read_u32_le(raw, 56), PROFILE_EMBEDDED | PROFILE_LINKED) {
+        let (p_start, p_size) = (usize::try_from(read_u32_le(raw, 112)).ok()?, usize::try_from(read_u32_le(raw, 116)).ok()?);
+        if p_size > 0 {
+            let p_end = p_start.checked_add(p_size)?;
+            if p_start < header_size || p_end > raw.len() { return None; }
+            Some((p_start, p_end))
+        } else { None }
+    } else { None };
+    // GDI duplicates the 3 RGB DWORD masks after synthesized V4/V5 BI_BITFIELDS headers; packed writers omit them.
+    let dup_masks = header_size >= 108
+        && comp == BI_BITFIELDS
+        && raw.get(header_size..header_size + 12).is_some_and(|m| m == &raw[40..52]);
+    let fits = |off: usize, limit: usize| off.checked_add(pixel_bytes).is_some_and(|e| e <= limit);
+    match profile {
+        None => {
+            if dup_masks && let Some(dup) = base.checked_add(12) && fits(dup, raw.len()) { Some(dup) }
+            else { fits(base, raw.len()).then_some(base) }
+        }
+        Some((p_start, _)) if p_start < base => None,
+        Some((p_start, p_end)) => {
+            if dup_masks && let Some(dup) = base.checked_add(12) {
+                if p_start == dup { return fits(p_end, raw.len()).then_some(p_end); }
+                if fits(dup, p_start) { return Some(dup); }
+            }
+            if fits(base, p_start) { Some(base) } else { fits(p_end, raw.len()).then_some(p_end) }
+        }
+    }
+}
+
+/// Unpacks a Windows `CF_DIBV5` or `CF_DIB` payload (`BITMAPINFOHEADER` through `BITMAPV5HEADER`,
+/// 16/24/32 bpp `BI_RGB`, `BI_BITFIELDS`, or `BI_ALPHABITFIELDS`, bottom-up or top-down) into
+/// top-down straight-alpha RGBA8 `(width, height, bytes)`, enforcing [`super::valid_image_size`].
+pub(crate) fn unpack_dib(raw: &[u8]) -> Option<(u32, u32, Vec<u8>)> {
+    if raw.len() < 40 { return None; }
+    let header_size = usize::try_from(read_u32_le(raw, 0)).ok()?;
+    if !matches!(header_size, 40 | 52 | 56 | 108 | 124) || raw.len() < header_size { return None; }
+    let width_i32 = read_i32_le(raw, 4);
+    let height_i32 = read_i32_le(raw, 8);
+    if width_i32 <= 0 || height_i32 == 0 { return None; }
+    let (width, height, top_down) = (width_i32 as u32, height_i32.unsigned_abs(), height_i32 < 0);
+    if !super::valid_image_size(width, height) || read_u16_le(raw, 12) != 1 { return None; }
+    let bpp = read_u16_le(raw, 14);
+    let comp = read_u32_le(raw, 16);
+    let palette_bytes = usize::try_from(read_u32_le(raw, 32)).ok()?.checked_mul(4)?;
+    let ([rm, gm, bm, am], extra_masks) = parse_dib_masks(raw, header_size, bpp, comp)?;
+    if comp != BI_RGB
+        && (rm == 0 || gm == 0 || bm == 0
+            || (rm & gm) != 0 || (rm & bm) != 0 || (gm & bm) != 0 || ((rm | gm | bm) & am) != 0)
+    {
+        return None;
+    }
+    let allowed = if bpp == 16 { 0xFFFF } else { u32::MAX };
+    let (r_ch, g_ch, b_ch, a_ch) = (
+        MaskChannel::from_mask(rm, allowed)?, MaskChannel::from_mask(gm, allowed)?,
+        MaskChannel::from_mask(bm, allowed)?, MaskChannel::from_mask(am, allowed)?,
+    );
+    let row_bits = u64::from(width).checked_mul(u64::from(bpp))?;
+    let stride = usize::try_from((row_bits.checked_add(31)? / 32).checked_mul(4)?).ok()?;
+    let (w, h) = (usize::try_from(width).ok()?, usize::try_from(height).ok()?);
+    let pixel_bytes = stride.checked_mul(h)?;
+    let base = header_size.checked_add(extra_masks)?.checked_add(palette_bytes)?;
+    let offset = resolve_dib_pixel_offset(raw, header_size, comp, base, pixel_bytes)?;
+    let pixels = raw.get(offset..offset.checked_add(pixel_bytes)?)?;
+    let out_row = w.checked_mul(4)?;
+    let mut rgba = vec![0u8; out_row.checked_mul(h)?];
+    let fast_bgra = bpp == 32 && rm == MASK_R_BGRA && gm == MASK_G_BGRA && bm == MASK_B_BGRA
+        && (am == MASK_A_BGRA || am == 0);
+    let has_alpha = a_ch.max != 0;
+    for y in 0..h {
+        let src_row = &pixels[(if top_down { y } else { h - 1 - y }) * stride..][..stride];
+        let dst_row = &mut rgba[y * out_row..][..out_row];
+        match bpp {
+            32 if fast_bgra => for (s, d) in src_row.as_chunks::<4>().0.iter().zip(dst_row.as_chunks_mut::<4>().0.iter_mut()) {
+                *d = [s[2], s[1], s[0], if has_alpha { s[3] } else { 255 }];
+            },
+            32 => for (s, d) in src_row.as_chunks::<4>().0.iter().zip(dst_row.as_chunks_mut::<4>().0.iter_mut()) {
+                let px = u32::from_le_bytes(*s);
+                *d = [r_ch.extract(px), g_ch.extract(px), b_ch.extract(px), if has_alpha { a_ch.extract(px) } else { 255 }];
+            },
+            24 => for (s, d) in src_row[..w * 3].as_chunks::<3>().0.iter().zip(dst_row.as_chunks_mut::<4>().0.iter_mut()) {
+                *d = [s[2], s[1], s[0], 255];
+            },
+            16 => for (s, d) in src_row[..w * 2].as_chunks::<2>().0.iter().zip(dst_row.as_chunks_mut::<4>().0.iter_mut()) {
+                let px = u32::from(u16::from_le_bytes(*s));
+                *d = [r_ch.extract(px), g_ch.extract(px), b_ch.extract(px), if has_alpha { a_ch.extract(px) } else { 255 }];
+            },
+            _ => return None,
+        }
+    }
+    Some((width, height, rgba))
+}
+
+/// Returns `true` only for dimension-valid DIBs whose format (1/4/8 bpp, RLE, or 12-byte
+/// `BITMAPCOREHEADER`) [`unpack_dib`] leaves to `arboard`, blocking oversized bombs from fallback.
+pub(crate) fn dib_allows_fallback(raw: &[u8]) -> bool {
+    if raw.len() < 12 { return false; }
+    let header_size = read_u32_le(raw, 0);
+    if header_size == 12 {
+        return super::valid_image_size(u32::from(read_u16_le(raw, 4)), u32::from(read_u16_le(raw, 6)));
+    }
+    if raw.len() < 40 || !matches!(header_size, 40 | 52 | 56 | 108 | 124) { return false; }
+    let (w, h) = (read_i32_le(raw, 4), read_i32_le(raw, 8));
+    if w <= 0 || h == 0 || !super::valid_image_size(w as u32, h.unsigned_abs()) { return false; }
+    !matches!(read_u16_le(raw, 14), 16 | 24 | 32)
+        || !matches!(read_u32_le(raw, 16), BI_RGB | BI_BITFIELDS | BI_ALPHABITFIELDS)
+}
+
 #[cfg(target_os = "windows")]
 #[allow(unsafe_code)]
 pub(super) mod win32 {
@@ -201,9 +366,11 @@ pub(super) mod win32 {
     };
 
     use super::{
-        CF_DIBV5, CF_HDROP, CF_UNICODETEXT, WinFormatKind, decode_utf16_nul, encode_utf16_nul,
-        mime_to_win_format, pack_dibv5, pack_hdrop, unpack_hdrop, win_format_name_to_mime,
+        CF_DIB, CF_DIBV5, CF_HDROP, CF_UNICODETEXT, WinFormatKind, decode_utf16_nul,
+        dib_allows_fallback, encode_utf16_nul, mime_to_win_format, pack_dibv5, pack_hdrop,
+        unpack_dib, unpack_hdrop, win_format_name_to_mime,
     };
+    use crate::clipboard::{ClipboardImage, MAX_IMAGE_BYTES};
     use crate::clipboard::html;
     use crate::clipboard::offer::{
         ClipboardOffer, MAX_FORMAT_BYTES, MIME_TEXT_UTF8, MIME_URI_LIST, normalize_offered_types,
@@ -538,6 +705,48 @@ pub(super) mod win32 {
         } else {
             Err("SetClipboardData failed for clipboard image".into())
         }
+    }
+
+    /// Outcome of a direct Windows clipboard image read (`PNG`, `CF_DIBV5`, then `CF_DIB`).
+    pub(in crate::clipboard) enum ImageRead { Image(ClipboardImage), Unsupported, None }
+
+    /// 64 MP of 32-bit pixels (256 MiB) plus 4 MiB headroom for DIB header, palette, and ICC profile.
+    const MAX_DIB_BYTES: usize = 8 * MAX_IMAGE_BYTES + 4 * 1024 * 1024;
+
+    /// Reads registered `"PNG"` verbatim first, then `CF_DIBV5`, then `CF_DIB`, releasing the
+    /// clipboard lock before decoding pixels or encoding PNG. Works around `arboard` 3.7 + `image`
+    /// 0.25.10 skipping 12 extra mask bytes on packed V4/V5 `BI_BITFIELDS` headers.
+    pub(in crate::clipboard) fn read_image() -> ImageRead {
+        let png_fmt = register_format("PNG");
+        // SAFETY: `IsClipboardFormatAvailable` takes only a format integer and needs no open clipboard.
+        let (has_png, has_dib) = unsafe {
+            (
+                png_fmt != 0 && IsClipboardFormatAvailable(png_fmt) != 0,
+                IsClipboardFormatAvailable(CF_DIBV5) != 0 || IsClipboardFormatAvailable(CF_DIB) != 0,
+            )
+        };
+        if !has_png && !has_dib { return ImageRead::None; }
+        let dibv5 = {
+            let Some(_clipboard) = OpenClipboard::acquire() else { return ImageRead::None; };
+            if let Some(img) = read_format_bytes(png_fmt, MAX_IMAGE_BYTES).and_then(ClipboardImage::from_png) {
+                return ImageRead::Image(img);
+            }
+            read_format_bytes(CF_DIBV5, MAX_DIB_BYTES)
+        };
+        let mut unsupported = false;
+        if let Some(raw) = dibv5 {
+            if let Some((w, h, rgba)) = unpack_dib(&raw) {
+                drop(raw);
+                if let Some(img) = ClipboardImage::from_rgba(w, h, &rgba) { return ImageRead::Image(img); }
+            } else { unsupported = dib_allows_fallback(&raw); }
+        }
+        if let Some(raw) = OpenClipboard::acquire().and_then(|_| read_format_bytes(CF_DIB, MAX_DIB_BYTES))
+            && let Some((w, h, rgba)) = unpack_dib(&raw)
+        {
+            drop(raw);
+            if let Some(img) = ClipboardImage::from_rgba(w, h, &rgba) { return ImageRead::Image(img); }
+        }
+        if unsupported && !has_png { ImageRead::Unsupported } else { ImageRead::None }
     }
 
     /// Reads Windows `CF_HTML` (`HTML Format`) directly so `-1` offsets and
