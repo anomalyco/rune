@@ -262,14 +262,10 @@ impl MotionState {
         self.loops.is_empty()
     }
 
+    #[cfg(test)]
     #[inline]
     pub(in crate::runtime) fn loops_len(&self) -> usize {
         self.loops.len()
-    }
-
-    #[inline]
-    pub(in crate::runtime) fn loop_ids(&self) -> impl Iterator<Item = NodeId> + '_ {
-        self.loops.keys().copied()
     }
 
     #[inline]

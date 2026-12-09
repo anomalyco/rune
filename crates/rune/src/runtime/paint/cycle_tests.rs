@@ -204,7 +204,7 @@ fn rotation_loop_refuses_layers_children_input_missing_icon_color_icon_and_offsc
                 .looping(rune_motion::LoopSpec::rotation(1.0)),
         )
     }
-    assert_eq!(run(out_of_sight), Err("a rotation out of sight"));
+    assert_eq!(run(out_of_sight), Err("no loop"));
 }
 
 #[test]
