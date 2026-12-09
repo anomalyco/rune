@@ -5,6 +5,7 @@
 
 mod build;
 mod cover;
+mod diagram;
 mod fill;
 mod lanes;
 mod path;
@@ -15,7 +16,15 @@ pub use path::{Emit, PathEffect};
 pub(crate) use path::{Frame, Paths};
 // `coverage` is also the CPU renderer's, for glyphs it draws straight from outlines.
 #[doc(hidden)]
+pub use build::DiagramBuildStats;
+#[doc(hidden)]
 pub use cover::coverage;
+#[doc(hidden)]
+pub use diagram::{
+    CompiledDiagramPath, DEFAULT_DIAGRAM_CACHE_MAX_BYTES, DEFAULT_DIAGRAM_CACHE_MAX_ENTRIES,
+    DEFAULT_DIAGRAM_MAX_RESIDENTS, DEFAULT_MAX_DIAGRAM_STORE_TEXELS, DiagramPathCache,
+    DiagramPathResolution, ResolvedAnalyticPath, classify_diagram_path, compile_diagram_path,
+};
 pub use fill::Census;
 pub(crate) use fill::fill_mask;
 #[doc(hidden)]

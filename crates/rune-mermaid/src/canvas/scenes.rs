@@ -228,7 +228,18 @@ fn points(op: &Op) -> &[[f32; 2]] {
 
 /// About how many bytes a kept scene holds.
 fn built_bytes(src: &str, built: &Built) -> usize {
-    let shape = |s: &rune::Shape| std::mem::size_of_val(s.ops.as_slice());
+    let shape = |s: &rune::Shape| {
+        std::mem::size_of_val(s.ops.as_slice())
+            + s.ops
+                .iter()
+                .map(|op| match op {
+                    rune::shape::Op::FillDiagram { spec, budget, .. } => {
+                        spec.heap_bytes() + budget.as_ref().map_or(0, |_| std::mem::size_of::<rune::shape::PathBudget>())
+                    }
+                    _ => 0,
+                })
+                .sum::<usize>()
+    };
     let scene = built.0.as_ref().map_or(0, |s| {
         std::mem::size_of::<Scene>()
             + s.title.as_ref().map_or(0, String::len)

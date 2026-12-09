@@ -144,6 +144,10 @@ pub(crate) struct Piece {
     pub at: [f32; 2],
     pub size: [f32; 2],
     pub shape: Shape,
+    /// True when `shape` carries at least one opt-in `Op::FillDiagram` (scaled uniformly via
+    /// `El::scale` instead of stretched through `view_box` so rounded layout pixels never skew
+    /// the uniform scale test).
+    pub analytic: bool,
 }
 
 /// Each label's key and kind, beside [`super::Scene::labels`].
@@ -151,7 +155,11 @@ pub(crate) type LabelKey = (String, Option<Kind>);
 
 /// Splits `c`'s finished ops (already moved by `map`) into keyed pieces, and keys its labels by
 /// the part each belongs to.
-pub(crate) fn pieces(c: &Canvas, map: impl Fn([f32; 2]) -> [f32; 2]) -> (Vec<Piece>, Vec<LabelKey>) {
+pub(crate) fn pieces(
+    c: &Canvas,
+    map: impl Fn([f32; 2]) -> [f32; 2],
+    analytic: Option<rune::shape::PathBudget>,
+) -> (Vec<Piece>, Vec<LabelKey>) {
     let mut pieces = Vec::new();
     let mut label_keys = vec![(String::new(), None); c.labels.len()];
     let mut seen: HashMap<String, usize> = HashMap::new();
@@ -180,19 +188,35 @@ pub(crate) fn pieces(c: &Canvas, map: impl Fn([f32; 2]) -> [f32; 2]) -> (Vec<Pie
                 }
             };
         }
-        if let Some(piece) = piece(&c.ops[ops], run_key, kind, &map) {
+        if let Some(piece) = piece(c, ops, run_key, kind, &map, analytic) {
             pieces.push(piece);
         }
     }
     (pieces, label_keys)
 }
 
-fn piece(ops: &[Op], key: String, kind: Option<Kind>, map: &impl Fn([f32; 2]) -> [f32; 2]) -> Option<Piece> {
+fn piece(
+    c: &Canvas,
+    op_range: std::ops::Range<usize>,
+    key: String,
+    kind: Option<Kind>,
+    map: &impl Fn([f32; 2]) -> [f32; 2],
+    analytic: Option<rune::shape::PathBudget>,
+) -> Option<Piece> {
     let mut b = [f32::MAX, f32::MAX, f32::MIN, f32::MIN];
     let mut add = |p: [f32; 2], r: f32| b = [b[0].min(p[0] - r), b[1].min(p[1] - r), b[2].max(p[0] + r), b[3].max(p[1] + r)];
-    for op in ops {
-        match op {
-            Op::Fill(points, _) => points.iter().for_each(|&p| add(map(p), 0.0)),
+    for idx in op_range.clone() {
+        match &c.ops[idx] {
+            Op::Fill(points, _) => {
+                points.iter().for_each(|&p| add(map(p), 0.0));
+                if analytic.is_some()
+                    && let Some((origin, spec)) = c.op_path(idx)
+                    && let Some([bx0, by0, bx1, by1]) = spec.bounds()
+                {
+                    add(map([origin[0] + bx0, origin[1] + by0]), 0.0);
+                    add(map([origin[0] + bx1, origin[1] + by1]), 0.0);
+                }
+            }
             // A point beyond the stroke's half width for its round caps and antialiasing.
             Op::Stroke { points, width, .. } => points.iter().for_each(|&p| add(map(p), width / 2.0 + 1.0)),
         }
@@ -204,14 +228,31 @@ fn piece(ops: &[Op], key: String, kind: Option<Kind>, map: &impl Fn([f32; 2]) ->
         let q = map(p);
         [q[0] - b[0], q[1] - b[1]]
     };
-    let shape = ops.iter().fold(Shape::new(), |s, op| match op {
-        Op::Fill(points, color) => s.fill(points.iter().map(|&p| local(p)).collect::<Vec<_>>(), *color),
-        Op::Stroke { points, closed, width, cap, color } => s.stroke_with(points.iter().map(|&p| local(p)).collect::<Vec<_>>(), *closed, *width, *cap, *color),
-    });
+    let mut has_analytic = false;
+    let mut shape = Shape::new();
+    for idx in op_range {
+        shape = match &c.ops[idx] {
+            Op::Fill(points, color) => {
+                if let Some(budget) = analytic
+                    && let Some((origin, spec)) = c.op_path(idx)
+                {
+                    has_analytic = true;
+                    shape.fill_diagram_path_at(spec.clone(), local(origin), *color, budget)
+                } else {
+                    shape.fill(points.iter().map(|&p| local(p)).collect::<Vec<_>>(), *color)
+                }
+            }
+            Op::Stroke { points, closed, width, cap, color } => {
+                shape.stroke_with(points.iter().map(|&p| local(p)).collect::<Vec<_>>(), *closed, *width, *cap, *color)
+            }
+        };
+    }
     let size = [(b[2] - b[0]).max(1.0), (b[3] - b[1]).max(1.0)];
-    // Coordinates stretch with the piece, so a frame or lifeline that grows springs to its new
-    // size instead of jumping.
-    Some(Piece { key, kind, at: [b[0], b[1]], size, shape: shape.view_box(size[0], size[1]) })
+    // Non-analytic pieces stretch with view_box so frames/lifelines glide when growing. Analytic
+    // pieces omit view_box and apply uniform `El::scale` in `Piece::el` so pixel rounding never
+    // introduces tiny non-uniform aspect skew against their curves.
+    let shape = if has_analytic { shape } else { shape.view_box(size[0], size[1]) };
+    Some(Piece { key, kind, at: [b[0], b[1]], size, shape, analytic: has_analytic })
 }
 
 impl Piece {
@@ -223,6 +264,32 @@ impl Piece {
             None if streaming => Transition::opacity(),
             _ => Transition::none(),
         };
+        if self.analytic {
+            let mut shape = self.shape.clone();
+            let scaled = scale.is_finite() && scale > 1.0e-4 && (scale - 1.0).abs() > 1.0e-6;
+            if scaled {
+                // Non-analytic `view_box` pieces keep stroke widths in points (`sc == 1.0`); divide
+                // out `scale` here so node borders match edge widths at fit shrink while still
+                // scaling proportionally under any outer viewer zoom.
+                let inv = 1.0 / scale;
+                for op in &mut shape.ops {
+                    if let rune::shape::Op::Stroke { width, .. } = op {
+                        *width *= inv;
+                    }
+                }
+            }
+            let mut node = canvas(shape)
+                .key(self.key.clone())
+                .absolute(0.0, 0.0)
+                .offset(self.at[0] * scale, self.at[1] * scale)
+                .size(self.size[0], self.size[1])
+                .origin(0.0, 0.0)
+                .transition(enter);
+            if scaled {
+                node = node.scale(scale);
+            }
+            return node;
+        }
         canvas(self.shape.clone()).key(self.key.clone()).absolute(0.0, 0.0).offset(self.at[0] * scale, self.at[1] * scale).size(self.size[0] * scale, self.size[1] * scale).transition(enter)
     }
 }

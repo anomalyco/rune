@@ -4,7 +4,13 @@
 
 use std::collections::HashMap;
 
+use rune_core::shape::{DiagramPathSpec, DiagramPathTransform, PathBudget, PathFallbackReason};
+
 use super::build::Built;
+use super::diagram::{
+    DEFAULT_MAX_DIAGRAM_STORE_TEXELS, DiagramPathCache, DiagramPathResolution,
+    ResolvedAnalyticPath, check_compiled_budget, compile_diagram_path_with_scale,
+};
 
 #[cfg(test)]
 #[path = "store_tests.rs"]
@@ -84,6 +90,14 @@ pub struct OutlineStore {
     support: Support,
     /// Rows the device's texture can hold: `MAX_ROWS` or its largest texture side, if smaller.
     max_rows: u32,
+    /// Monotonic reset epoch bumped whenever `texels` is cleared (`begin_frame` / `release`).
+    generation: u64,
+    /// Diagram texels uploaded in the current `generation` (bounded by `max_diagram_texels`).
+    diagram_texels_used: usize,
+    /// Hard per-generation ceiling on diagram texels inside `texels` (default 2 MiB).
+    max_diagram_texels: usize,
+    /// Bounded LRU cache, current-generation residency table and negative rejection cache.
+    diagrams: DiagramPathCache,
     gauge: procwatch::Lease,
 }
 
@@ -107,6 +121,10 @@ impl OutlineStore {
             full: false,
             support: Support::Untried,
             max_rows: MAX_ROWS,
+            generation: 0,
+            diagram_texels_used: 0,
+            max_diagram_texels: DEFAULT_MAX_DIAGRAM_STORE_TEXELS,
+            diagrams: DiagramPathCache::default(),
             gauge: procwatch::Lease::empty(&OUTLINE_GAUGE),
         }
     }
@@ -165,28 +183,197 @@ impl OutlineStore {
 
     /// Appends `texels`, moving a glyph record's offsets (`relative`) to where it lands.
     fn push(&mut self, texels: &[[u32; 4]], relative: bool) -> Option<u32> {
-        let at = self.used.max(1);
-        let end = at + texels.len();
-        if end > (self.max_rows * WIDTH) as usize {
+        let record = push_texels(
+            &mut self.texels,
+            &mut self.used,
+            &mut self.dirty,
+            &mut self.gauge,
+            self.max_rows,
+            texels,
+            relative,
+            0,
+        );
+        if record.is_none() {
             self.full = true;
-            return None;
         }
-        if end > self.texels.len() {
-            self.texels.resize(end.next_multiple_of(WIDTH as usize), [0; 4]);
-            self.sync_gauge();
+        record
+    }
+
+    /// Texels still available inside `max_rows * WIDTH`.
+    #[doc(hidden)]
+    #[inline]
+    pub fn remaining_texels(&self) -> usize {
+        (self.max_rows as usize).saturating_mul(WIDTH as usize).saturating_sub(self.used.max(1))
+    }
+
+    /// Whether `needed_texels` fit while keeping at least `reserve_texels` free for glyph outlines.
+    #[doc(hidden)]
+    #[inline]
+    pub fn has_headroom(&self, needed_texels: usize, reserve_texels: usize) -> bool {
+        needed_texels.checked_add(reserve_texels).is_some_and(|total| total <= self.remaining_texels())
+    }
+
+    /// Monotonic generation bumped on every store reset or release.
+    #[doc(hidden)]
+    #[inline]
+    pub fn generation(&self) -> u64 {
+        self.generation
+    }
+
+    /// Read-only access to the bounded diagram path geometry cache.
+    #[doc(hidden)]
+    #[inline]
+    pub fn diagram_cache(&self) -> &DiagramPathCache {
+        &self.diagrams
+    }
+
+    /// Mutable access to the bounded diagram path geometry cache.
+    #[doc(hidden)]
+    #[inline]
+    pub fn diagram_cache_mut(&mut self) -> &mut DiagramPathCache {
+        &mut self.diagrams
+    }
+
+    /// Diagram texels uploaded into `OutlineStore` during the current generation.
+    #[doc(hidden)]
+    #[inline]
+    pub fn diagram_texels_used(&self) -> usize {
+        self.diagram_texels_used
+    }
+
+    /// Hard per-generation cap on diagram texels stored inside `OutlineStore`.
+    #[doc(hidden)]
+    #[inline]
+    pub fn max_diagram_texels(&self) -> usize {
+        self.max_diagram_texels
+    }
+
+    /// Updates the per-generation diagram texel ceiling inside `OutlineStore`.
+    #[doc(hidden)]
+    #[inline]
+    pub fn set_max_diagram_texels(&mut self, limit: usize) {
+        self.max_diagram_texels = limit;
+    }
+
+    /// Whether `needed_texels` fit within the per-generation diagram texel ceiling.
+    #[doc(hidden)]
+    #[inline]
+    pub fn has_diagram_texel_budget(&self, needed_texels: usize) -> bool {
+        self.diagram_texels_used
+            .checked_add(needed_texels)
+            .is_some_and(|total| total <= self.max_diagram_texels)
+    }
+
+    /// Resolves an opt-in diagram path against `transform`, `budget` and store headroom.
+    ///
+    /// Current-generation residency is checked separately from the compiled-texel CPU LRU so LRU
+    /// eviction never re-uploads duplicate records. Cacheability, residency-table capacity, and
+    /// the per-generation diagram texel cap are all checked **before** calling `push_texels`, and
+    /// `self.full` is never set so diagram paths cannot evict live glyph outlines.
+    #[doc(hidden)]
+    pub fn resolve_diagram_path(
+        &mut self,
+        spec: &DiagramPathSpec,
+        transform: DiagramPathTransform,
+        budget: &PathBudget,
+    ) -> DiagramPathResolution {
+        if self.support == Support::Unavailable {
+            return DiagramPathResolution::Fallback(PathFallbackReason::OutlinesUnavailable);
         }
-        self.texels[at..end].copy_from_slice(texels);
-        if relative {
-            let bands = texels[0][1] as usize;
-            for t in &mut self.texels[at..at + 1 + bands] {
-                t[0] += at as u32;
+        let scale = match spec.classify_preflight(transform, budget) {
+            Ok(scale) => scale,
+            Err(reason) => return DiagramPathResolution::Fallback(reason),
+        };
+        let generation = self.generation;
+        if let Some((record, bbox, stats)) = self.diagrams.lookup_resident(spec, generation) {
+            if let Err(reason) = check_compiled_budget(stats, bbox, scale, budget) {
+                return DiagramPathResolution::Fallback(reason);
             }
+            return DiagramPathResolution::Analytic(ResolvedAnalyticPath {
+                record,
+                bbox,
+                scale,
+                stats,
+            });
         }
-        self.used = end;
-        let rows = (at as u32 / WIDTH, (end as u32).div_ceil(WIDTH));
-        let d = self.dirty.get_or_insert(rows);
-        *d = (d.0.min(rows.0), d.1.max(rows.1));
-        Some(at as u32)
+        if let Some(reason) = self.diagrams.lookup_rejected(spec, budget) {
+            return DiagramPathResolution::Fallback(reason);
+        }
+        let can_track = self.diagrams.can_track_resident(spec);
+        let reupload = if let Some((texels, bbox, stats)) = self.diagrams.lookup_compiled(spec) {
+            if let Err(reason) = check_compiled_budget(stats, bbox, scale, budget) {
+                return DiagramPathResolution::Fallback(reason);
+            }
+            let needed = texels.len();
+            if !can_track
+                || self
+                    .diagram_texels_used
+                    .checked_add(needed)
+                    .is_none_or(|total| total > self.max_diagram_texels)
+            {
+                return DiagramPathResolution::Fallback(PathFallbackReason::OutlineStoreCapacity);
+            }
+            let Some(record) = push_texels(
+                &mut self.texels,
+                &mut self.used,
+                &mut self.dirty,
+                &mut self.gauge,
+                self.max_rows,
+                texels,
+                true,
+                budget.min_store_headroom_texels,
+            ) else {
+                return DiagramPathResolution::Fallback(PathFallbackReason::OutlineStoreCapacity);
+            };
+            Some((record, needed, bbox, stats))
+        } else {
+            None
+        };
+        if let Some((record, needed, bbox, stats)) = reupload {
+            self.diagram_texels_used = self.diagram_texels_used.saturating_add(needed);
+            self.diagrams.record_resident(spec.clone(), generation, record, bbox, stats);
+            return DiagramPathResolution::Analytic(ResolvedAnalyticPath {
+                record,
+                bbox,
+                scale,
+                stats,
+            });
+        }
+        if !can_track
+            || self.diagrams.max_entries() == 0
+            || self.diagram_texels_used >= self.max_diagram_texels
+        {
+            return DiagramPathResolution::Fallback(PathFallbackReason::OutlineStoreCapacity);
+        }
+        self.diagrams.note_miss();
+        let mut compiled = match compile_diagram_path_with_scale(spec, scale, budget) {
+            Ok(compiled) => compiled,
+            Err(reason) => {
+                self.diagrams.insert_rejected(spec, reason, budget);
+                return DiagramPathResolution::Fallback(reason);
+            }
+        };
+        compiled.texels.shrink_to_fit();
+        let needed = compiled.texels.len();
+        if !self.diagrams.can_cache(spec, &compiled) || !self.has_diagram_texel_budget(needed) {
+            return DiagramPathResolution::Fallback(PathFallbackReason::OutlineStoreCapacity);
+        }
+        let Some(record) = push_texels(
+            &mut self.texels,
+            &mut self.used,
+            &mut self.dirty,
+            &mut self.gauge,
+            self.max_rows,
+            &compiled.texels,
+            true,
+            budget.min_store_headroom_texels,
+        ) else {
+            return DiagramPathResolution::Fallback(PathFallbackReason::OutlineStoreCapacity);
+        };
+        self.diagram_texels_used = self.diagram_texels_used.saturating_add(needed);
+        let (bbox, stats) = (compiled.bbox, compiled.stats);
+        self.diagrams.insert_compiled_and_resident(spec.clone(), compiled, generation, record);
+        DiagramPathResolution::Analytic(ResolvedAnalyticPath { record, bbox, scale, stats })
     }
 
     /// Starts again when a record didn't fit last frame, unless glyphs drawn earlier must stay
@@ -202,6 +389,9 @@ impl OutlineStore {
         self.glyphs.clear();
         self.empty_glyphs = 0;
         self.hints.clear();
+        self.generation = self.generation.wrapping_add(1);
+        self.diagram_texels_used = 0;
+        self.diagrams.clear_residents();
         true
     }
 
@@ -240,6 +430,7 @@ impl OutlineStore {
         if self.hints.capacity() > hints_cap {
             self.hints.shrink_to(hints_cap);
         }
+        self.diagrams.trim_unused_for(self.generation);
         self.sync_gauge();
     }
 
@@ -253,6 +444,9 @@ impl OutlineStore {
         self.hints = Default::default();
         self.dirty = None;
         self.full = false;
+        self.generation = self.generation.wrapping_add(1);
+        self.diagram_texels_used = 0;
+        self.diagrams.release();
         self.sync_gauge();
     }
 
@@ -314,4 +508,39 @@ impl OutlineStore {
         let rows = self.rows();
         self.dirty = (rows > 0).then_some((0, rows));
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn push_texels(
+    buf: &mut Vec<[u32; 4]>,
+    used: &mut usize,
+    dirty: &mut Option<(u32, u32)>,
+    gauge: &mut procwatch::Lease,
+    max_rows: u32,
+    texels: &[[u32; 4]],
+    relative: bool,
+    reserve: usize,
+) -> Option<u32> {
+    let at = (*used).max(1);
+    let end = at.checked_add(texels.len())?;
+    let limit = (max_rows as usize).saturating_mul(WIDTH as usize);
+    if end.checked_add(reserve)? > limit {
+        return None;
+    }
+    if end > buf.len() {
+        buf.resize(end.next_multiple_of(WIDTH as usize), [0; 4]);
+        gauge.set(buf.capacity().saturating_mul(std::mem::size_of::<[u32; 4]>()));
+    }
+    buf[at..end].copy_from_slice(texels);
+    if relative {
+        let bands = texels[0][1] as usize;
+        for t in &mut buf[at..at + 1 + bands] {
+            t[0] += at as u32;
+        }
+    }
+    *used = end;
+    let rows = (at as u32 / WIDTH, (end as u32).div_ceil(WIDTH));
+    let d = dirty.get_or_insert(rows);
+    *d = (d.0.min(rows.0), d.1.max(rows.1));
+    Some(at as u32)
 }

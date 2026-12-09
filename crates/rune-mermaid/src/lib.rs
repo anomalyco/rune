@@ -146,6 +146,10 @@ pub struct DiagramStyle {
     min_scale: f32,
     /// Set with [`Self::max_items`].
     max_items: usize,
+    /// Set with [`Self::analytic_fills`].
+    analytic_fills: bool,
+    /// Set with [`Self::path_budget`].
+    path_budget: rune::shape::PathBudget,
 }
 
 impl Hash for DiagramStyle {
@@ -168,6 +172,8 @@ impl Hash for DiagramStyle {
         bits.hash(state);
         self.min_scale.to_bits().hash(state);
         self.max_items.hash(state);
+        self.analytic_fills.hash(state);
+        self.path_budget.hash(state);
     }
 }
 
@@ -190,6 +196,8 @@ impl DiagramStyle {
             max_width: 680.0,
             min_scale: 0.75,
             max_items: MAX_ITEMS,
+            analytic_fills: false,
+            path_budget: rune::shape::PathBudget::DEFAULT,
         }
     }
 
@@ -212,6 +220,21 @@ impl DiagramStyle {
     /// ```
     pub fn max_items(mut self, limit: usize) -> Self {
         self.max_items = limit.clamp(1, MAX_ITEMS_CEILING);
+        self
+    }
+
+    /// Enables opt-in analytic curve fills for eligible closed monochrome node shapes (default:
+    /// `false`, using sampled triangulated fills). Shapes exceeding [`Self::path_budget`] or using
+    /// unsupported constructs fall back automatically to triangulation before draw.
+    pub fn analytic_fills(mut self, enabled: bool) -> Self {
+        self.analytic_fills = enabled;
+        self
+    }
+
+    /// Sets the complexity, projected-area and outline-store budget used when
+    /// [`Self::analytic_fills`] is enabled.
+    pub fn path_budget(mut self, budget: rune::shape::PathBudget) -> Self {
+        self.path_budget = budget;
         self
     }
 }

@@ -1,6 +1,7 @@
 //! Vector canvas, text measurement, geometry primitives and scene assembly for [`crate::render`].
 
 pub(crate) mod code;
+pub(crate) mod curves;
 pub(crate) mod drawing;
 pub(crate) mod hover;
 mod ink;
@@ -128,6 +129,9 @@ pub(crate) struct Label {
 #[derive(Default)]
 pub(crate) struct Canvas {
     pub(crate) ops: Vec<Op>,
+    /// Preserved exact Bézier/polygon specs for opt-in analytic fills, sorted by index in `ops`
+    /// (empty / 0 B unless `DiagramStyle::analytic_fills` is enabled).
+    pub(crate) op_paths: Vec<(usize, [f32; 2], rune::shape::DiagramPathSpec)>,
     pub(crate) labels: Vec<Label>,
     /// Per node: its outline, where hovering it lights up its traces (empty when not drawn).
     pub(crate) regions: Vec<Vec<[f32; 2]>>,
@@ -159,6 +163,42 @@ impl Canvas {
     pub(crate) fn shape(&mut self, points: Vec<[f32; 2]>, fill: Color, border: Color, width: f32) {
         self.fill(points.clone(), fill);
         self.stroke(points, true, width, border);
+    }
+
+    /// A fill that optionally retains its exact vector curve spec for opt-in analytic rendering.
+    pub(crate) fn fill_with_path(
+        &mut self,
+        points: Vec<[f32; 2]>,
+        path: Option<([f32; 2], rune::shape::DiagramPathSpec)>,
+        color: Color,
+    ) {
+        if points.len() >= 3 {
+            let idx = self.ops.len();
+            self.ops.push(Op::Fill(points, color));
+            if let Some((origin, spec)) = path {
+                self.op_paths.push((idx, origin, spec));
+            }
+        }
+    }
+
+    /// A filled and stroked outline that optionally retains its exact fill curve spec.
+    pub(crate) fn shape_with_path(
+        &mut self,
+        points: Vec<[f32; 2]>,
+        path: Option<([f32; 2], rune::shape::DiagramPathSpec)>,
+        fill: Color,
+        border: Color,
+        width: f32,
+    ) {
+        self.fill_with_path(points.clone(), path, fill);
+        self.stroke(points, true, width, border);
+    }
+
+    /// Preserved exact curve spec attached to `self.ops[idx]`, if any.
+    pub(crate) fn op_path(&self, idx: usize) -> Option<([f32; 2], &rune::shape::DiagramPathSpec)> {
+        let pos = self.op_paths.binary_search_by_key(&idx, |e| e.0).ok()?;
+        let (_, origin, spec) = &self.op_paths[pos];
+        Some((*origin, spec))
     }
 
     pub(crate) fn dashed(&mut self, points: &[[f32; 2]], width: f32, color: Color, on: f32, off: f32) {
@@ -223,6 +263,7 @@ impl Canvas {
         let (base, shift) = (self.ops.len(), self.labels.len());
         self.marks.push((base, shift, None));
         self.marks.extend(other.marks.into_iter().map(|(o, l, p)| (o + base, l + shift, p)));
+        self.op_paths.extend(other.op_paths.into_iter().map(|(i, o, s)| (i + base, o, s)));
         self.ops.extend(other.ops);
         self.labels.extend(other.labels);
         self.traces.extend(other.traces.into_iter().map(|t| Trace { label: t.label.map(|(i, g)| (i + shift, g)), ..t }));
@@ -279,13 +320,14 @@ impl Canvas {
         // far to fit would draw fat lines once something magnifies it again.
         let pad = 1.0 / scale;
         let map = |p: [f32; 2]| [p[0] - b[0] + pad, p[1] - b[1] + pad];
+        let analytic = paint.analytic_fills.then_some(paint.path_budget);
         let paint = |shape: Shape, op: &Op| match op {
             Op::Fill(points, color) => shape.fill(points.iter().map(|&p| map(p)).collect::<Vec<_>>(), *color),
             Op::Stroke { points, closed, width, cap, color } => {
                 shape.stroke_with(points.iter().map(|&p| map(p)).collect::<Vec<_>>(), *closed, *width, *cap, *color)
             }
         };
-        let (pieces, label_keys) = pieces(&self, map);
+        let (pieces, label_keys) = pieces(&self, map, analytic);
         let hovers = self.hovers(map, paint);
         let labels = self.labels.into_iter().map(|l| Label { at: map(l.at), ..l }).collect();
         let full = [b[2] - b[0] + 2.0 * pad, b[3] - b[1] + 2.0 * pad];

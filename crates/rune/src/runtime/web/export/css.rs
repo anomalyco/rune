@@ -695,6 +695,16 @@ pub(super) fn svg(shape: &crate::Shape, size: (f32, f32)) -> String {
                     write!(body, "<path fill=\"{}\"{rule_attr}{sr} d=\"{d}\"/>", color(c)).ok();
                 }
             }
+            crate::shape::Op::FillDiagram { spec, offset, color: c, .. } => {
+                flush(&mut body, &mut fill);
+                let mut d = String::new();
+                spec.write_svg_path_data(&mut d, *offset);
+                if !d.is_empty() {
+                    let rule_attr = if spec.fill_rule() == crate::shape::FillRule::EvenOdd { " fill-rule=\"evenodd\"" } else { "" };
+                    let sr = if spec.anti_alias() { "" } else { " shape-rendering=\"crispEdges\"" };
+                    write!(body, "<path fill=\"{}\"{rule_attr}{sr} d=\"{d}\"/>", color(*c)).ok();
+                }
+            }
             crate::shape::Op::Stroke { points: pts, closed, width, cap, color: c } => {
                 flush(&mut body, &mut fill);
                 let el = if *closed { "polygon" } else { "polyline" };
