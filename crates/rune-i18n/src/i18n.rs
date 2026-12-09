@@ -17,7 +17,7 @@ const ROOT_LOCALE: LocaleInfo = LocaleInfo::new("und", "und", "und", false);
 /// compile time.
 ///
 /// Locale 0 is the source locale: every key has a message there, and a lookup the current locale
-/// lacks falls back to it.
+/// lacks walks its BCP 47 parent locales in the catalog before falling back to locale 0.
 ///
 /// Reading any locale-dependent method (`locale`, `info`, `text`, `format`, `plural*`, `integer`,
 /// `decimal`, `format_decimal`, `list`, `list_or`) inside a `region`, [`rune_core::Selector`], or
@@ -121,7 +121,8 @@ impl I18n {
         crate::negotiate(preferred, &tags).unwrap_or(0)
     }
 
-    /// The current locale's message for `key`, else the source locale's.
+    /// The current locale's message for `key`, walking its BCP 47 parent locales to the source
+    /// locale.
     pub fn text(&self, key: Key) -> &'static str {
         self.text_in(self.locale(), key)
     }
@@ -135,10 +136,10 @@ impl I18n {
         crate::render(self.text(key), args)
     }
 
-    /// The message of plural base `key` for `count`'s CLDR category in the current locale, falling
-    /// back through `(current, category)` -> `(current, other)` -> `(source, category)` ->
-    /// `(source, other)` -> plural base name. Its placeholders are left for the caller, which
-    /// usually passes `count` too.
+    /// The message of plural base `key` for `count`'s CLDR category in the current locale, walking
+    /// its BCP 47 parent chain to the source locale and trying `(locale, category)` ->
+    /// `(locale, other)` at each step before falling back to the plural base name. Its
+    /// placeholders are left for the caller, which usually passes `count` too.
     pub fn plural(&self, key: PluralKey, count: u64) -> &'static str {
         let locale = self.locale();
         let category = self.formats_for(locale).plural(count);
@@ -162,8 +163,9 @@ impl I18n {
         self.plural_form_in(locale, key, category)
     }
 
-    /// Resolves `category` for plural base `key` in order: `(current, category)` ->
-    /// `(current, other)` -> `(source, category)` -> `(source, other)` -> plural base name.
+    /// Resolves `category` for plural base `key`, walking the current locale's BCP 47 parent
+    /// chain to the source locale and checking `(locale, category)` -> `(locale, other)` at each
+    /// step before falling back to the plural base name.
     pub fn plural_form(&self, key: PluralKey, category: PluralCategory) -> &'static str {
         self.plural_form_in(self.locale(), key, category)
     }
@@ -242,8 +244,9 @@ impl I18n {
             pick(locale, category)
                 .or_else(|| (category != PluralCategory::Other).then(|| pick(locale, PluralCategory::Other)).flatten())
         };
-        in_locale(locale)
-            .or_else(|| (locale != 0).then(|| in_locale(0)).flatten())
+        self.catalog
+            .fallback_chain(locale)
+            .find_map(in_locale)
             .unwrap_or_else(|| self.catalog.plural_name(key))
     }
 
@@ -252,7 +255,7 @@ impl I18n {
     }
 
     fn get(&self, locale: usize, key: usize) -> Option<&'static str> {
-        self.get_in(locale, key).or_else(|| (locale != 0).then(|| self.get_in(0, key)).flatten())
+        self.catalog.fallback_chain(locale).find_map(|loc| self.get_in(loc, key))
     }
 
     fn formats(&self) -> &Formats {
