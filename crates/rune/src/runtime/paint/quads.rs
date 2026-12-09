@@ -7,6 +7,10 @@ pub(in crate::runtime) const MAX_TEXT_QUAD_ENTRIES: usize = 4096;
 /// Heap bytes all entries may hold before the least recently used go (holds more glyphs than
 /// the previous 8 MiB `Instance` cap now that each cached entry is a 56 B `GlyphQuad`).
 pub(in crate::runtime) const MAX_TEXT_QUAD_BYTES: usize = 4 << 20;
+/// Entries kept at most across `RuntimeCore::rest()` once off-screen entries are evicted.
+pub(in crate::runtime) const IDLE_TEXT_QUAD_ENTRIES: usize = 1024;
+/// Heap bytes kept at most across `RuntimeCore::rest()` once off-screen entries are evicted.
+pub(in crate::runtime) const IDLE_TEXT_QUAD_BYTES: usize = 1 << 20;
 /// Frames an unused entry may stay before the periodic sweep drops it.
 const PRUNE_FRAMES: u64 = 64;
 /// Cap on a single recycled buffer pair kept in `spare`.
@@ -448,20 +452,79 @@ impl TextQuads {
         self.sync_gauge();
     }
 
-    /// Drops cached quads for unmounted nodes and shrinks the bucket table at rest.
-    pub(in crate::runtime) fn rest(&mut self, is_live: impl Fn(NodeId) -> bool) {
+    /// Drops cached quads for unkept nodes and shrinks the bucket table.
+    ///
+    /// During periodic soft trims (`idle_rest == false`), `keep_node` matches every live mounted
+    /// node so off-screen scrolled text stays warm. At idle rest (`idle_rest == true`), `keep_node`
+    /// matches only currently visible nodes, stale pieces of multi-piece nodes are dropped,
+    /// per-entry buffer slack is reclaimed, and surviving entries are capped to
+    /// `IDLE_TEXT_QUAD_ENTRIES` / `IDLE_TEXT_QUAD_BYTES`.
+    pub(in crate::runtime) fn rest(&mut self, idle_rest: bool, keep_node: impl Fn(NodeId) -> bool) {
         self.spare = None;
         let bytes = &mut self.bytes;
         self.entries.retain(|&(id, _), e| {
-            let keep = is_live(id);
+            let keep = keep_node(id);
             if !keep {
                 *bytes -= entry_bytes(e.instances.capacity(), e.pages.capacity());
             }
             keep
         });
-        let cap = (self.entries.len().saturating_mul(2)).max(64);
-        if self.entries.capacity() > cap {
-            self.entries.shrink_to(cap);
+        if !idle_rest {
+            let cap = (self.entries.len().saturating_mul(2)).max(64);
+            if self.entries.capacity() > cap {
+                self.entries.shrink_to(cap);
+            }
+            self.sync_gauge();
+            return;
+        }
+        if self.entries.keys().any(|&(_, piece)| piece > 0) {
+            let mut newest_by_node: HashMap<NodeId, u64> = HashMap::default();
+            for (&(id, _), e) in &self.entries {
+                newest_by_node
+                    .entry(id)
+                    .and_modify(|u| *u = (*u).max(e.used))
+                    .or_insert(e.used);
+            }
+            let bytes = &mut self.bytes;
+            self.entries.retain(|&(id, _), e| {
+                let keep = newest_by_node.get(&id).is_none_or(|&u| e.used == u);
+                if !keep {
+                    *bytes -= entry_bytes(e.instances.capacity(), e.pages.capacity());
+                }
+                keep
+            });
+        }
+        for e in self.entries.values_mut() {
+            if e.instances.capacity() > e.instances.len() || e.pages.capacity() > e.pages.len() {
+                let before = entry_bytes(e.instances.capacity(), e.pages.capacity());
+                e.instances.shrink_to_fit();
+                e.pages.shrink_to_fit();
+                let after = entry_bytes(e.instances.capacity(), e.pages.capacity());
+                self.bytes = self.bytes - before + after;
+            }
+        }
+        let idle_entries = self.max_entries.min(IDLE_TEXT_QUAD_ENTRIES);
+        let idle_bytes = self.max_bytes.min(IDLE_TEXT_QUAD_BYTES);
+        if self.entries.len() > idle_entries || self.bytes > idle_bytes {
+            let mut order: Vec<(u64, Slot)> =
+                self.entries.iter().map(|(&slot, e)| (e.stamp, slot)).collect();
+            order.sort_unstable_by_key(|&(stamp, _)| stamp);
+            for (_, slot) in order {
+                if self.entries.len() <= idle_entries && self.bytes <= idle_bytes {
+                    break;
+                }
+                if let Some(old) = self.entries.remove(&slot) {
+                    self.bytes -= entry_bytes(old.instances.capacity(), old.pages.capacity());
+                }
+            }
+        }
+        if self.entries.is_empty() {
+            self.entries = HashMap::default();
+        } else {
+            let cap = self.entries.len().max(16);
+            if self.entries.capacity() > cap.saturating_mul(2) {
+                self.entries.shrink_to(cap);
+            }
         }
         self.sync_gauge();
     }

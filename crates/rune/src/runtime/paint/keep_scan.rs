@@ -766,7 +766,7 @@ pub(in crate::runtime::paint) fn rest_paint_state(
     }
     shrink_set(&mut ps.unresolved_anchor_warnings, 16);
     ps.pixel_snap.rest(&tree.node_index);
-    ps.text_quads.rest(|id| tree.node_index.contains_key(&id));
+    ps.text_quads.rest(idle_rest, |id| tree.node_index.get(&id).is_some_and(|&i| !idle_rest || ps.seen.get(i).copied().unwrap_or(false)));
     ps.gradient_glyphs.rest();
     ps.fast.rest(tree);
     ps.keep.rest(live_nodes, live_inst, idle_rest);

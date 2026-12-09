@@ -335,9 +335,9 @@ impl TextSystem {
     }
 
     /// A window at rest (`window::rest`): drops every layout not used by the last commit,
-    /// shrinks sparse cache tables and scratch buffers, and drops orphaned glyph runs.
-    /// The two-commit grace stays in `end_commit` for active view flips; at rest only what
-    /// redraws the current screen stays cached.
+    /// shrinks sparse cache tables and scratch buffers, evicts cold glyph runs not painted on
+    /// the latest frame, and caps retained glyph cache storage. The two-commit grace stays in
+    /// `end_commit` for active view flips; at rest only what redraws the current screen stays cached.
     #[doc(hidden)]
     pub fn rest(&mut self) {
         self.trim_caches(false);
@@ -427,7 +427,7 @@ impl TextSystem {
         self.color_icons.trim();
         self.animated_icons.trim(keep_held);
         self.dynamic_icons.trim();
-        self.glyph_cache.drop_orphans();
+        self.glyph_cache.trim(idle_rest);
         if idle_rest && !self.isolated {
             crate::fonts::system_fonts::blobs::trim_idle();
         }

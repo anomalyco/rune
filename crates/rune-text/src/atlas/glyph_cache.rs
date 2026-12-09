@@ -17,6 +17,10 @@ use crate::*;
 const MAX_BYTES: usize = 4 << 20;
 /// Entries kept at most.
 const MAX_ENTRIES: usize = 2048;
+/// Bytes retained across `TextSystem::rest()` once cold entries not painted on the latest frame go.
+const IDLE_BYTES: usize = 1 << 20;
+/// Entries retained at most across `TextSystem::rest()`.
+const IDLE_ENTRIES: usize = 512;
 /// One paragraph's share: past it, an entry drops its lines and starts again from what shows.
 const ENTRY_BYTES: usize = 1 << 20;
 /// A line not flattened yet.
@@ -128,6 +132,14 @@ impl Entry {
         self.coords.clear();
     }
 
+    fn shrink_to_fit(&mut self) {
+        self.inks.shrink_to_fit();
+        self.lines.shrink_to_fit();
+        self.glyphs.shrink_to_fit();
+        self.faces.shrink_to_fit();
+        self.coords.shrink_to_fit();
+    }
+
     /// Records line `i`'s glyphs, as [`TextSystem::glyphs_in_band`] walks them.
     /// Returns `false` if the entry's run table would exceed `u16::MAX` faces (caller falls back
     /// to direct emission for the remaining lines).
@@ -170,9 +182,16 @@ impl Entry {
 
 impl GlyphCache {
     #[inline]
-    fn sync_gauge(&mut self) {
+    fn retained_bytes(&self) -> usize {
+        let slack = self.entries.capacity().saturating_sub(self.entries.len())
+            * size_of::<(Key, Entry)>();
         let spare = self.spare.as_ref().map_or(0, Entry::size);
-        self.gauge.set(self.bytes.saturating_add(spare));
+        self.bytes.saturating_add(slack).saturating_add(spare)
+    }
+
+    #[inline]
+    fn sync_gauge(&mut self) {
+        self.gauge.set(self.retained_bytes());
     }
 
     #[cfg(test)]
@@ -208,14 +227,53 @@ impl GlyphCache {
         self.sync_gauge();
     }
 
-    /// Drops the entries whose layout is gone, and the spare one (`TextSystem::rest`).
-    pub(crate) fn drop_orphans(&mut self) {
-        self.entries.retain(|_, e| e.layout.strong_count() > 0);
+    /// Drops orphaned entries and the spare buffer during soft trims (`idle_rest == false`), and
+    /// at idle rest (`idle_rest == true`) additionally evicts cold entries not painted on the
+    /// latest frame, shrinks per-entry buffers, and enforces `IDLE_BYTES` / `IDLE_ENTRIES`.
+    pub(crate) fn trim(&mut self, idle_rest: bool) {
         self.spare = None;
-        self.bytes = self.entries.values().map(Entry::size).sum();
-        let cap = (self.entries.len().saturating_mul(2)).max(64);
-        if self.entries.capacity() > cap {
-            self.entries.shrink_to(cap);
+        let frame = self.frame;
+        self.entries.retain(|_, e| e.layout.strong_count() > 0 && (!idle_rest || e.used == frame));
+        if !idle_rest {
+            self.bytes = self.entries.values().map(Entry::size).sum();
+            let cap = (self.entries.len().saturating_mul(2)).max(64);
+            if self.entries.capacity() > cap {
+                self.entries.shrink_to(cap);
+            }
+            self.sync_gauge();
+            return;
+        }
+        let mut bytes = 0usize;
+        for e in self.entries.values_mut() {
+            e.shrink_to_fit();
+            bytes += e.size();
+        }
+        self.bytes = bytes;
+        if self.bytes > IDLE_BYTES || self.entries.len() > IDLE_ENTRIES {
+            let mut order: Vec<(usize, Key)> =
+                self.entries.iter().map(|(&k, e)| (e.size(), k)).collect();
+            order.sort_unstable_by(|a, b| {
+                b.0.cmp(&a.0)
+                    .then_with(|| a.1.layout.cmp(&b.1.layout))
+                    .then_with(|| a.1.inks.cmp(&b.1.inks))
+                    .then_with(|| a.1.apple.cmp(&b.1.apple))
+            });
+            for (_, key) in order {
+                if self.bytes <= IDLE_BYTES && self.entries.len() <= IDLE_ENTRIES {
+                    break;
+                }
+                if let Some(e) = self.entries.remove(&key) {
+                    self.bytes = self.bytes.saturating_sub(e.size());
+                }
+            }
+        }
+        if self.entries.is_empty() {
+            self.entries = Default::default();
+        } else {
+            let cap = self.entries.len().max(16);
+            if self.entries.capacity() > cap.saturating_mul(2) {
+                self.entries.shrink_to(cap);
+            }
         }
         self.sync_gauge();
     }

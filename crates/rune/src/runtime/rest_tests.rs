@@ -703,3 +703,68 @@ fn companion_store_isolates_rests_drops_and_gates_thread_rest_hooks() {
     .join()
     .unwrap();
 }
+
+#[test]
+fn runtime_rest_evicts_offscreen_text_quads_and_keeps_visible_text_warm() {
+    use crate::{Color, ScrollSpec, TextStyle};
+
+    const LINE: &str = "Amber lantern orchard quiet harbor, copper meadow signal drift. ";
+    fn scrolled_view(_: &(), _: &mut Cx<()>) -> El {
+        col()
+            .key("scroll")
+            .size(320.0, 160.0)
+            .scroll(ScrollSpec { stick_bottom: false })
+            .children((0..30).map(|i| {
+                text(format!("{i}. {}", LINE.repeat(3)))
+                    .key(format!("p{i}"))
+                    .font(TextStyle::new(13.0, 400.0))
+                    .color(Color::WHITE)
+                    .w_full()
+            }))
+    }
+
+    let mut rt = Runtime::new((), scrolled_view, (320.0, 160.0), Env::new(true, 2.0));
+    #[cfg(debug_assertions)]
+    rt.set_paint_keep_strict(true);
+    rt.frame(0.0);
+
+    // Scroll far enough down that early paragraphs are mounted but scrolled off-screen.
+    for _ in 0..16 {
+        rt.wheel(160.0, 80.0, -8.0);
+        rt.frame(1.0 / 60.0);
+    }
+    for _ in 0..40 {
+        if !rt.frame(1.0 / 60.0) {
+            break;
+        }
+    }
+
+    let quads_before = rt.paint.text_quads.len();
+    let bytes_before = rt.paint.text_quads.bytes();
+    assert!(quads_before >= 10, "expected top + scrolled paragraphs cached, got {quads_before}");
+
+    // Active soft trim_unused() keeps off-screen mounted text quads warm while scrolling.
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        rt.core_mut().trim_unused();
+        assert_eq!(rt.paint.text_quads.len(), quads_before);
+    }
+
+    let before_inst: Vec<u8> = bytemuck::cast_slice(&rt.instances).to_vec();
+
+    // Idle rest() evicts off-screen mounted TextQuads entries while keeping visible ones warm.
+    rt.rest();
+    let quads_after = rt.paint.text_quads.len();
+    assert!(quads_after > 0, "visible on-screen text quads must stay warm across rest()");
+    assert!(
+        quads_after < quads_before,
+        "off-screen mounted text quads must evict at rest(): before={quads_before}, after={quads_after}"
+    );
+    assert!(rt.paint.text_quads.bytes() < bytes_before);
+    assert!(rt.paint.text_quads.bytes() <= super::paint::quads::IDLE_TEXT_QUAD_BYTES);
+
+    // Waking renders bit-for-bit identical instances with zero PaintKeep mismatches.
+    rt.frame(1.0 / 60.0);
+    let after_inst: Vec<u8> = bytemuck::cast_slice(&rt.instances).to_vec();
+    assert_eq!(after_inst, before_inst, "visible frame renders identically after rest()");
+}
