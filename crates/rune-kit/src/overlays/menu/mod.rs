@@ -115,7 +115,7 @@ impl SubToggle {
             }),
             hover: Rc::new(|e: El, h: HoverFn| e.on_hover_change(move |s: &mut S, inside: bool, tx: &mut Tx| h(s as &mut AnyState, inside, tx))),
             key: Rc::new(|e: El, h: KeyFn| e.chain_on_key(move |s: &mut S, ev: &KeyEvent, tx: &mut Tx| h(s as &mut AnyState, ev, tx))),
-            press: Rc::new(|e: El, h: PressFn| e.on_press_tx(move |s: &mut S, tx: &mut Tx| h(s as &mut AnyState, tx))),
+            press: Rc::new(|e: El, h: PressFn| e.on_press(move |s: &mut S, tx: &mut Tx| h(s as &mut AnyState, tx))),
         }
     }
 }

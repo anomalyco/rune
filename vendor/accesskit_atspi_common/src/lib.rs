@@ -10,6 +10,7 @@ mod context;
 mod error;
 mod events;
 mod filters;
+mod long_text;
 mod node;
 mod rect;
 #[cfg(feature = "simplified-api")]

@@ -176,9 +176,10 @@ fn is_bypassed() -> bool {
     { false }
 }
 
-/// Runs `f` with the per-device pipeline cache bypassed on the current thread so throwaway or
-/// diverted renderers (such as web WebGPU async pipeline warming in `platform::web::pipelines`)
-/// neither read from nor populate the shared device cache.
+/// Runs `f` with the per-device pipeline cache bypassed on the current thread so throwaway,
+/// diverted, or link-deferred renderers (such as WebGPU async pipeline warming and WebGL2
+/// deferred `KHR_parallel_shader_compile` linking in `platform::web::pipelines`) neither read
+/// from nor populate the shared device cache.
 #[cfg(any(target_arch = "wasm32", test))]
 pub(crate) fn without_cache<R>(f: impl FnOnce() -> R) -> R {
     struct Restore(usize);

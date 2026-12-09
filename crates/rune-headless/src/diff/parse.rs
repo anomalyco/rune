@@ -205,8 +205,8 @@ impl FileDiff {
 
 fn needs_quote(p: &str, force: bool) -> bool {
     force
-        || p.starts_with(' ')
-        || p.ends_with(' ')
+        || p.starts_with(char::is_whitespace)
+        || p.ends_with(char::is_whitespace)
         || p.bytes()
             .any(|b| b < 0x20 || b == 0x7f || b == b'"' || b == b'\\')
 }
@@ -298,7 +298,11 @@ fn git_paths(rest: &str) -> (Option<String>, Option<String>) {
             Some(strip_prefix(&rest[half + 1..])),
         );
     }
-    match rest.find(" b/").or_else(|| rest.find(" \"b/")) {
+    match [rest.find(" b/"), rest.find(" \"b/")]
+        .into_iter()
+        .flatten()
+        .min()
+    {
         Some(at) => (
             Some(strip_prefix(&rest[..at])),
             Some(strip_prefix(&rest[at + 1..])),

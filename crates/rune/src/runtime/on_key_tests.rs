@@ -120,7 +120,7 @@ fn a_press_sees_the_modifiers_held() {
         seen: Vec<Mods>,
     }
     fn view(_: &S, _: &mut Cx<S>) -> El {
-        col().size(100.0, 100.0).child(el().key("b").size(100.0, 100.0).on_press_tx(|s: &mut S, tx: &mut Tx| s.seen.push(tx.mods())))
+        col().size(100.0, 100.0).child(el().key("b").size(100.0, 100.0).on_press(|s: &mut S, tx: &mut Tx| s.seen.push(tx.mods())))
     }
     let mut rt = Runtime::new(S::default(), view, (100.0, 100.0), Env::new(true, 1.0));
     rt.frame(0.0);

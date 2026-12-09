@@ -180,7 +180,7 @@ impl LiveCore {
             .child(icon(&GRID, 12.0).color(t.text_secondary))
             .child(text("Playground").font(type_::LABEL).color(t.text_secondary))
             .role("button").label("Open the playground")
-            .on_press_tx(|_: &mut Controls, tx: &mut Tx| tx.open_playground());
+            .on_press(|_: &mut Controls, tx: &mut Tx| tx.open_playground());
         col().w_full().h(BAR).fill(t.bg)
             .child(el().w_full().h(1.0).fill(t.separator))
             .child(
@@ -218,7 +218,7 @@ impl LiveCore {
             .child(text(current).font(type_::LABEL).color(t.text).truncate())
             .child(icon(&CHEVRON_DOWN, 16.0).color(t.text_secondary))
             .role("button").label("Stage size")
-            .on_press_tx(move |_: &mut Controls, tx: &mut Tx| {
+            .on_press(move |_: &mut Controls, tx: &mut Tx| {
                 if !crate::popup_menu_supported() {
                     tx.cold_mut().playground.push(Request::Size((size + 1) % count));
                     return;
@@ -260,7 +260,7 @@ impl LiveCore {
                         .child(keycap(t, &(n + 1).to_string()))
                         .child(text(name).font(type_::BODY).color(if on { t.text } else { t.text_secondary }).truncate())
                         .role("button").label(name)
-                        .on_press_tx(move |_: &mut Controls, tx: &mut Tx| tx.cold_mut().playground.push(Request::Variant(n)))
+                        .on_press(move |_: &mut Controls, tx: &mut Tx| tx.cold_mut().playground.push(Request::Variant(n)))
                 }))
         });
         let triggers = self.triggers();
@@ -273,7 +273,7 @@ impl LiveCore {
                         .child(keycap(t, &cap(key)))
                         .child(text(label).font(type_::BODY).color(t.text).truncate())
                         .role("button").label(label)
-                        .on_press_tx(move |_: &mut Controls, tx: &mut Tx| tx.cold_mut().playground.push(request.clone()))
+                        .on_press(move |_: &mut Controls, tx: &mut Tx| tx.cold_mut().playground.push(request.clone()))
                 }))
         });
         let hint = self.hint(variants.len(), slot.is_some() || !variants.is_empty() || !triggers.is_empty());
@@ -371,7 +371,7 @@ pub(super) fn icon_button(t: Theme, key: &str, glyph: &'static Icon, label: &str
         .hover(if on { selected(t, dark) } else { t.hover }).press(t.press)
         .child(icon(glyph, 16.0).color(if on { t.text } else { t.text_secondary }))
         .role("button").label(label.to_owned()).help(label.to_owned())
-        .on_press_tx(move |_: &mut Controls, tx: &mut Tx| tx.cold_mut().playground.push(request.clone()))
+        .on_press(move |_: &mut Controls, tx: &mut Tx| tx.cold_mut().playground.push(request.clone()))
 }
 
 pub(super) static CHEVRON_LEFT: Icon = Icon {

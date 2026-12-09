@@ -472,11 +472,16 @@ fn hole_alpha(p: [f32; 2], h: [f32; 4]) -> f32 {
 
 /// Matches `instance.rs::pack_clip_radii` so CPU clipping sees the same packed quantization
 /// (`0.5` px / `2.0` px mixed steps, clamped to half the shorter clip side) as `clip.wgsl`.
+/// `NaN` corner radii and clips with non-positive or `NaN` extents clamp to `0.0`.
 pub(crate) fn pack_clip_radii(clip: [f32; 4], radii: [f32; 4]) -> u32 {
-    let half = ((clip[2] - clip[0]).min(clip[3] - clip[1]) * 0.5).max(0.0);
+    const UNIFORM_MAX: f32 = f32::from_bits(0x5fff_ffff);
+    let w = (clip[2] - clip[0]).max(0.0);
+    let h = (clip[3] - clip[1]).max(0.0);
+    let half = (w.min(h) * 0.5).min(UNIFORM_MAX);
     let clamped = radii.map(|radius| {
-        let r = radius.abs().min(half).min(f32::from_bits(0x5fff_ffff));
-        if radius < 0.0 && r > 0.0 { -r } else { r }
+        // Guard NaN before `.min(half)`: IEEE 754 `f32::min` returns the non-NaN operand (`half`).
+        let r = if radius.is_nan() { 0.0 } else { radius.abs().min(half) };
+        if r == 0.0 { 0.0 } else if radius < 0.0 { -r } else { r }
     });
     if clamped[0] == clamped[1] && clamped[1] == clamped[2] && clamped[2] == clamped[3] {
         return if clamped[0] == 0.0 { 0 } else { clamped[0].to_bits() };
@@ -629,6 +634,50 @@ mod tests {
         // Radii clamp to half the shorter clip side.
         let small_clip = [0.0, 0.0, 20.0, 40.0];
         assert_eq!(unpack_clip_radii(pack_clip_radii(small_clip, [50.0, 12.0, 15.0, 10.0])), [10.0; 4]);
+    }
+
+    #[test]
+    fn pack_clip_radii_clamps_nan_neg_zero_infinities_and_degenerate_clips() {
+        let clip = [0.0, 0.0, 40.0, 40.0];
+        let uniform_max = f32::from_bits(0x5fff_ffff);
+
+        for nan in [f32::NAN, f32::from_bits(0xffc0_0000), f32::from_bits(0x7f80_0001)] {
+            assert_eq!(pack_clip_radii(clip, [nan; 4]), 0);
+            assert_eq!(pack_clip_radii(clip, [nan, 0.0, 0.0, 0.0]), 0);
+        }
+        assert_eq!(
+            unpack_clip_radii(pack_clip_radii(clip, [f32::NAN, 8.0, 0.0, 4.5])),
+            [0.0, 8.0, 0.0, 4.5]
+        );
+        let mixed_neg = unpack_clip_radii(pack_clip_radii(clip, [f32::NAN, -8.0, 0.0, -4.5]));
+        assert_eq!(mixed_neg, [0.0, -8.0, 0.0, -4.5]);
+        assert_eq!(mixed_neg[0].to_bits(), 0);
+        assert_eq!(pack_clip_radii(clip, [-0.0; 4]), 0);
+        assert_eq!(pack_clip_radii(clip, [f32::INFINITY; 4]), 20.0_f32.to_bits());
+        assert_eq!(pack_clip_radii(clip, [f32::NEG_INFINITY; 4]), (-20.0_f32).to_bits());
+        assert_eq!(
+            pack_clip_radii([0.0, 0.0, 1e35, 1e35], [f32::INFINITY; 4]),
+            uniform_max.to_bits()
+        );
+        assert_eq!(
+            pack_clip_radii([0.0, 0.0, 1e35, 1e35], [f32::NEG_INFINITY; 4]),
+            (-uniform_max).to_bits()
+        );
+        for bad_clip in [
+            [f32::NAN, 0.0, 40.0, 40.0],
+            [0.0, 0.0, 40.0, f32::NAN],
+            [f32::INFINITY, 0.0, f32::INFINITY, 40.0],
+            [40.0, 0.0, 10.0, 40.0],
+            [0.0, 0.0, -0.0, 40.0],
+        ] {
+            assert_eq!(pack_clip_radii(bad_clip, [10.0; 4]), 0);
+            assert_eq!(pack_clip_radii(bad_clip, [-10.0; 4]), 0);
+        }
+        assert_eq!(pack_clip_radii([0.0, 0.0, f32::INFINITY, 40.0], [30.0; 4]), 20.0_f32.to_bits());
+        assert_eq!(
+            pack_clip_radii([0.0, 0.0, f32::INFINITY, f32::INFINITY], [f32::INFINITY; 4]),
+            uniform_max.to_bits()
+        );
     }
 
     #[test]

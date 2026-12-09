@@ -2,7 +2,7 @@
 //!
 //! A region is a `memo` with no version of its own: what it read is its version.
 //! Each `Tracked` value owns a recycled cell slot tagged with a monotonic per-slot generation,
-//! paired with a per-thread version counter. Reading it (`Deref`) while a region builds
+//! paired with a global atomic version counter. Reading it (`Deref`) while a region builds
 //! records the cell and its version with the region; writing it (`DerefMut`) bumps the version.
 //! The next build reuses the region, without calling its closure, while every cell it read keeps
 //! its generation and version (and its layout and caret reads hold, as any memo's do).
@@ -26,7 +26,8 @@
 //!
 //! A region goes stale only by reading state that isn't `Tracked` (a plain field, a global, a
 //! `Cell`): debug builds build every reused region again and print the first element that
-//! differs (`region_warnings`). Versions belong to the UI thread that reads and writes them.
+//! differs (`region_warnings`). Versions are stored globally per slot with atomic operations,
+//! so writes and drops on any thread invalidate reading scopes on every thread.
 
 use std::cell::{Cell, RefCell};
 
@@ -37,8 +38,8 @@ pub(crate) use deps::{InlineHold, InlineRev, PullDep};
 #[doc(hidden)]
 pub use deps::{DepsCheck, RecordedDep, all_deps_hold, check_deps_inline, dedup_deps};
 use slab::{
-    CellKey, DEAD, VersionTable, alloc_cell, alloc_id, dead_entry_version, entry_holds, free_cell,
-    slot_generation, snapshot_version,
+    CellKey, DEAD, alloc_cell, alloc_id, bump_cell, entry_holds, free_cell, read_live_version,
+    read_token_version, snapshot_version,
 };
 
 #[derive(Default)]
@@ -48,9 +49,7 @@ struct ReadFrame {
 }
 
 thread_local! {
-    /// Each slot's version on this thread, paged to avoid gap allocations; an unwritten live cell is at 0.
-    static VERSIONS: RefCell<VersionTable> = const { RefCell::new(VersionTable::new()) };
-    /// Monotonic per-thread mutation epoch (starts at 1; bumped on every local write, drop, or selector invalidation).
+    /// Monotonic per-thread mutation epoch (starts at 1; bumped on thread-exclusive Tracked writes/drops and local selector invalidations).
     static WRITE_EPOCH: Cell<u64> = const { Cell::new(1) };
     /// How many regions are building: reads are recorded only inside one.
     static RECORDING: Cell<u32> = const { Cell::new(0) };
@@ -58,7 +57,7 @@ thread_local! {
     static READS: RefCell<Vec<ReadFrame>> = const { RefCell::new(Vec::new()) };
 }
 
-/// Bumps this thread's reactive mutation epoch (`0` is reserved as "never verified").
+/// Bumps this thread's local selector invalidation epoch (`0` is reserved as "never verified").
 #[inline]
 pub(crate) fn bump_epoch() {
     WRITE_EPOCH
@@ -66,11 +65,13 @@ pub(crate) fn bump_epoch() {
         .ok();
 }
 
-/// Combined `(local_write_epoch, global_drop_epoch)` stamp for O(1) per-epoch selector validation memoization.
+/// Combined `(local_selector_epoch, global_tracked_epoch)` stamp for O(1) per-epoch selector
+/// validation memoization across local selector invalidations and cross-thread `Tracked` writes
+/// or drops.
 #[inline]
 pub(crate) fn current_epoch() -> (u64, u64) {
     let local = WRITE_EPOCH.try_with(Cell::get).unwrap_or(0);
-    (local, slab::drop_epoch())
+    (local, slab::global_epoch())
 }
 
 /// Current reactive mutation epoch for inline [`check_deps_inline`] cache-hit validation.
@@ -86,7 +87,7 @@ pub fn current_mutation_epoch() -> (u64, u64) {
 /// when `T: PartialEq` and the new value equals the current one. Assign through it
 /// (`*field = value`).
 pub struct Tracked<T> {
-    id: u32,
+    id: u64,
     key: CellKey,
     value: T,
 }
@@ -135,19 +136,19 @@ impl<T> Tracked<T> {
         bump(this.key);
     }
 
-    /// The value's unique, strictly monotonic cell id.
+    /// The value's unique, strictly monotonic 64-bit cell id.
     ///
     /// Ids are never reused across drop and recreation, so `(Tracked::id, Tracked::version)` is
     /// always a unique stamp even while internal version-table slots are recycled with per-slot
     /// generations.
-    pub fn id(this: &Self) -> u32 {
+    pub fn id(this: &Self) -> u64 {
         this.id
     }
 
-    /// How many writes the value has seen on this thread. A region that keeps rebuilding read a
-    /// value whose version moves every frame: compare versions to find which.
+    /// How many writes the value has seen across all threads. A region that keeps rebuilding read
+    /// a value whose version moves every frame: compare versions to find which.
     pub fn version(this: &Self) -> u64 {
-        version_live(this.key)
+        read_live_version(this.key)
     }
 
     /// A lightweight `Copy` read token for this cell, without recording a read or allocating a
@@ -183,10 +184,10 @@ impl<T> Tracked<T> {
 /// even after the underlying slot is recycled for a new [`Tracked`]. Calling
 /// [`record`](Self::record) after drop never panics and marks the recording scope dirty so it
 /// rebuilds instead of caching a stale snapshot. Cell ids and token identities are strictly
-/// monotonic and globally unique while versions belong to the thread that reads and writes them.
+/// monotonic and globally unique, and versions are synchronized atomically across threads.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct TrackedToken {
-    id: u32,
+    id: u64,
     key: CellKey,
 }
 
@@ -198,18 +199,19 @@ impl TrackedToken {
         record_key(self.key);
     }
 
-    /// The underlying cell's unique, never-reused id (matches [`Tracked::id`]); does not record
-    /// a read.
+    /// The underlying cell's unique, never-reused 64-bit id (matches [`Tracked::id`]); does not
+    /// record a read.
     #[inline]
-    pub fn id(self) -> u32 {
+    pub fn id(self) -> u64 {
         self.id
     }
 
-    /// How many writes the underlying cell has seen on this thread (matches
-    /// [`Tracked::version`]); does not record a read.
+    /// How many writes the underlying cell has seen across all threads (matches
+    /// [`Tracked::version`] while live, advances on drop, and returns `u64::MAX` once the dropped
+    /// slot has been recycled); does not record a read.
     #[inline]
     pub fn version(self) -> u64 {
-        version_key(self.key)
+        read_token_version(self.key)
     }
 
     #[cfg(test)]
@@ -284,8 +286,9 @@ impl<T> std::ops::DerefMut for Tracked<T> {
 /// assign through it (`*field = value`) instead.
 impl<T> Drop for Tracked<T> {
     fn drop(&mut self) {
-        mark_dropped(self.key);
-        free_cell(self.key);
+        if free_cell(self.key) {
+            bump_epoch();
+        }
     }
 }
 
@@ -373,85 +376,24 @@ impl<'de, T: serde::Deserialize<'de>> serde::Deserialize<'de> for Tracked<T> {
     }
 }
 
+#[inline]
 fn bump(key: CellKey) {
-    bump_epoch();
-    // Skip once this thread's table is gone during TLS teardown: nothing can read versions after.
-    VERSIONS
-        .try_with(|v| {
-            let mut v = v.borrow_mut();
-            let entry = v.get_mut_or_alloc(key.slot);
-            if entry.generation != key.generation {
-                entry.generation = key.generation;
-                entry.raw = 1;
-            } else {
-                entry.raw = (entry.raw & DEAD) | (entry.raw.wrapping_add(1) & !DEAD);
-            }
-        })
-        .ok();
-}
-
-fn mark_dropped(key: CellKey) {
-    bump_epoch();
-    // Update an existing TLS entry without allocating a new page for cells never written on this
-    // thread (`SLOT_GENS` already captures liveness across all threads). Skips cleanly once this
-    // thread's table is gone during TLS teardown.
-    VERSIONS
-        .try_with(|v| {
-            let mut v = v.borrow_mut();
-            if let Some(entry) = v.get_mut_existing(key.slot)
-                && entry.generation == key.generation
-            {
-                entry.raw = (entry.raw.wrapping_add(1) & !DEAD) | DEAD;
-            }
-        })
-        .ok();
-}
-
-#[inline]
-fn version_live(key: CellKey) -> u64 {
-    VERSIONS
-        .try_with(|v| {
-            let entry = v.borrow().get(key.slot);
-            if entry.generation == key.generation { entry.raw & !DEAD } else { 0 }
-        })
-        .unwrap_or(0)
-}
-
-#[inline]
-fn version_key(key: CellKey) -> u64 {
-    VERSIONS
-        .try_with(|v| {
-            let entry = v.borrow().get(key.slot);
-            if slot_generation(key.slot) == key.generation {
-                if entry.generation == key.generation { entry.raw & !DEAD } else { 0 }
-            } else {
-                dead_entry_version(entry, key.generation)
-            }
-        })
-        .unwrap_or(0)
+    if bump_cell(key) {
+        bump_epoch();
+    }
 }
 
 /// Whether every packed generational `(key, version)` pair still matches a live cell at the exact
-/// recorded generation and version, checked under a single TLS borrow.
+/// recorded generation and version across all threads.
 #[doc(hidden)]
 pub fn all_hold_generational(reads: &[(u64, u64)]) -> bool {
-    if reads.is_empty() {
-        return true;
-    }
-    VERSIONS
-        .try_with(|v| {
-            let v = v.borrow();
-            reads.iter().all(|&(key, version)| entry_holds(&v, CellKey::unpack(key), version))
-        })
-        .unwrap_or_else(|_| reads.iter().all(|&(_, version)| version == 0))
+    reads.iter().all(|&(key, version)| entry_holds(CellKey::unpack(key), version))
 }
 
-/// Whether a single packed generational `(key, version)` pair still holds on this thread.
+/// Whether a single packed generational `(key, version)` pair still holds across all threads.
 #[doc(hidden)]
 pub fn key_holds(key: u64, version: u64) -> bool {
-    VERSIONS
-        .try_with(|v| entry_holds(&v.borrow(), CellKey::unpack(key), version))
-        .unwrap_or(version == 0)
+    entry_holds(CellKey::unpack(key), version)
 }
 
 /// The internal version-table slot encoded in a packed generational cell key (for `RUNE_REGION_MISS` diagnostics).
@@ -518,12 +460,7 @@ fn end_frame() -> (Vec<(CellKey, u64)>, Vec<RecordedDep>) {
     frame.keys.sort_unstable();
     frame.keys.dedup();
     dedup_deps(&mut frame.deps);
-    let keys = VERSIONS
-        .try_with(|v| {
-            let v = v.borrow();
-            frame.keys.iter().map(|&key| (key, snapshot_version(&v, key))).collect()
-        })
-        .unwrap_or_else(|_| frame.keys.into_iter().map(|key| (key, 0)).collect());
+    let keys = frame.keys.into_iter().map(|key| (key, snapshot_version(key))).collect();
     (keys, frame.deps)
 }
 
@@ -557,13 +494,7 @@ impl Reads {
     /// pull-validated [`Selector`](crate::Selector) closures.
     #[inline]
     pub(crate) fn keys_changed(&self) -> bool {
-        !self.keys.is_empty()
-            && VERSIONS
-                .try_with(|v| {
-                    let v = v.borrow();
-                    self.keys.iter().any(|&(key, version)| !entry_holds(&v, key, version))
-                })
-                .unwrap_or(false)
+        self.keys.iter().any(|&(key, version)| !entry_holds(key, version))
     }
 
     /// Pull-validated [`Selector`](crate::Selector) dependencies in exact first-read order.
@@ -583,8 +514,6 @@ impl Reads {
     /// Whether any value read was written or dropped since, or any pull-validated
     /// [`Selector`](crate::Selector) dependency advanced its output revision.
     pub fn changed(&self) -> bool {
-        // Check pull-validated selector deps only after releasing `VERSIONS` borrow so selector
-        // recomputation can read or bump tracked state without colliding with TLS borrows.
         self.keys_changed() || (!self.deps.is_empty() && !all_deps_hold(&self.deps))
     }
 
@@ -658,11 +587,6 @@ impl Drop for ReadScope {
             READS.try_with(|r| r.borrow_mut().pop()).ok();
         }
     }
-}
-
-#[cfg(test)]
-fn tls_allocated_pages() -> usize {
-    VERSIONS.try_with(|v| v.borrow().allocated_pages()).unwrap_or(0)
 }
 
 #[cfg(test)]

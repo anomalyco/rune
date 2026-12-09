@@ -2,12 +2,13 @@
 //! `rune-headless` widget family, non-generic helpers mounted under two unrelated `Runtime<S>`
 //! state types, and all four silent `bind_key`/disabled/overwrite/loss traps.
 
+use std::cell::Cell;
 use std::rc::Rc;
 
 use rune::{
     BoolHandler, Cx, EditLens, El, Env, Key, KeyEvent, KeyHandler, Mods, Orientation,
     PhysicalInput, PhysicalKeyCode, Runtime, Shortcut, ShortcutError, StateAccess, TextEdit,
-    TextStyle, TxHandler, col, el, row, text,
+    TextStyle, Tx, TxHandler, col, el, row, text,
 };
 
 use crate::{
@@ -319,7 +320,7 @@ fn build_non_generic_suite(r: &SuiteRefs<'_>, h: &SuiteHooks) -> El {
         .build_anchored(&mut overlays);
 
     let base = col()
-        .child(Button::new(el().key("btn").size(30.0, 20.0)).on_press_handler(log_tx("btn")).build())
+        .child(Button::new(el().key("btn").size(30.0, 20.0)).on_press(log_tx("btn")).build())
         .child(Button::new(el().key("btn-acts").size(30.0, 20.0)).with_acts(acts).build())
         .child(Toggle::new(false, el().key("tog").size(30.0, 20.0)).on_toggle_handler(log_tx("tog")).build())
         .child(Switch::new(false, el().key("sw").size(30.0, 20.0)).on_toggle_handler(log_tx("sw")).build())
@@ -806,8 +807,8 @@ fn trap2_disabled_and_aria_disabled_drop_erased_handlers_across_all_7_controls()
 
     fn view(_s: &App, _: &mut Cx<App>) -> El {
         col()
-            .child(Button::new(el().key("b-dis").size(40.0, 20.0)).disabled(true).on_press_handler(bump()).build())
-            .child(Button::new(el().key("b-aria").size(40.0, 20.0)).aria_disabled(true).on_press_handler(bump()).build())
+            .child(Button::new(el().key("b-dis").size(40.0, 20.0)).disabled(true).on_press(bump()).build())
+            .child(Button::new(el().key("b-aria").size(40.0, 20.0)).aria_disabled(true).on_press(bump()).build())
             .child(Toggle::new(false, el().key("t-dis").size(40.0, 20.0)).disabled(true).on_toggle_handler(bump()).build())
             .child(Switch::new(false, el().key("s-dis").size(40.0, 20.0)).disabled(true).on_toggle_handler(bump()).build())
             .child(Checkbox::new(false, el().key("c-dis").size(40.0, 20.0)).disabled(true).on_toggle_handler(bump()).build())
@@ -923,4 +924,52 @@ fn trap3_number_field_without_lens_mixed_listbox_states_and_press_chaining() {
     // Listbox mixed state types does not drop second callback.
     click_key(&mut rt, "lbm-item-ok");
     assert_eq!(rt.state.mixed_chosen, vec!["ok"]);
+}
+
+#[test]
+fn button_on_press_accepts_all_into_press_handler_forms_without_reboxing() {
+    struct App {
+        log: Vec<&'static str>,
+        any_hits: Rc<Cell<usize>>,
+        prebuilt: TxHandler,
+    }
+
+    let any_hits = Rc::new(Cell::new(0usize));
+    let prebuilt = TxHandler::from_erased(|sa, _| sa.downcast::<App>().log.push("erased"));
+    let mut acts = Acts::new();
+    acts.press_handler(prebuilt.clone());
+    assert!(acts.0[0].ptr_eq(&prebuilt), "Acts forwards TxHandler without extra Rc allocation");
+
+    fn view(s: &App, _: &mut Cx<App>) -> El {
+        let any_cb = Rc::clone(&s.any_hits);
+        col()
+            .child(Button::new(el().key("b-s").size(40.0, 20.0)).on_press(|s: &mut App| s.log.push("state")).build())
+            .child(
+                Button::new(el().key("b-tx").size(40.0, 20.0))
+                    .on_press(|s: &mut App, tx: &mut Tx| {
+                        s.log.push("state-tx");
+                        let _ = tx.press_point();
+                    })
+                    .build(),
+            )
+            .child(
+                Button::new(el().key("b-any").size(40.0, 20.0))
+                    .on_press(TxHandler::any(move |tx| {
+                        any_cb.set(any_cb.get() + 1);
+                        tx.live_only();
+                    }))
+                    .build(),
+            )
+            .child(Button::new(el().key("b-h").size(40.0, 20.0)).on_press(s.prebuilt.clone()).build())
+    }
+
+    let state = App { log: Vec::new(), any_hits: Rc::clone(&any_hits), prebuilt };
+    let mut rt = Runtime::new(state, view, (120.0, 120.0), Env::new(true, 1.0));
+    settle(&mut rt);
+    click_key(&mut rt, "b-s");
+    click_key(&mut rt, "b-tx");
+    click_key(&mut rt, "b-any");
+    click_key(&mut rt, "b-h");
+    assert_eq!(rt.state.log, vec!["state", "state-tx", "erased"]);
+    assert_eq!(any_hits.get(), 1);
 }

@@ -105,7 +105,7 @@ fn tx_read_elements_runs_lazily_from_handlers_and_defers_nested_reads() {
             .child(el().key("plain").size(80.0, 30.0))
             .child(
                 el().key("card").size(120.0, 40.0).border(1.5, ACCENT)
-                    .on_press_tx(|s: &mut State, tx| {
+                    .on_press(|s: &mut State, tx: &mut Tx| {
                         let nest = s.nest;
                         tx.element_at::<State>(10.0, 10.0, |s, picked, _| {
                             s.log.push(format!("pick:{}", picked.and_then(|p| p.key().map(str::to_owned)).unwrap_or_default()));
@@ -127,7 +127,7 @@ fn tx_read_elements_runs_lazily_from_handlers_and_defers_nested_reads() {
             )
             .child(
                 el().key("pick-only").size(120.0, 40.0)
-                    .on_press_tx(|_: &mut State, tx| {
+                    .on_press(|_: &mut State, tx: &mut Tx| {
                         tx.element_at::<State>(10.0, 10.0, |s, _, _| {
                             s.log.push("pick-only".into());
                         });

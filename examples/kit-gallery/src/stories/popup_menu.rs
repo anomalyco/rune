@@ -46,7 +46,7 @@ pub(super) fn menu_popup_menu_fallback(s: &G, k: &Kit, _layer: &mut Vec<El>) -> 
     let theme = s.popup_menu_theme.as_str();
     let picker = Button::new(format!("Theme: {theme}"))
         .variant(ButtonVariant::Outline)
-        .on_press_tx(|s: &mut G, tx: &mut Tx| {
+        .on_press(|s: &mut G, tx: &mut Tx| {
             let menu = PopupMenu::picker(THEMES, &s.popup_menu_theme);
             tx.popup_menu(menu, "pm-picker-btn", |s: &mut G, picked, _| {
                 if let Some(id) = picked { s.popup_menu_theme = id.into(); }

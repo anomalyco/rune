@@ -376,7 +376,7 @@ fn embed_frame_honors_on_popup_menu_fallback_and_cancels_when_unregistered() {
         picks: Vec<Option<String>>,
     }
     fn view(_: &S, _: &mut Cx<S>) -> El {
-        el().key("anchor").size(120.0, 32.0).on_press_tx(|_: &mut S, tx: &mut Tx| {
+        el().key("anchor").size(120.0, 32.0).on_press(|_: &mut S, tx: &mut Tx| {
             let menu = PopupMenu::new()
                 .item(PopupItem::new("light", "Light"))
                 .item(PopupItem::new("dark", "Dark"));

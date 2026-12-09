@@ -127,7 +127,7 @@ fn chained_handler_poll_send_key_handler_poll_completes_in_one_frame() {
             .child(
                 el().key("go")
                     .size(60.0, 24.0)
-                    .on_press_tx(|s: &mut Chain, tx: &mut Tx| {
+                    .on_press(|s: &mut Chain, tx: &mut Tx| {
                         s.stage = 1;
                         s.trace.push(("press", tx.clock()));
                     }),
@@ -309,7 +309,7 @@ fn request_poll_live_only_and_zero_overhead_for_idle_anim_layout_and_no_poll() {
             .child(
                 el().key("live")
                     .size(60.0, 30.0)
-                    .on_press_tx(|s: &mut App, tx: &mut Tx| {
+                    .on_press(|s: &mut App, tx: &mut Tx| {
                         tx.live_only();
                         if s.ask_poll {
                             s.queued.push(7);

@@ -125,7 +125,7 @@ pub(super) fn bind_chevron_toggle<S: 'static>(
     nesting: NestingFn<S>,
     on_toggle: Option<ToggleFn<S>>,
 ) -> El {
-    chevron.on_press_tx(move |s: &mut S, tx: &mut Tx| {
+    chevron.on_press(move |s: &mut S, tx: &mut Tx| {
         if i >= len(s) {
             tx.live_only();
             return;

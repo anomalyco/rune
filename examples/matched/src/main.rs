@@ -290,7 +290,7 @@ fn in_place_view(s: &State, theme: &tok::Theme) -> El {
         .border(1.0, theme.card_border)
         .role("button")
         .label("Toggle toast")
-        .on_press_tx(toggle_toast)
+        .on_press(toggle_toast)
         .child(text("Toggle toast (Space)").font(type_::LABEL).color(theme.text));
 
     let instant_bar = row()

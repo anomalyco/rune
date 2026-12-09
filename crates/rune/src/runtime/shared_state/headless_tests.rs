@@ -90,7 +90,7 @@ fn tx_open_shared_window_drains_from_primary_and_secondary_and_rejects_duplicate
 
     fn panel_a(_: &State, _: &mut Cx<State>) -> El {
         col().size(200.0, 120.0).child(
-            el().key("open-b").size(100.0, 40.0).on_press_tx(|s: &mut State, tx: &mut Tx| {
+            el().key("open-b").size(100.0, 40.0).on_press(|s: &mut State, tx: &mut Tx| {
                 s.step += 1;
                 tx.open_shared_window(SharedWindowSpec::new("panel-b", "Panel B", (120.0, 80.0), panel_b));
             }),
@@ -99,7 +99,7 @@ fn tx_open_shared_window_drains_from_primary_and_secondary_and_rejects_duplicate
 
     fn main_view(_: &State, _: &mut Cx<State>) -> El {
         col().size(300.0, 200.0).child(
-            el().key("open-a").size(100.0, 40.0).on_press_tx(|s: &mut State, tx: &mut Tx| {
+            el().key("open-a").size(100.0, 40.0).on_press(|s: &mut State, tx: &mut Tx| {
                 s.step += 1;
                 // Invalid empty key and primary duplicate key are ignored; panel-a opens once.
                 tx.open_shared_window(SharedWindowSpec::new("", "Empty", (100.0, 80.0), panel_a));
@@ -251,7 +251,7 @@ fn local_only_never_rebuilds_peers_in_either_direction() {
     fn main_view(s: &State, _: &mut Cx<State>) -> El {
         s.views_primary.set(s.views_primary.get() + 1);
         col().size(240.0, 180.0).children([
-            el().key("p-local-tx").size(100.0, 30.0).on_press_tx(|s: &mut State, tx: &mut Tx| {
+            el().key("p-local-tx").size(100.0, 30.0).on_press(|s: &mut State, tx: &mut Tx| {
                 s.primary_local = !s.primary_local;
                 tx.local_only();
             }),
@@ -270,7 +270,7 @@ fn local_only_never_rebuilds_peers_in_either_direction() {
     fn peer_a_view(s: &State, _: &mut Cx<State>) -> El {
         s.views_a.set(s.views_a.get() + 1);
         col().size(240.0, 180.0).children([
-            el().key("a-local-tx").size(100.0, 30.0).on_press_tx(|s: &mut State, tx: &mut Tx| {
+            el().key("a-local-tx").size(100.0, 30.0).on_press(|s: &mut State, tx: &mut Tx| {
                 s.secondary_local = !s.secondary_local;
                 tx.local_only();
             }),
@@ -508,10 +508,10 @@ fn tx_close_window_runs_on_close_bypasses_close_request_and_supports_reopen_and_
 
     fn secondary_view(_: &State, _: &mut Cx<State>) -> El {
         col().size(200.0, 100.0).children([
-            el().key("self-close").size(100.0, 30.0).on_press_tx(|_: &mut State, tx: &mut Tx| {
+            el().key("self-close").size(100.0, 30.0).on_press(|_: &mut State, tx: &mut Tx| {
                 tx.close_window();
             }),
-            el().key("self-quit").size(100.0, 30.0).on_press_tx(|_: &mut State, tx: &mut Tx| {
+            el().key("self-quit").size(100.0, 30.0).on_press(|_: &mut State, tx: &mut Tx| {
                 tx.quit();
             }),
         ])

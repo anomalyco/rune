@@ -126,7 +126,7 @@ fn rebuilding_a_view_runs_the_highlighter_once_per_block() {
         Markdown::new("```py\nx = 1\n```\n\n```go\nvar y = 2\n```")
             .highlight(|lang, code| {
                 RUNS.set(RUNS.get() + 1);
-                crate::syntax::builtin(lang, code)
+                Highlighter::builtin().highlight(lang, code).to_vec()
             })
             .render(&style)
     }

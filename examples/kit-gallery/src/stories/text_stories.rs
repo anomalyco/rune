@@ -24,7 +24,7 @@ pub(crate) fn text_selectable_help(s: &G, k: &Kit, _: &mut Vec<El>) -> El {
                 .child(text(SERVE).key("command").font(k.ty.mono).color(c.text_base).grow(1.0).shrink()
                     .selectable(true).selection_color(k.selection()))
                 .child(IconButton::new(&ic::COPY).variant(IconButtonVariant::Ghost).control_size(ControlSize::Small)
-                    .label("Copy command").on_press_tx(|_: &mut G, tx: &mut Tx| tx.copy(SERVE)).build(k)
+                    .label("Copy command").on_press(|_: &mut G, tx: &mut Tx| tx.copy(SERVE)).build(k)
                     .key("copy").help("Copy command")),
         )
         .child(row().w(280.0).child(TextInput::new(&s.edits[7]).placeholder("Selected like a field")

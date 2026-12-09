@@ -897,12 +897,12 @@ fn gpu_memory_policy_child() {
     let (expected_device, expected_host) = match mode.as_str() {
         "default" => (4 * MIB, 4 * MIB),
         "manual-setter" => {
-            crate::set_gpu_memory_policy(GpuMemoryPolicy::Manual { block_size: (4 * MIB)..(8 * MIB) });
+            crate::set_gpu_memory_policy(GpuMemoryPolicy::Manual { block_size: (4 * MIB)..(4 * MIB) });
             (4 * MIB, 4 * MIB)
         }
         "manual-app" => {
             let _app = crate::App::new(crate::AppSpec::new("test", (40.0, 30.0), || (), |_, _| crate::el()))
-                .gpu_memory_policy(GpuMemoryPolicy::Manual { block_size: (4 * MIB)..(8 * MIB) });
+                .gpu_memory_policy(GpuMemoryPolicy::Manual { block_size: (4 * MIB)..(4 * MIB) });
             (4 * MIB, 4 * MIB)
         }
         "performance" => {
@@ -921,7 +921,7 @@ fn gpu_memory_policy_child() {
                 let (gpu, renderer) = super::super::prewarm::take().expect("unchanged policy keeps parked GPU");
                 super::super::prewarm::park(gpu, renderer, super::super::prewarm::PARKED);
                 // Changing the policy discards the parked device so it is never silently reused.
-                crate::set_gpu_memory_policy(GpuMemoryPolicy::Manual { block_size: (4 * MIB)..(8 * MIB) });
+                crate::set_gpu_memory_policy(GpuMemoryPolicy::Manual { block_size: (4 * MIB)..(4 * MIB) });
                 assert!(super::super::prewarm::take().is_none(), "changed policy must discard parked GPU");
             }
             return;
@@ -969,7 +969,7 @@ fn gpu_memory_policy_child() {
 
 /// Verifies startup `GpuMemoryPolicy` end-to-end in isolated child processes so parallel tests
 /// never race on the process-wide policy or parked warm-up slot: default stays `MemoryUsage`,
-/// `set_gpu_memory_policy` and `App::gpu_memory_policy` apply `Manual` (4..8 MiB, with larger
+/// `set_gpu_memory_policy` and `App::gpu_memory_policy` apply `Manual` (4..4 MiB, with larger
 /// dedicated resources still succeeding) and `Performance` to created devices, and changing the
 /// policy discards a parked warm-up device.
 #[cfg(not(target_arch = "wasm32"))]

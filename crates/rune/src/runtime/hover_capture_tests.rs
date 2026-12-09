@@ -1,5 +1,5 @@
 use super::*;
-use crate::{col, el, text};
+use crate::{Tx, col, el, text};
 
 fn id_of<S>(rt: &Runtime<S>, key: &str) -> NodeId {
     rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some(key)).unwrap().id
@@ -168,7 +168,7 @@ fn ancestor_capture_keeps_group_motion_and_secondary_press_and_respects_cancel_c
         let mut root = col()
             .key("parent")
             .size(200.0, 140.0)
-            .on_press_tx(move |_: &mut State, tx| {
+            .on_press(move |_: &mut State, tx: &mut Tx| {
                 if cancel {
                     tx.cancel_pointer();
                 }

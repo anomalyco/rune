@@ -129,7 +129,7 @@ pub(crate) use event_loop::finish_run;
 pub(crate) use event_loop::run_windows;
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) use file_drop::{DROP_SAMPLE, FileDrop, FileStep};
-#[cfg(any(test, target_arch = "wasm32", target_os = "ios", all(unix, not(target_os = "macos"), not(target_os = "android"))))]
+#[cfg(any(test, target_arch = "wasm32", all(unix, not(target_os = "macos"))))]
 pub(crate) use keys::consumed_from;
 #[cfg(any(test, all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android"))))]
 pub(crate) use keys::pick_typed_text;
@@ -165,6 +165,8 @@ pub(crate) use surface::{wide_color_space_of, window_frame_latency_if_known};
 pub(crate) use surface::{pacing_for_present_mode, poll_pace};
 #[cfg(any(test, target_os = "macos", target_os = "windows", all(unix, not(target_os = "ios"), not(target_os = "android"))))]
 pub(crate) use surface::frame_cap;
+#[cfg(all(test, not(target_arch = "wasm32")))]
+pub(crate) use surface::present_mode;
 #[cfg(target_os = "android")]
 pub(crate) use surface::surface_config;
 #[cfg(all(test, target_os = "macos"))]
@@ -200,6 +202,11 @@ use surface::acquire;
 pub(crate) use driver_bridge::DriverBridge;
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) use surface::{SurfaceParams, alpha_pass, build_renderer, configure_surface, drawable_size, max_surface_dim};
+#[cfg(target_os = "windows")]
+pub(crate) use resize_sync::{
+    ResizeSyncFlags as Win32ResizeSyncFlags, ResizeSyncSignal as Win32ResizeSyncSignal,
+    syscommand_is_size as win32_syscommand_is_size,
+};
 #[cfg(target_os = "windows")]
 pub(crate) use win32::resize_sync::valid_rects as win32_valid_rects;
 #[cfg(target_os = "windows")]

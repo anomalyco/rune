@@ -1,7 +1,7 @@
 //! Item, group, drag-presentation builders, stable key helpers, and shared slot styling for
 //! [`SortableList`](super::SortableList).
 
-use rune::{Anim, El, LayoutHandler, MotionIntent, Spring, Transition, Tx, TxHandler, el, text};
+use rune::{Anim, El, IntoPressHandler, LayoutHandler, MotionIntent, Spring, Transition, Tx, TxHandler, el, text};
 
 use super::machine::{SortableState, SortableTarget};
 use super::measure::SortableMeasure;
@@ -223,13 +223,8 @@ impl SortableItem {
     /// focusable with `El::press_on_return`) so single clicks, double clicks, keyboard
     /// activation, and drags share one `"listitem"` / `"treeitem"` target without adding an
     /// extra Tab stop.
-    pub fn on_press<S: 'static>(self, f: impl Fn(&mut S) + 'static) -> Self {
-        self.on_press_tx(move |s: &mut S, _| f(s))
-    }
-
-    /// Like [`Self::on_press`], passing [`Tx`].
-    pub fn on_press_tx<S: 'static>(mut self, f: impl Fn(&mut S, &mut Tx) + 'static) -> Self {
-        self.on_press = Some(TxHandler::new(f));
+    pub fn on_press<M>(mut self, handler: impl IntoPressHandler<M>) -> Self {
+        self.on_press = Some(handler.into_tx_handler());
         self
     }
 

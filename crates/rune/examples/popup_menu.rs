@@ -27,7 +27,7 @@ fn view(s: &State, _: &mut Cx<State>) -> El {
             .child(text("Theme"))
             .child(row().key("theme").padding(6.0).radius(6.0).fill(oklch(0.45, 0.02, 260.0))
                 .child(text(theme_title(&s.theme)))
-                .on_press_tx(|s: &mut State, tx: &mut Tx| {
+                .on_press(|s: &mut State, tx: &mut Tx| {
                     tx.popup_menu(PopupMenu::picker(THEMES, &s.theme), "theme", |s: &mut State, picked, _| {
                         if let Some(id) = picked { s.theme = id.into(); }
                     });

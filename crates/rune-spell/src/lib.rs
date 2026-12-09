@@ -16,7 +16,7 @@ use std::rc::Rc;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-#[cfg(any(test, all(any(target_os = "linux", target_arch = "wasm32"), feature = "hunspell")))]
+#[cfg(any(test, all(any(target_os = "linux", all(target_arch = "wasm32", target_os = "unknown")), feature = "hunspell")))]
 mod hunspell;
 #[cfg(any(test, all(target_os = "linux", feature = "hunspell")))]
 mod linux;
@@ -31,7 +31,7 @@ mod platform;
 #[cfg(not(any(
     target_os = "windows",
     target_os = "macos",
-    all(any(target_os = "linux", target_arch = "wasm32"), feature = "hunspell"),
+    all(any(target_os = "linux", all(target_arch = "wasm32", target_os = "unknown")), feature = "hunspell"),
 )))]
 mod platform {
     pub(super) const OFF_THREAD: bool = false;
@@ -44,11 +44,11 @@ mod platform {
     pub(super) fn name_in(_: &str, _: &str) -> Option<String> { None }
     pub(super) fn sort_in<T>(_: &mut [(String, T)], _: &str) -> bool { false }
 }
-#[cfg(any(test, all(target_arch = "wasm32", feature = "hunspell")))]
+#[cfg(any(test, all(target_arch = "wasm32", target_os = "unknown", feature = "hunspell")))]
 mod web;
 #[cfg(all(target_os = "linux", feature = "hunspell"))]
 use linux as platform;
-#[cfg(all(target_arch = "wasm32", feature = "hunspell"))]
+#[cfg(all(target_arch = "wasm32", target_os = "unknown", feature = "hunspell"))]
 use web as platform;
 
 /// The most suggestions a field's menu offers, as Chromium's.
@@ -93,7 +93,7 @@ pub fn languages() -> Vec<String> {
 
 /// In a browser, the Hunspell dictionaries the page has beside it, as `spell/<tag>.aff` and
 /// `spell/<tag>.dic` (`en-US`): each is fetched the first time a field checks text in it.
-#[cfg(target_arch = "wasm32")]
+#[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
 pub fn set_web_dictionaries(tags: &[&str]) {
     #[cfg(feature = "hunspell")]
     {
@@ -211,7 +211,7 @@ fn resolve_languages(available: &[String], chosen: &[String], preferred: &[Strin
 
 /// Filters loaded dictionaries to only those in `active`, so deselected web dictionaries stop
 /// being consulted without needing to unload them.
-#[cfg_attr(not(any(test, all(target_arch = "wasm32", feature = "hunspell"))), allow(dead_code))]
+#[cfg_attr(not(any(test, all(target_arch = "wasm32", target_os = "unknown", feature = "hunspell"))), allow(dead_code))]
 pub(crate) fn active_dicts<'a, T>(loaded: &'a [(String, T)], active: &[String]) -> Vec<&'a T> {
     loaded
         .iter()
@@ -274,13 +274,13 @@ pub fn misspelled(text: &str, wake: Option<&std::sync::Arc<rune_core::live::Wake
         // macOS finds each text's language from the text, so it checks the whole of it.
         // A page fetches its dictionaries the first time it checks: until they're in, nothing is
         // marked and nothing kept, and the window asking is woken when they arrive.
-        #[cfg(all(target_arch = "wasm32", feature = "hunspell"))]
+        #[cfg(all(target_arch = "wasm32", target_os = "unknown", feature = "hunspell"))]
         let ready = platform::prepare(wake);
-        #[cfg(not(all(target_arch = "wasm32", feature = "hunspell")))]
+        #[cfg(not(all(target_arch = "wasm32", target_os = "unknown", feature = "hunspell")))]
         let ready = true;
         let (found, whole) = if cfg!(any(
             target_os = "windows",
-            all(any(target_os = "linux", target_arch = "wasm32"), feature = "hunspell"),
+            all(any(target_os = "linux", all(target_arch = "wasm32", target_os = "unknown")), feature = "hunspell"),
         )) {
             by_words(text, wake)
         } else {

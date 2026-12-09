@@ -353,6 +353,7 @@ impl<F: FnMut(FrameShot, Vec<u8>) -> Result<(), String>> FrameHost for HeadlessF
         // step's own refusal shows for those too, counted apart.
         let asked = (self.app.rt().loop_check_on() && self.k > 0 && s.frame_anim.is_none())
             .then(|| self.app.rt_mut().loop_step(step));
+        self.app.tick_overlay(self.real_t);
         let mut animating = self.app.frame(step);
         if let Some(asked) = asked {
             s.loop_check.add(self.real_t, self.script_had_events, asked, self.app.rt_mut().loop_checked());
@@ -478,9 +479,20 @@ impl<F: FnMut(FrameShot, Vec<u8>) -> Result<(), String>> FrameHost for HeadlessF
                 ui: &mut s.renderer,
             })
         } else {
+            let opacity = self.app.overlay_opacity();
             let rt = self.app.rt_mut();
             let clear = rt.clear_color();
-            draw_ui(&mut s.renderer, s.gpu, &mut prepared.encoder, view, rt, (s.wp, s.hp), clear);
+            #[cfg(not(target_arch = "wasm32"))]
+            if opacity < 1.0 - 1e-4 {
+                crate::overlay::headless::draw_ui_faded(&mut s.renderer, s.gpu, &mut prepared.encoder, view, rt, (s.wp, s.hp), clear, opacity);
+            } else {
+                draw_ui(&mut s.renderer, s.gpu, &mut prepared.encoder, view, rt, (s.wp, s.hp), clear);
+            }
+            #[cfg(target_arch = "wasm32")]
+            {
+                let _ = opacity;
+                draw_ui(&mut s.renderer, s.gpu, &mut prepared.encoder, view, rt, (s.wp, s.hp), clear);
+            }
             false
         };
         if let Some((ov, ui)) = s.overlay.as_mut() {

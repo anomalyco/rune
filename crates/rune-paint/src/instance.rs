@@ -7,39 +7,8 @@ use bytemuck::{Pod, Zeroable};
 
 use rune_core::{Blend, Color};
 
+use crate::layer::{ClipCurve, LayerSpec, encode_signed_clip_radius, layer_blur_sigma};
 use crate::shader_consts;
-
-/// Maximum Gaussian blur standard deviation (in device pixels) supported on isolated layers.
-pub const MAX_LAYER_BLUR_SIGMA: f32 = 64.0;
-
-/// Clamps a layer Gaussian blur standard deviation to `0.0..=MAX_LAYER_BLUR_SIGMA`, turning NaN
-/// into `0.0` so an invalid blur radius disables filtering.
-// Not `clamp`: that passes a NaN through, and a NaN blur radius must blur nothing.
-#[allow(clippy::manual_clamp)]
-#[inline]
-pub fn layer_blur_sigma(value: f32) -> f32 {
-    value.max(0.0).min(MAX_LAYER_BLUR_SIGMA)
-}
-
-/// Composition properties of an isolated subtree. Filters can extend this contract without
-/// changing painter-stream scopes or the target pool.
-#[derive(Clone, Copy, Debug)]
-pub struct LayerSpec {
-    pub opacity: f32,
-    pub blend: Blend,
-    /// Gaussian standard deviation in device pixels, clamped to 64. Zero bypasses filtering.
-    pub blur: f32,
-    /// Radius of the rounded `clip` rectangle, in device pixels; zero is rectangular and a
-    /// negative radius rounds with continuous corners (`El::continuous_corners`). Applied to
-    /// the completed layer after filtering. The caller supplies finite clip edges.
-    pub clip_radius: f32,
-}
-
-impl Default for LayerSpec {
-    fn default() -> Self {
-        Self { opacity: 1.0, blend: Blend::SourceOver, blur: 0.0, clip_radius: 0.0 }
-    }
-}
 
 /// Primitive kind stored in [`Instance::params`]`[1]`.
 ///
@@ -493,6 +462,7 @@ pub const NO_CLIP: [f32; 4] = [-1e6, -1e6, 1e6, 1e6];
 /// Mixed radii round to 0.5 px through 63.5 px, otherwise 2 px, saturating at 254 px.
 /// All nonzero radii must have the same sign (one curve style per clip). Uniform radii
 /// saturate just below the tag's exponent range, far beyond device-pixel coordinates.
+/// `NaN` corner radii and clips with non-positive or `NaN` extents clamp to `0.0`.
 #[inline]
 pub fn pack_clip_radii(clip: [f32; 4], radii: [f32; 4]) -> u32 {
     const UNIFORM_MAX: f32 = f32::from_bits(shader_consts::CLIP_RADII_MIXED_TAG - 1);
@@ -500,10 +470,13 @@ pub fn pack_clip_radii(clip: [f32; 4], radii: [f32; 4]) -> u32 {
     const FINE_MAX: f32 = LANE_MAX * shader_consts::CLIP_RADII_FINE_STEP;
     const INV_COARSE: f32 = 1.0 / shader_consts::CLIP_RADII_COARSE_STEP;
     const INV_FINE: f32 = 1.0 / shader_consts::CLIP_RADII_FINE_STEP;
-    let half = ((clip[2] - clip[0]).min(clip[3] - clip[1]) * 0.5).max(0.0);
+    let w = (clip[2] - clip[0]).max(0.0);
+    let h = (clip[3] - clip[1]).max(0.0);
+    let half = (w.min(h) * 0.5).min(UNIFORM_MAX);
     let clamped = radii.map(|radius| {
-        let r = radius.abs().min(half).min(UNIFORM_MAX);
-        if radius < 0.0 && r > 0.0 { -r } else { r }
+        // Guard NaN before `.min(half)`: IEEE 754 `f32::min` returns the non-NaN operand (`half`).
+        let r = if radius.is_nan() { 0.0 } else { radius.abs().min(half) };
+        if r == 0.0 { 0.0 } else if radius < 0.0 { -r } else { r }
     });
     if clamped[0] == clamped[1] && clamped[1] == clamped[2] && clamped[2] == clamped[3] {
         return if clamped[0] == 0.0 { 0 } else { clamped[0].to_bits() };
@@ -551,11 +524,13 @@ impl Instance {
     }
 
     /// Rounded clipping shares the packed fade ABI across primitives and layer composites.
-    /// A negative radius keeps its sign: continuous corners (`corner_extent`).
+    /// Sanitizes `radius` (clamping negative and non-finite inputs to `0.0`) and encodes `curve`
+    /// into the internal signed-radius word in `fade[3]` (negative = continuous corners,
+    /// `corner_extent`).
     #[inline]
     #[doc(hidden)]
-    pub fn round_clip(&mut self, radius: f32) {
-        self.round_clip_corners([radius; 4]);
+    pub fn round_clip(&mut self, radius: f32, curve: ClipCurve) {
+        self.round_clip_corners([encode_signed_clip_radius(radius, curve); 4]);
     }
 
     #[inline]
@@ -571,7 +546,7 @@ impl Instance {
         let mut instance = Self { rect: bounds, clip, fill: [0.0, 0.0, 0.0, spec.opacity.clamp(0.0, 1.0)],
             params: [if spec.blend == Blend::PlusLighter { shader_consts::LAYER_ADDITIVE_PARAM } else { 0.0 }, KIND_LAYER,
                 layer_blur_sigma(spec.blur), 0.0], ..Self::zeroed() };
-        instance.round_clip(spec.clip_radius);
+        instance.round_clip(spec.clip_radius, spec.clip_curve);
         instance
     }
 
@@ -790,3 +765,6 @@ pub fn unpack_u64_f32(a: [f32; 4]) -> u64 {
 #[cfg(test)]
 #[path = "f16_tests.rs"]
 mod f16_tests;
+#[cfg(test)]
+#[path = "clip_radii_tests.rs"]
+mod clip_radii_tests;

@@ -12,12 +12,14 @@ use crate::{
     AdapterCallback, CacheEvent, DocumentEvent, Event, ObjectEvent, WindowEvent,
     context::{ActionHandlerNoMut, ActionHandlerWrapper, AppContext, Context},
     filters::filter,
+    long_text::{content_key as long_content_key, long_text},
     node::{NodeIdOrRoot, NodeWrapper, PlatformNode, PlatformRoot},
     util::WindowBounds,
 };
 use accesskit::{ActionHandler, Role, TreeUpdate};
 use accesskit_consumer::{FilterResult, FullNodeId, NodeRef, Tree, TreeChangeHandler, TreeState};
 use atspi_common::{InterfaceSet, Politeness, State};
+use std::borrow::Cow;
 use std::fmt::{Debug, Formatter};
 use std::{
     collections::HashSet,
@@ -26,6 +28,47 @@ use std::{
         atomic::{AtomicUsize, Ordering},
     },
 };
+
+// Rune (vendor/accesskit_atspi_common.patch): read text and selection state uniformly across
+// short fields (`TextRun` children) and long fields (field-level UTF-8 byte selection), so edits
+// and selection changes work and cross-threshold transitions never panic in `accesskit_consumer`.
+fn node_text<'a>(node: &NodeRef<'a>) -> Option<Cow<'a, str>> {
+    if node.supports_text_ranges() {
+        Some(Cow::Owned(node.document_range().text()))
+    } else {
+        long_text(node).map(|(text, _)| Cow::Borrowed(text.0))
+    }
+}
+
+fn node_selection_state(node: &NodeRef) -> Option<(Option<(usize, usize)>, Option<usize>)> {
+    if node.supports_text_ranges() {
+        let span = node
+            .text_selection()
+            .filter(|range| !range.is_degenerate())
+            .map(|range| {
+                (
+                    range.start().to_global_usv_index(),
+                    range.end().to_global_usv_index(),
+                )
+            });
+        let focus = node
+            .text_selection_focus()
+            .map(|focus| focus.to_global_usv_index());
+        Some((span, focus))
+    } else if let Some((text, selection)) = long_text(node) {
+        let key = long_content_key(node);
+        let anchor = text.clamp(selection.anchor.character_index);
+        let focus = text.clamp(selection.focus.character_index);
+        let span = (anchor != focus).then(|| text.usv_span(anchor, focus, key));
+        let focus_usv = match span {
+            Some((start, end)) => Some(if focus <= anchor { start } else { end }),
+            None => Some(text.usv_at_byte(focus, key)),
+        };
+        Some((span, focus_usv))
+    } else {
+        None
+    }
+}
 
 struct AdapterChangeHandler<'a> {
     adapter: &'a Adapter,
@@ -119,16 +162,17 @@ impl<'a> AdapterChangeHandler<'a> {
     }
 
     fn emit_text_change_if_needed_parent(&mut self, old_node: &NodeRef, new_node: &NodeRef) {
-        if !new_node.supports_text_ranges() || !old_node.supports_text_ranges() {
-            return;
-        }
         let id = new_node.id();
         if self.checked_text_change.contains(&id) {
             return;
         }
+        let (Some(old_text), Some(new_text)) = (node_text(old_node), node_text(new_node)) else {
+            return;
+        };
         self.checked_text_change.insert(id);
-        let old_text = old_node.document_range().text();
-        let new_text = new_node.document_range().text();
+        if old_text.as_ref() == new_text.as_ref() {
+            return;
+        }
 
         let mut old_chars = old_text.chars();
         let mut new_chars = new_text.chars();
@@ -195,53 +239,43 @@ impl<'a> AdapterChangeHandler<'a> {
     }
 
     fn emit_text_selection_change(&self, old_node: Option<&NodeRef>, new_node: &NodeRef) {
-        if !new_node.supports_text_ranges() {
+        let Some((new_span, new_focus)) = node_selection_state(new_node) else {
             return;
-        }
+        };
         let Some(old_node) = old_node else {
-            if let Some(selection) = new_node.text_selection() {
-                if !selection.is_degenerate() {
-                    self.adapter
-                        .emit_object_event(new_node.id(), ObjectEvent::TextSelectionChanged);
-                }
+            if new_span.is_some() {
+                self.adapter
+                    .emit_object_event(new_node.id(), ObjectEvent::TextSelectionChanged);
             }
-            if let Some(selection_focus) = new_node.text_selection_focus() {
-                if let Ok(offset) = selection_focus.to_global_usv_index().try_into() {
-                    self.adapter
-                        .emit_object_event(new_node.id(), ObjectEvent::CaretMoved(offset));
-                }
+            if let Some(offset) = new_focus.and_then(|offset| offset.try_into().ok()) {
+                self.adapter
+                    .emit_object_event(new_node.id(), ObjectEvent::CaretMoved(offset));
             }
             return;
         };
-        if !old_node.is_focused() || new_node.raw_text_selection() == old_node.raw_text_selection()
+        if !old_node.is_focused() {
+            return;
+        }
+        let same_kind = new_node.supports_text_ranges() == old_node.supports_text_ranges();
+        if same_kind
+            && new_node.raw_text_selection() == old_node.raw_text_selection()
+            && (new_node.supports_text_ranges() || old_node.raw_value() == new_node.raw_value())
         {
             return;
         }
 
-        if let Some(selection) = new_node.text_selection() {
-            if !selection.is_degenerate()
-                || old_node
-                    .text_selection()
-                    .map(|selection| !selection.is_degenerate())
-                    .unwrap_or(false)
-            {
-                self.adapter
-                    .emit_object_event(new_node.id(), ObjectEvent::TextSelectionChanged);
-            }
+        let (old_span, old_focus) = node_selection_state(old_node).unwrap_or((None, None));
+        if new_node.raw_text_selection().is_some()
+            && (new_span != old_span || (new_span.is_some() && old_focus != new_focus))
+        {
+            self.adapter
+                .emit_object_event(new_node.id(), ObjectEvent::TextSelectionChanged);
         }
 
-        let old_caret_position = old_node
-            .raw_text_selection()
-            .map(|selection| selection.focus);
-        let new_caret_position = new_node
-            .raw_text_selection()
-            .map(|selection| selection.focus);
-        if old_caret_position != new_caret_position {
-            if let Some(selection_focus) = new_node.text_selection_focus() {
-                if let Ok(offset) = selection_focus.to_global_usv_index().try_into() {
-                    self.adapter
-                        .emit_object_event(new_node.id(), ObjectEvent::CaretMoved(offset));
-                }
+        if old_focus != new_focus {
+            if let Some(offset) = new_focus.and_then(|offset| offset.try_into().ok()) {
+                self.adapter
+                    .emit_object_event(new_node.id(), ObjectEvent::CaretMoved(offset));
             }
         }
     }

@@ -2,7 +2,10 @@ use std::sync::Arc;
 
 use bytemuck::Zeroable;
 
-use super::{BoundedList, DeviceId, MAX_PIPELINES_PER_FAMILY, for_device, is_registered, without_cache};
+use super::{
+    BoundedList, DeviceId, MAX_PIPELINES_PER_FAMILY, UberKey, for_device, is_registered,
+    windfoil_precompiled, without_cache,
+};
 use crate::render::{
     Blend, Gpu, Instance, KIND_BACKDROP_BLUR, KIND_RECT, LayerSpec, NO_CLIP, OFFSCREEN_FORMAT,
     OFFSCREEN_FORMAT_LINEAR, Offscreen, Renderer, backdrop_blur, layer_blur,
@@ -351,4 +354,113 @@ fn without_cache_isolates_throwaway_renderer_and_restores_on_nested_or_unwind() 
     }));
     assert!(unwound.is_err(), "simulated panic must unwind");
     assert!(for_device(&gpu.device).is_some(), "without_cache must restore cache access after unwind");
+}
+
+#[test]
+fn uber_refused_transitions_to_unavailable_and_ignores_outlines_wanted() {
+    use crate::render::variant::{Effect, Event, Uber};
+    use crate::text::outline::Support;
+
+    let mut state = Uber::Classic;
+    assert_eq!(state.support(), Support::Untried);
+
+    let build: Vec<_> = state.step(Event::OutlinesWanted).into_iter().collect();
+    assert_eq!(build, vec![Effect::Build]);
+    assert_eq!(state.support(), Support::Untried);
+
+    let refused: Vec<_> = state.step(Event::Refused("link failed".into())).into_iter().collect();
+    assert_eq!(refused, vec![Effect::Fallback("link failed".into())]);
+    assert_eq!(state.support(), Support::Unavailable);
+    assert!(state.outlines().is_none());
+
+    let retry: Vec<_> = state.step(Event::OutlinesWanted).into_iter().collect();
+    assert!(retry.is_empty(), "Unavailable must ignore subsequent OutlinesWanted events");
+    assert_eq!(state.support(), Support::Unavailable);
+}
+
+#[test]
+fn deferred_windfoil_fallback_leaves_cache_clean_and_marks_unavailable() {
+    use crate::render::variant::Event;
+    use crate::text::outline::{OutlineStore, Support, WIDTH};
+
+    let Some(gpu) = Gpu::test_headless_or_noop() else { return };
+    let format = OFFSCREEN_FORMAT;
+    let cache = for_device(&gpu.device).expect("registered cache");
+    let windfoil_key = UberKey::Windfoil { precompiled: windfoil_precompiled() };
+    assert_eq!(cache.total_entries(), 0);
+
+    // Simulate `platform::web::pipelines::build_deferred(device, format, false)`:
+    // unverified Windfoil shaders and pipelines must not enter `DevicePipelineCache`.
+    let unverified_windfoil = without_cache(|| {
+        let mut r = Renderer::try_new(&gpu.device, format).expect("deferred windfoil build");
+        if r.uber_shader() == "classic" {
+            // macOS starts `try_new` in Classic; drive Windfoil inside the bypass scope so
+            // every platform exercises Windfoil cache isolation.
+            let switched = r.select(&gpu.device, Event::OutlinesWanted);
+            assert!(switched || r.uber_shader() == "unavailable");
+        }
+        r
+    });
+    assert_eq!(cache.total_entries(), 0, "deferred Windfoil build must not populate cache");
+    assert!(cache.get_uber(windfoil_key).is_none(), "unverified Windfoil uber must not be cached");
+    assert!(
+        cache.get_fill_pipeline(windfoil_key).is_none(),
+        "unverified Windfoil fill pipeline must not be cached",
+    );
+    let rejected_pipeline = unverified_windfoil.pipeline.clone();
+    let rejected_vertex = unverified_windfoil.shader.vertex.clone();
+    drop(unverified_windfoil);
+
+    // Simulate `GlLinkEffect::BuildClassic`: bypass cache for deferred Classic and mark Windfoil
+    // permanently unavailable, while keeping plain `try_new_classic` in `Classic` (`Untried`).
+    let mut fallback = without_cache(|| Renderer::try_new_classic(&gpu.device, format))
+        .expect("deferred classic fallback");
+    assert_eq!(
+        fallback.uber_shader(),
+        "classic",
+        "try_new_classic must preserve desktop Untried default",
+    );
+    assert_eq!(fallback.uber.support(), Support::Untried);
+
+    fallback.mark_windfoil_unavailable();
+    fallback.mark_windfoil_unavailable();
+    assert_eq!(fallback.uber_shader(), "unavailable");
+    assert_eq!(fallback.uber.support(), Support::Unavailable);
+    assert!(fallback.uber.outlines().is_none());
+    assert_eq!(cache.total_entries(), 0, "deferred Classic build must not populate cache");
+
+    let mut atlas = crate::text::TextSystem::default().atlas;
+    fallback.attach_text(&mut atlas);
+    assert_eq!(atlas.outlines.support(), Support::Unavailable);
+
+    // First frame with outline records must stay Classic without compiling or caching Windfoil.
+    atlas.outlines = OutlineStore::from_texels(vec![[0; 4]; WIDTH as usize]);
+    assert!(atlas.outlines.has_records());
+    let classic_pipeline = fallback.pipeline.clone();
+    let classic_vertex = fallback.shader.vertex.clone();
+    fallback.prepare(&gpu.device, &gpu.queue, &mut atlas, &[], (32, 32));
+    assert_eq!(fallback.uber_shader(), "unavailable");
+    assert!(fallback.uber.outlines().is_none());
+    assert_eq!(fallback.pipeline, classic_pipeline);
+    assert_eq!(fallback.shader.vertex, classic_vertex);
+    assert_ne!(fallback.pipeline, rejected_pipeline);
+    assert_ne!(fallback.shader.vertex, rejected_vertex);
+    assert_eq!(atlas.outlines.support(), Support::Unavailable);
+    assert!(
+        cache.get_uber(windfoil_key).is_none(),
+        "prepare on Unavailable renderer must not compile or cache Windfoil",
+    );
+
+    // Even if the device cache later holds a Windfoil entry, an `Unavailable` renderer must stay Classic.
+    let mut cached_windfoil = Renderer::try_new(&gpu.device, format).expect("cached renderer");
+    if cached_windfoil.uber_shader() == "classic" {
+        let switched = cached_windfoil.select(&gpu.device, Event::OutlinesWanted);
+        assert!(switched || cached_windfoil.uber_shader() == "unavailable");
+    }
+    fallback.prepare(&gpu.device, &gpu.queue, &mut atlas, &[], (32, 32));
+    assert_eq!(fallback.uber_shader(), "unavailable");
+    assert_eq!(fallback.pipeline, classic_pipeline);
+    assert_eq!(fallback.shader.vertex, classic_vertex);
+    assert_ne!(fallback.pipeline, cached_windfoil.pipeline);
+    assert_eq!(atlas.outlines.support(), Support::Unavailable);
 }

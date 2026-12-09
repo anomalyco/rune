@@ -7,7 +7,7 @@ use super::super::types::{
     PopupNotification, PopupParent,
 };
 use super::content::PopupContent;
-use super::{PopupHost, PresentOutcome, SubtreeFocus};
+use super::{PendingFrameWait, PopupHost, PresentOutcome, SubtreeFocus};
 
 impl PopupHost {
     pub(super) fn apply_effects(
@@ -63,7 +63,9 @@ impl PopupHost {
                     {
                         match self.present_mapped_surface(id, rect, scale_factor) {
                             Ok(PresentOutcome::Presented) => {}
-                            Ok(PresentOutcome::Deferred) => {
+                            Ok(
+                                PresentOutcome::Deferred | PresentOutcome::DeferredForFrameCallback,
+                            ) => {
                                 if let Some(list) = deferred.as_deref_mut()
                                     && !list.contains(&id)
                                 {
@@ -151,7 +153,7 @@ impl PopupHost {
                         },
                     );
                 }
-                Ok(PresentOutcome::Deferred) => {
+                Ok(PresentOutcome::Deferred | PresentOutcome::DeferredForFrameCallback) => {
                     if let Some(list) = deferred
                         && !list.contains(&id)
                     {
@@ -181,11 +183,19 @@ impl PopupHost {
         let need_runtime = self.backend.as_ref().needs_runtime();
         let dark = self.system_dark;
         let srgb = self.srgb_blend;
+        let should_alloc = self
+            .entries
+            .get(&id)
+            .is_some_and(|e| e.content.is_none() && need_runtime);
+        let sender = should_alloc.then(|| self.ensure_action_queue().sender(id));
         let Some(entry) = self.entries.get_mut(&id) else {
             return false;
         };
-        if entry.content.is_none() && need_runtime {
-            entry.content = Some(Box::new(PopupContent::new(
+        if entry.content.is_none()
+            && let Some(sender) = sender
+        {
+            entry.content = Some(Box::new(PopupContent::new_context(
+                sender,
                 (rect.width(), rect.height()),
                 scale_factor,
                 dark,
@@ -196,6 +206,24 @@ impl PopupHost {
             content.prepare(rect, scale_factor, dark, srgb);
         }
         true
+    }
+
+    fn record_present_outcome(&mut self, id: PopupId, outcome: PresentOutcome) {
+        if let Some(entry) = self.entries.get_mut(&id) {
+            entry.frame_wait = match outcome {
+                PresentOutcome::Presented => PendingFrameWait::None,
+                PresentOutcome::Deferred => PendingFrameWait::AcquireRetry,
+                PresentOutcome::DeferredForFrameCallback => PendingFrameWait::AwaitingFrameCallback,
+            };
+            if outcome.is_deferred()
+                && let Some(content) = entry.content.as_deref_mut()
+            {
+                content.mark_deferred_dirty();
+            }
+        }
+        if outcome == PresentOutcome::Presented {
+            self.reset_frame_retry();
+        }
     }
 
     fn commit_configured_surface(
@@ -217,14 +245,7 @@ impl PopupHost {
             self.backend
                 .as_mut()
                 .commit_configured(id, serial, rect, scale_factor, rt)?;
-        if outcome == PresentOutcome::Deferred
-            && let Some(content) = self
-                .entries
-                .get_mut(&id)
-                .and_then(|e| e.content.as_deref_mut())
-        {
-            content.mark_deferred_dirty();
-        }
+        self.record_present_outcome(id, outcome);
         Ok(outcome)
     }
 
@@ -246,14 +267,7 @@ impl PopupHost {
             .backend
             .as_mut()
             .present_frame(id, rect, scale_factor, rt)?;
-        if outcome == PresentOutcome::Deferred
-            && let Some(content) = self
-                .entries
-                .get_mut(&id)
-                .and_then(|e| e.content.as_deref_mut())
-        {
-            content.mark_deferred_dirty();
-        }
+        self.record_present_outcome(id, outcome);
         Ok(outcome)
     }
 
@@ -319,7 +333,7 @@ impl PopupHost {
                             },
                         );
                     }
-                    Ok(PresentOutcome::Deferred) => {}
+                    Ok(PresentOutcome::Deferred | PresentOutcome::DeferredForFrameCallback) => {}
                     Err(reason) => self.fail_popup_surface(id, reason),
                 },
                 PendingWork::Repaint { id, rect, scale } => {
@@ -438,6 +452,7 @@ impl PopupHost {
     }
 
     fn finish_native_destroy(&mut self, id: PopupId) {
+        self.clear_pointer_focus_for_destroyed(id);
         self.backend.as_mut().destroy(id);
         let parent_and_focus = self.entries.get(&id).map(|e| {
             let wanted = match e.state {
@@ -488,6 +503,9 @@ impl PopupHost {
         }
         if let Some((PopupParent::Popup(parent_id), _)) = parent_and_focus {
             self.step_popup(parent_id, PopupEvent::ChildDismissed);
+        }
+        if self.order.is_empty() {
+            self.reset_frame_retry();
         }
     }
 }

@@ -149,7 +149,7 @@ pub(crate) fn view(s: &PositionedPdfDemo, cx: &mut Cx<PositionedPdfDemo>) -> El 
             .hover(if on { accent } else { t.hover })
             .keeps_text_selection()
             .child(text(label).font(type_::LABEL).color(if on { Color::WHITE } else { t.text }))
-            .on_press_tx(move |s: &mut PositionedPdfDemo, tx: &mut Tx| {
+            .on_press(move |s: &mut PositionedPdfDemo, tx: &mut Tx| {
                 s.zoom.set(z);
                 tx.live_only();
             })

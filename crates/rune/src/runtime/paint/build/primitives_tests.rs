@@ -2,7 +2,7 @@ use crate::color::hex;
 use crate::el::Shadow;
 use crate::render::cpu_boot::{self, Scene, Target};
 use crate::render::{Gpu, Offscreen, Renderer};
-use crate::{Cx, El, Env, Pixels, Runtime, SurfaceFit, col, el, row, rule};
+use crate::{Cx, El, Env, Pixels, Runtime, SurfaceFit, Tx, col, el, row, rule};
 
 const FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8Unorm;
 
@@ -398,7 +398,7 @@ fn hover_and_press_replacement_fill_and_border_emitted_instances() {
                     .border(2.0, rest_b).hover_border(hov_b).press_border(prs_b)
                     .hover_motion(Anim::INSTANT, Anim::INSTANT)
                     .press_motion(Anim::INSTANT, Anim::INSTANT)
-                    .on_press_tx(|_: &mut (), tx| tx.live_only()),
+                    .on_press(|_: &mut (), tx: &mut Tx| tx.live_only()),
             )
             .child(
                 el().key("quiet").absolute(100.0, 10.0).size(80.0, 40.0)
@@ -406,7 +406,7 @@ fn hover_and_press_replacement_fill_and_border_emitted_instances() {
                     .border(1.0, Color::TRANSPARENT).hover_border(hov_f).press_border(prs_b)
                     .hover_motion(Curve::linear(0.2), Curve::linear(0.2))
                     .press_motion(Anim::INSTANT, Anim::INSTANT)
-                    .on_press_tx(|_: &mut (), tx| tx.live_only()),
+                    .on_press(|_: &mut (), tx: &mut Tx| tx.live_only()),
             )
             .child(
                 el().key("clear").absolute(190.0, 10.0).size(80.0, 40.0)
@@ -414,7 +414,7 @@ fn hover_and_press_replacement_fill_and_border_emitted_instances() {
                     .border(2.0, rest_b).press_border(Color::TRANSPARENT)
                     .hover_motion(Anim::INSTANT, Anim::INSTANT)
                     .press_motion(Anim::INSTANT, Anim::INSTANT)
-                    .on_press_tx(|_: &mut (), tx| tx.live_only()),
+                    .on_press(|_: &mut (), tx: &mut Tx| tx.live_only()),
             )
     }
 

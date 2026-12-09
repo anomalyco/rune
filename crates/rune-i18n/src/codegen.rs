@@ -29,8 +29,15 @@ use crate::PluralCategory;
 /// A web build keeps the source locale's messages in its module and loads the one a page shows
 /// at run time (`Catalog::load_json`), as [`generate_later`] does for any target.
 pub fn generate(dir: &Path, out_dir: &Path) -> io::Result<()> {
-    let web = std::env::var_os("CARGO_CFG_TARGET_ARCH").is_some_and(|arch| arch == "wasm32");
-    write(dir, out_dir, web)
+    let arch = std::env::var_os("CARGO_CFG_TARGET_ARCH");
+    let os = std::env::var_os("CARGO_CFG_TARGET_OS");
+    write(dir, out_dir, is_browser_target(arch.as_deref(), os.as_deref()))
+}
+
+/// Returns `true` only for browser WebAssembly (`wasm32-unknown-unknown`), excluding WASI and
+/// other non-browser `wasm32` targets.
+fn is_browser_target(arch: Option<&std::ffi::OsStr>, os: Option<&std::ffi::OsStr>) -> bool {
+    arch.is_some_and(|a| a == "wasm32") && os.is_some_and(|o| o == "unknown")
 }
 
 /// As [`generate`], with only the source locale's messages in the program: every other locale
@@ -189,4 +196,22 @@ fn read_json(path: &Path) -> io::Result<Value> {
 
 fn invalid(message: String) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, message)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::ffi::OsStr;
+
+    use super::is_browser_target;
+
+    #[test]
+    fn browser_target_matches_only_wasm32_unknown() {
+        assert!(is_browser_target(Some(OsStr::new("wasm32")), Some(OsStr::new("unknown"))));
+        assert!(!is_browser_target(Some(OsStr::new("wasm32")), Some(OsStr::new("wasi"))));
+        assert!(!is_browser_target(Some(OsStr::new("wasm32")), Some(OsStr::new("emscripten"))));
+        assert!(!is_browser_target(Some(OsStr::new("wasm32")), None));
+        assert!(!is_browser_target(Some(OsStr::new("x86_64")), Some(OsStr::new("linux"))));
+        assert!(!is_browser_target(Some(OsStr::new("aarch64")), Some(OsStr::new("macos"))));
+        assert!(!is_browser_target(None, None));
+    }
 }

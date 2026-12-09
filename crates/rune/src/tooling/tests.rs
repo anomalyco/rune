@@ -283,7 +283,7 @@ fn window_resizes_move_the_headless_viewport_on_the_virtual_clock() {
     std::fs::write(&script, r#"[{"t": 0.1, "type": "tap", "key": "grow"}]"#).unwrap();
     let viewport = |name: &str, instant: bool, at: &str| {
         let spec = AppSpec::new("resize", (300.0, 400.0), || false, |_, _| crate::el().key("root").w_full().h_full()
-            .child(crate::el().key("grow").size(50.0, 50.0).on_press_tx(|instant: &mut bool, tx| {
+            .child(crate::el().key("grow").size(50.0, 50.0).on_press(|instant: &mut bool, tx: &mut Tx| {
                 if *instant { tx.resize_window_instant((300.0, 600.0)) } else { tx.resize_window((300.0, 600.0)) }
             })));
         let tree = dir.join(format!("{name}.json"));
@@ -948,7 +948,7 @@ fn trace_all_names_unkeyed_elements_and_reports_what_animated() {
 #[test]
 fn the_window_title_starts_from_the_spec_and_follows_set_title() {
     fn view(_: &u32, _: &mut Cx<u32>) -> El {
-        crate::el().size(100.0, 100.0).on_press_tx(|n: &mut u32, tx| { *n += 1; tx.set_title(format!("Notes {}", *n % 2)); })
+        crate::el().size(100.0, 100.0).on_press(|n: &mut u32, tx: &mut Tx| { *n += 1; tx.set_title(format!("Notes {}", *n % 2)); })
     }
     let spec = AppSpec::new("Notes", (100.0, 100.0), || 0, view);
     let mut rt = runtime_for(&spec, 0, (100.0, 100.0), Env { scale: 1.0, system_dark: true }, std::sync::Arc::new(|| {}));

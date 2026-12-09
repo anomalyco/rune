@@ -1,7 +1,8 @@
 // Full-resolution resolve: the UI's colour as albedo under ambient + every light (visibility from the shadow
 // pass, bevel normals from the surface buffer, GGX highlights widened by the source size), contact AO,
-// one-bounce / emitter GI, god-ray air, visible bulbs, then text with a contrast floor, a soft shoulder, sRGB
-// encode and dither.
+// one-bounce / emitter GI, god-ray air, visible bulbs, then text with a contrast floor, an explicit dynamic-range
+// resolve (default SDR 0.8->1.0 shoulder, headroom-scaled shoulder, or unclamped scene-linear), optional
+// premultiplied alpha preservation, and optional sRGB encode + dither.
 
 @group(0) @binding(0) var<uniform> F: Frame;
 @group(0) @binding(1) var<storage, read> prims: array<Prim>;
@@ -57,10 +58,18 @@ fn ggx(nh: f32, a: f32) -> f32 {
     return a2 / (PI * d * d);
 }
 
-fn shoulder(x: vec3<f32>) -> vec3<f32> {
-    let k = 0.8;
+// Frame.counts.w resolve flag bits (kept in sync with crate::resolve via abi_tests.rs).
+const F_ENCODE_SRGB: u32 = 4u;
+const F_RESOLVE_LINEAR: u32 = 32u;
+const F_ALPHA_PREMUL: u32 = 64u;
+const SHOULDER_KNEE: f32 = 0.8;
+
+fn shoulder(x: vec3<f32>, headroom: f32) -> vec3<f32> {
+    let h = max(headroom, 1.0);
+    let k = SHOULDER_KNEE * h;
+    let r = max(h - k, 1e-6);
     let over = max(x - vec3<f32>(k), vec3<f32>(0.0));
-    return min(x, vec3<f32>(k)) + (1.0 - k) * (vec3<f32>(1.0) - exp(-over / (1.0 - k)));
+    return min(x, vec3<f32>(k)) + r * (vec3<f32>(1.0) - exp(-over / r));
 }
 
 fn to_srgb(c: vec3<f32>) -> vec3<f32> {
@@ -190,12 +199,18 @@ fn fs(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
         airc = airc + flv * F.gi.y;
     }
 
+    let preserve_alpha = (F.counts.w & F_ALPHA_PREMUL) != 0u;
+    let base_a = select(1.0, clamp(base.a, 0.0, 1.0), preserve_alpha);
+    let text_a = select(text.a, clamp(text.a, 0.0, 1.0), preserve_alpha);
+    let surf_spec = spec * base_a;
+
     let lightf = irr + diffuse + gi_irr;
     // A dark UI colour is nearly black as a material; a small albedo floor lets light pools and shadows read
-    // on it while ambient keeps the designed look.
-    var col = base.rgb * irr + (base.rgb + vec3<f32>(F.ext.x)) * (diffuse + gi_irr) + spec;
+    // on it while ambient keeps the designed look. In premultiplied-alpha mode, gate floor and surface
+    // specular by base.a so transparent pixels stay free of opaque floor glow.
+    var col = base.rgb * irr + (base.rgb + vec3<f32>(F.ext.x * base_a)) * (diffuse + gi_irr) + surf_spec;
     if (emissive) {
-        col = base.rgb * max(lightf, vec3<f32>(1.0)) + spec * 0.25;
+        col = base.rgb * max(lightf, vec3<f32>(1.0)) + surf_spec * 0.25;
     }
     if (unlit) {
         col = base.rgb;
@@ -204,14 +219,21 @@ fn fs(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
 
     // Text: lit like the surface under it, but clamped so shadows never crush it and highlights never wash it.
     let tf = select(mix(vec3<f32>(1.0), clamp(lightf, vec3<f32>(F.text.x), vec3<f32>(F.text.y)), F.text.z), vec3<f32>(1.0), unlit);
-    col = col * (1.0 - text.a) + text.rgb * tf + spec * text.a * F.text.w;
-    col = col + airc * (1.0 - 0.6 * text.a);
+    col = col * (1.0 - text_a) + text.rgb * tf + spec * text_a * F.text.w;
+    // Atmospheric light (god rays, bulb glow, GI air) stays purely additive in premultiplied mode.
+    col = col + airc * (1.0 - 0.6 * text_a);
 
-    var o = shoulder(col * F.ambient.w);
-    if ((F.counts.w & 4u) != 0u) {
-        o = to_srgb(o);
-        let dn = ign(px + vec2<f32>(F.misc.z * 5.588238, 0.0)) + ign(px.yx + vec2<f32>(17.0, F.misc.z)) - 1.0;
-        o = o + vec3<f32>(dn / 255.0);
+    var o = col * F.ambient.w;
+    if ((F.counts.w & F_RESOLVE_LINEAR) == 0u) {
+        o = shoulder(o, F.ext.z);
     }
-    return vec4<f32>(o, 1.0);
+    let out_a = select(1.0, base_a + text_a * (1.0 - base_a), preserve_alpha);
+    if ((F.counts.w & F_ENCODE_SRGB) != 0u) {
+        o = to_srgb(o);
+        if (!preserve_alpha || out_a > 0.0 || max(o.r, max(o.g, o.b)) > 0.0) {
+            let dn = ign(px + vec2<f32>(F.misc.z * 5.588238, 0.0)) + ign(px.yx + vec2<f32>(17.0, F.misc.z)) - 1.0;
+            o = o + vec3<f32>(dn / 255.0);
+        }
+    }
+    return vec4<f32>(o, out_a);
 }

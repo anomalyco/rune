@@ -50,7 +50,7 @@ fn main_view(s: &FocusState, cx: &mut Cx<FocusState>) -> El {
         .child(
             el().key(format!("focus-btn-{key}"))
                 .size(80.0, 40.0)
-                .on_press_tx(|st: &mut FocusState, tx| {
+                .on_press(|st: &mut FocusState, tx: &mut Tx| {
                     st.press_count += 1;
                     if st.live_only_focus {
                         tx.live_only();

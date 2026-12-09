@@ -130,6 +130,10 @@ impl<K: PartialEq> BindCache<K> {
         }
         &self.0.as_ref().expect("just set").1
     }
+
+    pub(crate) fn clear(&mut self) {
+        self.0 = None;
+    }
 }
 
 pub(crate) fn tv(v: &wgpu::TextureView) -> wgpu::BindingResource<'_> {

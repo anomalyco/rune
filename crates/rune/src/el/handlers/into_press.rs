@@ -60,8 +60,7 @@ pub(super) fn chain_press_into<M>(
 ///
 /// For two-argument closure literals, annotate both parameters
 /// (`|s: &mut App, tx: &mut Tx| ...`) so Rust infers higher-ranked lifetimes, or wrap with
-/// [`TxHandler::new`] (`TxHandler::new(|s: &mut App, tx| ...)`) as an inference escape hatch
-/// (or use [`El::on_press_tx`](crate::El::on_press_tx) on primary press slots). For
+/// [`TxHandler::new`] (`TxHandler::new(|s: &mut App, tx| ...)`) as an inference escape hatch. For
 /// state-independent callbacks pass [`TxHandler::any`] (do not pass `|tx: &mut Tx|` directly,
 /// which binds `S = Tx` and panics on downcast); for a checked cast that skips on a missing state
 /// slot pass [`TxHandler::try_new`]; for direct [`StateAccess`](crate::StateAccess) access pass

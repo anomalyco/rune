@@ -3,7 +3,7 @@ use winit::event::{MouseScrollDelta, TouchPhase};
 use winit::keyboard::ModifiersState;
 
 use super::*;
-use crate::{Cx, El, Env, GesturePhase, Ime, Runtime, WheelEvent, el};
+use crate::{Cx, El, Env, GesturePhase, Ime, Runtime, Tx, WheelEvent, el};
 
 #[test]
 fn gesture_phase_maps_every_winit_touch_phase() {
@@ -206,7 +206,7 @@ fn sync_modifiers_observes_changes_updates_press_mods_and_deduplicates_repeats()
                 }
                 false
             })
-            .on_press_tx(|s: &mut S, tx| s.click_mods.push(tx.mods()))
+            .on_press(|s: &mut S, tx: &mut Tx| s.click_mods.push(tx.mods()))
     }
     let mut rt = Runtime::new(S::default(), view, (100.0, 100.0), Env::default());
     rt.frame(0.0);
@@ -418,7 +418,7 @@ fn mouse_button_core_handles_macos_ctrl_click_left_down_mods_and_middle_buttons(
     }
     fn view(_: &S, _: &mut Cx<S>) -> El {
         el().key("target").size(100.0, 100.0).focusable(true)
-            .on_press_tx(|s: &mut S, tx| s.primary.push(tx.mods()))
+            .on_press(|s: &mut S, tx: &mut Tx| s.primary.push(tx.mods()))
             .on_secondary_press(|s: &mut S, _, _| s.secondary += 1)
             .on_middle_press(|s: &mut S| s.middle += 1)
             .on_physical_input(|s: &mut S, ev, _| {
@@ -777,15 +777,15 @@ fn web_primary_up_activates_only_when_release_focuses_an_editable_field() {
     }
     fn view(s: &S, _: &mut Cx<S>) -> El {
         crate::col().size(240.0, 240.0)
-            .child(crate::text("Recall").key("recall").size(100.0, 32.0).on_press_tx(|s: &mut S, tx| {
+            .child(crate::text("Recall").key("recall").size(100.0, 32.0).on_press(|s: &mut S, tx: &mut Tx| {
                 s.edit.replace_text("Recalled text");
                 s.edit.set_caret(s.edit.text.len());
                 tx.focus("editor", false);
             }))
-            .child(crate::text("Secret").key("focus_secret").size(100.0, 32.0).on_press_tx(|_: &mut S, tx| {
+            .child(crate::text("Secret").key("focus_secret").size(100.0, 32.0).on_press(|_: &mut S, tx: &mut Tx| {
                 tx.focus("secret", false);
             }))
-            .child(crate::text("Control").key("focus_btn").size(100.0, 32.0).on_press_tx(|_: &mut S, tx| {
+            .child(crate::text("Control").key("focus_btn").size(100.0, 32.0).on_press(|_: &mut S, tx: &mut Tx| {
                 tx.focus("other", false);
             }))
             .child(crate::text("Count").key("plain").size(100.0, 32.0).on_press(|s: &mut S| {
@@ -932,7 +932,7 @@ fn web_touch_end_does_not_activate_while_popup_menu_is_open_or_touch_ended_in_me
             .child(crate::text("Custom").key("custom").size(120.0, 32.0)
                 .on_secondary_press(|s: &mut S, _, _| { s.secondary += 1; }))
             .child(crate::text("Menu").key("open_menu").size(120.0, 32.0)
-                .on_press_tx(|_: &mut S, tx| {
+                .on_press(|_: &mut S, tx: &mut Tx| {
                     tx.popup_menu(crate::PopupMenu::new().item(crate::PopupItem::new("a", "A")), "open_menu", |_: &mut S, _, _| {});
                 }))
     }

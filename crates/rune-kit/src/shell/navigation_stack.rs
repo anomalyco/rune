@@ -558,7 +558,7 @@ impl<'a, Id: Clone + PartialEq + 'static> NavigationStack<'a, Id> {
                 let back_text = page.back_label.unwrap_or_else(|| self.default_back_label.clone());
                 let chevron = if rtl { &glyphs::CHEVRON_RIGHT } else { &glyphs::CHEVRON_LEFT };
                 let mut btn = Button::new(back_text).variant(ButtonVariant::Ghost).control_size(ControlSize::Large).icon(chevron);
-                if let Some(h) = back_handler { btn = btn.on_press_handler(h); }
+                if let Some(h) = back_handler { btn = btn.on_press(h); }
                 leading.push(btn.build(k).key(format!("{prefix}-back")));
             }
             leading.extend(page.leading);

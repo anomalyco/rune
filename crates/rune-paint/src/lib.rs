@@ -1,6 +1,6 @@
 //! Resolved 128-byte device-pixel paint ABI for Rune.
 //!
-//! Owns [`Instance`], [`Kind`], [`LayerSpec`], [`Globals`], WGSL-derived [`shader_consts`],
+//! Owns [`Instance`], [`Kind`], [`LayerSpec`], [`ClipCurve`], [`Globals`], WGSL-derived [`shader_consts`],
 //! fade/clip-radius packing helpers, word offsets, geometry bounds, and point-translation tables
 //! with zero runtime, windowing, or GPU dependencies.
 
@@ -8,6 +8,7 @@
 
 mod bounds;
 mod instance;
+mod layer;
 mod place;
 
 /// Constants and ABI parameters parsed directly from `crates/rune/src/shaders/*.wgsl` by
@@ -44,14 +45,11 @@ pub use instance::KIND_SEGMENT;
 pub use instance::KIND_SHADOW;
 pub use instance::KIND_TRIANGLE;
 pub use instance::Kind;
-pub use instance::LayerSpec;
-pub use instance::MAX_LAYER_BLUR_SIGMA;
 pub use instance::NO_CLIP;
 pub use instance::OpacityFields;
 pub use instance::STOP_FADE_BIAS;
 pub use instance::effect_mark;
 pub use instance::f16_bits_to_f32;
-pub use instance::layer_blur_sigma;
 pub use instance::pack_clip_radii;
 pub use instance::pack_fade;
 pub use instance::pack_u64_f32;
@@ -59,6 +57,10 @@ pub use instance::unpack_clip_radii;
 pub use instance::unpack_fade;
 pub use instance::unpack_u64_f32;
 pub use instance::word;
+pub use layer::ClipCurve;
+pub use layer::LayerSpec;
+pub use layer::MAX_LAYER_BLUR_SIGMA;
+pub use layer::layer_blur_sigma;
 pub use place::Points;
 pub use rune_core::Blend;
 pub use rune_core::Color;

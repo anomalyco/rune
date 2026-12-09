@@ -377,6 +377,13 @@ fn serde_round_trips_patch_only_and_source_backed_file_diff() {
     assert_eq!(decoded, backed);
     assert_eq!(decoded.backing(), DiffBacking::SourceBacked);
 
+    let stripped = backed.into_patch_only();
+    let stripped_json = serde_json::to_string(&stripped).unwrap();
+    assert!(!stripped_json.contains("\"sources\""));
+    let decoded_stripped: FileDiff = serde_json::from_str(&stripped_json).unwrap();
+    assert_eq!(decoded_stripped, stripped);
+    assert_eq!(decoded_stripped.backing(), DiffBacking::PatchOnly);
+
     let patch_only = parse("--- a/a.rs\n+++ b/a.rs\n@@ -1 +1 @@\n-old\n+new\n")
         .pop()
         .unwrap();
@@ -384,4 +391,195 @@ fn serde_round_trips_patch_only_and_source_backed_file_diff() {
     let decoded: FileDiff = serde_json::from_str(&json).unwrap();
     assert_eq!(decoded, patch_only);
     assert_eq!(decoded.backing(), DiffBacking::PatchOnly);
+}
+
+#[test]
+fn strip_sources_drops_arcs_and_preserves_hunks_and_metadata() {
+    use std::sync::Arc;
+
+    let old_text = "alpha\nbeta\ngamma\ndelta\nepsilon\nzeta\n";
+    let new_text = "alpha\nBETA\ngamma\ndelta\nepsilon\nzeta\n";
+    let mut file = FileDiff::between(
+        Some("src/old.rs".into()),
+        Some("src/new.rs".into()),
+        old_text,
+        new_text,
+    );
+    file.status = FileStatus::Copied;
+    file.similarity = Some(83);
+    file.old_mode = Some("100644".into());
+    file.new_mode = Some("100755".into());
+
+    let expected_hunks = file.hunks.clone();
+    assert_eq!(file.backing(), DiffBacking::SourceBacked);
+    assert!(file.expandable());
+    assert!(file.source_bytes() >= old_text.len() + new_text.len());
+
+    let (old_weak, new_weak) = match &file.sources {
+        model::Sources::Both { old, new } => (Arc::downgrade(old), Arc::downgrade(new)),
+        model::Sources::PatchOnly => panic!("expected SourceBacked diff"),
+    };
+    assert_eq!(old_weak.strong_count(), 1);
+    assert_eq!(new_weak.strong_count(), 1);
+
+    file.strip_sources();
+
+    assert_eq!(old_weak.strong_count(), 0);
+    assert_eq!(new_weak.strong_count(), 0);
+    assert!(old_weak.upgrade().is_none());
+    assert!(new_weak.upgrade().is_none());
+    assert_eq!(file.backing(), DiffBacking::PatchOnly);
+    assert!(!file.expandable());
+    assert_eq!(file.source_bytes(), 0);
+    assert_eq!(file.text(Side::Old), None);
+    assert_eq!(file.text(Side::New), None);
+    assert_eq!(file.side_text_line(Side::Old, 1), None);
+    assert_eq!(file.side_text_line(Side::New, 1), None);
+    assert_eq!(file.context_line(1, 1), None);
+    assert_eq!(file.old_len(), None);
+    assert_eq!(file.new_len(), None);
+    assert_eq!(file.line_text(LineRef::new(Side::New, 2)), Some("BETA"));
+
+    assert_eq!(file.old_path.as_deref(), Some("src/old.rs"));
+    assert_eq!(file.new_path.as_deref(), Some("src/new.rs"));
+    assert_eq!(file.status, FileStatus::Copied);
+    assert_eq!(file.similarity, Some(83));
+    assert_eq!(file.old_mode.as_deref(), Some("100644"));
+    assert_eq!(file.new_mode.as_deref(), Some("100755"));
+    assert!(!file.binary);
+    assert_eq!(file.hunks, expected_hunks);
+
+    // Stripping an already patch-only or binary diff is a no-op.
+    file.strip_sources();
+    assert_eq!(file.backing(), DiffBacking::PatchOnly);
+    assert_eq!(file.source_bytes(), 0);
+
+    let mut binary = FileDiff::from_texts("bin.dat", "a\0b", "a\0c");
+    assert!(binary.binary);
+    assert_eq!(binary.source_bytes(), 0);
+    binary.strip_sources();
+    assert!(binary.binary);
+    assert_eq!(binary.backing(), DiffBacking::PatchOnly);
+    assert_eq!(binary.source_bytes(), 0);
+}
+
+#[test]
+fn into_patch_only_drops_arcs_and_updates_modified_sole_side() {
+    use std::sync::Arc;
+
+    let created_as_modified = FileDiff::from_texts("a.txt", "", "hello\n");
+    assert_eq!(created_as_modified.status, FileStatus::Modified);
+    assert_eq!(created_as_modified.sole_side(), Some(Side::New));
+    assert!(created_as_modified.source_bytes() >= "hello\n".len());
+    let (old_weak, new_weak) = match &created_as_modified.sources {
+        model::Sources::Both { old, new } => (Arc::downgrade(old), Arc::downgrade(new)),
+        model::Sources::PatchOnly => panic!("expected SourceBacked diff"),
+    };
+    let expected_hunks = created_as_modified.hunks.clone();
+
+    let stripped = created_as_modified.into_patch_only();
+    assert_eq!(old_weak.strong_count(), 0);
+    assert_eq!(new_weak.strong_count(), 0);
+    assert_eq!(stripped.backing(), DiffBacking::PatchOnly);
+    assert_eq!(stripped.source_bytes(), 0);
+    assert_eq!(stripped.sole_side(), None);
+    assert_eq!(stripped.hunks, expected_hunks);
+
+    let emptied_as_modified = FileDiff::from_texts("b.txt", "bye\n", "");
+    assert_eq!(emptied_as_modified.sole_side(), Some(Side::Old));
+    assert_eq!(emptied_as_modified.into_patch_only().sole_side(), None);
+
+    let added = FileDiff::between(None, Some("new.txt".into()), "", "hi\n");
+    assert_eq!(added.sole_side(), Some(Side::New));
+    assert_eq!(added.into_patch_only().sole_side(), Some(Side::New));
+
+    let deleted = FileDiff::between(Some("old.txt".into()), None, "hi\n", "");
+    assert_eq!(deleted.sole_side(), Some(Side::Old));
+    assert_eq!(deleted.into_patch_only().sole_side(), Some(Side::Old));
+}
+
+#[test]
+fn parse_splits_unquoted_old_and_quoted_new_path_containing_space_b_slash() {
+    let header_only = "diff --git a/old.txt \"b/dir b/new\\tfile.txt\"\n";
+    let parsed = parse(header_only);
+    assert_eq!(parsed.len(), 1);
+    assert_eq!(parsed[0].old_path.as_deref(), Some("old.txt"));
+    assert_eq!(parsed[0].new_path.as_deref(), Some("dir b/new\tfile.txt"));
+    assert_eq!(parsed[0].status, FileStatus::Renamed);
+
+    let orig = FileDiff::between(
+        Some("old.bin".into()),
+        Some("dir b/new\tfile.bin".into()),
+        "a\0b",
+        "a\0c",
+    );
+    let reparsed = parse(&orig.patch());
+    assert_eq!(reparsed.len(), 1);
+    assert_eq!(reparsed[0].old_path, orig.old_path);
+    assert_eq!(reparsed[0].new_path, orig.new_path);
+    assert!(reparsed[0].binary);
+}
+
+#[test]
+fn patch_round_trips_unicode_edge_whitespace_paths() {
+    let cases = [
+        FileDiff::from_texts("\u{00A0}lead.txt", "a\n", "b\n"),
+        FileDiff::from_texts("trail.txt\u{2003}", "a\n", "b\n"),
+        FileDiff::between(
+            Some("plain.txt".into()),
+            Some("trail.txt\u{2003}".into()),
+            "a\n",
+            "b\n",
+        ),
+        {
+            let mut copied = FileDiff::between(
+                Some("\u{3000}both.txt\u{3000}".into()),
+                Some("\u{2009}dst.txt\u{00A0}".into()),
+                "one\n",
+                "two\n",
+            );
+            copied.status = FileStatus::Copied;
+            copied
+        },
+        FileDiff::between(
+            Some("\u{00A0}only-mode.txt\u{2003}".into()),
+            Some("\u{00A0}only-mode.txt\u{2003}".into()),
+            "",
+            "",
+        ),
+    ];
+
+    for orig in cases {
+        let patch = orig.patch();
+        let reparsed = parse(&patch);
+        assert_eq!(reparsed.len(), 1, "patch:\n{patch}");
+        assert_eq!(reparsed[0].old_path, orig.old_path, "patch:\n{patch}");
+        assert_eq!(reparsed[0].new_path, orig.new_path, "patch:\n{patch}");
+        assert_eq!(reparsed[0].status, orig.status, "patch:\n{patch}");
+        assert_eq!(reparsed[0].hunks, orig.hunks, "patch:\n{patch}");
+    }
+}
+
+#[test]
+fn word_diff_utf16_limit_checks_exact_boundary_and_rejects_large_lines() {
+    // Exactly 1,000 UTF-16 code units still produces a word diff.
+    let exact_a = format!("{}x", "a".repeat(999));
+    let exact_b = format!("{}y", "a".repeat(999));
+    assert_eq!(
+        word_diff(&exact_a, &exact_b),
+        (Some(0..1000), Some(0..1000))
+    );
+
+    // 500 surrogate-pair emoji = 1,000 UTF-16 code units (accepted); +1 ASCII = 1,001 (rejected).
+    let emoji_1000_a = format!("{}😀", "😀".repeat(499));
+    let emoji_1000_b = format!("{}😎", "😀".repeat(499));
+    assert!(word_diff(&emoji_1000_a, &emoji_1000_b).0.is_some());
+    let emoji_1001_a = format!("{emoji_1000_a}a");
+    let emoji_1001_b = format!("{emoji_1000_b}b");
+    assert_eq!(word_diff(&emoji_1001_a, &emoji_1001_b), (None, None));
+
+    // Multi-megabyte minified lines short-circuit after 1,001 UTF-16 units.
+    let huge = "x".repeat(2 * 1024 * 1024);
+    assert_eq!(word_diff(&huge, "short"), (None, None));
+    assert_eq!(word_diff("short", &huge), (None, None));
 }

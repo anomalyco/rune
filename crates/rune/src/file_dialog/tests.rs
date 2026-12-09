@@ -18,7 +18,7 @@ fn options_default_to_add_to_recent_true_and_builder_toggles_it() {
 #[test]
 fn headless_tree_json_records_add_to_recent_only_when_opted_out() {
     fn view(_: &Import, _: &mut Cx<Import>) -> El {
-        el().key("private").size(80.0, 20.0).on_press_tx(|_: &mut Import, tx: &mut Tx| {
+        el().key("private").size(80.0, 20.0).on_press(|_: &mut Import, tx: &mut Tx| {
             let options = FileDialogOptions { title: "Pick Subtitle".into(), ..Default::default() }
                 .add_to_recent(false);
             tx.open_file(options, |s: &mut Import, result, _| s.answers.push(result.map_err(|e| e.0)));
@@ -55,7 +55,7 @@ fn options_default_to_allow_directories_false_and_builder_toggles_it() {
 #[test]
 fn headless_tree_json_records_allow_directories_only_when_enabled() {
     fn view(_: &MultiImport, _: &mut Cx<MultiImport>) -> El {
-        el().key("attach").size(80.0, 20.0).on_press_tx(|_: &mut MultiImport, tx: &mut Tx| {
+        el().key("attach").size(80.0, 20.0).on_press(|_: &mut MultiImport, tx: &mut Tx| {
             let options = FileDialogOptions { title: "Attach".into(), ..Default::default() }
                 .allow_directories(true);
             tx.open_files(options, |s: &mut MultiImport, result, _| {
@@ -103,7 +103,7 @@ use crate::{Cx, El, Env, Runtime, el};
 struct Import { answers: Vec<Result<Option<PathBuf>, String>> }
 
 fn import(_: &Import, _: &mut Cx<Import>) -> El {
-    el().key("import").size(80.0, 20.0).on_press_tx(|_: &mut Import, tx: &mut Tx| {
+    el().key("import").size(80.0, 20.0).on_press(|_: &mut Import, tx: &mut Tx| {
         let options = FileDialogOptions { title: "Import".into(), ..Default::default() }.filter("Export", &["json"]);
         tx.open_file(options, |s: &mut Import, result, _| s.answers.push(result.map_err(|e| e.0)));
     })
@@ -142,7 +142,7 @@ fn a_handlers_dialog_waits_open_and_its_answer_runs_on_a_later_frame() {
 #[test]
 fn a_folder_dialog_waits_open_as_a_folder_and_answers_with_the_folder() {
     fn view(_: &Import, _: &mut Cx<Import>) -> El {
-        el().key("open").size(80.0, 20.0).on_press_tx(|_: &mut Import, tx: &mut Tx| {
+        el().key("open").size(80.0, 20.0).on_press(|_: &mut Import, tx: &mut Tx| {
             let options = FileDialogOptions { title: "Open Project".into(), directory: Some("/work".into()), ..Default::default() };
             tx.open_folder(options, |s: &mut Import, result, _| s.answers.push(result.map_err(|e| e.0)));
         })
@@ -257,7 +257,7 @@ fn scripted_files_preserve_order_unicode_paths_and_cancellation() {
 struct MultiImport { answers: Vec<Result<Option<Vec<PathBuf>>, String>> }
 
 fn multi_import(_: &MultiImport, _: &mut Cx<MultiImport>) -> El {
-    el().key("import").size(80.0, 20.0).on_press_tx(|_: &mut MultiImport, tx: &mut Tx| {
+    el().key("import").size(80.0, 20.0).on_press(|_: &mut MultiImport, tx: &mut Tx| {
         let options = FileDialogOptions { title: "Import CSVs".into(), ..Default::default() }.filter("CSV", &["csv"]);
         tx.open_files(options, |s: &mut MultiImport, result, _| s.answers.push(result.map_err(|e| e.0)));
     })
@@ -415,7 +415,7 @@ fn filter_label_option_defaults_none_and_serializes_when_set() {
     assert_eq!(labeled.filter_label.as_deref(), Some("Export format:"));
 
     fn view(_: &Import, _: &mut Cx<Import>) -> El {
-        el().key("save").size(80.0, 20.0).on_press_tx(|_: &mut Import, tx: &mut Tx| {
+        el().key("save").size(80.0, 20.0).on_press(|_: &mut Import, tx: &mut Tx| {
             let options = FileDialogOptions { title: "Export".into(), ..Default::default() }
                 .filter("HRT", &["hrt"])
                 .filter("DXF", &["dxf"])
@@ -509,7 +509,7 @@ fn tx_save_file_with_filter_and_headless_resolver_cover_index_oob_and_cancel() {
     }
 
     fn view(_: &Export, _: &mut Cx<Export>) -> El {
-        el().key("export").size(80.0, 20.0).on_press_tx(|_: &mut Export, tx: &mut Tx| {
+        el().key("export").size(80.0, 20.0).on_press(|_: &mut Export, tx: &mut Tx| {
             let options = FileDialogOptions { title: "Save As".into(), ..Default::default() }
                 .filter("HRT", &["hrt"])
                 .filter("NCZ", &["ncz"])

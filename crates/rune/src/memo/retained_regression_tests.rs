@@ -627,7 +627,7 @@ fn dual_click_view(s: &DualClickState, _: &mut Cx<DualClickState>) -> El {
                 el().key("shared-btn")
                     .size(160.0, 32.0)
                     .fill(Color::WHITE)
-                    .on_press_tx(|s: &mut DualClickState, tx: &mut crate::Tx| {
+                    .on_press(|s: &mut DualClickState, tx: &mut crate::Tx| {
                         s.count += 1;
                         tx.instant();
                         tx.retained_only(s.region.token());

@@ -17,7 +17,7 @@ fn view(s: &State, _: &mut Cx<State>) -> El {
     el()
         .child(el().key("theme").size(80.0, 20.0).pin(Some(40.0), Some(30.0), None, None)
             .on_hover_change(|s: &mut State, inside: bool, _: &mut Tx| s.hovers.push(inside))
-            .on_press_tx(|s: &mut State, tx: &mut Tx| {
+            .on_press(|s: &mut State, tx: &mut Tx| {
                 let anchor = s.anchor.clone().unwrap_or_else(|| "theme".into());
                 tx.popup_menu(theme_menu(&s.theme), anchor, record);
             }))

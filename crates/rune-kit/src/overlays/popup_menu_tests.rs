@@ -35,7 +35,7 @@ fn view(s: &Demo, cx: &mut Cx<Demo>) -> El {
     let k = Kit::neutral(cx.system_dark());
     let mut layer = Vec::new();
     let body = col().key("body").w_full().h_full().padding(16.0).gap(12.0)
-        .child(el().key("picker-btn").label("Theme").size(120.0, 28.0).focusable(true).on_press_tx(|s: &mut Demo, tx: &mut Tx| {
+        .child(el().key("picker-btn").label("Theme").size(120.0, 28.0).focusable(true).on_press(|s: &mut Demo, tx: &mut Tx| {
             let menu = if s.long_list {
                 let mut m = PopupMenu::new();
                 for i in 0..24 {
@@ -276,11 +276,11 @@ fn from_popup_menu_formats_keycaps_and_positions_from_start_edge_in_rtl() {
         let k = Kit::neutral(cx.system_dark());
         let mut layer = Vec::new();
         let body = col().key("body").w_full().h_full().padding(20.0)
-            .child(el().key("picker-btn").size(120.0, 28.0).focusable(true).on_press_tx(|s: &mut Demo, tx: &mut Tx| {
+            .child(el().key("picker-btn").size(120.0, 28.0).focusable(true).on_press(|s: &mut Demo, tx: &mut Tx| {
                 let menu = PopupMenu::picker([("a", "Alpha"), ("b", "Beta")], &s.theme);
                 tx.popup_menu(menu, "picker-btn", |_: &mut Demo, _, _| {});
             }))
-            .child(el().key("ctx-btn").size(120.0, 28.0).on_press_tx(|_: &mut Demo, tx: &mut Tx| {
+            .child(el().key("ctx-btn").size(120.0, 28.0).on_press(|_: &mut Demo, tx: &mut Tx| {
                 let menu = PopupMenu::new().item(PopupItem::new("reset", "Reset Zoom").key_equivalent("ctrl+alt+0".parse().unwrap()));
                 tx.popup_menu(menu, (400.0, 80.0), |_: &mut Demo, _, _| {});
             }));

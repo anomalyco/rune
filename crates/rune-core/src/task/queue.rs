@@ -7,9 +7,9 @@ use std::sync::mpsc::SendError;
 /// waiting for a message. Messages run in send order, one at a time. Use `serve` for an
 /// existing `Receiver` or a service that needs a dedicated thread.
 pub fn queue<T: Send + 'static>(name: impl Into<String>, each: impl FnMut(T) -> ControlFlow<()> + Send + 'static) -> Queue<T> {
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
     { Queue { inner: native::Inner::new(name.into(), Box::new(each)) } }
-    #[cfg(target_arch = "wasm32")]
+    #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
     {
         let (inner, rx) = std::sync::mpsc::channel();
         // Served channels on a page already share the task fibers and never park a thread.
@@ -20,9 +20,9 @@ pub fn queue<T: Send + 'static>(name: impl Into<String>, each: impl FnMut(T) -> 
 
 /// Sender returned by [`queue`]. Dropping the last sender lets pending work finish.
 pub struct Queue<T> {
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
     inner: std::sync::Arc<native::Inner<T>>,
-    #[cfg(target_arch = "wasm32")]
+    #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
     inner: std::sync::mpsc::Sender<T>,
 }
 
@@ -36,7 +36,7 @@ impl<T: Send + 'static> Queue<T> {
     pub fn send(&self, value: T) -> Result<(), SendError<T>> { self.inner.send(value) }
 }
 
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
 mod native {
     use super::*;
     use std::collections::VecDeque;

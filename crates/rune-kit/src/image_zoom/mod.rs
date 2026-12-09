@@ -317,22 +317,22 @@ struct PreviewHandlers<S> {
 impl<S: 'static> ControlsBind for PreviewHandlers<S> {
     fn zoom_out(&self, b: IconButton) -> IconButton {
         let lens = self.lens.clone();
-        b.on_press_tx(move |s: &mut S, tx: &mut Tx| lens(s).zoom_out(tx))
+        b.on_press(move |s: &mut S, tx: &mut Tx| lens(s).zoom_out(tx))
     }
 
     fn zoom_in(&self, b: IconButton) -> IconButton {
         let lens = self.lens.clone();
-        b.on_press_tx(move |s: &mut S, tx: &mut Tx| lens(s).zoom_in(tx))
+        b.on_press(move |s: &mut S, tx: &mut Tx| lens(s).zoom_in(tx))
     }
 
     fn fit(&self, b: Button) -> Button {
         let lens = self.lens.clone();
-        b.on_press_tx(move |s: &mut S, tx: &mut Tx| lens(s).fit(tx))
+        b.on_press(move |s: &mut S, tx: &mut Tx| lens(s).fit(tx))
     }
 
     fn close(&self, b: IconButton) -> IconButton {
         let close = self.close.clone();
-        b.on_press_tx(move |s: &mut S, tx: &mut Tx| if let Some(c) = &close { c(s, tx); })
+        b.on_press(move |s: &mut S, tx: &mut Tx| if let Some(c) = &close { c(s, tx); })
     }
 }
 

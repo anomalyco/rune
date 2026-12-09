@@ -3,6 +3,8 @@
 //! shader capture runs it alone by name.
 
 mod continuous_corners;
+mod field;
 mod glass;
+mod resolve;
 mod targets;
 mod unlit;

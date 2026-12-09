@@ -233,7 +233,7 @@ fn probe_view(s: &FocusProbe, _: &mut Cx<FocusProbe>) -> El {
         .key("btn")
         .size(100.0, 28.0)
         .focusable(true)
-        .on_press_tx(|s: &mut FocusProbe, tx| s.press.push(tx.text_focused()))
+        .on_press(|s: &mut FocusProbe, tx: &mut Tx| s.press.push(tx.text_focused()))
         .on_focus_change(|s: &mut FocusProbe, focused, tx| {
             s.focus_changes.push(("btn", focused, tx.text_focused()));
         })
@@ -256,7 +256,7 @@ fn probe_view(s: &FocusProbe, _: &mut Cx<FocusProbe>) -> El {
     let canvas_blur = el()
         .key("canvas_blur")
         .size(100.0, 28.0)
-        .on_press_tx(|s: &mut FocusProbe, tx| s.press.push(tx.text_focused()));
+        .on_press(|s: &mut FocusProbe, tx: &mut Tx| s.press.push(tx.text_focused()));
 
     col()
         .key("root")

@@ -1,6 +1,6 @@
 use super::*;
 use crate::render::{KIND_GLYPH, KIND_RECT};
-use crate::{Color, Cx, El, Env, GrowthSpec, Runtime, ScrollSpec, col, el, row, text};
+use crate::{Color, Cx, El, Env, GrowthSpec, Runtime, ScrollSpec, Tx, col, el, row, text};
 
 fn edges(id: NodeId, top: f64, bottom: f64) -> Option<TailEdges> {
     Some(TailEdges { id, top, bottom })
@@ -148,7 +148,7 @@ fn pinned_growth_stack_rows_and_text_stay_pixel_stable_across_reflow() {
                             .child(stack),
                     ),
             )
-            .child(el().key("resize").absolute(0.0, 0.0).size(10.0, 10.0).on_press_tx(|s: &mut St, tx| {
+            .child(el().key("resize").absolute(0.0, 0.0).size(10.0, 10.0).on_press(|s: &mut St, tx: &mut Tx| {
                 tx.instant();
                 s.pane_w = s.next_w;
             }))
@@ -219,7 +219,7 @@ fn non_growth_wrapped_column_stays_pixel_stable_across_reflow() {
                             .child(inner),
                     ),
             )
-            .child(el().key("resize").absolute(0.0, 0.0).size(10.0, 10.0).on_press_tx(|s: &mut St, tx| {
+            .child(el().key("resize").absolute(0.0, 0.0).size(10.0, 10.0).on_press(|s: &mut St, tx: &mut Tx| {
                 tx.instant();
                 s.pane_w = s.next_w;
             }))
@@ -291,7 +291,7 @@ fn sticky_top_header_stays_flush_with_viewport_top_after_reflow() {
                             .child(section),
                     ),
             )
-            .child(el().key("resize").absolute(0.0, 0.0).size(10.0, 10.0).on_press_tx(|s: &mut St, tx| {
+            .child(el().key("resize").absolute(0.0, 0.0).size(10.0, 10.0).on_press(|s: &mut St, tx: &mut Tx| {
                 tx.instant();
                 s.pane_w = s.next_w;
             }))
@@ -359,7 +359,7 @@ fn paint_keep_scroll_shift_still_hits_after_reflow_at_fractional_scales() {
                             .child(stack),
                     ),
             )
-            .child(el().key("resize").absolute(0.0, 0.0).size(10.0, 10.0).on_press_tx(|s: &mut St, tx| {
+            .child(el().key("resize").absolute(0.0, 0.0).size(10.0, 10.0).on_press(|s: &mut St, tx: &mut Tx| {
                 tx.instant();
                 s.pane_w = s.next_w;
             }))
@@ -432,7 +432,7 @@ fn detached_virtual_list_stays_pixel_stable_when_rows_above_reflow() {
                             .child(stack),
                     ),
             )
-            .child(el().key("reflow").absolute(0.0, 0.0).size(10.0, 10.0).on_press_tx(|s: &mut St, tx| {
+            .child(el().key("reflow").absolute(0.0, 0.0).size(10.0, 10.0).on_press(|s: &mut St, tx: &mut Tx| {
                 tx.instant();
                 s.top_h = s.next_h;
             }))

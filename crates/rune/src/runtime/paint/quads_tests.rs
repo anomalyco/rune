@@ -421,3 +421,58 @@ fn incomplete_or_empty_text_quads_entries_never_serve_translated_hits() {
     assert!(tq.get(empty_id, 0, layout_id, 42, [20.0, 34.0], clip, 1.0, 1.0).is_none());
     assert!(tq.get(empty_id, 0, layout_id, 42, [20.5, 30.0], clip, 1.25, 1.0).is_none());
 }
+
+#[test]
+fn text_quads_heap_gauge_tracks_insert_remove_rest_clear_and_drop() {
+    if !procwatch::gauges_enabled() {
+        return;
+    }
+    let sample = Instance {
+        rect: [20.0, 30.0, 8.0, 12.0],
+        radii: [0.0; 4],
+        fill: [1.0; 4],
+        border: [0.0; 4],
+        params: [0.0, KIND_GLYPH, 0.0, 1.0],
+        uv: [0.0, 0.0, 0.1, 0.1],
+        clip: [0.0, 0.0, 200.0, 200.0],
+        fade: [0; 4],
+    };
+    let meta = QuadMeta {
+        key: 7,
+        origin: [20.0, 30.0],
+        cull: [28.0, 42.0, 20.0, 30.0],
+        bounds: [20.0, 30.0, 28.0, 42.0],
+        margin: 40.0,
+        lead: [0.0, 0.0],
+        ltr_unindented: true,
+    };
+    let layout_id = LayoutId::default();
+    let mut tq = TextQuads::new();
+    assert_eq!(tq.gauge_bytes(), 0);
+
+    tq.insert(NodeId(1), 0, layout_id, meta, true, &[sample; 4], &[(0, 4)]);
+    let after_one = tq.gauge_bytes();
+    assert!(after_one >= tq.bytes() && after_one > 0);
+
+    tq.insert(NodeId(2), 0, layout_id, meta, true, &[sample; 16], &[(0, 16)]);
+    let after_two = tq.gauge_bytes();
+    assert!(after_two > after_one);
+
+    // Remove stashes spare buffer; `rest` drops spare and unmounted entries.
+    tq.remove(NodeId(2), 0);
+    let after_remove = tq.gauge_bytes();
+    tq.rest(|id| id == NodeId(1));
+    assert!(tq.gauge_bytes() <= after_remove);
+
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        tq.clear();
+        assert_eq!(tq.gauge_bytes(), 0);
+    }
+
+    tq.insert(NodeId(3), 0, layout_id, meta, true, &[sample; 8], &[(0, 8)]);
+    assert!(tq.gauge_bytes() > 0);
+    assert!(super::TEXT_QUADS_GAUGE.get() >= tq.gauge_bytes() as i64);
+    assert_eq!(super::TEXT_QUADS_GAUGE.kind(), procwatch::GaugeKind::Heap);
+    drop(tq);
+}

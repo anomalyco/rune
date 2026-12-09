@@ -24,6 +24,9 @@ const MAX_RECTS: usize = 8;
 /// Dirty tiles per extra thread: a handful of tiles paints faster on the calling thread than it
 /// takes to wake another.
 const TILES_PER_THREAD: usize = 24;
+/// Binned instance draws across dirty tiles per extra thread so dense localized updates (for
+/// example, a pointer move over a high-instance canvas) wake workers even with few dirty tiles.
+const INSTANCES_PER_THREAD: usize = 512;
 /// Tiles a frame must change before it's checked for a scroll.
 const MIN_SCROLL_TILES: usize = 16;
 
@@ -53,6 +56,7 @@ pub struct CpuPainter {
     marked: Vec<bool>,
     spare_bins: Bins,
     bins_scratch: BinsScratch,
+    flats: Vec<(u32, damage::Flat)>,
     redo: Vec<bool>,
     /// Bounded LRU cache of offscreen `El::cache()` layer bitmaps. Retained across `forget()`
     /// (which only invalidates the destination swap buffer, e.g. on Wayland double-buffering) and
@@ -124,6 +128,7 @@ impl CpuPainter {
             marked: Vec::new(),
             spare_bins: Bins::default(),
             bins_scratch: BinsScratch::default(),
+            flats: Vec::new(),
             redo: Vec::new(),
             layer_cache: LayerCache::default(),
         }
@@ -153,6 +158,7 @@ impl CpuPainter {
         self.flags = None;
         self.spare_bins.clear();
         self.bins_scratch.clear();
+        self.flats.clear();
         self.redo.clear();
     }
 
@@ -231,7 +237,7 @@ impl CpuPainter {
         let wide = Threads { pool: &self.pool, extra: self.pool.threads() - 1 };
         self.spare_bins.refill_with_cache(scene, &mut self.bins_scratch, Some((&mut self.layer_cache, &wide)));
         let binned = crate::time::now();
-        damage::hashes(scene, &self.spare_bins, &mut self.each, &mut self.next);
+        damage::hashes(scene, &self.spare_bins, &mut self.each, &mut self.next, &mut self.flats, &wide);
         // Pixels stay where they were only in rows as far apart as before.
         if self.stride != target.stride { self.hashes.clear(); }
         self.dirty.clear();
@@ -294,7 +300,7 @@ impl CpuPainter {
         self.stride = target.stride;
         self.resets = scene.atlas_resets;
         let hashed = crate::time::now();
-        let extra = (self.dirty.len() / TILES_PER_THREAD).min(self.pool.threads() - 1);
+        let extra = raster_extra_threads(self.pool.threads(), &self.dirty, bins);
         let mut report = raster::run_with_cache(scene, bins, target, &self.dirty, &Threads { pool: &self.pool, extra }, &Threads { pool: &self.pool, extra: self.pool.threads() - 1 }, Some(&self.layer_cache));
         let done = crate::time::now();
         report.bin_ns = super::ns(binned - start);
@@ -399,7 +405,7 @@ impl CpuPainter {
             self.hashes[t as usize] = damage::rehash(scene, bins, &self.each, t as usize);
         }
         let hashed = crate::time::now();
-        let extra = (self.dirty.len() / TILES_PER_THREAD).min(self.pool.threads() - 1);
+        let extra = raster_extra_threads(self.pool.threads(), &self.dirty, bins);
         let mut report = if self.dirty.is_empty() { Report::default() } else { raster::run_with_cache(scene, bins, target, &self.dirty, &Threads { pool: &self.pool, extra }, &Threads { pool: &self.pool, extra: self.pool.threads() - 1 }, Some(&self.layer_cache)) };
         let done = crate::time::now();
         report.raster_ns = super::ns(done - hashed);
@@ -655,6 +661,21 @@ pub(super) fn move_tiles(threads: &dyn raster::Exec, target: &mut Target<'_>, si
         }
     }
 }
+/// Extra worker threads for painting `dirty` tiles, scaling by both tile count and binned
+/// instance work while never waking more workers than `dirty.len() - 1`.
+fn raster_extra_threads(pool_threads: usize, dirty: &[u32], bins: &Bins) -> usize {
+    let max_workers = pool_threads.saturating_sub(1).min(dirty.len().saturating_sub(1));
+    if max_workers == 0 {
+        return 0;
+    }
+    let by_tiles = dirty.len() / TILES_PER_THREAD;
+    if by_tiles >= max_workers {
+        return max_workers;
+    }
+    let dirty_instances: usize = dirty.iter().map(|&t| bins.tile(t as usize).len()).sum();
+    by_tiles.max(dirty_instances / INSTANCES_PER_THREAD).min(max_workers)
+}
+
 /// The pool, with as many of its workers as the frame's damage pays for.
 struct Threads<'p> {
     pool: &'p Pool,

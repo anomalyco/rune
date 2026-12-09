@@ -69,6 +69,8 @@ impl Host {
         #[cfg(any(target_os = "windows", all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android"))))]
         self.set_desktop_frame_cap_focused(focused);
         self.observability.report_focus(focused);
+        #[cfg(target_os = "windows")]
+        if !focused { self.cancel_direct_manipulation(); }
         // Deliver independently of drawable availability, including hide/occlusion.
         self.app.window_focus(focused);
         // The key window's App takes the menu bar, so its items act in this window.

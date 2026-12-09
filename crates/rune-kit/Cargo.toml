@@ -22,10 +22,10 @@ miniz_oxide = { workspace = true, optional = true }
 skrifa = { workspace = true, optional = true }
 tiny-skia = { workspace = true, optional = true }
 
-[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+[target.'cfg(not(all(target_arch = "wasm32", target_os = "unknown")))'.dependencies]
 wasmi = { workspace = true, optional = true }
 
-[target.'cfg(target_arch = "wasm32")'.dependencies]
+[target.'cfg(all(target_arch = "wasm32", target_os = "unknown"))'.dependencies]
 js-sys = { workspace = true, optional = true }
 wasm-bindgen = { workspace = true, optional = true }
 web-sys = { workspace = true, optional = true, features = ["Blob", "BlobPropertyBag", "ErrorEvent", "MessageEvent", "Url", "Window", "Worker"] }

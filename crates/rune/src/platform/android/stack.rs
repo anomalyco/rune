@@ -19,7 +19,9 @@ use crate::windows::AnyWindowSpec;
 use super::editor::EditorSnapshot;
 #[cfg(target_os = "android")]
 use crate::Haptic;
-use crate::{ColorScheme, KeyEvent, TouchPhase};
+#[cfg(test)]
+use crate::KeyEvent;
+use crate::{ColorScheme, TouchPhase};
 
 use super::page::{AndroidPage, PageShellAction, StackEnv};
 pub(crate) use super::page::PageEntry;
@@ -28,7 +30,7 @@ use super::host::ViewBridge;
 #[cfg(target_os = "android")]
 use super::ime_window::{ImeEdit, ImeWindow, WindowSync};
 #[cfg(target_os = "android")]
-use super::input::TextInputAction;
+use super::input::{MappedKey, TextInputAction};
 #[cfg(target_os = "android")]
 use super::picker::{PickAnswer, PickStep};
 #[cfg(target_os = "android")]
@@ -262,10 +264,10 @@ impl PageStack {
     }
 
     #[cfg(target_os = "android")]
-    pub(crate) fn key_up(&mut self, ev: KeyEvent) -> bool {
+    pub(crate) fn key_up(&mut self, mapped: MappedKey) -> bool {
         let env = self.env.clone();
         let wake = self.waker.clone();
-        self.top_page_mut().is_some_and(|p| p.key_up(ev, env, &wake))
+        self.top_page_mut().is_some_and(|p| p.key_up(mapped, env, &wake))
     }
 
     #[cfg(target_os = "android")]

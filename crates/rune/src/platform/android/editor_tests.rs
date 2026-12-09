@@ -399,7 +399,7 @@ fn password_field_raises_password_keyboard_accepts_committed_text_and_drops_pree
     let done = map_editor_action(IME_ACTION_DONE).unwrap();
     assert!(apply_text_input(
         rt.core_mut(),
-        TextInputAction::KeyDown { event: done, repeat: false },
+        TextInputAction::key_down(done, false),
     ));
     rt.frame(0.016);
     assert_eq!(rt.state.submitted, ["s3cret"]);

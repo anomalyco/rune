@@ -134,7 +134,7 @@ struct PickerState {
 }
 
 fn picker_view(_: &PickerState, _: &mut Cx<PickerState>) -> El {
-    el().key("pick").size(80.0, 20.0).on_press_tx(|_: &mut PickerState, tx: &mut Tx| {
+    el().key("pick").size(80.0, 20.0).on_press(|_: &mut PickerState, tx: &mut Tx| {
         let options = FileDialogOptions { title: "Pick".into(), ..Default::default() }.filter("Text", &["txt"]);
         tx.pick_file(options, |s: &mut PickerState, res, _| s.single.push(res.map_err(|e| e.0)));
     })

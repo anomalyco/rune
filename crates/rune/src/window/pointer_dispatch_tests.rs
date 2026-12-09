@@ -3,7 +3,7 @@ use std::time::Duration;
 use super::{PointerDispatch, step_immediate_pointer_core};
 use crate::frame::clock::FrameClock;
 use crate::runtime::Runtime;
-use crate::{El, Env, Key, KeyEvent, Mods, Phase, PointerButton, TextEdit, TextStyle, TouchPhase, col, el, text_input};
+use crate::{El, Env, Key, KeyEvent, Mods, Phase, PointerButton, TextEdit, TextStyle, TouchPhase, Tx, col, el, text_input};
 
 fn step_rt<S: 'static>(
     policy: PointerDispatch,
@@ -176,7 +176,7 @@ fn immediate_policy_drains_secondary_middle_and_extra_buttons() {
         el().key("target")
             .size(160.0, 80.0)
             .pointer_buttons([PointerButton::Back])
-            .on_press_tx(|s: &mut S, tx| {
+            .on_press(|s: &mut S, tx: &mut Tx| {
                 if tx.button() == PointerButton::Back {
                     s.back += 1;
                 }
@@ -348,7 +348,7 @@ fn immediate_dispatch_surfaces_clipboard_shell_urgent_and_ime_focus_before_draw(
         col().size(300.0, 120.0).children([
             el().key("btn")
                 .size(120.0, 40.0)
-                .on_press_tx(|_: &mut TextEdit, tx| {
+                .on_press(|_: &mut TextEdit, tx: &mut Tx| {
                     tx.copy("copied-from-click");
                     tx.set_title("Clicked Title");
                     tx.request_urgent_frame();

@@ -1,11 +1,17 @@
 #[cfg(not(target_arch = "wasm32"))]
 pub(super) mod completion;
+mod external_texture;
+#[cfg(test)]
+mod external_texture_tests;
 #[cfg(any(not(target_arch = "wasm32"), feature = "web-video"))]
 mod frame;
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod frame_tests;
 mod importer;
 
+pub use external_texture::{
+    ExternalSurface, ExternalTextureColorSpace, ExternalTextureOptions, external_texture_descriptor,
+};
 pub use importer::ImportedSurface;
 pub use importer::SurfaceImporter;
 

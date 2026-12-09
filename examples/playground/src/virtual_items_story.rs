@@ -204,7 +204,7 @@ fn view(s: &VirtualItemsDemo, cx: &mut Cx<VirtualItemsDemo>) -> El {
             .focusable(true)
             .role("button")
             .label(label)
-            .on_press_tx(move |s: &mut VirtualItemsDemo, tx: &mut Tx| f(s, tx))
+            .on_press(move |s: &mut VirtualItemsDemo, tx: &mut Tx| f(s, tx))
             .child(text(label).font(type_::LABEL).color(t.text))
     };
 

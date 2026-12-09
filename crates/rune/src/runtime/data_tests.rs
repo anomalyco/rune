@@ -3,7 +3,7 @@
 
 use std::borrow::Cow;
 
-use crate::{Cx, El, Env, GrowthSpec, Runtime, ScrollSpec, col, el, memo};
+use crate::{Cx, El, Env, GrowthSpec, Runtime, ScrollSpec, Tx, col, el, memo};
 
 #[derive(Debug, PartialEq)]
 struct Folder(u32);
@@ -110,7 +110,7 @@ fn tx_element_at_delivers_data_to_its_callback() {
     let view = |_: &State, _: &mut Cx<State>| {
         col().size(200.0, 80.0)
             .child(el().key("zone").size(200.0, 40.0).data(Folder(5)))
-            .child(el().key("button").size(200.0, 40.0).on_press_tx(|_: &mut State, tx| {
+            .child(el().key("button").size(200.0, 40.0).on_press(|_: &mut State, tx: &mut Tx| {
                 tx.element_at::<State>(10.0, 10.0, |s, picked, _| {
                     s.calls += 1;
                     s.seen = picked.and_then(|p| p.data::<Folder>().map(|f| f.0));

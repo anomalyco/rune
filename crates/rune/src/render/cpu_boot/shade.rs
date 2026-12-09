@@ -78,6 +78,7 @@ fn ramp_stops(d: f32, fade: f32, ts: [f32; 4], ys: [f32; 4]) -> f32 {
 #[derive(Clone, Copy)]
 pub(super) struct Clip {
     pub rect: [f32; 4],
+    plain: bool,
     fade: [f32; 4],
     offset: [f32; 4],
     is_stops: [bool; 4],
@@ -87,12 +88,26 @@ pub(super) struct Clip {
 }
 
 impl Clip {
+    #[inline]
     pub(super) fn of(i: &Instance) -> Clip {
         Self::of_stops(i, [0.0; 2])
     }
 
+    #[inline]
     pub(super) fn of_stops(i: &Instance, stops: [f32; 2]) -> Clip {
         let f = i.fade;
+        if f == [0; 4] {
+            return Clip {
+                rect: i.clip,
+                plain: true,
+                fade: [0.0; 4],
+                offset: [0.0; 4],
+                is_stops: [false; 4],
+                ts: [0.0, 0.0, 0.0, 1.0],
+                ys: [0.0, 0.0, 0.0, 1.0],
+                radii: None,
+            };
+        }
         let half = |w: u32, hi: bool| crate::render::f16_bits_to_f32((if hi { w >> 16 } else { w }) as u16);
         let (ts, ys) = if (f[2] & 0x8080_8080) != 0 {
             let lo = (stops[0] + 0.5) as u32;
@@ -106,6 +121,7 @@ impl Clip {
         };
         Clip {
             rect: i.clip,
+            plain: false,
             fade: [half(f[0], false), half(f[0], true), half(f[1], false), half(f[1], true)],
             offset: std::array::from_fn(|e| ((f[2] >> (e * 8)) & 0x7f) as f32 / 127.0),
             is_stops: std::array::from_fn(|e| ((f[2] >> (e * 8)) & 0x80) != 0),
@@ -116,8 +132,15 @@ impl Clip {
     }
 
     /// `clip_alpha_stops`.
+    #[inline]
     pub(super) fn alpha(&self, p: [f32; 2]) -> f32 {
         let c = self.rect;
+        if self.plain {
+            return clamp01(p[0] - c[0] + 0.5)
+                * clamp01(p[1] - c[1] + 0.5)
+                * clamp01(c[2] - p[0] + 0.5)
+                * clamp01(c[3] - p[1] + 0.5);
+        }
         let hard = [p[0] - c[0], p[1] - c[1], c[2] - p[0], c[3] - p[1]];
         let mut alpha = 1.0;
         #[allow(clippy::needless_range_loop, reason = "one index reads four parallel edge channels together")]
@@ -145,7 +168,9 @@ impl Clip {
 
     /// How far in from each edge (`[left, top, right, bottom]`) the clip is whole: a hard edge
     /// half a pixel, a soft one its whole fade.
+    #[inline]
     pub(super) fn inset(&self) -> [f32; 4] {
+        if self.plain { return [0.5; 4]; }
         std::array::from_fn(|e| if self.offset[e] >= 1.0 || self.fade[e] == 0.0 { 0.5 } else { self.fade[e].abs().max(0.5) })
     }
 }
@@ -675,7 +700,12 @@ pub(super) fn image(i: &Instance, page: &super::Image<'_>, p: [f32; 2]) -> [f32;
     let flags = if i.params[2].is_finite() { (i.params[2].max(0.0) + 0.5) as u32 } else { 0 };
     let pm = (flags & shader_consts::IMAGE_FLAG_PREMULTIPLIED) != 0;
     let tinted = (flags & shader_consts::IMAGE_FLAG_TINT) != 0;
-    let nearest = (flags & shader_consts::IMAGE_FLAG_NEAREST) != 0;
+    let pixel_centred = p[0].is_finite()
+        && p[1].is_finite()
+        && (p[0] - 0.5) == (p[0] - 0.5).floor()
+        && (p[1] - 0.5) == (p[1] - 0.5).floor();
+    let nearest = (flags & shader_consts::IMAGE_FLAG_NEAREST) != 0
+        || (pixel_centred && crate::render::upload::is_unit_aligned_image(i));
     let display_p3 = (flags & shader_consts::IMAGE_FLAG_DISPLAY_P3) != 0;
     let wrap = if i.params[3].is_finite() { (i.params[3].max(0.0) + 0.5) as u32 } else { 0 };
     let c = if wrap <= 1 {

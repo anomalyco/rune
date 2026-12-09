@@ -10,8 +10,9 @@ use crate::runtime::{AppDriver, RuntimeCore};
 use crate::time::Instant;
 use crate::window::Missed;
 
-/// Consecutive lost/outdated drawable frames an embedded layer retries before stopping its
-/// display-link `animating` signal until a resize or a drawn frame clears the run.
+/// Consecutive transient (`Missed::Outdated` or `Missed::Timeout`) drawable frames an embedded
+/// layer retries before stopping its display-link `animating` signal until a resize or a drawn
+/// frame clears the run.
 pub(crate) const EMBED_MAX_LOST_RETRIES: u8 = 5;
 
 /// Health of an embedded layer's drawable acquisition across frames.
@@ -39,11 +40,14 @@ impl EmbedSurfaceHealth {
                 *self = Self::Ready;
                 false
             }
-            (Self::Ready, EmbedSurfaceEvent::Missed(Missed::Outdated)) => {
+            (Self::Ready, EmbedSurfaceEvent::Missed(Missed::Outdated | Missed::Timeout)) => {
                 *self = Self::Retrying { failures: 1 };
                 true
             }
-            (Self::Retrying { failures }, EmbedSurfaceEvent::Missed(Missed::Outdated)) => {
+            (
+                Self::Retrying { failures },
+                EmbedSurfaceEvent::Missed(Missed::Outdated | Missed::Timeout),
+            ) => {
                 let next = failures.saturating_add(1);
                 if next >= EMBED_MAX_LOST_RETRIES {
                     *self = Self::GaveUp;
@@ -57,7 +61,8 @@ impl EmbedSurfaceHealth {
                 *self = Self::GaveUp;
                 false
             }
-            (_, EmbedSurfaceEvent::Missed(_)) => false,
+            (Self::GaveUp, EmbedSurfaceEvent::Missed(Missed::Outdated | Missed::Timeout))
+            | (_, EmbedSurfaceEvent::Missed(Missed::Occluded)) => false,
         }
     }
 }
@@ -654,3 +659,7 @@ pub(super) fn settle_embed_copy_src(
 #[cfg(test)]
 #[path = "embed_frame_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "embed_frame_timeout_tests.rs"]
+mod timeout_tests;

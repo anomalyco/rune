@@ -18,6 +18,10 @@ use winit::window::Window;
 
 mod controller;
 mod dispatch;
+mod input;
+#[cfg(test)]
+mod input_wire_tests;
+mod keymap;
 mod types;
 
 use controller::DisplayPopups;

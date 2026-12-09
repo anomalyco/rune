@@ -31,13 +31,11 @@ fn default_policy_is_memory_usage() {
     assert_manual_range(to_wgpu_hints(&GpuMemoryPolicy::default()), MEMORY_USAGE_BLOCK_SIZE);
     // Keep device and derived host bounds (half device, clamped to 4..=256 MiB) aligned to 4 MiB
     // so gpu-allocator neither rounds up nor logs alignment warnings.
-    assert_eq!(MEMORY_USAGE_BLOCK_SIZE, (4 * MIB)..(16 * MIB));
-    for bound in [
-        MEMORY_USAGE_BLOCK_SIZE.start,
-        MEMORY_USAGE_BLOCK_SIZE.end,
-        (MEMORY_USAGE_BLOCK_SIZE.start / 2).clamp(4 * MIB, 256 * MIB),
-        (MEMORY_USAGE_BLOCK_SIZE.end / 2).clamp(4 * MIB, 256 * MIB),
-    ] {
+    assert_eq!(MEMORY_USAGE_BLOCK_SIZE, (4 * MIB)..(8 * MIB));
+    let host_start = (MEMORY_USAGE_BLOCK_SIZE.start / 2).clamp(4 * MIB, 256 * MIB);
+    let host_end = (MEMORY_USAGE_BLOCK_SIZE.end / 2).clamp(4 * MIB, 256 * MIB);
+    assert_eq!(host_start..host_end, (4 * MIB)..(4 * MIB));
+    for bound in [MEMORY_USAGE_BLOCK_SIZE.start, MEMORY_USAGE_BLOCK_SIZE.end, host_start, host_end] {
         assert_eq!(bound % (4 * MIB), 0, "bound {bound} must be a 4 MiB multiple");
         assert!((4 * MIB..=256 * MIB).contains(&bound));
     }
@@ -48,8 +46,8 @@ fn converts_performance_memory_usage_and_manual_ranges() {
     assert_manual_range(to_wgpu_hints(&GpuMemoryPolicy::MemoryUsage), MEMORY_USAGE_BLOCK_SIZE);
     assert!(matches!(to_wgpu_hints(&GpuMemoryPolicy::Performance), wgpu::MemoryHints::Performance));
     assert_manual_range(
-        to_wgpu_hints(&GpuMemoryPolicy::Manual { block_size: (4 * MIB)..(8 * MIB) }),
-        (4 * MIB)..(8 * MIB),
+        to_wgpu_hints(&GpuMemoryPolicy::Manual { block_size: (4 * MIB)..(16 * MIB) }),
+        (4 * MIB)..(16 * MIB),
     );
     // Fixed-size block range (equal start and end) is preserved.
     assert_manual_range(
@@ -101,10 +99,10 @@ fn choose_updates_current_and_reports_effective_changes() {
     assert!(matches!(wgpu_hints(), wgpu::MemoryHints::Performance));
     assert!(!choose(GpuMemoryPolicy::Performance));
 
-    let manual = GpuMemoryPolicy::Manual { block_size: (4 * MIB)..(8 * MIB) };
+    let manual = GpuMemoryPolicy::Manual { block_size: (4 * MIB)..(16 * MIB) };
     assert!(choose(manual.clone()));
     assert_eq!(current(), manual);
-    assert_manual_range(wgpu_hints(), (4 * MIB)..(8 * MIB));
+    assert_manual_range(wgpu_hints(), (4 * MIB)..(16 * MIB));
     assert!(!choose(manual));
 
     // Degenerate ranges that normalize to the same effective hints do not report a change.

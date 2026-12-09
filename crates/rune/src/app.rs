@@ -366,7 +366,8 @@ impl<S: 'static> App<S> {
     /// Bare specs preserve primary-display edge placement and never request key focus;
     /// `OverlaySpec::options` selects displays, placement and native input policy.
     /// Uses this app's fonts and font smoothing (`OverlaySpec::font_smoothing` overrides it).
-    /// Headless runs don't draw overlays.
+    /// Headless runs host overlays under `spec.name` (listed by `--list-windows`,
+    /// selectable with `--window` and script `"window"`, and composited on `--desktop`).
     pub fn overlay<T: 'static>(&mut self, spec: crate::OverlaySpec<T>, state: T) -> crate::overlay::OverlayHandle<T> {
         #[cfg(not(target_arch = "wasm32"))]
         {
@@ -399,6 +400,14 @@ impl<S: 'static> App<S> {
             self.has_overlays = true;
             crate::overlay::OverlayHandle::disconnected()
         }
+    }
+
+    #[cfg_attr(not(any(feature = "tooling", debug_assertions)), allow(dead_code))]
+    pub(crate) fn has_pending_headless_overlays(&self) -> bool {
+        #[cfg(not(target_arch = "wasm32"))]
+        { !self.overlays.is_empty() || self.shared.core.has_overlays() }
+        #[cfg(target_arch = "wasm32")]
+        false
     }
 
     /// Adds an ordinary window with its own state type to this app's event loop, such as a

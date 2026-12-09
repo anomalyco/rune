@@ -438,7 +438,7 @@ impl ImeWindow {
             base.text.replace_range(a..b, "");
             base.selection = a..a;
             self.phase = WindowPhase::Committed(base);
-            vec![TextInputAction::KeyDown { event: KeyEvent::from(Key::Backspace), repeat: false }]
+            vec![TextInputAction::key_down(KeyEvent::from(Key::Backspace), false)]
         } else {
             base.selection = a..a;
             self.phase = WindowPhase::Committed(base);
@@ -646,10 +646,7 @@ impl ImeWindow {
             (ds, eb, de, ea)
         };
 
-        let backspace = || TextInputAction::KeyDown {
-            event: KeyEvent::from(Key::Backspace),
-            repeat: false,
-        };
+        let backspace = || TextInputAction::key_down(KeyEvent::from(Key::Backspace), false);
 
         if sel_start == sel_end {
             // Collapsed caret: merge before+after inside the window into one single range delete.

@@ -217,6 +217,7 @@ impl Host {
                     native.materials.teardown(native.mode.handover_mut());
                 }
                 w.native.drop_target = None;
+                w.native.direct_manipulation = None;
                 self.menus.detach_window();
                 crate::platform::win32::destroy_window_now(&w.window);
                 crate::marks::mark("window.destroyed");

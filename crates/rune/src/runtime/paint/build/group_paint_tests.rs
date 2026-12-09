@@ -191,7 +191,7 @@ fn split_button_pattern_and_state_precedence() {
                         .focus_border(focus_b)
                         .hover_motion(Anim::INSTANT, Anim::INSTANT)
                         .press_motion(Anim::INSTANT, Anim::INSTANT)
-                        .on_press_tx(|_: &mut (), tx| tx.live_only()),
+                        .on_press(|_: &mut (), tx: &mut Tx| tx.live_only()),
                 )
                 .child(
                     el().key("divider")
@@ -209,7 +209,7 @@ fn split_button_pattern_and_state_precedence() {
                         .border_sides([1.0, 1.0, 1.0, 0.0], Color::TRANSPARENT)
                         .group_border(frame_c)
                         .hover_motion(Anim::INSTANT, Anim::INSTANT)
-                        .on_press_tx(|_: &mut (), tx| tx.live_only()),
+                        .on_press(|_: &mut (), tx: &mut Tx| tx.live_only()),
                 ),
         )
     }

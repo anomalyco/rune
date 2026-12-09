@@ -1,4 +1,4 @@
-use crate::{Cx, El, Env, Key, KeyEvent, Mods, Runtime, col, el};
+use crate::{Cx, El, Env, Key, KeyEvent, Mods, Runtime, Tx, col, el};
 
 fn button(key: &str) -> El {
     el().key(key).size(120.0, 30.0).role("button").label(key).focusable(true)
@@ -695,7 +695,7 @@ fn modal_replacing_modal_in_same_commit_returns_focus_to_original_opener() {
                 root = root.child(
                     col().key("modal-a").size(200.0, 120.0).role("menu")
                         .modal(true, |s: &mut S| s.active = Active::None)
-                        .child(button("pick").on_press_tx(|s: &mut S, tx| {
+                        .child(button("pick").on_press(|s: &mut S, tx: &mut Tx| {
                             s.active = Active::B;
                             match s.mode {
                                 Mode::SelfFocusField => s.field.focused = true,

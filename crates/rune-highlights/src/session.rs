@@ -2,7 +2,7 @@
 //! line-table live tokenizer (translated to safe Rust at build time from `vendor/highlights.wasm`).
 //!
 //! Unlike one-shot [`Highlighter::highlight`](crate::Highlighter::highlight) (which re-lexes the
-//! entire buffer) or streaming [`Stream`](crate::Stream) (append-only), [`HighlightSession`]
+//! entire buffer), [`HighlightSession`]
 //! supports documents of arbitrary size with no `128 KiB` cutoff, incremental single and batched
 //! edits with early lexer-state convergence, bounded per-step work prioritizing the visible
 //! viewport (including sub-line preemption on very long lines), original line-ending preservation

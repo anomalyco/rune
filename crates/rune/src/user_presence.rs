@@ -310,7 +310,7 @@ impl Tx {
     /// # use rune::{Tx, UserPresenceError, UserPresenceOptions, el};
     /// # struct App { unlocked: bool, needs_enroll: bool }
     /// # let _ = el()
-    /// .on_press_tx(|_: &mut App, tx: &mut Tx| {
+    /// .on_press(|_: &mut App, tx: &mut Tx| {
     ///     let opts = UserPresenceOptions::new("Unlock the vault");
     ///     tx.request_user_presence(opts, |s: &mut App, result, _| match result {
     ///         Ok(()) => s.unlocked = true,

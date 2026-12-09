@@ -308,7 +308,7 @@ fn button(key: &'static str, label: &str, f: impl Fn(&mut State, &mut Tx) + 'sta
     let t = tok::theme(true);
     row().key(key).role("button").padding(space::S2).radius(radius::MD).fill(t.card).border(1.0, t.card_border)
         .child(text(label).font(type_::LABEL).color(t.text))
-        .on_press_tx(f)
+        .on_press(f)
 }
 
 fn swatch_button(key: &'static str, label: &'static str, code: &'static str, active: bool) -> El {

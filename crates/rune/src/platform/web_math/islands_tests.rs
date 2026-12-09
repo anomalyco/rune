@@ -2,7 +2,7 @@ use std::cell::Cell;
 use std::rc::Rc;
 use std::sync::Arc;
 
-use crate::{App, AppSpec, Cx, El, Env, WebIsland, col, el, text};
+use crate::{App, AppSpec, Cx, El, Env, Tx, WebIsland, col, el, text};
 use super::{IslandRegistry, SharedIslandDefaults, SharedIslandRuntime};
 
 #[derive(Default)]
@@ -29,7 +29,7 @@ fn list_view(s: &CounterState, _cx: &mut Cx<CounterState>) -> El {
             el().key("live-btn")
                 .w(120.0)
                 .h(40.0)
-                .on_press_tx::<CounterState>(|state, tx| {
+                .on_press(|state: &mut CounterState, tx: &mut Tx| {
                     state.live_moves += 1;
                     tx.live_only();
                 })
@@ -262,7 +262,7 @@ fn shared_web_island_exposes_canvas_id_as_window_key() {
         el().key(format!("island-{key}"))
             .w(120.0)
             .h(40.0)
-            .on_press_tx(|s: &mut KeyState, tx: &mut crate::Tx| {
+            .on_press(|s: &mut KeyState, tx: &mut crate::Tx| {
                 s.press_key = tx.window_key().map(str::to_owned);
             })
     }
@@ -337,7 +337,7 @@ fn local_only_handler_el_poll_update_and_focus_in_island_a_do_not_dirty_island_b
             el().key("tx-local-btn")
                 .w(120.0)
                 .h(30.0)
-                .on_press_tx::<LocalState>(|st, tx| {
+                .on_press(|st: &mut LocalState, tx: &mut Tx| {
                     st.local_clicks += 1;
                     tx.local_only();
                 })

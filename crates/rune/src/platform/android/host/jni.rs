@@ -17,12 +17,12 @@ use jni_sys::{
 
 use crate::platform::android::bridge::{self, jni_clear_exception, jni_guard, jni_method};
 use crate::platform::android::ime_window::{ImeEdit, ImeWindow};
-use crate::platform::android::input::{self, TextInputAction};
+use crate::platform::android::input::{self, MappedKey, TextInputAction};
 use crate::platform::android::machine::Event;
 use crate::platform::android::picker::PickAnswer;
 use crate::platform::android::selection::{self, Presentation};
 use crate::platform::android::{a11y, document, haptics, links, logcat, presence_jni, selection_jni};
-use crate::{Key, KeyEvent};
+use crate::Key;
 
 use super::emit::dispatch;
 use super::selection::step_selection;
@@ -220,13 +220,13 @@ pub(crate) fn query_ime_window<R>(f: impl FnOnce(&ImeWindow) -> R) -> Option<R> 
     })
 }
 
-pub(crate) fn deliver_key_up(env: *mut JNIEnv, event: KeyEvent) -> bool {
+pub(crate) fn deliver_key_up(env: *mut JNIEnv, mapped: MappedKey) -> bool {
     let (consumed, needs_frame) = HOST.with(|slot| {
         let mut borrow = slot.borrow_mut();
         let Some(host) = borrow.as_mut() else { return (false, false) };
         if host.state.destroyed { return (false, false) };
-        if matches!(event.key, Key::Media(_)) && !host.stack.media_keys() { return (false, false); }
-        (true, host.stack.key_up(event))
+        if matches!(mapped.event.key, Key::Media(_)) && !host.stack.media_keys() { return (false, false); }
+        (true, host.stack.key_up(mapped))
     });
     if needs_frame { let _ = dispatch(env, ptr::null_mut(), Event::Wake, ptr::null_mut()); }
     consumed

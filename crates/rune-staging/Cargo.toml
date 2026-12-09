@@ -9,7 +9,7 @@ description = "Per-frame GPU uploads through reused staging memory, shared by Ru
 [dependencies]
 wgpu = { workspace = true, features = ["std", "parking_lot", "wgsl"] }
 
-[target.'cfg(target_arch = "wasm32")'.dependencies]
+[target.'cfg(all(target_arch = "wasm32", target_os = "unknown"))'.dependencies]
 wgpu = { workspace = true, features = ["webgpu"] }
 
 [target.'cfg(target_vendor = "apple")'.dependencies]

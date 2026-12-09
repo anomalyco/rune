@@ -12,7 +12,7 @@ struct App {
 }
 
 fn view(_: &App, _: &mut Cx<App>) -> El {
-    el().key("share").size(80.0, 20.0).on_press_tx(|s: &mut App, tx: &mut Tx| {
+    el().key("share").size(80.0, 20.0).on_press(|s: &mut App, tx: &mut Tx| {
         tx.share(s.share.clone(), "share", |s: &mut App, result, _| s.heard.push(result));
     })
 }

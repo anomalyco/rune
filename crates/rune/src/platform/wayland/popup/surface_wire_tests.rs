@@ -604,7 +604,7 @@ fn fractional_scale_rejected_without_viewporter_and_exact_with_viewporter() -> s
     // While `wl_surface.frame` is unanswered, a second commit defers without stalling or calling WSI.
     assert_eq!(
         present_frame(p2, k_vp, 180.0, 120.0, 2.0, rt.core_mut()),
-        Ok(PresentOutcome::Deferred)
+        Ok(PresentOutcome::DeferredForFrameCallback)
     );
     comp2
         .cmd_tx

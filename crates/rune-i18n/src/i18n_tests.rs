@@ -413,8 +413,8 @@ fn invalidate_refreshes_lazy_loaded_locale_and_cross_thread_switch() {
     assert_eq!(after_load, "Bonjour");
     assert!(!reads2.changed());
 
-    // A locale switch performed on another thread bumps the atomic revision; calling
-    // `invalidate` on the UI thread propagates that change to this thread's reactive scopes.
+    // A locale switch performed on another thread bumps the atomic revision and immediately
+    // invalidates reactive scopes on this thread without needing a follow-up `invalidate`.
     let rev_before_thread = SHARED.locale_revision();
     std::thread::spawn(|| {
         assert!(SHARED.set_locale(0));
@@ -423,7 +423,6 @@ fn invalidate_refreshes_lazy_loaded_locale_and_cross_thread_switch() {
     .expect("worker thread join");
     assert_eq!(SHARED.locale_untracked(), 0);
     assert_eq!(SHARED.locale_revision(), rev_before_thread + 1);
-    SHARED.invalidate();
     assert!(reads2.changed());
     assert_eq!(SHARED.text(greeting), "Hello");
 }

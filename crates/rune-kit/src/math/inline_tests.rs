@@ -18,14 +18,14 @@ fn documents_with_any_delimiter_may_have_math() {
     assert!(!may_have_math("plain text, no math"));
 }
 
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
 fn raster(tex: &str) -> raster::Rasterized {
     let bytes = eval_wire_for_proof(tex).expect("renders");
     let dl = wire::decode(&bytes).expect("decodes");
     raster::rasterize(&dl, 14.0, Color::WHITE, 2.0).expect("rasterizes")
 }
 
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
 #[test]
 fn inline_math_stands_on_a_baseline_inside_its_bitmap_and_text_style_is_shorter() {
     for tex in ["\\textstyle e^x", "\\textstyle z_i", "\\textstyle \\frac{e^{z_i}}{\\sum_j e^{z_j}}"] {

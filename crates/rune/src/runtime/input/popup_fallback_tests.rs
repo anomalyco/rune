@@ -103,11 +103,11 @@ fn fallback_handles_point_key_layout_wait_zoom_submenus_invalid_ids_and_stale_re
     fn view(s: &S, cx: &mut Cx<S>) -> El {
         cx.zoom(1.25);
         col().size(400.0, 240.0)
-            .child(el().key("btn").absolute(20.0, 30.0).size(100.0, 28.0).on_press_tx(|_: &mut S, tx: &mut Tx| {
+            .child(el().key("btn").absolute(20.0, 30.0).size(100.0, 28.0).on_press(|_: &mut S, tx: &mut Tx| {
                 let menu = PopupMenu::picker([("system", "System"), ("dark", "Dark")], "system");
                 tx.popup_menu(menu, "btn", |s: &mut S, picked, _| s.picks.push(picked.map(str::to_owned)));
             }))
-            .child(el().key("spawn").absolute(140.0, 30.0).size(80.0, 28.0).on_press_tx(|s: &mut S, tx: &mut Tx| {
+            .child(el().key("spawn").absolute(140.0, 30.0).size(80.0, 28.0).on_press(|s: &mut S, tx: &mut Tx| {
                 s.show_extra = true;
                 let menu = PopupMenu::new().item(PopupItem::new("go", "Go"));
                 tx.popup_menu(menu, "extra", |s: &mut S, picked, _| s.picks.push(picked.map(str::to_owned)));
@@ -272,7 +272,7 @@ fn selection_menu_and_field_menu_route_through_on_popup_menu_while_on_field_menu
             for entry in req.menu().entries() {
                 if let PopupEntry::Item(item) = entry {
                     let id = item.id().to_owned();
-                    surface = surface.child(el().key(format!("pm-{id}")).size(120.0, 24.0).focusable(item.is_enabled()).on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                    surface = surface.child(el().key(format!("pm-{id}")).size(120.0, 24.0).focusable(item.is_enabled()).on_press(move |s: &mut S, tx: &mut Tx| {
                         s.popup_menu = None;
                         tx.resolve_popup_menu(Some(&id));
                     }));
@@ -455,7 +455,7 @@ fn a_click_on_a_fallback_menu_item_fires_across_frames_and_a_native_menu_still_t
             tx.popup_menu(menu, p, |s: &mut S, picked, _| s.picks.push(picked.map(str::to_owned)));
         });
         // Stands in for the app's drawn menu (rune-kit's `Menu::from_popup_menu`): its item resolves the request.
-        let item = el().key("item-b").absolute(100.0, 100.0).size(80.0, 24.0).on_press_tx(|s: &mut S, tx: &mut Tx| {
+        let item = el().key("item-b").absolute(100.0, 100.0).size(80.0, 24.0).on_press(|s: &mut S, tx: &mut Tx| {
             s.presses += 1;
             s.request = None;
             tx.resolve_popup_menu(Some("b"));

@@ -744,7 +744,7 @@ impl El {
         self
     }
     /// A non-momentum wheel event on this layer (a non-modal overlay's outside-press scrim) runs
-    /// its [`El::on_press`] / [`El::on_press_tx`] callback and, once this layer unmounts,
+    /// its [`El::on_press`] callback and, once this layer unmounts,
     /// forwards the wheel event to what lies beneath — matching [`El::modal_wheel_outside`] for
     /// non-modal popovers and popup lists without trapping focus or making the background inert.
     ///

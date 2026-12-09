@@ -1,7 +1,7 @@
 //! Standalone inline [`Link`] control (`role("link")`, pointer cursor, accent ink,
-//! underline-on-hover, focus ring, optional icons, `href` / `on_press` / `on_press_tx`).
+//! underline-on-hover, focus ring, optional icons, `href` / `on_press`).
 
-use rune::{Color, Cursor, El, Icon, Span, TextStyle, Tx, el, icon, row, text};
+use rune::{Color, Cursor, El, Icon, IntoPressHandler, Span, TextStyle, el, icon, row, text};
 
 use crate::{Acts, ControlSize, Kit, State, nonblank};
 
@@ -40,7 +40,7 @@ enum Slot {
 ///
 /// Renders `role("link")` with [`Cursor::Pointer`], accent ink, underline on hover/focus, and
 /// keyboard activation on Enter and Space. Set [`Self::href`] to open a URL and emit a real
-/// `<a href>` in the web mirror, or attach [`Self::on_press`] / [`Self::on_press_tx`] for in-app
+/// `<a href>` in the web mirror, or attach [`Self::on_press`] for in-app
 /// navigation (attaching both keeps the URL metadata while running the press handler).
 ///
 /// ```
@@ -144,7 +144,7 @@ impl Link {
     }
 
     /// Sets a destination URL via [`El::href`]: pressing opens the URL unless [`Self::on_press`]
-    /// or [`Self::on_press_tx`] overrides the press handler, and the web mirror exposes `<a href>`.
+    /// overrides the press handler, and the web mirror exposes `<a href>`.
     pub fn href(mut self, url: impl Into<String>) -> Self {
         self.href = Some(url.into());
         self
@@ -164,15 +164,9 @@ impl Link {
 
     crate::controls::state_setters!();
 
-    /// Attaches a state-typed press handler (dropped when disabled).
-    pub fn on_press<S: 'static>(mut self, f: impl Fn(&mut S) + 'static) -> Self {
-        self.acts.press(f);
-        self
-    }
-
-    /// Attaches a state-typed press handler receiving [`Tx`] (dropped when disabled).
-    pub fn on_press_tx<S: 'static>(mut self, f: impl Fn(&mut S, &mut Tx) + 'static) -> Self {
-        self.acts.press_tx(f);
+    /// Attaches a press handler accepting any [`IntoPressHandler`] (dropped when disabled).
+    pub fn on_press<M>(mut self, handler: impl IntoPressHandler<M>) -> Self {
+        self.acts.press_handler(handler.into_tx_handler());
         self
     }
 

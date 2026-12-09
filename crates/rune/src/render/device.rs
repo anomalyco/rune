@@ -376,7 +376,7 @@ impl Gpu {
             required_features,
             required_limits,
             experimental_features,
-            // Defaults to `MemoryUsage` (4..16 MiB device, 4..8 MiB host blocks via `Manual`,
+            // Defaults to `MemoryUsage` (4..8 MiB device, 4..4 MiB host blocks via `Manual`,
             // tighter than wgpu's 8..64 MiB / 4..32 MiB preset and `Performance`'s 128..256 MiB /
             // 64..128 MiB blocks). Callers can override at startup via `App::gpu_memory_policy`
             // or `set_gpu_memory_policy`.

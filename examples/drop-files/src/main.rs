@@ -116,7 +116,7 @@ fn action_button(key: String, label: &str, accessible: String, path: PathBuf, ac
         .px(space::S2).py(space::S1).radius(radius::SM)
         .fill(t.card).border(1.0, t.card_border)
         .child(text(label).font(type_::LABEL).color(t.text))
-        .on_press_tx(move |s: &mut State, tx| trigger_path(s, tx, &path, action))
+        .on_press(move |s: &mut State, tx: &mut Tx| trigger_path(s, tx, &path, action))
 }
 
 fn file_row(index: usize, path: &Path) -> El {
@@ -198,7 +198,7 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
         .px(space::S3).py(space::S2).radius(radius::MD)
         .fill(t.card).border(1.0, t.card_border).hover(t.hover).press(t.press).cursor(Cursor::Pointer)
         .child(text("Open multiple files").font(type_::LABEL).color(t.text))
-        .on_press_tx(|_: &mut State, tx: &mut Tx| {
+        .on_press(|_: &mut State, tx: &mut Tx| {
             let options = FileDialogOptions { title: "Open files".into(), ..Default::default() };
             tx.open_files(options, |s: &mut State, result, _| match result {
                 Ok(Some(files)) => picked(s, files),

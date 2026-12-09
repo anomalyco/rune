@@ -2,7 +2,7 @@
 use std::{cell::Cell, rc::Rc};
 
 use rune::{
-    App, AppHandle, AppSpec, Cx, Drag, El, Key, Phase, PhysicalInput, ScrollPos, TextEdit, col, el,
+    App, AppHandle, AppSpec, Cx, Drag, El, Key, Phase, PhysicalInput, ScrollPos, TextEdit, Tx, col, el,
     row, text, text_input, tok,
 };
 use wasm_bindgen::prelude::*;
@@ -180,10 +180,10 @@ fn audit_view(s: &Audit, cx: &mut Cx<Audit>) -> El {
         .on_key_up(|s: &mut Audit, ev, _| { s.key_ups.push(format!("{:?}", ev.key)); true })
         .child(
             row().h(60.0)
-                .child(el().key("left").size(120.0, 60.0).on_press_tx(|s: &mut Audit, tx| {
+                .child(el().key("left").size(120.0, 60.0).on_press(|s: &mut Audit, tx: &mut Tx| {
                     s.clicks.push(format!(r#"{{"target":"left","mods":{}}}"#, mods_json(tx.mods())));
                 }))
-                .child(el().key("right").size(120.0, 60.0).on_press_tx(|s: &mut Audit, tx| {
+                .child(el().key("right").size(120.0, 60.0).on_press(|s: &mut Audit, tx: &mut Tx| {
                     s.clicks.push(format!(r#"{{"target":"right","mods":{}}}"#, mods_json(tx.mods())));
                 })),
         )

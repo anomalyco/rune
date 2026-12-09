@@ -99,7 +99,7 @@ impl crate::Tx {
     /// use std::path::Path;
     /// use rune::{el, Tx};
     ///
-    /// let _ = el().on_press_tx(|_: &mut (), tx: &mut Tx| {
+    /// let _ = el().on_press(|_: &mut (), tx: &mut Tx| {
     ///     let _ = tx.open_path(Path::new("/tmp/notes.txt"));
     /// });
     /// ```
@@ -119,7 +119,7 @@ impl crate::Tx {
     /// use std::path::Path;
     /// use rune::{el, Tx};
     ///
-    /// let _ = el().on_press_tx(|_: &mut (), tx: &mut Tx| {
+    /// let _ = el().on_press(|_: &mut (), tx: &mut Tx| {
     ///     let _ = tx.reveal_path(Path::new("/tmp/notes.txt"));
     /// });
     /// ```

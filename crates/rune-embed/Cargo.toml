@@ -1,0 +1,30 @@
+[package]
+name = "rune-embed"
+version = "0.0.1"
+edition.workspace = true
+license.workspace = true
+description = "External-runtime embedding API for driving a retained Rune element tree via incremental patches, controlled text inputs, events, and layout rects on desktop and web."
+autotests = false
+
+[features]
+default = ["json"]
+# JSON wire encoding/decoding for trees, incremental patches, events, and NDJSON commands.
+json = ["dep:serde", "dep:serde_json"]
+# Browser `wasm-bindgen` bindings (`JsEmbedHost`) on `wasm32-unknown-unknown`.
+wasm = ["json", "dep:js-sys", "dep:wasm-bindgen"]
+
+[dependencies]
+rune = { workspace = true }
+rustc-hash = { workspace = true }
+serde = { workspace = true, features = ["derive"], optional = true }
+serde_json = { workspace = true, optional = true }
+
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+js-sys = { workspace = true, optional = true }
+wasm-bindgen = { workspace = true, optional = true }
+
+[dev-dependencies]
+rune = { workspace = true, default-features = true }
+
+[lints]
+workspace = true

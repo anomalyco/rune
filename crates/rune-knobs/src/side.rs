@@ -218,7 +218,7 @@ fn filter<S: 'static>(k: &Knobs, groups: &'static [Group], st: Style, lens: fn(&
         r = r.child(el().key("knobs-filter-field").grow(1.0).min_w(0.0).h_full().center_y().focus_return("knobs-panel").child(field));
     } else {
         r = r
-            .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+            .on_press(move |s: &mut S, tx: &mut Tx| {
                 tx.instant();
                 let k = lens(s);
                 k.kbd = true;

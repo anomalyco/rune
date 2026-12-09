@@ -57,8 +57,9 @@ pub(crate) use sync::{HideSync, SyncPoll};
 #[cfg_attr(wayland_only, allow(unused_imports))]
 pub(crate) use watch::Watch;
 use keymap::{key_event, key_modifier_state, key_mods, read_keymap_fd, unmodified_text};
+pub(crate) use keymap::{modifier_keysym, named_keysym};
 #[cfg(test)]
-use keymap::{feed_compose, modifier_keysym, named_keysym};
+use keymap::feed_compose;
 
 pub(crate) enum Input {
     Move(f32, f32), Leave, Cancel, Button(bool), Secondary(bool), ExtraButton(crate::PointerButton, bool),

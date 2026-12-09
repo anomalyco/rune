@@ -4,7 +4,7 @@
 // runtime, so a window's locale and a catalog's language list can never be read differently.
 pub use rune_core::languages::posix_languages;
 #[cfg_attr(
-    not(any(test, target_os = "windows", target_os = "macos", target_os = "ios", target_arch = "wasm32")),
+    not(any(test, target_os = "windows", target_os = "macos", target_os = "ios", all(target_arch = "wasm32", target_os = "unknown"))),
     allow(unused_imports)
 )]
 use rune_core::languages::normalize;
@@ -67,7 +67,7 @@ fn platform() -> Vec<String> {
     normalize(objc2_foundation::NSLocale::preferredLanguages().iter().map(|tag| tag.to_string()))
 }
 
-#[cfg(target_arch = "wasm32")]
+#[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
 fn platform() -> Vec<String> {
     let Some(window) = web_sys::window() else { return Vec::new() };
     let nav = window.navigator();
@@ -78,7 +78,7 @@ fn platform() -> Vec<String> {
     normalize(nav.language())
 }
 
-#[cfg(not(any(target_os = "windows", target_os = "macos", target_os = "ios", target_arch = "wasm32")))]
+#[cfg(not(any(target_os = "windows", target_os = "macos", target_os = "ios", all(target_arch = "wasm32", target_os = "unknown"))))]
 fn platform() -> Vec<String> {
     posix_languages(|name| std::env::var_os(name).and_then(|value| value.into_string().ok()))
 }

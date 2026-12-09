@@ -121,7 +121,7 @@ fn xwayland_viewport_and_pointer_bounds_cover_full_window_at_gnome_125_scaling()
         &app_spec,
     );
     let Overlay { mut core, rt, compositor, setup, on_availability, on_outside_press, shared, after_hidden_slot, after_presented_slot } = overlay;
-    let mut app = app::TypedOverlayApp { rt, compositor, setup, on_availability, on_outside_press, shared, after_hidden_slot, after_presented_slot };
+    let mut app = app::TypedOverlayApp { rt, compositor, setup, on_availability, on_outside_press, shared, after_hidden_slot, after_presented_slot, scenes: &[] };
     core.presence = Presence::Shown { occluded: false };
 
     // Before syncing to XWayland's RandR window (3072x1920 at Xft scale 2.0), the overlay held

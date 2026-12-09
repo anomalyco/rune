@@ -130,7 +130,7 @@ pub(crate) fn config_base(var: &impl Fn(&str) -> Option<OsString>) -> Option<Pat
     // and an XDG process can have `XDG_CONFIG_HOME` without `HOME` or the other XDG folders.
     #[cfg(target_os = "windows")]
     let config = config.or_else(|| var("APPDATA").filter(|v| !v.is_empty()).map(PathBuf::from));
-    #[cfg(all(not(target_arch = "wasm32"), not(any(target_os = "macos", target_os = "ios", target_os = "windows"))))]
+    #[cfg(all(not(all(target_arch = "wasm32", target_os = "unknown")), not(any(target_os = "macos", target_os = "ios", target_os = "windows"))))]
     let config = config.or_else(|| xdg_config_home(var));
     config
 }
@@ -138,7 +138,7 @@ pub(crate) fn config_base(var: &impl Fn(&str) -> Option<OsString>) -> Option<Pat
 /// An absolute `XDG_CONFIG_HOME` from `var`, ignoring empty or relative values as the XDG spec
 /// requires.
 #[cfg_attr(
-    any(target_arch = "wasm32", target_os = "macos", target_os = "ios", target_os = "windows"),
+    any(all(target_arch = "wasm32", target_os = "unknown"), target_os = "macos", target_os = "ios", target_os = "windows"),
     allow(dead_code)
 )]
 pub(crate) fn xdg_config_home(var: &impl Fn(&str) -> Option<OsString>) -> Option<PathBuf> {
@@ -154,7 +154,7 @@ struct Place {
 
 impl Place {
     fn at(base: PathBuf) -> Place { Place { base, tail: None } }
-    #[cfg_attr(any(target_arch = "wasm32", target_os = "macos", target_os = "ios"), allow(dead_code))]
+    #[cfg_attr(any(all(target_arch = "wasm32", target_os = "unknown"), target_os = "macos", target_os = "ios"), allow(dead_code))]
     fn nested(base: PathBuf, tail: &'static str) -> Place { Place { base, tail: Some(tail) } }
     fn path(&self, id: &str) -> PathBuf {
         let dir = self.base.join(id);
@@ -213,10 +213,10 @@ impl Bases {
         Bases::platform(&set, home)
     }
 
-    #[cfg(target_arch = "wasm32")]
+    #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
     fn platform(_set: &impl Fn(&str) -> Option<PathBuf>, _home: Option<PathBuf>) -> Option<Bases> { None }
 
-    #[cfg(all(not(target_arch = "wasm32"), any(target_os = "macos", target_os = "ios")))]
+    #[cfg(all(not(all(target_arch = "wasm32", target_os = "unknown")), any(target_os = "macos", target_os = "ios")))]
     fn platform(_set: &impl Fn(&str) -> Option<PathBuf>, home: Option<PathBuf>) -> Option<Bases> {
         let library = home.as_ref()?.join("Library");
         let support = library.join("Application Support");
@@ -232,7 +232,7 @@ impl Bases {
         })
     }
 
-    #[cfg(all(not(target_arch = "wasm32"), target_os = "windows"))]
+    #[cfg(all(not(all(target_arch = "wasm32", target_os = "unknown")), target_os = "windows"))]
     fn platform(set: &impl Fn(&str) -> Option<PathBuf>, home: Option<PathBuf>) -> Option<Bases> {
         let app_data = |k: &str, leaf: &str| set(k).or_else(|| home.as_ref().map(|h| h.join("AppData").join(leaf)));
         let roaming = app_data("APPDATA", "Roaming")?;
@@ -249,7 +249,7 @@ impl Bases {
         })
     }
 
-    #[cfg(all(not(target_arch = "wasm32"), not(any(target_os = "macos", target_os = "ios", target_os = "windows"))))]
+    #[cfg(all(not(all(target_arch = "wasm32", target_os = "unknown")), not(any(target_os = "macos", target_os = "ios", target_os = "windows"))))]
     fn platform(set: &impl Fn(&str) -> Option<PathBuf>, home: Option<PathBuf>) -> Option<Bases> {
         let xdg = |k: &str, fallback: &[&str]| {
             set(k).filter(|p| p.is_absolute()).or_else(|| home.as_ref().map(|h| fallback.iter().fold(h.clone(), |p, part| p.join(part))))

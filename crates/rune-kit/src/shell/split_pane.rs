@@ -414,7 +414,7 @@ impl SplitPane {
             let f_primary = Rc::clone(&f);
             let f_secondary = Rc::clone(&f);
             let scrim = scrim
-                .on_press_tx(move |s: &mut S, tx: &mut Tx| f_primary(s, tx))
+                .on_press(move |s: &mut S, tx: &mut Tx| f_primary(s, tx))
                 .on_secondary_press(move |s: &mut S, _, tx: &mut Tx| f_secondary(s, tx));
             let drawer = drawer.on_escape(move |s: &mut S, tx: &mut Tx| f(s, tx));
             (scrim, drawer)

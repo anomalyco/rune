@@ -51,7 +51,7 @@ fn continuous_corners_follow_apples_curve_in_fills_and_clips() {
     fill.radii = [-r; 4];
     let mut clipped = rect([0.0, 0.0, 96.0, 80.0], [1.0; 4]);
     clipped.clip = [8.0, 8.0, 80.0, 64.0];
-    clipped.round_clip(-r);
+    clipped.round_clip(r, ClipCurve::Continuous);
     for instance in [fill, clipped] {
         renderer.prepare(&gpu.device, &gpu.queue, &mut atlas, &[instance], (96, 80));
         let out = pixels(&gpu, &renderer, &target);

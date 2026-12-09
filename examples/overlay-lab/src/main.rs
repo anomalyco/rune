@@ -135,7 +135,7 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
                 .child(el().key("close-window").hit().padding(6.0).radius(8.0).fill(BLUE.alpha(0.16))
                     .label("Close window")
                     .child(text("×").color(Color::WHITE))
-                    .on_press_tx(|_: &mut State, tx| tx.quit())))
+                    .on_press(|_: &mut State, tx: &mut Tx| tx.quit())))
             .child(text(flags).color(BLUE))
             .child(row().gap(8.0)
                 .child(el().key("toggle-capture").hit().padding(10.0).radius(12.0).fill(BLUE.alpha(0.22))

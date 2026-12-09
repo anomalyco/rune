@@ -15,8 +15,9 @@ const MAX_LINE_DIFF_LENGTH: usize = 1000;
 /// last; `None` on a side where nothing was removed or added, or when either line exceeds 1,000
 /// UTF-16 code units.
 pub fn word_diff(old: &str, new: &str) -> (Option<Range<usize>>, Option<Range<usize>>) {
-    let utf16 = |s: &str| s.encode_utf16().count();
-    if utf16(old) > MAX_LINE_DIFF_LENGTH || utf16(new) > MAX_LINE_DIFF_LENGTH {
+    let too_long =
+        |s: &str| s.encode_utf16().take(MAX_LINE_DIFF_LENGTH + 1).count() > MAX_LINE_DIFF_LENGTH;
+    if too_long(old) || too_long(new) {
         return (None, None);
     }
     let (ta, tb) = (tokens(old), tokens(new));

@@ -155,6 +155,7 @@ impl Member for Window {
         self.shared_core.asks_window()
             || self.app.has_updates()
             || self.app.has_pending_shared_windows()
+            || self.has_pending_overlays()
             || self.app.rt().shell_request.is_some()
             || self.app.rt().has_user_close_request()
             || self.handle.as_ref().is_some_and(WindowHandle::headless_pending)
@@ -164,6 +165,21 @@ impl Member for Window {
 
     fn take_pending_shared_windows(&mut self) -> Vec<crate::AnyWindowSpec> {
         self.app.take_pending_shared_windows()
+    }
+    fn has_pending_overlays(&self) -> bool {
+        #[cfg(not(target_arch = "wasm32"))]
+        { self.overlay_defaults.is_some() && self.shared_core.has_overlays() }
+        #[cfg(target_arch = "wasm32")]
+        false
+    }
+    fn take_pending_overlays(&mut self) -> Vec<crate::AnyWindowSpec> {
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let Some(defaults) = self.overlay_defaults.as_ref() else { return Vec::new() };
+            self.shared_core.take_overlays().into_iter().filter_map(|b| b(defaults)).map(|p| crate::AnyWindowSpec::overlay(p.into_overlay_host())).collect()
+        }
+        #[cfg(target_arch = "wasm32")]
+        Vec::new()
     }
 
     fn stale(&self) -> bool {

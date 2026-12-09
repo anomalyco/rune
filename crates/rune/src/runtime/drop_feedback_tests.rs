@@ -243,7 +243,7 @@ fn file_drag_id_is_monotonic_matches_drop_info_and_is_none_outside_drag() {
             .child(
                 el().key("zone-a")
                     .size(200.0, 100.0)
-                    .on_press_tx(|s: &mut Seen, tx| s.events.push(("press", tx.drag_id())))
+                    .on_press(|s: &mut Seen, tx: &mut Tx| s.events.push(("press", tx.drag_id())))
                     .on_drop_files(|s: &mut Seen, _, tx| s.events.push(("drop-a", tx.drag_id())))
                     .accepts_extensions(&["png"])
                     .drop_feedback(move |_: &Seen, info| {

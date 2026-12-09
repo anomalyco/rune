@@ -12,7 +12,7 @@
 //! [`Collapsible::trailing`](crate::Collapsible::trailing)) so controls stay independently
 //! focusable and clickable without nesting interactive elements inside a button role.
 
-use rune::{Color, El, TextStyle, Tx, col, icon, row, text};
+use rune::{Color, El, IntoPressHandler, TextStyle, col, icon, row, text};
 
 use crate::{Acts, ControlSize, Kit, State, nonblank};
 
@@ -98,7 +98,7 @@ fn row_metrics(k: &Kit, size: ControlSize) -> RowMetrics {
 
 /// A general multi-line or composite list row backed by [`Kit`] tokens.
 ///
-/// Without [`Self::on_press`] or [`Self::on_press_tx`], the row renders as a non-interactive
+/// Without [`Self::on_press`], the row renders as a non-interactive
 /// `listitem` (any interactive [`Self::trailing`] controls remain focusable and clickable). With
 /// a press handler and no [`Self::trailing`] slot, the row itself is the full-width focusable
 /// `listitem` target (including any decorative [`Self::trailing_accessory`] elements or
@@ -246,16 +246,10 @@ impl ListRow {
         /// independently managed so callers can disable them without double-dimming.
     );
 
-    /// Attaches a state-typed press handler invoked on click, `Space`, `Enter`, or assistive
-    /// `Click`. Dropped when disabled.
-    pub fn on_press<S: 'static>(mut self, f: impl Fn(&mut S) + 'static) -> Self {
-        self.acts.press(f);
-        self
-    }
-
-    /// Attaches a state-typed press handler receiving [`Tx`]. Dropped when disabled.
-    pub fn on_press_tx<S: 'static>(mut self, f: impl Fn(&mut S, &mut Tx) + 'static) -> Self {
-        self.acts.press_tx(f);
+    /// Attaches a press handler accepting any [`IntoPressHandler`], invoked on click, `Space`,
+    /// `Enter`, or assistive `Click`. Dropped when disabled.
+    pub fn on_press<M>(mut self, handler: impl IntoPressHandler<M>) -> Self {
+        self.acts.press_handler(handler.into_tx_handler());
         self
     }
 

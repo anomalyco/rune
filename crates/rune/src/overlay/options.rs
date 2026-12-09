@@ -289,6 +289,7 @@ pub struct OverlaySpec<T: 'static> {
     pub(crate) on_outside_press: Option<fn(&mut T, crate::PointerButton, &mut crate::Tx)>,
     pub(crate) wayland_layer: crate::overlay::wayland_layer::WaylandLayerConfig,
     pub(crate) wayland_surface: WaylandSurface,
+    pub(crate) scenes: &'static [(&'static str, fn(&mut T))],
 }
 
 /// Coordinate frame for [`OutsideArea::holes`] on a Wayland layer-shell outside-press catcher.

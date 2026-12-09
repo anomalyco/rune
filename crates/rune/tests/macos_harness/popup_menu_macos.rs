@@ -46,7 +46,7 @@ mod mac {
         el()
             .child(el().key("theme").size(120.0, 24.0).pin(Some(40.0), Some(40.0), None, None)
                 .fill(oklch(0.45, 0.02, 260.0)).radius(6.0)
-                .on_press_tx(|_: &mut State, tx: &mut Tx| {
+                .on_press(|_: &mut State, tx: &mut Tx| {
                     PRESSES.fetch_add(1, Ordering::SeqCst);
                     tx.popup_menu(menu(), "theme", record);
                 }))

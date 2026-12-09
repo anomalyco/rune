@@ -178,7 +178,7 @@ fn a_zero_wake_does_not_hide_a_later_wake_in_a_coarse_frame() {
 #[test]
 fn timed_wakes_from_handlers_survive_transaction_merging() {
     fn view(_: &(), _: &mut Cx<()>) -> El {
-        el().key("button").size(100.0, 100.0).on_press_tx(|_: &mut (), tx| {
+        el().key("button").size(100.0, 100.0).on_press(|_: &mut (), tx: &mut Tx| {
             tx.wake_after(std::time::Duration::from_millis(250));
         })
     }
@@ -561,7 +561,7 @@ fn a_handler_that_queues_work_or_requests_a_poll_has_its_work_polled_in_the_same
     #[derive(Default)]
     struct App { queued: Vec<u32>, done: Vec<u32>, request: bool }
     fn view(_: &App, _: &mut Cx<App>) -> El {
-        el().key("go").size(40.0, 40.0).on_press_tx(|s: &mut App, tx: &mut Tx| {
+        el().key("go").size(40.0, 40.0).on_press(|s: &mut App, tx: &mut Tx| {
             s.queued.push(1);
             if s.request { tx.request_poll(); }
         })
@@ -595,7 +595,7 @@ fn tx_window_maximized_follows_confirmed_state_across_update_poll_and_handlers()
     }
     fn view(_: &Seen, cx: &mut Cx<Seen>) -> El {
         let max = cx.is_maximized();
-        el().key("btn").size(60.0, 40.0).on_press_tx(move |s: &mut Seen, tx: &mut Tx| {
+        el().key("btn").size(60.0, 40.0).on_press(move |s: &mut Seen, tx: &mut Tx| {
             s.view = max;
             s.press = tx.window_maximized();
         })

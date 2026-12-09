@@ -60,6 +60,22 @@ pub(super) trait OverlayApp {
     fn compositor_animating(&self) -> bool;
     fn render_compositor(&mut self, args: OverlayRenderArgs<'_>) -> bool;
     fn release_compositor_gpu(&mut self);
+    #[cfg_attr(not(any(feature = "tooling", debug_assertions)), allow(dead_code))]
+    fn scene_names(&self) -> Vec<&'static str>;
+    #[cfg_attr(not(any(feature = "tooling", debug_assertions)), allow(dead_code))]
+    fn apply_scene(&mut self, name: &str) -> Result<(), String>;
+    #[cfg_attr(not(any(feature = "tooling", debug_assertions)), allow(dead_code))]
+    fn has_updates(&self) -> bool;
+    #[cfg_attr(not(any(feature = "tooling", debug_assertions)), allow(dead_code))]
+    fn has_pending_callbacks(&self) -> bool;
+    #[cfg_attr(not(any(feature = "tooling", debug_assertions)), allow(dead_code))]
+    fn compositor_summary(&mut self, device: &wgpu::Device) -> Option<String>;
+    #[cfg_attr(not(any(feature = "tooling", debug_assertions)), allow(dead_code))]
+    fn new_gate(&mut self, hz: f64) -> crate::motion_gate::Sampler;
+    #[cfg_attr(not(any(feature = "tooling", debug_assertions)), allow(dead_code))]
+    fn gate_before(&mut self, gate: &mut crate::motion_gate::Sampler);
+    #[cfg_attr(not(any(feature = "tooling", debug_assertions)), allow(dead_code))]
+    fn gate_frame(&mut self, gate: &mut crate::motion_gate::Sampler, awake: bool);
 }
 
 impl crate::window::DriverBridge for dyn OverlayApp + '_ {
@@ -229,6 +245,8 @@ pub(super) struct TypedOverlayApp<T: 'static> {
     pub(super) shared: Arc<Shared<T>>,
     pub(super) after_hidden_slot: AfterHiddenSlot<T>,
     pub(super) after_presented_slot: AfterPresentedSlot<T>,
+    #[cfg_attr(not(any(feature = "tooling", debug_assertions)), allow(dead_code))]
+    pub(super) scenes: &'static [(&'static str, fn(&mut T))],
 }
 
 impl<T: 'static> OverlayApp for TypedOverlayApp<T> {
@@ -327,6 +345,58 @@ impl<T: 'static> OverlayApp for TypedOverlayApp<T> {
         if let Some(c) = self.compositor.as_mut() {
             c.release_gpu();
         }
+    }
+
+    #[cfg_attr(not(any(feature = "tooling", debug_assertions)), allow(dead_code))]
+    fn scene_names(&self) -> Vec<&'static str> {
+        self.scenes.iter().map(|(name, _)| *name).collect()
+    }
+
+    #[cfg_attr(not(any(feature = "tooling", debug_assertions)), allow(dead_code))]
+    fn apply_scene(&mut self, name: &str) -> Result<(), String> {
+        let f = self
+            .scenes
+            .iter()
+            .find(|(n, _)| *n == name)
+            .map(|(_, f)| *f)
+            .ok_or_else(|| {
+                let names: Vec<_> = self.scenes.iter().map(|(n, _)| *n).collect();
+                format!("no scene {name:?}; scenes: {}", names.join(", "))
+            })?;
+        f(&mut self.rt.state);
+        self.rt.core_mut().commit.dirty = true;
+        Ok(())
+    }
+
+    #[cfg_attr(not(any(feature = "tooling", debug_assertions)), allow(dead_code))]
+    fn has_updates(&self) -> bool {
+        !crate::sync::lock_unpoisoned(&self.shared.updates).is_empty()
+    }
+
+    #[cfg_attr(not(any(feature = "tooling", debug_assertions)), allow(dead_code))]
+    fn has_pending_callbacks(&self) -> bool {
+        !crate::sync::lock_unpoisoned(&self.shared.after_hidden).is_empty()
+            || !crate::sync::lock_unpoisoned(&self.shared.after_presented).is_empty()
+    }
+
+    #[cfg_attr(not(any(feature = "tooling", debug_assertions)), allow(dead_code))]
+    fn compositor_summary(&mut self, device: &wgpu::Device) -> Option<String> {
+        self.compositor.as_mut().and_then(|c| c.summary(device))
+    }
+
+    #[cfg_attr(not(any(feature = "tooling", debug_assertions)), allow(dead_code))]
+    fn new_gate(&mut self, hz: f64) -> crate::motion_gate::Sampler {
+        crate::motion_gate::Sampler::new(&mut self.rt, hz)
+    }
+
+    #[cfg_attr(not(any(feature = "tooling", debug_assertions)), allow(dead_code))]
+    fn gate_before(&mut self, gate: &mut crate::motion_gate::Sampler) {
+        gate.before(&mut self.rt);
+    }
+
+    #[cfg_attr(not(any(feature = "tooling", debug_assertions)), allow(dead_code))]
+    fn gate_frame(&mut self, gate: &mut crate::motion_gate::Sampler, awake: bool) {
+        gate.frame(&mut self.rt, awake);
     }
 }
 
@@ -449,7 +519,7 @@ fn build_parts<T: 'static>(
         options, on_key, on_created, on_availability, poll, compositor, setup, mut runtime, font_smoothing,
         wheel_glide, wheel_curve, wheel_line, trackpad_momentum, in_window_popup_menus, macos_level, macos_color_space, window_backdrop, frame_latency, wide_color, wide_color_blend, vsync, keyboard_dispatch, pointer_dispatch,
         on_materials, animate_reveal, release_after, renderer, sizing, min_size, max_size,
-        outside_namespace, outside_all_outputs, outside_layer, outside_hole_frame, on_outside_press, wayland_layer, wayland_surface,
+        outside_namespace, outside_all_outputs, outside_layer, outside_hole_frame, on_outside_press, wayland_layer, wayland_surface, scenes,
     } = spec;
     let inherited = InheritedOverlaySettings {
         font_smoothing: font_smoothing.is_none(),
@@ -522,7 +592,7 @@ fn build_parts<T: 'static>(
     core.wayland_surface = wayland_surface;
     let after_hidden_slot = AfterHiddenSlot::new(shared.clone());
     let after_presented_slot = AfterPresentedSlot::new(shared.clone());
-    let typed = TypedOverlayApp { rt, compositor, setup, on_availability, on_outside_press, shared, after_hidden_slot, after_presented_slot };
+    let typed = TypedOverlayApp { rt, compositor, setup, on_availability, on_outside_press, shared, after_hidden_slot, after_presented_slot, scenes };
     (core, typed, inherited)
 }
 
@@ -718,6 +788,38 @@ impl<T: 'static> OverlayApp for BorrowOverlayApp<'_, T> {
             c.release_gpu();
         }
     }
+
+    #[cfg_attr(not(any(feature = "tooling", debug_assertions)), allow(dead_code))]
+    fn scene_names(&self) -> Vec<&'static str> { Vec::new() }
+    #[cfg_attr(not(any(feature = "tooling", debug_assertions)), allow(dead_code))]
+    fn apply_scene(&mut self, name: &str) -> Result<(), String> {
+        Err(format!("no scene {name:?}; scenes: "))
+    }
+    #[cfg_attr(not(any(feature = "tooling", debug_assertions)), allow(dead_code))]
+    fn has_updates(&self) -> bool {
+        !crate::sync::lock_unpoisoned(&self.shared.updates).is_empty()
+    }
+    #[cfg_attr(not(any(feature = "tooling", debug_assertions)), allow(dead_code))]
+    fn has_pending_callbacks(&self) -> bool {
+        !crate::sync::lock_unpoisoned(&self.shared.after_hidden).is_empty()
+            || !crate::sync::lock_unpoisoned(&self.shared.after_presented).is_empty()
+    }
+    #[cfg_attr(not(any(feature = "tooling", debug_assertions)), allow(dead_code))]
+    fn compositor_summary(&mut self, device: &wgpu::Device) -> Option<String> {
+        self.compositor.as_mut().and_then(|c| c.summary(device))
+    }
+    #[cfg_attr(not(any(feature = "tooling", debug_assertions)), allow(dead_code))]
+    fn new_gate(&mut self, hz: f64) -> crate::motion_gate::Sampler {
+        crate::motion_gate::Sampler::new(&mut *self.rt, hz)
+    }
+    #[cfg_attr(not(any(feature = "tooling", debug_assertions)), allow(dead_code))]
+    fn gate_before(&mut self, gate: &mut crate::motion_gate::Sampler) {
+        gate.before(&mut *self.rt);
+    }
+    #[cfg_attr(not(any(feature = "tooling", debug_assertions)), allow(dead_code))]
+    fn gate_frame(&mut self, gate: &mut crate::motion_gate::Sampler, awake: bool) {
+        gate.frame(&mut *self.rt, awake);
+    }
 }
 
 #[cfg(test)]
@@ -745,7 +847,7 @@ impl<T: 'static> Overlay<T> {
         let defaults = OverlayDefaults::from_spec(app, AppOverlayDefaults::default(), None, crate::PrewarmEffects::NONE, None);
         let (shared, handle) = OverlayHandle::<T>::pending();
         let (core, typed, _) = build_parts(spec, state, &defaults, shared);
-        let TypedOverlayApp { rt, compositor, setup, on_availability, on_outside_press, shared, after_hidden_slot, after_presented_slot } = typed;
+        let TypedOverlayApp { rt, compositor, setup, on_availability, on_outside_press, shared, after_hidden_slot, after_presented_slot, .. } = typed;
         (Overlay { core, rt, compositor, setup, on_availability, on_outside_press, shared, after_hidden_slot, after_presented_slot }, handle)
     }
 

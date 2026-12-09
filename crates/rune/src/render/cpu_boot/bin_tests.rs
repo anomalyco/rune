@@ -142,3 +142,74 @@ fn bins_refill_and_painter_reuse_match_fresh_bins_across_shrinking_scenes() {
         assert_eq!(retained, fresh_buf, "frame {idx} retained paint must match fresh paint");
     }
 }
+
+#[test]
+fn parallel_binning_and_damage_hashes_match_sequential_on_large_non_aligned_scene() {
+    use super::super::cache::LayerCache;
+    use super::super::damage;
+    use super::super::raster::Spawn;
+
+    // Non-tile-aligned viewport (270 x 140) exercises partial right/bottom edge tiles in both
+    // flat-tile hashing and full-tile occlusion candidate checks.
+    let size = (270u32, 140u32);
+    let mut instances = Vec::with_capacity(2600);
+    // Flat background + edge-covering rect.
+    instances.push(quad([0.0, 0.0, 270.0, 140.0], [0.1, 0.1, 0.12, 1.0]));
+    instances.push(quad([256.0, 128.0, 64.0, 32.0], [0.2, 0.3, 0.4, 1.0]));
+    // Over PARALLEL_BIN_MIN (2048) contiguous non-scope instances containing a top-level
+    // BackdropBlur and a full-tile opaque rect.
+    for k in 0..2300u32 {
+        if k == 1100 {
+            instances.push(Instance {
+                rect: [64.0, 32.0, 64.0, 32.0],
+                radii: [0.0; 4],
+                fill: [0.2, 0.2, 0.2, 0.5],
+                border: [0.0; 4],
+                params: [4.0, KIND_BACKDROP_BLUR, 0.0, 1.0],
+                uv: [0.0; 4],
+                clip: NO_CLIP,
+                fade: [0; 4],
+            });
+            continue;
+        }
+        if k == 1500 {
+            instances.push(quad([128.0, 64.0, 64.0, 32.0], BLUE));
+            continue;
+        }
+        let x = ((k * 37) % 250) as f32;
+        let y = ((k * 53) % 126) as f32;
+        instances.push(quad([x, y, 8.0, 6.0], if k.is_multiple_of(2) { RED } else { BLUE }));
+    }
+    // Scissored flat layer containing another non-scope run plus a nested degraded blur.
+    instances.push(Instance::begin_layer([10.0, 10.0, 200.0, 100.0], [10.0, 10.0, 210.0, 110.0], LayerSpec::default()));
+    instances.push(quad([20.0, 20.0, 80.0, 40.0], RED));
+    instances.push(Instance::end_layer());
+
+    let (atlas, images) = (Atlas::new(), ImageAtlas::default());
+    let scene = Scene::new(&instances, &atlas, &images, size, [0.0, 0.0, 0.0, 1.0]).srgb_blend(true);
+
+    let seq_bins = Bins::of(&scene);
+    let mut par_bins = Bins::default();
+    let mut scratch = BinsScratch::default();
+    let mut cache = LayerCache::default();
+    let exec_par = Spawn(4);
+    par_bins.refill_with_cache(&scene, &mut scratch, Some((&mut cache, &exec_par)));
+
+    assert_eq!(par_bins.bounds, seq_bins.bounds);
+    assert_eq!(par_bins.within, seq_bins.within);
+    assert_eq!(par_bins.covered, seq_bins.covered);
+    assert_eq!(par_bins.quiet, seq_bins.quiet);
+    assert_eq!(par_bins.culled, seq_bins.culled);
+    assert_eq!(par_bins.blurs.len(), seq_bins.blurs.len());
+    for t in 0..seq_bins.tile_count() {
+        assert_eq!(par_bins.tile(t), seq_bins.tile(t), "tile {t} mismatch");
+    }
+
+    let (mut each_seq, mut out_seq, mut flats_seq) = (Vec::new(), Vec::new(), Vec::new());
+    let (mut each_par, mut out_par, mut flats_par) = (Vec::new(), Vec::new(), Vec::new());
+    let exec_seq = Spawn(1);
+    damage::hashes(&scene, &seq_bins, &mut each_seq, &mut out_seq, &mut flats_seq, &exec_seq);
+    damage::hashes(&scene, &par_bins, &mut each_par, &mut out_par, &mut flats_par, &exec_par);
+    assert_eq!(each_par, each_seq, "parallel instance hashes must match sequential");
+    assert_eq!(out_par, out_seq, "parallel tile hashes must match sequential");
+}

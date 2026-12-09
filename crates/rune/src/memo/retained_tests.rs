@@ -360,7 +360,7 @@ fn handler_view(s: &HandlerState, _: &mut Cx<HandlerState>) -> El {
                 el().key("inc-btn")
                     .size(120.0, 32.0)
                     .fill(Color::WHITE)
-                    .on_press_tx(|s: &mut HandlerState, tx: &mut Tx| {
+                    .on_press(|s: &mut HandlerState, tx: &mut Tx| {
                         s.clicks += 1;
                         tx.instant();
                         tx.retained_only(s.region.token());

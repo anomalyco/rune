@@ -313,7 +313,8 @@ fn metallib_and_wgsl_render_identical_pixels() {
     #[cfg(target_os = "windows")]
     use super::super::dxbc::with_dxbc_enabled as with_precompiled;
     use super::super::{
-        Blend, Gpu, Instance, KIND_GLYPH, KIND_GRADIENT, KIND_IMAGE, KIND_INSET, KIND_RADIAL,
+        Blend, ClipCurve, Gpu, Instance, KIND_GLYPH, KIND_GRADIENT, KIND_IMAGE, KIND_INSET,
+        KIND_RADIAL,
         KIND_RECT, KIND_SEGMENT, KIND_SHADOW, KIND_TRIANGLE, LayerSpec, NO_CLIP,
         OFFSCREEN_FORMAT_LINEAR, Offscreen, Renderer, pack_fade,
     };
@@ -463,6 +464,7 @@ fn metallib_and_wgsl_render_identical_pixels() {
                     blend: Blend::PlusLighter,
                     blur: 0.0,
                     clip_radius: 6.0,
+                    clip_curve: ClipCurve::Circular,
                 },
             ));
             instances.push(Instance {

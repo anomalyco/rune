@@ -2,7 +2,7 @@
 //! WAI-ARIA roles, states, keyboard activation, and disabled-safe handlers to caller-supplied
 //! [`El`] visuals without prescribing any visual chrome.
 
-use rune::{El, HasPopup, Tx, TxHandler};
+use rune::{El, HasPopup, IntoPressHandler, Tx, TxHandler};
 
 use crate::{Acts, format_shortcut, nonblank};
 
@@ -105,28 +105,15 @@ impl Button {
         self
     }
 
-    /// Press handler (invoked on click, `Space`, and `Enter` when enabled).
-    pub fn on_press<S: 'static>(mut self, f: impl Fn(&mut S) + 'static) -> Self {
-        self.acts.press(f);
-        self
-    }
-
-    /// Press handler receiving [`Tx`].
-    pub fn on_press_tx<S: 'static>(mut self, f: impl Fn(&mut S, &mut Tx) + 'static) -> Self {
-        self.acts.press_tx(f);
-        self
-    }
-
-    /// State-independent press handler.
-    pub fn on_press_tx_any(mut self, f: impl Fn(&mut Tx) + 'static) -> Self {
-        self.acts.press_tx_any(f);
-        self
-    }
-
-    /// Installs a pre-erased [`TxHandler`] for press events (dropped when disabled or
-    /// `aria_disabled`).
-    pub fn on_press_handler(mut self, handler: TxHandler) -> Self {
-        self.acts.press_handler(handler);
+    /// Press handler (invoked on click, `Space`, and `Enter` when enabled; dropped when disabled
+    /// or `aria_disabled`).
+    ///
+    /// Accepts any [`IntoPressHandler`]: a state-only closure (`|s: &mut S| ...`), a state and
+    /// transaction closure (`|s: &mut S, tx: &mut Tx| ...`), a function item/pointer, or a
+    /// pre-erased [`TxHandler`] (forwarded with zero extra `Rc` allocation). For
+    /// state-independent callbacks, pass [`TxHandler::any`].
+    pub fn on_press<M>(mut self, handler: impl IntoPressHandler<M>) -> Self {
+        self.acts.press_handler(handler.into_tx_handler());
         self
     }
 
