@@ -235,11 +235,7 @@ fn playground() -> Playground<State> {
 }
 
 fn on_key(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
-    let taken = rune_knobs::key(&mut s.knobs, ev);
-    if taken {
-        tx.motion(s.knobs.slide());
-    }
-    taken
+    rune_knobs::key_groups(&mut s.knobs, GROUPS, ev, tx)
 }
 
 fn main() {

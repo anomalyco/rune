@@ -220,6 +220,7 @@ pub(in crate::window) fn route_cross_window_app_drag(
                 .and_then(Option::as_mut)
                 .is_some_and(|h| h.deliver_cross_window_app_drag(sx, sy, false));
             if let Some(Some(source)) = hosts.get_mut(source_slot) {
+                source.note_app_drag_in_app();
                 source.track_covered_app_drag_move(pos);
             }
             DragRouteOutcome { skip_source_event: true, wake_pending: delivered }
@@ -234,11 +235,21 @@ pub(in crate::window) fn route_cross_window_app_drag(
             }
             DragRouteOutcome { skip_source_event: true, wake_pending: true }
         }
-        (DragTarget::OwnWindowChrome | DragTarget::Outside, DragRouteEvent::Move(pos)) => {
+        (DragTarget::OwnWindowChrome, DragRouteEvent::Move(pos)) => {
             if let Some(Some(source)) = hosts.get_mut(source_slot) {
                 source.track_covered_app_drag_move(pos);
             }
             DragRouteOutcome { skip_source_event: true, wake_pending: false }
+        }
+        (DragTarget::Outside, DragRouteEvent::Move(pos)) => {
+            let handed_off = hosts
+                .get_mut(source_slot)
+                .and_then(Option::as_mut)
+                .is_some_and(|s| s.handoff_app_drag_to_os(pos));
+            if !handed_off && let Some(Some(source)) = hosts.get_mut(source_slot) {
+                source.track_covered_app_drag_move(pos);
+            }
+            DragRouteOutcome { skip_source_event: true, wake_pending: handed_off }
         }
         (DragTarget::OwnWindowChrome, DragRouteEvent::Release) => {
             let finished = hosts

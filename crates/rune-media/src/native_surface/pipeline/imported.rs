@@ -6,7 +6,7 @@ pub(crate) struct Imported {
     /// Whether `textures` come from a bounded pool or decoder ring that may be returned again,
     /// so caching their bind group in `Prepared::binds` avoids per-frame reallocation without
     /// retaining one-shot textures.
-    #[cfg_attr(all(target_arch = "wasm32", not(feature = "web-video")), allow(dead_code))]
+    #[cfg_attr(all(target_arch = "wasm32", target_os = "unknown", not(feature = "web-video")), allow(dead_code))]
     pub(super) reusable: bool,
     /// Keeps a pooled copy target reserved while this `Imported` is live (in `cache`,
     /// `Prepared`, `ImportedSurface`, or an in-flight submission callback).

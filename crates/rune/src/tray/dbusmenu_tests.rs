@@ -250,3 +250,102 @@ fn dbusmenu_omits_shortcut_property_when_absent_and_drops_unknown_parent() {
     assert!(menu.children_of(999).is_empty());
     assert!(menu.children_of(-1).is_empty());
 }
+
+#[test]
+fn dbusmenu_update_skips_revision_bump_when_unchanged_and_detects_all_changes() {
+    let build_menu = || {
+        vec![
+            TrayItem::action("open", "Open").key_equivalent(linux_shortcut("mod+o")),
+            TrayItem::check("pin", "Pin", false),
+            TrayItem::Separator,
+            TrayItem::submenu(
+                "Recent",
+                vec![
+                    TrayItem::action("doc1", "Alpha.md"),
+                    TrayItem::check("watch", "Watch", true),
+                ],
+            ),
+            TrayItem::action("quit", "Quit"),
+        ]
+    };
+
+    let mut menu = DbusMenu::new(build_menu());
+    assert_eq!(menu.revision(), 1);
+    let initial_ids: Vec<i32> = menu.ids().collect();
+
+    // Exact repeat leaves revision and assigned ids untouched.
+    assert!(!menu.update(build_menu()));
+    assert_eq!(menu.revision(), 1);
+    assert_eq!(menu.ids().collect::<Vec<_>>(), initial_ids);
+
+    // Changing only an action label advances revision.
+    let mut items = build_menu();
+    items[0] = TrayItem::action("open", "Open Window").key_equivalent(linux_shortcut("mod+o"));
+    assert!(menu.update(items.clone()));
+    assert_eq!(menu.revision(), 2);
+    assert!(!menu.update(items.clone()));
+    assert_eq!(menu.revision(), 2);
+
+    // Changing only enabled state advances revision.
+    items[4] = TrayItem::action("quit", "Quit").enabled(false);
+    assert!(menu.update(items.clone()));
+    assert_eq!(menu.revision(), 3);
+    assert!(!menu.update(items.clone()));
+    assert_eq!(menu.revision(), 3);
+
+    // Toggling a check item advances revision.
+    items[1] = TrayItem::check("pin", "Pin", true);
+    assert!(menu.update(items.clone()));
+    assert_eq!(menu.revision(), 4);
+    assert!(!menu.update(items.clone()));
+    assert_eq!(menu.revision(), 4);
+
+    // Changing or removing a shortcut advances revision.
+    items[0] = TrayItem::action("open", "Open Window").key_equivalent(linux_shortcut("alt+o"));
+    assert!(menu.update(items.clone()));
+    assert_eq!(menu.revision(), 5);
+    assert!(!menu.update(items.clone()));
+    assert_eq!(menu.revision(), 5);
+
+    items[0] = TrayItem::action("open", "Open Window");
+    assert!(menu.update(items.clone()));
+    assert_eq!(menu.revision(), 6);
+    assert!(!menu.update(items.clone()));
+    assert_eq!(menu.revision(), 6);
+
+    // Changing a nested submenu descendant advances revision.
+    items[3] = TrayItem::submenu(
+        "Recent",
+        vec![
+            TrayItem::action("doc1", "Beta.md"),
+            TrayItem::check("watch", "Watch", true),
+        ],
+    );
+    assert!(menu.update(items.clone()));
+    assert_eq!(menu.revision(), 7);
+    assert!(!menu.update(items.clone()));
+    assert_eq!(menu.revision(), 7);
+
+    // Reordering sibling items advances revision.
+    items.swap(0, 1);
+    assert!(menu.update(items.clone()));
+    assert_eq!(menu.revision(), 8);
+    assert!(!menu.update(items));
+    assert_eq!(menu.revision(), 8);
+
+    // Clearing to empty advances once; repeated empty updates are no-ops.
+    assert!(menu.update(Vec::new()));
+    assert_eq!(menu.revision(), 9);
+    assert!(!menu.update(Vec::new()));
+    assert_eq!(menu.revision(), 9);
+}
+
+#[test]
+fn dbusmenu_empty_initial_menu_skips_empty_update() {
+    let mut menu = DbusMenu::new(Vec::new());
+    assert_eq!(menu.revision(), 1);
+    assert!(!menu.update(Vec::new()));
+    assert_eq!(menu.revision(), 1);
+    assert!(menu.update(vec![TrayItem::action("quit", "Quit")]));
+    assert_eq!(menu.revision(), 2);
+}

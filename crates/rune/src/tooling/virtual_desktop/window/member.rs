@@ -98,7 +98,6 @@ impl Member for Window {
                 }
                 WakeEvent::Zoom(_) => {}
                 WakeEvent::Focus(_) if self.life.shown() => { changes.front = true; changes.keys = true; }
-                #[cfg(not(target_arch = "wasm32"))]
                 WakeEvent::Level(_, on) => self.on_top = on,
                 #[cfg(not(target_arch = "wasm32"))]
                 WakeEvent::ColorScheme(_, scheme) => { self.app.rt_mut().set_color_scheme(scheme); }

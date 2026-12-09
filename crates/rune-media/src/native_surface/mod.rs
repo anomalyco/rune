@@ -162,10 +162,10 @@ pub struct ByteFrame {
 
 /// A browser `<video>` element whose current decoded frame is copied into a pooled `Rgba8Unorm`
 /// texture by `SurfaceImporter` on `wasm32` when `web-video` is enabled.
-#[cfg(all(target_arch = "wasm32", feature = "web-video"))]
+#[cfg(all(target_arch = "wasm32", target_os = "unknown", feature = "web-video"))]
 pub(crate) struct WebVideoFrame(web_sys::HtmlVideoElement);
 
-#[cfg(all(target_arch = "wasm32", feature = "web-video"))]
+#[cfg(all(target_arch = "wasm32", target_os = "unknown", feature = "web-video"))]
 impl WebVideoFrame {
     pub(crate) fn video(&self) -> &web_sys::HtmlVideoElement {
         &self.0
@@ -184,7 +184,7 @@ pub(crate) enum Source {
     #[cfg(target_os = "linux")]
     Dmabuf(linux::Dmabuf),
     /// A browser `<video>` frame copied via `Queue::copy_external_image_to_texture`.
-    #[cfg(all(target_arch = "wasm32", feature = "web-video"))]
+    #[cfg(all(target_arch = "wasm32", target_os = "unknown", feature = "web-video"))]
     WebVideo(WebVideoFrame),
 }
 #[doc(hidden)]
@@ -520,7 +520,7 @@ impl NativeSurface {
     }
     /// Shows the current decoded frame of a browser `<video>` element (`video::web`), copied into
     /// a pooled `Rgba8Unorm` GPU texture when imported.
-    #[cfg(all(target_arch = "wasm32", feature = "web-video"))]
+    #[cfg(all(target_arch = "wasm32", target_os = "unknown", feature = "web-video"))]
     pub(crate) fn push_web_video(&self, video: web_sys::HtmlVideoElement, size: [u32; 2], frame_id: u64) -> Result<Option<rune_core::Waker>, String> {
         if size.contains(&0) || size.iter().any(|v| *v > 16384) {
             return Err("video size must be 1..16384".into());
@@ -554,7 +554,7 @@ impl NativeSurface {
     pub fn latest(&self) -> Option<Arc<Frame>> {
         self.0.lock().unwrap_or_else(|e| e.into_inner()).latest.clone()
     }
-    #[cfg(any(not(target_arch = "wasm32"), feature = "web-video"))]
+    #[cfg(any(not(all(target_arch = "wasm32", target_os = "unknown")), feature = "web-video"))]
     fn latest_mirrored(&self) -> Option<(Arc<Frame>, bool)> {
         let s = self.0.lock().unwrap_or_else(|e| e.into_inner());
         s.latest.clone().map(|f| (f, s.mirrored))
@@ -576,7 +576,7 @@ impl NativeSurface {
     pub fn revision(&self) -> u64 {
         self.0.lock().unwrap_or_else(|e| e.into_inner()).revision
     }
-    #[cfg(any(not(target_arch = "wasm32"), feature = "web-video"))]
+    #[cfg(any(not(all(target_arch = "wasm32", target_os = "unknown")), feature = "web-video"))]
     fn report(&self, timing: FrameTiming) {
         let observer = {
             // Called from wgpu's work-done callbacks, where a panic could abort the process.

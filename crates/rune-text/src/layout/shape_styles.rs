@@ -13,9 +13,9 @@ use crate::layout::span_map::SpanMap;
 use crate::{Span, SpanFamily, SpanStyle, TextSystem, family_list, named_list, named_list_uses_system_mono};
 
 /// The family every stack ends in: in a browser, the face the page draws (`platform_face`).
-#[cfg(target_arch = "wasm32")]
+#[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
 const PLATFORM_FAMILY: &[&str] = crate::fonts::platform_face::FAMILY;
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
 const PLATFORM_FAMILY: &[&str] = &[];
 
 fn into_owned_family(f: FontFamilyName<'_>) -> FontFamilyName<'static> {

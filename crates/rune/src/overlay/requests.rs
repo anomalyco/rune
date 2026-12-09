@@ -16,7 +16,7 @@ pub(super) type Update<T> = Box<dyn FnOnce(&mut T, &mut Tx) -> bool + Send>;
 pub(super) type AfterHidden<T> = Box<dyn FnOnce(&mut T, &mut Tx) + Send>;
 
 /// One-shot callback queued through `OverlayHandle::after_presented`.
-pub(super) type AfterPresented<T> = Box<dyn FnOnce(&mut T, crate::PresentedOutcome, &mut Tx) + Send>;
+pub(crate) type AfterPresented<T> = Box<dyn FnOnce(&mut T, crate::PresentedOutcome, &mut Tx) + Send>;
 
 /// Takes the answer to `OverlayHandle::activation_token`.
 #[cfg(not(target_arch = "wasm32"))]
@@ -26,7 +26,7 @@ pub(super) type TokenReply = Box<dyn FnOnce(Option<String>) + Send>;
 /// whether the overlay is still open to receive them. Once `Closed` (when the overlay closes,
 /// terminates, or drops, or on a disconnected web handle), late callers receive `f` back to drop
 /// or answer outside the mutex.
-pub(super) enum Queue<F> {
+pub(crate) enum Queue<F> {
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     Open(Vec<F>),
     Closed,
@@ -50,8 +50,7 @@ impl<F> Queue<F> {
     }
 
     /// Takes every queued item while keeping the queue in its current state.
-    #[cfg(not(target_arch = "wasm32"))]
-    pub(super) fn take(&mut self) -> Vec<F> {
+    pub(crate) fn take(&mut self) -> Vec<F> {
         match self {
             Self::Open(pending) => std::mem::take(pending),
             Self::Closed => Vec::new(),
@@ -59,7 +58,7 @@ impl<F> Queue<F> {
     }
 
     /// Transitions to `Closed` and returns every previously queued item.
-    pub(super) fn close(&mut self) -> Vec<F> {
+    pub(crate) fn close(&mut self) -> Vec<F> {
         match std::mem::replace(self, Self::Closed) {
             Self::Open(pending) => pending,
             Self::Closed => Vec::new(),
@@ -92,7 +91,7 @@ pub(super) type TokenQueue = Queue<TokenReply>;
 
 /// `OverlayHandle::request_keys` or `release_keys`; the latest of the two in a turn wins.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum KeyRequest {
+pub(crate) enum KeyRequest {
     Take,
     Release,
 }
@@ -244,13 +243,13 @@ impl ActivationTokens {
 /// A show or a hide, fading the window's alpha over its duration (zero: at once; see
 /// `OverlayHandle::fade_in` and `fade_out` for where windows fade).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum Visibility {
+pub(crate) enum Visibility {
     Show(Duration),
     Hide(Duration),
 }
 
 #[derive(Default)]
-pub(super) struct Requests {
+pub(crate) struct Requests {
     pub input: Option<crate::OverlayInput>,
     pub follow_pointer: Option<bool>,
     pub placement: Option<Option<crate::OverlayPlacement>>,

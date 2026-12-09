@@ -97,12 +97,12 @@ pub(crate) fn rasterize_alpha(
     Some((alpha, Placement { left, top, width: dst_w, height: dst_h }))
 }
 
-#[cfg(any(not(target_arch = "wasm32"), feature = "png"))]
+#[cfg(any(not(all(target_arch = "wasm32", target_os = "unknown")), feature = "png"))]
 fn decode_png(bytes: &[u8]) -> Option<(u32, u32, Vec<u8>)> {
     rune_image::png_rgba_bytes(bytes)
 }
 
-#[cfg(all(target_arch = "wasm32", not(feature = "png")))]
+#[cfg(all(target_arch = "wasm32", target_os = "unknown", not(feature = "png")))]
 fn decode_png(_bytes: &[u8]) -> Option<(u32, u32, Vec<u8>)> {
     None
 }

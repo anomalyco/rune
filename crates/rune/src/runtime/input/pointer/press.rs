@@ -261,9 +261,9 @@ impl RuntimeCore {
         let n = &self.tree.nodes[ti];
         let d = self.down_drag(ti, x, y, clicks, touch);
         let path = n.path.clone();
-        let drag_out = self.drags_out(n).then(|| n.handlers.drag_threshold.unwrap_or(crate::drag_out::DRAG_THRESHOLD));
-        let app_drag_threshold = (drag_out.is_none() && n.handlers.app_drag.is_some())
-            .then(|| n.handlers.drag_threshold.unwrap_or(crate::drag_out::DRAG_THRESHOLD));
+        let threshold = n.handlers.drag_threshold.unwrap_or(crate::drag_out::DRAG_THRESHOLD);
+        let drag_out = self.drags_out(n).then_some(threshold);
+        let app_drag_threshold = n.handlers.app_drag.as_ref().is_some_and(|s| s.payload.is_some()).then_some(threshold);
         let drag_handler = (drag_out.is_none() && app_drag_threshold.is_none()).then(|| n.handlers.on_drag.clone()).flatten();
         if drag_handler.is_some() {
             self.frame.queue.push_press(Action::Drag(path.to_string(), d, crate::PointerButton::Primary), activation);

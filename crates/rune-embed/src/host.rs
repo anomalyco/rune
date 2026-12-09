@@ -294,7 +294,7 @@ pub fn build_app(options: EmbedOptions) -> (App<EmbedState>, EmbedHandle) {
         app: app_handle,
         events,
         mounted,
-        #[cfg(target_arch = "wasm32")]
+        #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
         island: None,
     };
     (app, handle)
@@ -305,7 +305,7 @@ pub fn build_app(options: EmbedOptions) -> (App<EmbedState>, EmbedHandle) {
 ///
 /// Multiple canvases on the same page share one event loop and WebGPU device. Calling
 /// [`EmbedHandle::unmount`] tears down only this canvas without disturbing sibling islands.
-#[cfg(target_arch = "wasm32")]
+#[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
 pub fn mount_canvas(
     canvas_id: impl Into<String>,
     options: EmbedOptions,
@@ -322,7 +322,7 @@ pub struct EmbedHandle {
     app: AppHandle<EmbedState>,
     events: Arc<EventQueue>,
     mounted: Arc<AtomicBool>,
-    #[cfg(target_arch = "wasm32")]
+    #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
     island: Option<rune::IslandHandle>,
 }
 
@@ -522,7 +522,7 @@ impl EmbedHandle {
         self.events.clear_callback();
     }
 
-    #[cfg(all(target_arch = "wasm32", feature = "wasm"))]
+    #[cfg(all(target_arch = "wasm32", target_os = "unknown", feature = "wasm"))]
     pub(crate) fn set_local_on_event(&self, cb: impl FnMut(EmbedEvent) + 'static) {
         self.events.set_local_callback(cb);
     }
@@ -536,7 +536,7 @@ impl EmbedHandle {
         if self.mounted.swap(false, Ordering::AcqRel) {
             self.events.push(EmbedEvent::Unmounted);
             self.events.clear_callback();
-            #[cfg(target_arch = "wasm32")]
+            #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
             if let Some(island) = &self.island {
                 island.unmount();
                 return;
@@ -553,7 +553,7 @@ impl EmbedHandle {
 
     /// On `wasm32`, returns the underlying [`rune::IslandHandle`] when mounted via
     /// [`mount_canvas`].
-    #[cfg(target_arch = "wasm32")]
+    #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
     #[inline]
     pub fn island_handle(&self) -> Option<&rune::IslandHandle> {
         self.island.as_ref()

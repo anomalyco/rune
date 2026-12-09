@@ -1,0 +1,429 @@
+//! Type-erased in-canvas `OverlaySpec<T>` runtime entry for single-canvas web hosts.
+
+use std::sync::Arc;
+use std::sync::atomic::Ordering;
+
+use crate::el::Tx;
+use crate::overlay::{
+    Availability, KeyRequest, OverlayHandle, OverlaySpec, Placement, Shared, Visibility,
+    options::{OverlayCapabilities, OverlayCreated, local_rect_with_pointer},
+};
+use crate::runtime::{AppDriver, Runtime, RuntimeCore};
+use crate::text::TextSystem;
+use crate::{Env, KeyPolicy, OverlayInput, OverlayLevel, OverlayOptions, OverlaySupport, PointerButton, Waker};
+
+use super::{ZBand, point_in_rect, sanitize_dim, sanitize_scale};
+
+/// Defaults inherited from the owning `App<S>` when creating a web overlay.
+#[derive(Clone)]
+pub(crate) struct WebOverlayDefaults {
+    pub(crate) fonts: &'static [&'static [u8]],
+    pub(crate) families: (&'static str, &'static str),
+    pub(crate) emoji_family: Option<String>,
+    pub(crate) script_fallbacks: crate::text::ScriptFallbackMap,
+    pub(crate) font_smoothing: crate::FontSmoothing,
+    pub(crate) wheel_glide: bool,
+    pub(crate) wheel_curve: crate::WheelCurve,
+    pub(crate) wheel_line: Option<f32>,
+    pub(crate) trackpad_momentum: Option<bool>,
+    pub(crate) in_window_popup_menus: bool,
+}
+
+impl Default for WebOverlayDefaults {
+    fn default() -> Self {
+        Self {
+            fonts: &[],
+            families: ("Inter", "IBM Plex Mono"),
+            emoji_family: None,
+            script_fallbacks: Default::default(),
+            font_smoothing: crate::FontSmoothing::default(),
+            wheel_glide: true,
+            wheel_curve: crate::WheelCurve::default(),
+            wheel_line: None,
+            trackpad_momentum: None,
+            in_window_popup_menus: false,
+        }
+    }
+}
+
+/// Deferred overlay builder queued via `AppHandle::overlay` on `wasm32`.
+pub(crate) type WebOverlayBuilder = Box<dyn FnOnce(&WebOverlayDefaults) -> PendingWebOverlay + Send>;
+
+/// Builds a deferred [`WebOverlayBuilder`] paired with its connected [`OverlayHandle<T>`].
+pub(crate) fn make_pending_web_overlay<T: 'static>(
+    build: impl FnOnce() -> (OverlaySpec<T>, T) + Send + 'static,
+) -> (WebOverlayBuilder, OverlayHandle<T>) {
+    let (shared, handle) = OverlayHandle::<T>::pending();
+    let builder: WebOverlayBuilder = Box::new(move |defaults| {
+        let (spec, state) = build();
+        PendingWebOverlay::from_parts(spec, state, defaults, shared)
+    });
+    (builder, handle)
+}
+
+/// Unstarted type-erased overlay destined for [`super::host::InCanvasManager`].
+pub(crate) struct PendingWebOverlay(pub(super) Box<dyn InCanvasOverlay>);
+
+impl PendingWebOverlay {
+    pub(crate) fn new<T: 'static>(
+        spec: OverlaySpec<T>,
+        state: T,
+        defaults: &WebOverlayDefaults,
+    ) -> (Self, OverlayHandle<T>) {
+        let (shared, handle) = OverlayHandle::<T>::pending();
+        (Self::from_parts(spec, state, defaults, shared), handle)
+    }
+
+    fn from_parts<T: 'static>(
+        mut spec: OverlaySpec<T>,
+        state: T,
+        defaults: &WebOverlayDefaults,
+        shared: Arc<Shared<T>>,
+    ) -> Self {
+        if spec.runtime.emoji_family.is_none() {
+            spec.runtime.emoji_family = defaults.emoji_family.clone();
+        }
+        if spec.runtime.script_fallbacks.is_empty() {
+            spec.runtime.script_fallbacks = defaults.script_fallbacks.clone();
+        }
+        spec.runtime.font_smoothing = spec.font_smoothing.unwrap_or(defaults.font_smoothing);
+        spec.runtime.wheel_glide = spec.wheel_glide.unwrap_or(defaults.wheel_glide);
+        spec.runtime.wheel_curve = spec.wheel_curve.unwrap_or(defaults.wheel_curve);
+        spec.runtime.wheel_line = spec.wheel_line.unwrap_or(defaults.wheel_line);
+        spec.runtime.trackpad_momentum = spec.trackpad_momentum.or(defaults.trackpad_momentum);
+        spec.runtime.in_window_popup_menus =
+            spec.in_window_popup_menus.unwrap_or(defaults.in_window_popup_menus);
+        let at = Placement {
+            size: (sanitize_dim(spec.size.0), sanitize_dim(spec.size.1)),
+            edge: spec.edge,
+            margin: spec.margin,
+            align: spec.align,
+            inset: spec.inset,
+        };
+        let input = spec.options.input.resolved(spec.interactive);
+        let level = spec.options.level;
+        let keys = spec.options.keys;
+        let text = TextSystem::for_window(defaults.fonts, defaults.families);
+        let mut rt = Runtime::with_text(state, spec.view, at.size, Env::default(), text);
+        rt.configure(spec.runtime);
+        rt.on_key = spec.on_key;
+        rt.poll = spec.poll;
+        {
+            let core = rt.core_mut();
+            core.transparent = true;
+            core.set_window_key(Some(spec.name));
+            core.set_os_drag(false);
+            core.host.open_urls_natively = true;
+            core.frame.set_record_events(false);
+            crate::render::cpu_boot::attach_text(&mut core.text.atlas);
+            core.set_renderer_kind(crate::RendererKind::Cpu);
+        }
+        Self(Box::new(TypedInCanvasOverlay {
+            name: spec.name,
+            shared,
+            at,
+            options: spec.options,
+            interactive: spec.interactive,
+            level,
+            keys,
+            input,
+            on_created: spec.on_created,
+            on_availability: spec.on_availability,
+            on_outside_press: spec.on_outside_press,
+            setup: spec.setup,
+            rt,
+            rect: [0.0, 0.0, at.size.0, at.size.1],
+            visible: false,
+            available_notified: false,
+            pending_presented: Vec::new(),
+        }))
+    }
+}
+
+/// Capabilities advertised to web in-canvas overlays via `OverlayCreated` / `OverlayHandle`.
+pub(crate) const fn web_overlay_capabilities(keys: KeyPolicy) -> OverlayCapabilities {
+    OverlayCapabilities {
+        capture_exclusion: OverlaySupport::Unsupported,
+        nonactivating_keys: match keys {
+            KeyPolicy::None => OverlaySupport::Unsupported,
+            KeyPolicy::OnDemand | KeyPolicy::Exclusive => OverlaySupport::Supported,
+        },
+        global_pointer: OverlaySupport::Unsupported,
+        placement: OverlaySupport::Supported,
+        always_on_top: OverlaySupport::Supported,
+        click_through: OverlaySupport::Supported,
+        idle_inhibit: OverlaySupport::Unsupported,
+        shortcuts_inhibit: OverlaySupport::Unsupported,
+        outside: OverlaySupport::Unsupported,
+    }
+}
+
+/// Changes produced by draining an overlay's handle requests in one turn.
+#[derive(Default)]
+pub(super) struct OverlayDrain {
+    pub(super) changed: bool,
+    pub(super) closed: bool,
+    pub(super) request_keys: bool,
+    pub(super) release_keys: bool,
+    pub(super) became_hidden: bool,
+    pub(super) became_visible: bool,
+}
+
+/// Non-generic runtime interface for one in-canvas overlay.
+pub(super) trait InCanvasOverlay {
+    fn z_band(&self) -> ZBand;
+    fn visible(&self) -> bool;
+    fn rect(&self) -> [f32; 4];
+    fn keys(&self) -> KeyPolicy;
+    fn accepts_pointer(&self, canvas_pos: (f32, f32)) -> bool;
+    fn connect(&mut self, canvas: (f32, f32), pointer: Option<(f32, f32)>, env: Env, wake: Waker, live_wake: Waker);
+    fn reposition(&mut self, canvas: (f32, f32), pointer: Option<(f32, f32)>, scale: f32) -> bool;
+    fn drain(&mut self, canvas: (f32, f32), pointer: Option<(f32, f32)>, scale: f32) -> OverlayDrain;
+    fn fire_outside_press(&mut self, button: PointerButton) -> bool;
+    fn mark_presented(&mut self);
+    fn rt(&self) -> &RuntimeCore;
+    fn rt_mut(&mut self) -> &mut RuntimeCore;
+    fn with_driver(&mut self, f: &mut dyn FnMut(&mut RuntimeCore, &mut dyn AppDriver));
+    fn close_now(&mut self);
+}
+
+struct TypedInCanvasOverlay<T: 'static> {
+    name: &'static str,
+    shared: Arc<Shared<T>>,
+    at: Placement,
+    options: OverlayOptions,
+    interactive: bool,
+    level: OverlayLevel,
+    keys: KeyPolicy,
+    input: OverlayInput,
+    on_created: Option<Box<dyn FnMut(OverlayCreated)>>,
+    on_availability: Option<fn(&mut T, Availability, &mut Tx)>,
+    on_outside_press: Option<fn(&mut T, PointerButton, &mut Tx)>,
+    setup: Option<fn(&mut T, Waker)>,
+    rt: Runtime<T>,
+    rect: [f32; 4],
+    visible: bool,
+    available_notified: bool,
+    pending_presented: Vec<crate::overlay::AfterPresented<T>>,
+}
+
+impl<T: 'static> TypedInCanvasOverlay<T> {
+    fn sync_rect(&mut self, canvas: (f32, f32), pointer: Option<(f32, f32)>, scale: f32) -> bool {
+        let next = local_rect_with_pointer(self.at, self.options.placement, canvas, pointer);
+        let next = [next[0], next[1], sanitize_dim(next[2]), sanitize_dim(next[3])];
+        let moved = self.rect != next;
+        self.rect = next;
+        let core = self.rt.core_mut();
+        let _ = core.set_window_origin((next[0], next[1]));
+        core.set_viewport((next[2], next[3]), sanitize_scale(scale));
+        moved
+    }
+
+    fn flush_after_hidden(&mut self) {
+        let callbacks = crate::sync::lock_unpoisoned(&self.shared.after_hidden).take();
+        for f in callbacks {
+            self.rt.update(f);
+        }
+    }
+
+    fn close_queues(&mut self) {
+        let u = crate::sync::lock_unpoisoned(&self.shared.updates).close();
+        let h = crate::sync::lock_unpoisoned(&self.shared.after_hidden).close();
+        let p = crate::sync::lock_unpoisoned(&self.shared.after_presented).close();
+        let pending = std::mem::take(&mut self.pending_presented);
+        drop((u, h, p, pending));
+        self.shared.core.closed.store(true, Ordering::Release);
+        self.shared.core.finish_close();
+    }
+}
+
+impl<T: 'static> Drop for TypedInCanvasOverlay<T> {
+    fn drop(&mut self) {
+        self.close_queues();
+    }
+}
+
+impl<T: 'static> InCanvasOverlay for TypedInCanvasOverlay<T> {
+    fn z_band(&self) -> ZBand { ZBand::for_overlay(self.level) }
+    fn visible(&self) -> bool { self.visible }
+    fn rect(&self) -> [f32; 4] { self.rect }
+    fn keys(&self) -> KeyPolicy { self.keys }
+
+    fn accepts_pointer(&self, canvas_pos: (f32, f32)) -> bool {
+        if !self.visible || !point_in_rect(self.rect, canvas_pos) {
+            return false;
+        }
+        match self.input {
+            OverlayInput::None => false,
+            OverlayInput::All | OverlayInput::Legacy => true,
+            OverlayInput::Regions => {
+                let zoom = self.rt.core().zoom().max(1e-3);
+                let local = (
+                    (canvas_pos.0 - self.rect[0]) / zoom,
+                    (canvas_pos.1 - self.rect[1]) / zoom,
+                );
+                self.rt.core().hit_regions().iter().any(|&r| point_in_rect(r, local))
+            }
+        }
+    }
+
+    fn connect(
+        &mut self,
+        canvas: (f32, f32),
+        pointer: Option<(f32, f32)>,
+        env: Env,
+        wake: Waker,
+        live_wake: Waker,
+    ) {
+        let _ = self.name;
+        let caps = web_overlay_capabilities(self.keys);
+        *crate::sync::lock_unpoisoned(&self.shared.core.native) = (None, caps);
+        self.shared.core.availability.store(1, Ordering::Release);
+        *crate::sync::lock_unpoisoned(&self.shared.core.wake) = Some(wake.clone());
+        self.rt.set_live_waker(live_wake);
+        self.rt.core_mut().set_system_dark(env.system_dark);
+        self.rt.set_live_visible(false);
+        let _ = self.sync_rect(canvas, pointer, env.scale);
+        if let Some(setup) = self.setup.take() {
+            setup(&mut self.rt.state, wake);
+        }
+        if let Some(mut on_created) = self.on_created.take() {
+            on_created(OverlayCreated { window_number: None, capabilities: caps });
+        }
+    }
+
+    fn reposition(&mut self, canvas: (f32, f32), pointer: Option<(f32, f32)>, scale: f32) -> bool {
+        self.sync_rect(canvas, pointer, scale)
+    }
+
+    fn drain(&mut self, canvas: (f32, f32), pointer: Option<(f32, f32)>, scale: f32) -> OverlayDrain {
+        let mut out = OverlayDrain::default();
+        if self.shared.core.is_closed() {
+            out.closed = true;
+            if self.visible {
+                self.visible = false;
+                out.became_hidden = true;
+                out.changed = true;
+            }
+            self.close_queues();
+            return out;
+        }
+        let req = std::mem::take(&mut *crate::sync::lock_unpoisoned(&self.shared.core.requests));
+        let mut geometry_dirty = false;
+        if let Some(input) = req.input {
+            self.input = input.resolved(self.interactive);
+            out.changed = true;
+        }
+        if let Some(placement) = req.placement {
+            self.options.placement = placement;
+            geometry_dirty = true;
+        }
+        if let Some(edge) = req.edge {
+            self.at.edge = edge;
+            geometry_dirty = true;
+        }
+        if let Some(margin) = req.margin {
+            self.at.margin = margin;
+            geometry_dirty = true;
+        }
+        if let Some((align, inset)) = req.align {
+            self.at.align = align;
+            self.at.inset = inset;
+            geometry_dirty = true;
+        }
+        if let Some((w, h)) = req.size {
+            self.at.size = (sanitize_dim(w), sanitize_dim(h));
+            geometry_dirty = true;
+        }
+        let updates = crate::sync::lock_unpoisoned(&self.shared.updates).take();
+        for f in updates {
+            if self.rt.update_if(f) {
+                out.changed = true;
+            }
+        }
+        let presented = crate::sync::lock_unpoisoned(&self.shared.after_presented).take();
+        self.pending_presented.extend(presented);
+        if let Some(vis) = req.visibility {
+            match vis {
+                Visibility::Show(_) => {
+                    if !self.visible {
+                        self.visible = true;
+                        self.rt.set_live_visible(true);
+                        out.became_visible = true;
+                        out.changed = true;
+                        geometry_dirty = true;
+                    }
+                    if !self.available_notified {
+                        self.available_notified = true;
+                        if let Some(hook) = self.on_availability {
+                            self.rt.update(|s, tx| hook(s, Availability::Available, tx));
+                            out.changed = true;
+                        }
+                    }
+                }
+                Visibility::Hide(_) => {
+                    if self.visible {
+                        self.visible = false;
+                        self.rt.set_live_visible(false);
+                        out.became_hidden = true;
+                        out.changed = true;
+                    }
+                    let cancelled = std::mem::take(&mut self.pending_presented);
+                    for f in cancelled {
+                        self.rt.update(|s, tx| f(s, crate::PresentedOutcome::Discarded, tx));
+                    }
+                    self.flush_after_hidden();
+                }
+            }
+        } else if !self.visible {
+            self.flush_after_hidden();
+        }
+        if let Some(key_req) = req.keys {
+            match key_req {
+                KeyRequest::Take if self.visible && self.keys != KeyPolicy::None => {
+                    out.request_keys = true;
+                }
+                KeyRequest::Release => {
+                    out.release_keys = true;
+                }
+                _ => {}
+            }
+        }
+        if geometry_dirty && self.sync_rect(canvas, pointer, scale) {
+            out.changed = true;
+        }
+        out
+    }
+
+    fn fire_outside_press(&mut self, button: PointerButton) -> bool {
+        let Some(hook) = self.on_outside_press else { return false };
+        if !self.visible {
+            return false;
+        }
+        self.rt.update(|s, tx| hook(s, button, tx));
+        true
+    }
+
+    fn mark_presented(&mut self) {
+        if !self.visible || self.pending_presented.is_empty() {
+            return;
+        }
+        let callbacks = std::mem::take(&mut self.pending_presented);
+        for f in callbacks {
+            self.rt.update(|s, tx| f(s, crate::PresentedOutcome::Presented(None), tx));
+        }
+    }
+
+    fn rt(&self) -> &RuntimeCore { self.rt.core() }
+    fn rt_mut(&mut self) -> &mut RuntimeCore { self.rt.core_mut() }
+
+    fn with_driver(&mut self, f: &mut dyn FnMut(&mut RuntimeCore, &mut dyn AppDriver)) {
+        let (core, mut driver) = self.rt.split_mut();
+        f(core, &mut driver);
+    }
+
+    fn close_now(&mut self) {
+        self.visible = false;
+        self.close_queues();
+    }
+}

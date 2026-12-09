@@ -188,6 +188,12 @@ pub enum PayloadDragOutcome {
         /// Release position in physical desktop pixels, when known.
         screen: Option<(i32, i32)>,
     },
+    /// The drag handed off to an OS drag-out session ([`El::drag_out`]) after leaving the
+    /// app's windows or via [`Tx::handoff_drag_out`].
+    ///
+    /// The external drag lifecycle continues through [`El::on_drag_start`] and
+    /// [`El::on_drag_end`] with its [`crate::DragOutcome`].
+    HandedOff,
     /// The drag ended without an accepting drop target (released inside a window over a
     /// non-accepting area, or cancelled by focus loss, a modal, or pointer reset).
     Cancelled,
@@ -203,6 +209,12 @@ impl PayloadDragOutcome {
             Self::ReleasedOutside { screen } => screen,
             _ => None,
         }
+    }
+
+    /// `true` when the in-app drag handed off to an OS [`El::drag_out`] session.
+    #[inline]
+    pub fn handed_off(self) -> bool {
+        matches!(self, Self::HandedOff)
     }
 }
 
@@ -299,6 +311,7 @@ pub struct ActiveAppDragInfo {
     pointer: Option<[f32; 2]>,
     grab_offset: [f32; 2],
     source_size: [f32; 2],
+    can_drag_out: bool,
 }
 
 impl ActiveAppDragInfo {
@@ -362,6 +375,13 @@ impl ActiveAppDragInfo {
     #[inline]
     pub fn source_path(&self) -> &str {
         &self.source_path
+    }
+
+    /// `true` when the drag source also carries [`El::drag_out`] on a host supporting OS drags,
+    /// so leaving app windows can hand off to an external OS drag.
+    #[inline]
+    pub fn can_drag_out(&self) -> bool {
+        self.can_drag_out
     }
 }
 
@@ -612,6 +632,7 @@ pub(crate) struct ActiveAppDrag {
     pub source_path: String,
     pub grab_offset: [f32; 2],
     pub source_size: [f32; 2],
+    pub can_drag_out: bool,
     pub prepared: Rc<RefCell<Option<crate::runtime::PreparedDragPreview>>>,
 }
 
@@ -625,6 +646,7 @@ impl ActiveAppDrag {
             pointer,
             grab_offset: self.grab_offset,
             source_size: self.source_size,
+            can_drag_out: self.can_drag_out,
         }
     }
 }

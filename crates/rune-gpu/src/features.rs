@@ -28,9 +28,9 @@ pub(crate) const COMPRESSED_TEXTURE_USAGES: wgpu::TextureUsages = SAMPLE_AND_COP
 /// `RUNE_GPU_BACKEND` asked for this backend (`crate::backend::wgpu_for`).
 ///
 /// `PIPELINE_STATISTICS_QUERY`, `MULTI_DRAW_INDIRECT_COUNT`, `UNIFORM_BUFFER_BINDING_ARRAYS`,
-/// and `ACCELERATION_STRUCTURE_BINDING_ARRAY` are intentionally excluded (matching `wgpu-hal`
-/// 30.0.1): Metal's `MTLCommonCounterSetStatistic` is absent on most Apple Silicon GPUs, Metal
-/// has no GPU-driven indirect draw count without ICBs, and ray tracing is unimplemented.
+/// `ACCELERATION_STRUCTURE_BINDING_ARRAY`, `EXPERIMENTAL_RAY_HIT_VERTEX_RETURN`, and
+/// `EXPERIMENTAL_RAY_TRACING_PIPELINES` are intentionally excluded (matching `wgpu-hal` 30.0.1
+/// on Metal).
 pub(crate) const METAL_FEATURES: wgpu::Features = wgpu::Features::TIMESTAMP_QUERY
     .union(wgpu::Features::TIMESTAMP_QUERY_INSIDE_ENCODERS)
     .union(wgpu::Features::TIMESTAMP_QUERY_INSIDE_PASSES)
@@ -50,7 +50,8 @@ pub(crate) const METAL_FEATURES: wgpu::Features = wgpu::Features::TIMESTAMP_QUER
     .union(wgpu::Features::TEXTURE_COMPRESSION_ASTC)
     .union(wgpu::Features::TEXTURE_COMPRESSION_ASTC_HDR)
     .union(wgpu::Features::TEXTURE_COMPRESSION_ASTC_SLICED_3D)
-    .union(crate::binding_array::METAL_BINDING_ARRAY_FEATURES);
+    .union(crate::binding_array::METAL_BINDING_ARRAY_FEATURES)
+    .union(wgpu::Features::EXPERIMENTAL_RAY_QUERY);
 
 /// Hardware and compiler capabilities probed from an `MTLDevice`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -96,6 +97,8 @@ pub(crate) struct MetalCapabilities {
     pub(crate) bc_texture_compression: Option<bool>,
     /// `argumentBuffersSupport() >= MTLArgumentBuffersTier::Tier2` (Metal Tier 2 argument buffers).
     pub(crate) argument_buffers_tier2: bool,
+    /// Both `-[MTLDevice supportsRaytracing]` and `-[MTLDevice supportsRaytracingFromRender]`.
+    pub(crate) supports_raytracing: bool,
     /// Initial MSL `(major, minor)` language version selected for the device and OS.
     pub(crate) msl_version: (u8, u8),
 }
@@ -280,6 +283,7 @@ pub(crate) fn metal_features(caps: MetalCapabilities) -> wgpu::Features {
     features.set(wgpu::Features::PARTIALLY_BOUND_BINDING_ARRAY, tex_array);
     features.set(wgpu::Features::BUFFER_BINDING_ARRAY, supports_buffer_binding_array(caps));
     features.set(wgpu::Features::STORAGE_RESOURCE_BINDING_ARRAY, supports_storage_resource_binding_array(caps));
+    features.set(wgpu::Features::EXPERIMENTAL_RAY_QUERY, crate::ray_query::supports_ray_query(caps));
     features
 }
 

@@ -255,7 +255,7 @@ fn clear_drops_pages_slots_and_replaces_cleanly() {
     assert_eq!(atlas.pages[0].dirty, Some((0, 4)));
 }
 
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
 #[test]
 fn pixels_set_does_not_wait_for_atlas_copy_and_copy_stays_consistent() {
     use std::sync::atomic::AtomicUsize;
@@ -322,7 +322,7 @@ fn pixels_set_does_not_wait_for_atlas_copy_and_copy_stays_consistent() {
     assert_eq!(atlas.pages[next.page].dirty, None);
 }
 
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
 #[test]
 fn pixels_set_resize_during_copy_finishes_old_frame_and_next_place_resizes() {
     let assert_rect_filled = |atlas: &ImageAtlas, placed: Placed, pixel: [u8; 4]| {
@@ -377,7 +377,7 @@ fn pixels_set_resize_during_copy_finishes_old_frame_and_next_place_resizes() {
     }
 }
 
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
 #[test]
 fn pixels_concurrent_sets_during_copy_stay_bounded_to_one_extra_frame() {
     let px = Pixels::new();
@@ -446,7 +446,7 @@ fn pixels_concurrent_sets_during_copy_stay_bounded_to_one_extra_frame() {
     assert!(px.rgba_weak().is_none());
 }
 
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
 #[test]
 fn pixels_set_reuses_arc_in_place_when_unshared_and_during_coalesced_updates() {
     let px = Pixels::new();
@@ -635,7 +635,7 @@ fn pixels_replace_recycles_buffers_in_steady_state_coalesced_and_edge_transition
     assert!(px.replace(2, 1, vec![9; 8]).is_empty());
 }
 
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
 #[test]
 fn pixels_replace_during_concurrent_atlas_copy_returns_empty_and_drops_old_after_copy() {
     let px = Pixels::new();

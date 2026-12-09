@@ -182,7 +182,7 @@ impl ImageAtlas {
     fn read_live_slot(
         slot: &Slot,
         level: usize,
-        #[cfg_attr(target_arch = "wasm32", allow(unused_variables))]
+        #[cfg_attr(all(target_arch = "wasm32", target_os = "unknown"), allow(unused_variables))]
         notify_fallback: bool,
         f: impl FnOnce(&[u8]),
     ) -> Option<usize> {
@@ -223,12 +223,12 @@ impl ImageAtlas {
                         if let Some(bytes) = check_mip(mips, level, slot.w, slot.h, need) { f(bytes); }
                         None
                     }
-                    #[cfg(not(target_arch = "wasm32"))]
+                    #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
                     crate::animated::ReconstructedFrame::StreamExact(mips) => {
                         if let Some(bytes) = check_mip(&mips, level, slot.w, slot.h, need) { f(bytes); }
                         None
                     }
-                    #[cfg(not(target_arch = "wasm32"))]
+                    #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
                     crate::animated::ReconstructedFrame::StreamFallback { actual_frame, mips } => {
                         let slice = mips.as_deref().map_or(decoded.mips.as_slice(), Vec::as_slice);
                         if let Some(bytes) = check_mip(slice, level, slot.w, slot.h, need) {

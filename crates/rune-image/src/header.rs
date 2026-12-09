@@ -38,7 +38,7 @@ pub(super) fn check(bytes: &[u8]) -> Result<(), ImageError> {
     check_with_limits(bytes, ImageLimits::new())
 }
 
-#[cfg_attr(not(any(test, target_arch = "wasm32")), allow(dead_code))]
+#[cfg_attr(not(any(test, all(target_arch = "wasm32", target_os = "unknown"))), allow(dead_code))]
 pub(super) fn check_with_limits(bytes: &[u8], limits: ImageLimits) -> Result<(), ImageError> {
     if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
         check_png(bytes, limits)

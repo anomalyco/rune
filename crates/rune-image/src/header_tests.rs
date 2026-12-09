@@ -714,7 +714,7 @@ fn web_header_check_matches_chrome_supported_and_refused_formats() {
     assert!(check(&tga_uncompressed).is_err());
 }
 
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
 #[test]
 fn real_encoded_images_in_every_raster_format_pass_header_check() {
     let rgba = image::RgbaImage::from_pixel(12, 8, image::Rgba([20, 40, 60, 255]));

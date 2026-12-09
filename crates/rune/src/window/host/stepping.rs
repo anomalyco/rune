@@ -543,6 +543,7 @@ impl Host {
         if !painting && let Some(action) = self.app.rt_mut().take_titlebar_action() && let Some(w) = self.win.as_ref() {
             w.run_titlebar_action(self.app.rt_mut(), action);
         }
+        self.start_pending_drag_out();
         let Some((request, min)) = take_clamped_frame_request(
             self.app.rt_mut(),
             &mut self.options,

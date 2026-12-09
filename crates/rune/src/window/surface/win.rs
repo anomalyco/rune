@@ -75,9 +75,11 @@ pub(in crate::window) struct Win {
 #[cfg(target_os = "windows")]
 impl Drop for Win {
     fn drop(&mut self) {
-        // Release the accessibility adapter, swap-chain waits/tracking, video layers, and GPU
-        // surfaces before `native` (which owns the DirectComposition `Handover`) and `window`
-        // (`HWND`) drop.
+        // Detach hosted native view HWNDs back to their parking window while `window` is still
+        // live, then release the accessibility adapter, swap-chain waits/tracking, video layers,
+        // and GPU surfaces before `native` (which owns the DirectComposition `Handover`) and
+        // `window` (`HWND`) drop.
+        self.native.native_views.detach_all();
         self.a11y.take();
         self.native.slot.reset();
         self.native.dxgi_present.reset();

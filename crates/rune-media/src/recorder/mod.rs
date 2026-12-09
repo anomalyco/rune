@@ -166,7 +166,7 @@ pub(crate) struct Shared {
 /// Whether recorders use the device backend: in a window, and always in a browser (which has
 /// no headless mode and no file system for a fake microphone's WAV).
 fn devices() -> bool {
-    cfg!(target_arch = "wasm32") || crate::video::playback_enabled()
+    cfg!(all(target_arch = "wasm32", target_os = "unknown")) || crate::video::playback_enabled()
 }
 
 /// Seconds since the first recorder looked, for elapsed time in a window.

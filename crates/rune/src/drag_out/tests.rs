@@ -84,6 +84,23 @@ fn the_snapshot_frame_is_its_pixel_aligned_crop() {
     assert_eq!(image.frame([10.2, 5.3, 20.0, 10.0], (0.0, 0.0), (41.0, 21.0)), [10.0, 5.0, 20.5, 10.5]);
 }
 
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn align_snapshot_to_bounds_shifts_only_after_handoff() {
+    let rect = [10.0, 10.0, 80.0, 40.0];
+    let mut normal = DragImage::rgba(4, 4, &[255; 64]).unwrap().size(80.0, 40.0);
+    normal.placement = Placement::At(10.0, 10.0);
+    normal.align_snapshot_to_bounds(rect, rect, (25.0, 25.0));
+    assert_eq!(normal.placement, Placement::At(10.0, 10.0), "normal drag keeps pixel-aligned At");
+
+    let mut handed = DragImage::rgba(4, 4, &[255; 64]).unwrap().size(80.0, 40.0);
+    handed.placement = Placement::At(10.0, 10.0);
+    let handoff_bounds = [225.0, 35.0, 80.0, 40.0];
+    handed.align_snapshot_to_bounds(rect, handoff_bounds, (240.0, 50.0));
+    assert_eq!(handed.placement, Placement::Element, "handoff moves snapshot to shifted bounds");
+    assert_eq!(handed.frame(handoff_bounds, (240.0, 50.0), (80.0, 40.0)), handoff_bounds);
+}
+
 #[test]
 fn an_opaque_backing_fills_transparent_pixels_and_keeps_opaque_ones() {
     let image = DragImage::rgba(3, 1, &[255, 0, 0, 255, 0, 0, 0, 0, 255, 255, 255, 128]).unwrap().size(3.0, 1.0).over_element();

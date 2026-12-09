@@ -590,3 +590,4 @@ mod inline_width {
         assert_eq!(p[2], 300.0);
     }
 }
+

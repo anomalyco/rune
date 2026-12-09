@@ -48,9 +48,7 @@ fn view(s: &State, _: &mut Cx<State>) -> El {
 }
 
 fn on_key(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
-    let taken = rune_knobs::key(&mut s.knobs, ev); // ⌃⌥⌘K, and Esc while open
-    if taken { tx.motion(s.knobs.slide()) } // the page slides over with the panel
-    taken
+    rune_knobs::key_groups(&mut s.knobs, GROUPS, ev, tx) // ⌃⌥⌘K, Esc, and ⌃⌥[ / ⌃⌥] while open
 }
 ```
 

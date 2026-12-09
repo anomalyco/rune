@@ -112,6 +112,7 @@ pub(in crate::render) struct Layer {
     /// (may extend outside the window so panning reveals already-rasterized pixels).
     pub edges: [i32; 4],
     pub additive: bool,
+    pub blend_mode: crate::render::BlendMode,
     /// The round hole its composite cuts (`El::cutout_circle`).
     pub hole: [f32; 4],
     /// A quarter turn (`quarter`): its contents paint upright into a target of their own, and
@@ -141,7 +142,7 @@ const QUARTER_EPS: f32 = 1e-4;
 pub(in crate::render) fn quarter(i: &Instance) -> Option<([f32; 2], [f32; 2])> {
     if i.is_affine_layer() || i.is_perspective_layer() { return None; }
     let angle = i.border[1];
-    if angle == 0.0 || !angle.is_finite() || i.params[3] == 1.0 || i.params[0] == shader_consts::LAYER_ADDITIVE_PARAM { return None; }
+    if angle == 0.0 || !angle.is_finite() || i.params[3] == 1.0 || i.layer_blend() == crate::render::Blend::PlusLighter { return None; }
     let k = angle / std::f32::consts::FRAC_PI_2;
     if (k - k.round()).abs() > QUARTER_EPS { return None; }
     let cs = match (k.round() as i64).rem_euclid(4) { 0 => [1.0, 0.0], 1 => [0.0, 1.0], 2 => [-1.0, 0.0], _ => [0.0, -1.0] };
@@ -227,10 +228,11 @@ fn plan_layers_inner(
                 || i.layer_transform().is_some_and(crate::render::LayerTransform::is_singular)
                 || parent.is_some_and(|p| plans[p].show == Show::Hidden);
             let cache = i.params[3] == 1.0;
-            let additive = i.params[0] == shader_consts::LAYER_ADDITIVE_PARAM;
+            let additive = i.layer_blend() == crate::render::Blend::PlusLighter;
+            let blend_mode = i.layer_blend_mode();
             let additive_parent = parent.is_some_and(|p| plans[p].additive);
             let hole = if cache { [0.0; 4] } else { i.radii };
-            let flat = !cache && opacity == 1.0 && !additive && !additive_parent && i.fade[3] == 0
+            let flat = !cache && opacity == 1.0 && !additive && !additive_parent && blend_mode.is_normal() && i.fade[3] == 0
                 && is_scissor_clip(i.clip, i.fade) && hole[3] == 0.0;
             let turn = if hidden { None } else { quarter(i) };
             let free = turn.is_some() || parent_free;
@@ -252,7 +254,7 @@ fn plan_layers_inner(
             scope.insert(index as u32, plan_id);
             marks.push((index as u32, plan_id));
             open.push(OpenLayer { at: plans.len(), edges: [i.rect[0], i.rect[1], i.rect[0] + i.rect[2], i.rect[1] + i.rect[3]], clip: i.clip, limit, cache, turn, free, frame });
-            plans.push(Layer { begin: index as u32, end: 0, show, bounds: [0; 4], vis: [0; 4], edges: [0; 4], additive, hole, turn: None, cache: cache_key, cache_ref: None });
+            plans.push(Layer { begin: index as u32, end: 0, show, bounds: [0; 4], vis: [0; 4], edges: [0; 4], additive, blend_mode, hole, turn: None, cache: cache_key, cache_ref: None });
         }
         Some(Kind::LayerEnd) => {
             let Some(o) = open.pop() else { continue };

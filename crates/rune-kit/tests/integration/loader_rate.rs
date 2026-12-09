@@ -1,5 +1,5 @@
-//! `Loader` rotation pacing (`.fps`), period (`.period`), and pause (`.paused`): defaults stay at
-//! display rate / 900 ms, paced loaders sleep on their own timer, and paused / offscreen /
+//! `Loader` rotation pacing (`.fps`), period (`.period`), and pause (`.paused`): defaults pace at
+//! 30 fps / 900 ms, paced loaders sleep on their own timer, and paused / offscreen /
 //! reduced-motion loaders cost no frames.
 
 use rune::render::KIND_GLYPH;
@@ -54,22 +54,36 @@ fn angle_diff(a: f32, b: f32) -> f32 {
 }
 
 #[test]
-fn default_loader_runs_at_display_rate_with_900ms_period() {
+fn default_loader_runs_at_30fps_with_900ms_period() {
+    let expected_dt = 1.0 / 30.0;
     let mut rt = Runtime::new(S::base(), view, (100.0, 100.0), Env::new(true, 1.0));
-    assert!(rt.frame(0.0), "default Loader keeps requesting display frames");
-    assert_eq!(rt.wake_deadline(), None, "default Loader uses display link, not a timer");
-    assert_eq!(rt.ambient, None);
+    assert!(!rt.frame(0.0), "default 30 fps Loader sleeps between timer wakes");
+    assert!((rt.wake_deadline().expect("30 Hz wake armed") - expected_dt).abs() < 1e-9);
+    assert!((rt.ambient.expect("ambient interval") - expected_dt as f32).abs() < 1e-6);
     assert_eq!(arc_turn(&rt), 0.0);
 
-    // Half a 0.9 s period is a half turn (pi radians).
-    for _ in 0..9 {
-        assert!(rt.frame(0.05));
+    // Step via the 30 Hz timer wakes over 1 s: 30 wakes, zero view rebuilds, exact 0.9 s period.
+    let commits = rt.stats.commits;
+    let mut frames = 0usize;
+    let mut prev = arc_turn(&rt);
+    while let Some(due) = rt.wake_deadline() {
+        if due > 1.0 + 1e-9 {
+            break;
+        }
+        let dt = due - rt.clock;
+        assert!(!rt.frame(dt), "default Loader stays timer-driven on wake {frames}");
+        frames += 1;
+        let turn = arc_turn(&rt);
+        let expected = ((due / 0.9) % 1.0) as f32 * std::f32::consts::TAU;
+        assert!(
+            angle_diff(turn, expected) < 1e-3,
+            "wake {frames} at {due:.4}s: turn {turn} != expected {expected}"
+        );
+        assert_ne!(turn, prev, "arc angle advances on each 30 fps wake");
+        prev = turn;
     }
-    assert!(
-        angle_diff(arc_turn(&rt), std::f32::consts::PI) < 1e-3,
-        "default period is 0.9 s: got {} rad at t=0.45 s",
-        arc_turn(&rt)
-    );
+    assert_eq!(frames, 30, "default 30 fps Loader draws 30 timer wakes over 1 second");
+    assert_eq!(rt.stats.commits, commits, "timer wakes must not rebuild the view");
 
     for (label, state) in [
         ("offscreen", S { y: 200.0, ..S::base() }),
@@ -117,7 +131,7 @@ fn loader_fps_paces_on_timer_and_normalizes_edge_values() {
     assert!((slow.wake_deadline().expect("1 Hz wake") - 1.0).abs() < 1e-9);
 
     // Cycle::DISPLAY_RATE, non-positive, and non-finite values normalize to display rate.
-    for raw in [Cycle::DISPLAY_RATE, -5.0, f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+    for raw in [Cycle::DISPLAY_RATE, -0.0, -5.0, f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
         let mut r = Runtime::new(S { fps: Some(raw), ..S::base() }, view, (100.0, 100.0), Env::new(true, 1.0));
         assert!(r.frame(0.0), "fps({raw:?}) normalizes to display rate");
         assert_eq!(r.wake_deadline(), None, "fps({raw:?}) arms no timer wake");
@@ -157,8 +171,8 @@ fn loader_period_sets_turn_duration_and_guards_invalid_inputs() {
     // Non-positive and non-finite periods fall back safely to the 0.9 s default.
     for bad in [0.0, -1.0, f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
         let mut r = Runtime::new(S { period: Some(bad), ..S::base() }, view, (100.0, 100.0), Env::new(true, 1.0));
-        assert!(r.frame(0.0), "period({bad:?}) falls back cleanly without panicking");
-        assert!(r.frame(0.45));
+        assert!(!r.frame(0.0), "period({bad:?}) falls back cleanly without panicking");
+        assert!(!r.frame(0.45));
         assert!(
             angle_diff(arc_turn(&r), std::f32::consts::PI) < 1e-3,
             "period({bad:?}) falls back to 0.9 s default: got {}",
@@ -169,8 +183,8 @@ fn loader_period_sets_turn_duration_and_guards_invalid_inputs() {
 
 #[test]
 fn loader_paused_freezes_in_place_without_wakes_and_resumes_cleanly() {
-    // Starting paused (both display-rate and paced) requests no frames and arms no wakes.
-    for (label, fps) in [("display-rate", None), ("paced", Some(10.0))] {
+    // Starting paused (default, display-rate, and custom paced) requests no frames and arms no wakes.
+    for (label, fps) in [("default-30fps", None), ("display-rate", Some(Cycle::DISPLAY_RATE)), ("paced", Some(10.0))] {
         let mut r = Runtime::new(S { fps, paused: true, ..S::base() }, view, (100.0, 100.0), Env::new(true, 1.0));
         assert!(!r.frame(0.0), "{label} paused Loader requests no display frames");
         assert_eq!(r.wake_deadline(), None, "{label} paused Loader arms no timer wake");

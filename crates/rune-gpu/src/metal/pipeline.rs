@@ -246,7 +246,7 @@ pub(super) fn create(shared: &Arc<Shared>, desc: &wgpu::RenderPipelineDescriptor
         None => {
             let vertex = Use { module: desc.vertex.module, entry: desc.vertex.entry_point, kind: naga::ShaderStage::Vertex };
             let fragment = desc.fragment.as_ref().map(|f| Use { module: f.module, entry: f.entry_point, kind: naga::ShaderStage::Fragment });
-            derive::layout(&[Some(vertex), fragment].into_iter().flatten().collect::<Vec<_>>(), shared.device_features, shared.binding_array_limits)
+            derive::layout(&[Some(vertex), fragment].into_iter().flatten().collect::<Vec<_>>(), shared.device_features, shared.binding_array_limits, shared.ray_query_limits)
         }
     };
     let (class, primitive) = topology(desc.primitive.topology);

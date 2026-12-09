@@ -5,7 +5,7 @@ use crate::{ImageCache, ImageLimits, header, mips, scaled};
 
 /// Encodes a solid-color or two-band RGB8 PNG quickly (fast deflate, no filter) so even >8192 px
 /// images encode in milliseconds inside unit tests.
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
 fn encode_banded_rgb_png(w: u32, h: u32, top: [u8; 3], bottom: [u8; 3]) -> Vec<u8> {
     let mut out = Vec::new();
     let mut enc = png::Encoder::new(&mut out, w, h);
@@ -27,7 +27,7 @@ fn encode_banded_rgb_png(w: u32, h: u32, top: [u8; 3], bottom: [u8; 3]) -> Vec<u
     out
 }
 
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
 fn encode_solid_rgb_jpeg(w: u32, h: u32, color: [u8; 3]) -> Vec<u8> {
     let mut raw = Vec::with_capacity(w as usize * h as usize * 3);
     let row: Vec<u8> = color.repeat(w as usize);
@@ -69,7 +69,7 @@ fn inject_jpeg_exif_orientation(jpeg: &[u8], orient: u16) -> Vec<u8> {
 }
 
 /// Inserts a valid PNG `eXIf` chunk with Orientation `orient` immediately after `IHDR`.
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
 fn inject_png_exif_orientation(png_bytes: &[u8], orient: u16) -> Vec<u8> {
     let mut tiff = Vec::new();
     tiff.extend_from_slice(b"MM");
@@ -99,7 +99,7 @@ fn inject_png_exif_orientation(png_bytes: &[u8], orient: u16) -> Vec<u8> {
     out
 }
 
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
 fn crc32_ieee(data: &[u8]) -> u32 {
     let mut crc = 0xffff_ffffu32;
     for &b in data {
@@ -111,7 +111,7 @@ fn crc32_ieee(data: &[u8]) -> u32 {
     !crc
 }
 
-#[cfg(any(not(target_arch = "wasm32"), feature = "png"))]
+#[cfg(any(not(all(target_arch = "wasm32", target_os = "unknown")), feature = "png"))]
 #[test]
 fn row_downsampler_matches_full_buffer_area_filter_for_rgb_and_rgba() {
     // Non-power-of-two odd dimensions with translucent pixels and color gradients.
@@ -148,7 +148,7 @@ fn row_downsampler_matches_full_buffer_area_filter_for_rgb_and_rgba() {
     assert_eq!(got_rgb, expected_rgb, "RowDownsampler RGB must match downsample_rgb_to_rgba exactly");
 }
 
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
 #[test]
 fn scaled_png_over_8192_rejects_by_default_and_streams_when_opted_in() {
     let png_bytes = encode_banded_rgb_png(9000, 64, [240, 20, 20], [20, 40, 240]);
@@ -178,7 +178,7 @@ fn scaled_png_over_8192_rejects_by_default_and_streams_when_opted_in() {
     assert_eq!(cache.load_scaled_with_limits(png_bytes, 100.0, 1.0, tight_out).wait(), Ok([100, 1]));
 }
 
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
 #[test]
 fn scaled_png_over_256_mib_rgba_streams_inside_default_alloc_cap() {
     // 9000 x 8000 = 72 MP (> 67M MAX_PIXELS, 288 MiB as RGBA8 > 256 MiB MAX_ALLOC).
@@ -200,7 +200,7 @@ fn scaled_png_over_256_mib_rgba_streams_inside_default_alloc_cap() {
     assert_eq!(px, &[10, 200, 30, 255]);
 }
 
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
 #[test]
 fn scaled_jpeg_over_8192_and_over_256_mib_uses_dct_scaling_and_exif() {
     // 9600 x 7200 = 69.12 MP (> 67M MAX_PIXELS, 276 MiB as RGBA8 > 256 MiB MAX_ALLOC).
@@ -227,7 +227,7 @@ fn scaled_jpeg_over_8192_and_over_256_mib_uses_dct_scaling_and_exif() {
     assert_eq!(img_rot.wait(), Ok([6, 450]));
 }
 
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
 #[test]
 fn scaled_png_handles_exif_grayscale_alpha_and_interlaced_source_alloc_fallback() {
     let cache = ImageCache::new(Arc::new(|| {}));
@@ -264,7 +264,7 @@ fn scaled_png_handles_exif_grayscale_alpha_and_interlaced_source_alloc_fallback(
     assert_eq!(cache.load_scaled_with_limits(bmp, 8.0, 1.0, raised_alloc).wait(), Ok([8, 8]));
 }
 
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
 #[test]
 fn file_scaled_and_file_scaled_with_limits_scale_rasters_isolate_cache_and_preserve_svg() {
     let dir = std::env::temp_dir().join(format!(

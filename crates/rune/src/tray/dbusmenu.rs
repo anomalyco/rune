@@ -138,6 +138,7 @@ enum DbusMenuKey {
     Separator { parent: i32, occurrence: usize },
 }
 
+#[derive(Debug, PartialEq, Eq)]
 enum DbusMenuNode {
     Action {
         id: String,
@@ -159,6 +160,7 @@ enum DbusMenuNode {
     Separator,
 }
 
+#[derive(Debug, PartialEq, Eq)]
 struct DbusMenuEntry {
     id: i32,
     key: DbusMenuKey,
@@ -190,13 +192,18 @@ impl DbusMenu {
         menu
     }
 
-    pub(super) fn update(&mut self, items: Vec<TrayItem>) -> u32 {
-        self.assign(&items);
+    /// Replaces the menu items and advances `revision` only when the resolved menu tree or item
+    /// properties changed. Returns `true` when `revision` advanced and callers should emit
+    /// `com.canonical.dbusmenu.LayoutUpdated`.
+    pub(super) fn update(&mut self, items: Vec<TrayItem>) -> bool {
+        if !self.assign(&items) {
+            return false;
+        }
         self.revision = self.revision.wrapping_add(1);
         if self.revision == 0 {
             self.revision = 1;
         }
-        self.revision
+        true
     }
 
     pub(super) fn revision(&self) -> u32 {
@@ -283,11 +290,9 @@ impl DbusMenu {
         self.entries.get(idx)
     }
 
-    fn assign(&mut self, items: &[TrayItem]) {
+    fn assign(&mut self, items: &[TrayItem]) -> bool {
         let mut previous: HashMap<DbusMenuKey, i32> =
-            self.entries.drain(..).map(|entry| (entry.key, entry.id)).collect();
-        self.index_by_id.clear();
-        self.root_children.clear();
+            self.entries.iter().map(|entry| (entry.key.clone(), entry.id)).collect();
         let mut reserved: HashSet<i32> = previous.values().copied().collect();
         let mut entries = Vec::with_capacity(items.len());
         let mut index_by_id = HashMap::with_capacity(items.len());
@@ -301,9 +306,13 @@ impl DbusMenu {
             &mut entries,
             &mut index_by_id,
         );
+        if self.entries == entries && self.root_children == root_children {
+            return false;
+        }
         self.entries = entries;
         self.index_by_id = index_by_id;
         self.root_children = root_children;
+        true
     }
 
     #[allow(clippy::too_many_arguments)]

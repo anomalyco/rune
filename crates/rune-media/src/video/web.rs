@@ -7,60 +7,60 @@
 //! reports a new frame. Paused and off-screen clips re-arm no callbacks and upload nothing.
 
 mod state;
-#[cfg(all(target_arch = "wasm32", feature = "web-video"))]
+#[cfg(all(target_arch = "wasm32", target_os = "unknown", feature = "web-video"))]
 mod tracks;
 
-#[cfg(all(target_arch = "wasm32", feature = "web-video"))]
+#[cfg(all(target_arch = "wasm32", target_os = "unknown", feature = "web-video"))]
 use self::state::{
     ElementAccess, FrameSample, FrameUploadTracker, HAVE_METADATA, TextTrackRegistry, WebMediaHost,
     apply_play_error, classify_element_access, classify_play_error, item_from_dom, next_due,
     parse_metadata, run_web_turn, sanitize_time, validate_source,
 };
-#[cfg(all(target_arch = "wasm32", feature = "web-video"))]
+#[cfg(all(target_arch = "wasm32", target_os = "unknown", feature = "web-video"))]
 pub(super) use self::tracks::{
     active_text_cue, active_text_cues, active_text_track, add_text_track,
     can_enter_picture_in_picture, clear_text_tracks, exit_picture_in_picture,
     is_picture_in_picture, pip_native_captions, remove_text_track,
     replace_text_track, request_picture_in_picture, select_text_track, set_pip_native_captions,
 };
-#[cfg(all(target_arch = "wasm32", feature = "web-video"))]
+#[cfg(all(target_arch = "wasm32", target_os = "unknown", feature = "web-video"))]
 use super::phases::{Item, LOAD_PATIENCE};
-#[cfg(all(target_arch = "wasm32", feature = "web-video"))]
+#[cfg(all(target_arch = "wasm32", target_os = "unknown", feature = "web-video"))]
 use super::{Kind, MediaSource, Meta, Shared, playback_enabled};
-#[cfg(all(target_arch = "wasm32", feature = "web-video"))]
+#[cfg(all(target_arch = "wasm32", target_os = "unknown", feature = "web-video"))]
 use crate::lock::lock;
-#[cfg(all(target_arch = "wasm32", feature = "web-video"))]
+#[cfg(all(target_arch = "wasm32", target_os = "unknown", feature = "web-video"))]
 use crate::native_surface::{ByteFrame, NativeSurface};
-#[cfg(all(target_arch = "wasm32", feature = "web-video"))]
+#[cfg(all(target_arch = "wasm32", target_os = "unknown", feature = "web-video"))]
 use rune_core::time::Instant;
-#[cfg(all(target_arch = "wasm32", feature = "web-video"))]
+#[cfg(all(target_arch = "wasm32", target_os = "unknown", feature = "web-video"))]
 use std::cell::{Cell, RefCell};
-#[cfg(all(target_arch = "wasm32", feature = "web-video"))]
+#[cfg(all(target_arch = "wasm32", target_os = "unknown", feature = "web-video"))]
 use std::rc::Rc;
-#[cfg(all(target_arch = "wasm32", feature = "web-video"))]
+#[cfg(all(target_arch = "wasm32", target_os = "unknown", feature = "web-video"))]
 use std::sync::{Arc, Mutex, Weak};
-#[cfg(all(target_arch = "wasm32", feature = "web-video"))]
+#[cfg(all(target_arch = "wasm32", target_os = "unknown", feature = "web-video"))]
 use wasm_bindgen::JsCast;
-#[cfg(all(target_arch = "wasm32", feature = "web-video"))]
+#[cfg(all(target_arch = "wasm32", target_os = "unknown", feature = "web-video"))]
 use wasm_bindgen::JsValue;
-#[cfg(all(target_arch = "wasm32", feature = "web-video"))]
+#[cfg(all(target_arch = "wasm32", target_os = "unknown", feature = "web-video"))]
 use wasm_bindgen::closure::Closure;
 
 // ============================================================================
 // wasm32 DOM backend (`feature = "web-video"`)
 // ============================================================================
 
-#[cfg(all(target_arch = "wasm32", feature = "web-video"))]
+#[cfg(all(target_arch = "wasm32", target_os = "unknown", feature = "web-video"))]
 #[derive(Default)]
 struct RvfcState {
     token: u64,
     media_time: Option<f64>,
 }
 
-#[cfg(all(target_arch = "wasm32", feature = "web-video"))]
+#[cfg(all(target_arch = "wasm32", target_os = "unknown", feature = "web-video"))]
 type EventListener = (&'static str, Closure<dyn FnMut(web_sys::Event)>);
 
-#[cfg(all(target_arch = "wasm32", feature = "web-video"))]
+#[cfg(all(target_arch = "wasm32", target_os = "unknown", feature = "web-video"))]
 struct WebElement {
     media: web_sys::HtmlMediaElement,
     video: Option<web_sys::HtmlVideoElement>,
@@ -76,7 +76,7 @@ struct WebElement {
     tracker: FrameUploadTracker,
 }
 
-#[cfg(all(target_arch = "wasm32", feature = "web-video"))]
+#[cfg(all(target_arch = "wasm32", target_os = "unknown", feature = "web-video"))]
 impl WebElement {
     fn new(shared: &Arc<Shared>, url: &str, kind: Kind, muted: bool, volume: f32) -> Result<Self, String> {
         let document = web_sys::window()
@@ -292,7 +292,7 @@ impl WebElement {
     }
 }
 
-#[cfg(all(target_arch = "wasm32", feature = "web-video"))]
+#[cfg(all(target_arch = "wasm32", target_os = "unknown", feature = "web-video"))]
 impl Drop for WebElement {
     fn drop(&mut self) {
         self.play_gen.set(self.play_gen.get().wrapping_add(1));
@@ -313,7 +313,7 @@ impl Drop for WebElement {
     }
 }
 
-#[cfg(all(target_arch = "wasm32", feature = "web-video"))]
+#[cfg(all(target_arch = "wasm32", target_os = "unknown", feature = "web-video"))]
 fn set_playback_rate(media: &web_sys::HtmlMediaElement, rate: f32) {
     // Browsers can throw for a rate outside their supported range. Try the requested rate
     // first, then fall back to the range common to browser media elements.
@@ -323,13 +323,13 @@ fn set_playback_rate(media: &web_sys::HtmlMediaElement, rate: f32) {
     }
 }
 
-#[cfg(all(target_arch = "wasm32", feature = "web-video"))]
+#[cfg(all(target_arch = "wasm32", target_os = "unknown", feature = "web-video"))]
 fn has_rvfc(video: &web_sys::HtmlVideoElement) -> bool {
     js_sys::Reflect::get(video.as_ref(), &JsValue::from_str("requestVideoFrameCallback"))
         .is_ok_and(|v| v.is_function())
 }
 
-#[cfg(all(target_arch = "wasm32", feature = "web-video"))]
+#[cfg(all(target_arch = "wasm32", target_os = "unknown", feature = "web-video"))]
 #[derive(Default)]
 pub(crate) struct Native {
     element: Option<WebElement>,
@@ -340,14 +340,14 @@ pub(crate) struct Native {
 
 // SAFETY: wasm32 without threads runs on the single browser main thread; all access to `Native`
 // occurs on that thread.
-#[cfg(all(target_arch = "wasm32", not(target_feature = "atomics"), feature = "web-video"))]
+#[cfg(all(target_arch = "wasm32", target_os = "unknown", not(target_feature = "atomics"), feature = "web-video"))]
 #[allow(unsafe_code)]
 unsafe impl Send for Native {}
 
-#[cfg(all(target_arch = "wasm32", feature = "web-video"))]
+#[cfg(all(target_arch = "wasm32", target_os = "unknown", feature = "web-video"))]
 static AUDIO: Mutex<Vec<Weak<Shared>>> = Mutex::new(Vec::new());
 
-#[cfg(all(target_arch = "wasm32", feature = "web-video"))]
+#[cfg(all(target_arch = "wasm32", target_os = "unknown", feature = "web-video"))]
 struct DomMediaHost<'a> {
     shared: &'a Arc<Shared>,
     native: &'a mut Native,
@@ -355,7 +355,7 @@ struct DomMediaHost<'a> {
     surface_wake: Option<rune_core::Waker>,
 }
 
-#[cfg(all(target_arch = "wasm32", feature = "web-video"))]
+#[cfg(all(target_arch = "wasm32", target_os = "unknown", feature = "web-video"))]
 impl WebMediaHost for DomMediaHost<'_> {
     fn has_element(&self) -> bool {
         self.native.element.is_some()
@@ -529,7 +529,7 @@ impl WebMediaHost for DomMediaHost<'_> {
     }
 }
 
-#[cfg(all(target_arch = "wasm32", feature = "web-video"))]
+#[cfg(all(target_arch = "wasm32", target_os = "unknown", feature = "web-video"))]
 pub(super) fn created(shared: &Arc<Shared>) {
     if let Err(err) = validate_source(&shared.source, &shared.headers, shared.kind) {
         lock(&shared.ctl).fail(err);
@@ -547,7 +547,7 @@ pub(super) fn created(shared: &Arc<Shared>) {
     }
 }
 
-#[cfg(all(target_arch = "wasm32", feature = "web-video"))]
+#[cfg(all(target_arch = "wasm32", target_os = "unknown", feature = "web-video"))]
 pub(super) fn enable() {
     let clips: Vec<Arc<Shared>> = {
         let mut audio = lock(&AUDIO);
@@ -559,13 +559,13 @@ pub(super) fn enable() {
     }
 }
 
-#[cfg(all(target_arch = "wasm32", feature = "web-video"))]
+#[cfg(all(target_arch = "wasm32", target_os = "unknown", feature = "web-video"))]
 pub(super) fn probe(_: &mut Native, source: &MediaSource, headers: &[(String, String)], kind: Kind) -> Result<Meta, String> {
     validate_source(source, headers, kind)?;
     Err("headless media probing isn't supported on web".into())
 }
 
-#[cfg(all(target_arch = "wasm32", feature = "web-video"))]
+#[cfg(all(target_arch = "wasm32", target_os = "unknown", feature = "web-video"))]
 pub(super) fn decode(_: &mut Native, source: &MediaSource, headers: &[(String, String)], _: f64) -> Result<(ByteFrame, f64), String> {
     validate_source(source, headers, Kind::Video)?;
     Err("headless video decoding isn't supported on web".into())
@@ -573,7 +573,7 @@ pub(super) fn decode(_: &mut Native, source: &MediaSource, headers: &[(String, S
 
 /// Reconciles handle edits synchronously on the browser main thread so `play()` runs inside the
 /// user's click/key gesture stack (preventing autoplay rejection).
-#[cfg(all(target_arch = "wasm32", feature = "web-video"))]
+#[cfg(all(target_arch = "wasm32", target_os = "unknown", feature = "web-video"))]
 pub(super) fn apply(shared: &Arc<Shared>) {
     if !playback_enabled() {
         return;
@@ -586,7 +586,7 @@ pub(super) fn apply(shared: &Arc<Shared>) {
     }
 }
 
-#[cfg(all(target_arch = "wasm32", feature = "web-video"))]
+#[cfg(all(target_arch = "wasm32", target_os = "unknown", feature = "web-video"))]
 pub(super) fn drive(shared: &Arc<Shared>) {
     {
         let mut native = lock(&shared.native);
@@ -597,14 +597,14 @@ pub(super) fn drive(shared: &Arc<Shared>) {
     shared.settle(true);
 }
 
-#[cfg(all(target_arch = "wasm32", feature = "web-video"))]
+#[cfg(all(target_arch = "wasm32", target_os = "unknown", feature = "web-video"))]
 pub(super) fn preload(shared: &Arc<Shared>) {
     if shared.kind == Kind::Video {
         drive(shared);
     }
 }
 
-#[cfg(all(target_arch = "wasm32", feature = "web-video"))]
+#[cfg(all(target_arch = "wasm32", target_os = "unknown", feature = "web-video"))]
 pub(super) fn js_element(shared: &Arc<Shared>) -> Option<JsValue> {
     {
         let native = lock(&shared.native);
@@ -626,17 +626,17 @@ pub(super) fn js_element(shared: &Arc<Shared>) -> Option<JsValue> {
     native.element.as_ref().map(|el| JsValue::from(el.media.clone()))
 }
 
-#[cfg(all(target_arch = "wasm32", feature = "web-video"))]
+#[cfg(all(target_arch = "wasm32", target_os = "unknown", feature = "web-video"))]
 pub(super) fn is_seeking(shared: &Shared) -> bool {
     lock(&shared.ctl).is_seeking()
 }
 
-#[cfg(all(target_arch = "wasm32", feature = "web-video"))]
+#[cfg(all(target_arch = "wasm32", target_os = "unknown", feature = "web-video"))]
 pub(super) fn presented_time(shared: &Shared) -> Option<f64> {
     lock(&shared.ctl).presented
 }
 
-#[cfg(all(target_arch = "wasm32", feature = "web-video"))]
+#[cfg(all(target_arch = "wasm32", target_os = "unknown", feature = "web-video"))]
 pub(super) fn live_time(shared: &Shared, live: bool) -> Option<f64> {
     if !live {
         return None;
@@ -648,7 +648,7 @@ pub(super) fn live_time(shared: &Shared, live: bool) -> Option<f64> {
     Some(lock(&shared.ctl).clamp_time(current))
 }
 
-#[cfg(all(target_arch = "wasm32", feature = "web-video"))]
+#[cfg(all(target_arch = "wasm32", target_os = "unknown", feature = "web-video"))]
 pub(super) fn pull(shared: &Arc<Shared>, surface: &NativeSurface, _target: Instant) -> bool {
     let (active, wake) = {
         let mut native = lock(&shared.native);
@@ -663,7 +663,7 @@ pub(super) fn pull(shared: &Arc<Shared>, surface: &NativeSurface, _target: Insta
     active
 }
 
-#[cfg(all(target_arch = "wasm32", feature = "web-video"))]
+#[cfg(all(target_arch = "wasm32", target_os = "unknown", feature = "web-video"))]
 pub(super) fn due(shared: &Shared) -> Option<Instant> {
     let rvfc_supported = lock(&shared.native)
         .element

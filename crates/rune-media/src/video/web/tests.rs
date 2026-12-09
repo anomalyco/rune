@@ -763,7 +763,7 @@ fn pip_native_captions_mode_transitions() {
     assert_eq!(reg.mode_for(de, in_pip, pip_native_captions), TrackMode::Disabled);
 }
 
-#[cfg(not(all(target_arch = "wasm32", feature = "web-video")))]
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown", feature = "web-video")))]
 #[test]
 fn non_web_player_text_tracks_and_pip_are_clean_no_ops() {
     let player = crate::video::Player::url("https://example.com/movie.mp4");

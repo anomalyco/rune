@@ -284,7 +284,12 @@ impl ApplicationHandler<WakeEvent> for Windows {
             {
                 this.focus_order.promote(slot);
             }
-            let drag_route = if crate::app_drag::is_globally_active()
+            let was_app_dragging = crate::app_drag::is_globally_active();
+            let moved_pos = match &event {
+                WindowEvent::CursorMoved { position, .. } => Some(*position),
+                _ => None,
+            };
+            let drag_route = if was_app_dragging
                 && let Some(slot) = owner_slot
             {
                 match &event {
@@ -315,7 +320,20 @@ impl ApplicationHandler<WakeEvent> for Windows {
                 let _input = crate::input::time::arrived(&event);
                 host.window_event(event_loop, id, event);
             }
-            if crate::app_drag::has_pending_ends() || drag_route.wake_pending {
+            let post_wake = if !was_app_dragging
+                && crate::app_drag::is_globally_active()
+                && let (Some(slot), Some(pos)) = (owner_slot, moved_pos)
+            {
+                app_drag::route_cross_window_app_drag(
+                    &mut this.hosts,
+                    &this.focus_order,
+                    slot,
+                    app_drag::DragRouteEvent::Move(pos),
+                ).wake_pending
+            } else {
+                false
+            };
+            if crate::app_drag::has_pending_ends() || drag_route.wake_pending || post_wake {
                 for host in this.hosts.iter_mut().flatten() {
                     host.wake_if_app_drag_pending();
                 }

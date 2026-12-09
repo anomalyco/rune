@@ -157,6 +157,7 @@ impl Host {
             self.clipboard.flush_core(self.app.rt_mut());
             crate::haptics::flush_live(self.app.rt_mut(), false);
         }
+        self.start_pending_drag_out();
         self.shell(event_loop);
         if !self.life.finished() && !event_loop.exiting() && !self.gpu_loss_failed() {
             let can_hold = can_hold && self.post_shell_can_hold(now);

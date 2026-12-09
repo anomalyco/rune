@@ -121,6 +121,8 @@ pub(in crate::runtime) struct ActiveCache {
     pub(in crate::runtime) size: [f32; 2],
     /// Rectangular clip outside the cached layer (before isolation cleared `paint_clip`).
     pub(in crate::runtime) outer_clip: [f32; 4],
+    pub(in crate::runtime) outer_vis: [f32; 4],
+    pub(in crate::runtime) allow_tiled: bool,
     pub(in crate::runtime) vp: [f32; 4],
     pub(in crate::runtime) outer_turn: Option<Turn>,
     pub(in crate::runtime) cur_scale: f32,
@@ -633,7 +635,11 @@ impl state::PaintState {
         let b3 = (bounds[3] + layer_grow).ceil();
         let bw = (b2 - b0).max(0.0);
         let bh = (b3 - b1).max(0.0);
-        if bw > crate::render::MAX_CACHE_DIM as f32 || bh > crate::render::MAX_CACHE_DIM as f32 {
+        let fits_mono = bw <= crate::render::MAX_CACHE_DIM as f32 && bh <= crate::render::MAX_CACHE_DIM as f32;
+        let is_additive = instances[start].params[0] == crate::render::shader_consts::LAYER_ADDITIVE_PARAM;
+        let fits_tiled = !fits_mono && ac.allow_tiled && layer_grow == 0.0 && !is_additive
+            && ac.outer_turn.is_none() && crate::render::can_tile_cache_bounds([b0, b1, b2, b3]);
+        if !fits_mono && !fits_tiled {
             self.evict_cache(text, ac.node_id);
             let before = instances.len();
             let opacity = instances[start].fill[3];
@@ -643,11 +649,18 @@ impl state::PaintState {
             }
             return;
         }
+        if fits_tiled {
+            h.write_i64(((ac.origin[0] - b0) * 64.0).round() as i64);
+            h.write_i64(((ac.origin[1] - b1) * 64.0).round() as i64);
+        }
         let mut sig = h.finish();
         if sig == 0 { sig = 1; }
         let rel_bounds = [b0 - ac.origin[0], b1 - ac.origin[1], b2 - ac.origin[0], b3 - ac.origin[1]];
         let glyphs = *glyph_count - glyph_start;
-        let is_resident = text.atlas.resident_caches.get(&ac.node_id.0) == Some(&sig);
+        let is_tiled = fits_tiled || text.atlas.resident_cache_tiles.contains_key(&ac.node_id.0);
+        let is_resident = text.atlas.resident_caches.get(&ac.node_id.0) == Some(&sig)
+            && (!is_tiled || crate::render::tiled_cache_resident(
+                &text.atlas.resident_cache_tiles, ac.node_id.0, sig, [b0, b1, b2, b3], ac.outer_vis));
         if cached_materials.is_empty()
             && let Some(prev) = self.node_caches.get_mut(&ac.node_id)
         {
@@ -789,5 +802,6 @@ impl state::PaintState {
     fn evict_cache(&mut self, text: &mut TextSystem, id: NodeId) {
         self.node_caches.remove(&id);
         text.atlas.resident_caches.remove(&id.0);
+        text.atlas.resident_cache_tiles.remove(&id.0);
     }
 }

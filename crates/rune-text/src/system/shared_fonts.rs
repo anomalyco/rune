@@ -12,13 +12,13 @@ use std::sync::{Arc, Mutex, OnceLock};
 use parley::fontique::{Collection, CollectionOptions, FamilyId, SourceCache};
 
 use crate::fonts::aliases::FamilyAliases;
-#[cfg(all(target_arch = "wasm32", feature = "embedded-fonts"))]
+#[cfg(all(target_arch = "wasm32", target_os = "unknown", feature = "embedded-fonts"))]
 use crate::fonts::default_fonts::DEFAULT_FAMILIES;
 use crate::fonts::default_fonts::DEFAULT_FONTS;
 use crate::fonts::face_weights;
-#[cfg(all(target_arch = "wasm32", feature = "embedded-fonts"))]
+#[cfg(all(target_arch = "wasm32", target_os = "unknown", feature = "embedded-fonts"))]
 use crate::fonts::full_faces;
-#[cfg(target_arch = "wasm32")]
+#[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
 use crate::fonts::platform_face;
 use crate::fonts::system_fonts::LoadedFiles;
 
@@ -96,7 +96,7 @@ impl SharedDefaultFonts {
         // A web app's own fonts first: the embedded faces fill in only a family it brought none
         // of, so they never stand in for its own, and the full Inter faces are fetched only when
         // the embedded Inter is in use.
-        #[cfg(all(target_arch = "wasm32", feature = "embedded-fonts"))]
+        #[cfg(all(target_arch = "wasm32", target_os = "unknown", feature = "embedded-fonts"))]
         {
             let fill: Vec<bool> = DEFAULT_FAMILIES
                 .iter()
@@ -111,7 +111,7 @@ impl SharedDefaultFonts {
                 full_faces::note_embedded_inter();
             }
         }
-        #[cfg(target_arch = "wasm32")]
+        #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
         platform_face::register(&mut collection);
         // Promote to a shared collection after initial registration so the template's local
         // `CommonData` starts synchronized with the shared backing store at version 0.

@@ -137,9 +137,10 @@ pub(crate) struct SharedCore {
     /// cloned before or after `.gpu_loss_policy(...)` sees the app's latch.
     #[cfg(not(target_arch = "wasm32"))]
     gpu_loss_latch: Mutex<Option<Arc<crate::render::loss_latch::GpuLossLatch>>>,
-    /// Overlays queued dynamically through `AppHandle::overlay`.
     #[cfg(not(target_arch = "wasm32"))]
     overlays: Mutex<OverlayQueue>,
+    #[cfg(target_arch = "wasm32")]
+    web_overlays: Mutex<Vec<crate::platform::web_math::in_canvas::WebOverlayBuilder>>,
     /// Secondary-instance launch payloads queued for `App::on_open_args`.
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     open_args: Mutex<Vec<crate::LaunchArgs>>,
@@ -170,6 +171,8 @@ impl SharedCore {
         let dropped_services = std::mem::take(&mut *crate::sync::lock_unpoisoned(&self.services));
         #[cfg(not(target_arch = "wasm32"))]
         self.close_overlays();
+        #[cfg(target_arch = "wasm32")]
+        drop(std::mem::take(&mut *crate::sync::lock_unpoisoned(&self.web_overlays)));
         drop((dropped_wake, dropped_requests, dropped_args, dropped_spotlight, dropped_services));
     }
 
@@ -386,6 +389,8 @@ impl SharedCore {
         }
     }
 
+    #[cfg(target_arch = "wasm32")]
+    pub(crate) fn take_web_overlays(&self) -> Vec<crate::platform::web_math::in_canvas::WebOverlayBuilder> { std::mem::take(&mut *crate::sync::lock_unpoisoned(&self.web_overlays)) }
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn close_overlays(&self) {
         let dropped = std::mem::replace(
@@ -754,8 +759,11 @@ impl<S: 'static> AppHandle<S> {
         }
         #[cfg(target_arch = "wasm32")]
         {
-            let _ = build;
-            crate::overlay::OverlayHandle::disconnected()
+            if self.shared.core.is_closed() { return crate::overlay::OverlayHandle::disconnected(); }
+            let (builder, handle) = crate::platform::web_math::in_canvas::overlay::make_pending_web_overlay(build);
+            crate::sync::lock_unpoisoned(&self.shared.core.web_overlays).push(builder);
+            self.shared.core.wake();
+            handle
         }
     }
 }

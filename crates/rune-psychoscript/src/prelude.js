@@ -1,8 +1,13 @@
-// Runs once in every VM before user code executes.
-// Captures JS intrinsics at bootstrap, builds global `task`, `console`, standard JS timers
-// (`setTimeout`, `clearTimeout`, `setInterval`, `clearInterval`), and WHATWG `AbortController` /
-// `AbortSignal`, and returns helpers for signals, disposal, and async Promises.
-return (function(host) {
+// Runs once per process inside PsychoScript's shared `Runtime::boot_modules` `BootImage`.
+// `void console;` loads and retires PsychoScript's lazy built-in `console` once during boot
+// (setting bit 256 in `realm.std.loaded`) so user modules skip `need_lazy` and never mutate
+// Rune's `console` global with native methods. Exporting only `__rune_prelude_init(host)` keeps
+// all prelude `FuncProto` bytecode shared via `Arc<FuncProto>` in the `BootImage` while
+// allocating mutable per-VM objects (`task`, `console`, timers, `AbortController`,
+// `AbortSignal`) above `snapshot_base.heap` for accurate heap metering and GC collection.
+void console;
+return {
+  __rune_prelude_init(host) {
   const PromiseCtor = Promise;
   const ErrorCtor = Error;
   const TypeErrorCtor = TypeError;
@@ -761,4 +766,5 @@ return (function(host) {
     makeJsx,
     runTask(fn, ...args) { return runCatching(fn, args); },
   };
-});
+  },
+};

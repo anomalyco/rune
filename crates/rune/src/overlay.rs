@@ -123,7 +123,8 @@ mod presence;
 #[cfg(not(target_arch = "wasm32"))]
 use presence::{Presence, Release};
 mod requests;
-use requests::{KeyRequest, Requests, Visibility};
+#[cfg_attr(not(any(target_arch = "wasm32", test)), allow(unused_imports))]
+pub(crate) use requests::{AfterPresented, KeyRequest, Requests, Visibility};
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod retire_tests;
 #[cfg(not(target_arch = "wasm32"))]
@@ -145,7 +146,7 @@ use app::OverlayApp;
 pub use handle::OverlayHandle;
 pub use options::OverlaySpec;
 #[allow(unused_imports)]
-pub(in crate::overlay) use handle::{Shared, SharedCore};
+pub(crate) use handle::{Shared, SharedCore};
 #[cfg(test)]
 use crate::compose::{Compositor, Frame};
 #[cfg(test)]
@@ -279,6 +280,9 @@ struct Live {
     /// Opt-in Windows 11 `El::system_material` visuals behind the swap chain.
     #[cfg(all(target_os = "windows", feature = "windows-system-material"))]
     materials: crate::system_material::windows::Materials,
+    /// Hosted `El::native_view` child `HWND` containers above the overlay's surface.
+    #[cfg(target_os = "windows")]
+    native_views: crate::native_view::windows::NativeViews,
     /// Whether the swap chain can take the next frame, and the wait when it can't
     /// (`window::slot`). Before the surface so an outstanding wait goes first.
     #[cfg(target_os = "windows")]

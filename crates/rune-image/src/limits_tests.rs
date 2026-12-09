@@ -46,7 +46,7 @@ fn image_limits_clamps_above_global_caps_and_computes_rav1d_limit() {
     assert_eq!(ImageLimits::new().with_max_alloc(4).rav1d_frame_size_limit(), Some(1));
 }
 
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
 #[test]
 fn image_cache_load_with_limits_enforces_budgets_and_isolates_cache_keys() {
     let mut png_bytes = Vec::new();
@@ -129,7 +129,7 @@ fn image_limits_source_limits_opt_in_commutativity_and_cache_keys() {
     assert_eq!(huge_src.rav1d_frame_size_limit(), Some(u32::MAX));
 }
 
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
 mod first_frame_tests {
     use std::io::Cursor;
     use std::sync::Arc;

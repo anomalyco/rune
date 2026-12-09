@@ -54,7 +54,7 @@ impl RuntimeCore {
 
     /// Takes the latest deferred platform first-responder command for hosted `El::native_view`
     /// containers (`Enter` or `Reclaim`).
-    #[cfg_attr(not(any(target_os = "macos", target_os = "ios", test)), allow(dead_code))]
+    #[cfg_attr(not(any(target_os = "macos", target_os = "ios", target_os = "windows", test)), allow(dead_code))]
     #[inline]
     pub(crate) fn take_native_view_focus_command(
         &mut self,
@@ -64,7 +64,7 @@ impl RuntimeCore {
 
     /// Applies inbound platform focus notifications from hosted `El::native_view` containers.
     /// Returns `true` when focus or focus-ring visibility changed and a repaint is needed.
-    #[cfg_attr(not(any(target_os = "macos", target_os = "ios", test)), allow(dead_code))]
+    #[cfg_attr(not(any(target_os = "macos", target_os = "ios", target_os = "windows", test)), allow(dead_code))]
     pub(crate) fn apply_native_view_focus_events(
         &mut self,
         app: &mut dyn AppDriver,

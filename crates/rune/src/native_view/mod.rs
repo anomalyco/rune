@@ -1,5 +1,5 @@
 //! Hosted platform views (`El::native_view`, [`NativeView`]): place an app-owned native view
-//! (`NSView` on macOS, `UIView` on iOS) inside Rune's layout.
+//! (`NSView` on macOS, `UIView` on iOS, `HWND` on Windows) inside Rune's layout.
 //!
 //! Apps create a cloneable [`NativeView`] slot in state with [`NativeView::new`], place it in the
 //! view tree with [`El::native_view`](crate::El::native_view), and attach their own platform view
@@ -21,8 +21,8 @@
 //!   and hidden until the modal closes (and skipped in Tab order). A host inside an
 //!   [`El::inert`](crate::El::inert) subtree without a modal stays visible with hit-testing
 //!   disabled (`inert: true`) and is skipped in Tab order.
-//! - **Cross-platform:** Off macOS and iOS (or when created off the main thread in headless
-//!   tests), [`NativeView`] stays a lightweight cloneable token whose
+//! - **Cross-platform:** Off macOS, iOS, and Windows (or when created off the main thread in
+//!   headless tests on Apple platforms), [`NativeView`] stays a lightweight cloneable token whose
 //!   [`HasWindowHandle::window_handle`] returns `Err(HandleError::Unavailable)` and whose
 //!   [`NativeView::in_window`] returns `false`, while layout, clipping, and
 //!   [`Runtime::native_views`] remain identical so apps compile without `#[cfg]` clutter.
@@ -32,8 +32,9 @@ pub(crate) mod focus;
 pub(crate) mod ios;
 #[cfg(target_os = "macos")]
 pub(crate) mod macos;
-#[cfg(not(any(target_os = "macos", target_os = "ios")))]
+#[cfg(not(any(target_os = "macos", target_os = "ios", target_os = "windows")))]
 mod stub;
+pub(crate) mod windows;
 
 #[cfg(test)]
 mod focus_tests;
@@ -59,7 +60,9 @@ use winit::raw_window_handle::{HandleError, HasWindowHandle, WindowHandle};
 use self::ios::Backend;
 #[cfg(target_os = "macos")]
 use self::macos::Backend;
-#[cfg(not(any(target_os = "macos", target_os = "ios")))]
+#[cfg(target_os = "windows")]
+use self::windows::Backend;
+#[cfg(not(any(target_os = "macos", target_os = "ios", target_os = "windows")))]
 use self::stub::Backend;
 
 static NEXT_ID: AtomicU64 = AtomicU64::new(1);
@@ -142,10 +145,11 @@ impl NativeView {
         }
     }
 
-    /// Whether the current target supports native view hosting (`true` on macOS and iOS).
+    /// Whether the current target supports native view hosting (`true` on macOS, iOS, and
+    /// Windows).
     #[inline]
     pub const fn is_supported() -> bool {
-        cfg!(any(target_os = "macos", target_os = "ios"))
+        cfg!(any(target_os = "macos", target_os = "ios", target_os = "windows"))
     }
 
     /// Stable process-unique identifier shared across all clones of this slot.
@@ -224,7 +228,7 @@ impl NativeView {
         Rc::downgrade(&self.inner)
     }
 
-    #[cfg(any(test, target_os = "macos", target_os = "ios"))]
+    #[cfg(any(test, target_os = "macos", target_os = "ios", target_os = "windows"))]
     #[inline]
     #[allow(dead_code)]
     pub(crate) fn strong_count(&self) -> usize {
@@ -305,7 +309,10 @@ pub struct NativeViewDraw {
     pub inert: bool,
     /// Weak handle to the slot so the frame draw list never extends a dropped [`NativeView`]'s
     /// lifetime.
-    #[cfg_attr(not(any(target_os = "macos", target_os = "ios")), allow(dead_code))]
+    #[cfg_attr(
+        not(any(target_os = "macos", target_os = "ios", target_os = "windows")),
+        allow(dead_code)
+    )]
     pub(crate) weak: Weak<NativeViewInner>,
 }
 
@@ -339,7 +346,7 @@ impl NativeViewDraw {
     }
 
     /// Upgrades the slot if at least one strong [`NativeView`] clone is still alive.
-    #[cfg(any(target_os = "macos", target_os = "ios", test))]
+    #[cfg(any(target_os = "macos", target_os = "ios", target_os = "windows", test))]
     #[allow(dead_code)]
     #[inline]
     pub(crate) fn upgrade_inner(&self) -> Option<Rc<NativeViewInner>> {
@@ -405,7 +412,7 @@ impl crate::El {
     /// on iOS), leaving restores first responder to Rune's view, and tabbing past the hosted
     /// view's first/last key view advances back into Rune's Tab order.
     ///
-    /// On targets without native view hosting yet (Windows, Linux, Android, web) and in headless
+    /// On targets without native view hosting yet (Linux, Android, web) and in headless
     /// runs, the element lays out normally, draws its own fill and border, and reports its
     /// placement through [`Runtime::native_views`](crate::Runtime::native_views).
     ///
@@ -448,7 +455,10 @@ impl<S: 'static> crate::Runtime<S> {
 /// `NativeViewDraw` rects, clips, and radii are in physical device pixels while `NSView`/`UIView`
 /// frames live in window points, so this uses `window_scale()` rather than `env.scale`
 /// (`window_scale * zoom`).
-#[cfg_attr(not(any(target_os = "macos", target_os = "ios", test)), allow(dead_code))]
+#[cfg_attr(
+    not(any(target_os = "macos", target_os = "ios", target_os = "windows", test)),
+    allow(dead_code)
+)]
 #[inline]
 pub(crate) fn present_draws(rt: &crate::runtime::RuntimeCore) -> (&[NativeViewDraw], f32) {
     (rt.native_views(), rt.window_scale())
@@ -506,7 +516,6 @@ impl AppliedState {
 
 /// Deduplicates `draws` by [`NativeViewId`] in painter's order (last draw wins if the same slot
 /// appears twice in one frame), preserving relative z-order of each winner.
-#[cfg_attr(not(any(target_os = "macos", target_os = "ios", test)), allow(dead_code))]
 pub(crate) fn dedup_last_indices(draws: &[NativeViewDraw]) -> Vec<usize> {
     let mut out = Vec::with_capacity(draws.len());
     for (idx, draw) in draws.iter().enumerate() {

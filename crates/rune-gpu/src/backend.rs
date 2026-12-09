@@ -195,7 +195,7 @@ pub fn native(device: &wgpu::Device) -> bool {
 pub fn free_features(adapter: &wgpu::Adapter) -> wgpu::Features {
     #[cfg(all(target_vendor = "apple", feature = "metal-backend"))]
     if crate::metal::owns_adapter(adapter) {
-        return adapter.features();
+        return adapter.features() - wgpu::Features::all_experimental_mask();
     }
     let _ = adapter;
     // Dmabuf frames from other processes (`native_surface::linux`): extensions the device enables

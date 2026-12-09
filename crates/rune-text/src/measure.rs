@@ -725,7 +725,7 @@ pub fn advance(text: &str, style: TextStyle) -> f32 {
 /// Where each line of `text` starts (byte offsets), set in the sans family at `size` points and
 /// `weight` and wrapped at `width` points, as the runtime lays it out: for a page's harness to
 /// compare with the browser's own lines (`platform/web.rs`, `__runeLines`).
-#[cfg(target_arch = "wasm32")]
+#[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
 #[doc(hidden)]
 pub fn line_starts(text: &str, size: f32, weight: f32, width: f32) -> Vec<usize> {
     with_text(|t| {

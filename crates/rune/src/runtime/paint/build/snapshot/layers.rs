@@ -238,6 +238,7 @@ impl RuntimeCore {
         let has_cutouts = !skip_paint && paint_visible_alpha && !n.vis.cutouts.is_empty();
         let has_linear_mask = !skip_paint && paint_visible_alpha && w > 0.0 && h > 0.0
             && n.vis.cold.get().is_some_and(|vc| vc.mask.is_some());
+        let has_blend_mode = !n.vis.blend_mode().is_normal() && visible && effective_opacity > 0.001;
         let has_continuous = continuous
             && (radii.iter().any(|&v| v > 0.0)
                 || own_round.is_some_and(|(_, cr)| cr.iter().any(|&v| v != 0.0)))
@@ -274,6 +275,9 @@ impl RuntimeCore {
             }
             if dissolve && visible && effective_opacity > 0.001 {
                 rec.warn("dissolve", key);
+            }
+            if has_blend_mode {
+                rec.warn("blend_mode", key);
             }
             if shader_isolate && visible {
                 rec.warn("shader", key);

@@ -1,0 +1,118 @@
+use std::collections::HashSet;
+
+use crate::{Blend, BlendMode};
+
+fn approx4(a: [f32; 4], b: [f32; 4], eps: f32) -> bool {
+    (0..4).all(|i| (a[i] - b[i]).abs() <= eps)
+}
+
+#[test]
+fn discriminants_aliases_names_and_blend_conversion_roundtrip() {
+    assert_eq!(BlendMode::default(), BlendMode::Normal);
+    assert_eq!(BlendMode::SRC_OVER, BlendMode::Normal);
+    assert_eq!(BlendMode::ADD, BlendMode::PlusLighter);
+    assert_eq!(BlendMode::from(Blend::SourceOver), BlendMode::Normal);
+    assert_eq!(BlendMode::from(Blend::PlusLighter), BlendMode::PlusLighter);
+    assert_eq!(BlendMode::from_u8(BlendMode::COUNT as u8), None);
+    assert_eq!(BlendMode::from_u8(u8::MAX), None);
+
+    let mut names = HashSet::new();
+    for (idx, &mode) in BlendMode::ALL.iter().enumerate() {
+        assert_eq!(mode.as_u8(), idx as u8);
+        assert_eq!(BlendMode::from_u8(idx as u8), Some(mode));
+        assert_eq!(mode.is_normal(), mode == BlendMode::Normal);
+        assert!(names.insert(mode.name()), "duplicate name {}", mode.name());
+    }
+}
+
+#[test]
+fn transparent_source_invariance_matches_contract() {
+    let dst_samples: &[[f32; 4]] = &[
+        [0.0, 0.0, 0.0, 0.0],
+        [0.4, 0.6, 0.8, 1.0],
+        [0.2, 0.1, 0.3, 0.5],
+        [1.0, 0.0, 0.5, 1.0],
+    ];
+    for &mode in &BlendMode::ALL {
+        for &dst in dst_samples {
+            let out = mode.blend_premul_unorm([0.0; 4], dst);
+            if mode.preserves_transparent_source() {
+                assert!(
+                    approx4(out, dst, 1e-6),
+                    "{mode:?} should preserve dst={dst:?} for transparent src, got {out:?}"
+                );
+            } else {
+                assert_eq!(mode, BlendMode::Darken);
+                assert!(
+                    approx4(out, [0.0, 0.0, 0.0, dst[3]], 1e-6),
+                    "Darken with transparent src must zero RGB and preserve alpha: got {out:?}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn premul_float_equations_match_exact_math_for_every_mode() {
+    let s = [0.4f32, 0.2, 0.1, 0.5];
+    let d = [0.2f32, 0.4, 0.6, 0.8];
+
+    assert!(approx4(BlendMode::Normal.blend_premul_f32(s, d), [0.50, 0.40, 0.40, 0.90], 1e-6));
+    assert!(approx4(BlendMode::PlusLighter.blend_premul_f32(s, d), [0.60, 0.60, 0.70, 1.30], 1e-6));
+    assert!(approx4(BlendMode::PlusLighter.blend_premul_unorm(s, d), [0.60, 0.60, 0.70, 1.00], 1e-6));
+    assert!(approx4(BlendMode::Multiply.blend_premul_f32(s, d), [0.18, 0.28, 0.36, 0.90], 1e-6));
+    assert!(approx4(BlendMode::Screen.blend_premul_f32(s, d), [0.52, 0.52, 0.64, 0.90], 1e-6));
+    assert!(approx4(BlendMode::Darken.blend_premul_f32(s, d), [0.20, 0.20, 0.10, 0.90], 1e-6));
+    assert!(approx4(BlendMode::Lighten.blend_premul_f32(s, d), [0.40, 0.40, 0.60, 0.90], 1e-6));
+    assert!(approx4(BlendMode::DstOver.blend_premul_f32(s, d), [0.28, 0.44, 0.62, 0.90], 1e-6));
+    assert!(approx4(BlendMode::SrcAtop.blend_premul_f32(s, d), [0.42, 0.36, 0.38, 0.80], 1e-6));
+    assert!(approx4(BlendMode::DstOut.blend_premul_f32(s, d), [0.10, 0.20, 0.30, 0.40], 1e-6));
+    assert!(approx4(BlendMode::Xor.blend_premul_f32(s, d), [0.18, 0.24, 0.32, 0.50], 1e-6));
+
+    // Opaque Multiply and Screen match CSS sRGB channel formulas over opaque backdrop.
+    let s_op = [0.6f32, 0.2, 0.8, 1.0];
+    let d_op = [0.5f32, 0.5, 0.5, 1.0];
+    assert!(approx4(BlendMode::Multiply.blend_premul_unorm(s_op, d_op), [0.30, 0.10, 0.40, 1.0], 1e-6));
+    assert!(approx4(BlendMode::Screen.blend_premul_unorm(s_op, d_op), [0.80, 0.60, 0.90, 1.0], 1e-6));
+    assert!(approx4(BlendMode::Darken.blend_premul_unorm(s_op, d_op), [0.50, 0.20, 0.50, 1.0], 1e-6));
+    assert!(approx4(BlendMode::Lighten.blend_premul_unorm(s_op, d_op), [0.60, 0.50, 0.80, 1.0], 1e-6));
+    assert!(approx4(BlendMode::DstOver.blend_premul_unorm(s_op, d_op), d_op, 1e-6));
+    assert!(approx4(BlendMode::SrcAtop.blend_premul_unorm(s_op, d_op), s_op, 1e-6));
+    assert!(approx4(BlendMode::DstOut.blend_premul_unorm(s_op, d_op), [0.0; 4], 1e-6));
+    assert!(approx4(BlendMode::Xor.blend_premul_unorm(s_op, d_op), [0.0; 4], 1e-6));
+}
+
+#[test]
+fn bgra_u8_matches_unorm_math_across_every_mode_and_handles_non_finite() {
+    let pairs: &[([u8; 4], [u8; 4])] = &[
+        ([204, 102, 51, 255], [128, 179, 64, 255]),
+        ([102, 51, 26, 128], [51, 102, 153, 204]),
+        ([255, 255, 255, 255], [255, 255, 255, 255]),
+        ([0, 0, 0, 0], [80, 120, 160, 200]),
+        ([90, 140, 210, 220], [0, 0, 0, 0]),
+    ];
+    for &mode in &BlendMode::ALL {
+        for &(src_rgba_u8, dst_rgba_u8) in pairs {
+            let src_f = src_rgba_u8.map(|v| v as f32 / 255.0);
+            let dst_f = dst_rgba_u8.map(|v| v as f32 / 255.0);
+            let expected_rgba = mode.blend_premul_unorm(src_f, dst_f).map(|v| (v * 255.0).round() as u8);
+            let mut px = [dst_rgba_u8[2], dst_rgba_u8[1], dst_rgba_u8[0], dst_rgba_u8[3]];
+            mode.blend_bgra_u8(&mut px, src_f);
+            let actual_rgba = [px[2], px[1], px[0], px[3]];
+            for ch in 0..4 {
+                assert!(
+                    actual_rgba[ch].abs_diff(expected_rgba[ch]) <= 1,
+                    "{mode:?} src={src_rgba_u8:?} dst={dst_rgba_u8:?} ch={ch}: got {actual_rgba:?}, expected {expected_rgba:?}",
+                );
+            }
+        }
+        // Non-finite inputs never panic or produce garbage.
+        let mut px = [64, 128, 192, 255];
+        mode.blend_bgra_u8(&mut px, [f32::NAN, f32::INFINITY, f32::NEG_INFINITY, f32::NAN]);
+        let expected_zero = mode.blend_premul_unorm([0.0; 4], [192.0 / 255.0, 128.0 / 255.0, 64.0 / 255.0, 1.0]);
+        let actual_rgba = [px[2], px[1], px[0], px[3]];
+        for ch in 0..4 {
+            assert!(actual_rgba[ch].abs_diff((expected_zero[ch] * 255.0).round() as u8) <= 1);
+        }
+    }
+}

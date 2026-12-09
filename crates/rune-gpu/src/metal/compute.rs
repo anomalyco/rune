@@ -65,7 +65,7 @@ pub(super) fn create(shared: &Arc<Shared>, desc: &wgpu::ComputePipelineDescripto
             Some(pl) => Ok(pl.raw.clone()),
             None => Err("pipeline layout does not belong to Rune's Metal backend".into()),
         },
-        None => derive::layout(&[Use { module: desc.module, entry: desc.entry_point, kind: naga::ShaderStage::Compute }], shared.device_features, shared.binding_array_limits),
+        None => derive::layout(&[Use { module: desc.module, entry: desc.entry_point, kind: naga::ShaderStage::Compute }], shared.device_features, shared.binding_array_limits, shared.ray_query_limits),
     };
     let stage = Stage { module: desc.module, entry: desc.entry_point, constants: desc.compilation_options.constants,
         kind: naga::ShaderStage::Compute };
@@ -224,6 +224,9 @@ impl MetalComputePass {
                 for (slot, sampler) in &binds.samplers { enc.setSamplerState_atIndex(Some(sampler), usize::from(base.samplers + slot)); }
             }
             super::arg_buffer::apply_compute(enc, base.buffers, &binds.arg_buffers, &group.indirect_resources);
+            if !super::ray_query::apply_compute(&self.rec, enc, group, base.buffers, &mut self.keep) {
+                return false;
+            }
             self.sizes_dirty = true;
         }
         if std::mem::take(&mut self.sizes_dirty) && let Some(slot) = layout.stages[COMPUTE].sizes_buffer && !pipeline.sized.is_empty()

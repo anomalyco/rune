@@ -11,7 +11,7 @@ pub(crate) mod families;
 pub mod full_faces;
 pub(crate) mod hidden_axes;
 pub(crate) mod language;
-#[cfg(target_arch = "wasm32")]
+#[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
 pub(crate) mod platform_face;
 pub(crate) mod script_fonts;
 #[doc(hidden)]

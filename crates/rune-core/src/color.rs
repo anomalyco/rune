@@ -194,7 +194,18 @@ fn sanitize_non_finite_rgb(c: Color) -> Color {
 
 /// CSS Color 4 §13.2 binary-search OKLCH chroma-reduction gamut mapping from OKLab `[L, a, b]`
 /// into `target` (returned as linear sRGB; extended-range for [`TargetGamut::DisplayP3`]).
-fn map_oklab_to_gamut([l, a, b]: [f32; 3], target: TargetGamut) -> [f32; 3] {
+fn map_oklab_to_gamut(lab: [f32; 3], target: TargetGamut) -> [f32; 3] {
+    map_oklab_to_gamut_from(lab, None, target)
+}
+
+/// [`map_oklab_to_gamut`] for a colour whose linear sRGB is already known: the in-JND clip uses
+/// `source` itself rather than its OKLab round trip, so channels on a gamut edge clip to exactly
+/// `0.0` or `1.0` instead of keeping `f32` round-trip residue.
+fn map_oklab_to_gamut_from(
+    [l, a, b]: [f32; 3],
+    source: Option<[f32; 3]>,
+    target: TargetGamut,
+) -> [f32; 3] {
     if l.is_nan() {
         return [0.0, 0.0, 0.0];
     }
@@ -218,7 +229,7 @@ fn map_oklab_to_gamut([l, a, b]: [f32; 3], target: TargetGamut) -> [f32; 3] {
     let chroma = scale * norm;
 
     if chroma <= GAMUT_MAP_MAX_CHROMA {
-        let rgb = oklab_to_linear([l, a, b]);
+        let rgb = source.unwrap_or_else(|| oklab_to_linear([l, a, b]));
         if target.contains_strict(rgb) {
             return rgb;
         }
@@ -379,7 +390,8 @@ impl Color {
         if lab[0].is_nan() {
             return sanitize_non_finite_rgb(self);
         }
-        let [r, g, b] = map_oklab_to_gamut(lab, TargetGamut::Srgb);
+        let source = Some([self.r, self.g, self.b]);
+        let [r, g, b] = map_oklab_to_gamut_from(lab, source, TargetGamut::Srgb);
         Color { r, g, b, a: self.a }
     }
 
@@ -401,7 +413,8 @@ impl Color {
         if lab[0].is_nan() {
             return sanitize_non_finite_rgb(self);
         }
-        let [r, g, b] = map_oklab_to_gamut(lab, TargetGamut::DisplayP3);
+        let source = Some([self.r, self.g, self.b]);
+        let [r, g, b] = map_oklab_to_gamut_from(lab, source, TargetGamut::DisplayP3);
         Color { r, g, b, a: self.a }
     }
 

@@ -160,7 +160,7 @@ impl Host {
         if self.drops_promoted_touch(&event) { return; }
         if self.dispatch_window_event_hook(event_loop, &event) { return; }
         if matches!(event, WindowEvent::MouseInput { state: ElementState::Pressed, .. }) {
-            #[cfg(target_os = "macos")]
+            #[cfg(any(target_os = "macos", target_os = "windows"))]
             {
                 let _ = self.drain_native_view_focus();
                 if let Some(l) = &self.win
@@ -250,6 +250,9 @@ impl Host {
                 l.apply_pointer_lock_core(rt, focused);
                 l.apply_cursor_core(rt, focused);
             }
+        }
+        if outcome.sync_host {
+            self.start_pending_drag_out();
         }
         let suppress = crate::input::window_event::should_suppress_default(&mapped, outcome.consumed);
         if suppress && matches!(event, WindowEvent::Ime(_)) {

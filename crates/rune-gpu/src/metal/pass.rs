@@ -416,7 +416,7 @@ impl MetalPass {
             let index = self.dirty.trailing_zeros() as usize;
             self.dirty &= self.dirty - 1;
             let (Some(group), Some(bases)) = (&self.groups[index].group, layout.bases.get(index)) else { continue };
-            if !apply(enc, group, self.groups[index].offsets.as_slice(), bases, &mut self.keep, &mut self.vertex_clobbered) {
+            if !apply(&self.rec, enc, group, self.groups[index].offsets.as_slice(), bases, &mut self.keep, &mut self.vertex_clobbered) {
                 return false;
             }
             self.sizes_dirty = true;
@@ -465,6 +465,7 @@ fn bytes<T: Copy>(
 }
 
 fn apply(
+    rec: &Mutex<Rec>,
     raw: &Obj<dyn MTLRenderCommandEncoder>,
     group: &GroupRaw,
     offsets: &[u32],
@@ -505,7 +506,7 @@ fn apply(
         super::arg_buffer::apply_render(raw, s, base.buffers, &binds.arg_buffers, vertex_clobbered);
     }
     super::arg_buffer::use_render_resources(raw, &group.indirect_resources);
-    true
+    super::ray_query::apply_render(rec, raw, group, bases, keep, vertex_clobbered)
 }
 
 

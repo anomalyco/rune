@@ -561,8 +561,16 @@ pub struct Session {
 impl Session {
     /// Starts a fresh live session with `limits`, reusing a cached [`psychoscript::Runtime`].
     pub fn start(limits: psychoscript::Limits) -> Result<Self, psychoscript::Diagnostic> {
-        let vm_id = NEXT_VM_ID.fetch_add(1, Ordering::Relaxed);
         let rt = cached_runtime(limits);
+        Self::start_with_runtime(&rt)
+    }
+
+    /// Starts a fresh live session from an already-configured [`psychoscript::Runtime`]
+    /// (for example, one carrying precompiled boot modules via [`psychoscript::Runtime::boot_modules`]).
+    pub(crate) fn start_with_runtime(
+        rt: &psychoscript::Runtime,
+    ) -> Result<Self, psychoscript::Diagnostic> {
+        let vm_id = NEXT_VM_ID.fetch_add(1, Ordering::Relaxed);
         let opts = psychoscript::ProgramOptions::new().run_id(vm_id.to_string());
         let mut inner = rt.live_session(empty_program_code(), &opts)?;
         inner.set_data(UserDataMap::default());

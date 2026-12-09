@@ -435,7 +435,7 @@ fn apng_preserves_display_p3_and_converts_adobe_rgb_across_frames() {
     assert_eq!(&rb[0..4], &[213, 115, 42, 255]);
 
     // Streamed Display P3 APNG also preserves ColorGamut::DisplayP3.
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
     {
         let limits = ImageLimits::new().with_stream_animations_over(1);
         let streamed = crate::decode::decode_with_limits_alive(Arc::from(p3_apng), limits, &|| true)
@@ -453,7 +453,7 @@ fn apng_preserves_display_p3_and_converts_adobe_rgb_across_frames() {
     assert_eq!(&adobe_dec.mips[0].pixels[0..4], &[224, 121, 53, 255]);
 }
 
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
 #[test]
 fn jpeg_preserves_display_p3_with_exif_orientation() {
     use image::ImageEncoder;
@@ -487,7 +487,7 @@ fn jpeg_preserves_display_p3_with_exif_orientation() {
     assert!(rb[0] <= 2 && rb[1].abs_diff(204) <= 2 && rb[2] <= 2 && rb[3] == 255, "readback must convert to sRGB: {:?}", &rb[0..4]);
 }
 
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
 fn build_lossless_gif(palette: &[[u8; 3]; 8], frames: &[&[u8]], icc: Option<&[u8]>) -> Vec<u8> {
     let w = frames[0].len() as u16;
     let h = 1u16;
@@ -542,7 +542,7 @@ fn build_lossless_gif(palette: &[[u8; 3]; 8], frames: &[&[u8]], icc: Option<&[u8
     out
 }
 
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
 #[test]
 fn gif_still_and_animated_preserve_display_p3_and_convert_adobe_rgb() {
     let palette: [[u8; 3]; 8] = [
@@ -601,7 +601,7 @@ fn gif_still_and_animated_preserve_display_p3_and_convert_adobe_rgb() {
     assert_eq!(&adobe_dec.mips[0].pixels[0..4], &[224, 121, 53, 255]);
 }
 
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
 fn push_riff_chunk(out: &mut Vec<u8>, fourcc: &[u8; 4], payload: &[u8]) {
     out.extend_from_slice(fourcc);
     out.extend_from_slice(&(payload.len() as u32).to_le_bytes());
@@ -611,7 +611,7 @@ fn push_riff_chunk(out: &mut Vec<u8>, fourcc: &[u8; 4], payload: &[u8]) {
     }
 }
 
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
 fn encode_webp_vp8l_chunk(w: u32, h: u32, rgba: &[u8]) -> Vec<u8> {
     use image::ImageEncoder;
     let mut still = Vec::new();
@@ -622,7 +622,7 @@ fn encode_webp_vp8l_chunk(w: u32, h: u32, rgba: &[u8]) -> Vec<u8> {
     still[12..].to_vec()
 }
 
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
 fn build_animated_webp(w: u32, h: u32, frame0: &[u8], frame1: &[u8], icc: Option<&[u8]>) -> Vec<u8> {
     let mut body = b"WEBP".to_vec();
     let mut vp8x = [0u8; 10];
@@ -652,7 +652,7 @@ fn build_animated_webp(w: u32, h: u32, frame0: &[u8], frame1: &[u8], icc: Option
     riff
 }
 
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
 #[test]
 fn webp_still_and_animated_preserve_display_p3_and_convert_adobe_rgb() {
     use image::ImageEncoder;
@@ -783,7 +783,7 @@ fn load_scaled_preserves_display_p3_rgb_png_and_exif_jpeg() {
     assert_eq!(cicp_scaled.gamut, ColorGamut::DisplayP3);
     assert_eq!(cicp_scaled.mips[0].pixels, scaled_rgb.mips[0].pixels);
 
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
     {
         let solid_rgb = [0u8, 200, 0].repeat(64 * 32);
         let mut encoded = Vec::new();
@@ -818,7 +818,7 @@ fn load_scaled_preserves_display_p3_rgb_png_and_exif_jpeg() {
     }
 }
 
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
 #[test]
 fn image_pixels_and_atlas_placed_propagate_color_gamut() {
     let cache = ImageCache::new(Arc::new(|| {}));

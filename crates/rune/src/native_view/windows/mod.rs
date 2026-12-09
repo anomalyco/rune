@@ -1,0 +1,435 @@
+//! Windows (`HWND`) native view hosting (`El::native_view`, [`NativeView`](super::NativeView)).
+//!
+//! Each [`NativeView`](super::NativeView) owns a pair of thread-owned Win32 child `HWND`s:
+//! - an outer `RuneNativeViewClip` (`WS_CHILD | WS_CLIPCHILDREN | WS_CLIPSIBLINGS`) positioned at
+//!   the visible clipped physical-pixel rectangle, which clips its child container, hides on
+//!   unmount/modal cover, and applies `EnableWindow(false)` + `WS_EX_TRANSPARENT` +
+//!   `HTTRANSPARENT` when `El::inert` is active;
+//! - an inner `RuneNativeViewContainer` exposed to the app via `HasWindowHandle`
+//!   (`Win32WindowHandle`), positioned at `(rect.x - clip.x, rect.y - clip.y, rect.w, rect.h)`
+//!   in physical pixels so scroll/ancestor clipping never resizes the hosted child `HWND`,
+//!   applying a clamped `SetWindowRgn` rounded region when `radius > 0`, and auto-resizing direct
+//!   child `HWND`s to match its client area.
+//!
+//! Because Rune's DirectComposition handover (`platform::win32::dcomp_handover`) defaults to
+//! `CreateTargetForHwnd(hwnd, false)` (below child `HWND`s) and winit creates top-level windows
+//! with `WS_CLIPCHILDREN`, hosted child `HWND`s composite cleanly above Rune's GPU and CPU frames.
+//! Note: Win32 child windows do not apply `WS_EX_LAYERED` alpha because layered child `HWND`s
+//! break hardware-accelerated child surfaces (such as WebView2/DXGI); elements dimmed to
+//! `opacity <= 0.001` are omitted by Rune and hidden cleanly.
+
+pub(crate) mod plan;
+#[cfg(test)]
+mod plan_tests;
+
+#[cfg(target_os = "windows")]
+mod backend;
+#[cfg(target_os = "windows")]
+mod focus;
+#[cfg(target_os = "windows")]
+mod wndproc;
+
+#[cfg(all(test, target_os = "windows"))]
+mod tests;
+
+#[cfg(target_os = "windows")]
+pub(crate) use self::backend::Backend;
+
+#[cfg(target_os = "windows")]
+mod host {
+    #![allow(unsafe_code)]
+
+    use std::ptr;
+    use std::rc::{Rc, Weak};
+
+    use windows_sys::Win32::Foundation::HWND;
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        BeginDeferWindowPos, DeferWindowPos, EndDeferWindowPos, GW_CHILD, GW_HWNDNEXT, GetWindow,
+        HWND_TOP, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOOWNERZORDER, SWP_NOSIZE, SWP_NOZORDER,
+        SWP_SHOWWINDOW, SetWindowPos,
+    };
+
+    use crate::platform::win32::is_live_hwnd;
+
+    use super::super::focus::{FocusInbox, PlatformFocusEvent, ResponderCommand};
+    use super::super::{NativeViewDraw, NativeViewId, NativeViewInner, dedup_last_indices};
+    use super::focus::{FocusHook, ParentHook, WinDispatch};
+    use super::plan::{
+        PhysicalRect, SlotDiff, WinAppliedState, shown_matches_win_draws, z_order_matches,
+        z_order_steps,
+    };
+
+    /// Upper bound when scanning a parent window's child list for Z-order verification.
+    const MAX_PARENT_CHILDREN: usize = 512;
+
+    struct Tracked {
+        id: NativeViewId,
+        weak: Weak<NativeViewInner>,
+        applied: Option<WinAppliedState>,
+    }
+
+    struct ClipPlacement {
+        hwnd: HWND,
+        rect: PhysicalRect,
+        clip_changed: bool,
+        newly_shown: bool,
+    }
+
+    struct PosOp {
+        hwnd: HWND,
+        insert_after: HWND,
+        rect: PhysicalRect,
+        flags: u32,
+    }
+
+    /// Per-window Windows coordinator for hosted [`El::native_view`](crate::El::native_view)
+    /// child `HWND`s.
+    pub(crate) struct NativeViews {
+        parent: Option<HWND>,
+        tracked: Vec<Tracked>,
+        shown: Vec<WinAppliedState>,
+        inbox: Rc<FocusInbox>,
+        dispatch: Rc<WinDispatch>,
+        parent_hook: Option<ParentHook>,
+        focus_hook: Option<FocusHook>,
+    }
+
+    impl Default for NativeViews {
+        fn default() -> Self {
+            let inbox = Rc::new(FocusInbox::default());
+            let dispatch = WinDispatch::new(Rc::clone(&inbox));
+            Self {
+                parent: None,
+                tracked: Vec::new(),
+                shown: Vec::new(),
+                inbox,
+                dispatch,
+                parent_hook: None,
+                focus_hook: None,
+            }
+        }
+    }
+
+    impl NativeViews {
+        /// Installs the event-loop wake callback triggered when a hosted native view reports a
+        /// focus transition (`Entered`, `Refused`, `ClickedIn`, or `TabbedOut`).
+        pub(crate) fn set_wake(&self, wake: Rc<dyn Fn()>) {
+            self.inbox.set_wake(Some(wake));
+        }
+
+        /// Schedules a deferred Win32 `SetFocus` command via `PostMessageW` so synchronous focus
+        /// notifications never re-enter an active frame build or present.
+        pub(crate) fn schedule_focus(&self, cmd: ResponderCommand) {
+            self.dispatch.schedule(cmd);
+        }
+
+        /// Drains all inbound focus events emitted by hosted native views in this window.
+        pub(crate) fn take_focus_events(&self) -> Vec<PlatformFocusEvent> {
+            self.inbox.take_all()
+        }
+
+        /// Whether Win32 keyboard focus currently sits inside any hosted native view in this
+        /// window (used when a pointer press lands directly on Rune's parent `HWND`).
+        pub(crate) fn has_hosted_first_responder(&self) -> bool {
+            self.dispatch.has_hosted_focus()
+        }
+
+        /// Schedules restoring keyboard focus to Rune's parent `HWND` after a click lands outside
+        /// every hosted native view, unless a newer `Enter` command is already queued.
+        pub(crate) fn schedule_reclaim_on_rune_press(&self) {
+            self.dispatch.schedule_reclaim_if_idle(None);
+        }
+
+        fn ensure_hooks(&mut self, parent: HWND) {
+            if self.parent != Some(parent) {
+                self.detach_all();
+                self.parent = Some(parent);
+                self.dispatch.set_parent(parent);
+            }
+            if self.parent_hook.as_ref().is_none_or(|h| h.hwnd() != parent) {
+                self.parent_hook = None;
+                self.parent_hook = ParentHook::attach(parent, &self.dispatch);
+            }
+            if self.focus_hook.is_none() {
+                self.focus_hook = FocusHook::attach(&self.dispatch);
+            }
+        }
+
+        fn sync_dispatch_slots(&self) {
+            let slots = self.tracked.iter().map(|t| (t.id, t.weak.clone())).collect();
+            self.dispatch.set_slots(slots);
+        }
+
+        fn needs_reparent_or_prune(&self, parent: HWND, draws: &[NativeViewDraw]) -> bool {
+            if self.tracked.iter().any(|t| t.weak.strong_count() == 0) {
+                return true;
+            }
+            draws.iter().any(|d| {
+                d.upgrade_inner().is_some_and(|inner| {
+                    inner.backend.is_backed() && !inner.backend.is_in_parent(parent)
+                })
+            })
+        }
+
+        /// Synchronizes hosted Win32 child `HWND`s inside `parent` to match `draws` in physical
+        /// pixels, batching clip placement, show, and Z-order updates via `DeferWindowPos`.
+        pub(crate) fn sync(&mut self, parent: HWND, draws: &[NativeViewDraw]) {
+            if !is_live_hwnd(parent) {
+                self.detach_all();
+                return;
+            }
+            if self.parent.is_some_and(|p| p != parent) {
+                self.detach_all();
+            }
+            self.tracked.retain(|t| t.weak.strong_count() > 0);
+            if draws.is_empty() && self.shown.is_empty() {
+                return;
+            }
+            if self.parent == Some(parent)
+                && shown_matches_win_draws(&self.shown, draws)
+                && !self.needs_reparent_or_prune(parent, draws)
+            {
+                return;
+            }
+
+            let mut needs_reclaim = false;
+            if draws.is_empty() {
+                for entry in &mut self.tracked {
+                    if entry.applied.take().is_some()
+                        && let Some(inner) = entry.weak.upgrade()
+                        && inner.backend.hide_if_in_parent(parent)
+                    {
+                        needs_reclaim = true;
+                    }
+                }
+                self.sync_dispatch_slots();
+                if needs_reclaim {
+                    self.dispatch.schedule_reclaim_if_idle(None);
+                }
+                self.shown.clear();
+                return;
+            }
+
+            self.ensure_hooks(parent);
+            let winners = dedup_last_indices(draws);
+            let mut next_shown = Vec::with_capacity(winners.len());
+            let mut placements = Vec::with_capacity(winners.len());
+            let mut visible_clips = Vec::with_capacity(winners.len());
+            let mut seen_ids = Vec::with_capacity(winners.len());
+
+            for idx in winners {
+                let draw = &draws[idx];
+                let Some(inner) = draw.upgrade_inner() else {
+                    continue;
+                };
+                if !inner.backend.is_backed() {
+                    continue;
+                }
+                let Some(state) = WinAppliedState::from_draw(draw) else {
+                    continue;
+                };
+                let was_in_parent = inner.backend.is_in_parent(parent);
+                if !was_in_parent && !inner.backend.attach_to_parent(parent) {
+                    continue;
+                }
+                let prev =
+                    if let Some(entry) = self.tracked.iter_mut().find(|t| t.id == draw.view_id) {
+                        let prev = if was_in_parent { entry.applied } else { None };
+                        entry.applied = Some(state);
+                        prev
+                    } else {
+                        self.tracked.push(Tracked {
+                            id: draw.view_id,
+                            weak: draw.weak.clone(),
+                            applied: Some(state),
+                        });
+                        None
+                    };
+                let diff = SlotDiff::compute(prev, state);
+                let went_inert = diff.went_inert && inner.backend.holds_focus();
+                let weak_inbox = Rc::downgrade(&self.inbox);
+                *inner.inbox.borrow_mut() = Some(weak_inbox.clone());
+                inner.backend.set_inbox(weak_inbox);
+                inner.backend.apply_inner_and_style(prev, state);
+                if went_inert {
+                    needs_reclaim = true;
+                }
+                let clip_hwnd = inner.backend.clip_hwnd();
+                placements.push(ClipPlacement {
+                    hwnd: clip_hwnd,
+                    rect: state.clip_rect,
+                    clip_changed: diff.clip_changed,
+                    newly_shown: diff.newly_shown,
+                });
+                visible_clips.push(clip_hwnd as usize);
+                seen_ids.push(draw.view_id);
+                next_shown.push(state);
+            }
+
+            // Hide previously shown slots absent from this frame (leaving them parented to
+            // `parent` so `in_window()` remains true across conditional unmounts and modals).
+            for entry in &mut self.tracked {
+                if !seen_ids.contains(&entry.id)
+                    && entry.applied.take().is_some()
+                    && let Some(inner) = entry.weak.upgrade()
+                    && inner.backend.hide_if_in_parent(parent)
+                {
+                    needs_reclaim = true;
+                }
+            }
+
+            let reorder = visible_clips.len() > 1
+                && !z_order_matches(&read_parent_child_order(parent), &visible_clips);
+
+            let mut ops = Vec::with_capacity(placements.len());
+            if reorder {
+                for (hwnd_key, insert_after_key) in z_order_steps(&visible_clips) {
+                    let Some(pl) = placements.iter().find(|p| p.hwnd as usize == hwnd_key) else {
+                        continue;
+                    };
+                    let mut flags = SWP_NOACTIVATE | SWP_NOOWNERZORDER;
+                    if pl.newly_shown {
+                        flags |= SWP_SHOWWINDOW;
+                    } else if !pl.clip_changed {
+                        flags |= SWP_NOMOVE | SWP_NOSIZE;
+                    }
+                    let insert_after =
+                        insert_after_key.map_or(HWND_TOP, |above| above as HWND);
+                    ops.push(PosOp { hwnd: pl.hwnd, insert_after, rect: pl.rect, flags });
+                }
+            } else {
+                for pl in &placements {
+                    if !pl.clip_changed && !pl.newly_shown {
+                        continue;
+                    }
+                    let mut flags = SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOOWNERZORDER;
+                    if pl.newly_shown {
+                        flags |= SWP_SHOWWINDOW;
+                    }
+                    ops.push(PosOp {
+                        hwnd: pl.hwnd,
+                        insert_after: ptr::null_mut(),
+                        rect: pl.rect,
+                        flags,
+                    });
+                }
+            }
+            apply_window_positions(&ops);
+
+            self.sync_dispatch_slots();
+            if needs_reclaim {
+                self.dispatch.schedule_reclaim_if_idle(None);
+            }
+            self.shown = next_shown;
+        }
+
+        /// Detaches every tracked clip wrapper back to its hidden parking window (without
+        /// destroying live [`NativeView`](super::super::NativeView) slots) and removes Win32 hooks.
+        pub(crate) fn detach_all(&mut self) {
+            self.focus_hook = None;
+            self.parent_hook = None;
+            if let Some(parent) = self.parent.take() {
+                for entry in self.tracked.drain(..) {
+                    if let Some(inner) = entry.weak.upgrade() {
+                        let _had = inner.backend.detach_if_in_parent(parent);
+                    }
+                }
+            } else {
+                self.tracked.clear();
+            }
+            self.dispatch.clear();
+            self.shown.clear();
+        }
+
+        #[cfg(test)]
+        pub(super) fn flush_pending_focus(&self) {
+            self.dispatch.flush();
+        }
+    }
+
+    impl Drop for NativeViews {
+        fn drop(&mut self) {
+            self.detach_all();
+        }
+    }
+
+    fn read_parent_child_order(parent: HWND) -> Vec<usize> {
+        let mut out = Vec::new();
+        if !is_live_hwnd(parent) {
+            return out;
+        }
+        // SAFETY: `parent` is a live window on the UI thread; walks top-to-bottom child list.
+        unsafe {
+            let mut child = GetWindow(parent, GW_CHILD);
+            while !child.is_null() && out.len() < MAX_PARENT_CHILDREN {
+                out.push(child as usize);
+                child = GetWindow(child, GW_HWNDNEXT);
+            }
+        }
+        out
+    }
+
+    fn apply_window_positions(ops: &[PosOp]) {
+        if ops.is_empty() {
+            return;
+        }
+        if ops.len() == 1 {
+            let op = &ops[0];
+            // SAFETY: `op.hwnd` is a live child window on the UI thread.
+            unsafe {
+                SetWindowPos(
+                    op.hwnd,
+                    op.insert_after,
+                    op.rect.x,
+                    op.rect.y,
+                    op.rect.w,
+                    op.rect.h,
+                    op.flags,
+                );
+            }
+            return;
+        }
+        // SAFETY: batches all sibling clip updates into one atomic Win32 window-manager pass;
+        // falls back to individual `SetWindowPos` calls if `BeginDeferWindowPos` /
+        // `DeferWindowPos` / `EndDeferWindowPos` fails (`DeferWindowPos` frees `hdwp` on null).
+        unsafe {
+            let mut hdwp = BeginDeferWindowPos(ops.len() as i32);
+            if !hdwp.is_null() {
+                let mut ok = true;
+                for op in ops {
+                    hdwp = DeferWindowPos(
+                        hdwp,
+                        op.hwnd,
+                        op.insert_after,
+                        op.rect.x,
+                        op.rect.y,
+                        op.rect.w,
+                        op.rect.h,
+                        op.flags,
+                    );
+                    if hdwp.is_null() {
+                        ok = false;
+                        break;
+                    }
+                }
+                if ok && EndDeferWindowPos(hdwp) != 0 {
+                    return;
+                }
+            }
+            for op in ops {
+                SetWindowPos(
+                    op.hwnd,
+                    op.insert_after,
+                    op.rect.x,
+                    op.rect.y,
+                    op.rect.w,
+                    op.rect.h,
+                    op.flags,
+                );
+            }
+        }
+    }
+}
+
+#[cfg(target_os = "windows")]
+pub(crate) use self::host::NativeViews;

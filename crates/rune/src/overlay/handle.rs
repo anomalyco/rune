@@ -2,16 +2,16 @@ use super::*;
 
 /// Non-generic shared state backing [`OverlayHandle<T>`] and [`OverlayCore`].
 #[derive(Default)]
-pub(in crate::overlay) struct SharedCore {
-    pub(in crate::overlay) native: Mutex<(Option<u32>, crate::OverlayCapabilities)>,
-    pub(in crate::overlay) requests: Mutex<Requests>,
-    pub(in crate::overlay) availability: AtomicU8,
+pub(crate) struct SharedCore {
+    pub(crate) native: Mutex<(Option<u32>, crate::OverlayCapabilities)>,
+    pub(crate) requests: Mutex<Requests>,
+    pub(crate) availability: AtomicU8,
     /// Why the platform could not create or show the overlay, while it can't.
     pub(in crate::overlay) failure: Mutex<Option<String>>,
     /// What draws the overlay: backend, adapter and alpha mode, once its surface exists.
     pub(in crate::overlay) surface: Mutex<Option<String>>,
     /// The event loop's wake-up for this overlay; empty until the loop runs.
-    pub(in crate::overlay) wake: Mutex<Option<Waker>>,
+    pub(crate) wake: Mutex<Option<Waker>>,
     /// What the overlay's meter last published.
     pub(in crate::overlay) stats: Arc<Mutex<crate::SurfaceStats>>,
     /// Bounded zero-allocation ring buffer of app-injected `PointerInput` events.
@@ -28,7 +28,7 @@ pub(in crate::overlay) struct SharedCore {
     /// applies it.
     pub(in crate::overlay) inhibit_shortcuts: AtomicBool,
     /// `OverlayHandle::close` was called; further calls on this handle neither queue nor wake.
-    pub(in crate::overlay) closed: AtomicBool,
+    pub(crate) closed: AtomicBool,
 }
 
 impl SharedCore {
@@ -59,7 +59,7 @@ impl SharedCore {
         !self.closed.swap(true, Ordering::AcqRel)
     }
 
-    fn finish_close(&self) {
+    pub(crate) fn finish_close(&self) {
         #[cfg(not(target_arch = "wasm32"))]
         {
             let pending = self
@@ -177,11 +177,11 @@ impl SharedCore {
     }
 }
 
-pub(in crate::overlay) struct Shared<T> {
-    pub(in crate::overlay) core: Arc<SharedCore>,
-    pub(in crate::overlay) updates: Mutex<requests::UpdateQueue<T>>,
-    pub(in crate::overlay) after_hidden: Mutex<requests::AfterHiddenQueue<T>>,
-    pub(in crate::overlay) after_presented: Mutex<requests::AfterPresentedQueue<T>>,
+pub(crate) struct Shared<T> {
+    pub(crate) core: Arc<SharedCore>,
+    pub(crate) updates: Mutex<requests::UpdateQueue<T>>,
+    pub(crate) after_hidden: Mutex<requests::AfterHiddenQueue<T>>,
+    pub(crate) after_presented: Mutex<requests::AfterPresentedQueue<T>>,
 }
 
 #[cfg(test)]
@@ -203,8 +203,7 @@ impl<T> Clone for OverlayHandle<T> {
 }
 
 impl<T: 'static> OverlayHandle<T> {
-    #[cfg(not(target_arch = "wasm32"))]
-    pub(in crate::overlay) fn pending() -> (Arc<Shared<T>>, Self) {
+    pub(crate) fn pending() -> (Arc<Shared<T>>, Self) {
         let shared = Arc::new(Shared {
             core: Arc::default(),
             updates: Mutex::default(),

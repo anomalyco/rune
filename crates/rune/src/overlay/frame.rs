@@ -503,7 +503,7 @@ pub(super) fn present_submitted(
     #[cfg(not(target_os = "macos"))]
     {
         let _ = (prewarm, window_backdrop);
-        #[cfg(not(any(all(target_os = "windows", feature = "windows-system-material"), all(unix, not(target_os = "ios"), not(target_os = "android")))))]
+        #[cfg(not(any(target_os = "windows", all(unix, not(target_os = "ios"), not(target_os = "android")))))]
         let _ = rt;
         #[cfg(all(unix, not(target_os = "ios"), not(target_os = "android")))]
         let mut after_presented_wait = None;
@@ -571,6 +571,11 @@ pub(super) fn present_submitted(
                     }
                 }
             }
+        }
+        #[cfg(target_os = "windows")]
+        if let Some(hwnd) = live.backing.window().and_then(|w| crate::platform::win32::hwnd(w)) {
+            let (nv_draws, _) = crate::native_view::present_draws(rt);
+            live.native_views.sync(hwnd, nv_draws);
         }
         #[cfg(all(target_os = "windows", feature = "windows-system-material"))]
         let materials_ok = {

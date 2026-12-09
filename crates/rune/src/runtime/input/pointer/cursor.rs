@@ -52,6 +52,15 @@ impl RuntimeCore {
         if drag_move {
             self.host.titlebar.move_pointer(x, y);
             if crate::app_drag::is_globally_active() {
+                if self.owns_active_app_drag() {
+                    if !self.in_viewport(x, y) {
+                        if self.try_handoff_app_drag_to_drag_out(app, (x, y)) {
+                            return;
+                        }
+                    } else {
+                        self.pointer.app_drag.reset_outside_handoff();
+                    }
+                }
                 self.app_drag_pointer_move(x, y);
                 self.drag_edge_scroll_moved(x, y);
             }
@@ -72,11 +81,11 @@ impl RuntimeCore {
             }
             return;
         };
-        let (path, at) = (held.path.clone(), held.at);
-        if held.drag_out.is_some_and(|threshold| crate::drag_out::past_threshold(at, (x, y), threshold)) && self.start_drag_out(app, path) {
+        let (path, at, drag_out) = (held.path.clone(), held.at, held.drag_out);
+        if self.step_pending_app_drag(app, (x, y)) {
             return;
         }
-        if self.step_pending_app_drag(app, (x, y)) {
+        if drag_out.is_some_and(|threshold| crate::drag_out::past_threshold(at, (x, y), threshold)) && self.start_drag_out(app, path) {
             return;
         }
         let claimed = drag_move && self.try_claim_mouse_drag(x, y);

@@ -103,8 +103,8 @@ fn metal_adapter_stays_native_and_advertises_supported_features() {
     let features = adapter.features();
     assert_eq!(
         crate::backend::free_features(&adapter),
-        features,
-        "free_features returns the exact per-device feature set",
+        features - wgpu::Features::all_experimental_mask(),
+        "free_features returns the exact non-experimental per-device feature set",
     );
 
     let (device, _queue) = device_with(&adapter, features & WANTED);

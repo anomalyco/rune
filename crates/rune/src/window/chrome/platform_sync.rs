@@ -64,6 +64,9 @@ pub(in crate::window) fn sync_platform_core(l: &mut Win, rt: &mut RuntimeCore, s
                 l.native.drag_regions = crate::platform::win32::DragRegions::install(&l.window, hits);
             }
         }
+        if let Some(cmd) = rt.take_native_view_focus_command() {
+            l.native.native_views.schedule_focus(cmd);
+        }
     }
     #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
     {

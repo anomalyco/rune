@@ -47,6 +47,8 @@ pub(super) mod fault {
     pub(crate) const OCCLUSION_BUFFER: u32 = 1 << 15;
     pub(crate) const TIMESTAMP_SCRATCH: u32 = 1 << 16;
     pub(crate) const ARGUMENT_BUFFER: u32 = 1 << 17;
+    pub(crate) const ACCELERATION_STRUCTURE: u32 = 1 << 18;
+    pub(crate) const ACCEL_ENCODER: u32 = 1 << 19;
 }
 
 /// The device, its one queue, the event every command buffer signals on completion, and the
@@ -76,6 +78,12 @@ pub(crate) struct Shared {
     pub(super) device_features: wgpu::Features,
     /// Active per-device binding-array limits clamped to hardware capabilities.
     pub(super) binding_array_limits: crate::binding_array::BindingArrayLimits,
+    /// Active per-device ray-query / acceleration-structure limits clamped to hardware capabilities.
+    pub(super) ray_query_limits: crate::ray_query::RayQueryLimits,
+    /// Whether this OS and device support `MTLResidencySet` (macOS 15+ / iOS 18+).
+    supports_residency_set: bool,
+    #[cfg(test)]
+    force_legacy_residency: AtomicBool,
     /// Hardware counter-sampling points probed from `device`.
     pub(super) counter_caps: super::query::CounterCaps,
     /// Nanoseconds per timestamp counter tick (`83.333` on Intel Macs, `1.0` elsewhere).
@@ -96,6 +104,8 @@ pub(crate) struct Shared {
     timestamp_scratch: OnceLock<Arc<super::query::TimestampScratch>>,
     /// Lazy identity `NagaExternalTextureParams` uniform buffer for direct `TextureView` bindings.
     default_external_texture_params: OnceLock<Arc<super::store::Store>>,
+    /// Small shared zero buffer used for acceleration-structure size queries and empty TLAS builds.
+    rt_zero_buffer: OnceLock<Arc<super::resource::BufferRaw>>,
     /// Default depth-stencil state (compare `Always`, writes off, stencil off), bound when
     /// resetting a render pass instead of passing `nil` to `setDepthStencilState:`.
     default_depth_stencil: OnceLock<Obj<dyn MTLDepthStencilState>>,
@@ -357,6 +367,30 @@ impl Shared {
         self.shared_textures.store(on, Ordering::Relaxed);
     }
 
+    /// Whether BLAS residency uses `MTLResidencySet` (macOS 15+ / iOS 18+) vs legacy `useResource`.
+    pub(super) fn use_residency_set(&self) -> bool {
+        #[cfg(test)]
+        if self.force_legacy_residency.load(Ordering::Relaxed) {
+            return false;
+        }
+        self.supports_residency_set
+    }
+
+    /// Forces the macOS 13–14 `useResource` fallback path in tests on macOS 15+ hosts.
+    #[cfg(test)]
+    pub(super) fn set_force_legacy_residency(&self, force: bool) {
+        self.force_legacy_residency.store(force, Ordering::Relaxed);
+    }
+
+    /// Lazy 64-byte shared zero buffer for acceleration-structure size queries and empty TLAS builds.
+    pub(super) fn rt_zero_buffer(&self) -> Option<&Arc<super::resource::BufferRaw>> {
+        if let Some(buf) = self.rt_zero_buffer.get() {
+            return Some(buf);
+        }
+        let buf = Arc::new(super::resource::BufferRaw::new(self, 64, Some("rune metal rt zero"))?);
+        Some(self.rt_zero_buffer.get_or_init(|| buf))
+    }
+
     /// The device is lost, and its callback hears it once (a command buffer's failure does it
     /// under the state lock: `submit::Shared::pop_completed`).
     #[cfg(test)]
@@ -407,12 +441,28 @@ pub(super) fn probe_argument_buffers_tier2(raw: &ProtocolObject<dyn MTLDevice>) 
         && raw.argumentBuffersSupport() >= MTLArgumentBuffersTier::Tier2
 }
 
+/// Queries whether both `supportsRaytracing` and `supportsRaytracingFromRender` are true.
+pub(super) fn probe_raytracing(raw: &ProtocolObject<dyn MTLDevice>) -> bool {
+    objc2::available!(macos = 12.0, ios = 15.0, tvos = 16.0, visionos = 1.0)
+        && device_class_responds_to(raw, objc2::sel!(supportsRaytracing))
+        && raw.supportsRaytracing()
+        && device_class_responds_to(raw, objc2::sel!(supportsRaytracingFromRender))
+        && raw.supportsRaytracingFromRender()
+}
+
+/// Queries whether `MTLResidencySet` is available on this OS and device (macOS 15+ / iOS 18+).
+pub(super) fn probe_residency_set(raw: &ProtocolObject<dyn MTLDevice>) -> bool {
+    objc2::available!(macos = 15.0, ios = 18.0, tvos = 18.0, visionos = 2.0)
+        && device_class_responds_to(raw, objc2::sel!(newResidencySetWithDescriptor:error:))
+}
+
 /// Probes the hardware and MSL capabilities of `device`.
 pub(super) fn capabilities(device: &Obj<dyn MTLDevice>) -> crate::features::MetalCapabilities {
     let raw = &**device;
     let float32_filtering = probe_float32_filtering(raw);
     let bc_texture_compression = probe_bc_texture_compression(raw);
     let argument_buffers_tier2 = probe_argument_buffers_tier2(raw);
+    let supports_raytracing = probe_raytracing(raw);
     let counter = super::query::probe_counter_caps(raw);
     crate::features::MetalCapabilities {
         timestamp_query: counter.timestamp_stage,
@@ -430,6 +480,7 @@ pub(super) fn capabilities(device: &Obj<dyn MTLDevice>) -> crate::features::Meta
         float32_filtering,
         bc_texture_compression,
         argument_buffers_tier2,
+        supports_raytracing,
         msl_version: msl_version(raw).0,
     }
 }
@@ -440,6 +491,13 @@ pub(super) fn new(
     supported_features: wgpu::Features,
     desc: &wgpu::DeviceDescriptor<'_>,
 ) -> Result<(MetalDevice, MetalQueue), wgpu::RequestDeviceError> {
+    if desc.required_features.intersects(wgpu::Features::all_experimental_mask())
+        && !desc.experimental_features.is_enabled()
+    {
+        return Err(wgpu::RequestDeviceError::from_message(
+            "Experimental features require `ExperimentalFeatures::enabled()`".into(),
+        ));
+    }
     let unsupported = desc.required_features - supported_features;
     if !unsupported.is_empty() {
         return Err(wgpu::RequestDeviceError::from_message(format!(
@@ -496,6 +554,13 @@ pub(super) fn new(
         x4: device.supportsTextureSampleCount(4),
         x8: device.supportsTextureSampleCount(8),
     };
+    let hw_rq = crate::ray_query::adapter_limits(caps);
+    let ray_query_limits = crate::ray_query::RayQueryLimits::clamp_for_device(
+        desc.required_features,
+        &desc.required_limits,
+        hw_rq,
+    );
+    let supports_residency_set = probe_residency_set(&device);
     let supports_indirect = crate::features::supports_indirect_first_instance(caps);
     let msl = AtomicU16::new(crate::msl_version::encode_msl_version(caps.msl_version));
     let shared = Arc::new(Shared {
@@ -510,6 +575,10 @@ pub(super) fn new(
         supports_indirect,
         device_features: desc.required_features,
         binding_array_limits,
+        ray_query_limits,
+        supports_residency_set,
+        #[cfg(test)]
+        force_legacy_residency: AtomicBool::new(false),
         counter_caps,
         timestamp_period,
         state: Mutex::new(State::default()),
@@ -521,6 +590,7 @@ pub(super) fn new(
         zeros: OnceLock::new(),
         timestamp_scratch: OnceLock::new(),
         default_external_texture_params: OnceLock::new(),
+        rt_zero_buffer: OnceLock::new(),
         default_depth_stencil: OnceLock::new(),
         builtin: OnceLock::new(),
         lost: Mutex::new(Lost::default()),
@@ -535,6 +605,13 @@ pub(super) fn new(
     limits.max_color_attachments = max_color_attachments;
     limits.max_binding_array_elements_per_shader_stage = binding_array_limits.max_elements_per_shader_stage;
     limits.max_binding_array_sampler_elements_per_shader_stage = binding_array_limits.max_sampler_elements_per_shader_stage;
+    limits.max_blas_primitive_count = ray_query_limits.max_blas_primitive_count;
+    limits.max_blas_geometry_count = ray_query_limits.max_blas_geometry_count;
+    limits.max_tlas_instance_count = ray_query_limits.max_tlas_instance_count;
+    limits.max_acceleration_structures_per_shader_stage = ray_query_limits.max_acceleration_structures_per_shader_stage;
+    limits.max_buffers_and_acceleration_structures_per_shader_stage = limits
+        .max_buffers_and_acceleration_structures_per_shader_stage
+        .min(crate::ray_query::MAX_BUFFERS_AND_ACCELERATION_STRUCTURES_PER_SHADER_STAGE);
     let device = MetalDevice { shared: shared.clone(), features: desc.required_features, limits };
     Ok((device, MetalQueue(shared)))
 }
@@ -634,10 +711,12 @@ impl DeviceInterface for MetalDevice {
     fn create_external_texture(&self, desc: &wgpu::ExternalTextureDescriptor<'_>, planes: &[&wgpu::TextureView]) -> DispatchExternalTexture {
         DispatchExternalTexture::custom(super::external_texture::MetalExternalTexture::new(&self.shared, self.features, desc, planes))
     }
-    fn create_blas(&self, _: &wgpu::CreateBlasDescriptor<'_>, _: wgpu::BlasGeometrySizeDescriptors) -> (Option<u64>, DispatchBlas) {
-        super::unsupported!("ray tracing")
+    fn create_blas(&self, desc: &wgpu::CreateBlasDescriptor<'_>, sizes: wgpu::BlasGeometrySizeDescriptors) -> (Option<u64>, DispatchBlas) {
+        super::ray_query::create_blas(&self.shared, desc, sizes)
     }
-    fn create_tlas(&self, _: &wgpu::CreateTlasDescriptor<'_>) -> DispatchTlas { super::unsupported!("ray tracing") }
+    fn create_tlas(&self, desc: &wgpu::CreateTlasDescriptor<'_>) -> DispatchTlas {
+        super::ray_query::create_tlas(&self.shared, desc)
+    }
     fn create_sampler(&self, desc: &wgpu::SamplerDescriptor<'_>) -> DispatchSampler {
         DispatchSampler::custom(MetalSampler::new(&self.shared, desc))
     }

@@ -152,7 +152,7 @@ pub(crate) use instance::word;
 pub(crate) use subtree_readback::SubtreeCapture;
 pub(crate) use element_shader::{ElementShaderDraw, LAYER_SHADER_PARAM};
 pub(crate) use layers::mask::{LAYER_MASK_PARAM, LayerMaskDraw};
-pub(crate) use layers::MAX_CACHE_DIM;
+pub(crate) use layers::{MAX_CACHE_DIM, can_tile_cache_bounds, tiled_cache_resident};
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) use warmup::park_gpu;
 #[cfg(not(target_arch = "wasm32"))]
@@ -222,6 +222,7 @@ pub mod metal {
     };
 }
 pub use rune_core::Blend;
+pub use rune_core::BlendMode;
 pub use warmup::shutdown_gpu;
 pub use warmup::warm_gpu;
 pub use warmup::warm_gpu_cache;
@@ -249,15 +250,99 @@ pub fn pinned_wgsl_blake3(kind: u32) -> Option<String> {
     variant::pinned_wgsl(kind).map(|wgsl| blake3::hash(wgsl.replace("\r\n", "\n").as_bytes()).to_hex().to_string())
 }
 
-pub(crate) fn blend_state(blend: Blend) -> wgpu::BlendState {
-    match blend {
-        Blend::SourceOver => wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING,
-        Blend::PlusLighter => {
-            let add = wgpu::BlendComponent { src_factor: wgpu::BlendFactor::One,
-                dst_factor: wgpu::BlendFactor::One, operation: wgpu::BlendOperation::Add };
+/// Premultiplied alpha-channel source-over (`sa + da * (1 - sa)`), matching
+/// `wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING.alpha`.
+const PREMUL_ALPHA_OVER: wgpu::BlendComponent = wgpu::BlendComponent {
+    src_factor: wgpu::BlendFactor::One,
+    dst_factor: wgpu::BlendFactor::OneMinusSrcAlpha,
+    operation: wgpu::BlendOperation::Add,
+};
+
+/// Fixed-function [`wgpu::BlendState`] preset for a premultiplied [`BlendMode`].
+pub(crate) fn blend_mode_state(mode: BlendMode) -> wgpu::BlendState {
+    match mode {
+        BlendMode::Normal => wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING,
+        BlendMode::PlusLighter => {
+            let add = wgpu::BlendComponent {
+                src_factor: wgpu::BlendFactor::One,
+                dst_factor: wgpu::BlendFactor::One,
+                operation: wgpu::BlendOperation::Add,
+            };
             wgpu::BlendState { color: add, alpha: add }
         }
+        BlendMode::Multiply => wgpu::BlendState {
+            color: wgpu::BlendComponent {
+                src_factor: wgpu::BlendFactor::Dst,
+                dst_factor: wgpu::BlendFactor::OneMinusSrcAlpha,
+                operation: wgpu::BlendOperation::Add,
+            },
+            alpha: PREMUL_ALPHA_OVER,
+        },
+        BlendMode::Screen => wgpu::BlendState {
+            color: wgpu::BlendComponent {
+                src_factor: wgpu::BlendFactor::One,
+                dst_factor: wgpu::BlendFactor::OneMinusSrc,
+                operation: wgpu::BlendOperation::Add,
+            },
+            alpha: PREMUL_ALPHA_OVER,
+        },
+        BlendMode::Darken => wgpu::BlendState {
+            color: wgpu::BlendComponent {
+                src_factor: wgpu::BlendFactor::One,
+                dst_factor: wgpu::BlendFactor::One,
+                operation: wgpu::BlendOperation::Min,
+            },
+            alpha: PREMUL_ALPHA_OVER,
+        },
+        BlendMode::Lighten => wgpu::BlendState {
+            color: wgpu::BlendComponent {
+                src_factor: wgpu::BlendFactor::One,
+                dst_factor: wgpu::BlendFactor::One,
+                operation: wgpu::BlendOperation::Max,
+            },
+            alpha: PREMUL_ALPHA_OVER,
+        },
+        BlendMode::DstOver => {
+            let c = wgpu::BlendComponent {
+                src_factor: wgpu::BlendFactor::OneMinusDstAlpha,
+                dst_factor: wgpu::BlendFactor::One,
+                operation: wgpu::BlendOperation::Add,
+            };
+            wgpu::BlendState { color: c, alpha: c }
+        }
+        BlendMode::SrcAtop => wgpu::BlendState {
+            color: wgpu::BlendComponent {
+                src_factor: wgpu::BlendFactor::DstAlpha,
+                dst_factor: wgpu::BlendFactor::OneMinusSrcAlpha,
+                operation: wgpu::BlendOperation::Add,
+            },
+            alpha: wgpu::BlendComponent {
+                src_factor: wgpu::BlendFactor::Zero,
+                dst_factor: wgpu::BlendFactor::One,
+                operation: wgpu::BlendOperation::Add,
+            },
+        },
+        BlendMode::DstOut => {
+            let c = wgpu::BlendComponent {
+                src_factor: wgpu::BlendFactor::Zero,
+                dst_factor: wgpu::BlendFactor::OneMinusSrcAlpha,
+                operation: wgpu::BlendOperation::Add,
+            };
+            wgpu::BlendState { color: c, alpha: c }
+        }
+        BlendMode::Xor => {
+            let c = wgpu::BlendComponent {
+                src_factor: wgpu::BlendFactor::OneMinusDstAlpha,
+                dst_factor: wgpu::BlendFactor::OneMinusSrcAlpha,
+                operation: wgpu::BlendOperation::Add,
+            };
+            wgpu::BlendState { color: c, alpha: c }
+        }
     }
+}
+
+pub(crate) fn blend_state(blend: Blend) -> wgpu::BlendState {
+    blend_mode_state(BlendMode::from(blend))
 }
 
 /// WGSL for clipping like Rune does: `sd_rounded`, `sd_slanted`, `ramp` and `clip_alpha(p, clip, fade)`. `p` is

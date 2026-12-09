@@ -244,6 +244,52 @@ fn menu_key_guards_ime_composition_and_prunes_unmounted_menus() {
 }
 
 #[test]
+fn group_step_keybinds_use_ctrl_alt_on_mac_and_ctrl_alt_shift_elsewhere() {
+    use rune::{Key, KeyEvent, KeyPlatform, Mods};
+
+    let prev = prev_group_keybind();
+    let next = next_group_keybind();
+    assert_eq!(prev.label_on(KeyPlatform::Mac), "⌃⌥[");
+    assert_eq!(next.label_on(KeyPlatform::Mac), "⌃⌥]");
+    assert_eq!(prev.label_on(KeyPlatform::Windows), "Ctrl+Alt+Shift+[");
+    assert_eq!(next.label_on(KeyPlatform::Windows), "Ctrl+Alt+Shift+]");
+    assert_eq!(prev.label_on(KeyPlatform::Linux), "Ctrl+Alt+Shift+[");
+    assert_eq!(next.label_on(KeyPlatform::Linux), "Ctrl+Alt+Shift+]");
+
+    let mac_prev = KeyEvent {
+        key: Key::Text("[".into()),
+        mods: Mods { ctrl: true, alt: true, ..Mods::default() },
+    };
+    let mac_next = KeyEvent {
+        key: Key::Text("]".into()),
+        mods: Mods { ctrl: true, alt: true, ..Mods::default() },
+    };
+    let altgr_prev = KeyEvent {
+        key: Key::Text("[".into()),
+        mods: Mods { ctrl: true, alt: true, cmd: true, ..Mods::default() },
+    };
+    let win_prev = KeyEvent {
+        key: Key::Text("{".into()),
+        mods: Mods { ctrl: true, alt: true, cmd: true, shift: true, ..Mods::default() },
+    };
+    let win_next = KeyEvent {
+        key: Key::Text("}".into()),
+        mods: Mods { ctrl: true, alt: true, cmd: true, shift: true, ..Mods::default() },
+    };
+
+    assert!(prev.matches_on(&mac_prev, KeyPlatform::Mac));
+    assert!(next.matches_on(&mac_next, KeyPlatform::Mac));
+    assert!(!prev.matches_on(&win_prev, KeyPlatform::Mac));
+
+    for platform in [KeyPlatform::Windows, KeyPlatform::Linux] {
+        assert!(!prev.matches_on(&mac_prev, platform), "Ctrl+Alt+[ must not collide with AltGr on {platform:?}");
+        assert!(!prev.matches_on(&altgr_prev, platform), "AltGr+[ must not match on {platform:?}");
+        assert!(prev.matches_on(&win_prev, platform), "Ctrl+Alt+Shift+[ matches on {platform:?}");
+        assert!(next.matches_on(&win_next, platform), "Ctrl+Alt+Shift+] matches on {platform:?}");
+    }
+}
+
+#[test]
 fn light_and_dark_styles_keep_hover_distinct_from_wells_and_cards() {
     for st in [Style::dark(), Style::light()] {
         assert_ne!(st.fill_hover, st.inset);

@@ -33,7 +33,7 @@ fn decoded_pixels_wake_windows_only_once_the_image_reports_ready() {
     assert_eq!(*seen.lock().unwrap(), [(true, Some([2, 1]), (2, 1))]);
 }
 
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
 #[test]
 fn image_wait_and_is_ready_see_decoded_pixels_already_stored() {
     // Hold the pixels' frame lock while a worker finishes decoding: `is_ready` must stay false
@@ -59,7 +59,7 @@ fn image_wait_and_is_ready_see_decoded_pixels_already_stored() {
     assert!(atlas.place(image.pixels(), [2.0, 1.0]).is_some(), "decoded pixels place immediately after wait");
 }
 
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
 #[test]
 fn a_small_image_queued_behind_a_large_one_decodes_without_waiting_for_it() {
     if std::thread::available_parallelism().map_or(1, |n| n.get()) < 2 { return; }
@@ -110,7 +110,7 @@ fn a_fetch_is_wanted_while_a_handle_or_its_drawn_pixels_live() {
     assert!(!wanted(&weak), "a guess replaced before its fetch runs fetches nothing");
 }
 
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
 #[test]
 fn drawn_pixels_keep_their_image_cached_after_the_handle_drops() {
     let (tx, rx) = mpsc::channel();
@@ -274,7 +274,7 @@ fn desktop_entries_resolve_the_closest_theme_size_then_scalable_then_pixmaps() {
     std::fs::remove_dir_all(&root).unwrap();
 }
 
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
 #[test]
 fn rgba_into_builds_mips_off_thread_and_atlas_selects_downscaled_level() {
     let (tx, rx) = mpsc::channel();
@@ -325,7 +325,7 @@ fn rgba_into_builds_mips_off_thread_and_atlas_selects_downscaled_level() {
     assert_eq!((raw_placed.rect[2], raw_placed.rect[3]), (256, 256));
 }
 
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
 #[test]
 fn rgba_into_inline_fast_path_and_edge_inputs() {
     let (tx, rx) = mpsc::channel();
@@ -355,7 +355,7 @@ fn rgba_into_inline_fast_path_and_edge_inputs() {
     assert_eq!(atlas.place(&px, [4.0, 4.0]), None);
 }
 
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
 #[test]
 fn rgba_into_is_latest_wins_against_set_replace_and_newer_rgba_into() {
     let wait_dropped = |weak: &Weak<[u8]>| {
@@ -510,7 +510,7 @@ fn intrinsic_size_exposes_svg_css_dimensions_independently_of_raster_size() {
     let cache = ImageCache::new(Arc::new(|| {}));
 
     // Pending image returns None until decoding finishes.
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
     {
         let (release, gate) = mpsc::channel();
         let pending = cache.request(
@@ -684,7 +684,7 @@ fn load_scaled_downsamples_rasters_bounds_memory_and_never_upscales() {
     assert_eq!(invalid.intrinsic_size(), None);
 }
 
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
 #[test]
 fn load_scaled_decodes_only_first_frame_of_animated_gif_and_apng() {
     let cache = ImageCache::new(Arc::new(|| {}));
@@ -964,7 +964,7 @@ fn to_rgba_roundtrips_every_supported_format() {
     }
 
     // 5. JPEG XL (under jxl feature)
-    #[cfg(all(feature = "jxl", not(target_arch = "wasm32")))]
+    #[cfg(all(feature = "jxl", not(all(target_arch = "wasm32", target_os = "unknown"))))]
     {
         let jxl = cache.load(crate::jxl::tests::RGB_LOSSLESS_3X2);
         assert_eq!(jxl.wait(), Ok([3, 2]));
@@ -974,7 +974,7 @@ fn to_rgba_roundtrips_every_supported_format() {
     }
 
     // 6. AVIF still (under avif feature)
-    #[cfg(all(feature = "avif", not(target_arch = "wasm32")))]
+    #[cfg(all(feature = "avif", not(all(target_arch = "wasm32", target_os = "unknown"))))]
     {
         let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../www/public/img/hello-320.avif");
         let bytes = std::fs::read(&path).unwrap();

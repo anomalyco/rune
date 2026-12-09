@@ -62,8 +62,10 @@ pub(crate) fn pending_from_app<S: 'static>(
     IslandRegistry::validate_canvas_id(&canvas_id)?;
     let shared_islands_unsupported = !app.web_islands.is_empty()
         && (app.compositor.is_some() || app.on_frame_drawn.is_some() || app.playground.is_some());
+    if !app.web_overlays.is_empty() {
+        return Err("web inline islands do not support overlays yet; attach overlays to the main App".into());
+    }
     super::super::app::PendingApp::check(
-        app.has_overlays,
         !app.open || app.on_window.is_some() || app.on_window_released.is_some(),
         shared_islands_unsupported,
     )?;

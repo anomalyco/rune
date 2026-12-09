@@ -625,7 +625,7 @@ impl Pixels {
         }
     }
 
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
     pub(crate) fn store_mips_if_current(&self, ticket: u64, mips: Arc<crate::Decoded>) -> bool {
         store_mips_if_current_inner(&self.inner, &self.source, ticket, mips)
     }

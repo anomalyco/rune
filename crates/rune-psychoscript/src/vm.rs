@@ -4,7 +4,7 @@
 
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use psychoscript::{Clock, Limits};
 use rustc_hash::FxHashMap;
@@ -23,16 +23,51 @@ use crate::{Completer, Data, ErrorKind, LogLevel, ScriptError};
 
 const PRELUDE: &str = include_str!("prelude.js");
 
-fn prelude_module() -> Result<&'static psychoscript::CompiledModule, ScriptError> {
-    static COMPILED: OnceLock<Result<psychoscript::CompiledModule, String>> = OnceLock::new();
-    match COMPILED.get_or_init(|| {
-        psychoscript::Runtime::make()
+/// Base `psychoscript::Runtime` holding `prelude.js` as a precompiled boot module.
+///
+/// Cloning this base and applying per-script [`Limits`] preserves the shared `BootImage` cache
+/// inside `psychoscript::Runtime`, so `prelude.js` is compiled once per process, its lazy
+/// built-in `console` slot is retired once at boot, and all VMs share its immutable
+/// `Arc<FuncProto>` bytecode while instantiating mutable prelude objects per VM above
+/// `snapshot_base.heap`.
+fn prelude_base_runtime() -> Result<&'static psychoscript::Runtime, ScriptError> {
+    static BASE: OnceLock<Result<psychoscript::Runtime, String>> = OnceLock::new();
+    match BASE.get_or_init(|| {
+        let compiled = psychoscript::Runtime::make()
             .compile_module(PRELUDE, "=rune-psychoscript")
-            .map_err(|d| d.message_lossy())
+            .map_err(|d| d.message_lossy())?;
+        Ok(psychoscript::Runtime::make().boot_modules([compiled]))
     }) {
-        Ok(m) => Ok(m),
+        Ok(rt) => Ok(rt),
         Err(msg) => Err(ScriptError::new(ErrorKind::Runtime, msg.clone())),
     }
+}
+
+fn prelude_runtime(
+    memory_limit: usize,
+    slice_ms: u64,
+) -> Result<psychoscript::Runtime, ScriptError> {
+    static CACHE: OnceLock<Mutex<FxHashMap<(u64, u64), psychoscript::Runtime>>> = OnceLock::new();
+    let max_heap_bytes = memory_limit.max(1) as u64;
+    let slice_ms = slice_ms.max(1);
+    let cache = CACHE.get_or_init(|| Mutex::new(FxHashMap::default()));
+    {
+        let map = cache.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(rt) = map.get(&(max_heap_bytes, slice_ms)) {
+            return Ok(rt.clone());
+        }
+    }
+    let rt = prelude_base_runtime()?.clone().limits(Limits {
+        clock: Clock::ThreadCpu,
+        max_heap_bytes: Some(max_heap_bytes),
+        slice_ms: Some(slice_ms),
+        ..Default::default()
+    });
+    let mut map = cache.lock().unwrap_or_else(|e| e.into_inner());
+    if map.len() >= 64 {
+        map.clear();
+    }
+    Ok(map.entry((max_heap_bytes, slice_ms)).or_insert(rt).clone())
 }
 
 pub(crate) struct Vm {
@@ -170,18 +205,12 @@ pub(crate) struct Base {
 
 impl Base {
     pub(crate) fn new(setup: Setup) -> Result<Base, ScriptError> {
-        let mut session = Session::start(Limits {
-            clock: Clock::ThreadCpu,
-            max_heap_bytes: Some(setup.memory_limit.max(1) as u64),
-            slice_ms: Some(setup.slice_ms.max(1)),
-            ..Default::default()
-        })
-        .map_err(ScriptError::from)?;
+        let rt = prelude_runtime(setup.memory_limit, setup.slice_ms)?;
+        let mut session = Session::start_with_runtime(&rt).map_err(ScriptError::from)?;
 
         let id = session.vm_id();
         session.set_user_data(Sched::new(setup.shared, 0.0));
 
-        let prelude_mod = prelude_module()?;
         let modules: Rc<RefCell<FxHashMap<String, ValHandle>>> = Rc::default();
         let signals: Rc<RefCell<FxHashMap<String, FnHandle>>> = Rc::default();
 
@@ -193,12 +222,16 @@ impl Base {
         let (view, run_task, dispose_abort) = session
             .with_ctx(
                 |ctx| -> Result<(Option<ValHandle>, FnHandle, FnHandle), ScriptError> {
-                    let prelude_factory = ctx
-                        .eval_compiled(prelude_mod)
-                        .map_err(|e| ScriptError::new(ErrorKind::Runtime, ctx.format_val(e)))?;
+                    // `prelude.js` bytecode is shared via `BootImage`; clear its factory global
+                    // immediately and instantiate this VM's mutable prelude objects above
+                    // `snapshot_base.heap` so heap metering and GC track script mutations.
+                    let init_fn = ctx.get_global("__rune_prelude_init").ok_or_else(|| {
+                        ScriptError::new(ErrorKind::Runtime, "prelude.__rune_prelude_init missing")
+                    })?;
+                    ctx.set_global("__rune_prelude_init", Val::UNDEFINED);
                     let bridge = task::build_host_bridge(ctx, log_fn);
                     let prelude = ctx
-                        .call_fn_val(prelude_factory, Val::UNDEFINED, &[bridge])
+                        .call_fn_val(init_fn, Val::UNDEFINED, &[bridge])
                         .map_err(|e| ScriptError::new(ErrorKind::Runtime, ctx.format_val(e)))?;
 
                     let get = |ctx: &HostCtx<'_>, k: &str| {
@@ -349,6 +382,7 @@ fn abort_dispose_session(
             ctx.call_fn_val(f, Val::UNDEFINED, &[msg]).ok();
         })
         .ok();
+    task::clear_defers(session);
     session
         .with_user_data_mut::<Sched, _>(|s| std::mem::take(&mut s.errors))
         .unwrap_or_default()
@@ -583,3 +617,7 @@ mod tests;
 #[cfg(test)]
 #[path = "abort_tests.rs"]
 mod abort_tests;
+
+#[cfg(test)]
+#[path = "vm_boot_tests.rs"]
+mod boot_tests;

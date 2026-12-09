@@ -441,6 +441,7 @@ fn in_place_rejects_active_element_shader_layers() {
         fade: [0; 4],
         opacity: 1.0,
         blend: Blend::SourceOver,
+        blend_mode: BlendMode::Normal,
         blur: 0.0,
         shader,
         mask: None,

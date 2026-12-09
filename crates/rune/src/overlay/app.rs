@@ -968,6 +968,7 @@ impl<T: 'static> Overlay<T> {
             let app: &mut dyn OverlayApp = &mut app;
             app.touch(touch);
             core.take_titlebar_action(app);
+            core.begin_drag_out(app.rt_mut());
             if matches!(touch.phase, winit::event::TouchPhase::Ended | winit::event::TouchPhase::Cancelled) {
                 core.position_owner.step(super::input::PositionEvent::LeftReleased);
             }

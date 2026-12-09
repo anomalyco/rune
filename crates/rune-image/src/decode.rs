@@ -2,46 +2,46 @@
 //! file reads an untrusted image goes through first.
 
 use std::sync::Arc;
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
 use std::sync::{Mutex, Weak};
 
 use crate::animated;
 use crate::avif;
 use crate::jxl;
-#[cfg(any(not(target_arch = "wasm32"), feature = "png"))]
+#[cfg(any(not(all(target_arch = "wasm32", target_os = "unknown")), feature = "png"))]
 use crate::icc;
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
 use crate::image::{Image, Input};
-#[cfg(any(not(target_arch = "wasm32"), feature = "png"))]
+#[cfg(any(not(all(target_arch = "wasm32", target_os = "unknown")), feature = "png"))]
 use crate::mips;
 use crate::mips::{downsample_rgba_to_with_max_source, mip_chain, mip_chain_with_gamut, mip_chain_with_intrinsic};
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
 use crate::pixels;
 use crate::svg::svg_rgba_with_size_and_limits;
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
 use crate::DecodeFailure;
 use crate::{ColorGamut, Decoded, ImageError, ImageLimits, State, MAX_SIDE};
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
 use crate::MAX_ALLOC;
-#[cfg(target_arch = "wasm32")]
+#[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
 use crate::from_url;
 
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
 pub(crate) enum JobTarget {
     Image(Weak<State>),
     Pixels { target: pixels::WeakPixels, ticket: u64 },
 }
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
 pub(crate) struct Job {
     pub(crate) target: JobTarget,
     pub(crate) input: Input,
     pub(crate) waker: rune_core::Waker,
 }
 /// Decoder threads for the process, at most one per core.
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
 pub(crate) const DECODERS: usize = 4;
 /// Straight RGBA images up to this many pixels (64 x 64) finish on the calling thread.
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
 pub(crate) const INLINE_RGBA_PIXELS: u64 = 64 * 64;
 
 /// The images waiting to decode, shared by every cache, and how many decoders are draining them.
@@ -50,12 +50,12 @@ pub(crate) const INLINE_RGBA_PIXELS: u64 = 64 * 64;
 /// decode no thread stays for it (each kept decoder thread held its stack and its allocator
 /// pages for the process's life). Task threads reserve the stack `MAX_SVG_DEPTH` needs
 /// (`rune_core::task`'s `STACK`).
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
 static DECODING: Mutex<(std::collections::VecDeque<Job>, usize)> = Mutex::new((std::collections::VecDeque::new(), 0));
 
 /// Queues `job`, and starts a decoder for it while fewer than one per core (at most
 /// [`DECODERS`]) run. False when no decoder runs and none could start.
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
 pub(crate) fn decode_later(job: Job) -> bool {
     let mut d = DECODING.lock().unwrap_or_else(|e| e.into_inner());
     d.0.push_back(job);
@@ -77,7 +77,7 @@ pub(crate) fn decode_later(job: Job) -> bool {
     false
 }
 
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
 fn decode_jobs() {
     struct DecodeGuard {
         active: bool,
@@ -146,15 +146,15 @@ fn decode_jobs() {
 /// Encoded bytes a web build hands to the browser's codecs. With the default `png` feature,
 /// PNG and ICNS decode in Rust (for exact alpha, APNG and ICC); without `png` on `wasm32`,
 /// every non-SVG format (including PNG and ICNS's embedded PNG) decodes in the browser.
-#[cfg_attr(not(any(test, target_arch = "wasm32")), allow(dead_code))]
+#[cfg_attr(not(any(test, all(target_arch = "wasm32", target_os = "unknown"))), allow(dead_code))]
 pub(crate) fn browser_decodes(bytes: &[u8]) -> bool {
-    #[cfg(any(not(target_arch = "wasm32"), feature = "png"))]
+    #[cfg(any(not(all(target_arch = "wasm32", target_os = "unknown")), feature = "png"))]
     { !bytes.starts_with(b"\x89PNG\r\n\x1a\n") && !bytes.starts_with(b"icns") && !is_svg(bytes) }
-    #[cfg(all(target_arch = "wasm32", not(feature = "png")))]
+    #[cfg(all(target_arch = "wasm32", target_os = "unknown", not(feature = "png")))]
     { !is_svg(bytes) }
 }
 
-#[cfg(target_arch = "wasm32")]
+#[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
 pub(crate) async fn decode_encoded_in_browser(
     bytes: &[u8],
     limits: ImageLimits,
@@ -189,7 +189,7 @@ pub(crate) fn scaled_pixels(size_pt: f32, scale: f32) -> u32 {
     px_capped(size_pt, scale, MAX_SIDE as f32)
 }
 
-#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+#[cfg_attr(all(target_arch = "wasm32", target_os = "unknown"), allow(dead_code))]
 pub(crate) fn has_svg_extension(path: &std::path::Path) -> bool {
     path.extension().and_then(|e| e.to_str()).is_some_and(|e| e.eq_ignore_ascii_case("svg") || e.eq_ignore_ascii_case("svgz"))
 }
@@ -203,17 +203,17 @@ pub(crate) fn is_svg(bytes: &[u8]) -> bool {
 
 /// Reads a regular file up to [`MAX_ALLOC`] bytes, refusing directories, FIFOs, sockets and
 /// device files before and after opening so a special file cannot block or exhaust memory.
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
 pub(crate) fn read_regular_file(path: &std::path::Path) -> Result<Vec<u8>, ImageError> {
     read_regular_file_checked(path).map_err(|f| f.error)
 }
 
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
 pub(crate) fn read_regular_file_checked(path: &std::path::Path) -> Result<Vec<u8>, DecodeFailure> {
     read_regular_file_checked_max(path, MAX_ALLOC)
 }
 
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
 pub(crate) fn read_regular_file_checked_max(path: &std::path::Path, max_bytes: u64) -> Result<Vec<u8>, DecodeFailure> {
     use std::io::Read;
     let err = |e: std::io::Error| {
@@ -360,7 +360,7 @@ fn decode_alive(
 
 type DecodedRgba = (u32, u32, Vec<u8>, ColorGamut);
 
-#[cfg(any(not(target_arch = "wasm32"), feature = "png"))]
+#[cfg(any(not(all(target_arch = "wasm32", target_os = "unknown")), feature = "png"))]
 fn decode_still_raster_with_limits(
     bytes: &[u8],
     budget: ImageLimits,
@@ -375,7 +375,7 @@ fn decode_still_raster_with_limits(
                 crate::scaled::ScaledDecodeOutcome::Fallback => {}
             }
         }
-        #[cfg(not(target_arch = "wasm32"))]
+        #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
         if bytes.starts_with(&[0xff, 0xd8]) {
             match crate::scaled::decode_jpeg_scaled(bytes, budget, max_px) {
                 crate::scaled::ScaledDecodeOutcome::Decoded(res) => return Some(res),
@@ -390,7 +390,7 @@ fn decode_still_raster_with_limits(
     Some(decode_still_raster_image_crate(bytes, budget, max_px))
 }
 
-#[cfg(any(not(target_arch = "wasm32"), feature = "png"))]
+#[cfg(any(not(all(target_arch = "wasm32", target_os = "unknown")), feature = "png"))]
 fn decode_still_raster_image_crate(
     bytes: &[u8],
     budget: ImageLimits,
@@ -473,7 +473,7 @@ fn decode_still_raster_image_crate(
     }
 }
 
-#[cfg(all(target_arch = "wasm32", not(feature = "png")))]
+#[cfg(all(target_arch = "wasm32", target_os = "unknown", not(feature = "png")))]
 fn decode_still_raster_with_limits(
     _bytes: &[u8],
     _budget: ImageLimits,
@@ -488,7 +488,7 @@ fn decode_still_raster_with_limits(
 /// WebP, GIF, BMP, ICO) into an app that only ever reads PNGs from the clipboard or a cursor.
 /// The same decoder and limits as that call's PNG arm, with embedded RGB ICC profiles converted
 /// to sRGB.
-#[cfg(any(not(target_arch = "wasm32"), feature = "png"))]
+#[cfg(any(not(all(target_arch = "wasm32", target_os = "unknown")), feature = "png"))]
 #[doc(hidden)]
 pub fn png_rgba8(bytes: &[u8]) -> image::ImageResult<image::RgbaImage> {
     use image::ImageDecoder;
@@ -507,7 +507,7 @@ pub fn png_rgba8(bytes: &[u8]) -> image::ImageResult<image::RgbaImage> {
 
 /// Decodes PNG bytes into straight-alpha sRGB RGBA8 `(width, height, bytes)` without exposing
 /// `image::RgbaImage` to downstream crates (used by `rune-text` for `sbix`/`CBDT` emoji strikes).
-#[cfg(any(not(target_arch = "wasm32"), feature = "png"))]
+#[cfg(any(not(all(target_arch = "wasm32", target_os = "unknown")), feature = "png"))]
 #[doc(hidden)]
 pub fn png_rgba_bytes(bytes: &[u8]) -> Option<(u32, u32, Vec<u8>)> {
     let img = png_rgba8(bytes).ok()?;
@@ -539,7 +539,7 @@ fn icns_png_with_limits(bytes: &[u8], limits: ImageLimits) -> Result<&[u8], Imag
 }
 
 #[cfg(test)]
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
 mod unwind_tests {
     use super::*;
     use crate::ImageCache;
