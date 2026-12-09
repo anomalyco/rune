@@ -37,6 +37,8 @@ pub(crate) use rune_text::segmenter;
 pub(crate) mod session_lock;
 pub(crate) mod taskbar;
 pub(crate) mod touch_input;
+#[cfg(test)]
+mod maximize_no_activate_tests;
 mod window_options;
 pub(crate) mod winrt;
 

@@ -10037,18 +10037,26 @@ index 228c6f0..68e7893 100644
 +        }
 +    }
 +}
+warning: in the working copy of 'new/src/platform_impl/windows/window_state.rs', LF will be replaced by CRLF the next time Git touches it
 diff --git a/src/platform_impl/windows/window_state.rs b/src/platform_impl/windows/window_state.rs
-index 8e24a4f..e717562 100644
+index 8e24a4f..868f22e 100644
 --- a/src/platform_impl/windows/window_state.rs
 +++ b/src/platform_impl/windows/window_state.rs
-@@ -7,17 +7,19 @@ use bitflags::bitflags;
+@@ -4,20 +4,28 @@ use crate::keyboard::ModifiersState;
+ use crate::platform_impl::platform::{event_loop, util, Fullscreen, SelectedCursor};
+ use crate::window::{Theme, WindowAttributes};
+ use bitflags::bitflags;
++use std::cell::RefCell;
  use std::io;
  use std::sync::MutexGuard;
- use windows_sys::Win32::Foundation::{HWND, RECT};
+-use windows_sys::Win32::Foundation::{HWND, RECT};
 -use windows_sys::Win32::Graphics::Gdi::InvalidateRgn;
++use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
 +use windows_sys::Win32::Graphics::Gdi::{InvalidateRgn, MonitorFromRect, MONITOR_DEFAULTTONULL};
++use windows_sys::Win32::System::Threading::GetCurrentThreadId;
++use windows_sys::Win32::UI::Input::KeyboardAndMouse::GetActiveWindow;
  use windows_sys::Win32::UI::WindowsAndMessaging::{
-     AdjustWindowRectEx, EnableMenuItem, GetMenu, GetSystemMenu, GetWindowLongW, SendMessageW,
+-    AdjustWindowRectEx, EnableMenuItem, GetMenu, GetSystemMenu, GetWindowLongW, SendMessageW,
 -    SetWindowLongW, SetWindowPos, ShowWindow, GWL_EXSTYLE, GWL_STYLE, HWND_BOTTOM, HWND_NOTOPMOST,
 -    HWND_TOPMOST, MF_BYCOMMAND, MF_DISABLED, MF_ENABLED, SC_CLOSE, SWP_ASYNCWINDOWPOS,
 -    SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOREPOSITION, SWP_NOSIZE, SWP_NOZORDER,
@@ -10057,20 +10065,24 @@ index 8e24a4f..e717562 100644
 -    WS_CLIPSIBLINGS, WS_EX_ACCEPTFILES, WS_EX_APPWINDOW, WS_EX_LAYERED, WS_EX_NOREDIRECTIONBITMAP,
 -    WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_EX_WINDOWEDGE, WS_MAXIMIZE, WS_MAXIMIZEBOX, WS_MINIMIZE,
 -    WS_MINIMIZEBOX, WS_OVERLAPPEDWINDOW, WS_POPUP, WS_SIZEBOX, WS_SYSMENU, WS_VISIBLE,
-+    SetWindowLongW, SetWindowPlacement, SetWindowPos, ShowWindow, GWL_EXSTYLE, GWL_STYLE,
-+    HWND_BOTTOM, HWND_NOTOPMOST, HWND_TOPMOST, MF_BYCOMMAND, MF_DISABLED, MF_ENABLED, SC_CLOSE,
++    AdjustWindowRectEx, CallNextHookEx, EnableMenuItem, GetForegroundWindow, GetMenu,
++    GetSystemMenu, GetWindowLongW, GetWindowPlacement, IsZoomed, SendMessageW, SetWindowLongW,
++    SetWindowPlacement, SetWindowPos, SetWindowsHookExW, ShowWindow, UnhookWindowsHookEx,
++    GWL_EXSTYLE, GWL_STYLE, HCBT_ACTIVATE, HCBT_SETFOCUS, HHOOK, HWND_BOTTOM, HWND_NOTOPMOST,
++    HWND_TOPMOST, MF_BYCOMMAND, MF_DISABLED, MF_ENABLED, SC_CLOSE, SHOW_WINDOW_CMD,
 +    SWP_ASYNCWINDOWPOS, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOREPOSITION, SWP_NOSIZE,
 +    SWP_NOZORDER, SW_HIDE, SW_MAXIMIZE, SW_MINIMIZE, SW_RESTORE, SW_SHOW, SW_SHOWMAXIMIZED,
-+    SW_SHOWMINIMIZED, SW_SHOWNOACTIVATE, WINDOWPLACEMENT, WINDOW_EX_STYLE, WINDOW_STYLE, WS_BORDER,
-+    WS_CAPTION, WS_CHILD, WS_CLIPCHILDREN, WS_CLIPSIBLINGS, WS_EX_ACCEPTFILES, WS_EX_APPWINDOW,
-+    WS_EX_CLIENTEDGE, WS_EX_DLGMODALFRAME, WS_EX_LAYERED, WS_EX_NOREDIRECTIONBITMAP,
++    SW_SHOWMINIMIZED, SW_SHOWMINNOACTIVE, SW_SHOWNOACTIVATE, WH_CBT, WINDOWPLACEMENT,
++    WINDOW_EX_STYLE, WINDOW_STYLE, WPF_RESTORETOMAXIMIZED, WS_BORDER, WS_CAPTION, WS_CHILD,
++    WS_CLIPCHILDREN, WS_CLIPSIBLINGS, WS_EX_ACCEPTFILES, WS_EX_APPWINDOW, WS_EX_CLIENTEDGE,
++    WS_EX_DLGMODALFRAME, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP,
 +    WS_EX_STATICEDGE, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_EX_WINDOWEDGE, WS_MAXIMIZE,
 +    WS_MAXIMIZEBOX, WS_MINIMIZE, WS_MINIMIZEBOX, WS_OVERLAPPEDWINDOW, WS_POPUP, WS_SIZEBOX,
 +    WS_SYSMENU, WS_VISIBLE,
  };
  
  /// Contains information about states and the window that the callback is going to use.
-@@ -61,6 +63,16 @@ pub(crate) struct WindowState {
+@@ -61,6 +69,16 @@ pub(crate) struct WindowState {
  #[derive(Clone)]
  pub struct SavedWindow {
      pub placement: WINDOWPLACEMENT,
@@ -10087,7 +10099,7 @@ index 8e24a4f..e717562 100644
  }
  
  #[derive(Clone)]
-@@ -196,6 +208,22 @@ impl WindowState {
+@@ -196,6 +214,22 @@ impl WindowState {
          old_flags.apply_diff(window, new_flags);
      }
  
@@ -10110,7 +10122,7 @@ index 8e24a4f..e717562 100644
      pub fn set_window_flags_in_place<F>(&mut self, f: F)
      where
          F: FnOnce(&mut WindowFlags),
-@@ -308,6 +336,8 @@ impl WindowFlags {
+@@ -308,6 +342,8 @@ impl WindowFlags {
              WindowFlags::MARKER_EXCLUSIVE_FULLSCREEN | WindowFlags::MARKER_BORDERLESS_FULLSCREEN,
          ) {
              style &= !WS_OVERLAPPEDWINDOW;
@@ -10119,7 +10131,88 @@ index 8e24a4f..e717562 100644
          }
  
          (style, style_ex)
-@@ -380,7 +410,9 @@ impl WindowFlags {
+@@ -324,15 +360,12 @@ impl WindowFlags {
+             return;
+         }
+ 
+-        if new.contains(WindowFlags::VISIBLE) {
+-            let flag = if !self.contains(WindowFlags::MARKER_ACTIVATE) {
+-                self.set(WindowFlags::MARKER_ACTIVATE, true);
+-                SW_SHOWNOACTIVATE
+-            } else {
+-                SW_SHOW
+-            };
++        let activate = self.contains(WindowFlags::MARKER_ACTIVATE);
++        let plan = plan_apply_diff_show(self, new, diff);
++
++        if let Some(cmd) = plan.show_before_z_order {
+             unsafe {
+-                ShowWindow(window, flag);
++                ShowWindow(window, cmd);
+             }
+         }
+ 
+@@ -359,28 +392,57 @@ impl WindowFlags {
+             }
+         }
+ 
+-        if diff.contains(WindowFlags::MAXIMIZED) || new.contains(WindowFlags::MAXIMIZED) {
+-            unsafe {
+-                ShowWindow(window, match new.contains(WindowFlags::MAXIMIZED) {
+-                    true => SW_MAXIMIZE,
+-                    false => SW_RESTORE,
+-                });
+-            }
++        match plan.maximize {
++            MaximizeAction::None => {},
++            MaximizeAction::ShowMaximized => unsafe {
++                ShowWindow(window, SW_MAXIMIZE);
++            },
++            MaximizeAction::ShowMaximizedNoActivate => unsafe {
++                show_window_maximized_no_activate(window);
++            },
++            MaximizeAction::Restore => unsafe {
++                ShowWindow(window, SW_RESTORE);
++            },
++            MaximizeAction::RestoreNoActivate => unsafe {
++                ShowWindow(window, SW_SHOWNOACTIVATE);
++            },
+         }
+ 
+         // Minimize operations should execute after maximize for proper window animations
+         if diff.contains(WindowFlags::MINIMIZED) {
+-            unsafe {
+-                ShowWindow(window, match new.contains(WindowFlags::MINIMIZED) {
+-                    true => SW_MINIMIZE,
+-                    false => SW_RESTORE,
+-                });
++            if new.contains(WindowFlags::VISIBLE) {
++                if new.contains(WindowFlags::MINIMIZED) {
++                    let cmd = if self.contains(WindowFlags::VISIBLE) {
++                        SW_MINIMIZE
++                    } else if activate {
++                        SW_SHOWMINIMIZED
++                    } else {
++                        SW_SHOWMINNOACTIVE
++                    };
++                    unsafe {
++                        ShowWindow(window, cmd);
++                    }
++                } else if activate {
++                    unsafe {
++                        ShowWindow(window, SW_RESTORE);
++                    }
++                } else if new.contains(WindowFlags::MAXIMIZED) {
++                    unsafe {
++                        show_window_maximized_no_activate(window);
++                    }
++                } else {
++                    unsafe {
++                        ShowWindow(window, SW_SHOWNOACTIVATE);
++                    }
++                }
+             }
+ 
              diff.remove(WindowFlags::MINIMIZED);
          }
  
@@ -10130,7 +10223,14 @@ index 8e24a4f..e717562 100644
              let flags = MF_BYCOMMAND
                  | if new.contains(WindowFlags::CLOSABLE) { MF_ENABLED } else { MF_DISABLED };
  
-@@ -395,6 +427,12 @@ impl WindowFlags {
+@@ -389,31 +451,71 @@ impl WindowFlags {
+             }
+         }
+ 
+-        if !new.contains(WindowFlags::VISIBLE) {
++        if plan.hide {
+             unsafe {
+                 ShowWindow(window, SW_HIDE);
              }
          }
  
@@ -10141,9 +10241,66 @@ index 8e24a4f..e717562 100644
 +        }
 +
          if diff != WindowFlags::empty() {
-             let (style, style_ex) = new.to_window_styles();
+-            let (style, style_ex) = new.to_window_styles();
++            let (mut style, style_ex) = new.to_window_styles();
  
-@@ -425,6 +463,107 @@ impl WindowFlags {
+             unsafe {
+                 SendMessageW(window, event_loop::SET_RETAIN_STATE_ON_SIZE_MSG_ID.get(), 1, 0);
+ 
+                 // This condition is necessary to avoid having an unrestorable window
+                 if !new.contains(WindowFlags::MINIMIZED) {
++                    let is_zoomed = IsZoomed(window) != 0;
++                    let hidden_restore_placement = if !new.contains(WindowFlags::VISIBLE)
++                        && new.contains(WindowFlags::MAXIMIZED)
++                        && !is_zoomed
++                    {
++                        // Keep `WS_MAXIMIZE` clear on an unmaximized hidden HWND so Win32's
++                        // `ShowWindow(SW_SHOWMAXIMIZED)` computes maximized bounds when shown.
++                        style &= !WS_MAXIMIZE;
++                        None
++                    } else if !new.contains(WindowFlags::VISIBLE)
++                        && !new.contains(WindowFlags::MAXIMIZED)
++                        && is_zoomed
++                    {
++                        let mut placement: WINDOWPLACEMENT = std::mem::zeroed();
++                        placement.length = std::mem::size_of::<WINDOWPLACEMENT>() as u32;
++                        if GetWindowPlacement(window, &mut placement) != 0
++                            && placement.rcNormalPosition.right > placement.rcNormalPosition.left
++                            && placement.rcNormalPosition.bottom > placement.rcNormalPosition.top
++                        {
++                            placement.flags &= !WPF_RESTORETOMAXIMIZED;
++                            placement.showCmd = SW_HIDE as u32;
++                            Some(placement)
++                        } else {
++                            None
++                        }
++                    } else {
++                        None
++                    };
++
+                     SetWindowLongW(window, GWL_STYLE, style as i32);
+                     SetWindowLongW(window, GWL_EXSTYLE, style_ex as i32);
++
++                    if let Some(placement) = hidden_restore_placement {
++                        SetWindowPlacement(window, &placement);
++                    }
+                 }
+ 
+                 let mut flags = SWP_NOZORDER | SWP_NOMOVE | SWP_NOSIZE | SWP_FRAMECHANGED;
+ 
+                 // We generally don't want style changes here to affect window
+-                // focus, but for fullscreen windows they must be activated
++                // focus, but for visible fullscreen windows they must be activated
+                 // (i.e. focused) so that they appear on top of the taskbar
+-                if !new.contains(WindowFlags::MARKER_EXCLUSIVE_FULLSCREEN)
+-                    && !new.contains(WindowFlags::MARKER_BORDERLESS_FULLSCREEN)
++                if !new.contains(WindowFlags::VISIBLE)
++                    || (!new.contains(WindowFlags::MARKER_EXCLUSIVE_FULLSCREEN)
++                        && !new.contains(WindowFlags::MARKER_BORDERLESS_FULLSCREEN))
+                 {
+                     flags |= SWP_NOACTIVATE;
+                 }
+@@ -425,6 +527,107 @@ impl WindowFlags {
          }
      }
  
@@ -10251,10 +10408,165 @@ index 8e24a4f..e717562 100644
      pub fn adjust_rect(self, hwnd: HWND, mut rect: RECT) -> Result<RECT, io::Error> {
          unsafe {
              let mut style = GetWindowLongW(hwnd, GWL_STYLE) as u32;
-@@ -543,3 +682,62 @@ impl CursorFlags {
+@@ -543,3 +746,335 @@ impl CursorFlags {
          Ok(())
      }
  }
++
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++enum MaximizeAction {
++    None,
++    ShowMaximized,
++    ShowMaximizedNoActivate,
++    Restore,
++    RestoreNoActivate,
++}
++
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++struct ApplyDiffShowPlan {
++    show_before_z_order: Option<SHOW_WINDOW_CMD>,
++    maximize: MaximizeAction,
++    hide: bool,
++}
++
++/// Plans `ShowWindow` operations for `WindowFlags::apply_diff` without showing hidden windows
++/// or stealing foreground focus on inactive shows.
++fn plan_apply_diff_show(old: WindowFlags, new: WindowFlags, diff: WindowFlags) -> ApplyDiffShowPlan {
++    let activate = old.contains(WindowFlags::MARKER_ACTIVATE);
++    let old_visible = old.contains(WindowFlags::VISIBLE);
++    let new_visible = new.contains(WindowFlags::VISIBLE);
++
++    if !new_visible {
++        return ApplyDiffShowPlan {
++            show_before_z_order: None,
++            maximize: MaximizeAction::None,
++            hide: old_visible,
++        };
++    }
++
++    let showing = !old_visible;
++    let new_maximized = new.contains(WindowFlags::MAXIMIZED);
++    let new_minimized = new.contains(WindowFlags::MINIMIZED);
++    let max_changed = diff.contains(WindowFlags::MAXIMIZED);
++    let min_changed = diff.contains(WindowFlags::MINIMIZED);
++
++    let maximize = if new_minimized && !min_changed {
++        MaximizeAction::None
++    } else if new_maximized && (showing || max_changed) {
++        if activate {
++            MaximizeAction::ShowMaximized
++        } else {
++            MaximizeAction::ShowMaximizedNoActivate
++        }
++    } else if !new_maximized && max_changed {
++        if activate {
++            MaximizeAction::Restore
++        } else {
++            MaximizeAction::RestoreNoActivate
++        }
++    } else {
++        MaximizeAction::None
++    };
++
++    let show_before_z_order =
++        if showing && maximize == MaximizeAction::None && !(new_minimized && min_changed) {
++            if new_minimized {
++                Some(if activate { SW_SHOWMINIMIZED } else { SW_SHOWMINNOACTIVE })
++            } else if activate {
++                Some(SW_SHOW)
++            } else {
++                Some(SW_SHOWNOACTIVATE)
++            }
++        } else {
++            None
++        };
++
++    ApplyDiffShowPlan { show_before_z_order, maximize, hide: false }
++}
++
++thread_local! {
++    static NO_ACTIVATE_CBT_TARGETS: RefCell<Vec<HWND>> = const { RefCell::new(Vec::new()) };
++}
++
++unsafe extern "system" fn cbt_no_activate_hook(
++    code: i32,
++    wparam: WPARAM,
++    lparam: LPARAM,
++) -> LRESULT {
++    if code >= 0 && (code == HCBT_ACTIVATE as i32 || code == HCBT_SETFOCUS as i32) {
++        let hwnd = wparam as HWND;
++        let veto = NO_ACTIVATE_CBT_TARGETS.with(|targets| match targets.try_borrow() {
++            Ok(list) => list.contains(&hwnd),
++            Err(_) => false,
++        });
++        if veto {
++            return 1;
++        }
++    }
++    unsafe { CallNextHookEx(0, code, wparam, lparam) }
++}
++
++struct NoActivateShowGuard {
++    window: HWND,
++    added_no_activate: bool,
++    hook: HHOOK,
++}
++
++impl NoActivateShowGuard {
++    unsafe fn enter(window: HWND) -> Self {
++        let prev_ex = unsafe { GetWindowLongW(window, GWL_EXSTYLE) } as u32;
++        let added_no_activate = (prev_ex & WS_EX_NOACTIVATE) == 0;
++        if added_no_activate {
++            // Preserve all existing extended styles (including `WS_EX_APPWINDOW`).
++            unsafe {
++                SetWindowLongW(window, GWL_EXSTYLE, (prev_ex | WS_EX_NOACTIVATE) as i32);
++            }
++        }
++        NO_ACTIVATE_CBT_TARGETS.with(|targets| targets.borrow_mut().push(window));
++        let hook = unsafe {
++            SetWindowsHookExW(WH_CBT, Some(cbt_no_activate_hook), 0, GetCurrentThreadId())
++        };
++        Self { window, added_no_activate, hook }
++    }
++}
++
++impl Drop for NoActivateShowGuard {
++    fn drop(&mut self) {
++        if self.hook != 0 {
++            unsafe {
++                UnhookWindowsHookEx(self.hook);
++            }
++        }
++        NO_ACTIVATE_CBT_TARGETS.with(|targets| {
++            let mut list = targets.borrow_mut();
++            if let Some(pos) = list.iter().rposition(|&h| h == self.window) {
++                list.remove(pos);
++            }
++        });
++        if self.added_no_activate {
++            let cur_ex = unsafe { GetWindowLongW(self.window, GWL_EXSTYLE) } as u32;
++            unsafe {
++                SetWindowLongW(self.window, GWL_EXSTYLE, (cur_ex & !WS_EX_NOACTIVATE) as i32);
++            }
++        }
++    }
++}
++
++/// Shows or maximizes `window` without transferring foreground/active focus when it is not
++/// already the active foreground window.
++unsafe fn show_window_maximized_no_activate(window: HWND) {
++    if unsafe { GetForegroundWindow() == window && GetActiveWindow() == window } {
++        unsafe {
++            ShowWindow(window, SW_SHOWMAXIMIZED);
++        }
++        return;
++    }
++
++    let _guard = unsafe { NoActivateShowGuard::enter(window) };
++    unsafe {
++        ShowWindow(window, SW_SHOWMAXIMIZED);
++    }
++}
 +
 +/// Whether leaving fullscreen can restore the saved outer rect in one atomic `SetWindowPos`
 +/// (normal window on a still-attached monitor), or must delegate to `SetWindowPlacement`
@@ -10312,5 +10624,123 @@ index 8e24a4f..e717562 100644
 +        assert!(!can_restore_rect_directly(SW_RESTORE as u32, valid, false));
 +        let empty = RECT { left: 100, top: 80, right: 100, bottom: 720 };
 +        assert!(!can_restore_rect_directly(SW_RESTORE as u32, empty, true));
++    }
++
++    #[test]
++    fn apply_diff_plan_never_shows_or_activates_hidden_or_inactive_maximized_windows() {
++        let base = WindowFlags::RESIZABLE
++            | WindowFlags::MINIMIZABLE
++            | WindowFlags::MAXIMIZABLE
++            | WindowFlags::CLOSABLE
++            | WindowFlags::ON_TASKBAR
++            | WindowFlags::MARKER_DECORATIONS;
++
++        // Hidden normal -> hidden maximized: zero ShowWindow calls (no flash, no activation).
++        let hidden_max = base | WindowFlags::MAXIMIZED;
++        assert_eq!(
++            plan_apply_diff_show(base, hidden_max, base ^ hidden_max),
++            ApplyDiffShowPlan {
++                show_before_z_order: None,
++                maximize: MaximizeAction::None,
++                hide: false,
++            }
++        );
++
++        // Hidden maximized -> hidden normal: zero ShowWindow calls (no flash, no activation).
++        assert_eq!(
++            plan_apply_diff_show(hidden_max, base, hidden_max ^ base),
++            ApplyDiffShowPlan {
++                show_before_z_order: None,
++                maximize: MaximizeAction::None,
++                hide: false,
++            }
++        );
++
++        // Visible maximized -> hidden maximized: SW_HIDE only (no activating SW_MAXIMIZE first).
++        let vis_max = hidden_max | WindowFlags::VISIBLE;
++        assert_eq!(
++            plan_apply_diff_show(vis_max, hidden_max, vis_max ^ hidden_max),
++            ApplyDiffShowPlan {
++                show_before_z_order: None,
++                maximize: MaximizeAction::None,
++                hide: true,
++            }
++        );
++
++        // Hidden maximized -> visible maximized without MARKER_ACTIVATE (AppHandle::show):
++        // single non-activating maximize, no preceding SW_SHOWNOACTIVATE that would unmaximize.
++        assert_eq!(
++            plan_apply_diff_show(hidden_max, vis_max, hidden_max ^ vis_max),
++            ApplyDiffShowPlan {
++                show_before_z_order: None,
++                maximize: MaximizeAction::ShowMaximizedNoActivate,
++                hide: false,
++            }
++        );
++
++        // Visible normal -> visible maximized without MARKER_ACTIVATE (open_inactive/no_activate).
++        let vis = base | WindowFlags::VISIBLE;
++        assert_eq!(
++            plan_apply_diff_show(vis, vis_max, vis ^ vis_max),
++            ApplyDiffShowPlan {
++                show_before_z_order: None,
++                maximize: MaximizeAction::ShowMaximizedNoActivate,
++                hide: false,
++            }
++        );
++
++        // Visible maximized -> visible normal without MARKER_ACTIVATE: non-activating restore.
++        assert_eq!(
++            plan_apply_diff_show(vis_max, vis, vis_max ^ vis),
++            ApplyDiffShowPlan {
++                show_before_z_order: None,
++                maximize: MaximizeAction::RestoreNoActivate,
++                hide: false,
++            }
++        );
++
++        // Visible maximized + unrelated flag change: zero ShowWindow calls.
++        let vis_max_top = vis_max | WindowFlags::ALWAYS_ON_TOP;
++        assert_eq!(
++            plan_apply_diff_show(vis_max, vis_max_top, vis_max ^ vis_max_top),
++            ApplyDiffShowPlan {
++                show_before_z_order: None,
++                maximize: MaximizeAction::None,
++                hide: false,
++            }
++        );
++
++        // Active visible maximize/restore keep standard activating SW_MAXIMIZE / SW_RESTORE.
++        let active_vis = vis | WindowFlags::MARKER_ACTIVATE;
++        let active_vis_max = vis_max | WindowFlags::MARKER_ACTIVATE;
++        assert_eq!(
++            plan_apply_diff_show(active_vis, active_vis_max, active_vis ^ active_vis_max),
++            ApplyDiffShowPlan {
++                show_before_z_order: None,
++                maximize: MaximizeAction::ShowMaximized,
++                hide: false,
++            }
++        );
++        assert_eq!(
++            plan_apply_diff_show(active_vis_max, active_vis, active_vis_max ^ active_vis),
++            ApplyDiffShowPlan {
++                show_before_z_order: None,
++                maximize: MaximizeAction::Restore,
++                hide: false,
++            }
++        );
++        let active_hidden_max = hidden_max | WindowFlags::MARKER_ACTIVATE;
++        assert_eq!(
++            plan_apply_diff_show(
++                active_hidden_max,
++                active_vis_max,
++                active_hidden_max ^ active_vis_max
++            ),
++            ApplyDiffShowPlan {
++                show_before_z_order: None,
++                maximize: MaximizeAction::ShowMaximized,
++                hide: false,
++            }
++        );
 +    }
 +}
