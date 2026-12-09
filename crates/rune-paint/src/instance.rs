@@ -493,6 +493,7 @@ pub const NO_CLIP: [f32; 4] = [-1e6, -1e6, 1e6, 1e6];
 /// Mixed radii round to 0.5 px through 63.5 px, otherwise 2 px, saturating at 254 px.
 /// All nonzero radii must have the same sign (one curve style per clip). Uniform radii
 /// saturate just below the tag's exponent range, far beyond device-pixel coordinates.
+/// `NaN` corner radii and clips with non-positive or `NaN` extents clamp to `0.0`.
 #[inline]
 pub fn pack_clip_radii(clip: [f32; 4], radii: [f32; 4]) -> u32 {
     const UNIFORM_MAX: f32 = f32::from_bits(shader_consts::CLIP_RADII_MIXED_TAG - 1);
@@ -500,10 +501,13 @@ pub fn pack_clip_radii(clip: [f32; 4], radii: [f32; 4]) -> u32 {
     const FINE_MAX: f32 = LANE_MAX * shader_consts::CLIP_RADII_FINE_STEP;
     const INV_COARSE: f32 = 1.0 / shader_consts::CLIP_RADII_COARSE_STEP;
     const INV_FINE: f32 = 1.0 / shader_consts::CLIP_RADII_FINE_STEP;
-    let half = ((clip[2] - clip[0]).min(clip[3] - clip[1]) * 0.5).max(0.0);
+    let w = (clip[2] - clip[0]).max(0.0);
+    let h = (clip[3] - clip[1]).max(0.0);
+    let half = (w.min(h) * 0.5).min(UNIFORM_MAX);
     let clamped = radii.map(|radius| {
-        let r = radius.abs().min(half).min(UNIFORM_MAX);
-        if radius < 0.0 && r > 0.0 { -r } else { r }
+        // Guard NaN before `.min(half)`: IEEE 754 `f32::min` returns the non-NaN operand (`half`).
+        let r = if radius.is_nan() { 0.0 } else { radius.abs().min(half) };
+        if r == 0.0 { 0.0 } else if radius < 0.0 { -r } else { r }
     });
     if clamped[0] == clamped[1] && clamped[1] == clamped[2] && clamped[2] == clamped[3] {
         return if clamped[0] == 0.0 { 0 } else { clamped[0].to_bits() };
@@ -790,3 +794,6 @@ pub fn unpack_u64_f32(a: [f32; 4]) -> u64 {
 #[cfg(test)]
 #[path = "f16_tests.rs"]
 mod f16_tests;
+#[cfg(test)]
+#[path = "clip_radii_tests.rs"]
+mod clip_radii_tests;
