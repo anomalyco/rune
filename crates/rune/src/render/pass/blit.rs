@@ -19,8 +19,7 @@ pub(super) const OFFSET_BIAS: i32 = 32_768;
 /// Exact-texel sub-rectangle copy shader: reads `textureLoad(source, dst_px + offset, 0)` with
 /// no filtering and no blending. Both views carry the active pass's `format`, so mixed
 /// `*Srgb`-texture / `*Unorm`-view targets copy raw channel values without extra sRGB conversion.
-#[cfg_attr(not(test), allow(dead_code))]
-pub(super) const BACKDROP_BLIT_WGSL: &str = r#"
+pub(in crate::render) const BACKDROP_BLIT_WGSL: &str = r#"
 @group(0) @binding(0) var source: texture_2d<f32>;
 
 struct VsOut {
@@ -406,7 +405,7 @@ impl BackdropBlit {
             pass.set_pipeline(&self.pipeline);
             pass.set_bind_group(0, bind, &[]);
             plan.for_each_rect(origin, src_size, bd_origin, dst_size, |c| {
-                let packed = c.pack_offset().expect("copy rect offset validated before blit pass");
+                let Some(packed) = c.pack_offset() else { return };
                 pass.set_scissor_rect(c.dst_x, c.dst_y, c.w, c.h);
                 pass.draw(0..3, packed..packed + 1);
             });
