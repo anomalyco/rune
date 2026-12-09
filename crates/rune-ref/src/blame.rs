@@ -171,6 +171,7 @@ fn layer_scope_may_hit_pixel(
     }
     let bounds = if scope.visible {
         let [lx, ly, rx, ry] = scope.target.map(|v| v as f32);
+        let perspective = layer::layer_perspective(p);
         let affine = (p.params[3] == 3.0).then_some([
             p.border[0],
             p.border[1],
@@ -179,17 +180,18 @@ fn layer_scope_may_hit_pixel(
             p.uv[0],
             p.uv[1],
         ]);
-        let turn = if affine.is_some() {
+        let turn = if affine.is_some() || perspective.is_some() {
             None
         } else {
             p.turn.filter(|t| t[0] != 0.0)
         };
-        match (affine, turn) {
-            (Some(m), _) => layer::affine_bounds([lx - pad, ly - pad, rx + pad, ry + pad], m),
-            (None, Some([a, px, py])) => {
+        match (perspective, affine, turn) {
+            (Some(h), _, _) => layer::perspective_bounds([lx - pad, ly - pad, rx + pad, ry + pad], h),
+            (None, Some(m), _) => layer::affine_bounds([lx - pad, ly - pad, rx + pad, ry + pad], m),
+            (None, None, Some([a, px, py])) => {
                 layer::turned_bounds([lx - pad, ly - pad, rx + pad, ry + pad], a, [px, py])
             }
-            (None, None) => [
+            (None, None, None) => [
                 scope.outer[0] - pad,
                 scope.outer[1] - pad,
                 scope.outer[2] + pad,
@@ -392,7 +394,7 @@ impl Scene {
                     cursor = close + 1;
                     continue;
                 }
-                let clip_radii = if p.params[3] == 3.0 {
+                let clip_radii = if matches!(p.params[3], 3.0 | 5.0) {
                     p.clip_radii.unwrap_or([0.0; 4])
                 } else {
                     p.clip_radii.unwrap_or(p.border)
@@ -462,7 +464,7 @@ impl Scene {
                         1.0,
                     )
                 {
-                    let transformed = p.turn.is_some_and(|t| t[0] != 0.0) || p.params[3] == 3.0;
+                    let transformed = p.turn.is_some_and(|t| t[0] != 0.0) || matches!(p.params[3], 3.0 | 5.0);
                     if transformed {
                         push_unsupported(
                             &mut unsupported,

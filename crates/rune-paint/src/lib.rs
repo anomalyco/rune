@@ -7,6 +7,7 @@
 #![forbid(unsafe_code)]
 
 mod bounds;
+mod homography;
 mod instance;
 mod layer;
 mod place;
@@ -27,6 +28,16 @@ pub use bounds::affine_bounds;
 pub use bounds::invert_affine_2x3;
 pub use bounds::turned_bounds;
 pub use bounds::unturn_point_2x3;
+pub use homography::LAYER_PERSPECTIVE_PARAM;
+pub use homography::PERSPECTIVE_W_EPS;
+pub use homography::homography_bounds_f64;
+pub use homography::homography_jacobian_2x2;
+pub use homography::invert_homography_3x3;
+pub use homography::mul_homography_3x3;
+pub use homography::perspective_approx_affine;
+pub use homography::perspective_bounds;
+pub use homography::translate_homography_3x3;
+pub use homography::unturn_point_3x3;
 pub use instance::Globals;
 pub use instance::INSTANCE_WORDS;
 pub use instance::Instance;

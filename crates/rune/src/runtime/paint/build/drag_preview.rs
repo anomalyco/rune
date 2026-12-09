@@ -154,6 +154,8 @@ fn populate_preview_scene(
         if n.static_scale != 1.0 && live_scene.is_none() { scene.set(n.id, P_SCALE, n.static_scale); }
         let rot = live_presented.map_or(n.vis.rotate, |p| p.transform.rotate);
         if rot != 0.0 { scene.set(n.id, prop::ROTATION, rot); }
+        let ry = src_scene.zip(live_id).and_then(|(s, id)| s.get(id, P_ROTATE_Y)).unwrap_or(n.vis.rotate_y);
+        if ry != 0.0 { scene.set(n.id, P_ROTATE_Y, ry); }
         let blur = live_presented.map_or(n.vis.blur, |p| p.blur);
         if blur != 0.0 { scene.set(n.id, prop::BLUR, blur); }
         let fill = src_scene.zip(live_id).and_then(|(s, id)| s.get(id, P_FILL)).unwrap_or(n.vis.fill);
@@ -572,7 +574,8 @@ impl RuntimeCore {
             } else { raw_edges };
             let snap_disabled = pinh.snap_off() || n.vis_flags.no_pixel_snap();
             let r_exact = if snap_disabled { rect_pt.map(|v| v * s) } else { rect_pt.map(snap_px) };
-            let can_snap = !snap_disabled && p.transform.rotate == 0.0 && !n.vis.has_layer_affine();
+            let own_rotate_y = presented_rotate_y(&self.scene, n);
+            let can_snap = !snap_disabled && p.transform.rotate == 0.0 && own_rotate_y == 0.0 && !n.vis.has_layer_affine();
             let unscaled = (sc - 1.0).abs() <= 1e-5 && anchor == anchor_to;
             let mut r = if can_snap && unscaled { r_exact.map(f32::round) } else { r_exact };
             let hairline_alpha = if n.vis.cold.get().is_some_and(|c| c.hairline) {
@@ -583,7 +586,7 @@ impl RuntimeCore {
             let (w, h) = ((r[2] - r[0]).max(0.0), (r[3] - r[1]).max(0.0));
 
             let turn_pivot = pose::turn_pivot(None, n.vis.origin, rect_pt, centre_to, s);
-            let own_turn = resolve_own_turn(p.transform.rotate, &n.vis, turn_pivot, sc * s);
+            let own_turn = resolve_own_turn(p.transform.rotate, own_rotate_y, &n.vis, turn_pivot, sc * s);
             let (node_turn, turn_index) = if pinh.turn == 0 && own_turn.is_none() {
                 (None, 0)
             } else {

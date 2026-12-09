@@ -24,6 +24,13 @@ impl paint_state::PaintState {
         let mat = match turn {
             crate::render::LayerTransform::Rotate { angle, pivot } => turn_matrix_pt(angle, pivot, inv_s),
             crate::render::LayerTransform::Affine([a, b, c, d, tx, ty]) => [a, b, c, d, tx * inv_s, ty * inv_s],
+            crate::render::LayerTransform::Perspective(h) => {
+                if let Some(rec) = self.fast.snapshot.as_deref_mut() {
+                    rec.warn("perspective_transform", key);
+                }
+                let [a, b, c, d, tx, ty] = crate::render::perspective_approx_affine(h);
+                [a, b, c, d, tx * inv_s, ty * inv_s]
+            }
         };
         if let Some(rec) = self.fast.snapshot.as_deref_mut() {
             if fade.iter().any(|&f| f != 0.0) {

@@ -601,6 +601,12 @@ impl RuntimeCore {
             {
                 self.snap_or_animate(id, prop::ROTATION, turn, rest_quiet, 0.0, nodes[i].vis.rotate_motion.as_deref().copied(), spring_l);
             }
+            let ry = nodes[i].vis.rotate_y;
+            if !nodes[i].live.iter().any(|b| b.property == crate::live::Property::RotateY)
+                && (ry != 0.0 || (was_present && self.scene.store().has(id, P_ROTATE_Y)))
+            {
+                self.snap_or_animate(id, P_ROTATE_Y, ry, rest_quiet, 0.0, nodes[i].vis.rotate_y_motion.as_deref().copied(), spring_l);
+            }
             // A joined row's neighbour only rounds its corner (above); its paint lands with the commit.
             let (instant, vis) = ((instant && !riding) || self.enters_unseen(&nodes, &unseen, i), &nodes[i].vis);
             if !nodes[i].live.iter().any(|b| b.property == crate::live::Property::Blur)

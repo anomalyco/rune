@@ -529,7 +529,7 @@ fn clip_coverage(i: &Primitive, screen: [f32; 2]) -> f32 {
         else if offset > 0.0 { ramp(hard[edge], 0.0).min(ramp(hard[edge] + offset * width.abs(), width)) }
         else { ramp(hard[edge], width) }
     }).product();
-    let radii = if i.params[1] == 8.0 && i.params[3] != 3.0 { i.clip_radii.unwrap_or(i.border) } else { i.clip_radii.unwrap_or([0.0; 4]) };
+    let radii = if i.params[1] == 8.0 && !matches!(i.params[3], 3.0 | 5.0) { i.clip_radii.unwrap_or(i.border) } else { i.clip_radii.unwrap_or([0.0; 4]) };
     let packed = pack_clip_radii(i.clip, radii);
     if packed != 0 {
         let half = [(i.clip[2] - i.clip[0]) * 0.5, (i.clip[3] - i.clip[1]) * 0.5];

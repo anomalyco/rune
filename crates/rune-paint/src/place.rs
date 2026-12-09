@@ -59,7 +59,7 @@ impl Instance {
             // keeps its pivot in `border.zw`.
             Kind::Layer => Points {
                 radii_xy: self.params[3] != 1.0 && self.radii[3] > 0.0,
-                border_zw: !self.is_affine_layer() && self.border[1] != 0.0,
+                border_zw: !self.is_affine_layer() && !self.is_perspective_layer() && self.border[1] != 0.0,
                 ..none
             },
             // Everything else they place is relative to `rect`.
@@ -91,10 +91,25 @@ impl Instance {
         if p.border_xy { pair(&mut self.border, 0); }
         if p.border_zw { pair(&mut self.border, 2); }
         if p.uv_xy { pair(&mut self.uv, 0); }
-        if self.kind() == Some(Kind::Layer) && self.is_affine_layer() && (dx != 0.0 || dy != 0.0) {
-            let [a, b, c, d] = self.border;
-            nudge(&mut self.uv[0], dx - (a * dx + b * dy));
-            nudge(&mut self.uv[1], dy - (c * dx + d * dy));
+        if self.kind() == Some(Kind::Layer) && (dx != 0.0 || dy != 0.0) {
+            if self.is_affine_layer() {
+                let [a, b, c, d] = self.border;
+                nudge(&mut self.uv[0], dx - (a * dx + b * dy));
+                nudge(&mut self.uv[1], dy - (c * dx + d * dy));
+            } else if self.is_perspective_layer() {
+                let h = [
+                    self.border[0], self.border[1], self.uv[0],
+                    self.border[2], self.border[3], self.uv[1],
+                    self.fill[0], self.fill[1], self.fill[2],
+                ];
+                let t = crate::homography::translate_homography_3x3(h, dx, dy);
+                self.border = [t[0], t[1], t[3], t[4]];
+                self.uv[0] = t[2];
+                self.uv[1] = t[5];
+                self.fill[0] = t[6];
+                self.fill[1] = t[7];
+                self.fill[2] = t[8];
+            }
         }
     }
 
@@ -132,18 +147,42 @@ impl Instance {
             }
         };
         field(h, self.radii, p.radii_xy, p.radii_zw);
-        field(h, self.fill, false, false);
-        field(h, self.border, p.border_xy, p.border_zw);
-        field(h, self.params, false, false);
-        if self.kind() == Some(Kind::Layer) && self.is_affine_layer() {
-            let [a, b, c, d] = self.border;
-            let [ox, oy] = origin;
-            h.write_i64(q(self.uv[0] + (a * ox + b * oy - ox)));
-            h.write_i64(q(self.uv[1] + (c * ox + d * oy - oy)));
+        if self.is_perspective_layer() {
+            let raw = [
+                self.border[0], self.border[1], self.uv[0],
+                self.border[2], self.border[3], self.uv[1],
+                self.fill[0], self.fill[1], self.fill[2],
+            ];
+            let rel = crate::homography::translate_homography_3x3(raw, -origin[0], -origin[1]);
+            let ql = |v: f32| (f64::from(v) * 1024.0).round() as i64;
+            let bits = |v: f32| if v == 0.0 { 0u32 } else { v.to_bits() };
+            h.write_u32(bits(rel[6]));
+            h.write_u32(bits(rel[7]));
+            h.write_i64(ql(rel[8]));
+            h.write_u32(self.fill[3].to_bits());
+            h.write_i64(ql(rel[0]));
+            h.write_i64(ql(rel[1]));
+            h.write_i64(ql(rel[3]));
+            h.write_i64(ql(rel[4]));
+            field(h, self.params, false, false);
+            h.write_i64(q(rel[2]));
+            h.write_i64(q(rel[5]));
             h.write_u32(self.uv[2].to_bits());
             h.write_u32(self.uv[3].to_bits());
         } else {
-            field(h, self.uv, p.uv_xy, false);
+            field(h, self.fill, false, false);
+            field(h, self.border, p.border_xy, p.border_zw);
+            field(h, self.params, false, false);
+            if self.is_affine_layer() {
+                let [a, b, c, d] = self.border;
+                let [ox, oy] = origin;
+                h.write_i64(q(self.uv[0] + (a * ox + b * oy - ox)));
+                h.write_i64(q(self.uv[1] + (c * ox + d * oy - oy)));
+                h.write_u32(self.uv[2].to_bits());
+                h.write_u32(self.uv[3].to_bits());
+            } else {
+                field(h, self.uv, p.uv_xy, false);
+            }
         }
         for (k, edge) in self.clip.into_iter().enumerate() {
             if edge.abs() < OPEN_EDGE {

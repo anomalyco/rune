@@ -23,6 +23,8 @@ pub use rune_paint::KIND_TRIANGLE;
 pub use rune_paint::Kind;
 #[cfg(test)]
 pub(crate) use rune_paint::LAYER_AFFINE_PARAM;
+#[cfg(test)]
+pub(crate) use rune_paint::LAYER_PERSPECTIVE_PARAM;
 pub use rune_paint::LayerSpec;
 pub(crate) use rune_paint::LayerTransform;
 pub use rune_paint::NO_CLIP;
@@ -34,15 +36,24 @@ pub(crate) use rune_paint::STOP_FADE_BIAS;
 pub(crate) use rune_paint::affine_bounds;
 pub(crate) use rune_paint::effect_mark;
 pub(crate) use rune_paint::f16_bits_to_f32;
+pub(crate) use rune_paint::homography_bounds_f64;
+pub(crate) use rune_paint::homography_jacobian_2x2;
 pub(crate) use rune_paint::invert_affine_2x3;
+pub(crate) use rune_paint::invert_homography_3x3;
+pub(crate) use rune_paint::mul_homography_3x3;
 pub use rune_paint::pack_clip_radii;
 pub use rune_paint::pack_fade;
 pub(crate) use rune_paint::pack_u64_f32;
+pub(crate) use rune_paint::perspective_approx_affine;
+pub(crate) use rune_paint::perspective_bounds;
 pub(crate) use rune_paint::shader_consts;
+#[cfg(test)]
+pub(crate) use rune_paint::translate_homography_3x3;
 pub use rune_paint::unpack_clip_radii;
 pub use rune_paint::unpack_fade;
 pub(crate) use rune_paint::unpack_u64_f32;
 pub(crate) use rune_paint::unturn_point_2x3;
+pub(crate) use rune_paint::unturn_point_3x3;
 pub(crate) use rune_paint::word;
 
 const _: () = {
@@ -68,7 +79,7 @@ pub(crate) fn end_layer(instances: &mut Vec<Instance>, surfaces: &mut [crate::na
         && matches!(instances[start + 1].kind(), Some(Kind::Effect | Kind::BackdropBlur))
         && scope.fill[3] != 1.0;
     // A layer's `radii` hold its hole (`El::cutout_circle`), which only its composite can cut.
-    if !faded_effect && primitives + videos <= 1 && (primitives + videos == 0 || (scope.border[1] == 0.0 && scope.radii == [0.0; 4])) && scope.params[0] == 0.0 && scope.params[2] == 0.0 && (scope.params[3] == 0.0 || (primitives + videos == 0 && scope.is_affine_layer()))
+    if !faded_effect && primitives + videos <= 1 && (primitives + videos == 0 || (scope.border[1] == 0.0 && scope.radii == [0.0; 4])) && scope.params[0] == 0.0 && scope.params[2] == 0.0 && (scope.params[3] == 0.0 || (primitives + videos == 0 && (scope.is_affine_layer() || scope.is_perspective_layer())))
         && (transfer_clip || (scope.clip == NO_CLIP && scope.fade == [0; 4])) {
         let opacity = scope.fill[3];
         if primitives == 1 {

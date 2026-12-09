@@ -303,7 +303,7 @@ impl paint_state::PaintState {
                 || m.vis.layer_opacity != 1.0 || m.vis.group_opacity.is_some() || m.group_fade() || m.collapsing()
                 || m.vis.cold.get().is_some_and(|vc| {
                     vc.shader.is_some() || vc.mask.is_some() || vc.hairline || vc.paint_contain.is_some()
-                        || vc.motion_snaps || vc.clip_in_scroll || vc.clip_fade_while_moving || vc.slant != 0.0 || vc.affine.is_some()
+                        || vc.motion_snaps || vc.clip_in_scroll || vc.clip_fade_while_moving || vc.slant != 0.0 || vc.affine.is_some() || vc.rotate_y != 0.0
                 })
             {
                 return Err("a marquee over unsupported layer or surface");
@@ -332,7 +332,7 @@ impl paint_state::PaintState {
                 return Err("a marquee over dynamic or clipped text");
             }
             let Some(p) = scene.presented(m.id) else { return Err("a marquee missing presented state") };
-            if p.blur != 0.0 || !p.mask.is_none() || p.transform.rotate != 0.0
+            if p.blur != 0.0 || !p.mask.is_none() || p.transform.rotate != 0.0 || presented_rotate_y(scene, m) != 0.0
                 || m.static_scale != 1.0 || m.scale_track()
                 || (p.transform.scale.x - 1.0).abs() > 1e-5 || (p.transform.scale.y - 1.0).abs() > 1e-5
                 || (j == i && p.opacity != 1.0)

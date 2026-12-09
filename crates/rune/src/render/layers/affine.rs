@@ -10,9 +10,11 @@ use super::*;
 ///
 /// Shares group 0 (`Renderer::bind_layout`, bound via `Target::composite`) and vertex buffer 0
 /// (`Instance`, 128 bytes) with the uber shader:
-/// - `border = [a, b, c, d]` (row-major 2×2 linear transform in device pixels)
-/// - `uv.xy = [tx, ty]` (translation in device pixels)
+/// - For affine (`params.w == 3.0`): `border = [a, b, c, d]`, `uv.xy = [tx, ty]`
+/// - For perspective (`params.w == 5.0`): row-major 3×3 homography with
+///   `border = [h00, h01, h10, h11]`, `uv.xy = [h02, h12]`, `fill.xyz = [h20, h21, h22]`
 /// - `uv.zw = [content_w, content_h]` (optional resized cached layer extent; zero when 1:1)
+/// - `fill.a` carries layer opacity
 /// - `params.x == 1.0` marks `Blend::PlusLighter` source clamping before bilinear filtering
 /// - `radii` carries an optional `El::cutout_circle` hole `[cx, cy, r_in, r_out]`
 pub(crate) const WGSL: &str = r#"
@@ -48,6 +50,7 @@ struct Out {
     @location(5) @interpolate(flat) uv: vec4<f32>,
     @location(6) @interpolate(flat) clip: vec4<f32>,
     @location(7) @interpolate(flat) fade: vec4<u32>,
+    @location(8) local_p: vec2<f32>,
 };
 
 @vertex
@@ -56,14 +59,15 @@ fn vs(i: In) -> Out {
     let lo = i.rect.xy - vec2<f32>(1.0);
     let hi = i.rect.xy + i.rect.zw + vec2<f32>(1.0);
     let p = select(lo, hi, corner > vec2<f32>(0.5));
-    let screen = vec2<f32>(
-        i.border.x * p.x + i.border.y * p.y + i.uv.x,
-        i.border.z * p.x + i.border.w * p.y + i.uv.y,
-    );
+    let is_persp = i.params.w == 5.0;
+    let sx = i.border.x * p.x + i.border.y * p.y + i.uv.x;
+    let sy = i.border.z * p.x + i.border.w * p.y + i.uv.y;
+    let w = select(1.0, i.fill.x * p.x + i.fill.y * p.y + i.fill.z, is_persp);
     let size_px = select(g.viewport, projection.zw, projection.z > 0.0);
-    let local = screen - projection.xy;
+    let local_x = sx - projection.x * w;
+    let local_y = sy - projection.y * w;
     var o: Out;
-    o.pos = vec4<f32>(local.x / size_px.x * 2.0 - 1.0, 1.0 - local.y / size_px.y * 2.0, 0.0, 1.0);
+    o.pos = vec4<f32>(local_x / size_px.x * 2.0 - w, w - local_y / size_px.y * 2.0, 0.0, w);
     o.rect = i.rect;
     o.radii = i.radii;
     o.fill = i.fill;
@@ -72,6 +76,7 @@ fn vs(i: In) -> Out {
     o.uv = i.uv;
     o.clip = i.clip;
     o.fade = i.fade;
+    o.local_p = p - i.rect.xy;
     return o;
 }
 
@@ -89,18 +94,26 @@ fn affine_texel(t: vec2<i32>, size: vec2<f32>, clamp_unit: bool) -> vec4<f32> {
 @fragment
 fn fs(i: Out) -> @location(0) vec4<f32> {
     let screen = i.pos.xy + projection.xy;
-    let a = i.border.x;
-    let b = i.border.y;
-    let c = i.border.z;
-    let d = i.border.w;
-    let det = a * d - b * c;
-    let norm_sq = a * a + b * b + c * c + d * d;
-    if (abs(det) <= 1e-12 * max(norm_sq, 1.0)) {
-        discard;
+    var p: vec2<f32>;
+    if (i.params.w == 5.0) {
+        if (i.pos.w <= 1e-6) {
+            discard;
+        }
+        p = i.local_p;
+    } else {
+        let a = i.border.x;
+        let b = i.border.y;
+        let c = i.border.z;
+        let d = i.border.w;
+        let det = a * d - b * c;
+        let norm_sq = a * a + b * b + c * c + d * d;
+        if (abs(det) <= 1e-12 * max(norm_sq, 1.0)) {
+            discard;
+        }
+        let q = screen - i.uv.xy;
+        let inv = vec2<f32>(d * q.x - b * q.y, -c * q.x + a * q.y) / det;
+        p = inv - i.rect.xy;
     }
-    let q = screen - i.uv.xy;
-    let inv = vec2<f32>(d * q.x - b * q.y, -c * q.x + a * q.y) / det;
-    var p = inv - i.rect.xy;
     let scaled = i.uv.z > 0.0 && i.uv.w > 0.0 && i.rect.z > 0.0 && i.rect.w > 0.0;
     let span = select(i.rect.zw, i.uv.zw, scaled);
     if (scaled) {
@@ -192,7 +205,8 @@ impl Renderer {
     /// the current frame contains at least one visible non-rotation affine layer.
     pub(super) fn ensure_affine_layer_pipelines(&mut self, device: &wgpu::Device, plus_lighter: bool) {
         let has_affine = self.layers.plan.iter().any(|l| {
-            l.planned != Planned::Hidden && matches!(l.turn, Some(LayerTransform::Affine(_)))
+            l.planned != Planned::Hidden
+                && matches!(l.turn, Some(LayerTransform::Affine(_) | LayerTransform::Perspective(_)))
         });
         if !has_affine {
             return;

@@ -66,7 +66,7 @@ fn sample_layer(local_bounds: [i32; 4], screen_bounds: [i32; 4], blur: f32, turn
         opacity_bits: f32_bits(1.0),
         blur_bits: f32_bits(blur),
         blend: 0,
-        turn_bits: turn.map(|(a, p)| [1, f32_bits(a), f32_bits(p[0]), f32_bits(p[1]), 0, 0, 0]),
+        turn_bits: turn.map(|(a, p)| [1, f32_bits(a), f32_bits(p[0]), f32_bits(p[1]), 0, 0, 0, 0, 0, 0]),
         free: turn.is_some(),
         fade: [0; 4],
         hole_bits: [0; 4],

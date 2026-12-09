@@ -142,7 +142,7 @@ pub use tx::{PressActivation, ScrollGlide, Shell, Tx, WakeKey};
 #[cfg(feature = "test-support")]
 pub use tx::{FocusKind, FocusRequest, KeyedWakeKind, KeyedWakeRequest, Requested, RevealRequest};
 pub use virtual_list::ScrollAnchor;
-pub(crate) use visual::{ClipAxes, PaintContain, PassiveShapeMode, ShapeBuilder, SubtreeTransform, VisualFlags};
+pub(crate) use visual::{ClipAxes, DEFAULT_PERSPECTIVE_PT, PaintContain, PassiveShapeMode, ShapeBuilder, SubtreeTransform, VisualFlags};
 pub use visual::{Visual, VisualCold};
 pub(crate) use visuals::{GradientGeometry, LinearMask, MAX_GRADIENT_STOPS, RadialGradient, ScreenUnitOverride};
 pub use visuals::{Outline, RadialRadius, ScaleMode, ScreenScale, Shadow};
@@ -689,6 +689,19 @@ impl El {
     /// ```
     pub fn live_rotation(mut self, value: impl Into<crate::live::Binding<f32>>) -> Self {
         self.bind_live(crate::live::Bound::new(value, crate::live::Property::Rotation)); self
+    }
+    /// Bind perspective rotation about the vertical axis (`rotateY`) in radians about the
+    /// element's [`origin`](Self::origin) (default centre `(0.5, 0.5)`), without rebuilding or
+    /// laying out the view.
+    ///
+    /// Positive angles turn the right edge away and the left edge nearer, using
+    /// [`El::perspective`] (default `1000.0` pt). Layout keeps the upright box; while turned,
+    /// the subtree composites through an isolated perspective layer and hit testing follows the
+    /// inverse homography, culling faces turned to or past ±90°. Accepts a `&Live<f32>`, a
+    /// smoothed [`Live::smooth`](crate::Live::smooth) binding, or a [`Tween<f32>`](crate::Tween).
+    /// Non-finite values normalize to `0.0`.
+    pub fn live_rotate_y(mut self, value: impl Into<crate::live::Binding<f32>>) -> Self {
+        self.bind_live(crate::live::Bound::new(value, crate::live::Property::RotateY)); self
     }
     /// Bind the [start, end] span of a shape's strokes that draws, as fractions (0 to 1) of
     /// their combined length, as [`Shape::trimmed`](crate::Shape::trimmed) cuts them. A

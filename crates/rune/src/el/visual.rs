@@ -10,6 +10,10 @@ use crate::el::{LinearMask, Outline, RadialGradient, Shadow};
 use crate::shape::Shape;
 use crate::text::IconSource;
 
+/// Default element-local perspective distance in logical points when `El::perspective` is
+/// unset, non-positive, or non-finite.
+pub(crate) const DEFAULT_PERSPECTIVE_PT: f32 = 1000.0;
+
 /// Cold 2D affine subtree transform storage (`El::scale_xy`, `El::skew_xy`,
 /// `El::transform_matrix`). Composes in CSS order about `El::origin`:
 /// `translate * rotate * skew_xy * scale_xy * matrix`.
@@ -250,6 +254,8 @@ pub struct VisualCold {
     pub(crate) origin: Option<[f32; 2]>,
     /// The curve `El::rotate` changes on.
     pub(crate) rotate_motion: Option<Box<Anim>>,
+    /// The curve `El::rotate_y` changes on.
+    pub(crate) rotate_y_motion: Option<Box<Anim>>,
     /// `El::child_exit`: how children removed in a commit leave, in place of their own.
     pub(crate) child_exit: Option<Box<Transition>>,
     /// `El::child_exit_motion`: explicit exit curve override for children removed in a commit.
@@ -319,6 +325,10 @@ pub struct VisualCold {
     pub blur: f32,
     /// `El::rotate`, in radians clockwise.
     pub(crate) rotate: f32,
+    /// `El::rotate_y`, in radians right-handed about the vertical axis through `origin`.
+    pub(crate) rotate_y: f32,
+    /// `El::perspective` distance in logical points (`0.0` means default `1000.0` pt).
+    pub(crate) perspective: f32,
     /// Tangent of `El::slant`'s horizontal box lean (`tan(radians)`), positive leaning the top
     /// edge right; `0.0` is upright.
     pub(crate) slant: f32,
@@ -397,6 +407,7 @@ impl Empty for VisualCold {
         scale_motion: None,
         origin: None,
         rotate_motion: None,
+        rotate_y_motion: None,
         child_exit: None,
         child_exit_motion: None,
         child_exit_opacity_motion: None,
@@ -429,6 +440,8 @@ impl Empty for VisualCold {
         layer_opacity: 1.0,
         blur: 0.0,
         rotate: 0.0,
+        rotate_y: 0.0,
+        perspective: 0.0,
         slant: 0.0,
         affine: None,
         mask: None,
@@ -702,6 +715,16 @@ impl Visual {
     #[inline]
     pub(crate) fn has_layer_affine(&self) -> bool {
         self.layer_affine().is_some()
+    }
+
+    /// Effective perspective distance in logical points for `El::rotate_y` / `El::live_rotate_y`
+    /// (defaulting to `1000.0` pt when unset, non-positive, or non-finite).
+    #[inline]
+    pub(crate) fn perspective_pt(&self) -> f32 {
+        self.cold.get()
+            .map(|c| c.perspective)
+            .filter(|&d| d.is_finite() && d > 0.0)
+            .unwrap_or(DEFAULT_PERSPECTIVE_PT)
     }
 
     /// Whether a press on it shows (`El::press`, `El::press_color`, `El::press_fill`,

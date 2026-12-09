@@ -358,7 +358,8 @@ impl RuntimeCore {
                 pose::flight_cover(self.motion.launches(), node_id, n, rect_pt, sc)
             } else { None };
             let mut r_exact = if snap_disabled { rect_pt.map(|v| v * s) } else { rect_pt.map(snap_px) };
-            let can_snap = !snap_disabled && p.transform.rotate == 0.0 && !n.vis.has_layer_affine()
+            let own_rotate_y = presented_rotate_y(&self.scene, n);
+            let can_snap = !snap_disabled && p.transform.rotate == 0.0 && own_rotate_y == 0.0 && !n.vis.has_layer_affine()
                 && !(paint_state::PaintState::slide_glides(&self.tree.nodes, &self.motion, self.reduced_motion, i)
                     && !paint_state::PaintState::slide_pair(&self.tree.nodes, &self.motion, i));
             let snaps = can_snap && (pinh.in_cache() || n.vis_flags.cache() || {
@@ -551,7 +552,7 @@ impl RuntimeCore {
             // The layer takes the clips from above; the node's own clips apply inside, upright.
             let mut turn_pivot = pose::turn_pivot(flight_dest, n.vis.origin, rect_pt, centre_to, s);
             if flight_dest.is_none() && let Some(py) = sp.pivot_y_px { turn_pivot[1] = py; }
-            let own_turn = resolve_own_turn(p.transform.rotate, &n.vis, turn_pivot, sc * s);
+            let own_turn = resolve_own_turn(p.transform.rotate, own_rotate_y, &n.vis, turn_pivot, sc * s);
             let (node_turn, turn_index) = if pinh.turn == 0 && own_turn.is_none() {
                 (None, 0)
             } else {

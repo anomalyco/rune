@@ -167,7 +167,7 @@ impl Renderer {
             if let (Disposition::Render { .. } | Disposition::Cached { .. }, Some(t)) = (disposition, &self.layers.targets[index]) {
                 if let Some(mask_idx) = l.mask {
                     self.draw_masked_layer(pass, format, self.layer_blend(target), t, mask_idx);
-                } else if matches!(l.turn, Some(LayerTransform::Affine(_))) {
+                } else if matches!(l.turn, Some(LayerTransform::Affine(_) | LayerTransform::Perspective(_))) {
                     let blend = self.layer_blend(target);
                     let pipeline = self.layers.affine.as_ref()
                         .and_then(|a| a.get(format, blend))

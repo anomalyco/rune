@@ -103,6 +103,130 @@ pub(crate) fn invert_affine(m: [f32; 6]) -> Option<[f32; 6]> {
     out.iter().all(|v| v.is_finite()).then_some(out)
 }
 
+const PERSPECTIVE_W_EPS: f64 = 1e-6;
+const MAX_PROJECTED_COORD: f64 = 1e7;
+
+/// Extracts the row-major 3×3 projective homography from a perspective layer primitive (`params[3] == 5.0`).
+pub(crate) fn layer_perspective(p: &Primitive) -> Option<[f32; 9]> {
+    (p.params[3] == 5.0).then_some([
+        p.border[0], p.border[1], p.uv[0],
+        p.border[2], p.border[3], p.uv[1],
+        p.fill[0], p.fill[1], p.fill[2],
+    ])
+}
+
+/// Inverts a row-major 3×3 homography in `f64`, or returns `None` if singular or non-finite.
+pub(crate) fn invert_homography(h: [f32; 9]) -> Option<[f64; 9]> {
+    if !h.iter().all(|v| v.is_finite()) {
+        return None;
+    }
+    let [h00, h01, h02, h10, h11, h12, h20, h21, h22] = h.map(f64::from);
+    let c00 = h11 * h22 - h12 * h21;
+    let c01 = h12 * h20 - h10 * h22;
+    let c02 = h10 * h21 - h11 * h20;
+    let c10 = h02 * h21 - h01 * h22;
+    let c11 = h00 * h22 - h02 * h20;
+    let c12 = h01 * h20 - h00 * h21;
+    let c20 = h01 * h12 - h02 * h11;
+    let c21 = h02 * h10 - h00 * h12;
+    let c22 = h00 * h11 - h01 * h10;
+    let (t0, t1, t2) = (h00 * c00, h01 * c01, h02 * c02);
+    let det = t0 + t1 + t2;
+    let scale = (t0.abs() + t1.abs() + t2.abs()).max(1.0);
+    if !det.is_finite() || !scale.is_finite() || det.abs() <= 1e-12 * scale {
+        return None;
+    }
+    let inv = 1.0 / det;
+    let out = [
+        c00 * inv, c10 * inv, c20 * inv,
+        c01 * inv, c11 * inv, c21 * inv,
+        c02 * inv, c12 * inv, c22 * inv,
+    ];
+    out.iter().all(|v| v.is_finite()).then_some(out)
+}
+
+/// Maps screen-space point `q` through the inverse of row-major 3×3 homography `h`, returning
+/// `None` when singular, non-finite, or behind the camera plane (`inv_w <= PERSPECTIVE_W_EPS`).
+pub(crate) fn unturn_perspective(inv: [f64; 9], [qx, qy]: [f32; 2]) -> Option<[f32; 2]> {
+    let (x, y) = (f64::from(qx), f64::from(qy));
+    let inv_w = inv[6] * x + inv[7] * y + inv[8];
+    if !inv_w.is_finite() || inv_w <= PERSPECTIVE_W_EPS {
+        return None;
+    }
+    let ux = ((inv[0] * x + inv[1] * y + inv[2]) / inv_w) as f32;
+    let uy = ((inv[3] * x + inv[4] * y + inv[5]) / inv_w) as f32;
+    (ux.is_finite() && uy.is_finite()).then_some([ux, uy])
+}
+
+/// Upright bounds of edges `r` under `f64` row-major 3×3 homography `h`, clipping against
+/// `w >= PERSPECTIVE_W_EPS`.
+pub(crate) fn homography_bounds_f64(r: [f32; 4], h: [f64; 9]) -> Option<[f32; 4]> {
+    if !r.iter().all(|v| v.is_finite()) || !h.iter().all(|v| v.is_finite()) {
+        return None;
+    }
+    let poly = [
+        [f64::from(r[0]), f64::from(r[1])],
+        [f64::from(r[2]), f64::from(r[1])],
+        [f64::from(r[2]), f64::from(r[3])],
+        [f64::from(r[0]), f64::from(r[3])],
+    ];
+    let ws = poly.map(|[x, y]| h[6] * x + h[7] * y + h[8]);
+    let mut clipped = [[0.0f64; 2]; 5];
+    let mut count = 0usize;
+    if ws.iter().all(|&w| w >= PERSPECTIVE_W_EPS) {
+        clipped[..4].copy_from_slice(&poly);
+        count = 4;
+    } else if ws.iter().any(|&w| w >= PERSPECTIVE_W_EPS) {
+        let mut prev = poly[3];
+        let mut prev_w = ws[3];
+        let mut prev_in = prev_w >= PERSPECTIVE_W_EPS;
+        for (cur, cur_w) in poly.into_iter().zip(ws) {
+            let cur_in = cur_w >= PERSPECTIVE_W_EPS;
+            if cur_in != prev_in {
+                let denom = cur_w - prev_w;
+                if denom.abs() > 0.0 {
+                    let t = ((PERSPECTIVE_W_EPS - prev_w) / denom).clamp(0.0, 1.0);
+                    clipped[count] = [prev[0] + (cur[0] - prev[0]) * t, prev[1] + (cur[1] - prev[1]) * t];
+                    count += 1;
+                }
+            }
+            if cur_in {
+                clipped[count] = cur;
+                count += 1;
+            }
+            prev = cur;
+            prev_w = cur_w;
+            prev_in = cur_in;
+        }
+    }
+    if count == 0 {
+        return None;
+    }
+    let (mut x0, mut y0, mut x1, mut y1) = (f64::INFINITY, f64::INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY);
+    for &[x, y] in &clipped[..count] {
+        let w = (h[6] * x + h[7] * y + h[8]).max(PERSPECTIVE_W_EPS);
+        let qx = ((h[0] * x + h[1] * y + h[2]) / w).clamp(-MAX_PROJECTED_COORD, MAX_PROJECTED_COORD);
+        let qy = ((h[3] * x + h[4] * y + h[5]) / w).clamp(-MAX_PROJECTED_COORD, MAX_PROJECTED_COORD);
+        if !qx.is_finite() || !qy.is_finite() {
+            return None;
+        }
+        x0 = x0.min(qx);
+        y0 = y0.min(qy);
+        x1 = x1.max(qx);
+        y1 = y1.max(qy);
+    }
+    Some([x0 as f32, y0 as f32, x1 as f32, y1 as f32])
+}
+
+/// Upright bounds of edges `r` under row-major 3×3 homography `h`, or `[0.0; 4]` if singular or
+/// entirely behind the camera.
+pub(crate) fn perspective_bounds(r: [f32; 4], h: [f32; 9]) -> [f32; 4] {
+    if invert_homography(h).is_none() {
+        return [0.0; 4];
+    }
+    homography_bounds_f64(r, h.map(f64::from)).unwrap_or([0.0; 4])
+}
+
 /// Upright bounds of edges `r` (`[x0, y0, x1, y1]`) turned `angle` radians clockwise about `p`.
 pub(crate) fn turned_bounds(r: [f32; 4], angle: f32, p: [f32; 2]) -> [f32; 4] {
     let (sn, c) = (sinf(angle), cosf(angle));
@@ -192,9 +316,16 @@ pub(crate) fn plan_scope(
     let p = &primitives[start];
     let affine = (p.params[3] == 3.0)
         .then_some([p.border[0], p.border[1], p.border[2], p.border[3], p.uv[0], p.uv[1]]);
-    let turn = if affine.is_some() { None } else { p.turn.filter(|t| t[0] != 0.0).map(|[a, px, py]| (a, [px, py])) };
-    let singular = affine.is_some_and(|m| invert_affine(m).is_none());
-    let free = affine.is_some() || turn.is_some() || parent.free;
+    let perspective = layer_perspective(p);
+    let persp_inv = perspective.and_then(invert_homography);
+    let turn = if affine.is_some() || perspective.is_some() {
+        None
+    } else {
+        p.turn.filter(|t| t[0] != 0.0).map(|[a, px, py]| (a, [px, py]))
+    };
+    let singular = affine.is_some_and(|m| invert_affine(m).is_none())
+        || (perspective.is_some() && persp_inv.is_none());
+    let free = affine.is_some() || perspective.is_some() || turn.is_some() || parent.free;
     let frame = if singular {
         [0.0; 4]
     } else if free {
@@ -209,11 +340,14 @@ pub(crate) fn plan_scope(
             outer[2].min(p.clip[2]),
             outer[3].min(p.clip[3]),
         ];
-        match (affine, turn) {
-            (Some(m), _) if shown[2] > shown[0] && shown[3] > shown[1] => {
+        match (perspective, affine, turn) {
+            (Some(_), _, _) if shown[2] > shown[0] && shown[3] > shown[1] => {
+                persp_inv.and_then(|inv| homography_bounds_f64(shown, inv)).unwrap_or([0.0; 4])
+            }
+            (None, Some(m), _) if shown[2] > shown[0] && shown[3] > shown[1] => {
                 invert_affine(m).map_or([0.0; 4], |inv| affine_bounds(shown, inv))
             }
-            (None, Some((angle, pivot))) if shown[2] > shown[0] && shown[3] > shown[1] => {
+            (None, None, Some((angle, pivot))) if shown[2] > shown[0] && shown[3] > shown[1] => {
                 turned_bounds(shown, -angle, pivot)
             }
             _ => shown,
@@ -293,11 +427,14 @@ pub(crate) fn plan_scope(
         visible = false;
     }
 
-    let outer = match (affine, turn) {
-        (Some(m), _) if !singular && target_edges[2] > target_edges[0] && target_edges[3] > target_edges[1] => {
+    let outer = match (perspective, affine, turn) {
+        (Some(h), _, _) if !singular && target_edges[2] > target_edges[0] && target_edges[3] > target_edges[1] => {
+            perspective_bounds(target_edges, h)
+        }
+        (None, Some(m), _) if !singular && target_edges[2] > target_edges[0] && target_edges[3] > target_edges[1] => {
             affine_bounds(target_edges, m)
         }
-        (None, Some((angle, pivot))) if target_edges[2] > target_edges[0] && target_edges[3] > target_edges[1] => {
+        (None, None, Some((angle, pivot))) if target_edges[2] > target_edges[0] && target_edges[3] > target_edges[1] => {
             turned_bounds(target_edges, angle, pivot)
         }
         _ => target_edges,

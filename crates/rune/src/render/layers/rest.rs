@@ -102,7 +102,7 @@ impl Layers {
                 let turn = match l.turn {
                     Some(lt) if lt.is_finite() => lt.hash_bits(),
                     Some(_) => return None,
-                    None => [0; 7],
+                    None => [0; 10],
                 };
                 let words = [
                     1,
@@ -112,7 +112,7 @@ impl Layers {
                     f32_bits(l.opacity),
                     f32_bits(l.blur),
                     u32::from(l.blend == Blend::PlusLighter),
-                    turn[0], turn[1], turn[2], turn[3], turn[4], turn[5], turn[6],
+                    turn[0], turn[1], turn[2], turn[3], turn[4], turn[5], turn[6], turn[7], turn[8], turn[9],
                     l.fade[0], l.fade[1], l.fade[2], l.fade[3],
                     f32_bits(l.hole[0]), f32_bits(l.hole[1]), f32_bits(l.hole[2]), f32_bits(l.hole[3]),
                     l.mask.and_then(|m| self.pending_masks.get(m)).map_or(0, |d| d.state_hash as u32),

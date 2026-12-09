@@ -467,8 +467,7 @@ impl RuntimeCore {
     pub(super) fn snapshot_open_bounds_px(&self, turn: Option<&Turn>, s: f32) -> [f32; 4] {
         let vp = [0.0, 0.0, self.viewport.0 * s, self.viewport.1 * s];
         let Some(turn) = turn else { return vp };
-        let Some(inv) = crate::render::invert_affine_2x3(turn.mat) else { return vp };
-        let mapped = crate::render::affine_bounds(vp, inv);
+        let Some(mapped) = turn.inverse_bounds(vp) else { return vp };
         if mapped.iter().all(|v| v.is_finite()) { mapped } else { vp }
     }
 

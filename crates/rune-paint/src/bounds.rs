@@ -113,6 +113,9 @@ pub enum LayerTransform {
     /// General row-major 2×3 affine `[a, b, c, d, tx, ty]` in device pixels:
     /// `(x, y) -> (a*x + b*y + tx, c*x + d*y + ty)`.
     Affine([f32; 6]),
+    /// General row-major 3×3 projective homography `[h00..h22]` in device pixels:
+    /// `(x, y, 1) -> ((h00*x + h01*y + h02) / w, (h10*x + h11*y + h12) / w)` for `w > 0`.
+    Perspective([f32; 9]),
 }
 
 impl LayerTransform {
@@ -121,6 +124,7 @@ impl LayerTransform {
         match self {
             Self::Rotate { angle, pivot } => angle.is_finite() && pivot[0].is_finite() && pivot[1].is_finite(),
             Self::Affine(m) => m.iter().all(|v| v.is_finite()),
+            Self::Perspective(h) => h.iter().all(|v| v.is_finite()),
         }
     }
 
@@ -129,6 +133,7 @@ impl LayerTransform {
         match self {
             Self::Rotate { .. } => !self.is_finite(),
             Self::Affine(m) => invert_affine_2x3(m).is_none(),
+            Self::Perspective(h) => crate::homography::invert_homography_3x3(h).is_none(),
         }
     }
 
@@ -140,6 +145,19 @@ impl LayerTransform {
                 [c, -sn, sn, c, p[0] - c * p[0] + sn * p[1], p[1] - sn * p[0] - c * p[1]]
             }
             Self::Affine(m) => m,
+            Self::Perspective(h) => crate::homography::perspective_approx_affine(h),
+        }
+    }
+
+    /// Expands this layer transform into a row-major 3×3 projective homography in device pixels.
+    #[inline]
+    pub fn to_homography(self) -> [f32; 9] {
+        match self {
+            Self::Rotate { .. } | Self::Affine(_) => {
+                let [a, b, c, d, tx, ty] = self.to_matrix();
+                [a, b, tx, c, d, ty, 0.0, 0.0, 1.0]
+            }
+            Self::Perspective(h) => h,
         }
     }
 
@@ -148,6 +166,7 @@ impl LayerTransform {
         match self {
             Self::Rotate { angle, pivot } => turned_bounds(r, angle, pivot),
             Self::Affine(m) => affine_bounds(r, m),
+            Self::Perspective(h) => crate::homography::perspective_bounds(r, h),
         }
     }
 
@@ -158,16 +177,21 @@ impl LayerTransform {
                 self.is_finite().then(|| turned_bounds(r, -angle, pivot))
             }
             Self::Affine(m) => invert_affine_2x3(m).map(|inv| affine_bounds(r, inv)),
+            Self::Perspective(h) => crate::homography::invert_homography_3x3(h)
+                .map(|inv| crate::homography::homography_bounds_f64(r, inv).unwrap_or([0.0; 4])),
         }
     }
 
     /// Canonical bitwise representation for layer-hazard equality and enclosing-layer signatures.
     #[inline]
-    pub fn hash_bits(self) -> [u32; 7] {
+    pub fn hash_bits(self) -> [u32; 10] {
         let bits = |v: f32| if v == 0.0 { 0 } else { v.to_bits() };
         match self {
-            Self::Rotate { angle, pivot } => [1, bits(angle), bits(pivot[0]), bits(pivot[1]), 0, 0, 0],
-            Self::Affine(m) => [2, bits(m[0]), bits(m[1]), bits(m[2]), bits(m[3]), bits(m[4]), bits(m[5])],
+            Self::Rotate { angle, pivot } => [1, bits(angle), bits(pivot[0]), bits(pivot[1]), 0, 0, 0, 0, 0, 0],
+            Self::Affine(m) => [2, bits(m[0]), bits(m[1]), bits(m[2]), bits(m[3]), bits(m[4]), bits(m[5]), 0, 0, 0],
+            Self::Perspective(h) => [
+                3, bits(h[0]), bits(h[1]), bits(h[2]), bits(h[3]), bits(h[4]), bits(h[5]), bits(h[6]), bits(h[7]), bits(h[8]),
+            ],
         }
     }
 }
@@ -387,12 +411,30 @@ impl Instance {
         self
     }
 
+    /// Transform this `Kind::Layer` scope's composite by the row-major 3×3 projective homography
+    /// `[h00, h01, h02, h10, h11, h12, h20, h21, h22]` in device pixels. Stored inside the
+    /// existing 128-byte `Instance` ABI using `params[3] = 5.0`, `border = [h00, h01, h10, h11]`,
+    /// `uv[0..2] = [h02, h12]` (preserving `uv[2..4]` for cached content-size scaling), and
+    /// `fill[0..3] = [h20, h21, h22]` (preserving `fill[3]` for layer opacity).
+    #[inline]
+    pub fn perspective(mut self, h: [f32; 9]) -> Self {
+        self.params[3] = crate::homography::LAYER_PERSPECTIVE_PARAM;
+        self.border = [h[0], h[1], h[3], h[4]];
+        self.uv[0] = h[2];
+        self.uv[1] = h[5];
+        self.fill[0] = h[6];
+        self.fill[1] = h[7];
+        self.fill[2] = h[8];
+        self
+    }
+
     #[inline]
     #[doc(hidden)]
     pub fn with_layer_transform(self, transform: LayerTransform) -> Self {
         match transform {
             LayerTransform::Rotate { angle, pivot } => self.turned(angle, pivot),
             LayerTransform::Affine(mat) => self.affine(mat),
+            LayerTransform::Perspective(h) => self.perspective(h),
         }
     }
 
@@ -404,6 +446,14 @@ impl Instance {
             && self.params[3].to_bits() == LAYER_AFFINE_PARAM.to_bits()
     }
 
+    /// True when this `Kind::Layer` record carries a 3×3 projective homography
+    /// (`Instance::perspective`, `params[3] == 5.0`).
+    #[inline]
+    pub const fn is_perspective_layer(&self) -> bool {
+        matches!(self.kind(), Some(Kind::Layer))
+            && self.params[3].to_bits() == crate::homography::LAYER_PERSPECTIVE_PARAM.to_bits()
+    }
+
     /// Decodes the composite transform attached to a `Kind::Layer` record, if any.
     #[inline]
     #[doc(hidden)]
@@ -412,6 +462,12 @@ impl Instance {
             Some(LayerTransform::Affine([
                 self.border[0], self.border[1], self.border[2], self.border[3],
                 self.uv[0], self.uv[1],
+            ]))
+        } else if self.is_perspective_layer() {
+            Some(LayerTransform::Perspective([
+                self.border[0], self.border[1], self.uv[0],
+                self.border[2], self.border[3], self.uv[1],
+                self.fill[0], self.fill[1], self.fill[2],
             ]))
         } else if self.border[1] != 0.0 {
             Some(LayerTransform::Rotate { angle: self.border[1], pivot: [self.border[2], self.border[3]] })
