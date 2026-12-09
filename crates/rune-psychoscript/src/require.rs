@@ -59,12 +59,21 @@ impl ModuleLoader {
     }
 
     fn shrink_after_load(&self) {
-        self.compiled.release_compiled();
+        // Release only slots loaded by this loader (already dropped right after
+        // `eval_compiled` in `load_file`). Unloaded sibling `.psbc` slots in the
+        // shared `Compiled` bundle stay warm so peer VMs loading another entry via
+        // `Compiled::with_entry` avoid synchronous re-decoding; `Script::collect_garbage`
+        // releases any remaining unused slots when the host rests.
+        let mut cache = self.cache.borrow_mut();
+        for path in cache.keys() {
+            if let Some(slot) = self.compiled.module(path) {
+                slot.release_compiled();
+            }
+        }
         let mut loading = self.loading.borrow_mut();
         if loading.is_empty() && loading.capacity() > 0 {
             loading.shrink_to_fit();
         }
-        let mut cache = self.cache.borrow_mut();
         let cap = cache.len().saturating_mul(2).max(8);
         if cache.capacity() > cap {
             cache.shrink_to(cap);

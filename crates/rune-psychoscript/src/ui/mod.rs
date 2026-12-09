@@ -121,7 +121,9 @@ pub(crate) struct Templates {
     pub(crate) host: host::HostTemplates,
 }
 
-pub(crate) const TEMPLATES_CAP: usize = 1024;
+/// Per-VM ceiling on cached `Object.freeze(...)` style templates and custom host templates,
+/// bounding memory when scripts freeze objects dynamically across many VMs.
+pub(crate) const TEMPLATES_CAP: usize = 256;
 
 pub(crate) struct Template {
     el: El,
