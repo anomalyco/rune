@@ -227,6 +227,9 @@ impl ApplicationHandler<WakeEvent> for Windows {
                     if let Some(inspect) = this.inspect.as_mut() {
                         inspect.drain_requests(&mut this.hosts, crate::time::now());
                     }
+                    for host in this.hosts.iter_mut().flatten() {
+                        host.apply_pending(event_loop);
+                    }
                     this.cleanup(event_loop);
                     return;
                 }
@@ -425,7 +428,12 @@ impl ApplicationHandler<WakeEvent> for Windows {
                 && let Some(inspect) = this.inspect.as_mut()
             {
                 inspect.drain_requests(&mut this.hosts, now);
-                inspect.poll_waits(&mut this.hosts, now);
+                for host in this.hosts.iter_mut().flatten() {
+                    host.apply_pending(event_loop);
+                }
+                if !event_loop.exiting() {
+                    inspect.poll_waits(&mut this.hosts, now);
+                }
             }
             for host in this.hosts.iter_mut().flatten() { host.turn_ends(event_loop, now); }
             if !event_loop.exiting() && !this.retired_gpus.is_empty() {

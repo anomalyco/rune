@@ -491,6 +491,238 @@ fn non_unix_bind_returns_clear_unsupported_error() {
     assert_eq!(err_no_tooling, TOOLING_DISABLED_ERROR);
 }
 
+fn parse_input_events(raw: &str) -> Vec<crate::tooling::Ev> {
+    let ParseOutcome::Request(req) = parse_line(raw) else {
+        panic!("expected valid input request for {raw}");
+    };
+    let Method::Input { events, .. } = req.method else {
+        panic!("expected Method::Input for {raw}");
+    };
+    events
+}
+
+fn dispatch_raw<S: 'static>(
+    rt: &mut Runtime<S>,
+    raw: &str,
+    fire_menu: impl FnMut(&str) -> Result<(), crate::MenuError>,
+) -> (Result<usize, String>, Vec<crate::tooling::InspectDismiss>) {
+    let events = parse_input_events(raw);
+    let (mut last_down, mut drag_target, mut dismissed) = ((0.0, 0.0), None, Vec::new());
+    let (core, mut app) = rt.split_mut();
+    let res = crate::tooling::dispatch_inspect_events(
+        core,
+        &mut app,
+        &events,
+        "main",
+        &mut last_down,
+        &mut drag_target,
+        fire_menu,
+        |d| dismissed.push(d),
+    );
+    (res, dismissed)
+}
+
+#[test]
+fn inspect_input_resolves_single_multi_and_cancel_file_dialogs() {
+    use crate::file_dialog::FileDialogOptions;
+    use crate::tooling::{InspectDismiss, tree_json_core};
+
+    #[derive(Default)]
+    struct State {
+        single: Option<Option<PathBuf>>,
+        many: Option<Option<Vec<PathBuf>>>,
+        saved: Option<Option<PathBuf>>,
+        folder: Option<Option<PathBuf>>,
+    }
+    fn view(_: &State, _: &mut Cx<State>) -> El { crate::el().key("root").size(200.0, 100.0) }
+
+    let mut rt = Runtime::new(State::default(), view, (200.0, 100.0), Env { scale: 1.0, system_dark: false });
+    rt.frame(1.0 / 60.0);
+    let no_menu = |_: &str| Err(crate::MenuError::NotRunning);
+
+    // No pending file dialog: path, paths, and cancel all return ERR_INPUT-style Err without dismissing.
+    for raw in [
+        r#"{"jsonrpc":"2.0","id":1,"method":"input","params":{"type":"file-dialog","path":"/tmp/a.txt"}}"#,
+        r#"{"jsonrpc":"2.0","id":2,"method":"input","params":{"type":"file-dialog","paths":["/tmp/a.txt"]}}"#,
+        r#"{"jsonrpc":"2.0","id":3,"method":"input","params":{"type":"file-dialog-cancel"}}"#,
+    ] {
+        let (res, dismissed) = dispatch_raw(&mut rt, raw, no_menu);
+        let err = res.expect_err("must fail when no file dialog is open");
+        assert!(err.contains("no file dialog is open"), "unexpected err: {err}");
+        assert!(dismissed.is_empty());
+    }
+
+    // 1. Single-file open dialog (already transitioned to Showing, matching live native windows).
+    rt.update(|_, tx| {
+        let opts = FileDialogOptions { title: "Open Doc".into(), ..Default::default() };
+        tx.open_file(opts, |s: &mut State, res, _| s.single = Some(res.unwrap()));
+    });
+    rt.frame(1.0 / 60.0);
+    assert!(rt.core_mut().take_file_dialog().is_some(), "transition Requested -> Showing");
+    let tree = tree_json_core(rt.core(), rt.core().clock);
+    assert_eq!(tree["fileDialog"]["kind"], "open");
+    assert_eq!(tree["fileDialog"]["title"], "Open Doc");
+
+    let (res, dismissed) = dispatch_raw(
+        &mut rt,
+        r#"{"jsonrpc":"2.0","id":4,"method":"input","params":{"type":"file-dialog","path":"/abs/doc.md"}}"#,
+        no_menu,
+    );
+    assert_eq!(res.expect("resolve open_file"), 1);
+    assert_eq!(dismissed, vec![InspectDismiss::FileDialog]);
+    assert!(rt.has_pending_input());
+    assert!(tree_json_core(rt.core(), rt.core().clock).get("fileDialog").is_none());
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.state.single, Some(Some(PathBuf::from("/abs/doc.md"))));
+
+    // 2. Multi-file open dialog with `paths`.
+    rt.update(|_, tx| {
+        let opts = FileDialogOptions { title: "Import CSVs".into(), ..Default::default() };
+        tx.open_files(opts, |s: &mut State, res, _| s.many = Some(res.unwrap()));
+    });
+    rt.frame(1.0 / 60.0);
+    let tree = tree_json_core(rt.core(), rt.core().clock);
+    assert_eq!(tree["fileDialog"]["kind"], "open");
+    assert_eq!(tree["fileDialog"]["multiple"], true);
+
+    let (res, dismissed) = dispatch_raw(
+        &mut rt,
+        r#"{"jsonrpc":"2.0","id":5,"method":"input","params":{"type":"file-dialog","paths":["/abs/a.csv","/abs/b.csv"]}}"#,
+        no_menu,
+    );
+    assert_eq!(res.expect("resolve open_files"), 1);
+    assert_eq!(dismissed, vec![InspectDismiss::FileDialog]);
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.state.many, Some(Some(vec![PathBuf::from("/abs/a.csv"), PathBuf::from("/abs/b.csv")])));
+
+    // 3. `file-dialog-cancel` cancels both single-file (`save_file`) and multi-file (`open_files`).
+    let cancel = r#"{"jsonrpc":"2.0","id":6,"method":"input","params":{"type":"file-dialog-cancel"}}"#;
+    rt.update(|_, tx| tx.save_file(FileDialogOptions::default(), |s: &mut State, res, _| s.saved = Some(res.unwrap())));
+    rt.frame(1.0 / 60.0);
+    assert_eq!(tree_json_core(rt.core(), rt.core().clock)["fileDialog"]["kind"], "save");
+    let (res, dismissed) = dispatch_raw(&mut rt, cancel, no_menu);
+    assert_eq!(res.expect("cancel save_file"), 1);
+    assert_eq!(dismissed, vec![InspectDismiss::FileDialog]);
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.state.saved, Some(None));
+
+    rt.state.many = None;
+    rt.update(|_, tx| tx.open_files(FileDialogOptions::default(), |s: &mut State, res, _| s.many = Some(res.unwrap())));
+    rt.frame(1.0 / 60.0);
+    let (res, dismissed) = dispatch_raw(&mut rt, cancel, no_menu);
+    assert_eq!(res.expect("cancel open_files"), 1);
+    assert_eq!(dismissed, vec![InspectDismiss::FileDialog]);
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.state.many, Some(None));
+
+    // 4. Folder dialog + partial-batch dismissal: event 0 dismisses even when event 1 errors.
+    rt.update(|_, tx| tx.open_folder(FileDialogOptions::default(), |s: &mut State, res, _| s.folder = Some(res.unwrap())));
+    rt.frame(1.0 / 60.0);
+    assert_eq!(tree_json_core(rt.core(), rt.core().clock)["fileDialog"]["kind"], "folder");
+    let (res, dismissed) = dispatch_raw(
+        &mut rt,
+        r#"{"jsonrpc":"2.0","id":7,"method":"input","params":{"events":[{"type":"file-dialog","path":"/abs/dir"},{"type":"file-dialog-cancel"}]}}"#,
+        no_menu,
+    );
+    let err = res.expect_err("second event must fail after dialog closed");
+    assert!(err.contains("event 1:") && err.contains("no file dialog is open"), "unexpected err: {err}");
+    assert_eq!(dismissed, vec![InspectDismiss::FileDialog]);
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.state.folder, Some(Some(PathBuf::from("/abs/dir"))));
+}
+
+#[test]
+fn inspect_input_resolves_popup_menu_and_native_menu_events() {
+    use crate::native_menu::MenuGuard;
+    use crate::tooling::{InspectDismiss, tree_json_core};
+    use crate::{App, AppSpec, MenuItem, PopupItem, PopupMenu, Tx};
+
+    #[derive(Default)]
+    struct State {
+        picked: Vec<Option<String>>,
+        menu_hits: usize,
+    }
+    fn view(_: &State, _: &mut Cx<State>) -> El { crate::el().key("anchor").size(120.0, 40.0) }
+
+    let mut rt = Runtime::new(State::default(), view, (200.0, 100.0), Env { scale: 1.0, system_dark: false });
+    rt.frame(1.0 / 60.0);
+    let no_menu = |_: &str| Err(crate::MenuError::NotRunning);
+
+    let pick_raw = r#"{"jsonrpc":"2.0","id":1,"method":"input","params":{"type":"menu-pick","id":"rename"}}"#;
+    let (res, dismissed) = dispatch_raw(&mut rt, pick_raw, no_menu);
+    assert!(res.expect_err("must fail with no pop-up open").contains("pop-up menu"));
+    assert!(dismissed.is_empty());
+
+    // Open a pop-up menu with enabled + disabled items.
+    rt.update(|_, tx| {
+        let menu = PopupMenu::new()
+            .item(PopupItem::new("rename", "Rename"))
+            .item(PopupItem::new("delete", "Delete").enabled(false));
+        tx.popup_menu(menu, "anchor", |s: &mut State, picked, _| s.picked.push(picked.map(str::to_owned)));
+    });
+    rt.frame(1.0 / 60.0);
+    assert!(tree_json_core(rt.core(), rt.core().clock).get("popupMenu").is_some());
+
+    // Unknown and disabled items error while keeping the pop-up open.
+    for raw in [
+        r#"{"jsonrpc":"2.0","id":2,"method":"input","params":{"type":"menu-pick","id":"missing"}}"#,
+        r#"{"jsonrpc":"2.0","id":3,"method":"input","params":{"type":"menu-pick","id":"delete"}}"#,
+    ] {
+        let (res, dismissed) = dispatch_raw(&mut rt, raw, no_menu);
+        assert!(res.is_err());
+        assert!(dismissed.is_empty());
+    }
+    assert!(rt.popup_menu().is_some(), "failed picks must leave pop-up open");
+
+    let (res, dismissed) = dispatch_raw(&mut rt, pick_raw, no_menu);
+    assert_eq!(res.expect("pick enabled item"), 1);
+    assert_eq!(dismissed, vec![InspectDismiss::PopupMenu]);
+    assert!(rt.core().stale());
+    assert!(rt.popup_menu().is_none());
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.state.picked, vec![Some("rename".to_owned())]);
+
+    // `menu-cancel` dismisses an open pop-up with `None`.
+    rt.update(|_, tx| {
+        let menu = PopupMenu::new().item(PopupItem::new("ok", "OK"));
+        tx.popup_menu(menu, "anchor", |s: &mut State, picked, _| s.picked.push(picked.map(str::to_owned)));
+    });
+    rt.frame(1.0 / 60.0);
+    let (res, dismissed) = dispatch_raw(
+        &mut rt,
+        r#"{"jsonrpc":"2.0","id":4,"method":"input","params":{"type":"menu-cancel"}}"#,
+        no_menu,
+    );
+    assert_eq!(res.expect("cancel popup"), 1);
+    assert_eq!(dismissed, vec![InspectDismiss::PopupMenu]);
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.state.picked, vec![Some("rename".to_owned()), None]);
+
+    // Native `{"menu": "..."}` fires through `MenuGuard::fire` and rejects disabled/unknown items.
+    let app_spec = App::new(AppSpec::new("MenuTest", (200.0, 100.0), State::default, view))
+        .menu_item(MenuItem::new("Save", |s: &mut State, _| s.menu_hits += 1).id("save"))
+        .menu_item(MenuItem::new("Disabled", |_: &mut State, _| {}).id("off").enabled(false));
+    let guard = MenuGuard::attach(&app_spec.shared, true);
+    let (res, _) = dispatch_raw(
+        &mut rt,
+        r#"{"jsonrpc":"2.0","id":5,"method":"input","params":{"menu":"save"}}"#,
+        |sel| guard.fire(sel),
+    );
+    assert_eq!(res.expect("fire menu"), 1);
+    for update in app_spec.shared.take().updates {
+        update(&mut rt.state, &mut Tx::default());
+    }
+    assert_eq!(rt.state.menu_hits, 1);
+
+    for raw in [
+        r#"{"jsonrpc":"2.0","id":6,"method":"input","params":{"menu":"off"}}"#,
+        r#"{"jsonrpc":"2.0","id":7,"method":"input","params":{"menu":"missing"}}"#,
+    ] {
+        let (res, _) = dispatch_raw(&mut rt, raw, |sel| guard.fire(sel));
+        let err = res.expect_err("disabled/unknown menu item must fail");
+        assert!(err.contains("menu:"), "unexpected err: {err}");
+    }
+}
 #[cfg(unix)]
 mod unix_roundtrip {
     use std::io::{BufRead, BufReader, Write};

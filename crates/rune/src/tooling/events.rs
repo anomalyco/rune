@@ -154,6 +154,97 @@ impl Kind {
     }
 }
 
+/// Native host presenter to dismiss after [`dispatch_inspect_events`] resolves a pending dialog
+/// or pop-up menu synthetically in the runtime.
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum InspectDismiss {
+    FileDialog,
+    PopupMenu,
+}
+
+/// Dispatches parsed `--inspect-socket` `input` events into one window's runtime without
+/// requiring OS focus, reusing [`script_point`] and [`script_input`] for pointer/keyboard events
+/// and matching headless `--script` semantics for `file-dialog`, `file-dialog-cancel`,
+/// `menu-pick`, `menu-cancel`, and native `menu` events.
+///
+/// Calls `on_dismiss` immediately after a pending file dialog or pop-up menu resolves so live
+/// hosts can close any open native sheet or tracking menu session even if a later event in the
+/// same batch fails.
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn dispatch_inspect_events(
+    rt: &mut crate::runtime::RuntimeCore,
+    driver: &mut dyn crate::runtime::AppDriver,
+    events: &[Ev],
+    window_key: &str,
+    last_down: &mut (f32, f32),
+    drag_target: &mut Option<(f32, f32)>,
+    mut fire_menu: impl FnMut(&str) -> Result<(), crate::MenuError>,
+    mut on_dismiss: impl FnMut(InspectDismiss),
+) -> Result<usize, String> {
+    let mut dispatched = 0usize;
+    for (idx, ev) in events.iter().enumerate() {
+        match &ev.kind {
+            Kind::Mark(_) | Kind::AwaitKey { .. } => continue,
+            Kind::SelectWindow(target) => {
+                if target != window_key {
+                    return Err(format!(
+                        "event {idx}: cross-window switch to {target:?} is not supported inside one input call; set params.window"
+                    ));
+                }
+                continue;
+            }
+            Kind::FileDialog(path) => {
+                rt.resolve_file_dialog(path.clone())
+                    .map_err(|e| format!("event {idx}: file dialog: {e}"))?;
+                on_dismiss(InspectDismiss::FileDialog);
+                dispatched += 1;
+                continue;
+            }
+            Kind::FileDialogFiles(paths) => {
+                rt.resolve_file_dialog_files(Some(paths.clone()))
+                    .map_err(|e| format!("event {idx}: file dialog: {e}"))?;
+                on_dismiss(InspectDismiss::FileDialog);
+                dispatched += 1;
+                continue;
+            }
+            Kind::PopupMenu(picked) => {
+                rt.resolve_popup(driver, picked.as_deref())
+                    .map_err(|e| format!("event {idx}: pop-up menu: {e}"))?;
+                on_dismiss(InspectDismiss::PopupMenu);
+                dispatched += 1;
+                continue;
+            }
+            Kind::Menu(item) => {
+                fire_menu(item).map_err(|e| format!("event {idx}: menu: {e}"))?;
+                dispatched += 1;
+                continue;
+            }
+            _ => {}
+        }
+        if ev.kind.is_down() {
+            *drag_target = None;
+        }
+        let at = script_point(rt, ev, *last_down, drag_target)
+            .map_err(|why| format!("event {idx}: {why}"))?;
+        if !script_input(rt, driver, &ev.kind, at) {
+            return Err(format!(
+                "event {idx}: live inspect socket does not support input event {:?}",
+                ev.kind
+            ));
+        }
+        if ev.kind.is_down() {
+            *last_down = at;
+        }
+        if ev.kind.is_up() {
+            *drag_target = None;
+        }
+        dispatched += 1;
+    }
+    Ok(dispatched)
+}
+
 /// Shared script input translation for both headless (`headless.rs`) and virtual-desktop
 /// (`virtual_desktop`) hosts. `(x, y)` is in view points; scroll/wheel/fling deltas are in
 /// window points and divided by `core.zoom()`, matching the desktop window host. Returns false
