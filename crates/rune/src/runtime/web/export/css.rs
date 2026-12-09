@@ -712,9 +712,36 @@ pub(super) fn svg(shape: &crate::Shape, size: (f32, f32)) -> String {
             crate::shape::Op::Stroke { points: pts, closed, width, cap, color: c } => {
                 flush(&mut body, &mut fill);
                 let el = if *closed { "polygon" } else { "polyline" };
-                let cap = if *cap == crate::shape::LineCap::Round { "round" } else { "butt" };
+                let cap = svg_line_cap(*cap);
                 write!(body, "<{el} fill=\"none\" stroke=\"{}\" stroke-width=\"{}\" stroke-linecap=\"{cap}\" stroke-linejoin=\"round\" vector-effect=\"non-scaling-stroke\" points=\"{}\"/>",
                     color(*c), num(*width), points(pts)).ok();
+            }
+            crate::shape::Op::StrokeStyled { points: pts, closed, width, style, color: c } => {
+                flush(&mut body, &mut fill);
+                let el = if *closed { "polygon" } else { "polyline" };
+                let cap = svg_line_cap(style.cap());
+                let join = match style.join() {
+                    crate::shape::LineJoin::Miter => "miter",
+                    crate::shape::LineJoin::Round => "round",
+                    crate::shape::LineJoin::Bevel => "bevel",
+                };
+                write!(body, "<{el} fill=\"none\" stroke=\"{}\" stroke-width=\"{}\" stroke-linecap=\"{cap}\" stroke-linejoin=\"{join}\"",
+                    color(*c), num(*width)).ok();
+                if style.join() == crate::shape::LineJoin::Miter {
+                    write!(body, " stroke-miterlimit=\"{}\"", num(style.miter_limit())).ok();
+                }
+                if style.is_dashed() {
+                    body.push_str(" stroke-dasharray=\"");
+                    for (idx, &d) in style.dash_array().iter().enumerate() {
+                        if idx > 0 { body.push(' '); }
+                        body.push_str(&num(d));
+                    }
+                    body.push('"');
+                    if style.dash_offset() != 0.0 {
+                        write!(body, " stroke-dashoffset=\"{}\"", num(style.dash_offset())).ok();
+                    }
+                }
+                write!(body, " vector-effect=\"non-scaling-stroke\" points=\"{}\"/>", points(pts)).ok();
             }
             crate::shape::Op::Rect { rect: [rx, ry, rw, rh], radii, color: c } => {
                 flush(&mut body, &mut fill);
@@ -767,6 +794,14 @@ pub(super) fn svg(shape: &crate::Shape, size: (f32, f32)) -> String {
     out.push_str(&body);
     out.push_str("</svg>");
     out
+}
+
+fn svg_line_cap(cap: crate::shape::LineCap) -> &'static str {
+    match cap {
+        crate::shape::LineCap::Butt => "butt",
+        crate::shape::LineCap::Round => "round",
+        crate::shape::LineCap::Square => "square",
+    }
 }
 
 fn write_svg_rect(out: &mut String, [rx, ry, rw, rh]: [f32; 4], radii: [f32; 4], fill: &str) {

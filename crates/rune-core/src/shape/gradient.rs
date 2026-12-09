@@ -458,6 +458,13 @@ impl super::Shape {
                 cap: *cap,
                 color: *color,
             },
+            super::Op::StrokeStyled { points, closed, width, style, color } => super::Op::StrokeStyled {
+                points: points.iter().copied().map(rot).collect(),
+                closed: *closed,
+                width: *width,
+                style: style.clone(),
+                color: *color,
+            },
             super::Op::Fill { points, color, anti_alias } => super::Op::Fill {
                 points: points.iter().copied().map(rot).collect(),
                 color: *color,

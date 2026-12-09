@@ -57,7 +57,7 @@ pub use shape::DiagramPathSpec;
 pub use shape::DiagramPathTransform;
 pub use shape::FillRule;
 pub use shape::Gradient as ShapeGradient;
-pub use shape::LineCap;
+pub use shape::{DEFAULT_MITER_LIMIT, LineCap, LineJoin, StrokeStyle};
 pub use shape::Path;
 pub use shape::PathBackendChoice;
 pub use shape::PathBudget;

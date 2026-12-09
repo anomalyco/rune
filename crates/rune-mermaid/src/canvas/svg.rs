@@ -130,6 +130,7 @@ fn emit_op(out: &mut String, op: &Op, ox: f32, oy: f32) {
             out.push_str(match cap {
                 LineCap::Butt => "butt",
                 LineCap::Round => "round",
+                LineCap::Square => "square",
             });
             out.push_str(r#"" stroke-linejoin="round"/>"#);
             out.push('\n');
