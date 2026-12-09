@@ -1,0 +1,1 @@
+- **Runtime (`rune`):** Fixed `--features hot` compilation in `hot_state` after the `NodePath` migration.
