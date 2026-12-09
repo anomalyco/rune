@@ -480,39 +480,39 @@ fn clear_color_uses_extended_srgb_encode_for_negative_p3_channels() {
 #[test]
 fn offscreen_rgba16float_srgb_blend_matches_sdr_and_preserves_p3_gamut() {
     use crate::render::{Gpu, OFFSCREEN_FORMAT, Offscreen, Renderer, f16_bits_to_f32};
-    use crate::{Color, Env, Runtime, el, stack};
+    use crate::{Color, El, Env, Runtime, el, row};
 
-    let Some(gpu) = Gpu::test_headless() else { return };
-    let (w, h) = (64u32, 16u32);
-    let p3_red = Color::p3(1.0, 0.0, 0.0);
-    let view = |_: &(), _: &mut crate::Cx<()>| {
-        crate::row()
-            .size(64.0, 16.0)
-            // Tile 0: translucent white fill over black (tests gamma vs linear compositing).
+    fn view(_: &(), _: &mut crate::Cx<()>) -> El {
+        let p3_red = Color::p3(1.0, 0.0, 0.0);
+        row()
+            .size(80.0, 16.0)
+            // Tile 0 (x = 0..16): translucent white fill over black (gamma vs linear compositing).
             .child(
-                stack()
-                    .size(16.0, 16.0)
+                el().size(16.0, 16.0)
                     .fill(Color::BLACK)
                     .child(el().w_full().h_full().fill(Color::WHITE.alpha(0.5))),
             )
-            // Tile 1: opaque Display P3 red (tests out-of-sRGB gamut preservation).
+            // Tile 1 (x = 16..32): opaque Display P3 red (out-of-sRGB gamut preservation).
             .child(el().size(16.0, 16.0).fill(p3_red))
-            // Tile 2: translucent Display P3 red over black (tests wide-gamut + gamma blend).
+            // Tile 2 (x = 32..48): translucent Display P3 red over black (wide-gamut + gamma blend).
             .child(
-                stack()
-                    .size(16.0, 16.0)
+                el().size(16.0, 16.0)
                     .fill(Color::BLACK)
                     .child(el().w_full().h_full().fill(p3_red.alpha(0.5))),
             )
-            // Tile 3: drop shadow over white background (tests shadow falloff parity with SDR).
+            // Spacer (x = 48..64): keeps Tile 3's blur well clear of Tile 2.
+            .child(el().size(16.0, 16.0).fill(Color::WHITE))
+            // Tile 3 (x = 64..80): drop shadow over white background (shadow falloff parity with SDR).
             .child(
-                stack()
-                    .size(16.0, 16.0)
-                    .clip()
+                el().size(16.0, 16.0)
                     .fill(Color::WHITE)
                     .child(el().size(16.0, 6.0).fill(Color::WHITE).shadow(4.0, 6.0, Color::BLACK.alpha(0.6))),
             )
-    };
+    }
+
+    let Some(gpu) = Gpu::test_headless() else { return };
+    let (w, h) = (80u32, 16u32);
+    let p3_red = Color::p3(1.0, 0.0, 0.0);
 
     // 1. SDR `Rgba8Unorm` reference (`srgb_blend = true`).
     let mut sdr_rt = Runtime::new((), view, (w as f32, h as f32), Env::new(true, 1.0));
@@ -550,9 +550,9 @@ fn offscreen_rgba16float_srgb_blend_matches_sdr_and_preserves_p3_gamut() {
     assert!(blend_byte.abs_diff(sdr_blend_r) <= 1, "wide srgb {blend_byte} vs sdr {sdr_blend_r}");
 
     // Drop shadow over white matches SDR srgb_blend falloff (within 1 LSB).
-    let sdr_shadow_r = sdr_px[((10 * w + 56) * 4) as usize];
+    let sdr_shadow_r = sdr_px[((10 * w + 72) * 4) as usize];
     assert!(sdr_shadow_r < 250 && sdr_shadow_r > 80, "expected mid shadow pixel, got {sdr_shadow_r}");
-    let wide_shadow_byte = (sample_f16(&wide_srgb_raw, 56, 10)[0] * 255.0).round() as u8;
+    let wide_shadow_byte = (sample_f16(&wide_srgb_raw, 72, 10)[0] * 255.0).round() as u8;
     assert!(wide_shadow_byte.abs_diff(sdr_shadow_r) <= 1, "shadow wide srgb {wide_shadow_byte} vs sdr {sdr_shadow_r}");
 
     // Opaque Display P3 red retains extended-range R > 1.0 and sign-preserving negative G, B.
