@@ -550,3 +550,36 @@ fn rest_releases_direct_write_faces_and_sources_and_reloads_lazily() {
     assert_eq!(text.windows.direct_write_loader_file_count(), 0);
     assert_eq!(font_blob.strong_count(), baseline_refs);
 }
+
+#[test]
+fn touch_kept_layouts_preserves_held_entries_across_end_commit_and_rest() {
+    let mut text = TextSystem::default();
+    let style = TextStyle::new(14.0, 400.0);
+
+    // Commit 0: keep one layout Rc alive (simulating a memo-reused mounted node) and drop 40 others.
+    let kept = text.layout_rich("Mounted memoized paragraph that skips layout_text on sibling ticks", &[], style, 1.0, Some(300.0));
+    let kept_ptr = std::rc::Rc::as_ptr(&kept);
+    for i in 0..40 {
+        drop(text.layout_rich(&format!("Transient sibling paragraph {i}"), &[], style, 1.0, Some(300.0)));
+    }
+    text.end_commit();
+    assert_eq!(text.cached_layout_count(), 41);
+
+    // Commit 1: sibling updates without re-entering layout_text for `kept`, then touch_kept_layouts runs.
+    drop(text.layout_rich("Streaming token 1", &[], style, 1.0, Some(300.0)));
+    text.touch_kept_layouts();
+    text.end_commit();
+
+    // Idle rest() keeps `kept` and commit 1's layout while evicting the 40 unheld commit-0 layouts.
+    text.rest();
+    assert_eq!(text.cached_layout_count(), 2, "rest keeps held touched layout and last-commit layout");
+    assert!(text.shapes.values().all(|k| text.layouts.contains_key(k)));
+
+    // Dropping the mounted node's Rc before resizing lets commit 2 re-break `kept` in place with 0 reshapes.
+    let shaped_before = text.shaped;
+    drop(kept);
+    let resized = text.layout_rich("Mounted memoized paragraph that skips layout_text on sibling ticks", &[], style, 1.0, Some(120.0));
+    assert_eq!(text.shaped, shaped_before, "post-rest resize must re-break in place without reshaping");
+    assert_eq!(std::rc::Rc::as_ptr(&resized), kept_ptr, "post-rest resize must reuse the same Rc allocation");
+    assert!(resized.len() > 1);
+}

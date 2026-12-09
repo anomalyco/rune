@@ -516,6 +516,30 @@ impl TextSystem {
         layout
     }
 
+    /// Refreshes `used` to the current commit generation for cached layouts, paragraphs, and
+    /// elisions still held by mounted nodes (`Rc::strong_count > 1`) when a commit fast-pathed
+    /// reused text nodes past [`Self::layout_text`]. Keeps those entries live across
+    /// [`Self::end_commit`] and [`Self::rest`] so a subsequent resize can still re-break in place.
+    #[doc(hidden)]
+    pub fn touch_kept_layouts(&mut self) {
+        let g = self.generation;
+        for (_, e) in self.layouts.iter_mut() {
+            if Rc::strong_count(&e.value) > 1 {
+                e.used = g;
+            }
+        }
+        for (_, e) in self.paragraphs.iter_mut() {
+            if Rc::strong_count(&e.value) > 1 {
+                e.used = g;
+            }
+        }
+        for (_, e) in self.elisions.iter_mut() {
+            if Rc::strong_count(&e.value.layout) > 1 {
+                e.used = g;
+            }
+        }
+    }
+
     #[doc(hidden)]
     pub fn cached_layout_count(&self) -> usize { self.layouts.len() }
 

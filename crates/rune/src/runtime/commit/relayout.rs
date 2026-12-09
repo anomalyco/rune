@@ -325,6 +325,7 @@ impl Measurement<'_> {
         }
         // As flattening does: secure leaves don't keep a measurement, and text leaves shaped at
         // an older font/fallback epoch must re-measure in the new fonts.
+        text.sync_external_fonts();
         let text_epoch = text.text_epoch();
         for n in nodes.iter().filter(|n| {
             n.text().is_some_and(|t| t.redacted || n.text_epoch() != text_epoch)
@@ -417,6 +418,7 @@ impl Measurement<'_> {
             width: if self.content_sizing.fits_width() { AvailableSpace::MaxContent } else { AvailableSpace::Definite(self.viewport.0) },
             height: if self.content_sizing.fits_height() { AvailableSpace::MaxContent } else { AvailableSpace::Definite(self.viewport.1) },
         };
+        text.sync_external_fonts();
         let mut text_epoch = text.text_epoch();
         for span in reused {
             for i in span.new_start..span.new_start + span.len {
@@ -430,8 +432,9 @@ impl Measurement<'_> {
         }
         let orig_root_style = self.content_sizing.fits_width().then(|| taffy.style(root_id).clone());
         let mut above_fit_styles = Vec::new();
+        let mut any_kept = false;
         for attempt in 0..2 {
-            let mut trailing_sizes = inline::measure_trailing_children(&mut taffy, &nodes, text, scale);
+            let mut trailing_sizes = inline::measure_trailing_children_mut(&mut taffy, &mut nodes, text, scale);
             {
                 let _layout_time = crate::frame::profile::Scope::new(crate::frame::profile::Phase::Layout);
                 text_layout::compute_layout_with_trailing_mut(&mut taffy, root_id, room, &mut nodes, text, scale, &trailing_sizes);
@@ -440,9 +443,7 @@ impl Measurement<'_> {
                 // measured in the old fonts; re-dirty text leaves and re-measure in the new fonts.
                 for _ in 0..2 {
                     let now_epoch = text.text_epoch();
-                    if now_epoch == text_epoch {
-                        break;
-                    }
+                    if now_epoch == text_epoch { break; }
                     text_epoch = now_epoch;
                     for n in nodes.iter().filter(|n| n.text().is_some()) {
                         taffy.mark_dirty_and_ancestors(
@@ -450,7 +451,7 @@ impl Measurement<'_> {
                             std::iter::successors(n.parent(), |&p| nodes[p].parent()).map(|p| nodes[p].taffy),
                         );
                     }
-                    trailing_sizes = inline::measure_trailing_children(&mut taffy, &nodes, text, scale);
+                    trailing_sizes = inline::measure_trailing_children_mut(&mut taffy, &mut nodes, text, scale);
                     text_layout::compute_layout_with_trailing_mut(&mut taffy, root_id, room, &mut nodes, text, scale, &trailing_sizes);
                 }
                 if self.content_sizing.fits_width()
@@ -501,52 +502,38 @@ impl Measurement<'_> {
                 let prev_text_epoch = nodes[i].text_epoch();
                 let epoch_stale = prev_text_epoch != text.text_epoch();
                 let mut epoch_bumped = false;
-                while span_idx < reused.len() && reused[span_idx].new_start + reused[span_idx].len <= i {
-                    span_idx += 1;
-                }
-                let reused_old = reused
-                    .get(span_idx)
+                while span_idx < reused.len() && reused[span_idx].new_start + reused[span_idx].len <= i { span_idx += 1; }
+                let reused_old = reused.get(span_idx)
                     .filter(|s| i >= s.new_start && i < s.new_start + s.len)
                     .and_then(|s| self.nodes.get(s.old_start + (i - s.new_start)));
                 let has_inline = text_layout::needs_inline_placement(spec);
-                if spec.cold.live.is_some() {
-                    let width_sensitive = spec.wrap || spec.truncate || spec.max_lines > 0;
-                    let kept_valid = attempt == 0 && nodes[i].text_layout().is_some() && !epoch_stale
-                        && reused_old.is_some_and(|old| !width_sensitive || (old.local.w - old.inset[0] - old.inset[2]).max(0.0) == w);
-                    if kept_valid {
-                        if has_inline { inline::place_inline_children(&mut taffy, text, &mut nodes, i, scale); }
-                        continue;
-                    }
+                let is_live = spec.cold.live.is_some();
+                let kept_valid = attempt == 0 && reused_old.is_some_and(|old| if is_live {
+                    text_layout::can_keep_live_text_layout(&nodes[i], spec, old, w, epoch_stale)
+                } else {
+                    text_layout::can_keep_reused_text_layout(&nodes[i], spec, old, w, scale, epoch_stale)
+                });
+                if kept_valid {
+                    any_kept = true;
+                    if has_inline { inline::place_inline_children(&mut taffy, text, &mut nodes, i, scale); }
+                    continue;
+                }
+                if is_live {
                     if nodes[i].cold.get().is_some_and(|c| c.live_text_seen.is_some()) {
                         lay_out_text_inner(text, &mut nodes[i], w, scale, true);
                         nodes[i].epoch = crate::runtime::paint_keep::next_epoch();
                         if has_inline { inline::place_inline_children(&mut taffy, text, &mut nodes, i, scale); }
                         continue;
                     }
-                    if reused_old.is_some() {
-                        nodes[i].epoch = crate::runtime::paint_keep::next_epoch();
-                        epoch_bumped = true;
-                    }
-                } else if attempt == 0 && reused_old.is_some_and(|old| text_layout::can_keep_reused_text_layout(&nodes[i], spec, old, w, scale, epoch_stale)) {
-                    if has_inline { inline::place_inline_children(&mut taffy, text, &mut nodes, i, scale); }
-                    continue;
-                } else if nodes[i].text_layout().is_some_and(|l| !matches!(l, TextLayout::Paragraphs(_))) {
-                    // Drop preserved non-paragraph layout first so `TextSystem`'s cache holds the
-                    // sole `Rc` reference and can re-break in place without cloning shaped runs.
-                    nodes[i].set_text_layout(None);
-                    nodes[i].set_elided(None);
+                    if reused_old.is_some() { nodes[i].epoch = crate::runtime::paint_keep::next_epoch(); epoch_bumped = true; }
+                } else {
+                    text_layout::release_non_paragraph_layout(&mut nodes[i]);
                 }
                 lay_out_text(text, &mut nodes[i], w, scale);
-                if !epoch_bumped && nodes[i].text_epoch() != prev_text_epoch {
-                    nodes[i].epoch = crate::runtime::paint_keep::next_epoch();
-                }
-                if has_inline {
-                    inline::place_inline_children(&mut taffy, text, &mut nodes, i, scale);
-                }
+                if !epoch_bumped && nodes[i].text_epoch() != prev_text_epoch { nodes[i].epoch = crate::runtime::paint_keep::next_epoch(); }
+                if has_inline { inline::place_inline_children(&mut taffy, text, &mut nodes, i, scale); }
             }
-            if text.text_epoch() == text_epoch || attempt == 1 {
-                break;
-            }
+            if text.text_epoch() == text_epoch || attempt == 1 { break; }
             // A fixed-size text leaf (unmeasured by Taffy) registered a synchronous fallback
             // during text layout; restore authored fit styles and re-solve once in the new epoch.
             text_epoch = text.text_epoch();
@@ -582,6 +569,9 @@ impl Measurement<'_> {
             }
         }
 
+        if any_kept && self.committing {
+            text.touch_kept_layouts();
+        }
         (taffy, nodes, above_fit_styles)
     }
 }

@@ -131,7 +131,7 @@ pub(in crate::runtime) fn plain_wrap(spec: &TextSpec) -> crate::text::PlainWrap 
     }
 }
 
-/// Laid-out height of `flow` in layout device px, matching [`compute_layout`]'s intrinsic height.
+/// Laid-out height of `flow` in layout device px, matching [`compute_layout_with_trailing`]'s intrinsic height.
 pub(in crate::runtime) fn text_height(spec: &TextSpec, flow: TextFlow<'_>, scale: f32) -> f32 {
     match flow {
         TextFlow::Single(l) => clamped_height(l, spec, scale),
@@ -197,7 +197,12 @@ pub(in crate::runtime) fn release_kept_layouts(
             let (start, len, moved) = span_at(ri);
             let end = (start + len).min(old.len());
             // Every slot in a `moved` span is already a `Node::moved_stub` with no text layout.
-            if !moved {
+            if moved {
+                debug_assert!(
+                    old[oi..end].iter().all(|o| o.text_layout().is_none()),
+                    "moved span in release_kept_layouts still held a text_layout"
+                );
+            } else {
                 for o in &mut old[oi..end] {
                     o.set_text_layout(None);
                 }
@@ -242,12 +247,6 @@ pub(in crate::runtime) fn edited(was: &str, now: &str) -> bool {
     prefix + suffix < a.len().max(b.len()) && 2 * (prefix + suffix) >= a.len().max(b.len())
 }
 
-/// Lays out the flattened tree in `room`, measuring text leaves. Not generic over the app state,
-/// so Taffy's layout code is instantiated once, not once per `Runtime<S>`.
-pub(in crate::runtime) fn compute_layout(taffy: &mut LayoutEngine, root: SlotId, room: Size<AvailableSpace>, nodes: &[Node], text: &mut TextSystem, scale: f32) {
-    compute_layout_with_trailing(taffy, root, room, nodes, text, scale, &[]);
-}
-
 /// Whether a text node has detached inline, trailing, or line-widget children that
 /// [`inline::place_inline_children`] must position after `place()`.
 #[inline]
@@ -255,6 +254,59 @@ pub(in crate::runtime) fn needs_inline_placement(spec: &TextSpec) -> bool {
     !spec.cold.inline_boxes.is_empty()
         || spec.cold.trailing_last_line.is_some()
         || !spec.cold.line_widgets.is_empty()
+}
+
+/// Whether a text node's layout depends on its box's content width.
+#[inline]
+pub(in crate::runtime) fn text_width_sensitive(spec: &TextSpec) -> bool {
+    spec.wrap || spec.truncate || spec.max_lines > 0
+}
+
+/// Content width `(local.w - inset[0] - inset[2]).max(0.0)` of `n`.
+#[inline]
+pub(in crate::runtime) fn content_width(n: &Node) -> f32 {
+    (n.local.w - n.inset[0] - n.inset[2]).max(0.0)
+}
+
+/// Whether `spec` uses sequential multi-column layout whose column breaks depend on box height
+/// and that content height changed between `old` and `cur`.
+#[inline]
+pub(in crate::runtime) fn seq_columns_height_changed(spec: &TextSpec, old: &Node, cur: &Node) -> bool {
+    if !(spec.wrap
+        && !spec.truncate
+        && !spec.truncate_fade
+        && spec.cold.text_columns.is_active()
+        && spec.cold.text_columns.column_policy() == crate::text::ColumnPolicy::Sequential)
+    {
+        return false;
+    }
+    let old_h = (old.local.h > 0.0).then(|| (old.local.h - old.inset[1] - old.inset[3]).max(0.0));
+    let new_h = (cur.local.h > 0.0).then(|| (cur.local.h - cur.inset[1] - cur.inset[3]).max(0.0));
+    old_h != new_h
+}
+
+/// Whether a live text node moved from `old` can keep its preserved `text_layout`.
+#[inline]
+pub(in crate::runtime) fn can_keep_live_text_layout(
+    node: &Node,
+    spec: &TextSpec,
+    old: &Node,
+    w: f32,
+    epoch_stale: bool,
+) -> bool {
+    node.text_layout().is_some()
+        && !epoch_stale
+        && (!text_width_sensitive(spec) || content_width(old) == w)
+}
+
+/// Drops a preserved non-paragraph layout so `TextSystem`'s cache holds the sole `Rc` reference
+/// and can re-break in place without cloning shaped runs.
+#[inline]
+pub(in crate::runtime) fn release_non_paragraph_layout(node: &mut Node) {
+    if node.text_layout().is_some_and(|l| !matches!(l, TextLayout::Paragraphs(_))) {
+        node.set_text_layout(None);
+        node.set_elided(None);
+    }
 }
 
 /// Whether a non-live text node moved from `old` can keep its preserved `text_layout` and
@@ -268,37 +320,32 @@ pub(in crate::runtime) fn can_keep_reused_text_layout(
     scale: f32,
     epoch_stale: bool,
 ) -> bool {
-    if node.text_layout().is_none()
-        || epoch_stale
-        || node.input.is_some()
-        || spec.redacted
-        || node.is_secure()
-        || spec.cold.advance_in.is_some()
-        || !spec.shape().is_some_and(|(sb, _)| sb == scale.to_bits())
-    {
-        return false;
-    }
-    let width_sensitive = spec.wrap || spec.truncate || spec.max_lines > 0;
-    if width_sensitive && (old.local.w - old.inset[0] - old.inset[2]).max(0.0) != w {
-        return false;
-    }
-    let seq_cols = spec.wrap
-        && !spec.truncate
-        && !spec.truncate_fade
-        && spec.cold.text_columns.is_active()
-        && spec.cold.text_columns.column_policy() == crate::text::ColumnPolicy::Sequential;
-    if seq_cols {
-        let old_h = (old.local.h > 0.0).then(|| (old.local.h - old.inset[1] - old.inset[3]).max(0.0));
-        let new_h = (node.local.h > 0.0).then(|| (node.local.h - node.inset[1] - node.inset[3]).max(0.0));
-        if old_h != new_h {
-            return false;
-        }
-    }
-    true
+    node.text_layout().is_some()
+        && !epoch_stale
+        && node.input.is_none()
+        && !spec.redacted
+        && !node.is_secure()
+        && spec.cold.advance_in.is_none()
+        && spec.shape().is_some_and(|(sb, _)| sb == scale.to_bits())
+        && (!text_width_sensitive(spec) || content_width(old) == w)
+        && !seq_columns_height_changed(spec, old, node)
 }
 
-/// Like [`compute_layout`], using pre-measured `trailing_sizes` for text leaves with
-/// [`El::trailing_on_last_line`](crate::El::trailing_on_last_line).
+/// Lays out the flattened tree in `room`, releasing any preserved non-live, non-paragraph text
+/// layout on leaves Taffy actually re-measures.
+pub(in crate::runtime) fn compute_layout_mut(
+    taffy: &mut LayoutEngine,
+    root: SlotId,
+    room: Size<AvailableSpace>,
+    nodes: &mut [Node],
+    text: &mut TextSystem,
+    scale: f32,
+) {
+    compute_layout_with_trailing_mut(taffy, root, room, nodes, text, scale, &[]);
+}
+
+/// Lays out the flattened tree in `room`, using pre-measured `trailing_sizes` for text leaves
+/// with [`El::trailing_on_last_line`](crate::El::trailing_on_last_line).
 pub(in crate::runtime) fn compute_layout_with_trailing(
     taffy: &mut LayoutEngine,
     root: SlotId,
