@@ -340,6 +340,10 @@ impl super::VirtualList {
         self.known.clear();
         self.estimates = Vec::new();
         self.heights_cache.clear_stamp();
+        self.heights_cache.clear_reconcile();
+        self.heights_cache.measured_count = 0;
+        self.heights_cache.known_count = 0;
+        self.heights_cache.estimates_count = 0;
         self.extents = super::RowExtentIndex::with_gap(rows, f64::from(self.estimate), f64::from(self.gap));
         self.reported_visible = None;
         true
@@ -347,7 +351,8 @@ impl super::VirtualList {
 
     pub(crate) fn set_row_height(&mut self, row: usize, height: f32) {
         if row >= self.measured.len() { return; }
-        self.measured[row] = Some(height);
+        self.set_measured_slot(row, Some(height));
         self.extents.set_extent(row, f64::from(height));
+        self.finish_reconcile_if_clean();
     }
 }

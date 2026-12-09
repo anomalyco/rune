@@ -126,14 +126,18 @@ impl VirtualList {
         }
         if partial_grid_row {
             let last_row = prev_rows - 1;
-            self.measured[last_row] = None;
+            self.set_measured_slot(last_row, None);
             self.sync_row_extent(last_row);
             self.heights_cache.clear_stamp();
         }
         self.measured.resize(prev_rows + added_rows, None);
         if track_known { self.known.resize(prev_rows + added_rows, None); }
         if track_estimates { self.estimates.resize(prev_rows + added_rows, None); }
-        self.extents.append_default(added_rows);
+        if self.extents.has_stale() {
+            self.extents.append_stale(added_rows);
+        } else {
+            self.extents.append_default(added_rows);
+        }
         self.keys_fresh = true;
         self.held = held;
         self.reported_visible = None;

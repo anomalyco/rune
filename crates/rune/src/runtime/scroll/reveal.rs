@@ -194,6 +194,7 @@ impl RuntimeCore {
     /// where the viewport stood and runs to that place, keeping the speed of one already running.
     pub(in crate::runtime) fn reveal_row(&mut self, app: &mut dyn AppDriver, r: &ScrollReveal, instant: bool, released: &[NodeId]) {
         let (scope, key, highlight) = (r.scope.as_deref(), r.key.as_str(), r.highlight.as_deref());
+        self.resolve_stale_virtuals_for_reveal(app, scope, key);
         let glide = r.animated && !instant && !self.reduced_motion && !self.settled;
         let (mut window, was) = self.reveal_row_once(app, r, true, instant || glide, released);
         for _ in 0..8 {

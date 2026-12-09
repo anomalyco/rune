@@ -1,10 +1,12 @@
 //! Internal chunked order-statistic B-tree nodes, run-length encoding, bulk construction, point
 //! mutation, and `O(log N)` split/join primitives backing [`super::RowExtentIndex`].
 
+use super::gens::{LeafGens, MergedLeaf, merge_leaf_runs};
+
 /// Minimum runs per non-root leaf (`MAX_LEAF / 2`).
 const MIN_LEAF: usize = 32;
 /// Maximum runs per leaf before splitting.
-const MAX_LEAF: usize = 64;
+pub(super) const MAX_LEAF: usize = 64;
 /// Minimum children per non-root internal node (`MAX_INTERNAL / 2`).
 const MIN_INTERNAL: usize = 16;
 /// Maximum children per internal node before splitting.
@@ -72,29 +74,49 @@ impl Run {
     }
 
     #[inline]
-    pub(super) fn summary(self) -> Summary {
+    pub(super) fn summary_with_gen(self, generation: u32) -> Summary {
         if self.is_default() {
-            Summary { count: self.count, default_count: self.count, custom_extent: 0.0 }
+            Summary {
+                count: self.count,
+                default_count: self.count,
+                custom_extent: 0.0,
+                min_gen: generation,
+            }
         } else {
             Summary {
                 count: self.count,
                 default_count: 0,
                 custom_extent: (self.count as f64) * self.extent,
+                min_gen: generation,
             }
         }
     }
 }
 
 /// Subtree order-statistic summary excluding inter-row gaps (added algebraically in `O(1)`).
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub(super) struct Summary {
     pub(super) count: usize,
     pub(super) default_count: usize,
     pub(super) custom_extent: f64,
+    /// Smallest generation across all runs in this subtree (`u32::MAX` when empty).
+    pub(super) min_gen: u32,
+}
+
+impl Default for Summary {
+    #[inline]
+    fn default() -> Self {
+        Self::ZERO
+    }
 }
 
 impl Summary {
-    pub(super) const ZERO: Self = Self { count: 0, default_count: 0, custom_extent: 0.0 };
+    pub(super) const ZERO: Self = Self {
+        count: 0,
+        default_count: 0,
+        custom_extent: 0.0,
+        min_gen: u32::MAX,
+    };
 
     #[inline]
     pub(super) fn add(self, other: Self) -> Self {
@@ -102,6 +124,7 @@ impl Summary {
             count: checked_count_add(self.count, other.count),
             default_count: checked_count_add(self.default_count, other.default_count),
             custom_extent: self.custom_extent + other.custom_extent,
+            min_gen: self.min_gen.min(other.min_gen),
         }
     }
 
@@ -112,8 +135,16 @@ impl Summary {
 }
 
 #[inline]
-pub(super) fn sum_runs(runs: &[Run]) -> Summary {
-    runs.iter().fold(Summary::ZERO, |acc, &r| acc.add(r.summary()))
+pub(super) fn sum_runs(runs: &[Run], gens: &LeafGens) -> Summary {
+    match gens {
+        LeafGens::Uniform(g) => runs
+            .iter()
+            .fold(Summary::ZERO, |acc, &r| acc.add(r.summary_with_gen(*g))),
+        LeafGens::Mixed(gv) => runs
+            .iter()
+            .zip(gv.iter())
+            .fold(Summary::ZERO, |acc, (&r, &g)| acc.add(r.summary_with_gen(g))),
+    }
 }
 
 #[inline]
@@ -126,6 +157,7 @@ pub(super) enum Node {
     Leaf {
         summary: Summary,
         runs: Vec<Run>,
+        gens: LeafGens,
     },
     Internal {
         height: u8,
@@ -136,9 +168,17 @@ pub(super) enum Node {
 
 impl Node {
     #[inline]
-    pub(super) fn leaf(runs: Vec<Run>) -> Self {
-        let summary = sum_runs(&runs);
-        Self::Leaf { summary, runs }
+    pub(super) fn leaf_uniform(runs: Vec<Run>, generation: u32) -> Self {
+        let gens = LeafGens::Uniform(generation);
+        let summary = sum_runs(&runs, &gens);
+        Self::Leaf { summary, runs, gens }
+    }
+
+    #[inline]
+    pub(super) fn leaf_with_gens(runs: Vec<Run>, mut gens: LeafGens) -> Self {
+        gens.collapse();
+        let summary = sum_runs(&runs, &gens);
+        Self::Leaf { summary, runs, gens }
     }
 
     #[inline]
@@ -173,7 +213,9 @@ impl Node {
     #[cfg(test)]
     pub(super) fn heap_bytes(&self) -> usize {
         match self {
-            Self::Leaf { runs, .. } => runs.capacity() * std::mem::size_of::<Run>(),
+            Self::Leaf { runs, gens, .. } => {
+                runs.capacity() * std::mem::size_of::<Run>() + gens.heap_bytes()
+            }
             Self::Internal { children, .. } => {
                 children.capacity() * std::mem::size_of::<Node>()
                     + children.iter().map(Self::heap_bytes).sum::<usize>()
@@ -184,7 +226,7 @@ impl Node {
     #[cfg(test)]
     pub(super) fn assert_invariants(&self, is_root: bool) -> (u8, Summary) {
         match self {
-            Self::Leaf { summary, runs } => {
+            Self::Leaf { summary, runs, gens } => {
                 if is_root {
                     assert!(!runs.is_empty() && runs.len() <= MAX_LEAF, "root leaf len {}", runs.len());
                 } else {
@@ -194,16 +236,24 @@ impl Node {
                         runs.len()
                     );
                 }
+                if let LeafGens::Mixed(v) = gens {
+                    assert_eq!(v.len(), runs.len(), "mixed leaf gens len mismatch");
+                    assert!(
+                        v.iter().any(|&g| g != v[0]),
+                        "mixed leaf gens with uniform entries should have collapsed"
+                    );
+                }
                 for &r in runs {
                     assert!(r.count > 0, "zero-count run");
                     if !r.is_default() {
                         assert!(r.extent.is_finite() && r.extent >= 0.0, "invalid extent {}", r.extent);
                     }
                 }
-                let expected = sum_runs(runs);
+                let expected = sum_runs(runs, gens);
                 assert_eq!(summary.count, expected.count, "leaf count mismatch");
                 assert_eq!(summary.default_count, expected.default_count, "leaf default_count mismatch");
                 assert_eq!(summary.custom_extent.to_bits(), expected.custom_extent.to_bits(), "leaf custom_extent mismatch");
+                assert_eq!(summary.min_gen, expected.min_gen, "leaf min_gen mismatch");
                 (0, expected)
             }
             Self::Internal { height, summary, children } => {
@@ -230,6 +280,7 @@ impl Node {
                 assert_eq!(summary.count, acc.count, "internal count mismatch");
                 assert_eq!(summary.default_count, acc.default_count, "internal default_count mismatch");
                 assert_eq!(summary.custom_extent.to_bits(), acc.custom_extent.to_bits(), "internal custom_extent mismatch");
+                assert_eq!(summary.min_gen, acc.min_gen, "internal min_gen mismatch");
                 (*height, acc)
             }
         }
@@ -240,8 +291,8 @@ impl Node {
 pub(super) enum Root {
     #[default]
     Empty,
-    /// Inline single run: zero heap allocations for empty or uniform lists (even 10M+ rows).
-    Single(Run),
+    /// Inline single run with its generation: zero heap allocations for empty or uniform lists.
+    Single(Run, u32),
     /// Balanced order-statistic B-tree (`height >= 0`).
     Tree(Box<Node>),
 }
@@ -260,18 +311,18 @@ pub(super) fn push_coalesced(runs: &mut Vec<Run>, run: Run) {
     }
 }
 
-pub(super) fn root_from_coalesced(runs: Vec<Run>) -> Root {
+pub(super) fn root_from_coalesced(runs: Vec<Run>, generation: u32) -> Root {
     match runs.len() {
         0 => Root::Empty,
-        1 => Root::Single(runs[0]),
-        _ => root_from_opt_node(build_tree_coalesced(&runs)),
+        1 => Root::Single(runs[0], generation),
+        _ => root_from_opt_node(build_tree_coalesced(&runs, generation)),
     }
 }
 
 pub(super) fn root_from_opt_node(node: Option<Node>) -> Root {
     match node {
         None => Root::Empty,
-        Some(Node::Leaf { runs, .. }) if runs.len() == 1 => Root::Single(runs[0]),
+        Some(Node::Leaf { runs, gens, .. }) if runs.len() == 1 => Root::Single(runs[0], gens.first()),
         Some(n) => Root::Tree(Box::new(n)),
     }
 }
@@ -281,18 +332,18 @@ fn balanced_chunk_len(rem: usize, min: usize, max: usize) -> usize {
     if rem <= max { rem } else if rem < max + min { rem / 2 } else { max }
 }
 
-pub(super) fn build_tree_coalesced(runs: &[Run]) -> Option<Node> {
+pub(super) fn build_tree_coalesced(runs: &[Run], generation: u32) -> Option<Node> {
     if runs.is_empty() {
         return None;
     }
     if runs.len() <= MAX_LEAF {
-        return Some(Node::leaf(runs.to_vec()));
+        return Some(Node::leaf_uniform(runs.to_vec(), generation));
     }
     let mut level = Vec::with_capacity(runs.len().div_ceil(MAX_LEAF));
     let mut pos = 0usize;
     while pos < runs.len() {
         let take = balanced_chunk_len(runs.len() - pos, MIN_LEAF, MAX_LEAF);
-        level.push(Node::leaf(runs[pos..pos + take].to_vec()));
+        level.push(Node::leaf_uniform(runs[pos..pos + take].to_vec(), generation));
         pos += take;
     }
     let mut height = 1u8;
@@ -317,14 +368,15 @@ pub(super) fn build_tree_coalesced(runs: &[Run]) -> Option<Node> {
     level.pop()
 }
 
-pub(super) fn extend_last_if_same(node: &mut Node, run: Run) -> bool {
+pub(super) fn extend_last_if_same(node: &mut Node, run: Run, generation: u32) -> bool {
     match node {
-        Node::Leaf { summary, runs } => {
+        Node::Leaf { summary, runs, gens } => {
             if let Some(last) = runs.last_mut()
                 && last.same_extent(run)
+                && gens.last() == generation
             {
                 last.count = checked_count_add(last.count, run.count);
-                *summary = sum_runs(runs);
+                *summary = sum_runs(runs, gens);
                 true
             } else {
                 false
@@ -332,7 +384,7 @@ pub(super) fn extend_last_if_same(node: &mut Node, run: Run) -> bool {
         }
         Node::Internal { summary, children, .. } => {
             if let Some(last) = children.last_mut()
-                && extend_last_if_same(last, run)
+                && extend_last_if_same(last, run, generation)
             {
                 *summary = sum_children(children);
                 true
@@ -343,14 +395,15 @@ pub(super) fn extend_last_if_same(node: &mut Node, run: Run) -> bool {
     }
 }
 
-pub(super) fn extend_first_if_same(node: &mut Node, run: Run) -> bool {
+pub(super) fn extend_first_if_same(node: &mut Node, run: Run, generation: u32) -> bool {
     match node {
-        Node::Leaf { summary, runs } => {
+        Node::Leaf { summary, runs, gens } => {
             if let Some(first) = runs.first_mut()
                 && first.same_extent(run)
+                && gens.first() == generation
             {
                 first.count = checked_count_add(first.count, run.count);
-                *summary = sum_runs(runs);
+                *summary = sum_runs(runs, gens);
                 true
             } else {
                 false
@@ -358,7 +411,7 @@ pub(super) fn extend_first_if_same(node: &mut Node, run: Run) -> bool {
         }
         Node::Internal { summary, children, .. } => {
             if let Some(first) = children.first_mut()
-                && extend_first_if_same(first, run)
+                && extend_first_if_same(first, run, generation)
             {
                 *summary = sum_children(children);
                 true
@@ -373,50 +426,66 @@ pub(super) fn set_run_in_node(
     node: &mut Node,
     index: usize,
     target_raw: f64,
+    target_gen: u32,
     is_root: bool,
 ) -> (f64, Option<Node>) {
     match node {
-        Node::Leaf { summary, runs } => {
+        Node::Leaf { summary, runs, gens } => {
             let (mut acc, mut i) = (0usize, 0usize);
             while i + 1 < runs.len() && acc + runs[i].count <= index {
                 acc += runs[i].count;
                 i += 1;
             }
             let orig = runs[i];
+            let orig_gen = gens.get(i);
             let local = index - acc;
             debug_assert!(local < orig.count);
-            if orig.extent.to_bits() == target_raw.to_bits() {
+            if orig.extent.to_bits() == target_raw.to_bits() && orig_gen == target_gen {
                 return (orig.extent, None);
             }
+            let old_len = runs.len();
             if orig.count == 1 {
                 runs[i].extent = target_raw;
+                gens.set(old_len, i, target_gen);
                 if i + 1 < runs.len()
                     && runs[i].same_extent(runs[i + 1])
+                    && gens.get(i) == gens.get(i + 1)
                     && (is_root || runs.len() > MIN_LEAF)
                 {
                     let c = runs.remove(i + 1).count;
+                    gens.remove(i + 1);
                     runs[i].count += c;
                 }
                 if i > 0
                     && runs[i - 1].same_extent(runs[i])
+                    && gens.get(i - 1) == gens.get(i)
                     && (is_root || runs.len() > MIN_LEAF)
                 {
                     let c = runs.remove(i).count;
+                    gens.remove(i);
                     runs[i - 1].count += c;
                 }
             } else if local == 0 {
                 runs[i].count -= 1;
-                if i > 0 && runs[i - 1].extent.to_bits() == target_raw.to_bits() {
+                if i > 0
+                    && runs[i - 1].extent.to_bits() == target_raw.to_bits()
+                    && gens.get(i - 1) == target_gen
+                {
                     runs[i - 1].count += 1;
                 } else {
                     runs.insert(i, Run { count: 1, extent: target_raw });
+                    gens.insert(old_len, i, target_gen);
                 }
             } else if local + 1 == orig.count {
                 runs[i].count -= 1;
-                if i + 1 < runs.len() && runs[i + 1].extent.to_bits() == target_raw.to_bits() {
+                if i + 1 < runs.len()
+                    && runs[i + 1].extent.to_bits() == target_raw.to_bits()
+                    && gens.get(i + 1) == target_gen
+                {
                     runs[i + 1].count += 1;
                 } else {
                     runs.insert(i + 1, Run { count: 1, extent: target_raw });
+                    gens.insert(old_len, i + 1, target_gen);
                 }
             } else {
                 let right_count = orig.count - local - 1;
@@ -428,17 +497,19 @@ pub(super) fn set_run_in_node(
                         Run { count: right_count, extent: orig.extent },
                     ],
                 );
+                gens.splice_two(old_len, i + 1, target_gen, orig_gen);
             }
             if runs.len() > MAX_LEAF {
                 let mid = runs.len() / 2;
                 let right_runs = runs.split_off(mid);
+                let right_gens = gens.split_off(mid);
                 if runs.capacity() > MAX_LEAF {
                     runs.shrink_to(MAX_LEAF);
                 }
-                *summary = sum_runs(runs);
-                return (orig.extent, Some(Node::leaf(right_runs)));
+                *summary = sum_runs(runs, gens);
+                return (orig.extent, Some(Node::leaf_with_gens(right_runs, right_gens)));
             }
-            *summary = sum_runs(runs);
+            *summary = sum_runs(runs, gens);
             (orig.extent, None)
         }
         Node::Internal { height, summary, children } => {
@@ -447,7 +518,7 @@ pub(super) fn set_run_in_node(
                 acc += children[i].summary().count;
                 i += 1;
             }
-            let (old_raw, split) = set_run_in_node(&mut children[i], index - acc, target_raw, false);
+            let (old_raw, split) = set_run_in_node(&mut children[i], index - acc, target_raw, target_gen, false);
             if let Some(right_child) = split {
                 children.insert(i + 1, right_child);
                 if children.len() > MAX_INTERNAL {
@@ -483,7 +554,7 @@ pub(super) fn split_tree(node: Node, at: usize) -> (Option<Node>, Option<Node>) 
         return (Some(node), None);
     }
     match node {
-        Node::Leaf { mut runs, .. } => {
+        Node::Leaf { mut runs, mut gens, .. } => {
             let (mut acc, mut i) = (0usize, 0usize);
             while i + 1 < runs.len() && acc + runs[i].count <= at {
                 acc += runs[i].count;
@@ -491,14 +562,25 @@ pub(super) fn split_tree(node: Node, at: usize) -> (Option<Node>, Option<Node>) 
             }
             let rem = at - acc;
             if rem == 0 {
-                let right = runs.split_off(i);
-                (Some(Node::leaf(runs)), Some(Node::leaf(right)))
+                let right_runs = runs.split_off(i);
+                let right_gens = gens.split_off(i);
+                (
+                    Some(Node::leaf_with_gens(runs, gens)),
+                    Some(Node::leaf_with_gens(right_runs, right_gens)),
+                )
             } else {
-                let mut right = runs.split_off(i + 1);
                 let orig = runs[i];
+                let orig_gen = gens.get(i);
+                let mut right_runs = runs.split_off(i + 1);
+                let right_old_len = right_runs.len();
+                let mut right_gens = gens.split_off(i + 1);
                 runs[i] = Run { count: rem, extent: orig.extent };
-                right.insert(0, Run { count: orig.count - rem, extent: orig.extent });
-                (Some(Node::leaf(runs)), Some(Node::leaf(right)))
+                right_runs.insert(0, Run { count: orig.count - rem, extent: orig.extent });
+                right_gens.insert(right_old_len, 0, orig_gen);
+                (
+                    Some(Node::leaf_with_gens(runs, gens)),
+                    Some(Node::leaf_with_gens(right_runs, right_gens)),
+                )
             }
         }
         Node::Internal { height, mut children, .. } => {
@@ -526,30 +608,12 @@ enum JoinPair {
     Two(Node, Node),
 }
 
-/// Concatenates two leaves, coalescing at most the single seam entry so non-root leaves kept at
-/// `MIN_LEAF` (with uncoalesced interior neighbors) can never drop below `MIN_LEAF`.
-fn merge_leaves(mut a_runs: Vec<Run>, b_runs: Vec<Run>) -> JoinPair {
-    a_runs.reserve(b_runs.len());
-    let mut iter = b_runs.into_iter();
-    if let Some(first) = iter.next() {
-        if let Some(last) = a_runs.last_mut()
-            && last.same_extent(first)
-        {
-            last.count = checked_count_add(last.count, first.count);
-        } else {
-            a_runs.push(first);
+fn merge_leaves(a_runs: Vec<Run>, a_gens: LeafGens, b_runs: Vec<Run>, b_gens: LeafGens) -> JoinPair {
+    match merge_leaf_runs(a_runs, a_gens, b_runs, b_gens) {
+        MergedLeaf::One(lr, lg) => JoinPair::One(Node::leaf_with_gens(lr, lg)),
+        MergedLeaf::Two(lr, lg, rr, rg) => {
+            JoinPair::Two(Node::leaf_with_gens(lr, lg), Node::leaf_with_gens(rr, rg))
         }
-        a_runs.extend(iter);
-    }
-    if a_runs.len() <= MAX_LEAF {
-        JoinPair::One(Node::leaf(a_runs))
-    } else {
-        let mid = a_runs.len() / 2;
-        let right = a_runs.split_off(mid);
-        if a_runs.capacity() > MAX_LEAF {
-            a_runs.shrink_to(MAX_LEAF);
-        }
-        JoinPair::Two(Node::leaf(a_runs), Node::leaf(right))
     }
 }
 
@@ -573,7 +637,9 @@ fn split_or_wrap(height: u8, mut children: Vec<Node>) -> JoinPair {
 
 fn join_same_height(a: Node, b: Node) -> JoinPair {
     match (a, b) {
-        (Node::Leaf { runs: ar, .. }, Node::Leaf { runs: br, .. }) => merge_leaves(ar, br),
+        (Node::Leaf { runs: ar, gens: ag, .. }, Node::Leaf { runs: br, gens: bg, .. }) => {
+            merge_leaves(ar, ag, br, bg)
+        }
         (Node::Internal { height: h, children: ac, .. }, Node::Internal { children: bc, .. }) => {
             merge_internals(h, ac, bc)
         }

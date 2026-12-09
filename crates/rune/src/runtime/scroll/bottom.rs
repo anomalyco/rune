@@ -187,6 +187,7 @@ impl RuntimeCore {
     }
 
     pub(in crate::runtime) fn scroll_to_bottom(&mut self, app: &mut dyn AppDriver, requests: Vec<(String, bool)>) {
+        self.resolve_stale_virtuals_for_viewports(app, requests.iter().map(|(k, _)| k.as_str()));
         // This frame's commit may have changed the content: measure the extent first.
         self.step_scroll(0.0);
         struct BottomTarget {
@@ -271,6 +272,7 @@ impl RuntimeCore {
 
     /// `Tx::scroll_page`: each viewport moves by its requested pages.
     pub(in crate::runtime) fn scroll_pages(&mut self, app: &mut dyn AppDriver, requests: Vec<(String, i32, crate::ScrollSource)>) {
+        self.resolve_stale_virtuals_for_viewports(app, requests.iter().map(|(k, ..)| k.as_str()));
         // This frame's commit may have changed the content: measure the extent first.
         self.step_scroll(0.0);
         for (key, pages, source) in requests {
