@@ -1,4 +1,4 @@
-use super::block_hash::index_in_scopes;
+use super::block_hash::{changes_layer_structure, index_in_scopes};
 #[cfg(not(target_arch = "wasm32"))]
 use super::occlude::Occlusion;
 use super::occlude::preserves_occlusion;
@@ -369,4 +369,136 @@ fn rebind_all_and_clear_layer_cache_tags_invalidate_kept_layer_plan() {
         prepares_before_clear + 1,
         "clear_layer_cache_tags must invalidate kept layer plan",
     );
+}
+
+#[test]
+fn changes_layer_structure_ignores_same_kind_run_reclassification() {
+    let small_rect = rect(0.0, 0.0, 40.0, 30.0, [0.3, 0.6, 0.9, 1.0]);
+    let large_rect = rect(0.0, 0.0, 110.0, 50.0, [0.3, 0.6, 0.9, 1.0]);
+    assert_eq!(RunKind::of(&small_rect), RunKind::Rect);
+    assert_eq!(RunKind::of(&large_rect), RunKind::RectLarge);
+    assert!(!changes_layer_structure(&small_rect, &large_rect));
+
+    let img_small = Instance {
+        rect: [0.0, 0.0, 32.0, 32.0],
+        fill: [1.0; 4],
+        params: [0.0, KIND_IMAGE, 0.0, 0.0],
+        uv: [0.0, 0.0, 32.0, 32.0],
+        clip: NO_CLIP,
+        ..Zeroable::zeroed()
+    };
+    let img_large_general = Instance {
+        rect: [0.0, 0.0, 100.0, 100.0],
+        params: [1.0, KIND_IMAGE, 0.0, 0.0],
+        fade: [0, 0, 0, 1],
+        ..img_small
+    };
+    assert_eq!(RunKind::of(&img_small), RunKind::Image);
+    assert_eq!(RunKind::of(&img_large_general), RunKind::ImageLarge);
+    assert!(!changes_layer_structure(&img_small, &img_large_general));
+
+    let glyph_atlas = glyph(0.0, 0.0, 12.0, 16.0, [1.0; 4]);
+    let glyph_lcd = Instance { radii: [1.0, 0.0, 0.0, 0.0], params: [0.0, KIND_GLYPH, 1.0, 1.0], ..glyph_atlas };
+    let glyph_outline = Instance { radii: [0.0, 0.0, 0.0, 1.0], ..glyph_atlas };
+    assert_eq!(RunKind::of(&glyph_atlas), RunKind::AtlasGlyph);
+    assert_eq!(RunKind::of(&glyph_lcd), RunKind::LcdGlyph);
+    assert_eq!(RunKind::of(&glyph_outline), RunKind::OutlineGlyph);
+    assert!(!changes_layer_structure(&glyph_atlas, &glyph_lcd));
+    assert!(!changes_layer_structure(&glyph_atlas, &glyph_outline));
+
+    let layer_a = Instance::begin_layer([0.0, 0.0, 80.0, 60.0], NO_CLIP, LayerSpec { opacity: 0.5, ..Default::default() });
+    let layer_b = Instance::begin_layer([10.0, 10.0, 90.0, 70.0], NO_CLIP, LayerSpec { opacity: 0.8, ..Default::default() });
+    let end = Instance::end_layer();
+    let blur = Instance { rect: [0.0, 0.0, 80.0, 60.0], params: [6.0, KIND_BACKDROP_BLUR, 0.0, 1.0], clip: NO_CLIP, ..Zeroable::zeroed() };
+    let effect = Instance { rect: [0.0, 0.0, 80.0, 60.0], params: [0.0, KIND_EFFECT, 0.0, 1.0], clip: NO_CLIP, ..Zeroable::zeroed() };
+    assert!(!changes_layer_structure(&layer_a, &layer_b));
+    assert!(changes_layer_structure(&small_rect, &layer_a));
+    assert!(changes_layer_structure(&layer_a, &small_rect));
+    assert!(changes_layer_structure(&small_rect, &end));
+    assert!(changes_layer_structure(&small_rect, &blur));
+    assert!(changes_layer_structure(&small_rect, &effect));
+    assert!(changes_layer_structure(&blur, &effect));
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn rect_large_rebatch_preserves_scoped_layer_scan_while_structural_change_invalidates() {
+    let Some(gpu) = Gpu::test_headless_or_noop() else { return };
+    let (device, queue) = (&gpu.device, &gpu.queue);
+    let mut renderer = Renderer::new(device, OFFSCREEN_FORMAT);
+    let mut text = crate::text::TextSystem::new(&[], ("Inter", "Inter"));
+    let viewport = (400, 300);
+
+    let mut scene = vec![
+        rect(4.0, 4.0, 40.0, 30.0, [0.9, 0.9, 0.9, 1.0]), // 0: small rect outside layers (1200 px^2)
+        Instance::begin_layer([20.0, 20.0, 80.0, 60.0], NO_CLIP, LayerSpec { opacity: 0.5, ..Default::default() }), // 1
+        rect(24.0, 24.0, 40.0, 30.0, [0.3, 0.6, 0.9, 1.0]), // 2: small rect inside layer (1200 px^2)
+        Instance::end_layer(),                               // 3
+        rect(160.0, 20.0, 20.0, 20.0, [0.5, 0.5, 0.5, 1.0]), // 4: outside layers
+        rect(190.0, 20.0, 20.0, 20.0, [0.6, 0.6, 0.6, 1.0]), // 5: outside layers
+        rect(220.0, 20.0, 20.0, 20.0, [0.7, 0.7, 0.7, 1.0]), // 6: outside layers
+    ];
+
+    // Frame 1: initial prepare establishes scopes [(1, 3)] and small RunKind::Rect classification.
+    renderer.next_instances(1, None, &scene);
+    renderer.prepare_ui(device, queue, &mut text.atlas, &scene, viewport);
+    assert_eq!(renderer.kinds[0], RunKind::Rect);
+    assert_eq!(renderer.kinds[2], RunKind::Rect);
+    assert_eq!(renderer.layers.top_scopes_for(scene.len()), Some(&[(1, 3)][..]));
+
+    // Frame 2 (shadow diff): crossing LARGE_IMAGE_MIN_AREA (4096 px^2) inside a layer MUST
+    // rebatch draw spans to RunKind::RectLarge while keeping the scoped layer scan.
+    let runs_1 = renderer.uploads.batch_runs;
+    let prepares_1 = renderer.layers.prepares;
+    let scoped_1 = renderer.layers.scoped_scans;
+    let edges_1 = renderer.layers.plan_edges(0);
+    scene[2].rect = [24.0, 24.0, 110.0, 50.0]; // 5500 px^2 >= 4096
+    renderer.next_instances(2, None, &scene);
+    renderer.prepare_ui(device, queue, &mut text.atlas, &scene, viewport);
+    assert_eq!(renderer.uploads.batch_runs, runs_1 + 1, "crossing 4096 px^2 must trigger draw rebatch");
+    assert_eq!(renderer.kinds[2], RunKind::RectLarge);
+    assert_eq!(renderer.layers.prepares, prepares_1 + 1, "in-layer resize must re-plan layers");
+    assert_eq!(renderer.layers.scoped_scans, scoped_1 + 1, "RectLarge rebatch must preserve scoped layer scan");
+    assert!(renderer.layers.plan_edges(0)[2] > edges_1[2], "layer bounds must expand with resized child");
+
+    // Frame 3 (shadow diff): crossing 4096 px^2 outside all layer scopes MUST rebatch draw spans
+    // while still skipping prepare_layers altogether.
+    let runs_2 = renderer.uploads.batch_runs;
+    let prepares_2 = renderer.layers.prepares;
+    scene[0].rect = [4.0, 4.0, 100.0, 60.0]; // 6000 px^2 >= 4096
+    renderer.next_instances(3, None, &scene);
+    renderer.prepare_ui(device, queue, &mut text.atlas, &scene, viewport);
+    assert_eq!(renderer.uploads.batch_runs, runs_2 + 1, "out-of-layer RectLarge transition must rebatch");
+    assert_eq!(renderer.kinds[0], RunKind::RectLarge);
+    assert_eq!(renderer.layers.prepares, prepares_2, "out-of-layer RectLarge transition must skip prepare_layers");
+
+    // Frame 4 (patched loop path): shrinking the in-layer rect back below 4096 px^2 MUST rebatch
+    // to RunKind::Rect while still using the scoped layer scan.
+    let runs_3 = renderer.uploads.batch_runs;
+    let prepares_3 = renderer.layers.prepares;
+    let scoped_3 = renderer.layers.scoped_scans;
+    scene[2].rect = [24.0, 24.0, 40.0, 30.0]; // 1200 px^2 < 4096
+    renderer.next_instances(3, Some(vec![2]), &scene);
+    renderer.prepare_ui(device, queue, &mut text.atlas, &scene, viewport);
+    assert_eq!(renderer.uploads.batch_runs, runs_3 + 1, "patched RectLarge->Rect must rebatch");
+    assert_eq!(renderer.kinds[2], RunKind::Rect);
+    assert_eq!(renderer.layers.prepares, prepares_3 + 1, "patched in-layer edit must re-plan layers");
+    assert_eq!(renderer.layers.scoped_scans, scoped_3 + 1, "patched RunKind change must preserve scoped scan");
+
+    // Frame 5 (same-length structural change alongside an in-layer RectLarge transition in the
+    // same diff span): adding a new Layer/LayerEnd pair MUST force a full layer scan even though
+    // slot 2 already set rebatch, invalidate_occlusion, and layers_touched.
+    let runs_4 = renderer.uploads.batch_runs;
+    let prepares_4 = renderer.layers.prepares;
+    let scoped_4 = renderer.layers.scoped_scans;
+    scene[2].rect = [24.0, 24.0, 110.0, 50.0];
+    scene[4] = Instance::begin_layer([180.0, 16.0, 40.0, 30.0], NO_CLIP, LayerSpec { opacity: 0.6, ..Default::default() });
+    scene[6] = Instance::end_layer();
+    renderer.next_instances(4, None, &scene);
+    renderer.prepare_ui(device, queue, &mut text.atlas, &scene, viewport);
+    assert_eq!(renderer.uploads.batch_runs, runs_4 + 1, "structural layer change must rebatch");
+    assert_eq!(renderer.kinds[2], RunKind::RectLarge);
+    assert_eq!(renderer.layers.prepares, prepares_4 + 1, "structural layer change must re-plan layers");
+    assert_eq!(renderer.layers.scoped_scans, scoped_4, "structural layer change must force full scan");
+    assert_eq!(renderer.layers.top_scopes_for(scene.len()), Some(&[(1, 3), (4, 6)][..]));
 }
