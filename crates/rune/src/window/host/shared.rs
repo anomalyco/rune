@@ -53,7 +53,7 @@ pub(super) fn take_shared_frame_config<S: 'static>(
             hook: Box::new(move |e: crate::FrameObservation<'_>| f(e)),
         }
     });
-    let observability = crate::frame::stage::HostObservability::new(
+    let observability = crate::frame::stage::new_host_observability(
         crate::frame::stage::WindowObservability {
             on_frame_stage,
             on_frame_observation,

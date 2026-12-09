@@ -123,6 +123,6 @@ fn wgpu_current_surface_texture_misses_map_to_expected_frame_skip() {
     ];
     for (status, expected) in cases {
         let missed = Missed::of(status).expect_err("expected miss");
-        assert_eq!(FrameSkip::from_missed(missed), expected);
+        assert_eq!(crate::frame::encoded::skip_from_missed(missed), expected);
     }
 }

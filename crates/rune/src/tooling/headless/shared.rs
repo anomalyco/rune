@@ -58,7 +58,7 @@ impl HostedWindow {
             .on_frame_encoded
             .take()
             .map(|mut f| Box::new(move |e: &crate::FrameEncoded| f(e)) as crate::frame::encoded::OnFrameEncoded);
-        let observability = crate::frame::stage::HostObservability::new(
+        let observability = crate::frame::stage::new_host_observability(
             crate::frame::stage::WindowObservability {
                 on_frame_stage,
                 on_frame_observation,

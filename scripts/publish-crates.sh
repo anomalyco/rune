@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# Stage, package, verify, and (optionally) publish Rune's 17-crate development build
-# (`rune-ui` plus sixteen `rune-ui-*` internal crates) to crates.io without modifying any
+# Stage, package, verify, and (optionally) publish Rune's 18-crate development build
+# (`rune-ui` plus seventeen `rune-ui-*` internal crates) to crates.io without modifying any
 # committed manifest in the repository.
 #
 # Usage:
@@ -18,8 +18,8 @@ usage() {
 Usage: scripts/publish-crates.sh --version <semver> [options]
 
 Stages a clean git archive of <rev> outside the repository, rewrites only the
-staged manifests for the 17-crate core closure (rune-ui + sixteen rune-ui-*
-internal crates), scans for public-repo hygiene and secrets, packages all 17
+staged manifests for the 18-crate core closure (rune-ui + seventeen rune-ui-*
+internal crates), scans for public-repo hygiene and secrets, packages all 18
 .crate archives in dependency order, verifies an isolated unpacked consumer
 build, and publishes only when --publish is explicitly passed.
 
@@ -157,7 +157,7 @@ fi
 CARGO_TARGET_HOST="$(to_host_path "$TARGET_DIR")"
 export CARGO_TARGET_DIR="$CARGO_TARGET_HOST"
 
-# 17-crate minimal core closure in topological publish order:
+# 18-crate minimal core closure in topological publish order:
 #   folder|repo_package|published_name|lib_name|license
 CRATES=(
   "crates/rune-motion|rune-motion|rune-ui-motion|rune_ui_motion|MIT"
@@ -168,6 +168,7 @@ CRATES=(
   "vendor/tiny-skia-path|rune-tiny-skia-path|rune-ui-tiny-skia-path|rune_ui_tiny_skia_path|BSD-3-Clause"
   "crates/rune-core|rune-core|rune-ui-core|rune_ui_core|MIT"
   "crates/rune-paint|rune-paint|rune-ui-paint|rune_ui_paint|MIT"
+  "crates/rune-present|rune-present|rune-ui-present|rune_ui_present|MIT"
   "crates/rune-gpu|rune-gpu|rune-ui-gpu|rune_ui_gpu|MIT"
   "crates/rune-image|rune-image|rune-ui-image|rune_ui_image|MIT"
   "crates/rune-spell|rune-spell|rune-ui-spell|rune_ui_spell|MIT"

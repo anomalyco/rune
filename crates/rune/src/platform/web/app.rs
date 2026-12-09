@@ -324,7 +324,7 @@ impl<S: 'static> TypedWebApp<S> {
         let test_id_attribute = app.runtime.test_id_attribute.clone();
         Box::new(move |fonts, viewport, env, wake, live_wake| {
             app.spec.fonts = with_fonts(app.spec.fonts, fonts);
-            let observability = crate::frame::stage::HostObservability::new(app.observability.take(), window_key.as_deref());
+            let observability = crate::frame::stage::new_host_observability(app.observability.take(), window_key.as_deref());
             #[cfg(debug_assertions)]
             let restored = restore_key.as_deref().and_then(super::dev_state::take_stored);
             #[cfg(debug_assertions)]

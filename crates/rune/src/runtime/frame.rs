@@ -619,12 +619,12 @@ impl RuntimeCore {
         self.stats.shaped = self.text.shaped - shaped0;
         let (memo_hits1, memo_misses1) = self.commit.memo_counts();
         let (paint_hits, paint_misses) = self.paint.keep_frame_counts();
-        self.frame.cache_counts = crate::FrameCacheCounts {
-            memo_hits: memo_hits1.saturating_sub(memo_hits0).min(u64::from(u32::MAX)) as u32,
-            memo_misses: memo_misses1.saturating_sub(memo_misses0).min(u64::from(u32::MAX)) as u32,
+        self.frame.cache_counts = crate::FrameCacheCounts::new(
+            memo_hits1.saturating_sub(memo_hits0).min(u64::from(u32::MAX)) as u32,
+            memo_misses1.saturating_sub(memo_misses0).min(u64::from(u32::MAX)) as u32,
             paint_hits,
             paint_misses,
-        };
+        );
         let filling = self.virtual_filling();
         if live_animating { self.motion.add_anim_sources(AnimSource::LIVE); }
         if self.time_scale <= 0.0 { self.motion.set_anim_sources(0); }

@@ -24,7 +24,7 @@ fn unset_hooks_are_none_and_do_not_activate_stage_tracking() {
     assert!(win.app.observability.on_window_key.is_none());
     assert!(win.app.observability.on_window_focus.is_none());
 
-    let mut obs = HostObservability::new(WindowObservability::default(), Some("plain"));
+    let mut obs = new_host_observability(WindowObservability::default(), Some("plain"));
     assert!(!obs.wants_stages());
     assert!(!active());
     {
@@ -51,7 +51,7 @@ fn window_spec_inherits_and_overrides_observability_hooks() {
             .on_window_key(move |_| a2.borrow_mut().push("app-key"))
             .on_window_focus(move |_| a3.borrow_mut().push("app-focus")),
     );
-    let mut obs1 = HostObservability::new(w1.app.observability.take(), Some("main"));
+    let mut obs1 = new_host_observability(w1.app.observability.take(), Some("main"));
     {
         let _s = obs1.scope_stages(Some(0));
         emit(FrameStage::Acquire, StageBoundary::Begin);
@@ -74,7 +74,7 @@ fn window_spec_inherits_and_overrides_observability_hooks() {
     .on_frame_stage(move |_| b1.borrow_mut().push("win-stage"))
     .on_window_key(move |_| b2.borrow_mut().push("win-key"))
     .on_window_focus(move |_| b3.borrow_mut().push("win-focus"));
-    let mut obs2 = HostObservability::new(w2.app.observability.take(), Some("inspector"));
+    let mut obs2 = new_host_observability(w2.app.observability.take(), Some("inspector"));
     {
         let _s = obs2.scope_stages(Some(0));
         emit(FrameStage::Acquire, StageBoundary::Begin);
@@ -93,7 +93,7 @@ fn window_key_and_focus_report_non_sensitive_metadata_and_timestamps() {
     let mut app = App::new(spec())
         .on_window_key(move |e| k_sink.borrow_mut().push(e.clone()))
         .on_window_focus(move |e| f_sink.borrow_mut().push(e.clone()));
-    let mut obs = HostObservability::new(app.observability.take(), Some("editor"));
+    let mut obs = new_host_observability(app.observability.take(), Some("editor"));
 
     let os_time = crate::time::now();
     obs.report_key(true, false, true, Some(os_time));
@@ -127,7 +127,7 @@ fn stage_guards_nest_cleanly_guard_reentrancy_and_recover_from_panic() {
         // Re-entering emit from inside the callback must be ignored, never double-borrow or recurse.
         emit(FrameStage::Submit, StageBoundary::Begin);
     });
-    let obs = HostObservability::new(app.observability.take(), Some("main"));
+    let obs = new_host_observability(app.observability.take(), Some("main"));
 
     {
         let _scope = obs.scope_stages(Some(7));
@@ -187,7 +187,7 @@ fn stage_seq_correlates_with_frame_encoded_and_closes_before_encoded_fires() {
     let mut app = App::new(spec()).on_frame_stage(move |e| {
         s_log.borrow_mut().push(format!("stage:{:?}:{:?}:{:?}", e.stage(), e.boundary(), e.seq()));
     });
-    let obs = HostObservability::new(app.observability.take(), Some("main"));
+    let obs = new_host_observability(app.observability.take(), Some("main"));
     let enc_hook: OnFrameEncoded = Box::new(move |f| {
         e_log.borrow_mut().push(format!("encoded:{:?}:{}", f.outcome(), f.seq()));
     });
@@ -255,7 +255,7 @@ fn runtime_frame_text_warm_glyph_atlas_and_system_fallback_emit_balanced_stages(
     let events = Rc::new(RefCell::new(Vec::<FrameStageEvent>::new()));
     let sink = events.clone();
     let mut app = App::new(spec()).on_frame_stage(move |e| sink.borrow_mut().push(e.clone()));
-    let obs = HostObservability::new(app.observability.take(), Some("main"));
+    let obs = new_host_observability(app.observability.take(), Some("main"));
 
     // 1. Startup TextSystem construction emits TextWarm with seq == None.
     let mut rt = {
@@ -416,9 +416,10 @@ fn frame_gate_samples_once_per_attempt_and_never_splits_begin_end_pairs() {
         crate::FrameObservation::Interrupted => {
             sink.borrow_mut().push("I".into());
         }
+        _ => {}
     });
 
-    let obs = HostObservability::new(app.observability.take(), Some("main"));
+    let obs = new_host_observability(app.observability.take(), Some("main"));
     let mut reports = FrameReports::with_observability(None, obs.wants_stages(), obs.observation_slot(), Some("main"));
 
     // Frame 0 starts enabled; gate flips OFF inside Runtime::Begin, yet Frame 0 finishes whole.
@@ -487,14 +488,15 @@ fn nested_disabled_window_masks_outer_sink_notifies_interrupted_once_and_restore
         crate::FrameObservation::Stage(e) => o_sink.borrow_mut().push(format!("{:?}:{:?}", e.stage(), e.boundary())),
         crate::FrameObservation::Interrupted => o_sink.borrow_mut().push("Interrupted".into()),
         crate::FrameObservation::Encoded(_) => {}
+        _ => {}
     });
     let i_sink = inner_seen.clone();
     let mut inner_app = App::new(spec()).on_frame_stage_when(inner_gate.clone(), move |e| {
         i_sink.borrow_mut().push(format!("{:?}:{:?}", e.stage(), e.boundary()));
     });
 
-    let outer_obs = HostObservability::new(outer_app.observability.take(), Some("win"));
-    let inner_obs = HostObservability::new(inner_app.observability.take(), Some("win"));
+    let outer_obs = new_host_observability(outer_app.observability.take(), Some("win"));
+    let inner_obs = new_host_observability(inner_app.observability.take(), Some("win"));
     let mut outer_reports = FrameReports::with_observability(None, outer_obs.wants_stages(), outer_obs.observation_slot(), Some("win"));
     let mut inner_reports = FrameReports::with_observability(None, inner_obs.wants_stages(), None, Some("win"));
 
@@ -527,7 +529,7 @@ fn nested_disabled_window_masks_outer_sink_notifies_interrupted_once_and_restore
 
     // Disabled outer -> enabled inner works cleanly without leaking.
     inner_gate.set_enabled(true);
-    let disabled_outer = HostObservability::new(WindowObservability::default(), Some("plain"));
+    let disabled_outer = new_host_observability(WindowObservability::default(), Some("plain"));
     {
         let _outer = disabled_outer.scope_stages(Some(0));
         assert!(!active());
@@ -557,7 +559,7 @@ fn same_window_redraw_inside_none_event_turn_rebinds_seq_and_shares_single_times
             }
         });
 
-    let obs = HostObservability::new(app.observability.take(), Some("main"));
+    let obs = new_host_observability(app.observability.take(), Some("main"));
     let mut reports = FrameReports::with_observability(None, obs.wants_stages(), obs.observation_slot(), Some("main"));
 
     {
@@ -600,7 +602,7 @@ fn legacy_encoded_stays_active_when_observation_gate_is_off_and_shared_spec_is_s
                 o_ref.borrow_mut().push(f.seq());
             }
         });
-    let obs = HostObservability::new(app.observability.take(), Some("main"));
+    let obs = new_host_observability(app.observability.take(), Some("main"));
     let mut reports = FrameReports::with_observability(
         app.on_frame_encoded.take(),
         obs.wants_stages(),
@@ -650,9 +652,10 @@ fn synchronous_redraw_nested_inside_none_scope_delivers_both_stages_and_encoded(
         crate::FrameObservation::Interrupted => {
             sink.borrow_mut().push("I".into());
         }
+        _ => {}
     });
 
-    let obs = HostObservability::new(app.observability.take(), Some("main"));
+    let obs = new_host_observability(app.observability.take(), Some("main"));
     let mut reports = FrameReports::with_observability(None, obs.wants_stages(), obs.observation_slot(), Some("main"));
 
     // Outer event-turn scope (`seq == None`) encloses a synchronous resize redraw (`seq == Some(0)`).

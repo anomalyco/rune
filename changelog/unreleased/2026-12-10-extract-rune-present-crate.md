@@ -1,0 +1,1 @@
+- Extracted standalone `#![forbid(unsafe_code)]` `rune-present` workspace crate for independent presentation, retained-layer composition, frame timing/observability, and display-link/iOS/frame-cap pacing state machines, removing 14,473 net non-test lines from `rune` while preserving all public `rune::present` and root re-exports identically.

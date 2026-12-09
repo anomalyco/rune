@@ -4396,6 +4396,7 @@ dependencies = [
  "rune-media",
  "rune-motion",
  "rune-paint",
+ "rune-present",
  "rune-preview",
  "rune-spell",
  "rune-staging",
@@ -4738,6 +4739,18 @@ dependencies = [
  "procwatch",
  "rune",
  "rune-perf",
+]
+
+[[package]]
+name = "rune-present"
+version = "0.0.1"
+dependencies = [
+ "bytemuck",
+ "procwatch",
+ "rune-core",
+ "rune-motion",
+ "rune-paint",
+ "rustc-hash 2.1.3",
 ]
 
 [[package]]

@@ -1,0 +1,17 @@
+[package]
+name = "rune-present"
+version = "0.0.1"
+edition.workspace = true
+license.workspace = true
+description = "Zero-GPU, zero-windowing independent presentation engine, retained-layer composition bridge, and frame-timing/pacing state machines for Rune."
+
+[dependencies]
+bytemuck = { workspace = true }
+procwatch = { workspace = true }
+rune-core = { workspace = true }
+rune-motion = { workspace = true }
+rune-paint = { workspace = true }
+rustc-hash = { workspace = true }
+
+[lints]
+workspace = true

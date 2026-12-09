@@ -157,7 +157,7 @@ impl HostedWindow {
         );
         let on_ready = app.on_ready.take().filter(|_| args.realtime || args.headless_inspect_socket());
         let on_frame_encoded = app.on_frame_encoded.take();
-        let observability = crate::frame::stage::HostObservability::new(app.observability.take(), Some(&key));
+        let observability = crate::frame::stage::new_host_observability(app.observability.take(), Some(&key));
         let on_services = std::mem::take(&mut app.on_services);
         let settle_ready = app.settle_ready.take();
         let (playground, attach_playground) = (app.playground.take(), app.attach_playground);

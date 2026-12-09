@@ -160,7 +160,7 @@ pub(in crate::platform::web) fn pending_from_shared<S: 'static>(
             menus,
             shortcuts,
             fonts: spec_fonts,
-            observability: crate::frame::stage::HostObservability::new(Default::default(), None),
+            observability: crate::frame::stage::new_host_observability(Default::default(), None),
         }
     });
     PendingIsland {

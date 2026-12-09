@@ -3,6 +3,7 @@
 //! off-screen `LayerHook` plumbing.
 
 use std::cell::RefCell;
+use crate::time::Instant;
 use std::rc::Rc;
 use std::sync::{Arc, Mutex};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
