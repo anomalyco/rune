@@ -5,7 +5,8 @@
 # VoiceOver doesn't know, so VoiceOver's rotor and VO-Command-H found no heading; ScrollView as
 # AppKit's AXScrollArea (NSAccessibilityScrollAreaRole) instead of AXUnknown; aria_current as
 # AXARIACurrent for VoiceOver; custom accessibility actions as NSAccessibilityCustomAction
-# (VoiceOver's Actions rotor); and accessibility
+# (VoiceOver's Actions rotor); outline and table row AXIndex, AXDisclosureLevel, AXDisclosing,
+# AXExpanded, AXVisibleRows and AXRowExpanded/AXRowCollapsed notifications; and accessibility
 # children, focus and hit test reading the adapter's state only on the main thread, since AppKit
 # calls them from a background thread while the process queries itself and the main thread may hold
 # that borrow, which raced or aborted; and those three methods keeping visible native AppKit

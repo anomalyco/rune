@@ -176,3 +176,115 @@ fn macos_material_host_hides_backdrop_views_from_accessibility() {
         );
     }
 }
+
+const MACOS_EVENT_RS: &str = include_str!("../../../../vendor/accesskit_macos/src/event.rs");
+
+#[test]
+fn outline_treegrid_and_disclosure_emit_accesskit_state_for_macos_ax_attributes() {
+    fn view(_: &(), _: &mut Cx<()>) -> El {
+        col().size(400.0, 320.0)
+            .child(
+                col().key("files").role("tree").label("Files")
+                    .child(
+                        row().key("dir-open").role("treeitem").label("src")
+                            .level(1).expanded(true).focusable(true)
+                            .on_press(|_: &mut ()| {})
+                            .size(200.0, 24.0),
+                    )
+                    .child(
+                        row().key("file-leaf").role("treeitem").label("main.rs")
+                            .level(2).focusable(true)
+                            .size(200.0, 24.0),
+                    )
+                    .child(
+                        row().key("dir-closed").role("treeitem").label("tests")
+                            .level(1).expanded(false).focusable(true)
+                            .on_press(|_: &mut ()| {})
+                            .size(200.0, 24.0),
+                    ),
+            )
+            .child(
+                row().key("toggle").role("button").label("Details")
+                    .expanded(true).focusable(true)
+                    .on_press(|_: &mut ()| {})
+                    .size(120.0, 24.0),
+            )
+    }
+
+    let mut rt = Runtime::new((), view, (400.0, 320.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+    let tree = rt.accessibility_tree();
+
+    let by_key = |key: &str| {
+        tree.nodes
+            .iter()
+            .find(|(_, n)| n.author_id() == Some(key))
+            .map(|(_, n)| n)
+            .unwrap_or_else(|| panic!("missing a11y node {key}"))
+    };
+
+    assert_eq!(by_key("files").role(), Role::Tree);
+
+    let open = by_key("dir-open");
+    assert_eq!(open.role(), Role::TreeItem);
+    assert_eq!(open.level(), Some(0), "level(1) encodes as 0-based 0 for AXDisclosureLevel");
+    assert_eq!(open.is_expanded(), Some(true));
+    assert!(open.supports_action(Ak::Collapse));
+
+    let leaf = by_key("file-leaf");
+    assert_eq!(leaf.role(), Role::TreeItem);
+    assert_eq!(leaf.level(), Some(1), "level(2) encodes as 0-based 1 for AXDisclosureLevel");
+    assert_eq!(leaf.is_expanded(), None);
+
+    let closed = by_key("dir-closed");
+    assert_eq!(closed.role(), Role::TreeItem);
+    assert_eq!(closed.level(), Some(0));
+    assert_eq!(closed.is_expanded(), Some(false));
+    assert!(closed.supports_action(Ak::Expand));
+
+    let toggle = by_key("toggle");
+    assert_eq!(toggle.role(), Role::Button);
+    assert_eq!(toggle.is_expanded(), Some(true));
+}
+
+#[test]
+fn vendored_accesskit_macos_exposes_outline_row_ax_attributes_and_patch_preserves_them() {
+    for snippet in [
+        "#[method(accessibilityIndex)]",
+        "#[method(accessibilityDisclosureLevel)]",
+        "#[method(isAccessibilityDisclosed)]",
+        "#[method(setAccessibilityDisclosed:)]",
+        "#[method(isAccessibilityExpanded)]",
+        "#[method_id(accessibilityVisibleRows)]",
+        "if selector == sel!(accessibilityIndex)",
+        "if selector == sel!(accessibilityDisclosureLevel)",
+        "if selector == sel!(isAccessibilityDisclosed)",
+        "if selector == sel!(setAccessibilityDisclosed:)",
+        "if selector == sel!(isAccessibilityExpanded)",
+        "if selector == sel!(accessibilityVisibleRows)",
+    ] {
+        assert!(
+            MACOS_NODE_RS.contains(snippet),
+            "vendor/accesskit_macos/src/node.rs must include {snippet}"
+        );
+        assert!(
+            MACOS_PATCH.contains(&format!("+{snippet}"))
+                || MACOS_PATCH.contains(snippet),
+            "vendor/accesskit_macos.patch must preserve {snippet}"
+        );
+    }
+
+    for notif in [
+        "NSAccessibilityRowExpandedNotification",
+        "NSAccessibilityRowCollapsedNotification",
+    ] {
+        assert!(
+            MACOS_EVENT_RS.contains(notif),
+            "vendor/accesskit_macos/src/event.rs must post {notif}"
+        );
+        assert!(
+            MACOS_PATCH.contains(notif),
+            "vendor/accesskit_macos.patch must preserve {notif}"
+        );
+    }
+}
