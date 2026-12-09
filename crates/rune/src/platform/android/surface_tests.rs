@@ -637,6 +637,7 @@ fn select_android_gpu_and_surface_configured_keeps_healthy_vulkan_and_reports_al
 
     // Both Vulkan and GL configure failures report both errors and leave zero active surfaces.
     let active = std::rc::Rc::new(std::cell::Cell::new(0usize));
+    #[derive(Debug)]
     struct ActiveGuard(std::rc::Rc<std::cell::Cell<usize>>);
     impl Drop for ActiveGuard {
         fn drop(&mut self) {
