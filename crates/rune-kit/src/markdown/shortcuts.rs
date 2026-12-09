@@ -588,10 +588,11 @@ impl Renderer<'_> {
         }
         let code_ranges = self.code_link_ranges(resolved);
         let mut out = Vec::new();
-        for &(a, b, st) in &resolved.spans {
-            if st != Style::Code || a >= b {
+        for &(a32, b32, st) in &resolved.spans {
+            if st != Style::Code || a32 >= b32 {
                 continue;
             }
+            let (a, b) = (a32 as usize, b32 as usize);
             if resolved.links.iter().any(|&(la, lb, _)| la <= a && b <= lb)
                 || self.code_link_color_in(a, b, &code_ranges, &resolved.links).is_some()
             {
@@ -600,13 +601,13 @@ impl Renderer<'_> {
             let lead_pad = resolved
                 .spans
                 .iter()
-                .find(|s| s.2 == Style::CodePad && s.1 == a)
-                .map(|s| s.0..s.1);
+                .find(|s| s.2 == Style::CodePad && s.1 == a32)
+                .map(|s| s.0 as usize..s.1 as usize);
             let trail_pad = resolved
                 .spans
                 .iter()
-                .find(|s| s.2 == Style::CodePad && s.0 == b)
-                .map(|s| s.0..s.1);
+                .find(|s| s.2 == Style::CodePad && s.0 == b32)
+                .map(|s| s.0 as usize..s.1 as usize);
             // While streaming, an unclosed trailing code span has its closing pad stripped by
             // `stream::drop_closing_pad`; wait for the closing backtick so a span like
             // `` `⌘⇧K › Composer chrome` `` never flashes as keycaps mid-token.
@@ -659,7 +660,7 @@ impl Renderer<'_> {
             let struck = resolved
                 .spans
                 .iter()
-                .any(|&(sa, sb, st)| st == Style::Strike && sa < hit.code_range.end && hit.code_range.start < sb);
+                .any(|&(sa, sb, st)| st == Style::Strike && (sa as usize) < hit.code_range.end && hit.code_range.start < (sb as usize));
 
             let box_w = chord_box_width(&hit.strokes, g);
             let slot = InlineBox::new(box_w, g.side).align(InlineAlign::TextCenter);

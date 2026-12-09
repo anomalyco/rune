@@ -181,12 +181,12 @@ fn tail_para_closed_distinguishes_open_continuations_from_blank_lines() {
         assert!(tail_para_closed(src, map, quoted), "expected closed tail for {src:?} (quoted={quoted})");
     }
 
-    let synthetic = SpanMap(vec![(0..11, 0..11)], Box::new([]));
+    let synthetic = SpanMap::from_ranges(vec![(0..11, 0..11)]);
     assert!(!tail_para_closed("Hello world\n>\n", Some(&synthetic), false));
     assert!(!tail_para_closed("Hello world\n\n", None, false));
     assert!(!tail_para_closed("Hello world\n\n", Some(&SpanMap::default()), false));
-    assert!(!tail_para_closed("hi", Some(&SpanMap(vec![(0..99, 0..2)], Box::new([]))), false));
-    assert!(!tail_para_closed("é\n\n", Some(&SpanMap(vec![(0..1, 0..1)], Box::new([]))), false));
+    assert!(!tail_para_closed("hi", Some(&SpanMap::from_ranges(vec![(0..99, 0..2)])), false));
+    assert!(!tail_para_closed("é\n\n", Some(&SpanMap::from_ranges(vec![(0..1, 0..1)])), false));
 }
 
 #[test]

@@ -149,10 +149,23 @@ pub enum Style {
 #[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
 pub struct Inline {
     pub text: String,
-    /// Byte ranges into `text`.
-    pub spans: Vec<(usize, usize, Style)>,
+    /// Packed `u32` byte ranges into `text` (`12 B/entry` vs `24 B/entry` on 64-bit targets).
+    pub spans: Vec<(u32, u32, Style)>,
     /// Byte ranges into `text` and the destination of each link.
     pub links: Vec<(usize, usize, String)>,
+}
+
+const _: () = assert!(std::mem::size_of::<(u32, u32, Style)>() == 12);
+
+/// Pushes a styled byte range onto `spans`, returning `false` without pushing if either offset
+/// exceeds `u32::MAX`.
+#[inline]
+pub(super) fn push_span(spans: &mut Vec<(u32, u32, Style)>, start: usize, end: usize, style: Style) -> bool {
+    let (Ok(a), Ok(b)) = (u32::try_from(start), u32::try_from(end)) else {
+        return false;
+    };
+    spans.push((a, b, style));
+    true
 }
 
 /// A block of the parsed document.

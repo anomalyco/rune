@@ -49,7 +49,7 @@ pub(super) fn shortcodes(inl: &Inline) -> Vec<(Range<usize>, &str)> {
     let s = inl.text.as_bytes();
     let name_byte = |b: u8| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'+' | b'-');
     let skip = |a: usize, b: usize| {
-        inl.spans.iter().any(|&(x, y, st)| matches!(st, Style::Code | Style::CodePad | Style::Math) && x < b && a < y)
+        inl.spans.iter().any(|&(x, y, st)| matches!(st, Style::Code | Style::CodePad | Style::Math) && (x as usize) < b && a < (y as usize))
             || inl.links.iter().any(|(x, y, url)| *x < b && a < *y && bidi::shows_address(inl, *x, *y, url))
     };
     let mut out = Vec::new();

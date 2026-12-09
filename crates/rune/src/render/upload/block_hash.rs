@@ -1,0 +1,265 @@
+//! Per-block content and batch-key digests and incremental instance-buffer diffing.
+//!
+//! Active UI frames stay in `Baseline::Shadow` (zero block hashing per frame; exact per-instance
+//! spans and `Damage`/`arm_loop` baselines). When transitioning to visible idle rest or non-UI
+//! uploads, replacing the `Vec<Instance>` (`128 B/instance`) CPU shadow with one 24-byte
+//! [`BlockDigest`] per [`BLOCK`] (64) instances cuts retained tracking from multi-megabyte
+//! shadows to a few kilobytes (`0.375 B/instance`) while preserving partial GPU uploads and
+//! exact rebatch detection.
+
+use bytemuck::Zeroable;
+use rune_staging::Staging;
+
+use super::{INSTANCE_WORDS, Instance, Kind, image_fast};
+
+/// Instances compared or hashed as one upload block (`64 * 128 B = 8 KiB`).
+pub(super) const BLOCK: usize = 64;
+
+/// 128-bit content hash plus 64-bit batch-key hash for one [`BLOCK`]-sized slice of instances.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) struct BlockDigest {
+    /// 128-bit digest of the block's raw bytes and length.
+    pub(super) bytes: [u64; 2],
+    /// 64-bit digest of the block's batch-relevant fields (`kind`, bound atlas page, LCD glyph flag).
+    pub(super) batch: u64,
+}
+
+impl BlockDigest {
+    pub(super) const ZERO: Self = Self { bytes: [0, 0], batch: 0 };
+}
+
+const _: () = {
+    assert!(std::mem::size_of::<BlockDigest>() == 24);
+    assert!(INSTANCE_WORDS % 4 == 0);
+};
+
+#[inline]
+fn mix64(mut x: u64, k: u64) -> u64 {
+    x = x.wrapping_mul(k);
+    x ^ (x >> 31)
+}
+
+/// 128-bit content digest over `block`'s raw bytes and length.
+///
+/// Reads `u32` words (matching `Instance`'s 4-byte alignment) so any validly aligned
+/// `&[Instance]` hashes with zero `unsafe`.
+pub(super) fn hash_block_bytes(block: &[Instance]) -> [u64; 2] {
+    const K0: u64 = 0x9E37_79B9_7F4A_7C15;
+    const K1: u64 = 0xBF58_476D_1CE4_E5B9;
+    const K2: u64 = 0x94D0_49BB_1331_11EB;
+    const K3: u64 = 0xA076_1D64_78BD_642F;
+
+    let len = block.len() as u64;
+    let mut h0 = len.wrapping_mul(K0) ^ 0x243F_6A88_85A3_08D3;
+    let mut h1 = len.wrapping_mul(K1) ^ 0x1319_8A2E_0370_7344;
+
+    let words = bytemuck::cast_slice::<Instance, [u32; INSTANCE_WORDS]>(block);
+    for inst in words {
+        let mut i = 0;
+        while i < INSTANCE_WORDS {
+            let w0 = u64::from(inst[i]) | (u64::from(inst[i + 1]) << 32);
+            let w1 = u64::from(inst[i + 2]) | (u64::from(inst[i + 3]) << 32);
+            h0 = mix64(h0 ^ w0.wrapping_mul(K2), K0).rotate_left(27).wrapping_add(h1);
+            h1 = mix64(h1 ^ w1.wrapping_mul(K3), K1).rotate_left(31).wrapping_add(h0);
+            i += 4;
+        }
+    }
+
+    h0 = mix64(h0 ^ h1.rotate_left(29), K2);
+    h1 = mix64(h1 ^ h0.rotate_left(33), K3);
+    [h0, h1]
+}
+
+/// 64-bit digest of the fields `Renderer::batch` inspects (`kind`, bound image/glyph atlas page,
+/// and LCD glyph pipeline mode). Changes to position, colour, clip, or grayscale glyph rotation
+/// leave this digest unchanged so existing draw batches stay valid.
+pub(super) fn hash_block_batch(block: &[Instance]) -> u64 {
+    const K0: u64 = 0x9E37_79B9_7F4A_7C15;
+    const K1: u64 = 0xBF58_476D_1CE4_E5B9;
+    const K2: u64 = 0x94D0_49BB_1331_11EB;
+
+    let mut h = (block.len() as u64).wrapping_mul(K0) ^ 0x517C_C1B7_2722_0A95;
+    for inst in block {
+        let kind_bits = inst.params[1].to_bits();
+        let (page_bits, lcd_bit) = match inst.kind() {
+            Some(Kind::Image) => (inst.params[0].to_bits(), 0u32),
+            Some(Kind::Glyph) => (inst.params[2].to_bits(), u32::from(inst.is_lcd_glyph())),
+            _ => (0u32, 0u32),
+        };
+        let packed = u64::from(kind_bits) | (u64::from(page_bits) << 32);
+        h = mix64(h ^ packed.wrapping_mul(K1) ^ u64::from(lcd_bit).wrapping_mul(K2), K0).rotate_left(19);
+    }
+    mix64(h, K2)
+}
+
+#[inline]
+pub(super) fn digest_block(block: &[Instance]) -> BlockDigest {
+    BlockDigest { bytes: hash_block_bytes(block), batch: hash_block_batch(block) }
+}
+
+/// Computes exact-capacity per-[`BLOCK`] digests once when transitioning out of `Baseline::Shadow`.
+pub(super) fn digest_all(instances: &[Instance]) -> Vec<BlockDigest> {
+    let blocks = instances.len().div_ceil(BLOCK);
+    let mut digests = Vec::with_capacity(blocks);
+    for b in 0..blocks {
+        let start = b * BLOCK;
+        let end = (start + BLOCK).min(instances.len());
+        digests.push(digest_block(&instances[start..end]));
+    }
+    digests
+}
+
+/// Whether two equally long instance lists hold the same bytes. Folds over words into one
+/// accumulator per word of an instance, which vectorizes, at about half the cost of a `memcmp`.
+/// Words are `u32`, `Instance`'s own alignment, so any list casts.
+pub(super) fn same(a: &[Instance], b: &[Instance]) -> bool {
+    let words = |l| bytemuck::cast_slice::<Instance, [u32; INSTANCE_WORDS]>(l);
+    let mut acc = [0u32; INSTANCE_WORDS];
+    for (x, y) in words(a).iter().zip(words(b)) {
+        for j in 0..INSTANCE_WORDS { acc[j] |= x[j] ^ y[j]; }
+    }
+    acc.iter().fold(0, |s, w| s | w) == 0
+}
+
+/// Diffs `instances` against a live `Baseline::Shadow` with zero block hashing, writing exact
+/// changed spans, updating `held`, and returning `(changed, rebatch)`.
+pub(super) fn diff_with_shadow(
+    buffer: &wgpu::Buffer,
+    held: &mut Vec<Instance>,
+    scratch: &mut Vec<Instance>,
+    staging: &Staging,
+    instances: &[Instance],
+) -> (bool, bool) {
+    let shared = instances.len().min(held.len());
+    let mut rebatch = instances.len() != held.len();
+    let mut changed = rebatch;
+    held.resize(instances.len(), Instance::zeroed());
+    let mut open: Option<std::ops::Range<usize>> = None;
+    for start in (0..shared).step_by(BLOCK) {
+        let end = (start + BLOCK).min(shared);
+        let differs = |i: &usize| !same(&instances[*i..=*i], &held[*i..=*i]);
+        // The first instance alone, so a block that all moved costs one compare to find.
+        let first = if differs(&start) { start } else if same(&instances[start..end], &held[start..end]) { continue } else {
+            (start + 1..end).find(differs).unwrap_or(start)
+        };
+        let last = (first..end).rfind(differs).map_or(end, |i| i + 1);
+        changed = true;
+        rebatch |= join_shadow(buffer, held, scratch, staging, instances, &mut open, first..last);
+    }
+    if instances.len() > shared {
+        changed = true;
+        rebatch |= join_shadow(buffer, held, scratch, staging, instances, &mut open, shared..instances.len());
+    }
+    if let Some(span) = open {
+        rebatch |= write_shadow_span(buffer, held, scratch, staging, instances, span);
+    }
+    (changed, rebatch)
+}
+
+/// Diffs `instances` purely via per-[`BLOCK`] `hashes` (zero `Vec<Instance>` shadow), writing only
+/// changed blocks (merging contiguous changed blocks) and returning `(changed, rebatch)`.
+pub(super) fn diff_with_hashes(
+    buffer: &wgpu::Buffer,
+    hashes: &mut Vec<BlockDigest>,
+    scratch: &mut Vec<Instance>,
+    staging: &Staging,
+    instances: &[Instance],
+    prev_gpu_len: usize,
+) -> (bool, bool) {
+    let new_blocks = instances.len().div_ceil(BLOCK);
+    let mut rebatch = instances.len() != prev_gpu_len;
+    let mut changed = rebatch;
+    let shared_blocks = new_blocks.min(hashes.len());
+    hashes.resize(new_blocks, BlockDigest::ZERO);
+    let mut open: Option<std::ops::Range<usize>> = None;
+    for b in 0..new_blocks {
+        let start = b * BLOCK;
+        let end = (start + BLOCK).min(instances.len());
+        let bytes_hash = hash_block_bytes(&instances[start..end]);
+        if b < shared_blocks && hashes[b].bytes == bytes_hash {
+            if let Some(span) = open.take() {
+                image_fast::write_promoted(buffer, staging, scratch, span.start, &instances[span]);
+            }
+            continue;
+        }
+        let batch_hash = hash_block_batch(&instances[start..end]);
+        if b >= shared_blocks || hashes[b].batch != batch_hash { rebatch = true; }
+        hashes[b] = BlockDigest { bytes: bytes_hash, batch: batch_hash };
+        changed = true;
+        match &mut open {
+            Some(o) if o.end == start => o.end = end,
+            _ => {
+                if let Some(span) = open.replace(start..end) {
+                    image_fast::write_promoted(buffer, staging, scratch, span.start, &instances[span]);
+                }
+            }
+        }
+    }
+    if let Some(span) = open {
+        image_fast::write_promoted(buffer, staging, scratch, span.start, &instances[span]);
+    }
+    (changed, rebatch)
+}
+
+/// Writes only `patched` (ascending) loop-only slots against `held` with zero block hashing,
+/// updating `held` and returning `(changed, rebatch)`.
+pub(super) fn write_patched_slots(
+    buffer: &wgpu::Buffer,
+    held: &mut [Instance],
+    scratch: &mut Vec<Instance>,
+    staging: &Staging,
+    instances: &[Instance],
+    patched: &[u32],
+) -> (bool, bool) {
+    debug_assert!(
+        held.iter().zip(instances).enumerate().all(|(n, (h, i))| patched.binary_search(&(n as u32)).is_ok() || same(std::slice::from_ref(h), std::slice::from_ref(i))),
+        "a loop-only frame changed an instance that isn't one of its slots"
+    );
+    let (mut rebatch, mut changed, mut k) = (false, false, 0);
+    while k < patched.len() {
+        let start = patched[k] as usize;
+        let mut end = start + 1;
+        while k + 1 < patched.len() && patched[k + 1] as usize == end { k += 1; end += 1; }
+        k += 1;
+        if end > instances.len() || same(&instances[start..end], &held[start..end]) { continue; }
+        changed = true;
+        rebatch |= held[start..end].iter().zip(&instances[start..end]).any(|(h, i)| {
+            h.params[1] != i.params[1]
+                || (i.kind() == Some(Kind::Image) && h.params[0] != i.params[0])
+                || (i.kind() == Some(Kind::Glyph) && (h.params[2] != i.params[2] || h.is_lcd_glyph() != i.is_lcd_glyph()))
+        });
+        held[start..end].copy_from_slice(&instances[start..end]);
+        image_fast::write_promoted(buffer, staging, scratch, start, &instances[start..end]);
+    }
+    (changed, rebatch)
+}
+
+fn join_shadow(
+    buffer: &wgpu::Buffer,
+    held: &mut [Instance],
+    scratch: &mut Vec<Instance>,
+    staging: &Staging,
+    instances: &[Instance],
+    open: &mut Option<std::ops::Range<usize>>,
+    span: std::ops::Range<usize>,
+) -> bool {
+    match open {
+        Some(o) if span.start <= o.end + BLOCK => { o.end = span.end; false }
+        _ => open.replace(span).is_some_and(|o| write_shadow_span(buffer, held, scratch, staging, instances, o)),
+    }
+}
+
+fn write_shadow_span(
+    buffer: &wgpu::Buffer,
+    held: &mut [Instance],
+    scratch: &mut Vec<Instance>,
+    staging: &Staging,
+    instances: &[Instance],
+    span: std::ops::Range<usize>,
+) -> bool {
+    let params = |i: &Instance| bytemuck::cast::<[f32; 4], u128>(i.params);
+    let rebatch = held[span.clone()].iter().zip(&instances[span.clone()]).any(|(h, i)| params(h) != params(i) || h.is_lcd_glyph() != i.is_lcd_glyph());
+    held[span.clone()].copy_from_slice(&instances[span.clone()]);
+    image_fast::write_promoted(buffer, staging, scratch, span.start, &instances[span]);
+    rebatch
+}

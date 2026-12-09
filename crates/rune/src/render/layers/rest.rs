@@ -583,6 +583,7 @@ impl Renderer {
         } else {
             self.prune_images(images);
             self.uploads.shrink_idle();
+            self.clear_damage_loop_units();
         }
         self.drop_cached_hit_scratches();
         // The backdrop copies and the blur pyramid: out of sight, or when the last frame read

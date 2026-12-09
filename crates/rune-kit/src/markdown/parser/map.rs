@@ -1,49 +1,138 @@
 //! Source-to-rendered byte mappings parallel to [`Block`] and inline code spans.
 
+use std::mem::size_of;
+
 use super::super::*;
+
+/// Packed source-to-rendered UTF-8 byte range pair (`16 B` vs `32 B` for
+/// `(Range<usize>, Range<usize>)` on 64-bit targets).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(in crate::markdown) struct SpanMapEntry {
+    pub(in crate::markdown) src_start: u32,
+    pub(in crate::markdown) src_end: u32,
+    pub(in crate::markdown) out_start: u32,
+    pub(in crate::markdown) out_end: u32,
+}
+
+const _: () = assert!(size_of::<SpanMapEntry>() == 16);
+
+impl SpanMapEntry {
+    /// Packs `src` and `out` into `u32` byte offsets, returning `None` if either range is empty
+    /// or any endpoint exceeds `u32::MAX`.
+    #[inline]
+    pub(in crate::markdown) fn new(src: Range<usize>, out: Range<usize>) -> Option<Self> {
+        if src.start >= src.end || out.start >= out.end {
+            return None;
+        }
+        Some(Self {
+            src_start: u32::try_from(src.start).ok()?,
+            src_end: u32::try_from(src.end).ok()?,
+            out_start: u32::try_from(out.start).ok()?,
+            out_end: u32::try_from(out.end).ok()?,
+        })
+    }
+
+    #[inline]
+    pub(in crate::markdown) fn src(&self) -> Range<usize> {
+        self.src_start as usize..self.src_end as usize
+    }
+
+    #[inline]
+    pub(in crate::markdown) fn out(&self) -> Range<usize> {
+        self.out_start as usize..self.out_end as usize
+    }
+
+    #[inline]
+    pub(in crate::markdown) fn src_len(&self) -> u32 {
+        self.src_end - self.src_start
+    }
+
+    #[inline]
+    pub(in crate::markdown) fn out_len(&self) -> u32 {
+        self.out_end - self.out_start
+    }
+}
 
 /// Maps source UTF-8 byte ranges to rendered text UTF-8 byte ranges, plus any inline-image
 /// alt-text byte ranges in the rendered text (empty for almost all blocks).
 #[derive(Clone, Debug, Default, PartialEq)]
 pub(in crate::markdown) struct SpanMap(
-    pub(in crate::markdown) Vec<(Range<usize>, Range<usize>)>,
-    pub(in crate::markdown) Box<[(usize, usize)]>,
+    pub(in crate::markdown) Vec<SpanMapEntry>,
+    pub(in crate::markdown) Box<[(u32, u32)]>,
 );
 
 impl SpanMap {
     pub(in crate::markdown) fn push(&mut self, src: Range<usize>, out: Range<usize>) {
-        if src.start >= src.end || out.start >= out.end {
+        let Some(entry) = SpanMapEntry::new(src, out) else {
             return;
-        }
-        if let Some((last_src, last_out)) = self.0.last_mut()
-            && last_src.end == src.start
-            && last_out.end == out.start
-            && last_src.len() == last_out.len()
-            && src.len() == out.len()
+        };
+        if let Some(last) = self.0.last_mut()
+            && last.src_end == entry.src_start
+            && last.out_end == entry.out_start
+            && last.src_len() == last.out_len()
+            && entry.src_len() == entry.out_len()
         {
-            last_src.end = src.end;
-            last_out.end = out.end;
+            last.src_end = entry.src_end;
+            last.out_end = entry.out_end;
             return;
         }
-        self.0.push((src, out));
+        if self.0.is_empty() {
+            // Most plain blocks hold a single contiguous span; avoid Vec's default 4-slot (64 B) alloc.
+            self.0.reserve_exact(1);
+        }
+        self.0.push(entry);
+    }
+
+    /// Appends an entry without coalescing into the preceding span (used at edit boundaries).
+    pub(in crate::markdown) fn push_raw(&mut self, src: Range<usize>, out: Range<usize>) {
+        if let Some(entry) = SpanMapEntry::new(src, out) {
+            self.0.push(entry);
+        }
+    }
+
+    pub(in crate::markdown) fn set_images(&mut self, images: &[(usize, usize)]) {
+        if images.is_empty() {
+            self.1 = Box::new([]);
+            return;
+        }
+        let packed: Vec<(u32, u32)> = images
+            .iter()
+            .filter_map(|&(a, b)| {
+                let (a, b) = (u32::try_from(a).ok()?, u32::try_from(b).ok()?);
+                (a < b).then_some((a, b))
+            })
+            .collect();
+        self.1 = packed.into_boxed_slice();
+    }
+
+    #[inline]
+    pub(in crate::markdown) fn heap_bytes(&self) -> usize {
+        self.0.capacity() * size_of::<SpanMapEntry>() + self.1.len() * size_of::<(u32, u32)>()
+    }
+
+    #[cfg(test)]
+    pub(in crate::markdown) fn from_ranges(entries: Vec<(Range<usize>, Range<usize>)>) -> Self {
+        let packed = entries.into_iter().filter_map(|(s, o)| SpanMapEntry::new(s, o)).collect();
+        Self(packed, Box::new([]))
     }
 
     pub(in crate::markdown) fn truncate_out(&mut self, len: usize) {
-        self.0.retain_mut(|(src, out)| {
-            if out.start >= len {
+        let len = u32::try_from(len).unwrap_or(u32::MAX);
+        self.0.retain_mut(|e| {
+            if e.out_start >= len {
                 return false;
             }
-            if out.end > len {
-                let cut = out.end - len;
-                if src.len() == out.len() {
-                    src.end = src.end.saturating_sub(cut);
+            if e.out_end > len {
+                let cut = e.out_end - len;
+                if e.src_len() == e.out_len() {
+                    e.src_end = e.src_end.saturating_sub(cut);
                 }
-                out.end = len;
+                e.out_end = len;
             }
-            src.start < src.end && out.start < out.end
+            e.src_start < e.src_end && e.out_start < e.out_end
         });
         if !self.1.is_empty() {
-            let kept: Vec<(usize, usize)> = self
+            let kept: Vec<(u32, u32)> = self
                 .1
                 .iter()
                 .filter_map(|&(a, b)| {
@@ -59,10 +148,18 @@ impl SpanMap {
         if offset == 0 {
             return;
         }
-        for (src, _) in &mut self.0 {
-            src.start += offset;
-            src.end += offset;
-        }
+        let Ok(delta) = u32::try_from(offset) else {
+            self.0.clear();
+            return;
+        };
+        self.0.retain_mut(|e| {
+            let (Some(start), Some(end)) = (e.src_start.checked_add(delta), e.src_end.checked_add(delta)) else {
+                return false;
+            };
+            e.src_start = start;
+            e.src_end = end;
+            true
+        });
     }
 }
 

@@ -282,10 +282,11 @@ impl Builder {
                 end_run(&mut inl, o);
             }
             let trimmed = trimmed_len(&inl);
+            let trimmed_u32 = u32::try_from(trimmed).unwrap_or(u32::MAX);
             inl.text.truncate(trimmed);
             map.truncate_out(trimmed);
             inl.spans.retain_mut(|s| {
-                s.1 = s.1.min(trimmed);
+                s.1 = s.1.min(trimmed_u32);
                 s.0 < s.1
             });
             inl.links.retain_mut(|s| {
@@ -304,7 +305,7 @@ impl Builder {
                 autolink_inline(&mut inl, &images);
             }
             if !images.is_empty() {
-                map.1 = images.into_boxed_slice();
+                map.set_images(&images);
             }
             self.image_starts.clear();
             if let InlineKind::Cell = kind {
@@ -369,18 +370,20 @@ impl Builder {
         }
         let alt = inl.text[start..end].to_owned();
         let mut alt_map = SpanMap::default();
-        for (src, out) in &map.0 {
+        for e in &map.0 {
+            let (src, out) = (e.src(), e.out());
             let overlap = start.max(out.start)..end.min(out.end);
             if !overlap.is_empty() {
                 let source = if src.len() == out.len() {
                     src.start + (overlap.start - out.start)..src.start + (overlap.end - out.start)
-                } else { src.clone() };
+                } else { src };
                 alt_map.push(source, overlap.start - start..overlap.end - start);
             }
         }
+        let start_u32 = u32::try_from(start).unwrap_or(u32::MAX);
         inl.text.truncate(start);
         inl.spans.retain_mut(|s| {
-            s.1 = s.1.min(start);
+            s.1 = s.1.min(start_u32);
             s.0 < s.1
         });
         inl.links.retain_mut(|s| {
@@ -409,9 +412,9 @@ impl Builder {
 fn trimmed_len(inl: &Inline) -> usize {
     let text = inl.text.trim_end();
     if let Some(rest) = text.strip_suffix('\u{2069}')
-        && let Some(pad) = inl.spans.iter().rev().find(|s| s.2 == Style::CodePad && s.0 == rest.len())
+        && let Some(pad) = inl.spans.iter().rev().find(|s| s.2 == Style::CodePad && s.0 as usize == rest.len())
     {
-        return pad.1;
+        return pad.1 as usize;
     }
     text.len()
 }
@@ -506,8 +509,9 @@ pub(super) fn close(b: &mut Builder) {
 /// Ends run `o` at the current end of the text.
 fn end_run(inl: &mut Inline, o: Open) {
     let end = inl.text.len();
-    if let Some(url) = o.url {
+    if push_span(&mut inl.spans, o.start, end, o.style)
+        && let Some(url) = o.url
+    {
         inl.links.push((o.start, end, url));
     }
-    inl.spans.push((o.start, end, o.style));
 }

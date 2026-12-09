@@ -192,7 +192,7 @@ impl Renderer<'_> {
                 // `content_widths` already counts it; only a streaming open code span whose
                 // closing pad was dropped by `stream::drop_closing_pad` still needs it added.
                 let in_link = |a: usize, b: usize| resolved.links.iter().any(|l| l.0 <= a && b <= l.1);
-                let open_end = resolved.spans.iter().any(|c| c.2 == Style::Code && c.1 >= resolved.text.len() && !in_link(c.0, c.1) && !shortcuts.iter().any(|h| h.code_range == (c.0..c.1)));
+                let open_end = resolved.spans.iter().any(|c| { let (a, b) = (c.0 as usize, c.1 as usize); c.2 == Style::Code && b >= resolved.text.len() && !in_link(a, b) && !shortcuts.iter().any(|h| h.code_range == (a..b)) });
                 let pad = if open_end { self.s.inline_code_pad } else { 0.0 };
                 natural[j] = max + pad + 0.01;
                 fit[j] = min + pad + 0.01;

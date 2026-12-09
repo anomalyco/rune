@@ -340,13 +340,15 @@ fn drop_closing_pad(doc: &mut ParsedDoc) {
     let Some((inl, map)) = last_inline(b, m) else { return };
     let len = inl.text.len();
     let Some(k) = inl.spans.iter().position(|s| {
-        s.2 == Style::CodePad && s.1 == len && (s.0 + CLOSE.len() == len || s.0 + LINK_CLOSE.len() == len)
+        let (a, b) = (s.0 as usize, s.1 as usize);
+        s.2 == Style::CodePad && b == len && (a + CLOSE.len() == len || a + LINK_CLOSE.len() == len)
     }) else { return };
-    let cut = inl.spans[k].0;
+    let cut_u32 = inl.spans[k].0;
+    let cut = cut_u32 as usize;
     inl.spans.remove(k);
     inl.text.truncate(cut);
     inl.spans.retain_mut(|s| {
-        s.1 = s.1.min(cut);
+        s.1 = s.1.min(cut_u32);
         s.0 < s.1
     });
     inl.links.retain_mut(|s| {
@@ -372,7 +374,7 @@ fn last_inline<'a>(b: &'a mut Block, m: &'a mut BlockMap) -> Option<(&'a mut Inl
 
 /// Whether any of `map`'s text comes from source bytes `r`.
 fn shows(map: &BlockMap, r: &Range<usize>) -> bool {
-    let hit = |m: &SpanMap| m.0.iter().any(|(s, _)| s.start < r.end && r.start < s.end);
+    let hit = |m: &SpanMap| m.0.iter().any(|e| (e.src_start as usize) < r.end && r.start < (e.src_end as usize));
     match map {
         BlockMap::Inline(m) | BlockMap::Code(m) | BlockMap::Diff { map: m, .. } | BlockMap::DeepTail { map: m, .. } => hit(m),
         BlockMap::List(items) => items.iter().flatten().any(|b| shows(b, r)),

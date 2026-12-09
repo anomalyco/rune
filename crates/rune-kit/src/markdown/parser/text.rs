@@ -24,12 +24,13 @@ pub(in crate::markdown) fn backward_scan_steps() -> usize {
 fn ensure_break_after_code(inl: &mut (super::builder::InlineKind, Inline, Vec<super::builder::Open>, SpanMap), next_ch: char) {
     let prev_len = inl.1.text.len();
     if let Some(pad) = trailing_code_pad(&mut inl.1.spans, prev_len)
-        && inl.1.text.get(pad.0..pad.1) == Some(CLOSE)
-        && should_break_after_code(&inl.1.text[..pad.0], next_ch)
+        && inl.1.text.get(pad.0 as usize..pad.1 as usize) == Some(CLOSE)
+        && should_break_after_code(&inl.1.text[..pad.0 as usize], next_ch)
+        && let Ok(new_len_u32) = u32::try_from(prev_len + '\u{200b}'.len_utf8())
     {
         inl.1.text.push('\u{200b}');
         let new_len = inl.1.text.len();
-        pad.1 = new_len;
+        pad.1 = new_len_u32;
         // Any run (such as a link or emphasis) opened right after `CLOSE` starts
         // after the zero-width break mark so it does not absorb the code pad.
         for o in &mut inl.2 {
@@ -118,9 +119,10 @@ pub(super) fn push_html_text(
 /// after the `CodePad`.
 #[inline]
 fn trailing_code_pad(
-    spans: &mut [(usize, usize, Style)],
+    spans: &mut [(u32, u32, Style)],
     prev_len: usize,
-) -> Option<&mut (usize, usize, Style)> {
+) -> Option<&mut (u32, u32, Style)> {
+    let prev_u32 = u32::try_from(prev_len).ok()?;
     spans
         .iter_mut()
         .rev()
@@ -128,8 +130,8 @@ fn trailing_code_pad(
             #[cfg(test)]
             BACKWARD_SCAN_STEPS.with(|n| n.set(n.get() + 1));
         })
-        .take_while(|s| s.1 >= prev_len)
-        .find(|s| s.2 == Style::CodePad && s.1 == prev_len)
+        .take_while(|s| s.1 >= prev_u32)
+        .find(|s| s.2 == Style::CodePad && s.1 == prev_u32)
 }
 
 /// Whether `c` is a CJK ideograph, Kana, Hangul, or Bopomofo character where UAX #14 allows a

@@ -36,7 +36,7 @@ fn backward_code_pad_scan_is_linear_at_100k_and_preserves_nested_cjk_breaks() {
             .spans
             .iter()
             .filter(|s| s.2 == Style::CodePad)
-            .map(|s| &inl.text[s.0..s.1])
+            .map(|s| &inl.text[s.0 as usize..s.1 as usize])
             .collect();
         assert_eq!(close_pads.len(), 2, "{md}: {close_pads:?}");
         assert_eq!(close_pads[1], BREAK_CLOSE, "{md} must extend closing CodePad to BREAK_CLOSE");
@@ -48,7 +48,7 @@ fn backward_code_pad_scan_is_linear_at_100k_and_preserves_nested_cjk_breaks() {
         .spans
         .iter()
         .filter(|s| s.2 == Style::CodePad)
-        .map(|s| &inl_ascii.text[s.0..s.1])
+        .map(|s| &inl_ascii.text[s.0 as usize..s.1 as usize])
         .collect();
     assert_eq!(ascii_pads[1], CLOSE, "space after code needs no zero-width break");
 
@@ -58,7 +58,7 @@ fn backward_code_pad_scan_is_linear_at_100k_and_preserves_nested_cjk_breaks() {
         .spans
         .iter()
         .filter(|s| s.2 == Style::CodePad)
-        .map(|s| &inl_link.text[s.0..s.1])
+        .map(|s| &inl_link.text[s.0 as usize..s.1 as usize])
         .collect();
     assert_eq!(link_pads[1], LINK_CLOSE, "code inside a link keeps LINK_CLOSE");
 

@@ -195,6 +195,7 @@ impl Renderer<'_> {
                 .spans
                 .iter()
                 .filter(|&&(a, b, st)| {
+                    let (a, b) = (a as usize, b as usize);
                     matches!(st, Style::Code)
                         && !inl
                             .links
@@ -202,7 +203,10 @@ impl Renderer<'_> {
                             .checked_sub(1)
                             .is_some_and(|i| b <= inl.links[i].1)
                 })
-                .filter_map(|&(a, b, _)| f(inl.text[a..b].trim()).filter(|u| allow(u)).map(|url| (a, b, url)))
+                .filter_map(|&(a, b, _)| {
+                    let (a, b) = (a as usize, b as usize);
+                    f(inl.text[a..b].trim()).filter(|u| allow(u)).map(|url| (a, b, url))
+                })
                 .collect(),
             None => Vec::new(),
         };
@@ -223,18 +227,21 @@ impl Renderer<'_> {
                 li += 1;
                 ok
             });
-            out.spans.retain(|sp| !matches!(sp.2, Style::Link) || find_link_url(&out.links, sp.0, sp.1).is_some());
+            out.spans.retain(|sp| !matches!(sp.2, Style::Link) || find_link_url(&out.links, sp.0 as usize, sp.1 as usize).is_some());
         }
         if !found.is_empty() {
             for (a, b, url) in found {
-                out.spans.push((a, b, Style::Link));
-                out.links.push((a, b, url));
+                if push_span(&mut out.spans, a, b, Style::Link) {
+                    out.links.push((a, b, url));
+                }
             }
             out.links.sort_by_key(|l| (l.0, l.1));
             let mut k = 0;
             for sp in &mut out.spans {
-                if matches!(sp.2, Style::Link) {
-                    (sp.0, sp.1) = (out.links[k].0, out.links[k].1);
+                if matches!(sp.2, Style::Link) && k < out.links.len() {
+                    if let (Ok(a), Ok(b)) = (u32::try_from(out.links[k].0), u32::try_from(out.links[k].1)) {
+                        (sp.0, sp.1) = (a, b);
+                    }
                     k += 1;
                 }
             }
@@ -251,7 +258,7 @@ impl Renderer<'_> {
             .spans
             .iter()
             .filter(|s| matches!(s.2, Style::Code))
-            .map(|&(a, b, _)| (a, b))
+            .map(|&(a, b, _)| (a as usize, b as usize))
             .collect();
         ranges.sort_unstable();
         ranges

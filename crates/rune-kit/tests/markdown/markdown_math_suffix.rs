@@ -22,7 +22,7 @@ fn dialect_math_allow_suffix_and_parse_with_api() {
             .spans
             .iter()
             .filter(|s| s.2 == Style::Math)
-            .map(|&(a, b, _)| &opt_p.text[a..b])
+            .map(|&(a, b, _)| &opt_p.text[a as usize..b as usize])
             .collect();
         assert_eq!(math_spans, ["$(2+1)$"]);
     }
