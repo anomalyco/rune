@@ -496,3 +496,84 @@ fn chunk_cache_hits_reuse_the_chunk_and_new_files_or_highlighters_clear_it() {
     s.set_files(vec![FileDiff::from_texts("b.txt", "a\n", "b\n")]);
     assert_eq!((s.chunks.borrow().len(), s.chunks.borrow().bytes()), (0, 0));
 }
+
+#[test]
+fn hostile_and_fuzzed_patches_never_panic_or_blow_up() {
+    let check_state = |state: &mut DiffState| {
+        for mode in [DiffMode::Unified, DiffMode::Split] {
+            state.set_mode(mode);
+            assert_unique_keys(state);
+            for &r in &state.rows {
+                let f = r.file();
+                for side in [Side::Old, Side::New] {
+                    if let Some(n) = state.row_line(r, side) {
+                        let _ = state.side_line(f, side, n);
+                        let _ = state.highlights(f, side, n);
+                    }
+                }
+            }
+        }
+    };
+    let cases = [
+        "",
+        "diff --git\n--- \n+++ \n@@ -4294967295,4294967295 +4294967295,4294967295 @@\n-a\n+b\n\\ No newline",
+        "diff --git a/f.rs b/f.rs\n--- a/f.rs\n+++ b/f.rs\n@@ -4294967295,2 +4294967295,2 @@\n let a = 1;\n-let b = 2;\n+let c = 3;\n let d = 4;\n",
+        "diff --git a/f.rs b/f.rs\n--- a/f.rs\n+++ b/f.rs\n@@ -1,2 +1,2 @@\n let a = 1;\n-old\n+new\n@@ -1,2 +1,2 @@\n let a = 1;\n-old2\n+new2\n",
+        "diff --git \"a/unclosed b/unclosed\n--- \"a/\\777\\x\n+++ b/\n@@ -0,0 +0,0 @@\n",
+        "diff --git 🚀 a/x 🚀 b/y\n@@ -1,999999 +1,999999 @@\n+truncated",
+        "--- a/f\n+++ b/f\n@@ -10,2 +10,2 @@\n ctx\n-old\n+new\n@@ -2,1 +2,1 @@\n-out_of_order\n+ok\n",
+    ];
+    for patch in cases {
+        let mut state = DiffState::new(crate::diff::parse(patch));
+        check_state(&mut state);
+    }
+
+    let mut seed = 0x9e37_79b9_7f4a_7c15_u64;
+    let mut next = |n: usize| {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        (seed as usize) % n
+    };
+    let fragments = [
+        "diff --git a/f.rs b/f.rs\n",
+        "diff --git \"a/sp ace\\303\\251\" \"b/sp ace\\n\"\n",
+        "--- a/f.rs\n",
+        "+++ b/f.rs\n",
+        "--- /dev/null\n",
+        "+++ /dev/null\n",
+        "@@ -1,3 +1,3 @@ fn f()\n",
+        "@@ -0,0 +1,5 @@\n",
+        "@@ -4294967295,10 +0,4294967295 @@\n",
+        "@@ malformed @@\n",
+        " context line\n",
+        "-removed line\n",
+        "+added line\n",
+        "\\ No newline at end of file\n",
+        "rename from \"a/\\123\"\n",
+        "similarity index 999%\n",
+        "Binary files a/x and b/x differ\n",
+        "\r\n",
+    ];
+    for _ in 0..300 {
+        let len = 1 + next(24);
+        let patch: String = (0..len).map(|_| fragments[next(fragments.len())]).collect();
+        let mut state = DiffState::new(crate::diff::parse(&patch));
+        check_state(&mut state);
+        for f in 0..state.files().len() {
+            let _ = state.side_line(f, Side::Old, 1);
+            let _ = state.side_line(f, Side::New, 1);
+            let _ = state.side_line(f, Side::Old, u32::MAX);
+            let _ = state.side_line(f, Side::New, u32::MAX);
+        }
+    }
+}
+
+#[test]
+fn languages_come_from_the_extension() {
+    let f = |p: &str| crate::syntax::lang_for_path(FileDiff::from_texts(p, "", "x").path());
+    assert_eq!(f("src/lib.rs"), Some("rust"));
+    assert_eq!(f("web/App.tsx"), Some("tsx"));
+    assert_eq!(f(".gitignore"), None);
+    assert_eq!(f("Makefile"), Some("makefile"));
+}

@@ -3,22 +3,19 @@
 use std::borrow::Cow;
 use std::rc::Rc;
 
-use rune::{El, KeyHandler, ScrollSpec, StateAccess, StateRef, Tx, col, el};
+use rune::{El, GrowthSpec, KeyHandler, ScrollSpec, StateAccess, StateRef, Tx, col, el};
 
 use crate::{Lens, nonblank, pin_lens};
 
-use super::state::{DiffKeyAction, DiffState, DiffVisibleRow};
-use super::DiffLineKind;
+use super::LineKind;
+use super::rows::{DiffKeyAction, DiffVisibleRow};
+use super::state::DiffState;
 
 // ---- ARIA helpers & type-erased virtualized builder ----
 
 /// Decorates `el` as a focusable WAI-ARIA `region` hosting a diff view with optional
 /// `aria-activedescendant`.
-pub fn aria_diff_region(
-    el: El,
-    label: Option<&str>,
-    active_descendant: Option<&str>,
-) -> El {
+pub fn aria_diff_region(el: El, label: Option<&str>, active_descendant: Option<&str>) -> El {
     let mut e = el.role("region").focusable(true);
     if let Some(lbl) = label.and_then(nonblank) {
         e = e.label(lbl);
@@ -41,7 +38,7 @@ pub fn aria_diff_file(el: El, path: &str, collapsed: bool) -> El {
 /// and 1-based set position.
 pub fn aria_diff_line(
     el: El,
-    kind: DiffLineKind,
+    kind: LineKind,
     old_num: Option<u32>,
     new_num: Option<u32>,
     selected: bool,
@@ -49,9 +46,9 @@ pub fn aria_diff_line(
     set_size: usize,
 ) -> El {
     let tag = match kind {
-        DiffLineKind::Added => "Added",
-        DiffLineKind::Removed => "Removed",
-        DiffLineKind::Context => "Context",
+        LineKind::Added => "Added",
+        LineKind::Removed => "Removed",
+        LineKind::Context => "Context",
     };
     let loc = match (old_num, new_num) {
         (Some(o), Some(n)) => format!("old {o}, new {n}"),
@@ -112,7 +109,11 @@ impl HeadlessDiff {
 
     /// Sets the estimated row height in points for virtualization.
     pub fn estimated_row_height(mut self, height: f32) -> Self {
-        self.estimated_row_height = if height.is_finite() { height.max(1.0) } else { 20.0 };
+        self.estimated_row_height = if height.is_finite() {
+            height.max(1.0)
+        } else {
+            20.0
+        };
         self
     }
 
@@ -141,8 +142,9 @@ impl HeadlessDiff {
         get_mut: impl Fn(&mut S) -> &mut DiffState + 'static,
     ) -> Self {
         let r: DiffStateRef = Rc::new(move |s: StateRef<'_>| get(s.downcast::<S>()));
-        let w: Lens<DiffState> =
-            Rc::new(pin_lens(move |s: StateAccess<'_>| get_mut(s.downcast::<S>())));
+        let w: Lens<DiffState> = Rc::new(pin_lens(move |s: StateAccess<'_>| {
+            get_mut(s.downcast::<S>())
+        }));
         self.state_lens(r, w)
     }
 
@@ -219,6 +221,7 @@ impl HeadlessDiff {
                 .key(format!("{}-rows", self.key))
                 .role("list")
                 .w_full()
+                .growth(GrowthSpec::default())
                 .virtual_rows_erased(
                     count,
                     self.estimated_row_height,
@@ -246,7 +249,10 @@ impl HeadlessDiff {
                     },
                 )
                 .virtual_rows_version(self.version);
-            root.scroll(ScrollSpec { stick_bottom: false }).child(list)
+            root.scroll(ScrollSpec {
+                stick_bottom: false,
+            })
+            .child(list)
         } else {
             root
         }

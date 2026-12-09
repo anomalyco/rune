@@ -10,8 +10,8 @@ use rune::{ClipboardContent, Color, Drag, El, KeyEvent, Phase, TextHighlight, Tx
 use super::spans::layer;
 use super::{CODE_PAD, Cell, DiffHandlers, DiffView, View};
 use crate::diff::edit::Keyed;
-use crate::diff::model::{LineKind, Side};
-use crate::diff::state::{DiffMode, DiffState};
+use crate::diff::state::DiffState;
+use crate::diff::{DiffMode, LineKind, Side};
 
 /// What happened to the file being edited in place (see [`DiffView::on_edit`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

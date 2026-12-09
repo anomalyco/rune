@@ -9,8 +9,8 @@ use rune::TextHighlight;
 
 use super::{DiffView, View};
 use crate::FindHighlightColors;
-use crate::diff::model::Side;
-use crate::diff::state::{DiffMode, DiffState, LineRef, Row};
+use crate::diff::state::{DiffState, Row};
+use crate::diff::{DiffMode, LineRef, Side};
 
 /// Semantic style of a text-range mark returned by [`DiffView::marks`].
 ///

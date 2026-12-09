@@ -4,7 +4,7 @@
 
 use rune::{Key, KeyEvent, TextEdit};
 
-use super::model::{DiffOptions, FileDiff, FileStatus, Side};
+use super::{DiffBacking, DiffOptions, FileDiff, FileStatus, Side};
 
 /// Undo steps kept per edit session.
 const UNDO: usize = 200;
@@ -100,12 +100,11 @@ impl Editing {
 
     /// Whether `f` can be edited: it has both its whole texts, isn't binary and wasn't deleted.
     pub(crate) fn can_edit(f: &FileDiff) -> bool {
-        !f.binary
+        f.backing() == DiffBacking::SourceBacked
+            && !f.binary
             && f.status != FileStatus::Deleted
             && f.new_path.is_some()
             && f.sole_side() != Some(Side::Old)
-            && f.text(Side::Old).is_some()
-            && f.text(Side::New).is_some()
     }
 
     /// Number of editable new-side lines (at least 1).

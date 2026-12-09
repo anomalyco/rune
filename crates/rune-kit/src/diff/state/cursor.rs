@@ -3,7 +3,7 @@
 use rune::{Key, KeyEvent, Tx};
 
 use super::{DiffLine, DiffMode, DiffState, LineRange, LineRef, Row};
-use crate::diff::model::Side;
+use crate::diff::Side;
 
 /// Fallback line count for `PageUp` / `PageDown` before a viewport frame reports visible rows.
 const DEFAULT_PAGE_STEP: usize = 20;

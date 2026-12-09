@@ -6,7 +6,7 @@ use rune::{Cx, El, Env, Key, KeyEvent, Mods, Runtime, TextStyle, Tx, col};
 use super::*;
 use crate::Kit;
 use crate::diff::edit::Keyed;
-use crate::diff::model::{DiffOptions, FileStatus, parse};
+use crate::diff::{DiffOptions, FileStatus, parse};
 use crate::diff::{DiffEdit, DiffView};
 
 fn numbered(n: u32) -> String {

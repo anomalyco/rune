@@ -5,7 +5,7 @@
 use rune::{Family, TextStyle};
 
 use super::DiffState;
-use crate::diff::model::FileDiff;
+use crate::diff::FileDiff;
 use crate::diff::view::expand_tabs;
 
 /// Cap on exact fallback shaping calls per file for pathological inputs (e.g. thousands of lines

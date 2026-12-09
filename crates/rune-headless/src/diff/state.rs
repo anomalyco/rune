@@ -1,145 +1,16 @@
 //! Caller-owned [`DiffState`] managing unified/split projection, file collapse state,
 //! hunk/context fold expansion, keyboard hunk/line cursor navigation, range selection, clipboard
-//! text extraction, range highlight lookup, ARIA decorators, and a type-erased virtualized
-//! [`super::HeadlessDiff`] builder.
+//! text extraction, and range highlight lookup.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::ops::Range;
 
 use rune::{Key, KeyEvent};
 
-use super::{DiffLineKind, DiffSide, FileDiff, pair_hunk_lines};
-
-/// Unified (single column) vs split (side-by-side) diff layout mode.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
-#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
-pub enum DiffMode {
-    #[default]
-    Unified,
-    Split,
-}
-
-/// Stable pointer to a specific rendered hunk line and side.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
-#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
-pub struct DiffLineRef {
-    pub file: usize,
-    pub hunk: usize,
-    pub line: usize,
-    pub side: DiffSide,
-}
-
-/// Inclusive line-selection range anchored at `anchor` and extended to `focus`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
-pub struct DiffLineRange {
-    pub anchor: DiffLineRef,
-    pub focus: DiffLineRef,
-}
-
-impl DiffLineRange {
-    /// Creates a single-line selection range.
-    pub const fn single(at: DiffLineRef) -> Self {
-        Self { anchor: at, focus: at }
-    }
-
-    /// Returns `(start, end)` ordered lexicographically in document order.
-    pub fn ordered(self) -> (DiffLineRef, DiffLineRef) {
-        if self.anchor <= self.focus {
-            (self.anchor, self.focus)
-        } else {
-            (self.focus, self.anchor)
-        }
-    }
-}
-
-/// One flattened visible row produced by [`DiffState::visible_rows`].
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum DiffVisibleRow {
-    /// File banner / collapse toggle row.
-    FileHeader { file: usize, collapsed: bool },
-    /// Collapsed unchanged context gap between hunks (or before the first / after the last hunk).
-    FoldGap {
-        file: usize,
-        gap_index: usize,
-        old_range: Range<u32>,
-        new_range: Range<u32>,
-        hidden_lines: usize,
-    },
-    /// Expanded unchanged context line revealed via [`DiffState::expand_gap`].
-    ExpandedContext {
-        file: usize,
-        old_line: u32,
-        new_line: u32,
-        text: String,
-    },
-    /// Hunk `@@ ... @@` separator header.
-    HunkHeader { file: usize, hunk: usize },
-    /// Single line in [`DiffMode::Unified`].
-    UnifiedLine { file: usize, hunk: usize, line: usize },
-    /// Paired line in [`DiffMode::Split`].
-    SplitLine { file: usize, hunk: usize, old: Option<usize>, new: Option<usize> },
-}
-
-impl DiffVisibleRow {
-    /// Stable deterministic element key for this row inside a diff keyed `prefix`.
-    pub fn element_key(&self, prefix: &str) -> String {
-        match self {
-            Self::FileHeader { file, .. } => format!("{prefix}-f{file}-hdr"),
-            Self::FoldGap { file, gap_index, .. } => format!("{prefix}-f{file}-gap{gap_index}"),
-            Self::ExpandedContext { file, old_line, .. } => {
-                format!("{prefix}-f{file}-ctx{old_line}")
-            }
-            Self::HunkHeader { file, hunk } => format!("{prefix}-f{file}-h{hunk}"),
-            Self::UnifiedLine { file, hunk, line } => {
-                format!("{prefix}-f{file}-h{hunk}-l{line}")
-            }
-            Self::SplitLine { file, hunk, old, new } => match (old, new) {
-                (Some(o), Some(n)) => format!("{prefix}-f{file}-h{hunk}-s{o}_{n}"),
-                (Some(o), None) => format!("{prefix}-f{file}-h{hunk}-so{o}"),
-                (None, Some(n)) => format!("{prefix}-f{file}-h{hunk}-sn{n}"),
-                (None, None) => format!("{prefix}-f{file}-h{hunk}-se"),
-            },
-        }
-    }
-
-    fn is_navigable_line(&self) -> bool {
-        matches!(self, Self::UnifiedLine { .. } | Self::SplitLine { .. })
-    }
-}
-
-/// Caller-supplied inline UTF-8 byte-range highlight attached to a diff line (e.g. search matches
-/// or diagnostic spans), keyed for [`rune::Tx::scroll_center_highlight_in`].
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct DiffHighlight {
-    pub file: usize,
-    pub side: DiffSide,
-    /// 1-based line number on `side`.
-    pub line_number: u32,
-    /// UTF-8 byte range within the line's text.
-    pub range: Range<usize>,
-    /// Stable highlight key.
-    pub key: String,
-    /// Whether this highlight is the active match.
-    pub active: bool,
-}
-
-/// Structured outcome returned by [`DiffState::handle_key`].
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum DiffKeyAction {
-    /// Key was not handled by the diff.
-    Ignored,
-    /// Cursor moved or split side changed without altering selection.
-    Handled,
-    /// Line selection changed (`Shift` nav, `Space`, or `Escape` clear).
-    SelectionChanged(Option<DiffLineRange>),
-    /// User pressed `Cmd/Ctrl+C` while a line or selection was active.
-    CopyText(String),
-    /// User pressed `Enter` to activate commenting on the active line or selection.
-    Comment(DiffLineRange),
-    /// Jumped directly to `(file, hunk)`.
-    JumpHunk { file: usize, hunk: usize },
-}
+use super::rows::{
+    DiffHighlight, DiffKeyAction, DiffLineRange, DiffLineRef, DiffMode, DiffVisibleRow,
+};
+use super::{FileDiff, LineKind, Side, SplitRow};
 
 /// Tracks how many lines have been expanded from the top of `(file, gap_index)`.
 type GapKey = (usize, usize);
@@ -152,7 +23,7 @@ pub struct DiffState {
     collapsed_files: BTreeSet<usize>,
     expanded_gaps: BTreeMap<GapKey, usize>,
     cursor: Option<DiffLineRef>,
-    preferred_side: DiffSide,
+    preferred_side: Side,
     selection: Option<DiffLineRange>,
     highlights: Vec<DiffHighlight>,
     rows: Vec<DiffVisibleRow>,
@@ -167,7 +38,7 @@ impl DiffState {
             collapsed_files: BTreeSet::new(),
             expanded_gaps: BTreeMap::new(),
             cursor: None,
-            preferred_side: DiffSide::New,
+            preferred_side: Side::New,
             selection: None,
             highlights: Vec::new(),
             rows: Vec::new(),
@@ -257,14 +128,18 @@ impl DiffState {
     ///
     /// Returns `true` when additional lines became visible.
     pub fn expand_gap(&mut self, file: usize, gap_index: usize, step: usize) -> bool {
-        if step == 0 || file >= self.files.len() {
+        if step == 0 || !self.files.get(file).is_some_and(FileDiff::expandable) {
             return false;
         }
         let total = self.gap_total_lines(file, gap_index);
         if total == 0 {
             return false;
         }
-        let cur = self.expanded_gaps.get(&(file, gap_index)).copied().unwrap_or(0);
+        let cur = self
+            .expanded_gaps
+            .get(&(file, gap_index))
+            .copied()
+            .unwrap_or(0);
         if cur >= total {
             return false;
         }
@@ -276,7 +151,9 @@ impl DiffState {
 
     /// Expands every context gap in `file`.
     pub fn expand_all_context(&mut self, file: usize) {
-        let Some(f) = self.files.get(file) else { return };
+        let Some(f) = self.files.get(file).filter(|f| f.expandable()) else {
+            return;
+        };
         let gap_count = f.hunks.len() + 1;
         for g in 0..gap_count {
             let total = self.gap_total_lines(file, g);
@@ -307,25 +184,29 @@ impl DiffState {
         if f.hunks.is_empty() {
             return None;
         }
+        let cap = |n: u64| n.min(u64::from(u32::MAX)) as u32;
         let (old_start, new_start, old_end, new_end) = if gap_index == 0 {
             let first = &f.hunks[0];
-            (1u32, 1u32, first.old_start.max(1), first.new_start.max(1))
+            (1u32, 1u32, first.first(Side::Old), first.first(Side::New))
         } else if gap_index < f.hunks.len() {
-            let prev = &f.hunks[gap_index - 1];
-            let next = &f.hunks[gap_index];
+            let (prev, next) = (&f.hunks[gap_index - 1], &f.hunks[gap_index]);
             (
-                prev.old_start.saturating_add(prev.old_count),
-                prev.new_start.saturating_add(prev.new_count),
-                next.old_start,
-                next.new_start,
+                cap(prev.end_u64(Side::Old)),
+                cap(prev.end_u64(Side::New)),
+                next.first(Side::Old),
+                next.first(Side::New),
             )
-        } else if gap_index == f.hunks.len() && !f.old_lines.is_empty() {
+        } else if let (Some(ol), Some(nl)) = (f.old_len(), f.new_len())
+            && gap_index == f.hunks.len()
+            && (ol > 0 || nl > 0)
+        {
             let last = &f.hunks[f.hunks.len() - 1];
-            let o_s = last.old_start.saturating_add(last.old_count);
-            let n_s = last.new_start.saturating_add(last.new_count);
-            let o_e = (f.old_lines.len() as u32).saturating_add(1);
-            let n_e = (f.new_lines.len() as u32).saturating_add(1);
-            (o_s, n_s, o_e, n_e)
+            (
+                cap(last.end_u64(Side::Old)),
+                cap(last.end_u64(Side::New)),
+                ol.saturating_add(1),
+                nl.saturating_add(1),
+            )
         } else {
             return None;
         };
@@ -349,14 +230,18 @@ impl DiffState {
         let file_count = self.files.len();
         for fi in 0..file_count {
             let collapsed = self.collapsed_files.contains(&fi);
-            self.rows.push(DiffVisibleRow::FileHeader { file: fi, collapsed });
+            self.rows.push(DiffVisibleRow::FileHeader {
+                file: fi,
+                collapsed,
+            });
             if collapsed {
                 continue;
             }
             let hunk_count = self.files[fi].hunks.len();
             for hi in 0..hunk_count {
                 self.push_gap_rows(fi, hi);
-                self.rows.push(DiffVisibleRow::HunkHeader { file: fi, hunk: hi });
+                self.rows
+                    .push(DiffVisibleRow::HunkHeader { file: fi, hunk: hi });
                 match self.mode {
                     DiffMode::Unified => {
                         let line_count = self.files[fi].hunks[hi].lines.len();
@@ -369,13 +254,21 @@ impl DiffState {
                         }
                     }
                     DiffMode::Split => {
-                        let pairs = pair_hunk_lines(&self.files[fi].hunks[hi].lines);
-                        for pair in pairs {
+                        let h = &self.files[fi].hunks[hi];
+                        for pair in h.split_rows() {
+                            let (old, new) = match pair {
+                                SplitRow::Pair { del, add } => (Some(del), Some(add)),
+                                SplitRow::Line(i) => match h.lines[i].kind {
+                                    LineKind::Context => (Some(i), Some(i)),
+                                    LineKind::Removed => (Some(i), None),
+                                    LineKind::Added => (None, Some(i)),
+                                },
+                            };
                             self.rows.push(DiffVisibleRow::SplitLine {
                                 file: fi,
                                 hunk: hi,
-                                old: pair.old,
-                                new: pair.new,
+                                old,
+                                new,
                             });
                         }
                     }
@@ -396,16 +289,19 @@ impl DiffState {
         if total == 0 {
             return;
         }
-        let expanded = self.expanded_gaps.get(&(fi, gap_index)).copied().unwrap_or(0).min(total);
+        let expanded = self
+            .expanded_gaps
+            .get(&(fi, gap_index))
+            .copied()
+            .unwrap_or(0)
+            .min(total);
         for k in 0..expanded {
             let old_line = old_r.start.saturating_add(k as u32);
             let new_line = new_r.start.saturating_add(k as u32);
             let text = self.files[fi]
-                .old_lines
-                .get(old_line.saturating_sub(1) as usize)
-                .or_else(|| self.files[fi].new_lines.get(new_line.saturating_sub(1) as usize))
-                .cloned()
-                .unwrap_or_default();
+                .context_line(old_line, new_line)
+                .unwrap_or_default()
+                .to_owned();
             self.rows.push(DiffVisibleRow::ExpandedContext {
                 file: fi,
                 old_line,
@@ -458,9 +354,12 @@ impl DiffState {
             DiffVisibleRow::UnifiedLine { file, hunk, line } => {
                 file == c.file && hunk == c.hunk && line == c.line
             }
-            DiffVisibleRow::SplitLine { file, hunk, old, new } => {
-                file == c.file && hunk == c.hunk && (old == Some(c.line) || new == Some(c.line))
-            }
+            DiffVisibleRow::SplitLine {
+                file,
+                hunk,
+                old,
+                new,
+            } => file == c.file && hunk == c.hunk && (old == Some(c.line) || new == Some(c.line)),
             _ => false,
         })
     }
@@ -480,43 +379,63 @@ impl DiffState {
         self.selection = None;
     }
 
-    fn line_ref_for_row(&self, row_idx: usize, preferred: DiffSide) -> Option<DiffLineRef> {
+    fn line_ref_for_row(&self, row_idx: usize, preferred: Side) -> Option<DiffLineRef> {
         match *self.rows.get(row_idx)? {
             DiffVisibleRow::UnifiedLine { file, hunk, line } => {
                 let kind = self.files[file].hunks[hunk].lines[line].kind;
                 let side = match kind {
-                    DiffLineKind::Removed => DiffSide::Old,
-                    DiffLineKind::Added | DiffLineKind::Context => DiffSide::New,
+                    LineKind::Removed => Side::Old,
+                    LineKind::Added | LineKind::Context => Side::New,
                 };
-                Some(DiffLineRef { file, hunk, line, side })
+                Some(DiffLineRef {
+                    file,
+                    hunk,
+                    line,
+                    side,
+                })
             }
-            DiffVisibleRow::SplitLine { file, hunk, old, new } => match preferred {
-                DiffSide::Old => old
-                    .map(|l| DiffLineRef { file, hunk, line: l, side: DiffSide::Old })
+            DiffVisibleRow::SplitLine {
+                file,
+                hunk,
+                old,
+                new,
+            } => match preferred {
+                Side::Old => old
+                    .map(|l| DiffLineRef {
+                        file,
+                        hunk,
+                        line: l,
+                        side: Side::Old,
+                    })
                     .or_else(|| {
-                        new.map(|l| DiffLineRef { file, hunk, line: l, side: DiffSide::New })
+                        new.map(|l| DiffLineRef {
+                            file,
+                            hunk,
+                            line: l,
+                            side: Side::New,
+                        })
                     }),
-                DiffSide::New => new
-                    .map(|l| DiffLineRef { file, hunk, line: l, side: DiffSide::New })
+                Side::New => new
+                    .map(|l| DiffLineRef {
+                        file,
+                        hunk,
+                        line: l,
+                        side: Side::New,
+                    })
                     .or_else(|| {
-                        old.map(|l| DiffLineRef { file, hunk, line: l, side: DiffSide::Old })
+                        old.map(|l| DiffLineRef {
+                            file,
+                            hunk,
+                            line: l,
+                            side: Side::Old,
+                        })
                     }),
             },
             _ => None,
         }
     }
 
-    fn move_cursor_to_nav_pos(&mut self, nav_pos: usize, extend: bool) -> bool {
-        let nav: Vec<usize> = self
-            .rows
-            .iter()
-            .enumerate()
-            .filter_map(|(i, r)| r.is_navigable_line().then_some(i))
-            .collect();
-        if nav.is_empty() {
-            return false;
-        }
-        let target_row = nav[nav_pos.min(nav.len() - 1)];
+    fn apply_cursor_row(&mut self, target_row: usize, extend: bool) -> bool {
         let Some(next) = self.line_ref_for_row(target_row, self.preferred_side) else {
             return false;
         };
@@ -524,28 +443,53 @@ impl DiffState {
         self.cursor = Some(next);
         if extend {
             let anchor = self.selection.map(|s| s.anchor).or(prev).unwrap_or(next);
-            self.selection = Some(DiffLineRange { anchor, focus: next });
+            self.selection = Some(DiffLineRange {
+                anchor,
+                focus: next,
+            });
         }
         prev != Some(next) || extend
     }
 
-    /// Moves the keyboard line cursor by `delta` navigable lines (clamping at first/last line).
-    pub fn step_line(&mut self, delta: isize, extend_selection: bool) -> bool {
-        let nav: Vec<usize> = self
+    fn move_cursor_to_nav_pos(&mut self, nav_pos: usize, extend: bool) -> bool {
+        let mut iter = self
             .rows
             .iter()
             .enumerate()
-            .filter_map(|(i, r)| r.is_navigable_line().then_some(i))
-            .collect();
-        if nav.is_empty() {
+            .filter_map(|(i, r)| r.is_navigable_line().then_some(i));
+        let Some(target_row) = (if nav_pos == usize::MAX {
+            iter.next_back()
+        } else {
+            iter.nth(nav_pos).or_else(|| {
+                self.rows
+                    .iter()
+                    .rposition(DiffVisibleRow::is_navigable_line)
+            })
+        }) else {
+            return false;
+        };
+        self.apply_cursor_row(target_row, extend)
+    }
+
+    /// Moves the keyboard line cursor by `delta` navigable lines (clamping at first/last line).
+    pub fn step_line(&mut self, delta: isize, extend_selection: bool) -> bool {
+        let cur_row = self.cursor_row_index();
+        let mut count = 0usize;
+        let mut cur_pos = None;
+        for (i, r) in self.rows.iter().enumerate() {
+            if r.is_navigable_line() {
+                if cur_row == Some(i) {
+                    cur_pos = Some(count);
+                }
+                count += 1;
+            }
+        }
+        if count == 0 {
             return false;
         }
-        let cur_pos = self
-            .cursor_row_index()
-            .and_then(|ri| nav.iter().position(|&x| x == ri));
         let next_pos = match cur_pos {
-            Some(p) => (p as isize + delta).clamp(0, (nav.len() - 1) as isize) as usize,
-            None if delta < 0 => nav.len() - 1,
+            Some(p) => (p as isize + delta).clamp(0, (count - 1) as isize) as usize,
+            None if delta < 0 => count - 1,
             None => 0,
         };
         self.move_cursor_to_nav_pos(next_pos, extend_selection)
@@ -587,7 +531,7 @@ impl DiffState {
     }
 
     /// Switches the cursor to `side` on the current split row when available.
-    pub fn switch_split_side(&mut self, side: DiffSide) -> bool {
+    pub fn switch_split_side(&mut self, side: Side) -> bool {
         self.preferred_side = side;
         if self.mode != DiffMode::Split {
             return false;
@@ -605,12 +549,14 @@ impl DiffState {
 
     /// Extracts plain text of the active selection (or single cursor line when no selection is
     /// active) joined by `'\n'`. In [`DiffMode::Split`], when both endpoints share the same
-    /// [`DiffSide`], only lines belonging to that side are copied.
+    /// [`Side`], only lines belonging to that side are copied.
     pub fn selected_text(&self) -> Option<String> {
-        let range = self.selection.or_else(|| self.cursor.map(DiffLineRange::single))?;
+        let range = self
+            .selection
+            .or_else(|| self.cursor.map(DiffLineRange::single))?;
         let (start, end) = range.ordered();
-        let side_filter = (self.mode == DiffMode::Split && start.side == end.side)
-            .then_some(start.side);
+        let side_filter =
+            (self.mode == DiffMode::Split && start.side == end.side).then_some(start.side);
 
         let mut lines: Vec<&str> = Vec::new();
         for fi in start.file..=end.file.min(self.files.len().saturating_sub(1)) {
@@ -626,7 +572,11 @@ impl DiffState {
             }
             for hi in h_lo..=h_hi {
                 let hunk = &file.hunks[hi];
-                let l_lo = if fi == start.file && hi == start.hunk { start.line } else { 0 };
+                let l_lo = if fi == start.file && hi == start.hunk {
+                    start.line
+                } else {
+                    0
+                };
                 let l_hi = if fi == end.file && hi == end.hunk {
                     end.line.min(hunk.lines.len().saturating_sub(1))
                 } else {
@@ -638,8 +588,8 @@ impl DiffState {
                 for line in &hunk.lines[l_lo..=l_hi] {
                     if let Some(side) = side_filter {
                         let matches_side = match side {
-                            DiffSide::Old => line.old.is_some(),
-                            DiffSide::New => line.new.is_some(),
+                            Side::Old => line.old.is_some(),
+                            Side::New => line.new.is_some(),
                         };
                         if !matches_side {
                             continue;
@@ -668,7 +618,7 @@ impl DiffState {
     pub fn highlights_for(
         &self,
         file: usize,
-        side: DiffSide,
+        side: Side,
         line_number: u32,
     ) -> impl Iterator<Item = &DiffHighlight> {
         self.highlights
@@ -691,7 +641,8 @@ impl DiffState {
     pub fn handle_key(&mut self, ev: &KeyEvent, page_step: usize) -> DiffKeyAction {
         let page = page_step.max(1) as isize;
         let extend = ev.mods.shift && !ev.mods.cmd && !ev.mods.ctrl && !ev.mods.alt;
-        let plain = !ev.mods.shift && !ev.mods.cmd && !ev.mods.ctrl && !ev.mods.alt && !ev.mods.logo;
+        let plain =
+            !ev.mods.shift && !ev.mods.cmd && !ev.mods.ctrl && !ev.mods.alt && !ev.mods.logo;
 
         match &ev.key {
             Key::Command('c') => {
@@ -750,11 +701,11 @@ impl DiffState {
                 }
             }
             Key::Left if plain && self.mode == DiffMode::Split => {
-                self.switch_split_side(DiffSide::Old);
+                self.switch_split_side(Side::Old);
                 DiffKeyAction::Handled
             }
             Key::Right if plain && self.mode == DiffMode::Split => {
-                self.switch_split_side(DiffSide::New);
+                self.switch_split_side(Side::New);
                 DiffKeyAction::Handled
             }
             Key::Text(s) if plain && s == "]" => match self.next_hunk() {
@@ -777,7 +728,9 @@ impl DiffState {
                 DiffKeyAction::SelectionChanged(self.selection)
             }
             Key::Enter if plain => {
-                let Some(range) = self.selection.or_else(|| self.cursor.map(DiffLineRange::single))
+                let Some(range) = self
+                    .selection
+                    .or_else(|| self.cursor.map(DiffLineRange::single))
                 else {
                     return DiffKeyAction::Ignored;
                 };

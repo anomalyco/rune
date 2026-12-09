@@ -1,10 +1,10 @@
-//! Word changes on a pair of lines as OpenCode Desktop marks them: Pierre's `word-line` mode
-//! (`@pierre/diffs` `renderDiffWithHighlighter.js:176-190`, with `lineDiffType: "word-line"` and
-//! `maxLineDiffLength: 1000` from session-ui `pierre/index.ts:314-315`). jsdiff's
-//! `diffWordsWithSpace` (`diff` 9.0.0, `libesm/diff/word.js:267-281` over `libesm/diff/base.js`)
-//! diffs the lines' words, and each side's change is one range from its first changed word to its
-//! last (`pushWordLineDecorations`, `renderDiffWithHighlighter.js:146-175`), so "MAX_RETRIES = 3"
-//! against "MAX_ATTEMPTS = 5" is one change, the unchanged " = " inside it.
+//! Word changes on a pair of lines matching `@pierre/diffs` `word-line` mode
+//! (`renderDiffWithHighlighter.js:176-190`, `lineDiffType: "word-line"`,
+//! `maxLineDiffLength: 1000`). Uses jsdiff's `diffWordsWithSpace` (`diff` 9.0.0,
+//! `libesm/diff/word.js:267-281` over `libesm/diff/base.js`), returning one enclosing byte range
+//! per side from its first changed word to its last (`pushWordLineDecorations`,
+//! `renderDiffWithHighlighter.js:146-175`), so `"MAX_RETRIES = 3"` against `"MAX_ATTEMPTS = 5"`
+//! produces one range covering the unchanged `" = "` between them.
 
 use std::ops::Range;
 
@@ -12,8 +12,9 @@ use std::ops::Range;
 const MAX_LINE_DIFF_LENGTH: usize = 1000;
 
 /// The byte range of `old` and of `new` that differs, each from its first changed word to its
-/// last; `None` on a side nothing was removed from or added to.
-pub(crate) fn words(old: &str, new: &str) -> (Option<Range<usize>>, Option<Range<usize>>) {
+/// last; `None` on a side where nothing was removed or added, or when either line exceeds 1,000
+/// UTF-16 code units.
+pub fn word_diff(old: &str, new: &str) -> (Option<Range<usize>>, Option<Range<usize>>) {
     let utf16 = |s: &str| s.encode_utf16().count();
     if utf16(old) > MAX_LINE_DIFF_LENGTH || utf16(new) > MAX_LINE_DIFF_LENGTH {
         return (None, None);
@@ -44,6 +45,21 @@ pub(crate) fn words(old: &str, new: &str) -> (Option<Range<usize>>, Option<Range
         }
     }
     (ra, rb)
+}
+
+/// JavaScript's `\s`: WhiteSpace and LineTerminator (`U+FEFF` included, `U+0085` excluded).
+pub(super) fn js_space(c: char) -> bool {
+    matches!(
+        c,
+        '\t' | '\n' | '\u{B}' | '\u{C}' | '\r' | ' ' | '\u{A0}' | '\u{1680}' | '\u{2000}'
+            ..='\u{200A}'
+                | '\u{2028}'
+                | '\u{2029}'
+                | '\u{202F}'
+                | '\u{205F}'
+                | '\u{3000}'
+                | '\u{FEFF}'
+    )
 }
 
 /// jsdiff's `WordsWithSpaceDiff.tokenize` (`word.js:268-276`): a line break, a run of word
@@ -86,14 +102,20 @@ fn tokens(s: &str) -> Vec<Range<usize>> {
 
 /// jsdiff's `extendedWordChars` (`word.js:23`).
 fn word_char(c: char) -> bool {
-    matches!(c, 'a'..='z' | 'A'..='Z' | '0'..='9' | '_' | '\u{AD}' | '\u{C0}'..='\u{D6}' | '\u{D8}'..='\u{F6}'
-        | '\u{F8}'..='\u{2C6}' | '\u{2C8}'..='\u{2D7}' | '\u{2DE}'..='\u{2FF}' | '\u{1E00}'..='\u{1EFF}')
-}
-
-/// JavaScript's `\s`: WhiteSpace and LineTerminator (U+FEFF in, U+0085 out, unlike Rust's).
-fn js_space(c: char) -> bool {
-    matches!(c, '\t' | '\n' | '\u{B}' | '\u{C}' | '\r' | ' ' | '\u{A0}' | '\u{1680}' | '\u{2000}'..='\u{200A}'
-        | '\u{2028}' | '\u{2029}' | '\u{202F}' | '\u{205F}' | '\u{3000}' | '\u{FEFF}')
+    matches!(
+        c,
+        'a'..='z'
+            | 'A'..='Z'
+            | '0'..='9'
+            | '_'
+            | '\u{AD}'
+            | '\u{C0}'..='\u{D6}'
+            | '\u{D8}'..='\u{F6}'
+            | '\u{F8}'..='\u{2C6}'
+            | '\u{2C8}'..='\u{2D7}'
+            | '\u{2DE}'..='\u{2FF}'
+            | '\u{1E00}'..='\u{1EFF}'
+    )
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -123,17 +145,19 @@ struct Path {
     last: Option<usize>,
 }
 
-/// jsdiff's `Diff.diffWithOptionsObj` (`base.js:20-133`) without its time and edit limits,
-/// which Pierre leaves unset: Myers' greedy search that branches from the path furthest along
-/// the old side, preferring a removal when both reach as far, and stops considering diagonals
-/// past the edit graph's edges.
+/// jsdiff's `Diff.diffWithOptionsObj` (`base.js:20-133`) without its time and edit limits:
+/// Myers' greedy search that branches from the path furthest along the old side, preferring a
+/// removal when both reach as far, and stops considering diagonals past the edit graph's edges.
 fn diff(old: &[&str], new: &[&str]) -> Vec<Component> {
     let (old_len, new_len) = (old.len() as isize, new.len() as isize);
     let mut nodes: Vec<Node> = Vec::new();
     let off = old_len + new_len + 1;
     let mut best: Vec<Option<Path>> = vec![None; (2 * off + 1) as usize];
     let at = |d: isize| (d + off) as usize;
-    let mut first = Path { old_pos: -1, last: None };
+    let mut first = Path {
+        old_pos: -1,
+        last: None,
+    };
     let new_pos = extract_common(&mut first, &mut nodes, old, new, 0);
     if first.old_pos + 1 >= old_len && new_pos + 1 >= new_len {
         return build(&nodes, first.last);
@@ -148,7 +172,11 @@ fn diff(old: &[&str], new: &[&str]) -> Vec<Component> {
             let can_add = add.is_some_and(|p| (0..new_len).contains(&(p.old_pos - d)));
             let can_remove = remove.is_some_and(|p| p.old_pos + 1 < old_len);
             let mut base = match (add, remove) {
-                (Some(a), r) if can_add && (!can_remove || r.is_some_and(|r| r.old_pos < a.old_pos)) => add_to_path(&mut nodes, a, Edit::Added, 0),
+                (Some(a), r)
+                    if can_add && (!can_remove || r.is_some_and(|r| r.old_pos < a.old_pos)) =>
+                {
+                    add_to_path(&mut nodes, a, Edit::Added, 0)
+                }
                 (_, Some(r)) if can_remove => add_to_path(&mut nodes, r, Edit::Removed, 1),
                 _ => {
                     best[at(d)] = None;
@@ -177,27 +205,54 @@ fn diff(old: &[&str], new: &[&str]) -> Vec<Component> {
 /// the same edit.
 fn add_to_path(nodes: &mut Vec<Node>, path: Path, edit: Edit, old_inc: isize) -> Path {
     let node = match path.last.map(|i| (i, &nodes[i])) {
-        Some((_, last)) if last.c.edit == edit => Node { c: Component { count: last.c.count + 1, edit }, prev: last.prev },
-        _ => Node { c: Component { count: 1, edit }, prev: path.last },
+        Some((_, last)) if last.c.edit == edit => Node {
+            c: Component {
+                count: last.c.count + 1,
+                edit,
+            },
+            prev: last.prev,
+        },
+        _ => Node {
+            c: Component { count: 1, edit },
+            prev: path.last,
+        },
     };
     nodes.push(node);
-    Path { old_pos: path.old_pos + old_inc, last: Some(nodes.len() - 1) }
+    Path {
+        old_pos: path.old_pos + old_inc,
+        last: Some(nodes.len() - 1),
+    }
 }
 
 /// `base.js:148-166`: follows the diagonal while the tokens match, and returns the new side's
 /// position.
-fn extract_common(path: &mut Path, nodes: &mut Vec<Node>, old: &[&str], new: &[&str], d: isize) -> isize {
+fn extract_common(
+    path: &mut Path,
+    nodes: &mut Vec<Node>,
+    old: &[&str],
+    new: &[&str],
+    d: isize,
+) -> isize {
     let (old_len, new_len) = (old.len() as isize, new.len() as isize);
     let mut old_pos = path.old_pos;
     let mut new_pos = old_pos - d;
     let mut common = 0;
-    while new_pos + 1 < new_len && old_pos + 1 < old_len && old[(old_pos + 1) as usize] == new[(new_pos + 1) as usize] {
+    while new_pos + 1 < new_len
+        && old_pos + 1 < old_len
+        && old[(old_pos + 1) as usize] == new[(new_pos + 1) as usize]
+    {
         new_pos += 1;
         old_pos += 1;
         common += 1;
     }
     if common > 0 {
-        nodes.push(Node { c: Component { count: common, edit: Edit::Kept }, prev: path.last });
+        nodes.push(Node {
+            c: Component {
+                count: common,
+                edit: Edit::Kept,
+            },
+            prev: path.last,
+        });
         path.last = Some(nodes.len() - 1);
     }
     path.old_pos = old_pos;

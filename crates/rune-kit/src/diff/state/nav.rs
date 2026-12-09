@@ -3,7 +3,7 @@
 use rune::{KeyEvent, Tx};
 
 use super::{DiffAction, DiffState, Expand, GAP_H, HEADER_H, LINE_H, LineRef, NOTE_H, Row};
-use crate::diff::model::Side;
+use crate::diff::Side;
 
 impl DiffState {
     pub fn visible_file(&self) -> usize {

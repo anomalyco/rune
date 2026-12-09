@@ -21,7 +21,11 @@ fn lcs<T: Eq>(a: &[T], b: &[T]) -> usize {
     let mut dp = vec![vec![0usize; b.len() + 1]; a.len() + 1];
     for i in (0..a.len()).rev() {
         for j in (0..b.len()).rev() {
-            dp[i][j] = if a[i] == b[j] { dp[i + 1][j + 1] + 1 } else { dp[i + 1][j].max(dp[i][j + 1]) };
+            dp[i][j] = if a[i] == b[j] {
+                dp[i + 1][j + 1] + 1
+            } else {
+                dp[i + 1][j].max(dp[i][j + 1])
+            };
         }
     }
     dp[0][0]
@@ -52,7 +56,9 @@ fn scripts_are_minimal_and_rebuild_the_new_side() {
 fn many_scattered_edits_still_diff_line_by_line() {
     // Far past MAX_D edits: every seventh line changed across 30,000.
     let a: Vec<u32> = (0..30_000).collect();
-    let b: Vec<u32> = (0..30_000).map(|i| if i % 7 == 3 { i + 1_000_000 } else { i }).collect();
+    let b: Vec<u32> = (0..30_000)
+        .map(|i| if i % 7 == 3 { i + 1_000_000 } else { i })
+        .collect();
     let ops = diff(&a, &b);
     let (rebuilt, same) = apply(&a, &b, &ops);
     assert_eq!(rebuilt, b);
@@ -63,7 +69,14 @@ fn many_scattered_edits_still_diff_line_by_line() {
 fn adversarial_inputs_stay_within_bounds_and_rebuild_the_new_side() {
     // All equal.
     let eq: Vec<u32> = (0..2_500).collect();
-    assert_eq!(diff(&eq, &eq), vec![Op::Equal { old: 0, new: 0, len: 2_500 }]);
+    assert_eq!(
+        diff(&eq, &eq),
+        vec![Op::Equal {
+            old: 0,
+            new: 0,
+            len: 2_500
+        }]
+    );
 
     // All different, both below and past MAX_D.
     for n in [50usize, 2_000] {
@@ -108,10 +121,18 @@ fn runs_coalesce_with_deletions_first() {
     assert_eq!(
         diff(&a, &b),
         vec![
-            Op::Equal { old: 0, new: 0, len: 1 },
+            Op::Equal {
+                old: 0,
+                new: 0,
+                len: 1
+            },
             Op::Delete { old: 1, len: 2 },
             Op::Insert { new: 1, len: 2 },
-            Op::Equal { old: 3, new: 3, len: 1 },
+            Op::Equal {
+                old: 3,
+                new: 3,
+                len: 1
+            },
             Op::Insert { new: 4, len: 1 },
         ]
     );
@@ -120,10 +141,19 @@ fn runs_coalesce_with_deletions_first() {
 
 #[test]
 fn word_changes_cover_changed_words_and_join_across_spaces() {
-    use super::super::words::words;
-    let (a, b) = words("let total = price * count;", "let total = price * amount + tax;");
+    use super::super::word_diff;
+    let (a, b) = word_diff(
+        "let total = price * count;",
+        "let total = price * amount + tax;",
+    );
     assert_eq!(a, Some(20..25));
-    assert_eq!(&"let total = price * amount + tax;"[b.unwrap()], "amount + tax");
-    assert_eq!(words("fn main() {}", "SELECT * FROM users"), (Some(0..12), Some(0..19)));
-    assert_eq!(words("same", "same"), (None, None));
+    assert_eq!(
+        &"let total = price * amount + tax;"[b.unwrap()],
+        "amount + tax"
+    );
+    assert_eq!(
+        word_diff("fn main() {}", "SELECT * FROM users"),
+        (Some(0..12), Some(0..19))
+    );
+    assert_eq!(word_diff("same", "same"), (None, None));
 }

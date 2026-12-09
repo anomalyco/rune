@@ -6,7 +6,7 @@ use std::any::Any;
 use rune::{Color, Cursor, El, Icon, col, icon, row, text};
 
 use super::{CODE_PAD, DiffLabel, DiffView, View};
-use crate::diff::model::FileStatus;
+use crate::diff::FileStatus;
 use crate::diff::state::{DiffState, EXPAND_STEP, Expand};
 
 static EXPAND_UP: Icon = Icon {

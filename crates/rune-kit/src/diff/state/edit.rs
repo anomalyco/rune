@@ -5,7 +5,7 @@ use rune::{KeyEvent, TextEdit, Tx};
 
 use super::{DiffState, FileUi, LineRef, digits, gaps, hunks_ordered, side_lines};
 use crate::diff::edit::{Editing, Keyed};
-use crate::diff::model::{DiffOptions, FileDiff, Side};
+use crate::diff::{DiffOptions, FileDiff, Side};
 
 impl DiffState {
     /// Whether `file`'s new side can be edited in place: it is in bounds, has both stored whole
