@@ -3,6 +3,17 @@
 
 use super::*;
 
+/// Maximum early-arrival tolerance when checking whether a paced loop's `loop_wake` is due.
+///
+/// When a hardware display link or frame cap paces a window at the same cadence as a capped loop
+/// (for example `App::ambient_fps(30.0)` driving a 30 fps `Loader`), the runtime's own timer is
+/// withheld and frames arrive on the paced display ticks instead. Frame-to-frame wakeup and
+/// drawable-acquire jitter (~0.5–3 ms) routinely lands `wall` a few milliseconds before
+/// `last_clock + interval`. Accepting up to a quarter of the armed interval (capped at 5 ms)
+/// absorbs pacing jitter without accepting a full hardware tick early on 60 Hz (16.7 ms) or
+/// 120 Hz (8.3 ms) panels, and without firing slow loops far ahead of their deadline.
+const MAX_LOOP_DUE_SLACK: f64 = 0.005;
+
 impl CyclePaint {
     #[inline]
     pub(in crate::runtime::paint) fn note_drawn_loop(&mut self, node: usize) {
@@ -128,6 +139,19 @@ impl RuntimeCore {
         self.paint.keep.cycles.paint
     }
 
+    /// Whether a paced loop or animated icon wake armed at `due` is due at wall clock `wall`,
+    /// allowing bounded sub-frame jitter so display-link / `ambient_fps` ticks matching the
+    /// loop's cadence take the loop-only fast path instead of falling back to a full paint.
+    #[inline]
+    fn loop_wake_due(&self, due: f64, wall: f64) -> bool {
+        if wall >= due {
+            return true;
+        }
+        let interval = (due - self.clock).max(0.0);
+        let slack = (interval * 0.25).min(MAX_LOOP_DUE_SLACK);
+        due - wall <= slack
+    }
+
     /// A loop's wake on a window that otherwise rests: samples the cycles into their slots of
     /// the last paint, and nothing else runs. False, for an ordinary frame, when anything else
     /// is due: another deadline, the app's timer, input, a commit, a changed scene.
@@ -136,7 +160,7 @@ impl RuntimeCore {
         let Some((due, _)) = self.motion.loop_wake() else { return false };
         let wall = self.now_clock();
         let keep = &self.paint.keep.cycles;
-        if wall < due || keep.mixed || keep.retained_conflict || self.paint.has_busy_retained_layers()
+        if !self.loop_wake_due(due, wall) || keep.mixed || keep.retained_conflict || self.paint.has_busy_retained_layers()
             || !keep.icons.is_empty() || keep.generation != self.commit.commits
             || (keep.slots.is_empty() && keep.dot_cycles.is_empty())
             || keep.slots.len() != keep.drawn_loops.len() || keep.dot_cycles.len() != keep.dot_cycle_count
@@ -160,7 +184,7 @@ impl RuntimeCore {
         {
             self.paint.keep.off_once = true;
         }
-        if let (Some((due, phase)), Some(dt)) = (self.motion.loop_wake(), self.ambient.map(f64::from)) && self.clock >= due {
+        if let (Some((due, phase)), Some(dt)) = (self.motion.loop_wake(), self.ambient.map(f64::from)) {
             self.motion.set_loop_wake((self.clock + dt, phase + (self.clock + dt - due) * f64::from(self.time_scale)));
         }
         true
@@ -238,7 +262,7 @@ impl RuntimeCore {
         if !why.is_empty() { return Err(why); }
         // Running, only loops / icons / recorded opacity tracks / linear live opacity tweens / rigid scrolls move;
         // resting, a stepped cycle's or animated icon's wake is due.
-        let due = self.motion.loop_wake().is_some_and(|(due, _)| wall >= due);
+        let due = self.motion.loop_wake().is_some_and(|(due, _)| self.loop_wake_due(due, wall));
         let mut allowed = AnimSource::LOOP;
         if has_icons { allowed |= AnimSource::ICON_ANIM; }
         if has_track_slots { allowed |= AnimSource::TRACKS; }
