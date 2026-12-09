@@ -1,12 +1,14 @@
 use std::cell::{Cell, RefCell};
 use std::mem::size_of;
 use std::rc::Rc;
+use std::time::Duration;
 
 use super::*;
 use crate::states::{StateAccess, States};
 use crate::{
-    Cx, Drag, El, Env, Live, MagnifyEvent, Phase, PointerPress, RotateEvent, Runtime, ScrollSpec,
-    TouchEvent, TouchHandler, TouchPhase, Transition, Tx, col, el,
+    Cx, Drag, El, Env, Live, MagnifyEvent, Phase, PointerEvent, PointerKind, PointerMetrics,
+    PointerPress, RotateEvent, Runtime, ScrollSpec, TouchEvent, TouchHandler, TouchPhase,
+    Transition, Tx, col, el,
 };
 
 fn approx(a: f32, b: f32) -> bool {
@@ -23,6 +25,27 @@ fn sizes_stay_within_budget_and_touch_event_helpers_work() {
     assert_eq!(ev.phase, TouchPhase::Started);
     assert_eq!(ev.window(), PointerPress { x: 0.0, y: 0.0 });
     assert_eq!((ev.x, ev.y, ev.w, ev.h, ev.start_x, ev.start_y, ev.time), (0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0));
+    assert_eq!(ev.pointer_kind(), PointerKind::Touch);
+    assert_eq!(ev.pointer_id(), 42);
+    assert_eq!(ev.metrics(), None);
+
+    let touch_m = PointerMetrics::new().with_pressure(0.6).with_contact_size(14.0, 10.0);
+    let ev_m = ev.with_metrics(Some(touch_m));
+    assert_eq!(ev_m.pointer_kind(), PointerKind::Touch);
+    assert_eq!(ev_m.pointer_id(), 42);
+    assert_eq!(ev_m.metrics(), Some(touch_m));
+
+    let dirty_pen = PointerMetrics::new().with_pressure(1.5).with_tilt(120.0, -95.0).with_twist(370.0);
+    let ev_pen = ev.with_pointer_kind(PointerKind::Pen).with_metrics(Some(dirty_pen));
+    assert_eq!(ev_pen.pointer_kind(), PointerKind::Pen);
+    assert_eq!(
+        ev_pen.metrics(),
+        Some(PointerMetrics::new().with_pressure(1.0).with_tilt(90.0, -90.0).with_twist(10.0))
+    );
+
+    let ev_mouse = ev_m.with_pointer_kind(PointerKind::Mouse);
+    assert_eq!(ev_mouse.pointer_kind(), PointerKind::Mouse);
+    assert_eq!(ev_mouse.metrics(), None);
 }
 
 #[test]
@@ -705,4 +728,234 @@ fn touch_handler_erased_api_on_touch_any_and_chaining() {
     rt.touch(7, TouchPhase::Ended, 30.0, 30.0, 0.05);
     rt.frame(1.0 / 60.0);
     assert_eq!(*seen.borrow(), vec![(7, TouchPhase::Started), (7, TouchPhase::Ended)]);
+}
+
+#[test]
+fn on_touch_preserves_pointer_telemetry_across_phases_stylus_and_cancel() {
+    #[derive(Default)]
+    struct S { events: Vec<TouchEvent> }
+    fn view(_: &S, _: &mut Cx<S>) -> El {
+        el().key("canvas").size(200.0, 200.0).on_touch(|s: &mut S, ev: TouchEvent, _| { s.events.push(ev); true })
+    }
+
+    let mut rt = Runtime::new(S::default(), view, (200.0, 200.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+
+    // 1. Direct finger touch telemetry across Started, Moved, Ended.
+    let m_start = PointerMetrics::new().with_pressure(0.25).with_contact_size(12.0, 10.0);
+    let m_move = PointerMetrics::new().with_pressure(0.75).with_contact_size(18.0, 14.0);
+    let m_end = PointerMetrics::new().with_pressure(0.05).with_contact_size(9.0, 8.0);
+    rt.touch_with_metrics(7, TouchPhase::Started, 40.0, 50.0, 0.1, Some(m_start));
+    rt.touch_with_metrics(7, TouchPhase::Moved, 70.0, 60.0, 0.12, Some(m_move));
+    rt.touch_with_metrics(7, TouchPhase::Ended, 75.0, 65.0, 0.15, Some(m_end));
+    rt.frame(1.0 / 60.0);
+
+    let got: Vec<_> = rt.state.events.iter().map(|e| (e.id, e.phase, e.pointer_kind(), e.pointer_id(), e.metrics())).collect();
+    assert_eq!(got, vec![
+        (7, TouchPhase::Started, PointerKind::Touch, 7, Some(m_start)),
+        (7, TouchPhase::Moved, PointerKind::Touch, 7, Some(m_move)),
+        (7, TouchPhase::Ended, PointerKind::Touch, 7, Some(m_end)),
+    ]);
+
+    // 2. Host-reported TouchPhase::Cancelled carries its cancellation telemetry.
+    rt.state.events.clear();
+    let m_cancel = PointerMetrics::new().with_pressure(0.4).with_contact_size(11.0, 11.0);
+    rt.touch_with_metrics(8, TouchPhase::Started, 30.0, 30.0, 0.2, Some(m_start));
+    rt.touch_with_metrics(8, TouchPhase::Cancelled, 35.0, 35.0, 0.22, Some(m_cancel));
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.state.events.len(), 2);
+    let c = rt.state.events[1];
+    assert_eq!((c.phase, c.pointer_kind(), c.pointer_id(), c.metrics()), (TouchPhase::Cancelled, PointerKind::Touch, 8, Some(m_cancel)));
+
+    // 3. Stylus/pen telemetry survives direct delivery and synthetic cancel_pointer keeps last telemetry.
+    rt.state.events.clear();
+    let m_pen_start = PointerMetrics::new()
+        .with_pressure(0.5).with_tilt(20.0, -15.0).with_twist(90.0)
+        .with_contact_size(3.0, 2.5).with_tangential_pressure(0.3).with_barrel(true);
+    let m_pen_move = PointerMetrics::new()
+        .with_pressure(0.9).with_tilt(35.0, 10.0).with_twist(135.0)
+        .with_contact_size(4.0, 3.0).with_eraser(true);
+    rt.with_scoped_driver(|core, app| {
+        core.with_pointer_telemetry(PointerTelemetry::pen(19, Some(m_pen_start)), |rt| {
+            rt.touch_with_pointer(app, 19, TouchPhase::Started, 60.0, 60.0, 0.3, cx::PrimaryPointer::Hover);
+        });
+        core.with_pointer_telemetry(PointerTelemetry::pen(19, Some(m_pen_move)), |rt| {
+            rt.touch_with_pointer(app, 19, TouchPhase::Moved, 80.0, 70.0, 0.32, cx::PrimaryPointer::Hover);
+        });
+    });
+    rt.frame(1.0 / 60.0);
+    rt.cancel_pointer();
+    rt.frame(1.0 / 60.0);
+    let pen_got: Vec<_> = rt.state.events.iter().map(|e| (e.phase, e.pointer_kind(), e.pointer_id(), e.metrics())).collect();
+    assert_eq!(pen_got, vec![
+        (TouchPhase::Started, PointerKind::Pen, 19, Some(m_pen_start)),
+        (TouchPhase::Moved, PointerKind::Pen, 19, Some(m_pen_move)),
+        (TouchPhase::Cancelled, PointerKind::Pen, 19, Some(m_pen_move)),
+    ]);
+
+    // 4. Plain rt.touch(...) without scoped telemetry defaults to Touch + id + None metrics.
+    rt.state.events.clear();
+    rt.touch(99, TouchPhase::Started, 20.0, 20.0, 0.4);
+    rt.touch(99, TouchPhase::Ended, 20.0, 20.0, 0.42);
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.state.events.len(), 2);
+    for ev in &rt.state.events {
+        assert_eq!((ev.pointer_kind(), ev.pointer_id(), ev.metrics()), (PointerKind::Touch, 99, None));
+    }
+}
+
+#[test]
+fn declined_on_touch_preserves_pointer_telemetry_for_press_drag_and_long_press_drag() {
+    #[derive(Default)]
+    struct S {
+        touch_seen: Vec<TouchEvent>,
+        presses: Vec<PointerEvent>,
+        drags: Vec<(Phase, PointerKind, u64, Option<PointerMetrics>, bool)>,
+        lp_drags: Vec<(Phase, PointerKind, u64, Option<PointerMetrics>, bool)>,
+        raw_claimed: Vec<TouchEvent>,
+    }
+
+    fn view(_: &S, _: &mut Cx<S>) -> El {
+        el().size(400.0, 200.0)
+            .child(
+                el().key("press_btn").absolute(0.0, 0.0).size(100.0, 100.0)
+                    .on_touch(|s: &mut S, ev: TouchEvent, _| { s.touch_seen.push(ev); false })
+                    .on_press(|s: &mut S, tx: &mut Tx| { if let Some(p) = tx.press_point() { s.presses.push(p); } }),
+            )
+            .child(
+                el().key("drag_pad").absolute(100.0, 0.0).size(100.0, 100.0)
+                    .touch_drags_at_once()
+                    .on_touch(|s: &mut S, ev: TouchEvent, _| { s.touch_seen.push(ev); false })
+                    .on_drag(|s: &mut S, d: &mut Drag, _| {
+                        s.drags.push((d.phase, d.pointer_kind(), d.pointer_id(), d.metrics(), d.touch()));
+                    }),
+            )
+            .child(
+                el().key("lp_pad").absolute(200.0, 0.0).size(100.0, 100.0)
+                    .long_press_delay(Duration::from_millis(200))
+                    .on_touch(|s: &mut S, ev: TouchEvent, _| { s.touch_seen.push(ev); false })
+                    .on_long_press_drag(|s: &mut S, d: &mut Drag, _| {
+                        s.lp_drags.push((d.phase, d.pointer_kind(), d.pointer_id(), d.metrics(), d.touch()));
+                    }),
+            )
+            .child(
+                el().key("raw_pad").absolute(300.0, 0.0).size(100.0, 100.0)
+                    .on_touch(|s: &mut S, ev: TouchEvent, _| { s.raw_claimed.push(ev); true }),
+            )
+    }
+
+    let mut rt = Runtime::new(S::default(), view, (400.0, 200.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+
+    // 1. Declined on_touch -> on_press preserves press_point telemetry.
+    let m_press_down = PointerMetrics::new().with_pressure(0.45).with_contact_size(12.0, 11.0);
+    let m_press_up = PointerMetrics::new().with_pressure(0.35).with_contact_size(10.0, 9.0);
+    rt.touch_with_metrics(11, TouchPhase::Started, 50.0, 50.0, 0.0, Some(m_press_down));
+    rt.touch_with_metrics(11, TouchPhase::Ended, 50.0, 50.0, 0.04, Some(m_press_up));
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.state.touch_seen.len(), 1);
+    assert_eq!(rt.state.touch_seen[0].metrics(), Some(m_press_down));
+    assert_eq!(rt.state.presses.len(), 1);
+    let p = rt.state.presses[0];
+    assert_eq!((p.pointer_kind(), p.pointer_id(), p.metrics(), p.touch()), (PointerKind::Touch, 11, Some(m_press_up), true));
+
+    // 2. Declined on_touch -> same-frame on_drag preserves per-sample telemetry on Down/Move/Up.
+    let m_d0 = PointerMetrics::new().with_pressure(0.2).with_contact_size(10.0, 10.0);
+    let m_d1 = PointerMetrics::new().with_pressure(0.8).with_contact_size(16.0, 14.0);
+    let m_d2 = PointerMetrics::new().with_pressure(0.1).with_contact_size(8.0, 8.0);
+    rt.touch_with_metrics(12, TouchPhase::Started, 120.0, 50.0, 0.1, Some(m_d0));
+    rt.touch_with_metrics(12, TouchPhase::Moved, 160.0, 50.0, 0.12, Some(m_d1));
+    rt.touch_with_metrics(12, TouchPhase::Ended, 175.0, 50.0, 0.14, Some(m_d2));
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.state.drags, vec![
+        (Phase::Down, PointerKind::Touch, 12, Some(m_d0), true),
+        (Phase::Move, PointerKind::Touch, 12, Some(m_d1), true),
+        (Phase::Up, PointerKind::Touch, 12, Some(m_d2), true),
+    ]);
+
+    // 3. Declined on_touch -> on_long_press_drag preserves telemetry on Down (hold fire), Move, Up.
+    let m_lp0 = PointerMetrics::new().with_pressure(0.55).with_contact_size(13.0, 12.0);
+    let m_lp1 = PointerMetrics::new().with_pressure(0.85).with_contact_size(17.0, 15.0);
+    let m_lp2 = PointerMetrics::new().with_pressure(0.15).with_contact_size(9.0, 9.0);
+    let m_raw = PointerMetrics::new().with_pressure(0.6).with_contact_size(14.0, 14.0);
+    rt.touch_with_metrics(13, TouchPhase::Started, 250.0, 50.0, 0.2, Some(m_lp0));
+    rt.frame(0.0);
+    rt.frame(0.25);
+    // Start a pending on_touch on raw_pad so finger 13's Move/End also replay through RawTouchAction.
+    rt.touch_with_metrics(14, TouchPhase::Started, 350.0, 50.0, 0.5, Some(m_raw));
+    rt.touch_with_metrics(13, TouchPhase::Moved, 280.0, 60.0, 0.52, Some(m_lp1));
+    rt.touch_with_metrics(13, TouchPhase::Ended, 290.0, 65.0, 0.55, Some(m_lp2));
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.state.lp_drags, vec![
+        (Phase::Down, PointerKind::Touch, 13, Some(m_lp0), true),
+        (Phase::Move, PointerKind::Touch, 13, Some(m_lp1), true),
+        (Phase::Up, PointerKind::Touch, 13, Some(m_lp2), true),
+    ]);
+    assert_eq!(rt.state.raw_claimed.len(), 1);
+    assert_eq!((rt.state.raw_claimed[0].id, rt.state.raw_claimed[0].metrics()), (14, Some(m_raw)));
+}
+
+#[test]
+fn fifo_queued_token_zero_touch_preserves_pointer_telemetry() {
+    #[derive(Default)]
+    struct S {
+        presses: Vec<PointerEvent>,
+        drags: Vec<(Phase, PointerKind, u64, Option<PointerMetrics>, bool)>,
+        raw: Vec<TouchEvent>,
+    }
+
+    fn view(_: &S, _: &mut Cx<S>) -> El {
+        el().size(200.0, 200.0)
+            .child(
+                el().key("dragger").absolute(0.0, 0.0).size(100.0, 100.0).touch_drags_at_once()
+                    .on_drag(|s: &mut S, d: &mut Drag, _| {
+                        s.drags.push((d.phase, d.pointer_kind(), d.pointer_id(), d.metrics(), d.touch()));
+                    }),
+            )
+            .child(
+                el().key("btn").absolute(0.0, 100.0).size(100.0, 100.0)
+                    .on_press(|s: &mut S, tx: &mut Tx| { if let Some(p) = tx.press_point() { s.presses.push(p); } }),
+            )
+            .child(
+                el().key("raw").absolute(100.0, 0.0).size(100.0, 200.0)
+                    .on_touch(|s: &mut S, ev: TouchEvent, _| { s.raw.push(ev); true }),
+            )
+    }
+
+    let mut rt = Runtime::new(S::default(), view, (200.0, 200.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+
+    // 1. Finger 21 enters TouchState directly; finger 22 queues a pending `on_touch`, forcing
+    // finger 21's Moved & Ended through token == 0 FIFO replay.
+    let m0 = PointerMetrics::new().with_pressure(0.3).with_contact_size(11.0, 10.0);
+    let m1 = PointerMetrics::new().with_pressure(0.75).with_contact_size(15.0, 14.0);
+    let m2 = PointerMetrics::new().with_pressure(0.2).with_contact_size(9.0, 8.0);
+    let m_raw = PointerMetrics::new().with_pressure(0.65).with_contact_size(13.0, 13.0);
+    rt.touch_with_metrics(21, TouchPhase::Started, 30.0, 40.0, 0.0, Some(m0));
+    rt.touch_with_metrics(22, TouchPhase::Started, 150.0, 40.0, 0.01, Some(m_raw));
+    rt.touch_with_metrics(21, TouchPhase::Moved, 70.0, 40.0, 0.02, Some(m1));
+    rt.touch_with_metrics(21, TouchPhase::Ended, 80.0, 40.0, 0.03, Some(m2));
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.state.drags, vec![
+        (Phase::Down, PointerKind::Touch, 21, Some(m0), true),
+        (Phase::Move, PointerKind::Touch, 21, Some(m1), true),
+        (Phase::Up, PointerKind::Touch, 21, Some(m2), true),
+    ]);
+    assert_eq!(rt.state.raw.len(), 1);
+    assert_eq!((rt.state.raw[0].id, rt.state.raw[0].metrics()), (22, Some(m_raw)));
+
+    rt.touch_with_metrics(22, TouchPhase::Ended, 150.0, 40.0, 0.05, Some(m_raw));
+    rt.frame(1.0 / 60.0);
+
+    // 2. Finger 31 enters TouchState directly on `btn`; finger 32 queues a pending `on_touch`,
+    // forcing finger 31's Ended through token == 0 FIFO replay into `on_press`.
+    let m_tap_down = PointerMetrics::new().with_pressure(0.4).with_contact_size(10.0, 10.0);
+    let m_tap_up = PointerMetrics::new().with_pressure(0.5).with_contact_size(12.0, 11.0);
+    rt.touch_with_metrics(31, TouchPhase::Started, 40.0, 140.0, 0.1, Some(m_tap_down));
+    rt.touch_with_metrics(32, TouchPhase::Started, 150.0, 140.0, 0.11, Some(m_raw));
+    rt.touch_with_metrics(31, TouchPhase::Ended, 40.0, 140.0, 0.12, Some(m_tap_up));
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.state.presses.len(), 1);
+    let press = rt.state.presses[0];
+    assert_eq!((press.pointer_kind(), press.pointer_id(), press.metrics(), press.touch()), (PointerKind::Touch, 31, Some(m_tap_up), true));
 }

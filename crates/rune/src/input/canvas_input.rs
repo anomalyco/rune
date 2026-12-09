@@ -293,6 +293,8 @@ pub struct TouchEvent {
     pub window_y: f32,
     /// Event timestamp in seconds on the host or runtime steady clock.
     pub time: f64,
+    /// Pointer device class, identifier, and optional W3C Pointer Events Level 3 telemetry.
+    pub(crate) telemetry: crate::el::PointerTelemetry,
 }
 
 impl TouchEvent {
@@ -312,6 +314,7 @@ impl TouchEvent {
             window_x: 0.0,
             window_y: 0.0,
             time: 0.0,
+            telemetry: crate::el::PointerTelemetry::touch(id, None),
         }
     }
 
@@ -320,6 +323,44 @@ impl TouchEvent {
     #[inline]
     pub fn window(&self) -> crate::PointerPress {
         crate::PointerPress { x: self.window_x, y: self.window_y }
+    }
+
+    /// The input device class that produced this event (`Touch`, `Pen`, or `Mouse`).
+    #[inline]
+    pub fn pointer_kind(&self) -> crate::PointerKind {
+        self.telemetry.kind
+    }
+
+    /// Stable host-assigned pointer identifier (defaults to [`TouchEvent::id`] when synthesized
+    /// via [`TouchEvent::new`] or delivered without separate host telemetry).
+    #[inline]
+    pub fn pointer_id(&self) -> u64 {
+        self.telemetry.id
+    }
+
+    /// Optional W3C Pointer Events Level 3 stylus/touch telemetry (`None` when the host reports
+    /// no extra measurements).
+    #[inline]
+    pub fn metrics(&self) -> Option<crate::PointerMetrics> {
+        self.telemetry.metrics
+    }
+
+    /// Sets the input device class on this event, sanitizing telemetry (stripping metrics for
+    /// [`PointerKind::Mouse`](crate::PointerKind::Mouse)).
+    #[inline]
+    pub fn with_pointer_kind(mut self, kind: crate::PointerKind) -> Self {
+        self.telemetry.kind = kind;
+        self.telemetry = self.telemetry.sanitized();
+        self
+    }
+
+    /// Sets optional W3C Pointer Events Level 3 telemetry on this event (sanitized; stripped when
+    /// [`Self::pointer_kind`] is [`PointerKind::Mouse`](crate::PointerKind::Mouse)).
+    #[inline]
+    pub fn with_metrics(mut self, metrics: Option<crate::PointerMetrics>) -> Self {
+        self.telemetry.metrics = metrics;
+        self.telemetry = self.telemetry.sanitized();
+        self
     }
 }
 
