@@ -8,6 +8,7 @@ pub(crate) mod affine;
 mod bindings;
 mod encode;
 pub(crate) mod mask;
+pub(crate) mod motion_blur;
 mod plan;
 mod rest;
 mod tiles;
@@ -94,6 +95,9 @@ mod plan_frame_tests;
 #[path = "layers/mask_tests.rs"]
 mod mask_tests;
 #[cfg(test)]
+#[path = "layers/motion_blur_tests.rs"]
+mod motion_blur_tests;
+#[cfg(test)]
 #[path = "../runtime/layer_tests.rs"]
 mod tests;
 #[cfg(test)]
@@ -128,10 +132,12 @@ pub(super) struct Layers {
     stack: Vec<usize>,
     pub(super) pipelines: Vec<(wgpu::TextureFormat, wgpu::RenderPipeline)>, pub(super) blend_pipelines: Vec<(wgpu::TextureFormat, BlendMode, wgpu::RenderPipeline)>,
     pub(in crate::render) affine: Option<affine::AffinePipelines>, pub(in crate::render) mask: Option<mask::MaskPipelines>,
+    pub(in crate::render) motion_blur: Option<motion_blur::MotionBlurPipelines>,
     pub additive: Option<(wgpu::RenderPipeline, wgpu::RenderPipeline)>,
     pub blur: Option<layer_blur::Pipeline>,
     pub(super) element_shaders: Option<element_shader::Cache>,
     pub(super) pending_shaders: Vec<element_shader::ElementShaderDraw>, pub(super) pending_masks: Vec<mask::LayerMaskDraw>,
+    pub(super) pending_motion_blurs: Vec<motion_blur::LayerMotionBlurDraw>,
     pub(super) viewport: (u32, u32),
     page_bindings: PageBindings,
     allocations: u64,
@@ -198,7 +204,7 @@ impl Layers {
         self.plan.iter().enumerate().all(|(i, l)| match self.planner.dispositions.get(i) {
             Some(Disposition::Inline | Disposition::Skip | Disposition::Tiled { .. }) | None => true,
             Some(Disposition::Render { .. } | Disposition::Cached { .. }) => {
-                l.turn.is_none() && !l.free && l.blur == 0.0 && l.shader.is_none() && l.mask.is_none()
+                l.turn.is_none() && !l.free && l.blur == 0.0 && l.shader.is_none() && l.mask.is_none() && l.motion_blur.is_none()
             }
         })
     }
@@ -238,11 +244,11 @@ impl Default for Layers {
             tiled: tiles::TiledLayers::default(),
             spare: Vec::new(),
             stack: Vec::new(),
-            pipelines: Vec::new(), blend_pipelines: Vec::new(), affine: None, mask: None,
+            pipelines: Vec::new(), blend_pipelines: Vec::new(), affine: None, mask: None, motion_blur: None,
             additive: None,
             blur: None,
             element_shaders: None,
-            pending_shaders: Vec::new(), pending_masks: Vec::new(),
+            pending_shaders: Vec::new(), pending_masks: Vec::new(), pending_motion_blurs: Vec::new(),
             viewport: (0, 0),
             page_bindings: PageBindings::default(),
             allocations: 0,
@@ -357,6 +363,7 @@ impl Renderer {
         self.layers.stack.clear();
         if !self.layers.pending_shaders.is_sorted_by_key(|s| s.layer_instance) { self.layers.pending_shaders.sort_by_key(|s| s.layer_instance); }
         if !self.layers.pending_masks.is_sorted_by_key(|m| m.layer_instance) { self.layers.pending_masks.sort_by_key(|m| m.layer_instance); }
+        if !self.layers.pending_motion_blurs.is_sorted_by_key(|m| m.layer_instance) { self.layers.pending_motion_blurs.sort_by_key(|m| m.layer_instance); }
         for (index, i) in instances.iter().enumerate() {
             if i.kind() == Some(Kind::Layer) {
                     let parent = self.layers.stack.last().copied();
@@ -373,7 +380,7 @@ impl Renderer {
                     // Keep the actual clip separate so rounded corners never move.
                     let limit = parent.map_or(NO_CLIP, |p| {
                         let p = &self.layers.plan[p];
-                        let grow = (3.0 * p.blur).ceil();
+                        let grow = (3.0 * p.blur).ceil() + p.motion_blur_reach[0].max(p.motion_blur_reach[1]).ceil();
                         [p.clip[0].max(p.limit[0]) - grow, p.clip[1].max(p.limit[1]) - grow,
                             p.clip[2].min(p.limit[2]) + grow, p.clip[3].min(p.limit[3]) + grow]
                     });
@@ -382,6 +389,8 @@ impl Renderer {
                     let cached_hit = cache.is_some_and(|key| self.layers.retained.iter().any(|t| t.cache == Some(key)));
                     let shader = (i.params[3] == LAYER_SHADER_PARAM).then(|| self.layers.pending_shaders.binary_search_by_key(&(index as u32), |s| s.layer_instance).ok()).flatten();
                     let mask = (i.params[3] == LAYER_MASK_PARAM).then(|| self.layers.pending_masks.binary_search_by_key(&(index as u32), |m| m.layer_instance).ok()).flatten();
+                    let motion_blur = (i.params[3] == LAYER_MOTION_BLUR_PARAM).then(|| self.layers.pending_motion_blurs.binary_search_by_key(&(index as u32), |m| m.layer_instance).ok()).flatten();
+                    let motion_blur_reach = motion_blur.and_then(|idx| self.layers.pending_motion_blurs.get(idx)).map_or([0.0; 2], |d| d.reach_px);
                     let turn = i.layer_transform();
                     let planned = if turn.is_some_and(LayerTransform::is_singular) { Planned::Hidden } else { planned };
                     let parent_free = parent.is_some_and(|p| self.layers.plan[p].free);
@@ -411,8 +420,8 @@ impl Renderer {
                         fade: i.fade,
                         opacity,
                         blend: i.layer_blend(), blend_mode: i.layer_blend_mode(),
-                        blur, shader, mask,
-                        support: parent.map_or(0.0, |p| self.layers.plan[p].support) + (3.0 * blur).ceil(),
+                        blur, shader, mask, motion_blur, motion_blur_reach,
+                        support: parent.map_or(0.0, |p| self.layers.plan[p].support) + (3.0 * blur).ceil() + motion_blur_reach[0].max(motion_blur_reach[1]).ceil(),
                         cache,
                         cached_hit,
                         planned,
@@ -427,17 +436,19 @@ impl Renderer {
                     let l = &mut self.layers.plan[at];
                     l.end = index as u32;
                     let grow = (3.0 * l.blur).ceil();
+                    let rx = l.motion_blur_reach[0].ceil();
+                    let ry = l.motion_blur_reach[1].ceil();
                     // Retain off-viewport sources that can contribute through this or an ancestor's
                     // filter. Clipping to the destination viewport before filtering loses those taps.
                     let e = l.edges;
                     let vis = if l.free {
-                        [(e[0] - grow).max(l.frame[0] - grow).floor(), (e[1] - grow).max(l.frame[1] - grow).floor(),
-                            (e[2] + grow).min(l.frame[2] + grow).ceil(), (e[3] + grow).min(l.frame[3] + grow).ceil()]
+                        [(e[0] - grow).max(l.frame[0] - grow - rx).floor(), (e[1] - grow).max(l.frame[1] - grow - ry).floor(),
+                            (e[2] + grow).min(l.frame[2] + grow + rx).ceil(), (e[3] + grow).min(l.frame[3] + grow + ry).ceil()]
                     } else {
-                        [(e[0] - grow).max(l.clip[0].max(l.limit[0]) - grow).max(-l.support).floor(),
-                            (e[1] - grow).max(l.clip[1].max(l.limit[1]) - grow).max(-l.support).floor(),
-                            (e[2] + grow).min(l.clip[2].min(l.limit[2]) + grow).min(viewport.0 as f32 + l.support).ceil(),
-                            (e[3] + grow).min(l.clip[3].min(l.limit[3]) + grow).min(viewport.1 as f32 + l.support).ceil()]
+                        [(e[0] - grow).max(l.clip[0].max(l.limit[0]) - grow - rx).max(-l.support).floor(),
+                            (e[1] - grow).max(l.clip[1].max(l.limit[1]) - grow - ry).max(-l.support).floor(),
+                            (e[2] + grow).min(l.clip[2].min(l.limit[2]) + grow + rx).min(viewport.0 as f32 + l.support).ceil(),
+                            (e[3] + grow).min(l.clip[3].min(l.limit[3]) + grow + ry).min(viewport.1 as f32 + l.support).ceil()]
                     };
                     l.vis = vis;
                     if l.cache.is_some() {
@@ -448,10 +459,13 @@ impl Renderer {
                     } else {
                         l.edges = vis;
                     }
-                    let edges = match l.turn {
+                    let mut edges = match l.turn {
                         Some(lt) if l.edges[2] > l.edges[0] && l.edges[3] > l.edges[1] => lt.forward_bounds(l.edges),
                         _ => l.edges,
                     };
+                    if edges[2] > edges[0] && edges[3] > edges[1] && (rx > 0.0 || ry > 0.0) {
+                        edges = [edges[0] - rx, edges[1] - ry, edges[2] + rx, edges[3] + ry];
+                    }
                     if let Some(parent) = l.parent.filter(|&p| self.layers.plan[p].cache.is_none()) {
                         union(&mut self.layers.plan[parent].edges, edges);
                     }
@@ -496,6 +510,7 @@ impl Renderer {
             self.commit(device);
             self.paint_layers(device, &staging);
             self.upload_layer_masks(device, &staging);
+            self.upload_layer_motion_blurs(device, &staging);
             self.commit_tiled_layers(device, &staging, tiled_plan, spare_cap);
             self.layers.drop_tiled_for_monolithic(spare_cap);
             self.layers.trim_combined_retained();
@@ -732,9 +747,9 @@ impl Renderer {
         for l in &mut self.layers.plan {
             if !add { l.blend = Blend::SourceOver; }
             if !blur { l.blur = 0.0; }
-            if !isolate { l.shader = None; l.mask = None; l.blend_mode = BlendMode::Normal; }
+            if !isolate { l.shader = None; l.mask = None; l.motion_blur = None; l.motion_blur_reach = [0.0; 2]; l.blend_mode = BlendMode::Normal; }
         }
-        if isolate { self.ensure_blend_mode_pipelines(device); self.ensure_affine_layer_pipelines(device, add && plus_lighter); self.ensure_mask_layer_pipelines(device, add && plus_lighter); }
+        if isolate { self.ensure_blend_mode_pipelines(device); self.ensure_affine_layer_pipelines(device, add && plus_lighter); self.ensure_mask_layer_pipelines(device, add && plus_lighter); self.ensure_motion_blur_layer_pipelines(device, add && plus_lighter); }
         isolate
     }
 
@@ -742,7 +757,7 @@ impl Renderer {
     fn isolates(&self, index: usize) -> bool {
         let l = &self.layers.plan[index];
         let additive_parent = l.parent.is_some_and(|p| self.layers.plan[p].blend == Blend::PlusLighter);
-        !l.blend_mode.is_normal() || spec_isolates(l.cache.is_some(), l.shader.is_some() || l.mask.is_some(), l.opacity, l.blend, additive_parent, l.blur, l.fade, l.clip, l.turn.is_some(), l.hole)
+        !l.blend_mode.is_normal() || spec_isolates(l.cache.is_some(), l.shader.is_some() || l.mask.is_some() || l.motion_blur.is_some(), l.opacity, l.blend, additive_parent, l.blur, l.fade, l.clip, l.turn.is_some(), l.hole)
     }
 
     pub(super) fn add_layer_format(&mut self, device: &wgpu::Device, format: wgpu::TextureFormat) {
@@ -765,6 +780,7 @@ impl Renderer {
         self.layers.pipelines.push((format, pipeline));
         if let Some(a) = &mut self.layers.affine { a.ensure_for_format(device, format); }
         if let Some(m) = &mut self.layers.mask { m.ensure_for_format(device, format); }
+        if let Some(mb) = &mut self.layers.motion_blur { mb.ensure_for_format(device, format); }
         self.ensure_blend_modes_for_format(device, format);
     }
 
@@ -839,7 +855,7 @@ pub(super) fn needed_layer_features(instances: &[Instance]) -> (bool, bool, bool
                 if !hidden {
                     let sigma = layer_blur::sigma(i.params[2]);
                     let cache = i.params[3] == 1.0;
-                    let shader = i.params[3] == LAYER_SHADER_PARAM || i.params[3] == LAYER_MASK_PARAM;
+                    let shader = i.params[3] == LAYER_SHADER_PARAM || i.params[3] == LAYER_MASK_PARAM || i.params[3] == LAYER_MOTION_BLUR_PARAM;
                     let turn = i.layer_transform().is_some();
                     let hole = if cache { [0.0; 4] } else { i.radii };
                     plus_lighter |= additive;

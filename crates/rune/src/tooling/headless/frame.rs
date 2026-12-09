@@ -503,6 +503,7 @@ impl<F: FnMut(FrameShot, Vec<u8>) -> Result<(), String>> FrameHost for HeadlessF
                 ui.set_fade_stops(ort.fade_stops());
                 ui.set_element_shaders(ort.element_shaders());
                 ui.set_layer_masks(ort.layer_masks());
+                ui.set_layer_motion_blurs(ort.layer_motion_blurs());
                 ui.prepare_ui(&s.gpu.device, &s.gpu.queue, &mut ort.text.atlas, &ort.instances, (s.wp, s.hp));
                 ui.draw_over(&mut prepared.encoder, view);
             }

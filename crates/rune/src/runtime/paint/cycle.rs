@@ -101,7 +101,7 @@ pub(super) struct OpenCycle {
     icon_start: usize,
     surface_start: usize,
     material_start: usize,
-    shader_start: usize, mask_start: usize,
+    shader_start: usize, mask_start: usize, motion_blur_start: usize,
     rect: [f32; 4],
     disqualified: Option<&'static str>,
 }
@@ -531,10 +531,17 @@ impl paint_state::PaintState {
         let is_cycle = self.keep.cycles.open_cycle.as_ref().is_some_and(|oc| oc.layer_start == start);
         let is_track = !is_cycle && self.keep.cycles.open_track.as_ref().is_some_and(|ot| ot.layer_start == start);
         let primitives = before - start - 1;
-        if primitives == 0 && surfaces.len() == surface_start && instances[start].params[3] == crate::render::LAYER_MASK_PARAM {
-            instances.pop(); if marks.len() > start { marks.pop(); }
-            if self.layer_masks.last().is_some_and(|m| m.layer_instance as usize == start) { self.layer_masks.pop(); }
-            return true;
+        if primitives == 0 && surfaces.len() == surface_start {
+            if instances[start].params[3] == crate::render::LAYER_MASK_PARAM {
+                instances.pop(); if marks.len() > start { marks.pop(); }
+                if self.layer_masks.last().is_some_and(|m| m.layer_instance as usize == start) { self.layer_masks.pop(); }
+                return true;
+            }
+            if instances[start].params[3] == crate::render::LAYER_MOTION_BLUR_PARAM {
+                instances.pop(); if marks.len() > start { marks.pop(); }
+                if self.layer_motion_blurs.last().is_some_and(|m| m.layer_instance as usize == start) { self.layer_motion_blurs.pop(); }
+                return true;
+            }
         }
         let lone_unscaled = ((is_cycle || is_track) && primitives == 1).then(|| instances[start + 1]);
         crate::render::end_layer(instances, surfaces, marks, start, surface_start);
@@ -572,7 +579,7 @@ impl paint_state::PaintState {
         }
         if surfaces_len != oc.surface_start
             || self.materials.len() != oc.material_start
-            || self.element_shaders.len() != oc.shader_start || self.layer_masks.len() != oc.mask_start
+            || self.element_shaders.len() != oc.shader_start || self.layer_masks.len() != oc.mask_start || self.layer_motion_blurs.len() != oc.motion_blur_start
         {
             self.keep.cycles.note_missed("a cycle in a layer");
             return;
@@ -708,7 +715,7 @@ impl RuntimeCore {
             icon_start: self.paint.keep.cycles.icons.len(),
             surface_start: self.surfaces.len(),
             material_start: self.paint.materials.len(),
-            shader_start: self.paint.element_shaders.len(), mask_start: self.paint.layer_masks.len(),
+            shader_start: self.paint.element_shaders.len(), mask_start: self.paint.layer_masks.len(), motion_blur_start: self.paint.layer_motion_blurs.len(),
             rect: info.rect,
             disqualified: None,
         });

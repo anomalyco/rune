@@ -64,6 +64,7 @@ pub(super) fn scope_is_tileable(
         let inline_only = c.cache.is_none()
             && c.shader.is_none()
             && c.mask.is_none()
+            && c.motion_blur.is_none()
             && c.opacity == 1.0
             && c.blend == Blend::SourceOver
             && c.blend_mode.is_normal()
@@ -261,6 +262,7 @@ impl Renderer {
             let plain = l.blur == 0.0
                 && l.shader.is_none()
                 && l.mask.is_none()
+                && l.motion_blur.is_none()
                 && l.turn.is_none()
                 && !l.free
                 && l.blend == Blend::SourceOver

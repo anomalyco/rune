@@ -115,6 +115,9 @@ impl RuntimeCore {
     pub(crate) fn layer_masks(&self) -> &[crate::render::LayerMaskDraw] {
         self.paint.layer_masks()
     }
+    pub(crate) fn layer_motion_blurs(&self) -> &[crate::render::LayerMotionBlurDraw] {
+        self.paint.layer_motion_blurs()
+    }
 
     /// Marks app state changed outside a handler (the next frame re-runs the view).
     pub fn invalidate(&mut self) {
