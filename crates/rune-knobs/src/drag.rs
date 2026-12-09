@@ -2,8 +2,7 @@
 //! floating [`crate::layer`] panel header.
 #![cfg_attr(not(feature = "panel"), allow(dead_code))]
 
-use std::cell::Cell;
-use std::rc::Rc;
+use std::sync::{Arc, Mutex, PoisonError};
 
 use crate::Knobs;
 
@@ -21,107 +20,137 @@ pub(crate) const DRAG_SLOP: f32 = 4.0;
 
 pub(crate) type Bounds = ((f32, f32), (f32, f32));
 
-/// Live `[dx, dy]` translation bound via [`rune::El::live_offset`] onto `"knobs-panel"` so active
-/// header drags move at display refresh rate on the GPU without calling `lens(s)` on pointer move.
-pub(crate) struct DragLive(rune::Live<[f32; 2]>);
+/// Shared interior drag state and live `[dx, dy]` translation bound via [`rune::El::live_offset`]
+/// onto `"knobs-panel"`, so active header drags move at display refresh rate on the GPU without
+/// borrowing `&mut Knobs` through `lens(s)` on press, sub-slop moves, clicks, or drag moves.
+pub(crate) struct DragInner {
+    live: rune::Live<[f32; 2]>,
+    state: Mutex<PanelDrag>,
+}
 
-impl Default for DragLive {
+impl Default for DragInner {
     fn default() -> Self {
-        Self(rune::Live::new([0.0, 0.0]))
-    }
-}
-
-impl Clone for DragLive {
-    fn clone(&self) -> Self {
-        Self(rune::Live::new(self.0.get()))
-    }
-}
-
-impl PartialEq for DragLive {
-    fn eq(&self, other: &Self) -> bool {
-        self.0.get() == other.0.get()
-    }
-}
-
-impl std::fmt::Debug for DragLive {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_tuple("DragLive").field(&self.0.get()).finish()
-    }
-}
-
-impl DragLive {
-    pub(crate) fn live(&self) -> &rune::Live<[f32; 2]> {
-        &self.0
-    }
-
-    pub(crate) fn handle(&self) -> rune::Live<[f32; 2]> {
-        self.0.clone()
-    }
-
-    pub(crate) fn reset(&self) {
-        self.0.snap([0.0, 0.0]);
-    }
-}
-
-/// Shared interior drag phase so `floating_head`'s `.on_drag` handler steps drag state without
-/// borrowing `&mut Knobs` through `lens(s)` on press, sub-slop moves, clicks, or active drag moves.
-#[derive(Default)]
-pub(crate) struct DragCell(Rc<Cell<PanelDrag>>);
-
-impl Clone for DragCell {
-    fn clone(&self) -> Self {
-        Self(Rc::new(Cell::new(self.0.get())))
-    }
-}
-
-impl PartialEq for DragCell {
-    fn eq(&self, other: &Self) -> bool {
-        self.0.get() == other.0.get()
-    }
-}
-
-impl std::fmt::Debug for DragCell {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_tuple("DragCell").field(&self.0.get()).finish()
-    }
-}
-
-impl DragCell {
-    pub(crate) fn get(&self) -> PanelDrag {
-        self.0.get()
-    }
-
-    pub(crate) fn handle(&self) -> Rc<Cell<PanelDrag>> {
-        self.0.clone()
-    }
-
-    pub(crate) fn reset(&self) {
-        self.0.set(PanelDrag::Idle(None));
-    }
-
-    pub(crate) fn sync_idle(&self, clamped: [f32; 2], stored: [f32; 2]) {
-        if matches!(self.0.get(), PanelDrag::Idle(_)) {
-            self.0.set(PanelDrag::Idle(Some((
-                sanitize_offset(clamped),
-                sanitize_offset(stored),
-            ))));
+        Self {
+            live: rune::Live::new([0.0, 0.0]),
+            state: Mutex::new(PanelDrag::Idle(None)),
         }
     }
 }
 
+impl DragInner {
+    pub(crate) fn live(&self) -> &rune::Live<[f32; 2]> {
+        &self.live
+    }
+
+    pub(crate) fn snap_live(&self, delta: [f32; 2]) {
+        self.live.snap(sanitize_offset(delta));
+    }
+
+    pub(crate) fn state(&self) -> PanelDrag {
+        *self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    pub(crate) fn step(&self, event: PanelDragEvent) -> PanelDragStep {
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        step_panel_drag(&mut state, event)
+    }
+
+    pub(crate) fn reset(&self) {
+        *self.state.lock().unwrap_or_else(PoisonError::into_inner) = PanelDrag::Idle(None);
+        self.live.snap([0.0, 0.0]);
+    }
+
+    pub(crate) fn sync_layout(&self, clamped: [f32; 2], bounds: Option<Bounds>) {
+        let clamped = sanitize_offset(clamped);
+        let delta = {
+            let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+            match &mut *state {
+                PanelDrag::Idle(_) => {
+                    *state = PanelDrag::Idle(None);
+                    [0.0, 0.0]
+                }
+                PanelDrag::Pending { anchor, .. } => {
+                    *anchor = clamped;
+                    [0.0, 0.0]
+                }
+                PanelDrag::Dragging { current, .. } => {
+                    *current = clamp_to_bounds(*current, bounds);
+                    delta_from_pin(*current, clamped)
+                }
+            }
+        };
+        self.live.snap(delta);
+    }
+}
+
+/// [`Send`] + [`Sync`] owner of [`DragInner`] stored on [`Knobs`].
+///
+/// Cloning [`Knobs`] allocates a fresh independent handle, while [`PartialEq`] ignores transient
+/// interior drag state so two [`Knobs`] values compare by their committed state.
+#[derive(Default)]
+pub(crate) struct DragState(Arc<DragInner>);
+
+impl Clone for DragState {
+    fn clone(&self) -> Self {
+        Self(Arc::new(DragInner {
+            live: rune::Live::new(self.0.live.get()),
+            state: Mutex::new(self.0.state()),
+        }))
+    }
+}
+
+impl PartialEq for DragState {
+    fn eq(&self, _: &Self) -> bool {
+        true
+    }
+}
+
+impl std::fmt::Debug for DragState {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DragState")
+            .field("live", &self.0.live.get())
+            .field("state", &self.0.state())
+            .finish()
+    }
+}
+
+impl DragState {
+    pub(crate) fn handle(&self) -> Arc<DragInner> {
+        Arc::clone(&self.0)
+    }
+
+    pub(crate) fn live(&self) -> &rune::Live<[f32; 2]> {
+        self.0.live()
+    }
+
+    pub(crate) fn state(&self) -> PanelDrag {
+        self.0.state()
+    }
+
+    pub(crate) fn reset(&self) {
+        self.0.reset();
+    }
+
+    pub(crate) fn sync_layout(&self, clamped: [f32; 2], bounds: Option<Bounds>) {
+        self.0.sync_layout(clamped, bounds);
+    }
+}
+
 /// Explicit drag phase for the floating [`crate::layer`] panel header.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) enum PanelDrag {
-    /// Not dragging; optionally caches the latest rendered `(clamped, stored)` resting offsets.
-    Idle(Option<([f32; 2], [f32; 2])>),
+    /// Not dragging; holds only an uncommitted same-frame `stored` offset written by `Commit`
+    /// until [`DragInner::sync_layout`] clears it on the next rendered frame.
+    Idle(Option<[f32; 2]>),
     /// Pointer is held on the header handle within [`DRAG_SLOP`]; `anchor` is the clamped visible
     /// offset at press, and `before` is the prior stored offset preserved for clicks and cancels.
     Pending {
         anchor: [f32; 2],
         before: [f32; 2],
+        uncommitted: bool,
     },
     /// Active header drag past [`DRAG_SLOP`]; `current` is the clamped offset at the pointer while
-    /// `panel_offset` remains pinned at `anchor` and `drag_live` translates by `current - anchor`.
+    /// `panel_offset` remains pinned at layout `pin` and `live` translates by `current - pin`.
     Dragging {
         anchor: [f32; 2],
         before: [f32; 2],
@@ -135,33 +164,18 @@ impl Default for PanelDrag {
     }
 }
 
-impl PartialEq for PanelDrag {
-    fn eq(&self, other: &Self) -> bool {
-        match (self, other) {
-            (Self::Idle(_), Self::Idle(_)) => true,
-            (
-                Self::Pending { anchor: a1, before: b1 },
-                Self::Pending { anchor: a2, before: b2 },
-            ) => a1 == a2 && b1 == b2,
-            (
-                Self::Dragging { anchor: a1, before: b1, current: c1 },
-                Self::Dragging { anchor: a2, before: b2, current: c2 },
-            ) => a1 == a2 && b1 == b2 && c1 == c2,
-            _ => false,
-        }
-    }
-}
-
 /// Events driving [`PanelDrag`].
 pub(crate) enum PanelDragEvent {
     Down {
         fallback_clamped: [f32; 2],
         fallback_before: [f32; 2],
+        bounds: Option<Bounds>,
         menu_open: bool,
     },
     Move {
         dx: f32,
         dy: f32,
+        pin: [f32; 2],
         bounds: Option<Bounds>,
     },
     Up {
@@ -175,22 +189,30 @@ pub(crate) enum PanelDragEvent {
 /// Effect requested by [`step_panel_drag`].
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) enum PanelDragStep {
-    /// Update `drag_live` (when `Some`) and call `tx.live_only()` without invoking `lens(s)`.
+    /// Update `live` (when `Some`) and call `tx.live_only()` without invoking `lens(s)`.
     LiveOnly { live_delta: Option<[f32; 2]> },
-    /// Drag crossed [`DRAG_SLOP`] (or `Down` needed to dismiss an open menu): snap `drag_live` to
+    /// Drag crossed [`DRAG_SLOP`] (or `Down` needed to dismiss an open menu): snap `live` to
     /// `live_delta`, call `lens(s)` once to dismiss any open menu, and rebuild with `tx.instant()`
     /// so `Cursor::Grabbing` mounts while all subsequent `Move`s stay `LiveOnly`.
     Promote { live_delta: [f32; 2] },
-    /// Drag finished or cancelled: snap `drag_live` to `[0.0, 0.0]`, call `lens(s)` once to commit
+    /// Drag finished or cancelled: snap `live` to `[0.0, 0.0]`, call `lens(s)` once to commit
     /// `commit_offset` into `panel_offset`, and snap layout with `tx.instant()`.
     Commit { commit_offset: [f32; 2] },
 }
 
+fn clean_f32(v: f32) -> f32 {
+    if v.is_finite() && v != 0.0 { v } else { 0.0 }
+}
+
 pub(crate) fn sanitize_offset(offset: [f32; 2]) -> [f32; 2] {
-    [
-        if offset[0].is_finite() { offset[0] } else { 0.0 },
-        if offset[1].is_finite() { offset[1] } else { 0.0 },
-    ]
+    [clean_f32(offset[0]), clean_f32(offset[1])]
+}
+
+pub(crate) fn clamp_to_bounds(offset: [f32; 2], bounds: Option<Bounds>) -> [f32; 2] {
+    match bounds {
+        Some((layer, panel)) => clamp_panel_offset(offset, layer, panel),
+        None => sanitize_offset(offset),
+    }
 }
 
 /// Clamps the floating panel's `[dx, dy]` shift from its default top-right dock position
@@ -221,15 +243,16 @@ pub(crate) fn clamp_panel_offset(offset: [f32; 2], layer: (f32, f32), panel: (f3
     } else {
         (lh - HEADER_STRIP_H).clamp(0.0, MARGIN)
     };
-    [x - default_x, y - default_y]
+    sanitize_offset([x - default_x, y - default_y])
 }
 
 fn moved_offset(anchor: [f32; 2], dx: f32, dy: f32, bounds: Option<Bounds>) -> [f32; 2] {
-    let raw = sanitize_offset([anchor[0] + dx, anchor[1] + dy]);
-    match bounds {
-        Some((layer, panel)) => clamp_panel_offset(raw, layer, panel),
-        None => raw,
-    }
+    clamp_to_bounds([anchor[0] + dx, anchor[1] + dy], bounds)
+}
+
+fn delta_from_pin(current: [f32; 2], pin: [f32; 2]) -> [f32; 2] {
+    let pin = sanitize_offset(pin);
+    sanitize_offset([current[0] - pin[0], current[1] - pin[1]])
 }
 
 pub(crate) fn step_panel_drag(state: &mut PanelDrag, event: PanelDragEvent) -> PanelDragStep {
@@ -237,19 +260,36 @@ pub(crate) fn step_panel_drag(state: &mut PanelDrag, event: PanelDragEvent) -> P
         PanelDragEvent::Down {
             fallback_clamped,
             fallback_before,
+            bounds,
             menu_open,
         } => {
-            let (anchor, before, was_dragging) = match *state {
-                PanelDrag::Idle(Some((clamped, stored))) => (clamped, stored, false),
+            let (anchor, before, uncommitted, was_dragging) = match *state {
+                PanelDrag::Idle(Some(stored)) => (
+                    clamp_to_bounds(stored, bounds),
+                    sanitize_offset(stored),
+                    true,
+                    false,
+                ),
                 PanelDrag::Idle(None) => (
                     sanitize_offset(fallback_clamped),
                     sanitize_offset(fallback_before),
                     false,
+                    false,
                 ),
-                PanelDrag::Pending { anchor, before } => (anchor, before, false),
-                PanelDrag::Dragging { current, before, .. } => (current, before, true),
+                PanelDrag::Pending {
+                    anchor,
+                    before,
+                    uncommitted,
+                } => (anchor, before, uncommitted, false),
+                PanelDrag::Dragging { before, .. } => {
+                    (sanitize_offset(fallback_clamped), before, false, true)
+                }
             };
-            *state = PanelDrag::Pending { anchor, before };
+            *state = PanelDrag::Pending {
+                anchor,
+                before,
+                uncommitted,
+            };
             if menu_open || was_dragging {
                 PanelDragStep::Promote {
                     live_delta: [0.0, 0.0],
@@ -260,13 +300,18 @@ pub(crate) fn step_panel_drag(state: &mut PanelDrag, event: PanelDragEvent) -> P
                 }
             }
         }
-        PanelDragEvent::Move { dx, dy, bounds } => {
+        PanelDragEvent::Move {
+            dx,
+            dy,
+            pin,
+            bounds,
+        } => {
             if !dx.is_finite() || !dy.is_finite() {
                 return PanelDragStep::LiveOnly { live_delta: None };
             }
             match *state {
                 PanelDrag::Idle(_) => PanelDragStep::LiveOnly { live_delta: None },
-                PanelDrag::Pending { anchor, before } => {
+                PanelDrag::Pending { anchor, before, .. } => {
                     if dx.hypot(dy) <= DRAG_SLOP {
                         return PanelDragStep::LiveOnly { live_delta: None };
                     }
@@ -277,7 +322,7 @@ pub(crate) fn step_panel_drag(state: &mut PanelDrag, event: PanelDragEvent) -> P
                         current,
                     };
                     PanelDragStep::Promote {
-                        live_delta: [current[0] - anchor[0], current[1] - anchor[1]],
+                        live_delta: delta_from_pin(current, pin),
                     }
                 }
                 PanelDrag::Dragging { anchor, before, .. } => {
@@ -288,7 +333,7 @@ pub(crate) fn step_panel_drag(state: &mut PanelDrag, event: PanelDragEvent) -> P
                         current,
                     };
                     PanelDragStep::LiveOnly {
-                        live_delta: Some([current[0] - anchor[0], current[1] - anchor[1]]),
+                        live_delta: Some(delta_from_pin(current, pin)),
                     }
                 }
             }
@@ -300,8 +345,12 @@ pub(crate) fn step_panel_drag(state: &mut PanelDrag, event: PanelDragEvent) -> P
             cancelled,
         } => match *state {
             PanelDrag::Idle(_) => PanelDragStep::LiveOnly { live_delta: None },
-            PanelDrag::Pending { anchor, before } => {
-                *state = PanelDrag::Idle(Some((anchor, before)));
+            PanelDrag::Pending {
+                before,
+                uncommitted,
+                ..
+            } => {
+                *state = PanelDrag::Idle(uncommitted.then_some(before));
                 PanelDragStep::LiveOnly {
                     live_delta: Some([0.0, 0.0]),
                 }
@@ -318,11 +367,7 @@ pub(crate) fn step_panel_drag(state: &mut PanelDrag, event: PanelDragEvent) -> P
                 } else {
                     current
                 };
-                let final_clamped = match bounds {
-                    Some((layer, panel)) => clamp_panel_offset(commit_offset, layer, panel),
-                    None => sanitize_offset(commit_offset),
-                };
-                *state = PanelDrag::Idle(Some((final_clamped, commit_offset)));
+                *state = PanelDrag::Idle(Some(commit_offset));
                 PanelDragStep::Commit { commit_offset }
             }
         },
@@ -331,18 +376,17 @@ pub(crate) fn step_panel_drag(state: &mut PanelDrag, event: PanelDragEvent) -> P
 
 impl Knobs {
     pub(crate) fn current_panel_offset(&self) -> [f32; 2] {
-        match self.panel_drag.get() {
+        match self.panel_drag.state() {
             PanelDrag::Dragging { current, .. } => current,
             _ => self.panel_offset,
         }
     }
 
     pub(crate) fn is_dragging_panel(&self) -> bool {
-        matches!(self.panel_drag.get(), PanelDrag::Dragging { .. })
+        matches!(self.panel_drag.state(), PanelDrag::Dragging { .. })
     }
 
     pub(crate) fn reset_panel_drag(&self) {
         self.panel_drag.reset();
-        self.drag_live.reset();
     }
 }

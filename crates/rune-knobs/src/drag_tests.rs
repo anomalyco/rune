@@ -1,5 +1,6 @@
 use super::*;
 use crate::Knob;
+use crate::drag::clamp_panel_offset;
 use rune::{
     Cursor, Cx, Direction, Env, Ime, Key, KeyEvent, KeyModifierState, KeyPlatform, Mods,
     PhysicalKeyCode, Runtime, TextEdit, edit_access, text_input,
@@ -631,4 +632,272 @@ fn key_groups_and_open_menus_cycle_groups_instantly_and_reject_alt_graph() {
         Some("Inner")
     );
     assert_eq!(focused_key(&prt).as_deref(), Some("playground-slot-0"));
+}
+
+#[test]
+fn knobs_is_send_sync_clones_independent_drag_handle_and_ignores_transient_drag_in_eq() {
+    fn assert_send_sync<T: Send + Sync>() {}
+    assert_send_sync::<Knobs>();
+
+    let mut k1 = Knobs::default();
+    k1.show();
+    let k2 = k1.clone();
+    assert!(!std::sync::Arc::ptr_eq(&k1.panel_drag.handle(), &k2.panel_drag.handle()));
+
+    // Step `k1`'s interior drag state into active `Dragging` with a non-zero live offset.
+    let h1 = k1.panel_drag.handle();
+    h1.step(PanelDragEvent::Down {
+        fallback_clamped: [0.0, 0.0],
+        fallback_before: [0.0, 0.0],
+        bounds: Some(((1000.0, 700.0), (300.0, 200.0))),
+        menu_open: false,
+    });
+    let step = h1.step(PanelDragEvent::Move {
+        dx: -120.0,
+        dy: 60.0,
+        pin: [0.0, 0.0],
+        bounds: Some(((1000.0, 700.0), (300.0, 200.0))),
+    });
+    assert_eq!(step, PanelDragStep::Promote { live_delta: [-120.0, 60.0] });
+    h1.snap_live([-120.0, 60.0]);
+
+    assert!(k1.is_dragging_panel());
+    assert_eq!(k1.panel_offset(), [-120.0, 60.0]);
+    assert!(!k2.is_dragging_panel(), "cloned Knobs owns an independent drag handle");
+    assert_eq!(k2.panel_offset(), [0.0, 0.0]);
+    assert_eq!(k1, k2, "PartialEq ignores transient interior drag state");
+
+    let k3 = k1.clone();
+    assert!(!std::sync::Arc::ptr_eq(&k1.panel_drag.handle(), &k3.panel_drag.handle()));
+    assert_eq!(k3.panel_offset(), [-120.0, 60.0]);
+    k1.reset_panel_drag();
+    assert_eq!(k3.panel_offset(), [-120.0, 60.0], "resetting k1 leaves clone k3 untouched");
+}
+
+#[test]
+fn mid_drag_set_viewport_reclamps_on_resize_frame_subsequent_moves_and_release() {
+    let assert_in_viewport = |rt: &Runtime<D>, vw: f32, vh: f32, label: &str| {
+        let r = key_rect(rt, "knobs-panel");
+        if vw >= W + 2.0 * MARGIN {
+            assert!(r[0] >= MARGIN - 0.5, "{label}: left {r:?} in {vw}x{vh}");
+            assert!(r[0] + r[2] <= vw - MARGIN + 0.5, "{label}: right {r:?} in {vw}x{vh}");
+        } else if vw >= W {
+            let want_x = (vw - W) * 0.5;
+            assert!((r[0] - want_x).abs() < 0.5, "{label}: centered x={want_x}, got {r:?}");
+        } else {
+            assert!(r[0].abs() < 0.5, "{label}: tiny window pins x=0, got {r:?}");
+        }
+        if vh >= r[3] + 2.0 * MARGIN {
+            assert!(r[1] >= MARGIN - 0.5, "{label}: top {r:?} in {vw}x{vh}");
+            assert!(r[1] + r[3] <= vh - MARGIN + 0.5, "{label}: bottom {r:?} in {vw}x{vh}");
+        } else {
+            let want_y = (vh - HEADER_STRIP_H).clamp(0.0, MARGIN);
+            assert!((r[1] - want_y).abs() < 0.5, "{label}: short window y={want_y}, got {r:?}");
+        }
+        assert!(
+            rt.live_only_warnings().is_empty(),
+            "{label}: live_only warnings: {:?}",
+            rt.live_only_warnings()
+        );
+    };
+
+    // Exercise both starting from default `[0, 0]` and starting from an already-displaced offset
+    // `[-500, 360]` where shrinking changes layout `pin` away from `anchor` mid-drag.
+    for initial_drag in [None, Some((-500.0_f32, 360.0_f32))] {
+        let mut s = D::default();
+        s.knobs.show();
+        let mut rt = Runtime::new(s, drag_view, (1000.0, 700.0), Env::new(true, 1.0));
+        settle(&mut rt);
+
+        if let Some((dx0, dy0)) = initial_drag {
+            let (gx, gy) = head_grab_point(&rt);
+            rt.pointer_down(gx, gy);
+            rt.pointer_move(gx + dx0, gy + dy0);
+            rt.pointer_up(gx + dx0, gy + dy0);
+            settle(&mut rt);
+            assert_eq!(rt.state.knobs.panel_offset(), [dx0, dy0]);
+        }
+
+        // Start a held drag in 1000x700, confirm promotion to Grabbing, then pull toward bottom-left.
+        let (gx, gy) = head_grab_point(&rt);
+        rt.pointer_down(gx, gy);
+        rt.frame(1.0 / 60.0);
+        rt.pointer_move(gx - 20.0, gy - 10.0);
+        rt.frame(1.0 / 60.0);
+        assert!(rt.state.knobs.is_dragging_panel());
+        assert_eq!(rt.cursor(), Cursor::Grabbing);
+        let (mut px, mut py) = (gx - 520.0, gy + 380.0);
+        rt.pointer_move(px, py);
+        settle(&mut rt);
+        assert!(rt.state.knobs.is_dragging_panel());
+        assert_in_viewport(&rt, 1000.0, 700.0, "1000x700 active drag");
+
+        // 1. Shrink to 460x340 while still holding drag: resize frame itself must clamp immediately.
+        rt.set_viewport((460.0, 340.0), 1.0);
+        settle(&mut rt);
+        assert!(rt.state.knobs.is_dragging_panel());
+        assert_in_viewport(&rt, 460.0, 340.0, "460x340 resize frame before move");
+
+        // Move pointer in both directions while held in 460x340.
+        for (dx, dy) in [(-600.0, 420.0), (450.0, -350.0), (-80.0, 40.0)] {
+            px = gx + dx;
+            py = gy + dy;
+            rt.pointer_move(px, py);
+            rt.frame(1.0 / 60.0);
+            assert_in_viewport(&rt, 460.0, 340.0, "460x340 subsequent Phase::Move");
+        }
+
+        // 2. Shrink to 310x340 (< 324 pt width, >= 300 pt panel width) while still holding drag.
+        rt.set_viewport((310.0, 340.0), 1.0);
+        settle(&mut rt);
+        assert!(rt.state.knobs.is_dragging_panel());
+        assert_in_viewport(&rt, 310.0, 340.0, "310x340 (<324pt) resize frame");
+
+        px = gx - 250.0;
+        py = gy + 300.0;
+        rt.pointer_move(px, py);
+        rt.frame(1.0 / 60.0);
+        assert_in_viewport(&rt, 310.0, 340.0, "310x340 (<324pt) subsequent Phase::Move");
+
+        // 3. Shrink to 220x340 (< 300 pt panel width) while still holding drag.
+        rt.set_viewport((220.0, 340.0), 1.0);
+        settle(&mut rt);
+        assert!(rt.state.knobs.is_dragging_panel());
+        assert_in_viewport(&rt, 220.0, 340.0, "220x340 (<300pt) resize frame");
+
+        for (dx, dy) in [(-400.0, 500.0), (400.0, -500.0), (0.0, 60.0)] {
+            px = gx + dx;
+            py = gy + dy;
+            rt.pointer_move(px, py);
+            rt.frame(1.0 / 60.0);
+            assert_in_viewport(&rt, 220.0, 340.0, "220x340 (<300pt) subsequent Phase::Move");
+        }
+
+        // Release drag in the narrow window: no jump, live delta resets to [0, 0], panel stays in bounds.
+        let before_up = key_rect(&rt, "knobs-panel");
+        rt.pointer_up(px, py);
+        settle(&mut rt);
+        assert!(!rt.state.knobs.is_dragging_panel());
+        assert_eq!(rt.state.knobs.panel_drag.live().get(), [0.0, 0.0]);
+        assert_in_viewport(&rt, 220.0, 340.0, "220x340 after release");
+        let after_up = key_rect(&rt, "knobs-panel");
+        assert!((after_up[0] - before_up[0]).abs() < 0.5, "{after_up:?} vs {before_up:?}");
+        assert!((after_up[1] - before_up[1]).abs() < 0.5, "{after_up:?} vs {before_up:?}");
+    }
+}
+
+#[test]
+fn narrow_window_double_press_at_origin_makes_zero_lens_calls_and_does_not_dirty_tracked() {
+    use rune::Tracked;
+
+    struct NarrowTracked {
+        knobs: Tracked<Box<Knobs>>,
+        lens_calls: usize,
+    }
+
+    fn narrow_lens(s: &mut NarrowTracked) -> &mut Knobs {
+        s.lens_calls += 1;
+        &mut s.knobs
+    }
+
+    fn narrow_view(s: &NarrowTracked, _: &mut Cx<NarrowTracked>) -> El {
+        el().key("root")
+            .w_full()
+            .h_full()
+            .child(el().key("left").w(120.0).h(120.0))
+            .child(layer(&s.knobs, DRAG_GROUPS, Style::dark(), narrow_lens))
+    }
+
+    for vw in [310.0_f32, 220.0_f32] {
+        let mut k = Knobs::default();
+        k.show();
+        let host = NarrowTracked {
+            knobs: Tracked::new(Box::new(k)),
+            lens_calls: 0,
+        };
+        let mut rt = Runtime::new(host, narrow_view, (vw, 340.0), Env::new(true, 1.0));
+        for _ in 0..4 {
+            rt.frame(1.0 / 60.0);
+        }
+
+        // In narrow (< 324 pt) windows, `clamped[0] != 0.0` even though `panel_offset == [0.0, 0.0]`.
+        let panel = rt
+            .elements()
+            .into_iter()
+            .find(|e| e.key.as_deref() == Some("knobs-panel"))
+            .unwrap()
+            .rect;
+        let head = rt
+            .elements()
+            .into_iter()
+            .find(|e| e.key.as_deref() == Some("knobs-head"))
+            .unwrap()
+            .rect;
+        assert_eq!(rt.state.knobs.panel_offset(), [0.0, 0.0]);
+        if vw < W {
+            assert!(panel[0].abs() < 0.5, "vw={vw}: {panel:?}");
+        } else {
+            assert!((panel[0] - (vw - W) * 0.5).abs() < 0.5, "vw={vw}: {panel:?}");
+        }
+
+        let (hx, hy) = (head[0] + 24.0, head[1] + head[3] * 0.5);
+        rt.state.lens_calls = 0;
+        let v_before = Tracked::version(&rt.state.knobs);
+
+        // Double-click at origin in `< 324 pt` window: 0 `lens` calls and 0 `Tracked::version` bumps.
+        rt.pointer_down(hx, hy);
+        rt.pointer_move(hx + 1.0, hy);
+        rt.pointer_up(hx + 1.0, hy);
+        rt.frame(0.05);
+        rt.pointer_down(hx + 1.0, hy);
+        rt.pointer_move(hx, hy + 1.0);
+        rt.pointer_up(hx, hy + 1.0);
+        rt.frame(1.0 / 60.0);
+
+        assert_eq!(rt.state.lens_calls, 0, "vw={vw}: double-click at origin must not call lens");
+        assert_eq!(Tracked::version(&rt.state.knobs), v_before, "vw={vw}: Tracked must stay clean");
+        assert!(rt.live_only_warnings().is_empty(), "vw={vw}: {:?}", rt.live_only_warnings());
+
+        // Dragging vertically away from `[0, 0]`, then double-clicking, resets back to `[0, 0]`
+        // with 1 `lens` call, and a subsequent double-click is back to 0 `lens` calls.
+        rt.pointer_down(hx, hy);
+        rt.pointer_move(hx, hy + 70.0);
+        rt.pointer_up(hx, hy + 70.0);
+        for _ in 0..4 {
+            rt.frame(1.0 / 60.0);
+        }
+        assert_ne!(rt.state.knobs.panel_offset(), [0.0, 0.0]);
+
+        let moved_head = rt
+            .elements()
+            .into_iter()
+            .find(|e| e.key.as_deref() == Some("knobs-head"))
+            .unwrap()
+            .rect;
+        let (mx, my) = (moved_head[0] + 24.0, moved_head[1] + moved_head[3] * 0.5);
+        rt.state.lens_calls = 0;
+        rt.pointer_down(mx, my);
+        rt.pointer_up(mx, my);
+        rt.frame(0.05);
+        rt.pointer_down(mx, my);
+        rt.pointer_up(mx, my);
+        rt.frame(1.0 / 60.0);
+        assert_eq!(rt.state.lens_calls, 1, "vw={vw}: non-zero offset resets with 1 lens call");
+        assert_eq!(rt.state.knobs.panel_offset(), [0.0, 0.0]);
+        rt.settle_all();
+        for _ in 0..4 {
+            rt.frame(1.0 / 60.0);
+        }
+
+        rt.state.lens_calls = 0;
+        let v_after_reset = Tracked::version(&rt.state.knobs);
+        rt.pointer_down(hx, hy);
+        rt.pointer_up(hx, hy);
+        rt.frame(0.05);
+        rt.pointer_down(hx, hy);
+        rt.pointer_up(hx, hy);
+        rt.frame(1.0 / 60.0);
+        assert_eq!(rt.state.lens_calls, 0, "vw={vw}: second double-click at origin makes 0 lens calls");
+        assert_eq!(Tracked::version(&rt.state.knobs), v_after_reset);
+    }
 }

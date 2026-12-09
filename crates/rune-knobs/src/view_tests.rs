@@ -724,7 +724,7 @@ mod zero_rebuild_drag {
         settle_tracked(&mut rt);
         assert_eq!(rt.state.lens_calls, calls_before_up + 1, "Phase::Up commits once");
         assert_eq!(rt.cursor(), Cursor::Grab);
-        assert_eq!(rt.state.knobs.drag_live.live().get(), [0.0, 0.0]);
+        assert_eq!(rt.state.knobs.panel_drag.live().get(), [0.0, 0.0]);
         assert!((rt.state.knobs.panel_offset()[0] - (-260.0)).abs() < 1e-3);
         assert!((rt.state.knobs.panel_offset()[1] - 155.0).abs() < 1e-3);
         let landed = rect_of(&rt, "knobs-panel");
@@ -744,7 +744,7 @@ mod zero_rebuild_drag {
         assert!((rect_of(&rt, "knobs-panel")[0] - (landed[0] - 120.0)).abs() < 0.5);
         rt.cancel_pointer();
         settle_tracked(&mut rt);
-        assert_eq!(rt.state.knobs.drag_live.live().get(), [0.0, 0.0]);
+        assert_eq!(rt.state.knobs.panel_drag.live().get(), [0.0, 0.0]);
         assert!((rt.state.knobs.panel_offset()[0] - (-260.0)).abs() < 1e-3);
         assert!((rt.state.knobs.panel_offset()[1] - 155.0).abs() < 1e-3);
         assert!((rect_of(&rt, "knobs-panel")[0] - landed[0]).abs() < 0.5);

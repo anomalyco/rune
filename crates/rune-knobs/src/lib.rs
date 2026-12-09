@@ -321,10 +321,8 @@ pub struct Knobs {
     /// The floating panel's shift from its default top-right dock, in window points.
     /// Persists across toggle open/close within the session and clamps to window bounds on draw.
     panel_offset: [f32; 2],
-    /// Live GPU offset while dragging the floating panel header.
-    drag_live: drag::DragLive,
-    /// Shared drag phase for the floating panel header.
-    panel_drag: drag::DragCell,
+    /// Shared interior drag phase and live GPU offset for the floating panel header.
+    panel_drag: drag::DragState,
     /// The slider under the pointer, and the one being dragged.
     hot: Option<String>,
     /// The option of a choice under the pointer: its knob and index.
