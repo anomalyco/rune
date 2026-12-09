@@ -140,7 +140,7 @@ fn runtime_double_press_and_drag_clicks_respect_touch_and_mouse_slops() {
                     s.down_clicks.push((d.clicks, d.touch()));
                 }
             })
-            .on_double_press_tx(|s: &mut S, tx| s.doubles.push(tx.touch_tap()))
+            .on_double_press(|s: &mut S, tx: &mut crate::Tx| s.doubles.push(tx.touch_tap()))
     }
 
     let mut rt = Runtime::new(S::default(), view, (300.0, 200.0), Env::new(true, 1.0));

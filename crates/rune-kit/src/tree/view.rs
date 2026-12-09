@@ -2,7 +2,7 @@ use std::borrow::Cow;
 use std::f32::consts::FRAC_PI_2;
 use std::rc::Rc;
 
-use rune::{Color, El, GrowthSpec, Icon, Key, KeyEvent, PointerPress, ScrollSpec, Span, TextStyle, Tx, col, el, icon, rich, row, text};
+use rune::{Color, El, GrowthSpec, Icon, Key, KeyEvent, PointerPress, ScrollSpec, Span, TextStyle, Tx, TxHandler, col, el, icon, rich, row, text};
 
 use crate::list_nav::allows_list_mods;
 use crate::{Checkbox, Kit, ScrollBarStyle};
@@ -219,7 +219,7 @@ fn leading_slot(leading: El) -> El {
         .key("leading")
         .role("none")
         .center_y()
-        .on_press_tx_any(|tx| tx.live_only())
+        .on_press(TxHandler::any(|tx| tx.live_only()))
         .focusable(false)
         .preserve_focus_on_press(true)
         .child(leading)
@@ -440,7 +440,7 @@ impl<S: 'static, T: 'static> TreeBind for TreeHandlers<S, T> {
             });
             if !openable && let Some(f) = open.clone() {
                 let target = id.clone();
-                e = e.on_double_press_tx(move |s: &mut S, tx: &mut Tx| f(s, &target, tx));
+                e = e.on_double_press(move |s: &mut S, tx: &mut Tx| f(s, &target, tx));
             }
             if let Some(f) = menu.clone() {
                 e = e.on_secondary_press(move |s: &mut S, p: PointerPress, tx: &mut Tx| f(s, &id, p, tx));

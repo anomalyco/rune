@@ -35,7 +35,7 @@ pub fn dialog_focus_shield() -> El {
         .a11y_hidden()
         .focusable(false)
         .preserve_focus_on_press(true)
-        .on_press_tx_any(|tx| tx.live_only())
+        .on_press(TxHandler::any(|tx| tx.live_only()))
 }
 
 /// Headless dialog builder: mounts an unstyled dialog surface into `layer` while `open` is true,

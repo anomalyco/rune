@@ -656,7 +656,7 @@ fn build_key(
             }
             tx.live_only();
         }));
-        e = e.on_press_handler(TxHandler::from_erased(move |mut state, tx: &mut Tx| {
+        e = e.on_press(TxHandler::from_erased(move |mut state, tx: &mut Tx| {
             if let Some(pad_state) = hold_lens(state.reborrow())
                 && pad_state.take_suppress_press()
             {
@@ -670,9 +670,9 @@ fn build_key(
             dispatch(state, key, tx);
         }));
     } else if is_stateless_noop {
-        e = e.on_press_tx_any(|tx| tx.live_only());
+        e = e.on_press(TxHandler::any(|tx| tx.live_only()));
     } else {
-        e = e.on_press_handler(TxHandler::from_erased(move |state, tx: &mut Tx| {
+        e = e.on_press(TxHandler::from_erased(move |state, tx: &mut Tx| {
             dispatch(state, key, tx);
         }));
     }

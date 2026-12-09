@@ -187,7 +187,7 @@ fn pointer_wheel_and_extra_buttons_drive_runtime_handlers() {
             .hit()
             .pointer_buttons([PointerButton::Back, PointerButton::Forward])
             .on_wheel(|s: &mut S, ev, _| { s.wheels.push(ev); true })
-            .on_middle_press(|s: &mut S, _| { s.middle += 1; })
+            .on_middle_press(|s: &mut S| { s.middle += 1; })
             .on_press(|s: &mut S| { s.side += 1; })
     }
     let mut rt = Runtime::new(S::default(), view, (200.0, 200.0), Env::new(true, 1.0));

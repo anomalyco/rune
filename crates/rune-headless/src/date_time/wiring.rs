@@ -42,7 +42,7 @@ impl DateWiring {
             self.spec.constraints.min,
             self.spec.constraints.max,
         );
-        btn.on_press_handler(TxHandler::from_erased(move |s, tx| {
+        btn.on_press(TxHandler::from_erased(move |s, tx| {
             let st = lens(s);
             if st.is_picker_open() {
                 st.close_picker();
@@ -60,7 +60,7 @@ impl DateWiring {
         let (lens, prefix) = (Rc::clone(&self.lens), Rc::clone(&self.prefix));
         e = e
             .hit()
-            .on_press_handler(TxHandler::from_erased(move |s, tx| {
+            .on_press(TxHandler::from_erased(move |s, tx| {
                 let target = lens(s)
                     .phase
                     .active_segment()
@@ -282,7 +282,7 @@ impl DateTimeWiring {
         let (lens, prefix) = (Rc::clone(&self.lens), Rc::clone(&self.prefix));
         e = e
             .hit()
-            .on_press_handler(TxHandler::from_erased(move |s, tx| {
+            .on_press(TxHandler::from_erased(move |s, tx| {
                 let target = lens(s)
                     .phase
                     .active_segment()

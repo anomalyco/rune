@@ -504,7 +504,7 @@ impl SidebarRow {
     }
     /// Called on a double click (rename, open in a new window).
     pub fn on_double_click<S: 'static>(mut self, f: impl Fn(&mut S, &mut Tx) + 'static) -> Self {
-        self.acts.push(Box::new(move |e: El| e.on_double_press_tx(f)));
+        self.acts.push(Box::new(move |e: El| e.on_double_press(f)));
         self
     }
     /// Drags the row to a new place among the list's `count` rows, of which it is row `index`.

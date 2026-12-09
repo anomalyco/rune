@@ -76,7 +76,7 @@ fn fixture_view(s: &Scene, cx: &mut Cx<Scene>) -> El {
         .size(300.0, 160.0)
         .on_press(|s: &mut Scene| s.viewport_presses += 1)
         .on_secondary_press(|s: &mut Scene, _, _| s.viewport_secondary += 1)
-        .on_middle_press(|s: &mut Scene, _| s.viewport_middle += 1)
+        .on_middle_press(|s: &mut Scene| s.viewport_middle += 1)
         .on_wheel(|s: &mut Scene, _, _| {
             s.viewport_wheels += 1;
             true

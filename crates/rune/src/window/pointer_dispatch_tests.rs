@@ -182,7 +182,7 @@ fn immediate_policy_drains_secondary_middle_and_extra_buttons() {
                 }
             })
             .on_secondary_press(|s: &mut S, _, _| s.secondary += 1)
-            .on_middle_press(|s: &mut S, _| s.middle += 1)
+            .on_middle_press(|s: &mut S| s.middle += 1)
     };
     let mut rt = Runtime::new(S::default(), view, (200.0, 100.0), Env::default());
     let t0 = crate::time::now();

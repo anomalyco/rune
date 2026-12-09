@@ -429,7 +429,7 @@ impl TabStrip {
                     let cb = on_select.clone();
                     let id = item.id.clone();
                     let drag_lens = self.drag_state.clone();
-                    tab_el = tab_el.on_press_handler(TxHandler::from_erased(move |mut s, tx| {
+                    tab_el = tab_el.on_press(TxHandler::from_erased(move |mut s, tx| {
                         if let Some(lens) = &drag_lens
                             && lens(s.reborrow()).take_swallow_click()
                         {
@@ -487,7 +487,7 @@ impl TabStrip {
                     {
                         let cb = on_close.clone();
                         let id = item.id.clone();
-                        btn = btn.on_press_handler(TxHandler::from_erased(move |s, tx| {
+                        btn = btn.on_press(TxHandler::from_erased(move |s, tx| {
                             cb(s, i, &id, tx);
                         }));
                     }

@@ -388,7 +388,7 @@ impl TimeWiring {
         let (lens, prefix) = (Rc::clone(&self.lens), Rc::clone(&self.prefix));
         e = e
             .hit()
-            .on_press_handler(TxHandler::from_erased(move |s, tx| {
+            .on_press(TxHandler::from_erased(move |s, tx| {
                 let target = lens(s)
                     .phase
                     .active_segment()

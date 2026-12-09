@@ -503,7 +503,7 @@ impl Listbox {
                 && let Some(on_choose) = &self.on_choose
             {
                 let cb = on_choose.clone();
-                row_el = row_el.chain_on_press_handler(TxHandler::from_erased(move |s, tx| {
+                row_el = row_el.chain_on_press(TxHandler::from_erased(move |s, tx| {
                     cb(s, i, &id, tx);
                 }));
             }

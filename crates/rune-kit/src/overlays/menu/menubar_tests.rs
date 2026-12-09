@@ -180,7 +180,7 @@ fn bar_view(s: &BarApp, cx: &mut Cx<BarApp>) -> El {
                 .h(900.0)
                 .on_press(|s: &mut BarApp| s.canvas_clicks += 1)
                 .on_secondary_press(|s: &mut BarApp, _, _| s.canvas_secondary += 1)
-                .on_middle_press(|s: &mut BarApp, _| s.canvas_middle += 1),
+                .on_middle_press(|s: &mut BarApp| s.canvas_middle += 1),
         );
 
     let body = col()

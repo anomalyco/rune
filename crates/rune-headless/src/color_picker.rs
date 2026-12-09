@@ -779,7 +779,7 @@ impl ColorPicker {
         }
         let target = swatch.keep_hue(self.hsv);
         let emit = self.hsv_cbs.emitter(&self.live_hsv);
-        e.on_press_handler(TxHandler::from_erased(move |s, tx| emit(s, target, ColorOutcome::Commit, tx)))
+        e.on_press(TxHandler::from_erased(move |s, tx| emit(s, target, ColorOutcome::Commit, tx)))
     }
 }
 

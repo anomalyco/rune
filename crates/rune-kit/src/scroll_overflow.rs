@@ -5,7 +5,7 @@ use std::collections::HashMap;
 use std::f32::consts::FRAC_PI_2;
 use std::rc::Rc;
 
-use rune::{Anim, Color, Curve, El, Live, ScrollPos, ScrollSource, Spring, Tx, el, icon, row};
+use rune::{Anim, Color, Curve, El, Live, ScrollPos, ScrollSource, Spring, Tx, TxHandler, el, icon, row};
 
 use crate::Kit;
 
@@ -193,7 +193,7 @@ fn chevron(look: &Look, edges: &Rc<Edges>, end: bool, target: String) -> El {
         .color(look.ink)
         .group_color(look.hover);
     let edges = edges.clone();
-    backing.child(glyph).on_press_tx_any(move |tx| edges.page(end, w, &target, tx))
+    backing.child(glyph).on_press(TxHandler::any(move |tx| edges.page(end, w, &target, tx)))
 }
 
 #[cfg(test)]

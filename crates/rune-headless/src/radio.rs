@@ -596,7 +596,7 @@ impl RadioGroup {
                 && let Some(on_select) = &self.on_select
             {
                 let cb = on_select.clone();
-                node = node.chain_on_press_handler(TxHandler::from_erased(move |s, tx| {
+                node = node.chain_on_press(TxHandler::from_erased(move |s, tx| {
                     cb(s, i, &id, tx);
                 }));
             }

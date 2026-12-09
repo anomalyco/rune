@@ -246,7 +246,7 @@ fn double_press_sets_touch_tap_and_press_point_modality() {
             .on_press_tx(|s: &mut S, tx| {
                 s.events.push(("press", tx.touch_tap(), tx.press_point().map(|p| p.touch())));
             })
-            .on_double_press_tx(|s: &mut S, tx| {
+            .on_double_press(|s: &mut S, tx: &mut crate::Tx| {
                 s.events.push(("double", tx.touch_tap(), tx.press_point().map(|p| p.touch())));
             })
     }

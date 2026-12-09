@@ -242,7 +242,7 @@ pub(crate) fn attach<S: 'static>() -> &'static Attach {
 }
 
 fn press<S: 'static>(el: &mut El, cb: Rc<Callback>, key: Option<Rc<str>>, fields: Fields) {
-    el.set_on_press_tx(move |s: &mut S, tx| run_press(s, tx, &cb, key.clone(), &fields));
+    el.set_on_press(move |s: &mut S, tx: &mut rune::Tx| run_press(s, tx, &cb, key.clone(), &fields));
 }
 
 pub(crate) fn run_press<S: 'static>(

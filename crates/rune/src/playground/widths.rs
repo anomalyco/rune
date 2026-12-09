@@ -136,7 +136,7 @@ impl LiveCore {
                     Phase::Up => c.save_widths(),
                 }
             })
-            .on_double_press_tx(|c: &mut Controls, tx: &mut Tx| {
+            .on_double_press(|c: &mut Controls, tx: &mut Tx| {
                 tx.instant();
                 c.sidebar_w = SIDEBAR;
                 c.save_widths();
@@ -164,7 +164,7 @@ impl LiveCore {
                     Phase::Up => c.save_widths(),
                 }
             })
-            .on_double_press_tx(|c: &mut Controls, tx: &mut Tx| {
+            .on_double_press(|c: &mut Controls, tx: &mut Tx| {
                 tx.instant();
                 c.side_w = SIDE;
                 c.save_widths();

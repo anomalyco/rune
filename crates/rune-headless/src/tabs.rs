@@ -382,7 +382,7 @@ impl Tabs {
                 if let Some(on_select) = &self.on_select {
                     let cb = on_select.clone();
                     let id = tab.id;
-                    trigger = trigger.chain_on_press_handler(TxHandler::from_erased(move |s, tx| {
+                    trigger = trigger.chain_on_press(TxHandler::from_erased(move |s, tx| {
                         cb(s, i, &id, tx);
                     }));
                 }

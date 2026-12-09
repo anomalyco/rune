@@ -197,7 +197,7 @@ impl NumberFieldWiring {
         let cbs = self.callbacks();
         if let Some(codec) = &self.codec {
             let (lens, codec) = (synced, Rc::clone(codec));
-            return e.on_press_handler(TxHandler::from_erased(move |mut s, tx| {
+            return e.on_press(TxHandler::from_erased(move |mut s, tx| {
                 let (changed, committed, approx) =
                     codec::step_codec_by(codec.as_ref(), lens.call(s.reborrow()), delta);
                 if let Some(t) = changed {
@@ -207,7 +207,7 @@ impl NumberFieldWiring {
             }));
         }
         let (lens, spec) = (synced, self.spec);
-        e.on_press_handler(TxHandler::from_erased(move |mut s, tx| {
+        e.on_press(TxHandler::from_erased(move |mut s, tx| {
             let (changed, committed, text) = {
                 let nf = lens.call(s.reborrow());
                 let (ch, com) = spec.step_by(nf, delta);

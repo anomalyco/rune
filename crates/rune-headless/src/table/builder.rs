@@ -355,7 +355,7 @@ impl Table {
                     let cycle = self.cycle_sort;
                     let state_mut = self.state_mut.clone();
                     let on_sort = self.on_sort.clone();
-                    cell = cell.on_press_handler(TxHandler::from_erased(move |mut s, tx| {
+                    cell = cell.on_press(TxHandler::from_erased(move |mut s, tx| {
                         let next = state_mut.as_ref().map_or(Some(SortDir::Ascending), |lens| {
                             let st = lens(s.reborrow());
                             if cycle { st.cycle_sort(&id) } else { Some(st.toggle_sort(&id)) }
@@ -447,7 +447,7 @@ impl Table {
                         let state_mut = state_mut.clone();
                         let on_row_select = on_row_select.clone();
                         let focus_key = key_b.clone();
-                        row_el = row_el.on_press_handler(TxHandler::from_erased(
+                        row_el = row_el.on_press(TxHandler::from_erased(
                             move |mut sa, tx| {
                                 if let Some(lens) = &state_mut {
                                     let st = lens(sa.reborrow());

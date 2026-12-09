@@ -293,10 +293,10 @@ pub(crate) fn attach_item_press_handlers(
 ) -> El {
     let has_press = on_press.is_some();
     if let Some(h) = on_press {
-        slot = slot.focusable(true).press_on_return().on_press_handler(h);
+        slot = slot.focusable(true).press_on_return().on_press(h);
     }
     if let Some(h) = on_double_press {
-        slot = slot.on_double_press_handler(h);
+        slot = slot.on_double_press(h);
     }
     if has_press || kbd_focusable {
         slot = apply_slot_focus_ring(slot, k);

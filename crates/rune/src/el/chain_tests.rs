@@ -39,23 +39,23 @@ fn chaining_does_not_grow_el_or_tx() {
 
 #[test]
 fn chain_on_press_tx_empty_slot_promotes_role_and_preserves_existing_roles() {
-    let fresh = el().chain_on_press_tx(|_: &mut (), _| {});
+    let fresh = el().chain_on_press(|_: &mut ()| {});
     assert_eq!(fresh.role_name(), "button");
 
-    let explicit = el().role("menuitem").chain_on_press_tx(|_: &mut (), _| {});
+    let explicit = el().role("menuitem").chain_on_press(|_: &mut ()| {});
     assert_eq!(explicit.role_name(), "menuitem");
 
     // Chaining onto an element that already has a press handler preserves its role
-    // (for example, `on_background_press_tx` or an explicit `.role("group")`).
+    // (for example, `on_background_press` or an explicit `.role("group")`).
     let bg = el()
-        .on_background_press_tx(|_: &mut (), _| {})
-        .chain_on_press_tx(|_: &mut (), _| {});
+        .on_background_press(|_: &mut ()| {})
+        .chain_on_press(|_: &mut ()| {});
     assert_eq!(bg.role_name(), "group");
 
     let grouped = el()
-        .on_press_tx(|_: &mut (), _| {})
+        .on_press(|_: &mut ()| {})
         .role("group")
-        .chain_on_press_tx(|_: &mut (), _| {});
+        .chain_on_press(|_: &mut ()| {});
     assert_eq!(grouped.role_name(), "group");
 }
 
@@ -72,20 +72,20 @@ fn chain_on_press_tx_runs_empty_two_and_three_layers_in_order_without_wrappers()
             .child(
                 el().key("single")
                     .size(200.0, 40.0)
-                    .chain_on_press_tx(|s: &mut S, _| s.log.push("s1")),
+                    .chain_on_press(|s: &mut S| s.log.push("s1")),
             )
             .child(
                 el().key("pair")
                     .size(200.0, 40.0)
-                    .on_press_tx(|s: &mut S, _| s.log.push("p1"))
-                    .chain_on_press_tx(|s: &mut S, _| s.log.push("p2")),
+                    .on_press(|s: &mut S| s.log.push("p1"))
+                    .chain_on_press(|s: &mut S| s.log.push("p2")),
             )
             .child(
                 el().key("triple")
                     .size(200.0, 40.0)
-                    .chain_on_press_tx(|s: &mut S, _| s.log.push("t1"))
-                    .chain_on_press_tx(|s: &mut S, _| s.log.push("t2"))
-                    .chain_on_press_tx(|s: &mut S, _| s.log.push("t3")),
+                    .chain_on_press(|s: &mut S| s.log.push("t1"))
+                    .chain_on_press(|s: &mut S| s.log.push("t2"))
+                    .chain_on_press(|s: &mut S| s.log.push("t3")),
             )
     }
 
@@ -140,11 +140,11 @@ fn chain_on_press_tx_preserves_on_press_tx_any_and_merges_tx_flags() {
         let log = Rc::new(RefCell::new(Vec::new()));
         let log_a = log.clone();
         let node = el()
-            .on_press_tx_any(move |tx| {
+            .on_press(TxHandler::any(move |tx| {
                 log_a.borrow_mut().push("any");
                 apply(first, tx);
-            })
-            .chain_on_press_tx(move |s: &mut Vec<&'static str>, tx| {
+            }))
+            .chain_on_press(move |s: &mut Vec<&'static str>, tx: &mut Tx| {
                 s.push("typed");
                 apply(second, tx);
             });
@@ -636,7 +636,7 @@ fn chained_handlers_reborrow_across_distinct_state_types() {
 
     let node = el()
         .on_press_tx(|a: &mut StateA, _| a.hits.push("press-a"))
-        .chain_on_press_tx(|b: &mut StateB, _| b.hits.push("press-b"))
+        .chain_on_press(|b: &mut StateB| b.hits.push("press-b"))
         .on_focus_change(|a: &mut StateA, f, _| {
             if f {
                 a.hits.push("focus-a");

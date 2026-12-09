@@ -420,7 +420,7 @@ fn mouse_button_core_handles_macos_ctrl_click_left_down_mods_and_middle_buttons(
         el().key("target").size(100.0, 100.0).focusable(true)
             .on_press_tx(|s: &mut S, tx| s.primary.push(tx.mods()))
             .on_secondary_press(|s: &mut S, _, _| s.secondary += 1)
-            .on_middle_press(|s: &mut S, _| s.middle += 1)
+            .on_middle_press(|s: &mut S| s.middle += 1)
             .on_physical_input(|s: &mut S, ev, _| {
                 if let crate::PhysicalInput::Modifiers(m) = ev {
                     s.physical_mods.push(*m);

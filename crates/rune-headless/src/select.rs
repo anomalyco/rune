@@ -524,7 +524,7 @@ impl Select {
             if let Some(toggle) =
                 compose_state_tx(self.state_lens.clone(), self.toggle.take(), SelectEvent::Toggle)
             {
-                trigger = trigger.on_press_handler(toggle);
+                trigger = trigger.on_press(toggle);
             }
             if self.step_closed
                 && !self.open
@@ -620,7 +620,7 @@ impl Select {
                     (Some(lens), Some(choose)) => {
                         let (lens, cb, id) =
                             (Rc::clone(lens), Rc::clone(choose), opt.id.clone());
-                        item = item.chain_on_press_handler(TxHandler::from_erased(
+                        item = item.chain_on_press(TxHandler::from_erased(
                             move |mut s, tx| {
                                 lens(s.reborrow()).close();
                                 cb(s, &id, tx);
@@ -629,7 +629,7 @@ impl Select {
                     }
                     (Some(lens), None) => {
                         let lens = Rc::clone(lens);
-                        item = item.chain_on_press_handler(TxHandler::from_erased(
+                        item = item.chain_on_press(TxHandler::from_erased(
                             move |s, _tx| {
                                 lens(s).close();
                             },
@@ -637,7 +637,7 @@ impl Select {
                     }
                     (None, Some(choose)) => {
                         let (cb, id) = (Rc::clone(choose), opt.id.clone());
-                        item = item.chain_on_press_handler(TxHandler::from_erased(move |s, tx| {
+                        item = item.chain_on_press(TxHandler::from_erased(move |s, tx| {
                             cb(s, &id, tx);
                         }));
                     }

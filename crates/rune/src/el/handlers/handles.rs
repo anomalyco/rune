@@ -23,9 +23,9 @@ use crate::{KeyEvent, MagnifyEvent, PhysicalInput, WheelEvent};
 
 /// Opaque, cheaply cloneable single-`Rc` handler with signature `(&mut S, &mut Tx)`.
 ///
-/// Fits every `El` slot backed by that signature (`on_press_handler`, `chain_on_press_handler`,
-/// `on_background_press_handler`, `on_double_press_handler`, `on_middle_press_handler`,
-/// `on_hover_handler`, `on_drag_start_handler`, `on_escape_handler`, `on_mount_handler`,
+/// Fits every `El` slot backed by that signature (`on_press`, `set_on_press`, `chain_on_press`,
+/// `on_background_press`, `on_double_press`, `on_middle_press`, `on_hover_handler`,
+/// `on_drag_start_handler`, `on_escape_handler`, `on_mount_handler`,
 /// `on_growth_settled_handler`, `on_focus_lost_handler`, `on_submit_handler`,
 /// `chain_on_submit_handler`, `on_input_change_handler`, `chain_on_input_change_handler`,
 /// `on_input_selection_handler`, `chain_on_input_selection_handler`, `chain_on_escape_handler`,
@@ -35,7 +35,7 @@ use crate::{KeyEvent, MagnifyEvent, PhysicalInput, WheelEvent};
 /// use rune::{El, Tx, TxHandler, el};
 ///
 /// fn action_button(key: &str, on_press: TxHandler) -> El {
-///     el().key(key).size(80.0, 32.0).on_press_handler(on_press)
+///     el().key(key).size(80.0, 32.0).on_press(on_press)
 /// }
 ///
 /// struct App { clicks: usize }

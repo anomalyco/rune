@@ -2,6 +2,7 @@
 
 mod drag_drop;
 mod handles;
+mod into_press;
 pub(crate) mod keymap;
 mod long_press;
 mod observers;
@@ -10,6 +11,8 @@ mod setters;
 mod text;
 #[cfg(test)]
 mod handles_tests;
+#[cfg(test)]
+mod into_press_tests;
 #[cfg(test)]
 mod erased_tests;
 #[cfg(test)]
@@ -20,6 +23,7 @@ mod pointer_tests;
 pub(crate) use keymap::ActionFn;
 pub use keymap::ActionHandler;
 pub use handles::{A11yActionHandler, BoolHandler, DragHandler, EditLens, KeyHandler, LayoutHandler, MagnifyHandler, PhysicalInputHandler, PointerHandler, StepHandler, TxHandler, ValueHandler, WheelHandler};
+pub use into_press::IntoPressHandler;
 pub use drag_drop::{AcceptsDragHandler, AcceptsPayloadHandler, DragPayloadHandler, DragPreviewHandler, DropFileHandlesHandler, DropFilesHandler, DropTextHandler, PayloadDragEndHandler, PayloadDragStartHandler, PayloadDropHandler, PayloadHoverHandler};
 pub use observers::{AnyPressHandler, ButtonHandler, DragEndHandler, RotateHandler, ScrollBoolHandler, ScrollSnapHandler, SelectionChangeHandler, SmartMagnifyHandler, SpellcheckLanguagesHandler, TouchHandler, VisibleRowsHandler};
 pub use pointer::{PointerEvent, PointerKind, PointerMetrics, PointerPress};
@@ -33,86 +37,75 @@ pub use text::{FieldMenuBuildHandler, FieldMenuPickHandler, InputCopyHandler, In
 use super::*;
 
 impl El {
-    pub fn on_press<S: 'static>(self, f: impl Fn(&mut S) + 'static) -> Self {
-        self.on_press_tx(move |s: &mut S, _tx: &mut Tx| f(s))
-    }
-    #[inline]
-    pub fn on_press_tx<S: 'static>(mut self, f: impl Fn(&mut S, &mut Tx) + 'static) -> Self {
-        self.set_on_press_tx(f);
-        self
-    }
-    /// [`El::on_press_tx`] in place.
-    pub fn set_on_press_tx<S: 'static>(&mut self, f: impl Fn(&mut S, &mut Tx) + 'static) -> &mut Self {
-        self.handlers.on_press = Some(Rc::new(move |s, tx| f(downcast::<S>(s), tx)));
-        if self.role == RoleTag::GROUP {
-            self.role = RoleTag::BUTTON;
-        }
-        self
-    }
-    /// Like [`El::on_press_tx`], but preserves any previously installed press handler on this
-    /// element instead of overwriting it.
+    /// Installs a primary press handler, replacing any previously installed one and promoting a
+    /// default `"group"` role to `"button"`.
     ///
-    /// When no press handler is installed yet, behaves identically to [`El::on_press_tx`] with
-    /// zero extra `Rc` indirection and promotes a default `"group"` role to `"button"`. When a
-    /// handler is already installed, runs the previously installed handler first and `f` second
-    /// (reborrowing state across both layers and leaving the element's current role intact).
-    pub fn chain_on_press_tx<S: 'static>(mut self, f: impl Fn(&mut S, &mut Tx) + 'static) -> Self {
-        let h = &mut *self.handlers;
-        let prev = h.on_press.take();
-        let promote = prev.is_none();
-        h.on_press = Some(match prev {
-            Some(prev) => Rc::new(move |mut s, tx| {
-                prev(s.reborrow(), tx);
-                let flags = take_chain_flags(tx);
-                f(downcast::<S>(s), tx);
-                merge_chain_flags(tx, flags);
-            }),
-            None => Rc::new(move |s, tx| f(downcast::<S>(s), tx)),
-        });
-        if promote && self.role == RoleTag::GROUP {
-            self.role = RoleTag::BUTTON;
-        }
-        self
-    }
-    /// [`El::on_press_tx`] for a component that doesn't read the app's state, so it works in any
-    /// app.
-    ///
-    /// Preserves [`El::on_press_tx`] activation semantics: promotes a default `"group"` role to
-    /// `"button"`, supports pointer, touch, keyboard (Space / Return), and assistive-technology
-    /// activation, and exposes [`Tx::press_point`] and [`Tx::button`].
+    /// Accepts any [`IntoPressHandler`]: a state-only closure (`|s: &mut S| ...`), a state and
+    /// transaction closure (`|s: &mut S, tx: &mut Tx| ...`), a function item/pointer, or a
+    /// pre-erased [`TxHandler`] (moved directly with zero extra `Rc` allocation). For
+    /// state-independent callbacks, pass [`TxHandler::any`].
     ///
     /// ```
-    /// use rune::{El, Live, Tx, el};
+    /// use rune::{El, Live, TxHandler, el};
     ///
     /// let dismissed = Live::new(0.0_f32);
     /// let d = dismissed.clone();
     /// let _close: El = el()
     ///     .key("dismiss")
     ///     .size(24.0, 24.0)
-    ///     .on_press_tx_any(move |tx: &mut Tx| {
+    ///     .on_press(TxHandler::any(move |tx| {
     ///         d.set(1.0);
     ///         tx.live_only();
-    ///     });
+    ///     }));
     /// ```
     #[inline]
-    pub fn on_press_tx_any(mut self, f: impl Fn(&mut Tx) + 'static) -> Self {
-        self.handlers.on_press = Some(Rc::new(move |_, tx| f(tx)));
+    pub fn on_press<M>(mut self, handler: impl IntoPressHandler<M>) -> Self {
+        self.set_on_press(handler);
+        self
+    }
+    /// Like [`El::on_press`] for a `(&mut S, &mut Tx)` closure when leaving `tx` unannotated
+    /// (`|s: &mut State, tx| ...`).
+    #[inline]
+    pub fn on_press_tx<S: 'static>(mut self, f: impl Fn(&mut S, &mut Tx) + 'static) -> Self {
+        self.set_on_press(f);
+        self
+    }
+    /// [`El::on_press`] in place without moving `self`.
+    ///
+    /// Moves a pre-erased [`TxHandler`]'s inner `Rc` directly into the slot with zero extra
+    /// allocation and promotes a default `"group"` role to `"button"`.
+    #[inline]
+    pub fn set_on_press<M>(&mut self, handler: impl IntoPressHandler<M>) -> &mut Self {
+        self.handlers.on_press = Some(handler.into_tx_handler().0);
         if self.role == RoleTag::GROUP {
+            self.role = RoleTag::BUTTON;
+        }
+        self
+    }
+    /// Like [`El::on_press`], but preserves any previously installed press handler on this element
+    /// instead of overwriting it.
+    ///
+    /// When no press handler is installed yet, moves a [`TxHandler`]'s `Rc` straight into the slot
+    /// with zero extra allocation (or allocates a single `Rc` for a typed closure) and promotes a
+    /// default `"group"` role to `"button"`. When a handler is already installed, allocates one
+    /// combined `Rc` that runs the previously installed handler first and `handler` second,
+    /// reborrowing state across both layers, meeting [`Tx::live_only`] / [`Tx::local_only`] flags,
+    /// and leaving the element's current role intact.
+    pub fn chain_on_press<M>(mut self, handler: impl IntoPressHandler<M>) -> Self {
+        let promote = into_press::chain_press_into(&mut self.handlers.on_press, handler);
+        if promote && self.role == RoleTag::GROUP {
             self.role = RoleTag::BUTTON;
         }
         self
     }
     /// A press on a surface that isn't a control: a pane that clears a selection or takes
     /// keyboard routing when clicked, a scrim that closes what it covers. It runs as
-    /// [`El::on_press`] does under the pointer, but the element stays what its role says (it
-    /// doesn't become a button), takes no keyboard focus and isn't a Tab stop; assistive
-    /// technology can still press it.
-    pub fn on_background_press<S: 'static>(self, f: impl Fn(&mut S) + 'static) -> Self {
-        self.on_background_press_tx(move |s: &mut S, _tx: &mut Tx| f(s))
-    }
-    /// [`El::on_background_press`] with the transaction.
-    pub fn on_background_press_tx<S: 'static>(mut self, f: impl Fn(&mut S, &mut Tx) + 'static) -> Self {
-        self.handlers.on_press = Some(Rc::new(move |s, tx| f(downcast::<S>(s), tx)));
+    /// [`El::on_press`] does under the pointer, accepts any [`IntoPressHandler`], keeps the
+    /// element's current role (it doesn't become a button), takes no keyboard focus and isn't a
+    /// Tab stop; assistive technology can still press it.
+    #[inline]
+    pub fn on_background_press<M>(mut self, handler: impl IntoPressHandler<M>) -> Self {
+        self.handlers.on_press = Some(handler.into_tx_handler().0);
         self.focusable(false)
     }
     /// Runs on the second of two presses on this element, as a double-click does: the second
@@ -120,11 +113,10 @@ impl El {
     /// and releases inside. `on_press` still runs for each press, the first one right away, so a
     /// row selects on the first click and opens on the second, as in AppKit. A third press starts
     /// a new pair. Pointer only: the keyboard runs `on_press` (Space, and Return on a row).
-    pub fn on_double_press<S: 'static>(self, f: impl Fn(&mut S) + 'static) -> Self {
-        self.on_double_press_tx(move |s: &mut S, _tx: &mut Tx| f(s))
-    }
-    pub fn on_double_press_tx<S: 'static>(mut self, f: impl Fn(&mut S, &mut Tx) + 'static) -> Self {
-        self.handlers.on_double_press = Some(Rc::new(move |s, tx| f(downcast::<S>(s), tx)));
+    /// Accepts any [`IntoPressHandler`].
+    #[inline]
+    pub fn on_double_press<M>(mut self, handler: impl IntoPressHandler<M>) -> Self {
+        self.handlers.on_double_press = Some(handler.into_tx_handler().0);
         self
     }
     /// A middle click (a browser's `auxclick` with the wheel button): the middle button went
@@ -132,9 +124,10 @@ impl El {
     /// came up over it. A tab closes this way, a row opens in the background. A press that leaves
     /// first runs nothing. It changes no focus, starts no drag (`on_drag` hears only the buttons
     /// [`El::pointer_buttons`] names) and, where the platform has it, keeps the middle button's
-    /// autoscroll from starting.
-    pub fn on_middle_press<S: 'static>(mut self, f: impl Fn(&mut S, &mut Tx) + 'static) -> Self {
-        self.handlers.on_middle_press = Some(Rc::new(move |s, tx| f(downcast::<S>(s), tx)));
+    /// autoscroll from starting. Accepts any [`IntoPressHandler`].
+    #[inline]
+    pub fn on_middle_press<M>(mut self, handler: impl IntoPressHandler<M>) -> Self {
+        self.handlers.on_middle_press = Some(handler.into_tx_handler().0);
         self
     }
     /// Receives Down, Move, then Up. Up also ends a cancelled gesture: always check

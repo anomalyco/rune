@@ -20,7 +20,7 @@ fn list_view(s: &CounterState, _cx: &mut Cx<CounterState>) -> El {
             el().key("inc-btn")
                 .w(120.0)
                 .h(40.0)
-                .on_press::<CounterState>(|state| {
+                .on_press(|state: &mut CounterState| {
                     state.count += 1;
                 })
                 .child(text(format!("List: {}", s.count))),
@@ -345,7 +345,7 @@ fn local_only_handler_el_poll_update_and_focus_in_island_a_do_not_dirty_island_b
             el().key("el-local-btn")
                 .w(120.0)
                 .h(30.0)
-                .on_press::<LocalState>(|st| {
+                .on_press(|st: &mut LocalState| {
                     st.el_clicks += 1;
                 })
                 .local_only(true),
@@ -359,7 +359,7 @@ fn local_only_handler_el_poll_update_and_focus_in_island_a_do_not_dirty_island_b
             el().key("shared-btn")
                 .w(120.0)
                 .h(30.0)
-                .on_press::<LocalState>(|st| {
+                .on_press(|st: &mut LocalState| {
                     st.shared += 1;
                 }),
         ])

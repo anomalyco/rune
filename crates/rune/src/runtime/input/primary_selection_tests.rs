@@ -43,7 +43,7 @@ fn middle_click_on_textbox_wrapper_padding_focuses_queues_paste_and_stops_ancest
         col().w_full().h_full().gap(12.0).padding(8.0)
             .child(
                 row().key("middle-ancestor").w_full().padding(4.0)
-                    .on_middle_press(|s: &mut State, _| s.middle_presses += 1)
+                    .on_middle_press(|s: &mut State| s.middle_presses += 1)
                     .child(
                         row().key("box-a").role("textbox").w(260.0).h(44.0).px(20.0).py(10.0)
                             .child(text_input(&s.a, style()).single_line().key("input-a").w(180.0).on_edit(|s: &mut State| &mut s.a)),
@@ -318,7 +318,7 @@ fn middle_click_on_nested_button_or_ambiguous_textbox_does_not_paste() {
                     .child(text_input(&s.single, style()).single_line().key("single").w(160.0).on_edit(|s: &mut State| &mut s.single))
                     .child(
                         el().key("btn").role("button").hit().size(28.0, 28.0)
-                            .on_middle_press(|s: &mut State, _| s.btn_middle += 1),
+                            .on_middle_press(|s: &mut State| s.btn_middle += 1),
                     ),
             )
             .child(

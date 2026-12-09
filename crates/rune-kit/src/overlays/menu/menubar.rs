@@ -9,7 +9,7 @@ use std::cell::Cell;
 use std::rc::Rc;
 
 use rune::{
-    El, HasPopup, Key, KeyEvent, Picked, PointerButton, PointerEvent, PointerPress, Tx, el, row,
+    El, HasPopup, Key, KeyEvent, Picked, PointerButton, PointerEvent, PointerPress, Tx, TxHandler, el, row,
 };
 
 use super::super::overlay::{scrim_key, trigger_key};
@@ -59,7 +59,7 @@ impl ChangeBind {
             }),
             press: Rc::new(|e, h| e.on_press_tx(move |s: &mut S, tx| h(s as &mut AnyState, tx))),
             secondary: Rc::new(|e, h| e.on_secondary_press(move |s: &mut S, p, tx| h(s as &mut AnyState, p, tx))),
-            middle: Rc::new(|e, h| e.on_middle_press(move |s: &mut S, tx| h(s as &mut AnyState, tx))),
+            middle: Rc::new(|e, h| e.on_middle_press(move |s: &mut S, tx: &mut Tx| h(s as &mut AnyState, tx))),
             hover: Rc::new(|e, h| e.on_hover_change(move |s: &mut S, inside, tx| h(s as &mut AnyState, inside, tx))),
             key: Rc::new(|e, h| e.on_key(move |s: &mut S, ev, tx| h(s as &mut AnyState, ev, tx))),
             key_layer: Rc::new(|e, h| e.key_layer(move |s: &mut S, ev, tx| h(s as &mut AnyState, ev, tx))),
@@ -132,7 +132,7 @@ fn path_has_segment(path: &str, segment: &str) -> bool {
 /// Keeps clicks on menu padding, separators, group labels and disabled items inside the surface
 /// instead of letting them fall through to a non-modal dismiss scrim beneath.
 fn shield_surface(e: El) -> El {
-    e.hit().on_press_tx_any(|tx| tx.live_only()).preserve_focus_on_press(true)
+    e.hit().on_press(TxHandler::any(|tx| tx.live_only())).preserve_focus_on_press(true)
 }
 
 /// One slot in a [`Menubar`]: a trigger label (or custom [`El`]) paired with a [`Menu`], or a

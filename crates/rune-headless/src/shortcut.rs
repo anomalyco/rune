@@ -564,7 +564,7 @@ impl ErasedShortcutRecorder {
         if !disabled {
             let access = self.press_access;
             let on_begin = self.on_begin;
-            control = control.on_press_handler(TxHandler::from_erased(move |mut s, tx| {
+            control = control.on_press(TxHandler::from_erased(move |mut s, tx| {
                 let entered = {
                     let Some(st) = access(s.reborrow()) else { return };
                     let was_recording = st.is_recording();

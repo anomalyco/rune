@@ -819,7 +819,7 @@ fn linux_middle_click_on_kit_textbox_padding_focuses_and_blocks_ancestors_and_au
         col().key("scroller").size(400.0, 520.0).scroll(ScrollSpec { stick_bottom: false })
             .child(
                 col().w_full().h(1200.0).padding(12.0).gap(12.0)
-                    .on_middle_press(|s: &mut Form, _| s.ancestor_middle += 1)
+                    .on_middle_press(|s: &mut Form| s.ancestor_middle += 1)
                     .child(
                         col().w_full().gap(10.0)
                             .pointer_buttons([PointerButton::Middle])

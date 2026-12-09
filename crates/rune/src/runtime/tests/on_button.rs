@@ -130,7 +130,7 @@ fn on_button_yields_to_pointer_buttons_on_middle_press_and_middle_links() {
             .child(
                 el().key("mid-press")
                     .size(200.0, 50.0)
-                    .on_middle_press(|s: &mut PriorityState, _| s.log.push("middle-press")),
+                    .on_middle_press(|s: &mut PriorityState| s.log.push("middle-press")),
             )
             .child(
                 text("open link")
