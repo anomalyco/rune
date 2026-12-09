@@ -351,12 +351,16 @@ fn an_empty_field_answers_as_a_short_one() {
 
 #[cfg(target_os = "linux")]
 #[test]
-fn a_long_field_marks_no_selection_on_itself_on_linux() {
+fn a_long_field_marks_selection_on_itself_on_linux() {
     let mut edit = TextEdit::new("word ".repeat(14_000));
     edit.focused = true;
+    edit.set_selection(20, 5);
     let mut rt = Runtime::new(Field { edit }, field, (400.0, 200.0), Env::new(true, 1.0));
     rt.frame(0.0);
-    assert_selections_on_runs(&rt.accessibility_tree());
+    let tree = rt.accessibility_tree();
+    let (id, note) = tree.nodes.iter().find(|(_, n)| n.author_id() == Some("note")).unwrap();
+    let s = note.text_selection().expect("long field selection");
+    assert_eq!((s.anchor.node, s.anchor.character_index, s.focus.node, s.focus.character_index), (*id, 20, *id, 5));
 }
 
 #[derive(Default)]
