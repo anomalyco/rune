@@ -2,7 +2,7 @@
 //! queue one.
 
 use std::collections::HashMap;
-use std::sync::{Arc, Mutex, OnceLock, Weak};
+use std::sync::{Arc, Mutex, Weak};
 #[cfg(all(test, not(all(target_arch = "wasm32", target_os = "unknown"))))]
 use std::sync::mpsc;
 
@@ -572,7 +572,7 @@ impl ImageCache {
             && u64::from(*w) * u64::from(*h) <= INLINE_RGBA_PIXELS
         {
             drop(entries);
-            let image = Image::new(Arc::new(State { id, pixels: Pixels::from_url(None, srcset), decoded: OnceLock::new() }));
+            let image = Image::new(Arc::new(State::new(id, Pixels::from_url(None, srcset))));
             if let Some(decoded) = input.decode_caught(&|| true) {
                 image.finish(decoded);
             }
@@ -593,7 +593,7 @@ impl ImageCache {
             Input::File(path, _) | Input::FileScaled(path, _, _) => Some(path.to_string_lossy().into()),
             _ => None,
         };
-        let image = Image::new(Arc::new(State { id, pixels: Pixels::from_url(url, srcset), decoded: OnceLock::new() }));
+        let image = Image::new(Arc::new(State::new(id, Pixels::from_url(url, srcset))));
         entries.insert(id, Arc::downgrade(image.state()));
         drop(entries);
         #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
@@ -604,19 +604,20 @@ impl ImageCache {
         {
             // The task holds the image weakly, so a request dropped before it runs (a view's
             // guess, replaced in the same frame once layout knows the size) fetches nothing,
-            // and one dropped while its bytes download or decode never finishes or wakes.
+            // and one dropped while its bytes download or decode aborts its fetch and never
+            // finishes or wakes.
             let weak = Arc::downgrade(image.state());
             let wake = self.waker.clone();
             wasm_bindgen_futures::spawn_local(async move {
                 let alive = || wanted(&weak);
                 if !alive() { return; }
                 let decoded = match input {
-                    Input::Url(url, px) => match from_url::fetch_and_land_in_slices(&url, px, &alive).await {
+                    Input::Url(url, px) => match from_url::fetch_and_land_in_slices(&url, px, &weak, &alive).await {
                         Some(res) => res.map_err(DecodeFailure::from),
                         None => return,
                     },
                     Input::UrlScaled(url, max_px, limits) => {
-                        match from_url::fetch_and_land_scaled_in_slices(&url, max_px, limits, &alive).await {
+                        match from_url::fetch_and_land_scaled_in_slices(&url, max_px, limits, &weak, &alive).await {
                             Some(res) => res.map_err(DecodeFailure::from),
                             None => return,
                         }

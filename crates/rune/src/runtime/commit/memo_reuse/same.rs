@@ -224,6 +224,17 @@ fn same_el_cold(a: &crate::el::ElCold, b: &crate::el::ElCold, expanded_virtual_r
         && a.data.iter().zip(data).all(|(x, y)| std::sync::Arc::ptr_eq(x, y))
 }
 
+fn same_gesture_arena(
+    a: &Option<Box<crate::input::canvas_input::GestureArenaSpec>>,
+    b: &Option<Box<crate::input::canvas_input::GestureArenaSpec>>,
+) -> bool {
+    match (a, b) {
+        (None, None) => true,
+        (Some(x), Some(y)) => Rc::ptr_eq(&x.setup, &y.setup) && Rc::ptr_eq(&x.handler, &y.handler),
+        _ => false,
+    }
+}
+
 fn same_gestures(
     a: &Option<Box<crate::input::canvas_input::CanvasInput>>,
     b: &Option<Box<crate::input::canvas_input::CanvasInput>>,
@@ -231,9 +242,10 @@ fn same_gestures(
     match (a, b) {
         (None, None) => true,
         (Some(x), Some(y)) => {
-            let crate::input::canvas_input::CanvasInput { wheel, magnify, rotate, smart_magnify, button, touch, buttons } = &**y;
+            let crate::input::canvas_input::CanvasInput { wheel, magnify, rotate, smart_magnify, button, touch, gesture_arena, buttons } = &**y;
             x.buttons == *buttons && opt_rc_eq(&x.wheel, wheel) && opt_rc_eq(&x.magnify, magnify)
                 && opt_rc_eq(&x.rotate, rotate) && opt_rc_eq(&x.smart_magnify, smart_magnify) && opt_rc_eq(&x.button, button) && opt_rc_eq(&x.touch, touch)
+                && same_gesture_arena(&x.gesture_arena, gesture_arena)
         }
         _ => false,
     }

@@ -41,8 +41,15 @@ use crate::{
 /// NSAccessibilityCell has them (`AXRowIndexRange`, `AXColumnIndexRange`), from ARIA's row and
 /// column index and span: VoiceOver reads a merged cell's rows and columns. A cell without a row
 /// index of its own takes its row's, as ARIA's `aria-rowindex` on a row applies to its cells.
+fn is_cell_role(role: Role) -> bool {
+    matches!(
+        role,
+        Role::Cell | Role::GridCell | Role::ColumnHeader | Role::RowHeader
+    )
+}
+
 fn cell_range(node: &NodeRef, row: bool) -> Option<NSRange> {
-    if !matches!(node.role(), Role::Cell | Role::GridCell | Role::ColumnHeader | Role::RowHeader) {
+    if !is_cell_role(node.role()) {
         return None;
     }
     let d = node.data();
@@ -202,6 +209,179 @@ fn is_row_visible(row: &NodeRef, clip: Option<Rect>) -> bool {
         (Some(clip), Some(bbox)) => !bbox.intersect(clip).is_empty(),
         _ => true,
     }
+}
+
+/// Rune (vendor/accesskit_macos.patch): table and grid header resolution for AppKit's
+/// `AXColumnHeaderUIElements`, `AXRowHeaderUIElements`, and `AXHeader`.
+fn ranges_overlap(a: (usize, usize), b: (usize, usize)) -> bool {
+    a.1 > 0
+        && b.1 > 0
+        && a.0 <= b.0.saturating_add(b.1 - 1)
+        && b.0 <= a.0.saturating_add(a.1 - 1)
+}
+
+fn enclosing_table<'a>(node: &NodeRef<'a>) -> Option<NodeRef<'a>> {
+    let mut cur = node.filtered_parent(&filter);
+    while let Some(parent) = cur {
+        if is_table_role(parent.role()) {
+            return Some(parent);
+        }
+        if parent.role() == Role::Tree {
+            return None;
+        }
+        cur = parent.filtered_parent(&filter);
+    }
+    None
+}
+
+fn collect_row_cells<'a>(node: &NodeRef<'a>, out: &mut Vec<NodeRef<'a>>) {
+    for child in node.filtered_children(&filter) {
+        if is_cell_role(child.role()) {
+            out.push(child);
+        } else if !is_table_role(child.role())
+            && !is_row_role(child.role())
+            && child.role() != Role::Tree
+        {
+            collect_row_cells(&child, out);
+        }
+    }
+}
+
+struct ResolvedTableCell<'a> {
+    node: NodeRef<'a>,
+    row: (usize, usize),
+    col: (usize, usize),
+}
+
+fn resolve_table_cells<'a>(table: &NodeRef<'a>) -> Vec<ResolvedTableCell<'a>> {
+    let mut resolved = Vec::new();
+    let mut occupied: Vec<((usize, usize), (usize, usize))> = Vec::new();
+    for (row_pos, row_node) in container_rows(table).into_iter().enumerate() {
+        let row_base = row_node.data().row_index().unwrap_or(row_pos);
+        let mut row_cells = Vec::new();
+        collect_row_cells(&row_node, &mut row_cells);
+        let mut next_col = 0usize;
+        for cell in row_cells {
+            let r_start = cell.data().row_index().unwrap_or(row_base);
+            let r_span = cell.data().row_span().unwrap_or(1).max(1);
+            let c_span = cell.data().column_span().unwrap_or(1).max(1);
+            let c_start = match cell.data().column_index() {
+                Some(c) => c,
+                None => {
+                    while occupied.iter().any(|&(occ_r, occ_c)| {
+                        ranges_overlap((r_start, r_span), occ_r)
+                            && ranges_overlap((next_col, c_span), occ_c)
+                    }) {
+                        let Some(next) = next_col.checked_add(1) else {
+                            break;
+                        };
+                        next_col = next;
+                    }
+                    next_col
+                }
+            };
+            next_col = c_start.saturating_add(c_span);
+            let row = (r_start, r_span);
+            let col = (c_start, c_span);
+            if r_span > 1 {
+                occupied.push((row, col));
+            }
+            resolved.push(ResolvedTableCell {
+                node: cell,
+                row,
+                col,
+            });
+        }
+    }
+    resolved
+}
+
+fn supports_table_headers(node: &NodeRef) -> bool {
+    is_table_role(node.role()) || (is_cell_role(node.role()) && enclosing_table(node).is_some())
+}
+
+fn table_headers_for_node<'a>(
+    node: &NodeRef<'a>,
+    header_role: Role,
+) -> Option<Vec<NodeRef<'a>>> {
+    if is_table_role(node.role()) {
+        return Some(
+            resolve_table_cells(node)
+                .into_iter()
+                .filter(|c| c.node.role() == header_role)
+                .map(|c| c.node)
+                .collect(),
+        );
+    }
+    if !is_cell_role(node.role()) {
+        return None;
+    }
+    let table = enclosing_table(node)?;
+    let cells = resolve_table_cells(&table);
+    let Some(target) = cells.iter().find(|c| c.node.id() == node.id()) else {
+        return Some(Vec::new());
+    };
+    let target_row = target.row;
+    let target_col = target.col;
+    let target_role = node.role();
+    let target_id = node.id();
+    Some(
+        cells
+            .into_iter()
+            .filter(|c| {
+                if c.node.role() != header_role || c.node.id() == target_id {
+                    return false;
+                }
+                match header_role {
+                    Role::ColumnHeader => {
+                        ranges_overlap(c.col, target_col)
+                            && (target_role != Role::ColumnHeader || c.row.0 < target_row.0)
+                    }
+                    Role::RowHeader => {
+                        ranges_overlap(c.row, target_row)
+                            && (target_role != Role::RowHeader || c.col.0 < target_col.0)
+                    }
+                    _ => false,
+                }
+            })
+            .map(|c| c.node)
+            .collect(),
+    )
+}
+
+fn row_has_column_header(row: &NodeRef<'_>) -> bool {
+    let mut cells = Vec::new();
+    collect_row_cells(row, &mut cells);
+    cells.iter().any(|cell| cell.role() == Role::ColumnHeader)
+}
+
+fn find_header_row_group<'a>(node: &NodeRef<'a>) -> Option<NodeRef<'a>> {
+    for child in node.filtered_children(&filter) {
+        match child.role() {
+            Role::RowGroup => {
+                let mut rows = Vec::new();
+                collect_table_rows(&child, &mut rows);
+                if !rows.is_empty() && rows.iter().all(row_has_column_header) {
+                    return Some(child);
+                }
+            }
+            Role::Row | Role::Table | Role::Grid | Role::TreeGrid | Role::Tree => {}
+            _ => {
+                if let Some(found) = find_header_row_group(&child) {
+                    return Some(found);
+                }
+            }
+        }
+    }
+    None
+}
+
+fn table_header<'a>(node: &NodeRef<'a>) -> Option<NodeRef<'a>> {
+    if !is_table_role(node.role()) {
+        return None;
+    }
+    find_header_row_group(node)
+        .or_else(|| container_rows(node).into_iter().find(row_has_column_header))
 }
 
 /// Rune: bytes `a..b` of a long field's value ([`long_text`]) as AppKit's range.
@@ -1472,6 +1652,42 @@ declare_class!(
             self.resolve(|node| cell_range(node, false)).flatten().unwrap_or(NSRange::new(0, 0))
         }
 
+        // Rune (vendor/accesskit_macos.patch): table and grid cell header relations
+        // (`AXColumnHeaderUIElements`, `AXRowHeaderUIElements`, and table `AXHeader`).
+        #[method_id(accessibilityColumnHeaderUIElements)]
+        fn column_header_ui_elements(&self) -> Option<Id<NSArray<PlatformNode>>> {
+            self.resolve_with_context(|node, _, context| {
+                let headers = table_headers_for_node(node, Role::ColumnHeader)?;
+                let platform_nodes = headers
+                    .into_iter()
+                    .map(|hdr| context.get_or_create_platform_node(hdr.id()))
+                    .collect::<Vec<Id<PlatformNode>>>();
+                Some(NSArray::from_vec(platform_nodes))
+            })
+            .flatten()
+        }
+
+        #[method_id(accessibilityRowHeaderUIElements)]
+        fn row_header_ui_elements(&self) -> Option<Id<NSArray<PlatformNode>>> {
+            self.resolve_with_context(|node, _, context| {
+                let headers = table_headers_for_node(node, Role::RowHeader)?;
+                let platform_nodes = headers
+                    .into_iter()
+                    .map(|hdr| context.get_or_create_platform_node(hdr.id()))
+                    .collect::<Vec<Id<PlatformNode>>>();
+                Some(NSArray::from_vec(platform_nodes))
+            })
+            .flatten()
+        }
+
+        #[method_id(accessibilityHeader)]
+        fn header(&self) -> Option<Id<PlatformNode>> {
+            self.resolve_with_context(|node, _, context| {
+                table_header(node).map(|hdr| context.get_or_create_platform_node(hdr.id()))
+            })
+            .flatten()
+        }
+
         // Rune (vendor/accesskit_macos.patch): outline and table row attributes (`AXIndex`,
         // `AXDisclosureLevel`, `AXDisclosing`, `AXExpanded`).
         #[method(accessibilityIndex)]
@@ -1813,6 +2029,14 @@ declare_class!(
                 if selector == sel!(accessibilityColumnIndexRange) {
                     return cell_range(node, false).is_some();
                 }
+                if selector == sel!(accessibilityColumnHeaderUIElements)
+                    || selector == sel!(accessibilityRowHeaderUIElements)
+                {
+                    return supports_table_headers(node);
+                }
+                if selector == sel!(accessibilityHeader) {
+                    return table_header(node).is_some();
+                }
                 selector == sel!(accessibilityParent)
                     || selector == sel!(accessibilityChildren)
                     || selector == sel!(accessibilityChildrenInNavigationOrder)
@@ -1978,6 +2202,23 @@ mod tests {
 
     fn ax_selected_rows(node: &PlatformNode) -> Option<Id<NSArray<PlatformNode>>> {
         unsafe { msg_send_id![node, accessibilitySelectedRows] }
+    }
+
+    fn ax_column_header_ui_elements(node: &PlatformNode) -> Option<Id<NSArray<PlatformNode>>> {
+        unsafe { msg_send_id![node, accessibilityColumnHeaderUIElements] }
+    }
+
+    fn ax_row_header_ui_elements(node: &PlatformNode) -> Option<Id<NSArray<PlatformNode>>> {
+        unsafe { msg_send_id![node, accessibilityRowHeaderUIElements] }
+    }
+
+    fn ax_header(node: &PlatformNode) -> Option<Id<PlatformNode>> {
+        unsafe { msg_send_id![node, accessibilityHeader] }
+    }
+
+    fn node_id_of(node: &PlatformNode, ctx: &Rc<Context>) -> NodeId {
+        let tree = ctx.tree.borrow();
+        tree.state().locate_node(node.ivars().node_id).unwrap().0
     }
 
     fn row_ids(rows: &NSArray<PlatformNode>, ctx: &Rc<Context>) -> Vec<NodeId> {
@@ -2323,5 +2564,370 @@ mod tests {
             (ax_index(&platform_node(&ctx, NodeId(5))), ax_disclosure_level(&platform_node(&ctx, NodeId(5)))),
             (3, 0)
         );
+    }
+
+    #[test]
+    fn table_cells_expose_column_and_row_headers_and_table_ax_header() {
+        let mut root = Node::new(Role::Window);
+        root.set_children(vec![NodeId(1), NodeId(20), NodeId(30), NodeId(40), NodeId(41)]);
+
+        let mut table = Node::new(Role::Table);
+        table.set_children(vec![NodeId(2), NodeId(6), NodeId(10)]);
+
+        let mut hdr_row = Node::new(Role::Row);
+        hdr_row.set_children(vec![NodeId(3), NodeId(4), NodeId(5)]);
+        let col_h0 = Node::new(Role::ColumnHeader);
+        let col_h1 = Node::new(Role::ColumnHeader);
+        let col_h2 = Node::new(Role::ColumnHeader);
+
+        let mut row1 = Node::new(Role::Row);
+        row1.set_children(vec![NodeId(7), NodeId(8), NodeId(9)]);
+        let row_h1 = Node::new(Role::RowHeader);
+        let cell_1_1 = Node::new(Role::Cell);
+        let cell_1_2 = Node::new(Role::Cell);
+
+        let mut row2 = Node::new(Role::Row);
+        row2.set_children(vec![NodeId(11), NodeId(12), NodeId(13)]);
+        let row_h2 = Node::new(Role::RowHeader);
+        let cell_2_1 = Node::new(Role::Cell);
+        let cell_2_2 = Node::new(Role::Cell);
+
+        let mut headerless = Node::new(Role::Table);
+        headerless.set_children(vec![NodeId(21)]);
+        let mut hl_row = Node::new(Role::Row);
+        hl_row.set_children(vec![NodeId(22)]);
+        let hl_cell = Node::new(Role::Cell);
+
+        let mut layout_table = Node::new(Role::LayoutTable);
+        layout_table.set_children(vec![NodeId(31)]);
+        let mut lt_row = Node::new(Role::LayoutTableRow);
+        lt_row.set_children(vec![NodeId(32)]);
+        let lt_cell = Node::new(Role::LayoutTableCell);
+
+        let orphan_cell = Node::new(Role::Cell);
+        let plain_btn = Node::new(Role::Button);
+
+        let (ctx, _) = make_context(TreeUpdate {
+            nodes: vec![
+                (NodeId(0), root),
+                (NodeId(1), table),
+                (NodeId(2), hdr_row),
+                (NodeId(3), col_h0),
+                (NodeId(4), col_h1),
+                (NodeId(5), col_h2),
+                (NodeId(6), row1),
+                (NodeId(7), row_h1),
+                (NodeId(8), cell_1_1),
+                (NodeId(9), cell_1_2),
+                (NodeId(10), row2),
+                (NodeId(11), row_h2),
+                (NodeId(12), cell_2_1),
+                (NodeId(13), cell_2_2),
+                (NodeId(20), headerless),
+                (NodeId(21), hl_row),
+                (NodeId(22), hl_cell),
+                (NodeId(30), layout_table),
+                (NodeId(31), lt_row),
+                (NodeId(32), lt_cell),
+                (NodeId(40), orphan_cell),
+                (NodeId(41), plain_btn),
+            ],
+            tree: Some(TreeInfo::new(NodeId(0))),
+            tree_id: TreeId::ROOT,
+            focus: NodeId(8),
+        });
+
+        let t = platform_node(&ctx, NodeId(1));
+        assert!(allowed(&t, sel!(accessibilityHeader)));
+        assert!(allowed(&t, sel!(accessibilityColumnHeaderUIElements)));
+        assert!(allowed(&t, sel!(accessibilityRowHeaderUIElements)));
+        assert_eq!(node_id_of(&ax_header(&t).expect("AXHeader"), &ctx), NodeId(2));
+        assert_eq!(
+            row_ids(&ax_column_header_ui_elements(&t).unwrap(), &ctx),
+            vec![NodeId(3), NodeId(4), NodeId(5)]
+        );
+        assert_eq!(
+            row_ids(&ax_row_header_ui_elements(&t).unwrap(), &ctx),
+            vec![NodeId(7), NodeId(11)]
+        );
+
+        let c11 = platform_node(&ctx, NodeId(8));
+        assert!(allowed(&c11, sel!(accessibilityColumnHeaderUIElements)));
+        assert!(allowed(&c11, sel!(accessibilityRowHeaderUIElements)));
+        assert!(!allowed(&c11, sel!(accessibilityHeader)));
+        assert_eq!(
+            row_ids(&ax_column_header_ui_elements(&c11).unwrap(), &ctx),
+            vec![NodeId(4)]
+        );
+        assert_eq!(
+            row_ids(&ax_row_header_ui_elements(&c11).unwrap(), &ctx),
+            vec![NodeId(7)]
+        );
+
+        let c22 = platform_node(&ctx, NodeId(13));
+        assert_eq!(
+            row_ids(&ax_column_header_ui_elements(&c22).unwrap(), &ctx),
+            vec![NodeId(5)]
+        );
+        assert_eq!(
+            row_ids(&ax_row_header_ui_elements(&c22).unwrap(), &ctx),
+            vec![NodeId(11)]
+        );
+
+        // Header cells exclude themselves on their own axis while keeping cross-axis headers.
+        let ch1 = platform_node(&ctx, NodeId(4));
+        assert!(allowed(&ch1, sel!(accessibilityColumnHeaderUIElements)));
+        assert!(allowed(&ch1, sel!(accessibilityRowHeaderUIElements)));
+        assert!(!allowed(&ch1, sel!(accessibilityHeader)));
+        assert_eq!(row_ids(&ax_column_header_ui_elements(&ch1).unwrap(), &ctx), vec![]);
+        assert_eq!(row_ids(&ax_row_header_ui_elements(&ch1).unwrap(), &ctx), vec![]);
+
+        let rh1 = platform_node(&ctx, NodeId(7));
+        assert_eq!(
+            row_ids(&ax_column_header_ui_elements(&rh1).unwrap(), &ctx),
+            vec![NodeId(3)]
+        );
+        assert_eq!(row_ids(&ax_row_header_ui_elements(&rh1).unwrap(), &ctx), vec![]);
+
+        // Headerless table does not advertise AXHeader.
+        let ht = platform_node(&ctx, NodeId(20));
+        assert!(!allowed(&ht, sel!(accessibilityHeader)));
+        assert!(ax_header(&ht).is_none());
+        assert_eq!(row_ids(&ax_column_header_ui_elements(&ht).unwrap(), &ctx), vec![]);
+        let hlc = platform_node(&ctx, NodeId(22));
+        assert!(allowed(&hlc, sel!(accessibilityColumnHeaderUIElements)));
+        assert_eq!(row_ids(&ax_column_header_ui_elements(&hlc).unwrap(), &ctx), vec![]);
+
+        // Non-table nodes, layout tables, rows, and orphan cells reject all header selectors.
+        for id in [NodeId(2), NodeId(30), NodeId(32), NodeId(40), NodeId(41)] {
+            let n = platform_node(&ctx, id);
+            assert!(!allowed(&n, sel!(accessibilityColumnHeaderUIElements)));
+            assert!(!allowed(&n, sel!(accessibilityRowHeaderUIElements)));
+            assert!(!allowed(&n, sel!(accessibilityHeader)));
+            assert!(ax_column_header_ui_elements(&n).is_none());
+            assert!(ax_row_header_ui_elements(&n).is_none());
+            assert!(ax_header(&n).is_none());
+        }
+    }
+
+    #[test]
+    fn merged_column_and_row_header_spans_resolve_cleanly() {
+        let mut root = Node::new(Role::Window);
+        root.set_children(vec![NodeId(1)]);
+
+        let mut grid = Node::new(Role::Grid);
+        grid.set_children(vec![NodeId(2), NodeId(10)]);
+
+        let mut thead = Node::new(Role::RowGroup);
+        thead.set_children(vec![NodeId(3), NodeId(7)]);
+
+        let mut hdr0 = Node::new(Role::Row);
+        hdr0.set_children(vec![NodeId(4), NodeId(5), NodeId(6)]);
+        let mut col_region = Node::new(Role::ColumnHeader);
+        col_region.set_row_span(2);
+        let mut col_quarter = Node::new(Role::ColumnHeader);
+        col_quarter.set_column_span(2);
+        let mut col_notes = Node::new(Role::ColumnHeader);
+        col_notes.set_row_span(2);
+
+        let mut hdr1 = Node::new(Role::Row);
+        hdr1.set_children(vec![NodeId(8), NodeId(9)]);
+        let col_rev = Node::new(Role::ColumnHeader);
+        let col_cost = Node::new(Role::ColumnHeader);
+
+        let mut tbody = Node::new(Role::RowGroup);
+        tbody.set_children(vec![NodeId(11), NodeId(16)]);
+
+        let mut body0 = Node::new(Role::Row);
+        body0.set_children(vec![NodeId(12), NodeId(13), NodeId(14), NodeId(15)]);
+        let mut row_emea = Node::new(Role::RowHeader);
+        row_emea.set_row_span(2);
+        let c_2_1 = Node::new(Role::GridCell);
+        let c_2_2 = Node::new(Role::GridCell);
+        let c_2_3 = Node::new(Role::GridCell);
+
+        let mut body1 = Node::new(Role::Row);
+        body1.set_children(vec![NodeId(17), NodeId(18)]);
+        let mut c_3_merged = Node::new(Role::GridCell);
+        c_3_merged.set_column_span(2);
+        let c_3_3 = Node::new(Role::GridCell);
+
+        let (ctx, _) = make_context(TreeUpdate {
+            nodes: vec![
+                (NodeId(0), root),
+                (NodeId(1), grid),
+                (NodeId(2), thead),
+                (NodeId(3), hdr0),
+                (NodeId(4), col_region),
+                (NodeId(5), col_quarter),
+                (NodeId(6), col_notes),
+                (NodeId(7), hdr1),
+                (NodeId(8), col_rev),
+                (NodeId(9), col_cost),
+                (NodeId(10), tbody),
+                (NodeId(11), body0),
+                (NodeId(12), row_emea),
+                (NodeId(13), c_2_1),
+                (NodeId(14), c_2_2),
+                (NodeId(15), c_2_3),
+                (NodeId(16), body1),
+                (NodeId(17), c_3_merged),
+                (NodeId(18), c_3_3),
+            ],
+            tree: Some(TreeInfo::new(NodeId(0))),
+            tree_id: TreeId::ROOT,
+            focus: NodeId(13),
+        });
+
+        // Dedicated header RowGroup is exposed as AXHeader.
+        let g = platform_node(&ctx, NodeId(1));
+        assert!(allowed(&g, sel!(accessibilityHeader)));
+        assert_eq!(node_id_of(&ax_header(&g).expect("AXHeader"), &ctx), NodeId(2));
+
+        // Data cells under merged column header receive both super-header and sub-header.
+        let n13 = platform_node(&ctx, NodeId(13));
+        assert_eq!(
+            row_ids(&ax_column_header_ui_elements(&n13).unwrap(), &ctx),
+            vec![NodeId(5), NodeId(8)]
+        );
+        assert_eq!(
+            row_ids(&ax_row_header_ui_elements(&n13).unwrap(), &ctx),
+            vec![NodeId(12)]
+        );
+
+        let n14 = platform_node(&ctx, NodeId(14));
+        assert_eq!(
+            row_ids(&ax_column_header_ui_elements(&n14).unwrap(), &ctx),
+            vec![NodeId(5), NodeId(9)]
+        );
+        assert_eq!(
+            row_ids(&ax_row_header_ui_elements(&n14).unwrap(), &ctx),
+            vec![NodeId(12)]
+        );
+
+        // Merged data cell in row 3 resolves spanned row header and every overlapping column header.
+        let n17 = platform_node(&ctx, NodeId(17));
+        assert_eq!(
+            row_ids(&ax_column_header_ui_elements(&n17).unwrap(), &ctx),
+            vec![NodeId(5), NodeId(8), NodeId(9)]
+        );
+        assert_eq!(
+            row_ids(&ax_row_header_ui_elements(&n17).unwrap(), &ctx),
+            vec![NodeId(12)]
+        );
+
+        let n18 = platform_node(&ctx, NodeId(18));
+        assert_eq!(
+            row_ids(&ax_column_header_ui_elements(&n18).unwrap(), &ctx),
+            vec![NodeId(6)]
+        );
+        assert_eq!(
+            row_ids(&ax_row_header_ui_elements(&n18).unwrap(), &ctx),
+            vec![NodeId(12)]
+        );
+
+        // Sub-header points up to its ancestor super-header without creating a cycle back down.
+        let rev = platform_node(&ctx, NodeId(8));
+        assert_eq!(
+            row_ids(&ax_column_header_ui_elements(&rev).unwrap(), &ctx),
+            vec![NodeId(5)]
+        );
+        let quarter = platform_node(&ctx, NodeId(5));
+        assert_eq!(row_ids(&ax_column_header_ui_elements(&quarter).unwrap(), &ctx), vec![]);
+
+        // Row header resolves its column header and excludes itself from row headers.
+        let emea = platform_node(&ctx, NodeId(12));
+        assert_eq!(
+            row_ids(&ax_column_header_ui_elements(&emea).unwrap(), &ctx),
+            vec![NodeId(4)]
+        );
+        assert_eq!(row_ids(&ax_row_header_ui_elements(&emea).unwrap(), &ctx), vec![]);
+    }
+
+    #[test]
+    fn treegrid_virtual_indices_and_nested_table_headers_stay_scoped() {
+        let mut root = Node::new(Role::Window);
+        root.set_children(vec![NodeId(1)]);
+
+        let mut tg = Node::new(Role::TreeGrid);
+        tg.set_children(vec![NodeId(2)]);
+
+        // Mixed RowGroup containing both header and body rows must fall back to the header Row.
+        let mut all_group = Node::new(Role::RowGroup);
+        all_group.set_children(vec![NodeId(3), NodeId(6)]);
+
+        let mut hdr_row = Node::new(Role::Row);
+        hdr_row.set_row_index(0);
+        hdr_row.set_children(vec![NodeId(4), NodeId(5)]);
+        let mut tg_h0 = Node::new(Role::ColumnHeader);
+        tg_h0.set_column_index(0);
+        let mut tg_h1 = Node::new(Role::ColumnHeader);
+        tg_h1.set_column_index(1);
+
+        let mut body_row = Node::new(Role::Row);
+        body_row.set_row_index(100);
+        body_row.set_children(vec![NodeId(7), NodeId(8)]);
+        let mut tg_rh = Node::new(Role::RowHeader);
+        tg_rh.set_column_index(0);
+        let mut tg_cell = Node::new(Role::GridCell);
+        tg_cell.set_column_index(1);
+        tg_cell.set_children(vec![NodeId(9)]);
+
+        let mut inner_table = Node::new(Role::Table);
+        inner_table.set_children(vec![NodeId(10), NodeId(12)]);
+        let mut inner_hdr_row = Node::new(Role::Row);
+        inner_hdr_row.set_children(vec![NodeId(11)]);
+        let inner_ch = Node::new(Role::ColumnHeader);
+        let mut inner_body_row = Node::new(Role::Row);
+        inner_body_row.set_children(vec![NodeId(13)]);
+        let inner_cell = Node::new(Role::Cell);
+
+        let (ctx, _) = make_context(TreeUpdate {
+            nodes: vec![
+                (NodeId(0), root),
+                (NodeId(1), tg),
+                (NodeId(2), all_group),
+                (NodeId(3), hdr_row),
+                (NodeId(4), tg_h0),
+                (NodeId(5), tg_h1),
+                (NodeId(6), body_row),
+                (NodeId(7), tg_rh),
+                (NodeId(8), tg_cell),
+                (NodeId(9), inner_table),
+                (NodeId(10), inner_hdr_row),
+                (NodeId(11), inner_ch),
+                (NodeId(12), inner_body_row),
+                (NodeId(13), inner_cell),
+            ],
+            tree: Some(TreeInfo::new(NodeId(0))),
+            tree_id: TreeId::ROOT,
+            focus: NodeId(8),
+        });
+
+        let outer = platform_node(&ctx, NodeId(1));
+        assert_eq!(node_id_of(&ax_header(&outer).expect("AXHeader"), &ctx), NodeId(3));
+        assert_eq!(
+            row_ids(&ax_column_header_ui_elements(&outer).unwrap(), &ctx),
+            vec![NodeId(4), NodeId(5)]
+        );
+
+        let outer_cell = platform_node(&ctx, NodeId(8));
+        assert_eq!(
+            row_ids(&ax_column_header_ui_elements(&outer_cell).unwrap(), &ctx),
+            vec![NodeId(5)]
+        );
+        assert_eq!(
+            row_ids(&ax_row_header_ui_elements(&outer_cell).unwrap(), &ctx),
+            vec![NodeId(7)]
+        );
+
+        let inner = platform_node(&ctx, NodeId(9));
+        assert_eq!(node_id_of(&ax_header(&inner).expect("inner AXHeader"), &ctx), NodeId(10));
+        let inner_c = platform_node(&ctx, NodeId(13));
+        assert_eq!(
+            row_ids(&ax_column_header_ui_elements(&inner_c).unwrap(), &ctx),
+            vec![NodeId(11)]
+        );
+        assert_eq!(row_ids(&ax_row_header_ui_elements(&inner_c).unwrap(), &ctx), vec![]);
     }
 }

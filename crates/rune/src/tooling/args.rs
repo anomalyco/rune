@@ -505,6 +505,9 @@ impl Args {
             {
                 return Err("--duration with --inspect-socket must be finite and above zero");
             }
+            if self.desktop.is_some() {
+                return Err("--inspect-socket cannot combine with --desktop backdrop capture (use --realtime --inspect-socket for multi-window headless inspect with cross-window input)");
+            }
             if self.snap.is_some()
                 || self.plan.is_some()
                 || self.tree.is_some()
@@ -518,7 +521,6 @@ impl Args {
                 || self.clip_out.is_some()
                 || self.first_pixels
                 || self.list_windows
-                || self.desktop.is_some()
                 || inspect_hot_conflict
             {
                 return Err("--inspect-socket cannot combine with one-shot capture, script, export, or listing flags (use --realtime, --duration, or --max-duration for headless mode)");

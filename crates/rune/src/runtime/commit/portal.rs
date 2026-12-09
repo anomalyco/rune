@@ -73,6 +73,7 @@ impl PortalWarnings {
 
 #[derive(Clone)]
 struct AuthorCtx {
+    hidden: bool,
     inert: bool,
     disabled: bool,
     selection_off: bool,
@@ -90,6 +91,7 @@ struct AuthorCtx {
 impl Default for AuthorCtx {
     fn default() -> Self {
         Self {
+            hidden: false,
             inert: false,
             disabled: false,
             selection_off: false,
@@ -137,8 +139,10 @@ fn collect_portals(
         let saved = std::mem::take(path_buf);
         push_portal_root(path_buf, &meta.owner_path, meta.slot, el.key.as_deref());
         let base_in_secure = meta.owner_in_secure || ctx.in_secure;
+        let base_hidden = meta.owner_hidden || ctx.hidden;
         let b = AuthorCtx {
-            inert: meta.owner_inert || ctx.inert,
+            hidden: base_hidden,
+            inert: base_hidden || meta.owner_inert || ctx.inert,
             disabled: ctx.disabled,
             selection_off: meta.owner_selection_off || ctx.selection_off,
             freeze_while_selected: !base_in_secure && (meta.owner_freeze_while_selected || ctx.freeze_while_selected),
@@ -164,7 +168,8 @@ fn collect_portals(
     let flags = el.flags;
     let (flow, _) = crate::el::step_direction(base_ctx.flow, crate::el::DirEvent::of(el));
     let directed = flags.dir().is_some() || base_ctx.directed;
-    let inert = flags.has(ElFlags::INERT) || base_ctx.inert;
+    let hidden = el.style.is_hidden() || base_ctx.hidden;
+    let inert = hidden || flags.has(ElFlags::INERT) || base_ctx.inert;
     let (
         disabled_own,
         selection_enabled,
@@ -204,6 +209,7 @@ fn collect_portals(
     let trace_namespace = trace_ns_own.or(base_ctx.trace_namespace);
     let motion = motion_own.or(base_ctx.motion);
     let next_ctx = AuthorCtx {
+        hidden,
         inert,
         disabled,
         selection_off,
@@ -383,11 +389,15 @@ fn finalize_portal_content(
     if fallback {
         ensure_out_of_flow(&mut content);
     }
+    if ctx.hidden {
+        content.style.set_hidden(true);
+    }
     content.cold_mut().portal_mut().meta = Some(PortalMeta {
         target,
         owner_path: Rc::clone(&owner_path),
         slot,
         fallback,
+        owner_hidden: ctx.hidden,
         owner_inert: ctx.inert,
         owner_selection_off: ctx.selection_off,
         owner_freeze_while_selected: ctx.freeze_while_selected,

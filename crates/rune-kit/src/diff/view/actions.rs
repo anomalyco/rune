@@ -32,6 +32,94 @@ impl<S: 'static> DiffView<S> {
         self.focusable = on;
         self
     }
+
+    /// Called when a click, shift-click or drag on the line numbers ends, with the selection.
+    pub fn on_select(mut self, f: impl Fn(&mut S, Option<LineRange>, &mut Tx) + 'static) -> Self {
+        self.handlers.on_select = Some(Rc::new(f));
+        self
+    }
+
+    /// Show a "+" by the line numbers of the hovered line, and call `f` with the lines it
+    /// stands for when pressed: the selection when the line is in it, else that line.
+    pub fn on_comment(mut self, f: impl Fn(&mut S, LineRange, &mut Tx) + 'static) -> Self {
+        self.handlers.on_comment = Some(Rc::new(f));
+        self
+    }
+
+    /// Restrict which lines show the "+" comment button (when [`Self::on_comment`] is set) and
+    /// can invoke it. `file` is the index in [`DiffState::files`] and `at` is the candidate
+    /// line. Both sides are enabled by default.
+    ///
+    /// In [`DiffMode::Unified`], unchanged context lines carry both an old and a new line number;
+    /// the new side is tried first and the old side is used as a fallback so old-side-only filters
+    /// work on context lines too.
+    ///
+    /// ```
+    /// # use rune_kit::{Kit, diff::{DiffState, DiffView, LineRange, Side}};
+    /// # struct App { diff: DiffState }
+    /// # impl App { fn compose(&mut self, _: LineRange) {} }
+    /// # let s = &App { diff: DiffState::default() };
+    /// # let k = Kit::neutral(true);
+    /// # let _ =
+    /// DiffView::new(|s: &App| &s.diff, |s: &mut App| &mut s.diff)
+    ///     .on_comment(|s: &mut App, lines, _| s.compose(lines))
+    ///     .comment_filter(|_, at| at.side == Side::New)
+    ///     .build(s, &k)
+    /// # ;
+    /// ```
+    pub fn comment_filter(mut self, f: impl Fn(usize, LineRef) -> bool + 'static) -> Self {
+        self.handlers.comment_filter = Some(Rc::new(f));
+        self
+    }
+
+    /// Called when the file at the top of the view changes as it scrolls, to follow it in a
+    /// file tree.
+    pub fn on_visible_file(mut self, f: impl Fn(&mut S, usize) + 'static) -> Self {
+        self.handlers.on_visible_file = Some(Rc::new(f));
+        self
+    }
+
+    /// Draws kit scroll bars on the diff's viewport using [`ScrollBarStyle::from_kit`] when `on`
+    /// is true, following [`rune::system_scroll_bars`]. When lines are unwrapped (unified or
+    /// split), both vertical and horizontal bars are attached; when lines wrap, only a vertical
+    /// bar is attached. Off by default.
+    ///
+    /// ```
+    /// # use rune_kit::{Kit, diff::{DiffState, DiffView}};
+    /// # struct App { diff: DiffState }
+    /// # let s = &App { diff: DiffState::default() };
+    /// # let k = Kit::neutral(true);
+    /// # let _ =
+    /// DiffView::new(|s: &App| &s.diff, |s: &mut App| &mut s.diff)
+    ///     .scroll_bar(true)
+    ///     .build(s, &k)
+    /// # ;
+    /// ```
+    pub fn scroll_bar(mut self, on: bool) -> Self {
+        self.scroll_bar = if on { DiffScrollBar::Kit } else { DiffScrollBar::None };
+        self
+    }
+
+    /// Draws scroll bars on the diff's viewport in `style`, following
+    /// [`rune::system_scroll_bars`]. When lines are unwrapped (unified or split), the vertical
+    /// bar uses `style` and the horizontal bar uses `style.horizontal()`; when lines wrap, only
+    /// the vertical bar is attached.
+    ///
+    /// ```
+    /// # use rune_kit::{Kit, ScrollBarStyle, diff::{DiffState, DiffView}};
+    /// # struct App { diff: DiffState }
+    /// # let s = &App { diff: DiffState::default() };
+    /// # let k = Kit::neutral(true);
+    /// # let _ =
+    /// DiffView::new(|s: &App| &s.diff, |s: &mut App| &mut s.diff)
+    ///     .scroll_bar_styled(ScrollBarStyle::scroll_view(&k))
+    ///     .build(s, &k)
+    /// # ;
+    /// ```
+    pub fn scroll_bar_styled(mut self, style: ScrollBarStyle) -> Self {
+        self.scroll_bar = DiffScrollBar::Styled(style);
+        self
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -146,17 +234,6 @@ pub(super) fn handle_view_key<S>(
             cb(s, resolved, tx);
             true
         }
-    }
-}
-
-pub(super) fn expand_ends(st: &mut DiffState, f: usize, gap: usize, first: bool, last: bool) {
-    let ends: &[Expand] = match (first, last) {
-        (true, _) => &[Expand::Up],
-        (_, true) => &[Expand::Down],
-        _ => &[Expand::Down, Expand::Up],
-    };
-    for &how in ends {
-        st.expand(f, gap, how);
     }
 }
 

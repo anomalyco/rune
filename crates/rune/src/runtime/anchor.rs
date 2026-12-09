@@ -29,7 +29,7 @@ fn keyed<'a>(nodes: &'a [Node], index: Option<&'a KeyIndex>, key: &'a str) -> im
 fn pick(nodes: &[Node], overlay: usize, keyed: impl Iterator<Item = usize>, exiting: impl Fn(usize) -> bool) -> Option<usize> {
     let mut fallback = None;
     for idx in keyed {
-        if idx == overlay || (idx > overlay && in_subtree(nodes, idx, overlay)) { continue; }
+        if idx == overlay || (idx > overlay && in_subtree(nodes, idx, overlay)) || nodes[idx].hidden { continue; }
         if !exiting(idx) { return Some(idx); }
         fallback.get_or_insert(idx);
     }

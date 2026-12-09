@@ -1,8 +1,9 @@
 use super::{
     CONTACT_ARM_POLLS, ComApartmentState, ComInit, DEFAULT_VIEWPORT_SIZE, Effect, Event,
-    GestureStep, POINTER_TYPE_TOUCHPAD, RPC_E_CHANGED_MODE_HR, RunningMode, State, ViewportStatus,
-    classify_com_init_hr, compute_scale_delta, parse_transform, pointer_id_from_wparam,
-    run_com_guarded, sanitize_viewport_size, should_claim_pointer_type, step,
+    GestureStep, INTERACTION_ARM_FAILSAFE_POLLS, InteractionType, POINTER_TYPE_TOUCHPAD,
+    RPC_E_CHANGED_MODE_HR, RunningMode, State, ViewportStatus, classify_com_init_hr,
+    compute_scale_delta, parse_transform, pointer_id_from_wparam, run_com_guarded,
+    sanitize_viewport_size, should_claim_pointer_type, step,
 };
 use crate::input::host_events::{WheelOutcome, magnify, wheel_precise_step};
 use crate::{Cx, El, Env, GesturePhase, Mods, Runtime, el};
@@ -550,4 +551,301 @@ fn wheel_precise_step_and_magnify_runtime_integration() {
     assert_eq!(rt.state.pinches[1], (0.0, GesturePhase::Began, false, false));
     assert_eq!(rt.state.pinches[2], (0.25, GesturePhase::Moved, false, false));
     assert_eq!(rt.state.pinches[3], (0.0, GesturePhase::Ended, false, false));
+}
+
+#[test]
+fn interaction_type_from_raw_maps_known_and_unknown_values() {
+    assert_eq!(InteractionType::from_raw(0), InteractionType::Begin);
+    assert_eq!(InteractionType::from_raw(1), InteractionType::Manipulation);
+    assert_eq!(InteractionType::from_raw(2), InteractionType::GestureTap);
+    assert_eq!(InteractionType::from_raw(3), InteractionType::GestureHold);
+    assert_eq!(InteractionType::from_raw(4), InteractionType::GestureCrossSlide);
+    assert_eq!(InteractionType::from_raw(5), InteractionType::GesturePinchZoom);
+    assert_eq!(InteractionType::from_raw(100), InteractionType::End);
+    assert_eq!(InteractionType::from_raw(-1), InteractionType::Unknown);
+    assert_eq!(InteractionType::from_raw(6), InteractionType::Unknown);
+    assert_eq!(InteractionType::from_raw(99), InteractionType::Unknown);
+    assert_eq!(InteractionType::from_raw(101), InteractionType::Unknown);
+}
+
+#[test]
+fn long_finger_pause_at_120hz_stays_armed_and_resumes_scroll_smoothly() {
+    let mut state = State::Idle;
+    assert!(drive(&mut state, Event::ContactClaimed).is_empty());
+    assert_eq!(state, State::Armed { remaining: CONTACT_ARM_POLLS });
+
+    // `OnInteraction(BEGIN)` arrives on the first poll while two fingers rest stationary.
+    assert!(drive(&mut state, Event::Interaction(InteractionType::Begin)).is_empty());
+    assert_eq!(state, State::Interacting { remaining: INTERACTION_ARM_FAILSAFE_POLLS });
+
+    // Hold fingers stationary for 72 frames (~600 ms at 120 Hz), well past `CONTACT_ARM_POLLS`.
+    for _ in 0..72 {
+        assert!(drive(&mut state, Event::PollTick).is_empty());
+        assert!(state.should_poll());
+    }
+    assert!(matches!(state, State::Interacting { .. }));
+
+    // A second finger `DM_POINTERHITTEST` during the hold must never downgrade back to 12 frames.
+    assert!(drive(&mut state, Event::ContactClaimed).is_empty());
+    assert_eq!(state, State::Interacting { remaining: INTERACTION_ARM_FAILSAFE_POLLS });
+    for _ in 0..60 {
+        assert!(drive(&mut state, Event::PollTick).is_empty());
+        assert!(state.should_poll());
+    }
+
+    // Fingers begin panning -> `RUNNING` + incremental pixel scroll deltas.
+    assert!(
+        drive(&mut state, Event::StatusChanged { current: ViewportStatus::Running, previous: ViewportStatus::Ready })
+            .is_empty()
+    );
+    assert_eq!(
+        drive(&mut state, Event::ContentTransform(xform(1.0, 0.0, -32.0))),
+        vec![
+            Effect::Emit(GestureStep::Wheel { dx_px: 0.0, dy_px: 0.0, phase: GesturePhase::Began, momentum: false, cancelled: false }),
+            Effect::Emit(GestureStep::Wheel { dx_px: 0.0, dy_px: -32.0, phase: GesturePhase::Moved, momentum: false, cancelled: false }),
+        ]
+    );
+
+    // Pause fingers mid-scroll for another 60+ frames (~500 ms at 120 Hz) while `RUNNING`.
+    for _ in 0..65 {
+        assert!(drive(&mut state, Event::PollTick).is_empty());
+        assert!(drive(&mut state, Event::ContentTransform(xform(1.0, 0.0, -32.0))).is_empty());
+        assert!(state.should_poll());
+    }
+
+    // Resume panning -> continues seamlessly without re-emitting `Began`.
+    assert_eq!(
+        drive(&mut state, Event::ContentTransform(xform(1.0, 4.0, -50.0))),
+        vec![Effect::Emit(GestureStep::Wheel {
+            dx_px: 4.0,
+            dy_px: -18.0,
+            phase: GesturePhase::Moved,
+            momentum: false,
+            cancelled: false,
+        })]
+    );
+
+    // Finger lift triggers `INTERACTION_END` before `INERTIA` -> momentum must complete cleanly.
+    assert!(drive(&mut state, Event::Interaction(InteractionType::End)).is_empty());
+    assert_eq!(
+        drive(&mut state, Event::StatusChanged { current: ViewportStatus::Inertia, previous: ViewportStatus::Running }),
+        vec![
+            Effect::Emit(GestureStep::Wheel { dx_px: 0.0, dy_px: 0.0, phase: GesturePhase::Ended, momentum: false, cancelled: false }),
+            Effect::Emit(GestureStep::Wheel { dx_px: 0.0, dy_px: 0.0, phase: GesturePhase::Began, momentum: true, cancelled: false }),
+        ]
+    );
+    assert_eq!(
+        drive(&mut state, Event::ContentTransform(xform(1.0, 4.0, -70.0))),
+        vec![Effect::Emit(GestureStep::Wheel {
+            dx_px: 0.0,
+            dy_px: -20.0,
+            phase: GesturePhase::Moved,
+            momentum: true,
+            cancelled: false,
+        })]
+    );
+    assert_eq!(
+        drive(&mut state, Event::StatusChanged { current: ViewportStatus::Ready, previous: ViewportStatus::Inertia }),
+        vec![
+            Effect::Emit(GestureStep::Wheel { dx_px: 0.0, dy_px: 0.0, phase: GesturePhase::Ended, momentum: true, cancelled: false }),
+            Effect::ResetViewportTransform,
+        ]
+    );
+    assert_eq!(state, State::Idle);
+    assert!(!state.should_poll());
+}
+
+#[test]
+fn long_finger_pause_at_120hz_followed_by_pinch_and_mid_pinch_hold() {
+    let mut state = State::Idle;
+    drop(drive(&mut state, Event::ContactClaimed));
+    drop(drive(&mut state, Event::Interaction(InteractionType::Begin)));
+
+    // 90 stationary frames (~750 ms at 120 Hz) before spreading fingers to pinch.
+    for _ in 0..90 {
+        assert!(drive(&mut state, Event::PollTick).is_empty());
+        assert!(state.should_poll());
+    }
+
+    assert!(
+        drive(&mut state, Event::StatusChanged { current: ViewportStatus::Running, previous: ViewportStatus::Ready })
+            .is_empty()
+    );
+    let fx1 = drive(&mut state, Event::ContentTransform(xform(1.2, -10.0, -5.0)));
+    assert_eq!(fx1.len(), 2);
+    assert_eq!(fx1[0], Effect::Emit(GestureStep::Pinch { delta: 0.0, phase: GesturePhase::Began, cancelled: false }));
+    let Effect::Emit(GestureStep::Pinch { delta: d1, phase: GesturePhase::Moved, cancelled: false }) = fx1[1] else {
+        panic!("expected pinch moved, got {:?}", fx1[1]);
+    };
+    assert!(approx(d1, 0.2));
+
+    // Hold fingers still for 60 frames (~500 ms at 120 Hz) mid-pinch.
+    for _ in 0..60 {
+        assert!(drive(&mut state, Event::PollTick).is_empty());
+        assert!(drive(&mut state, Event::ContentTransform(xform(1.2, -10.0, -5.0))).is_empty());
+        assert!(state.should_poll());
+    }
+
+    // Resume pinch from 1.2 -> 1.44 (delta = 0.2).
+    let fx2 = drive(&mut state, Event::ContentTransform(xform(1.44, -20.0, -10.0)));
+    assert_eq!(fx2.len(), 1);
+    let Effect::Emit(GestureStep::Pinch { delta: d2, phase: GesturePhase::Moved, cancelled: false }) = fx2[0] else {
+        panic!("expected pinch moved, got {:?}", fx2[0]);
+    };
+    assert!(approx(d2, 0.2));
+
+    // `INTERACTION_END` before `READY` does not drop the pinch end or viewport transform reset.
+    assert!(drive(&mut state, Event::Interaction(InteractionType::End)).is_empty());
+    assert_eq!(
+        drive(&mut state, Event::StatusChanged { current: ViewportStatus::Ready, previous: ViewportStatus::Running }),
+        vec![
+            Effect::Emit(GestureStep::Pinch { delta: 0.0, phase: GesturePhase::Ended, cancelled: false }),
+            Effect::ResetViewportTransform,
+        ]
+    );
+    assert_eq!(state, State::Idle);
+    assert!(!state.should_poll());
+}
+
+#[test]
+fn interaction_end_disarms_stationary_hold_and_aborted_taps_immediately() {
+    // Two-finger hold lifted without movement returns straight to `Idle` on `INTERACTION_END`.
+    let mut state = State::Idle;
+    drop(drive(&mut state, Event::ContactClaimed));
+    drop(drive(&mut state, Event::Interaction(InteractionType::Begin)));
+    for _ in 0..40 {
+        assert!(drive(&mut state, Event::PollTick).is_empty());
+    }
+    assert!(drive(&mut state, Event::Interaction(InteractionType::GestureTap)).is_empty());
+    assert!(state.should_poll());
+    assert!(drive(&mut state, Event::Interaction(InteractionType::End)).is_empty());
+    assert_eq!(state, State::Idle);
+    assert!(!state.should_poll());
+
+    // `INTERACTION_END` while still in pre-begin `Armed` also disarms immediately.
+    let mut armed = State::Idle;
+    drop(drive(&mut armed, Event::ContactClaimed));
+    assert!(armed.should_poll());
+    assert!(drive(&mut armed, Event::Interaction(InteractionType::End)).is_empty());
+    assert_eq!(armed, State::Idle);
+    assert!(!armed.should_poll());
+
+    // Async `INTERACTION_BEGIN` directly from `Idle` arms polling and disarms cleanly on `END`.
+    let mut async_begin = State::Idle;
+    assert!(drive(&mut async_begin, Event::Interaction(InteractionType::Begin)).is_empty());
+    assert_eq!(async_begin, State::Interacting { remaining: INTERACTION_ARM_FAILSAFE_POLLS });
+    assert!(async_begin.should_poll());
+    assert!(drive(&mut async_begin, Event::Interaction(InteractionType::End)).is_empty());
+    assert_eq!(async_begin, State::Idle);
+    assert!(!async_begin.should_poll());
+}
+
+#[test]
+fn interaction_lost_end_failsafe_and_teardown_paths() {
+    // Dropped `INTERACTION_END` eventually expires via the conservative failsafe ceiling.
+    let mut state = State::Idle;
+    drop(drive(&mut state, Event::ContactClaimed));
+    drop(drive(&mut state, Event::Interaction(InteractionType::Begin)));
+    for _ in 1..INTERACTION_ARM_FAILSAFE_POLLS {
+        assert!(drive(&mut state, Event::PollTick).is_empty());
+        assert!(state.should_poll());
+    }
+    assert_eq!(state, State::Interacting { remaining: 1 });
+    assert!(drive(&mut state, Event::PollTick).is_empty());
+    assert_eq!(state, State::Idle);
+    assert!(!state.should_poll());
+
+    // Intermediate active interaction types promote `Armed` and refresh the failsafe.
+    for kind in [
+        InteractionType::Manipulation,
+        InteractionType::GestureHold,
+        InteractionType::GestureCrossSlide,
+        InteractionType::GesturePinchZoom,
+    ] {
+        let mut s = State::Idle;
+        drop(drive(&mut s, Event::ContactClaimed));
+        assert!(drive(&mut s, Event::Interaction(kind)).is_empty());
+        assert_eq!(s, State::Interacting { remaining: INTERACTION_ARM_FAILSAFE_POLLS });
+    }
+
+    // Window deactivate (`Cancel`), `Suspended`, and `Disabled` tear down `Interacting` cleanly.
+    for teardown in [
+        Event::Cancel,
+        Event::StatusChanged { current: ViewportStatus::Suspended, previous: ViewportStatus::Ready },
+        Event::StatusChanged { current: ViewportStatus::Disabled, previous: ViewportStatus::Ready },
+    ] {
+        let mut s = State::Idle;
+        drop(drive(&mut s, Event::ContactClaimed));
+        drop(drive(&mut s, Event::Interaction(InteractionType::Begin)));
+        assert!(drive(&mut s, teardown).is_empty());
+        assert_eq!(s, State::Idle);
+        assert!(!s.should_poll());
+    }
+}
+
+#[test]
+fn recontact_during_inertia_or_draining_survives_ready_and_long_pause() {
+    // Fingers land mid-inertia (`ContactClaimed` + `INTERACTION_BEGIN`) and inertia finishes
+    // to `READY` before the user moves: momentum ends, viewport resets, and polling stays
+    // armed in `Interacting` across a 60-frame pause.
+    let mut state = State::Idle;
+    drop(drive(&mut state, Event::StatusChanged { current: ViewportStatus::Running, previous: ViewportStatus::Ready }));
+    drop(drive(&mut state, Event::ContentTransform(xform(1.0, 0.0, -80.0))));
+    drop(drive(&mut state, Event::StatusChanged { current: ViewportStatus::Inertia, previous: ViewportStatus::Running }));
+
+    assert!(drive(&mut state, Event::ContactClaimed).is_empty());
+    assert!(drive(&mut state, Event::Interaction(InteractionType::Begin)).is_empty());
+
+    let ready_fx = drive(&mut state, Event::StatusChanged { current: ViewportStatus::Ready, previous: ViewportStatus::Inertia });
+    assert_eq!(
+        ready_fx,
+        vec![
+            Effect::Emit(GestureStep::Wheel { dx_px: 0.0, dy_px: 0.0, phase: GesturePhase::Ended, momentum: true, cancelled: false }),
+            Effect::ResetViewportTransform,
+        ]
+    );
+    assert_eq!(state, State::Interacting { remaining: INTERACTION_ARM_FAILSAFE_POLLS });
+    assert!(state.should_poll());
+
+    // Synthetic identity transform from `ZoomToRect` during the pause is ignored.
+    assert!(drive(&mut state, Event::ContentTransform(xform(1.0, 0.0, 0.0))).is_empty());
+    for _ in 0..60 {
+        assert!(drive(&mut state, Event::PollTick).is_empty());
+        assert!(state.should_poll());
+    }
+
+    // New pan starts cleanly from reset identity baseline.
+    assert!(
+        drive(&mut state, Event::StatusChanged { current: ViewportStatus::Running, previous: ViewportStatus::Ready })
+            .is_empty()
+    );
+    assert_eq!(
+        drive(&mut state, Event::ContentTransform(xform(1.0, 0.0, -14.0))),
+        vec![
+            Effect::Emit(GestureStep::Wheel { dx_px: 0.0, dy_px: 0.0, phase: GesturePhase::Began, momentum: false, cancelled: false }),
+            Effect::Emit(GestureStep::Wheel { dx_px: 0.0, dy_px: -14.0, phase: GesturePhase::Moved, momentum: false, cancelled: false }),
+        ]
+    );
+
+    // If the user lifts the catching fingers before `READY` (`BEGIN` then `END`), `READY` returns to `Idle`.
+    let mut lifted = State::Idle;
+    drop(drive(&mut lifted, Event::StatusChanged { current: ViewportStatus::Running, previous: ViewportStatus::Ready }));
+    drop(drive(&mut lifted, Event::ContentTransform(xform(1.0, 0.0, -50.0))));
+    drop(drive(&mut lifted, Event::StatusChanged { current: ViewportStatus::Inertia, previous: ViewportStatus::Running }));
+    assert!(drive(&mut lifted, Event::Interaction(InteractionType::Begin)).is_empty());
+    assert!(drive(&mut lifted, Event::Interaction(InteractionType::End)).is_empty());
+    drop(drive(&mut lifted, Event::StatusChanged { current: ViewportStatus::Ready, previous: ViewportStatus::Inertia }));
+    assert_eq!(lifted, State::Idle);
+    assert!(!lifted.should_poll());
+
+    // Stale `Inertia -> Ready` while already in `Interacting` requests a reset without disarming.
+    let mut stale = State::Idle;
+    drop(drive(&mut stale, Event::ContactClaimed));
+    drop(drive(&mut stale, Event::Interaction(InteractionType::Begin)));
+    assert_eq!(
+        drive(&mut stale, Event::StatusChanged { current: ViewportStatus::Ready, previous: ViewportStatus::Inertia }),
+        vec![Effect::ResetViewportTransform]
+    );
+    assert_eq!(stale, State::Interacting { remaining: INTERACTION_ARM_FAILSAFE_POLLS });
+    assert!(stale.should_poll());
 }

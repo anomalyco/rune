@@ -330,7 +330,8 @@ impl HeadlessInspectBridge {
             Method::Input { window, events, await_frame, timeout } => {
                 let Some((idx, key, reply)) = resolve_window(pool, window.as_deref(), self.default_window.as_deref(), reply) else { return };
                 let before_frame = pool.windows[idx].inspect.presented_frame;
-                if await_frame && !events.is_empty() && !pool.windows[idx].visible() {
+                let has_switch = events.iter().any(|e| matches!(e.kind, crate::tooling::Kind::SelectWindow(_)));
+                if await_frame && !events.is_empty() && !has_switch && !pool.windows[idx].visible() {
                     reply.send_err(
                         ERR_WINDOW,
                         format!("window {key:?} is not currently shown"),
@@ -339,35 +340,39 @@ impl HeadlessInspectBridge {
                     return;
                 }
                 match dispatch_headless_input(pool, idx, &key, &events, scale, now_t) {
-                    Ok(0) => reply.send_ok(json!({
-                        "frame": before_frame, "window": key, "dispatched": 0, "presented": true,
-                    })),
-                    Ok(dispatched) => {
+                    Ok(out) if out.dispatched == 0 => {
+                        let final_frame = pool.windows[out.final_idx].inspect.presented_frame;
+                        reply.send_ok(json!({
+                            "frame": final_frame, "window": out.final_key, "dispatched": 0, "presented": true,
+                        }));
+                    }
+                    Ok(out) => {
+                        let final_frame = pool.windows[out.final_idx].inspect.presented_frame;
                         if pool.exited()
                             || pool.quitting()
-                            || pool.windows[idx].finished()
-                            || !pool.windows[idx].visible()
+                            || pool.windows[out.final_idx].finished()
+                            || !pool.windows[out.final_idx].visible()
                         {
                             reply.send_ok(json!({
-                                "frame": before_frame, "window": key,
-                                "dispatched": dispatched, "presented": false,
+                                "frame": final_frame, "window": out.final_key,
+                                "dispatched": out.dispatched, "presented": false,
                             }));
                             return;
                         }
-                        pool.windows[idx].inspect.redraw = true;
+                        pool.windows[out.final_idx].inspect.redraw = true;
                         if await_frame {
                             self.push_wait(
-                                key,
-                                WaitCondition { frame: Some(before_frame.saturating_add(1)), ..Default::default() },
+                                out.final_key,
+                                WaitCondition { frame: Some(final_frame.saturating_add(1)), ..Default::default() },
                                 now,
                                 timeout,
-                                PendingKind::InputAck { dispatched },
+                                PendingKind::InputAck { dispatched: out.dispatched },
                                 reply,
                             );
                         } else {
                             reply.send_ok(json!({
-                                "frame": before_frame, "window": key,
-                                "dispatched": dispatched, "presented": false,
+                                "frame": final_frame, "window": out.final_key,
+                                "dispatched": out.dispatched, "presented": false,
                             }));
                         }
                     }

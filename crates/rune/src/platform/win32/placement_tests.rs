@@ -311,3 +311,470 @@ fn plan_window_pos_with_origin_moves_and_resizes_atomically_and_clamps_to_work_a
     assert!(!noop.moved && !noop.resized);
     assert_eq!(noop.flags, BASE_FLAGS | SWP_NOMOVE | SWP_NOSIZE);
 }
+
+#[test]
+fn unmaximize_helpers_strip_only_ws_maximize_and_add_framechanged() {
+    use super::{pack_wm_size_lparam, strip_maximize_style, swp_flags_for_unmaximize};
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        SWP_FRAMECHANGED, WS_MAXIMIZE, WS_OVERLAPPEDWINDOW, WS_POPUP, WS_VISIBLE,
+    };
+
+    // Clears WS_MAXIMIZE while preserving all other style bits, including WS_VISIBLE and WS_POPUP.
+    let framed_hidden = (WS_OVERLAPPEDWINDOW | WS_MAXIMIZE) as isize;
+    assert_eq!(strip_maximize_style(framed_hidden), WS_OVERLAPPEDWINDOW as isize);
+
+    let framed_visible = (WS_OVERLAPPEDWINDOW | WS_VISIBLE | WS_MAXIMIZE) as isize;
+    assert_eq!(strip_maximize_style(framed_visible), (WS_OVERLAPPEDWINDOW | WS_VISIBLE) as isize);
+
+    // Bit 31 (WS_POPUP = 0x8000_0000) stays intact even if sign-extended in `isize`.
+    let popup_max = ((WS_POPUP | WS_MAXIMIZE) as i32) as isize;
+    let stripped_popup = strip_maximize_style(popup_max);
+    assert_eq!(stripped_popup as u32 & WS_MAXIMIZE, 0);
+    assert_ne!(stripped_popup as u32 & WS_POPUP, 0);
+
+    // SWP_FRAMECHANGED is added iff `was_zoomed`, always preserving non-activating flags.
+    assert_eq!(swp_flags_for_unmaximize(BASE_FLAGS, false), BASE_FLAGS);
+    assert_eq!(swp_flags_for_unmaximize(BASE_FLAGS, true), BASE_FLAGS | SWP_FRAMECHANGED);
+    let nomove = BASE_FLAGS | SWP_NOMOVE;
+    assert_eq!(swp_flags_for_unmaximize(nomove, true), nomove | SWP_FRAMECHANGED);
+
+    // WM_SIZE LPARAM packing: LOWORD = width, HIWORD = height, clamped to [0, u16::MAX].
+    let packed = pack_wm_size_lparam(1280, 720) as u32;
+    assert_eq!((packed & 0xffff, (packed >> 16) & 0xffff), (1280, 720));
+    let clamped_neg = pack_wm_size_lparam(-10, -20) as u32;
+    assert_eq!((clamped_neg & 0xffff, (clamped_neg >> 16) & 0xffff), (0, 0));
+    let clamped_hi = pack_wm_size_lparam(i32::MAX, i32::MAX) as u32;
+    assert_eq!((clamped_hi & 0xffff, (clamped_hi >> 16) & 0xffff), (u32::from(u16::MAX), u32::from(u16::MAX)));
+}
+
+#[allow(unsafe_code)]
+mod zoomed_hwnd_tests {
+    use std::cell::{Cell, RefCell};
+
+    use windows_sys::Win32::Foundation::{HWND, RECT};
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetActiveWindow, SetActiveWindow};
+    use windows_sys::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass};
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        DestroyWindow, GetClientRect, GetWindowRect, IsWindowVisible, IsZoomed, SIZE_RESTORED,
+        SW_SHOWMAXIMIZED, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOOWNERZORDER,
+        SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, SetWindowPos, ShowWindow, WA_INACTIVE,
+        WINDOWPOS, WM_ACTIVATE, WM_NCCALCSIZE, WM_NCDESTROY, WM_SHOWWINDOW, WM_SIZE,
+        WM_WINDOWPOSCHANGED, WS_MAXIMIZE, WS_OVERLAPPEDWINDOW, WS_POPUP,
+    };
+
+    use super::super::{
+        apply_hwnd_frame, notify_restored_size, resize_hwnd_no_activate, set_hwnd_outer_frame,
+    };
+    use super::create_hidden_test_hwnd;
+    use crate::ResizeAnchor;
+
+    const PROBE_SUBCLASS_ID: usize = 0x5255_4e50;
+    const NORMAL_RECT: [i32; 4] = [30, 40, 220, 160];
+
+    #[derive(Default)]
+    struct Probe {
+        show_window_events: Cell<usize>,
+        activate_events: Cell<usize>,
+        nccalcsize_events: Cell<usize>,
+        windowpos_rects: RefCell<Vec<[i32; 4]>>,
+        wm_size_events: RefCell<Vec<(usize, u32, u32)>>,
+    }
+
+    unsafe extern "system" fn probe_subclass(
+        hwnd: HWND,
+        msg: u32,
+        wparam: usize,
+        lparam: isize,
+        id: usize,
+        data: usize,
+    ) -> isize {
+        if msg == WM_NCDESTROY {
+            // SAFETY: removes this test subclass before destruction finishes.
+            unsafe {
+                RemoveWindowSubclass(hwnd, Some(probe_subclass), id);
+                return DefSubclassProc(hwnd, msg, wparam, lparam);
+            }
+        }
+        // SAFETY: `data` points to `ObservedHwnd::probe` (`Box<Probe>`), which outlives this
+        // subclass because `Drop` removes the subclass before `probe` is dropped.
+        let probe = unsafe { &*(data as *const Probe) };
+        match msg {
+            WM_SHOWWINDOW => probe.show_window_events.set(probe.show_window_events.get() + 1),
+            WM_ACTIVATE if (wparam & 0xffff) != WA_INACTIVE as usize => {
+                probe.activate_events.set(probe.activate_events.get() + 1);
+            }
+            WM_NCCALCSIZE => probe.nccalcsize_events.set(probe.nccalcsize_events.get() + 1),
+            WM_WINDOWPOSCHANGED if lparam != 0 => {
+                // SAFETY: `WM_WINDOWPOSCHANGED` supplies a valid `*const WINDOWPOS` in `lparam`.
+                let wp = unsafe { &*(lparam as *const WINDOWPOS) };
+                probe.windowpos_rects.borrow_mut().push([wp.x, wp.y, wp.cx, wp.cy]);
+            }
+            WM_SIZE => {
+                let w = (lparam as u32) & 0xffff;
+                let h = ((lparam as u32) >> 16) & 0xffff;
+                probe.wm_size_events.borrow_mut().push((wparam, w, h));
+            }
+            _ => {}
+        }
+        // SAFETY: forwards every message unchanged to the next procedure in the subclass chain.
+        unsafe { DefSubclassProc(hwnd, msg, wparam, lparam) }
+    }
+
+    struct ObservedHwnd {
+        hwnd: HWND,
+        probe: Box<Probe>,
+    }
+
+    impl ObservedHwnd {
+        fn attach(hwnd: HWND) -> Self {
+            let probe = Box::new(Probe::default());
+            let data = (&*probe as *const Probe) as usize;
+            // SAFETY: `hwnd` is a live window owned by this thread; `probe` has a stable heap
+            // address and `Drop` removes the subclass before `probe` is dropped.
+            assert_ne!(
+                unsafe { SetWindowSubclass(hwnd, Some(probe_subclass), PROBE_SUBCLASS_ID, data) },
+                0,
+                "SetWindowSubclass failed"
+            );
+            Self { hwnd, probe }
+        }
+
+        fn hidden_maximized(style: u32) -> Self {
+            let hwnd = create_hidden_test_hwnd(
+                style | WS_MAXIMIZE,
+                NORMAL_RECT[0],
+                NORMAL_RECT[1],
+                NORMAL_RECT[2],
+                NORMAL_RECT[3],
+                std::ptr::null_mut(),
+            );
+            // SAFETY: read-only query on the live test window just created on this thread.
+            assert_ne!(unsafe { IsZoomed(hwnd) }, 0, "window must start maximized");
+            Self::attach(hwnd)
+        }
+
+        fn visible_unfocused_maximized() -> Self {
+            let hwnd = create_hidden_test_hwnd(
+                WS_OVERLAPPEDWINDOW | WS_MAXIMIZE,
+                NORMAL_RECT[0],
+                NORMAL_RECT[1],
+                NORMAL_RECT[2],
+                NORMAL_RECT[3],
+                std::ptr::null_mut(),
+            );
+            // SAFETY: shows `hwnd` without activating it or clearing `WS_MAXIMIZE`.
+            unsafe {
+                SetWindowPos(
+                    hwnd,
+                    std::ptr::null_mut(),
+                    0,
+                    0,
+                    0,
+                    0,
+                    SWP_SHOWWINDOW | SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER,
+                );
+                assert_ne!(IsWindowVisible(hwnd), 0, "window must start visible");
+                assert_ne!(IsZoomed(hwnd), 0, "window must stay maximized when shown");
+                assert_ne!(GetActiveWindow(), hwnd, "unfocused test window must not be active");
+            }
+            Self::attach(hwnd)
+        }
+
+        fn visible_active_maximized() -> Self {
+            let hwnd = create_hidden_test_hwnd(
+                WS_OVERLAPPEDWINDOW | WS_MAXIMIZE,
+                NORMAL_RECT[0],
+                NORMAL_RECT[1],
+                NORMAL_RECT[2],
+                NORMAL_RECT[3],
+                std::ptr::null_mut(),
+            );
+            // SAFETY: shows and activates `hwnd` maximized on this thread before attaching probe.
+            unsafe {
+                ShowWindow(hwnd, SW_SHOWMAXIMIZED);
+                SetActiveWindow(hwnd);
+                assert_ne!(IsWindowVisible(hwnd), 0, "window must start visible");
+                assert_ne!(IsZoomed(hwnd), 0, "window must start maximized");
+            }
+            Self::attach(hwnd)
+        }
+
+        fn window_rect(&self) -> [i32; 4] {
+            let mut r = RECT { left: 0, top: 0, right: 0, bottom: 0 };
+            // SAFETY: read-only query on a live test window owned by this thread.
+            assert_ne!(unsafe { GetWindowRect(self.hwnd, &mut r) }, 0, "GetWindowRect failed");
+            [r.left, r.top, r.right - r.left, r.bottom - r.top]
+        }
+
+        fn windowpos_rects(&self) -> Vec<[i32; 4]> {
+            self.probe.windowpos_rects.borrow().clone()
+        }
+
+        fn wm_size_events(&self) -> Vec<(usize, u32, u32)> {
+            self.probe.wm_size_events.borrow().clone()
+        }
+    }
+
+    impl Drop for ObservedHwnd {
+        fn drop(&mut self) {
+            // SAFETY: removes the subclass before destroying `hwnd` and before `self.probe` drops.
+            unsafe {
+                RemoveWindowSubclass(self.hwnd, Some(probe_subclass), PROBE_SUBCLASS_ID);
+                DestroyWindow(self.hwnd);
+            }
+        }
+    }
+
+    #[test]
+    fn hidden_maximized_resize_and_placement_stay_hidden_with_zero_show_window() {
+        // 1. `apply_hwnd_frame` (e.g. `RevealEffect::ApplyFrame` before `OrderIn`).
+        let win = ObservedHwnd::hidden_maximized(WS_OVERLAPPEDWINDOW);
+        let active_before = unsafe { GetActiveWindow() };
+        let (plan, was_zoomed) = unsafe {
+            apply_hwnd_frame(
+                win.hwnd,
+                1.0,
+                Some((120.0, 100.0)),
+                Some((360.0, 240.0)),
+                (100.0, 100.0),
+                false,
+                ResizeAnchor::TopLeft,
+                None,
+            )
+        }
+        .expect("apply_hwnd_frame succeeded");
+        assert!(was_zoomed);
+        assert_ne!(plan.flags & SWP_FRAMECHANGED, 0);
+        assert_ne!(plan.flags & SWP_NOACTIVATE, 0);
+        assert_ne!(plan.flags & SWP_NOZORDER, 0);
+        assert_ne!(plan.flags & SWP_NOOWNERZORDER, 0);
+        unsafe {
+            assert_eq!(IsWindowVisible(win.hwnd), 0, "hidden window must stay hidden");
+            assert_eq!(IsZoomed(win.hwnd), 0, "WS_MAXIMIZE must be cleared");
+            assert_eq!(GetActiveWindow(), active_before, "hidden window must not steal focus");
+        }
+        assert_eq!(win.probe.show_window_events.get(), 0, "must never call ShowWindow(SW_RESTORE)");
+        assert_eq!(win.probe.activate_events.get(), 0, "must never activate");
+        assert!(win.probe.nccalcsize_events.get() >= 1, "SWP_FRAMECHANGED must recalc frame");
+        let rects = win.windowpos_rects();
+        assert_eq!(rects.len(), 1, "single atomic SetWindowPos: {rects:?}");
+        assert_ne!(rects[0], NORMAL_RECT, "must not flash rcNormalPosition");
+        assert_eq!(win.window_rect(), [plan.x, plan.y, plan.cx, plan.cy]);
+
+        // 2. `set_hwnd_outer_frame` on a hidden maximized window.
+        let outer = ObservedHwnd::hidden_maximized(WS_OVERLAPPEDWINDOW);
+        let active_before = unsafe { GetActiveWindow() };
+        let (plan, was_zoomed) = unsafe {
+            set_hwnd_outer_frame(outer.hwnd, (140.0, 110.0), (380.0, 260.0), 1.0)
+        }
+        .expect("set_hwnd_outer_frame succeeded");
+        assert!(was_zoomed);
+        assert_ne!(plan.flags & SWP_FRAMECHANGED, 0);
+        assert_ne!(plan.flags & SWP_NOACTIVATE, 0);
+        unsafe {
+            assert_eq!(IsWindowVisible(outer.hwnd), 0, "hidden window must stay hidden");
+            assert_eq!(IsZoomed(outer.hwnd), 0, "WS_MAXIMIZE must be cleared");
+            assert_eq!(GetActiveWindow(), active_before);
+        }
+        assert_eq!(outer.probe.show_window_events.get(), 0);
+        assert_eq!(outer.probe.activate_events.get(), 0);
+        assert!(outer.probe.nccalcsize_events.get() >= 1);
+        assert_eq!(outer.windowpos_rects().len(), 1);
+        assert_eq!(outer.window_rect(), [140, 110, 380, 260]);
+
+        // 3. `resize_hwnd_no_activate` (core of `frame::request_inner_size`) on hidden maximized.
+        let inner = ObservedHwnd::hidden_maximized(WS_OVERLAPPEDWINDOW);
+        let active_before = unsafe { GetActiveWindow() };
+        let origin_before = {
+            let r = inner.window_rect();
+            (r[0], r[1])
+        };
+        let was_zoomed = unsafe { resize_hwnd_no_activate(inner.hwnd, |_| (360, 250)) };
+        assert!(was_zoomed);
+        unsafe {
+            assert_eq!(IsWindowVisible(inner.hwnd), 0, "hidden window must stay hidden");
+            assert_eq!(IsZoomed(inner.hwnd), 0, "WS_MAXIMIZE must be cleared");
+            assert_eq!(GetActiveWindow(), active_before);
+        }
+        assert_eq!(inner.probe.show_window_events.get(), 0);
+        assert_eq!(inner.probe.activate_events.get(), 0);
+        assert!(inner.probe.nccalcsize_events.get() >= 1);
+        assert_eq!(inner.windowpos_rects().len(), 1);
+        assert_eq!(inner.window_rect(), [origin_before.0, origin_before.1, 360, 250]);
+
+        // 4. Move-only / same-size unmaximize on a hidden borderless maximized window:
+        // `notify_restored_size` dispatches `WM_SIZE(SIZE_RESTORED)` with current client dims
+        // while keeping the window hidden and unactivated.
+        let borderless = ObservedHwnd::hidden_maximized(WS_POPUP);
+        let before = borderless.window_rect();
+        let (plan, was_zoomed) = unsafe {
+            set_hwnd_outer_frame(
+                borderless.hwnd,
+                (f64::from(before[0] + 10), f64::from(before[1] + 10)),
+                (before[2] as f32, before[3] as f32),
+                1.0,
+            )
+        }
+        .expect("move-only set_hwnd_outer_frame succeeded");
+        assert!(was_zoomed);
+        assert_eq!(plan.flags & (SWP_NOSIZE | SWP_FRAMECHANGED), SWP_NOSIZE | SWP_FRAMECHANGED);
+        unsafe { notify_restored_size(borderless.hwnd) };
+        let mut client = RECT { left: 0, top: 0, right: 0, bottom: 0 };
+        unsafe {
+            assert_ne!(GetClientRect(borderless.hwnd, &mut client), 0);
+            assert_eq!(IsWindowVisible(borderless.hwnd), 0);
+            assert_eq!(IsZoomed(borderless.hwnd), 0);
+        }
+        let expected_w = (client.right - client.left) as u32;
+        let expected_h = (client.bottom - client.top) as u32;
+        assert_eq!(borderless.probe.show_window_events.get(), 0);
+        assert_eq!(borderless.probe.activate_events.get(), 0);
+        let size_events = borderless.wm_size_events();
+        assert!(
+            size_events
+                .iter()
+                .any(|&(wp, w, h)| wp == SIZE_RESTORED as usize && w == expected_w && h == expected_h),
+            "expected WM_SIZE(SIZE_RESTORED, {expected_w}x{expected_h}), got {size_events:?}",
+        );
+    }
+
+    #[test]
+    fn unfocused_visible_maximized_resize_and_placement_never_steal_focus_or_flash_normal_rect() {
+        // 1. `apply_hwnd_frame` on unfocused visible maximized window.
+        let win = ObservedHwnd::visible_unfocused_maximized();
+        let active_before = unsafe { GetActiveWindow() };
+        let (plan, was_zoomed) = unsafe {
+            apply_hwnd_frame(
+                win.hwnd,
+                1.0,
+                Some((130.0, 110.0)),
+                Some((360.0, 240.0)),
+                (100.0, 100.0),
+                false,
+                ResizeAnchor::TopLeft,
+                None,
+            )
+        }
+        .expect("apply_hwnd_frame succeeded");
+        assert!(was_zoomed);
+        unsafe {
+            assert_ne!(IsWindowVisible(win.hwnd), 0, "visible window must stay visible");
+            assert_eq!(IsZoomed(win.hwnd), 0, "WS_MAXIMIZE must be cleared");
+            assert_eq!(GetActiveWindow(), active_before, "active window must not change");
+            assert_ne!(GetActiveWindow(), win.hwnd, "unfocused window must not steal focus");
+        }
+        assert_eq!(win.probe.activate_events.get(), 0, "must never emit WM_ACTIVATE");
+        assert!(win.probe.nccalcsize_events.get() >= 1);
+        let rects = win.windowpos_rects();
+        assert_eq!(rects.len(), 1, "single atomic move+resize: {rects:?}");
+        assert_ne!(rects[0], NORMAL_RECT, "must not flash rcNormalPosition");
+        assert_eq!(win.window_rect(), [plan.x, plan.y, plan.cx, plan.cy]);
+
+        // 2. `set_hwnd_outer_frame` on unfocused visible maximized window.
+        let outer = ObservedHwnd::visible_unfocused_maximized();
+        let active_before = unsafe { GetActiveWindow() };
+        let (_, was_zoomed) = unsafe {
+            set_hwnd_outer_frame(outer.hwnd, (150.0, 120.0), (380.0, 260.0), 1.0)
+        }
+        .expect("set_hwnd_outer_frame succeeded");
+        assert!(was_zoomed);
+        unsafe {
+            assert_ne!(IsWindowVisible(outer.hwnd), 0);
+            assert_eq!(IsZoomed(outer.hwnd), 0);
+            assert_eq!(GetActiveWindow(), active_before);
+            assert_ne!(GetActiveWindow(), outer.hwnd);
+        }
+        assert_eq!(outer.probe.activate_events.get(), 0);
+        assert!(outer.probe.nccalcsize_events.get() >= 1);
+        let rects = outer.windowpos_rects();
+        assert_eq!(rects.len(), 1, "single atomic outer frame jump: {rects:?}");
+        assert_ne!(rects[0], NORMAL_RECT);
+        assert_eq!(outer.window_rect(), [150, 120, 380, 260]);
+
+        // 3. `resize_hwnd_no_activate` on unfocused visible maximized window.
+        let inner = ObservedHwnd::visible_unfocused_maximized();
+        let active_before = unsafe { GetActiveWindow() };
+        let origin_before = {
+            let r = inner.window_rect();
+            (r[0], r[1])
+        };
+        let was_zoomed = unsafe { resize_hwnd_no_activate(inner.hwnd, |_| (370, 250)) };
+        assert!(was_zoomed);
+        unsafe {
+            assert_ne!(IsWindowVisible(inner.hwnd), 0);
+            assert_eq!(IsZoomed(inner.hwnd), 0);
+            assert_eq!(GetActiveWindow(), active_before);
+            assert_ne!(GetActiveWindow(), inner.hwnd);
+        }
+        assert_eq!(inner.probe.activate_events.get(), 0);
+        assert!(inner.probe.nccalcsize_events.get() >= 1);
+        assert_eq!(inner.windowpos_rects().len(), 1);
+        assert_eq!(inner.window_rect(), [origin_before.0, origin_before.1, 370, 250]);
+    }
+
+    #[test]
+    fn visible_active_maximized_resize_and_placement_unmaximize_atomically() {
+        // 1. `set_hwnd_outer_frame` cleanly unmaximizes and places directly at target rect.
+        let win = ObservedHwnd::visible_active_maximized();
+        let active_before = unsafe { GetActiveWindow() };
+        let (_, was_zoomed) = unsafe {
+            set_hwnd_outer_frame(win.hwnd, (160.0, 120.0), (400.0, 280.0), 1.0)
+        }
+        .expect("set_hwnd_outer_frame succeeded");
+        assert!(was_zoomed);
+        unsafe {
+            assert_ne!(IsWindowVisible(win.hwnd), 0, "active window stays visible");
+            assert_eq!(IsZoomed(win.hwnd), 0, "WS_MAXIMIZE must be cleared");
+            assert_eq!(GetActiveWindow(), active_before, "SWP_NOACTIVATE keeps active window active");
+        }
+        assert!(win.probe.nccalcsize_events.get() >= 1);
+        let rects = win.windowpos_rects();
+        assert_eq!(rects.len(), 1, "single atomic jump without rcNormalPosition flash: {rects:?}");
+        assert_ne!(rects[0], NORMAL_RECT);
+        assert_eq!(win.window_rect(), [160, 120, 400, 280]);
+
+        // 2. `apply_hwnd_frame` cleanly unmaximizes and places directly at target rect.
+        let framed = ObservedHwnd::visible_active_maximized();
+        let active_before = unsafe { GetActiveWindow() };
+        let (plan, was_zoomed) = unsafe {
+            apply_hwnd_frame(
+                framed.hwnd,
+                1.0,
+                Some((140.0, 100.0)),
+                Some((360.0, 240.0)),
+                (100.0, 100.0),
+                false,
+                ResizeAnchor::TopLeft,
+                None,
+            )
+        }
+        .expect("apply_hwnd_frame succeeded");
+        assert!(was_zoomed);
+        unsafe {
+            assert_ne!(IsWindowVisible(framed.hwnd), 0);
+            assert_eq!(IsZoomed(framed.hwnd), 0);
+            assert_eq!(GetActiveWindow(), active_before);
+        }
+        assert!(framed.probe.nccalcsize_events.get() >= 1);
+        assert_eq!(framed.windowpos_rects().len(), 1);
+        assert_eq!(framed.window_rect(), [plan.x, plan.y, plan.cx, plan.cy]);
+
+        // 3. `resize_hwnd_no_activate` cleanly unmaximizes and resizes in place.
+        let inner = ObservedHwnd::visible_active_maximized();
+        let active_before = unsafe { GetActiveWindow() };
+        let origin_before = {
+            let r = inner.window_rect();
+            (r[0], r[1])
+        };
+        let was_zoomed = unsafe { resize_hwnd_no_activate(inner.hwnd, |_| (390, 270)) };
+        assert!(was_zoomed);
+        unsafe {
+            assert_ne!(IsWindowVisible(inner.hwnd), 0);
+            assert_eq!(IsZoomed(inner.hwnd), 0);
+            assert_eq!(GetActiveWindow(), active_before);
+        }
+        assert!(inner.probe.nccalcsize_events.get() >= 1);
+        assert_eq!(inner.windowpos_rects().len(), 1);
+        assert_eq!(inner.window_rect(), [origin_before.0, origin_before.1, 390, 270]);
+    }
+}

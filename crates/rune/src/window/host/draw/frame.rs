@@ -175,7 +175,7 @@ impl FrameHost for WindowFrame<'_> {
             compositor_animating: self.host.app.compositor_animating(),
             native_blocking,
         }
-        .allowed() && !self.host.app.rt().has_active_retained_layers();
+        .allowed() && !self.host.app.rt().has_busy_retained_layers();
         // Only a timer woke the resting window: build the frame first, and take no drawable
         // when it draws what's on screen.
         let quiet = l.timer_frame.take_quiet() && !hidden && !live_resize && Presented::is_valid(&l.presented)
@@ -463,6 +463,7 @@ impl FrameHost for WindowFrame<'_> {
             let transparent = self.host.options.transparent;
             let window_backdrop = self.host.app.rt().window_backdrop();
             let found = !self.host.app.rt().paint.windows_material_draws().is_empty();
+            let has_native_views = !self.host.app.rt().native_views().is_empty();
             let high_contrast = self.host.app.rt().system_contrast().is_some();
             if let Some(l) = self.host.win.as_mut()
                 && (found || l.native.materials.native())
@@ -482,6 +483,7 @@ impl FrameHost for WindowFrame<'_> {
                     mode: l.native.materials.mode(),
                     has_handover: l.native.mode.handover().is_some(),
                     composition_topmost: self.host.windows_window.composition_topmost,
+                    has_native_views,
                     effects,
                 };
                 let native = &mut l.native;
