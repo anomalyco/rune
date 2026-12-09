@@ -740,6 +740,8 @@ impl Host {
             self.release_frame_hold();
             self.note_edr_screen_change();
         }
+        #[cfg(target_os = "macos")]
+        self.sync_display_frame_latency();
     }
 
     pub(in crate::window) fn rest_step(&mut self, event: RestEvent) {

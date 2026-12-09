@@ -73,7 +73,7 @@ impl Host {
         let wide_color_blend = self.wide_color_blend;
         let vsync = self.vsync;
         let prewarm_effects = self.prewarm_effects;
-        let frame_latency = crate::window::frame_latency(self.frame_latency);
+        let frame_latency = crate::window::window_frame_latency(self.frame_latency, &window);
         let frame_callback_paced = self.wayland;
         let client_frame = self.client_frame(&window);
         let make_surface = |instance: &wgpu::Instance| {

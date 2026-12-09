@@ -565,7 +565,7 @@ impl<S: 'static> WindowSpec<S> {
         /// ```
         unfocused_fps(fps: f32);
         /// Cap the swap chain's frame latency on macOS (`1` = 2 drawables, `2` = 3 drawables;
-        /// clamped to `1..=2`, default `2`), like [`App::frame_latency`]. Ignored on Windows,
+        /// clamped to `1..=2`; default `1` at `<= 65 Hz`, `2` above/unknown), like [`App::frame_latency`]. Ignored on Windows,
         /// Linux, and the web.
         ///
         /// With two drawables a frame that runs late waits instead of overlapping the next; at

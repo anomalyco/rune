@@ -402,7 +402,7 @@ impl Host {
             wide_color: self.wide_color,
             wide_color_blend: self.wide_color_blend,
             vsync: self.vsync,
-            frame_latency: crate::window::frame_latency(self.frame_latency),
+            frame_latency: crate::window::window_frame_latency(self.frame_latency, &window),
             prewarm_effects: self.prewarm_effects,
         };
         let transparent = self.options.transparent;

@@ -17,7 +17,7 @@ pub(crate) mod frame_cap;
 pub(in crate::window) mod hidden_drawable;
 #[cfg(all(not(target_arch = "wasm32"), any(test, target_os = "macos")))]
 pub(in crate::window) mod launch_display;
-#[cfg(target_os = "macos")]
+#[cfg(all(not(target_arch = "wasm32"), any(test, target_os = "macos")))]
 pub(in crate::window) mod launch_drawables;
 #[cfg(not(target_arch = "wasm32"))]
 pub(in crate::window) mod loop_frame;
@@ -53,7 +53,7 @@ pub(crate) use launch_display::{
     LaunchDisplay, LaunchDisplayEffect, LaunchDisplayEvent, should_attach_launch_hook,
     should_detach_temporary_hook,
 };
-#[cfg(target_os = "macos")]
+#[cfg(all(not(target_arch = "wasm32"), any(test, target_os = "macos")))]
 pub(crate) use launch_drawables::LaunchDrawables;
 #[cfg(not(target_arch = "wasm32"))]
 pub(in crate::window) use loop_frame::{LoopFrame, LoopGate};
@@ -110,15 +110,29 @@ mod wide_color_tests;
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) const FRAME_LATENCY: u32 = if cfg!(target_os = "windows") { 1 } else { 2 };
 
-/// Resolves an optional `frame_latency` request for a platform whose default is
-/// `default_latency`: only macOS honours `requested` (clamped to `1..=2`, where `1` = 2
-/// drawables and `2` = 3 drawables); Windows, Linux, and the web ignore it and keep
-/// `default_latency`.
+/// Maximum display refresh rate (Hz) where macOS defaults to double-buffering
+/// (`desired_maximum_frame_latency = 1`, 2 `CAMetalLayer` drawables) when the caller did not
+/// pass an explicit `.frame_latency(...)`. High-refresh displays (`> 65 Hz`, such as 90/120/144/
+/// 240 Hz ProMotion and external monitors) and unknown refresh rates keep triple-buffering (`2`,
+/// 3 drawables) so fast animations never drop frames due to an undetected high-refresh screen.
 #[cfg(not(target_arch = "wasm32"))]
-pub(crate) const fn effective_frame_latency(
+pub(crate) const MACOS_DOUBLE_BUFFER_MAX_HZ: f64 = 65.0;
+
+/// Resolves an optional `frame_latency` request for a platform whose default is
+/// `default_latency` on a display reporting `refresh_hz`.
+///
+/// Only macOS honours `requested` (clamped to `1..=2`, where `1` = 2 drawables and `2` = 3
+/// drawables) and `refresh_hz`; Windows, Linux, and the web ignore both and keep
+/// `default_latency`. On macOS, when `requested` is `None`, displays with a known finite refresh
+/// rate in `(0, MACOS_DOUBLE_BUFFER_MAX_HZ]` default to `1` (2 drawables, saving one full
+/// window-sized `IOSurface` on 60 Hz panels where the 16.67 ms budget has ample headroom);
+/// high-refresh (`> 65 Hz`) and unknown/invalid refresh rates keep `default_latency`.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn effective_frame_latency(
     requested: Option<u32>,
     is_macos: bool,
     default_latency: u32,
+    refresh_hz: Option<f64>,
 ) -> u32 {
     if !is_macos {
         return default_latency;
@@ -126,16 +140,65 @@ pub(crate) const fn effective_frame_latency(
     match requested {
         Some(n) if n <= 1 => 1,
         Some(_) => 2,
-        None => default_latency,
+        None => {
+            if refresh_hz.is_some_and(|hz| hz.is_finite() && hz > 0.0 && hz <= MACOS_DOUBLE_BUFFER_MAX_HZ) {
+                1
+            } else {
+                default_latency
+            }
+        }
     }
 }
 
-/// The frame latency a surface asked for `requested` gets on the current platform:
-/// macOS clamps `requested` to `1..=2` (default `2`); Windows and Linux ignore it and keep
-/// `FRAME_LATENCY`.
+/// The frame latency a surface asked for `requested` gets on the current platform without a
+/// known display refresh rate (macOS falls back to `FRAME_LATENCY` when `requested` is `None`).
 #[cfg(not(target_arch = "wasm32"))]
-pub(crate) const fn frame_latency(requested: Option<u32>) -> u32 {
-    effective_frame_latency(requested, cfg!(target_os = "macos"), FRAME_LATENCY)
+pub(crate) fn frame_latency(requested: Option<u32>) -> u32 {
+    frame_latency_for_refresh(requested, None)
+}
+
+/// The frame latency a surface asked for `requested` gets on the current platform for a display
+/// reporting `refresh_hz`.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn frame_latency_for_refresh(requested: Option<u32>, refresh_hz: Option<f64>) -> u32 {
+    effective_frame_latency(requested, cfg!(target_os = "macos"), FRAME_LATENCY, refresh_hz)
+}
+
+/// Picks the best finite positive refresh rate (Hz) for a macOS window: prefers
+/// `NSScreen.maximumFramesPerSecond` (`screen_hz`, which reports 120 Hz on ProMotion even when
+/// `CGDisplayModeGetRefreshRate` returns 0 or the adaptive panel is idle) and falls back to
+/// `MonitorHandle::refresh_rate_millihertz()` (`monitor_mhz`).
+#[cfg(all(not(target_arch = "wasm32"), any(test, target_os = "macos")))]
+pub(crate) fn pick_macos_refresh_hz(screen_hz: Option<f64>, monitor_mhz: Option<u32>) -> Option<f64> {
+    screen_hz
+        .filter(|hz| hz.is_finite() && *hz > 0.0)
+        .or_else(|| monitor_mhz.filter(|&mhz| mhz > 0).map(|mhz| f64::from(mhz) / 1000.0))
+}
+
+/// Reads the current display's nominal max refresh rate (Hz) on macOS without calling
+/// `current_monitor()` when `NSScreen.maximumFramesPerSecond` already yields a valid rate.
+#[cfg(target_os = "macos")]
+pub(crate) fn macos_window_refresh_hz(window: &winit::window::Window) -> Option<f64> {
+    let screen_hz = crate::platform::promotion::screen_max_refresh_hz(window);
+    if let Some(hz) = pick_macos_refresh_hz(screen_hz, None) {
+        return Some(hz);
+    }
+    let monitor_mhz = window.current_monitor().and_then(|m| m.refresh_rate_millihertz());
+    pick_macos_refresh_hz(None, monitor_mhz)
+}
+
+/// Resolves `requested` against `window`'s current display refresh rate on macOS; avoids display
+/// queries when `requested` is explicit or on non-macOS platforms.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn window_frame_latency(requested: Option<u32>, window: &winit::window::Window) -> u32 {
+    #[cfg(target_os = "macos")]
+    let refresh_hz = requested.is_none().then(|| macos_window_refresh_hz(window)).flatten();
+    #[cfg(not(target_os = "macos"))]
+    let refresh_hz = {
+        let _ = window;
+        None
+    };
+    frame_latency_for_refresh(requested, refresh_hz)
 }
 
 /// The largest 2D surface side accepted while no GPU device is attached yet (Windows CPU boot, or

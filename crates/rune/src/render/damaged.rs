@@ -276,7 +276,7 @@ impl Renderer {
         d.clear_transparent = None;
     }
 
-    /// Drops the retained full-window damage texture while unseen (`give_back(true)`, `clear_for_park`).
+    /// Drops the retained full-window damage texture at rest (`give_back`, `clear_for_park`).
     /// Keeps blit/clear pipelines so the next armed frame recreates only the texture (`KeptDraw::Whole`).
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn release_damage_retained(&mut self) {

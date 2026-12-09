@@ -297,7 +297,10 @@ impl OverlayCore {
             wide_color: self.wide_color,
             wide_color_blend: self.wide_color_blend,
             vsync: self.vsync,
-            frame_latency: crate::window::frame_latency(self.frame_latency),
+            frame_latency: backing.window().map_or_else(
+                || crate::window::frame_latency(self.frame_latency),
+                |w| crate::window::window_frame_latency(self.frame_latency, w),
+            ),
             prewarm_effects: self.prewarm_effects,
         };
         #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]

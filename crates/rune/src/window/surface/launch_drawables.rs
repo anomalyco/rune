@@ -7,10 +7,31 @@ use crate::time::Instant;
 /// frames overlap that way, presented before the window server shows the window or while their
 /// shaders compile, which left a settled window one drawable (about 12 MB at 980x760) heavier.
 /// Raising the count later makes no drawable until a frame needs it.
+///
+/// On displays whose refresh rate resolves to double-buffering (`desired_maximum_frame_latency
+/// == 1`, e.g. `<= 65 Hz`), [`Self::cap`] starts in [`Self::Steady`] and keeps two drawables
+/// unless the window moves onto a high-refresh display.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum LaunchDrawables {
     Capped { steady: u32, since: Option<Instant> },
     Steady,
+}
+
+/// Pure transition inputs for [`LaunchDrawables`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum LaunchDrawablesEvent {
+    /// A frame finished on screen at `now`; `idle` is true when no further frame is queued.
+    Settle { idle: bool, now: Instant },
+    /// The window's display refresh rate now resolves to `target` (`1..=2`), while the surface
+    /// configuration currently holds `current`.
+    DisplayTarget { target: u32, current: u32 },
+}
+
+/// Pure transition output for [`LaunchDrawables::step`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum LaunchDrawablesEffect {
+    /// Reconfigure the surface with this `desired_maximum_frame_latency`.
+    Configure(u32),
 }
 
 impl LaunchDrawables {
@@ -23,13 +44,54 @@ impl LaunchDrawables {
         Self::Capped { steady, since: None }
     }
 
+    /// Whether the surface is still under its temporary launch cap.
+    pub(crate) const fn is_capped(self) -> bool {
+        matches!(self, Self::Capped { .. })
+    }
+
+    /// Pure state transition for launch capping and display refresh-rate changes.
+    pub(crate) fn step(&mut self, event: LaunchDrawablesEvent) -> Option<LaunchDrawablesEffect> {
+        match (*self, event) {
+            (Self::Capped { steady, since }, LaunchDrawablesEvent::Settle { idle, now }) => {
+                let since = since.unwrap_or(now);
+                if !idle && now.duration_since(since) < Self::LAUNCH {
+                    *self = Self::Capped { steady, since: Some(since) };
+                    return None;
+                }
+                *self = Self::Steady;
+                Some(LaunchDrawablesEffect::Configure(steady))
+            }
+            (Self::Steady, LaunchDrawablesEvent::Settle { .. }) => None,
+            (Self::Capped { since, .. }, LaunchDrawablesEvent::DisplayTarget { target, current }) => {
+                let target = target.clamp(1, 2);
+                if target <= 1 {
+                    *self = Self::Steady;
+                    (current != target).then_some(LaunchDrawablesEffect::Configure(target))
+                } else {
+                    *self = Self::Capped { steady: target, since };
+                    None
+                }
+            }
+            (Self::Steady, LaunchDrawablesEvent::DisplayTarget { target, current }) => {
+                let target = target.clamp(1, 2);
+                (target != current).then_some(LaunchDrawablesEffect::Configure(target))
+            }
+        }
+    }
+
     /// After a frame on screen: the frame latency to configure, once, when launch ends.
     pub(crate) fn settle(&mut self, idle: bool, now: Instant) -> Option<u32> {
-        let Self::Capped { steady, since } = self else { return None };
-        let since = *since.get_or_insert(now);
-        if !idle && now.duration_since(since) < Self::LAUNCH { return None; }
-        let steady = *steady;
-        *self = Self::Steady;
-        Some(steady)
+        match self.step(LaunchDrawablesEvent::Settle { idle, now }) {
+            Some(LaunchDrawablesEffect::Configure(latency)) => Some(latency),
+            None => None,
+        }
+    }
+
+    /// Reconciles the target steady latency after a display change.
+    pub(crate) fn sync_target(&mut self, target: u32, current: u32) -> Option<u32> {
+        match self.step(LaunchDrawablesEvent::DisplayTarget { target, current }) {
+            Some(LaunchDrawablesEffect::Configure(latency)) => Some(latency),
+            None => None,
+        }
     }
 }

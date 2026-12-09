@@ -78,6 +78,8 @@ impl Host {
                 l.request_redraw();
             }
         }
+        #[cfg(target_os = "macos")]
+        self.sync_display_frame_latency();
         #[cfg(target_os = "windows")]
         self.sync_subpixel_order();
         self.note_edr_screen_change();
@@ -257,6 +259,8 @@ impl Host {
                 self.sync_window_backdrop(false);
             }
         }
+        #[cfg(target_os = "macos")]
+        self.sync_display_frame_latency();
         #[cfg(any(target_os = "windows", all(unix, not(target_vendor = "apple"), not(target_os = "android"))))]
         self.sync_subpixel_order();
         self.note_edr_screen_change();
