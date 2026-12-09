@@ -511,7 +511,7 @@ impl RuntimeCore {
             let isolate = (text_clip.is_some() && !clear)
                 || n.input.as_ref().is_some_and(|i| i.single_line)
                 || trunc_clip.is_some()
-                || (n.collapsing() && n.vis.clip.is_none() && n.scroll.is_none());
+                || (n.collapsing() && !n.clips_both_axes());
             (clear, isolate)
         } else {
             (false, false)

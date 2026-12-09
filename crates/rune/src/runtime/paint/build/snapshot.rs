@@ -194,6 +194,8 @@ pub(in crate::runtime::paint) struct SnapshotRecorder {
     /// Last `PushClip` rect pushed directly by the current node (device px), used to avoid
     /// duplicating an identical rectangular child clip when `clip_rounded` already clipped it.
     pub(super) node_round_mask: Option<(usize, [f32; 4])>,
+    /// Active device-pixel fallback edges for open `NO_CLIP` axes on the current node.
+    pub(super) node_open_bounds_px: [f32; 4],
 }
 
 #[derive(Clone, Copy)]
@@ -212,6 +214,7 @@ impl SnapshotRecorder {
         self.node_op_ranges.resize(n_nodes, (0, 0));
         self.node_cmd_start = 0;
         self.node_round_mask = None;
+        self.node_open_bounds_px = [0.0; 4];
     }
 
     #[inline]
@@ -305,6 +308,9 @@ pub(super) fn rounded_box_pt(rect_px: [f32; 4], radii_px: [f32; 4], inv_s: f32) 
     RoundedBox { rect, radii }
 }
 
+/// True when all four edges of `clip` are finite and at least one edge is closed (inside
+/// `NO_CLIP * 0.5`), including single-axis and single-edge half-open clips (`El::clip_x`,
+/// `El::clip_y`, `truncate_clip`, `text_clip`, and `row_mask`).
 #[inline]
 pub(super) fn is_finite_clip(clip: [f32; 4]) -> bool {
     clip != NO_CLIP
@@ -312,10 +318,28 @@ pub(super) fn is_finite_clip(clip: [f32; 4]) -> bool {
         && clip[1].is_finite()
         && clip[2].is_finite()
         && clip[3].is_finite()
-        && clip[0] > NO_CLIP[0] * 0.5
-        && clip[1] > NO_CLIP[1] * 0.5
-        && clip[2] < NO_CLIP[2] * 0.5
-        && clip[3] < NO_CLIP[3] * 0.5
+        && (clip[0] > NO_CLIP[0] * 0.5
+            || clip[1] > NO_CLIP[1] * 0.5
+            || clip[2] < NO_CLIP[2] * 0.5
+            || clip[3] < NO_CLIP[3] * 0.5)
+}
+
+/// Replaces any open [`NO_CLIP`] sentinel edge in `clip` with the matching edge of
+/// `open_bounds_px` (the snapshot viewport in device pixels, or its inverse-mapped bounding box
+/// inside a transformed layer) and converts the resulting edges to logical `[x, y, w, h]`.
+#[inline]
+pub(super) fn clip_edges_to_xywh_pt(
+    clip: [f32; 4],
+    open_bounds_px: [f32; 4],
+    inv_s: f32,
+) -> [f32; 4] {
+    let clamped = [
+        if clip[0] <= NO_CLIP[0] * 0.5 { open_bounds_px[0] } else { clip[0] },
+        if clip[1] <= NO_CLIP[1] * 0.5 { open_bounds_px[1] } else { clip[1] },
+        if clip[2] >= NO_CLIP[2] * 0.5 { open_bounds_px[2] } else { clip[2] },
+        if clip[3] >= NO_CLIP[3] * 0.5 { open_bounds_px[3] } else { clip[3] },
+    ];
+    edges_to_xywh_pt(clamped, inv_s)
 }
 
 #[inline]
@@ -427,6 +451,19 @@ impl RuntimeCore {
             .nodes
             .get(self.app_root())
             .map_or(Color::BLACK, |n| Color { a: 1.0, ..self.color(n.id, P_FILL, n.vis.fill) })
+    }
+
+    /// Fallback device-pixel bounds for open [`NO_CLIP`] clip edges in [`Self::frame_snapshot`].
+    /// Uses `[0, 0, viewport.w * s, viewport.h * s]` for upright nodes, or its inverse-mapped
+    /// local bounding box inside a transformed (`Turn`) layer so visible rotated ink is not
+    /// cropped against upright viewport edges.
+    #[inline]
+    pub(super) fn snapshot_open_bounds_px(&self, turn: Option<&Turn>, s: f32) -> [f32; 4] {
+        let vp = [0.0, 0.0, self.viewport.0 * s, self.viewport.1 * s];
+        let Some(turn) = turn else { return vp };
+        let Some(inv) = crate::render::invert_affine_2x3(turn.mat) else { return vp };
+        let mapped = crate::render::affine_bounds(vp, inv);
+        if mapped.iter().all(|v| v.is_finite()) { mapped } else { vp }
     }
 
     /// Advances one frame identically to [`Self::frame`] with GPU instance emission and

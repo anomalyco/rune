@@ -65,7 +65,7 @@ impl paint_state::PaintState {
             return;
         }
         let cmd = PaintCommand::PushClip(RoundedBox {
-            rect: edges_to_xywh_pt(next_clip, inv_s),
+            rect: clip_edges_to_xywh_pt(next_clip, rec.node_open_bounds_px, inv_s),
             radii: [0.0; 4],
         });
         rec.record_ancestor_op(i, cmd.clone());
@@ -164,7 +164,7 @@ impl RuntimeCore {
     ) -> LayerScope {
         let NodeLayers {
             i, s, p, pinh, pcold, r, radii, w, h, sc,
-            effective_opacity, paint_own, visible, dissolve,
+            effective_opacity, paint_own, visible, dissolve, node_turn,
             clip, fade, fade_origin, rounded, isolate,
             ..
         } = node;
@@ -240,8 +240,10 @@ impl RuntimeCore {
         let mut pushed_pops: u8 = 0;
         let mut pushed_round_mask: Option<[f32; 4]> = None;
 
+        let open_bounds = self.snapshot_open_bounds_px(node_turn, s);
         if let Some(rec) = self.paint.fast.snapshot.as_deref_mut() {
             rec.node_round_mask = None;
+            rec.node_open_bounds_px = open_bounds;
             if has_soft_clip && visible && effective_opacity > 0.001 {
                 rec.warn("soft_clip", key);
             }
@@ -272,7 +274,7 @@ impl RuntimeCore {
             if !skip_paint && paint_visible_alpha {
                 if has_mask_clip {
                     let cmd = PaintCommand::PushClip(RoundedBox {
-                        rect: edges_to_xywh_pt(*clip, inv_s),
+                        rect: clip_edges_to_xywh_pt(*clip, open_bounds, inv_s),
                         radii: [0.0; 4],
                     });
                     rec.record_ancestor_op(i, cmd.clone());

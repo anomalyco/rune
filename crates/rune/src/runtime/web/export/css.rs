@@ -241,7 +241,7 @@ pub(super) fn paint(v: &Visual, size: (f32, f32), reduced_transparency: bool, d:
     if wrapped_bg && v.cold.image_filter == crate::ImageFilter::Nearest {
         d.push(("image-rendering", "pixelated".into()));
     }
-    if let Some(clip) = v.cold.clip && !v.cold.clip_fade_while_moving { mask(clip, d); }
+    if let Some(clip) = v.cold.clip && !v.cold.clip_fade_while_moving { mask(v.cold.clip_axes.mask_fade(clip), if v.cold.clip_radius.is_some() { crate::el::ClipAxes::Both } else { v.cold.clip_axes }, d); }
     let r = v.radii();
     if r.iter().any(|&c| c > 0.0) {
         let value = if r.iter().all(|&c| c == r[0]) { px(r[0]) } else { r.map(px).join(" ") };
@@ -271,7 +271,11 @@ pub(super) fn paint(v: &Visual, size: (f32, f32), reduced_transparency: bool, d:
     if (v.cold.clip.is_some() || v.cold.clip_radius.is_some())
         && !d.iter().any(|(p, _)| p.starts_with("overflow"))
     {
-        d.push(("overflow", "hidden".into()));
+        match if v.cold.clip_radius.is_some() { crate::el::ClipAxes::Both } else { v.cold.clip_axes } {
+            crate::el::ClipAxes::Both => d.push(("overflow", "hidden".into())),
+            crate::el::ClipAxes::X => { d.push(("overflow-x", "clip".into())); d.push(("overflow-y", "visible".into())); }
+            crate::el::ClipAxes::Y => { d.push(("overflow-x", "visible".into())); d.push(("overflow-y", "clip".into())); }
+        }
     }
     if v.cold.backdrop_blur > 0.0 && !reduced_transparency { d.push(("backdrop-filter", format!("blur({})", px(v.cold.backdrop_blur)))); }
     if v.blur > 0.0 { d.push(("filter", format!("blur({})", px(v.blur)))); }
@@ -312,7 +316,7 @@ fn gradient(r: &RadialGradient, (w, h): (f32, f32)) -> String {
 
 /// A soft clip as a mask: one ramp per axis, intersected. Rune eases a positive width and ramps a
 /// negative one linearly; CSS ramps both, which meet at the middle of the fade.
-fn mask([l, t, r, b]: [f32; 4], d: &mut Decls) {
+fn mask([l, t, r, b]: [f32; 4], axes: crate::el::ClipAxes, d: &mut Decls) {
     let ramp = |to: &str, a: f32, z: f32| -> Option<String> {
         if a == 0.0 && z == 0.0 { return None; }
         let side = |w: f32, from_end: bool| -> Vec<String> {
@@ -331,6 +335,7 @@ fn mask([l, t, r, b]: [f32; 4], d: &mut Decls) {
     let image = layers.join(",");
     d.push(("-webkit-mask-image", image.clone()));
     d.push(("mask-image", image));
+    if axes != crate::el::ClipAxes::Both { d.push(("mask-clip", "no-clip".into())); }
     if layers.len() == 2 {
         d.push(("-webkit-mask-composite", "source-in".into()));
         d.push(("mask-composite", "intersect".into()));

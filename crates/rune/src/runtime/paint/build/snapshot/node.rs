@@ -303,10 +303,7 @@ impl RuntimeCore {
         }
 
         // Leaf content (same order as `paint_content`).
-        let content_clip = if self.tree.nodes[i].collapsing()
-            && self.tree.nodes[i].vis.clip.is_none()
-            && self.tree.nodes[i].scroll.is_none()
-        {
+        let content_clip = if self.tree.nodes[i].collapsing() && !self.tree.nodes[i].clips_both_axes() {
             intersect(clip, r)
         } else {
             clip

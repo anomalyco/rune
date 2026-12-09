@@ -530,15 +530,30 @@ impl El {
         self
     }
 
+    /// Clamps a soft-clip fade width to `[0.0, 65504.0]`, normalizing `NaN` and `-0.0` to `0.0`.
+    #[inline]
+    fn clamp_clip_fade(w: f32) -> f32 {
+        if w <= 0.0 || w.is_nan() { 0.0 } else { w.min(65504.0) }
+    }
+
+    /// Negated [`Self::clamp_clip_fade`] tagging linear ramps while keeping `0.0` positive.
+    #[inline]
+    fn neg_clip_fade(w: f32) -> f32 {
+        let c = Self::clamp_clip_fade(w);
+        if c == 0.0 { 0.0 } else { -c }
+    }
+
     /// A scroll area's wrapper passes its clip to the viewport, beside which it draws the bar.
-    fn set_clip(&mut self, clip: [f32; 4]) {
-        if self.vis.clip_to_content
+    fn set_clip_with_axes(&mut self, clip: [f32; 4], axes: crate::el::ClipAxes) {
+        let cold = if self.vis.clip_to_content
             && let Some(viewport) = self.children.first_mut()
         {
-            viewport.vis.cold_mut().clip = Some(clip);
+            viewport.vis.cold_mut()
         } else {
-            self.vis.cold_mut().clip = Some(clip);
-        }
+            self.vis.cold_mut()
+        };
+        cold.clip = Some(clip);
+        cold.clip_axes = axes;
     }
 
     /// Clip children to this box with soft gradient edges (never a hard crop).
@@ -550,7 +565,58 @@ impl El {
 
     /// [`El::clip_soft`] in place.
     pub fn set_clip_soft(&mut self, fade: f32) -> &mut Self {
-        self.set_clip([fade; 4]);
+        self.set_clip_with_axes([fade; 4], crate::el::ClipAxes::Both);
+        self
+    }
+
+    /// Clip children strictly horizontally (`left..right`) to this element's presented box while
+    /// inheriting vertical clip bounds from the enclosing ancestor (CSS `overflow-x: clip;
+    /// overflow-y: visible`). Preserves glyph ascenders, descenders, underlines, and focus rings
+    /// without extra vertical padding or offscreen layers on the common path. If this clip cuts
+    /// through an enclosing [`Self::clip_rounded`] / [`Self::clip_corners`] corner square, paint
+    /// isolates a layer to preserve the rounded corner centres (clips strictly inside the central
+    /// strip stay unisolated). Scroll viewports always clip both axes to their viewport rect.
+    #[inline]
+    pub fn clip_x(mut self) -> Self {
+        self.set_clip_with_axes([0.0; 4], crate::el::ClipAxes::X);
+        self
+    }
+
+    /// Clip children strictly horizontally with symmetrical eased soft fade ramps of `width`
+    /// points on both left and right edges while inheriting vertical bounds from the enclosing
+    /// clip. See [`Self::clip_fade_x_edges`] for independent edge widths.
+    #[inline]
+    pub fn clip_fade_x(self, width: f32) -> Self {
+        self.clip_fade_x_edges(width, width)
+    }
+
+    /// Clip children strictly horizontally with independent eased soft fade widths (`left`,
+    /// `right`, in points; mirrors in right-to-left containers) while inheriting vertical bounds
+    /// from the enclosing clip. Non-positive and `NaN` widths produce a crisp anti-aliased edge.
+    #[inline]
+    pub fn clip_fade_x_edges(mut self, left: f32, right: f32) -> Self {
+        self.set_clip_with_axes(
+            [Self::clamp_clip_fade(left), 0.0, Self::clamp_clip_fade(right), 0.0],
+            crate::el::ClipAxes::X,
+        );
+        self
+    }
+
+    /// [`Self::clip_fade_x_edges`] with linear ramps (matching [`Self::clip_fade_linear`]): alpha
+    /// falls linearly from opaque `width` points inside each horizontal edge to transparent at the
+    /// edge, while inheriting vertical bounds from the enclosing clip.
+    #[inline]
+    pub fn clip_fade_x_linear(mut self, left: f32, right: f32) -> Self {
+        self.set_clip_with_axes([Self::neg_clip_fade(left), 0.0, Self::neg_clip_fade(right), 0.0], crate::el::ClipAxes::X);
+        self
+    }
+
+    /// Clip children strictly vertically (`top..bottom`) to this element's presented box while
+    /// inheriting horizontal clip bounds from the enclosing ancestor (CSS `overflow-x: visible;
+    /// overflow-y: clip`). Scroll viewports always clip both axes to their viewport rect.
+    #[inline]
+    pub fn clip_y(mut self) -> Self {
+        self.set_clip_with_axes([0.0; 4], crate::el::ClipAxes::Y);
         self
     }
 
@@ -638,7 +704,7 @@ impl El {
 
     /// Soft clip with a fade width per side (left, top, right, bottom).
     pub fn clip_fade(mut self, left: f32, top: f32, right: f32, bottom: f32) -> Self {
-        self.set_clip([left, top, right, bottom].map(|w| w.clamp(0.0, 65504.0)));
+        self.set_clip_with_axes([left, top, right, bottom].map(Self::clamp_clip_fade), crate::el::ClipAxes::Both);
         self
     }
 
@@ -646,7 +712,7 @@ impl El {
     /// `width` in from each side to nothing at it, rather than easing at both ends. A mask that
     /// runs straight into an edge, such as a transcript fading into the top of a composer.
     pub fn clip_fade_linear(mut self, left: f32, top: f32, right: f32, bottom: f32) -> Self {
-        self.set_clip([left, top, right, bottom].map(|w| -w.clamp(0.0, 65504.0)));
+        self.set_clip_with_axes([left, top, right, bottom].map(Self::neg_clip_fade), crate::el::ClipAxes::Both);
         self
     }
 

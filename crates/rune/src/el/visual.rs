@@ -66,6 +66,52 @@ impl SubtreeTransform {
     }
 }
 
+/// Which axes a rectangular [`VisualCold::clip`] constrains (`El::clip_soft`, `El::clip_fade`,
+/// `El::clip_x`, `El::clip_fade_x`, `El::clip_fade_x_edges`, `El::clip_fade_x_linear`,
+/// `El::clip_y`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum ClipAxes {
+    /// Clip both horizontal and vertical axes to the element's presented box.
+    #[default]
+    Both,
+    /// Clip only horizontally (`[x0, x1]`); inherit vertical bounds from the enclosing clip.
+    X,
+    /// Clip only vertically (`[y0, y1]`); inherit horizontal bounds from the enclosing clip.
+    Y,
+}
+
+impl ClipAxes {
+    #[inline(always)]
+    pub(crate) const fn x(self) -> bool {
+        !matches!(self, Self::Y)
+    }
+
+    #[inline(always)]
+    pub(crate) const fn y(self) -> bool {
+        !matches!(self, Self::X)
+    }
+
+    /// Intersects `outer` with `rect` strictly along the axes selected by `self`.
+    #[inline(always)]
+    pub(crate) fn intersect(self, outer: [f32; 4], rect: [f32; 4]) -> [f32; 4] {
+        match self {
+            Self::Both => crate::runtime::intersect(outer, rect),
+            Self::X => [outer[0].max(rect[0]), outer[1], outer[2].min(rect[2]), outer[3]],
+            Self::Y => [outer[0], outer[1].max(rect[1]), outer[2], outer[3].min(rect[3])],
+        }
+    }
+
+    /// Zeros fade widths on unclipped axes so `inherit_fade` never alters an open axis.
+    #[inline(always)]
+    pub(crate) fn mask_fade(self, fade: [f32; 4]) -> [f32; 4] {
+        match self {
+            Self::Both => fade,
+            Self::X => [fade[0], 0.0, fade[2], 0.0],
+            Self::Y => [0.0, fade[1], 0.0, fade[3]],
+        }
+    }
+}
+
 /// Paint-time pixel-snapping containment mode (`El::paint_contained` / `El::paint_contained_self`).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) enum PaintContain {
@@ -100,6 +146,8 @@ pub struct VisualCold {
     /// Soft clip of children to this rect: fade widths left, top, right, bottom. A negative
     /// width ramps linearly (`El::clip_fade_linear`).
     pub clip: Option<[f32; 4]>,
+    /// Axes constrained by `clip` (`Both` for `clip_soft`/`clip_fade`, `X` for `clip_x`/`clip_fade_x*`, `Y` for `clip_y`).
+    pub(crate) clip_axes: ClipAxes,
     /// Rounded clip of this element and its subtree, applied after subtree filters.
     pub clip_radius: Option<f32>,
     /// Per-corner clip radii override (`[tl, tr, br, bl]`, in points).
@@ -296,6 +344,7 @@ impl Empty for VisualCold {
         shadows: Vec::new(),
         blur_motion: None,
         clip: None,
+        clip_axes: ClipAxes::Both,
         clip_radius: None,
         clip_corners: None,
         clip_in_scroll: false,

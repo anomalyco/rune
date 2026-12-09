@@ -41,6 +41,7 @@ mod raster;
 #[doc(hidden)]
 pub mod segmenter;
 mod system;
+mod whitespace;
 
 pub use atlas::ATLAS_SIZE;
 pub use atlas::Atlas;
@@ -361,6 +362,8 @@ pub use rune_motion::AnimRate;
 pub use rune_motion::PlaybackClock;
 pub use rune_motion::PlaybackSample;
 pub use system::FontConfig;
+pub use whitespace::collapse_whitespace;
+pub use whitespace::collapse_whitespace_owned;
 
 use atlas::{AtlasGlyph, COLOR_GLYPH_BUDGET, ColorGlyph, GlyphKey, GlyphMap, IconKey, Rasterized};
 #[cfg(test)]

@@ -159,7 +159,7 @@ impl RuntimeCore {
     /// Composed drawn clip bounds of clipping ancestors strictly between `cursor` and `root_idx`
     /// (in window points, with `page_top` subtracted from Y). Excludes `root_idx` itself so a
     /// positive `root_margin` can expand past `root_idx`'s own scroll/clip bounds for prefetch.
-    fn intermediate_clip_between(&self, mut cursor: Option<usize>, root_idx: usize, page_top: f32) -> Option<[f32; 4]> {
+    pub(super) fn intermediate_clip_between(&self, mut cursor: Option<usize>, root_idx: usize, page_top: f32) -> Option<[f32; 4]> {
         let mut bounds: Option<[f32; 4]> = None;
         while let Some(a) = cursor {
             if a == root_idx {
@@ -167,15 +167,22 @@ impl RuntimeCore {
             }
             let an = &self.tree.nodes[a];
             if let Some(&ad) = self.paint.drawn.get(a) {
-                let clips_box = an.scroll.is_some()
+                let clips_both = an.scroll.is_some()
                     || an.collapsing()
-                    || an.vis.cold.get().is_some_and(|vc| {
-                        vc.clip.is_some() || vc.clip_radius.is_some() || vc.clip_corners.is_some()
-                    });
-                if clips_box {
-                    let b = [ad[0], ad[1] - page_top, ad[0] + ad[2], ad[1] - page_top + ad[3]];
+                    || an.vis.cold.get().is_some_and(|vc| vc.clip_radius.is_some() || vc.clip_corners.is_some());
+                let rect_axes = if clips_both {
+                    Some(crate::el::ClipAxes::Both)
+                } else {
+                    an.vis.cold.get().and_then(|vc| vc.clip.map(|_| vc.clip_axes))
+                };
+                if let Some(axes) = rect_axes {
+                    let raw = [ad[0], ad[1] - page_top, ad[0] + ad[2], ad[1] - page_top + ad[3]];
+                    let b = axes.intersect([f32::NEG_INFINITY, f32::NEG_INFINITY, f32::INFINITY, f32::INFINITY], raw);
                     bounds = Some(bounds.map_or(b, |cur| intersect(cur, b)));
-                } else if self.paint.row_mask.get(a).copied().is_some_and(|m| m >= 0.0) {
+                }
+                if rect_axes.is_none_or(|ax| !ax.y())
+                    && self.paint.row_mask.get(a).copied().is_some_and(|m| m >= 0.0)
+                {
                     let bottom = ad[1] - page_top + ad[3];
                     bounds = Some(bounds.map_or(
                         [f32::NEG_INFINITY, f32::NEG_INFINITY, f32::INFINITY, bottom],

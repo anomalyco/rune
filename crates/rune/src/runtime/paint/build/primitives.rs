@@ -577,7 +577,7 @@ impl RuntimeCore {
                 });
             }
         }
-        let content_clip = if n.collapsing() && n.vis.clip.is_none() && n.scroll.is_none() {
+        let content_clip = if n.collapsing() && !n.clips_both_axes() {
             intersect(clip, r)
         } else {
             clip

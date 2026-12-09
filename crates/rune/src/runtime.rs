@@ -281,6 +281,8 @@ mod grid_tracks_tests;
 #[cfg(test)]
 mod truncate_tests;
 #[cfg(test)]
+mod clip_x_tests;
+#[cfg(test)]
 mod truncate_fade_tests;
 #[cfg(test)]
 mod line_clamp_tests;
