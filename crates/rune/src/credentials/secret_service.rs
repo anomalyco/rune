@@ -233,7 +233,7 @@ mod dbus {
         CredentialError::Failed(e.to_string())
     }
 
-    pub(super) fn is_missing_object(e: &zbus::Error) -> bool {
+    pub(in super::super) fn is_missing_object(e: &zbus::Error) -> bool {
         match e {
             zbus::Error::FDO(fdo) => matches!(**fdo, fdo::Error::UnknownObject(_)),
             zbus::Error::MethodError(name, _, _) => is_missing_object_error_name(name.as_str()),

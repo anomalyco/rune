@@ -31,7 +31,7 @@ fn memory_concurrent_deletes_report_true_exactly_once() {
     assert_eq!(store.write("com.example.race", "me", b"secret"), Ok(()));
     let barrier = Barrier::new(THREADS);
 
-    let removed_count: usize = std::thread::scope(|scope| {
+    let (removed_count, absent_count) = std::thread::scope(|scope| {
         let handles: Vec<_> = (0..THREADS)
             .map(|_| {
                 let s = store.clone();
@@ -42,13 +42,19 @@ fn memory_concurrent_deletes_report_true_exactly_once() {
                 })
             })
             .collect();
-        handles
-            .into_iter()
-            .filter(|h| matches!(h.join(), Ok(Ok(true))))
-            .count()
+        let mut removed = 0;
+        let mut absent = 0;
+        for handle in handles {
+            match handle.join() {
+                Ok(Ok(true)) => removed += 1,
+                Ok(Ok(false)) => absent += 1,
+                other => panic!("unexpected concurrent delete outcome: {other:?}"),
+            }
+        }
+        (removed, absent)
     });
 
-    assert_eq!(removed_count, 1);
+    assert_eq!((removed_count, absent_count), (1, THREADS - 1));
     assert_eq!(store.read("com.example.race"), Ok(None));
     assert_eq!(store.delete("com.example.race"), Ok(false));
 }

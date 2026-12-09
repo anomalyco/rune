@@ -252,8 +252,8 @@ fn dispatch_path_for_platform_routes_live_and_suppresses_headless() {
 fn windows_open_verb_is_explicit_open() {
     assert_eq!(WINDOWS_OPEN_VERB.last(), Some(&0));
     assert_eq!(
-        String::from_utf16(&WINDOWS_OPEN_VERB[..WINDOWS_OPEN_VERB.len() - 1]),
-        Ok("open".to_owned()),
+        String::from_utf16(&WINDOWS_OPEN_VERB[..WINDOWS_OPEN_VERB.len() - 1]).ok().as_deref(),
+        Some("open"),
     );
 }
 
@@ -265,12 +265,14 @@ fn windows_shell_execute_info_uses_explicit_open_and_no_ui() {
 
     let wide: Vec<u16> = "C:\\docs\\report.pdf".encode_utf16().chain([0]).collect();
     let info = build_shell_execute_info(&wide);
-    assert_eq!(info.cbSize, std::mem::size_of::<SHELLEXECUTEINFOW>() as u32);
-    assert_eq!(info.fMask, SEE_MASK_FLAG_NO_UI);
-    assert!(!info.lpVerb.0.is_null(), "must pass explicit \"open\" verb, never NULL");
-    assert_eq!(info.lpVerb.0, WINDOWS_OPEN_VERB.as_ptr());
-    assert_eq!(info.lpFile.0, wide.as_ptr());
-    assert_eq!(info.nShow, SW_SHOWNORMAL.0);
+    let (cb_size, f_mask, lp_verb, lp_file, n_show) =
+        (info.cbSize, info.fMask, info.lpVerb.0, info.lpFile.0, info.nShow);
+    assert_eq!(cb_size, std::mem::size_of::<SHELLEXECUTEINFOW>() as u32);
+    assert_eq!(f_mask, SEE_MASK_FLAG_NO_UI);
+    assert!(!lp_verb.is_null(), "must pass explicit \"open\" verb, never NULL");
+    assert_eq!(lp_verb, WINDOWS_OPEN_VERB.as_ptr());
+    assert_eq!(lp_file, wide.as_ptr());
+    assert_eq!(n_show, SW_SHOWNORMAL.0);
 }
 
 #[cfg(target_os = "macos")]
