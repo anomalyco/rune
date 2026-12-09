@@ -465,6 +465,12 @@ impl PaintState {
         self.icon_anim_clocks.entry((id, scope_id, icon_key)).or_default()
     }
 
+    #[cfg(test)]
+    #[inline]
+    pub(in crate::runtime) fn icon_anim_clock_count(&self) -> usize {
+        self.icon_anim_clocks.len()
+    }
+
     #[inline]
     pub(in crate::runtime) fn scale_settling(&self) -> bool {
         self.scale_frame.is_some() || self.pixel_snap.easing()

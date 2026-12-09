@@ -141,3 +141,32 @@ fn dynamic_animated_icon_advances_without_box_leak() {
     rt.frame(0.25);
     assert!(rt.instances.iter().any(|i| i.params[1] == KIND_GLYPH));
 }
+#[test]
+fn swapping_dynamic_animated_icons_prunes_stale_playback_clocks() {
+    let make_anim = |n: usize| {
+        let svg = format!(
+            r#"<svg viewBox="0 0 16 16"><rect x="{}" y="2" width="4" height="4" fill="currentColor"><animate attributeName="opacity" values="0.2;1;0.2" dur="1s" repeatCount="2"/></rect></svg>"#,
+            n % 10
+        );
+        Icon::from_restricted_svg(format!("plugin/finite-{n}"), &svg).expect("valid finite anim")
+    };
+
+    let mut rt = Runtime::new(
+        make_anim(0),
+        |ic, _| icon(ic, 16.0).key("slot"),
+        (32.0, 32.0),
+        Env::new(true, 1.0),
+    );
+    for i in 0..20 {
+        if i > 0 {
+            let next = make_anim(i);
+            rt.update(|ic, _| *ic = next);
+        }
+        rt.frame(i as f64 * 0.05);
+        assert_eq!(
+            rt.core().paint.icon_anim_clock_count(),
+            1,
+            "stale dynamic icon playback clock leaked on swap {i}"
+        );
+    }
+}

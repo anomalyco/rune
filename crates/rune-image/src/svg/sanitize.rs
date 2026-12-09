@@ -24,14 +24,15 @@
 //! - Re-emits canonical XML-escaped inner SVG markup normalized onto a square `0 0 view view`
 //!   canvas, preserving root presentation attributes and centring translation on an outer `<g>`.
 
+mod path;
 mod scan;
 mod validate;
 mod values;
 
 use std::fmt::{self, Write as _};
 
-use scan::{Scanner, Token, emit_attrs, strip_comments_and_prolog, validate_entities};
-use validate::{validate_anim, validate_group, validate_root, validate_shape};
+use scan::{Scanner, Token, emit_attrs, validate_entities};
+use validate::{validate_anim, validate_group, validate_metadata, validate_root, validate_shape};
 use values::fmt_num;
 
 /// Hard admission limits for [`sanitize_svg`].
@@ -41,6 +42,7 @@ use values::fmt_num;
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct SvgLimits {
     pub max_svg_bytes: usize,
+    pub max_output_bytes: usize,
     pub max_depth: usize,
     pub max_elements: usize,
     pub max_shapes: usize,
@@ -69,6 +71,7 @@ pub struct SvgLimits {
 
 impl SvgLimits {
     pub const MAX_SVG_BYTES: usize = 32 * 1024;
+    pub const MAX_OUTPUT_BYTES: usize = 64 * 1024;
     pub const MAX_DEPTH: usize = 16;
     pub const MAX_ELEMENTS: usize = 128;
     pub const MAX_SHAPES: usize = 64;
@@ -97,6 +100,7 @@ impl SvgLimits {
     /// Default limits for untrusted plugin or runtime-registered icons.
     pub const DEFAULT_ICON: Self = Self {
         max_svg_bytes: Self::MAX_SVG_BYTES,
+        max_output_bytes: Self::MAX_OUTPUT_BYTES,
         max_depth: Self::MAX_DEPTH,
         max_elements: Self::MAX_ELEMENTS,
         max_shapes: Self::MAX_SHAPES,
@@ -317,8 +321,7 @@ pub fn sanitize_svg(raw: &str, limits: &SvgLimits) -> Result<SanitizedSvg, SvgDi
     }
     check_control_bytes(raw)?;
 
-    let cleaned = strip_comments_and_prolog(raw)?;
-    let mut parser = Scanner::new(&cleaned, limits.max_attrs_per_tag);
+    let mut parser = Scanner::new(raw, limits.max_attrs_per_tag);
     let mut stack: Vec<(&str, TagKind)> = Vec::new();
     let mut elements = 0usize;
     let mut shapes = 0usize;
@@ -327,7 +330,7 @@ pub fn sanitize_svg(raw: &str, limits: &SvgLimits) -> Result<SanitizedSvg, SvgDi
     let mut saw_root = false;
     let mut view_side = 16.0f32;
     let mut wrap_open = false;
-    let mut body = String::with_capacity(cleaned.len().min(4096));
+    let mut body = String::with_capacity(raw.len().min(4096).min(limits.max_output_bytes));
 
     while let Some(tok) = parser.next_token()? {
         match tok {
@@ -413,7 +416,25 @@ pub fn sanitize_svg(raw: &str, limits: &SvgLimits) -> Result<SanitizedSvg, SvgDi
                         format!("SVG exceeds element limit ({})", limits.max_elements),
                     ));
                 }
-                if stack.len() + usize::from(!self_closing) > limits.max_depth {
+                if matches!(stack.last(), Some((_, TagKind::Anim(_)))) {
+                    return Err(SvgDiagnostic::on_element(
+                        SvgDiagnosticKind::DisallowedElement,
+                        name,
+                        format!("nested element <{name}> inside animation tag"),
+                    ));
+                }
+                if matches!(stack.last(), Some((_, TagKind::Shape(_))))
+                    && !matches!(kind, TagKind::Anim(_) | TagKind::Skip)
+                {
+                    return Err(SvgDiagnostic::on_element(
+                        SvgDiagnosticKind::DisallowedElement,
+                        name,
+                        format!("nested element <{name}> inside shape tag"),
+                    ));
+                }
+                if stack.len() + usize::from(wrap_open) + usize::from(!self_closing)
+                    > limits.max_depth
+                {
                     return Err(SvgDiagnostic::on_element(
                         SvgDiagnosticKind::LimitExceeded,
                         name,
@@ -428,6 +449,29 @@ pub fn sanitize_svg(raw: &str, limits: &SvgLimits) -> Result<SanitizedSvg, SvgDi
                         if !self_closing {
                             let need_tx = tx.abs() > 1e-4 || ty.abs() > 1e-4;
                             if need_tx || !root_pres.is_empty() {
+                                if 2 > limits.max_depth {
+                                    return Err(SvgDiagnostic::on_element(
+                                        SvgDiagnosticKind::LimitExceeded,
+                                        name,
+                                        format!(
+                                            "SVG exceeds nesting depth limit ({})",
+                                            limits.max_depth
+                                        ),
+                                    ));
+                                }
+                                if has_translucent_opacity(&root_pres) {
+                                    layers += 1;
+                                    if layers > limits.max_layers {
+                                        return Err(SvgDiagnostic::on_element(
+                                            SvgDiagnosticKind::LimitExceeded,
+                                            name,
+                                            format!(
+                                                "SVG exceeds opacity layer limit ({})",
+                                                limits.max_layers
+                                            ),
+                                        ));
+                                    }
+                                }
                                 body.push_str("<g");
                                 if need_tx {
                                     write!(
@@ -446,15 +490,14 @@ pub fn sanitize_svg(raw: &str, limits: &SvgLimits) -> Result<SanitizedSvg, SvgDi
                         }
                     }
                     TagKind::Skip => {
+                        validate_metadata(name, &attrs)?;
                         if !self_closing {
                             stack.push((name, kind));
                         }
                     }
                     TagKind::Group => {
                         let kept = validate_group(&attrs, limits)?;
-                        if kept.iter().any(|(k, v)| {
-                            *k == "opacity" && v.parse::<f32>().is_ok_and(|o| o < 1.0)
-                        }) {
+                        if has_translucent_opacity(&kept) {
                             layers += 1;
                             if layers > limits.max_layers {
                                 return Err(SvgDiagnostic::on_element(
@@ -524,8 +567,17 @@ pub fn sanitize_svg(raw: &str, limits: &SvgLimits) -> Result<SanitizedSvg, SvgDi
                 }
             }
         }
+        if body.len() > limits.max_output_bytes {
+            return Err(SvgDiagnostic::new(
+                SvgDiagnosticKind::LimitExceeded,
+                format!(
+                    "sanitized SVG body {} bytes exceeds {} byte limit",
+                    body.len(),
+                    limits.max_output_bytes
+                ),
+            ));
+        }
     }
-
     if !saw_root || !stack.is_empty() {
         return Err(SvgDiagnostic::new(
             SvgDiagnosticKind::MalformedXml,
@@ -547,6 +599,12 @@ pub fn sanitize_svg(raw: &str, limits: &SvgLimits) -> Result<SanitizedSvg, SvgDi
         animated: animations > 0,
         is_color,
     })
+}
+
+fn has_translucent_opacity(attrs: &[(&str, String)]) -> bool {
+    attrs
+        .iter()
+        .any(|(k, v)| *k == "opacity" && v.parse::<f32>().is_ok_and(|o| o < 1.0))
 }
 
 fn check_control_bytes(src: &str) -> Result<(), SvgDiagnostic> {

@@ -12,6 +12,16 @@ pub(super) enum Pres {
     Emit(&'static str, String),
 }
 
+/// Upserts `key` into `out` in place so canonical output never contains duplicate XML
+/// attributes and later/higher-precedence declarations overwrite earlier ones.
+pub(super) fn set_attr(out: &mut Vec<(&'static str, String)>, key: &'static str, val: String) {
+    if let Some((_, existing)) = out.iter_mut().find(|(k, _)| *k == key) {
+        *existing = val;
+    } else {
+        out.push((key, val));
+    }
+}
+
 pub(super) fn validate_presentation(
     tag: &str,
     name: &str,
@@ -161,12 +171,8 @@ pub(super) fn validate_safe_style(
             continue;
         }
         match validate_presentation(tag, prop, val, limits)? {
-            Pres::Emit(k, v) => {
-                if !out.iter().any(|(existing, _)| *existing == k) {
-                    out.push((k, v));
-                }
-            }
-            Pres::Drop => {}
+            Pres::Emit(k, v) => set_attr(out, k, v),
+            Pres::Drop => out.retain(|(existing, _)| *existing != prop),
             Pres::Unknown => {
                 return Err(SvgDiagnostic::on_attr(
                     SvgDiagnosticKind::DisallowedCssProperty,
@@ -407,74 +413,6 @@ pub(super) fn parse_root_dim(
     parse_length("svg", attr, t, limits.min_view_dim, limits.max_view_dim).map(Some)
 }
 
-pub(super) fn validate_path_data(d: &str, limits: &SvgLimits) -> Result<String, SvgDiagnostic> {
-    if d.len() > limits.max_path_bytes {
-        return Err(SvgDiagnostic::on_attr(
-            SvgDiagnosticKind::LimitExceeded,
-            "path",
-            "d",
-            format!("SVG path data exceeds {} byte limit", limits.max_path_bytes),
-        ));
-    }
-    let mut commands = 0usize;
-    for b in d.bytes() {
-        if matches!(
-            b,
-            b'M' | b'm'
-                | b'L'
-                | b'l'
-                | b'H'
-                | b'h'
-                | b'V'
-                | b'v'
-                | b'C'
-                | b'c'
-                | b'S'
-                | b's'
-                | b'Q'
-                | b'q'
-                | b'T'
-                | b't'
-                | b'A'
-                | b'a'
-                | b'Z'
-                | b'z'
-        ) {
-            commands += 1;
-            if commands > limits.max_path_commands {
-                return Err(SvgDiagnostic::on_attr(
-                    SvgDiagnosticKind::LimitExceeded,
-                    "path",
-                    "d",
-                    format!(
-                        "SVG path exceeds {} command limit",
-                        limits.max_path_commands
-                    ),
-                ));
-            }
-        } else if !matches!(
-            b,
-            b'0'..=b'9' | b'e' | b'E' | b'.' | b'+' | b'-' | b',' | b' ' | b'\t' | b'\r' | b'\n'
-        ) {
-            return Err(SvgDiagnostic::on_attr(
-                SvgDiagnosticKind::InvalidValue,
-                "path",
-                "d",
-                "invalid character in SVG path d attribute",
-            ));
-        }
-    }
-    if commands == 0 {
-        return Err(SvgDiagnostic::on_attr(
-            SvgDiagnosticKind::InvalidValue,
-            "path",
-            "d",
-            "empty SVG path d attribute",
-        ));
-    }
-    Ok(d.trim().to_owned())
-}
-
 pub(super) fn validate_points(
     tag: &str,
     raw: &str,
@@ -495,6 +433,17 @@ pub(super) fn validate_points(
             tag,
             "points",
             format!("invalid points list on <{tag}>"),
+        ));
+    }
+    if nums
+        .iter()
+        .any(|n| !(-limits.max_coord..=limits.max_coord).contains(n))
+    {
+        return Err(SvgDiagnostic::on_attr(
+            SvgDiagnosticKind::LimitExceeded,
+            tag,
+            "points",
+            format!("points coordinate out of bounds on <{tag}>"),
         ));
     }
     Ok(fmt_num_list(&nums))
@@ -737,6 +686,8 @@ pub(super) fn parse_clock(tag: &str, attr: &str, s: &str) -> Result<f32, SvgDiag
 pub(super) fn fmt_num(v: f32) -> String {
     if v == 0.0 {
         "0".to_owned()
+    } else if v.abs() < 1e-4 {
+        format!("{v:e}")
     } else {
         format!("{v}")
     }

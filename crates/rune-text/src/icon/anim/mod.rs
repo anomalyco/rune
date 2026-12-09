@@ -188,6 +188,7 @@ impl AnimatedIcons {
         let new_bytes = plan.estimated_bytes();
         let old_bytes = self.plans.get(&icon_key).map_or(0, |e| e.plan.estimated_bytes());
         let adding_entry = !self.plans.contains_key(&icon_key);
+        let before_plans = self.plans.len();
         if (adding_entry && self.plans.len() >= MAX_CACHED_PLANS)
             || self.plan_bytes.saturating_sub(old_bytes).saturating_add(new_bytes) > PLAN_BYTES_BUDGET
         {
@@ -199,6 +200,10 @@ impl AnimatedIcons {
         if (adding_entry && self.plans.len() >= MAX_CACHED_PLANS)
             || self.plan_bytes.saturating_sub(old_bytes).saturating_add(new_bytes) > PLAN_BYTES_BUDGET
         {
+            if self.plans.len() != before_plans {
+                self.has_any = !self.plans.is_empty();
+                self.sync_gauge();
+            }
             return false;
         }
         let last_use = self.next_use();

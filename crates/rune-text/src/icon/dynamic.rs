@@ -30,10 +30,21 @@ fn alloc_owned_icon_id() -> NonZeroU64 {
     }
 }
 
+#[inline]
+fn canonical_view_bits(view: f32) -> u32 {
+    if view == 0.0 {
+        0.0f32.to_bits()
+    } else if view.is_nan() {
+        f32::NAN.to_bits()
+    } else {
+        view.to_bits()
+    }
+}
+
 fn content_hash_of(name: &str, view: f32, body: &str) -> u64 {
     let mut h = rustc_hash::FxHasher::default();
     name.hash(&mut h);
-    view.to_bits().hash(&mut h);
+    canonical_view_bits(view).hash(&mut h);
     body.hash(&mut h);
     h.finish()
 }
@@ -242,7 +253,7 @@ impl OwnedIcon {
     #[inline]
     pub(crate) fn same_content(&self, other: &Self) -> bool {
         self.0.content_hash == other.0.content_hash
-            && self.0.view.to_bits() == other.0.view.to_bits()
+            && canonical_view_bits(self.0.view) == canonical_view_bits(other.0.view)
             && self.0.name.as_ref() == other.0.name.as_ref()
             && self.0.body.as_ref() == other.0.body.as_ref()
     }
@@ -265,7 +276,7 @@ impl Clone for IconSource {
     #[inline]
     fn clone(&self) -> Self {
         match self {
-            Self::Static(ic) => Self::Static(*ic),
+            Self::Static(ic) => Self::Static(ic),
             Self::Dynamic(owned) => Self::Dynamic(owned.clone()),
         }
     }
@@ -290,7 +301,7 @@ impl From<&'static Icon> for IconSource {
 impl From<&&'static Icon> for IconSource {
     #[inline]
     fn from(icon: &&'static Icon) -> Self {
-        Self::Static(*icon)
+        Self::Static(icon)
     }
 }
 

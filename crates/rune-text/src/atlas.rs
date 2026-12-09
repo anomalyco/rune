@@ -538,8 +538,6 @@ impl Atlas {
         self.outlines.release();
     }
 
-
-
     pub(super) fn page_gen(&self, page: u16) -> u64 {
         if page == 0 {
             self.page0_gen

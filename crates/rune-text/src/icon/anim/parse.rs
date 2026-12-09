@@ -3,7 +3,7 @@
 //! Enforces hard caps BEFORE allocating on every untrusted input dimension (body length, nesting
 //! depth, element count, shape count, opacity-layer count, animation track count, path bytes &
 //! commands, polyline points, keyframes, transform ops, clock ranges, and coordinate bounds).
-//! Shared cap numbers match OpenCode Desktop's SVG sanitizer (`opencode-plugin-runtime::svg`).
+//! Shared cap numbers are sourced directly from `rune_image::SvgLimits`.
 
 use zeno::{Cap, Fill, Join, Transform};
 

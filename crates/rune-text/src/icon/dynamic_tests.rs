@@ -336,3 +336,42 @@ fn text_system_dynamic_icons_skip_disk_mask_cache_and_bound_derived_caches() {
         assert!(text.remove_dynamic_icon(cid).is_some());
     }
 }
+#[test]
+fn cross_cache_ids_do_not_collide_and_zero_nan_view_bits_canonicalize() {
+    let mut cache_a = DynamicIconCache::default();
+    let mut cache_b = DynamicIconCache::default();
+    let id_a = cache_a
+        .register_parts("icon", 16.0, CHECK_BODY)
+        .expect("insert a");
+    let id_b = cache_b
+        .register_parts("icon", 16.0, CHECK_BODY)
+        .expect("insert b");
+    assert_eq!(id_a.slot(), 0);
+    assert_eq!(id_b.slot(), 0);
+    assert_ne!(id_a.generation(), id_b.generation());
+    assert!(
+        cache_b.get(id_a).is_none(),
+        "window A id must never resolve in window B cache"
+    );
+    assert!(cache_b.remove(id_a).is_none());
+    assert!(cache_a.contains(id_a));
+
+    // -0.0 and +0.0 deduplicate identically, as do distinct NaN bit patterns.
+    let neg_zero = cache_a
+        .register_parts("z", -0.0, CHECK_BODY)
+        .expect("insert -0.0");
+    let pos_zero = cache_a
+        .register_parts("z", 0.0, CHECK_BODY)
+        .expect("dedup +0.0");
+    assert_eq!(neg_zero, pos_zero);
+
+    let nan1 = f32::from_bits(0x7fc0_0001);
+    let nan2 = f32::from_bits(0x7fc0_0002);
+    let n1 = cache_a
+        .register_parts("nan", nan1, CHECK_BODY)
+        .expect("insert nan1");
+    let n2 = cache_a
+        .register_parts("nan", nan2, CHECK_BODY)
+        .expect("dedup nan2");
+    assert_eq!(n1, n2);
+}

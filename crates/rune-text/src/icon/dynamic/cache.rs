@@ -5,6 +5,7 @@
 use std::fmt;
 use std::num::NonZeroU64;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use rune_core::HashMap as FxHashMap;
 use rune_image::{SvgDiagnostic, SvgLimits};
@@ -13,6 +14,9 @@ use super::OwnedIcon;
 
 pub(super) static DYNAMIC_ICONS_GAUGE: procwatch::Gauge =
     procwatch::Gauge::heap("rune.text.dynamic_icons");
+/// Process-wide strictly monotonic generation counter so IDs minted by one `DynamicIconCache`
+/// can never alias a slot in another cache (for example, across windows).
+static NEXT_CACHE_GEN: AtomicU64 = AtomicU64::new(1);
 
 /// Generation-fenced handle identifying an entry inside a [`DynamicIconCache`].
 ///
@@ -136,7 +140,6 @@ pub struct DynamicIconCache {
     by_content: FxHashMap<u64, Vec<u32>>,
     live: usize,
     bytes: usize,
-    next_gen: u64,
     evictions: u64,
     lease: procwatch::Lease,
 }
@@ -159,7 +162,6 @@ impl DynamicIconCache {
             by_content: FxHashMap::default(),
             live: 0,
             bytes: 0,
-            next_gen: 1,
             evictions: 0,
             lease: procwatch::Lease::empty(&DYNAMIC_ICONS_GAUGE),
         }
@@ -285,7 +287,7 @@ impl DynamicIconCache {
                 on_evict(removed.id());
             }
         }
-        let generation = self.alloc_generation();
+        let generation = Self::alloc_generation();
         let entry = CacheEntry {
             generation,
             icon,
@@ -467,10 +469,9 @@ impl DynamicIconCache {
         self.sync_gauge();
     }
 
-    fn alloc_generation(&mut self) -> NonZeroU64 {
+    fn alloc_generation() -> NonZeroU64 {
         loop {
-            let g = self.next_gen;
-            self.next_gen = self.next_gen.wrapping_add(1);
+            let g = NEXT_CACHE_GEN.fetch_add(1, Ordering::Relaxed);
             if let Some(nz) = NonZeroU64::new(g) {
                 return nz;
             }

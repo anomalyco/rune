@@ -358,3 +358,248 @@ fn enforces_hard_limits_and_custom_limits() {
         SvgDiagnosticKind::LimitExceeded
     );
 }
+#[test]
+fn inline_style_overrides_presentation_attrs_without_duplicates_and_last_decl_wins() {
+    // Shape: style before fill, fill before style, and duplicate declarations inside style.
+    let style_first = admit_icon_svg(
+        r##"<svg viewBox="0 0 16 16"><path d="M0 0h9" style="fill:#f00" fill="#0f0"/></svg>"##,
+    )
+    .expect("style before presentation attr");
+    assert_eq!(
+        style_first.body.matches("fill=").count(),
+        1,
+        "body: {}",
+        style_first.body
+    );
+    assert!(
+        style_first.body.contains(r##"fill="#f00""##),
+        "style must beat fill: {}",
+        style_first.body
+    );
+    let rewrapped = format!(r#"<svg viewBox="0 0 16 16">{}</svg>"#, style_first.body);
+    assert_eq!(
+        admit_icon_svg(&rewrapped)
+            .expect("re-sanitize idempotent")
+            .body,
+        style_first.body
+    );
+
+    let attr_first = admit_icon_svg(
+        r##"<svg viewBox="0 0 16 16"><path d="M0 0h9" fill="#0f0" style="fill:#f00"/></svg>"##,
+    )
+    .expect("presentation attr before style");
+    assert_eq!(attr_first.body, style_first.body);
+
+    let last_wins = admit_icon_svg(
+        r##"<svg viewBox="0 0 16 16"><path d="M0 0h9" style="fill:#f00;fill:#0f0"/></svg>"##,
+    )
+    .expect("duplicate style declaration");
+    assert_eq!(last_wins.body.matches("fill=").count(), 1);
+    assert!(
+        last_wins.body.contains(r##"fill="#0f0""##),
+        "last decl must win: {}",
+        last_wins.body
+    );
+
+    // `display:inline` inside style cancels an earlier `display="none"` presentation attr.
+    let disp = admit_icon_svg(
+        r#"<svg viewBox="0 0 16 16"><path d="M0 0h9" display="none" style="display:inline"/></svg>"#,
+    )
+    .expect("style display:inline overrides display=none");
+    assert!(!disp.body.contains("display="), "body: {}", disp.body);
+
+    // Root <svg> and <g> obey the exact same precedence regardless of attr order.
+    let root_a = admit_icon_svg(
+        r##"<svg viewBox="0 0 16 16" style="fill:#111" fill="#222"><path d="M0 0h4"/></svg>"##,
+    )
+    .expect("root style before fill");
+    let root_b = admit_icon_svg(
+        r##"<svg viewBox="0 0 16 16" fill="#222" style="fill:#111"><path d="M0 0h4"/></svg>"##,
+    )
+    .expect("root fill before style");
+    assert_eq!(root_a.body, root_b.body);
+    assert_eq!(root_a.body.matches("fill=").count(), 1);
+    assert!(root_a.body.contains(r##"fill="#111""##));
+    let root_re = format!(r#"<svg viewBox="0 0 16 16">{}</svg>"#, root_a.body);
+    assert_eq!(
+        admit_icon_svg(&root_re).expect("root re-sanitize").body,
+        root_a.body
+    );
+
+    let grp_a = admit_icon_svg(
+        r##"<svg viewBox="0 0 16 16"><g style="stroke:#abc;stroke:#def" stroke="#000"><path d="M0 0h4"/></g></svg>"##,
+    )
+    .expect("group style before stroke");
+    let grp_b = admit_icon_svg(
+        r##"<svg viewBox="0 0 16 16"><g stroke="#000" style="stroke:#abc;stroke:#def"><path d="M0 0h4"/></g></svg>"##,
+    )
+    .expect("group stroke before style");
+    assert_eq!(grp_a.body, grp_b.body);
+    assert_eq!(grp_a.body.matches("stroke=").count(), 1);
+    assert!(grp_a.body.contains(r##"stroke="#def""##));
+}
+
+#[test]
+fn validates_path_coordinates_relative_accumulation_arc_flags_implicit_segments_and_points() {
+    // Valid compact SVG path forms: adjacent arc flags, sign runs, adjacent decimals, implicit L.
+    assert!(
+        admit_icon_svg(r#"<svg viewBox="0 0 16 16"><path d="M0 0 a 5 5 0 015 5"/></svg>"#).is_ok()
+    );
+    assert!(admit_icon_svg(r#"<svg viewBox="0 0 16 16"><path d="M.5.5L1-2 3 4z"/></svg>"#).is_ok());
+
+    // Extreme and non-finite path coordinates rejected.
+    let huge = admit_icon_svg(r#"<svg viewBox="0 0 16 16"><path d="M0 0 L9e9 0"/></svg>"#)
+        .expect_err("9e9 rejected");
+    assert_eq!(huge.kind, SvgDiagnosticKind::LimitExceeded);
+
+    let inf = admit_icon_svg(r#"<svg viewBox="0 0 16 16"><path d="M0 0 L1e9999999999 0"/></svg>"#)
+        .expect_err("1e9999999999 rejected");
+    assert_eq!(inf.kind, SvgDiagnosticKind::LimitExceeded);
+
+    // Accumulated relative path positions exceeding ±max_coord rejected.
+    let accum =
+        admit_icon_svg(r#"<svg viewBox="0 0 16 16"><path d="M0 0 l 3000 0 l 3000 0"/></svg>"#)
+            .expect_err("accumulated relative overflow rejected");
+    assert_eq!(accum.kind, SvgDiagnosticKind::LimitExceeded);
+
+    // Control points exceeding ±max_coord rejected.
+    let ctrl =
+        admit_icon_svg(r#"<svg viewBox="0 0 16 16"><path d="M2000 0 c 3000 0 0 0 1 0"/></svg>"#)
+            .expect_err("cubic control point overflow rejected");
+    assert_eq!(ctrl.kind, SvgDiagnosticKind::LimitExceeded);
+
+    // Implicit repeated segments count toward max_path_commands.
+    let tight = SvgLimits {
+        max_path_commands: 3,
+        ..SvgLimits::DEFAULT_ICON
+    };
+    let implicit_over = sanitize_svg(
+        r#"<svg viewBox="0 0 16 16"><path d="M0 0 1 1 2 2 3 3"/></svg>"#,
+        &tight,
+    )
+    .expect_err("4 implicit segments exceed cap 3");
+    assert_eq!(implicit_over.kind, SvgDiagnosticKind::LimitExceeded);
+
+    // Malformed path syntax rejected.
+    for bad in [
+        r#"<svg viewBox="0 0 16 16"><path d="L1 1"/></svg>"#,
+        r#"<svg viewBox="0 0 16 16"><path d="M0 0 a 5 5 0 2 0 5 5"/></svg>"#,
+        r#"<svg viewBox="0 0 16 16"><path d="M0 0 Z 1 1"/></svg>"#,
+        r#"<svg viewBox="0 0 16 16"><path d="M0 0 L1e 2"/></svg>"#,
+    ] {
+        assert!(admit_icon_svg(bad).is_err(), "expected rejection for {bad}");
+    }
+
+    // Polyline/polygon points coordinate cap enforced.
+    let pts = admit_icon_svg(r#"<svg viewBox="0 0 16 16"><polyline points="1e38 0 1 1"/></svg>"#)
+        .expect_err("points 1e38 rejected");
+    assert_eq!(pts.kind, SvgDiagnosticKind::LimitExceeded);
+}
+
+#[test]
+fn validates_metadata_attrs_nesting_wrapper_limits_output_cap_and_strict_scanner() {
+    // B3: <title> and <desc> fail closed on forbidden or disallowed attributes.
+    let title_xss = admit_icon_svg(
+        r#"<svg viewBox="0 0 16 16"><title onclick="alert(1)" xlink:href="javascript:alert(1)">t</title><path d="M0 0"/></svg>"#,
+    )
+    .expect_err("title onclick rejected");
+    assert_eq!(title_xss.kind, SvgDiagnosticKind::DisallowedAttribute);
+
+    let desc_bad = admit_icon_svg(
+        r#"<svg viewBox="0 0 16 16"><desc unknown="x">d</desc><path d="M0 0"/></svg>"#,
+    )
+    .expect_err("desc unknown attr rejected");
+    assert_eq!(desc_bad.kind, SvgDiagnosticKind::DisallowedAttribute);
+
+    assert!(
+        admit_icon_svg(
+            r#"<svg viewBox="0 0 16 16"><title id="t" lang="en" data-k="v">ok</title><path d="M0 0"/></svg>"#,
+        )
+        .is_ok()
+    );
+
+    // #6: Tiny floats stay compact in scientific notation and max_output_bytes is enforced.
+    let tiny =
+        admit_icon_svg(r#"<svg viewBox="0 0 16 16"><circle cx="1e-40" cy="0" r="1"/></svg>"#)
+            .expect("tiny float admitted");
+    assert!(
+        tiny.body.len() < 80,
+        "1e-40 must not expand to 40+ zeros: {}",
+        tiny.body
+    );
+
+    let tiny_out = SvgLimits {
+        max_output_bytes: 16,
+        ..SvgLimits::DEFAULT_ICON
+    };
+    let over_out = sanitize_svg(
+        r#"<svg viewBox="0 0 16 16"><rect x="1" y="1" width="10" height="10"/></svg>"#,
+        &tiny_out,
+    )
+    .expect_err("output byte cap enforced");
+    assert_eq!(over_out.kind, SvgDiagnosticKind::LimitExceeded);
+
+    // #7: viewBox centering overflow rejected.
+    let vb_over = admit_icon_svg(r#"<svg viewBox="-4000 0 100 4000"><path d="M0 0"/></svg>"#)
+        .expect_err("centering tx = 4000 + 1950 > 4096 rejected");
+    assert_eq!(vb_over.kind, SvgDiagnosticKind::LimitExceeded);
+
+    // #7: Wrapper <g> counts toward max_depth and root opacity < 1 counts toward max_layers.
+    let depth_lim = SvgLimits {
+        max_depth: 2,
+        ..SvgLimits::DEFAULT_ICON
+    };
+    assert_eq!(
+        sanitize_svg(
+            r#"<svg viewBox="0 0 16 16" fill="none"><g><path d="M0 0"/></g></svg>"#,
+            &depth_lim,
+        )
+        .unwrap_err()
+        .kind,
+        SvgDiagnosticKind::LimitExceeded
+    );
+    let layer_lim = SvgLimits {
+        max_layers: 1,
+        ..SvgLimits::DEFAULT_ICON
+    };
+    assert_eq!(
+        sanitize_svg(
+            r#"<svg viewBox="0 0 16 16" opacity="0.5"><g opacity="0.5"><path d="M0 0"/></g></svg>"#,
+            &layer_lim,
+        )
+        .unwrap_err()
+        .kind,
+        SvgDiagnosticKind::LimitExceeded
+    );
+
+    // #7: Invalid child elements inside shapes and animations rejected.
+    assert_eq!(
+        admit_icon_svg(r#"<svg viewBox="0 0 16 16"><path d="M0 0"><rect x="0" y="0" width="2" height="2"/></path></svg>"#)
+            .unwrap_err()
+            .kind,
+        SvgDiagnosticKind::DisallowedElement
+    );
+    assert_eq!(
+        admit_icon_svg(r#"<svg viewBox="0 0 16 16"><path d="M0 0"><animate attributeName="opacity" to="0" dur="1s"><rect x="0" y="0" width="1" height="1"/></animate></path></svg>"#)
+            .unwrap_err()
+            .kind,
+        SvgDiagnosticKind::DisallowedElement
+    );
+
+    // #7: Comments cannot split tag names or sit inside tags/attrs; attrs need whitespace.
+    for bad in [
+        r#"<svg viewBox="0 0 16 16"><pa<!-- x -->th d="M0 0"/></svg>"#,
+        r#"<svg viewBox="0 0 16 16"><path <!-- x --> d="M0 0"/></svg>"#,
+        r#"<svg viewBox="0 0 16 16"><path d="M0<!-- x -->0"/></svg>"#,
+        r#"<svg viewBox="0 0 16 16"><path d="M0 0"fill="none"/></svg>"#,
+    ] {
+        let Err(err) = admit_icon_svg(bad) else {
+            panic!("expected malformed rejection for {bad}");
+        };
+        assert_eq!(
+            err.kind,
+            SvgDiagnosticKind::MalformedXml,
+            "case: {bad} -> {err:?}"
+        );
+    }
+}

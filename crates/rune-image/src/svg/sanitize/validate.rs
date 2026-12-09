@@ -1,11 +1,11 @@
 #![forbid(unsafe_code)]
 //! Attribute and value validators for [`super::sanitize_svg`].
 
+use super::path::validate_path_data;
 use super::values::{
     Pres, fmt_num, fmt_num_list, parse_clock, parse_coord, parse_finite, parse_length,
-    parse_nonneg, parse_numbers, parse_root_dim, validate_dasharray, validate_path_data,
-    validate_points, validate_presentation, validate_preserve_aspect_ratio, validate_safe_style,
-    validate_transform,
+    parse_nonneg, parse_numbers, parse_root_dim, set_attr, validate_dasharray, validate_points,
+    validate_presentation, validate_preserve_aspect_ratio, validate_safe_style, validate_transform,
 };
 use super::{AnimKind, ShapeKind, SvgDiagnostic, SvgDiagnosticKind, SvgLimits};
 
@@ -82,6 +82,21 @@ fn check_forbidden_attr(tag: &str, name: &str, val: &str) -> Result<(), SvgDiagn
     Ok(())
 }
 
+fn check_svg_xmlns(tag: &str, name: &str, val: &str) -> Result<bool, SvgDiagnostic> {
+    if name != "xmlns" {
+        return Ok(false);
+    }
+    if val != "http://www.w3.org/2000/svg" {
+        return Err(SvgDiagnostic::on_attr(
+            SvgDiagnosticKind::InvalidValue,
+            tag,
+            name,
+            format!("invalid xmlns {val:?} on <{tag}>"),
+        ));
+    }
+    Ok(true)
+}
+
 pub(super) type RootMeta = (f32, f32, f32, Vec<(&'static str, String)>);
 
 pub(super) fn validate_root(
@@ -92,16 +107,9 @@ pub(super) fn validate_root(
     let mut width: Option<f32> = None;
     let mut height: Option<f32> = None;
     let mut pres = Vec::new();
+    let mut inline_style: Option<&str> = None;
     for (name, val) in attrs {
-        if *name == "xmlns" {
-            if val != "http://www.w3.org/2000/svg" {
-                return Err(SvgDiagnostic::on_attr(
-                    SvgDiagnosticKind::InvalidValue,
-                    "svg",
-                    name,
-                    format!("invalid xmlns {val:?} on <svg>"),
-                ));
-            }
+        if check_svg_xmlns("svg", name, val)? {
             continue;
         }
         if *name == "xmlns:xlink" {
@@ -201,11 +209,11 @@ pub(super) fn validate_root(
                     ));
                 }
             }
-            "style" => validate_safe_style("svg", val, &mut pres, limits)?,
+            "style" => inline_style = Some(val.as_str()),
             "id" | "class" | "role" | "aria-hidden" | "aria-label" | "focusable" | "tabindex" => {}
             _ if name.starts_with("data-") => {}
             other => match validate_presentation("svg", other, val, limits)? {
-                Pres::Emit(k, v) => pres.push((k, v)),
+                Pres::Emit(k, v) => set_attr(&mut pres, k, v),
                 Pres::Drop => {}
                 Pres::Unknown => {
                     return Err(SvgDiagnostic::on_attr(
@@ -217,6 +225,9 @@ pub(super) fn validate_root(
                 }
             },
         }
+    }
+    if let Some(style) = inline_style {
+        validate_safe_style("svg", style, &mut pres, limits)?;
     }
     let [min_x, min_y, w, h] = match (view_box, width, height) {
         (Some(vb), _, _) => vb,
@@ -232,7 +243,49 @@ pub(super) fn validate_root(
     let side = w.max(h);
     let tx = -min_x + (side - w) * 0.5;
     let ty = -min_y + (side - h) * 0.5;
+    if !side.is_finite()
+        || !tx.is_finite()
+        || !ty.is_finite()
+        || tx.abs() > limits.max_coord
+        || ty.abs() > limits.max_coord
+    {
+        return Err(SvgDiagnostic::on_attr(
+            SvgDiagnosticKind::LimitExceeded,
+            "svg",
+            "viewBox",
+            "viewBox centering translation exceeds coordinate bounds on <svg>",
+        ));
+    }
     Ok((side, tx, ty, pres))
+}
+
+/// Validates attributes on skipped metadata elements (`<title>`, `<desc>`) fail-closed.
+pub(super) fn validate_metadata(tag: &str, attrs: &[(&str, String)]) -> Result<(), SvgDiagnostic> {
+    for (name, val) in attrs {
+        if check_svg_xmlns(tag, name, val)? {
+            continue;
+        }
+        check_forbidden_attr(tag, name, val)?;
+        let allowed = matches!(
+            *name,
+            "id" | "class"
+                | "lang"
+                | "xml:lang"
+                | "xml:space"
+                | "role"
+                | "aria-hidden"
+                | "aria-label"
+        ) || name.starts_with("data-");
+        if !allowed {
+            return Err(SvgDiagnostic::on_attr(
+                SvgDiagnosticKind::DisallowedAttribute,
+                tag,
+                name,
+                format!("disallowed attribute {name:?} on <{tag}>"),
+            ));
+        }
+    }
+    Ok(())
 }
 
 pub(super) fn validate_group(
@@ -240,26 +293,19 @@ pub(super) fn validate_group(
     limits: &SvgLimits,
 ) -> Result<Vec<(&'static str, String)>, SvgDiagnostic> {
     let mut out = Vec::new();
+    let mut inline_style: Option<&str> = None;
     for (name, val) in attrs {
-        if *name == "xmlns" {
-            if val != "http://www.w3.org/2000/svg" {
-                return Err(SvgDiagnostic::on_attr(
-                    SvgDiagnosticKind::InvalidValue,
-                    "g",
-                    name,
-                    format!("invalid xmlns {val:?} on <g>"),
-                ));
-            }
+        if check_svg_xmlns("g", name, val)? {
             continue;
         }
         check_forbidden_attr("g", name, val)?;
         match *name {
-            "transform" => out.push(("transform", validate_transform("g", val, limits)?)),
-            "style" => validate_safe_style("g", val, &mut out, limits)?,
+            "transform" => set_attr(&mut out, "transform", validate_transform("g", val, limits)?),
+            "style" => inline_style = Some(val.as_str()),
             "id" | "class" | "role" | "aria-hidden" | "aria-label" => {}
             _ if name.starts_with("data-") => {}
             other => match validate_presentation("g", other, val, limits)? {
-                Pres::Emit(k, v) => out.push((k, v)),
+                Pres::Emit(k, v) => set_attr(&mut out, k, v),
                 Pres::Drop => {}
                 Pres::Unknown => {
                     return Err(SvgDiagnostic::on_attr(
@@ -271,6 +317,9 @@ pub(super) fn validate_group(
                 }
             },
         }
+    }
+    if let Some(style) = inline_style {
+        validate_safe_style("g", style, &mut out, limits)?;
     }
     Ok(out)
 }
@@ -284,16 +333,9 @@ pub(super) fn validate_shape(
     let mut out = Vec::new();
     let mut has_d = false;
     let mut has_points = false;
+    let mut inline_style: Option<&str> = None;
     for (name, val) in attrs {
-        if *name == "xmlns" {
-            if val != "http://www.w3.org/2000/svg" {
-                return Err(SvgDiagnostic::on_attr(
-                    SvgDiagnosticKind::InvalidValue,
-                    tag,
-                    name,
-                    format!("invalid xmlns {val:?} on <{tag}>"),
-                ));
-            }
+        if check_svg_xmlns(tag, name, val)? {
             continue;
         }
         check_forbidden_attr(tag, name, val)?;
@@ -365,11 +407,11 @@ pub(super) fn validate_shape(
                     ));
                 }
             }
-            (_, "style") => validate_safe_style(tag, val, &mut out, limits)?,
+            (_, "style") => inline_style = Some(val.as_str()),
             (_, "id" | "class" | "role" | "aria-hidden" | "aria-label") => {}
             (_, n) if n.starts_with("data-") => {}
             (_, other) => match validate_presentation(tag, other, val, limits)? {
-                Pres::Emit(k, v) => out.push((k, v)),
+                Pres::Emit(k, v) => set_attr(&mut out, k, v),
                 Pres::Drop => {}
                 Pres::Unknown => {
                     return Err(SvgDiagnostic::on_attr(
@@ -381,6 +423,9 @@ pub(super) fn validate_shape(
                 }
             },
         }
+    }
+    if let Some(style) = inline_style {
+        validate_safe_style(tag, style, &mut out, limits)?;
     }
     if kind == ShapeKind::Path && !has_d {
         return Err(SvgDiagnostic::on_element(
@@ -483,7 +528,7 @@ pub(super) fn validate_anim(
                         ));
                     }
                     has_dur = true;
-                    out.push(("dur", format!("{secs}s")));
+                    out.push(("dur", format!("{}s", fmt_num(secs))));
                 }
             }
             "begin" => {
@@ -496,7 +541,7 @@ pub(super) fn validate_anim(
                         format!("begin {val:?} out of bounds on <{tag}>"),
                     ));
                 }
-                out.push(("begin", format!("{secs}s")));
+                out.push(("begin", format!("{}s", fmt_num(secs))));
             }
             "repeatCount" => {
                 let t = val.trim();
