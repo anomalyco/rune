@@ -1,7 +1,74 @@
 //! What handlers and updates ask of the window itself, carried out by `Host::shell`:
 //! minimizing it and showing the title they set.
 
+use winit::event_loop::ActiveEventLoop;
+
 use super::Host;
+use crate::window::state::{Rest, RestEvent};
+use crate::window::surface::Redraw;
+
+/// Whether a [`crate::window::rest::step`] transition from `before` to `after` emitted a
+/// [`crate::window::RestEffect`] that invoked an app rest or active-trim hook (`App::on_rest` or
+/// `App::on_active_trim`).
+///
+/// Matches every transition in `rest::step`:
+/// - `Drawing -> Idle`: `RestEffect::GiveBackUnused` (`App::on_rest`).
+/// - `Drawing | Idle -> Rested`: `RestEffect::GiveBackAll` (`App::on_rest`).
+/// - `Drawing { soft_due: prev, .. } -> Drawing { soft_due: next, .. }` with `prev != next`:
+///   `RestEffect::TrimUnused` (`App::on_active_trim`).
+/// - `Drew` transitions (`Rested | Idle -> Drawing`, or `Drawing -> Drawing` with unchanged
+///   `soft_due`) and no-op `Woke` / `Unseen` transitions return `false`.
+pub(in crate::window) fn rest_hook_ran(before: Rest, after: Rest) -> bool {
+    match (before, after) {
+        (Rest::Drawing { .. }, Rest::Idle) | (Rest::Drawing { .. } | Rest::Idle, Rest::Rested) => true,
+        (Rest::Drawing { soft_due: prev, .. }, Rest::Drawing { soft_due: next, .. }) => prev != next,
+        _ => false,
+    }
+}
+
+/// Whether a shown, drawable window already has a redraw queued after a rest or active-trim hook
+/// ran, so pending `Tx` wakes can wait for that upcoming frame instead of being scheduled now.
+///
+/// An unseen transition (`Rest::Rested`, from `RestEffect::GiveBackAll`) never defers wakes,
+/// even when a stale `Redraw::Asked` was queued before the window hid, minimized, or covered.
+pub(in crate::window) fn rest_frame_requested(rest: Rest, drawable: bool, redraw: Option<Redraw>) -> bool {
+    rest != Rest::Rested && drawable && redraw.is_some_and(|r| !matches!(r, Redraw::Idle | Redraw::Satisfied))
+}
+
+/// Narrow host seam for [`flush_rest_side_effects_core`] so unit tests exercise the exact
+/// production flush order without an OS event loop or GPU surface.
+pub(in crate::window) trait RestFlushTarget {
+    fn flush_clipboard(&mut self);
+    fn run_shell(&mut self);
+    fn publish_visible(&mut self);
+    fn is_ended(&self) -> bool;
+    fn has_frame_requested(&self) -> bool;
+    fn schedule_pending_wakes(&mut self);
+}
+
+/// Executes the post-rest `Tx` side-effect flush sequence in strict order:
+/// 1. Flush clipboard writes, clears, and reads queued by `on_rest` / `on_active_trim` before
+///    shell close or quit can tear down the window or exit the loop.
+/// 2. Run `Host::shell` for latched window, close, quit, and dialog requests.
+/// 3. Flush any follow-up clipboard requests queued synchronously by shell callbacks or a nested
+///    `RestEvent::Unseen` transition triggered while hiding the window.
+/// 4. Publish updated window visibility (`SharedCore::set_visible`).
+/// 5. Return `true` without scheduling wakes if the host finished or the event loop began exiting.
+/// 6. Otherwise, when no drawable redraw is already queued, schedule pending `Tx` wakes so
+///    `Host::wake_deadline` reflects them without waiting for an unrelated event.
+pub(in crate::window) fn flush_rest_side_effects_core(target: &mut impl RestFlushTarget) -> bool {
+    target.flush_clipboard();
+    target.run_shell();
+    target.flush_clipboard();
+    target.publish_visible();
+    if target.is_ended() {
+        return true;
+    }
+    if !target.has_frame_requested() {
+        target.schedule_pending_wakes();
+    }
+    false
+}
 
 fn minimize_ignored(what: &str) {
     if cfg!(debug_assertions) { eprintln!("rune: minimize ignored: {what} can't minimize"); }
@@ -127,6 +194,56 @@ impl Host {
         }
         #[cfg(not(target_os = "macos"))]
         let _ = (represented_change, edited_change);
+    }
+
+    /// Flushes clipboard, shell, visibility, and pending `Tx` wake side effects after a rest or
+    /// active-trim hook ran. Returns `true` if shell dispatch finished the host or began exiting
+    /// the event loop.
+    pub(in crate::window) fn flush_rest_side_effects(&mut self, event_loop: &ActiveEventLoop) -> bool {
+        struct HostRestFlush<'a, 'b> {
+            host: &'a mut Host,
+            event_loop: &'b ActiveEventLoop,
+        }
+        impl RestFlushTarget for HostRestFlush<'_, '_> {
+            fn flush_clipboard(&mut self) { self.host.clipboard.flush_core(self.host.app.rt_mut()); }
+            fn run_shell(&mut self) { self.host.shell(self.event_loop); }
+            fn publish_visible(&mut self) { self.host.publish(); }
+            fn is_ended(&self) -> bool {
+                self.host.life.finished() || self.event_loop.exiting() || crate::quit::cleanup::has_pending_quit()
+            }
+            fn has_frame_requested(&self) -> bool { self.host.rest_frame_requested(crate::time::now()) }
+            fn schedule_pending_wakes(&mut self) { self.host.app.rt_mut().schedule_pending_wakes(); }
+        }
+        flush_rest_side_effects_core(&mut HostRestFlush { host: self, event_loop })
+    }
+
+    /// Flushes `Tx` side effects if `self.rest` transitioned through a rest or active-trim hook
+    /// since `before`. Returns `true` if shell dispatch finished the host or began exiting.
+    pub(in crate::window) fn flush_rest_if_ran(&mut self, event_loop: &ActiveEventLoop, before: Rest) -> bool {
+        rest_hook_ran(before, self.rest) && self.flush_rest_side_effects(event_loop)
+    }
+
+    /// Runs [`Self::rest_step`] and flushes `Tx` side effects when a rest or active-trim hook ran.
+    /// Returns `true` if shell dispatch finished the host or began exiting.
+    pub(in crate::window) fn rest_step_and_flush(&mut self, event_loop: &ActiveEventLoop, event: RestEvent) -> bool {
+        let before = self.rest;
+        self.rest_step(event);
+        self.flush_rest_if_ran(event_loop, before)
+    }
+
+    /// Windows: runs [`Self::look`] and flushes `Tx` side effects if covering the window invoked
+    /// `App::on_rest`. Returns `true` if shell dispatch finished the host or began exiting.
+    #[cfg(target_os = "windows")]
+    pub(in crate::window) fn look_and_flush_rest(&mut self, event_loop: &ActiveEventLoop) -> bool {
+        let before = self.rest;
+        self.look();
+        self.flush_rest_if_ran(event_loop, before)
+    }
+
+    fn rest_frame_requested(&self, now: crate::time::Instant) -> bool {
+        let shown = self.shown_win();
+        let drawable = shown.is_some_and(|w| self.life.uncovered() && !w.minimized() && !w.backing_off(now));
+        rest_frame_requested(self.rest, drawable, shown.map(|w| w.redraw.get()))
     }
 }
 
