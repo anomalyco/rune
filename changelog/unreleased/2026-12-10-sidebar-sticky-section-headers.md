@@ -1,0 +1,1 @@
+- `rune-kit` / Scroll: pin `SidebarSection` headers at the top of `Sidebar` with `sticky_top(0.0)` and `ScrollFade::below_sticky`, and keep clipping rows at the pushed header's bottom in `fade_below_header` during section handoff so rows do not bleed through transparent headers (Fixes #5020).
