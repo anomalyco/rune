@@ -419,16 +419,37 @@ impl RuntimeCore {
                 let margin = f64::from(self.tree.nodes[v].scroll_edges.margin);
                 let delta = scroll_edge::reveal(0.0, at, len, view, margin);
                 if delta == 0.0 { continue; }
+                let id = self.tree.nodes[v].id;
                 let stick = self.tree.nodes[v].scroll.is_some_and(|s| s.stick_bottom);
-                let Some(st) = self.scroll.scrolls.get_mut(&self.tree.nodes[v].id) else { continue };
+                let Some((cur, max, raw, rtl)) = self.scroll.scrolls.get(&id).map(|st| {
+                    if horizontal {
+                        let raw = (st.x.offset + st.x.toward(-delta)).clamp(0.0, st.x.max);
+                        (st.x.offset, st.x.max, raw, st.x.flow == crate::el::Flow::Rtl)
+                    } else {
+                        let raw = (st.offset + delta).clamp(0.0, st.max);
+                        (st.offset, st.max, raw, false)
+                    }
+                }) else { continue };
+                let target = if (raw - cur).abs() > 1e-6 {
+                    let eff_margin = margin.min(((view - len) / 2.0).max(0.0));
+                    let (vis_lo, vis_hi) = if horizontal && rtl {
+                        (cur - at + eff_margin, cur + view - at - len - eff_margin)
+                    } else {
+                        (cur + at + len + eff_margin - view, cur + at - eff_margin)
+                    };
+                    self.snap_reveal_target(v, horizontal, raw, (vis_lo, vis_hi), max)
+                } else {
+                    cur
+                };
+                let Some(st) = self.scroll.scrolls.get_mut(&id) else { continue };
                 let moved = if horizontal {
                     let before = st.x.offset;
-                    st.x.offset = (st.x.offset + st.x.toward(-delta)).clamp(0.0, st.x.max);
+                    st.x.offset = target;
                     st.x.motion = XMotion::Rest;
                     (st.x.offset - before).abs() > 1e-6
                 } else {
                     let before = st.offset;
-                    st.offset = (st.offset + delta).clamp(0.0, st.max);
+                    st.offset = target;
                     st.land(stick);
                     let m = (st.offset - before).abs() > 1e-6;
                     scrolled |= m;

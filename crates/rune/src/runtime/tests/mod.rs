@@ -74,6 +74,7 @@ mod scroll_children;
 mod scroll_growth;
 mod scroll_hover;
 mod scroll_retarget;
+mod scroll_snap_sync;
 mod scroll_spring;
 mod secondary_drag;
 mod secure_text;

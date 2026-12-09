@@ -291,30 +291,47 @@ impl RuntimeCore {
         let stick = self.tree.nodes[s_idx].scroll.is_some_and(|s| s.stick_bottom);
         let detach = stick && released.contains(&id);
         let max = self.scroll_overflow(s_idx).max(0.0);
-        let Some(scroll) = self.scroll.scrolls.get_mut(&id) else { return (false, None) };
-        let was = first.then_some(Was { id, offset: scroll.offset, glide: scroll.glide(), viewport });
-        scroll.max = max;
-        if first {
-            if detach { scroll.release_pin(); } else { scroll.halt(); }
-        }
-        // Only test visibility on the initial mounted placement so an unmounted row temporarily
-        // brought into view on pass 0 is still centred on its measured highlight in pass 1.
-        if r.unless_visible && first && !estimated {
-            let reveal_to = scroll_edge::reveal(scroll.offset, top, height, vis_viewport, margin).clamp(0.0, scroll.max);
-            if (reveal_to - scroll.offset).abs() <= 0.5 {
-                if detach { scroll.release_pin(); }
-                self.scroll.requests.step(requests::Event::Stop { viewport: &path });
-                return (false, was);
+        let (was, cur, pinned) = {
+            let Some(scroll) = self.scroll.scrolls.get_mut(&id) else { return (false, None) };
+            let was = first.then_some(Was { id, offset: scroll.offset, glide: scroll.glide(), viewport });
+            scroll.max = max;
+            if first {
+                if detach { scroll.release_pin(); } else { scroll.halt(); }
             }
-        }
-        if first && !detach { scroll.let_down = false; }
-        let offset = place(center, scroll.offset, top, height, vis_viewport, margin).clamp(0.0, scroll.max);
+            // Only test visibility on the initial mounted placement so an unmounted row temporarily
+            // brought into view on pass 0 is still centred on its measured highlight in pass 1.
+            if r.unless_visible && first && !estimated {
+                let reveal_to = scroll_edge::reveal(scroll.offset, top, height, vis_viewport, margin).clamp(0.0, scroll.max);
+                if (reveal_to - scroll.offset).abs() <= 0.5 {
+                    if detach { scroll.release_pin(); }
+                    self.scroll.requests.step(requests::Event::Stop { viewport: &path });
+                    return (false, was);
+                }
+            }
+            if first && !detach { scroll.let_down = false; }
+            (was, scroll.offset, scroll.pinned())
+        };
+        let raw_offset = place(center, cur, top, height, vis_viewport, margin).clamp(0.0, max);
+        let offset = if estimated {
+            if let Some(scroll) = self.scroll.scrolls.get_mut(&id) {
+                scroll.snap.clear_axis(false);
+            }
+            raw_offset
+        } else if !first || (raw_offset - cur).abs() > 1e-6 {
+            let eff_margin = margin.min(((vis_viewport - height) / 2.0).max(0.0));
+            let vis_lo = top + height + eff_margin - vis_viewport;
+            let vis_hi = top - eff_margin;
+            self.snap_reveal_target(s_idx, false, raw_offset, (vis_lo, vis_hi), max)
+        } else {
+            cur
+        };
         let laid_max = (laid_end - viewport).max(0.0);
-        let laid_to = place(center, scroll.offset, laid_top, laid_h, vis_viewport, margin).clamp(0.0, laid_max);
-        let at_end = !detach && stick && (scroll.pinned() || offset >= scroll.max - 0.5) && laid_to >= laid_max - 0.5;
+        let laid_to = place(center, cur, laid_top, laid_h, vis_viewport, margin).clamp(0.0, laid_max);
+        let at_end = !detach && stick && (pinned || offset >= max - 0.5) && laid_to >= laid_max - 0.5;
         let effects = self.scroll.requests.step(requests::Event::Place { first, scope, key, highlight,
-            viewport: &path, center, detach, at_end, from: scroll.offset, to: offset });
+            viewport: &path, center, detach, at_end, from: cur, to: offset });
         let Some(effect) = effects.into_iter().next() else { return (false, was) };
+        let Some(scroll) = self.scroll.scrolls.get_mut(&id) else { return (false, was) };
         match effect {
             requests::Effect::Move(to) => {
                 let before = scroll.offset;
