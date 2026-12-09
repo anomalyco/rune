@@ -577,7 +577,12 @@ impl RuntimeCore {
     fn touch_move(&mut self, app: &dyn ViewDriver, id: u64, x: f32, y: f32, time: f64) {
         let runtime_now = self.input_clock();
         self.pointer.touch.event_time = Some(time);
-        if self.pointer.gesture_arena.has_contact(id) && self.arena_pointer_move(app, id, (x, y), time, true) { self.pointer.touch.event_time = None; return; }
+        if self.pointer.gesture_arena.has_contact(id)
+            && self.arena_pointer_move(app, id, (x, y), time, true)
+        {
+            self.pointer.touch.event_time = None;
+            return;
+        }
         if self.pointer.touch.state.single().is_some_and(|f| f.id == id)
             && let Some(held) = self.pointer.press.held_mut().filter(|h| h.touch)
         {
@@ -616,8 +621,13 @@ impl RuntimeCore {
     }
 
     fn touch_up_inner(&mut self, app: &dyn ViewDriver, id: u64, x: f32, y: f32, time: f64, cancelled: bool) {
-        if self.pointer.gesture_arena.has_contact(id) && self.arena_pointer_up(app, id, (x, y), time, true, cancelled) { return; }
-        let effects = step_touch(&mut self.pointer.touch.state, TouchInput::End { id, pos: (x, y), time, cancelled }); self.apply_touch_effects(app, effects);
+        if self.pointer.gesture_arena.has_contact(id)
+            && self.arena_pointer_up(app, id, (x, y), time, true, cancelled)
+        {
+            return;
+        }
+        let effects = step_touch(&mut self.pointer.touch.state, TouchInput::End { id, pos: (x, y), time, cancelled });
+        self.apply_touch_effects(app, effects);
     }
 
     /// A finger still within the slop when its long press is due: under `DirectTimer` it fires

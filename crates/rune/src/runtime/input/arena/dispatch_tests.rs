@@ -5,13 +5,13 @@ use std::time::Duration;
 
 use crate::states::{StateAccess, States};
 use crate::{
-    ArenaMemberId, ArenaOutput, Cx, Drag, El, Env, GestureArenaHandler, GesturePhase, Phase,
-    RecognizerOutput, Runtime, ScrollSpec, TouchPhase, Tx, col, el,
+    ArenaOutput, Cx, Drag, El, Env, GestureArenaHandler, GesturePhase, Phase, RecognizerOutput,
+    Runtime, ScrollSpec, TouchPhase, Tx, col, el,
 };
 
 use super::{
-    DEFAULT_DOUBLE_TAP_INTERVAL, DEFAULT_LONG_PRESS_DELAY, DoubleTapRecognizer, LongPressRecognizer,
-    PanRecognizer, PinchRotateRecognizer, TapRecognizer,
+    ArenaMemberId, DEFAULT_DOUBLE_TAP_INTERVAL, DEFAULT_LONG_PRESS_DELAY, DoubleTapRecognizer,
+    LongPressRecognizer, PanRecognizer, PinchRotateRecognizer, TapRecognizer,
 };
 
 fn approx(a: f32, b: f32) -> bool {
@@ -661,4 +661,126 @@ fn unmount_hidden_disabled_inert_and_modal_cancel_active_arena_cleanly() {
             "transition {transition:?} must not fire stale Tap"
         );
     }
+}
+
+#[test]
+fn commit_time_sole_survivor_promotion_cancels_legacy_drag_and_scroll() {
+    // 1. Mouse: unmounting an inner pending contender promotes outer's PanRecognizer during commit
+    // and cancels legacy on_drag immediately so drag and arena pan never run concurrently.
+    struct DragState {
+        show_inner: bool,
+        pan_phases: Vec<(GesturePhase, bool)>,
+        legacy_drag_phases: Vec<(Phase, bool)>,
+    }
+
+    fn drag_view(s: &DragState, _: &mut Cx<DragState>) -> El {
+        let mut outer = el()
+            .key("outer")
+            .size(200.0, 200.0)
+            .on_drag(|s: &mut DragState, d: &mut Drag, _| {
+                s.legacy_drag_phases.push((d.phase, d.cancelled()));
+            })
+            .on_gesture_arena(
+                |arena| {
+                    arena.add(PanRecognizer::new());
+                },
+                |s: &mut DragState, out, _| {
+                    if let RecognizerOutput::Pan { phase, cancelled, .. } = out.output {
+                        s.pan_phases.push((phase, cancelled));
+                    }
+                },
+            );
+        if s.show_inner {
+            outer = outer.child(el().key("inner").size(200.0, 200.0).on_gesture_arena(
+                |arena| {
+                    arena.add(TapRecognizer::exclusive());
+                },
+                |_: &mut DragState, _, _| {},
+            ));
+        }
+        outer
+    }
+
+    let mut rt = Runtime::new(
+        DragState { show_inner: true, pan_phases: Vec::new(), legacy_drag_phases: Vec::new() },
+        drag_view,
+        (200.0, 200.0),
+        Env::new(true, 1.0),
+    );
+    rt.frame(0.0);
+    rt.pointer_down(100.0, 100.0);
+    // Commit removes inner while pointer is still held -> promotes outer PanRecognizer and
+    // cancels legacy on_drag immediately.
+    rt.update(|s, _| s.show_inner = false);
+    rt.frame(0.0);
+    rt.pointer_move(140.0, 100.0);
+    rt.pointer_up(140.0, 100.0);
+    rt.frame(0.0);
+
+    assert_eq!(
+        rt.state.legacy_drag_phases,
+        vec![(Phase::Down, false), (Phase::Up, true)],
+        "promoted arena survivor must cancel legacy on_drag before any Move runs"
+    );
+    assert!(rt.state.pan_phases.iter().any(|&(p, c)| p == GesturePhase::Began && !c));
+    assert!(rt.state.pan_phases.iter().any(|&(p, c)| p == GesturePhase::Moved && !c));
+    assert_eq!(rt.state.pan_phases.last(), Some(&(GesturePhase::Ended, false)));
+
+    // 2. Touch + ScrollView: unmounting inner contender promotes outer PanRecognizer and cancels
+    // legacy touch scroll so vertical drag streams only to the promoted arena pan.
+    struct ScrollState {
+        show_inner: bool,
+        pan_phases: Vec<(GesturePhase, bool)>,
+    }
+
+    fn scroll_view(s: &ScrollState, _: &mut Cx<ScrollState>) -> El {
+        let mut content = el().key("content").w_full().h(800.0).on_gesture_arena(
+            |arena| {
+                arena.add(PanRecognizer::new());
+            },
+            |s: &mut ScrollState, out, _| {
+                if let RecognizerOutput::Pan { phase, cancelled, .. } = out.output {
+                    s.pan_phases.push((phase, cancelled));
+                }
+            },
+        );
+        if s.show_inner {
+            content = content.child(el().key("inner").w_full().h(800.0).on_gesture_arena(
+                |arena| {
+                    arena.add(TapRecognizer::exclusive());
+                },
+                |_: &mut ScrollState, _, _| {},
+            ));
+        }
+        col()
+            .key("list")
+            .size(200.0, 200.0)
+            .scroll(ScrollSpec { stick_bottom: false })
+            .child(content)
+    }
+
+    let mut rt_scroll = Runtime::new(
+        ScrollState { show_inner: true, pan_phases: Vec::new() },
+        scroll_view,
+        (200.0, 200.0),
+        Env::new(true, 1.0),
+    );
+    rt_scroll.frame(0.0);
+    rt_scroll.touch(1, TouchPhase::Started, 100.0, 150.0, 0.0);
+    rt_scroll.update(|s, _| s.show_inner = false);
+    rt_scroll.frame(0.0);
+    rt_scroll.touch(1, TouchPhase::Moved, 100.0, 90.0, 0.02);
+    rt_scroll.touch(1, TouchPhase::Moved, 100.0, 50.0, 0.04);
+    rt_scroll.touch(1, TouchPhase::Ended, 100.0, 50.0, 0.06);
+    rt_scroll.frame(1.0 / 60.0);
+
+    assert!(rt_scroll.state.pan_phases.iter().any(|&(p, c)| p == GesturePhase::Began && !c));
+    assert!(rt_scroll.state.pan_phases.iter().any(|&(p, c)| p == GesturePhase::Moved && !c));
+    assert_eq!(rt_scroll.state.pan_phases.last(), Some(&(GesturePhase::Ended, false)));
+    assert!(
+        scroll_offset(&rt_scroll, "list").abs() < 0.01,
+        "promoted arena survivor must cancel legacy ScrollView pan; offset was {}",
+        scroll_offset(&rt_scroll, "list")
+    );
+    assert!(!rt_scroll.touching());
 }

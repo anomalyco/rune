@@ -96,8 +96,6 @@ impl ActiveArena {
             .collect()
     }
 
-
-
     #[inline]
     fn map_time(&mut self, time: f64, touch: bool, fallback_clock: f64) -> f64 {
         if !touch {
@@ -206,6 +204,13 @@ impl capture::PointerState {
     #[inline]
     pub(in crate::runtime) fn gesture_arena_deadline(&self) -> Option<f64> {
         self.gesture_arena.next_deadline()
+    }
+
+    /// Suppresses any remaining non-cancelled queued arena outputs after an in-frame
+    /// `Tx::cancel_pointer()`.
+    #[inline]
+    pub(in crate::runtime) fn mark_gesture_arena_cancelled_through(&mut self) {
+        self.gesture_arena.mark_cancelled_through();
     }
 }
 
@@ -638,6 +643,9 @@ impl RuntimeCore {
                 // A held contender (e.g. DoubleTapRecognizer) rejected a second press that turned
                 // into a drag, promoting the prior tap; keep legacy dispatch alive for this drag.
                 if active.arena.state() == ArenaState::Resolved {
+                    // Deliberately drop `active` without restoring `self.pointer.gesture_arena.active`:
+                    // the earlier tap already resolved and queued its output, so keeping it alive while
+                    // the new press is still down would intercept that press's legacy drag/scroll.
                     return false;
                 }
             } else {
@@ -690,7 +698,7 @@ impl RuntimeCore {
     /// After a commit: refreshes live `on_gesture_arena` handlers and cancels or rejects any
     /// participant that unmounted, started exiting, turned inert or hidden, became disabled, was
     /// occluded by a modal, or dropped its `on_gesture_arena` handler.
-    pub(in crate::runtime) fn sync_held_gesture_arena(&mut self) {
+    pub(in crate::runtime) fn sync_held_gesture_arena(&mut self, app: &dyn ViewDriver) {
         let Some(mut active) = self.pointer.gesture_arena.active.take() else {
             return;
         };
@@ -723,9 +731,27 @@ impl RuntimeCore {
             return;
         }
 
+        let had_winners = !active.arena.winners().is_empty();
         for id in dead_pending {
             let out = active.arena.resolve(id, ArenaDecision::Reject);
             self.queue_arena_outputs(&mut active, out, false);
+        }
+
+        let newly_accepted = !had_winners && !active.arena.winners().is_empty();
+        if newly_accepted && !active.arena.contacts().is_empty() {
+            if !active.held_contenders.is_empty()
+                && !active.held_contenders.iter().any(|id| active.arena.winners().contains(id))
+            {
+                // Rejecting a dead held contender promoted a prior non-holder (e.g. an earlier
+                // tap); keep legacy dispatch alive for the live contact and deliberately drop the
+                // resolved arena so it does not linger over this press.
+                if active.arena.state() == ArenaState::Resolved {
+                    return;
+                }
+            } else {
+                active.legacy_suppressed = true;
+                self.cancel_legacy_for_arena(app);
+            }
         }
 
         if !active.is_finished() {

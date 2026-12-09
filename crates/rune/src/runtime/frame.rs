@@ -683,7 +683,7 @@ impl RuntimeCore {
         let had_drag = self.pointer.press_held().is_some_and(|h| h.drag_handler.is_some());
         let start = self.frame.queue.len();
         self.cancel_pointer();
-        self.pointer.gesture_arena.mark_cancelled_through();
+        self.pointer.mark_gesture_arena_cancelled_through();
         let queued = self.frame.queue.split_off(start);
         for q in queued {
             let _input = crate::input::time::scope(q.at);

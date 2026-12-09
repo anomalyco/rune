@@ -163,11 +163,11 @@ impl RuntimeCore {
     /// or stopped dragging ends with a cancelled `Phase::Up` (unless it lives inside an unmounted
     /// virtual row that is still present in a live virtual list); one that stayed live refreshes
     /// its fallback handler from the new view.
-    pub(in crate::runtime) fn sync_held_drag(&mut self) {
+    pub(in crate::runtime) fn sync_held_drag(&mut self, app: &dyn ViewDriver) {
         self.sync_held_raw_touches();
         self.sync_held_edge_drag();
         self.sync_long_press();
-        self.sync_held_gesture_arena();
+        self.sync_held_gesture_arena(app);
         let Some((path, button)) = self.pointer.press.held()
             .filter(|h| h.drag_handler.is_some())
             .map(|h| (h.path.clone(), h.button))
