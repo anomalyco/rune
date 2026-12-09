@@ -25,9 +25,14 @@ use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows_sys::Win32::Graphics::Gdi::{BeginPaint, EndPaint, InvalidateRect, PAINTSTRUCT, UpdateWindow};
 use windows_sys::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    IsWindow, KillTimer, NCCALCSIZE_PARAMS, SWP_NOACTIVATE, SWP_NOZORDER, SetTimer, SetWindowPos,
-    WM_DPICHANGED, WM_ENTERSIZEMOVE, WM_ERASEBKGND, WM_EXITSIZEMOVE, WM_NCCALCSIZE, WM_NCDESTROY,
-    WM_PAINT, WM_TIMER, WVR_VALIDRECTS,
+    IsWindow, KillTimer, NCCALCSIZE_PARAMS, SC_MOVE, SC_SIZE, SWP_NOACTIVATE, SWP_NOZORDER,
+    SetTimer, SetWindowPos, WM_DPICHANGED, WM_ENTERSIZEMOVE, WM_ERASEBKGND, WM_EXITSIZEMOVE,
+    WM_NCCALCSIZE, WM_NCDESTROY, WM_PAINT, WM_SYSCOMMAND, WM_TIMER, WVR_VALIDRECTS,
+};
+
+const _: () = {
+    assert!(crate::window::win32_syscommand_is_size(SC_SIZE as usize));
+    assert!(!crate::window::win32_syscommand_is_size(SC_MOVE as usize));
 };
 
 use crate::machine::Effects;
@@ -270,13 +275,7 @@ pub(crate) fn step_modal_tick(
     }
 }
 
-/// Pending modal size-move edge transitions captured by the Win32 subclass.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub(crate) struct ResizeSyncSignal {
-    pub entered: bool,
-    pub exited: bool,
-    pub destroyed: bool,
-}
+pub(crate) use crate::window::Win32ResizeSyncSignal as ResizeSyncSignal;
 
 struct ModalEntry {
     hwnd: usize,
@@ -286,10 +285,7 @@ struct ModalEntry {
 struct SyncEntry {
     hwnd: usize,
     wake: Rc<dyn Fn()>,
-    active: bool,
-    entered: bool,
-    exited: bool,
-    destroyed: bool,
+    flags: crate::window::Win32ResizeSyncFlags,
 }
 
 struct ScopedPaint {
@@ -374,8 +370,9 @@ pub(crate) fn set_modal_tick_demand(hwnd: HWND, demand: ModalDemand) {
     apply_modal_effects(hwnd, effects);
 }
 
-/// Registers `wake` to fire when `WM_EXITSIZEMOVE` arrives on `window` (only called when
-/// `RUNE_RESIZE_SYNC` is enabled for an opaque app window).
+/// Registers `wake` to fire when `WM_ENTERSIZEMOVE` (inside `WM_SYSCOMMAND(SC_SIZE)`) or
+/// `WM_EXITSIZEMOVE` arrives on `window` (only called when `ResizeSync` is enabled for an
+/// opaque app window).
 pub(crate) fn register_resize_sync(window: &winit::window::Window, wake: impl Fn() + 'static) {
     let Some(hwnd) = super::hwnd(window) else { return };
     let key = hwnd as usize;
@@ -388,10 +385,7 @@ pub(crate) fn register_resize_sync(window: &winit::window::Window, wake: impl Fn
             list.push(SyncEntry {
                 hwnd: key,
                 wake,
-                active: false,
-                entered: false,
-                exited: false,
-                destroyed: false,
+                flags: crate::window::Win32ResizeSyncFlags::default(),
             });
         }
     });
@@ -402,7 +396,7 @@ pub(crate) fn set_resize_sync_active(hwnd: HWND, active: bool) {
     let key = hwnd as usize;
     SYNC.with(|list| {
         if let Some(entry) = list.borrow_mut().iter_mut().find(|e| e.hwnd == key) {
-            entry.active = active;
+            entry.flags.active = active;
         }
     });
 }
@@ -415,11 +409,7 @@ pub(crate) fn take_resize_sync_signal(hwnd: HWND) -> ResizeSyncSignal {
         let Some(entry) = list.iter_mut().find(|e| e.hwnd == key) else {
             return ResizeSyncSignal::default();
         };
-        ResizeSyncSignal {
-            entered: std::mem::take(&mut entry.entered),
-            exited: std::mem::take(&mut entry.exited),
-            destroyed: std::mem::take(&mut entry.destroyed),
-        }
+        entry.flags.take()
     })
 }
 
@@ -427,7 +417,7 @@ pub(crate) fn take_resize_sync_signal(hwnd: HWND) -> ResizeSyncSignal {
 /// suppression. Always `false` when `RUNE_RESIZE_SYNC` is off.
 pub(super) fn wants_valid_rects(hwnd: HWND) -> bool {
     let key = hwnd as usize;
-    SYNC.with(|list| list.borrow().iter().any(|e| e.hwnd == key && e.active))
+    SYNC.with(|list| list.borrow().iter().any(|e| e.hwnd == key && e.flags.active))
 }
 
 /// Writes `WVR_VALIDRECTS` destination (`rgrc[1]`) and source (`rgrc[2]`) rectangles from the
@@ -481,22 +471,54 @@ fn moving(hwnd: HWND) -> bool {
 unsafe extern "system" fn subclass(hwnd: HWND, message: u32, wparam: WPARAM, lparam: LPARAM, _: usize, _: usize) -> LRESULT {
     let key = hwnd as usize;
     match message {
-        WM_ENTERSIZEMOVE => {
-            let effects = step_hwnd_modal(hwnd, ModalTickEvent::EnterSizeMove { now: crate::time::now() });
-            SYNC.with(|list| {
+        // Distinguish border/corner or system-menu resize loops (`SC_SIZE`) from title-bar moves
+        // (`SC_MOVE`) so `WM_ENTERSIZEMOVE` can pre-prime the copy-model swap chain at press time
+        // while pure moves keep allocating zero GPU objects. The RAII guard clears the depth on
+        // return or unwind even if `DefWindowProcW` refuses to enter the modal loop.
+        WM_SYSCOMMAND if crate::window::win32_syscommand_is_size(wparam) => {
+            struct SizeCommandGuard(usize);
+            impl Drop for SizeCommandGuard {
+                fn drop(&mut self) {
+                    SYNC.with(|list| {
+                        if let Some(entry) = list.borrow_mut().iter_mut().find(|e| e.hwnd == self.0) {
+                            entry.flags.pop_size_command();
+                        }
+                    });
+                }
+            }
+            let tracked = SYNC.with(|list| {
                 if let Some(entry) = list.borrow_mut().iter_mut().find(|e| e.hwnd == key) {
-                    entry.entered = true;
-                    entry.exited = false;
+                    entry.flags.push_size_command();
+                    true
+                } else {
+                    false
                 }
             });
+            let _guard = tracked.then_some(SizeCommandGuard(key));
+            // SAFETY: forwards `WM_SYSCOMMAND` unchanged to the next window procedure on this
+            // live thread-owned HWND; `_guard` decrements `size_command_depth` on exit or unwind
+            // (and becomes a no-op if `WM_NCDESTROY` already removed the entry).
+            return unsafe { DefSubclassProc(hwnd, message, wparam, lparam) };
+        }
+        WM_ENTERSIZEMOVE => {
+            let effects = step_hwnd_modal(hwnd, ModalTickEvent::EnterSizeMove { now: crate::time::now() });
+            let wake = SYNC.with(|list| {
+                list.borrow_mut().iter_mut().find(|e| e.hwnd == key).and_then(|entry| {
+                    entry.flags.on_enter_size_move().then(|| entry.wake.clone())
+                })
+            });
             apply_modal_effects(hwnd, effects);
+            if let Some(wake) = wake
+                && std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| wake())).is_err()
+            {
+                eprintln!("rune: resize-sync wake callback panicked");
+            }
         }
         WM_EXITSIZEMOVE => {
             let effects = step_hwnd_modal(hwnd, ModalTickEvent::ExitSizeMove);
             let wake = SYNC.with(|list| {
                 list.borrow_mut().iter_mut().find(|e| e.hwnd == key).map(|entry| {
-                    entry.active = false;
-                    entry.exited = true;
+                    entry.flags.on_exit_size_move();
                     entry.wake.clone()
                 })
             });

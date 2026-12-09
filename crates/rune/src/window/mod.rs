@@ -203,6 +203,11 @@ pub(crate) use driver_bridge::DriverBridge;
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) use surface::{SurfaceParams, alpha_pass, build_renderer, configure_surface, drawable_size, max_surface_dim};
 #[cfg(target_os = "windows")]
+pub(crate) use resize_sync::{
+    ResizeSyncFlags as Win32ResizeSyncFlags, ResizeSyncSignal as Win32ResizeSyncSignal,
+    syscommand_is_size as win32_syscommand_is_size,
+};
+#[cfg(target_os = "windows")]
 pub(crate) use win32::resize_sync::valid_rects as win32_valid_rects;
 #[cfg(target_os = "windows")]
 pub(crate) use win32::slot;
