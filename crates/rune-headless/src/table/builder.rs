@@ -5,7 +5,8 @@ use std::borrow::Cow;
 use std::rc::Rc;
 
 use rune::{
-    DragHandler, El, KeyHandler, ScrollSpec, StateAccess, StateRef, Tx, TxHandler, col, el, row,
+    DragHandler, El, GrowthSpec, KeyHandler, ScrollSpec, StateAccess, StateRef, Tx, TxHandler, col,
+    el, row,
 };
 
 use crate::{Lens, StrHandler, pin_lens};
@@ -69,6 +70,7 @@ pub struct Table {
     columns: Vec<TableColumnSpec>,
     row_count: usize,
     estimated_row_height: f32,
+    growth: GrowthSpec,
     page_rows: usize,
     multi_select: bool,
     cycle_sort: bool,
@@ -96,6 +98,7 @@ impl Table {
             columns: Vec::new(),
             row_count: 0,
             estimated_row_height: 28.0,
+            growth: GrowthSpec::default(),
             page_rows: 10,
             multi_select: false,
             cycle_sort: false,
@@ -148,6 +151,18 @@ impl Table {
     pub fn estimated_row_height(mut self, height: f32) -> Self {
         self.estimated_row_height = if height.is_finite() { height.max(1.0) } else { 28.0 };
         self
+    }
+
+    /// Sets the [`GrowthSpec`] attached to the virtualized `{key}-rows` column
+    /// (`GrowthSpec::default()` by default).
+    pub fn growth(mut self, spec: GrowthSpec) -> Self {
+        self.growth = spec;
+        self
+    }
+
+    #[cfg(test)]
+    pub(super) fn growth_spec(&self) -> GrowthSpec {
+        self.growth
     }
 
     /// Sets the `PageUp` / `PageDown` row step for keyboard cell navigation (`10` by default).
@@ -404,6 +419,7 @@ impl Table {
         let body = col()
             .key(format!("{table_key}-rows"))
             .w_full()
+            .growth(self.growth)
             .virtual_rows_erased(
                 row_count,
                 self.estimated_row_height,

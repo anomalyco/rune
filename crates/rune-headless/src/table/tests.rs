@@ -1,6 +1,6 @@
 use std::borrow::Cow;
 
-use rune::{Cx, Direction, El, Env, Key, KeyEvent, Mods, Runtime, col, row, text};
+use rune::{Cx, Direction, El, Env, GrowthSpec, Key, KeyEvent, Mods, Runtime, Spring, col, edge, row, text};
 
 use super::*;
 
@@ -127,4 +127,84 @@ fn headless_virtualized_table_builder_wires_aria_sort_and_keys() {
     assert_eq!(rt.state.last_sort, Some(("name".into(), Some(SortDir::Ascending))));
     let a11y2 = rt.accessibility_json();
     assert_eq!(find_a11y(&a11y2, "items-col-name").expect("name")["sort"], "ascending");
+}
+
+#[test]
+fn headless_virtualized_table_builder_default_and_explicit_growth() {
+    let custom = GrowthSpec {
+        spring: Spring::new(0.18, 0.0),
+        edge: edge::FAST_FEATHER,
+    };
+    assert_ne!(custom, GrowthSpec::default());
+    assert_eq!(Table::new("tbl").growth_spec(), GrowthSpec::default());
+    assert_eq!(Table::new("tbl").growth(custom).growth_spec(), custom);
+
+    struct Empty {
+        table: TableState,
+    }
+    let mut empty_rt = Runtime::new(
+        Empty { table: TableState::new() },
+        |s, _| Table::new("empty").build(&s.table),
+        (240.0, 120.0),
+        Env::new(true, 1.0),
+    );
+    empty_rt.frame(0.0);
+    assert_eq!(
+        find_a11y(&empty_rt.accessibility_json(), "empty").expect("empty grid")["role"],
+        "grid"
+    );
+
+    struct App {
+        key: &'static str,
+        growth: Option<GrowthSpec>,
+        table: TableState,
+        rows: Vec<String>,
+    }
+
+    fn view(s: &App, _: &mut Cx<App>) -> El {
+        let mut builder = Table::new(s.key)
+            .label("Catalog")
+            .container(col().size(320.0, 160.0))
+            .column(TableColumnSpec::new("name", "Name"))
+            .row_count(s.rows.len())
+            .estimated_row_height(24.0)
+            .state(|a: &App| &a.table, |a: &mut App| &mut a.table)
+            .row_id(|a: &App, i| Cow::Borrowed(a.rows[i].as_str()))
+            .render_header(|h| row().size(120.0, 24.0).child(text(h.column.label.clone())))
+            .render_row(|_: &App, r| row().size(240.0, 24.0).child(text(r.id.to_owned())));
+        if let Some(spec) = s.growth {
+            builder = builder.growth(spec);
+        }
+        builder.build(&s.table)
+    }
+
+    for (key, growth) in [("default-tbl", None), ("custom-tbl", Some(custom))] {
+        let rows: Vec<String> = (0..200).map(|i| format!("r{i}")).collect();
+        let mut rt = Runtime::new(
+            App { key, growth, table: TableState::new(), rows },
+            view,
+            (340.0, 180.0),
+            Env::new(true, 1.0),
+        );
+        rt.frame(0.0);
+
+        let a11y = rt.accessibility_json();
+        let grid = find_a11y(&a11y, key).expect("grid");
+        assert_eq!(grid["role"], "grid");
+        assert_eq!(grid["rowCount"], 201);
+        let first_key = format!("{key}-row-r0");
+        let r0 = find_a11y(&a11y, &first_key).expect("first row");
+        assert_eq!(r0["role"], "row");
+        assert_eq!(r0["rowIndex"], 2);
+
+        let rows_key = format!("{key}-rows");
+        let row_prefix = format!("{key}-row-");
+        let elems = rt.elements();
+        assert!(elems.iter().any(|e| e.key.as_deref() == Some(rows_key.as_str())));
+        let mounted = elems
+            .iter()
+            .filter(|e| e.key.as_deref().is_some_and(|k| k.starts_with(row_prefix.as_str())))
+            .count();
+        assert!(mounted > 0 && mounted < 200, "expected virtualized window for {key}, got {mounted}");
+    }
 }
