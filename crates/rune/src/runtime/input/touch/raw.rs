@@ -19,6 +19,7 @@
 
 use super::*;
 use crate::TouchEvent;
+use crate::el::PointerTelemetry;
 use crate::input::canvas_input::TouchFn;
 
 /// A queued raw multi-touch action drained inside `frame()` via [`Action::Touch`].
@@ -34,6 +35,7 @@ pub(in crate::runtime) enum RawTouchAction {
         y: f32,
         time: f64,
         pointer: cx::PrimaryPointer,
+        telemetry: Option<PointerTelemetry>,
         chain: Vec<String>,
     },
     /// Synthetic cancellation emitted on `cancel_pointer`, window blur, unmount, exiting
@@ -56,10 +58,16 @@ impl RawTouchAction {
     }
 }
 
+#[inline]
+fn resolve_touch_telemetry(id: u64, telemetry: Option<PointerTelemetry>) -> PointerTelemetry {
+    telemetry.unwrap_or_else(|| PointerTelemetry::touch(id, None))
+}
+
 struct EnqueuedContact {
     id: u64,
     token: u64,
     last: (f32, f32),
+    last_telemetry: Option<PointerTelemetry>,
     /// `true` while `Pending` (awaiting `Started` dispatch) or `Claimed`; `false` once resolved
     /// as `Declined` and handed off to [`TouchState`].
     owns_touching: bool,
@@ -72,6 +80,7 @@ struct ClaimedContact {
     last_local: [f32; 2],
     last_size: [f32; 2],
     last_window: (f32, f32),
+    last_telemetry: PointerTelemetry,
     handler: TouchFn,
 }
 
@@ -209,6 +218,7 @@ impl RuntimeCore {
     ) -> bool {
         let has_pending = self.has_pending_raw_touch();
         let epoch = self.pointer.touch.raw.epoch;
+        let telemetry = self.scoped_pointer_telemetry();
         match phase {
             TouchPhase::Started => {
                 // Recover cleanly if the OS dropped a prior `Ended` for the same finger id.
@@ -229,6 +239,7 @@ impl RuntimeCore {
                                 y: prev.last.1,
                                 time,
                                 pointer,
+                                telemetry: prev.last_telemetry,
                                 chain: Vec::new(),
                             });
                         }
@@ -242,6 +253,7 @@ impl RuntimeCore {
                                 y: prev.last.1,
                                 time,
                                 pointer,
+                                telemetry: prev.last_telemetry,
                                 chain: Vec::new(),
                             });
                         }
@@ -257,6 +269,7 @@ impl RuntimeCore {
                     id,
                     token,
                     last: (x, y),
+                    last_telemetry: telemetry,
                     owns_touching: true,
                 });
                 self.push_raw_touch_event(RawTouchAction::Event {
@@ -268,6 +281,7 @@ impl RuntimeCore {
                     y,
                     time,
                     pointer,
+                    telemetry,
                     chain,
                 });
                 true
@@ -275,6 +289,7 @@ impl RuntimeCore {
             TouchPhase::Moved => {
                 if let Some(entry) = self.pointer.touch.raw.enqueued.iter_mut().find(|c| c.id == id) {
                     entry.last = (x, y);
+                    entry.last_telemetry = telemetry;
                     let token = entry.token;
                     let owns_touching = entry.owns_touching;
                     if !owns_touching && !has_pending {
@@ -289,6 +304,7 @@ impl RuntimeCore {
                         y,
                         time,
                         pointer,
+                        telemetry,
                         chain: Vec::new(),
                     });
                     return true;
@@ -303,6 +319,7 @@ impl RuntimeCore {
                         y,
                         time,
                         pointer,
+                        telemetry,
                         chain: Vec::new(),
                     });
                     return true;
@@ -324,6 +341,7 @@ impl RuntimeCore {
                         y,
                         time,
                         pointer,
+                        telemetry,
                         chain: Vec::new(),
                     });
                     return true;
@@ -338,6 +356,7 @@ impl RuntimeCore {
                         y,
                         time,
                         pointer,
+                        telemetry,
                         chain: Vec::new(),
                     });
                     return true;
@@ -386,6 +405,7 @@ impl RuntimeCore {
             window_x: c.last_window.0,
             window_y: c.last_window.1,
             time,
+            telemetry: c.last_telemetry,
         };
         self.frame.queue.push(Action::Touch(RawTouchAction::Cancel {
             path: c.path,
@@ -446,6 +466,7 @@ impl RuntimeCore {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn replay_builtin_touch(
         &mut self,
         app: &mut dyn AppDriver,
@@ -455,17 +476,23 @@ impl RuntimeCore {
         y: f32,
         time: f64,
         pointer: cx::PrimaryPointer,
+        telemetry: Option<PointerTelemetry>,
     ) {
         if phase != TouchPhase::Cancelled {
             self.sync_primary_pointer(pointer);
         }
         let start = self.frame.queue.len();
-        match phase {
-            TouchPhase::Started => self.touch_down(app, id, x, y, time),
-            TouchPhase::Moved => self.touch_move(app, id, x, y, time),
+        let mut dispatch = |rt: &mut Self| match phase {
+            TouchPhase::Started => rt.touch_down(app, id, x, y, time),
+            TouchPhase::Moved => rt.touch_move(app, id, x, y, time),
             TouchPhase::Ended | TouchPhase::Cancelled => {
-                self.touch_up(app, id, x, y, time, phase == TouchPhase::Cancelled);
+                rt.touch_up(app, id, x, y, time, phase == TouchPhase::Cancelled);
             }
+        };
+        if let Some(telemetry) = telemetry {
+            self.with_pointer_telemetry(telemetry, dispatch);
+        } else {
+            dispatch(self);
         }
         let spawned = self.frame.queue.split_off(start);
         if !spawned.is_empty() {
@@ -496,15 +523,16 @@ impl RuntimeCore {
                 let _ = f(app.states(), event, one);
                 true
             }
-            RawTouchAction::Event { token, epoch, id, phase, x, y, time, pointer, chain } => {
+            RawTouchAction::Event { token, epoch, id, phase, x, y, time, pointer, telemetry, chain } => {
                 if epoch != self.pointer.touch.raw.epoch {
                     return false;
                 }
                 let event_time = if time.is_finite() { time } else { self.input_clock() };
                 if token == 0 {
-                    self.replay_builtin_touch(app, id, phase, x, y, event_time, pointer);
+                    self.replay_builtin_touch(app, id, phase, x, y, event_time, pointer, telemetry);
                     return false;
                 }
+                let ev_telemetry = resolve_touch_telemetry(id, telemetry);
                 match phase {
                     TouchPhase::Started => {
                         for path in chain {
@@ -524,6 +552,7 @@ impl RuntimeCore {
                                 window_x: x,
                                 window_y: y,
                                 time: event_time,
+                                telemetry: ev_telemetry,
                             };
                             if Tx::took(f(app.states(), ev, one), one) {
                                 if self.is_node_local_only(i) {
@@ -538,6 +567,7 @@ impl RuntimeCore {
                                         last_local: local,
                                         last_size: size,
                                         last_window: (x, y),
+                                        last_telemetry: ev_telemetry,
                                         handler: f,
                                     }),
                                 );
@@ -545,13 +575,13 @@ impl RuntimeCore {
                             }
                         }
                         self.pointer.touch.raw.mark_declined(token);
-                        self.replay_builtin_touch(app, id, TouchPhase::Started, x, y, event_time, pointer);
+                        self.replay_builtin_touch(app, id, TouchPhase::Started, x, y, event_time, pointer, telemetry);
                         false
                     }
                     TouchPhase::Moved => match self.pointer.touch.raw.route_kind(token) {
                         RouteKind::Missing => false,
                         RouteKind::Declined => {
-                            self.replay_builtin_touch(app, id, TouchPhase::Moved, x, y, event_time, pointer);
+                            self.replay_builtin_touch(app, id, TouchPhase::Moved, x, y, event_time, pointer, telemetry);
                             false
                         }
                         RouteKind::Claimed(path) => {
@@ -580,10 +610,12 @@ impl RuntimeCore {
                                     window_x: x,
                                     window_y: y,
                                     time: event_time,
+                                    telemetry: ev_telemetry,
                                 };
                                 c.last_local = local;
                                 c.last_size = size;
                                 c.last_window = (x, y);
+                                c.last_telemetry = ev_telemetry;
                                 c.handler = fresh.clone();
                                 if local_only {
                                     one.local_only = true;
@@ -607,6 +639,7 @@ impl RuntimeCore {
                                     window_x: c.last_window.0,
                                     window_y: c.last_window.1,
                                     time: event_time,
+                                    telemetry: c.last_telemetry,
                                 };
                                 if self.path_local_only(&c.path) {
                                     one.local_only = true;
@@ -620,7 +653,7 @@ impl RuntimeCore {
                         match self.pointer.touch.raw.take_route(token) {
                             None => false,
                             Some(ContactRoute::Declined) => {
-                                self.replay_builtin_touch(app, id, phase, x, y, event_time, pointer);
+                                self.replay_builtin_touch(app, id, phase, x, y, event_time, pointer, telemetry);
                                 false
                             }
                             Some(ContactRoute::Claimed(c)) => {
@@ -632,6 +665,11 @@ impl RuntimeCore {
                                             [c.last_local[0] + (x - c.last_window.0), c.last_local[1] + (y - c.last_window.1)],
                                             c.last_size,
                                         )
+                                    };
+                                    let end_telemetry = if phase == TouchPhase::Cancelled {
+                                        telemetry.unwrap_or(c.last_telemetry)
+                                    } else {
+                                        resolve_touch_telemetry(c.id, telemetry)
                                     };
                                     let ev = TouchEvent {
                                         id: c.id,
@@ -645,6 +683,7 @@ impl RuntimeCore {
                                         window_x: x,
                                         window_y: y,
                                         time: event_time,
+                                        telemetry: end_telemetry,
                                     };
                                     if self.is_node_local_only(i) {
                                         one.local_only = true;
@@ -664,6 +703,7 @@ impl RuntimeCore {
                                         window_x: c.last_window.0,
                                         window_y: c.last_window.1,
                                         time: event_time,
+                                        telemetry: c.last_telemetry,
                                     };
                                     if self.path_local_only(&c.path) {
                                         one.local_only = true;
