@@ -53,10 +53,10 @@ jobs:
           target_env="${target_env//-/_}"
           echo "CC_${target_env}=${cc_path}" >> "$GITHUB_ENV"
           echo "AR_${target_env}=${ar_path}" >> "$GITHUB_ENV"
-      - name: Check rune and rune-kit
+      - name: Check rune, rune-kit, and rune-notify
         run: >-
           cargo check --target ${{ matrix.target }}
-          -p rune -p rune-headless -p rune-kit -p android-gallery -p android-hello
+          -p rune -p rune-headless -p rune-kit -p rune-notify -p android-gallery -p android-hello
           --features rune/embedded-fonts,rune/accessibility,rune/tooling,rune/segmenter-dictionaries,rune/svg,rune/avif,rune-kit/markdown,rune-kit/mermaid
 
   apk:
