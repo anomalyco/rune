@@ -11,6 +11,7 @@ mod deep_tail;
 mod key;
 mod lists;
 mod ref_def;
+mod table_tail;
 
 #[cfg(test)]
 use key::HASHED_SRC_BYTES;
@@ -63,15 +64,18 @@ pub(super) struct Parsed {
     /// `(cut_start, min_indent_cols)` so streamed tokens that continue that deep tail update only
     /// the trailing `DeepTail` block without re-parsing the whole prefix.
     pub(super) eof_deep_tail: Option<(usize, usize)>,
+    /// Explicit state machine tracking whether `src` ended inside a settled top-level GFM table
+    /// eligible for incremental row-append parsing.
+    table_tail: table_tail::TableTail,
 }
 
 #[inline]
-fn last_newline_after(bytes: &[u8], base_len: usize, prev: Option<usize>) -> Option<usize> {
+pub(super) fn last_newline_after(bytes: &[u8], base_len: usize, prev: Option<usize>) -> Option<usize> {
     bytes[base_len..].iter().rposition(|&b| b == b'\n').map(|rel| base_len + rel).or(prev)
 }
 
 #[inline]
-fn rc_into_vec<T: Clone>(rc: Rc<Vec<T>>) -> (Vec<T>, bool) {
+pub(super) fn rc_into_vec<T: Clone>(rc: Rc<Vec<T>>) -> (Vec<T>, bool) {
     match Rc::try_unwrap(rc) {
         Ok(v) => (v, false),
         Err(r) => ((*r).clone(), true),
@@ -79,7 +83,7 @@ fn rc_into_vec<T: Clone>(rc: Rc<Vec<T>>) -> (Vec<T>, bool) {
 }
 
 #[inline]
-fn rc_into_inner<T: Clone>(rc: Rc<T>) -> T {
+pub(super) fn rc_into_inner<T: Clone>(rc: Rc<T>) -> T {
     Rc::try_unwrap(rc).unwrap_or_else(|r| (*r).clone())
 }
 
@@ -168,7 +172,7 @@ thread_local! {
     pub(super) static REPARSED_BLOCKS: Cell<usize> = const { Cell::new(0) };
 }
 
-fn detect_eof_deep_tail(src: &str, blocks: &[Block], maps: &[BlockMap]) -> Option<(usize, usize)> {
+pub(super) fn detect_eof_deep_tail(src: &str, blocks: &[Block], maps: &[BlockMap]) -> Option<(usize, usize)> {
     let mut b = blocks.last()?;
     let mut m = maps.last()?;
     loop {
@@ -394,6 +398,7 @@ fn extend_eof_deep_tail_owned(
         eof_scan: if has_ref_def { eof_scan } else { ref_def::scan_from(eof_scan, &src.as_bytes()[base_len..]).0 },
         last_nl: last_newline_after(src.as_bytes(), base_len, last_nl),
         eof_deep_tail: Some((cut_start, min_cols)),
+        table_tail: table_tail::TableTail::None,
     }
 }
 
@@ -458,13 +463,30 @@ pub(super) fn stream_cached_with_transform(
 }
 
 enum ExtendPlan {
-    DeepTail { base_len: usize, cut_start: usize, min_cols: usize },
+    DeepTail {
+        base_len: usize,
+        cut_start: usize,
+        min_cols: usize,
+        cut_fallback: Option<(usize, Cut, ref_def::ScanState)>,
+    },
+    TableTail { base_len: usize, open: table_tail::OpenTableTail, eof_scan: ref_def::ScanState },
     Cut { base_len: usize, cut_idx: usize, cut: Cut, eof_scan: ref_def::ScanState },
 }
 
-fn plan_extend(base: &Parsed, base_len: usize, src: &str, allow_deep_tail: bool) -> Option<ExtendPlan> {
+fn plan_extend(
+    base: &Parsed,
+    base_len: usize,
+    src: &str,
+    allow_deep_tail: bool,
+    allow_table_tail: bool,
+    has_transform: bool,
+) -> Option<ExtendPlan> {
     if allow_deep_tail && let Some((cut_start, min_cols)) = can_extend_eof_deep_tail(base, base_len, src) {
-        return Some(ExtendPlan::DeepTail { base_len, cut_start, min_cols });
+        let cut_fallback = if has_transform { find_extend_cut(base, base_len, src) } else { None };
+        return Some(ExtendPlan::DeepTail { base_len, cut_start, min_cols, cut_fallback });
+    }
+    if allow_table_tail && let Some((open, eof_scan)) = table_tail::plan_table_tail(base, base_len, src) {
+        return Some(ExtendPlan::TableTail { base_len, open, eof_scan });
     }
     find_extend_cut(base, base_len, src)
         .map(|(cut_idx, cut, eof_scan)| ExtendPlan::Cut { base_len, cut_idx, cut, eof_scan })
@@ -473,7 +495,7 @@ fn plan_extend(base: &Parsed, base_len: usize, src: &str, allow_deep_tail: bool)
 fn cached_in(
     tls: &'static std::thread::LocalKey<RefCell<Cache>>,
     src: &str,
-    parse: fn(&str, Dialect) -> (ParsedDoc, bool),
+    parse: fn(&str, Dialect) -> (ParsedDoc, bool, Option<usize>),
     streaming: bool,
     dialect: Dialect,
     transform: Option<&InputTransform>,
@@ -514,11 +536,13 @@ fn cached_in(
                 candidates.push(entry.key.clone());
             }
         }
-        let allow_deep_tail = streaming && transform.is_none();
+        let allow_deep_tail = streaming;
+        let allow_table_tail = transform.is_none();
+        let has_transform = transform.is_some();
         for slot in &mut candidates.slots[..candidates.len] {
             let CandidateSlot::Pending(last) = slot else { continue };
             let Some(base) = c.docs.peek(last) else { continue };
-            let Some(plan) = plan_extend(base, last.src.len(), src, allow_deep_tail) else { continue };
+            let Some(plan) = plan_extend(base, last.src.len(), src, allow_deep_tail, allow_table_tail, has_transform) else { continue };
             let owned = base.clone();
             // Drop the superseded prefix *before* extending when nothing drew it this commit, so every
             // `Rc<Vec<_>>` inside `owned` drops to strong count 1 and truncates/extends in place with
@@ -540,10 +564,18 @@ fn cached_in(
     // cache reads inside a transform closure cannot panic on double-borrow.
     let parsed = extend
         .and_then(|(owned, plan)| match plan {
-            ExtendPlan::DeepTail { base_len, cut_start, min_cols } => {
-                #[cfg(test)]
-                REPARSED_BLOCKS.with(|n| n.set(n.get() + 1));
-                Some(extend_eof_deep_tail_owned(owned, base_len, (cut_start, min_cols), src, streaming))
+            ExtendPlan::DeepTail { base_len, cut_start, min_cols, cut_fallback } => {
+                if transform.is_some_and(|t| !t.is_identity(&src[cut_start..])) {
+                    let (cut_idx, cut, eof_scan) = cut_fallback?;
+                    extend_owned(owned, base_len, cut_idx, cut, eof_scan, src, parse, streaming, dialect, transform)
+                } else {
+                    #[cfg(test)]
+                    REPARSED_BLOCKS.with(|n| n.set(n.get() + 1));
+                    Some(extend_eof_deep_tail_owned(owned, base_len, (cut_start, min_cols), src, streaming))
+                }
+            }
+            ExtendPlan::TableTail { base_len, open, eof_scan } => {
+                table_tail::extend_table_tail_owned(owned, base_len, open, eof_scan, src, parse, streaming, dialect)
             }
             ExtendPlan::Cut { base_len, cut_idx, cut, eof_scan } => {
                 extend_owned(owned, base_len, cut_idx, cut, eof_scan, src, parse, streaming, dialect, transform)
@@ -590,16 +622,19 @@ fn cached_in(
 
 fn parse_full(
     src: &str,
-    parse: fn(&str, Dialect) -> (ParsedDoc, bool),
+    parse: fn(&str, Dialect) -> (ParsedDoc, bool, Option<usize>),
     streaming: bool,
     dialect: Dialect,
     transform: Option<&InputTransform>,
 ) -> Parsed {
     #[cfg(test)]
     PARSES.with(|p| p.set((p.get().0 + 1, p.get().1)));
-    let ((mut blocks, mut sources, mut tasks, mut cuts, mut starts, mut maps), has_ref_def) =
+    let ((mut blocks, mut sources, mut tasks, mut cuts, mut starts, mut maps), has_ref_def, edited, patch_start) =
         super::transform::parse_slice(src, 0, dialect, parse, transform, false)
-            .unwrap_or_else(|| parse(src, dialect));
+            .unwrap_or_else(|| {
+                let (doc, refs, patch_start) = parse(src, dialect);
+                (doc, refs, false, patch_start)
+            });
     fn trim_vec<T>(v: &mut Vec<T>, streaming: bool) {
         if !streaming {
             if v.capacity() > v.len() + v.len() / 4 { v.shrink_to_fit(); }
@@ -623,12 +658,16 @@ fn parse_full(
     if streaming {
         chunks.sync(0, &blocks, &meta, &sources, &tasks, &maps);
     }
-    let eof_deep_tail = if transform.is_none() { detect_eof_deep_tail(src, &blocks, &maps) } else { None };
+    let eof_deep_tail = if !edited { detect_eof_deep_tail(src, &blocks, &maps) } else { None };
+    let table_tail = table_tail::detect_table_tail(src, &blocks, &cuts, &starts, &maps, has_ref_def, edited, patch_start, streaming, dialect);
     let last_nl = src.as_bytes().iter().rposition(|&b| b == b'\n');
     let eof_scan = if has_ref_def {
         ref_def::ScanState::default()
     } else {
-        let scan_from = cuts.last().map_or(0, |c| c.at.min(src.len()));
+        let scan_from = match table_tail {
+            table_tail::TableTail::Open(open) => open.tail_start.min(src.len()),
+            table_tail::TableTail::None => cuts.last().map_or(0, |c| c.at.min(src.len())),
+        };
         ref_def::scan_from(ref_def::ScanState::default(), &src.as_bytes()[scan_from..]).0
     };
     Parsed {
@@ -642,6 +681,7 @@ fn parse_full(
         eof_scan,
         last_nl,
         eof_deep_tail,
+        table_tail,
     }
 }
 
@@ -655,7 +695,7 @@ fn find_extend_cut(base: &Parsed, base_len: usize, src: &str) -> Option<(usize, 
     let last_nl = base.last_nl?;
     let i = base.cuts.iter().rposition(|c| c.at <= last_nl)?;
     let cut = base.cuts[i];
-    if !(cut.at > 0 && cut.blocks < base.doc.0.len()) {
+    if !(cut.at > 0 && cut.blocks <= base.doc.0.len()) {
         return None;
     }
     let (next_scan, may_have_ref_def) = ref_def::scan_from(base.eof_scan, &src.as_bytes()[base_len..]);
@@ -679,13 +719,13 @@ fn extend_owned(
     cut: Cut,
     eof_scan: ref_def::ScanState,
     src: &str,
-    parse: fn(&str, Dialect) -> (ParsedDoc, bool),
+    parse: fn(&str, Dialect) -> (ParsedDoc, bool, Option<usize>),
     streaming: bool,
     dialect: Dialect,
     transform: Option<&InputTransform>,
 ) -> Option<Parsed> {
     let tail_src = &src[cut.at..];
-    let ((tail, tail_sources, tail_tasks, tail_cuts, tail_starts, shifted_maps), _) =
+    let ((tail, tail_sources, tail_tasks, tail_cuts, tail_starts, shifted_maps), _, edited, patch_start) =
         super::transform::parse_slice(tail_src, cut.at, dialect, parse, transform, true)?;
     #[cfg(test)]
     PARSES.with(|p| p.set((p.get().0, p.get().1 + 1)));
@@ -745,6 +785,7 @@ fn extend_owned(
             + added_ast_bytes;
     }
 
+    let prev_last_cut_at = cuts_rc.last().map_or(0, |c| c.at);
     let (mut cuts, _) = rc_into_vec(cuts_rc);
     cuts.truncate(cut_idx);
     cuts.extend(tail_cuts.into_iter().map(|c| Cut {
@@ -758,17 +799,23 @@ fn extend_owned(
     if streaming {
         chunks.sync(cut.blocks, &blocks, &meta, &sources, &tasks, &maps);
     }
-    let eof_scan = if eof_scan.in_fence()
-        && let Some(last_cut) = cuts.last()
-        && last_cut.at > cut.at
-        && !deep_tail::tail_ends_in_open_code(&sources, &maps)
-    {
-        let scan_from = last_cut.at.min(src.len());
-        ref_def::scan_from(ref_def::ScanState::default(), &src.as_bytes()[scan_from..]).0
-    } else {
-        eof_scan
+    let eof_deep_tail = if !edited { detect_eof_deep_tail(src, &blocks, &maps) } else { None };
+    let table_tail = table_tail::detect_table_tail(src, &blocks, &cuts, &starts, &maps, false, edited, patch_start, streaming, dialect);
+    let eof_scan = match table_tail {
+        table_tail::TableTail::Open(open) => {
+            ref_def::scan_from(ref_def::ScanState::default(), &src.as_bytes()[open.tail_start.min(src.len())..]).0
+        }
+        table_tail::TableTail::None
+            if eof_scan.in_fence()
+                && let Some(last_cut) = cuts.last()
+                && last_cut.at > prev_last_cut_at.max(cut.at)
+                && !deep_tail::tail_ends_in_open_code(&sources, &maps) =>
+        {
+            let scan_from = last_cut.at.min(src.len());
+            ref_def::scan_from(ref_def::ScanState::default(), &src.as_bytes()[scan_from..]).0
+        }
+        table_tail::TableTail::None => eof_scan,
     };
-    let eof_deep_tail = if transform.is_none() { detect_eof_deep_tail(src, &blocks, &maps) } else { None };
     Some(Parsed {
         doc: (Rc::new(blocks), Rc::new(sources), Rc::new(tasks), Rc::new(starts), Rc::new(maps)),
         cuts: Rc::new(cuts),
@@ -780,6 +827,7 @@ fn extend_owned(
         eof_scan,
         last_nl: last_newline_after(src.as_bytes(), base_len, base_last_nl),
         eof_deep_tail,
+        table_tail,
     })
 }
 

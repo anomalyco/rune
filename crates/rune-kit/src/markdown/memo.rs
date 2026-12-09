@@ -44,7 +44,7 @@ pub(super) struct PreRow {
 #[derive(Clone)]
 pub(super) struct PreTable {
     pub(super) head: PreRow,
-    pub(super) rows: Box<[PreRow]>,
+    pub(super) rows: Vec<PreRow>,
 }
 
 #[derive(Clone)]
@@ -103,7 +103,7 @@ impl PreBlock {
             }
             for c in &pb.inner { stack.push((c, true)); }
             if let Some(t) = &pb.table {
-                total += size_of::<PreTable>() + t.head.heap_bytes() + t.rows.len() * size_of::<PreRow>()
+                total += size_of::<PreTable>() + t.head.heap_bytes() + t.rows.capacity() * size_of::<PreRow>()
                     + t.rows.iter().map(PreRow::heap_bytes).sum::<usize>();
             }
         }
@@ -168,7 +168,38 @@ pub(super) fn precompute_row(cells: &[Inline], maps: &[SpanMap]) -> PreRow {
     PreRow { digest: h.finish128(), flags, links: links.into_boxed_slice() }
 }
 
-pub(super) fn rebuild_table_meta(t: &Table, head: PreRow, rows: Box<[PreRow]>) -> Rc<PreBlock> {
+/// Rebuilds a trailing table's [`PreBlock`] in place when uniquely owned, reusing `head` and
+/// `settled_rows` [`PreRow`] digests and shrinking spare capacity once `shrink` is set.
+pub(super) fn extend_table_meta(
+    prev: Rc<PreBlock>,
+    t: &Table,
+    row_maps: &[Vec<SpanMap>],
+    settled_rows: usize,
+    shrink: bool,
+) -> Option<Rc<PreBlock>> {
+    let (head, mut rows) = match Rc::try_unwrap(prev) {
+        Ok(pb) => {
+            let mut pt = *pb.table?;
+            if settled_rows > pt.rows.len() { return None; }
+            pt.rows.truncate(settled_rows);
+            (pt.head, pt.rows)
+        }
+        Err(shared) => {
+            let pt = shared.table.as_deref()?;
+            if settled_rows > pt.rows.len() { return None; }
+            let mut rows = Vec::with_capacity(t.rows.len());
+            rows.extend_from_slice(&pt.rows[..settled_rows]);
+            (pt.head.clone(), rows)
+        }
+    };
+    for i in settled_rows..t.rows.len() {
+        rows.push(precompute_row(&t.rows[i], row_maps.get(i).map_or(&[][..], Vec::as_slice)));
+    }
+    if shrink { rows.shrink_to_fit(); }
+    Some(rebuild_table_meta(t, head, rows))
+}
+
+pub(super) fn rebuild_table_meta(t: &Table, head: PreRow, rows: Vec<PreRow>) -> Rc<PreBlock> {
     let mut h = PairHasher::new();
     let mut flags = if t.open { HAS_OPEN_TABLE } else { 0u8 };
     let mut links = Vec::new();
@@ -278,7 +309,7 @@ pub(super) fn precompute_block(root_b: &Block, root_map: Option<&BlockMap>) -> R
                             _ => (&[][..], &[][..]),
                         };
                         let head = precompute_row(&t.head, head_maps);
-                        let rows: Box<[PreRow]> = t
+                        let rows: Vec<PreRow> = t
                             .rows
                             .iter()
                             .enumerate()

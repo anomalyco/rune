@@ -1,0 +1,1 @@
+- `rune-kit`: incrementally extend settled top-level GFM Markdown tables on streaming appends (`O(R)` parsed bytes instead of `O(R²)`), preserving raw source offsets, `DeepTail` fast paths under identity transforms, and bounded `eof_scan` fence resync.

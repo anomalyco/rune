@@ -124,6 +124,10 @@ impl InputTransform {
     pub(super) fn apply(&self, raw: &str) -> Transformed {
         apply_edits(raw, (self.f)(raw))
     }
+
+    pub(super) fn is_identity(&self, raw: &str) -> bool {
+        matches!(self.apply(raw), Transformed::Identity)
+    }
 }
 
 impl fmt::Debug for InputTransform {
@@ -225,34 +229,34 @@ pub(super) fn parse_slice(
     raw: &str,
     base_raw: usize,
     dialect: Dialect,
-    parse: fn(&str, Dialect) -> (ParsedDoc, bool),
+    parse: fn(&str, Dialect) -> (ParsedDoc, bool, Option<usize>),
     transform: Option<&InputTransform>,
     bail_on_ref_def: bool,
-) -> Option<(ParsedDoc, bool)> {
+) -> Option<(ParsedDoc, bool, bool, Option<usize>)> {
     let Some(transform) = transform else {
-        let (doc, has_ref_def) = parse(raw, dialect);
+        let (doc, has_ref_def, patch_start) = parse(raw, dialect);
         if bail_on_ref_def && has_ref_def {
             return None;
         }
-        return Some((shift_doc(doc, base_raw), has_ref_def));
+        return Some((shift_doc(doc, base_raw), has_ref_def, false, patch_start.map(|at| base_raw + at)));
     };
     match transform.apply(raw) {
         Transformed::Identity => {
-            let (doc, has_ref_def) = parse(raw, dialect);
+            let (doc, has_ref_def, patch_start) = parse(raw, dialect);
             if bail_on_ref_def && has_ref_def {
                 return None;
             }
-            Some((shift_doc(doc, base_raw), has_ref_def))
+            Some((shift_doc(doc, base_raw), has_ref_def, false, patch_start.map(|at| base_raw + at)))
         }
         Transformed::Edited { text, edits } => {
             if bail_on_ref_def && contains_ref_def(text.as_bytes()) {
                 return None;
             }
-            let (doc, has_ref_def) = parse(&text, dialect);
+            let (doc, has_ref_def, _) = parse(&text, dialect);
             if bail_on_ref_def && has_ref_def {
                 return None;
             }
-            Some((remap_parsed_doc(doc, raw, text.len(), &edits, base_raw), has_ref_def))
+            Some((remap_parsed_doc(doc, raw, text.len(), &edits, base_raw), has_ref_def, true, None))
         }
     }
 }
