@@ -472,7 +472,7 @@ fn hidden_modal_does_not_trap_focus_or_block_clicks() {
         Env::new(true, 1.0),
     );
     rt.frame(0.0);
-    assert!(rt.active_modal().is_none(), "hidden modal must not activate");
+    assert!(rt.core().active_modal().is_none(), "hidden modal must not activate");
     assert_eq!(rt.try_click("bg"), Ok(()));
     assert_eq!(rt.state.bg_clicks, 1);
 }
@@ -537,7 +537,7 @@ fn hidden_clears_selection_and_suppresses_spurious_far_from_bottom_and_reveal() 
     rt.update(|_, tx| tx.select_all_text("rows"));
     rt.frame(0.0);
     assert_eq!(rt.selected_text().as_deref(), Some("Selectable text"));
-    assert!(!rt.is_text_hidden(txt_idx(&rt)));
+    assert!(!rt.core().is_text_hidden(txt_idx(&rt)));
 
     // Hide the subtree: active selection clears, is_text_hidden reports true,
     // on_far_from_bottom does not fire spuriously, and scroll_into_view does not zero scroll.max.
@@ -545,7 +545,7 @@ fn hidden_clears_selection_and_suppresses_spurious_far_from_bottom_and_reveal() 
     rt.frame(0.0);
     rt.frame(1.0 / 60.0);
     assert_eq!(rt.selected_text(), None, "hiding a subtree must clear active selection");
-    assert!(rt.is_text_hidden(txt_idx(&rt)), "hidden text must report is_text_hidden");
+    assert!(rt.core().is_text_hidden(txt_idx(&rt)), "hidden text must report is_text_hidden");
     assert_eq!(
         rt.state.far_reports,
         vec![true, false],
