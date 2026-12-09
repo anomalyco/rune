@@ -257,6 +257,12 @@ impl RuntimeCore {
                 else { blend::apply_instances_brightness(&mut self.instances[first_instance..], eff_brightness, self.paint.srgb_blend); }
                 self.paint.keep.cycles.drop_slot_for(i);
             }
+            let eff_color_matrix = self.tree.nodes[i].vis.resolve_color_matrix(pcold.color_matrix);
+            if let Some(matrix) = eff_color_matrix {
+                if self.paint.is_snapshot() { self.snapshot_apply_color_matrix(i, matrix); }
+                else { blend::apply_instances_color_matrix(&mut self.instances[first_instance..], matrix, self.paint.srgb_blend); }
+                self.paint.keep.cycles.drop_slot_for(i);
+            }
             if self.paint.keep.cycles.has_open_cycle() {
                 self.paint.keep.cycles.observe_node(i, self.paint.node_animated_icon);
             }
@@ -297,7 +303,7 @@ impl RuntimeCore {
                 self.marks.resize(self.instances.len(), mark);
             }
             if self.tree.has_versioned_shapes() {
-                self.finish_versioned_shape_slot(i, eff_brightness, fade, fade_origin, clip, rounded.map(|(_, rad)| rad), mark, isolate, own_faded, in_open_layer);
+                self.finish_versioned_shape_slot(i, eff_brightness, eff_color_matrix, fade, fade_origin, clip, rounded.map(|(_, rad)| rad), mark, isolate, own_faded, in_open_layer);
             }
             let (pre_child_clip, mut own_child_fade) = (clip, [0.0f32; 4]);
             let n = &self.tree.nodes[i];
@@ -412,6 +418,7 @@ impl RuntimeCore {
                 };
             next_cold.blur = blur;
             next_cold.brightness = eff_brightness;
+            next_cold.color_matrix = eff_color_matrix;
             next_cold.cover = cover_offset;
             next_cold.pressed = pressed;
             next_cold.press_to = press_to;
