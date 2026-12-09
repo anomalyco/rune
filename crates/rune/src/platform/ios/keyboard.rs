@@ -64,17 +64,19 @@ pub(crate) fn objc_type_is_cgrect(objc_type: &str) -> bool {
 #[cfg(target_os = "ios")]
 #[allow(unsafe_code)]
 mod uikit {
-    use std::ffi::{CStr, c_char, c_void};
-    use std::ptr;
+    use std::ffi::{CStr, c_void};
+    use std::ptr::{self, NonNull};
     use std::sync::Arc;
 
     use block2::RcBlock;
     use objc2::encode::Encode;
     use objc2::rc::Retained;
-    use objc2::runtime::{AnyClass, AnyObject, Bool};
+    use objc2::runtime::{AnyObject, ProtocolObject};
     use objc2::{MainThreadMarker, msg_send};
     use objc2_core_foundation::{CGPoint, CGRect, CGSize};
-    use objc2_foundation::NSString;
+    use objc2_foundation::{
+        NSNotification, NSNotificationCenter, NSObjectProtocol, NSString, NSValue,
+    };
 
     use super::{
         KEYBOARD_FRAME_END_KEY, KEYBOARD_WILL_CHANGE_FRAME, KEYBOARD_WILL_HIDE,
@@ -84,20 +86,11 @@ mod uikit {
     use crate::platform::ios::machine::Event;
     use crate::platform::ios::view::step_view_retained;
 
-    unsafe fn read_cgrect_value(value: *mut AnyObject) -> Option<CGRect> {
-        if value.is_null() {
-            return None;
-        }
-        let ns_value_cls = AnyClass::get(c"NSValue")?;
-        // SAFETY: caller guarantees `value` is a live Objective-C object on the main thread.
-        let is_value: Bool = unsafe { msg_send![value, isKindOfClass: ns_value_cls] };
-        if !is_value.as_bool() {
-            return None;
-        }
-        let raw_type: *const c_char = unsafe { msg_send![value, objCType] };
-        if raw_type.is_null() {
-            return None;
-        }
+    fn read_cgrect_value(value: &AnyObject) -> Option<CGRect> {
+        let value = value.downcast_ref::<NSValue>()?;
+        let raw_type = value.objCType().as_ptr();
+        // SAFETY: `NSValue::objCType` returns a non-null, NUL-terminated C type-encoding string
+        // valid for the lifetime of `value`.
         let type_str = unsafe { CStr::from_ptr(raw_type) }.to_str().ok()?;
         if !CGRect::ENCODING.equivalent_to_str(type_str) {
             return None;
@@ -110,40 +103,42 @@ mod uikit {
             },
         };
         // SAFETY: `objCType` matched `CGRect::ENCODING`, so `value` holds exactly one `CGRect`
-        // of size `size_of::<CGRect>()`.
-        let _: () = unsafe {
-            msg_send![
-                value,
-                getValue: (&mut rect as *mut CGRect).cast::<c_void>(),
-                size: std::mem::size_of::<CGRect>()
-            ]
-        };
+        // of size `size_of::<CGRect>()` written into aligned local storage `rect`.
+        unsafe {
+            value.getValue_size(
+                NonNull::from(&mut rect).cast::<c_void>(),
+                std::mem::size_of::<CGRect>(),
+            );
+        }
         Some(rect)
     }
 
-    unsafe fn inset_from_notification(view: &AnyObject, notification: *mut AnyObject) -> f32 {
-        if notification.is_null() {
-            return 0.0;
-        }
-        // SAFETY: `UIView.window` and `NSNotification.userInfo` are main-thread UIKit/Foundation calls.
+    unsafe fn inset_from_notification(view: &AnyObject, notification: &NSNotification) -> f32 {
+        // SAFETY: `UIView.window` is a standard main-thread UIKit property on a live `UIView`.
         let window: *mut AnyObject = unsafe { msg_send![view, window] };
         if window.is_null() {
             return 0.0;
         }
-        let user_info: *mut AnyObject = unsafe { msg_send![notification, userInfo] };
-        if user_info.is_null() {
+        let Some(user_info) = notification.userInfo() else {
             return 0.0;
-        }
+        };
         let key = NSString::from_str(KEYBOARD_FRAME_END_KEY);
-        let value: *mut AnyObject = unsafe { msg_send![user_info, objectForKey: &*key] };
-        let Some(screen_rect) = (unsafe { read_cgrect_value(value) }) else {
+        let Some(value) = user_info.objectForKey(&key) else {
+            return 0.0;
+        };
+        let Some(screen_rect) = read_cgrect_value(&value) else {
             return 0.0;
         };
         // Convert screen coordinates -> window coordinates -> `RuneView` local bounds coordinates.
+        // SAFETY: `window` is the live non-null `UIWindow` returned above on the main thread;
+        // nil `fromWindow:` denotes screen coordinates.
         let win_rect: CGRect =
             unsafe { msg_send![window, convertRect: screen_rect, fromWindow: ptr::null::<AnyObject>()] };
+        // SAFETY: `view` is a live `UIView` on the main thread; nil `fromView:` denotes window
+        // coordinates.
         let kb_in_view: CGRect =
             unsafe { msg_send![view, convertRect: win_rect, fromView: ptr::null::<AnyObject>()] };
+        // SAFETY: `UIView.bounds` is a standard main-thread property on a live `UIView`.
         let bounds: CGRect = unsafe { msg_send![view, bounds] };
         keyboard_inset_from_rects(
             [
@@ -169,42 +164,39 @@ mod uikit {
     /// `NSNotificationCenter.removeObserver:` on teardown.
     pub(in crate::platform::ios) unsafe fn register_observers(
         slot: Arc<WakeSlot>,
-    ) -> Vec<Retained<AnyObject>> {
-        let Some(center_cls) = AnyClass::get(c"NSNotificationCenter") else {
-            return Vec::new();
-        };
-        // SAFETY: `NSNotificationCenter.defaultCenter` is a process-lifetime singleton.
-        let center: Retained<AnyObject> = unsafe { msg_send![center_cls, defaultCenter] };
+    ) -> Vec<Retained<ProtocolObject<dyn NSObjectProtocol>>> {
+        let center = NSNotificationCenter::defaultCenter();
         let mut tokens = Vec::with_capacity(2);
 
         let change_slot = Arc::clone(&slot);
-        let change_block = RcBlock::new(move |notification: *mut AnyObject| {
+        let change_block = RcBlock::new(move |notification: NonNull<NSNotification>| {
             // Main thread only: never touch `UIView` or `NSNotification` from a background thread.
             if MainThreadMarker::new().is_none() {
                 return;
             }
             if let Some(view) = change_slot.upgrade() {
+                // SAFETY: verified main thread; Foundation passes a live `NSNotification` for
+                // the duration of this callback, and `view` is strongly retained.
+                let inset = unsafe { inset_from_notification(&*view, notification.as_ref()) };
                 // SAFETY: verified main thread with a strongly retained live `RuneView`.
-                let inset = unsafe { inset_from_notification(&*view, notification) };
                 unsafe { step_view_retained(&view, Event::KeyboardInsetChanged(inset)) };
             }
         });
         let change_name = NSString::from_str(KEYBOARD_WILL_CHANGE_FRAME);
-        let change_token: Option<Retained<AnyObject>> = unsafe {
-            msg_send![
-                &*center,
-                addObserverForName: &*change_name,
-                object: ptr::null::<AnyObject>(),
-                queue: ptr::null::<AnyObject>(),
-                usingBlock: &*change_block
-            ]
-        };
-        if let Some(token) = change_token {
-            tokens.push(token);
-        }
+        // SAFETY: `change_block` captures only `Arc<WakeSlot>` (`Send + Sync`) and checks
+        // `MainThreadMarker` before touching UIKit; nil object/queue delivers synchronously and
+        // the returned token is removed on teardown.
+        tokens.push(unsafe {
+            center.addObserverForName_object_queue_usingBlock(
+                Some(&*change_name),
+                None,
+                None,
+                &change_block,
+            )
+        });
 
         let hide_slot = slot;
-        let hide_block = RcBlock::new(move |_notification: *mut AnyObject| {
+        let hide_block = RcBlock::new(move |_notification: NonNull<NSNotification>| {
             if MainThreadMarker::new().is_none() {
                 return;
             }
@@ -214,18 +206,17 @@ mod uikit {
             }
         });
         let hide_name = NSString::from_str(KEYBOARD_WILL_HIDE);
-        let hide_token: Option<Retained<AnyObject>> = unsafe {
-            msg_send![
-                &*center,
-                addObserverForName: &*hide_name,
-                object: ptr::null::<AnyObject>(),
-                queue: ptr::null::<AnyObject>(),
-                usingBlock: &*hide_block
-            ]
-        };
-        if let Some(token) = hide_token {
-            tokens.push(token);
-        }
+        // SAFETY: `hide_block` captures only `Arc<WakeSlot>` (`Send + Sync`) and checks
+        // `MainThreadMarker` before touching UIKit; nil object/queue delivers synchronously and
+        // the returned token is removed on teardown.
+        tokens.push(unsafe {
+            center.addObserverForName_object_queue_usingBlock(
+                Some(&*hide_name),
+                None,
+                None,
+                &hide_block,
+            )
+        });
 
         tokens
     }

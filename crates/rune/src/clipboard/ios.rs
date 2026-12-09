@@ -205,10 +205,10 @@ pub(super) fn assemble_content(
 #[cfg(target_os = "ios")]
 #[allow(unsafe_code)]
 mod uikit {
+    use objc2::msg_send;
     use objc2::rc::{Retained, autoreleasepool};
     use objc2::runtime::{AnyClass, AnyObject, Bool};
-    use objc2::{ClassType, msg_send};
-    use objc2_foundation::{NSArray, NSData, NSDictionary, NSString};
+    use objc2_foundation::{NSArray, NSData, NSDate, NSDictionary, NSNumber, NSString};
 
     use super::super::offer::MAX_FORMAT_BYTES;
     use super::*;
@@ -250,13 +250,11 @@ mod uikit {
                 let obj: Retained<AnyObject> = match val {
                     IosItemValue::String(s) => {
                         let ns = NSString::from_str(s);
-                        // SAFETY: `NSString` is a subclass of `NSObject` / `AnyObject`.
-                        unsafe { Retained::cast_unchecked(ns) }
+                        Retained::into_super(Retained::into_super(ns))
                     }
                     IosItemValue::Data(bytes) => {
                         let data = NSData::with_bytes(bytes);
-                        // SAFETY: `NSData` is a subclass of `NSObject` / `AnyObject`.
-                        unsafe { Retained::cast_unchecked(data) }
+                        Retained::into_super(Retained::into_super(data))
                     }
                 };
                 owned_vals.push(obj);
@@ -270,28 +268,20 @@ mod uikit {
             let mut opt_owned: Vec<Retained<AnyObject>> = Vec::new();
             if plan.local_only {
                 // SAFETY: `UIPasteboardOptionLocalOnly` is an immutable UIKit `NSString * const` static.
-                let opt_key = unsafe { UIPasteboardOptionLocalOnly.as_ref() };
-                if let (Some(opt_key), Some(num_cls)) = (opt_key, AnyClass::get(c"NSNumber")) {
-                    // SAFETY: `+[NSNumber numberWithBool:]` returns a valid Foundation number.
-                    let yes: Option<Retained<AnyObject>> =
-                        unsafe { msg_send![num_cls, numberWithBool: Bool::YES] };
-                    if let Some(yes) = yes {
-                        opt_keys.push(opt_key);
-                        opt_owned.push(yes);
-                    }
+                if let Some(opt_key) = unsafe { UIPasteboardOptionLocalOnly.as_ref() } {
+                    let yes = NSNumber::numberWithBool(true);
+                    opt_keys.push(opt_key);
+                    opt_owned.push(Retained::into_super(Retained::into_super(
+                        Retained::into_super(yes),
+                    )));
                 }
             }
             if let Some(secs) = plan.expiration_secs {
                 // SAFETY: `UIPasteboardOptionExpirationDate` is an immutable UIKit `NSString * const` static.
-                let opt_key = unsafe { UIPasteboardOptionExpirationDate.as_ref() };
-                if let (Some(opt_key), Some(date_cls)) = (opt_key, AnyClass::get(c"NSDate")) {
-                    // SAFETY: `+[NSDate dateWithTimeIntervalSinceNow:]` returns a valid `NSDate`.
-                    let date: Option<Retained<AnyObject>> =
-                        unsafe { msg_send![date_cls, dateWithTimeIntervalSinceNow: secs] };
-                    if let Some(date) = date {
-                        opt_keys.push(opt_key);
-                        opt_owned.push(date);
-                    }
+                if let Some(opt_key) = unsafe { UIPasteboardOptionExpirationDate.as_ref() } {
+                    let date = NSDate::dateWithTimeIntervalSinceNow(secs);
+                    opt_keys.push(opt_key);
+                    opt_owned.push(Retained::into_super(Retained::into_super(date)));
                 }
             }
             let opt_vals: Vec<&AnyObject> = opt_owned.iter().map(|v| &**v).collect();
@@ -334,15 +324,12 @@ mod uikit {
         // Fallback for items stored as `NSString` under a pasteboard type.
         // SAFETY: `valueForPasteboardType:` returns an object or `nil`; class checked before casting.
         let val: Option<Retained<AnyObject>> = unsafe { msg_send![pb, valueForPasteboardType: &*ns_ty] };
-        if let Some(val) = val {
-            let is_str: Bool = unsafe { msg_send![&*val, isKindOfClass: NSString::class()] };
-            if is_str.as_bool() {
-                // SAFETY: verified `isKindOfClass:[NSString class]` immediately above.
-                let s: Retained<NSString> = unsafe { Retained::cast_unchecked(val) };
-                let bytes = s.to_string().into_bytes();
-                if !bytes.is_empty() && bytes.len() <= max_bytes {
-                    return Some(bytes);
-                }
+        if let Some(val) = val
+            && let Some(s) = val.downcast_ref::<NSString>()
+        {
+            let bytes = s.to_string().into_bytes();
+            if !bytes.is_empty() && bytes.len() <= max_bytes {
+                return Some(bytes);
             }
         }
         None
@@ -371,6 +358,8 @@ mod uikit {
         // returns an autoreleased `NSData *` or `nil` inside this autoreleasepool.
         let img: Option<Retained<AnyObject>> = unsafe { msg_send![pb, image] };
         let img = img?;
+        // SAFETY: `img` is a live retained `UIImage`; `UIImagePNGRepresentation` returns null or
+        // an autoreleased `NSData *` in the enclosing `autoreleasepool`.
         let data_ptr = unsafe { UIImagePNGRepresentation(Retained::as_ptr(&img) as *mut AnyObject) };
         if data_ptr.is_null() {
             return None;

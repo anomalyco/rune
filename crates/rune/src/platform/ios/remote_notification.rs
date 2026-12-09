@@ -36,15 +36,18 @@ pub(crate) fn normalize_payload_json(bytes: &[u8]) -> String {
 #[cfg(target_os = "ios")]
 #[allow(unsafe_code)]
 mod native {
-    use std::ffi::{CStr, c_char, c_void};
+    use std::ffi::CStr;
     use std::panic::{AssertUnwindSafe, catch_unwind};
     use std::ptr;
 
     use block2::{Block, RcBlock};
     use objc2::rc::autoreleasepool;
-    use objc2::runtime::{AnyClass, AnyObject, Bool};
+    use objc2::runtime::{AnyClass, AnyObject, NSObject, NSObjectProtocol};
     use objc2::{MainThreadMarker, msg_send};
-    use objc2_foundation::NSString;
+    use objc2_foundation::{
+        NSArray, NSData, NSDictionary, NSError, NSJSONSerialization, NSJSONWritingOptions, NSNull,
+        NSNumber, NSString,
+    };
 
     use crate::app::remote_notification::{
         self, RemoteNotificationCompletion, RemoteNotificationFetchResult,
@@ -128,191 +131,105 @@ mod native {
         )
     }
 
-    /// Copies the bytes of an `NSData *` into a `Vec<u8>`.
-    ///
-    /// # Safety
-    /// `data` must be null or a live `NSData *` valid for the current autorelease pool.
-    unsafe fn nsdata_to_vec(data: *mut AnyObject) -> Vec<u8> {
-        if data.is_null() {
-            return Vec::new();
-        }
-        // SAFETY: caller guarantees `data` is a live `NSData *`; `bytes` returns `const void *`
-        // (`*const c_void`) readable for `length` bytes when `length > 0`.
-        unsafe {
-            let len: usize = msg_send![data, length];
-            if len == 0 {
-                return Vec::new();
-            }
-            let ptr: *const c_void = msg_send![data, bytes];
-            if ptr.is_null() {
-                return Vec::new();
-            }
-            std::slice::from_raw_parts(ptr.cast::<u8>(), len).to_vec()
-        }
-    }
-
-    /// Extracts a non-empty error string from an `NSError *`.
-    ///
-    /// # Safety
-    /// `error` must be null or a live `NSError *` valid for the current autorelease pool.
-    unsafe fn nserror_to_string(error: *mut AnyObject) -> String {
-        if error.is_null() {
-            return normalize_error_message(None);
-        }
-        // SAFETY: caller guarantees `error` is a live `NSError *` inside an autorelease pool.
-        let desc: Option<String> = unsafe {
-            let raw: *mut NSString = msg_send![error, localizedDescription];
-            raw.as_ref().map(ToString::to_string)
-        };
-        normalize_error_message(desc.as_deref())
-    }
-
     /// Converts an Objective-C object to its `[obj description]` string.
-    ///
-    /// # Safety
-    /// `obj` must be non-null and a live Objective-C object valid for the current autorelease pool.
-    unsafe fn object_description(obj: *mut AnyObject) -> String {
-        // SAFETY: caller guarantees `obj` is a live Objective-C object inside an autorelease pool.
-        unsafe {
-            let raw: *mut NSString = msg_send![obj, description];
-            raw.as_ref().map(ToString::to_string).unwrap_or_default()
-        }
+    fn object_description(obj: &AnyObject) -> String {
+        obj.downcast_ref::<NSObject>()
+            .and_then(|ns_obj| ns_obj.description().downcast::<NSString>().ok())
+            .map(|s| s.to_string())
+            .unwrap_or_default()
     }
 
     /// Depth-capped fallback converter for `NSDictionary` trees containing non-JSON Foundation
     /// values (such as `NSDate`, `NSData`, or `NSURL`) rejected by `NSJSONSerialization`.
-    ///
-    /// # Safety
-    /// `obj` must be null or a live Foundation object valid for the current autorelease pool.
-    unsafe fn ns_object_to_json_value(obj: *mut AnyObject, depth: usize) -> serde_json::Value {
-        if obj.is_null() || depth >= MAX_JSON_DEPTH {
+    fn ns_object_to_json_value(obj: &AnyObject, depth: usize) -> serde_json::Value {
+        if depth >= MAX_JSON_DEPTH {
             return serde_json::Value::Null;
         }
-        // SAFETY: caller guarantees `obj` is a live Foundation object inside an autorelease pool;
-        // every typed message is guarded by `isKindOfClass:`.
-        unsafe {
-            if let Some(null_cls) = AnyClass::get(c"NSNull") {
-                let is_null: Bool = msg_send![obj, isKindOfClass: null_cls];
-                if is_null.as_bool() {
-                    return serde_json::Value::Null;
-                }
-            }
-            if let Some(str_cls) = AnyClass::get(c"NSString") {
-                let is_str: Bool = msg_send![obj, isKindOfClass: str_cls];
-                if is_str.as_bool() {
-                    let s: &NSString = &*obj.cast::<NSString>();
-                    return serde_json::Value::String(s.to_string());
-                }
-            }
-            if let Some(num_cls) = AnyClass::get(c"NSNumber") {
-                let is_num: Bool = msg_send![obj, isKindOfClass: num_cls];
-                if is_num.as_bool() {
-                    let yes_num: *mut AnyObject = msg_send![num_cls, numberWithBool: Bool::YES];
-                    if obj == yes_num {
-                        return serde_json::Value::Bool(true);
-                    }
-                    let no_num: *mut AnyObject = msg_send![num_cls, numberWithBool: Bool::NO];
-                    if obj == no_num {
-                        return serde_json::Value::Bool(false);
-                    }
-                    let raw_type: *const c_char = msg_send![obj, objCType];
-                    let tag = if raw_type.is_null() {
-                        0
-                    } else {
-                        CStr::from_ptr(raw_type).to_bytes().first().copied().unwrap_or(0)
-                    };
-                    return match tag {
-                        b'B' => {
-                            let b: Bool = msg_send![obj, boolValue];
-                            serde_json::Value::Bool(b.as_bool())
-                        }
-                        b'c' | b's' | b'i' | b'l' | b'q' => {
-                            let n: i64 = msg_send![obj, longLongValue];
-                            serde_json::Value::from(n)
-                        }
-                        b'C' | b'S' | b'I' | b'L' | b'Q' => {
-                            let u: u64 = msg_send![obj, unsignedLongLongValue];
-                            serde_json::Value::from(u)
-                        }
-                        _ => {
-                            let f: f64 = msg_send![obj, doubleValue];
-                            serde_json::Number::from_f64(f)
-                                .map_or(serde_json::Value::Null, serde_json::Value::Number)
-                        }
-                    };
-                }
-            }
-            if let Some(arr_cls) = AnyClass::get(c"NSArray") {
-                let is_arr: Bool = msg_send![obj, isKindOfClass: arr_cls];
-                if is_arr.as_bool() {
-                    let count: usize = msg_send![obj, count];
-                    let mut items = Vec::with_capacity(count.min(256));
-                    for idx in 0..count {
-                        let item: *mut AnyObject = msg_send![obj, objectAtIndex: idx];
-                        items.push(ns_object_to_json_value(item, depth + 1));
-                    }
-                    return serde_json::Value::Array(items);
-                }
-            }
-            if let Some(dict_cls) = AnyClass::get(c"NSDictionary") {
-                let is_dict: Bool = msg_send![obj, isKindOfClass: dict_cls];
-                if is_dict.as_bool() {
-                    let keys: *mut AnyObject = msg_send![obj, allKeys];
-                    let mut map = serde_json::Map::new();
-                    if !keys.is_null() {
-                        let count: usize = msg_send![keys, count];
-                        for idx in 0..count {
-                            let key: *mut AnyObject = msg_send![keys, objectAtIndex: idx];
-                            if key.is_null() {
-                                continue;
-                            }
-                            let key_str = object_description(key);
-                            let val: *mut AnyObject = msg_send![obj, objectForKey: key];
-                            map.insert(key_str, ns_object_to_json_value(val, depth + 1));
-                        }
-                    }
-                    return serde_json::Value::Object(map);
-                }
-            }
-            serde_json::Value::String(object_description(obj))
+        if obj.downcast_ref::<NSNull>().is_some() {
+            return serde_json::Value::Null;
         }
+        if let Some(s) = obj.downcast_ref::<NSString>() {
+            return serde_json::Value::String(s.to_string());
+        }
+        if let Some(num) = obj.downcast_ref::<NSNumber>() {
+            let yes_num = NSNumber::numberWithBool(true);
+            if ptr::eq(num, &*yes_num) {
+                return serde_json::Value::Bool(true);
+            }
+            let no_num = NSNumber::numberWithBool(false);
+            if ptr::eq(num, &*no_num) {
+                return serde_json::Value::Bool(false);
+            }
+            // SAFETY: `NSValue::objCType` returns a non-null, NUL-terminated C type-encoding
+            // string valid for the lifetime of `num`.
+            let tag = unsafe { CStr::from_ptr(num.objCType().as_ptr()) }
+                .to_bytes()
+                .first()
+                .copied()
+                .unwrap_or(0);
+            return match tag {
+                b'B' => serde_json::Value::Bool(num.boolValue()),
+                b'c' | b's' | b'i' | b'l' | b'q' => serde_json::Value::from(num.longLongValue()),
+                b'C' | b'S' | b'I' | b'L' | b'Q' => {
+                    serde_json::Value::from(num.unsignedLongLongValue())
+                }
+                _ => serde_json::Number::from_f64(num.doubleValue())
+                    .map_or(serde_json::Value::Null, serde_json::Value::Number),
+            };
+        }
+        if let Some(arr) = obj.downcast_ref::<NSArray>() {
+            let count = arr.count();
+            let mut items = Vec::with_capacity(count.min(256));
+            for idx in 0..count {
+                let item = arr.objectAtIndex(idx);
+                items.push(ns_object_to_json_value(&item, depth + 1));
+            }
+            return serde_json::Value::Array(items);
+        }
+        if let Some(dict) = obj.downcast_ref::<NSDictionary>() {
+            let keys = dict.allKeys();
+            let mut map = serde_json::Map::new();
+            for idx in 0..keys.count() {
+                let key = keys.objectAtIndex(idx);
+                let key_str = object_description(&key);
+                let val = dict
+                    .objectForKey(&key)
+                    .map_or(serde_json::Value::Null, |v| {
+                        ns_object_to_json_value(&v, depth + 1)
+                    });
+                map.insert(key_str, val);
+            }
+            return serde_json::Value::Object(map);
+        }
+        serde_json::Value::String(object_description(obj))
     }
 
-    /// Serializes UIKit's `userInfo` `NSDictionary *` to a JSON string.
+    /// Serializes UIKit's `userInfo` `NSDictionary` to a JSON string.
     ///
     /// Uses `NSJSONSerialization` when `isValidJSONObject:` accepts the dictionary (covering all
     /// standard APNs payloads without throwing an Objective-C exception) and falls back to a
     /// depth-capped recursive Foundation-to-JSON conversion otherwise.
-    ///
-    /// # Safety
-    /// `user_info` must be null or a live `NSDictionary *` valid for the current autorelease pool.
-    unsafe fn user_info_to_json(user_info: *mut AnyObject) -> String {
-        if user_info.is_null() {
-            return EMPTY_PAYLOAD_JSON.to_owned();
+    fn user_info_to_json(user_info: &AnyObject) -> String {
+        // SAFETY: `user_info` is a live Foundation object; `isValidJSONObject:` is checked before
+        // `dataWithJSONObject:options:error:` so Foundation never throws
+        // `NSInvalidArgumentException`.
+        let serialized = unsafe {
+            NSJSONSerialization::isValidJSONObject(user_info)
+                .then(|| {
+                    NSJSONSerialization::dataWithJSONObject_options_error(
+                        user_info,
+                        NSJSONWritingOptions::empty(),
+                    )
+                    .ok()
+                })
+                .flatten()
+        };
+        if let Some(data) = serialized {
+            return normalize_payload_json(&data.to_vec());
         }
-        // SAFETY: caller guarantees `user_info` is a live `NSDictionary *` inside an autorelease
-        // pool; `isValidJSONObject:` is checked before `dataWithJSONObject:options:error:` so
-        // Foundation never throws `NSInvalidArgumentException`.
-        unsafe {
-            if let Some(json_cls) = AnyClass::get(c"NSJSONSerialization") {
-                let valid: Bool = msg_send![json_cls, isValidJSONObject: user_info];
-                if valid.as_bool() {
-                    let data: *mut AnyObject = msg_send![
-                        json_cls,
-                        dataWithJSONObject: user_info,
-                        options: 0usize,
-                        error: ptr::null_mut::<*mut AnyObject>()
-                    ];
-                    if !data.is_null() {
-                        let bytes = nsdata_to_vec(data);
-                        return normalize_payload_json(&bytes);
-                    }
-                }
-            }
-            match ns_object_to_json_value(user_info, 0) {
-                serde_json::Value::Object(map) => serde_json::Value::Object(map).to_string(),
-                _ => EMPTY_PAYLOAD_JSON.to_owned(),
-            }
+        match ns_object_to_json_value(user_info, 0) {
+            serde_json::Value::Object(map) => serde_json::Value::Object(map).to_string(),
+            _ => EMPTY_PAYLOAD_JSON.to_owned(),
         }
     }
 
@@ -358,9 +275,14 @@ mod native {
     /// `device_token` must be null or a live `NSData *` passed by UIKit on the main thread.
     pub(in crate::platform::ios) unsafe fn did_register_device_token(device_token: *mut AnyObject) {
         let caught = catch_unwind(AssertUnwindSafe(|| {
-            // SAFETY: caller guarantees `device_token` is a live `NSData *` (or null) on the main
-            // thread, read inside this autorelease pool.
-            let bytes = autoreleasepool(|_| unsafe { nsdata_to_vec(device_token) });
+            let bytes = autoreleasepool(|_| {
+                // SAFETY: caller guarantees `device_token` is null or a live `NSData *` on the
+                // main thread, valid for this autorelease pool.
+                unsafe { device_token.as_ref() }
+                    .and_then(|obj| obj.downcast_ref::<NSData>())
+                    .map(NSData::to_vec)
+                    .unwrap_or_default()
+            });
             let _accepted = remote_notification::try_receive_token(Ok(bytes));
         }));
         if caught.is_err() {
@@ -374,9 +296,14 @@ mod native {
     /// `error` must be null or a live `NSError *` passed by UIKit on the main thread.
     pub(in crate::platform::ios) unsafe fn did_fail_to_register(error: *mut AnyObject) {
         let caught = catch_unwind(AssertUnwindSafe(|| {
-            // SAFETY: caller guarantees `error` is a live `NSError *` (or null) on the main
-            // thread, read inside this autorelease pool.
-            let message = autoreleasepool(|_| unsafe { nserror_to_string(error) });
+            let message = autoreleasepool(|_| {
+                // SAFETY: caller guarantees `error` is null or a live `NSError *` on the main
+                // thread, valid for this autorelease pool.
+                let desc = unsafe { error.as_ref() }
+                    .and_then(|obj| obj.downcast_ref::<NSError>())
+                    .map(|err| err.localizedDescription().to_string());
+                normalize_error_message(desc.as_deref())
+            });
             let _accepted = remote_notification::try_receive_token(Err(message));
         }));
         if caught.is_err() {
@@ -398,9 +325,12 @@ mod native {
         // SAFETY: caller guarantees `completion_handler` matches the UIKit block ABI (or is null).
         let completion = unsafe { wrap_fetch_completion(completion_handler) };
         let caught = catch_unwind(AssertUnwindSafe(move || {
-            // SAFETY: caller guarantees `user_info` is a live `NSDictionary *` (or null) on the
-            // main thread, read inside this autorelease pool.
-            let payload_json = autoreleasepool(|_| unsafe { user_info_to_json(user_info) });
+            let payload_json = autoreleasepool(|_| {
+                // SAFETY: caller guarantees `user_info` is null or a live `NSDictionary *` on the
+                // main thread, valid for this autorelease pool.
+                unsafe { user_info.as_ref() }
+                    .map_or_else(|| EMPTY_PAYLOAD_JSON.to_owned(), user_info_to_json)
+            });
             let _accepted = remote_notification::try_receive_notification(payload_json, completion);
         }));
         if caught.is_err() {

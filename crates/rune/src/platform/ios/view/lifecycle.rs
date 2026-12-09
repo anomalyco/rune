@@ -4,15 +4,14 @@
 
 #![allow(unsafe_code)]
 
-use std::ffi::{CStr, c_char};
-use std::ptr;
+use std::ptr::NonNull;
 use std::sync::Arc;
 
 use block2::RcBlock;
 use objc2::rc::Retained;
-use objc2::runtime::{AnyClass, AnyObject};
+use objc2::runtime::{AnyObject, ProtocolObject};
 use objc2::{MainThreadMarker, msg_send};
-use objc2_foundation::NSString;
+use objc2_foundation::{NSNotification, NSNotificationCenter, NSObjectProtocol, NSString};
 
 use crate::platform::main_queue;
 
@@ -55,12 +54,9 @@ pub(super) unsafe fn read_view_text_scale(view: &AnyObject) -> f32 {
         let traits: *mut AnyObject = msg_send![view, traitCollection];
         if !traits.is_null() {
             let category: *mut AnyObject = msg_send![traits, preferredContentSizeCategory];
-            if !category.is_null() {
-                let utf8: *const c_char = msg_send![category, UTF8String];
-                if !utf8.is_null()
-                    && let Ok(name) = CStr::from_ptr(utf8).to_str()
-                    && let Some(scale) = lifecycle::content_size_category_to_text_scale(name)
-                {
+            if let Some(category) = category.as_ref().and_then(|o| o.downcast_ref::<NSString>()) {
+                let name = category.to_string();
+                if let Some(scale) = lifecycle::content_size_category_to_text_scale(&name) {
                     return scale;
                 }
             }
@@ -133,16 +129,14 @@ unsafe fn deliver_notification(view: &Retained<AnyObject>, kind: LifecycleNotifi
 
 /// Registers UIKit lifecycle, memory-warning, Reduce Motion, and Dynamic Type observers on
 /// `NSNotificationCenter.defaultCenter` forwarding into `RuneView`.
-pub(super) unsafe fn register_observers(slot: Arc<WakeSlot>) -> Vec<Retained<AnyObject>> {
-    let Some(center_cls) = AnyClass::get(c"NSNotificationCenter") else {
-        return Vec::new();
-    };
-    // SAFETY: `NSNotificationCenter.defaultCenter` is a process-lifetime singleton.
-    let center: Retained<AnyObject> = unsafe { msg_send![center_cls, defaultCenter] };
+pub(super) unsafe fn register_observers(
+    slot: Arc<WakeSlot>,
+) -> Vec<Retained<ProtocolObject<dyn NSObjectProtocol>>> {
+    let center = NSNotificationCenter::defaultCenter();
     let mut tokens = Vec::with_capacity(OBSERVED_NOTIFICATIONS.len());
     for &(name, kind) in OBSERVED_NOTIFICATIONS {
         let slot_cb = Arc::clone(&slot);
-        let block = RcBlock::new(move |_: *mut AnyObject| {
+        let block = RcBlock::new(move |_: NonNull<NSNotification>| {
             match lifecycle::classify_observer_dispatch(
                 MainThreadMarker::new().is_some(),
                 slot_cb.is_alive(),
@@ -180,38 +174,28 @@ pub(super) unsafe fn register_observers(slot: Arc<WakeSlot>) -> Vec<Retained<Any
                 &ns_name_owned
             }
         };
-        // SAFETY: `addObserverForName:object:queue:usingBlock:` returns a retained token removed on teardown.
-        let token: Option<Retained<AnyObject>> = unsafe {
-            msg_send![
-                &*center,
-                addObserverForName: ns_name,
-                object: ptr::null::<AnyObject>(),
-                queue: ptr::null::<AnyObject>(),
-                usingBlock: &*block
-            ]
-        };
-        if let Some(token) = token {
-            tokens.push(token);
-        }
+        // SAFETY: `block` captures only `Send + Sync` state (`Arc<WakeSlot>` and `Copy` enum) and
+        // hops to the main queue when fired off-main; nil object/queue delivers synchronously and
+        // the returned token is removed on teardown.
+        tokens.push(unsafe {
+            center.addObserverForName_object_queue_usingBlock(Some(ns_name), None, None, &block)
+        });
     }
     tokens
 }
 
 /// Removes all notification tokens previously returned by [`register_observers`].
-pub(super) unsafe fn remove_observers(observers: &mut Vec<Retained<AnyObject>>) {
+pub(super) unsafe fn remove_observers(
+    observers: &mut Vec<Retained<ProtocolObject<dyn NSObjectProtocol>>>,
+) {
     if observers.is_empty() {
         return;
     }
-    if let Some(center_cls) = AnyClass::get(c"NSNotificationCenter") {
-        // SAFETY: `NSNotificationCenter.defaultCenter` is a process-lifetime singleton.
-        let center: Retained<AnyObject> = unsafe { msg_send![center_cls, defaultCenter] };
-        for token in observers.drain(..) {
-            // SAFETY: each `token` was returned by `addObserverForName:object:queue:usingBlock:`.
-            unsafe {
-                let _: () = msg_send![&*center, removeObserver: &*token];
-            }
+    let center = NSNotificationCenter::defaultCenter();
+    for token in observers.drain(..) {
+        // SAFETY: each `token` was returned by `addObserverForName:object:queue:usingBlock:`.
+        unsafe {
+            center.removeObserver((*token).as_ref());
         }
-    } else {
-        observers.clear();
     }
 }
