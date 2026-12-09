@@ -120,3 +120,27 @@ fn gesture_wake_after_idle_opens_session_resets_workload_and_deduplicates_with_f
     tracker.mark_closed();
     assert!(!tracker.is_active());
 }
+
+#[test]
+fn unavailable_session_never_retries_open_on_subsequent_frames_or_touches() {
+    let t0 = crate::time::now();
+    let mut tracker = PerfHintTracker::new();
+
+    // First wake emits OpenSession; platform reports createSession/manager failure via mark_unavailable().
+    let initial: Vec<_> = tracker.on_gesture_wake(t0, 101, None).into_iter().collect();
+    assert!(initial.iter().any(|a| matches!(a, PerfHintAction::OpenSession { .. })));
+    tracker.mark_unavailable();
+    assert!(!tracker.is_active());
+
+    // Subsequent frame start, frame complete, touch wake, and post-suspend wake emit zero OpenSession actions.
+    assert!(tracker.on_frame_start(t0 + Duration::from_millis(8), 101, Some(202)).is_empty());
+    assert!(
+        tracker
+            .on_frame_complete(t0 + Duration::from_millis(12), true, 101, Some(202), 3_000_000, 0, 1_000_000)
+            .is_empty()
+    );
+    assert!(tracker.on_gesture_wake(t0 + Duration::from_secs(2), 101, Some(202)).is_empty());
+    assert!(tracker.on_suspend().is_empty());
+    assert!(tracker.on_frame_start(t0 + Duration::from_secs(3), 101, Some(202)).is_empty());
+    assert!(!tracker.is_active());
+}

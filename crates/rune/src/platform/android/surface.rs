@@ -389,7 +389,8 @@ impl AndroidSurface {
         if let Some(worker) = &mut self.present {
             let t0 = crate::time::now();
             worker.wait();
-            self.last_wait_present_nanos = t0.elapsed().as_nanos().min(u64::MAX as u128) as u64;
+            let elapsed = t0.elapsed().as_nanos().min(u64::MAX as u128) as u64;
+            self.last_wait_present_nanos = self.last_wait_present_nanos.saturating_add(elapsed);
         }
     }
 

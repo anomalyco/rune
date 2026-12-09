@@ -85,6 +85,7 @@ pub(crate) enum PerfHintAction {
 pub(crate) struct PerfHintTracker {
     target_nanos: i64,
     active: bool,
+    unavailable: bool,
     tids: [i32; 2],
     tid_count: usize,
     last_activity: Option<Instant>,
@@ -102,6 +103,7 @@ impl PerfHintTracker {
         Self {
             target_nanos: DEFAULT_TARGET_NANOS,
             active: false,
+            unavailable: false,
             tids: [0; 2],
             tid_count: 0,
             last_activity: None,
@@ -131,6 +133,9 @@ impl PerfHintTracker {
         present_tid: Option<i32>,
         fx: &mut Effects<PerfHintAction>,
     ) -> bool {
+        if self.unavailable {
+            return false;
+        }
         let (tids, count) = normalize_tids(ui_tid, present_tid);
         if count == 0 {
             return false;
@@ -238,13 +243,22 @@ impl PerfHintTracker {
         fx
     }
 
-    /// Called when the underlying platform failed to open an ADPF session (e.g. API < 33 or null
-    /// manager) so local state stays closed without leaking phantom `active = true`.
+    /// Called when the underlying platform failed to open an ADPF session so local state stays
+    /// closed without leaking phantom `active = true`.
     #[cfg(any(target_os = "android", test))]
     pub(crate) fn mark_closed(&mut self) {
         self.active = false;
         self.tids = [0; 2];
         self.tid_count = 0;
+    }
+
+    /// Permanently disables ADPF session opening after the platform reports ADPF is unsupported
+    /// (e.g. API < 33, null manager, or `APerformanceHint_createSession` returning null), so
+    /// subsequent frames and touches emit no `OpenSession` actions.
+    #[cfg(any(target_os = "android", test))]
+    pub(crate) fn mark_unavailable(&mut self) {
+        self.unavailable = true;
+        self.mark_closed();
     }
 
     #[cfg(test)]
@@ -289,10 +303,6 @@ mod sys {
         set_threads: Option<SetThreadsFn>,
         notify_workload_reset: Option<NotifyWorkloadResetFn>,
     }
-
-    // SAFETY: Resolved function pointers in `libandroid.so` live for the process lifetime.
-    unsafe impl Send for AdpfFns {}
-    unsafe impl Sync for AdpfFns {}
 
     static ADPF: OnceLock<Option<AdpfFns>> = OnceLock::new();
 
@@ -361,11 +371,17 @@ mod sys {
         }
 
         pub(crate) fn on_gesture_wake(&mut self, now: Instant, present_tid: Option<i32>) {
+            if self.unavailable {
+                return;
+            }
             let fx = self.tracker.on_gesture_wake(now, current_tid(), present_tid);
             self.apply(fx);
         }
 
         pub(crate) fn on_frame_start(&mut self, now: Instant, present_tid: Option<i32>) {
+            if self.unavailable {
+                return;
+            }
             let fx = self.tracker.on_frame_start(now, current_tid(), present_tid);
             self.apply(fx);
         }
@@ -379,6 +395,9 @@ mod sys {
             wait_present_ns: u64,
             submit_ns: u64,
         ) {
+            if self.unavailable {
+                return;
+            }
             let fx = self.tracker.on_frame_complete(
                 now,
                 drew,
@@ -407,6 +426,7 @@ mod sys {
             let mgr = unsafe { (fns.get_manager)() };
             if mgr.is_null() {
                 self.unavailable = true;
+                self.tracker.mark_unavailable();
             } else {
                 self.manager = mgr;
             }
@@ -414,16 +434,25 @@ mod sys {
         }
 
         fn open_raw(&mut self, fns: &AdpfFns, tids: &[i32], target_nanos: i64) {
-            let mgr = self.ensure_manager(fns);
-            if mgr.is_null() || tids.is_empty() {
+            if self.unavailable {
+                self.tracker.mark_unavailable();
+                return;
+            }
+            if tids.is_empty() {
                 self.tracker.mark_closed();
+                return;
+            }
+            let mgr = self.ensure_manager(fns);
+            if mgr.is_null() {
+                self.tracker.mark_unavailable();
                 return;
             }
             let pids: [libc::pid_t; 2] = [tids[0] as libc::pid_t, *tids.get(1).unwrap_or(&0) as libc::pid_t];
             // SAFETY: `mgr` is non-null, `pids` holds `tids.len()` valid Linux TIDs, `target_nanos > 0`.
             let session = unsafe { (fns.create_session)(mgr, pids.as_ptr(), tids.len(), target_nanos) };
             if session.is_null() {
-                self.tracker.mark_closed();
+                self.unavailable = true;
+                self.tracker.mark_unavailable();
             } else {
                 self.session = session;
             }
@@ -439,9 +468,12 @@ mod sys {
         }
 
         fn apply(&mut self, fx: Effects<PerfHintAction>) {
+            if fx.is_empty() {
+                return;
+            }
             let Some(fns) = load_adpf() else {
                 self.unavailable = true;
-                self.tracker.mark_closed();
+                self.tracker.mark_unavailable();
                 return;
             };
             for action in fx {
