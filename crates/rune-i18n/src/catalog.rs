@@ -82,6 +82,30 @@ impl Messages {
         let text_end = start.checked_add(len)?;
         text.get(start as usize..text_end as usize)
     }
+
+    /// Publishes an owned `(text, spans)` table at most once, giving the buffers `'static`
+    /// lifetime only for the single winning initializer and dropping them otherwise.
+    fn publish_owned(&self, text: Box<str>, spans: Box<[u8]>) -> bool {
+        self.publish_with(move || {
+            let text: &'static str = Box::leak(text);
+            let spans: &'static [u8] = Box::leak(spans);
+            (text, spans)
+        })
+    }
+
+    /// Initializes `self.loaded` at most once. Only the single winning caller invokes `init`; any
+    /// concurrent loser or already-embedded locale drops `init` without running it.
+    fn publish_with(&self, init: impl FnOnce() -> (&'static str, &'static [u8])) -> bool {
+        if self.embedded.is_some() {
+            return false;
+        }
+        let mut published = false;
+        self.loaded.get_or_init(|| {
+            published = true;
+            init()
+        });
+        published
+    }
 }
 
 /// A locale's message for a key, borrowed from its blob.
@@ -177,6 +201,12 @@ impl Catalog {
     pub fn load_json(&self, locale: usize, json: &str) -> Result<(), String> {
         let Some(messages) = self.messages.get(locale) else { return Err(format!("no locale {locale}")) };
         if messages.present() { return Ok(()); }
+        let (text, spans) = self.parse_json(locale, json)?;
+        messages.publish_owned(text, spans);
+        Ok(())
+    }
+
+    fn parse_json(&self, locale: usize, json: &str) -> Result<(Box<str>, Box<[u8]>), String> {
         let serde_json::Value::Object(map) = serde_json::from_str(json).map_err(|e| e.to_string())? else {
             return Err("not a JSON object".into());
         };
@@ -186,8 +216,7 @@ impl Catalog {
         let rtl = self.locales.get(locale).is_some_and(LocaleInfo::rtl) && !self.locales.first().is_some_and(LocaleInfo::rtl);
         let isolate: Option<&Isolate<'_, 'static>> = if rtl { Some(&source) } else { None };
         let (text, spans) = blob(self.keys, self.plurals, |key| map.get(key).and_then(serde_json::Value::as_str), isolate);
-        messages.loaded.set((Box::leak(text.into_boxed_str()), Box::leak(spans.into_boxed_slice()))).ok();
-        Ok(())
+        Ok((text.into_boxed_str(), spans.into_boxed_slice()))
     }
 
     /// Fills a locale the build left for run time (`Messages::later`) from the blob the build
@@ -201,7 +230,7 @@ impl Catalog {
         if spans.len() != self.keys.len() * 8 {
             return Err(format!("the span table has {} bytes, the catalog has {} keys", spans.len(), self.keys.len()));
         }
-        messages.loaded.set((text, spans)).ok();
+        messages.publish_with(|| (text, spans));
         Ok(())
     }
 
