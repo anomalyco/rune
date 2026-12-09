@@ -104,7 +104,7 @@ pub(crate) use handlers::android_tilt_orientation_to_tilt;
 pub use help::{HelpKey, TextHelp};
 pub(crate) use help::{HELP_KEY, HELP_ROW, HelpKeyIcon, help_words};
 pub use input::{Autofill, InputMode, InputSpec, TextGeometryLine, auto_grow, edit_access, text_input};
-pub use text::{InputPress, edit_access_opt};
+pub use text::{InputPress, edit_access_opt, secret_edit_access, secret_edit_access_opt, secret_input};
 pub(crate) use input::InputModelFlags;
 pub use items::VirtualItems;
 pub use layout::GridTrack;

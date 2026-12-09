@@ -70,6 +70,7 @@ impl TextEdit {
             self.focus = map_offset(&self.text, &next, pre, old_mid, new_mid, self.focus);
             let mut old = std::mem::replace(&mut self.text, next);
             wipe(&mut old);
+            self.content_rev.bump();
             self.column = Column::Free;
             self.affinity = parley::Affinity::Downstream;
             self.sync_invariants();
@@ -81,6 +82,7 @@ impl TextEdit {
         let recorded = self.recording().then(|| (self.meta_now(), self.prior(&self.text, all_collapsed)));
 
         let old = std::mem::replace(&mut self.text, next);
+        self.content_rev.bump();
 
         // Remap primary and secondary carets.
         self.anchor = map_offset(&old, &self.text, pre, old_mid, new_mid, self.anchor);
@@ -304,6 +306,7 @@ impl TextEdit {
         let new_len = next.len();
         wipe(&mut self.text);
         self.text = next;
+        self.content_rev.bump();
         self.anchor = new_len;
         self.focus = new_len;
         self.secondary.clear();

@@ -27,8 +27,28 @@
 mod env;
 mod langs;
 mod rt;
+mod session;
+#[cfg(test)]
+mod session_tests;
 #[cfg(test)]
 mod tests;
+
+pub use session::EditError;
+pub use session::EditReport;
+pub use session::HighlightSession;
+pub use session::LEXER_DIGEST;
+pub use session::LineBytePos;
+pub use session::LineChange;
+pub use session::LineEnding;
+pub use session::LineStatus;
+pub use session::LineTokens;
+pub use session::SessionConfig;
+pub use session::SessionEdit;
+pub use session::SessionPhase;
+pub use session::SessionStamp;
+pub use session::StepBudget;
+pub use session::StepResult;
+pub use session::Utf16Pos;
 
 include!(concat!(env!("OUT_DIR"), "/highlights.rs"));
 

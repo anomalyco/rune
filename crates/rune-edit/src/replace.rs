@@ -115,6 +115,7 @@ impl TextEdit {
                 self.blocks.invalidate_cache();
             }
             self.text.replace_range(a..b, s);
+            self.content_rev.bump();
             self.shift_display_transforms_for_replace(a, b, ins_len);
             self.record_group_shift(a, del_len, ins_len);
             self.anchor = a + ins_len;
@@ -235,6 +236,7 @@ impl TextEdit {
             self.marks.replace_if_changed(updated_marks);
         }
         self.text.replace_range(a..b, s);
+        self.content_rev.bump();
         self.shift_display_transforms_for_replace(a, b, ins_len);
         self.record_group_shift(a, del_len, ins_len);
         self.anchor = a + ins_len;
