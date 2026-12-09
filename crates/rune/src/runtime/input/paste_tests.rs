@@ -336,8 +336,8 @@ fn timeout_and_empty_error_replies_flush_queued_keys_without_loss() {
     assert_eq!(rt.edit.paste_queue.pending_len(), 0);
     assert_eq!(rt.wake_deadline(), None);
 
-    // 2. Slow/hung clipboard read times out on the logical clock (`PASTE_WAIT_TIMEOUT_SECS`),
-    //    flushes buffered keys without loss, and ignores any late reply.
+    // 2. Slow clipboard read times out on the logical clock (`PASTE_WAIT_TIMEOUT_SECS`),
+    //    flushes buffered keys without loss, and still pastes cleanly when the late reply arrives.
     rt.state.first.clear();
     rt.frame(0.0);
     let start_clock = rt.clock;
@@ -355,18 +355,87 @@ fn timeout_and_empty_error_replies_flush_queued_keys_without_loss() {
     rt.frame(PASTE_WAIT_TIMEOUT_SECS * 0.5);
     assert_eq!(rt.state.first.text, "");
     assert_eq!(rt.edit.paste_queue.pending_len(), 1);
+    assert_eq!(rt.edit.paste_queue.expired_len(), 0);
 
-    // Reaching timeout expires the stuck paste and delivers "xyz" in FIFO order in the same frame.
+    // Reaching timeout releases the keystroke barrier, delivers "xyz" in FIFO order, and keeps
+    // the timed-out id in `expired` for a late slow-clipboard reply.
     rt.frame(PASTE_WAIT_TIMEOUT_SECS * 0.5);
     assert_eq!(rt.state.first.text, "xyz");
     assert_eq!(rt.edit.paste_queue.pending_len(), 0);
     assert_eq!(rt.edit.paste_queue.buffered_len(), 0);
+    assert_eq!(rt.edit.paste_queue.expired_len(), 1);
     assert_eq!(rt.wake_deadline(), None);
 
-    // Late clipboard reply arriving after timeout is ignored.
-    assert!(!rt.paste_result_queued(slow_req.id, Some(ClipboardContent::new("LATE"))));
+    // Late clipboard reply arriving after 0.5 s still pastes cleanly into the same target.
+    assert!(rt.paste_result_queued(slow_req.id, Some(ClipboardContent::new("-LATE"))));
     rt.frame(0.0);
-    assert_eq!(rt.state.first.text, "xyz");
+    assert_eq!(rt.state.first.text, "xyz-LATE");
+    assert_eq!(rt.edit.paste_queue.expired_len(), 0);
+    // Duplicate reply for the already-resolved expired id is ignored.
+    assert!(!rt.paste_result_queued(slow_req.id, Some(ClipboardContent::new("-DUP"))));
+
+    // 3. Empty/error late reply after timeout is a clean no-op and clears the expired entry.
+    rt.key(cmd_v());
+    rt.frame(0.0);
+    let late_empty = rt.edit.paste_queue.pop_outbound().expect("paste queued");
+    rt.frame(PASTE_WAIT_TIMEOUT_SECS);
+    assert_eq!(rt.edit.paste_queue.expired_len(), 1);
+    assert!(!rt.paste_result_queued(late_empty.id, None));
+    assert_eq!(rt.edit.paste_queue.expired_len(), 0);
+    rt.frame(0.0);
+    assert_eq!(rt.state.first.text, "xyz-LATE");
+}
+
+#[test]
+fn cancel_clears_expired_pastes_so_late_replies_never_leak() {
+    // 1. Focus move after timeout clears `expired` so late reply never pastes into wrong field.
+    let mut rt = focused_first();
+    rt.key(cmd_v());
+    rt.frame(0.0);
+    let req_focus = rt.edit.paste_queue.pop_outbound().expect("paste queued");
+    rt.frame(PASTE_WAIT_TIMEOUT_SECS);
+    assert_eq!(rt.edit.paste_queue.pending_len(), 0);
+    assert_eq!(rt.edit.paste_queue.expired_len(), 1);
+
+    click(&mut rt, "second");
+    rt.frame(0.0);
+    assert_eq!(rt.edit.paste_queue.expired_len(), 0, "focus move clears expired paste");
+    assert!(!rt.paste_result_queued(req_focus.id, Some(ClipboardContent::new("WRONG-FIELD"))));
+    rt.frame(0.0);
+    assert_eq!(rt.state.first.text, "");
+    assert_eq!(rt.state.second.text, "");
+
+    // 2. Window blur after timeout clears `expired` cleanly.
+    click(&mut rt, "first");
+    rt.frame(0.0);
+    rt.window_focus(true);
+    rt.frame(0.0);
+    rt.key(cmd_v());
+    rt.frame(0.0);
+    let req_blur = rt.edit.paste_queue.pop_outbound().expect("paste queued");
+    rt.frame(PASTE_WAIT_TIMEOUT_SECS);
+    assert_eq!(rt.edit.paste_queue.expired_len(), 1);
+
+    rt.window_focus(false);
+    assert_eq!(rt.edit.paste_queue.expired_len(), 0, "window blur clears expired paste");
+    rt.window_focus(true);
+    rt.frame(0.0);
+    assert!(!rt.paste_result_queued(req_blur.id, Some(ClipboardContent::new("STALE-BLUR"))));
+    rt.frame(0.0);
+    assert_eq!(rt.state.first.text, "");
+
+    // 3. Close / hide (`keys_lost`) after timeout clears `expired` cleanly.
+    rt.key(cmd_v());
+    rt.frame(0.0);
+    let req_close = rt.edit.paste_queue.pop_outbound().expect("paste queued");
+    rt.frame(PASTE_WAIT_TIMEOUT_SECS);
+    assert_eq!(rt.edit.paste_queue.expired_len(), 1);
+
+    rt.keys_lost();
+    assert_eq!(rt.edit.paste_queue.expired_len(), 0, "keys_lost clears expired paste");
+    assert!(!rt.paste_result_queued(req_close.id, Some(ClipboardContent::new("STALE-CLOSE"))));
+    rt.frame(0.0);
+    assert_eq!(rt.state.first.text, "");
 }
 
 #[test]
@@ -382,7 +451,7 @@ fn paste_queue_and_key_buffer_stay_bounded_without_losing_keys() {
     rt.cancel_pending_pastes();
 
     // 2. Exceeding MAX_BUFFERED_ACTIONS flushes all buffered keys plus the overflowing key in
-    //    FIFO order without dropping any keystroke.
+    //    FIFO order without dropping any keystroke, and still pastes the late clipboard reply.
     rt.key(cmd_v());
     for i in 0..=MAX_BUFFERED_ACTIONS {
         let ch = if i == 0 {
@@ -395,11 +464,51 @@ fn paste_queue_and_key_buffer_stay_bounded_without_losing_keys() {
         rt.key(text_key(ch));
     }
     rt.frame(0.0);
-    assert_eq!(rt.edit.paste_queue.pending_len(), 0, "overflow expires stuck paste wait");
+    assert_eq!(rt.edit.paste_queue.pending_len(), 0, "overflow releases stuck paste wait");
     assert_eq!(rt.edit.paste_queue.buffered_len(), 0);
+    assert_eq!(rt.edit.paste_queue.expired_len(), 1);
     assert_eq!(rt.state.first.text.len(), MAX_BUFFERED_ACTIONS + 1);
     assert!(rt.state.first.text.starts_with('A'));
     assert!(rt.state.first.text.ends_with('Z'));
+
+    let overflow_req = rt
+        .edit
+        .paste_queue
+        .pop_outbound()
+        .expect("overflowed paste request remains deliverable");
+    assert!(rt.paste_result_queued(
+        overflow_req.id,
+        Some(ClipboardContent::new("-LATE")),
+    ));
+    rt.frame(0.0);
+    assert!(rt.state.first.text.ends_with("Z-LATE"));
+    assert_eq!(rt.edit.paste_queue.expired_len(), 0);
+
+    // 3. Expired-paste tracking stays bounded to MAX_PENDING_PASTES (evicting oldest).
+    rt.state.first.clear();
+    rt.frame(0.0);
+    let mut expired_ids = Vec::new();
+    for _ in 0..MAX_PENDING_PASTES {
+        rt.key(cmd_v());
+    }
+    rt.frame(0.0);
+    while let Some(req) = rt.edit.paste_queue.pop_outbound() {
+        expired_ids.push(req.id);
+    }
+    rt.frame(PASTE_WAIT_TIMEOUT_SECS);
+    assert_eq!(rt.edit.paste_queue.pending_len(), 0);
+    assert_eq!(rt.edit.paste_queue.expired_len(), MAX_PENDING_PASTES);
+
+    rt.key(cmd_v());
+    rt.frame(0.0);
+    let newest = rt.edit.paste_queue.pop_outbound().expect("new paste queued");
+    rt.frame(PASTE_WAIT_TIMEOUT_SECS);
+    assert_eq!(rt.edit.paste_queue.expired_len(), MAX_PENDING_PASTES);
+    assert!(!rt.paste_result_queued(expired_ids[0], Some(ClipboardContent::new("EVICTED"))));
+    assert!(rt.paste_result_queued(newest.id, Some(ClipboardContent::new("KEPT"))));
+    rt.frame(0.0);
+    assert_eq!(rt.state.first.text, "KEPT");
+    assert_eq!(rt.edit.paste_queue.expired_len(), MAX_PENDING_PASTES - 1);
 }
 
 #[test]

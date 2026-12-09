@@ -19,11 +19,12 @@ use super::*;
 pub(crate) const MAX_PENDING_PASTES: usize = 16;
 
 /// Maximum number of subsequent keyboard/IME actions buffered across in-flight pastes before
-/// expiring the stuck paste wait and flushing buffered actions in order without loss.
+/// releasing the stuck paste wait and flushing buffered actions in order without loss.
 pub(crate) const MAX_BUFFERED_ACTIONS: usize = 64;
 
-/// Maximum logical-clock seconds to wait for an in-flight paste read before expiring it and
-/// flushing buffered keyboard/IME actions so a slow clipboard owner never wedges typing.
+/// Maximum logical-clock seconds to wait for an in-flight paste read before releasing the
+/// keystroke barrier and flushing buffered keyboard/IME actions so a slow clipboard owner never
+/// wedges typing (unresolved timed-out reads stay tracked for late replies until cancelled).
 pub(crate) const PASTE_WAIT_TIMEOUT_SECS: f64 = 0.5;
 
 /// One outbound clipboard read request for an interactive paste.
@@ -43,12 +44,21 @@ struct PendingPaste {
     buffered: Vec<Queued>,
 }
 
+struct ExpiredPaste {
+    id: u64,
+    target: Option<String>,
+}
+
 /// Bounded FIFO paste queue and keystroke ordering barrier owned inside [`TextInputState`].
 #[derive(Default)]
 pub(crate) struct PasteQueue {
     next_id: u64,
     outbound: VecDeque<PasteRequest>,
     pending: VecDeque<PendingPaste>,
+    /// Unresolved pastes whose keystroke barrier was released by timeout or buffer overflow.
+    /// Bounded to [`MAX_PENDING_PASTES`] (evicting oldest) and cleared on [`Self::cancel_all`]
+    /// so slow clipboard replies still paste cleanly while never leaking across focus/blur/close.
+    expired: VecDeque<ExpiredPaste>,
     buffered_count: usize,
 }
 
@@ -145,6 +155,21 @@ impl PasteQueue {
         self.buffered_count
     }
 
+    #[cfg(test)]
+    #[inline]
+    pub(crate) fn expired_len(&self) -> usize {
+        self.expired.len()
+    }
+
+    fn push_expired(&mut self, id: u64, target: Option<String>) {
+        if self.expired.len() >= MAX_PENDING_PASTES
+            && let Some(evicted) = self.expired.pop_front()
+        {
+            self.outbound.retain(|r| r.id != evicted.id);
+        }
+        self.expired.push_back(ExpiredPaste { id, target });
+    }
+
     /// Earliest logical-clock timeout deadline among in-flight pastes, if any.
     #[inline]
     pub(crate) fn pending_deadline(&self) -> Option<f64> {
@@ -201,15 +226,24 @@ impl PasteQueue {
     }
 
     /// Buffers `queued` behind the latest pending paste. If the buffer has reached
-    /// [`MAX_BUFFERED_ACTIONS`], expires the stuck paste wait and returns all buffered actions
+    /// [`MAX_BUFFERED_ACTIONS`], releases the stuck paste wait and returns all buffered actions
     /// (plus any already-resolved pastes and `queued`) in FIFO order so no keystrokes are lost.
+    /// Unresolved pastes move into `expired` so slow clipboard replies still paste cleanly.
     pub(in crate::runtime) fn buffer_or_overflow(&mut self, queued: Queued) -> Option<Vec<Queued>> {
         if self.buffered_count >= MAX_BUFFERED_ACTIONS {
             let mut out = Vec::with_capacity(self.buffered_count + 1);
-            self.outbound.clear();
             while let Some(front) = self.pending.pop_front() {
-                if let Some(Some(content)) = front.resolved {
-                    out.push(Queued::new(Action::Paste(content, Some(front.target))));
+                match front.resolved {
+                    Some(Some(content)) => {
+                        self.outbound.retain(|r| r.id != front.id);
+                        out.push(Queued::new(Action::Paste(content, Some(front.target))));
+                    }
+                    Some(None) => {
+                        self.outbound.retain(|r| r.id != front.id);
+                    }
+                    None => {
+                        self.push_expired(front.id, front.target);
+                    }
                 }
                 out.extend(front.buffered);
             }
@@ -227,34 +261,45 @@ impl PasteQueue {
     }
 
     /// Records the clipboard backend's answer (`Some(content)` or `None` on empty/error) for
-    /// paste request `id`. Returns `None` if `id` is unknown, already cancelled, timed out, or
-    /// already resolved; otherwise drains all newly ready front entries in FIFO order.
+    /// paste request `id`. Returns `None` if `id` is unknown, already cancelled, evicted, or
+    /// already resolved; otherwise drains all newly ready front entries in FIFO order (or emits
+    /// the late paste if `id` previously released its keystroke barrier via timeout or overflow).
     pub(in crate::runtime) fn resolve(
         &mut self,
         id: u64,
         content: Option<crate::ClipboardContent>,
     ) -> Option<Vec<Queued>> {
-        let entry = self.pending.iter_mut().find(|p| p.id == id)?;
-        if entry.resolved.is_some() {
-            return None;
-        }
-        entry.resolved = Some(content);
-        self.outbound.retain(|r| r.id != id);
-        let mut out = Vec::new();
-        while self.pending.front().is_some_and(|p| p.resolved.is_some()) {
-            let Some(front) = self.pending.pop_front() else { break };
-            self.buffered_count = self.buffered_count.saturating_sub(front.buffered.len());
-            if let Some(Some(content)) = front.resolved {
-                out.push(Queued::new(Action::Paste(content, Some(front.target))));
+        if let Some(entry) = self.pending.iter_mut().find(|p| p.id == id) {
+            if entry.resolved.is_some() {
+                return None;
             }
-            out.extend(front.buffered);
+            entry.resolved = Some(content);
+            self.outbound.retain(|r| r.id != id);
+            let mut out = Vec::new();
+            while self.pending.front().is_some_and(|p| p.resolved.is_some()) {
+                let Some(front) = self.pending.pop_front() else { break };
+                self.buffered_count = self.buffered_count.saturating_sub(front.buffered.len());
+                if let Some(Some(content)) = front.resolved {
+                    out.push(Queued::new(Action::Paste(content, Some(front.target))));
+                }
+                out.extend(front.buffered);
+            }
+            return Some(out);
         }
+        let pos = self.expired.iter().position(|e| e.id == id)?;
+        let expired = self.expired.remove(pos)?;
+        self.outbound.retain(|r| r.id != id);
+        let out = match content {
+            Some(content) => vec![Queued::new(Action::Paste(content, Some(expired.target)))],
+            None => Vec::new(),
+        };
         Some(out)
     }
 
-    /// Expires all front pending pastes whose deadline is `<= clock` (and any already-resolved
+    /// Releases all front pending pastes whose deadline is `<= clock` (and any already-resolved
     /// entries unblocked behind them), returning their ready pastes and buffered actions in FIFO
-    /// order without losing keystrokes.
+    /// order without losing keystrokes. Unresolved timed-out pastes move into `expired` so slow
+    /// clipboard replies still paste cleanly until cancelled or evicted.
     pub(in crate::runtime) fn expire_due(&mut self, clock: f64) -> Vec<Queued> {
         let mut out = Vec::new();
         while self
@@ -263,22 +308,33 @@ impl PasteQueue {
             .is_some_and(|p| p.resolved.is_some() || p.deadline <= clock)
         {
             let Some(front) = self.pending.pop_front() else { break };
-            self.outbound.retain(|r| r.id != front.id);
             self.buffered_count = self.buffered_count.saturating_sub(front.buffered.len());
-            if let Some(Some(content)) = front.resolved {
-                out.push(Queued::new(Action::Paste(content, Some(front.target))));
+            match front.resolved {
+                Some(Some(content)) => {
+                    self.outbound.retain(|r| r.id != front.id);
+                    out.push(Queued::new(Action::Paste(content, Some(front.target))));
+                }
+                Some(None) => {
+                    self.outbound.retain(|r| r.id != front.id);
+                }
+                None => {
+                    self.push_expired(front.id, front.target);
+                }
             }
             out.extend(front.buffered);
         }
         out
     }
 
-    /// Cancels all outbound and pending pastes and drops stale buffered keystrokes waiting behind
-    /// them. Returns whether anything was cancelled.
+    /// Cancels all outbound, pending, and expired pastes and drops stale buffered keystrokes
+    /// waiting behind them. Returns whether anything was cancelled.
     pub(in crate::runtime) fn cancel_all(&mut self) -> bool {
-        let had = !self.outbound.is_empty() || !self.pending.is_empty();
+        let had = !self.outbound.is_empty()
+            || !self.pending.is_empty()
+            || !self.expired.is_empty();
         self.outbound.clear();
         self.pending.clear();
+        self.expired.clear();
         self.buffered_count = 0;
         had
     }
