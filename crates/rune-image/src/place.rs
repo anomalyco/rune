@@ -9,8 +9,9 @@ pub enum Align {
     End,
 }
 
-/// How an aspect-ratio-preserving image or surface fits inside its element rectangle
-/// (`El::pixels_fit`, `El::native_surface`, `El::video`, `El::web_image_fit`).
+/// How an image or surface fits inside its element rectangle (`El::pixels_fit`,
+/// `El::native_surface`, `El::video`, `El::web_image_fit`): preserving its aspect ratio
+/// ([::Fit], [::Fill]) or stretching it to the rectangle ([::Stretch]).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum SurfaceFit {
     /// Scales uniformly so the whole image is visible, letterboxing or pillarboxing any spare
@@ -20,6 +21,9 @@ pub enum SurfaceFit {
     /// Scales uniformly so the entire element is covered, cropping any overflow
     /// (`object-fit: cover`).
     Fill,
+    /// Scales each axis independently so the whole image fills the element rectangle exactly,
+    /// ignoring its aspect ratio (`object-fit: fill`).
+    Stretch,
 }
 
 impl SurfaceFit {
@@ -293,10 +297,11 @@ impl SurfacePlace {
 }
 
 /// Where an image of `size` texels draws in `rect` ([x, y, w, h], device pixels) and which window
-/// of it shows, as fractions [x0, y0, x1, y1]. `None` stretches; `Fit` letterboxes (on whole
-/// pixels at unscaled rest, continuous while scaled); `Fill` keeps the rect and crops the
-/// overflow. Spare space and overflow split by `place`'s anchor (centred by default); an unscaled
-/// place draws one texel per pixel and crops or leaves the rest empty.
+/// of it shows, as fractions [x0, y0, x1, y1]. `None` and `Stretch` draw across the whole
+/// rect; `Fit` letterboxes (on whole pixels at unscaled rest, continuous while scaled); `Fill`
+/// keeps the rect and crops the overflow. Spare space and overflow split by `place`'s anchor
+/// (centred by default); an unscaled place draws one texel per pixel and crops or leaves the rest
+/// empty.
 #[doc(hidden)]
 pub fn fit(
     fit: Option<SurfaceFit>,
@@ -359,6 +364,9 @@ pub fn fit_in_exact(
         let exact = [x + (w - dw) * kx, y + (h - dh) * ky, dw, dh];
         let snapped = [x + ((w - dw) * kx).round(), y + ((h - dh) * ky).round(), dw, dh];
         return (blend(exact, snapped), [x0, y0, x1, y1]);
+    }
+    if fit == Some(SurfaceFit::Stretch) {
+        return (rect, whole);
     }
     if fit == Some(SurfaceFit::Fit) {
         let (we, he) = if exact_size[0].is_finite()
@@ -496,6 +504,8 @@ pub fn image_rect(node: [f32; 4], source: [u32; 2], fit: SurfaceFit, place: Surf
         match fit {
             SurfaceFit::Fit => a.min(b),
             SurfaceFit::Fill => a.max(b),
+            // Each axis reaches the node's edge: the rect is the node itself.
+            SurfaceFit::Stretch => return node,
         }
     };
     let [kx, ky] = place.share();

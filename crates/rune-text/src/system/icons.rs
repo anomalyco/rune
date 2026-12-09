@@ -657,7 +657,7 @@ impl TextSystem {
         let entry = match self.atlas.icons.get(&key) {
             Some(&e) => {
                 if let Some(a) = e {
-                    self.atlas.touch(a.page, a.w * a.h);
+                    self.atlas.touch(u16::from(a.page), a.texels());
                 }
                 e
             }
@@ -678,7 +678,7 @@ impl TextSystem {
         };
         entry.map(|a| GlyphQuad {
             rect: [origin[0], origin[1], px as f32, px as f32],
-            uv: [(a.x + 1) as f32, (a.page as u32 * ATLAS_SIZE + a.y + 1) as f32],
+            uv: [(u32::from(a.x) + 1) as f32, (u32::from(a.page) * ATLAS_SIZE + u32::from(a.y) + 1) as f32],
             ink: 0,
             byte: 0,
             color: 0,

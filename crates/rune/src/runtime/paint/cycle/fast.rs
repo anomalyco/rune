@@ -35,7 +35,7 @@ pub(super) struct OpenTrackLayer {
     pub(super) pinh_paint_opacity: f32,
     pub(super) pinh_opacity: f32,
     pub(super) painted_v: f32,
-    pub(super) counts: [usize; 9],
+    pub(super) counts: [usize; 10],
     pub(super) rect: [f32; 4],
     pub(super) disqualified: bool,
 }
@@ -251,7 +251,7 @@ impl paint_state::PaintState {
         let c = &self.keep.cycles;
         let now_counts = [
             c.icons.len(), c.slots.len(), c.rotations.len(), c.slides.len(),
-            c.track_slots.len(), surfaces_len, self.materials.len(), self.element_shaders.len(), self.layer_masks.len(),
+            c.track_slots.len(), surfaces_len, self.materials.len(), self.element_shaders.len(), self.layer_masks.len(), self.layer_motion_blurs.len(),
         ];
         if ot.disqualified || now_counts != ot.counts { return; }
         let mut descendants = Vec::with_capacity(ot.end.saturating_sub(ot.node + 1));
@@ -346,7 +346,7 @@ impl RuntimeCore {
         let c = &self.paint.keep.cycles;
         let counts = [
             c.icons.len(), c.slots.len(), c.rotations.len(), c.slides.len(),
-            c.track_slots.len(), self.surfaces.len(), self.paint.materials.len(), self.paint.element_shaders.len(), self.paint.layer_masks.len(),
+            c.track_slots.len(), self.surfaces.len(), self.paint.materials.len(), self.paint.element_shaders.len(), self.paint.layer_masks.len(), self.paint.layer_motion_blurs.len(),
         ];
         self.paint.keep.cycles.open_track = Some(OpenTrackLayer {
             node: info.node, node_id: n.id, end, layer_start: info.layer_start, source,
@@ -559,8 +559,8 @@ impl RuntimeCore {
                     (s.node, s.node_id)
                 };
                 let mut v_commit = None;
-                if let Some(cold) = self.tree.nodes[node_idx].cold.get_mut_if_some() {
-                    for bound in &mut cold.live {
+                if let Some(rare) = self.tree.nodes[node_idx].cold.get_mut_if_some().and_then(|c| c.rare.get_mut_if_some()) {
+                    for bound in &mut rare.live {
                         if bound.property == Property::Opacity && bound.is_tween() && bound.enter.is_none() && bound.leave.is_none() {
                             let prev_seen = bound.seen;
                             let (op, act) = bound.read(&self.frame.live_clock, wall);

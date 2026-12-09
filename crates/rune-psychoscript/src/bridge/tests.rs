@@ -251,8 +251,7 @@ fn key_pool_recovers_if_lock_is_already_poisoned() {
         let _guard = pool.table.write().expect("write lock");
         panic!("intentional poison");
     }))
-    .err()
-    .expect("intentional poison panic");
+    .expect_err("intentional poison panic");
     assert_eq!(panic_message(poison_err), "intentional poison");
     assert!(pool.table.is_poisoned());
 

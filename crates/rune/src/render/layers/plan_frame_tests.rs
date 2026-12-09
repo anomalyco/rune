@@ -445,6 +445,8 @@ fn in_place_rejects_active_element_shader_layers() {
         blur: 0.0,
         shader,
         mask: None,
+        motion_blur: None,
+        motion_blur_reach: [0.0; 2],
         support: 0.0,
         cache: None,
         cached_hit: false,

@@ -15,8 +15,8 @@ use crate::handle::JsObj;
 use crate::require::ModuleLoader;
 use crate::sources::Compiled;
 use crate::task::{self, Sched};
-use crate::ui::host::{HostNode, install_host_nodes};
-use crate::ui::nodes::install_builtins;
+use crate::ui::host::HostNode;
+use crate::ui::nodes::{install_builtins, install_host_nodes};
 use crate::ui::view::{view_handler, view_memo};
 use crate::workers::Shared;
 use crate::{Completer, Data, ErrorKind, LogLevel, ScriptError};
@@ -99,6 +99,7 @@ pub struct Host<'a> {
     prelude_signal: FnHandle,
     prelude_script_signal: FnHandle,
     dispose_signal: ValHandle,
+    touched_ui: Cell<bool>,
 }
 
 impl<'a> Host<'a> {
@@ -109,6 +110,9 @@ impl<'a> Host<'a> {
 
     /// Registers a module so `require(name)` returns `value` (e.g. `"@app/host"`, `"@app/state"`).
     pub fn register_module(&mut self, name: &str, value: Val) {
+        if name == "@rune/ui" {
+            self.touched_ui.set(true);
+        }
         let handle = self.ctx.pin_val(value);
         if let Some(old) = self.modules.borrow_mut().insert(name.to_owned(), handle) {
             self.ctx.unpin_val(old);
@@ -117,6 +121,9 @@ impl<'a> Host<'a> {
 
     /// Returns a previously registered module's value (e.g. `"@rune/ui"`).
     pub fn get_module(&self, name: &str) -> Option<Val> {
+        if name == "@rune/ui" {
+            self.touched_ui.set(true);
+        }
         let h = self.modules.borrow().get(name).copied()?;
         Some(self.ctx.get_val(h))
     }
@@ -250,6 +257,7 @@ impl Base {
                     let sig_val = get(ctx, "signal");
                     let script_sig_val = get(ctx, "scriptSignal");
                     let async_val = get(ctx, "asyncFn");
+                    let install_lazy_val = get(ctx, "installLazyHostNodes");
                     let make_jsx_val = get(ctx, "makeJsx");
                     let run_task_val = get(ctx, "runTask");
 
@@ -285,33 +293,41 @@ impl Base {
                     let ssf = ctx.get_fn(script_sig_fn);
                     ctx.obj_set_str(signal_mod, "new", ssf);
 
-                    let view = if ui_enabled {
+                    let (view, orig_ui_pin, orig_ui_id, host_node_state) = if ui_enabled {
                         let ui_mod = ctx.new_object(18 + nodes.len());
                         install_builtins(ctx, ui_mod);
-                        install_host_nodes(ctx, ui_mod, &nodes);
+                        let lazy_state = install_host_nodes(ctx, ui_mod, install_lazy_val, &nodes)?;
 
                         let view_obj = ctx.new_object(4);
-                        let memo_fn = ctx.new_local_fn("Memo", view_memo);
-                        let handler_fn = ctx.new_local_fn("Handler", view_handler);
+                        let memo_fn = ctx.new_static_fn("Memo", view_memo);
+                        let handler_fn = ctx.new_static_fn("Handler", view_handler);
                         ctx.obj_set_str(view_obj, "Memo", memo_fn);
                         ctx.obj_set_str(view_obj, "Handler", handler_fn);
                         ctx.obj_set_str(view_obj, "dark", Val::bool(false));
                         ctx.obj_set_str(view_obj, "reducedMotion", Val::bool(false));
 
                         let ui_handle = ctx.pin_val(ui_mod);
+                        let ui_identity_pin = ctx.pin_val(ui_mod);
+                        let ui_id = ctx.obj_id(ui_mod);
                         {
                             let mut m = modules.borrow_mut();
                             m.insert("@rune/signal".to_owned(), ctx.pin_val(signal_mod));
                             m.insert("@rune/ui".to_owned(), ui_handle);
                         }
-                        Some(ctx.pin_val(view_obj))
+                        (
+                            Some(ctx.pin_val(view_obj)),
+                            Some(ui_identity_pin),
+                            ui_id,
+                            lazy_state,
+                        )
                     } else {
                         modules
                             .borrow_mut()
                             .insert("@rune/signal".to_owned(), ctx.pin_val(signal_mod));
-                        None
+                        (None, None, None, Val::NULL)
                     };
 
+                    let mut touched_ui = false;
                     let setup_res = if let Some(host_setup) = host_setup {
                         let mut host = Host {
                             ctx: ctx.reborrow(),
@@ -320,8 +336,11 @@ impl Base {
                             prelude_signal: sig_fn,
                             prelude_script_signal: script_sig_fn,
                             dispose_signal,
+                            touched_ui: Cell::new(false),
                         };
-                        host_setup(&mut host)
+                        let res = host_setup(&mut host);
+                        touched_ui = host.touched_ui.get();
+                        res
                     } else {
                         Ok(())
                     };
@@ -329,13 +348,30 @@ impl Base {
                     ctx.unpin_fn(sig_fn);
                     ctx.unpin_fn(script_sig_fn);
                     ctx.unpin_val(dispose_signal);
-                    setup_res?;
+                    if let Err(err) = setup_res {
+                        if let Some(pin) = orig_ui_pin {
+                            ctx.unpin_val(pin);
+                        }
+                        return Err(err.into());
+                    }
 
-                    if ui_enabled && let Some(active_ui) = modules.borrow().get("@rune/ui").copied()
-                    {
-                        let ui_live = ctx.get_val(active_ui);
+                    let active_ui_live = ui_enabled
+                        .then(|| modules.borrow().get("@rune/ui").copied())
+                        .flatten()
+                        .map(|h| ctx.get_val(h));
+                    let same_ui = active_ui_live
+                        .is_some_and(|v| orig_ui_id.is_some() && orig_ui_id == ctx.obj_id(v));
+                    if let Some(pin) = orig_ui_pin {
+                        ctx.unpin_val(pin);
+                    }
+                    if let Some(ui_live) = active_ui_live {
+                        let state_arg = if same_ui { host_node_state } else { Val::NULL };
                         let jsx_pair = ctx
-                            .call_fn_val(make_jsx_val, Val::UNDEFINED, &[ui_live])
+                            .call_fn_val(
+                                make_jsx_val,
+                                Val::UNDEFINED,
+                                &[ui_live, state_arg, Val::bool(touched_ui)],
+                            )
                             .map_err(|e| ScriptError::new(ErrorKind::Runtime, ctx.format_val(e)))?;
                         let jsx_fn = ctx.obj_get_str(jsx_pair, "h").unwrap_or(Val::UNDEFINED);
                         let frag_val = ctx

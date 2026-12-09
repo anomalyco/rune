@@ -17,6 +17,10 @@ use parley::fontique::{Blob, SourceCache, SourceId, SourceInfo, SourceKind};
 const MAX_BLOB_ENTRIES: usize = 256;
 #[cfg(not(target_arch = "wasm32"))]
 const MAX_BLOB_BYTES: usize = 512 * 1024 * 1024;
+#[cfg(not(target_arch = "wasm32"))]
+const IDLE_BLOB_ENTRIES: usize = 32;
+#[cfg(not(target_arch = "wasm32"))]
+const IDLE_BLOB_BYTES: usize = 16 * 1024 * 1024;
 
 #[cfg(not(target_arch = "wasm32"))]
 struct BlobCache {
@@ -68,6 +72,47 @@ impl BlobCache {
         self.map.insert(path, blob);
     }
 
+    fn shrink_tables(&mut self) {
+        let cap = self.map.len().saturating_mul(2).max(IDLE_BLOB_ENTRIES);
+        if self.map.capacity() > cap {
+            self.map.shrink_to(cap);
+        }
+        if self.order.capacity() > cap {
+            self.order.shrink_to(cap);
+        }
+    }
+
+    /// Evicts oldest unreferenced entries (`Blob::strong_count() == 1`, or negative `None`
+    /// entries) until the cache fits within `(max_entries, max_bytes)`, leaving blobs still held
+    /// by an active `FontContext` or layout intact.
+    fn trim_idle(&mut self, max_entries: usize, max_bytes: usize) {
+        if self.map.len() <= max_entries && self.bytes <= max_bytes {
+            self.shrink_tables();
+            return;
+        }
+        let map = &mut self.map;
+        let bytes = &mut self.bytes;
+        self.order.retain(|path| {
+            if map.len() <= max_entries && *bytes <= max_bytes {
+                return true;
+            }
+            let evictable = match map.get(path) {
+                Some(Some(blob)) => blob.strong_count() == 1,
+                Some(None) => true,
+                None => return false,
+            };
+            if evictable {
+                if let Some(old_blob) = map.remove(path) {
+                    *bytes = bytes.saturating_sub(Self::entry_bytes(path, &old_blob));
+                }
+                false
+            } else {
+                true
+            }
+        });
+        self.shrink_tables();
+    }
+
     #[cfg(test)]
     fn len(&self) -> usize {
         self.map.len()
@@ -80,10 +125,27 @@ impl BlobCache {
 }
 
 #[cfg(not(target_arch = "wasm32"))]
+static CACHE: OnceLock<Mutex<BlobCache>> = OnceLock::new();
+
+#[cfg(not(target_arch = "wasm32"))]
 fn shared_cache() -> &'static Mutex<BlobCache> {
-    static CACHE: OnceLock<Mutex<BlobCache>> = OnceLock::new();
     CACHE.get_or_init(|| Mutex::new(BlobCache::new(MAX_BLOB_ENTRIES, MAX_BLOB_BYTES)))
 }
+
+/// Evicts unreferenced font blobs (`Blob::strong_count() == 1`) from the process-wide cache down
+/// to the idle budget (`IDLE_BLOB_ENTRIES` / `IDLE_BLOB_BYTES`). Called on `TextSystem::rest()`.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn trim_idle() {
+    if let Some(cache) = CACHE.get() {
+        cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .trim_idle(IDLE_BLOB_ENTRIES, IDLE_BLOB_BYTES);
+    }
+}
+
+#[cfg(target_arch = "wasm32")]
+pub(crate) fn trim_idle() {}
 
 /// Memory-maps `path` into a `Blob<u8>` through fontique's `SourceCache` (no heap copy for
 /// large CJK TTC files).

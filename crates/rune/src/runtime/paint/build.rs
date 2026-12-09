@@ -314,7 +314,12 @@ impl RuntimeCore {
                     }
                 })
             };
-            let filter_margin = blur * s * 3.0 + shadow_margin + (n.vis.effect.map_or(0.0, |e| e.bleed) + text_bleed) * sc * s;
+            let mb_margin = if self.reduced_motion { 0.0 } else {
+                let base = n.vis.cold.get().and_then(|c| c.motion_blur.as_deref()).map_or(0.0, |m| m.max_radius());
+                let live_cap = if base == 0.0 && n.cold.get().is_some_and(|c| c.live.iter().any(|b| matches!(b.property, crate::live::Property::MotionBlur | crate::live::Property::MotionBlurAffine))) { crate::el::motion::MotionBlur::NONE.max_radius() } else { base };
+                (live_cap * sc * s).min(crate::el::motion::MAX_MOTION_BLUR_RADIUS) * 0.5
+            };
+            let filter_margin = blur * s * 3.0 + shadow_margin + mb_margin + (n.vis.effect.map_or(0.0, |e| e.bleed) + text_bleed) * sc * s;
 
             let mut raw_edges = p.rect.edges();
             raw_edges[0] += pinh.dx;

@@ -28,6 +28,7 @@ pub(crate) struct PaintCarry<'a> {
     native_views_len: usize,
     element_shaders_len: usize,
     layer_masks_len: usize,
+    layer_motion_blurs_len: usize,
     shader_clocks_active: bool,
     icon_aprons_len: usize,
     scale_frame: Option<AnotherFrame>,
@@ -89,6 +90,7 @@ impl Drop for PaintCarry<'_> {
         if !self.keep_live_instances {
             paint.element_shaders.truncate(self.element_shaders_len);
             paint.layer_masks.truncate(self.layer_masks_len);
+            paint.layer_motion_blurs.truncate(self.layer_motion_blurs_len);
             paint.shader_clocks_active = self.shader_clocks_active;
             paint.icon_aprons.truncate(self.icon_aprons_len);
             paint.scale_frame = self.scale_frame;
@@ -132,6 +134,7 @@ impl RuntimeCore {
             native_views_len: self.paint.native_views.len(),
             element_shaders_len: self.paint.element_shaders.len(),
             layer_masks_len: self.paint.layer_masks.len(),
+            layer_motion_blurs_len: self.paint.layer_motion_blurs.len(),
             shader_clocks_active: self.paint.shader_clocks_active,
             icon_aprons_len: self.paint.icon_aprons.len(),
             scale_frame: self.paint.scale_frame,

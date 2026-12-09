@@ -22,6 +22,40 @@ fn next_frame_gen() -> u32 {
 
 pub(crate) type LocalDirectFn =
     Box<dyn Fn(&mut HostCtx<'_>, DirectArgs<'_>) -> Result<Val, Val> + 'static>;
+pub(crate) type StaticDirectFn = fn(&mut HostCtx<'_>, DirectArgs<'_>) -> Result<Val, Val>;
+pub(crate) type IndexedDirectFn = fn(&mut HostCtx<'_>, DirectArgs<'_>, usize) -> Result<Val, Val>;
+
+#[inline]
+fn invoke_direct<'a>(
+    inner: &mut psychoscript::HostCtx<'a>,
+    args: psychoscript::Args<'a>,
+    vm_id: u64,
+    garbage: &Weak<RefCell<Vec<psychoscript::Root>>>,
+    call: impl FnOnce(&mut HostCtx<'_>, DirectArgs<'_>) -> Result<Val, Val>,
+) -> Result<psychoscript::Val<'a>, psychoscript::Val<'a>> {
+    let mut raw = RawCtx::new(inner, vm_id, garbage.clone());
+    let this_val = raw.intern(args.this());
+    let len = args.len();
+    let mut stack_args = [Val::Undefined; 8];
+    let result = if len <= stack_args.len() {
+        for (i, slot) in stack_args[..len].iter_mut().enumerate() {
+            *slot = raw.intern(args.get(i));
+        }
+        let mut ctx = HostCtx::new(&mut raw);
+        call(&mut ctx, DirectArgs::new(this_val, &stack_args[..len]))
+    } else {
+        let mut arg_vals = Vec::with_capacity(len);
+        for i in 0..len {
+            arg_vals.push(raw.intern(args.get(i)));
+        }
+        let mut ctx = HostCtx::new(&mut raw);
+        call(&mut ctx, DirectArgs::new(this_val, &arg_vals))
+    };
+    match result {
+        Ok(v) => Ok(raw.to_inner(v)),
+        Err(e) => Err(raw.to_inner(e)),
+    }
+}
 
 /// Own property snapshot packed into a single contiguous name buffer, pooled per thread so
 /// hot `obj_for_each` walks perform zero heap allocations after warm-up.
@@ -214,6 +248,8 @@ pub(crate) trait RawHost {
     fn set_global(&mut self, name: &str, v: Val);
     fn get_global(&mut self, name: &str) -> Option<Val>;
     fn new_local_fn(&mut self, name: &str, f: LocalDirectFn) -> Val;
+    fn new_static_fn(&mut self, name: &str, f: StaticDirectFn) -> Val;
+    fn new_indexed_fn(&mut self, name: &str, index: usize, f: IndexedDirectFn) -> Val;
     fn call_fn_val(&mut self, f: Val, this: Val, args: &[Val]) -> Result<Val, Val>;
     fn root(&mut self, v: Val) -> Option<psychoscript::Root>;
     fn get_root(&mut self, root: psychoscript::Root) -> Val;
@@ -437,28 +473,31 @@ impl RawHost for RawCtx<'_, '_> {
         let vm_id = self.vm_id;
         let garbage = self.garbage.clone();
         let made = self.inner.local_fn(name, move |inner, args| {
-            let mut raw = RawCtx::new(inner, vm_id, garbage.clone());
-            let this_val = raw.intern(args.this());
-            let len = args.len();
-            let mut stack_args = [Val::Undefined; 8];
-            let result = if len <= stack_args.len() {
-                for (i, slot) in stack_args[..len].iter_mut().enumerate() {
-                    *slot = raw.intern(args.get(i));
-                }
-                let mut ctx = HostCtx::new(&mut raw);
-                f(&mut ctx, DirectArgs::new(this_val, &stack_args[..len]))
-            } else {
-                let mut arg_vals = Vec::with_capacity(len);
-                for i in 0..len {
-                    arg_vals.push(raw.intern(args.get(i)));
-                }
-                let mut ctx = HostCtx::new(&mut raw);
-                f(&mut ctx, DirectArgs::new(this_val, &arg_vals))
-            };
-            match result {
-                Ok(v) => Ok(raw.to_inner(v)),
-                Err(e) => Err(raw.to_inner(e)),
-            }
+            invoke_direct(inner, args, vm_id, &garbage, |ctx, a| f(ctx, a))
+        });
+        match made {
+            Ok(v) => self.intern_with_kind(v, SlotKind::Function),
+            Err(_) => Val::Undefined,
+        }
+    }
+
+    fn new_static_fn(&mut self, name: &str, f: StaticDirectFn) -> Val {
+        let vm_id = self.vm_id;
+        let garbage = self.garbage.clone();
+        let made = self.inner.local_fn(name, move |inner, args| {
+            invoke_direct(inner, args, vm_id, &garbage, f)
+        });
+        match made {
+            Ok(v) => self.intern_with_kind(v, SlotKind::Function),
+            Err(_) => Val::Undefined,
+        }
+    }
+
+    fn new_indexed_fn(&mut self, name: &str, index: usize, f: IndexedDirectFn) -> Val {
+        let vm_id = self.vm_id;
+        let garbage = self.garbage.clone();
+        let made = self.inner.local_fn(name, move |inner, args| {
+            invoke_direct(inner, args, vm_id, &garbage, |ctx, a| f(ctx, a, index))
         });
         match made {
             Ok(v) => self.intern_with_kind(v, SlotKind::Function),

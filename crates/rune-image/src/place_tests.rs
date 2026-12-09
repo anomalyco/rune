@@ -114,7 +114,7 @@ fn fill_crops_and_clamps_to_visible_source_window() {
 fn unscaled_handles_smaller_larger_and_mixed_axes_and_ignores_fit_variant() {
     let smaller_place = SurfacePlace::CENTRED.with_unscaled(true);
     // 51x31 in 100x100: (100 - 51)/2 = 24.5 -> snapped 25, (100 - 31)/2 = 34.5 -> snapped 35.
-    for mode in [SurfaceFit::Fit, SurfaceFit::Fill] {
+    for mode in [SurfaceFit::Fit, SurfaceFit::Fill, SurfaceFit::Stretch] {
         assert_eq!(
             mode.placement(smaller_place, [100.0, 100.0], (51, 31)),
             Some(([25.0, 35.0, 51.0, 31.0], [0.0, 0.0, 1.0, 1.0])),
@@ -171,6 +171,87 @@ fn stretched_none_fit_ignores_anchor_and_unscaled() {
         [200.0, 0.0],
         1e-5,
         "stretch clamp",
+    );
+}
+
+#[test]
+fn stretch_fills_the_rect_on_both_axes_and_maps_the_whole_source() {
+    let c = SurfacePlace::CENTRED;
+    // 300x100 in 100x100: no letterboxing, the picture covers the full 100x100.
+    assert_eq!(
+        SurfaceFit::Stretch.placement(c, [100.0, 100.0], (300, 100)),
+        Some(([0.0, 0.0, 100.0, 100.0], [0.0, 0.0, 1.0, 1.0])),
+    );
+    assert_eq!(
+        SurfaceFit::Stretch.placement(c, [100.0, 100.0], (100, 300)),
+        Some(([0.0, 0.0, 100.0, 100.0], [0.0, 0.0, 1.0, 1.0])),
+    );
+    // Every point, including the letterbox bands Fit would leave empty, maps into the source.
+    assert_eq!(SurfaceFit::Stretch.source_point(c, [100.0, 100.0], (300, 100), [0.0, 0.0]), Some([0.0, 0.0]));
+    assert_eq!(SurfaceFit::Stretch.source_point(c, [100.0, 100.0], (300, 100), [50.0, 50.0]), Some([150.0, 50.0]));
+    assert_eq!(SurfaceFit::Stretch.source_point(c, [100.0, 100.0], (300, 100), [100.0, 100.0]), Some([300.0, 100.0]));
+    assert_eq!(SurfaceFit::Stretch.source_point(c, [100.0, 100.0], (300, 100), [50.0, 33.5]), Some([150.0, 33.5]));
+    assert_eq!(SurfaceFit::Stretch.source_point(c, [100.0, 100.0], (300, 100), [-0.5, 50.0]), None);
+    assert_eq!(
+        SurfaceFit::Stretch.source_point_clamped(c, [100.0, 100.0], (300, 100), [-20.0, 130.0]),
+        Some([0.0, 100.0]),
+    );
+
+    // Anchor and snapping never move or shrink the rect.
+    for place in [
+        SurfacePlace::anchored(Align::Start, Align::Start),
+        SurfacePlace::anchored(Align::End, Align::Center),
+        SurfacePlace::CENTRED,
+    ] {
+        assert_eq!(
+            SurfaceFit::Stretch.placement(place, [100.0, 77.0], (41, 29)),
+            Some(([0.0, 0.0, 100.0, 77.0], [0.0, 0.0, 1.0, 1.0])),
+        );
+    }
+
+    // HiDPI keeps the same fractions: 60x40 in 50x50 pt at 2x fills the 100x100 px area.
+    assert_eq!(
+        SurfaceFit::Stretch.placement_scaled(c, [50.0, 50.0], (60, 40), 2.0),
+        Some(([0.0, 0.0, 50.0, 50.0], [0.0, 0.0, 1.0, 1.0])),
+    );
+    assert_eq!(
+        SurfaceFit::Stretch.source_point_scaled(c, [50.0, 50.0], (60, 40), [25.0, 25.0], 2.0),
+        Some([30.0, 20.0]),
+    );
+    assert_eq!(SurfaceFit::Stretch.source_point_scaled(c, [50.0, 50.0], (60, 40), [50.0, 50.0], 2.0), Some([60.0, 40.0]));
+
+    // A 1:1 image stretches exactly like Fit, and degenerate inputs still return None.
+    assert_eq!(
+        SurfaceFit::Stretch.placement(c, [100.0, 100.0], (100, 100)),
+        Some(([0.0, 0.0, 100.0, 100.0], [0.0, 0.0, 1.0, 1.0])),
+    );
+    assert_eq!(SurfaceFit::Stretch.placement(c, [100.0, 100.0], (0, 10)), None);
+    assert_eq!(SurfaceFit::Stretch.placement(c, [0.0, 100.0], (10, 10)), None);
+    assert_eq!(SurfaceFit::Stretch.placement_scaled(c, [100.0, 100.0], (10, 10), 0.0), None);
+    assert_eq!(SurfaceFit::Stretch.source_point(c, [100.0, 100.0], (10, 10), [f32::NAN, 0.0]), None);
+}
+
+#[test]
+fn stretch_ignores_unscaled_place_like_the_plain_fill_rect() {
+    // An unscaled place still means one texel per device pixel; Stretch only applies when scaled.
+    let unscaled = SurfacePlace::CENTRED.with_unscaled(true);
+    assert_eq!(
+        SurfaceFit::Stretch.placement(unscaled, [100.0, 100.0], (51, 31)),
+        Some(([25.0, 35.0, 51.0, 31.0], [0.0, 0.0, 1.0, 1.0])),
+    );
+    assert_eq!(
+        SurfaceFit::Stretch.source_point(unscaled, [100.0, 100.0], (51, 31), [25.0, 35.0]),
+        Some([0.0, 0.0]),
+    );
+
+    // image_rect with Stretch is the node itself.
+    assert_eq!(
+        image_rect([7.0, 9.0, 120.0, 50.0], [300, 100], SurfaceFit::Stretch, SurfacePlace::CENTRED),
+        [7.0, 9.0, 120.0, 50.0],
+    );
+    assert_eq!(
+        image_rect([0.0, 0.0, 80.0, 60.0], [100, 300], SurfaceFit::Stretch, SurfacePlace::CENTRED),
+        [0.0, 0.0, 80.0, 60.0],
     );
 }
 
@@ -237,7 +318,7 @@ fn round_trip_matches_fit_in_across_all_nine_anchors_and_snap_weights() {
         for ay in aligns {
             for unscaled in [false, true] {
                 let place = SurfacePlace::anchored(ax, ay).with_unscaled(unscaled);
-                for fit_mode in [None, Some(SurfaceFit::Fit), Some(SurfaceFit::Fill)] {
+                for fit_mode in [None, Some(SurfaceFit::Fit), Some(SurfaceFit::Fill), Some(SurfaceFit::Stretch)] {
                     for elem in [[100.0f32, 77.0], [77.3, 100.0], [0.5, 40.0], [40.0, 0.5]] {
                         for img in [(300u32, 100), (100, 300), (41, 29), (200, 200)] {
                             for snap in [0.0f32, 0.5, 1.0, f32::NAN] {
@@ -268,7 +349,7 @@ fn round_trip_matches_fit_in_across_all_nine_anchors_and_snap_weights() {
 #[test]
 fn degenerate_zero_negative_and_non_finite_inputs_return_none_without_panicking() {
     let c = SurfacePlace::CENTRED;
-    let modes = [SurfaceFit::Fit, SurfaceFit::Fill];
+    let modes = [SurfaceFit::Fit, SurfaceFit::Fill, SurfaceFit::Stretch];
 
     for mode in modes {
         // Zero image dimensions.

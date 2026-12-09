@@ -115,6 +115,9 @@ impl RuntimeCore {
     pub(crate) fn layer_masks(&self) -> &[crate::render::LayerMaskDraw] {
         self.paint.layer_masks()
     }
+    pub(crate) fn layer_motion_blurs(&self) -> &[crate::render::LayerMotionBlurDraw] {
+        self.paint.layer_motion_blurs()
+    }
 
     /// Marks app state changed outside a handler (the next frame re-runs the view).
     pub fn invalidate(&mut self) {
@@ -719,8 +722,8 @@ impl RuntimeCore {
     /// The next commit lays those pictures out at once, whatever else it animates.
     pub(super) fn pixel_aspect_changed(&mut self) -> bool {
         for n in &mut self.tree.nodes {
-            if let Some(cold) = n.cold.get_mut_if_some()
-                && let (Some(ratio), Some(pixels)) = (&mut cold.pixel_aspect, &n.vis.pixels)
+            if let Some(rare) = n.cold.get_mut_if_some().and_then(|c| c.rare.get_mut_if_some())
+                && let (Some(ratio), Some(pixels)) = (&mut rare.pixel_aspect, &n.vis.pixels)
             {
                 let now = pixel_ratio(pixels);
                 if now != *ratio { self.tree.aspect_snap.push(n.id); }

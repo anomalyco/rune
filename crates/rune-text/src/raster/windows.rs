@@ -53,15 +53,17 @@ impl Rasterizer {
 
     pub(crate) fn inks(&self) -> &[u8] { &self.inks }
 
-    pub(crate) fn trim(&mut self) {
+    pub(crate) fn trim(&mut self, idle_rest: bool) {
         let cap = self.inks.len().saturating_mul(2).max(16);
         if self.inks.capacity() > cap {
             self.inks.shrink_to(cap);
         }
         #[cfg(target_os = "windows")]
         if let Some(Some(dw)) = self.direct_write.as_mut() {
-            dw.trim();
+            dw.trim(idle_rest);
         }
+        #[cfg(not(target_os = "windows"))]
+        let _ = idle_rest;
     }
 
     /// The luminance bucket glyphs in `ink` rasterise for.
@@ -73,5 +75,15 @@ impl Rasterizer {
     #[cfg(target_os = "windows")]
     pub(crate) fn rasterize(&mut self, atlas: &mut Atlas, job: &Job<'_>) -> Option<Rasterized> {
         self.direct_write.as_mut()?.as_mut()?.rasterize(atlas, job)
+    }
+
+    #[cfg(all(test, target_os = "windows"))]
+    pub(crate) fn direct_write_cached_counts(&self) -> (usize, usize) {
+        self.direct_write.as_ref().and_then(Option::as_ref).map_or((0, 0), |dw| dw.cached_counts())
+    }
+
+    #[cfg(all(test, target_os = "windows"))]
+    pub(crate) fn direct_write_loader_file_count(&self) -> u32 {
+        self.direct_write.as_ref().and_then(Option::as_ref).map_or(0, |dw| dw.loader_file_count())
     }
 }

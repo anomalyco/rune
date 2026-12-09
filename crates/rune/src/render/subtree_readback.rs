@@ -9,7 +9,7 @@
 use std::sync::{Arc, Mutex};
 
 use super::{
-    ElementShaderDraw, Gpu, Instance, LayerMaskDraw, OFFSCREEN_FORMAT, OFFSCREEN_FORMAT_LINEAR,
+    ElementShaderDraw, Gpu, Instance, LayerMaskDraw, LayerMotionBlurDraw, OFFSCREEN_FORMAT, OFFSCREEN_FORMAT_LINEAR,
     Renderer,
 };
 
@@ -24,6 +24,7 @@ pub(crate) struct SubtreeCapture {
     pub(crate) has_surfaces: bool,
     pub(crate) element_shaders: Vec<ElementShaderDraw>,
     pub(crate) layer_masks: Vec<LayerMaskDraw>,
+    pub(crate) layer_motion_blurs: Vec<LayerMotionBlurDraw>,
 }
 
 /// A completed or immediately failed subtree capture paired with its runtime-owned request ID.
@@ -230,12 +231,14 @@ impl Renderer {
         let prev_fade_stops = self.fade_stops;
         let prev_shaders = std::mem::take(&mut self.layers.pending_shaders);
         let prev_masks = std::mem::take(&mut self.layers.pending_masks);
+        let prev_motion_blurs = std::mem::take(&mut self.layers.pending_motion_blurs);
         let prev_lcd = self.lcd_frame;
 
         self.set_srgb_blend(capture.srgb_blend);
         self.set_fade_stops(capture.fade_stops);
         self.set_element_shaders(&capture.element_shaders);
         self.set_layer_masks(&capture.layer_masks);
+        self.set_layer_motion_blurs(&capture.layer_motion_blurs);
         self.uploads.forget_instances();
         self.upload_images(device, queue, images);
         let byte_source = capture.srgb_blend
@@ -282,6 +285,7 @@ impl Renderer {
         self.set_fade_stops(prev_fade_stops);
         self.layers.pending_shaders = prev_shaders;
         self.layers.pending_masks = prev_masks;
+        self.layers.pending_motion_blurs = prev_motion_blurs;
         self.lcd_frame = prev_lcd;
         self.uploads.forget_instances();
 

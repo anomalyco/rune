@@ -280,8 +280,8 @@ fn host_counts(cache: &CacheSlot) -> (usize, u64, u64) {
 #[test]
 fn frozen_host_style_hits_cache_and_shares_entries_across_renders_and_nodes() {
     let cache: CacheSlot = Rc::new(RefCell::new(None));
-    let seen: Rc<RefCell<Vec<(CachedRc, Option<String>, Option<f64>, bool)>>> =
-        Rc::new(RefCell::new(Vec::new()));
+    type SeenRow = (CachedRc, Option<String>, Option<f64>, bool);
+    let seen: Rc<RefCell<Vec<SeenRow>>> = Rc::new(RefCell::new(Vec::new()));
     let make_node = |name: &str| {
         let (cache, seen) = (Rc::clone(&cache), Rc::clone(&seen));
         HostNode::new(name, move |args| {
@@ -451,7 +451,8 @@ fn nested_non_frozen_bytes_symbols_and_complex_atoms_skip_cache_while_deep_froze
     use crate::Data;
 
     let cache: CacheSlot = Rc::new(RefCell::new(None));
-    let snaps: Rc<RefCell<Vec<(CachedRc, Option<Data>)>>> = Rc::new(RefCell::new(Vec::new()));
+    type SnapRow = (CachedRc, Option<Data>);
+    let snaps: Rc<RefCell<Vec<SnapRow>>> = Rc::new(RefCell::new(Vec::new()));
     let (cache_in, snap_in) = (Rc::clone(&cache), Rc::clone(&snaps));
     let node = HostNode::new("probe", move |args| {
         *cache_in.borrow_mut() = Some(Rc::clone(&args.env.templates));
@@ -617,8 +618,8 @@ fn palette_change_dark_toggle_clear_reload_and_cap_eviction() {
     let c_dark = rune::color::hex("#223344").expect("hex");
     let c_next = rune::color::hex("#aa00bb").expect("hex");
     let cache: CacheSlot = Rc::new(RefCell::new(None));
-    let seen: Rc<RefCell<Vec<(CachedRc, Option<rune::Color>, Option<f64>)>>> =
-        Rc::new(RefCell::new(Vec::new()));
+    type ColorSeenRow = (CachedRc, Option<rune::Color>, Option<f64>);
+    let seen: Rc<RefCell<Vec<ColorSeenRow>>> = Rc::new(RefCell::new(Vec::new()));
     let (cache_in, seen_in) = (Rc::clone(&cache), Rc::clone(&seen));
     let node = HostNode::new("probe", move |args| {
         *cache_in.borrow_mut() = Some(Rc::clone(&args.env.templates));
@@ -720,8 +721,8 @@ fn frozen_host_style_preserves_errors_over_64_props_and_size_caps() {
     use super::{CachedEntry, HostTemplates, MAX_CACHED_DATA_VALUES, MAX_CACHED_ENTRIES};
 
     let cache: CacheSlot = Rc::new(RefCell::new(None));
-    let wide_seen: Rc<RefCell<Vec<(CachedRc, Option<f64>, Option<f64>)>>> =
-        Rc::new(RefCell::new(Vec::new()));
+    type WideSeenRow = (CachedRc, Option<f64>, Option<f64>);
+    let wide_seen: Rc<RefCell<Vec<WideSeenRow>>> = Rc::new(RefCell::new(Vec::new()));
     let cache_a = Rc::clone(&cache);
     let allow_extra = HostNode::new("allowExtra", move |args| {
         *cache_a.borrow_mut() = Some(Rc::clone(&args.env.templates));

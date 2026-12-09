@@ -1,0 +1,1 @@
+- Add shutter motion blur (`MotionBlur`, `El::motion_blur`, `El::clear_motion_blur`, `El::live_motion_blur`, `El::live_motion_blur_affine`) with a lazy inline-WGSL affine velocity-field layer composite pass, automatic analytic track velocity sampling (`MotionBlur::auto()`), shutter angle and radius clamping, Reduce Motion disabling, and zero layer overhead at rest (#565).

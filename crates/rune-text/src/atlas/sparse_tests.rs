@@ -66,7 +66,7 @@ fn release_cpu_pages_drops_flat_shadows_and_migrates_live_masks() {
     let (g_icon, _epoch) = atlas.put_bordered(16, &icon_bytes).expect("bordered icon");
     let g_fill = atlas.reserve(key(77), 8, 8, 0, 0, dummy_fill(1)).expect("gpu fill");
     let fill_bytes = vec![123u8; 64];
-    atlas.write_cpu_fill(g_fill.page as usize, [g_fill.x, g_fill.y, g_fill.w, g_fill.h], &fill_bytes);
+    atlas.write_cpu_fill(usize::from(g_fill.page), [u32::from(g_fill.x), u32::from(g_fill.y), u32::from(g_fill.w), u32::from(g_fill.h)], &fill_bytes);
 
     let cpu_before = atlas.cpu_bytes();
     assert!(
@@ -92,9 +92,9 @@ fn release_cpu_pages_drops_flat_shadows_and_migrates_live_masks() {
     assert_eq!(&reconstructed[..rows], &expected_page0[..rows], "reconstructed page matches CPU page byte-for-byte");
 
     // Migrated masks stay queryable for disk mask snapshots and gradient text.
-    assert_eq!(atlas.copy_mask_bytes(0, g_plain.x, g_plain.y, g_plain.w, g_plain.h), Some(plain_bytes));
-    assert_eq!(atlas.copy_mask_bytes(0, g_icon.x + 1, g_icon.y + 1, 16, 16), Some(icon_bytes));
-    assert_eq!(atlas.copy_mask_bytes(0, g_fill.x, g_fill.y, g_fill.w, g_fill.h), Some(fill_bytes));
+    assert_eq!(atlas.copy_mask_bytes(0, g_plain.x.into(), g_plain.y.into(), g_plain.w.into(), g_plain.h.into()), Some(plain_bytes));
+    assert_eq!(atlas.copy_mask_bytes(0, u32::from(g_icon.x) + 1, u32::from(g_icon.y) + 1, 16, 16), Some(icon_bytes));
+    assert_eq!(atlas.copy_mask_bytes(0, g_fill.x.into(), g_fill.y.into(), g_fill.w.into(), g_fill.h.into()), Some(fill_bytes));
 }
 
 #[test]
@@ -123,18 +123,20 @@ fn gpu_backed_staging_drains_exact_bordered_rects_and_updates_animated_slots_in_
     assert!(!atlas.page_needs_upload(0));
 
     // Verify plain glyph interior and 1-px zero gutter.
+    let (gx, gy) = (u32::from(g.x), u32::from(g.y));
     for row in 0..4u32 {
-        let base = ((g.y + row) * ATLAS_SIZE + g.x) as usize;
+        let base = ((gy + row) * ATLAS_SIZE + gx) as usize;
         assert_eq!(&gpu_fb[base..base + 6], &plain[(row * 6) as usize..((row + 1) * 6) as usize]);
         assert_eq!(gpu_fb[base - 1], 0);
         assert_eq!(gpu_fb[base + 6], 0);
     }
-    assert!(gpu_fb[((g.y - 1) * ATLAS_SIZE + g.x - 1) as usize..((g.y - 1) * ATLAS_SIZE + g.x + 7) as usize].iter().all(|&b| b == 0));
-    assert!(gpu_fb[((g.y + 4) * ATLAS_SIZE + g.x - 1) as usize..((g.y + 4) * ATLAS_SIZE + g.x + 7) as usize].iter().all(|&b| b == 0));
+    assert!(gpu_fb[((gy - 1) * ATLAS_SIZE + gx - 1) as usize..((gy - 1) * ATLAS_SIZE + gx + 7) as usize].iter().all(|&b| b == 0));
+    assert!(gpu_fb[((gy + 4) * ATLAS_SIZE + gx - 1) as usize..((gy + 4) * ATLAS_SIZE + gx + 7) as usize].iter().all(|&b| b == 0));
 
     // Verify bordered icon interior plus 1-px apron and 1-px outer gutter.
+    let (sx, sy) = (u32::from(slot.x), u32::from(slot.y));
     for row in 0..4u32 {
-        let base = ((slot.y + 1 + row) * ATLAS_SIZE + slot.x + 1) as usize;
+        let base = ((sy + 1 + row) * ATLAS_SIZE + sx + 1) as usize;
         assert_eq!(&gpu_fb[base..base + 4], &icon_a[(row * 4) as usize..((row + 1) * 4) as usize]);
         assert_eq!(gpu_fb[base - 1], 0);
         assert_eq!(gpu_fb[base - 2], 0);
@@ -162,7 +164,7 @@ fn gpu_backed_staging_drains_exact_bordered_rects_and_updates_animated_slots_in_
     });
     assert_eq!(anim_rects, 1, "repeated updates before upload coalesce to one staged rect");
     assert_eq!(atlas.cpu_bytes(), bytes_before, "pending queue released after drain");
-    let base = ((slot.y + 1) * ATLAS_SIZE + slot.x + 1) as usize;
+    let base = ((u32::from(slot.y) + 1) * ATLAS_SIZE + u32::from(slot.x) + 1) as usize;
     assert_eq!(&gpu_fb[base..base + 4], &[202u8; 4]);
 }
 
@@ -278,7 +280,7 @@ fn set_backing_cpu_materializes_sparse_pages_and_mixed_external_writes_preserve_
     assert_eq!(atlas.backing(), AtlasBacking::Cpu);
     assert!(!atlas.data.is_empty());
     assert!(!atlas.has_sparse_masks(0));
-    let px = ((slot.y + 1) * ATLAS_SIZE + slot.x + 1) as usize;
+    let px = ((u32::from(slot.y) + 1) * ATLAS_SIZE + u32::from(slot.x) + 1) as usize;
     assert_eq!(&atlas.data[px..px + 4], &[111u8; 4]);
 
     // 2. Back to Gpu, resend + drain clears resent_by_atlas, then external page.data write preserves
@@ -299,7 +301,7 @@ fn set_backing_cpu_materializes_sparse_pages_and_mixed_external_writes_preserve_
     assert!(rect.3 >= 51);
     assert!(!atlas.page_needs_upload(0), "pending sparse queue cleared when merged into page.data");
     assert_eq!(&atlas.data[px..px + 4], &[111u8; 4], "resident sparse icon preserved in page.data");
-    let g_px = (pending_glyph.y * ATLAS_SIZE + pending_glyph.x) as usize;
+    let g_px = (u32::from(pending_glyph.y) * ATLAS_SIZE + u32::from(pending_glyph.x)) as usize;
     assert_eq!(&atlas.data[g_px..g_px + 4], &[77u8; 4], "pending sparse glyph merged into page.data");
     assert_eq!(atlas.data[50 * ATLAS_SIZE as usize + 500], 231, "external row 50 write preserved");
     atlas.release_cpu_pages();

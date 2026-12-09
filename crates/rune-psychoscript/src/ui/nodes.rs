@@ -5,8 +5,24 @@ use std::rc::Rc;
 use crate::bridge::{DirectArgs, HostCtx, Val};
 use rune::{El, col, el, row, spacer, text};
 
+use super::host::{HostNode, ui_host};
 use super::props::{self, Atom, Props, Value};
 use super::{Callback, Env, Frame, Reuse, Slots, top, unwrap_handle, wrap_handle};
+
+#[cfg(test)]
+thread_local! {
+    static MATERIALIZED_HOST_NODES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+pub(crate) fn reset_materialized_host_nodes() {
+    MATERIALIZED_HOST_NODES.with(|c| c.set(0));
+}
+
+#[cfg(test)]
+pub(crate) fn materialized_host_nodes() -> usize {
+    MATERIALIZED_HOST_NODES.with(std::cell::Cell::get)
+}
 
 type BuiltinFn = fn(&mut HostCtx<'_>, DirectArgs<'_>) -> Result<Val, Val>;
 
@@ -24,9 +40,52 @@ pub(crate) fn install_builtins(ctx: &mut HostCtx<'_>, ui: Val) {
         ("hex", ui_hex),
     ];
     for (name, f) in fns {
-        let fn_val = ctx.new_local_fn(name, f);
+        let fn_val = ctx.new_static_fn(name, f);
         ctx.obj_set_str(ui, name, fn_val);
     }
+}
+
+/// Installs lazy custom `HostNode` getters on `@rune/ui` through a single per-VM materializer
+/// callback, and returns that resolver for lazy JSX tag lookup without eagerly allocating
+/// `local_fn` closures for unreferenced nodes at boot.
+pub(crate) fn install_host_nodes(
+    ctx: &mut HostCtx<'_>,
+    ui: Val,
+    install_fn: Val,
+    nodes: &Rc<[HostNode]>,
+) -> Result<Val, crate::ScriptError> {
+    if nodes.is_empty() {
+        return Ok(Val::NULL);
+    }
+    let mut name_vals = Vec::with_capacity(nodes.len());
+    for node in nodes.iter() {
+        name_vals.push(ctx.new_str(&node.name));
+    }
+    let names_arr = ctx.new_array_from(&name_vals);
+    let nodes_ref = Rc::clone(nodes);
+    let materialize = ctx.new_local_fn("__rune_ui_node", move |ctx, args| {
+        let arg0 = args.get(0);
+        if let Some(n) = arg0.as_f64() {
+            if n.is_finite() && n >= 0.0 && n.fract() == 0.0 && (n as usize) < nodes_ref.len() {
+                let index = n as usize;
+                #[cfg(test)]
+                MATERIALIZED_HOST_NODES.with(|c| c.set(c.get() + 1));
+                return Ok(ctx.new_indexed_fn(&nodes_ref[index].name, index, ui_host));
+            }
+            return Ok(Val::UNDEFINED);
+        }
+        if let Some(name) = ctx.as_str(arg0) {
+            // Return the last-write-wins index so JS shares one materialized-function cache
+            // across `ui[name]` and JSX `<tag />` without allocating a duplicate `local_fn`.
+            return Ok(nodes_ref
+                .iter()
+                .rposition(|n| n.name.as_ref() == name)
+                .map_or(Val::UNDEFINED, |i| Val::num(i as f64)));
+        }
+        Ok(Val::UNDEFINED)
+    });
+    ctx.call_fn_val(install_fn, Val::UNDEFINED, &[ui, names_arr, materialize])
+        .map_err(|e| crate::ScriptError::new(crate::ErrorKind::Runtime, ctx.format_val(e)))
 }
 
 fn ui_hex(ctx: &mut HostCtx<'_>, args: DirectArgs<'_>) -> Result<Val, Val> {

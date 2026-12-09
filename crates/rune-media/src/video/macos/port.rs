@@ -39,9 +39,11 @@ fn create_player(
     mtm: MainThreadMarker,
 ) -> Result<(Objects, bool), String> {
     let is_local = asset::is_local(source, decoded);
-    let asset = asset::player_asset(source, headers, decoded)?;
+    let mut asset = asset::player_asset(source, headers, decoded)?;
     // SAFETY: `asset` is a live `AVURLAsset` and `mtm` proves we are on the main thread.
     let item = unsafe { AVPlayerItem::playerItemWithAsset(&asset, mtm) };
+    // The item retains the asset, but the loader it resolves through holds its delegate weakly.
+    let stream = asset.take_handle();
     let output = (kind == Kind::Video).then(|| {
         let empty = CFDictionary::<CFString, CFType>::from_slices(&[], &[]);
         let format = CFNumber::new_i32(kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange as i32);
@@ -82,7 +84,7 @@ fn create_player(
     }
     let ended = Arc::new(AtomicBool::new(false));
     let end_observer = observe_end(&item, Arc::clone(&ended));
-    Ok((Objects { player, item, output, end_observer, ended, pip: None }, is_local))
+    Ok((Objects { player, item, output, end_observer, ended, _stream: stream, pip: None }, is_local))
 }
 
 fn observe_end(item: &AVPlayerItem, ended: Arc<AtomicBool>) -> Option<Retained<AnyObject>> {

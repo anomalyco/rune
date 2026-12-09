@@ -484,3 +484,69 @@ fn caches_gauge_tracks_glyph_tabular_and_animated_icons_and_trims_unused_anim_sl
     }
     assert!(text.has_animated_icons(), "compiled plan stays cached for IconKind classification");
 }
+
+#[cfg(target_os = "windows")]
+#[test]
+fn rest_releases_direct_write_faces_and_sources_and_reloads_lazily() {
+    let mut text = TextSystem::default();
+    text.set_font_smoothing(crate::FontSmoothing::DirectWrite);
+    text.set_glyph_inks(rune_core::color::Color::WHITE, &[]);
+    let style = TextStyle::new(16.0, 400.0);
+    let layout = text.layout_rich("Hello DirectWrite", &[], style, 1.0, None);
+    // Grab the font blob used by the layout so we can prove DirectWrite's Owner COM ref drops on rest.
+    let font_blob = layout
+        .lines()
+        .flat_map(|line| line.items())
+        .find_map(|item| match item {
+            parley::PositionedLayoutItem::GlyphRun(run) => Some(run.run().font().data.clone()),
+            _ => None,
+        })
+        .expect("layout has a glyph run");
+    let baseline_refs = font_blob.strong_count();
+
+    let mut quads = Vec::new();
+    text.glyphs_in_band(&layout, [0.0, 0.0], 1.0, false, 0.0..100.0, &mut quads);
+    assert!(!quads.is_empty());
+
+    let (initial_faces, initial_sources) = text.windows.direct_write_cached_counts();
+    let initial_files = text.windows.direct_write_loader_file_count();
+    assert!(initial_faces > 0 && initial_sources > 0 && initial_files > 0);
+    assert!(
+        font_blob.strong_count() > baseline_refs,
+        "DirectWrite loader holds an Owner reference to the font blob while active",
+    );
+
+    // Soft trim_unused() keeps active COM handles and loader warm during sustained drawing.
+    text.trim_unused();
+    assert_eq!(text.windows.direct_write_cached_counts(), (initial_faces, initial_sources));
+    assert_eq!(text.windows.direct_write_loader_file_count(), initial_files);
+
+    // Across 3 rest -> redraw cycles, retiring the loader drops GetFileCount() to 0 and releases
+    // DirectWrite's Owner blob references without leaking across cycles.
+    for cycle in 0..3 {
+        text.rest();
+        assert_eq!(text.windows.direct_write_cached_counts(), (0, 0), "cycle {cycle}: caches cleared");
+        assert_eq!(text.windows.direct_write_loader_file_count(), 0, "cycle {cycle}: loader retired");
+        assert_eq!(
+            font_blob.strong_count(),
+            baseline_refs,
+            "cycle {cycle}: DirectWrite Owner blob reference must drop on rest",
+        );
+
+        text.release_masks();
+        quads.clear();
+        text.glyphs_in_band(&layout, [0.0, 0.0], 1.0, false, 0.0..100.0, &mut quads);
+        assert!(!quads.is_empty());
+        assert_eq!(text.windows.direct_write_cached_counts(), (initial_faces, initial_sources));
+        assert_eq!(
+            text.windows.direct_write_loader_file_count(),
+            initial_files,
+            "cycle {cycle}: GetFileCount() must not grow across rest -> redraw cycles",
+        );
+        assert!(font_blob.strong_count() > baseline_refs);
+    }
+
+    text.rest();
+    assert_eq!(text.windows.direct_write_loader_file_count(), 0);
+    assert_eq!(font_blob.strong_count(), baseline_refs);
+}

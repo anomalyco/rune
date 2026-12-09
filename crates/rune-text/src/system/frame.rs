@@ -23,6 +23,40 @@ impl TextSystem {
         self.glyph_cache = Default::default();
     }
 
+    /// Evicts cached RGBA colour glyphs that were not painted on the latest frame, compacting
+    /// `color_pixels`, bumping `color_epoch`, and syncing `color_gauge`.
+    ///
+    /// When `keep_used_flags` is `true` (idle `rest()`), surviving glyphs stay marked used so
+    /// repeated `rest()` calls before the next frame keep the currently visible working set.
+    pub(crate) fn evict_unused_color_glyphs(&mut self, keep_used_flags: bool) {
+        if self.color_glyphs.is_empty() {
+            return;
+        }
+        let before = self.color_glyphs.len();
+        let used = &self.color_used;
+        self.color_glyphs.retain(|_, c| {
+            c.used || (c.index as usize).checked_sub(1).and_then(|i| used.get(i).copied()).unwrap_or(false)
+        });
+        if self.color_glyphs.len() != before {
+            // Only retire glyphs unused in the last frame. Clearing active emoji
+            // would rerasterize the entire visible working set every frame once
+            // that working set alone exceeds the soft budget.
+            let old = std::mem::take(&mut self.color_pixels);
+            self.color_bytes = 0;
+            for c in self.color_glyphs.values_mut() {
+                self.color_pixels.push(old[c.index as usize - 1].clone());
+                c.index = self.color_pixels.len() as u32;
+                c.used = keep_used_flags;
+                let bytes = (c.w as usize).saturating_mul(c.h as usize).saturating_mul(4);
+                self.color_bytes = self.color_bytes.saturating_add(bytes);
+            }
+            self.color_used.clear();
+            self.color_used.resize(self.color_pixels.len(), keep_used_flags);
+            self.color_epoch = self.color_epoch.wrapping_add(1);
+            self.sync_color_gauge();
+        }
+    }
+
     /// Frees the glyph and icon mask pages, placement and icon maps, fill queues, outline records
     /// (keeping the renderer's support and row limit), glyph run cache, colour glyphs, colour icon
     /// images and animated icon slots, advancing the atlas page generation so no earlier placement
@@ -58,27 +92,7 @@ impl TextSystem {
         self.ink_spans.clear();
         self.glyph_effect = None;
         if self.color_bytes > COLOR_GLYPH_BUDGET {
-            let before = self.color_glyphs.len();
-            let used = &self.color_used;
-            self.color_glyphs.retain(|_, c| {
-                c.used || (c.index as usize).checked_sub(1).and_then(|i| used.get(i).copied()).unwrap_or(false)
-            });
-            if self.color_glyphs.len() != before {
-                // Only retire scales unused in the last frame. Clearing active emoji
-                // would rerasterize the entire visible working set every frame once
-                // that working set alone exceeds the soft budget.
-                let old = std::mem::take(&mut self.color_pixels);
-                self.color_bytes = 0;
-                for c in self.color_glyphs.values_mut() {
-                    self.color_pixels.push(old[c.index as usize - 1].clone());
-                    c.index = self.color_pixels.len() as u32;
-                    self.color_bytes += c.w as usize * c.h as usize * 4;
-                }
-                self.color_used.clear();
-                self.color_used.resize(self.color_pixels.len(), false);
-                self.color_epoch = self.color_epoch.wrapping_add(1);
-                self.sync_color_gauge();
-            }
+            self.evict_unused_color_glyphs(false);
         }
         for c in self.color_glyphs.values_mut() { c.used = false; }
         self.color_used.fill(false);

@@ -91,8 +91,8 @@ pub(in crate::runtime) fn apply_root_sizing(
 /// Live bindings only own scene properties: moving the node retains their sources, sampled
 /// values and exact fill, while `apply` leaves their scene tracks alone.
 pub(in crate::runtime) fn reusable(n: &Node) -> bool {
-    n.cold.get().is_none_or(|c| {
-        c.aspect_fit.is_none() && c.above.as_ref().is_none_or(|a| !a.fit)
+    n.cold.get().and_then(|c| c.rare.get()).is_none_or(|r| {
+        r.aspect_fit.is_none() && r.above.as_ref().is_none_or(|a| !a.fit)
     })
 }
 
@@ -700,7 +700,7 @@ fn lay_out_text_inner(text: &mut TextSystem, n: &mut Node, w: f32, scale: f32, l
     let run = spec.cold.advance_in.as_ref().map(|(run, at)| (text.run_layout(run, spec.style, scale), *at));
     if let Some((r, _)) = run.filter(|(r, at)| r.x(*at).is_some()) {
         n.set_text_layout(Some(TextLayout::Single(r.layout.clone())));
-        n.cold_mut().run_layout = Some(r);
+        n.cold_mut().rare_mut().run_layout = Some(r);
         n.set_text_epoch(text.text_epoch());
         return;
     }

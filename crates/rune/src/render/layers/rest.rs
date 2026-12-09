@@ -52,6 +52,13 @@ impl Layers {
                     let grow = (3.0 * layer.blur).ceil();
                     edges = [edges[0] - grow, edges[1] - grow, edges[2] + grow, edges[3] + grow];
                 }
+                if layer.motion_blur.is_some() {
+                    let [rx, ry] = layer.motion_blur_reach;
+                    if !rx.is_finite() || !ry.is_finite() {
+                        return None;
+                    }
+                    edges = [edges[0] - rx, edges[1] - ry, edges[2] + rx, edges[3] + ry];
+                }
                 if let Some(lt) = layer.turn {
                     if !lt.is_finite() {
                         return None;
@@ -111,6 +118,8 @@ impl Layers {
                     f32_bits(l.hole[0]), f32_bits(l.hole[1]), f32_bits(l.hole[2]), f32_bits(l.hole[3]),
                     l.mask.and_then(|m| self.pending_masks.get(m)).map_or(0, |d| d.state_hash as u32),
                     l.mask.and_then(|m| self.pending_masks.get(m)).map_or(0, |d| (d.state_hash >> 32) as u32),
+                    l.motion_blur.and_then(|m| self.pending_motion_blurs.get(m)).map_or(0, |d| d.state_hash as u32),
+                    l.motion_blur.and_then(|m| self.pending_motion_blurs.get(m)).map_or(0, |d| (d.state_hash >> 32) as u32),
                 ];
                 mix_words(&mut h1, &mut h2, &words);
                 depth += 1;
@@ -153,7 +162,7 @@ impl Layers {
                 Some(d @ (Disposition::Render { .. } | Disposition::Cached { .. })) => d,
                 Some(Disposition::Inline | Disposition::Skip | Disposition::Tiled { .. }) | None => continue,
             };
-            if l.shader.is_some() || l.mask.is_some() {
+            if l.shader.is_some() || l.mask.is_some() || l.motion_blur.is_some() {
                 self.hazards.has_shader = true;
                 continue;
             }
@@ -314,6 +323,7 @@ impl Renderer {
         self.layers.blend_pipelines.clear();
         self.layers.affine = None;
         self.layers.mask = None;
+        self.layers.motion_blur = None;
         if targets {
             self.layers.targets.clear();
             self.layers.retained.clear();
@@ -356,6 +366,7 @@ impl Renderer {
         self.layers.blur = None;
         self.layers.element_shaders = None;
         self.layers.mask = None;
+        self.layers.motion_blur = None;
         self.layers.cache_render_pending.store(false, std::sync::atomic::Ordering::Relaxed);
         if !self.layers.is_explicit_format(old_layer_fmt) {
             self.extra.retain(|(f, _)| *f != old_layer_fmt);

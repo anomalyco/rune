@@ -3,7 +3,7 @@ use std::sync::Arc;
 
 use parley::fontique::Blob;
 
-use super::{BlobCache, load_blob, preload_paths, try_cached_blob, try_cached_paths};
+use super::{BlobCache, load_blob, preload_paths, trim_idle, try_cached_blob, try_cached_paths};
 
 fn bundled_font(name: &str) -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../rune/assets").join(name)
@@ -62,4 +62,45 @@ fn blob_cache_loads_bundled_font_and_hits_memory_cache() {
     let all_cached = try_cached_paths(&[path.clone(), missing]).expect("both paths are cached");
     assert_eq!(all_cached.len(), 1);
     assert_eq!(all_cached[0].1.id(), first.id());
+}
+
+#[test]
+fn blob_cache_trim_idle_evicts_unreferenced_blobs_and_preserves_held() {
+    let mut cache = BlobCache::new(16, 1024 * 1024);
+
+    // Active blob held externally (strong_count == 2): must NOT be evicted even when over budget.
+    let held_path = PathBuf::from("held.ttf");
+    let held_blob = Blob::new(Arc::new(vec![1u8; 4096]));
+    cache.insert(held_path.clone(), Some(held_blob.clone()));
+    assert_eq!(held_blob.strong_count(), 2);
+
+    // Three unreferenced blobs (strong_count == 1 after dropping local handles), 2048 B each.
+    let old_path = PathBuf::from("old.ttf");
+    let mid_path = PathBuf::from("mid.ttf");
+    let new_path = PathBuf::from("new.ttf");
+    for p in [&old_path, &mid_path, &new_path] {
+        cache.insert(p.clone(), Some(Blob::new(Arc::new(vec![2u8; 2048]))));
+    }
+    // Negative cache entry (None) is also evictable.
+    let miss_path = PathBuf::from("miss.ttf");
+    cache.insert(miss_path.clone(), None);
+    assert_eq!(cache.len(), 5);
+
+    // Trim down to 2 entries / 7000 B: skips held_blob (4096 B, strong_count == 2), evicts
+    // old_path, mid_path, new_path (strong_count == 1) until under byte & entry caps.
+    cache.trim_idle(2, 7000);
+    assert!(cache.get(&held_path).is_some(), "blob referenced by active FontContext/layout stays");
+    assert!(cache.get(&old_path).is_none(), "oldest unreferenced blob evicted");
+    assert!(cache.get(&mid_path).is_none(), "second unreferenced blob evicted");
+    assert!(cache.len() <= 2, "entry count bounded to idle cap: {}", cache.len());
+    assert!(cache.bytes() <= 7000, "bytes bounded to idle cap: {}", cache.bytes());
+
+    // Dropping the external handle lets a subsequent trim_idle(0, 0) evict held_path too.
+    drop(held_blob);
+    cache.trim_idle(0, 0);
+    assert_eq!(cache.len(), 0);
+    assert_eq!(cache.bytes(), 0);
+
+    // Process-wide trim_idle() runs safely even alongside live cached fonts.
+    trim_idle();
 }

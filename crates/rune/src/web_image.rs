@@ -155,7 +155,7 @@ pub(crate) fn css_fit(fit: Option<crate::SurfaceFit>, unscaled: bool) -> &'stati
         "none"
     } else {
         match fit {
-            None => "fill",
+            None | Some(crate::SurfaceFit::Stretch) => "fill",
             Some(crate::SurfaceFit::Fit) => "contain",
             Some(crate::SurfaceFit::Fill) => "cover",
         }

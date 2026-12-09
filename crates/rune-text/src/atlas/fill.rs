@@ -65,7 +65,7 @@ impl Residency {
             }
             // The rows hold the CPU copy's zeros over its texels (and their one-texel border).
             (Residency::Filled(g, f), ResidencyEvent::RowsUploaded { page, rows: (y0, y1) })
-                if g.page == page && g.y < y1 + 1 && g.y + g.h + 1 > y0 => {
+                if u16::from(g.page) == page && u32::from(g.y) < y1 + 1 && u32::from(g.y) + u32::from(g.h) + 1 > y0 => {
                 *self = Residency::Pending(g, f);
                 Effects::one(ResidencyEffect::Queue)
             }
@@ -110,7 +110,7 @@ impl Atlas {
         }
         self.rasterized += 1;
         self.touch(page as u16, w * h);
-        let g = AtlasGlyph { page: page as u16, x: ax, y: ay, w, h, left, top, lcd: fill.coverage == 3 };
+        let g = AtlasGlyph::new(page, ax, ay, w, h, left, top, fill.coverage == 3);
         self.map.insert(key, Residency::Pending(g, fill));
         self.outline_fills = true;
         self.queue(page, key);
@@ -173,8 +173,8 @@ impl Atlas {
             for key in keys {
                 // A key whose page went since may live on another page now, queued there.
                 let Some(entry) = self.map.get_mut(&key) else { continue };
-                if let Residency::Pending(g, fill) = *entry && g.page as usize == page {
-                    fills.push(QueuedFill { rect: [g.x, g.y, g.w, g.h], fill });
+                if let Residency::Pending(g, fill) = *entry && usize::from(g.page) == page {
+                    fills.push(QueuedFill { rect: [u32::from(g.x), u32::from(g.y), u32::from(g.w), u32::from(g.h)], fill });
                     let _ = entry.step(ran);
                 }
             }
@@ -195,7 +195,7 @@ impl Atlas {
         for (key, entry) in self.map.iter_mut() {
             if let Residency::Filled(g, fill) = *entry {
                 *entry = Residency::Pending(g, fill);
-                queued.push((g.page as usize, *key));
+                queued.push((usize::from(g.page), *key));
             }
         }
         for (page, key) in queued { self.queue(page, key); }
@@ -256,11 +256,11 @@ impl Atlas {
         if self.outline_fills
             && let Some((g, fill)) = self.map.values().find_map(|r| match *r {
                 Residency::Pending(g, fill) | Residency::Filled(g, fill)
-                    if g.page as usize == page && g.x == ux && g.y == uy => Some((g, fill)),
+                    if usize::from(g.page) == page && u32::from(g.x) == ux && u32::from(g.y) == uy => Some((g, fill)),
                 _ => None,
             })
         {
-            return self.fill_grayscale_mask(&fill, [g.x, g.y], g.w, g.h, g.lcd, w, need, out);
+            return self.fill_grayscale_mask(&fill, [u32::from(g.x), u32::from(g.y)], u32::from(g.w), u32::from(g.h), g.lcd, w, need, out);
         }
         let src_w = if quad.lcd { w.checked_mul(3)? } else { w };
         if ux.checked_add(src_w)? > ATLAS_SIZE {
@@ -340,9 +340,10 @@ impl Atlas {
     pub fn gpu_fills(&self) -> Vec<(u16, [u32; 4], Vec<u8>)> {
         self.map.values().filter_map(|r| match *r {
             Residency::Filled(g, fill) => {
-                let mut bytes = Vec::with_capacity((g.w * g.h) as usize);
-                crate::outline::fill_mask(&self.outlines, &fill, [g.x, g.y], g.w, g.h, &mut bytes);
-                Some((g.page, [g.x, g.y, g.w, g.h], bytes))
+                let (x, y, w, h) = (u32::from(g.x), u32::from(g.y), u32::from(g.w), u32::from(g.h));
+                let mut bytes = Vec::with_capacity(g.texels() as usize);
+                crate::outline::fill_mask(&self.outlines, &fill, [x, y], w, h, &mut bytes);
+                Some((u16::from(g.page), [x, y, w, h], bytes))
             }
             _ => None,
         }).collect()

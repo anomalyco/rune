@@ -73,6 +73,255 @@ impl std::ops::BitOrAssign for MotionIntent {
     }
 }
 
+
+/// Maximum motion-blur smear vector length in device pixels (`MAX_MOTION_BLUR_RADIUS`).
+pub const MAX_MOTION_BLUR_RADIUS: f32 = 128.0;
+
+/// Default maximum motion-blur smear reach in logical points (`64.0`).
+const DEFAULT_MOTION_BLUR_MAX_RADIUS: f32 = 64.0;
+
+/// Default frame interval used by [`MotionBlur::velocity`] and [`MotionBlur::auto`] (60 Hz).
+const DEFAULT_MOTION_BLUR_FRAME_DT: f32 = 1.0 / 60.0;
+
+#[inline]
+fn clean_motion_f32(v: f32) -> f32 {
+    if v.is_finite() {
+        if v == 0.0 { 0.0 } else { v }
+    } else {
+        0.0
+    }
+}
+
+#[inline]
+fn clean_motion_nonneg(v: f32) -> f32 {
+    if v.is_finite() && v > 0.0 { v } else { 0.0 }
+}
+
+/// Shutter motion-blur settings for an element and its subtree ([`El::motion_blur`],
+/// [`El::live_motion_blur`], [`El::live_motion_blur_affine`]).
+///
+/// Describes how an element moves while the camera shutter is open so its isolated layer smears
+/// along its screen-space affine velocity field `v(p) = linear · (p - pivot) + offset`.
+/// Disabled cleanly under Reduce Motion (`Cx::reduced_motion` / system Reduce Motion) and skips
+/// offscreen isolation completely whenever the resolved smear is below a quarter pixel.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct MotionBlur {
+    velocity: [f32; 2],
+    angular_velocity: f32,
+    scale_rate: f32,
+    frame_dt: f32,
+    shutter_angle: f32,
+    max_radius: f32,
+    smooth_shutter: bool,
+    auto_tracks: bool,
+}
+
+impl Default for MotionBlur {
+    #[inline]
+    fn default() -> Self {
+        Self::NONE
+    }
+}
+
+impl MotionBlur {
+    /// Disabled / stationary motion blur (no-op, allocates no cold element storage or GPU layer).
+    pub const NONE: Self = Self {
+        velocity: [0.0, 0.0],
+        angular_velocity: 0.0,
+        scale_rate: 0.0,
+        frame_dt: 1.0,
+        shutter_angle: 360.0,
+        max_radius: DEFAULT_MOTION_BLUR_MAX_RADIUS,
+        smooth_shutter: false,
+        auto_tracks: false,
+    };
+
+    /// Direct directional smear of `(dx, dy)` logical points over the open shutter interval
+    /// (`frame_dt = 1.0`, `shutter_angle = 360.0`). Non-finite inputs normalize to `0.0`.
+    #[inline]
+    pub fn shutter(dx: f32, dy: f32) -> Self {
+        Self {
+            velocity: [clean_motion_f32(dx), clean_motion_f32(dy)],
+            ..Self::NONE
+        }
+    }
+
+    /// Directional velocity `(vx, vy)` in logical points per second, evaluated over a 180° shutter
+    /// at 60 Hz by default (`exposure = frame_dt * (shutter_angle / 360.0)`). Chain
+    /// [`Self::with_frame_dt`] and [`Self::with_shutter_angle`] to match a host clock (such as
+    /// `1.0 / 25.0` for 25p broadcast video).
+    #[inline]
+    pub fn velocity(vx: f32, vy: f32) -> Self {
+        Self {
+            velocity: [clean_motion_f32(vx), clean_motion_f32(vy)],
+            frame_dt: DEFAULT_MOTION_BLUR_FRAME_DT,
+            shutter_angle: 180.0,
+            ..Self::NONE
+        }
+    }
+
+    /// Full per-shutter affine motion about [`El::origin`](crate::El::origin): translation
+    /// `(dx, dy)` in logical points, clockwise rotation delta `d_angle` in radians, and
+    /// fractional scale change `d_scale` (`Δs / s`).
+    #[inline]
+    pub fn affine(dx: f32, dy: f32, d_angle: f32, d_scale: f32) -> Self {
+        Self {
+            velocity: [clean_motion_f32(dx), clean_motion_f32(dy)],
+            angular_velocity: clean_motion_f32(d_angle),
+            scale_rate: clean_motion_f32(d_scale),
+            ..Self::NONE
+        }
+    }
+
+    /// Automatic shutter motion blur driven by this element's own analytic motion tracks
+    /// (layout frame, `offset`, `rotate`, and `scale` velocities), with a 180° shutter at 60 Hz
+    /// by default. Skips isolation automatically whenever the tracks are at rest.
+    #[inline]
+    pub fn auto() -> Self {
+        Self {
+            frame_dt: DEFAULT_MOTION_BLUR_FRAME_DT,
+            shutter_angle: 180.0,
+            auto_tracks: true,
+            ..Self::NONE
+        }
+    }
+
+    /// Sets linear velocity or per-shutter displacement `(vx, vy)` in logical points.
+    #[inline]
+    pub fn with_velocity(mut self, vx: f32, vy: f32) -> Self {
+        self.velocity = [clean_motion_f32(vx), clean_motion_f32(vy)];
+        self
+    }
+
+    /// Sets clockwise angular velocity (rad/s) or per-shutter rotation delta (rad) about
+    /// [`El::origin`](crate::El::origin).
+    #[inline]
+    pub fn with_angular_velocity(mut self, radians: f32) -> Self {
+        self.angular_velocity = clean_motion_f32(radians);
+        self
+    }
+
+    /// Sets fractional scale rate (`1/s`) or per-shutter fractional scale change (`Δs / s`)
+    /// about [`El::origin`](crate::El::origin).
+    #[inline]
+    pub fn with_scale_rate(mut self, rate: f32) -> Self {
+        self.scale_rate = clean_motion_f32(rate);
+        self
+    }
+
+    /// Sets the frame interval in seconds used to convert per-second velocities into per-shutter
+    /// displacements. Non-finite or negative values clamp to `0.0`.
+    #[inline]
+    pub fn with_frame_dt(mut self, dt_secs: f32) -> Self {
+        self.frame_dt = clean_motion_nonneg(dt_secs);
+        self
+    }
+
+    /// Sets the camera shutter opening in degrees, clamped to `0.0..=360.0` (`180.0` = classic
+    /// half-frame shutter; `0.0` disables blur). Non-finite values clamp to `0.0`.
+    #[inline]
+    pub fn with_shutter_angle(mut self, degrees: f32) -> Self {
+        self.shutter_angle = if degrees.is_finite() {
+            let c = degrees.clamp(0.0, 360.0);
+            if c == 0.0 { 0.0 } else { c }
+        } else {
+            0.0
+        };
+        self
+    }
+
+    /// Sets the maximum smear length in logical points (also capped internally at
+    /// [`MAX_MOTION_BLUR_RADIUS`] device pixels). Non-finite or negative values clamp to `0.0`.
+    #[inline]
+    pub fn with_max_radius(mut self, pt: f32) -> Self {
+        self.max_radius = clean_motion_nonneg(pt).min(MAX_MOTION_BLUR_RADIUS);
+        self
+    }
+
+    /// Uses a raised-cosine shutter window (`true`) for softer trail ends instead of the default
+    /// physical box shutter (`false`).
+    #[inline]
+    pub fn with_smooth_shutter(mut self, smooth: bool) -> Self {
+        self.smooth_shutter = smooth;
+        self
+    }
+
+    /// Enables or disables sampling this element's own analytic motion tracks (frame, offset,
+    /// rotation, scale) into the shutter velocity field.
+    #[inline]
+    pub fn with_auto_tracks(mut self, auto: bool) -> Self {
+        self.auto_tracks = auto;
+        self
+    }
+
+    /// Shutter exposure duration `frame_dt * (shutter_angle / 360.0)` (`0.0` when closed).
+    #[inline]
+    pub fn exposure(&self) -> f32 {
+        let e = self.frame_dt * (self.shutter_angle / 360.0);
+        if e.is_finite() && e > 0.0 { e } else { 0.0 }
+    }
+
+    /// Resolved translational displacement `[dx, dy]` in logical points over the open shutter.
+    #[inline]
+    pub fn displacement(&self) -> [f32; 2] {
+        let e = self.exposure();
+        [clean_motion_f32(self.velocity[0] * e), clean_motion_f32(self.velocity[1] * e)]
+    }
+
+    /// Resolved clockwise rotation delta in radians over the open shutter.
+    #[inline]
+    pub fn angular_displacement(&self) -> f32 {
+        clean_motion_f32(self.angular_velocity * self.exposure())
+    }
+
+    /// Resolved fractional scale change (`Δs / s`) over the open shutter.
+    #[inline]
+    pub fn scale_displacement(&self) -> f32 {
+        clean_motion_f32(self.scale_rate * self.exposure())
+    }
+
+    /// Configured shutter opening in degrees (`0.0..=360.0`).
+    #[inline]
+    pub const fn shutter_angle(&self) -> f32 {
+        self.shutter_angle
+    }
+
+    /// Configured frame interval in seconds.
+    #[inline]
+    pub const fn frame_dt(&self) -> f32 {
+        self.frame_dt
+    }
+
+    /// Configured maximum smear reach in logical points.
+    #[inline]
+    pub const fn max_radius(&self) -> f32 {
+        self.max_radius
+    }
+
+    /// Whether the raised-cosine shutter window is enabled.
+    #[inline]
+    pub const fn smooth_shutter(&self) -> bool {
+        self.smooth_shutter
+    }
+
+    /// Whether automatic sampling of this element's analytic motion tracks is enabled.
+    #[inline]
+    pub const fn tracks_auto(&self) -> bool {
+        self.auto_tracks
+    }
+
+    /// True when this configuration produces zero smear on its own (closed shutter, zero max
+    /// radius, or zero explicit velocity with `auto_tracks == false`).
+    #[inline]
+    pub fn is_stationary(&self) -> bool {
+        self.exposure() == 0.0
+            || self.max_radius == 0.0
+            || (!self.auto_tracks
+                && self.velocity == [0.0, 0.0]
+                && self.angular_velocity == 0.0
+                && self.scale_rate == 0.0)
+    }
+}
 impl El {
     /// Marks deliberate motion traits (`OVERSHOOT`, `KICK`, `JIGGLE`, `STEP`, `CUT`, `PULSE`,
     /// `COMPOSITE`) on this element and its subtree so motion checks treat them as authored rather
@@ -482,4 +731,58 @@ impl El {
         self.cold_mut().loop_times = Some(times);
         self
     }
-}
+
+    /// Applies directional or affine shutter motion blur to this element and its subtree
+    /// ([`MotionBlur`]).
+    ///
+    /// While moving, the subtree renders into a tightly bounded isolated layer and smears along
+    /// its affine velocity field during composition with zero extra scratch textures. Disabled
+    /// cleanly under Reduce Motion and skips offscreen isolation whenever the resolved smear is
+    /// stationary (under 0.25 px). Passing [`MotionBlur::NONE`] clears any previous motion blur
+    /// without allocating cold storage.
+    pub fn motion_blur(mut self, blur: MotionBlur) -> Self {
+        if blur == MotionBlur::NONE {
+            if let Some(cold) = self.vis.cold.get_mut_if_some() {
+                cold.motion_blur = None;
+            }
+            return self;
+        }
+        self.vis.cold_mut().motion_blur = Some(Box::new(blur));
+        self
+    }
+
+    /// Removes any [`Self::motion_blur`] configuration without allocating cold storage if unset.
+    pub fn clear_motion_blur(mut self) -> Self {
+        if let Some(cold) = self.vis.cold.get_mut_if_some() {
+            cold.motion_blur = None;
+        }
+        self
+    }
+
+    /// Bind directional shutter motion blur (`[dx, dy]` logical points over the shutter) to a
+    /// latest-wins [`Live`](crate::Live) value or [`Tween`](crate::Tween) without rebuilding or
+    /// laying out the view.
+    ///
+    /// When combined with [`Self::motion_blur`], that spec's `shutter_angle`, `frame_dt`,
+    /// `max_radius`, and `smooth_shutter` scale and clamp the live vector. At `[0.0, 0.0]` or
+    /// under Reduce Motion, skips offscreen isolation with zero GPU overhead.
+    pub fn live_motion_blur(mut self, value: impl Into<crate::live::Binding<[f32; 2]>>) -> Self {
+        self.bind_live(crate::live::Bound::new(value, crate::live::Property::MotionBlur));
+        self
+    }
+
+    /// Bind affine shutter motion blur (`[dx, dy, d_angle, d_scale]`: translation in logical
+    /// points, clockwise rotation in radians, and fractional scale change `Δs / s` about
+    /// [`Self::origin`]) to a latest-wins [`Live`](crate::Live) value or [`Tween`](crate::Tween)
+    /// without rebuilding or laying out the view.
+    ///
+    /// When combined with [`Self::motion_blur`], that spec's `shutter_angle`, `frame_dt`,
+    /// `max_radius`, and `smooth_shutter` scale and clamp the live field. At rest or under
+    /// Reduce Motion, skips offscreen isolation with zero GPU overhead.
+    pub fn live_motion_blur_affine(
+        mut self,
+        value: impl Into<crate::live::Binding<[f32; 4]>>,
+    ) -> Self {
+        self.bind_live(crate::live::Bound::new(value, crate::live::Property::MotionBlurAffine));
+        self
+    }}

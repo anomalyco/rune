@@ -489,7 +489,7 @@ impl RuntimeCore {
                     ok = false;
                     break;
                 }
-                if old_len == 0 && (!self.surfaces.is_empty() || !self.paint.element_shaders.is_empty() || !self.paint.layer_masks.is_empty()) {
+                if old_len == 0 && (!self.surfaces.is_empty() || !self.paint.element_shaders.is_empty() || !self.paint.layer_masks.is_empty() || !self.paint.layer_motion_blurs.is_empty()) {
                     ok = false;
                     break;
                 }
@@ -564,6 +564,11 @@ impl RuntimeCore {
                         }
                     }
                     for draw in &mut self.paint.layer_masks {
+                        if draw.layer_instance as usize >= p.abs_end {
+                            draw.layer_instance = shift_u32(draw.layer_instance, delta);
+                        }
+                    }
+                    for draw in &mut self.paint.layer_motion_blurs {
                         if draw.layer_instance as usize >= p.abs_end {
                             draw.layer_instance = shift_u32(draw.layer_instance, delta);
                         }

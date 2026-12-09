@@ -44,11 +44,13 @@ pub(super) fn node_subtree_spliceable(n: &Node) -> bool {
         && n.handlers.get().is_none_or(|h| h.modal.is_none())
         && n.cold.get().is_none_or(|c| {
             c.scroll.is_none()
-                && c.growth.is_none()
-                && c.above.is_none()
-                && c.aspect_fit.is_none()
-                && c.matched.is_none()
-                && c.sticky.is_none()
+                && c.rare.get().is_none_or(|r| {
+                    r.growth.is_none()
+                        && r.above.is_none()
+                        && r.aspect_fit.is_none()
+                        && r.matched.is_none()
+                        && r.sticky.is_none()
+                })
         })
 }
 

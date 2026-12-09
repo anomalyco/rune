@@ -83,8 +83,10 @@ pub use player::PlayerState;
 pub use player::Video;
 pub use probe::MediaInfo;
 pub use probe::probe_media;
+pub use source::ByteStream;
 pub use source::MediaRequest;
 pub use source::MediaSource;
+pub use source::MediaStream;
 pub use thumbnails::Thumbnail;
 pub use thumbnails::ThumbnailPrecision;
 pub use thumbnails::ThumbnailRequest;
@@ -223,6 +225,9 @@ pub(crate) fn headless_clock() -> Option<f64> {
 mod clock_tests;
 #[cfg(test)]
 mod probe_tests;
+#[cfg(test)]
+#[path = "source_tests.rs"]
+mod source_tests;
 #[cfg(test)]
 mod tests;
 #[cfg(test)]

@@ -26,7 +26,7 @@ pub(super) use self::tracks::{
 #[cfg(all(target_arch = "wasm32", target_os = "unknown", feature = "web-video"))]
 use super::phases::{Item, LOAD_PATIENCE};
 #[cfg(all(target_arch = "wasm32", target_os = "unknown", feature = "web-video"))]
-use super::{Kind, MediaSource, Meta, Shared, playback_enabled};
+use super::{Kind, MediaSource, MediaStream, Meta, Shared, playback_enabled};
 #[cfg(all(target_arch = "wasm32", target_os = "unknown", feature = "web-video"))]
 use crate::lock::lock;
 #[cfg(all(target_arch = "wasm32", target_os = "unknown", feature = "web-video"))]
@@ -74,11 +74,13 @@ struct WebElement {
     play_gen: Rc<Cell<u64>>,
     primed_play: bool,
     tracker: FrameUploadTracker,
+    /// The object URL this element was given for an in-memory stream, revoked on drop.
+    object_url: Option<String>,
 }
 
 #[cfg(all(target_arch = "wasm32", target_os = "unknown", feature = "web-video"))]
 impl WebElement {
-    fn new(shared: &Arc<Shared>, url: &str, kind: Kind, muted: bool, volume: f32) -> Result<Self, String> {
+    fn new(shared: &Arc<Shared>, url: &str, kind: Kind, muted: bool, volume: f32, object_url: Option<String>) -> Result<Self, String> {
         let document = web_sys::window()
             .and_then(|w| w.document())
             .ok_or_else(|| "browser document unavailable".to_owned())?;
@@ -225,6 +227,7 @@ impl WebElement {
             play_gen: Rc::new(Cell::new(0)),
             primed_play: false,
             tracker: FrameUploadTracker::new(rvfc_supported),
+            object_url,
         })
     }
 
@@ -310,6 +313,9 @@ impl Drop for WebElement {
         self.media.pause().ok();
         self.media.remove_attribute("src").ok();
         self.media.load();
+        if let Some(url) = self.object_url.take() {
+            web_sys::Url::revoke_object_url(&url).ok();
+        }
     }
 }
 
@@ -353,6 +359,8 @@ struct DomMediaHost<'a> {
     native: &'a mut Native,
     surface: Option<&'a NativeSurface>,
     surface_wake: Option<rune_core::Waker>,
+    /// The object URL `stream_url` made for the element `create_element` is about to make.
+    pending_url: Option<String>,
 }
 
 #[cfg(all(target_arch = "wasm32", target_os = "unknown", feature = "web-video"))]
@@ -361,8 +369,32 @@ impl WebMediaHost for DomMediaHost<'_> {
         self.native.element.is_some()
     }
 
+    fn stream_url(&mut self, stream: &MediaStream) -> Result<String, String> {
+        let bytes = stream.read_to_end().map_err(|e| format!("can't read the media stream: {e}"))?;
+        let array = js_sys::Uint8Array::from(bytes.as_slice());
+        // A *sequence of* buffer sources: a bare `Uint8Array` would be read as an array of its
+        // numbers, turning every byte into text and corrupting binary media.
+        let parts = js_sys::Array::of1(array.as_ref());
+        let bag = web_sys::BlobPropertyBag::new();
+        bag.set_type(stream.mime());
+        let blob = web_sys::Blob::new_with_buffer_source_sequence_and_options(parts.as_ref(), &bag)
+            .map_err(|e| format!("can't make a media blob: {e:?}"))?;
+        let url = web_sys::Url::create_object_url_with_blob(&blob).map_err(|e| format!("can't make a media object URL: {e:?}"))?;
+        self.pending_url = Some(url.clone());
+        Ok(url)
+    }
+
     fn create_element(&mut self, url: &str, kind: Kind, muted: bool, volume: f32) -> Result<(), String> {
-        let mut el = WebElement::new(self.shared, url, kind, muted, volume)?;
+        let object_url = self.pending_url.take().filter(|pending| pending == url);
+        let mut el = match WebElement::new(self.shared, url, kind, muted, volume, object_url.clone()) {
+            Ok(el) => el,
+            Err(err) => {
+                if let Some(object_url) = object_url {
+                    web_sys::Url::revoke_object_url(&object_url).ok();
+                }
+                return Err(err);
+            }
+        };
         if !self.native.tracks.is_empty() {
             let _ = tracks::sync_dom_tracks(
                 &el.media,
@@ -591,7 +623,7 @@ pub(super) fn drive(shared: &Arc<Shared>) {
     {
         let mut native = lock(&shared.native);
         let mut ctl = lock(&shared.ctl);
-        let mut host = DomMediaHost { shared, native: &mut native, surface: None, surface_wake: None };
+        let mut host = DomMediaHost { shared, native: &mut native, surface: None, surface_wake: None, pending_url: None };
         let _ = run_web_turn(&mut ctl, &shared.source, &shared.headers, &mut host, rune_core::time::now(), false);
     }
     shared.settle(true);
@@ -653,7 +685,7 @@ pub(super) fn pull(shared: &Arc<Shared>, surface: &NativeSurface, _target: Insta
     let (active, wake) = {
         let mut native = lock(&shared.native);
         let mut ctl = lock(&shared.ctl);
-        let mut host = DomMediaHost { shared, native: &mut native, surface: Some(surface), surface_wake: None };
+        let mut host = DomMediaHost { shared, native: &mut native, surface: Some(surface), surface_wake: None, pending_url: None };
         let active = run_web_turn(&mut ctl, &shared.source, &shared.headers, &mut host, rune_core::time::now(), true);
         (active, host.surface_wake)
     };

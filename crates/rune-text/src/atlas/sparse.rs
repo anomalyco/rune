@@ -663,7 +663,7 @@ impl Atlas {
     }
 
     pub(super) fn write_bordered_pixels_inner(&mut self, slot: AtlasGlyph, px: u32, cov: &[u8]) {
-        let (page, ax, ay, side) = (slot.page as usize, slot.x, slot.y, px + 2);
+        let (page, ax, ay, side) = (usize::from(slot.page), u32::from(slot.x), u32::from(slot.y), px + 2);
         let gpu = self.backing == AtlasBacking::Gpu;
         let (data, dirty, dirty_rect, sparse) = if page == 0 {
             (&mut self.data, &mut self.dirty, &mut self.dirty_rect, &mut self.sparse)

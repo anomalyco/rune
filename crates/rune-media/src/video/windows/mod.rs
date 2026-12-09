@@ -22,6 +22,8 @@ mod mf;
 mod probe;
 mod state;
 pub(super) mod still;
+mod stream;
+mod target;
 mod vsync;
 
 pub(super) use self::probe::probe_info;
