@@ -643,7 +643,8 @@ return (function(host) {
         for (let i = 2; i < argc; i++) {
           pushJsxChild(arguments[i], flat);
         }
-        return flat.length > 0 ? flat : null;
+        // Preserve empty arrays so optional render callbacks distinguish <></> from null/undefined.
+        return flat;
       }
       if (typeof tag === "function") {
         let nextProps;

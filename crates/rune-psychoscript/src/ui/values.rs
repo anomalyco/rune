@@ -232,35 +232,10 @@ pub(crate) fn xy_pair(
     Ok(out)
 }
 
-/// Maps a WAI-ARIA role name to the static string `El::set_role` expects.
+/// Maps a canonical Rune accessibility role name to the static string `El::set_role` expects.
+#[inline]
 pub(crate) fn role(s: &str) -> Option<&'static str> {
-    Some(match s {
-        "none" => "none",
-        "group" => "group",
-        "region" => "region",
-        "button" => "button",
-        "link" => "link",
-        "switch" => "switch",
-        "checkbox" => "checkbox",
-        "radio" => "radio",
-        "tab" => "tab",
-        "tablist" => "tablist",
-        "list" => "list",
-        "listitem" => "listitem",
-        "heading" => "heading",
-        "img" => "img",
-        "status" => "status",
-        "timer" => "timer",
-        "alert" => "alert",
-        "slider" => "slider",
-        "spinbutton" => "spinbutton",
-        "textbox" => "textbox",
-        "progressbar" => "progressbar",
-        "dialog" => "dialog",
-        "combobox" => "combobox",
-        "tooltip" => "tooltip",
-        _ => return None,
-    })
+    rune::a11y::intern_role(s)
 }
 
 pub(crate) fn name(v: Value<'_>) -> &'static str {
@@ -334,3 +309,7 @@ pub(crate) fn push_num(out: &mut String, n: f64) {
         write!(out, "{n}").ok();
     }
 }
+
+#[cfg(test)]
+#[path = "values_tests.rs"]
+mod tests;

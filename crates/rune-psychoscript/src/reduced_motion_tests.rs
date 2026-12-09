@@ -510,6 +510,8 @@ module.exports = {
         |s: &Host, cx: &mut Cx<Host>| {
             s.script
                 .render_fn::<Host>("panel", 1, cx.system_dark(), &s.render_fn, &[])
+                .expect("render_fn ok")
+                .expect("render_fn present")
         },
         (200.0, 80.0),
         Env::new(true, 1.0),
