@@ -679,3 +679,32 @@ fn rest_caps_glyph_cache_to_idle_budget_on_large_frame() {
     }
     drop(held);
 }
+
+/// `TextSystem::touch_glyph_cache_layout` preserves a visible layout's cached glyph runs across
+/// `rest()` even when a later frame advanced `glyph_cache.frame` without re-querying `GlyphCache`.
+#[test]
+fn touch_glyph_cache_layout_preserves_visible_entries_across_advanced_frame_rest() {
+    let mut ts = TextSystem::default();
+    ts.set_glyph_inks(Color::WHITE, &[]);
+    let all = f32::NEG_INFINITY..f32::INFINITY;
+
+    ts.begin_frame();
+    let visible = ts.layout_rich("Visible kept text", &[], TextStyle::new(14.0, 400.0), 2.0, None);
+    let cold = ts.layout_rich(&PROSE.repeat(2), &[], TextStyle::new(13.0, 400.0), 2.0, Some(260.0));
+    let want_vis = direct(&mut ts, &visible, [0.0, 0.0], 1.0, false, all.clone());
+    assert_eq!(cached(&mut ts, &visible, [0.0, 0.0], 1.0, false, all.clone()), want_vis);
+    let _ = cached(&mut ts, &cold, [0.0, 0.0], 1.0, false, all.clone());
+    assert_eq!(ts.glyph_cache.len(), 2);
+
+    // Advance frame without calling GlyphCache for either layout (models a PaintKeep/TextQuads frame).
+    ts.begin_frame();
+    let tl = TextLayout::Single(Rc::clone(&visible));
+    ts.touch_glyph_cache_layout(&tl);
+    ts.rest();
+
+    assert_eq!(ts.glyph_cache.len(), 1, "touched visible layout stays warm; untouched cold evicts");
+    let flat_before = ts.glyph_cache.flattened;
+    assert_eq!(cached(&mut ts, &visible, [0.0, 0.0], 1.0, false, all), want_vis);
+    assert_eq!(ts.glyph_cache.flattened, flat_before, "touched layout replays with zero re-flattening");
+    drop(cold);
+}

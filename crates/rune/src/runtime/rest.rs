@@ -482,6 +482,17 @@ impl RuntimeCore {
         self.prune_path_ids();
         self.tree.rest(true);
         self.commit.rest();
+        if !self.text.glyph_cache.is_empty() {
+            let seen = self.paint.seen();
+            self.text.touch_glyph_cache_layouts(
+                self.tree
+                    .nodes
+                    .iter()
+                    .enumerate()
+                    .filter(|&(i, _)| seen.get(i).copied().unwrap_or(false))
+                    .filter_map(|(_, n)| n.text_layout()),
+            );
+        }
         self.text.rest();
         self.images.rest();
         #[cfg(not(target_arch = "wasm32"))]

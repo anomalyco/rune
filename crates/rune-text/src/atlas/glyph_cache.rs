@@ -17,7 +17,8 @@ use crate::*;
 const MAX_BYTES: usize = 4 << 20;
 /// Entries kept at most.
 const MAX_ENTRIES: usize = 2048;
-/// Bytes retained across `TextSystem::rest()` once cold entries not painted on the latest frame go.
+/// Live entry bytes (`GlyphCache::bytes`) retained at most across `TextSystem::rest()` once cold
+/// entries not painted on the latest frame go; `rune.text.caches` also reflects map table capacity.
 const IDLE_BYTES: usize = 1 << 20;
 /// Entries retained at most across `TextSystem::rest()`.
 const IDLE_ENTRIES: usize = 512;
@@ -250,15 +251,16 @@ impl GlyphCache {
         }
         self.bytes = bytes;
         if self.bytes > IDLE_BYTES || self.entries.len() > IDLE_ENTRIES {
-            let mut order: Vec<(usize, Key)> =
-                self.entries.iter().map(|(&k, e)| (e.size(), k)).collect();
+            let mut order: Vec<(u64, usize, Key)> =
+                self.entries.iter().map(|(&k, e)| (e.used, e.size(), k)).collect();
             order.sort_unstable_by(|a, b| {
-                b.0.cmp(&a.0)
-                    .then_with(|| a.1.layout.cmp(&b.1.layout))
-                    .then_with(|| a.1.inks.cmp(&b.1.inks))
-                    .then_with(|| a.1.apple.cmp(&b.1.apple))
+                a.0.cmp(&b.0)
+                    .then_with(|| b.1.cmp(&a.1))
+                    .then_with(|| a.2.layout.cmp(&b.2.layout))
+                    .then_with(|| a.2.inks.cmp(&b.2.inks))
+                    .then_with(|| a.2.apple.cmp(&b.2.apple))
             });
-            for (_, key) in order {
+            for (_, _, key) in order {
                 if self.bytes <= IDLE_BYTES && self.entries.len() <= IDLE_ENTRIES {
                     break;
                 }
@@ -304,8 +306,81 @@ impl GlyphCache {
         self.sync_gauge();
     }
 
+    /// Marks cached entries belonging to any visible `TextLayout` in `layouts` as used on the
+    /// current frame so an upcoming `TextSystem::rest()` preserves visible layouts even when the
+    /// latest frame served them from `PaintKeep` or `TextQuads` without querying `GlyphCache`.
+    /// For multi-paragraph `TextLayout::Paragraphs`, only paragraphs matching that layout's newest
+    /// cached frame are touched so scrolled-off paragraphs still evict.
+    pub(crate) fn touch_text_layouts<'a>(&mut self, layouts: impl Iterator<Item = &'a TextLayout>) {
+        if self.entries.is_empty() {
+            return;
+        }
+        type FxSet = std::collections::HashSet<usize, std::hash::BuildHasherDefault<rune_motion::Fx>>;
+        type FxMap = HashMap<usize, u32, std::hash::BuildHasherDefault<rune_motion::Fx>>;
+        let mut single = FxSet::default();
+        let mut para_groups = FxMap::default();
+        let mut group_count = 0u32;
+        for tl in layouts {
+            match tl {
+                TextLayout::Single(l) => {
+                    if Rc::weak_count(l) > 0 {
+                        single.insert(Rc::as_ptr(l) as usize);
+                    }
+                }
+                TextLayout::Columns(c) => {
+                    if Rc::weak_count(&c.layout) > 0 {
+                        single.insert(Rc::as_ptr(&c.layout) as usize);
+                    }
+                }
+                TextLayout::Paragraphs(p) => {
+                    let g = group_count;
+                    let mut any = false;
+                    for q in &p.paragraphs {
+                        if Rc::weak_count(&q.layout) > 0 {
+                            para_groups.insert(Rc::as_ptr(&q.layout) as usize, g);
+                            any = true;
+                        }
+                    }
+                    if any {
+                        group_count += 1;
+                    }
+                }
+                TextLayout::Custom(_) => {}
+            }
+        }
+        if single.is_empty() && para_groups.is_empty() {
+            return;
+        }
+        let frame = self.frame;
+        if para_groups.is_empty() {
+            for (k, e) in &mut self.entries {
+                if single.contains(&k.layout) {
+                    e.used = frame;
+                }
+            }
+            return;
+        }
+        let mut newest = vec![0u64; group_count as usize];
+        for (k, e) in &self.entries {
+            if let Some(&g) = para_groups.get(&k.layout) {
+                let slot = &mut newest[g as usize];
+                *slot = (*slot).max(e.used);
+            }
+        }
+        for (k, e) in &mut self.entries {
+            if single.contains(&k.layout)
+                || para_groups.get(&k.layout).is_some_and(|&g| e.used == newest[g as usize])
+            {
+                e.used = frame;
+            }
+        }
+    }
+
     #[doc(hidden)]
     pub fn len(&self) -> usize { self.entries.len() }
+
+    #[doc(hidden)]
+    pub fn is_empty(&self) -> bool { self.entries.is_empty() }
 
     #[doc(hidden)]
     pub fn bytes(&self) -> usize { self.bytes }

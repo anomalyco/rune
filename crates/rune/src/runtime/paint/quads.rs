@@ -9,7 +9,8 @@ pub(in crate::runtime) const MAX_TEXT_QUAD_ENTRIES: usize = 4096;
 pub(in crate::runtime) const MAX_TEXT_QUAD_BYTES: usize = 4 << 20;
 /// Entries kept at most across `RuntimeCore::rest()` once off-screen entries are evicted.
 pub(in crate::runtime) const IDLE_TEXT_QUAD_ENTRIES: usize = 1024;
-/// Heap bytes kept at most across `RuntimeCore::rest()` once off-screen entries are evicted.
+/// Live entry bytes (`TextQuads::bytes`) kept at most across `RuntimeCore::rest()` once
+/// off-screen entries are evicted; `rune.runtime.text_quads` also reflects map table capacity.
 pub(in crate::runtime) const IDLE_TEXT_QUAD_BYTES: usize = 1 << 20;
 /// Frames an unused entry may stay before the periodic sweep drops it.
 const PRUNE_FRAMES: u64 = 64;

@@ -338,6 +338,20 @@ impl TextSystem {
     /// shrinks sparse cache tables and scratch buffers, evicts cold glyph runs not painted on
     /// the latest frame, and caps retained glyph cache storage. The two-commit grace stays in
     /// `end_commit` for active view flips; at rest only what redraws the current screen stays cached.
+    /// Marks cached glyph runs belonging to `layout` as used on the current frame so an upcoming
+    /// [`Self::rest`] preserves them even when the last frame reused `PaintKeep` or `TextQuads`.
+    #[doc(hidden)]
+    pub fn touch_glyph_cache_layout(&mut self, layout: &crate::TextLayout) {
+        self.glyph_cache.touch_text_layouts(std::iter::once(layout));
+    }
+
+    /// Marks cached glyph runs belonging to any visible `TextLayout` in `layouts` as used on the
+    /// current frame in a single pass before [`Self::rest`].
+    #[doc(hidden)]
+    pub fn touch_glyph_cache_layouts<'a>(&mut self, layouts: impl Iterator<Item = &'a crate::TextLayout>) {
+        self.glyph_cache.touch_text_layouts(layouts);
+    }
+
     #[doc(hidden)]
     pub fn rest(&mut self) {
         self.trim_caches(false);
