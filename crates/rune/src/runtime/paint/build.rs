@@ -473,7 +473,7 @@ impl RuntimeCore {
             let r_paint_exact = sp.r_paint_exact;
             let (self_origin_px, self_delta_px) = (self_origin_state.0.map(|v| v * s), self_origin_state.1.map(|v| v * s));
             let snap_layer = if can_snap && opens_snap_layer {
-                self.paint.pixel_snap.layer(n.id, (r_paint_exact, sp.unscaled_px), rigid, pcold.snap_shift_int, pinh.in_cache() || n.vis_flags.cache())
+                self.paint.pixel_snap.layer(n.id, (r_paint_exact, sp.unscaled_px, sc), rigid, pcold.snap_shift_int, pinh.in_cache() || n.vis_flags.cache())
             } else {
                 pcold.snap_layer
             };

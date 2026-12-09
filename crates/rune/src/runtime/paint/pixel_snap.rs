@@ -28,7 +28,7 @@
 //! grid eases in over [`SETTLE`], so a zoom ends with no pop. Nothing depends on where a box
 //! sits against the pivot: whether the layer moves is how far it moves points of the window,
 //! and how near its scale is to 1 is one value for the whole layer, how far the scale moves the
-//! layer's edges. Two layers that draw a point in the same place snap it alike, wherever each
+//! layer's edges or points of the window. Two layers that draw a point in the same place snap it alike, wherever each
 //! is anchored, except while a scale is within a pixel of 1, where each lands on the unscaled
 //! grid.
 //!
@@ -296,16 +296,19 @@ const KEEP: u32 = 120;
 /// Seconds a still scaled layer's correction to the grid takes to ease in.
 pub(in crate::runtime) const SETTLE: f64 = 0.1;
 
+/// A scaled layer's drawn rect (device px, less its rigid translation) and composed scale.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct LayerPose { rect: [f32; 4], sc: f32 }
+
 /// A node with its own scale, which heads a scaled layer.
 #[derive(Clone, Copy)]
 struct Layer {
-    /// Its drawn rect (device px, less its rigid translation) last frame.
-    rect: [f32; 4],
+    pose: LayerPose,
     seen: u32,
     phase: LayerPhase,
-    /// Rests it has left, each its rect there and the weight its correction was drawn with
+    /// Rests it has left, each its pose there and the weight its correction was drawn with
     /// when the layer left it: the two heaviest, fading out.
-    outs: [([f32; 4], f32); 2],
+    outs: [(LayerPose, f32); 2],
 }
 
 /// Whether a scaled layer moves or holds, and since when.
@@ -322,9 +325,9 @@ enum LayerPhase {
 struct LayerSnap {
     /// Weight of the snap where the layer is now: 0 while it moves, easing to 1 once it holds.
     to: f32,
-    /// Weight of the snap to the unscaled grid: 1 while the scale moves the layer's edges by
-    /// no more than 1/16 px, fading out over the pixel before, so a scale settling at 1 lands
-    /// without a jump.
+    /// Weight of the snap to the unscaled grid: 1 while the scale moves the layer's edges and
+    /// points of the window by no more than 1/16 px, fading out over the pixel before, so a
+    /// scale settling at 1 lands without a jump.
     near: f32,
     /// The corrections drawn at rests the layer left, fading out: each maps a device px
     /// coordinate now to where it was at that rest (`x * a + b` per axis), with its weight.
@@ -344,15 +347,23 @@ fn far(a: [f32; 4], b: [f32; 4]) -> f32 {
     (0..4).map(|k| (a[k] - b[k]).abs()).fold(0.0, f32::max)
 }
 
-/// The map `x * a + b` per axis that takes `from`'s edges to `to`'s.
-fn affine(from: [f32; 4], to: [f32; 4]) -> [f32; 4] {
+/// The map `x * a + b` per axis that takes `from`'s edges to `to`'s, falling back to
+/// `to.sc / from.sc` on degenerate (`|w| <= 1e-3`) axes so zero-size wrappers track scale moves.
+fn affine(from: LayerPose, to: LayerPose) -> [f32; 4] {
     let mut map = IDENTITY;
     for a in 0..2 {
-        let (w, to_w) = (from[a + 2] - from[a], to[a + 2] - to[a]);
-        let k = if w.abs() > 1e-3 { to_w / w } else { 1.0 };
-        (map[a * 2], map[a * 2 + 1]) = (k, to[a] - from[a] * k);
+        let (w, to_w) = (from.rect[a + 2] - from.rect[a], to.rect[a + 2] - to.rect[a]);
+        let k = if w.abs() > 1e-3 { to_w / w } else if from.sc > 1e-6 && to.sc.is_finite() { to.sc / from.sc } else { 1.0 };
+        (map[a * 2], map[a * 2 + 1]) = (k, (f64::from(to.rect[a]) - f64::from(from.rect[a]) * f64::from(k)) as f32);
     }
     map
+}
+
+/// The map `x * a + b` per axis from `unscaled` to `r` under uniform scale `sc`.
+fn scale_map(unscaled: [f32; 4], r: [f32; 4], sc: f32) -> [f32; 4] {
+    if !sc.is_finite() { return IDENTITY; }
+    let (k, mid) = (f64::from(sc), |e: [f32; 4], a: usize| 0.5 * (f64::from(e[a]) + f64::from(e[a + 2])));
+    [sc, (mid(r, 0) - mid(unscaled, 0) * k) as f32, sc, (mid(r, 1) - mid(unscaled, 1) * k) as f32]
 }
 
 /// How far `map` moves a point of a window `size` across at most (device px).
@@ -403,32 +414,27 @@ impl Glides {
         layer.checked_sub(1).and_then(|i| self.now.get(i as usize)).map(|l| l.rigid[1])
     }
 
-    pub(in crate::runtime) fn layer(&mut self, id: NodeId, (r, unscaled): ([f32; 4], [f32; 4]), rigid: [f32; 2], shift_int_y: i64, cached: bool) -> u32 {
+    pub(in crate::runtime) fn layer(&mut self, id: NodeId, (r, unscaled, sc): ([f32; 4], [f32; 4], f32), rigid: [f32; 2], shift_int_y: i64, cached: bool) -> u32 {
         let shift_y = shift_int_y as f64;
-        let cur: [f32; 4] = [
-            r[0] - rigid[0],
-            (f64::from(r[1]) - f64::from(rigid[1]) - shift_y) as f32,
-            r[2] - rigid[0],
-            (f64::from(r[3]) - f64::from(rigid[1]) - shift_y) as f32,
-        ];
+        let cur = LayerPose { rect: [r[0] - rigid[0], (f64::from(r[1]) - f64::from(rigid[1]) - shift_y) as f32, r[2] - rigid[0], (f64::from(r[3]) - f64::from(rigid[1]) - shift_y) as f32], sc };
         let (t, frame, size) = (self.t, self.frame, self.size);
-        let l = self.layers.entry(id).or_insert(Layer { rect: cur, seen: frame, phase: LayerPhase::Rest { since: f64::NEG_INFINITY }, outs: [(cur, 0.0); 2] });
+        let l = self.layers.entry(id).or_insert(Layer { pose: cur, seen: frame, phase: LayerPhase::Rest { since: f64::NEG_INFINITY }, outs: [(cur, 0.0); 2] });
         let eased = |since: f64| {
             let x = if cached { 1.0 } else { ((t - since) / SETTLE).clamp(0.0, 1.0) as f32 };
             x * x * (3.0 - 2.0 * x)
         };
         let to;
-        if reach(affine(l.rect, cur), size) > 1.0 / 256.0 {
+        if reach(affine(l.pose, cur), size) > 1.0 / 256.0 || (l.pose.sc <= 1e-6) != (sc <= 1e-6) {
             if let LayerPhase::Rest { since } = l.phase {
                 // It drew `f` of this rest's correction, and `1 - f` of what the rests before it
                 // still drew.
                 let f = eased(since);
                 let [a, b] = l.outs.map(|(rest, w)| (rest, w * (1.0 - f)));
-                let mut outs = [(l.rect, f), a, b];
+                let mut outs = [(l.pose, f), a, b];
                 outs.sort_by(|x, y| y.1.total_cmp(&x.1));
                 l.outs = [outs[0], outs[1]];
             }
-            (l.rect, l.phase) = (cur, LayerPhase::Moving { last: t });
+            (l.pose, l.phase) = (cur, LayerPhase::Moving { last: t });
             to = 0.0;
         } else {
             let since = match l.phase {
@@ -443,8 +449,9 @@ impl Glides {
             }
         }
         l.seen = frame;
-        let outs = l.outs.map(|(rest, w)| if w > 0.0 { (affine(cur, rest), w * (1.0 - to)) } else { (IDENTITY, 0.0) });
-        let near = ((1.0 - far(r, unscaled)) / (1.0 - 1.0 / 16.0)).clamp(0.0, 1.0);
+        let outs = l.outs.map(|(rest, w)| if w > 0.0 && sc > 1e-6 { (affine(cur, rest), w * (1.0 - to)) } else { (IDENTITY, 0.0) });
+        let moved = far(r, unscaled).max(reach(scale_map(unscaled, r, sc), size));
+        let near = if size[0] <= 0.0 && size[1] <= 0.0 && (sc - 1.0).abs() > 1e-5 { 0.0 } else { ((1.0 - moved) / (1.0 - 1.0 / 16.0)).clamp(0.0, 1.0) };
         self.now.push(LayerSnap { to, near, outs, rigid, shift_y: shift_int_y as f32 });
         self.now.len() as u32
     }
@@ -783,13 +790,13 @@ mod layer_tests {
         let mut g = Glides::default();
         let paint = |g: &mut Glides, t: f64, r: [f32; 4]| {
             g.begin_frame(t, [800.0, 600.0]);
-            g.layer(id, (r, r), [0.0; 2], 0, false);
+            g.layer(id, (r, r, 1.0), [0.0; 2], 0, false);
             (g.layers[&id].phase, g.now[0].to)
         };
         let (a, b) = ([10.3, 10.3, 50.3, 50.3], [12.6, 10.3, 52.6, 50.3]);
         assert_eq!(paint(&mut g, 0.0, a), (LayerPhase::Rest { since: f64::NEG_INFINITY }, 1.0), "first seen still: snapped");
         assert_eq!(paint(&mut g, frame, b), (LayerPhase::Moving { last: frame }, 0.0));
-        assert_eq!(g.layers[&id].outs[0], (a, 1.0), "the rest it left, at the weight it drew");
+        assert_eq!(g.layers[&id].outs[0], (LayerPose { rect: a, sc: 1.0 }, 1.0), "the rest it left, at the weight it drew");
         let (phase, to) = paint(&mut g, 2.0 * frame, b);
         assert_eq!(phase, LayerPhase::Rest { since: frame }, "at rest from the paint that drew it there");
         assert!(to > 0.0 && to < 1.0, "easing in: {to}");
@@ -827,5 +834,73 @@ mod layer_tests {
         // Unseen for KEEP frames, a glide goes and its bit with it.
         for f in 0..KEEP { g.begin_frame(4.0 / 60.0 + f as f64 / 60.0, size); }
         assert!(g.glides.is_empty() && g.gliding == 0);
+    }
+
+    #[test]
+    fn zero_size_and_tiny_layers_compute_near_and_motion_from_scale() {
+        let (id, child, frame, size) = (NodeId(21), NodeId(22), 1.0 / 60.0, [800.0, 600.0]);
+        let mut g = Glides::default();
+
+        // 0x0 wrapper at rest with scale 0.5: near == 0, child snaps to scaled edges (not unscaled).
+        g.begin_frame(0.0, size);
+        let anchor = [100.0, 80.0, 100.0, 80.0];
+        let layer = g.layer(id, (anchor, anchor, 0.5), [0.0; 2], 0, false);
+        assert_eq!(g.now[(layer - 1) as usize].near, 0.0);
+        let child_unscaled = [140.3, 120.7, 240.3, 180.7];
+        let child_scaled = [120.15, 100.35, 170.15, 130.35];
+        let (out, _) = g.snapped(child, None, (child_scaled, child_unscaled), RigidSnap::default(), (layer, 0.5), None);
+        assert_eq!(out, [120.0, 100.0, 170.0, 130.0]);
+
+        // Changing scale on the 0x0 wrapper without moving its anchor counts as Moving, and its
+        // inverse `outs` map sends current scaled coords back to the previous rest.
+        g.begin_frame(frame, size);
+        let layer = g.layer(id, (anchor, anchor, 0.75), [0.0; 2], 0, false);
+        assert_eq!(g.layers[&id].phase, LayerPhase::Moving { last: frame });
+        assert_eq!(g.now[(layer - 1) as usize].to, 0.0);
+        let (map, w) = g.now[(layer - 1) as usize].outs[0];
+        assert_eq!(w, 1.0);
+        assert!((map[0] - (0.5 / 0.75)).abs() < 1e-6);
+        assert!(((130.0 * map[0] + map[1]) - 120.0).abs() < 1e-4);
+
+        // Scale collapsing to / leaving 0.0 on a 0x0 wrapper keeps near == 0 and marks Moving.
+        g.begin_frame(2.0 * frame, size);
+        let layer = g.layer(id, (anchor, anchor, 0.0), [0.0; 2], 0, false);
+        assert_eq!(g.now[(layer - 1) as usize].near, 0.0);
+        assert_eq!(g.now[(layer - 1) as usize].outs[0].1, 0.0);
+        g.begin_frame(2.0 * frame + 2.0 * SETTLE, size);
+        g.layer(id, (anchor, anchor, 0.0), [0.0; 2], 0, false);
+        assert_eq!(g.now[0].to, 1.0);
+        g.begin_frame(3.0 * frame + 2.0 * SETTLE, size);
+        g.layer(id, (anchor, anchor, 0.5), [0.0; 2], 0, false);
+        assert_eq!(g.now[0].to, 0.0);
+
+        // Tiny 0x1, 1x0, 1x1 wrappers (own edges move 0.25 px < 1 px) still yield near == 0.
+        for (k, (u, r)) in [
+            ([50.0, 50.0, 50.0, 51.0], [50.0, 50.25, 50.0, 50.75]),
+            ([50.0, 50.0, 51.0, 50.0], [50.25, 50.0, 50.75, 50.0]),
+            ([50.0, 50.0, 51.0, 51.0], [50.25, 50.25, 50.75, 50.75]),
+        ].into_iter().enumerate() {
+            g.begin_frame(10.0 + k as f64, size);
+            let li = g.layer(NodeId(30 + k as u64), (r, u, 0.5), [0.0; 2], 0, false);
+            assert_eq!(g.now[(li - 1) as usize].near, 0.0, "case {k}");
+        }
+
+        // Far-panned 0x0 wrapper with sc = 0.999 moves visible window points by > 5 px -> near == 0.
+        g.begin_frame(20.0, size);
+        let far_anchor = [-5000.0, 0.0, -5000.0, 0.0];
+        let li = g.layer(NodeId(40), (far_anchor, far_anchor, 0.999), [0.0; 2], 0, false);
+        assert_eq!(g.now[(li - 1) as usize].near, 0.0);
+
+        // Nested cancelling scale (sc == 1.0): shifted stays near == 0, unshifted yields near == 1.
+        g.begin_frame(21.0, size);
+        let l_shift = g.layer(NodeId(41), ([150.0, 100.0, 150.0, 100.0], [100.0, 100.0, 100.0, 100.0], 1.0), [0.0; 2], 0, false);
+        let l_ident = g.layer(NodeId(42), ([100.0, 100.0, 100.0, 100.0], [100.0, 100.0, 100.0, 100.0], 1.0), [0.0; 2], 0, false);
+        assert_eq!(g.now[(l_shift - 1) as usize].near, 0.0);
+        assert_eq!(g.now[(l_ident - 1) as usize].near, 1.0);
+
+        // Degenerate zero viewport still keeps near == 0 for non-unit scale.
+        g.begin_frame(22.0, [0.0, 0.0]);
+        let l_zero_vp = g.layer(NodeId(43), ([0.0; 4], [0.0; 4], 0.5), [0.0; 2], 0, false);
+        assert_eq!(g.now[(l_zero_vp - 1) as usize].near, 0.0);
     }
 }
