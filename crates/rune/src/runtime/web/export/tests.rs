@@ -562,18 +562,18 @@ fn exported_text_skips_uncopied_bytes_and_says_image_labels_once() {
     let (open, close, pad) = ("run ".len(), s.len() - " now".len(), "\u{202f}\u{2066}".len());
     let code = crate::text(s).uncopied(open..open + pad).uncopied(close - pad..close)
         .spans(vec![crate::Span::new(open + pad, close - pad).mono()]);
-    let html = super::css::text_html(code.text.as_deref().unwrap());
+    let html = super::css::text_html(code.text.as_deref().unwrap(), None);
     assert!(!html.contains('\u{2066}') && !html.contains('\u{202f}'), "{html}");
     assert!(html.starts_with("run ") && html.ends_with(" now") && html.contains(">ls</span>"), "{html}");
     let image = crate::InlineImage::new(crate::Pixels::new(), 14.0, 9.0, 0.5).label("e to the x");
     // A bold span starting inside the image doesn't say its label twice.
     let formula = crate::text("so $e^x$ grows").inline_image(3..8, image).spans(vec![crate::Span::new(5, 14).bold()]);
-    let html = super::css::text_html(formula.text.as_deref().unwrap());
+    let html = super::css::text_html(formula.text.as_deref().unwrap(), None);
     assert_eq!(html.matches("e to the x").count(), 1, "{html}");
     assert!(!html.contains("$e^x$"), "{html}");
     // Plain text with a link exports as it did.
     let plain = crate::rich("Read the docs.", vec![]).link(crate::Link::new(9..13, "https://example.com/docs"));
-    assert_eq!(super::css::text_html(plain.text.as_deref().unwrap()), "Read the <a href=\"https://example.com/docs\">docs</a>.");
+    assert_eq!(super::css::text_html(plain.text.as_deref().unwrap(), None), "Read the <a href=\"https://example.com/docs\">docs</a>.");
 }
 
 #[test]
@@ -671,11 +671,11 @@ fn text_html_exports_span_letter_spacing_and_omits_uncopied_code_pad() {
         .span_style(crate::SpanStyle::new(open, open + 6).letter_spacing(1.5))
         .uncopied(open..code)
         .uncopied(code + 2..close_end);
-    let html = super::css::text_html(padded.text.as_deref().unwrap());
+    let html = super::css::text_html(padded.text.as_deref().unwrap(), None);
     assert!(!html.contains('\u{202f}'), "uncopied CodePad must be stripped: {html}");
     assert!(html.contains("padding:0 6px"), "code chip padding preserved: {html}");
 
     let spaced = crate::text("hello").span_style(crate::SpanStyle::new(1, 4).letter_spacing(2.5));
-    let html_s = super::css::text_html(spaced.text.as_deref().unwrap());
+    let html_s = super::css::text_html(spaced.text.as_deref().unwrap(), None);
     assert!(html_s.contains("letter-spacing:2.5px"), "expected letter-spacing CSS: {html_s}");
 }

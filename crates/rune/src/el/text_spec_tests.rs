@@ -270,7 +270,7 @@ fn plain_text_input_borrows_edit_text_without_second_copy() {
     assert_eq!(c_spec.display_str(Some(c_inp)), payload);
 
     // Direct truncation that drops an out-of-bounds conceal range restores direct display after sync_invariants.
-    edit.set_concealed(vec![payload.len() - 4..payload.len()]);
+    edit.set_concealed([payload.len() - 4..payload.len()]);
     edit.anchor = payload.len();
     edit.focus = payload.len();
     edit.text = "short".to_owned();
@@ -351,9 +351,9 @@ fn plain_text_input_borrows_edit_text_without_second_copy() {
         Env::new(true, 1.0),
     );
     rt.frame(0.0);
-    let field_node = |rt: &Runtime<App>| {
+    fn field_node(rt: &Runtime<App>) -> &crate::runtime::Node {
         rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some("f")).unwrap()
-    };
+    }
     let n0 = field_node(&rt);
     assert!(n0.text.as_deref().unwrap().is_input_plain_content());
     assert_eq!(n0.text.as_deref().unwrap().content.capacity(), 0);

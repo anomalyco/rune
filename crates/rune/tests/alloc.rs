@@ -588,7 +588,7 @@ fn plain_text_input_copies_backing_text_once_not_twice() {
     let empty = TextEdit::new("");
     let large = TextEdit::new("x".repeat(65_536));
     let mut concealed_large = TextEdit::new("x".repeat(65_536));
-    concealed_large.set_concealed(vec![0..8]);
+    concealed_large.set_concealed([0..8]);
     let revealed_secret = TextEdit::new("s".repeat(65_536)).secure().revealed(true);
 
     // Warm up style interning and thread-locals before counting allocations.
