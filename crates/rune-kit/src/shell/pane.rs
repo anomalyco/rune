@@ -5,6 +5,10 @@ use std::time::Duration;
 
 use rune::{Anim, Curve, Easing, KeyEvent, Spring, Velocity};
 
+use rune_headless::split_drag::{
+    self, DragDirection, SplitDragConfig, SplitDragEffect, SplitDragEvent, SplitDragState,
+};
+
 use crate::Kit;
 use crate::grip::Grip;
 
@@ -20,16 +24,16 @@ pub struct PaneState {
     max: f32,
     /// A drag on its edge, from the width and openness it started at; a drag that collapses the
     /// pane goes on holding it.
-    grip: Grip<GripStart>,
+    grip: Grip<GripDrag>,
     /// The width and the width it was made with (the default), as asked, before clamping, so a
     /// later `range` can widen to them.
     asked: [f32; 2],
 }
 
-/// Where a drag on a pane's edge started, which a cancel puts it back to.
+/// Active resize gesture on a pane's edge, plus its starting openness for cancel rollback.
 #[derive(Clone, Copy, Debug, PartialEq)]
-struct GripStart {
-    width: f32,
+struct GripDrag {
+    state: SplitDragState,
     open: bool,
 }
 
@@ -213,22 +217,33 @@ impl PaneState {
     /// A press on its edge at `at` (window points) starts a drag. The grip stays while a drag
     /// that collapsed the pane goes on, so the drag can open it again.
     pub(super) fn press_grip(&mut self, at: [f32; 2]) {
-        self.grip.press(GripStart { width: self.width, open: self.is_open() }, Some(at));
+        let mut state = SplitDragState::Idle;
+        // Allow live values down to 0.0 so dragging below `min * 0.5` still triggers collapse.
+        let _ = split_drag::step(&mut state, SplitDragEvent::press(0.0, self.width, 0.0, self.max), &SplitDragConfig::points());
+        self.grip.press(GripDrag { state, open: self.is_open() }, Some(at));
     }
-    /// The drag on its edge moved to `at`, `travel` points wider than where it started.
+    /// The drag on its edge moved to `at` with axis travel `dx` along `direction`.
     /// Returns true when the pane's visible state (`width` or `dock`) changed.
-    pub(super) fn drag_grip(&mut self, at: [f32; 2], travel: f32) -> bool {
+    pub(super) fn drag_grip(&mut self, at: [f32; 2], dx: f32, direction: DragDirection) -> bool {
         let before = (self.width, self.dock);
-        if let Some(start) = self.grip.moved(at).copied() {
-            self.drag_to(start.width + travel);
+        if let Some(held) = self.grip.moved(at) {
+            let cfg = SplitDragConfig::points().direction(direction);
+            let effects = split_drag::step(&mut held.state, SplitDragEvent::Moved { position: dx }, &cfg);
+            if let Some(SplitDragEffect::UpdateLive(width)) = effects.effect {
+                self.drag_to(width);
+            }
         }
         (self.width, self.dock) != before
     }
     /// The drag on its edge ended; a cancelled one puts the pane back as it was.
     pub(super) fn release_grip(&mut self, cancelled: bool) {
-        if let Some(start) = self.grip.release().filter(|_| cancelled) {
-            self.set_width(start.width);
-            self.set_open(start.open);
+        if let Some(mut held) = self.grip.release() {
+            let event = if cancelled { SplitDragEvent::Cancel } else { SplitDragEvent::Release };
+            let effects = split_drag::step(&mut held.state, event, &SplitDragConfig::points());
+            if let Some(SplitDragEffect::Cancel { restore, .. }) = effects.effect {
+                self.set_width(restore);
+                self.set_open(held.open);
+            }
         }
     }
     /// The pointer moved to `at`: a drag that never hears it lost its release, and the pane
