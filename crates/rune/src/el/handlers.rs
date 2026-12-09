@@ -2,6 +2,7 @@
 
 mod drag_drop;
 mod handles;
+mod into_press;
 pub(crate) mod keymap;
 mod long_press;
 mod observers;
@@ -21,7 +22,8 @@ mod pointer_tests;
 
 pub(crate) use keymap::ActionFn;
 pub use keymap::ActionHandler;
-pub use handles::{A11yActionHandler, BoolHandler, DragHandler, EditLens, IntoPressHandler, KeyHandler, LayoutHandler, MagnifyHandler, PhysicalInputHandler, PointerHandler, StepHandler, TxHandler, ValueHandler, WheelHandler};
+pub use handles::{A11yActionHandler, BoolHandler, DragHandler, EditLens, KeyHandler, LayoutHandler, MagnifyHandler, PhysicalInputHandler, PointerHandler, StepHandler, TxHandler, ValueHandler, WheelHandler};
+pub use into_press::IntoPressHandler;
 pub use drag_drop::{AcceptsDragHandler, AcceptsPayloadHandler, DragPayloadHandler, DragPreviewHandler, DropFileHandlesHandler, DropFilesHandler, DropTextHandler, PayloadDragEndHandler, PayloadDragStartHandler, PayloadDropHandler, PayloadHoverHandler};
 pub use observers::{AnyPressHandler, ButtonHandler, DragEndHandler, RotateHandler, ScrollBoolHandler, ScrollSnapHandler, SelectionChangeHandler, SmartMagnifyHandler, SpellcheckLanguagesHandler, TouchHandler, VisibleRowsHandler};
 pub use pointer::{PointerEvent, PointerKind, PointerMetrics, PointerPress};
@@ -83,13 +85,14 @@ impl El {
     /// Like [`El::on_press`], but preserves any previously installed press handler on this element
     /// instead of overwriting it.
     ///
-    /// When no press handler is installed yet, moves the handler's `Rc` straight into the slot
-    /// with zero extra allocation and promotes a default `"group"` role to `"button"`. When a
-    /// handler is already installed, runs the previously installed handler first and `handler`
-    /// second, reborrowing state across both layers, meeting [`Tx::live_only`] /
-    /// [`Tx::local_only`] flags, and leaving the element's current role intact.
+    /// When no press handler is installed yet, moves a [`TxHandler`]'s `Rc` straight into the slot
+    /// with zero extra allocation (or allocates a single `Rc` for a typed closure) and promotes a
+    /// default `"group"` role to `"button"`. When a handler is already installed, allocates one
+    /// combined `Rc` that runs the previously installed handler first and `handler` second,
+    /// reborrowing state across both layers, meeting [`Tx::live_only`] / [`Tx::local_only`] flags,
+    /// and leaving the element's current role intact.
     pub fn chain_on_press<M>(mut self, handler: impl IntoPressHandler<M>) -> Self {
-        let promote = setters::chain_press_fn(&mut self.handlers.on_press, handler.into_tx_handler().0);
+        let promote = into_press::chain_press_into(&mut self.handlers.on_press, handler);
         if promote && self.role == RoleTag::GROUP {
             self.role = RoleTag::BUTTON;
         }

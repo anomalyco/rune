@@ -197,4 +197,33 @@ fn chain_on_press_preserves_order_stacked_states_flags_and_roles() {
     // Third layer did not opt into `live_only` or `local_only`, so neither survives the meet.
     assert!(!tx.live_only);
     assert!(!tx.local_only);
+
+    // Empty-slot typed `chain_on_press` promotes role; two `live_only` typed layers preserve it.
+    let empty_state = el().chain_on_press(|s: &mut Counter| s.log.push("empty-state"));
+    assert_eq!(empty_state.role_name(), "button");
+    let both_live = el()
+        .chain_on_press(|s: &mut Counter, tx: &mut Tx| {
+            s.log.push("live-1");
+            tx.live_only();
+        })
+        .chain_on_press(|s: &mut Counter, tx: &mut Tx| {
+            s.log.push("live-2");
+            tx.live_only();
+        });
+    assert_eq!(both_live.role_name(), "button");
+    let mut state = Counter::default();
+    let mut tx = Tx::default();
+    (empty_state
+        .handlers
+        .get()
+        .unwrap()
+        .on_press
+        .as_ref()
+        .unwrap())(States::one(&mut state), &mut tx);
+    (both_live.handlers.get().unwrap().on_press.as_ref().unwrap())(
+        States::one(&mut state),
+        &mut tx,
+    );
+    assert_eq!(state.log, ["empty-state", "live-1", "live-2"]);
+    assert!(tx.live_only);
 }

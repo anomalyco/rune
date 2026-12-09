@@ -95,58 +95,6 @@ impl fmt::Debug for TxHandler {
     }
 }
 
-mod sealed {
-    use std::marker::PhantomData;
-
-    pub struct Erased;
-    pub struct StateOnly<S>(PhantomData<fn(&mut S)>);
-    pub struct StateTx<S>(PhantomData<fn(&mut S)>);
-
-    pub trait Sealed<M> {}
-}
-
-/// Sealed conversion into an [`El`](crate::El) press-handler slot.
-///
-/// Passing an existing [`TxHandler`] moves its inner `Rc` straight into the element slot with zero
-/// extra heap allocation or wrapper closure (preserving [`TxHandler::ptr_eq`] / `Rc::ptr_eq`
-/// identity). Passing a typed closure or function (`Fn(&mut S)` or `Fn(&mut S, &mut Tx)`) boxes it
-/// once with a required downcast to `&mut S`.
-///
-/// For two-argument closure literals, annotate both parameters
-/// (`|s: &mut App, tx: &mut Tx| ...`) so Rust infers higher-ranked lifetimes; use
-/// [`El::on_press_tx`](crate::El::on_press_tx) when leaving `tx` unannotated. For state-independent
-/// callbacks pass [`TxHandler::any`]; for a checked cast that skips on a missing state slot pass
-/// [`TxHandler::try_new`]; for direct [`StateAccess`] access pass [`TxHandler::from_erased`].
-#[allow(private_bounds)]
-pub trait IntoPressHandler<M>: sealed::Sealed<M> {
-    /// Converts this handler into a [`TxHandler`] without re-boxing an existing one.
-    fn into_tx_handler(self) -> TxHandler;
-}
-
-impl sealed::Sealed<sealed::Erased> for TxHandler {}
-impl IntoPressHandler<sealed::Erased> for TxHandler {
-    #[inline]
-    fn into_tx_handler(self) -> TxHandler {
-        self
-    }
-}
-
-impl<S: 'static, F: Fn(&mut S) + 'static> sealed::Sealed<sealed::StateOnly<S>> for F {}
-impl<S: 'static, F: Fn(&mut S) + 'static> IntoPressHandler<sealed::StateOnly<S>> for F {
-    #[inline]
-    fn into_tx_handler(self) -> TxHandler {
-        TxHandler(Rc::new(move |s, _tx| self(downcast::<S>(s))))
-    }
-}
-
-impl<S: 'static, F: Fn(&mut S, &mut Tx) + 'static> sealed::Sealed<sealed::StateTx<S>> for F {}
-impl<S: 'static, F: Fn(&mut S, &mut Tx) + 'static> IntoPressHandler<sealed::StateTx<S>> for F {
-    #[inline]
-    fn into_tx_handler(self) -> TxHandler {
-        TxHandler::new(self)
-    }
-}
-
 /// Opaque, cheaply cloneable single-`Rc` handler with signature `(&mut S, bool, &mut Tx)`.
 ///
 /// Fits `on_focus_change_handler`, `chain_on_focus_change_handler`,
