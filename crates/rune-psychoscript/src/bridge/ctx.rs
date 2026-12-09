@@ -279,9 +279,30 @@ impl<'a> HostCtx<'a> {
 
     // ---- Objects & Arrays ---------------------------------------------------------------------
 
+    /// Interns a host-known property `name` into the bounded global [`Key`] table.
+    ///
+    /// # Panics
+    ///
+    /// Panics in both debug and release builds if inserting `name` would exceed
+    /// [`MAX_INTERNED_KEYS`](crate::bridge::MAX_INTERNED_KEYS) or
+    /// [`MAX_INTERNED_BYTES`](crate::bridge::MAX_INTERNED_BYTES). Use [`Self::try_key`] for
+    /// fallible interning, [`Key::new`] for compile-time static names, and [`Self::obj_get_str`] /
+    /// [`Self::obj_set_str`] for dynamic or untrusted keys.
     #[inline]
     pub fn key(&mut self, name: &str) -> Key {
         Key::intern(name)
+    }
+
+    /// Fallibly interns a host-known property `name`, returning `None` if inserting a new entry
+    /// would exceed [`MAX_INTERNED_KEYS`](crate::bridge::MAX_INTERNED_KEYS) or
+    /// [`MAX_INTERNED_BYTES`](crate::bridge::MAX_INTERNED_BYTES).
+    ///
+    /// Already-interned keys always return `Some` even after the table is full. For dynamic or
+    /// untrusted keys, prefer [`Self::obj_get_str`] and [`Self::obj_set_str`].
+    #[inline]
+    #[must_use]
+    pub fn try_key(&self, name: &str) -> Option<Key> {
+        Key::try_intern(name)
     }
 
     #[inline]
