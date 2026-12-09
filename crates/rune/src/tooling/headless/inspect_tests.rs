@@ -55,18 +55,27 @@ fn counter_view(s: &CounterState, _: &mut Cx<CounterState>) -> El {
     root
 }
 
+fn main_counter_state() -> CounterState {
+    CounterState {
+        clicks: 0,
+        tag: "main-root",
+    }
+}
+
+fn inspector_counter_state() -> CounterState {
+    CounterState {
+        clicks: 0,
+        tag: "inspector-root",
+    }
+}
+
 fn make_counter_window(
-    key: &str,
-    tag: &'static str,
+    key: &'static str,
+    init: fn() -> CounterState,
     args: &Args,
     wake: HeadlessWake,
 ) -> HostedWindow {
-    let spec = AppSpec::new(
-        key,
-        (200.0, 120.0),
-        move || CounterState { clicks: 0, tag },
-        counter_view,
-    );
+    let spec = AppSpec::new(key, (200.0, 120.0), init, counter_view);
     HostedWindow::from_app(
         key.into(),
         App::new(spec),
@@ -121,8 +130,8 @@ fn headless_dispatch_hello_windows_tree_and_tree_diff() {
     let args = Args::parse_from(["--scale", "1"].map(String::from).into());
     let desktop = try_desktop(&args, None).unwrap();
     let wake = HeadlessWake::default();
-    let mut w1 = make_counter_window("main", "main-root", &args, wake.clone());
-    let mut w2 = make_counter_window("inspector", "inspector-root", &args, wake.clone());
+    let mut w1 = make_counter_window("main", main_counter_state, &args, wake.clone());
+    let mut w2 = make_counter_window("inspector", inspector_counter_state, &args, wake.clone());
     step_cpu_frame(&mut w1, 0.0);
     step_cpu_frame(&mut w2, 0.0);
 
@@ -255,7 +264,7 @@ fn headless_dispatch_action_revision_fence_and_rejection() {
     let args = Args::parse_from(["--scale", "1"].map(String::from).into());
     let desktop = try_desktop(&args, None).unwrap();
     let wake = HeadlessWake::default();
-    let mut win = make_counter_window("main", "main-root", &args, wake.clone());
+    let mut win = make_counter_window("main", main_counter_state, &args, wake.clone());
     step_cpu_frame(&mut win, 0.0);
     let mut pool = WindowPool::new(vec![win], &args, &desktop, 1.0, true, wake).unwrap();
     let now = crate::time::now();
@@ -325,7 +334,7 @@ fn headless_dispatch_clock_virtual_and_wall_modes() {
     let args = Args::parse_from(["--scale", "1"].map(String::from).into());
     let desktop = try_desktop(&args, None).unwrap();
     let wake = HeadlessWake::default();
-    let mut win = make_counter_window("main", "main-root", &args, wake.clone());
+    let mut win = make_counter_window("main", main_counter_state, &args, wake.clone());
     step_cpu_frame(&mut win, 0.0);
     let mut pool = WindowPool::new(vec![win], &args, &desktop, 1.0, true, wake).unwrap();
     let now = crate::time::now();
@@ -397,7 +406,7 @@ fn headless_dispatch_input_wait_quit_and_shutdown() {
     let args = Args::parse_from(["--scale", "1"].map(String::from).into());
     let desktop = try_desktop(&args, None).unwrap();
     let wake = HeadlessWake::default();
-    let mut win = make_counter_window("main", "main-root", &args, wake.clone());
+    let mut win = make_counter_window("main", main_counter_state, &args, wake.clone());
     step_cpu_frame(&mut win, 0.0);
     let mut pool = WindowPool::new(vec![win], &args, &desktop, 1.0, true, wake).unwrap();
     let now = crate::time::now();
@@ -495,7 +504,7 @@ fn headless_dispatch_close_request_finishes_window_cleanly() {
     let args = Args::parse_from(["--scale", "1"].map(String::from).into());
     let desktop = try_desktop(&args, None).unwrap();
     let wake = HeadlessWake::default();
-    let mut win = make_counter_window("main", "main-root", &args, wake.clone());
+    let mut win = make_counter_window("main", main_counter_state, &args, wake.clone());
     step_cpu_frame(&mut win, 0.0);
     let mut pool = WindowPool::new(vec![win], &args, &desktop, 1.0, true, wake).unwrap();
     let now = crate::time::now();
