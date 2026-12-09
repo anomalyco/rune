@@ -296,4 +296,18 @@ impl Tx {
     /// # assert_eq!(rt.state.phases, [(Phase::Down, false), (Phase::Move, false), (Phase::Up, true)]);
     /// ```
     pub fn cancel_pointer(&mut self) { self.cold_mut().cancel_pointer = true; }
+
+    /// Explicitly hand off the active in-app payload drag owned by this window to an OS
+    /// [`El::drag_out`](crate::El::drag_out) session carrying `item`, once this handler finishes.
+    ///
+    /// Ends the in-app drag cleanly with
+    /// [`PayloadDragOutcome::HandedOff`](crate::PayloadDragOutcome::HandedOff) (clearing its ghost
+    /// preview and hovered targets) and queues [`El::on_drag_start`](crate::El::on_drag_start) /
+    /// [`El::on_drag_end`](crate::El::on_drag_end) for the OS session. Does nothing if `item` is
+    /// empty, no in-app drag is owned by this window, or the host does not support OS drags.
+    pub fn handoff_drag_out(&mut self, item: crate::DragItem) {
+        if !item.is_empty() {
+            self.cold_mut().handoff_drag_out = Some(item);
+        }
+    }
 }

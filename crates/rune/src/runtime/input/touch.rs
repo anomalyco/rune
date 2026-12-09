@@ -706,10 +706,10 @@ impl RuntimeCore {
         let path = self.pointer.press.path()?;
         let i = self.live_index(path)?;
         let n = &self.tree.nodes[i];
-        if self.drags_out(n) { return None; }
         let h = &*n.handlers;
         let app_drag = h.app_drag.as_ref().is_some_and(|s| s.payload.is_some());
-        let on_drag = h.app_drag.is_none() && h.on_drag.is_some();
+        if self.drags_out(n) && !app_drag { return None; }
+        let on_drag = !app_drag && !self.drags_out(n) && h.on_drag.is_some();
         Some((h, on_drag, app_drag))
     }
 

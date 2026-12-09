@@ -241,6 +241,9 @@ impl Host {
                 l.apply_cursor_core(rt, focused);
             }
         }
+        if outcome.sync_host {
+            self.start_pending_drag_out();
+        }
         let suppress = crate::input::window_event::should_suppress_default(&mapped, outcome.consumed);
         if suppress && matches!(event, WindowEvent::Ime(_)) {
             self.ime.reset_dead_key();

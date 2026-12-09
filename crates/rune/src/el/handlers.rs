@@ -149,11 +149,12 @@ impl El {
     /// el().drag_out(|s: &App| Some(DragItem::new().file(&s.bundle)));
     /// ```
     ///
-    /// A drag-out element never runs its `on_drag`; a press released before the threshold still
-    /// runs `on_press`. macOS only for now: on other platforms the system drag doesn't start,
-    /// and the element behaves as if it had no `drag_out`. Headless tools record `drag-out
-    /// <path>` in the trace and `dragOut` in the tree instead. Overlay panels start the same
-    /// session; see [`crate::drag_out`] for how far that path is tested.
+    /// Pairing `drag_out` with [`El::on_drag_payload`] / [`El::drag_payload`] lets one element
+    /// drag in-app with a live preview while inside the app's windows and hand off cleanly to an
+    /// OS drag-out when leaving app window bounds (ending the in-app drag with
+    /// [`crate::PayloadDragOutcome::HandedOff`]). When `on_drag_payload` returns `None`, `drag_out`
+    /// starts immediately on crossing the threshold. Without `on_drag_payload`, a `drag_out`
+    /// element never runs its `on_drag`; a press released before the threshold still runs `on_press`.
     pub fn drag_out<S: 'static>(mut self, f: impl Fn(&S) -> Option<crate::DragItem> + 'static) -> Self {
         self.handlers.drag_out = Some(Rc::new(move |s| f(s.cast::<S>().expect("handler registered for a different state type than the app's"))));
         self

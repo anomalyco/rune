@@ -446,6 +446,7 @@ impl AnyHost for OverlayHost {
                 );
                 app.touch(&touch);
                 core.take_titlebar_action(app);
+                core.begin_drag_out(app.rt_mut());
                 if matches!(touch.phase, winit::event::TouchPhase::Ended | winit::event::TouchPhase::Cancelled) {
                     core.position_owner.step(input::PositionEvent::LeftReleased);
                 }

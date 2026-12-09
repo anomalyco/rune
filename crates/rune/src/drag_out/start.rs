@@ -36,7 +36,10 @@ pub(crate) fn begin_from(
     source: Option<SnapshotSource<'_>>,
     wake: impl Fn() + Send + Sync + 'static,
 ) {
-    let image = capture_and_notify(&start.item, rt.clear_color(), start.rect, source);
+    let mut image = capture_and_notify(&start.item, rt.clear_color(), start.rect, source);
+    if let Some(img) = image.as_mut() {
+        img.align_snapshot_to_bounds(start.rect, start.bounds, start.press);
+    }
     let (sink, path) = (rt.drag_end_sink(), start.path.clone());
     let wake: std::sync::Arc<dyn Fn() + Send + Sync> = std::sync::Arc::new(wake);
     let wake_done = wake.clone();
