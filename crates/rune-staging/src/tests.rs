@@ -123,13 +123,13 @@ fn stage_picks_smallest_fitting_free_chunk() {
 
 fn kept_normal_bytes(staging: &Staging) -> u64 {
     let mut s = staging.lock();
-    s.receive();
+    s.receive(&staging.counters);
     s.free.iter().map(|c| c.buffer.size()).sum()
 }
 
 fn kept_oversized(staging: &Staging) -> (usize, u64) {
     let mut s = staging.lock();
-    s.receive();
+    s.receive(&staging.counters);
     (s.oversized_free.len(), s.oversized_bytes())
 }
 

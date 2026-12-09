@@ -21,9 +21,6 @@ use crate::window::surface::{
     BackoffEvent, SurfaceParams, alpha_pass, configure_surface, drawable_size, effective_srgb_blend_for_config, max_surface_dim,
 };
 
-/// The wake hook a window registers on its terminal latch: publishes the first failure reason
-/// into `SharedCore::window_error` before waking the event loop, so `AppHandle::window_error()` is
-/// already populated when `AppSpec::poll` runs.
 /// Field-split helper clearing cached per-window GPU residency when another `Host` field is borrowed.
 pub(in crate::window) fn clear_gpu_residency_fields(
     rt: &crate::runtime::RuntimeCore,
@@ -39,6 +36,9 @@ pub(in crate::window) fn clear_gpu_residency_fields(
     }
 }
 
+/// The wake hook a window registers on its terminal latch: publishes the first failure reason
+/// into `SharedCore::window_error` before waking the event loop, so `AppHandle::window_error()` is
+/// already populated when `AppSpec::poll` runs.
 pub(in crate::window) fn publish_and_wake(
     shared: Arc<crate::app::SharedCore>,
     waker: crate::runtime::Waker,
@@ -284,15 +284,15 @@ impl Host {
         self.reset_frame_hold();
     }
 
-    /// Drains updates, runs one `AppSpec::poll` (`poll_hidden`, no view rebuild/layout/draw) when
-    /// woken, and applies non-GPU shell requests (`Tx::set_title`, `close_window`, `quit`,
-    /// `set_color_scheme`, clipboard) while latched—never requesting a redraw or creating a GPU.
     /// Clears cached per-window GPU residency across `rt`, `native_handle`, and the global ledger,
     /// purging `lost_epoch` when the torn-down GPU device was lost.
     pub(in crate::window) fn clear_gpu_residency(&self, lost_epoch: Option<u64>) {
         clear_gpu_residency_fields(self.app.rt(), &self.native_handle, lost_epoch);
     }
 
+    /// Drains updates, runs one `AppSpec::poll` (`poll_hidden`, no view rebuild/layout/draw) when
+    /// woken, and applies non-GPU shell requests (`Tx::set_title`, `close_window`, `quit`,
+    /// `set_color_scheme`, clipboard) while latched—never requesting a redraw or creating a GPU.
     pub(in crate::window) fn drain_terminal(&mut self, event_loop: &ActiveEventLoop, wake: bool) {
         let _ = self.clipboard.receive_core(self.app.rt_mut());
         let _ = self.frame_capture.receive_core(self.app.rt_mut());
