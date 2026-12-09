@@ -170,11 +170,11 @@ pub use edit::SecretVisibility;
 pub use edit::TextEdit;
 pub use el::{
     A11yActionHandler, AcceptsDragHandler, AcceptsPayloadHandler, ActionHandler, AnyPressHandler, BoolHandler, ButtonHandler, DragEndHandler, DragHandler, DragPayloadHandler, DragPreviewHandler, DropFileHandlesHandler,
-    DropFilesHandler, DropTextHandler, EditLens, FieldMenuBuildHandler, FieldMenuPickHandler, InputCopyHandler, InputPasteHandler, InputPressHandler, IntoPressHandler, KeyHandler, LayoutHandler, LinkHandler, LinkHoverHandler,
+    DropFilesHandler, DropTextHandler, EditLens, FieldMenuBuildHandler, FieldMenuPickHandler, GestureArenaHandler, InputCopyHandler, InputPasteHandler, InputPressHandler, IntoPressHandler, KeyHandler, LayoutHandler, LinkHandler, LinkHoverHandler,
     LinkSecondaryHandler, MagnifyHandler, PasteContentHandler, PasteHandler, PayloadDragEndHandler, PayloadDragStartHandler, PayloadDropHandler, PayloadHoverHandler, PhysicalInputHandler, PillPressHandler,
     PointerHandler, RotateHandler, ScrollBoolHandler, ScrollSnapHandler, SelectionChangeHandler, SmartMagnifyHandler, SpellcheckLanguagesHandler, StepHandler, TouchHandler, TxHandler, ValueHandler, VisibleRowsHandler, WheelHandler,
 };
-pub use el::Align;
+pub use el::{Align, AlignContent};
 pub use el::Anchor;
 pub use el::AutoComplete;
 pub use el::Autofill;
@@ -194,8 +194,7 @@ pub use el::El;
 pub use el::ElementShader;
 pub use el::EscapeBand;
 pub use el::FileDragId;
-pub use el::GridRow;
-pub use el::GridTrack;
+pub use el::{GridAutoFlow, GridRow, GridTrack};
 pub use el::GrowthSpec;
 pub use el::HasPopup;
 pub use el::HelpKey;
@@ -203,8 +202,7 @@ pub use el::ImePurpose;
 pub use el::InlineIcon;
 pub use el::InlineImage;
 pub use el::InputMode;
-pub use el::InputPress;
-pub use el::LineFill;
+pub use el::{InputPress, JustifyItems, JustifySelf, LineFill};
 pub use el::LiveRegion;
 pub use el::MAX_SHADER_UNIFORM_BYTES;
 pub use el::MAX_SHADER_UNIFORM_FLOATS;

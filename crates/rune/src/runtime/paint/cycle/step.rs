@@ -13,6 +13,97 @@ impl CyclePaint {
     pub(in crate::runtime::paint) fn open_slide_owns(&self, node: usize) -> bool {
         self.open.is_some_and(|k| self.slides[k].owns_node(node))
     }
+
+    #[inline]
+    fn retained_slot_counts(&self) -> [usize; 5] {
+        [
+            self.drawn_loops.len(),
+            self.dot_cycle_count,
+            self.icons.len(),
+            self.track_slots.len(),
+            self.slides.len(),
+        ]
+    }
+
+    #[inline]
+    pub(in crate::runtime::paint) fn begin_retained_capture(&mut self) {
+        if self.open.is_some() || self.has_open_cycle() {
+            self.retained_conflict = true;
+        }
+        self.retained_capture_counts = self.retained_slot_counts();
+    }
+
+    #[inline]
+    pub(in crate::runtime::paint) fn end_retained_capture(&mut self) {
+        if self.retained_slot_counts() != self.retained_capture_counts {
+            self.retained_conflict = true;
+        }
+    }
+
+    #[inline]
+    pub(in crate::runtime::paint) fn mark_retained_conflict(&mut self) {
+        self.retained_conflict = true;
+    }
+
+    /// Maps recorded base-stream slot indices into composited `RuntimeCore::instances` indices
+    /// using `shifts` emitted by `finish_retained_paint()`.
+    pub(in crate::runtime::paint) fn apply_retained_shifts(
+        &mut self,
+        shifts: &crate::present::CompositeShifts,
+    ) {
+        if shifts.entries.is_empty() {
+            return;
+        }
+        let map = |idx: &mut usize| {
+            *idx = shifts.offset_for(*idx as u32) as usize;
+        };
+        for s in &mut self.slots {
+            match &mut s.kind {
+                SlotKind::Rect { at, .. } => map(at),
+                SlotKind::Layer { at, end, .. } => {
+                    map(at);
+                    map(end);
+                }
+                SlotKind::Instances(items) => {
+                    for it in items {
+                        map(&mut it.at);
+                    }
+                }
+            }
+        }
+        for s in &mut self.dot_cycles {
+            map(&mut s.first_inst);
+        }
+        for r in &mut self.rotations {
+            map(&mut r.at);
+        }
+        for ic in &mut self.icons {
+            map(&mut ic.at);
+        }
+        for ts in &mut self.track_slots {
+            match &mut ts.kind {
+                SlotKind::Rect { at, .. } => map(at),
+                SlotKind::Layer { at, end, .. } => {
+                    map(at);
+                    map(end);
+                }
+                SlotKind::Instances(items) => {
+                    for it in items {
+                        map(&mut it.at);
+                    }
+                }
+            }
+        }
+        for sl in &mut self.slides {
+            let len = sl.instances.end.saturating_sub(sl.instances.start);
+            if !shifts.range_is_contiguous(sl.instances.start, sl.instances.end) {
+                self.retained_conflict = true;
+                return;
+            }
+            let new_start = shifts.offset_for(sl.instances.start as u32) as usize;
+            sl.instances = new_start..new_start + len;
+        }
+    }
 }
 
 impl RuntimeCore {
@@ -45,7 +136,8 @@ impl RuntimeCore {
         let Some((due, _)) = self.motion.loop_wake() else { return false };
         let wall = self.now_clock();
         let keep = &self.paint.keep.cycles;
-        if wall < due || keep.mixed || !keep.icons.is_empty() || keep.generation != self.commit.commits
+        if wall < due || keep.mixed || keep.retained_conflict || self.paint.has_busy_retained_layers()
+            || !keep.icons.is_empty() || keep.generation != self.commit.commits
             || (keep.slots.is_empty() && keep.dot_cycles.is_empty())
             || keep.slots.len() != keep.drawn_loops.len() || keep.dot_cycles.len() != keep.dot_cycle_count
             || self.reduced_motion || self.time_scale <= 0.0
@@ -60,7 +152,14 @@ impl RuntimeCore {
         // wakes or input ask, each of which takes an ordinary frame.
         self.clock = wall;
         let _ = self.text.mask_cache_frame(false);
-        self.sample_cycle_slots(&mut Vec::new());
+        let mut patched = Vec::new();
+        self.sample_cycle_slots(&mut patched);
+        if let Some(bridge) = self.paint.present.as_deref_mut()
+            && bridge.has_active_layers()
+            && !bridge.sync_base_instances_from_composited(&self.instances, &patched)
+        {
+            self.paint.keep.off_once = true;
+        }
         if let (Some((due, phase)), Some(dt)) = (self.motion.loop_wake(), self.ambient.map(f64::from)) && self.clock >= due {
             self.motion.set_loop_wake((self.clock + dt, phase + (self.clock + dt - due) * f64::from(self.time_scale)));
         }
@@ -77,7 +176,7 @@ impl RuntimeCore {
     }
 
     #[cfg(test)]
-    pub(in crate::runtime) fn loop_step_checked(&mut self, dt: f64) -> Result<Vec<u32>, &'static str> {
+    pub(crate) fn loop_step_checked(&mut self, dt: f64) -> Result<Vec<u32>, &'static str> {
         self.loop_step_with_check(dt, true)
     }
 
@@ -92,7 +191,9 @@ impl RuntimeCore {
     }
 
     pub(super) fn loop_step_with_check(&mut self, dt: f64, check: bool) -> Result<Vec<u32>, &'static str> {
-        if self.paint.has_active_retained_layers() { return Err("retained present"); }
+        if self.paint.has_busy_retained_layers() || self.paint.keep.cycles.retained_conflict {
+            return Err("retained present");
+        }
         // Checked on the virtual clock (headless), the step is due where the frame will be.
         let virtual_check = check && self.wall_start.is_none();
         let wall = if virtual_check { self.clock + dt } else { self.now_clock() };
@@ -110,6 +211,9 @@ impl RuntimeCore {
         let live_src = (self.motion.anim_sources & AnimSource::LIVE) != 0;
         let has_live = !external_live_wake && self.frame.live.dirty() && live_src;
         let has_scroll = (self.motion.anim_sources & AnimSource::SCROLL) != 0;
+        if has_scroll && self.paint.has_active_retained_layers() {
+            return Err("retained present");
+        }
         let max_dt = if !self.animating && let Some(step) = self.ambient {
             f64::from(step) + crate::frame::clock::MAX_GAP
         } else {
@@ -201,6 +305,12 @@ impl RuntimeCore {
         self.rearm_loop_wake(icon_wake);
         patched.sort_unstable();
         patched.dedup();
+        if let Some(bridge) = self.paint.present.as_deref_mut()
+            && bridge.has_active_layers()
+            && !bridge.sync_base_instances_from_composited(&self.instances, &patched)
+        {
+            self.paint.keep.off_once = true;
+        }
         Ok(patched)
     }
 

@@ -10,7 +10,10 @@ use std::ops::ControlFlow;
 use rune_motion::{NodeId, Vec2};
 use rustc_hash::FxHashMap;
 
-use crate::present::{HitQuery, PresentBridge, PresentRect, PresentedFrame, RetainedLayerId};
+use crate::present::{
+    HitEntry, HitQuery, PresentBridge, PresentRect, PresentedFrame, RetainedLayerId,
+    TargetGeneration, TargetRegistry,
+};
 use crate::runtime::{HashSet, RuntimeCore};
 
 /// Contiguous slice of `PresentedFrame::hit_order` belonging to one live retained layer.
@@ -167,6 +170,40 @@ fn retained_targets_before_base_help(
     sum
 }
 
+/// Checks whether a `PresentedFrame::hit_order` entry belongs to a live `bridge.contents` layer
+/// and passes `TargetRegistry` layer + target generation checks, caching layer checks across runs.
+#[inline]
+fn check_retained_entry(
+    bridge: &PresentBridge,
+    reg: &TargetRegistry,
+    cur_layer: &mut Option<(RetainedLayerId, TargetGeneration, bool)>,
+    entry: &HitEntry,
+) -> bool {
+    let layer_ok = match *cur_layer {
+        Some((l, g, ok)) if l == entry.layer && g == entry.layer_generation => ok,
+        _ => {
+            let ok = bridge.contents.iter().any(|c| c.layer_id == entry.layer)
+                && reg.check_layer(entry.layer, entry.layer_generation).is_ok();
+            *cur_layer = Some((entry.layer, entry.layer_generation, ok));
+            ok
+        }
+    };
+    layer_ok && reg.check_target(entry.target, entry.target_generation).is_ok()
+}
+
+fn has_retained_live_hit_in_frame(
+    bridge: &PresentBridge,
+    frame: &PresentedFrame,
+    reg: &TargetRegistry,
+    id: NodeId,
+) -> bool {
+    let mut cur_layer = None;
+    frame
+        .hit_order
+        .iter()
+        .any(|e| e.target.0 == id.0 && check_retained_entry(bridge, reg, &mut cur_layer, e))
+}
+
 impl RuntimeCore {
     /// Returns `true` when any live retained layer owns at least one `.help(...)` target so
     /// `help_changes()` does not short-circuit idle frames while hovering retained tooltips.
@@ -239,70 +276,62 @@ impl RuntimeCore {
         [x0 + delta.x, y0 + delta.y]
     }
 
-    /// Returns `true` if any live hit `NodeId` (base `hits` or retained `PresentedFrame::hit_order`)
-    /// satisfies `f`, used by `hover::within_tracked`.
-    pub(in crate::runtime::input) fn any_live_hit_id(
-        &self,
-        mut f: impl FnMut(NodeId) -> bool,
-    ) -> bool {
-        let mut found = false;
-        self.for_each_live_hit_id(|id| {
-            if !found && f(id) {
-                found = true;
-            }
-        });
-        found
-    }
-
-    /// Visits every live hit `NodeId` in ascending painter order (base `hits` plus eligible
-    /// retained layer targets from the selected `PresentedFrame`), in `O(B + H)` time.
-    pub(in crate::runtime::input) fn for_each_live_hit_id(&self, mut f: impl FnMut(NodeId)) {
-        let slice = &self.hit.hits;
-        if !self.paint.has_active_retained_layers() {
-            for &(id, _) in slice {
-                f(id);
-            }
-            return;
-        }
-        let base_len = slice.len();
-        let Some(bridge) = self.paint.present.as_deref() else {
+    /// Retains only node indices in `nodes` whose `NodeId` is a live hit target (present in base
+    /// `hit.hits` or in an eligible retained layer's `PresentedFrame::hit_order`), preserving order
+    /// without allocating temporary `Vec`s.
+    pub(in crate::runtime::input) fn retain_live_hit_nodes(&self, nodes: &mut Vec<usize>) {
+        if nodes.is_empty() { return; }
+        let bridge = self.paint.has_active_retained_layers().then(|| self.paint.present.as_deref()).flatten();
+        let Some(bridge) = bridge else {
+            nodes.retain(|&i| self.has_base_hit_id(self.tree.nodes[i].id));
             return;
         };
-        let query = HitQuery::hover(Vec2::ZERO, self.present_event_time_s());
-        let Ok((frame, _, targets)) = bridge.select_frame_for_query(&query) else {
-            for &(id, _) in slice {
-                f(id);
+        if nodes.len() <= 64 {
+            let (mut live, mut missing) = (0u64, 0u64);
+            for (bit, &i) in nodes.iter().enumerate() {
+                if self.has_base_hit_id(self.tree.nodes[i].id) { live |= 1u64 << bit; } else { missing |= 1u64 << bit; }
             }
-            return;
-        };
-        let reg = targets.as_ref();
-        let (runs, _) = build_hit_runs(bridge, &frame, base_len);
-        let mut ri = runs.len();
-        for base_idx in 0..=base_len {
-            while ri > 0 && runs[ri - 1].hit_slot == base_idx {
-                ri -= 1;
-                let run = runs[ri];
-                let entries = &frame.hit_order[run.start..run.end];
-                if let Some(first) = entries.first()
-                    && reg
-                        .check_layer(first.layer, first.layer_generation)
-                        .is_err()
-                {
-                    continue;
-                }
-                for entry in entries.iter().rev() {
-                    if reg
-                        .check_target(entry.target, entry.target_generation)
-                        .is_ok()
-                    {
-                        f(NodeId(entry.target.0));
+            if missing == 0 { return; }
+            let query = HitQuery::hover(Vec2::ZERO, self.present_event_time_s());
+            if let Ok((frame, _, targets)) = bridge.select_frame_for_query(&query) {
+                let reg = targets.as_ref();
+                let mut cur_layer: Option<(RetainedLayerId, TargetGeneration, bool)> = None;
+                for entry in &frame.hit_order {
+                    if missing == 0 { break; }
+                    let entry_id = NodeId(entry.target.0);
+                    let (mut matched, mut rem) = (0u64, missing);
+                    while rem != 0 {
+                        let bit = rem.trailing_zeros() as usize;
+                        rem &= rem - 1;
+                        if self.tree.nodes[nodes[bit]].id == entry_id { matched |= 1u64 << bit; }
+                    }
+                    if matched != 0 && check_retained_entry(bridge, reg, &mut cur_layer, entry) {
+                        live |= matched;
+                        missing &= !matched;
                     }
                 }
             }
-            if let Some(&(id, _)) = slice.get(base_idx) {
-                f(id);
+            let mut write = 0;
+            for read in 0..nodes.len() {
+                if (live & (1u64 << read)) != 0 {
+                    nodes[write] = nodes[read];
+                    write += 1;
+                }
             }
+            nodes.truncate(write);
+            return;
         }
+        if nodes.iter().all(|&i| self.has_base_hit_id(self.tree.nodes[i].id)) { return; }
+        let query = HitQuery::hover(Vec2::ZERO, self.present_event_time_s());
+        let Ok((frame, _, targets)) = bridge.select_frame_for_query(&query) else {
+            nodes.retain(|&i| self.has_base_hit_id(self.tree.nodes[i].id));
+            return;
+        };
+        let reg = targets.as_ref();
+        nodes.retain(|&i| {
+            let id = self.tree.nodes[i].id;
+            self.has_base_hit_id(id) || has_retained_live_hit_in_frame(bridge, &frame, reg, id)
+        });
     }
 
     /// Returns merged `(NodeId, rect)` hits in ascending painter order for Windows
@@ -795,5 +824,42 @@ impl RuntimeCore {
             self.help_changes(),
             self.help_tooltip().is_some(),
         )
+    }
+
+    #[cfg(test)]
+    pub(in crate::runtime::input) fn for_each_live_hit_id_oracle(&self, mut f: impl FnMut(NodeId)) {
+        let slice = &self.hit.hits;
+        if !self.paint.has_active_retained_layers() {
+            for &(id, _) in slice { f(id); }
+            return;
+        }
+        let base_len = slice.len();
+        let Some(bridge) = self.paint.present.as_deref() else { return; };
+        let query = HitQuery::hover(Vec2::ZERO, self.present_event_time_s());
+        let Ok((frame, _, targets)) = bridge.select_frame_for_query(&query) else {
+            for &(id, _) in slice { f(id); }
+            return;
+        };
+        let reg = targets.as_ref();
+        let (runs, _) = build_hit_runs(bridge, &frame, base_len);
+        let mut ri = runs.len();
+        for base_idx in 0..=base_len {
+            while ri > 0 && runs[ri - 1].hit_slot == base_idx {
+                ri -= 1;
+                let run = runs[ri];
+                let entries = &frame.hit_order[run.start..run.end];
+                if let Some(first) = entries.first()
+                    && reg.check_layer(first.layer, first.layer_generation).is_err()
+                {
+                    continue;
+                }
+                for entry in entries.iter().rev() {
+                    if reg.check_target(entry.target, entry.target_generation).is_ok() {
+                        f(NodeId(entry.target.0));
+                    }
+                }
+            }
+            if let Some(&(id, _)) = slice.get(base_idx) { f(id); }
+        }
     }
 }

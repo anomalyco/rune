@@ -1,0 +1,1 @@
+- `render`: share validated custom `El::shader` render pipelines and immutable layouts/sampler per `wgpu::Device` via `pipelines::cache::for_device` in a bounded LRU cache keyed by `(content_hash, format)`, avoiding duplicate WGSL compilation across windows, overlays, and recreated renderers.

@@ -8,6 +8,7 @@ mod event;
 mod event_handler;
 mod event_loop;
 mod ffi;
+mod fullscreen_hide;
 pub(crate) mod ime_text;
 pub(crate) mod menu;
 mod monitor;

@@ -241,6 +241,8 @@ pub(crate) struct PortalMeta {
     /// window's root layer instead of dropping content or focus.
     #[allow(dead_code)]
     pub(crate) fallback: bool,
+    /// Inherited `El::hidden(true)` flag at the logical owner call site.
+    pub(crate) owner_hidden: bool,
     /// Inherited `El::inert` flag at the logical owner call site.
     pub(crate) owner_inert: bool,
     /// Inherited `El::selection_enabled(false)` state at the logical owner call site.

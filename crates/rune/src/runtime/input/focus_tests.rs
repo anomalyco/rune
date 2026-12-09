@@ -617,3 +617,214 @@ fn cx_press_on_return_activates_focused_controls_without_web_focus() {
     press(&mut rt, Key::Enter);
     assert_eq!(rt.state.pressed, ["default"]);
 }
+
+#[test]
+fn focus_entry_and_sync_scale_with_inputs_not_total_nodes() {
+    use crate::{memo, text, TextStyle};
+
+    #[derive(Default)]
+    struct BulkApp {
+        tick: u32,
+    }
+
+    fn view(s: &BulkApp, _: &mut Cx<BulkApp>) -> El {
+        let bulk = memo("bulk", 1u32, || {
+            col().size(200.0, 200.0)
+                .children((0..300).map(|i| el().key(format!("n{i}")).size(4.0, 4.0)))
+        });
+        col().key("root").size(300.0, 300.0)
+            .child(bulk)
+            .child(button("b1"))
+            .child(button("b2"))
+            .child(text(format!("tick-{}", s.tick)).key("tick").font(TextStyle::new(12.0, 400.0)))
+    }
+
+    let mut rt = Runtime::new(BulkApp::default(), view, (300.0, 300.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+    assert!(!rt.core().tree.has_hover_group);
+    assert!(rt.core().tree.input_indices.inputs.is_empty());
+
+    // FocusPass::Settle on a 300+ node tree with 0 text inputs and 0 hover groups:
+    // 0 node visits in set_focus_entry and 0 update_interaction passes.
+    let b1 = rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some("b1")).unwrap().path.to_string();
+    let b2 = rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some("b2")).unwrap().path.to_string();
+    let passes0 = rt.core().pointer.hover_hold().interaction_passes;
+    let (_, settle_visits) = count_focus_input_visits(|| {
+        rt.set_focus(Some(b1.clone()), true);
+        rt.set_focus(Some(b2.clone()), true);
+        rt.set_focus(None, false);
+    });
+    assert_eq!(settle_visits, 0, "FocusPass::Settle with 0 inputs must visit 0 nodes");
+    assert_eq!(
+        rt.core().pointer.hover_hold().interaction_passes,
+        passes0,
+        "FocusPass::Settle without hover_group/group_motion/scale must skip update_interaction",
+    );
+
+    // FocusPass::SyncAll on a streaming commit reusing the 300-node memoized subtree visits
+    // only the tiny unmemoized shell, never the 300 reused non-input nodes.
+    rt.set_focus(Some(b1.clone()), true);
+    rt.update(|s, _| s.tick = 1);
+    let (_, sync_visits) = count_focus_input_visits(|| rt.frame(0.0));
+    assert!(sync_visits <= 16, "FocusPass::SyncAll must skip memo-reused non-input nodes, got {sync_visits}");
+    assert_eq!(focused(&rt), "b1");
+
+    // Invalidation fallback parity: clearing fresh_input_indices still settles focus cleanly.
+    rt.core_mut().tree.nodes_replaced();
+    assert!(rt.core().tree.fresh_input_indices().is_none());
+    rt.set_focus(Some(b2), true);
+    assert_eq!(focused(&rt), "b2");
+}
+
+#[test]
+fn focus_entry_preserves_input_enter_leave_revealed_password_and_request_focus() {
+    use crate::{memo, text, text_input, TextEdit, TextStyle};
+
+    struct Form {
+        tick: u32,
+        show_secret: bool,
+        inp_a: TextEdit,
+        inp_b: TextEdit,
+        secret: TextEdit,
+        log: Vec<(&'static str, bool)>,
+    }
+
+    fn view(s: &Form, _: &mut Cx<Form>) -> El {
+        let style = TextStyle::new(14.0, 400.0);
+        let bulk = memo("bulk-form", 1u32, || {
+            col().size(200.0, 120.0)
+                .children((0..200).map(|i| el().key(format!("p{i}")).size(4.0, 4.0)))
+        });
+        let mut root = col().key("root").size(300.0, 300.0)
+            .child(bulk)
+            .child(
+                text_input(&s.inp_a, style).key("inp-a").size(160.0, 24.0)
+                    .on_edit(|s: &mut Form| &mut s.inp_a)
+                    .on_focus_change(|s: &mut Form, f, _| s.log.push(("inp-a", f))),
+            )
+            .child(
+                text_input(&s.inp_b, style).key("inp-b").size(160.0, 24.0)
+                    .on_edit(|s: &mut Form| &mut s.inp_b)
+                    .on_focus_change(|s: &mut Form, f, _| s.log.push(("inp-b", f))),
+            );
+        if s.show_secret {
+            root = root.child(
+                text_input(&s.secret, style).key("secret").size(160.0, 24.0)
+                    .secure()
+                    .revealed(true)
+                    .on_edit(|s: &mut Form| &mut s.secret),
+            );
+        }
+        root.child(text(format!("tick-{}", s.tick)).key("tick").font(style))
+    }
+
+    let mut rt = Runtime::new(
+        Form {
+            tick: 0,
+            show_secret: false,
+            inp_a: TextEdit::new("alpha"),
+            inp_b: TextEdit::new("beta"),
+            secret: TextEdit::new("hunter2").secure().revealed(true),
+            log: Vec::new(),
+        },
+        view,
+        (300.0, 300.0),
+        Env::new(true, 1.0),
+    );
+    rt.frame(0.0);
+    assert_eq!(rt.core().tree.input_indices.inputs.len(), 2);
+
+    // FocusPass::Settle: Tab into inp-a then inp-b visits only the 2 input nodes per transition.
+    let (_, tab1_visits) = count_focus_input_visits(|| press(&mut rt, Key::Tab));
+    assert_eq!(focused(&rt), "inp-a");
+    assert!(rt.state.inp_a.focused && !rt.state.inp_b.focused);
+    assert!(tab1_visits <= 24, "Tab settle + follow-up commit must stay O(inputs), got {tab1_visits}");
+
+    let (_, tab2_visits) = count_focus_input_visits(|| press(&mut rt, Key::Tab));
+    assert_eq!(focused(&rt), "inp-b");
+    assert!(!rt.state.inp_a.focused && rt.state.inp_b.focused);
+    assert!(tab2_visits <= 24, "Tab between inputs must stay O(inputs), got {tab2_visits}");
+    assert_eq!(rt.state.log, vec![("inp-a", true), ("inp-a", false), ("inp-b", true)]);
+
+    // Programmatic request_focus via edit.focused = true (FocusPass::SyncAll) skips the 200-node memo.
+    rt.update(|s, _| { s.inp_a.focused = true; s.tick = 1; });
+    let (_, req_visits) = count_focus_input_visits(|| rt.frame(0.0));
+    assert_eq!(focused(&rt), "inp-a");
+    assert!(rt.state.inp_a.focused && !rt.state.inp_b.focused);
+    assert!(req_visits <= 24, "request_focus SyncAll must stay O(inputs + unreused), got {req_visits}");
+
+    // Programmatic Tx::focus (FocusPass::SyncAll) moves focus back to inp-b cleanly.
+    rt.update(|s, tx| { s.tick = 2; tx.focus("inp-b", true); });
+    let (_, tx_visits) = count_focus_input_visits(|| rt.frame(0.0));
+    assert_eq!(focused(&rt), "inp-b");
+    assert!(!rt.state.inp_a.focused && rt.state.inp_b.focused);
+    assert!(tx_visits <= 24, "Tx::focus SyncAll must stay O(inputs + unreused), got {tx_visits}");
+
+    // Mounting a revealed password input (Masking::Shown) that is NOT a focus endpoint must
+    // still invoke `note_revealed()` during FocusPass::Settle without scanning the 200-node memo.
+    rt.update(|s, _| { s.show_secret = true; s.tick = 3; });
+    rt.frame(0.0);
+    assert_eq!(rt.core().tree.input_indices.inputs.len(), 3);
+    let inp_a_path = rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some("inp-a")).unwrap().path.to_string();
+    rt.core_mut().commit.set_has_revealed(false);
+    let (_, rev_visits) = count_focus_input_visits(|| {
+        rt.set_focus(Some(inp_a_path), true);
+    });
+    assert_eq!(rev_visits, 3, "Settle must visit only the 3 indexed input nodes");
+    assert!(
+        rt.core().commit.has_revealed(),
+        "non-endpoint Masking::Shown password field must still trigger commit.note_revealed()",
+    );
+}
+
+#[test]
+fn hover_group_flag_tracks_focus_entry_interaction_and_clears_on_unmount() {
+    use crate::runtime::motion::props::P_HOVER;
+
+    fn view(show_group: &bool, _: &mut Cx<bool>) -> El {
+        let mut root = col().key("root").size(300.0, 200.0);
+        if *show_group {
+            root = root.child(
+                col().key("grp").size(160.0, 40.0)
+                    .hover_group()
+                    .hover_motion(crate::Anim::INSTANT, crate::Anim::INSTANT)
+                    .child(button("in-grp")),
+            );
+        }
+        root.child(button("out-a")).child(button("out-b"))
+    }
+
+    let mut rt = Runtime::new(true, view, (300.0, 200.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+    assert!(rt.core().tree.has_hover_group, "mounted hover_group sets TreeState::has_hover_group");
+
+    let grp_id = rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some("grp")).unwrap().id;
+    let in_grp = rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some("in-grp")).unwrap().path.to_string();
+    let out_a = rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some("out-a")).unwrap().path.to_string();
+    let out_b = rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some("out-b")).unwrap().path.to_string();
+
+    // Entering and leaving the hover_group via keyboard focus runs update_interaction and flips P_HOVER.
+    let passes_before = rt.core().pointer.hover_hold().interaction_passes;
+    rt.set_focus(Some(in_grp), true);
+    assert_eq!(rt.core().pointer.hover_hold().interaction_passes, passes_before + 1);
+    assert_eq!(rt.scene.store().target(grp_id, P_HOVER).unwrap_or(0.0), 1.0, "keyboard focus in hover_group lights P_HOVER");
+
+    rt.set_focus(Some(out_a.clone()), true);
+    assert_eq!(rt.core().pointer.hover_hold().interaction_passes, passes_before + 2);
+    assert_eq!(rt.scene.store().target(grp_id, P_HOVER).unwrap_or(0.0), 0.0, "keyboard focus leaving hover_group clears P_HOVER");
+
+    // Unmounting the hover_group clears TreeState::has_hover_group so subsequent focus moves skip update_interaction.
+    rt.update(|show, tx| { *show = false; tx.instant(); });
+    rt.frame(0.0);
+    assert!(!rt.core().tree.has_hover_group, "unmounting the last hover_group clears TreeState::has_hover_group");
+    let passes_after = rt.core().pointer.hover_hold().interaction_passes;
+    rt.set_focus(Some(out_b), true);
+    assert_eq!(focused(&rt), "out-b");
+    rt.set_focus(Some(out_a), true);
+    assert_eq!(focused(&rt), "out-a");
+    assert_eq!(
+        rt.core().pointer.hover_hold().interaction_passes,
+        passes_after,
+        "focus transitions without any hover_group must skip update_interaction",
+    );
+}

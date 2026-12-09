@@ -52,6 +52,7 @@ pub(in crate::overlay) fn post_step_check(overlay: &mut OverlayFrame<'_>, _info:
         let device_type = overlay.core.gpu.as_ref().map(|gpu| gpu.adapter.get_info().device_type);
         let window_backdrop = overlay.app.rt().window_backdrop();
         let found = !overlay.app.rt().paint.windows_material_draws().is_empty();
+        let has_native_views = !overlay.app.rt().native_views().is_empty();
         let high_contrast = overlay.app.rt().system_contrast().is_some();
         if let Some(live) = overlay.core.surface.live_mut()
             && (found || live.materials.native())
@@ -71,6 +72,7 @@ pub(in crate::overlay) fn post_step_check(overlay: &mut OverlayFrame<'_>, _info:
                 mode: live.materials.mode(),
                 has_handover: live.handover.is_some(),
                 composition_topmost: false,
+                has_native_views,
                 effects,
             };
             if live.materials.update(hwnd, inputs, found, live.handover.as_mut()) {

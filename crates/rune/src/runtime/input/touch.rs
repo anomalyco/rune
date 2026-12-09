@@ -289,7 +289,7 @@ impl capture::PointerState {
     /// Whether any tracked finger is down: a host ignores the mouse events its system makes up from it.
     #[inline]
     pub(in crate::runtime) fn touching(&self) -> bool {
-        self.touch.state.is_active() || self.touch.raw.has_down_contact()
+        self.touch.state.is_active() || self.touch.raw.has_down_contact() || self.gesture_arena.has_touch_contact()
     }
 
     /// Whether a touch finger is active or a touch down/up event is being processed now.
@@ -439,7 +439,7 @@ impl RuntimeCore {
         targets
     }
 
-    fn apply_touch_effects(&mut self, app: &dyn ViewDriver, effects: Effects<TouchEffect>) {
+    pub(super) fn apply_touch_effects(&mut self, app: &dyn ViewDriver, effects: Effects<TouchEffect>) {
         for effect in effects {
             match effect {
                 TouchEffect::CancelHold => self.cancel_touch_hold(),
@@ -514,6 +514,7 @@ impl RuntimeCore {
     }
 
     fn touch_down_inner(&mut self, app: &mut dyn AppDriver, id: u64, x: f32, y: f32, time: f64) {
+        if self.arena_pointer_down(app, id, (x, y), time, true, None) { return; }
         if self.pointer.touch.state.is_active() {
             if let Some(mid) = self.pointer.touch.state.second_down_midpoint(id, (x, y)) {
                 let targets = self.two_finger_targets(mid);
@@ -576,6 +577,12 @@ impl RuntimeCore {
     fn touch_move(&mut self, app: &dyn ViewDriver, id: u64, x: f32, y: f32, time: f64) {
         let runtime_now = self.input_clock();
         self.pointer.touch.event_time = Some(time);
+        if self.pointer.gesture_arena.has_contact(id)
+            && self.arena_pointer_move(app, id, (x, y), time, true)
+        {
+            self.pointer.touch.event_time = None;
+            return;
+        }
         if self.pointer.touch.state.single().is_some_and(|f| f.id == id)
             && let Some(held) = self.pointer.press.held_mut().filter(|h| h.touch)
         {
@@ -614,6 +621,11 @@ impl RuntimeCore {
     }
 
     fn touch_up_inner(&mut self, app: &dyn ViewDriver, id: u64, x: f32, y: f32, time: f64, cancelled: bool) {
+        if self.pointer.gesture_arena.has_contact(id)
+            && self.arena_pointer_up(app, id, (x, y), time, true, cancelled)
+        {
+            return;
+        }
         let effects = step_touch(&mut self.pointer.touch.state, TouchInput::End { id, pos: (x, y), time, cancelled });
         self.apply_touch_effects(app, effects);
     }

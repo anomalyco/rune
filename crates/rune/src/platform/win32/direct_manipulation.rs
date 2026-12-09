@@ -19,8 +19,14 @@ pub(crate) const POINTER_TYPE_TOUCHPAD: i32 = 5;
 /// `RPC_E_CHANGED_MODE` (`HRESULT` `0x8001_0106`).
 pub(crate) const RPC_E_CHANGED_MODE_HR: i32 = 0x8001_0106_u32 as i32;
 /// Maximum `Update(None)` frame polls kept alive after `DM_POINTERHITTEST` claims a contact
-/// without entering `Running`/`Inertia` (e.g. palm rejection or cancelled two-finger tap).
+/// before `DIRECTMANIPULATION_INTERACTION_BEGIN` or `Running`/`Inertia` arrives (e.g. palm
+/// rejection or cancelled touch).
 pub(crate) const CONTACT_ARM_POLLS: u8 = 12;
+/// Conservative lost-`INTERACTION_END` failsafe poll ceiling while an active touchpad interaction
+/// (`DIRECTMANIPULATION_INTERACTION_BEGIN`) is paused before entering `Running`/`Inertia`
+/// (~15 s at 120 Hz, ~7.5 s at 240 Hz, ~30 s at 60 Hz). Normal finger lifts disarm immediately
+/// on `DIRECTMANIPULATION_INTERACTION_END`.
+pub(crate) const INTERACTION_ARM_FAILSAFE_POLLS: u16 = 1800;
 
 const SCALE_EPSILON: f64 = 1e-5;
 const PINCH_SWITCH_EPSILON: f64 = 1e-4;
@@ -104,24 +110,69 @@ impl ViewportStatus {
     pub(crate) const fn is_active(self) -> bool { matches!(self, Self::Running | Self::Inertia) }
 }
 
+/// Portable projection of `DIRECTMANIPULATION_INTERACTION_TYPE`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum InteractionType {
+    Begin,
+    Manipulation,
+    GestureTap,
+    GestureHold,
+    GestureCrossSlide,
+    GesturePinchZoom,
+    End,
+    Unknown,
+}
+
+impl InteractionType {
+    /// Converts a raw `DIRECTMANIPULATION_INTERACTION_TYPE(i32)`. Unknown values map to `Unknown`.
+    pub(crate) const fn from_raw(raw: i32) -> Self {
+        match raw {
+            0 => Self::Begin,
+            1 => Self::Manipulation,
+            2 => Self::GestureTap,
+            3 => Self::GestureHold,
+            4 => Self::GestureCrossSlide,
+            5 => Self::GesturePinchZoom,
+            100 => Self::End,
+            _ => Self::Unknown,
+        }
+    }
+}
+
 /// Active gesture classification while the viewport is in `DIRECTMANIPULATION_RUNNING`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum RunningMode { Pending, Scroll, Pinch }
+
+/// Pending re-contact observed while coasting in `Inertia` or `Draining` before `Ready`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum PendingContact {
+    #[default]
+    None,
+    /// `DM_POINTERHITTEST` claimed a new contact; fall back to `Armed` if `Ready` arrives first.
+    Claimed,
+    /// `DIRECTMANIPULATION_INTERACTION_BEGIN` arrived; fall back to `Interacting` if `Ready` arrives first.
+    Interacting,
+}
 
 /// Explicit state machine for one window's Precision Touchpad DirectManipulation stream.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub(crate) enum State {
     #[default]
     Idle,
-    /// `DM_POINTERHITTEST` claimed a `PT_TOUCHPAD` contact; waiting up to `remaining` frame polls.
+    /// `DM_POINTERHITTEST` claimed a `PT_TOUCHPAD` contact; waiting up to `remaining` frame polls
+    /// for `DIRECTMANIPULATION_INTERACTION_BEGIN` or `Running`/`Inertia`.
     Armed { remaining: u8 },
+    /// `DIRECTMANIPULATION_INTERACTION_BEGIN` confirmed fingers are resting on the touchpad;
+    /// stay armed across stationary pauses until `Running`, `INTERACTION_END`, `Cancel`, or
+    /// the conservative `remaining` lost-end failsafe expires.
+    Interacting { remaining: u16 },
     /// Fingers are actively manipulating the viewport (`DIRECTMANIPULATION_RUNNING`).
     Running { mode: RunningMode, prev_x: f64, prev_y: f64, prev_scale: f64 },
     /// Fingers lifted and DirectManipulation is driving OS scroll inertia (`INERTIA`).
-    Inertia { started: bool, prev_x: f64, prev_y: f64 },
+    Inertia { started: bool, prev_x: f64, prev_y: f64, pending: PendingContact },
     /// Pinch ended before viewport inertia finished; keep polling silently until `READY` resets
     /// the viewport, and keep the cumulative baseline if `RUNNING` re-enters before `READY`.
-    Draining { prev_x: f64, prev_y: f64, prev_scale: f64 },
+    Draining { prev_x: f64, prev_y: f64, prev_scale: f64, pending: PendingContact },
 }
 
 impl State {
@@ -135,6 +186,7 @@ impl State {
 pub(crate) enum Event {
     ContactClaimed,
     PollTick,
+    Interaction(InteractionType),
     StatusChanged { current: ViewportStatus, previous: ViewportStatus },
     /// 3×2 row-major content matrix `[m11, m12, m21, m22, tx, ty]` in physical pixels.
     ContentTransform([f32; 6]),
@@ -210,9 +262,42 @@ fn push_end_if_active(effects: &mut Effects<Effect>, prior: State, cancelled: bo
         }
         State::Idle
         | State::Armed { .. }
+        | State::Interacting { .. }
         | State::Running { mode: RunningMode::Pending, .. }
         | State::Inertia { started: false, .. }
         | State::Draining { .. } => {}
+    }
+}
+
+fn step_interaction(state: &mut State, interaction: InteractionType) {
+    match interaction {
+        InteractionType::Begin => match state {
+            State::Idle | State::Armed { .. } | State::Interacting { .. } => {
+                *state = State::Interacting { remaining: INTERACTION_ARM_FAILSAFE_POLLS };
+            }
+            State::Inertia { pending, .. } | State::Draining { pending, .. } => {
+                *pending = PendingContact::Interacting;
+            }
+            State::Running { .. } => {}
+        },
+        InteractionType::Manipulation
+        | InteractionType::GestureHold
+        | InteractionType::GestureCrossSlide
+        | InteractionType::GesturePinchZoom => {
+            if matches!(*state, State::Armed { .. } | State::Interacting { .. }) {
+                *state = State::Interacting { remaining: INTERACTION_ARM_FAILSAFE_POLLS };
+            }
+        }
+        InteractionType::End => match state {
+            State::Armed { .. } | State::Interacting { .. } => *state = State::Idle,
+            State::Inertia { pending, .. } | State::Draining { pending, .. } => {
+                *pending = PendingContact::None;
+            }
+            // Do not abort `Running`: `INTERACTION_END` fires when fingers lift right before
+            // `Running -> Inertia` (momentum) or `Running -> Ready` (viewport transform reset).
+            State::Idle | State::Running { .. } => {}
+        },
+        InteractionType::GestureTap | InteractionType::Unknown => {}
     }
 }
 
@@ -220,12 +305,12 @@ fn step_status(state: &mut State, current: ViewportStatus, previous: ViewportSta
     if current == previous { return; }
     match current {
         ViewportStatus::Running => match *state {
-            State::Idle | State::Armed { .. } => {
+            State::Idle | State::Armed { .. } | State::Interacting { .. } => {
                 *state = State::Running { mode: RunningMode::Pending, prev_x: 0.0, prev_y: 0.0, prev_scale: 1.0 };
             }
             // Finger caught coasting momentum without passing through `READY`: `ZoomToRect` did
             // not run, so keep `(prev_x, prev_y)` to avoid a cumulative jump.
-            State::Inertia { started, prev_x, prev_y } => {
+            State::Inertia { started, prev_x, prev_y, .. } => {
                 if started {
                     effects.push(wheel(0.0, 0.0, GesturePhase::Ended, true, false));
                 }
@@ -233,7 +318,7 @@ fn step_status(state: &mut State, current: ViewportStatus, previous: ViewportSta
             }
             // Fingers re-entered `RUNNING` while draining post-pinch inertia without passing
             // through `READY`: preserve `(prev_x, prev_y, prev_scale)` to avoid a phantom jump.
-            State::Draining { prev_x, prev_y, prev_scale } => {
+            State::Draining { prev_x, prev_y, prev_scale, .. } => {
                 *state = State::Running { mode: RunningMode::Pending, prev_x, prev_y, prev_scale };
             }
             State::Running { .. } => {}
@@ -242,17 +327,17 @@ fn step_status(state: &mut State, current: ViewportStatus, previous: ViewportSta
             State::Running { mode: RunningMode::Scroll, prev_x, prev_y, .. } => {
                 effects.push(wheel(0.0, 0.0, GesturePhase::Ended, false, false));
                 effects.push(wheel(0.0, 0.0, GesturePhase::Began, true, false));
-                *state = State::Inertia { started: true, prev_x, prev_y };
+                *state = State::Inertia { started: true, prev_x, prev_y, pending: PendingContact::None };
             }
             State::Running { mode: RunningMode::Pinch, prev_x, prev_y, prev_scale } => {
                 effects.push(pinch(0.0, GesturePhase::Ended, false));
-                *state = State::Draining { prev_x, prev_y, prev_scale };
+                *state = State::Draining { prev_x, prev_y, prev_scale, pending: PendingContact::None };
             }
             State::Running { mode: RunningMode::Pending, prev_x, prev_y, .. } => {
-                *state = State::Inertia { started: false, prev_x, prev_y };
+                *state = State::Inertia { started: false, prev_x, prev_y, pending: PendingContact::None };
             }
-            State::Idle | State::Armed { .. } => {
-                *state = State::Inertia { started: false, prev_x: 0.0, prev_y: 0.0 };
+            State::Idle | State::Armed { .. } | State::Interacting { .. } => {
+                *state = State::Inertia { started: false, prev_x: 0.0, prev_y: 0.0, pending: PendingContact::None };
             }
             State::Inertia { .. } | State::Draining { .. } => {}
         },
@@ -261,12 +346,28 @@ fn step_status(state: &mut State, current: ViewportStatus, previous: ViewportSta
                 *state,
                 State::Running { .. } | State::Inertia { .. } | State::Draining { .. }
             ) {
+                let rearm = match *state {
+                    State::Inertia { pending, .. } | State::Draining { pending, .. } => pending,
+                    State::Idle
+                    | State::Armed { .. }
+                    | State::Interacting { .. }
+                    | State::Running { .. } => PendingContact::None,
+                };
                 let prior = std::mem::take(state);
                 push_end_if_active(effects, prior, false);
                 effects.push(Effect::ResetViewportTransform);
+                match rearm {
+                    PendingContact::None => {}
+                    PendingContact::Claimed => {
+                        *state = State::Armed { remaining: CONTACT_ARM_POLLS };
+                    }
+                    PendingContact::Interacting => {
+                        *state = State::Interacting { remaining: INTERACTION_ARM_FAILSAFE_POLLS };
+                    }
+                }
             } else if previous.is_active() {
-                // Preserve `State::Armed` so a stale `Inertia -> Ready` does not cancel polling
-                // for a newly claimed touchpad contact.
+                // Preserve `State::Armed` / `State::Interacting` so a stale `Inertia -> Ready`
+                // does not cancel polling for a newly claimed touchpad contact.
                 effects.push(Effect::ResetViewportTransform);
             }
         }
@@ -289,11 +390,12 @@ fn step_status(state: &mut State, current: ViewportStatus, previous: ViewportSta
 fn step_transform(state: &mut State, matrix: [f32; 6], effects: &mut Effects<Effect>) {
     let Some((scale, tx, ty)) = parse_transform(matrix) else { return };
     match state {
-        // Ignore transforms while idle or armed (absorbs synthetic identity fired by `ZoomToRect`).
-        State::Idle | State::Armed { .. } => {}
+        // Ignore transforms while idle, armed, or pausing before `RUNNING` (absorbs synthetic
+        // identity fired by `ZoomToRect`).
+        State::Idle | State::Armed { .. } | State::Interacting { .. } => {}
         // Silently absorb post-pinch inertia tail while keeping the baseline current if
         // `RUNNING` re-enters before `READY` resets the viewport transform.
-        State::Draining { prev_x, prev_y, prev_scale } => {
+        State::Draining { prev_x, prev_y, prev_scale, .. } => {
             *prev_x = tx;
             *prev_y = ty;
             *prev_scale = scale;
@@ -347,7 +449,7 @@ fn step_transform(state: &mut State, matrix: [f32; 6], effects: &mut Effects<Eff
                 }
             }
         }
-        State::Inertia { started, prev_x, prev_y } => {
+        State::Inertia { started, prev_x, prev_y, .. } => {
             let (Some(dx), Some(dy)) = (
                 compute_translation_delta(*prev_x, tx),
                 compute_translation_delta(*prev_y, ty),
@@ -369,15 +471,29 @@ fn step_transform(state: &mut State, matrix: [f32; 6], effects: &mut Effects<Eff
 pub(crate) fn step(state: &mut State, event: Event) -> Effects<Effect> {
     let mut effects = Effects::none();
     match event {
-        Event::ContactClaimed if matches!(*state, State::Idle | State::Armed { .. }) => {
-            *state = State::Armed { remaining: CONTACT_ARM_POLLS };
-        }
-        Event::ContactClaimed => {}
-        Event::PollTick => {
-            if let State::Armed { remaining } = state {
+        Event::ContactClaimed => match state {
+            State::Idle | State::Armed { .. } => {
+                *state = State::Armed { remaining: CONTACT_ARM_POLLS };
+            }
+            // Never downgrade an active `INTERACTION_BEGIN` hold back to the short pre-begin timer.
+            State::Interacting { remaining } => *remaining = INTERACTION_ARM_FAILSAFE_POLLS,
+            State::Inertia { pending, .. } | State::Draining { pending, .. } => {
+                if *pending == PendingContact::None {
+                    *pending = PendingContact::Claimed;
+                }
+            }
+            State::Running { .. } => {}
+        },
+        Event::PollTick => match state {
+            State::Armed { remaining } => {
                 if *remaining <= 1 { *state = State::Idle; } else { *remaining -= 1; }
             }
-        }
+            State::Interacting { remaining } => {
+                if *remaining <= 1 { *state = State::Idle; } else { *remaining -= 1; }
+            }
+            State::Idle | State::Running { .. } | State::Inertia { .. } | State::Draining { .. } => {}
+        },
+        Event::Interaction(interaction) => step_interaction(state, interaction),
         Event::StatusChanged { current, previous } => step_status(state, current, previous, &mut effects),
         Event::ContentTransform(matrix) => step_transform(state, matrix, &mut effects),
         Event::Cancel => {

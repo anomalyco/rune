@@ -55,11 +55,21 @@ impl View {
         // Pierre's words, which OpenCode Desktop shows untranslated by default.
         let count = self.label(DiffLabel::UnmodifiedLines(hidden));
         let mut inner = row().key("inner").h(l.gap_h()).min_w(0.0);
-        if hidden > 0 && file.expandable() {
+        if hidden > 0 && (st.can_expand(f) || self.bind.has_fetch_text()) {
             let steps: Vec<(Expand, &'static Icon, String)> = match (first, last) {
-                (true, _) => vec![(Expand::Up, &LINE_INFO_DOWN, self.label(DiffLabel::ShowMoreLinesAbove(hidden.min(EXPAND_STEP))))],
-                (_, true) => vec![(Expand::Down, &LINE_INFO_UP, self.label(DiffLabel::ShowMoreLinesBelow(hidden.min(EXPAND_STEP))))],
-                _ if hidden <= EXPAND_STEP => vec![(Expand::All, &LINE_INFO_ALL, self.label(DiffLabel::ShowHiddenLines(hidden)))],
+                (true, _) => vec![(
+                    Expand::Up,
+                    &LINE_INFO_DOWN,
+                    self.label(DiffLabel::ShowMoreLinesAbove(hidden.min(EXPAND_STEP))),
+                )],
+                (_, true) => vec![(
+                    Expand::Down,
+                    &LINE_INFO_UP,
+                    self.label(DiffLabel::ShowMoreLinesBelow(hidden.min(EXPAND_STEP))),
+                )],
+                _ if hidden <= EXPAND_STEP => {
+                    vec![(Expand::All, &LINE_INFO_ALL, self.label(DiffLabel::ShowHiddenLines(hidden)))]
+                }
                 _ => vec![
                     (Expand::Down, &LINE_INFO_UP, self.label(DiffLabel::ShowMoreLinesBelow(EXPAND_STEP))),
                     (Expand::Up, &LINE_INFO_DOWN, self.label(DiffLabel::ShowMoreLinesAbove(EXPAND_STEP))),
@@ -78,10 +88,17 @@ impl View {
                     .cursor(Cursor::Pointer)
                     .role("button")
                     .label(label)
-                    .child(icon(glyph, l.glyph(16.0)).color(l.faint).group_color(l.text).absolute((w - l.glyph(16.0)) / 2.0, (h - l.glyph(16.0)) / 2.0));
+                    .child(
+                        icon(glyph, l.glyph(16.0))
+                            .color(l.faint)
+                            .group_color(l.text)
+                            .absolute((w - l.glyph(16.0)) / 2.0, (h - l.glyph(16.0)) / 2.0),
+                    );
                 self.bind.bind_expand(btn, f, gap, how, true)
             });
-            inner = inner.child(col().key("expand").w(w + LINE_INFO_GAP).h(l.gap_h()).gap(LINE_INFO_GAP).fill(l.bg).children(buttons));
+            inner = inner.child(
+                col().key("expand").w(w + LINE_INFO_GAP).h(l.gap_h()).gap(LINE_INFO_GAP).fill(l.bg).children(buttons),
+            );
             // The words open the range from both ends; the pointer anywhere on the row underlines them.
             let words = self
                 .bind
@@ -89,8 +106,6 @@ impl View {
                     col().key("words").role("button").label(count.clone()).cursor(Cursor::Pointer),
                     f,
                     gap,
-                    first,
-                    last,
                 )
                 .child(text(count.clone()).key("count").font(l.separator_text).color(l.faint).group_opacity(1.0, 0.0))
                 .child(
@@ -101,10 +116,27 @@ impl View {
                         .group_opacity(0.0, 1.0)
                         .absolute(0.0, 0.0),
                 );
-            inner = inner.child(row().key("content").h(l.gap_h()).px(l.adv).items_center().hover_group().hover_motion(Anim::INSTANT, Anim::INSTANT).cursor(Cursor::Pointer).child(words));
+            inner = inner.child(
+                row()
+                    .key("content")
+                    .h(l.gap_h())
+                    .px(l.adv)
+                    .items_center()
+                    .hover_group()
+                    .hover_motion(Anim::INSTANT, Anim::INSTANT)
+                    .cursor(Cursor::Pointer)
+                    .child(words),
+            );
         } else {
             // With nothing to open, the count starts 1ch into the gutter.
-            inner = inner.child(row().key("content").h(l.gap_h()).px(l.adv).items_center().child(text(count.clone()).key("count").font(l.separator_text).color(l.faint)));
+            inner = inner.child(
+                row()
+                    .key("content")
+                    .h(l.gap_h())
+                    .px(l.adv)
+                    .items_center()
+                    .child(text(count.clone()).key("count").font(l.separator_text).color(l.faint)),
+            );
         }
         if let Some(w) = self.view_w(st, false) {
             inner = inner.max_w(w).sticky_left(0.0);

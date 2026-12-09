@@ -345,3 +345,111 @@ fn deferred_focus_flushes_after_borrow_and_reentrant_killfocus_during_raise_appl
     assert_eq!(shared.state.borrow().focus, HostFocus::Unfocused);
     assert!(!adapter_is_host_focused(&shared));
 }
+
+#[test]
+fn vendored_accesskit_windows_exposes_table_headers_and_patch_preserves_it() {
+    let node_rs = include_str!("../../../../vendor/accesskit_windows/src/node.rs").replace("\r\n", "\n");
+    let patch = include_str!("../../../../vendor/accesskit_windows.patch").replace("\r\n", "\n");
+
+    for needle in [
+        "ITableItemProvider",
+        "ITableProvider",
+        "UIA_TableItemPatternId",
+        "UIA_TablePatternId",
+        "UIA_TableRowOrColumnMajorPropertyId",
+        "fn GetRowHeaderItems(&self) -> Result<*mut SAFEARRAY>",
+        "fn GetColumnHeaderItems(&self) -> Result<*mut SAFEARRAY>",
+        "fn GetRowHeaders(&self) -> Result<*mut SAFEARRAY>",
+        "fn GetColumnHeaders(&self) -> Result<*mut SAFEARRAY>",
+        "RowOrColumnMajor_RowMajor",
+        "impl From<RowOrColumnMajor> for Variant",
+    ] {
+        assert!(
+            node_rs.contains(needle),
+            "vendor/accesskit_windows/src/node.rs must implement `{needle}`"
+        );
+        assert!(
+            patch.contains(needle),
+            "vendor/accesskit_windows.patch must record `{needle}` so scripts/vendor-accesskit-windows.sh preserves UIA table header associations"
+        );
+    }
+}
+
+#[test]
+fn rune_table_with_spanning_headers_emits_windows_table_metadata() {
+    use accesskit::Role;
+
+    fn table_view(_: &(), _: &mut Cx<()>) -> El {
+        col().size(480.0, 240.0).child(
+            col().key("sales_table").role("table").label("Quarterly sales").row_count(4).column_count(3)
+                .child(
+                    col().role("rowgroup")
+                        .child(
+                            row().role("row").row_index(1)
+                                .child(text("Metric").key("ch_metric").role("columnheader").column_index(1).row_span(2))
+                                .child(text("Q1").key("ch_q1").role("columnheader").column_index(2).column_span(2)),
+                        )
+                        .child(
+                            row().role("row").row_index(2)
+                                .child(text("Jan").key("ch_jan").role("columnheader").column_index(2))
+                                .child(text("Feb").key("ch_feb").role("columnheader").column_index(3)),
+                        ),
+                )
+                .child(
+                    col().role("rowgroup")
+                        .child(
+                            row().role("row").row_index(3)
+                                .child(text("Revenue").key("rh_rev").role("rowheader").column_index(1).row_span(2))
+                                .child(text("100").key("c_jan").role("cell").column_index(2))
+                                .child(text("120").key("c_feb").role("cell").column_index(3)),
+                        )
+                        .child(
+                            row().role("row").row_index(4)
+                                .child(text("220").key("c_total").role("cell").column_index(2).column_span(2)),
+                        ),
+                ),
+        )
+    }
+
+    let mut rt = Runtime::new((), table_view, (480.0, 240.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+
+    let tree = rt.accessibility_tree();
+    let by_key = |key: &str| {
+        tree.nodes
+            .iter()
+            .find(|(_, n)| n.author_id() == Some(key))
+            .map(|(_, n)| n)
+            .unwrap_or_else(|| panic!("missing node {key}"))
+    };
+
+    let tbl = by_key("sales_table");
+    assert_eq!(tbl.role(), Role::Table);
+    assert_eq!((tbl.row_count(), tbl.column_count()), (Some(4), Some(3)));
+
+    let ch_q1 = by_key("ch_q1");
+    assert_eq!(ch_q1.role(), Role::ColumnHeader);
+    assert_eq!((ch_q1.column_index(), ch_q1.column_span()), (Some(1), Some(2)));
+
+    let rh_rev = by_key("rh_rev");
+    assert_eq!(rh_rev.role(), Role::RowHeader);
+    assert_eq!((rh_rev.column_index(), rh_rev.row_span()), (Some(0), Some(2)));
+
+    let c_total = by_key("c_total");
+    assert_eq!(c_total.role(), Role::Cell);
+    assert_eq!((c_total.column_index(), c_total.column_span()), (Some(1), Some(2)));
+
+    // Deliver the table tree through the Windows UIA adapter to verify clean ingestion.
+    let hwnd: isize = 0x3003;
+    let sample = |h: isize| NativeFocus::from_handles(h, h, h);
+    let (shared, mut link) = make_shared(hwnd, sample(hwnd));
+    let activated = {
+        let mut s = shared.state.borrow_mut();
+        let s = &mut *s;
+        s.adapter.handle_wm_getobject(WPARAM(0), LPARAM(OBJID_CLIENT as isize), &mut s.activation)
+    };
+    assert!(activated.is_some());
+    drop(activated);
+    let initial = link.service(&mut rt, "Sales").expect("initial table tree");
+    update_with(&shared, hwnd, initial, &sample, &mut |events| drop(events));
+}

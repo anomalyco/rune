@@ -13,11 +13,14 @@
 //!    composite quad bounds and transformed through any enclosing isolated layer turns/blurs), and
 //!    each turned/blurred `Layer`'s unrotated local bounds and ancestor-transformed screen bounds
 //!    plus a 1 px AA/bilinear border. A `BackdropBlur`'s `+3σ` source halo may still be overlapped
-//!    when every dirty rectangle stays outside its composite quad (`rect ∩ clip + 1 px`), global
-//!    `fade_stops` are unchanged, and the retained frame shares a byte-identical instance prefix
-//!    through `blur.at` (so only instances painted strictly after the blur changed). Every blur
-//!    painted at or after the first changed index still requires full `+3σ` disjointness, so
-//!    cascading overlapping `BackdropBlur` chains (cf. #4370) remain conservatively whole-frame.
+//!    when global `fade_stops` are unchanged and the retained frame shares a byte-identical
+//!    instance prefix through `blur.at` (so only instances painted strictly after the blur
+//!    changed). Its composite quad (`rect ∩ clip + 1 px`) may also be overlapped under the same
+//!    prefix proof when the blur is a root single-batch record whose un-overwritten blurred tile is
+//!    still resident in `BackdropBlur::pyramid` for the retained frame's pyramid epoch, allowing
+//!    `ActivePass::Borrowed` to composite the cached pyramid inside the damage scissor with zero
+//!    blur passes. Every blur painted at or after the first changed index, or without a valid
+//!    cached tile, still falls back to whole-frame redraw.
 
 use super::cull::{effect_pixel_bounds, rect_empty, rect_union, u32_rect_to_i32};
 use super::{DamageState, INSTANCE_WORDS, Instance, Kind, LAYER_MASK_PARAM, LAYER_MOTION_BLUR_PARAM, LAYER_SHADER_PARAM, MAX_RECTS, Renderer};
@@ -104,9 +107,9 @@ pub(super) struct BlurHazard {
     /// insertions before the blur do not invalidate a stationary blur for disjoint dirty rects).
     pub(super) at: u32,
     /// Padded `[x0, y0, x1, y1)` pixel bounds of the blur's own composite quad (`rect ∩ clip` +
-    /// 1 px AA/border, transformed through any enclosing isolated layers). Partial redraw clears
-    /// dirty rects and skips `draw_backdrop_blur` inside `ActivePass::Borrowed`, so overlapping
-    /// `rect_bounds` always forces a whole-frame redraw even when painted strictly after `at`.
+    /// 1 px AA/border, transformed through any enclosing isolated layers). Overlapping
+    /// `rect_bounds` stays on partial damage only when `first_changed > at` and
+    /// `pyramid_cached` confirms the blur's tile is still resident in `BackdropBlur::pyramid`.
     pub(super) rect_bounds: [i32; 4],
     /// Padded `[x0, y0, x1, y1)` pixel bounds covering `plan_region` (`+3σ + 2`) with a 1 px
     /// bilinear border, the composite quad bounds, and any enclosing layer turns/blurs.
@@ -125,6 +128,13 @@ pub(super) struct BlurHazard {
     pub(super) is_root: bool,
     /// Folded signature of enclosing inline clips and isolated ancestor layers, if any.
     pub(super) enclosing: Option<EnclosingLayerSig>,
+    /// True when this root blur belongs to a single-batch frame (`batches.len() == 1`) and can
+    /// reuse `BackdropBlur::pyramid` once seeded (excluded from `PartialEq`).
+    pub(super) cache_eligible: bool,
+    /// True when `BackdropBlur::pyramid` currently holds this blur's exact un-overwritten tile
+    /// for the retained frame's pyramid epoch and no earlier partial frame mutated `<= at`
+    /// (excluded from `PartialEq`).
+    pub(super) pyramid_cached: bool,
 }
 
 impl PartialEq for BlurHazard {
@@ -331,21 +341,25 @@ fn blur_hits_rects(
     prefix: BlurPrefix,
     fade_unchanged: bool,
 ) -> bool {
-    if rects.iter().any(|r| rect_intersects(r, &b.rect_bounds)) {
-        return true;
-    }
-    if !rects.iter().any(|r| rect_intersects(r, &b.bounds)) {
+    let hits_rect = rects.iter().any(|r| rect_intersects(r, &b.rect_bounds));
+    if !hits_rect && !rects.iter().any(|r| rect_intersects(r, &b.bounds)) {
         return false;
     }
     let prefix_safe = fade_unchanged
         && prev_at.is_none_or(|pa| pa == b.at)
         && prefix.first_changed.is_some_and(|fc| fc > b.at as usize);
+    if hits_rect {
+        if prev_at.is_none() {
+            return !(prefix.allow_seed_halo && b.cache_eligible);
+        }
+        return !(prefix_safe && b.pyramid_cached);
+    }
     !(prefix_safe || (prev_at.is_none() && prefix.allow_seed_halo))
 }
 
 /// Non-in-place hazard snapshot captured when the retained damage texture was drawn whole (with
 /// `prefix` and blur indices kept current across committed partial frames).
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug)]
 pub(super) struct RetainedHazards {
     pub(super) blurs: Vec<BlurHazard>,
     pub(super) layers: Vec<LayerHazard>,
@@ -353,6 +367,25 @@ pub(super) struct RetainedHazards {
     pub(super) fade_stops: [u32; 2],
     /// Exact instances `0..=max(blur.at)` from the frame stored in `retained` (empty without blurs).
     pub(super) prefix: Vec<Instance>,
+    /// Monotonic `BackdropBlur` pyramid epoch populated by the whole draw that seeded `retained`.
+    pub(super) pyramid_epoch: Option<u64>,
+    /// Smallest instance index mutated by any partial frame since `pyramid_epoch` was captured
+    /// (`usize::MAX` while the entire prefix through the last blur has stayed byte-identical).
+    pub(super) pyramid_dirty_from: usize,
+}
+
+impl Default for RetainedHazards {
+    fn default() -> Self {
+        Self {
+            blurs: Vec::new(),
+            layers: Vec::new(),
+            srgb_blend: false,
+            fade_stops: [0; 2],
+            prefix: Vec::new(),
+            pyramid_epoch: None,
+            pyramid_dirty_from: usize::MAX,
+        }
+    }
 }
 
 impl RetainedHazards {
@@ -362,6 +395,8 @@ impl RetainedHazards {
         self.srgb_blend = false;
         self.fade_stops = [0; 2];
         self.prefix.clear();
+        self.pyramid_epoch = None;
+        self.pyramid_dirty_from = usize::MAX;
     }
 
     pub(super) fn replace_from(
@@ -376,6 +411,8 @@ impl RetainedHazards {
         self.layers.extend_from_slice(curr_layers);
         self.srgb_blend = mode.srgb_blend;
         self.fade_stops = mode.fade_stops;
+        self.pyramid_epoch = None;
+        self.pyramid_dirty_from = usize::MAX;
     }
 }
 
@@ -527,9 +564,15 @@ impl Renderer {
         check_patched_slots(slots, instances, None, &self.layers.hazards)
     }
 
-    fn collect_blur_hazards(&self, size: (u32, u32), out: &mut Vec<BlurHazard>) -> Result<(), &'static str> {
+    fn collect_blur_hazards(
+        &self,
+        size: (u32, u32),
+        prev_pyramid: Option<(Option<u64>, usize)>,
+        out: &mut Vec<BlurHazard>,
+    ) -> Result<(), &'static str> {
         out.clear();
         let mut any_blur = false;
+        let single_batch = self.is_backdrop_blur_single_batch();
         let w = size.0.min(i32::MAX as u32) as i32;
         let h = size.1.min(i32::MAX as u32) as i32;
         for &(at, ref inst) in &self.effects {
@@ -578,6 +621,13 @@ impl Renderer {
             }
             let mut instance_words = [0u32; INSTANCE_WORDS];
             instance_words.copy_from_slice(bytemuck::cast_slice(std::slice::from_ref(inst)));
+            let prepared = self.has_backdrop_blur_at(at);
+            let cache_eligible = target.is_none() && single_batch && prepared;
+            let pyramid_cached = cache_eligible
+                && prev_pyramid.is_some_and(|(epoch, dirty_from)| {
+                    (at as usize) < dirty_from
+                        && epoch.is_some_and(|e| self.has_cached_backdrop_blur(at, self.format, e))
+                });
             out.push(BlurHazard {
                 at,
                 rect_bounds,
@@ -585,9 +635,11 @@ impl Renderer {
                 instance_words,
                 region_bits: f32x4_bits(plan.region),
                 has_fade: inst.fade != [0; 4],
-                prepared: self.has_backdrop_blur_at(at),
+                prepared,
                 is_root: target.is_none(),
                 enclosing,
+                cache_eligible,
+                pyramid_cached,
             });
         }
         if (any_blur && self.layers.viewport != size) || (!any_blur && self.has_backdrop_blur()) {
@@ -608,8 +660,9 @@ impl Renderer {
         let mut curr_blurs = std::mem::take(&mut d.hazard_scratch.blurs);
         let mode = self.hazard_render_mode(size, true);
         let hint = BlurPrefix { first_changed, allow_seed_halo: false };
-        let res = self.collect_blur_hazards(size, &mut curr_blurs).and_then(|()| {
-            let prev = d.retained.as_current().map(|k| &k.hazards);
+        let prev = d.retained.as_current().map(|k| &k.hazards);
+        let prev_pyramid = prev.map(|p| (p.pyramid_epoch, p.pyramid_dirty_from));
+        let res = self.collect_blur_hazards(size, prev_pyramid, &mut curr_blurs).and_then(|()| {
             check_hazards_for_rects(prev, &curr_blurs, &self.layers.hazards, rects, mode, hint)
         });
         curr_blurs.clear();
@@ -653,7 +706,8 @@ impl Renderer {
         let mut scratch = std::mem::take(&mut d.hazard_scratch);
         let mode = self.hazard_render_mode(dst_size, dst_copy_src);
         let mut verified_prefix = false;
-        let res = self.collect_blur_hazards(dst_size, &mut scratch.blurs).and_then(|()| {
+        let prev_pyramid = d.retained.as_current().map(|k| (k.hazards.pyramid_epoch, k.hazards.pyramid_dirty_from));
+        let res = self.collect_blur_hazards(dst_size, prev_pyramid, &mut scratch.blurs).and_then(|()| {
             let prev = d.retained.as_current().map(|k| &k.hazards);
             let hint = match (prev, scratch.state) {
                 (Some(p), ArmedPrefixState::Unchanged { common, count })
@@ -692,16 +746,19 @@ impl Renderer {
                 } else {
                     k.hazards.prefix.clear();
                 }
-            } else if matches!(scratch.state, ArmedPrefixState::Changed { .. }) {
+            } else if let ArmedPrefixState::Changed { common, .. } = scratch.state {
                 std::mem::swap(&mut k.hazards.blurs, &mut scratch.blurs);
+                k.hazards.pyramid_dirty_from = k.hazards.pyramid_dirty_from.min(common);
                 if verified_prefix {
                     std::mem::swap(&mut k.hazards.prefix, &mut scratch.pending_prefix);
                     k.hazards.prefix.truncate(keep_len);
                 } else {
                     k.hazards.prefix.clear();
+                    k.hazards.pyramid_epoch = None;
                 }
             } else if !verified_prefix {
                 k.hazards.prefix.clear();
+                k.hazards.pyramid_epoch = None;
             }
         }
         scratch.blurs.clear();
@@ -717,3 +774,6 @@ mod tests;
 #[cfg(test)]
 #[path = "pixels_tests.rs"]
 mod pixels_tests;
+#[cfg(test)]
+#[path = "blur_cache_tests.rs"]
+mod blur_cache_tests;

@@ -14,6 +14,7 @@ pub(crate) struct InheritedFlatten {
     pub(in crate::runtime) parent_is_stack: bool,
     pub(in crate::runtime) instant_changes: bool,
     pub(in crate::runtime) instant_entrances: bool,
+    pub(in crate::runtime) hidden: bool,
     pub(in crate::runtime) inert: bool,
     /// The parent's `El::selection_enabled(false)` subtree.
     pub(in crate::runtime) selection_off: bool,
@@ -215,7 +216,7 @@ impl CommitState {
         span_has_matched_or_loop: bool,
         span_has_reveal_text: bool,
     ) -> bool {
-        if new_n.id != old_n.id || new_n.local != old_n.local || old_n.group_fade() {
+        if new_n.id != old_n.id || new_n.local != old_n.local || new_n.hidden != old_n.hidden || old_n.group_fade() {
             return false;
         }
         let is_present = if assume_present {
@@ -405,6 +406,7 @@ pub(in crate::runtime) fn inherited_for(
     let parent_is_stack = parent.is_some_and(|p| nodes[p].growth.is_some());
     let instant_changes = parent.is_some_and(|p| nodes[p].instant_changes());
     let instant_entrances = parent.is_some_and(|p| nodes[p].instant_entrances());
+    let hidden = parent.is_some_and(|p| nodes[p].hidden);
     let inert = parent.is_some_and(|p| nodes[p].inert);
     let trace_namespace = parent.and_then(|p| nodes[p].trace_namespace);
     let hover_within = parent.and_then(|p| nodes[p].hover_within.clone());
@@ -415,6 +417,7 @@ pub(in crate::runtime) fn inherited_for(
             parent_is_stack,
             instant_changes,
             instant_entrances,
+            hidden,
             inert,
             selection_off: parent.is_some_and(|p| nodes[p].selection_off),
             freeze_while_selected: !parent.is_some_and(|p| nodes[p].in_secure())

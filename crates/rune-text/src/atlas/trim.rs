@@ -1,6 +1,8 @@
 //! Rest-time and periodic soft shrinking of glyph atlas CPU shadow buffers and lookup tables.
 
-use super::{ATLAS_CPU_START_ROWS, ATLAS_SIZE, Atlas, union_rows};
+use std::collections::HashMap;
+
+use super::{ATLAS_CPU_START_ROWS, ATLAS_SIZE, Atlas, AtlasBacking, GlyphMap, union_rows};
 use crate::IconCacheKey;
 
 pub(crate) static ATLAS_GAUGE: procwatch::Gauge = procwatch::Gauge::heap("rune.text.atlas");
@@ -190,6 +192,67 @@ impl Atlas {
 
     pub(crate) fn evict_dynamic_icon(&mut self, id: u64) {
         self.icons.retain(|k, _| k.icon != IconCacheKey::Dynamic(id));
+    }
+
+    /// Cached monochrome icon entries, for tests that bound the atlas.
+    #[doc(hidden)]
+    pub fn icon_entries(&self) -> usize {
+        self.icons.len()
+    }
+
+    /// Whether any glyph/icon mask, overflow page, pending fill, dirty row, or outline record is
+    /// currently held in this atlas.
+    pub(crate) fn has_masks(&self) -> bool {
+        self.shelf.non_empty()
+            || !self.pages.is_empty()
+            || !self.map.is_empty()
+            || !self.icons.is_empty()
+            || !self.data.is_empty()
+            || self.dirty.is_some()
+            || self.sparse.has_masks()
+            || self.sparse.has_pending_work()
+            || self.has_pending_fills()
+            || self.outlines.has_records()
+    }
+
+    /// Frees every glyph and icon mask page, placement map, fill queue and outline record,
+    /// leaving one empty page with a fresh generation and resetting backing to [`AtlasBacking::Cpu`].
+    /// Keeps outline config and smoothing flags.
+    pub(crate) fn release_masks(&mut self) {
+        self.release_masks_inner(true);
+    }
+
+    /// Like [`Self::release_masks`], preserving [`AtlasBacking`] and outline backing so live GPU
+    /// windows purge stale-scale masks without reverting to flat CPU page shadows.
+    pub(crate) fn release_masks_keeping_backing(&mut self) {
+        self.release_masks_inner(false);
+    }
+
+    fn release_masks_inner(&mut self, reset_backing: bool) {
+        self.data = Vec::new();
+        self.dirty = None;
+        self.dirty_rect = None;
+        self.resident_caches = HashMap::new();
+        self.resident_cache_tiles = HashMap::new();
+        self.pages = Vec::new();
+        self.clock += 1;
+        self.resets += 1;
+        self.shelf.reset(self.clock);
+        if reset_backing {
+            self.backing = AtlasBacking::Cpu;
+        }
+        self.sparse.clear_and_free();
+        self.page0_gen = self.alloc_page_gen();
+        self.map = GlyphMap::default();
+        self.outline_fills = false;
+        self.fills = Vec::new();
+        self.icons = HashMap::new();
+        self.sync_gauge();
+        if reset_backing {
+            self.outlines.release();
+        } else {
+            self.outlines.release_keeping_backing();
+        }
     }
 
     #[cfg(test)]
