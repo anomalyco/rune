@@ -36,18 +36,25 @@
 //! Depth/stencil attachments, multisampled color and depth passes with resolve targets, indirect
 //! draws (`draw_indirect`, `draw_indexed_indirect`, `multi_draw_indirect`,
 //! `multi_draw_indexed_indirect`, and `INDIRECT_FIRST_INSTANCE` on `Apple3+` / `Mac2` /
-//! `Metal3`), and recorded/replayed render bundles (`bundle`) are supported. GPU-driven count
-//! indirect draws (`MULTI_DRAW_INDIRECT_COUNT`, also unsupported in `wgpu-hal` on Metal),
-//! pipeline statistics queries, mesh shaders, and ray tracing are not implemented. A command using
+//! `Metal3`), recorded/replayed render bundles (`bundle`), and Tier 2 argument-buffer binding
+//! arrays (`arg_buffer`: `TEXTURE_BINDING_ARRAY`, `BUFFER_BINDING_ARRAY`,
+//! `STORAGE_RESOURCE_BINDING_ARRAY`, non-uniform indexing, and `PARTIALLY_BOUND_BINDING_ARRAY`)
+//! are supported. GPU-driven count indirect draws (`MULTI_DRAW_INDIRECT_COUNT`), uniform buffer
+//! non-uniform indexing (`UNIFORM_BUFFER_BINDING_ARRAYS`), acceleration structure binding arrays
+//! (all also unadvertised in `wgpu-hal` on Metal), pipeline statistics queries, mesh shaders, and
+//! ray tracing are not implemented. A command using
 //! an unsupported operation is skipped and reported as a validation error naming the way back to
 //! wgpu (`unsupported_call!`), as wgpu reports errors: to the innermost error scope, else
 //! `Device::on_uncaptured_error`'s handler, else as a panic. A call that must return an object
 //! this backend can't make (a mesh pipeline, a ray-tracing acceleration structure) panics naming
 //! it (`unsupported!`).
 
+mod arg_buffer;
 #[doc(hidden)]
 pub mod bench;
 mod binding;
+#[cfg(all(test, target_os = "macos"))]
+mod binding_array_tests;
 mod builtin;
 mod bundle;
 #[cfg(all(test, target_os = "macos"))]
@@ -199,7 +206,7 @@ pub fn render_msl(wgsl: &str, entries: &[wgpu::BindGroupLayoutEntry], lang: (u8,
     let layout = layout::PipelineLayout::try_from_groups(&[Some(&group)], 0).unwrap_or_else(|e| panic!("{e}"));
     [(wgpu::naga::ShaderStage::Vertex, "vs", 0), (wgpu::naga::ShaderStage::Fragment, "fs", 1)].map(|(kind, entry, s)| {
         let point = shader::Point { kind, entry: Some(entry), constants: &[] };
-        shader::translate(&ir, &point, &layout.raw.stages[s], false, lang).unwrap_or_else(|e| panic!("{e}")).source
+        shader::translate_with_lengths(&ir, &point, &layout.raw.stages[s], &layout.raw.binding_array_lengths, false, lang).unwrap_or_else(|e| panic!("{e}")).source
     })
 }
 
@@ -390,11 +397,14 @@ fn limits(device: &ProtocolObject<dyn MTLDevice>, caps: crate::features::MetalCa
     let storage = buffer & !(u64::from(wgpu::wgt::STORAGE_BINDING_SIZE_ALIGNMENT) - 1);
     let threads = device.maxThreadsPerThreadgroup();
     let apple4 = device.supportsFamily(objc2_metal::MTLGPUFamily::Apple4);
+    let apple7 = device.supportsFamily(objc2_metal::MTLGPUFamily::Apple7);
     wgpu::Limits {
         max_texture_dimension_1d: 16384, max_texture_dimension_2d: 16384, max_texture_array_layers: 2048,
         max_color_attachments: crate::features::max_color_attachments(caps),
         max_color_attachment_bytes_per_sample: crate::features::max_color_attachment_bytes_per_sample(apple4, caps),
         max_immediate_size: MAX_IMMEDIATE_SIZE,
+        max_binding_array_elements_per_shader_stage: crate::binding_array::max_elements_per_shader_stage(apple4, caps),
+        max_binding_array_sampler_elements_per_shader_stage: crate::binding_array::max_sampler_elements_per_shader_stage(apple7, caps),
         max_buffer_size: buffer, max_storage_buffer_binding_size: storage, max_uniform_buffer_binding_size: buffer,
         max_compute_workgroup_storage_size: device.maxThreadgroupMemoryLength() as u32,
         max_compute_invocations_per_workgroup: threads.width as u32,

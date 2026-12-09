@@ -26,6 +26,7 @@ use wgpu::naga::{
     valid::{Capabilities, ValidationFlags, Validator},
 };
 
+use super::layout::LayoutRaw;
 use super::{Obj, Shared, builtin, send_sync};
 
 #[derive(Debug)]
@@ -46,11 +47,18 @@ pub(crate) struct Ir {
     pub(super) checks: wgpu::ShaderRuntimeChecks,
 }
 
-/// An entry point compiled for one pipeline, and the storage bindings whose byte sizes it reads
-/// from the sizes buffer, in the order it reads them.
+/// Failure kind returned by `compile` so binding-array capability/layout mismatches route to
+/// `ErrorFilter::Validation` while preserving `ErrorFilter::Internal` for compiler failures.
+pub(super) enum CompileError {
+    Validation(String),
+    Internal(String),
+}
+
+/// An entry point compiled for one pipeline, and the `(binding, array_index)` storage entries
+/// whose byte sizes it reads from the sizes buffer, in the order it reads them.
 pub(super) struct Compiled {
     pub(super) function: Obj<dyn MTLFunction>,
-    pub(super) sized: Vec<naga::ResourceBinding>,
+    pub(super) sized: Vec<(naga::ResourceBinding, u32)>,
     /// Threads per workgroup, for a compute entry point.
     pub(super) workgroup: [u32; 3],
     /// Byte size of each `var<workgroup>` global used by a compute entry point, in Naga's MSL parameter order.
@@ -78,7 +86,7 @@ pub(super) struct Point<'a> {
 pub(super) struct Msl {
     pub(super) source: String,
     pub(super) function: String,
-    pub(super) sized: Vec<naga::ResourceBinding>,
+    pub(super) sized: Vec<(naga::ResourceBinding, u32)>,
     pub(super) workgroup: [u32; 3],
     pub(super) workgroup_memory: Vec<u32>,
 }
@@ -177,20 +185,59 @@ impl ShaderModuleInterface for ShaderModule {
     }
 }
 
-pub(super) fn compile(shared: &Shared, stage: &Stage<'_>, resources: &msl::EntryPointResources, points: bool) -> Result<Compiled, String> {
-    let shader = stage.module.as_custom::<ShaderModule>().expect("a Metal shader module");
+pub(super) fn compile(
+    shared: &Shared,
+    stage: &Stage<'_>,
+    layout: &LayoutRaw,
+    stage_index: usize,
+    points: bool,
+) -> Result<Compiled, CompileError> {
+    let resources = &layout.stages[stage_index];
+    let Some(shader) = stage.module.as_custom::<ShaderModule>() else {
+        return Err(CompileError::Validation("shader module does not belong to Rune's Metal backend".into()));
+    };
     match shader {
         ShaderModule::Naga(ir) => {
             let point = Point { kind: stage.kind, entry: stage.entry, constants: stage.constants };
-            let key = builtin::key(ir, &point, resources, points);
-            if let Some(compiled) = builtin::find(shared, &key) {
-                return Ok(compiled);
+            if !layout.has_binding_arrays() {
+                let key = builtin::key(ir, &point, resources, points);
+                if let Some(compiled) = builtin::find(shared, &key) {
+                    return Ok(compiled);
+                }
+                builtin::capture(ir, &point, resources, points, &key);
             }
-            builtin::capture(ir, &point, resources, points, &key);
+            let (module, info) = ir.try_parsed().map_err(CompileError::Internal)?;
+            let name = resolve_entry_point_name(module, &point).map_err(CompileError::Internal)?;
+            let constants: naga::back::PipelineConstants =
+                point.constants.iter().map(|&(k, v)| (k.to_string(), v)).collect();
+            let (module, info) = process_overrides(module, info, Some((point.kind, &name)), &constants)
+                .map_err(|e| CompileError::Internal(format!("{name}: overrides: {e:?}")))?;
+            if let Some(ep_index) = module.entry_points.iter().position(|e| e.stage == point.kind && e.name == name) {
+                super::arg_buffer::validate_stage_binding_arrays(
+                    &module,
+                    &info,
+                    &ir.source,
+                    &name,
+                    ep_index,
+                    layout,
+                    shared.device_features,
+                )
+                .map_err(CompileError::Validation)?;
+            }
             let start = shared.msl_lang();
             let ((library, msl), used) = crate::msl_version::compile_with_fallback(start, |lang| {
-                let msl = translate(ir, &point, resources, points, lang)
-                    .map_err(crate::msl_version::AttemptError::Translate)?;
+                let msl = write_msl(
+                    &module,
+                    &info,
+                    &ir.checks,
+                    point.kind,
+                    &name,
+                    resources,
+                    &layout.binding_array_lengths,
+                    points,
+                    lang,
+                )
+                .map_err(crate::msl_version::AttemptError::Translate)?;
                 let compile = MTLCompileOptions::new();
                 compile.setLanguageVersion(super::device::metal_language_version(lang));
                 compile.setPreserveInvariance(true);
@@ -202,11 +249,12 @@ pub(super) fn compile(shared: &Shared, stage: &Stage<'_>, resources: &msl::Entry
                         crate::msl_version::AttemptError::Compile { raw, formatted }
                     })?;
                 Ok((library, msl))
-            })?;
+            })
+            .map_err(CompileError::Internal)?;
             if used < start {
                 shared.lower_msl_lang(used);
             }
-            let function = function(&library, &msl.function)?;
+            let function = function(&library, &msl.function).map_err(CompileError::Internal)?;
             Ok(Compiled {
                 function,
                 sized: msl.sized,
@@ -216,18 +264,19 @@ pub(super) fn compile(shared: &Shared, stage: &Stage<'_>, resources: &msl::Entry
             })
         }
         ShaderModule::Library { library, entries } => {
-            let library = library.as_ref().map_err(|e| format!("metallib: {e}"))?;
+            let library = library.as_ref().map_err(|e| CompileError::Internal(format!("metallib: {e}")))?;
             if resources.sizes_buffer.is_some() {
-                return Err("a precompiled library can't read storage buffers' sizes".into());
+                return Err(CompileError::Internal("a precompiled library can't read storage buffers' sizes".into()));
             }
             let (name, workgroup) = match stage.entry {
-                Some(name) => entries.iter().find(|(n, _)| n == name).ok_or_else(|| format!("no entry point {name}"))?,
+                Some(name) => entries.iter().find(|(n, _)| n == name).ok_or_else(|| CompileError::Internal(format!("no entry point {name}")))?,
                 None => match entries.as_slice() {
                     [entry] => entry,
-                    _ => return Err(format!("no single {:?} entry point", stage.kind)),
+                    _ => return Err(CompileError::Internal(format!("no single {:?} entry point", stage.kind))),
                 },
             };
-            Ok(Compiled { function: function(library, name)?, sized: Vec::new(), workgroup: *workgroup, workgroup_memory: Vec::new(), from_builtin: false })
+            let function = function(library, name).map_err(CompileError::Internal)?;
+            Ok(Compiled { function, sized: Vec::new(), workgroup: *workgroup, workgroup_memory: Vec::new(), from_builtin: false })
         }
     }
 }
@@ -252,30 +301,67 @@ pub(super) fn function(library: &ProtocolObject<dyn MTLLibrary>, name: &str) -> 
     library.newFunctionWithName(&NSString::from_str(name)).ok_or_else(|| format!("no function {name}"))
 }
 
-/// Translates `point` to MSL `lang`, binding `resources`.
-pub(super) fn translate(ir: &Ir, point: &Point<'_>, resources: &msl::EntryPointResources, points: bool, lang: (u8, u8)) -> Result<Msl, String> {
-    let (module, info) = ir.try_parsed()?;
-    let checks = &ir.checks;
-    let name = match point.entry {
-        Some(name) => name.to_string(),
+fn resolve_entry_point_name(module: &naga::Module, point: &Point<'_>) -> Result<String, String> {
+    match point.entry {
+        Some(name) => Ok(name.to_string()),
         None => {
             let mut eps = module.entry_points.iter().filter(|e| e.stage == point.kind);
             match (eps.next(), eps.next()) {
-                (Some(ep), None) => ep.name.clone(),
-                _ => return Err(format!("no single {:?} entry point", point.kind)),
+                (Some(ep), None) => Ok(ep.name.clone()),
+                _ => Err(format!("no single {:?} entry point", point.kind)),
             }
         }
-    };
-    let constants: naga::back::PipelineConstants = point.constants.iter().map(|&(k, v)| (k.to_string(), v)).collect();
+    }
+}
+
+/// Translates `point` to MSL `lang`, binding `resources` (without storage binding-array lengths).
+pub(super) fn translate(
+    ir: &Ir,
+    point: &Point<'_>,
+    resources: &msl::EntryPointResources,
+    points: bool,
+    lang: (u8, u8),
+) -> Result<Msl, String> {
+    translate_with_lengths(ir, point, resources, &Default::default(), points, lang)
+}
+
+/// Translates `point` to MSL `lang`, binding `resources` and storage `binding_array_lengths`.
+pub(super) fn translate_with_lengths(
+    ir: &Ir,
+    point: &Point<'_>,
+    resources: &msl::EntryPointResources,
+    binding_array_lengths: &naga::FastHashMap<naga::ResourceBinding, u32>,
+    points: bool,
+    lang: (u8, u8),
+) -> Result<Msl, String> {
+    let (module, info) = ir.try_parsed()?;
+    let name = resolve_entry_point_name(module, point)?;
+    let constants: naga::back::PipelineConstants =
+        point.constants.iter().map(|&(k, v)| (k.to_string(), v)).collect();
     let (module, info) = process_overrides(module, info, Some((point.kind, &name)), &constants)
         .map_err(|e| format!("{name}: overrides: {e:?}"))?;
+    write_msl(&module, &info, &ir.checks, point.kind, &name, resources, binding_array_lengths, points, lang)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn write_msl(
+    module: &naga::Module,
+    info: &naga::valid::ModuleInfo,
+    checks: &wgpu::ShaderRuntimeChecks,
+    kind: naga::ShaderStage,
+    name: &str,
+    resources: &msl::EntryPointResources,
+    binding_array_lengths: &naga::FastHashMap<naga::ResourceBinding, u32>,
+    points: bool,
+    lang: (u8, u8),
+) -> Result<Msl, String> {
     let policy = if checks.bounds_checks { BoundsCheckPolicy::Restrict } else { BoundsCheckPolicy::Unchecked };
     let options = msl::Options {
         lang_version: lang,
         inline_samplers: Default::default(),
         spirv_cross_compatibility: false,
         fake_missing_bindings: false,
-        per_entry_point_map: msl::EntryPointResourceMap::from([(name.clone(), resources.clone())]),
+        per_entry_point_map: msl::EntryPointResourceMap::from([(name.to_string(), resources.clone())]),
         bounds_check_policies: BoundsCheckPolicies { index: policy, buffer: policy, image_load: policy, binding_array: BoundsCheckPolicy::Unchecked },
         zero_initialize_workgroup_memory: true,
         force_loop_bounding: checks.force_loop_bounding,
@@ -285,27 +371,45 @@ pub(super) fn translate(ir: &Ir, point: &Point<'_>, resources: &msl::EntryPointR
         ray_query_initialization_tracking: checks.ray_query_initialization_tracking,
     };
     let pipeline = msl::PipelineOptions {
-        entry_point: Some((point.kind, name.clone())),
+        entry_point: Some((kind, name.to_string())),
         allow_and_force_point_size: points,
         vertex_pulling_transform: false,
         vertex_buffer_mappings: Vec::new(),
-        binding_array_length_map: Default::default(),
+        binding_array_length_map: binding_array_lengths.clone(),
     };
-    let (source, translated) = msl::write_string(&module, &info, &options, &pipeline).map_err(|e| format!("{name}: MSL: {e:?}"))?;
+    let (source, translated) = msl::write_string(module, info, &options, &pipeline).map_err(|e| format!("{name}: MSL: {e:?}"))?;
     let function = translated.entry_point_names.first()
         .ok_or_else(|| format!("{name}: no translated entry point"))?
         .as_ref().map_err(|e| format!("{name}: {e}"))?.clone();
-    // The sizes buffer holds one length per global that needs it, in global order, as naga reads it.
-    let sized = module.global_variables.iter()
-        .filter(|(_, g)| matches!(g.space, naga::AddressSpace::Uniform | naga::AddressSpace::Storage { .. }))
-        .filter(|(_, g)| module.types[g.ty].inner.needs_host_buffer_byte_size(&module.types))
-        .filter_map(|(_, g)| g.binding)
-        .collect();
-    let ep_index = module.entry_points.iter().position(|e| e.stage == point.kind && e.name == name);
+    // The sizes buffer holds one length per scalar storage global, or `n` consecutive lengths for
+    // a storage `binding_array`, in `module.global_variables` order, matching Naga's `_mslBufferSizes`.
+    let mut sized = Vec::new();
+    for (_, g) in module.global_variables.iter() {
+        if !matches!(g.space, naga::AddressSpace::Uniform | naga::AddressSpace::Storage { .. }) {
+            continue;
+        }
+        if !module.types[g.ty].inner.needs_host_buffer_byte_size(&module.types) {
+            continue;
+        }
+        let Some(br) = g.binding else { continue };
+        let n = match module.types[g.ty].inner {
+            naga::TypeInner::BindingArray { size, .. } => {
+                let from_shader = match size {
+                    naga::ArraySize::Constant(c) => c.get(),
+                    naga::ArraySize::Pending(_) | naga::ArraySize::Dynamic => 0,
+                };
+                let from_layout = binding_array_lengths.get(&br).copied().unwrap_or(0);
+                crate::binding_array::binding_array_naga_count(from_shader, from_layout)
+            }
+            _ => 1,
+        };
+        sized.extend((0..n).map(|idx| (br, idx)));
+    }
+    let ep_index = module.entry_points.iter().position(|e| e.stage == kind && e.name == name);
     let workgroup = ep_index.map_or([1; 3], |i| module.entry_points[i].workgroup_size);
     // Naga emits each used `var<workgroup>` global as a `threadgroup` kernel parameter in
     // `module.global_variables` order (`naga` MSL writer), matching `wgpu-hal`'s `wg_memory_sizes`.
-    let workgroup_memory = if point.kind == naga::ShaderStage::Compute
+    let workgroup_memory = if kind == naga::ShaderStage::Compute
         && let Some(ep_index) = ep_index
     {
         let ep_info = info.get_entry_point(ep_index);

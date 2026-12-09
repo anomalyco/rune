@@ -21,7 +21,7 @@ use super::encode::Rec;
 use super::layout::{COMPUTE, LayoutRaw, PipelineLayout};
 use super::pass::{BoundGroup, GROUPS, SmallU32, bind_group, recycle_pass_keep, set_immediates};
 use super::resource::MetalBuffer;
-use super::shader::{Stage, compile};
+use super::shader::{CompileError, Stage, compile};
 use super::store::SWAPS;
 use super::submit::Keep;
 use super::{Obj, Shared, query, send_sync};
@@ -37,8 +37,8 @@ pub(crate) struct ComputeRaw {
     /// `None` when pipeline creation failed inside an active wgpu error scope: passes skip it.
     state: Option<Obj<dyn MTLComputePipelineState>>,
     layout: Arc<LayoutRaw>,
-    /// The storage bindings whose sizes the shader reads, in order.
-    sized: Vec<naga::ResourceBinding>,
+    /// The `(binding, array_index)` storage entries whose sizes the shader reads, in order.
+    sized: Vec<(naga::ResourceBinding, u32)>,
     /// Byte lengths of each `var<workgroup>` parameter, rounded up to Metal's 16-byte alignment.
     workgroup_memory: Box<[u32]>,
     workgroup: MTLSize,
@@ -65,12 +65,11 @@ pub(super) fn create(shared: &Arc<Shared>, desc: &wgpu::ComputePipelineDescripto
             Some(pl) => Ok(pl.raw.clone()),
             None => Err("pipeline layout does not belong to Rune's Metal backend".into()),
         },
-        None => derive::layout(&[Use { module: desc.module, entry: desc.entry_point, kind: naga::ShaderStage::Compute }], shared.device_features),
+        None => derive::layout(&[Use { module: desc.module, entry: desc.entry_point, kind: naga::ShaderStage::Compute }], shared.device_features, shared.binding_array_limits),
     };
-    let layout_err = layout.is_err();
     let stage = Stage { module: desc.module, entry: desc.entry_point, constants: desc.compilation_options.constants,
         kind: naga::ShaderStage::Compute };
-    let built = layout.and_then(|layout| compile(shared, &stage, &layout.stages[COMPUTE], false).and_then(|mut cs| {
+    let built = layout.map_err(CompileError::Validation).and_then(|layout| compile(shared, &stage, &layout, COMPUTE, false).and_then(|mut cs| {
         let d = MTLComputePipelineDescriptor::new();
         d.setComputeFunction(Some(&cs.function));
         #[cfg(debug_assertions)]
@@ -80,15 +79,18 @@ pub(super) fn create(shared: &Arc<Shared>, desc: &wgpu::ComputePipelineDescripto
             match PipelineCache::of(desc.cache) {
                 Some(cache) => cache.make(|archives| d.setBinaryArchives(Some(archives)), |archive| archive.addComputePipelineFunctionsWithDescriptor_error(&d).is_ok(), make),
                 None => make(MTLPipelineOption::empty()),
-            }.map_err(|e| e.localizedDescription().to_string())
+            }.map_err(|e| CompileError::Internal(e.localizedDescription().to_string()))
         };
         let state = match make_state() {
             Ok(state) => state,
-            Err(err) if cs.from_builtin => {
+            Err(CompileError::Internal(err)) if cs.from_builtin => {
                 shared.disable_builtin();
-                cs = compile(shared, &stage, &layout.stages[COMPUTE], false)?;
+                cs = compile(shared, &stage, &layout, COMPUTE, false)?;
                 d.setComputeFunction(Some(&cs.function));
-                make_state().map_err(|retry_err| format!("{retry_err} (after builtin metallib failed: {err})"))?
+                make_state().map_err(|retry_err| match retry_err {
+                    CompileError::Validation(msg) => CompileError::Validation(msg),
+                    CompileError::Internal(msg) => CompileError::Internal(format!("{msg} (after builtin metallib failed: {err})")),
+                })?
             }
             Err(err) => return Err(err),
         };
@@ -102,8 +104,12 @@ pub(super) fn create(shared: &Arc<Shared>, desc: &wgpu::ComputePipelineDescripto
             (Some(state), cs.sized, workgroup_memory, MTLSize { width: x, height: y, depth: z }, layout)
         }
         Err(error) => {
-            let msg = format!("{label}: {error}");
-            if layout_err || !shared.capture_error(wgpu::ErrorFilter::Internal, msg.clone()) {
+            let (is_validation, text) = match error {
+                CompileError::Validation(msg) => (true, msg),
+                CompileError::Internal(msg) => (false, msg),
+            };
+            let msg = format!("{label}: {text}");
+            if is_validation || !shared.capture_error(wgpu::ErrorFilter::Internal, msg.clone()) {
                 shared.report(wgpu::ErrorFilter::Validation, msg);
             }
             (None, Vec::new(), Box::default(), MTLSize { width: 1, height: 1, depth: 1 }, PipelineLayout::empty())
@@ -217,18 +223,13 @@ impl MetalComputePass {
                 for (slot, texture) in &binds.textures { enc.setTexture_atIndex(Some(texture), usize::from(base.textures + slot)); }
                 for (slot, sampler) in &binds.samplers { enc.setSamplerState_atIndex(Some(sampler), usize::from(base.samplers + slot)); }
             }
+            super::arg_buffer::apply_compute(enc, base.buffers, &binds.arg_buffers, &group.indirect_resources);
             self.sizes_dirty = true;
         }
-        if std::mem::take(&mut self.sizes_dirty) && let Some(slot) = layout.stages[COMPUTE].sizes_buffer && !pipeline.sized.is_empty() {
-            self.sizes_scratch.clear();
-            for b in &pipeline.sized {
-                let size = self.groups.get(b.group as usize)
-                    .and_then(|slot| slot.group.as_ref())
-                    .and_then(|g| g.sizes.iter().find(|(at, _)| *at == b.binding))
-                    .map_or(0, |&(_, size)| size);
-                self.sizes_scratch.push(size);
-            }
-            bytes(enc, self.sizes_scratch.as_slice(), slot);
+        if std::mem::take(&mut self.sizes_dirty) && let Some(slot) = layout.stages[COMPUTE].sizes_buffer && !pipeline.sized.is_empty()
+            && !super::arg_buffer::upload_compute_sizes(&self.rec, enc, slot, &self.groups, &pipeline.sized, &mut self.sizes_scratch, &mut self.keep)
+        {
+            return false;
         }
         // No more than the layout declares, whatever `set_immediates` wrote past it.
         let immediates = &self.immediates[..self.immediates.len().min(layout.immediates as usize)];
