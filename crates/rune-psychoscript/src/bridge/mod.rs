@@ -5,6 +5,8 @@
 
 mod ctx;
 mod raw;
+#[cfg(test)]
+mod tests;
 
 use std::any::{Any, TypeId};
 use std::cell::{Cell, RefCell};
@@ -21,45 +23,166 @@ use raw::RawCtx;
 static NEXT_VM_ID: AtomicU64 = AtomicU64::new(1);
 
 /// Hard upper bound on host-interned static property keys so unbounded dynamic keys can never leak.
-const MAX_INTERNED_KEYS: usize = 4096;
+pub const MAX_INTERNED_KEYS: usize = 4096;
+
+/// Hard upper bound on total UTF-8 bytes held in the global [`Key`] intern table so oversized
+/// dynamic keys can never cause unbounded permanent heap growth within [`MAX_INTERNED_KEYS`].
+pub const MAX_INTERNED_BYTES: usize = 1024 * 1024;
+
+/// Maximum UTF-8 byte length shown verbatim for a rejected key in a [`Key::intern`] panic message.
+const MAX_PANIC_KEY_PREVIEW_BYTES: usize = 128;
 
 /// Interned JS property key (`Copy`, lock-free `&'static str` access).
 ///
-/// Use [`Key::new`] for compile-time static names, [`Key::intern`] for runtime-known static names,
-/// and `obj_get_str` / `obj_set_str` for dynamic or untrusted JS object keys.
+/// Use [`Key::new`] for compile-time static names, [`Key::intern`] or [`Key::try_intern`] for
+/// runtime-known static names, and `obj_get_str` / `obj_set_str` for dynamic or untrusted JS
+/// object keys.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct Key(&'static str);
 
-fn keys() -> &'static RwLock<FxHashSet<&'static str>> {
-    static KEYS: OnceLock<RwLock<FxHashSet<&'static str>>> = OnceLock::new();
-    KEYS.get_or_init(|| RwLock::new(FxHashSet::default()))
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum InternCap {
+    Keys,
+    Bytes,
+}
+
+#[derive(Default)]
+struct KeyTable {
+    set: FxHashSet<&'static str>,
+    bytes: usize,
+}
+
+struct KeyPool {
+    table: RwLock<KeyTable>,
+    max_keys: usize,
+    max_bytes: usize,
+}
+
+impl KeyPool {
+    fn new(max_keys: usize, max_bytes: usize) -> Self {
+        Self {
+            table: RwLock::new(KeyTable::default()),
+            max_keys,
+            max_bytes,
+        }
+    }
+
+    fn lookup(&self, name: &str) -> Option<Key> {
+        if name.len() > self.max_bytes {
+            return None;
+        }
+        let read = self.table.read().unwrap_or_else(|e| e.into_inner());
+        read.set.get(name).copied().map(Key)
+    }
+
+    fn try_intern_with(
+        &self,
+        name: &str,
+        alloc: impl FnOnce(&str) -> &'static str,
+    ) -> Result<Key, InternCap> {
+        if name.len() > self.max_bytes {
+            return Err(InternCap::Bytes);
+        }
+        if let Some(existing) = self.lookup(name) {
+            return Ok(existing);
+        }
+        let mut write = self.table.write().unwrap_or_else(|e| e.into_inner());
+        if let Some(&existing) = write.set.get(name) {
+            return Ok(Key(existing));
+        }
+        if write.set.len() >= self.max_keys {
+            return Err(InternCap::Keys);
+        }
+        let Some(next_bytes) = write.bytes.checked_add(name.len()) else {
+            return Err(InternCap::Bytes);
+        };
+        if next_bytes > self.max_bytes {
+            return Err(InternCap::Bytes);
+        }
+        let leaked = alloc(name);
+        write.set.insert(leaked);
+        write.bytes = next_bytes;
+        Ok(Key(leaked))
+    }
+
+    fn intern_with(&self, name: &str, alloc: impl FnOnce(&str) -> &'static str) -> Key {
+        match self.try_intern_with(name, alloc) {
+            Ok(key) => key,
+            Err(cap) => panic_intern_cap(cap, self.max_keys, self.max_bytes, name),
+        }
+    }
+}
+
+fn leak_str(name: &str) -> &'static str {
+    Box::leak(name.to_owned().into_boxed_str())
+}
+
+fn format_key_preview(name: &str) -> String {
+    if name.len() <= MAX_PANIC_KEY_PREVIEW_BYTES {
+        format!("{name:?}")
+    } else {
+        let end = name.floor_char_boundary(MAX_PANIC_KEY_PREVIEW_BYTES);
+        let prefix = &name[..end];
+        format!("{prefix:?}... ({} bytes)", name.len())
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn panic_intern_cap(cap: InternCap, max_keys: usize, max_bytes: usize, name: &str) -> ! {
+    let preview = format_key_preview(name);
+    match cap {
+        InternCap::Keys => panic!(
+            "Key::intern exceeded {max_keys} keys (avoid interning dynamic keys; use obj_get_str/obj_set_str or Key::try_intern; last: {preview})"
+        ),
+        InternCap::Bytes => panic!(
+            "Key::intern exceeded {max_bytes} bytes (avoid interning dynamic keys; use obj_get_str/obj_set_str or Key::try_intern; last: {preview})"
+        ),
+    }
+}
+
+fn keys() -> &'static KeyPool {
+    static KEYS: OnceLock<KeyPool> = OnceLock::new();
+    KEYS.get_or_init(|| KeyPool::new(MAX_INTERNED_KEYS, MAX_INTERNED_BYTES))
 }
 
 impl Key {
-    /// Creates a [`Key`] directly from a compile-time static property name without locking.
+    /// Creates a [`Key`] directly from a compile-time static property name without locking or
+    /// consuming [`MAX_INTERNED_KEYS`] / [`MAX_INTERNED_BYTES`] capacity.
     #[inline]
     pub const fn new(name: &'static str) -> Self {
         Key(name)
     }
 
+    /// Looks up an already-interned property `name` without allocating or leaking.
+    #[inline]
+    #[must_use]
+    pub fn lookup(name: &str) -> Option<Self> {
+        keys().lookup(name)
+    }
+
+    /// Interns a host-known property `name` and returns its compact [`Key`], or `None` if
+    /// inserting a new entry would exceed [`MAX_INTERNED_KEYS`] or [`MAX_INTERNED_BYTES`].
+    ///
+    /// Already-interned keys always return `Some` even after the table is full. For dynamic or
+    /// untrusted JS object keys, prefer [`HostCtx::obj_get_str`] and [`HostCtx::obj_set_str`],
+    /// which never retain entries in the global table.
+    #[must_use]
+    pub fn try_intern(name: &str) -> Option<Self> {
+        keys().try_intern_with(name, leak_str).ok()
+    }
+
     /// Interns a host-known property `name` and returns its compact [`Key`].
+    ///
+    /// # Panics
+    ///
+    /// Panics in both debug and release builds if `name` is not already interned and inserting it
+    /// would exceed [`MAX_INTERNED_KEYS`] or [`MAX_INTERNED_BYTES`]. The lock is released before
+    /// panicking so the intern table is never poisoned. Use [`Key::try_intern`] to handle capacity
+    /// exhaustion without panicking, [`Key::new`] for compile-time static names, and
+    /// [`HostCtx::obj_get_str`] / [`HostCtx::obj_set_str`] for dynamic or untrusted keys.
     pub fn intern(name: &str) -> Self {
-        if let Ok(read) = keys().read()
-            && let Some(&existing) = read.get(name)
-        {
-            return Key(existing);
-        }
-        let mut write = keys().write().unwrap_or_else(|e| e.into_inner());
-        if let Some(&existing) = write.get(name) {
-            return Key(existing);
-        }
-        debug_assert!(
-            write.len() < MAX_INTERNED_KEYS,
-            "Key::intern exceeded {MAX_INTERNED_KEYS} keys (avoid interning dynamic keys; last: {name:?})"
-        );
-        let leaked: &'static str = Box::leak(name.to_owned().into_boxed_str());
-        write.insert(leaked);
-        Key(leaked)
+        keys().intern_with(name, leak_str)
     }
 
     /// Returns the static string name for this key without locking.
