@@ -28,6 +28,7 @@ use tracing::{trace, warn};
 
 use super::app_state::ApplicationDelegate;
 use super::cursor::cursor_from_icon;
+use super::fullscreen_hide::{FullscreenHideAction, FullscreenHideEvent, FullscreenHideState};
 use super::monitor::{self, flip_window_screen_coordinates, get_display_id};
 use super::observer::RunLoop;
 use super::view::WinitView;
@@ -119,6 +120,9 @@ pub(crate) struct State {
     // or windowWillExitFullScreen and windowDidExitFullScreen.
     // We must not toggle fullscreen when this is true.
     in_fullscreen_transition: Cell<bool>,
+    // Tracks native full-screen transition state and defers `orderOut:` until exit finishes
+    // so hiding a full-screen window does not strand an empty macOS Space.
+    fullscreen_hide: Cell<FullscreenHideState>,
     standard_frame: Cell<Option<NSRect>>,
     is_simple_fullscreen: Cell<bool>,
     saved_style: Cell<Option<NSWindowStyleMask>>,
@@ -151,6 +155,7 @@ declare_class!(
         #[method(windowWillClose:)]
         fn window_will_close(&self, _: Option<&AnyObject>) {
             trace_scope!("windowWillClose:");
+            self.ivars().fullscreen_hide.set(FullscreenHideState::Windowed);
             // `setDelegate:` retains the previous value and then autoreleases it
             autoreleasepool(|_| {
                 // Since El Capitan, we need to be careful that delegate methods can't
@@ -251,6 +256,8 @@ declare_class!(
                 },
             }
             self.ivars().in_fullscreen_transition.set(true);
+            let action = self.step_fullscreen_hide(FullscreenHideEvent::WillEnterFullScreen);
+            self.apply_fullscreen_hide_action(action);
         }
 
         /// Invoked when before exit fullscreen
@@ -259,6 +266,8 @@ declare_class!(
             trace_scope!("windowWillExitFullScreen:");
 
             self.ivars().in_fullscreen_transition.set(true);
+            let action = self.step_fullscreen_hide(FullscreenHideEvent::WillExitFullScreen);
+            self.apply_fullscreen_hide_action(action);
         }
 
         #[method(window:willUseFullScreenPresentationOptions:)]
@@ -293,6 +302,12 @@ declare_class!(
             trace_scope!("windowDidEnterFullScreen:");
             self.ivars().initial_fullscreen.set(false);
             self.ivars().in_fullscreen_transition.set(false);
+            let action = self.step_fullscreen_hide(FullscreenHideEvent::DidEnterFullScreen);
+            if action != FullscreenHideAction::None {
+                self.ivars().target_fullscreen.replace(None);
+                self.apply_fullscreen_hide_action(action);
+                return;
+            }
             if let Some(target_fullscreen) = self.ivars().target_fullscreen.take() {
                 self.set_fullscreen(target_fullscreen);
             }
@@ -305,6 +320,12 @@ declare_class!(
 
             self.restore_state_from_fullscreen();
             self.ivars().in_fullscreen_transition.set(false);
+            let action = self.step_fullscreen_hide(FullscreenHideEvent::DidExitFullScreen);
+            if action != FullscreenHideAction::None {
+                self.ivars().target_fullscreen.replace(None);
+                self.apply_fullscreen_hide_action(action);
+                return;
+            }
             if let Some(target_fullscreen) = self.ivars().target_fullscreen.take() {
                 self.set_fullscreen(target_fullscreen);
             }
@@ -331,6 +352,13 @@ declare_class!(
             trace_scope!("windowDidFailToEnterFullScreen:");
             self.ivars().in_fullscreen_transition.set(false);
             self.ivars().target_fullscreen.replace(None);
+            let action = self.step_fullscreen_hide(FullscreenHideEvent::DidFailToEnterFullScreen);
+            if action != FullscreenHideAction::None {
+                self.ivars().initial_fullscreen.set(false);
+                self.restore_state_from_fullscreen();
+                self.apply_fullscreen_hide_action(action);
+                return;
+            }
             if self.ivars().initial_fullscreen.get() {
                 unsafe {
                     self.window().performSelector_withObject_afterDelay(
@@ -342,6 +370,24 @@ declare_class!(
             } else {
                 self.restore_state_from_fullscreen();
             }
+        }
+
+        /// Invoked when fail to exit fullscreen
+        #[method(windowDidFailToExitFullScreen:)]
+        fn window_did_fail_to_exit_fullscreen(&self, _: Option<&AnyObject>) {
+            trace_scope!("windowDidFailToExitFullScreen:");
+            self.ivars().in_fullscreen_transition.set(false);
+            self.ivars().target_fullscreen.replace(None);
+            let needs_fullscreen_sync =
+                self.window().styleMask().contains(NSWindowStyleMask::FullScreen)
+                    && self.ivars().fullscreen.borrow().is_none();
+            if needs_fullscreen_sync {
+                let current_monitor = self.current_monitor_inner();
+                *self.ivars().fullscreen.borrow_mut() =
+                    Some(Fullscreen::Borderless(current_monitor));
+            }
+            let action = self.step_fullscreen_hide(FullscreenHideEvent::DidFailToExitFullScreen);
+            self.apply_fullscreen_hide_action(action);
         }
 
         // Invoked when the occlusion state of the window changes
@@ -731,6 +777,7 @@ impl WindowDelegate {
             fullscreen: RefCell::new(None),
             target_fullscreen: RefCell::new(None),
             in_fullscreen_transition: Cell::new(false),
+            fullscreen_hide: Cell::new(FullscreenHideState::Windowed),
             standard_frame: Cell::new(None),
             is_simple_fullscreen: Cell::new(false),
             saved_style: Cell::new(None),
@@ -910,10 +957,54 @@ impl WindowDelegate {
         }
     }
 
+    fn step_fullscreen_hide(&self, event: FullscreenHideEvent) -> FullscreenHideAction {
+        let mut state = self.ivars().fullscreen_hide.get();
+        let action = state.step(event);
+        self.ivars().fullscreen_hide.set(state);
+        action
+    }
+
+    fn apply_fullscreen_hide_action(&self, action: FullscreenHideAction) {
+        match action {
+            FullscreenHideAction::None => {},
+            FullscreenHideAction::OrderOut => self.window().orderOut(None),
+            FullscreenHideAction::ExitFullScreen => {
+                self.ivars().initial_fullscreen.set(false);
+                self.ivars().target_fullscreen.replace(None);
+                let has_winit_fullscreen = self.ivars().fullscreen.borrow().is_some();
+                if has_winit_fullscreen {
+                    self.set_fullscreen(None);
+                } else {
+                    self.window().setLevel(ffi::kCGNormalWindowLevel as NSWindowLevel);
+                    self.window().toggleFullScreen(None);
+                }
+            },
+        }
+    }
+
+    pub fn cancel_pending_hide(&self) {
+        let action = self.step_fullscreen_hide(FullscreenHideEvent::Show);
+        self.apply_fullscreen_hide_action(action);
+    }
+
     pub fn set_visible(&self, visible: bool) {
         match visible {
-            true => self.window().makeKeyAndOrderFront(None),
-            false => self.window().orderOut(None),
+            true => {
+                self.cancel_pending_hide();
+                self.window().makeKeyAndOrderFront(None);
+            },
+            false => {
+                self.ivars().initial_fullscreen.set(false);
+                self.ivars().target_fullscreen.replace(None);
+                let style_mask_fullscreen =
+                    self.window().styleMask().contains(NSWindowStyleMask::FullScreen);
+                let simple_fullscreen = self.ivars().is_simple_fullscreen.get();
+                let action = self.step_fullscreen_hide(FullscreenHideEvent::Hide {
+                    style_mask_fullscreen,
+                    simple_fullscreen,
+                });
+                self.apply_fullscreen_hide_action(action);
+            },
         }
     }
 

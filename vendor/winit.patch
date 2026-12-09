@@ -8953,3 +8953,691 @@ index a5c5060bd..34c66c759 100644
      /// Register pointer on the top-level.
      pub fn pointer_entered(&mut self, added: Weak<ThemedPointer<WinitPointerData>>) {
          self.pointers.push(added);
+diff --git a/src/platform/macos.rs b/src/platform/macos.rs
+index eeb0c7e55a..75c9f8001b 100644
+--- a/src/platform/macos.rs
++++ b/src/platform/macos.rs
+@@ -170,6 +170,11 @@ pub trait WindowExtMacOS {
+
+     /// Getter for the [`WindowExtMacOS::set_borderless_game`].
+     fn is_borderless_game(&self) -> bool;
++
++    /// Rune: cancels any deferred hide armed while exiting macOS native full-screen, so
++    /// non-activating show paths (`orderFrontRegardless` / `orderFront:`) that bypass
++    /// [`Window::set_visible`] keep the window visible after `windowDidExitFullScreen:`.
++    fn cancel_pending_hide(&self);
+ }
+
+ impl WindowExtMacOS for Window {
+@@ -252,6 +257,11 @@ impl WindowExtMacOS for Window {
+     fn is_borderless_game(&self) -> bool {
+         self.window.maybe_wait_on_main(|w| w.is_borderless_game())
+     }
++
++    #[inline]
++    fn cancel_pending_hide(&self) {
++        self.window.maybe_queue_on_main(|w| w.cancel_pending_hide())
++    }
+ }
+
+ /// Corresponds to `NSApplicationActivationPolicy`.
+diff --git a/src/platform_impl/macos/fullscreen_hide.rs b/src/platform_impl/macos/fullscreen_hide.rs
+new file mode 100644
+index 0000000000..64a7e766e6
+--- /dev/null
++++ b/src/platform_impl/macos/fullscreen_hide.rs
+@@ -0,0 +1,450 @@
++/// Native macOS full-screen transition and deferred-hide state machine.
++///
++/// Calling `-[NSWindow orderOut:]` directly while a window owns a native macOS
++/// full-screen Space (or is transitioning into or out of one) leaves macOS
++/// stranded on an empty black Space. Instead, `hide()` defers `orderOut:` until
++/// full-screen exit finishes via `windowDidExitFullScreen:` (or falls back in
++/// `windowDidFailToExitFullScreen:` / `windowDidFailToEnterFullScreen:` so the
++/// window never stays wedged).
++#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
++pub(crate) enum FullscreenHideState {
++    /// Not in native full-screen (or in non-Space simple fullscreen).
++    #[default]
++    Windowed,
++    /// Native full-screen entry is in flight (`windowWillEnterFullScreen:` fired).
++    Entering { hide_after: bool },
++    /// Settled in native full-screen (`windowDidEnterFullScreen:` or `FullScreen` style mask).
++    FullScreen,
++    /// Native full-screen exit was requested or is in flight (`windowWillExitFullScreen:`).
++    Exiting { hide_after: bool },
++}
++
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++pub(crate) enum FullscreenHideEvent {
++    /// `set_visible(false)` / `Win::hide()`.
++    Hide {
++        /// Whether AppKit currently reports `NSWindowStyleMask::FullScreen`.
++        style_mask_fullscreen: bool,
++        /// Whether winit's non-Space simple fullscreen mode is active.
++        simple_fullscreen: bool,
++    },
++    /// `set_visible(true)` / `Win::show()` / `cancel_pending_hide()`.
++    Show,
++    /// `-[NSWindowDelegate windowWillEnterFullScreen:]`.
++    WillEnterFullScreen,
++    /// `-[NSWindowDelegate windowDidEnterFullScreen:]`.
++    DidEnterFullScreen,
++    /// `-[NSWindowDelegate windowWillExitFullScreen:]`.
++    WillExitFullScreen,
++    /// `-[NSWindowDelegate windowDidExitFullScreen:]`.
++    DidExitFullScreen,
++    /// `-[NSWindowDelegate windowDidFailToEnterFullScreen:]`.
++    DidFailToEnterFullScreen,
++    /// `-[NSWindowDelegate windowDidFailToExitFullScreen:]`.
++    DidFailToExitFullScreen,
++}
++
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++pub(crate) enum FullscreenHideAction {
++    /// No immediate AppKit visibility or full-screen call required.
++    None,
++    /// Call `-[NSWindow orderOut:]` immediately.
++    OrderOut,
++    /// Exit native full-screen (`set_fullscreen(None)` / `toggleFullScreen:`) and wait
++    /// for `windowDidExitFullScreen:` (or `windowDidFailToExitFullScreen:`) to `orderOut:`.
++    ExitFullScreen,
++}
++
++impl FullscreenHideState {
++    pub(crate) fn step(&mut self, event: FullscreenHideEvent) -> FullscreenHideAction {
++        let (next, action) = match (*self, event) {
++            (
++                Self::Windowed | Self::FullScreen,
++                FullscreenHideEvent::Hide {
++                    style_mask_fullscreen: true,
++                    simple_fullscreen: false,
++                },
++            ) => (Self::Exiting { hide_after: true }, FullscreenHideAction::ExitFullScreen),
++            (Self::Windowed | Self::FullScreen, FullscreenHideEvent::Hide { .. }) => {
++                (Self::Windowed, FullscreenHideAction::OrderOut)
++            },
++            (Self::Entering { .. }, FullscreenHideEvent::Hide { .. }) => {
++                (Self::Entering { hide_after: true }, FullscreenHideAction::None)
++            },
++            (Self::Exiting { .. }, FullscreenHideEvent::Hide { .. }) => {
++                (Self::Exiting { hide_after: true }, FullscreenHideAction::None)
++            },
++
++            (Self::Windowed | Self::FullScreen, FullscreenHideEvent::Show) => {
++                (*self, FullscreenHideAction::None)
++            },
++            (Self::Entering { .. }, FullscreenHideEvent::Show) => {
++                (Self::Entering { hide_after: false }, FullscreenHideAction::None)
++            },
++            (Self::Exiting { .. }, FullscreenHideEvent::Show) => {
++                (Self::Exiting { hide_after: false }, FullscreenHideAction::None)
++            },
++
++            (Self::Windowed | Self::FullScreen, FullscreenHideEvent::WillEnterFullScreen) => {
++                (Self::Entering { hide_after: false }, FullscreenHideAction::None)
++            },
++            (
++                Self::Entering { hide_after } | Self::Exiting { hide_after },
++                FullscreenHideEvent::WillEnterFullScreen,
++            ) => (Self::Entering { hide_after }, FullscreenHideAction::None),
++
++            (Self::Entering { hide_after: true }, FullscreenHideEvent::DidEnterFullScreen) => {
++                (Self::Exiting { hide_after: true }, FullscreenHideAction::ExitFullScreen)
++            },
++            (Self::Exiting { hide_after: true }, FullscreenHideEvent::DidEnterFullScreen) => {
++                // AppKit aborted an exit by re-delivering DidEnterFullScreen: complete the hide
++                // without looping toggleFullScreen:.
++                (Self::FullScreen, FullscreenHideAction::OrderOut)
++            },
++            (
++                Self::Windowed
++                | Self::FullScreen
++                | Self::Entering { hide_after: false }
++                | Self::Exiting { hide_after: false },
++                FullscreenHideEvent::DidEnterFullScreen,
++            ) => (Self::FullScreen, FullscreenHideAction::None),
++
++            (Self::Windowed | Self::FullScreen, FullscreenHideEvent::WillExitFullScreen) => {
++                (Self::Exiting { hide_after: false }, FullscreenHideAction::None)
++            },
++            (
++                Self::Entering { hide_after } | Self::Exiting { hide_after },
++                FullscreenHideEvent::WillExitFullScreen,
++            ) => (Self::Exiting { hide_after }, FullscreenHideAction::None),
++
++            (
++                Self::Entering { hide_after: true } | Self::Exiting { hide_after: true },
++                FullscreenHideEvent::DidExitFullScreen,
++            ) => (Self::Windowed, FullscreenHideAction::OrderOut),
++            (
++                Self::Windowed
++                | Self::FullScreen
++                | Self::Entering { hide_after: false }
++                | Self::Exiting { hide_after: false },
++                FullscreenHideEvent::DidExitFullScreen,
++            ) => (Self::Windowed, FullscreenHideAction::None),
++
++            (
++                Self::Entering { hide_after: true } | Self::Exiting { hide_after: true },
++                FullscreenHideEvent::DidFailToEnterFullScreen,
++            ) => (Self::Windowed, FullscreenHideAction::OrderOut),
++            (
++                Self::Windowed
++                | Self::FullScreen
++                | Self::Entering { hide_after: false }
++                | Self::Exiting { hide_after: false },
++                FullscreenHideEvent::DidFailToEnterFullScreen,
++            ) => (Self::Windowed, FullscreenHideAction::None),
++
++            (
++                Self::Exiting { hide_after: true } | Self::Entering { hide_after: true },
++                FullscreenHideEvent::DidFailToExitFullScreen,
++            ) => (Self::FullScreen, FullscreenHideAction::OrderOut),
++            (
++                Self::Exiting { hide_after: false }
++                | Self::Entering { hide_after: false }
++                | Self::FullScreen,
++                FullscreenHideEvent::DidFailToExitFullScreen,
++            ) => (Self::FullScreen, FullscreenHideAction::None),
++            (Self::Windowed, FullscreenHideEvent::DidFailToExitFullScreen) => {
++                (Self::Windowed, FullscreenHideAction::None)
++            },
++        };
++        *self = next;
++        action
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[test]
++    fn normal_windowed_hide_orders_out_immediately() {
++        let mut state = FullscreenHideState::default();
++        assert_eq!(state, FullscreenHideState::Windowed);
++        assert_eq!(
++            state.step(FullscreenHideEvent::Hide {
++                style_mask_fullscreen: false,
++                simple_fullscreen: false,
++            }),
++            FullscreenHideAction::OrderOut,
++        );
++        assert_eq!(state, FullscreenHideState::Windowed);
++
++        // Simple fullscreen does not own a macOS Space, so it also orders out immediately.
++        assert_eq!(
++            state.step(FullscreenHideEvent::Hide {
++                style_mask_fullscreen: false,
++                simple_fullscreen: true,
++            }),
++            FullscreenHideAction::OrderOut,
++        );
++        assert_eq!(state, FullscreenHideState::Windowed);
++    }
++
++    #[test]
++    fn fullscreen_hide_exits_space_before_ordering_out() {
++        let mut state = FullscreenHideState::Windowed;
++        assert_eq!(
++            state.step(FullscreenHideEvent::WillEnterFullScreen),
++            FullscreenHideAction::None,
++        );
++        assert_eq!(state, FullscreenHideState::Entering { hide_after: false });
++        assert_eq!(
++            state.step(FullscreenHideEvent::DidEnterFullScreen),
++            FullscreenHideAction::None,
++        );
++        assert_eq!(state, FullscreenHideState::FullScreen);
++
++        // Hiding while in native full-screen must exit full-screen first instead of ordering out.
++        assert_eq!(
++            state.step(FullscreenHideEvent::Hide {
++                style_mask_fullscreen: true,
++                simple_fullscreen: false,
++            }),
++            FullscreenHideAction::ExitFullScreen,
++        );
++        assert_eq!(state, FullscreenHideState::Exiting { hide_after: true });
++
++        // Repeated hide while exit is in flight is idempotent (no second toggleFullScreen:).
++        assert_eq!(
++            state.step(FullscreenHideEvent::Hide {
++                style_mask_fullscreen: true,
++                simple_fullscreen: false,
++            }),
++            FullscreenHideAction::None,
++        );
++        assert_eq!(
++            state.step(FullscreenHideEvent::WillExitFullScreen),
++            FullscreenHideAction::None,
++        );
++        assert_eq!(state, FullscreenHideState::Exiting { hide_after: true });
++
++        // Once AppKit finishes exiting full-screen, orderOut: runs on the desktop Space.
++        assert_eq!(
++            state.step(FullscreenHideEvent::DidExitFullScreen),
++            FullscreenHideAction::OrderOut,
++        );
++        assert_eq!(state, FullscreenHideState::Windowed);
++    }
++
++    #[test]
++    fn fullscreen_style_mask_guards_unobserved_fullscreen_and_stale_state() {
++        // Even if state started Windowed, a live NSWindowStyleMask::FullScreen bit defers orderOut:.
++        let mut unobserved = FullscreenHideState::Windowed;
++        assert_eq!(
++            unobserved.step(FullscreenHideEvent::Hide {
++                style_mask_fullscreen: true,
++                simple_fullscreen: false,
++            }),
++            FullscreenHideAction::ExitFullScreen,
++        );
++        assert_eq!(unobserved, FullscreenHideState::Exiting { hide_after: true });
++
++        // Conversely, if state thought FullScreen but styleMask already cleared, orderOut directly
++        // so toggleFullScreen: cannot accidentally re-enter full-screen.
++        let mut stale = FullscreenHideState::FullScreen;
++        assert_eq!(
++            stale.step(FullscreenHideEvent::Hide {
++                style_mask_fullscreen: false,
++                simple_fullscreen: false,
++            }),
++            FullscreenHideAction::OrderOut,
++        );
++        assert_eq!(stale, FullscreenHideState::Windowed);
++    }
++
++    #[test]
++    fn hide_mid_enter_waits_for_entry_then_exits_and_orders_out() {
++        let mut state = FullscreenHideState::Windowed;
++        assert_eq!(
++            state.step(FullscreenHideEvent::WillEnterFullScreen),
++            FullscreenHideAction::None,
++        );
++        assert_eq!(
++            state.step(FullscreenHideEvent::Hide {
++                style_mask_fullscreen: false,
++                simple_fullscreen: false,
++            }),
++            FullscreenHideAction::None,
++        );
++        assert_eq!(state, FullscreenHideState::Entering { hide_after: true });
++
++        // Once entry completes, exit full-screen immediately.
++        assert_eq!(
++            state.step(FullscreenHideEvent::DidEnterFullScreen),
++            FullscreenHideAction::ExitFullScreen,
++        );
++        assert_eq!(state, FullscreenHideState::Exiting { hide_after: true });
++
++        assert_eq!(
++            state.step(FullscreenHideEvent::WillExitFullScreen),
++            FullscreenHideAction::None,
++        );
++        assert_eq!(
++            state.step(FullscreenHideEvent::DidExitFullScreen),
++            FullscreenHideAction::OrderOut,
++        );
++        assert_eq!(state, FullscreenHideState::Windowed);
++    }
++
++    #[test]
++    fn hide_mid_enter_orders_out_when_entry_fails() {
++        let mut state = FullscreenHideState::Windowed;
++        assert_eq!(
++            state.step(FullscreenHideEvent::WillEnterFullScreen),
++            FullscreenHideAction::None,
++        );
++        assert_eq!(
++            state.step(FullscreenHideEvent::Hide {
++                style_mask_fullscreen: false,
++                simple_fullscreen: false,
++            }),
++            FullscreenHideAction::None,
++        );
++        assert_eq!(
++            state.step(FullscreenHideEvent::DidFailToEnterFullScreen),
++            FullscreenHideAction::OrderOut,
++        );
++        assert_eq!(state, FullscreenHideState::Windowed);
++    }
++
++    #[test]
++    fn hide_while_already_exiting_waits_without_retoggling() {
++        let mut state = FullscreenHideState::FullScreen;
++        assert_eq!(
++            state.step(FullscreenHideEvent::WillExitFullScreen),
++            FullscreenHideAction::None,
++        );
++        assert_eq!(state, FullscreenHideState::Exiting { hide_after: false });
++
++        assert_eq!(
++            state.step(FullscreenHideEvent::Hide {
++                style_mask_fullscreen: true,
++                simple_fullscreen: false,
++            }),
++            FullscreenHideAction::None,
++        );
++        assert_eq!(state, FullscreenHideState::Exiting { hide_after: true });
++
++        assert_eq!(
++            state.step(FullscreenHideEvent::DidExitFullScreen),
++            FullscreenHideAction::OrderOut,
++        );
++        assert_eq!(state, FullscreenHideState::Windowed);
++    }
++
++    #[test]
++    fn show_cancels_pending_hide_mid_exit_and_mid_enter() {
++        // Cancel mid-exit: DidExitFullScreen lands visibly on desktop Space without orderOut:.
++        let mut exiting = FullscreenHideState::FullScreen;
++        assert_eq!(
++            exiting.step(FullscreenHideEvent::Hide {
++                style_mask_fullscreen: true,
++                simple_fullscreen: false,
++            }),
++            FullscreenHideAction::ExitFullScreen,
++        );
++        assert_eq!(
++            exiting.step(FullscreenHideEvent::WillExitFullScreen),
++            FullscreenHideAction::None,
++        );
++        assert_eq!(exiting.step(FullscreenHideEvent::Show), FullscreenHideAction::None);
++        assert_eq!(exiting, FullscreenHideState::Exiting { hide_after: false });
++        assert_eq!(
++            exiting.step(FullscreenHideEvent::DidExitFullScreen),
++            FullscreenHideAction::None,
++        );
++        assert_eq!(exiting, FullscreenHideState::Windowed);
++
++        // Cancel mid-enter: DidEnterFullScreen stays in full-screen without exiting.
++        let mut entering = FullscreenHideState::Windowed;
++        assert_eq!(
++            entering.step(FullscreenHideEvent::WillEnterFullScreen),
++            FullscreenHideAction::None,
++        );
++        assert_eq!(
++            entering.step(FullscreenHideEvent::Hide {
++                style_mask_fullscreen: false,
++                simple_fullscreen: false,
++            }),
++            FullscreenHideAction::None,
++        );
++        assert_eq!(entering.step(FullscreenHideEvent::Show), FullscreenHideAction::None);
++        assert_eq!(entering, FullscreenHideState::Entering { hide_after: false });
++        assert_eq!(
++            entering.step(FullscreenHideEvent::DidEnterFullScreen),
++            FullscreenHideAction::None,
++        );
++        assert_eq!(entering, FullscreenHideState::FullScreen);
++    }
++
++    #[test]
++    fn did_fail_to_exit_fullscreen_falls_back_without_wedging() {
++        // Pending hide falls back to OrderOut once so the window does not stay wedged visible.
++        let mut pending = FullscreenHideState::FullScreen;
++        assert_eq!(
++            pending.step(FullscreenHideEvent::Hide {
++                style_mask_fullscreen: true,
++                simple_fullscreen: false,
++            }),
++            FullscreenHideAction::ExitFullScreen,
++        );
++        assert_eq!(
++            pending.step(FullscreenHideEvent::WillExitFullScreen),
++            FullscreenHideAction::None,
++        );
++        assert_eq!(
++            pending.step(FullscreenHideEvent::DidFailToExitFullScreen),
++            FullscreenHideAction::OrderOut,
++        );
++        assert_eq!(pending, FullscreenHideState::FullScreen);
++
++        // Subsequent fail notification does not double-order-out.
++        assert_eq!(
++            pending.step(FullscreenHideEvent::DidFailToExitFullScreen),
++            FullscreenHideAction::None,
++        );
++
++        // Cancelled pending hide stays visible in FullScreen when exit fails.
++        let mut cancelled = FullscreenHideState::FullScreen;
++        assert_eq!(
++            cancelled.step(FullscreenHideEvent::Hide {
++                style_mask_fullscreen: true,
++                simple_fullscreen: false,
++            }),
++            FullscreenHideAction::ExitFullScreen,
++        );
++        assert_eq!(cancelled.step(FullscreenHideEvent::Show), FullscreenHideAction::None);
++        assert_eq!(
++            cancelled.step(FullscreenHideEvent::DidFailToExitFullScreen),
++            FullscreenHideAction::None,
++        );
++        assert_eq!(cancelled, FullscreenHideState::FullScreen);
++
++        // Aborted exit delivering DidEnterFullScreen completes the pending hide without looping.
++        let mut aborted = FullscreenHideState::FullScreen;
++        assert_eq!(
++            aborted.step(FullscreenHideEvent::Hide {
++                style_mask_fullscreen: true,
++                simple_fullscreen: false,
++            }),
++            FullscreenHideAction::ExitFullScreen,
++        );
++        assert_eq!(
++            aborted.step(FullscreenHideEvent::DidEnterFullScreen),
++            FullscreenHideAction::OrderOut,
++        );
++        assert_eq!(aborted, FullscreenHideState::FullScreen);
++        assert_eq!(
++            aborted.step(FullscreenHideEvent::DidFailToExitFullScreen),
++            FullscreenHideAction::None,
++        );
++    }
++}
+diff --git a/src/platform_impl/macos/mod.rs b/src/platform_impl/macos/mod.rs
+index 40584499b6..1f987ad785 100644
+--- a/src/platform_impl/macos/mod.rs
++++ b/src/platform_impl/macos/mod.rs
+@@ -8,6 +8,7 @@ mod event;
+ mod event_handler;
+ mod event_loop;
+ mod ffi;
++mod fullscreen_hide;
+ pub(crate) mod ime_text;
+ pub(crate) mod menu;
+ mod monitor;
+diff --git a/src/platform_impl/macos/window_delegate.rs b/src/platform_impl/macos/window_delegate.rs
+index 1da00acd28..0439de0070 100644
+--- a/src/platform_impl/macos/window_delegate.rs
++++ b/src/platform_impl/macos/window_delegate.rs
+@@ -28,6 +28,7 @@ use tracing::{trace, warn};
+
+ use super::app_state::ApplicationDelegate;
+ use super::cursor::cursor_from_icon;
++use super::fullscreen_hide::{FullscreenHideAction, FullscreenHideEvent, FullscreenHideState};
+ use super::monitor::{self, flip_window_screen_coordinates, get_display_id};
+ use super::observer::RunLoop;
+ use super::view::WinitView;
+@@ -119,6 +120,9 @@ pub(crate) struct State {
+     // or windowWillExitFullScreen and windowDidExitFullScreen.
+     // We must not toggle fullscreen when this is true.
+     in_fullscreen_transition: Cell<bool>,
++    // Tracks native full-screen transition state and defers `orderOut:` until exit finishes
++    // so hiding a full-screen window does not strand an empty macOS Space.
++    fullscreen_hide: Cell<FullscreenHideState>,
+     standard_frame: Cell<Option<NSRect>>,
+     is_simple_fullscreen: Cell<bool>,
+     saved_style: Cell<Option<NSWindowStyleMask>>,
+@@ -151,6 +155,7 @@ declare_class!(
+         #[method(windowWillClose:)]
+         fn window_will_close(&self, _: Option<&AnyObject>) {
+             trace_scope!("windowWillClose:");
++            self.ivars().fullscreen_hide.set(FullscreenHideState::Windowed);
+             // `setDelegate:` retains the previous value and then autoreleases it
+             autoreleasepool(|_| {
+                 // Since El Capitan, we need to be careful that delegate methods can't
+@@ -251,6 +256,8 @@ declare_class!(
+                 },
+             }
+             self.ivars().in_fullscreen_transition.set(true);
++            let action = self.step_fullscreen_hide(FullscreenHideEvent::WillEnterFullScreen);
++            self.apply_fullscreen_hide_action(action);
+         }
+
+         /// Invoked when before exit fullscreen
+@@ -259,6 +266,8 @@ declare_class!(
+             trace_scope!("windowWillExitFullScreen:");
+
+             self.ivars().in_fullscreen_transition.set(true);
++            let action = self.step_fullscreen_hide(FullscreenHideEvent::WillExitFullScreen);
++            self.apply_fullscreen_hide_action(action);
+         }
+
+         #[method(window:willUseFullScreenPresentationOptions:)]
+@@ -293,6 +302,12 @@ declare_class!(
+             trace_scope!("windowDidEnterFullScreen:");
+             self.ivars().initial_fullscreen.set(false);
+             self.ivars().in_fullscreen_transition.set(false);
++            let action = self.step_fullscreen_hide(FullscreenHideEvent::DidEnterFullScreen);
++            if action != FullscreenHideAction::None {
++                self.ivars().target_fullscreen.replace(None);
++                self.apply_fullscreen_hide_action(action);
++                return;
++            }
+             if let Some(target_fullscreen) = self.ivars().target_fullscreen.take() {
+                 self.set_fullscreen(target_fullscreen);
+             }
+@@ -305,6 +320,12 @@ declare_class!(
+
+             self.restore_state_from_fullscreen();
+             self.ivars().in_fullscreen_transition.set(false);
++            let action = self.step_fullscreen_hide(FullscreenHideEvent::DidExitFullScreen);
++            if action != FullscreenHideAction::None {
++                self.ivars().target_fullscreen.replace(None);
++                self.apply_fullscreen_hide_action(action);
++                return;
++            }
+             if let Some(target_fullscreen) = self.ivars().target_fullscreen.take() {
+                 self.set_fullscreen(target_fullscreen);
+             }
+@@ -331,6 +352,13 @@ declare_class!(
+             trace_scope!("windowDidFailToEnterFullScreen:");
+             self.ivars().in_fullscreen_transition.set(false);
+             self.ivars().target_fullscreen.replace(None);
++            let action = self.step_fullscreen_hide(FullscreenHideEvent::DidFailToEnterFullScreen);
++            if action != FullscreenHideAction::None {
++                self.ivars().initial_fullscreen.set(false);
++                self.restore_state_from_fullscreen();
++                self.apply_fullscreen_hide_action(action);
++                return;
++            }
+             if self.ivars().initial_fullscreen.get() {
+                 unsafe {
+                     self.window().performSelector_withObject_afterDelay(
+@@ -344,6 +372,24 @@ declare_class!(
+             }
+         }
+
++        /// Invoked when fail to exit fullscreen
++        #[method(windowDidFailToExitFullScreen:)]
++        fn window_did_fail_to_exit_fullscreen(&self, _: Option<&AnyObject>) {
++            trace_scope!("windowDidFailToExitFullScreen:");
++            self.ivars().in_fullscreen_transition.set(false);
++            self.ivars().target_fullscreen.replace(None);
++            let needs_fullscreen_sync =
++                self.window().styleMask().contains(NSWindowStyleMask::FullScreen)
++                    && self.ivars().fullscreen.borrow().is_none();
++            if needs_fullscreen_sync {
++                let current_monitor = self.current_monitor_inner();
++                *self.ivars().fullscreen.borrow_mut() =
++                    Some(Fullscreen::Borderless(current_monitor));
++            }
++            let action = self.step_fullscreen_hide(FullscreenHideEvent::DidFailToExitFullScreen);
++            self.apply_fullscreen_hide_action(action);
++        }
++
+         // Invoked when the occlusion state of the window changes
+         #[method(windowDidChangeOcclusionState:)]
+         fn window_did_change_occlusion_state(&self, _: Option<&AnyObject>) {
+@@ -731,6 +777,7 @@ impl WindowDelegate {
+             fullscreen: RefCell::new(None),
+             target_fullscreen: RefCell::new(None),
+             in_fullscreen_transition: Cell::new(false),
++            fullscreen_hide: Cell::new(FullscreenHideState::Windowed),
+             standard_frame: Cell::new(None),
+             is_simple_fullscreen: Cell::new(false),
+             saved_style: Cell::new(None),
+@@ -910,10 +957,54 @@ impl WindowDelegate {
+         }
+     }
+
++    fn step_fullscreen_hide(&self, event: FullscreenHideEvent) -> FullscreenHideAction {
++        let mut state = self.ivars().fullscreen_hide.get();
++        let action = state.step(event);
++        self.ivars().fullscreen_hide.set(state);
++        action
++    }
++
++    fn apply_fullscreen_hide_action(&self, action: FullscreenHideAction) {
++        match action {
++            FullscreenHideAction::None => {},
++            FullscreenHideAction::OrderOut => self.window().orderOut(None),
++            FullscreenHideAction::ExitFullScreen => {
++                self.ivars().initial_fullscreen.set(false);
++                self.ivars().target_fullscreen.replace(None);
++                let has_winit_fullscreen = self.ivars().fullscreen.borrow().is_some();
++                if has_winit_fullscreen {
++                    self.set_fullscreen(None);
++                } else {
++                    self.window().setLevel(ffi::kCGNormalWindowLevel as NSWindowLevel);
++                    self.window().toggleFullScreen(None);
++                }
++            },
++        }
++    }
++
++    pub fn cancel_pending_hide(&self) {
++        let action = self.step_fullscreen_hide(FullscreenHideEvent::Show);
++        self.apply_fullscreen_hide_action(action);
++    }
++
+     pub fn set_visible(&self, visible: bool) {
+         match visible {
+-            true => self.window().makeKeyAndOrderFront(None),
+-            false => self.window().orderOut(None),
++            true => {
++                self.cancel_pending_hide();
++                self.window().makeKeyAndOrderFront(None);
++            },
++            false => {
++                self.ivars().initial_fullscreen.set(false);
++                self.ivars().target_fullscreen.replace(None);
++                let style_mask_fullscreen =
++                    self.window().styleMask().contains(NSWindowStyleMask::FullScreen);
++                let simple_fullscreen = self.ivars().is_simple_fullscreen.get();
++                let action = self.step_fullscreen_hide(FullscreenHideEvent::Hide {
++                    style_mask_fullscreen,
++                    simple_fullscreen,
++                });
++                self.apply_fullscreen_hide_action(action);
++            },
+         }
+     }
+
+diff --git a/src/platform_impl/mod.rs b/src/platform_impl/mod.rs
+index 3117be4ff3..f370f5a4d8 100644
+--- a/src/platform_impl/mod.rs
++++ b/src/platform_impl/mod.rs
+@@ -12,6 +12,9 @@ mod macos;
+ #[cfg(any(macos_platform, test))]
+ pub(crate) mod macos_ime;
+ #[cfg(all(test, not(macos_platform)))]
++#[path = "macos/fullscreen_hide.rs"]
++mod macos_fullscreen_hide_tests;
++#[cfg(all(test, not(macos_platform)))]
+ #[path = "macos/swipe.rs"]
+ mod macos_swipe_tests;
+ #[cfg(orbital_platform)]
