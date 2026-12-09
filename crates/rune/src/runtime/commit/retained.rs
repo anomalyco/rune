@@ -12,8 +12,10 @@ use super::*;
 
 mod eligibility;
 use eligibility::{
-    arr_close, el_splice_blocker, has_definite_size, move_slice_preserving_inputs,
-    node_subtree_spliceable, path_eq_or_under, rect_close, repair_child_keys,
+    UntouchedScan, arr_close, el_splice_blocker, has_definite_size,
+    is_independent_subtree_container, mark_plans_dirty_to_root, move_slice_preserving_inputs,
+    node_has_external_layout_dep, node_subtree_spliceable, path_eq_or_under, rect_close,
+    repair_child_keys,
 };
 
 /// Maximum direct children of spine ancestors whose rects are checked individually after a splice.
@@ -33,12 +35,14 @@ pub(in crate::runtime) enum SpliceOutcome {
     Fallback,
 }
 
-struct SplicePlan {
+pub(super) struct SplicePlan {
     id: u64,
     path: String,
     old_idx: usize,
     subtree_end: usize,
-    new_idx: usize,
+    pub(super) new_idx: usize,
+    pub(super) new_subtree_end: usize,
+    pub(super) dirty: bool,
     provided: Option<Rc<cx::provided::ScopeNode>>,
     builder: RetainedBuilderFn,
     child: Option<El>,
@@ -316,6 +320,8 @@ impl Measurement<'_> {
                 old_idx,
                 subtree_end,
                 new_idx: 0,
+                new_subtree_end: 0,
+                dirty: false,
                 provided: entry.provided.clone(),
                 builder: entry.builder.clone(),
                 child: None,
@@ -472,7 +478,14 @@ impl Measurement<'_> {
         }
 
         let scale = self.env.scale;
+        let prev_text_epoch = text.text_epoch();
+        text.sync_external_fonts();
+        let text_epoch = text.text_epoch();
         let mut taffy = std::mem::replace(self.layout, LayoutEngine::with_capacity(0));
+        let mut can_subtree = taffy.supports_subtree_layout()
+            && !self.content_sizing.fits_any()
+            && text_epoch == prev_text_epoch;
+        let mut scan = UntouchedScan::new(text_epoch, scale.to_bits());
         taffy.begin_commit();
         let mut nodes = std::mem::take(self.spare_nodes);
         nodes.clear();
@@ -586,12 +599,17 @@ impl Measurement<'_> {
                     kid_dirty,
                 );
                 debug_assert_eq!(synced_slot, container_taffy);
-                if dirty {
-                    taffy.mark_dirty_and_ancestors(
-                        container_taffy,
-                        std::iter::successors(nodes[new_container_idx].parent(), |&p| nodes[p].parent())
-                            .map(|p| nodes[p].taffy),
-                    );
+                plan.dirty = dirty;
+                plan.new_subtree_end = nodes.len();
+                if can_subtree {
+                    for n in &nodes[(new_container_idx + 1)..plan.new_subtree_end] {
+                        if node_has_external_layout_dep(n)
+                            || n.text_spec().is_some_and(|t| t.cold.trailing_last_line.is_some())
+                        {
+                            can_subtree = false;
+                            break;
+                        }
+                    }
                 }
                 old_idx = plan.subtree_end;
             } else if on_spine[old_idx] {
@@ -603,6 +621,7 @@ impl Measurement<'_> {
                     &mut old_to_new,
                     &mut taffy,
                     &mut reused,
+                    &mut scan,
                 );
                 old_idx += 1;
             } else {
@@ -626,6 +645,7 @@ impl Measurement<'_> {
                     &mut old_to_new,
                     &mut taffy,
                     &mut reused,
+                    &mut scan,
                 );
                 old_idx = sub_end;
             }
@@ -640,8 +660,36 @@ impl Measurement<'_> {
 
         taffy.finish_flatten();
         let root_id = nodes[0].taffy;
-        let (layout, mut nodes, above_fit_styles) =
-            self.solve(text, taffy, root_id, nodes, &reused);
+        let can_subtree = can_subtree
+            && !scan.has_external_dep
+            && plans
+                .iter()
+                .all(|p| is_independent_subtree_container(&taffy, &nodes, p.new_idx));
+        let (layout, mut nodes, above_fit_styles) = if can_subtree
+            && self.try_solve_retained_subtrees(
+                text,
+                &mut taffy,
+                &mut nodes,
+                &plans,
+                &reused,
+                &scan,
+                text_epoch,
+            )
+        {
+            (taffy, nodes, Vec::new())
+        } else {
+            mark_plans_dirty_to_root(&mut taffy, &nodes, &plans, can_subtree);
+            if text.text_epoch() != text_epoch {
+                for n in nodes.iter().filter(|n| n.text().is_some()) {
+                    taffy.mark_dirty_and_ancestors(
+                        n.taffy,
+                        std::iter::successors(n.parent(), |&p| nodes[p].parent())
+                            .map(|p| nodes[p].taffy),
+                    );
+                }
+            }
+            self.solve(text, taffy, root_id, nodes, &reused)
+        };
 
         let mut bounds_ok = !too_many_siblings
             || plans
@@ -676,6 +724,10 @@ impl Measurement<'_> {
         }
 
         if !bounds_ok {
+            let mut layout = layout;
+            if can_subtree {
+                mark_plans_dirty_to_root(&mut layout, &nodes, &plans, true);
+            }
             memo_reuse::restore_moved_nodes(self.nodes, &mut nodes, &reused);
             self.node_index.rebuild(self.nodes.len());
             for (i, n) in self.nodes.iter().enumerate() {
@@ -730,3 +782,6 @@ impl Measurement<'_> {
         })
     }
 }
+
+#[cfg(test)]
+mod subtree_layout_tests;

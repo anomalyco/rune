@@ -1,0 +1,549 @@
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+use crate::{
+    Color, Cx, Direction, El, Env, RetainedFallbackReason, RetainedRegion, Runtime, TextEdit,
+    TextStyle, col, el, row, text, text_input,
+};
+
+const DT: f64 = 1.0 / 60.0;
+
+fn assert_layout_parity<S: 'static>(rt_iso: &Runtime<S>, rt_full: &Runtime<S>, label: &str) {
+    let iso_nodes = &rt_iso.core().tree.nodes;
+    let full_nodes = &rt_full.core().tree.nodes;
+    assert_eq!(
+        iso_nodes.len(),
+        full_nodes.len(),
+        "{label}: node count mismatch ({} vs {})",
+        iso_nodes.len(),
+        full_nodes.len()
+    );
+    for (i, (a, b)) in iso_nodes.iter().zip(full_nodes.iter()).enumerate() {
+        assert_eq!(a.path.as_str(), b.path.as_str(), "{label}: path mismatch at node {i}");
+        assert_eq!(
+            [a.local.x.to_bits(), a.local.y.to_bits(), a.local.w.to_bits(), a.local.h.to_bits()],
+            [b.local.x.to_bits(), b.local.y.to_bits(), b.local.w.to_bits(), b.local.h.to_bits()],
+            "{label}: local rect mismatch at node {i} ({:?}): {:?} vs {:?}",
+            a.path.as_str(),
+            a.local,
+            b.local,
+        );
+        assert_eq!(
+            a.target.map(f32::to_bits),
+            b.target.map(f32::to_bits),
+            "{label}: target rect mismatch at node {i} ({:?}): {:?} vs {:?}",
+            a.path.as_str(),
+            a.target,
+            b.target,
+        );
+        assert_eq!(
+            a.inset.map(f32::to_bits),
+            b.inset.map(f32::to_bits),
+            "{label}: inset mismatch at node {i} ({:?}): {:?} vs {:?}",
+            a.path.as_str(),
+            a.inset,
+            b.inset,
+        );
+        assert_eq!(
+            a.text_layout().is_some(),
+            b.text_layout().is_some(),
+            "{label}: text_layout presence mismatch at node {i} ({:?})",
+            a.path.as_str(),
+        );
+    }
+
+    let iso_els = rt_iso.elements();
+    let full_els = rt_full.elements();
+    assert_eq!(iso_els.len(), full_els.len(), "{label}: element info count mismatch");
+    for (i, (a, b)) in iso_els.iter().zip(full_els.iter()).enumerate() {
+        assert_eq!(a.path, b.path, "{label}: element path mismatch at {i}");
+        assert_eq!(a.key, b.key, "{label}: element key mismatch at {i}");
+        assert_eq!(a.text, b.text, "{label}: element text mismatch at {i}");
+        assert_eq!(
+            a.rect.map(f32::to_bits),
+            b.rect.map(f32::to_bits),
+            "{label}: element rect mismatch at {i} ({:?})",
+            a.path,
+        );
+        assert_eq!(
+            a.target.map(f32::to_bits),
+            b.target.map(f32::to_bits),
+            "{label}: element target mismatch at {i} ({:?})",
+            a.path,
+        );
+    }
+}
+
+#[test]
+fn definite_size_retained_splice_uses_subtree_layout_and_matches_root_solve_bit_for_bit() {
+    struct State {
+        phase: u8,
+        region: RetainedRegion,
+        edit: TextEdit,
+        root_views: Arc<AtomicUsize>,
+    }
+
+    fn view(s: &State, _: &mut Cx<State>) -> El {
+        s.root_views.fetch_add(1, Ordering::Relaxed);
+        let status = s
+            .region
+            .view("status", |s: &State, _| match s.phase {
+                0 => row()
+                    .key("body")
+                    .w_full()
+                    .h_full()
+                    .gap(6.0)
+                    .child(text("Idle").key("lbl").font(TextStyle::new(13.0, 400.0)).color(Color::WHITE)),
+                1 => row()
+                    .key("body")
+                    .w_full()
+                    .h_full()
+                    .gap(8.0)
+                    .child(el().key("dot").size(10.0, 10.0).fill(Color::WHITE))
+                    .child(
+                        text("Running multi-badge status check")
+                            .key("lbl")
+                            .font(TextStyle::new(13.0, 400.0))
+                            .color(Color::WHITE)
+                            .wrap(),
+                    )
+                    .child(el().key("badge").size(44.0, 18.0).fill(Color::WHITE)),
+                _ => col()
+                    .key("body")
+                    .w_full()
+                    .h_full()
+                    .gap(2.0)
+                    .child(text("Done").key("lbl").font(TextStyle::new(12.0, 400.0)).color(Color::WHITE))
+                    .child(el().key("bar").w_full().h(6.0).fill(Color::WHITE)),
+            })
+            .size(320.0, 44.0)
+            .padding(6.0)
+            .border(1.0, Color::WHITE);
+
+        let mut list = col()
+            .size(400.0, 800.0)
+            .child(status)
+            .child(
+                text_input(&s.edit, TextStyle::new(14.0, 400.0))
+                    .key("composer")
+                    .size(320.0, 32.0)
+                    .on_edit(|s: &mut State| &mut s.edit),
+            );
+        for i in 0..500 {
+            list = list.child(
+                row()
+                    .key(format!("row-{i}"))
+                    .size(320.0, 12.0)
+                    .child(el().key(format!("cell-{i}")).size(12.0, 10.0).fill(Color::WHITE)),
+            );
+        }
+        list
+    }
+
+    let make = || {
+        let views = Arc::new(AtomicUsize::new(0));
+        let mut rt = Runtime::new(
+            State {
+                phase: 0,
+                region: RetainedRegion::new(),
+                edit: TextEdit::new("unchanged sibling input"),
+                root_views: Arc::clone(&views),
+            },
+            view,
+            (400.0, 800.0),
+            Env::new(true, 1.0),
+        );
+        rt.frame(0.0);
+        (rt, views)
+    };
+
+    let (mut rt_iso, views_iso) = make();
+    let (mut rt_full, _) = make();
+    assert!(rt_iso.core().tree.nodes.len() > 1000, "test view must exceed 1,000 nodes");
+    assert_layout_parity(&rt_iso, &rt_full, "initial");
+
+    for phase in [1u8, 2, 0] {
+        rt_iso.stats.layout_nodes = 0;
+        rt_iso.update_retained(|s, tx| {
+            s.phase = phase;
+            tx.instant();
+            s.region.invalidate();
+        });
+        rt_full.update(|s, tx| {
+            s.phase = phase;
+            tx.instant();
+        });
+        rt_iso.frame(DT);
+        rt_full.frame(DT);
+
+        assert_eq!(views_iso.load(Ordering::Relaxed), 1, "phase {phase}: root view must not re-run");
+        assert_eq!(rt_iso.retained_stats().fallbacks, 0, "phase {phase}: no fallback expected");
+        if rt_iso.core().commit.layout.supports_subtree_layout() {
+            let last_computed = rt_iso.core().commit.layout.last_computed_nodes();
+            assert!(
+                last_computed > 0 && last_computed <= 24,
+                "phase {phase}: expected subtree-bounded last_computed_nodes, got {last_computed} of {}",
+                rt_iso.core().tree.nodes.len()
+            );
+            assert_eq!(
+                rt_iso.stats.layout_nodes, last_computed,
+                "phase {phase}: stats.layout_nodes must report subtree computed nodes"
+            );
+        }
+        assert_layout_parity(&rt_iso, &rt_full, &format!("phase {phase}"));
+    }
+
+    // Subsequent viewport relayout must stay 100% consistent with full rebuild after subtree splices.
+    rt_iso.set_viewport((460.0, 840.0), 1.0);
+    rt_full.set_viewport((460.0, 840.0), 1.0);
+    rt_iso.frame(DT);
+    rt_full.frame(DT);
+    assert_layout_parity(&rt_iso, &rt_full, "post-splice relayout");
+}
+
+#[test]
+fn multiple_definite_retained_regions_including_rtl_splice_via_subtree_layout() {
+    struct State {
+        step: u8,
+        left: RetainedRegion,
+        right: RetainedRegion,
+        root_views: Arc<AtomicUsize>,
+    }
+
+    fn view(s: &State, _: &mut Cx<State>) -> El {
+        s.root_views.fetch_add(1, Ordering::Relaxed);
+        let left_box = s
+            .left
+            .view("left", |s: &State, _| {
+                row()
+                    .key("l-body")
+                    .w_full()
+                    .h_full()
+                    .gap(4.0)
+                    .child(el().key("l-a").size(20.0 + f32::from(s.step) * 10.0, 16.0).fill(Color::WHITE))
+                    .child(text(format!("L{}", s.step)).key("l-txt").font(TextStyle::new(12.0, 400.0)).color(Color::WHITE))
+            })
+            .size(160.0, 36.0)
+            .padding(4.0);
+
+        let right_box = s
+            .right
+            .view("right", |s: &State, _| {
+                row()
+                    .key("r-body")
+                    .w_full()
+                    .h_full()
+                    .gap(6.0)
+                    .child(el().key("r-a").size(16.0 + f32::from(s.step) * 8.0, 14.0).fill(Color::WHITE))
+                    .child(text(format!("R{}", s.step)).key("r-txt").font(TextStyle::new(12.0, 400.0)).color(Color::WHITE))
+            })
+            .size(160.0, 36.0)
+            .padding(4.0)
+            .dir(Direction::Rtl);
+
+        let mut root = col()
+            .size(400.0, 600.0)
+            .child(row().key("header").size(400.0, 44.0).gap(12.0).child(left_box).child(right_box));
+        for i in 0..300 {
+            root = root.child(
+                row()
+                    .key(format!("s-{i}"))
+                    .size(300.0, 10.0)
+                    .child(el().key(format!("sc-{i}")).size(10.0, 8.0).fill(Color::WHITE)),
+            );
+        }
+        root
+    }
+
+    let make = || {
+        let views = Arc::new(AtomicUsize::new(0));
+        let mut rt = Runtime::new(
+            State {
+                step: 0,
+                left: RetainedRegion::new(),
+                right: RetainedRegion::new(),
+                root_views: Arc::clone(&views),
+            },
+            view,
+            (400.0, 600.0),
+            Env::new(true, 1.0),
+        );
+        rt.frame(0.0);
+        (rt, views)
+    };
+
+    let (mut rt_iso, views_iso) = make();
+    let (mut rt_full, _) = make();
+
+    rt_iso.stats.layout_nodes = 0;
+    rt_iso.update_retained(|s, tx| {
+        s.step = 2;
+        tx.instant();
+        s.left.invalidate();
+        s.right.invalidate();
+    });
+    rt_full.update(|s, tx| {
+        s.step = 2;
+        tx.instant();
+    });
+    rt_iso.frame(DT);
+    rt_full.frame(DT);
+
+    assert_eq!(views_iso.load(Ordering::Relaxed), 1);
+    assert_eq!(rt_iso.retained_stats().splices, 1);
+    assert_eq!(rt_iso.retained_stats().regions_rebuilt, 2);
+    assert_eq!(rt_iso.retained_stats().fallbacks, 0);
+    if rt_iso.core().commit.layout.supports_subtree_layout() {
+        assert!(
+            rt_iso.stats.layout_nodes > 0 && rt_iso.stats.layout_nodes <= 32,
+            "expected two small subtrees solved, got {} of {}",
+            rt_iso.stats.layout_nodes,
+            rt_iso.core().tree.nodes.len()
+        );
+        assert!(
+            rt_iso.core().commit.layout.last_computed_nodes() <= 16,
+            "last_computed_nodes must reflect single subtree, got {}",
+            rt_iso.core().commit.layout.last_computed_nodes()
+        );
+    }
+    assert_layout_parity(&rt_iso, &rt_full, "dual definite + RTL");
+}
+
+#[test]
+fn non_definite_percentage_and_shrink_containers_fall_back_to_root_solve_safely() {
+    #[derive(Clone, Copy)]
+    enum ContainerMode {
+        ShrinkWrapAutoHeight,
+        PercentageWidth,
+        FlexShrinkNarrowParent,
+    }
+
+    struct State {
+        mode: ContainerMode,
+        child_w: f32,
+        child_h: f32,
+        region: RetainedRegion,
+    }
+
+    fn view(s: &State, _: &mut Cx<State>) -> El {
+        let host = s.region.view("host", |s: &State, _| {
+            el().key("inner").size(s.child_w, s.child_h).fill(Color::WHITE)
+        });
+        let styled_host = match s.mode {
+            ContainerMode::ShrinkWrapAutoHeight => host.w(300.0),
+            ContainerMode::PercentageWidth => host.w_full().h(40.0),
+            ContainerMode::FlexShrinkNarrowParent => host.size(200.0, 60.0).shrink(),
+        };
+        let top = match s.mode {
+            ContainerMode::FlexShrinkNarrowParent => col().key("short").size(200.0, 40.0).child(styled_host),
+            _ => styled_host,
+        };
+        let mut root = col().size(400.0, 400.0).child(top);
+        for i in 0..80 {
+            root = root.child(el().key(format!("sib-{i}")).size(200.0, 10.0).fill(Color::WHITE));
+        }
+        root
+    }
+
+    for (label, mode, init_w, init_h, next_w, next_h, expect_fallback) in [
+        ("shrink-wrap same height", ContainerMode::ShrinkWrapAutoHeight, 120.0, 30.0, 180.0, 30.0, false),
+        ("shrink-wrap grows", ContainerMode::ShrinkWrapAutoHeight, 120.0, 30.0, 120.0, 64.0, true),
+        ("percentage width", ContainerMode::PercentageWidth, 120.0, 20.0, 220.0, 24.0, false),
+        ("flex-shrink short column", ContainerMode::FlexShrinkNarrowParent, 200.0, 60.0, 200.0, 20.0, true),
+    ] {
+        let make = || {
+            let mut rt = Runtime::new(
+                State {
+                    mode,
+                    child_w: init_w,
+                    child_h: init_h,
+                    region: RetainedRegion::new(),
+                },
+                view,
+                (400.0, 400.0),
+                Env::new(true, 1.0),
+            );
+            rt.frame(0.0);
+            rt
+        };
+        let mut rt_iso = make();
+        let mut rt_full = make();
+
+        rt_iso.stats.layout_nodes = 0;
+        rt_iso.update_retained(|s, tx| {
+            s.child_w = next_w;
+            s.child_h = next_h;
+            tx.instant();
+            s.region.invalidate();
+        });
+        rt_full.update(|s, tx| {
+            s.child_w = next_w;
+            s.child_h = next_h;
+            tx.instant();
+        });
+        rt_iso.frame(DT);
+        rt_full.frame(DT);
+
+        assert_eq!(
+            rt_iso.stats.layout_nodes,
+            rt_iso.core().tree.nodes.len(),
+            "{label}: non-independent container must run full root solve"
+        );
+        if expect_fallback {
+            assert_eq!(
+                rt_iso.retained_stats().last_fallback,
+                Some(RetainedFallbackReason::LayoutBoundsChanged),
+                "{label}: box shift must trigger LayoutBoundsChanged fallback"
+            );
+        } else {
+            assert_eq!(rt_iso.retained_stats().splices, 1, "{label}: splice should commit");
+        }
+        assert_layout_parity(&rt_iso, &rt_full, label);
+    }
+}
+
+#[test]
+fn baseline_ancestor_and_external_above_span_y_aspect_fit_fall_back_to_root_solve() {
+    // 1. `items_baseline` ancestor: changing text font size inside a fixed-size RetainedRegion
+    // shifts the container's first baseline and moves its sibling text in the baseline row.
+    {
+        struct BaselineState {
+            big: bool,
+            region: RetainedRegion,
+        }
+        fn baseline_view(s: &BaselineState, _: &mut Cx<BaselineState>) -> El {
+            let mut root = col().size(400.0, 300.0).child(
+                row()
+                    .key("base-row")
+                    .size(400.0, 64.0)
+                    .items_baseline()
+                    .child(
+                        s.region
+                            .view("base-region", |s: &BaselineState, _| {
+                                let size = if s.big { 28.0 } else { 12.0 };
+                                text("Alpha").key("reg-txt").font(TextStyle::new(size, 400.0)).color(Color::WHITE)
+                            })
+                            .size(160.0, 48.0),
+                    )
+                    .child(
+                        text("Sibling")
+                            .key("sib-txt")
+                            .font(TextStyle::new(14.0, 400.0))
+                            .color(Color::WHITE),
+                    ),
+            );
+            for i in 0..60 {
+                root = root.child(el().key(format!("b-{i}")).size(100.0, 6.0).fill(Color::WHITE));
+            }
+            root
+        }
+
+        let make = || {
+            let mut rt = Runtime::new(
+                BaselineState { big: false, region: RetainedRegion::new() },
+                baseline_view,
+                (400.0, 300.0),
+                Env::new(true, 1.0),
+            );
+            rt.frame(0.0);
+            rt
+        };
+        let mut rt_iso = make();
+        let mut rt_full = make();
+        rt_iso.update_retained(|s, tx| {
+            s.big = true;
+            tx.instant();
+            s.region.invalidate();
+        });
+        rt_full.update(|s, tx| {
+            s.big = true;
+            tx.instant();
+        });
+        rt_iso.frame(DT);
+        rt_full.frame(DT);
+        assert_eq!(rt_iso.stats.layout_nodes, rt_iso.core().tree.nodes.len());
+        assert_layout_parity(&rt_iso, &rt_full, "items_baseline ancestor");
+    }
+
+    // 2. External `above`, `span_y_of`, and `aspect_fit` dependencies must fall back to root solve.
+    #[derive(Clone, Copy)]
+    enum DepKind {
+        Above,
+        SpanY,
+        AspectFit,
+    }
+    struct DepState {
+        kind: DepKind,
+        shift: f32,
+        region: RetainedRegion,
+    }
+    fn dep_view(s: &DepState, _: &mut Cx<DepState>) -> El {
+        let region_box = s
+            .region
+            .view("dep-region", |s: &DepState, _| {
+                col()
+                    .key("dep-body")
+                    .w_full()
+                    .h_full()
+                    .child(el().key("spacer").size(40.0, s.shift))
+                    .child(el().key("anchor").size(60.0, 16.0).fill(Color::WHITE))
+            })
+            .size(200.0, 80.0);
+
+        let mut root = col().size(400.0, 300.0).child(region_box);
+        root = match s.kind {
+            DepKind::Above => root.child(
+                el().key("tip").size(48.0, 16.0).fill(Color::WHITE).above("anchor", 4.0),
+            ),
+            DepKind::SpanY => root.child(
+                el().key("band")
+                    .pin(Some(0.0), Some(0.0), Some(0.0), None)
+                    .span_y_of("anchor")
+                    .fill(Color::WHITE),
+            ),
+            DepKind::AspectFit => root.child(
+                col().size(160.0, 90.0).child(el().key("pic").aspect_fit(16.0 / 9.0).fill(Color::WHITE)),
+            ),
+        };
+        for i in 0..60 {
+            root = root.child(el().key(format!("d-{i}")).size(100.0, 6.0).fill(Color::WHITE));
+        }
+        root
+    }
+
+    for (label, kind) in [
+        ("external above", DepKind::Above),
+        ("external span_y_of", DepKind::SpanY),
+        ("external aspect_fit", DepKind::AspectFit),
+    ] {
+        let make = || {
+            let mut rt = Runtime::new(
+                DepState { kind, shift: 8.0, region: RetainedRegion::new() },
+                dep_view,
+                (400.0, 300.0),
+                Env::new(true, 1.0),
+            );
+            rt.frame(0.0);
+            rt
+        };
+        let mut rt_iso = make();
+        let mut rt_full = make();
+        rt_iso.update_retained(|s, tx| {
+            s.shift = 32.0;
+            tx.instant();
+            s.region.invalidate();
+        });
+        rt_full.update(|s, tx| {
+            s.shift = 32.0;
+            tx.instant();
+        });
+        rt_iso.frame(DT);
+        rt_full.frame(DT);
+        assert_eq!(
+            rt_iso.stats.layout_nodes,
+            rt_iso.core().tree.nodes.len(),
+            "{label}: external layout dependency must fall back to root solve"
+        );
+        assert_layout_parity(&rt_iso, &rt_full, label);
+    }
+}

@@ -27,6 +27,23 @@ pub(super) fn arr_close(a: [f32; 4], b: [f32; 4]) -> bool {
 }
 
 #[inline]
+fn box_layout_close(a: BoxLayout, b: BoxLayout) -> bool {
+    close(a.x, b.x)
+        && close(a.y, b.y)
+        && close(a.w, b.w)
+        && close(a.h, b.h)
+        && arr_close(a.inset, b.inset)
+}
+
+#[inline]
+pub(super) fn node_has_external_layout_dep(n: &Node) -> bool {
+    n.cold
+        .get()
+        .and_then(|c| c.rare.get())
+        .is_some_and(|r| r.above.is_some() || r.span_y_of.is_some() || r.aspect_fit.is_some())
+}
+
+#[inline]
 pub(super) fn path_eq_or_under(path: &str, ancestor: &str) -> bool {
     path == ancestor
         || path
@@ -110,11 +127,353 @@ pub(super) fn el_splice_blocker(el: &El) -> Option<RetainedFallbackReason> {
     None
 }
 
+#[inline]
+fn is_fixed_lp(d: LengthPercentage) -> bool {
+    d.into_raw().tag() == CompactLength::LENGTH_TAG
+}
+
+#[inline]
+fn is_auto_or_fixed_lpa(d: LengthPercentageAuto) -> bool {
+    matches!(
+        d.into_raw().tag(),
+        CompactLength::AUTO_TAG | CompactLength::LENGTH_TAG
+    )
+}
+
+#[inline]
+fn matches_definite_length(d: Dimension, actual: f32) -> bool {
+    let raw = d.into_raw();
+    raw.tag() == CompactLength::LENGTH_TAG
+        && raw.value().is_finite()
+        && (raw.value() - actual).abs() < 1e-3
+}
+
 pub(super) fn has_definite_size(style: &CompactStyle) -> bool {
     use taffy::util::MaybeResolve;
     let sz = style.size();
     let is_len = |d: Dimension| !d.is_auto() && d.maybe_resolve(None, |_, _| 0.0).is_some();
     is_len(sz.width) && is_len(sz.height)
+}
+
+/// Returns whether spliced `RetainedRegion` container `nodes[idx]` is an independent fixed-size
+/// layout boundary whose interior can be solved strictly via
+/// [`LayoutEngine::compute_subtree_layout`] without dirtying ancestors up to root `0`.
+pub(super) fn is_independent_subtree_container(
+    taffy: &LayoutEngine,
+    nodes: &[Node],
+    idx: usize,
+) -> bool {
+    use taffy::style::{CoreStyle, FlexboxContainerStyle, GridContainerStyle, GridItemStyle};
+
+    let Some(n) = nodes.get(idx) else {
+        return false;
+    };
+    if n.virtual_list() || n.virtual_items() || n.scroll.is_some() || n.growth.is_some() {
+        return false;
+    }
+    if node_has_external_layout_dep(n) {
+        return false;
+    }
+    let Some(st) = taffy.mounted_style(n.id.0, n.taffy) else {
+        return false;
+    };
+    if matches!(st.display(), Display::None | Display::Block)
+        || st.aspect_ratio().is_some()
+        || st.align_self().is_some_and(|a| a.keyword == AlignItemsKeyword::Baseline)
+        || GridItemStyle::justify_self(st)
+            .is_some_and(|a| a.keyword == AlignItemsKeyword::Baseline)
+        || st.flex_shrink() != 0.0
+        || CoreStyle::scrollbar_width(st) != 0.0
+    {
+        return false;
+    }
+    let pad = CoreStyle::padding(st);
+    let border = CoreStyle::border(st);
+    if !is_fixed_lp(pad.left)
+        || !is_fixed_lp(pad.right)
+        || !is_fixed_lp(pad.top)
+        || !is_fixed_lp(pad.bottom)
+        || !is_fixed_lp(border.left)
+        || !is_fixed_lp(border.right)
+        || !is_fixed_lp(border.top)
+        || !is_fixed_lp(border.bottom)
+    {
+        return false;
+    }
+    let min_sz = st.min_size();
+    let max_sz = st.max_size();
+    if !is_auto_or_fixed_lpa(min_sz.width)
+        || !is_auto_or_fixed_lpa(min_sz.height)
+        || !is_auto_or_fixed_lpa(max_sz.width)
+        || !is_auto_or_fixed_lpa(max_sz.height)
+    {
+        return false;
+    }
+    let bl = taffy.box_layout(n.taffy);
+    if !matches_definite_length(st.size().width, bl.w)
+        || !matches_definite_length(st.size().height, bl.h)
+    {
+        return false;
+    }
+    // Walk every ancestor up to root `0`: any baseline alignment, hidden ancestor, or non-zero
+    // scrollbar gutter can couple ancestor layout to interior baselines or overflow content size.
+    let mut cur = n.parent();
+    while let Some(p) = cur {
+        let Some(pn) = nodes.get(p) else {
+            return false;
+        };
+        let Some(pst) = taffy.mounted_style(pn.id.0, pn.taffy) else {
+            return false;
+        };
+        if pst.display() == Display::None
+            || FlexboxContainerStyle::align_items(pst).keyword == AlignItemsKeyword::Baseline
+            || GridContainerStyle::justify_items(pst).keyword == AlignItemsKeyword::Baseline
+            || pst.align_self().is_some_and(|a| a.keyword == AlignItemsKeyword::Baseline)
+            || GridItemStyle::justify_self(pst)
+                .is_some_and(|a| a.keyword == AlignItemsKeyword::Baseline)
+            || CoreStyle::scrollbar_width(pst) != 0.0
+        {
+            return false;
+        }
+        cur = pn.parent();
+    }
+    true
+}
+
+/// Marks spliced `RetainedRegion` containers and their ancestors dirty up to root `0`, used
+/// when falling back to full root-down `Measurement::solve`.
+pub(super) fn mark_plans_dirty_to_root(
+    taffy: &mut LayoutEngine,
+    nodes: &[Node],
+    plans: &[SplicePlan],
+    all_plans: bool,
+) {
+    for plan in plans {
+        if all_plans || plan.dirty {
+            let idx = plan.new_idx;
+            taffy.mark_dirty_and_ancestors(
+                nodes[idx].taffy,
+                std::iter::successors(nodes[idx].parent(), |&p| nodes[p].parent())
+                    .map(|p| nodes[p].taffy),
+            );
+        }
+    }
+}
+
+impl Measurement<'_> {
+    /// Attempts to solve and place only the spliced definite-size `RetainedRegion` containers via
+    /// [`LayoutEngine::compute_subtree_layout`] without dirtying or traversing ancestors above
+    /// them. Returns `false` on a mid-pass font-epoch bump or unexpected container box shift so
+    /// the caller falls back cleanly to full root `self.solve`.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn try_solve_retained_subtrees(
+        &mut self,
+        text: &mut TextSystem,
+        taffy: &mut LayoutEngine,
+        nodes: &mut [Node],
+        plans: &[SplicePlan],
+        reused: &[memo_reuse::ReusedSpan],
+        scan: &UntouchedScan,
+        text_epoch: u64,
+    ) -> bool {
+        let scale = self.env.scale;
+        let any_dirty = plans.iter().any(|p| p.dirty);
+        let mut total_computed = 0usize;
+        for (idx, plan) in plans.iter().enumerate() {
+            if !plan.dirty && (any_dirty || idx > 0) {
+                continue;
+            }
+            let container_taffy = nodes[plan.new_idx].taffy;
+            let old_bl = taffy.box_layout(container_taffy);
+            let sub_room = Size {
+                width: AvailableSpace::Definite(old_bl.w),
+                height: AvailableSpace::Definite(old_bl.h),
+            };
+            {
+                let _layout_time =
+                    crate::frame::profile::Scope::new(crate::frame::profile::Phase::Layout);
+                text_layout::compute_subtree_layout_with_trailing(
+                    taffy,
+                    container_taffy,
+                    sub_room,
+                    nodes,
+                    text,
+                    scale,
+                    &[],
+                );
+            }
+            total_computed += taffy.last_computed_nodes();
+            let new_bl = taffy.box_layout(container_taffy);
+            if text.text_epoch() != text_epoch || !box_layout_close(old_bl, new_bl) {
+                return false;
+            }
+        }
+        self.stats.layout_nodes = total_computed;
+
+        self.node_index.rebuild(nodes.len());
+        for (i, n) in nodes.iter_mut().enumerate() {
+            let id = if n.id != NodeId(0) {
+                debug_assert_eq!(self.path_ids.get(n.path.as_str()).copied(), Some(n.id));
+                n.id
+            } else {
+                self.node_id(&n.path)
+            };
+            n.id = id;
+            self.node_index.insert(id, i);
+        }
+        for span in reused {
+            for k in 0..span.len {
+                let old = &self.nodes[span.old_start + k];
+                let n = &mut nodes[span.new_start + k];
+                n.local = old.local;
+                n.target = old.target;
+                n.inset = old.inset;
+            }
+        }
+        for plan in plans {
+            place_spliced_subtree(taffy, nodes, plan.new_idx, plan.new_subtree_end);
+        }
+        for plan in plans {
+            for i in (plan.new_idx + 1)..plan.new_subtree_end {
+                layout_spliced_node_text(taffy, text, nodes, i, false, scale);
+            }
+        }
+        for &new_idx in &scan.relayout_text {
+            layout_spliced_node_text(taffy, text, nodes, new_idx, true, scale);
+        }
+        if text.text_epoch() != text_epoch {
+            return false;
+        }
+        if scan.any_kept_text && self.committing {
+            text.touch_kept_layouts();
+        }
+        true
+    }
+}
+
+/// Updates `local`, `target`, and `inset` for spliced descendants of a fixed-size container
+/// `start` when no anchored overlays or `span_y_of` nodes exist in the tree.
+fn place_spliced_subtree(
+    taffy: &LayoutEngine,
+    nodes: &mut [Node],
+    start: usize,
+    end: usize,
+) {
+    use crate::el::{Flow, Pin};
+
+    for i in (start + 1)..end {
+        let mut l = taffy.box_layout(nodes[i].taffy);
+        if let Some(p) = nodes[i]
+            .parent()
+            .filter(|&p| nodes[p].flow == Flow::Rtl && nodes[i].pin() == Pin::Flowing)
+        {
+            l.x = nodes[p].local.w - l.x - l.w;
+        }
+        if nodes[i].flow == Flow::Rtl {
+            l.inset.swap(0, 2);
+        }
+        nodes[i].local = MRect::new(l.x, l.y, l.w, l.h);
+        let (px, py) = nodes[i]
+            .parent()
+            .map_or((0.0, 0.0), |p| (nodes[p].target[0], nodes[p].target[1]));
+        let x = px + l.x;
+        let y = py + l.y;
+        nodes[i].target = [x, y, x + l.w, y + l.h];
+        nodes[i].inset = l.inset;
+    }
+}
+
+/// Lays out text and inline children for one node on the subtree-layout splice path, matching
+/// `relayout::solve`.
+fn layout_spliced_node_text(
+    taffy: &mut LayoutEngine,
+    text: &mut TextSystem,
+    nodes: &mut [Node],
+    i: usize,
+    is_reused: bool,
+    scale: f32,
+) {
+    let Some(spec) = nodes[i].text_spec() else {
+        return;
+    };
+    let w = (taffy.box_layout(nodes[i].taffy).w - nodes[i].inset[0] - nodes[i].inset[2]).max(0.0);
+    let prev_text_epoch = nodes[i].text_epoch();
+    let mut epoch_bumped = false;
+    let has_inline = text_layout::needs_inline_placement(spec);
+    let is_live = spec.cold.live.is_some();
+    if is_live {
+        if nodes[i].cold.get().is_some_and(|c| c.live_text_seen.is_some()) {
+            relayout::lay_out_live_text_in_place(text, &mut nodes[i], scale);
+            nodes[i].epoch = crate::runtime::paint_keep::next_epoch();
+            if has_inline {
+                inline::place_inline_children(taffy, text, nodes, i, scale);
+            }
+            return;
+        }
+        if is_reused {
+            nodes[i].epoch = crate::runtime::paint_keep::next_epoch();
+            epoch_bumped = true;
+        }
+    } else {
+        text_layout::release_non_paragraph_layout(&mut nodes[i]);
+    }
+    relayout::lay_out_text(text, &mut nodes[i], w, scale);
+    if !epoch_bumped && nodes[i].text_epoch() != prev_text_epoch {
+        nodes[i].epoch = crate::runtime::paint_keep::next_epoch();
+    }
+    if has_inline {
+        inline::place_inline_children(taffy, text, nodes, i, scale);
+    }
+}
+
+/// Tracks tree-wide layout blockers and untouched text nodes discovered while moving unchanged
+/// nodes during an isolated [`RetainedRegion`](crate::RetainedRegion) splice.
+pub(super) struct UntouchedScan {
+    text_epoch: u64,
+    scale_bits: u32,
+    pub(super) has_external_dep: bool,
+    pub(super) any_kept_text: bool,
+    pub(super) relayout_text: Vec<usize>,
+}
+
+impl UntouchedScan {
+    pub(super) fn new(text_epoch: u64, scale_bits: u32) -> Self {
+        Self {
+            text_epoch,
+            scale_bits,
+            has_external_dep: false,
+            any_kept_text: false,
+            relayout_text: Vec::new(),
+        }
+    }
+
+    #[inline]
+    fn record(&mut self, n: &Node, new_idx: usize) {
+        if node_has_external_layout_dep(n) {
+            self.has_external_dep = true;
+        }
+        if let Some(spec) = n.text_spec() {
+            if n.text_epoch() != self.text_epoch {
+                self.has_external_dep = true;
+            } else {
+                let can_keep = if spec.cold.live.is_some() {
+                    n.text_layout().is_some()
+                } else {
+                    n.text_layout().is_some()
+                        && n.input.is_none()
+                        && !spec.redacted
+                        && !n.is_secure()
+                        && spec.cold.advance_in.is_none()
+                        && spec.shape().is_some_and(|(sb, _)| sb == self.scale_bits)
+                };
+                if can_keep {
+                    self.any_kept_text = true;
+                } else {
+                    self.relayout_text.push(new_idx);
+                }
+            }
+        }
+    }
 }
 
 pub(super) fn repair_child_keys(
@@ -139,6 +498,7 @@ pub(super) fn move_slice_preserving_inputs(
     old_to_new: &mut [u32],
     taffy: &mut LayoutEngine,
     reused: &mut Vec<memo_reuse::ReusedSpan>,
+    scan: &mut UntouchedScan,
 ) {
     if range.is_empty() {
         return;
@@ -185,6 +545,7 @@ pub(super) fn move_slice_preserving_inputs(
             moved.inset = [0.0; 4];
             moved
         };
+        scan.record(&n, new_idx);
         nodes.push(n);
     }
     reused.push(memo_reuse::ReusedSpan {
