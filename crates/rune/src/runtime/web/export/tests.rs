@@ -859,3 +859,42 @@ fn html_export_writes_align_content_justify_items_justify_self_and_grid_auto_flo
     assert!(decls("g_col_dense").contains(&("grid-auto-flow", "column dense".into())), "{:?}", decls("g_col_dense"));
     assert!(!decls("root").iter().any(|(k, _)| matches!(*k, "align-content" | "justify-items" | "justify-self" | "grid-auto-flow")));
 }
+
+#[test]
+fn html_export_writes_intrinsic_and_minmax_grid_tracks() {
+    fn view(_: &(), _: &mut Cx<()>) -> El {
+        crate::col().key("root").w_full().role("main")
+            .child(
+                crate::el().key("intrinsic").w(400.0).h(200.0)
+                    .grid_columns(&[
+                        crate::GridTrack::auto(),
+                        crate::GridTrack::min_content(),
+                        crate::GridTrack::max_content(),
+                        crate::GridTrack::fit_content(200.0),
+                        crate::GridTrack::fr(1.5),
+                    ])
+                    .grid_rows(&[
+                        crate::GridTrack::minmax(crate::GridTrack::min_content(), crate::GridTrack::fr(1.0)),
+                        crate::GridTrack::minmax(crate::GridTrack::fixed(80.0), crate::GridTrack::max_content()),
+                        crate::GridTrack::minmax(crate::GridTrack::auto(), crate::GridTrack::fixed(160.0)),
+                        crate::GridTrack::fit_content(0.0),
+                    ])
+                    .child(crate::el().h(10.0)),
+            )
+    }
+    let mut rt = Runtime::new((), view, (500.0, 300.0), Env::default());
+    rt.page_mode();
+    let nodes = taken(&mut rt, 500.0);
+    let decls = nodes.iter().find(|n| n.path.ends_with("intrinsic")).expect("intrinsic").decls.clone();
+    assert!(
+        decls.contains(&("grid-template-columns", "auto min-content max-content fit-content(200px) 1.5fr".into())),
+        "{decls:?}"
+    );
+    assert!(
+        decls.contains(&(
+            "grid-template-rows",
+            "minmax(min-content,1fr) minmax(80px,max-content) minmax(auto,160px) fit-content(0)".into(),
+        )),
+        "{decls:?}"
+    );
+}

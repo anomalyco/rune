@@ -212,22 +212,169 @@ impl El {
     }
 }
 
-/// One track of an [`El::grid_columns`] or [`El::grid_rows`] grid: given its `share` of the
-/// axis (CSS `fr`), never smaller than `min` points; with no share, exactly `min`.
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum MinTrackBound {
+    Length(f32),
+    Auto,
+    MinContent,
+    MaxContent,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum MaxTrackBound {
+    Length(f32),
+    Auto,
+    MinContent,
+    MaxContent,
+    Fr(f32),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum GridTrackSizing {
+    MinShare,
+    Auto,
+    MinContent,
+    MaxContent,
+    FitContent(f32),
+    Fr,
+    MinMax(MinTrackBound, MaxTrackBound),
+}
+
+/// One track of an [`El::grid_columns`] or [`El::grid_rows`] grid.
+///
+/// Supports fixed point lengths ([`GridTrack::fixed`]), flexible shares ([`GridTrack::fr`],
+/// [`GridTrack::new`]), intrinsic content sizing ([`GridTrack::auto`],
+/// [`GridTrack::min_content`], [`GridTrack::max_content`], [`GridTrack::fit_content`]), and
+/// bounded ranges ([`GridTrack::minmax`]).
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct GridTrack {
     pub min: f32,
     pub share: f32,
+    sizing: GridTrackSizing,
+}
+
+impl Default for GridTrack {
+    fn default() -> Self {
+        Self::fixed(0.0)
+    }
 }
 
 impl GridTrack {
-    /// At least `min` points, and `share` of the axis.
+    /// At least `min` points, and `share` of the axis (`minmax(min, share fr)` when `share > 0`,
+    /// otherwise fixed `min`).
     pub const fn new(min: f32, share: f32) -> Self {
-        GridTrack { min, share }
+        GridTrack { min, share, sizing: GridTrackSizing::MinShare }
     }
     /// Exactly `width` points along the track's axis.
     pub const fn fixed(width: f32) -> Self {
-        GridTrack { min: width, share: 0.0 }
+        GridTrack { min: width, share: 0.0, sizing: GridTrackSizing::MinShare }
+    }
+    /// Flexible share of leftover space with an `auto` minimum (CSS `<share>fr`, equivalent to
+    /// `minmax(auto, <share>fr)`). Use [`GridTrack::new`] with `min = 0.0` for
+    /// `minmax(0, <share>fr)` when the track should shrink below its content's minimum size.
+    pub const fn fr(share: f32) -> Self {
+        GridTrack { min: 0.0, share, sizing: GridTrackSizing::Fr }
+    }
+    /// Content-sized track that grows to fill leftover space (CSS `auto`).
+    pub const fn auto() -> Self {
+        GridTrack { min: 0.0, share: 0.0, sizing: GridTrackSizing::Auto }
+    }
+    /// Smallest size that fits the track's contents with all soft wraps taken (CSS `min-content`).
+    pub const fn min_content() -> Self {
+        GridTrack { min: 0.0, share: 0.0, sizing: GridTrackSizing::MinContent }
+    }
+    /// Smallest size that fits the track's contents without soft wrapping (CSS `max-content`).
+    pub const fn max_content() -> Self {
+        GridTrack { min: 0.0, share: 0.0, sizing: GridTrackSizing::MaxContent }
+    }
+    /// Content-sized track clamped to at most `max` points (CSS `fit-content(<max>px)`):
+    /// `max(min-content, min(max-content, max))`.
+    pub const fn fit_content(max: f32) -> Self {
+        GridTrack { min: 0.0, share: 0.0, sizing: GridTrackSizing::FitContent(max) }
+    }
+    /// Bounded track sizing (CSS `minmax(min, max)`).
+    ///
+    /// Pass [`GridTrack::fixed`], [`GridTrack::auto`], [`GridTrack::min_content`], or
+    /// [`GridTrack::max_content`] for `min`, and any of those or [`GridTrack::fr`] for `max`.
+    pub const fn minmax(min: GridTrack, max: GridTrack) -> Self {
+        let min_bound = min.as_min_bound();
+        let max_bound = max.as_max_bound();
+        let min_val = match min_bound {
+            MinTrackBound::Length(v) => v,
+            _ => 0.0,
+        };
+        let share_val = match max_bound {
+            MaxTrackBound::Fr(s) => s,
+            _ => 0.0,
+        };
+        GridTrack {
+            min: min_val,
+            share: share_val,
+            sizing: GridTrackSizing::MinMax(min_bound, max_bound),
+        }
+    }
+
+    const fn as_min_bound(self) -> MinTrackBound {
+        match self.sizing {
+            GridTrackSizing::MinShare => MinTrackBound::Length(self.min),
+            GridTrackSizing::Auto | GridTrackSizing::FitContent(_) | GridTrackSizing::Fr => MinTrackBound::Auto,
+            GridTrackSizing::MinContent => MinTrackBound::MinContent,
+            GridTrackSizing::MaxContent => MinTrackBound::MaxContent,
+            GridTrackSizing::MinMax(min, _) => min,
+        }
+    }
+
+    const fn as_max_bound(self) -> MaxTrackBound {
+        match self.sizing {
+            GridTrackSizing::MinShare => {
+                if self.share > 0.0 && self.share < f32::INFINITY {
+                    MaxTrackBound::Fr(self.share)
+                } else {
+                    MaxTrackBound::Length(self.min)
+                }
+            }
+            GridTrackSizing::Auto => MaxTrackBound::Auto,
+            GridTrackSizing::MinContent => MaxTrackBound::MinContent,
+            GridTrackSizing::MaxContent => MaxTrackBound::MaxContent,
+            GridTrackSizing::FitContent(max) => MaxTrackBound::Length(max),
+            GridTrackSizing::Fr => MaxTrackBound::Fr(self.share),
+            GridTrackSizing::MinMax(_, max) => max,
+        }
+    }
+
+    pub(crate) fn to_taffy(self) -> TrackSizingFunction {
+        let non_neg = |v: f32| if v.is_finite() { v.max(0.0) } else { 0.0 };
+        match self.sizing {
+            GridTrackSizing::MinShare => {
+                let min = non_neg(self.min);
+                if self.share.is_finite() && self.share > 0.0 {
+                    minmax(MinTrackSizingFunction::length(min), MaxTrackSizingFunction::fr(self.share))
+                } else {
+                    TrackSizingFunction::from_length(min)
+                }
+            }
+            GridTrackSizing::Auto => TrackSizingFunction::AUTO,
+            GridTrackSizing::MinContent => TrackSizingFunction::MIN_CONTENT,
+            GridTrackSizing::MaxContent => TrackSizingFunction::MAX_CONTENT,
+            GridTrackSizing::FitContent(max) => TrackSizingFunction::fit_content(LengthPercentage::length(non_neg(max))),
+            GridTrackSizing::Fr => TrackSizingFunction::from_fr(non_neg(self.share)),
+            GridTrackSizing::MinMax(min_b, max_b) => {
+                let min = match min_b {
+                    MinTrackBound::Length(v) => MinTrackSizingFunction::length(non_neg(v)),
+                    MinTrackBound::Auto => MinTrackSizingFunction::auto(),
+                    MinTrackBound::MinContent => MinTrackSizingFunction::min_content(),
+                    MinTrackBound::MaxContent => MinTrackSizingFunction::max_content(),
+                };
+                let max = match max_b {
+                    MaxTrackBound::Length(v) => MaxTrackSizingFunction::length(non_neg(v)),
+                    MaxTrackBound::Auto => MaxTrackSizingFunction::auto(),
+                    MaxTrackBound::MinContent => MaxTrackSizingFunction::min_content(),
+                    MaxTrackBound::MaxContent => MaxTrackSizingFunction::max_content(),
+                    MaxTrackBound::Fr(s) => MaxTrackSizingFunction::fr(non_neg(s)),
+                };
+                minmax(min, max)
+            }
+        }
     }
 }
 

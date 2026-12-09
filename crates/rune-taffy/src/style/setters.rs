@@ -347,6 +347,28 @@ impl CompactStyle {
         });
     }
 
+    /// A grid of these columns using full CSS Grid [`TrackSizingFunction`]s (`auto`,
+    /// `min-content`, `max-content`, `fit-content`, `fr`, fixed lengths, or `minmax`). Existing
+    /// row tracks are preserved (or remain automatic).
+    #[inline(always)]
+    pub fn set_grid_column_tracks(&mut self, tracks: &[TrackSizingFunction]) {
+        self.modify_cold(|s| {
+            s.display = Display::Grid;
+            s.grid_template_columns = tracks.iter().copied().map(GridTemplateComponent::Single).collect();
+        });
+    }
+
+    /// A grid of these rows using full CSS Grid [`TrackSizingFunction`]s (`auto`,
+    /// `min-content`, `max-content`, `fit-content`, `fr`, fixed lengths, or `minmax`). Existing
+    /// column tracks are preserved (or remain automatic).
+    #[inline(always)]
+    pub fn set_grid_row_tracks(&mut self, tracks: &[TrackSizingFunction]) {
+        self.modify_cold(|s| {
+            s.display = Display::Grid;
+            s.grid_template_rows = tracks.iter().copied().map(GridTemplateComponent::Single).collect();
+        });
+    }
+
     /// In a grid, over columns `col..col + cols` and rows `row..row + rows` (0-based).
     #[inline(always)]
     pub fn set_grid_place(&mut self, col: usize, cols: usize, row: usize, rows: usize) {

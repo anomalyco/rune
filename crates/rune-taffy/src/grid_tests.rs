@@ -728,3 +728,96 @@ fn align_content_justify_items_justify_self_and_grid_auto_flow_round_trip_and_ma
         assert_eq!((comp.box_layout(ck[2]).x, comp.box_layout(ck[2]).y), fill_xy, "{flow_mode:?} fill");
     }
 }
+
+#[test]
+fn intrinsic_grid_tracks_round_trip_and_match_baseline() {
+    assert_eq!(core::mem::size_of::<CompactStyle>(), 64);
+
+    let cols = [
+        auto(),
+        min_content(),
+        max_content(),
+        fit_content(length(100.0)),
+        fr(1.0),
+        minmax(MinTrackSizingFunction::min_content(), MaxTrackSizingFunction::fr(2.0)),
+    ];
+    let rows = [auto(), fr(1.0), min_content()];
+
+    let mut a = CompactStyle::rune_base(FlexDirection::Row);
+    a.set_grid_column_tracks(&cols);
+    a.set_grid_row_tracks(&rows);
+
+    let mut b = CompactStyle::rune_base(FlexDirection::Row);
+    b.set_grid_row_tracks(&rows);
+    b.set_grid_column_tracks(&cols);
+    assert_eq!(a, b);
+    assert_eq!(a.display(), Display::Grid);
+    assert_eq!(CompactStyle::from_style(a.to_style()), a);
+    assert_eq!(
+        a.to_style().grid_template_columns,
+        cols.into_iter().map(GridTemplateComponent::Single).collect::<Vec<_>>()
+    );
+    assert_eq!(
+        a.to_style().grid_template_rows,
+        rows.into_iter().map(GridTemplateComponent::Single).collect::<Vec<_>>()
+    );
+
+    let mut wrapped = a.clone();
+    let outer = wrapped.take_box_placement();
+    assert_eq!(outer.display(), Display::Flex);
+    assert_eq!(wrapped.display(), Display::Grid);
+    assert_eq!(wrapped.to_style().grid_template_columns, a.to_style().grid_template_columns);
+    assert_eq!(wrapped.to_style().grid_template_rows, a.to_style().grid_template_rows);
+
+    // `[auto, 1fr]` columns size col 0 to its widest child and give remaining width to col 1.
+    let mut grid = CompactStyle::rune_base(FlexDirection::Row);
+    grid.set_width(length(300.0));
+    grid.set_grid_column_tracks(&[auto(), fr(1.0)]);
+
+    let mut c0 = CompactStyle::rune_base(FlexDirection::Row);
+    c0.set_width(length(60.0));
+    c0.set_height(length(20.0));
+    let mut c1 = CompactStyle::rune_base(FlexDirection::Row);
+    c1.set_height(length(20.0));
+    let mut c2 = CompactStyle::rune_base(FlexDirection::Row);
+    c2.set_width(length(120.0));
+    c2.set_height(length(20.0));
+    let mut c3 = CompactStyle::rune_base(FlexDirection::Row);
+    c3.set_height(length(20.0));
+
+    let mut comp = LayoutStore::new();
+    let mut base = BaselineLayoutStore::new();
+    let room = Size { width: AvailableSpace::Definite(300.0), height: AvailableSpace::Definite(200.0) };
+    let kids = [c0, c1, c2, c3];
+    let (cr, ck) = layout_compact_custom(&mut comp, grid.clone(), &kids, room);
+    let (br, bk) = layout_baseline_custom(&mut base, grid, &kids, room);
+    assert_eq!(comp.box_layout(cr), base.box_layout(br));
+    for i in 0..4 {
+        assert_eq!(comp.box_layout(ck[i]), base.box_layout(bk[i]), "cell {i}");
+    }
+    assert_eq!((comp.box_layout(ck[0]).x, comp.box_layout(ck[0]).w), (0.0, 60.0));
+    assert_eq!((comp.box_layout(ck[1]).x, comp.box_layout(ck[1]).w), (120.0, 180.0));
+    assert_eq!((comp.box_layout(ck[2]).x, comp.box_layout(ck[2]).w), (0.0, 120.0));
+    assert_eq!((comp.box_layout(ck[3]).x, comp.box_layout(ck[3]).w), (120.0, 180.0));
+
+    // `[auto, 1fr, min-content]` rows distribute vertical space identically to baseline.
+    let mut rgrid = CompactStyle::rune_base(FlexDirection::Row);
+    rgrid.set_width(length(200.0));
+    rgrid.set_height(length(200.0));
+    rgrid.set_grid_row_tracks(&[auto(), fr(1.0), min_content()]);
+    let mut r0 = CompactStyle::rune_base(FlexDirection::Row);
+    r0.set_height(length(40.0));
+    let r1 = CompactStyle::rune_base(FlexDirection::Row);
+    let mut r2 = CompactStyle::rune_base(FlexDirection::Row);
+    r2.set_height(length(30.0));
+    let rkids = [r0, r1, r2];
+    let (cr, ck) = layout_compact_custom(&mut comp, rgrid.clone(), &rkids, room);
+    let (br, bk) = layout_baseline_custom(&mut base, rgrid, &rkids, room);
+    assert_eq!(comp.box_layout(cr), base.box_layout(br));
+    for i in 0..3 {
+        assert_eq!(comp.box_layout(ck[i]), base.box_layout(bk[i]), "row {i}");
+    }
+    assert_eq!((comp.box_layout(ck[0]).y, comp.box_layout(ck[0]).h), (0.0, 40.0));
+    assert_eq!((comp.box_layout(ck[1]).y, comp.box_layout(ck[1]).h), (40.0, 130.0));
+    assert_eq!((comp.box_layout(ck[2]).y, comp.box_layout(ck[2]).h), (170.0, 30.0));
+}

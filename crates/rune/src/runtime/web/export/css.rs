@@ -55,7 +55,14 @@ fn track(t: TrackSizingFunction) -> Option<String> {
     let (min, max) = (t.min.into_raw(), t.max.into_raw());
     if min == max {
         track_len(min)
-    } else if min.tag() == CompactLength::AUTO_TAG && max.tag() == CompactLength::FR_TAG {
+    } else if min.tag() == CompactLength::AUTO_TAG
+        && matches!(
+            max.tag(),
+            CompactLength::FR_TAG
+                | CompactLength::FIT_CONTENT_PX_TAG
+                | CompactLength::FIT_CONTENT_PERCENT_TAG
+        )
+    {
         track_len(max)
     } else {
         Some(format!("minmax({},{})", track_len(min)?, track_len(max)?))
