@@ -87,7 +87,7 @@ impl Measurement<'_> {
     /// `bounds_xy` is the most `el` can be `(wide, tall)` before layout; `scroll`
     /// is the scroll viewport `el` is the content of.
     #[allow(clippy::too_many_arguments)]
-    pub(super) fn window_tree(&mut self, el: &mut El, parent: &str, index: usize, scroll: Option<ScrollCtx<'_>>, tx: &Tx, force_all: bool, bounds_xy: (f32, f32), inert: bool, disabled: bool, selection_off: bool, group: Option<&str>, parent_sx: bool, keep_windows: bool, in_region: bool) {
+    pub(in crate::runtime::commit) fn window_tree(&mut self, el: &mut El, parent: &str, index: usize, scroll: Option<ScrollCtx<'_>>, tx: &Tx, force_all: bool, bounds_xy: (f32, f32), inert: bool, disabled: bool, selection_off: bool, group: Option<&str>, parent_sx: bool, keep_windows: bool, in_region: bool) {
         if !el.flags.has(ElFlags::HAS_VIRTUAL) {
             return;
         }
@@ -709,7 +709,7 @@ fn children(nodes: &[Node], p: usize) -> impl Iterator<Item = usize> + '_ {
 /// viewport each windows against, as `window_tree` would find them. False when one can't be
 /// windowed without expanding: a list built from children, or a memo given extra children.
 #[derive(Clone, Copy)]
-pub(super) struct ScrollCtx<'a> {
+pub(in crate::runtime::commit) struct ScrollCtx<'a> {
     pub(super) path: &'a str, pub(super) sticky: bool, axes: crate::el::ScrollAxes,
     pub(super) bound_w: f32, pub(super) bound: f32, pub(super) exact_w: Option<f32>, pub(super) exact_h: Option<f32>,
     nested: bool, no_anchor: bool, pub(super) anchor: bool, pub(super) resize_proportion: bool,

@@ -678,6 +678,7 @@ impl RuntimeCore {
             virtual_inputs: &mut self.commit.virtual_inputs,
             stats: &mut self.stats,
             key_warnings: &mut self.commit.key_warnings,
+            portal_warnings: None,
             focused: self.kbd.focus.path(),
             state_unchanged: true,
             pass: measure::Pass::First,
