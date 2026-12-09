@@ -195,7 +195,7 @@ impl Templates {
         props: props::Props,
         colors: Vec<(Box<str>, Color)>,
     ) {
-        if self.nodes.len() >= TEMPLATES_CAP {
+        if self.nodes.len() >= TEMPLATES_CAP && !self.nodes.contains_key(&key) {
             self.nodes.clear();
         }
         let h = ctx.pin_val(style_val);

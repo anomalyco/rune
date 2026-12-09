@@ -69,7 +69,7 @@ impl Script {
     /// Compiles and starts `sources`. On failure the script still exists and renders an error card.
     pub fn with_options(name: &str, sources: Sources, options: ScriptOptions) -> Self {
         let inner = Inner::new_empty(name, sources.clone(), options);
-        let started = sources.compile().and_then(|c| inner.swap(c).map(|_| ()));
+        let started = sources.compile().and_then(|c| inner.swap_private(c).map(|_| ()));
         if let Err(err) = started {
             inner.fail(err);
         }
@@ -172,7 +172,7 @@ impl Script {
         let compile = start.elapsed();
         let mut report = self
             .inner
-            .swap(compiled)
+            .swap_private(compiled)
             .inspect_err(|e| self.inner.log(LogLevel::Error, &e.message))?;
         report.compile = compile;
         *self.inner.sources.borrow_mut() = sources;
@@ -264,8 +264,9 @@ impl Script {
         self.inner.metrics.get()
     }
 
-    /// Runs a full garbage collection cycle (`GcShrinkMode::Full` inside `psychoscript`) and trims
-    /// host-side scratch tables (call from `App::on_rest`). Also disposes and drops any idle
+    /// Runs a full garbage collection cycle (`GcShrinkMode::Full` inside `psychoscript`), trims
+    /// host-side scratch tables, and releases any remaining cached `.psbc` `CompiledModule` slots
+    /// on the installed bundle (call from `App::on_rest`). Also disposes and drops any idle
     /// prewarmed spare VM from [`Script::prewarm`] unless a watched reload is currently compiling
     /// or ready to apply.
     ///
@@ -658,7 +659,7 @@ impl Inner {
         let start = rune::time::now();
         let swapped = sources.compile().and_then(|c| {
             let compile = start.elapsed();
-            self.swap(c).map(|r| Reload { compile, ..r })
+            self.swap_private(c).map(|r| Reload { compile, ..r })
         });
         match swapped {
             Ok(report) => self.note_reload(report),
@@ -685,6 +686,14 @@ impl Inner {
                 compile + swap
             ),
         );
+    }
+
+    /// Swaps in a freshly compiled, unshared bundle and immediately releases any unused `.psbc`
+    /// slots (including when `swap` fails).
+    fn swap_private(&self, compiled: Compiled) -> Result<Reload, ScriptError> {
+        let res = self.swap(compiled.clone());
+        compiled.release_compiled();
+        res
     }
 
     pub(crate) fn swap(&self, compiled: Compiled) -> Result<Reload, ScriptError> {
