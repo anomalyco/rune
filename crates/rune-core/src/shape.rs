@@ -2,18 +2,18 @@
 //! polygons with holes under a [`FillRule`]), in the element's own points with the origin at its
 //! top-left corner. For waveforms, meters, sparklines and other drawing that changes every frame.
 //!
-//! Shapes render in the uber-quad pass without the glyph atlas: a stroke is one capsule or box
-//! per segment (`KIND_SEGMENT`), a fill is triangulated into triangles (`KIND_TRIANGLE`) whose
-//! true contour-boundary edges are antialiased and whose interior and bridge edges are hard, so
-//! fills have no seams even when translucent. Translucent strokes blend twice where neighbouring
-//! segments overlap at a joint; draw translucent areas as fills. An element's opacity doesn't:
-//! while it is between 0 and 1, a shape of more than one piece paints through a layer that takes
-//! it once.
+//! Shapes render in the uber-quad pass without the glyph atlas: opaque solid butt/round strokes
+//! emit one capsule or box per segment (`KIND_SEGMENT`), while styled, square-capped, dashed, or
+//! translucent multi-segment strokes and fills triangulate into non-overlapping triangles
+//! (`KIND_TRIANGLE`) whose true boundary edges are antialiased and whose interior edges are hard,
+//! avoiding seams and joint alpha double-blending. While an element's opacity is between 0 and 1,
+//! a multi-piece shape paints through a layer that takes it once.
 
 mod area;
 mod diagram;
 mod gradient;
 mod planar;
+mod stroke;
 mod svg_path;
 mod triangulate;
 
@@ -24,6 +24,13 @@ pub use diagram::{
     PathFallbackReason,
 };
 pub use gradient::{Gradient, GradientKind, RadialRadius, rounded_rect_points};
+pub use stroke::{
+    DEFAULT_MITER_LIMIT, LineJoin, MAX_MITER_LIMIT, MAX_STROKE_COORD, MAX_STROKE_DASH_ARRAY,
+    MAX_STROKE_DASH_SEGMENTS, MAX_STROKE_DASH_VALUE, MAX_STROKE_SPAN, MAX_STROKE_WIDTH,
+    StrokeStyle,
+};
+#[doc(hidden)]
+pub use stroke::expand_stroke;
 #[doc(hidden)]
 pub use svg_path::{SvgPathSink, parse_svg_path};
 #[doc(hidden)]
@@ -31,13 +38,15 @@ pub use triangulate::{triangulate, triangulate_compound};
 
 use crate::color::Color;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Default)]
 pub enum LineCap {
-    /// Segments end at their points.
+    /// Segments end flat at their points.
     Butt,
-    /// Half-discs past each end; also rounds every joint of a polyline.
+    /// Half-discs past each end; also rounds every joint of a polyline on unstyled strokes.
     #[default]
     Round,
+    /// Flat squares extending half the stroke width past each end.
+    Square,
 }
 
 /// Determines which regions of a compound or self-intersecting [`Path`] are filled, following the
@@ -72,6 +81,13 @@ pub enum Op {
         closed: bool,
         width: f32,
         cap: LineCap,
+        color: Color,
+    },
+    StrokeStyled {
+        points: Vec<[f32; 2]>,
+        closed: bool,
+        width: f32,
+        style: Box<StrokeStyle>,
         color: Color,
     },
     Fill {
@@ -450,7 +466,8 @@ impl Shape {
     pub fn overlaps(&self) -> bool {
         let pieces = |op: &Op| match op {
             Op::Stroke { points, closed, .. } => if *closed { points.len() } else { points.len() - 1 },
-            Op::Fill { .. }
+            Op::StrokeStyled { .. }
+            | Op::Fill { .. }
             | Op::FillCompound { .. }
             | Op::FillArea { .. }
             | Op::FillDiagram { .. }
@@ -488,7 +505,10 @@ impl Shape {
             let open: f32 = points.windows(2).map(|w| dist(w[0], w[1])).sum();
             open + if closed && points.len() > 2 { dist(points[points.len() - 1], points[0]) } else { 0.0 }
         };
-        let total: f32 = self.ops.iter().map(|op| if let Op::Stroke { points, closed, .. } = op { len(points, *closed) } else { 0.0 }).sum();
+        let total: f32 = self.ops.iter().map(|op| match op {
+            Op::Stroke { points, closed, .. } | Op::StrokeStyled { points, closed, .. } => len(points, *closed),
+            _ => 0.0,
+        }).sum();
         let (from, at) = (start * total, t * total);
         let mut done = 0.0;
         let mut ops = Vec::new();
@@ -507,6 +527,33 @@ impl Shape {
                         let cut = slice(&ring, lo - done, hi - done);
                         if cut.len() >= 2 {
                             ops.push(Op::Stroke { points: cut, closed: false, width: *width, cap: *cap, color: *color });
+                        }
+                    }
+                    done += l;
+                }
+                Op::StrokeStyled { points, closed, width, style, color } => {
+                    let l = len(points, *closed);
+                    let (lo, hi) = (from.max(done), at.min(done + l));
+                    if lo <= done && hi >= done + l {
+                        ops.push(op.clone());
+                    } else if hi > lo {
+                        let mut ring = points.clone();
+                        if *closed {
+                            ring.push(points[0]);
+                        }
+                        let cut = slice(&ring, lo - done, hi - done);
+                        if cut.len() >= 2 {
+                            let mut next_style = (**style).clone();
+                            if lo > done {
+                                next_style.advance_dash_offset(lo - done);
+                            }
+                            ops.push(Op::StrokeStyled {
+                                points: cut,
+                                closed: false,
+                                width: *width,
+                                style: Box::new(next_style),
+                                color: *color,
+                            });
                         }
                     }
                     done += l;

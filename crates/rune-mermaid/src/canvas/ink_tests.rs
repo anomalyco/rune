@@ -40,6 +40,7 @@ fn covers(a: [f32; 2], b: [f32; 2], width: f32, cap: LineCap, p: [f32; 2]) -> bo
     match cap {
         LineCap::Butt => (0.0..=len).contains(&t) && n <= width / 2.0,
         LineCap::Round => dist(p, lerp(a, b, (t / len).clamp(0.0, 1.0))) <= width / 2.0,
+        LineCap::Square => (-width / 2.0..=len + width / 2.0).contains(&t) && n <= width / 2.0,
     }
 }
 
