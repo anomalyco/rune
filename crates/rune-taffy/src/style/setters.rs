@@ -311,10 +311,40 @@ impl CompactStyle {
         self.modify_cold(|s| s.contain = contain);
     }
 
+    /// Toggles `Display::None` without disturbing existing flex or grid tracks.
+    ///
+    /// Restoring from `Display::None` recovers `Display::Grid` when grid container tracks or
+    /// areas are configured, and `Display::Flex` otherwise. Calling `set_hidden(false)` on a
+    /// non-hidden style is a no-op.
+    #[inline(always)]
+    pub fn set_hidden(&mut self, hidden: bool) {
+        if hidden {
+            if self.extra.is_none() {
+                self.mode_flags = (self.mode_flags & !MODE_DISPLAY_MASK) | encode_display(Display::None);
+            } else {
+                self.modify_cold(|s| s.display = Display::None);
+            }
+        } else if self.is_hidden() {
+            if self.extra.is_none() {
+                self.mode_flags = (self.mode_flags & !MODE_DISPLAY_MASK) | encode_display(Display::Flex);
+            } else {
+                self.modify_cold(|s| {
+                    s.display = if has_grid_container_fields(s) {
+                        Display::Grid
+                    } else {
+                        Display::Flex
+                    };
+                });
+            }
+        }
+    }
+
     #[inline(always)]
     pub fn set_equal_columns(&mut self, n: usize) {
         self.modify_cold(|s| {
-            s.display = Display::Grid;
+            if s.display != Display::None {
+                s.display = Display::Grid;
+            }
             s.grid_template_columns = vec![fr(1.0); n.max(1)];
         });
     }
@@ -322,7 +352,9 @@ impl CompactStyle {
     #[inline(always)]
     pub fn set_equal_rows(&mut self, n: usize) {
         self.modify_cold(|s| {
-            s.display = Display::Grid;
+            if s.display != Display::None {
+                s.display = Display::Grid;
+            }
             s.grid_template_rows = vec![fr(1.0); n.max(1)];
         });
     }
@@ -332,7 +364,9 @@ impl CompactStyle {
     #[inline(always)]
     pub fn set_grid_columns(&mut self, tracks: &[(f32, f32)]) {
         self.modify_cold(|s| {
-            s.display = Display::Grid;
+            if s.display != Display::None {
+                s.display = Display::Grid;
+            }
             s.grid_template_columns = build_grid_tracks(tracks);
         });
     }
@@ -342,7 +376,9 @@ impl CompactStyle {
     #[inline(always)]
     pub fn set_grid_rows(&mut self, tracks: &[(f32, f32)]) {
         self.modify_cold(|s| {
-            s.display = Display::Grid;
+            if s.display != Display::None {
+                s.display = Display::Grid;
+            }
             s.grid_template_rows = build_grid_tracks(tracks);
         });
     }
@@ -361,7 +397,9 @@ impl CompactStyle {
     #[inline(always)]
     fn set_auto_columns(&mut self, count: RepetitionCount, min_width: f32) {
         self.modify_cold(|s| {
-            s.display = Display::Grid;
+            if s.display != Display::None {
+                s.display = Display::Grid;
+            }
             s.grid_template_columns = build_auto_tracks(count, min_width);
         });
     }
@@ -379,7 +417,9 @@ impl CompactStyle {
     #[inline(always)]
     fn set_auto_rows(&mut self, count: RepetitionCount, min_height: f32) {
         self.modify_cold(|s| {
-            s.display = Display::Grid;
+            if s.display != Display::None {
+                s.display = Display::Grid;
+            }
             s.grid_template_rows = build_auto_tracks(count, min_height);
         });
     }
@@ -508,6 +548,8 @@ impl CompactStyle {
             Some(b) => *b,
             None => self.to_style(),
         };
+        let restore = (s.display == Display::None)
+            .then(|| if has_grid_container_fields(&s) { Display::Grid } else { Display::Flex });
         let outer = Style {
             display: if s.display == Display::None { Display::None } else { Display::Flex },
             flex_direction: FlexDirection::Column,
@@ -528,8 +570,8 @@ impl CompactStyle {
             grid_column: s.grid_column,
             ..Style::DEFAULT
         };
-        if s.display == Display::None {
-            s.display = Display::Flex;
+        if let Some(d) = restore {
+            s.display = d;
         }
         s.position = Position::Relative;
         s.inset = Rect {

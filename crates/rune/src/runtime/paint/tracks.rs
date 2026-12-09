@@ -370,6 +370,7 @@ pub(in crate::runtime) fn unchanged_node_resting(
         })
     };
     n.local == o.local
+        && n.hidden == o.hidden
         && !o.scale_track()
         && n.static_scale == 1.0
         && !o.group_fade()
