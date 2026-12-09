@@ -4700,6 +4700,7 @@ dependencies = [
  "async-io",
  "block2 0.6.2",
  "futures-lite",
+ "jni-sys 0.3.1",
  "objc2 0.6.5",
  "windows",
  "windows-core",

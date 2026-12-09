@@ -1,6 +1,6 @@
 //! Android notification backend built directly on platform `android.app.NotificationManager`,
 //! `android.app.NotificationChannel` (API 26+), `Notification.Builder`, and `PendingIntent` over
-//! zero-dependency JNI 1.6 bindings (no AndroidX required; works in both AndroidX-free `RuneActivity`
+//! `jni-sys` JNI 1.6 bindings (no AndroidX required; works in both AndroidX-free `RuneActivity`
 //! hosts and Gradle/AndroidX apps).
 //!
 //! ## Features
@@ -30,15 +30,11 @@ mod permissions;
 
 use std::ffi::c_void;
 use std::ptr;
-use std::sync::atomic::{AtomicBool, AtomicI32, AtomicI8, AtomicPtr, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI8, AtomicI32, AtomicPtr, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use self::jni::{
-    JNIEnv, JavaVM, LocalRef, call_boolean_method, call_object_method, call_static_object_method,
-    call_static_void_method, call_void_method, delete_global_ref, discover_java_vm, find_class,
-    get_field_id, get_int_field, get_method_id, get_object_class, get_static_field_id,
-    get_static_int_field, get_static_method_id, is_instance_of, jobject, jvalue, new_global_ref,
-    new_object, to_jstring, with_env, with_env_void,
+    Env, JavaVM, LocalRef, discover_java_vm, jobject, jvalue, with_env, with_env_void,
 };
 use self::notify::{
     ensure_channels, post_with_env, read_activity_launch_intent, read_and_consume_intent,
@@ -79,7 +75,12 @@ unsafe impl Send for HostRefs {}
 
 fn host_refs() -> &'static Mutex<HostRefs> {
     static REFS: OnceLock<Mutex<HostRefs>> = OnceLock::new();
-    REFS.get_or_init(|| Mutex::new(HostRefs { app_context: ptr::null_mut(), activity: ptr::null_mut() }))
+    REFS.get_or_init(|| {
+        Mutex::new(HostRefs {
+            app_context: ptr::null_mut(),
+            activity: ptr::null_mut(),
+        })
+    })
 }
 
 fn app_name_slot() -> &'static Mutex<Option<String>> {
@@ -118,30 +119,36 @@ pub unsafe fn init(vm: *mut c_void, context: *mut c_void) -> bool {
     if context.is_null() {
         return true;
     }
-    // SAFETY: caller guarantees `vm` is valid for the process lifetime and `context` is a live JNI
-    // reference on this thread.
+    // SAFETY: caller guarantees `vm` is live for the process lifetime and `context` is a valid
+    // `android.content.Context` reference on this thread; `getApplicationContext` takes no args,
+    // and `old_app`/`old_act` were owned global references from the same process `JavaVM`.
     unsafe {
         with_env(vm, |env| {
-            let ctx_cls = find_class(env, c"android/content/Context");
-            let app_local = ctx_cls
-                .as_ref()
-                .and_then(|cls| {
-                    let get_app = get_method_id(
-                        env,
-                        cls.obj(),
-                        c"getApplicationContext",
-                        c"()Landroid/content/Context;",
-                    )?;
-                    call_object_method(env, context, get_app, &[])
-                });
-            let app_src = app_local.as_ref().map_or(context, LocalRef::obj);
-            let new_app = new_global_ref(env, app_src);
+            let Some(ctx) = LocalRef::promote(env, context.cast()) else {
+                return false;
+            };
+            let ctx_cls = env.find_class(c"android/content/Context");
+            let app_local = ctx_cls.as_ref().and_then(|cls| {
+                let get_app = env.get_method_id(
+                    cls,
+                    c"getApplicationContext",
+                    c"()Landroid/content/Context;",
+                )?;
+                env.call_object_method(&ctx, get_app, &[])
+            });
+            let app_src = app_local.as_ref().unwrap_or(&ctx);
+            let new_app = env.new_global_ref(app_src);
             if new_app.is_null() {
                 return false;
             }
-            let is_activity = find_class(env, c"android/app/Activity")
-                .is_some_and(|act_cls| is_instance_of(env, context, act_cls.obj()));
-            let new_act = if is_activity { new_global_ref(env, context) } else { ptr::null_mut() };
+            let is_activity = env
+                .find_class(c"android/app/Activity")
+                .is_some_and(|act_cls| env.is_instance_of(&ctx, &act_cls));
+            let new_act = if is_activity {
+                env.new_global_ref(&ctx)
+            } else {
+                ptr::null_mut()
+            };
 
             let (old_app, old_act) = {
                 let mut guard = host_refs().lock().unwrap_or_else(|e| e.into_inner());
@@ -156,8 +163,8 @@ pub unsafe fn init(vm: *mut c_void, context: *mut c_void) -> bool {
                 };
                 (prev_app, prev_act)
             };
-            delete_global_ref(env, old_app);
-            delete_global_ref(env, old_act);
+            env.delete_global_ref(old_app);
+            env.delete_global_ref(old_act);
             CHANNELS_DIRTY.store(true, Ordering::Release);
             true
         })
@@ -176,13 +183,15 @@ pub unsafe fn set_activity(activity: *mut c_void) {
     let Some(vm) = resolve_vm() else {
         return;
     };
-    // SAFETY: `vm` is live for the process; `activity` is null or a valid JNI reference per caller.
+    // SAFETY: `vm` is live for the process, `activity` is null or a valid JNI reference per
+    // caller contract, and `old_act` is an owned global reference from the same `JavaVM`.
     unsafe {
         with_env_void(vm, |env| {
             let new_act = if activity.is_null() {
                 ptr::null_mut()
             } else {
-                new_global_ref(env, activity)
+                LocalRef::promote(env, activity.cast())
+                    .map_or(ptr::null_mut(), |act| env.new_global_ref(&act))
             };
             let old_act = {
                 let mut guard = host_refs().lock().unwrap_or_else(|e| e.into_inner());
@@ -190,7 +199,7 @@ pub unsafe fn set_activity(activity: *mut c_void) {
                 guard.activity = new_act;
                 prev
             };
-            delete_global_ref(env, old_act);
+            env.delete_global_ref(old_act);
         });
     }
 }
@@ -239,7 +248,9 @@ pub fn on_request_permissions_result(
         .unwrap_or(Permission::Denied)
     };
     let callbacks: Vec<PermissionCallback> = {
-        let mut guard = pending_permission_cbs().lock().unwrap_or_else(|e| e.into_inner());
+        let mut guard = pending_permission_cbs()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         guard.drain(..).collect()
     };
     for cb in callbacks {
@@ -264,8 +275,13 @@ pub unsafe fn handle_intent(intent: *mut c_void, recreated: bool) -> bool {
         return false;
     };
     // SAFETY: `vm` is live and `intent` is a valid JNI reference per caller contract.
-    let parsed = unsafe { with_env(vm, |env| read_and_consume_intent(env, intent, recreated)) }
-        .flatten();
+    let parsed = unsafe {
+        with_env(vm, |env| {
+            let intent_ref = LocalRef::promote(env, intent.cast())?;
+            read_and_consume_intent(env, &intent_ref, recreated)
+        })
+    }
+    .flatten();
     let Some((click, dedup_key)) = parsed else {
         return false;
     };
@@ -302,8 +318,8 @@ pub(super) fn register(_id: &str, name: &str) {
             with_env_void(vm, |env| {
                 if let Some(ctx) = promote_app_context(env) {
                     let api = api_level(env);
-                    if let Some(nm) = notification_manager(env, ctx.obj()) {
-                        ensure_channels(env, nm.obj(), api);
+                    if let Some(nm) = notification_manager(env, &ctx) {
+                        ensure_channels(env, &nm, api);
                     }
                 }
             });
@@ -320,7 +336,8 @@ pub(super) fn available() -> bool {
 }
 
 pub(super) fn permission(cb: impl FnOnce(Permission) + Send + 'static) {
-    let status = probe_permission().map_or(Permission::Unavailable, android_format::resolve_permission);
+    let status =
+        probe_permission().map_or(Permission::Unavailable, android_format::resolve_permission);
     super::caught("a notification permission callback", (), || cb(status));
 }
 
@@ -334,8 +351,11 @@ pub(super) fn request_permission(cb: impl FnOnce(Permission) + Send + 'static) {
         with_env(vm, |env| {
             let ctx = promote_app_context(env)?;
             let act = promote_live_activity(env);
-            let probe = probe_permission_with(env, ctx.obj(), act.as_ref().map(LocalRef::obj))?;
-            Some(android_format::plan_permission_request(probe, act.is_some()))
+            let probe = probe_permission_with(env, &ctx, act.as_ref())?;
+            Some(android_format::plan_permission_request(
+                probe,
+                act.is_some(),
+            ))
         })
         .flatten()
     };
@@ -349,7 +369,9 @@ pub(super) fn request_permission(cb: impl FnOnce(Permission) + Send + 'static) {
         }
         PermissionRequestAction::PromptRuntimePermission => {
             let should_launch = {
-                let mut guard = pending_permission_cbs().lock().unwrap_or_else(|e| e.into_inner());
+                let mut guard = pending_permission_cbs()
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
                 let first = guard.is_empty();
                 if guard.len() < PENDING_PERMISSION_CBS_MAX {
                     guard.push(Box::new(cb));
@@ -362,15 +384,19 @@ pub(super) fn request_permission(cb: impl FnOnce(Permission) + Send + 'static) {
                 }
                 first
             };
-            if should_launch && !launch_runtime_permission_request(vm) {
+            if should_launch && !launch_runtime_permission_request() {
                 let callbacks: Vec<PermissionCallback> = {
-                    let mut guard =
-                        pending_permission_cbs().lock().unwrap_or_else(|e| e.into_inner());
+                    let mut guard = pending_permission_cbs()
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner());
                     guard.drain(..).collect()
                 };
-                let fallback = probe_permission().map_or(Permission::Unavailable, android_format::resolve_permission);
+                let fallback = probe_permission()
+                    .map_or(Permission::Unavailable, android_format::resolve_permission);
                 for pending in callbacks {
-                    super::caught("a notification permission callback", (), || pending(fallback));
+                    super::caught("a notification permission callback", (), || {
+                        pending(fallback)
+                    });
                 }
             }
         }
@@ -382,9 +408,7 @@ pub(super) fn post(n: &Notification) -> bool {
         return false;
     };
     // SAFETY: `vm` is live for the process lifetime.
-    unsafe {
-        with_env(vm, |env| post_with_env(env, n)).unwrap_or(false)
-    }
+    unsafe { with_env(vm, |env| post_with_env(env, n)).unwrap_or(false) }
 }
 
 pub(super) fn remove(ids: &[&str]) {
@@ -394,27 +418,32 @@ pub(super) fn remove(ids: &[&str]) {
     let Some(vm) = resolve_vm() else {
         return;
     };
-    // SAFETY: `vm` is live for the process lifetime.
+    // SAFETY: `vm` is live for the process lifetime; `cancel_m` is resolved on `nm`'s runtime
+    // class with descriptor `(Ljava/lang/String;I)V` and called with a live `jstring` and `jint`.
     unsafe {
         with_env_void(vm, |env| {
             let Some(ctx) = promote_app_context(env) else {
                 return;
             };
-            let Some(nm) = notification_manager(env, ctx.obj()) else {
+            let Some(nm) = notification_manager(env, &ctx) else {
                 return;
             };
-            let Some(nm_cls) = get_object_class(env, nm.obj()) else {
+            let Some(nm_cls) = env.get_object_class(&nm) else {
                 return;
             };
-            let Some(cancel_m) =
-                get_method_id(env, nm_cls.obj(), c"cancel", c"(Ljava/lang/String;I)V")
+            let Some(cancel_m) = env.get_method_id(&nm_cls, c"cancel", c"(Ljava/lang/String;I)V")
             else {
                 return;
             };
             for id in ids {
-                if let Some(jtag) = to_jstring(env, id) {
-                    let args = [jvalue { l: jtag.obj() }, jvalue { i: NOTIFICATION_TAG_ID }];
-                    call_void_method(env, nm.obj(), cancel_m, &args);
+                if let Some(jtag) = env.to_jstring(id) {
+                    let args = [
+                        jvalue { l: jtag.obj() },
+                        jvalue {
+                            i: NOTIFICATION_TAG_ID,
+                        },
+                    ];
+                    env.call_void_method(&nm, cancel_m, &args);
                 }
             }
         });
@@ -430,12 +459,12 @@ pub(super) fn prepare() {
         with_env(vm, |env| {
             if let Some(ctx) = promote_app_context(env) {
                 let api = api_level(env);
-                if let Some(nm) = notification_manager(env, ctx.obj()) {
-                    ensure_channels(env, nm.obj(), api);
+                if let Some(nm) = notification_manager(env, &ctx) {
+                    ensure_channels(env, &nm, api);
                 }
             }
             let act = promote_live_activity(env)?;
-            read_activity_launch_intent(env, act.obj())
+            read_activity_launch_intent(env, &act)
         })
         .flatten()
     };
@@ -454,7 +483,7 @@ pub(super) fn inspect_launch_intent() {
     let parsed = unsafe {
         with_env(vm, |env| {
             let act = promote_live_activity(env)?;
-            read_activity_launch_intent(env, act.obj())
+            read_activity_launch_intent(env, &act)
         })
         .flatten()
     };
@@ -465,7 +494,10 @@ pub(super) fn inspect_launch_intent() {
 
 /// Drains buffered taps while the caller holds `super::handler()` (preserving lock ordering).
 pub(super) fn drain_pending_clicks() -> Vec<Click> {
-    pending_clicks().lock().unwrap_or_else(|e| e.into_inner()).drain()
+    pending_clicks()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .drain()
 }
 
 pub(super) fn app_focused() -> bool {
@@ -477,46 +509,46 @@ pub(super) fn app_focused() -> bool {
     let Some(vm) = resolve_vm() else {
         return false;
     };
-    // SAFETY: `vm` is live for the process lifetime.
+    // SAFETY: `vm` is live for the process lifetime; every JNI method/field ID below is resolved
+    // against its receiver's exact runtime class and invoked with matching argument types.
     unsafe {
         with_env(vm, |env| {
             if let Some(act) = promote_live_activity(env)
-                && let Some(act_cls) = get_object_class(env, act.obj())
-                && let Some(has_focus) = get_method_id(env, act_cls.obj(), c"hasWindowFocus", c"()Z")
-                && let Some(focused) = call_boolean_method(env, act.obj(), has_focus, &[])
+                && let Some(act_cls) = env.get_object_class(&act)
+                && let Some(has_focus) = env.get_method_id(&act_cls, c"hasWindowFocus", c"()Z")
+                && let Some(focused) = env.call_boolean_method(&act, has_focus, &[])
             {
                 return focused;
             }
-            let Some(am_cls) = find_class(env, c"android/app/ActivityManager") else {
+            let Some(am_cls) = env.find_class(c"android/app/ActivityManager") else {
                 return false;
             };
             let Some(info_cls) =
-                find_class(env, c"android/app/ActivityManager$RunningAppProcessInfo")
+                env.find_class(c"android/app/ActivityManager$RunningAppProcessInfo")
             else {
                 return false;
             };
-            let Some(ctor) = get_method_id(env, info_cls.obj(), c"<init>", c"()V") else {
+            let Some(ctor) = env.get_method_id(&info_cls, c"<init>", c"()V") else {
                 return false;
             };
-            let Some(info_obj) = new_object(env, info_cls.obj(), ctor, &[]) else {
+            let Some(info_obj) = env.new_object(&info_cls, ctor, &[]) else {
                 return false;
             };
-            let Some(get_state) = get_static_method_id(
-                env,
-                am_cls.obj(),
+            let Some(get_state) = env.get_static_method_id(
+                &am_cls,
                 c"getMyMemoryState",
                 c"(Landroid/app/ActivityManager$RunningAppProcessInfo;)V",
             ) else {
                 return false;
             };
             let arg = [jvalue { l: info_obj.obj() }];
-            if !call_static_void_method(env, am_cls.obj(), get_state, &arg) {
+            if !env.call_static_void_method(&am_cls, get_state, &arg) {
                 return false;
             }
-            let Some(imp_field) = get_field_id(env, info_cls.obj(), c"importance", c"I") else {
+            let Some(imp_field) = env.get_field_id(&info_cls, c"importance", c"I") else {
                 return false;
             };
-            get_int_field(env, info_obj.obj(), imp_field)
+            env.get_int_field(&info_obj, imp_field)
                 .is_some_and(android_format::is_process_foreground)
         })
         .unwrap_or(false)
@@ -567,82 +599,78 @@ fn resolve_vm() -> Option<*mut JavaVM> {
     }
 }
 
-unsafe fn promote_app_context(env: *mut JNIEnv) -> Option<LocalRef> {
+fn promote_app_context<'a>(env: Env<'a>) -> Option<LocalRef<'a>> {
     {
         let guard = host_refs().lock().unwrap_or_else(|e| e.into_inner());
         if !guard.app_context.is_null() {
-            // SAFETY: `guard.app_context` is a live global reference while under the lock.
+            // SAFETY: `guard.app_context` is a live `android.content.Context` global reference
+            // kept alive for the duration of the mutex guard.
             return unsafe { LocalRef::promote(env, guard.app_context) };
         }
     }
     // Fallback: `android.app.ActivityThread.currentApplication()` when `init` was not called.
-    // SAFETY: `env` is attached on this thread; exceptions are cleared inside JNI helpers.
-    unsafe {
-        let at_cls = find_class(env, c"android/app/ActivityThread")?;
-        let current = get_static_method_id(
-            env,
-            at_cls.obj(),
-            c"currentApplication",
-            c"()Landroid/app/Application;",
-        )?;
-        let app = call_static_object_method(env, at_cls.obj(), current, &[])?;
-        let global = new_global_ref(env, app.obj());
-        if !global.is_null() {
-            let mut guard = host_refs().lock().unwrap_or_else(|e| e.into_inner());
-            if guard.app_context.is_null() {
-                guard.app_context = global;
-            } else {
-                drop(guard);
-                delete_global_ref(env, global);
-            }
+    let at_cls = env.find_class(c"android/app/ActivityThread")?;
+    let current = env.get_static_method_id(
+        &at_cls,
+        c"currentApplication",
+        c"()Landroid/app/Application;",
+    )?;
+    // SAFETY: `current` is a static zero-arg method returning `android.app.Application` on `at_cls`.
+    let app = unsafe { env.call_static_object_method(&at_cls, current, &[]) }?;
+    let global = env.new_global_ref(&app);
+    if !global.is_null() {
+        let mut guard = host_refs().lock().unwrap_or_else(|e| e.into_inner());
+        if guard.app_context.is_null() {
+            guard.app_context = global;
+        } else {
+            drop(guard);
+            // SAFETY: `global` was just created on `env`'s VM and never published to `host_refs`.
+            unsafe { env.delete_global_ref(global) };
         }
-        Some(app)
     }
+    Some(app)
 }
 
-unsafe fn promote_live_activity(env: *mut JNIEnv) -> Option<LocalRef> {
+fn promote_live_activity<'a>(env: Env<'a>) -> Option<LocalRef<'a>> {
     let act = {
         let guard = host_refs().lock().unwrap_or_else(|e| e.into_inner());
         if guard.activity.is_null() {
             return None;
         }
-        // SAFETY: `guard.activity` is a live global reference while under the lock.
+        // SAFETY: `guard.activity` is a live `android.app.Activity` global reference while locked.
         unsafe { LocalRef::promote(env, guard.activity)? }
     };
-    // SAFETY: `act` is a live local reference to an `android.app.Activity`.
-    unsafe {
-        let cls = get_object_class(env, act.obj())?;
-        if let Some(is_fin) = get_method_id(env, cls.obj(), c"isFinishing", c"()Z")
-            && call_boolean_method(env, act.obj(), is_fin, &[]) == Some(true)
-        {
-            return None;
-        }
-        if let Some(is_dest) = get_method_id(env, cls.obj(), c"isDestroyed", c"()Z")
-            && call_boolean_method(env, act.obj(), is_dest, &[]) == Some(true)
-        {
-            return None;
-        }
+    let cls = env.get_object_class(&act)?;
+    if let Some(is_fin) = env.get_method_id(&cls, c"isFinishing", c"()Z")
+        // SAFETY: `is_fin` is a zero-arg `Z`-returning instance method on `act`'s runtime class.
+        && unsafe { env.call_boolean_method(&act, is_fin, &[]) } == Some(true)
+    {
+        return None;
+    }
+    if let Some(is_dest) = env.get_method_id(&cls, c"isDestroyed", c"()Z")
+        // SAFETY: `is_dest` is a zero-arg `Z`-returning instance method on `act`'s runtime class.
+        && unsafe { env.call_boolean_method(&act, is_dest, &[]) } == Some(true)
+    {
+        return None;
     }
     Some(act)
 }
 
-unsafe fn api_level(env: *mut JNIEnv) -> i32 {
+fn api_level(env: Env<'_>) -> i32 {
     let cached = CACHED_API_LEVEL.load(Ordering::Acquire);
     if cached > 0 {
         return cached;
     }
-    // SAFETY: `Build.VERSION.SDK_INT` is a static `int` field present since API 1.
-    let sdk = unsafe {
-        find_class(env, c"android/os/Build$VERSION")
-            .and_then(|cls| {
-                let field = get_static_field_id(env, cls.obj(), c"SDK_INT", c"I")?;
-                get_static_int_field(env, cls.obj(), field)
-            })
-            .unwrap_or(0)
-    };
+    let sdk = env
+        .find_class(c"android/os/Build$VERSION")
+        .and_then(|cls| {
+            let field = env.get_static_field_id(&cls, c"SDK_INT", c"I")?;
+            // SAFETY: `field` is the static `I` field `SDK_INT` resolved on `cls`.
+            unsafe { env.get_static_int_field(&cls, field) }
+        })
+        .unwrap_or(0);
     if sdk > 0 {
         CACHED_API_LEVEL.store(sdk, Ordering::Release);
     }
     sdk
 }
-

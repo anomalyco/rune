@@ -1,94 +1,28 @@
-//! Minimal zero-dependency JNI 1.6 C ABI bindings for the Android notification backend.
+//! Typed `jni-sys` JNI 1.6 C ABI helpers for the Android notification backend.
 //!
-//! Uses the frozen JNI 1.6 function-table slot indices (`JNIInvokeInterface_` /
-//! `JNINativeInterface_`) so `rune-notify` talks directly to Android's platform classes without
-//! adding crates.io dependencies or modifying `Cargo.lock`. Every string crosses JNI via UTF-16
-//! (`NewString` / `GetStringChars`) to handle supplementary-plane emoji and interior NUL bytes
-//! safely under CheckJNI.
+//! Uses `jni_sys::JNIInvokeInterface_` and `jni_sys::JNINativeInterface_` named function-table
+//! fields directly (matching `rune`'s Android host) instead of raw vtable slot indices or
+//! slot-to-function `transmute` casts. Every string crosses JNI via UTF-16 (`NewString` /
+//! `GetStringChars`) to handle supplementary-plane emoji and interior NUL bytes safely under
+//! CheckJNI.
+//!
+//! Remaining FFI proof obligations: `JavaVM` process lifetime, `JNIEnv` thread affinity (scoped
+//! via invariant [`Env<'a>`] and [`LocalRef<'a>`]), matching `jmethodID`/`jfieldID` runtime
+//! descriptors against `jvalue` argument slices, `GlobalRef` lifecycle across `HostRefs`, and
+//! the single POSIX `dlsym` pointer cast for `JNI_GetCreatedJavaVMs`.
 
-#![allow(unsafe_code, non_camel_case_types)]
+#![allow(unsafe_code)]
 
 use std::ffi::{CStr, c_char, c_int, c_void};
+use std::marker::PhantomData;
 use std::mem::{size_of, transmute};
-use std::ptr;
+use std::ptr::{self, NonNull};
 
-pub(super) type jboolean = u8;
-pub(super) type jbyte = i8;
-pub(super) type jchar = u16;
-pub(super) type jshort = i16;
-pub(super) type jint = i32;
-pub(super) type jlong = i64;
-pub(super) type jfloat = f32;
-pub(super) type jdouble = f64;
-pub(super) type jsize = jint;
-
-pub(super) type jobject = *mut c_void;
-pub(super) type jclass = jobject;
-pub(super) type jstring = jobject;
-pub(super) type jobjectArray = jobject;
-pub(super) type jmethodID = *mut c_void;
-pub(super) type jfieldID = *mut c_void;
-
-/// Opaque JNI `JavaVM` handle (first word points to the frozen `JNIInvokeInterface_` table).
-pub(super) type JavaVM = *const *const c_void;
-/// Opaque JNI `JNIEnv` handle (first word points to the frozen `JNINativeInterface_` table).
-pub(super) type JNIEnv = *const *const c_void;
-
-#[repr(C)]
-#[derive(Clone, Copy)]
-pub(super) union jvalue {
-    pub z: jboolean,
-    pub b: jbyte,
-    pub c: jchar,
-    pub s: jshort,
-    pub i: jint,
-    pub j: jlong,
-    pub f: jfloat,
-    pub d: jdouble,
-    pub l: jobject,
-}
-
-const _: () = assert!(size_of::<jvalue>() == 8);
-
-pub(super) const JNI_FALSE: jboolean = 0;
-pub(super) const JNI_TRUE: jboolean = 1;
-pub(super) const JNI_OK: jint = 0;
-pub(super) const JNI_EDETACHED: jint = -2;
-pub(super) const JNI_VERSION_1_6: jint = 0x0001_0006;
-
-// Frozen `JNIInvokeInterface_` vtable indices (JNI 1.6 specification).
-const VM_ATTACH_CURRENT_THREAD: usize = 4;
-const VM_DETACH_CURRENT_THREAD: usize = 5;
-const VM_GET_ENV: usize = 6;
-
-// Frozen `JNINativeInterface_` vtable indices (JNI 1.6 specification).
-const ENV_FIND_CLASS: usize = 6;
-const ENV_EXCEPTION_CLEAR: usize = 17;
-const ENV_NEW_GLOBAL_REF: usize = 21;
-const ENV_DELETE_GLOBAL_REF: usize = 22;
-const ENV_DELETE_LOCAL_REF: usize = 23;
-const ENV_NEW_LOCAL_REF: usize = 25;
-const ENV_NEW_OBJECT_A: usize = 30;
-const ENV_GET_OBJECT_CLASS: usize = 31;
-const ENV_IS_INSTANCE_OF: usize = 32;
-const ENV_GET_METHOD_ID: usize = 33;
-const ENV_CALL_OBJECT_METHOD_A: usize = 36;
-const ENV_CALL_BOOLEAN_METHOD_A: usize = 39;
-const ENV_CALL_INT_METHOD_A: usize = 51;
-const ENV_CALL_VOID_METHOD_A: usize = 63;
-const ENV_GET_FIELD_ID: usize = 94;
-const ENV_GET_INT_FIELD: usize = 100;
-const ENV_GET_STATIC_METHOD_ID: usize = 113;
-const ENV_CALL_STATIC_OBJECT_METHOD_A: usize = 116;
-const ENV_CALL_STATIC_VOID_METHOD_A: usize = 143;
-const ENV_GET_STATIC_FIELD_ID: usize = 144;
-const ENV_GET_STATIC_INT_FIELD: usize = 150;
-const ENV_NEW_STRING: usize = 163;
-const ENV_GET_STRING_LENGTH: usize = 164;
-const ENV_GET_STRING_CHARS: usize = 165;
-const ENV_RELEASE_STRING_CHARS: usize = 166;
-const ENV_NEW_OBJECT_ARRAY: usize = 172;
-const ENV_EXCEPTION_CHECK: usize = 228;
+use jni_sys::{
+    _jobject, JNI_EDETACHED, JNI_OK, JNI_VERSION_1_6, JNIEnv, JNIInvokeInterface_,
+    JNINativeInterface_, jchar, jclass, jfieldID, jmethodID, jsize, jstring,
+};
+pub(super) use jni_sys::{JNI_FALSE, JNI_TRUE, JavaVM, jint, jobject, jvalue};
 
 // Android bionic `<dlfcn.h>` constants (differ between LP64 and ILP32).
 const RTLD_NOLOAD: c_int = 0x4;
@@ -111,599 +45,697 @@ unsafe extern "C" {
 type GetCreatedJavaVmsFn =
     unsafe extern "system" fn(vm_buf: *mut *mut JavaVM, buf_len: jsize, n_vms: *mut jsize) -> jint;
 
+struct DlHandle(NonNull<c_void>);
+
+impl Drop for DlHandle {
+    fn drop(&mut self) {
+        // SAFETY: `self.0` was returned by `dlopen(..., RTLD_NOLOAD | RTLD_NOW)` and has not
+        // yet been closed; `dlclose` balances the dynamic-loader refcount increment.
+        unsafe {
+            let _ = dlclose(self.0.as_ptr());
+        }
+    }
+}
+
+/// Resolves `JNI_GetCreatedJavaVMs` from `handle` and queries the first running `JavaVM*`.
+///
+/// # Safety
+/// `handle` must be `RTLD_DEFAULT` or a live handle returned by `dlopen` that remains open until
+/// this call returns.
+unsafe fn query_vm_from_handle(handle: *mut c_void) -> *mut JavaVM {
+    let mut vm: *mut JavaVM = ptr::null_mut();
+    let mut count: jsize = 0;
+    // SAFETY: `handle` is valid per caller contract; `JNI_GetCreatedJavaVMs` has the standard
+    // JNI 1.6 Invocation API C signature (`GetCreatedJavaVmsFn`), pointer-sized on bionic ELF;
+    // `vm` and `count` are valid aligned out-pointers for 1 element.
+    let rc = unsafe {
+        let sym = dlsym(handle, c"JNI_GetCreatedJavaVMs".as_ptr());
+        if sym.is_null() {
+            return ptr::null_mut();
+        }
+        let get_vms: GetCreatedJavaVmsFn = transmute(sym);
+        get_vms(&mut vm, 1, &mut count)
+    };
+    if rc == JNI_OK && count > 0 {
+        vm
+    } else {
+        ptr::null_mut()
+    }
+}
+
 /// Attempts to locate an already-running ART `JavaVM*` via `JNI_GetCreatedJavaVMs` without
 /// loading new shared libraries (returns null in bare native test binaries).
 pub(super) fn discover_java_vm() -> *mut JavaVM {
-    // SAFETY: `dlsym` on `RTLD_DEFAULT` is read-only and returns null when absent.
-    let direct = unsafe { dlsym(RTLD_DEFAULT, c"JNI_GetCreatedJavaVMs".as_ptr()) };
+    // SAFETY: `RTLD_DEFAULT` is a valid read-only pseudo-handle for `dlsym` on bionic.
+    let direct = unsafe { query_vm_from_handle(RTLD_DEFAULT) };
     if !direct.is_null() {
-        // SAFETY: `JNI_GetCreatedJavaVMs` has the standard JNI Invocation API C signature.
-        let get_vms: GetCreatedJavaVmsFn = unsafe { transmute(direct) };
-        let vm = query_first_vm(get_vms);
-        if !vm.is_null() {
-            return vm;
-        }
+        return direct;
     }
     // On Android 12+ (API 31+), `libnativehelper.so` exports `JNI_GetCreatedJavaVMs`.
-    // SAFETY: `RTLD_NOLOAD` never loads a missing library; any non-null handle is closed below.
-    let handle = unsafe { dlopen(c"libnativehelper.so".as_ptr(), RTLD_NOLOAD | RTLD_NOW) };
-    if handle.is_null() {
+    // SAFETY: `RTLD_NOLOAD` never loads a missing library; any non-null handle is closed by `DlHandle`.
+    let raw = unsafe { dlopen(c"libnativehelper.so".as_ptr(), RTLD_NOLOAD | RTLD_NOW) };
+    let Some(handle) = NonNull::new(raw).map(DlHandle) else {
         return ptr::null_mut();
-    }
-    // SAFETY: `handle` is live until `dlclose` below.
-    let sym = unsafe { dlsym(handle, c"JNI_GetCreatedJavaVMs".as_ptr()) };
-    let vm = if sym.is_null() {
-        ptr::null_mut()
-    } else {
-        // SAFETY: `JNI_GetCreatedJavaVMs` has the standard JNI Invocation API C signature.
-        let get_vms: GetCreatedJavaVmsFn = unsafe { transmute(sym) };
-        query_first_vm(get_vms)
     };
-    // SAFETY: balances the `RTLD_NOLOAD` refcount increment from `dlopen` above.
-    unsafe {
-        let _ = dlclose(handle);
-    }
-    vm
+    // SAFETY: `handle.0` stays open until `handle` drops after `query_vm_from_handle` returns.
+    unsafe { query_vm_from_handle(handle.0.as_ptr()) }
 }
 
-fn query_first_vm(get_vms: GetCreatedJavaVmsFn) -> *mut JavaVM {
-    let mut vm: *mut JavaVM = ptr::null_mut();
-    let mut count: jsize = 0;
-    // SAFETY: `vm` holds storage for 1 `JavaVM*` and `count` is a valid out-pointer.
-    let rc = unsafe { get_vms(&mut vm, 1, &mut count) };
-    if rc == JNI_OK && count > 0 { vm } else { ptr::null_mut() }
-}
-
-unsafe fn vm_slot(vm: *mut JavaVM, slot: usize) -> Option<*const c_void> {
+/// Returns `vm`'s `JNIInvokeInterface_` function table when both `vm` and its table pointer are
+/// non-null.
+///
+/// # Safety
+/// `vm` must be null or a valid `JavaVM*` whose first word points to a live `JNIInvokeInterface_`
+/// table for at least `'a`.
+unsafe fn vm_table<'a>(vm: *mut JavaVM) -> Option<&'a JNIInvokeInterface_> {
     if vm.is_null() {
         return None;
     }
-    // SAFETY: caller guarantees `vm` is a valid `JavaVM*` pointing to `JNIInvokeInterface_`.
-    let table = unsafe { *vm };
-    if table.is_null() {
-        return None;
-    }
-    // SAFETY: `slot` is a frozen JNI 1.6 `JNIInvokeInterface_` index (< 8).
-    let fp = unsafe { *table.add(slot) };
-    (!fp.is_null()).then_some(fp)
+    // SAFETY: caller guarantees `vm` is valid and points to a live `JNIInvokeInterface_` pointer.
+    unsafe { (*vm).as_ref() }
 }
 
-unsafe fn env_slot(env: *mut JNIEnv, slot: usize) -> Option<*const c_void> {
-    if env.is_null() {
-        return None;
-    }
-    // SAFETY: caller guarantees `env` is a valid attached `JNIEnv*` pointing to `JNINativeInterface_`.
-    let table = unsafe { *env };
-    if table.is_null() {
-        return None;
-    }
-    // SAFETY: `slot` is a frozen JNI 1.6 `JNINativeInterface_` index (< 234).
-    let fp = unsafe { *table.add(slot) };
-    (!fp.is_null()).then_some(fp)
-}
-
-struct DetachGuard(*mut JavaVM);
+struct DetachGuard(NonNull<JavaVM>);
 
 impl Drop for DetachGuard {
     fn drop(&mut self) {
-        // SAFETY: `self.0` is the process `JavaVM*` that `with_env` attached on this thread.
+        let vm = self.0.as_ptr();
+        // SAFETY: `vm` is the live process `JavaVM*` that `with_env` attached on this thread.
         unsafe {
-            if let Some(fp) = vm_slot(self.0, VM_DETACH_CURRENT_THREAD) {
-                let detach: unsafe extern "system" fn(*mut JavaVM) -> jint = transmute(fp);
-                let _ = detach(self.0);
+            if let Some(detach) = vm_table(vm).and_then(|t| t.DetachCurrentThread) {
+                let _ = detach(vm);
             }
         }
     }
 }
 
-/// Runs `f` with a thread-attached `JNIEnv*`, automatically detaching if this call attached it.
+/// Scoped, thread-affine handle to an attached `JNIEnv*` whose `JNINativeInterface_` function
+/// table pointer is non-null and whose entry state has no pending Java exception.
+///
+/// Invariant in `'a`, `!Send`, and `!Sync`, so neither `Env<'a>` nor any [`LocalRef<'a>`] derived
+/// from it can escape [`with_env`] or cross threads.
+#[derive(Clone, Copy)]
+pub(super) struct Env<'a> {
+    raw: NonNull<JNIEnv>,
+    table: &'a JNINativeInterface_,
+    /// Invariance marker for `'a`; `NonNull` already makes `Env` `!Send` and `!Sync`.
+    _scope: PhantomData<fn(&'a ()) -> &'a ()>,
+}
+
+/// Runs `f` with a thread-attached [`Env`], automatically detaching on exit (including unwind) if
+/// this call attached the thread.
+///
+/// Returns `None` if `vm` is null, attachment fails, the `JNIEnv` function table is null, or an
+/// already-attached caller enters with a pending Java exception (preserving the caller's exception
+/// untouched).
 ///
 /// # Safety
-/// `vm` must be a live process `JavaVM*` (or null, in which case `None` is returned).
-pub(super) unsafe fn with_env<R>(vm: *mut JavaVM, f: impl FnOnce(*mut JNIEnv) -> R) -> Option<R> {
-    if vm.is_null() {
-        return None;
-    }
+/// `vm` must be null or a valid `JavaVM*` live for the remainder of the process lifetime.
+pub(super) unsafe fn with_env<R>(
+    vm: *mut JavaVM,
+    f: impl for<'a> FnOnce(Env<'a>) -> R,
+) -> Option<R> {
+    let vm_nn = NonNull::new(vm)?;
     let mut env_ptr: *mut c_void = ptr::null_mut();
-    // SAFETY: `vm` is valid per caller contract; `GetEnv` writes the thread's `JNIEnv*`.
-    let rc = unsafe {
-        let fp = vm_slot(vm, VM_GET_ENV)?;
-        let get_env: unsafe extern "system" fn(*mut JavaVM, *mut *mut c_void, jint) -> jint =
-            transmute(fp);
-        get_env(vm, &mut env_ptr, JNI_VERSION_1_6)
+    // SAFETY: `vm` is valid for the process lifetime per caller contract; `GetEnv` writes the
+    // calling thread's `JNIEnv*` into `env_ptr`.
+    let (vtable, rc) = unsafe {
+        let vtable = vm_table(vm)?;
+        let rc = (vtable.GetEnv?)(vm, &mut env_ptr, JNI_VERSION_1_6);
+        (vtable, rc)
     };
     let _detach = if rc == JNI_EDETACHED {
-        // SAFETY: attaching the current Rust thread writes a valid `JNIEnv*` to `env_ptr`.
-        let attach_rc = unsafe {
-            let fp = vm_slot(vm, VM_ATTACH_CURRENT_THREAD)?;
-            let attach: unsafe extern "system" fn(
-                *mut JavaVM,
-                *mut *mut c_void,
-                *mut c_void,
-            ) -> jint = transmute(fp);
-            attach(vm, &mut env_ptr, ptr::null_mut())
-        };
-        if attach_rc != JNI_OK || env_ptr.is_null() {
+        // SAFETY: attaching the current Rust thread writes a valid `JNIEnv*` into `env_ptr`.
+        let attach_rc = unsafe { (vtable.AttachCurrentThread?)(vm, &mut env_ptr, ptr::null_mut()) };
+        if attach_rc != JNI_OK {
             return None;
         }
-        Some(DetachGuard(vm))
-    } else if rc == JNI_OK && !env_ptr.is_null() {
+        Some(DetachGuard(vm_nn))
+    } else if rc == JNI_OK {
         None
     } else {
         return None;
     };
-    Some(f(env_ptr.cast::<JNIEnv>()))
+    let raw = NonNull::new(env_ptr.cast::<JNIEnv>())?;
+    // SAFETY: `raw` is attached to the current thread until `_detach` drops after `f` returns,
+    // and its first word points to ART's static `JNINativeInterface_` table.
+    let table = unsafe { (*raw.as_ptr()).as_ref()? };
+    let env = Env {
+        raw,
+        table,
+        _scope: PhantomData,
+    };
+    if env.has_pending_exception() {
+        return None;
+    }
+    Some(f(env))
 }
 
-/// Runs `f` with a thread-attached `JNIEnv*`, discarding whether attachment succeeded.
+/// Runs `f` with a thread-attached [`Env`], discarding whether attachment succeeded.
 ///
 /// # Safety
-/// `vm` must be a live process `JavaVM*` (or null, in which case this is a no-op).
-pub(super) unsafe fn with_env_void(vm: *mut JavaVM, f: impl FnOnce(*mut JNIEnv)) {
+/// `vm` must be null or a valid `JavaVM*` live for the remainder of the process lifetime.
+pub(super) unsafe fn with_env_void(vm: *mut JavaVM, f: impl for<'a> FnOnce(Env<'a>)) {
     // SAFETY: caller upholds `with_env`'s `vm` contract.
     if unsafe { with_env(vm, f) }.is_none() {}
 }
 
-/// Clears any pending Java exception on `env` and returns `true` if one was active.
-pub(super) unsafe fn clear_exception(env: *mut JNIEnv) -> bool {
-    // SAFETY: caller guarantees `env` is a valid attached `JNIEnv*`.
-    unsafe {
-        let Some(check_fp) = env_slot(env, ENV_EXCEPTION_CHECK) else {
-            return false;
+/// RAII owner of a non-null JNI local reference scoped to an [`Env<'a>`] (`!Send`, `!Sync`).
+///
+/// Automatically calls `DeleteLocalRef` on drop. The invariant `'a` lifetime prevents returning a
+/// local reference out of [`with_env`] past thread detachment.
+pub(super) struct LocalRef<'a> {
+    env: Env<'a>,
+    obj: NonNull<_jobject>,
+}
+
+impl<'a> LocalRef<'a> {
+    /// Clears any pending exception on `env` and adopts `obj`, dropping it if an exception was
+    /// pending or returning `None` if `obj` is null.
+    ///
+    /// # Safety
+    /// `obj` must be null or a newly created, unowned JNI local reference belonging to `env`.
+    unsafe fn adopt_checked(env: Env<'a>, obj: jobject) -> Option<Self> {
+        let threw = env.clear_exception();
+        let guard = Self {
+            env,
+            obj: NonNull::new(obj)?,
         };
-        let check: unsafe extern "system" fn(*mut JNIEnv) -> jboolean = transmute(check_fp);
-        if check(env) != JNI_FALSE {
-            if let Some(clear_fp) = env_slot(env, ENV_EXCEPTION_CLEAR) {
-                let clear: unsafe extern "system" fn(*mut JNIEnv) = transmute(clear_fp);
-                clear(env);
-            }
-            return true;
-        }
-        false
-    }
-}
-
-/// RAII owner of a JNI local reference, automatically deleted on drop (`!Send`, `!Sync`).
-pub(super) struct LocalRef {
-    env: *mut JNIEnv,
-    obj: jobject,
-}
-
-impl LocalRef {
-    /// Takes ownership of a newly created JNI local reference (null is a harmless no-op on drop).
-    pub(super) unsafe fn adopt(env: *mut JNIEnv, obj: jobject) -> Self {
-        Self { env, obj }
+        if threw { None } else { Some(guard) }
     }
 
     /// Promotes a live global or local reference into a new local reference owned by this guard.
-    pub(super) unsafe fn promote(env: *mut JNIEnv, obj: jobject) -> Option<Self> {
-        if obj.is_null() || env.is_null() {
+    ///
+    /// # Safety
+    /// `obj` must be null or a live JNI local/global reference valid on `env`'s thread.
+    pub(super) unsafe fn promote(env: Env<'a>, obj: jobject) -> Option<Self> {
+        if obj.is_null() {
             return None;
         }
-        // SAFETY: `env` is attached on this thread and `obj` is live per caller contract.
-        unsafe {
-            let fp = env_slot(env, ENV_NEW_LOCAL_REF)?;
-            let new_local: unsafe extern "system" fn(*mut JNIEnv, jobject) -> jobject =
-                transmute(fp);
-            let local = new_local(env, obj);
-            if clear_exception(env) || local.is_null() {
-                delete_local_ref(env, local);
-                return None;
-            }
-            Some(Self { env, obj: local })
-        }
+        let new_local = env.table.NewLocalRef?;
+        // SAFETY: `env` is attached with no pending exception, `obj` is live per caller contract,
+        // and `NewLocalRef` returns null or a fresh unowned local reference.
+        unsafe { Self::adopt_checked(env, new_local(env.as_ptr(), obj)) }
     }
 
+    #[inline]
     pub(super) fn obj(&self) -> jobject {
-        self.obj
-    }
-
-    pub(super) fn is_null(&self) -> bool {
-        self.obj.is_null()
+        self.obj.as_ptr()
     }
 }
 
-impl Drop for LocalRef {
+impl Drop for LocalRef<'_> {
     fn drop(&mut self) {
-        // SAFETY: `self.obj` is owned by this guard and created on `self.env`'s thread.
-        unsafe { delete_local_ref(self.env, self.obj) };
-    }
-}
-
-unsafe fn delete_local_ref(env: *mut JNIEnv, obj: jobject) {
-    if obj.is_null() || env.is_null() {
-        return;
-    }
-    // SAFETY: `env` is valid and `obj` is an owned local reference.
-    unsafe {
-        if let Some(fp) = env_slot(env, ENV_DELETE_LOCAL_REF) {
-            let del: unsafe extern "system" fn(*mut JNIEnv, jobject) = transmute(fp);
-            del(env, obj);
+        if let Some(del) = self.env.table.DeleteLocalRef {
+            // SAFETY: `self.obj` is an owned non-null local reference created on `self.env`'s
+            // thread; `DeleteLocalRef` is safe even if a Java exception is pending.
+            unsafe { del(self.env.as_ptr(), self.obj.as_ptr()) };
         }
     }
 }
 
-pub(super) unsafe fn new_global_ref(env: *mut JNIEnv, obj: jobject) -> jobject {
-    if obj.is_null() || env.is_null() {
-        return ptr::null_mut();
+/// RAII owner of a non-null `java.lang.Class` (`jclass`) local reference scoped to [`Env<'a>`].
+///
+/// Constructed exclusively by [`Env::find_class`] and [`Env::get_object_class`], guaranteeing
+/// that class-only JNI calls (`GetMethodID`, `GetFieldID`, `IsInstanceOf`, etc.) receive an
+/// actual `java.lang.Class` reference.
+pub(super) struct LocalClass<'a>(LocalRef<'a>);
+
+impl LocalClass<'_> {
+    #[inline]
+    pub(super) fn as_raw(&self) -> jclass {
+        self.0.obj()
     }
-    // SAFETY: `env` and `obj` are valid JNI handles on this thread.
-    unsafe {
-        let Some(fp) = env_slot(env, ENV_NEW_GLOBAL_REF) else {
+}
+
+struct StringCharsGuard<'a> {
+    env: Env<'a>,
+    jstr: jstring,
+    chars: *const jchar,
+}
+
+impl Drop for StringCharsGuard<'_> {
+    fn drop(&mut self) {
+        if let Some(release) = self.env.table.ReleaseStringChars {
+            // SAFETY: `self.chars` is a non-null pointer returned by
+            // `GetStringChars(self.env, self.jstr, null)` and not yet released;
+            // `ReleaseStringChars` is safe even if a Java exception is pending.
+            unsafe { release(self.env.as_ptr(), self.jstr, self.chars) };
+        }
+    }
+}
+
+#[inline]
+fn args_ptr(args: &[jvalue]) -> *const jvalue {
+    if args.is_empty() {
+        ptr::null()
+    } else {
+        args.as_ptr()
+    }
+}
+
+impl<'a> Env<'a> {
+    #[inline]
+    fn as_ptr(self) -> *mut JNIEnv {
+        self.raw.as_ptr()
+    }
+
+    fn has_pending_exception(self) -> bool {
+        let Some(check) = self.table.ExceptionCheck else {
+            return false;
+        };
+        // SAFETY: `self` is an attached `JNIEnv*` on this thread; `ExceptionCheck` is safe to
+        // call regardless of pending exception state.
+        unsafe { check(self.as_ptr()) != JNI_FALSE }
+    }
+
+    fn clear_exception(self) -> bool {
+        if !self.has_pending_exception() {
+            return false;
+        }
+        if let Some(clear) = self.table.ExceptionClear {
+            // SAFETY: `self` is an attached `JNIEnv*` on this thread; `ExceptionClear` is safe
+            // to call with a pending exception.
+            unsafe { clear(self.as_ptr()) };
+        }
+        true
+    }
+
+    #[inline]
+    fn ok<T>(self, val: T) -> Option<T> {
+        (!self.clear_exception()).then_some(val)
+    }
+
+    #[inline]
+    fn ok_ptr<T>(self, ptr: *mut T) -> Option<*mut T> {
+        (!self.clear_exception() && !ptr.is_null()).then_some(ptr)
+    }
+
+    /// Creates a new JNI global reference for `obj`, or returns null on failure (clearing any
+    /// pending exception and releasing any non-null reference if an exception was pending).
+    pub(super) fn new_global_ref(self, obj: &LocalRef<'a>) -> jobject {
+        let Some(new_global) = self.table.NewGlobalRef else {
             return ptr::null_mut();
         };
-        let new_global: unsafe extern "system" fn(*mut JNIEnv, jobject) -> jobject = transmute(fp);
-        let g = new_global(env, obj);
-        if clear_exception(env) { ptr::null_mut() } else { g }
-    }
-}
-
-pub(super) unsafe fn delete_global_ref(env: *mut JNIEnv, obj: jobject) {
-    if obj.is_null() || env.is_null() {
-        return;
-    }
-    // SAFETY: `env` is valid and `obj` is an owned global reference.
-    unsafe {
-        if let Some(fp) = env_slot(env, ENV_DELETE_GLOBAL_REF) {
-            let del: unsafe extern "system" fn(*mut JNIEnv, jobject) = transmute(fp);
-            del(env, obj);
+        // SAFETY: `self` is attached with no pending exception and `obj` is a live non-null local
+        // reference on this thread.
+        let g = unsafe { new_global(self.as_ptr(), obj.obj()) };
+        if self.clear_exception() {
+            // SAFETY: `g` is null or a fresh unowned global reference created on `self`'s VM;
+            // delete it so the global-reference table slot does not leak.
+            unsafe { self.delete_global_ref(g) };
+            ptr::null_mut()
+        } else {
+            g
         }
     }
-}
 
-pub(super) unsafe fn find_class(env: *mut JNIEnv, name: &CStr) -> Option<LocalRef> {
-    // SAFETY: `env` is attached and `name` is a NUL-terminated JNI class descriptor.
-    unsafe {
-        let fp = env_slot(env, ENV_FIND_CLASS)?;
-        let find: unsafe extern "system" fn(*mut JNIEnv, *const c_char) -> jclass = transmute(fp);
-        let cls = LocalRef::adopt(env, find(env, name.as_ptr()));
-        if clear_exception(env) || cls.is_null() { None } else { Some(cls) }
+    /// Releases an owned JNI global reference (null is a harmless no-op).
+    ///
+    /// # Safety
+    /// `obj` must be null or an owned JNI global reference created by the same `JavaVM` as `self`
+    /// that will not be used or deleted again after this call.
+    pub(super) unsafe fn delete_global_ref(self, obj: jobject) {
+        if obj.is_null() {
+            return;
+        }
+        if let Some(del) = self.table.DeleteGlobalRef {
+            // SAFETY: `self` is attached to the owning `JavaVM` and `obj` is an owned global ref.
+            unsafe { del(self.as_ptr(), obj) };
+        }
     }
-}
 
-pub(super) unsafe fn get_object_class(env: *mut JNIEnv, obj: jobject) -> Option<LocalRef> {
-    if obj.is_null() {
-        return None;
-    }
-    // SAFETY: `env` is attached and `obj` is a non-null live reference.
-    unsafe {
-        let fp = env_slot(env, ENV_GET_OBJECT_CLASS)?;
-        let get: unsafe extern "system" fn(*mut JNIEnv, jobject) -> jclass = transmute(fp);
-        let cls = LocalRef::adopt(env, get(env, obj));
-        if clear_exception(env) || cls.is_null() { None } else { Some(cls) }
-    }
-}
-
-pub(super) unsafe fn is_instance_of(env: *mut JNIEnv, obj: jobject, cls: jclass) -> bool {
-    if obj.is_null() || cls.is_null() {
-        return false;
-    }
-    // SAFETY: `env`, `obj`, and `cls` are valid live JNI references.
-    unsafe {
-        let Some(fp) = env_slot(env, ENV_IS_INSTANCE_OF) else {
-            return false;
-        };
-        let check: unsafe extern "system" fn(*mut JNIEnv, jobject, jclass) -> jboolean =
-            transmute(fp);
-        let res = check(env, obj, cls);
-        !clear_exception(env) && res != JNI_FALSE
-    }
-}
-
-pub(super) unsafe fn get_method_id(
-    env: *mut JNIEnv,
-    cls: jclass,
-    name: &CStr,
-    sig: &CStr,
-) -> Option<jmethodID> {
-    // SAFETY: `env` and `cls` are valid; `name` and `sig` are NUL-terminated JNI strings.
-    unsafe {
-        let fp = env_slot(env, ENV_GET_METHOD_ID)?;
-        let get: unsafe extern "system" fn(
-            *mut JNIEnv,
-            jclass,
-            *const c_char,
-            *const c_char,
-        ) -> jmethodID = transmute(fp);
-        let id = get(env, cls, name.as_ptr(), sig.as_ptr());
-        if clear_exception(env) || id.is_null() { None } else { Some(id) }
-    }
-}
-
-pub(super) unsafe fn get_static_method_id(
-    env: *mut JNIEnv,
-    cls: jclass,
-    name: &CStr,
-    sig: &CStr,
-) -> Option<jmethodID> {
-    // SAFETY: `env` and `cls` are valid; `name` and `sig` are NUL-terminated JNI strings.
-    unsafe {
-        let fp = env_slot(env, ENV_GET_STATIC_METHOD_ID)?;
-        let get: unsafe extern "system" fn(
-            *mut JNIEnv,
-            jclass,
-            *const c_char,
-            *const c_char,
-        ) -> jmethodID = transmute(fp);
-        let id = get(env, cls, name.as_ptr(), sig.as_ptr());
-        if clear_exception(env) || id.is_null() { None } else { Some(id) }
-    }
-}
-
-pub(super) unsafe fn get_field_id(
-    env: *mut JNIEnv,
-    cls: jclass,
-    name: &CStr,
-    sig: &CStr,
-) -> Option<jfieldID> {
-    // SAFETY: `env` and `cls` are valid; `name` and `sig` are NUL-terminated JNI strings.
-    unsafe {
-        let fp = env_slot(env, ENV_GET_FIELD_ID)?;
-        let get: unsafe extern "system" fn(
-            *mut JNIEnv,
-            jclass,
-            *const c_char,
-            *const c_char,
-        ) -> jfieldID = transmute(fp);
-        let id = get(env, cls, name.as_ptr(), sig.as_ptr());
-        if clear_exception(env) || id.is_null() { None } else { Some(id) }
-    }
-}
-
-pub(super) unsafe fn get_static_field_id(
-    env: *mut JNIEnv,
-    cls: jclass,
-    name: &CStr,
-    sig: &CStr,
-) -> Option<jfieldID> {
-    // SAFETY: `env` and `cls` are valid; `name` and `sig` are NUL-terminated JNI strings.
-    unsafe {
-        let fp = env_slot(env, ENV_GET_STATIC_FIELD_ID)?;
-        let get: unsafe extern "system" fn(
-            *mut JNIEnv,
-            jclass,
-            *const c_char,
-            *const c_char,
-        ) -> jfieldID = transmute(fp);
-        let id = get(env, cls, name.as_ptr(), sig.as_ptr());
-        if clear_exception(env) || id.is_null() { None } else { Some(id) }
-    }
-}
-
-pub(super) unsafe fn get_int_field(env: *mut JNIEnv, obj: jobject, field: jfieldID) -> Option<jint> {
-    // SAFETY: caller provides a valid `env`, live `obj`, and matching `I` field ID.
-    unsafe {
-        let fp = env_slot(env, ENV_GET_INT_FIELD)?;
-        let get: unsafe extern "system" fn(*mut JNIEnv, jobject, jfieldID) -> jint = transmute(fp);
-        let val = get(env, obj, field);
-        if clear_exception(env) { None } else { Some(val) }
-    }
-}
-
-pub(super) unsafe fn get_static_int_field(
-    env: *mut JNIEnv,
-    cls: jclass,
-    field: jfieldID,
-) -> Option<jint> {
-    // SAFETY: caller provides a valid `env`, live `cls`, and matching static `I` field ID.
-    unsafe {
-        let fp = env_slot(env, ENV_GET_STATIC_INT_FIELD)?;
-        let get: unsafe extern "system" fn(*mut JNIEnv, jclass, jfieldID) -> jint = transmute(fp);
-        let val = get(env, cls, field);
-        if clear_exception(env) { None } else { Some(val) }
-    }
-}
-
-pub(super) unsafe fn new_object(
-    env: *mut JNIEnv,
-    cls: jclass,
-    ctor: jmethodID,
-    args: &[jvalue],
-) -> Option<LocalRef> {
-    let args_ptr = if args.is_empty() { ptr::null() } else { args.as_ptr() };
-    // SAFETY: caller matches `ctor` descriptor to `args`.
-    unsafe {
-        let fp = env_slot(env, ENV_NEW_OBJECT_A)?;
-        let create: unsafe extern "system" fn(
-            *mut JNIEnv,
-            jclass,
-            jmethodID,
-            *const jvalue,
-        ) -> jobject = transmute(fp);
-        let obj = LocalRef::adopt(env, create(env, cls, ctor, args_ptr));
-        if clear_exception(env) || obj.is_null() { None } else { Some(obj) }
-    }
-}
-
-pub(super) unsafe fn call_object_method(
-    env: *mut JNIEnv,
-    obj: jobject,
-    method: jmethodID,
-    args: &[jvalue],
-) -> Option<LocalRef> {
-    let args_ptr = if args.is_empty() { ptr::null() } else { args.as_ptr() };
-    // SAFETY: caller matches `method` descriptor to `args`.
-    unsafe {
-        let fp = env_slot(env, ENV_CALL_OBJECT_METHOD_A)?;
-        let call: unsafe extern "system" fn(
-            *mut JNIEnv,
-            jobject,
-            jmethodID,
-            *const jvalue,
-        ) -> jobject = transmute(fp);
-        let ret = LocalRef::adopt(env, call(env, obj, method, args_ptr));
-        if clear_exception(env) || ret.is_null() { None } else { Some(ret) }
-    }
-}
-
-pub(super) unsafe fn call_static_object_method(
-    env: *mut JNIEnv,
-    cls: jclass,
-    method: jmethodID,
-    args: &[jvalue],
-) -> Option<LocalRef> {
-    let args_ptr = if args.is_empty() { ptr::null() } else { args.as_ptr() };
-    // SAFETY: caller matches `method` descriptor to `args`.
-    unsafe {
-        let fp = env_slot(env, ENV_CALL_STATIC_OBJECT_METHOD_A)?;
-        let call: unsafe extern "system" fn(
-            *mut JNIEnv,
-            jclass,
-            jmethodID,
-            *const jvalue,
-        ) -> jobject = transmute(fp);
-        let ret = LocalRef::adopt(env, call(env, cls, method, args_ptr));
-        if clear_exception(env) || ret.is_null() { None } else { Some(ret) }
-    }
-}
-
-pub(super) unsafe fn call_boolean_method(
-    env: *mut JNIEnv,
-    obj: jobject,
-    method: jmethodID,
-    args: &[jvalue],
-) -> Option<bool> {
-    let args_ptr = if args.is_empty() { ptr::null() } else { args.as_ptr() };
-    // SAFETY: caller matches `method` descriptor to `args`.
-    unsafe {
-        let fp = env_slot(env, ENV_CALL_BOOLEAN_METHOD_A)?;
-        let call: unsafe extern "system" fn(
-            *mut JNIEnv,
-            jobject,
-            jmethodID,
-            *const jvalue,
-        ) -> jboolean = transmute(fp);
-        let ret = call(env, obj, method, args_ptr);
-        if clear_exception(env) { None } else { Some(ret != JNI_FALSE) }
-    }
-}
-
-pub(super) unsafe fn call_int_method(
-    env: *mut JNIEnv,
-    obj: jobject,
-    method: jmethodID,
-    args: &[jvalue],
-) -> Option<jint> {
-    let args_ptr = if args.is_empty() { ptr::null() } else { args.as_ptr() };
-    // SAFETY: caller matches `method` descriptor to `args`.
-    unsafe {
-        let fp = env_slot(env, ENV_CALL_INT_METHOD_A)?;
-        let call: unsafe extern "system" fn(
-            *mut JNIEnv,
-            jobject,
-            jmethodID,
-            *const jvalue,
-        ) -> jint = transmute(fp);
-        let ret = call(env, obj, method, args_ptr);
-        if clear_exception(env) { None } else { Some(ret) }
-    }
-}
-
-pub(super) unsafe fn call_void_method(
-    env: *mut JNIEnv,
-    obj: jobject,
-    method: jmethodID,
-    args: &[jvalue],
-) -> bool {
-    let args_ptr = if args.is_empty() { ptr::null() } else { args.as_ptr() };
-    // SAFETY: caller matches `method` descriptor to `args`.
-    unsafe {
-        let Some(fp) = env_slot(env, ENV_CALL_VOID_METHOD_A) else {
-            return false;
-        };
-        let call: unsafe extern "system" fn(*mut JNIEnv, jobject, jmethodID, *const jvalue) =
-            transmute(fp);
-        call(env, obj, method, args_ptr);
-        !clear_exception(env)
-    }
-}
-
-pub(super) unsafe fn call_static_void_method(
-    env: *mut JNIEnv,
-    cls: jclass,
-    method: jmethodID,
-    args: &[jvalue],
-) -> bool {
-    let args_ptr = if args.is_empty() { ptr::null() } else { args.as_ptr() };
-    // SAFETY: caller matches `method` descriptor to `args`.
-    unsafe {
-        let Some(fp) = env_slot(env, ENV_CALL_STATIC_VOID_METHOD_A) else {
-            return false;
-        };
-        let call: unsafe extern "system" fn(*mut JNIEnv, jclass, jmethodID, *const jvalue) =
-            transmute(fp);
-        call(env, cls, method, args_ptr);
-        !clear_exception(env)
-    }
-}
-
-pub(super) unsafe fn new_object_array(
-    env: *mut JNIEnv,
-    len: jsize,
-    element_cls: jclass,
-    initial: jobject,
-) -> Option<LocalRef> {
-    // SAFETY: `env` and `element_cls` are valid live references; `initial` may be null.
-    unsafe {
-        let fp = env_slot(env, ENV_NEW_OBJECT_ARRAY)?;
-        let make: unsafe extern "system" fn(
-            *mut JNIEnv,
-            jsize,
-            jclass,
-            jobject,
-        ) -> jobjectArray = transmute(fp);
-        let arr = LocalRef::adopt(env, make(env, len, element_cls, initial));
-        if clear_exception(env) || arr.is_null() { None } else { Some(arr) }
-    }
-}
-
-/// Encodes a Rust UTF-8 string into a Java `String` via UTF-16 (`NewString`).
-pub(super) unsafe fn to_jstring(env: *mut JNIEnv, s: &str) -> Option<LocalRef> {
-    let utf16: Vec<u16> = s.encode_utf16().collect();
-    let len = jsize::try_from(utf16.len()).ok()?;
-    // SAFETY: `NewString` reads `len` UTF-16 code units without dereferencing when `len == 0`.
-    unsafe {
-        let fp = env_slot(env, ENV_NEW_STRING)?;
-        let make: unsafe extern "system" fn(*mut JNIEnv, *const jchar, jsize) -> jstring =
-            transmute(fp);
-        let jstr = LocalRef::adopt(env, make(env, utf16.as_ptr(), len));
-        if clear_exception(env) || jstr.is_null() { None } else { Some(jstr) }
-    }
-}
-
-/// Decodes a Java `String` into a Rust `String` via UTF-16 (`GetStringChars`).
-pub(super) unsafe fn from_jstring(env: *mut JNIEnv, jstr: jstring) -> Option<String> {
-    if jstr.is_null() {
-        return None;
-    }
-    // SAFETY: `env` and `jstr` are valid JNI handles; `GetStringChars` is paired with `ReleaseStringChars`.
-    unsafe {
-        let len_fp = env_slot(env, ENV_GET_STRING_LENGTH)?;
-        let get_len: unsafe extern "system" fn(*mut JNIEnv, jstring) -> jsize = transmute(len_fp);
-        let len = get_len(env, jstr);
-        if clear_exception(env) {
+    /// Looks up a class by ASCII JNI internal name (e.g. `c"android/content/Context"`).
+    pub(super) fn find_class(self, name: &CStr) -> Option<LocalClass<'a>> {
+        if !name.to_bytes().is_ascii() {
             return None;
         }
-        if len <= 0 {
+        let find = self.table.FindClass?;
+        // SAFETY: `self` is attached with no pending exception, ASCII `CStr` is valid
+        // NUL-terminated Modified UTF-8, and `FindClass` returns null or a fresh `jclass` ref.
+        unsafe { LocalRef::adopt_checked(self, find(self.as_ptr(), name.as_ptr())) }.map(LocalClass)
+    }
+
+    /// Returns the runtime `java.lang.Class` of `obj`.
+    pub(super) fn get_object_class(self, obj: &LocalRef<'a>) -> Option<LocalClass<'a>> {
+        let get = self.table.GetObjectClass?;
+        // SAFETY: `self` is attached with no pending exception, `obj` is a live non-null local
+        // reference, and `GetObjectClass` returns null or a fresh `jclass` local reference.
+        unsafe { LocalRef::adopt_checked(self, get(self.as_ptr(), obj.obj())) }.map(LocalClass)
+    }
+
+    /// Reports whether `obj` is an instance of `cls`.
+    pub(super) fn is_instance_of(self, obj: &LocalRef<'a>, cls: &LocalClass<'a>) -> bool {
+        let Some(check) = self.table.IsInstanceOf else {
+            return false;
+        };
+        // SAFETY: `self` is attached with no pending exception, `obj` is a live local reference,
+        // and `cls` is a live `java.lang.Class` local reference.
+        let res = unsafe { check(self.as_ptr(), obj.obj(), cls.as_raw()) };
+        !self.clear_exception() && res != JNI_FALSE
+    }
+
+    /// Resolves an instance method ID using ASCII JNI name and descriptor strings.
+    pub(super) fn get_method_id(
+        self,
+        cls: &LocalClass<'a>,
+        name: &CStr,
+        sig: &CStr,
+    ) -> Option<jmethodID> {
+        if !name.to_bytes().is_ascii() || !sig.to_bytes().is_ascii() {
+            return None;
+        }
+        let get = self.table.GetMethodID?;
+        // SAFETY: `self` is attached with no pending exception, `cls` is a live `java.lang.Class`,
+        // and ASCII `CStr`s are valid NUL-terminated Modified UTF-8 strings.
+        let id = unsafe { get(self.as_ptr(), cls.as_raw(), name.as_ptr(), sig.as_ptr()) };
+        self.ok_ptr(id)
+    }
+
+    /// Resolves a static method ID using ASCII JNI name and descriptor strings.
+    pub(super) fn get_static_method_id(
+        self,
+        cls: &LocalClass<'a>,
+        name: &CStr,
+        sig: &CStr,
+    ) -> Option<jmethodID> {
+        if !name.to_bytes().is_ascii() || !sig.to_bytes().is_ascii() {
+            return None;
+        }
+        let get = self.table.GetStaticMethodID?;
+        // SAFETY: `self` is attached with no pending exception, `cls` is a live `java.lang.Class`,
+        // and ASCII `CStr`s are valid NUL-terminated Modified UTF-8 strings.
+        let id = unsafe { get(self.as_ptr(), cls.as_raw(), name.as_ptr(), sig.as_ptr()) };
+        self.ok_ptr(id)
+    }
+
+    /// Resolves an instance field ID using ASCII JNI name and descriptor strings.
+    pub(super) fn get_field_id(
+        self,
+        cls: &LocalClass<'a>,
+        name: &CStr,
+        sig: &CStr,
+    ) -> Option<jfieldID> {
+        if !name.to_bytes().is_ascii() || !sig.to_bytes().is_ascii() {
+            return None;
+        }
+        let get = self.table.GetFieldID?;
+        // SAFETY: `self` is attached with no pending exception, `cls` is a live `java.lang.Class`,
+        // and ASCII `CStr`s are valid NUL-terminated Modified UTF-8 strings.
+        let id = unsafe { get(self.as_ptr(), cls.as_raw(), name.as_ptr(), sig.as_ptr()) };
+        self.ok_ptr(id)
+    }
+
+    /// Resolves a static field ID using ASCII JNI name and descriptor strings.
+    pub(super) fn get_static_field_id(
+        self,
+        cls: &LocalClass<'a>,
+        name: &CStr,
+        sig: &CStr,
+    ) -> Option<jfieldID> {
+        if !name.to_bytes().is_ascii() || !sig.to_bytes().is_ascii() {
+            return None;
+        }
+        let get = self.table.GetStaticFieldID?;
+        // SAFETY: `self` is attached with no pending exception, `cls` is a live `java.lang.Class`,
+        // and ASCII `CStr`s are valid NUL-terminated Modified UTF-8 strings.
+        let id = unsafe { get(self.as_ptr(), cls.as_raw(), name.as_ptr(), sig.as_ptr()) };
+        self.ok_ptr(id)
+    }
+
+    /// Reads an instance `int` (`I`) field from `obj`.
+    ///
+    /// # Safety
+    /// `field` must be a valid instance field ID of type `I` belonging to `obj`'s runtime class
+    /// (or a superclass/interface thereof).
+    pub(super) unsafe fn get_int_field(self, obj: &LocalRef<'a>, field: jfieldID) -> Option<jint> {
+        if field.is_null() {
+            return None;
+        }
+        let get = self.table.GetIntField?;
+        // SAFETY: `self` is attached with no pending exception, `obj` is live, and `field` is a
+        // matching instance `I` field ID per caller contract.
+        let val = unsafe { get(self.as_ptr(), obj.obj(), field) };
+        self.ok(val)
+    }
+
+    /// Reads a static `int` (`I`) field from `cls`.
+    ///
+    /// # Safety
+    /// `field` must be a valid static field ID of type `I` belonging to `cls`.
+    pub(super) unsafe fn get_static_int_field(
+        self,
+        cls: &LocalClass<'a>,
+        field: jfieldID,
+    ) -> Option<jint> {
+        if field.is_null() {
+            return None;
+        }
+        let get = self.table.GetStaticIntField?;
+        // SAFETY: `self` is attached with no pending exception, `cls` is live, and `field` is a
+        // matching static `I` field ID per caller contract.
+        let val = unsafe { get(self.as_ptr(), cls.as_raw(), field) };
+        self.ok(val)
+    }
+
+    /// Allocates and constructs a new instance of `cls` using `ctor` (`<init>`).
+    ///
+    /// # Safety
+    /// `ctor` must be a valid `<init>` `jmethodID` for `cls` whose parameter count and types match
+    /// `args`, with every object `jvalue.l` in `args` null or a live JNI reference on this thread.
+    pub(super) unsafe fn new_object(
+        self,
+        cls: &LocalClass<'a>,
+        ctor: jmethodID,
+        args: &[jvalue],
+    ) -> Option<LocalRef<'a>> {
+        if ctor.is_null() {
+            return None;
+        }
+        let create = self.table.NewObjectA?;
+        // SAFETY: `self` is attached with no pending exception, `cls` is live, `ctor`/`args` match
+        // per caller contract, and `NewObjectA` returns null or a fresh local reference.
+        unsafe {
+            LocalRef::adopt_checked(
+                self,
+                create(self.as_ptr(), cls.as_raw(), ctor, args_ptr(args)),
+            )
+        }
+    }
+
+    /// Calls an object-returning instance method on `obj`.
+    ///
+    /// # Safety
+    /// `method` must be a valid object-returning instance `jmethodID` for `obj`'s class whose
+    /// parameter count and types match `args`, with every object `jvalue.l` live or null.
+    pub(super) unsafe fn call_object_method(
+        self,
+        obj: &LocalRef<'a>,
+        method: jmethodID,
+        args: &[jvalue],
+    ) -> Option<LocalRef<'a>> {
+        if method.is_null() {
+            return None;
+        }
+        let call = self.table.CallObjectMethodA?;
+        // SAFETY: `self` is attached with no pending exception, `obj` is live, `method`/`args`
+        // match per caller contract, and `CallObjectMethodA` returns null or a fresh local ref.
+        unsafe {
+            LocalRef::adopt_checked(self, call(self.as_ptr(), obj.obj(), method, args_ptr(args)))
+        }
+    }
+
+    /// Calls an object-returning static method on `cls`.
+    ///
+    /// # Safety
+    /// `method` must be a valid object-returning static `jmethodID` for `cls` whose parameter count
+    /// and types match `args`, with every object `jvalue.l` live or null.
+    pub(super) unsafe fn call_static_object_method(
+        self,
+        cls: &LocalClass<'a>,
+        method: jmethodID,
+        args: &[jvalue],
+    ) -> Option<LocalRef<'a>> {
+        if method.is_null() {
+            return None;
+        }
+        let call = self.table.CallStaticObjectMethodA?;
+        // SAFETY: `self` is attached with no pending exception, `cls` is live, `method`/`args`
+        // match per caller contract, and `CallStaticObjectMethodA` returns null or a fresh ref.
+        unsafe {
+            LocalRef::adopt_checked(
+                self,
+                call(self.as_ptr(), cls.as_raw(), method, args_ptr(args)),
+            )
+        }
+    }
+
+    /// Calls a `boolean`-returning instance method on `obj`.
+    ///
+    /// # Safety
+    /// `method` must be a valid `Z`-returning instance `jmethodID` for `obj`'s class whose
+    /// parameter count and types match `args`, with every object `jvalue.l` live or null.
+    pub(super) unsafe fn call_boolean_method(
+        self,
+        obj: &LocalRef<'a>,
+        method: jmethodID,
+        args: &[jvalue],
+    ) -> Option<bool> {
+        if method.is_null() {
+            return None;
+        }
+        let call = self.table.CallBooleanMethodA?;
+        // SAFETY: `self` is attached with no pending exception, `obj` is live, and `method`/`args`
+        // match per caller contract.
+        let ret = unsafe { call(self.as_ptr(), obj.obj(), method, args_ptr(args)) };
+        self.ok(ret != JNI_FALSE)
+    }
+
+    /// Calls an `int`-returning instance method on `obj`.
+    ///
+    /// # Safety
+    /// `method` must be a valid `I`-returning instance `jmethodID` for `obj`'s class whose
+    /// parameter count and types match `args`, with every object `jvalue.l` live or null.
+    pub(super) unsafe fn call_int_method(
+        self,
+        obj: &LocalRef<'a>,
+        method: jmethodID,
+        args: &[jvalue],
+    ) -> Option<jint> {
+        if method.is_null() {
+            return None;
+        }
+        let call = self.table.CallIntMethodA?;
+        // SAFETY: `self` is attached with no pending exception, `obj` is live, and `method`/`args`
+        // match per caller contract.
+        let ret = unsafe { call(self.as_ptr(), obj.obj(), method, args_ptr(args)) };
+        self.ok(ret)
+    }
+
+    /// Calls a `void` instance method on `obj`, returning `true` when no Java exception was thrown.
+    ///
+    /// # Safety
+    /// `method` must be a valid `V`-returning instance `jmethodID` for `obj`'s class whose
+    /// parameter count and types match `args`, with every object `jvalue.l` live or null.
+    pub(super) unsafe fn call_void_method(
+        self,
+        obj: &LocalRef<'a>,
+        method: jmethodID,
+        args: &[jvalue],
+    ) -> bool {
+        if method.is_null() {
+            return false;
+        }
+        let Some(call) = self.table.CallVoidMethodA else {
+            return false;
+        };
+        // SAFETY: `self` is attached with no pending exception, `obj` is live, and `method`/`args`
+        // match per caller contract.
+        unsafe { call(self.as_ptr(), obj.obj(), method, args_ptr(args)) };
+        !self.clear_exception()
+    }
+
+    /// Calls a `void` static method on `cls`, returning `true` when no Java exception was thrown.
+    ///
+    /// # Safety
+    /// `method` must be a valid `V`-returning static `jmethodID` for `cls` whose parameter count
+    /// and types match `args`, with every object `jvalue.l` live or null.
+    pub(super) unsafe fn call_static_void_method(
+        self,
+        cls: &LocalClass<'a>,
+        method: jmethodID,
+        args: &[jvalue],
+    ) -> bool {
+        if method.is_null() {
+            return false;
+        }
+        let Some(call) = self.table.CallStaticVoidMethodA else {
+            return false;
+        };
+        // SAFETY: `self` is attached with no pending exception, `cls` is live, and `method`/`args`
+        // match per caller contract.
+        unsafe { call(self.as_ptr(), cls.as_raw(), method, args_ptr(args)) };
+        !self.clear_exception()
+    }
+
+    /// Allocates a Java object array of length `len` and element class `element_cls`.
+    ///
+    /// # Safety
+    /// If `initial` is `Some`, the referenced object must be assignable to `element_cls`.
+    pub(super) unsafe fn new_object_array(
+        self,
+        len: jsize,
+        element_cls: &LocalClass<'a>,
+        initial: Option<&LocalRef<'a>>,
+    ) -> Option<LocalRef<'a>> {
+        if len < 0 {
+            return None;
+        }
+        let make = self.table.NewObjectArray?;
+        let init_raw = initial.map_or(ptr::null_mut(), LocalRef::obj);
+        // SAFETY: `self` is attached with no pending exception, `len >= 0`, `element_cls` is a
+        // live class, `init_raw` is null or assignable to `element_cls` per caller contract, and
+        // `NewObjectArray` returns null or a fresh local reference.
+        unsafe {
+            LocalRef::adopt_checked(
+                self,
+                make(self.as_ptr(), len, element_cls.as_raw(), init_raw),
+            )
+        }
+    }
+
+    /// Encodes a Rust UTF-8 string into a Java `String` via UTF-16 (`NewString`).
+    pub(super) fn to_jstring(self, s: &str) -> Option<LocalRef<'a>> {
+        let utf16: Vec<u16> = s.encode_utf16().collect();
+        let len = jsize::try_from(utf16.len()).ok()?;
+        let make = self.table.NewString?;
+        // SAFETY: `self` is attached with no pending exception; `utf16.as_ptr()` is non-null,
+        // `jchar`-aligned, and valid for `len` initialized UTF-16 code units (0 reads when empty);
+        // `NewString` returns null or a fresh `jstring` local reference.
+        unsafe { LocalRef::adopt_checked(self, make(self.as_ptr(), utf16.as_ptr(), len)) }
+    }
+
+    /// Decodes a Java `String` into a Rust `String` via UTF-16 (`GetStringChars`).
+    ///
+    /// # Safety
+    /// `jstr` must refer to a live `java.lang.String` instance.
+    pub(super) unsafe fn read_jstring(self, jstr: &LocalRef<'a>) -> Option<String> {
+        let get_len = self.table.GetStringLength?;
+        // SAFETY: `self` is attached with no pending exception and caller guarantees `jstr` is a
+        // live `java.lang.String` instance on this thread.
+        let len = unsafe { get_len(self.as_ptr(), jstr.obj()) };
+        if self.clear_exception() {
+            return None;
+        }
+        if len == 0 {
             return Some(String::new());
         }
-        let chars_fp = env_slot(env, ENV_GET_STRING_CHARS)?;
-        let get_chars: unsafe extern "system" fn(
-            *mut JNIEnv,
-            jstring,
-            *mut jboolean,
-        ) -> *const jchar = transmute(chars_fp);
-        let chars = get_chars(env, jstr, ptr::null_mut());
-        if chars.is_null() || clear_exception(env) {
+        let len = usize::try_from(len).ok()?;
+        let byte_len = len.checked_mul(size_of::<jchar>())?;
+        if byte_len > isize::MAX as usize {
             return None;
         }
-        let slice = std::slice::from_raw_parts(chars, len as usize);
-        let out = String::from_utf16_lossy(slice);
-        if let Some(rel_fp) = env_slot(env, ENV_RELEASE_STRING_CHARS) {
-            let release: unsafe extern "system" fn(*mut JNIEnv, jstring, *const jchar) =
-                transmute(rel_fp);
-            release(env, jstr, chars);
+        let get_chars = self.table.GetStringChars?;
+        // SAFETY: `self` is attached with no pending exception and caller guarantees `jstr` is a
+        // live `java.lang.String` instance on this thread.
+        let chars = unsafe { get_chars(self.as_ptr(), jstr.obj(), ptr::null_mut()) };
+        // Always clear any pending exception (e.g. `OutOfMemoryError`) even when `chars` is null,
+        // and arm `StringCharsGuard` before checking `threw` so `ReleaseStringChars` always runs.
+        let threw = self.clear_exception();
+        if chars.is_null() {
+            return None;
         }
-        Some(out)
+        let guard = StringCharsGuard {
+            env: self,
+            jstr: jstr.obj(),
+            chars,
+        };
+        if threw {
+            return None;
+        }
+        // SAFETY: `GetStringChars` returned a non-null `jchar`-aligned pointer to `len`
+        // initialized UTF-16 code units (`byte_len <= isize::MAX`) pinned until `guard` drops.
+        let slice = unsafe { std::slice::from_raw_parts(guard.chars, len) };
+        Some(String::from_utf16_lossy(slice))
     }
 }
