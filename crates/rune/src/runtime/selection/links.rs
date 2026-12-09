@@ -533,6 +533,22 @@ impl RuntimeCore {
         (hovered, pressed, focused)
     }
 
+    /// Up to two live `NodeId`s whose `link_fx` can be non-empty on this frame: the hovered
+    /// text-with-links node (subsuming any pressed link, since `pressed` requires `hovered`)
+    /// and the keyboard-focused text-with-links node.
+    pub(in crate::runtime) fn active_link_nodes(&self) -> [Option<NodeId>; 2] {
+        let link_id = |path: &str| {
+            let i = self.tree.index_of_path(path)?;
+            self.tree.nodes[i].text().is_some_and(|t| !t.cold.links.is_empty()).then_some(self.tree.nodes[i].id)
+        };
+        let hovered = self.pointer.pos.and_then(|_| self.pointer.hovered.as_deref()).and_then(link_id);
+        let focused = self.edit.link_focus()
+            .filter(|_| self.kbd.focus.keyboard())
+            .and_then(|_| self.kbd.focus.path())
+            .and_then(link_id);
+        [hovered, focused.filter(|&id| Some(id) != hovered)]
+    }
+
     /// The paints node `i`'s links show this frame.
     pub(in crate::runtime) fn link_fx(&self, i: usize) -> LinkFx {
         let Some(spec) = self.tree.nodes[i].text().filter(|t| !t.cold.links.is_empty()) else { return LinkFx(Vec::new()) };

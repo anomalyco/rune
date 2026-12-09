@@ -229,6 +229,9 @@ impl RuntimeCore {
         // A selection's edge scroll stepped: it follows the pointer over this layout, and shows.
         let edge = self.laid_edge_scroll(app);
         if edge.repaint {
+            if !forced_off && self.paint.fast.can_reuse_keep_same_frame() {
+                self.paint.advance_keep_frame();
+            }
             let repaint_anim = self.build();
             build_anim |= repaint_anim;
             animating |= repaint_anim;
