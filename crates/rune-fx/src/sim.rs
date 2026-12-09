@@ -373,8 +373,8 @@ fn make_uniform(layer: &FxLayer, p: &FireParams, n: [u32; 2], cell: f32, grid_or
     }
 }
 
-fn set_phase(g: &mut Grid, s: Scheduled, u: SimUniform) {
-    g.phase = if s.steps == 0 { Phase::Idle } else { Phase::Planned(Plan { steps: s.steps, start: s.start, anchor: s.anchor, tail_steps: s.tail_steps, next: s.next, u }) };
+fn planned_phase(s: Scheduled, u: SimUniform) -> Phase {
+    if s.steps == 0 { Phase::Idle } else { Phase::Planned(Plan { steps: s.steps, start: s.start, anchor: s.anchor, tail_steps: s.tail_steps, next: s.next, u }) }
 }
 
 fn upload_grid(bytes: &mut Vec<u8>, staging: Option<&rune_staging::Staging>, queue: &wgpu::Queue, g: &Grid) {
@@ -596,20 +596,20 @@ impl Sims {
                 // Replacement finishes warmup this frame: skip stepping the coarse grid and swap
                 // seamlessly inside `record()`.
                 g.phase = Phase::Idle;
-                set_phase(r, r_full, r_u);
+                r.phase = planned_phase(r_full, r_u);
                 let r_ext = [desired_n[0] as f32 * desired_cell, desired_n[1] as f32 * desired_cell];
                 return GridPlacement { index: idx, origin: r_origin, extent: r_ext, fade_w: domain.w };
             }
-            set_phase(g, sched, make_uniform(layer, p, n, cell, g_origin));
+            g.phase = planned_phase(sched, make_uniform(layer, p, n, cell, g_origin));
             let r_budget = refine_step_budget(warmup_budget, sched.steps);
             if r_budget > 0 {
                 let r_sched = schedule(r.clock, layer.time, false, r_budget);
-                set_phase(r, r_sched, r_u);
+                r.phase = planned_phase(r_sched, r_u);
             } else {
                 r.phase = Phase::Idle;
             }
         } else {
-            set_phase(g, sched, make_uniform(layer, p, n, cell, g_origin));
+            g.phase = planned_phase(sched, make_uniform(layer, p, n, cell, g_origin));
         }
         GridPlacement { index: idx, origin: g_origin, extent: g_ext, fade_w: g_fade_w }
     }
