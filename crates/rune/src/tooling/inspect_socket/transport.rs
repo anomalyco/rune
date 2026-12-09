@@ -519,7 +519,6 @@ mod native {
     #[cfg(unix)]
     mod unix_impl {
         use std::io::ErrorKind;
-        use std::os::unix::ffi::OsStrExt;
         use std::os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt};
         use std::os::unix::net::{UnixListener, UnixStream};
         use std::path::{Path, PathBuf};
@@ -533,22 +532,9 @@ mod native {
         use super::{IncomingRequest, serve_client as serve_stream, write_json_line};
         use crate::tooling::inspect_socket::MAX_CLIENTS;
         use crate::tooling::inspect_socket::protocol::{ERR_OVERLOADED, error_response};
-
-        /// `sockaddr_un.sun_path` limit (excluding trailing NUL byte).
-        #[cfg(any(
-            target_vendor = "apple",
-            target_os = "freebsd",
-            target_os = "openbsd",
-            target_os = "netbsd"
-        ))]
-        const SUN_PATH_MAX: usize = 103;
-        #[cfg(not(any(
-            target_vendor = "apple",
-            target_os = "freebsd",
-            target_os = "openbsd",
-            target_os = "netbsd"
-        )))]
-        const SUN_PATH_MAX: usize = 107;
+        use crate::tooling::inspect_socket::unix::{
+            bind_unix_listener, connect_unix_stream, validate_unix_socket_path,
+        };
 
         const OWNER_ONLY_MODE: u32 = 0o600;
 
@@ -564,7 +550,7 @@ mod native {
             pub(super) fn shutdown(&mut self) {
                 if !self.stopped.swap(true, Ordering::AcqRel) {
                     // Unblock the accept thread cleanly without polling timers.
-                    UnixStream::connect(&self.path).ok();
+                    connect_unix_stream(&self.path).ok();
                 }
                 if let Some(handle) = self.listener_thread.take() {
                     handle.join().ok();
@@ -595,19 +581,7 @@ mod native {
             wake: crate::runtime::Waker,
             idle_disconnect: Arc<AtomicBool>,
         ) -> Result<UnixGuard, String> {
-            let bytes = path.as_os_str().as_bytes();
-            if bytes.is_empty() {
-                return Err("--inspect-socket needs a non-empty socket path".into());
-            }
-            if bytes.contains(&0) {
-                return Err("--inspect-socket path must not contain NUL bytes".into());
-            }
-            if bytes.len() > SUN_PATH_MAX {
-                return Err(format!(
-                    "--inspect-socket path is {} bytes, exceeding Unix socket limit of {SUN_PATH_MAX} bytes",
-                    bytes.len()
-                ));
-            }
+            validate_unix_socket_path(path)?;
             match std::fs::symlink_metadata(path) {
                 Ok(meta) => {
                     if !meta.file_type().is_socket() {
@@ -616,7 +590,7 @@ mod native {
                             path.display()
                         ));
                     }
-                    match UnixStream::connect(path) {
+                    match connect_unix_stream(path) {
                         Ok(_) => {
                             return Err(format!(
                                 "--inspect-socket path {} is already in use by a live listener",
@@ -649,7 +623,7 @@ mod native {
                 }
             }
 
-            let listener = UnixListener::bind(path).map_err(|err| {
+            let listener = bind_unix_listener(path).map_err(|err| {
                 format!("failed to bind inspect socket {}: {err}", path.display())
             })?;
 
