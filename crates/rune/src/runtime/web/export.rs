@@ -47,6 +47,34 @@ pub(crate) fn escape(s: &str) -> String {
 }
 
 impl RuntimeCore {
+    /// Counts visible, non-exiting subtrees omitted by [`Self::export_nodes`] because they are
+    /// non-secure editable text inputs or secure elements: `(input_subtrees, secure_subtrees)`.
+    pub(crate) fn export_omitted_counts(&self) -> (usize, usize) {
+        let mut inputs = 0usize;
+        let mut secure = 0usize;
+        let mut i = 0usize;
+        while i < self.tree.nodes.len() {
+            let n = &self.tree.nodes[i];
+            let end = self.subtree_end(i);
+            if !self.allowed(i) || self.subtree_exiting(i) || n.vis.opacity <= 0.01 {
+                i = end;
+                continue;
+            }
+            if n.is_secure() {
+                secure += 1;
+                i = end;
+                continue;
+            }
+            if n.input.is_some() {
+                inputs += 1;
+                i = end;
+                continue;
+            }
+            i += 1;
+        }
+        (inputs, secure)
+    }
+
     /// The visible scene as `ExportNode`s: what `--html` writes for one width.
     pub(crate) fn export_nodes(&self) -> Vec<ExportNode> {
         let mut out = Vec::new();

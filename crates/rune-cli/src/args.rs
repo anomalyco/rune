@@ -75,6 +75,8 @@ pub struct DoctorArgs {
     pub rune_manifest: Option<PathBuf>,
 }
 
+pub use crate::preview::PreviewArgs;
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CaptureInspectArgs {
     pub path: PathBuf,
@@ -129,6 +131,7 @@ pub enum Command {
     Dev(DevArgs),
     Check(CheckArgs),
     Doctor(DoctorArgs),
+    Preview(PreviewArgs),
     Capture(CaptureCommand),
     Replay(ReplayArgs),
     Inspect(InspectCommand),
@@ -162,6 +165,7 @@ pub fn parse(argv: &[String]) -> Result<Command, CliError> {
         "dev" => parse_dev(&slice[1..]),
         "check" => parse_check(&slice[1..]),
         "doctor" => parse_doctor(&slice[1..]),
+        "preview" => crate::preview::parse_preview(&slice[1..]),
         "capture" => parse_capture(&slice[1..]),
         "replay" => parse_replay(&slice[1..]),
         "inspect" => parse_inspect(&slice[1..]),
@@ -178,14 +182,14 @@ fn next_value<'a>(args: &'a [String], i: &mut usize, flag: &str) -> Result<&'a s
         .ok_or_else(|| CliError::usage(format!("{flag} requires a value")))
 }
 
-fn split_flag(arg: &str) -> (&str, Option<&str>) {
+pub(crate) fn split_flag(arg: &str) -> (&str, Option<&str>) {
     match arg.split_once('=') {
         Some((k, v)) if k.starts_with("--") => (k, Some(v)),
         _ => (arg, None),
     }
 }
 
-fn value_or_next<'a>(
+pub(crate) fn value_or_next<'a>(
     args: &'a [String],
     i: &mut usize,
     flag: &str,
@@ -217,13 +221,17 @@ fn parse_new(args: &[String]) -> Result<Command, CliError> {
             "--rev" => rev = Some(value_or_next(args, &mut i, "--rev", inline)?.to_string()),
             "--git" => git = Some(value_or_next(args, &mut i, "--git", inline)?.to_string()),
             "--path" => {
-                rune_path = Some(PathBuf::from(value_or_next(args, &mut i, "--path", inline)?))
+                rune_path = Some(PathBuf::from(value_or_next(
+                    args, &mut i, "--path", inline,
+                )?))
             }
             "--force" => force = true,
             "--no-git" => no_git = true,
             "--no-lockfile" => no_lockfile = true,
             other if other.starts_with('-') => {
-                return Err(CliError::usage(format!("unknown flag for `rune new`: {other}")));
+                return Err(CliError::usage(format!(
+                    "unknown flag for `rune new`: {other}"
+                )));
             }
             positional => {
                 if target.is_some() {
@@ -261,7 +269,7 @@ fn parse_new(args: &[String]) -> Result<Command, CliError> {
     }))
 }
 
-fn parse_bool_flag(flag: &str, value: &str) -> Result<bool, CliError> {
+pub(crate) fn parse_bool_flag(flag: &str, value: &str) -> Result<bool, CliError> {
     match value {
         "true" => Ok(true),
         "false" => Ok(false),
@@ -356,7 +364,9 @@ fn parse_dev(args: &[String]) -> Result<Command, CliError> {
                     CliError::usage(format!("invalid --jobs '{v}': expected positive integer"))
                 })?;
                 if jobs == 0 {
-                    return Err(CliError::usage("invalid --jobs '0': expected positive integer"));
+                    return Err(CliError::usage(
+                        "invalid --jobs '0': expected positive integer",
+                    ));
                 }
                 opts.jobs = Some(jobs);
             }
@@ -728,6 +738,7 @@ Options:
   --pins-only                   Validate Rune pins only; skip `cargo check`
   -h, --help                    Show this help message
 ",
+        Some("preview") => crate::preview::PREVIEW_HELP,
         Some("capture") => "Inspect, diff, or save privacy-safe observed diagnostic .runecap bundles.
 
 Usage:
@@ -761,6 +772,7 @@ Usage:
 Notes:
   Bridges newline-delimited MCP JSON-RPC 2.0 on stdio to a running tooling-enabled Rune window.
 ",
+
         Some("doctor") => "Inspect local toolchain, `dx` hot-reload readiness, and current project configuration.
 
 Usage:
@@ -781,6 +793,7 @@ Commands:
   dev          Run the app with guarded hot patching (or automatic watch-and-restart fallback)
   check        Verify Rune git/[patch.crates-io] pins and run `cargo check`
   doctor       Check Rust toolchain, `dx` 0.7.10 status, platform libraries, and project config
+  preview      Build or verify an offline static-first story preview bundle
   capture      Inspect, diff, or save privacy-safe observed .runecap diagnostic bundles
   replay       Validate a declared fixture replay plan and pinpoint semantic divergence
   inspect mcp  Run a stdio MCP JSON-RPC adapter over a local inspect socket or named pipe

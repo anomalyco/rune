@@ -68,7 +68,7 @@ fn export_core(
 
 /// Lands entrance motion and anything the first frames start, then steps until the scene is at
 /// rest or `SETTLE_FRAMES` pass (a looping animation is taken where it is).
-fn settle_core(core: &mut crate::runtime::RuntimeCore, app: &mut dyn crate::runtime::AppDriver) {
+pub(crate) fn settle_core(core: &mut crate::runtime::RuntimeCore, app: &mut dyn crate::runtime::AppDriver) {
     core.settle_all();
     core.frame(app, 0.0);
     for _ in 0..SETTLE_FRAMES {
