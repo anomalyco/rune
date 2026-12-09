@@ -597,7 +597,9 @@ fn join_left(a: Node, b: Node) -> JoinPair {
     let first = children.remove(0);
     match join_left(a, first) {
         JoinPair::One(m) => children.insert(0, m),
-        JoinPair::Two(l, r) => children.splice(0..0, [l, r]),
+        JoinPair::Two(l, r) => {
+            children.splice(0..0, [l, r]);
+        }
     }
     split_or_wrap(height, children)
 }

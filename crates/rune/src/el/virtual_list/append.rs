@@ -227,7 +227,10 @@ impl VirtualList {
     /// `El::no_scroll_anchor` rows, matching [`Self::first_visible`].
     pub(crate) fn scroll_anchor(&self, scroll_offset: f64) -> Option<(String, f32)> {
         self.scroll_anchor_wide(scroll_offset)
-            .map(|a| (a.key, a.viewport_relative_start() as f32))
+            .map(|a| {
+                let rel = a.viewport_relative_start() as f32;
+                (a.key, rel)
+            })
             .filter(|(_, rel)| *rel < self.viewport)
     }
 }
