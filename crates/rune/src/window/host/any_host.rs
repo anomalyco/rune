@@ -549,7 +549,7 @@ impl Host {
         }
         self.tick_frame_hold(crate::time::now());
         let now = crate::time::now();
-        self.rest_step(RestEvent::Woke { now });
+        if self.rest_step_and_flush(event_loop, RestEvent::Woke { now }) { return; }
         self.retire_due(now);
         self.flush_due_frame_cap(now);
         if let Some(w) = &mut self.win && !self.life.shown() && w.hidden_pace.take_due(crate::time::now()) {
@@ -558,8 +558,8 @@ impl Host {
         // A covered window with motion on screen looks again whether it's still covered (`look`),
         // without a frame: asked for while covered, one would draw (`CoveredDraw`) for no one.
         #[cfg(target_os = "windows")]
-        if look_deadline(self.win.as_ref(), self.life).is_some_and(|at| at <= crate::time::now()) {
-            self.look();
+        if look_deadline(self.win.as_ref(), self.life).is_some_and(|at| at <= crate::time::now()) && self.look_and_flush_rest(event_loop) {
+            return;
         }
         if matches!(cause, StartCause::ResumeTimeReached { .. } | StartCause::Poll)
             && self.poll_deadline().is_some_and(|deadline| deadline <= crate::time::now())

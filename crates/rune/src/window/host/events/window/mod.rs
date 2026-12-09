@@ -104,7 +104,11 @@ impl Host {
         };
         if stops { self.land_frame(); }
         // Minimised on Windows, where no occlusion event need say so.
-        if matches!(event, WindowEvent::Resized(size) if size.width == 0 || size.height == 0) { self.rest_step(RestEvent::Unseen); }
+        if matches!(event, WindowEvent::Resized(size) if size.width == 0 || size.height == 0)
+            && self.rest_step_and_flush(event_loop, RestEvent::Unseen)
+        {
+            return;
+        }
         if let WindowEvent::Occluded(occluded) = &event {
             let occluded = *occluded;
             if self.dispatch_window_event_hook(event_loop, &event) { return; }
@@ -114,7 +118,11 @@ impl Host {
             // Alpha-zero launcher panels remain renderable on explicit invalidation.
             // Their native occlusion transitions must not settle or redraw a reveal.
             if !(self.macos_window.launcher && cfg!(target_os = "macos")) {
+                let rest_before = self.rest;
                 self.set_cover(Cover::System, occluded);
+                if occluded && self.flush_rest_if_ran(event_loop, rest_before) {
+                    return;
+                }
             } else {
                 #[cfg(target_os = "macos")]
                 if !occluded && let Some(w) = self.win.as_mut() && !w.native.mode.cpu_draws() {

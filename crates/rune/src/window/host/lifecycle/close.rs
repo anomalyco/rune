@@ -370,7 +370,12 @@ impl Host {
         if !already_hidden {
             self.record_live_window_state();
         }
+        let rest_before = self.rest;
         self.rest_step(RestEvent::Unseen);
+        let rest_ran = super::super::shell_requests::rest_hook_ran(rest_before, self.rest);
+        if rest_ran {
+            self.clipboard.flush_core(self.app.rt_mut());
+        }
         self.stop_showing();
         self.wind_down();
         let launcher = self.launcher();
@@ -406,6 +411,9 @@ impl Host {
                 w.shrink_hidden_drawable();
             }
             self.reset_frame_presented();
+        }
+        if rest_ran {
+            self.app.rt_mut().schedule_pending_wakes();
         }
     }
 
