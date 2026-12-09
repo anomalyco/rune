@@ -3,7 +3,7 @@
 use super::super::gpu_tests::{Gpu, OFFSCREEN_FORMAT, Offscreen, draw};
 use super::*;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Condvar, mpsc};
+use std::sync::mpsc;
 use std::time::Duration;
 
 const WAIT_TIMEOUT: Duration = Duration::from_secs(10);
@@ -387,26 +387,30 @@ fn surface_importer_release_wakes_and_does_not_leak_native_metal() {
     assert_surface_importer_release(gpu);
 }
 
-fn assert_drop_renderer_from_on_release_never_deadlocks(gpu: Gpu) {
-    let main_tid = std::thread::current().id();
-    let gate = Arc::new((Mutex::new((false, Option::<SurfaceRenderer>::None)), Condvar::new()));
-    let gate_cb = gate.clone();
+fn assert_drop_and_reenter_from_gpu_on_release_never_deadlocks(gpu: Gpu) {
+    let surface = NativeSurface::new();
+    let surface_for_cb = surface.clone();
+    let nested_pb = PixelBuffer::from_bytes(&bgra_solid(4, 4, [9, 8, 7, 255])).unwrap();
+    let (nested_tx, nested_rx) = mpsc::channel();
+    let (entered_tx, entered_rx) = mpsc::channel();
     let (done_tx, done_rx) = mpsc::channel();
 
-    let surface = NativeSurface::new();
     let pb = PixelBuffer::from_bytes(&bgra_solid(64, 64, [0, 128, 255, 255]))
         .unwrap()
         .on_release(move || {
-            if std::thread::current().id() != main_tid {
-                let (lock, cv) = &*gate_cb;
-                let mut state = lock.lock().unwrap_or_else(|e| e.into_inner());
-                while !state.0 {
-                    state = cv.wait(state).unwrap_or_else(|e| e.into_inner());
-                }
-                let renderer = state.1.take();
-                drop(state);
-                drop(renderer);
-            }
+            entered_tx.send(()).ok();
+            // Internal NativeSurface mutex must be unlocked when on_release fires after GPU work.
+            assert!(surface_for_cb.0.try_lock().is_ok(), "surface lock held during GPU on_release");
+            let _counts = surface_for_cb.counts();
+            let _rev = surface_for_cb.revision();
+            // Re-entering push + clear triggers a nested on_release synchronously without deadlock.
+            let nested = nested_pb.on_release(move || {
+                nested_tx.send(()).ok();
+            });
+            surface_for_cb.push(nested, 2).unwrap();
+            surface_for_cb.clear();
+            // Dropping the surface handle from inside on_release must not deadlock.
+            drop(surface_for_cb);
             done_tx.send(()).ok();
         });
 
@@ -423,31 +427,27 @@ fn assert_drop_renderer_from_on_release_never_deadlocks(gpu: Gpu) {
     }
     renderer.submit(&gpu.queue, encoder);
     surface.clear();
+    drop(surface);
     renderer.prepare(&gpu.device, &gpu.queue, &[], (64, 64));
 
-    {
-        let (lock, cv) = &*gate;
-        let mut state = lock.lock().unwrap_or_else(|e| e.into_inner());
-        state.0 = true;
-        state.1 = Some(renderer);
-        cv.notify_all();
-    }
-    gpu.wait(&done_rx, WAIT_TIMEOUT).expect("on_release completed without self-join deadlock");
-    let leftover = gate.0.lock().unwrap_or_else(|e| e.into_inner()).1.take();
-    drop(leftover);
+    gpu.wait(&entered_rx, WAIT_TIMEOUT).expect("on_release entered after GPU read");
+    // Dropping SurfaceRenderer while on_release runs on `rune-video-completion` joins cleanly.
+    drop(renderer);
+    gpu.wait(&nested_rx, WAIT_TIMEOUT).expect("nested on_release fired");
+    gpu.wait(&done_rx, WAIT_TIMEOUT).expect("outer on_release completed without deadlock");
 }
 
 #[test]
-fn drop_surface_renderer_from_on_release_never_deadlocks_wgpu() {
+fn drop_and_reenter_from_gpu_on_release_never_deadlocks_wgpu() {
     let Some(gpu) = Gpu::headless_wgpu() else { return };
-    assert_drop_renderer_from_on_release_never_deadlocks(gpu);
+    assert_drop_and_reenter_from_gpu_on_release_never_deadlocks(gpu);
 }
 
 #[cfg(all(target_vendor = "apple", feature = "metal-backend"))]
 #[test]
-fn drop_surface_renderer_from_on_release_never_deadlocks_native_metal() {
+fn drop_and_reenter_from_gpu_on_release_never_deadlocks_native_metal() {
     let Some(gpu) = Gpu::try_new(rune_gpu::metal::instance()) else { return };
-    assert_drop_renderer_from_on_release_never_deadlocks(gpu);
+    assert_drop_and_reenter_from_gpu_on_release_never_deadlocks(gpu);
 }
 
 fn assert_three_surface_pool_recycles_cleanly(gpu: Gpu) {
