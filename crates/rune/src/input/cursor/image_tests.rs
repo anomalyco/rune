@@ -211,6 +211,28 @@ fn the_windows_pictures_decode_with_their_hot_spots() {
 
 #[cfg(target_os = "macos")]
 #[test]
+#[allow(unsafe_code)]
+fn macos_column_and_row_resize_cursors_resolve_distinct_nscursors() {
+    use objc2::msg_send;
+    let kinds = [Cursor::Default, Cursor::ResizeColumn, Cursor::ResizeRow];
+    let resolved: Vec<_> = kinds
+        .iter()
+        .map(|&cursor| {
+            (cursor, crate::platform::macos::cursor::resolve_ns_cursor(cursor)
+                .unwrap_or_else(|| panic!("{cursor:?} must resolve an NSCursor")))
+        })
+        .collect();
+    for (i, (a_kind, a)) in resolved.iter().enumerate() {
+        for (b_kind, b) in &resolved[i + 1..] {
+            // SAFETY: comparing retained NSCursor objects via NSObject's isEqual:.
+            let equal: bool = unsafe { msg_send![&**a, isEqual: &**b] };
+            assert!(!equal, "{a_kind:?} and {b_kind:?} must resolve to distinct NSCursors");
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+#[test]
 fn macos_wait_and_all_scroll_cursors_resolve_nscursors() {
     for cursor in [Cursor::Wait, Cursor::AllScroll] {
         assert!(
