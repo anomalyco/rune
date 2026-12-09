@@ -651,7 +651,7 @@ impl Running {
                 return self.app.sync_modifiers(&mut self.input.mods, mods.state());
             }
             WindowEvent::CursorMoved { position, .. } if !self.app.rt().touching() => {
-                let changed = super::pointer_telemetry::observe_cursor(&mut self.app, &self.input.handle, position.x, position.y);
+                let changed = super::pointer_telemetry::observe_cursor(&mut *self.app, &self.input.handle, position.x, position.y);
                 if !self.app.rt().pointer_locked() {
                     let on = self.app.rt().pointer().is_some() && !self.app.rt().pointer_left();
                     self.cursor.apply(window, if on { self.app.rt().cursor() } else { crate::el::Cursor::Default }, on);
@@ -675,7 +675,7 @@ impl Running {
                 };
                 let mods = crate::window::map_mods(self.input.mods);
                 let action = super::pointer_telemetry::mouse_button(
-                    &mut self.app,
+                    &mut *self.app,
                     &self.input.handle,
                     crate::input::host_events::MouseButtonInput {
                         x,

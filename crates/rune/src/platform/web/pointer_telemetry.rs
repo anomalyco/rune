@@ -31,7 +31,7 @@ pub(super) fn take_touch(handle: &JsValue, id: f64, zoom: f32) -> (f64, Option<P
 }
 
 /// Observes a physical cursor move (`mouse` or `pen`) with its captured W3C telemetry scoped.
-pub(super) fn observe_cursor(app: &mut WebApp, handle: &JsValue, x: f64, y: f64) -> bool {
+pub(super) fn observe_cursor(app: &mut dyn WebApp, handle: &JsValue, x: f64, y: f64) -> bool {
     let tel = take_cursor(handle, true, app.rt().zoom());
     let prev = app.rt_mut().replace_pointer_telemetry(tel);
     let changed = app.observe_physical_pointer(x, y);
@@ -41,7 +41,7 @@ pub(super) fn observe_cursor(app: &mut WebApp, handle: &JsValue, x: f64, y: f64)
 
 /// Dispatches a mouse/pen button event with its captured W3C telemetry scoped.
 pub(super) fn mouse_button(
-    app: &mut WebApp,
+    app: &mut dyn WebApp,
     handle: &JsValue,
     input: crate::input::host_events::MouseButtonInput,
     control_click: &mut bool,
