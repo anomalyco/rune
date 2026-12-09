@@ -10,7 +10,8 @@
 //!    Optional "air" trace at the light's height for god rays.
 //! 4. **GI** (optional, quarter res): 2D radiance cascades; emitters light their neighbours, cards bounce.
 //! 5. **Composite** (full res): UI colour as albedo, bevel normals from the SDF, GGX highlights, rim hairlines,
-//!    contact AO, text with a contrast floor, soft shoulder, sRGB + dither.
+//!    contact AO, text with a contrast floor, and [`OutputResolve`] (default: opaque, SDR-referred soft shoulder even
+//!    on float targets, plus sRGB + dither on non-sRGB normalized targets).
 //!
 //! Zero lights and no emitters: [`LightRenderer::render`] records nothing and returns `false`; draw the UI as usual.
 
@@ -22,6 +23,9 @@ pub mod cpu;
 pub mod glass;
 mod gpu;
 mod render;
+mod resolve;
+#[cfg(test)]
+mod resolve_tests;
 mod targets;
 mod timing;
 
@@ -30,6 +34,9 @@ pub use glass::GlassCapacityError;
 pub use glass::GlassLight;
 pub use glass::GlassRenderer;
 pub use glass::GlassSettings;
+pub use resolve::OutputAlpha;
+pub use resolve::OutputResolve;
+pub use resolve::ResolveMode;
 use gpu::{BindCache, bgl, bind, compute, gi_section, layout, module, texture, tv};
 use targets::Targets;
 
@@ -490,9 +497,12 @@ pub struct LightRenderer {
     compute_passes: u32,
     period: f32,
     staging: rune_staging::Staging,
-    /// Formats the composite can write; float formats get linear light, other non-sRGB formats get a manual sRGB
-    /// encode + dither.
+    /// Target format the composite writes. Float formats (`Rgba16Float`, `Rgba32Float`) skip manual sRGB encode and
+    /// dither to store linear light; other non-sRGB formats receive manual sRGB encode + dither. Dynamic-range
+    /// tone mapping and alpha default to [`OutputResolve::SDR_OPAQUE`] (opaque `alpha = 1.0`, `0.8 -> 1.0` soft
+    /// shoulder) even on float targets; configure with [`LightRenderer::set_output_resolve`].
     pub output_format: wgpu::TextureFormat,
+    output_resolve: OutputResolve,
     /// Also trace every cascade's own interval without the merge, for inspection ([`LightRenderer::inspect`]).
     pub inspect: bool,
 }
@@ -738,6 +748,7 @@ impl LightRenderer {
             period: queue.get_timestamp_period(),
             staging: rune_staging::Staging::new(device, queue),
             output_format,
+            output_resolve: OutputResolve::SDR_OPAQUE,
             inspect: false,
         }
     }
