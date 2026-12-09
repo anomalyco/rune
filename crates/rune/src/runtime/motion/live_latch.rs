@@ -307,6 +307,7 @@ impl timer_wake::FrameState {
                 let node = &mut nodes[i];
                 if let Some(tn) = node.text_node.as_deref_mut()
                     && let Some(live) = tn.spec.cold.live.clone()
+                    && live.is_dirty(node.cold.get().and_then(|c| c.rare.get()).and_then(|r| r.live_text_seen))
                 {
                     let spec = &mut tn.spec;
                     let cold = &mut *node.cold;

@@ -247,9 +247,9 @@ impl TreeState {
                 text_box_bytes += size_of::<NodeText>();
             }
             if let Some(c) = n.cold.get() {
-                cold_box_bytes += size_of::<NodeCold>();
+                cold_box_bytes += rc_hdr + size_of::<NodeCold>() + c.help.as_deref().map_or(0, str::len);
                 if c.rare.get().is_some() {
-                    cold_box_bytes += size_of::<NodeRare>();
+                    cold_box_bytes += rc_hdr + size_of::<NodeRare>();
                 }
             }
         }

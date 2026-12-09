@@ -168,8 +168,12 @@ fn cold_packing_handles_el_only_cold_meta_only_and_shared_clones() {
         .child(el().key("plain").size(20.0, 20.0))
         // Non-empty ElCold containing only fields that do not live in NodeCold -> still empty NodeCold.
         .child(el().key("el-only").size(20.0, 20.0).motion(own_spring).animated_changes().ime_option_as_alt(true))
-        // Common core NodeCold fields pack without allocating NodeRare.
-        .child(el().key("cold-packed").size(20.0, 20.0).scale(1.5).time_scale(0.5).focusable(true).label("Core").help("Core tip").disabled(true).transition(crate::Transition::opacity()).scroll(crate::ScrollSpec::default()))
+        // Common core NodeCold fields pack without allocating NodeRare (both debug & release).
+        .child(el().key("cold-packed").size(20.0, 20.0).scale(1.5).time_scale(0.5).focusable(true).label("Core").help("Core tip").transition(crate::Transition::opacity()))
+        // Disabled a11y flag stays in core NodeCold without allocating NodeRare.
+        .child(el().key("disabled-core").size(20.0, 20.0).disabled(true))
+        // Scroll viewport stays in core NodeCold in release; debug builds track scroll_source in NodeRare.
+        .child(el().key("scroll-core").size(20.0, 20.0).scroll(crate::ScrollSpec::default()))
         // Empty ElCold with pixel_aspect metadata only -> packs NodeCold from metadata alone.
         .child(el().key("pic-only").w(40.0).pixels(&px))
         // Matched element with its own motion override -> preserves (id, Some(own_spring)).
@@ -190,11 +194,29 @@ fn cold_packing_handles_el_only_cold_meta_only_and_shared_clones() {
     assert!(by_key(&owned_unique, "el-only").cold.is_empty());
     assert_eq!(by_key(&owned_unique, "el-only").motion, own_spring);
     assert!(by_key(&owned_unique, "el-only").animated_changes());
-    assert!(!by_key(&owned_unique, "cold-packed").cold.is_empty());
-    assert!(by_key(&owned_unique, "cold-packed").cold.rare.is_empty(), "common core fields must not allocate NodeRare");
-    assert_eq!(by_key(&owned_unique, "cold-packed").static_scale, 1.5);
-    assert_eq!(by_key(&owned_unique, "cold-packed").time_scale, 0.5);
-    assert!(by_key(&owned_unique, "cold-packed").focus.enabled);
+    let cold_packed = by_key(&owned_unique, "cold-packed");
+    assert!(!cold_packed.cold.is_empty());
+    assert!(cold_packed.cold.rare.is_empty(), "common core fields must not allocate NodeRare");
+    assert_eq!(cold_packed.static_scale, 1.5);
+    assert_eq!(cold_packed.time_scale, 0.5);
+    assert!(cold_packed.focus.enabled);
+    assert_eq!(cold_packed.label.as_deref(), Some("Core"));
+    assert_eq!(cold_packed.help.as_deref(), Some("Core tip"));
+    assert!(cold_packed.transition.is_some());
+    let disabled_core = by_key(&owned_unique, "disabled-core");
+    assert!(!disabled_core.cold.is_empty());
+    assert!(disabled_core.cold.rare.is_empty(), "disabled stays in core NodeCold");
+    assert!(disabled_core.a11y.disabled);
+    let scroll_core = by_key(&owned_unique, "scroll-core");
+    assert!(!scroll_core.cold.is_empty());
+    assert!(scroll_core.scroll.is_some());
+    #[cfg(not(debug_assertions))]
+    assert!(scroll_core.cold.rare.is_empty(), "plain scroll stays in core NodeCold in release");
+    #[cfg(debug_assertions)]
+    assert!(
+        scroll_core.cold.rare.get().is_some_and(|r| r.scroll_source.is_some()),
+        "debug scroll_source lives in NodeRare"
+    );
     assert_eq!(by_key(&owned_unique, "el-only").ime_option_as_alt(), crate::OptionAsAlt::Both);
     assert!(!by_key(&owned_unique, "pic-only").cold.is_empty());
     assert!(!by_key(&owned_unique, "pic-only").cold.rare.is_empty(), "pixel_aspect allocates NodeRare");
