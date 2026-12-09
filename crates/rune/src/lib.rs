@@ -607,7 +607,7 @@ pub use render::shutdown_gpu;
 pub use render::warm_gpu;
 pub use render::warm_gpu_cache;
 pub use render::warm_gpu_with;
-pub use rune_core::{Diagnostic, DiagnosticCode, DiagnosticGuard, DiagnosticSeverity, DiagnosticSubsystem, MAX_DIAGNOSTIC_MESSAGE_BYTES, Selector, SelectorInvalidator, clear_diagnostic_hook, diagnostic, on_diagnostic, tap_diagnostics};
+pub use rune_core::{ColorMatrix, Diagnostic, DiagnosticCode, DiagnosticGuard, DiagnosticSeverity, DiagnosticSubsystem, MAX_DIAGNOSTIC_MESSAGE_BYTES, Selector, SelectorInvalidator, clear_diagnostic_hook, color_matrix, diagnostic, on_diagnostic, tap_diagnostics};
 pub use rune_core::color;
 pub use rune_core::dirs;
 pub use rune_core::env;

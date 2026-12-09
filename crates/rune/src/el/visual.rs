@@ -296,6 +296,9 @@ pub struct VisualCold {
     pub(crate) group_scale: Option<f32>,
     /// `El::brightness_motion`: curve override for `El::brightness` changes.
     pub(crate) brightness_motion: Option<Box<Anim>>,
+    /// Cold 5×4 sRGB colour-matrix filter for this element and its subtree (`El::color_matrix`,
+    /// `grayscale`, `saturate`, `contrast`, `sepia`, `invert`, `hue_rotate`).
+    pub(crate) color_matrix: Option<Box<crate::color_matrix::ColorMatrix>>,
     /// `El::paint_contained` / `El::paint_contained_self`: pixel-snapping containment mode.
     pub(crate) paint_contain: Option<PaintContain>,
     /// `El::motion_snaps`: while it moves, it and its subtree snap every frame.
@@ -416,6 +419,7 @@ impl Empty for VisualCold {
         hover_scale: None,
         group_scale: None,
         brightness_motion: None,
+        color_matrix: None,
         paint_contain: None,
         motion_snaps: false,
         hairline: false,
@@ -547,6 +551,24 @@ impl Visual {
             let b = self.box_paint_mut();
             b.border_width = width;
             b.border = c;
+        }
+    }
+
+    /// Resolves the composed 5×4 sRGB colour matrix for this element (`own` applied first, then
+    /// `inherited`), returning `None` when the result is identity.
+    #[inline]
+    pub(crate) fn resolve_color_matrix(
+        &self,
+        inherited: Option<crate::color_matrix::ColorMatrix>,
+    ) -> Option<crate::color_matrix::ColorMatrix> {
+        let own = self.cold.get().and_then(|c| c.color_matrix.as_deref().copied());
+        match (own, inherited) {
+            (None, None) => None,
+            (Some(m), None) | (None, Some(m)) => Some(m),
+            (Some(child), Some(parent)) => {
+                let combined = child.then(parent);
+                (!combined.is_identity()).then_some(combined)
+            }
         }
     }
 
