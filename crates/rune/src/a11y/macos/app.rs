@@ -188,9 +188,9 @@ unsafe fn call_orig_attr_names(this: *mut AnyObject, slot: &OrigSlot) -> *mut An
             // SAFETY: `this` is a valid ObjC object and `imp` matches the selector ABI.
             unsafe { imp(this, sel!(accessibilityAttributeNames)) }
         }
-        OrigSlot::Inherited(&parent) => {
+        OrigSlot::Inherited(parent) => {
             // SAFETY: `this` is a live instance of a subclass of `parent`, which implements the selector.
-            unsafe { msg_send![super(&*this, parent), accessibilityAttributeNames] }
+            unsafe { msg_send![super(&*this, *parent), accessibilityAttributeNames] }
         }
         OrigSlot::None => std::ptr::null_mut(),
     }
@@ -220,9 +220,9 @@ unsafe fn call_orig_is_settable(
             // SAFETY: `this` and `attribute` are passed verbatim from AppKit with matching ABI.
             unsafe { imp(this, sel!(accessibilityIsAttributeSettable:), attribute) }
         }
-        OrigSlot::Inherited(&parent) => {
+        OrigSlot::Inherited(parent) => {
             // SAFETY: `this` is a live instance of a subclass of `parent`, which implements the selector.
-            unsafe { msg_send![super(&*this, parent), accessibilityIsAttributeSettable: attribute] }
+            unsafe { msg_send![super(&*this, *parent), accessibilityIsAttributeSettable: attribute] }
         }
         OrigSlot::None => Bool::NO,
     }
@@ -252,9 +252,9 @@ unsafe fn call_orig_attr_value(
             // SAFETY: `this` and `attribute` are passed verbatim from AppKit with matching ABI.
             unsafe { imp(this, sel!(accessibilityAttributeValue:), attribute) }
         }
-        OrigSlot::Inherited(&parent) => {
+        OrigSlot::Inherited(parent) => {
             // SAFETY: `this` is a live instance of a subclass of `parent`, which implements the selector.
-            unsafe { msg_send![super(&*this, parent), accessibilityAttributeValue: attribute] }
+            unsafe { msg_send![super(&*this, *parent), accessibilityAttributeValue: attribute] }
         }
         OrigSlot::None => std::ptr::null_mut(),
     }
@@ -285,11 +285,11 @@ unsafe fn call_orig_set_value(
             // SAFETY: `this`, `value`, and `attribute` match the selector ABI.
             unsafe { imp(this, sel!(accessibilitySetValue:forAttribute:), value, attribute) };
         }
-        OrigSlot::Inherited(&parent) => {
+        OrigSlot::Inherited(parent) => {
             // SAFETY: `this` is a live instance of a subclass of `parent`, which implements the selector.
             unsafe {
                 let _: () = msg_send![
-                    super(&*this, parent),
+                    super(&*this, *parent),
                     accessibilitySetValue: value,
                     forAttribute: attribute
                 ];
@@ -422,17 +422,17 @@ pub(super) unsafe fn install_on_object(
                         move |this: *mut AnyObject, attribute: *mut AnyObject| -> Bool {
                             std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                                 // SAFETY: `attribute` is passed by AppKit as an ObjC object or nil.
-                                if unsafe { classify_attr(attribute) }.is_some() {
+                                if classify_attr(attribute).is_some() {
                                     return Bool::YES;
                                 }
                                 // SAFETY: `this` and `attribute` match the original selector ABI.
-                                unsafe { call_orig_is_settable(this, attribute, &orig) }
+                                call_orig_is_settable(this, attribute, &orig)
                             }))
                             .unwrap_or(Bool::NO)
                         },
                     );
                     // SAFETY: `block` is a valid ObjC block whose signature matches this selector's IMP ABI.
-                    unsafe { imp_implementationWithBlock(block2::RcBlock::as_ptr(&block).cast()) }
+                    imp_implementationWithBlock(block2::RcBlock::as_ptr(&block).cast())
                 },
             )
         };
@@ -444,7 +444,7 @@ pub(super) unsafe fn install_on_object(
                 let block = block2::RcBlock::new(move |this: *mut AnyObject| -> *mut AnyObject {
                     std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                         // SAFETY: `this` is passed by AppKit for `accessibilityAttributeNames`.
-                        let base = unsafe { call_orig_attr_names(this, &orig) };
+                        let base = call_orig_attr_names(this, &orig);
                         let manual = ns_string!("AXManualAccessibility");
                         let enhanced = ns_string!("AXEnhancedUserInterface");
                         if base.is_null() {
@@ -452,26 +452,24 @@ pub(super) unsafe fn install_on_object(
                             return Retained::autorelease_return(arr).cast::<AnyObject>();
                         }
                         // SAFETY: `base` is a non-null `NSArray`; `arrayByAddingObject:` returns an autoreleased array.
-                        unsafe {
-                            let mut out = base;
-                            let has_manual: Bool = msg_send![out, containsObject: manual];
-                            if !has_manual.as_bool() {
-                                out = msg_send![out, arrayByAddingObject: manual];
-                            }
-                            let has_enhanced: Bool = msg_send![out, containsObject: enhanced];
-                            if !has_enhanced.as_bool() {
-                                out = msg_send![out, arrayByAddingObject: enhanced];
-                            }
-                            out
+                        let mut out = base;
+                        let has_manual: Bool = msg_send![out, containsObject: manual];
+                        if !has_manual.as_bool() {
+                            out = msg_send![out, arrayByAddingObject: manual];
                         }
+                        let has_enhanced: Bool = msg_send![out, containsObject: enhanced];
+                        if !has_enhanced.as_bool() {
+                            out = msg_send![out, arrayByAddingObject: enhanced];
+                        }
+                        out
                     }))
                     .unwrap_or_else(|_| {
                         // SAFETY: panic fallback forwards directly to the original implementation.
-                        unsafe { call_orig_attr_names(this, &orig) }
+                        call_orig_attr_names(this, &orig)
                     })
                 });
                 // SAFETY: `block` is a valid ObjC block whose signature matches this selector's IMP ABI.
-                unsafe { imp_implementationWithBlock(block2::RcBlock::as_ptr(&block).cast()) }
+                imp_implementationWithBlock(block2::RcBlock::as_ptr(&block).cast())
             })
         };
 
@@ -484,18 +482,18 @@ pub(super) unsafe fn install_on_object(
                     move |this: *mut AnyObject, attribute: *mut AnyObject| -> *mut AnyObject {
                         std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                             // SAFETY: `attribute` is passed by AppKit as an ObjC object or nil.
-                            if let Some(attr) = unsafe { classify_attr(attribute) } {
+                            if let Some(attr) = classify_attr(attribute) {
                                 let num = NSNumber::new_bool(val_registry.attr_value(attr));
                                 return Retained::autorelease_return(num).cast::<AnyObject>();
                             }
                             // SAFETY: `this` and `attribute` match the original selector ABI.
-                            unsafe { call_orig_attr_value(this, attribute, &orig) }
+                            call_orig_attr_value(this, attribute, &orig)
                         }))
                         .unwrap_or(std::ptr::null_mut())
                     },
                 );
                 // SAFETY: `block` is a valid ObjC block whose signature matches this selector's IMP ABI.
-                unsafe { imp_implementationWithBlock(block2::RcBlock::as_ptr(&block).cast()) }
+                imp_implementationWithBlock(block2::RcBlock::as_ptr(&block).cast())
             })
         };
 
@@ -513,26 +511,25 @@ pub(super) unsafe fn install_on_object(
                         move |this: *mut AnyObject, value: *mut AnyObject, attribute: *mut AnyObject| {
                             if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                                 // SAFETY: `attribute` is passed by AppKit as an ObjC object or nil.
-                                if let Some(attr) = unsafe { classify_attr(attribute) } {
+                                if let Some(attr) = classify_attr(attribute) {
                                     // SAFETY: `value` is passed by AppKit as an ObjC object or nil.
-                                    if let Some(enabled) = unsafe { parse_ax_bool(value) } {
+                                    if let Some(enabled) = parse_ax_bool(value) {
                                         set_registry.set_attr(attr, enabled, workspace_at_probe());
                                     }
                                     // Forward to original only when original reports the attribute
                                     // settable (e.g. AppKit's own `AXEnhancedUserInterface`), so
                                     // `AXManualAccessibility` never triggers `NSAccessibilityException`.
                                     // SAFETY: `this` and `attribute` match the original selector ABI.
-                                    let orig_settable = unsafe {
-                                        call_orig_is_settable(this, attribute, &orig_settable_for_set)
-                                    };
+                                    let orig_settable =
+                                        call_orig_is_settable(this, attribute, &orig_settable_for_set);
                                     if orig_settable.as_bool() {
                                         // SAFETY: `this`, `value`, and `attribute` match the original ABI.
-                                        unsafe { call_orig_set_value(this, value, attribute, &orig) };
+                                        call_orig_set_value(this, value, attribute, &orig);
                                     }
                                     return;
                                 }
                                 // SAFETY: `this`, `value`, and `attribute` match the original ABI.
-                                unsafe { call_orig_set_value(this, value, attribute, &orig) };
+                                call_orig_set_value(this, value, attribute, &orig);
                             }))
                             .is_err()
                             {
@@ -541,7 +538,7 @@ pub(super) unsafe fn install_on_object(
                         },
                     );
                     // SAFETY: `block` is a valid ObjC block whose signature matches this selector's IMP ABI.
-                    unsafe { imp_implementationWithBlock(block2::RcBlock::as_ptr(&block).cast()) }
+                    imp_implementationWithBlock(block2::RcBlock::as_ptr(&block).cast())
                 },
             )
         };
