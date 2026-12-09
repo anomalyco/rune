@@ -91,9 +91,6 @@ pub(super) fn step_budget_sync(state: &mut BudgetSync, observed_budget: u64, bpp
 #[path = "layers/plan_frame_tests.rs"]
 mod plan_frame_tests;
 #[cfg(test)]
-#[path = "layers/blend_mode_tests.rs"]
-mod blend_mode_tests;
-#[cfg(test)]
 #[path = "layers/mask_tests.rs"]
 mod mask_tests;
 #[cfg(test)]

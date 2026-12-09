@@ -201,6 +201,17 @@ fn wgpu_blend_state_presets_match_exact_math_and_webgpu_rules() {
 
 #[test]
 fn cpu_boot_pixel_parity_against_exact_math_for_every_mode() {
+    struct Scene {
+        mode: BlendMode,
+        dst: Color,
+        src: Color,
+    }
+    fn view(s: &Scene, _: &mut Cx<Scene>) -> El {
+        el().size(32.0, 32.0)
+            .child(el().absolute(0.0, 0.0).size(32.0, 32.0).fill(s.dst))
+            .child(el().absolute(8.0, 8.0).size(16.0, 16.0).fill(s.src).blend_mode(s.mode))
+    }
+
     let cases: &[([f32; 4], [f32; 4], &str)] = &[
         ([0.6, 0.2, 0.8, 1.0], [0.5, 0.7, 0.3, 1.0], "opaque over opaque"),
         ([0.8, 0.4, 0.2, 0.5], [0.25, 0.5, 0.75, 0.8], "translucent over translucent"),
@@ -215,12 +226,8 @@ fn cpu_boot_pixel_parity_against_exact_math_for_every_mode() {
 
         for &mode in &BlendMode::ALL {
             let mut rt = Runtime::new(
-                mode,
-                move |m, _: &mut Cx<BlendMode>| {
-                    el().size(32.0, 32.0)
-                        .child(el().absolute(0.0, 0.0).size(32.0, 32.0).fill(dst_col))
-                        .child(el().absolute(8.0, 8.0).size(16.0, 16.0).fill(src_col).blend_mode(*m))
-                },
+                Scene { mode, dst: dst_col, src: src_col },
+                view,
                 (32.0, 32.0),
                 Env::new(true, 1.0),
             );
@@ -246,17 +253,13 @@ fn cpu_boot_nested_layer_dissolve_and_quarter_turn_parity() {
     let src_col = srgb_rgba(0.8, 0.3, 0.5, 1.0);
 
     // 1. Nested BlendMode::Multiply inside an isolated layer_opacity(0.8) parent (depth > 0 f16 path).
-    let mut rt_nested = Runtime::new(
-        (),
-        move |(), _: &mut Cx<()>| {
-            el().size(32.0, 32.0)
-                .layer_opacity(0.8)
-                .child(el().absolute(0.0, 0.0).size(32.0, 32.0).fill(dst_col))
-                .child(el().absolute(4.0, 4.0).size(24.0, 24.0).fill(src_col).blend_mode(BlendMode::Multiply))
-        },
-        (32.0, 32.0),
-        Env::new(true, 1.0),
-    );
+    fn nested_view(&(dst, src): &(Color, Color), _: &mut Cx<(Color, Color)>) -> El {
+        el().size(32.0, 32.0)
+            .layer_opacity(0.8)
+            .child(el().absolute(0.0, 0.0).size(32.0, 32.0).fill(dst))
+            .child(el().absolute(4.0, 4.0).size(24.0, 24.0).fill(src).blend_mode(BlendMode::Multiply))
+    }
+    let mut rt_nested = Runtime::new((dst_col, src_col), nested_view, (32.0, 32.0), Env::new(true, 1.0));
     rt_nested.set_srgb_blend(true);
     rt_nested.frame(0.0);
     let nested_bgra = render_cpu(&rt_nested, 32, 32, [0.0, 0.0, 0.0, 0.0]);
@@ -267,23 +270,19 @@ fn cpu_boot_nested_layer_dissolve_and_quarter_turn_parity() {
     // 2. El::dissolve() + El::blend_mode(BlendMode::Screen) coexist on one scope cleanly.
     let c1 = srgb_rgba(0.6, 0.1, 0.0, 1.0);
     let c2 = srgb_rgba(0.0, 0.1, 0.6, 1.0);
-    let mut rt_dissolve = Runtime::new(
-        (),
-        move |(), _: &mut Cx<()>| {
-            el().size(32.0, 32.0)
-                .child(el().absolute(0.0, 0.0).size(32.0, 32.0).fill(dst_col))
-                .child(
-                    el().absolute(4.0, 4.0)
-                        .size(24.0, 24.0)
-                        .dissolve()
-                        .blend_mode(BlendMode::Screen)
-                        .child(el().absolute(0.0, 0.0).size(24.0, 24.0).opacity(0.5).fill(c1))
-                        .child(el().absolute(0.0, 0.0).size(24.0, 24.0).opacity(0.5).fill(c2)),
-                )
-        },
-        (32.0, 32.0),
-        Env::new(true, 1.0),
-    );
+    fn dissolve_view(&(dst, a, b): &(Color, Color, Color), _: &mut Cx<(Color, Color, Color)>) -> El {
+        el().size(32.0, 32.0)
+            .child(el().absolute(0.0, 0.0).size(32.0, 32.0).fill(dst))
+            .child(
+                el().absolute(4.0, 4.0)
+                    .size(24.0, 24.0)
+                    .dissolve()
+                    .blend_mode(BlendMode::Screen)
+                    .child(el().absolute(0.0, 0.0).size(24.0, 24.0).opacity(0.5).fill(a))
+                    .child(el().absolute(0.0, 0.0).size(24.0, 24.0).opacity(0.5).fill(b)),
+            )
+    }
+    let mut rt_dissolve = Runtime::new((dst_col, c1, c2), dissolve_view, (32.0, 32.0), Env::new(true, 1.0));
     rt_dissolve.set_srgb_blend(true);
     rt_dissolve.frame(0.0);
     let dissolve_layer = rt_dissolve
@@ -300,22 +299,18 @@ fn cpu_boot_nested_layer_dissolve_and_quarter_turn_parity() {
     assert_rgba_near(rgba_from_bgra(&dissolve_bgra, 32, 16, 16), expected_screen, 2, "dissolve + Screen");
 
     // 3. Quarter-turned layer (`El::rotate(FRAC_PI_2)`) with `El::blend_mode(BlendMode::Multiply)`.
-    let mut rt_turn = Runtime::new(
-        (),
-        move |(), _: &mut Cx<()>| {
-            el().size(32.0, 32.0)
-                .child(el().absolute(0.0, 0.0).size(32.0, 32.0).fill(dst_col))
-                .child(
-                    el().absolute(8.0, 8.0)
-                        .size(16.0, 16.0)
-                        .rotate(FRAC_PI_2)
-                        .blend_mode(BlendMode::Multiply)
-                        .child(el().size(16.0, 16.0).fill(src_col)),
-                )
-        },
-        (32.0, 32.0),
-        Env::new(true, 1.0),
-    );
+    fn turn_view(&(dst, src): &(Color, Color), _: &mut Cx<(Color, Color)>) -> El {
+        el().size(32.0, 32.0)
+            .child(el().absolute(0.0, 0.0).size(32.0, 32.0).fill(dst))
+            .child(
+                el().absolute(8.0, 8.0)
+                    .size(16.0, 16.0)
+                    .rotate(FRAC_PI_2)
+                    .blend_mode(BlendMode::Multiply)
+                    .child(el().size(16.0, 16.0).fill(src)),
+            )
+    }
+    let mut rt_turn = Runtime::new((dst_col, src_col), turn_view, (32.0, 32.0), Env::new(true, 1.0));
     rt_turn.set_srgb_blend(true);
     rt_turn.frame(0.0);
     let turn_bgra = render_cpu(&rt_turn, 32, 32, [0.0, 0.0, 0.0, 0.0]);
@@ -338,15 +333,22 @@ fn paint_keep_same_visual_and_snapshot_invalidation() {
         &el().blend_mode(BlendMode::Screen).vis,
     ));
 
+    struct KeepSt {
+        mode: BlendMode,
+        bg: Color,
+        fg: Color,
+    }
+    fn keep_view(st: &KeepSt, _: &mut Cx<KeepSt>) -> El {
+        el().size(32.0, 32.0)
+            .child(el().absolute(0.0, 0.0).size(32.0, 32.0).fill(st.bg))
+            .child(el().key("fx").absolute(4.0, 4.0).size(24.0, 24.0).fill(st.fg).blend_mode(st.mode))
+    }
+
     let bg = srgb_rgba(0.5, 0.6, 0.8, 1.0);
     let fg = srgb_rgba(0.8, 0.4, 0.2, 1.0);
     let mut rt = Runtime::new(
-        BlendMode::Normal,
-        move |mode, _: &mut Cx<BlendMode>| {
-            el().size(32.0, 32.0)
-                .child(el().absolute(0.0, 0.0).size(32.0, 32.0).fill(bg))
-                .child(el().key("fx").absolute(4.0, 4.0).size(24.0, 24.0).fill(fg).blend_mode(*mode))
-        },
+        KeepSt { mode: BlendMode::Normal, bg, fg },
+        keep_view,
         (32.0, 32.0),
         Env::new(true, 1.0),
     );
@@ -363,7 +365,7 @@ fn paint_keep_same_visual_and_snapshot_invalidation() {
     for (step, &mode) in sequence.iter().enumerate() {
         if step > 0 {
             rt.update(|s, tx| {
-                *s = mode;
+                s.mode = mode;
                 tx.instant();
             });
         }
@@ -398,6 +400,17 @@ fn paint_keep_same_visual_and_snapshot_invalidation() {
 fn gpu_offscreen_and_cpu_boot_parity_across_all_blend_modes() {
     let Some(gpu) = Gpu::test_headless() else { return };
 
+    struct ParitySt {
+        mode: BlendMode,
+        bg: Color,
+        fg: Color,
+    }
+    fn parity_view(st: &ParitySt, _: &mut Cx<ParitySt>) -> El {
+        el().size(32.0, 32.0)
+            .child(el().absolute(0.0, 0.0).size(32.0, 32.0).fill(st.bg))
+            .child(el().absolute(8.0, 8.0).size(16.0, 16.0).fill(st.fg).blend_mode(st.mode))
+    }
+
     let bg = srgb_rgba(0.25, 0.5, 0.75, 0.8);
     let fg = srgb_rgba(0.8, 0.4, 0.2, 0.5);
     let mut renderer = Renderer::new(&gpu.device, OFFSCREEN_FORMAT);
@@ -405,12 +418,8 @@ fn gpu_offscreen_and_cpu_boot_parity_across_all_blend_modes() {
 
     for &mode in &BlendMode::ALL {
         let mut rt = Runtime::new(
-            mode,
-            move |m, _: &mut Cx<BlendMode>| {
-                el().size(32.0, 32.0)
-                    .child(el().absolute(0.0, 0.0).size(32.0, 32.0).fill(bg))
-                    .child(el().absolute(8.0, 8.0).size(16.0, 16.0).fill(fg).blend_mode(*m))
-            },
+            ParitySt { mode, bg, fg },
+            parity_view,
             (32.0, 32.0),
             Env::new(true, 1.0),
         );
