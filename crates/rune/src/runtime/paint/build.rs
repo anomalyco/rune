@@ -46,23 +46,23 @@ impl RuntimeCore {
             self.keep_close(Some(node_parent), &mut layers, &mut active_cache, &mut glyph_count);
             self.close_layers(Some(node_parent), &mut layers, &mut active_cache, &mut glyph_count);
             self.keep_open(i, glyph_count);
+            let mut pinh = node_parent.map_or_else(|| self.root_inh(), |pr| self.paint.inh_scratch[pr]);
+            if self.tree.nodes[i].hidden {
+                self.skip_hidden_paint_node(i, pinh);
+                continue;
+            }
             let n = &self.tree.nodes[i];
             if n.material.is_some() { self.paint.has_materials = true; }
             if n.vis.surface.is_some() { self.paint.fast.had_any_surface = true; }
             let Some(mut p) = self.scene.presented(n.id) else { continue };
             let presented_y = p.rect.y;
-            let mut pinh = n.parent().map_or_else(|| self.root_inh(), |pr| self.paint.inh_scratch[pr]);
             let snap_disabled = pinh.snap_off() || n.vis_flags.no_pixel_snap();
             if snap_disabled && let Some(exact) = self.scene.exact_rect(n.id) {
                 p.rect = exact;
             }
             let parent_cold = pinh.cold;
             if pinh.anchor_hidden() || super::super::commit::inline::is_elided_inline_child(&self.tree.nodes, i) {
-                pinh.set_anchor_hidden(true);
-                self.paint.inh_scratch[i] = pinh;
-                self.paint.drawn[i] = [0.0; 4];
-                self.paint.seen[i] = false;
-                self.keep_painted(i, false, None);
+                self.skip_hidden_paint_node(i, pinh);
                 continue;
             }
             let mut pcold_buf: Option<InhCold> = None;

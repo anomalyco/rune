@@ -425,7 +425,11 @@ fn flatten_node<E: FlattenEl>(mut el: E, at: Place, t: &mut FlattenTarget<'_, '_
     let directed = flags.dir().is_some()
         || portal_meta.is_some_and(|m| m.owner_directed)
         || parent.is_some_and(|p| t.nodes[p].directed());
-    let inert = flags.has(ElFlags::INERT)
+    let hidden = el_ref.style.is_hidden()
+        || portal_meta.is_some_and(|m| m.owner_hidden)
+        || parent.is_some_and(|p| t.nodes[p].hidden);
+    let inert = hidden
+        || flags.has(ElFlags::INERT)
         || portal_meta.is_some_and(|m| m.owner_inert)
         || parent.is_some_and(|p| t.nodes[p].inert);
     let selection_off = crate::el::selection_off(
@@ -650,7 +654,7 @@ fn flatten_node<E: FlattenEl>(mut el: E, at: Place, t: &mut FlattenTarget<'_, '_
         target: [0.0; 4], local: MRect::ZERO, inset: [0.0; 4],
         motion, taffy: SlotId(0), epoch: crate::runtime::paint_keep::next_epoch(),
         flags: node_flags, parent_idx: types::ParentIdx::from_option(parent), role_tag,
-        vis_flags, inert, selection_off, flow,
+        vis_flags, hidden, inert, selection_off, flow,
     });
     if let Some((live_placeholder, live_text_seen)) = frozen_live_state
         && (live_placeholder.is_some() || live_text_seen.is_some())

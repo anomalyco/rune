@@ -40,7 +40,10 @@ pub const UNIX_SUN_PATH_MAX: usize = 103;
 )))]
 pub const UNIX_SUN_PATH_MAX: usize = 107;
 
-/// Validates a Unix domain socket path's raw bytes against empty, NUL, and `SUN_PATH_MAX` limits.
+/// Validates a single `sockaddr_un.sun_path` byte slice against empty, NUL, and `max_len` limits.
+///
+/// Note that [`send_inspect_rpc`] transparently supports Unix socket paths longer than
+/// [`UNIX_SUN_PATH_MAX`] via `/proc/self/fd` (Linux) or a short RAII alias without changing CWD.
 pub fn validate_unix_socket_path_bytes(bytes: &[u8], max_len: usize) -> Result<(), String> {
     if bytes.is_empty() {
         return Err("Unix inspect socket path must not be empty".into());
@@ -525,11 +528,10 @@ pub fn send_inspect_rpc(socket: &Path, request: &Value) -> Result<Value, CliErro
     #[cfg(unix)]
     {
         use std::os::unix::ffi::OsStrExt;
-        use std::os::unix::net::UnixStream;
 
-        validate_unix_socket_path_bytes(socket.as_os_str().as_bytes(), UNIX_SUN_PATH_MAX)
+        crate::inspect::unix_socket::validate_unix_socket_path_input(socket.as_os_str().as_bytes())
             .map_err(CliError::usage)?;
-        let mut stream = UnixStream::connect(socket).map_err(|e| {
+        let mut stream = crate::inspect::unix_socket::connect_unix_stream(socket).map_err(|e| {
             CliError::new(format!("failed to connect to {}: {e}", socket.display()))
         })?;
         stream.set_read_timeout(Some(rpc_read_timeout(request))).ok();
@@ -723,6 +725,9 @@ pub fn run(opts: &InspectMcpArgs) -> Result<(), CliError> {
     let stdout = io::stdout();
     let mut reader = BufReader::new(stdin.lock());
     let mut writer = stdout.lock();
+    let client = crate::inspect::ClientVersionInfo::current();
+    let mut compat_checked = false;
+    let hello_req = json!({ "jsonrpc": "2.0", "id": 1, "method": "hello", "params": {} });
     while let Some(line) = read_line_bounded(&mut reader, MAX_MCP_LINE_BYTES)
         .map_err(|e| CliError::new(format!("MCP stdin read error: {e}")))?
     {
@@ -744,6 +749,20 @@ pub fn run(opts: &InspectMcpArgs) -> Result<(), CliError> {
                 continue;
             }
         };
+        if !compat_checked
+            && matches!(
+                req.get("method").and_then(Value::as_str),
+                Some("initialize" | "tools/call")
+            )
+            && let Ok(hello_resp) = send_inspect_rpc(&opts.socket, &hello_req)
+            && let Some(hello_res) = hello_resp.get("result")
+        {
+            compat_checked = true;
+            if let Some(diag) = crate::inspect::check_hello_compatibility(hello_res, &client, None)
+            {
+                eprintln!("rune: warning: {}", diag.message);
+            }
+        }
         if let Some(resp) = handle_mcp_request(&req, |rpc| send_inspect_rpc(&opts.socket, rpc)) {
             writeln!(writer, "{resp}")
                 .and_then(|()| writer.flush())

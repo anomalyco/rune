@@ -38,6 +38,7 @@ const F_POINTER_MOVE: u32 = 1 << 26;
 const F_NON_PREORDER: u32 = 1 << 27;
 const F_RETAINED_LAYER: u32 = 1 << 28;
 const F_BACKDROP_BOUNDARY: u32 = 1 << 29;
+const F_HOVER_GROUP: u32 = 1 << 30;
 
 /// Sparse node-flag and input-routing summary for `0..present_len`, carried across `memo_reused`
 /// spans so `apply` populates `TreeState` flags and `InputIndices` without a full-tree scan.
@@ -348,7 +349,9 @@ fn classify_node_flags(
             versioned_shape_nodes.push(node_idx);
         }
     }
-    if n.vis.hover().a > 0.0 || vc_hover_paint || n.vis_flags.hover_group() || n.vis.press().a > 0.0 || vc_press_paint || press_hand || vc_group_motion || vc_scale {
+    let hover_group = n.vis_flags.hover_group();
+    if hover_group { bits |= F_HOVER_GROUP; }
+    if n.vis.hover().a > 0.0 || vc_hover_paint || hover_group || n.vis.press().a > 0.0 || vc_press_paint || press_hand || vc_group_motion || vc_scale {
         bits |= F_HOVER_OR_PRESS;
     }
     if let Some(tc) = n.text_spec().and_then(|t| t.cold.get()) {
@@ -505,6 +508,7 @@ impl RuntimeCore {
         self.tree.has_hover_alone = (bits & F_HOVER_ALONE) != 0;
         self.tree.has_hover_share = (bits & F_HOVER_SHARE) != 0;
         self.tree.has_hover_change = (bits & F_HOVER_CHANGE) != 0;
+        self.tree.has_hover_group = (bits & F_HOVER_GROUP) != 0;
         self.tree.has_group_motion = (bits & F_GROUP_MOTION) != 0;
         self.tree.has_hover_scale = (bits & F_HOVER_SCALE) != 0;
         self.tree.has_group_scale = (bits & F_GROUP_SCALE) != 0;

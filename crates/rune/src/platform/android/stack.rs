@@ -716,6 +716,12 @@ impl PageStack {
         }
     }
 
+    /// Drops per-page GPU renderers after `AndroidSurface` switches GPU devices.
+    #[cfg(target_os = "android")]
+    pub(crate) fn drop_renderers(&mut self) {
+        for page in self.slots.iter_mut().flatten() { page.drop_renderer(); }
+    }
+
     #[cfg(target_os = "android")]
     pub(crate) fn draw_top(
         &mut self,

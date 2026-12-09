@@ -20,6 +20,8 @@ pub(super) use source_copy::source_copy;
 pub(super) struct Renderer<'a> {
     /// The document being drawn: every wire, flag, highlighter and cached map on [`Markdown`].
     pub(super) cfg: &'a Markdown,
+    /// Borrowed Markdown source for this draw (either `cfg.src` or the caller's `render_str` slice).
+    pub(super) src: &'a str,
     /// The resolved style, borrowed for this draw instead of cloned into every renderer.
     pub(super) s: &'a MarkdownStyle,
     pub(super) sources: Rc<Vec<Source>>,
@@ -220,6 +222,7 @@ pub(super) fn test_renderer<'a>(
 ) -> Renderer<'a> {
     Renderer {
         cfg,
+        src: cfg.src.as_str(),
         s: style,
         sources,
         next_source: Cell::new(0),

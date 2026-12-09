@@ -14,6 +14,7 @@ use super::damaged;
 /// proved by the compiler without `unsafe`, then attach it via [`Renderer::from_warm`].
 pub(crate) struct WarmRenderer {
     pub(super) effect_warm: effect_warm::EffectWarm,
+    pub(super) pinned_building: variant::PinnedState,
     pub(super) first_frame_submitted: std::sync::atomic::AtomicBool,
     pub(super) surfaces_building: Option<crate::native_surface::Building>,
     pub(super) pipeline: wgpu::RenderPipeline,
@@ -33,7 +34,6 @@ pub(crate) struct WarmRenderer {
     pub(super) lcd: variant::Lcd,
     pub(super) pinned: Option<Vec<Option<wgpu::RenderPipeline>>>,
     pub(super) pinned_extra: Vec<(wgpu::TextureFormat, Vec<Option<wgpu::RenderPipeline>>)>,
-    pub(super) pinned_building: Option<(wgpu::TextureFormat, std::sync::mpsc::Receiver<Vec<Option<wgpu::RenderPipeline>>>)>,
     pub(super) kinds: Vec<RunKind>,
     pub(super) lcd_frame: bool,
     pub(super) frame_wake: Option<std::sync::Arc<crate::live::Wake>>,

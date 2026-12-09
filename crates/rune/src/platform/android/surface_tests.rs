@@ -547,3 +547,157 @@ fn android_choreographer_lag_anchors_frame_target_within_bounds() {
     assert_eq!(frame_target_from_lag_nanos(now, i64::MIN), None);
     assert_eq!(frame_target_from_lag_nanos(now, i64::MAX), None);
 }
+
+#[test]
+fn select_android_gpu_and_surface_configured_falls_back_to_gl_after_vulkan_configure_oom() {
+    let log = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+    let active_surfaces = std::rc::Rc::new(std::cell::Cell::new(0usize));
+    let max_concurrent_surfaces = std::cell::Cell::new(0usize);
+
+    struct TrackedSurface {
+        _drop: DropLog,
+        active: std::rc::Rc<std::cell::Cell<usize>>,
+    }
+
+    impl Drop for TrackedSurface {
+        fn drop(&mut self) {
+            self.active.set(self.active.get() - 1);
+        }
+    }
+
+    let res = super::select_android_gpu_and_surface_configured(
+        &crate::gpu::backend::ANDROID_SURFACE_BACKENDS,
+        |backend| DropLog::new(&log, format!("instance:{backend:?}")),
+        |_, backend| {
+            let next = active_surfaces.get() + 1;
+            active_surfaces.set(next);
+            max_concurrent_surfaces.set(max_concurrent_surfaces.get().max(next));
+            Ok(TrackedSurface {
+                _drop: DropLog::new(&log, format!("surface:{backend:?}")),
+                active: std::rc::Rc::clone(&active_surfaces),
+            })
+        },
+        |_, _, backend| {
+            let actual = if backend == wgpu::Backends::VULKAN {
+                wgpu::Backend::Vulkan
+            } else {
+                wgpu::Backend::Gl
+            };
+            Ok((DropLog::new(&log, format!("gpu:{backend:?}")), actual, true))
+        },
+        |_, _, backend| {
+            if backend == wgpu::Backends::VULKAN {
+                Err("the GPU device was lost (576x1280, Rgba8Unorm, Auto, Mailbox)".into())
+            } else {
+                Ok("gles-swapchain")
+            }
+        },
+    );
+
+    let (gpu, _surface, configured) = res.expect("GLES fallback must succeed after Vulkan configure OOM");
+    assert_eq!(gpu.label, "gpu:Backends(GL)");
+    assert_eq!(configured, "gles-swapchain");
+    assert_eq!(
+        max_concurrent_surfaces.get(),
+        1,
+        "Vulkan surface must be torn down before GLES creates a surface on ANativeWindow"
+    );
+
+    let events = log.borrow().clone();
+    let drop_vk_surf = events.iter().position(|e| e == "drop:surface:Backends(VULKAN)").expect("Vulkan surface dropped");
+    let drop_vk_gpu = events.iter().position(|e| e == "drop:gpu:Backends(VULKAN)").expect("Vulkan GPU dropped");
+    let drop_vk_inst = events.iter().position(|e| e == "drop:instance:Backends(VULKAN)").expect("Vulkan instance dropped");
+    let create_gl_inst = events.iter().position(|e| e == "create:instance:Backends(GL)").expect("GL instance created");
+    let create_gl_surf = events.iter().position(|e| e == "create:surface:Backends(GL)").expect("GL surface created");
+    assert!(drop_vk_surf < drop_vk_gpu, "failed Vulkan surface must drop before its GPU: {events:?}");
+    assert!(drop_vk_gpu < drop_vk_inst, "failed Vulkan GPU must drop before its instance: {events:?}");
+    assert!(drop_vk_inst < create_gl_inst, "Vulkan handles must drop before GL probe starts: {events:?}");
+    assert!(drop_vk_surf < create_gl_surf, "Vulkan surface must drop before EGL attaches: {events:?}");
+}
+
+#[test]
+fn select_android_gpu_and_surface_configured_keeps_healthy_vulkan_and_reports_all_failures() {
+    // Healthy Vulkan configure succeeds without probing GL.
+    let mut probed = Vec::new();
+    let (gpu, surface, configured) = super::select_android_gpu_and_surface_configured(
+        &crate::gpu::backend::ANDROID_SURFACE_BACKENDS,
+        |backend| {
+            probed.push(backend);
+            backend
+        },
+        |_, backend| Ok(format!("surface:{backend:?}")),
+        |_, _, backend| Ok((format!("gpu:{backend:?}"), wgpu::Backend::Vulkan, true)),
+        |_, _, backend| Ok(format!("configured:{backend:?}")),
+    )
+    .expect("healthy Vulkan must succeed");
+    assert_eq!(probed, [wgpu::Backends::VULKAN]);
+    assert_eq!(gpu, "gpu:Backends(VULKAN)");
+    assert_eq!(surface, "surface:Backends(VULKAN)");
+    assert_eq!(configured, "configured:Backends(VULKAN)");
+
+    // Both Vulkan and GL configure failures report both errors and leave zero active surfaces.
+    let active = std::rc::Rc::new(std::cell::Cell::new(0usize));
+    #[derive(Debug)]
+    struct ActiveGuard(std::rc::Rc<std::cell::Cell<usize>>);
+    impl Drop for ActiveGuard {
+        fn drop(&mut self) {
+            self.0.set(self.0.get() - 1);
+        }
+    }
+    let err = super::select_android_gpu_and_surface_configured::<_, _, _, ()>(
+        &crate::gpu::backend::ANDROID_SURFACE_BACKENDS,
+        |b| b,
+        |_, _| {
+            active.set(active.get() + 1);
+            Ok(ActiveGuard(std::rc::Rc::clone(&active)))
+        },
+        |_, _, backend| {
+            let actual = if backend == wgpu::Backends::VULKAN { wgpu::Backend::Vulkan } else { wgpu::Backend::Gl };
+            Ok(((), actual, true))
+        },
+        |_, _, backend| {
+            if backend == wgpu::Backends::VULKAN {
+                Err("vkCreateSwapchainKHR OOM".into())
+            } else {
+                Err("eglCreateWindowSurface failed".into())
+            }
+        },
+    )
+    .expect_err("all configure failures must return Err");
+    assert_eq!(active.get(), 0, "all failed surfaces must be dropped");
+    assert!(err.contains("vkCreateSwapchainKHR OOM"), "{err}");
+    assert!(err.contains("eglCreateWindowSurface failed"), "{err}");
+}
+
+#[test]
+fn report_android_backend_fallback_emits_degraded_gpu_adapter_fallback_diagnostic() {
+    use rune_core::diagnostic::{DiagnosticCode, DiagnosticSeverity, DiagnosticSubsystem, tap_diagnostics};
+    use std::sync::{Arc, Mutex};
+
+    let tid = std::thread::current().id();
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let sink = Arc::clone(&seen);
+    let _guard = tap_diagnostics(move |diag| {
+        if std::thread::current().id() == tid {
+            sink.lock().unwrap().push((
+                diag.subsystem(),
+                diag.severity(),
+                diag.code(),
+                diag.message().to_owned(),
+            ));
+        }
+    });
+
+    super::report_android_backend_fallback(
+        wgpu::Backends::GL,
+        "Vulkan: the GPU device was lost (576x1280, Rgba8Unorm, Auto, Mailbox)",
+    );
+
+    let list = seen.lock().unwrap();
+    assert_eq!(list.len(), 1);
+    assert_eq!(list[0].0, DiagnosticSubsystem::Gpu);
+    assert_eq!(list[0].1, DiagnosticSeverity::Degraded);
+    assert_eq!(list[0].2, DiagnosticCode::GpuAdapterFallback);
+    assert!(list[0].3.contains("Backends(GL)"), "{}", list[0].3);
+    assert!(list[0].3.contains("the GPU device was lost"), "{}", list[0].3);
+}

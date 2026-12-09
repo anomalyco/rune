@@ -578,7 +578,7 @@ impl Renderer {
     fn prepare_inner(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, atlas: &mut Atlas,
         instances: &[Instance], viewport: (u32, u32), byte_source: bool, is_ui: bool, retain_cpu: bool) -> bool {
         // The pinned pipelines (`variant::start_pinned`): asked for at the first prepare, taken once their thread has them.
-        if self.pinned.is_none() && self.pinned_building.is_none() { self.start_pinned(device); }
+        if self.pinned.is_none() && !self.pinned_building.is_building() { self.start_pinned(device); }
         self.take_pinned();
         self.poll_effect_warm();
         #[cfg(feature = "frame-profile")]

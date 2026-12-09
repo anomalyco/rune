@@ -22,12 +22,17 @@
 
 use std::cmp::Reverse;
 
+mod dispatch;
 mod drag;
 mod multi;
 mod tap;
 mod types;
 #[cfg(test)]
+mod dispatch_tests;
+#[cfg(test)]
 mod tests;
+
+pub(in crate::runtime) use dispatch::{GestureArenaAction, GestureArenaState, MOUSE_CONTACT_ID};
 
 pub use drag::{LongPressRecognizer, PanAxis, PanRecognizer};
 pub use multi::{GestureChannel, GestureDominance, PinchRotateRecognizer};

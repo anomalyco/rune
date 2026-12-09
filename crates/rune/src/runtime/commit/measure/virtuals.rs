@@ -13,6 +13,7 @@ impl Measurement<'_> {
         let park_env = self.committing.then(|| keeps::park_env(self));
         for (path, v) in self.virtuals.iter_mut() {
             let Some(ci) = node_at(self.path_ids, self.node_index, nodes, path, |n| n.virtual_list()) else { continue };
+            if nodes[ci].hidden { continue; }
             if v.is_grid() {
                 let cols = v.grid_cols;
                 let mut row_max: HashMap<usize, f32> = HashMap::default();
@@ -51,6 +52,7 @@ impl Measurement<'_> {
             }
             if let Some(env) = park_env { v.note_measured_layout(if v.horizontal { nodes[ci].local.h } else { nodes[ci].local.w }, env); }
             let Some(si) = node_at(self.path_ids, self.node_index, nodes, &v.scroll_path, |_| true) else { continue };
+            if nodes[si].hidden { continue; }
             let scroll = &nodes[si];
             let Some(scroll_spec) = scroll.scroll else { continue };
             let (vp_ext, c_pos, s_pos, c_ext) = if v.horizontal {
@@ -114,7 +116,7 @@ impl Measurement<'_> {
             c.expanded_memo = None;
         }
         let in_region = memo_region.unwrap_or(in_region);
-        let inert = inert || el.flags.has(ElFlags::INERT);
+        let inert = inert || el.style.is_hidden() || el.flags.has(ElFlags::INERT);
         // A culled row can't see the disabled ancestors above its list, so carry that gate down
         // to it as `inert` for focus: `collect_virtual_inputs` must clear the request it holds.
         let disabled = disabled || el.cold.focus.disabled;
@@ -249,8 +251,10 @@ impl Measurement<'_> {
         } else {
             self.viewport.1
         };
-        let extent = if has_scroll {
-            self.committed_node(scroll_path).map_or(first, |i| {
+        let prev_scroll = has_scroll.then(|| self.committed_node(scroll_path)).flatten();
+        let prev_scroll_hidden = prev_scroll.is_some_and(|i| self.nodes[i].hidden);
+        let extent = match prev_scroll {
+            Some(i) if !self.nodes[i].hidden => {
                 let (old, root_old) = if horizontal {
                     (self.nodes[i].local.w, self.nodes[0].local.w)
                 } else {
@@ -259,9 +263,8 @@ impl Measurement<'_> {
                 // A viewport filling the old window follows its new bound on resize. Picking
                 // rows for the old extent first can require running the entire view twice.
                 if tx.relayout && old == root_old { first } else { old }
-            })
-        } else {
-            first
+            }
+            _ => first,
         };
         let padding_req = |p: LengthPercentage| match p.expand() {
             taffy::style::ExpandedLengthPercentage::Length(x) => x,
@@ -282,7 +285,8 @@ impl Measurement<'_> {
             v.scroll_path.push_str(scroll_path);
         }
         // A retry keeps the viewport the last pass measured; `self.nodes` is the last commit's.
-        if self.pass.trusts_estimates() { v.viewport = extent; }
+        // While hidden, preserve the last measured non-zero viewport instead of clamping to `0`.
+        if self.pass.trusts_estimates() && !(prev_scroll_hidden && v.viewport > 0.0) { v.viewport = extent; }
         v.horizontal = horizontal;
         let el_pad = el.style.padding();
         if horizontal {
@@ -304,7 +308,7 @@ impl Measurement<'_> {
             v.grid_fixed_cols = gs.cols;
             let avail_w = if !self.pass.trusts_estimates() && let Some(w) = v.grid_measured_width {
                 w
-            } else if !tx.relayout && let Some(li) = list && self.nodes[li].local.w > 0.0 {
+            } else if !tx.relayout && let Some(li) = list && !self.nodes[li].hidden && self.nodes[li].local.w > 0.0 {
                 self.nodes[li].local.w
             } else if el_bound_w.is_finite() {
                 el_bound_w

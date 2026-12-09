@@ -129,16 +129,111 @@ pub(super) fn with_connection<T>(run: impl FnMut(&X11Connection) -> QueryOutcome
     SHARED.query(X11Connection::connect, run)
 }
 
-/// Reads the desktop's horizontal LCD subpixel order from X11 XSETTINGS (`Xft/RGBA`), falling
-/// back to the root window's `RESOURCE_MANAGER` database (`Xft.rgba`).
+/// Parses `Xft.dpi: <value>` from an X11 `RESOURCE_MANAGER` database string.
+/// When multiple valid entries appear, the last one wins (matching Xrm precedence).
+/// Returns `None` when absent, unparsable, non-positive, or non-finite.
+pub(crate) fn parse_xft_dpi(resources: &str) -> Option<f64> {
+    resources.lines().rev().find_map(|line| {
+        let rest = line.trim_start().strip_prefix("Xft.dpi:")?;
+        let dpi = rest.trim().parse::<f64>().ok()?;
+        (dpi.is_finite() && dpi > 0.0).then_some(dpi)
+    })
+}
+
+/// Parses `Xft/DPI` (integer setting, scaled by 1024) from a raw freedesktop `_XSETTINGS_SETTINGS`
+/// property blob (spec v0.5, little- or big-endian). Returns `None` on missing key, non-positive
+/// value (such as GTK's `-1` unset sentinel), or malformed input.
+pub(crate) fn parse_xsettings_dpi(bytes: &[u8]) -> Option<f64> {
+    if bytes.len() < 12 {
+        return None;
+    }
+    let little = match bytes[0] {
+        b'l' => true,
+        b'B' => false,
+        _ => return None,
+    };
+    let read_u16 = |off: usize| -> Option<u16> {
+        let s: [u8; 2] = bytes.get(off..off.checked_add(2)?)?.try_into().ok()?;
+        Some(if little { u16::from_le_bytes(s) } else { u16::from_be_bytes(s) })
+    };
+    let read_u32 = |off: usize| -> Option<u32> {
+        let s: [u8; 4] = bytes.get(off..off.checked_add(4)?)?.try_into().ok()?;
+        Some(if little { u32::from_le_bytes(s) } else { u32::from_be_bytes(s) })
+    };
+    let read_i32 = |off: usize| -> Option<i32> {
+        let s: [u8; 4] = bytes.get(off..off.checked_add(4)?)?.try_into().ok()?;
+        Some(if little { i32::from_le_bytes(s) } else { i32::from_be_bytes(s) })
+    };
+    let pad4 = |n: usize| -> Option<usize> {
+        let rem = n & 3;
+        if rem == 0 { Some(n) } else { n.checked_add(4 - rem) }
+    };
+
+    let n_settings = read_u32(8)? as usize;
+    let mut off = 12usize;
+    let max_records = (bytes.len() - off) / 12;
+    let count = n_settings.min(max_records);
+
+    for _ in 0..count {
+        let kind = *bytes.get(off)?;
+        let name_len = usize::from(read_u16(off.checked_add(2)?)?);
+        let name_start = off.checked_add(4)?;
+        let name_end = name_start.checked_add(name_len)?;
+        let name = bytes.get(name_start..name_end)?;
+        let serial_off = name_start.checked_add(pad4(name_len)?)?;
+        let val_off = serial_off.checked_add(4)?;
+        match kind {
+            // XSettingsTypeInteger: 4-byte signed integer.
+            0 => {
+                let raw = read_i32(val_off)?;
+                if name == b"Xft/DPI" {
+                    return (raw > 0).then(|| f64::from(raw) / 1024.0);
+                }
+                off = val_off.checked_add(4)?;
+                if off > bytes.len() {
+                    return None;
+                }
+            }
+            // XSettingsTypeString: u32 len + bytes padded to 4.
+            1 => {
+                let val_len = read_u32(val_off)? as usize;
+                let str_start = val_off.checked_add(4)?;
+                let str_end = str_start.checked_add(val_len)?;
+                if str_end > bytes.len() {
+                    return None;
+                }
+                off = str_start.checked_add(pad4(val_len)?)?;
+                if off > bytes.len() {
+                    return None;
+                }
+            }
+            // XSettingsTypeColor: four u16 channels (8 bytes).
+            2 => {
+                off = val_off.checked_add(8)?;
+                if off > bytes.len() {
+                    return None;
+                }
+            }
+            _ => return None,
+        }
+    }
+    None
+}
+
+/// Queries an Xft setting from XSETTINGS (`_XSETTINGS_SETTINGS`) first, falling back to the root
+/// window's `RESOURCE_MANAGER` database.
 #[cfg(x11)]
-pub(crate) fn subpixel_order(screen: Option<usize>) -> Option<crate::text::SubpixelOrder> {
+fn query_xft_setting<T>(
+    screen: Option<usize>,
+    from_xsettings: impl Fn(&[u8]) -> Option<T>,
+    from_resources: impl Fn(&str) -> Option<T>,
+) -> Option<T> {
     use x11rb::protocol::xproto::{AtomEnum, ConnectionExt as _};
     with_connection(|q| {
         let Some(info) = q.screen_info(screen) else { return QueryOutcome::NoAnswer };
         let screen_idx = screen.unwrap_or(q.screen);
         let root = info.root;
-        let query = || -> Result<Option<crate::text::SubpixelOrder>, x11rb::errors::ReplyError> {
+        let query = || -> Result<Option<T>, x11rb::errors::ReplyError> {
             let sel_name = format!("_XSETTINGS_S{screen_idx}");
             let sel_atom = q.connection.intern_atom(true, sel_name.as_bytes())?.reply()?.atom;
             let prop_atom = q.connection.intern_atom(true, b"_XSETTINGS_SETTINGS")?.reply()?.atom;
@@ -146,16 +241,35 @@ pub(crate) fn subpixel_order(screen: Option<usize>) -> Option<crate::text::Subpi
                 let owner = q.connection.get_selection_owner(sel_atom)?.reply()?.owner;
                 if owner != x11rb::NONE {
                     let reply = q.connection.get_property(false, owner, prop_atom, AtomEnum::ANY, 0, 1 << 16)?.reply()?;
-                    if let Some(order) = crate::text::subpixel::parse_xsettings_rgba(&reply.value) {
-                        return Ok(Some(order));
+                    if let Some(value) = from_xsettings(&reply.value) {
+                        return Ok(Some(value));
                     }
                 }
             }
             let reply = q.connection.get_property(false, root, AtomEnum::RESOURCE_MANAGER, AtomEnum::STRING, 0, 1 << 16)?.reply()?;
-            Ok(crate::text::subpixel::parse_xft_rgba(&String::from_utf8_lossy(&reply.value)))
+            Ok(from_resources(&String::from_utf8_lossy(&reply.value)))
         };
         classify_reply(query())
     })
+}
+
+/// Reads the desktop's horizontal LCD subpixel order from X11 XSETTINGS (`Xft/RGBA`), falling
+/// back to the root window's `RESOURCE_MANAGER` database (`Xft.rgba`).
+#[cfg(x11)]
+pub(crate) fn subpixel_order(screen: Option<usize>) -> Option<crate::text::SubpixelOrder> {
+    query_xft_setting(
+        screen,
+        crate::text::subpixel::parse_xsettings_rgba,
+        crate::text::subpixel::parse_xft_rgba,
+    )
+}
+
+/// Reads the active X11 DPI from XSETTINGS (`Xft/DPI`), falling back to the root window's
+/// `RESOURCE_MANAGER` database (`Xft.dpi`), matching `winit`'s `XConnection::get_xft_dpi`.
+#[cfg(x11)]
+#[cfg_attr(not(any(test, target_os = "linux")), allow(dead_code))]
+pub(crate) fn xft_dpi(screen: Option<usize>) -> Option<f64> {
+    query_xft_setting(screen, parse_xsettings_dpi, parse_xft_dpi)
 }
 
 #[cfg(test)]

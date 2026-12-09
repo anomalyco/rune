@@ -10,6 +10,8 @@
 mod blocker_regression_tests;
 #[cfg(test)]
 mod host_wiring_tests;
+#[cfg(test)]
+mod idle_fast_paths_tests;
 
 pub use rune_present::CapturedGesture;
 pub use rune_present::ClampedEdges;
@@ -94,6 +96,7 @@ pub(crate) use rune_present::bridge::CapturedLayer;
 pub(crate) use rune_present::bridge::FallbackPose;
 pub(crate) use rune_present::bridge::OpenRetainedCapture;
 pub(crate) use rune_present::bridge::PresentBridge;
+pub(crate) use rune_present::composite::CompositeShifts;
 pub(crate) use rune_present::composite::intersect_instance_clip;
 pub use rune_present::composite_isolated_premul;
 pub(crate) use rune_present::content::MAX_OVERLAY_OCCLUDERS;

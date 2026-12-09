@@ -76,6 +76,24 @@ fn base_vs(i: In) -> Out {
         lo = max(lo, i.rect.xy + i.uv.xy);
         hi = max(min(hi, i.rect.xy + vec2<f32>(-i.uv.z, i.uv.w)), lo);
     }
+    // Clip axis-aligned quads against `i.clip` with a ±1 px AA apron so clipped-out regions
+    // never rasterize. Non-rotated fragment paths derive coordinates from `i.pos.xy`, not `i.p`,
+    // and `clip_alpha_stops` is strictly 0 beyond ±0.5 px. Skip rotated glyphs and turned layers.
+    let rotated_quad = (kind > 1.5 && kind < 2.5 && i.params.x != 0.0)
+        || (kind > 7.5 && kind < 8.5 && i.border.y != 0.0);
+    let clip_finite = all((bitcast<vec4<u32>>(i.clip) & vec4<u32>(0x7F800000u)) < vec4<u32>(0x71000000u));
+    let quad_finite = all((bitcast<vec4<u32>>(vec4<f32>(lo, hi)) & vec4<u32>(0x7F800000u)) < vec4<u32>(0x7F800000u));
+    if (!rotated_quad && clip_finite && quad_finite) {
+        if (i.clip.z <= i.clip.x || i.clip.w <= i.clip.y) {
+            hi = lo;
+        } else {
+            lo = max(lo, i.clip.xy - vec2<f32>(1.0));
+            hi = min(hi, i.clip.zw + vec2<f32>(1.0));
+            if (hi.x <= lo.x || hi.y <= lo.y) {
+                hi = lo;
+            }
+        }
+    }
     let p = select(lo, hi, corner > vec2<f32>(0.5));
     var screen = p;
     // Icon loops rotate the quad, not its atlas allocation. Local p still samples the glyph.

@@ -152,6 +152,8 @@ impl PageEntry {
             damage: EmbedDamage::default(),
             #[cfg(target_os = "android")]
             renderer_generation: 0,
+            #[cfg(target_os = "android")]
+            renderer_gpu_generation: 0,
             env_touch_controls: true,
             focused: false,
             _incoming: incoming,
@@ -218,6 +220,8 @@ impl PageEntry {
             damage: EmbedDamage::default(),
             #[cfg(target_os = "android")]
             renderer_generation: 0,
+            #[cfg(target_os = "android")]
+            renderer_gpu_generation: 0,
             env_touch_controls: true,
             focused: false,
             _incoming: crate::open_url::incoming::Listeners::default(),
@@ -275,6 +279,8 @@ pub(super) struct TypedPage<S: 'static> {
     pub(super) damage: EmbedDamage,
     #[cfg(target_os = "android")]
     pub(super) renderer_generation: u64,
+    #[cfg(target_os = "android")]
+    pub(super) renderer_gpu_generation: u64,
     env_touch_controls: bool,
     focused: bool,
     _incoming: crate::open_url::incoming::Listeners,

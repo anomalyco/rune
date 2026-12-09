@@ -360,6 +360,16 @@ pub(crate) type RotateFn = Rc<dyn Fn(crate::states::States<'_>, RotateEvent, &mu
 pub(crate) type SmartMagnifyFn = Rc<dyn Fn(crate::states::States<'_>, f32, f32, &mut Tx) -> bool>;
 pub(crate) type ButtonFn = Rc<dyn Fn(crate::states::States<'_>, PointerButton, &mut Tx) -> bool>;
 pub(crate) type TouchFn = Rc<dyn Fn(crate::states::States<'_>, TouchEvent, &mut Tx) -> bool>;
+pub(crate) type GestureArenaSetupFn = Rc<dyn Fn(&mut crate::GestureArena)>;
+pub(crate) type GestureArenaFn = Rc<dyn Fn(crate::states::States<'_>, crate::ArenaOutput, &mut Tx)>;
+
+/// Opt-in [`crate::GestureArena`] recognizer setup and output callback attached via
+/// [`El::on_gesture_arena`], [`El::on_gesture_arena_any`], or [`El::on_gesture_arena_handler`].
+#[derive(Clone)]
+pub(crate) struct GestureArenaSpec {
+    pub setup: GestureArenaSetupFn,
+    pub handler: GestureArenaFn,
+}
 
 /// An element's canvas handlers, boxed: few elements have any.
 #[derive(Clone, Default)]
@@ -370,6 +380,7 @@ pub(crate) struct CanvasInput {
     pub smart_magnify: Option<SmartMagnifyFn>,
     pub button: Option<ButtonFn>,
     pub touch: Option<TouchFn>,
+    pub gesture_arena: Option<Box<GestureArenaSpec>>,
     /// [`PointerButton::bit`]s of the buttons besides the primary that press and drag it.
     pub buttons: u8,
 }
@@ -380,10 +391,15 @@ impl CanvasInput {
         self.takes_pointer_gestures() || self.button.is_some()
     }
 
-    /// Wheel, touch, or trackpad gestures that need pointer events on the canvas (excluding
+    /// Wheel, touch, trackpad, or arena gestures that need pointer events on the canvas (excluding
     /// `on_button`, which does not interfere with primary presses or web page text selection).
     pub(crate) fn takes_pointer_gestures(&self) -> bool {
-        self.wheel.is_some() || self.magnify.is_some() || self.rotate.is_some() || self.smart_magnify.is_some() || self.touch.is_some()
+        self.wheel.is_some()
+            || self.magnify.is_some()
+            || self.rotate.is_some()
+            || self.smart_magnify.is_some()
+            || self.touch.is_some()
+            || self.gesture_arena.is_some()
     }
 }
 
@@ -671,6 +687,43 @@ impl El {
     /// ```
     pub fn on_touch_any(mut self, f: impl Fn(TouchEvent, &mut Tx) -> bool + 'static) -> Self {
         self.canvas_input().touch = Some(Rc::new(move |_, e, tx| f(e, tx)));
+        self
+    }
+
+    /// Opts this element into composable [`crate::GestureArena`] gesture disambiguation across the
+    /// allowed, enabled hit chain (fed by both primary mouse/pen presses and multi-touch contacts).
+    ///
+    /// When a gesture begins over this element, `setup` registers this element's
+    /// [`crate::ArenaMember`] recognizers (and optional [`crate::GestureArena::allow_simultaneous`]
+    /// pairs) into one shared per-gesture arena in innermost-first order. While the arena stays
+    /// open, legacy dispatch continues alongside it (so e.g. a tap/double-tap child inside a
+    /// scroll view still lets drags scroll); once an arena member accepts, legacy gesture state
+    /// cancels cleanly. `f` receives only this element's own [`crate::ArenaOutput`]s with
+    /// [`crate::RecognizerOutput`] positions (`pos` / `mid`) mapped into this element's local
+    /// layout points.
+    pub fn on_gesture_arena<S: 'static>(
+        mut self,
+        setup: impl Fn(&mut crate::GestureArena) + 'static,
+        f: impl Fn(&mut S, crate::ArenaOutput, &mut Tx) + 'static,
+    ) -> Self {
+        self.canvas_input().gesture_arena = Some(Box::new(GestureArenaSpec {
+            setup: Rc::new(setup),
+            handler: Rc::new(move |s, out, tx| f(state::<S>(s), out, tx)),
+        }));
+        self
+    }
+
+    /// [`El::on_gesture_arena`] for a component that doesn't read the app's state, so it works in
+    /// any app.
+    pub fn on_gesture_arena_any(
+        mut self,
+        setup: impl Fn(&mut crate::GestureArena) + 'static,
+        f: impl Fn(crate::ArenaOutput, &mut Tx) + 'static,
+    ) -> Self {
+        self.canvas_input().gesture_arena = Some(Box::new(GestureArenaSpec {
+            setup: Rc::new(setup),
+            handler: Rc::new(move |_, out, tx| f(out, tx)),
+        }));
         self
     }
 

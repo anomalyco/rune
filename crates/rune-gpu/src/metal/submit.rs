@@ -3,7 +3,7 @@
 
 use std::any::Any;
 use std::collections::VecDeque;
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, OnceLock, Weak};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
 #[cfg(debug_assertions)]
@@ -16,7 +16,7 @@ use objc2_metal::{
 use objc2_quartz_core::CAMetalDrawable;
 use objc2::rc::autoreleasepool;
 use objc2::runtime::ProtocolObject;
-use parking_lot::MutexGuard;
+use parking_lot::{Condvar, Mutex, MutexGuard};
 use wgpu::custom::*;
 
 use rune_core::machine::Effects;
@@ -96,8 +96,148 @@ impl Drop for Keep {
     }
 }
 
-/// Frames the CPU may run ahead of the GPU.
-const IN_FLIGHT: usize = 2;
+/// Frames the CPU may run ahead of the GPU by default (3-drawable triple buffering).
+pub(super) const IN_FLIGHT: usize = 2;
+
+/// Slice length used by the off-thread pace waiter so device loss, command-buffer errors, or
+/// teardown wake promptly without polling busy loops.
+const PACE_WAIT_SLICE_MS: u64 = 50;
+
+/// A presented frame tracked for per-surface in-flight pacing.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct FrameEntry {
+    pub(super) surface_id: u64,
+    pub(super) value: u64,
+}
+
+/// Optional wake callback invoked off the main thread once a contended in-flight frame retires.
+#[derive(Clone)]
+pub(super) struct PaceWake(Arc<dyn Fn() + Send + Sync>);
+
+impl PaceWake {
+    pub(super) fn new(f: Arc<dyn Fn() + Send + Sync>) -> Self { Self(f) }
+    fn run(&self) { (self.0)() }
+}
+
+impl std::fmt::Debug for PaceWake {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("PaceWake")
+    }
+}
+
+struct PaceWaitTarget {
+    surface_id: u64,
+    value: u64,
+    wake: Option<PaceWake>,
+}
+
+#[derive(Default)]
+struct PaceWaiterInner {
+    waiters: Vec<PaceWaitTarget>,
+    closed: bool,
+}
+
+/// Lazily spawned off-thread completion waiter shared by surfaces on one device. Never holds an
+/// `Arc<Shared>` across waits and never nests its lock with `Shared::state`.
+struct PaceWaiter {
+    inner: Mutex<PaceWaiterInner>,
+    ready: Condvar,
+}
+
+impl PaceWaiter {
+    fn new() -> Self {
+        Self { inner: Mutex::new(PaceWaiterInner::default()), ready: Condvar::new() }
+    }
+
+    fn arm(&self, surface_id: u64, value: u64, wake: Option<PaceWake>) {
+        let mut inner = self.inner.lock();
+        if inner.closed { return }
+        if let Some(existing) = inner.waiters.iter_mut().find(|w| w.surface_id == surface_id) {
+            if value < existing.value { existing.value = value; }
+            if wake.is_some() { existing.wake = wake; }
+        } else {
+            inner.waiters.push(PaceWaitTarget { surface_id, value, wake });
+        }
+        self.ready.notify_one();
+    }
+
+    fn cancel(&self, surface_id: u64) {
+        let mut inner = self.inner.lock();
+        inner.waiters.retain(|w| w.surface_id != surface_id);
+    }
+
+    fn close(&self) {
+        let mut inner = self.inner.lock();
+        inner.closed = true;
+        inner.waiters.clear();
+        self.ready.notify_all();
+    }
+}
+
+fn pace_waiter_loop(weak: Weak<Shared>, event: Obj<dyn MTLSharedEvent>, waiter: Arc<PaceWaiter>) {
+    loop {
+        let target = {
+            let mut inner = waiter.inner.lock();
+            loop {
+                if inner.closed { return }
+                if let Some(min_val) = inner.waiters.iter().map(|w| w.value).min() {
+                    break min_val;
+                }
+                waiter.ready.wait(&mut inner);
+            }
+        };
+        let signaled = event.signaledValue() >= target
+            || event.waitUntilSignaledValue_timeoutMS(target, PACE_WAIT_SLICE_MS);
+        let Some(shared) = weak.upgrade() else { return };
+        if signaled {
+            shared.wait_cbs_through(target);
+            shared.retire_inner(true, false);
+        } else if shared.lost.lock().message.is_none() {
+            let any_done = {
+                let st = shared.lock();
+                st.retire.iter().any(|p| p.value <= target && completed(&p.cb))
+            };
+            if any_done {
+                shared.retire_inner(true, false);
+            }
+        }
+        let now_signaled = event.signaledValue();
+        let (retired, oldest_pending, lost_now) = {
+            let mut st = shared.lock();
+            st.prune_retired_frames(now_signaled);
+            let lost = shared.lost.lock().message.is_some();
+            (st.retired, st.retire.front().map(|p| p.value), lost)
+        };
+        drop(shared);
+        let cleared = |val: u64| {
+            lost_now || val <= retired || (val <= now_signaled && oldest_pending.is_none_or(|p| val < p))
+        };
+        if !cleared(target) {
+            continue;
+        }
+        let wakes: Vec<PaceWake> = {
+            let mut inner = waiter.inner.lock();
+            if inner.closed { return }
+            let mut ready = Vec::new();
+            let mut i = 0;
+            while i < inner.waiters.len() {
+                if cleared(inner.waiters[i].value) {
+                    if let Some(wake) = inner.waiters.swap_remove(i).wake {
+                        ready.push(wake);
+                    }
+                } else {
+                    i += 1;
+                }
+            }
+            ready
+        };
+        for wake in wakes {
+            if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| wake.run())).is_err() {
+                eprintln!("rune-gpu: Metal pace wake callback panicked");
+            }
+        }
+    }
+}
 
 /// Emptied keep lists kept for the next encoders, so a steady frame allocates none.
 const SPARE_KEEPS: usize = 8;
@@ -142,14 +282,42 @@ pub(crate) struct State {
     pub(super) callbacks: VecDeque<(u64, Callback)>,
     /// Callbacks popped from `callbacks` and currently executing outside the state lock.
     running: usize,
-    pub(super) frames: VecDeque<u64>,
+    pub(super) frames: VecDeque<FrameEntry>,
     pub(super) spare: Vec<Keep>,
+    pace_waiter: Option<Arc<PaceWaiter>>,
 }
 
 impl State {
     /// Whether no submitted or held GPU work remains and no callbacks are queued or running.
     fn queue_empty(&self) -> bool {
         self.retire.is_empty() && self.held.is_none() && self.callbacks.is_empty() && self.running == 0
+    }
+
+    /// Drops front presented-frame entries whose command buffers have already been retired (and
+    /// thus whose `CAMetalDrawable`s are already back in the layer pool).
+    fn prune_retired_frames(&mut self, signaled: u64) {
+        let retired = self.retired;
+        let oldest_pending = self.retire.front().map(|p| p.value);
+        while self.frames.front().is_some_and(|f| {
+            f.value <= retired
+                || (f.value <= signaled && oldest_pending.is_none_or(|p| f.value < p))
+        }) {
+            self.frames.pop_front();
+        }
+    }
+
+    /// Counts unretired frames for `surface_id` (or across all surfaces when `None`) and returns
+    /// the oldest matching submission value.
+    fn in_flight_frames(&self, surface_id: Option<u64>) -> (usize, Option<u64>) {
+        let mut count = 0usize;
+        let mut oldest = None;
+        for f in &self.frames {
+            if surface_id.is_none_or(|id| f.surface_id == id) {
+                count += 1;
+                if oldest.is_none() { oldest = Some(f.value); }
+            }
+        }
+        (count, oldest)
     }
 }
 
@@ -533,14 +701,7 @@ impl Shared {
                 value
             }
         };
-        loop {
-            let cb = {
-                let st = self.lock();
-                st.retire.iter().find(|p| p.value <= target && !completed(&p.cb)).map(|p| p.cb.clone())
-            };
-            let Some(cb) = cb else { break };
-            cb.waitUntilCompleted();
-        }
+        self.wait_cbs_through(target);
         self.retire_inner(true, false);
         uses.load(Ordering::Acquire) == 0
     }
@@ -657,6 +818,15 @@ impl Shared {
         // Wait until Metal marks every command buffer through `target` completed: the shared event
         // signals on the GPU before Metal finishes completing the command buffer, so retiring or
         // dropping resources on the event alone frees them while the command buffer still tracks them.
+        self.wait_cbs_through(target);
+        self.retire_inner(true, true);
+        self.trim_spares(submission_index.is_none());
+        let st = self.lock();
+        Ok(if st.queue_empty() { wgpu::PollStatus::QueueEmpty } else { wgpu::PollStatus::WaitSucceeded })
+    }
+
+    /// Waits until Metal marks every pending command buffer through `target` completed.
+    fn wait_cbs_through(&self, target: u64) {
         loop {
             let cb = {
                 let st = self.lock();
@@ -665,25 +835,116 @@ impl Shared {
             let Some(cb) = cb else { break };
             cb.waitUntilCompleted();
         }
-        self.retire_inner(true, true);
-        self.trim_spares(submission_index.is_none());
-        let st = self.lock();
-        Ok(if st.queue_empty() { wgpu::PollStatus::QueueEmpty } else { wgpu::PollStatus::WaitSucceeded })
     }
 
-    /// Waits until at most `IN_FLIGHT - 1` presented frames are still on the GPU, then reaps any
-    /// completed command buffers so their `CAMetalDrawable`s return to the layer pool before
-    /// `nextDrawable`.
-    pub(super) fn pace(&self) {
+    /// Blocking in-flight pacing for synchronous `presentsWithTransaction = YES` frames and
+    /// offscreen benchmarks: waits until fewer than `max_in_flight` frames remain unretired, then
+    /// retires completed command buffers so their `CAMetalDrawable`s return before `nextDrawable`.
+    fn pace_wait_surface(&self, surface_id: Option<u64>, max_in_flight: usize) {
+        let limit = max_in_flight.max(1);
         let oldest = {
+            let signaled = self.event.signaledValue();
             let mut st = self.lock();
-            if st.frames.len() < IN_FLIGHT { return }
-            st.frames.pop_front()
+            if self.lost.lock().message.is_some() {
+                st.frames.clear();
+                return;
+            }
+            st.prune_retired_frames(signaled);
+            let (count, oldest) = st.in_flight_frames(surface_id);
+            if count < limit { return }
+            oldest
         };
-        if let Some(at) = oldest.filter(|at| self.event.signaledValue() < *at)
-            && self.event.waitUntilSignaledValue_timeoutMS(at, 1000)
-        {
-            self.reap();
+        let Some(at) = oldest else { return };
+        if self.event.signaledValue() < at && !self.event.waitUntilSignaledValue_timeoutMS(at, 1000) {
+            let any_done = {
+                let st = self.lock();
+                st.retire.iter().any(|p| p.value <= at && completed(&p.cb))
+            };
+            if any_done {
+                self.retire_inner(true, false);
+                let signaled = self.event.signaledValue();
+                self.lock().prune_retired_frames(signaled);
+            }
+            return;
+        }
+        self.wait_cbs_through(at);
+        self.retire_inner(true, false);
+        let signaled = self.event.signaledValue();
+        self.lock().prune_retired_frames(signaled);
+    }
+
+    /// Blocking pacing across the device queue (used by offscreen benchmarks).
+    pub(super) fn pace(&self) { self.pace_wait_surface(None, IN_FLIGHT); }
+
+    /// Blocking per-surface pacing for synchronous `presentsWithTransaction = YES` frames.
+    pub(super) fn pace_surface(&self, surface_id: u64, max_in_flight: usize) {
+        self.pace_wait_surface(Some(surface_id), max_in_flight);
+    }
+
+    /// Non-blocking per-surface in-flight gate: returns `Ok(())` when `surface_id` has room for
+    /// another in-flight frame, or `Err(oldest_value)` without blocking when `max_in_flight`
+    /// presented frames have not yet retired.
+    pub(super) fn try_pace_surface(&self, surface_id: u64, max_in_flight: usize) -> Result<(), u64> {
+        let signaled = self.event.signaledValue();
+        let mut st = self.lock();
+        if self.lost.lock().message.is_some() {
+            st.frames.clear();
+            return Ok(());
+        }
+        st.prune_retired_frames(signaled);
+        let (count, oldest) = st.in_flight_frames(Some(surface_id));
+        if count < max_in_flight.max(1) {
+            return Ok(());
+        }
+        match oldest {
+            Some(at) => Err(at),
+            None => Ok(()),
+        }
+    }
+
+    /// Oldest unretired presented frame value for `surface_id`, if any.
+    pub(super) fn oldest_in_flight_surface(&self, surface_id: u64) -> Option<u64> {
+        let signaled = self.event.signaledValue();
+        let mut st = self.lock();
+        if self.lost.lock().message.is_some() {
+            st.frames.clear();
+            return None;
+        }
+        st.prune_retired_frames(signaled);
+        st.in_flight_frames(Some(surface_id)).1
+    }
+
+    /// Arms off-thread retirement and optional wake notification when `surface_id`'s oldest
+    /// in-flight submission (`target`) finishes on the GPU.
+    pub(super) fn arm_pace_wake(self: &Arc<Self>, surface_id: u64, target: u64, wake: Option<PaceWake>) {
+        let waiter = {
+            let mut st = self.lock();
+            if let Some(existing) = &st.pace_waiter {
+                Arc::clone(existing)
+            } else {
+                let waiter = Arc::new(PaceWaiter::new());
+                let weak = Arc::downgrade(self);
+                let event = self.event.clone();
+                let thread_waiter = Arc::clone(&waiter);
+                if std::thread::Builder::new()
+                    .name("rune-metal-pace".into())
+                    .spawn(move || pace_waiter_loop(weak, event, thread_waiter))
+                    .is_err()
+                {
+                    return;
+                }
+                st.pace_waiter = Some(Arc::clone(&waiter));
+                waiter
+            }
+        };
+        waiter.arm(surface_id, target, wake);
+    }
+
+    /// Drops any pending off-thread wake registration for `surface_id`.
+    pub(super) fn cancel_pace_wake(&self, surface_id: u64) {
+        let waiter = self.lock().pace_waiter.clone();
+        if let Some(waiter) = waiter {
+            waiter.cancel(surface_id);
         }
     }
 
@@ -723,20 +984,17 @@ impl Drop for Shared {
     /// releasing their resources and the device's own buffers, since command buffers don't
     /// retain what they use.
     fn drop(&mut self) {
-        {
+        let waiter = {
             let mut st = self.lock();
             self.flush_held(&mut st);
             self.commit_clears(&mut st);
             self.commit_uploads(&mut st);
+            st.pace_waiter.take()
+        };
+        if let Some(waiter) = waiter {
+            waiter.close();
         }
-        loop {
-            let cb = {
-                let st = self.lock();
-                st.retire.iter().find(|p| !completed(&p.cb)).map(|p| p.cb.clone())
-            };
-            let Some(cb) = cb else { break };
-            cb.waitUntilCompleted();
-        }
+        self.wait_cbs_through(u64::MAX);
         self.retire_inner(true, true);
     }
 }

@@ -288,3 +288,346 @@ fn vendored_accesskit_macos_exposes_outline_row_ax_attributes_and_patch_preserve
         );
     }
 }
+
+const MACOS_ADAPTER_RS: &str = include_str!("../../../../vendor/accesskit_macos/src/adapter.rs");
+
+#[test]
+fn vendored_accesskit_macos_exposes_host_activation_and_deactivation_and_patch_preserves_them() {
+    for snippet in [
+        "pub fn activate_placeholder(&mut self) -> bool",
+        "pub(crate) fn take_active_state(&mut self) -> Option<Rc<Context>>",
+        "pub fn deactivate(&mut self) -> bool",
+    ] {
+        assert!(
+            MACOS_ADAPTER_RS.contains(snippet),
+            "vendor/accesskit_macos/src/adapter.rs must include {snippet}"
+        );
+        assert!(
+            MACOS_PATCH.contains(snippet),
+            "vendor/accesskit_macos.patch must preserve {snippet}"
+        );
+    }
+
+    for snippet in [
+        "pub fn activate_placeholder(&mut self) -> bool",
+        "pub fn deactivate(&mut self) -> bool",
+        "state.adapter.take_active_state()",
+    ] {
+        assert!(
+            MACOS_SUBCLASS_RS.contains(snippet),
+            "vendor/accesskit_macos/src/subclass.rs must include {snippet}"
+        );
+        assert!(
+            MACOS_PATCH.contains(snippet),
+            "vendor/accesskit_macos.patch must preserve {snippet}"
+        );
+    }
+}
+
+#[test]
+fn macos_app_ax_state_machine_handles_manual_enhanced_and_workspace_at() {
+    use super::macos::state::{AppAxAttr, AppAxEffect, AppAxEvent, AppAxMode, step};
+
+    let mut mode = AppAxMode::default();
+    assert_eq!(mode, AppAxMode::Lazy);
+    assert!(!mode.is_active());
+    assert!(!mode.value(AppAxAttr::ManualAccessibility));
+    assert!(!mode.value(AppAxAttr::EnhancedUserInterface));
+
+    // Clearing while already lazy is a no-op.
+    assert_eq!(
+        step(
+            &mut mode,
+            AppAxEvent::SetAttr {
+                attr: AppAxAttr::ManualAccessibility,
+                enabled: false,
+                workspace_at_active: false,
+            },
+        ),
+        None
+    );
+    assert_eq!(mode, AppAxMode::Lazy);
+
+    // Setting AXManualAccessibility = true activates from Lazy.
+    assert_eq!(
+        step(
+            &mut mode,
+            AppAxEvent::SetAttr {
+                attr: AppAxAttr::ManualAccessibility,
+                enabled: true,
+                workspace_at_active: false,
+            },
+        ),
+        Some(AppAxEffect::ActivateUnpinned)
+    );
+    assert!(mode.is_active());
+    assert!(mode.value(AppAxAttr::ManualAccessibility));
+    assert!(!mode.value(AppAxAttr::EnhancedUserInterface));
+
+    // Setting AXEnhancedUserInterface = true while already active keeps active with no duplicate edge.
+    assert_eq!(
+        step(
+            &mut mode,
+            AppAxEvent::SetAttr {
+                attr: AppAxAttr::EnhancedUserInterface,
+                enabled: true,
+                workspace_at_active: false,
+            },
+        ),
+        None
+    );
+    assert!(mode.value(AppAxAttr::ManualAccessibility));
+    assert!(mode.value(AppAxAttr::EnhancedUserInterface));
+
+    // Clearing AXManualAccessibility while AXEnhancedUserInterface is still true keeps active.
+    assert_eq!(
+        step(
+            &mut mode,
+            AppAxEvent::SetAttr {
+                attr: AppAxAttr::ManualAccessibility,
+                enabled: false,
+                workspace_at_active: false,
+            },
+        ),
+        None
+    );
+    assert!(mode.is_active());
+    assert!(!mode.value(AppAxAttr::ManualAccessibility));
+    assert!(mode.value(AppAxAttr::EnhancedUserInterface));
+
+    // Clearing AXEnhancedUserInterface with workspace AT still on defers deactivation.
+    assert_eq!(
+        step(
+            &mut mode,
+            AppAxEvent::SetAttr {
+                attr: AppAxAttr::EnhancedUserInterface,
+                enabled: false,
+                workspace_at_active: true,
+            },
+        ),
+        None
+    );
+    assert_eq!(mode, AppAxMode::HeldByWorkspaceAt);
+    assert!(mode.is_active());
+    assert!(!mode.value(AppAxAttr::EnhancedUserInterface));
+
+    // Once workspace reports no active AT client, deactivation fires and returns to Lazy.
+    assert_eq!(
+        step(&mut mode, AppAxEvent::WorkspaceChanged { workspace_at_active: true }),
+        None
+    );
+    assert_eq!(
+        step(&mut mode, AppAxEvent::WorkspaceChanged { workspace_at_active: false }),
+        Some(AppAxEffect::DeactivateUnpinned)
+    );
+    assert_eq!(mode, AppAxMode::Lazy);
+    assert!(!mode.is_active());
+}
+
+#[test]
+fn macos_app_ax_registry_activates_open_and_new_windows_and_respects_direct_view_pins() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use super::AccessibilityLink;
+    use super::macos::state::{AppAxAttr, AppAxRegistry};
+
+    fn view(_: &(), _: &mut Cx<()>) -> El {
+        col().size(320.0, 200.0).child(
+            row()
+                .key("ok")
+                .role("button")
+                .focusable(true)
+                .on_press(|_: &mut ()| {})
+                .child(text("OK")),
+        )
+    }
+
+    let make_rt = || {
+        let mut rt = Runtime::new((), view, (320.0, 200.0), Env::new(true, 1.0));
+        rt.frame(0.0);
+        rt
+    };
+
+    let registry = Arc::new(AppAxRegistry::new());
+    let wakes_a = Arc::new(AtomicUsize::new(0));
+    let wakes_b = Arc::new(AtomicUsize::new(0));
+    let mut link_a = AccessibilityLink::with_wake({
+        let w = Arc::clone(&wakes_a);
+        Arc::new(move || { w.fetch_add(1, Ordering::SeqCst); })
+    });
+    let mut link_b = AccessibilityLink::with_wake({
+        let w = Arc::clone(&wakes_b);
+        Arc::new(move || { w.fetch_add(1, Ordering::SeqCst); })
+    });
+
+    let (reg_a, pin_a) = registry.register(&link_a.shared);
+    let (reg_b, _pin_b) = registry.register(&link_b.shared);
+    assert_eq!(registry.registered_count(), 2);
+
+    let mut rt_a = make_rt();
+    let mut rt_b = make_rt();
+
+    // Lazy by default: zero wakes and no tree built.
+    assert_eq!(wakes_a.load(Ordering::SeqCst), 0);
+    assert_eq!(wakes_b.load(Ordering::SeqCst), 0);
+    assert!(link_a.service(&mut rt_a, "WinA").is_none());
+    assert!(link_b.service(&mut rt_b, "WinB").is_none());
+    assert!(!rt_a.core().a11y_active());
+    assert!(!rt_b.core().a11y_active());
+
+    // Direct NSView query on WinA while lazy pins WinA.
+    registry.note_direct_view_activation(&pin_a);
+    link_a.activate();
+    assert!(link_a.service(&mut rt_a, "WinA").is_some());
+    assert!(rt_a.core().a11y_active());
+
+    // Setting AXManualAccessibility = true activates WinB without redundantly waking pinned WinA.
+    registry.set_attr(AppAxAttr::ManualAccessibility, true, false);
+    assert!(registry.is_active());
+    assert!(registry.attr_value(AppAxAttr::ManualAccessibility));
+    assert_eq!(wakes_a.load(Ordering::SeqCst), 1);
+    assert_eq!(wakes_b.load(Ordering::SeqCst), 1);
+    let update_b = link_b.service(&mut rt_b, "WinB").expect("WinB full tree");
+    assert!(update_b.nodes.iter().any(|(_, n)| n.author_id() == Some("ok")));
+    assert!(rt_b.core().a11y_active());
+
+    // A third window mounted while active receives an immediate activation wake.
+    let wakes_c = Arc::new(AtomicUsize::new(0));
+    let mut link_c = AccessibilityLink::with_wake({
+        let w = Arc::clone(&wakes_c);
+        Arc::new(move || { w.fetch_add(1, Ordering::SeqCst); })
+    });
+    let (reg_c, pin_c) = registry.register(&link_c.shared);
+    assert_eq!(wakes_c.load(Ordering::SeqCst), 1);
+    // A subsequent NSView query on WinC while app AX is already active must NOT pin WinC.
+    registry.note_direct_view_activation(&pin_c);
+    let mut rt_c = make_rt();
+    assert!(link_c.service(&mut rt_c, "WinC").is_some());
+    assert!(rt_c.core().a11y_active());
+
+    // Clearing AXManualAccessibility deactivates unpinned WinB & WinC while keeping pinned WinA active.
+    registry.set_attr(AppAxAttr::ManualAccessibility, false, false);
+    assert!(!registry.is_active());
+    assert!(link_a.service(&mut rt_a, "WinA").is_none());
+    assert!(rt_a.core().a11y_active(), "direct NSView client on WinA must stay active");
+    assert!(link_b.service(&mut rt_b, "WinB").is_none());
+    assert!(!rt_b.core().a11y_active(), "WinB must deactivate");
+    assert!(link_c.service(&mut rt_c, "WinC").is_none());
+    assert!(!rt_c.core().a11y_active(), "WinC must deactivate");
+
+    // Workspace AT active defers deactivation until workspace_changed(false).
+    registry.set_attr(AppAxAttr::EnhancedUserInterface, true, true);
+    assert!(link_b.service(&mut rt_b, "WinB").is_some());
+    assert!(rt_b.core().a11y_active());
+    registry.set_attr(AppAxAttr::EnhancedUserInterface, false, true);
+    assert!(link_b.service(&mut rt_b, "WinB").is_none());
+    assert!(rt_b.core().a11y_active(), "workspace AT must hold WinB active");
+    registry.workspace_changed(false);
+    assert!(link_b.service(&mut rt_b, "WinB").is_none());
+    assert!(!rt_b.core().a11y_active(), "workspace_changed(false) must deactivate WinB");
+
+    // Dropping registrations cleans up the registry.
+    drop((reg_a, reg_b, reg_c));
+    assert_eq!(registry.registered_count(), 0);
+}
+
+#[test]
+fn table_and_grid_headers_emit_accesskit_roles_indices_and_spans_for_macos() {
+    fn view(_: &(), _: &mut Cx<()>) -> El {
+        col().size(480.0, 320.0).child(
+            col().key("metrics").role("grid").label("Metrics").row_count(3).column_count(3)
+                .child(
+                    col().key("thead").role("rowgroup").child(
+                        row().key("hdr-row").role("row").row_index(1)
+                            .child(
+                                text("Region").key("col-region").role("columnheader")
+                                    .column_index(1).size(120.0, 24.0),
+                            )
+                            .child(
+                                text("Totals").key("col-totals").role("columnheader")
+                                    .column_index(2).column_span(2).size(240.0, 24.0),
+                            ),
+                    ),
+                )
+                .child(
+                    col().key("tbody").role("rowgroup")
+                        .child(
+                            row().key("row-emea").role("row").row_index(2)
+                                .child(
+                                    text("EMEA").key("rh-emea").role("rowheader")
+                                        .column_index(1).row_span(2).size(120.0, 24.0),
+                                )
+                                .child(
+                                    text("100").key("c-rev").role("gridcell")
+                                        .column_index(2).size(120.0, 24.0),
+                                )
+                                .child(
+                                    text("40").key("c-cost").role("gridcell")
+                                        .column_index(3).size(120.0, 24.0),
+                                ),
+                        )
+                        .child(
+                            row().key("row-emea-sub").role("row").row_index(3)
+                                .child(
+                                    text("60").key("c-net").role("gridcell")
+                                        .column_index(2).column_span(2).size(240.0, 24.0),
+                                ),
+                        ),
+                ),
+        )
+    }
+
+    let mut rt = Runtime::new((), view, (480.0, 320.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+    let tree = rt.accessibility_tree();
+
+    let by_key = |key: &str| {
+        tree.nodes
+            .iter()
+            .find(|(_, n)| n.author_id() == Some(key))
+            .map(|(_, n)| n)
+            .unwrap_or_else(|| panic!("missing a11y node {key}"))
+    };
+
+    assert_eq!(by_key("metrics").role(), Role::Grid);
+    assert_eq!(by_key("thead").role(), Role::RowGroup);
+
+    let col_totals = by_key("col-totals");
+    assert_eq!(col_totals.role(), Role::ColumnHeader);
+    assert_eq!(col_totals.column_index(), Some(1));
+    assert_eq!(col_totals.column_span(), Some(2));
+
+    let rh_emea = by_key("rh-emea");
+    assert_eq!(rh_emea.role(), Role::RowHeader);
+    assert_eq!(rh_emea.column_index(), Some(0));
+    assert_eq!(rh_emea.row_span(), Some(2));
+
+    let c_net = by_key("c-net");
+    assert_eq!(c_net.role(), Role::GridCell);
+    assert_eq!(c_net.column_index(), Some(1));
+    assert_eq!(c_net.column_span(), Some(2));
+}
+
+#[test]
+fn vendored_accesskit_macos_exposes_table_header_ax_attributes_and_patch_preserves_them() {
+    for snippet in [
+        "#[method_id(accessibilityColumnHeaderUIElements)]",
+        "#[method_id(accessibilityRowHeaderUIElements)]",
+        "#[method_id(accessibilityHeader)]",
+        "if selector == sel!(accessibilityColumnHeaderUIElements)",
+        "|| selector == sel!(accessibilityRowHeaderUIElements)",
+        "if selector == sel!(accessibilityHeader)",
+        "fn table_headers_for_node<'a>(",
+        "fn table_header<'a>(",
+    ] {
+        assert!(
+            MACOS_NODE_RS.contains(snippet),
+            "vendor/accesskit_macos/src/node.rs must include {snippet}"
+        );
+        assert!(
+            MACOS_PATCH.contains(&format!("+{snippet}")) || MACOS_PATCH.contains(snippet),
+            "vendor/accesskit_macos.patch must preserve {snippet}"
+        );
+    }
+}

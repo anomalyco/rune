@@ -293,6 +293,7 @@ fn resolve_modal_host(
     let ok = |j: usize| {
         j != modal
             && !node_in_subtree(nodes, j, modal)
+            && !nodes[j].hidden
             && !is_exiting(j)
             && !is_unmounted(j)
             && matches_scope_key(&nodes[j], key, has_slash)
@@ -428,7 +429,7 @@ fn build_own_mask(
     loop {
         let mut changed = false;
         for (i, n) in nodes.iter().enumerate() {
-            if own[i] || is_exiting(i) || is_unmounted(i) { continue; }
+            if own[i] || n.hidden || is_exiting(i) || is_unmounted(i) { continue; }
             let parent_inside = n.parent().is_some_and(|p| own[p]);
             let anchor_inside = n.above.as_ref().is_some_and(|a| nodes.iter().enumerate()
                 .any(|(j, anchor)| anchor.key.as_deref() == Some(&a.key) && own[j]));
@@ -457,7 +458,7 @@ fn build_host_mask(
     loop {
         let mut changed = false;
         for (i, n) in nodes.iter().enumerate() {
-            if mask[i] || own[i] || is_exiting(i) || is_unmounted(i) || is_window_caption(nodes, n) { continue; }
+            if mask[i] || own[i] || n.hidden || is_exiting(i) || is_unmounted(i) || is_window_caption(nodes, n) { continue; }
             let parent_inside = n.parent().is_some_and(|p| mask[p]);
             let anchor_inside = n.above.as_ref().is_some_and(|a| nodes.iter().enumerate()
                 .any(|(j, anchor)| anchor.key.as_deref() == Some(&a.key) && mask[j]));
@@ -526,7 +527,7 @@ impl ModalScope {
     ) -> Option<Self> {
         let mut all: Vec<(usize, Option<usize>)> = Vec::new();
         for i in candidates {
-            if is_exiting(i) || is_unmounted(i) { continue; }
+            if nodes[i].hidden || is_exiting(i) || is_unmounted(i) { continue; }
             let Some(m) = nodes[i].handlers.get().and_then(|h| h.modal.as_ref()) else { continue };
             let host = m.scope.as_deref().and_then(|k| resolve_modal_host(nodes, i, k, &is_exiting, &is_unmounted));
             all.push((i, host));
@@ -635,6 +636,7 @@ fn rescue(lost_tab_stop: bool, at: usize, scopes: &[(usize, usize)], item: &dyn 
 #[cfg(test)]
 thread_local! {
     static ANCESTOR_WALKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static FOCUS_INPUT_VISITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 #[cfg(test)]
@@ -647,6 +649,19 @@ fn count_ancestor_walks<R>(f: impl FnOnce() -> R) -> (R, usize) {
     ANCESTOR_WALKS.with(|c| c.set(0));
     let out = f();
     let count = ANCESTOR_WALKS.with(|c| c.get());
+    (out, count)
+}
+
+#[cfg(test)]
+fn note_focus_input_visit() {
+    FOCUS_INPUT_VISITS.with(|c| c.set(c.get() + 1));
+}
+
+#[cfg(test)]
+fn count_focus_input_visits<R>(f: impl FnOnce() -> R) -> (R, usize) {
+    FOCUS_INPUT_VISITS.with(|c| c.set(0));
+    let out = f();
+    let count = FOCUS_INPUT_VISITS.with(|c| c.get());
     (out, count)
 }
 

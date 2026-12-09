@@ -471,7 +471,7 @@ fn headless_dispatch_input_wait_quit_and_shutdown() {
     let mut clocks = vec![FrameClock::new(now)];
     let mut bridge = HeadlessInspectBridge::for_test(None);
 
-    // Cross-window SelectWindow inside input fails with ERR_INPUT.
+    // Unknown target window in SelectWindow inside input fails with ERR_INPUT.
     let bad = send_rpc(
         &mut bridge,
         &mut pool,

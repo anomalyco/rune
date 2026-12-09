@@ -298,7 +298,7 @@ fn same_gestures(
     match (a, b) {
         (None, None) => true,
         (Some(x), Some(y)) => {
-            let crate::input::canvas_input::CanvasInput { wheel, magnify, rotate, smart_magnify, button, touch, buttons } = &**y;
+            let crate::input::canvas_input::CanvasInput { wheel, magnify, rotate, smart_magnify, button, touch, gesture_arena, buttons } = &**y;
             x.buttons == *buttons
                 && x.wheel.is_some() == wheel.is_some()
                 && x.magnify.is_some() == magnify.is_some()
@@ -306,6 +306,7 @@ fn same_gestures(
                 && x.smart_magnify.is_some() == smart_magnify.is_some()
                 && x.button.is_some() == button.is_some()
                 && x.touch.is_some() == touch.is_some()
+                && x.gesture_arena.is_some() == gesture_arena.is_some()
         }
         _ => false,
     }
@@ -603,7 +604,7 @@ fn same_node(
     let Node {
         id, path: _, key, text_node,
         handlers, cold, vis, hover_within, target: _, local, inset, motion,
-        taffy: _, epoch: _, flags, parent_idx: _, role_tag, vis_flags, inert, selection_off, flow,
+        taffy: _, epoch: _, flags, parent_idx: _, role_tag, vis_flags, hidden, inert, selection_off, flow,
     } = new;
 
     // Moved stubs and text inputs never count as unchanged.
@@ -616,6 +617,7 @@ fn same_node(
         || old.role_tag != *role_tag
         || !old.flags.same_for_epoch(*flags)
         || old.vis_flags != *vis_flags
+        || old.hidden != *hidden
         || old.inert != *inert
         || old.selection_off != *selection_off
         || old.flow != *flow

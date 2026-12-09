@@ -93,6 +93,30 @@ pub fn git_head_rev(dir: &Path) -> Option<String> {
     git_stdout(dir, &["rev-parse", "HEAD"]).filter(|sha| is_valid_git_sha(sha))
 }
 
+/// Extracts the commit revision from a Cargo git checkout directory
+/// (`.../git/checkouts/<repo-hash>/<rev>/`) when built via `cargo install --git` or as a
+/// Cargo git dependency where no `.git` metadata directory is present.
+pub fn cargo_git_checkout_rev(dir: &Path) -> Option<String> {
+    let mut cur = Some(dir);
+    for _ in 0..4 {
+        let candidate = cur?;
+        if candidate.join(".cargo-ok").is_file() {
+            let rev = candidate.file_name().and_then(|n| n.to_str())?;
+            let in_cargo_checkouts = candidate
+                .parent()
+                .and_then(Path::parent)
+                .and_then(Path::file_name)
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n == "checkouts");
+            if in_cargo_checkouts && is_valid_git_sha(rev) {
+                return Some(rev.to_ascii_lowercase());
+            }
+        }
+        cur = candidate.parent();
+    }
+    None
+}
+
 /// Resolves an upstream `anomalyco/rune` commit purely from local git state (zero network I/O).
 ///
 /// Finds a local remote whose URL points to `github.com/anomalyco/rune` (preferring `upstream`,

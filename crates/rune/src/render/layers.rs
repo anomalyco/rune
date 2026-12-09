@@ -455,8 +455,11 @@ impl Renderer {
             // drops, exactly as dev trimmed the pool. Nothing here reads a target's size.
             self.layers.trim_retained(0);
         } else {
-            let tiled_plan = self.plan_tiled_layers(isolate, max_dim, bpp);
+            let mut tiled_plan = self.plan_tiled_layers(isolate, max_dim, bpp);
+            let reserved_targets = self.plan_over_budget_tiled_layers(&mut tiled_plan, isolate, max_dim, bpp);
             let mono_budget = self.layers.cache_budget.saturating_sub(tiled_plan.reserved_bytes);
+            let mono_targets = MAX_RETAINED_TARGETS.saturating_sub(reserved_targets);
+            self.layers.drop_monolithic_for_tiled(&tiled_plan.accepted, spare_cap);
             for cand in &tiled_plan.accepted {
                 self.layers.plan[cand.layer_index].planned = Planned::Hidden;
             }
@@ -464,7 +467,15 @@ impl Renderer {
             // the pools as they are: `commit` then carries the moves out and `paint_layers` draws them.
             let layers = &mut self.layers;
             let pools = Pools { slots: &layers.targets, retained: &layers.retained, spare: &layers.spare, bpp };
-            layers.planner.decide(&layers.plan, &pools, mono_budget, isolate, max_dim, self.max_texture_dim);
+            layers.planner.decide_with_target_cap(
+                &layers.plan,
+                &pools,
+                mono_budget,
+                mono_targets,
+                isolate,
+                max_dim,
+                self.max_texture_dim,
+            );
             self.commit(device);
             self.update_layer_render_reuse(instances);
             self.paint_layers(device, &staging);
@@ -644,17 +655,19 @@ impl Renderer {
                         let draw = &self.layers.pending_shaders[shader_idx];
                         t.shader.as_mut().unwrap().prepare(staging, draw, draw.spec.content_hash(), rect, self.srgb_blend);
                     }
-                    if l.blur > 0.0 {
-                        let pipeline = self.layers.blur.as_ref().expect("prepared layer blur");
-                        if t.blur.is_none() {
-                            t.blur = Some(pipeline.scratch(device, &t.texture, [rect[2], rect[3]], l.blur));
-                            self.layers.allocations += 1;
+                    if !t.skip_render {
+                        if l.blur > 0.0 {
+                            let pipeline = self.layers.blur.as_ref().expect("prepared layer blur");
+                            if t.blur.is_none() {
+                                t.blur = Some(pipeline.scratch(device, &t.texture, [rect[2], rect[3]], l.blur));
+                                self.layers.allocations += 1;
+                            }
+                            self.layers.allocations += u64::from(t.blur.as_mut().unwrap().prepare(
+                                device, pipeline, staging, [rect[2], rect[3]], l.blur, l.blend == Blend::PlusLighter,
+                            ));
                         }
-                        self.layers.allocations += u64::from(t.blur.as_mut().unwrap().prepare(
-                            device, pipeline, staging, [rect[2], rect[3]], l.blur, l.blend == Blend::PlusLighter,
-                        ));
+                        staging.write_buffer(&t.projection, 0, bytemuck::cast_slice(&rect));
                     }
-                    if !t.skip_render { staging.write_buffer(&t.projection, 0, bytemuck::cast_slice(&rect)); }
                     let mut quad = Instance::begin_layer(rect, l.clip, LayerSpec {
                         opacity: l.opacity, blend: l.blend, ..Default::default() });
                     if let Some(lt) = l.turn { quad = quad.with_layer_transform(lt); }

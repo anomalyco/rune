@@ -15,6 +15,8 @@ pub(crate) mod protocol;
 pub(crate) mod semantic;
 #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
 pub(crate) mod transport;
+#[cfg(unix)]
+pub(crate) mod unix;
 #[cfg(windows)]
 mod windows;
 
@@ -30,6 +32,12 @@ pub(crate) const PROTOCOL_NAME: &str = "rune-inspect";
 pub(crate) const PROTOCOL_MIN_VERSION: u32 = 1;
 /// Wire protocol version returned by `hello`.
 pub(crate) const PROTOCOL_VERSION: u32 = 2;
+/// Rune crate package version advertised in `hello`.
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+pub(crate) const RUNE_PKG_VERSION: &str = env!("CARGO_PKG_VERSION");
+/// Rune git revision captured at compile time (empty when built outside git/Cargo git checkout).
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+pub(crate) const RUNE_BUILD_REV: &str = env!("RUNE_BUILD_REV");
 /// Maximum byte length of a single newline-delimited JSON-RPC request line (1 MiB).
 pub(crate) const MAX_REQUEST_BYTES: usize = 1024 * 1024;
 /// Maximum expanded script events accepted in a single `input` request.

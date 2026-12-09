@@ -324,12 +324,199 @@ pub(crate) fn select_android_prewarm_gpu<I, G>(
     None
 }
 
+/// Provenance of a cached or currently attached Android `Gpu` before attaching a surface.
+#[cfg(any(target_os = "android", test))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum CachedGpuOrigin {
+    /// Created surfaceless by background prewarm (`surface_verified == false`).
+    SurfacelessPrewarm,
+    /// Previously configured a surface, with `has_presented` indicating whether a frame ever
+    /// reached the screen on this GPU.
+    SurfaceVerified { has_presented: bool },
+}
+
+/// Result of [`acquire_android_gpu_and_surface_configured`].
+#[cfg(any(target_os = "android", test))]
+pub(crate) struct AcquiredAndroidSurface<G, S, C> {
+    pub(crate) gpu: G,
+    pub(crate) surface: S,
+    pub(crate) configured: C,
+    /// `true` when `gpu` was freshly created (no cached GPU, or the cached/attached GPU failed
+    /// and was replaced via backend fallback or device-loss recovery).
+    pub(crate) replaced_gpu: bool,
+}
+
+/// Returns the remaining backend probe slice to try after attaching or configuring an Android
+/// `ANativeWindow` fails on `current_backend`.
+///
+/// - When `device_was_already_lost` and `has_presented` are both `true`, retries from
+///   `current_backend` onward so a previously working Vulkan device that hit a background driver
+///   reset recovers on Vulkan first while still falling back to GLES if swapchain configuration
+///   fails.
+/// - Otherwise (`!device_was_already_lost`, where `configure` itself failed or lost the device, or
+///   `!has_presented`, where no frame ever reached the screen on `current_backend`), skips
+///   `current_backend` and probes only the remaining fallback backends (e.g. `[GL]`).
+#[cfg(any(target_os = "android", test))]
+pub(crate) fn android_attach_recovery_backends(
+    backends: &[wgpu::Backends],
+    current_backend: wgpu::Backend,
+    device_was_already_lost: bool,
+    has_presented: bool,
+) -> &[wgpu::Backends] {
+    let mask = wgpu::Backends::from(current_backend);
+    let Some(idx) = backends.iter().position(|&b| b == mask) else {
+        return &[];
+    };
+    if device_was_already_lost && has_presented {
+        &backends[idx..]
+    } else {
+        &backends[idx + 1..]
+    }
+}
+
+/// Attempts to attach and configure an Android `ANativeWindow` surface using an optional cached
+/// or currently attached `Gpu` first, falling back through `backends` (`[VULKAN, GL]`) when the
+/// GPU is lost, rejects the surface, or fails `configure_surface` (such as Vulkan
+/// `vkCreateSwapchainKHR` OOM losing the device before a frame is presented or on surface
+/// recreate).
+///
+/// Guarantees:
+/// - `store_verified` is called only after `configure_surface` succeeds (never before).
+/// - On any failure of the cached GPU, the failed surface is dropped first, then the local GPU
+///   handle, then `discard_cached` runs (evicting the shared cache and prewarm slot) before any
+///   fallback backend instance or surface is created.
+#[cfg(any(target_os = "android", test))]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn acquire_android_gpu_and_surface_configured<I, S, G, C>(
+    cached: Option<(G, CachedGpuOrigin)>,
+    backends: &[wgpu::Backends],
+    backend_of: impl Fn(&G) -> wgpu::Backend,
+    is_lost: impl Fn(&G) -> bool,
+    mut make_surface_for_gpu: impl FnMut(&G) -> Result<S, String>,
+    is_surface_supported: impl Fn(&G, &S) -> bool,
+    mut discard_cached: impl FnMut(),
+    get_instance: impl FnMut(wgpu::Backends) -> I,
+    make_surface: impl FnMut(&I, wgpu::Backends) -> Result<S, String>,
+    make_gpu: impl FnMut(&I, &S, wgpu::Backends) -> Result<(G, wgpu::Backend, bool), String>,
+    mut configure_surface: impl FnMut(&G, &S) -> Result<C, String>,
+    mut store_verified: impl FnMut(&G),
+) -> Result<AcquiredAndroidSurface<G, S, C>, String> {
+    let mut probe_backends: &[wgpu::Backends] = backends;
+    let mut prior_errors: Vec<String> = Vec::new();
+
+    if let Some((gpu, origin)) = cached {
+        let cached_backend = backend_of(&gpu);
+        let has_presented = matches!(origin, CachedGpuOrigin::SurfaceVerified { has_presented: true });
+        if is_lost(&gpu) {
+            drop(gpu);
+            discard_cached();
+            let recovery = android_attach_recovery_backends(backends, cached_backend, true, has_presented);
+            let err = format!("{cached_backend:?}: cached GPU device was lost");
+            if recovery.is_empty() {
+                return Err(err);
+            }
+            probe_backends = recovery;
+            prior_errors.push(err);
+        } else {
+            match make_surface_for_gpu(&gpu) {
+                Ok(surface) if is_surface_supported(&gpu, &surface) => {
+                    match configure_surface(&gpu, &surface) {
+                        Ok(configured) => {
+                            store_verified(&gpu);
+                            return Ok(AcquiredAndroidSurface {
+                                gpu,
+                                surface,
+                                configured,
+                                replaced_gpu: false,
+                            });
+                        }
+                        Err(err) => {
+                            drop(surface);
+                            drop(gpu);
+                            discard_cached();
+                            let recovery = android_attach_recovery_backends(
+                                backends,
+                                cached_backend,
+                                false,
+                                has_presented,
+                            );
+                            if recovery.is_empty() {
+                                return Err(err);
+                            }
+                            probe_backends = recovery;
+                            prior_errors.push(format!("{cached_backend:?}: {err}"));
+                        }
+                    }
+                }
+                Ok(surface) => {
+                    drop(surface);
+                    drop(gpu);
+                    discard_cached();
+                    let err = format!(
+                        "cached Android GPU adapter ({cached_backend:?}) does not support ANativeWindow surface"
+                    );
+                    match origin {
+                        CachedGpuOrigin::SurfacelessPrewarm => {
+                            // Surfaceless prewarmed adapter did not support this surface; probe
+                            // the full backend list with the live surface so another adapter on
+                            // the same backend (or the next backend) can be selected.
+                            prior_errors.push(err);
+                        }
+                        CachedGpuOrigin::SurfaceVerified { has_presented } => {
+                            let recovery = android_attach_recovery_backends(
+                                backends,
+                                cached_backend,
+                                false,
+                                has_presented,
+                            );
+                            if recovery.is_empty() {
+                                return Err(err);
+                            }
+                            probe_backends = recovery;
+                            prior_errors.push(err);
+                        }
+                    }
+                }
+                Err(err) => {
+                    drop(gpu);
+                    discard_cached();
+                    let recovery = android_attach_recovery_backends(
+                        backends,
+                        cached_backend,
+                        false,
+                        has_presented,
+                    );
+                    if recovery.is_empty() {
+                        return Err(err);
+                    }
+                    probe_backends = recovery;
+                    prior_errors.push(format!("{cached_backend:?}: {err}"));
+                }
+            }
+        }
+    }
+
+    let (gpu, surface, configured) = super::surface::select_android_gpu_and_surface_with_prior(
+        prior_errors,
+        probe_backends,
+        get_instance,
+        make_surface,
+        make_gpu,
+        |gpu, surface, _| configure_surface(gpu, surface),
+    )?;
+    store_verified(&gpu);
+    Ok(AcquiredAndroidSurface { gpu, surface, configured, replaced_gpu: true })
+}
+
 #[cfg(target_os = "android")]
 mod android_runtime {
     use std::ffi::c_void;
     use std::sync::{Arc, Mutex};
 
-    use super::{PrewarmSlot, select_android_prewarm_gpu};
+    use super::{
+        AcquiredAndroidSurface, CachedGpuOrigin, PrewarmSlot,
+        acquire_android_gpu_and_surface_configured, select_android_prewarm_gpu,
+    };
     use crate::render::{Gpu, Renderer, warmup::WarmRenderer};
 
     struct CachedGpu {
@@ -345,67 +532,80 @@ mod android_runtime {
         slot.as_ref().filter(|c| !c.gpu.is_lost()).map(|c| Arc::clone(&c.gpu))
     }
 
+    fn take_cached_snapshot() -> Option<(Arc<Gpu>, CachedGpuOrigin)> {
+        let slot = ANDROID_SHARED_GPU.lock().unwrap_or_else(|e| e.into_inner());
+        slot.as_ref().map(|c| {
+            let origin = if c.surface_verified {
+                CachedGpuOrigin::SurfaceVerified { has_presented: true }
+            } else {
+                CachedGpuOrigin::SurfacelessPrewarm
+            };
+            (Arc::clone(&c.gpu), origin)
+        })
+    }
+
     fn install_or_adopt_gpu(gpu: Arc<Gpu>) -> Arc<Gpu> {
-        let mut slot = ANDROID_SHARED_GPU.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(existing) = slot.as_ref().filter(|c| !c.gpu.is_lost()) {
-            return Arc::clone(&existing.gpu);
-        }
-        *slot = Some(CachedGpu { gpu: Arc::clone(&gpu), surface_verified: false });
+        let prev = {
+            let mut slot = ANDROID_SHARED_GPU.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(existing) = slot.as_ref().filter(|c| !c.gpu.is_lost()) {
+                return Arc::clone(&existing.gpu);
+            }
+            slot.replace(CachedGpu { gpu: Arc::clone(&gpu), surface_verified: false })
+        };
+        drop(prev);
         gpu
     }
 
-    /// Acquires or creates the process-wide Android `Gpu` and attaches a surface for
-    /// `native_window`, reusing a prewarmed surfaceless `Gpu` when it supports the surface and
-    /// discarding it cleanly to re-probe with the live surface otherwise.
-    ///
-    /// # Safety
-    /// `native_window` must be a valid `ANativeWindow*` outliving the returned surface.
+    fn store_verified_gpu(gpu: &Arc<Gpu>) {
+        let prev = {
+            let mut slot = ANDROID_SHARED_GPU.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(existing) = slot.as_mut()
+                && Arc::ptr_eq(&existing.gpu, gpu)
+            {
+                existing.surface_verified = true;
+                return;
+            }
+            slot.replace(CachedGpu { gpu: Arc::clone(gpu), surface_verified: true })
+        };
+        drop(prev);
+    }
+
+    fn invalidate_gpu_ptr(ptr: usize) {
+        let removed = {
+            let mut slot = ANDROID_SHARED_GPU.lock().unwrap_or_else(|e| e.into_inner());
+            if slot.as_ref().is_some_and(|c| Arc::as_ptr(&c.gpu) as usize == ptr) {
+                slot.take()
+            } else {
+                None
+            }
+        };
+        drop(removed);
+        SLOT.discard();
+    }
+
     #[allow(unsafe_code)]
-    pub(crate) unsafe fn gpu_and_surface(
+    unsafe fn run_acquire<C>(
+        cached: Option<(Arc<Gpu>, CachedGpuOrigin)>,
+        cached_ptr: Option<usize>,
         native_window: *mut c_void,
         transparent: bool,
-    ) -> Result<(Arc<Gpu>, wgpu::Surface<'static>), String> {
-        if native_window.is_null() {
-            return Err("null ANativeWindow pointer".to_owned());
-        }
-        SLOT.wait_gpu();
-        let mut slot = ANDROID_SHARED_GPU.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(cached) = slot.as_mut() {
-            if !cached.surface_verified && cached.gpu.is_lost() {
-                drop(slot.take());
-                SLOT.discard();
-            } else {
-                // SAFETY: caller guarantees `native_window` is a valid `ANativeWindow*`.
-                match unsafe {
-                    crate::platform::embed::create_android_surface(&cached.gpu.instance, native_window)
-                } {
-                    Ok(surface) if cached.gpu.adapter.is_surface_supported(&surface) => {
-                        cached.surface_verified = true;
-                        return Ok((Arc::clone(&cached.gpu), surface));
-                    }
-                    Ok(surface) => {
-                        let backend = cached.gpu.adapter.get_info().backend;
-                        drop(surface);
-                        if cached.surface_verified {
-                            return Err(format!(
-                                "cached Android GPU adapter ({backend:?}) does not support ANativeWindow surface"
-                            ));
-                        }
-                        drop(slot.take());
-                        SLOT.discard();
-                    }
-                    Err(err) => {
-                        if cached.surface_verified {
-                            return Err(err);
-                        }
-                        drop(slot.take());
-                        SLOT.discard();
-                    }
-                }
-            }
-        }
-        let (gpu, surface) = crate::platform::android::surface::select_android_gpu_and_surface(
+        mut configure_surface: impl FnMut(&Gpu, &wgpu::Surface<'static>) -> Result<C, String>,
+    ) -> Result<AcquiredAndroidSurface<Arc<Gpu>, wgpu::Surface<'static>, C>, String> {
+        acquire_android_gpu_and_surface_configured(
+            cached,
             &crate::gpu::backend::ANDROID_SURFACE_BACKENDS,
+            |gpu| gpu.adapter.get_info().backend,
+            |gpu| gpu.is_lost(),
+            |gpu| {
+                // SAFETY: caller guarantees `native_window` is a valid `ANativeWindow*`.
+                unsafe { crate::platform::embed::create_android_surface(&gpu.instance, native_window) }
+            },
+            |gpu, surface| gpu.adapter.is_surface_supported(surface),
+            || {
+                if let Some(ptr) = cached_ptr {
+                    invalidate_gpu_ptr(ptr);
+                }
+            },
             Gpu::wgpu_instance_for,
             |instance, _| {
                 // SAFETY: caller guarantees `native_window` is a valid `ANativeWindow*`.
@@ -422,9 +622,57 @@ mod android_runtime {
                 let supported = gpu.adapter.is_surface_supported(surface);
                 Ok((Arc::new(gpu), actual_backend, supported))
             },
-        )?;
-        *slot = Some(CachedGpu { gpu: Arc::clone(&gpu), surface_verified: true });
-        Ok((gpu, surface))
+            |gpu, surface| configure_surface(gpu, surface),
+            store_verified_gpu,
+        )
+    }
+
+    /// Acquires or creates the process-wide Android `Gpu`, attaches a surface for
+    /// `native_window`, and runs `configure_surface` inside the backend probe so a Vulkan
+    /// swapchain configuration failure (such as OOM losing the device) tears down Vulkan cleanly
+    /// and falls back to GLES.
+    ///
+    /// # Safety
+    /// `native_window` must be a valid `ANativeWindow*` outliving the returned surface.
+    #[allow(unsafe_code)]
+    pub(crate) unsafe fn gpu_and_surface_configured<C>(
+        native_window: *mut c_void,
+        transparent: bool,
+        configure_surface: impl FnMut(&Gpu, &wgpu::Surface<'static>) -> Result<C, String>,
+    ) -> Result<AcquiredAndroidSurface<Arc<Gpu>, wgpu::Surface<'static>, C>, String> {
+        if native_window.is_null() {
+            return Err("null ANativeWindow pointer".to_owned());
+        }
+        SLOT.wait_gpu();
+        let cached = take_cached_snapshot();
+        let cached_ptr = cached.as_ref().map(|(g, _)| Arc::as_ptr(g) as usize);
+        // SAFETY: caller guarantees `native_window` is a valid `ANativeWindow*`.
+        unsafe { run_acquire(cached, cached_ptr, native_window, transparent, configure_surface) }
+    }
+
+    /// Reattaches a fresh `ANativeWindow*` onto `current_gpu`, recovering or falling back to
+    /// GLES when `current_gpu` is lost or refuses swapchain configuration.
+    ///
+    /// # Safety
+    /// `native_window` must be a valid `ANativeWindow*` outliving the returned surface.
+    #[allow(unsafe_code)]
+    pub(crate) unsafe fn reattach_gpu_and_surface_configured<C>(
+        current_gpu: &Arc<Gpu>,
+        has_presented: bool,
+        native_window: *mut c_void,
+        transparent: bool,
+        configure_surface: impl FnMut(&Gpu, &wgpu::Surface<'static>) -> Result<C, String>,
+    ) -> Result<AcquiredAndroidSurface<Arc<Gpu>, wgpu::Surface<'static>, C>, String> {
+        if native_window.is_null() {
+            return Err("null ANativeWindow pointer".to_owned());
+        }
+        let cached_ptr = Some(Arc::as_ptr(current_gpu) as usize);
+        let cached = Some((
+            Arc::clone(current_gpu),
+            CachedGpuOrigin::SurfaceVerified { has_presented },
+        ));
+        // SAFETY: caller guarantees `native_window` is a valid `ANativeWindow*`.
+        unsafe { run_acquire(cached, cached_ptr, native_window, transparent, configure_surface) }
     }
 
     /// Starts the one-shot background prewarm worker for Android `embed::prewarm()`.
@@ -477,4 +725,6 @@ mod android_runtime {
 }
 
 #[cfg(target_os = "android")]
-pub(crate) use android_runtime::{gpu_and_surface, start, take_renderer};
+pub(crate) use android_runtime::{
+    gpu_and_surface_configured, reattach_gpu_and_surface_configured, start, take_renderer,
+};

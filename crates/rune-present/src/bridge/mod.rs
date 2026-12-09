@@ -31,6 +31,7 @@ use super::types::{
 };
 use rune_core::time::Instant;
 
+mod base_sync;
 mod commit;
 mod host_hit;
 
@@ -239,6 +240,8 @@ pub struct PresentBridge {
     pub base_mask_offsets: Vec<u32>,
     /// Scratch shift table reused across composites.
     pub shifts: CompositeShifts,
+    /// Per-layer splice records `(z_slot, content_idx, surface_slot, inserted)` in composite order.
+    spliced_captures: Vec<(usize, usize, usize, usize)>,
     /// Bounded FIFO correlating host drawable sequences with presenter `FrameId`s.
     pending_present: VecDeque<PendingHostFrame>,
     /// Fallback rejections emitted before a layer ever entered the presenter.
@@ -334,6 +337,7 @@ impl PresentBridge {
             base_shader_offsets: Vec::new(),
             base_mask_offsets: Vec::new(),
             shifts: CompositeShifts::default(),
+            spliced_captures: Vec::new(),
             pending_present: VecDeque::new(),
             local_feedback: VecDeque::new(),
             glyph_pages: 0,
@@ -458,6 +462,22 @@ impl PresentBridge {
     #[inline]
     pub fn has_active_layers(&self) -> bool {
         !self.contents.is_empty() || self.manual_active
+    }
+
+    /// Returns `true` when retained presentation is actively animating, dirty/uncomposited,
+    /// awaiting a snapshot/base-stream composite, mid-capture, or manually driven.
+    #[inline]
+    pub fn has_busy_layers(&self) -> bool {
+        if self.manual_active || self.open_capture.is_some() || self.needs_snapshot {
+            return true;
+        }
+        if self.contents.is_empty() {
+            return self.is_animating();
+        }
+        !self.has_base_stream
+            || self.last_composited_frame_id.is_none()
+            || self.is_animating()
+            || self.has_uncomposited_frame()
     }
 
     /// Returns `true` when `id` was already captured (eligible or fallback) earlier in this build.
@@ -686,6 +706,7 @@ impl PresentBridge {
         self.base_shader_offsets.clear();
         self.base_mask_offsets.clear();
         self.shifts.clear();
+        self.spliced_captures.clear();
         self.last_composited_frame_id = None;
     }
 

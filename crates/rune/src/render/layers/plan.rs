@@ -72,7 +72,7 @@ pub(super) enum Disposition {
     /// Composited from the texture its cache kept, without drawing into it. `cache` is `None` when
     /// the budget only let this frame borrow the texture.
     Cached { rect: [f32; 4], cache: Option<(u64, u64)> },
-    /// Oversized `El::cache` backed by viewport-culled 512 px tiles in `Layers::tiled`.
+    /// Oversized or over-budget `El::cache` backed by viewport-culled 512 px tiles in `Layers::tiled`.
     Tiled { rect: [f32; 4] },
 }
 
@@ -419,7 +419,22 @@ impl Planner {
     /// dropping the target or reading a spare. It moves nothing and needs no device, so a walk of
     /// frames drives it. A cache's target is at most `max_dim` a side; any target at most
     /// `max_target`, the device's limit, past which a layer draws straight into its parent.
+    #[cfg(test)]
     pub(super) fn decide<T: Describe>(&mut self, plan: &[Layer], pools: &Pools<'_, T>, budget: u64, isolate: bool, max_dim: u32, max_target: u32) {
+        self.decide_with_target_cap(plan, pools, budget, MAX_RETAINED_TARGETS, isolate, max_dim, max_target);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn decide_with_target_cap<T: Describe>(
+        &mut self,
+        plan: &[Layer],
+        pools: &Pools<'_, T>,
+        budget: u64,
+        max_caches: usize,
+        isolate: bool,
+        max_dim: u32,
+        max_target: u32,
+    ) {
         let bpp = pools.bpp;
         self.dispositions.clear();
         self.dispositions.resize(plan.len(), Disposition::Skip);
@@ -438,7 +453,7 @@ impl Planner {
             let Some(cache) = layer.cache else { continue };
             let Some(at) = self.kept.position(pools, |t| t.cache == Some(cache)) else { continue };
             let bytes = self.kept.held(at, pools).bytes;
-            let over = active + bytes > budget || active_caches >= MAX_RETAINED_TARGETS;
+            let over = active + bytes > budget || active_caches >= max_caches;
             // A cache with contents keeps its place under the budget: it can't be made again cheaply.
             if over && layer.begin + 1 < layer.end { continue; }
             if !over { active += bytes; active_caches += 1; }
@@ -475,7 +490,7 @@ impl Planner {
                 let has_contents = layer.begin + 1 < layer.end;
                 let needed = u64::from(bucket[0]) * u64::from(bucket[1]) * bpp;
                 if has_contents && bucket[0] <= max_dim && bucket[1] <= max_dim
-                    && active + needed <= budget && active_caches < MAX_RETAINED_TARGETS
+                    && active + needed <= budget && active_caches < max_caches
                 {
                     active += needed;
                     active_caches += 1;
@@ -487,7 +502,7 @@ impl Planner {
                             self.slots[index] = Some(self.kept.swap_remove(at));
                             self.moves.push(Move::Set { slot: index, from: Kept::Retained(at) });
                         }
-                        None => self.trim(active, active_caches, budget, pools),
+                        None => self.trim(active, active_caches, budget, max_caches, pools),
                     }
                 } else {
                     if let Some(at) = previous {
@@ -526,7 +541,7 @@ impl Planner {
                 Disposition::Render { rect: bounds, cache }
             };
         }
-        self.trim(active, active_caches, budget, pools);
+        self.trim(active, active_caches, budget, max_caches, pools);
         // Reconcile slots against the settled dispositions. Closed or flattened layers park their
         // targets so a menu reopens without allocating; a target that no longer fits hands off to
         // a later offscreen layer that needs it, or drops before the replacement is created.
@@ -639,10 +654,10 @@ impl Planner {
     }
 
     /// Drops the least recently used kept targets until both the byte budget left after `active`
-    /// and `MAX_RETAINED_TARGETS` left after `active_caches` hold them.
-    fn trim<T: Describe>(&mut self, active: u64, active_caches: usize, budget: u64, pools: &Pools<'_, T>) {
+    /// and `max_caches` left after `active_caches` hold them.
+    fn trim<T: Describe>(&mut self, active: u64, active_caches: usize, budget: u64, max_caches: usize, pools: &Pools<'_, T>) {
         let available = budget.saturating_sub(active);
-        let max_kept = MAX_RETAINED_TARGETS.saturating_sub(active_caches);
+        let max_kept = max_caches.saturating_sub(active_caches);
         let mut bytes = self.kept.bytes(pools);
         while bytes > available || self.kept.len > max_kept {
             let oldest = self.kept.oldest(pools);

@@ -11,7 +11,9 @@
 # calls them from a background thread while the process queries itself and the main thread may hold
 # that borrow, which raced or aborted; and those three methods keeping visible native AppKit
 # subviews (such as an embedded WKWebView) in accessibilityChildren, accessibilityHitTest:, and
-# accessibilityFocusedUIElement alongside AccessKit's own tree). Run it when
+# accessibilityFocusedUIElement alongside AccessKit's own tree; and Adapter/SubclassingAdapter
+# activate_placeholder/deactivate hooks for host-driven NSApplication AXManualAccessibility /
+# AXEnhancedUserInterface lazy activation and deactivation). Run it when
 # AccessKit is bumped, then build: a patch that no longer applies fails here, and the change goes
 # back in by hand. If upstream AccessKit takes the change, delete vendor/accesskit_macos and its
 # `[patch.crates-io]` entry instead.

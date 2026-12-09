@@ -36,6 +36,8 @@ pub(crate) struct TreeState {
     pub(in crate::runtime) has_hover_alone: bool,
     pub(in crate::runtime) has_hover_share: bool,
     pub(in crate::runtime) has_hover_change: bool,
+    /// Some element is marked `El::hover_group` (including `hover_group_pointer` / `hover_group_focus`).
+    pub(in crate::runtime) has_hover_group: bool,
     pub(in crate::runtime) has_group_motion: bool,
     /// Some element sets `El::hover_scale`.
     pub(in crate::runtime) has_hover_scale: bool,
@@ -217,6 +219,7 @@ impl TreeState {
             has_hover_alone: false,
             has_hover_share: false,
             has_hover_change: false,
+            has_hover_group: false,
             has_group_motion: false,
             has_hover_scale: false,
             has_group_scale: false,

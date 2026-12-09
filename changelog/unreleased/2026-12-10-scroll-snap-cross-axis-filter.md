@@ -1,0 +1,1 @@
+- **Scroll snap now filters offscreen cross-axis candidates in 2D viewports.** `scroll_xy` containers compute cross-axis snapport overlap regardless of whether the cross axis also snaps, preventing offscreen items in adjacent columns or rows (including closer candidates and `ScrollSnapStop::Always` targets) from hijacking primary-axis snapping. (Fixes #5061)

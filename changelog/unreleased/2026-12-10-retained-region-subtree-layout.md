@@ -1,0 +1,1 @@
+- `layout`: solve isolated definite-size `RetainedRegion` splices via `LayoutStore::compute_subtree_layout` without dirtying or re-solving ancestors above the spliced container, falling back to full root layout for non-definite, percentage, shrink-wrap, baseline-aligned, or externally anchored/fitted trees.

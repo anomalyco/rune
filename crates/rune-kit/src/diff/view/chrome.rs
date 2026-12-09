@@ -2,12 +2,13 @@
 //! empty/binary file notes.
 
 use std::any::Any;
+use std::rc::Rc;
 
-use rune::{Color, Cursor, El, Icon, col, icon, row, text};
+use rune::{Color, Cursor, El, Icon, Tx, col, icon, row, text};
 
 use super::{CODE_PAD, DiffLabel, DiffView, View};
-use crate::diff::FileStatus;
 use crate::diff::state::{DiffState, EXPAND_STEP, Expand};
+use crate::diff::{DiffRowMeta, FileStatus};
 
 static EXPAND_UP: Icon = Icon {
     name: "kit-diff-expand-up",
@@ -54,6 +55,55 @@ impl<S: 'static> DiffView<S> {
         }
         self
     }
+
+    /// Replace the built-in file header for each file (called with app state, file index, and collapsed state).
+    pub fn file_header(mut self, f: impl Fn(&S, usize, bool) -> El + 'static) -> Self {
+        self.handlers.file_header = Some(Rc::new(f));
+        self
+    }
+
+    /// Extra controls at the end of each file's header, by file.
+    pub fn header_actions(mut self, f: impl Fn(&S, usize) -> El + 'static) -> Self {
+        self.handlers.header = Some(Rc::new(f));
+        self
+    }
+
+    /// Called when the user toggles a file header's collapse button (`expanded` = new open state).
+    pub fn on_file_toggle(mut self, f: impl Fn(&mut S, usize, bool, &mut Tx) + 'static) -> Self {
+        self.handlers.on_file_toggle = Some(Rc::new(f));
+        self
+    }
+
+    /// Show or hide the floating sticky file header overlay (`true` by default).
+    pub fn sticky_headers(mut self, on: bool) -> Self {
+        self.sticky_headers = on;
+        self
+    }
+
+    /// Render every row stacked directly without an inner scroll container (`false` by default).
+    pub fn whole(mut self, on: bool) -> Self {
+        self.whole = on;
+        self
+    }
+
+    /// Replace the built-in empty/binary/renamed file note row for `file`.
+    pub fn file_note(mut self, f: impl Fn(&S, usize) -> El + 'static) -> Self {
+        self.handlers.file_note = Some(Rc::new(f));
+        self
+    }
+
+    /// Wrap or decorate each built virtual row with product-specific chrome or handlers.
+    pub fn decorate_row(mut self, f: impl Fn(&S, DiffRowMeta, El) -> El + 'static) -> Self {
+        self.handlers.decorate_row = Some(Rc::new(f));
+        self
+    }
+
+    /// Called when the user expands a context gap whose file has no whole text yet; load the text
+    /// asynchronously and pass it to [`DiffState::attach_file_text`] (or [`DiffState::fail_file_text`]).
+    pub fn on_fetch_text(mut self, f: impl Fn(&mut S, usize, &mut Tx) + 'static) -> Self {
+        self.handlers.on_fetch_text = Some(Rc::new(f));
+        self
+    }
 }
 
 impl View {
@@ -64,7 +114,7 @@ impl View {
         let file = &st.files()[f];
         let hidden = st.hidden(f, gap).unwrap_or(0);
         let last = gap == file.hunks.len();
-        let expandable = file.expandable();
+        let expandable = st.can_expand(f) || self.bind.has_fetch_text();
         let mut buttons = Vec::new();
         if expandable {
             let mut add = |how: Expand, glyph: &'static Icon, label: String| {
@@ -102,7 +152,18 @@ impl View {
         if hidden > 0 {
             let count = text(self.label(DiffLabel::UnchangedLines(hidden))).font(l.small).color(l.muted).key("count");
             let count = if expandable && hidden > EXPAND_STEP {
-                let all = l.apply_hover_motion(row().key("all").px(6.0).h(l.glyph(24.0)).items_center().radius(6.0).hover(l.hover).cursor(Cursor::Pointer).role("button").label(self.label(DiffLabel::ShowAllLines(hidden))));
+                let all = l.apply_hover_motion(
+                    row()
+                        .key("all")
+                        .px(6.0)
+                        .h(l.glyph(24.0))
+                        .items_center()
+                        .radius(6.0)
+                        .hover(l.hover)
+                        .cursor(Cursor::Pointer)
+                        .role("button")
+                        .label(self.label(DiffLabel::ShowAllLines(hidden))),
+                );
                 self.bind.bind_expand(all, f, gap, Expand::All, false).child(count)
             } else {
                 row().key("all").px(6.0).child(count)
@@ -136,7 +197,12 @@ impl View {
             DiffLabel::NoChanges
         };
         let msg = self.label(kind);
-        let mut inner = row().key("inner").h(l.note_h()).items_center().pl(self.gutter_w(st, f) + CODE_PAD.0).child(text(msg.clone()).font(l.small).color(l.muted));
+        let mut inner = row()
+            .key("inner")
+            .h(l.note_h())
+            .items_center()
+            .pl(self.gutter_w(st, f) + CODE_PAD.0)
+            .child(text(msg.clone()).font(l.small).color(l.muted));
         if let Some(w) = self.view_w(st, false) {
             inner = inner.max_w(w).sticky_left(0.0);
         }
@@ -154,12 +220,8 @@ impl View {
         let (old, new) = (file.old_path.as_deref(), file.new_path.as_deref());
         let (adds, dels) = (file.additions(), file.deletions());
         let renamed_from = (file.status == FileStatus::Renamed).then_some(old).flatten();
-        let label = self.label(DiffLabel::FileSummary {
-            path: file.path(),
-            renamed_from,
-            additions: adds,
-            deletions: dels,
-        });
+        let label =
+            self.label(DiffLabel::FileSummary { path: file.path(), renamed_from, additions: adds, deletions: dels });
         // In the list, as wide as the view and held to its left edge while the code scrolls
         // sideways, so the counts and actions stay in sight.
         let pin = |h: El| match (sticky, self.view_w(st, false)) {
@@ -180,16 +242,18 @@ impl View {
                 .hover(l.hover)
                 .cursor(Cursor::Pointer)
                 .role("button")
-                .label(toggle_label).expanded(!collapsed)
+                .label(toggle_label)
+                .expanded(!collapsed)
                 .child(icon(if collapsed { l.triangle_right } else { l.triangle_down }, l.glyph(16.0)).color(l.muted)),
         );
         let toggle = self.bind.bind_toggle_file(toggle, f, sticky);
         let path = |p: &str, c: Color| text(p.to_owned()).font(l.label).color(c).truncate_head().min_w(0.0).shrink();
         let mut name = row().key("path").items_center().gap(6.0).min_w(0.0).shrink();
         name = match (file.status, old, new) {
-            (FileStatus::Renamed | FileStatus::Copied, Some(a), Some(b)) => {
-                name.child(path(a, l.muted).key("old")).child(text("→").font(l.label).color(l.faint).key("arrow")).child(path(b, l.text).key("new"))
-            }
+            (FileStatus::Renamed | FileStatus::Copied, Some(a), Some(b)) => name
+                .child(path(a, l.muted).key("old"))
+                .child(text("→").font(l.label).color(l.faint).key("arrow"))
+                .child(path(b, l.text).key("new")),
             _ => name.child(path(file.path(), l.text).key("new")),
         };
         let status_color = match file.status {
@@ -198,9 +262,11 @@ impl View {
             FileStatus::Renamed | FileStatus::Copied => Some(l.muted),
             FileStatus::Modified => None,
         };
-        let mut inner = row().key("inner").w_full().grow(1.0).px(10.0).gap(8.0).items_center().child(toggle).child(name);
+        let mut inner =
+            row().key("inner").w_full().grow(1.0).px(10.0).gap(8.0).items_center().child(toggle).child(name);
         if let Some(color) = status_color {
-            inner = inner.child(text(self.label(DiffLabel::FileStatus(file.status))).font(l.small).color(color).key("status"));
+            inner = inner
+                .child(text(self.label(DiffLabel::FileStatus(file.status))).font(l.small).color(color).key("status"));
         }
         if let (Some(a), Some(b)) = (&file.old_mode, &file.new_mode)
             && a != b

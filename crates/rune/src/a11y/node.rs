@@ -667,13 +667,13 @@ pub(crate) fn modal_mask(view: SemanticView<'_>) -> Option<A11yModalMask> {
 pub(super) fn in_tree_visible(view: SemanticView<'_>, j: usize) -> bool {
     let nodes = view.nodes();
     let n = &nodes[j];
-    if n.is_moved_stub() || n.a11y.hidden || n.vis.opacity <= 0.01 || view.is_exiting(n.id) || !view.scene_contains(n.id) {
+    if n.is_moved_stub() || n.a11y.hidden || n.hidden || n.vis.opacity <= 0.01 || view.is_exiting(n.id) || !view.scene_contains(n.id) {
         return false;
     }
     let mut p = n.parent();
     while let Some(a) = p {
         let an = &nodes[a];
-        if an.is_moved_stub() || an.a11y.hidden || an.vis.opacity <= 0.01 || an.is_secure() || view.is_exiting(an.id) || !view.scene_contains(an.id) {
+        if an.is_moved_stub() || an.a11y.hidden || an.hidden || an.vis.opacity <= 0.01 || an.is_secure() || view.is_exiting(an.id) || !view.scene_contains(an.id) {
             return false;
         }
         p = an.parent();
@@ -710,7 +710,7 @@ pub(crate) fn warn_nameless(view: SemanticView<'_>) {
     let nodes = view.nodes();
     for (i, n) in nodes.iter().enumerate() {
         let field = n.input.is_some();
-        if n.path.is_empty() || n.a11y.hidden || n.inert || !(field || roles::warn_nameless(n.role())) || !view.can_focus(i) { continue; }
+        if n.path.is_empty() || n.a11y.hidden || n.hidden || n.inert || !(field || roles::warn_nameless(n.role())) || !view.can_focus(i) { continue; }
         if n.label.as_deref().is_some_and(|l| !l.trim().is_empty()) { continue; }
         let more = n.a11y.more.as_deref();
         if more.and_then(|m| m.labelled_by.as_deref()).and_then(|k| rels.keyed(view, i, k)).is_some_and(|j| !words(view, j).is_empty()) { continue; }
@@ -734,7 +734,7 @@ pub(crate) fn keyed(view: SemanticView<'_>, i: usize, key: &str) -> Option<usize
         let inside = |j: &usize| std::iter::successors(nodes[*j].parent(), |&p| nodes[p].parent()).any(|p| p == s);
         if let Some(j) = (s + 1..nodes.len())
             .take_while(inside)
-            .find(|&j| j != i && nodes[j].named(key) && !view.subtree_exiting(j))
+            .find(|&j| j != i && nodes[j].named(key) && !nodes[j].hidden && !view.subtree_exiting(j))
         {
             return Some(j);
         }
