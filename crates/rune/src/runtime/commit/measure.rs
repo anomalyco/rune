@@ -171,6 +171,7 @@ impl RuntimeCore {
             virtual_inputs: &mut self.commit.virtual_inputs,
             stats: &mut self.stats,
             key_warnings: &mut self.commit.key_warnings,
+            portal_warnings: committing.then_some(&mut self.commit.portal_warnings),
             focused: self.kbd.focus.path(),
             state_unchanged: std::mem::take(&mut self.commit.state_unchanged),
             pass: Pass::First,
@@ -207,6 +208,7 @@ impl Measurement<'_> {
         let bound_w = if self.content_sizing.fits_width() { f32::INFINITY } else { self.viewport.0 };
         let bound = if self.content_sizing.fits_height() { f32::INFINITY } else { self.viewport.1 };
         self.window_tree(&mut root, "", 0, None, tx, force_all, (bound_w, bound), false, false, false, None, false, keep_windows, false);
+        portal::relocate_portals(self, &mut root, tx, force_all, (bound_w, bound), keep_windows);
         root
     }
 
@@ -628,10 +630,17 @@ impl RuntimeCore {
                 continue;
             };
             if let Some(mut i) = focused {
-                while let Some(p) = self.tree.nodes[i].parent {
+                let mut limit = self.tree.nodes.len();
+                while limit > 0 {
+                    limit -= 1;
+                    let Some(p) = self.tree.nodes[i].parent else { break };
                     if self.tree.nodes[p].path == *path {
                         v.focused_row = self.tree.nodes[i].key.clone();
                         break;
+                    }
+                    if let Some(oi) = portal::portal_owner_index(&self.tree, i) {
+                        i = oi;
+                        continue;
                     }
                     i = p;
                 }

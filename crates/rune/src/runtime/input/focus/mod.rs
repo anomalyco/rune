@@ -283,12 +283,14 @@ fn resolve_modal_host(
     }
     let mut cur = modal;
     for _ in 0..crate::runtime::anchor::MAX_ANCHOR_CHAIN {
-        let Some(a) = nodes[cur].above.as_ref() else { break };
-        let Some(anchor) = nodes.iter().enumerate().find_map(|(j, n)| {
-            (j != cur && !node_in_subtree(nodes, j, cur) && !is_exiting(j) && !is_unmounted(j)
-                && n.key.as_deref() == Some(&a.key))
-            .then_some(j)
-        }) else { break };
+        let next = nodes[cur].above.as_ref().and_then(|a| {
+            nodes.iter().enumerate().find_map(|(j, n)| {
+                (j != cur && !node_in_subtree(nodes, j, cur) && !is_exiting(j) && !is_unmounted(j)
+                    && n.key.as_deref() == Some(&a.key))
+                .then_some(j)
+            })
+        }).or_else(|| portal_owner_in(nodes, cur, is_exiting, is_unmounted));
+        let Some(anchor) = next else { break };
         let mut p = Some(anchor);
         while let Some(j) = p {
             if ok(j) { return Some(j); }
@@ -299,8 +301,95 @@ fn resolve_modal_host(
     (0..nodes.len()).find(|&j| ok(j))
 }
 
+/// Nearest enclosing [`El::portal`](crate::El::portal) root's live logical owner outside `cur`.
+fn portal_owner_in(
+    nodes: &[Node],
+    cur: usize,
+    is_exiting: &impl Fn(usize) -> bool,
+    is_unmounted: &impl Fn(usize) -> bool,
+) -> Option<usize> {
+    let mut at = Some(cur);
+    while let Some(a) = at {
+        if let Some(owner) = nodes[a].portal_owner_path() {
+            return nodes.iter().enumerate().find_map(|(j, n)| {
+                (j != cur && !node_in_subtree(nodes, j, cur) && !is_exiting(j) && !is_unmounted(j)
+                    && n.path == owner)
+                .then_some(j)
+            });
+        }
+        at = nodes[a].parent;
+    }
+    None
+}
+
+/// Whether `candidate` is logically inside `outer` via physical ancestry, portal ownership, or
+/// anchor chains (bounded by `MAX_ANCHOR_CHAIN`).
+fn modal_logically_inside(
+    nodes: &[Node],
+    candidate: usize,
+    outer: usize,
+    is_exiting: &impl Fn(usize) -> bool,
+    is_unmounted: &impl Fn(usize) -> bool,
+) -> bool {
+    let mut cur = candidate;
+    for _ in 0..crate::runtime::anchor::MAX_ANCHOR_CHAIN {
+        if node_in_subtree(nodes, cur, outer) {
+            return true;
+        }
+        let next = portal_owner_in(nodes, cur, is_exiting, is_unmounted).or_else(|| {
+            nodes[cur].above.as_ref().and_then(|a| {
+                nodes.iter().enumerate().find_map(|(j, n)| {
+                    (j != cur && !node_in_subtree(nodes, j, cur) && !is_exiting(j) && !is_unmounted(j)
+                        && n.key.as_deref() == Some(&a.key))
+                    .then_some(j)
+                })
+            })
+        });
+        let Some(next) = next else { return false };
+        if next == cur { return false; }
+        cur = next;
+    }
+    false
+}
+
+/// Selects the topmost whole-window modal: logically nested modals beat their enclosing modal
+/// (even when an `OverlayTarget` precedes it in tree order), then higher `EscapeBand::rank()`,
+/// then later tree index.
+fn pick_top_window_modal(
+    nodes: &[Node],
+    all: &[(usize, Option<usize>)],
+    is_exiting: &impl Fn(usize) -> bool,
+    is_unmounted: &impl Fn(usize) -> bool,
+) -> Option<usize> {
+    let mut best: Option<usize> = None;
+    for &(idx, host) in all {
+        if host.is_some() { continue; }
+        best = Some(match best {
+            None => idx,
+            Some(cur) => {
+                let idx_in_cur = modal_logically_inside(nodes, idx, cur, is_exiting, is_unmounted);
+                let cur_in_idx = modal_logically_inside(nodes, cur, idx, is_exiting, is_unmounted);
+                if idx_in_cur && !cur_in_idx {
+                    idx
+                } else if cur_in_idx && !idx_in_cur {
+                    cur
+                } else {
+                    let rb = crate::runtime::commit::portal::effective_escape_band(nodes, idx)
+                        .unwrap_or(crate::EscapeBand::DEFAULT)
+                        .rank();
+                    let ra = crate::runtime::commit::portal::effective_escape_band(nodes, cur)
+                        .unwrap_or(crate::EscapeBand::DEFAULT)
+                        .rank();
+                    if rb >= ra { idx } else { cur }
+                }
+            }
+        });
+    }
+    best
+}
+
 /// Builds the live-surface mask for modal `index`: itself, its descendants, transitive anchored
-/// popovers, and window captions.
+/// or portaled overlays, and window captions.
 fn build_own_mask(
     nodes: &[Node],
     index: usize,
@@ -315,7 +404,9 @@ fn build_own_mask(
             let parent_inside = n.parent.is_some_and(|p| own[p]);
             let anchor_inside = n.above.as_ref().is_some_and(|a| nodes.iter().enumerate()
                 .any(|(j, anchor)| anchor.key.as_deref() == Some(&a.key) && own[j]));
-            if parent_inside || anchor_inside { own[i] = true; changed = true; }
+            let portal_owner_inside = n.portal_owner_path().is_some_and(|owner| nodes.iter().enumerate()
+                .any(|(j, cand)| own[j] && cand.path == owner));
+            if parent_inside || anchor_inside || portal_owner_inside { own[i] = true; changed = true; }
         }
         if !changed { break; }
     }
@@ -323,7 +414,7 @@ fn build_own_mask(
 }
 
 /// Builds the isolated host mask for `host` excluding `own` (and window captions): `host`, its
-/// descendants not in `own`, and transitive popovers anchored inside `host` outside `own`.
+/// descendants not in `own`, and transitive overlays anchored or portaled inside `host` outside `own`.
 fn build_host_mask(
     nodes: &[Node],
     host: usize,
@@ -342,7 +433,9 @@ fn build_host_mask(
             let parent_inside = n.parent.is_some_and(|p| mask[p]);
             let anchor_inside = n.above.as_ref().is_some_and(|a| nodes.iter().enumerate()
                 .any(|(j, anchor)| anchor.key.as_deref() == Some(&a.key) && mask[j]));
-            if parent_inside || anchor_inside { mask[i] = true; changed = true; }
+            let portal_owner_inside = n.portal_owner_path().is_some_and(|owner| nodes.iter().enumerate()
+                .any(|(j, cand)| mask[j] && cand.path == owner));
+            if parent_inside || anchor_inside || portal_owner_inside { mask[i] = true; changed = true; }
         }
         if !changed { break; }
     }
@@ -354,6 +447,7 @@ fn collect_surface_nodes(nodes: &[Node], index: usize, own: &[bool]) -> Vec<usiz
     for (j, n) in nodes.iter().enumerate() {
         if j == index || !own[j] { continue; }
         if n.above.is_some()
+            || n.portal_meta().is_some()
             || n.handlers.get().is_some_and(crate::el::Handlers::takes_hit)
             || n.focus.get().is_some_and(|f| f.enabled)
         {
@@ -408,7 +502,7 @@ impl ModalScope {
             all.push((i, host));
         }
         if all.is_empty() { return None; }
-        let window_modal = all.iter().rev().find(|(_, h)| h.is_none()).map(|&(i, _)| i);
+        let window_modal = pick_top_window_modal(nodes, &all, &is_exiting, &is_unmounted);
         let mut layers = Vec::new();
         let (mut members, has_window_modal) = if let Some(w) = window_modal {
             let own = build_own_mask(nodes, w, &is_exiting, &is_unmounted);

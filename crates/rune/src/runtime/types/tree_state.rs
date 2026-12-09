@@ -17,6 +17,8 @@ pub(crate) struct TreeState {
     pub(in crate::runtime) has_paint_order: bool,
     /// Some element is `El::anchored` / `El::above`.
     pub(in crate::runtime) has_above: bool,
+    /// Some element is a relocated `El::portal` root.
+    pub(in crate::runtime) has_portal: bool,
     pub(in crate::runtime) has_cache: bool,
     /// Some picture sizes a side from its image's ratio (`pixel_aspect`).
     pub(in crate::runtime) has_pixel_aspect: bool,
@@ -91,7 +93,7 @@ pub(crate) struct TreeState {
 /// `refresh_node_flags`. Guarded by `stamp = (nodes_gen, len, ptr)` so mid-commit node swaps
 /// (`sync_requested_focus`) or direct test edits cleanly fall back to a scan.
 #[derive(Default)]
-pub(in crate::runtime) struct InputIndices {
+pub(crate) struct InputIndices {
     stamp: Option<(u64, usize, *const Node)>,
     /// Nodes with `El::key_layer` or `El::key_layer_up`.
     pub(in crate::runtime) key_layers: Vec<usize>,
@@ -109,6 +111,8 @@ pub(in crate::runtime) struct InputIndices {
     pub(in crate::runtime) any_press_nodes: Vec<usize>,
     /// Nodes with `handlers.modal.is_some()`.
     pub(in crate::runtime) modal_nodes: Vec<usize>,
+    /// Relocated `El::portal` root nodes (`n.portal_meta().is_some()`).
+    pub(crate) portal_roots: Vec<usize>,
     /// Whether any node registers `El::on_pointer_move`.
     pub(in crate::runtime) has_pointer_move: bool,
     /// True when every node satisfies `parent.is_none_or(|p| p < idx)` (descendants have `j > i`).
@@ -126,6 +130,7 @@ impl InputIndices {
         self.key_up_nodes.clear();
         self.any_press_nodes.clear();
         self.modal_nodes.clear();
+        self.portal_roots.clear();
         self.has_pointer_move = false;
         self.preorder = true;
     }
@@ -155,6 +160,7 @@ impl InputIndices {
         shrink_vec(&mut self.key_up_nodes, 16);
         shrink_vec(&mut self.any_press_nodes, 16);
         shrink_vec(&mut self.modal_nodes, 16);
+        shrink_vec(&mut self.portal_roots, 16);
     }
 }
 
@@ -170,6 +176,7 @@ impl TreeState {
             has_raise: false,
             has_paint_order: false,
             has_above: false,
+            has_portal: false,
             has_cache: false,
             has_pixel_aspect: false,
             has_drawn_layout: false,
@@ -278,7 +285,7 @@ impl TreeState {
     /// Per-commit input routing index tables, when they match the current `nodes` buffer and
     /// `nodes_gen`. Returns `None` during mid-commit swaps so callers fall back to a linear scan.
     #[inline]
-    pub(in crate::runtime) fn fresh_input_indices(&self) -> Option<&InputIndices> {
+    pub(crate) fn fresh_input_indices(&self) -> Option<&InputIndices> {
         self.input_indices.is_fresh(self.nodes_gen, &self.nodes).then_some(&self.input_indices)
     }
 
@@ -322,9 +329,15 @@ impl TreeState {
         self.path_ids.get(path).and_then(|id| self.node_index.get(id)).copied().filter(|&i| self.nodes.get(i).is_some_and(|n| n.path == path))
     }
 
+    /// Pre-collected relocated [`El::portal`](crate::El::portal) root indices when fresh.
+    #[inline]
+    pub(crate) fn portal_roots(&self) -> Option<&[usize]> {
+        self.fresh_input_indices().map(|idx| idx.portal_roots.as_slice())
+    }
+
     /// Whether node `i` is `ancestor` or a descendant of `ancestor`.
     #[inline]
-    pub(in crate::runtime) fn is_descendant(&self, i: usize, ancestor: usize) -> bool {
+    pub(crate) fn is_descendant(&self, i: usize, ancestor: usize) -> bool {
         std::iter::successors(Some(i), |&p| self.nodes[p].parent).any(|p| p == ancestor)
     }
 
@@ -347,7 +360,7 @@ impl TreeState {
 
     /// Index of the last node inside `root`'s contiguous pre-order subtree (`root` if leaf).
     #[inline]
-    pub(in crate::runtime) fn subtree_end(&self, root: usize) -> usize {
+    pub(crate) fn subtree_end(&self, root: usize) -> usize {
         (root + 1..self.nodes.len()).take_while(|&j| self.is_descendant(j, root)).last().unwrap_or(root)
     }
 

@@ -763,6 +763,10 @@ impl RuntimeCore {
                 aria.list_start = m.list_start.filter(|&s| s != 1);
             }
         }
+        if !secure && aria.owns.is_none() && n.owns_portal() {
+            aria.owns = self.a11y_portal_owned(i).into_iter()
+                .find_map(|j| anchor_id(self.tree.nodes[j].key.as_deref()));
+        }
         if let Some(inp) = n.input.as_deref() {
             aria.multiline = !inp.single_line && !secure;
             aria.read_only |= inp.access.is_none() || self.is_node_read_only(i);

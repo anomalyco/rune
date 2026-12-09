@@ -17,6 +17,13 @@ pub(crate) fn is_unkeyed_segment(seg: &str) -> bool {
     b.len() > 1 && b[0] == b'#' && b[1..].iter().all(u8::is_ascii_digit)
 }
 
+/// Whether `seg` is a synthetic inline-portal ordinal segment (`#p<digits>`).
+#[inline]
+pub(crate) fn is_portal_segment(seg: &str) -> bool {
+    let b = seg.as_bytes();
+    b.len() > 2 && b[0] == b'#' && b[1] == b'p' && b[2..].iter().all(u8::is_ascii_digit)
+}
+
 /// Whether a user key must be escaped to avoid aliasing path separators, positional indices, or
 /// the escape prefix itself.
 #[inline]
@@ -25,7 +32,7 @@ pub(crate) fn key_needs_escape(key: &str) -> bool {
     if b.is_empty() {
         return true;
     }
-    if b[0] == b'#' && (b.get(1) == Some(&b'!') || is_unkeyed_segment(key)) {
+    if b[0] == b'#' && (b.get(1) == Some(&b'!') || is_unkeyed_segment(key) || is_portal_segment(key)) {
         return true;
     }
     b.contains(&b'/')
@@ -109,10 +116,35 @@ pub(in crate::runtime) fn node_path(parent: &str, key: Option<&str>, index: usiz
     path
 }
 
+/// Builds the logical parent prefix `{owner_path}/#p{ordinal}` for a relocated [`El::portal`](crate::El::portal).
+pub(super) fn portal_prefix(owner_path: &str, ordinal: u32) -> String {
+    let mut out = String::with_capacity(owner_path.len() + 14);
+    out.push_str(owner_path);
+    if !out.is_empty() {
+        out.push('/');
+    }
+    out.push_str("#p");
+    push_usize(&mut out, ordinal as usize);
+    out
+}
+
+/// Writes a relocated [`El::portal`](crate::El::portal) root's full logical path
+/// (`{owner_path}/#p{ordinal}/{key_or_#0}`) into `path`.
+pub(in crate::runtime) fn push_portal_root(path: &mut String, owner_path: &str, ordinal: u32, key: Option<&str>) {
+    path.clear();
+    path.push_str(owner_path);
+    if !path.is_empty() {
+        path.push('/');
+    }
+    path.push_str("#p");
+    push_usize(path, ordinal as usize);
+    push_segment(path, key, 0);
+}
+
 /// Decodes one keyed path segment back to the user's key, returning `None` for unkeyed `#<n>`
-/// segments or malformed multi-segment inputs.
+/// or synthetic portal `#p<n>` segments or malformed multi-segment inputs.
 pub(crate) fn decode_key_segment(seg: &str) -> Option<Cow<'_, str>> {
-    if seg.is_empty() || seg.as_bytes().contains(&b'/') || is_unkeyed_segment(seg) {
+    if seg.is_empty() || seg.as_bytes().contains(&b'/') || is_unkeyed_segment(seg) || is_portal_segment(seg) {
         return None;
     }
     let Some(body) = seg.strip_prefix(ESCAPE_PREFIX) else {

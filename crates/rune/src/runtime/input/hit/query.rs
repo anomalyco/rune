@@ -337,6 +337,7 @@ impl RuntimeCore {
                 in_own(j)
                     && !self.subtree_exiting(j)
                     && (j == layer.index || self.tree.nodes[j].above.is_some()
+                        || self.tree.nodes[j].portal_meta().is_some()
                         || self.tree.nodes[j].handlers.get().is_some_and(crate::el::Handlers::takes_hit)
                         || self.tree.nodes[j].focus.get().is_some_and(|f| f.enabled))
                     && self.authored_opaque(j)

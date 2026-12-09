@@ -156,6 +156,7 @@ impl RuntimeCore {
             virtual_inputs: &mut virtual_inputs,
             stats: &mut stats,
             key_warnings: &mut key_warnings,
+            portal_warnings: None,
             focused: None,
             state_unchanged: false,
             pass: measure::Pass::First,

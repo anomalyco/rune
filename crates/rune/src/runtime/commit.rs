@@ -62,6 +62,7 @@ pub(super) mod measure;
 pub(crate) mod memo_reuse;
 pub(super) mod parked_virtuals;
 pub(crate) mod path;
+pub(in crate::runtime) mod portal;
 pub(super) mod prune;
 #[cfg(test)]
 mod prune_tests;
@@ -182,6 +183,8 @@ pub(crate) struct CommitState {
     pub(in crate::runtime) watch: crate::tooling::perf_warn::Watch,
     /// Opt-in tooling checks. None keeps release commits free of key traversal/allocation.
     key_warnings: Option<Vec<String>>,
+    /// Bounded missing/duplicate/cyclic `OverlayTarget` diagnostics from the last commit.
+    portal_warnings: portal::PortalWarnings,
     pub(crate) virtuals: HashMap<String, crate::el::virtual_list::VirtualList>,
     pub(crate) recent_virtuals: parked_virtuals::RecentVirtuals,
     pub(crate) virtual_items: virtual_items::VirtualItemsState,
@@ -242,6 +245,7 @@ impl CommitState {
             last_commit_kind: None,
             watch: Default::default(),
             key_warnings: None,
+            portal_warnings: Default::default(),
             defaults: Default::default(),
             virtuals: HashMap::default(), recent_virtuals: Default::default(),
             virtual_items: virtual_items::VirtualItemsState::default(),
@@ -386,6 +390,7 @@ impl CommitState {
         self.resize_proportions.rest();
         shrink_set(&mut self.virtual_culled, 16);
         shrink_map(&mut self.virtual_inputs, 16);
+        self.portal_warnings.rest();
         let fit_cap = (self.reuse.above_fit_styles.len().saturating_mul(2)).max(16);
         if self.reuse.above_fit_styles.capacity() > fit_cap {
             self.reuse.above_fit_styles.shrink_to(fit_cap);
@@ -435,6 +440,11 @@ impl CommitState {
     #[inline]
     pub(crate) fn key_warnings(&self) -> Option<&[String]> {
         self.key_warnings.as_deref()
+    }
+
+    #[inline]
+    pub(crate) fn portal_warnings(&self) -> &[String] {
+        self.portal_warnings.warnings()
     }
 
     #[inline]
@@ -653,6 +663,7 @@ pub(super) struct Measurement<'a> {
     pub(super) virtual_inputs: &'a mut HashMap<String, Box<InputSpec>>,
     pub(super) stats: &'a mut FrameStats,
     pub(super) key_warnings: &'a mut Option<Vec<String>>,
+    pub(super) portal_warnings: Option<&'a mut portal::PortalWarnings>,
     /// The focused element's path, so an index-built row holding it is still built.
     pub(super) focused: Option<&'a str>,
     /// True when `self.state` was not mutated since the previous commit.

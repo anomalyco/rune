@@ -172,15 +172,50 @@ impl RuntimeCore {
                 && !self.subtree_unmounted(i)
                 && layer_scope.is_none_or(|l| self.node_inside_layer(i, l))
         };
-        let pick = |i: usize| {
-            if !ok(i) { return None; }
-            Some((i, self.tree.nodes[i].handlers.get()?.on_escape.clone()?))
+        let order = self.paint.layer_paint_order();
+        let order_pos = |i: usize| -> usize {
+            if order.is_empty() {
+                i
+            } else {
+                order.iter().position(|&idx| idx == i).unwrap_or(i)
+            }
         };
-        let found = match self.tree.fresh_input_indices() {
-            Some(indices) => indices.escape_nodes.iter().rev().copied().find_map(pick),
-            None => (0..self.tree.nodes.len()).rev().find_map(pick),
+        let mut best: Option<(usize, i32, bool, usize)> = None;
+        let mut consider = |i: usize| {
+            if !ok(i) { return; }
+            if self.tree.nodes[i].handlers.get().and_then(|h| h.on_escape.as_ref()).is_none() {
+                return;
+            }
+            let explicit = crate::runtime::commit::portal::effective_escape_band(&self.tree.nodes, i);
+            let rank = explicit.unwrap_or(crate::EscapeBand::DEFAULT).rank();
+            let pos = order_pos(i);
+            if best.is_none_or(|(_, br, _, bp)| (rank, pos) > (br, bp)) {
+                best = Some((i, rank, explicit.is_some(), pos));
+            }
         };
-        let Some((i, f)) = found else { return false };
+        match self.tree.fresh_input_indices() {
+            Some(indices) => {
+                for &i in &indices.escape_nodes {
+                    consider(i);
+                }
+            }
+            None => {
+                for i in 0..self.tree.nodes.len() {
+                    consider(i);
+                }
+            }
+        }
+        let Some((i, surface_rank, surface_explicit, _)) = best else { return false };
+        if surface_explicit
+            && let Some(modal_idx) = self.escape_modal()
+            && let Some(modal_band) = crate::runtime::commit::portal::effective_escape_band(&self.tree.nodes, modal_idx)
+            && modal_band.rank() > surface_rank
+        {
+            return false;
+        }
+        let Some(f) = self.tree.nodes[i].handlers.get().and_then(|h| h.on_escape.clone()) else {
+            return false;
+        };
         if tx.key_repeat { tx.local_only = true; return true; }
         log_event!(self, "escape {}", self.tree.nodes[i].path);
         f(app.states(), tx);

@@ -19,6 +19,10 @@ pub(crate) struct Shared {
     pub(crate) duplicate_keys: bool,
     /// Whether any descendant uses `virtualize` or `virtual_rows`.
     pub(crate) has_virtual: bool,
+    /// Whether any descendant carries an inline [`El::portal`] attachment.
+    pub(crate) has_portal: bool,
+    /// Whether any descendant declares an [`El::overlay_target`] host.
+    pub(crate) has_overlay_target: bool,
     /// Whether every descendant can reuse its flattened `Node` and Taffy subtree across commits.
     pub(crate) reusable: bool,
     /// Whether any descendant carries a path-bound hook (`El::bind_path`), so moving the memo
@@ -82,6 +86,7 @@ pub(crate) fn el_flatten_reusable(e: &El) -> bool {
         && (c.growth.is_none() || indexed)
         && c.aspect_fit <= 0.0
         && c.above.is_none()
+        && c.portal.is_none()
         && !c.a11y.secure
         && c.input.as_ref().is_none_or(|i| !i.edit.is_secure())
         && e.handlers.get().is_none_or(|h| h.modal.is_none())
@@ -103,13 +108,35 @@ fn prekey_text_shapes(el: &mut El, scale: f32) {
     {
         t.key_shape(scale);
     }
+    if let Some(c) = el.cold.get_mut_if_some()
+        && let Some(p) = c.portal.as_deref_mut()
+    {
+        for entry in &mut p.portals {
+            prekey_text_shapes(&mut entry.content, scale);
+        }
+    }
     for child in &mut el.children {
         prekey_text_shapes(child, scale);
     }
 }
 
+fn el_has_portal(el: &El) -> bool {
+    el.cold.get().is_some_and(|c| c.portal.as_deref().is_some_and(|p| !p.portals.is_empty()))
+        || el.memo_children().is_some_and(|m| m.has_portal)
+        || el.children.iter().any(el_has_portal)
+}
+
+fn el_has_overlay_target(el: &El) -> bool {
+    el.cold.get().is_some_and(|c| c.portal.as_deref().is_some_and(|p| p.overlay_target.is_some()))
+        || el.memo_children().is_some_and(|m| m.has_overlay_target)
+        || el.children.iter().any(el_has_overlay_target)
+}
+
 fn has_path_bind(el: &El) -> bool {
-    el.cold.get().is_some_and(|c| c.on_path.is_some())
+    el.cold.get().is_some_and(|c| {
+        c.on_path.is_some()
+            || c.portal.as_deref().is_some_and(|p| p.portals.iter().any(|e| has_path_bind(&e.content)))
+    })
         || el.memo_children().is_some_and(|m| m.has_path_bind)
         || el.children.iter().any(has_path_bind)
 }
@@ -124,6 +151,7 @@ fn own_has_pixels(el: &El) -> bool {
 /// Whether `el` or anything under it holds a `Pixels` / `Image` handle.
 pub(crate) fn el_has_pixels(el: &El) -> bool {
     own_has_pixels(el)
+        || el.cold.get().is_some_and(|c| c.portal.as_deref().is_some_and(|p| p.portals.iter().any(|e| el_has_pixels(&e.content))))
         || el.memo_children().is_some_and(|m| m.has_pixels)
         || el.children.iter().any(el_has_pixels)
 }
@@ -136,6 +164,7 @@ fn own_has_surface(el: &El) -> bool {
 /// Whether `el` or anything under it holds a `NativeSurface` / video stream handle.
 fn el_has_surface(el: &El) -> bool {
     own_has_surface(el)
+        || el.cold.get().is_some_and(|c| c.portal.as_deref().is_some_and(|p| p.portals.iter().any(|e| el_has_surface(&e.content))))
         || el.memo_children().is_some_and(|m| m.has_surface)
         || el.children.iter().any(el_has_surface)
 }
@@ -210,6 +239,16 @@ fn own_el_heap_and_max_subtree(el: &El) -> (usize, usize) {
         if let Some(anchor) = &c.help_anchor {
             bytes = bytes.saturating_add(anchor.capacity());
         }
+        if let Some(p) = c.portal.as_deref() {
+            bytes = bytes
+                .saturating_add(std::mem::size_of_val(p))
+                .saturating_add(p.portals.capacity().saturating_mul(std::mem::size_of::<crate::el::PortalEntry>()));
+            for entry in &p.portals {
+                let (pb, pm) = own_el_heap_and_max_subtree(&entry.content);
+                bytes = bytes.saturating_add(pb);
+                max_sub = max_sub.max(pm);
+            }
+        }
     }
     for child in &el.children {
         let (cb, cm) = own_el_heap_and_max_subtree(child);
@@ -222,6 +261,7 @@ fn own_el_heap_and_max_subtree(el: &El) -> (usize, usize) {
 /// Whether `el` or anything under it is a focused field.
 pub(crate) fn has_focused_input(el: &El) -> bool {
     el.cold.input.as_ref().is_some_and(|i| i.edit.focused)
+        || el.cold.get().is_some_and(|c| c.portal.as_deref().is_some_and(|p| p.portals.iter().any(|e| has_focused_input(&e.content))))
         || el.memo_children().is_some_and(|m| m.focused_input)
         || el.children.iter().any(has_focused_input)
 }
@@ -271,6 +311,8 @@ impl Built {
             let focused_input = children.iter().any(has_focused_input);
             let duplicate_keys = crate::input::key_diagnostics::memo_children_have_duplicates(&el, &children);
             let has_virtual = children.iter().any(|c| c.flags.has(ElFlags::HAS_VIRTUAL));
+            let has_portal = children.iter().any(el_has_portal);
+            let has_overlay_target = children.iter().any(el_has_overlay_target);
             let reusable = !duplicate_keys && children.iter().all(el_flatten_reusable);
             let has_path_bind = children.iter().any(has_path_bind);
             let has_pixels = children.iter().any(el_has_pixels);
@@ -284,7 +326,7 @@ impl Built {
                 .saturating_add(kids_bytes);
             (
                 Rc::new(Shared {
-                    children, focused_input, duplicate_keys, has_virtual, reusable,
+                    children, focused_input, duplicate_keys, has_virtual, has_portal, has_overlay_target, reusable,
                     has_path_bind, has_pixels, has_surface,
                 }),
                 own_bytes,
@@ -293,9 +335,13 @@ impl Built {
         };
         el.flags.set(ElFlags::HAS_VIRTUAL, el.cold.virtual_estimate.is_some() || el.cold.virtual_items.is_some());
         let reusable = shared.reusable && !shared.duplicate_keys && el_flatten_reusable(&el);
-        let has_path_bind = shared.has_path_bind || el.cold.get().is_some_and(|c| c.on_path.is_some());
-        let has_pixels = shared.has_pixels || own_has_pixels(&el);
-        let has_surface = shared.has_surface || own_has_surface(&el);
+        let has_path_bind = shared.has_path_bind || el.cold.get().is_some_and(|c| {
+            c.on_path.is_some() || c.portal.as_deref().is_some_and(|p| p.portals.iter().any(|e| has_path_bind(&e.content)))
+        });
+        let has_pixels = shared.has_pixels || own_has_pixels(&el)
+            || el.cold.get().is_some_and(|c| c.portal.as_deref().is_some_and(|p| p.portals.iter().any(|e| el_has_pixels(&e.content))));
+        let has_surface = shared.has_surface || own_has_surface(&el)
+            || el.cold.get().is_some_and(|c| c.portal.as_deref().is_some_and(|p| p.portals.iter().any(|e| el_has_surface(&e.content))));
         let (root_bytes, root_max_sub) = own_el_heap_and_max_subtree(&el);
         let own_bytes = std::mem::size_of::<Built>()
             .saturating_add(root_bytes)

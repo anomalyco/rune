@@ -72,9 +72,10 @@ impl RuntimeCore {
                 old.path.as_str()
             };
             if !within(focused, scope) { return None; }
-            let by_key = nodes.iter().find(|n| n.key.as_deref() == Some(key)).and_then(|anchor| {
+            let by_key = nodes.iter().enumerate().find(|(_, n)| n.key.as_deref() == Some(key)).and_then(|(anchor_idx, anchor)| {
                 let candidates = (0..nodes.len()).filter(|&j| self.locally_focusable(&nodes[j])
                     && within(&nodes[j].path, &anchor.path)
+                    && node_in_subtree(nodes, j, anchor_idx)
                     && shown(j)
                     && !ancestor_disabled(nodes, j));
                 candidates.clone().find(|&j| nodes[j].focus.selected)
