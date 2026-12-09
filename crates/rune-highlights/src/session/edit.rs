@@ -91,8 +91,8 @@ impl HighlightSession {
     /// No-op batches leave [`revision`](Self::revision) unchanged and report `changed: false`.
     pub fn apply_edits(&mut self, edits: &[SessionEdit<'_>]) -> Result<EditReport, EditError> {
         match &mut self.engine {
-            Engine::Evicted => return Err(EditError::Evicted),
-            Engine::Faulted => return Err(EditError::Faulted),
+            Engine::Evicted => Err(EditError::Evicted),
+            Engine::Faulted => Err(EditError::Faulted),
             Engine::Plain(doc) => {
                 let prev_lc = doc.lines.len();
                 if edits.is_empty() {
@@ -119,7 +119,7 @@ impl HighlightSession {
                     });
                 }
                 self.revision = self.revision.saturating_add(1);
-                return Ok(EditReport {
+                Ok(EditReport {
                     revision: self.revision,
                     changed: true,
                     previous_line_count: prev_lc,
@@ -127,7 +127,7 @@ impl HighlightSession {
                     pending: false,
                     next_pending_line: None,
                     line_changes: changes,
-                });
+                })
             }
             Engine::Live { wasm, line_count, byte_len, pending } => {
                 let prev_lc = *line_count;
@@ -376,7 +376,7 @@ fn read_changes(wasm: &mut Wasm) -> Vec<LineChange> {
         return Vec::new();
     };
     let mut out = Vec::with_capacity(count);
-    for c in body.chunks_exact(16) {
+    for c in body.as_chunks::<16>().0 {
         let w = |o: usize| u32::from_le_bytes([c[o], c[o + 1], c[o + 2], c[o + 3]]) as usize;
         out.push(LineChange { old_lines: w(0)..w(4), new_lines: w(8)..w(12) });
     }
@@ -648,7 +648,7 @@ fn apply_edits_plain(
     for e in items {
         let a = doc.lines[e.sl].start + e.sc_byte;
         let b = doc.lines[e.el].start + e.ec_byte;
-        if &doc.text[a..b] == e.new_text {
+        if doc.text[a..b] == e.new_text {
             continue;
         }
         if let Some(prev) = merged.last_mut()

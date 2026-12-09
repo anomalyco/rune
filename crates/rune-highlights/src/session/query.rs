@@ -293,7 +293,7 @@ fn decode_line_tokens(
     let mut start = 0usize;
     if wide {
         out.reserve(tok_bytes.len() / 8);
-        for chunk in tok_bytes.chunks_exact(8) {
+        for chunk in tok_bytes.as_chunks::<8>().0 {
             let end_u16 = u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]) as usize;
             let ty = u32::from_le_bytes([chunk[4], chunk[5], chunk[6], chunk[7]]);
             let end = if ascii { end_u16.min(line_text.len()) } else { cursor.byte_at(end_u16) };
@@ -304,7 +304,7 @@ fn decode_line_tokens(
         }
     } else {
         out.reserve(tok_bytes.len() / 4);
-        for chunk in tok_bytes.chunks_exact(4) {
+        for chunk in tok_bytes.as_chunks::<4>().0 {
             let word = u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
             let end_u16 = (word & 0x00ff_ffff) as usize;
             let ty = word >> 24;

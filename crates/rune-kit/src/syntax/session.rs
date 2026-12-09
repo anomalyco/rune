@@ -6,6 +6,7 @@
 //! whole-document byte or token cap. Every active session reports its owned heap allocation to
 //! `procwatch` via [`super::SYNTAX_GAUGE`].
 
+use std::fmt;
 use std::ops::Range;
 
 use rune::Span;
@@ -28,11 +29,20 @@ pub struct LineHighlights {
 
 /// High-level, `Send` incremental syntax session producing merged [`Highlight`] spans and
 /// [`Span`]s per line with automatic `procwatch` heap accounting.
-#[derive(Debug)]
 pub struct SyntaxSession {
     inner: HighlightSession,
     scratch: Vec<(Range<usize>, Token)>,
     gauge: procwatch::Lease,
+}
+
+impl fmt::Debug for SyntaxSession {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SyntaxSession")
+            .field("inner", &self.inner)
+            .field("scratch_cap", &self.scratch.capacity())
+            .field("leased_bytes", &self.gauge.bytes())
+            .finish()
+    }
 }
 
 const _: fn() = || {
