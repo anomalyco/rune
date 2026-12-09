@@ -25,6 +25,16 @@ impl<S: 'static> App<S> {
         self
     }
 
+    /// Whether this app (or any secondary window / overlay registered on it) opens or prewarms a
+    /// native surface at launch rather than starting completely windowless.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg_attr(any(target_os = "android", target_os = "ios"), allow(dead_code))]
+    pub(crate) fn opens_at_launch(&self) -> bool {
+        self.open
+            || self.windows.iter().any(crate::AnyWindowSpec::opens_at_launch)
+            || self.overlays.iter().any(|o| o.opens_at_launch())
+    }
+
     /// Closing the window, or a failed window creation, keeps the app and event loop running
     /// until `AppHandle::quit` or `Tx::quit` (for tray apps and apps that retry on `window_error`).
     pub fn keep_running(mut self) -> Self {

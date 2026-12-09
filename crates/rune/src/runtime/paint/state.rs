@@ -295,6 +295,73 @@ impl PaintState {
         if self.present.as_mut().is_some_and(|p| p.rest(idle_rest)) { self.present = None; }
     }
 
+    /// Drops per-frame paint outputs, `PaintKeep` swap arenas, cached text/gradient quads,
+    /// GPU node cache entries, and scratch buffers when a closed window releases its GPU
+    /// (`RuntimeCore::release_hidden`).
+    pub(in crate::runtime) fn release_hidden(&mut self) {
+        self.keep.release_hidden();
+        self.text_quads.clear();
+        self.gradient_glyphs.clear();
+        self.fast.release_hidden();
+        self.inh_scratch = Vec::new();
+        self.inh_cold = Vec::new();
+        self.drawn = Vec::new();
+        self.element_shaders = Vec::new();
+        self.layer_masks = Vec::new();
+        self.layer_motion_blurs = Vec::new();
+        self.row_dy = Vec::new();
+        self.row_h = Vec::new();
+        self.row_mask = Vec::new();
+        self.drawn_scale = Vec::new();
+        self.seen = Vec::new();
+        self.turn_scratch = Vec::new();
+        self.unturned_drawn = Vec::new();
+        self.self_origin_delta = Vec::new();
+        self.offset_snap_now = Vec::new();
+        self.row_lifts = Vec::new();
+        self.layer_paint_order = Vec::new();
+        self.layer_order_gen = self.layer_order_gen.wrapping_add(1);
+        self.lifted_anchors = Vec::new();
+        self.order_first = Vec::new();
+        self.order_next = Vec::new();
+        self.order_ranks = Vec::new();
+        self.order_lifted = Vec::new();
+        self.order_lifted_pos = Vec::new();
+        self.order_base_rank = Vec::new();
+        self.order_above = Vec::new();
+        self.dissolve_scratch = Vec::new();
+        self.glyph_scratch = Vec::new();
+        self.deco_scratch = Vec::new();
+        self.pill_icons_scratch = Vec::new();
+        self.pill_images_scratch = Vec::new();
+        self.bare_scratch = Vec::new();
+        self.bare_all_scratch = Vec::new();
+        self.pages_scratch = Vec::new();
+        self.quad_inst_scratch = Vec::new();
+        self.extra_carets_scratch = Vec::new();
+        self.layer_scratch = Vec::new();
+        self.cache_live_scratch = Vec::new();
+        self.cache_check_scratch = Vec::new();
+        self.cache_paint_scratch = Vec::new();
+        self.cache_inside_scratch = Vec::new();
+        self.node_caches = Default::default();
+        self.text_rows = Default::default();
+        self.materials = Vec::new();
+        self.web_images = Vec::new();
+        self.native_views = Vec::new();
+        self.ca_dot_candidates = Vec::new();
+        self.host_dot_cycles = Vec::new();
+        self.wayland_material_blurs = Vec::new();
+        #[cfg(any(test, all(target_os = "windows", feature = "windows-system-material")))]
+        {
+            self.windows_material_draws = Vec::new();
+        }
+        self.material_fallbacks = Vec::new();
+        self.paint_rank = None;
+        self.icon_aprons = Vec::new();
+        self.sync_paint_gauge(0, 0);
+    }
+
     #[cfg(test)]
     pub(in crate::runtime) fn reserve_element_shaders_for_test(&mut self, additional: usize) {
         self.element_shaders.reserve(additional);

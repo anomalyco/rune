@@ -7,7 +7,7 @@ description = "GPU-rendered Rust UI framework (wgpu, winit) with keyed element t
 autotests = false
 
 [features]
-default = ["accessibility", "audio-decode", "dbus", "embedded-fonts", "hunspell", "jspi", "metal-backend", "ogg-audio", "png", "svg", "wayland-csd-frame", "wayland-csd-title", "web-video", "x11", "rune-core/default", "rune-gpu/default", "rune-image/default", "rune-media/default", "rune-text/default", "rune-transfer/default"]
+default = ["accessibility", "audio-decode", "dbus", "embedded-fonts", "hunspell", "jspi", "macos-media", "metal-backend", "ogg-audio", "png", "svg", "wayland-csd-frame", "wayland-csd-title", "web-video", "x11", "rune-core/default", "rune-gpu/default", "rune-image/default", "rune-media/default", "rune-text/default", "rune-transfer/default"]
 # Bundle Inter (Regular, Medium, SemiBold; on web also IBM Plex Mono) as the fonts text falls back
 # to when the app registers none. Disable when AppSpec::fonts supplies the app's own fonts to omit
 # the bytes (about 1.25 MB native).
@@ -73,10 +73,15 @@ windows-system-material = [
 # Pure-Rust compressed audio decoding for `AudioClip` (MP3, AAC/M4A, Ogg Vorbis/Opus,
 # WebM/Matroska, FLAC, AIFF, and WAV). Uncompressed WAV and raw PCM stay available when off.
 audio-decode = ["rune-media/audio-decode"]
+# macOS: video playback (`Player`), media probing (`probe_media`), thumbnail extraction
+# (`Thumbnails`), and microphone recording (`Recorder`) via AVFoundation and CoreMedia. Off
+# (for example with `default-features = false`), AVFoundation and CoreMedia are not linked,
+# saving dirty `__DATA` footprint on apps that do not play or record media. No effect elsewhere.
+macos-media = ["rune-media/macos-media"]
 # macOS: play Ogg (Vorbis, Opus) and WebM/Matroska audio, which AVFoundation can't read, by
 # decoding it in Rust (symphonia, opuscule) and handing AVPlayer the PCM. Off, those clips
 # fail at once with a clear message.
-ogg-audio = ["rune-media/ogg-audio"]
+ogg-audio = ["macos-media", "rune-media/ogg-audio"]
 # Web (`wasm32`): play video and audio (`Player`) through hidden `<video>`/`<audio>` elements
 # and composite decoded video frames in Rune's GPU video pass (WebGPU and WebGL2). Off (for
 # example with `default-features = false`), `SurfaceRenderer`, `video.wgsl` and the web media

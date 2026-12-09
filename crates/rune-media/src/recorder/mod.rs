@@ -13,13 +13,13 @@
 mod control;
 mod fake;
 mod meter;
-#[cfg(target_os = "macos")]
+#[cfg(all(target_os = "macos", feature = "macos-media"))]
 mod macos;
-#[cfg(target_os = "macos")]
+#[cfg(all(target_os = "macos", feature = "macos-media"))]
 use macos as backend;
-#[cfg(not(target_os = "macos"))]
+#[cfg(not(all(target_os = "macos", feature = "macos-media")))]
 mod unsupported;
-#[cfg(not(target_os = "macos"))]
+#[cfg(not(all(target_os = "macos", feature = "macos-media")))]
 use unsupported as backend;
 
 pub use fake::FakeMicrophone;
@@ -144,7 +144,7 @@ pub(crate) struct Options {
     pub format: RecordFormat,
     pub sample_rate: u32,
     pub channels: u16,
-    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    #[cfg_attr(not(all(target_os = "macos", feature = "macos-media")), allow(dead_code))]
     pub device_id: Option<String>,
     fake: Option<FakeMicrophone>,
 }
@@ -548,26 +548,26 @@ impl Shared {
 
     // Reports from a device backend's thread.
 
-    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    #[cfg_attr(not(all(target_os = "macos", feature = "macos-media")), allow(dead_code))]
     pub(crate) fn began(self: &Arc<Self>, attempt: Attempt) {
         self.apply(Event::Began { attempt });
         self.settle();
     }
 
-    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    #[cfg_attr(not(all(target_os = "macos", feature = "macos-media")), allow(dead_code))]
     pub(crate) fn failed(self: &Arc<Self>, attempt: Attempt, error: String) {
         self.apply(Event::Failed { attempt, error });
         self.settle();
     }
 
-    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    #[cfg_attr(not(all(target_os = "macos", feature = "macos-media")), allow(dead_code))]
     pub(crate) fn interrupted(self: &Arc<Self>, attempt: Attempt, reason: String, duration: f64) {
         self.apply(Event::Interrupted { attempt, reason, duration });
         self.settle();
     }
 
     /// A level from the device, published unless the recording moved on.
-    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    #[cfg_attr(not(all(target_os = "macos", feature = "macos-media")), allow(dead_code))]
     pub(crate) fn metered(self: &Arc<Self>, attempt: Attempt, level: Level) {
         self.apply(Event::Metered { attempt, level });
     }

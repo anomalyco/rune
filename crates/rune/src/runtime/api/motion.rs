@@ -257,6 +257,32 @@ impl<S: 'static> Runtime<S> {
         self.core_mut().invalidate_memos_by_prefix(prefix);
     }
 
+    /// Debug builds: configure stale-reuse verification for [`memo`](crate::memo) cache hits in
+    /// this runtime.
+    ///
+    /// Off by default unless `RUNE_VERIFY_MEMO` (or `RUNE_MEMO_AUDIT`) is set. When enabled, a
+    /// memo hit re-runs its closure in an isolated verification probe and compares the rebuilt
+    /// element tree against the reused subtree (ignoring closure pointer identity). Always a
+    /// no-op in release builds.
+    #[inline(always)]
+    pub fn verify_memos(&mut self, mode: crate::memo::MemoVerifyMode) {
+        self.core_mut().commit.memo.set_verify_mode(mode);
+    }
+
+    /// Debug builds: stale-[`memo`](crate::memo) reuse diagnostics recorded by this runtime while
+    /// memo verification is enabled. Always empty in release builds.
+    #[inline(always)]
+    pub fn stale_memo_reuses(&self) -> &[String] {
+        self.core().commit.memo.stale_reuses()
+    }
+
+    /// Debug builds: clears stale-[`memo`](crate::memo) reuse diagnostics recorded by this
+    /// runtime. No-op in release builds.
+    #[inline(always)]
+    pub fn clear_stale_memo_reuses(&mut self) {
+        self.core_mut().commit.memo.clear_stale_reuses();
+    }
+
     /// Takes and clears the pending clipboard write requested by a focused field or handler
     /// (`Tx::copy`), leaving `copy_request` empty.
     ///

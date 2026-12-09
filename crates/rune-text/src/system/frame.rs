@@ -74,7 +74,51 @@ impl TextSystem {
         self.sync_color_gauge();
         self.color_icons.release_images();
         self.animated_icons.release_slots();
-        self.outline_coords.clear();
+        self.outline_coords = Default::default();
+    }
+
+    /// Drops CPU glyph/icon mask storage (`Self::release_masks`) and frees all rest-retained
+    /// shaped layouts, paragraph/elision/run caches, per-face raster metrics, and scratch buffers
+    /// when a hidden window releases its GPU (`release_gpu_when_closed`). Preserves registered
+    /// fonts, family slots, smoothing mode, language, and script fallbacks so reopening rebuilds
+    /// cleanly.
+    #[doc(hidden)]
+    pub fn release_hidden(&mut self) {
+        self.release_masks();
+        self.shaped_epoch = self.shaped_epoch.wrapping_add(1);
+        self.has_unresolved_fallback = false;
+        self.layouts = Default::default();
+        self.shapes = Default::default();
+        self.superseded = Default::default();
+        self.elisions = Default::default();
+        self.runs = Default::default();
+        self.paragraphs = Default::default();
+        self.last_paragraphs = None;
+        self.last_diff = None;
+        self.line_scan = None;
+        self.ascii = Default::default();
+        self.tabular.release();
+        self.primary_traks = Default::default();
+        self.primary_axes = Default::default();
+        self.layout_ids = Default::default();
+        self.layout_cx = parley::LayoutContext::new();
+        self.cluster_scratch = Vec::new();
+        self.ink_spans = Vec::new();
+        self.coords_scratch = Vec::new();
+        self.family_stacks.clear();
+        self.paths = Default::default();
+        self.apple.release();
+        self.windows.trim(true);
+        self.trim_masks(true);
+        self.color_icons.trim();
+        self.animated_icons.trim(false);
+        self.dynamic_icons.trim();
+        if !self.isolated {
+            crate::fonts::system_fonts::blobs::trim_idle();
+            crate::fonts::system_fonts::rest_platform();
+        }
+        self.sync_fonts_gauge();
+        crate::measure::rest();
     }
 
     /// [`Self::begin_frame`] keeping the pages in `pinned_mask`. Returns when the window should

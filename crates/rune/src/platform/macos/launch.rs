@@ -83,18 +83,20 @@ impl Beside {
 /// so AppKit registers with Launch Services and the Dock before CoreGraphics/AppKit warm-up runs;
 /// `RUNE_LAUNCH_PARALLEL` opts bundled `.app` launches back into the parallel path unless
 /// `RUNE_LAUNCH_PLAIN` is set.
-pub(crate) fn begin(takes_activation: bool) -> Result<Beside, String> {
-    // Stay on the main thread by default (and always for bare executables, `RUNE_LAUNCH_PLAIN`,
-    // or non-graphic sessions like ssh/daemons): racing `NSApplication.shared` with background
-    // CoreGraphics/AppKit calls and `task_policy_set` can permanently break Dock communication
-    // on macOS 27 (generic icons on bare executables and "Application Not Responding" with
-    // missing `applicationDockMenu:` items on bundled `.app` apps).
+pub(crate) fn begin(takes_activation: bool, warm_launch: bool) -> Result<Beside, String> {
+    // Stay on the main thread by default (and always for bare executables, windowless/accessory
+    // launches, `RUNE_LAUNCH_PLAIN`, or non-graphic sessions like ssh/daemons): racing
+    // `NSApplication.shared` with background CoreGraphics/AppKit calls and `task_policy_set`
+    // can permanently break Dock communication on macOS 27 (generic icons on bare executables and
+    // "Application Not Responding" with missing `applicationDockMenu:` items on bundled `.app`
+    // apps), and eager SF Symbols / CoreText warm-up threads waste memory on windowless launches.
     let plain_env = std::env::var_os("RUNE_LAUNCH_PLAIN").is_some();
     let parallel_env = std::env::var_os("RUNE_LAUNCH_PARALLEL").is_some();
-    if !super::launch_policy::should_parallel_launch(
+    if !super::launch_policy::should_parallel_launch_for(
         crate::relaunch::bundled(),
         plain_env,
         parallel_env,
+        warm_launch,
     ) || !graphic_session()
     {
         return if window_server_session() { Ok(Beside { session: None }) } else { Err(NO_SESSION.into()) };
