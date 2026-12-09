@@ -1,7 +1,7 @@
 //! Colour in linear sRGB with straight alpha. Authored in OKLCH, animated in Oklab.
 
 pub use rune_motion::{srgb_decode, srgb_encode};
-use rune_motion::{linear_to_oklab, oklab_to_linear};
+use rune_motion::{linear_to_oklab, oklab_to_linear, premul_oklab_lanes, unpremul_oklab_lanes};
 
 #[derive(Clone, Copy, Debug, PartialEq, Default)]
 pub struct Color {
@@ -45,7 +45,7 @@ pub fn oklcha_mapped(l: f32, c: f32, h: f32, a: f32) -> Color {
         return Color { r: 0.0, g: 0.0, b: 0.0, a: alpha };
     }
     if c.is_nan() || c <= 0.0 || !h.is_finite() {
-        let [r, g, b] = oklab_to_linear_exact([l, 0.0, 0.0]).map(|x| x.clamp(0.0, 1.0));
+        let [r, g, b] = oklab_to_linear([l, 0.0, 0.0]).map(|x| x.clamp(0.0, 1.0));
         return Color { r, g, b, a: alpha };
     }
     let (s, co) = h.to_radians().sin_cos();
@@ -192,22 +192,6 @@ fn sanitize_non_finite_rgb(c: Color) -> Color {
     Color { r: clean(c.r), g: clean(c.g), b: clean(c.b), a: c.a }
 }
 
-/// OKLab `[L, a, b]` to unclamped linear sRGB `[r, g, b]` with an exact neutral-axis fast path.
-///
-/// The OKLab `M2⁻¹` matrix rows sum to `1` analytically, so any achromatic input (`a == 0.0 &&
-/// b == 0.0`) maps to `[L³, L³, L³]`. Evaluating that directly avoids 1-ULP `f32` accumulation
-/// drift (such as `L = 1.0` rounding the blue channel to `0.99999994`) and normalizes `-0.0` to
-/// `+0.0`.
-#[inline]
-fn oklab_to_linear_exact([ll, aa, bb]: [f32; 3]) -> [f32; 3] {
-    if aa == 0.0 && bb == 0.0 {
-        let y = ll * ll * ll;
-        let y = if y == 0.0 { 0.0 } else { y };
-        return [y, y, y];
-    }
-    oklab_to_linear([ll, aa, bb])
-}
-
 /// CSS Color 4 §13.2 binary-search OKLCH chroma-reduction gamut mapping from OKLab `[L, a, b]`
 /// into `target` (returned as linear sRGB; extended-range for [`TargetGamut::DisplayP3`]).
 fn map_oklab_to_gamut([l, a, b]: [f32; 3], target: TargetGamut) -> [f32; 3] {
@@ -220,7 +204,7 @@ fn map_oklab_to_gamut([l, a, b]: [f32; 3], target: TargetGamut) -> [f32; 3] {
     if l <= 0.0 {
         return [0.0, 0.0, 0.0];
     }
-    let achromatic = || oklab_to_linear_exact([l, 0.0, 0.0]).map(|x| x.clamp(0.0, 1.0));
+    let achromatic = || oklab_to_linear([l, 0.0, 0.0]).map(|x| x.clamp(0.0, 1.0));
     if !a.is_finite() || !b.is_finite() {
         return achromatic();
     }
@@ -234,7 +218,7 @@ fn map_oklab_to_gamut([l, a, b]: [f32; 3], target: TargetGamut) -> [f32; 3] {
     let chroma = scale * norm;
 
     if chroma <= GAMUT_MAP_MAX_CHROMA {
-        let rgb = oklab_to_linear_exact([l, a, b]);
+        let rgb = oklab_to_linear([l, a, b]);
         if target.contains_strict(rgb) {
             return rgb;
         }
@@ -255,7 +239,7 @@ fn map_oklab_to_gamut([l, a, b]: [f32; 3], target: TargetGamut) -> [f32; 3] {
             break;
         }
         let current = [l, mid * ua, mid * ub];
-        let rgb = oklab_to_linear_exact(current);
+        let rgb = oklab_to_linear(current);
         if low_in_gamut && target.contains_strict(rgb) {
             low = mid;
             best = rgb;
@@ -358,7 +342,7 @@ impl Color {
     /// OKLab `[L, a, b, alpha]` to linear sRGB `[0, 1]` by clamping out-of-gamut channels. For
     /// perceptual CSS Color 4 chroma-reduction gamut mapping, use [`Self::from_oklab_mapped`].
     pub fn from_oklab([ll, aa, bb, alpha]: [f32; 4]) -> Color {
-        let [r, g, b] = oklab_to_linear_exact([ll, aa, bb]).map(|c| c.clamp(0.0, 1.0));
+        let [r, g, b] = oklab_to_linear([ll, aa, bb]).map(|c| c.clamp(0.0, 1.0));
         Color { r, g, b, a: alpha.clamp(0.0, 1.0) }
     }
 
@@ -373,7 +357,7 @@ impl Color {
     /// OKLab `[L, a, b, alpha]` to extended-range linear sRGB without clamping RGB channels to
     /// `[0, 1]`, preserving wide-gamut colours (such as Display P3) for `App::wide_color(true)`.
     pub fn from_oklab_unclamped([ll, aa, bb, alpha]: [f32; 4]) -> Color {
-        let [r, g, b] = oklab_to_linear_exact([ll, aa, bb]);
+        let [r, g, b] = oklab_to_linear([ll, aa, bb]);
         Color { r, g, b, a: alpha.clamp(0.0, 1.0) }
     }
 
@@ -493,14 +477,13 @@ impl rune_motion::Animatable for Color {
     const LANES: usize = 4;
     fn write_lanes(&self, out: &mut [f32]) {
         let [l, a, b, al] = self.to_oklab();
-        out[..4].copy_from_slice(&[l * al, a * al, b * al, al]);
+        out[..4].copy_from_slice(&premul_oklab_lanes([l, a, b], al));
     }
     fn read_lanes(x: &[f32]) -> Self {
-        let al = x[3].clamp(0.0, 1.0);
-        if al <= 1e-6 {
-            return Color::TRANSPARENT;
+        match unpremul_oklab_lanes([x[0], x[1], x[2], x[3]]) {
+            Some(([l, a, b], al)) => Color::from_oklab([l, a, b, al]),
+            None => Color::TRANSPARENT,
         }
-        Color::from_oklab([x[0] / al, x[1] / al, x[2] / al, al])
     }
 }
 

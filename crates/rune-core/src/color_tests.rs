@@ -594,3 +594,113 @@ fn achromatic_oklch_and_oklab_have_exact_neutral_channels_across_hues() {
     assert_eq!(oklch(-0.5, 0.0, 90.0), Color::BLACK);
     assert_eq!(oklch_wide(-0.5, 0.0, 90.0), Color { r: -0.125, g: -0.125, b: -0.125, a: 1.0 });
 }
+
+#[test]
+fn linear_and_encoded_srgb_oklab_lanes_match_without_double_decode() {
+    use rune_motion::{Animatable, Color as MotionColor};
+
+    // Identical physical colour produces bit-identical premultiplied OKLab lanes.
+    let srgb_pairs: [([f32; 4], &str); 5] = [
+        ([0.5, 0.5, 0.5, 1.0], "mid gray"),
+        ([0.92, 0.28, 0.14, 1.0], "opaque non-neutral"),
+        ([0.18, 0.64, 0.88, 0.45], "semi-transparent non-neutral"),
+        ([0.73, 0.41, 0.62, 0.0], "zero alpha"),
+        ([0.0, 0.0, 0.0, 1.0], "black"),
+    ];
+    for ([r, g, b, a], label) in srgb_pairs {
+        let enc = MotionColor::rgba(r, g, b, a);
+        let lin = Color { r: srgb_decode(r), g: srgb_decode(g), b: srgb_decode(b), a };
+        let (mut enc_lanes, mut lin_lanes) = ([0.0_f32; 4], [0.0_f32; 4]);
+        enc.write_lanes(&mut enc_lanes);
+        lin.write_lanes(&mut lin_lanes);
+        assert_eq!(
+            enc_lanes.map(f32::to_bits),
+            lin_lanes.map(f32::to_bits),
+            "lane mismatch for {label}"
+        );
+    }
+
+    // `Color { r: 0.5, g: 0.5, b: 0.5, a: 1.0 }` is linear 0.5, NOT encoded sRGB 0.5 (~0.214 lin).
+    let raw_lin_half = Color { r: 0.5, g: 0.5, b: 0.5, a: 1.0 };
+    let enc_half = MotionColor::rgba(0.5, 0.5, 0.5, 1.0);
+    assert!(raw_lin_half.to_oklab()[0] > 0.79 && enc_half.to_oklab()[0] < 0.60);
+
+    // Non-neutral, semi-transparent, and alpha == 0 interpolation matches pre-unification math.
+    let cases = [
+        ([0.90_f32, 0.25, 0.15, 1.0], [0.10, 0.45, 0.95, 1.0], 0.35),
+        ([0.85, 0.55, 0.20, 0.8], [0.20, 0.75, 0.40, 0.3], 0.5),
+        ([0.70, 0.20, 0.80, 0.6], [0.10, 0.90, 0.30, 0.0], 0.5),
+        ([0.70, 0.20, 0.80, 0.0], [0.10, 0.90, 0.30, 0.0], 0.5),
+    ];
+    for ([r0, g0, b0, a0], [r1, g1, b1, a1], t) in cases {
+        let enc_a = MotionColor::rgba(r0, g0, b0, a0);
+        let enc_b = MotionColor::rgba(r1, g1, b1, a1);
+        let lin_a = Color { r: srgb_decode(r0), g: srgb_decode(g0), b: srgb_decode(b0), a: a0 };
+        let lin_b = Color { r: srgb_decode(r1), g: srgb_decode(g1), b: srgb_decode(b1), a: a1 };
+
+        let got_enc = enc_a.lerp(enc_b, t);
+        let got_lin = lin_a.lerp(lin_b, t);
+
+        // Reference premultiplied OKLab linear blend.
+        let lab0 = linear_to_oklab(lin_a.r, lin_a.g, lin_a.b);
+        let lab1 = linear_to_oklab(lin_b.r, lin_b.g, lin_b.b);
+        let mix_a = a0 + (a1 - a0) * t;
+        if mix_a <= 1e-6 {
+            assert_eq!(got_enc, MotionColor::TRANSPARENT);
+            assert_eq!(got_lin, Color::TRANSPARENT);
+        } else {
+            let mix_lab = [
+                (lab0[0] * a0 + (lab1[0] * a1 - lab0[0] * a0) * t) / mix_a,
+                (lab0[1] * a0 + (lab1[1] * a1 - lab0[1] * a0) * t) / mix_a,
+                (lab0[2] * a0 + (lab1[2] * a1 - lab0[2] * a0) * t) / mix_a,
+            ];
+            let want_lin = oklab_to_linear(mix_lab).map(|c| c.clamp(0.0, 1.0));
+            let want_enc = want_lin.map(srgb_encode);
+            assert_eq!([got_lin.r, got_lin.g, got_lin.b].map(f32::to_bits), want_lin.map(f32::to_bits));
+            assert_eq!(got_lin.a.to_bits(), mix_a.to_bits());
+            assert_eq!([got_enc.r, got_enc.g, got_enc.b].map(f32::to_bits), want_enc.map(f32::to_bits));
+            assert_eq!(got_enc.a.to_bits(), mix_a.to_bits());
+        }
+    }
+
+    // Alpha overshoot (> 1.0) during spring fade-in recovers original chromaticity and lightness.
+    let base = Color { r: 0.4, g: 0.2, b: 0.7, a: 1.0 };
+    let lab = base.to_oklab();
+    let overshot = Color::read_lanes(&[lab[0] * 1.2, lab[1] * 1.2, lab[2] * 1.2, 1.2]);
+    assert_eq!(overshot.a, 1.0);
+    assert!((overshot.r - base.r).abs() < 1e-5);
+    assert!((overshot.g - base.g).abs() < 1e-5);
+    assert!((overshot.b - base.b).abs() < 1e-5);
+}
+
+#[test]
+fn wide_gamut_and_extended_neutral_round_trip_and_size_invariants() {
+    assert_eq!(std::mem::size_of::<Color>(), 16);
+    assert_eq!(std::mem::size_of::<rune_motion::Color>(), 16);
+    #[cfg(target_pointer_width = "64")]
+    assert_eq!(std::mem::size_of::<crate::Gradient>(), 32);
+
+    // Extended-range wide-gamut colours (Display P3 primaries, high-chroma OKLCH, negative/HDR).
+    let wide_samples = [
+        Color::p3(1.0, 0.0, 0.0),
+        Color::p3(0.0, 1.0, 0.0),
+        Color::p3(0.0, 0.0, 1.0),
+        oklch_wide(0.72, 0.31, 145.0),
+        Color { r: 1.8, g: -0.15, b: 2.2, a: 0.75 },
+        Color { r: 1.5, g: 1.5, b: 1.5, a: 1.0 },
+        Color { r: -0.25, g: -0.25, b: -0.25, a: 0.5 },
+        Color { r: -0.0, g: -0.0, b: -0.0, a: 1.0 },
+        Color { r: 0.0, g: 0.0, b: 0.0, a: 1.0 },
+    ];
+    for c in wide_samples {
+        let lab = c.to_oklab();
+        let back = Color::from_oklab_unclamped(lab);
+        assert!((back.r - c.r).abs() < 1e-4, "r clipped/drifted: {c:?} -> {back:?}");
+        assert!((back.g - c.g).abs() < 1e-4, "g clipped/drifted: {c:?} -> {back:?}");
+        assert!((back.b - c.b).abs() < 1e-4, "b clipped/drifted: {c:?} -> {back:?}");
+        assert_eq!(back.a, c.a);
+        if c.r == 0.0 && c.g == 0.0 && c.b == 0.0 {
+            assert!(!back.r.is_sign_negative() && !back.g.is_sign_negative() && !back.b.is_sign_negative());
+        }
+    }
+}

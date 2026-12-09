@@ -146,8 +146,10 @@ pub use value::Transform;
 pub use value::Vec2;
 pub use value::linear_to_oklab;
 pub use value::oklab_to_linear;
+pub use value::premul_oklab_lanes;
 pub use value::srgb_decode;
 pub use value::srgb_encode;
+pub use value::unpremul_oklab_lanes;
 
 /// Everything an animation call site needs.
 pub mod prelude {
