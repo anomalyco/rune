@@ -476,7 +476,7 @@ fn gpu_vs_clip_image_fast_and_backdrop_composite_preserve_interior_bits_and_drop
 
         let clipped_insts = make_img(clip, round_fade);
         let unclipped_insts = make_img(NO_CLIP, [0; 4]);
-        renderer.pinned_building = None;
+        renderer.pinned_building.cancel_and_join();
         renderer.pinned = Some(Vec::new());
         let uber_clipped = draw_once(&mut renderer, &mut text, &clipped_insts);
 
