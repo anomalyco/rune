@@ -307,11 +307,18 @@ impl DiffState {
         prepared: PreparedDiff,
         shared: Option<&SharedFileDiffs>,
     ) -> Option<Vec<FileDiff>> {
-        let reuse = shared.filter(|e| e.as_slice() == prepared.files.as_slice()).or_else(|| {
-            (!self.files.is_empty() && self.files.as_slice() == prepared.files.as_slice()).then_some(&self.files)
-        });
+        let reuse = (!prepared.files.is_empty())
+            .then(|| {
+                shared.filter(|e| e.as_slice() == prepared.files.as_slice()).or_else(|| {
+                    (!self.files.is_empty()
+                        && shared.is_none_or(|e| !Rc::ptr_eq(e, &self.files))
+                        && self.files.as_slice() == prepared.files.as_slice())
+                    .then_some(&self.files)
+                })
+            })
+            .flatten();
         let (next_files, discarded_prepared) = match reuse {
-            Some(existing) => (Rc::clone(existing), (!prepared.files.is_empty()).then_some(prepared.files)),
+            Some(existing) => (Rc::clone(existing), Some(prepared.files)),
             None if prepared.files.is_empty() => (empty_shared_files(), None),
             None => (Rc::new(prepared.files), None),
         };
@@ -329,7 +336,13 @@ impl DiffState {
         self.rev = self.rev.wrapping_add(1);
         self.edit = None;
         self.reset_transient(prepared.visible);
-        discarded_prepared.or(discarded_old)
+        match (discarded_prepared, discarded_old) {
+            (Some(mut a), Some(b)) => {
+                a.extend(b);
+                Some(a)
+            }
+            (a, b) => a.or(b),
+        }
     }
 
     /// Resolves `(file, side, line)` via O(log R) binary search for monotonic files and backward

@@ -24,6 +24,9 @@ impl DiffState {
     /// Scroll to `file`'s line `at`, opening the range it's in if it's hidden, and put it
     /// below the header.
     pub fn scroll_to_line(&mut self, file: usize, at: LineRef, tx: &mut Tx) {
+        if self.only.is_some_and(|o| o != file) {
+            return;
+        }
         if self.collapsed(file) {
             self.set_collapsed(file, false);
         }
@@ -62,6 +65,9 @@ impl DiffState {
 
     /// Scroll to the next (or previous) file's header.
     pub fn next_file(&mut self, forward: bool, tx: &mut Tx) -> bool {
+        if self.only.is_some() {
+            return false;
+        }
         let Some(&row) = self.rows.get(self.position() as usize) else { return false };
         let at = row.file();
         let target = if forward { at + 1 } else { at.wrapping_sub(1) };
@@ -160,21 +166,25 @@ impl DiffState {
         self.header_h.set(h.and_then(|v| v.is_finite().then_some(if v > 0.0 { v } else { 0.0 })));
     }
 
+    pub(crate) fn set_sticky_enabled(&self, enabled: bool) {
+        self.sticky_enabled.set(enabled);
+    }
+
     pub(crate) fn set_text_scale(&self, s: f32) {
         self.text_scale.set(s);
     }
 
-    pub(crate) fn set_view_scope(&self, root: &str, scroll_path: &str) {
+    pub(crate) fn set_view_scope(&self, root: &str, rows_parent: &str) {
         let mut scope = self.view_scope.borrow_mut();
         if scope.root != root {
             scope.root.clear();
             scope.root.push_str(root);
         }
-        let want_rows_len = scroll_path.len() + "/rows".len();
-        if scope.rows.len() != want_rows_len || !scope.rows.starts_with(scroll_path) || !scope.rows.ends_with("/rows") {
+        let want_rows_len = rows_parent.len() + "/rows".len();
+        if scope.rows.len() != want_rows_len || !scope.rows.starts_with(rows_parent) || !scope.rows.ends_with("/rows") {
             scope.rows.clear();
             scope.rows.reserve(want_rows_len);
-            scope.rows.push_str(scroll_path);
+            scope.rows.push_str(rows_parent);
             scope.rows.push_str("/rows");
         }
     }
@@ -222,7 +232,8 @@ impl DiffState {
     /// The visible file's header has scrolled above the viewport's top, so a copy of it sticks
     /// there.
     pub(crate) fn sticky(&self) -> Option<usize> {
-        if self.files.is_empty() || self.visible_rows.is_empty() || self.header_h() <= 0.0 {
+        if !self.sticky_enabled.get() || self.files.is_empty() || self.visible_rows.is_empty() || self.header_h() <= 0.0
+        {
             return None;
         }
         let f = self.visible;
@@ -272,13 +283,15 @@ impl DiffState {
         if top >= self.rows.len() {
             return;
         }
-        let mut room = 0.0;
-        while top > 0 && room < self.header_h() {
-            if matches!(self.rows[top], Row::File(_)) {
-                break;
+        if self.sticky_enabled.get() {
+            let mut room = 0.0;
+            while top > 0 && room < self.header_h() {
+                if matches!(self.rows[top], Row::File(_)) {
+                    break;
+                }
+                top -= 1;
+                room += self.estimate(top);
             }
-            top -= 1;
-            room += self.estimate(top);
         }
         self.reveal_at_top(top as u32, tx);
     }
