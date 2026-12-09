@@ -96,14 +96,17 @@ pub struct QueuedFill {
 }
 
 impl Atlas {
-    /// Room for a `w`×`h` mask the GPU fills, with zeros in the CPU copy under it so a later row
-    /// upload doesn't bring back an older mask; queued for the renderer.
+    /// Room for a `w`×`h` mask the GPU fills, zeroing any already-allocated CPU shadow rows
+    /// under it without growing `page.data` on GPU-filled glyphs; queued for the renderer.
     pub(crate) fn reserve(&mut self, key: GlyphKey, w: u32, h: u32, left: i32, top: i32, fill: Fill) -> Option<AtlasGlyph> {
-        let (page, ax, ay) = self.alloc(w, h)?;
+        let (page, ax, ay) = self.place(w, h)?;
         let data = if page == 0 { &mut self.data } else { &mut self.pages[page - 1].data };
-        for row in ay - 1..ay + h + 1 {
-            let line = row as usize * ATLAS_SIZE as usize;
-            data[line + ax as usize - 1..line + (ax + w + 1) as usize].fill(0);
+        if !data.is_empty() {
+            let max_row = (data.len() / ATLAS_SIZE as usize) as u32;
+            for row in (ay - 1)..(ay + h + 1).min(max_row) {
+                let line = row as usize * ATLAS_SIZE as usize;
+                data[line + ax as usize - 1..line + (ax + w + 1) as usize].fill(0);
+            }
         }
         self.rasterized += 1;
         self.touch(page as u16, w * h);
@@ -122,11 +125,16 @@ impl Atlas {
         self.fills[page].push(key);
     }
 
+    #[inline]
+    pub(super) fn bump_upload_gen(&mut self) {
+        self.upload_gen = self.upload_gen.wrapping_add(1).max(1);
+    }
+
     /// Steps every entry on `page` with `event`, queueing those it asks to. Only a mask filled
     /// from its outline steps, so with none in the atlas the entries aren't visited.
     #[doc(hidden)]
     pub fn rows_uploaded(&mut self, page: usize, rows: (u32, u32)) {
-        self.upload_gen = self.upload_gen.wrapping_add(1).max(1);
+        self.bump_upload_gen();
         if !self.outline_fills { return; }
         let event = ResidencyEvent::RowsUploaded { page: page as u16, rows };
         let mut queued = Vec::new();
@@ -254,28 +262,40 @@ impl Atlas {
         {
             return self.fill_grayscale_mask(&fill, [g.x, g.y], g.w, g.h, g.lcd, w, need, out);
         }
-        let data = self.page_data(page)?;
-        let stride = ATLAS_SIZE as usize;
         let src_w = if quad.lcd { w.checked_mul(3)? } else { w };
         if ux.checked_add(src_w)? > ATLAS_SIZE {
             return None;
         }
-        let end_row = (uy.checked_add(h)? as usize).checked_mul(stride)?;
-        if end_row > data.len() {
-            return None;
+        if let Some(data) = self.page_data(page).filter(|d| !d.is_empty()) {
+            let stride = ATLAS_SIZE as usize;
+            let end_row = (uy.checked_add(h)? as usize).checked_mul(stride)?;
+            if end_row > data.len() {
+                return None;
+            }
+            out.clear();
+            out.reserve(need);
+            for row in 0..h {
+                let base = (uy + row) as usize * stride + ux as usize;
+                if quad.lcd {
+                    for x in 0..w as usize {
+                        let p = base + x * 3;
+                        out.push(((u16::from(data[p]) + u16::from(data[p + 1]) + u16::from(data[p + 2]) + 1) / 3) as u8);
+                    }
+                } else {
+                    out.extend_from_slice(&data[base..base + w as usize]);
+                }
+            }
+            return Some((w, h));
         }
+        let raw = self.sparse(page)?.find_mask(ux, uy, src_w, h)?;
         out.clear();
         out.reserve(need);
-        for row in 0..h {
-            let base = (uy + row) as usize * stride + ux as usize;
-            if quad.lcd {
-                for x in 0..w as usize {
-                    let p = base + x * 3;
-                    out.push(((u16::from(data[p]) + u16::from(data[p + 1]) + u16::from(data[p + 2]) + 1) / 3) as u8);
-                }
-            } else {
-                out.extend_from_slice(&data[base..base + w as usize]);
+        if quad.lcd {
+            for px in raw.as_chunks::<3>().0 {
+                out.push(((u16::from(px[0]) + u16::from(px[1]) + u16::from(px[2]) + 1) / 3) as u8);
             }
+        } else {
+            out.extend_from_slice(raw);
         }
         Some((w, h))
     }

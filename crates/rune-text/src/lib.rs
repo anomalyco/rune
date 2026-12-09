@@ -45,6 +45,8 @@ mod whitespace;
 
 pub use atlas::ATLAS_SIZE;
 pub use atlas::Atlas;
+#[doc(hidden)]
+pub use atlas::AtlasBacking;
 pub use atlas::AtlasPage;
 pub use atlas::GlyphQuad;
 #[doc(hidden)]

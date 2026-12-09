@@ -10,7 +10,7 @@
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use crate::text::{ATLAS_SIZE, Atlas, QueuedFill, outline};
+use crate::text::{Atlas, QueuedFill, outline};
 
 /// Tells the text system its masks will be filled from outlines, as a Windfoil renderer's
 /// `attach_text` does, so the first frame's glyphs queue fills for [`fill_masks`] instead of
@@ -68,16 +68,7 @@ pub(super) fn fill_with<E: super::raster::Exec>(atlas: &mut Atlas, exec: &dyn Fn
     for (group, masks) in groups.iter().zip(done) {
         for (&i, mask) in group.iter().zip(masks.into_inner().unwrap_or_else(|e| e.into_inner())) {
             let (page, q) = &fills[i as usize];
-            let data = if *page == 0 { &mut atlas.data } else {
-                let Some(p) = atlas.pages.get_mut(page - 1) else { continue };
-                &mut p.data
-            };
-            let [x, y, w, h] = q.rect;
-            for row in 0..h {
-                let at = ((y + row) * ATLAS_SIZE + x) as usize;
-                data[at..at + w as usize].copy_from_slice(&mask[(row * w) as usize..((row + 1) * w) as usize]);
-            }
-            atlas.mark_dirty_rect(*page, (x - 1, y - 1, x + w + 1, y + h + 1));
+            atlas.write_cpu_fill(*page, q.rect, &mask);
         }
     }
     let end = crate::time::now();

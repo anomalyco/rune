@@ -696,6 +696,7 @@ pub(crate) fn rebuild_renderer_core(device: &wgpu::Device, renderer: &mut Render
 #[cfg_attr(not(any(test, target_os = "windows", target_os = "linux", target_arch = "wasm32")), allow(dead_code))]
 pub(crate) fn cpu_takes_atlases_back(rt: &mut RuntimeCore) {
     let atlas = &mut rt.text.atlas;
+    atlas.set_backing(crate::text::AtlasBacking::Cpu);
     crate::render::cpu_boot::attach_text(atlas);
     let had_caches = !atlas.resident_caches.is_empty();
     atlas.refill_gpu_masks();

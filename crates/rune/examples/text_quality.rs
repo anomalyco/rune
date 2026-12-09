@@ -273,9 +273,12 @@ fn main() {
         for p in raw.as_chunks_mut::<4>().0 {
             p[3] = 255;
         }
+        let pages: Vec<Vec<u8>> = (0..text.atlas.page_count())
+            .map(|p| text.atlas.read_page_alpha(p))
+            .collect();
         for q in &quads {
             let uv = q.atlas_uv();
-            let data = text.atlas.page_data(q.atlas_page()).unwrap();
+            let data = &pages[q.atlas_page()];
             for y in 0..q.rect[3] as u32 {
                 for x in 0..q.rect[2] as u32 {
                     let dx = q.rect[0] as u32 + x;
