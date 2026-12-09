@@ -186,7 +186,7 @@ fn clear_for_park_drops_surface_textures_while_preserving_renderer_for_reopen() 
     let prime_target = Offscreen::new(&gpu.device, 16, 16);
     let mut prime_enc = gpu.device.create_command_encoder(&Default::default());
     renderer.draw(&mut prime_enc, &prime_target.view, [0.0; 4]);
-    let _ = renderer.damage_drawn();
+    assert_eq!(renderer.damage_drawn(), Ok(crate::render::KeptDraw::Whole));
     renderer.submit(&gpu.queue, prime_enc);
     renderer.arm_damage(&gpu.device, &gpu.queue, &[[0, 0, 16, 16]], [0.0; 4], (16, 16), OFFSCREEN_FORMAT, true);
     assert!(renderer.has_images());

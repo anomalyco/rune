@@ -55,7 +55,7 @@ fn retained_state_machine_requires_two_consecutive_matching_frames_before_alloca
 fn sparse_boot_and_whole_frame_bursts_never_allocate_retained_damage_texture() {
     let Some(gpu) = Gpu::test_headless() else { return };
     fn view(phase: &u8, _: &mut Cx<u8>) -> El {
-        let color = if *phase % 2 == 0 {
+        let color = if (*phase).is_multiple_of(2) {
             Color { r: 0.2, g: 0.6, b: 0.9, a: 1.0 }
         } else {
             Color { r: 0.9, g: 0.3, b: 0.2, a: 1.0 }
