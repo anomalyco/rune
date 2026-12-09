@@ -1442,3 +1442,140 @@ module.exports = {
         })
         .expect("with_ctx");
 }
+
+/// Multiple VMs booting from the shared prelude `BootImage` stay completely isolated:
+/// prototype/global mutations, timers, `console` host hooks, and disposal `AbortSignal`s in one
+/// VM never leak into another, and the one-shot `__rune_prelude_bind` hook is cleared before user
+/// code runs.
+#[test]
+fn prelude_boot_image_isolates_globals_prototypes_timers_logs_and_dispose() {
+    let src = r#"
+let fired = 0;
+let disposed = false;
+task.signal.addEventListener("abort", () => {
+    disposed = true;
+});
+
+module.exports = {
+    pollute() {
+        AbortController.prototype.foo = 1;
+        AbortSignal.prototype.bar = 2;
+        task.leaked = 3;
+        console.leaked = 4;
+        const c = new AbortController();
+        c.abort("vm1-abort");
+        console.log("from-vm1");
+        const id = setTimeout(() => {
+            fired += 1;
+        }, 50);
+        return { id, aborted: c.signal.aborted, bindType: typeof __rune_prelude_bind };
+    },
+    inspect(foreignTimerId) {
+        // Attempt to clear VM 1's timer ID inside VM 2 (must not affect VM 1).
+        clearTimeout(foreignTimerId);
+        console.log("from-vm2");
+        const id = setTimeout(() => {
+            fired += 10;
+        }, 50);
+        const c = new AbortController();
+        return {
+            ctrlProtoFoo: typeof AbortController.prototype.foo,
+            sigProtoBar: typeof AbortSignal.prototype.bar,
+            taskLeaked: typeof task.leaked,
+            consoleLeaked: typeof console.leaked,
+            bindType: typeof __rune_prelude_bind,
+            freshAborted: c.signal.aborted,
+            disposeAborted: task.signal.aborted,
+            id,
+        };
+    },
+    state() {
+        return { fired, disposed, disposeAborted: task.signal.aborted };
+    },
+};
+"#;
+
+    // Boot two VMs with distinct Limits so both share the underlying BootImage cache.
+    let vm1 = Script::with_options(
+        "boot_iso_1",
+        Sources::single(src),
+        ScriptOptions::new()
+            .memory_limit(16 * 1024 * 1024)
+            .time_limit(std::time::Duration::from_millis(200)),
+    );
+    let vm2 = Script::with_options(
+        "boot_iso_2",
+        Sources::single(src),
+        ScriptOptions::new()
+            .memory_limit(32 * 1024 * 1024)
+            .time_limit(std::time::Duration::from_millis(300)),
+    );
+    assert!(vm1.error().is_none(), "vm1 start: {:?}", vm1.error());
+    assert!(vm2.error().is_none(), "vm2 start: {:?}", vm2.error());
+
+    let p1 = vm1.query("pollute", []).expect("vm1 pollute");
+    let vm1_timer = p1.get("id").as_i64().expect("vm1 timer id");
+    assert_eq!(p1.get("aborted"), &Data::Bool(true));
+    assert_eq!(p1.get("bindType").as_str(), Some("undefined"));
+
+    let p2 = vm2
+        .query("inspect", [Data::from(vm1_timer)])
+        .expect("vm2 inspect");
+    assert_eq!(p2.get("ctrlProtoFoo").as_str(), Some("undefined"));
+    assert_eq!(p2.get("sigProtoBar").as_str(), Some("undefined"));
+    assert_eq!(p2.get("taskLeaked").as_str(), Some("undefined"));
+    assert_eq!(p2.get("consoleLeaked").as_str(), Some("undefined"));
+    assert_eq!(p2.get("bindType").as_str(), Some("undefined"));
+    assert_eq!(p2.get("freshAborted"), &Data::Bool(false));
+    assert_eq!(p2.get("disposeAborted"), &Data::Bool(false));
+    // Independent `nextTimerId` cell per VM starts at the same TIMER_ID_BASE.
+    assert_eq!(p2.get("id").as_i64(), Some(vm1_timer));
+
+    // Per-VM console bridge isolation: each VM receives only its own log lines.
+    assert!(
+        vm1.log().iter().any(|l| l.message == "from-vm1")
+            && !vm1.log().iter().any(|l| l.message == "from-vm2"),
+        "vm1 logs leaked: {:?}",
+        vm1.log()
+    );
+    assert!(
+        vm2.log().iter().any(|l| l.message == "from-vm2")
+            && !vm2.log().iter().any(|l| l.message == "from-vm1"),
+        "vm2 logs leaked: {:?}",
+        vm2.log()
+    );
+
+    // Advance VM 1 past 50 ms: VM 2's clearTimeout(vm1_timer) must not have cancelled VM 1's timer.
+    let mut rt1 = Runtime::new(
+        vm1,
+        |_: &Script, _: &mut Cx<Script>| rune::el(),
+        (100.0, 100.0),
+        Env::new(true, 1.0),
+    );
+    rt1.poll = Some(|s, now, tx| s.poll(now, tx));
+    rt1.frame(0.0);
+    rt1.frame(0.1);
+    let st1 = rt1.state.query("state", []).expect("vm1 state");
+    assert_eq!(st1.get("fired").as_i64(), Some(1));
+
+    // Reloading VM 1 aborts VM 1's disposal signal without touching VM 2.
+    let _ = rt1.state.reload(Sources::single("module.exports = {};"));
+    let st2_before = vm2.query("state", []).expect("vm2 state before poll");
+    assert_eq!(st2_before.get("fired").as_i64(), Some(0));
+    assert_eq!(st2_before.get("disposed"), &Data::Bool(false));
+    assert_eq!(st2_before.get("disposeAborted"), &Data::Bool(false));
+
+    // Advance VM 2 past 50 ms: VM 2's own timer fires independently.
+    let mut rt2 = Runtime::new(
+        vm2,
+        |_: &Script, _: &mut Cx<Script>| rune::el(),
+        (100.0, 100.0),
+        Env::new(true, 1.0),
+    );
+    rt2.poll = Some(|s, now, tx| s.poll(now, tx));
+    rt2.frame(0.0);
+    rt2.frame(0.1);
+    let st2 = rt2.state.query("state", []).expect("vm2 state");
+    assert_eq!(st2.get("fired").as_i64(), Some(10));
+    assert_eq!(st2.get("disposeAborted"), &Data::Bool(false));
+}

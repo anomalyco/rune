@@ -1,8 +1,10 @@
-// Runs once in every VM before user code executes.
+// Runs once per process inside PsychoScript's shared `Runtime::boot_modules` `BootImage`.
 // Captures JS intrinsics at bootstrap, builds global `task`, `console`, standard JS timers
 // (`setTimeout`, `clearTimeout`, `setInterval`, `clearInterval`), and WHATWG `AbortController` /
-// `AbortSignal`, and returns helpers for signals, disposal, and async Promises.
-return (function(host) {
+// `AbortSignal`, and exposes a one-shot `__rune_prelude_bind(host)` hook that binds the per-VM
+// host bridge and returns internal helpers for signals, disposal, JSX, and async Promises.
+return (function() {
+  let host = null;
   const PromiseCtor = Promise;
   const ErrorCtor = Error;
   const TypeErrorCtor = TypeError;
@@ -740,6 +742,24 @@ return (function(host) {
     error(...args) { host.log(2, args); },
   };
 
+  function bindHost(h) {
+    if (host !== null) return undefined;
+    host = h;
+    return {
+      disposeSignal: disposePair.signal,
+      abortDispose(reason) {
+        disposePair.trigger(
+          reason !== undefined ? makeNamedError("AbortError", StringCtor(reason)) : undefined
+        );
+      },
+      signal() { return makeSignal(false); },
+      scriptSignal() { return makeSignal(true).signal; },
+      asyncFn: makeAsync,
+      makeJsx,
+      runTask(fn, ...args) { return runCatching(fn, args); },
+    };
+  }
+
   return {
     task,
     console: consoleObj,
@@ -749,16 +769,6 @@ return (function(host) {
     clearInterval: clearTimerFn,
     AbortController: AbortControllerCtor,
     AbortSignal: AbortSignalCtor,
-    disposeSignal: disposePair.signal,
-    abortDispose(reason) {
-      disposePair.trigger(
-        reason !== undefined ? makeNamedError("AbortError", StringCtor(reason)) : undefined
-      );
-    },
-    signal() { return makeSignal(false); },
-    scriptSignal() { return makeSignal(true).signal; },
-    asyncFn: makeAsync,
-    makeJsx,
-    runTask(fn, ...args) { return runCatching(fn, args); },
+    __rune_prelude_bind: bindHost,
   };
-});
+})();
