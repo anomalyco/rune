@@ -126,7 +126,7 @@ fn fallback_handles_empty_and_nul_byte_strings() {
     assert_eq!(fallback::compare("\0", "a", None), Ordering::Less);
     assert_eq!(fallback::compare("a\0b", "a\0c", None), Ordering::Less);
     assert_eq!(fallback::compare("a\0", "a", None), Ordering::Greater);
-    assert_eq!(fallback::compare("a\02", "a\010", None), Ordering::Less);
+    assert_eq!(fallback::compare("a\x002", "a\x0010", None), Ordering::Less);
 }
 
 #[test]
@@ -235,7 +235,7 @@ fn locale_tag_helpers_parse_and_sanitize() {
     assert!(tr.contains(&b"tr_TR.utf8\0".to_vec()));
     let de_at = fallback::posix_locale_candidates("de-AT");
     assert_eq!(de_at[0], b"de_AT.UTF-8\0");
-    assert!(de_at.contains(&b"de_DE.UTF-8\0"));
+    assert!(de_at.contains(&b"de_DE.UTF-8\0".to_vec()));
     assert!(fallback::posix_locale_candidates("123").is_empty());
 
     let mut folded = Vec::new();
