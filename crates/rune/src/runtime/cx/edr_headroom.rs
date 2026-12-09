@@ -140,7 +140,7 @@ impl EdrHeadroom {
     /// Derives [`EdrHeadroom`] from a [`wgpu::DisplayHdrInfo`] snapshot (Apple `headroom` when
     /// populated, or Windows DXGI `max_nits / sdr_white_nits` when HDR output is active). Returns
     /// `None` when the backend reported no usable HDR or SDR signal.
-    #[cfg_attr(not(any(test, target_os = "windows")), allow(dead_code))]
+    #[cfg_attr(all(not(test), any(target_arch = "wasm32", target_os = "macos")), allow(dead_code))]
     pub(crate) fn from_display_hdr_info(info: &wgpu::DisplayHdrInfo) -> Option<Self> {
         if let Some(h) = info.headroom
             && (h.current.is_some() || h.potential.is_some() || h.reference.is_some())

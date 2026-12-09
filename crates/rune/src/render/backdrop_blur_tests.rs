@@ -63,6 +63,19 @@ fn unbatched_passes(inputs: &[PreparedInput]) -> usize {
 }
 
 #[test]
+fn jimenez_down13_conserves_energy_and_preserves_extended_range() {
+    let hot = [6.0, -0.25, 0.125, 0.5];
+    let zero = [0.0; 4];
+    // Constant field preserves extended > 1.0 highlights, negative wide-gamut channels, and alpha.
+    assert_eq!(super::jimenez_down13([hot; 13]), hot);
+    // Four inner taps (d, e, i, j) carry total weight 4 * 0.125 = 0.5 without clamping.
+    let mixed = super::jimenez_down13([
+        zero, zero, zero, hot, hot, zero, zero, zero, hot, hot, zero, zero, zero,
+    ]);
+    assert_eq!(mixed, [3.0, -0.125, 0.0625, 0.25]);
+}
+
+#[test]
 fn levels_cover_the_range_continuously() {
     let top = SIGMAS.len() - 1;
     assert_eq!(levels(0.0, top), (1, 0.0));

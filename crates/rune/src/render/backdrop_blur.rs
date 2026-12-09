@@ -36,6 +36,30 @@ pub(in crate::render) const STEP: u32 = 1 << (MIPS - 1);
 /// filters' line spread; each level doubles it, and a crossfade mixes variances linearly.
 pub(in crate::render) const SIGMAS: [f32; MIPS as usize] = [1.58, 4.53, 9.62, 19.51, 39.15, 78.36, 156.2];
 
+/// Jimenez 13-tap downsample kernel (`backdrop_blur.wgsl::fs_down`), summing with the canonical
+/// weights derived into `rune_paint::shader_consts` and preserving negative wide-gamut and
+/// `> 1.0` extended-range float channels without clamping.
+///
+/// Tap order `[a, b, c, d, e, f, g, h, i, j, k, l, m]`:
+/// - Row `-2`: `a (-2,-2)`, `b (0,-2)`, `c (+2,-2)`
+/// - Row `-1`: `d (-1,-1)`, `e (+1,-1)`
+/// - Row `0`:  `f (-2, 0)`, `g (0, 0)`, `h (+2, 0)`
+/// - Row `+1`: `i (-1,+1)`, `j (+1,+1)`
+/// - Row `+2`: `k (-2,+2)`, `l (0,+2)`, `m (+2,+2)`
+#[inline]
+pub(in crate::render) fn jimenez_down13(taps: [[f32; 4]; 13]) -> [f32; 4] {
+    let [a, b, c, d, e, f, g, h, i, j, k, l, m] = taps;
+    let inner = shader_consts::BACKDROP_DOWN_INNER_WEIGHT;
+    let outer = shader_consts::BACKDROP_DOWN_OUTER_WEIGHT;
+    std::array::from_fn(|ch| {
+        (d[ch] + e[ch] + i[ch] + j[ch]) * inner
+            + (a[ch] + b[ch] + g[ch] + f[ch]) * outer
+            + (b[ch] + c[ch] + h[ch] + g[ch]) * outer
+            + (f[ch] + g[ch] + l[ch] + k[ch]) * outer
+            + (g[ch] + h[ch] + m[ch] + l[ch]) * outer
+    })
+}
+
 /// The down and up passes' shader (`backdrop_blur.wgsl`).
 pub(crate) const BLUR_WGSL: &str = super::uber_wgsl::BACKDROP_BLUR;
 
@@ -214,6 +238,7 @@ impl BackdropBlur {
     pub(super) fn drop_pyramid(&mut self) {
         self.pyramid = None;
         self.pyramid_retention = pass::BackdropRetention::Active;
+        self.records = Vec::new();
         self.inputs = Vec::new();
         self.surface_positions = Vec::new();
         self.batches = Vec::new();
