@@ -12,16 +12,17 @@ use serde_json::{Value, json};
 use crate::a11y::actions::resolve_custom_action_ids;
 use crate::a11y::tree::element_id;
 use crate::rewind::capture::{
-    CaptureIdTable, PrivacyPolicy, SemanticDelta, SemanticSnapshot, diff_semantic_snapshots,
-    semantic_delta_to_json, semantic_node_to_json, snapshot_semantic_core,
+    CaptureIdTable, PrivacyPolicy, SemanticDelta, SemanticNode, SemanticSnapshot,
+    diff_semantic_snapshots, sanitize_delta_for_policy, semantic_delta_to_json,
+    semantic_node_to_json, snapshot_semantic_core,
 };
-use crate::runtime::RuntimeCore;
+use crate::runtime::{HashSet, RuntimeCore};
 
 use super::protocol::{ActionTarget, SemanticAction};
 
 /// Maximum number of retained semantic snapshots per window for `tree.diff`.
 pub(crate) const MAX_HISTORY_SNAPSHOTS: usize = 32;
-/// Approximate byte ceiling for retained semantic snapshots per window (2 MiB).
+/// Combined approximate byte ceiling for retained snapshots, deltas, allowlists, and ID map (2 MiB).
 pub(crate) const MAX_HISTORY_BYTES: usize = 2 * 1024 * 1024;
 /// Maximum retained incremental deltas for `capture.save`.
 pub(crate) const MAX_RETAINED_DELTAS: usize = 32;
@@ -29,8 +30,10 @@ pub(crate) const MAX_RETAINED_DELTAS: usize = 32;
 /// Failure mode for revision-fenced semantic action dispatch.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum ActionDispatchError {
-    /// Caller's `revision` does not match the runtime's current semantic tree revision.
+    /// Caller's `revision` does not match the runtime's current committed semantic tree revision.
     StaleRevision { requested: u64, current: u64 },
+    /// Runtime has uncommitted mutations, pending relayout, or queued input/actions at `current`.
+    StalePending { current: u64 },
     /// Target element was not found or declined the requested accessibility action.
     Rejected(String),
 }
@@ -51,21 +54,56 @@ struct StoredSnapshot {
     approx_bytes: usize,
 }
 
-fn estimate_snapshot_bytes(s: &SemanticSnapshot) -> usize {
-    let base = std::mem::size_of::<SemanticSnapshot>();
-    let nodes: usize = s
-        .nodes
-        .iter()
-        .map(|n| {
-            std::mem::size_of::<crate::rewind::capture::SemanticNode>()
-                + n.role.len()
-                + n.static_name.as_ref().map_or(0, String::len)
-        })
-        .sum();
-    base.saturating_add(nodes)
+struct StoredDelta {
+    policy_mode: PrivacyPolicy,
+    delta: SemanticDelta,
+    approx_bytes: usize,
 }
 
-/// Per-window bounded semantic snapshot ring stored inside [`super::HostInspectState`].
+fn estimate_node_bytes(n: &SemanticNode) -> usize {
+    std::mem::size_of::<SemanticNode>()
+        .saturating_add(n.role.len())
+        .saturating_add(n.static_name.as_ref().map_or(0, String::len))
+}
+
+fn estimate_snapshot_bytes(s: &SemanticSnapshot, policy: &PrivacyPolicy) -> usize {
+    let nodes: usize = s.nodes.iter().map(estimate_node_bytes).sum();
+    std::mem::size_of::<StoredSnapshot>()
+        .saturating_add(nodes)
+        .saturating_add(policy.approx_bytes())
+}
+
+fn estimate_delta_bytes(d: &SemanticDelta, policy: &PrivacyPolicy) -> usize {
+    let added: usize = d.added.iter().map(estimate_node_bytes).sum();
+    let updated: usize = d
+        .updated
+        .iter()
+        .map(|u| {
+            let fields: usize = u
+                .changed_fields
+                .iter()
+                .map(|f| std::mem::size_of::<String>().saturating_add(f.len()))
+                .sum();
+            estimate_node_bytes(&u.node).saturating_add(fields)
+        })
+        .sum();
+    let removed = d.removed.len().saturating_mul(std::mem::size_of::<u32>());
+    std::mem::size_of::<StoredDelta>()
+        .saturating_add(added)
+        .saturating_add(updated)
+        .saturating_add(removed)
+        .saturating_add(policy.approx_bytes())
+}
+
+fn shrink_deque_hysteresis<T>(q: &mut VecDeque<T>) {
+    let cap = q.capacity();
+    let len = q.len();
+    if cap > 64 && len.saturating_mul(4) <= cap {
+        q.shrink_to(len.saturating_mul(2).max(16));
+    }
+}
+
+/// Per-window bounded semantic snapshot & delta ring stored inside [`super::HostInspectState`].
 #[derive(Default)]
 pub(crate) struct SemanticTracker {
     ids: CaptureIdTable,
@@ -74,33 +112,61 @@ pub(crate) struct SemanticTracker {
     /// Capture-local ID -> `NodeId` mapping valid strictly for `current_map_revision`.
     current_map_revision: Option<u64>,
     local_to_node: Vec<(u32, NodeId)>,
-    /// Recent incremental deltas recorded between consecutive snapshots.
-    deltas: VecDeque<SemanticDelta>,
+    /// Recent policy-tagged incremental deltas recorded between consecutive snapshots.
+    deltas: VecDeque<StoredDelta>,
+    deltas_bytes: usize,
 }
 
 impl std::fmt::Debug for SemanticTracker {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("SemanticTracker")
             .field("snapshots", &self.history.len())
-            .field("history_bytes", &self.history_bytes)
+            .field("deltas", &self.deltas.len())
+            .field("retained_bytes", &self.retained_bytes())
             .field("current_map_revision", &self.current_map_revision)
             .finish()
     }
 }
 
 impl SemanticTracker {
+    /// Approximate total heap bytes retained across snapshots, deltas, allowlists, and ID map.
+    pub(crate) fn retained_bytes(&self) -> usize {
+        self.history_bytes
+            .saturating_add(self.deltas_bytes)
+            .saturating_add(self.ids.approx_bytes())
+            .saturating_add(
+                self.local_to_node
+                    .capacity()
+                    .saturating_mul(std::mem::size_of::<(u32, NodeId)>()),
+            )
+    }
+
+    /// Read-only access to the unified capture-local ID table for `capture.save`.
+    pub(crate) fn id_table(&self) -> &CaptureIdTable {
+        &self.ids
+    }
+
     /// Records the current materialized semantic tree for `rt` under `policy`, maintaining both
-    /// the entry cap and the byte ceiling. Returns the recorded snapshot.
+    /// entry caps and the combined byte ceiling. Replaces same-revision tail entries in place so
+    /// focus or live-geometry updates at the same commit count are never masked.
     pub(crate) fn observe(&mut self, rt: &RuntimeCore, policy: &PrivacyPolicy) -> SemanticSnapshot {
         let rev = rt.commit.commits;
         let (snap, id_map, _unmarked, _secure) = snapshot_semantic_core(rt, &mut self.ids, policy);
         self.current_map_revision = Some(rev);
         self.local_to_node = id_map;
 
-        if let Some(back) = self.history.back()
+        let approx_bytes = estimate_snapshot_bytes(&snap, policy);
+        if let Some(back) = self.history.back_mut()
             && back.snapshot.revision == rev
             && back.policy_mode == *policy
         {
+            self.history_bytes = self
+                .history_bytes
+                .saturating_sub(back.approx_bytes)
+                .saturating_add(approx_bytes);
+            back.snapshot = snap.clone();
+            back.approx_bytes = approx_bytes;
+            self.enforce_caps();
             return snap;
         }
 
@@ -112,14 +178,16 @@ impl SemanticTracker {
         {
             let delta = diff_semantic_snapshots(&prev.snapshot, &snap);
             if !delta.added.is_empty() || !delta.updated.is_empty() || !delta.removed.is_empty() {
-                if self.deltas.len() >= MAX_RETAINED_DELTAS {
-                    self.deltas.pop_front();
-                }
-                self.deltas.push_back(delta);
+                let d_bytes = estimate_delta_bytes(&delta, policy);
+                self.deltas.push_back(StoredDelta {
+                    policy_mode: policy.clone(),
+                    delta,
+                    approx_bytes: d_bytes,
+                });
+                self.deltas_bytes = self.deltas_bytes.saturating_add(d_bytes);
             }
         }
 
-        let approx_bytes = estimate_snapshot_bytes(&snap);
         self.history.push_back(StoredSnapshot {
             policy_mode: policy.clone(),
             snapshot: snap.clone(),
@@ -131,14 +199,83 @@ impl SemanticTracker {
     }
 
     fn enforce_caps(&mut self) {
-        while self.history.len() > 1
-            && (self.history.len() > MAX_HISTORY_SNAPSHOTS
-                || self.history_bytes > MAX_HISTORY_BYTES)
-        {
-            if let Some(evicted) = self.history.pop_front() {
-                self.history_bytes = self.history_bytes.saturating_sub(evicted.approx_bytes);
+        let mut evicted_any = false;
+        while self.deltas.len() > MAX_RETAINED_DELTAS {
+            if let Some(old) = self.deltas.pop_front() {
+                self.deltas_bytes = self.deltas_bytes.saturating_sub(old.approx_bytes);
+                evicted_any = true;
             }
         }
+        while self.history.len() > MAX_HISTORY_SNAPSHOTS {
+            if let Some(old) = self.history.pop_front() {
+                self.history_bytes = self.history_bytes.saturating_sub(old.approx_bytes);
+                evicted_any = true;
+            }
+        }
+        // Under byte pressure, evict oldest deltas first, then oldest snapshots (keep newest 1).
+        while self.history_bytes.saturating_add(self.deltas_bytes) > MAX_HISTORY_BYTES {
+            if let Some(old) = self.deltas.pop_front() {
+                self.deltas_bytes = self.deltas_bytes.saturating_sub(old.approx_bytes);
+                evicted_any = true;
+            } else if self.history.len() > 1
+                && let Some(old) = self.history.pop_front()
+            {
+                self.history_bytes = self.history_bytes.saturating_sub(old.approx_bytes);
+                evicted_any = true;
+            } else {
+                break;
+            }
+        }
+        if evicted_any {
+            shrink_deque_hysteresis(&mut self.history);
+            shrink_deque_hysteresis(&mut self.deltas);
+            self.prune_ids();
+        }
+    }
+
+    fn prune_ids(&mut self) {
+        let mut keep = HashSet::default();
+        for &(cid, _) in &self.local_to_node {
+            keep.insert(cid);
+        }
+        for h in &self.history {
+            for n in &h.snapshot.nodes {
+                keep.insert(n.id);
+            }
+        }
+        for d in &self.deltas {
+            for n in &d.delta.added {
+                keep.insert(n.id);
+            }
+            for u in &d.delta.updated {
+                keep.insert(u.node.id);
+            }
+            for &id in &d.delta.removed {
+                keep.insert(id);
+            }
+        }
+        self.ids.retain_ids(&keep);
+    }
+
+    /// Drops retained history and deltas when the last inspect client disconnects, keeping memory
+    /// low while idle without affecting live rendering.
+    pub(crate) fn trim_idle(&mut self) {
+        while self.history.len() > 1 {
+            if let Some(old) = self.history.pop_front() {
+                self.history_bytes = self.history_bytes.saturating_sub(old.approx_bytes);
+            }
+        }
+        self.deltas.clear();
+        self.deltas_bytes = 0;
+        self.history.shrink_to_fit();
+        self.deltas.shrink_to_fit();
+        if self.local_to_node.capacity() > 256
+            && self.local_to_node.len().saturating_mul(4) <= self.local_to_node.capacity()
+        {
+            let target = self.local_to_node.len().saturating_mul(2).max(64);
+            self.local_to_node.shrink_to(target);
+        }
+        self.prune_ids();
     }
 
     /// Computes a `tree.diff` JSON payload against `since_revision` (incremental when retained in
@@ -219,21 +356,23 @@ impl SemanticTracker {
             .map(|&(_, nid)| nid)
     }
 
-    /// Copies out recent incremental semantic deltas for `capture.save`.
-    pub(crate) fn recent_deltas(&self) -> Vec<SemanticDelta> {
-        self.deltas.iter().cloned().collect()
+    /// Copies out recent incremental semantic deltas sanitized strictly to `target` policy so
+    /// previously allowlisted keys never leak into a stricter `capture.save` bundle.
+    pub(crate) fn recent_deltas_for_policy(&self, target: &PrivacyPolicy) -> Vec<SemanticDelta> {
+        self.deltas
+            .iter()
+            .map(|d| sanitize_delta_for_policy(&d.delta, &d.policy_mode, target))
+            .collect()
     }
 
-    /// Number of retained snapshots in the ring.
     #[cfg(test)]
     pub(crate) fn history_len(&self) -> usize {
         self.history.len()
     }
 }
 
-/// Dispatches a semantic accessibility action fenced strictly by `requested_revision`.
-///
-/// Rejects stale revisions before resolving any target or mutating runtime queues.
+/// Dispatches a semantic accessibility action fenced strictly by `requested_revision` and clean
+/// runtime state (`!rt.stale()`).
 pub(crate) fn dispatch_semantic_action(
     rt: &mut RuntimeCore,
     tracker: &SemanticTracker,
@@ -248,6 +387,9 @@ pub(crate) fn dispatch_semantic_action(
             requested: req,
             current: cur,
         });
+    }
+    if rt.stale() {
+        return Err(ActionDispatchError::StalePending { current });
     }
 
     let node_idx = match target {

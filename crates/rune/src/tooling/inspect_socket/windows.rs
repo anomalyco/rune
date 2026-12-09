@@ -10,13 +10,19 @@
 //! - `FILE_FLAG_FIRST_PIPE_INSTANCE` set on the initial bind instance so a live pipe cannot be
 //!   hijacked or shadowed by a second process.
 //! - Overlapped I/O cancelled cleanly on shutdown via a manual-reset Win32 event + `CancelIoEx`.
+//! - Integrity-level note: the explicit DACL enforces same-user isolation matching Unix UID-only
+//!   `0o600` permissions (so elevated developer terminals and CI runners can still bind without
+//!   failing). When running elevated (High integrity), blocking lower-integrity processes under
+//!   the **same** user account would additionally require attaching a mandatory-label SACL
+//!   (`SYSTEM_MANDATORY_LABEL_ACE` with `SYSTEM_MANDATORY_LABEL_NO_WRITE_UP`); keep
+//!   `--inspect-socket` restricted to trusted same-user tooling workflows.
 
 #![allow(unsafe_code)]
 
 use std::io::{self, ErrorKind, Read, Write};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, mpsc};
+use std::sync::{Arc, mpsc};
 use std::thread::JoinHandle;
 use std::time::Duration;
 
@@ -55,7 +61,8 @@ use super::{MAX_CLIENTS, normalize_windows_pipe_name};
 const SECURITY_DESCRIPTOR_REVISION: u32 = 1;
 /// Pipe read/write kernel buffer size (64 KiB).
 const PIPE_BUF_BYTES: u32 = 64 * 1024;
-/// Extra temporary pipe instances solely to deliver structured `ERR_OVERLOADED` JSON-RPC replies.
+/// Extra temporary pipe instances solely to pre-create the next listener and deliver structured
+/// `ERR_OVERLOADED` JSON-RPC replies without hitting a zero-instance gap.
 const MAX_PIPE_INSTANCES: u32 = (MAX_CLIENTS as u32) + 4;
 /// Per-write deadline matching the Unix client socket's 5-second write timeout.
 const WRITE_TIMEOUT: Duration = Duration::from_secs(5);
@@ -151,19 +158,15 @@ impl StopEvent {
 
 /// Heap-owned current-user token SID and explicit single-ACE DACL buffer.
 ///
-/// `SECURITY_DESCRIPTOR` and `SECURITY_ATTRIBUTES` are constructed on the stack inside
-/// [`Self::with_security_attributes`] so no self-referential raw pointers are stored across moves.
+/// Automatically `Send + Sync` (holds only owned heap slices `Box<[u64]>` and `Box<[u32]>`).
+/// `SECURITY_DESCRIPTOR` and `SECURITY_ATTRIBUTES` are assembled on the stack inside
+/// [`Self::with_security_attributes`] so no self-referential raw pointers cross moves.
 struct OwnerOnlySecurity {
     /// 8-byte aligned buffer holding `TOKEN_USER` and its trailing `SID`.
     token_buf: Box<[u64]>,
     /// 4-byte aligned buffer holding the initialized `ACL` with one `ACCESS_ALLOWED_ACE`.
     acl_buf: Box<[u32]>,
 }
-
-// SAFETY: `token_buf` and `acl_buf` are immutable heap allocations read only by Win32 security APIs.
-unsafe impl Send for OwnerOnlySecurity {}
-// SAFETY: Concurrent `CreateNamedPipeW` calls only read the immutable SID and DACL bytes.
-unsafe impl Sync for OwnerOnlySecurity {}
 
 impl OwnerOnlySecurity {
     fn current_user() -> Result<Self, String> {
@@ -190,11 +193,21 @@ impl OwnerOnlySecurity {
                 ));
             }
         }
+        if (needed as usize) < std::mem::size_of::<TOKEN_USER>() {
+            return Err(format!(
+                "GetTokenInformation returned undersized TokenUser length ({needed})"
+            ));
+        }
         let words = (needed as usize)
             .div_ceil(std::mem::size_of::<u64>())
             .max(1);
         let mut token_buf = vec![0u64; words].into_boxed_slice();
-        let byte_cap = (token_buf.len() * std::mem::size_of::<u64>()) as u32;
+        let byte_len = token_buf
+            .len()
+            .checked_mul(std::mem::size_of::<u64>())
+            .ok_or_else(|| "TokenUser buffer byte length overflow".to_owned())?;
+        let byte_cap = u32::try_from(byte_len)
+            .map_err(|_| format!("TokenUser buffer size {byte_len} exceeds u32::MAX"))?;
         // SAFETY: `token_buf` is 8-byte aligned (matching `TOKEN_USER`) and at least `needed` bytes.
         if unsafe {
             GetTokenInformation(
@@ -212,24 +225,34 @@ impl OwnerOnlySecurity {
                 "GetTokenInformation(TokenUser) failed (Win32 error {err})"
             ));
         }
+        if (needed as usize) < std::mem::size_of::<TOKEN_USER>() {
+            return Err(format!(
+                "GetTokenInformation populated undersized TokenUser ({needed} bytes)"
+            ));
+        }
 
-        // SAFETY: `GetTokenInformation(TokenUser)` populated a valid `TOKEN_USER` at offset 0 whose
-        // `User.Sid` points inside `token_buf`.
+        // SAFETY: `GetTokenInformation(TokenUser)` populated at least `size_of::<TOKEN_USER>()`
+        // bytes at offset 0 of `token_buf`.
         let user_sid: PSID = unsafe { (*(token_buf.as_ptr() as *const TOKEN_USER)).User.Sid };
         if user_sid.is_null() {
             return Err("process token returned null user SID".into());
         }
-        // SAFETY: `user_sid` is a valid SID inside `token_buf`.
+        // SAFETY: `user_sid` is a valid SID returned by `GetTokenInformation`.
         let sid_len = unsafe { GetLengthSid(user_sid) } as usize;
         if sid_len == 0 {
             return Err("process token user SID has zero length".into());
+        }
+        let buf_start = token_buf.as_ptr() as usize;
+        let buf_end = buf_start.saturating_add(byte_len);
+        let sid_addr = user_sid as usize;
+        if sid_addr < buf_start || sid_addr.checked_add(sid_len).is_none_or(|e| e > buf_end) {
+            return Err("process token user SID points outside token buffer".into());
         }
 
         let acl_bytes_raw = std::mem::size_of::<ACL>()
             .saturating_add(std::mem::size_of::<ACCESS_ALLOWED_ACE>())
             .saturating_sub(std::mem::size_of::<u32>())
             .saturating_add(sid_len);
-        // Win32 ACL size must be DWORD-aligned and fit in `u16` (`ACL::AclSize`).
         let acl_bytes = (acl_bytes_raw + 3) & !3;
         if acl_bytes > u16::MAX as usize {
             return Err(format!(
@@ -240,7 +263,7 @@ impl OwnerOnlySecurity {
         let acl_ptr = acl_buf.as_mut_ptr().cast::<ACL>();
 
         // SAFETY: `acl_ptr` is 4-byte aligned, writable for `acl_bytes` bytes, and `user_sid` is
-        // a valid SID inside `token_buf`.
+        // verified to reside within `token_buf`.
         unsafe {
             if InitializeAcl(acl_ptr, acl_bytes as u32, ACL_REVISION) == 0 {
                 let err = GetLastError();
@@ -287,15 +310,12 @@ impl OwnerOnlySecurity {
                     "SetSecurityDescriptorOwner failed (Win32 error {err})"
                 ));
             }
-            // Explicit non-null DACL (`bDaclPresent = 1`, `bDaclDefaulted = 0`) denies all SIDs
-            // except the single `TokenUser` ACE.
             if SetSecurityDescriptorDacl(sd_ptr, 1, acl_ptr, 0) == 0 {
                 let err = GetLastError();
                 return Err(format!(
                     "SetSecurityDescriptorDacl failed (Win32 error {err})"
                 ));
             }
-            // Block DACL inheritance (`SE_DACL_PROTECTED`).
             if SetSecurityDescriptorControl(sd_ptr, SE_DACL_PROTECTED, SE_DACL_PROTECTED) == 0 {
                 let err = GetLastError();
                 return Err(format!(
@@ -494,21 +514,27 @@ impl Write for PipeWriter {
 struct ClientSlot {
     active: Arc<AtomicUsize>,
     freed: Arc<StopEvent>,
+    idle_disconnect: Arc<AtomicBool>,
 }
 
 impl Drop for ClientSlot {
     fn drop(&mut self) {
-        self.active.fetch_sub(1, Ordering::AcqRel);
+        if self.active.fetch_sub(1, Ordering::AcqRel) == 1 {
+            self.idle_disconnect.store(true, Ordering::Release);
+        }
         self.freed.signal();
     }
 }
 
-/// Active Windows named-pipe accept loop and client thread guard.
+/// Active Windows named-pipe accept loop guard.
+///
+/// Mirrors Unix's `UnixGuard`: joins only `listener_thread` on shutdown and does NOT join detached
+/// client threads on the UI thread, avoiding deadlock when a client awaits an in-flight reply
+/// whose `ReplyHandle` is still parked inside `host.frame_captures` or another queued callback.
 pub(super) struct WindowsGuard {
     stopped: Arc<AtomicBool>,
     stop_event: Arc<StopEvent>,
     listener_thread: Option<JoinHandle<()>>,
-    client_threads: Arc<Mutex<Vec<JoinHandle<()>>>>,
 }
 
 impl WindowsGuard {
@@ -516,16 +542,6 @@ impl WindowsGuard {
         self.stopped.store(true, Ordering::Release);
         self.stop_event.signal();
         if let Some(handle) = self.listener_thread.take() {
-            handle.join().ok();
-        }
-        let clients = {
-            let mut guard = self
-                .client_threads
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            std::mem::take(&mut *guard)
-        };
-        for handle in clients {
             handle.join().ok();
         }
     }
@@ -542,6 +558,7 @@ pub(super) fn start(
     path: &Path,
     req_tx: mpsc::SyncSender<IncomingRequest>,
     wake: crate::runtime::Waker,
+    idle_disconnect: Arc<AtomicBool>,
 ) -> Result<WindowsGuard, String> {
     let raw = path
         .to_str()
@@ -563,11 +580,9 @@ pub(super) fn start(
     let stop_event = Arc::new(StopEvent::new_manual()?);
     let slot_freed = Arc::new(StopEvent::new_auto()?);
     let active_clients = Arc::new(AtomicUsize::new(0));
-    let client_threads: Arc<Mutex<Vec<JoinHandle<()>>>> = Arc::new(Mutex::new(Vec::new()));
 
     let stopped_bg = Arc::clone(&stopped);
     let stop_bg = Arc::clone(&stop_event);
-    let clients_bg = Arc::clone(&client_threads);
     let listener_thread = std::thread::Builder::new()
         .name("rune-inspect-pipe-accept".into())
         .spawn(move || {
@@ -579,7 +594,7 @@ pub(super) fn start(
                 stop_bg,
                 slot_freed,
                 active_clients,
-                clients_bg,
+                idle_disconnect,
                 req_tx,
                 wake,
             );
@@ -590,8 +605,13 @@ pub(super) fn start(
         stopped,
         stop_event,
         listener_thread: Some(listener_thread),
-        client_threads,
     })
+}
+
+fn wait_backoff(slot_freed: &StopEvent, stop_event: &StopEvent, ms: u32) {
+    let handles = [slot_freed.raw(), stop_event.raw()];
+    // SAFETY: both Win32 event handles stay open for the lifetime of `accept_loop`.
+    unsafe { WaitForMultipleObjects(2, handles.as_ptr(), 0, ms) };
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -603,47 +623,57 @@ fn accept_loop(
     stop_event: Arc<StopEvent>,
     slot_freed: Arc<StopEvent>,
     active_clients: Arc<AtomicUsize>,
-    client_threads: Arc<Mutex<Vec<JoinHandle<()>>>>,
+    idle_disconnect: Arc<AtomicBool>,
     req_tx: mpsc::SyncSender<IncomingRequest>,
     wake: crate::runtime::Waker,
 ) {
     let mut next_pipe = Some(first_pipe);
+    let is_stopping = || stopped.load(Ordering::Acquire) || stop_event.is_set();
 
-    while !stopped.load(Ordering::Acquire) && !stop_event.is_set() {
+    while !is_stopping() {
         let listening = match next_pipe.take() {
             Some(h) => h,
             None => match create_pipe_instance(&wide_name, &security, false) {
                 Ok(h) => h,
                 Err(ERROR_PIPE_BUSY) => {
-                    let wait_handles = [slot_freed.raw(), stop_event.raw()];
-                    // SAFETY: both handles remain open until `accept_loop` returns.
-                    unsafe { WaitForMultipleObjects(2, wait_handles.as_ptr(), 0, 50) };
+                    wait_backoff(&slot_freed, &stop_event, 50);
                     continue;
                 }
-                Err(_) => return,
+                Err(_) => {
+                    if is_stopping() {
+                        return;
+                    }
+                    wait_backoff(&slot_freed, &stop_event, 50);
+                    continue;
+                }
             },
         };
 
-        let connected = matches!(
-            overlapped_io(listening.0, None, stop_event.raw(), |ov| {
-                // SAFETY: `listening.0` is an overlapped server pipe handle; `ov` outlives wait.
-                unsafe { ConnectNamedPipe(listening.0, ov) }
-            }),
-            Ok(_) | Err(ERROR_PIPE_CONNECTED) | Err(ERROR_NO_DATA)
-        );
-        if !connected || stopped.load(Ordering::Acquire) || stop_event.is_set() {
+        let connect_res = overlapped_io(listening.0, None, stop_event.raw(), |ov| {
+            // SAFETY: `listening.0` is an overlapped server pipe handle; `ov` outlives wait.
+            unsafe { ConnectNamedPipe(listening.0, ov) }
+        });
+        if is_stopping() {
             return;
         }
 
-        let pipe = Arc::new(ConnectedPipe(listening.into_raw()));
-        // Reap finished client handles to keep the vector bounded over long sessions.
-        {
-            let mut list = client_threads
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            list.retain(|h| !h.is_finished());
+        // Always pre-create the replacement listening instance BEFORE spawning or dropping
+        // `listening` so the kernel named pipe object never drops to zero open server instances
+        // (eliminating `ERROR_FILE_NOT_FOUND` races and pipe-name squatting windows).
+        next_pipe = create_pipe_instance(&wide_name, &security, false).ok();
+
+        let connected = matches!(
+            connect_res,
+            Ok(_) | Err(ERROR_PIPE_CONNECTED) | Err(ERROR_NO_DATA)
+        );
+        if !connected {
+            // Transient per-client connect failure (e.g. ERROR_BROKEN_PIPE when a probe disconnected
+            // mid-handshake): drop only this instance and keep accepting until explicitly stopped.
+            drop(listening);
+            continue;
         }
 
+        let pipe = Arc::new(ConnectedPipe(listening.into_raw()));
         let prev = active_clients.fetch_add(1, Ordering::AcqRel);
         if prev >= MAX_CLIENTS {
             active_clients.fetch_sub(1, Ordering::AcqRel);
@@ -665,6 +695,7 @@ fn accept_loop(
         let slot = ClientSlot {
             active: Arc::clone(&active_clients),
             freed: Arc::clone(&slot_freed),
+            idle_disconnect: Arc::clone(&idle_disconnect),
         };
         let reader = PipeReader {
             pipe: Arc::clone(&pipe),
@@ -677,18 +708,13 @@ fn accept_loop(
         let tx = req_tx.clone();
         let wake_c = Arc::clone(&wake);
         let stopped_c = Arc::clone(&stopped);
-        if let Ok(join) = std::thread::Builder::new()
+        std::thread::Builder::new()
             .name("rune-inspect-pipe-client".into())
             .spawn(move || {
                 let _slot = slot;
                 serve_client(reader, writer, stopped_c, tx, wake_c);
             })
-        {
-            client_threads
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .push(join);
-        }
+            .ok();
     }
 }
 
@@ -721,7 +747,7 @@ pub(super) fn verify_owner_only_dacl(
         return Err(unsafe { GetLastError() });
     }
     let mut sd_buf = vec![0u64; (needed as usize).div_ceil(8)];
-    let cap = (sd_buf.len() * 8) as u32;
+    let cap = u32::try_from(sd_buf.len().saturating_mul(8)).unwrap_or(u32::MAX);
     // SAFETY: `sd_buf` is 8-byte aligned and holds at least `needed` bytes.
     unsafe {
         if GetKernelObjectSecurity(

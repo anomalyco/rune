@@ -73,6 +73,7 @@ impl Change {
 
 /// The last stretch of a window's frames, frozen by [`Rewind::freeze`](super::Rewind::freeze).
 pub struct Clip {
+    pub(crate) node_ids: Vec<u64>,
     pub(crate) names: Vec<String>,
     pub(crate) static_names: Vec<bool>,
     pub(crate) evicted_frames: u64,
@@ -99,6 +100,7 @@ impl Clip {
         }
         starts.push(at);
         let mut clip = Clip {
+            node_ids: tape.node_ids.clone(),
             names: tape.names.clone(),
             static_names: tape.static_names.clone(),
             evicted_frames: tape.evicted_frames,
@@ -185,6 +187,11 @@ impl Clip {
 
     /// An element's name: its trace name, key or path.
     pub fn name(&self, id: u32) -> &str { self.names.get(id as usize).map_or("", String::as_str) }
+
+    /// Runtime `NodeId.0` associated with clip element `id`, for unifying `.runecap` IDs.
+    pub(crate) fn node_id(&self, id: u32) -> Option<u64> {
+        self.node_ids.get(id as usize).copied()
+    }
 
     /// Whether element `id`'s stored name came from a static `El::trace_name`.
     pub(crate) fn is_static_name(&self, id: u32) -> bool {

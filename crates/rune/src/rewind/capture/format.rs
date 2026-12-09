@@ -133,8 +133,91 @@ fn check_count(
     Ok(())
 }
 
-/// Encodes `cap` into a `.runecap` v1 binary buffer within `max_bytes`, deterministically
-/// dropping oldest observations and updating explicit truncation & coverage markers if needed.
+fn enforce_hard_caps(cap: &mut Runecap) {
+    // Enforce hard decoder/header ceilings before writing header counts (deltas before timeline).
+    if cap.semantic_deltas.len() > MAX_SEMANTIC_DELTAS as usize {
+        let drop_n = cap.semantic_deltas.len() - MAX_SEMANTIC_DELTAS as usize;
+        cap.semantic_deltas.drain(..drop_n);
+        cap.coverage.dropped_semantic_deltas = cap
+            .coverage
+            .dropped_semantic_deltas
+            .saturating_add(drop_n as u64);
+        cap.truncation.truncated = true;
+        push_reason(
+            &mut cap.truncation.reasons,
+            TruncationReason::SemanticDeltasBudget,
+        );
+    }
+    if cap.observed_events.len() > MAX_OBSERVED_EVENTS {
+        let drop_n = cap.observed_events.len() - MAX_OBSERVED_EVENTS;
+        cap.observed_events.drain(..drop_n);
+        cap.coverage.dropped_events = cap.coverage.dropped_events.saturating_add(drop_n as u64);
+        cap.truncation.truncated = true;
+        push_reason(&mut cap.truncation.reasons, TruncationReason::EventsBudget);
+    }
+    if cap.frame_intervals.len() > MAX_FRAME_INTERVALS {
+        let drop_n = cap.frame_intervals.len() - MAX_FRAME_INTERVALS;
+        cap.frame_intervals.drain(..drop_n);
+        cap.coverage.dropped_intervals =
+            cap.coverage.dropped_intervals.saturating_add(drop_n as u64);
+        cap.truncation.truncated = true;
+        push_reason(
+            &mut cap.truncation.reasons,
+            TruncationReason::IntervalsBudget,
+        );
+    }
+    if cap.perf_observations.len() > MAX_PERF_OBSERVATIONS {
+        let drop_n = cap.perf_observations.len() - MAX_PERF_OBSERVATIONS;
+        cap.perf_observations.drain(..drop_n);
+        cap.coverage.dropped_perf_observations = cap
+            .coverage
+            .dropped_perf_observations
+            .saturating_add(drop_n as u64);
+        cap.truncation.truncated = true;
+        push_reason(
+            &mut cap.truncation.reasons,
+            TruncationReason::PerfObservationsBudget,
+        );
+    }
+    if cap.timeline_frames.len() > MAX_CAPTURE_FRAMES as usize {
+        let drop_n = cap.timeline_frames.len() - MAX_CAPTURE_FRAMES as usize;
+        drop_oldest_timeline_frames(cap, drop_n);
+        cap.truncation.truncated = true;
+        push_reason(
+            &mut cap.truncation.reasons,
+            TruncationReason::TimelineBudget,
+        );
+    }
+    if cap.timeline_elements.len() > MAX_CAPTURE_ELEMENTS as usize {
+        cap.timeline_elements
+            .truncate(MAX_CAPTURE_ELEMENTS as usize);
+        cap.truncation.truncated = true;
+        push_reason(
+            &mut cap.truncation.reasons,
+            TruncationReason::TimelineBudget,
+        );
+    }
+    if cap.semantic.nodes.len() > MAX_SEMANTIC_NODES as usize {
+        let drop_n = cap.semantic.nodes.len() - MAX_SEMANTIC_NODES as usize;
+        cap.semantic.nodes.truncate(MAX_SEMANTIC_NODES as usize);
+        cap.coverage.dropped_semantic_nodes = cap
+            .coverage
+            .dropped_semantic_nodes
+            .saturating_add(drop_n as u64);
+        cap.truncation.truncated = true;
+        push_reason(
+            &mut cap.truncation.reasons,
+            TruncationReason::SemanticNodesBudget,
+        );
+    }
+    if cap.unsupported_features.len() > MAX_UNSUPPORTED_FEATURES {
+        cap.unsupported_features.truncate(MAX_UNSUPPORTED_FEATURES);
+        cap.truncation.truncated = true;
+    }
+}
+
+/// Encodes `cap` into a `.runecap` v1 binary buffer within `max_bytes`, enforcing hard header caps
+/// and deterministically dropping oldest observations with explicit truncation & coverage markers.
 pub fn encode_runecap(cap: &mut Runecap, max_bytes: usize) -> Result<Vec<u8>, CaptureError> {
     let budget = max_bytes.clamp(MIN_CAPTURE_MAX_BYTES, MAX_DECODE_BYTES);
     if max_bytes < MIN_CAPTURE_MAX_BYTES {
@@ -145,6 +228,7 @@ pub fn encode_runecap(cap: &mut Runecap, max_bytes: usize) -> Result<Vec<u8>, Ca
     }
     cap.schema_version = RUNECAP_VERSION;
     cap.truncation.byte_budget = budget;
+    enforce_hard_caps(cap);
     sync_retained_counts(cap);
 
     // Try encoding directly, then progressively trim oldest entries until within `budget`.
@@ -152,8 +236,6 @@ pub fn encode_runecap(cap: &mut Runecap, max_bytes: usize) -> Result<Vec<u8>, Ca
         let mut candidate = pack_once(cap)?;
         let mut required = candidate.len();
         if candidate.len() <= budget {
-            // Converge `encoded_bytes` to the exact serialized byte count (at most 3 passes for
-            // decimal digit-length shifts). If digit growth pushes past `budget`, trim one step.
             for _ in 0..3 {
                 if cap.truncation.encoded_bytes == candidate.len() {
                     return Ok(candidate);
@@ -180,33 +262,7 @@ pub fn encode_runecap(cap: &mut Runecap, max_bytes: usize) -> Result<Vec<u8>, Ca
 }
 
 fn trim_one_step(cap: &mut Runecap, excess: usize) -> bool {
-    // 1. Fold and drop oldest timeline frames (halving or batching fast when far over budget).
-    if !cap.timeline_frames.is_empty() {
-        let drop_n = if excess > 4096 && cap.timeline_frames.len() > 4 {
-            cap.timeline_frames.len() / 2
-        } else {
-            1
-        };
-        drop_oldest_timeline_frames(cap, drop_n);
-        cap.truncation.truncated = true;
-        push_reason(
-            &mut cap.truncation.reasons,
-            TruncationReason::TimelineBudget,
-        );
-        return true;
-    }
-    // 2. Drop excess timeline element declarations when no frames remain.
-    if !cap.timeline_elements.is_empty() {
-        let keep = cap.timeline_elements.len() / 2;
-        cap.timeline_elements.truncate(keep);
-        cap.truncation.truncated = true;
-        push_reason(
-            &mut cap.truncation.reasons,
-            TruncationReason::TimelineBudget,
-        );
-        return true;
-    }
-    // 3. Drop oldest semantic deltas.
+    // 1. Trim semantic deltas before timeline so first-bad-frame geometry history survives longest.
     if !cap.semantic_deltas.is_empty() {
         let drop_n = (cap.semantic_deltas.len() / 2).max(1);
         cap.semantic_deltas.drain(..drop_n);
@@ -221,7 +277,7 @@ fn trim_one_step(cap: &mut Runecap, excess: usize) -> bool {
         );
         return true;
     }
-    // 4. Drop oldest coarse observed events.
+    // 2. Drop oldest coarse observed events.
     if !cap.observed_events.is_empty() {
         let drop_n = (cap.observed_events.len() / 2).max(1);
         cap.observed_events.drain(..drop_n);
@@ -230,10 +286,10 @@ fn trim_one_step(cap: &mut Runecap, excess: usize) -> bool {
         push_reason(&mut cap.truncation.reasons, TruncationReason::EventsBudget);
         return true;
     }
-    // 5. Drop oldest frame intervals.
-    if !cap.frame_intervals_ms.is_empty() {
-        let drop_n = (cap.frame_intervals_ms.len() / 2).max(1);
-        cap.frame_intervals_ms.drain(..drop_n);
+    // 3. Drop oldest frame intervals.
+    if !cap.frame_intervals.is_empty() {
+        let drop_n = (cap.frame_intervals.len() / 2).max(1);
+        cap.frame_intervals.drain(..drop_n);
         cap.coverage.dropped_intervals =
             cap.coverage.dropped_intervals.saturating_add(drop_n as u64);
         cap.truncation.truncated = true;
@@ -243,7 +299,7 @@ fn trim_one_step(cap: &mut Runecap, excess: usize) -> bool {
         );
         return true;
     }
-    // 6. Drop oldest perf observations.
+    // 4. Drop oldest perf observations.
     if !cap.perf_observations.is_empty() {
         let drop_n = (cap.perf_observations.len() / 2).max(1);
         cap.perf_observations.drain(..drop_n);
@@ -255,6 +311,32 @@ fn trim_one_step(cap: &mut Runecap, excess: usize) -> bool {
         push_reason(
             &mut cap.truncation.reasons,
             TruncationReason::PerfObservationsBudget,
+        );
+        return true;
+    }
+    // 5. Fold and drop oldest timeline frames.
+    if !cap.timeline_frames.is_empty() {
+        let drop_n = if excess > 4096 && cap.timeline_frames.len() > 4 {
+            cap.timeline_frames.len() / 2
+        } else {
+            1
+        };
+        drop_oldest_timeline_frames(cap, drop_n);
+        cap.truncation.truncated = true;
+        push_reason(
+            &mut cap.truncation.reasons,
+            TruncationReason::TimelineBudget,
+        );
+        return true;
+    }
+    // 6. Drop excess timeline element declarations when no frames remain.
+    if !cap.timeline_elements.is_empty() {
+        let keep = cap.timeline_elements.len() / 2;
+        cap.timeline_elements.truncate(keep);
+        cap.truncation.truncated = true;
+        push_reason(
+            &mut cap.truncation.reasons,
+            TruncationReason::TimelineBudget,
         );
         return true;
     }
@@ -318,7 +400,7 @@ fn sync_retained_counts(cap: &mut Runecap) {
     cap.coverage.retained_elements = cap.timeline_elements.len() as u32;
     cap.coverage.retained_semantic_nodes = cap.semantic.nodes.len() as u32;
     cap.coverage.retained_semantic_deltas = cap.semantic_deltas.len() as u32;
-    cap.coverage.retained_intervals = cap.frame_intervals_ms.len() as u32;
+    cap.coverage.retained_intervals = cap.frame_intervals.len() as u32;
     cap.coverage.retained_perf_observations = cap.perf_observations.len() as u32;
     cap.coverage.retained_events = cap.observed_events.len() as u32;
     cap.coverage.retained_window_secs =
@@ -337,7 +419,7 @@ fn pack_once(cap: &Runecap) -> Result<Vec<u8>, CaptureError> {
         limit: u32::MAX as usize,
     })?;
     let mut flags = 0u16;
-    if cap.privacy.raw_text_excluded && cap.privacy.secure_input_excluded {
+    if cap.privacy.is_strict() {
         flags |= HEADER_FLAG_PRIVACY_STRICT;
     }
     if cap.truncation.truncated {
@@ -425,6 +507,20 @@ pub fn decode_runecap_with_limit(bytes: &[u8], max_bytes: usize) -> Result<Runec
             field: "semantic_delta_count",
             header: header.semantic_delta_count,
             actual: cap.semantic_deltas.len(),
+        });
+    }
+    if header.is_truncated() != cap.truncation.truncated {
+        return Err(CaptureError::HeaderFlagMismatch {
+            flag: "truncated",
+            header: header.is_truncated(),
+            payload: cap.truncation.truncated,
+        });
+    }
+    if header.is_privacy_strict() != cap.privacy.is_strict() {
+        return Err(CaptureError::HeaderFlagMismatch {
+            flag: "privacy_strict",
+            header: header.is_privacy_strict(),
+            payload: cap.privacy.is_strict(),
         });
     }
     Ok(cap)
@@ -684,7 +780,7 @@ fn runecap_to_json(cap: &Runecap) -> Value {
         "timelineFrames": frames,
         "semantic": semantic_snapshot_to_json(&cap.semantic),
         "semanticDeltas": cap.semantic_deltas.iter().map(semantic_delta_to_json).collect::<Vec<_>>(),
-        "frameIntervalsMs": cap.frame_intervals_ms,
+        "frameIntervals": cap.frame_intervals.iter().map(|s| json!([s.frame_index, s.dt_ms])).collect::<Vec<_>>(),
         "surfaceCounts": surface,
         "perfObservations": perfs,
         "observedEvents": cap.observed_events.iter().map(event_to_json).collect::<Vec<_>>(),

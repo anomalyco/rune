@@ -24,6 +24,7 @@
 mod decode;
 mod format;
 mod ingest;
+mod recorder;
 mod summary;
 
 #[cfg(test)]
@@ -36,8 +37,10 @@ pub(crate) use format::{
     semantic_delta_to_json, semantic_node_to_json,
     semantic_snapshot_to_json as semantic_snapshot_json,
 };
-pub use ingest::{CaptureIdTable, CaptureRecorder, freeze_from_runtime};
-pub(crate) use ingest::{freeze_runecap_core, snapshot_semantic_core};
+pub use ingest::freeze_from_runtime;
+pub(crate) use ingest::{prepare_runecap_core, snapshot_semantic_core};
+pub(crate) use recorder::sanitize_delta_for_policy;
+pub use recorder::{CaptureIdTable, CaptureRecorder};
 pub use summary::{diff_semantic_snapshots, first_semantic_divergence};
 
 /// Eight-byte magic prefix identifying a `.runecap` v1 binary envelope.
@@ -85,6 +88,11 @@ pub const MAX_FRAME_INTERVALS: usize = 1_024;
 pub const MAX_PERF_OBSERVATIONS: usize = 256;
 pub const MAX_OBSERVED_EVENTS: usize = 512;
 pub const MAX_UNSUPPORTED_FEATURES: usize = 128;
+/// Maximum entries kept in a single [`CaptureIdTable`] before rejecting unreferenced growth.
+pub const MAX_ID_TABLE_ENTRIES: usize = 65_536;
+/// Frame interval threshold (ms) above which a gap represents an idle resting pause rather than
+/// an active-frame stall spike.
+pub const IDLE_GAP_THRESHOLD_MS: f32 = 500.0;
 
 /// Minimum encoded JSON bytes needed per entry, preventing small payloads from claiming huge counts.
 pub(crate) const MIN_BYTES_PER_FRAME: usize = 8;
@@ -152,6 +160,12 @@ pub enum CaptureError {
         header: u32,
         actual: usize,
     },
+    /// Header flag bit disagreed with the decoded payload metadata.
+    HeaderFlagMismatch {
+        flag: &'static str,
+        header: bool,
+        payload: bool,
+    },
     /// Byte budget could not fit even the minimal capture header and metadata.
     BudgetTooSmall { required: usize, limit: usize },
 }
@@ -201,6 +215,14 @@ impl fmt::Display for CaptureError {
                     ".runecap {field} mismatch: header declares {header}, payload has {actual}"
                 )
             }
+            Self::HeaderFlagMismatch {
+                flag,
+                header,
+                payload,
+            } => write!(
+                f,
+                ".runecap header flag {flag}={header} disagrees with payload value {payload}"
+            ),
             Self::BudgetTooSmall { required, limit } => {
                 write!(
                     f,
@@ -228,6 +250,26 @@ pub enum PrivacyPolicy {
 }
 
 impl PrivacyPolicy {
+    /// Whether this policy excludes all dynamic/unmarked keys (no explicit allowlist entries).
+    pub fn is_strict(&self) -> bool {
+        match self {
+            Self::Strict => true,
+            Self::Allowlist { keys } => keys.is_empty(),
+        }
+    }
+
+    /// Approximate heap bytes owned by this policy (used for memory budget accounting).
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    pub(crate) fn approx_bytes(&self) -> usize {
+        match self {
+            Self::Strict => 0,
+            Self::Allowlist { keys } => keys
+                .iter()
+                .map(|k| std::mem::size_of::<String>().saturating_add(k.len()))
+                .sum(),
+        }
+    }
+
     /// Returns the wire identifier for this policy.
     pub fn mode_str(&self) -> &'static str {
         match self {
@@ -322,6 +364,18 @@ pub struct PrivacyReport {
     pub omitted: OmittedInputs,
 }
 
+impl PrivacyReport {
+    /// Whether this report satisfies the strict header flag (`HEADER_FLAG_PRIVACY_STRICT`).
+    pub fn is_strict(&self) -> bool {
+        self.mode == "strict_allowlist"
+            && self.raw_text_excluded
+            && self.dynamic_keys_excluded
+            && self.secure_input_excluded
+            && self.ime_text_events_excluded
+            && self.external_effects_excluded
+    }
+}
+
 /// Build, viewport, scale, and commit/present identity at capture freeze time.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct CaptureIdentity {
@@ -349,6 +403,16 @@ pub struct ObservedSurfaceCounts {
     pub timeouts: u64,
     pub outdated: u64,
     pub configures: u64,
+}
+
+/// One observed frame interval anchored to its observed frame index (invariant under ring drain
+/// and oldest-frame trimming).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct FrameIntervalSample {
+    /// Zero-based observed frame index (`coverage.dropped_oldest_frames + local_timeline_index`).
+    pub frame_index: u64,
+    /// Interval from the previous observed frame in milliseconds (quantized to 0.01 ms).
+    pub dt_ms: f32,
 }
 
 /// One observed performance/watchdog record (never a promise about rerun timing).
@@ -574,8 +638,8 @@ pub struct Runecap {
     pub timeline_frames: Vec<TimelineFrame>,
     pub semantic: SemanticSnapshot,
     pub semantic_deltas: Vec<SemanticDelta>,
-    /// Observed frame intervals in milliseconds (informational, not rerun promises).
-    pub frame_intervals_ms: Vec<f32>,
+    /// Observed frame intervals tagged with true observed frame indices (informational only).
+    pub frame_intervals: Vec<FrameIntervalSample>,
     pub surface_counts: Option<ObservedSurfaceCounts>,
     pub perf_observations: Vec<PerfObservation>,
     pub observed_events: Vec<ObservedEvent>,
@@ -603,7 +667,9 @@ pub enum BadFrameReason {
 /// Earliest anomalous frame discovered by offline analysis of a [`Runecap`].
 #[derive(Clone, Debug, PartialEq)]
 pub struct BadFrameFinding {
-    pub frame_index: usize,
+    /// Observed frame index (`coverage.dropped_oldest_frames + retained_index`).
+    pub frame_index: u64,
+    /// Relative timestamp inside `timeline_frames`, when that frame is still retained.
     pub rel_ms: Option<f64>,
     pub reason: BadFrameReason,
 }
@@ -631,6 +697,8 @@ pub struct CaptureSummary {
     pub truncated: bool,
     pub median_interval_ms: Option<f32>,
     pub max_interval_ms: Option<f32>,
+    /// Observed intervals `>= IDLE_GAP_THRESHOLD_MS` treated as idle resting pauses.
+    pub idle_gap_count: usize,
     pub jump_frame_count: usize,
     pub unsupported_feature_count: usize,
     pub first_bad_frame: Option<BadFrameFinding>,

@@ -428,3 +428,135 @@ fn first_bad_frame_detects_geometry_jump_and_interval_spike() {
     assert!(matches!(bad.reason, BadFrameReason::GeometryJump { .. }));
     assert!(cap.summarize().jump_frame_count >= 1);
 }
+
+#[test]
+fn unified_capture_ids_strict_window_label_flag_crosscheck_and_idle_gap_filtering() {
+    let mut rt = make_runtime(true);
+    let mut recorder = CaptureRecorder::default();
+    recorder.record_semantic(&rt);
+    recorder.record_frame_interval_at(1, 16.6);
+    // Long resting pause (>= 500 ms) must be counted as an idle gap, NOT a frame stall spike.
+    recorder.record_frame_interval_at(2, 2400.0);
+
+    rt.update(|s, tx| {
+        s.y = 4.0;
+        tx.instant();
+    });
+    rt.frame(1.0 / 60.0);
+    recorder.record_semantic(&rt);
+    recorder.record_frame_interval_at(3, 16.6);
+
+    let opts = CaptureOptions {
+        window_label: Some("SECRET_WINDOW_KEY".into()),
+        ..Default::default()
+    };
+    let (cap, bytes) = freeze_from_runtime(&rt, Some(&recorder), 3, &opts).expect("freeze");
+    assert_eq!(
+        cap.identity.window_label, None,
+        "strict mode must omit window_label"
+    );
+    assert!(!String::from_utf8_lossy(&bytes).contains("SECRET_WINDOW_KEY"));
+    assert_eq!(cap.idle_gap_count(), 1);
+    assert!(
+        cap.first_bad_frame().is_none(),
+        "idle pause must not be reported as bad frame"
+    );
+
+    // Verify unified CaptureIdTable: moving_card has the EXACT same capture-local ID across
+    // semantic.nodes, semantic_deltas, and timeline_elements.
+    let sem_id = cap
+        .semantic
+        .nodes
+        .iter()
+        .find(|n| n.static_name.as_deref() == Some("moving_card"))
+        .expect("semantic moving_card")
+        .id;
+    let tl_id = cap
+        .timeline_elements
+        .iter()
+        .find(|e| e.static_name.as_deref() == Some("moving_card"))
+        .expect("timeline moving_card")
+        .id;
+    let delta_id = cap.semantic_deltas[0]
+        .updated
+        .iter()
+        .find(|u| u.node.static_name.as_deref() == Some("moving_card"))
+        .expect("delta moving_card")
+        .node
+        .id;
+    assert_eq!(sem_id, tl_id);
+    assert_eq!(sem_id, delta_id);
+
+    // Explicit allowlist clears HEADER_FLAG_PRIVACY_STRICT (0x1) and preserves window_label.
+    let allow_opts = CaptureOptions {
+        privacy: PrivacyPolicy::Allowlist {
+            keys: vec!["unmarked-only-dynamic-token-777".into()],
+        },
+        window_label: Some("main".into()),
+        ..Default::default()
+    };
+    let (allow_cap, allow_bytes) =
+        freeze_from_runtime(&rt, Some(&recorder), 3, &allow_opts).expect("allow freeze");
+    let allow_hdr = read_header(&allow_bytes, MAX_DECODE_BYTES).expect("allow hdr");
+    assert!(
+        !allow_hdr.is_privacy_strict(),
+        "allowlist must clear strict header bit"
+    );
+    assert_eq!(allow_cap.identity.window_label.as_deref(), Some("main"));
+
+    // Flipping header strict bit and re-signing fails HeaderFlagMismatch on decode.
+    let mut forged = allow_bytes.clone();
+    let bad_flags = allow_hdr.flags | HEADER_FLAG_PRIVACY_STRICT;
+    forged[10..12].copy_from_slice(&bad_flags.to_le_bytes());
+    let mut h = blake3::Hasher::new();
+    h.update(&forged[0..36]);
+    h.update(&forged[RUNECAP_HEADER_LEN..]);
+    forged[36..68].copy_from_slice(h.finalize().as_bytes());
+    assert!(matches!(
+        decode_runecap(&forged),
+        Err(CaptureError::HeaderFlagMismatch {
+            flag: "privacy_strict",
+            ..
+        })
+    ));
+
+    // Non-privacy Rewind must STILL keep secure nodes completely anonymous (even trace_name).
+    let raw_rt = make_runtime(false);
+    let raw_clip = raw_rt.state.rewind.freeze();
+    for id in 0..raw_clip.names.len() as u32 {
+        assert!(!raw_clip.name(id).contains("secure_secret_trace"));
+    }
+}
+
+#[test]
+fn derived_interval_drain_records_truncation_and_preserves_observed_frame_index() {
+    let mut rt = make_runtime(true);
+    // Produce > MAX_FRAME_INTERVALS (1024) rewind frames to trigger interval draining.
+    for step in 0..1040u32 {
+        let dt = if step == 1030 { 0.080 } else { 1.0 / 60.0 };
+        rt.frame(dt);
+    }
+    let (cap, _) =
+        freeze_from_runtime(&rt, None, 1050, &CaptureOptions::default()).expect("freeze");
+    assert!(cap.truncation.truncated);
+    assert!(
+        cap.truncation
+            .reasons
+            .contains(&TruncationReason::IntervalsBudget)
+    );
+    assert!(cap.coverage.dropped_intervals > 0);
+    assert_eq!(
+        cap.coverage.retained_intervals as u64 + cap.coverage.dropped_intervals,
+        cap.coverage.observed_intervals
+    );
+    let bad = cap.first_bad_frame().expect("spike at frame > 1024");
+    assert!(
+        bad.frame_index > 1000,
+        "expected true observed frame index, got {}",
+        bad.frame_index
+    );
+    assert!(matches!(
+        bad.reason,
+        BadFrameReason::FrameIntervalSpike { .. }
+    ));
+}

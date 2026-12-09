@@ -145,6 +145,85 @@ fn point_in_rect_aa(p: &Primitive, sx: f32, sy: f32) -> bool {
     sx >= lo_x && sx < hi_x && sy >= lo_y && sy < hi_y
 }
 
+fn layer_scope_may_hit_pixel(
+    primitives: &[Primitive],
+    start: usize,
+    close: usize,
+    parent: layer::LayerCtx,
+    pt: [f32; 2],
+    pad: f32,
+) -> bool {
+    let p = &primitives[start];
+    if p.clip != NO_CLIP
+        && (pt[0] < p.clip[0] - 1.0
+            || pt[1] < p.clip[1] - 1.0
+            || pt[0] >= p.clip[2] + 1.0
+            || pt[1] >= p.clip[3] + 1.0)
+    {
+        return false;
+    }
+    if !primitives[start + 1..close].iter().all(all_finite) {
+        return true;
+    }
+    let scope = layer::plan_scope(primitives, start, close, parent);
+    if !scope.visible && pad <= 1.0 {
+        return false;
+    }
+    let bounds = if scope.visible {
+        let [lx, ly, rx, ry] = scope.target.map(|v| v as f32);
+        let affine = (p.params[3] == 3.0).then_some([
+            p.border[0],
+            p.border[1],
+            p.border[2],
+            p.border[3],
+            p.uv[0],
+            p.uv[1],
+        ]);
+        let turn = if affine.is_some() {
+            None
+        } else {
+            p.turn.filter(|t| t[0] != 0.0)
+        };
+        match (affine, turn) {
+            (Some(m), _) => layer::affine_bounds([lx - pad, ly - pad, rx + pad, ry + pad], m),
+            (None, Some([a, px, py])) => {
+                layer::turned_bounds([lx - pad, ly - pad, rx + pad, ry + pad], a, [px, py])
+            }
+            (None, None) => [
+                scope.outer[0] - pad,
+                scope.outer[1] - pad,
+                scope.outer[2] + pad,
+                scope.outer[3] + pad,
+            ],
+        }
+    } else {
+        // Blurred layer whose child was clamped just outside the viewport: check unclipped union.
+        let mut lo = [p.rect[0], p.rect[1]];
+        let mut hi = [p.rect[0] + p.rect[2], p.rect[1] + p.rect[3]];
+        let mut any = p.rect[2] > 0.0 && p.rect[3] > 0.0;
+        for c in &primitives[start + 1..close] {
+            if c.rect[2] > 0.0 && c.rect[3] > 0.0 {
+                if !any {
+                    lo = [c.rect[0], c.rect[1]];
+                    hi = [c.rect[0] + c.rect[2], c.rect[1] + c.rect[3]];
+                    any = true;
+                } else {
+                    lo = [lo[0].min(c.rect[0]), lo[1].min(c.rect[1])];
+                    hi = [
+                        hi[0].max(c.rect[0] + c.rect[2]),
+                        hi[1].max(c.rect[1] + c.rect[3]),
+                    ];
+                }
+            }
+        }
+        if !any {
+            return false;
+        }
+        [lo[0] - pad, lo[1] - pad, hi[0] + pad, hi[1] + pad]
+    };
+    pt[0] >= bounds[0] && pt[0] < bounds[2] && pt[1] >= bounds[1] && pt[1] < bounds[3]
+}
+
 fn push_unsupported(
     list: &mut Vec<UnsupportedHit>,
     total: &mut usize,
@@ -224,6 +303,7 @@ impl Scene {
         let sy = y as f32 + 0.5;
 
         let mut scissor_stack = [[0u32, 0u32, self.width, self.height]; MAX_LAYER_DEPTH + 1];
+        let mut ctx_stack = [layer::LayerCtx::root((self.width, self.height)); MAX_LAYER_DEPTH + 1];
         let mut depth = 0usize;
 
         let mut ring: VecDeque<PixelContribution> = VecDeque::with_capacity(cap.min(32));
@@ -288,7 +368,17 @@ impl Scene {
                     break;
                 }
                 if p.params[2] != 0.0 {
-                    if inside_scissor {
+                    if p.fill[3] > 0.0
+                        && inside_scissor
+                        && layer_scope_may_hit_pixel(
+                            &self.primitives,
+                            cursor,
+                            close,
+                            ctx_stack[depth],
+                            [sx, sy],
+                            p.params[2].abs() * 3.0 + 1.0,
+                        )
+                    {
                         push_unsupported(
                             &mut unsupported,
                             &mut total_unsupported,
@@ -351,15 +441,27 @@ impl Scene {
                         cursor = close + 1;
                         continue;
                     }
+                    let next_ctx = ctx_stack[depth].inline_child(p.clip);
                     depth += 1;
                     scissor_stack[depth] = sub_scissor;
+                    ctx_stack[depth] = next_ctx;
                     cursor += 1;
                     continue;
                 }
 
-                // Non-inline layer: zero alpha draws nothing; otherwise report explicitly without
-                // allocating an offscreen layer buffer.
-                if p.fill[3] > 0.0 && inside_scissor {
+                // Non-inline layer: zero alpha draws nothing; narrow hits using `plan_scope`
+                // bounds so off-pixel isolated/transformed layers do not taint unrelated pixels.
+                if p.fill[3] > 0.0
+                    && inside_scissor
+                    && layer_scope_may_hit_pixel(
+                        &self.primitives,
+                        cursor,
+                        close,
+                        ctx_stack[depth],
+                        [sx, sy],
+                        1.0,
+                    )
+                {
                     let transformed = p.turn.is_some_and(|t| t[0] != 0.0) || p.params[3] == 3.0;
                     if transformed {
                         push_unsupported(

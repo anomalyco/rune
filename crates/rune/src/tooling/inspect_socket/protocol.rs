@@ -511,6 +511,13 @@ fn parse_capture_save(mut params: Map<String, Value>) -> Result<Method, String> 
     if path_str.contains('\0') {
         return Err("capture.save \"path\" must not contain NUL bytes".into());
     }
+    let has_runecap_ext = std::path::Path::new(path_str)
+        .extension()
+        .and_then(std::ffi::OsStr::to_str)
+        .is_some_and(|e| e.eq_ignore_ascii_case("runecap"));
+    if !has_runecap_ext {
+        return Err("capture.save \"path\" must end with the .runecap extension".into());
+    }
     let max_bytes = match params.get("maxBytes") {
         None | Some(Value::Null) => DEFAULT_CAPTURE_MAX_BYTES,
         Some(v) => {

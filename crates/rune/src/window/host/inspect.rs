@@ -10,7 +10,7 @@ use super::Host;
 use crate::frame::capture::{CaptureKind, CapturedData};
 use crate::time::Instant;
 use crate::rewind::capture::{
-    CaptureOptions, ObservedSurfaceCounts, PrivacyPolicy, freeze_runecap_core,
+    CaptureOptions, ObservedSurfaceCounts, PrivacyPolicy, prepare_runecap_core,
 };
 use crate::tooling::inspect_socket::protocol::{
     ClockMode, ERR_ACTION_REJECTED, ERR_CAPTURE, ERR_CLOCK, ERR_INPUT, ERR_SHUTDOWN,
@@ -43,9 +43,11 @@ struct PendingWait {
 
 /// Event-loop-owned bridge for `--inspect-socket`, stored on [`crate::window::Windows`].
 pub(in crate::window) struct InspectBridge {
+    /// Declared before `server` so pending waits cancel before `server` shuts down even if a
+    /// field drops directly without calling `shutdown()`.
+    waits: Vec<PendingWait>,
     server: InspectServer,
     default_window: Option<String>,
-    waits: Vec<PendingWait>,
 }
 
 impl InspectBridge {
@@ -71,6 +73,13 @@ impl InspectBridge {
         hosts: &mut [Option<Box<dyn AnyHost>>],
         now: Instant,
     ) {
+        if self.server.take_idle_disconnect() {
+            for slot in hosts.iter_mut().flatten() {
+                if let Some(h) = slot.as_inspect_host() {
+                    h.inspect.semantic.trim_idle();
+                }
+            }
+        }
         while let Some(incoming) = self.server.try_recv() {
             self.dispatch_one(incoming, hosts, now);
         }
@@ -287,6 +296,21 @@ impl InspectBridge {
                             })),
                         );
                     }
+                    Err(ActionDispatchError::StalePending { current }) => {
+                        reply.send_err(
+                            ERR_STALE_REVISION,
+                            format!(
+                                "stale tree revision: runtime has uncommitted mutations or queued actions at revision {current}; await next frame and re-query tree"
+                            ),
+                            Some(json!({
+                                "window": key,
+                                "frame": before_frame,
+                                "expectedRevision": revision,
+                                "currentRevision": current,
+                                "pendingChanges": true,
+                            })),
+                        );
+                    }
                     Err(ActionDispatchError::Rejected(reason)) => {
                         reply.send_err(
                             ERR_ACTION_REJECTED,
@@ -328,46 +352,37 @@ impl InspectBridge {
                 } else {
                     PrivacyPolicy::Allowlist { keys: allow_keys }
                 };
+                let window_label = (!policy.is_strict()).then(|| key.clone());
+                let deltas = host.inspect.semantic.recent_deltas_for_policy(&policy);
                 let opts = CaptureOptions {
                     max_bytes,
                     privacy: policy,
                     build_id,
-                    window_label: Some(key.clone()),
+                    window_label,
                     extra_unsupported: Vec::new(),
                 };
                 let clip = host.app.rt().motion.rewind().map(crate::rewind::Rewind::snapshot_clip);
-                let deltas = host.inspect.semantic.recent_deltas();
-                match freeze_runecap_core(
+                // Prepare raw in-memory observations on the UI thread; JSON encoding, BLAKE3
+                // hashing, byte-budget trimming, and disk I/O all run off the UI thread on `writer`.
+                let capture = prepare_runecap_core(
                     host.app.rt(),
                     clip.as_ref(),
                     None,
+                    Some(host.inspect.semantic.id_table()),
                     Some(&deltas),
                     Some(surface),
                     frame,
                     &opts,
-                ) {
-                    Ok((cap, bytes)) => {
-                        writer.submit_capture(CaptureWriteJob {
-                            window: key,
-                            frame,
-                            revision,
-                            path,
-                            bytes,
-                            truncated: cap.truncation.truncated,
-                            retained_frames: cap.coverage.retained_frames,
-                            dropped_frames: cap.coverage.dropped_oldest_frames,
-                            privacy_mode: cap.privacy.mode,
-                            reply,
-                        });
-                    }
-                    Err(err) => {
-                        reply.send_err(
-                            ERR_CAPTURE,
-                            err.to_string(),
-                            Some(json!({ "window": key, "frame": frame, "revision": revision })),
-                        );
-                    }
-                }
+                );
+                writer.submit_capture(CaptureWriteJob {
+                    window: key,
+                    frame,
+                    revision,
+                    path,
+                    max_bytes,
+                    capture: Box::new(capture),
+                    reply,
+                });
             }
             Method::Snap { window, path, rect } => {
                 let Some((key, host)) = resolve_host_mut(hosts, window.as_deref(), self.default_window.as_deref()) else {

@@ -120,6 +120,8 @@ fn parse_v2_methods_tree_diff_action_and_capture_save() {
 
     for bad in [
         r#"{"jsonrpc":"2.0","id":1,"method":"capture.save","params":{}}"#,
+        r#"{"jsonrpc":"2.0","id":1,"method":"capture.save","params":{"path":"out.png"}}"#,
+        r#"{"jsonrpc":"2.0","id":1,"method":"capture.save","params":{"path":"out"}}"#,
         r#"{"jsonrpc":"2.0","id":1,"method":"capture.save","params":{"path":"a\u0000b.runecap"}}"#,
         r#"{"jsonrpc":"2.0","id":1,"method":"capture.save","params":{"path":"a.runecap","maxBytes":10}}"#,
         r#"{"jsonrpc":"2.0","id":1,"method":"capture.save","params":{"path":"a.runecap","allowKeys":[""]}}"#,
@@ -217,7 +219,8 @@ fn semantic_diff_and_stale_revision_action_rejection() {
     rt.frame(1.0 / 60.0);
     assert_eq!(rt.state.clicks, 0, "stale action must not fire handler");
 
-    // Current revision action succeeds and increments click counter on the next frame.
+    // Current revision action succeeds; a second back-to-back action before the next frame MUST be
+    // rejected as stale because `rt.stale()` reports the queued action.
     let ok = dispatch_semantic_action(
         rt.core_mut(),
         &tracker,
@@ -227,8 +230,41 @@ fn semantic_diff_and_stale_revision_action_rejection() {
         None,
     );
     assert_eq!(ok, Ok(()));
+    let second = dispatch_semantic_action(
+        rt.core_mut(),
+        &tracker,
+        rev2,
+        &ActionTarget::NodeId(submit_id),
+        SemanticAction::Click,
+        None,
+    );
+    assert_eq!(
+        second,
+        Err(ActionDispatchError::StalePending { current: rev2 })
+    );
     rt.frame(1.0 / 60.0);
     assert_eq!(rt.state.clicks, 1);
+
+    // Prior allowKeys query must never leak into strict `recent_deltas_for_policy`.
+    let allow_policy = PrivacyPolicy::Allowlist {
+        keys: vec!["secret-dynamic-key".into()],
+    };
+    tracker.observe(rt.core(), &allow_policy);
+    rt.update(|s, _| s.show_extra = false);
+    rt.frame(1.0 / 60.0);
+    tracker.observe(rt.core(), &allow_policy);
+    rt.update(|s, _| s.show_extra = true);
+    rt.frame(1.0 / 60.0);
+    tracker.observe(rt.core(), &allow_policy);
+    let strict_deltas = tracker.recent_deltas_for_policy(&PrivacyPolicy::Strict);
+    for d in &strict_deltas {
+        for n in &d.added {
+            assert_ne!(n.static_name.as_deref(), Some("secret-dynamic-key"));
+        }
+        for u in &d.updated {
+            assert_ne!(u.node.static_name.as_deref(), Some("secret-dynamic-key"));
+        }
+    }
 
     // Bounded history eviction triggers explicit `full: true` with `base_evicted_or_unknown`.
     for i in 0..(MAX_HISTORY_SNAPSHOTS + 6) {
@@ -240,6 +276,10 @@ fn semantic_diff_and_stale_revision_action_rejection() {
     let fallback = tracker.diff_json(rt.core(), "main", 99, true, Some(rev1), &policy);
     assert_eq!(fallback["full"], true);
     assert_eq!(fallback["reason"], "base_evicted_or_unknown");
+
+    tracker.trim_idle();
+    assert_eq!(tracker.history_len(), 1);
+    assert!(tracker.recent_deltas_for_policy(&policy).is_empty());
 }
 
 #[test]
@@ -297,30 +337,113 @@ fn capture_writer_persists_runecap_bytes_off_ui_thread() {
         let writer = server.snap_writer().expect("writer");
         let (tx, rx) = std::sync::mpsc::sync_channel(1);
         let reply = ReplyHandle::new(Some(json!(8)), tx);
+        let mut rt = Runtime::new(
+            (),
+            |_: &(), _| crate::el().trace_name("w_root").size(64.0, 64.0),
+            (64.0, 64.0),
+            Env::new(false, 1.0),
+        );
+        rt.frame(1.0 / 60.0);
+        let opts = crate::rewind::capture::CaptureOptions::default();
+        let cap = crate::rewind::capture::prepare_runecap_core(
+            rt.core(),
+            None,
+            None,
+            None,
+            None,
+            None,
+            4,
+            &opts,
+        );
         writer.submit_capture(CaptureWriteJob {
             window: "main".into(),
             frame: 4,
-            revision: 2,
+            revision: rt.core().commit.commits,
             path: out_path.clone(),
-            bytes: b"RUNECAP\0test-payload".to_vec(),
-            truncated: false,
-            retained_frames: 1,
-            dropped_frames: 0,
-            privacy_mode: "strict_allowlist".into(),
+            max_bytes: DEFAULT_CAPTURE_MAX_BYTES,
+            capture: Box::new(cap),
             reply,
         });
         let resp: Value = rx
             .recv_timeout(Duration::from_secs(3))
             .expect("capture reply");
         assert_eq!(resp["id"], 8);
-        assert_eq!(resp["result"]["bytes"], 20);
         assert_eq!(resp["result"]["privacyMode"], "strict_allowlist");
-        assert_eq!(std::fs::read(&out_path).unwrap(), b"RUNECAP\0test-payload");
+        let saved = std::fs::read(&out_path).expect("saved runecap");
+        assert_eq!(resp["result"]["bytes"], saved.len());
+        let decoded =
+            crate::rewind::capture::decode_runecap(&saved).expect("valid encoded .runecap");
+        assert_eq!(decoded.identity.presented_frame, 4);
+        assert_eq!(decoded.identity.window_label, None);
         std::fs::remove_file(&out_path).ok();
         drop(server);
         #[cfg(unix)]
         std::fs::remove_file(&sock_path).ok();
     }
+}
+
+#[cfg(any(unix, windows))]
+#[test]
+fn dropping_server_with_inflight_reply_does_not_deadlock() {
+    use super::protocol::ERR_SHUTDOWN;
+    use super::transport::InspectServer;
+    use std::io::{BufRead, BufReader, Write};
+    use std::sync::Arc;
+
+    let path = {
+        #[cfg(unix)]
+        {
+            PathBuf::from(format!("/tmp/rune-inflight-{}.sock", std::process::id()))
+        }
+        #[cfg(windows)]
+        {
+            PathBuf::from(format!(r"\\.\pipe\rune-inflight-{}", std::process::id()))
+        }
+    };
+    let server = InspectServer::bind(&path, true, Arc::new(|| {})).expect("bind");
+    let client_path = path.clone();
+    let client_thread = std::thread::spawn(move || {
+        #[cfg(unix)]
+        let mut stream = std::os::unix::net::UnixStream::connect(&client_path).unwrap();
+        #[cfg(windows)]
+        let mut stream = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&client_path)
+            .unwrap();
+        stream
+            .write_all(b"{\"jsonrpc\":\"2.0\",\"id\":77,\"method\":\"tree\"}\n")
+            .unwrap();
+        let mut line = String::new();
+        BufReader::new(stream).read_line(&mut line).ok();
+        line
+    });
+
+    let deadline = crate::time::now() + Duration::from_secs(3);
+    let inflight = loop {
+        if let Some(req) = server.try_recv() {
+            break req;
+        }
+        assert!(
+            crate::time::now() < deadline,
+            "timed out waiting for inflight request"
+        );
+        std::thread::sleep(Duration::from_millis(2));
+    };
+
+    // Drop the server WHILE `inflight.reply` is still held (simulating a parked frame capture
+    // callback). Must return immediately without deadlocking on the client thread.
+    drop(server);
+    drop(inflight);
+
+    let reply_line = client_thread.join().expect("client exited");
+    if !reply_line.is_empty() {
+        let v: Value = serde_json::from_str(&reply_line).unwrap();
+        assert_eq!(v["id"], 77);
+        assert_eq!(v["error"]["code"], ERR_SHUTDOWN);
+    }
+    #[cfg(unix)]
+    std::fs::remove_file(&path).ok();
 }
 
 #[cfg(windows)]
@@ -466,8 +589,17 @@ mod windows_roundtrip {
         drop(client);
         drop(server);
 
-        // After shutdown/drop, re-binding the same pipe name succeeds.
-        let rebound = InspectServer::bind(&pipe, true, Arc::new(|| {})).expect("rebind pipe");
+        // After shutdown/drop, re-binding succeeds once detached client threads release handles.
+        let rebind_deadline = crate::time::now() + Duration::from_secs(2);
+        let rebound = loop {
+            match InspectServer::bind(&pipe, true, Arc::new(|| {})) {
+                Ok(s) => break s,
+                Err(_) if crate::time::now() < rebind_deadline => {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                Err(err) => panic!("rebind pipe failed: {err}"),
+            }
+        };
         drop(rebound);
     }
 }

@@ -1,12 +1,15 @@
 //! Offline semantic diffing, first-bad-frame detection, and Markdown/text diagnostic summary
 //! formatting for `.runecap` bundles.
+//!
+//! Keep the `.runecap` v1 interval-spike / idle-gap heuristic synchronized with
+//! `crates/rune-cli/src/capture.rs` (which intentionally avoids depending on `rune` / `wgpu`).
 
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
 
 use super::{
-    BadFrameFinding, BadFrameReason, CaptureSummary, Runecap, SemanticDelta, SemanticDivergence,
-    SemanticNode, SemanticNodeUpdate, SemanticSnapshot,
+    BadFrameFinding, BadFrameReason, CaptureSummary, IDLE_GAP_THRESHOLD_MS, Runecap, SemanticDelta,
+    SemanticDivergence, SemanticNode, SemanticNodeUpdate, SemanticSnapshot,
 };
 
 /// Computes the exact incremental semantic delta transforming `base` into `next`.
@@ -144,36 +147,47 @@ fn edge_distance_pt(a: [i32; 5], b: [i32; 5]) -> f32 {
 }
 
 impl Runecap {
-    /// Returns the median and maximum observed frame intervals (ms), if any were captured.
+    /// Returns the median and maximum **active** observed frame intervals (ms), excluding resting
+    /// idle pauses (`>= IDLE_GAP_THRESHOLD_MS`).
     pub fn interval_stats_ms(&self) -> Option<(f32, f32)> {
-        if self.frame_intervals_ms.is_empty() {
-            return None;
-        }
         let mut sorted: Vec<f32> = self
-            .frame_intervals_ms
+            .frame_intervals
             .iter()
-            .copied()
-            .filter(|v| v.is_finite() && *v >= 0.0)
+            .map(|s| s.dt_ms)
+            .filter(|&v| v.is_finite() && v >= 0.0 && v < IDLE_GAP_THRESHOLD_MS)
             .collect();
         if sorted.is_empty() {
             return None;
         }
         sorted.sort_by(f32::total_cmp);
-        let median = sorted[sorted.len() / 2];
-        let max = sorted[sorted.len() - 1];
-        Some((median, max))
+        Some((sorted[sorted.len() / 2], sorted[sorted.len() - 1]))
     }
 
-    /// Identifies the earliest observed anomalous frame across geometry jumps, frame-interval
-    /// spikes (`> 2.5x` median and `>= 25 ms`), and recorded perf/watchdog observations.
+    /// Counts observed intervals at or above [`IDLE_GAP_THRESHOLD_MS`] (resting window pauses).
+    pub fn idle_gap_count(&self) -> usize {
+        self.frame_intervals
+            .iter()
+            .filter(|s| s.dt_ms.is_finite() && s.dt_ms >= IDLE_GAP_THRESHOLD_MS)
+            .count()
+    }
+
+    fn rel_ms_for_observed_frame(&self, observed_index: u64) -> Option<f64> {
+        let local = observed_index.checked_sub(self.coverage.dropped_oldest_frames)?;
+        let idx = usize::try_from(local).ok()?;
+        self.timeline_frames.get(idx).map(|f| f.rel_ms)
+    }
+
+    /// Identifies the earliest observed anomalous frame across geometry jumps, active
+    /// frame-interval spikes (`> 2.5x` active median, `>= 25 ms`, and `< IDLE_GAP_THRESHOLD_MS`),
+    /// and recorded perf/watchdog observations, all compared on true observed frame indices.
     pub fn first_bad_frame(&self) -> Option<BadFrameFinding> {
+        let base_frame = self.coverage.dropped_oldest_frames;
         let mut best: Option<BadFrameFinding> = None;
         let mut consider = |finding: BadFrameFinding| {
-            let replace = match &best {
-                None => true,
-                Some(prev) => finding.frame_index < prev.frame_index,
-            };
-            if replace {
+            if best
+                .as_ref()
+                .is_none_or(|p| finding.frame_index < p.frame_index)
+            {
                 best = Some(finding);
             }
         };
@@ -209,7 +223,7 @@ impl Runecap {
             }
             if !jump_ids.is_empty() {
                 consider(BadFrameFinding {
-                    frame_index: idx,
+                    frame_index: base_frame.saturating_add(idx as u64),
                     rel_ms: Some(frame.rel_ms),
                     reason: BadFrameReason::GeometryJump {
                         max_jump_pt: max_jump,
@@ -220,21 +234,20 @@ impl Runecap {
             }
         }
 
-        // 2. Earliest observed frame-interval spike (informational timing observation).
+        // 2. Earliest observed active frame-interval spike (idle gaps excluded).
         if let Some((median, _)) = self.interval_stats_ms() {
             let threshold = (median * 2.5).max(25.0);
-            if let Some((idx, &iv)) = self
-                .frame_intervals_ms
+            if let Some(sample) = self
+                .frame_intervals
                 .iter()
-                .enumerate()
-                .find(|&(_, &v)| v > threshold)
+                .filter(|s| s.dt_ms < IDLE_GAP_THRESHOLD_MS && s.dt_ms > threshold)
+                .min_by_key(|s| s.frame_index)
             {
-                let frame_idx = idx.saturating_add(1);
                 consider(BadFrameFinding {
-                    frame_index: frame_idx,
-                    rel_ms: self.timeline_frames.get(frame_idx).map(|f| f.rel_ms),
+                    frame_index: sample.frame_index,
+                    rel_ms: self.rel_ms_for_observed_frame(sample.frame_index),
                     reason: BadFrameReason::FrameIntervalSpike {
-                        interval_ms: iv,
+                        interval_ms: sample.dt_ms,
                         median_ms: median,
                     },
                 });
@@ -243,10 +256,10 @@ impl Runecap {
 
         // 3. Earliest recorded perf/watchdog observation.
         if let Some(obs) = self.perf_observations.iter().min_by_key(|p| p.frame_index) {
-            let frame_idx = obs.frame_index as usize;
+            let frame_idx = u64::from(obs.frame_index);
             consider(BadFrameFinding {
                 frame_index: frame_idx,
-                rel_ms: self.timeline_frames.get(frame_idx).map(|f| f.rel_ms),
+                rel_ms: self.rel_ms_for_observed_frame(frame_idx),
                 reason: BadFrameReason::PerfObservation {
                     kind: obs.kind.clone(),
                     value_ms: obs.value_ms,
@@ -280,6 +293,7 @@ impl Runecap {
             truncated: self.truncation.truncated,
             median_interval_ms: stats.map(|s| s.0),
             max_interval_ms: stats.map(|s| s.1),
+            idle_gap_count: self.idle_gap_count(),
             jump_frame_count,
             unsupported_feature_count: self.unsupported_features.len(),
             first_bad_frame: self.first_bad_frame(),
@@ -377,8 +391,9 @@ impl Runecap {
         if let (Some(med), Some(max)) = (sum.median_interval_ms, sum.max_interval_ms) {
             writeln!(
                 out,
-                "- Observed frame intervals (not a rerun promise): median {med:.2} ms, max {max:.2} ms ({} samples)",
-                self.frame_intervals_ms.len()
+                "- Observed active frame intervals (not a rerun promise): median {med:.2} ms, max {max:.2} ms ({} samples, {} idle gaps >= {IDLE_GAP_THRESHOLD_MS:.0} ms)",
+                self.frame_intervals.len(),
+                sum.idle_gap_count
             )
             .ok();
         }
@@ -386,7 +401,7 @@ impl Runecap {
             Some(bad) => {
                 let rel = bad
                     .rel_ms
-                    .map_or_else(|| "n/a".into(), |ms| format!("{ms:.2} ms"));
+                    .map_or_else(|| "evicted".into(), |ms| format!("{ms:.2} ms"));
                 writeln!(
                     out,
                     "- First observed bad frame: #{} ({rel}) — {:?}",

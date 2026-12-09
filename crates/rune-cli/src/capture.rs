@@ -1,13 +1,18 @@
 //! Offline `.runecap` v1 diagnostic bundle reader, first-bad-frame analyzer, semantic diff tool,
 //! and live `capture.save` trigger over `--inspect-socket`.
 //!
-//! Validates the 68-byte binary header, hard pre-allocation count ceilings, payload length, and
-//! BLAKE3 checksum before decoding any JSON payload arrays.
+//! # Wire contract parity
+//! `rune-cli` intentionally omits a Cargo dependency on `rune` so the CLI stays free of GPU/window
+//! crates. Keep every constant, header layout offset, flag cross-check, hard cap, `frameIntervals`
+//! tuple (`[frameIndex, dtMs]`), and `IDLE_GAP_THRESHOLD_MS` heuristic synchronized with the
+//! canonical implementation in `crates/rune/src/rewind/capture/{mod,format,decode,summary}.rs`.
 
 use std::collections::BTreeMap;
+use std::ffi::OsStr;
 use std::fmt::Write as _;
-use std::fs;
-use std::path::Path;
+use std::fs::File;
+use std::io::Read;
+use std::path::{Path, PathBuf};
 
 use serde_json::{Value, json};
 
@@ -17,12 +22,14 @@ use crate::inspect_mcp::send_inspect_rpc;
 
 /// Eight-byte magic prefix matching `rune::rewind::capture::RUNECAP_MAGIC`.
 pub const RUNECAP_MAGIC: &[u8; 8] = b"RUNECAP\0";
-/// Supported `.runecap` format version.
+/// Supported `.runecap` format version (`rune::rewind::capture::RUNECAP_VERSION`).
 pub const RUNECAP_VERSION: u16 = 1;
-/// Fixed header byte size before canonical JSON payload.
+/// Fixed header byte size before canonical JSON payload (`rune::rewind::capture::RUNECAP_HEADER_LEN`).
 pub const RUNECAP_HEADER_LEN: usize = 68;
 /// Default safety limit when reading `.runecap` files (16 MiB).
 pub const MAX_DECODE_BYTES: usize = 16 * 1024 * 1024;
+/// Interval threshold (ms) matching `rune::rewind::capture::IDLE_GAP_THRESHOLD_MS`.
+pub const IDLE_GAP_THRESHOLD_MS: f64 = 500.0;
 
 const HEADER_FLAG_PRIVACY_STRICT: u16 = 1 << 0;
 const HEADER_FLAG_TRUNCATED: u16 = 1 << 1;
@@ -95,6 +102,25 @@ impl SemanticDiff {
     }
 }
 
+/// Reads at most `max_bytes` from `path` using a bounded `Read::take` stream (avoids TOCTOU
+/// races and unbounded reads on growing files or special streams).
+pub fn read_file_bounded(path: &Path, max_bytes: usize) -> Result<Vec<u8>, CliError> {
+    let file = File::open(path)
+        .map_err(|e| CliError::new(format!("failed to open {}: {e}", path.display())))?;
+    let limit = (max_bytes as u64).saturating_add(1);
+    let mut buf = Vec::new();
+    file.take(limit)
+        .read_to_end(&mut buf)
+        .map_err(|e| CliError::new(format!("failed to read {}: {e}", path.display())))?;
+    if buf.len() > max_bytes {
+        return Err(CliError::new(format!(
+            "{} exceeds safety limit of {max_bytes} bytes",
+            path.display()
+        )));
+    }
+    Ok(buf)
+}
+
 fn read_u16_le(bytes: &[u8], off: usize) -> u16 {
     u16::from_le_bytes([bytes[off], bytes[off + 1]])
 }
@@ -118,6 +144,15 @@ fn check_count(
         ));
     }
     Ok(())
+}
+
+fn payload_privacy_is_strict(privacy: &Value) -> bool {
+    privacy["mode"].as_str() == Some("strict_allowlist")
+        && privacy["rawTextExcluded"].as_bool() == Some(true)
+        && privacy["dynamicKeysExcluded"].as_bool() == Some(true)
+        && privacy["secureInputExcluded"].as_bool() == Some(true)
+        && privacy["imeTextEventsExcluded"].as_bool() == Some(true)
+        && privacy["externalEffectsExcluded"].as_bool() == Some(true)
 }
 
 /// Validates a `.runecap` 68-byte binary header before allocating any payload buffer.
@@ -206,7 +241,7 @@ pub fn parse_header(bytes: &[u8], max_bytes: usize) -> Result<RunecapHeader, Str
     })
 }
 
-/// Validates and decodes raw `.runecap` bytes under `max_bytes`.
+/// Validates and decodes raw `.runecap` bytes under `max_bytes` (including count and flag parity).
 pub fn decode_bytes(bytes: &[u8], max_bytes: usize) -> Result<DecodedRunecap, String> {
     if bytes.len() > max_bytes {
         return Err(format!(
@@ -264,6 +299,23 @@ pub fn decode_bytes(bytes: &[u8], max_bytes: usize) -> Result<DecodedRunecap, St
         "semantic_delta_count",
     )?;
 
+    let Some(payload_truncated) = payload["truncation"]["truncated"].as_bool() else {
+        return Err("missing boolean truncation.truncated in .runecap payload".into());
+    };
+    if header.is_truncated() != payload_truncated {
+        return Err(format!(
+            ".runecap header flag truncated={} disagrees with payload value {payload_truncated}",
+            header.is_truncated()
+        ));
+    }
+    let payload_strict = payload_privacy_is_strict(&payload["privacy"]);
+    if header.is_privacy_strict() != payload_strict {
+        return Err(format!(
+            ".runecap header flag privacy_strict={} disagrees with payload value {payload_strict}",
+            header.is_privacy_strict()
+        ));
+    }
+
     Ok(DecodedRunecap {
         header,
         payload,
@@ -271,24 +323,14 @@ pub fn decode_bytes(bytes: &[u8], max_bytes: usize) -> Result<DecodedRunecap, St
     })
 }
 
-/// Reads a `.runecap` file from disk, rejecting oversized files before loading bytes into RAM.
+/// Reads and validates a `.runecap` file from disk using bounded streaming I/O.
 pub fn read_file(path: &Path) -> Result<DecodedRunecap, CliError> {
-    let meta = fs::metadata(path)
-        .map_err(|e| CliError::new(format!("failed to stat {}: {e}", path.display())))?;
-    if meta.len() > MAX_DECODE_BYTES as u64 {
-        return Err(CliError::new(format!(
-            "{} is {} bytes, exceeding safety limit of {MAX_DECODE_BYTES} bytes",
-            path.display(),
-            meta.len()
-        )));
-    }
-    let bytes = fs::read(path)
-        .map_err(|e| CliError::new(format!("failed to read {}: {e}", path.display())))?;
+    let bytes = read_file_bounded(path, MAX_DECODE_BYTES)?;
     decode_bytes(&bytes, MAX_DECODE_BYTES)
         .map_err(|e| CliError::new(format!("{}: {e}", path.display())))
 }
 
-/// Encodes a test/helper `.runecap` v1 binary buffer with valid counts and BLAKE3 checksum.
+/// Encodes a test `.runecap` v1 binary buffer with valid counts and BLAKE3 checksum.
 #[cfg(test)]
 pub(crate) fn pack_for_test(payload: &Value, flags: u16) -> Vec<u8> {
     let raw = serde_json::to_vec(payload).unwrap();
@@ -315,16 +357,31 @@ pub(crate) fn pack_for_test(payload: &Value, flags: u16) -> Vec<u8> {
     out
 }
 
-/// Finds the earliest observed bad frame (jump, interval spike, or perf observation).
+/// Finds the earliest observed bad frame (matching `rune::rewind::capture::Runecap::first_bad_frame`)
+/// using true observed frame indices (`droppedOldestFrames + localIndex`) and filtering idle gaps.
 pub fn find_first_bad_frame(payload: &Value) -> Option<Value> {
-    let mut best: Option<(usize, Value)> = None;
-    let mut consider = |idx: usize, val: Value| {
+    let base_frame = payload["coverage"]["droppedOldestFrames"]
+        .as_u64()
+        .unwrap_or(0);
+    let frames_slice = payload["timelineFrames"].as_array().map(Vec::as_slice);
+    let rel_ms_for = |obs_idx: u64| -> Value {
+        obs_idx
+            .checked_sub(base_frame)
+            .and_then(|k| usize::try_from(k).ok())
+            .and_then(|k| frames_slice.and_then(|fs| fs.get(k)))
+            .and_then(|f| f.get(0))
+            .cloned()
+            .unwrap_or(Value::Null)
+    };
+
+    let mut best: Option<(u64, Value)> = None;
+    let mut consider = |idx: u64, val: Value| {
         if best.as_ref().is_none_or(|(b, _)| idx < *b) {
             best = Some((idx, val));
         }
     };
 
-    if let Some(frames) = payload["timelineFrames"].as_array() {
+    if let Some(frames) = frames_slice {
         for (idx, frame) in frames.iter().enumerate() {
             let rel_ms = frame.get(0).and_then(Value::as_f64);
             let mut jump_ids = Vec::new();
@@ -338,10 +395,11 @@ pub fn find_first_bad_frame(payload: &Value) -> Option<Value> {
                 }
             }
             if !jump_ids.is_empty() {
+                let obs = base_frame.saturating_add(idx as u64);
                 consider(
-                    idx,
+                    obs,
                     json!({
-                        "frameIndex": idx,
+                        "frameIndex": obs,
                         "relMs": rel_ms,
                         "kind": "geometry_jump",
                         "elementIds": jump_ids,
@@ -352,29 +410,39 @@ pub fn find_first_bad_frame(payload: &Value) -> Option<Value> {
         }
     }
 
-    if let Some(ivs) = payload["frameIntervalsMs"].as_array() {
-        let mut vals: Vec<f64> = ivs
+    if let Some(ivs) = payload["frameIntervals"].as_array() {
+        let samples: Vec<(u64, f64)> = ivs
             .iter()
-            .filter_map(Value::as_f64)
-            .filter(|v| v.is_finite() && *v >= 0.0)
+            .filter_map(|pair| {
+                let fidx = pair.get(0).and_then(Value::as_u64)?;
+                let dt = pair
+                    .get(1)
+                    .and_then(Value::as_f64)
+                    .filter(|v| v.is_finite() && *v >= 0.0)?;
+                Some((fidx, dt))
+            })
             .collect();
-        if !vals.is_empty() {
-            vals.sort_by(f64::total_cmp);
-            let median = vals[vals.len() / 2];
+        let mut active: Vec<f64> = samples
+            .iter()
+            .map(|&(_, dt)| dt)
+            .filter(|&dt| dt < IDLE_GAP_THRESHOLD_MS)
+            .collect();
+        if !active.is_empty() {
+            active.sort_by(f64::total_cmp);
+            let median = active[active.len() / 2];
             let threshold = (median * 2.5).max(25.0);
-            if let Some((idx, v)) = ivs
+            if let Some(&(frame_idx, dt)) = samples
                 .iter()
-                .filter_map(Value::as_f64)
-                .enumerate()
-                .find(|&(_, v)| v > threshold)
+                .filter(|&&(_, dt)| dt < IDLE_GAP_THRESHOLD_MS && dt > threshold)
+                .min_by_key(|&&(fidx, _)| fidx)
             {
-                let frame_idx = idx.saturating_add(1);
                 consider(
                     frame_idx,
                     json!({
                         "frameIndex": frame_idx,
+                        "relMs": rel_ms_for(frame_idx),
                         "kind": "frame_interval_spike",
-                        "intervalMs": v,
+                        "intervalMs": dt,
                         "medianMs": median,
                     }),
                 );
@@ -385,13 +453,14 @@ pub fn find_first_bad_frame(payload: &Value) -> Option<Value> {
     if let Some(obs) = payload["perfObservations"].as_array()
         && let Some(earliest) = obs
             .iter()
-            .filter_map(|p| p["f"].as_u64().map(|f| (f as usize, p)))
+            .filter_map(|p| p["f"].as_u64().map(|f| (f, p)))
             .min_by_key(|(f, _)| *f)
     {
         consider(
             earliest.0,
             json!({
                 "frameIndex": earliest.0,
+                "relMs": rel_ms_for(earliest.0),
                 "kind": "perf_observation",
                 "observationKind": earliest.1["k"],
                 "valueMs": earliest.1["ms"],
@@ -526,17 +595,19 @@ pub fn format_inspect_summary(decoded: &DecodedRunecap) -> String {
     writeln!(
         out,
         "  truncated: {} (budget={} bytes, reasons={})",
-        decoded.header.is_truncated() || trunc["truncated"].as_bool().unwrap_or(false),
+        decoded.header.is_truncated(),
         trunc["byteBudget"],
         trunc["reasons"]
     )
     .ok();
     writeln!(
         out,
-        "  coverage: frames={}/{} (dropped_oldest={}), semantic_nodes={}/{}, deltas={}/{}",
+        "  coverage: frames={}/{} (dropped_oldest={}), intervals={}/{}, semantic_nodes={}/{}, deltas={}/{}",
         cov["retainedFrames"],
         cov["observedFrames"],
         cov["droppedOldestFrames"],
+        cov["retainedIntervals"],
+        cov["observedIntervals"],
         cov["retainedSemanticNodes"],
         cov["observedSemanticNodes"],
         cov["retainedSemanticDeltas"],
@@ -553,6 +624,25 @@ pub fn format_inspect_summary(decoded: &DecodedRunecap) -> String {
         writeln!(out, "  unsupported_features: {}", Value::Array(uf.clone())).ok();
     }
     out
+}
+
+fn resolve_save_path(out: &Path) -> Result<PathBuf, CliError> {
+    let has_ext = out
+        .extension()
+        .and_then(OsStr::to_str)
+        .is_some_and(|e| e.eq_ignore_ascii_case("runecap"));
+    if !has_ext {
+        return Err(CliError::usage(
+            "`rune capture save --out` path must end with the .runecap extension",
+        ));
+    }
+    if out.is_absolute() {
+        Ok(out.to_path_buf())
+    } else {
+        let cwd = std::env::current_dir()
+            .map_err(|e| CliError::new(format!("failed to resolve current directory: {e}")))?;
+        Ok(cwd.join(out))
+    }
 }
 
 /// Dispatches `rune capture <subcommand>`.
@@ -619,8 +709,9 @@ fn run_diff(opts: &CaptureDiffArgs) -> Result<(), CliError> {
 }
 
 fn run_save(opts: &CaptureSaveArgs) -> Result<(), CliError> {
+    let abs_out = resolve_save_path(&opts.out)?;
     let mut params = serde_json::Map::new();
-    params.insert("path".into(), json!(opts.out.to_string_lossy()));
+    params.insert("path".into(), json!(abs_out.to_string_lossy()));
     if let Some(w) = &opts.window {
         params.insert("window".into(), json!(w));
     }

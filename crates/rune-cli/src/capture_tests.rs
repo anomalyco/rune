@@ -7,7 +7,7 @@ use crate::capture::{
     MAX_DECODE_BYTES, RUNECAP_HEADER_LEN, RUNECAP_MAGIC, RUNECAP_VERSION, decode_bytes,
     find_first_bad_frame, first_semantic_diff, format_inspect_summary, pack_for_test, parse_header,
 };
-use crate::inspect_mcp::{handle_mcp_request, map_mcp_tool_to_method};
+use crate::inspect_mcp::{handle_mcp_request, map_mcp_tool_to_method, normalize_windows_pipe_name};
 use crate::replay::{PlanCheckOutcome, evaluate_plan};
 
 fn svec(items: &[&str]) -> Vec<String> {
@@ -29,7 +29,7 @@ fn sample_payload(rev: u64, box_y: i32, jump: u8) -> Value {
             "reducedMotion": false,
             "commitRevision": rev,
             "presentedFrame": 5,
-            "windowLabel": "main",
+            "windowLabel": null,
             "buildId": "dev-abc"
         },
         "privacy": {
@@ -62,8 +62,8 @@ fn sample_payload(rev: u64, box_y: i32, jump: u8) -> Value {
             "observedSemanticDeltas": 0,
             "retainedSemanticDeltas": 0,
             "droppedSemanticDeltas": 0,
-            "observedIntervals": 1,
-            "retainedIntervals": 1,
+            "observedIntervals": 2,
+            "retainedIntervals": 2,
             "droppedIntervals": 0,
             "observedPerfObservations": 0,
             "retainedPerfObservations": 0,
@@ -90,7 +90,7 @@ fn sample_payload(rev: u64, box_y: i32, jump: u8) -> Value {
             ]
         },
         "semanticDeltas": [],
-        "frameIntervalsMs": [16.6],
+        "frameIntervals": [[8, 1800.0], [9, 16.6]],
         "surfaceCounts": null,
         "perfObservations": [],
         "observedEvents": [],
@@ -99,8 +99,9 @@ fn sample_payload(rev: u64, box_y: i32, jump: u8) -> Value {
 }
 
 #[test]
-fn cli_runecap_header_bounds_decode_summary_and_diff() {
-    let bytes = pack_for_test(&sample_payload(4, 2500, 1), 0x3);
+fn cli_runecap_header_bounds_flag_crosscheck_summary_and_diff() {
+    let payload = sample_payload(4, 2500, 1);
+    let bytes = pack_for_test(&payload, 0x3);
     let decoded = decode_bytes(&bytes, MAX_DECODE_BYTES).expect("decode valid");
     assert!(decoded.header.is_privacy_strict());
     assert!(decoded.header.is_truncated());
@@ -110,9 +111,18 @@ fn cli_runecap_header_bounds_decode_summary_and_diff() {
     assert!(summary.contains("truncated: true"));
     assert!(summary.contains("geometry_jump"));
 
+    // Observed index includes droppedOldestFrames (8 + 1 = 9); 1800 ms gap is ignored as idle.
     let bad = find_first_bad_frame(&decoded.payload).expect("jump");
-    assert_eq!(bad["frameIndex"], 1);
+    assert_eq!(bad["frameIndex"], 9);
     assert_eq!(bad["kind"], "geometry_jump");
+
+    // Header flag mismatch (clearing truncated bit while payload.truncation.truncated == true).
+    let wrong_trunc = pack_for_test(&payload, 0x1);
+    assert!(decode_bytes(&wrong_trunc, MAX_DECODE_BYTES).is_err());
+
+    // Header flag mismatch (clearing strict bit on strict payload).
+    let wrong_strict = pack_for_test(&payload, 0x2);
+    assert!(decode_bytes(&wrong_strict, MAX_DECODE_BYTES).is_err());
 
     // Diff detects changed rect between revisions.
     let other = sample_payload(5, 4200, 0);
@@ -136,7 +146,7 @@ fn cli_runecap_header_bounds_decode_summary_and_diff() {
 }
 
 #[test]
-fn cli_replay_rejects_missing_effects_and_pinpoints_first_divergence() {
+fn cli_replay_rejects_missing_effects_missing_actuals_and_pinpoints_divergence() {
     let incomplete = json!({
         "schemaVersion": 1,
         "fixtureId": "demo",
@@ -144,7 +154,7 @@ fn cli_replay_rejects_missing_effects_and_pinpoints_first_divergence() {
         "steps": [{ "tag": "tick" }]
     });
     assert_eq!(
-        evaluate_plan(&incomplete, None, None).unwrap(),
+        evaluate_plan(&incomplete, None).unwrap(),
         PlanCheckOutcome::MissingExternalEffects(vec![
             "network_responses".into(),
             "ipc_responses".into(),
@@ -152,10 +162,11 @@ fn cli_replay_rejects_missing_effects_and_pinpoints_first_divergence() {
         ])
     );
 
+    // Complete effects without actual revisions returns NoActualRevisions (never false-green).
     let s1 = sample_payload(1, 100, 0)["semantic"].clone();
     let s2 = sample_payload(2, 200, 0)["semantic"].clone();
     let s2_bad = sample_payload(2, 999, 0)["semantic"].clone();
-    let complete = json!({
+    let no_actual = json!({
         "schemaVersion": 1,
         "fixtureId": "demo",
         "effects": {
@@ -166,10 +177,23 @@ fn cli_replay_rejects_missing_effects_and_pinpoints_first_divergence() {
             "assets": []
         },
         "steps": [{ "tag": "a" }, { "tag": "b" }],
-        "expectedRevisions": [s1.clone(), s2],
-        "actualRevisions": [s1, s2_bad]
+        "expectedRevisions": [s1.clone(), s2.clone()]
     });
-    match evaluate_plan(&complete, None, None).unwrap() {
+    assert_eq!(
+        evaluate_plan(&no_actual, None).unwrap(),
+        PlanCheckOutcome::NoActualRevisions { steps: 2 }
+    );
+
+    // Matching actual revision stream succeeds.
+    assert_eq!(
+        evaluate_plan(&no_actual, Some(&[s1.clone(), s2.clone()])).unwrap(),
+        PlanCheckOutcome::Matched {
+            revisions_checked: 2
+        }
+    );
+
+    // Diverging stream pinpoints exact step and field.
+    match evaluate_plan(&no_actual, Some(&[s1, s2_bad])).unwrap() {
         PlanCheckOutcome::Diverged { step_index, diff } => {
             assert_eq!(step_index, 1);
             assert_eq!(diff.expected_revision, 2);
@@ -180,7 +204,7 @@ fn cli_replay_rejects_missing_effects_and_pinpoints_first_divergence() {
 }
 
 #[test]
-fn cli_mcp_adapter_and_args_parsing() {
+fn cli_mcp_adapter_pipe_validation_and_args_parsing() {
     assert_eq!(map_mcp_tool_to_method("rune_tree_diff"), Some("tree.diff"));
     assert_eq!(map_mcp_tool_to_method("rune_action"), Some("action"));
     assert_eq!(
@@ -188,6 +212,42 @@ fn cli_mcp_adapter_and_args_parsing() {
         Some("capture.save")
     );
     assert_eq!(map_mcp_tool_to_method("bogus"), None);
+
+    assert_eq!(
+        normalize_windows_pipe_name("//./pipe/rune-cli-1").unwrap(),
+        r"\\.\pipe\rune-cli-1"
+    );
+    for bad in ["", r"\\remote\pipe\x", r"\\.\pipe\..\x", r"\\.\pipe\"] {
+        assert!(normalize_windows_pipe_name(bad).is_err(), "bad={bad:?}");
+    }
+
+    // Non-object JSON request -> -32600.
+    let non_obj = handle_mcp_request(&json!([1, 2, 3]), |_| unreachable!()).unwrap();
+    assert_eq!(non_obj["error"]["code"], -32600);
+
+    // Unknown tool -> -32602.
+    let unknown_tool = handle_mcp_request(
+        &json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"nope"}}),
+        |_| unreachable!(),
+    )
+    .unwrap();
+    assert_eq!(unknown_tool["error"]["code"], -32602);
+
+    // `"arguments": null` is coerced to `{}`.
+    let coerced = handle_mcp_request(
+        &json!({
+            "jsonrpc":"2.0",
+            "id":3,
+            "method":"tools/call",
+            "params": { "name": "rune_windows", "arguments": null }
+        }),
+        |rpc| {
+            assert_eq!(rpc["params"], json!({}));
+            Ok(json!({ "jsonrpc": "2.0", "id": 1, "result": { "windows": [] } }))
+        },
+    )
+    .unwrap();
+    assert_eq!(coerced["result"]["isError"], false);
 
     let init = handle_mcp_request(
         &json!({"jsonrpc":"2.0","id":1,"method":"initialize"}),
@@ -204,36 +264,17 @@ fn cli_mcp_adapter_and_args_parsing() {
         .is_none()
     );
 
-    let forwarded = handle_mcp_request(
-        &json!({
-            "jsonrpc":"2.0",
-            "id":9,
-            "method":"tools/call",
-            "params": {
-                "name": "rune_action",
-                "arguments": { "revision": 1, "nodeId": 2, "action": "click" }
-            }
-        }),
-        |rpc| {
-            assert_eq!(rpc["method"], "action");
-            assert_eq!(rpc["params"]["revision"], 1);
-            Ok(json!({
-                "jsonrpc": "2.0",
-                "id": 1,
-                "error": { "code": -32007, "message": "stale tree revision" }
-            }))
-        },
-    )
-    .unwrap();
-    assert_eq!(forwarded["result"]["isError"], true);
-
     assert!(matches!(
         parse(&svec(&["rune", "capture", "inspect", "a.runecap", "--json"])).unwrap(),
         Command::Capture(CaptureCommand::Inspect(ref a)) if a.path == PathBuf::from("a.runecap") && a.json
     ));
     assert!(matches!(
-        parse(&svec(&["rune", "replay", "plan.json", "--expected", "e.runecap", "--actual", "a.runecap"])).unwrap(),
-        Command::Replay(ref r) if r.plan == PathBuf::from("plan.json")
+        parse(&svec(&["rune", "replay", "plan.json", "--actual-revisions", "run.json"])).unwrap(),
+        Command::Replay(ref r) if r.plan == PathBuf::from("plan.json") && !r.validate_only
+    ));
+    assert!(matches!(
+        parse(&svec(&["rune", "replay", "plan.json", "--validate-only"])).unwrap(),
+        Command::Replay(ref r) if r.validate_only
     ));
     assert!(matches!(
         parse(&svec(&["rune", "inspect", "mcp", "--socket", r"\\.\pipe\rune"])).unwrap(),

@@ -3,13 +3,13 @@
 use serde_json::{Map, Value};
 
 use super::{
-    CaptureError, CaptureIdentity, CoverageReport, MAX_CAPTURE_ELEMENTS, MAX_CAPTURE_FRAMES,
-    MAX_FRAME_INTERVALS, MAX_OBSERVED_EVENTS, MAX_PERF_OBSERVATIONS, MAX_SEMANTIC_DELTAS,
-    MAX_SEMANTIC_NODES, MAX_UNSUPPORTED_FEATURES, ObservedEvent, ObservedEventKind,
-    ObservedSurfaceCounts, OmittedInputs, PerfObservation, PrivacyReport, RUNECAP_VERSION, Runecap,
-    SemanticDelta, SemanticFlags, SemanticNode, SemanticNodeUpdate, SemanticSnapshot,
-    TimelineDelta, TimelineElement, TimelineFrame, TruncationReason, TruncationReport,
-    UnsupportedFeature,
+    CaptureError, CaptureIdentity, CoverageReport, FrameIntervalSample, MAX_CAPTURE_ELEMENTS,
+    MAX_CAPTURE_FRAMES, MAX_FRAME_INTERVALS, MAX_OBSERVED_EVENTS, MAX_PERF_OBSERVATIONS,
+    MAX_SEMANTIC_DELTAS, MAX_SEMANTIC_NODES, MAX_UNSUPPORTED_FEATURES, ObservedEvent,
+    ObservedEventKind, ObservedSurfaceCounts, OmittedInputs, PerfObservation, PrivacyReport,
+    RUNECAP_VERSION, Runecap, SemanticDelta, SemanticFlags, SemanticNode, SemanticNodeUpdate,
+    SemanticSnapshot, TimelineDelta, TimelineElement, TimelineFrame, TruncationReason,
+    TruncationReport, UnsupportedFeature,
 };
 
 fn req_obj<'a>(v: &'a Value, ctx: &str) -> Result<&'a Map<String, Value>, CaptureError> {
@@ -397,8 +397,12 @@ pub(super) fn runecap_from_json(v: &Value) -> Result<Runecap, CaptureError> {
     }
     let truncation = TruncationReport {
         truncated: req_bool(tm, "truncated")?,
-        byte_budget: req_u64(tm, "byteBudget")? as usize,
-        encoded_bytes: req_u64(tm, "encodedBytes")? as usize,
+        byte_budget: usize::try_from(req_u64(tm, "byteBudget")?).map_err(|_| {
+            CaptureError::InvalidPayload("truncation.byteBudget overflows usize".into())
+        })?,
+        encoded_bytes: usize::try_from(req_u64(tm, "encodedBytes")?).map_err(|_| {
+            CaptureError::InvalidPayload("truncation.encodedBytes overflows usize".into())
+        })?,
         reasons,
     };
 
@@ -517,18 +521,30 @@ pub(super) fn runecap_from_json(v: &Value) -> Result<Runecap, CaptureError> {
     }
 
     let iv_arr = req_arr(
-        root.get("frameIntervalsMs")
-            .ok_or_else(|| CaptureError::InvalidPayload("missing frameIntervalsMs".into()))?,
-        "frameIntervalsMs",
+        root.get("frameIntervals")
+            .ok_or_else(|| CaptureError::InvalidPayload("missing frameIntervals".into()))?,
+        "frameIntervals",
         MAX_FRAME_INTERVALS,
     )?;
-    let mut frame_intervals_ms = Vec::with_capacity(iv_arr.len());
+    let mut frame_intervals = Vec::with_capacity(iv_arr.len());
     for item in iv_arr {
-        let n = item
+        let pair = req_arr(item, "frameInterval", 2)?;
+        if pair.len() != 2 {
+            return Err(CaptureError::InvalidPayload(
+                "frameInterval must be [frameIndex, dtMs]".into(),
+            ));
+        }
+        let frame_index = pair[0].as_u64().ok_or_else(|| {
+            CaptureError::InvalidPayload("frameInterval frameIndex must be u64".into())
+        })?;
+        let dt = pair[1]
             .as_f64()
             .filter(|n| n.is_finite() && *n >= 0.0)
-            .ok_or_else(|| CaptureError::InvalidPayload("invalid frame interval".into()))?;
-        frame_intervals_ms.push(n as f32);
+            .ok_or_else(|| CaptureError::InvalidPayload("invalid frameInterval dtMs".into()))?;
+        frame_intervals.push(FrameIntervalSample {
+            frame_index,
+            dt_ms: dt as f32,
+        });
     }
 
     let surface_counts = match root.get("surfaceCounts") {
@@ -668,7 +684,7 @@ pub(super) fn runecap_from_json(v: &Value) -> Result<Runecap, CaptureError> {
         timeline_frames,
         semantic,
         semantic_deltas,
-        frame_intervals_ms,
+        frame_intervals,
         surface_counts,
         perf_observations,
         observed_events,

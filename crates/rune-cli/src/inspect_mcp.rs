@@ -13,6 +13,50 @@ use crate::args::InspectMcpArgs;
 const MAX_RPC_REPLY_BYTES: usize = 8 * 1024 * 1024;
 /// Safety cap for a single incoming MCP stdio line (1 MiB).
 const MAX_MCP_LINE_BYTES: usize = 1024 * 1024;
+/// Maximum UTF-16 code units allowed in a Win32 named pipe path (mirrors `rune::tooling::inspect_socket`).
+const MAX_WINDOWS_PIPE_UNITS: usize = 256;
+
+/// Validates and normalizes a Windows local named-pipe path (`\\.\pipe\<name>`), mirroring
+/// `crates/rune/src/tooling/inspect_socket.rs::normalize_windows_pipe_name`.
+pub fn normalize_windows_pipe_name(raw: &str) -> Result<String, String> {
+    if raw.is_empty() {
+        return Err("Windows named pipe path must not be empty".into());
+    }
+    if raw.contains('\0') {
+        return Err("Windows named pipe path must not contain NUL bytes".into());
+    }
+    if raw.chars().any(char::is_control) {
+        return Err("Windows named pipe path must not contain control characters".into());
+    }
+    let normalized = raw.replace('/', "\\");
+    let lower = normalized.to_ascii_lowercase();
+    let Some(rest) = lower.strip_prefix(r"\\.\pipe\").map(|_| &normalized[9..]) else {
+        return Err(format!(
+            "Windows inspect transport requires a local named pipe path starting with \\\\.\\pipe\\ (got {raw:?})"
+        ));
+    };
+    if rest.is_empty() || rest.starts_with('\\') || rest.ends_with('\\') {
+        return Err(format!(
+            "Windows pipe name after \\\\.\\pipe\\ must be non-empty without leading/trailing backslashes (got {raw:?})"
+        ));
+    }
+    if rest
+        .split('\\')
+        .any(|seg| seg.is_empty() || seg == "." || seg == "..")
+    {
+        return Err(format!(
+            "Windows pipe path contains invalid relative or empty segment (got {raw:?})"
+        ));
+    }
+    let canonical = format!(r"\\.\pipe\{rest}");
+    let utf16_len = canonical.encode_utf16().count();
+    if utf16_len > MAX_WINDOWS_PIPE_UNITS {
+        return Err(format!(
+            "Windows pipe path is {utf16_len} UTF-16 units, exceeding limit of {MAX_WINDOWS_PIPE_UNITS}"
+        ));
+    }
+    Ok(canonical)
+}
 
 /// Supported MCP tool declarations forwarding to the local `rune-inspect` v2 socket.
 pub fn mcp_tool_catalog() -> Value {
@@ -167,9 +211,12 @@ pub fn send_inspect_rpc(socket: &Path, request: &Value) -> Result<Value, CliErro
     #[cfg(unix)]
     {
         use std::os::unix::net::UnixStream;
+        use std::time::Duration;
         let mut stream = UnixStream::connect(socket).map_err(|e| {
             CliError::new(format!("failed to connect to {}: {e}", socket.display()))
         })?;
+        stream.set_read_timeout(Some(Duration::from_secs(30))).ok();
+        stream.set_write_timeout(Some(Duration::from_secs(5))).ok();
         stream
             .write_all(&wire)
             .and_then(|()| stream.flush())
@@ -184,20 +231,44 @@ pub fn send_inspect_rpc(socket: &Path, request: &Value) -> Result<Value, CliErro
 
     #[cfg(windows)]
     {
+        use std::os::windows::fs::OpenOptionsExt;
+        use std::time::Duration;
+
+        // Prevent a named-pipe server from impersonating the CLI client's token.
+        const SECURITY_SQOS_PRESENT: u32 = 0x0010_0000;
+        const SECURITY_IDENTIFICATION: u32 = 0x0001_0000;
+        const ERROR_PIPE_BUSY: i32 = 231;
+        const MAX_BUSY_RETRIES: u32 = 10;
+
         let raw = socket
             .to_str()
             .ok_or_else(|| CliError::usage("Windows named pipe path must be valid UTF-8"))?;
-        let normalized = raw.replace('/', "\\");
-        if !normalized.to_ascii_lowercase().starts_with(r"\\.\pipe\") {
-            return Err(CliError::usage(format!(
-                "Windows inspect transport requires a local named pipe path starting with \\\\.\\pipe\\ (got {raw:?})"
-            )));
-        }
-        let mut pipe = std::fs::OpenOptions::new()
-            .read(true)
-            .write(true)
-            .open(&normalized)
-            .map_err(|e| CliError::new(format!("failed to open pipe {normalized}: {e}")))?;
+        let normalized = normalize_windows_pipe_name(raw).map_err(CliError::usage)?;
+
+        // Synchronous `std::fs::File` avoids pulling `windows-sys` into `rune-cli`; retry briefly
+        // on `ERROR_PIPE_BUSY` across concurrent client handoffs.
+        let mut attempt = 0u32;
+        let mut pipe = loop {
+            match std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .custom_flags(SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION)
+                .open(&normalized)
+            {
+                Ok(f) => break f,
+                Err(e)
+                    if e.raw_os_error() == Some(ERROR_PIPE_BUSY) && attempt < MAX_BUSY_RETRIES =>
+                {
+                    attempt += 1;
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+                Err(e) => {
+                    return Err(CliError::new(format!(
+                        "failed to open pipe {normalized}: {e}"
+                    )));
+                }
+            }
+        };
         pipe.write_all(&wire)
             .and_then(|()| pipe.flush())
             .map_err(|e| CliError::new(format!("failed to write to pipe {normalized}: {e}")))?;
@@ -224,6 +295,13 @@ pub fn handle_mcp_request(
     req: &Value,
     mut forward: impl FnMut(&Value) -> Result<Value, CliError>,
 ) -> Option<Value> {
+    if !req.is_object() {
+        return Some(json!({
+            "jsonrpc": "2.0",
+            "id": Value::Null,
+            "error": { "code": -32600, "message": "request must be a JSON object" }
+        }));
+    }
     let id = req.get("id").cloned();
     let method = req.get("method").and_then(Value::as_str).unwrap_or("");
     if method.starts_with("notifications/") || id.is_none() {
@@ -262,13 +340,20 @@ pub fn handle_mcp_request(
                 return Some(json!({
                     "jsonrpc": "2.0",
                     "id": id_val,
-                    "error": { "code": -32601, "message": format!("unknown tool {name:?}") }
+                    "error": { "code": -32602, "message": format!("unknown tool {name:?}") }
                 }));
             };
-            let args = params
-                .get("arguments")
-                .cloned()
-                .unwrap_or_else(|| json!({}));
+            let args = match params.get("arguments") {
+                None | Some(Value::Null) => json!({}),
+                Some(v @ Value::Object(_)) => v.clone(),
+                Some(_) => {
+                    return Some(json!({
+                        "jsonrpc": "2.0",
+                        "id": id_val,
+                        "error": { "code": -32602, "message": "tools/call \"arguments\" must be a JSON object or null" }
+                    }));
+                }
+            };
             let rpc = json!({
                 "jsonrpc": "2.0",
                 "id": 1,

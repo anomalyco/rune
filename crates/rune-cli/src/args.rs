@@ -108,8 +108,8 @@ pub enum CaptureCommand {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ReplayArgs {
     pub plan: PathBuf,
-    pub expected: Option<PathBuf>,
-    pub actual: Option<PathBuf>,
+    pub actual_revisions: Option<PathBuf>,
+    pub validate_only: bool,
     pub json: bool,
 }
 
@@ -591,20 +591,23 @@ fn parse_capture(args: &[String]) -> Result<Command, CliError> {
 
 fn parse_replay(args: &[String]) -> Result<Command, CliError> {
     let mut plan: Option<PathBuf> = None;
-    let mut expected: Option<PathBuf> = None;
-    let mut actual: Option<PathBuf> = None;
+    let mut actual_revisions: Option<PathBuf> = None;
+    let mut validate_only = false;
     let mut json = false;
     let mut i = 0;
     while i < args.len() {
         let (flag, inline) = split_flag(args[i].as_str());
         match flag {
             "-h" | "--help" => return Ok(Command::Help(Some("replay".to_string()))),
-            "--expected" => {
-                expected = Some(PathBuf::from(value_or_next(args, &mut i, "--expected", inline)?));
+            "--actual-revisions" => {
+                actual_revisions = Some(PathBuf::from(value_or_next(
+                    args,
+                    &mut i,
+                    "--actual-revisions",
+                    inline,
+                )?));
             }
-            "--actual" => {
-                actual = Some(PathBuf::from(value_or_next(args, &mut i, "--actual", inline)?));
-            }
+            "--validate-only" => validate_only = true,
             "--json" => json = true,
             other if other.starts_with('-') => {
                 return Err(CliError::usage(format!(
@@ -622,17 +625,12 @@ fn parse_replay(args: &[String]) -> Result<Command, CliError> {
         }
         i += 1;
     }
-    if expected.is_some() != actual.is_some() {
-        return Err(CliError::usage(
-            "`rune replay` requires both --expected and --actual together",
-        ));
-    }
     let plan = plan
         .ok_or_else(|| CliError::usage("`rune replay` requires a fixture <plan.json> path"))?;
     Ok(Command::Replay(ReplayArgs {
         plan,
-        expected,
-        actual,
+        actual_revisions,
+        validate_only,
         json,
     }))
 }
@@ -745,15 +743,15 @@ Options (save):
   --build-id <id>     Optional non-sensitive build identifier
   --json              Emit machine-readable JSON output
 ",
-        Some("replay") => "Validate a declared fixture replay plan and find the first divergent semantic revision.
+        Some("replay") => "Validate a declared fixture replay plan and compare per-step semantic revisions.
 
 Usage:
-  rune replay <plan.json> [--expected <base.runecap> --actual <run.runecap>] [--json]
+  rune replay <plan.json> [--actual-revisions <revisions.json>] [--validate-only] [--json]
 
 Notes:
   Deterministic replay requires every external effect (clock_dt_s, seed, network_responses,
-  ipc_responses, assets) to be declared explicitly. Exits with code 3 when any effect is absent
-  and code 4 when semantic revisions diverge.
+  ipc_responses, assets) to be declared explicitly. Exit codes: 0 matched (or valid with
+  --validate-only), 3 missing external effects, 4 diverged, 5 no actual revisions supplied.
 ",
         Some("inspect") => "Live inspector protocol adapter over Unix sockets and Windows named pipes.
 

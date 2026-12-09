@@ -1,20 +1,23 @@
-//! Offline fixture replay manifest validator and first-divergent-revision checker (`rune replay`).
+//! Offline fixture replay plan validator and per-step semantic revision comparator (`rune replay`).
 //!
-//! Refuses to promise deterministic replay when any required external effect category (`clock_dt_s`,
-//! `seed`, `network_responses`, `ipc_responses`, `assets`) is absent from the fixture plan.
-
-use std::fs;
+//! Refuses to claim deterministic replay when any required external effect category (`clock_dt_s`,
+//! `seed`, `network_responses`, `ipc_responses`, `assets`) is absent (`EXIT_MISSING_EFFECTS = 3`),
+//! and refuses to exit green without actually comparing a complete per-step `actualRevisions`
+//! stream against `expectedRevisions` (`EXIT_NO_ACTUAL_REVISIONS = 5`) unless `--validate-only` is
+//! explicitly requested.
 
 use serde_json::{Value, json};
 
 use crate::CliError;
 use crate::args::ReplayArgs;
-use crate::capture::{MAX_DECODE_BYTES, SemanticDiff, first_semantic_diff, read_file};
+use crate::capture::{MAX_DECODE_BYTES, SemanticDiff, first_semantic_diff, read_file_bounded};
 
 /// Exit code returned when a replay plan omits one or more required external effects.
 pub const EXIT_MISSING_EFFECTS: i32 = 3;
 /// Exit code returned when replayed semantic revisions diverge from the baseline.
 pub const EXIT_DIVERGED: i32 = 4;
+/// Exit code returned when a plan is well-formed but no actual revision stream was supplied.
+pub const EXIT_NO_ACTUAL_REVISIONS: i32 = 5;
 
 const REQUIRED_EFFECTS: &[&str] = &[
     "clock_dt_s",
@@ -24,11 +27,11 @@ const REQUIRED_EFFECTS: &[&str] = &[
     "assets",
 ];
 
-/// Outcome of validating a fixture replay plan and comparing its expected/actual revisions.
+/// Outcome of validating a fixture replay plan and comparing its per-step semantic revisions.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum PlanCheckOutcome {
     MissingExternalEffects(Vec<String>),
-    ValidatedNoActual {
+    NoActualRevisions {
         steps: usize,
     },
     Matched {
@@ -40,13 +43,15 @@ pub enum PlanCheckOutcome {
     },
 }
 
-/// Checks that `plan` declares every required external effect and compares expected vs actual
-/// semantic revisions when provided.
+/// Validates that `plan` declares every required external effect and compares every step's
+/// `expectedRevisions[i]` against `actual_override` (or embedded `plan["actualRevisions"]`).
 pub fn evaluate_plan(
     plan: &Value,
-    expected_override: Option<&Value>,
-    actual_override: Option<&Value>,
+    actual_override: Option<&[Value]>,
 ) -> Result<PlanCheckOutcome, String> {
+    if !plan.is_object() {
+        return Err("replay plan root must be a JSON object".into());
+    }
     let effects = plan.get("effects").and_then(Value::as_object);
     let mut missing = Vec::new();
     for &key in REQUIRED_EFFECTS {
@@ -82,70 +87,92 @@ pub fn evaluate_plan(
         }
     }
 
-    if let (Some(exp_snap), Some(act_snap)) = (expected_override, actual_override) {
-        return match first_semantic_diff(exp_snap, act_snap) {
-            Some(diff) => Ok(PlanCheckOutcome::Diverged {
-                step_index: 0,
-                diff,
-            }),
-            None => Ok(PlanCheckOutcome::Matched {
-                revisions_checked: 1,
-            }),
-        };
-    }
-
-    if let (Some(exp_list), Some(act_list)) = (
-        plan["expectedRevisions"].as_array(),
-        plan["actualRevisions"].as_array(),
-    ) {
-        let count = exp_list.len().min(act_list.len());
-        for (idx, (exp_item, act_item)) in exp_list.iter().zip(act_list.iter()).enumerate() {
-            if let Some(diff) = first_semantic_diff(exp_item, act_item) {
-                return Ok(PlanCheckOutcome::Diverged {
-                    step_index: idx,
-                    diff,
-                });
+    let actual_list = match actual_override {
+        Some(slice) => Some(slice),
+        None => match plan.get("actualRevisions") {
+            None | Some(Value::Null) => None,
+            Some(Value::Array(arr)) => Some(arr.as_slice()),
+            Some(_) => {
+                return Err("actualRevisions must be a JSON array of semantic snapshots".into());
             }
-        }
-        if exp_list.len() != act_list.len() {
-            return Err(format!(
-                "expectedRevisions length ({}) differs from actualRevisions length ({})",
-                exp_list.len(),
-                act_list.len()
-            ));
-        }
-        return Ok(PlanCheckOutcome::Matched {
-            revisions_checked: count,
-        });
-    }
+        },
+    };
 
-    Ok(PlanCheckOutcome::ValidatedNoActual { steps: steps.len() })
+    let Some(actual) = actual_list else {
+        return Ok(PlanCheckOutcome::NoActualRevisions { steps: steps.len() });
+    };
+
+    if steps.is_empty() {
+        return Err("replay plan has zero steps; cannot claim semantic replay match".into());
+    }
+    let expected = plan["expectedRevisions"].as_array().ok_or_else(|| {
+        "replay plan requires an \"expectedRevisions\" array to compare against".to_owned()
+    })?;
+    if expected.len() != steps.len() {
+        return Err(format!(
+            "expectedRevisions length ({}) must equal steps length ({})",
+            expected.len(),
+            steps.len()
+        ));
+    }
+    for (idx, (exp_item, act_item)) in expected.iter().zip(actual.iter()).enumerate() {
+        if let Some(diff) = first_semantic_diff(exp_item, act_item) {
+            return Ok(PlanCheckOutcome::Diverged {
+                step_index: idx,
+                diff,
+            });
+        }
+    }
+    if expected.len() != actual.len() {
+        return Err(format!(
+            "expectedRevisions length ({}) differs from actualRevisions length ({})",
+            expected.len(),
+            actual.len()
+        ));
+    }
+    Ok(PlanCheckOutcome::Matched {
+        revisions_checked: expected.len(),
+    })
+}
+
+fn parse_actual_revisions_file(raw: &[u8], label: &str) -> Result<Vec<Value>, CliError> {
+    let val: Value = serde_json::from_slice(raw)
+        .map_err(|e| CliError::new(format!("{label}: invalid JSON: {e}")))?;
+    match val {
+        Value::Array(arr) => Ok(arr),
+        Value::Object(mut obj) => match obj
+            .remove("revisions")
+            .or_else(|| obj.remove("actualRevisions"))
+        {
+            Some(Value::Array(arr)) => Ok(arr),
+            _ => Err(CliError::new(format!(
+                "{label}: expected a JSON array or an object with a \"revisions\" array"
+            ))),
+        },
+        _ => Err(CliError::new(format!(
+            "{label}: expected a JSON array of semantic snapshots"
+        ))),
+    }
 }
 
 /// Runs `rune replay`.
 pub fn run(opts: &ReplayArgs) -> Result<(), CliError> {
-    let meta = fs::metadata(&opts.plan)
-        .map_err(|e| CliError::new(format!("failed to stat {}: {e}", opts.plan.display())))?;
-    if meta.len() > MAX_DECODE_BYTES as u64 {
-        return Err(CliError::new(format!(
-            "{} exceeds safety limit of {MAX_DECODE_BYTES} bytes",
-            opts.plan.display()
-        )));
-    }
-    let raw = fs::read_to_string(&opts.plan)
-        .map_err(|e| CliError::new(format!("failed to read {}: {e}", opts.plan.display())))?;
-    let plan: Value = serde_json::from_str(&raw)
+    let raw = read_file_bounded(&opts.plan, MAX_DECODE_BYTES)?;
+    let plan: Value = serde_json::from_slice(&raw)
         .map_err(|e| CliError::new(format!("{}: invalid JSON: {e}", opts.plan.display())))?;
 
-    let exp_cap = opts.expected.as_deref().map(read_file).transpose()?;
-    let act_cap = opts.actual.as_deref().map(read_file).transpose()?;
+    let actual_buf = match &opts.actual_revisions {
+        Some(path) => {
+            let bytes = read_file_bounded(path, MAX_DECODE_BYTES)?;
+            Some(parse_actual_revisions_file(
+                &bytes,
+                &path.display().to_string(),
+            )?)
+        }
+        None => None,
+    };
 
-    let outcome = evaluate_plan(
-        &plan,
-        exp_cap.as_ref().map(|c| &c.payload["semantic"]),
-        act_cap.as_ref().map(|c| &c.payload["semantic"]),
-    )
-    .map_err(CliError::new)?;
+    let outcome = evaluate_plan(&plan, actual_buf.as_deref()).map_err(CliError::new)?;
 
     match outcome {
         PlanCheckOutcome::MissingExternalEffects(missing) => {
@@ -168,21 +195,40 @@ pub fn run(opts: &ReplayArgs) -> Result<(), CliError> {
                 Err(CliError::with_code(msg, EXIT_MISSING_EFFECTS))
             }
         }
-        PlanCheckOutcome::ValidatedNoActual { steps } => {
+        PlanCheckOutcome::NoActualRevisions { steps } => {
+            if opts.validate_only {
+                if opts.json {
+                    let text = serde_json::to_string_pretty(&json!({
+                        "status": "plan_valid_not_executed",
+                        "steps": steps,
+                        "revisionsChecked": 0,
+                    }))
+                    .map_err(|e| CliError::new(e.to_string()))?;
+                    println!("{text}");
+                } else {
+                    println!(
+                        "VALID PLAN ({steps} steps; --validate-only: no semantic revisions were executed or compared)."
+                    );
+                }
+                return Ok(());
+            }
+            let msg = format!(
+                "no actual revisions supplied for comparison ({steps} declared steps). \
+                 Pass --actual-revisions <file.json> (or embed actualRevisions from rune::rewind::replay::run_fixture_replay), \
+                 or pass --validate-only to check effect declarations alone."
+            );
             if opts.json {
                 let text = serde_json::to_string_pretty(&json!({
-                    "status": "effects_complete",
+                    "status": "no_actual_revisions",
                     "steps": steps,
-                    "note": "Pass --expected and --actual .runecap files (or embed actualRevisions) to compare semantic revisions.",
+                    "message": msg,
                 }))
                 .map_err(|e| CliError::new(e.to_string()))?;
                 println!("{text}");
+                Err(CliError::with_code("", EXIT_NO_ACTUAL_REVISIONS))
             } else {
-                println!(
-                    "Replay plan effects complete ({steps} steps). Pass --expected and --actual .runecap files (or execute via rune::rewind::replay::run_fixture_replay) to compare semantic revisions."
-                );
+                Err(CliError::with_code(msg, EXIT_NO_ACTUAL_REVISIONS))
             }
-            Ok(())
         }
         PlanCheckOutcome::Matched { revisions_checked } => {
             if opts.json {

@@ -257,3 +257,55 @@ fn blame_pixel_explicitly_flags_blur_image_and_custom_shader_without_full_buffer
     assert!(!oob.complete);
     assert!(oob.last_contributor.is_none());
 }
+
+#[test]
+fn blame_pixel_skips_off_pixel_blurred_and_transformed_layers() {
+    let mut rotated = layer_open(20, NO_CLIP, 1.0, 0.0);
+    rotated.turn = Some([0.3, 900.0, 900.0]);
+    let scene = Scene {
+        width: 1024,
+        height: 1024,
+        clear: [0.0, 0.0, 0.0, 1.0],
+        primitives: vec![
+            rect_prim(1, "bg", [0.0, 0.0, 1024.0, 1024.0], [0.1, 0.1, 0.1, 1.0]),
+            layer_open(10, NO_CLIP, 1.0, 4.0),
+            rect_prim(
+                11,
+                "far_blur",
+                [500.0, 500.0, 40.0, 40.0],
+                [0.8, 0.2, 0.2, 1.0],
+            ),
+            layer_close(10),
+            rotated,
+            rect_prim(
+                21,
+                "far_rot",
+                [880.0, 880.0, 40.0, 40.0],
+                [0.2, 0.8, 0.2, 1.0],
+            ),
+            layer_close(20),
+        ],
+        atlas: tiny_atlas(),
+    };
+
+    // Unrelated pixel (10, 10) stays complete with zero false unsupported flags.
+    let clean = scene.blame_pixel(10, 10);
+    assert!(
+        clean.complete,
+        "off-pixel layers should not taint (10,10): {:?}",
+        clean.unsupported
+    );
+    assert_eq!(clean.last_contributor.unwrap().node, 1);
+
+    // On-pixel hits still flag LayerBlur and TransformedLayer accurately.
+    let on_blur = scene.blame_pixel(520, 520);
+    assert!(!on_blur.complete);
+    assert_eq!(on_blur.unsupported[0].reason, UnsupportedReason::LayerBlur);
+
+    let on_rot = scene.blame_pixel(900, 900);
+    assert!(!on_rot.complete);
+    assert_eq!(
+        on_rot.unsupported[0].reason,
+        UnsupportedReason::TransformedLayer
+    );
+}

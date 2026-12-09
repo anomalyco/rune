@@ -152,17 +152,15 @@ mod native {
         pub(crate) reply: ReplyHandle,
     }
 
-    /// Off-UI-thread `.runecap` file-write job queued by `capture.save`.
+    /// Off-UI-thread `.runecap` encode (JSON + BLAKE3 + byte-budget trim) and file-write job
+    /// queued by `capture.save`.
     pub(crate) struct CaptureWriteJob {
         pub(crate) window: String,
         pub(crate) frame: u64,
         pub(crate) revision: u64,
         pub(crate) path: PathBuf,
-        pub(crate) bytes: Vec<u8>,
-        pub(crate) truncated: bool,
-        pub(crate) retained_frames: u32,
-        pub(crate) dropped_frames: u64,
-        pub(crate) privacy_mode: String,
+        pub(crate) max_bytes: usize,
+        pub(crate) capture: Box<crate::rewind::capture::Runecap>,
         pub(crate) reply: ReplyHandle,
     }
 
@@ -246,28 +244,48 @@ mod native {
                                 ),
                             }
                         }
-                        WriterJob::Capture(job) => {
+                        WriterJob::Capture(mut job) => {
                             let meta = json!({
                                 "frame": job.frame,
                                 "revision": job.revision,
                                 "window": job.window,
                             });
-                            match std::fs::write(&job.path, &job.bytes) {
-                                Ok(()) => job.reply.send_ok(json!({
-                                    "frame": job.frame,
-                                    "revision": job.revision,
-                                    "window": job.window,
-                                    "path": job.path.to_string_lossy(),
-                                    "bytes": job.bytes.len(),
-                                    "truncated": job.truncated,
-                                    "retainedFrames": job.retained_frames,
-                                    "droppedFrames": job.dropped_frames,
-                                    "privacyMode": job.privacy_mode,
-                                    "exactReplaySupported": false,
-                                })),
+                            match crate::rewind::capture::encode_runecap(
+                                &mut job.capture,
+                                job.max_bytes,
+                            ) {
+                                Ok(bytes) => match std::fs::write(&job.path, &bytes) {
+                                    Ok(()) => {
+                                        let reasons: Vec<&str> = job
+                                            .capture
+                                            .truncation
+                                            .reasons
+                                            .iter()
+                                            .map(|r| r.as_str())
+                                            .collect();
+                                        job.reply.send_ok(json!({
+                                            "frame": job.frame,
+                                            "revision": job.revision,
+                                            "window": job.window,
+                                            "path": job.path.to_string_lossy(),
+                                            "bytes": bytes.len(),
+                                            "truncated": job.capture.truncation.truncated,
+                                            "truncationReasons": reasons,
+                                            "retainedFrames": job.capture.coverage.retained_frames,
+                                            "droppedFrames": job.capture.coverage.dropped_oldest_frames,
+                                            "privacyMode": job.capture.privacy.mode,
+                                            "exactReplaySupported": false,
+                                        }));
+                                    }
+                                    Err(err) => job.reply.send_err(
+                                        ERR_CAPTURE,
+                                        format!("failed to write {}: {err}", job.path.display()),
+                                        Some(meta),
+                                    ),
+                                },
                                 Err(err) => job.reply.send_err(
                                     ERR_CAPTURE,
-                                    format!("failed to write {}: {err}", job.path.display()),
+                                    err.to_string(),
                                     Some(meta),
                                 ),
                             }
@@ -406,6 +424,7 @@ mod native {
     /// Running inspector socket server (Unix domain socket or Windows owner-only named pipe).
     pub(crate) struct InspectServer {
         rx: mpsc::Receiver<IncomingRequest>,
+        idle_disconnect: std::sync::Arc<std::sync::atomic::AtomicBool>,
         snap_writer: Option<SnapWriter>,
         snap_thread: Option<JoinHandle<()>>,
         #[cfg(unix)]
@@ -427,46 +446,37 @@ mod native {
             #[cfg(unix)]
             {
                 let (req_tx, req_rx) = mpsc::sync_channel(super::super::MAX_PENDING_REQUESTS);
+                let idle = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
                 let (snap_writer, snap_thread) = spawn_snap_writer()?;
-                let unix = match unix_impl::start(path, req_tx, wake) {
-                    Ok(guard) => guard,
-                    Err(err) => {
-                        drop(snap_writer);
-                        snap_thread.join().ok();
-                        return Err(err);
-                    }
+                let unix = match unix_impl::start(path, req_tx, wake, std::sync::Arc::clone(&idle)) {
+                    Ok(g) => g,
+                    Err(err) => { drop(snap_writer); snap_thread.join().ok(); return Err(err); }
                 };
-                Ok(Self {
-                    rx: req_rx,
-                    snap_writer: Some(snap_writer),
-                    snap_thread: Some(snap_thread),
-                    unix: Some(unix),
-                })
+                Ok(Self { rx: req_rx, idle_disconnect: idle, snap_writer: Some(snap_writer), snap_thread: Some(snap_thread), unix: Some(unix) })
             }
             #[cfg(windows)]
             {
                 let (req_tx, req_rx) = mpsc::sync_channel(super::super::MAX_PENDING_REQUESTS);
+                let idle = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
                 let (snap_writer, snap_thread) = spawn_snap_writer()?;
-                let windows = match super::super::windows::start(path, req_tx, wake) {
-                    Ok(guard) => guard,
-                    Err(err) => {
-                        drop(snap_writer);
-                        snap_thread.join().ok();
-                        return Err(err);
-                    }
+                let windows = match super::super::windows::start(path, req_tx, wake, std::sync::Arc::clone(&idle)) {
+                    Ok(g) => g,
+                    Err(err) => { drop(snap_writer); snap_thread.join().ok(); return Err(err); }
                 };
-                Ok(Self {
-                    rx: req_rx,
-                    snap_writer: Some(snap_writer),
-                    snap_thread: Some(snap_thread),
-                    windows: Some(windows),
-                })
+                Ok(Self { rx: req_rx, idle_disconnect: idle, snap_writer: Some(snap_writer), snap_thread: Some(snap_thread), windows: Some(windows) })
             }
             #[cfg(not(any(unix, windows)))]
             {
                 let _ = (path, wake);
                 Err(super::super::UNSUPPORTED_PLATFORM_ERROR.to_owned())
             }
+        }
+
+        /// Returns `true` once after the last connected client disconnects so the UI bridge can
+        /// trim idle semantic diff history.
+        pub(crate) fn take_idle_disconnect(&self) -> bool {
+            self.idle_disconnect
+                .swap(false, std::sync::atomic::Ordering::AcqRel)
         }
 
         /// Drains one queued request without blocking.
@@ -583,6 +593,7 @@ mod native {
             path: &Path,
             req_tx: mpsc::SyncSender<IncomingRequest>,
             wake: crate::runtime::Waker,
+            idle_disconnect: Arc<AtomicBool>,
         ) -> Result<UnixGuard, String> {
             let bytes = path.as_os_str().as_bytes();
             if bytes.is_empty() {
@@ -677,7 +688,7 @@ mod native {
             let listener_thread = std::thread::Builder::new()
                 .name("rune-inspect-accept".into())
                 .spawn(move || {
-                    accept_loop(listener, stopped_bg, active_clients, req_tx, wake);
+                    accept_loop(listener, stopped_bg, active_clients, idle_disconnect, req_tx, wake);
                 })
                 .map_err(|err| {
                     remove_owned_socket(&thread_path, dev, ino);
@@ -693,10 +704,15 @@ mod native {
             })
         }
 
-        struct ClientSlot(Arc<AtomicUsize>);
+        struct ClientSlot {
+            active: Arc<AtomicUsize>,
+            idle_disconnect: Arc<AtomicBool>,
+        }
         impl Drop for ClientSlot {
             fn drop(&mut self) {
-                self.0.fetch_sub(1, Ordering::AcqRel);
+                if self.active.fetch_sub(1, Ordering::AcqRel) == 1 {
+                    self.idle_disconnect.store(true, Ordering::Release);
+                }
             }
         }
 
@@ -704,6 +720,7 @@ mod native {
             listener: UnixListener,
             stopped: Arc<AtomicBool>,
             active_clients: Arc<AtomicUsize>,
+            idle_disconnect: Arc<AtomicBool>,
             req_tx: mpsc::SyncSender<IncomingRequest>,
             wake: crate::runtime::Waker,
         ) {
@@ -724,7 +741,10 @@ mod native {
                     write_json_line(&mut stream, &err).ok();
                     continue;
                 }
-                let slot = ClientSlot(Arc::clone(&active_clients));
+                let slot = ClientSlot {
+                    active: Arc::clone(&active_clients),
+                    idle_disconnect: Arc::clone(&idle_disconnect),
+                };
                 let tx = req_tx.clone();
                 let wake = Arc::clone(&wake);
                 let stopped = Arc::clone(&stopped);
