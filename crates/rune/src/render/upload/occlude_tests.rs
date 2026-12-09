@@ -493,7 +493,7 @@ fn partial_draw_range_respects_cull_end_and_transitivity() {
 }
 
 #[test]
-fn renderer_updates_occlusion_without_rebatching_and_disables_for_springs() {
+fn renderer_updates_occlusion_without_rebatching() {
     let Some(gpu) = Gpu::test_headless_or_noop() else { return };
     let (device, queue) = (&gpu.device, &gpu.queue);
     let mut renderer = Renderer::new(device, OFFSCREEN_FORMAT);
@@ -537,17 +537,6 @@ fn renderer_updates_occlusion_without_rebatching_and_disables_for_springs() {
     let ranges = renderer.prepare_lists(device, queue, &mut text.atlas, &[&list_a, &list_b], viewport);
     assert_eq!(ranges, vec![0..1, 1..2]);
     assert_eq!(visible_ranges(&renderer.uploads.occlusion, ranges[0].clone(), ranges[0].end), vec![0..1]);
-
-    // GPU springs disable CPU opaque-occluder culling completely.
-    let node = crate::gpu::springs::Node {
-        x: crate::gpu::springs::Track::constant(0.0),
-        y: crate::gpu::springs::Track::constant(0.0),
-        opacity: crate::gpu::springs::Track::constant(1.0),
-    };
-    let mut sprung = Renderer::with_springs(device, OFFSCREEN_FORMAT, &[node], &[0, 0]);
-    let covered = [opaque_rect(50.0, 50.0, 40.0, 40.0), opaque_rect(0.0, 0.0, 300.0, 250.0)];
-    sprung.prepare(device, queue, &mut text.atlas, &covered, viewport);
-    assert!(sprung.uploads.occlusion.is_empty());
 }
 
 #[test]

@@ -29,16 +29,15 @@ impl Renderer {
 
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn try_new_warm(device: &wgpu::Device, format: wgpu::TextureFormat) -> Result<WarmRenderer, ShaderError> {
-        Self::try_create_warm(device, format, None, cfg!(target_os = "macos"))
+        Self::try_create_warm(device, format, cfg!(target_os = "macos"))
     }
 
     pub(super) fn try_create(
         device: &wgpu::Device,
         format: wgpu::TextureFormat,
-        properties: Option<(&[crate::gpu::springs::Node], &[u32])>,
         classic: bool,
     ) -> Result<Renderer, ShaderError> {
-        Ok(Self::from_warm(Self::try_create_warm(device, format, properties, classic)?))
+        Ok(Self::from_warm(Self::try_create_warm(device, format, classic)?))
     }
 
     /// True when the renderer was created with the Windfoil uber shader rather than Classic.
@@ -51,7 +50,6 @@ impl Renderer {
     fn try_create_warm(
         device: &wgpu::Device,
         format: wgpu::TextureFormat,
-        properties: Option<(&[crate::gpu::springs::Node], &[u32])>,
         classic: bool,
     ) -> Result<WarmRenderer, ShaderError> {
         let limits = device.limits();
@@ -66,7 +64,7 @@ impl Renderer {
         let stand_in = Self::image_texture(device, 1, 1);
         // Subpixel text waits for the subpixel pipeline (`lcd_ready`), not just the feature.
         if !device.features().contains(wgpu::Features::DUAL_SOURCE_BLENDING) { crate::text::note_dual_source(false); }
-        let vertex_entry = if properties.is_some() { "vs_springs" } else { "vs" };
+        let vertex_entry = "vs";
         #[cfg_attr(not(target_arch = "wasm32"), allow(unused_mut))]
         let mut uber_check = UberCheck::default();
         #[cfg_attr(not(target_arch = "wasm32"), allow(unused_mut))]
@@ -76,7 +74,7 @@ impl Renderer {
         #[cfg(target_arch = "wasm32")]
         let web_scopes = crate::platform::web::health::Scopes::push(device);
         // The shader machine starts Classic; everywhere but macOS (whose default text keeps the
-        // Classic shader it always drew) and GPU springs, it asks for Windfoil at once.
+        // Classic shader it always drew), it asks for Windfoil at once.
         let (uber, windfoil) = if classic {
             (variant::Uber::Classic, None)
         } else {
@@ -85,14 +83,10 @@ impl Renderer {
         let (uber_key, built) = match windfoil {
             Some(built) => (
                 cache::UberKey::Windfoil { precompiled: cache::windfoil_precompiled() },
-                Ok((built.bind_layout, built.layout, None, built.shader, built.pipeline)),
+                Ok((built.bind_layout, built.layout, built.shader, built.pipeline)),
             ),
             None => {
-                let uber_key = if properties.is_some() {
-                    cache::UberKey::ClassicSprings
-                } else {
-                    cache::UberKey::Classic { precompiled: cache::classic_precompiled() }
-                };
+                let uber_key = cache::UberKey::Classic { precompiled: cache::classic_precompiled() };
                 #[cfg(test)]
                 let refuse_classic = shader_check::refuse_classic();
                 #[cfg(not(test))]
@@ -108,7 +102,7 @@ impl Renderer {
                 let cached_pipe = device_cache.as_ref().and_then(|c| c.get_uber_pipeline(pipe_key));
                 let built = match (cached_uber, cached_pipe) {
                     (Some(u), Some(pipeline)) => {
-                        Ok((u.bind_layout, u.layout, u.spring_layout, u.shader, pipeline))
+                        Ok((u.bind_layout, u.layout, u.shader, pipeline))
                     }
                     (Some(u), None) => {
                         let pipeline = shader_check::checked_sync(device, || {
@@ -118,45 +112,29 @@ impl Renderer {
                             if let Some(c) = &device_cache {
                                 c.put_uber_pipeline(pipe_key, pipeline.clone());
                             }
-                            (u.bind_layout, u.layout, u.spring_layout, u.shader, pipeline)
+                            (u.bind_layout, u.layout, u.shader, pipeline)
                         })
                     }
                     (None, _) => {
-                        let spring_layout = properties.map(|_| crate::gpu::springs::Bindings::layout(device));
                         let bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
                             label: None,
                             entries: &metallib::uber_bind_entries(),
                         });
-                        let layouts = [Some(&bgl), spring_layout.as_ref()];
-                        let layout = device.create_pipeline_layout(&metallib::uber_pipeline_layout(
-                            &layouts, properties.is_some(),
-                        ));
+                        let layouts = [Some(&bgl)];
+                        let layout = device.create_pipeline_layout(&metallib::uber_pipeline_layout(&layouts));
                         let make_pipeline = |shader: &dxbc::Shaders| Self::pipeline(device, &layout, shader, format, vertex_entry, Blend::SourceOver);
-                        let res = if properties.is_some() {
-                            let source = format!("{}\n{}", super::uber_wgsl::classic(), crate::gpu::springs::SHADER);
-                            shader_check::checked_sync(device, || {
-                                let shader = dxbc::Shaders::one(device.create_shader_module(wgpu::ShaderModuleDescriptor {
-                                    label: Some("uber"),
-                                    source: wgpu::ShaderSource::Wgsl(source.into()),
-                                }));
-                                let pipeline = make_pipeline(&shader);
-                                (shader, pipeline)
-                            })
-                        } else {
-                            metallib::uber_shader_and_pipeline(device, make_pipeline)
-                        };
+                        let res = metallib::uber_shader_and_pipeline(device, make_pipeline);
                         res.map(|(shader, pipeline)| {
                             if let Some(c) = &device_cache {
                                 c.put_uber(uber_key, cache::CachedUber {
                                     bind_layout: bgl.clone(),
                                     layout: layout.clone(),
-                                    spring_layout: spring_layout.clone(),
                                     shader: shader.clone(),
                                     source: variant::Source::Compiled,
                                 });
                                 c.put_uber_pipeline(pipe_key, pipeline.clone());
                             }
-                            (bgl, layout, spring_layout, shader, pipeline)
+                            (bgl, layout, shader, pipeline)
                         })
                     }
                 };
@@ -168,7 +146,7 @@ impl Renderer {
             let answer = shader_check::pop_scope_answer(scopes, &uber_check_wake);
             let _ = uber_check.step(&mut uber_check_seq, shader_check::UberCheckEvent::Started(answer));
         }
-        let (bgl, layout, spring_layout, shader, pipeline) = built?;
+        let (bgl, layout, shader, pipeline) = built?;
         cache::flush_pipeline_cache_async(device);
         #[cfg(not(target_arch = "wasm32"))]
         crate::window::rest::maybe_trim_heap_post_compile();
@@ -182,8 +160,6 @@ impl Renderer {
             256,
             0,
         );
-        let spring_instances = properties.map_or(0, |(_, ids)| ids.len());
-        let springs = properties.map(|(nodes, ids)| crate::gpu::springs::Bindings::new(device, spring_layout.as_ref().unwrap(), nodes, ids));
         Ok(WarmRenderer {
             effect_warm: Default::default(),
             first_frame_submitted: std::sync::atomic::AtomicBool::new(false),
@@ -213,8 +189,6 @@ impl Renderer {
             image_batches: Vec::new(),
             instances,
             count: 0,
-            springs,
-            spring_instances,
             layers: Default::default(),
             srgb_blend: default_srgb_blend(format),
             effects: Vec::new(),

@@ -836,34 +836,3 @@ fn renderer_drop_cancels_and_drains_worker_cleanly() {
     assert_eq!(steps.load(Ordering::SeqCst), 1, "cancelled worker must stop before building remaining steps");
 }
 
-#[test]
-fn springs_renderer_warms_distinct_vs_layer_composites() {
-    let Some(gpu) = Gpu::test_headless() else { return };
-    let node = crate::gpu::springs::Node {
-        x: crate::gpu::springs::Track::constant(0.0),
-        y: crate::gpu::springs::Track::constant(0.0),
-        opacity: crate::gpu::springs::Track::constant(1.0),
-    };
-    let mut renderer = Renderer::with_springs(&gpu.device, OFFSCREEN_FORMAT, &[node], &[0, 0, 0]);
-    renderer.set_prewarm_effects(true);
-    let target = Offscreen::new(&gpu.device, 32, 16);
-    let mut atlas = crate::text::TextSystem::default().atlas;
-
-    let plain = [rect([0.0, 0.0, 32.0, 16.0], [0.0; 4]); 3];
-    let _ = render_offscreen(&gpu, &mut renderer, &target, &mut atlas, &plain);
-    renderer.warm_effects(&gpu.device);
-    renderer.wait_effect_warm();
-
-    #[cfg(feature = "test-gpu-counters")]
-    let before = live_render_pipelines(&gpu.device);
-    let iso = group([4.0, 4.0, 24.0, 8.0], LayerSpec { opacity: 0.5, ..Default::default() }, [1.0; 4]);
-    let pixels = render_offscreen(&gpu, &mut renderer, &target, &mut atlas, &iso);
-    #[cfg(feature = "test-gpu-counters")]
-    assert_eq!(
-        live_render_pipelines(&gpu.device) - before,
-        0,
-        "springs renderer reuses warmed vs composites with zero synchronous compiles"
-    );
-    let mid = ((8 * 32 + 16) * 4) as usize;
-    assert!((pixels[mid + 3] as i16 - 128).abs() <= 2, "springs isolated layer pixel: {:?}", &pixels[mid..mid + 4]);
-}

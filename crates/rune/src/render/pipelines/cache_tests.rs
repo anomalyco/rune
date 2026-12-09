@@ -88,21 +88,13 @@ fn two_renderers_on_same_gpu_share_uber_shaders_layouts_and_pipelines() {
 }
 
 #[test]
-fn classic_and_springs_renderers_share_per_variant_without_colliding() {
+fn classic_renderers_share_pipelines_and_shaders() {
     let Some(gpu) = Gpu::test_headless() else { return };
     let c1 = Renderer::new_classic(&gpu.device, OFFSCREEN_FORMAT);
     let c2 = Renderer::new_classic(&gpu.device, OFFSCREEN_FORMAT);
     assert_eq!(c1.pipeline, c2.pipeline);
     assert_eq!(c1.shader.vertex, c2.shader.vertex);
     assert_eq!(c1.bind_layout, c2.bind_layout);
-
-    use crate::gpu::springs::{Node, Track};
-    let node = Node { x: Track::constant(0.0), y: Track::constant(0.0), opacity: Track::constant(1.0) };
-    let s1 = Renderer::with_springs(&gpu.device, OFFSCREEN_FORMAT, &[node], &[0]);
-    let s2 = Renderer::with_springs(&gpu.device, OFFSCREEN_FORMAT, &[node], &[0]);
-    assert_eq!(s1.pipeline, s2.pipeline);
-    assert_eq!(s1.shader.vertex, s2.shader.vertex);
-    assert_ne!(c1.pipeline, s1.pipeline, "classic and spring variants must not collide");
 }
 
 #[test]
@@ -239,7 +231,7 @@ fn cache_evicts_cleanly_on_gpu_mark_lost_and_on_gpu_drop() {
     assert_eq!(cache.total_entries(), 0, "mark_lost must drop all cached pipelines/shaders");
     cache.put_uber_pipeline(
         super::UberPipelineKey {
-            uber: super::UberKey::ClassicSprings,
+            uber: super::UberKey::Classic { precompiled: false },
             format: OFFSCREEN_FORMAT,
             vertex_entry: "vs",
             blend: Blend::SourceOver,

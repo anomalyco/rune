@@ -1,4 +1,4 @@
-//! Per-frame uploads: instances, globals, glyph and image atlas rows, and GPU spring nodes.
+//! Per-frame uploads: instances, globals, and glyph and image atlas rows.
 //!
 //! Writes go through the renderer's `Staging`, so a steady frame allocates no buffers. They are
 //! recorded into the frame's encoder where the renderer first uses it (`flush_uploads`, at the
@@ -403,7 +403,6 @@ impl Renderer {
 
     pub(super) fn prepare_with_precision(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, atlas: &mut Atlas,
         instances: &[Instance], viewport: (u32, u32), byte_source: bool) -> bool {
-        if self.springs.is_some() { assert_eq!(instances.len(), self.spring_instances); }
         // The pinned pipelines (`variant::start_pinned`): asked for at the first prepare, taken once their thread has them.
         if self.pinned.is_none() && self.pinned_building.is_none() { self.start_pinned(device); }
         self.take_pinned();
@@ -512,7 +511,7 @@ impl Renderer {
             // Same batches: only the effects' copies of their instances can be out of date.
             for (at, effect) in &mut self.effects { *effect = instances[*at as usize]; }
         }
-        if self.springs.is_some() { self.uploads.occlusion.invalidate(); } else { self.uploads.occlusion.ensure(instances, self.surfaces.as_ref()); }
+        self.uploads.occlusion.ensure(instances, self.surfaces.as_ref());
         let has_layers = self.uploads.has_layers;
         // A loop-only frame that draws no layer leaves them as the last frame drew them.
         let layers_kept = self.uploads.patched && self.cycle_leaves_layers();
@@ -623,32 +622,6 @@ impl Renderer {
             self.surface_importer
                 .get_or_insert_with(|| crate::native_surface::SurfaceImporter::new(device))
                 .import(queue, surface)
-        }
-    }
-
-    /// One uniform write per presentation-only frame; use the display's target time.
-    pub fn present_at(&self, queue: &wgpu::Queue, viewport: (u32, u32), time: f64) {
-        const _: () = assert!(std::mem::offset_of!(Globals, viewport) == 0 && std::mem::offset_of!(Globals, pad) == 8);
-        let t = crate::gpu::springs::split_time(time);
-        let data = [viewport.0 as f32, viewport.1 as f32, t[0], t[1]];
-        self.uploads.viewport.store(pack(viewport), Ordering::Relaxed);
-        let offset = std::mem::offset_of!(Globals, viewport) as u64;
-        match &self.uploads.staging {
-            Some(s) => s.write_buffer(&self.globals, offset, bytemuck::cast_slice(&data)),
-            None => queue.write_buffer(&self.globals, offset, bytemuck::cast_slice(&data)),
-        }
-    }
-
-    /// A retarget touches one node record; caller computes inherited position/velocity on CPU.
-    pub fn write_spring_node(&mut self, queue: &wgpu::Queue, id: usize, node: &crate::gpu::springs::Node) {
-        let properties = self.springs.as_mut().expect("renderer has no GPU springs");
-        assert!(id < properties.deadlines.len());
-        properties.deadlines[id] = node.settle_at();
-        properties.settle_at = properties.deadlines.iter().copied().fold(0.0, f64::max);
-        let offset = (id * std::mem::size_of::<crate::gpu::springs::Node>()) as u64;
-        match &self.uploads.staging {
-            Some(s) => s.write_buffer(&properties.nodes, offset, bytemuck::bytes_of(node)),
-            None => queue.write_buffer(&properties.nodes, offset, bytemuck::bytes_of(node)),
         }
     }
 

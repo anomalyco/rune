@@ -6,7 +6,6 @@ const SOURCES: &[&str] = &[
     "033c147546d751f6db9efa814f4c755c",
     "0f428f512e416e4a4635c3405c300523",
     "1ca7550ddbdfdffbf9906a5497ba9bb8",
-    "28105ce189feea981f44387d5f37f75b",
     "3056bcace89aac552633ef37549cb88b",
     "32a995b3e6e09242421779e186479b8d",
     "37c384347fc8b128be1fe4d74240f109",
@@ -36,7 +35,6 @@ const SOURCES: &[&str] = &[
 type Function = (&'static str, &'static str, &'static [(u32, u32)], [u32; 3], &'static [u32]);
 
 const FUNCTIONS: &[Function] = &[
-    ("k022d3e6b4cff43a1427fea9ebd80ebf3", "md8bc982697b4c7a8e316859593700bed::vs_springs", &[(1, 0), (1, 1)], [0, 0, 0], &[]),
     ("k025b540ae43a2acd6fa1488c5567b72a", "md0bd1ee451e14d50292a0a2b98c1a9d9::vs", &[], [0, 0, 0], &[]),
     ("k07f131688c612589d194ba06c8beeacd", "m4ced6d6b6bde858eac56513dc2e2e62c::fluence", &[], [8, 8, 1], &[]),
     ("k0fcf7174f13798a4d3492b031e462c23", "mb2dcb0ef7debf1207caa561d97708171::vs", &[(0, 1)], [0, 0, 0], &[]),

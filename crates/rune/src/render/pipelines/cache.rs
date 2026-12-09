@@ -122,10 +122,8 @@ fn webgpu_device_id(device: &wgpu::Device) -> u64 {
 /// Which built-in uber shader variant a renderer uses.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(crate) enum UberKey {
-    /// Classic `shader.wgsl` (`vs`, 4 bind-group entries, no springs).
+    /// Classic `shader.wgsl` (`vs`, 4 bind-group entries).
     Classic { precompiled: bool },
-    /// Classic `shader.wgsl` + `springs.wgsl` (`vs_springs`, group 0 + group 1 springs).
-    ClassicSprings,
     /// Windfoil `shader.wgsl` + `outline.wgsl` (`vs`, 5 bind-group entries).
     Windfoil { precompiled: bool },
 }
@@ -203,7 +201,6 @@ pub(crate) fn without_cache<R>(f: impl FnOnce() -> R) -> R {
 pub(crate) struct CachedUber {
     pub bind_layout: wgpu::BindGroupLayout,
     pub layout: wgpu::PipelineLayout,
-    pub spring_layout: Option<wgpu::BindGroupLayout>,
     pub shader: dxbc::Shaders,
     pub source: variant::Source,
 }

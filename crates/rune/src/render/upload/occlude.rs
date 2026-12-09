@@ -1,7 +1,7 @@
 //! Conservative, bounded-`O(N)` front-to-back opaque-occluder culling for the GPU pass.
 //!
 //! Preserves the 1:1 index mapping between `Runtime::instances` and the GPU vertex buffer so
-//! incremental block uploads, `write_patched`, GPU springs, `EffectSite::index`, native-surface
+//! incremental block uploads, `write_patched`, `EffectSite::index`, native-surface
 //! `before_instance` hooks, layer `begin..end` scopes, `draw_range`, and retained damage prefix
 //! verification (`RetainedHazards`) stay untouched.
 

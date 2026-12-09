@@ -3,7 +3,7 @@ name = "rune-gpu"
 version = "0.0.1"
 edition.workspace = true
 license.workspace = true
-description = "GPU adapter selection, backend dispatch, native Apple Metal backend, and analytic GPU springs for Rune."
+description = "GPU adapter selection, backend dispatch, and native Apple Metal backend for Rune."
 
 [features]
 default = ["metal-backend"]
@@ -31,7 +31,6 @@ test-gpu-counters = ["wgpu/counters"]
 [dependencies]
 bytemuck = { workspace = true }
 rune-core = { workspace = true }
-rune-motion = { workspace = true }
 # `health::poll` lives there, below every crate that waits on the GPU.
 rune-staging = { workspace = true }
 wgpu = { workspace = true, features = ["std", "parking_lot", "wgsl"] }

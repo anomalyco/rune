@@ -1,7 +1,6 @@
 //! Where an instance keeps device-pixel positions, kind by kind. Moving an instance
 //! ([`Instance::translate`]) and hashing it against an origin ([`Instance::hash_relative`]) both
-//! read this one table, so a kind that keeps a point somewhere new is named once. GPU springs
-//! (`crates/rune-gpu/src/springs.wgsl`) move the same fields.
+//! read this one table, so a kind that keeps a point somewhere new is named once.
 
 use std::hash::Hasher;
 
