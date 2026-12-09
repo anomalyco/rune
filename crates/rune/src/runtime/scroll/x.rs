@@ -838,6 +838,7 @@ impl RuntimeCore {
     /// (within `scope`, when given) just far enough to show it, leaving its `El::scroll_margin`.
     pub(in crate::runtime) fn reveal_row_x(&mut self, app: &mut dyn AppDriver, scope: Option<&str>, key: &str, highlight: Option<&str>, instant: bool) {
         for pass in 0..4 {
+            let mut estimated = false;
             let geometry = self.resolve_reveal_target(scope, key, highlight)
                 .map(|(i, [x0, _, x1, _], _)| (i, x0, (x1 - x0).max(0.0)))
                 .and_then(|(i, target_x, target_w)| {
@@ -856,6 +857,7 @@ impl RuntimeCore {
                     if !list.horizontal { return None; }
                     let id = *self.tree.path_ids.get(list.scroll_path.as_str())?;
                     let v = *self.tree.node_index.get(&id)?;
+                    estimated = true;
                     let left = f64::from(list.top) + f64::from(list.pad_left) + list.item_offset(index);
                     let width = f64::from(list.item_extent(index));
                     Some((v, left, width, f64::from(list.viewport)))
@@ -863,11 +865,27 @@ impl RuntimeCore {
             let Some((v, left, width, viewport)) = geometry else { return };
             let (margin, id) = (f64::from(self.tree.nodes[v].scroll_edges.margin), self.tree.nodes[v].id);
             let max = self.scroll_overflow_x(v).max(0.0);
-            let Some(st) = self.scroll.scrolls.get_mut(&id) else { return };
-            st.x.max = max;
-            let offset = scroll_edge::reveal(st.x.offset, left, width, viewport, margin).clamp(0.0, max);
-            if (offset - st.x.offset).abs() < 1e-6 && pass > 0 { return; }
-            if offset != st.x.offset {
+            let cur = {
+                let Some(st) = self.scroll.scrolls.get_mut(&id) else { return };
+                st.x.max = max;
+                st.x.offset
+            };
+            let raw_offset = scroll_edge::reveal(cur, left, width, viewport, margin).clamp(0.0, max);
+            let offset = if estimated {
+                if let Some(st) = self.scroll.scrolls.get_mut(&id) {
+                    st.snap.clear_axis(true);
+                }
+                raw_offset
+            } else if pass > 0 || (raw_offset - cur).abs() > 1e-6 {
+                let eff_margin = margin.min(((viewport - width) / 2.0).max(0.0));
+                let vis_lo = left + width + eff_margin - viewport;
+                let vis_hi = left - eff_margin;
+                self.snap_reveal_target(v, true, raw_offset, (vis_lo, vis_hi), max)
+            } else {
+                cur
+            };
+            if (offset - cur).abs() < 1e-6 && pass > 0 { return; }
+            if let Some(st) = self.scroll.scrolls.get_mut(&id) && offset != st.x.offset {
                 st.x.offset = offset;
                 st.x.motion = XMotion::Rest;
                 st.moved();

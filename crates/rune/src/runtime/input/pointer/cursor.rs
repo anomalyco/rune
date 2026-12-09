@@ -186,6 +186,7 @@ impl RuntimeCore {
             || (!prev_edge && self.edit.selectable.edge.running())
             || (!prev_drag_edge && self.scroll.drag_edge.running())
             || (!prev_autoscroll && self.pointer.autoscroll_armed())
+            || self.has_due_scroll_snap()
             || crate::app_drag::is_globally_active()
             || self.interaction_changes()
             || self.help_changes()
