@@ -2,9 +2,15 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 
 use objc2::MainThreadMarker;
-use objc2_app_kit::NSMenu;
+use objc2_app_kit::{NSEvent, NSEventModifierFlags, NSEventType, NSMenu, NSView};
+use objc2_foundation::{NSPoint, NSRect, NSSize};
 
-use super::{OwnedMenu, Picks, Target, build, collect_ids, run_menu};
+use super::{
+    AnchorBounds, DismissedAnchor, LeftMouseDownInfo, MenuOutcome, MouseEventStamp, OwnedMenu,
+    PENDING_DISMISS, Picks, RepostDecision, Target, build, clear_pending_for_window, collect_ids,
+    on_local_left_mouse_down, peek_decision, run_menu, step_decision,
+    will_suppress_left_mouse_down,
+};
 use crate::popup_menu::{PopupItem, PopupMenu, Session};
 
 fn sample_menu() -> PopupMenu {
@@ -41,6 +47,113 @@ fn all_items_cleared(menu: &NSMenu) -> bool {
     true
 }
 
+fn sample_flipped_bounds() -> AnchorBounds {
+    // View height 200, flipped anchor [40, 30, 80, 20] -> window x in [40, 120), y in (150, 170].
+    AnchorBounds::from_corners(NSPoint::new(40.0, 170.0), NSPoint::new(120.0, 150.0), true)
+        .expect("valid anchor bounds")
+}
+
+#[test]
+fn anchor_bounds_half_open_matches_flipped_and_unflipped_views() {
+    let flipped = sample_flipped_bounds();
+    assert!(flipped.contains(80.0, 160.0), "interior point hits flipped anchor");
+    assert!(flipped.contains(40.0, 170.0), "top-left corner hits flipped anchor");
+    assert!(!flipped.contains(120.0, 160.0), "right edge belongs to adjacent control");
+    assert!(!flipped.contains(80.0, 150.0), "bottom edge belongs to adjacent control");
+    assert!(!flipped.contains(f64::NAN, 160.0), "non-finite x misses");
+    assert!(!flipped.contains(80.0, f64::INFINITY), "non-finite y misses");
+
+    let unflipped = AnchorBounds::from_corners(NSPoint::new(40.0, 30.0), NSPoint::new(120.0, 50.0), false)
+        .expect("valid unflipped bounds");
+    assert!(unflipped.contains(40.0, 30.0), "bottom-left corner hits unflipped anchor");
+    assert!(!unflipped.contains(120.0, 40.0), "right edge excluded");
+    assert!(!unflipped.contains(80.0, 50.0), "top edge excluded");
+
+    assert!(AnchorBounds::from_corners(NSPoint::new(10.0, 10.0), NSPoint::new(10.0, 30.0), true).is_none());
+    assert!(AnchorBounds::from_corners(NSPoint::new(10.0, 10.0), NSPoint::new(30.0, 10.0), true).is_none());
+    assert!(AnchorBounds::from_corners(NSPoint::new(f64::NAN, 10.0), NSPoint::new(30.0, 30.0), true).is_none());
+}
+
+#[test]
+fn dismissed_anchor_suppresses_reposted_left_mouse_down_once_and_passes_subsequent_clicks() {
+    let bounds = sample_flipped_bounds();
+    let open = Some(MouseEventStamp { window_number: 7, event_number: 42, timestamp: 100.0 });
+    let dismissed = DismissedAnchor::new(7, bounds, 101.505, open, None);
+    let mut slot = Some(dismissed);
+
+    let repost = LeftMouseDownInfo {
+        window_number: 7,
+        x: 60.0,
+        y: 160.0,
+        timestamp: 101.500,
+        event_number: 43,
+    };
+    assert_eq!(peek_decision(slot, repost), RepostDecision::Suppress);
+    assert!(slot.is_some(), "peek must not disarm the pending suppression");
+    assert_eq!(step_decision(&mut slot, repost), RepostDecision::Suppress);
+    assert!(slot.is_none(), "suppression is strictly one-shot");
+    assert_eq!(step_decision(&mut slot, repost), RepostDecision::Idle, "repeat after disarm passes through");
+
+    // Distinct non-zero closing event number matches even if synthetic timestamp is 0.0.
+    let close = Some(MouseEventStamp { window_number: 7, event_number: 99, timestamp: 0.0 });
+    let mut exact_slot = Some(DismissedAnchor::new(7, bounds, 101.505, open, close));
+    assert_eq!(
+        step_decision(
+            &mut exact_slot,
+            LeftMouseDownInfo { window_number: 7, x: 60.0, y: 160.0, timestamp: 0.0, event_number: 99 },
+        ),
+        RepostDecision::Suppress,
+    );
+
+    // Stale opening event echoed as `currentEvent` on close must not become `closing_event_number`.
+    let stale = DismissedAnchor::new(7, bounds, 101.505, open, open);
+    assert_eq!(stale.closing_event_number, None);
+    let mut stale_slot = Some(stale);
+    assert_eq!(
+        step_decision(
+            &mut stale_slot,
+            LeftMouseDownInfo { window_number: 7, x: 60.0, y: 160.0, timestamp: 0.0, event_number: 42 },
+        ),
+        RepostDecision::PassAndDisarm,
+    );
+
+    // Synthetic eventNumber == 0 never sets `closing_event_number`.
+    let zero_num = Some(MouseEventStamp { window_number: 7, event_number: 0, timestamp: 101.5 });
+    assert_eq!(DismissedAnchor::new(7, bounds, 101.505, None, zero_num).closing_event_number, None);
+}
+
+#[test]
+fn dismissed_anchor_passes_and_disarms_on_outside_other_window_or_newer_click() {
+    let bounds = sample_flipped_bounds();
+    let dismissed = DismissedAnchor::new(7, bounds, 101.505, None, None);
+
+    // Clicking another control/button/text field outside the anchor passes through immediately.
+    let mut slot = Some(dismissed);
+    let outside = LeftMouseDownInfo { window_number: 7, x: 180.0, y: 160.0, timestamp: 101.500, event_number: 44 };
+    assert_eq!(step_decision(&mut slot, outside), RepostDecision::PassAndDisarm);
+    assert!(slot.is_none());
+
+    // Clicking identical coordinates in a different window passes through.
+    let mut slot = Some(dismissed);
+    let other_window = LeftMouseDownInfo { window_number: 8, x: 60.0, y: 160.0, timestamp: 101.500, event_number: 45 };
+    assert_eq!(step_decision(&mut slot, other_window), RepostDecision::PassAndDisarm);
+    assert!(slot.is_none());
+
+    // A fresh click on the anchor right after Escape dismissal (timestamp > dismiss_uptime) reopens immediately.
+    let mut slot = Some(dismissed);
+    let fresh_click = LeftMouseDownInfo { window_number: 7, x: 60.0, y: 160.0, timestamp: 101.506, event_number: 46 };
+    assert_eq!(step_decision(&mut slot, fresh_click), RepostDecision::PassAndDisarm);
+    assert!(slot.is_none());
+
+    // Zero or non-finite timestamps without a matching closing event number pass through.
+    for bad_ts in [0.0, -1.0, f64::NAN, f64::INFINITY] {
+        let mut slot = Some(dismissed);
+        let ev = LeftMouseDownInfo { window_number: 7, x: 60.0, y: 160.0, timestamp: bad_ts, event_number: 0 };
+        assert_eq!(step_decision(&mut slot, ev), RepostDecision::PassAndDisarm);
+        assert!(slot.is_none());
+    }
+}
+
 #[test]
 fn cancelled_session_still_clears_menu_and_submenu_targets() { crate::testing::on_main(); }
 
@@ -54,10 +167,11 @@ fn cancelled_session_still_clears_menu_and_submenu_targets_on_main(mtm: MainThre
     assert!(session.cancel().is_none());
     let wakes = Arc::new(AtomicUsize::new(0));
     let wakes_ref = wakes.clone();
-    run_menu(owned, &session, Some(Arc::new(move || { wakes_ref.fetch_add(1, Ordering::SeqCst); })), |_, _, _| {
+    let dismissed = run_menu(owned, &session, Some(Arc::new(move || { wakes_ref.fetch_add(1, Ordering::SeqCst); })), |_, _, _| {
         panic!("cancelled session must return early without opening the menu");
     });
 
+    assert!(dismissed.is_none());
     assert!(all_items_cleared(&menu_ref), "early return on !session.begin() must still clear targets on items and submenus");
     assert_eq!(wakes.load(Ordering::SeqCst), 0);
     assert!(session.take_answer().is_none());
@@ -73,11 +187,12 @@ fn normal_and_unwinding_sessions_clear_targets_and_resolve_once_on_main(mtm: Mai
     let session = Session::default();
     let wakes = Arc::new(AtomicUsize::new(0));
     let wakes_ref = wakes.clone();
-    run_menu(owned, &session, Some(Arc::new(move || { wakes_ref.fetch_add(1, Ordering::SeqCst); })), |menu, positioned, _| {
+    let dismissed = run_menu(owned, &session, Some(Arc::new(move || { wakes_ref.fetch_add(1, Ordering::SeqCst); })), |menu, positioned, _| {
         assert!(!all_items_cleared(menu), "targets remain wired while the menu tracks");
         assert!(positioned.is_some());
-        Some("copy".into())
+        MenuOutcome { picked: Some("copy".into()), dismissed: None }
     });
+    assert!(dismissed.is_none());
     assert!(all_items_cleared(&menu_ref), "targets cleared after normal close");
     assert_eq!(wakes.load(Ordering::SeqCst), 1);
     assert_eq!(session.take_answer(), Some((Some("copy".into()), None)));
@@ -87,10 +202,118 @@ fn normal_and_unwinding_sessions_clear_targets_and_resolve_once_on_main(mtm: Mai
     let menu_ref = owned.menu.clone();
     let session = Session::default();
     let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        run_menu(owned, &session, None, |_, _, _| panic!("boom"));
+        drop(run_menu(owned, &session, None, |_, _, _| panic!("boom")));
     }));
     assert!(res.is_err());
     assert!(all_items_cleared(&menu_ref), "targets must clear on unwind too");
+}
+
+#[test]
+fn run_menu_returns_dismissed_anchor_only_when_resolved_unpicked() { crate::testing::on_main(); }
+
+fn run_menu_returns_dismissed_anchor_only_when_resolved_unpicked_on_main(mtm: MainThreadMarker) {
+    let expected = DismissedAnchor::new(11, sample_flipped_bounds(), 50.0, None, None);
+
+    // Dismissed while active -> returns anchor suppression and wakes once.
+    let owned = make_owned(mtm, &sample_menu());
+    let session = Session::default();
+    let wakes = Arc::new(AtomicUsize::new(0));
+    let wakes_ref = wakes.clone();
+    let got = run_menu(
+        owned,
+        &session,
+        Some(Arc::new(move || { wakes_ref.fetch_add(1, Ordering::SeqCst); })),
+        |_, _, _| MenuOutcome { picked: None, dismissed: Some(expected) },
+    );
+    assert_eq!(got, Some(expected));
+    assert_eq!(wakes.load(Ordering::SeqCst), 1);
+    assert_eq!(session.take_answer(), Some((None, None)));
+
+    // Cancelled mid-tracking -> suppresses nothing and does not wake.
+    let owned = make_owned(mtm, &sample_menu());
+    let session = Session::default();
+    let wakes = Arc::new(AtomicUsize::new(0));
+    let wakes_ref = wakes.clone();
+    let got = run_menu(
+        owned,
+        &session,
+        Some(Arc::new(move || { wakes_ref.fetch_add(1, Ordering::SeqCst); })),
+        |_, _, _| {
+            assert!(session.cancel().is_none());
+            MenuOutcome { picked: None, dismissed: Some(expected) }
+        },
+    );
+    assert_eq!(got, None, "cancelled menu must not arm repost suppression");
+    assert_eq!(wakes.load(Ordering::SeqCst), 0);
+}
+
+#[test]
+fn synthetic_nsevent_repost_info_and_local_handler_disarm_cleanly() { crate::testing::on_main(); }
+
+fn synthetic_nsevent_repost_info_and_local_handler_disarm_cleanly_on_main(mtm: MainThreadMarker) {
+    let mk = |ty, x, y, time, win, num| {
+        NSEvent::mouseEventWithType_location_modifierFlags_timestamp_windowNumber_context_eventNumber_clickCount_pressure(
+            ty,
+            NSPoint::new(x, y),
+            NSEventModifierFlags::empty(),
+            time,
+            win,
+            None,
+            num,
+            1,
+            if ty == NSEventType::LeftMouseDown { 1.0 } else { 0.0 },
+        )
+        .expect("synthetic NSEvent")
+    };
+
+    let up = mk(NSEventType::LeftMouseUp, 60.0, 160.0, 10.0, 7, 1);
+    let right = mk(NSEventType::RightMouseDown, 60.0, 160.0, 10.0, 7, 2);
+    let down_anchor = mk(NSEventType::LeftMouseDown, 60.0, 160.0, 10.0, 7, 3);
+    let down_outside = mk(NSEventType::LeftMouseDown, 180.0, 160.0, 10.0, 7, 4);
+
+    assert!(LeftMouseDownInfo::from_event(&up).is_none());
+    assert!(LeftMouseDownInfo::from_event(&right).is_none());
+    let info = LeftMouseDownInfo::from_event(&down_anchor).expect("LeftMouseDown extracted");
+    assert_eq!(info, LeftMouseDownInfo { window_number: 7, x: 60.0, y: 160.0, timestamp: 10.0, event_number: 3 });
+
+    let dismissed = DismissedAnchor::new(7, sample_flipped_bounds(), 10.05, None, None);
+    PENDING_DISMISS.with(|slot| slot.set(Some(dismissed)));
+
+    // Without an active local monitor, the overlay read-only guard stays false so no press is dropped.
+    assert!(!will_suppress_left_mouse_down(&down_anchor));
+
+    // Non-LeftMouseDown events pass through without disarming PENDING_DISMISS.
+    assert!(!on_local_left_mouse_down(&up));
+    assert!(!on_local_left_mouse_down(&right));
+    assert_eq!(PENDING_DISMISS.with(std::cell::Cell::get), Some(dismissed));
+
+    // Reposted click inside anchor is swallowed once and disarms.
+    assert!(on_local_left_mouse_down(&down_anchor));
+    assert_eq!(PENDING_DISMISS.with(std::cell::Cell::get), None);
+    assert!(!on_local_left_mouse_down(&down_anchor), "already disarmed");
+
+    // Reposted click outside anchor passes through and disarms.
+    PENDING_DISMISS.with(|slot| slot.set(Some(dismissed)));
+    assert!(!on_local_left_mouse_down(&down_outside));
+    assert_eq!(PENDING_DISMISS.with(std::cell::Cell::get), None);
+
+    // Per-window cancellation only clears matching window entries.
+    PENDING_DISMISS.with(|slot| slot.set(Some(dismissed)));
+    clear_pending_for_window(99);
+    assert_eq!(PENDING_DISMISS.with(std::cell::Cell::get), Some(dismissed));
+    clear_pending_for_window(7);
+    assert_eq!(PENDING_DISMISS.with(std::cell::Cell::get), None);
+
+    // Real headless NSView coordinate projection and degenerate rect rejection.
+    let view = NSView::initWithFrame(
+        mtm.alloc(),
+        NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(200.0, 120.0)),
+    );
+    let projected = AnchorBounds::from_view_rect(&view, [20.0, 10.0, 50.0, 24.0]).expect("valid rect");
+    assert!(projected.contains(20.0, 10.0));
+    assert!(!projected.contains(70.0, 10.0));
+    assert!(AnchorBounds::from_view_rect(&view, [20.0, 10.0, 0.0, 24.0]).is_none());
+    assert!(AnchorBounds::from_view_rect(&view, [f32::NAN, 10.0, 50.0, 24.0]).is_none());
 }
 
 #[test]
@@ -133,5 +356,7 @@ fn symbol_items_request_visible_image_on_main(mtm: MainThreadMarker) {
 crate::testing::register_main_thread_tests! {
     cancelled_session_still_clears_menu_and_submenu_targets => cancelled_session_still_clears_menu_and_submenu_targets_on_main,
     normal_and_unwinding_sessions_clear_targets_and_resolve_once => normal_and_unwinding_sessions_clear_targets_and_resolve_once_on_main,
+    run_menu_returns_dismissed_anchor_only_when_resolved_unpicked => run_menu_returns_dismissed_anchor_only_when_resolved_unpicked_on_main,
+    synthetic_nsevent_repost_info_and_local_handler_disarm_cleanly => synthetic_nsevent_repost_info_and_local_handler_disarm_cleanly_on_main,
     symbol_items_request_visible_image => symbol_items_request_visible_image_on_main,
 }
