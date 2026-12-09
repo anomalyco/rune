@@ -54,6 +54,7 @@ impl VirtualList {
         self.reported_visible = None;
         self.mounted = None;
         self.row_reads = Default::default();
+        self.heights_cache.drop_reconcile_callbacks();
         self.heights_cache.commit_restored();
     }
 }

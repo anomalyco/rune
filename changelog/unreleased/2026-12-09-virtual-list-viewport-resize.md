@@ -1,0 +1,1 @@
+- `VirtualList` resize invalidation now tracks old-generation blocks inside `RowExtentIndex`, updating the visible window, overscan, pinned header, and read anchor first in `O(viewport + overscan)` while reconciling offscreen blocks lazily and resolving prefixes on demand for exact navigation and `scroll_into_view`.

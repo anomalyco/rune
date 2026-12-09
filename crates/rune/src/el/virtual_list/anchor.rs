@@ -308,6 +308,7 @@ impl VirtualList {
             builder.push(explicit);
         }
         self.extents = builder.finish(f64::from(self.estimate), f64::from(self.gap));
+        self.heights_cache.clear_reconcile();
     }
 
     /// Whether this list rebases Taffy padding to window-local coordinates for wide `f64` precision.
@@ -543,6 +544,8 @@ impl VirtualList {
         self.keys_fresh = true;
         self.held = held;
         self.heights_cache.clear_stamp();
+        self.heights_cache.clear_reconcile();
+        self.recount_height_layers();
         self.reported_visible = None;
         self.mounted = None;
         #[cfg(debug_assertions)]

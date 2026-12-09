@@ -210,7 +210,7 @@ impl Measurement<'_> {
                 format!("missing-scroll:{path}"),
                 format!("virtual stack at {path:?} is not inside a scroll viewport; wrap it in `.scroll(..)` or set `scrollY = true`"),
             );
-            ScrollCtx { path, sticky: false, axes: if horizontal { crate::el::ScrollAxes::X } else { crate::el::ScrollAxes::Y }, bound_w: self.viewport.0, bound: self.viewport.1, exact_w: None, exact_h: None, nested: false, sole_child: false, no_anchor: true, anchor: false, resize_proportion: false }
+            ScrollCtx { path, sticky: false, axes: if horizontal { crate::el::ScrollAxes::X } else { crate::el::ScrollAxes::Y }, bound_w: self.viewport.0, bound: self.viewport.1, exact_w: None, exact_h: None, nested: false, sole_child: false, no_anchor: true, anchor: false, resize_proportion: false, rtl: false }
         });
         let ScrollCtx { path: scroll_path, sticky, axes: scroll_axes, bound_w: scroll_bound_w, bound: scroll_bound, nested, no_anchor: scroll_no_anchor, .. } = scroll_ctx;
         if has_scroll && horizontal && !scroll_axes.x() {
@@ -423,8 +423,29 @@ impl Measurement<'_> {
         let committed_cross = list.map(|li| if horizontal { self.nodes[li].local.h } else { self.nodes[li].local.w });
         let heights_key = keeps::known_heights_key(park_env, el.cold.virtual_row_heights_version, whole_rows, horizontal, el_bound_w, scroll_bound_w, scroll_bound, committed_cross);
         let allow_skip = !restored && (self.state_unchanged || !self.pass.trusts_estimates());
-        let heights_changed = v.sync_known_heights_checked(el.cold.virtual_row_heights.as_ref(), state, heights_key, same, appended_from, allow_skip);
-        let estimates_changed = v.sync_row_estimates_checked(el.cold.virtual_row_estimates.as_ref(), state, crate::el::virtual_list::KnownHeightsKey { version: el.cold.virtual_row_estimates_version, ..heights_key }, same, appended_from, allow_skip);
+        let is_rtl = scroll_ctx.rtl
+            || el.flags.dir() == Some(crate::Direction::Rtl)
+            || list.is_some_and(|li| self.nodes[li].flow == crate::el::Flow::Rtl)
+            || matches!(el.style.flex_direction(), taffy::style::FlexDirection::RowReverse | taffy::style::FlexDirection::ColumnReverse);
+        let exact_need = exact_need_for_virtual(v, path, scroll_path, tx, self.scroll_requests);
+        let (heights_changed, estimates_changed) = v.sync_extents_checked(
+            el.cold.virtual_row_heights.as_ref(),
+            heights_key,
+            el.cold.virtual_row_estimates.as_ref(),
+            crate::el::virtual_list::KnownHeightsKey { version: el.cold.virtual_row_estimates_version, ..heights_key },
+            state,
+            crate::el::virtual_list::SyncContext {
+                offset,
+                pinned,
+                anchor_key: anchor.as_ref().map(|(k, _)| k.as_str()),
+                same_keys: same,
+                appended_from,
+                allow_unchanged_skip: allow_skip,
+                force_eager: v.grid_cols > 0 || is_rtl || scroll_ctx.resize_proportion || force_all,
+                allow_offscreen_step: !self.hold_windows && self.pass.trusts_estimates(),
+                exact_need,
+            },
+        );
         v.anchor = anchor;
         let owned = self.scroll_requests.owns(scroll_path);
         let rescaled = if !self.resize_proportions.is_empty() && let Some(&scroll_id) = self.path_ids.get(scroll_path)
@@ -730,13 +751,14 @@ pub(in crate::runtime::commit) struct ScrollCtx<'a> {
     pub(super) path: &'a str, pub(super) sticky: bool, axes: crate::el::ScrollAxes,
     pub(super) bound_w: f32, pub(super) bound: f32, pub(super) exact_w: Option<f32>, pub(super) exact_h: Option<f32>,
     nested: bool, sole_child: bool, no_anchor: bool, pub(super) anchor: bool, pub(super) resize_proportion: bool,
+    rtl: bool,
 }
 
 impl<'a> ScrollCtx<'a> {
     fn from_el(path: &'a str, sticky: bool, el: &El, bound_w: f32, bound: f32) -> Self {
         let (exact_w, exact_h) = resize_proportion::exact_size(&el.style);
         let e = el.cold.scroll_edges;
-        Self { path, sticky, axes: el.cold.scroll_axes, bound_w, bound, exact_w, exact_h, nested: false, sole_child: true, no_anchor: e.no_anchor, anchor: e.anchor, resize_proportion: e.resize_proportion }
+        Self { path, sticky, axes: el.cold.scroll_axes, bound_w, bound, exact_w, exact_h, nested: false, sole_child: true, no_anchor: e.no_anchor, anchor: e.anchor, resize_proportion: e.resize_proportion, rtl: el.flags.dir() == Some(crate::Direction::Rtl) }
     }
 }
 
@@ -758,16 +780,58 @@ fn sole_in_flow_child_index(children: &[El]) -> Option<usize> {
 
 struct OwnedScrollCtx {
     path: String, sticky: bool, axes: crate::el::ScrollAxes, bound_w: f32, bound: f32,
-    exact_w: Option<f32>, exact_h: Option<f32>, nested: bool, sole_child: bool, no_anchor: bool, anchor: bool, resize_proportion: bool,
+    exact_w: Option<f32>, exact_h: Option<f32>, nested: bool, sole_child: bool, no_anchor: bool, anchor: bool, resize_proportion: bool, rtl: bool,
 }
 
 impl OwnedScrollCtx {
     fn from_ctx(c: ScrollCtx<'_>) -> Self {
-        Self { path: c.path.to_owned(), sticky: c.sticky, axes: c.axes, bound_w: c.bound_w, bound: c.bound, exact_w: c.exact_w, exact_h: c.exact_h, nested: c.nested, sole_child: c.sole_child, no_anchor: c.no_anchor, anchor: c.anchor, resize_proportion: c.resize_proportion }
+        Self { path: c.path.to_owned(), sticky: c.sticky, axes: c.axes, bound_w: c.bound_w, bound: c.bound, exact_w: c.exact_w, exact_h: c.exact_h, nested: c.nested, sole_child: c.sole_child, no_anchor: c.no_anchor, anchor: c.anchor, resize_proportion: c.resize_proportion, rtl: c.rtl }
     }
     fn as_ref(&self) -> ScrollCtx<'_> {
-        ScrollCtx { path: self.path.as_str(), sticky: self.sticky, axes: self.axes, bound_w: self.bound_w, bound: self.bound, exact_w: self.exact_w, exact_h: self.exact_h, nested: self.nested, sole_child: self.sole_child, no_anchor: self.no_anchor, anchor: self.anchor, resize_proportion: self.resize_proportion }
+        ScrollCtx { path: self.path.as_str(), sticky: self.sticky, axes: self.axes, bound_w: self.bound_w, bound: self.bound, exact_w: self.exact_w, exact_h: self.exact_h, nested: self.nested, sole_child: self.sole_child, no_anchor: self.no_anchor, anchor: self.anchor, resize_proportion: self.resize_proportion, rtl: self.rtl }
     }
+}
+
+fn exact_need_for_virtual(
+    v: &crate::el::virtual_list::VirtualList,
+    list_path: &str,
+    scroll_path: &str,
+    tx: &Tx,
+    requests: &scroll::requests::Requests,
+) -> crate::el::virtual_list::ExactNeed {
+    use crate::el::virtual_list::ExactNeed;
+    let mut need = ExactNeed::None;
+    for r in requests.reveals() {
+        if r.viewport == scroll_path {
+            if r.at_end { return ExactNeed::All; }
+            if let Some(row) = v.resolve_selector_row(list_path, &r.key) {
+                need = need.merge(ExactNeed::PrefixThrough(row));
+            }
+        }
+    }
+    let Some(cold) = tx.cold().filter(|c| c.scrolls()) else { return need };
+    if cold.scroll_bottom.iter().any(|(k, _)| crate::el::virtual_list::VirtualList::path_matches_selector(scroll_path, k) || crate::el::virtual_list::VirtualList::path_matches_selector(list_path, k)) {
+        return ExactNeed::All;
+    }
+    for r in &cold.scroll_to {
+        if element_path::in_scope(list_path, r.scope.as_deref())
+            && let Some(row) = v.resolve_selector_row(list_path, &r.key)
+        {
+            need = need.merge(ExactNeed::PrefixThrough(row));
+        }
+    }
+    for r in &cold.scroll_offsets {
+        if r.anchor != ScrollKeyAnchor::None {
+            if let Some(row) = v.resolve_selector_row(list_path, &r.key) {
+                need = need.merge(ExactNeed::PrefixThrough(row));
+            }
+        } else if (if v.horizontal { r.x.is_some() } else { r.y.is_some() })
+            && (crate::el::virtual_list::VirtualList::path_matches_selector(scroll_path, &r.key) || crate::el::virtual_list::VirtualList::path_matches_selector(list_path, &r.key))
+        {
+            return ExactNeed::All;
+        }
+    }
+    need
 }
 
 type WindowedList<'e> = (String, &'e El, Option<OwnedScrollCtx>, f32, Option<String>);

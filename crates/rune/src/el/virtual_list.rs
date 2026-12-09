@@ -15,10 +15,12 @@ mod extent_index;
 mod heights;
 mod mounted;
 mod places;
+mod reconcile;
 pub use anchor::ScrollAnchor;
 pub(crate) use axis::{VirtualAxis, VirtualGridSpec, child_bounds, child_bounds_x, gap_x, gap_y, grid_gaps, height_bound, resolve_horizontal, width_bound};
 pub(crate) use extent_index::RowExtentIndex;
 pub(crate) use heights::{KnownHeightsKey, VirtualParkEnv, norm_f32_bits};
+pub(crate) use reconcile::{ExactNeed, SyncContext};
 use places::Places;
 
 /// Logical offset / spacer threshold (points, `2^17`) beyond which non-nested vertical
@@ -380,7 +382,7 @@ impl VirtualList {
     fn finish_rekey(&mut self, keys: Vec<String>, places: Places, measured: Vec<Option<f32>>, known: Vec<Option<f32>>, estimates: Vec<Option<f32>>, row_no_anchor: Vec<bool>, born: Vec<u64>, extents: RowExtentIndex) {
         self.places = places; self.measured = measured; self.known = known; self.estimates = estimates; self.row_no_anchor = row_no_anchor; self.born = born;
         self.keys = keys; self.extents = extents;
-        self.heights_cache.clear_stamp(); self.reported_visible = None;
+        self.heights_cache.clear_stamp(); self.heights_cache.clear_reconcile(); self.recount_height_layers(); self.reported_visible = None;
         #[cfg(debug_assertions)]
         { self.append_only_fast = false; }
     }
@@ -484,7 +486,7 @@ impl VirtualList {
 
     pub fn set_height(&mut self, key: &str, height: f32) {
         let Some(i) = self.index_of(key) else { return };
-        self.measured[i] = Some(height);
+        self.set_measured_slot(i, Some(height));
         self.extents.set_extent(i, f64::from(height));
     }
 
@@ -799,6 +801,9 @@ mod extent_index_tests;
 
 #[cfg(test)]
 mod heights_tests;
+
+#[cfg(test)]
+mod lazy_resize_tests;
 
 #[cfg(test)]
 mod overscan_tests;
