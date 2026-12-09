@@ -62,7 +62,7 @@ const _: () = {
 impl ExternalTextureParams {
     /// Packs `desc` into Naga's `NagaExternalTextureParams` layout, inserting the required
     /// 4th-float padding element after each column of the 3x3 `gamut_conversion_matrix`.
-    pub(crate) fn from_desc<L>(desc: &wgpu::ExternalTextureDescriptor<L>) -> Self {
+    pub(crate) fn from_desc(desc: &wgpu::ExternalTextureDescriptor<'_>) -> Self {
         let g = desc.gamut_conversion_matrix;
         Self {
             yuv_conversion_matrix: desc.yuv_conversion_matrix,
@@ -200,9 +200,9 @@ pub(crate) const fn expected_plane_components(
 }
 
 /// Validates a `Device::create_external_texture` call against `wgpu-core` 30.0.1 rules.
-pub(crate) fn validate_create_external_texture<L>(
+pub(crate) fn validate_create_external_texture(
     device_features: wgpu::Features,
-    desc: &wgpu::ExternalTextureDescriptor<L>,
+    desc: &wgpu::ExternalTextureDescriptor<'_>,
     planes: &[PlaneInfo],
     label: &str,
 ) -> Result<(), String> {

@@ -94,8 +94,8 @@ fn entry(module: &naga::Module, point: &Use<'_>) -> Result<usize, String> {
     }
 }
 
-/// The binding type `var`'s declaration implies, or what this backend can't bind.
-fn binding_type(module: &naga::Module, var: &naga::GlobalVariable) -> Result<wgpu::BindingType, String> {
+/// The binding type `var`'s declaration implies, or a validation error if unsupported or missing a device feature.
+fn binding_type(module: &naga::Module, var: &naga::GlobalVariable, device_features: wgpu::Features) -> Result<wgpu::BindingType, String> {
     let buffer = |ty| Ok(wgpu::BindingType::Buffer { ty, has_dynamic_offset: false, min_binding_size: None });
     match var.space {
         naga::AddressSpace::Uniform => return buffer(wgpu::BufferBindingType::Uniform),
@@ -145,9 +145,12 @@ fn binding_type(module: &naga::Module, var: &naga::GlobalVariable) -> Result<wgp
                     format: wgpu_naga_bridge::map_storage_format_from_naga(format),
                     view_dimension,
                 },
-                naga::ImageClass::External => return Err("external textures".into()),
+                naga::ImageClass::External => {
+                    crate::external_texture::require_feature(device_features, "derived pipeline layout")?;
+                    wgpu::BindingType::ExternalTexture
+                }
             }
         }
-        ref other => return Err(format!("a binding of type {other:?}")),
+        ref other => return Err(super::unsupported_message(format_args!("a binding of type {other:?}"))),
     })
 }
