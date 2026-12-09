@@ -3,6 +3,8 @@
 
 #![allow(unsafe_code)]
 
+use std::sync::atomic::{AtomicUsize, Ordering};
+
 use objc2::rc::Retained;
 use objc2::runtime::{AnyClass, NSObject, NSObjectProtocol, ProtocolObject};
 use objc2::{ClassType, MainThreadMarker, Message, define_class, msg_send};
@@ -12,7 +14,10 @@ use objc2_metal::MTLPixelFormat;
 use objc2_quartz_core::{CALayer, CALayerDelegate, CAMetalLayer};
 
 use super::EdrMetadata;
-use super::surface::{hosting_window, read_ns_screen_hdr_info};
+use super::surface::{
+    hosting_window, is_occlusion_state_occluded, occluded, read_ns_screen_hdr_info,
+    read_ns_window_occluded,
+};
 
 define_class!(
     /// A layer delegate that isn't a view: it has no `window`.
@@ -97,6 +102,85 @@ define_class!(
             // SAFETY: `new` on an `NSObject` subclass with no ivars.
             let screen: Retained<IdleXdrScreen> = unsafe { msg_send![IdleXdrScreen::class(), new] };
             Retained::into_super(screen)
+        }
+    }
+);
+
+static OFF_MAIN_WINDOW_CALLS: AtomicUsize = AtomicUsize::new(0);
+static OFF_MAIN_OCCLUSION_CALLS: AtomicUsize = AtomicUsize::new(0);
+
+define_class!(
+    /// Mock view delegate whose `window` selector returns `nil` (detached view).
+    #[unsafe(super(NSObject))]
+    #[name = "RuneGpuTestNilWindowDelegate"]
+    struct NilWindowDelegate;
+
+    unsafe impl NSObjectProtocol for NilWindowDelegate {}
+    unsafe impl CALayerDelegate for NilWindowDelegate {}
+
+    impl NilWindowDelegate {
+        #[unsafe(method_id(window))]
+        fn window(&self) -> Option<Retained<NSObject>> { None }
+    }
+);
+
+define_class!(
+    /// Mock view/window delegate whose `occlusionState` clears `NSWindowOcclusionStateVisible` (`0`).
+    #[unsafe(super(NSObject))]
+    #[name = "RuneGpuTestOccludedWindowDelegate"]
+    struct OccludedWindowDelegate;
+
+    unsafe impl NSObjectProtocol for OccludedWindowDelegate {}
+    unsafe impl CALayerDelegate for OccludedWindowDelegate {}
+
+    impl OccludedWindowDelegate {
+        #[unsafe(method_id(window))]
+        fn window(&self) -> Retained<NSObject> { Retained::into_super(self.retain()) }
+
+        #[unsafe(method(occlusionState))]
+        fn occlusion_state(&self) -> usize { 0 }
+    }
+);
+
+define_class!(
+    /// Mock view/window delegate whose `occlusionState` sets `NSWindowOcclusionStateVisible` (`1 << 1`).
+    #[unsafe(super(NSObject))]
+    #[name = "RuneGpuTestVisibleWindowDelegate"]
+    struct VisibleWindowDelegate;
+
+    unsafe impl NSObjectProtocol for VisibleWindowDelegate {}
+    unsafe impl CALayerDelegate for VisibleWindowDelegate {}
+
+    impl VisibleWindowDelegate {
+        #[unsafe(method_id(window))]
+        fn window(&self) -> Retained<NSObject> { Retained::into_super(self.retain()) }
+
+        #[unsafe(method(occlusionState))]
+        fn occlusion_state(&self) -> usize { 1 << 1 }
+    }
+);
+
+define_class!(
+    /// Mock view/window delegate that counts `window` and `occlusionState` sends so off-main-thread
+    /// tests prove AppKit selectors are never dispatched when `MainThreadMarker::new()` is `None`.
+    #[unsafe(super(NSObject))]
+    #[name = "RuneGpuTestOffMainOcclusionProbeDelegate"]
+    struct OffMainOcclusionProbeDelegate;
+
+    unsafe impl NSObjectProtocol for OffMainOcclusionProbeDelegate {}
+    unsafe impl CALayerDelegate for OffMainOcclusionProbeDelegate {}
+
+    impl OffMainOcclusionProbeDelegate {
+        #[unsafe(method_id(window))]
+        fn window(&self) -> Retained<NSObject> {
+            OFF_MAIN_WINDOW_CALLS.fetch_add(1, Ordering::SeqCst);
+            Retained::into_super(self.retain())
+        }
+
+        #[unsafe(method(occlusionState))]
+        fn occlusion_state(&self) -> usize {
+            OFF_MAIN_OCCLUSION_CALLS.fetch_add(1, Ordering::SeqCst);
+            0
         }
     }
 );
@@ -464,5 +548,192 @@ fn metal_surface_display_hdr_info_hosted_layer_respects_main_thread_gate() {
         assert_eq!(info, wgpu::DisplayHdrInfo::default(), "off-main-thread query returns empty info");
     }
 
+    drop(surface);
+}
+
+/// Deterministic unit checks for `NSWindowOcclusionState` bitmask decoding, `read_ns_window_occluded`
+/// selector dispatch, and `nil`-returning view delegates in `hosting_window`.
+#[test]
+fn metal_surface_occluded_bitmask_and_selector_unit_mapping() {
+    const VISIBLE: usize = 1 << 1;
+    assert!(is_occlusion_state_occluded(0), "0 has Visible bit clear -> occluded");
+    assert!(is_occlusion_state_occluded(1), "bit 0 alone has Visible bit clear -> occluded");
+    assert!(
+        is_occlusion_state_occluded(usize::MAX & !VISIBLE),
+        "all other bits without Visible -> occluded"
+    );
+    assert!(!is_occlusion_state_occluded(VISIBLE), "NSWindowOcclusionStateVisible -> visible");
+    assert!(!is_occlusion_state_occluded(VISIBLE | 1), "Visible plus lower bit -> visible");
+    assert!(!is_occlusion_state_occluded(VISIBLE | (1 << 4)), "Visible plus upper bit -> visible");
+    assert!(!is_occlusion_state_occluded(usize::MAX), "all bits including Visible -> visible");
+
+    // SAFETY: `new` on `NSObject` subclasses with no ivars.
+    let occluded_win: Retained<OccludedWindowDelegate> =
+        unsafe { msg_send![OccludedWindowDelegate::class(), new] };
+    // SAFETY: `new` on `NSObject` subclass with no ivars.
+    let visible_win: Retained<VisibleWindowDelegate> =
+        unsafe { msg_send![VisibleWindowDelegate::class(), new] };
+    let bare_win = hosting();
+    let plain_obj = plain();
+
+    assert!(read_ns_window_occluded(&occluded_win), "occlusionState == 0 reads occluded");
+    assert!(!read_ns_window_occluded(&visible_win), "occlusionState == Visible reads visible");
+    assert!(
+        !read_ns_window_occluded(&bare_win),
+        "window lacking occlusionState selector reads non-occluded"
+    );
+    assert!(
+        !read_ns_window_occluded(&plain_obj),
+        "plain object lacking occlusionState selector reads non-occluded"
+    );
+
+    // A backing view delegate whose `window` returns `nil` stops the walk with `None`.
+    // SAFETY: `new` on `NSObject` subclass with no ivars.
+    let nil_view: Retained<NilWindowDelegate> =
+        unsafe { msg_send![NilWindowDelegate::class(), new] };
+    let (layer, root) = (CALayer::new(), CALayer::new());
+    root.addSublayer(&layer);
+    root.setDelegate(Some(ProtocolObject::from_ref(&*bare_win)));
+    layer.setDelegate(Some(ProtocolObject::from_ref(&*nil_view)));
+    assert!(
+        hosting_window(&layer).is_none(),
+        "detached view delegate returning nil window yields None"
+    );
+    layer.setDelegate(None);
+    root.setDelegate(None);
+}
+
+/// Calling `occluded` or `Surface::get_current_texture` off the main thread never sends
+/// `-[NSView window]` or `-[NSWindow occlusionState]` and safely falls back to non-occluded
+/// (`false` / does not return `CurrentSurfaceTexture::Occluded`).
+#[test]
+fn metal_surface_occluded_off_main_thread_skips_appkit_and_returns_false() {
+    let window_before = OFF_MAIN_WINDOW_CALLS.load(Ordering::SeqCst);
+    let state_before = OFF_MAIN_OCCLUSION_CALLS.load(Ordering::SeqCst);
+
+    std::thread::spawn(|| {
+        assert!(MainThreadMarker::new().is_none(), "spawned thread must not be main");
+        // SAFETY: `new` on `NSObject` subclass with no ivars.
+        let probe: Retained<OffMainOcclusionProbeDelegate> =
+            unsafe { msg_send![OffMainOcclusionProbeDelegate::class(), new] };
+        let (root, layer) = (CALayer::new(), CALayer::new());
+        root.setDelegate(Some(ProtocolObject::from_ref(&*probe)));
+        root.addSublayer(&layer);
+
+        assert!(!occluded(&layer), "off-main-thread occluded() must return false");
+
+        root.setDelegate(None);
+    })
+    .join()
+    .expect("direct off-main-thread occluded() check must not panic");
+
+    assert_eq!(
+        OFF_MAIN_WINDOW_CALLS.load(Ordering::SeqCst),
+        window_before,
+        "occluded() must not send `window` off the main thread"
+    );
+    assert_eq!(
+        OFF_MAIN_OCCLUSION_CALLS.load(Ordering::SeqCst),
+        state_before,
+        "occluded() must not send `occlusionState` off the main thread"
+    );
+
+    // End-to-end `Surface::get_current_texture()` on a background thread with a hosted layer.
+    let (layer, surface, _adapter, device) = offscreen_surface();
+    surface.configure(
+        &device,
+        &base_config(wgpu::TextureFormat::Bgra8Unorm, wgpu::SurfaceColorSpace::Auto),
+    );
+    // SAFETY: `new` on `NSObject` subclass with no ivars.
+    let probe: Retained<OffMainOcclusionProbeDelegate> =
+        unsafe { msg_send![OffMainOcclusionProbeDelegate::class(), new] };
+    let root = CALayer::new();
+    root.setDelegate(Some(ProtocolObject::from_ref(&*probe)));
+    root.addSublayer(&layer);
+
+    let was_occluded = std::thread::spawn(move || {
+        assert!(MainThreadMarker::new().is_none(), "spawned thread must not be main");
+        let acquired = surface.get_current_texture();
+        let is_occluded = matches!(acquired, wgpu::CurrentSurfaceTexture::Occluded);
+        drop(acquired);
+        drop(surface);
+        is_occluded
+    })
+    .join()
+    .expect("background get_current_texture() must not panic");
+
+    root.setDelegate(None);
+    assert!(
+        !was_occluded,
+        "off-main-thread get_current_texture() must not report Occluded"
+    );
+    assert_eq!(
+        OFF_MAIN_WINDOW_CALLS.load(Ordering::SeqCst),
+        window_before,
+        "get_current_texture() must not send `window` off the main thread"
+    );
+    assert_eq!(
+        OFF_MAIN_OCCLUSION_CALLS.load(Ordering::SeqCst),
+        state_before,
+        "get_current_texture() must not send `occlusionState` off the main thread"
+    );
+}
+
+/// End-to-end `occluded` and `Surface::get_current_texture` on a hosted `CAMetalLayer`: respects
+/// `occlusionState` on the main thread (e.g. `--test-threads=1`) and safely returns non-occluded
+/// when executed on a libtest worker thread.
+#[test]
+fn metal_surface_occluded_hosted_layer_respects_main_thread_gate() {
+    let detached = CALayer::new();
+    assert!(!occluded(&detached), "detached layer is never occluded");
+
+    let (layer, surface, _adapter, device) = offscreen_surface();
+    surface.configure(
+        &device,
+        &base_config(wgpu::TextureFormat::Bgra8Unorm, wgpu::SurfaceColorSpace::Auto),
+    );
+    // SAFETY: `new` on `NSObject` subclasses with no ivars.
+    let occluded_host: Retained<OccludedWindowDelegate> =
+        unsafe { msg_send![OccludedWindowDelegate::class(), new] };
+    // SAFETY: `new` on `NSObject` subclass with no ivars.
+    let visible_host: Retained<VisibleWindowDelegate> =
+        unsafe { msg_send![VisibleWindowDelegate::class(), new] };
+    // SAFETY: `new` on `NSObject` subclass with no ivars.
+    let nil_host: Retained<NilWindowDelegate> =
+        unsafe { msg_send![NilWindowDelegate::class(), new] };
+    let bare_host = hosting();
+
+    let root = CALayer::new();
+    root.addSublayer(&layer);
+
+    root.setDelegate(Some(ProtocolObject::from_ref(&*occluded_host)));
+    if MainThreadMarker::new().is_some() {
+        assert!(occluded(&layer), "main-thread occluded host returns true");
+        assert!(
+            matches!(surface.get_current_texture(), wgpu::CurrentSurfaceTexture::Occluded),
+            "main-thread get_current_texture() returns Occluded for occluded window"
+        );
+    } else {
+        assert!(!occluded(&layer), "off-main-thread occluded() returns false");
+    }
+
+    root.setDelegate(Some(ProtocolObject::from_ref(&*visible_host)));
+    assert!(!occluded(&layer), "visible window returns false");
+    if MainThreadMarker::new().is_some() {
+        let acquired = surface.get_current_texture();
+        assert!(
+            !matches!(acquired, wgpu::CurrentSurfaceTexture::Occluded),
+            "main-thread get_current_texture() acquires drawable for visible window"
+        );
+        drop(acquired);
+    }
+
+    root.setDelegate(Some(ProtocolObject::from_ref(&*nil_host)));
+    assert!(!occluded(&layer), "nil window delegate returns false");
+
+    root.setDelegate(Some(ProtocolObject::from_ref(&*bare_host)));
+    assert!(!occluded(&layer), "window without occlusionState returns false");
+
+    root.setDelegate(None);
     drop(surface);
 }
