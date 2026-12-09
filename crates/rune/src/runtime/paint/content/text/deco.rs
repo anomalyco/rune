@@ -244,12 +244,9 @@ impl RuntimeCore {
                 d.rect[1] += glide[1];
             }
         }
+        let deco_time = self.scene.store().node_time(n.id);
         for d in &self.paint.deco_scratch {
-            let alpha = if d.ring.is_some() {
-                reveal.map_or(1.0, |fade_rev| fade_rev.alpha(d.byte, self.scene.store().node_time(n.id)))
-            } else {
-                1.0
-            };
+            let alpha = reveal.map_or(1.0, |fade_rev| fade_rev.alpha(d.byte, deco_time));
             let c = premul(d.color, o * alpha, srgb);
             if let Some(pat) = d.pattern {
                 self.instances.push(deco_line_inst(d.rect, c, pat, clip, fade));
@@ -288,10 +285,11 @@ impl RuntimeCore {
             ];
             let drawn = pi.px as f32 * tk;
             let px_r = (pi.px as f32 * raster).round().max(1.0) as u32;
+            let icon_o = o * reveal.map_or(1.0, |fade_rev| fade_rev.alpha(pi.start, deco_time));
             IconPaint {
                 text: &mut self.text, paint: &mut self.paint, instances: &mut self.instances,
                 reduced_motion: self.reduced_motion, live_visible: self.frame.live.visible(),
-                t: self.t, time_scale: self.time_scale, node_id, o, srgb, clip, fade,
+                t: self.t, time_scale: self.time_scale, node_id, o: icon_o, srgb, clip, fade,
             }
             .inline(pi.icon, px_r, drawn, at, pill_fg, rate, playback, scope_id);
         }
@@ -390,10 +388,11 @@ impl RuntimeCore {
             let playback = pill.icon_playback.unwrap_or(el_icon_playback);
             let scope_id = super::icon::pill_icon_scope(node_id, pill.start);
             let px_r = (px[0] * raster).round().max(1.0) as u32;
+            let icon_o = o * reveal.map_or(1.0, |fade_rev| fade_rev.alpha(pill.start, deco_time));
             IconPaint {
                 text: &mut self.text, paint: &mut self.paint, instances: &mut self.instances,
                 reduced_motion: self.reduced_motion, live_visible: self.frame.live.visible(),
-                t: self.t, time_scale: self.time_scale, node_id, o, srgb, clip, fade,
+                t: self.t, time_scale: self.time_scale, node_id, o: icon_o, srgb, clip, fade,
             }
             .inline(icon, px_r, drawn[0], at, pill_fg, rate, playback, scope_id);
         }

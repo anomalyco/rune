@@ -361,10 +361,15 @@ impl GrowTrack {
             if self.streaming {
                 let dt_h = (target - self.target).max(0.0);
                 if dt_h > 1e-4 {
+                    let fresh_mount = self.h <= 1e-4 && self.rate <= 1e-4;
                     self.raw_rate += dt_h / pace::TAU_RATE;
+                    if fresh_mount {
+                        self.rate = self.raw_rate.min(220.0);
+                    }
                 }
-                if restart && let Pace::Climbing { restart: r, .. } = &mut self.pace {
+                if restart && let Pace::Climbing { restart: r, active, .. } = &mut self.pace {
                     *r = pace::RESTART_DECAY;
+                    *active = 0.0;
                 }
             }
             self.target = target;
@@ -552,7 +557,8 @@ impl GrowTrack {
         if streaming {
             // `paced |= streaming`: a row already off its stream climbs again from where it was.
             if self.pace == Pace::Rest {
-                self.pace = Pace::Climbing { ended: 0.0, restart: 0.0 };
+                let restart = if self.h <= 1e-4 { pace::RESTART_DECAY } else { 0.0 };
+                self.pace = Pace::Climbing { ended: 0.0, restart, active: 0.0 };
             }
         }
         let glide = glide.filter(|_| !streaming);
@@ -583,8 +589,13 @@ impl GrowTrack {
         // `RideTo` lifts visible contents at slope `b`, so landing at `rem` steps their screen `y`
         // by `(1 + b) × rem`: scale the landing threshold by `1 + |b|` so the final frame never
         // lurches visible rows on screen when `restore` hands `lift` off to the pinned scroll.
+        // When `aim == target` (the entire glide fits on screen), wait until `SETTLE` rather than
+        // snapping the final 0.5 pt (1 px at 2×) early.
         let stage_eps = match (self.stage, self.lift) {
-            (Stage::RideTo(_), Lift::Easing { b, .. }) => (0.5 / (1.0 + b.abs())).max(1.0 / 64.0),
+            (Stage::RideTo(_), Lift::Easing { b, .. }) => {
+                let base = if (self.target - aim).abs() <= 1e-4 { SETTLE } else { 0.5 };
+                (base / (1.0 + b.abs())).max(1.0 / 128.0)
+            }
             _ => 1.0,
         };
         if self.stage.is_set() && rem.abs() < stage_eps {
@@ -604,7 +615,7 @@ impl GrowTrack {
             // pause from a steady stream's next word; a retarget at rest clears it.
             if self.paced() { self.age += dt; }
         } else if matches!(self.pace, Pace::Climbing { .. }) && rem > 0.0 {
-            self.climb(dt);
+            self.climb(dt, edge, carrying_tail);
         } else if matches!(self.pace, Pace::Climbing { .. }) && rem <= 0.0 {
             // Window-wider rewrap shrank target below h: reset streaming acceleration and fall through.
             self.a = 0.0;
@@ -703,7 +714,8 @@ impl GrowTrack {
                 self.mask = if self.linear_edge { aim } else { (self.mask + caps::MASK_GROW * dt).min(aim) };
             }
         } else {
-            self.mask = (self.mask - edge.shrink * dt).max(aim);
+            let shrink = if self.streaming && left > 0.5 { edge.shrink * 0.4 } else { edge.shrink };
+            self.mask = (self.mask - shrink * dt).max(aim);
         }
         if !matches!(self.pace, Pace::Climbing { .. }) {
             self.raw_rate *= (-dt / pace::TAU_RATE).exp();

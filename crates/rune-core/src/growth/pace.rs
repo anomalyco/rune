@@ -1,35 +1,37 @@
 //! Streaming C^2 jerk-limited climb parameters (`pace`), `Pace` state, and `GrowTrack::climb`.
 
-use super::{GrowTrack, pace};
+use super::{GrowTrack, StreamEdge, pace};
 
 /// 1st-pole arrival-rate time constant (s); unit DC gain into `raw_rate`.
 pub const TAU_RATE: f32 = 0.50;
 /// 2nd-pole smoothing time constant (s) from `raw_rate` into `rate`.
-pub const TAU_SMOOTH: f32 = 0.12;
+pub const TAU_SMOOTH: f32 = 0.14;
 /// Legacy alias kept for external readers.
 pub const WINDOW: f32 = TAU_RATE;
-/// Base rate-adaptive cushion (pt) at moderate-to-high token rates.
-pub const C_BASE: f32 = 6.0;
+/// Base rate-adaptive cushion (pt) at moderate-to-high token rates when `edge.trail == 0`.
+pub const C_BASE: f32 = 7.5;
 /// Scale on the braking stopping-envelope cushion term.
-pub const K_ENV: f32 = 0.52;
+pub const K_ENV: f32 = 0.48;
 /// Half-saturation rate (pt/s) for the C_0(r) cushion (ensures C_0(0) = 0).
 pub const R_0: f32 = 6.0;
-/// Maximum steady-state cushion (pt).
+/// Default maximum steady-state cushion (pt).
 pub const C_CAP: f32 = 28.8;
-/// Proportional cushion gain while streaming (1/s).
-pub const K_P_STREAM: f32 = 6.0;
+/// Proportional cushion gain while streaming (1/s) when `edge.trail == 0`.
+pub const K_P_STREAM: f32 = 4.8;
+/// Proportional cushion gain while streaming with an explicit trailing cushion (`edge.trail > 0`).
+pub const K_P_TRAIL: f32 = 3.2;
 /// Proportional landing gain once the stream ends (1/s).
-pub const K_P_LAND: f32 = 90.0;
+pub const K_P_LAND: f32 = 60.0;
 /// Smoothstep blend duration into landing gain once streaming ends (s).
-pub const LAND_RAMP: f32 = 0.02;
+pub const LAND_RAMP: f32 = 0.03;
 /// Velocity-to-acceleration feedback gain (1/s).
-pub const K_V: f32 = 25.0;
-/// Acceleration limits (pt/s^2): upward pickup and downward braking.
-pub const A_UP: f32 = 6000.0;
-pub const A_BRAKE: f32 = 8000.0;
-/// Jerk limits (pt/s^3): C^2 smooth pickup and responsive braking.
-pub const J_UP: f32 = 300_000.0;
-pub const J_BRAKE: f32 = 400_000.0;
+pub const K_V: f32 = 40.0;
+/// Default acceleration limits (pt/s^2): upward pickup and downward braking.
+pub const A_UP: f32 = 5200.0;
+pub const A_BRAKE: f32 = 7200.0;
+/// Default jerk limits (pt/s^3): C^2 smooth pickup and responsive braking.
+pub const J_UP: f32 = 180_000.0;
+pub const J_BRAKE: f32 = 320_000.0;
 /// Streaming velocity ceiling (pt/s; covers ~450 tok/s without saturation).
 pub const V_MAX: f32 = 960.0;
 /// Seconds without a new word that make the next one a restart rather than a steady creep.
@@ -54,54 +56,113 @@ pub(crate) enum Pace {
     /// Climbing on the arrival rate: from a row's first streaming frame until it rests off the
     /// stream. `ended` counts the seconds since the stream stopped feeding it, and `restart`
     /// says this climb is the first word after a pause (see [`pace::RESTART_AFTER`]).
-    Climbing { ended: f32, restart: f32 },
+    Climbing { ended: f32, restart: f32, active: f32 },
 }
 
 impl GrowTrack {
     /// One substep of the C^2 rate-adaptive cushion controller (`Pace::Climbing`).
-    pub(super) fn climb(&mut self, dt: f32) {
-        let Pace::Climbing { ended, restart } = &mut self.pace else { return };
-        // 1. 2-pole arrival rate filter (unit DC gain, 0 pt/s step on retarget).
+    pub(super) fn climb(&mut self, dt: f32, edge: &StreamEdge, carrying_tail: bool) {
+        let Pace::Climbing { ended, restart, active } = &mut self.pace else { return };
+        // 1. Startup-unbiased 2-pole arrival rate filter (unit DC gain, 0 pt/s step on retarget).
+        if self.streaming {
+            *active = (*active + dt).min(10.0);
+        }
+        let bias = 1.0 - (-(*active + 0.14) / pace::TAU_RATE).exp();
         self.raw_rate *= (-dt / pace::TAU_RATE).exp();
-        self.rate += (self.raw_rate - self.rate) * (1.0 - (-dt / pace::TAU_SMOOTH).exp());
-        // 2. C^1 smoothstep landing blend once streaming finishes.
+        let unbiased_raw = self.raw_rate / bias.max(0.24);
+        self.rate += (unbiased_raw - self.rate) * (1.0 - (-dt / pace::TAU_SMOOTH).exp());
+        // 2. C^1 smoothstep landing blend once streaming finishes; hand off faster when a new row
+        // has already mounted below this one (`!carrying_tail`).
         *ended = if self.streaming { 0.0 } else { *ended + dt };
         let boost = (*restart / pace::RESTART_DECAY).clamp(0.0, 1.0);
         *restart = (*restart - dt).max(0.0);
-        let u = (*ended / pace::LAND_RAMP).clamp(0.0, 1.0);
+        let superseded = !self.streaming && !carrying_tail;
+        let ramp = if superseded { 0.016 } else { pace::LAND_RAMP };
+        let u = (*ended / ramp).clamp(0.0, 1.0);
         let lambda = u * u * (3.0 - 2.0 * u);
-        // 3. Global jerk-limited stopping envelope s_env(v) & inverse v_stop(d).
-        let beta = (pace::A_BRAKE * pace::A_BRAKE) / pace::J_BRAKE;
+        // 3. Honor per-edge acceleration & jerk bounds (`StreamEdge::accel`, or continuous full-line
+        // reveal defaults when `!edge.line_lag && edge.clip && edge.mask_max > 0.0`), lift fresh-mount
+        // pickup smoothly across leading top margin, and leave braking headroom (`0.72 * a_brake`)
+        // + overdamped terminal slope `k_app` so landing eases to 0 pt/s.
+        let full_line_feather = !edge.line_lag && edge.clip && edge.mask_max > 0.0;
+        let edge_trail = if edge.trail > 0.0 {
+            edge.trail
+        } else if full_line_feather {
+            (edge.mask_max * 0.75).clamp(7.5, 24.0)
+        } else {
+            0.0
+        };
+        let edge_accel = if edge.accel > 0.0 {
+            edge.accel
+        } else if full_line_feather {
+            1100.0
+        } else {
+            0.0
+        };
+        let mount_boost = if self.h < 40.0 { boost } else { 0.0 };
+        let a_up = if !superseded && edge_accel > 0.0 {
+            edge_accel + (3200.0 - edge_accel).max(0.0) * mount_boost
+        } else {
+            pace::A_UP
+        };
+        let a_brake = if !superseded && edge_accel > 0.0 { (a_up * 1.6).max(2200.0) } else { pace::A_BRAKE };
+        let j_up = if !superseded && edge_accel > 0.0 { (a_up * 24.0).min(pace::J_UP) } else { pace::J_UP };
+        let j_brake = if !superseded && edge_accel > 0.0 { (a_brake * 36.0).min(pace::J_BRAKE) } else { pace::J_BRAKE };
+        let a_stop = a_brake * 0.72;
+        let beta = (a_stop * a_stop) / j_brake;
         let rc = self.rate.min(pace::V_MAX);
-        let s_env = (rc * rc) / (2.0 * pace::A_BRAKE) + (rc * pace::A_BRAKE) / (2.0 * pace::J_BRAKE);
-        // 4. Rate-adaptive cushion C_eff(r, lambda); C_0(0) = 0 on pauses & 1-line replies.
-        let c0 = (pace::C_BASE * (rc / (rc + pace::R_0)) + pace::K_ENV * s_env).min(pace::C_CAP);
+        let s_env = (rc * rc) / (2.0 * a_stop) + (rc * a_stop) / (2.0 * j_brake);
+        // 4. Rate-adaptive cushion C_eff(r, lambda); honors `edge_trail`, with C_0(0) = 0.
+        let c_base = if edge_trail > 0.0 { edge_trail } else { pace::C_BASE };
+        let c_cap = pace::C_CAP.max(c_base * 1.6);
+        let c0 = (c_base * (rc / (rc + pace::R_0)) + pace::K_ENV * s_env).min(c_cap);
         let c_eff = c0 * (1.0 - lambda);
         let v_ff = rc * (1.0 - lambda);
-        // 5. Lookahead zero-overshoot velocity reference.
+        // 5. Lookahead zero-overshoot velocity reference with overdamped terminal approach.
         let h_z = if self.a > 0.0 {
-            let t0 = self.a / pace::J_BRAKE;
-            self.h + self.v * t0 + (self.a * self.a * self.a) / (6.0 * pace::J_BRAKE * pace::J_BRAKE)
+            let t0 = self.a / j_brake;
+            self.h + self.v * t0 + (self.a * self.a * self.a) / (6.0 * j_brake * j_brake)
         } else {
             self.h
         };
         let rem = (self.target - self.h).max(0.0);
         let d_stop = (self.target - h_z).max(0.0);
-        let v_stop = ((beta * beta + 8.0 * pace::A_BRAKE * d_stop).sqrt() - beta) * 0.5;
-        let k_floor = 2.0 + (pace::K_P_STREAM - 2.0) * boost;
-        let k_stream = (rc / 3.0).clamp(k_floor, pace::K_P_STREAM);
-        let v_track = if rem >= c_eff {
-            let k_p = k_stream + (pace::K_P_LAND - k_stream) * lambda;
-            v_ff + k_p * (rem - c_eff)
+        let v_parab = ((beta * beta + 8.0 * a_stop * d_stop).sqrt() - beta) * 0.5;
+        let k_app = if superseded {
+            20.0
+        } else if edge_accel > 0.0 {
+            13.5
         } else {
-            let creep = (v_ff / c_eff.max(1e-3)).clamp(k_floor, k_floor.max(3.6));
-            let k_p = creep + (pace::K_P_LAND - creep) * lambda;
-            k_p * rem
+            16.0 + 24.0 * lambda
         };
+        let v_stop = if d_stop < (2.0 * a_stop / (k_app * k_app)) {
+            v_parab.min(k_app * d_stop + 0.5)
+        } else {
+            v_parab
+        };
+        let k_p_max = if edge_trail > 0.0 { pace::K_P_TRAIL } else { pace::K_P_STREAM };
+        let k_floor = 2.0 + (k_p_max - 2.0) * boost;
+        let idle_pull = 1.0 - (rc / 18.0).clamp(0.0, 1.0);
+        let creep_floor = (1.45 + (k_p_max - 1.45) * boost) + 4.2 * idle_pull * idle_pull;
+        let k_stream = (rc / 5.0).clamp(k_floor, k_p_max);
+        let v_stream = if rem >= c_eff {
+            v_ff + k_stream * (rem - c_eff)
+        } else {
+            let creep = (v_ff / c_eff.max(1e-3)).clamp(creep_floor, creep_floor.max(4.0));
+            creep * rem
+        };
+        let v_land = if superseded {
+            (26.0 * rem).max(rc.max(self.v))
+        } else if edge_accel > 0.0 {
+            (15.0 * rem).min(rc.max(self.v).max(9.5 * rem))
+        } else {
+            pace::K_P_LAND * rem
+        };
+        let v_track = v_stream * (1.0 - lambda) + v_land * lambda;
         let v_ref = v_track.min(v_stop).min(pace::V_MAX);
         // 6. Jerk-limited C^2 integration (no post-integration velocity corners).
-        let a_cmd = (pace::K_V * (v_ref - self.v)).clamp(-pace::A_BRAKE, pace::A_UP);
-        self.a += (a_cmd - self.a).clamp(-pace::J_BRAKE * dt, pace::J_UP * dt);
+        let a_cmd = (pace::K_V * (v_ref - self.v)).clamp(-a_brake, a_up);
+        self.a += (a_cmd - self.a).clamp(-j_brake * dt, j_up * dt);
         let v_next = self.v + self.a * dt;
         if v_next <= 0.0 {
             self.v = 0.0;

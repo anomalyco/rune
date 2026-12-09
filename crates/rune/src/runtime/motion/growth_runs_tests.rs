@@ -97,3 +97,82 @@ fn growth_run_keeps_feather_mask_on_zero_dt_mount_and_across_row_seams() {
     }
     assert_eq!(seam_crossed, [true, true, true], "all 3 hunk rows must cross from h == 0 under a feather");
 }
+
+/// When a streaming commentary row is superseded mid-climb by a newly mounted tool row below it,
+/// the tool row holds at zero height until the commentary row finishes revealing its lower edge
+/// so a fully opaque tool row never appears underneath half-clipped commentary text.
+#[test]
+fn successor_fold_row_waits_for_superseded_streaming_row_before_opening() {
+    #[derive(Default)]
+    struct State {
+        step: u8,
+    }
+    fn view(s: &State, _: &mut Cx<State>) -> El {
+        let mut stack = col()
+            .key("rows")
+            .w_full()
+            .growth(GrowthSpec::default())
+            .child(el().key("prompt").w_full().h(42.0).fill(Color::WHITE));
+        if s.step >= 1 {
+            stack = stack.child(
+                el()
+                    .key("commentary")
+                    .w_full()
+                    .h(48.0)
+                    .fill(Color::WHITE)
+                    .streaming(s.step == 1),
+            );
+        }
+        if s.step >= 2 {
+            stack = stack.child(
+                el()
+                    .key("tool")
+                    .w_full()
+                    .h(36.0)
+                    .fill(Color::WHITE)
+                    .fold_glide(Spring::new(0.22, 0.0))
+                    .fold_feather(10.0),
+            );
+        }
+        stack = stack.child(el().key("tail").w_full().h(36.0).fill(Color::WHITE));
+        col().w_full().h_full().scroll(ScrollSpec { stick_bottom: true }).child(stack)
+    }
+
+    let mut rt = Runtime::new(State { step: 0 }, view, (360.0, 320.0), Env::new(true, 2.0));
+    rt.frame(0.0);
+
+    // Mount streaming commentary row and advance only 2 frames (still mid-climb, h << 48).
+    rt.update(|s, tx| {
+        s.step = 1;
+        tx.grow_visible_tail("rows");
+    });
+    rt.frame(1.0 / 120.0);
+    rt.frame(1.0 / 120.0);
+
+    // Mount tool row immediately below while flipping commentary.streaming -> false.
+    rt.update(|s, tx| {
+        s.step = 2;
+        tx.grow_visible_tail("rows");
+    });
+    rt.frame(0.0);
+    let comm_id = rt.tree.nodes.iter().find(|n| n.named("commentary")).unwrap().id;
+    let tool_id = rt.tree.nodes.iter().find(|n| n.named("tool")).unwrap().id;
+    assert!(rt.motion.grows[&comm_id].h < 36.0, "commentary must still be mid-climb");
+
+    let mut saw_hold = false;
+    for frame in 0..90 {
+        rt.frame(1.0 / 120.0);
+        let ch = rt.motion.grows[&comm_id].h;
+        let th = rt.motion.grows[&tool_id].h;
+        if ch + 1.0 < 48.0 {
+            saw_hold = true;
+            assert!(
+                th <= 1e-4,
+                "frame {frame}: tool row opened (h={th}) while commentary above was still clipped at {ch}/48"
+            );
+        }
+    }
+    assert!(saw_hold, "must observe frames where commentary is finishing before tool opens");
+    assert_eq!(rt.motion.grows[&comm_id].h, 48.0);
+    assert_eq!(rt.motion.grows[&tool_id].h, 36.0);
+}

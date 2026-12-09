@@ -488,3 +488,70 @@ fn has_lift_and_ride_to_landing_keep_screen_step_under_one_point() {
         tall.restore
     );
 }
+
+#[test]
+fn stream_edge_trail_and_accel_keep_continuous_feather_and_smooth_landing() {
+    let custom = StreamEdge {
+        mask_max: 24.0,
+        shrink: 240.0,
+        line_lag: false,
+        trail: 18.0,
+        accel: 1100.0,
+        ..edge::FEATHER
+    };
+    let mut t = GrowTrack::settled(48.0);
+    t.set_kind(true, false, None);
+    let mut prev_v = 0.0_f32;
+    let mut max_dv = 0.0_f32;
+    let mut masks = Vec::new();
+    let mut stalls = 0usize;
+    // Simulate 8 wrapped lines arriving on bursty 120 ms intervals at 120 Hz.
+    for wrap in 1..=8 {
+        t.retarget(48.0 + wrap as f32 * 22.4);
+        for f in 0..14 {
+            let h0 = t.h;
+            for dt in substeps(1.0 / 120.0) {
+                t.step_by(dt, GROWTH, &custom, true);
+            }
+            let v = (t.h - h0) * 120.0;
+            if wrap >= 2 && v < 1.0 {
+                stalls += 1;
+            }
+            if t.h - 48.0 >= 24.0 {
+                masks.push(t.mask);
+            }
+            if wrap > 1 || f > 0 {
+                max_dv = max_dv.max((v - prev_v).abs());
+            }
+            prev_v = v;
+        }
+    }
+    assert_eq!(stalls, 0, "continuous cushion must prevent inter-batch velocity stalls");
+    let min_mid_mask = masks.iter().copied().fold(f32::INFINITY, f32::min);
+    assert!(min_mid_mask >= 14.0, "bottom feather must stay deep mid-stream: min={min_mid_mask}");
+
+    // Flip streaming off and confirm smooth landing without a velocity spike or hard wall-snap.
+    t.set_kind(false, false, None);
+    let v_at_end = prev_v;
+    let mut max_land_v = 0.0_f32;
+    let mut max_land_dv = 0.0_f32;
+    for _ in 0..120 {
+        if !t.moving() {
+            break;
+        }
+        let h0 = t.h;
+        for dt in substeps(1.0 / 120.0) {
+            t.step_by(dt, GROWTH, &custom, true);
+        }
+        let v = (t.h - h0) * 120.0;
+        max_land_v = max_land_v.max(v);
+        max_land_dv = max_land_dv.max((v - prev_v).abs());
+        prev_v = v;
+    }
+    assert!(!t.moving() && (t.h - t.target).abs() < 1e-3 && t.mask == 0.0);
+    assert!(
+        max_land_v <= v_at_end + 12.0,
+        "landing must not kick velocity above streaming speed ({v_at_end} -> {max_land_v})"
+    );
+    assert!(max_land_dv < 24.0, "landing deceleration must stay C^2 smooth (max |Δv| = {max_land_dv})");
+}

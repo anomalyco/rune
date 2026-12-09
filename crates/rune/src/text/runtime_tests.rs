@@ -370,3 +370,69 @@ fn underlined_words_in_a_row_meet_without_gaps() {
         assert_eq!(w[0].1, w[1].0, "each line meets the next: {lines:?}");
     }
 }
+
+/// Ringless inline code pill backgrounds (`Span::bg` with `ring: None`) fade in locked sync
+/// with their glyphs under `El::reveal` instead of painting at full opacity on frame 0 before
+/// the words inside them fade in.
+#[test]
+fn ringless_inline_code_pill_fades_with_streaming_word_reveal() {
+    use crate::el::{col, rich};
+    use crate::render::KIND_RECT;
+    use crate::{Color, Cx, El, Env, Runtime};
+
+    const PILL: Color = Color { r: 0.25, g: 0.25, b: 0.28, a: 1.0 };
+    fn view(src: &String, _: &mut Cx<String>) -> El {
+        let mut spans = Vec::new();
+        if let Some(i) = src.find("invalid duration") {
+            spans.push(Span::new(i, i + "invalid duration".len()).mono().bg(PILL, 4.0));
+        }
+        col().w(360.0).child(rich(src.clone(), spans).wrap().w_full().reveal(0.20))
+    }
+
+    let mut rt = Runtime::new("prefix words ".to_owned(), view, (360.0, 120.0), Env::new(true, 2.0));
+    rt.set_srgb_blend(false);
+    rt.frame(0.0);
+    for _ in 0..30 {
+        rt.frame(1.0 / 120.0);
+    }
+
+    // Append multi-word inline code span; at dt = 0 the newly queued words start at alpha == 0.
+    rt.update(|s, _| s.push_str("fell into the invalid duration throw"));
+    rt.frame(0.0);
+    let pill_alpha_t0 = rt
+        .instances
+        .iter()
+        .find(|i| i.params[1] == KIND_RECT && i.radii[0] > 0.0)
+        .map_or(0.0, |i| i.fill[3]);
+    assert!(
+        pill_alpha_t0 < 0.05,
+        "ringless inline code pill must start near 0 alpha before its words fade in, got {pill_alpha_t0}"
+    );
+
+    // Mid-fade: pill alpha is strictly between 0 and 1.
+    for _ in 0..10 {
+        rt.frame(1.0 / 120.0);
+    }
+    let pill_alpha_mid = rt
+        .instances
+        .iter()
+        .find(|i| i.params[1] == KIND_RECT && i.radii[0] > 0.0)
+        .expect("pill rect mounted mid-fade")
+        .fill[3];
+    assert!(
+        pill_alpha_mid > pill_alpha_t0 && pill_alpha_mid < 0.98,
+        "ringless inline code pill must ramp smoothly during word_fade, got {pill_alpha_mid}"
+    );
+
+    // Settled: reaches full alpha 1.0.
+    for _ in 0..40 {
+        rt.frame(1.0 / 120.0);
+    }
+    let pill_alpha_end = rt
+        .instances
+        .iter()
+        .find(|i| i.params[1] == KIND_RECT && i.radii[0] > 0.0)
+        .expect("pill rect present at rest")
+        .fill[3];
+    assert!((pill_alpha_end - 1.0).abs() < 1e-3, "settled pill must reach 1.0 alpha, got {pill_alpha_end}");
+}

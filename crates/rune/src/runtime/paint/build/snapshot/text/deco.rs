@@ -344,11 +344,7 @@ impl RuntimeCore {
                 }
                 let radii_px = d.corners.map(|cs| cs.map(|v| v * tk)).unwrap_or([d.radius * tk; 4]);
                 let shape = rounded_box_pt(rect, radii_px, inv_s);
-                let alpha = if d.ring.is_some() {
-                    reveal.map_or(1.0, |fade_rev| fade_rev.alpha(d.byte, node_time))
-                } else {
-                    1.0
-                };
+                let alpha = reveal.map_or(1.0, |fade_rev| fade_rev.alpha(d.byte, node_time));
                 let fc = scale_color_alpha(d.color, o * alpha);
                 if fc.a > 0.0005 {
                     rec.push(PaintCommand::Fill {
@@ -383,7 +379,9 @@ impl RuntimeCore {
             if drawn <= 1e-4 { continue; }
             let fg = pi.fg.unwrap_or(pill_fg_default);
             let kind = self.text.icon_kind(pi.icon);
-            let tint = (kind != crate::text::IconKind::Color).then(|| scale_color_alpha(fg, o));
+            let icon_o = o * reveal.map_or(1.0, |fade_rev| fade_rev.alpha(pi.start, node_time));
+            if icon_o <= 0.0005 { continue; }
+            let tint = (kind != crate::text::IconKind::Color).then(|| scale_color_alpha(fg, icon_o));
             if let Some(rec) = self.paint.fast.snapshot.as_deref_mut() {
                 rec.push(PaintCommand::Icon {
                     rect: xywh_pt([at[0], at[1], drawn, drawn], inv_s),

@@ -881,7 +881,9 @@ impl RuntimeCore {
             let mut st_moving = st_growing || !stack.closing.is_empty();
             let (in_runs, run_grown) = MotionState::step_growth_runs(stack, &mut self.motion.grows, steps, spec);
             stack.grown += run_grown;
+            let mut paced_unrevealed_above = false;
             for (k, id) in stack.order.iter().enumerate() {
+                let is_closing = stack.closing.contains_key(id);
                 let Some(g) = self.motion.grows.get_mut(id) else { continue };
                 let h0 = g.h;
                 let run_row = in_runs.iter().find(|&&(rid, _)| rid == *id).copied();
@@ -896,10 +898,14 @@ impl RuntimeCore {
                         g.retarget(0.0);
                     }
                 }
+                // A newly mounted row starting from zero height waits behind any superseded
+                // streaming row above it that is still revealing its lower lines, keeping one
+                // causal top-to-bottom reveal front instead of opening below half-clipped text.
+                let hold_behind_paced = !in_run && !is_closing && paced_unrevealed_above && h0 <= 1e-4 && g.target > 0.0;
                 // A row above the tail (the last row) carries it.
                 let carrying = k + 2 == n_rows;
                 let mut left = dt.min(1.0);
-                for step in steps.filter(|_| !in_run) {
+                for step in steps.filter(|_| !in_run && !hold_behind_paced) {
                     if !stack.pending_heights.is_empty() {
                         let at = now - f64::from(left);
                         if !stack.width_hold.defers(at) && let Some(height) = stack.pending_heights.remove(id) {
@@ -929,9 +935,12 @@ impl RuntimeCore {
                     self.frame.queue.push(Action::GrowthSettled(self.tree.nodes[ri].path.to_string()));
                 }
                 g.was_moving = now_moving;
+                if !is_closing && !g.streaming && g.paced() && g.h + 1.0 < g.target {
+                    paced_unrevealed_above = true;
+                }
                 stack.grown += (g.h - h0).max(0.0);
                 st_growing |= g.target > g.h + 1.0 / 128.0;
-                st_moving |= now_moving || (g.h - h0).abs() > 1e-5;
+                st_moving |= now_moving || hold_behind_paced || (g.h - h0).abs() > 1e-5;
                 st_moving |= stack.slides.step(*id, g, spec.spring, steps);
             }
             stack.order.retain(|id| {
