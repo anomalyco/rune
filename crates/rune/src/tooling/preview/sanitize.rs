@@ -13,7 +13,6 @@ const STRIP_CONTAINER_TAGS: &[&[u8]] = &[
     b"style",
     b"iframe",
     b"object",
-    b"embed",
     b"applet",
     b"template",
     b"foreignobject",
@@ -27,7 +26,7 @@ const STRIP_CONTAINER_TAGS: &[&[u8]] = &[
 ];
 
 /// Standalone / void dangerous tags stripped whenever encountered.
-const STRIP_VOID_TAGS: &[&[u8]] = &[b"meta", b"base", b"link", b"use"];
+const STRIP_VOID_TAGS: &[&[u8]] = &[b"embed", b"meta", b"base", b"link", b"use"];
 
 /// Strips `<script ...>...</script>` blocks (case-insensitive) to a fixed point.
 pub fn strip_script_tags(html: &str) -> String {
@@ -117,10 +116,22 @@ pub fn validate_svg_still(bytes: &[u8]) -> Result<(), String> {
             i += 4 + end + 3;
             continue;
         }
-        if raw_bytes
-            .get(i + 1)
-            .is_some_and(|&b| matches!(b, b'?' | b'!'))
-        {
+        if raw_bytes.get(i + 1) == Some(&b'?') {
+            let is_leading_xml_decl = text[..i].trim_start_matches('\u{feff}').trim().is_empty()
+                && raw_bytes
+                    .get(i + 2..i + 5)
+                    .is_some_and(|s| s.eq_ignore_ascii_case(b"xml"))
+                && raw_bytes.get(i + 5).is_some_and(u8::is_ascii_whitespace);
+            if !is_leading_xml_decl {
+                return Err("SVG still contains a disallowed XML processing instruction".to_owned());
+            }
+            let Some(end_rel) = text[i + 2..].find("?>") else {
+                return Err("SVG still contains an unclosed XML declaration".to_owned());
+            };
+            i += 2 + end_rel + 2;
+            continue;
+        }
+        if raw_bytes.get(i + 1) == Some(&b'!') {
             let Some(end) = find_tag_end(raw_bytes, i + 1) else {
                 return Err("SVG still contains an unclosed XML declaration".to_owned());
             };

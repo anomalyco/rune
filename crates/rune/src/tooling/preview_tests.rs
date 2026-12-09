@@ -446,6 +446,14 @@ fn fixed_point_sanitizer_strips_nested_scripts_handlers_and_active_svg() {
     );
     assert!(validate_svg_still(b"<svg><script>alert(1)</script></svg>").is_err());
     assert!(validate_svg_still(b"<svg onload=\"alert(1)\"></svg>").is_err());
+    assert!(
+        validate_svg_still(b"<?xml version=\"1.0\"?><svg><rect width=\"1\" height=\"1\"/></svg>")
+            .is_ok()
+    );
+    assert!(
+        validate_svg_still(b"<?xml-stylesheet type=\"text/xsl\" href=\"evil.xsl\"?><svg/>")
+            .is_err()
+    );
     assert!(validate_svg_still(b"<!DOCTYPE svg><svg></svg>").is_err());
     assert!(validate_svg_still(b"<svg><foreignObject><div/></foreignObject></svg>").is_err());
     assert!(validate_svg_still(b"<svg xmlns:svg=\"http://www.w3.org/2000/svg\"><svg:script>alert(1)</svg:script></svg>").is_err());
