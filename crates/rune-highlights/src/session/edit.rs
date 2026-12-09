@@ -9,8 +9,8 @@ use crate::Wasm;
 use super::query::live_line_str;
 use super::types::{EditRange, line_ending_from_flags};
 use super::{
-    EditError, EditReport, Engine, HighlightSession, LineBytePos, LineChange, LineEnding,
-    SessionEdit, init_engine, mem_slice, mem_slice_mut, read_pending, should_compact,
+    CompactFloor, EditError, EditReport, Engine, HighlightSession, LineBytePos, LineChange,
+    LineEnding, SessionEdit, init_engine, mem_slice, mem_slice_mut, read_pending, should_compact,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -129,14 +129,7 @@ impl HighlightSession {
                     line_changes: changes,
                 })
             }
-            Engine::Live {
-                wasm,
-                line_count,
-                byte_len,
-                pending,
-                compact_floor_cap,
-                compact_floor_bytes,
-            } => {
+            Engine::Live { wasm, line_count, byte_len, pending, compact_floor } => {
                 let prev_lc = *line_count;
                 if edits.is_empty() {
                     return Ok(EditReport {
@@ -212,12 +205,30 @@ impl HighlightSession {
                         *line_count = new_lc;
                         *byte_len = next_byte_len;
                         *pending = next_pending;
+                        // Track peak length before first settle so paste-then-delete reclaims;
+                        // if an already-settled doc grows significantly, wait for it to settle
+                        // before judging token-buffer growth as bloat.
+                        let allow_churn_check = match compact_floor {
+                            CompactFloor::Initial { bytes } => {
+                                *bytes = (*bytes).max(next_byte_len);
+                                false
+                            }
+                            CompactFloor::Settled { bytes, .. } if next_byte_len > *bytes => {
+                                if next_byte_len >= bytes.saturating_mul(2) {
+                                    *compact_floor = CompactFloor::Initial { bytes: next_byte_len };
+                                    false
+                                } else {
+                                    true
+                                }
+                            }
+                            CompactFloor::Settled { .. } => true,
+                        };
                         let need_compact = should_compact(
                             wasm.mem.capacity(),
                             next_byte_len,
                             new_lc,
-                            *compact_floor_cap,
-                            *compact_floor_bytes,
+                            *compact_floor,
+                            !allow_churn_check,
                         );
                         self.revision = self.revision.saturating_add(1);
                         if need_compact {

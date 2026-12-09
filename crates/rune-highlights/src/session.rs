@@ -61,6 +61,17 @@ struct PendingCursor {
     scanned_bytes: usize,
 }
 
+/// Compaction baseline state for a live session.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CompactFloor {
+    /// Before tokenization settles: token storage is still allocating, so only document shrinkage
+    /// (`byte_len <= bytes / 2`) may trigger compaction.
+    Initial { bytes: usize },
+    /// Recorded when tokenization reaches `Ready`, capturing real token storage alongside source
+    /// text so token-dense files neither livelock nor rebuild on small settled edits.
+    Settled { cap: usize, bytes: usize },
+}
+
 /// Internal explicit state machine: each variant holds only the state valid in that phase.
 enum Engine {
     /// [`Lang::PLAIN`] keeps lightweight line spans with zero lexer memory overhead.
@@ -71,10 +82,7 @@ enum Engine {
         line_count: usize,
         byte_len: usize,
         pending: Option<PendingCursor>,
-        /// Linear-memory capacity right after the last fresh build (prevents compaction loops).
-        compact_floor_cap: usize,
-        /// Document byte length right after the last fresh build.
-        compact_floor_bytes: usize,
+        compact_floor: CompactFloor,
     },
     /// Backing memory dropped by [`HighlightSession::evict`].
     Evicted,
@@ -195,15 +203,15 @@ impl HighlightSession {
     /// file), reclaiming monotonic arena pages. Returns `true` if compaction ran; tokenized lines
     /// restart from [`LineStatus::Pending`] at line `0` and [`revision`](Self::revision) bumps.
     pub fn compact_if_bloated(&mut self) -> bool {
-        let Engine::Live { wasm, line_count, byte_len, compact_floor_cap, compact_floor_bytes, .. } = &self.engine else {
+        let Engine::Live { wasm, line_count, byte_len, pending, compact_floor } = &self.engine else {
             return false;
         };
         if !should_compact(
             wasm.mem.capacity(),
             *byte_len,
             *line_count,
-            *compact_floor_cap,
-            *compact_floor_bytes,
+            *compact_floor,
+            pending.is_some(),
         ) {
             return false;
         }
@@ -328,7 +336,7 @@ impl HighlightSession {
     ///   via the live engine's sub-line budget so a single multi-megabyte line cannot stall a tick.
     pub fn step(&mut self, viewport_lines: Range<usize>, budget: StepBudget) -> StepResult {
         let rev = self.revision;
-        let Engine::Live { wasm, line_count, pending, .. } = &mut self.engine else {
+        let Engine::Live { wasm, line_count, byte_len, pending, compact_floor } = &mut self.engine else {
             return StepResult {
                 revision: rev,
                 lines_processed: 0,
@@ -385,36 +393,38 @@ impl HighlightSession {
                 let line_i32 = c.next_line as i32;
                 let line_bytes = (wasm.live_line_byte_len(line_i32) as u32 as usize)
                     .saturating_add(line_ending_from_flags(wasm.live_line_flags(line_i32)).len_bytes());
-                let rem_line_bytes = line_bytes.saturating_sub(c.scanned_bytes);
                 let rem_bytes = budget.max_bytes - bytes_done;
 
-                if rem_line_bytes <= rem_bytes {
-                    // Passing byte_budget = 0 finishes the whole line (including any previously
-                    // paused sub-line scan on this line) with identical token output.
+                if !c.mid_line && line_bytes <= rem_bytes {
                     let _ = wasm.live_run(1, target_end_i32, 0);
                     lines_done += 1;
-                    bytes_done = bytes_done.saturating_add(rem_line_bytes);
+                    bytes_done = bytes_done.saturating_add(line_bytes);
                     cur = read_pending(wasm);
                 } else {
+                    // Never pass byte_budget = 0 (unbounded) while resuming a mid-line scan:
+                    // the engine advances fewer source bytes per call than `chunk`, so switching
+                    // to 0 would finish an arbitrarily long line tail in one unbudgeted call.
                     let chunk = rem_bytes.clamp(1, i32::MAX as usize) as i32;
                     let _ = wasm.live_run(1, target_end_i32, chunk);
                     let slice_bytes = chunk as usize;
-                    bytes_done = bytes_done.saturating_add(slice_bytes);
                     let next = read_pending(wasm);
                     match next {
                         Some(np) if np.next_line == c.next_line => {
+                            bytes_done = bytes_done.saturating_add(slice_bytes);
                             cur = Some(PendingCursor {
                                 next_line: np.next_line,
                                 mid_line: true,
                                 scanned_bytes: c.scanned_bytes.saturating_add(slice_bytes).min(line_bytes),
                             });
+                            break;
                         }
                         other => {
+                            let rem_line_bytes = line_bytes.saturating_sub(c.scanned_bytes);
                             lines_done += 1;
+                            bytes_done = bytes_done.saturating_add(rem_line_bytes.min(rem_bytes));
                             cur = other;
                         }
                     }
-                    break;
                 }
             }
             (cur, lines_done, bytes_done)
@@ -423,6 +433,9 @@ impl HighlightSession {
         match run {
             Ok((next_pending, lines_processed, bytes_processed)) => {
                 *pending = next_pending;
+                if next_pending.is_none() {
+                    record_settled_floor(compact_floor, wasm.mem.capacity(), *byte_len);
+                }
                 let after_cursor = next_pending.map_or(lc, |c| c.next_line);
                 let settled_lines =
                     (after_cursor > before_cursor).then_some(before_cursor..after_cursor);
@@ -455,7 +468,7 @@ impl HighlightSession {
     /// Synchronously finishes all pending lines before `end_line`.
     pub fn flush_through(&mut self, end_line: usize) -> StepResult {
         let rev = self.revision;
-        let Engine::Live { wasm, line_count, pending, .. } = &mut self.engine else {
+        let Engine::Live { wasm, line_count, byte_len, pending, compact_floor } = &mut self.engine else {
             return StepResult {
                 revision: rev,
                 lines_processed: 0,
@@ -517,6 +530,9 @@ impl HighlightSession {
         match run {
             Ok((next_pending, lines_processed, bytes_processed)) => {
                 *pending = next_pending;
+                if next_pending.is_none() {
+                    record_settled_floor(compact_floor, wasm.mem.capacity(), *byte_len);
+                }
                 let after_cursor = next_pending.map_or(lc, |c| c.next_line);
                 StepResult {
                     revision: rev,
@@ -563,28 +579,57 @@ fn mem_slice_mut(mem: &mut [u8], start: usize, len: usize) -> Option<&mut [u8]> 
     mem.get_mut(start..end)
 }
 
-/// Returns `true` when linear-memory capacity exceeds ~2x the estimated fresh footprint for
-/// `(byte_len, line_count)` (and the anti-ping-pong floor recorded on the last fresh build).
+/// Records the live linear-memory capacity once tokenization settles to `Ready`, so token-dense
+/// documents retain their settled token-buffer floor without triggering compaction loops. When
+/// already settled at a larger-or-equal byte length, keeps the earlier baseline so paste/delete
+/// churn at constant document size cannot mask arena bloat.
+fn record_settled_floor(floor: &mut CompactFloor, cap: usize, byte_len: usize) {
+    *floor = match *floor {
+        CompactFloor::Initial { .. } => CompactFloor::Settled { cap, bytes: byte_len },
+        CompactFloor::Settled { bytes, .. } if byte_len > bytes => {
+            CompactFloor::Settled { cap, bytes: byte_len }
+        }
+        existing => existing,
+    };
+}
+
+/// Returns `true` when linear-memory capacity should be compacted.
+///
+/// While tokenization is still `Pending` (or before the first settle), only substantial document
+/// shrinkage (`byte_len <= floor_bytes / 2`) allows compaction so token-dense files finish
+/// tokenizing instead of restarting repeatedly. Once settled, compaction requires exceeding both
+/// ~2x the estimated baseline and 2x the settled capacity floor (unless shrunk by at least half).
 fn should_compact(
     cap: usize,
     byte_len: usize,
     line_count: usize,
-    floor_cap: usize,
-    floor_bytes: usize,
+    floor: CompactFloor,
+    is_pending: bool,
 ) -> bool {
     if cap <= COMPACT_MIN_BYTES {
         return false;
     }
-    // Fresh live-tokenizer footprint is roughly 2 * byte_len + 144 * line_count + 512 KiB.
     let est_fresh = byte_len
         .saturating_mul(2)
         .saturating_add(line_count.saturating_mul(144))
         .saturating_add(512 * 1024);
     let hysteresis = est_fresh.saturating_mul(2).max(COMPACT_MIN_BYTES);
-    // Drop the previous fresh-build floor once the document shrinks by at least half so clearing
-    // or truncating a dense file reclaims memory promptly without ping-ponging on dense lines.
-    let effective_floor = if byte_len <= floor_bytes / 2 { 0 } else { floor_cap.saturating_mul(2) };
-    cap > hysteresis.max(effective_floor)
+    let floor_bytes = match floor {
+        CompactFloor::Initial { bytes } | CompactFloor::Settled { bytes, .. } => bytes,
+    };
+    let shrank_half = byte_len <= floor_bytes / 2;
+    if shrank_half {
+        return cap > hysteresis;
+    }
+    if is_pending {
+        return false;
+    }
+    match floor {
+        CompactFloor::Initial { .. } => false,
+        CompactFloor::Settled { cap: floor_cap, .. } => {
+            cap > hysteresis.max(floor_cap.saturating_mul(2))
+        }
+    }
 }
 
 fn init_engine(lang: Lang, src: &str) -> Engine {
@@ -609,15 +654,12 @@ fn init_engine(lang: Lang, src: &str) -> Engine {
     }));
     match initialized {
         Ok((line_count, pending)) => {
-            let floor_cap = wasm.mem.capacity();
-            Engine::Live {
-                wasm,
-                line_count,
-                byte_len: src.len(),
-                pending,
-                compact_floor_cap: floor_cap,
-                compact_floor_bytes: src.len(),
-            }
+            let compact_floor = if pending.is_none() {
+                CompactFloor::Settled { cap: wasm.mem.capacity(), bytes: src.len() }
+            } else {
+                CompactFloor::Initial { bytes: src.len() }
+            };
+            Engine::Live { wasm, line_count, byte_len: src.len(), pending, compact_floor }
         }
         Err(_) => Engine::Faulted,
     }

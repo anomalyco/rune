@@ -482,11 +482,8 @@ impl<K: Eq> SyntaxSessionPool<K> {
     pub fn evict_over_budget(&mut self) -> usize {
         let mut evicted = self.enforce_budget();
         if self.entries.len() == 1 && self.total_bytes() > self.max_bytes {
-            let _ = self.entries[0].1.compact();
-            if self.total_bytes() > self.max_bytes {
-                self.entries.remove(0);
-                evicted += 1;
-            }
+            self.entries.remove(0);
+            evicted += 1;
         }
         evicted
     }

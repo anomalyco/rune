@@ -109,19 +109,22 @@ impl super::Wasm {
     /// `memory.grow`: the old size in pages, or -1.
     pub fn grow(&mut self, pages: i32) -> i32 {
         let old = self.mem.len() / PAGE;
+        let max_pages = MAX_PAGES.min(isize::MAX as usize / PAGE);
         let Some(new) = old.checked_add(pages as u32 as usize) else {
             return -1;
         };
-        if new > MAX_PAGES {
+        if new > max_pages {
             return -1;
         }
-        let new_bytes = new * PAGE;
+        let Some(new_bytes) = new.checked_mul(PAGE) else {
+            return -1;
+        };
         if new_bytes > self.mem.capacity() {
             // Reserve with bounded slack (25%, capped at 2 MiB, page-aligned) instead of Vec's
             // 2x doubling so one extra 64 KiB page on a large file does not double capacity.
             let extra = new_bytes - self.mem.len();
             let slack = ((new_bytes / 4).min(32 * PAGE) / PAGE) * PAGE;
-            let max_extra = MAX_PAGES * PAGE - self.mem.len();
+            let max_extra = max_pages.saturating_mul(PAGE).saturating_sub(self.mem.len());
             let target_extra = extra.saturating_add(slack).min(max_extra);
             if self.mem.try_reserve_exact(target_extra).is_err()
                 && self.mem.try_reserve_exact(extra).is_err()

@@ -552,14 +552,32 @@ fn flush_through_and_mid_line_step_report_accurate_bytes_processed() {
     let rest = s.flush();
     assert_eq!(rest.bytes_processed, "let gamma = 3;\n".len());
 
-    // Mid-line scan accounting sums to the actual line bytes without double-counting on finish.
+    // Mid-line scan resumed via flush_through sums to the actual line bytes without double-counting.
     let long_line = format!("int x = {}0;\n", "1 + ".repeat(2_000));
     let mut ls = HighlightSession::new(lang("c"), &long_line);
     let s1 = ls.step(0..1, StepBudget::new(1, 2_048));
     assert_eq!(s1.bytes_processed, 2_048);
     assert_eq!(ls.phase(), SessionPhase::Pending { next_line: 0, mid_line: true });
-    let s2 = ls.step(0..1, StepBudget::UNBOUNDED);
+    let s2 = ls.flush_through(1);
     assert_eq!(s1.bytes_processed + s2.bytes_processed, long_line.len());
+
+    // Resuming mid-line via step() stays strictly budgeted (never switches to byte_budget = 0).
+    // On 8,011 bytes with a 2,048-unit cap, switching to 0 once scanned_bytes >= len would finish
+    // in 4 calls; staying budgeted yields ~10 slices and identical token output.
+    let mut bounded = HighlightSession::new(lang("c"), &long_line);
+    let mut slices = 0usize;
+    while bounded.line_status(0) == Some(LineStatus::Pending) {
+        let r = bounded.step(0..1, StepBudget::new(8, 2_048));
+        assert!(r.bytes_processed <= 2_048);
+        slices += 1;
+        assert!(slices < 100);
+    }
+    assert!(slices > 4, "expected strictly bounded sub-line slices (> 4), got {slices}");
+    bounded.flush();
+    assert_eq!(
+        bounded.doc_tokens_in_lines(0..bounded.line_count()),
+        Highlighter::new().highlight(lang("c"), &long_line)
+    );
 }
 
 #[test]
@@ -579,6 +597,50 @@ fn delete_all_and_paste_delete_churn_reclaim_linear_memory() {
     assert!(
         s.memory_bytes() < baseline / 2,
         "expected delete-all compaction below half of {baseline}, got {}",
+        s.memory_bytes()
+    );
+}
+
+#[test]
+fn token_dense_file_settles_without_compaction_livelock_and_skips_rebuild_on_small_edit() {
+    // Long JSON lines (~2 KiB each) where packed token buffers grow capacity nearly 3x above init.
+    let line = format!("{}\n", "1,".repeat(1_000));
+    let src = format!("[{}0]\n", line.repeat(350)); // ~700 KiB, ~350k tokens
+    let mut s = HighlightSession::new(lang("json"), &src);
+    let mut steps = 0usize;
+    while s.is_pending() {
+        let _ = s.step(0..s.line_count(), StepBudget::lines(32));
+        // Simulates a tight pool calling compact_if_bloated() between every incremental slice:
+        // must never restart tokenization while token storage is still populating.
+        assert!(
+            !s.compact_if_bloated(),
+            "compact_if_bloated must not livelock while tokenizing (step {steps})"
+        );
+        steps += 1;
+        assert!(steps < 64, "too many steps ({steps})");
+    }
+    assert_eq!(s.phase(), SessionPhase::Ready);
+    assert_eq!(s.revision(), 0);
+    assert!(!s.compact_if_bloated(), "settled floor must prevent rebuilding right after settle");
+
+    let settled_mem = s.memory_bytes();
+    assert!(settled_mem > 2 * 1024 * 1024, "expected >2 MiB settled memory, got {settled_mem}");
+
+    // A 1-byte edit on line 0 must NOT rebuild the entire session (only line 0 changes).
+    let rep = s.apply_byte_edit(1..2, "2").unwrap();
+    assert!(rep.changed);
+    assert_eq!(rep.line_changes, vec![LineChange { old_lines: 0..1, new_lines: 0..1 }]);
+    s.flush();
+    assert_eq!(s.phase(), SessionPhase::Ready);
+
+    // Deleting the entire document still compacts immediately.
+    let len = s.byte_len();
+    let del = s.apply_byte_edit(0..len, "").unwrap();
+    assert!(del.changed);
+    assert_eq!(s.text(), "");
+    assert!(
+        s.memory_bytes() < settled_mem / 2,
+        "expected delete-all compaction below half of {settled_mem}, got {}",
         s.memory_bytes()
     );
 }
