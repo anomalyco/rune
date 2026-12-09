@@ -115,6 +115,12 @@ pub(super) fn parse_doc_with(src: &str, dialect: Dialect) -> ParsedDoc {
     parse_doc_tail(src, dialect).0
 }
 
+/// [`parse_doc_with`], plus whether `pulldown-cmark` registered any link reference definition.
+pub(super) fn parse_doc_with_refs(src: &str, dialect: Dialect) -> (ParsedDoc, bool) {
+    let (doc, _, has_ref_def) = parse_doc_tail(src, dialect);
+    (doc, has_ref_def)
+}
+
 enum SkipMode {
     SiblingLists { start: usize, open: usize },
     ExtraQuotes { start: usize, open: usize },
@@ -146,8 +152,9 @@ impl SkipMode {
     }
 }
 
-/// [`parse_doc_with`], and what the source ends inside.
-pub(super) fn parse_doc_tail(src: &str, dialect: Dialect) -> (ParsedDoc, Tail) {
+/// [`parse_doc_with`], what the source ends inside, and whether `pulldown-cmark` registered any
+/// link reference definition.
+pub(super) fn parse_doc_tail(src: &str, dialect: Dialect) -> (ParsedDoc, Tail, bool) {
     #[cfg(test)]
     PARSED_BYTES.with(|n| n.set(n.get() + src.len()));
     let mut b = Builder::new(dialect.autolink);
@@ -158,7 +165,9 @@ pub(super) fn parse_doc_tail(src: &str, dialect: Dialect) -> (ParsedDoc, Tail) {
     let parse_src: &str = &parse_src;
     #[cfg(not(feature = "math"))]
     let parse_src = src;
-    let mut events = super::interrupt::list_interrupts(parse_src, Parser::new_ext(parse_src, opts).into_offset_iter());
+    let parser = Parser::new_ext(parse_src, opts);
+    let has_ref_def = parser.reference_definitions().iter().next().is_some();
+    let mut events = super::interrupt::list_interrupts(parse_src, parser.into_offset_iter());
     let mut skip: Option<SkipMode> = None;
     while let Some((ev, range)) = events.next() {
         if let Some(mode) = &mut skip {
@@ -541,7 +550,7 @@ pub(super) fn parse_doc_tail(src: &str, dialect: Dialect) -> (ParsedDoc, Tail) {
         *blocks.last_mut().unwrap() = Block::Table(t);
         *maps.last_mut().unwrap() = map;
     }
-    ((blocks, b.sources, b.tasks, b.cuts, b.block_starts, maps), b.tail)
+    ((blocks, b.sources, b.tasks, b.cuts, b.block_starts, maps), b.tail, has_ref_def)
 }
 
 #[cfg(test)]
