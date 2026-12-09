@@ -54,7 +54,8 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     WMSZ_BOTTOM, WMSZ_BOTTOMLEFT, WMSZ_BOTTOMRIGHT, WMSZ_LEFT, WMSZ_RIGHT, WMSZ_TOP, WMSZ_TOPLEFT,
     WMSZ_TOPRIGHT, WM_CAPTURECHANGED, WM_CHAR, WM_CLOSE, WM_CREATE, WM_DESTROY, WM_DPICHANGED,
     WM_ENTERSIZEMOVE, WM_EXITSIZEMOVE, WM_GETMINMAXINFO, WM_IME_COMPOSITION, WM_IME_ENDCOMPOSITION,
-    WM_IME_SETCONTEXT, WM_IME_STARTCOMPOSITION, WM_INPUT, WM_INPUT_DEVICE_CHANGE, WM_KEYDOWN,
+    WM_IME_NOTIFY, WM_IME_SETCONTEXT, WM_IME_STARTCOMPOSITION, WM_INPUT, WM_INPUT_DEVICE_CHANGE,
+    WM_KEYDOWN,
     WM_KEYUP, WM_KILLFOCUS, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDBLCLK,
     WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MENUCHAR, WM_MOUSEHWHEEL, WM_MOUSEMOVE, WM_MOUSEWHEEL,
     WM_NCACTIVATE, WM_NCCALCSIZE, WM_NCCREATE, WM_NCDESTROY, WM_NCLBUTTONDOWN, WM_PAINT,
@@ -1311,6 +1312,7 @@ unsafe fn public_window_callback_inner(
         },
 
         WM_NCDESTROY => {
+            ImeContext::remove_window_state(window);
             unsafe { super::set_window_long(window, GWL_USERDATA, 0) };
             userdata.userdata_removed.set(true);
             result = ProcResult::Value(0);
@@ -1628,6 +1630,7 @@ unsafe fn public_window_callback_inner(
         },
 
         WM_IME_ENDCOMPOSITION => {
+            ImeContext::on_end_composition(window);
             let ime_allowed_or_composing = {
                 let w = userdata.window_state_lock();
                 w.ime_allowed || w.ime_state != ImeState::Disabled
@@ -1657,6 +1660,19 @@ unsafe fn public_window_callback_inner(
                 });
             }
 
+            result = ProcResult::DefWindowProc(wparam);
+        },
+
+        WM_IME_NOTIFY => {
+            let (ime_allowed, scale_factor) = {
+                let w = userdata.window_state_lock();
+                (w.ime_allowed, w.scale_factor)
+            };
+            if ime_allowed {
+                unsafe {
+                    ImeContext::handle_ime_notify(window, wparam as u32, lparam, scale_factor);
+                }
+            }
             result = ProcResult::DefWindowProc(wparam);
         },
 

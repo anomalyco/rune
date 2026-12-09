@@ -17,14 +17,19 @@ use std::cell::RefCell;
 use std::collections::HashMap;
 use std::ops::Range;
 
-use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
+use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
+use windows_sys::Win32::Graphics::Gdi::ClientToScreen;
+use windows_sys::Win32::UI::HiDpi::GetDpiForWindow;
 use windows_sys::Win32::UI::Input::Ime::{
     ATTR_TARGET_CONVERTED, ATTR_TARGET_NOTCONVERTED, GCS_COMPATTR, GCS_COMPCLAUSE, GCS_COMPSTR,
-    GCS_CURSORPOS, IMR_CONFIRMRECONVERTSTRING, IMR_DOCUMENTFEED, IMR_RECONVERTSTRING,
+    GCS_CURSORPOS, IMECHARPOSITION, IMN_CHANGECANDIDATE, IMN_CLOSECANDIDATE, IMN_OPENCANDIDATE,
+    IMR_CONFIRMRECONVERTSTRING, IMR_DOCUMENTFEED, IMR_QUERYCHARPOSITION, IMR_RECONVERTSTRING,
     ImmGetCompositionStringW, ImmGetContext, ImmReleaseContext, RECONVERTSTRING,
 };
 use windows_sys::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass};
-use windows_sys::Win32::UI::WindowsAndMessaging::{WM_IME_COMPOSITION, WM_IME_REQUEST, WM_NCDESTROY};
+use windows_sys::Win32::UI::WindowsAndMessaging::{
+    GetClientRect, WM_IME_COMPOSITION, WM_IME_REQUEST, WM_NCDESTROY,
+};
 
 use crate::edit::{Clause, ImeText};
 
@@ -35,12 +40,18 @@ const _: () = {
     assert!(GCS_COMPATTR == super::WINDOWS_GCS_COMPATTR);
     assert!(GCS_COMPCLAUSE == super::WINDOWS_GCS_COMPCLAUSE);
     assert!(GCS_CURSORPOS == super::WINDOWS_GCS_CURSORPOS);
+    assert!(IMN_CHANGECANDIDATE == super::WINDOWS_IMN_CHANGECANDIDATE);
+    assert!(IMN_CLOSECANDIDATE == super::WINDOWS_IMN_CLOSECANDIDATE);
+    assert!(IMN_OPENCANDIDATE == super::WINDOWS_IMN_OPENCANDIDATE);
+    assert!(IMR_QUERYCHARPOSITION == super::WINDOWS_IMR_QUERYCHARPOSITION);
 };
 
-/// One window's published text and the findings waiting for the runtime.
+/// One window's published text, cursor area, and findings waiting for the runtime.
 #[derive(Default)]
 struct Window {
     text: Option<ImeText>,
+    /// The focused field's logical IME caret/clause rect `[x, y, w, h]` and fallback scale.
+    cursor_area: Option<([f32; 4], f64)>,
     /// The last composition string read and its clauses.
     clauses: Option<(String, Vec<Clause>)>,
     /// A reconversion's range of the field's text, in bytes.
@@ -66,6 +77,23 @@ pub(crate) fn sync(window: &winit::window::Window, text: Option<ImeText>) {
             if unsafe { SetWindowSubclass(hwnd, Some(procedure), SUBCLASS, 0) } == 0 { return; }
         }
         all.entry(k).or_default().text = text;
+    });
+}
+
+/// Publishes the focused field's logical cursor area and fallback scale factor for
+/// `IMR_QUERYCHARPOSITION`, or clears it when IME is disabled.
+pub(crate) fn sync_cursor_area(window: &winit::window::Window, area: Option<([f32; 4], f64)>) {
+    let Some((hwnd, k)) = key(window) else { return };
+    WINDOWS.with_borrow_mut(|all| {
+        if area.is_some() && !all.contains_key(&k) {
+            // SAFETY: this thread's live window; the subclass removes its entry when the window goes.
+            if unsafe { SetWindowSubclass(hwnd, Some(procedure), SUBCLASS, 0) } == 0 { return; }
+        }
+        if let Some(w) = all.get_mut(&k) {
+            w.cursor_area = area;
+        } else if area.is_some() {
+            all.entry(k).or_default().cursor_area = area;
+        }
     });
 }
 
@@ -136,6 +164,16 @@ unsafe extern "system" fn procedure(hwnd: HWND, message: u32, wparam: WPARAM, lp
             });
             return 1;
         }
+        WM_IME_REQUEST if wparam as u32 == IMR_QUERYCHARPOSITION && lparam != 0 => {
+            let area = WINDOWS.with_borrow(|all| all.get(&(hwnd as usize)).and_then(|w| w.cursor_area));
+            if let Some((rect, fallback_scale)) = area {
+                // SAFETY: `lparam` points to the input method's `IMECHARPOSITION` buffer;
+                // `query_char_position` validates alignment and `dwSize` before writing.
+                return unsafe {
+                    query_char_position(hwnd, rect, fallback_scale, lparam as *mut IMECHARPOSITION)
+                };
+            }
+        }
         WM_NCDESTROY => {
             WINDOWS.with_borrow_mut(|all| { all.remove(&(hwnd as usize)); });
             // SAFETY: removes this subclass from the window it was installed on.
@@ -198,4 +236,59 @@ unsafe fn reconvert_string(text: &ImeText, feed: bool, rs: *mut RECONVERTSTRING)
         *out.add(units.len()) = 0;
     }
     size as LRESULT
+}
+
+/// Answers `IMR_QUERYCHARPOSITION` by populating `IMECHARPOSITION` (`pt`, `cLineHeight`,
+/// `rcDocument`) in screen pixels from the window's synced logical IME caret/clause rect.
+/// Returns `1` on success and `0` when the buffer is invalid or client geometry cannot be read.
+unsafe fn query_char_position(
+    hwnd: HWND,
+    area: [f32; 4],
+    fallback_scale: f64,
+    pos: *mut IMECHARPOSITION,
+) -> LRESULT {
+    if pos.is_null() || !pos.is_aligned() {
+        return 0;
+    }
+    let expected_size = std::mem::size_of::<IMECHARPOSITION>() as u32;
+    // SAFETY: `pos` is non-null, aligned, and points to the caller's `IMECHARPOSITION` header
+    // whose leading `dwSize` field states the caller's buffer size in bytes.
+    let caller_size = unsafe { (*pos).dwSize };
+    if caller_size < expected_size {
+        return 0;
+    }
+    let mut client = RECT { left: 0, top: 0, right: 0, bottom: 0 };
+    // SAFETY: `hwnd` is this live window and `client` is a valid stack `RECT`.
+    if unsafe { GetClientRect(hwnd, &mut client) } == 0 {
+        return 0;
+    }
+    let mut origin = POINT { x: 0, y: 0 };
+    // SAFETY: `hwnd` is this live window and `origin` is a valid stack `POINT`.
+    if unsafe { ClientToScreen(hwnd, &mut origin) } == 0 {
+        return 0;
+    }
+    // SAFETY: `GetDpiForWindow` returns this window's DPI (`96` = `1.0`) or `0` on failure.
+    let dpi = unsafe { GetDpiForWindow(hwnd) };
+    let scale = super::windows_dpi_scale(dpi, fallback_scale);
+    let Some(mapped) = super::windows_ime_char_position(
+        area,
+        scale,
+        [client.left, client.top, client.right, client.bottom],
+        [origin.x, origin.y],
+    ) else {
+        return 0;
+    };
+    // SAFETY: `caller_size >= size_of::<IMECHARPOSITION>()` was verified above; preserve
+    // caller-supplied `dwSize` and `dwCharPos` while writing the output geometry fields.
+    unsafe {
+        (*pos).pt = POINT { x: mapped.pt[0], y: mapped.pt[1] };
+        (*pos).cLineHeight = mapped.line_height;
+        (*pos).rcDocument = RECT {
+            left: mapped.document[0],
+            top: mapped.document[1],
+            right: mapped.document[2],
+            bottom: mapped.document[3],
+        };
+    }
+    1
 }
