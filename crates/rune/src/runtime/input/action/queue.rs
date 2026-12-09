@@ -110,9 +110,23 @@ pub(in crate::runtime) struct Queued {
     pub(in crate::runtime) a11y_fence: Option<crate::a11y::semantic::QueuedActionFence>,
 }
 
+impl Queued {
+    /// Stamps `action` with the input arrival time currently in scope, if any.
+    pub(in crate::runtime) fn new(action: Action) -> Self {
+        let at = crate::input::time::current();
+        let input = action.is_user_input_by_default() || at.is_some();
+        Self { action, at, input, press_activation: None, a11y_fence: None }
+    }
+}
+
 /// The actions waiting for the next frame, in order, each with its input's arrival time.
 #[derive(Default)]
-pub(in crate::runtime) struct ActionQueue(Vec<Queued>);
+pub(in crate::runtime) struct ActionQueue {
+    items: Vec<Queued>,
+    /// Number of leading entries spliced in by resolved paste replies since the last drain, so
+    /// multiple replies in one turn preserve strict FIFO order ahead of later queued actions.
+    paste_resolved_len: usize,
+}
 
 impl Action {
     /// Whether `self` counts as user input (`CommitWhy::INPUT`, `Tx::input_waiting`) when queued
@@ -206,38 +220,69 @@ impl ActionQueue {
         // callbacks don't become input unless queued inside an active host input scope.
         let at = crate::input::time::current();
         let input = action.is_user_input_by_default() || at.is_some();
-        self.0.push(Queued { action, at, input, press_activation, a11y_fence: None });
+        self.items.push(Queued { action, at, input, press_activation, a11y_fence: None });
     }
     /// Queues an accessibility action tagged with its execution-time staleness fence.
     pub(in crate::runtime) fn push_a11y(&mut self, action: Action, fence: crate::a11y::semantic::QueuedActionFence) {
         let at = crate::input::time::current();
         let input = action.is_user_input_by_default() || at.is_some();
-        self.0.push(Queued { action, at, input, press_activation: None, a11y_fence: Some(fence) });
+        self.items.push(Queued { action, at, input, press_activation: None, a11y_fence: Some(fence) });
     }
     /// A stationary pointer was re-hit after layout; no pointer event asked for that hover.
     pub(in crate::runtime) fn observe_since(&mut self, start: usize) {
-        for q in &mut self.0[start..] { q.input = false; }
+        for q in &mut self.items[start..] { q.input = false; }
     }
     /// Queues an action again with its own stamp.
-    pub(in crate::runtime) fn push_queued(&mut self, queued: Queued) { self.0.push(queued); }
+    pub(in crate::runtime) fn push_queued(&mut self, queued: Queued) { self.items.push(queued); }
     /// Puts `queued` ahead of everything queued.
-    pub(in crate::runtime) fn prepend(&mut self, queued: Vec<Queued>) { self.0.splice(0..0, queued); }
-    pub(in crate::runtime) fn iter(&self) -> impl Iterator<Item = &Action> { self.0.iter().map(|q| &q.action) }
-    pub(in crate::runtime) fn last_mut(&mut self) -> Option<&mut Action> { self.0.last_mut().map(|q| &mut q.action) }
+    pub(in crate::runtime) fn prepend(&mut self, queued: Vec<Queued>) {
+        let added = queued.len();
+        self.items.splice(0..0, queued);
+        self.paste_resolved_len = self.paste_resolved_len.saturating_add(added).min(self.items.len());
+    }
+    /// Splices resolved paste replies and their buffered keystrokes ahead of later queued actions
+    /// while preserving strict FIFO order across multiple paste replies in the same turn.
+    pub(in crate::runtime) fn insert_paste_resolved(&mut self, queued: Vec<Queued>) {
+        if queued.is_empty() { return; }
+        let at = self.paste_resolved_len.min(self.items.len());
+        let added = queued.len();
+        self.items.splice(at..at, queued);
+        self.paste_resolved_len = at + added;
+    }
+    /// Converts this queue into a `VecDeque` without copying elements.
+    pub(in crate::runtime) fn into_deque(self) -> std::collections::VecDeque<Queued> {
+        std::collections::VecDeque::from(self.items)
+    }
+    pub(in crate::runtime) fn iter(&self) -> impl Iterator<Item = &Action> { self.items.iter().map(|q| &q.action) }
+    pub(in crate::runtime) fn last_mut(&mut self) -> Option<&mut Action> { self.items.last_mut().map(|q| &mut q.action) }
     /// Whether any of them is the user's input, as the commit's `INPUT` cause counts it: a host
     /// (or headless `Runtime`) may dispatch input without an arrival timestamp.
-    pub(in crate::runtime) fn has_input(&self) -> bool { self.0.iter().any(|q| q.input) }
-    pub(in crate::runtime) fn len(&self) -> usize { self.0.len() }
-    pub(in crate::runtime) fn is_empty(&self) -> bool { self.0.is_empty() }
-    pub(in crate::runtime) fn retain(&mut self, mut keep: impl FnMut(&Action) -> bool) { self.0.retain(|q| keep(&q.action)); }
-    pub(in crate::runtime) fn retain_queued(&mut self, keep: impl FnMut(&Queued) -> bool) { self.0.retain(keep); }
-    pub(in crate::runtime) fn remove(&mut self, index: usize) -> Action { self.0.remove(index).action }
-    pub(in crate::runtime) fn split_off(&mut self, at: usize) -> Vec<Queued> { self.0.split_off(at) }
+    pub(in crate::runtime) fn has_input(&self) -> bool { self.items.iter().any(|q| q.input) }
+    pub(in crate::runtime) fn len(&self) -> usize { self.items.len() }
+    pub(in crate::runtime) fn is_empty(&self) -> bool { self.items.is_empty() }
+    pub(in crate::runtime) fn retain(&mut self, mut keep: impl FnMut(&Action) -> bool) {
+        self.items.retain(|q| keep(&q.action));
+        self.paste_resolved_len = self.paste_resolved_len.min(self.items.len());
+    }
+    pub(in crate::runtime) fn retain_queued(&mut self, keep: impl FnMut(&Queued) -> bool) {
+        self.items.retain(keep);
+        self.paste_resolved_len = self.paste_resolved_len.min(self.items.len());
+    }
+    pub(in crate::runtime) fn remove(&mut self, index: usize) -> Action {
+        if index < self.paste_resolved_len {
+            self.paste_resolved_len -= 1;
+        }
+        self.items.remove(index).action
+    }
+    pub(in crate::runtime) fn split_off(&mut self, at: usize) -> Vec<Queued> {
+        self.paste_resolved_len = self.paste_resolved_len.min(at);
+        self.items.split_off(at)
+    }
 
     /// Records a same-frame middle-button release on the latest pending `Gesture::Button` so
     /// deferred autoscroll fallback sees the release point if every `on_button` handler declines.
     pub(in crate::runtime) fn note_middle_button_up(&mut self, x: f32, y: f32) {
-        for q in self.0.iter_mut().rev() {
+        for q in self.items.iter_mut().rev() {
             if let Action::Gesture(_, gesture_dispatch::Gesture::Button { button: crate::PointerButton::Middle, released, .. }) = &mut q.action
                 && released.is_none()
             {
@@ -255,17 +300,19 @@ impl Extend<Action> for ActionQueue {
 }
 
 impl Extend<Queued> for ActionQueue {
-    fn extend<I: IntoIterator<Item = Queued>>(&mut self, queued: I) { self.0.extend(queued); }
+    fn extend<I: IntoIterator<Item = Queued>>(&mut self, queued: I) { self.items.extend(queued); }
 }
 
 impl FromIterator<Queued> for ActionQueue {
-    fn from_iter<I: IntoIterator<Item = Queued>>(queued: I) -> Self { Self(queued.into_iter().collect()) }
+    fn from_iter<I: IntoIterator<Item = Queued>>(queued: I) -> Self {
+        Self { items: queued.into_iter().collect(), paste_resolved_len: 0 }
+    }
 }
 
 impl IntoIterator for ActionQueue {
     type Item = Queued;
     type IntoIter = std::vec::IntoIter<Queued>;
-    fn into_iter(self) -> Self::IntoIter { self.0.into_iter() }
+    fn into_iter(self) -> Self::IntoIter { self.items.into_iter() }
 }
 
 /// The handler an event goes to, when its `Tx::live_only` can keep the event from committing.
@@ -418,5 +465,5 @@ pub(in crate::runtime) fn order_drag_ends(queue: ActionQueue, ended: Vec<(String
         *open = open.saturating_sub(1);
         out.push(end);
     }
-    ActionQueue(out)
+    ActionQueue { items: out, paste_resolved_len: 0 }
 }

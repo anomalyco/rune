@@ -28,14 +28,14 @@ fn physical_dispatch_precedes_modal_app_and_paste_after_same_frame_click() {
     rt.frame(0.0);
     assert_eq!((rt.state.physical, rt.state.logical, rt.state.dismissed), (2, 0, 0));
     assert_eq!(rt.state.edit.text, "");
-    assert!(rt.edit.paste_request.is_none(), "capture must not read the clipboard");
+    assert!(rt.edit.paste_queue.is_outbound_empty(), "capture must not read the clipboard");
     rt.state.capture = false;
     let (x, y) = rt.find("edit").unwrap(); rt.pointer_down(x, y); rt.pointer_up(x, y);
     rt.physical_with_fallback(PhysicalInput::Key { key: PhysicalKeyCode::KeyV, mods, pressed: true, repeat: false, text: None, consumed_mods: Default::default() },
         Some(KeyEvent { key: Key::Command('v'), mods }));
     rt.frame(0.0);
-    let target = rt.edit.paste_request.take().expect("paste requested");
-    rt.paste_result(target, crate::ClipboardContent::new("paste"));
+    let req = rt.edit.paste_queue.pop_outbound().expect("paste requested");
+    assert!(rt.paste_result_queued(req.id, Some(crate::ClipboardContent::new("paste"))));
     rt.frame(0.0);
     assert_eq!(rt.state.edit.text, "paste");
     rt.physical_with_fallback(PhysicalInput::Key { key: PhysicalKeyCode::Escape, mods: Mods::default(), pressed: true, repeat: false, text: None, consumed_mods: Default::default() },
@@ -129,27 +129,26 @@ fn paste_is_swallowed_without_text_and_target_survives_a_later_queued_click() {
     let mut rt = fields_runtime(false);
     key(&mut rt, PhysicalKeyCode::KeyV, Key::Command('v'));
     rt.frame(0.0);
-    assert!(rt.edit.paste_request.is_none(), "no focused editor or paste handler: no clipboard read");
+    assert!(rt.edit.paste_queue.is_outbound_empty(), "no focused editor or paste handler: no clipboard read");
     assert_eq!(rt.state.app_keys, 1);
     click(&mut rt, "first");
     key(&mut rt, PhysicalKeyCode::KeyV, Key::Command('v'));
     rt.frame(0.0);
-    let first = rt.edit.paste_request.take().unwrap();
-    assert!(first.is_some());
+    let first = rt.edit.paste_queue.pop_outbound().unwrap();
+    assert!(first.target.is_some());
     assert_eq!((rt.state.keys, rt.state.app_keys), (1, 1));
-    // Image-only clipboard sends no reply. An empty text reply also never falls
+    // Image-only clipboard sends an empty reply. An empty text reply also never falls
     // through to either key handler.
-    rt.paste_result(first.clone(), crate::ClipboardContent::new(""));
+    assert!(rt.paste_result_queued(first.id, Some(crate::ClipboardContent::new(""))));
     rt.frame(0.0);
     assert_eq!((rt.state.keys, rt.state.app_keys), (1, 1));
     key(&mut rt, PhysicalKeyCode::KeyV, Key::Command('v'));
     click(&mut rt, "second");
     rt.frame(0.0);
     assert_eq!((rt.state.keys, rt.state.app_keys), (2, 1));
-    let target = rt.edit.paste_request.take().unwrap();
-    assert_eq!(target, first, "target captured before the next click, not at worker flush");
-    assert_ne!(target, rt.paste_target());
-    rt.paste_result(target, crate::ClipboardContent::new("late"));
+    assert!(rt.edit.paste_queue.is_outbound_empty(), "focus move cancels stale pending paste");
+    assert_ne!(first.target, rt.paste_target());
+    rt.paste_result(first.target, crate::ClipboardContent::new("late"));
     rt.frame(0.0);
     assert!(rt.state.first.text.is_empty() && rt.state.second.text.is_empty());
 }
@@ -169,8 +168,8 @@ fn physical_fallback_edits_single_line_and_preserves_secure_copy_protection() {
         assert_eq!(rt.copy_request.is_none(), secure);
         key(&mut rt, PhysicalKeyCode::KeyV, Key::Command('v'));
         rt.frame(0.0);
-        let target = rt.edit.paste_request.take().unwrap();
-        rt.paste_result(target, crate::ClipboardContent::new("replacement"));
+        let req = rt.edit.paste_queue.pop_outbound().unwrap();
+        assert!(rt.paste_result_queued(req.id, Some(crate::ClipboardContent::new("replacement"))));
         rt.frame(0.0);
         assert_eq!(rt.state.first.text, "replacement");
         if secure {
@@ -444,9 +443,9 @@ fn physical_paste_uses_app_handler_without_a_focused_editor() {
     rt.frame(0.0);
     key(&mut rt, PhysicalKeyCode::KeyV, Key::Command('v'));
     rt.frame(0.0);
-    assert_eq!(rt.edit.paste_request, Some(None));
-    let target = rt.edit.paste_request.take().unwrap();
-    rt.paste_result(target, crate::ClipboardContent::new("app"));
+    let req = rt.edit.paste_queue.pop_outbound().expect("app paste requested");
+    assert_eq!(req.target, None);
+    assert!(rt.paste_result_queued(req.id, Some(crate::ClipboardContent::new("app"))));
     rt.frame(0.0);
     assert_eq!(rt.state, "app");
 }
@@ -492,11 +491,13 @@ fn focused_input_on_key_intercepts_paste_and_edit_chords_before_editor() {
 
     // Without focus, app.on_key sees Command('v') before root on_paste.
     send(&mut rt, PhysicalKeyCode::KeyV, 'v', primary);
-    assert!(rt.edit.paste_request.is_none(), "app.on_key consuming Command('v') must not request paste");
+    assert!(rt.edit.paste_queue.is_outbound_empty(), "app.on_key consuming Command('v') must not request paste");
     assert_eq!(rt.state.app_keys, 1);
     rt.state.consume = false;
     send(&mut rt, PhysicalKeyCode::KeyV, 'v', primary);
-    assert_eq!(rt.edit.paste_request.take(), Some(None), "declined Command('v') falls through to root on_paste");
+    let root_req = rt.edit.paste_queue.pop_outbound().expect("declined Command('v') falls through to root on_paste");
+    assert_eq!(root_req.target, None);
+    assert!(!rt.paste_result_queued(root_req.id, None));
     assert_eq!(rt.state.app_keys, 2);
 
     // Focus the field, type text, then verify on_input_key intercepts paste and every edit chord.
@@ -510,7 +511,7 @@ fn focused_input_on_key_intercepts_paste_and_edit_chords_before_editor() {
     let app_before = rt.state.app_keys;
 
     send(&mut rt, PhysicalKeyCode::KeyV, 'v', primary);
-    assert!(rt.edit.paste_request.is_none(), "consumed Command('v') must not request clipboard paste");
+    assert!(rt.edit.paste_queue.is_outbound_empty(), "consumed Command('v') must not request clipboard paste");
     assert_eq!(rt.state.edit.text, "ab[handled]");
     assert_eq!(rt.state.seen.last(), Some(&(Key::Command('v'), Some(PhysicalKeyCode::KeyV))));
 
@@ -539,9 +540,9 @@ fn focused_input_on_key_intercepts_paste_and_edit_chords_before_editor() {
     rt.state.seen.clear();
     send(&mut rt, PhysicalKeyCode::KeyV, 'v', primary);
     assert_eq!(rt.state.seen.last(), Some(&(Key::Command('v'), Some(PhysicalKeyCode::KeyV))));
-    let target = rt.edit.paste_request.take().expect("declined Command('v') requests paste");
-    assert!(target.is_some());
-    rt.paste_result(target, crate::ClipboardContent::new("clipboard"));
+    let req = rt.edit.paste_queue.pop_outbound().expect("declined Command('v') requests paste");
+    assert!(req.target.is_some());
+    assert!(rt.paste_result_queued(req.id, Some(crate::ClipboardContent::new("clipboard"))));
     rt.frame(0.0);
     assert_eq!(rt.state.edit.text, "ab[handled]clipboard");
 

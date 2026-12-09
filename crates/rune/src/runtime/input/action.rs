@@ -268,6 +268,7 @@ impl RuntimeCore {
                 let mut cues_changed = false;
                 if !focused {
                     self.kbd.clear_held();
+                    self.cancel_pending_pastes();
                     cues_changed = self.kbd.access_keys.clear_transient();
                     if cues_changed { self.commit.dirty = true; }
                 }
@@ -277,7 +278,10 @@ impl RuntimeCore {
             }
             Action::Physical(event, fallback, logical_modifier) => {
                 // The window lost key focus (an internal focus move also notifies handlers).
-                if matches!(event, crate::PhysicalInput::FocusLost) { self.kbd.clear_held(); }
+                if matches!(event, crate::PhysicalInput::FocusLost) {
+                    self.kbd.clear_held();
+                    self.cancel_pending_pastes();
+                }
                 self.dispatch_physical(app, event, fallback, logical_modifier, one)
             }
             Action::FocusControl(path) => {

@@ -531,10 +531,10 @@ impl RuntimeCore {
             }
             EditAction::Paste => {
                 if let Some(target) = self.paste_target() {
-                    self.edit.paste_request = Some(Some(target));
+                    self.queue_paste_request(Some(target));
                     true
                 } else if self.app_paste_handler().is_some() {
-                    self.edit.paste_request = Some(None);
+                    self.queue_paste_request(None);
                     true
                 } else {
                     false

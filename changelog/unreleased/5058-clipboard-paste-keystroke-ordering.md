@@ -1,0 +1,1 @@
+Fixes #5058: queued interactive paste requests (`Ctrl/Cmd+V`, `Shift+Insert`, `EditAction::Paste`, `Tx::request_paste`) in a bounded FIFO queue and buffered subsequent keyboard/IME input behind in-flight async clipboard reads (with logical-clock timeout and cancellation on focus change, blur, or close) so pasted text always lands before following keystrokes.
