@@ -11,7 +11,12 @@ fn producer_fence_and_wait_mode_are_send_sync_and_default() {
     assert_ne!(FenceWaitMode::GpuOrDefer, FenceWaitMode::DeferUntilSignaled);
 }
 
-#[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
+#[cfg(not(any(
+    target_os = "macos",
+    target_os = "linux",
+    target_os = "android",
+    target_os = "windows"
+)))]
 #[test]
 fn unsupported_targets_have_zero_sized_option_producer_fence() {
     assert_eq!(std::mem::size_of::<Option<ProducerFence>>(), 0);

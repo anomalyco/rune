@@ -288,10 +288,10 @@ fn run_loop(
 }
 
 /// Callback invoked once a queued GPU wait finishes (or fails).
-#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+#[cfg_attr(not(any(target_os = "linux", target_os = "android")), allow(dead_code))]
 pub(crate) type OnRead = Box<dyn FnOnce(Result<(), String>) + Send>;
 
-#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+#[cfg_attr(not(any(target_os = "linux", target_os = "android")), allow(dead_code))]
 enum QueueState<T> {
     /// Worker is running and accepts queued items.
     Running(VecDeque<T>),
@@ -301,7 +301,7 @@ enum QueueState<T> {
     Stopped,
 }
 
-#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+#[cfg_attr(not(any(target_os = "linux", target_os = "android")), allow(dead_code))]
 struct ReadShared<T> {
     state: Mutex<QueueState<T>>,
     condvar: Condvar,
@@ -309,7 +309,7 @@ struct ReadShared<T> {
 
 /// Marks a [`ReadWorker`] `Stopped` on every thread exit path (normal stop, lost device, or
 /// panic unwind) after its closure, device, and any queued items have been dropped.
-#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+#[cfg_attr(not(any(target_os = "linux", target_os = "android")), allow(dead_code))]
 struct ReadExitGuard<T>(Arc<ReadShared<T>>);
 
 impl<T> Drop for ReadExitGuard<T> {
@@ -357,13 +357,13 @@ impl<T> ReadStopProbe<T> {
 
 /// Background thread that processes queued GPU waits in FIFO order and stops and joins cleanly
 /// before its `wgpu::Device` is torn down.
-#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+#[cfg_attr(not(any(target_os = "linux", target_os = "android")), allow(dead_code))]
 pub(crate) struct ReadWorker<T: Send + 'static> {
     shared: Arc<ReadShared<T>>,
     thread: Option<JoinHandle<()>>,
 }
 
-#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+#[cfg_attr(not(any(target_os = "linux", target_os = "android")), allow(dead_code))]
 impl<T: Send + 'static> ReadWorker<T> {
     pub(crate) fn spawn(
         name: &str,
@@ -444,7 +444,7 @@ impl<T: Send + 'static> Drop for ReadWorker<T> {
     }
 }
 
-#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+#[cfg_attr(not(any(target_os = "linux", target_os = "android")), allow(dead_code))]
 impl ReadWorker<(wgpu::SubmissionIndex, OnRead)> {
     /// Spawns a worker named `name` that waits on `device` for each queued submission (up to
     /// `timeout`) and calls its `OnRead` callback, exiting if the device is lost.
@@ -465,7 +465,7 @@ impl ReadWorker<(wgpu::SubmissionIndex, OnRead)> {
     }
 }
 
-#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+#[cfg_attr(not(any(target_os = "linux", target_os = "android")), allow(dead_code))]
 fn run_queue<T>(shared: &ReadShared<T>, run: &mut impl FnMut(T) -> ControlFlow<()>) {
     loop {
         let item = {

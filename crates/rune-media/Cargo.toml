@@ -95,8 +95,9 @@ windows = { workspace = true, features = ["Win32_Foundation", "Win32_Graphics_Di
 windows-core = { workspace = true }
 windows-sys = { workspace = true, features = ["Win32_Graphics_Dwm", "Win32_System_Performance"] }
 
-[target.'cfg(target_os = "linux")'.dependencies]
-# The window GPU's render node, for dmabuf producers (`native_surface::linux`): wgpu-hal's version.
+[target.'cfg(any(target_os = "linux", target_os = "android"))'.dependencies]
+# Raw Vulkan external memory/semaphore interop (`native_surface::linux` dmabufs and
+# `native_surface::android` AHardwareBuffer import): wgpu-hal's version.
 ash = "0.38"
 libc = { workspace = true }
 

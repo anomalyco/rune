@@ -174,6 +174,9 @@ impl PhysicalDeviceFeatures {
         if let Some(ref mut feature) = self.multiview {
             info = info.push_next(feature);
         }
+        if let Some(ref mut feature) = self.sampler_ycbcr_conversion {
+            info = info.push_next(feature);
+        }
         if let Some(ref mut feature) = self.astc_hdr {
             info = info.push_next(feature);
         }
@@ -420,8 +423,12 @@ impl PhysicalDeviceFeatures {
             sampler_ycbcr_conversion: if device_api_version >= vk::API_VERSION_1_1
                 || enabled_extensions.contains(&khr::sampler_ycbcr_conversion::NAME)
             {
+                let enabled = phd_features
+                    .sampler_ycbcr_conversion
+                    .is_some_and(|f| f.sampler_ycbcr_conversion == vk::TRUE);
                 Some(
-                    vk::PhysicalDeviceSamplerYcbcrConversionFeatures::default(), // .sampler_ycbcr_conversion(requested_features.contains(wgt::Features::TEXTURE_FORMAT_NV12))
+                    vk::PhysicalDeviceSamplerYcbcrConversionFeatures::default()
+                        .sampler_ycbcr_conversion(enabled),
                 )
             } else {
                 None
@@ -1366,6 +1373,23 @@ impl PhysicalDeviceProperties {
             && self.supports_extension(ext::queue_family_foreign::NAME)
         {
             extensions.push(ext::queue_family_foreign::NAME);
+        }
+
+        // Optional `VK_KHR_external_semaphore_fd` (requires Vulkan 1.1 or `VK_KHR_external_semaphore`)
+        if self.device_api_version >= vk::API_VERSION_1_1
+            && self.supports_extension(khr::external_semaphore_fd::NAME)
+        {
+            extensions.push(khr::external_semaphore_fd::NAME);
+        }
+
+        // Optional `VK_ANDROID_external_memory_android_hardware_buffer` (requires Vulkan 1.1+ for
+        // `VK_KHR_sampler_ycbcr_conversion`, `VK_KHR_external_memory`, and
+        // `VK_KHR_dedicated_allocation`, plus `VK_EXT_queue_family_foreign` enabled above)
+        if self.device_api_version >= vk::API_VERSION_1_1
+            && self.supports_extension(ext::queue_family_foreign::NAME)
+            && self.supports_extension(ash::android::external_memory_android_hardware_buffer::NAME)
+        {
+            extensions.push(ash::android::external_memory_android_hardware_buffer::NAME);
         }
 
         // Optional `VK_EXT_memory_budget`

@@ -16,7 +16,7 @@ pub(crate) enum PollStatus {
 pub(crate) type WaitStep = Box<dyn FnMut(u32) -> PollStatus + Send>;
 
 /// Result of attempting to import a frame whose producer fence may require off-UI-thread deferral.
-#[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
+#[cfg(any(target_os = "macos", target_os = "linux", target_os = "android", target_os = "windows"))]
 pub(crate) enum ImportStep<T> {
     Ready(T),
     Deferred(WaitStep),

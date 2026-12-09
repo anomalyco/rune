@@ -123,6 +123,8 @@ impl ImportedSurface {
         if let Source::PixelBuffer(b) = &self.imported.frame.source { return b.has_producer_fence(); }
         #[cfg(target_os = "linux")]
         if let Source::Dmabuf(d) = &self.imported.frame.source { return d.has_producer_fence(); }
+        #[cfg(target_os = "android")]
+        if let Source::HardwareBuffer(b) = &self.imported.frame.source { return b.has_producer_fence(); }
         #[cfg(target_os = "windows")]
         if let Source::Shared(t) = &self.imported.frame.source { return t.has_producer_fence(); }
         false

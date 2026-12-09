@@ -1,8 +1,15 @@
 //! Latest-wins video frames. macOS imports IOSurface-backed CoreVideo buffers without a copy;
 //! Windows reads D3D shared textures from another process or API (`windows`), Linux dmabufs
-//! (`linux`).
+//! (`linux`), and Android `AHardwareBuffer`s (`android`).
 //! CPU byte frames provide a portable source and a reference for headless verification.
 
+#[cfg(target_os = "android")]
+pub mod android;
+#[cfg(all(test, not(target_os = "android")))]
+#[path = "android/abi.rs"]
+mod android_abi;
+#[cfg(test)]
+mod android_tests;
 #[cfg(test)]
 mod completion_tests;
 #[cfg(any(target_os = "linux", test))]
@@ -188,6 +195,8 @@ pub(crate) enum Source {
     Decoded(Arc<windows::DecodedPlanes>, u64),
     #[cfg(target_os = "linux")]
     Dmabuf(linux::Dmabuf),
+    #[cfg(target_os = "android")]
+    HardwareBuffer(android::HardwareBuffer),
     /// A browser `<video>` frame copied via `Queue::copy_external_image_to_texture`.
     #[cfg(all(target_arch = "wasm32", target_os = "unknown", feature = "web-video"))]
     WebVideo(WebVideoFrame),
@@ -591,10 +600,10 @@ pub fn note_device(device: &wgpu::Device, presented: bool) {
         windows::note_adapter(device);
     }
     #[cfg(target_os = "linux")]
-    if presented {
-        linux::note_device(device);
-    }
-    #[cfg(not(any(target_os = "windows", target_os = "linux")))]
+    if presented { linux::note_device(device); }
+    #[cfg(target_os = "android")]
+    if presented { android::note_device(device); }
+    #[cfg(not(any(target_os = "windows", target_os = "linux", target_os = "android")))]
     let _ = (device, presented);
 }
 

@@ -1,0 +1,152 @@
+//! Android Vulkan `VK_KHR_external_semaphore_fd` (`SYNC_FD`) GPU wait, off-UI-thread `poll(2)`
+//! deferral, and post-submission resource cleanup helpers.
+
+#![allow(unsafe_code)]
+
+use crate::native_surface::fence::{WaitStep, poll_sync_fd};
+use crate::native_surface::pipeline::completion::{OnRead, ReadWorker};
+use crate::native_surface::release;
+use ash::vk;
+use std::os::fd::{AsRawFd, IntoRawFd, OwnedFd};
+use std::sync::Arc;
+use std::time::Duration;
+use wgpu::hal::api::Vulkan;
+
+use super::ndk::OwnedAhb;
+use super::ycbcr_blit::BlitInFlight;
+
+/// Per-frame temporary resources held until the GPU copy/blit submission completes.
+pub(super) struct InFlightFrame {
+    // Field order matters: Vulkan objects drop/destroy first, then `ahb` releases its NDK
+    // refcount (`AHardwareBuffer_release`), and finally `release` notifies the producer once.
+    pub(super) blit: Option<BlitInFlight>,
+    pub(super) ahb: Option<OwnedAhb>,
+    pub(super) release: Option<Arc<release::ReleaseGuard>>,
+}
+
+/// Imports a dup'd Android `sync_file` fd into a temporary binary `VkSemaphore`.
+///
+/// Per `VK_KHR_external_semaphore_fd` (`SYNC_FD`), fd ownership transfers to Vulkan strictly on
+/// `Ok(())`; on `Err`, `fd` stays an `OwnedFd` and closes cleanly here.
+pub(super) fn import_sync_file_semaphore(
+    device: &wgpu::Device,
+    fd: OwnedFd,
+) -> Result<vk::Semaphore, String> {
+    // SAFETY: borrows the raw Vulkan device only to create and import a binary `VkSemaphore`.
+    let hal = unsafe { device.as_hal::<Vulkan>() }
+        .ok_or_else(|| "AHardwareBuffer import needs wgpu's Vulkan backend".to_string())?;
+    let instance = hal.shared_instance().raw_instance();
+    let raw_device = hal.raw_device();
+    // SAFETY: creates a plain binary `VkSemaphore` with default flags on `raw_device`.
+    let semaphore = unsafe { raw_device.create_semaphore(&vk::SemaphoreCreateInfo::default(), None) }
+        .map_err(|e| format!("create sync_file wait semaphore: {e}"))?;
+    let ext = ash::khr::external_semaphore_fd::Device::new(instance, raw_device);
+    let raw_fd = fd.as_raw_fd();
+    let info = vk::ImportSemaphoreFdInfoKHR::default()
+        .semaphore(semaphore)
+        .flags(vk::SemaphoreImportFlags::TEMPORARY)
+        .handle_type(vk::ExternalSemaphoreHandleTypeFlags::SYNC_FD)
+        .fd(raw_fd);
+    // SAFETY: `semaphore` is a fresh binary semaphore on `raw_device` and `raw_fd` is a live
+    // `OwnedFd`; `VK_KHR_external_semaphore_fd` is verified enabled by the caller.
+    match unsafe { ext.import_semaphore_fd(&info) } {
+        Ok(()) => {
+            // Vulkan now owns `raw_fd`; release `OwnedFd` without closing it.
+            let transferred = fd.into_raw_fd();
+            drop(transferred);
+            Ok(semaphore)
+        }
+        Err(e) => {
+            drop(fd);
+            // SAFETY: `semaphore` was never submitted to any queue.
+            unsafe { raw_device.destroy_semaphore(semaphore, None) };
+            Err(format!("import sync_file fence semaphore: {e}"))
+        }
+    }
+}
+
+/// Stages temporary binary `VkSemaphore` waits on `queue` immediately before `queue.submit`.
+pub(super) fn stage_wait_semaphores(queue: &wgpu::Queue, semaphores: &[vk::Semaphore]) {
+    if semaphores.is_empty() {
+        return;
+    }
+    // SAFETY: borrows the raw Vulkan queue only to stage wait semaphores for the next submit.
+    if let Some(hal) = unsafe { queue.as_hal::<Vulkan>() } {
+        for &sem in semaphores {
+            hal.add_wait_semaphore(sem, None, vk::PipelineStageFlags::ALL_COMMANDS);
+        }
+    }
+}
+
+/// Destroys temporary binary `VkSemaphore`s once their waiting submission has completed (or when
+/// discarding unsubmitted semaphores on error / `Importer::drop`).
+pub(super) fn destroy_semaphores(device: &wgpu::Device, semaphores: Vec<vk::Semaphore>) {
+    if semaphores.is_empty() {
+        return;
+    }
+    // SAFETY: borrows the raw Vulkan device while `device` is kept alive by the caller.
+    if let Some(hal) = unsafe { device.as_hal::<Vulkan>() } {
+        let raw_device = hal.raw_device();
+        for sem in semaphores {
+            // SAFETY: caller guarantees `sem` was either never submitted or its submission finished.
+            unsafe { raw_device.destroy_semaphore(sem, None) };
+        }
+    }
+}
+
+/// Builds an off-UI-thread `poll(2)` waiting step over a dup'd Android `sync_file` descriptor.
+pub(super) fn make_wait_step(fd: OwnedFd) -> WaitStep {
+    Box::new(move |timeout_ms| {
+        let clamped = i32::try_from(timeout_ms).unwrap_or(i32::MAX);
+        poll_sync_fd(fd.as_raw_fd(), clamped)
+    })
+}
+
+/// Retires temporary wait semaphores, imported AHB Vulkan resources, NDK AHB refcounts, and
+/// producer `on_release` guards once `submission` completes on the GPU.
+pub(super) fn finish_batch(
+    reads: &ReadWorker<(wgpu::SubmissionIndex, OnRead)>,
+    device: &wgpu::Device,
+    timeout: Duration,
+    submission: wgpu::SubmissionIndex,
+    wait_sems: Vec<vk::Semaphore>,
+    in_flight: Vec<InFlightFrame>,
+) {
+    if wait_sems.is_empty() && in_flight.is_empty() {
+        return;
+    }
+    let has_vk = !wait_sems.is_empty() || in_flight.iter().any(|f| f.blit.is_some());
+    let dev = has_vk.then(|| device.clone());
+    let cleanup: OnRead = Box::new(move |result| {
+        if let Some(dev) = &dev
+            && result.is_ok()
+        {
+            destroy_semaphores(dev, wait_sems);
+        }
+        for mut frame in in_flight {
+            if let Some(blit) = frame.blit.take() {
+                if let Some(dev) = &dev
+                    && result.is_ok()
+                {
+                    blit.destroy(dev);
+                } else {
+                    drop(blit);
+                }
+            }
+            // Drop `OwnedAhb` (`AHardwareBuffer_release`) strictly before dropping `ReleaseGuard`.
+            drop(frame.ahb.take());
+            drop(frame.release.take());
+        }
+    });
+    if let Err((submission, f)) = reads.send((submission, cleanup)) {
+        let res = if device
+            .poll(wgpu::PollType::Wait { submission_index: Some(submission), timeout: Some(timeout) })
+            .is_ok()
+        {
+            Ok(())
+        } else {
+            Err("wait for the AHardwareBuffer copy: read thread stopped".into())
+        };
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| f(res))).ok();
+    }
+}
