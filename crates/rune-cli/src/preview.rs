@@ -4,30 +4,8 @@
 //! story preview bundles with optional baseline comparison and on-demand standalone interactive
 //! story WASM activation.
 
-#[path = "../../rune/src/tooling/preview/assets.rs"]
-pub mod assets;
-#[path = "../../rune/src/tooling/preview/bundle.rs"]
-pub mod bundle;
 mod cli_args;
-#[path = "../../rune/src/tooling/preview/codec.rs"]
-pub mod codec;
-#[path = "../../rune/src/tooling/preview/diff.rs"]
-pub mod diff;
-#[path = "../../rune/src/tooling/preview/fs_safe.rs"]
-pub mod fs_safe;
 mod io;
-#[path = "../../rune/src/tooling/preview/manifest.rs"]
-pub mod manifest;
-#[path = "../../rune/src/tooling/preview/mode.rs"]
-pub mod mode;
-#[path = "../../rune/src/tooling/preview/render.rs"]
-pub mod render;
-#[path = "../../rune/src/tooling/preview/sanitize.rs"]
-pub mod sanitize;
-#[path = "../../rune/src/tooling/preview/script_summary.rs"]
-pub mod script_summary;
-#[path = "../../rune/src/tooling/preview/validate.rs"]
-pub mod validate;
 
 use std::path::{Path, PathBuf};
 
@@ -36,29 +14,33 @@ use serde_json::json;
 use crate::CliError;
 use crate::git_rev;
 
-pub use bundle::{
-    InteractiveInput, NamedBytes, PreviewBuildInput, RenderedBundle, ViewportInput, build_bundle,
-    load_manifest, parse_action_script_json, verify_bundle_assets, write_bundle,
-};
 pub use cli_args::PreviewArgs;
 pub(crate) use cli_args::{PREVIEW_HELP, parse_preview};
-pub use diff::split_exported_html;
-pub use fs_safe::ByteBudget;
 pub use io::build_html_export_flags;
 use io::{
     LoadedSide, acquire_head, ensure_safe_out_dir, load_interactive_dir, load_side_from_dir,
     read_action_script,
 };
-pub use manifest::{
+pub use rune_preview::bundle::{
+    InteractiveInput, NamedBytes, PreviewBuildInput, RenderedBundle, ViewportInput, build_bundle,
+    load_manifest, parse_action_script_json, verify_bundle_assets, write_bundle,
+};
+pub use rune_preview::diff::split_exported_html;
+pub use rune_preview::fs_safe::ByteBudget;
+pub use rune_preview::manifest::{
     ActionStep, AssetRole, FORMAT_ID, GitMetadata, HandoffMeasurement, MAX_ASSETS,
     MAX_MANIFEST_BYTES, MAX_SINGLE_ASSET_BYTES, MAX_TOTAL_BUNDLE_BYTES, MAX_VIEWPORTS,
     PreviewManifest, PreviewTheme, ScenarioMetadata, is_safe_relative_asset_path, sanitize_slug,
 };
-pub use mode::{
+pub use rune_preview::mode::{
     BrowserCapabilities, FallbackReason, PreviewEffect, PreviewEvent, PreviewMode,
     check_interactive_capabilities, step_preview_mode,
 };
-pub use render::format_bytes;
+pub use rune_preview::render::format_bytes;
+pub use rune_preview::{
+    assets, bundle, codec, diff, fs_safe, manifest, mode, render, sanitize, script_summary,
+    validate,
+};
 
 const DEFAULT_WIDTH_PX: u32 = 1024;
 const DEFAULT_HEIGHT_PX: u32 = 720;
@@ -678,5 +660,4 @@ fn print_build_summary(
 }
 
 #[cfg(test)]
-#[path = "preview_tests.rs"]
 mod tests;

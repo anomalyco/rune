@@ -2,9 +2,6 @@
 
 //! Versioned manifest schema, bounds validation, canonical security policy, and content-addressed
 //! hashing for fixture-backed static-first story preview bundles.
-//!
-//! Shared across `rune` and `rune-cli` via `#[path]`: must remain free of `crate::` imports
-//! (use only `std`, `blake3`, and `super::`).
 
 /// Current preview bundle manifest schema version.
 pub const SCHEMA_VERSION: u32 = 1;
@@ -261,7 +258,7 @@ pub fn is_safe_relative_asset_path(path: &str) -> bool {
 /// Snapshot frames inline their stylesheet under `style-src 'unsafe-inline'` so sandboxed
 /// opaque iframes render reliably on both `file://` and HTTP(S) and preserve rich-text/syntax
 /// `<span style="...">` highlights while keeping scripts completely disabled (`default-src 'none'`
-/// + `sandbox=""`). Recommended HTTP headers use `frame-ancestors 'self'` so same-origin
+/// and `sandbox=""`). Recommended HTTP headers use `frame-ancestors 'self'` so same-origin
 /// embedded sandboxed snapshot frames are permitted to load.
 pub fn canonical_security_policy(has_interactive: bool) -> SecurityPolicy {
     let frame_csp =

@@ -2,9 +2,6 @@
 
 //! Deterministic in-memory assembly, symlink-safe bounded disk serialization, and offline
 //! `blake3` integrity verification for story preview bundles.
-//!
-//! Shared across `rune` and `rune-cli` via `#[path]`: must remain free of `crate::` imports
-//! (use only `std`, `blake3`, `serde_json`, and `super::`).
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;

@@ -1,0 +1,16 @@
+[package]
+name = "rune-preview"
+version = "0.0.1"
+edition.workspace = true
+license.workspace = true
+description = "Fixture-backed, static-first story preview bundle manifest, sanitizer, renderer, diff engine, and content-addressed disk format for Rune."
+
+[dependencies]
+blake3 = { workspace = true }
+serde_json = { workspace = true }
+
+[target.'cfg(unix)'.dependencies]
+libc = { workspace = true }
+
+[lints]
+workspace = true

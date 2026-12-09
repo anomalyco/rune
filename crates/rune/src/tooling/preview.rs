@@ -12,31 +12,19 @@
 //! Zero runtime overhead in normal apps: none of these types live inside `App`, `Runtime`, or the
 //! per-frame hot path.
 
-pub mod assets;
-pub mod bundle;
-pub mod codec;
-pub mod diff;
-pub mod fs_safe;
-pub mod manifest;
-pub mod mode;
-pub mod render;
-pub mod sanitize;
-pub mod script_summary;
-pub mod validate;
-
 use std::collections::BTreeMap;
 use std::path::Path;
 
-pub use bundle::{
+pub use rune_preview::bundle::{
     InteractiveInput, NamedBytes, PreviewBuildInput, RenderedBundle, ViewportInput, build_bundle,
     load_manifest, parse_action_script_json, verify_bundle_assets, write_bundle,
 };
-pub use diff::{
+pub use rune_preview::diff::{
     ViewportDiffInput, compute_viewport_diff, count_html_elements, extract_visible_text_tokens,
     split_exported_html, strip_script_tags,
 };
-pub use fs_safe::ByteBudget;
-pub use manifest::{
+pub use rune_preview::fs_safe::ByteBudget;
+pub use rune_preview::manifest::{
     ActionStep, AssetRole, BundleDiffSummary, CapabilitiesSpec, FORMAT_ID, GitMetadata,
     HandoffMeasurement, HashedAsset, InteractiveSpec, JSPI_MIN_BROWSERS, MAX_ACTIONS,
     MAX_ASSET_DEPTH, MAX_ASSET_PATH_BYTES, MAX_ASSETS, MAX_MANIFEST_BYTES, MAX_NOTES,
@@ -47,15 +35,19 @@ pub use manifest::{
     is_safe_relative_asset_path, is_safe_relative_subpath, is_valid_blake3_hex,
     is_windows_reserved_device_name, sanitize_slug,
 };
-pub use mode::{
+pub use rune_preview::mode::{
     BrowserCapabilities, FallbackReason, PreviewEffect, PreviewEvent, PreviewMode,
     check_interactive_capabilities, step_preview_mode,
 };
-pub use render::{
+pub use rune_preview::render::{
     build_security_policy, escape_html, format_bytes, render_chrome_css, render_index_html,
     render_interactive_loader_js, render_snapshot_frame_html,
 };
-pub use sanitize::{escape_style_text, sanitize_html_fragment, validate_svg_still};
+pub use rune_preview::sanitize::{escape_style_text, sanitize_html_fragment, validate_svg_still};
+pub use rune_preview::{
+    assets, bundle, codec, diff, fs_safe, manifest, mode, render, sanitize, script_summary,
+    validate,
+};
 
 /// Base stylesheet matching `tooling::html`'s `DEFAULT_TEMPLATE` so direct `capture_app` exports
 /// render identically to `--html` CLI exports.

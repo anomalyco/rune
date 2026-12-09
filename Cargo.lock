@@ -4395,6 +4395,7 @@ dependencies = [
  "rune-media",
  "rune-motion",
  "rune-paint",
+ "rune-preview",
  "rune-spell",
  "rune-staging",
  "rune-taffy",
@@ -4436,6 +4437,7 @@ dependencies = [
  "blake3",
  "libc",
  "quote",
+ "rune-preview",
  "serde_json",
  "syn 2.0.119",
  "toml_edit",
@@ -4733,6 +4735,15 @@ dependencies = [
  "procwatch",
  "rune",
  "rune-perf",
+]
+
+[[package]]
+name = "rune-preview"
+version = "0.0.1"
+dependencies = [
+ "blake3",
+ "libc",
+ "serde_json",
 ]
 
 [[package]]
