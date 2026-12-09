@@ -118,7 +118,7 @@ impl CompletionState {
             return;
         }
         if self.callbacks.len() >= MAX_PENDING_COMPLETIONS {
-            self.callbacks.remove(0);
+            drop(self.callbacks.remove(0));
         }
         self.callbacks.push((token, f));
     }
