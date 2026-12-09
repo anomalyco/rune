@@ -262,6 +262,7 @@ impl std::ops::DerefMut for TextCold {
 pub(crate) struct TextRare {
     pub(crate) source: Option<Box<crate::text::CaseSource>>,
     pub(crate) live: Option<crate::LiveText>,
+    pub(crate) live_reflow: bool,
     #[cfg(debug_assertions)]
     pub(crate) live_source: Option<&'static std::panic::Location<'static>>,
     pub(crate) positioned: Option<crate::text::PositionedText>,
@@ -345,7 +346,7 @@ impl Empty for TextCold {
 
 impl Empty for TextRare {
     const EMPTY: &'static Self = &TextRare {
-        source: None, live: None,
+        source: None, live: None, live_reflow: false,
         #[cfg(debug_assertions)]
         live_source: None,
         positioned: None, links: Vec::new(), helps: Vec::new(),

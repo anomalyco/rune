@@ -111,11 +111,38 @@ impl El {
     /// caption.set("Live caption that wraps and elides inside the box");
     /// ```
     #[cfg_attr(debug_assertions, track_caller)]
-    pub fn live_text(mut self, value: &crate::LiveText) -> Self {
+    pub fn live_text(self, value: &crate::LiveText) -> Self {
+        self.bind_live_text(value, false)
+    }
+    /// Like [`El::live_text`], and each change whose measured size or first-line baseline differs
+    /// re-measures this element in place: layout runs again without calling `view`, and any rects
+    /// that move animate on their layout spring (as in an animated commit). Use
+    /// [`LiveText::set_instant`](crate::LiveText::set_instant), [`El::instant_changes`], or
+    /// Reduce Motion to land in one frame.
+    ///
+    /// Unwrapped updates whose measured width, height, and baseline are unchanged (such as
+    /// tabular-digit ticks), and elements with definite pixel width and height outside a baseline
+    /// row, stay on the zero-layout fast path. Wrapped text ([`El::wrap`], [`El::max_lines`])
+    /// reflows its height and moves siblings automatically. Incompatible elements degrade with
+    /// the same debug warning as [`El::live_text`].
+    ///
+    /// ```no_run
+    /// # use rune::{LiveText, row, text};
+    /// let status = LiveText::new("Idle");
+    /// let pill = row().px(10.0).child(text("Idle").live_text_reflow(&status));
+    /// status.set("Agent inspecting");
+    /// ```
+    #[cfg_attr(debug_assertions, track_caller)]
+    pub fn live_text_reflow(self, value: &crate::LiveText) -> Self {
+        self.bind_live_text(value, true)
+    }
+    #[cfg_attr(debug_assertions, track_caller)]
+    fn bind_live_text(mut self, value: &crate::LiveText, reflow: bool) -> Self {
         if self.cold.input.is_none()
             && let Some(spec) = &mut self.text
         {
             spec.cold.live = Some(value.clone());
+            spec.cold.live_reflow = reflow;
             #[cfg(debug_assertions)]
             {
                 spec.cold.live_source = Some(std::panic::Location::caller());

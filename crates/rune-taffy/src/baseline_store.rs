@@ -85,6 +85,7 @@ pub struct BaselineLayoutStore {
     child_scratch: Vec<u32>,
     last_root: Option<NodeId>,
     peak_nodes: usize,
+    last_computed: usize,
 }
 
 impl Default for BaselineLayoutStore {
@@ -111,6 +112,7 @@ impl BaselineLayoutStore {
             child_scratch: Vec::with_capacity(64),
             last_root: None,
             peak_nodes: 0,
+            last_computed: 0,
         }
     }
 
@@ -367,18 +369,36 @@ impl BaselineLayoutStore {
         }
     }
 
+    #[inline]
+    pub fn last_computed_nodes(&self) -> usize {
+        self.last_computed
+    }
+
+    #[inline]
+    pub const fn supports_subtree_layout(&self) -> bool {
+        false
+    }
+
     pub fn compute_layout<F>(&mut self, root: SlotId, available_space: Size<AvailableSpace>, mut measure_leaf: F)
     where
         F: FnMut(LayoutInput, Option<usize>, &CompactStyle) -> LayoutOutput,
     {
         let root_id = self.slots[root.0 as usize].as_ref().unwrap().taffy_id;
         self.last_root = Some(root_id);
+        self.last_computed = self.by_key.len();
         self.tree
             .compute_layout_with_measure(root_id, available_space, |inputs, _id, ctx, style| {
                 let cs = CompactStyle::from_style(style.clone());
                 measure_leaf(inputs, ctx.copied(), &cs)
             })
             .unwrap();
+    }
+
+    pub fn compute_subtree_layout<F>(&mut self, subroot: SlotId, available_space: Size<AvailableSpace>, measure_leaf: F)
+    where
+        F: FnMut(LayoutInput, Option<usize>, &CompactStyle) -> LayoutOutput,
+    {
+        self.compute_layout(subroot, available_space, measure_leaf);
     }
 
     pub fn storage_stats(&self) -> StorageStats {

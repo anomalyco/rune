@@ -254,8 +254,36 @@ pub(in crate::runtime) fn compute_layout_with_trailing(
     scale: f32,
     trailing_sizes: &[(usize, [f32; 2])],
 ) {
+    compute_layout_inner(taffy, root, room, false, nodes, text, scale, trailing_sizes);
+}
+
+/// Like [`compute_layout_with_trailing`], rooted at an interior definite-sized ancestor
+/// preserving its parent-space origin.
+pub(in crate::runtime) fn compute_subtree_layout_with_trailing(
+    taffy: &mut LayoutEngine,
+    subroot: SlotId,
+    room: Size<AvailableSpace>,
+    nodes: &[Node],
+    text: &mut TextSystem,
+    scale: f32,
+    trailing_sizes: &[(usize, [f32; 2])],
+) {
+    compute_layout_inner(taffy, subroot, room, true, nodes, text, scale, trailing_sizes);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn compute_layout_inner(
+    taffy: &mut LayoutEngine,
+    root: SlotId,
+    room: Size<AvailableSpace>,
+    subtree: bool,
+    nodes: &[Node],
+    text: &mut TextSystem,
+    scale: f32,
+    trailing_sizes: &[(usize, [f32; 2])],
+) {
     text.forget_diff();
-    taffy.compute_layout(root, room, |inputs, ctx, style| {
+    let measure = |inputs: taffy::tree::LayoutInput, ctx: Option<usize>, style: &CompactStyle| {
         let want_baseline = inputs.run_mode == taffy::tree::RunMode::PerformLayout;
         let mut leaf_baseline: Option<(f32, f32)> = None;
         let mut out = rune_taffy::compute_leaf_layout(inputs, style, |known, avail| {
@@ -296,7 +324,7 @@ pub(in crate::runtime) fn compute_layout_with_trailing(
                     };
                 }
             }
-            let live_ph = if spec.cold.live.is_some() {
+            let live_ph = if spec.cold.live.is_some() && !spec.cold.live_reflow {
                 nodes[i].cold.get().and_then(|c| c.live_placeholder.as_deref())
             } else {
                 None
@@ -438,7 +466,12 @@ pub(in crate::runtime) fn compute_layout_with_trailing(
             }
         }
         out
-    });
+    };
+    if subtree {
+        taffy.compute_subtree_layout(root, room, measure);
+    } else {
+        taffy.compute_layout(root, room, measure);
+    }
 }
 
 /// Resolved `(top, bottom)` padding + border inset in points for a leaf node, matching

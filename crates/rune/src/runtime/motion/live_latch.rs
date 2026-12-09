@@ -296,10 +296,13 @@ impl timer_wake::FrameState {
         if !self.live.latch_begin(pending, !self.live_subscriptions.is_empty()) { return false; }
         let mut active = false;
         let mut text_changed = false;
+        let exiting_any = !scene.exiting().is_empty();
         for &i in live {
             let mut layout_text_in_place = false;
+            let mut deferred_reflow = false;
             let mut node_text_changed = false;
             let mut has_inline_boxes = false;
+            let is_fixed_box = fixed_taffy_box(taffy, nodes, i);
             {
                 let node = &mut nodes[i];
                 if let Some(spec) = &mut node.text
@@ -307,50 +310,93 @@ impl timer_wake::FrameState {
                 {
                     let cold = &mut *node.cold;
                     let seen = &mut cold.live_text_seen;
-                    if let Some(live_text) = live.read(seen) && spec.source_text() != &*live_text {
-                        if cold.live_placeholder.is_none() {
-                            let (single_line_size, single_line_baseline) = (!spec.wrap && cold.elided.is_none())
-                                .then(|| {
-                                    let TextLayout::Single(l) = node.text_layout.as_ref()? else { return None };
-                                    Some((
+                    if let Some((live_text, instant)) = live.read_mode(seen) {
+                        let can_reflow = spec.cold.live_reflow
+                            && scene.contains(node.id)
+                            && !(exiting_any && matches!(scene.phase(node.id), Some(PresencePhase::Exiting { .. })));
+                        if spec.source_text() != &*live_text {
+                            if !spec.cold.live_reflow && cold.live_placeholder.is_none() {
+                                let (single_line_size, single_line_baseline) = (!spec.wrap && cold.elided.is_none())
+                                    .then(|| {
+                                        let TextLayout::Single(l) = node.text_layout.as_ref()? else { return None };
                                         Some((
-                                            scale.to_bits(),
-                                            node.text_epoch,
-                                            super::super::commit::text_layout::text_width(l.full_width()) / scale,
-                                            super::super::commit::text_layout::clamped_height(l, spec, scale) / scale,
-                                        )),
-                                        l.get(0).map(|line| line.metrics().baseline / scale).filter(|b| b.is_finite()),
-                                    ))
-                                })
-                                .flatten()
-                                .unwrap_or((None, None));
-                            cold.live_placeholder = Some(Box::new(crate::runtime::types::LivePlaceholder {
-                                content: spec.content.clone(),
-                                shape: spec.shape(),
-                                inline_boxes: spec.cold.inline_boxes.clone(),
-                                single_line_size,
-                                single_line_baseline,
-                            }));
-                        }
-                        spec.replace_content(live_text.to_string());
-                        spec.remap_inline_boxes_for_live();
-                        spec.apply_case();
-                        node_text_changed = true;
-                        has_inline_boxes = !spec.cold.inline_boxes.is_empty();
-                        if !spec.wrap && !spec.truncate && spec.max_lines == 0 && !has_inline_boxes && spec.cold.font_features.is_empty() && spec.cold.mono_tab_columns == crate::text::DEFAULT_MONO_TAB_COLUMNS && spec.cold.line_height_mode == crate::text::LineHeightMode::Relative {
-                            let tabular_ok = spec.cold.text_indent == 0.0 && spec.cold.hanging_indent.is_none() && spec.cold.line_layouts.is_empty()
-                                && spec.dir() != crate::text::TextDir::Fixed(crate::el::Flow::Rtl);
-                            if tabular_ok {
-                                let layout = text.layout_live_tabular_into(&spec.content, spec.style, scale, &mut cold.tabular_layout);
-                                node.text_layout = Some(TextLayout::Single(layout));
+                                            Some((
+                                                scale.to_bits(),
+                                                node.text_epoch,
+                                                super::super::commit::text_layout::text_width(l.full_width()) / scale,
+                                                super::super::commit::text_layout::clamped_height(l, spec, scale) / scale,
+                                            )),
+                                            l.get(0).map(|line| line.metrics().baseline / scale).filter(|b| b.is_finite()),
+                                        ))
+                                    })
+                                    .flatten()
+                                    .unwrap_or((None, None));
+                                cold.live_placeholder = Some(Box::new(crate::runtime::types::LivePlaceholder {
+                                    content: spec.content.clone(),
+                                    shape: spec.shape(),
+                                    inline_boxes: spec.cold.inline_boxes.clone(),
+                                    single_line_size,
+                                    single_line_baseline,
+                                }));
+                            }
+                            let cur_epoch = text.text_epoch();
+                            let old_metrics = (can_reflow && !is_fixed_box && node.text_epoch == cur_epoch && cold.elided.is_none())
+                                .then(|| single_line_metrics(node.text_layout.as_ref(), spec, scale))
+                                .flatten();
+                            spec.replace_content(live_text.to_string());
+                            spec.remap_inline_boxes_for_live();
+                            spec.apply_case();
+                            node_text_changed = true;
+                            has_inline_boxes = !spec.cold.inline_boxes.is_empty();
+                            let plain_single = !spec.wrap && !spec.truncate && spec.max_lines == 0 && !has_inline_boxes && spec.cold.font_features.is_empty() && spec.cold.mono_tab_columns == crate::text::DEFAULT_MONO_TAB_COLUMNS && spec.cold.line_height_mode == crate::text::LineHeightMode::Relative;
+                            if plain_single {
+                                let tabular_ok = spec.cold.text_indent == 0.0 && spec.cold.hanging_indent.is_none() && spec.cold.line_layouts.is_empty()
+                                    && spec.dir() != crate::text::TextDir::Fixed(crate::el::Flow::Rtl);
+                                if tabular_ok {
+                                    let layout = text.layout_live_tabular_into(&spec.content, spec.style, scale, &mut cold.tabular_layout);
+                                    node.text_layout = Some(TextLayout::Single(layout));
+                                } else {
+                                    cold.tabular_layout = None;
+                                    node.text_layout = Some(TextLayout::Single(text.layout_live(&spec.content, spec.style, scale)));
+                                }
+                                node.text_epoch = text.text_epoch();
+                                if can_reflow && !is_fixed_box {
+                                    let new_metrics = single_line_metrics(node.text_layout.as_ref(), spec, scale);
+                                    if old_metrics.is_none() || old_metrics != new_metrics {
+                                        self.live_text_reflows.push(super::super::commit::live_size::LiveTextReflow {
+                                            id: node.id,
+                                            instant,
+                                            snap_only: false,
+                                        });
+                                    } else if instant && scene.store().running() {
+                                        self.live_text_reflows.push(super::super::commit::live_size::LiveTextReflow {
+                                            id: node.id,
+                                            instant: true,
+                                            snap_only: true,
+                                        });
+                                    }
+                                }
+                            } else if can_reflow && !is_fixed_box {
+                                // Defer re-wrapping/elision until after Taffy assigns the new box width.
+                                cold.tabular_layout = None;
+                                cold.elided = None;
+                                node.text_layout = None;
+                                deferred_reflow = true;
+                                self.live_text_reflows.push(super::super::commit::live_size::LiveTextReflow {
+                                    id: node.id,
+                                    instant,
+                                    snap_only: false,
+                                });
                             } else {
                                 cold.tabular_layout = None;
-                                node.text_layout = Some(TextLayout::Single(text.layout_live(&spec.content, spec.style, scale)));
+                                layout_text_in_place = true;
                             }
-                            node.text_epoch = text.text_epoch();
-                        } else {
-                            cold.tabular_layout = None;
-                            layout_text_in_place = true;
+                        } else if can_reflow && instant && scene.store().running() {
+                            self.live_text_reflows.push(super::super::commit::live_size::LiveTextReflow {
+                                id: node.id,
+                                instant: true,
+                                snap_only: true,
+                            });
                         }
                     }
                 }
@@ -364,7 +410,7 @@ impl timer_wake::FrameState {
                     super::super::commit::relayout::lay_out_live_text_in_place(text, node, scale);
                 }
             }
-            if node_text_changed && has_inline_boxes {
+            if node_text_changed && has_inline_boxes && !deferred_reflow {
                 super::super::commit::inline::place_inline_children_live(taffy, text, nodes, scene, i, scale);
             }
             let node = &mut nodes[i];
@@ -556,6 +602,39 @@ impl timer_wake::FrameState {
         }
         self.live.latch_end(active)
     }
+}
+
+/// Unwrapped `(width_bits, height_bits, baseline_bits)` for comparing single-line `live_text_reflow`
+/// updates so same-box ticks stay on the zero-layout fast path.
+#[inline]
+fn single_line_metrics(
+    layout: Option<&TextLayout>,
+    spec: &TextSpec,
+    scale: f32,
+) -> Option<(u32, u32, Option<u32>)> {
+    let TextLayout::Single(l) = layout? else { return None };
+    let w = super::super::commit::text_layout::text_width(l.full_width()) / scale;
+    let h = super::super::commit::text_layout::clamped_height(l, spec, scale) / scale;
+    let b = l.get(0).map(|line| line.metrics().baseline / scale).filter(|b| b.is_finite());
+    Some((w.to_bits(), h.to_bits(), b.map(f32::to_bits)))
+}
+
+/// True when `nodes[i]` has definite pixel width and height and sits outside baseline alignment,
+/// so changing its text cannot alter Taffy geometry or sibling positions.
+#[inline]
+fn fixed_taffy_box(taffy: &LayoutEngine, nodes: &[Node], i: usize) -> bool {
+    let st = taffy.style(nodes[i].taffy);
+    let sz = st.size();
+    if !super::super::commit::live_size::is_fixed_length(sz.width)
+        || !super::super::commit::live_size::is_fixed_length(sz.height)
+        || st.aspect_ratio().is_some()
+        || st.align_self() == Some(taffy::style::AlignSelf::BASELINE)
+    {
+        return false;
+    }
+    nodes[i]
+        .parent
+        .is_none_or(|p| taffy::style::FlexboxContainerStyle::align_items(taffy.style(nodes[p].taffy)) != taffy::style::AlignItems::BASELINE)
 }
 
 impl RuntimeCore {

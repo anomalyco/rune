@@ -95,7 +95,7 @@ fn same_text_rare(a: &crate::cold::Cold<crate::el::TextRare>, b: &crate::cold::C
         return a.live.is_none() && a.advance_in.is_none();
     }
     let crate::el::TextRare {
-        source, live,
+        source, live, live_reflow,
         #[cfg(debug_assertions)]
         live_source: _,
         positioned, links, helps, on_link, on_link_secondary, on_link_hover, advance_in,
@@ -110,6 +110,7 @@ fn same_text_rare(a: &crate::cold::Cold<crate::el::TextRare>, b: &crate::cold::C
     // LiveText and run-measured cells never preserve epochs across rebuilds.
     opt_box_eq(&a.source, source)
         && a.live.is_none() && live.is_none()
+        && a.live_reflow == *live_reflow
         && a.advance_in.is_none() && advance_in.is_none()
         && match (&a.positioned, positioned) {
             (None, None) => true,

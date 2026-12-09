@@ -98,6 +98,10 @@ impl RuntimeCore {
             *animating = true;
             *sources |= AnimSource::LIVE;
         }
+        if res.relaid_out && self.scene.store().running() && self.scene.store().waiting_until().is_none() {
+            *animating = true;
+            *sources |= AnimSource::TRACKS;
+        }
         res.relaid_out || res.needs_virtual_commit
     }
 
