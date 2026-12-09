@@ -6,9 +6,9 @@ use crate::rewind::Rewind;
 use crate::runtime::{Cx, Env, Runtime};
 use crate::{PhysicalKeyCode, PointerButton};
 
-struct SampleState {
-    y: f32,
-    extra: bool,
+pub(super) struct SampleState {
+    pub(super) y: f32,
+    pub(super) extra: bool,
     secret: &'static str,
     rewind: Rewind,
 }
@@ -53,7 +53,7 @@ fn sample_view(s: &SampleState, _: &mut Cx<SampleState>) -> El {
     root
 }
 
-fn make_runtime(privacy_safe_rewind: bool) -> Runtime<SampleState> {
+pub(super) fn make_runtime(privacy_safe_rewind: bool) -> Runtime<SampleState> {
     let rewind = if privacy_safe_rewind {
         Rewind::new_privacy_safe()
     } else {
@@ -129,7 +129,7 @@ fn runecap_roundtrip_preserves_observations_and_checksum() {
 
 #[test]
 fn privacy_by_default_excludes_text_dynamic_keys_secure_and_ime_at_ingestion() {
-    let mut rt = make_runtime(true);
+    let rt = make_runtime(true);
     let mut recorder = CaptureRecorder::default();
 
     // Feed sensitive pre-routing IME and keyboard events: both must be dropped immediately.
@@ -614,16 +614,7 @@ fn runecap_scrubs_timeline_name_on_secure_transition_and_stale_clip() {
         ..Default::default()
     };
 
-    let sem_only = prepare_runecap_core(
-        rt.core(),
-        None,
-        None,
-        None,
-        None,
-        None,
-        2,
-        &allow_opts,
-    );
+    let sem_only = prepare_runecap_core(rt.core(), None, None, None, None, None, 2, &allow_opts);
     let base_omitted = sem_only.privacy.omitted.unmarked_keys;
     assert!(base_omitted >= 2);
 
