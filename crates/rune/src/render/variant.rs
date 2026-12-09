@@ -53,9 +53,29 @@ fn fs(i: Out) -> DualOut {
 }
 "#;
 
-/// The kinds the frame pass has a pipeline of its own for (`KIND_RECT`, `KIND_SHADOW`, `KIND_GLYPH`):
+/// The kinds with precompiled DX12 fragments (`KIND_RECT`, `KIND_SHADOW`, `KIND_GLYPH`):
 /// what most of a frame's fragments draw.
 pub(crate) const PINNED: [u32; 3] = [Kind::Rect.as_u32(), Kind::Shadow.as_u32(), Kind::Glyph.as_u32()];
+
+/// Runtime pinned pipeline slots stored in `Renderer::pinned`:
+/// `0` = Rect, `1` = Shadow, `2` = Glyph, `3` = Image (general), `4` = Image (fast path).
+pub(super) const PINNED_SLOTS: usize = 5;
+pub(super) const PINNED_SLOT_RECT: usize = 0;
+pub(super) const PINNED_SLOT_SHADOW: usize = 1;
+pub(super) const PINNED_SLOT_GLYPH: usize = 2;
+pub(super) const PINNED_SLOT_IMAGE: usize = 3;
+pub(super) const PINNED_SLOT_IMAGE_FAST: usize = 4;
+
+/// Specialized fast-path `Kind::Image` WGSL (`src/shaders/image_fast.wgsl`).
+#[cfg(any(target_os = "android", target_os = "linux", test))]
+pub(crate) fn image_fast_wgsl() -> &'static str { super::uber_wgsl::IMAGE_FAST }
+
+/// Whether Vulkan pinned pipelines compile asynchronously for this adapter (hardware Vulkan on
+/// Android/Linux backed by `wgpu::PipelineCache`; skipped on CPU rasterizers and non-Vulkan).
+#[cfg_attr(not(any(target_os = "android", target_os = "linux", test)), allow(dead_code))]
+pub(super) const fn should_build_vulkan_pinned(backend: wgpu::Backend, device_type: wgpu::DeviceType) -> bool {
+    matches!(backend, wgpu::Backend::Vulkan) && !matches!(device_type, wgpu::DeviceType::Cpu)
+}
 
 /// shader.wgsl's marker for the kind a fragment draws: -1, every kind.
 const PINNED_OFF: &str = shader_consts::PINNED_KIND_OFF_DECL;
@@ -639,6 +659,27 @@ impl Renderer {
                 return;
             }
         }
+        #[cfg(any(target_os = "android", target_os = "linux"))]
+        if matches!(self.uber, Uber::Windfoil { .. }) && self.vertex_entry == "vs"
+            && should_build_vulkan_pinned(device.adapter_info().backend, device.adapter_info().device_type)
+        {
+            let device_cache = super::pipelines::cache::for_device(device);
+            if let Some(cached) = device_cache.as_ref().and_then(|c| c.get_pinned(self.format, false)) {
+                self.pinned = Some(cached);
+                return;
+            }
+            let (sent, done) = std::sync::mpsc::channel();
+            let (device, layout, format) = (device.clone(), self.layout.clone(), self.format);
+            if std::thread::Builder::new().name("rune-pinned-pipelines".into()).spawn(move || {
+                let pinned = make_pinned_vulkan(&device, &layout, format);
+                if !pinned.is_empty() && let Some(c) = &device_cache { c.put_pinned(format, false, pinned.clone()); }
+                super::pipelines::cache::flush_pipeline_cache_async(&device);
+                sent.send(pinned).ok();
+            }).is_ok() {
+                self.pinned_building = Some((format, done));
+                return;
+            }
+        }
         let _ = device;
         self.pinned = Some(Vec::new());
     }
@@ -735,5 +776,20 @@ fn make_pinned(device: &wgpu::Device, layout: &wgpu::PipelineLayout, format: wgp
         let old: usize = PINNED.iter().filter_map(|&kind| super::pinned_wgsl_blake3(kind)).map(|h| h.len()).sum();
         eprintln!("rune-warm pinned pipelines: {:.0} us to make {} of 3 on their thread (the run-time check they replace: {:.0} us, {old} hex)", made.as_secs_f64() * 1e6, pinned.iter().filter(|p| p.is_some()).count(), checked.elapsed().as_secs_f64() * 1e6);
     }
+    if pinned.iter().any(Option::is_some) { pinned } else { Vec::new() }
+}
+
+/// Builds the Vulkan pinned pipelines (`Rect`, `Shadow`, `Glyph`, `Image`, `image_fast.wgsl`)
+/// on a background thread using `wgpu::PipelineCache`.
+#[cfg(any(target_os = "android", target_os = "linux"))]
+fn make_pinned_vulkan(device: &wgpu::Device, layout: &wgpu::PipelineLayout, format: wgpu::TextureFormat) -> Vec<Option<wgpu::RenderPipeline>> {
+    let slot = |wgsl: &str, label: &str| compile(device, wgsl, |s| Renderer::pipeline_with(device, layout, s, format, "vs", label, super::blend_state(Blend::SourceOver))).ok().map(|(_, p)| p);
+    let pinned = vec![
+        pinned_wgsl(Kind::Rect.as_u32()).and_then(|w| slot(&w, "uber pinned rect")),
+        pinned_wgsl(Kind::Shadow.as_u32()).and_then(|w| slot(&w, "uber pinned shadow")),
+        pinned_wgsl(Kind::Glyph.as_u32()).and_then(|w| slot(&w, "uber pinned glyph")),
+        pinned_wgsl(Kind::Image.as_u32()).and_then(|w| slot(&w, "uber pinned image")),
+        slot(image_fast_wgsl(), "uber pinned image fast"),
+    ];
     if pinned.iter().any(Option::is_some) { pinned } else { Vec::new() }
 }

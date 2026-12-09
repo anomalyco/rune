@@ -311,9 +311,11 @@ impl Renderer {
                 let is_split = emit_span_draws(&self.kinds, vis, pinned_ready, is_lcd_pass, force_split, |run, slot| {
                     let pipeline = match (pinned_slice, slot) {
                         (None, _) => frame_pipeline,
-                        (Some(p), RunPipeline::PinnedRect) => p.first().and_then(Option::as_ref).unwrap_or(&self.pipeline),
-                        (Some(p), RunPipeline::PinnedShadow) => p.get(1).and_then(Option::as_ref).unwrap_or(&self.pipeline),
-                        (Some(p), RunPipeline::PinnedGlyph) => p.get(2).and_then(Option::as_ref).unwrap_or(&self.pipeline),
+                        (Some(p), RunPipeline::PinnedRect) => p.get(variant::PINNED_SLOT_RECT).and_then(Option::as_ref).unwrap_or(&self.pipeline),
+                        (Some(p), RunPipeline::PinnedShadow) => p.get(variant::PINNED_SLOT_SHADOW).and_then(Option::as_ref).unwrap_or(&self.pipeline),
+                        (Some(p), RunPipeline::PinnedGlyph) => p.get(variant::PINNED_SLOT_GLYPH).and_then(Option::as_ref).unwrap_or(&self.pipeline),
+                        (Some(p), RunPipeline::PinnedImage) => p.get(variant::PINNED_SLOT_IMAGE).and_then(Option::as_ref).unwrap_or(&self.pipeline),
+                        (Some(p), RunPipeline::PinnedImageFast) => p.get(variant::PINNED_SLOT_IMAGE_FAST).and_then(Option::as_ref).unwrap_or(&self.pipeline),
                         (Some(_), RunPipeline::General) => &self.pipeline,
                         (Some(_), RunPipeline::Lcd) => lcd_pipeline.unwrap_or(frame_pipeline),
                     };
@@ -423,9 +425,18 @@ impl Renderer {
     }
 }
 
-/// Most runs a span is split into (`few_pipeline_runs`), and fewest instances a run has on average.
+/// Most runs a non-image span is split into (`few_pipeline_runs`), and fewest instances a run
+/// has on average.
 pub(super) const MAX_RUNS: usize = 64;
 pub(super) const MIN_RUN: usize = 8;
+/// Upper bound on runs when a span contains large pinned-image tiles (e.g. a photo waterfall with
+/// per-tile card backgrounds and overlay pills/labels), and the run budget per large tile.
+pub(super) const MAX_IMAGE_SPAN_RUNS: usize = 192;
+pub(super) const IMAGE_RUN_BUDGET: usize = 6;
+/// Minimum device-pixel area (`64 × 64 px`) for a `Kind::Image` instance to qualify as a
+/// fill-rate-heavy tile (excludes tiny inline emoji/icons interleaved with text).
+pub(super) const LARGE_IMAGE_MIN_AREA: f32 = 4096.0;
+const MAX_FAST_IMAGE_UV: f32 = 1_048_576.0;
 
 /// Per-instance pipeline-selection key recorded during batching (`Renderer::batch`).
 ///
@@ -433,9 +444,9 @@ pub(super) const MIN_RUN: usize = 8;
 #[repr(u8)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum RunKind {
-    /// `Kind::Rect` (`variant::PINNED[0]`).
+    /// `Kind::Rect` (`variant::PINNED_SLOT_RECT`).
     Rect,
-    /// `Kind::Shadow` (`variant::PINNED[1]`).
+    /// `Kind::Shadow` (`variant::PINNED_SLOT_SHADOW`).
     Shadow,
     /// `Kind::Glyph` leaving `lcd_cov.w == 0.0` (grayscale/filtered/rotated atlas masks and
     /// non-RGB outline glyphs): safe on the single-source pinned glyph pipeline in an LCD frame.
@@ -443,6 +454,15 @@ pub(super) enum RunKind {
     /// `Kind::Glyph` writing `lcd_cov` (`lcd_mask` or `OUTLINE_MODE_RGB` outline): requires the
     /// dual-source LCD pipeline when `lcd_frame` is active; uses pinned glyph otherwise.
     LcdGlyph,
+    /// Small (`< LARGE_IMAGE_MIN_AREA`) `Kind::Image` eligible for `image_fast.wgsl`.
+    FastImage,
+    /// Large (`>= LARGE_IMAGE_MIN_AREA`) `Kind::Image` eligible for `image_fast.wgsl`.
+    FastImageLarge,
+    /// Small general `Kind::Image` (Display P3, continuous corners, nearest, straight-alpha, wrap,
+    /// or soft clip fade): routes to `PINNED_SLOT_IMAGE` when built.
+    Image,
+    /// Large (`>= LARGE_IMAGE_MIN_AREA`) general `Kind::Image`.
+    ImageLarge,
     /// Any other known non-glyph `Kind` (never writes `lcd_cov`): uses single-source `self.pipeline`.
     Other,
     /// Unrecognised / non-integer `params[1]`: conservatively routes to the pass's fallback pipeline
@@ -457,6 +477,8 @@ pub(super) enum RunPipeline {
     PinnedRect,
     PinnedShadow,
     PinnedGlyph,
+    PinnedImage,
+    PinnedImageFast,
     General,
     Lcd,
 }
@@ -469,6 +491,66 @@ const _: () = {
             && variant::PINNED[2] == Kind::Glyph.as_u32()
     );
 };
+
+/// Whether `inst` is a clamped, premultiplied, linear-filtered sRGB `Kind::Image` with
+/// non-negative (circular or square) corners, positive finite dimensions, no soft clip fade
+/// (`fade[0..3] == 0`), and absent or non-negative circular clip radii (`fade[3]`) — eligible
+/// for the specialized `image_fast.wgsl` pipeline.
+#[inline]
+pub(super) fn is_fast_image(inst: &Instance) -> bool {
+    if inst.kind() != Some(Kind::Image) {
+        return false;
+    }
+    let flags_f = inst.params[2];
+    let wrap_f = inst.params[3];
+    if !flags_f.is_finite() || !wrap_f.is_finite() || flags_f < 0.0 || wrap_f < 0.0 {
+        return false;
+    }
+    if (flags_f + 0.5) as u32 != shader_consts::IMAGE_FLAG_PREMULTIPLIED {
+        return false;
+    }
+    if (wrap_f + 0.5) as u32 > 1 {
+        return false;
+    }
+    if inst.fade[0] != 0 || inst.fade[1] != 0 || inst.fade[2] != 0 {
+        return false;
+    }
+    if !(inst.rect[0].is_finite()
+        && inst.rect[1].is_finite()
+        && inst.rect[2].is_finite()
+        && inst.rect[3].is_finite()
+        && inst.rect[2] > 0.0
+        && inst.rect[3] > 0.0)
+    {
+        return false;
+    }
+    if !inst.radii.iter().all(|&r| r.is_finite() && r >= 0.0) {
+        return false;
+    }
+    if !inst.uv.iter().all(|v| (0.0..=MAX_FAST_IMAGE_UV).contains(v)) {
+        return false;
+    }
+    if !inst.clip.iter().all(|v| v.is_finite()) {
+        return false;
+    }
+    if inst.fade[3] != 0 {
+        let cw = inst.clip[2] - inst.clip[0];
+        let ch = inst.clip[3] - inst.clip[1];
+        if !(cw.is_finite() && ch.is_finite() && cw > 0.0 && ch > 0.0) {
+            return false;
+        }
+        if !super::unpack_clip_radii(inst.fade[3]).iter().all(|&r| r.is_finite() && r >= 0.0) {
+            return false;
+        }
+    }
+    inst.fill[3].is_finite() && inst.fill[3] >= 0.0
+}
+
+#[inline]
+fn is_large_image(inst: &Instance) -> bool {
+    let (w, h) = (inst.rect[2], inst.rect[3]);
+    w.is_finite() && h.is_finite() && w > 0.0 && h > 0.0 && w * h >= LARGE_IMAGE_MIN_AREA
+}
 
 impl RunKind {
     /// Classifies an instance for pinned vs dual-source pipeline dispatch.
@@ -483,12 +565,20 @@ impl RunKind {
             Some(Kind::Glyph) => {
                 if instance.is_lcd_glyph() { Self::LcdGlyph } else { Self::GrayGlyph }
             }
+            Some(Kind::Image) => {
+                let large = is_large_image(instance);
+                match (is_fast_image(instance), large) {
+                    (true, true) => Self::FastImageLarge,
+                    (true, false) => Self::FastImage,
+                    (false, true) => Self::ImageLarge,
+                    (false, false) => Self::Image,
+                }
+            }
             Some(
                 Kind::Inset
                 | Kind::Gradient
                 | Kind::Segment
                 | Kind::Triangle
-                | Kind::Image
                 | Kind::Layer
                 | Kind::LayerEnd
                 | Kind::Dashed
@@ -502,22 +592,49 @@ impl RunKind {
 
     /// Maps this instance class to its pipeline slot for the active frame pass.
     #[inline]
-    pub(super) const fn pipeline(self, pinned: [bool; 3], lcd_pass: bool) -> RunPipeline {
+    pub(super) const fn pipeline(self, pinned: [bool; variant::PINNED_SLOTS], lcd_pass: bool) -> RunPipeline {
         match self {
-            Self::Rect => if pinned[0] { RunPipeline::PinnedRect } else { RunPipeline::General },
-            Self::Shadow => if pinned[1] { RunPipeline::PinnedShadow } else { RunPipeline::General },
-            Self::GrayGlyph => if pinned[2] { RunPipeline::PinnedGlyph } else { RunPipeline::General },
+            Self::Rect => if pinned[variant::PINNED_SLOT_RECT] { RunPipeline::PinnedRect } else { RunPipeline::General },
+            Self::Shadow => if pinned[variant::PINNED_SLOT_SHADOW] { RunPipeline::PinnedShadow } else { RunPipeline::General },
+            Self::GrayGlyph => if pinned[variant::PINNED_SLOT_GLYPH] { RunPipeline::PinnedGlyph } else { RunPipeline::General },
             Self::LcdGlyph => {
                 if lcd_pass {
                     RunPipeline::Lcd
-                } else if pinned[2] {
+                } else if pinned[variant::PINNED_SLOT_GLYPH] {
                     RunPipeline::PinnedGlyph
+                } else {
+                    RunPipeline::General
+                }
+            }
+            Self::FastImage | Self::FastImageLarge => {
+                if pinned[variant::PINNED_SLOT_IMAGE_FAST] {
+                    RunPipeline::PinnedImageFast
+                } else if pinned[variant::PINNED_SLOT_IMAGE] {
+                    RunPipeline::PinnedImage
+                } else {
+                    RunPipeline::General
+                }
+            }
+            Self::Image | Self::ImageLarge => {
+                if pinned[variant::PINNED_SLOT_IMAGE] {
+                    RunPipeline::PinnedImage
                 } else {
                     RunPipeline::General
                 }
             }
             Self::Other => RunPipeline::General,
             Self::Unknown => fallback_pipeline(lcd_pass),
+        }
+    }
+
+    /// Whether this instance is a large (`>= LARGE_IMAGE_MIN_AREA`) image that actually resolves
+    /// to a specialized pinned image pipeline under `pinned`.
+    #[inline]
+    const fn is_large_pinned_image(self, pinned: [bool; variant::PINNED_SLOTS]) -> bool {
+        match self {
+            Self::FastImageLarge => pinned[variant::PINNED_SLOT_IMAGE_FAST] || pinned[variant::PINNED_SLOT_IMAGE],
+            Self::ImageLarge => pinned[variant::PINNED_SLOT_IMAGE],
+            _ => false,
         }
     }
 }
@@ -539,21 +656,35 @@ pub(super) const fn can_use_pinned(
 }
 
 #[inline]
-fn pinned_mask(pinned: &[Option<wgpu::RenderPipeline>]) -> [bool; 3] {
-    [0, 1, 2].map(|i| pinned.get(i).and_then(Option::as_ref).is_some())
+fn pinned_mask(pinned: &[Option<wgpu::RenderPipeline>]) -> [bool; variant::PINNED_SLOTS] {
+    std::array::from_fn(|i| pinned.get(i).and_then(Option::as_ref).is_some())
 }
 
 /// Whether `span` splits into few enough pipeline runs to draw them with the pinned pipelines:
-/// one run, or at most `MAX_RUNS` of `MIN_RUN` instances or more on average.
+/// one run, at most `MAX_RUNS` of `MIN_RUN` instances on average, or (when the span contains
+/// large pinned-image tiles) up to `MAX_IMAGE_SPAN_RUNS` bounded by `IMAGE_RUN_BUDGET` runs
+/// per large tile plus the baseline `len / MIN_RUN` budget.
 fn few_pipeline_runs(
     kinds: &[RunKind],
     span: std::ops::Range<u32>,
-    pinned: [bool; 3],
+    pinned: [bool; variant::PINNED_SLOTS],
     lcd_pass: bool,
 ) -> bool {
     let len = span.len();
-    let runs = pipeline_runs(kinds, span, pinned, lcd_pass).take(MAX_RUNS + 1).count();
-    runs <= 1 || (runs <= MAX_RUNS && runs * MIN_RUN <= len)
+    let start = (span.start as usize).min(kinds.len());
+    let end = (span.end as usize).min(kinds.len());
+    let large_images = if pinned[variant::PINNED_SLOT_IMAGE] || pinned[variant::PINNED_SLOT_IMAGE_FAST] {
+        kinds[start..end].iter().filter(|k| k.is_large_pinned_image(pinned)).count()
+    } else {
+        0
+    };
+    if large_images == 0 {
+        let runs = pipeline_runs(kinds, span, pinned, lcd_pass).take(MAX_RUNS + 1).count();
+        return runs <= 1 || (runs <= MAX_RUNS && runs * MIN_RUN <= len);
+    }
+    let runs = pipeline_runs(kinds, span, pinned, lcd_pass).take(MAX_IMAGE_SPAN_RUNS + 1).count();
+    let budget = large_images.saturating_mul(IMAGE_RUN_BUDGET).saturating_add(len / MIN_RUN);
+    runs <= 1 || (runs <= MAX_IMAGE_SPAN_RUNS && runs <= budget)
 }
 
 /// Splits `span` into contiguous runs that resolve to the same [`RunPipeline`], preserving exact
@@ -561,7 +692,7 @@ fn few_pipeline_runs(
 pub(super) fn pipeline_runs(
     kinds: &[RunKind],
     span: std::ops::Range<u32>,
-    pinned: [bool; 3],
+    pinned: [bool; variant::PINNED_SLOTS],
     lcd_pass: bool,
 ) -> impl Iterator<Item = (std::ops::Range<u32>, RunPipeline)> + '_ {
     let mut at = span.start as usize;
@@ -594,7 +725,7 @@ pub(super) fn pipeline_runs(
 pub(super) fn emit_span_draws(
     kinds: &[RunKind],
     span: std::ops::Range<u32>,
-    pinned: Option<[bool; 3]>,
+    pinned: Option<[bool; variant::PINNED_SLOTS]>,
     lcd_pass: bool,
     force_split: bool,
     mut emit: impl FnMut(std::ops::Range<u32>, RunPipeline),

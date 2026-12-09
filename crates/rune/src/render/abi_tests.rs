@@ -873,8 +873,8 @@ fn wgsl_generated_constants_match_naga_ir() {
     assert_eq!(eval_f32(&windfoil, const_expr(&windfoil, "OUTLINE_HINT_REACH")).to_bits(), sc::OUTLINE_HINT_REACH.to_bits());
     assert_eq!(eval_bool(&windfoil, const_expr(&windfoil, "OUTLINE_SUBPIXEL")), sc::OUTLINE_SUBPIXEL);
 
-    // Every pinned variant and the dual-source variant resolve their substituted constants in Naga.
-    for &kind in &variant::PINNED {
+    // Every pinned variant (including `Kind::Image`) and the dual-source variant resolve in Naga.
+    for kind in [variant::PINNED[0], variant::PINNED[1], variant::PINNED[2], Kind::Image.as_u32()] {
         let src = variant::pinned_wgsl(kind).expect("pinned_wgsl");
         let m = wgsl::parse_str(&src).expect("parse pinned WGSL");
         assert_eq!(eval_f32(&m, const_expr(&m, "PINNED_KIND")), kind as f32);
@@ -910,6 +910,11 @@ fn wgsl_generated_constants_match_naga_ir() {
     check_locs("backdrop_composite", &bc, &[
         ("rect", sc::ATTR_RECT_LOC), ("radii", sc::ATTR_RADII_LOC), ("fill", sc::ATTR_FILL_LOC),
         ("clip", sc::ATTR_CLIP_LOC), ("fade", sc::ATTR_FADE_LOC),
+    ]);
+    let img_fast = wgsl::parse_str(variant::image_fast_wgsl()).expect("parse image_fast.wgsl");
+    check_locs("image_fast", &img_fast, &[
+        ("rect", sc::ATTR_RECT_LOC), ("radii", sc::ATTR_RADII_LOC), ("fill", sc::ATTR_FILL_LOC),
+        ("uv", sc::ATTR_UV_LOC), ("clip", sc::ATTR_CLIP_LOC), ("fade", sc::ATTR_FADE_LOC),
     ]);
 }
 
