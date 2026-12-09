@@ -3,6 +3,7 @@
 //! heights ([`crate::El::virtual_row_heights`]).
 
 use super::VirtualList;
+use super::anchor::DirtyExtents;
 use super::heights::KnownHeightsKey;
 
 /// Upper bound on a single unmeasured row estimate in logical points. Rejecting larger finite
@@ -36,6 +37,7 @@ impl VirtualList {
         let len = self.keys.len();
         let mut heights_changed = false;
         let mut any_est = false;
+        let mut dirty = DirtyExtents::new(rows);
         if !self.estimates.is_empty() && self.estimates.len() != rows {
             self.estimates.resize(rows, None);
         }
@@ -62,26 +64,28 @@ impl VirtualList {
             if new_est.is_some() {
                 any_est = true;
             }
-            if new_est != self.row_estimate(r) {
+            let old_est = self.row_estimate(r);
+            if new_est != old_est {
                 if self.estimates.is_empty() && new_est.is_some() {
                     self.estimates.resize(rows, None);
                 }
                 if !self.estimates.is_empty() {
                     self.estimates[r] = new_est;
                 }
-            }
-            if self.known_height(r).is_none() {
-                let target = new_est.unwrap_or(self.estimate);
-                if self.row_heights[r] != target {
-                    self.row_heights[r] = target;
-                    self.sums_stale.set(true);
-                    heights_changed = true;
+                if self.known_height(r).is_none() {
+                    let old_eff = old_est.unwrap_or(self.estimate);
+                    let new_eff = new_est.unwrap_or(self.estimate);
+                    if old_eff.to_bits() != new_eff.to_bits() {
+                        heights_changed = true;
+                    }
+                    dirty.push(r);
                 }
             }
         }
         if !any_est {
             self.estimates = Vec::new();
         }
+        dirty.flush(self);
         heights_changed
     }
 
@@ -93,18 +97,19 @@ impl VirtualList {
             return false;
         }
         let mut heights_changed = false;
+        let mut dirty = DirtyExtents::new(self.measured.len());
         for (r, old) in std::mem::take(&mut self.estimates).into_iter().enumerate() {
-            if old.is_some()
+            if let Some(prev) = old
                 && self.measured.get(r).copied().flatten().is_none()
                 && self.known.get(r).copied().flatten().is_none()
-                && let Some(h) = self.row_heights.get_mut(r)
-                && *h != self.estimate
             {
-                *h = self.estimate;
-                self.sums_stale.set(true);
-                heights_changed = true;
+                if prev.to_bits() != self.estimate.to_bits() {
+                    heights_changed = true;
+                }
+                dirty.push(r);
             }
         }
+        dirty.flush(self);
         heights_changed
     }
 
@@ -121,6 +126,7 @@ impl VirtualList {
             self.estimates.resize(rows, None);
         }
         let mut heights_changed = false;
+        let mut dirty = DirtyExtents::new(rows);
         for r in start..rows {
             if self.measured[r].is_some() {
                 continue;
@@ -128,16 +134,19 @@ impl VirtualList {
             let Some(est) = normalize_row_estimate(estimate_at(r), whole_rows) else {
                 continue;
             };
+            let old_est = self.row_estimate(r);
             if self.estimates.is_empty() {
                 self.estimates.resize(rows, None);
             }
             self.estimates[r] = Some(est);
-            if self.known_height(r).is_none() && self.row_heights[r] != est {
-                self.row_heights[r] = est;
-                self.sums_stale.set(true);
-                heights_changed = true;
+            if self.known_height(r).is_none() {
+                if old_est.unwrap_or(self.estimate).to_bits() != est.to_bits() {
+                    heights_changed = true;
+                }
+                dirty.push(r);
             }
         }
+        dirty.flush(self);
         heights_changed
     }
 

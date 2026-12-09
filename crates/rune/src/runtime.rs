@@ -168,7 +168,7 @@ use motion::live_check;
 use motion::{content_slide, flights, growth_runs, timer_wake, tracks};
 use motion::props::*;
 use motion::reveal_phase::{Arrival, RevealChain, RevealEffect, RevealEvent, RevealPhase};
-use motion::tracks::{SCROLL_DECAY, mark_ancestors, scroll_offsets};
+use motion::tracks::{SCROLL_DECAY, any_virtual_extent_correction, mark_ancestors, scrolled_delta_f64, virtual_layout_origin_between_in, virtual_omitted_under_in};
 
 pub(crate) use paint::blend::{apron_key, glyph, icon_inst, icon_inst_filtered, premul};
 use paint::{
@@ -181,7 +181,7 @@ use paint::helpers::*;
 use paint::shape::push_shape;
 use paint::soft_edges::{in_fade, inherit_fade};
 
-pub(crate) use scroll::offset::{ScrollAnchor, ScrollRequest};
+pub(crate) use scroll::offset::{ScrollKeyAnchor, ScrollRequest};
 pub use scroll::wheel::WheelCurve;
 pub(crate) use scroll::reveal::ScrollReveal;
 #[doc(hidden)]

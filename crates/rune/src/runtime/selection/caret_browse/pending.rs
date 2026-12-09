@@ -28,7 +28,7 @@ pub(crate) enum Landing {
     /// Last visual line of the row's last selectable text at unscrolled `goal_x` (Up).
     BottomAtX(f32),
     /// Unscrolled point `(goal_x, list_y)` inside the virtual list (PageUp / PageDown).
-    PageAt { goal_x: f32, list_y: f32, down: bool },
+    PageAt { goal_x: f32, list_y: f64, down: bool },
     /// Exact byte offset inside `Target::rel_path` (collapsing to an offscreen anchor or
     /// returning to an offscreen focus row).
     ExactOffset { offset: usize },
@@ -121,7 +121,7 @@ pub(crate) enum Effect {
         list_path: String,
         row_index: usize,
         row_key: String,
-        page_y: Option<f32>,
+        page_y: Option<f64>,
         down: bool,
     },
     /// The target row is mounted and selectable: land the caret/selection on it now.

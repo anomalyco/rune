@@ -126,7 +126,7 @@ impl RuntimeCore {
                 pinh.opacity *= shown;
                 pinh.paint_opacity *= shown;
             }
-            let row_dy = self.paint.row_dy.get(i).copied().unwrap_or(0.0);
+            let row_dy = (f64::from(self.paint.row_dy.get(i).copied().unwrap_or(0.0)) + self.virtual_growth_origin(i)) as f32;
             pinh.dy += row_dy;
             pinh.grow_rigid(row_dy);
 

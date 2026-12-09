@@ -271,7 +271,9 @@ impl RuntimeCore {
         let (vn, cn) = (&self.tree.nodes[v], &self.tree.nodes[j]);
         let pad = vspec.effective_padding(vn.scroll_edges.margin);
         let port = axis_snapport(vn.target, pad, vn.flow, h);
-        let area = axis_snap_area(vn.target, cn.target, cspec.margin, vn.flow, h);
+        let origin = if h { 0.0 } else { self.virtual_layout_origin_between(j, v) };
+        let (a0, a1) = axis_snap_area(vn.target, cn.target, cspec.margin, vn.flow, h);
+        let area = (a0 + origin, a1 + origin);
         Some(SnapHit { id: node_id, offset: align_offset(port, area, cspec.align(h), max)? })
     }
 
@@ -305,13 +307,16 @@ impl RuntimeCore {
             let align = cspec.align(h);
             if align == ScrollSnapAlign::None { return; }
             let cn = &self.tree.nodes[j];
-            let area = axis_snap_area(vn.target, cn.target, cspec.margin, vn.flow, h);
+            let v_origin = self.virtual_layout_origin_between(j, v);
+            let (a0, a1) = axis_snap_area(vn.target, cn.target, cspec.margin, vn.flow, h);
+            let area = if h { (a0, a1) } else { (a0 + v_origin, a1 + v_origin) };
             let Some(offset) = align_offset(port, area, align, max) else { return };
             let hit = SnapHit { id: cn.id, offset };
             let dist = (offset - intended).abs();
             let cross = match (cross_state, cross_port) {
                 (Some((cx, cmax)), Some(cport)) => {
-                    let carea = axis_snap_area(vn.target, cn.target, cspec.margin, vn.flow, !h);
+                    let (c0, c1) = axis_snap_area(vn.target, cn.target, cspec.margin, vn.flow, !h);
+                    let carea = if !h { (c0, c1) } else { (c0 + v_origin, c1 + v_origin) };
                     align_offset(cport, carea, cspec.align(!h), cmax).map_or(f64::INFINITY, |co| (co - cx).abs())
                 }
                 _ => 0.0,
@@ -640,7 +645,9 @@ impl RuntimeCore {
                     if cspec.align_x == ScrollSnapAlign::None || cspec.align_y == ScrollSnapAlign::None { return; }
                     let cn = &self.tree.nodes[j];
                     let ax = axis_snap_area(vn.target, cn.target, cspec.margin, vn.flow, true);
-                    let ay = axis_snap_area(vn.target, cn.target, cspec.margin, vn.flow, false);
+                    let v_origin = self.virtual_layout_origin_between(j, i);
+                    let (ay0, ay1) = axis_snap_area(vn.target, cn.target, cspec.margin, vn.flow, false);
+                    let ay = (ay0 + v_origin, ay1 + v_origin);
                     let (Some(ox), Some(oy)) = (align_offset(px, ax, cspec.align_x, st.x.max), align_offset(py, ay, cspec.align_y, st.max)) else { return };
                     let (dx, dy) = ((ox - st.x.offset).abs(), (oy - st.offset).abs());
                     if dx <= SETTLE_EPS && dy <= SETTLE_EPS && joint.is_none_or(|(_, b)| dx + dy + TIE_EPS < b) {

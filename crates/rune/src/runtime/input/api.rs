@@ -294,6 +294,14 @@ impl<S: 'static> Runtime<S> {
     /// currently following its content's bottom (`stick_bottom` pinned), as of the last frame.
     #[inline(always)]
     pub fn scroll_pinned(&self, key: &str) -> Option<bool> { self.core().scroll_pinned(key) }
+    /// Authoritative wide `f64` `(x, y)` scroll offset of the viewport keyed `key` (or the
+    /// nearest scroll viewport containing it), preserving precision past `2^24` points.
+    #[inline(always)]
+    pub fn scroll_offset_f64(&self, key: &str) -> Option<(f64, f64)> { self.core().scroll_offset_f64(key) }
+    /// Authoritative wide `f64` `(max_x, max_y)` scroll range of the viewport keyed `key` (or the
+    /// nearest scroll viewport containing it), preserving precision past `2^24` points.
+    #[inline(always)]
+    pub fn scroll_max_f64(&self, key: &str) -> Option<(f64, f64)> { self.core().scroll_max_f64(key) }
     /// Scrolls the focused element's enclosing vertical scroll container (or, when no focused
     /// ancestor is scrolled down, the largest visible scrolled-down vertical scroll container)
     /// back to `y = 0`, gliding smoothly unless reduced motion is active (such as an iOS

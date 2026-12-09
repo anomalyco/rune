@@ -143,7 +143,7 @@ pub(super) fn note_painted(rt: &mut RuntimeCore, i: usize, info: ShiftNode) {
         && n.vis.clip.is_none_or(|f| f == [0.0; 4])
         && !(info.hover_owner && info.effective_opacity <= 0.001)
         && n.vis.cold.get().is_none_or(|c| c.paint_contain.is_none() && c.mask.is_none())
-        && !(n.virtual_list() && rt.paint.row_dy[i] != 0.0)
+        && !(n.virtual_list() && (rt.paint.row_dy[i] != 0.0 || rt.virtual_growth_origin(i) != 0.0))
         && { let c = rt.paint.inh_cold_of(&rt.paint.inh_scratch[i]); c.scroll_dy_err == 0.0 && c.scroll_rigid_err == 0.0 && c.snap_phase_err == 0.0 };
 
     let snapped_whole = info.r.iter().all(|v| v.fract() == 0.0);
@@ -662,7 +662,8 @@ pub(super) fn copy_shifted(rt: &mut RuntimeCore, i: usize, o: usize, end: usize,
             let mut cp_cold = if cpinh.cold == 0 { InhCold::DEFAULT } else { rt.paint.inh_cold[cpinh.cold as usize - 1] };
             cp_cold.first_fade = 1.0;
             let is_default_cold = cp_cold == InhCold::DEFAULT;
-            let row_dy = rt.paint.row_dy[idx];
+            let origin = crate::runtime::motion::growth_rows::virtual_growth_origin_in(&rt.tree.nodes, &rt.motion, &rt.commit.virtuals, idx);
+            let row_dy = (f64::from(rt.paint.row_dy[idx]) + origin) as f32;
             cpinh.dy += row_dy;
             cpinh.grow_rigid(row_dy);
             let (full, base) = inh_keys_for(&rt.tree.nodes, has_sticky, &rt.scroll.sticky_frame, idx, &cpinh, &cp_cold, is_default_cold);

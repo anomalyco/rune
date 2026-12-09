@@ -256,14 +256,18 @@ impl RuntimeCore {
                     }
                 })
                 .unwrap_or((laid_top, laid_h));
-            let laid_end = self.scroll_children(s).map(|c| self.tree.nodes[c].target[3] - parent.target[1]).reduce(f32::max).unwrap_or(0.0);
-            Some((parent.path.clone(), f64::from(top), f64::from(height), f64::from(parent.local.h), f64::from(laid_top), f64::from(laid_h), f64::from(laid_end)))
+            let origin = self.virtual_layout_origin_between(i, s);
+            let laid_end = self.scroll_children(s)
+                .map(|c| f64::from(self.tree.nodes[c].target[3] - parent.target[1]) + self.virtual_omitted_under(c, &parent.path))
+                .reduce(f64::max)
+                .unwrap_or(0.0);
+            Some((parent.path.clone(), f64::from(top) + origin, f64::from(height), f64::from(parent.local.h), f64::from(laid_top) + origin, f64::from(laid_h), laid_end))
         }).or_else(|| {
             let (v, index) = self.resolve_virtual_row(scope, key)?;
             if v.horizontal { return None; }
             estimated = true;
             let top = f64::from(v.top) + f64::from(v.pad_top) + v.item_offset(index);
-            let height = f64::from(v.item_extent(index));
+            let height = v.item_extent_f64(index);
             let end = f64::from(v.top) + f64::from(v.pad_top) + v.prefix(v.row_count()) + f64::from(v.pad_bottom);
             Some((v.scroll_path.clone(), top, height, f64::from(v.viewport), top, height, end))
         });
@@ -275,10 +279,8 @@ impl RuntimeCore {
         let Some(&s_idx) = self.tree.node_index.get(&id) else { return (false, None) };
         // Intersect the scroll viewport's vertical span with `visual_viewport_y` / `keyboard_inset`
         // so soft keyboards and shifted visual viewports do not obscure revealed targets.
-        let vp_start = f64::from(
-            scroll_offsets(&self.scroll.scrolls, &self.tree.nodes, s_idx)
-                .fold(self.tree.nodes[s_idx].target[1], |p, o| p - o[1]),
-        );
+        let [_, sy] = scrolled_delta_f64(&self.tree.nodes, &self.scroll.scrolls, &self.commit.virtuals, s_idx);
+        let vp_start = f64::from(self.tree.nodes[s_idx].target[1]) + sy;
         let (top_inset, vis_viewport) = self.visible_viewport_band(vp_start, viewport);
         let vis_cover = (cover - top_inset).max(0.0);
         let top_shift = top_inset + vis_cover;

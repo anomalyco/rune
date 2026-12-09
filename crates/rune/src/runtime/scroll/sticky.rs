@@ -145,13 +145,14 @@ pub(in crate::runtime) fn anchored_target_inner(
     viewport: (f32, f32),
     depth: usize,
 ) -> [f32; 4] {
-    let mut t = nodes[j].target;
-    for [ox, oy] in scroll_offsets(scrolls, nodes, j) {
-        t[0] -= ox;
-        t[2] -= ox;
-        t[1] -= oy;
-        t[3] -= oy;
-    }
+    let raw = nodes[j].target;
+    let [sx, sy] = scrolled_delta_f64(nodes, scrolls, virtuals, j);
+    let mut t = [
+        (f64::from(raw[0]) + sx) as f32,
+        (f64::from(raw[1]) + sy) as f32,
+        (f64::from(raw[2]) + sx) as f32,
+        (f64::from(raw[3]) + sy) as f32,
+    ];
     let [mut dx, mut dy] = target_shift(nodes, scrolls, virtuals, j);
     if depth < crate::runtime::anchor::MAX_ANCHOR_CHAIN
         && let Some(anc) = std::iter::successors(Some(j), |&p| nodes[p].parent).find(|&p| nodes[p].above.is_some())
@@ -216,9 +217,13 @@ fn target_shift(
                 .chain(std::iter::once(s))
                 .filter_map(|u| scrolls.get(&nodes[u].id).map(|st| st.offset))
                 .sum();
-            let oy_f32 = oy as f32;
             let st_y = nodes[s].target[1];
             let band_h = nodes[s].target[3] - st_y;
+            let p_origin = if p == s {
+                0.0
+            } else {
+                virtual_layout_origin_between_in(nodes, virtuals, p, Some(s))
+            };
             let (box_top, box_bottom) = if p == s {
                 (f32::NEG_INFINITY, f32::INFINITY)
             } else if edge == StickyEdge::Top
@@ -228,13 +233,30 @@ fn target_shift(
                 && let Some(row_idx) = v.index_of(key)
                 && let Some(sec_end) = v.section_end(row_idx)
             {
-                let list_origin = f64::from(nodes[p].target[1] - st_y) - oy + (f64::from(nodes[p].inset[1]) - f64::from(v.before));
-                ((list_origin + v.prefix(row_idx)) as f32, (list_origin + sec_end) as f32)
+                let base = f64::from(nodes[p].target[1] - st_y) + f64::from(nodes[p].inset[1] - v.taffy_before()) + p_origin;
+                ((base + (v.prefix(row_idx) - oy)) as f32, (base + (sec_end - oy)) as f32)
             } else {
-                (nodes[p].target[1] - st_y - oy_f32 + nodes[p].inset[1], nodes[p].target[3] - st_y - oy_f32 - nodes[p].inset[3])
+                let p_extra = if nodes[p].virtual_list() {
+                    virtuals
+                        .get(&nodes[p].path)
+                        .filter(|v| !v.horizontal)
+                        .map_or(0.0, crate::el::virtual_list::VirtualList::layout_extent_correction)
+                } else {
+                    0.0
+                };
+                (
+                    (f64::from(nodes[p].target[1] - st_y + nodes[p].inset[1]) + (p_origin - oy)) as f32,
+                    (f64::from(nodes[p].target[3] - st_y - nodes[p].inset[3]) + (p_origin + p_extra - oy)) as f32,
+                )
             };
-            let top = nodes[a].target[1] - st_y - oy_f32;
-            let bottom = nodes[a].target[3] - st_y - oy_f32;
+            let origin = p_origin
+                + if nodes[p].virtual_list() {
+                    virtuals.get(&nodes[p].path).map_or(0.0, |v| v.layout_origin)
+                } else {
+                    0.0
+                };
+            let top = (f64::from(nodes[a].target[1] - st_y) + (origin - oy)) as f32;
+            let bottom = top + nodes[a].local.h;
             let frame = [0.0, band_h, box_top, box_bottom, f32::NEG_INFINITY, f32::INFINITY, f32::NEG_INFINITY, f32::INFINITY];
             total[1] += shift(edge, if tail { inset - (bottom - top) } else { inset }, [top, bottom, 0.0, 0.0], frame);
         }
@@ -450,9 +472,9 @@ impl RuntimeCore {
             && let Some(row_idx) = v.index_of(key)
             && let Some(sec_end) = v.section_end(row_idx)
         {
-            let list_origin = f64::from(self.scroll.sticky_frame[p][2]) - 2.0 * f64::from(v.before);
-            frame[2] = (list_origin + v.prefix(row_idx)) as f32;
-            frame[3] = (list_origin + sec_end) as f32;
+            let base = f64::from(self.scroll.sticky_frame[p][2] - v.taffy_before());
+            frame[2] = (base + (v.prefix(row_idx) - v.before_f64)) as f32;
+            frame[3] = (base + (sec_end - v.before_f64)) as f32;
         }
         let mut ancestor = n.parent;
         let mut viewport = None;

@@ -281,6 +281,21 @@ impl RuntimeCore {
         }
     }
 
+    /// Wide `f64` counterpart to [`Self::content_to_window`] preserving sub-point scroll shifts
+    /// past `2^24` points for accessibility transforms and bounds.
+    pub(crate) fn content_to_window_f64(&self, i: usize, v: [f64; 2]) -> [f64; 2] {
+        let Some(h) = self.paint.inh_scratch.get(i) else { return v };
+        let k = f64::from(h.scale);
+        let [x, y] = [v[0] * k, v[1] * k];
+        match h.turn.checked_sub(1).and_then(|t_idx| self.paint.turn_scratch.get(t_idx as usize)) {
+            Some(t) => [
+                f64::from(t.mat[0]) * x + f64::from(t.mat[1]) * y,
+                f64::from(t.mat[2]) * x + f64::from(t.mat[3]) * y,
+            ],
+            None => [x, y],
+        }
+    }
+
     /// `El::matched` handovers completed on the last frame, with both drawn rects in window points.
     pub fn matched_handovers(&self) -> Vec<MatchedHandover> {
         self.motion.handovers().iter().map(|h| {
@@ -306,7 +321,7 @@ impl RuntimeCore {
             let Some(st) = self.scroll.scrolls.get(&n.id) else { continue };
             let offset_y = match st.drawn {
                 PixelHold::Unseen => st.offset as f32 + st.slack.height(),
-                other => other.y(),
+                other => other.y() as f32,
             };
             out.push(crate::motion_gate::check::ScrollSample {
                 path: n.path.clone(),
@@ -415,7 +430,7 @@ impl RuntimeCore {
                         None => at.map_or(v, |at| self.content_to_window(at, v)),
                     };
                     if j != i && let Some(st) = self.scroll.scrolls.get(&self.tree.nodes[j].id) {
-                        let [x, y] = to_window(Some(j), [st.drawn_x, st.drawn.y()]);
+                        let [x, y] = to_window(Some(j), [st.drawn_x, st.drawn.y() as f32]);
                         scrolled = [scrolled[0] + x, scrolled[1] + y];
                     }
                     // A launch, and what it carries, leaves under the offsets it launched against

@@ -127,17 +127,17 @@ impl RuntimeCore {
                 return None;
             }
         }
-        let mut t = self.target_box_in_window(i);
+        let t = self.target_box_in_window(i);
         if !(t[2] > t[0] && t[3] > t[1]) {
             return None;
         }
-        for [sx, sy] in scroll_offsets(&self.scroll.scrolls, &self.tree.nodes, i) {
-            t[0] -= sx;
-            t[1] -= sy;
-            t[2] -= sx;
-            t[3] -= sy;
-        }
-        Some(t)
+        let [sx, sy] = scrolled_delta_f64(&self.tree.nodes, &self.scroll.scrolls, &self.commit.virtuals, i);
+        Some([
+            (f64::from(t[0]) + sx) as f32,
+            (f64::from(t[1]) + sy) as f32,
+            (f64::from(t[2]) + sx) as f32,
+            (f64::from(t[3]) + sy) as f32,
+        ])
     }
 
     /// Best reachable focusable descendant of `scope` in `dir` from `origin`.

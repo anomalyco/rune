@@ -706,11 +706,101 @@ impl MotionState {
     }
 }
 
-/// The (x, y) scroll offsets of node `i`'s scroll viewports, innermost first.
-pub(in crate::runtime) fn scroll_offsets<'a>(scrolls: &'a HashMap<NodeId, ScrollState>, nodes: &'a [Node], i: usize) -> impl Iterator<Item = [f32; 2]> + 'a {
-    std::iter::successors(Some(i), |&p| nodes[p].parent.filter(|_| nodes[p].above.is_none()))
-        .skip(1)
-        .filter_map(|p| scrolls.get(&nodes[p].id).map(|st| [st.x.shift() as f32, st.offset as f32]))
+/// Whether any vertical virtual list currently requires an `f64` spacer correction (either
+/// rebased past `2^17` pt or accumulating an `f32` padding residual past `2^24` pt).
+#[inline]
+pub(in crate::runtime) fn any_virtual_extent_correction(
+    virtuals: &HashMap<String, crate::el::virtual_list::VirtualList>,
+) -> bool {
+    !virtuals.is_empty() && virtuals.values().any(|v| !v.horizontal && v.has_extent_correction())
+}
+
+/// Canonical spacer extent correction contributed by vertical virtual lists at or under `nodes[c]`
+/// belonging to scroll viewport `vp_path`.
+#[inline]
+pub(in crate::runtime) fn virtual_omitted_under_in(
+    nodes: &[Node],
+    virtuals: &HashMap<String, crate::el::virtual_list::VirtualList>,
+    c: usize,
+    vp_path: &str,
+) -> f64 {
+    if !any_virtual_extent_correction(virtuals) {
+        return 0.0;
+    }
+    let n_path = &nodes[c].path;
+    let mut extra = 0.0;
+    for (path, v) in virtuals {
+        if !v.horizontal
+            && v.has_extent_correction()
+            && v.scroll_path == vp_path
+            && (path == n_path
+                || (path.len() > n_path.len()
+                    && path.starts_with(n_path)
+                    && path.as_bytes()[n_path.len()] == b'/'))
+        {
+            extra += v.layout_extent_correction();
+        }
+    }
+    extra
+}
+
+/// Sum of omitted leading `layout_origin` spacers on rebased virtual lists strictly above `node`
+/// (stopping at `stop_at` or an `El::above` boundary).
+#[inline]
+pub(in crate::runtime) fn virtual_layout_origin_between_in(
+    nodes: &[Node],
+    virtuals: &HashMap<String, crate::el::virtual_list::VirtualList>,
+    node: usize,
+    stop_at: Option<usize>,
+) -> f64 {
+    if virtuals.is_empty() {
+        return 0.0;
+    }
+    let mut total = 0.0;
+    let mut cur = nodes[node].parent.filter(|_| nodes[node].above.is_none());
+    while let Some(p) = cur {
+        if Some(p) == stop_at {
+            break;
+        }
+        let pn = &nodes[p];
+        if pn.virtual_list()
+            && let Some(v) = virtuals.get(&pn.path)
+        {
+            total += v.layout_origin;
+        }
+        cur = pn.parent.filter(|_| pn.above.is_none());
+    }
+    total
+}
+
+/// Wide `f64` translation `[dx, dy]` mapping `nodes[i].target` into scrolled window coordinates,
+/// adding any omitted rebased `VirtualList::layout_origin` and subtracting ancestor scroll
+/// offsets in `f64` first so opposite-sign wide values cancel before casting to `f32`.
+#[inline]
+pub(in crate::runtime) fn scrolled_delta_f64(
+    nodes: &[Node],
+    scrolls: &HashMap<NodeId, ScrollState>,
+    virtuals: &HashMap<String, crate::el::virtual_list::VirtualList>,
+    i: usize,
+) -> [f64; 2] {
+    let (mut dx, mut dy) = (0.0_f64, 0.0_f64);
+    let has_virtuals = !virtuals.is_empty();
+    let mut up = nodes[i].parent.filter(|_| nodes[i].above.is_none());
+    while let Some(p) = up {
+        let pn = &nodes[p];
+        if has_virtuals
+            && pn.virtual_list()
+            && let Some(v) = virtuals.get(&pn.path)
+        {
+            dy += v.layout_origin;
+        }
+        if let Some(st) = scrolls.get(&pn.id) {
+            dx -= st.x.shift();
+            dy -= st.offset;
+        }
+        up = pn.parent.filter(|_| pn.above.is_none());
+    }
+    [dx, dy]
 }
 
 /// Marks every ancestor of a marked node.
@@ -869,19 +959,57 @@ impl RuntimeCore {
         moving
     }
 
+    /// Canonical `f64` spacer correction for vertical virtual list node `c`.
+    #[inline]
+    pub(in crate::runtime) fn virtual_omitted_extent(&self, c: usize) -> f64 {
+        let n = &self.tree.nodes[c];
+        if n.virtual_list() && !self.commit.virtuals.is_empty() {
+            self.commit.virtuals
+                .get(&n.path)
+                .filter(|v| !v.horizontal)
+                .map_or(0.0, crate::el::virtual_list::VirtualList::layout_extent_correction)
+        } else {
+            0.0
+        }
+    }
+
+    /// Sum of omitted leading `layout_origin` spacers on rebased virtual lists strictly between
+    /// descendant `node` and ancestor scroll `viewport`.
+    #[inline]
+    pub(in crate::runtime) fn virtual_layout_origin_between(&self, node: usize, viewport: usize) -> f64 {
+        virtual_layout_origin_between_in(&self.tree.nodes, &self.commit.virtuals, node, Some(viewport))
+    }
+
+    /// Spacer extent correction contributed by vertical virtual lists at or under node `c`
+    /// belonging to scroll viewport `vp_path`. Skips path scans unless at least one vertical
+    /// virtual list is rebased or past `2^24` pt.
+    #[inline]
+    pub(in crate::runtime) fn virtual_omitted_under(&self, c: usize, vp_path: &str) -> f64 {
+        virtual_omitted_under_in(&self.tree.nodes, &self.commit.virtuals, c, vp_path)
+    }
+
     /// Presented content extent of node `c` if it is a growth stack (points).
     #[inline]
     pub(in crate::runtime) fn stack_extent(&self, c: usize) -> Option<f64> {
-        self.motion.stack_extent(&self.tree.nodes, c)
+        Some(self.motion.stack_extent(&self.tree.nodes, c)? + self.virtual_omitted_extent(c))
     }
 
     /// How far scroll viewport `i`'s content reaches past its bottom, negative while it fits.
     pub(in crate::runtime) fn scroll_overflow(&self, i: usize) -> f64 {
         let view = self.tree.nodes[i].target;
+        let vp_path = &self.tree.nodes[i].path;
+        let any_corr = any_virtual_extent_correction(&self.commit.virtuals);
         let content_h = self.scroll_children(i).map(|c| {
             let n = &self.tree.nodes[c];
-            let res = self.commit.virtuals.get(&n.path).filter(|v| !v.horizontal).map_or(0.0, crate::el::virtual_list::VirtualList::padding_rounding_residual);
-            f64::from(n.target[1] - view[1]) + self.stack_extent(c).unwrap_or(f64::from(n.target[3] - n.target[1])) + res
+            let ext = self.stack_extent(c).unwrap_or_else(|| {
+                let extra = if any_corr {
+                    virtual_omitted_under_in(&self.tree.nodes, &self.commit.virtuals, c, vp_path)
+                } else {
+                    0.0
+                };
+                f64::from(n.target[3] - n.target[1]) + extra
+            });
+            f64::from(n.target[1] - view[1]) + ext
         }).reduce(f64::max).unwrap_or(0.0);
         content_h - f64::from(view[3] - view[1])
     }

@@ -337,16 +337,23 @@ impl RuntimeCore {
                 let exact_f64 = offset + f64::from(st.slack.height());
                 let pinned = st.pinned();
                 let (drawn, hold) = st.drawn.draw(exact_f64, st.offset, pinned, s);
+                let drawn32 = drawn as f32;
+                let wide = drawn != f64::from(drawn32)
+                    || drawn.abs() >= crate::el::virtual_list::VIRTUAL_REBASE_THRESHOLD;
                 let id = n.id;
                 let commit_gen = self.commit.commit_gen();
                 let needs = st.snap_phase.needs_sample(commit_gen, pinned, s);
                 let phase_triple = self.step_scroll_snap(i, id, commit_gen, drawn, exact_f64, pinned, held, hold, needs, s);
-                if next_cold.in_scroll {
-                    scroll_pose::add_f32_err(&mut dy, &mut next_cold.scroll_dy_err, -drawn);
-                    scroll_pose::add_f32_err(&mut next_rigid[1], &mut next_cold.scroll_rigid_err, -drawn);
+                if wide {
+                    scroll_pose::add_f64_err(&mut dy, &mut next_cold.scroll_dy_err, -drawn);
+                    scroll_pose::add_f64_err(&mut next_rigid[1], &mut next_cold.scroll_rigid_err, -drawn);
+                    next_cold.in_scroll = true;
+                } else if next_cold.in_scroll {
+                    scroll_pose::add_f32_err(&mut dy, &mut next_cold.scroll_dy_err, -drawn32);
+                    scroll_pose::add_f32_err(&mut next_rigid[1], &mut next_cold.scroll_rigid_err, -drawn32);
                 } else {
-                    dy -= drawn;
-                    next_rigid[1] -= drawn;
+                    dy -= drawn32;
+                    next_rigid[1] -= drawn32;
                     next_cold.in_scroll = true;
                 }
                 scroll_pose::combine_phase_quad(&mut next_cold, phase_triple);

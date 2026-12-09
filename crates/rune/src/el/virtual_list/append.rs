@@ -99,12 +99,9 @@ impl VirtualList {
             .filter(|(_, top)| offset.is_some_and(|o| *top < o + vp));
         let held = offset.is_none_or(|o| anchor.is_some() || self.any_visible_in_viewport(o, |_| true));
         let prev_len = self.keys.len();
-        let prev_rows = self.row_heights.len();
+        let prev_rows = self.measured.len();
         let added = new.len();
         let partial_grid_row = self.grid_cols > 0 && prev_len % self.grid_cols != 0;
-        let sums_fresh = !partial_grid_row
-            && !self.sums_stale.get()
-            && self.sums.borrow().len() == prev_rows + 1;
         let added_rows = if self.grid_cols > 0 {
             (prev_len + added).div_ceil(self.grid_cols).saturating_sub(prev_rows)
         } else {
@@ -120,19 +117,6 @@ impl VirtualList {
         if track_estimates { self.estimates.reserve(added_rows); }
         if track_no_anchor { self.row_no_anchor.reserve(added); }
         self.born.reserve(added);
-        self.row_heights.reserve(added_rows);
-        if sums_fresh {
-            let mut sums = self.sums.borrow_mut();
-            sums.reserve(added_rows);
-            let mut y = sums.last().copied().unwrap_or(0.0);
-            let step = f64::from(self.estimate) + f64::from(self.gap);
-            for _ in 0..added_rows {
-                y += step;
-                sums.push(y);
-            }
-        } else {
-            self.sums_stale.set(true);
-        }
         for key in new {
             let index = self.keys.len();
             self.places.insert(&self.keys, &key, index);
@@ -143,16 +127,13 @@ impl VirtualList {
         if partial_grid_row {
             let last_row = prev_rows - 1;
             self.measured[last_row] = None;
-            self.row_heights[last_row] = self.fallback_height(last_row);
-            self.sums_stale.set(true);
+            self.sync_row_extent(last_row);
             self.heights_cache.clear_stamp();
         }
-        for _ in 0..added_rows {
-            self.measured.push(None);
-            if track_known { self.known.push(None); }
-            if track_estimates { self.estimates.push(None); }
-            self.row_heights.push(self.estimate);
-        }
+        self.measured.resize(prev_rows + added_rows, None);
+        if track_known { self.known.resize(prev_rows + added_rows, None); }
+        if track_estimates { self.estimates.resize(prev_rows + added_rows, None); }
+        self.extents.append_default(added_rows);
         self.keys_fresh = true;
         self.held = held;
         self.reported_visible = None;
@@ -215,6 +196,7 @@ impl VirtualList {
     /// Row `row`'s `(start, end)` bounds (including `pad_start`, excluding trailing gap) relative
     /// to `viewport_origin` in list coordinates, subtracting the origin in `f64` before casting to
     /// local `f32` paint/layout coordinates so sub-pixel and `1 pt` spans stay distinct past 2^24.
+    #[cfg(test)]
     #[inline]
     pub(crate) fn row_local_span(&self, row: usize, viewport_origin: f64) -> (f32, f32) {
         let pad = f64::from(self.pad_start());
@@ -245,31 +227,11 @@ impl VirtualList {
     /// Stops once rows start at or past `scroll_offset + self.viewport` and skips
     /// `El::no_scroll_anchor` rows, matching [`Self::first_visible`].
     pub(crate) fn scroll_anchor(&self, scroll_offset: f64) -> Option<(String, f32)> {
-        if self.no_anchor || !scroll_offset.is_finite() || !(self.viewport > 0.0) {
-            return None;
-        }
-        let top = f64::from(self.top);
-        let list_offset = (scroll_offset - top).max(0.0);
-        let limit = scroll_offset + f64::from(self.viewport) - top;
-        if !(limit > list_offset) {
-            return None;
-        }
-        let (pad, gap) = (f64::from(self.pad_start()), f64::from(self.gap));
-        let found = {
-            let sums = self.sums();
-            let rows = self.row_count();
-            let first_row = sums[1..].partition_point(|&s| pad + (s - gap) <= list_offset);
-            let cols = self.grid_cols.max(1);
-            (first_row..rows)
-                .take_while(|&r| pad + sums[r] < limit)
-                .find_map(|r| {
-                    let lo = r * cols;
-                    let hi = (lo + cols).min(self.keys.len());
-                    (lo..hi).find(|&i| !self.is_row_no_anchor(i)).map(|i| (r, i))
-                })
-        };
-        let (r, i) = found?;
-        let (rel, _) = self.row_local_span(r, scroll_offset - top);
-        (rel < self.viewport).then(|| (self.keys[i].clone(), rel))
+        self.scroll_anchor_wide(scroll_offset)
+            .map(|a| {
+                let rel = a.viewport_relative_start() as f32;
+                (a.key, rel)
+            })
+            .filter(|(_, rel)| *rel < self.viewport)
     }
 }

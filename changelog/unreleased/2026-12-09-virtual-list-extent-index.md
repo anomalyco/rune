@@ -1,0 +1,1 @@
+- Back `VirtualList` row extents with an internal run-length-compressed order-statistic B-tree, rebase direct sole-child vertical growth-row lists past `2^17` pt into window-local Taffy/paint/a11y coordinates with wide `f64` `PixelHold`, and add `ScrollAnchor`, `Tx::scroll_to_anchor`, `Tx::scroll_to_{x,y,instant}_f64`, and `Runtime::scroll_{offset,max}_f64`.

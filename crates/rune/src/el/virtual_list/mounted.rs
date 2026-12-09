@@ -20,7 +20,7 @@ impl VirtualList {
 
     /// Scrubs all live-mount, closure, element, `Pixels` and scroll-anchor references before
     /// parking this table in `RecentVirtuals`, keeping only reusable `keys`, `places`,
-    /// `measured`, `known`, `estimates`, `row_heights`, `sums`, `row_no_anchor`, `born` and
+    /// `measured`, `known`, `estimates`, `extents`, `row_no_anchor`, `born` and
     /// `heights_cache`.
     pub(crate) fn prepare_for_park(&mut self) {
         self.keys_fresh = false;
@@ -31,6 +31,9 @@ impl VirtualList {
         self.after = 0.0;
         self.before_f64 = 0.0;
         self.after_f64 = 0.0;
+        self.sole_scroll_child = false;
+        self.layout_origin = 0.0;
+        self.tail_omitted = 0.0;
         self.grid_measured_width = None;
         self.set_pos = None;
         self.eager_set_items = None;

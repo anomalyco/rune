@@ -355,13 +355,13 @@ impl RuntimeCore {
                 item.test_id = test_id;
                 if app_scroll {
                     let [sx, sy] = self.scroll.scrolls.get(&n.id).map_or([0.0, 0.0], |st| {
-                        self.content_to_window(i, [st.drawn_x, st.drawn.y()])
+                        self.content_to_window_f64(i, [f64::from(st.drawn_x), st.drawn.y()])
                     });
                     item.scroll = Some([
-                        patch::clean_zero(round1((f64::from(sx) * f64::from(zoom)) as f32)),
-                        patch::clean_zero(round1((f64::from(sy) * f64::from(zoom)) as f32)),
+                        patch::clean_zero(round1((sx * f64::from(zoom)) as f32)),
+                        patch::clean_zero(round1((sy * f64::from(zoom)) as f32)),
                     ]);
-                    scrollers.push((end, [f64::from(sx), f64::from(sy)]));
+                    scrollers.push((end, [sx, sy]));
                 }
                 push(&mut out, item);
                 let host = out.len() - 1;

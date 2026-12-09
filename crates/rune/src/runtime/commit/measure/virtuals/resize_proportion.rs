@@ -249,7 +249,7 @@ impl ResizeProportions {
         } else {
             let old_extra = if entry.old_max > 0.0 {
                 let old_content_h = entry.old_max + f64::from(old_h);
-                input.old_list_h.map_or(0.0, |lh| (old_content_h - f64::from(lh)).max(0.0))
+                input.old_list_h.map_or(0.0, |lh| (old_content_h - (f64::from(lh) + v.layout_extent_correction())).max(0.0))
             } else {
                 0.0
             };
@@ -331,7 +331,7 @@ impl ResizeProportions {
             return AfterLayout::Inactive;
         }
         entry.phase = Phase::Resized;
-        let actual_max = measured_scroll_max(input.nodes, input.scroll_idx);
+        let actual_max = measured_scroll_max(input.nodes, input.scroll_idx, input.list_path, v.layout_extent_correction());
         entry.last_measured_max = Some(actual_max);
         let target = scaled_offset(entry.old_max, entry.proportion, actual_max);
         if let Some(st) = scrolls.get_mut(&scroll.id) {
@@ -450,12 +450,22 @@ fn scaled_offset(old_max: f64, proportion: f64, new_max: f64) -> f64 {
     }
 }
 
-fn measured_scroll_max(nodes: &[Node], si: usize) -> f64 {
+fn measured_scroll_max(nodes: &[Node], si: usize, list_path: &str, omitted: f64) -> f64 {
     let view = nodes[si].target;
     let content_h = children(nodes, si)
         .map(|c| {
             let n = &nodes[c];
-            f64::from(n.target[1] - view[1]) + f64::from(n.target[3] - n.target[1])
+            let extra = if omitted != 0.0
+                && (list_path == n.path
+                    || (list_path.len() > n.path.len()
+                        && list_path.starts_with(&n.path)
+                        && list_path.as_bytes()[n.path.len()] == b'/'))
+            {
+                omitted
+            } else {
+                0.0
+            };
+            f64::from(n.target[1] - view[1]) + f64::from(n.target[3] - n.target[1]) + extra
         })
         .fold(0.0f64, f64::max);
     (content_h - f64::from(view[3] - view[1])).max(0.0)
@@ -478,7 +488,7 @@ fn tx_targets_viewport_direct(tx: &Tx, scroll_path: &str) -> bool {
         || cold.scroll_pages.iter().any(|(k, _, _)| path_matches_selector(scroll_path, k))
         || cold.scroll_offsets.iter().any(|r| {
             r.y.is_some()
-                && r.anchor == ScrollAnchor::None
+                && r.anchor == ScrollKeyAnchor::None
                 && path_matches_selector(scroll_path, &r.key)
         })
 }
@@ -499,7 +509,7 @@ fn tx_targets_list_or_descendant(
         target_in_viewport(nodes, scroll_path, list_path, v, r.scope.as_deref(), &r.key)
     }) || cold.scroll_offsets.iter().any(|r| {
         r.y.is_some()
-            && r.anchor != ScrollAnchor::None
+            && r.anchor != ScrollKeyAnchor::None
             && target_in_viewport(nodes, scroll_path, list_path, v, None, &r.key)
     })
 }

@@ -300,13 +300,14 @@ impl RuntimeCore {
         let lag = self.stuck_lag(i, c, bottom)?;
         // How far the rows end above the bottom in the layout (negative past it), beside the
         // stack's own bottom padding and border.
+        let vp_path = &n.path;
         let content_bottom = self.scroll_children(i)
             .map(|k| {
                 let pad = self.motion.stacks.get(&self.tree.nodes[k].id).map_or(0.0, |s| (s.pad_bottom - self.tree.nodes[k].inset[3]).max(0.0));
-                self.tree.nodes[k].target[3] - pad
+                f64::from(self.tree.nodes[k].target[3] - pad) + self.virtual_omitted_under(k, vp_path)
             })
-            .reduce(f32::max)?;
-        let short = f64::from(n.target[3] - content_bottom);
+            .reduce(f64::max)?;
+        let short = f64::from(n.target[3]) - content_bottom;
         // Stuck on a shrinking stack's end: the rows' last fraction collapses under it (see `step_scroll`).
         let end = st.laid().filter(|&end| st.offset <= end + 1e-6).unwrap_or(f64::INFINITY);
         if st.held && (short <= 0.5 || lag - short >= -0.5) {

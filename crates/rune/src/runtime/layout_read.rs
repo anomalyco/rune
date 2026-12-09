@@ -524,15 +524,11 @@ impl RuntimeCore {
         let unscrolled;
         let scrolls = if scrolled { &self.scroll.scrolls } else { unscrolled = HashMap::default(); &unscrolled };
         let t = nodes[i].target;
-        let (mut dx, mut dy) = (0.0, 0.0);
-        let mut up = nodes[i].parent.filter(|_| nodes[i].above.is_none() && scrolled);
-        while let Some(p) = up {
-            if let Some(st) = scrolls.get(&nodes[p].id) {
-                dy += st.offset as f32;
-                dx += st.x.shift() as f32;
-            }
-            up = nodes[p].parent.filter(|_| nodes[p].above.is_none());
-        }
+        let [mut sx, mut sy] = if scrolled {
+            scrolled_delta_f64(nodes, scrolls, &self.commit.virtuals, i)
+        } else {
+            [0.0, virtual_layout_origin_between_in(nodes, &self.commit.virtuals, i, None)]
+        };
         if let Some(anc) = std::iter::successors(Some(i), |&p| nodes[p].parent).find(|&p| nodes[p].above.is_some())
             && let Some(a) = &nodes[anc].above
             && let Some(k) = anchor_index(nodes, anc, a)
@@ -542,11 +538,11 @@ impl RuntimeCore {
             let bounds = anchor::anchor_bounds(nodes, scrolls, &self.commit.virtuals, b, self.viewport);
             let (w, h) = (nodes[anc].target[2] - nodes[anc].target[0], nodes[anc].target[3] - nodes[anc].target[1]);
             let (ax, ay, _, _) = anchor_position(a, at, (w, h), bounds);
-            dx -= ax - nodes[anc].target[0];
-            dy -= ay - nodes[anc].target[1];
+            sx += f64::from(ax - nodes[anc].target[0]);
+            sy += f64::from(ay - nodes[anc].target[1]);
         }
         // Layout's own size, not the edges' difference, which rounds differently where it sits.
-        [t[0] - dx, t[1] - dy, nodes[i].local.w, nodes[i].local.h]
+        [(f64::from(t[0]) + sx) as f32, (f64::from(t[1]) + sy) as f32, nodes[i].local.w, nodes[i].local.h]
     }
 
     pub(super) fn layout_of(&self, nodes: &[Node], index: Option<&KeyIndex>, key: &str) -> Option<[f32; 4]> {

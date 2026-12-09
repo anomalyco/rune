@@ -229,9 +229,9 @@ impl RuntimeCore {
         (self.allowed(i), self.can_focus(i), n.inert, w.delegated_a11y && roles::composite_item(role)).hash(&mut h);
         if let Some(st) = self.scroll.scrolls.get(&n.id).filter(|_| n.scroll.is_some()) {
             [st.offset.to_bits(), st.max.to_bits(), st.x.offset.to_bits(), st.x.max.to_bits()].hash(&mut h);
-            [st.drawn_x, st.drawn.y()].map(f32::to_bits).hash(&mut h);
+            [f64::from(st.drawn_x), st.drawn.y()].map(f64::to_bits).hash(&mut h);
             if w.clip.is_some() {
-                self.content_to_window(i, [st.drawn_x, st.drawn.y()]).map(f32::to_bits).hash(&mut h);
+                self.content_to_window_f64(i, [f64::from(st.drawn_x), st.drawn.y()]).map(f64::to_bits).hash(&mut h);
             }
         }
         // Its box in its viewport's content space, which scrolling leaves alone.
@@ -479,9 +479,9 @@ impl RuntimeCore {
         // Bounds: a scroll viewport's own box sits in the space its offset moves.
         let mut shift = w.shift;
         if let Some(st) = scroll {
-            let [x, y] = self.content_to_window(i, [st.drawn_x, st.drawn.y()]);
+            let [x, y] = self.content_to_window_f64(i, [f64::from(st.drawn_x), st.drawn.y()]);
             shift = [shift[0] + x, shift[1] + y];
-            node.set_transform(Affine::translate((-f64::from(x), -f64::from(y))));
+            node.set_transform(Affine::translate((-x, -y)));
             if st.x.max > 0.0 {
                 node.set_scroll_x(st.x.offset);
                 node.set_scroll_x_min(0.0);

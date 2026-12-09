@@ -180,11 +180,12 @@ impl RuntimeCore {
                     continue;
                 }
                 let Some(&lid) = self.tree.path_ids.get(p) else { continue };
+                let tb = v.taffy_before();
                 if prev_before_len < prev_before_inline.len() {
-                    prev_before_inline[prev_before_len] = (lid, v.before);
+                    prev_before_inline[prev_before_len] = (lid, tb);
                     prev_before_len += 1;
                 } else {
-                    prev_before_extra.push((lid, v.before));
+                    prev_before_extra.push((lid, tb));
                 }
             }
         }
@@ -537,14 +538,15 @@ impl RuntimeCore {
                 && let Some(v) = self.commit.virtuals.get(&all_nodes[p].path)
                 && v.uses_growth_rows()
             {
-                scene_rect.y -= v.before;
+                let tb = v.taffy_before();
+                scene_rect.y -= tb;
                 let pid = all_nodes[p].id;
                 let prev_b = prev_before_inline[..prev_before_len]
                     .iter()
                     .chain(&prev_before_extra)
                     .find(|&&(id, _)| id == pid)
                     .map(|&(_, b)| b);
-                before_changed = prev_b.is_none_or(|old_b| old_b.to_bits() != v.before.to_bits());
+                before_changed = prev_b.is_none_or(|old_b| old_b.to_bits() != tb.to_bits());
             }
             if n.local != prev[i].0 || before_changed {
                 self.scene.land_frame(n.id, scene_rect);
