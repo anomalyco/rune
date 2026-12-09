@@ -36,6 +36,9 @@ pub(in crate::window) mod stepping;
 pub(in crate::window) mod window_script;
 
 #[cfg(test)]
+#[path = "host/active_trim_tests.rs"]
+mod active_trim_tests;
+#[cfg(test)]
 #[path = "host/frame_move_tests.rs"]
 mod frame_move_tests;
 #[cfg(test)]

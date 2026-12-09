@@ -225,6 +225,7 @@ fn close_request_defer_and_poll_hidden_title_work_while_latched_without_redraw()
         on_open_failed: None,
         on_close: None,
         on_rest: None,
+        on_active_trim: None,
         on_quit: None,
         on_quit_cleanup: None,
         keep_visible_during_quit_cleanup: false,
