@@ -1,0 +1,1 @@
+- **`rune-kit` `SplitView` RTL grip pointer drag:** Inverted horizontal pointer drag deltas (`d.dx`) on `sidebar-grip` and `inspector-grip` when `d.direction() == Direction::Rtl` (sharing the `visual_sign` helper with Left/Right arrow-key resizing), leaving LTR drags unchanged (Fixes #4814).

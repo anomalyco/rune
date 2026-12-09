@@ -506,6 +506,13 @@ impl SplitView {
 
 type PaneAccess<S> = Rc<dyn for<'a> Fn(&'a mut S) -> &'a mut PaneState>;
 
+/// Resolves a pane grip's horizontal resize sign for the element's layout direction so both
+/// pointer drags and Left/Right arrow keys move the separator in the visual direction.
+#[inline]
+fn visual_sign(sign: f32, direction: Direction) -> f32 {
+    if direction == Direction::Rtl { -sign } else { sign }
+}
+
 /// Handlers for a pane's grip and toggle, typed by the app's state.
 fn pane<S: 'static>(state: PaneState, access: PaneAccess<S>, content: El, sign: f32, toggle: bool) -> Pane {
     let drag_access = access.clone();
@@ -517,7 +524,7 @@ fn pane<S: 'static>(state: PaneState, access: PaneAccess<S>, content: El, sign: 
                 match d.phase {
                     Phase::Down => p.press_grip(d.window_point()),
                     Phase::Move => {
-                        if p.drag_grip(d.window_point(), sign * d.dx) {
+                        if p.drag_grip(d.window_point(), visual_sign(sign, d.direction()) * d.dx) {
                             tx.instant();
                         } else {
                             tx.live_only();
@@ -546,8 +553,7 @@ fn pane<S: 'static>(state: PaneState, access: PaneAccess<S>, content: El, sign: 
                     Key::Left | Key::Right => {
                         let amount = if ev.mods.shift { step.coarse } else { step.fine };
                         let dir = if ev.key == Key::Right { 1.0 } else { -1.0 };
-                        let visual_sign = if tx.key_direction() == Direction::Rtl { -sign } else { sign };
-                        p.set_width(before + dir * visual_sign * amount);
+                        p.set_width(before + dir * visual_sign(sign, tx.key_direction()) * amount);
                     }
                     Key::Home if !ev.mods.shift => p.reset_width(),
                     Key::End if !ev.mods.shift => p.set_width(p.max_width()),
@@ -763,4 +769,21 @@ fn dock(d: &Dock, key: &str, p: Pane, leading: bool, content: Contents) -> El {
         slot = slot.child(grip);
     }
     slot
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Direction, visual_sign};
+
+    #[test]
+    fn visual_sign_flips_horizontal_sign_only_in_rtl() {
+        // Leading sidebar grip (sign = +1.0): widens rightward in LTR, leftward in RTL.
+        assert_eq!(visual_sign(1.0, Direction::Ltr), 1.0);
+        assert_eq!(visual_sign(1.0, Direction::Auto), 1.0);
+        assert_eq!(visual_sign(1.0, Direction::Rtl), -1.0);
+        // Trailing inspector grip (sign = -1.0): widens leftward in LTR, rightward in RTL.
+        assert_eq!(visual_sign(-1.0, Direction::Ltr), -1.0);
+        assert_eq!(visual_sign(-1.0, Direction::Auto), -1.0);
+        assert_eq!(visual_sign(-1.0, Direction::Rtl), 1.0);
+    }
 }
