@@ -455,8 +455,11 @@ impl Renderer {
             // drops, exactly as dev trimmed the pool. Nothing here reads a target's size.
             self.layers.trim_retained(0);
         } else {
-            let tiled_plan = self.plan_tiled_layers(isolate, max_dim, bpp);
+            let mut tiled_plan = self.plan_tiled_layers(isolate, max_dim, bpp);
+            let reserved_targets = self.plan_over_budget_tiled_layers(&mut tiled_plan, isolate, max_dim, bpp);
             let mono_budget = self.layers.cache_budget.saturating_sub(tiled_plan.reserved_bytes);
+            let mono_targets = MAX_RETAINED_TARGETS.saturating_sub(reserved_targets);
+            self.layers.drop_monolithic_for_tiled(&tiled_plan.accepted, spare_cap);
             for cand in &tiled_plan.accepted {
                 self.layers.plan[cand.layer_index].planned = Planned::Hidden;
             }
@@ -464,7 +467,15 @@ impl Renderer {
             // the pools as they are: `commit` then carries the moves out and `paint_layers` draws them.
             let layers = &mut self.layers;
             let pools = Pools { slots: &layers.targets, retained: &layers.retained, spare: &layers.spare, bpp };
-            layers.planner.decide(&layers.plan, &pools, mono_budget, isolate, max_dim, self.max_texture_dim);
+            layers.planner.decide_with_target_cap(
+                &layers.plan,
+                &pools,
+                mono_budget,
+                mono_targets,
+                isolate,
+                max_dim,
+                self.max_texture_dim,
+            );
             self.commit(device);
             self.update_layer_render_reuse(instances);
             self.paint_layers(device, &staging);
