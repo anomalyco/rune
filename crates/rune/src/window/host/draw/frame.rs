@@ -161,7 +161,7 @@ impl FrameHost for WindowFrame<'_> {
         let app_wake_pending = self.host.app_woken.is_pending();
         if untouched && app_wake_pending { self.state.profile.set_loop_why_if_none("an app wake on its way"); }
         #[cfg(target_os = "macos")]
-        let native_blocking = macos_native_blocking(self.state.shown.is_some(), l.native.materials.requires_sync() || l.native.native_views.requires_sync());
+        let native_blocking = macos_native_blocking(self.state.shown.is_some(), l.native.materials.requires_sync() || l.native.native_views.requires_sync() || l.native.dot_cycles.requires_sync());
         #[cfg(all(target_os = "windows", feature = "windows-system-material"))]
         let native_blocking = l.native.materials.native();
         #[cfg(not(any(target_os = "macos", all(target_os = "windows", feature = "windows-system-material"))))]
@@ -195,7 +195,7 @@ impl FrameHost for WindowFrame<'_> {
             l.set_live_resize(false);
             l.backoff_step(BackoffEvent::Lapsed);
             #[cfg(target_os = "macos")]
-            { self.host.app.rt_mut().paint.set_native_materials(l.native.materials.native()); }
+            { let nd = Self::wants_native_dot_cycles(self.state.hidden, self.host.app.rt(), self.host.trace.is_some() || self.host.args.trace.is_some()); let p = &mut self.host.app.rt_mut().paint; p.set_native_materials(l.native.materials.native()); p.set_native_dot_cycles(nd); }
             #[cfg(all(target_os = "windows", feature = "windows-system-material"))]
             { self.host.app.rt_mut().paint.set_windows_acrylic_materials(l.native.materials.native()); }
             if self.host.frame_reports.wanted() { self.host.frame_reports.set_refresh(display_hz(l)); }
@@ -222,7 +222,7 @@ impl FrameHost for WindowFrame<'_> {
         // Acquire before latching live values so a drawable wait cannot age the input.
         l.backoff_step(BackoffEvent::Lapsed);
         #[cfg(target_os = "macos")]
-        { self.host.app.rt_mut().paint.set_native_materials(l.native.materials.native()); }
+        { let nd = Self::wants_native_dot_cycles(self.state.hidden, self.host.app.rt(), self.host.trace.is_some() || self.host.args.trace.is_some()); let p = &mut self.host.app.rt_mut().paint; p.set_native_materials(l.native.materials.native()); p.set_native_dot_cycles(nd); }
         #[cfg(all(target_os = "windows", feature = "windows-system-material"))]
         { self.host.app.rt_mut().paint.set_windows_acrylic_materials(l.native.materials.native()); }
         if self.host.frame_reports.wanted() { self.host.frame_reports.set_refresh(display_hz(l)); }
@@ -425,7 +425,7 @@ impl FrameHost for WindowFrame<'_> {
     }
 
     fn post_step_check(&mut self, info: &mut StepInfo) -> PostStepCheck {
-        #[cfg(not(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android"))))]
+        #[cfg(not(any(target_os = "macos", all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))))]
         let _ = info;
         // frame-profile, `RUNE_MISS_LOOP_FRAMES=<n>`: every nth loop-only frame ends here as if its
         // drawable never came, after the step: what the next frame redraws (with
@@ -440,13 +440,17 @@ impl FrameHost for WindowFrame<'_> {
         #[cfg(target_os = "macos")]
         if !self.state.materials_checked {
             self.state.materials_checked = true;
-            let (draws, scale) = crate::system_material::present_draws(self.host.app.rt());
-            let (nv_draws, _) = crate::native_view::present_draws(self.host.app.rt());
-            let transparent = self.host.app.rt().transparent;
+            self.ensure_dot_cycles_for_capture(info);
+            let rt = self.host.app.rt();
+            let (draws, scale) = crate::system_material::present_draws(rt);
+            let (nv_draws, _) = crate::native_view::present_draws(rt);
+            let dc_draws = rt.paint.host_dot_cycles();
+            let transparent = rt.transparent;
             if let Some(l) = self.host.win.as_mut()
                 && l.surface.as_ref().is_some_and(|surface| {
                     l.native.materials.update_draws(transparent, draws, scale, &l.window, surface)
                         | l.native.native_views.update_draws(nv_draws, scale, &l.window, surface)
+                        | l.native.dot_cycles.update_draws(dc_draws, scale, &l.window, surface)
                 })
             {
                 return PostStepCheck::Reacquire(ReacquireReason::NativeMaterials);

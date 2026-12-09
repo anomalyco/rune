@@ -19,6 +19,8 @@ pub(in crate::runtime) struct CyclePaint {
     /// which `loop_step` must account for; loops culled out of view are omitted.
     drawn_loops: Vec<usize>,
     slots: Vec<Slot>,
+    pub(in crate::runtime::paint) dot_cycles: Vec<dot_cycle::DotCycleSlot>,
+    pub(in crate::runtime::paint) dot_cycle_count: usize,
     rotations: Vec<RotationSlot>,
     pub(super) slides: Vec<super::slide::Slide>,
     pub(super) slide_shown: Vec<([f32; 4], bool)>,
@@ -332,6 +334,7 @@ impl CyclePaint {
         use crate::runtime::rest::shrink_vec;
         shrink_vec(&mut self.drawn_loops, 32);
         shrink_vec(&mut self.slots, 16);
+        shrink_vec(&mut self.dot_cycles, 16);
         shrink_vec(&mut self.rotations, 16);
         shrink_vec(&mut self.slides, 16);
         shrink_vec(&mut self.slide_shown, 64);
@@ -350,6 +353,8 @@ impl CyclePaint {
         self.generation = generation;
         self.drawn_loops.clear();
         self.slots.clear();
+        self.dot_cycles.clear();
+        self.dot_cycle_count = 0;
         self.rotations.clear();
         self.slides.clear();
         self.slide_shown.clear();
@@ -416,6 +421,7 @@ impl CyclePaint {
     /// brightness) altered its emitted colours after recording.
     pub(in crate::runtime::paint) fn drop_slot_for(&mut self, node: usize) {
         if self.slots.last().is_some_and(|s| s.node == node) { self.slots.pop(); }
+        if self.dot_cycles.last().is_some_and(|s| s.node == node) { self.dot_cycles.pop(); }
         if self.track_slots.last().is_some_and(|s| s.node == node) { self.track_slots.pop(); }
     }
 
@@ -461,6 +467,7 @@ impl CyclePaint {
                 _ => {}
             }
         }
+        if let Some(slot) = self.dot_cycles.last_mut() && slot.count == 1 && slot.first_inst == start + 1 { slot.first_inst = start; slot.scale *= opacity; }
         for slot in self.track_slots.iter_mut().rev() {
             if slot.layer_folded(start, opacity) { break; }
         }
@@ -596,7 +603,7 @@ impl paint_state::PaintState {
         }
         let mut descendants = Vec::with_capacity(oc.end.saturating_sub(oc.node + 1));
         for (j, m) in nodes.iter().enumerate().take(oc.end).skip(oc.node + 1) {
-            if m.looping.is_some() {
+            if m.looping.is_some() || m.vis.cold.get().is_some_and(|c| c.dot_cycle.is_some()) {
                 self.keep.cycles.note_missed("a cycle with a nested loop");
                 return;
             }
@@ -801,6 +808,8 @@ impl RuntimeCore {
 
 }
 
+#[path = "cycle/dot_cycle.rs"]
+pub(in crate::runtime::paint) mod dot_cycle;
 #[path = "cycle/fast.rs"]
 mod fast;
 #[path = "cycle/scroll.rs"]
@@ -814,3 +823,6 @@ mod tests;
 #[cfg(test)]
 #[path = "cycle_fast_tests.rs"]
 mod fast_tests;
+#[cfg(test)]
+#[path = "cycle/dot_cycle_tests.rs"]
+mod dot_cycle_tests;

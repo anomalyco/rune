@@ -4,7 +4,7 @@
 //! Renderer-owned loops cool through presence on removal; the spinner's and skeleton's run on the
 //! wall clock, so every instance on screen keeps one phase.
 
-use rune::{Color, Cycle, El, Icon, col, el, icon, row, spacer, text};
+use rune::{Color, Cycle, DotCycle, El, Icon, col, el, icon, row, spacer, text};
 
 use crate::Kit;
 
@@ -48,21 +48,15 @@ impl Spinner {
     pub fn build(self, k: &Kit) -> El {
         let ink = self.color.unwrap_or(k.c.std_text);
         let size = self.size.unwrap_or_else(|| k.text_size(18.0));
-        let u = size / 16.0;
         // Every dot draws antialiased at its exact sub-pixel place, the box's included, as
         // Desktop's dots do: each is an SVG on a composited layer, which the browser draws where
         // layout puts it without rounding to the device grid. Snapped, a 1.75 px dot on a
         // 2.625 px pitch (14 points at 1x) rounds to bars and gaps of 1 and 2 px.
-        let mut e = el().role("progressbar").label(rune::labels::label(rune::Label::Loading)).size(size, size).pixel_snap(false);
-        for (i, d) in radar::dots().iter().enumerate() {
-            let side = d.size * u;
-            let dot = el().key(format!("d{i}")).absolute(d.x * u, d.y * u).size(side, side).radius(side * 0.24).fill(ink).a11y_hidden();
-            e = e.child(match d.cycle {
-                Some(c) => dot.cycle(Cycle { fps: self.fps, ..c }),
-                None => dot.opacity(d.still),
-            });
-        }
-        e
+        el().role("progressbar")
+            .label(rune::labels::label(rune::Label::Loading))
+            .size(size, size)
+            .pixel_snap(false)
+            .dot_cycle(DotCycle { view: radar::VIEW, color: ink, fps: self.fps, dots: radar::dots() })
     }
 }
 

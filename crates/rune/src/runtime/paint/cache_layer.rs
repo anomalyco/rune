@@ -250,6 +250,7 @@ impl RuntimeCore {
                                 && (desc || !n.vis.shadows.is_empty()))
                     })
                     || (!self.reduced_motion && self.motion.loop_active(n.id, store.node_time(n.id)))
+                    || (!self.reduced_motion && n.vis.cold.get().is_some_and(|vc| vc.dot_cycle.as_deref().is_some_and(crate::DotCycle::has_animated_dots)))
                     || (!self.reduced_motion
                         && self.text.has_animated_icons()
                         && {

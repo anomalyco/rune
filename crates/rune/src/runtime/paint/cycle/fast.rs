@@ -78,7 +78,7 @@ pub(super) struct OpacityPlan {
 
 #[inline]
 pub(super) fn opacity_slot_source(scene: &rune_motion::Scene, n: &Node) -> Option<OpacitySource> {
-    if n.looping.is_some() { return None; }
+    if n.looping.is_some() || n.vis.cold.get().is_some_and(|c| c.dot_cycle.is_some()) { return None; }
     let store = scene.store();
     let has_active = store.active_len() > 0;
     if !has_active && n.live.is_empty() { return None; }
@@ -256,7 +256,8 @@ impl paint_state::PaintState {
         if ot.disqualified || now_counts != ot.counts { return; }
         let mut descendants = Vec::with_capacity(ot.end.saturating_sub(ot.node + 1));
         for (j, m) in nodes.iter().enumerate().take(ot.end).skip(ot.node + 1) {
-            if m.looping.is_some() || m.vis_flags.raise() || m.above.is_some() || m.matched.is_some()
+            if m.looping.is_some() || m.vis.cold.get().is_some_and(|c| c.dot_cycle.is_some())
+                || m.vis_flags.raise() || m.above.is_some() || m.matched.is_some()
                 || self.is_lifted_anchor(j) || node_blocks_cycle(m)
             {
                 return;

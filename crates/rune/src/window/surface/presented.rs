@@ -19,6 +19,7 @@ pub(crate) struct Presented {
     surfaces: Vec<crate::native_surface::SurfaceStamp>,
     materials: Vec<crate::system_material::MaterialDraw>,
     native_views: Vec<crate::native_view::NativeViewStamp>,
+    host_dot_cycles: Vec<crate::runtime::HostDotCycleDraw>,
     clear: [f32; 4],
     size: (u32, u32),
     format: wgpu::TextureFormat,
@@ -49,6 +50,7 @@ impl Presented {
             p.surfaces.clear();
             p.materials.clear();
             p.native_views.clear();
+            p.host_dot_cycles.clear();
         }
     }
 
@@ -87,7 +89,7 @@ impl Presented {
             (rt.clear_color(), (config.width, config.height), rt.srgb_blend(), rt.env.scale, rt.window_scale(), rt.transparent);
         let (atlas_rasterized, atlas_resets, outlines_gen) = (rt.text.atlas.rasterized(), rt.text.atlas.resets(), rt.text.atlas.outlines.generation());
         let p = this.get_or_insert_with(|| Self {
-            valid: true, instances: Vec::new(), surfaces: Vec::new(), materials: Vec::new(), native_views: Vec::new(),
+            valid: true, instances: Vec::new(), surfaces: Vec::new(), materials: Vec::new(), native_views: Vec::new(), host_dot_cycles: Vec::new(),
             clear, size, format: config.format, srgb, scale, window_scale, transparent, composed,
             atlas_rasterized, atlas_resets, outlines_gen,
         });
@@ -95,6 +97,7 @@ impl Presented {
         p.surfaces.clear();
         p.materials.clear();
         p.native_views.clear();
+        p.host_dot_cycles.clear();
         if composed {
             p.instances.clear();
         } else {
@@ -102,6 +105,7 @@ impl Presented {
             p.surfaces.extend(rt.surfaces.iter().map(crate::native_surface::SurfaceDraw::stamp));
             p.materials.extend_from_slice(rt.system_materials());
             p.native_views.extend(rt.native_views().iter().map(crate::native_view::NativeViewDraw::stamp));
+            p.host_dot_cycles.extend_from_slice(rt.paint.host_dot_cycles());
         }
         (p.clear, p.size, p.format, p.srgb, p.scale, p.window_scale, p.transparent, p.composed, p.atlas_rasterized, p.atlas_resets, p.outlines_gen) =
             (clear, size, config.format, srgb, scale, window_scale, transparent, composed, atlas_rasterized, atlas_resets, outlines_gen);
@@ -140,6 +144,7 @@ impl Presented {
         self.valid && !self.composed && self.size == (config.width, config.height) && self.format == config.format && self.srgb == rt.srgb_blend()
             && self.scale == rt.env.scale && self.window_scale == rt.window_scale() && self.clear == rt.clear_color() && self.transparent == rt.transparent
             && self.materials.as_slice() == rt.system_materials()
+            && self.host_dot_cycles.as_slice() == rt.paint.host_dot_cycles()
             && self.native_views.len() == rt.native_views().len()
             && self.native_views.iter().zip(rt.native_views()).all(|(shown, draw)| *shown == draw.stamp())
             && self.surfaces.len() == rt.surfaces.len()

@@ -46,6 +46,7 @@ pub(super) struct NodePaint<'a> {
     pub(super) isolate: bool,
     pub(super) in_cache: bool,
     pub(super) skip_paint: bool,
+    pub(super) in_open_layer: bool,
     pub(super) loop_vis: bool,
     pub(super) gliding: bool,
     pub(super) pos_gliding: bool,
@@ -97,7 +98,7 @@ impl RuntimeCore {
             i, s, now, pinh, pcold, r, r_exact, raw_edges, shape: (snaps, origin_pt, shape_size),
             radii, w, h, sc, o, base_own, hairline_alpha, effective_opacity, base_opacity, draw, m, clip, hit_clip, fade, fade_origin,
             vp, pressed, press_to, loop_value, blur_hole, effect_emitted, cover, scale_motion, scale_lands_at_one,
-            snap_rest, next, default_ring, primitive_start, mark, isolate, in_cache, skip_paint,
+            snap_rest, next, default_ring, primitive_start, mark, isolate, in_cache, skip_paint, in_open_layer,
             loop_vis, gliding, pos_gliding, unscaled, un_snapped_offset, turn_index, direct_shape_turn, caret, video_clock, sel_ranges, mark_ranges,
             video_signature, glyph_count,
         } = node;
@@ -777,6 +778,9 @@ impl RuntimeCore {
                 border_base_a: raw_border_a,
                 eligible: leaf_cycle_eligible,
             });
+        }
+        if self.tree.nodes[i].vis.cold.get().is_some_and(|c| c.dot_cycle.is_some()) {
+            self.paint_dot_cycle(paint_keep::cycle::dot_cycle::DotCyclePaint { i, r, w, h, sc, o, hairline_alpha, effective_opacity, base_opacity, pinh, pcold, content_clip, fade, vp, mark, isolate, in_cache, skip_paint, in_open_layer, loop_vis, turn_index, direct_shape_turn, cover });
         }
         if has_web_image {
             self.record_web_image(i, r, radii, web_border_inset, effective_opacity, pinh.clip, content_clip, turn_index);

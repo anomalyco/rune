@@ -38,7 +38,7 @@ pub(super) struct ScrollSlot {
     node: usize,
     node_id: NodeId,
     end: usize,
-    inst: Range<usize>,
+    pub(super) inst: Range<usize>,
     hits: Range<usize>,
     wheel: Range<usize>,
     overlay: Range<usize>,
@@ -262,7 +262,9 @@ impl RuntimeCore {
             let mut agg_flags = 0u16;
             for j in v + 1..end {
                 let (m, rec, sr) = (&self.tree.nodes[j], k.recs[j], k.shift[j]);
-                if m.scroll.is_some() || m.virtual_list() || m.looping.is_some() || m.sticky.is_some()
+                if m.scroll.is_some() || m.virtual_list() || m.looping.is_some()
+                    || m.vis.cold.get().is_some_and(|c| c.dot_cycle.is_some())
+                    || m.sticky.is_some()
                     || m.above.is_some() || m.matched.is_some() || m.vis_flags.raise() || m.input.is_some()
                     || !m.live.is_empty() || m.handlers.get().is_some_and(|h| h.drawn_rect.is_some() || h.reveal_caret.is_some())
                     || (axes_x && m.text_spec().is_some_and(|t| t.cold.has_nowrap_line_layout()))

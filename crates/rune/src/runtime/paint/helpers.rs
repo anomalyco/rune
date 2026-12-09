@@ -571,7 +571,7 @@ pub(in crate::runtime) fn can_direct_rotate_leaf(
         && v.grid.is_none() && v.effect.is_none() && v.backdrop_blur == 0.0
         && v.clip.is_none() && v.clip_radius.is_none() && v.cutouts.is_empty()
         && v.cold.get().is_none_or(|c| {
-            c.web_image.is_none() && c.shader.is_none() && c.mask.is_none() && c.motion_blur.is_none() && c.clip_corners.is_none() && c.growth_card.is_none()
+            c.dot_cycle.is_none() && c.web_image.is_none() && c.shader.is_none() && c.mask.is_none() && c.motion_blur.is_none() && c.clip_corners.is_none() && c.growth_card.is_none()
         })
         && n.text().is_none() && n.input.is_none() && n.material.is_none() && n.native_view.is_none() && n.sticky.is_none()
         && n.focus.get().is_none_or(|f| {
@@ -626,7 +626,7 @@ pub(in crate::runtime) fn own_paints(n: &Node) -> usize {
         v.border_width() > 0.0 && (v.border().a > 0.0 || v.border_bottom.is_some() || v.group_border.is_some_and(|c| c.a > 0.0) || v.hover_border.is_some_and(|c| c.a > 0.0) || v.press_border.is_some_and(|c| c.a > 0.0)),
         v.gradient.is_some() || v.radial.is_some() || v.surface.is_some(),
         v.has_shape(),
-        v.grid.is_some(),
+        v.grid.is_some() || v.cold.get().is_some_and(|c| c.dot_cycle.is_some()),
         v.pixels.is_some(),
         !v.shadows.is_empty(),
         n.text().is_some(),

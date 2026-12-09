@@ -36,13 +36,13 @@ fn view(s: &S, cx: &mut Cx<S>) -> El {
     )
 }
 
-/// Each spinner's 25 dot opacities, in tree order.
+/// Each spinner's 25 dot opacities, in paint order (read from rendered dot instances).
 fn dots(rt: &Runtime<S>) -> (Vec<f32>, Vec<f32>) {
     let all: Vec<f32> = rt
-        .elements()
-        .into_iter()
-        .filter(|e| e.key.as_deref().is_some_and(|k| k.starts_with('d')))
-        .map(|e| e.opacity)
+        .instances
+        .iter()
+        .filter(|q| q.params[1] == rune::render::KIND_RECT && q.fill[3] > 0.0)
+        .map(|q| q.params[3])
         .collect();
     assert_eq!(all.len(), 50, "two spinners of 25 dots");
     (all[..25].to_vec(), all[25..].to_vec())

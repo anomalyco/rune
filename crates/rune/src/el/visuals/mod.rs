@@ -5,6 +5,7 @@ use super::*;
 
 mod blend_mode;
 mod color_filter;
+pub(crate) mod dot_cycle;
 mod image;
 mod interaction;
 mod motion;
@@ -12,6 +13,7 @@ mod paint;
 mod screen_scale;
 pub(crate) mod shape_builder;
 
+pub use dot_cycle::{DotCycle, DotCycleDot};
 pub use screen_scale::{ScaleMode, ScreenScale};
 pub(crate) use screen_scale::ScreenUnitOverride;
 

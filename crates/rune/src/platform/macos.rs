@@ -14,6 +14,7 @@ pub(crate) mod aspect_ratio;
 pub(crate) mod cursor;
 pub(crate) mod display_link_recovery;
 pub(crate) mod document;
+pub(crate) mod dot_cycle;
 pub(crate) mod drop;
 pub(crate) mod edr;
 mod geometry;

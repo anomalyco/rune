@@ -20,6 +20,8 @@ pub(crate) struct PaintState {
     /// The shell shows native views for the first `max_native_materials` of `materials`; their
     /// elements skip their fill and cut their shadows out of their interior.
     pub(super) native_materials: bool,
+    /// macOS live GPU windows offload eligible unobstructed `El::dot_cycle` elements to Core Animation.
+    pub(super) native_dot_cycles: bool,
     /// Wayland compositor behind-window blur backs `El::system_material` elements on this
     /// transparent surface when `WindowBackdrop::None` is active.
     pub(super) wayland_blur_materials: bool,
@@ -142,6 +144,12 @@ pub(crate) struct PaintState {
     pub(super) web_images: Vec<crate::web_image::WebImageDraw>,
     /// `El::native_view` elements built this frame, in paint order.
     pub(super) native_views: Vec<crate::native_view::NativeViewDraw>,
+    /// Pending macOS Core Animation `El::dot_cycle` offload candidates before overlap check.
+    pub(super) ca_dot_candidates: Vec<paint_keep::cycle::dot_cycle::CaDotCandidate>,
+    /// Unobstructed `El::dot_cycle` elements offloaded to Core Animation this frame.
+    pub(super) host_dot_cycles: Vec<paint_keep::cycle::dot_cycle::HostDotCycleDraw>,
+    /// Earliest ambient wake interval armed by GPU-painted `El::dot_cycle` elements this frame.
+    pub(super) dot_cycle_ambient: Option<f32>,
     /// Whether the built tree contains any `El::system_material` element this frame, including
     /// elements that painted nothing (0 opacity, dimmed out, clipped away, or opaque fill).
     pub(super) has_materials: bool,
@@ -192,6 +200,7 @@ impl PaintState {
             drawn: Vec::new(),
             srgb_blend: true,
             native_materials: false,
+            native_dot_cycles: false,
             wayland_blur_materials: false,
             #[cfg(any(test, all(target_os = "windows", feature = "windows-system-material")))]
             windows_acrylic_materials: false,
@@ -259,6 +268,9 @@ impl PaintState {
             materials: Vec::new(),
             web_images: Vec::new(),
             native_views: Vec::new(),
+            ca_dot_candidates: Vec::new(),
+            host_dot_cycles: Vec::new(),
+            dot_cycle_ambient: None,
             has_materials: false,
             has_compositor_markers: false,
             wayland_material_blurs: Vec::new(),
@@ -386,6 +398,25 @@ impl PaintState {
     #[inline]
     pub(crate) fn set_native_materials(&mut self, native: bool) {
         self.native_materials = native;
+    }
+
+    #[cfg(any(test, target_os = "macos"))]
+    #[inline]
+    pub(crate) fn set_native_dot_cycles(&mut self, native: bool) {
+        self.native_dot_cycles = native;
+    }
+
+    #[cfg_attr(any(target_arch = "wasm32", target_os = "ios", target_os = "android"), allow(dead_code))]
+    #[inline]
+    pub(crate) fn host_dot_cycles(&self) -> &[paint_keep::cycle::dot_cycle::HostDotCycleDraw] {
+        &self.host_dot_cycles
+    }
+
+    #[inline]
+    pub(in crate::runtime) fn clear_dot_cycles(&mut self) {
+        self.ca_dot_candidates.clear();
+        self.host_dot_cycles.clear();
+        self.dot_cycle_ambient = None;
     }
 
     #[cfg(any(test, all(target_os = "windows", feature = "windows-system-material")))]
