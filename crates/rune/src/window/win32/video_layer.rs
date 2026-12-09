@@ -13,10 +13,10 @@
 //! region the UI presents, which costs nothing while it's still but 12-15% of an integrated GPU
 //! while it animates (`proof\video-win\layer`).
 
-use crate::native_surface::{SurfaceDraw, place};
+use crate::native_surface::{NativeSurface, SurfaceDraw, place};
 use crate::platform::win32::dcomp_handover::Handover;
 use crate::time::Instant;
-use crate::video::LayerSurface;
+use crate::video::{LayerStatus, LayerSurface};
 use std::sync::Arc;
 use std::time::Duration;
 use windows::Win32::Graphics::DirectComposition::IDCompositionVisual;
@@ -105,7 +105,29 @@ struct Entry {
     /// Its layer's visual, and the id of the decoder's layer it shows (`visual_for`).
     visual: Option<(IDCompositionVisual, u64)>,
     /// What `RUNE_VIDEO_LOG` last printed about it.
-    logged: Option<(bool, bool, bool, bool, bool, bool, bool, bool)>,
+    logged: Option<LogWhy>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct LogWhy {
+    running: bool,
+    refused: bool,
+    isolated: bool,
+    duplicate: bool,
+    handed: bool,
+    premultiplied: bool,
+    punch_ready: bool,
+    still: bool,
+    showing: bool,
+}
+
+#[derive(Clone, Copy)]
+struct FrameEnv {
+    handed: Option<Instant>,
+    premultiplied: bool,
+    punch_ready: bool,
+    fixed_alpha: bool,
+    enabled: bool,
 }
 
 /// What a frame does about the window's layers.
@@ -158,8 +180,43 @@ impl VideoLayers {
         punch_ready: bool,
         fixed_alpha: bool,
     ) -> Frame {
+        let env = FrameEnv {
+            handed: handover.map(|_| crate::time::now()),
+            premultiplied,
+            punch_ready,
+            fixed_alpha,
+            enabled: enabled(),
+        };
+        self.frame_with(
+            draws,
+            instances,
+            env,
+            crate::video::layer,
+            crate::video::unlayer,
+            |entry, surface, at| show(handover, entry, surface, at),
+            |entry| release(handover, entry),
+            || {
+                if let Some(h) = handover {
+                    h.commit().ok();
+                }
+            },
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn frame_with(
+        &mut self,
+        draws: &[SurfaceDraw],
+        instances: &[crate::render::Instance],
+        env: FrameEnv,
+        mut layer_fn: impl FnMut(&Arc<crate::video::Shared>, Option<(u32, u32)>) -> LayerStatus,
+        mut unlayer_fn: impl FnMut(&Arc<crate::video::Shared>, &NativeSurface),
+        mut show_fn: impl FnMut(&mut Entry, Option<LayerSurface>, (i32, i32)) -> Result<(), String>,
+        mut release_fn: impl FnMut(&Entry),
+        mut commit_fn: impl FnMut(),
+    ) -> Frame {
         let mut out = Frame::default();
-        let window_ready = handover.is_some() && premultiplied && punch_ready && enabled();
+        let window_ready = env.handed.is_some() && env.premultiplied && env.punch_ready && env.enabled;
         let isolated_now = crate::render::isolated_surfaces(draws, instances);
         let mut wanted = false;
         let mut kept = Vec::with_capacity(draws.len());
@@ -167,10 +224,11 @@ impl VideoLayers {
             let (Some(video), Some(frame)) = (d.surface.video(), d.surface.latest()) else { continue };
             let key = d.surface.key();
             if kept.contains(&key) {
-                // Drawn twice in one frame: a layer can be in one place only.
+                // Drawn more than once in one frame: already stepped as non-layerable on its first draw.
                 continue;
             }
             kept.push(key);
+            let duplicate = drawn_multiple_times(draws, key);
             let upright = frame.orient.upright(frame.size);
             let image = place::image_rect(d.rect, upright, d.fit, d.place);
             let here = Place { image, node: d.rect, radii: d.radii, clip: d.clip, fade: d.fade, opacity: d.opacity };
@@ -189,41 +247,65 @@ impl VideoLayers {
                 Phase::Placing { size } | Phase::Layered { size, .. } => Some(size),
                 Phase::Drawn => None,
             };
-            let status = crate::video::layer(&entry.video, ask);
+            let status = layer_fn(&entry.video, ask);
             let isolated = isolated_now[draw_index] || entry.isolated;
-            let layerable = status.running && !status.refused && !isolated && d.opacity > 0.0 && d.filter == crate::ImageFilter::Linear;
-            wanted |= layerable && still && enabled();
+            let layerable = status.running
+                && !status.refused
+                && !isolated
+                && !duplicate
+                && d.opacity > 0.0
+                && d.filter == crate::ImageFilter::Linear;
+            wanted |= layerable && still && env.enabled;
             let seen = Seen { still, ready: layerable && window_ready, showing: status.showing, size, at };
             let before = entry.phase;
             let effect = step(&mut entry.phase, seen);
             if logging() {
-                let why = (status.running, status.refused, isolated, handover.is_some(), premultiplied, punch_ready, still, status.showing);
+                let why = LogWhy {
+                    running: status.running,
+                    refused: status.refused,
+                    isolated,
+                    duplicate,
+                    handed: env.handed.is_some(),
+                    premultiplied: env.premultiplied,
+                    punch_ready: env.punch_ready,
+                    still,
+                    showing: status.showing,
+                };
                 if entry.phase != before || entry.logged != Some(why) {
                     entry.logged = Some(why);
                     eprintln!(
-                        "rune video layer: {before:?} -> {:?} (running {}, refused {}, isolated {}, handed {}, premultiplied {}, punch {}, still {}, showing {}) at {at:?} size {size:?}",
-                        entry.phase, why.0, why.1, why.2, why.3, why.4, why.5, why.6, why.7
+                        "rune video layer: {before:?} -> {:?} (running {}, refused {}, isolated {}, duplicate {}, handed {}, premultiplied {}, punch {}, still {}, showing {}) at {at:?} size {size:?}",
+                        entry.phase,
+                        why.running,
+                        why.refused,
+                        why.isolated,
+                        why.duplicate,
+                        why.handed,
+                        why.premultiplied,
+                        why.punch_ready,
+                        why.still,
+                        why.showing,
                     );
                 }
             }
             match effect {
                 Effect::Ask(next) => {
                     if next != ask {
-                        crate::video::layer(&entry.video, next);
+                        layer_fn(&entry.video, next);
                     }
                     // Back from the layer: this frame draws the picture for now, not the one
                     // the surface held when the layer took over.
                     if matches!(before, Phase::Layered { .. }) {
-                        crate::video::unlayer(&entry.video, &d.surface);
+                        unlayer_fn(&entry.video, &d.surface);
                     }
                     out.again |= next.is_some();
                 }
-                Effect::Show { at } => match show(handover, entry, status.surface, at) {
+                Effect::Show { at } => match show_fn(entry, status.surface, at) {
                     Ok(()) => out.punched.push(key),
                     Err(e) => {
                         eprintln!("rune: a clip's layer couldn't show, the window draws it: {e}");
                         entry.phase = Phase::Drawn;
-                        crate::video::layer(&entry.video, None);
+                        layer_fn(&entry.video, None);
                     }
                 },
                 Effect::Punch => out.punched.push(key),
@@ -234,16 +316,14 @@ impl VideoLayers {
         self.entries.retain(|e| {
             let drawn = kept.contains(&e.key);
             if !drawn {
-                release(handover, e);
+                release_fn(e);
             }
             drawn
         });
-        if self.entries.len() != before
-            && let Some(h) = handover
-        {
-            h.commit().ok();
+        if self.entries.len() != before {
+            commit_fn();
         }
-        self.finish_frame(wanted, premultiplied, fixed_alpha, handover.map(|_| crate::time::now()), &mut out);
+        self.finish_frame(wanted, env.premultiplied, env.fixed_alpha, env.handed, &mut out);
         out
     }
 
@@ -413,6 +493,16 @@ fn show(handover: Option<&Handover>, entry: &mut Entry, surface: Option<LayerSur
         visual.SetOffsetY2(at.1 as f32).map_err(|e| format!("SetOffsetY: {e}"))?;
     }
     handover.commit_and_wait()
+}
+
+/// Whether `key` appears more than once in `draws` during the same frame.
+///
+/// DirectComposition hosts one visual per clip and bypasses `NativeSurface` while active
+/// (`Screen::Layer`), while `SurfaceRenderer` punches every draw sharing `key`. Keeping
+/// multi-draw surfaces on the UI shader path lets every draw render live with its own rect,
+/// placement and sampling filter without punching transparent holes.
+fn drawn_multiple_times(draws: &[SurfaceDraw], key: usize) -> bool {
+    draws.iter().filter(|d| d.surface.key() == key).take(2).count() > 1
 }
 
 /// `RUNE_VIDEO_LAYER=0` keeps every clip's pictures in the UI, as without layers.

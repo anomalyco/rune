@@ -446,3 +446,303 @@ fn transparent_dcomp_window_settles_idle_after_opaque_after_without_spinning() {
     assert_eq!(layers.opaque_deadline(), None);
     assert_eq!(layers.take_alpha(), None);
 }
+
+#[derive(Default)]
+struct FakeLayerHost {
+    showing: bool,
+    asks: Vec<(usize, Option<(u32, u32)>)>,
+    unlayered: Vec<usize>,
+    shown: Vec<(usize, (i32, i32))>,
+    released: Vec<usize>,
+    commits: usize,
+}
+
+impl FakeLayerHost {
+    fn clear_log(&mut self) {
+        self.asks.clear();
+        self.unlayered.clear();
+        self.shown.clear();
+        self.released.clear();
+        self.commits = 0;
+    }
+
+    fn run(&mut self, layers: &mut VideoLayers, draws: &[SurfaceDraw], env: FrameEnv) -> Frame {
+        let showing = self.showing;
+        let asks = &mut self.asks;
+        let unlayered = &mut self.unlayered;
+        let shown = &mut self.shown;
+        let released = &mut self.released;
+        let commits = &mut self.commits;
+        layers.frame_with(
+            draws,
+            &[],
+            env,
+            |video, ask| {
+                asks.push((Arc::as_ptr(video) as usize, ask));
+                let active = showing && ask.is_some();
+                LayerStatus {
+                    running: true,
+                    refused: false,
+                    showing: active,
+                    surface: active.then_some(LayerSurface { id: 1, handle: 1 }),
+                }
+            },
+            |_, surface| unlayered.push(surface.key()),
+            |entry, _, at| {
+                shown.push((entry.key, at));
+                Ok(())
+            },
+            |entry| released.push(entry.key),
+            || *commits += 1,
+        )
+    }
+}
+
+fn test_player_with_frame() -> (crate::Player, usize, usize) {
+    use crate::native_surface::{ByteFrame, ColorInfo, Format};
+
+    let player = crate::Player::file("missing.mp4");
+    player
+        .surface()
+        .push_bytes(
+            ByteFrame {
+                width: 4,
+                height: 2,
+                format: Format::Bgra,
+                color: ColorInfo::default(),
+                planes: [vec![0; 32], vec![]],
+            },
+            1,
+        )
+        .expect("push synthetic test frame");
+    let key = player.surface().key();
+    let video_id = Arc::as_ptr(&player.surface().video().expect("player surface carries video")) as usize;
+    (player, key, video_id)
+}
+
+fn ready_env(now: Instant) -> FrameEnv {
+    FrameEnv {
+        handed: Some(now),
+        premultiplied: true,
+        punch_ready: true,
+        fixed_alpha: false,
+        enabled: true,
+    }
+}
+
+fn loupe_draw(surface: &NativeSurface, rect: [f32; 4]) -> SurfaceDraw {
+    use crate::el::Align;
+    use crate::native_surface::{ImageFilter, SurfacePlace};
+
+    SurfaceDraw::new(surface.clone(), rect)
+        .with_place(SurfacePlace { anchor: [Align::Start; 2], unscaled: true })
+        .with_image_filter(ImageFilter::Nearest)
+}
+
+#[test]
+fn drawn_multiple_times_detects_shared_surface_keys_only() {
+    let (player_a, key_a, _) = test_player_with_frame();
+    let (player_b, key_b, _) = test_player_with_frame();
+    let plain = NativeSurface::new();
+    let plain_key = plain.key();
+
+    let main_a = SurfaceDraw::new(player_a.surface().clone(), [0.0, 0.0, 64.0, 32.0]);
+    let loupe_a = loupe_draw(player_a.surface(), [80.0, 0.0, 32.0, 16.0]);
+    let main_b = SurfaceDraw::new(player_b.surface().clone(), [160.0, 0.0, 64.0, 32.0]);
+    let plain_draw = SurfaceDraw::new(plain, [240.0, 0.0, 16.0, 16.0]);
+
+    assert!(!drawn_multiple_times(&[], key_a));
+    assert!(!drawn_multiple_times(std::slice::from_ref(&main_a), key_a));
+
+    let distinct = [main_a.clone(), main_b.clone()];
+    assert!(!drawn_multiple_times(&distinct, key_a));
+    assert!(!drawn_multiple_times(&distinct, key_b));
+
+    let mixed = [main_a.clone(), plain_draw, main_b, loupe_a.clone()];
+    assert!(drawn_multiple_times(&mixed, key_a));
+    assert!(!drawn_multiple_times(&mixed, key_b));
+    assert!(!drawn_multiple_times(&mixed, plain_key));
+
+    let triple = [main_a.clone(), main_a, loupe_a];
+    assert!(drawn_multiple_times(&triple, key_a));
+}
+
+#[test]
+fn duplicate_video_draw_never_promotes_or_punches_while_sibling_layers() {
+    let t0 = crate::time::now();
+    let (player_a, key_a, vid_a) = test_player_with_frame();
+    let (player_b, key_b, vid_b) = test_player_with_frame();
+
+    let a_main = SurfaceDraw::new(player_a.surface().clone(), [10.0, 20.0, 64.0, 32.0]);
+    let a_loupe = loupe_draw(player_a.surface(), [100.0, 20.0, 32.0, 16.0]);
+    let b_main = SurfaceDraw::new(player_b.surface().clone(), [200.0, 20.0, 64.0, 32.0]);
+    let draws = [a_main.clone(), b_main, a_loupe.clone()];
+
+    let mut layers = VideoLayers::default();
+    let mut host = FakeLayerHost { showing: true, ..FakeLayerHost::default() };
+
+    let f1 = host.run(&mut layers, &draws, ready_env(t0));
+    assert!(f1.punched.is_empty());
+    assert!(!f1.again);
+
+    let f2 = host.run(&mut layers, &draws, ready_env(t0));
+    assert!(f2.punched.is_empty());
+    assert!(f2.again, "single-draw sibling enters Phase::Placing");
+
+    let f3 = host.run(&mut layers, &draws, ready_env(t0));
+    assert_eq!(f3.punched, vec![key_b], "only the single-draw sibling may be punched");
+    assert!(!f3.again);
+
+    let f4 = host.run(&mut layers, &draws, ready_env(t0));
+    assert_eq!(f4.punched, vec![key_b]);
+    assert!(!f4.again);
+
+    let entry_a = layers.entries.iter().find(|e| e.key == key_a).expect("entry a kept");
+    let entry_b = layers.entries.iter().find(|e| e.key == key_b).expect("entry b kept");
+    assert_eq!(entry_a.phase, Phase::Drawn);
+    assert_eq!(entry_b.phase, Phase::Layered { size: (64, 32), at: (200, 20) });
+    assert!(
+        host.asks.iter().all(|&(vid, ask)| vid != vid_a || ask.is_none()),
+        "duplicated clip must never request a DirectComposition layer"
+    );
+    assert!(host.asks.iter().any(|&(vid, ask)| vid == vid_b && ask == Some((64, 32))));
+    assert_eq!(host.shown, vec![(key_b, (200, 20))]);
+    assert!(host.unlayered.is_empty());
+    assert!(host.released.is_empty());
+    assert_eq!(host.commits, 0);
+
+    // When only a duplicated clip is drawn on an opaque window, it must not request a swap-chain
+    // switch to premultiplied alpha.
+    let mut opaque_layers = VideoLayers::default();
+    let mut opaque_host = FakeLayerHost { showing: true, ..FakeLayerHost::default() };
+    let opaque_env = FrameEnv { premultiplied: false, ..ready_env(t0) };
+    let dup_only = [a_main, a_loupe];
+    for _ in 0..3 {
+        let frame = opaque_host.run(&mut opaque_layers, &dup_only, opaque_env);
+        assert!(frame.punched.is_empty());
+        assert!(!frame.again);
+        assert_eq!(opaque_layers.take_alpha(), None);
+    }
+}
+
+#[test]
+fn layered_video_unlayers_immediately_when_second_draw_appears_and_repromotes_when_closed() {
+    let t0 = crate::time::now();
+    let t1 = t0 + Duration::from_millis(16);
+    let (player, key, vid) = test_player_with_frame();
+    let main = SurfaceDraw::new(player.surface().clone(), [10.0, 20.0, 64.0, 32.0]);
+    let loupe = loupe_draw(player.surface(), [100.0, 20.0, 32.0, 16.0]);
+
+    let mut layers = VideoLayers::default();
+    let mut host = FakeLayerHost::default();
+
+    // Frames 1-3: promote single-draw clip to Phase::Layered.
+    let f1 = host.run(&mut layers, std::slice::from_ref(&main), ready_env(t0));
+    assert!(f1.punched.is_empty());
+    let f2 = host.run(&mut layers, std::slice::from_ref(&main), ready_env(t0));
+    assert!(f2.punched.is_empty() && f2.again);
+    host.showing = true;
+    let f3 = host.run(&mut layers, std::slice::from_ref(&main), ready_env(t0));
+    assert_eq!(f3.punched, vec![key]);
+    assert_eq!(layers.entries[0].phase, Phase::Layered { size: (64, 32), at: (10, 20) });
+
+    // Frame 4: a second draw of the same surface appears while the first draw stays still.
+    // The clip must unlayer immediately on this frame without punching either draw.
+    host.clear_log();
+    let both = [main.clone(), loupe];
+    let f4 = host.run(&mut layers, &both, ready_env(t1));
+    assert!(f4.punched.is_empty(), "neither draw may be punched when drawn twice");
+    assert!(!f4.again);
+    assert_eq!(layers.entries[0].phase, Phase::Drawn);
+    assert_eq!(host.asks, vec![(vid, Some((64, 32))), (vid, None)]);
+    assert_eq!(host.unlayered, vec![key], "unlayer must push the live picture before prepare");
+    assert!(host.shown.is_empty());
+    assert!(host.released.is_empty());
+    assert_eq!(host.commits, 0);
+    assert_eq!(layers.opaque_deadline(), Some(t1 + OPAQUE_AFTER));
+
+    // Frame 5: staying on two draws keeps Phase::Drawn with no redundant unlayer or layer ask.
+    host.showing = false;
+    host.clear_log();
+    let f5 = host.run(&mut layers, &both, ready_env(t1));
+    assert!(f5.punched.is_empty());
+    assert!(!f5.again);
+    assert_eq!(layers.entries[0].phase, Phase::Drawn);
+    assert_eq!(host.asks, vec![(vid, None)]);
+    assert!(host.unlayered.is_empty());
+
+    // Frame 6: closing the second draw lets the still single draw re-enter Phase::Placing.
+    host.clear_log();
+    let f6 = host.run(&mut layers, std::slice::from_ref(&main), ready_env(t1));
+    assert!(f6.punched.is_empty());
+    assert!(f6.again);
+    assert_eq!(layers.entries[0].phase, Phase::Placing { size: (64, 32) });
+    assert_eq!(host.asks, vec![(vid, None), (vid, Some((64, 32)))]);
+    assert_eq!(layers.opaque_deadline(), None);
+
+    // Frame 7: once the decoder reports a picture on the new layer, punching resumes.
+    host.showing = true;
+    host.clear_log();
+    let f7 = host.run(&mut layers, std::slice::from_ref(&main), ready_env(t1));
+    assert_eq!(f7.punched, vec![key]);
+    assert!(!f7.again);
+    assert_eq!(layers.entries[0].phase, Phase::Layered { size: (64, 32), at: (10, 20) });
+    assert_eq!(host.shown, vec![(key, (10, 20))]);
+}
+
+#[test]
+fn duplicate_inserted_before_layered_draw_still_unlayers_immediately() {
+    let t0 = crate::time::now();
+    let (player, key, vid) = test_player_with_frame();
+    let main = SurfaceDraw::new(player.surface().clone(), [10.0, 20.0, 64.0, 32.0]);
+    let loupe = loupe_draw(player.surface(), [100.0, 20.0, 32.0, 16.0]);
+
+    let mut layers = VideoLayers::default();
+    let mut host = FakeLayerHost::default();
+    assert!(host.run(&mut layers, std::slice::from_ref(&main), ready_env(t0)).punched.is_empty());
+    assert!(host.run(&mut layers, std::slice::from_ref(&main), ready_env(t0)).again);
+    host.showing = true;
+    let promoted = host.run(&mut layers, std::slice::from_ref(&main), ready_env(t0));
+    assert_eq!(promoted.punched, vec![key]);
+
+    host.clear_log();
+    let reversed = [loupe, main];
+    let frame = host.run(&mut layers, &reversed, ready_env(t0));
+    assert!(frame.punched.is_empty());
+    assert!(!frame.again);
+    assert_eq!(layers.entries[0].phase, Phase::Drawn);
+    assert_eq!(host.asks, vec![(vid, Some((64, 32))), (vid, None)]);
+    assert_eq!(host.unlayered, vec![key]);
+    assert!(host.shown.is_empty());
+    assert!(host.released.is_empty());
+    assert_eq!(host.commits, 0);
+}
+
+#[test]
+fn placing_video_aborts_without_showing_or_punching_when_second_draw_appears() {
+    let t0 = crate::time::now();
+    let (player, _, vid) = test_player_with_frame();
+    let main = SurfaceDraw::new(player.surface().clone(), [10.0, 20.0, 64.0, 32.0]);
+    let loupe = loupe_draw(player.surface(), [100.0, 20.0, 32.0, 16.0]);
+
+    let mut layers = VideoLayers::default();
+    let mut host = FakeLayerHost::default();
+    assert!(host.run(&mut layers, std::slice::from_ref(&main), ready_env(t0)).punched.is_empty());
+    let placing = host.run(&mut layers, std::slice::from_ref(&main), ready_env(t0));
+    assert!(placing.again);
+    assert_eq!(layers.entries[0].phase, Phase::Placing { size: (64, 32) });
+
+    // Even if the decoder finishes its first layer picture on this frame, the new duplicate
+    // must abort Placing before Show runs.
+    host.showing = true;
+    host.clear_log();
+    let frame = host.run(&mut layers, &[main, loupe], ready_env(t0));
+    assert!(frame.punched.is_empty());
+    assert!(!frame.again);
+    assert_eq!(layers.entries[0].phase, Phase::Drawn);
+    assert_eq!(host.asks, vec![(vid, Some((64, 32))), (vid, None)]);
+    assert!(host.shown.is_empty());
+    assert!(host.unlayered.is_empty());
+    assert!(host.released.is_empty());
+    assert_eq!(host.commits, 0);
+}

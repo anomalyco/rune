@@ -1,0 +1,1 @@
+- Windows: keep a playing `Player` (`NativeSurface`) on the UI shader path whenever it is drawn more than once in the same frame, so duplicate draws (such as a main player plus a zoomed preview or loupe) render live with their own rect, placement, and filter instead of punching transparent DirectComposition holes.
