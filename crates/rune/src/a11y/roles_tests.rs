@@ -299,3 +299,102 @@ fn separator_nodes_in_accesskit_tree_cover_static_interactive_and_excluded_cases
 
     assert!(find(&dump, "hidden-divider").is_none());
 }
+
+#[test]
+fn intern_role_round_trips_every_canonical_role_and_rejects_invalid_and_non_canonical_case() {
+    const CONST_TIMER: Option<&'static str> = intern_role("timer");
+    const CONST_LISTBOX: Option<&'static str> = intern_role("listbox");
+    const CONST_OPTION: Option<&'static str> = intern_role("option");
+    const CONST_INVALID: Option<&'static str> = intern_role("widget");
+    assert_eq!(CONST_TIMER, Some("timer"));
+    assert_eq!(CONST_LISTBOX, Some("listbox"));
+    assert_eq!(CONST_OPTION, Some("option"));
+    assert_eq!(CONST_INVALID, None);
+
+    for (i, row) in ROLES.iter().enumerate() {
+        let owned = row.name.to_owned();
+        let interned = intern_role(&owned).unwrap_or_else(|| panic!("missing role {}", row.name));
+        assert_eq!(interned, row.name);
+        assert!(
+            std::ptr::eq(interned, row.name),
+            "intern_role must return the static slice from ROLES for {}",
+            row.name
+        );
+        assert_eq!(index(&owned), Some(i as u8));
+        assert_eq!(spec(&owned).map(|s| s.name), Some(row.name));
+
+        // Exact lowercase only: uppercase and title-case variants must be rejected.
+        let upper = row.name.to_ascii_uppercase();
+        assert_eq!(intern_role(&upper), None, "uppercase {upper} must return None");
+        let mut chars = row.name.chars();
+        let first = chars.next().expect("non-empty role").to_ascii_uppercase();
+        let title = format!("{first}{}", chars.as_str());
+        assert_eq!(intern_role(&title), None, "mixed-case {title} must return None");
+    }
+
+    for expected in [
+        "checkbox",
+        "button",
+        "separator",
+        "status",
+        "alert",
+        "tab",
+        "tabpanel",
+        "dialog",
+        "menu",
+        "menuitem",
+        "timer",
+        "listbox",
+        "option",
+        "tree",
+        "treeitem",
+        "radiogroup",
+        "toolbar",
+        "table",
+        "row",
+        "grid",
+        "gridcell",
+        "alertdialog",
+        "log",
+        "feed",
+        "meter",
+        "presentation",
+        "none",
+    ] {
+        assert_eq!(intern_role(expected), Some(expected));
+    }
+
+    let overlong = "a".repeat(64);
+    for bad in [
+        "",
+        "a",
+        "ab",
+        "widget",
+        "button ",
+        " button",
+        "button\n",
+        "listbox\0",
+        "list_box",
+        "buttön",
+        overlong.as_str(),
+    ] {
+        assert_eq!(intern_role(bad), None, "unexpected match for {bad:?}");
+        assert_eq!(index(bad), None, "unexpected index for {bad:?}");
+        assert!(spec(bad).is_none(), "unexpected spec for {bad:?}");
+    }
+
+    // Verify open-addressing probe lengths stay bounded for constant-time lookup.
+    let mask = ROLE_INDEX_LEN - 1;
+    let mut max_probes = 0usize;
+    for row in ROLES {
+        let mut slot = hash_role(row.name.as_bytes()) & mask;
+        let mut probes = 1usize;
+        while ROLE_INDEX[slot] != EMPTY_SLOT && ROLES[ROLE_INDEX[slot] as usize].name != row.name {
+            slot = (slot + 1) & mask;
+            probes += 1;
+        }
+        assert_ne!(ROLE_INDEX[slot], EMPTY_SLOT);
+        max_probes = max_probes.max(probes);
+    }
+    assert!(max_probes <= 8, "unexpectedly deep probe chain: {max_probes}");
+}

@@ -117,9 +117,12 @@ module.exports = {
     let mut rt = Runtime::new(
         Host { script, panel },
         |s: &Host, _: &mut Cx<Host>| {
-            s.script.with_event_tag(42, || {
-                s.script.render_fn::<Host>("panel", 1, true, &s.panel, &[])
-            })
+            s.script
+                .with_event_tag(42, || {
+                    s.script.render_fn::<Host>("panel", 1, true, &s.panel, &[])
+                })
+                .expect("render ok")
+                .expect("render present")
         },
         (240.0, 360.0),
         Env::new(true, 1.0),
@@ -280,20 +283,30 @@ module.exports = {
     let mut rt = Runtime::new(
         Host { script, btn },
         |s: &Host, _: &mut Cx<Host>| {
-            let untagged =
-                s.script
-                    .render_fn::<Host>("u", 1, true, &s.btn, &[Data::from("untagged")]);
+            let untagged = s
+                .script
+                .render_fn::<Host>("u", 1, true, &s.btn, &[Data::from("untagged")])
+                .expect("untagged ok")
+                .expect("untagged present");
             let (outer_before, inner, outer_after) = s.script.with_event_tag(1, || {
                 let a = s
                     .script
-                    .render_fn::<Host>("a", 1, true, &s.btn, &[Data::from("tag1-a")]);
-                let b = s.script.with_event_tag(2, || {
-                    s.script
-                        .render_fn::<Host>("b", 1, true, &s.btn, &[Data::from("tag2")])
-                });
+                    .render_fn::<Host>("a", 1, true, &s.btn, &[Data::from("tag1-a")])
+                    .expect("a ok")
+                    .expect("a present");
+                let b = s
+                    .script
+                    .with_event_tag(2, || {
+                        s.script
+                            .render_fn::<Host>("b", 1, true, &s.btn, &[Data::from("tag2")])
+                    })
+                    .expect("b ok")
+                    .expect("b present");
                 let c = s
                     .script
-                    .render_fn::<Host>("c", 1, true, &s.btn, &[Data::from("tag1-c")]);
+                    .render_fn::<Host>("c", 1, true, &s.btn, &[Data::from("tag1-c")])
+                    .expect("c ok")
+                    .expect("c present");
                 (a, b, c)
             });
             col()
@@ -387,10 +400,18 @@ module.exports = {
             tag: Some(7),
         },
         |s: &Host, _: &mut Cx<Host>| match s.tag {
-            Some(t) => s.script.with_event_tag(t, || {
-                s.script.render_fn::<Host>("panel", 1, true, &s.panel, &[])
-            }),
-            None => s.script.render_fn::<Host>("panel", 1, true, &s.panel, &[]),
+            Some(t) => s
+                .script
+                .with_event_tag(t, || {
+                    s.script.render_fn::<Host>("panel", 1, true, &s.panel, &[])
+                })
+                .expect("tagged ok")
+                .expect("tagged present"),
+            None => s
+                .script
+                .render_fn::<Host>("panel", 1, true, &s.panel, &[])
+                .expect("untagged ok")
+                .expect("untagged present"),
         },
         (120.0, 40.0),
         Env::new(true, 1.0),
@@ -487,14 +508,22 @@ module.exports = {
         Host { script, panel },
         |s: &Host, _: &mut Cx<Host>| {
             // Render the EXACT same surface ID ("shared") under two different tags in one frame.
-            let win1 = s.script.with_event_tag(101, || {
-                s.script
-                    .render_fn::<Host>("shared", 1, true, &s.panel, &[Data::from("w1")])
-            });
-            let win2 = s.script.with_event_tag(202, || {
-                s.script
-                    .render_fn::<Host>("shared", 1, true, &s.panel, &[Data::from("w2")])
-            });
+            let win1 = s
+                .script
+                .with_event_tag(101, || {
+                    s.script
+                        .render_fn::<Host>("shared", 1, true, &s.panel, &[Data::from("w1")])
+                })
+                .expect("win1 ok")
+                .expect("win1 present");
+            let win2 = s
+                .script
+                .with_event_tag(202, || {
+                    s.script
+                        .render_fn::<Host>("shared", 1, true, &s.panel, &[Data::from("w2")])
+                })
+                .expect("win2 ok")
+                .expect("win2 present");
             col().size(120.0, 80.0).children([win1, win2])
         },
         (120.0, 80.0),

@@ -472,28 +472,40 @@ fn decode_props(
 const MAX_CHILDREN: usize = 1_000_000;
 const MAX_CHILD_NEST_DEPTH: usize = 32;
 
-/// Takes a rendered root or memo result: `null`/`undefined` becomes an empty element, a UI node
-/// handle is unwrapped, and a Fragment array yields empty / single unwrapped element / `col`.
-pub(crate) fn take_node_or_fragment(ctx: &HostCtx<'_>, out: Val, what: &str) -> Result<El, String> {
+/// Takes a rendered root result, keeping `null`/`undefined` distinct (`Ok(None)`) from an
+/// explicitly rendered empty fragment array (`Ok(Some(rune::el()))`).
+pub(crate) fn take_node_or_fragment_opt(
+    ctx: &HostCtx<'_>,
+    out: Val,
+    what: &str,
+) -> Result<Option<El>, String> {
     if out.is_nullish() {
-        return Ok(rune::el());
+        return Ok(None);
     }
     if let Some(handle) = unwrap_handle(ctx, out) {
-        return top(|f| f.take(handle)).unwrap_or_else(|| Err("no render in progress".into()));
+        return top(|f| f.take(handle))
+            .unwrap_or_else(|| Err("no render in progress".into()))
+            .map(Some);
     }
     if ctx.is_array(out) {
         let mut els = top(|f| take_children(ctx, out, f))
             .unwrap_or_else(|| Err("no render in progress".into()))?;
-        return Ok(match els.len() {
+        return Ok(Some(match els.len() {
             0 => rune::el(),
             1 => els.swap_remove(0),
             _ => col().children(els),
-        });
+        }));
     }
     Err(format!(
         "{what} must return a ui node, not a {}",
         ctx.type_name(out)
     ))
+}
+
+/// Takes a rendered root or memo result: `null`/`undefined` becomes an empty element, a UI node
+/// handle is unwrapped, and a Fragment array yields empty / single unwrapped element / `col`.
+pub(crate) fn take_node_or_fragment(ctx: &HostCtx<'_>, out: Val, what: &str) -> Result<El, String> {
+    take_node_or_fragment_opt(ctx, out, what).map(|el| el.unwrap_or_else(rune::el))
 }
 
 /// Takes elements from a children array (flattening nested arrays such as JSX Fragments);

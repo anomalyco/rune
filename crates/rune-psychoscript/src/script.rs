@@ -37,12 +37,13 @@ pub(crate) struct Inner {
     pub(crate) shadows: RefCell<Option<Shadows>>,
     pub(crate) event_router: RefCell<Option<EventRouter>>,
     pub(crate) event_tags: RefCell<Vec<u64>>,
-    vm: RefCell<Option<Rc<Vm>>>,
+    pub(crate) vm: RefCell<Option<Rc<Vm>>>,
     pub(crate) compiled: RefCell<Option<Compiled>>,
     pub(crate) sources: RefCell<Sources>,
     pub(crate) failed: RefCell<Option<ScriptError>>,
     pub(crate) version: Cell<u64>,
     pub(crate) salt: Cell<u64>,
+    pub(crate) absent_renders: RefCell<crate::absent::AbsentCache>,
     pub(crate) dark: Cell<bool>,
     pub(crate) reduced_motion: Cell<bool>,
     pub(crate) force_reduced_motion: Cell<bool>,
@@ -109,7 +110,7 @@ impl Script {
         let i = &self.inner;
         let prev = i.effective_reduced_motion();
         if i.force_reduced_motion.replace(on) != on && i.effective_reduced_motion() != prev {
-            i.salt.set(i.salt.get().wrapping_add(1));
+            i.bump_salt();
         }
     }
 
@@ -120,13 +121,13 @@ impl Script {
     /// Replaces the colour palette at runtime and invalidates cached memos.
     pub fn set_palette(&self, palette: Palette) {
         *self.inner.palette.borrow_mut() = palette;
-        self.inner.salt.set(self.inner.salt.get().wrapping_add(1));
+        self.inner.bump_salt();
     }
 
     /// Replaces the elevation shadows resolver at runtime and invalidates cached memos.
     pub fn set_shadows(&self, shadows: Option<Shadows>) {
         *self.inner.shadows.borrow_mut() = shadows;
-        self.inner.salt.set(self.inner.salt.get().wrapping_add(1));
+        self.inner.bump_salt();
     }
 
     /// Runs due async Promise completions, timers, deferred tasks, scroll events, and file-watch reloads.
@@ -340,6 +341,7 @@ impl Inner {
             failed: RefCell::new(None),
             version: Cell::new(1),
             salt: Cell::new(1),
+            absent_renders: RefCell::default(),
             dark: Cell::new(true),
             reduced_motion: Cell::new(false),
             force_reduced_motion: Cell::new(false),
@@ -397,6 +399,13 @@ impl Inner {
 
     fn bump(&self) {
         self.version.set(self.version.get().wrapping_add(1));
+    }
+
+    pub(crate) fn bump_salt(&self) {
+        self.salt.set(self.salt.get().wrapping_add(1));
+        if let Ok(mut absent) = self.absent_renders.try_borrow_mut() {
+            absent.clear();
+        }
     }
 
     pub(crate) fn log(&self, level: LogLevel, message: &str) {
@@ -765,7 +774,7 @@ impl Inner {
         *self.failed.borrow_mut() = None;
         self.warned.borrow_mut().clear();
         self.scroll.borrow_mut().clear();
-        self.salt.set(self.salt.get().wrapping_add(1));
+        self.bump_salt();
         if let Some(vm) = self.vm() {
             self.settle(&vm, None, true);
             if let Ok(mut session) = vm.session.try_borrow_mut() {
@@ -841,6 +850,9 @@ impl Inner {
         }
         if let Ok(mut s) = self.scroll.try_borrow_mut() {
             s.trim();
+        }
+        if let Ok(mut a) = self.absent_renders.try_borrow_mut() {
+            a.trim();
         }
         if let Ok(mut t) = self.event_tags.try_borrow_mut() {
             let cap = t.len().saturating_mul(2).max(4);

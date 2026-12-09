@@ -13,10 +13,10 @@ use crate::handle::{JsFn, JsObj};
 use crate::options::{EventRouter, RoutedEvent};
 use crate::script::{Inner, LogLevel, Reload};
 use crate::sources::{Compiled, Sources};
-use crate::ui::nodes::take_node_or_fragment;
+use crate::ui::nodes::take_node_or_fragment_opt;
 use crate::ui::props;
 use crate::ui::rows::Spec;
-use crate::ui::view::{mix, mix_salt, prefixed_id};
+use crate::ui::view::{mix_salt, mix_version, prefixed_id};
 use crate::ui::{Callback, Env, Event, attach, with_frame};
 use crate::vm::{Vm, export_fn_in_ctx};
 use crate::{Data, ErrorKind, Script, ScriptError};
@@ -44,7 +44,15 @@ impl Script {
         self.inner.vm().and_then(|vm| vm.module_obj())
     }
 
-    /// Renders `f(view, ...args)`, memoized as `id` on `version`. Shows an error card on failure.
+    /// Renders `f(view, ...args)`, memoized as `id` on `version`.
+    ///
+    /// - `null` / `undefined` returns `Ok(None)` and caches the absence under `(id, version)` so
+    ///   steady frames do not re-enter the VM.
+    /// - An empty fragment (`<></>`, `ui.h(ui.Fragment, null)`, `[]`) returns `Ok(Some(el))` with
+    ///   an empty element, distinct from `Ok(None)`.
+    /// - A thrown exception, invalid return value, or stopped/mismatched VM returns `Err(err)`
+    ///   without caching a placeholder. Call [`Script::error_card`] to build Rune's standard error
+    ///   card.
     pub fn render_fn<S: 'static>(
         &self,
         id: &str,
@@ -52,21 +60,15 @@ impl Script {
         dark: bool,
         f: &JsFn,
         args: &[Data],
-    ) -> El {
-        let i = &self.inner;
-        i.dark.set(dark);
-        let tag = i.current_event_tag();
-        let memo_id = prefixed_id(&i.prefix, id, tag);
-        let salt = mix_salt(i.salt.get(), dark, i.effective_reduced_motion(), tag);
-        rune::memo::memo_with_hash(memo_id, mix(version, salt), || {
-            let key = prefixed_id(&i.prefix, id, tag);
-            i.try_render_data::<S>(Rc::from(id), dark, f, args)
-                .unwrap_or_else(|err| i.error_el::<S>(&err.message, dark))
-                .key(key)
-        })
+    ) -> Result<Option<El>, ScriptError> {
+        self.inner
+            .render_fn_memo(id, version, dark, f, |i, surface| {
+                i.try_render_data::<S>(surface, dark, f, args)
+            })
     }
 
-    /// Renders `f(view, ...args)` with custom zero-copy JS argument construction, memoized by `(id, version)`.
+    /// Renders `f(view, ...args)` with custom zero-copy JS argument construction, memoized by
+    /// `(id, version)`. Follows the same optional-node and error contract as [`Script::render_fn`].
     pub fn render_fn_with<S: 'static>(
         &self,
         id: &str,
@@ -74,41 +76,43 @@ impl Script {
         dark: bool,
         f: &JsFn,
         build_args: impl FnOnce(&mut HostCtx<'_>) -> Vec<Val>,
-    ) -> El {
-        let i = &self.inner;
-        i.dark.set(dark);
-        let tag = i.current_event_tag();
-        let memo_id = prefixed_id(&i.prefix, id, tag);
-        let salt = mix_salt(i.salt.get(), dark, i.effective_reduced_motion(), tag);
-        rune::memo::memo_with_hash(memo_id, mix(version, salt), || {
-            let key = prefixed_id(&i.prefix, id, tag);
-            i.render_with::<S>(Rc::from(id), dark, f, build_args)
-                .key(key)
-        })
+    ) -> Result<Option<El>, ScriptError> {
+        self.inner
+            .render_fn_memo(id, version, dark, f, |i, surface| {
+                i.try_render_with::<S>(surface, dark, f, build_args)
+            })
     }
 
-    /// Renders `f(view, ...args)` uncached, returning `Result<El, ScriptError>`.
+    /// Renders `f(view, ...args)` uncached, distinguishing absent (`Ok(None)` for `null` /
+    /// `undefined`), present (`Ok(Some(el))`, including empty fragments), and errors (`Err`).
     pub fn try_render_fn<S: 'static>(
         &self,
         dark: bool,
         f: &JsFn,
         args: &[Data],
-    ) -> Result<El, ScriptError> {
+    ) -> Result<Option<El>, ScriptError> {
         let i = &self.inner;
         i.dark.set(dark);
         i.try_render_data::<S>(Rc::from("fn"), dark, f, args)
     }
 
     /// Renders `f(view, ...args)` uncached with custom zero-copy JS argument construction.
+    /// Follows the same optional-node and error contract as [`Script::try_render_fn`].
     pub fn try_render_fn_with<S: 'static>(
         &self,
         dark: bool,
         f: &JsFn,
         build_args: impl FnOnce(&mut HostCtx<'_>) -> Vec<Val>,
-    ) -> Result<El, ScriptError> {
+    ) -> Result<Option<El>, ScriptError> {
         let i = &self.inner;
         i.dark.set(dark);
         i.try_render_with::<S>(Rc::from("fn"), dark, f, build_args)
+    }
+
+    /// Builds Rune's standard error card (message, source snippet when located, and reload action)
+    /// for a [`ScriptError`] returned by [`Script::render_fn`] or [`Script::try_render_fn`].
+    pub fn error_card<S: 'static>(&self, err: &ScriptError, dark: bool) -> El {
+        self.inner.error_el::<S>(&err.message, dark)
     }
 
     /// Runs `f(...args)` as a task (async-safe, errors logged, drains microtasks & defers).
@@ -413,6 +417,103 @@ impl Inner {
         )
     }
 
+    fn check_render_fn_ready(&self, f: &JsFn) -> Result<(), ScriptError> {
+        if let Some(err) = self.failed.borrow().as_ref() {
+            return Err(err.clone());
+        }
+        let vm = self.vm.borrow();
+        let Some(vm) = vm.as_ref() else {
+            return Err(ScriptError::new(
+                ErrorKind::Missing,
+                "the script isn't running",
+            ));
+        };
+        if vm.id != f.vm_id() {
+            return Err(ScriptError::new(
+                ErrorKind::Missing,
+                "function belongs to a previous VM",
+            ));
+        }
+        if vm.view.is_none() {
+            return Err(ScriptError::new(
+                ErrorKind::Missing,
+                "UI is disabled for this script (ScriptOptions::with_ui(false))",
+            ));
+        }
+        Ok(())
+    }
+
+    fn render_fn_memo(
+        &self,
+        id: &str,
+        version: u64,
+        dark: bool,
+        f: &JsFn,
+        run: impl FnOnce(&Self, Rc<str>) -> Result<Option<El>, ScriptError>,
+    ) -> Result<Option<El>, ScriptError> {
+        self.dark.set(dark);
+        self.check_render_fn_ready(f)?;
+        let tag = self.current_event_tag();
+        let salt_before = self.salt.get();
+        let generation = self.absent_renders.borrow().generation(id);
+        let salt = mix_salt(salt_before, dark, self.effective_reduced_motion(), tag);
+        let combined = mix_version(version, salt, generation);
+        let memo_id = prefixed_id(&self.prefix, id, tag);
+        enum Outcome {
+            Hit,
+            Present,
+            Absent,
+            Failed(ScriptError),
+        }
+        let mut outcome = Outcome::Hit;
+        let built =
+            rune::memo::memo_with_hash(memo_id, combined, || match run(self, Rc::from(id)) {
+                Ok(Some(el)) => {
+                    outcome = Outcome::Present;
+                    el.key(prefixed_id(&self.prefix, id, tag))
+                }
+                Ok(None) => {
+                    outcome = Outcome::Absent;
+                    rune::el()
+                }
+                Err(err) => {
+                    outcome = Outcome::Failed(err);
+                    rune::el()
+                }
+            });
+        match outcome {
+            Outcome::Hit => {
+                if self.absent_renders.borrow().contains(id, combined) {
+                    Ok(None)
+                } else {
+                    Ok(Some(built))
+                }
+            }
+            Outcome::Present => {
+                if self.salt.get() == salt_before {
+                    self.absent_renders
+                        .borrow_mut()
+                        .record_present(id, combined);
+                }
+                Ok(Some(built))
+            }
+            Outcome::Absent => {
+                if self.salt.get() == salt_before
+                    && self.absent_renders.borrow_mut().record_absent(id, combined)
+                {
+                    self.bump_salt();
+                }
+                Ok(None)
+            }
+            Outcome::Failed(err) => {
+                if self.salt.get() == salt_before {
+                    self.bump_salt();
+                }
+                Err(err)
+            }
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn run_render<S: 'static>(
         &self,
@@ -423,7 +524,7 @@ impl Inner {
         event_tag: Option<u64>,
         is_row: bool,
         call: impl FnOnce(&mut HostCtx<'_>, Val) -> Result<Val, ScriptError>,
-    ) -> Result<El, ScriptError> {
+    ) -> Result<Option<El>, ScriptError> {
         let env = self.env(vm, surface, dark, reduced_motion, event_tag);
         let Some(view_handle) = vm.view else {
             return Err(ScriptError::new(
@@ -432,9 +533,9 @@ impl Inner {
             ));
         };
         let built = with_frame(attach::<S>(), env.clone(), || {
-            self.timed(vm, |vm, session| -> Result<El, ScriptError> {
+            self.timed(vm, |vm, session| -> Result<Option<El>, ScriptError> {
                 session
-                    .with_ctx(|ctx| -> Result<El, ScriptError> {
+                    .with_ctx(|ctx| -> Result<Option<El>, ScriptError> {
                         let view_val = ctx.get_val(view_handle);
                         if vm.last_dark.get() != Some(dark) {
                             ctx.obj_set_str(view_val, "dark", Val::bool(dark));
@@ -445,7 +546,7 @@ impl Inner {
                             vm.last_reduced_motion.set(Some(reduced_motion));
                         }
                         let out = call(ctx, view_val)?;
-                        take_root(ctx, out)
+                        take_root_opt(ctx, out)
                     })
                     .map_err(ScriptError::from)?
             })
@@ -459,25 +560,14 @@ impl Inner {
         self.metrics.set(m);
         self.note_schedule(vm);
         if env.memo_failed.get() {
-            self.salt.set(self.salt.get().wrapping_add(1));
+            self.bump_salt();
         }
         built.inspect_err(|err| {
             self.log(LogLevel::Error, &err.message);
             if !is_row {
-                self.salt.set(self.salt.get().wrapping_add(1));
+                self.bump_salt();
             }
         })
-    }
-
-    fn render_with<S: 'static>(
-        &self,
-        surface: Rc<str>,
-        dark: bool,
-        f: &JsFn,
-        build_args: impl FnOnce(&mut HostCtx<'_>) -> Vec<Val>,
-    ) -> El {
-        self.try_render_with::<S>(surface, dark, f, build_args)
-            .unwrap_or_else(|err| self.error_el::<S>(&err.message, dark))
     }
 
     fn try_render_data<S: 'static>(
@@ -486,7 +576,7 @@ impl Inner {
         dark: bool,
         f: &JsFn,
         args: &[Data],
-    ) -> Result<El, ScriptError> {
+    ) -> Result<Option<El>, ScriptError> {
         self.try_render_call::<S>(surface, dark, f, |ctx, view_val, func| {
             if args.len() < 8 {
                 let mut call_args = [Val::UNDEFINED; 8];
@@ -510,7 +600,7 @@ impl Inner {
         dark: bool,
         f: &JsFn,
         build_args: impl FnOnce(&mut HostCtx<'_>) -> Vec<Val>,
-    ) -> Result<El, ScriptError> {
+    ) -> Result<Option<El>, ScriptError> {
         self.try_render_call::<S>(surface, dark, f, |ctx, view_val, func| {
             let extra = build_args(ctx);
             if extra.len() < 8 {
@@ -533,22 +623,14 @@ impl Inner {
         dark: bool,
         f: &JsFn,
         invoke: impl FnOnce(&mut HostCtx<'_>, Val, Val) -> Result<Val, Val>,
-    ) -> Result<El, ScriptError> {
-        if let Some(err) = self.failed.borrow().as_ref() {
-            return Err(err.clone());
-        }
+    ) -> Result<Option<El>, ScriptError> {
+        self.check_render_fn_ready(f)?;
         let Some(vm) = self.vm() else {
             return Err(ScriptError::new(
                 ErrorKind::Missing,
                 "the script isn't running",
             ));
         };
-        if vm.id != f.vm_id() {
-            return Err(ScriptError::new(
-                ErrorKind::Missing,
-                "function belongs to a previous VM",
-            ));
-        }
         let handle = f.handle();
         let reduced_motion = self.effective_reduced_motion();
         self.run_render::<S>(
@@ -585,7 +667,10 @@ impl Inner {
                     .map_err(|e| ScriptError::new(ErrorKind::Runtime, ctx.format_val(e)))
             },
         )
-        .unwrap_or_else(|err| row_error(&err.message))
+        .map_or_else(
+            |err| row_error(&err.message),
+            |el| el.unwrap_or_else(rune::el),
+        )
     }
 
     /// Calls `rowKey(idx)` for `start..end` in a single timed VM entry so scrolling amortizes
@@ -686,12 +771,15 @@ impl Inner {
                     .map_err(|e| ScriptError::new(ErrorKind::Runtime, ctx.format_val(e)))
             },
         )
-        .unwrap_or_else(|err| self.error_el::<S>(&err.message, dark))
+        .map_or_else(
+            |err| self.error_el::<S>(&err.message, dark),
+            |el| el.unwrap_or_else(rune::el),
+        )
     }
 }
 
-pub(crate) fn take_root(ctx: &HostCtx<'_>, out: Val) -> Result<El, ScriptError> {
-    take_node_or_fragment(ctx, out, "a render function")
+pub(crate) fn take_root_opt(ctx: &HostCtx<'_>, out: Val) -> Result<Option<El>, ScriptError> {
+    take_node_or_fragment_opt(ctx, out, "a render function")
         .map_err(|msg| ScriptError::new(ErrorKind::Runtime, msg))
 }
 

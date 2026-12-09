@@ -41,6 +41,8 @@
 #![forbid(unsafe_code)]
 
 #[cfg(feature = "runtime")]
+mod absent;
+#[cfg(feature = "runtime")]
 pub mod bridge;
 #[cfg(feature = "runtime")]
 mod card;

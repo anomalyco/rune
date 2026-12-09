@@ -5,7 +5,6 @@
 #[cfg(all(target_arch = "wasm32", any(feature = "hot", feature = "native-file-dialog")))]
 compile_error!("web does not support Rune's hot or native-file-dialog features; disable them for wasm32");
 
-mod a11y;
 mod app;
 mod flight;
 mod frame;
@@ -30,6 +29,7 @@ mod testing;
 mod web_image;
 mod window;
 
+pub mod a11y;
 pub mod app_drag;
 pub mod clipboard;
 pub mod compose;

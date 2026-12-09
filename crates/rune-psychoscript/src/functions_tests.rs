@@ -38,7 +38,8 @@ fn try_render_fn_returns_element_or_error() {
     assert!(
         script
             .try_render_fn::<()>(false, &good, &[Data::from("hello")])
-            .is_ok()
+            .expect("good render")
+            .is_some()
     );
 
     let bad = export(&script, "bad");
@@ -172,6 +173,8 @@ module.exports = {
         |s: &Host, _: &mut Cx<Host>| {
             s.script
                 .render_fn::<Host>("panel", 1, s.dark, &s.panel, &[])
+                .expect("panel ok")
+                .expect("panel present")
         },
         (240.0, 240.0),
         Env::new(true, 1.0),
@@ -357,14 +360,13 @@ module.exports = {
         |s: &Host, _: &mut Cx<Host>| {
             col().size(200.0, 200.0).children([
                 s.script
-                    .render_fn::<Host>("dark_pane", 1, true, &s.panel, &[Data::from("dark")]),
-                s.script.render_fn::<Host>(
-                    "light_pane",
-                    1,
-                    false,
-                    &s.panel,
-                    &[Data::from("light")],
-                ),
+                    .render_fn::<Host>("dark_pane", 1, true, &s.panel, &[Data::from("dark")])
+                    .expect("dark_pane ok")
+                    .expect("dark_pane present"),
+                s.script
+                    .render_fn::<Host>("light_pane", 1, false, &s.panel, &[Data::from("light")])
+                    .expect("light_pane ok")
+                    .expect("light_pane present"),
             ])
         },
         (200.0, 200.0),
@@ -476,6 +478,7 @@ module.exports = {
             s.script
                 .try_render_fn::<Host>(s.dark, &s.panel, &[])
                 .expect("ok")
+                .expect("present")
         },
         (200.0, 160.0),
         Env::new(true, 1.0),

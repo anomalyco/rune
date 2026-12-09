@@ -121,8 +121,8 @@ impl RoleSpec {
 
 /// Every known Rune role and its metadata.
 ///
-/// The most frequent element roles sit at the front so `RoleTag::of` and `spec` match common
-/// roles in a handful of comparisons. `el::rare::RoleTag` indexes directly into this table.
+/// `el::rare::RoleTag` indexes directly into this table (with frequent roles at the front), and
+/// `index`, `spec`, and `intern_role` look up into a compile-time hash table derived from it.
 pub(crate) const ROLES: &[RoleSpec] = &[
     RoleSpec::new("group", AkRole::Group),
     RoleSpec::role("text", Role::Label),
@@ -214,7 +214,12 @@ pub(crate) const ROLES: &[RoleSpec] = &[
     RoleSpec::new("presentation", AkRole::Omit),
 ];
 
-const _: () = assert!(ROLES.len() < u8::MAX as usize);
+const EMPTY_SLOT: u8 = u8::MAX;
+const ROLE_INDEX_LEN: usize = 256;
+
+const _: () = assert!(ROLE_INDEX_LEN.is_power_of_two());
+const _: () = assert!(ROLES.len() < EMPTY_SLOT as usize);
+const _: () = assert!(ROLES.len() * 2 <= ROLE_INDEX_LEN);
 
 const fn str_eq(a: &str, b: &str) -> bool {
     let (a, b) = (a.as_bytes(), b.as_bytes());
@@ -227,20 +232,94 @@ const fn str_eq(a: &str, b: &str) -> bool {
     true
 }
 
-/// Index of `role` in `ROLES`, for compile-time and compact `RoleTag` lookup.
-pub(crate) const fn index(role: &str) -> Option<u8> {
+const fn hash_role(bytes: &[u8]) -> usize {
+    let mut h: u32 = 0x811c_9dc5;
     let mut i = 0;
-    while i < ROLES.len() {
-        if str_eq(ROLES[i].name, role) { return Some(i as u8); }
+    while i < bytes.len() {
+        h ^= bytes[i] as u32;
+        h = h.wrapping_mul(0x0100_0193);
         i += 1;
     }
-    None
+    h as usize
+}
+
+const fn role_len_bounds() -> (usize, usize) {
+    let mut min = usize::MAX;
+    let mut max = 0usize;
+    let mut i = 0;
+    while i < ROLES.len() {
+        let len = ROLES[i].name.len();
+        if len < min { min = len; }
+        if len > max { max = len; }
+        i += 1;
+    }
+    (min, max)
+}
+
+const fn build_role_index() -> [u8; ROLE_INDEX_LEN] {
+    let mut table = [EMPTY_SLOT; ROLE_INDEX_LEN];
+    let mask = ROLE_INDEX_LEN - 1;
+    let mut i = 0;
+    while i < ROLES.len() {
+        let name = ROLES[i].name;
+        let mut slot = hash_role(name.as_bytes()) & mask;
+        loop {
+            let existing = table[slot];
+            if existing == EMPTY_SLOT {
+                table[slot] = i as u8;
+                break;
+            }
+            if str_eq(ROLES[existing as usize].name, name) {
+                panic!("duplicate role in ROLES");
+            }
+            slot = (slot + 1) & mask;
+        }
+        i += 1;
+    }
+    table
+}
+
+const ROLE_LEN_BOUNDS: (usize, usize) = role_len_bounds();
+const ROLE_INDEX: [u8; ROLE_INDEX_LEN] = build_role_index();
+
+/// Index of `role` in `ROLES`, for compile-time and compact `RoleTag` lookup.
+#[inline]
+pub(crate) const fn index(role: &str) -> Option<u8> {
+    let bytes = role.as_bytes();
+    if bytes.len() < ROLE_LEN_BOUNDS.0 || bytes.len() > ROLE_LEN_BOUNDS.1 {
+        return None;
+    }
+    let mask = ROLE_INDEX_LEN - 1;
+    let mut slot = hash_role(bytes) & mask;
+    loop {
+        let entry = ROLE_INDEX[slot];
+        if entry == EMPTY_SLOT {
+            return None;
+        }
+        if str_eq(ROLES[entry as usize].name, role) {
+            return Some(entry);
+        }
+        slot = (slot + 1) & mask;
+    }
+}
+
+/// Interns a canonical Rune accessibility role name (exact lowercase WAI-ARIA role or Rune
+/// component alias) to its `'static` string for [`El::role`](crate::El::role).
+///
+/// Performs a zero-allocation `O(1)` lookup in the compile-time table derived from `ROLES`.
+/// Returns `None` for unknown or non-canonical (for example mixed-case or padded) strings.
+#[inline]
+pub const fn intern_role(role: &str) -> Option<&'static str> {
+    match index(role) {
+        Some(i) => Some(ROLES[i as usize].name),
+        None => None,
+    }
 }
 
 /// The canonical metadata for `role`, if it is a known Rune role.
 #[inline]
 pub(crate) fn spec(role: &str) -> Option<&'static RoleSpec> {
-    ROLES.iter().find(|r| r.name == role)
+    index(role).map(|i| &ROLES[i as usize])
 }
 
 /// The AccessKit role for `role`, or `None` when the element adds nothing to the tree and its
