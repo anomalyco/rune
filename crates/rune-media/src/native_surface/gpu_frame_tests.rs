@@ -1,4 +1,4 @@
-use super::gpu_frame::{resolve_hdr_peak_nits, validate_gpu_size};
+use super::gpu_frame::{resolve_hdr_peak_nits, validate_biplanar_size, validate_gpu_size};
 use super::*;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
@@ -99,6 +99,20 @@ fn validate_gpu_size_bounds() {
     }
     for ok in [[1, 1], [16, 8], [1920, 1080], [16384, 16384]] {
         assert_eq!(validate_gpu_size(ok), Ok(()), "size={ok:?}");
+    }
+    assert_eq!(validate_biplanar_size(Format::Bgra, [5, 3]), Ok(()));
+    assert_eq!(validate_biplanar_size(Format::Rgba16Float, [5, 3]), Ok(()));
+    assert_eq!(validate_biplanar_size(Format::Nv12Video, [16, 8]), Ok(()));
+    assert_eq!(validate_biplanar_size(Format::P010Full, [16, 8]), Ok(()));
+    for odd in [[15, 8], [16, 7], [1, 1]] {
+        assert_eq!(
+            validate_biplanar_size(Format::Nv12Video, odd).unwrap_err(),
+            "NV12/P010 requires even dimensions"
+        );
+        assert_eq!(
+            validate_biplanar_size(Format::P010Video, odd).unwrap_err(),
+            "NV12/P010 requires even dimensions"
+        );
     }
 }
 
@@ -474,5 +488,64 @@ mod platform {
         surface.clear();
         assert_eq!(old_read.load(Ordering::SeqCst), 0);
         assert_eq!(new_rel.load(Ordering::SeqCst), 1);
+
+        // Dmabuf::with_hdr_peak_nits flows through both push_dmabuf and push_gpu_frame (for PQ/HLG).
+        let hdr_pq = ColorInfo {
+            matrix: Matrix::Bt2020,
+            transfer: Transfer::Pq,
+            gamut: ColorGamut::Bt2020,
+        };
+        let hdr_buf = make_dmabuf(16, 8).with_color(hdr_pq).with_hdr_peak_nits(1800.0);
+        assert_eq!(hdr_buf.hdr_peak_nits(), Some(1800.0));
+        surface.push_dmabuf(hdr_buf, 2).unwrap();
+        assert_eq!(surface.latest().unwrap().hdr_peak_nits, Some(1800.0));
+
+        let hdr_buf2 = make_dmabuf(16, 8).with_color(hdr_pq).with_hdr_peak_nits(1200.0);
+        surface.push_gpu_frame(GpuFrame::from_dmabuf(hdr_buf2), 3).unwrap();
+        assert_eq!(surface.latest().unwrap().hdr_peak_nits, Some(1200.0));
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn windows_shared_texture_nv12_p010_color_peak_nits_and_odd_dim_rejection() {
+        let surface = NativeSurface::new();
+        let hdr = ColorInfo {
+            matrix: Matrix::Bt2020,
+            transfer: Transfer::Pq,
+            gamut: ColorGamut::Bt2020,
+        };
+        let tex = windows::SharedTexture::named("hdr-p010", 16, 8)
+            .with_format(Format::P010Video)
+            .with_full_range(true)
+            .with_color(hdr)
+            .with_hdr_peak_nits(3000.0)
+            .array_slice(2);
+        assert_eq!(tex.format(), Format::P010Full);
+        assert_eq!(tex.color(), hdr);
+        assert_eq!(tex.hdr_peak_nits(), Some(3000.0));
+        assert_eq!(tex.array_slice_index(), 2);
+
+        surface.push_shared(tex.clone(), 10).unwrap();
+        let f = surface.latest().unwrap();
+        assert_eq!(f.format, Format::P010Full);
+        assert_eq!(f.color, hdr);
+        assert_eq!(f.hdr_peak_nits, Some(3000.0));
+
+        // GpuFrame honors SharedTexture's format/color/peak_nits and allows overriding peak_nits.
+        surface.push_gpu_frame(GpuFrame::from_shared_texture(tex).with_hdr_peak_nits(1500.0), 11).unwrap();
+        let f = surface.latest().unwrap();
+        assert_eq!(f.format, Format::P010Full);
+        assert_eq!(f.hdr_peak_nits, Some(1500.0));
+
+        // Odd dimensions are rejected for NV12/P010 and still fire on_release.
+        let released = Arc::new(AtomicUsize::new(0));
+        let r = released.clone();
+        let odd = windows::SharedTexture::named("odd-nv12", 15, 8)
+            .with_format(Format::Nv12Video)
+            .on_release(move || {
+                r.fetch_add(1, Ordering::SeqCst);
+            });
+        assert!(surface.push_shared(odd, 12).unwrap_err().contains("even dimensions"));
+        assert_eq!(released.load(Ordering::SeqCst), 1);
     }
 }

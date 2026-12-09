@@ -19,7 +19,7 @@ use super::*;
 /// |---|---|---|---|---|---|---|
 /// | macOS | `macos::PixelBuffer` (`IOSurface` / `CVPixelBuffer`) | None (sampled in place) | Fires once after GPU release, drop, error, `clear`, or skip | None | `MTLSharedEvent` + value (`ProducerFence::from_metal_shared_event`, `PixelBuffer::ready_after`) | BGRA, RGBA16F, NV12, P010 |
 /// | Linux | `linux::Dmabuf` (Vulkan explicit DRM modifier) | 1 GPU copy into 3-slot pool | Fires once after copy completes, error, drop, `clear`, or skip | None | `sync_file` fd (`ProducerFence::from_sync_file`, `Dmabuf::acquire_fence`; GPU wait with `VK_KHR_external_semaphore_fd`, off-thread `poll` fallback) | ARGB8888, ABGR8888, XRGB8888, XBGR8888, ARGB2101010, XRGB2101010, ABGR2101010, XBGR2101010, ABGR16161616F, XBGR16161616F, NV12, P010 |
-/// | Windows | `windows::SharedTexture` (named D3D11/D3D12 handle) | 1 GPU copy into 3-slot pool | Fires once after copy completes, error, drop, `clear`, or skip | Named `ID3D12Fence` via `windows::SharedTexture::release_fence` (drawn frames only) | Named or NT-handle `ID3D12Fence` + value (`ProducerFence::from_d3d12_*`, `SharedTexture::acquire_fence`) | BGRA8 |
+/// | Windows | `windows::SharedTexture` (named, unnamed NT `OwnedHandle`, `ID3D11Texture2D`, `ID3D12Resource`, or `D3d11FrameBridge`) | 1 GPU copy into 3-slot pool | Fires once after copy completes, error, drop, `clear`, or skip | Named `ID3D12Fence` via `windows::SharedTexture::release_fence` (drawn frames only) | Named or NT-handle `ID3D12Fence` + value (`ProducerFence::from_d3d12_*`, `SharedTexture::acquire_fence`) | BGRA8, RGBA16F, NV12, P010 (including array slices) |
 /// | Other (`ios`, `android`, `wasm32`, …) | Unsupported (`GpuFrameHandle` is uninhabited) | — | — | — | — | Use [`ByteFrame`] |
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[non_exhaustive]
@@ -244,6 +244,25 @@ impl GpuFrame {
         Self::new(GpuFrameHandle::PixelBuffer(buffer))
     }
 
+    /// Safe zero-copy constructor from an IOSurface-backed `CFRetained<CVPixelBuffer>` on macOS.
+    /// See [`macos::PixelBuffer::new`].
+    #[cfg(target_os = "macos")]
+    pub fn from_cv_pixel_buffer(
+        buffer: macos::CFRetained<macos::CVPixelBuffer>,
+    ) -> Result<Self, String> {
+        macos::PixelBuffer::new(buffer).map(Self::from_pixel_buffer)
+    }
+
+    /// Safe zero-copy constructor from a typed macOS [`macos::IOSurfaceRef`] tagged with `color`.
+    /// See [`macos::PixelBuffer::from_io_surface`].
+    #[cfg(target_os = "macos")]
+    pub fn from_io_surface(
+        surface: &macos::IOSurfaceRef,
+        color: ColorInfo,
+    ) -> Result<Self, String> {
+        macos::PixelBuffer::from_io_surface(surface, color).map(Self::from_pixel_buffer)
+    }
+
     /// Wraps a macOS `IOSurfaceRef` without copying, tagging it with `color`.
     ///
     /// # Safety
@@ -267,10 +286,47 @@ impl GpuFrame {
         Self::new(GpuFrameHandle::Dmabuf(frame))
     }
 
-    /// Wraps a Windows named D3D11/D3D12 shared texture (`windows::SharedTexture`).
+    /// Wraps a Windows D3D11/D3D12 shared texture (`windows::SharedTexture`).
     #[cfg(target_os = "windows")]
     pub fn from_shared_texture(texture: windows::SharedTexture) -> Self {
         Self::new(GpuFrameHandle::SharedTexture(texture))
+    }
+
+    /// Safe constructor from an unnamed Windows NT shared texture handle
+    /// (`BGRA8`, `RGBA16F`, `NV12`, or `P010`). See [`windows::SharedTexture::from_nt_handle`].
+    #[cfg(target_os = "windows")]
+    pub fn from_nt_handle(
+        handle: std::os::windows::io::OwnedHandle,
+        width: u32,
+        height: u32,
+        format: Format,
+    ) -> Result<Self, String> {
+        windows::SharedTexture::from_nt_handle(handle, width, height, format)
+            .map(Self::from_shared_texture)
+    }
+
+    /// Safe zero-copy constructor from a shared Windows `ID3D11Texture2D`
+    /// (`D3D11_RESOURCE_MISC_SHARED_NTHANDLE`, `BGRA8`/`RGBA16F`/`NV12`/`P010`).
+    /// See [`windows::SharedTexture::from_d3d11_texture`].
+    #[cfg(target_os = "windows")]
+    pub fn from_d3d11_texture(
+        texture: &windows::ID3D11Texture2D,
+        array_slice: u32,
+    ) -> Result<Self, String> {
+        windows::SharedTexture::from_d3d11_texture(texture, array_slice)
+            .map(Self::from_shared_texture)
+    }
+
+    /// Safe zero-copy constructor from a shared Windows `ID3D12Resource`
+    /// (`D3D12_HEAP_FLAG_SHARED`, `BGRA8`/`RGBA16F`/`NV12`/`P010`).
+    /// See [`windows::SharedTexture::from_d3d12_resource`].
+    #[cfg(target_os = "windows")]
+    pub fn from_d3d12_resource(
+        resource: &windows::ID3D12Resource,
+        array_slice: u32,
+    ) -> Result<Self, String> {
+        windows::SharedTexture::from_d3d12_resource(resource, array_slice)
+            .map(Self::from_shared_texture)
     }
 
     /// Sets the quarter-turn rotation and/or flip applied while sampling. Validated when pushed;
@@ -462,10 +518,17 @@ pub(super) fn resolve_hdr_peak_nits(
         .flatten()
 }
 
-#[cfg(any(target_os = "linux", target_os = "windows", test))]
 pub(super) fn validate_gpu_size(size: [u32; 2]) -> Result<(), String> {
     if size.contains(&0) || size.iter().any(|v| *v > 16384) {
         return Err("video size must be 1..16384".into());
+    }
+    Ok(())
+}
+
+pub(super) fn validate_biplanar_size(format: Format, size: [u32; 2]) -> Result<(), String> {
+    if format.biplanar_bpc().is_some() && (!size[0].is_multiple_of(2) || !size[1].is_multiple_of(2))
+    {
+        return Err("NV12/P010 requires even dimensions".into());
     }
     Ok(())
 }
@@ -531,7 +594,8 @@ impl NativeSurface {
                     dmabuf = dmabuf.with_color(color);
                 }
                 let (format, color) = (dmabuf.format(), dmabuf.color());
-                let hdr_peak_nits = resolve_hdr_peak_nits(color.transfer, hdr_peak_nits, || None);
+                let hdr_peak_nits =
+                    resolve_hdr_peak_nits(color.transfer, hdr_peak_nits, || dmabuf.hdr_peak_nits());
                 self.replace(Frame {
                     id: frame_id,
                     source: Source::Dmabuf(dmabuf),
@@ -547,13 +611,17 @@ impl NativeSurface {
             GpuFrameHandle::SharedTexture(texture) => {
                 let size = texture.size();
                 validate_gpu_size(size)?;
-                let color = color.unwrap_or_default();
-                let hdr_peak_nits = resolve_hdr_peak_nits(color.transfer, hdr_peak_nits, || None);
+                let format = texture.format();
+                validate_biplanar_size(format, size)?;
+                let color = color.unwrap_or_else(|| texture.color());
+                let hdr_peak_nits = resolve_hdr_peak_nits(color.transfer, hdr_peak_nits, || {
+                    texture.hdr_peak_nits()
+                });
                 self.replace(Frame {
                     id: frame_id,
                     source: Source::Shared(texture),
                     size,
-                    format: Format::Bgra,
+                    format,
                     color,
                     hdr_peak_nits,
                     orient,

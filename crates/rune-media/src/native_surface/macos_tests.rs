@@ -805,3 +805,143 @@ fn p010_pq_hlg_cvpixelbuffer_render_roundtrip_native_metal() {
     let Some(gpu) = super::super::gpu_tests::Gpu::try_new(rune_gpu::metal::instance()) else { return };
     assert_macos_p010_pq_hlg_render_roundtrip(&gpu.device, &gpu.queue);
 }
+
+#[test]
+fn safe_pixel_buffer_new_and_from_io_surface_nv12_p010_and_color_override() {
+    // 1. Safe PixelBuffer::new succeeds on IOSurface-backed NV12 and P010 buffers and reads
+    //    CoreVideo attachments without unsafe in the caller.
+    let nv12_cv = create_raw_iosurface_pixel_buffer(
+        16,
+        8,
+        kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange,
+        None,
+    );
+    let nv12 = PixelBuffer::new(nv12_cv).unwrap();
+    assert_eq!(nv12.size().unwrap(), [16, 8]);
+    assert_eq!(nv12.format().unwrap(), Format::Nv12Video);
+
+    let p010_cv = create_raw_p010_pixel_buffer(
+        16,
+        8,
+        kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange,
+        512,
+        512,
+        512,
+    );
+    let hdr_bt2020 = ColorInfo {
+        matrix: Matrix::Bt2020,
+        transfer: Transfer::Pq,
+        gamut: ColorGamut::Bt2020,
+    };
+    // Attach an unsupported CoreVideo matrix tag to prove `new` rejects it while
+    // `new_with_color` accepts it without mutating the underlying CVPixelBuffer.
+    let bad_tag = CFString::from_str("YCbCrMatrix#10");
+    // SAFETY: `p010_cv` is uniquely owned here and `kCVImageBufferYCbCrMatrixKey` is a static constant.
+    unsafe {
+        p010_cv.set_attachment(
+            kCVImageBufferYCbCrMatrixKey,
+            bad_tag.as_ref(),
+            CVAttachmentMode::ShouldPropagate,
+        );
+    }
+    assert!(
+        PixelBuffer::new(p010_cv.clone())
+            .err()
+            .is_some_and(|e| e.contains("unsupported YCbCr matrix"))
+    );
+    let p010 = PixelBuffer::new_with_color(p010_cv.clone(), hdr_bt2020)
+        .unwrap()
+        .with_hdr_peak_nits(2000.0);
+    assert_eq!(p010.size().unwrap(), [16, 8]);
+    assert_eq!(p010.format().unwrap(), Format::P010Video);
+    assert_eq!(p010.color().unwrap(), hdr_bt2020);
+    assert_eq!(p010.hdr_peak_nits(), Some(2000.0));
+    // Verify `new_with_color` / `with_hdr_peak_nits` did not mutate the original CVPixelBuffer.
+    assert!(PixelBuffer::new(p010_cv.clone()).is_err());
+
+    let surface = NativeSurface::new();
+    surface.push(p010, 42).unwrap();
+    let frame = surface.latest().unwrap();
+    assert_eq!(frame.format, Format::P010Video);
+    assert_eq!(frame.color, hdr_bt2020);
+    assert_eq!(frame.hdr_peak_nits, Some(2000.0));
+
+    // 2. Safe PixelBuffer::from_io_surface wraps a typed &IOSurfaceRef without copying.
+    let io_surface = CVPixelBufferGetIOSurface(Some(&p010_cv)).expect("IOSurface backing");
+    let from_io = PixelBuffer::from_io_surface(&io_surface, hdr_bt2020).unwrap();
+    assert_eq!(from_io.size().unwrap(), [16, 8]);
+    assert_eq!(from_io.format().unwrap(), Format::P010Video);
+    assert_eq!(from_io.color().unwrap(), hdr_bt2020);
+    let gf = GpuFrame::from_io_surface(&io_surface, hdr_bt2020)
+        .unwrap()
+        .with_hdr_peak_nits(1500.0);
+    surface.push_gpu_frame(gf, 43).unwrap();
+    let frame = surface.latest().unwrap();
+    assert_eq!(frame.format, Format::P010Video);
+    assert_eq!(frame.color, hdr_bt2020);
+    assert_eq!(frame.hdr_peak_nits, Some(1500.0));
+
+    // 3. Safe PixelBuffer::new rejects CPU-only (non-IOSurface-backed) CVPixelBuffers up front.
+    let mut cpu_raw = null_mut();
+    // SAFETY: valid dimensions, BGRA format, no IOSurface properties, and valid out-pointer.
+    let status = unsafe {
+        CVPixelBufferCreate(
+            None,
+            16,
+            8,
+            kCVPixelFormatType_32BGRA,
+            None,
+            NonNull::from(&mut cpu_raw),
+        )
+    };
+    assert_eq!(status, 0);
+    // SAFETY: `CVPixelBufferCreate` succeeded and transferred ownership of `cpu_raw`.
+    let cpu_cv = unsafe { CFRetained::from_raw(NonNull::new(cpu_raw).expect("non-null")) };
+    assert!(
+        PixelBuffer::new(cpu_cv)
+            .err()
+            .is_some_and(|e| e.contains("IOSurface-backed")),
+        "CPU-only CVPixelBuffer must be rejected by PixelBuffer::new"
+    );
+}
+
+#[test]
+fn safe_pixel_buffer_new_p010_pq_renders_zero_copy_on_metal() {
+    let Some((device, queue)) = super::super::importer_tests::headless_wgpu_with_16bit_norm()
+    else {
+        return;
+    };
+    let pq = hdr::pq_inv_eotf(203.0 / hdr::PQ_PEAK_NITS);
+    let code10 = (64.0 + pq * 876.0).round() as u16;
+    let raw = create_raw_p010_pixel_buffer(
+        8,
+        8,
+        kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange,
+        code10,
+        512,
+        512,
+    );
+    let color = ColorInfo {
+        matrix: Matrix::Bt2020,
+        transfer: Transfer::Pq,
+        gamut: ColorGamut::Bt2020,
+    };
+    let pb = PixelBuffer::new_with_color(raw, color)
+        .unwrap()
+        .with_hdr_peak_nits(1000.0);
+    let surface = NativeSurface::new();
+    surface.push_gpu_frame(GpuFrame::from(pb), 1).unwrap();
+
+    let mut f16 = SurfaceRenderer::new(&device, wgpu::TextureFormat::Rgba16Float);
+    f16.set_edr_headroom(16.0);
+    let px = super::super::transfer_tests::render_into_on(
+        &device,
+        &queue,
+        &mut f16,
+        &[super::super::gpu_tests::draw(&surface, [0.0, 0.0, 8.0, 8.0])],
+        (8, 8),
+        wgpu::TextureFormat::Rgba16Float,
+    );
+    let got = super::super::transfer_tests::pixel_f16(&px, 8, 4, 4)[0];
+    assert!((got - 1.0).abs() < 0.03, "safe P010 PQ 203-nit white: got {got}");
+}

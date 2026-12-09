@@ -4,13 +4,21 @@
 
 #![allow(unsafe_code)]
 
+pub use objc2_core_foundation::CFRetained;
+pub use objc2_core_video::CVPixelBuffer;
+pub use objc2_io_surface::IOSurfaceRef;
+
 use super::*;
-use objc2_core_foundation::{CFBoolean, CFData, CFDictionary, CFRetained, CFString, CFType};
+use objc2_core_foundation::{CFBoolean, CFData, CFDictionary, CFString, CFType};
 use objc2_core_video::*;
 use objc2_metal::{MTLPixelFormat, MTLTextureType};
 use std::ptr::{NonNull, null_mut};
 
 /// A retained, immutable CVPixelBuffer, normally supplied by VideoToolbox's output callback.
+///
+/// Construct safely without `unsafe` via [`Self::new`], [`Self::new_with_color`], or
+/// [`Self::from_io_surface`] (supporting `BGRA`, `64RGBAHalf`, `420v`/`420f` NV12, and
+/// `x420`/`xf20` P010), or from raw pointers via [`Self::from_raw`] / [`Self::from_iosurface`].
 ///
 /// Attach [`Self::on_release`] when recycling pooled buffers (for example `IOSurface` rings) to be
 /// notified once Rune's host slot, every clone derived from the handle, and every GPU command
@@ -21,6 +29,8 @@ pub struct PixelBuffer {
     // notifies the producer that it may overwrite or recycle the underlying surface.
     buffer: CFRetained<CVPixelBuffer>,
     fence: Option<fence::MetalFence>,
+    color: Option<ColorInfo>,
+    hdr_peak_nits: Option<f32>,
     release: Option<Arc<release::ReleaseGuard>>,
 }
 // SAFETY: CoreVideo retain/release and read-only buffer access are thread-safe, and `ReleaseGuard`
@@ -32,7 +42,64 @@ unsafe impl Send for PixelBuffer {}
 unsafe impl Sync for PixelBuffer {}
 impl PixelBuffer {
     fn from_retained(buffer: CFRetained<CVPixelBuffer>) -> Self {
-        Self { buffer, fence: None, release: None }
+        Self { buffer, fence: None, color: None, hdr_peak_nits: None, release: None }
+    }
+    /// Safe zero-copy constructor taking ownership of an IOSurface-backed `CVPixelBuffer` (for
+    /// example from VideoToolbox or GStreamer `vtdec`/`applemedia`).
+    ///
+    /// Validates immediately that `buffer` is backed by an `IOSurface`, uses a supported format
+    /// (`BGRA`, `64RGBAHalf`, `420v`/`420f` NV12, or `x420`/`xf20` P010), has valid dimensions
+    /// (`1..=16384`, even with 2 planes for NV12/P010), and carries supported CoreVideo color
+    /// attachments. Never mutates `buffer`'s attachments; HDR10 `MaxCLL` and mastering display
+    /// peak luminance are read lazily from CoreVideo attachments (or overridden via
+    /// [`Self::with_hdr_peak_nits`]).
+    ///
+    /// **Producer contract:** GPU writes to the backing `IOSurface` must complete before pushing
+    /// unless a [`ProducerFence`] is attached ([`Self::with_producer_fence`]), and the surface
+    /// must not be overwritten until [`Self::on_release`] fires.
+    pub fn new(buffer: CFRetained<CVPixelBuffer>) -> Result<Self, String> {
+        if CVPixelBufferGetIOSurface(Some(&buffer)).is_none() {
+            return Err("CVPixelBuffer must be IOSurface-backed for zero-copy import".into());
+        }
+        let pb = Self::from_retained(buffer);
+        pb.info()?;
+        Ok(pb)
+    }
+    /// Like [`Self::new`], supplying explicit [`ColorInfo`] without reading or mutating
+    /// `buffer`'s CoreVideo color attachments.
+    ///
+    /// Useful when container or decoder metadata (such as GStreamer caps) provides authoritative
+    /// matrix/transfer/gamut values or when `buffer` carries untagged/custom attachments.
+    pub fn new_with_color(buffer: CFRetained<CVPixelBuffer>, color: ColorInfo) -> Result<Self, String> {
+        if CVPixelBufferGetIOSurface(Some(&buffer)).is_none() {
+            return Err("CVPixelBuffer must be IOSurface-backed for zero-copy import".into());
+        }
+        let pb = Self::from_retained(buffer).with_color(color);
+        pb.info()?;
+        Ok(pb)
+    }
+    /// Safe zero-copy constructor wrapping a typed [`IOSurfaceRef`] in a new retained
+    /// `CVPixelBuffer` without copying pixels, tagged with `color` and validated immediately for
+    /// format (`BGRA`, `64RGBAHalf`, `420v`/`420f` NV12, `x420`/`xf20` P010) and dimensions.
+    ///
+    /// **Producer contract:** GPU writes to `surface` must complete before pushing unless a
+    /// [`ProducerFence`] is attached, and `surface` must not be overwritten until
+    /// [`Self::on_release`] fires.
+    pub fn from_io_surface(surface: &IOSurfaceRef, color: ColorInfo) -> Result<Self, String> {
+        let mut out = null_mut();
+        check(
+            // SAFETY: `surface` is a live typed `&IOSurfaceRef` and `out` is a valid out-pointer.
+            unsafe { CVPixelBufferCreateWithIOSurface(None, surface, None, NonNull::from(&mut out)) },
+            "CVPixelBufferCreateWithIOSurface",
+        )?;
+        // SAFETY: `CVPixelBufferCreateWithIOSurface` succeeded and transferred ownership of a
+        // uniquely owned retained `CVPixelBuffer` in `out`.
+        let buffer = Self::from_retained(unsafe {
+            CFRetained::from_raw(NonNull::new(out).ok_or("null pixel buffer")?)
+        });
+        buffer.set_color(color);
+        buffer.info()?;
+        Ok(buffer)
     }
     /// Retain a borrowed CVPixelBufferRef (does not consume the caller's retain).
     ///
@@ -53,17 +120,34 @@ impl PixelBuffer {
         if raw.is_null() {
             return Err("null IOSurface".into());
         }
-        let mut out = null_mut();
-        check(
-            // SAFETY: caller guarantees `raw` is a non-null live `IOSurfaceRef`, and `out` is a valid out-pointer.
-            unsafe { CVPixelBufferCreateWithIOSurface(None, &*raw.cast(), None, NonNull::from(&mut out)) },
-            "CVPixelBufferCreateWithIOSurface",
-        )?;
-        // SAFETY: `CVPixelBufferCreateWithIOSurface` succeeded and transferred ownership of a retained `CVPixelBuffer` in `out`.
-        let buffer = Self::from_retained(unsafe { CFRetained::from_raw(NonNull::new(out).ok_or("null pixel buffer")?) });
-        buffer.set_color(color);
-        buffer.info()?;
-        Ok(buffer)
+        // SAFETY: caller guarantees `raw` is a non-null live `IOSurfaceRef`.
+        let surface = unsafe { &*raw.cast::<IOSurfaceRef>() };
+        Self::from_io_surface(surface, color)
+    }
+    /// Overrides the frame's [`ColorInfo`] (matrix, transfer, gamut) without mutating the
+    /// underlying `CVPixelBuffer`'s CoreVideo attachments.
+    pub fn with_color(mut self, color: ColorInfo) -> Self {
+        self.color = Some(color);
+        self
+    }
+    /// Overrides declared HDR content peak luminance in `cd/m²` (nits) for BT.2390 tone mapping
+    /// when the effective transfer is [`Transfer::Pq`] or [`Transfer::Hlg`], without mutating the
+    /// underlying `CVPixelBuffer`.
+    pub fn with_hdr_peak_nits(mut self, peak_nits: f32) -> Self {
+        self.hdr_peak_nits = Some(hdr::sanitize_peak_nits(peak_nits));
+        self
+    }
+    /// Validated buffer dimensions `[width, height]` in pixels.
+    pub fn size(&self) -> Result<[u32; 2], String> {
+        self.info().map(|(size, _, _)| size)
+    }
+    /// Validated pixel format and YCbCr quantization range.
+    pub fn format(&self) -> Result<Format, String> {
+        self.info().map(|(_, format, _)| format)
+    }
+    /// Effective color metadata (explicit [`Self::with_color`] override or CoreVideo attachments).
+    pub fn color(&self) -> Result<ColorInfo, String> {
+        self.info().map(|(_, _, color)| color)
     }
     /// Runs `f` once after this handle, every clone made after this call, CoreVideo's metal
     /// texture mapping, and every GPU command buffer referencing them have been released —
@@ -202,6 +286,9 @@ impl PixelBuffer {
         {
             return Err("NV12/P010 requires two planes and even dimensions".into());
         }
+        if let Some(color) = self.color {
+            return Ok((size, format, color));
+        }
         // An absent matrix follows the common SD/HD convention; explicit unsupported colour
         // metadata is rejected instead of silently treating unknown tags as SDR/709.
         // SAFETY: `b` is a live `CVPixelBuffer` and `kCVImageBufferYCbCrMatrixKey` is a static `CFString` constant.
@@ -307,6 +394,9 @@ impl PixelBuffer {
     /// falling back to `max_display_mastering_luminance`
     /// (`kCVImageBufferMasteringDisplayColorVolumeKey`). Returns `None` when absent or zero.
     pub fn hdr_peak_nits(&self) -> Option<f32> {
+        if let Some(nits) = self.hdr_peak_nits {
+            return Some(nits);
+        }
         let b = &self.buffer;
         // SAFETY: `b` is a live `CVPixelBuffer` and `kCVImageBufferContentLightLevelInfoKey` is an
         // immutable static `CFString` constant.

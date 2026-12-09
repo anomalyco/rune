@@ -311,11 +311,14 @@ impl WinFence {
         if raw.is_null() || raw == (-1_isize) as *mut std::ffi::c_void {
             return Err("invalid D3D12 shared fence handle".into());
         }
-        Ok(Self {
-            kind: WinFenceKind::Handle(Arc::new(handle)),
-            value,
-            mode: FenceWaitMode::GpuOrDefer,
-        })
+        Ok(Self::from_arc_handle(Arc::new(handle), value))
+    }
+
+    pub(crate) fn from_arc_handle(
+        handle: Arc<std::os::windows::io::OwnedHandle>,
+        value: u64,
+    ) -> Self {
+        Self { kind: WinFenceKind::Handle(handle), value, mode: FenceWaitMode::GpuOrDefer }
     }
 }
 
