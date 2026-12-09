@@ -299,3 +299,21 @@ fn separator_nodes_in_accesskit_tree_cover_static_interactive_and_excluded_cases
 
     assert!(find(&dump, "hidden-divider").is_none());
 }
+
+#[test]
+fn intern_role_and_known_roles_match_canonical_table() {
+    let listed: Vec<&'static str> = known_roles().collect();
+    assert_eq!(known_roles().len(), ROLES.len());
+    assert_eq!(listed.len(), ROLES.len());
+    for (name, row) in listed.into_iter().zip(ROLES.iter()) {
+        assert_eq!(name, row.name);
+        assert!(std::ptr::eq(name, row.name));
+        let owned = String::from(row.name);
+        let interned = intern_role(owned.as_str()).expect("canonical role must intern");
+        assert_eq!(interned, row.name);
+        assert!(std::ptr::eq(interned, row.name));
+    }
+    for unknown in ["", " ", " listbox", "listbox ", "Listbox", "BUTTON", "widget", "unknown"] {
+        assert_eq!(intern_role(unknown), None, "unexpected intern for {unknown:?}");
+    }
+}

@@ -243,6 +243,23 @@ pub(crate) fn spec(role: &str) -> Option<&'static RoleSpec> {
     ROLES.iter().find(|r| r.name == role)
 }
 
+/// Returns the canonical static role string for `role` if it is listed in Rune's accessibility
+/// role table, or `None` for unknown names.
+///
+/// Matches exact lowercase role names recognized by [`crate::El::role`] /
+/// [`crate::El::set_role`] and returns a `'static` reference straight from the canonical table
+/// so dynamic callers (such as script prop parsers) cannot leak memory or drift from Rune.
+#[inline]
+pub fn intern_role(role: &str) -> Option<&'static str> {
+    spec(role).map(|s| s.name)
+}
+
+/// Iterates every canonical accessibility role name accepted by [`intern_role`].
+#[inline]
+pub fn known_roles() -> impl ExactSizeIterator<Item = &'static str> {
+    ROLES.iter().map(|s| s.name)
+}
+
 /// The AccessKit role for `role`, or `None` when the element adds nothing to the tree and its
 /// children belong to its parent (`"none"`, `"presentation"`, an unlabelled decorative icon,
 /// a plain layout box).

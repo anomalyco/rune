@@ -66,6 +66,8 @@ mod unix;
 #[cfg(all(feature = "accessibility", target_os = "windows"))]
 mod windows;
 
+pub use roles::{intern_role, known_roles};
+
 /// Maximum pending announcements retained per politeness lane behind the active slot.
 /// Bounding each lane independently keeps memory `O(1)` under bursty handlers while ensuring
 /// polite traffic can never evict assertive alerts.
