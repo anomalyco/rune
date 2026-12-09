@@ -6,6 +6,7 @@
 
 mod glyph;
 mod segments;
+mod shapes;
 mod turn;
 
 use std::sync::Mutex;
@@ -62,12 +63,13 @@ pub(super) fn run_with_cache(
             let mut layers: Vec<Scratch> = Vec::new();
             let mut occ: Vec<Occluder> = Vec::new();
             let mut painter = Painter { scene, bins, surface, stats: &mut stats, pow: &mut pow, layers: &mut layers, depth: 0, tile: [0; 4],
-                occ: &mut occ, n: 0, breaks: Vec::new(), segs: Vec::new(), blurred: done, turned: &turned, cached };
-            // A big frame goes out a page-wide run of tiles at a time (16 tiles: 1,024 pixels of
-            // each row, about a page), so threads fault in pages of their own rather than all
-            // queuing on the same ones (a fresh buffer: 12,969 to 9,992 µs); a small one tile at
-            // a time, so a thread that drew cheap tiles takes more.
-            let chunk = if tiles.len() > 512 { 16 } else { 1 };
+                occ: &mut occ, occ_row_mask: Vec::new(), occ_cursor: 0, active_occ: Vec::new(),
+                n: 0, breaks: Vec::new(), segs: Vec::new(), blurred: done, turned: &turned, cached };
+            // A big sparse frame goes out a page-wide run of tiles at a time (16 tiles: 1,024
+            // pixels of each row, about a page), so threads fault in pages of their own rather
+            // than all queuing on the same ones (a fresh buffer: 12,969 to 9,992 µs); a small or
+            // instance-dense frame goes one tile at a time so skewed canvases stay balanced.
+            let chunk = if tiles.len() > 512 && bins.len() <= tiles.len().saturating_mul(64) { 16 } else { 1 };
             loop {
                 let at = next.fetch_add(chunk, Ordering::Relaxed);
                 if at >= tiles.len() { break; }
@@ -269,6 +271,12 @@ struct Painter<'p, 's> {
     /// The opaque boxes in this tile that draw straight into the window: a pixel one of them
     /// paints whole needs nothing drawn under it.
     occ: &'p mut Vec<Occluder>,
+    /// Suffix OR-mask of tile-relative rows covered by `occ[k..]` (`TILE_H == 32`).
+    occ_row_mask: Vec<u32>,
+    /// Monotonic cursor into `occ` (`occ[occ_cursor..]` are strictly after `n`).
+    occ_cursor: usize,
+    /// Reusable scratch of overlapping occluder indices for `segments`.
+    active_occ: Vec<usize>,
     /// The instance being drawn.
     n: u32,
     /// Scratch for `segments`, kept between instances.
@@ -360,7 +368,15 @@ impl Painter<'_, '_> {
                 });
                 self.shaded(i, Kind::Radial, r, &clip, solid);
             }
-            Some(kind @ (Kind::Inset | Kind::Segment | Kind::Triangle | Kind::Dashed)) => {
+            Some(Kind::Segment) => {
+                let clip = Clip::of_stops(i, self.scene.fade_stops);
+                self.segment(i, r, &clip);
+            }
+            Some(Kind::Triangle) => {
+                let clip = Clip::of_stops(i, self.scene.fade_stops);
+                self.triangle(i, r, &clip);
+            }
+            Some(kind @ (Kind::Inset | Kind::Dashed)) => {
                 let clip = Clip::of_stops(i, self.scene.fade_stops);
                 self.shaded(i, kind, r, &clip, None);
             }

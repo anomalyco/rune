@@ -20,8 +20,38 @@ pub(super) struct Ranges {
 }
 
 const RANGES: usize = 8;
+/// Minimum interior area (in pixel centres) for an opaque box to join a tile's partial-occlusion
+/// list. Tiny boxes cost more to test against every earlier primitive than shading saves; full-tile
+/// culling in `bin.rs` is unaffected.
+const MIN_OCCLUDER_PX: u32 = 64;
+/// Upper bound on partial occluders tracked per tile so dense stacks of opaque boxes stay `O(N)`
+/// instead of degrading to `O(N²)` overlap scans.
+const MAX_TILE_OCCLUDERS: usize = 32;
+
+const _: () = assert!(super::super::bin::TILE_H <= 32);
+
+/// Bitmask covering tile-relative rows `a..b` within a 32-row tile (`TILE_H == 32`).
+#[inline]
+fn row_bits(a: u32, b: u32) -> u32 {
+    let len = b.saturating_sub(a);
+    if len == 0 {
+        return 0;
+    }
+    let mask = if len >= 32 { u32::MAX } else { (1u32 << len) - 1 };
+    mask << a.min(31)
+}
 
 impl Ranges {
+    #[inline]
+    pub(super) fn is_empty(&self) -> bool { self.len == 0 }
+
+    #[inline]
+    fn single(a: u32, b: u32) -> Self {
+        let mut runs = [(0, 0); RANGES];
+        runs[0] = (a, b);
+        Self { runs, len: 1 }
+    }
+
     pub(super) fn iter(&self) -> impl Iterator<Item = (u32, u32)> + '_ { self.runs[..self.len].iter().copied() }
 
     /// Takes pixels `[a, b)` out. Past `RANGES` runs it leaves them in: drawing under the box
@@ -145,16 +175,40 @@ impl Painter<'_, '_> {
     /// each record, and occluders come from this phase only.
     pub(super) fn occluders(&mut self, list: &[u32]) {
         self.occ.clear();
+        self.occ_row_mask.clear();
+        self.occ_cursor = 0;
+        let tile = self.tile;
         for &n in list {
             let within = self.bins.within[n as usize];
             // Inside a PlusLighter layer every primitive adds to what came before it; an opaque
             // box never hides an earlier sibling.
             if within != TOP && self.bins.layers[within as usize].additive { continue; }
+            let b = self.bins.bounds[n as usize];
+            let r = [(b[0] as u32).max(tile[0]), (b[1] as u32).max(tile[1]), (b[2] as u32).min(tile[2]), (b[3] as u32).min(tile[3])];
+            if r[2] <= r[0] || r[3] <= r[1] || (r[2] - r[0]) * (r[3] - r[1]) < MIN_OCCLUDER_PX { continue; }
             let i = &self.scene.instances[n as usize];
             let Some(solid) = opaque_box(i) else { continue };
-            let (b, tile) = (self.bins.bounds[n as usize], self.tile);
-            let r = [(b[0] as u32).max(tile[0]), (b[1] as u32).max(tile[1]), (b[2] as u32).min(tile[2]), (b[3] as u32).min(tile[3])];
-            if r[2] > r[0] && r[3] > r[1] { self.occ.push(Occluder { n, within, solid, clip: Clip::of_stops(i, self.scene.fade_stops), r }); }
+            let (ca, cb) = centres((solid.edges[0] + solid.inset, solid.edges[2] - solid.inset), r[0], r[2]);
+            let (ya, yb) = centres((solid.edges[1] + solid.inset, solid.edges[3] - solid.inset), r[1], r[3]);
+            if cb <= ca || yb <= ya || (cb - ca) * (yb - ya) < MIN_OCCLUDER_PX { continue; }
+            self.occ.push(Occluder { n, within, solid, clip: Clip::of_stops(i, self.scene.fade_stops), r: [ca, ya, cb, yb] });
+        }
+        if self.occ.len() > MAX_TILE_OCCLUDERS {
+            let area = |o: &Occluder| (o.r[2] - o.r[0]) * (o.r[3] - o.r[1]);
+            self.occ.select_nth_unstable_by(MAX_TILE_OCCLUDERS, |a, b| {
+                area(b).cmp(&area(a)).then_with(|| b.n.cmp(&a.n))
+            });
+            self.occ.truncate(MAX_TILE_OCCLUDERS);
+            self.occ.sort_unstable_by_key(|o| o.n);
+        }
+        if !self.occ.is_empty() {
+            self.occ_row_mask.resize(self.occ.len(), 0);
+            let mut acc = 0u32;
+            for k in (0..self.occ.len()).rev() {
+                let o = &self.occ[k];
+                acc |= row_bits(o.r[1] - tile[1], o.r[3] - tile[1]);
+                self.occ_row_mask[k] = acc;
+            }
         }
     }
 
@@ -164,16 +218,62 @@ impl Painter<'_, '_> {
     /// row between. A pixel outside these (smaller than exact) regions is shaded one by one,
     /// which gives it the same bytes.
     pub(super) fn segments(&mut self, r: [u32; 4], solid: Option<Solid>, clip: &Clip) -> Vec<Segment> {
+        let mut out = std::mem::take(&mut self.segs);
+        out.clear();
+        if r[1] >= r[3] {
+            return out;
+        }
+        // Occluders and tile draw calls are both in ascending painter order: advance the cursor
+        // monotonically instead of binary-searching on every instance.
+        while self.occ_cursor < self.occ.len() && self.occ[self.occ_cursor].n <= self.n {
+            self.occ_cursor += 1;
+        }
+        let later = self.occ_cursor;
+        let active = &mut self.active_occ;
+        active.clear();
+        if later < self.occ.len()
+            && (self.occ_row_mask[later] & row_bits(r[1] - self.tile[1], r[3] - self.tile[1])) != 0
+        {
+            let within = self.bins.within[self.n as usize];
+            for (idx, o) in self.occ[later..].iter().enumerate() {
+                if o.within == within && o.r[1] < r[3] && o.r[3] > r[1] && o.r[0] < r[2] && o.r[2] > r[0] {
+                    active.push(later + idx);
+                }
+            }
+        }
+        // Fast single-segment path when no later occluder overlaps and a hard/faded rectangular
+        // clip is vertically uniform across `r[1]..r[3]`.
+        if active.is_empty() && clip.radii.is_none() {
+            let (pa, pb) = (r[1] as f32 + 0.5, (r[3] - 1) as f32 + 0.5);
+            let inset = clip.inset();
+            if pa >= clip.rect[1] + inset[1] && pb <= clip.rect[3] - inset[3] {
+                let whole = (clip.rect[0] + inset[0], clip.rect[2] - inset[2]);
+                let fast_solid = match solid {
+                    None => Some((r[2], r[2])),
+                    Some(s) if s.radii == [0.0; 4] => {
+                        if pa - s.edges[1] >= s.inset && s.edges[3] - pb >= s.inset {
+                            Some(centres(intersect((s.edges[0] + s.inset, s.edges[2] - s.inset), whole), r[0], r[2]))
+                        } else if pb - s.edges[1] < s.inset || s.edges[3] - pa < s.inset {
+                            Some((r[2], r[2]))
+                        } else {
+                            None
+                        }
+                    }
+                    Some(_) => None,
+                };
+                if let Some(sol) = fast_solid {
+                    out.push(Segment { y1: r[3], solid: sol, whole, vis: Ranges::single(r[0], r[2]) });
+                    return out;
+                }
+            }
+        }
         let mut breaks = std::mem::take(&mut self.breaks);
         breaks.clear();
         breaks.extend([r[1], r[3]]);
         if let Some(s) = &solid { solid_breaks(s, &mut breaks); }
         clip_breaks(clip, &mut breaks);
-        // Occluders are in painter order: only those after this instance count.
-        let later = self.occ.partition_point(|o| o.n <= self.n);
-        let within = self.bins.within[self.n as usize];
-        let occ: Vec<&Occluder> = self.occ[later..].iter().filter(|o| o.within == within && o.r[1] < r[3] && o.r[3] > r[1] && o.r[0] < r[2] && o.r[2] > r[0]).collect();
-        for o in &occ {
+        for &k in &self.active_occ {
+            let o = &self.occ[k];
             breaks.extend([o.r[1], o.r[3]]);
             solid_breaks(&o.solid, &mut breaks);
             clip_breaks(&o.clip, &mut breaks);
@@ -181,16 +281,15 @@ impl Painter<'_, '_> {
         breaks.retain(|&b| b >= r[1] && b <= r[3]);
         breaks.sort_unstable();
         breaks.dedup();
-        let mut out = std::mem::take(&mut self.segs);
-        out.clear();
         for w in breaks.windows(2) {
             let (ya, yb) = (w[0], w[1]);
             let (pa, pb) = (ya as f32 + 0.5, (yb - 1) as f32 + 0.5);
             let whole = intersect(clip_span(clip, pa), clip_span(clip, pb));
             let inside = solid.map_or(EMPTY, |s| intersect(intersect(s.span(pa), s.span(pb)), whole));
-            let mut vis = Ranges { runs: [(0, 0); RANGES], len: 1 };
-            vis.runs[0] = (r[0], r[2]);
-            for o in occ.iter().filter(|o| o.r[1] <= ya && o.r[3] >= yb) {
+            let mut vis = Ranges::single(r[0], r[2]);
+            for &k in &self.active_occ {
+                let o = &self.occ[k];
+                if o.r[1] > ya || o.r[3] < yb { continue; }
                 let covered = intersect(intersect(o.solid.span(pa), o.solid.span(pb)), intersect(clip_span(&o.clip, pa), clip_span(&o.clip, pb)));
                 let (ca, cb) = centres(covered, o.r[0], o.r[2]);
                 if cb > ca { vis.cut(ca, cb); }

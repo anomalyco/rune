@@ -369,3 +369,23 @@ fn propagate_blur_damage_handles_reverse_chain_and_preserves_disjoint_blurs() {
     propagate_blur_damage(&empty_bins, &mut single);
     assert_eq!(single, vec![false, true, false, false, false, false, false, false]);
 }
+
+#[test]
+fn raster_extra_threads_scales_with_dense_localized_damage() {
+    use super::raster_extra_threads;
+
+    let size = (256u32, 64u32); // 4x2 = 8 tiles
+    let (atlas, images) = (Atlas::new(), ImageAtlas::default());
+
+    // Sparse localized damage (4 tiles, 4 total instances) stays on the caller thread.
+    let sparse = [rect([2.0, 2.0, 200.0, 20.0], [0.5, 0.2, 0.2, 0.5])];
+    let sparse_bins = Bins::of(&Scene::new(&sparse, &atlas, &images, size, CLEAR).srgb_blend(true));
+    assert_eq!(raster_extra_threads(8, &[0, 1, 2, 3], &sparse_bins), 0);
+
+    // Dense localized damage (4 tiles, 2,400 binned translucent instances) wakes up to dirty-1=3 workers.
+    let dense: Vec<Instance> = (0..600).map(|_| rect([2.0, 2.0, 200.0, 20.0], [0.1, 0.2, 0.3, 0.2])).collect();
+    let dense_bins = Bins::of(&Scene::new(&dense, &atlas, &images, size, CLEAR).srgb_blend(true));
+    assert_eq!(raster_extra_threads(8, &[0, 1, 2, 3], &dense_bins), 3);
+    assert_eq!(raster_extra_threads(8, &[0], &dense_bins), 0);
+    assert_eq!(raster_extra_threads(1, &[0, 1, 2, 3], &dense_bins), 0);
+}

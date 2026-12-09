@@ -3,6 +3,8 @@
 //! starts that tile over: nothing before it there can show.
 
 use std::collections::HashMap;
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use super::Scene;
 use super::cache::{CacheKey, CacheRef, LayerCache, MAX_LAYER_COORD};
@@ -19,6 +21,10 @@ pub(super) const TILE_W: u32 = 64;
 /// `Bins::within` for an instance that draws straight into the window.
 pub(super) const TOP: u32 = u32::MAX;
 pub(super) const TILE_H: u32 = 32;
+/// Minimum contiguous non-scope instance run before `pixel_bounds` splits across pool workers.
+const PARALLEL_BIN_MIN: usize = 2048;
+/// Instances per parallel `pixel_bounds` work chunk.
+const BIN_CHUNK: usize = 512;
 
 /// Instances by tile: tile `t`'s are `index[start[t]..start[t + 1]]`.
 #[derive(Default)]
@@ -53,6 +59,10 @@ pub(super) struct BinsScratch {
     at: Vec<u32>,
     stack: Vec<([i32; 4], u32)>,
     open: Vec<OpenLayer>,
+    /// Strictly ascending `(instance_index, plan_index)` markers inserted into `Bins::scope`.
+    scope_marks: Vec<(u32, u32)>,
+    /// Ascending indices of `TOP` `Rect`/`Effect` instances whose bounds cover at least one full tile.
+    full_tile: Vec<u32>,
 }
 
 impl BinsScratch {
@@ -61,6 +71,8 @@ impl BinsScratch {
         self.at.clear();
         self.stack.clear();
         self.open.clear();
+        self.scope_marks.clear();
+        self.full_tile.clear();
     }
 }
 
@@ -164,6 +176,7 @@ pub(in crate::render) fn plan_layers(instances: &[Instance], viewport: (u32, u32
     (plans, scope)
 }
 
+#[cfg(test)]
 #[inline(never)]
 fn plan_layers_into(
     instances: &[Instance],
@@ -172,12 +185,26 @@ fn plan_layers_into(
     scope: &mut HashMap<u32, u32>,
     open: &mut Vec<OpenLayer>,
 ) {
+    let mut marks = Vec::new();
+    plan_layers_inner(instances, viewport, plans, scope, open, &mut marks);
+}
+
+#[inline(never)]
+fn plan_layers_inner(
+    instances: &[Instance],
+    viewport: (u32, u32),
+    plans: &mut Vec<Layer>,
+    scope: &mut HashMap<u32, u32>,
+    open: &mut Vec<OpenLayer>,
+    marks: &mut Vec<(u32, u32)>,
+) {
     // `free`: the scope is turned or inside one that is, so the window doesn't bound its
     // contents (the turn may bring any of them into it); `frame` does: the window and the clips
     // of it and its turned ancestors, turned back into its coordinates (the GPU's `frame`).
     plans.clear();
     scope.clear();
     open.clear();
+    marks.clear();
     let union = |e: &mut [f32; 4], x0: f32, y0: f32, x1: f32, y1: f32| {
         if x1 <= x0 || y1 <= y0 { return; }
         e[0] = e[0].min(x0);
@@ -186,7 +213,8 @@ fn plan_layers_into(
         e[3] = e[3].max(y1);
     };
     for (index, i) in instances.iter().enumerate() {
-        if i.kind() == Some(Kind::Layer) {
+        match i.kind() {
+        Some(Kind::Layer) => {
             let parent = open.last().map(|o| o.at);
             // Inside a turned scope, its frame bounds what a layer holds, not its ancestors' clips.
             let parent_free = open.last().is_some_and(|p| p.free);
@@ -218,12 +246,16 @@ fn plan_layers_into(
             } else { NO_CLIP };
             let show = if hidden { Show::Hidden } else if flat && turn.is_none() { Show::Flat } else { Show::Render };
             let cache_key = cache.then(|| (unpack_u64_f32(i.radii), unpack_u64_f32(i.uv)));
-            scope.insert(index as u32, plans.len() as u32);
+            let plan_id = plans.len() as u32;
+            scope.insert(index as u32, plan_id);
+            marks.push((index as u32, plan_id));
             open.push(OpenLayer { at: plans.len(), edges: [i.rect[0], i.rect[1], i.rect[0] + i.rect[2], i.rect[1] + i.rect[3]], clip: i.clip, limit, cache, turn, free, frame });
             plans.push(Layer { begin: index as u32, end: 0, show, bounds: [0; 4], vis: [0; 4], edges: [0; 4], additive, hole, turn: None, cache: cache_key, cache_ref: None });
-        } else if i.kind() == Some(Kind::LayerEnd) {
+        }
+        Some(Kind::LayerEnd) => {
             let Some(o) = open.pop() else { continue };
             scope.insert(index as u32, o.at as u32);
+            marks.push((index as u32, o.at as u32));
             let e = o.edges;
             if let Some((cs, pivot)) = o.turn {
                 let f = o.frame;
@@ -267,10 +299,12 @@ fn plan_layers_into(
             }
             if edges[2] <= edges[0] || edges[3] <= edges[1] || (o.cache && (vis[2] <= vis[0] || vis[3] <= vis[1])) { l.show = Show::Hidden; }
             if let Some(p) = open.last_mut().filter(|p| !p.cache) { union(&mut p.edges, edges[0], edges[1], edges[2], edges[3]); }
-        } else if let Some(o) = open.last_mut() {
+        }
+        _ => if let Some(o) = open.last_mut() {
             if o.cache { continue; }
             let (x0, y0, x1, y1) = i.layer_bounds_non_scope();
             union(&mut o.edges, x0, y0, x1, y1);
+        }
         }
     }
     // A layer that was never closed draws nothing: its scope runs to the frame's end.
@@ -336,28 +370,45 @@ impl Bins {
         let tiles = (cols * rows) as usize;
         self.cols = cols;
         self.rows = rows;
-        plan_layers_into(scene.instances, (w, h), &mut self.layers, &mut self.scope, &mut scratch.open);
-        if let Some((layer_cache, wide)) = cache {
-            layer_cache.plan_and_rasterize(scene, &mut self.layers, wide);
-        }
+        plan_layers_inner(scene.instances, (w, h), &mut self.layers, &mut self.scope, &mut scratch.open, &mut scratch.scope_marks);
+        let wide = match cache {
+            Some((layer_cache, wide)) => {
+                layer_cache.plan_and_rasterize(scene, &mut self.layers, wide);
+                Some(wide)
+            }
+            None => None,
+        };
         // Within a layer drawn to its own target or scissored flat, nothing reaches past its
         // bounds; inside a target of its own, nothing stands in for what's under the layer.
-        // Skip `pixel_bounds` entirely for hidden, turned, and cached layer bodies.
+        // Skip `pixel_bounds` entirely for hidden, turned, and cached layer bodies, merge
+        // `BackdropBlur` planning into the same walk, and record only full-tile `Rect`/`Effect`
+        // candidates for tile-occlusion culling.
+        let count = scene.instances.len();
         self.bounds.clear();
-        self.bounds.resize(scene.instances.len(), [0; 4]);
+        self.bounds.resize(count, [0; 4]);
         self.within.clear();
-        self.within.resize(scene.instances.len(), TOP);
+        self.within.resize(count, TOP);
+        self.blurs.clear();
+        self.quiet.clear();
+        self.quiet.resize(tiles, false);
         scratch.stack.clear();
-        let mut n = 0;
-        while n < scene.instances.len() {
+        scratch.full_tile.clear();
+        let mut mark_cur = 0usize;
+        let mut n = 0usize;
+        while n < count {
+            while mark_cur < scratch.scope_marks.len() && (scratch.scope_marks[mark_cur].0 as usize) < n {
+                mark_cur += 1;
+            }
             let inside = scratch.stack.last().map(|s| s.0);
-            self.within[n] = scratch.stack.last().map_or(TOP, |s| s.1);
-            if let Some(&p) = self.scope.get(&(n as u32)) {
+            let within_val = scratch.stack.last().map_or(TOP, |s| s.1);
+            if let Some(&(mark_idx, p)) = scratch.scope_marks.get(mark_cur) && mark_idx as usize == n {
+                mark_cur += 1;
+                self.within[n] = within_val;
                 let l = &self.layers[p as usize];
                 if scene.instances[n].kind() == Some(Kind::Layer) {
                     match l.show {
                         Show::Hidden => {
-                            let end = (l.end as usize).clamp(n, self.bounds.len() - 1);
+                            let end = (l.end as usize).clamp(n, count - 1);
                             n = end + 1;
                             continue;
                         }
@@ -375,14 +426,14 @@ impl Bins {
                                 let s = if s[2] > s[0] && s[3] > s[1] { s } else { [0; 4] };
                                 inside.map_or(s, |o| cut(s, o))
                             };
-                            scratch.stack.push((scissor, self.within[n]));
+                            scratch.stack.push((scissor, within_val));
                         }
                         // A turned scope's contents paint into a target of their own first
                         // (`raster::turn`); here only its end draws, compositing that.
                         Show::Render if l.turn.is_some() => {
                             let end = l.end as usize;
                             self.bounds[end] = inside.map_or(l.bounds, |o| cut(l.bounds, o));
-                            self.within[end] = self.within[n];
+                            self.within[end] = within_val;
                             n = end + 1;
                             continue;
                         }
@@ -390,7 +441,7 @@ impl Bins {
                         Show::Render if l.cache_ref.is_some() => {
                             let end = l.end as usize;
                             self.bounds[end] = inside.map_or(l.vis, |o| cut(l.vis, o));
-                            self.within[end] = self.within[n];
+                            self.within[end] = within_val;
                             n = end + 1;
                             continue;
                         }
@@ -404,62 +455,102 @@ impl Bins {
                     self.bounds[n] = if l.show == Show::Render { popped.map_or([0; 4], |s| s.0) } else { [0; 4] };
                     self.within[n] = scratch.stack.last().map_or(TOP, |s| s.1);
                 }
-            } else {
-                let i = &scene.instances[n];
-                let b = pixel_bounds(i, w as i32, h as i32);
-                let b = if b[2] == 0 && let Some(fb) = i.effect_fallback_rect() {
-                    fb.pixel_bounds(w as i32, h as i32)
-                } else {
-                    b
-                };
-                self.bounds[n] = inside.map_or(b, |o| cut(b, o));
+                n += 1;
+                continue;
             }
-            n += 1;
-        }
-        self.blurs.clear();
-        self.quiet.clear();
-        self.quiet.resize(tiles, false);
-        let mut layer_depth = 0u32;
-        let mut n = 0usize;
-        while n < scene.instances.len() {
-            let i = &scene.instances[n];
-            match i.kind() {
-                Some(Kind::Layer) => {
-                    if let Some(&p) = self.scope.get(&(n as u32)) {
-                        let l = &self.layers[p as usize];
-                        if l.show == Show::Hidden || l.turn.is_some() || l.cache_ref.is_some() {
-                            n = (l.end as usize).clamp(n, scene.instances.len() - 1) + 1;
+            let run_end = scratch.scope_marks.get(mark_cur).map_or(count, |&(m, _)| m as usize);
+            let stack_empty = scratch.stack.is_empty();
+            if within_val != TOP {
+                self.within[n..run_end].fill(within_val);
+            }
+            let track_full = within_val == TOP;
+            if let Some(exec) = wide && exec.threads() > 1 && run_end - n >= PARALLEL_BIN_MIN {
+                let saw_blur = AtomicBool::new(false);
+                let saw_full = AtomicBool::new(false);
+                let slice = &scene.instances[n..run_end];
+                let work = Mutex::new((0usize, self.bounds[n..run_end].chunks_mut(BIN_CHUNK)));
+                exec.run(&|| loop {
+                    let next = {
+                        let mut guard = work.lock().unwrap_or_else(|e| e.into_inner());
+                        guard.1.next().map(|chunk| {
+                            let off = guard.0;
+                            guard.0 += chunk.len();
+                            (off, chunk)
+                        })
+                    };
+                    let Some((off, chunk)) = next else { break };
+                    let mut local_blur = false;
+                    let mut local_full = false;
+                    for (k, slot) in chunk.iter_mut().enumerate() {
+                        let i = &slice[off + k];
+                        let kind = i.kind();
+                        if kind == Some(Kind::BackdropBlur) {
+                            local_blur = true;
+                            *slot = [0; 4];
                             continue;
                         }
+                        let b = non_scope_bounds(i, w as i32, h as i32, inside);
+                        *slot = b;
+                        if track_full && matches!(kind, Some(Kind::Rect | Kind::Effect)) && covers_any_full_tile(b, cols, rows) {
+                            local_full = true;
+                        }
                     }
-                    layer_depth += 1;
+                    if local_blur { saw_blur.store(true, Ordering::Relaxed); }
+                    if local_full { saw_full.store(true, Ordering::Relaxed); }
+                });
+                if stack_empty && saw_blur.load(Ordering::Relaxed) {
+                    for (idx, i) in scene.instances[n..run_end].iter().enumerate() {
+                        if i.kind() != Some(Kind::BackdropBlur) { continue; }
+                        let at = n + idx;
+                        self.bounds[at] = super::backdrop::bounds(i, (w, h));
+                        if let Some(rec) = super::backdrop::plan(i, (w, h)) {
+                            for t in region_tiles(rec.region, cols, rows) { self.quiet[t] = true; }
+                            self.blurs.push((at as u32, rec));
+                        }
+                    }
                 }
-                Some(Kind::LayerEnd) => layer_depth = layer_depth.saturating_sub(1),
-                Some(Kind::BackdropBlur) => {
-                    // A backdrop blur nested inside a layer scope cannot split the rasterizer's
-                    // phase loop without resetting open layer scratch tiles; in degraded fallback
-                    // mode skip the blur record so the element paints unblurred.
-                    if layer_depth > 0 {
-                        self.bounds[n] = [0; 4];
-                        n += 1;
+                if saw_full.load(Ordering::Relaxed) {
+                    for (off, (b, i)) in self.bounds[n..run_end].iter().zip(&scene.instances[n..run_end]).enumerate() {
+                        if covers_any_full_tile(*b, cols, rows)
+                            && matches!(i.kind(), Some(Kind::Rect | Kind::Effect))
+                        {
+                            scratch.full_tile.push((n + off) as u32);
+                        }
+                    }
+                }
+            } else {
+                for (off, (slot, i)) in self.bounds[n..run_end].iter_mut().zip(&scene.instances[n..run_end]).enumerate() {
+                    let idx = n + off;
+                    let kind = i.kind();
+                    if kind == Some(Kind::BackdropBlur) {
+                        // A backdrop blur nested inside a layer scope cannot split the rasterizer's
+                        // phase loop without resetting open layer scratch tiles; in degraded
+                        // fallback mode skip the blur record so the element paints unblurred.
+                        if stack_empty {
+                            *slot = super::backdrop::bounds(i, (w, h));
+                            if let Some(rec) = super::backdrop::plan(i, (w, h)) {
+                                for t in region_tiles(rec.region, cols, rows) { self.quiet[t] = true; }
+                                self.blurs.push((idx as u32, rec));
+                            }
+                        }
                         continue;
                     }
-                    self.bounds[n] = super::backdrop::bounds(i, (w, h));
-                    if let Some(rec) = super::backdrop::plan(i, (w, h)) {
-                        for t in region_tiles(rec.region, cols, rows) { self.quiet[t] = true; }
-                        self.blurs.push((n as u32, rec));
+                    let b = non_scope_bounds(i, w as i32, h as i32, inside);
+                    *slot = b;
+                    if track_full && matches!(kind, Some(Kind::Rect | Kind::Effect)) && covers_any_full_tile(b, cols, rows) {
+                        scratch.full_tile.push(idx as u32);
                     }
                 }
-                _ => {}
             }
-            n += 1;
+            n = run_end;
         }
         // The last opaque instance covering each tile whole, plus one (0: none).
         scratch.first.clear();
         scratch.first.resize(tiles, 0);
-        for (n, i) in scene.instances.iter().enumerate() {
+        for &n_u32 in &scratch.full_tile {
+            let n = n_u32 as usize;
+            let i = &scene.instances[n];
             let b = self.bounds[n];
-            if b[2] <= b[0] || b[3] <= b[1] || self.within[n] != TOP { continue; }
             if let Some(solid) = opaque_box(i) {
                 let clip = Clip::of(i);
                 let (tx0, ty0) = ((b[0] as u32).div_ceil(TILE_W), (b[1] as u32).div_ceil(TILE_H));
@@ -468,10 +559,11 @@ impl Bins {
                     let (y0, y1) = ((ty * TILE_H) as f32 + 0.5, ((ty + 1) * TILE_H).min(h) as f32 - 0.5);
                     let span = |y: f32| intersect(solid.span(y), clip_span(&clip, y));
                     let (top, bottom) = (span(y0), span(y1));
+                    let row = (ty * cols) as usize;
                     for tx in tx0..tx1 {
                         let (x0, x1) = ((tx * TILE_W) as f32 + 0.5, ((tx + 1) * TILE_W).min(w) as f32 - 0.5);
-                        if top.0 <= x0 && top.1 >= x1 && bottom.0 <= x0 && bottom.1 >= x1 && !self.quiet[(ty * cols + tx) as usize] {
-                            scratch.first[(ty * cols + tx) as usize] = n as u32 + 1;
+                        if top.0 <= x0 && top.1 >= x1 && bottom.0 <= x0 && bottom.1 >= x1 && !self.quiet[row + tx as usize] {
+                            scratch.first[row + tx as usize] = n_u32 + 1;
                         }
                     }
                 }
@@ -479,19 +571,19 @@ impl Bins {
         }
         self.start.clear();
         self.start.resize(tiles + 1, 0);
-        let mut culled = 0;
-        let bounds = &self.bounds;
-        let each = |n: usize, f: &mut dyn FnMut(usize)| {
-            let b = bounds[n];
-            if b[2] <= b[0] || b[3] <= b[1] { return; }
+        let mut culled = 0usize;
+        let first = &scratch.first;
+        for (n, b) in self.bounds.iter().enumerate() {
+            if b[2] <= b[0] || b[3] <= b[1] { continue; }
+            let n1 = n as u32 + 1;
+            let (tx0, tx1) = (b[0] as u32 / TILE_W, (b[2] as u32).div_ceil(TILE_W));
             for ty in b[1] as u32 / TILE_H..(b[3] as u32).div_ceil(TILE_H) {
-                for tx in b[0] as u32 / TILE_W..(b[2] as u32).div_ceil(TILE_W) {
-                    f((ty * cols + tx) as usize);
+                let row = (ty * cols) as usize;
+                for tx in tx0..tx1 {
+                    let t = row + tx as usize;
+                    if n1 >= first[t] { self.start[t + 1] += 1; } else { culled += 1; }
                 }
             }
-        };
-        for n in 0..scene.instances.len() {
-            each(n, &mut |t| if n as u32 + 1 >= scratch.first[t] { self.start[t + 1] += 1 } else { culled += 1 });
         }
         for t in 0..tiles { self.start[t + 1] += self.start[t]; }
         self.culled = culled;
@@ -499,14 +591,24 @@ impl Bins {
         self.index.resize(self.start[tiles] as usize, 0);
         scratch.at.clear();
         scratch.at.extend_from_slice(&self.start);
-        for n in 0..scene.instances.len() {
-            each(n, &mut |t| if n as u32 + 1 >= scratch.first[t] {
-                self.index[scratch.at[t] as usize] = n as u32;
-                scratch.at[t] += 1;
-            });
+        for (n, b) in self.bounds.iter().enumerate() {
+            if b[2] <= b[0] || b[3] <= b[1] { continue; }
+            let n_u32 = n as u32;
+            let n1 = n_u32 + 1;
+            let (tx0, tx1) = (b[0] as u32 / TILE_W, (b[2] as u32).div_ceil(TILE_W));
+            for ty in b[1] as u32 / TILE_H..(b[3] as u32).div_ceil(TILE_H) {
+                let row = (ty * cols) as usize;
+                for tx in tx0..tx1 {
+                    let t = row + tx as usize;
+                    if n1 >= first[t] {
+                        self.index[scratch.at[t] as usize] = n_u32;
+                        scratch.at[t] += 1;
+                    }
+                }
+            }
         }
         self.covered.clear();
-        self.covered.extend(scratch.first.iter().map(|&f| f > 0));
+        self.covered.extend(first.iter().map(|&f| f > 0));
     }
 
     pub(super) fn tile(&self, t: usize) -> &[u32] {
@@ -516,6 +618,29 @@ impl Bins {
     pub(super) fn tile_count(&self) -> usize { (self.cols * self.rows) as usize }
 
     pub(super) fn len(&self) -> usize { self.index.len() }
+}
+
+#[inline]
+fn non_scope_bounds(i: &Instance, w: i32, h: i32, inside: Option<[i32; 4]>) -> [i32; 4] {
+    let b = pixel_bounds(i, w, h);
+    let b = if b[2] == 0 && let Some(fb) = i.effect_fallback_rect() {
+        fb.pixel_bounds(w, h)
+    } else {
+        b
+    };
+    inside.map_or(b, |o| cut(b, o))
+}
+
+#[inline]
+fn covers_any_full_tile(b: [i32; 4], cols: u32, rows: u32) -> bool {
+    if b[2] <= b[0] || b[3] <= b[1] {
+        return false;
+    }
+    let tx0 = (b[0] as u32).div_ceil(TILE_W);
+    let ty0 = (b[1] as u32).div_ceil(TILE_H);
+    let tx1 = (b[2] as u32 / TILE_W).min(cols);
+    let ty1 = (b[3] as u32 / TILE_H).min(rows);
+    tx0 < tx1 && ty0 < ty1
 }
 
 /// The pixels whose centres lie in the quad the vertex shader draws for `i` (`base_vs`), within

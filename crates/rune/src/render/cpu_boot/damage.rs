@@ -4,22 +4,69 @@
 //! layer plans its scope records stand for, whether it starts cleared or covered and the clear
 //! colour, the atlas generation for glyphs and the image texels images sample.
 
+use std::sync::Mutex;
+
 use super::Scene;
 use super::bin::{Bins, Show, Solid, TILE_H, TILE_W, covers, interior};
+use super::raster::Exec;
 use super::shade::Clip;
 use crate::render::{INSTANCE_WORDS, Kind};
+
+/// Minimum instance count before per-instance damage hashing splits across pool workers.
+const PARALLEL_HASH_MIN: usize = 2048;
+/// Instances per parallel damage-hash chunk.
+const HASH_CHUNK: usize = 512;
+/// Minimum binned entries before per-tile hash reduction splits across pool workers.
+const PARALLEL_TILE_HASH_MIN: usize = 4096;
+/// Tiles per parallel tile-hash chunk.
+const TILE_HASH_CHUNK: usize = 16;
 
 /// FxHash's step, word by word.
 #[inline]
 fn mix(h: u64, w: u64) -> u64 { (h.rotate_left(5) ^ w).wrapping_mul(0x517c_c1b7_2722_0a95) }
 
+#[inline]
+fn base_hash(scene: &Scene<'_>) -> u64 {
+    let clear = scene.clear.map(f32::to_bits);
+    mix(mix(0, u64::from(clear[0]) | u64::from(clear[1]) << 32), u64::from(clear[2]) | u64::from(clear[3]) << 32)
+}
+
 /// Each tile's hash into `out`, from each instance's hash, made once into `each`.
-pub(super) fn hashes(scene: &Scene<'_>, bins: &Bins, each: &mut Vec<u64>, out: &mut Vec<u64>) {
+pub(super) fn hashes(
+    scene: &Scene<'_>,
+    bins: &Bins,
+    each: &mut Vec<u64>,
+    out: &mut Vec<u64>,
+    flats: &mut Vec<(u32, Flat)>,
+    exec: &dyn Exec,
+) {
     each.clear();
     each.resize(scene.instances.len(), 0);
-    for (n, b) in bins.bounds.iter().enumerate() {
-        if b[2] > b[0] && b[3] > b[1] {
-            each[n] = instance(scene, bins, n);
+    if exec.threads() > 1 && scene.instances.len() >= PARALLEL_HASH_MIN {
+        let work = Mutex::new((0usize, each.chunks_mut(HASH_CHUNK)));
+        exec.run(&|| loop {
+            let next = {
+                let mut guard = work.lock().unwrap_or_else(|e| e.into_inner());
+                guard.1.next().map(|chunk| {
+                    let start = guard.0;
+                    guard.0 += chunk.len();
+                    (start, chunk)
+                })
+            };
+            let Some((start, chunk)) = next else { break };
+            for (off, slot) in chunk.iter_mut().enumerate() {
+                let n = start + off;
+                let b = bins.bounds[n];
+                if b[2] > b[0] && b[3] > b[1] {
+                    *slot = instance(scene, bins, n);
+                }
+            }
+        });
+    } else {
+        for (n, b) in bins.bounds.iter().enumerate() {
+            if b[2] > b[0] && b[3] > b[1] {
+                each[n] = instance(scene, bins, n);
+            }
         }
     }
     // A turned layer's contents draw only through its end (`raster::turn`): its end stands for
@@ -43,20 +90,60 @@ pub(super) fn hashes(scene: &Scene<'_>, bins: &Bins, each: &mut Vec<u64>, out: &
         h = mix(h, u64::from(cr.width) | (u64::from(cr.height) << 32));
         each[end] = h;
     }
-    let flat: Vec<(u32, Flat)> = bins
-        .bounds
-        .iter()
-        .enumerate()
-        .filter_map(|(n, b)| (b[2] > b[0] && b[3] > b[1]).then(|| flat(&scene.instances[n]).map(|f| (n as u32, f))).flatten())
-        .collect();
+    // Skip touching `scene.instances[n]` unless `bins.bounds[n]` is wide and tall enough to cover
+    // at least one tile (including partial viewport-edge tiles).
+    let (w, h) = scene.size;
+    let last_w = if w.is_multiple_of(TILE_W) { TILE_W } else { w % TILE_W };
+    let last_h = if h.is_multiple_of(TILE_H) { TILE_H } else { h % TILE_H };
+    flats.clear();
+    for (n, b) in bins.bounds.iter().enumerate() {
+        if b[2] <= b[0] || b[3] <= b[1] { continue; }
+        let min_w = if b[2] as u32 == w { last_w } else { TILE_W };
+        let min_h = if b[3] as u32 == h { last_h } else { TILE_H };
+        if (b[2] - b[0]) as u32 >= min_w && (b[3] - b[1]) as u32 >= min_h
+            && let Some(f) = flat(&scene.instances[n])
+        {
+            flats.push((n as u32, f));
+        }
+    }
+    let flat_slice: &[(u32, Flat)] = flats;
+    let has_flat = !flat_slice.is_empty();
+    let base = base_hash(scene);
+    let tile_count = bins.tile_count();
     out.clear();
-    out.extend((0..bins.tile_count()).map(|t| tile(scene, bins, each, t, |n| flat.binary_search_by_key(&n, |f| f.0).ok().map(|k| &flat[k].1))));
+    out.resize(tile_count, 0);
+    let each_slice: &[u64] = each;
+    if exec.threads() > 1 && bins.len() >= PARALLEL_TILE_HASH_MIN {
+        let work = Mutex::new((0usize, out.chunks_mut(TILE_HASH_CHUNK)));
+        exec.run(&|| loop {
+            let next = {
+                let mut guard = work.lock().unwrap_or_else(|e| e.into_inner());
+                guard.1.next().map(|chunk| {
+                    let start = guard.0;
+                    guard.0 += chunk.len();
+                    (start, chunk)
+                })
+            };
+            let Some((start, chunk)) = next else { break };
+            for (off, slot) in chunk.iter_mut().enumerate() {
+                *slot = tile(scene, bins, each_slice, start + off, base, has_flat, |n| {
+                    flat_slice.binary_search_by_key(&n, |f| f.0).ok().map(|k| &flat_slice[k].1)
+                });
+            }
+        });
+    } else {
+        for (t, slot) in out.iter_mut().enumerate() {
+            *slot = tile(scene, bins, each_slice, t, base, has_flat, |n| {
+                flat_slice.binary_search_by_key(&n, |f| f.0).ok().map(|k| &flat_slice[k].1)
+            });
+        }
+    }
 }
 
 /// Tile `t`'s hash again, after instances in it changed (`each` already holds theirs).
 pub(super) fn rehash(scene: &Scene<'_>, bins: &Bins, each: &[u64], t: usize) -> u64 {
     let flats: Vec<(u32, Flat)> = bins.tile(t).iter().filter_map(|&n| flat(&scene.instances[n as usize]).map(|f| (n, f))).collect();
-    tile(scene, bins, each, t, |n| flats.iter().find(|f| f.0 == n).map(|f| &f.1))
+    tile(scene, bins, each, t, base_hash(scene), !flats.is_empty(), |n| flats.iter().find(|f| f.0 == n).map(|f| &f.1))
 }
 
 /// One instance's inputs: its bytes, and what they stand for elsewhere (a layer's plan, the
@@ -116,17 +203,34 @@ fn flat(i: &crate::render::Instance) -> Option<Flat> {
 
 /// Tile `t`'s hash: how it starts, then each instance it draws, by its colour where it fills the
 /// tile (`flat_of`), else by its inputs.
-fn tile<'f>(scene: &Scene<'_>, bins: &Bins, each: &[u64], t: usize, flat_of: impl Fn(u32) -> Option<&'f Flat>) -> u64 {
-    let clear = scene.clear.map(f32::to_bits);
-    let base = mix(mix(0, u64::from(clear[0]) | u64::from(clear[1]) << 32), u64::from(clear[2]) | u64::from(clear[3]) << 32);
-    let (w, h) = scene.size;
+fn tile<'f>(
+    scene: &Scene<'_>,
+    bins: &Bins,
+    each: &[u64],
+    t: usize,
+    base: u64,
+    has_flat: bool,
+    flat_of: impl Fn(u32) -> Option<&'f Flat>,
+) -> u64 {
     let mut hash = mix(mix(base, u64::from(bins.covered[t])), u64::from(bins.quiet[t]));
+    if !has_flat {
+        for &n in bins.tile(t) {
+            hash = mix(hash, each[n as usize]);
+        }
+        return hash;
+    }
+    let (w, h) = scene.size;
     let (tx, ty) = (t as u32 % bins.cols, t as u32 / bins.cols);
     let r = [(tx * TILE_W) as f32, (ty * TILE_H) as f32, ((tx + 1) * TILE_W).min(w) as f32, ((ty + 1) * TILE_H).min(h) as f32];
     for &n in bins.tile(t) {
-        let token = match flat_of(n) {
-            Some(f) if bounds_cover(bins.bounds[n as usize], r) && (inside(r, f.sure) || covers(Some(&f.solid), &f.clip, r)) => f.token,
-            _ => each[n as usize],
+        let idx = n as usize;
+        let token = if bounds_cover(bins.bounds[idx], r)
+            && let Some(f) = flat_of(n)
+            && (inside(r, f.sure) || covers(Some(&f.solid), &f.clip, r))
+        {
+            f.token
+        } else {
+            each[idx]
         };
         hash = mix(hash, token);
     }
