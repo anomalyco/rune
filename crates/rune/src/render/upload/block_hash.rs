@@ -10,7 +10,34 @@
 use bytemuck::Zeroable;
 use rune_staging::Staging;
 
-use super::{INSTANCE_WORDS, Instance, Kind, image_fast};
+use super::{INSTANCE_WORDS, Instance, Kind, image_fast, occlude};
+
+/// Outcome of diffing `instances` against a live `Baseline::Shadow` or `write_patched_slots`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) struct DiffOutcome {
+    /// Whether `Renderer::batch` must rerun (`kind`, atlas page, LCD flag, or length changed).
+    pub(super) rebatch: bool,
+    /// Whether `Occlusion` must be invalidated and rebuilt.
+    pub(super) invalidate_occlusion: bool,
+    /// Whether any changed instance overlapped a cached top-level layer scope or touched a
+    /// `Kind::Layer` / `Kind::LayerEnd` record (or length changed / no valid scope cache).
+    pub(super) layers_touched: bool,
+}
+
+impl DiffOutcome {
+    /// Conservative outcome for non-shadow paths (`Baseline::Empty` / `Baseline::Hashes`).
+    #[inline]
+    pub(super) const fn full(invalidate_occlusion: bool, rebatch: bool) -> Self {
+        Self { rebatch, invalidate_occlusion, layers_touched: true }
+    }
+}
+
+/// Returns `true` when `idx` falls inside any sorted, disjoint inclusive `(begin, end)` scope.
+#[inline]
+pub(super) fn index_in_scopes(idx: u32, scopes: &[(u32, u32)]) -> bool {
+    let pos = scopes.partition_point(|&(_, end)| end < idx);
+    pos < scopes.len() && scopes[pos].0 <= idx
+}
 
 /// Instances compared or hashed as one upload block (`64 * 128 B = 8 KiB`).
 pub(super) const BLOCK: usize = 64;
@@ -122,17 +149,26 @@ pub(super) fn same(a: &[Instance], b: &[Instance]) -> bool {
 }
 
 /// Diffs `instances` against a live `Baseline::Shadow` with zero block hashing, writing exact
-/// changed spans, updating `held`, and returning `(changed, rebatch)`.
+/// changed spans, updating `held`, and returning a [`DiffOutcome`] tracking rebatch, occlusion,
+/// and layer-scope impact.
+#[allow(clippy::too_many_arguments)]
 pub(super) fn diff_with_shadow(
     buffer: &wgpu::Buffer,
     held: &mut Vec<Instance>,
     scratch: &mut Vec<Instance>,
     staging: &Staging,
     instances: &[Instance],
-) -> (bool, bool) {
+    occ_valid: bool,
+    layer_scopes: Option<&[(u32, u32)]>,
+) -> DiffOutcome {
     let shared = instances.len().min(held.len());
-    let mut rebatch = instances.len() != held.len();
-    let mut changed = rebatch;
+    let same_len = instances.len() == held.len();
+    let mut outcome = DiffOutcome {
+        rebatch: !same_len,
+        invalidate_occlusion: !same_len || !occ_valid,
+        layers_touched: !same_len || layer_scopes.is_none(),
+    };
+    let scopes = layer_scopes.unwrap_or(&[]);
     held.resize(instances.len(), Instance::zeroed());
     let mut open: Option<std::ops::Range<usize>> = None;
     for start in (0..shared).step_by(BLOCK) {
@@ -143,17 +179,15 @@ pub(super) fn diff_with_shadow(
             (start + 1..end).find(differs).unwrap_or(start)
         };
         let last = (first..end).rfind(differs).map_or(end, |i| i + 1);
-        changed = true;
-        rebatch |= join_shadow(buffer, held, scratch, staging, instances, &mut open, first..last);
+        join_shadow(buffer, held, scratch, staging, instances, &mut open, first..last, scopes, &mut outcome);
     }
     if instances.len() > shared {
-        changed = true;
-        rebatch |= join_shadow(buffer, held, scratch, staging, instances, &mut open, shared..instances.len());
+        join_shadow(buffer, held, scratch, staging, instances, &mut open, shared..instances.len(), scopes, &mut outcome);
     }
     if let Some(span) = open {
-        rebatch |= write_shadow_span(buffer, held, scratch, staging, instances, span);
+        write_shadow_span(buffer, held, scratch, staging, instances, span, scopes, &mut outcome);
     }
-    (changed, rebatch)
+    outcome
 }
 
 /// Diffs `instances` purely via per-[`BLOCK`] `hashes` (zero `Vec<Instance>` shadow), writing only
@@ -202,7 +236,8 @@ pub(super) fn diff_with_hashes(
 }
 
 /// Writes only `patched` (ascending) loop-only slots against `held` with zero block hashing,
-/// updating `held` and returning `(changed, rebatch)`.
+/// updating `held` and returning a [`DiffOutcome`].
+#[allow(clippy::too_many_arguments)]
 pub(super) fn write_patched_slots(
     buffer: &wgpu::Buffer,
     held: &mut [Instance],
@@ -210,30 +245,64 @@ pub(super) fn write_patched_slots(
     staging: &Staging,
     instances: &[Instance],
     patched: &[u32],
-) -> (bool, bool) {
+    occ_valid: bool,
+    layer_scopes: Option<&[(u32, u32)]>,
+) -> DiffOutcome {
     debug_assert!(
         held.iter().zip(instances).enumerate().all(|(n, (h, i))| patched.binary_search(&(n as u32)).is_ok() || same(std::slice::from_ref(h), std::slice::from_ref(i))),
         "a loop-only frame changed an instance that isn't one of its slots"
     );
-    let (mut rebatch, mut changed, mut k) = (false, false, 0);
+    let mut outcome = DiffOutcome {
+        rebatch: false,
+        invalidate_occlusion: !occ_valid,
+        layers_touched: layer_scopes.is_none(),
+    };
+    let scopes = layer_scopes.unwrap_or(&[]);
+    let mut k = 0;
     while k < patched.len() {
         let start = patched[k] as usize;
         let mut end = start + 1;
         while k + 1 < patched.len() && patched[k + 1] as usize == end { k += 1; end += 1; }
         k += 1;
         if end > instances.len() || same(&instances[start..end], &held[start..end]) { continue; }
-        changed = true;
-        rebatch |= held[start..end].iter().zip(&instances[start..end]).any(|(h, i)| {
-            h.params[1] != i.params[1]
-                || (i.kind() == Some(Kind::Image) && h.params[0] != i.params[0])
-                || (i.kind() == Some(Kind::Glyph) && (h.params[2] != i.params[2] || h.is_lcd_glyph() != i.is_lcd_glyph()))
-        });
+        for (offset, (h, i)) in held[start..end].iter().zip(&instances[start..end]).enumerate() {
+            if !outcome.rebatch && (
+                h.params[1] != i.params[1]
+                    || (i.kind() == Some(Kind::Image) && h.params[0] != i.params[0])
+                    || (i.kind() == Some(Kind::Glyph) && (h.params[2] != i.params[2] || h.is_lcd_glyph() != i.is_lcd_glyph()))
+            ) {
+                outcome.rebatch = true;
+            }
+            if outcome.invalidate_occlusion && outcome.layers_touched {
+                if outcome.rebatch { break; }
+                continue;
+            }
+            if same(std::slice::from_ref(h), std::slice::from_ref(i)) {
+                continue;
+            }
+            note_changed_slot((start + offset) as u32, h, i, scopes, &mut outcome);
+        }
         held[start..end].copy_from_slice(&instances[start..end]);
         image_fast::write_promoted(buffer, staging, scratch, start, &instances[start..end]);
     }
-    (changed, rebatch)
+    outcome
 }
 
+#[inline]
+fn note_changed_slot(idx: u32, old: &Instance, new: &Instance, scopes: &[(u32, u32)], outcome: &mut DiffOutcome) {
+    if !outcome.invalidate_occlusion && !occlude::preserves_occlusion(old, new) {
+        outcome.invalidate_occlusion = true;
+    }
+    if !outcome.layers_touched
+        && (matches!(old.kind(), Some(Kind::Layer | Kind::LayerEnd))
+            || matches!(new.kind(), Some(Kind::Layer | Kind::LayerEnd))
+            || index_in_scopes(idx, scopes))
+    {
+        outcome.layers_touched = true;
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn join_shadow(
     buffer: &wgpu::Buffer,
     held: &mut [Instance],
@@ -242,13 +311,20 @@ fn join_shadow(
     instances: &[Instance],
     open: &mut Option<std::ops::Range<usize>>,
     span: std::ops::Range<usize>,
-) -> bool {
+    scopes: &[(u32, u32)],
+    outcome: &mut DiffOutcome,
+) {
     match open {
-        Some(o) if span.start <= o.end + BLOCK => { o.end = span.end; false }
-        _ => open.replace(span).is_some_and(|o| write_shadow_span(buffer, held, scratch, staging, instances, o)),
+        Some(o) if span.start <= o.end + BLOCK => o.end = span.end,
+        _ => {
+            if let Some(o) = open.replace(span) {
+                write_shadow_span(buffer, held, scratch, staging, instances, o, scopes, outcome);
+            }
+        }
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn write_shadow_span(
     buffer: &wgpu::Buffer,
     held: &mut [Instance],
@@ -256,10 +332,23 @@ fn write_shadow_span(
     staging: &Staging,
     instances: &[Instance],
     span: std::ops::Range<usize>,
-) -> bool {
+    scopes: &[(u32, u32)],
+    outcome: &mut DiffOutcome,
+) {
     let params = |i: &Instance| bytemuck::cast::<[f32; 4], u128>(i.params);
-    let rebatch = held[span.clone()].iter().zip(&instances[span.clone()]).any(|(h, i)| params(h) != params(i) || h.is_lcd_glyph() != i.is_lcd_glyph());
+    for (offset, (h, i)) in held[span.clone()].iter().zip(&instances[span.clone()]).enumerate() {
+        if !outcome.rebatch && (params(h) != params(i) || h.is_lcd_glyph() != i.is_lcd_glyph()) {
+            outcome.rebatch = true;
+        }
+        if outcome.invalidate_occlusion && outcome.layers_touched {
+            if outcome.rebatch { break; }
+            continue;
+        }
+        if same(std::slice::from_ref(h), std::slice::from_ref(i)) {
+            continue;
+        }
+        note_changed_slot((span.start + offset) as u32, h, i, scopes, outcome);
+    }
     held[span.clone()].copy_from_slice(&instances[span.clone()]);
     image_fast::write_promoted(buffer, staging, scratch, span.start, &instances[span]);
-    rebatch
 }

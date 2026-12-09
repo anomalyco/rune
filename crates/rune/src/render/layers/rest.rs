@@ -282,6 +282,8 @@ impl Layers {
         self.tiled.clear();
         self.spare.clear();
         self.hazards.clear();
+        self.top_scopes = Vec::new();
+        self.plan_guard = None;
         self.cache_render_pending.store(false, std::sync::atomic::Ordering::Relaxed);
     }
 
@@ -360,6 +362,8 @@ impl Renderer {
         self.layers.tiled.clear();
         self.layers.spare.clear();
         self.layers.hazards.clear();
+        self.layers.top_scopes = Vec::new();
+        self.layers.plan_guard = None;
         self.layers.pipelines.clear();
         self.layers.blend_pipelines.clear();
         self.layers.additive = None;

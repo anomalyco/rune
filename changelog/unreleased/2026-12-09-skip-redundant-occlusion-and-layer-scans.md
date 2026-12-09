@@ -1,0 +1,1 @@
+- **Render (`rune`):** Preserve cached `Occlusion` maps and layer plans across same-length UI instance diffs when changed slots do not alter occluder geometry, candidate bounds, or layer scopes, and scan only cached top-level layer scopes when re-planning same-structure layer edits (#4977).

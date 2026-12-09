@@ -15,7 +15,7 @@ use super::*;
 mod block_hash;
 mod image_fast;
 mod occlude;
-use block_hash::{BlockDigest, diff_with_hashes, diff_with_shadow, digest_all, write_patched_slots};
+use block_hash::{BlockDigest, DiffOutcome, diff_with_hashes, diff_with_shadow, digest_all, write_patched_slots};
 #[cfg(test)]
 use bytemuck::Zeroable;
 #[cfg(test)]
@@ -624,7 +624,7 @@ impl Renderer {
         if self.instances.ensure(device, instances.len()) {
             self.uploads.forget_instances();
         }
-        let matched_ui = self.write_instances(&staging, instances, is_ui);
+        let (matched_ui, layers_touched, same_layer_structure) = self.write_instances(&staging, instances, is_ui);
         // Geometry uploads must preserve a presentation timestamp already latched this frame.
         if self.uploads.viewport.swap(pack(viewport), Ordering::Relaxed) != pack(viewport) {
             staging.write_buffer(&self.globals, std::mem::offset_of!(Globals, viewport) as u64, bytemuck::cast_slice(&[viewport.0 as f32, viewport.1 as f32]));
@@ -645,15 +645,19 @@ impl Renderer {
         }
         self.uploads.occlusion.ensure(instances, self.surfaces.as_ref());
         let has_layers = self.uploads.has_layers;
-        // A loop-only frame that draws no layer leaves them as the last frame drew them.
-        let layers_kept = self.uploads.patched && self.cycle_leaves_layers();
+        // A loop-only frame that draws no layer, or a same-length diff that leaves every layer
+        // scope untouched under matching renderer state, keeps the last frame's layer plan.
+        let layers_kept = (self.uploads.patched && self.cycle_leaves_layers())
+            || (has_layers && !layers_touched && self.can_keep_unchanged_layers(instances.len(), viewport));
         if !layers_kept {
-            self.prepare_layers(device, queue, if has_layers { instances } else { &[] }, viewport);
+            let scoped = has_layers && same_layer_structure;
+            self.prepare_layers_inner(device, queue, if has_layers { instances } else { &[] }, viewport, scoped);
         } else {
             self.layers.tick_retained_age();
             if atlas_changed || self.layers.binding_generation() != bindings_before {
                 self.refresh_layer_bindings(device);
             }
+            if self.surfaces.is_some() { self.position_layer_surfaces(queue); }
         }
         self.sync_resident_caches(&mut atlas.resident_caches);
         self.sync_resident_cache_tiles(&mut atlas.resident_cache_tiles);
@@ -803,12 +807,14 @@ impl Renderer {
     /// at a time. Spans less than a block apart merge, so a scroll writes one span and a frame
     /// where a few instances move writes only those. A span whose `params` changed asks `prepare`
     /// to batch again.
-    fn write_instances(&mut self, staging: &Staging, instances: &[Instance], is_ui: bool) -> bool {
+    fn write_instances(&mut self, staging: &Staging, instances: &[Instance], is_ui: bool) -> (bool, bool, bool) {
         let id = (instances.as_ptr() as usize, instances.len());
         let next = self.uploads.next.take().filter(|(_, _, expected)| *expected == id);
         let matched_ui = next.is_some();
         let keep_ui_shadow = is_ui || matched_ui;
         self.uploads.patched = false;
+        let (occ_valid, was_batched) = (self.uploads.occlusion.is_valid(), self.uploads.batched);
+        let layer_scopes = self.layers.top_scopes_for(instances.len());
         if let Some((paint, Some(patched), _)) = &next
             && let Baseline::Shadow { instances: held, held_paint } = &mut self.uploads.baseline
             && *held_paint == Some(*paint)
@@ -816,20 +822,22 @@ impl Renderer {
         {
             self.uploads.patched = true;
             let prev_promoted_cap = self.uploads.promoted.capacity();
-            let (changed, rebatch) = write_patched_slots(
-                self.instances.buffer(), held, &mut self.uploads.promoted, staging, instances, patched,
+            let diff = write_patched_slots(
+                self.instances.buffer(), held, &mut self.uploads.promoted, staging, instances, patched, occ_valid, layer_scopes,
             );
-            self.uploads.batched &= !rebatch;
-            if changed { self.uploads.occlusion.invalidate(); }
+            self.uploads.batched &= !diff.rebatch;
+            if diff.invalidate_occlusion { self.uploads.occlusion.invalidate(); }
             if self.uploads.promoted.capacity() != prev_promoted_cap { self.uploads.sync_gauge(); }
-            return true;
+            return (true, diff.layers_touched, was_batched && !diff.rebatch && layer_scopes.is_some());
         }
         let next_paint = next.map(|n| n.0);
         let prev_bytes = (self.uploads.baseline.heap_bytes(), self.uploads.promoted.capacity());
-        let (changed, rebatch) = match (&mut self.uploads.baseline, keep_ui_shadow) {
+        let mut same_shadow_len = false;
+        let diff = match (&mut self.uploads.baseline, keep_ui_shadow) {
             (Baseline::Shadow { instances: held, held_paint }, true) => {
                 *held_paint = next_paint;
-                diff_with_shadow(self.instances.buffer(), held, &mut self.uploads.promoted, staging, instances)
+                same_shadow_len = instances.len() == held.len();
+                diff_with_shadow(self.instances.buffer(), held, &mut self.uploads.promoted, staging, instances, occ_valid, layer_scopes)
             }
             (Baseline::Empty, true) => {
                 let mut held = Vec::with_capacity(instances.len());
@@ -838,12 +846,12 @@ impl Renderer {
                     image_fast::write_promoted(self.instances.buffer(), staging, &mut self.uploads.promoted, 0, instances);
                 }
                 self.uploads.baseline = Baseline::Shadow { instances: held, held_paint: next_paint };
-                (!instances.is_empty(), true)
+                DiffOutcome::full(!instances.is_empty(), true)
             }
             (Baseline::Hashes { digests, gpu_len }, true) => {
-                let res = diff_with_hashes(self.instances.buffer(), digests, &mut self.uploads.promoted, staging, instances, *gpu_len);
+                let (changed, rebatch) = diff_with_hashes(self.instances.buffer(), digests, &mut self.uploads.promoted, staging, instances, *gpu_len);
                 self.uploads.baseline = Baseline::Shadow { instances: instances.to_vec(), held_paint: next_paint };
-                res
+                DiffOutcome::full(changed, rebatch)
             }
             (baseline, false) => {
                 baseline.demote_to_hashes();
@@ -857,14 +865,14 @@ impl Renderer {
                 );
                 if !self.uploads.batched { rebatch = true; }
                 *baseline = Baseline::Hashes { digests, gpu_len: instances.len() };
-                (changed, rebatch)
+                DiffOutcome::full(changed, rebatch)
             }
         };
-        self.uploads.batched &= !rebatch;
-        if changed { self.uploads.occlusion.invalidate(); }
+        self.uploads.batched &= !diff.rebatch;
+        if diff.invalidate_occlusion { self.uploads.occlusion.invalidate(); }
         let now_bytes = (self.uploads.baseline.heap_bytes(), self.uploads.promoted.capacity());
         if now_bytes != prev_bytes { self.uploads.sync_gauge(); }
-        matched_ui
+        (matched_ui, diff.layers_touched, same_shadow_len && was_batched && !diff.rebatch && layer_scopes.is_some())
     }
 
     /// The last `prepare_ui` frame's instances, shared with `Damage` to avoid a duplicate copy.
@@ -904,6 +912,8 @@ mod atlas_tests;
 mod block_hash_tests;
 #[cfg(test)]
 mod image_fast_tests;
+#[cfg(test)]
+mod occlude_skip_tests;
 #[cfg(test)]
 mod occlude_tests;
 #[cfg(test)]
