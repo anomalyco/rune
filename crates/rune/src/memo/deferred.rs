@@ -25,11 +25,20 @@ impl Deferred {
 
     pub(super) fn same(&self, other: &Self) -> bool { Rc::ptr_eq(&self.0, &other.0) }
 
-    pub(super) fn has_deps(&self) -> bool {
-        self.0.borrow().values().any(Reads::has_deps)
+    pub(super) fn check_deps_inline_with(
+        &self,
+        now: &mut Option<(u64, u64)>,
+    ) -> crate::tracked::DepsCheck {
+        for r in self.0.borrow().values() {
+            match r.check_deps_inline_with(now) {
+                crate::tracked::DepsCheck::Hold => {}
+                other => return other,
+            }
+        }
+        crate::tracked::DepsCheck::Hold
     }
 
-    pub(super) fn collect_deps(&self, out: &mut Vec<crate::tracked::RecordedDep>) {
+    pub(super) fn collect_deps(&self, out: &mut super::reads::DepScratch) {
         for r in self.0.borrow().values() {
             r.collect_deps(out);
         }

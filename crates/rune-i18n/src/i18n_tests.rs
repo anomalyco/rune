@@ -363,10 +363,10 @@ fn reactive_derived_cache_set_locale_before_subscribe_and_drop() {
     assert!(i18n.set_locale(1));
     assert_eq!(i18n.locale_revision(), 1);
 
-    let cache = rune_core::Derived::new();
+    let cache = rune_core::Selector::new();
     let first = cache.get(|| i18n.format(greeting, &[("name", &"Ada")]));
     assert_eq!(&*first, "Bonjour Ada");
-    let cached = cache.get(|| panic!("Derived cache must hit while locale is unchanged"));
+    let cached = cache.get(|| panic!("Selector cache must hit while locale is unchanged"));
     assert!(std::rc::Rc::ptr_eq(&first, &cached));
 
     assert!(i18n.set_locale(0));

@@ -311,6 +311,7 @@ impl MemoCache {
     pub(crate) fn rest(&mut self) {
         self.flush_cold();
         self.shrink_sparse();
+        super::reads::trim_dep_scratch_pool();
     }
 
     fn shrink_sparse(&mut self) {

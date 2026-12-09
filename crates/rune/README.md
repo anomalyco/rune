@@ -121,18 +121,20 @@ libraries are linked (clipboard then uses `wl-clipboard-rs` over Wayland data-co
 
 ### Derived data and reactive regions
 
-Keep a `Derived<T>` on the window state to cache a pure computation. It owns one `Rc<T>`
-and records the same `Tracked` reads as `region`. A hit checks those versions and returns
-the same `Rc`, without calling the closure; its dependencies still reach enclosing regions
-and other derived computations. The cache also works in polls and event handlers.
+Keep a `Selector<T>` on the window state to cache a pure computation (either `Selector::new()`
+for ad-hoc call-site closures with optional keys, or `Selector::computed(...)` for owned
+pull-validated selectors with early cutoff). It owns one `Rc<T>` and records the same `Tracked`
+reads as `region`. A hit checks those versions and returns the same `Rc`, without calling the
+closure; its output revision reaches enclosing regions and outer selectors. The cache also
+works in polls and event handlers.
 
 ```rust
-use rune::{Cx, Derived, El, Tracked, region, text};
+use rune::{Cx, El, Selector, Tracked, region, text};
 
 #[derive(Default)]
 struct State {
     names: Tracked<Vec<String>>,
-    joined: Derived<String>,
+    joined: Selector<String>,
 }
 
 fn view(s: &State, _: &mut Cx<State>) -> El {

@@ -354,29 +354,186 @@ impl std::fmt::Debug for Reads {
     }
 }
 
+const INLINE_DEP_CAP: usize = 8;
+const POOLED_DEP_CAP: usize = 64;
+const MAX_POOLED_DEP_VECS: usize = 4;
+
+thread_local! {
+    static DEP_SCRATCH_POOL: std::cell::RefCell<Vec<Vec<crate::tracked::RecordedDep>>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// Drops any pooled overflow validation buffers when a window enters idle rest.
+pub(super) fn trim_dep_scratch_pool() {
+    DEP_SCRATCH_POOL
+        .try_with(|pool| {
+            if let Ok(mut pool) = pool.try_borrow_mut() {
+                pool.clear();
+                pool.shrink_to_fit();
+            }
+        })
+        .ok();
+}
+
+fn take_pooled_dep_vec(needed: usize) -> Vec<crate::tracked::RecordedDep> {
+    let mut vec = DEP_SCRATCH_POOL
+        .try_with(|pool| pool.try_borrow_mut().ok().and_then(|mut p| p.pop()))
+        .ok()
+        .flatten()
+        .unwrap_or_default();
+    vec.clear();
+    if vec.capacity() < needed {
+        vec.reserve(needed);
+    }
+    vec
+}
+
+/// Zero-allocation scratch buffer for pull-validating [`Selector`](crate::Selector) dependencies
+/// outside the `SCOPES` borrow.
+///
+/// Starts as `Empty` (a single tag write on the fast path), holds up to `INLINE_DEP_CAP` edges
+/// inline on the stack with zero heap allocations, and spills into a bounded thread-local pool
+/// (at most `MAX_POOLED_DEP_VECS` buffers capped at `POOLED_DEP_CAP` entries each) for larger
+/// dependency lists. Dropping immediately clears every `Weak` edge and returns pooled storage,
+/// even during unwinding.
+pub(super) enum DepScratch {
+    Empty,
+    Inline {
+        buf: [Option<crate::tracked::RecordedDep>; INLINE_DEP_CAP],
+        len: usize,
+    },
+    Heap(Vec<crate::tracked::RecordedDep>),
+}
+
+impl DepScratch {
+    #[inline]
+    pub(super) fn extend_from_slice(&mut self, slice: &[crate::tracked::RecordedDep]) {
+        if slice.is_empty() {
+            return;
+        }
+        match self {
+            Self::Empty if slice.len() <= INLINE_DEP_CAP => {
+                let mut buf = [const { None }; INLINE_DEP_CAP];
+                for (slot, dep) in buf.iter_mut().zip(slice.iter()) {
+                    *slot = Some(dep.clone());
+                }
+                *self = Self::Inline { buf, len: slice.len() };
+            }
+            Self::Empty => {
+                let mut vec = take_pooled_dep_vec(slice.len());
+                vec.extend_from_slice(slice);
+                *self = Self::Heap(vec);
+            }
+            Self::Inline { buf, len } if *len + slice.len() <= INLINE_DEP_CAP => {
+                for dep in slice {
+                    buf[*len] = Some(dep.clone());
+                    *len += 1;
+                }
+            }
+            Self::Inline { buf, len } => {
+                let needed = *len + slice.len();
+                let mut vec = take_pooled_dep_vec(needed);
+                for slot in &mut buf[..*len] {
+                    if let Some(dep) = slot.take() {
+                        vec.push(dep);
+                    }
+                }
+                vec.extend_from_slice(slice);
+                *self = Self::Heap(vec);
+            }
+            Self::Heap(vec) => vec.extend_from_slice(slice),
+        }
+    }
+
+    /// Pull-validates dependencies strictly in first-read order, returning the first mismatch
+    /// `(selector_id, recorded_rev)` if any.
+    pub(super) fn find_missed(&self) -> Option<(u64, u64)> {
+        match self {
+            Self::Empty => None,
+            Self::Inline { buf, len } => buf[..*len]
+                .iter()
+                .flatten()
+                .find(|d| !d.holds())
+                .map(|d| (d.id(), d.rev())),
+            Self::Heap(vec) => vec.iter().find(|d| !d.holds()).map(|d| (d.id(), d.rev())),
+        }
+    }
+}
+
+impl Drop for DepScratch {
+    fn drop(&mut self) {
+        if let Self::Heap(vec) = self {
+            vec.clear();
+            let cap = vec.capacity();
+            if cap > 0 && cap <= POOLED_DEP_CAP {
+                let recycled = std::mem::take(vec);
+                DEP_SCRATCH_POOL
+                    .try_with(|pool| {
+                        if let Ok(mut pool) = pool.try_borrow_mut()
+                            && pool.len() < MAX_POOLED_DEP_VECS
+                        {
+                            pool.push(recycled);
+                        }
+                    })
+                    .ok();
+            }
+        }
+    }
+}
+
 impl Reads {
-    /// Whether everything read still reads the same. Pull-validated selector dependencies run
-    /// after releasing the `SCOPES` borrow so selector closures can never trigger `BorrowMutError`.
+    /// Whether everything read still reads the same. Checks clean selector dependencies inline
+    /// with zero allocation and releases `SCOPES` only when a selector requires pull-validation.
     pub(crate) fn hold(&self) -> bool {
-        let (sync_ok, deps) = SCOPES.with_borrow(|scopes| {
+        let mut deps = DepScratch::Empty;
+        let resolved = SCOPES.with_borrow(|scopes| {
             if !self.holds_sync(scopes.last().map(|s| &s.seen)) {
-                return (false, Vec::new());
+                return Some(false);
             }
-            if !self.has_deps() {
-                return (true, Vec::new());
+            match self.check_deps_inline() {
+                crate::tracked::DepsCheck::Hold => Some(true),
+                crate::tracked::DepsCheck::Missed(..) => Some(false),
+                crate::tracked::DepsCheck::NeedsPull => {
+                    self.collect_deps(&mut deps);
+                    None
+                }
             }
-            let mut deps = Vec::new();
-            self.collect_deps(&mut deps);
-            (true, deps)
         });
-        sync_ok && (deps.is_empty() || crate::tracked::all_deps_hold(&deps))
+        resolved.unwrap_or_else(|| deps.find_missed().is_none())
     }
 
-    pub(super) fn has_deps(&self) -> bool {
-        !self.deps.is_empty() || self.deferred.iter().any(super::deferred::Deferred::has_deps)
+    /// Pure inline check of direct and deferred pull-validated selector dependencies without
+    /// invoking any user closures or allocating.
+    #[inline]
+    pub(super) fn check_deps_inline(&self) -> crate::tracked::DepsCheck {
+        if self.deps.is_empty() && self.deferred.is_empty() {
+            return crate::tracked::DepsCheck::Hold;
+        }
+        let mut now = None;
+        self.check_deps_inline_with(&mut now)
     }
 
-    pub(super) fn collect_deps(&self, out: &mut Vec<crate::tracked::RecordedDep>) {
+    pub(super) fn check_deps_inline_with(
+        &self,
+        now: &mut Option<(u64, u64)>,
+    ) -> crate::tracked::DepsCheck {
+        if !self.deps.is_empty() {
+            let epoch = *now.get_or_insert_with(crate::tracked::current_mutation_epoch);
+            match crate::tracked::check_deps_inline(&self.deps, epoch) {
+                crate::tracked::DepsCheck::Hold => {}
+                other => return other,
+            }
+        }
+        for deferred in &self.deferred {
+            match deferred.check_deps_inline_with(now) {
+                crate::tracked::DepsCheck::Hold => {}
+                other => return other,
+            }
+        }
+        crate::tracked::DepsCheck::Hold
+    }
+
+    pub(super) fn collect_deps(&self, out: &mut DepScratch) {
         out.extend_from_slice(&self.deps);
         for deferred in &self.deferred {
             deferred.collect_deps(out);

@@ -76,6 +76,8 @@ mod retained_tests;
 mod retention;
 #[cfg(test)]
 mod retention_tests;
+#[cfg(test)]
+mod selector_fast_path_tests;
 pub(crate) mod snapshot;
 #[cfg(test)]
 mod tests;
@@ -107,7 +109,7 @@ pub(crate) use reads::read_visible_viewport;
 pub(crate) use reads::read_window_size;
 pub(crate) use reads::recording;
 pub(crate) use reads::recording_with;
-use reads::{Read, Seen, dedup_deps, dedup_states, note_reads};
+use reads::{DepScratch, Read, Seen, dedup_deps, dedup_states, note_reads};
 
 #[cfg(debug_assertions)]
 pub(crate) use region::{Verification, print_el};
@@ -183,6 +185,8 @@ pub(crate) struct MemoCache {
     gauges: retention::MemoGauges,
     #[cfg(test)]
     pub(crate) builds: usize,
+    #[cfg(test)]
+    pub(crate) dep_pull_validations: usize,
 }
 
 impl MemoCache {
@@ -650,9 +654,16 @@ fn finish_hit(cache: &mut MemoCache, pass: u64) {
     }
 }
 
-fn finish_entry_reuse(s: &mut Scope, name: &str, version: u64, pass: u64) -> Option<(Rc<Built>, Option<String>)> {
+fn finish_entry_reuse(
+    s: &mut Scope,
+    name: &str,
+    built_id: u64,
+    version: u64,
+    pass: u64,
+) -> Option<(Rc<Built>, Option<String>)> {
     let e = s.cache.entries.get_mut(name)?;
     if e.pass == pass
+        || e.built.id != built_id
         || e.version != version
         || !provided::ids_eq(&e.provided, &s.provided)
         || !e.reads.holds_sync(Some(&s.seen))
@@ -674,76 +685,89 @@ fn finish_entry_reuse(s: &mut Scope, name: &str, version: u64, pass: u64) -> Opt
     Some(out)
 }
 
-/// A memo, or with `region` a [`region`]: a region's reads of [`Tracked`](crate::Tracked)
-/// values join its reads. A memo's don't: its version says when it builds again, as it always
-/// has, so a cell that moves every frame (a clock) it reads doesn't rebuild it.
-#[cfg_attr(debug_assertions, track_caller)]
-fn memo_inner(key: String, raw_version: u64, region: bool, build: &mut dyn FnMut() -> El) -> El {
-    enum Step {
+enum MemoStep {
+    Reuse(Rc<Built>),
+    Build { id: Rc<str>, version: u64, store: bool },
+    Plain,
+}
+
+#[inline(never)]
+fn prepare_memo_step(key: &str, raw_version: u64) -> MemoStep {
+    enum RawStep {
         Reuse(Rc<Built>),
-        ValidateDeps { id: Rc<str>, deps: Vec<crate::tracked::RecordedDep> },
+        ValidateDeps { id: Rc<str>, built_id: u64 },
         Build { id: Rc<str>, version: u64, store: bool },
         Plain,
     }
-    let step = SCOPES.with_borrow_mut(|scopes| {
-        let Some(s) = scopes.last_mut().filter(|s| !s.verifying) else { return Step::Plain };
+    let mut deps = DepScratch::Empty;
+    let raw = SCOPES.with_borrow_mut(|scopes| {
+        let Some(s) = scopes.last_mut().filter(|s| !s.verifying) else { return RawStep::Plain };
         let version = hash_of(&(raw_version, s.env));
         let name: &str = if let Some(p) = s.path.last() {
             s.cache.id_scratch.clear();
             s.cache.id_scratch.reserve(p.len() + 1 + key.len());
             s.cache.id_scratch.push_str(p);
             s.cache.id_scratch.push('/');
-            s.cache.id_scratch.push_str(&key);
+            s.cache.id_scratch.push_str(key);
             &s.cache.id_scratch
         } else if s.retained_region != 0 {
             // Isolate top-level memo ids inside each `RetainedRegion`; `public_memo_id` strips
             // the leading `\0r<id>` segment so inspector paths stay clean.
             use std::fmt::Write;
             s.cache.id_scratch.clear();
-            write!(s.cache.id_scratch, "\0r{}/{}", s.retained_region, key).ok();
+            write!(s.cache.id_scratch, "\0r{}/{key}", s.retained_region).ok();
             &s.cache.id_scratch
         } else {
-            &key
+            key
         };
         let pass = s.cache.pass;
         let mut store = true;
-        let mut validate: Option<(Rc<str>, Vec<crate::tracked::RecordedDep>)> = None;
+        let mut validate: Option<(Rc<str>, u64)> = None;
         let mut reused: Option<Rc<Built>> = None;
         if let Some(e) = s.cache.entries.get_mut(name) {
             if e.pass == pass {
                 store = false;
             } else {
                 let same_provided = provided::ids_eq(&e.provided, &s.provided);
-                report_miss(&key, e.version == version, same_provided, &e.reads, &s.seen);
+                report_miss(key, e.version == version, same_provided, &e.reads, &s.seen);
                 if e.version == version && same_provided && e.reads.holds_sync(Some(&s.seen)) {
-                    if e.reads.has_deps() {
-                        let mut deps = Vec::new();
-                        e.reads.collect_deps(&mut deps);
-                        validate = Some((e.id.clone(), deps));
-                    } else {
-                        // Single-lookup fast path when no pull-validated `Selector` was read.
-                        let (built, _) = record_hit_on_entry(
-                            e,
-                            &mut s.cache.gauges,
-                            &mut s.replayed,
-                            &mut s.reads,
-                            &mut s.nested,
-                            &mut s.cache.nested_scratch,
-                            pass,
-                            s.virtual_row,
-                            s.retained_region,
-                        );
-                        reused = Some(built);
+                    match e.reads.check_deps_inline() {
+                        crate::tracked::DepsCheck::Hold => {
+                            // Single-lookup, zero-allocation fast path (also handles clean `Selector<T>` deps).
+                            let (built, _) = record_hit_on_entry(
+                                e,
+                                &mut s.cache.gauges,
+                                &mut s.replayed,
+                                &mut s.reads,
+                                &mut s.nested,
+                                &mut s.cache.nested_scratch,
+                                pass,
+                                s.virtual_row,
+                                s.retained_region,
+                            );
+                            reused = Some(built);
+                        }
+                        crate::tracked::DepsCheck::Missed(dep_id, rev) => {
+                            report_miss_selector(key, dep_id, rev);
+                        }
+                        crate::tracked::DepsCheck::NeedsPull => {
+                            e.reads.collect_deps(&mut deps);
+                            validate = Some((e.id.clone(), e.built.id));
+                        }
                     }
                 }
             }
         }
         if let Some(built) = reused {
             finish_hit(&mut s.cache, pass);
-            return Step::Reuse(built);
+            return RawStep::Reuse(built);
         }
-        if let Some((id, deps)) = validate {
-            return Step::ValidateDeps { id, deps };
+        if let Some((id, built_id)) = validate {
+            #[cfg(test)]
+            {
+                s.cache.dep_pull_validations += 1;
+            }
+            return RawStep::ValidateDeps { id, built_id };
         }
         let id: Rc<str> = name.into();
         if let Some(parent) = s.nested.last_mut() {
@@ -752,24 +776,28 @@ fn memo_inner(key: String, raw_version: u64, region: bool, build: &mut dyn FnMut
         s.path.push(id.clone());
         s.nested.push(Vec::new());
         s.reads.push(Reads::default());
-        Step::Build { id, version, store }
+        RawStep::Build { id, version, store }
     });
-    let step = match step {
-        Step::ValidateDeps { id, deps } => {
+    match raw {
+        RawStep::Reuse(built) => MemoStep::Reuse(built),
+        RawStep::Build { id, version, store } => MemoStep::Build { id, version, store },
+        RawStep::Plain => MemoStep::Plain,
+        RawStep::ValidateDeps { id, built_id } => {
             // Pull-validate `Selector` dependencies outside the `SCOPES` borrow so selector
             // computations can never collide with TLS memo state.
-            let missed_dep = deps.iter().find(|d| !d.holds()).map(|d| (d.id(), d.rev()));
+            let missed_dep = deps.find_missed();
+            drop(deps);
             if let Some((dep_id, rev)) = missed_dep {
-                report_miss_selector(&key, dep_id, rev);
+                report_miss_selector(key, dep_id, rev);
             }
             SCOPES.with_borrow_mut(|scopes| {
-                let Some(s) = scopes.last_mut().filter(|s| !s.verifying) else { return Step::Plain };
+                let Some(s) = scopes.last_mut().filter(|s| !s.verifying) else { return MemoStep::Plain };
                 let version = hash_of(&(raw_version, s.env));
                 let pass = s.cache.pass;
                 if missed_dep.is_none()
-                    && let Some((built, _)) = finish_entry_reuse(s, &id, version, pass)
+                    && let Some((built, _)) = finish_entry_reuse(s, &id, built_id, version, pass)
                 {
-                    return Step::Reuse(built);
+                    return MemoStep::Reuse(built);
                 }
                 let store = s.cache.entries.get(&id).is_none_or(|e| e.pass != pass);
                 if let Some(parent) = s.nested.last_mut() {
@@ -778,16 +806,21 @@ fn memo_inner(key: String, raw_version: u64, region: bool, build: &mut dyn FnMut
                 s.path.push(id.clone());
                 s.nested.push(Vec::new());
                 s.reads.push(Reads::default());
-                Step::Build { id, version, store }
+                MemoStep::Build { id, version, store }
             })
         }
-        other => other,
-    };
-    let (id, version, store) = match step {
-        Step::Reuse(built) => return built.placeholder(Some(key)),
-        Step::Plain => return keyed(build(), key),
-        Step::Build { id, version, store } => (id, version, store),
-        Step::ValidateDeps { .. } => unreachable!(),
+    }
+}
+
+/// A memo, or with `region` a [`region`]: a region's reads of [`Tracked`](crate::Tracked)
+/// values join its reads. A memo's don't: its version says when it builds again, as it always
+/// has, so a cell that moves every frame (a clock) it reads doesn't rebuild it.
+#[cfg_attr(debug_assertions, track_caller)]
+fn memo_inner(key: String, raw_version: u64, region: bool, build: &mut dyn FnMut() -> El) -> El {
+    let (id, version, store) = match prepare_memo_step(&key, raw_version) {
+        MemoStep::Reuse(built) => return built.placeholder(Some(key)),
+        MemoStep::Plain => return keyed(build(), key),
+        MemoStep::Build { id, version, store } => (id, version, store),
     };
     #[cfg(debug_assertions)]
     if !store {
@@ -933,15 +966,23 @@ pub fn cached(digest: (u64, u64), build: impl FnOnce() -> El) -> El {
     cached_inner(digest, &mut || build.take().expect("cached builds once")())
 }
 
-fn cached_inner((h1, h2): (u64, u64), build: &mut dyn FnMut() -> El) -> El {
-    enum Step {
+enum CachedStep {
+    Reuse(Rc<Built>, Option<String>),
+    Build { id: Rc<str>, version: u64 },
+    Plain,
+}
+
+#[inline(never)]
+fn prepare_cached_step(h1: u64, h2: u64) -> CachedStep {
+    enum RawStep {
         Reuse(Rc<Built>, Option<String>),
-        ValidateDeps { id: Rc<str>, deps: Vec<crate::tracked::RecordedDep> },
+        ValidateDeps { id: Rc<str>, built_id: u64 },
         Build { id: Rc<str>, version: u64 },
         Plain,
     }
-    let step = SCOPES.with_borrow_mut(|scopes| {
-        let Some(s) = scopes.last_mut().filter(|s| !s.verifying) else { return Step::Plain };
+    let mut deps = DepScratch::Empty;
+    let raw = SCOPES.with_borrow_mut(|scopes| {
+        let Some(s) = scopes.last_mut().filter(|s| !s.verifying) else { return RawStep::Plain };
         let occ = *s
             .cache
             .pure_counts
@@ -961,7 +1002,7 @@ fn cached_inner((h1, h2): (u64, u64), build: &mut dyn FnMut() -> El) -> El {
             write!(s.cache.id_scratch, "\0{}:{h1:016x}:{h2:016x}:{occ}", s.virtual_row).ok();
         }
         let pass = s.cache.pass;
-        let mut validate: Option<(Rc<str>, Vec<crate::tracked::RecordedDep>)> = None;
+        let mut validate: Option<(Rc<str>, u64)> = None;
         let mut reused: Option<(Rc<Built>, Option<String>)> = None;
         if let Some(e) = s.cache.entries.get_mut(s.cache.id_scratch.as_str())
             && e.pass != pass
@@ -969,30 +1010,37 @@ fn cached_inner((h1, h2): (u64, u64), build: &mut dyn FnMut() -> El) -> El {
             && provided::ids_eq(&e.provided, &s.provided)
             && e.reads.holds_sync(Some(&s.seen))
         {
-            if e.reads.has_deps() {
-                let mut deps = Vec::new();
-                e.reads.collect_deps(&mut deps);
-                validate = Some((e.id.clone(), deps));
-            } else {
-                reused = Some(record_hit_on_entry(
-                    e,
-                    &mut s.cache.gauges,
-                    &mut s.replayed,
-                    &mut s.reads,
-                    &mut s.nested,
-                    &mut s.cache.nested_scratch,
-                    pass,
-                    s.virtual_row,
-                    s.retained_region,
-                ));
+            match e.reads.check_deps_inline() {
+                crate::tracked::DepsCheck::Hold => {
+                    reused = Some(record_hit_on_entry(
+                        e,
+                        &mut s.cache.gauges,
+                        &mut s.replayed,
+                        &mut s.reads,
+                        &mut s.nested,
+                        &mut s.cache.nested_scratch,
+                        pass,
+                        s.virtual_row,
+                        s.retained_region,
+                    ));
+                }
+                crate::tracked::DepsCheck::Missed(..) => {}
+                crate::tracked::DepsCheck::NeedsPull => {
+                    e.reads.collect_deps(&mut deps);
+                    validate = Some((e.id.clone(), e.built.id));
+                }
             }
         }
         if let Some((built, key)) = reused {
             finish_hit(&mut s.cache, pass);
-            return Step::Reuse(built, key);
+            return RawStep::Reuse(built, key);
         }
-        if let Some((id, deps)) = validate {
-            return Step::ValidateDeps { id, deps };
+        if let Some((id, built_id)) = validate {
+            #[cfg(test)]
+            {
+                s.cache.dep_pull_validations += 1;
+            }
+            return RawStep::ValidateDeps { id, built_id };
         }
         let id: Rc<str> = s.cache.id_scratch.as_str().into();
         if let Some(parent) = s.nested.last_mut() {
@@ -1001,17 +1049,21 @@ fn cached_inner((h1, h2): (u64, u64), build: &mut dyn FnMut() -> El) -> El {
         s.path.push(id.clone());
         s.nested.push(Vec::new());
         s.reads.push(Reads::default());
-        Step::Build { id, version }
+        RawStep::Build { id, version }
     });
-    let step = match step {
-        Step::ValidateDeps { id, deps } => {
-            let deps_ok = crate::tracked::all_deps_hold(&deps);
+    match raw {
+        RawStep::Reuse(built, key) => CachedStep::Reuse(built, key),
+        RawStep::Build { id, version } => CachedStep::Build { id, version },
+        RawStep::Plain => CachedStep::Plain,
+        RawStep::ValidateDeps { id, built_id } => {
+            let deps_ok = deps.find_missed().is_none();
+            drop(deps);
             SCOPES.with_borrow_mut(|scopes| {
-                let Some(s) = scopes.last_mut().filter(|s| !s.verifying) else { return Step::Plain };
+                let Some(s) = scopes.last_mut().filter(|s| !s.verifying) else { return CachedStep::Plain };
                 let version = hash_of(&(h1, h2, s.env));
                 let pass = s.cache.pass;
-                if deps_ok && let Some((built, key)) = finish_entry_reuse(s, &id, version, pass) {
-                    return Step::Reuse(built, key);
+                if deps_ok && let Some((built, key)) = finish_entry_reuse(s, &id, built_id, version, pass) {
+                    return CachedStep::Reuse(built, key);
                 }
                 if let Some(parent) = s.nested.last_mut() {
                     parent.push(id.clone());
@@ -1019,16 +1071,17 @@ fn cached_inner((h1, h2): (u64, u64), build: &mut dyn FnMut() -> El) -> El {
                 s.path.push(id.clone());
                 s.nested.push(Vec::new());
                 s.reads.push(Reads::default());
-                Step::Build { id, version }
+                CachedStep::Build { id, version }
             })
         }
-        other => other,
-    };
-    let (id, version) = match step {
-        Step::Reuse(built, key) => return built.placeholder(key),
-        Step::Plain => return build(),
-        Step::Build { id, version } => (id, version),
-        Step::ValidateDeps { .. } => unreachable!(),
+    }
+}
+
+fn cached_inner((h1, h2): (u64, u64), build: &mut dyn FnMut() -> El) -> El {
+    let (id, version) = match prepare_cached_step(h1, h2) {
+        CachedStep::Reuse(built, key) => return built.placeholder(key),
+        CachedStep::Plain => return build(),
+        CachedStep::Build { id, version } => (id, version),
     };
     let el = { let _paused = crate::tracked::Paused::new(); build() };
     SCOPES.with_borrow_mut(|scopes| {

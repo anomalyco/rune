@@ -20,7 +20,7 @@ const ROOT_LOCALE: LocaleInfo = LocaleInfo::new("und", "und", "und", false);
 /// lacks falls back to it.
 ///
 /// Reading any locale-dependent method (`locale`, `info`, `text`, `format`, `plural*`, `integer`,
-/// `decimal`, `format_decimal`, `list`, `list_or`) inside a `region`, [`rune_core::Derived`], or
+/// `decimal`, `format_decimal`, `list`, `list_or`) inside a `region`, [`rune_core::Selector`], or
 /// [`rune_core::tracked_reads`] scope automatically records a reactive dependency on the active
 /// locale. Calling [`I18n::set_locale`] with a new valid index bumps the dependency on the calling
 /// thread so those scopes invalidate on the next build. As with [`Tracked`], versions are
@@ -55,7 +55,7 @@ impl I18n {
     }
 
     /// The current locale's index into [`I18n::locales`], recording a reactive read when called
-    /// inside a `region`, [`rune_core::Derived`], or [`rune_core::tracked_reads`] scope.
+    /// inside a `region`, [`rune_core::Selector`], or [`rune_core::tracked_reads`] scope.
     pub fn locale(&self) -> usize {
         self.record_read();
         self.locale_untracked()

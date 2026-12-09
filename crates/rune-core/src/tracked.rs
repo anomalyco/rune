@@ -29,119 +29,17 @@
 //! differs (`region_warnings`). Versions belong to the UI thread that reads and writes them.
 
 use std::cell::{Cell, RefCell};
-use std::rc::Weak;
 
+mod deps;
 mod slab;
 
+pub(crate) use deps::{InlineHold, InlineRev, PullDep};
+#[doc(hidden)]
+pub use deps::{DepsCheck, RecordedDep, all_deps_hold, check_deps_inline, dedup_deps};
 use slab::{
     CellKey, DEAD, VersionTable, alloc_cell, alloc_id, dead_entry_version, entry_holds, free_cell,
     slot_generation, snapshot_version,
 };
-
-/// Pull-validated dependency node recorded in a [`Reads`] scope (implemented by [`Selector`](crate::Selector)).
-pub(crate) trait PullDep {
-    /// Pull-validates the dependency (updating dynamic edges even on equality cutoff) and returns
-    /// its current validated output revision, or `None` if cleared/uninitialized.
-    fn validated_rev(&self) -> Option<u64>;
-}
-
-/// Weak dependency edge to a pull-validated [`Selector`](crate::Selector) at a recorded `rev`.
-///
-/// Never keeps the upstream selector alive; once dropped, [`holds`](Self::holds) returns `false`.
-#[doc(hidden)]
-#[derive(Clone)]
-pub struct RecordedDep {
-    id: u64,
-    rev: u64,
-    dep: Weak<dyn PullDep>,
-}
-
-impl std::fmt::Debug for RecordedDep {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("RecordedDep")
-            .field("id", &self.id)
-            .field("rev", &self.rev)
-            .field("alive", &(self.dep.strong_count() > 0))
-            .finish()
-    }
-}
-
-impl RecordedDep {
-    #[inline]
-    pub(crate) fn new(id: u64, rev: u64, dep: Weak<dyn PullDep>) -> Self {
-        Self { id, rev, dep }
-    }
-
-    /// Unique monotonic id of the upstream selector.
-    #[inline]
-    pub fn id(&self) -> u64 {
-        self.id
-    }
-
-    /// Output revision recorded when the upstream selector was read.
-    #[inline]
-    pub fn rev(&self) -> u64 {
-        self.rev
-    }
-
-    /// Pull-validates the upstream selector and checks whether its validated output revision still
-    /// matches the recorded one.
-    #[inline]
-    pub fn holds(&self) -> bool {
-        self.dep.upgrade().and_then(|d| d.validated_rev()) == Some(self.rev)
-    }
-}
-
-/// Deduplicates recorded selector dependencies while **preserving exact first-read order**,
-/// keeping the latest observed revision for repeated reads of the same selector.
-///
-/// Preserving first-read order is required for short-circuit conditional reads such as
-/// `if *valid.read() { *item.read() }`: sorting by id could validate `item` before `valid`.
-#[doc(hidden)]
-pub fn dedup_deps(deps: &mut Vec<RecordedDep>) {
-    if deps.len() < 2 {
-        return;
-    }
-    if deps.len() <= 16 {
-        let mut write = 0usize;
-        for read in 0..deps.len() {
-            let id = deps[read].id;
-            if let Some(prev) = deps[..write].iter().position(|d| d.id == id) {
-                if deps[read].rev > deps[prev].rev {
-                    deps[prev] = deps[read].clone();
-                }
-            } else {
-                if write != read {
-                    deps.swap(write, read);
-                }
-                write += 1;
-            }
-        }
-        deps.truncate(write);
-        return;
-    }
-    let mut seen: crate::HashMap<u64, usize> =
-        crate::HashMap::with_capacity_and_hasher(deps.len(), Default::default());
-    let mut out: Vec<RecordedDep> = Vec::with_capacity(deps.len());
-    for dep in deps.drain(..) {
-        if let Some(&idx) = seen.get(&dep.id) {
-            if dep.rev > out[idx].rev {
-                out[idx] = dep;
-            }
-        } else {
-            seen.insert(dep.id, out.len());
-            out.push(dep);
-        }
-    }
-    *deps = out;
-}
-
-/// Whether every recorded pull-validated selector dependency still holds at its recorded revision,
-/// evaluated strictly in first-read order and short-circuiting at the first mismatch.
-#[doc(hidden)]
-pub fn all_deps_hold(deps: &[RecordedDep]) -> bool {
-    deps.iter().all(RecordedDep::holds)
-}
 
 #[derive(Default)]
 struct ReadFrame {
@@ -173,6 +71,13 @@ pub(crate) fn bump_epoch() {
 pub(crate) fn current_epoch() -> (u64, u64) {
     let local = WRITE_EPOCH.try_with(Cell::get).unwrap_or(0);
     (local, slab::drop_epoch())
+}
+
+/// Current reactive mutation epoch for inline [`check_deps_inline`] cache-hit validation.
+#[doc(hidden)]
+#[inline]
+pub fn current_mutation_epoch() -> (u64, u64) {
+    current_epoch()
 }
 
 /// A value whose reads and writes `region`s see. Use it like the value:
@@ -661,10 +566,18 @@ impl Reads {
                 .unwrap_or(false)
     }
 
-    /// Whether this record includes any pull-validated [`Selector`](crate::Selector) dependencies.
+    /// Pull-validated [`Selector`](crate::Selector) dependencies in exact first-read order.
     #[inline]
-    pub(crate) fn has_deps(&self) -> bool {
-        !self.deps.is_empty()
+    pub(crate) fn deps(&self) -> &[RecordedDep] {
+        &self.deps
+    }
+
+    /// Whether every recorded key is still live (no dead token snapshot) and every upstream
+    /// [`Selector`](crate::Selector) dependency was verified clean at `epoch`.
+    #[inline]
+    pub(crate) fn all_verified_at(&self, epoch: (u64, u64)) -> bool {
+        self.keys.iter().all(|&(key, ver)| ver & DEAD == 0 && key.generation & 1 != 0)
+            && self.deps.iter().all(|dep| dep.is_verified_at(epoch))
     }
 
     /// Whether any value read was written or dropped since, or any pull-validated

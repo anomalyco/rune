@@ -173,7 +173,7 @@ fn tracked_token_is_copy_pure_and_tracks_writes_touch_and_drop() {
 
 #[test]
 fn tracked_token_works_with_derived_cache() {
-    let cache = crate::Derived::new();
+    let cache = crate::Selector::new();
     let mut source = Tracked::new(10u32);
     let tok = Tracked::token(&source);
 
@@ -182,7 +182,7 @@ fn tracked_token_works_with_derived_cache() {
         *Tracked::untracked(&source) * 2
     });
     assert_eq!(*first, 20);
-    let second = cache.get(|| panic!("unchanged token should hit Derived cache"));
+    let second = cache.get(|| panic!("unchanged token should hit Selector cache"));
     assert_eq!(*second, 20);
 
     *source = 15;
@@ -246,12 +246,12 @@ fn tracked_partial_eq_records_reads_on_both_sides() {
     *right.second = 7;
     assert!(pair_reads.changed(), "derived PartialEq must record compared Tracked fields");
 
-    // Derived cache invalidates when either side of `==` changes.
-    let cache = crate::Derived::new();
+    // Selector cache invalidates when either side of `==` changes.
+    let cache = crate::Selector::new();
     let mut x = Tracked::new(10u32);
     let mut y = Tracked::new(10u32);
     assert!(*cache.get(|| x == y));
-    assert!(*cache.get(|| panic!("unchanged operands should hit Derived cache")));
+    assert!(*cache.get(|| panic!("unchanged operands should hit Selector cache")));
     *x = 11;
     assert!(!*cache.get(|| x == y));
     *y = 11;
@@ -280,15 +280,15 @@ fn tracked_serialize_records_read() {
     *b = 5;
     assert!(pair_reads.changed(), "mutating second serialized element must invalidate reads");
 
-    // Derived cache invalidates when a serialized Tracked value changes.
-    let cache = crate::Derived::new();
+    // Selector cache invalidates when a serialized Tracked value changes.
+    let cache = crate::Selector::new();
     let mut count = Tracked::new(7u32);
     assert_eq!(
         cache.get(|| serde_json::to_string(&count).expect("serialize count")).as_str(),
         "7"
     );
     assert_eq!(
-        cache.get(|| panic!("unchanged serialized Tracked should hit Derived cache")).as_str(),
+        cache.get(|| panic!("unchanged serialized Tracked should hit Selector cache")).as_str(),
         "7"
     );
     *count = 8;
@@ -390,9 +390,9 @@ fn tracked_slot_reuse_aba_invalidates_stale_reads_tokens_and_derived() {
         *a = 30;
         assert_eq!(Tracked::version(&a), 2);
         let (_, reads_v2) = tracked_reads(|| *a);
-        let derived_a = crate::Derived::new();
+        let derived_a = crate::Selector::new();
         assert_eq!(*derived_a.get(|| *a), 30);
-        let derived_tok = crate::Derived::new();
+        let derived_tok = crate::Selector::new();
         assert_eq!(*derived_tok.get(|| { tok_a.record(); 30 }), 30);
 
         drop(a);
@@ -427,7 +427,7 @@ fn tracked_slot_reuse_aba_invalidates_stale_reads_tokens_and_derived() {
         let (_, stale_tok_reads) = tracked_reads(|| tok_a.record());
         assert!(stale_tok_reads.changed(), "lingering token must not alias recycled slot");
 
-        // Derived caches observing dropped `a` or lingering `tok_a` must recompute.
+        // Selector caches observing dropped `a` or lingering `tok_a` must recompute.
         assert_eq!(*derived_a.get(|| *b), 300);
         assert_eq!(*derived_a.get(|| panic!("derived on live b should hit")), 300);
         assert_eq!(*derived_tok.get(|| { tok_a.record(); 1 }), 1);
@@ -637,7 +637,7 @@ fn derived_get_eq_reuses_rc_forwards_reads_and_is_panic_and_drop_safe() {
     use std::rc::Rc;
 
     let mut input = Tracked::new(2u32);
-    let cache = crate::Derived::new();
+    let cache = crate::Selector::new();
     let calls = Cell::new(0u32);
 
     let first = cache.get_eq(|| {
@@ -721,7 +721,7 @@ fn derived_get_eq_reuses_rc_forwards_reads_and_is_panic_and_drop_safe() {
             }
         }
     }
-    let drop_cache = Rc::new(crate::Derived::new());
+    let drop_cache = Rc::new(crate::Selector::new());
     let weak = Rc::downgrade(&drop_cache);
     let reentered = Rc::new(Cell::new(false));
     let flag = reentered.clone();
@@ -742,7 +742,7 @@ fn derived_get_eq_reuses_rc_forwards_reads_and_is_panic_and_drop_safe() {
     // Tracked cell to an enclosing scope.
     #[derive(PartialEq)]
     struct Wrapped(Tracked<u32>);
-    let wrap_cache = crate::Derived::new();
+    let wrap_cache = crate::Selector::new();
     let _ = wrap_cache.get_or_compute_eq(0, || Wrapped(Tracked::new(9)));
     let (_, wrap_reads) = tracked_reads(|| {
         let _ = wrap_cache.get_or_compute_eq(1, || Wrapped(Tracked::new(9)));
@@ -771,7 +771,7 @@ fn derived_get_eq_reuses_rc_forwards_reads_and_is_panic_and_drop_safe() {
             }
         }
     }
-    let eq_cache = Rc::new(crate::Derived::new());
+    let eq_cache = Rc::new(crate::Selector::new());
     let eq_weak = Rc::downgrade(&eq_cache);
     let drop_saw_old = Rc::new(Cell::new(false));
     let drop_flag = drop_saw_old.clone();
