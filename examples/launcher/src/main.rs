@@ -195,7 +195,7 @@ fn notes_view(s: &Notes, _: &mut Cx<Notes>) -> El {
             .fill(if on { accent.alpha(0.85) } else { Color::TRANSPARENT })
             .child(item_icon(s.icons.get(i), entry.title, on, &t))
             .child(text(format!("{}{suffix}", entry.title)).font(type_::BODY).color(if on { Color::WHITE } else { t.text }))
-            .on_press_tx(move |s: &mut Notes, tx| s.select_note(i, tx)));
+            .on_press(move |s: &mut Notes, tx: &mut Tx| s.select_note(i, tx)));
     }
     let chip = |key: &'static str, label: &'static str, active: bool| {
         row().key(key).role("button").label(label).focusable(true).h(26.0).px(10.0).radius(6.0).center_y()
@@ -203,7 +203,7 @@ fn notes_view(s: &Notes, _: &mut Cx<Notes>) -> El {
             .child(text(label).font(type_::LABEL).color(if active { Color::WHITE } else { t.text }))
     };
     let toggle_edited = chip("toggle-edited", if edited { "Edited (mark saved)" } else { "Mark edited" }, edited)
-        .on_press_tx(|s: &mut Notes, tx| {
+        .on_press(|s: &mut Notes, tx: &mut Tx| {
             let next = !s.edited[s.selected];
             s.edited[s.selected] = next;
             tx.set_document_edited(next);
@@ -213,7 +213,7 @@ fn notes_view(s: &Notes, _: &mut Cx<Notes>) -> El {
         if s.represented_attached { "Clear proxy file" } else { "Attach proxy file" },
         s.represented_attached,
     )
-    .on_press_tx(|s: &mut Notes, tx| {
+    .on_press(|s: &mut Notes, tx: &mut Tx| {
         s.represented_attached = !s.represented_attached;
         tx.set_represented_file(s.represented_attached.then(|| note_path(s.selected)));
     });
@@ -249,12 +249,12 @@ fn notes_view(s: &Notes, _: &mut Cx<Notes>) -> El {
         let cancel = chip("close-cancel", "Cancel", false)
             .on_press(|s: &mut Notes| s.prompt = UnsavedPrompt::None);
         let discard = chip("close-discard", discard_label, false)
-            .on_press_tx(move |s: &mut Notes, tx| {
+            .on_press(move |s: &mut Notes, tx: &mut Tx| {
                 s.clear_unsaved(tx);
                 if is_quit { tx.quit(); } else { tx.close_window(); }
             });
         let save = chip("close-save", save_label, true)
-            .on_press_tx(move |s: &mut Notes, tx| {
+            .on_press(move |s: &mut Notes, tx: &mut Tx| {
                 s.clear_unsaved(tx);
                 if is_quit { tx.quit(); } else { tx.close_window(); }
             });

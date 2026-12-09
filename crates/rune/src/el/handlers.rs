@@ -63,13 +63,6 @@ impl El {
         self.set_on_press(handler);
         self
     }
-    /// Like [`El::on_press`] for a `(&mut S, &mut Tx)` closure when leaving `tx` unannotated
-    /// (`|s: &mut State, tx| ...`).
-    #[inline]
-    pub fn on_press_tx<S: 'static>(mut self, f: impl Fn(&mut S, &mut Tx) + 'static) -> Self {
-        self.set_on_press(f);
-        self
-    }
     /// [`El::on_press`] in place without moving `self`.
     ///
     /// Moves a pre-erased [`TxHandler`]'s inner `Rc` directly into the slot with zero extra

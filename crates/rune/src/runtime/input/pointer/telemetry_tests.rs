@@ -20,7 +20,7 @@ fn mouse_events_report_default_kind_id_and_none_metrics() {
         el().key("pad")
             .size(120.0, 80.0)
             .on_pointer_move_local(|s: &mut S, ev, _| s.moves.push(ev))
-            .on_press_tx(|s: &mut S, tx| s.press = tx.press_point())
+            .on_press(|s: &mut S, tx: &mut Tx| s.press = tx.press_point())
             .on_drag(|s: &mut S, d: &mut Drag, _| {
                 s.drags.push((d.phase, d.pointer_kind(), d.pointer_id(), d.metrics(), d.touch()));
             })
@@ -215,7 +215,7 @@ fn pen_tap_cancel_touch_metrics_and_keyboard_reset() {
                 el().key("btn")
                     .size(100.0, 60.0)
                     .focusable(true)
-                    .on_press_tx(|s: &mut S, tx| {
+                    .on_press(|s: &mut S, tx: &mut Tx| {
                         if let Some(p) = tx.press_point() {
                             s.press.push((tx.touch_tap(), p));
                         }

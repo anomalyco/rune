@@ -486,7 +486,7 @@ fn build_tools(
         }
         b = b.disabled(disabled);
         if !disabled {
-            b = b.on_press_handler(on_press);
+            b = b.on_press(on_press);
         }
         tools = tools.child(b.build(k).key("eyedropper").checked(active));
     }

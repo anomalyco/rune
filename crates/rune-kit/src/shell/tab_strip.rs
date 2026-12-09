@@ -437,7 +437,7 @@ impl<S: 'static> TabBind for TabHandlers<S> {
 
     fn bind_close_button(&self, button: IconButton, id: String, lock: f32) -> IconButton {
         let (access, on_close) = (self.access.clone(), self.close.clone());
-        button.on_press_tx(move |s: &mut S, tx: &mut Tx| {
+        button.on_press(move |s: &mut S, tx: &mut Tx| {
             if let Some(a) = access.as_ref().filter(|_| lock > 0.0) {
                 a(s).width_lock = Some(lock);
             }
@@ -479,7 +479,7 @@ impl<S: 'static> TabBind for TabHandlers<S> {
         }
         {
             let (id, select, reveal, access) = (ctx.id.to_owned(), self.select.clone(), reveal.clone(), access.clone());
-            slot = slot.on_press_tx(move |s: &mut S, tx: &mut Tx| {
+            slot = slot.on_press(move |s: &mut S, tx: &mut Tx| {
                 if let Some(a) = &access && a(s).take_swallowed_click() {
                     tx.live_only();
                     return;
@@ -539,7 +539,7 @@ impl<S: 'static> TabBind for TabHandlers<S> {
         let access = self.access.clone();
         if let Some(press) = self.group_press.clone() {
             let (id, access) = (ctx.lane.id.clone(), access.clone());
-            header = header.on_press_tx(move |s: &mut S, tx: &mut Tx| {
+            header = header.on_press(move |s: &mut S, tx: &mut Tx| {
                 if let Some(a) = &access && a(s).take_swallowed_click() {
                     tx.live_only();
                     return;

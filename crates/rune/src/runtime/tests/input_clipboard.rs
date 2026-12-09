@@ -1,4 +1,5 @@
 use super::*;
+use crate::Tx;
 
 
 #[test]
@@ -481,7 +482,7 @@ fn clipboard_requests_follow_handler_order_and_are_consumed_once() {
     use crate::edit::{Key, KeyEvent, Mods, TextEdit};
     fn view(edit: &TextEdit, _: &mut Cx<TextEdit>) -> El {
         col()
-            .child(el().key("copy").size(40.0, 28.0).on_press_tx(|_: &mut TextEdit, tx| tx.copy("response")))
+            .child(el().key("copy").size(40.0, 28.0).on_press(|_: &mut TextEdit, tx: &mut Tx| tx.copy("response")))
             .child(crate::el::text_input(edit, crate::tok::TextStyle::new(14.0, 400.0)).key("input").on_edit(|e: &mut TextEdit| e))
     }
     let mut edit = TextEdit::new("héllo 👋");

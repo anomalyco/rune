@@ -574,7 +574,7 @@ fn panicking_on_popup_menu_patch_falls_back_with_owned_request() {
         picks: Vec<Option<String>>,
     }
     fn view(_: &State, _: &mut Cx<State>) -> El {
-        col().size(300.0, 200.0).child(el().key("btn").size(120.0, 32.0).on_press_tx(|_: &mut State, tx: &mut crate::Tx| {
+        col().size(300.0, 200.0).child(el().key("btn").size(120.0, 32.0).on_press(|_: &mut State, tx: &mut crate::Tx| {
             let menu = crate::PopupMenu::new().item(crate::PopupItem::new("ok", "OK"));
             tx.popup_menu(menu, "btn", |s: &mut State, picked, _| s.picks.push(picked.map(str::to_owned)));
         }))

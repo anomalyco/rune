@@ -98,7 +98,7 @@ fn view(s: &Canvas, _: &mut Cx<Canvas>) -> El {
             if tx.button() == PointerButton::Middle || s.space { s.drag_pan(d); tx.live_only(); }
         });
     let focus = el().key("focus").h(ROW).w_full().fill(Color::WHITE.alpha(0.1))
-        .on_press_tx(|s: &mut Canvas, tx| {
+        .on_press(|s: &mut Canvas, tx: &mut Tx| {
             let [x, y] = node_at(s.selected);
             let c = CANVAS / 2.0;
             let centre = [x + 40.0, y + 30.0];

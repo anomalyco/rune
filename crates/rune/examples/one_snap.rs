@@ -5,7 +5,7 @@
 //! Headless trace and motion audit (`scripts/motion-audit/run.sh` records both):
 //!   cargo run -p rune --example one_snap -- --script scripts/motion-audit/scenarios/one-snap.json --trace t.jsonl --trace-all
 use rune::{
-    Align, AppSpec, Color, Cx, El, Icon, Shape, Side, Spring, TextStyle, canvas, col, el, icon,
+    Align, AppSpec, Color, Cx, El, Icon, Shape, Side, Spring, TextStyle, Tx, canvas, col, el, icon,
     oklch, row, text,
 };
 
@@ -77,7 +77,7 @@ fn view(s: &State, _: &mut Cx<State>) -> El {
         .radius(9.0)
         .fill(oklch(0.32, 0.02, 250.0))
         .border(1.0, oklch(0.44, 0.02, 250.0))
-        .child(badge.on_press_tx(|s: &mut State, tx| {
+        .child(badge.on_press(|s: &mut State, tx: &mut Tx| {
             s.swapped = !s.swapped;
             tx.instant();
         }))

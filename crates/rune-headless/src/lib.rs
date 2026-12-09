@@ -438,7 +438,7 @@ pub use zoom_pan::ZoomPanView;
 
 use std::rc::Rc;
 
-use rune::{El, StateAccess, Tx, TxHandler};
+use rune::{El, IntoPressHandler, StateAccess, Tx, TxHandler};
 
 /// Type-erased notification callback taking `(state, value, tx)`.
 pub type Notify<T> = Rc<dyn Fn(StateAccess<'_>, T, &mut Tx)>;
@@ -468,11 +468,9 @@ pub(crate) fn pin_opt_lens<T, F: for<'a> Fn(StateAccess<'a>) -> Option<&'a mut T
     f
 }
 
-type Apply = Box<dyn FnOnce(El) -> El>;
-
 /// Handlers collected by a builder and attached to its root once built (unless disabled).
 #[derive(Default)]
-pub struct Acts(Vec<Apply>);
+pub struct Acts(Vec<TxHandler>);
 
 impl Acts {
     /// Creates an empty handler collection.
@@ -485,25 +483,25 @@ impl Acts {
     }
     /// Queues a state-typed press handler.
     pub fn press<S: 'static>(&mut self, f: impl Fn(&mut S) + 'static) {
-        self.0.push(Box::new(move |e: El| e.on_press(f)));
+        self.0.push(f.into_tx_handler());
     }
     /// Queues a state-typed press handler receiving [`Tx`].
     pub fn press_tx<S: 'static>(&mut self, f: impl Fn(&mut S, &mut Tx) + 'static) {
-        self.0.push(Box::new(move |e: El| e.on_press_tx(f)));
+        self.0.push(TxHandler::new(f));
     }
     /// Queues a state-independent press handler receiving [`Tx`].
     pub fn press_tx_any(&mut self, f: impl Fn(&mut Tx) + 'static) {
-        self.0.push(Box::new(move |e: El| e.on_press(TxHandler::any(f))));
+        self.0.push(TxHandler::any(f));
     }
     /// Queues a pre-erased [`TxHandler`] press handler (dropped when disabled).
     pub fn press_handler(&mut self, handler: TxHandler) {
-        self.0.push(Box::new(move |e: El| e.on_press(handler)));
+        self.0.push(handler);
     }
     /// Attaches all queued handlers to `e` when `enabled` is true; drops them when disabled.
     pub fn apply(self, mut e: El, enabled: bool) -> El {
         if enabled {
-            for f in self.0 {
-                e = f(e);
+            for handler in self.0 {
+                e = e.on_press(handler);
             }
         }
         e

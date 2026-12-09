@@ -96,7 +96,7 @@ pub(super) fn key_preview(s: &G, k: &Kit, layer: &mut Vec<El>) -> El {
                     Button::new("Reset")
                         .variant(ButtonVariant::Ghost)
                         .control_size(ControlSize::Small)
-                        .on_press_tx(|s: &mut G, tx: &mut Tx| {
+                        .on_press(|s: &mut G, tx: &mut Tx| {
                             s.on.insert("kp-tip".into());
                             s.on.insert("kp-list".into());
                             s.pick.remove("kp-log");

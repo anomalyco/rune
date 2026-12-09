@@ -65,11 +65,11 @@ fn tx_local_only_commits_active_window_without_waking_or_rebuilding_peer() {
     fn view_a(s: &State, _: &mut Cx<State>) -> El {
         s.views_a.set(s.views_a.get() + 1);
         col().size(320.0, 240.0).children([
-            el().key("local-btn").size(100.0, 30.0).on_press_tx(|s: &mut State, tx| {
+            el().key("local-btn").size(100.0, 30.0).on_press(|s: &mut State, tx: &mut Tx| {
                 s.menu_open = !s.menu_open;
                 tx.local_only();
             }),
-            el().key("shared-btn").size(100.0, 30.0).on_press_tx(|s: &mut State, _| {
+            el().key("shared-btn").size(100.0, 30.0).on_press(|s: &mut State, _: &mut Tx| {
                 s.shared_count += 1;
             }),
             el().key(if s.menu_open { "menu-open" } else { "menu-closed" }).size(80.0, 20.0),

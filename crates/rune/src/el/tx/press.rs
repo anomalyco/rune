@@ -52,7 +52,7 @@ impl Tx {
     /// keyboard activation or accessibility action returns false, including on touch-capable hosts.
     pub fn touch_tap(&self) -> bool { self.touch_tap }
 
-    /// In [`El::on_press_tx`](crate::El::on_press_tx),
+    /// In [`El::on_press`](crate::El::on_press),
     /// [`El::on_background_press`](crate::El::on_background_press),
     /// [`El::on_double_press`](crate::El::on_double_press), and
     /// [`El::on_middle_press`](crate::El::on_middle_press): where the pointer (mouse or touch)
@@ -61,11 +61,11 @@ impl Tx {
     /// activation, assistive-technology Invoke, and outside press handlers.
     ///
     /// ```
-    /// # use rune::{Cx, El, Env, PointerEvent, Runtime, col, el};
+    /// # use rune::{Cx, El, Env, PointerEvent, Runtime, Tx, col, el};
     /// # #[derive(Default)] struct S { last: Option<PointerEvent> }
     /// # fn view(_: &S, _: &mut Cx<S>) -> El {
     /// col().size(200.0, 100.0).child(
-    ///     el().key("btn").size(100.0, 40.0).on_press_tx(|s: &mut S, tx| {
+    ///     el().key("btn").size(100.0, 40.0).on_press(|s: &mut S, tx: &mut Tx| {
     ///         s.last = tx.press_point();
     ///     }),
     /// )
@@ -86,7 +86,7 @@ impl Tx {
     /// ([`El::on_drag`](crate::El::on_drag) at [`Phase::Down`](crate::Phase::Down),
     /// [`El::on_any_press`](crate::El::on_any_press), [`El::on_button`](crate::El::on_button),
     /// [`El::press_on_down`](crate::El::press_on_down)), the drag's moves and repeats, and the
-    /// release's handlers ([`El::on_press_tx`](crate::El::on_press_tx),
+    /// release's handlers ([`El::on_press`](crate::El::on_press),
     /// [`El::on_double_press`](crate::El::on_double_press),
     /// [`El::on_middle_press`](crate::El::on_middle_press),
     /// [`El::on_secondary_press`](crate::El::on_secondary_press),

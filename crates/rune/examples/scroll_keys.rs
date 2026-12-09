@@ -34,7 +34,7 @@ fn bar_button(key: &'static str, label: &'static str, on_press: impl Fn(&mut Boa
     row().key(key).role("button").label(label).focusable(true).hit()
         .h(26.0).px(10.0).items_center().radius(6.0)
         .fill(oklch(0.28, 0.015, 250.0)).hover(Color::WHITE.alpha(0.08))
-        .on_press_tx(on_press)
+        .on_press(on_press)
         .child(text(label).font(TextStyle::new(12.0, 500.0)).color(Color::WHITE))
 }
 

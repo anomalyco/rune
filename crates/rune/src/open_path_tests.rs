@@ -1,5 +1,5 @@
 use super::*;
-use crate::{Cx, Env, OpenUrlError, Runtime, el::{El, el}};
+use crate::{Cx, Env, OpenUrlError, Runtime, Tx, el::{El, el}};
 
 #[test]
 fn validates_path_syntax_without_touching_filesystem() {
@@ -90,11 +90,11 @@ fn windows_shell_wide_strips_verbatim_prefixes_and_normalizes_slashes() {
 fn headless_runtime_records_open_and_reveal_requests_and_keeps_open_url_strict() {
     fn view(_: &Vec<&'static str>, _: &mut Cx<Vec<&'static str>>) -> El {
         crate::row().key("row").size(40.0, 20.0)
-            .child(el().key("open").size(20.0, 20.0).on_press_tx(|seen: &mut Vec<&'static str>, tx| {
+            .child(el().key("open").size(20.0, 20.0).on_press(|seen: &mut Vec<&'static str>, tx: &mut Tx| {
                 seen.push("open");
                 tx.open_path("/nonexistent/clicked.txt").unwrap();
             }))
-            .child(el().key("reveal").size(20.0, 20.0).on_press_tx(|seen: &mut Vec<&'static str>, tx| {
+            .child(el().key("reveal").size(20.0, 20.0).on_press(|seen: &mut Vec<&'static str>, tx: &mut Tx| {
                 seen.push("reveal");
                 tx.reveal_path("/nonexistent/folder").unwrap();
             }))

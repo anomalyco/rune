@@ -1,5 +1,5 @@
 use super::*;
-use crate::{col, el};
+use crate::{Tx, col, el};
 
 struct State { custom: bool, growth: bool, rows: usize }
 
@@ -660,7 +660,7 @@ fn hover_and_press_replacements_drive_tracks_groups_motion_and_memo_without_comm
                 .fill(Color::BLACK)
                 .border(1.0, Color::BLACK)
                 .press_motion(rune_motion::Curve::linear(0.2), rune_motion::Curve::linear(0.4))
-                .on_press_tx(|_: &mut S, tx| tx.live_only())
+                .on_press(|_: &mut S, tx: &mut Tx| tx.live_only())
                 .child(el().key("dot").size(8.0, 8.0).fill(Color::WHITE).group_opacity(0.0, 1.0))
         })
         .hover_fill(c_h)

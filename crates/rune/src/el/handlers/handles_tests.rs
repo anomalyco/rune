@@ -705,7 +705,7 @@ fn handler_chaining_interoperates_with_typed_chain_and_merges_tx_flags() {
 
     // Interop: typed `on_press_tx` -> erased `chain_on_press` -> typed `chain_on_press`.
     let node = el()
-        .on_press_tx(|s: &mut S, tx| {
+        .on_press(|s: &mut S, tx: &mut Tx| {
             s.log.push("typed-1");
             tx.live_only();
         })

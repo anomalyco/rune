@@ -443,7 +443,7 @@ impl Markdown {
         let f = Rc::new(f);
         self.on_task = Some(Rc::new(move |e: El, key: Rc<str>, item: usize, checked: bool| {
             let f = f.clone();
-            e.on_press_tx(move |s: &mut S, tx| f(s, &key, item, checked, tx))
+            e.on_press(move |s: &mut S, tx: &mut Tx| f(s, &key, item, checked, tx))
         }));
         self
     }

@@ -27,14 +27,14 @@ impl Tx {
     /// wait until the next frame.
     ///
     /// ```
-    /// use rune::{Color, Cx, El, Env, Runtime, col, el};
+    /// use rune::{Color, Cx, El, Env, Runtime, Tx, col, el};
     ///
     /// #[derive(Default)]
     /// struct State { rows: Vec<u32>, from: Option<[f32; 4]> }
     ///
     /// fn view(s: &State, _: &mut Cx<State>) -> El {
     ///     col().children(s.rows.iter().map(|&n| {
-    ///         el().key(format!("row-{n}")).size(100.0, 20.0).fill(Color::WHITE).on_press_tx(move |s: &mut State, tx| {
+    ///         el().key(format!("row-{n}")).size(100.0, 20.0).fill(Color::WHITE).on_press(move |s: &mut State, tx: &mut Tx| {
     ///             s.rows.retain(|&r| r != n);
     ///             tx.read_layout(format!("row-{n}"), |s: &mut State, rect, _| s.from = rect);
     ///         })

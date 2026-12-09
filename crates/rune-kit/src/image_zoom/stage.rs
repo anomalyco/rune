@@ -290,7 +290,7 @@ impl<S: 'static> StageBind for StageHandlers<S> {
 
     fn action(&self, b: IconButton, f: fn(&mut StageZoom, &mut Tx)) -> IconButton {
         let lens = self.0.clone();
-        b.on_press_tx(move |s: &mut S, tx: &mut Tx| f(lens(s), tx))
+        b.on_press(move |s: &mut S, tx: &mut Tx| f(lens(s), tx))
     }
 }
 

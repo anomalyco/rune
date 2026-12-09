@@ -112,7 +112,7 @@ fn a_fresh_stage_shares_the_real_waker_and_a_wake_from_another_thread_reaches_it
 fn compare(stage: &Real, real: &Real, _: &mut Cx<Real>) -> El {
     col()
         .child(text(format!("stage {} real {}", stage.count, real.count)).key("compare"))
-        .child(el().key("keep").size(40.0, 20.0).on_press_tx(|_: &mut Real, tx: &mut Tx| tx.keep_playground()))
+        .child(el().key("keep").size(40.0, 20.0).on_press(|_: &mut Real, tx: &mut Tx| tx.keep_playground()))
 }
 
 #[test]

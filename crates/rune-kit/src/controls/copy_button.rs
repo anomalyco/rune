@@ -400,7 +400,7 @@ impl CopyButton {
                 .variant(self.variant)
                 .control_size(self.size)
                 .state(self.state)
-                .on_press_handler(press);
+                .on_press(press);
             if self.copied {
                 let icon_size = k.button_metrics(self.size).icon;
                 btn = btn.leading(icon(copied_glyph, icon_size).key("icon").color(copied_tint));
@@ -425,7 +425,7 @@ impl CopyButton {
             .control_size(self.size)
             .state(self.state)
             .label(active_label)
-            .on_press_handler(press);
+            .on_press(press);
             if let Some(help) = active_help {
                 btn = btn.help(help);
             }

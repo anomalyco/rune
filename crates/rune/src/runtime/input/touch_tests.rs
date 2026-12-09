@@ -1,5 +1,5 @@
 use super::*;
-use crate::{ScrollSpec, col, el};
+use crate::{ScrollSpec, Tx, col, el};
 
 #[derive(Default)]
 struct S { taps: Vec<usize>, drags: Vec<f32> }
@@ -735,7 +735,7 @@ fn focus_touch_view(s: &FocusTouchState, _: &mut Cx<FocusTouchState>) -> El {
                 .child(
                     el().key("focus_other_btn")
                         .size(80.0, 36.0)
-                        .on_press_tx(|s: &mut FocusTouchState, tx| {
+                        .on_press(|s: &mut FocusTouchState, tx: &mut Tx| {
                             s.focus_btn_taps += 1;
                             tx.focus("other", true);
                         }),

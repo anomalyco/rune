@@ -25,7 +25,7 @@ impl ListItem {
         self
     }
     pub fn on_select<S: 'static>(mut self, f: impl Fn(&mut S, &mut Tx) + 'static) -> Self {
-        self.actions.push(Box::new(move |e: El| e.on_press_tx(f)));
+        self.actions.push(Box::new(move |e: El| e.on_press(f)));
         self
     }
 }

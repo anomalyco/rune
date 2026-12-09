@@ -204,7 +204,7 @@ impl Tx {
     /// ```
     /// use rune::{Tx, el};
     ///
-    /// let _dark = el().on_press_tx(|_: &mut (), tx: &mut Tx| {
+    /// let _dark = el().on_press(|_: &mut (), tx: &mut Tx| {
     ///     tx.resolve_popup_menu(Some("dark"));
     /// });
     /// ```

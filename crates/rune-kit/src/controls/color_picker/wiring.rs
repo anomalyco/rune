@@ -69,7 +69,7 @@ impl Wiring {
 
     pub(super) fn format_toggle(&self, b: Button, lens: InputsLens) -> Button {
         let live = Rc::clone(&self.live);
-        b.on_press_handler(TxHandler::from_erased(move |s, _tx| {
+        b.on_press(TxHandler::from_erased(move |s, _tx| {
             let st = lens(s);
             st.sync(live.get());
             st.toggle_format();

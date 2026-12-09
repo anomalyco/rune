@@ -1,6 +1,6 @@
 //! Button and IconButton (`@opencode/ui` actions/button, actions/icon-button).
 
-use rune::{Color, El, Icon, TextStyle, Tx, icon, row, text};
+use rune::{Color, El, Icon, IntoPressHandler, TextStyle, icon, row, text};
 
 use crate::{Acts, ControlSize, Kit, RollingText, State, headless};
 
@@ -368,16 +368,8 @@ impl Button {
         self.show_shortcut = true;
         self
     }
-    pub fn on_press<S: 'static>(mut self, f: impl Fn(&mut S) + 'static) -> Self {
-        self.acts.press(f);
-        self
-    }
-    pub fn on_press_tx<S: 'static>(mut self, f: impl Fn(&mut S, &mut Tx) + 'static) -> Self {
-        self.acts.press_tx(f);
-        self
-    }
-    pub(crate) fn on_press_handler(mut self, handler: rune::TxHandler) -> Self {
-        self.acts.press_handler(handler);
+    pub fn on_press<M>(mut self, handler: impl IntoPressHandler<M>) -> Self {
+        self.acts.press_handler(handler.into_tx_handler());
         self
     }
 
@@ -623,16 +615,8 @@ impl IconButton {
         self.shortcut = Some(s.into());
         self
     }
-    pub fn on_press<S: 'static>(mut self, f: impl Fn(&mut S) + 'static) -> Self {
-        self.acts.press(f);
-        self
-    }
-    pub fn on_press_tx<S: 'static>(mut self, f: impl Fn(&mut S, &mut Tx) + 'static) -> Self {
-        self.acts.press_tx(f);
-        self
-    }
-    pub(crate) fn on_press_handler(mut self, handler: rune::TxHandler) -> Self {
-        self.acts.press_handler(handler);
+    pub fn on_press<M>(mut self, handler: impl IntoPressHandler<M>) -> Self {
+        self.acts.press_handler(handler.into_tx_handler());
         self
     }
 

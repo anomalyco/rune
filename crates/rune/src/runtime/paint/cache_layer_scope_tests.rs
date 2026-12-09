@@ -8,7 +8,7 @@ use crate::render::cpu_boot::{CpuPainter, Scene as CpuScene, Target};
 use crate::runtime::selectable::phase::{Event as SelEvent, Selection};
 use crate::{
     Anim, Live, ScrollSpec, SelectionStyle, SystemMaterial, TextEdit,
-    TextMark, TextStyle, col, el, row, text, text_input,
+    TextMark, TextStyle, Tx, col, el, row, text, text_input,
 };
 
 const BG: Color = Color { r: 0.08, g: 0.1, b: 0.14, a: 1.0 };
@@ -150,7 +150,7 @@ fn unrelated_sibling_hover_focus_scroll_selection_and_caret_blink_preserve_elide
             .fill(PANEL)
             .hover_fill(RED)
             .hover_motion(Anim::INSTANT, Anim::INSTANT)
-            .on_press_tx(|_: &mut S, tx| tx.live_only())
+            .on_press(|_: &mut S, tx: &mut Tx| tx.live_only())
             .on_hover_change_any(|_, tx| tx.live_only());
         let outside_btn_a = el().key("outside-btn-a").absolute(150.0, 40.0).size(80.0, 24.0).focusable(true).fill(PANEL);
         let outside_btn_b = el().key("outside-btn-b").absolute(240.0, 40.0).size(80.0, 24.0).focusable(true).fill(PANEL);
@@ -363,7 +363,7 @@ fn inside_hover_press_and_ancestor_press_color_invalidate_accurately() {
                     .press_fill(RED)
                     .hover_motion(Anim::INSTANT, Anim::INSTANT)
                     .press_motion(Anim::INSTANT, Anim::INSTANT)
-                    .on_press_tx(|_: &mut bool, tx| tx.live_only()),
+                    .on_press(|_: &mut bool, tx: &mut Tx| tx.live_only()),
             );
         if *cached {
             card = card.cache();
@@ -382,7 +382,7 @@ fn inside_hover_press_and_ancestor_press_color_invalidate_accurately() {
             .fill(PANEL)
             .press_color(GOLD)
             .press_motion(Anim::INSTANT, Anim::INSTANT)
-            .on_press_tx(|_: &mut bool, tx| tx.live_only())
+            .on_press(|_: &mut bool, tx: &mut Tx| tx.live_only())
             .child(label);
         el().size(200.0, 60.0).fill(BG).child(card).child(press_parent)
     }

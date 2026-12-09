@@ -99,7 +99,7 @@ pub(crate) fn view(s: &PointerPick, cx: &mut Cx<PointerPick>) -> El {
                 .hover(if on { accent } else { t.hover })
                 .role("button").label(format!("Pick mode: {label}")).focusable(true)
                 .child(text(label).font(type_::LABEL).color(if on { Color::WHITE } else { t.text }))
-                .on_press_tx(move |s: &mut PointerPick, tx: &mut Tx| {
+                .on_press(move |s: &mut PointerPick, tx: &mut Tx| {
                     s.mode = m;
                     if let Some([x, y]) = s.cursor {
                         tx.element_at_in_with("pick-targets", x, y, m.pick(), |s: &mut PointerPick, picked, _| {

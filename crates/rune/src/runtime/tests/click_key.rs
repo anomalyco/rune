@@ -2,7 +2,7 @@ use super::*;
 use crate::el::{ScrollSpec, row};
 use crate::text::{Link, TextHighlight};
 use crate::tok::TextStyle;
-use crate::{App, AppSpec, ClickError, Color, Spring, Transition, text};
+use crate::{App, AppSpec, ClickError, Color, Spring, Transition, Tx, text};
 
 #[test]
 fn click_fires_on_press_on_first_frame_and_tracks_pointer() {
@@ -108,7 +108,7 @@ fn click_settles_entering_sliding_dialog_chain() {
         let mut root = col().size(260.0, 120.0).child(
             el().key("open")
                 .size(60.0, 24.0)
-                .on_press_tx(|s: &mut State, tx| {
+                .on_press(|s: &mut State, tx: &mut Tx| {
                     s.open = true;
                     tx.motion(Spring::new(0.3, 0.0));
                 }),
@@ -154,7 +154,7 @@ fn click_settles_fading_in_element() {
         let mut root = col().size(200.0, 100.0).child(
             el().key("show")
                 .size(60.0, 24.0)
-                .on_press_tx(|s: &mut State, tx| {
+                .on_press(|s: &mut State, tx: &mut Tx| {
                     s.shown = true;
                     tx.motion(Spring::new(0.3, 0.0));
                 }),

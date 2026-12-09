@@ -90,13 +90,13 @@ impl Tx {
     /// not appear in the result. A missing scope yields an empty `Vec`.
     ///
     /// ```
-    /// # use rune::{Cx, El, Env, Runtime, col, el};
+    /// # use rune::{Cx, El, Env, Runtime, Tx, col, el};
     /// # #[derive(Default)] struct S { keys: Vec<String> }
     /// # fn view(_: &S, _: &mut Cx<S>) -> El {
     /// col().key("board").size(200.0, 100.0)
     ///     .child(el().key("slot").size(100.0, 50.0))
     ///     .child(el().key("card").pin(Some(0.0), Some(0.0), None, None).size(100.0, 50.0)
-    ///         .on_press_tx(|_: &mut S, tx| {
+    ///         .on_press(|_: &mut S, tx: &mut Tx| {
     ///             tx.elements_at_in("board", 25.0, 25.0, |s: &mut S, stack, _| {
     ///                 s.keys = stack.into_iter().filter_map(|p| p.key().map(str::to_owned)).collect();
     ///             });

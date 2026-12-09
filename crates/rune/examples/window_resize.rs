@@ -26,7 +26,7 @@ fn view(s: &State, _: &mut Cx<State>) -> El {
         .child(text(format!("{height} pt")).font(tok::type_::TITLE).color(Color::WHITE))
         .child(row().key("toggle").padding(10.0).radius(8.0).fill(oklch(0.45, 0.02, 260.0))
             .child(text("Toggle").color(Color::WHITE))
-            .on_press_tx(toggle));
+            .on_press(toggle));
     let body = if fit { body.h(height - 88.0) } else { body.grow(1.0) };
     let root = col().key("root").w_full().fill(oklch(0.22, 0.02, 260.0)).border(2.0, oklch(0.75, 0.18, 145.0))
         .child(bar("top edge", oklch(0.5, 0.15, 260.0)))

@@ -140,7 +140,7 @@ fn a_story_from_real_reads_the_real_state_and_leaves_it() {
 fn compare(stage: &Pad, real: &Pad, _: &mut Cx<Pad>) -> El {
     col()
         .child(text(format!("stage {} real {}", stage.count, real.count)).key("compare"))
-        .child(el().key("keep").size(40.0, 20.0).on_press_tx(|_: &mut Pad, tx: &mut Tx| tx.keep_playground()))
+        .child(el().key("keep").size(40.0, 20.0).on_press(|_: &mut Pad, tx: &mut Tx| tx.keep_playground()))
 }
 
 #[test]

@@ -588,7 +588,7 @@ fn drag_paths_is_populated_across_drop_callbacks_and_none_elsewhere() {
             .on_drop_move_within(|s: &mut Seen, _, tx| s.log.push(("within-move", snap(tx))))
             .child(
                 el().key("zone").size(150.0, 150.0)
-                    .on_press_tx(|s: &mut Seen, tx| s.log.push(("press", snap(tx))))
+                    .on_press(|s: &mut Seen, tx: &mut Tx| s.log.push(("press", snap(tx))))
                     .on_drop_files(|s: &mut Seen, _, tx| s.log.push(("drop", snap(tx))))
                     .accepts_extensions(&["png"])
                     .on_drop_hover(|s: &mut Seen, over, tx| s.log.push((if over { "hover-on" } else { "hover-off" }, snap(tx))))

@@ -82,7 +82,7 @@ fn tab(i: usize, s: &State, dark: bool) -> El {
     let t = tok::theme(dark);
     let on = s.tab == i;
     col().key(TABS[i]).role("button").label(TABS[i]).hit().grow(1.0).h_full().center().gap(4.0)
-        .on_press_tx(move |s: &mut State, tx: &mut Tx| {
+        .on_press(move |s: &mut State, tx: &mut Tx| {
             s.tab = i;
             tx.scroll_to("list", 0.0, i as f32 * 520.0);
         })

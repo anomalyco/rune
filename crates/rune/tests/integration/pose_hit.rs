@@ -1,6 +1,6 @@
 //! `Runtime::presented_pose` and the moving flag cover shadow and rotation springs;
 //! Picking shares press geometry, but also finds elements without handlers.
-use rune::{Color, Cx, El, Env, Runtime, Shadow, Spring, col, el};
+use rune::{Color, Cx, El, Env, Runtime, Shadow, Spring, Tx, col, el};
 use std::f32::consts::FRAC_PI_4;
 
 fn moving<T>(rt: &Runtime<T>, key: &str) -> bool {
@@ -121,7 +121,7 @@ fn a_canvas_handler_picks_its_last_presented_children_before_rebuilding() {
         el().w_full().h_full()
             .child(col().key("canvas").w_full().h_full().items_start().padding(50.0)
                 .on_pointer_move_local(|s: &mut Canvas, p, _| s.point = (p.window_x, p.window_y))
-                .on_press_tx(|s: &mut Canvas, tx| {
+                .on_press(|s: &mut Canvas, tx: &mut Tx| {
                     s.hide = true;
                     tx.element_at_in("canvas", s.point.0, s.point.1, |s: &mut Canvas, p, tx| {
                         s.picked = p.and_then(|p| p.key().map(str::to_owned));
@@ -500,7 +500,7 @@ fn picked_rect_and_local_match_pointer_events_under_scroll_scale_and_rotate() {
                     .child(el().key("pad-top").w_full().h(60.0))
                     .child(el().key("scroll-row").w_full().h(40.0)
                         .on_pointer_move_local(|s: &mut S, p, _| s.last_local = Some([p.x, p.y]))
-                        .on_press_tx(|_: &mut S, tx| {
+                        .on_press(|_: &mut S, tx: &mut Tx| {
                             tx.element_at_in_with(
                                 "scroller",
                                 45.0,

@@ -13,7 +13,7 @@
 
 use std::borrow::Cow;
 
-use rune::{Color, Cx, El, Env, Key, KeyEvent, Mods, Runtime, SystemAccent, col, el, text};
+use rune::{Color, Cx, El, Env, Key, KeyEvent, Mods, Runtime, SystemAccent, Tx, col, el, text};
 
 use super::*;
 use crate::Kit;
@@ -137,7 +137,7 @@ impl KbdPressApp {
         if row.pressable {
             let id = row.id.clone();
             if row.use_tx {
-                item = item.on_press_tx(move |s: &mut KbdPressApp, _| s.presses.push(id.clone()));
+                item = item.on_press(move |s: &mut KbdPressApp, _: &mut Tx| s.presses.push(id.clone()));
             } else {
                 item = item.on_press(move |s: &mut KbdPressApp| s.presses.push(id.clone()));
             }

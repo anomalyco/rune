@@ -3,7 +3,7 @@
 //! reported to tools with its role.
 
 use rune::runtime::ElementInfo;
-use rune::{Color, Cursor, Cx, El, Env, Key, KeyEvent, Link, LinkPaint, Mark, MarkRange, Mods, Runtime, Span, TextEdit, TextStyle, col, rich, text_input};
+use rune::{Color, Cursor, Cx, El, Env, Key, KeyEvent, Link, LinkPaint, Mark, MarkRange, Mods, Runtime, Span, TextEdit, TextStyle, Tx, col, rich, text_input};
 use crate::support::{centre, click, drag, find, tick, wait};
 
 const TEXT: &str = "Hi @kit see docs and notes.md ok";
@@ -429,7 +429,7 @@ fn tx_focus_targets_rich_text_links_by_id_and_text_key() {
         let mut root = col().size(400.0, 300.0).gap(10.0)
             .child(
                 row().key("go").role("button").label("Go").focusable(true).size(100.0, 30.0)
-                    .on_press_tx(|s: &mut State, tx| {
+                    .on_press(|s: &mut State, tx: &mut Tx| {
                         if s.use_return {
                             tx.return_focus(s.target, s.ring);
                         } else {

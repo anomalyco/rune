@@ -153,7 +153,7 @@ impl Tx {
     ///
     /// ```
     /// # use rune::{el, Tx};
-    /// let _button = el().on_press_tx(|_: &mut (), tx: &mut Tx| tx.set_full_screen(true));
+    /// let _button = el().on_press(|_: &mut (), tx: &mut Tx| tx.set_full_screen(true));
     /// ```
     pub fn set_full_screen(&mut self, full_screen: bool) {
         self.cold_mut().full_screen = Some(FullScreenRequest::Set(full_screen));
@@ -185,9 +185,9 @@ impl Tx {
     /// system's appearance. Ignored on overlays, web, and headless.
     ///
     /// ```no_run
-    /// use rune::{ColorScheme, El, el};
+    /// use rune::{ColorScheme, El, Tx, el};
     ///
-    /// let button: El = el().on_press_tx(|_: &mut (), tx| tx.set_color_scheme(ColorScheme::Dark));
+    /// let button: El = el().on_press(|_: &mut (), tx: &mut Tx| tx.set_color_scheme(ColorScheme::Dark));
     /// let _ = button;
     /// ```
     pub fn set_color_scheme(&mut self, scheme: crate::ColorScheme) {
@@ -213,9 +213,9 @@ impl Tx {
     /// unfocused). Ignored on web and headless.
     ///
     /// ```no_run
-    /// use rune::{El, WindowBackdrop, el};
+    /// use rune::{El, Tx, WindowBackdrop, el};
     ///
-    /// let button: El = el().on_press_tx(|_: &mut (), tx| {
+    /// let button: El = el().on_press(|_: &mut (), tx: &mut Tx| {
     ///     tx.set_window_backdrop(WindowBackdrop::Mica);
     /// });
     /// let _ = button;
@@ -241,9 +241,9 @@ impl Tx {
     /// [`Runtime::set_transparent`](crate::Runtime::set_transparent) in headless tests).
     ///
     /// ```no_run
-    /// use rune::{El, el};
+    /// use rune::{El, Tx, el};
     ///
-    /// let button: El = el().on_press_tx(|_: &mut (), tx| {
+    /// let button: El = el().on_press(|_: &mut (), tx: &mut Tx| {
     ///     tx.set_window_transparent(true);
     /// });
     /// let _ = button;
@@ -263,9 +263,9 @@ impl Tx {
     ///
     /// ```no_run
     /// use std::path::PathBuf;
-    /// use rune::{El, el};
+    /// use rune::{El, Tx, el};
     ///
-    /// let button: El = el().on_press_tx(|_: &mut (), tx| {
+    /// let button: El = el().on_press(|_: &mut (), tx: &mut Tx| {
     ///     tx.set_represented_file(Some(PathBuf::from("/tmp/notes.md")));
     /// });
     /// let _ = button;
@@ -282,9 +282,9 @@ impl Tx {
     /// until `set_document_edited(false)` is called.
     ///
     /// ```no_run
-    /// use rune::{El, el};
+    /// use rune::{El, Tx, el};
     ///
-    /// let button: El = el().on_press_tx(|_: &mut (), tx| tx.set_document_edited(true));
+    /// let button: El = el().on_press(|_: &mut (), tx: &mut Tx| tx.set_document_edited(true));
     /// let _ = button;
     /// ```
     pub fn set_document_edited(&mut self, edited: bool) {
@@ -350,9 +350,9 @@ impl Tx {
     /// recreation; last call in a turn wins. Applies before any resize queued in the same turn.
     ///
     /// ```no_run
-    /// use rune::{El, ResizeAnchor, el};
+    /// use rune::{El, ResizeAnchor, Tx, el};
     ///
-    /// let button: El = el().on_press_tx(|_: &mut (), tx| {
+    /// let button: El = el().on_press(|_: &mut (), tx: &mut Tx| {
     ///     tx.set_resize_anchor(ResizeAnchor::Bottom);
     /// });
     /// let _ = button;
@@ -371,9 +371,9 @@ impl Tx {
     /// When `min` exceeds `max` on an axis, `min` clamps to `max`. Ignored on overlays and web.
     ///
     /// ```no_run
-    /// use rune::{El, el};
+    /// use rune::{El, Tx, el};
     ///
-    /// let button: El = el().on_press_tx(|_: &mut (), tx| {
+    /// let button: El = el().on_press(|_: &mut (), tx: &mut Tx| {
     ///     tx.set_window_size_limits(Some((200.0, 240.0)), None);
     ///     tx.resize_window((200.0, 240.0));
     /// });
@@ -398,9 +398,9 @@ impl Tx {
     /// iOS, Android, web, overlays, and headless runs without a desktop.
     ///
     /// ```no_run
-    /// use rune::{El, el};
+    /// use rune::{El, Tx, el};
     ///
-    /// let button: El = el().on_press_tx(|_: &mut (), tx| {
+    /// let button: El = el().on_press(|_: &mut (), tx: &mut Tx| {
     ///     tx.set_window_aspect_ratio(Some((9.0, 19.5)));
     /// });
     /// let _ = button;
@@ -417,9 +417,9 @@ impl Tx {
     /// [`WindowHandle::keeps_awake`](crate::WindowHandle::keeps_awake).
     ///
     /// ```no_run
-    /// use rune::{El, el};
+    /// use rune::{El, Tx, el};
     ///
-    /// let button: El = el().on_press_tx(|_: &mut (), tx| tx.set_keep_awake(true));
+    /// let button: El = el().on_press(|_: &mut (), tx: &mut Tx| tx.set_keep_awake(true));
     /// let _ = button;
     /// ```
     pub fn set_keep_awake(&mut self, keep_awake: bool) {

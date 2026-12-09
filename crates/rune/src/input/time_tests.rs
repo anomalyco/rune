@@ -24,7 +24,7 @@ struct Seen {
 
 fn view(_: &Seen, _: &mut Cx<Seen>) -> El {
     el().size(100.0, 100.0)
-        .child(el().key("button").size(40.0, 40.0).on_press_tx(|s: &mut Seen, tx: &mut Tx| s.presses.push(tx.input_time())))
+        .child(el().key("button").size(40.0, 40.0).on_press(|s: &mut Seen, tx: &mut Tx| s.presses.push(tx.input_time())))
 }
 
 fn app() -> Runtime<Seen> {
@@ -166,7 +166,7 @@ fn touch_tap_via_arrived_stamps_input_time_while_headless_stays_none() {
             .child(
                 el().key("btn")
                     .size(40.0, 40.0)
-                    .on_press_tx(|s: &mut State, tx: &mut Tx| s.press_times.push(tx.input_time())),
+                    .on_press(|s: &mut State, tx: &mut Tx| s.press_times.push(tx.input_time())),
             )
     }
 

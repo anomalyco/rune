@@ -54,7 +54,7 @@ pub(crate) fn anchor_demo_view(s: &AnchorDemo, cx: &mut Cx<AnchorDemo>) -> El {
             .hover(if active { accent } else { t.hover })
             .child(text(label).font(type_::LABEL).color(if active { Color::WHITE } else { t.text }))
             .focusable(true).role("button").label(label)
-            .on_press_tx(move |s: &mut AnchorDemo, tx: &mut Tx| f(s, tx))
+            .on_press(move |s: &mut AnchorDemo, tx: &mut Tx| f(s, tx))
     };
 
     let list_label = if s.list_no_anchor { "List anchor: off" } else { "List anchor: on" };

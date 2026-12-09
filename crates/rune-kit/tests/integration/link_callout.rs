@@ -1,4 +1,4 @@
-use rune::{Cursor, Cx, Direction, El, Env, Key, KeyEvent, Mods, Runtime, col, el, row, text};
+use rune::{Cursor, Cx, Direction, El, Env, Key, KeyEvent, Mods, Runtime, Tx, col, el, row, text};
 use rune::color::hex;
 use rune_kit::{
     Button, Callout, CalloutVariant, ControlSize, Kit, Link, LinkUnderline, LinkVariant, PaletteSeed, State, glyphs,
@@ -63,7 +63,7 @@ fn link_defaults_cursor_hover_underline_keyboard_and_href() {
             .child(
                 Link::new("Override")
                     .href("https://example.com/ignored")
-                    .on_press_tx(|s: &mut App, _| s.override_presses += 1)
+                    .on_press(|s: &mut App, _: &mut Tx| s.override_presses += 1)
                     .build(&k)
                     .key("override"),
             )
@@ -72,7 +72,7 @@ fn link_defaults_cursor_hover_underline_keyboard_and_href() {
                     .variant(LinkVariant::Muted)
                     .underline(LinkUnderline::Always)
                     .control_size(ControlSize::Small)
-                    .on_press_tx(|s: &mut App, _| s.tx_presses += 1)
+                    .on_press(|s: &mut App, _: &mut Tx| s.tx_presses += 1)
                     .build(&k)
                     .key("tx-link"),
             )

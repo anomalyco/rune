@@ -1,10 +1,10 @@
 use super::*;
-use crate::{Cx, Env, Live, Runtime, el::{El, el}};
+use crate::{Cx, Env, Live, Runtime, Tx, el::{El, el}};
 
 #[test]
 fn headless_runs_record_haptics_in_order_until_taken() {
     fn view(_: &u32, _: &mut Cx<u32>) -> El {
-        el().key("btn").size(10.0, 10.0).on_press_tx(|taps: &mut u32, tx| {
+        el().key("btn").size(10.0, 10.0).on_press(|taps: &mut u32, tx: &mut Tx| {
             *taps += 1;
             tx.haptic(Haptic::Impact(ImpactStrength::Medium));
         })
@@ -32,7 +32,7 @@ fn headless_runs_record_haptics_in_order_until_taken() {
 fn same_handler_and_same_frame_bursts_coalesce_identical_haptics() {
     fn view(_: &u32, _: &mut Cx<u32>) -> El {
         el().key("a").size(20.0, 20.0)
-            .on_press_tx(|n: &mut u32, tx| {
+            .on_press(|n: &mut u32, tx: &mut Tx| {
                 *n += 1;
                 for _ in 0..10 { tx.haptic(Haptic::Selection); }
             })
@@ -110,7 +110,7 @@ fn live_only_and_update_if_haptic_trigger_zero_view_commits_and_return_to_idle()
     fn view(s: &App, _: &mut Cx<App>) -> El {
         el().key("knob").size(20.0, 20.0)
             .live_offset(&s.offset)
-            .on_press_tx(|s: &mut App, tx| {
+            .on_press(|s: &mut App, tx: &mut Tx| {
                 tx.live_only();
                 s.offset.set([12.0, 0.0]);
                 tx.haptic(Haptic::Selection);
@@ -154,14 +154,14 @@ fn disabled_inert_and_unused_elements_emit_nothing_and_stay_idle() {
             )
             .child(
                 el().key("inert").size(20.0, 20.0).inert()
-                    .on_press_tx(|n: &mut u32, tx| {
+                    .on_press(|n: &mut u32, tx: &mut Tx| {
                         *n += 1;
                         tx.haptic(Haptic::Impact(ImpactStrength::Heavy));
                     }),
             )
             .child(
                 el().key("uninvoked").size(20.0, 20.0)
-                    .on_press_tx(|n: &mut u32, tx| {
+                    .on_press(|n: &mut u32, tx: &mut Tx| {
                         *n += 1;
                         tx.haptic(Haptic::Selection);
                     }),

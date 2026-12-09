@@ -57,7 +57,7 @@ impl ChangeBind {
             set: Rc::new(move |s: &mut AnyState, open, tx| {
                 if let Some(s) = s.downcast_mut::<S>() { f(s, open, tx); }
             }),
-            press: Rc::new(|e, h| e.on_press_tx(move |s: &mut S, tx| h(s as &mut AnyState, tx))),
+            press: Rc::new(|e, h| e.on_press(move |s: &mut S, tx: &mut Tx| h(s as &mut AnyState, tx))),
             secondary: Rc::new(|e, h| e.on_secondary_press(move |s: &mut S, p, tx| h(s as &mut AnyState, p, tx))),
             middle: Rc::new(|e, h| e.on_middle_press(move |s: &mut S, tx: &mut Tx| h(s as &mut AnyState, tx))),
             hover: Rc::new(|e, h| e.on_hover_change(move |s: &mut S, inside, tx| h(s as &mut AnyState, inside, tx))),

@@ -242,7 +242,7 @@ fn virtual_sections(_: &CollapseApp, _: &mut Cx<CollapseApp>) -> El {
                                     .h(32.0)
                                     .fill(oklch(0.25, 0.02, 260.0))
                                     .sticky_top(0.0)
-                                    .on_press_tx(move |s: &mut CollapseApp, tx: &mut Tx| {
+                                    .on_press(move |s: &mut CollapseApp, tx: &mut Tx| {
                                         s.collapsed[i] = !s.collapsed[i];
                                         tx.keep_on_screen(&keep_key);
                                     }),
@@ -307,7 +307,7 @@ fn timeline_view(s: &Timeline, _: &mut Cx<Timeline>) -> El {
             .h(30.0)
             .fill(oklch(0.24, 0.02, 260.0))
             .sticky_top(0.0)
-            .on_press_tx(|s: &mut Timeline, tx: &mut Tx| {
+            .on_press(|s: &mut Timeline, tx: &mut Tx| {
                 s.collapsed = !s.collapsed;
                 tx.keep_on_screen("group-hdr");
             }),
@@ -559,7 +559,7 @@ fn reveal_growth_view(s: &RevealGrowth, _: &mut Cx<RevealGrowth>) -> El {
         };
         let mut row = el().key(key).w_full().h(h);
         if i == 3 {
-            row = row.on_press_tx(|s: &mut RevealGrowth, tx: &mut Tx| {
+            row = row.on_press(|s: &mut RevealGrowth, tx: &mut Tx| {
                 s.expanded = true;
                 if s.instant {
                     tx.instant();

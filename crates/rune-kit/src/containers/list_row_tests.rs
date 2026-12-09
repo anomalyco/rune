@@ -386,7 +386,7 @@ fn disabled_rows_block_pointer_keyboard_and_a11y_and_dim() {
                             .build(&k)
                             .key("help"),
                     )
-                    .on_press_tx(|s: &mut App, _| s.composite_presses += 1)
+                    .on_press(|s: &mut App, _: &mut Tx| s.composite_presses += 1)
                     .build(&k),
             )
             .child(
@@ -472,7 +472,7 @@ fn on_press_on_press_tx_and_keyboard_enter_space_activate_rows() {
             .child(
                 ListRow::new("Tx Action")
                     .key("tx-row")
-                    .on_press_tx(|s: &mut App, tx: &mut Tx| {
+                    .on_press(|s: &mut App, tx: &mut Tx| {
                         s.tx_hits += 1;
                         tx.focus("target", true);
                     })

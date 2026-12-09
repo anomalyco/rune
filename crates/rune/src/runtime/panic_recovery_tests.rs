@@ -3,7 +3,7 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::rc::Rc;
 
 use crate::runtime::panic_recovery::{REPEAT_WINDOW_SECS, RecoveryEffect, RecoveryEvent, RecoveryState, step};
-use crate::{App, AppSpec, Env, Key, KeyEvent, Mods, PanicPhase, PhysicalInput, Runtime, WindowSpec, col, el, memo, text};
+use crate::{App, AppSpec, Env, Key, KeyEvent, Mods, PanicPhase, PhysicalInput, Runtime, Tx, WindowSpec, col, el, memo, text};
 
 fn has_key<S: 'static>(rt: &Runtime<S>, key: &str) -> bool {
     rt.core().tree.nodes.iter().any(|n| n.key.as_deref() == Some(key) && !rt.core().is_exiting(n.id))
@@ -149,7 +149,7 @@ fn view_panic_custom_fallback_and_state_reset_recovery() {
                 .child(text(report.message().to_owned()).key("custom-msg"))
                 .child(
                     el().key("reset-btn").size(120.0, 40.0)
-                        .on_press_tx(|s: &mut State, tx| {
+                        .on_press(|s: &mut State, tx: &mut Tx| {
                             s.broken = false;
                             s.resets += 1;
                             tx.recover_panic();
@@ -280,7 +280,7 @@ fn handler_panic_drops_tx_shows_fallback_and_recovers() {
         |s: &State, _| {
             let mut root = col().key("app-root").w_full().h_full()
                 .child(
-                    el().key("btn").size(100.0, 40.0).on_press_tx(|s: &mut State, tx| {
+                    el().key("btn").size(100.0, 40.0).on_press(|s: &mut State, tx: &mut Tx| {
                         tx.copy("should be dropped");
                         tx.quit();
                         if s.panic_press { panic!("press exploded"); }

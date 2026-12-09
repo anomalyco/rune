@@ -2,7 +2,7 @@ use std::cell::Cell;
 use std::rc::Rc;
 
 use super::*;
-use crate::PointerButton;
+use crate::{PointerButton, Tx};
 use crate::el::{Drag, Phase};
 
 type DragRecord = (Phase, PointerButton, [f32; 2], [f32; 2], bool);
@@ -42,7 +42,7 @@ fn canvas_view(s: &CanvasState, _: &mut Cx<CanvasState>) -> El {
             .size(300.0, 200.0)
             .live_offset(&s.pan)
             .pointer_buttons([PointerButton::Secondary])
-            .on_press_tx(|s: &mut CanvasState, tx| s.presses.push(tx.button()))
+            .on_press(|s: &mut CanvasState, tx: &mut Tx| s.presses.push(tx.button()))
             .on_drag(|s: &mut CanvasState, d: &mut Drag, tx| {
                 s.drags.push((d.phase, tx.button(), [d.x, d.y], [d.dx, d.dy], d.cancelled()));
                 if s.live_only && tx.button() == PointerButton::Secondary {
@@ -363,7 +363,7 @@ fn multi_click_view(_: &MultiClickState, _: &mut Cx<MultiClickState>) -> El {
                 .absolute(0.0, 0.0)
                 .size(120.0, 100.0)
                 .pointer_buttons([PointerButton::Secondary, PointerButton::Middle, PointerButton::Back])
-                .on_press_tx(|s: &mut MultiClickState, tx| s.presses.push(tx.button()))
+                .on_press(|s: &mut MultiClickState, tx: &mut Tx| s.presses.push(tx.button()))
                 .on_double_press(|s: &mut MultiClickState| s.double_presses += 1)
                 .on_secondary_press(|s: &mut MultiClickState, _, _| s.secondary_presses += 1)
                 .on_drag(|s: &mut MultiClickState, d: &mut Drag, tx| {

@@ -210,7 +210,7 @@ impl<S: 'static> PopupBind for PopupHandlers<S> {
         }
         if let Some(on_choose) = &self.on_choose {
             let on_choose = on_choose.clone();
-            item.on_press_tx(move |s: &mut S, tx| on_choose(s, &id, tx))
+            item.on_press(move |s: &mut S, tx: &mut Tx| on_choose(s, &id, tx))
         } else {
             item.on_press(|_: &mut S| {})
         }

@@ -453,7 +453,7 @@ fn consume_vs_live_only_vs_passthrough_and_ui_ordering() {
 #[test]
 fn tx_drag_window_and_drag_resize_window_latch_synchronously() {
     fn view(_: &(), _: &mut Cx<()>) -> El {
-        el().size(120.0, 40.0).on_press_tx(|_: &mut (), tx: &mut Tx| tx.drag_window())
+        el().size(120.0, 40.0).on_press(|_: &mut (), tx: &mut Tx| tx.drag_window())
     }
 
     // Via on_window_event hook (synchronous press path).

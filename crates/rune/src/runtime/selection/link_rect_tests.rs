@@ -71,7 +71,7 @@ fn link_rect_matches_first_drawn_box_across_pointer_touch_keyboard_and_a11y() {
             .child(
                 el().key("btn")
                     .size(100.0, 32.0)
-                    .on_press_tx(|s: &mut State, tx| {
+                    .on_press(|s: &mut State, tx: &mut Tx| {
                         s.other_handlers.push(("press", tx.link_rect()));
                     }),
             )

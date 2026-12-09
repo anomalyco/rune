@@ -1,7 +1,7 @@
 //! A stuck-to-bottom scroll keeps its last row on its bottom edge while its own height
 //! animates (a banner opening above the timeline), on every frame.
 use rune::runtime::ElementInfo;
-use rune::{Cx, El, Env, GrowthSpec, Runtime, ScrollSpec, col, el};
+use rune::{Cx, El, Env, GrowthSpec, Runtime, ScrollSpec, Tx, col, el};
 
 #[derive(Default)]
 struct S { banner: bool, rows: usize, virtualized: bool, footer: bool, reports: Vec<bool> }
@@ -18,7 +18,7 @@ fn view(s: &S, _: &mut Cx<S>) -> El {
             .on_at_bottom(|s: &mut S, at| s.reports.push(at))
             .child(stack))
         .child(el().key("footer").w_full().h(if s.footer { 55.0 } else { 0.0 }))
-        .child(el().key("jump").absolute(0.0, 0.0).size(10.0, 10.0).on_press_tx(|_: &mut S, tx| tx.scroll_to_bottom("scroll")))
+        .child(el().key("jump").absolute(0.0, 0.0).size(10.0, 10.0).on_press(|_: &mut S, tx: &mut Tx| tx.scroll_to_bottom("scroll")))
 }
 
 fn find(rt: &Runtime<S>, key: &str) -> ElementInfo {

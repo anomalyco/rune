@@ -5,7 +5,7 @@
 use std::cell::Cell;
 
 use rune::text::{TextSystem, font_epoch, measure};
-use rune::{App, AppSpec, Direction, El, Env, Family, Runtime, TextStyle, col, memo, row, text};
+use rune::{App, AppSpec, Direction, El, Env, Family, Runtime, TextStyle, Tx, col, memo, row, text};
 
 const INTER: &[u8] = include_bytes!("../../assets/Inter-Regular.ttf");
 const INTER_SEMIBOLD: &[u8] = include_bytes!("../../assets/Inter-SemiBold.ttf");
@@ -170,7 +170,7 @@ fn tx_and_runtime_add_font_register_invalidate_deduplicate_and_propagate_body() 
         col().gap(8.0).children([
             row().w(90.0).child(text("Long label that truncates cleanly").key("sample-trunc").font(STYLE).truncate()),
             row().key("inspect-btn").size(120.0, 28.0)
-                .on_press_tx(|_: &mut ReadState, tx| {
+                .on_press(|_: &mut ReadState, tx: &mut Tx| {
                     tx.read_elements::<ReadState>(|s, elements, _| {
                         if let Some(e) = elements.iter().find(|e| e.key.as_deref() == Some("sample-trunc")) {
                             s.trunc_size = e.text_size;

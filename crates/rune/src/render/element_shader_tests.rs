@@ -4,7 +4,7 @@ use crate::render::cpu_boot::{CpuPainter, NeedsGpu, Scene as CpuScene, Target as
 use crate::render::{Gpu, OFFSCREEN_FORMAT, Offscreen, Renderer};
 use crate::runtime::AnimSource;
 use crate::window::damage::{Damage, GlyphAtlas, Plan};
-use crate::{Color, Cx, El, ElementShader, Env, Live, Runtime, ShaderSpec, ShaderUniforms, el};
+use crate::{Color, Cx, El, ElementShader, Env, Live, Runtime, ShaderSpec, ShaderUniforms, Tx, el};
 
 const INVERT_WGSL: &str = r#"
 @fragment
@@ -111,7 +111,7 @@ fn live_uniforms_update_without_view_rebuild() {
         el().size(40.0, 30.0)
             .fill(Color::WHITE)
             .shader(shader)
-            .on_press_tx(|s: &mut State, tx| {
+            .on_press(|s: &mut State, tx: &mut Tx| {
                 s.mix.set(0.8);
                 s.tint.set([0.2, 0.6, 0.9, 1.0]);
                 tx.live_only();

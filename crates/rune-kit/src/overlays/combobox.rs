@@ -104,7 +104,7 @@ impl<S: 'static> ComboboxBind for ComboboxHandlers<S> {
     fn bind_trigger(&self, trigger: El, current: Option<String>, key: String) -> El {
         let access = self.access.clone();
         let search_change = self.search_change.clone();
-        trigger.on_press_tx(move |s: &mut S, tx| {
+        trigger.on_press(move |s: &mut S, tx: &mut Tx| {
             let cleared = toggle_combobox(access(s), current.as_deref(), &key, tx);
             if cleared && let Some(cb) = &search_change {
                 cb(s, "", tx);

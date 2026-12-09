@@ -214,7 +214,7 @@ fn parity_view(s: &Trace, cx: &mut Cx<Trace>) -> El {
         .pointer_buttons([PointerButton::Secondary])
         .on_hover(|t: &mut Trace| t.events.push("hover".into()))
         .on_hover_change(|t: &mut Trace, on, _| t.events.push(format!("hover_change:{on}")))
-        .on_press_tx(|t: &mut Trace, tx| {
+        .on_press(|t: &mut Trace, tx: &mut Tx| {
             t.had_input_time |= tx.input_time().is_some();
             t.events.push("press".into());
         })
@@ -398,7 +398,7 @@ fn injected_press_refuses_window_drag_and_drag_out_suppresses_cursor_and_keeps_h
             .child(
                 el().key("card").size(120.0, 50.0).hit()
                     .drag_out(|_: &S| Some(crate::DragItem::new().text("item")))
-                    .on_press_tx(|s: &mut S, tx: &mut Tx| { s.pressed += 1; tx.haptic(Haptic::Selection); }),
+                    .on_press(|s: &mut S, tx: &mut Tx| { s.pressed += 1; tx.haptic(Haptic::Selection); }),
             )
     }
     let app = AppSpec::new("refuse", (120.0, 80.0), S::default, view);

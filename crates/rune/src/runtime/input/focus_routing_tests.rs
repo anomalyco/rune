@@ -735,7 +735,7 @@ fn a_menu_opened_over_the_text_selection_leaves_it_for_its_items() {
                 .children(s.search.then(|| crate::text_input(&s.field, crate::TextStyle::new(14.0, 400.0))
                     .key("field").size(80.0, 20.0).on_edit(|s: &mut Picked| &mut s.field)))
                 .child(col().key("menu").role("menu").focus_group().child(
-                    el().key("Copy").label("Copy").size(80.0, 20.0).focusable(true).on_press_tx(|s: &mut Picked, tx: &mut Tx| {
+                    el().key("Copy").label("Copy").size(80.0, 20.0).focusable(true).on_press(|s: &mut Picked, tx: &mut Tx| {
                         s.copied.push(tx.text_selection().map_or(String::new(), |sel| sel.text().to_owned()));
                         s.open = false;
                     }),
@@ -790,7 +790,7 @@ fn a_menu_over_a_selection_across_a_group_keeps_it_drawn_and_whole() {
             root = root.child(col().key("surface").absolute(100.0, 150.0)
                 .modal(true, |s: &mut Group| s.open = false)
                 .child(col().key("menu").role("menu").focus_group().child(
-                    el().key("Copy").label("Copy").size(80.0, 20.0).focusable(true).on_press_tx(|s: &mut Group, tx: &mut Tx| {
+                    el().key("Copy").label("Copy").size(80.0, 20.0).focusable(true).on_press(|s: &mut Group, tx: &mut Tx| {
                         s.copied.push(tx.text_selection().map_or(String::new(), |sel| sel.text().to_owned()));
                         s.open = false;
                     }),
@@ -939,7 +939,7 @@ fn modal_returning_focus_to_gone_opener_stays_unfocused_across_later_commits() {
         let mut root = col().size(300.0, 200.0).child(button("behind"));
         if !(s.gone && matches!(s.mode, Gone::Removed)) {
             root = root.child(button("opener").disabled(s.gone && matches!(s.mode, Gone::Disabled))
-                .on_press_tx(|s: &mut Sheet, tx: &mut Tx| { s.open = true; tx.focus_when_shown("entry", true); }));
+                .on_press(|s: &mut Sheet, tx: &mut Tx| { s.open = true; tx.focus_when_shown("entry", true); }));
         }
         root.children(s.open.then(|| {
             col().key("sheet").absolute(80.0, 0.0).size(180.0, 100.0)
