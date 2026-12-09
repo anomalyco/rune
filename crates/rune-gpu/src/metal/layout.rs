@@ -82,6 +82,10 @@ pub(crate) struct BindGroup {
 pub(crate) struct GroupRaw {
     /// `true` when created from an invalid layout or referencing any failed buffer, view, sampler, or external texture.
     pub(super) invalid: bool,
+    /// Owning logical `MetalDevice` identity (`Shared::device_id`).
+    pub(super) device_id: usize,
+    /// Number of dynamic buffer offsets expected when binding this group.
+    pub(super) dynamic_count: usize,
     pub(super) stages: [StageBinds; 3],
     /// Storage buffers' bound lengths by binding, which the sizes buffer reports.
     pub(super) sizes: Vec<(u32, u32)>,
@@ -312,23 +316,24 @@ impl PipelineLayout {
 impl PipelineLayoutInterface for PipelineLayout {}
 
 impl BindGroup {
-    fn invalid(live: Live) -> Self {
-        BindGroup { raw: Arc::new(GroupRaw { invalid: true, live: Some(live), ..GroupRaw::default() }) }
+    fn invalid(device_id: usize, live: Live) -> Self {
+        BindGroup { raw: Arc::new(GroupRaw { invalid: true, device_id, live: Some(live), ..GroupRaw::default() }) }
     }
 
     pub(crate) fn new(shared: &Shared, desc: &wgpu::BindGroupDescriptor<'_>, live: Live) -> Self {
         let label = desc.label.unwrap_or("bind group");
+        let device_id = shared.device_id();
         let Some(layout) = desc.layout.as_custom::<BindGroupLayout>() else {
             shared.report(
                 wgpu::ErrorFilter::Validation,
                 format!("{label}: bind group layout does not belong to Rune's Metal backend"),
             );
-            return Self::invalid(live);
+            return Self::invalid(device_id, live);
         };
         if !layout.valid {
-            return Self::invalid(live);
+            return Self::invalid(device_id, live);
         }
-        let mut group = GroupRaw { live: Some(live), ..GroupRaw::default() };
+        let mut group = GroupRaw { device_id, live: Some(live), ..GroupRaw::default() };
         let mut counts = [Counts::default(); 3];
         let mut dynamic = 0;
         for entry in layout.entries.iter() {
@@ -517,6 +522,7 @@ impl BindGroup {
                 }
             }
         }
+        group.dynamic_count = dynamic;
         BindGroup { raw: Arc::new(group) }
     }
 }

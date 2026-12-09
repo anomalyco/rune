@@ -33,17 +33,25 @@
 //! up to Metal's 4 KB), and per-device capability-gated `FLOAT32_FILTERABLE`,
 //! `RG11B10UFLOAT_RENDERABLE`, `SHADER_F16`, and BC/ETC2/ASTC compressed textures (`crate::features`, `format`) are as wgpu-hal's. New textures read as zero, as wgpu promises. A
 //! pipeline without a layout derives one from its shaders, as wgpu-core does (`derive`).
-//! Depth/stencil attachments and multisampled color and depth passes with resolve targets are
-//! supported. Other queries, render bundles, and indirect draws are not implemented. A command
-//! using one (an indirect draw, a query, a bundle's execution) is skipped and reported as a
-//! validation error naming the way back to wgpu (`unsupported_call!`), as wgpu reports errors: to
-//! the innermost error scope, else `Device::on_uncaptured_error`'s handler, else as a panic. A
-//! call that must return an object this backend can't make (a bundle encoder, a mesh pipeline)
-//! panics naming it (`unsupported!`).
+//! Depth/stencil attachments, multisampled color and depth passes with resolve targets, indirect
+//! draws (`draw_indirect`, `draw_indexed_indirect`, `multi_draw_indirect`,
+//! `multi_draw_indexed_indirect`, and `INDIRECT_FIRST_INSTANCE` on `Apple3+` / `Mac2` /
+//! `Metal3`), and recorded/replayed render bundles (`bundle`) are supported. GPU-driven count
+//! indirect draws (`MULTI_DRAW_INDIRECT_COUNT`, also unsupported in `wgpu-hal` on Metal),
+//! pipeline statistics queries, mesh shaders, and ray tracing are not implemented. A command using
+//! an unsupported operation is skipped and reported as a validation error naming the way back to
+//! wgpu (`unsupported_call!`), as wgpu reports errors: to the innermost error scope, else
+//! `Device::on_uncaptured_error`'s handler, else as a panic. A call that must return an object
+//! this backend can't make (a mesh pipeline, a ray-tracing acceleration structure) panics naming
+//! it (`unsupported!`).
 
 #[doc(hidden)]
 pub mod bench;
+mod binding;
 mod builtin;
+mod bundle;
+#[cfg(all(test, target_os = "macos"))]
+mod bundle_tests;
 mod cache;
 #[cfg(test)]
 mod cache_tests;
@@ -408,7 +416,14 @@ impl AdapterInterface for MetalAdapter {
         self.features
     }
     fn limits(&self) -> wgpu::Limits { limits(&self.device, self.caps) }
-    fn downlevel_capabilities(&self) -> wgpu::DownlevelCapabilities { Default::default() }
+    fn downlevel_capabilities(&self) -> wgpu::DownlevelCapabilities {
+        let mut downlevel = wgpu::DownlevelCapabilities::default();
+        downlevel.flags.set(
+            wgpu::DownlevelFlags::INDIRECT_EXECUTION,
+            crate::features::supports_indirect_first_instance(self.caps),
+        );
+        downlevel
+    }
     fn get_info(&self) -> wgpu::AdapterInfo { info(&self.device) }
     fn get_texture_format_features(&self, format: wgpu::TextureFormat) -> wgpu::TextureFormatFeatures {
         let samples = crate::features::SampleCounts {

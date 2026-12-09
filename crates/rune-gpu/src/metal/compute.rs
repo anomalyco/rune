@@ -305,12 +305,32 @@ impl ComputePassInterface for MetalComputePass {
     }
     fn dispatch_workgroups_indirect(&mut self, indirect_buffer: &DispatchBuffer, indirect_offset: wgpu::BufferAddress) {
         if self.raw.is_none() { return }
-        let buffer = indirect_buffer.as_custom::<MetalBuffer>().expect("a Metal buffer");
+        let shared = self.rec.lock().shared_arc();
+        if !shared.supports_indirect {
+            shared.report(
+                wgpu::ErrorFilter::Validation,
+                "dispatch_workgroups_indirect: Metal device does not support indirect dispatch execution".into(),
+            );
+            return;
+        }
+        let Some(buffer) = indirect_buffer.as_custom::<MetalBuffer>() else {
+            shared.report(
+                wgpu::ErrorFilter::Validation,
+                "dispatch_workgroups_indirect: buffer does not belong to Rune's Metal backend".into(),
+            );
+            return;
+        };
+        if buffer.shared.device_id() != shared.device_id() {
+            shared.report(
+                wgpu::ErrorFilter::Validation,
+                "dispatch_workgroups_indirect: indirect buffer belongs to a different device".into(),
+            );
+            return;
+        }
         let Some(raw) = buffer.raw() else { return };
         let offset = match crate::indirect::validate_dispatch(buffer.usage, indirect_offset, raw.size) {
             Ok(offset) => offset,
             Err(error) => {
-                let shared = self.rec.lock().shared_arc();
                 shared.report(wgpu::ErrorFilter::Validation, error);
                 return;
             }
