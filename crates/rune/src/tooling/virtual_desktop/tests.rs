@@ -814,7 +814,7 @@ fn desktop_translucent_srgb_windows_composite_in_srgb_leaving_linear_unchanged()
 fn virtual_desktop_window_opacity_spring_binding_and_zero_hit_passthrough() {
     let args = Args::default();
     let desktop = VirtualDesktop::from_script(None, 1.0).unwrap();
-    let make = |key: &str| {
+    let make = |key: &'static str| {
         let handle = crate::WindowHandle::new(key);
         let spec = crate::WindowSpec::new(
             key,
