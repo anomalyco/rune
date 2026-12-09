@@ -10,6 +10,11 @@ use super::memo::{block_builds, reset_block_builds};
 use super::render::test_renderer;
 use super::*;
 
+struct StreamState {
+    src: String,
+    motion: bool,
+}
+
 fn assert_still<S: 'static>(rt: &Runtime<S>, context: &str) {
     assert!(!rt.animating, "{context}: runtime must not animate");
     for e in rt.elements().into_iter().filter(|e| !e.exiting) {
@@ -33,12 +38,12 @@ fn assert_still<S: 'static>(rt: &Runtime<S>, context: &str) {
 fn streaming_without_motion_holds_open_mermaid_fence_and_renders_still_diagram() {
     let run = |motion: bool| {
         let mut rt = Runtime::new(
-            "```mermaid\nflowchart TD\n".to_owned(),
-            move |s: &String, _| {
+            StreamState { src: "```mermaid\nflowchart TD\n".to_owned(), motion },
+            |s: &StreamState, _| {
                 col().size(680.0, 800.0).child(
-                    Markdown::new(s.as_str())
+                    Markdown::new(s.src.as_str())
                         .streaming(true)
-                        .streaming_motion(motion)
+                        .streaming_motion(s.motion)
                         .render(&MarkdownStyle::neutral(true))
                         .key("md"),
                 )
@@ -54,7 +59,7 @@ fn streaming_without_motion_holds_open_mermaid_fence_and_renders_still_diagram()
         assert!(!keys0.iter().any(|k| k == "diagram" || k == "card"), "motion={motion}: undrawable fence must stay empty: {keys0:?}");
 
         // Phase 2: first drawable edge arrives.
-        rt.update(|s, _| s.push_str("  A[Start] --> B[Next]\n"));
+        rt.update(|s, _| s.src.push_str("  A[Start] --> B[Next]\n"));
         let anim_mount = rt.frame(1.0 / 60.0);
         let elems1 = rt.elements();
         assert!(elems1.iter().any(|e| !e.exiting && e.key.as_deref() == Some("card")), "motion={motion}: drawable fence mounts card");
@@ -73,7 +78,7 @@ fn streaming_without_motion_holds_open_mermaid_fence_and_renders_still_diagram()
         }
 
         // Phase 3: second edge grows the open diagram.
-        rt.update(|s, _| s.push_str("  B --> C[Done]\n"));
+        rt.update(|s, _| s.src.push_str("  B --> C[Done]\n"));
         let anim_grow = rt.frame(1.0 / 60.0);
         if !motion {
             assert!(!anim_grow, "streaming_motion(false) must not animate diagram growth");
@@ -83,7 +88,7 @@ fn streaming_without_motion_holds_open_mermaid_fence_and_renders_still_diagram()
         }
 
         // Phase 4: closing fence settles the diagram.
-        rt.update(|s, _| s.push_str("```\n"));
+        rt.update(|s, _| s.src.push_str("```\n"));
         let anim_close = rt.frame(1.0 / 60.0);
         if !motion {
             assert!(!anim_close, "streaming_motion(false) must not animate diagram close");
@@ -194,12 +199,12 @@ fn streaming_without_motion_disables_growth_card_reveal_and_table_column_springs
     // 1. Open streaming table: keeps structural incomplete-row exclusion while disabling column springs.
     let run_table = |motion: bool| -> bool {
         let mut rt = Runtime::new(
-            "| A | B |\n|---|---|\n| xxxxxxxxxxxxxxxxxxxxxxxxxxxx | y".to_owned(),
-            move |s: &String, _| {
+            StreamState { src: "| A | B |\n|---|---|\n| xxxxxxxxxxxxxxxxxxxxxxxxxxxx | y".to_owned(), motion },
+            |s: &StreamState, _| {
                 col().size(680.0, 800.0).child(
-                    Markdown::new(s.as_str())
+                    Markdown::new(s.src.as_str())
                         .streaming(true)
-                        .streaming_motion(motion)
+                        .streaming_motion(s.motion)
                         .render(&MarkdownStyle::neutral(true))
                         .key("md"),
                 )
@@ -216,7 +221,7 @@ fn streaming_without_motion_disables_growth_card_reveal_and_table_column_springs
             .rect[2];
 
         // Finish the wide row and start a new open trailing row so `t.open` remains true.
-        rt.update(|s, _| s.push_str("\n| z | w"));
+        rt.update(|s, _| s.src.push_str("\n| z | w"));
         let anim = rt.frame(1.0 / 60.0);
         let c0_settled = rt
             .elements()
@@ -242,13 +247,13 @@ fn streaming_without_motion_disables_growth_card_reveal_and_table_column_springs
     //    and omitted for streaming_motion(false) on both code and diff fences.
     let check_growth_card = |initial: &str, append: &str, motion: bool| -> (f32, f32) {
         let mut rt = Runtime::new(
-            initial.to_owned(),
-            move |s: &String, _| {
+            StreamState { src: initial.to_owned(), motion },
+            |s: &StreamState, _| {
                 col().size(480.0, 800.0).growth(GrowthSpec::default()).child(
                     col().key("row").w_full().streaming(true).child(
-                        Markdown::new(s.as_str())
+                        Markdown::new(s.src.as_str())
                             .streaming(true)
-                            .streaming_motion(motion)
+                            .streaming_motion(s.motion)
                             .render(&MarkdownStyle::neutral(true))
                             .key("md"),
                     ),
@@ -258,7 +263,7 @@ fn streaming_without_motion_disables_growth_card_reveal_and_table_column_springs
             Env::new(true, 1.0),
         );
         rt.frame(0.0);
-        rt.update(|s, _| s.push_str(append));
+        rt.update(|s, _| s.src.push_str(append));
         rt.frame(1.0 / 60.0);
         let code_el = rt
             .elements()
