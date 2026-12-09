@@ -36,7 +36,7 @@ pub(super) const ICON_BASE: u64 = 0xF000;
 pub(super) const LINES_BOX_CLASS: &str = "\x1frune-lines";
 pub(super) const LINE_CLASS: &str = "\x1frune-line";
 
-pub(super) fn element_id(id: NodeId) -> AkId { AkId(id.0 << SUB) }
+pub(crate) fn element_id(id: NodeId) -> AkId { AkId(id.0 << SUB) }
 pub(super) fn line_id(id: NodeId, line: usize) -> AkId { AkId((id.0 << SUB) | (1 + line as u64).min(LINK_BASE - 2)) }
 pub(super) fn lines_box_id(id: NodeId) -> AkId { AkId((id.0 << SUB) | (LINK_BASE - 1)) }
 pub(super) fn drawn_line_id(id: NodeId, line: usize) -> AkId { AkId((id.0 << SUB) | (1 + line as u64).min(LINK_BASE - 2)) }

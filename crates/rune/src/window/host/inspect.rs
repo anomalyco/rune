@@ -9,12 +9,16 @@ use serde_json::{Value, json};
 use super::Host;
 use crate::frame::capture::{CaptureKind, CapturedData};
 use crate::time::Instant;
-use crate::tooling::inspect_socket::protocol::{
-    ClockMode, ERR_CAPTURE, ERR_CLOCK, ERR_INPUT, ERR_SHUTDOWN, ERR_TIMEOUT, ERR_WINDOW, Method,
-    WaitCondition, hello_result,
+use crate::rewind::capture::{
+    CaptureOptions, ObservedSurfaceCounts, PrivacyPolicy, freeze_runecap_core,
 };
+use crate::tooling::inspect_socket::protocol::{
+    ClockMode, ERR_ACTION_REJECTED, ERR_CAPTURE, ERR_CLOCK, ERR_INPUT, ERR_SHUTDOWN,
+    ERR_STALE_REVISION, ERR_TIMEOUT, ERR_WINDOW, Method, WaitCondition, hello_result,
+};
+use crate::tooling::inspect_socket::semantic::{ActionDispatchError, dispatch_semantic_action};
 use crate::tooling::inspect_socket::transport::{
-    IncomingRequest, InspectServer, ReplyHandle, SnapWriteJob,
+    CaptureWriteJob, IncomingRequest, InspectServer, ReplyHandle, SnapWriteJob,
 };
 use crate::tooling::{Ev, Kind, script_input, script_point, tree_json_core};
 use crate::window::AnyHost;
@@ -24,6 +28,7 @@ use crate::window::surface::Win;
 enum PendingKind {
     Wait,
     InputAck { dispatched: usize },
+    ActionAck { action: &'static str, revision: u64 },
     ClockAdvance { advanced: f64 },
 }
 
@@ -106,6 +111,15 @@ impl InspectBridge {
                         "dispatched": dispatched,
                         "presented": true,
                     })),
+                    PendingKind::ActionAck { action, revision } => item.reply.send_ok(json!({
+                        "frame": frame,
+                        "window": item.window,
+                        "action": action,
+                        "revision": revision,
+                        "newRevision": host.app.rt().commit.commits,
+                        "dispatched": true,
+                        "presented": true,
+                    })),
                     PendingKind::ClockAdvance { advanced } => item.reply.send_ok(json!({
                         "frame": frame,
                         "window": item.window,
@@ -174,13 +188,186 @@ impl InspectBridge {
                 };
                 let frame = host.presented_frame();
                 let idle = host.is_inspect_idle();
+                let revision = host.app.rt().commit.commits;
+                host.inspect.semantic.observe(host.app.rt(), &PrivacyPolicy::Strict);
                 let tree = tree_json_core(host.app.rt(), host.app.rt().clock);
                 reply.send_ok(json!({
                     "frame": frame,
+                    "revision": revision,
                     "window": key,
                     "idle": idle,
                     "tree": tree,
                 }));
+            }
+            Method::TreeDiff { window, since_revision, allow_keys } => {
+                let Some((key, host)) = resolve_host_mut(hosts, window.as_deref(), self.default_window.as_deref()) else {
+                    send_window_not_found(reply, hosts, window.as_deref().or(self.default_window.as_deref()));
+                    return;
+                };
+                let frame = host.presented_frame();
+                let idle = host.is_inspect_idle();
+                let policy = if allow_keys.is_empty() {
+                    PrivacyPolicy::Strict
+                } else {
+                    PrivacyPolicy::Allowlist { keys: allow_keys }
+                };
+                let payload = host.inspect.semantic.diff_json(
+                    host.app.rt(),
+                    &key,
+                    frame,
+                    idle,
+                    since_revision,
+                    &policy,
+                );
+                reply.send_ok(payload);
+            }
+            Method::Action { window, revision, target, action, custom_id, await_frame, timeout } => {
+                let Some((key, host)) = resolve_host_mut(hosts, window.as_deref(), self.default_window.as_deref()) else {
+                    send_window_not_found(reply, hosts, window.as_deref().or(self.default_window.as_deref()));
+                    return;
+                };
+                let before_frame = host.presented_frame();
+                if await_frame && host.shown_win().is_none() {
+                    reply.send_err(
+                        ERR_WINDOW,
+                        format!("window {key:?} is not currently shown"),
+                        Some(json!({ "window": key, "frame": before_frame })),
+                    );
+                    return;
+                }
+                match dispatch_semantic_action(
+                    host.app.rt_mut(),
+                    &host.inspect.semantic,
+                    revision,
+                    &target,
+                    action,
+                    custom_id.as_deref(),
+                ) {
+                    Ok(()) => {
+                        if let Some(w) = &host.win {
+                            w.request_redraw();
+                        }
+                        if await_frame {
+                            self.push_wait(
+                                key,
+                                WaitCondition {
+                                    frame: Some(before_frame.saturating_add(1)),
+                                    ..Default::default()
+                                },
+                                now,
+                                timeout,
+                                PendingKind::ActionAck {
+                                    action: action.as_str(),
+                                    revision,
+                                },
+                                reply,
+                            );
+                        } else {
+                            reply.send_ok(json!({
+                                "frame": before_frame,
+                                "window": key,
+                                "action": action.as_str(),
+                                "revision": revision,
+                                "dispatched": true,
+                                "presented": false,
+                            }));
+                        }
+                    }
+                    Err(ActionDispatchError::StaleRevision { requested, current }) => {
+                        reply.send_err(
+                            ERR_STALE_REVISION,
+                            format!(
+                                "stale tree revision: action requested revision {requested}, current revision is {current}"
+                            ),
+                            Some(json!({
+                                "window": key,
+                                "frame": before_frame,
+                                "expectedRevision": requested,
+                                "currentRevision": current,
+                            })),
+                        );
+                    }
+                    Err(ActionDispatchError::Rejected(reason)) => {
+                        reply.send_err(
+                            ERR_ACTION_REJECTED,
+                            reason,
+                            Some(json!({
+                                "window": key,
+                                "frame": before_frame,
+                                "revision": revision,
+                                "action": action.as_str(),
+                            })),
+                        );
+                    }
+                }
+            }
+            Method::CaptureSave { window, path, max_bytes, allow_keys, build_id } => {
+                let Some((key, host)) = resolve_host_mut(hosts, window.as_deref(), self.default_window.as_deref()) else {
+                    send_window_not_found(reply, hosts, window.as_deref().or(self.default_window.as_deref()));
+                    return;
+                };
+                let Some(writer) = self.server.snap_writer() else {
+                    reply.send_err(ERR_SHUTDOWN, "capture writer is not running", None);
+                    return;
+                };
+                let frame = host.presented_frame();
+                let revision = host.app.rt().commit.commits;
+                let totals = host.meter.totals();
+                let surface = ObservedSurfaceCounts {
+                    redraws: totals.redraws,
+                    unpaced: totals.unpaced,
+                    presents: totals.presents,
+                    skipped: totals.skipped,
+                    occluded: totals.occluded,
+                    timeouts: totals.timeouts,
+                    outdated: totals.outdated,
+                    configures: totals.configures,
+                };
+                let policy = if allow_keys.is_empty() {
+                    PrivacyPolicy::Strict
+                } else {
+                    PrivacyPolicy::Allowlist { keys: allow_keys }
+                };
+                let opts = CaptureOptions {
+                    max_bytes,
+                    privacy: policy,
+                    build_id,
+                    window_label: Some(key.clone()),
+                    extra_unsupported: Vec::new(),
+                };
+                let clip = host.app.rt().motion.rewind().map(crate::rewind::Rewind::snapshot_clip);
+                let deltas = host.inspect.semantic.recent_deltas();
+                match freeze_runecap_core(
+                    host.app.rt(),
+                    clip.as_ref(),
+                    None,
+                    Some(&deltas),
+                    Some(surface),
+                    frame,
+                    &opts,
+                ) {
+                    Ok((cap, bytes)) => {
+                        writer.submit_capture(CaptureWriteJob {
+                            window: key,
+                            frame,
+                            revision,
+                            path,
+                            bytes,
+                            truncated: cap.truncation.truncated,
+                            retained_frames: cap.coverage.retained_frames,
+                            dropped_frames: cap.coverage.dropped_oldest_frames,
+                            privacy_mode: cap.privacy.mode,
+                            reply,
+                        });
+                    }
+                    Err(err) => {
+                        reply.send_err(
+                            ERR_CAPTURE,
+                            err.to_string(),
+                            Some(json!({ "window": key, "frame": frame, "revision": revision })),
+                        );
+                    }
+                }
             }
             Method::Snap { window, path, rect } => {
                 let Some((key, host)) = resolve_host_mut(hosts, window.as_deref(), self.default_window.as_deref()) else {
@@ -397,6 +584,7 @@ fn summarize_windows(
         out.push(json!({
             "key": key,
             "frame": frame,
+            "revision": h.app.rt().commit.commits,
             "idle": idle,
             "shown": shown,
             "clockMode": h.inspect.virtual_clock.mode_str(),

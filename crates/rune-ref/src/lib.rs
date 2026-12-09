@@ -5,6 +5,9 @@
 
 #![forbid(unsafe_code)]
 
+mod blame;
+#[cfg(test)]
+mod blame_tests;
 pub mod blend;
 pub mod generate;
 #[cfg(feature = "gpu")]
@@ -13,6 +16,11 @@ pub mod gpu;
 mod gpu_tests;
 mod layer;
 mod shader;
+
+pub use blame::{
+    DEFAULT_MAX_CONTRIBUTORS, MAX_CONTRIBUTORS_LIMIT, MAX_UNSUPPORTED_HITS, PixelAttribution,
+    PixelContribution, UnsupportedHit, UnsupportedReason, blame_pixel,
+};
 
 use serde::{Deserialize, Serialize};
 
@@ -498,7 +506,7 @@ impl Target<'_> {
     }
 }
 
-fn encode(c: [f32; 4]) -> [u8; 4] {
+pub(crate) fn encode(c: [f32; 4]) -> [u8; 4] {
     std::array::from_fn(|i| {
         let v = c[i].clamp(0.0, 1.0);
         let v = if i == 3 {
@@ -511,7 +519,7 @@ fn encode(c: [f32; 4]) -> [u8; 4] {
         libm::roundf(v * 255.0) as u8
     })
 }
-fn decode(c: [u8; 4]) -> [f32; 4] {
+pub(crate) fn decode(c: [u8; 4]) -> [f32; 4] {
     std::array::from_fn(|i| {
         let v = c[i] as f32 / 255.0;
         if i == 3 {

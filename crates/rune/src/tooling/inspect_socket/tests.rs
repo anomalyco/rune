@@ -12,7 +12,7 @@ use super::protocol::{
 use super::transport::{LineRead, read_bounded_line};
 use super::{
     DEFAULT_WAIT_TIMEOUT_S, MAX_CLOCK_ADVANCE_S, MAX_INPUT_EVENTS, MAX_WAIT_TIMEOUT_S,
-    PROTOCOL_NAME, PROTOCOL_VERSION, TOOLING_DISABLED_ERROR, UNSUPPORTED_PLATFORM_ERROR,
+    PROTOCOL_NAME, PROTOCOL_VERSION, TOOLING_DISABLED_ERROR,
     VirtualClock, check_launch_support,
 };
 use crate::el::El;
@@ -439,10 +439,10 @@ fn response_builders_and_hello_payload() {
 #[test]
 fn launch_support_gating_respects_dev_tooling_and_platform() {
     assert_eq!(check_launch_support(false).unwrap_err(), TOOLING_DISABLED_ERROR);
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     assert!(check_launch_support(true).is_ok());
-    #[cfg(not(unix))]
-    assert_eq!(check_launch_support(true).unwrap_err(), UNSUPPORTED_PLATFORM_ERROR);
+    #[cfg(not(any(unix, windows)))]
+    assert_eq!(check_launch_support(true).unwrap_err(), super::UNSUPPORTED_PLATFORM_ERROR);
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -466,7 +466,7 @@ fn reply_handle_sends_cancellation_on_drop_and_ignores_notifications() {
     assert!(rx2.try_recv().is_err(), "notifications must not emit replies");
 }
 
-#[cfg(all(not(unix), not(target_arch = "wasm32")))]
+#[cfg(all(not(unix), not(windows), not(target_arch = "wasm32")))]
 #[test]
 fn non_unix_bind_returns_clear_unsupported_error() {
     use std::sync::Arc;
@@ -479,7 +479,7 @@ fn non_unix_bind_returns_clear_unsupported_error() {
     )
     .err()
     .expect("non-Unix bind must return Err");
-    assert_eq!(err, UNSUPPORTED_PLATFORM_ERROR);
+    assert_eq!(err, super::UNSUPPORTED_PLATFORM_ERROR);
 
     let err_no_tooling = InspectServer::bind(
         std::path::Path::new("C:/nonexistent/rune-inspect.sock"),

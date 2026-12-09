@@ -1,39 +1,52 @@
-//! Live inspector and synthetic input socket (`--inspect-socket PATH`, experimental Unix v1).
+//! Live inspector and synthetic input socket (`--inspect-socket PATH`, Unix & Windows v2).
 //!
 //! Exposes a newline-delimited JSON-RPC 2.0 protocol over an owner-only (`0o600`) Unix domain
-//! socket for tooling builds (`dev_tooling_enabled()`). Reuses [`crate::tooling::tree_json_core`],
+//! socket on Unix or a same-user explicit-DACL Windows named pipe (`\\.\pipe\<name>`) on Windows
+//! for tooling builds (`dev_tooling_enabled()`). Reuses [`crate::tooling::tree_json_core`],
 //! [`crate::tooling::try_parse_script`], [`crate::tooling::script_point`],
-//! [`crate::tooling::script_input`], and staged frame readback (`crate::frame::capture`, with PNG
-//! encoding and file writes kept off the UI thread).
+//! [`crate::tooling::script_input`], [`crate::rewind::capture`], and staged frame readback
+//! (`crate::frame::capture`, with PNG encoding and file writes kept off the UI thread).
 //!
 //! Normal release builds (without `rune/tooling` or `rune/hot`) never parse `--inspect-socket`
-//! from process argv and refuse explicit `App::args` requests. Non-Unix targets return a clear
-//! unsupported error in v1.
+//! from process argv and refuse explicit `App::args` requests.
 
 pub(crate) mod protocol;
 #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+pub(crate) mod semantic;
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
 pub(crate) mod transport;
+#[cfg(windows)]
+mod windows;
 
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod v2_tests;
 
 /// Protocol identifier returned by `hello`.
 pub(crate) const PROTOCOL_NAME: &str = "rune-inspect";
+/// Minimum backwards-compatible wire protocol version supported by this server.
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+pub(crate) const PROTOCOL_MIN_VERSION: u32 = 1;
 /// Wire protocol version returned by `hello`.
-pub(crate) const PROTOCOL_VERSION: u32 = 1;
+pub(crate) const PROTOCOL_VERSION: u32 = 2;
 /// Maximum byte length of a single newline-delimited JSON-RPC request line (1 MiB).
 pub(crate) const MAX_REQUEST_BYTES: usize = 1024 * 1024;
 /// Maximum expanded script events accepted in a single `input` request.
 pub(crate) const MAX_INPUT_EVENTS: usize = 4096;
-/// Maximum concurrent client connections accepted on the Unix socket.
-#[cfg_attr(not(unix), allow(dead_code))]
+/// Maximum concurrent client connections accepted on the inspect socket / named pipe.
+#[cfg_attr(not(any(unix, windows)), allow(dead_code))]
 pub(crate) const MAX_CLIENTS: usize = 8;
 /// Maximum queued incoming requests waiting for the UI thread.
 #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
 pub(crate) const MAX_PENDING_REQUESTS: usize = 256;
-/// Default timeout (seconds) for `wait`, `input` (`awaitFrame: true`), and `clock` (`advance`).
+/// Maximum UTF-16 code units allowed in a Win32 named pipe path (`\\.\pipe\<name>`).
+pub(crate) const MAX_WINDOWS_PIPE_UNITS: usize = 256;
+/// Maximum explicit `allowKeys` entries accepted in a single `tree.diff` or `capture.save` call.
+pub(crate) const MAX_ALLOW_KEYS: usize = 256;
+/// Default timeout (seconds) for `wait`, `input`, `action`, and `clock` (`awaitFrame: true`).
 pub(crate) const DEFAULT_WAIT_TIMEOUT_S: f64 = 10.0;
-/// Maximum timeout (seconds) accepted by `wait`, `input`, and `clock`.
+/// Maximum timeout (seconds) accepted by `wait`, `input`, `action`, and `clock`.
 pub(crate) const MAX_WAIT_TIMEOUT_S: f64 = 300.0;
 /// Maximum single virtual clock advance step (seconds).
 pub(crate) const MAX_CLOCK_ADVANCE_S: f64 = 60.0;
@@ -42,9 +55,27 @@ pub(crate) const MAX_CLOCK_ADVANCE_S: f64 = 60.0;
 pub(crate) const TOOLING_DISABLED_ERROR: &str =
     "--inspect-socket requires a debug build or the rune/tooling feature (run with --features rune/tooling)";
 
-/// Error returned on non-Unix targets in v1.
+/// Error returned on targets lacking both Unix domain sockets and Windows named pipes.
+#[cfg_attr(any(unix, windows), allow(dead_code))]
 pub(crate) const UNSUPPORTED_PLATFORM_ERROR: &str =
-    "--inspect-socket is currently supported on Unix targets only (Windows named-pipe transport is not yet implemented)";
+    "--inspect-socket is only supported on Unix (domain socket) and Windows (local named pipe)";
+
+/// Transport label advertised in `hello`.
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+pub(crate) const fn transport_name() -> &'static str {
+    #[cfg(unix)]
+    {
+        "unix"
+    }
+    #[cfg(windows)]
+    {
+        "windows-named-pipe"
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        "unsupported"
+    }
+}
 
 /// Checks whether `--inspect-socket` may start in this build and on this target platform.
 #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
@@ -52,14 +83,57 @@ pub(crate) fn check_launch_support(dev_tooling: bool) -> Result<(), String> {
     if !dev_tooling {
         return Err(TOOLING_DISABLED_ERROR.to_owned());
     }
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     {
         Ok(())
     }
-    #[cfg(not(unix))]
+    #[cfg(not(any(unix, windows)))]
     {
         Err(UNSUPPORTED_PLATFORM_ERROR.to_owned())
     }
+}
+
+/// Validates and normalizes a Windows local named-pipe path (`\\.\pipe\<name>`).
+///
+/// Rejects empty paths, NUL bytes, control characters, remote UNC pipe hosts (`\\server\pipe\...`),
+/// non-pipe filesystem paths, trailing separators, `..` traversal components, and names longer
+/// than 256 UTF-16 code units.
+#[cfg_attr(not(any(windows, test)), allow(dead_code))]
+pub(crate) fn normalize_windows_pipe_name(raw: &str) -> Result<String, String> {
+    if raw.is_empty() {
+        return Err("--inspect-socket needs a non-empty named pipe path".into());
+    }
+    if raw.contains('\0') {
+        return Err("--inspect-socket pipe path must not contain NUL bytes".into());
+    }
+    if raw.chars().any(char::is_control) {
+        return Err("--inspect-socket pipe path must not contain control characters".into());
+    }
+    let normalized = raw.replace('/', "\\");
+    let lower = normalized.to_ascii_lowercase();
+    let Some(rest) = lower.strip_prefix(r"\\.\pipe\").map(|_| &normalized[9..]) else {
+        return Err(format!(
+            "--inspect-socket on Windows requires a local named pipe path starting with \\\\.\\pipe\\ (got {raw:?})"
+        ));
+    };
+    if rest.is_empty() || rest.starts_with('\\') || rest.ends_with('\\') {
+        return Err(format!(
+            "--inspect-socket Windows pipe name after \\\\.\\pipe\\ must be non-empty without leading/trailing backslashes (got {raw:?})"
+        ));
+    }
+    if rest.split('\\').any(|seg| seg.is_empty() || seg == "." || seg == "..") {
+        return Err(format!(
+            "--inspect-socket Windows pipe path contains invalid relative or empty segment (got {raw:?})"
+        ));
+    }
+    let canonical = format!(r"\\.\pipe\{rest}");
+    let utf16_len = canonical.encode_utf16().count();
+    if utf16_len > MAX_WINDOWS_PIPE_UNITS {
+        return Err(format!(
+            "--inspect-socket Windows pipe path is {utf16_len} UTF-16 units, exceeding limit of {MAX_WINDOWS_PIPE_UNITS}"
+        ));
+    }
+    Ok(canonical)
 }
 
 /// Optional deterministic virtual clock mode for one windowed `Host`.
@@ -123,11 +197,12 @@ impl VirtualClock {
 
 /// Per-window state maintained for live inspector socket commands (`Host::inspect`).
 #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Debug, Default)]
 pub(crate) struct HostInspectState {
     pub(crate) last_down: (f32, f32),
     pub(crate) drag_target: Option<(f32, f32)>,
     pub(crate) virtual_clock: VirtualClock,
+    pub(crate) semantic: semantic::SemanticTracker,
 }
 
 #[cfg_attr(target_arch = "wasm32", allow(dead_code))]

@@ -1,0 +1,430 @@
+use super::*;
+use crate::edit::{Ime, Mods};
+use crate::el::El;
+use crate::input::window_event::{KeyLocation, LogicalKey, PhysicalKey, RawKeyEvent, WindowEvent};
+use crate::rewind::Rewind;
+use crate::runtime::{Cx, Env, Runtime};
+use crate::{PhysicalKeyCode, PointerButton};
+
+struct SampleState {
+    y: f32,
+    extra: bool,
+    secret: &'static str,
+    rewind: Rewind,
+}
+
+fn sample_view(s: &SampleState, _: &mut Cx<SampleState>) -> El {
+    let mut root = crate::col()
+        .key("dynamic-session-secret-root-key")
+        .trace_name("app_root")
+        .size(320.0, 200.0)
+        .child(
+            crate::text("PRIVATE_USER_BODY_TEXT_991")
+                .key("dynamic-key-user-email-alice")
+                .label("PRIVATE_LABEL_XYZ")
+                .help("PRIVATE_TOOLTIP_ABC")
+                .description("PRIVATE_DESC_DEF")
+                .trace_name("message_body"),
+        )
+        .child(
+            crate::el()
+                .key("moving-dynamic-key-unmarked")
+                .trace_name("moving_card")
+                .absolute(12.0, s.y)
+                .size(80.0, 24.0)
+                .fill(crate::Color::WHITE),
+        )
+        .child(
+            crate::text(s.secret)
+                .key("password-field-secret-key")
+                .label("password-secret-label")
+                .trace_name("secure_secret_trace")
+                .secure(),
+        )
+        .child(
+            crate::el()
+                .key("unmarked-only-dynamic-token-777")
+                .size(20.0, 20.0)
+                .backdrop_blur(8.0),
+        );
+    if s.extra {
+        root = root.child(crate::el().trace_name("extra_banner").size(100.0, 16.0));
+    }
+    root
+}
+
+fn make_runtime(privacy_safe_rewind: bool) -> Runtime<SampleState> {
+    let rewind = if privacy_safe_rewind {
+        Rewind::new_privacy_safe()
+    } else {
+        Rewind::new()
+    };
+    let state = SampleState {
+        y: 0.0,
+        extra: false,
+        secret: "SUPER_SECRET_PASSWORD_42",
+        rewind,
+    };
+    let mut rt = Runtime::new(state, sample_view, (320.0, 200.0), Env::new(true, 2.0));
+    rt.frame(0.0);
+    rt.update(|s, tx| tx.record_rewind(Some(&s.rewind)));
+    rt.frame(1.0 / 60.0);
+    rt
+}
+
+#[test]
+fn runecap_roundtrip_preserves_observations_and_checksum() {
+    let mut rt = make_runtime(true);
+    let mut recorder = CaptureRecorder::default();
+    recorder.record_semantic(&rt);
+    recorder.record_frame_interval_ms(16.67);
+
+    rt.update(|s, tx| {
+        s.y = 48.0;
+        s.extra = true;
+        tx.instant();
+    });
+    rt.frame(1.0 / 60.0);
+    recorder.record_semantic(&rt);
+    recorder.record_frame_interval_ms(16.5);
+    recorder.record_perf_observation(2, "slow_commit", Some(28.4), "commit_budget");
+
+    let opts = CaptureOptions {
+        build_id: Some("rev-test-123".into()),
+        window_label: Some("main".into()),
+        extra_unsupported: vec!["custom_effect".into()],
+        ..Default::default()
+    };
+    let (cap, bytes) = freeze_from_runtime(&rt, Some(&recorder), 3, &opts).expect("freeze");
+    assert_eq!(&bytes[0..8], RUNECAP_MAGIC);
+    let hdr = read_header(&bytes, MAX_DECODE_BYTES).expect("header");
+    assert_eq!(hdr.version, RUNECAP_VERSION);
+    assert!(hdr.is_privacy_strict());
+    assert!(!hdr.is_truncated());
+
+    let decoded = decode_runecap(&bytes).expect("decode");
+    assert_eq!(decoded, cap);
+    assert_eq!(decoded.capture_kind, "observed_diagnostic");
+    assert!(!decoded.exact_replay_supported);
+    assert_eq!(decoded.identity.build_id.as_deref(), Some("rev-test-123"));
+    assert_eq!(decoded.identity.viewport_pt, [320.0, 200.0]);
+    assert_eq!(decoded.identity.device_scale, 2.0);
+    assert!(!decoded.semantic_deltas.is_empty());
+    assert!(
+        decoded
+            .unsupported_features
+            .iter()
+            .any(|u| u.feature == "backdrop_blur")
+    );
+    assert!(
+        decoded
+            .unsupported_features
+            .iter()
+            .any(|u| u.feature == "custom_effect")
+    );
+    let text = decoded.format_summary();
+    assert!(text.contains("Observed Diagnostic Capture"));
+    assert!(text.contains("exact arbitrary-process replay: `false`"));
+}
+
+#[test]
+fn privacy_by_default_excludes_text_dynamic_keys_secure_and_ime_at_ingestion() {
+    let mut rt = make_runtime(true);
+    let mut recorder = CaptureRecorder::default();
+
+    // Feed sensitive pre-routing IME and keyboard events: both must be dropped immediately.
+    let key_ev = WindowEvent::Key(RawKeyEvent {
+        physical_key: PhysicalKey::Code(PhysicalKeyCode::KeyA),
+        logical_key: LogicalKey::Character("TOP_SECRET_CHAR_KEY".into()),
+        key_without_modifiers: Some(LogicalKey::Character("a".into())),
+        location: KeyLocation::Standard,
+        pressed: true,
+        repeat: false,
+        text: Some("TOP_SECRET_TYPED_TEXT".into()),
+        mods: Mods::default(),
+        consumed_mods: Mods::default(),
+    });
+    let ime_ev = WindowEvent::Ime(Ime::Commit("TOP_SECRET_IME_COMMIT".into()));
+    let ptr_secure = WindowEvent::PointerButton {
+        button: PointerButton::Primary,
+        pressed: true,
+        position: Some((10.0, 10.0)),
+        mods: Mods::default(),
+    };
+    let resize_ev = WindowEvent::Resized {
+        width: 640,
+        height: 400,
+    };
+
+    recorder.record_window_event(1, &key_ev, false);
+    recorder.record_window_event(1, &ime_ev, false);
+    recorder.record_window_event(1, &ptr_secure, true);
+    recorder.record_window_event(1, &resize_ev, false);
+    recorder.note_external_payload_omitted();
+    recorder.record_semantic(&rt);
+
+    // Also verify privacy-safe Rewind itself never interned dynamic keys into its ring tape.
+    let clip = rt.state.rewind.freeze();
+    for id in 0..clip.names.len() as u32 {
+        let name = clip.name(id);
+        assert!(
+            !name.contains("unmarked-only-dynamic-token-777"),
+            "privacy_safe Rewind must not ingest dynamic key: {name:?}"
+        );
+        assert!(
+            !name.contains("password-field-secret-key"),
+            "privacy_safe Rewind must not ingest secure key: {name:?}"
+        );
+        assert!(
+            !name.contains("secure_secret_trace"),
+            "privacy_safe Rewind must not ingest secure trace name: {name:?}"
+        );
+    }
+
+    let (cap, bytes) =
+        freeze_from_runtime(&rt, Some(&recorder), 2, &CaptureOptions::default()).expect("freeze");
+    let raw_lossy = String::from_utf8_lossy(&bytes);
+
+    for forbidden in [
+        "PRIVATE_USER_BODY_TEXT_991",
+        "PRIVATE_LABEL_XYZ",
+        "PRIVATE_TOOLTIP_ABC",
+        "PRIVATE_DESC_DEF",
+        "dynamic-session-secret-root-key",
+        "dynamic-key-user-email-alice",
+        "moving-dynamic-key-unmarked",
+        "unmarked-only-dynamic-token-777",
+        "SUPER_SECRET_PASSWORD_42",
+        "password-field-secret-key",
+        "password-secret-label",
+        "secure_secret_trace",
+        "TOP_SECRET_CHAR_KEY",
+        "TOP_SECRET_TYPED_TEXT",
+        "TOP_SECRET_IME_COMMIT",
+    ] {
+        assert!(
+            !raw_lossy.contains(forbidden),
+            "forbidden sensitive string {forbidden:?} leaked into .runecap bytes"
+        );
+    }
+
+    // Static compile-time trace names on non-secure nodes remain available for diagnosis.
+    assert!(raw_lossy.contains("app_root"));
+    assert!(raw_lossy.contains("moving_card"));
+    assert_eq!(cap.privacy.omitted.key_events, 1);
+    assert_eq!(cap.privacy.omitted.ime_text_events, 1);
+    assert_eq!(cap.privacy.omitted.secure_events, 1);
+    assert_eq!(cap.privacy.omitted.external_payloads, 1);
+    assert!(cap.privacy.omitted.unmarked_keys >= 1);
+    assert!(cap.privacy.omitted.secure_nodes >= 1);
+    assert!(
+        cap.semantic
+            .nodes
+            .iter()
+            .any(|n| n.flags.secure && n.static_name.is_none())
+    );
+    assert_eq!(cap.observed_events.len(), 1);
+}
+
+#[test]
+fn non_privacy_rewind_still_strips_dynamic_keys_during_strict_capture() {
+    let rt = make_runtime(false);
+    let (_cap, bytes) =
+        freeze_from_runtime(&rt, None, 2, &CaptureOptions::default()).expect("freeze");
+    let raw_lossy = String::from_utf8_lossy(&bytes);
+    assert!(!raw_lossy.contains("unmarked-only-dynamic-token-777"));
+    assert!(!raw_lossy.contains("password-field-secret-key"));
+    assert!(raw_lossy.contains("moving_card"));
+}
+
+#[test]
+fn tight_byte_budget_sets_explicit_truncation_markers_and_never_silently_drops() {
+    let mut rt = make_runtime(true);
+    let mut recorder = CaptureRecorder::default();
+    for step in 1..=60u32 {
+        rt.update(|s, tx| {
+            s.y = (step as f32) * 2.5;
+            tx.instant();
+        });
+        rt.frame(1.0 / 60.0);
+        recorder.record_frame_interval_ms(16.6);
+    }
+
+    let full_bytes = freeze_from_runtime(&rt, Some(&recorder), 62, &CaptureOptions::default())
+        .expect("full freeze")
+        .1;
+    let tight_budget = (full_bytes.len() / 2).max(2048);
+    assert!(
+        tight_budget < full_bytes.len(),
+        "need tight budget smaller than full size"
+    );
+
+    let opts = CaptureOptions {
+        max_bytes: tight_budget,
+        ..Default::default()
+    };
+    let (cap, bytes) = freeze_from_runtime(&rt, Some(&recorder), 62, &opts).expect("tight freeze");
+    assert!(
+        bytes.len() <= tight_budget,
+        "{} > {tight_budget}",
+        bytes.len()
+    );
+    assert!(cap.truncation.truncated, "truncation flag must be set");
+    assert!(
+        !cap.truncation.reasons.is_empty(),
+        "truncation reasons must be populated"
+    );
+    assert!(
+        cap.coverage.dropped_oldest_frames > 0,
+        "dropped frames must be counted"
+    );
+    assert_eq!(
+        cap.coverage.retained_frames as u64 + cap.coverage.dropped_oldest_frames,
+        cap.coverage.observed_frames
+    );
+
+    let hdr = read_header(&bytes, MAX_DECODE_BYTES).expect("hdr");
+    assert!(hdr.is_truncated());
+    let decoded = decode_runecap(&bytes).expect("decode truncated");
+    assert!(decoded.truncation.truncated);
+
+    // Impossibly tiny budget must error explicitly instead of producing corrupt bytes.
+    let too_small = CaptureOptions {
+        max_bytes: 128,
+        ..Default::default()
+    };
+    assert!(matches!(
+        freeze_from_runtime(&rt, Some(&recorder), 62, &too_small),
+        Err(CaptureError::BudgetTooSmall { .. })
+    ));
+}
+
+#[test]
+fn decoder_rejects_malformed_and_oversized_headers_before_allocating() {
+    let rt = make_runtime(true);
+    let (_cap, valid) =
+        freeze_from_runtime(&rt, None, 2, &CaptureOptions::default()).expect("valid");
+
+    // 1. Truncated header.
+    assert!(matches!(
+        decode_runecap(&valid[..10]),
+        Err(CaptureError::TruncatedHeader { .. })
+    ));
+
+    // 2. Bad magic.
+    let mut bad_magic = valid.clone();
+    bad_magic[0] = b'X';
+    assert_eq!(decode_runecap(&bad_magic), Err(CaptureError::BadMagic));
+
+    // 3. Unsupported version.
+    let mut bad_ver = valid.clone();
+    bad_ver[8..10].copy_from_slice(&99u16.to_le_bytes());
+    assert_eq!(
+        decode_runecap(&bad_ver),
+        Err(CaptureError::UnsupportedVersion {
+            found: 99,
+            supported: RUNECAP_VERSION
+        })
+    );
+
+    // 4. Unknown flags.
+    let mut bad_flags = valid.clone();
+    bad_flags[10..12].copy_from_slice(&0x8000u16.to_le_bytes());
+    assert_eq!(
+        decode_runecap(&bad_flags),
+        Err(CaptureError::UnknownFlags(0x8000))
+    );
+
+    // 5. Non-zero reserved field.
+    let mut bad_res = valid.clone();
+    bad_res[32..36].copy_from_slice(&1u32.to_le_bytes());
+    assert_eq!(
+        decode_runecap(&bad_res),
+        Err(CaptureError::NonZeroReserved(1))
+    );
+
+    // 6. Unbounded payload_len / frame_count / element_count / semantic_node_count / delta_count.
+    let mut huge_payload = valid.clone();
+    huge_payload[12..16].copy_from_slice(&u32::MAX.to_le_bytes());
+    assert!(matches!(
+        read_header(&huge_payload, MAX_DECODE_BYTES),
+        Err(CaptureError::PayloadTooLarge { .. })
+    ));
+
+    for (offset, field) in [
+        (16, "frame_count"),
+        (20, "element_count"),
+        (24, "semantic_node_count"),
+        (28, "semantic_delta_count"),
+    ] {
+        let mut forged = valid.clone();
+        forged[offset..offset + 4].copy_from_slice(&u32::MAX.to_le_bytes());
+        assert!(matches!(
+            read_header(&forged, MAX_DECODE_BYTES),
+            Err(CaptureError::CountOutOfBounds { field: f, .. }) if f == field
+        ));
+    }
+
+    // 7. Tiny valid-length header claiming more frames than payload bytes could hold.
+    let mut implausible = vec![0u8; RUNECAP_HEADER_LEN + 16];
+    implausible[0..8].copy_from_slice(RUNECAP_MAGIC);
+    implausible[8..10].copy_from_slice(&RUNECAP_VERSION.to_le_bytes());
+    implausible[12..16].copy_from_slice(&16u32.to_le_bytes());
+    implausible[16..20].copy_from_slice(&50u32.to_le_bytes());
+    assert!(matches!(
+        read_header(&implausible, MAX_DECODE_BYTES),
+        Err(CaptureError::CountOutOfBounds {
+            field: "frame_count",
+            ..
+        })
+    ));
+
+    // 8. Tampered payload fails BLAKE3 checksum.
+    let mut tampered = valid.clone();
+    let last = tampered.len() - 1;
+    tampered[last] ^= 0x01;
+    assert_eq!(
+        decode_runecap(&tampered),
+        Err(CaptureError::ChecksumMismatch)
+    );
+
+    // 9. Re-signed header with mismatched count rejected after decode.
+    let mut bad_count = valid.clone();
+    bad_count[16..20].copy_from_slice(&0u32.to_le_bytes());
+    let mut h = blake3::Hasher::new();
+    h.update(&bad_count[0..36]);
+    h.update(&bad_count[RUNECAP_HEADER_LEN..]);
+    bad_count[36..68].copy_from_slice(h.finalize().as_bytes());
+    assert!(matches!(
+        decode_runecap(&bad_count),
+        Err(CaptureError::HeaderCountMismatch {
+            field: "frame_count",
+            ..
+        })
+    ));
+}
+
+#[test]
+fn first_bad_frame_detects_geometry_jump_and_interval_spike() {
+    let mut rt = make_runtime(true);
+    let mut recorder = CaptureRecorder::default();
+    for _ in 0..4 {
+        rt.frame(1.0 / 60.0);
+        recorder.record_frame_interval_ms(16.6);
+    }
+    // Inject a big single-frame jump on moving_card.
+    rt.update(|s, tx| {
+        s.y = 120.0;
+        tx.instant();
+    });
+    rt.frame(1.0 / 60.0);
+    recorder.record_frame_interval_ms(16.6);
+    rt.frame(1.0 / 60.0);
+    recorder.record_frame_interval_ms(85.0);
+
+    let (cap, _) =
+        freeze_from_runtime(&rt, Some(&recorder), 8, &CaptureOptions::default()).expect("freeze");
+    let bad = cap.first_bad_frame().expect("expected jump finding");
+    assert!(matches!(bad.reason, BadFrameReason::GeometryJump { .. }));
+    assert!(cap.summarize().jump_frame_count >= 1);
+}
