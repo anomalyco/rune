@@ -13,6 +13,8 @@ enum LayoutKind {
     Horizontal,
     Grid,
     Nested,
+    LaneCols,
+    LaneRows,
 }
 
 #[derive(Clone)]
@@ -52,6 +54,7 @@ struct State {
     x_wheel: bool,
     focusable: bool,
     items: Vec<ItemCfg>,
+    lanes: Vec<Vec<ItemCfg>>,
     trailing: f32,
     rebuild_on_snap: bool,
     use_erased_handler: bool,
@@ -75,6 +78,7 @@ impl Default for State {
             x_wheel: false,
             focusable: false,
             items: Vec::new(),
+            lanes: Vec::new(),
             trailing: 0.0,
             rebuild_on_snap: false,
             use_erased_handler: false,
@@ -113,7 +117,7 @@ fn view(s: &State, _: &mut Cx<State>) -> El {
     vp = match s.kind {
         LayoutKind::Vertical => vp.scroll(ScrollSpec { stick_bottom: false }),
         LayoutKind::Horizontal | LayoutKind::Nested => vp.scroll_x().scroll_x_wheel(s.x_wheel),
-        LayoutKind::Grid => vp.scroll_xy(),
+        LayoutKind::Grid | LayoutKind::LaneCols | LayoutKind::LaneRows => vp.scroll_xy(),
     };
     if s.focusable {
         vp = vp.focusable(true);
@@ -207,6 +211,36 @@ fn view(s: &State, _: &mut Cx<State>) -> El {
                 strip = strip.child(page);
             }
             vp = vp.child(strip);
+        }
+        LayoutKind::LaneCols => {
+            let total_w: f32 = s.lanes.iter().map(|lane| lane.first().map_or(0.0, |it| it.w)).sum();
+            let max_h: f32 = s.lanes.iter().map(|lane| lane.iter().map(|it| it.h).sum::<f32>()).fold(0.0, f32::max);
+            let mut board = row().w(total_w).h(max_h);
+            for lane in &s.lanes {
+                let lane_w = lane.first().map_or(0.0, |it| it.w);
+                let lane_h: f32 = lane.iter().map(|it| it.h).sum();
+                let mut stack = col().w(lane_w).h(lane_h);
+                for it in lane {
+                    stack = stack.child(build_item(it));
+                }
+                board = board.child(stack);
+            }
+            vp = vp.child(board);
+        }
+        LayoutKind::LaneRows => {
+            let max_w: f32 = s.lanes.iter().map(|lane| lane.iter().map(|it| it.w).sum::<f32>()).fold(0.0, f32::max);
+            let total_h: f32 = s.lanes.iter().map(|lane| lane.first().map_or(0.0, |it| it.h)).sum();
+            let mut board = col().w(max_w).h(total_h);
+            for lane in &s.lanes {
+                let lane_w: f32 = lane.iter().map(|it| it.w).sum();
+                let lane_h = lane.first().map_or(0.0, |it| it.h);
+                let mut strip = row().w(lane_w).h(lane_h);
+                for it in lane {
+                    strip = strip.child(build_item(it));
+                }
+                board = board.child(strip);
+            }
+            vp = vp.child(board);
         }
     }
     col().w_full().h_full().child(vp)
@@ -730,4 +764,193 @@ fn non_snap_scroller_is_unchanged_and_has_zero_snap_list_entries() {
     assert!(matches!(rt.scroll.scrolls[&vp_id(&rt)].mode, ScrollMode::Momentum { .. }));
     run_frames(&mut rt, 5);
     assert!(off_y(&rt) > 137.0);
+}
+
+fn item_xy(key: Option<&str>, w: f32, h: f32, align_x: ScrollSnapAlign, align_y: ScrollSnapAlign, stop: ScrollSnapStop) -> ItemCfg {
+    ItemCfg { key: key.map(str::to_string), w, h, align_x, align_y, stop, margin: [0.0; 4] }
+}
+
+#[test]
+fn cross_overlaps_filters_adjacent_and_offscreen_lanes_and_handles_edges() {
+    let port = (0.0, 200.0);
+    assert!(cross_overlaps(port, 0.0, (0.0, 200.0)));
+    assert!(cross_overlaps(port, 0.0, (150.0, 350.0)));
+    assert!(cross_overlaps(port, 0.0, (199.0, 399.0)));
+    assert!(cross_overlaps(port, 100.0, (0.0, 600.0)));
+
+    // Adjacent grid lanes touching at a shared boundary (including sub-TIE_EPS rounding noise).
+    assert!(!cross_overlaps(port, 0.0, (200.0, 400.0)));
+    assert!(!cross_overlaps(port, 0.0, (199.9995, 400.0)));
+    assert!(!cross_overlaps(port, 200.0, (0.0, 200.0)));
+    assert!(cross_overlaps(port, 200.0, (200.0, 400.0)));
+    assert!(!cross_overlaps(port, 400.0, (0.0, 200.0)));
+    assert!(!cross_overlaps(port, 0.0, (400.0, 600.0)));
+
+    // Padded snapport excludes items lying solely inside scroll_padding insets.
+    let padded = (20.0, 180.0);
+    assert!(!cross_overlaps(padded, 0.0, (0.0, 20.0)));
+    assert!(!cross_overlaps(padded, 0.0, (180.0, 380.0)));
+    assert!(cross_overlaps(padded, 0.0, (170.0, 380.0)));
+
+    // Zero-extent snap areas, collapsed snapports, and non-finite inputs.
+    assert!(cross_overlaps(port, 0.0, (100.0, 100.0)));
+    assert!(!cross_overlaps(port, 0.0, (200.0, 200.0)));
+    assert!(!cross_overlaps(port, 0.0, (300.0, 300.0)));
+    assert!(cross_overlaps((100.0, 100.0), 0.0, (0.0, 200.0)));
+    assert!(!cross_overlaps((100.0, 100.0), 0.0, (200.0, 400.0)));
+    assert!(!cross_overlaps(port, 0.0, (f64::NAN, 100.0)));
+    assert!(!cross_overlaps(port, f64::NAN, (0.0, 200.0)));
+}
+
+#[test]
+fn scroll_xy_vertical_snap_ignores_offscreen_columns_and_always_stops() {
+    for snap_type in [ScrollSnapType::both_mandatory(), ScrollSnapType::y_mandatory()] {
+        let ax = if snap_type.snaps_x() { ScrollSnapAlign::Start } else { ScrollSnapAlign::None };
+        let col0 = vec![
+            item_xy(Some("c0_0"), 200.0, 200.0, ax, ScrollSnapAlign::Start, ScrollSnapStop::Normal),
+            item_xy(Some("c0_1"), 200.0, 200.0, ax, ScrollSnapAlign::Start, ScrollSnapStop::Normal),
+            item_xy(Some("c0_2"), 200.0, 200.0, ax, ScrollSnapAlign::Start, ScrollSnapStop::Normal),
+        ];
+        // Offscreen column 1 (x = [200, 400]) has an Always stop at y = 100 and a 2pt closer item at y = 198.
+        let col1 = vec![
+            item_xy(Some("c1_0"), 200.0, 100.0, ax, ScrollSnapAlign::Start, ScrollSnapStop::Normal),
+            item_xy(Some("c1_stop"), 200.0, 98.0, ax, ScrollSnapAlign::Start, ScrollSnapStop::Always),
+            item_xy(Some("c1_close"), 200.0, 202.0, ax, ScrollSnapAlign::Start, ScrollSnapStop::Normal),
+            item_xy(Some("c1_3"), 200.0, 200.0, ax, ScrollSnapAlign::Start, ScrollSnapStop::Normal),
+        ];
+        let s = State { kind: LayoutKind::LaneCols, vp_w: 200.0, vp_h: 200.0, snap_type, lanes: vec![col0, col1], ..State::default() };
+        let mut rt = Runtime::new(s, view, (200.0, 200.0), Env::new(true, 1.0));
+        rt.frame(0.0);
+        rt.frame(1.0 / 60.0);
+        let st = &rt.scroll.scrolls[&vp_id(&rt)];
+        assert_eq!((st.x.max, st.max), (200.0, 400.0));
+        assert_eq!(rt.state.snaps.last().cloned(), Some(Some("c0_0".into())));
+
+        // Offscreen c1_close (198) must NOT beat visible c0_1 (200); offscreen Always (100) must NOT arrest fling.
+        rt.update(|_, tx| tx.scroll_to_y("vp", 198.0));
+        run_frames(&mut rt, 2);
+        assert_eq!(off_y(&rt), 200.0, "snap_type={snap_type:?}");
+        assert_eq!(rt.state.snaps.last().cloned(), Some(Some("c0_1".into())));
+
+        rt.update(|_, tx| tx.scroll_to_y("vp", 0.0));
+        run_frames(&mut rt, 2);
+        rt.fling(100.0, 100.0, -800.0);
+        run_frames(&mut rt, 90);
+        assert_eq!(off_y(&rt), 400.0, "snap_type={snap_type:?}");
+
+        // Scroll horizontally into column 1: now column 1's y = 198 and Always at y = 100 take effect.
+        rt.update(|_, tx| tx.scroll_to_x("vp", 200.0));
+        run_frames(&mut rt, 2);
+        assert_eq!(off_x(&rt), 200.0);
+        assert_eq!(rt.state.snaps.last().cloned(), Some(Some("c1_3".into())));
+
+        rt.update(|_, tx| tx.scroll_to_y("vp", 198.0));
+        run_frames(&mut rt, 2);
+        assert_eq!(off_y(&rt), 198.0, "snap_type={snap_type:?}");
+        assert_eq!(rt.state.snaps.last().cloned(), Some(Some("c1_close".into())));
+
+        rt.update(|_, tx| tx.scroll_to_y("vp", 0.0));
+        run_frames(&mut rt, 2);
+        rt.fling(100.0, 100.0, -800.0);
+        run_frames(&mut rt, 90);
+        assert_eq!(off_y(&rt), 100.0, "snap_type={snap_type:?}");
+        assert_eq!(rt.state.snaps.last().cloned(), Some(Some("c1_stop".into())));
+    }
+}
+
+#[test]
+fn scroll_xy_horizontal_snap_ignores_offscreen_rows_and_always_stops() {
+    let row0 = vec![
+        item_xy(Some("r0_0"), 200.0, 200.0, ScrollSnapAlign::Start, ScrollSnapAlign::None, ScrollSnapStop::Normal),
+        item_xy(Some("r0_1"), 200.0, 200.0, ScrollSnapAlign::Start, ScrollSnapAlign::None, ScrollSnapStop::Normal),
+        item_xy(Some("r0_2"), 200.0, 200.0, ScrollSnapAlign::Start, ScrollSnapAlign::None, ScrollSnapStop::Normal),
+    ];
+    let row1 = vec![
+        item_xy(Some("r1_0"), 100.0, 200.0, ScrollSnapAlign::Start, ScrollSnapAlign::None, ScrollSnapStop::Normal),
+        item_xy(Some("r1_stop"), 98.0, 200.0, ScrollSnapAlign::Start, ScrollSnapAlign::None, ScrollSnapStop::Always),
+        item_xy(Some("r1_close"), 202.0, 200.0, ScrollSnapAlign::Start, ScrollSnapAlign::None, ScrollSnapStop::Normal),
+        item_xy(Some("r1_3"), 200.0, 200.0, ScrollSnapAlign::Start, ScrollSnapAlign::None, ScrollSnapStop::Normal),
+    ];
+    let s = State {
+        kind: LayoutKind::LaneRows, vp_w: 200.0, vp_h: 200.0,
+        snap_type: ScrollSnapType::x_mandatory(), lanes: vec![row0, row1], ..State::default()
+    };
+    let mut rt = Runtime::new(s, view, (200.0, 200.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+    rt.frame(1.0 / 60.0);
+    let st = &rt.scroll.scrolls[&vp_id(&rt)];
+    assert_eq!((st.x.max, st.max), (400.0, 200.0));
+
+    // At y = 0, offscreen row1's x = 198 and Always stop at x = 100 must NOT hijack row0.
+    rt.update(|_, tx| tx.scroll_to_x("vp", 198.0));
+    run_frames(&mut rt, 2);
+    assert_eq!(off_x(&rt), 200.0);
+    assert_eq!(rt.state.snaps.last().cloned(), Some(Some("r0_1".into())));
+
+    rt.update(|_, tx| tx.scroll_to_x("vp", 0.0));
+    run_frames(&mut rt, 2);
+    rt.fling_xy(100.0, 100.0, -800.0, 0.0);
+    run_frames(&mut rt, 90);
+    assert_eq!(off_x(&rt), 400.0);
+
+    // Scroll vertically to row1 (y = 200): now row1's x = 198 and Always stop at x = 100 apply.
+    rt.update(|_, tx| tx.scroll_to_y("vp", 200.0));
+    run_frames(&mut rt, 2);
+    assert_eq!(off_y(&rt), 200.0);
+
+    rt.update(|_, tx| tx.scroll_to_x("vp", 198.0));
+    run_frames(&mut rt, 2);
+    assert_eq!(off_x(&rt), 198.0);
+    assert_eq!(rt.state.snaps.last().cloned(), Some(Some("r1_close".into())));
+
+    rt.update(|_, tx| tx.scroll_to_x("vp", 0.0));
+    run_frames(&mut rt, 2);
+    rt.fling_xy(100.0, 100.0, -800.0, 0.0);
+    run_frames(&mut rt, 90);
+    assert_eq!(off_x(&rt), 100.0);
+    assert_eq!(rt.state.snaps.last().cloned(), Some(Some("r1_stop".into())));
+}
+
+#[test]
+fn scroll_xy_proximity_partial_overlap_and_directional_end_of_lane() {
+    let gap = |h| item_xy(None, 200.0, h, ScrollSnapAlign::None, ScrollSnapAlign::None, ScrollSnapStop::Normal);
+    let card = |k| item_xy(Some(k), 200.0, 200.0, ScrollSnapAlign::None, ScrollSnapAlign::Start, ScrollSnapStop::Normal);
+
+    // Proximity: offscreen col1 at y = 200 must NOT capture y = 180 when x = 0, but straddling
+    // col0/col1 at x = 100 makes col1 visible along X so y = 180 snaps to 200.
+    let prox = State {
+        kind: LayoutKind::LaneCols, vp_w: 200.0, vp_h: 200.0,
+        snap_type: ScrollSnapType::y_proximity(),
+        lanes: vec![vec![card("c0_0"), gap(200.0), card("c0_2")], vec![gap(200.0), card("c1_mid"), gap(200.0)]],
+        ..State::default()
+    };
+    let mut rt_p = Runtime::new(prox, view, (200.0, 200.0), Env::new(true, 1.0));
+    rt_p.frame(0.0);
+    rt_p.frame(1.0 / 60.0);
+
+    rt_p.update(|_, tx| tx.scroll_to_y("vp", 180.0));
+    run_frames(&mut rt_p, 2);
+    assert_eq!(off_y(&rt_p), 180.0, "offscreen col1 must not capture proximity snap");
+
+    rt_p.update(|_, tx| tx.scroll_to_x("vp", 100.0));
+    run_frames(&mut rt_p, 2);
+    rt_p.update(|_, tx| tx.scroll_to_y("vp", 180.0));
+    run_frames(&mut rt_p, 2);
+    assert_eq!(off_y(&rt_p), 200.0, "partially visible col1 participates in proximity snap");
+    assert_eq!(rt_p.state.snaps.last().cloned(), Some(Some("c1_mid".into())));
+
+    // Directional fling past col0's last visible snap point must NOT jump to deeper offscreen col1.
+    let end_lane = State {
+        kind: LayoutKind::LaneCols, vp_w: 200.0, vp_h: 200.0,
+        snap_type: ScrollSnapType::y_mandatory(),
+        lanes: vec![vec![card("c0_0"), card("c0_1"), gap(200.0)], vec![gap(400.0), card("c1_deep")]],
+        ..State::default()
+    };
+    let mut rt_e = Runtime::new(end_lane, view, (200.0, 200.0), Env::new(true, 1.0));
+    rt_e.frame(0.0);
+    rt_e.update(|_, tx| tx.scroll_to_y("vp", 200.0));
+    run_frames(&mut rt_e, 2);
+    rt_e.fling(100.0, 100.0, -800.0);
+    run_frames(&mut rt_e, 90);
+    assert_eq!(off_y(&rt_e), 200.0, "directional fling must stay on col0's last visible snap point");
 }

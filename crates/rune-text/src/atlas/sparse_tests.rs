@@ -307,3 +307,60 @@ fn set_backing_cpu_materializes_sparse_pages_and_mixed_external_writes_preserve_
     atlas.release_cpu_pages();
     assert!(!atlas.data.is_empty(), "external_data latched after non-atlas dirty edit");
 }
+
+#[test]
+fn release_masks_keeping_backing_preserves_gpu_backing_and_advances_generations() {
+    let mut atlas = Atlas::new();
+    atlas.outlines.set_support(crate::outline::Support::Drawn);
+    atlas.release_cpu_pages();
+    assert!(!atlas.outlines.set_backing(crate::outline::OutlineBacking::Gpu));
+    assert_eq!(atlas.backing(), AtlasBacking::Gpu);
+    assert_eq!(atlas.outlines.backing(), crate::outline::OutlineBacking::Gpu);
+    assert!(!atlas.has_masks());
+
+    // Populate page 0, overflow page 1, outline store, bordered slot, and resident caches.
+    assert_eq!(atlas.outlines.hint([1.0; 11]), 1);
+    atlas.outlines.drain_dirty_rects(|_, _, _, _, _| {});
+    assert_eq!(atlas.outlines.cpu_texel_bytes(), 0);
+    let (slot0, gen0) = atlas.put_bordered(8, &[7u8; 64]).expect("page 0 slot");
+    let big = atlas.put(2040, 2020, &vec![3u8; 2040 * 2020], 0, 0).expect("fills page 0");
+    assert_eq!(big.page, 0);
+    let g1 = atlas.put(16, 16, &[5u8; 256], 0, 0).expect("overflow page 1");
+    assert_eq!(g1.page, 1);
+    atlas.resident_caches.insert(1, 99);
+    assert!(atlas.has_masks());
+
+    let (resets0, clock0, outlines_gen0) =
+        (atlas.resets(), atlas.clock(), atlas.outlines.generation());
+    atlas.release_masks_keeping_backing();
+
+    assert_eq!(atlas.backing(), AtlasBacking::Gpu, "GPU sparse backing preserved");
+    assert_eq!(
+        atlas.outlines.backing(),
+        crate::outline::OutlineBacking::Gpu,
+        "GPU outline backing preserved",
+    );
+    assert!(!atlas.has_masks());
+    assert_eq!(atlas.page_count(), 1);
+    assert_eq!(atlas.page_rows(0), 0);
+    assert_eq!(atlas.glyph_entries(), 0);
+    assert_eq!(atlas.icon_entries(), 0);
+    assert!(atlas.resident_caches.is_empty());
+    assert!(atlas.resident_cache_tiles.is_empty());
+    assert_eq!(atlas.cpu_bytes(), 0);
+    assert!(atlas.data.is_empty() && atlas.data.capacity() == 0);
+    assert!(!atlas.outlines.has_records());
+    assert_eq!(atlas.outlines.cpu_texel_bytes(), 0);
+    assert_eq!(atlas.resets(), resets0 + 1);
+    assert!(atlas.clock() > clock0);
+    assert!(atlas.outlines.generation() > outlines_gen0);
+    assert!(!atlas.write_bordered(slot0, gen0, 8, &[1u8; 64]), "stale bordered slot refused");
+
+    // Re-populating after purge packs cleanly on page 0 with zero flat CPU shadow allocation.
+    let fresh = atlas.put(10, 10, &[9u8; 100], 0, 0).expect("fresh mask on page 0");
+    assert_eq!(fresh.page, 0);
+    assert!(atlas.data.is_empty() && atlas.data.capacity() == 0);
+    assert_eq!(atlas.outlines.hint([2.0; 11]), 1);
+    atlas.outlines.drain_dirty_rects(|_, _, _, _, _| {});
+    assert_eq!(atlas.outlines.cpu_texel_bytes(), 0);
+}

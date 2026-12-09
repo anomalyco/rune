@@ -693,9 +693,24 @@ impl RuntimeCore {
             let margin = f64::from(self.tree.nodes[s].scroll_edges.margin);
             let stick = self.tree.nodes[s].scroll.is_some_and(|s| s.stick_bottom);
             let growing = self.viewport_growing(s);
-            let Some(st) = self.scroll.scrolls.get_mut(&self.tree.nodes[s].id) else { continue };
-            let top = st.offset + rel_top;
-            let to = reveal::place(r.center, st.offset, top, height, viewport, margin).clamp(0.0, st.max);
+            let snap_active = self.snap_axis_active(s, false);
+            let sid = self.tree.nodes[s].id;
+            let Some((cur, max)) = self.scroll.scrolls.get(&sid).map(|st| (st.offset, st.max)) else { continue };
+            let top = cur + rel_top;
+            let raw_to = reveal::place(r.center, cur, top, height, viewport, margin).clamp(0.0, max);
+            let (to, snap_hit) = if snap_active {
+                let eff_margin = margin.min(((viewport - height) / 2.0).max(0.0));
+                let vis_lo = top + height + eff_margin - viewport;
+                let vis_hi = top - eff_margin;
+                self.resolve_snap_reveal_hit(s, false, raw_to, (vis_lo, vis_hi), max)
+            } else {
+                (raw_to, None)
+            };
+            let Some(st) = self.scroll.scrolls.get_mut(&sid) else { continue };
+            if snap_active {
+                st.snap.set_pending(false, super::snap::PendingSnap::None);
+                st.snap.set_target(false, snap_hit.map(|hit| hit.id), snap_hit.map(|hit| hit.offset));
+            }
             // A `Tx::scroll_center` glide follows its target once the target moves.
             if let ScrollMode::Glide { v, to: aim, direct, .. } = st.mode {
                 if aim.offset().is_none_or(|g| (to - g).abs() >= 1.0 / 64.0) {

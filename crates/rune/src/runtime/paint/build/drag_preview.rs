@@ -128,7 +128,7 @@ fn clone_visual_node(old: &Node, id: NodeId, parent: Option<usize>, local: MRect
         vis: old.vis.clone(), hover_within: None,
         target, local, inset: old.inset, motion: Spring::NONE, taffy: old.taffy, epoch: old.epoch,
         flags: node_flags, parent_idx: types::ParentIdx::from_option(parent), role_tag: crate::el::RoleTag::GROUP,
-        vis_flags: old.vis_flags, inert: true, selection_off: true,
+        vis_flags: old.vis_flags, hidden: old.hidden, inert: true, selection_off: true,
         flow: old.flow,
     }
 }

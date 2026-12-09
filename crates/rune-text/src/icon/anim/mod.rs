@@ -140,6 +140,9 @@ impl AnimatedIcons {
     #[inline]
     pub(crate) fn has_any(&self) -> bool { self.has_any }
 
+    #[inline]
+    pub(crate) fn has_slots(&self) -> bool { !self.slots.is_empty() }
+
     /// Frees cached double-buffered atlas slots and coverage buffers while keeping compiled plans.
     pub(crate) fn release_slots(&mut self) {
         (self.slots, self.cov_bytes) = (FxMap::default(), 0);

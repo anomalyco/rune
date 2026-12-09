@@ -810,7 +810,7 @@ fn pinned_image_fast_and_pinned_image_match_uber_shader_pixels() {
         );
 
         // Reference draw: monolithic uber pipeline only (`pinned = empty`).
-        renderer.pinned_building = None;
+        renderer.pinned_building.cancel_and_join();
         renderer.pinned = Some(Vec::new());
         renderer.prepare(device, queue, &mut text.atlas, &instances, (w, h));
         assert_eq!(

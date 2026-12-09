@@ -295,6 +295,21 @@ pub fn set_edr_metadata(surface: &wgpu::Surface<'_>, metadata: Option<EdrMetadat
     surface::set_edr_metadata(surface, metadata.as_ref())
 }
 
+/// Registers or clears a wake callback invoked off the main thread once a contended in-flight
+/// frame on `surface` finishes and retires its drawable back to `CAMetalLayer`.
+///
+/// Returns `true` when `surface` belongs to Rune's native Metal backend, and `false` otherwise.
+pub fn set_frame_slot_wake(
+    surface: &wgpu::Surface<'_>,
+    wake: Option<std::sync::Arc<dyn Fn() + Send + Sync>>,
+) -> bool {
+    let Some(metal) = surface.as_custom::<surface::MetalSurface>() else {
+        return false;
+    };
+    metal.set_pace_wake(wake.map(submit::PaceWake::new));
+    true
+}
+
 /// The CAMetalLayer a surface of this backend presents into.
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 pub(crate) fn layer<'s>(surface: &'s wgpu::Surface<'_>) -> Option<&'s objc2::runtime::AnyObject> {

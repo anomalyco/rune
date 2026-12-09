@@ -49,6 +49,18 @@ impl RuntimeCore {
             self.queue_pointer_move_hits(x, y, top);
         }
         self.refresh_hover(x, y);
+        if drag_move && !self.pointer.is_touch_input() && self.pointer.gesture_arena.has_mouse_contact() {
+            let now = self.input_clock();
+            if self.arena_pointer_move(
+                app,
+                crate::runtime::input::arena::MOUSE_CONTACT_ID,
+                (x, y),
+                now,
+                false,
+            ) {
+                return;
+            }
+        }
         if drag_move {
             self.host.titlebar.move_pointer(x, y);
             if crate::app_drag::is_globally_active() {
@@ -186,6 +198,7 @@ impl RuntimeCore {
             || (!prev_edge && self.edit.selectable.edge.running())
             || (!prev_drag_edge && self.scroll.drag_edge.running())
             || (!prev_autoscroll && self.pointer.autoscroll_armed())
+            || self.has_due_scroll_snap()
             || crate::app_drag::is_globally_active()
             || self.interaction_changes()
             || self.help_changes()
@@ -225,6 +238,7 @@ impl RuntimeCore {
             || self.pointer.autoscroll_armed()
             || self.pointer.touch_hold_deadline().is_some()
             || self.pointer.long_press.is_active()
+            || self.pointer.gesture_arena.is_active()
             || self.dragging_files()
             || !self.pointer.app_drag.is_idle()
             || self.pointer.app_drag.has_hover()

@@ -42,7 +42,7 @@ impl RuntimeCore {
         };
         // A native subview composites above CAMetalLayer, so omit draws for unmounting/exiting
         // subtrees (including dismissed modals) and nodes covered by an active modal.
-        if self.subtree_exiting(i) || !self.modal_member(i) {
+        if self.tree.nodes[i].hidden || self.subtree_exiting(i) || !self.modal_member(i) {
             return;
         }
         let n = &self.tree.nodes[i];

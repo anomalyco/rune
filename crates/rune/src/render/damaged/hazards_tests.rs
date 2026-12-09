@@ -48,6 +48,8 @@ fn sample_blur_at(at: u32, rect_bounds: [i32; 4], bounds: [i32; 4], sigma: f32) 
         prepared: true,
         is_root: true,
         enclosing: None,
+        cache_eligible: false,
+        pyramid_cached: false,
     }
 }
 
@@ -119,8 +121,7 @@ fn check_hazards_allows_strictly_disjoint_blur_and_turned_blurred_layers() {
         blurs: blurs.clone(),
         layers: layers.entries.clone(),
         srgb_blend: true,
-        fade_stops: [0; 2],
-        prefix: Vec::new(),
+        ..Default::default()
     };
     // Exactly outside every padded bound (including in the gap between local and rotated bounds).
     let disjoint = [[127, 0, 160, 40], [80, 150, 160, 182], [221, 150, 260, 182]];
@@ -134,10 +135,8 @@ fn check_hazards_rejects_touching_overlapping_shader_non_finite_and_viewport_mis
     let empty_layers = LayerHazards::default();
     let prev_blur = RetainedHazards {
         blurs: blurs.clone(),
-        layers: Vec::new(),
         srgb_blend: true,
-        fade_stops: [0; 2],
-        prefix: Vec::new(),
+        ..Default::default()
     };
     // Touches raw plan_region edge x=126 (inside +1 px bilinear pad [13..127)).
     assert_eq!(
@@ -180,7 +179,7 @@ fn check_hazards_rejects_added_removed_moved_or_modified_blur_and_layer() {
     let disjoint = [[260, 100, 290, 120]];
     let blur_a = sample_blur([10, 10, 80, 60], 8.0);
     let empty_prev = RetainedHazards { srgb_blend: true, ..Default::default() };
-    let blur_prev = RetainedHazards { blurs: vec![blur_a.clone()], layers: Vec::new(), srgb_blend: true, fade_stops: [0; 2], prefix: Vec::new() };
+    let blur_prev = RetainedHazards { blurs: vec![blur_a.clone()], srgb_blend: true, ..Default::default() };
     let empty_layers = LayerHazards::default();
 
     // Blur added / removed / moved / sigma changed / prepared flipped / enclosing changed.
@@ -202,13 +201,13 @@ fn check_hazards_rejects_added_removed_moved_or_modified_blur_and_layer() {
     assert_eq!(check_hazards_for_rects(Some(&blur_prev), &[blur_a.clone()], &empty_layers, &disjoint, fade_mode, BlurPrefix::NONE), Ok(()));
     let mut faded = blur_a;
     faded.has_fade = true;
-    let faded_prev = RetainedHazards { blurs: vec![faded.clone()], layers: Vec::new(), srgb_blend: true, fade_stops: [0; 2], prefix: Vec::new() };
+    let faded_prev = RetainedHazards { blurs: vec![faded.clone()], srgb_blend: true, ..Default::default() };
     assert_eq!(check_hazards_for_rects(Some(&faded_prev), &[faded], &empty_layers, &disjoint, fade_mode, BlurPrefix::NONE), Err("backdrop blur"));
 
     // Layer added / removed / rotated / content hash changed / cached texture swapped.
     let layer_a = sample_layer([10, 10, 50, 50], [10, 10, 50, 50], 4.0, None);
     let layer_haz = |l: LayerHazard| LayerHazards { entries: vec![l], scopes: vec![(0, 2)], ..Default::default() };
-    let layer_prev = RetainedHazards { blurs: Vec::new(), layers: vec![layer_a.clone()], srgb_blend: true, fade_stops: [0; 2], prefix: Vec::new() };
+    let layer_prev = RetainedHazards { layers: vec![layer_a.clone()], srgb_blend: true, ..Default::default() };
     assert_eq!(check_hazards_for_rects(Some(&empty_prev), &[], &layer_haz(layer_a.clone()), &disjoint, mode_ok(), BlurPrefix::NONE), Err("layer"));
     assert_eq!(check_hazards_for_rects(Some(&layer_prev), &[], &empty_layers, &disjoint, mode_ok(), BlurPrefix::NONE), Err("layer"));
     let mut edited_child = layer_a.clone();
@@ -218,7 +217,7 @@ fn check_hazards_rejects_added_removed_moved_or_modified_blur_and_layer() {
     cached_a.content = LayerContentSig::Cached { target_identity: 1, cache: Some((10, 20)), content_size: [40, 40] };
     let mut cached_b = cached_a.clone();
     cached_b.content = LayerContentSig::Cached { target_identity: 2, cache: Some((10, 20)), content_size: [40, 40] };
-    let cached_prev = RetainedHazards { blurs: Vec::new(), layers: vec![cached_a], srgb_blend: true, fade_stops: [0; 2], prefix: Vec::new() };
+    let cached_prev = RetainedHazards { layers: vec![cached_a], srgb_blend: true, ..Default::default() };
     assert_eq!(check_hazards_for_rects(Some(&cached_prev), &[], &layer_haz(cached_b), &disjoint, mode_ok(), BlurPrefix::NONE), Err("layer"));
     // Unrelated shift in `scopes` (instance index moved) does NOT invalidate an unchanged layer.
     let shifted_scope = LayerHazards { entries: vec![layer_a], scopes: vec![(10, 12)], ..Default::default() };
@@ -230,7 +229,7 @@ fn check_hazards_rejects_cascading_overlapping_blurs_when_either_intersects_dirt
     let blur_a = sample_blur([13, 5, 117, 99], 8.0);
     let blur_b = sample_blur([73, 5, 177, 99], 8.0);
     let blurs = vec![blur_a.clone(), blur_b.clone()];
-    let prev = RetainedHazards { blurs: blurs.clone(), layers: Vec::new(), srgb_blend: true, fade_stops: [0; 2], prefix: Vec::new() };
+    let prev = RetainedHazards { blurs: blurs.clone(), srgb_blend: true, ..Default::default() };
     let empty_layers = LayerHazards::default();
 
     // Dirty rect strictly outside both A and B stays partial.
@@ -924,21 +923,25 @@ fn gpu_partial_damage_caret_painter_order_within_backdrop_blur_reach() {
     assert_eq!(db2, Err("backdrop blur"));
     assert_eq!(pb2, render_fresh(&gpu, atlas, &b2, clear, size));
 
-    // 3. Caret painted AFTER blur directly overlapping blur.rect (or its +1 px AA border) aborts.
+    // 3. Caret painted AFTER a single-batch root blur overlapping blur.rect (or its +1 px AA border)
+    //    reuses the cached pyramid on partial damage with 0 blur passes and bit-for-bit parity.
     for (overlap_rect, overlap_dirty) in [
         ([60.0, 30.0, 2.0, 16.0], [[58u32, 28, 6, 20]]),
         ([60.0, 56.0, 2.0, 12.0], [[58u32, 56, 6, 14]]),
     ] {
         let mut s = scene_after(white, false);
+        s[5] = rect_inst(overlap_rect, white);
         let mut r = Renderer::new(&gpu.device, OFFSCREEN_FORMAT);
-        for _ in 0..2 { assert_eq!(render_armed_scene(&gpu, &mut r, atlas, &s, Some(&caret_dirty), clear, size).1, Ok(KeptDraw::Whole)); }
+        for _ in 0..2 { assert_eq!(render_armed_scene(&gpu, &mut r, atlas, &s, Some(&overlap_dirty), clear, size).1, Ok(KeptDraw::Whole)); }
+        let passes_before = r.backdrop_blur_encoded_passes();
         s[5] = rect_inst(overlap_rect, dim);
         let (po, do_res) = render_armed_scene(&gpu, &mut r, atlas, &s, Some(&overlap_dirty), clear, size);
-        assert_eq!(do_res, Err("backdrop blur"));
+        assert_eq!(do_res, Ok(KeptDraw::Partial));
+        assert_eq!(r.backdrop_blur_encoded_passes(), passes_before);
         assert_eq!(po, render_fresh(&gpu, atlas, &s, clear, size));
     }
 
-    // 4. arm_loop parity: caret after blur in 3σ halo stays Partial; overlapping blur.rect aborts.
+    // 4. arm_loop parity: caret after single-batch root blur stays Partial in both halo and blur.rect.
     #[cfg(not(target_arch = "wasm32"))]
     {
         let mut r = Renderer::new(&gpu.device, OFFSCREEN_FORMAT);
@@ -954,8 +957,14 @@ fn gpu_partial_damage_caret_painter_order_within_backdrop_blur_reach() {
         let (pl, dl) = render_armed_scene(&gpu, &mut r, atlas, &insts, None, clear, size);
         assert_eq!(dl, Ok(KeptDraw::Partial));
         assert_eq!(pl, render_fresh(&gpu, atlas, &insts, clear, size));
+        let passes_before = r.backdrop_blur_encoded_passes();
         let mut on_glass = insts.clone();
         on_glass[caret_idx as usize].rect = [60.0, 30.0, 2.0, 16.0];
-        assert_eq!(r.arm_loop(&gpu.device, &gpu.queue, 1, &on_glass, &[caret_idx], clear, size, OFFSCREEN_FORMAT, true), Err("backdrop blur"));
+        assert!(r.arm_loop(&gpu.device, &gpu.queue, 1, &on_glass, &[caret_idx], clear, size, OFFSCREEN_FORMAT, true).is_ok());
+        r.next_instances(1, Some(vec![caret_idx]), &on_glass);
+        let (pg, dg) = render_armed_scene(&gpu, &mut r, atlas, &on_glass, None, clear, size);
+        assert_eq!(dg, Ok(KeptDraw::Partial));
+        assert_eq!(r.backdrop_blur_encoded_passes(), passes_before);
+        assert_eq!(pg, render_fresh(&gpu, atlas, &on_glass, clear, size));
     }
 }

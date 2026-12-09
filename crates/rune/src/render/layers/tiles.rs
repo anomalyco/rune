@@ -1,7 +1,8 @@
-//! Viewport-culled tiled backing for oversized [`El::cache`](crate::El::cache) layers.
+//! Viewport-culled tiled backing for oversized or over-budget [`El::cache`](crate::El::cache) layers.
 //!
 //! When an eligible cached layer exceeds `MAX_CACHE_DIM` (or the device's `max_texture_dimension_2d`)
-//! on either axis, it is partitioned in layer-local device pixels into disjoint `512×512` tiles
+//! on either axis, or its monolithic bucket exceeds the remaining monolithic byte budget, it is
+//! partitioned in layer-local device pixels into disjoint `512×512` tiles
 //! (with edge tiles rounded up to 64-pixel buckets). Only tiles intersecting the visible clip and
 //! viewport are allocated and rasterized; scrolled-away tiles stay in a shared LRU retained pool
 //! bounded strictly by `Layers::cache_budget` and `MAX_RETAINED_TARGETS`.
@@ -11,11 +12,13 @@
 //! tile), so group opacity, rounded clips, and soft fades match a monolithic target bit-for-bit.
 
 use std::collections::HashMap;
+use std::ops::Range;
 
-use super::{Renderer, Target};
+use super::plan::{Layer, Planned, bucket_of, rect_of};
+use super::{Layers, MAX_RETAINED_TARGETS, Renderer, Target};
+use crate::render::{Blend, Instance, Kind};
 
 mod gpu;
-#[cfg(test)]
 use gpu::scope_is_tileable;
 
 #[cfg(test)]
@@ -353,6 +356,9 @@ pub(super) struct ActiveTile {
     pub(super) key: TileKey,
     pub(super) rect: [f32; 4],
     pub(super) needs_render: bool,
+    /// Sorted, disjoint, coalesced drawable instance runs conservatively intersecting `rect`.
+    /// Populated only for dirty tiles (`needs_render == true`).
+    pub(super) visible_runs: Vec<Range<u32>>,
     pub(super) target: Target,
 }
 
@@ -381,6 +387,10 @@ pub(super) struct TiledLayers {
     pub(super) active: Vec<ActiveTiledLayer>,
     pub(super) retained: Vec<RetainedTile>,
     pub(super) by_layer: Vec<Option<usize>>,
+    #[cfg(test)]
+    pub(super) drawn_instances: std::sync::atomic::AtomicU64,
+    #[cfg(test)]
+    pub(super) disable_spatial_cull: bool,
 }
 
 impl TiledLayers {
@@ -502,4 +512,549 @@ pub(super) struct TiledFramePlan {
     pub(super) accepted: Vec<TiledCandidate>,
     pub(super) rejected_nodes: Vec<u64>,
     pub(super) reserved_bytes: u64,
+}
+
+fn has_ancestor(mut parent: Option<usize>, plan: &[Layer], pred: impl Fn(usize) -> bool) -> bool {
+    while let Some(p) = parent {
+        if pred(p) {
+            return true;
+        }
+        parent = plan[p].parent;
+    }
+    false
+}
+
+impl Layers {
+    /// Drops any retained monolithic targets belonging to a `node` that is now backed by tiles,
+    /// parking smaller textures into `spare` so tile allocations can reuse them or reclaim VRAM
+    /// before `Planner::decide_with_target_cap` and `commit_tiled_layers` run.
+    pub(in crate::render::layers) fn drop_monolithic_for_tiled(
+        &mut self,
+        accepted: &[TiledCandidate],
+        spare_cap: u64,
+    ) {
+        if accepted.is_empty() || self.retained.is_empty() {
+            return;
+        }
+        let mut idx = 0;
+        while idx < self.retained.len() {
+            let is_tiled = self.retained[idx]
+                .cache
+                .is_some_and(|(n, _)| accepted.iter().any(|c| c.node == n));
+            if is_tiled {
+                let evicted = self.retained.swap_remove(idx);
+                self.park(evicted, spare_cap);
+            } else {
+                idx += 1;
+            }
+        }
+    }
+}
+
+impl Renderer {
+    fn count_accepted_tile_targets(&self, accepted: &[TiledCandidate]) -> usize {
+        let mut total = 0usize;
+        for cand in accepted {
+            if cand.has_contents {
+                total = total.saturating_add(cand.grid.visible_count());
+            } else {
+                for tp in cand.grid.visible_tiles() {
+                    let key = TileKey { node: cand.node, sig: cand.sig, col: tp.col, row: tp.row };
+                    let want = [tp.rect[2], tp.rect[3]];
+                    if self.layers.tiled.retained.iter().any(|rt| {
+                        rt.key == key
+                            && rt.tile_size == cand.grid.tile_size
+                            && rt.layer_size == cand.grid.layer_size
+                            && rt.target.content_size == want
+                    }) {
+                        total = total.saturating_add(1);
+                    }
+                }
+            }
+        }
+        total
+    }
+
+    /// Routes `Planned::Inline` `El::cache` layers with `bucket <= max_dim` into `out` when their
+    /// monolithic bucket exceeds the remaining monolithic byte budget (excluding already-resident
+    /// monolithic hits) or when an elided scope (`begin + 1 == end`) has resident tiles waiting in
+    /// `self.layers.tiled.retained`.
+    ///
+    /// Returns the total retained-target slots reserved across all accepted tiled layers (both
+    /// oversized and over-budget). Zero allocations on the common path when cumulative `<= max_dim`
+    /// cache demand stays within `cache_budget` and no elided scope has resident tiles.
+    pub(in crate::render::layers) fn plan_over_budget_tiled_layers(
+        &self,
+        out: &mut TiledFramePlan,
+        isolate: bool,
+        max_dim: u32,
+        bpp: u64,
+    ) -> usize {
+        if !isolate || bpp == 0 {
+            return 0;
+        }
+        let Some(tile_size) = TileGrid::effective_tile_size(max_dim) else {
+            return 0;
+        };
+        let oversized_targets = if out.accepted.is_empty() {
+            0
+        } else {
+            self.count_accepted_tile_targets(&out.accepted)
+        };
+        let reserved_oversized = if oversized_targets == 0 {
+            0
+        } else {
+            let mono_hits = self
+                .layers
+                .plan
+                .iter()
+                .filter(|l| {
+                    let r = rect_of(l.edges);
+                    r[2] > 0.0
+                        && r[3] > 0.0
+                        && l.planned == Planned::Inline
+                        && l.cache
+                            .is_some_and(|key| self.layers.retained.iter().any(|t| t.cache == Some(key)))
+                })
+                .count();
+            oversized_targets.min(MAX_RETAINED_TARGETS.saturating_sub(mono_hits))
+        };
+        let budget = self.layers.cache_budget;
+        let has_retained_tiles = !self.layers.tiled.retained.is_empty();
+
+        // Fast zero-allocation precheck: skip full planning when every `<= max_dim` cached layer
+        // fits inside `budget` alongside already-reserved oversized tiles and no elided scope needs
+        // warm tiles from `self.layers.tiled.retained`.
+        let mut est_bytes = out.reserved_bytes;
+        let mut needs_pass = false;
+        for l in &self.layers.plan {
+            if l.planned != Planned::Inline {
+                continue;
+            }
+            let Some((node, sig)) = l.cache else { continue };
+            let (bucket, w, h) = bucket_of(rect_of(l.edges));
+            if w == 0 || h == 0 || bucket[0] > max_dim || bucket[1] > max_dim {
+                continue;
+            }
+            let hit_bytes = self
+                .layers
+                .retained
+                .iter()
+                .find(|t| t.cache == Some((node, sig)))
+                .map_or(0, Self::target_bytes);
+            let has_contents = l.begin + 1 < l.end;
+            if !has_contents {
+                if hit_bytes > 0 {
+                    est_bytes = est_bytes.saturating_add(hit_bytes);
+                    if est_bytes > budget {
+                        needs_pass = true;
+                        break;
+                    }
+                    continue;
+                }
+                if has_retained_tiles
+                    && self.layers.tiled.retained.iter().any(|rt| rt.key.node == node && rt.key.sig == sig)
+                {
+                    needs_pass = true;
+                    break;
+                }
+                continue;
+            }
+            let needed = u64::from(bucket[0]) * u64::from(bucket[1]) * bpp;
+            est_bytes = est_bytes.saturating_add(if hit_bytes > 0 { hit_bytes } else { needed });
+            if est_bytes > budget {
+                needs_pass = true;
+                break;
+            }
+        }
+        if !needs_pass {
+            return reserved_oversized;
+        }
+
+        let retained_info: Vec<RetainedTileInfo> = self
+            .layers
+            .tiled
+            .retained
+            .iter()
+            .map(|rt| RetainedTileInfo {
+                key: rt.key,
+                tile_size: rt.tile_size,
+                layer_size: rt.layer_size,
+                content_size: [rt.target.content_size[0] as u32, rt.target.content_size[1] as u32],
+                bytes: Self::target_bytes(&rt.target),
+            })
+            .collect();
+
+        // Mirror `Planner::decide_with_target_cap` Pass 1: reserve capacity for resident monolithic
+        // hits first so already-resident monolithic caches never thrash or get routed to tiling.
+        let mono_budget = budget.saturating_sub(out.reserved_bytes);
+        let mono_target_limit = MAX_RETAINED_TARGETS.saturating_sub(reserved_oversized);
+        let mut mono_active = 0u64;
+        let mut mono_active_caches = 0usize;
+        let mut mono_claimed = vec![false; self.layers.plan.len()];
+        let mut retained_taken = vec![false; self.layers.retained.len()];
+        for (index, l) in self.layers.plan.iter().enumerate() {
+            let r = rect_of(l.edges);
+            if r[2] == 0.0 || r[3] == 0.0 || l.planned != Planned::Inline {
+                continue;
+            }
+            if out.accepted.iter().any(|c| c.layer_index == index) {
+                continue;
+            }
+            let Some(key) = l.cache else { continue };
+            let Some(at) = self
+                .layers
+                .retained
+                .iter()
+                .enumerate()
+                .position(|(ri, t)| !retained_taken[ri] && t.cache == Some(key))
+            else {
+                continue;
+            };
+            let tb = Self::target_bytes(&self.layers.retained[at]);
+            let over = mono_active.saturating_add(tb) > mono_budget
+                || mono_active_caches >= mono_target_limit;
+            // Match `Planner::decide_with_target_cap`: a hit with contents yields when over budget;
+            // an elided hit (`begin + 1 == end`) borrows its resident monolithic texture to avoid
+            // a 1-frame blank flash.
+            if over && l.begin + 1 < l.end {
+                continue;
+            }
+            retained_taken[at] = true;
+            mono_claimed[index] = true;
+            if !over {
+                mono_active = mono_active.saturating_add(tb);
+                mono_active_caches += 1;
+            }
+        }
+
+        let mut used_bytes = out.reserved_bytes.saturating_add(mono_active);
+        let mut used_count = oversized_targets.saturating_add(mono_active_caches);
+        let mut reserved_targets = reserved_oversized;
+        let mut skipped = vec![false; self.layers.plan.len()];
+
+        // Mirror `Planner::decide_with_target_cap` Pass 2: cold monolithic layers that fit keep
+        // monolithic backing and reserve their bytes; `<= max_dim` layers that exceed the remaining
+        // monolithic byte budget (or elided layers with resident tiles) route to tiling.
+        for (index, l) in self.layers.plan.iter().enumerate() {
+            if mono_claimed[index] || out.accepted.iter().any(|c| c.layer_index == index) {
+                continue;
+            }
+            let r = rect_of(l.edges);
+            let parent_blocked = has_ancestor(l.parent, &self.layers.plan, |p| {
+                skipped[p] || mono_claimed[p] || out.accepted.iter().any(|c| c.layer_index == p)
+            });
+            if l.planned == Planned::Hidden || r[2] == 0.0 || r[3] == 0.0 || parent_blocked {
+                skipped[index] = true;
+                continue;
+            }
+            if l.planned != Planned::Inline {
+                continue;
+            }
+            let Some((node, sig)) = l.cache else { continue };
+            let (bucket, w, h) = bucket_of(r);
+            if w == 0 || h == 0 {
+                skipped[index] = true;
+                continue;
+            }
+            if bucket[0] > max_dim || bucket[1] > max_dim {
+                continue;
+            }
+            let has_contents = l.begin + 1 < l.end;
+            let needed = u64::from(bucket[0]) * u64::from(bucket[1]) * bpp;
+            let rem_bytes = budget.saturating_sub(used_bytes);
+            let rem_targets = MAX_RETAINED_TARGETS.saturating_sub(used_count);
+
+            if has_contents && needed <= rem_bytes && rem_targets > 0 {
+                used_bytes = used_bytes.saturating_add(needed);
+                used_count = used_count.saturating_add(1);
+                continue;
+            }
+
+            if !has_contents {
+                let has_warm_tiles =
+                    retained_info.iter().any(|r| r.key.node == node && r.key.sig == sig);
+                if !has_warm_tiles {
+                    continue;
+                }
+            } else if needed <= rem_bytes {
+                // Only `rem_targets == 0` blocked monolithic admission; cold tiling cannot allocate.
+                if retained_info.iter().any(|r| r.key.node == node) {
+                    out.rejected_nodes.push(node);
+                }
+                continue;
+            }
+
+            if out.accepted.iter().any(|c| c.node == node) {
+                continue;
+            }
+            let plain = l.blur == 0.0
+                && l.shader.is_none()
+                && l.mask.is_none()
+                && l.motion_blur.is_none()
+                && l.turn.is_none()
+                && !l.free
+                && l.blend == Blend::SourceOver
+                && l.blend_mode.is_normal();
+            let grid = if plain
+                && scope_is_tileable(index, &self.layers.plan, &self.effects, self.surfaces.as_ref())
+            {
+                TileGrid::compute(l.edges, l.vis, tile_size)
+            } else {
+                None
+            };
+            let Some(grid) = grid else {
+                if retained_info.iter().any(|r| r.key.node == node) {
+                    out.rejected_nodes.push(node);
+                }
+                continue;
+            };
+            match evaluate_tile_admission(
+                node,
+                sig,
+                &grid,
+                has_contents,
+                bpp,
+                &retained_info,
+                rem_bytes,
+                rem_targets,
+            ) {
+                TileAdmission::Admit { bytes, target_count, complete, .. } => {
+                    used_bytes = used_bytes.saturating_add(bytes);
+                    used_count = used_count.saturating_add(target_count);
+                    out.reserved_bytes = out.reserved_bytes.saturating_add(bytes.min(rem_bytes));
+                    reserved_targets = reserved_targets.saturating_add(target_count.min(rem_targets));
+                    out.accepted.push(TiledCandidate {
+                        layer_index: index,
+                        node,
+                        sig,
+                        grid,
+                        has_contents,
+                        complete,
+                    });
+                }
+                TileAdmission::Fallback => {
+                    if retained_info.iter().any(|r| r.key.node == node) {
+                        out.rejected_nodes.push(node);
+                    }
+                }
+            }
+        }
+        reserved_targets
+    }
+}
+
+/// Extra conservative device-pixel padding added around [`Instance::damage_quad_bounds`] and
+/// [`Instance::clip`] when culling instances per dirty tile. Absorbs CPU-vs-GPU trig rounding on
+/// rotated glyphs (matching [`Instance::pixel_bounds`]'s 1 px pad), `base_vs` float-order
+/// differences, and the 0.5 px clip anti-aliasing ramp.
+const TILE_CULL_PAD: f32 = 1.0;
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) enum TileBounds {
+    /// Conservative world-space AABB `[x0, y0, x1, y1]` (finite, `x0 < x1`, `y0 < y1`).
+    Box([f32; 4]),
+    /// Clipped-away or empty bounds: contributes zero pixels to any tile.
+    Empty,
+    /// Unknown/unbounded kind or non-finite bounds: must conservatively draw in every dirty tile.
+    Unbounded,
+}
+
+/// Computes conservative world-space bounds for a non-scope [`Instance`] inside a tiled layer.
+///
+/// Uses [`Instance::damage_quad_bounds`] (covering drop-shadow `3σ + 1` blur bleed, soft edges,
+/// borders, banded quads, and rotated glyphs) padded by [`TILE_CULL_PAD`] and intersected with
+/// finite `inst.clip` (also padded by [`TILE_CULL_PAD`]). Returns [`TileBounds::Unbounded`] for
+/// any unknown/unbounded kind or non-finite coordinate so no visible pixel is ever dropped.
+#[inline]
+pub(super) fn instance_tile_bounds(inst: &Instance) -> TileBounds {
+    let Some((x0, y0, x1, y1)) = inst.damage_quad_bounds() else {
+        return TileBounds::Unbounded;
+    };
+    if !(x0.is_finite() && y0.is_finite() && x1.is_finite() && y1.is_finite()) {
+        return TileBounds::Unbounded;
+    }
+    let mut bx0 = x0.min(x1) - TILE_CULL_PAD;
+    let mut by0 = y0.min(y1) - TILE_CULL_PAD;
+    let mut bx1 = x0.max(x1) + TILE_CULL_PAD;
+    let mut by1 = y0.max(y1) + TILE_CULL_PAD;
+    if !(bx0.is_finite() && by0.is_finite() && bx1.is_finite() && by1.is_finite()) {
+        return TileBounds::Unbounded;
+    }
+    let c = inst.clip;
+    if c[0].is_finite() && c[1].is_finite() && c[2].is_finite() && c[3].is_finite() {
+        let cx0 = c[0] - TILE_CULL_PAD;
+        let cy0 = c[1] - TILE_CULL_PAD;
+        let cx1 = c[2] + TILE_CULL_PAD;
+        let cy1 = c[3] + TILE_CULL_PAD;
+        if cx0.is_finite() && cy0.is_finite() && cx1.is_finite() && cy1.is_finite() {
+            bx0 = bx0.max(cx0);
+            by0 = by0.max(cy0);
+            bx1 = bx1.min(cx1);
+            by1 = by1.min(cy1);
+        }
+    }
+    if bx1 <= bx0 || by1 <= by0 {
+        TileBounds::Empty
+    } else {
+        TileBounds::Box([bx0, by0, bx1, by1])
+    }
+}
+
+#[inline]
+pub(super) fn push_run_index(runs: &mut Vec<Range<u32>>, idx: u32) {
+    if let Some(last) = runs.last_mut()
+        && last.end == idx
+    {
+        last.end = idx + 1;
+    } else {
+        runs.push(idx..idx + 1);
+    }
+}
+
+/// Returns `true` when sorted, disjoint `runs` contains at least one instance index in `range`.
+#[inline]
+pub(super) fn has_visible_in_range(runs: &[Range<u32>], range: &Range<u32>) -> bool {
+    if range.is_empty() || runs.is_empty() {
+        return false;
+    }
+    let first = runs.partition_point(|r| r.end <= range.start);
+    runs.get(first).is_some_and(|r| r.start < range.end)
+}
+
+/// Visits every drawable instance index in `plan[layer_index]`'s interior (`begin + 1..end`) and
+/// invokes `emit(dirty_idx, inst_idx)` for each dirty tile in `dirty_coords` whose bounds it
+/// conservatively intersects, in a single `O(N)` pass preserving painter order.
+///
+/// Scope markers (`Kind::Layer` / `Kind::LayerEnd`) and non-inline (`Planned::Hidden`) nested
+/// sublayers are omitted because `draw_tile_range` drives the inline scissor stack from `plan`
+/// and submits only primitive subranges between markers.
+pub(super) fn visit_dirty_tile_instances(
+    instances: &[Instance],
+    plan: &[Layer],
+    layer_index: usize,
+    grid: &TileGrid,
+    dirty_coords: &[(u32, u32)],
+    mut emit: impl FnMut(usize, u32),
+) {
+    let l = plan[layer_index];
+    let range_start = l.begin.saturating_add(1);
+    let range_end = l.end.min(instances.len() as u32);
+    if range_start >= range_end || dirty_coords.is_empty() {
+        return;
+    }
+    let vc = grid.col_end.saturating_sub(grid.col_start) as usize;
+    let vr = grid.row_end.saturating_sub(grid.row_start) as usize;
+    let grid_cells = vc.saturating_mul(vr);
+    if grid_cells == 0 {
+        return;
+    }
+    if grid_cells > MAX_VISIBLE_TILES_PER_LAYER {
+        for idx in range_start..range_end {
+            if !matches!(instances[idx as usize].kind(), Some(Kind::Layer | Kind::LayerEnd)) {
+                for d in 0..dirty_coords.len() {
+                    emit(d, idx);
+                }
+            }
+        }
+        return;
+    }
+
+    let mut cell_to_dirty = [u16::MAX; MAX_VISIBLE_TILES_PER_LAYER];
+    let mut active_dirty = [0u16; MAX_VISIBLE_TILES_PER_LAYER];
+    let mut active_count = 0usize;
+    for (dirty_idx, &(col, row)) in dirty_coords.iter().enumerate() {
+        let Some(dc) = col.checked_sub(grid.col_start) else { continue };
+        let Some(dr) = row.checked_sub(grid.row_start) else { continue };
+        if (dc as usize) < vc && (dr as usize) < vr && active_count < active_dirty.len() {
+            let cell = (dr as usize) * vc + (dc as usize);
+            cell_to_dirty[cell] = dirty_idx as u16;
+            active_dirty[active_count] = dirty_idx as u16;
+            active_count += 1;
+        }
+    }
+    if active_count == 0 {
+        return;
+    }
+
+    let ts = grid.tile_size;
+    let ts_f = ts as f32;
+    let [ox, oy] = grid.origin;
+    let max_local_x = (grid.col_end * ts).min(grid.layer_size[0]) as f32;
+    let max_local_y = (grid.row_end * ts).min(grid.layer_size[1]) as f32;
+    let vis_min_x = ox + (grid.col_start * ts) as f32;
+    let vis_max_x = ox + max_local_x;
+    let vis_min_y = oy + (grid.row_start * ts) as f32;
+    let vis_max_y = oy + max_local_y;
+
+    let mut plan_idx = layer_index + 1;
+    let mut idx = range_start;
+    while idx < range_end {
+        while plan_idx < plan.len() && plan[plan_idx].begin < idx {
+            plan_idx += 1;
+        }
+        if let Some(child) = plan.get(plan_idx)
+            && child.begin == idx
+        {
+            plan_idx += 1;
+            if child.planned != Planned::Inline {
+                idx = child.end.saturating_add(1).min(range_end);
+                continue;
+            }
+            idx += 1;
+            continue;
+        }
+        let inst = &instances[idx as usize];
+        if matches!(inst.kind(), Some(Kind::Layer | Kind::LayerEnd)) {
+            idx += 1;
+            continue;
+        }
+        match instance_tile_bounds(inst) {
+            TileBounds::Empty => {}
+            TileBounds::Unbounded => {
+                for &d in &active_dirty[..active_count] {
+                    emit(d as usize, idx);
+                }
+            }
+            TileBounds::Box([bx0, by0, bx1, by1]) => {
+                if bx1 > vis_min_x && bx0 < vis_max_x && by1 > vis_min_y && by0 < vis_max_y {
+                    let c0 = (((bx0 - ox).max(0.0) / ts_f).floor() as u32).max(grid.col_start);
+                    let c1 = (((bx1 - ox).min(max_local_x) / ts_f).ceil() as u32)
+                        .max(c0.saturating_add(1))
+                        .min(grid.col_end);
+                    let r0 = (((by0 - oy).max(0.0) / ts_f).floor() as u32).max(grid.row_start);
+                    let r1 = (((by1 - oy).min(max_local_y) / ts_f).ceil() as u32)
+                        .max(r0.saturating_add(1))
+                        .min(grid.row_end);
+                    if c0 < c1 && r0 < r1 {
+                        for r in r0..r1 {
+                            let row_base = (r - grid.row_start) as usize * vc;
+                            for c in c0..c1 {
+                                let d = cell_to_dirty[row_base + (c - grid.col_start) as usize];
+                                if d != u16::MAX {
+                                    emit(d as usize, idx);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        idx += 1;
+    }
+}
+
+#[cfg(test)]
+pub(super) fn compute_dirty_tile_runs(
+    instances: &[Instance],
+    plan: &[Layer],
+    layer_index: usize,
+    grid: &TileGrid,
+    dirty_coords: &[(u32, u32)],
+) -> Vec<Vec<Range<u32>>> {
+    let mut out = vec![Vec::new(); dirty_coords.len()];
+    visit_dirty_tile_instances(instances, plan, layer_index, grid, dirty_coords, |d, idx| {
+        push_run_index(&mut out[d], idx);
+    });
+    out
 }

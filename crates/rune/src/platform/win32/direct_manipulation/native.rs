@@ -15,13 +15,20 @@ use windows::Win32::Graphics::DirectManipulation::{
     DIRECTMANIPULATION_CONFIGURATION_TRANSLATION_INERTIA,
     DIRECTMANIPULATION_CONFIGURATION_TRANSLATION_X,
     DIRECTMANIPULATION_CONFIGURATION_TRANSLATION_Y, DIRECTMANIPULATION_DISABLED,
-    DIRECTMANIPULATION_ENABLED, DIRECTMANIPULATION_INERTIA, DIRECTMANIPULATION_READY,
+    DIRECTMANIPULATION_ENABLED, DIRECTMANIPULATION_INERTIA,
+    DIRECTMANIPULATION_INTERACTION_BEGIN, DIRECTMANIPULATION_INTERACTION_END,
+    DIRECTMANIPULATION_INTERACTION_TYPE, DIRECTMANIPULATION_INTERACTION_TYPE_GESTURE_CROSS_SLIDE,
+    DIRECTMANIPULATION_INTERACTION_TYPE_GESTURE_HOLD,
+    DIRECTMANIPULATION_INTERACTION_TYPE_GESTURE_PINCH_ZOOM,
+    DIRECTMANIPULATION_INTERACTION_TYPE_GESTURE_TAP,
+    DIRECTMANIPULATION_INTERACTION_TYPE_MANIPULATION, DIRECTMANIPULATION_READY,
     DIRECTMANIPULATION_RUNNING, DIRECTMANIPULATION_STATUS, DIRECTMANIPULATION_SUSPENDED,
     DIRECTMANIPULATION_VIEWPORT_OPTIONS_MANUALUPDATE, DirectManipulationManager,
-    IDirectManipulationContent, IDirectManipulationFrameInfoProvider, IDirectManipulationManager,
-    IDirectManipulationPrimaryContent, IDirectManipulationUpdateManager,
-    IDirectManipulationViewport, IDirectManipulationViewportEventHandler,
-    IDirectManipulationViewportEventHandler_Impl,
+    IDirectManipulationContent, IDirectManipulationFrameInfoProvider,
+    IDirectManipulationInteractionEventHandler, IDirectManipulationInteractionEventHandler_Impl,
+    IDirectManipulationManager, IDirectManipulationPrimaryContent,
+    IDirectManipulationUpdateManager, IDirectManipulationViewport, IDirectManipulationViewport2,
+    IDirectManipulationViewportEventHandler, IDirectManipulationViewportEventHandler_Impl,
 };
 use windows::Win32::System::Com::{
     CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE, CoCreateInstance,
@@ -36,7 +43,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 };
 
 use super::{
-    ComApartmentState, ComInit, Effect, Event, GestureStep, POINTER_TYPE_TOUCHPAD,
+    ComApartmentState, ComInit, Effect, Event, GestureStep, InteractionType, POINTER_TYPE_TOUCHPAD,
     RPC_E_CHANGED_MODE_HR, State, ViewportStatus, classify_com_init_hr, pointer_id_from_wparam,
     run_com_guarded, sanitize_viewport_size, should_claim_pointer_type, step,
 };
@@ -56,6 +63,13 @@ const _: () = assert!(DIRECTMANIPULATION_RUNNING.0 == 3);
 const _: () = assert!(DIRECTMANIPULATION_INERTIA.0 == 4);
 const _: () = assert!(DIRECTMANIPULATION_READY.0 == 5);
 const _: () = assert!(DIRECTMANIPULATION_SUSPENDED.0 == 6);
+const _: () = assert!(DIRECTMANIPULATION_INTERACTION_BEGIN.0 == 0);
+const _: () = assert!(DIRECTMANIPULATION_INTERACTION_TYPE_MANIPULATION.0 == 1);
+const _: () = assert!(DIRECTMANIPULATION_INTERACTION_TYPE_GESTURE_TAP.0 == 2);
+const _: () = assert!(DIRECTMANIPULATION_INTERACTION_TYPE_GESTURE_HOLD.0 == 3);
+const _: () = assert!(DIRECTMANIPULATION_INTERACTION_TYPE_GESTURE_CROSS_SLIDE.0 == 4);
+const _: () = assert!(DIRECTMANIPULATION_INTERACTION_TYPE_GESTURE_PINCH_ZOOM.0 == 5);
+const _: () = assert!(DIRECTMANIPULATION_INTERACTION_END.0 == 100);
 
 /// RAII STA apartment guard. Declared LAST in [`ComObjects`] so every COM interface pointer
 /// releases strictly before `CoUninitialize`.
@@ -190,7 +204,10 @@ fn reset_viewport_transform(
     }
 }
 
-#[implement(IDirectManipulationViewportEventHandler)]
+#[implement(
+    IDirectManipulationViewportEventHandler,
+    IDirectManipulationInteractionEventHandler
+)]
 struct EventHandler {
     shared: Weak<RefCell<Shared>>,
 }
@@ -204,16 +221,29 @@ impl IDirectManipulationViewportEventHandler_Impl for EventHandler_Impl {
     ) -> windows::core::Result<()> {
         let _ok = run_com_guarded(|| {
             let Some(shared) = self.shared.upgrade() else { return };
-            let reset = {
+            let (reset, wake_hwnd) = {
                 let Ok(mut s) = shared.try_borrow_mut() else { return };
+                let was_polling = s.machine.should_poll();
                 let needs_reset = s.apply_event(Event::StatusChanged {
                     current: ViewportStatus::from_raw(current.0),
                     previous: ViewportStatus::from_raw(previous.0),
                 });
-                if needs_reset { s.reset_args() } else { None }
+                let reset = if needs_reset { s.reset_args() } else { None };
+                let wake_hwnd = if !was_polling && s.machine.should_poll() {
+                    s.wake_pending = true;
+                    s.com.as_ref().map(|c| c.hwnd.0)
+                } else {
+                    None
+                };
+                (reset, wake_hwnd)
             };
             if let Some(reset) = reset {
                 reset_viewport_transform(&reset.viewport, reset.content.as_ref(), reset.size);
+            }
+            if let Some(hwnd) = wake_hwnd {
+                // SAFETY: `hwnd` is a live window owned by this thread (`com` was `Some` above);
+                // wakes the event loop if an async status transition started polling from `Idle`.
+                unsafe { InvalidateRect(hwnd, std::ptr::null(), 0); }
             }
         });
         Ok(())
@@ -241,6 +271,37 @@ impl IDirectManipulationViewportEventHandler_Impl for EventHandler_Impl {
             let Some(shared) = self.shared.upgrade() else { return };
             let Ok(mut s) = shared.try_borrow_mut() else { return };
             let _reset = s.apply_event(Event::ContentTransform(matrix));
+        });
+        Ok(())
+    }
+}
+
+impl IDirectManipulationInteractionEventHandler_Impl for EventHandler_Impl {
+    fn OnInteraction(
+        &self,
+        _viewport: Ref<IDirectManipulationViewport2>,
+        interaction: DIRECTMANIPULATION_INTERACTION_TYPE,
+    ) -> windows::core::Result<()> {
+        let _ok = run_com_guarded(|| {
+            let Some(shared) = self.shared.upgrade() else { return };
+            let wake_hwnd = {
+                let Ok(mut s) = shared.try_borrow_mut() else { return };
+                let was_polling = s.machine.should_poll();
+                let _reset = s.apply_event(Event::Interaction(
+                    InteractionType::from_raw(interaction.0),
+                ));
+                if !was_polling && s.machine.should_poll() {
+                    s.wake_pending = true;
+                    s.com.as_ref().map(|c| c.hwnd.0)
+                } else {
+                    None
+                }
+            };
+            if let Some(hwnd) = wake_hwnd {
+                // SAFETY: `hwnd` is a live window owned by this thread (`com` was `Some` above);
+                // wakes the event loop when `OnInteraction` transitions `Idle -> Interacting`.
+                unsafe { InvalidateRect(hwnd, std::ptr::null(), 0); }
+            }
         });
         Ok(())
     }

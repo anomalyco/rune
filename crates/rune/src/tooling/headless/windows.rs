@@ -357,6 +357,8 @@ impl HostedWindow {
         self.menus.drain();
         let _receiving = self.shortcuts.receiving();
         self.app.drain_updates(&mut self.menus);
+        #[cfg(not(target_arch = "wasm32"))]
+        if self.app.rt_mut().take_urgent_frame() || requests.woken || requests.urgent { self.inspect.woken = true; }
         if let Some(p) = requests.position {
             self.app.rt_mut().set_window_origin(desktop.to_points(p));
         }

@@ -42,9 +42,25 @@ impl PaintState {
     /// Returns `true` while any eligible retained layer (or manual patch session) is live.
     #[inline]
     pub(crate) fn has_active_retained_layers(&self) -> bool {
-        self.present
-            .as_deref()
-            .is_some_and(PresentBridge::has_active_layers)
+        self.present.as_deref().is_some_and(PresentBridge::has_active_layers)
+    }
+
+    /// Returns `true` while retained presentation is animating, dirty/uncomposited, mid-capture, or manually driven.
+    #[inline]
+    pub(crate) fn has_busy_retained_layers(&self) -> bool {
+        self.present.as_deref().is_some_and(PresentBridge::has_busy_layers)
+    }
+
+    /// Returns `true` when the presenter bridge is manually driven outside `El::retained_layer`.
+    #[inline]
+    pub(in crate::runtime::paint) fn has_manual_retained_layers(&self) -> bool {
+        self.present.as_deref().is_some_and(PresentBridge::is_manual_active)
+    }
+
+    /// Eligible retained layers already captured during the current `build()`.
+    #[inline]
+    pub(in crate::runtime::paint) fn eligible_retained_capture_count(&self) -> usize {
+        self.present.as_deref().map_or(0, PresentBridge::eligible_capture_count)
     }
 
     /// Returns `true` while `build()` is currently painting inside an open retained capture.
@@ -292,6 +308,7 @@ impl RuntimeCore {
         let mask_start = self.paint.layer_masks.len();
         let material_start = self.paint.materials.len();
 
+        self.paint.keep.cycles.begin_retained_capture();
         let prefer_threaded = early_fallback.is_none() && spec.prefer_threaded;
         let bridge = self.ensure_present_bridge(prefer_threaded);
         bridge.open_capture = Some(OpenRetainedCapture {
@@ -396,6 +413,7 @@ impl RuntimeCore {
         };
         let mut traits = cap.early_traits;
         if let Some(reason) = cap.early_fallback {
+            self.paint.keep.cycles.end_retained_capture();
             self.apply_retained_fallback(cap, traits, reason);
             return;
         }
@@ -438,9 +456,11 @@ impl RuntimeCore {
             }
         }
         if let Some(reason) = traits.first_unsupported() {
+            self.paint.keep.cycles.end_retained_capture();
             self.apply_retained_fallback(cap, traits, reason);
             return;
         }
+        self.paint.keep.cycles.end_retained_capture();
 
         // Outer ancestor clip entered as NO_CLIP, so every closed clip edge here is a real inner
         // rectangular clip authored inside the subtree — keep all inner clips intact!
@@ -595,6 +615,7 @@ impl RuntimeCore {
                 &mut self.paint.element_shaders,
                 &mut self.paint.layer_masks,
             );
+            self.paint.keep.cycles.apply_retained_shifts(&bridge.shifts);
         }
         self.paint.present = Some(bridge);
     }
@@ -623,41 +644,28 @@ impl RuntimeCore {
             if let Some(frame) = bridge.sample_or_latest(now_s)
                 && Some(frame.frame_id) != bridge.last_composited_frame_id()
             {
-                if self.has_post_composite_overlays() {
+                if self.has_post_composite_overlays() || !self.paint.host_dot_cycles.is_empty() {
                     self.paint.present = Some(bridge);
-                    let _ = self.build();
-                    return self
-                        .paint
-                        .present
-                        .as_deref()
-                        .is_some_and(PresentBridge::is_animating);
+                    self.build();
+                    return self.paint.present.as_deref().is_some_and(PresentBridge::is_animating);
                 }
+                let prev_fp = bridge.shifts.fingerprint();
                 if bridge.recomposite_from_base(
-                    &frame,
-                    &mut self.instances,
-                    &mut self.marks,
-                    &mut self.hit.overlay_hits,
-                    self.track_marks,
+                    &frame, &mut self.instances, &mut self.marks, &mut self.hit.overlay_hits, self.track_marks,
                 ) {
-                    apply_composite_shifts(
-                        &bridge,
-                        &mut self.surfaces,
-                        &mut self.paint.element_shaders,
-                        &mut self.paint.layer_masks,
-                    );
+                    apply_composite_shifts(&bridge, &mut self.surfaces, &mut self.paint.element_shaders, &mut self.paint.layer_masks);
                     self.paint.keep.cycles.bump_paint();
+                    if bridge.shifts.fingerprint() != prev_fp { self.paint.keep.cycles.mark_retained_conflict(); }
                     self.tree.hit_geom_gen = self.tree.hit_geom_gen.wrapping_add(1);
                     let pos = self.pointer.pos;
                     self.paint.present = Some(bridge);
-                    if let Some((x, y)) = pos {
-                        let _ = self.refresh_hover_for_build(x, y);
-                    }
-                    return self
-                        .paint
-                        .present
-                        .as_deref()
-                        .is_some_and(PresentBridge::is_animating);
+                    if let Some((x, y)) = pos { self.refresh_hover_for_build(x, y); }
+                    return self.paint.present.as_deref().is_some_and(PresentBridge::is_animating);
                 }
+                self.paint.present = Some(bridge);
+                self.paint.keep.off_once = true;
+                self.build();
+                return self.paint.present.as_deref().is_some_and(PresentBridge::is_animating);
             }
         }
         let animating = bridge.is_animating();
@@ -669,40 +677,37 @@ impl RuntimeCore {
     /// host pulls a fresher background frame right before GPU upload.
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     pub(crate) fn sync_retained_present_for_upload(&mut self) -> bool {
-        if self.has_post_composite_overlays() {
-            return false;
-        }
-        let Some(mut bridge) = self.paint.present.take() else {
-            return false;
-        };
-        let now_s = if self.wall_start.is_none() {
-            self.clock
-        } else {
-            bridge.wall_now_s()
-        };
-        let changed = if bridge.has_active_layers()
+        if self.has_post_composite_overlays() || self.commit.relayout { return false; }
+        let Some(mut bridge) = self.paint.present.take() else { return false };
+        let now_s = if self.wall_start.is_none() { self.clock } else { bridge.wall_now_s() };
+        if bridge.has_active_layers()
             && let Some(frame) = bridge.sample_or_latest(now_s)
             && Some(frame.frame_id) != bridge.last_composited_frame_id()
-            && bridge.recomposite_from_base(
-                &frame,
-                &mut self.instances,
-                &mut self.marks,
-                &mut self.hit.overlay_hits,
-                self.track_marks,
+        {
+            if !self.paint.host_dot_cycles.is_empty() && self.tree.built && self.tree.built_matches() {
+                self.paint.present = Some(bridge);
+                self.build();
+                return true;
+            }
+            let prev_fp = bridge.shifts.fingerprint();
+            if bridge.recomposite_from_base(
+                &frame, &mut self.instances, &mut self.marks, &mut self.hit.overlay_hits, self.track_marks,
             ) {
-            apply_composite_shifts(
-                &bridge,
-                &mut self.surfaces,
-                &mut self.paint.element_shaders,
-                &mut self.paint.layer_masks,
-            );
-            self.paint.keep.cycles.bump_paint();
-            true
-        } else {
-            false
-        };
+                apply_composite_shifts(&bridge, &mut self.surfaces, &mut self.paint.element_shaders, &mut self.paint.layer_masks);
+                self.paint.keep.cycles.bump_paint();
+                if bridge.shifts.fingerprint() != prev_fp { self.paint.keep.cycles.mark_retained_conflict(); }
+                self.paint.present = Some(bridge);
+                return true;
+            }
+            if self.tree.built && self.tree.built_matches() {
+                self.paint.present = Some(bridge);
+                self.paint.keep.off_once = true;
+                self.build();
+                return true;
+            }
+        }
         self.paint.present = Some(bridge);
-        changed
+        false
     }
 
     /// Whether the window has live retained layers and therefore requests platform scanout
@@ -728,6 +733,13 @@ impl RuntimeCore {
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     pub(crate) fn has_active_retained_layers(&self) -> bool {
         self.paint.has_active_retained_layers()
+    }
+
+    /// Whether retained presentation is currently animating, dirty/uncomposited, mid-capture, or manually driven.
+    #[inline]
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    pub(crate) fn has_busy_retained_layers(&self) -> bool {
+        self.paint.has_busy_retained_layers()
     }
 
     /// Whether a newer `PresentedFrame` has not yet been composited into `self.instances`.

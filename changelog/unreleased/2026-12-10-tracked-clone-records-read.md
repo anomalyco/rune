@@ -1,0 +1,1 @@
+- `rune-core`: record a reactive read dependency in `Tracked<T>::clone` (`Tracked::new((**self).clone())`), matching `PartialEq`, `Hash`, `IntoIterator`, and `Serialize` so cloning a `Tracked<T>` or a `#[derive(Clone)]` struct containing `Tracked<T>` fields inside `memo::region` or `Selector` invalidates on source mutation while keeping the cloned cell independent (#5067).

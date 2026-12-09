@@ -250,7 +250,7 @@ impl RuntimeCore {
                                 && (desc || !n.vis.shadows.is_empty()))
                     })
                     || (!self.reduced_motion && self.motion.loop_active(n.id, store.node_time(n.id)))
-                    || (!self.reduced_motion && n.vis.cold.get().is_some_and(|vc| vc.dot_cycle.as_deref().is_some_and(crate::DotCycle::has_animated_dots)))
+                    || (!self.reduced_motion && !n.hidden && n.vis.cold.get().is_some_and(|vc| vc.dot_cycle.as_deref().is_some_and(crate::DotCycle::has_animated_dots)))
                     || (!self.reduced_motion
                         && self.text.has_animated_icons()
                         && {
@@ -638,8 +638,10 @@ impl state::PaintState {
         let bh = (b3 - b1).max(0.0);
         let fits_mono = bw <= crate::render::MAX_CACHE_DIM as f32 && bh <= crate::render::MAX_CACHE_DIM as f32;
         let is_additive = instances[start].params[0] == crate::render::shader_consts::LAYER_ADDITIVE_PARAM;
-        let fits_tiled = !fits_mono && ac.allow_tiled && layer_grow == 0.0 && !is_additive
+        let tileable = ac.allow_tiled && layer_grow == 0.0 && !is_additive
+            && instances[start].layer_blend_mode().is_normal()
             && ac.outer_turn.is_none() && crate::render::can_tile_cache_bounds([b0, b1, b2, b3]);
+        let fits_tiled = !fits_mono && tileable;
         if !fits_mono && !fits_tiled {
             self.evict_cache(text, ac.node_id);
             let before = instances.len();
@@ -650,7 +652,10 @@ impl state::PaintState {
             }
             return;
         }
-        if fits_tiled {
+        // Fold snapped-origin subpixel phase for every tile-eligible layer (including `<= 4096 px`
+        // layers routed to tiling when over the remaining monolithic budget) so integer scrolls
+        // stay warm while fractional phase shifts never mix adjacent tiles.
+        if tileable {
             h.write_i64(((ac.origin[0] - b0) * 64.0).round() as i64);
             h.write_i64(((ac.origin[1] - b1) * 64.0).round() as i64);
         }

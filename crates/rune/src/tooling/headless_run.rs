@@ -135,6 +135,9 @@ pub enum ScriptEvent {
     /// # );
     /// ```
     PointerMotion { dx: f32, dy: f32 },
+    /// `{"type": "pointer-leave"}`: the pointer left the window, clearing hover without cancelling
+    /// an active cross-window drag.
+    PointerLeave,
     /// The window gaining (true) or losing focus.
     Focus(bool),
     /// `{"focus_key": "KEY", "ring": true}`: focus the element keyed `KEY` (as `Tx::focus`),

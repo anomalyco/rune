@@ -110,6 +110,11 @@ pub(super) enum ActivePass<'a, 'p> {
         /// What every scissor stays inside: the part of the target a frame redraws
         /// (`Renderer::draw_damaged`).
         bound: Option<[u32; 4]>,
+        /// Whether every destination pixel inside `bound` is guaranteed to have `alpha == 1.0`.
+        opaque: bool,
+        /// Non-zero pyramid epoch that `draw_backdrop_blur` may composite directly inside this
+        /// partial-damage pass without splitting (`ActivePass::split`).
+        cached_blur_epoch: Option<u64>,
     },
     /// A pass this renderer opened along with its encoder and target.
     Owned(OpenPass<'a, 'p>),
@@ -136,12 +141,12 @@ pub(super) struct OpenPass<'a, 'p> {
 
 impl<'a, 'p> ActivePass<'a, 'p> {
     pub(super) fn borrowed(pass: &'a mut wgpu::RenderPass<'p>) -> Self {
-        ActivePass::Borrowed { pass, scissor: None, bound: None }
+        ActivePass::Borrowed { pass, scissor: None, bound: None, opaque: false, cached_blur_epoch: None }
     }
 
     /// A caller's pass whose scissors all stay inside `bound` (`[x, y, width, height]`).
     pub(super) fn borrowed_within(pass: &'a mut wgpu::RenderPass<'p>, bound: [u32; 4]) -> Self {
-        ActivePass::Borrowed { pass, scissor: None, bound: Some(bound) }
+        ActivePass::Borrowed { pass, scissor: None, bound: Some(bound), opaque: false, cached_blur_epoch: None }
     }
 
     pub(super) fn owned(
@@ -176,18 +181,45 @@ impl<'a, 'p> ActivePass<'a, 'p> {
 
     /// Marks whether every destination pixel already in the pass's target has `alpha == 1.0`.
     pub(super) fn with_opaque(mut self, opaque: bool) -> Self {
-        if let ActivePass::Owned(owned) = &mut self { owned.opaque = opaque; }
+        match &mut self {
+            ActivePass::Owned(owned) => owned.opaque = opaque,
+            ActivePass::Borrowed { opaque: o, .. } => *o = opaque,
+            ActivePass::Parked => {}
+        }
         self
+    }
+
+    /// Allows a partial-damage `Borrowed` pass to composite cached `BackdropBlur` tiles matching
+    /// `epoch` directly without splitting.
+    pub(super) fn with_cached_blur_epoch(mut self, epoch: Option<u64>) -> Self {
+        if let ActivePass::Borrowed { cached_blur_epoch, .. } = &mut self { *cached_blur_epoch = epoch; }
+        self
+    }
+
+    /// Cached `BackdropBlur` pyramid epoch reusable inside this `Borrowed` pass, if any.
+    pub(super) fn cached_blur_epoch(&self) -> Option<u64> {
+        match self {
+            ActivePass::Borrowed { cached_blur_epoch, .. } => *cached_blur_epoch,
+            ActivePass::Owned(_) | ActivePass::Parked => None,
+        }
     }
 
     /// Whether every destination pixel in the target is still guaranteed to have `alpha == 1.0`.
     pub(super) fn is_opaque(&self) -> bool {
-        matches!(self, ActivePass::Owned(owned) if owned.opaque)
+        match self {
+            ActivePass::Owned(owned) => owned.opaque,
+            ActivePass::Borrowed { opaque, .. } => *opaque,
+            ActivePass::Parked => false,
+        }
     }
 
     /// Clears the opaque guarantee after an external effect hook draws into the target.
     pub(super) fn mark_translucent(&mut self) {
-        if let ActivePass::Owned(owned) = self { owned.opaque = false; }
+        match self {
+            ActivePass::Owned(owned) => owned.opaque = false,
+            ActivePass::Borrowed { opaque, .. } => *opaque = false,
+            ActivePass::Parked => {}
+        }
     }
 
     /// Sets the scissor to `rect` (`[x, y, width, height]`), or to the whole `size` target.
