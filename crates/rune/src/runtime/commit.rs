@@ -812,7 +812,7 @@ impl RuntimeCore {
         self.resolve_caret_follow();
         self.scene.keep_flights(false);
         self.commit.memo.keep_since(self.commit.memo_since);
-        if self.commit.commits <= 1 || self.commit.commits.is_multiple_of(16) { self.commit.sync_layout_gauge(); }
+        if self.commit.commits <= 1 || self.commit.commits.is_multiple_of(16) { self.sync_arena_gauges(); }
         self.track_focused_rows();
         #[cfg(debug_assertions)]
         if COMMITS.get() % 16 == 1 { self.a11y_warn_nameless(); }

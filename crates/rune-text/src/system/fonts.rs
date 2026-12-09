@@ -35,7 +35,9 @@ impl TextSystem {
         crate::segmenter::install();
         #[cfg(not(test))]
         if fonts.is_empty() {
-            return Self::finish_new_shared(super::shared_fonts::SharedDefaultFonts::global(), families);
+            return Self::finish_new_shared(super::shared_fonts::SharedDefaultFonts::global(), families, true);
+        } else if let Some(shared) = super::shared_fonts::SharedDefaultFonts::for_custom(fonts) {
+            return Self::finish_new_shared(&shared, families, false);
         }
         Self::new_isolated(fonts, families)
     }
@@ -50,12 +52,25 @@ impl TextSystem {
         let _warm = crate::profile::TextStageScope::enter(crate::profile::TextStage::Warm);
         #[cfg(all(any(target_os = "windows", target_os = "macos"), not(feature = "segmenter-dictionaries")))]
         crate::segmenter::install();
-        Self::finish_new_shared(shared, families)
+        Self::finish_new_shared(shared, families, true)
+    }
+
+    /// Builds a custom-font [`TextSystem`] backed by an explicit shared font store for unit tests.
+    #[cfg(test)]
+    pub(crate) fn new_with_shared_custom(
+        shared: &super::shared_fonts::SharedDefaultFonts,
+        families: (&str, &str),
+    ) -> Self {
+        let _warm = crate::profile::TextStageScope::enter(crate::profile::TextStage::Warm);
+        #[cfg(all(any(target_os = "windows", target_os = "macos"), not(feature = "segmenter-dictionaries")))]
+        crate::segmenter::install();
+        Self::finish_new_shared(shared, families, false)
     }
 
     fn finish_new_shared(
         shared: &super::shared_fonts::SharedDefaultFonts,
         families: (&str, &str),
+        is_default: bool,
     ) -> Self {
         let parts = shared.clone_parts();
         Self::finish_new(
@@ -66,7 +81,7 @@ impl TextSystem {
             parts.font_files,
             Some(parts.state),
             families,
-            true,
+            is_default,
         )
     }
 

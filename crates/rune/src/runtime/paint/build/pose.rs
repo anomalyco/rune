@@ -426,6 +426,7 @@ impl crate::runtime::tracks::MotionState {
         pcold.anchor_to = anchor_to;
         pcold.blur = 0.0;
         pcold.brightness = 1.0;
+        pcold.color_matrix = None;
         pcold.cover = [0.0; 2];
         pcold.outer = None;
         pcold.scale_target = scale;

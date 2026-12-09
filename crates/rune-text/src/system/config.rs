@@ -258,9 +258,12 @@ impl TextSystem {
         text
     }
 
-    /// Registers font bytes (TTF, OTF, TTC, or variable font) into **this** `TextSystem`'s own
-    /// collection only, returning the registered family names in registration order without
-    /// modifying process-wide font state.
+    /// Registers font bytes (TTF, OTF, TTC, or variable font) into this `TextSystem`'s collection,
+    /// returning the registered family names in registration order without mutating process-wide
+    /// measurement or epoch state. On an isolated instance built via [`Self::with_config`], the
+    /// collection is private; on a [`Self::new`] instance backed by a shared default or cached
+    /// custom font store, the registered faces are visible to sibling `TextSystem`s sharing that
+    /// same collection.
     pub fn add_font_bytes(&mut self, bytes: impl Into<Arc<[u8]>>) -> Vec<String> {
         let arc: Arc<[u8]> = bytes.into();
         if arc.is_empty() {

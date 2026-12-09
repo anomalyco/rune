@@ -12,6 +12,62 @@ pub enum RepositionPhase {
     TokenAcked,
 }
 
+/// Earlier in-flight reposition state carried when a newer `RepositionRequested` supersedes an
+/// active [`PopupState::Repositioning`], so `RepositionRejected` restores it cleanly.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub enum PriorReposition {
+    /// No earlier reposition token was pending when this request was issued.
+    #[default]
+    None,
+    /// An earlier accepted reposition was waiting for `token` in `phase`.
+    InFlight {
+        token: u32,
+        requested: PopupPlacement,
+        phase: RepositionPhase,
+    },
+}
+
+/// Earlier token-bearing [`CommitOrigin`] preserved while a superseding `RepositionRequested` is
+/// being dispatched on an already-mapped [`PopupState::PendingCommit`].
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum PriorCommitOrigin {
+    /// Replaced [`CommitOrigin::Reposition`].
+    Reposition { token: u32 },
+    /// Replaced [`CommitOrigin::RepositionReactive`].
+    RepositionReactive {
+        token: u32,
+        requested: PopupPlacement,
+    },
+    /// Replaced [`CommitOrigin::RepositionReactiveAcked`].
+    RepositionReactiveAcked {
+        token: u32,
+        requested: PopupPlacement,
+    },
+}
+
+impl PriorCommitOrigin {
+    pub(super) const fn into_origin(self, previous_rect: PopupAnchorRect) -> CommitOrigin {
+        match self {
+            Self::Reposition { token } => CommitOrigin::Reposition {
+                token,
+                previous_rect,
+            },
+            Self::RepositionReactive { token, requested } => CommitOrigin::RepositionReactive {
+                token,
+                requested,
+                previous_rect,
+            },
+            Self::RepositionReactiveAcked { token, requested } => {
+                CommitOrigin::RepositionReactiveAcked {
+                    token,
+                    requested,
+                    previous_rect,
+                }
+            }
+        }
+    }
+}
+
 /// Origin of an uncommitted `xdg_surface.configure` awaiting buffer presentation in
 /// [`PopupState::PendingCommit`].
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -25,7 +81,8 @@ pub enum CommitOrigin {
         token: u32,
         previous_rect: PopupAnchorRect,
     },
-    /// Reactive configure arrived while waiting for `xdg_popup.repositioned(token)`.
+    /// Reactive configure arrived while waiting for `xdg_popup.repositioned(token)`, or a fresh
+    /// reposition was requested while committing a plain [`Self::Reconfigure`].
     RepositionReactive {
         token: u32,
         requested: PopupPlacement,
@@ -38,6 +95,15 @@ pub enum CommitOrigin {
         requested: PopupPlacement,
         previous_rect: PopupAnchorRect,
     },
+    /// A newer reposition `token` was requested while an earlier token's configure was still
+    /// pending commit; if the newer request is rejected synchronously (`RepositionRejected`),
+    /// `prior` is restored so the earlier token still completes cleanly.
+    RepositionSuperseding {
+        token: u32,
+        requested: PopupPlacement,
+        previous_rect: PopupAnchorRect,
+        prior: PriorCommitOrigin,
+    },
 }
 
 impl CommitOrigin {
@@ -47,12 +113,132 @@ impl CommitOrigin {
             Self::Reconfigure { previous_rect }
             | Self::Reposition { previous_rect, .. }
             | Self::RepositionReactive { previous_rect, .. }
-            | Self::RepositionReactiveAcked { previous_rect, .. } => Some(previous_rect),
+            | Self::RepositionReactiveAcked { previous_rect, .. }
+            | Self::RepositionSuperseding { previous_rect, .. } => Some(previous_rect),
         }
     }
 
     const fn is_initial_map(self) -> bool {
         matches!(self, Self::InitialMap)
+    }
+
+    /// Computes the next [`CommitOrigin`] when `RepositionRequested` runs on a mapped
+    /// `PendingCommit`, preserving any earlier in-flight reposition token for rollback.
+    pub(super) const fn with_reposition(
+        self,
+        requested: PopupPlacement,
+        token: u32,
+    ) -> Option<Self> {
+        match self {
+            Self::InitialMap => None,
+            Self::Reconfigure { previous_rect } => Some(Self::RepositionReactive {
+                token,
+                requested,
+                previous_rect,
+            }),
+            Self::Reposition {
+                token: prev_token,
+                previous_rect,
+            } => Some(Self::RepositionSuperseding {
+                token,
+                requested,
+                previous_rect,
+                prior: PriorCommitOrigin::Reposition { token: prev_token },
+            }),
+            Self::RepositionReactive {
+                token: prev_token,
+                requested: prev_req,
+                previous_rect,
+            }
+            | Self::RepositionSuperseding {
+                token: prev_token,
+                requested: prev_req,
+                previous_rect,
+                ..
+            } => Some(Self::RepositionSuperseding {
+                token,
+                requested,
+                previous_rect,
+                prior: PriorCommitOrigin::RepositionReactive {
+                    token: prev_token,
+                    requested: prev_req,
+                },
+            }),
+            Self::RepositionReactiveAcked {
+                token: prev_token,
+                requested: prev_req,
+                previous_rect,
+            } => Some(Self::RepositionSuperseding {
+                token,
+                requested,
+                previous_rect,
+                prior: PriorCommitOrigin::RepositionReactiveAcked {
+                    token: prev_token,
+                    requested: prev_req,
+                },
+            }),
+        }
+    }
+
+    /// Reverts a rejected `RepositionRequested` while preserving any earlier token-bearing origin
+    /// (and never discarding an already compositor-acknowledged `RepositionReactiveAcked`).
+    pub(super) const fn reject_reposition(self) -> Self {
+        match self {
+            Self::RepositionSuperseding {
+                previous_rect,
+                prior,
+                ..
+            } => prior.into_origin(previous_rect),
+            Self::RepositionReactive { previous_rect, .. } => Self::Reconfigure { previous_rect },
+            other => other,
+        }
+    }
+
+    /// Advances `origin` when `xdg_popup.repositioned(token)` arrives before commit completes.
+    pub(super) const fn ack_token(self, token: u32) -> Self {
+        match self {
+            Self::RepositionReactive {
+                token: expected,
+                requested,
+                previous_rect,
+            }
+            | Self::RepositionSuperseding {
+                token: expected,
+                requested,
+                previous_rect,
+                ..
+            } if expected == token => Self::RepositionReactiveAcked {
+                token: expected,
+                requested,
+                previous_rect,
+            },
+            other => other,
+        }
+    }
+
+    /// Normalizes `origin` when a subsequent `xdg_surface.configure` supersedes an uncommitted one.
+    pub(super) const fn on_configure(self) -> Self {
+        match self {
+            Self::RepositionReactiveAcked {
+                token,
+                previous_rect,
+                ..
+            } => Self::Reposition {
+                token,
+                previous_rect,
+            },
+            Self::RepositionSuperseding {
+                token,
+                requested,
+                previous_rect,
+                ..
+            } => Self::RepositionReactive {
+                token,
+                requested,
+                previous_rect,
+            },
+            other => other,
+        }
     }
 }
 
@@ -120,6 +306,7 @@ pub enum PopupState {
         return_focus_on_dismiss: bool,
         keyboard_focus_held: bool,
         phase: RepositionPhase,
+        prior: PriorReposition,
     },
     /// Dismissal started. On Wayland, a parent popup MUST wait for all descendant popups
     /// to be destroyed before destroying itself (`not_the_topmost_popup`).

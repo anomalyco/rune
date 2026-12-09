@@ -45,6 +45,7 @@ pub(in crate::runtime::paint) struct ShapeEmitArgs {
 #[derive(Clone, Copy, Default)]
 pub(in crate::runtime::paint) struct ShapePostArgs {
     pub(super) eff_brightness: f32,
+    pub(super) eff_color_matrix: Option<crate::color_matrix::ColorMatrix>,
     pub(super) fade: [f32; 4],
     pub(super) fade_origin: [f32; 4],
     pub(super) clip: [f32; 4],
@@ -272,6 +273,7 @@ impl RuntimeCore {
         &mut self,
         i: usize,
         eff_brightness: f32,
+        eff_color_matrix: Option<crate::color_matrix::ColorMatrix>,
         fade: [f32; 4],
         fade_origin: [f32; 4],
         clip: [f32; 4],
@@ -311,7 +313,7 @@ impl RuntimeCore {
                 in_open_layer,
                 in_open_cycle,
                 emit: p.emit,
-                post: ShapePostArgs { eff_brightness, fade, fade_origin, clip, rounded, mark },
+                post: ShapePostArgs { eff_brightness, eff_color_matrix, fade, fade_origin, clip, rounded, mark },
             },
             _ => VersionedShapeSlot {
                 node_id: n.id,
@@ -495,6 +497,9 @@ impl RuntimeCore {
             let slice = &mut scratch[scratch_start..scratch_end];
             if (slot.post.eff_brightness - 1.0).abs() > 1e-6 {
                 blend::apply_instances_brightness(slice, slot.post.eff_brightness, srgb);
+            }
+            if let Some(matrix) = slot.post.eff_color_matrix {
+                blend::apply_instances_color_matrix(slice, matrix, srgb);
             }
             let packed_fade = crate::render::pack_fade(slot.post.fade, slot.post.fade_origin, slot.post.clip);
             for inst in slice.iter_mut() {

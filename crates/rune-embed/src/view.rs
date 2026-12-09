@@ -383,7 +383,7 @@ fn apply_event_and_a11y_props(
     want_rect: bool,
 ) -> El {
     if props.on_press {
-        out = out.on_press_tx(move |s: &mut EmbedState, tx| {
+        out = out.on_press(move |s: &mut EmbedState, tx: &mut rune::Tx| {
             let key = s.node_key_owned(id);
             s.emit(EmbedEvent::Press { id, key });
             tx.live_only();

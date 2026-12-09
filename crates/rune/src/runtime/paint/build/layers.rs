@@ -626,6 +626,10 @@ impl RuntimeCore {
                     h.write_u64(self.paint.cache_paint_scratch[i]);
                     h.write_u32(pinh.group.to_bits());
                     h.write_u32(pcold.brightness.to_bits());
+                    match pcold.color_matrix {
+                        Some(cm) => { h.write_u8(1); std::hash::Hash::hash(&cm, &mut h); }
+                        None => h.write_u8(0),
+                    }
                     h.write_u32(pcold.pressed.to_bits());
                     h.write_u8(u8::from(screen_units.non_scaling_strokes) | (u8::from(screen_units.screen_text) << 1));
                     if let Some(c) = pcold.press_to {
