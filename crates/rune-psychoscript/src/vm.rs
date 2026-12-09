@@ -349,6 +349,7 @@ fn abort_dispose_session(
             ctx.call_fn_val(f, Val::UNDEFINED, &[msg]).ok();
         })
         .ok();
+    task::clear_defers(session);
     session
         .with_user_data_mut::<Sched, _>(|s| std::mem::take(&mut s.errors))
         .unwrap_or_default()
