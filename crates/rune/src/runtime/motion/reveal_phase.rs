@@ -29,10 +29,13 @@ pub(in crate::runtime) enum RevealEvent<'a> {
     /// A commit: its content now ends at `content.len()` bytes.
     Commit {
         content: &'a str,
-        /// Seconds each word fades in over (`TextSpec::reveal`, or the reduced-motion fade).
+        /// Seconds each unit fades in over (`TextSpec::reveal`, or the reduced-motion fade).
         fade: f32,
+        /// Whether fade starts are scheduled per whitespace-delimited word or per Unicode
+        /// extended grapheme cluster.
+        unit: crate::el::RevealUnit,
         arrival: Arrival,
-        /// The window's chain of streaming words, for a text on the window's clock; `None` for
+        /// The window's chain of streaming units, for a text on the window's clock; `None` for
         /// one on its own (`El::time_scale`), which queues behind nothing.
         chain: Option<&'a RevealChain>,
         now: f64,
@@ -40,7 +43,7 @@ pub(in crate::runtime) enum RevealEvent<'a> {
     },
     /// A frame ticked `now` on the text's clock.
     Tick { now: f64 },
-    /// The text's clock changed scale: its word times move by `shift`.
+    /// The text's clock changed scale: its unit times move by `shift`.
     Shift { shift: f64 },
 }
 
@@ -90,25 +93,28 @@ impl RevealPhase {
                 }
                 Effects::none()
             }
-            RevealEvent::Commit { content, fade, arrival, chain, now, reduced_motion } => {
-                self.commit(content, fade, arrival, chain, now, reduced_motion)
+            RevealEvent::Commit { content, fade, unit, arrival, chain, now, reduced_motion } => {
+                self.commit(content, fade, unit, arrival, chain, now, reduced_motion)
             }
         }
     }
 
     /// A commit's news about the text: its content ends at `content.len()` bytes, and `arrival`
     /// says how it got there.
+    #[allow(clippy::too_many_arguments)]
     fn commit(
         &mut self,
         content: &str,
         fade: f32,
+        unit: crate::el::RevealUnit,
         arrival: Arrival,
         chain: Option<&RevealChain>,
         now: f64,
         reduced_motion: bool,
     ) -> Effects<RevealEffect> {
-        // The words a commit keeps, the byte its fade had already consumed, and the fade those
-        // kept words were given (which may differ from this commit's).
+        use crate::el::RevealUnit;
+        // The units a commit keeps, the byte its fade had already consumed, and the fade those
+        // kept units were given (which may differ from this commit's).
         let (mut words, from, was_fade) = match arrival {
             Arrival::Kept => match std::mem::take(self) {
                 RevealPhase::Idle { shown } => (Vec::new(), shown, fade),
@@ -117,37 +123,68 @@ impl RevealPhase {
             Arrival::Entering => (Vec::new(), 0, fade),
             Arrival::Landed | Arrival::Replaced => (Vec::new(), content.len(), fade),
         };
-        // Finished words are fully shown whatever the list says, so dropping them (under the
-        // longer of the two fades, which is opaque under both) bounds the list to the words
+        // Finished units are fully shown whatever the list says, so dropping them (under the
+        // longer of the two fades, which is opaque under both) bounds the list to the units
         // still fading and leaves every byte's alpha where it was.
         prune_finished(&mut words, now, was_fade.max(fade));
         let mut effects = Effects::none();
         if content.len() > from && fade > 0.0 {
             let mut starts = Vec::new();
-            word_starts(content, from, &mut starts);
-            // A word continuing across the old end keeps its time. New words wait behind every
-            // streaming text's newest word, taken in reading order, so one edge moves down the
+            match unit {
+                RevealUnit::Word => word_starts(content, from, &mut starts),
+                RevealUnit::Grapheme => grapheme_starts(content, from, &mut starts),
+            }
+            // A unit continuing across the old end keeps its time. New units wait behind every
+            // streaming text's newest unit, taken in reading order, so one edge moves down the
             // page: a chunk spanning several paragraphs or list items fades them one after
-            // another, never all at once. Only while the newest word is still fading: texts
+            // another, never all at once. Only while the newest unit is still fading: texts
             // mounting at once behind a long run (a remount, a restored turn) fade together as
             // before, never waiting through still frames.
             let own = words.last().map_or(now, |w| w.1.max(now));
             let chain_at = chain.map_or(now, |chain| chain.start(now, fade));
-            let queued = ((chain_at - now) / 0.0055) as usize;
-            let pending = words.iter().filter(|w| w.1 > now).count() + starts.len() + queued;
-            let stagger = if reduced_motion {
-                0.0
-            } else {
-                let k = (pending as f32 / 24.0).clamp(0.0, 1.0);
-                (0.020 + (0.0055 - 0.020) * k) as f64
+            let stagger = match unit {
+                RevealUnit::Word => {
+                    let queued = ((chain_at - now) / 0.0055) as usize;
+                    let pending = words.iter().filter(|w| w.1 > now).count() + starts.len() + queued;
+                    if reduced_motion {
+                        0.0
+                    } else {
+                        let k = (pending as f32 / 24.0).clamp(0.0, 1.0);
+                        (0.020 + (0.0055 - 0.020) * k) as f64
+                    }
+                }
+                RevealUnit::Grapheme => {
+                    const GRAPHEME_STAGGER_MAX: f32 = 0.020;
+                    const GRAPHEME_STAGGER_MID: f32 = 0.004;
+                    const GRAPHEME_BURST_BUDGET: f64 = 0.45;
+                    let queued = ((chain_at - now).max(0.0) / f64::from(GRAPHEME_STAGGER_MID)) as usize;
+                    let pending = words.iter().filter(|w| w.1 > now).count() + starts.len() + queued;
+                    if reduced_motion {
+                        0.0
+                    } else {
+                        let k = (pending as f32 / 48.0).clamp(0.0, 1.0);
+                        let base = f64::from(GRAPHEME_STAGGER_MAX + (GRAPHEME_STAGGER_MID - GRAPHEME_STAGGER_MAX) * k);
+                        if pending > 1 {
+                            base.min(GRAPHEME_BURST_BUDGET / pending as f64)
+                        } else {
+                            base
+                        }
+                    }
+                }
             };
-            let mut tn = if chain_at > own { chain_at + stagger } else { own };
+            let mut tn = if chain_at > own {
+                chain_at + stagger
+            } else if unit == RevealUnit::Grapheme && words.last().is_some_and(|w| w.1 >= now) {
+                own + stagger
+            } else {
+                own
+            };
             for b in starts {
                 words.push((b, tn));
                 tn += stagger;
             }
             if let (true, Some(last)) = (chain.is_some(), words.last()) {
-                // A text on its own clock keeps its words to itself, and so does the chain.
+                // A text on its own clock keeps its units to itself, and so does the chain.
                 effects.push(RevealEffect::Started(last.1));
             }
         }
@@ -208,6 +245,22 @@ impl Fade<'_> {
         }
         ease_out(((now - t0) / self.fade as f64) as f32)
     }
+
+    /// Byte offset of the first scheduled unit that has not yet started appearing (`alpha <= 0.0`)
+    /// at `now`, or `None` once every scheduled unit has started appearing.
+    pub(in crate::runtime) fn visible_cutoff(self, now: f64) -> Option<usize> {
+        let i = self.words.partition_point(|w| unit_visible(w.1, now, self.fade));
+        self.words.get(i).map(|w| w.0 as usize)
+    }
+}
+
+#[inline]
+fn unit_visible(t0: f64, now: f64, fade: f32) -> bool {
+    if fade <= 0.0 {
+        now >= t0
+    } else {
+        ease_out(((now - t0) / f64::from(fade)) as f32) > 0.0
+    }
 }
 
 /// The window's chain of streaming words: the newest word's start, which the next text's words
@@ -248,6 +301,50 @@ fn word_starts(s: &str, from: usize, out: &mut Vec<u32>) {
             out.push((from + i) as u32);
         }
         prev_space = space;
+    }
+}
+
+/// First extended grapheme cluster boundary in `s` at or after `from`: returns `from` when `from`
+/// is already a boundary, or skips past a grapheme that began before `from` (combining marks,
+/// ZWJ sequences, regional indicator pairs) so a continuing cluster never restarts mid-grapheme.
+fn next_grapheme_start(s: &str, from: usize) -> usize {
+    use unicode_segmentation::{GraphemeCursor, GraphemeIncomplete};
+    if from == 0 || from >= s.len() {
+        return from.min(s.len());
+    }
+    let mut cursor = GraphemeCursor::new(from, s.len(), true);
+    let is_boundary = loop {
+        match cursor.is_boundary(s, 0) {
+            Ok(b) => break b,
+            Err(GraphemeIncomplete::PreContext(n)) => cursor.provide_context(&s[..n], 0),
+            Err(_) => break true,
+        }
+    };
+    if is_boundary {
+        return from;
+    }
+    loop {
+        match cursor.next_boundary(s, 0) {
+            Ok(Some(next)) => return next,
+            Ok(None) => return s.len(),
+            Err(GraphemeIncomplete::PreContext(n)) => cursor.provide_context(&s[..n], 0),
+            Err(_) => return s.len(),
+        }
+    }
+}
+
+/// Where each non-whitespace extended grapheme cluster of `s` at or after `from` starts, as byte
+/// offsets.
+fn grapheme_starts(s: &str, from: usize, out: &mut Vec<u32>) {
+    use unicode_segmentation::UnicodeSegmentation;
+    let start = next_grapheme_start(s, from);
+    if start >= s.len() {
+        return;
+    }
+    for (rel, g) in s[start..].grapheme_indices(true) {
+        if !g.chars().all(char::is_whitespace) {
+            out.push((start + rel) as u32);
+        }
     }
 }
 
@@ -306,6 +403,7 @@ mod unit_tests {
         phase.step(RevealEvent::Commit {
             content: "0123456789 next",
             fade: 0.1,
+            unit: crate::el::RevealUnit::Word,
             arrival: Arrival::Kept,
             chain: None,
             now: 0.2,
@@ -315,5 +413,75 @@ mod unit_tests {
         assert_eq!(phase.shown(), "0123456789 next".len());
         let fade = phase.fade().expect("the new word fades");
         assert_eq!(fade.alpha(0, 0.2), 1.0, "the dropped words keep their full alpha");
+    }
+
+    #[test]
+    fn grapheme_starts_keep_combining_marks_and_zwj_clusters_intact() {
+        let s = "e\u{0301}👨‍👩‍👧‍👦!";
+        let mut starts = Vec::new();
+        grapheme_starts(s, 0, &mut starts);
+        assert_eq!(starts, [0, "e\u{0301}".len() as u32, "e\u{0301}👨‍👩‍👧‍👦".len() as u32]);
+
+        // Appending a combining mark onto an already-started base continues that cluster.
+        let mut cont = Vec::new();
+        grapheme_starts("e\u{0301}!", 1, &mut cont);
+        assert_eq!(cont, ["e\u{0301}".len() as u32]);
+
+        // Appending a ZWJ continuation onto an emoji continues that cluster without splitting.
+        let mut zwj = Vec::new();
+        grapheme_starts("👩\u{200d}🚀!", "👩".len(), &mut zwj);
+        assert_eq!(zwj, ["👩\u{200d}🚀".len() as u32]);
+    }
+
+    #[test]
+    fn grapheme_mode_schedules_unspaced_cjk_append_and_accelerates_long_bursts() {
+        let mut phase = RevealPhase::Idle { shown: 0 };
+        let burst = "山河日月".repeat(64);
+        phase.step(RevealEvent::Commit {
+            content: &burst,
+            fade: 0.16,
+            unit: crate::el::RevealUnit::Grapheme,
+            arrival: Arrival::Kept,
+            chain: None,
+            now: 0.0,
+            reduced_motion: false,
+        });
+        assert_eq!(phase.words().len(), 256, "each CJK grapheme gets its own fade start");
+        let burst_step = phase.words()[1].1 - phase.words()[0].1;
+        let burst_span = phase.words().last().unwrap().1 - phase.words()[0].1;
+        assert!(burst_step > 0.0, "grapheme starts are strictly increasing");
+        assert!(burst_span <= 0.46, "long burst accelerates to catch up gracefully: span={burst_span}");
+
+        // After the burst finishes, appending unspaced CJK schedules 2 new starts at smoother pace.
+        phase.step(RevealEvent::Tick { now: 2.0 });
+        assert!(!phase.fading());
+        let mut full = burst;
+        full.push_str("星辰");
+        phase.step(RevealEvent::Commit {
+            content: &full,
+            fade: 0.16,
+            unit: crate::el::RevealUnit::Grapheme,
+            arrival: Arrival::Kept,
+            chain: None,
+            now: 2.0,
+            reduced_motion: false,
+        });
+        assert_eq!(phase.words().len(), 2, "appended unspaced CJK schedules 2 new fade starts");
+        let short_step = phase.words()[1].1 - phase.words()[0].1;
+        assert!(short_step > burst_step * 5.0, "short append paces slower ({short_step}) than 256-char burst ({burst_step})");
+    }
+
+    #[test]
+    fn visible_cutoff_tracks_first_unstarted_unit() {
+        let phase = RevealPhase::Fading {
+            shown: 11,
+            words: vec![(0, 0.0), (6, 0.05)],
+            fade: 0.1,
+        };
+        let fade = phase.fade().unwrap();
+        assert_eq!(fade.visible_cutoff(0.0), Some(0));
+        assert_eq!(fade.visible_cutoff(0.02), Some(6));
+        assert_eq!(fade.visible_cutoff(0.05), Some(6));
+        assert_eq!(fade.visible_cutoff(0.06), None);
     }
 }

@@ -369,3 +369,85 @@ fn cross_chunk_selection_and_copy_source_work() {
     assert_eq!(src_partial, expected_partial);
     assert_eq!(src_whole, src);
 }
+#[test]
+fn markdown_grapheme_reveal_and_trailing_caret_track_across_styled_runs_and_paragraphs() {
+    struct MdRevealState {
+        src: String,
+        grapheme: bool,
+        cursor: rune::Live<[f32; 4]>,
+    }
+
+    let view = |s: &MdRevealState, _: &mut rune::Cx<MdRevealState>| -> rune::El {
+        let mut md = Markdown::new(&s.src).streaming(true).reveal_caret_into(&s.cursor);
+        md = if s.grapheme {
+            md.reveal_graphemes(0.16)
+        } else {
+            md.reveal(0.16)
+        };
+        col().w(200.0).h(500.0).child(md.build(&Kit::neutral(true)).key("md"))
+    };
+
+    // 1. Word-mode Markdown prose with styled runs and multiple paragraphs: caret advances
+    //    frame-by-frame without new chunks across soft wraps and paragraph boundaries.
+    let mut rt = Runtime::new(
+        MdRevealState {
+            src: String::new(),
+            grapheme: false,
+            cursor: rune::Live::new([0.0; 4]),
+        },
+        view,
+        (200.0, 500.0),
+        Env::new(true, 1.0),
+    );
+    rt.frame(0.0);
+    rt.frame(1.0 / 60.0);
+
+    rt.update(|s, _| {
+        s.src = "we can still reach the **station** before the `last` train leaves\n\nuntil we see the lights on the platform".to_owned();
+    });
+    rt.frame(1.0 / 60.0);
+    let early = rt.reveal_caret("md").expect("early markdown reveal caret");
+    assert_eq!(early, rt.state.cursor.get());
+
+    let mut ys = vec![(early[1] * 10.0).round() as i32];
+    for _ in 0..50 {
+        rt.frame(1.0 / 60.0);
+        let c = rt.reveal_caret("md").expect("markdown reveal caret");
+        assert_eq!(c, rt.state.cursor.get());
+        ys.push((c[1] * 10.0).round() as i32);
+    }
+    ys.dedup();
+    assert!(
+        ys.len() >= 3,
+        "Markdown reveal caret advances across wrapped lines and paragraph boundary without new chunks: {ys:?}"
+    );
+    let settled = rt.reveal_caret("md").unwrap();
+    assert!(settled[1] > early[1], "Markdown caret settled in second paragraph: {early:?} -> {settled:?}");
+
+    // 2. Grapheme-mode Markdown prose advances through unspaced CJK and punctuation bursts.
+    let mut gr = Runtime::new(
+        MdRevealState {
+            src: String::new(),
+            grapheme: true,
+            cursor: rune::Live::new([0.0; 4]),
+        },
+        view,
+        (160.0, 500.0),
+        Env::new(true, 1.0),
+    );
+    gr.frame(0.0);
+    gr.frame(1.0 / 60.0);
+
+    gr.update(|s, _| s.src = "山河日月".repeat(24));
+    gr.frame(1.0 / 60.0);
+    let cjk_early = gr.reveal_caret("md").expect("early CJK markdown caret");
+    for _ in 0..50 {
+        gr.frame(1.0 / 60.0);
+    }
+    let cjk_done = gr.reveal_caret("md").expect("settled CJK markdown caret");
+    assert_eq!(cjk_done, gr.state.cursor.get());
+    assert!(
+        cjk_done[1] > cjk_early[1],
+        "grapheme-mode Markdown caret advances across wrapped CJK lines: {cjk_early:?} -> {cjk_done:?}"
+    );
+}

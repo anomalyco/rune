@@ -63,6 +63,7 @@ mod remount;
 mod renderer_kind_backing;
 mod reveal_chain;
 mod reveal_fps;
+mod reveal_grapheme;
 mod reveal_phase;
 mod rich_blocks;
 mod rich_code_block;

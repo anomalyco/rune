@@ -131,10 +131,7 @@ pub use shader::ShaderSpec;
 pub use shader::ShaderUniforms;
 pub(crate) use sticky::{Sticky, StickyEdge};
 pub(crate) use text_spec::{Elide, Extract, InlineAnchor, LinkIds, TextCold, TextDir, TextDirEvent, TextFlags, TextRare, TrailingLastLine, sort_dedup_a11y_replacements, step_text_dir, wipe_links, wipe_string};
-pub use text_spec::LineFill;
-pub use text_spec::TextShadow;
-pub use text_spec::TextSpec;
-pub use text_spec::TextStroke;
+pub use text_spec::{LineFill, RevealUnit, TextShadow, TextSpec, TextStroke};
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) use tx::PreparedRequest;
 pub(crate) use tx::{Commit, FocusAsk, MenuReturnFocusOp, FullScreenRequest, HoverSnapshot, InputVisualSnapshot, InputVisualSource, KeyedWake, KeyedWakeOp, KeymapSnapshot, KeymapTxOp, MotionSource, SelectRequest, SharedWindowRequest, SubtreeCaptureFn, SubtreeCaptureRequest, TraceCalls, innermost_hover_key, normalize_wake_deadline};
@@ -421,6 +418,7 @@ pub(crate) enum PickRead {
         key: String,
         f: Rc<std::cell::Cell<Option<PresentedReadFn>>>,
     },
+    RevealCaret { key: String, f: Rc<std::cell::Cell<Option<LayoutReadFn>>> },
     Anchor {
         key: String,
         f: Rc<std::cell::Cell<Option<AnchorReadFn>>>,
@@ -437,6 +435,7 @@ impl std::fmt::Debug for PickRead {
             Self::FrameDamage { .. } => f.write_str("PickRead::FrameDamage"),
             Self::Layout { .. } => f.write_str("PickRead::Layout"),
             Self::Presented { .. } => f.write_str("PickRead::Presented"),
+            Self::RevealCaret { .. } => f.write_str("PickRead::RevealCaret"),
             Self::Anchor { .. } => f.write_str("PickRead::Anchor"),
         }
     }

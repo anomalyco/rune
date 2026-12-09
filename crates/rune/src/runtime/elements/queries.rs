@@ -236,6 +236,156 @@ impl RuntimeCore {
         self.text_index_at(i, x, y)
     }
 
+    /// The trailing visual caret rect `[x, y, w, h]` in window points of the last grapheme that
+    /// has started to appear inside the mounted, non-exiting, non-secure text element or
+    /// container subtree named `key` (key or key path).
+    ///
+    /// `x` sits at the trailing edge of that grapheme (following soft wraps, styled runs,
+    /// combining marks, joined emoji, RTL/BiDi runs, and paragraph boundaries), `y` and `h` span
+    /// its visual line, and `w` is the caret width (`CaretStyle::DEFAULT_WIDTH`, or the text's
+    /// `El::caret_style` width). Advances frame-by-frame while streaming reveal plays (even when
+    /// no new text chunk arrives) and settles at the end of the text once reveal completes or
+    /// under reduced motion. Returns `None` when `key` is missing, exiting, unmounted, secure, or
+    /// contains no laid-out text.
+    pub fn reveal_caret(&self, key: &str) -> Option<[f32; 4]> {
+        let i = self.live_named(None, key)?;
+        self.reveal_caret_of_node(i)
+    }
+
+    /// Trailing visual caret rect `[x, y, w, h]` of the last visible revealed grapheme in the
+    /// subtree rooted at `root`.
+    pub(in crate::runtime) fn reveal_caret_of_node(&self, root: usize) -> Option<[f32; 4]> {
+        if self.subtree_exiting(root) || self.subtree_unmounted(root) {
+            return None;
+        }
+        if std::iter::successors(Some(root), |&p| self.tree.nodes[p].parent())
+            .any(|k| self.tree.nodes[k].is_secure())
+        {
+            return None;
+        }
+        let nodes = &self.tree.nodes;
+        let end = reveal_subtree_end(nodes, root);
+        let mut any_reveal = false;
+        let mut first_reveal: Option<(usize, usize)> = None;
+        let mut last_visible_reveal: Option<(usize, usize)> = None;
+        let mut first_any: Option<(usize, usize)> = None;
+        let mut last_visible_any: Option<(usize, usize)> = None;
+
+        let mut j = root;
+        while j < end {
+            let n = &nodes[j];
+            if j > root && (self.subtree_exiting(j) || n.is_secure()) {
+                j = reveal_subtree_end(nodes, j);
+                continue;
+            }
+            if let Some(spec) = n.text()
+                && (n.text_layout().is_some() || spec.positioned().is_some())
+            {
+                let content = spec.display_str(n.input.as_deref());
+                let (byte, has_visible) = if spec.cold.advance_in.is_none()
+                    && let Some(fade) = self.motion.reveal_fade(n.id)
+                {
+                    let now = self.scene.store().node_time(n.id);
+                    match fade.visible_cutoff(now) {
+                        Some(cutoff) => {
+                            let clamped = content.floor_char_boundary(cutoff.min(content.len()));
+                            let trimmed = content[..clamped].trim_end().len();
+                            (trimmed, trimmed > 0)
+                        }
+                        None => (content.len(), !content.trim_end().is_empty()),
+                    }
+                } else {
+                    (content.len(), !content.trim_end().is_empty())
+                };
+                if first_any.is_none() {
+                    first_any = Some((j, byte));
+                }
+                if has_visible {
+                    last_visible_any = Some((j, byte));
+                }
+                if spec.reveal >= 0.0 {
+                    any_reveal = true;
+                    if first_reveal.is_none() {
+                        first_reveal = Some((j, byte));
+                    }
+                    if has_visible {
+                        last_visible_reveal = Some((j, byte));
+                    }
+                }
+            }
+            j += 1;
+        }
+        let (target, byte) = if any_reveal {
+            last_visible_reveal.or(first_reveal)?
+        } else {
+            last_visible_any.or(first_any)?
+        };
+        let affinity = if byte > 0 {
+            parley::Affinity::Upstream
+        } else {
+            parley::Affinity::Downstream
+        };
+        self.reveal_caret_for_text_node(target, byte, affinity)
+    }
+
+    fn reveal_caret_for_text_node(
+        &self,
+        i: usize,
+        byte: usize,
+        affinity: parley::Affinity,
+    ) -> Option<[f32; 4]> {
+        let n = &self.tree.nodes[i];
+        let spec = n.text()?;
+        let valid_drawn = self.tree.built
+            && self.paint.drawn.get(i).is_some_and(|d| d[2] > 0.0 || d[3] > 0.0);
+        let rect = self.drawn_box(i);
+        let z = if valid_drawn {
+            self.paint.drawn_scale.get(i).copied().unwrap_or(1.0).max(1e-4)
+        } else {
+            1.0
+        };
+        let width_pt = spec
+            .cold
+            .caret_style
+            .map_or(crate::CaretStyle::DEFAULT_WIDTH, |st| st.width);
+        if let Some(pt) = spec.positioned() {
+            let tf = crate::runtime::selection::positioned::PositionedTransform::from_window_box(
+                n, pt, rect, z,
+            );
+            let c = pt.caret(byte.min(pt.len()))?;
+            return Some([
+                tf.ox + c[0] * tf.sx,
+                tf.oy + c[1] * tf.sy,
+                width_pt,
+                (c[3] * tf.sy).max(1.0),
+            ]);
+        }
+        let laid = n.text_layout()?;
+        let flow = laid.view();
+        let s = self.env.scale;
+        let [mut ox, oy] = links::origin(n, spec, flow, rect, s, z);
+        if let Some(inp) = n.input.as_deref()
+            && inp.single_line
+        {
+            ox -= self.edit.single_line_scroll(&n.path) * z;
+        }
+        let content = spec.display_str(n.input.as_deref());
+        let clamped = content.floor_char_boundary(byte.min(content.len()));
+        let drawn_byte = n.elided.map_or(clamped, |e| e.range(clamped, clamped).0);
+        let bb = flow.caret(drawn_byte, affinity, 0.0);
+        let h = if bb.y1 > bb.y0 {
+            ((bb.y1 - bb.y0) as f32 / s) * z
+        } else {
+            spec.style.line_px() * z
+        };
+        Some([
+            ox + (bb.x0 as f32 / s) * z,
+            oy + (bb.y0 as f32 / s) * z,
+            width_pt,
+            h,
+        ])
+    }
+
     /// The current tree's laid-out rect of `key` (a key or key path) in window points, after its
     /// viewports' scrolling, for [`Tx::read_layout`](crate::Tx::read_layout). It notes no layout
     /// read, so nothing re-runs when the rect moves.
@@ -257,4 +407,13 @@ impl RuntimeCore {
             .map_or(0.0, |s| if v.horizontal { s.x.offset } else { s.offset });
         v.scroll_anchor(scroll_offset)
     }
+}
+
+#[inline]
+fn reveal_subtree_end(nodes: &[Node], root: usize) -> usize {
+    let mut end = root + 1;
+    while end < nodes.len() && nodes[end].parent().is_some_and(|p| p >= root) {
+        end += 1;
+    }
+    end
 }

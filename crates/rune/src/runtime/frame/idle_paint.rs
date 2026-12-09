@@ -67,6 +67,7 @@ impl RuntimeCore {
             && self.motion.flights().is_empty()
             && self.motion.flying.is_empty()
             && !self.motion.loops_active()
+            && !self.motion.has_fading_reveals(&self.scene)
             && loop_wake_ok
             && !self.motion.launches().placeholder_fading(self.t, self.reduced_motion)
             && !self.scene.store().running()

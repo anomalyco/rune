@@ -393,6 +393,35 @@ fn shows(map: &BlockMap, r: &Range<usize>) -> bool {
     }
 }
 
+impl super::Markdown {
+    /// Streaming word reveal in seconds (see [`rune::El::reveal`]); 0 shows words at once.
+    pub fn reveal(mut self, word_fade: f32) -> Self {
+        self.reveal = word_fade.max(0.0);
+        self
+    }
+    /// Selects whether [`Self::reveal`] schedules fade starts per word (default) or per Unicode
+    /// extended grapheme cluster ([`rune::RevealUnit::Grapheme`]). Order-independent with
+    /// [`Self::reveal`].
+    pub fn reveal_unit(mut self, unit: rune::RevealUnit) -> Self {
+        self.reveal_unit = unit;
+        self
+    }
+    /// Streaming grapheme-cluster reveal for Markdown prose (shorthand for
+    /// `.reveal(grapheme_fade).reveal_unit(rune::RevealUnit::Grapheme)`).
+    pub fn reveal_graphemes(mut self, grapheme_fade: f32) -> Self {
+        self.reveal = grapheme_fade.max(0.0);
+        self.reveal_unit = rune::RevealUnit::Grapheme;
+        self
+    }
+    /// Writes the trailing visual caret rect `[x, y, w, h]` of the last visible revealed grapheme
+    /// across this document's blocks into `rect` on every frame it moves (see
+    /// [`rune::El::reveal_caret_into`]).
+    pub fn reveal_caret_into(mut self, rect: &rune::Live<[f32; 4]>) -> Self {
+        self.reveal_caret = Some(rect.clone());
+        self
+    }
+}
+
 #[cfg(test)]
 #[path = "stream_tests.rs"]
 mod tests;

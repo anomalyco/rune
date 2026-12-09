@@ -368,6 +368,7 @@ fn same_handlers(
         on_intersection,
         on_mount,
         drawn_rect,
+        reveal_caret,
         on_scroll_offset,
         selection_copy,
         selection_copy_html,
@@ -470,6 +471,11 @@ fn same_handlers(
         }
         && opt_rc_eq(&a.on_mount, on_mount)
         && match (&a.drawn_rect, drawn_rect) {
+            (None, None) => true,
+            (Some(la), Some(lb)) => std::sync::Arc::ptr_eq(&la.source, &lb.source),
+            _ => false,
+        }
+        && match (&a.reveal_caret, reveal_caret) {
             (None, None) => true,
             (Some(la), Some(lb)) => std::sync::Arc::ptr_eq(&la.source, &lb.source),
             _ => false,
