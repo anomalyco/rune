@@ -127,7 +127,7 @@ pub(crate) fn render_stage_section<S: 'static>(
         spans_digest,
         *theme,
     );
-    let stage_body = rune::memo(format!("{key_prefix}-stage-body"), stage_body_ver, || {
+    let stage_body = rune::memo(format!("{key_prefix}-sbody"), stage_body_ver, || {
         let (slices, total, center_ms) = match resolve_stage_slices(w, mode) {
             Some((sl, t, c)) => (sl, t, Some(c)),
             None => (Vec::new(), 0.0, None),
@@ -310,8 +310,9 @@ pub(crate) fn render_stage_section<S: 'static>(
             let (memo_s, memo_cold) = format_cache_pct(w.caches.memo);
             let (paint_s, paint_cold) = format_cache_pct(w.caches.paint);
             let (app_s, app_cold) = format_cache_pct(w.caches.app);
-            let pair = |lbl: &'static str, val: String, cold: bool| {
+            let pair = |key: String, lbl: &'static str, val: String, cold: bool| {
                 row()
+                    .key(key)
                     .gap(4.0)
                     .items_center()
                     .shrink_by(0.0)
@@ -324,26 +325,39 @@ pub(crate) fn render_stage_section<S: 'static>(
                     )
                     .child(
                         text(val)
-                            .font(typo::MICRO_MED)
-                            .color(if cold { theme.amber } else { theme.text_muted })
+                            .font(typo::META_MED)
+                            .color(if cold { theme.amber } else { theme.text_chrome })
                             .nowrap()
                             .dir(Direction::Ltr),
                     )
             };
+            let values = row()
+                .gap(6.0)
+                .items_center()
+                .shrink_by(0.0)
+                .child(pair(format!("{key_prefix}-cm"), "Memo", memo_s, memo_cold))
+                .child(sep_dot(&format!("{key_prefix}-c1"), theme))
+                .child(pair(format!("{key_prefix}-cp"), "Paint", paint_s, paint_cold))
+                .child(sep_dot(&format!("{key_prefix}-c2"), theme))
+                .child(pair(format!("{key_prefix}-ca"), "App", app_s, app_cold));
             sec = sec.child(h_rule(&format!("{key_prefix}-cr"), theme)).child(
                 row()
                     .key(format!("{key_prefix}-caches"))
                     .w_full()
-                    .h(14.0)
+                    .h(17.0)
                     .items_center()
+                    .justify_between()
                     .gap(6.0)
                     .shrink_by(0.0)
                     .clip_soft(0.0)
-                    .child(pair("Memo", memo_s, memo_cold))
-                    .child(sep_dot(&format!("{key_prefix}-c1"), theme))
-                    .child(pair("Paint", paint_s, paint_cold))
-                    .child(sep_dot(&format!("{key_prefix}-c2"), theme))
-                    .child(pair("App", app_s, app_cold)),
+                    .child(
+                        text("Cache")
+                            .font(typo::MICRO)
+                            .color(theme.text_muted)
+                            .nowrap()
+                            .dir(Direction::Ltr),
+                    )
+                    .child(values),
             );
         }
 

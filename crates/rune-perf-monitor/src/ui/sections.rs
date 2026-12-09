@@ -270,7 +270,7 @@ pub(crate) fn render_frame_section<S: 'static>(
         ah as i32,
         *theme,
     );
-    let hist_and_alloc = rune::memo(format!("{key_prefix}-frame-charts"), charts_ver, || {
+    let hist_and_alloc = rune::memo(format!("{key_prefix}-fplots"), charts_ver, || {
         let mut axis = el()
             .key(format!("{key_prefix}-axis"))
             .w(axis_w)

@@ -7,6 +7,9 @@
 use rune::color::srgb_decode;
 use rune::{Color, TextStyle};
 
+/// Outer card corner radius (logical points) shared by all four docked panel layouts.
+pub const CARD_CORNER_RADIUS: f32 = 10.0;
+
 const DARK_STAGE_RGB: [u32; 9] = [
     0x2f2f2f, 0x434343, 0x5a5a5a, 0x787878, 0xa4a4a4, 0xdcdcdc, 0x4e4e4e, 0x393939, 0x262626,
 ];

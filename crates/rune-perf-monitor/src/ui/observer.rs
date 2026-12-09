@@ -4,24 +4,34 @@
 //! keeping the off-UI-thread memory worker subscribed only while at least one visible window is
 //! un-frozen.
 
-use std::cell::{Cell, RefCell};
+use std::cell::{Cell, Ref, RefCell};
 use std::rc::Rc;
+use std::sync::OnceLock;
 use std::time::Duration;
 
 use rune::time::Instant;
 use rune::{FrameGate, FrameObservation, FrameOutcome, Shape, Waker};
 
+use crate::ui::PerfSpanEntry;
 use crate::ui::charts::{ChartOpts, PerfChartKind, build_live_shape};
 use crate::ui::ring::{CeilEvent, CeilState, LiveBar, LiveRing, step_ceil};
 use crate::ui::snapshot::{ProcessMetrics, dur_ms};
 use crate::ui::theme::PerfTheme;
 use crate::{
-    Capture, HostSpanHandle, MemorySample, MonitorConfig, ProcessHistory, ProcessSampler,
-    SamplingLease, WindowMonitor,
+    Capture, HostAttribution, HostSpanHandle, HostSpanTable, MemorySample, MonitorConfig,
+    ProcessHistory, ProcessSampler, SamplingLease, WindowMonitor, WindowSnapshot,
 };
 
 /// Minimum spacing between shared OS process memory worker requests (`1 Hz`).
 pub const MEMORY_SAMPLE_INTERVAL: Duration = Duration::from_millis(1_000);
+
+/// Common monotonic process launch origin shared across per-window frame and shared process
+/// memory projections so `at_ms` and `last_rest_reclaim_at_ms` align on one timeline.
+#[inline]
+pub fn launch_origin() -> Instant {
+    static ORIGIN: OnceLock<Instant> = OnceLock::new();
+    *ORIGIN.get_or_init(rune::time::now)
+}
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(super) enum SelfDraw {
@@ -40,11 +50,84 @@ pub(super) enum WakeSlot {
 pub(super) struct MonitorCore {
     pub(super) config: MonitorConfig,
     pub(super) monitor: WindowMonitor,
+    pub(super) origin: Instant,
     pub(super) live_ring: LiveRing,
     pub(super) ceil_state: CeilState,
     pub(super) raw_gen: u64,
     pub(super) self_draw: SelfDraw,
     waker: Option<Waker>,
+}
+
+/// Borrowed read-only guard over a window's underlying [`WindowMonitor`] evaluated at a fixed
+/// monotonic instant, without cloning frame or breach rings.
+///
+/// Dropping this guard releases the internal `RefCell` borrow; avoid holding it across calls to
+/// [`PerfObserverHandle::observe`] or mutating methods on [`super::PerfPanelState`].
+pub struct WindowMonitorSnapshot<'a> {
+    core: Ref<'a, MonitorCore>,
+    at: Instant,
+}
+
+impl WindowMonitorSnapshot<'_> {
+    /// Returns the zero-clone [`WindowSnapshot`] evaluated at the requested instant (or the pinned
+    /// freeze instant while [`Capture::Frozen`]).
+    #[inline]
+    pub fn snapshot(&self) -> WindowSnapshot<'_> {
+        self.core.monitor.snapshot(self.at)
+    }
+
+    /// Shared monotonic launch-origin timestamp for computing aligned frame and memory `at_ms`.
+    #[inline]
+    pub fn origin(&self) -> Instant {
+        self.core.origin
+    }
+
+    /// Converts `sample_at` into non-negative milliseconds elapsed since [`Self::origin`].
+    #[inline]
+    pub fn at_ms(&self, sample_at: Instant) -> f64 {
+        dur_ms(sample_at.saturating_duration_since(self.core.origin))
+    }
+
+    /// Active validated [`MonitorConfig`] (`work_budget`, `minimum_samples`, etc.).
+    #[inline]
+    pub fn config(&self) -> &MonitorConfig {
+        &self.core.config
+    }
+
+    /// Active hysteresis-smoothed Y-axis ceiling rung in milliseconds.
+    #[inline]
+    pub fn ceil_ms(&self) -> f32 {
+        self.core.ceil_state.rung_ms()
+    }
+
+    /// Read-only reference to the underlying [`WindowMonitor`].
+    #[inline]
+    pub fn monitor(&self) -> &WindowMonitor {
+        &self.core.monitor
+    }
+
+    /// Most recently drained [`HostAttribution`] for host sub-span attribution.
+    #[inline]
+    pub fn last_host_attribution(&self) -> Option<HostAttribution> {
+        self.core.monitor.last_host_attribution()
+    }
+
+    /// Active allowlisted [`HostSpanTable`] registered on this window monitor.
+    #[inline]
+    pub fn host_span_table(&self) -> HostSpanTable {
+        self.core.monitor.host_span_table()
+    }
+
+    /// Converts the most recently available [`crate::HostSpanSummary`] into [`PerfSpanEntry`] rows
+    /// suitable for [`super::PerfAttribution::spans`].
+    pub fn recent_host_spans(&self) -> Vec<PerfSpanEntry<'static>> {
+        match self.core.monitor.last_host_attribution() {
+            Some(HostAttribution::Available(summary)) => {
+                PerfSpanEntry::from_host_summary(&summary, &self.core.monitor.host_span_table())
+            }
+            _ => Vec::new(),
+        }
+    }
 }
 
 /// Cloneable UI-thread handle binding `App::on_frame_observation_when` directly to one window's
@@ -72,6 +155,7 @@ impl PerfObserverHandle {
             core: Rc::new(RefCell::new(MonitorCore {
                 config,
                 monitor,
+                origin: launch_origin(),
                 live_ring: LiveRing::new(),
                 ceil_state: CeilState::new(budget_ms),
                 raw_gen: 0,
@@ -98,6 +182,52 @@ impl PerfObserverHandle {
         if let Ok(mut core) = self.core.try_borrow_mut() {
             core.waker = waker;
         }
+    }
+
+    /// Returns the shared monotonic launch-origin timestamp used for `at_ms` projections.
+    #[inline]
+    pub fn launch_origin(&self) -> Instant {
+        self.core
+            .try_borrow()
+            .map_or_else(|_| launch_origin(), |c| c.origin)
+    }
+
+    /// Borrows a read-only [`WindowMonitorSnapshot`] evaluated at `at` (or `None` if currently
+    /// mutably borrowed during re-entrant observation).
+    pub fn window_snapshot(&self, at: Instant) -> Option<WindowMonitorSnapshot<'_>> {
+        let core = self.core.try_borrow().ok()?;
+        Some(WindowMonitorSnapshot { core, at })
+    }
+
+    /// Invokes `f` with a borrowed zero-clone [`WindowSnapshot`] evaluated at `at` and the
+    /// shared launch-origin timestamp, returning `None` on re-entrant mutable borrow.
+    pub fn with_window_snapshot<R>(
+        &self,
+        at: Instant,
+        f: impl FnOnce(&WindowSnapshot<'_>, Instant) -> R,
+    ) -> Option<R> {
+        let core = self.core.try_borrow().ok()?;
+        let snap = core.monitor.snapshot(at);
+        Some(f(&snap, core.origin))
+    }
+
+    /// Returns the most recently drained [`HostAttribution`], or `None` if unavailable.
+    pub fn last_host_attribution(&self) -> Option<HostAttribution> {
+        self.core.try_borrow().ok()?.monitor.last_host_attribution()
+    }
+
+    /// Returns the active allowlisted [`HostSpanTable`] (empty on re-entrant borrow).
+    pub fn host_span_table(&self) -> HostSpanTable {
+        self.core
+            .try_borrow()
+            .map_or_else(|_| HostSpanTable::empty(), |c| c.monitor.host_span_table())
+    }
+
+    /// Converts the most recently available [`crate::HostSpanSummary`] into [`PerfSpanEntry`] rows.
+    pub fn recent_host_spans(&self) -> Vec<PerfSpanEntry<'static>> {
+        self.window_snapshot(launch_origin())
+            .map(|g| g.recent_host_spans())
+            .unwrap_or_default()
     }
 
     /// Opaque pointer identity distinguishing independent window monitor instances in `memo`.
@@ -283,14 +413,29 @@ enum SamplingMode {
 /// Construct one `PerfProcessFeed` per application process and pass `&mut feed` to each open
 /// window's [`PerfPanelState::poll`]. The underlying OS memory worker stays active only while at
 /// least one visible, un-frozen panel holds a [`SamplingLease`].
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct PerfProcessFeed {
     sampler: ProcessSampler,
     history: ProcessHistory,
+    origin: Instant,
     revision: u64,
     last_sample_at: Option<Instant>,
     last_request_at: Option<Instant>,
     mode: SamplingMode,
+}
+
+impl Default for PerfProcessFeed {
+    fn default() -> Self {
+        Self {
+            sampler: ProcessSampler::default(),
+            history: ProcessHistory::default(),
+            origin: launch_origin(),
+            revision: 0,
+            last_sample_at: None,
+            last_request_at: None,
+            mode: SamplingMode::default(),
+        }
+    }
 }
 
 impl PerfProcessFeed {
@@ -315,6 +460,19 @@ impl PerfProcessFeed {
             sampler,
             ..Self::default()
         }
+    }
+
+    /// Overrides the monotonic launch origin used when projecting memory timestamps.
+    #[inline]
+    pub fn with_origin(mut self, origin: Instant) -> Self {
+        self.origin = origin;
+        self
+    }
+
+    /// Shared monotonic launch origin used when projecting memory timestamps.
+    #[inline]
+    pub fn origin(&self) -> Instant {
+        self.origin
     }
 
     /// Shared [`ProcessSampler`] handle.
@@ -397,8 +555,9 @@ impl PerfProcessFeed {
         self.revision = self.revision.wrapping_add(1);
     }
 
-    /// Projects the current process history into an immutable [`ProcessMetrics`].
+    /// Projects the current process history into an immutable [`ProcessMetrics`] using
+    /// [`Self::origin`] (shared with [`launch_origin`] by default).
     pub fn metrics(&self) -> ProcessMetrics {
-        ProcessMetrics::from_history(&self.history, self.revision)
+        ProcessMetrics::from_history_with_origin(&self.history, self.origin, self.revision)
     }
 }

@@ -1,5 +1,7 @@
 //! Docked presentation layout enum for [`super::PerfPanel`].
 
+use crate::ui::layout_full::{BOTTOM_AUTO_TAPE_HEIGHT, RIGHT_AUTO_TAPE_WIDTH, right_full_width};
+
 /// Docked presentation layout of [`super::PerfPanel`].
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum PerfLayout {
@@ -64,6 +66,33 @@ impl PerfLayout {
     #[inline]
     pub const fn is_right(self) -> bool {
         matches!(self, Self::RightTape | Self::RightFull)
+    }
+
+    /// Returns `true` when `(avail_w, avail_h)` is too tight to show the expanded layout on this
+    /// edge, forcing compact tape mode and hiding the expand chevron.
+    ///
+    /// Non-positive or non-finite dimensions are treated as unspecified (`false`).
+    #[inline]
+    pub fn is_forced_compact(self, avail_w: f32, avail_h: f32) -> bool {
+        if self.is_bottom() {
+            avail_h.is_finite() && avail_h > 0.0 && avail_h < BOTTOM_AUTO_TAPE_HEIGHT
+        } else {
+            avail_w.is_finite()
+                && avail_w > 0.0
+                && right_full_width(avail_w) < RIGHT_AUTO_TAPE_WIDTH
+        }
+    }
+
+    /// Resolves the effective render layout for `(avail_w, avail_h)` without mutating the saved
+    /// layout preference: collapses `BottomFull -> BottomTape` when `0 < avail_h < 340 pt` and
+    /// `RightFull -> RightTape` when `right_full_width(avail_w) < 220 pt`.
+    #[inline]
+    pub fn effective_for_viewport(self, avail_w: f32, avail_h: f32) -> Self {
+        if !self.is_compact() && self.is_forced_compact(avail_w, avail_h) {
+            self.toggle_compact()
+        } else {
+            self
+        }
     }
 
     /// Human-readable layout label.

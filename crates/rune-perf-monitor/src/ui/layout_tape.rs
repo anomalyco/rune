@@ -9,9 +9,10 @@ use crate::ui::charts::{ChartOpts, PerfChartKind};
 use crate::ui::dock::PerfLayout;
 use crate::ui::donut::tape_stage_summary;
 use crate::ui::format::{format_activity, format_bin_short, format_bytes_mb, format_signed_rate};
+use crate::ui::memory_section::format_memory_tooltip;
 use crate::ui::ring::DEFAULT_BUDGET_MS;
 use crate::ui::snapshot::{PrimaryMemoryKind, ProcessStatus, primary_memory};
-use crate::ui::theme::typo;
+use crate::ui::theme::{CARD_CORNER_RADIUS, typo};
 use crate::ui::{
     PanelViewCtx, chart_el, chart_tray, export_icon_button, f32_canon_bits, freeze_icon_button,
     h_rule, led_dot, pinned_card_controls, sep_dot,
@@ -56,14 +57,19 @@ pub(crate) fn render_bottom_tape<S: 'static>(ctx: &PanelViewCtx<'_, S>) -> El {
         .latest()
         .map(|s| primary_memory(s, cfg!(target_os = "windows")));
 
+    let ctl_reserve = if ctx.forced_compact {
+        BOTTOM_CTL_SIZE
+    } else {
+        BOTTOM_CTL_PAIR_W
+    };
     let show_stage = card_w >= 520.0;
     let show_mem = card_w >= 440.0 && mem_supported;
     let show_slope = climbing && show_mem && card_w >= 660.0;
     let show_act = card_w >= 290.0;
     let show_freeze = card_w >= 560.0;
     let show_export =
-        ctx.export_enabled && (inner_w - BOTTOM_CTL_PAIR_W - BOTTOM_CTL_SIZE - 12.0) >= 100.0;
-    let action_reserve = BOTTOM_CTL_PAIR_W
+        ctx.export_enabled && (inner_w - ctl_reserve - BOTTOM_CTL_SIZE - 12.0) >= 100.0;
+    let action_reserve = ctl_reserve
         + if show_export {
             BOTTOM_CTL_SIZE + 2.0
         } else {
@@ -167,7 +173,7 @@ pub(crate) fn render_bottom_tape<S: 'static>(ctx: &PanelViewCtx<'_, S>) -> El {
             );
         if let Some(m) = pm {
             mem_row = mem_row
-                .help(format!("{}: {}", m.label, format_bytes_mb(m.bytes, false)))
+                .help(format_memory_tooltip(&m, slope_mb, p.rest_drop_mb()))
                 .help_side(Side::Top);
         }
         if show_slope {
@@ -207,7 +213,7 @@ pub(crate) fn render_bottom_tape<S: 'static>(ctx: &PanelViewCtx<'_, S>) -> El {
             BOTTOM_CTL_SIZE,
         ));
     }
-    tail_btns = tail_btns.child(el().size(BOTTOM_CTL_PAIR_W, 1.0).shrink_by(0.0));
+    tail_btns = tail_btns.child(el().size(ctl_reserve, 1.0).shrink_by(0.0));
     right = right.child(tail_btns);
 
     let mut body = row()
@@ -232,7 +238,7 @@ pub(crate) fn render_bottom_tape<S: 'static>(ctx: &PanelViewCtx<'_, S>) -> El {
             f32_canon_bits(ceil),
             *theme,
         );
-        let tray = rune::memo("bt-tray-memo", tray_ver, || {
+        let tray = rune::memo("bt-tray", tray_ver, || {
             let opts = ChartOpts {
                 ceil_ms: Some(ceil),
                 ..ChartOpts::default()
@@ -276,8 +282,8 @@ pub(crate) fn render_bottom_tape<S: 'static>(ctx: &PanelViewCtx<'_, S>) -> El {
         .h(BOTTOM_TAPE_HEIGHT)
         .fill(theme.bg_base)
         .border(0.5, theme.border_base)
-        .radius(8.0)
-        .clip_rounded(8.0)
+        .radius(CARD_CORNER_RADIUS)
+        .clip_rounded(CARD_CORNER_RADIUS)
         .shrink_by(0.0)
         .child(body)
         .child(pinned)
@@ -354,7 +360,7 @@ pub(crate) fn render_right_tape<S: 'static>(ctx: &PanelViewCtx<'_, S>) -> El {
         track_w as i32,
         *theme,
     );
-    let tray = rune::memo("rt-tray-memo", tray_ver, || {
+    let tray = rune::memo("rt-tray", tray_ver, || {
         let tape_opts = ChartOpts {
             ceil_ms: Some(ceil),
             ..ChartOpts::default()
@@ -443,12 +449,16 @@ pub(crate) fn render_right_tape<S: 'static>(ctx: &PanelViewCtx<'_, S>) -> El {
             );
         if let Some(m) = pm {
             mem_col = mem_col
-                .help(format!("{}: {}", m.label, format_bytes_mb(m.bytes, false)))
+                .help(format_memory_tooltip(
+                    &m,
+                    p.slope_mb_per_sec(),
+                    p.rest_drop_mb(),
+                ))
                 .help_side(Side::Left);
         }
         if show_mini_spark {
             let spark_ver = (ctx.pub_rev, p.revision, p.status, track_w as i32, *theme);
-            let mini_tray = rune::memo("rt-mem-tray-memo", spark_ver, || {
+            let mini_tray = rune::memo("rt-mem-tray", spark_ver, || {
                 chart_tray(
                     "rt-mem-tray",
                     theme,
@@ -512,8 +522,8 @@ pub(crate) fn render_right_tape<S: 'static>(ctx: &PanelViewCtx<'_, S>) -> El {
         .h_full()
         .fill(theme.bg_base)
         .border(0.5, theme.border_base)
-        .radius(8.0)
-        .clip_rounded(8.0)
+        .radius(CARD_CORNER_RADIUS)
+        .clip_rounded(CARD_CORNER_RADIUS)
         .shrink_by(0.0)
         .child(body)
         .child(pinned)
