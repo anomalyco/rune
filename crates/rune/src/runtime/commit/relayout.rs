@@ -434,7 +434,7 @@ impl Measurement<'_> {
             let mut trailing_sizes = inline::measure_trailing_children(&mut taffy, &nodes, text, scale);
             {
                 let _layout_time = crate::frame::profile::Scope::new(crate::frame::profile::Phase::Layout);
-                text_layout::compute_layout_with_trailing(&mut taffy, root_id, room, &nodes, text, scale, &trailing_sizes);
+                text_layout::compute_layout_with_trailing_mut(&mut taffy, root_id, room, &mut nodes, text, scale, &trailing_sizes);
                 // If synchronous fallback registration (e.g. a prewarmed CJK/script cache hit)
                 // advanced `text_epoch` mid-pass, earlier text leaves and reused memos were
                 // measured in the old fonts; re-dirty text leaves and re-measure in the new fonts.
@@ -451,7 +451,7 @@ impl Measurement<'_> {
                         );
                     }
                     trailing_sizes = inline::measure_trailing_children(&mut taffy, &nodes, text, scale);
-                    text_layout::compute_layout_with_trailing(&mut taffy, root_id, room, &nodes, text, scale, &trailing_sizes);
+                    text_layout::compute_layout_with_trailing_mut(&mut taffy, root_id, room, &mut nodes, text, scale, &trailing_sizes);
                 }
                 if self.content_sizing.fits_width()
                     && let Some((max_w, _)) = self.content_limits.1
@@ -463,7 +463,7 @@ impl Measurement<'_> {
                     style.set_width(length(max_w));
                     taffy.set_style_and_mark_ancestors(root_id, style, std::iter::empty());
                     let wrapped_room = Size { width: AvailableSpace::Definite(max_w), ..room };
-                    text_layout::compute_layout_with_trailing(&mut taffy, root_id, wrapped_room, &nodes, text, scale, &trailing_sizes);
+                    text_layout::compute_layout_with_trailing_mut(&mut taffy, root_id, wrapped_room, &mut nodes, text, scale, &trailing_sizes);
                 }
                 // `aspect_fit` elements laid out filling their room; fix each at the largest box
                 // at its ratio inside it and lay out again, so siblings and alignment follow.
@@ -480,7 +480,7 @@ impl Measurement<'_> {
                     }
                 }
                 if refit {
-                    text_layout::compute_layout_with_trailing(&mut taffy, root_id, room, &nodes, text, scale, &trailing_sizes);
+                    text_layout::compute_layout_with_trailing_mut(&mut taffy, root_id, room, &mut nodes, text, scale, &trailing_sizes);
                 }
             }
             self.stats.layout_nodes = nodes.len();
@@ -490,9 +490,10 @@ impl Measurement<'_> {
             self.place(&taffy, &mut nodes);
             above_fit_styles.clear();
             if self.fit_anchored(&mut taffy, &nodes, &mut above_fit_styles) {
-                text_layout::compute_layout_with_trailing(&mut taffy, root_id, room, &nodes, text, scale, &trailing_sizes);
+                text_layout::compute_layout_with_trailing_mut(&mut taffy, root_id, room, &mut nodes, text, scale, &trailing_sizes);
                 self.place(&taffy, &mut nodes);
             }
+            debug_assert!(reused.windows(2).all(|w| w[0].new_start + w[0].len <= w[1].new_start));
             let mut span_idx = 0usize;
             for i in 0..nodes.len() {
                 let Some(spec) = nodes[i].text_spec() else { continue };
@@ -500,44 +501,46 @@ impl Measurement<'_> {
                 let prev_text_epoch = nodes[i].text_epoch();
                 let epoch_stale = prev_text_epoch != text.text_epoch();
                 let mut epoch_bumped = false;
+                while span_idx < reused.len() && reused[span_idx].new_start + reused[span_idx].len <= i {
+                    span_idx += 1;
+                }
+                let reused_old = reused
+                    .get(span_idx)
+                    .filter(|s| i >= s.new_start && i < s.new_start + s.len)
+                    .and_then(|s| self.nodes.get(s.old_start + (i - s.new_start)));
+                let has_inline = text_layout::needs_inline_placement(spec);
                 if spec.cold.live.is_some() {
-                    while span_idx < reused.len() && reused[span_idx].new_start + reused[span_idx].len <= i {
-                        span_idx += 1;
-                    }
-                    let reused_old = reused
-                        .get(span_idx)
-                        .filter(|s| i >= s.new_start && i < s.new_start + s.len)
-                        .and_then(|s| self.nodes.get(s.old_start + (i - s.new_start)));
                     let width_sensitive = spec.wrap || spec.truncate || spec.max_lines > 0;
-                    let kept_valid = nodes[i].text_layout().is_some()
-                        && !epoch_stale
-                        && reused_old.is_some_and(|old| {
-                            !width_sensitive || (old.local.w - old.inset[0] - old.inset[2]).max(0.0) == w
-                        });
+                    let kept_valid = attempt == 0 && nodes[i].text_layout().is_some() && !epoch_stale
+                        && reused_old.is_some_and(|old| !width_sensitive || (old.local.w - old.inset[0] - old.inset[2]).max(0.0) == w);
                     if kept_valid {
-                        if nodes[i].text().is_some_and(|t| !t.cold.inline_boxes.is_empty()) {
-                            inline::place_inline_children(&mut taffy, text, &mut nodes, i, scale);
-                        }
+                        if has_inline { inline::place_inline_children(&mut taffy, text, &mut nodes, i, scale); }
                         continue;
                     }
                     if nodes[i].cold.get().is_some_and(|c| c.live_text_seen.is_some()) {
                         lay_out_text_inner(text, &mut nodes[i], w, scale, true);
                         nodes[i].epoch = crate::runtime::paint_keep::next_epoch();
-                        if nodes[i].text().is_some_and(|t| !t.cold.inline_boxes.is_empty()) {
-                            inline::place_inline_children(&mut taffy, text, &mut nodes, i, scale);
-                        }
+                        if has_inline { inline::place_inline_children(&mut taffy, text, &mut nodes, i, scale); }
                         continue;
                     }
                     if reused_old.is_some() {
                         nodes[i].epoch = crate::runtime::paint_keep::next_epoch();
                         epoch_bumped = true;
                     }
+                } else if attempt == 0 && reused_old.is_some_and(|old| text_layout::can_keep_reused_text_layout(&nodes[i], spec, old, w, scale, epoch_stale)) {
+                    if has_inline { inline::place_inline_children(&mut taffy, text, &mut nodes, i, scale); }
+                    continue;
+                } else if nodes[i].text_layout().is_some_and(|l| !matches!(l, TextLayout::Paragraphs(_))) {
+                    // Drop preserved non-paragraph layout first so `TextSystem`'s cache holds the
+                    // sole `Rc` reference and can re-break in place without cloning shaped runs.
+                    nodes[i].set_text_layout(None);
+                    nodes[i].set_elided(None);
                 }
                 lay_out_text(text, &mut nodes[i], w, scale);
                 if !epoch_bumped && nodes[i].text_epoch() != prev_text_epoch {
                     nodes[i].epoch = crate::runtime::paint_keep::next_epoch();
                 }
-                if nodes[i].text().is_some_and(|t| !t.cold.inline_boxes.is_empty() || t.cold.trailing_last_line.is_some() || !t.cold.line_widgets.is_empty()) {
+                if has_inline {
                     inline::place_inline_children(&mut taffy, text, &mut nodes, i, scale);
                 }
             }
@@ -687,7 +690,19 @@ pub(in crate::runtime) fn lay_out_text(text: &mut TextSystem, n: &mut Node, w: f
     lay_out_text_inner(text, n, w, scale, false);
 }
 
+#[cfg(test)]
+thread_local! {
+    static LAY_OUT_TEXT_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+pub(super) fn take_lay_out_text_calls() -> usize {
+    LAY_OUT_TEXT_CALLS.with(|c| c.replace(0))
+}
+
 fn lay_out_text_inner(text: &mut TextSystem, n: &mut Node, w: f32, scale: f32, live: bool) {
+    #[cfg(test)]
+    LAY_OUT_TEXT_CALLS.with(|c| c.set(c.get() + 1));
     n.clear_tabular_layout();
     let Some(spec) = &n.text() else { return };
     if spec.positioned().is_some() {
