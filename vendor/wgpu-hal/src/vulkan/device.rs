@@ -1029,6 +1029,13 @@ impl crate::Device for super::Device {
                 .max(self.shared.private_caps.scratch_buffer_alignment as u64);
         }
 
+        let allocation_scheme = host_buffer_allocation_scheme(
+            raw,
+            location,
+            requirements.size,
+            self.shared.private_caps.dedicated_allocation,
+        );
+
         let allocation = self
             .mem_allocator
             .lock()
@@ -1040,7 +1047,7 @@ impl crate::Device for super::Device {
                 },
                 location,
                 linear: true, // Buffers are always linear
-                allocation_scheme: gpu_allocator::vulkan::AllocationScheme::GpuAllocatorManaged,
+                allocation_scheme,
             })
             .inspect_err(|_| {
                 unsafe { self.shared.raw.destroy_buffer(raw, None) };
@@ -1394,6 +1401,8 @@ impl crate::Device for super::Device {
             temp: super::Temp::default(),
             free: Vec::new(),
             discarded: Vec::new(),
+            pool_trim: super::command::PoolTrimState::default(),
+            current_submission_commands: 0,
             rpass_debug_marker_active: false,
             end_of_pass_timer_query: None,
             framebuffers: Default::default(),
@@ -3110,7 +3119,125 @@ impl super::DeviceShared {
     }
 }
 
+/// Rune: minimum memory-requirement size (256 KiB) at which host-visible Vulkan
+/// buffers (`CpuToGpu` / `GpuToCpu`) use `AllocationScheme::DedicatedBuffer`
+/// instead of `gpu-allocator` suballocation.
+///
+/// `gpu-allocator` 0.28.0 scans `memory_blocks` in reverse (`.rev()`), so tiny
+/// long-lived host buffers can land inside transient 8 MiB burst blocks and pin
+/// them indefinitely. Keeping `< 256 KiB` buffers suballocated stays well below
+/// Vulkan's 4096 minimum `maxMemoryAllocationCount` and Linux `vm.max_map_count`,
+/// while `>= 256 KiB` staging and readback burst buffers immediately
+/// `vkUnmapMemory` + `vkFreeMemory` on drop.
+const DEDICATED_HOST_BUFFER_THRESHOLD: u64 = 256 * 1024;
+
+/// Rune: chooses the `gpu-allocator` allocation scheme for a Vulkan buffer.
+///
+/// `gpu-allocator` 0.28.0 unconditionally chains `vk::MemoryDedicatedAllocateInfo`
+/// onto `VkMemoryAllocateInfo::pNext` for `DedicatedBuffer`, which is only valid
+/// when `supports_dedicated` is true (Vulkan 1.1+ on both instance and device, or
+/// `VK_KHR_dedicated_allocation` enabled). `GpuOnly` buffers stay suballocated.
+fn host_buffer_allocation_scheme(
+    raw: vk::Buffer,
+    location: gpu_allocator::MemoryLocation,
+    size: u64,
+    supports_dedicated: bool,
+) -> gpu_allocator::vulkan::AllocationScheme {
+    match location {
+        gpu_allocator::MemoryLocation::CpuToGpu | gpu_allocator::MemoryLocation::GpuToCpu
+            if supports_dedicated && size >= DEDICATED_HOST_BUFFER_THRESHOLD =>
+        {
+            gpu_allocator::vulkan::AllocationScheme::DedicatedBuffer(raw)
+        }
+        _ => gpu_allocator::vulkan::AllocationScheme::GpuAllocatorManaged,
+    }
+}
+
 struct ImageWithoutMemory {
     raw: vk::Image,
     requirements: vk::MemoryRequirements,
+}
+
+#[cfg(test)]
+mod host_buffer_allocation_scheme_tests {
+    use super::{host_buffer_allocation_scheme, DEDICATED_HOST_BUFFER_THRESHOLD};
+    use ash::vk::{self, Handle as _};
+    use gpu_allocator::{vulkan::AllocationScheme, MemoryLocation};
+
+    #[test]
+    fn host_visible_buffers_dedicate_at_and_above_threshold_when_supported() {
+        let buf = vk::Buffer::from_raw(0x1234);
+        for location in [MemoryLocation::CpuToGpu, MemoryLocation::GpuToCpu] {
+            assert_eq!(
+                host_buffer_allocation_scheme(buf, location, 0, true),
+                AllocationScheme::GpuAllocatorManaged
+            );
+            assert_eq!(
+                host_buffer_allocation_scheme(buf, location, 4, true),
+                AllocationScheme::GpuAllocatorManaged
+            );
+            assert_eq!(
+                host_buffer_allocation_scheme(
+                    buf,
+                    location,
+                    DEDICATED_HOST_BUFFER_THRESHOLD - 1,
+                    true,
+                ),
+                AllocationScheme::GpuAllocatorManaged
+            );
+            assert_eq!(
+                host_buffer_allocation_scheme(
+                    buf,
+                    location,
+                    DEDICATED_HOST_BUFFER_THRESHOLD,
+                    true,
+                ),
+                AllocationScheme::DedicatedBuffer(buf)
+            );
+            assert_eq!(
+                host_buffer_allocation_scheme(buf, location, 8 * 1024 * 1024, true),
+                AllocationScheme::DedicatedBuffer(buf)
+            );
+        }
+    }
+
+    #[test]
+    fn host_visible_buffers_stay_managed_without_dedicated_support() {
+        let buf = vk::Buffer::from_raw(0x5678);
+        for location in [MemoryLocation::CpuToGpu, MemoryLocation::GpuToCpu] {
+            assert_eq!(
+                host_buffer_allocation_scheme(
+                    buf,
+                    location,
+                    DEDICATED_HOST_BUFFER_THRESHOLD,
+                    false,
+                ),
+                AllocationScheme::GpuAllocatorManaged
+            );
+            assert_eq!(
+                host_buffer_allocation_scheme(buf, location, 16 * 1024 * 1024, false),
+                AllocationScheme::GpuAllocatorManaged
+            );
+        }
+    }
+
+    #[test]
+    fn gpu_only_and_unknown_buffers_stay_managed() {
+        let buf = vk::Buffer::from_raw(0x9abc);
+        for location in [MemoryLocation::GpuOnly, MemoryLocation::Unknown] {
+            assert_eq!(
+                host_buffer_allocation_scheme(
+                    buf,
+                    location,
+                    DEDICATED_HOST_BUFFER_THRESHOLD,
+                    true,
+                ),
+                AllocationScheme::GpuAllocatorManaged
+            );
+            assert_eq!(
+                host_buffer_allocation_scheme(buf, location, 64 * 1024 * 1024, true),
+                AllocationScheme::GpuAllocatorManaged
+            );
+        }
+    }
 }

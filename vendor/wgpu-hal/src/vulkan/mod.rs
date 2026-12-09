@@ -464,6 +464,10 @@ struct PrivateCapabilities {
     /// The data size parameter is just this * the group count, so we store this to not
     /// require an unnecessary parameter.
     ray_tracing_pipeline_group_data_size: u32,
+
+    /// Rune: true if `VkMemoryDedicatedAllocateInfo` may be chained onto `VkMemoryAllocateInfo`
+    /// (core Vulkan 1.1+ on both instance and device, or `VK_KHR_dedicated_allocation` enabled).
+    dedicated_allocation: bool,
 }
 
 bitflags::bitflags!(
@@ -1107,6 +1111,13 @@ pub struct CommandEncoder {
     ///
     /// These could be in any Vulkan state except "pending".
     discarded: Vec<vk::CommandBuffer>,
+
+    /// Rune: spike-cooldown state machine that recreates bloated `TRANSIENT` command pools
+    /// even when buffer count remains steady (e.g. a single-buffer command spike).
+    pool_trim: command::PoolTrimState,
+
+    /// Rune: recorded command count accumulated between `reset_all` calls.
+    current_submission_commands: u32,
 
     /// If this is true, the active renderpass enabled a debug span,
     /// and needs to be disabled on renderpass close.

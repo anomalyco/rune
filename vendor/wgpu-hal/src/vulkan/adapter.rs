@@ -2471,6 +2471,11 @@ impl super::Instance {
                 .unwrap_or(0),
             scratch_buffer_alignment: alignments.ray_tracing_scratch_buffer_alignment,
             ray_tracing_pipeline_group_data_size: alignments.ray_tracing_pipeline_group_data_size,
+            dedicated_allocation: supports_dedicated_allocation(
+                &[],
+                self.shared.instance_api_version,
+                phd_capabilities.device_api_version,
+            ),
         };
         let capabilities = crate::Capabilities {
             limits: phd_capabilities.to_wgpu_limits(),
@@ -2947,7 +2952,14 @@ impl super::Adapter {
             pipeline_cache_validation_key,
             vendor_id: self.phd_capabilities.properties.vendor_id,
             timestamp_period: self.phd_capabilities.properties.limits.timestamp_period,
-            private_caps: self.private_caps.clone(),
+            private_caps: super::PrivateCapabilities {
+                dedicated_allocation: supports_dedicated_allocation(
+                    enabled_extensions,
+                    self.instance.instance_api_version,
+                    self.phd_capabilities.device_api_version,
+                ),
+                ..self.private_caps.clone()
+            },
             features,
             workarounds: self.workarounds,
             render_passes: Mutex::new(Default::default()),
@@ -3601,9 +3613,69 @@ fn select_maintenance1_fn(
     }
 }
 
+/// Rune: returns whether `VkMemoryDedicatedAllocateInfo` may be chained onto
+/// `VkMemoryAllocateInfo` (either via `VK_KHR_dedicated_allocation` or core Vulkan 1.1
+/// when both the instance and device are at least Vulkan 1.1).
+fn supports_dedicated_allocation(
+    enabled_extensions: &[&CStr],
+    instance_api_version: u32,
+    device_api_version: u32,
+) -> bool {
+    enabled_extensions.contains(&khr::dedicated_allocation::NAME)
+        || (instance_api_version >= vk::API_VERSION_1_1
+            && device_api_version >= vk::API_VERSION_1_1)
+}
+
 #[cfg(test)]
 mod maintenance1_tests {
     use super::*;
+
+    #[test]
+    fn checks_dedicated_allocation_support() {
+        let with_ext = [khr::dedicated_allocation::NAME];
+        let without_ext: [&CStr; 0] = [];
+
+        assert!(supports_dedicated_allocation(
+            &with_ext,
+            vk::API_VERSION_1_0,
+            vk::API_VERSION_1_0
+        ));
+        assert!(supports_dedicated_allocation(
+            &with_ext,
+            vk::API_VERSION_1_0,
+            vk::API_VERSION_1_1
+        ));
+        assert!(supports_dedicated_allocation(
+            &with_ext,
+            vk::API_VERSION_1_1,
+            vk::API_VERSION_1_1
+        ));
+        assert!(supports_dedicated_allocation(
+            &without_ext,
+            vk::API_VERSION_1_1,
+            vk::API_VERSION_1_1
+        ));
+        assert!(supports_dedicated_allocation(
+            &without_ext,
+            vk::API_VERSION_1_3,
+            vk::API_VERSION_1_2
+        ));
+        assert!(!supports_dedicated_allocation(
+            &without_ext,
+            vk::API_VERSION_1_0,
+            vk::API_VERSION_1_1
+        ));
+        assert!(!supports_dedicated_allocation(
+            &without_ext,
+            vk::API_VERSION_1_1,
+            vk::API_VERSION_1_0
+        ));
+        assert!(!supports_dedicated_allocation(
+            &without_ext,
+            vk::API_VERSION_1_0,
+            vk::API_VERSION_1_0
+        ));
+    }
 
     #[test]
     fn selects_trim_command_pool_source() {
