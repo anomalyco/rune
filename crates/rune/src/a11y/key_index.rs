@@ -134,8 +134,8 @@ impl<'a> Relations<'a> {
                 collect_root(r);
             }
         } else {
-            for r in 0..nodes.len() {
-                if nodes[r].portal_meta().is_some() {
+            for (r, node) in nodes.iter().enumerate() {
+                if node.portal_meta().is_some() {
                     collect_root(r);
                 }
             }

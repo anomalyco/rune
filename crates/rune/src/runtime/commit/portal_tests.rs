@@ -101,7 +101,7 @@ pub(super) fn ak_nodes_by_key<'a>(tree: &'a TreeUpdate, key: &str) -> Vec<(AkId,
         .collect()
 }
 
-fn ak_node<'a>(tree: &'a TreeUpdate, key: &str) -> (AkId, &'a AkNode) {
+pub(super) fn ak_node<'a>(tree: &'a TreeUpdate, key: &str) -> (AkId, &'a AkNode) {
     let found = ak_nodes_by_key(tree, key);
     assert_eq!(
         found.len(),

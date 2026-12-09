@@ -10,8 +10,8 @@ use crate::{
 };
 
 use super::tests::{
-    MISSING, POPOVERS, ak_nodes_by_key, assert_a11y_single_parent_invariant, button, center, elem,
-    focused_key, node_index_by_key, overlay_host, press_key, settle,
+    MISSING, POPOVERS, ak_node, ak_nodes_by_key, assert_a11y_single_parent_invariant, button,
+    center, elem, focused_key, node_index_by_key, overlay_host, press_key, settle,
 };
 
 #[test]
