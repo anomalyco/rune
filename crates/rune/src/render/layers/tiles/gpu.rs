@@ -66,6 +66,7 @@ pub(super) fn scope_is_tileable(
             && c.mask.is_none()
             && c.opacity == 1.0
             && c.blend == Blend::SourceOver
+            && c.blend_mode.is_normal()
             && c.blur == 0.0
             && c.fade[3] == 0
             && is_scissor_clip(c.clip, c.fade)
@@ -262,7 +263,8 @@ impl Renderer {
                 && l.mask.is_none()
                 && l.turn.is_none()
                 && !l.free
-                && l.blend == Blend::SourceOver;
+                && l.blend == Blend::SourceOver
+                && l.blend_mode.is_normal();
             let grid = if plain
                 && !has_tiled_ancestor(l.parent, &self.layers.plan, &out.accepted)
                 && scope_is_tileable(index, &self.layers.plan, &self.effects, self.surfaces.as_ref())

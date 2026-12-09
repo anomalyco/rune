@@ -1,6 +1,6 @@
 use std::ops::Range;
 
-use super::plan::Disposition;
+use super::plan::{Disposition, Planned};
 use super::*;
 
 impl Layers {
@@ -195,17 +195,31 @@ impl Renderer {
             self.draw_plain(pass, format, cursor..l.begin, target, true, hook);
             let disposition = self.layers.planner.dispositions.get(index).copied().unwrap_or(Disposition::Skip);
             if let (Disposition::Render { .. } | Disposition::Cached { .. }, Some(t)) = (disposition, &self.layers.targets[index]) {
+                let blend_mode = if !l.blend_mode.is_normal() {
+                    l.blend_mode
+                } else {
+                    BlendMode::from(self.layer_blend(target))
+                };
                 if let Some(mask_idx) = l.mask {
-                    self.draw_masked_layer(pass, format, self.layer_blend(target), t, mask_idx);
+                    self.draw_masked_layer(pass, format, blend_mode, t, mask_idx);
                 } else if matches!(l.turn, Some(LayerTransform::Affine(_) | LayerTransform::Perspective(_))) {
-                    let blend = self.layer_blend(target);
-                    let pipeline = self.layers.affine.as_ref()
-                        .and_then(|a| a.get(format, blend))
-                        .expect("prepared affine layer composite pipeline");
-                    pass.set_pipeline(pipeline);
-                    pass.set_bind_group(0, &t.composite, &[]);
-                    pass.set_vertex_buffer(0, t.quad.slice(..));
-                    pass.draw(0..4, 0..1);
+                    if let Some(pipeline) = self.layers.affine.as_ref().and_then(|a| a.get(format, blend_mode)) {
+                        pass.set_pipeline(pipeline);
+                        pass.set_bind_group(0, &t.composite, &[]);
+                        pass.set_vertex_buffer(0, t.quad.slice(..));
+                        pass.draw(0..4, 0..1);
+                    } else {
+                        debug_assert!(false, "prepared affine layer composite pipeline");
+                    }
+                } else if !l.blend_mode.is_normal() {
+                    if let Some((_, _, pipeline)) = self.layers.blend_pipelines.iter().find(|(f, m, _)| *f == format && *m == blend_mode) {
+                        pass.set_pipeline(pipeline);
+                        pass.set_bind_group(0, &t.composite, &[]);
+                        pass.set_vertex_buffer(0, t.quad.slice(..));
+                        pass.draw(0..4, 0..1);
+                    } else {
+                        debug_assert!(false, "prepared blend mode layer composite pipeline");
+                    }
                 } else {
                     let pipeline = if self.layer_blend(target) == Blend::PlusLighter {
                         &self.layers.additive.as_ref().expect("prepared dissolve").1
@@ -255,6 +269,84 @@ impl Renderer {
         }
         let include_end = range.end == self.count || self.layers.plan.iter().any(|l| l.end == range.end);
         self.draw_plain(pass, format, cursor..range.end, target, include_end, hook);
+    }
+
+    /// Ensures lazy fixed-function composite pipelines exist for every non-`Normal` [`BlendMode`]
+    /// used by visible standard layers this frame, across all active target formats.
+    pub(super) fn ensure_blend_mode_pipelines(&mut self, device: &wgpu::Device) {
+        let mut modes: Vec<BlendMode> = Vec::new();
+        for l in &self.layers.plan {
+            if l.planned == Planned::Hidden || l.blend_mode.is_normal() {
+                continue;
+            }
+            if l.mask.is_some() || matches!(l.turn, Some(LayerTransform::Affine(_) | LayerTransform::Perspective(_))) {
+                continue;
+            }
+            if !modes.contains(&l.blend_mode) {
+                modes.push(l.blend_mode);
+            }
+        }
+        if modes.is_empty() {
+            return;
+        }
+        let mut formats: Vec<wgpu::TextureFormat> =
+            Vec::with_capacity(2 + self.layers.explicit_formats.len() + self.extra.len());
+        for fmt in [self.format, self.layer_format()]
+            .into_iter()
+            .chain(self.layers.explicit_formats.iter().copied())
+            .chain(self.extra.iter().map(|&(f, _)| f))
+        {
+            if !formats.contains(&fmt) {
+                formats.push(fmt);
+            }
+        }
+        for mode in modes {
+            for &fmt in &formats {
+                self.ensure_blend_mode_pipeline(device, fmt, mode);
+            }
+        }
+    }
+
+    /// Ensures any already-compiled [`BlendMode`] composite pipelines also exist for `format`.
+    pub(super) fn ensure_blend_modes_for_format(&mut self, device: &wgpu::Device, format: wgpu::TextureFormat) {
+        let mut modes: Vec<BlendMode> = Vec::new();
+        for &(_, mode, _) in &self.layers.blend_pipelines {
+            if !modes.contains(&mode) {
+                modes.push(mode);
+            }
+        }
+        for mode in modes {
+            self.ensure_blend_mode_pipeline(device, format, mode);
+        }
+    }
+
+    fn ensure_blend_mode_pipeline(&mut self, device: &wgpu::Device, format: wgpu::TextureFormat, mode: BlendMode) {
+        if self.layers.blend_pipelines.iter().any(|(f, m, _)| *f == format && *m == mode) {
+            return;
+        }
+        let blend = blend_mode_state(mode);
+        let layout = &self.layout;
+        let make = |s: &dxbc::Shaders| Self::pipeline_with(device, layout, s, format, "vs", "layer blend", blend);
+        let pipeline = if let Some(s) = self.shader.as_ref() {
+            make(s)
+        } else {
+            let device_cache = (format != wgpu::TextureFormat::Rgba8Snorm)
+                .then(|| super::super::pipelines::cache::for_device(device))
+                .flatten();
+            if let Some(s) = device_cache.as_ref().and_then(|c| c.get_uber(self.uber_key)).and_then(|u| u.shader) {
+                let p = make(&s);
+                self.shader = Some(s);
+                p
+            } else {
+                let (rebuilt, p) = Self::compile_uber_for_key(device, self.uber_key, make);
+                if let Some(c) = &device_cache {
+                    c.set_uber_shader(self.uber_key, rebuilt.clone());
+                }
+                self.shader = Some(rebuilt);
+                p
+            }
+        };
+        self.layers.blend_pipelines.push((format, mode, pipeline));
     }
 
     pub(in crate::render) fn validate_layer_range(&self, range: &Range<u32>) {

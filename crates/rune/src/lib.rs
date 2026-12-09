@@ -630,7 +630,7 @@ pub use render::shutdown_gpu;
 pub use render::warm_gpu;
 pub use render::warm_gpu_cache;
 pub use render::warm_gpu_with;
-pub use rune_core::{Affine2, ColorMatrix, Diagnostic, DiagnosticCode, DiagnosticGuard, DiagnosticSeverity, DiagnosticSubsystem, MAX_DIAGNOSTIC_MESSAGE_BYTES, MorphPath, ResolvedPaint, Selector, SelectorInvalidator, ShapeSink, Track, TrackActivity, TrackEasing, TrackKey, Transform2D, VectorFill, VectorFit, VectorGeometry, VectorGroup, VectorLerp, VectorNode, VectorPaint, VectorPlayer, VectorScene, VectorShape, VectorSink, VectorStep, VectorStroke, clear_diagnostic_hook, color_matrix, diagnostic, on_diagnostic, tap_diagnostics, vector};
+pub use rune_core::{Affine2, BlendMode, ColorMatrix, Diagnostic, DiagnosticCode, DiagnosticGuard, DiagnosticSeverity, DiagnosticSubsystem, MAX_DIAGNOSTIC_MESSAGE_BYTES, MorphPath, ResolvedPaint, Selector, SelectorInvalidator, ShapeSink, Track, TrackActivity, TrackEasing, TrackKey, Transform2D, VectorFill, VectorFit, VectorGeometry, VectorGroup, VectorLerp, VectorNode, VectorPaint, VectorPlayer, VectorScene, VectorShape, VectorSink, VectorStep, VectorStroke, blend_mode, clear_diagnostic_hook, color_matrix, diagnostic, on_diagnostic, tap_diagnostics, vector};
 pub use rune_core::color;
 pub use rune_core::dirs;
 pub use rune_core::env;

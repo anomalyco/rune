@@ -228,3 +228,46 @@ pub(super) fn fill_row(row: &mut [u8], px: [u8; 4]) {
         Err(_) => for p in row.as_chunks_mut::<4>().0 { p.copy_from_slice(&px) },
     }
 }
+
+/// Blends premultiplied RGBA `c` (0..=1) over B, G, R, A pixel `p` using hardware-matching
+/// [`BlendMode`](crate::render::BlendMode) math (`Normal` delegates to `over_rgba`).
+#[inline]
+pub(super) fn blend_rgba(p: &mut [u8], c: [f32; 4], mode: crate::render::BlendMode) {
+    if mode.is_normal() {
+        over_rgba(p, c);
+        return;
+    }
+    if let Some((px, _)) = p.split_first_chunk_mut::<4>() {
+        mode.blend_bgra_u8(px, c);
+    }
+}
+
+/// Composites a layer row over B, G, R, A pixels with `opacity` and `mode`.
+/// `BlendMode::Normal` stays on the fast SIMD `composite_row`/`composite_row_by` path.
+#[inline]
+pub(super) fn composite_row_mode(
+    row: &mut [u8],
+    src: &[[f32; 4]],
+    opacity: f32,
+    mode: crate::render::BlendMode,
+) {
+    if mode.is_normal() {
+        if opacity == 1.0 {
+            composite_row(row, src);
+        } else {
+            composite_row_by(row, src, opacity);
+        }
+        return;
+    }
+    let skip_zero = mode.preserves_transparent_source();
+    for (p, s) in row.as_chunks_mut::<4>().0.iter_mut().zip(src) {
+        if skip_zero && *s == [0.0; 4] {
+            continue;
+        }
+        let c = if opacity == 1.0 { *s } else { s.map(|v| v * opacity) };
+        if skip_zero && c == [0.0; 4] {
+            continue;
+        }
+        mode.blend_bgra_u8(p, c);
+    }
+}

@@ -1,0 +1,433 @@
+//! Deterministic unit, `cpu_boot` pixel-parity, `wgpu::BlendState` preset, `PaintKeep`
+//! invalidation, and headless GPU offscreen tests for [`BlendMode`] and [`El::blend_mode`].
+
+use std::f32::consts::FRAC_PI_2;
+use std::mem::{align_of, size_of};
+
+use crate::color::srgb_decode;
+use crate::el::Visual;
+use crate::render::cpu_boot::{self, Scene as CpuScene, Target as CpuTarget};
+use crate::render::{
+    Blend, BlendMode, Gpu, Instance, KIND_LAYER, LayerSpec, NO_CLIP, OFFSCREEN_FORMAT, Offscreen,
+    Renderer, blend_mode_state, blend_state,
+};
+use crate::runtime::{Node, same_visual};
+use crate::{Color, Cx, El, Env, Runtime, Tx, el};
+
+fn srgb_rgba(r: f32, g: f32, b: f32, a: f32) -> Color {
+    Color { r: srgb_decode(r), g: srgb_decode(g), b: srgb_decode(b), a }
+}
+
+fn render_cpu<S: 'static>(rt: &Runtime<S>, w: u32, h: u32, clear: [f32; 4]) -> Vec<u8> {
+    let mut bgra = vec![0u8; (w * h * 4) as usize];
+    let scene = CpuScene::new(&rt.instances, &rt.text.atlas, &rt.images, (w, h), clear);
+    assert_eq!(scene.needs_gpu(), None, "BlendMode must render natively on cpu_boot without NeedsGpu");
+    cpu_boot::paint(&scene, &mut CpuTarget::new(&mut bgra, w, h), 1)
+        .expect("cpu_boot paints BlendMode layers");
+    bgra
+}
+
+fn rgba_from_bgra(buf: &[u8], w: u32, x: u32, y: u32) -> [u8; 4] {
+    let i = ((y * w + x) * 4) as usize;
+    [buf[i + 2], buf[i + 1], buf[i], buf[i + 3]]
+}
+
+fn rgba_at(buf: &[u8], w: u32, x: u32, y: u32) -> [u8; 4] {
+    let i = ((y * w + x) * 4) as usize;
+    [buf[i], buf[i + 1], buf[i + 2], buf[i + 3]]
+}
+
+fn assert_rgba_near(actual: [u8; 4], expected: [u8; 4], tol: u8, label: &str) {
+    for ch in 0..4 {
+        assert!(
+            actual[ch].abs_diff(expected[ch]) <= tol,
+            "{label}: channel {ch} got {actual:?}, expected {expected:?} (tol {tol})",
+        );
+    }
+}
+
+fn enable_strict_keep<S: 'static>(_rt: &mut Runtime<S>) {
+    #[cfg(debug_assertions)]
+    {
+        _rt.core_mut().paint.keep.strict_check = true;
+    }
+}
+
+fn assert_no_keep_mismatches<S: 'static>(_rt: &Runtime<S>) {
+    #[cfg(debug_assertions)]
+    assert_eq!(_rt.core().paint.keep.check_mismatches, 0);
+}
+
+/// Evaluates a fixed-function [`wgpu::BlendComponent`] on a channel, verifying algebra against
+/// [`BlendMode::blend_premul_f32`].
+fn eval_factor(factor: wgpu::BlendFactor, src: f32, sa: f32, dst: f32, da: f32) -> f32 {
+    match factor {
+        wgpu::BlendFactor::Zero => 0.0,
+        wgpu::BlendFactor::One => 1.0,
+        wgpu::BlendFactor::Src => src,
+        wgpu::BlendFactor::OneMinusSrc => 1.0 - src,
+        wgpu::BlendFactor::SrcAlpha => sa,
+        wgpu::BlendFactor::OneMinusSrcAlpha => 1.0 - sa,
+        wgpu::BlendFactor::Dst => dst,
+        wgpu::BlendFactor::OneMinusDst => 1.0 - dst,
+        wgpu::BlendFactor::DstAlpha => da,
+        wgpu::BlendFactor::OneMinusDstAlpha => 1.0 - da,
+        other => panic!("unexpected BlendFactor in preset: {other:?}"),
+    }
+}
+
+fn eval_component(comp: wgpu::BlendComponent, src: f32, sa: f32, dst: f32, da: f32) -> f32 {
+    let sf = eval_factor(comp.src_factor, src, sa, dst, da);
+    let df = eval_factor(comp.dst_factor, src, sa, dst, da);
+    match comp.operation {
+        wgpu::BlendOperation::Add => src * sf + dst * df,
+        wgpu::BlendOperation::Subtract => src * sf - dst * df,
+        wgpu::BlendOperation::ReverseSubtract => dst * df - src * sf,
+        wgpu::BlendOperation::Min => {
+            assert_eq!(comp.src_factor, wgpu::BlendFactor::One, "WebGPU requires One for Min");
+            assert_eq!(comp.dst_factor, wgpu::BlendFactor::One, "WebGPU requires One for Min");
+            src.min(dst)
+        }
+        wgpu::BlendOperation::Max => {
+            assert_eq!(comp.src_factor, wgpu::BlendFactor::One, "WebGPU requires One for Max");
+            assert_eq!(comp.dst_factor, wgpu::BlendFactor::One, "WebGPU requires One for Max");
+            src.max(dst)
+        }
+    }
+}
+
+fn eval_wgpu_blend_state(state: wgpu::BlendState, src: [f32; 4], dst: [f32; 4]) -> [f32; 4] {
+    [
+        eval_component(state.color, src[0], src[3], dst[0], dst[3]),
+        eval_component(state.color, src[1], src[3], dst[1], dst[3]),
+        eval_component(state.color, src[2], src[3], dst[2], dst[3]),
+        eval_component(state.alpha, src[3], src[3], dst[3], dst[3]),
+    ]
+}
+
+#[test]
+fn size_invariants_preserved() {
+    assert_eq!(size_of::<El>(), 192, "El must remain strictly 192 bytes");
+    assert!(size_of::<Tx>() <= 400, "Tx must remain <= 400 bytes, got {}", size_of::<Tx>());
+    assert_eq!(size_of::<Node>(), 256, "Node must remain strictly 256 bytes");
+    assert_eq!(size_of::<Visual>(), 40, "Visual must remain strictly 40 bytes");
+    assert_eq!(size_of::<LayerSpec>(), 16, "LayerSpec ABI must remain 16 bytes");
+    assert_eq!(size_of::<Instance>(), 128, "Instance ABI must remain 128 bytes");
+    assert_eq!(size_of::<BlendMode>(), 1);
+    assert_eq!(align_of::<BlendMode>(), 1);
+    assert_eq!(size_of::<Option<BlendMode>>(), 1);
+}
+
+#[test]
+fn normal_blend_mode_has_zero_cold_alloc_and_zero_layer_overhead() {
+    let plain = el().blend_mode(BlendMode::Normal);
+    assert!(plain.vis.cold.is_empty(), "Normal must not allocate VisualCold");
+    assert_eq!(plain.vis.blend_mode(), BlendMode::Normal);
+
+    let reset = el().blend_mode(BlendMode::Multiply).blend_mode(BlendMode::Normal);
+    assert_eq!(reset.vis.blend_mode(), BlendMode::Normal);
+
+    let mut rt = Runtime::new(
+        (),
+        |(), _: &mut Cx<()>| {
+            el().size(48.0, 48.0)
+                .fill(srgb_rgba(0.8, 0.2, 0.4, 1.0))
+                .blend_mode(BlendMode::Normal)
+        },
+        (48.0, 48.0),
+        Env::new(true, 1.0),
+    );
+    rt.frame(0.0);
+    assert!(
+        rt.instances.iter().all(|i| i.params[1] != KIND_LAYER),
+        "BlendMode::Normal must emit zero KIND_LAYER markers"
+    );
+
+    // Instance params[0] bitfield roundtrip preserves both PlusLighter (bit 0) and BlendMode (bits 1..).
+    for blend in [Blend::SourceOver, Blend::PlusLighter] {
+        for &mode in &BlendMode::ALL {
+            let mut inst = Instance::begin_layer(
+                [0.0, 0.0, 32.0, 32.0],
+                NO_CLIP,
+                LayerSpec { opacity: 0.75, blend, ..Default::default() },
+            )
+            .with_blend_mode(mode);
+            assert_eq!(inst.layer_blend(), blend);
+            assert_eq!(inst.layer_blend_mode(), mode);
+            if mode == BlendMode::Normal {
+                let want = if blend == Blend::PlusLighter { 1.0 } else { 0.0 };
+                assert_eq!(inst.params[0], want, "Normal must keep exact legacy params[0]");
+            }
+            inst.scale_opacity(0.5);
+            assert_eq!(inst.layer_blend(), blend, "scale_opacity must preserve layer_blend");
+            assert_eq!(inst.layer_blend_mode(), mode, "scale_opacity must preserve layer_blend_mode");
+        }
+    }
+}
+
+#[test]
+fn wgpu_blend_state_presets_match_exact_math_and_webgpu_rules() {
+    assert_eq!(blend_state(Blend::SourceOver), blend_mode_state(BlendMode::Normal));
+    assert_eq!(blend_state(Blend::PlusLighter), blend_mode_state(BlendMode::PlusLighter));
+    assert_eq!(blend_mode_state(BlendMode::Normal), wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING);
+
+    let test_pairs: &[([f32; 4], [f32; 4])] = &[
+        ([0.6, 0.2, 0.8, 1.0], [0.5, 0.5, 0.5, 1.0]),
+        ([0.4, 0.2, 0.1, 0.5], [0.2, 0.4, 0.6, 0.8]),
+        ([0.0, 0.0, 0.0, 0.0], [0.3, 0.5, 0.7, 0.9]),
+        ([0.9, 0.8, 0.7, 1.0], [0.0, 0.0, 0.0, 0.0]),
+    ];
+
+    for &mode in &BlendMode::ALL {
+        let state = blend_mode_state(mode);
+        // Premultiplied alpha must never square src alpha via BlendFactor::SrcAlpha.
+        assert_ne!(
+            state.alpha.src_factor,
+            wgpu::BlendFactor::SrcAlpha,
+            "{mode:?} alpha must use premultiplied One, not BlendComponent::OVER"
+        );
+        for &(src, dst) in test_pairs {
+            let gpu_eval = eval_wgpu_blend_state(state, src, dst);
+            let cpu_eval = mode.blend_premul_f32(src, dst);
+            for ch in 0..4 {
+                assert!(
+                    (gpu_eval[ch] - cpu_eval[ch]).abs() <= 1e-6,
+                    "{mode:?} src={src:?} dst={dst:?} ch={ch}: wgpu={gpu_eval:?} cpu={cpu_eval:?}",
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn cpu_boot_pixel_parity_against_exact_math_for_every_mode() {
+    let cases: &[([f32; 4], [f32; 4], &str)] = &[
+        ([0.6, 0.2, 0.8, 1.0], [0.5, 0.7, 0.3, 1.0], "opaque over opaque"),
+        ([0.8, 0.4, 0.2, 0.5], [0.25, 0.5, 0.75, 0.8], "translucent over translucent"),
+        ([0.9, 0.7, 0.3, 0.6], [0.4, 0.2, 0.8, 1.0], "translucent over opaque"),
+    ];
+
+    for &(src_straight, dst_straight, label) in cases {
+        let src_col = srgb_rgba(src_straight[0], src_straight[1], src_straight[2], src_straight[3]);
+        let dst_col = srgb_rgba(dst_straight[0], dst_straight[1], dst_straight[2], dst_straight[3]);
+        let src_premul = src_col.premul_srgb(1.0);
+        let dst_premul = dst_col.premul_srgb(1.0);
+
+        for &mode in &BlendMode::ALL {
+            let mut rt = Runtime::new(
+                mode,
+                move |m, _: &mut Cx<BlendMode>| {
+                    el().size(32.0, 32.0)
+                        .child(el().absolute(0.0, 0.0).size(32.0, 32.0).fill(dst_col))
+                        .child(el().absolute(8.0, 8.0).size(16.0, 16.0).fill(src_col).blend_mode(*m))
+                },
+                (32.0, 32.0),
+                Env::new(true, 1.0),
+            );
+            rt.set_srgb_blend(true);
+            rt.frame(0.0);
+
+            let bgra = render_cpu(&rt, 32, 32, [0.0, 0.0, 0.0, 0.0]);
+            let expected = mode.blend_premul_unorm(src_premul, dst_premul).map(|v| (v * 255.0).round() as u8);
+            let actual = rgba_from_bgra(&bgra, 32, 16, 16);
+            assert_rgba_near(actual, expected, 1, &format!("{mode:?} ({label})"));
+
+            // Pixels outside the blended layer remain untouched backdrop.
+            let outside = rgba_from_bgra(&bgra, 32, 2, 2);
+            let want_bg = dst_premul.map(|v| (v * 255.0).round() as u8);
+            assert_rgba_near(outside, want_bg, 1, &format!("{mode:?} ({label}) outside"));
+        }
+    }
+}
+
+#[test]
+fn cpu_boot_nested_layer_dissolve_and_quarter_turn_parity() {
+    let dst_col = srgb_rgba(0.4, 0.6, 0.8, 1.0);
+    let src_col = srgb_rgba(0.8, 0.3, 0.5, 1.0);
+
+    // 1. Nested BlendMode::Multiply inside an isolated layer_opacity(0.8) parent (depth > 0 f16 path).
+    let mut rt_nested = Runtime::new(
+        (),
+        move |(), _: &mut Cx<()>| {
+            el().size(32.0, 32.0)
+                .layer_opacity(0.8)
+                .child(el().absolute(0.0, 0.0).size(32.0, 32.0).fill(dst_col))
+                .child(el().absolute(4.0, 4.0).size(24.0, 24.0).fill(src_col).blend_mode(BlendMode::Multiply))
+        },
+        (32.0, 32.0),
+        Env::new(true, 1.0),
+    );
+    rt_nested.set_srgb_blend(true);
+    rt_nested.frame(0.0);
+    let nested_bgra = render_cpu(&rt_nested, 32, 32, [0.0, 0.0, 0.0, 0.0]);
+    let inner = BlendMode::Multiply.blend_premul_unorm(src_col.premul_srgb(1.0), dst_col.premul_srgb(1.0));
+    let expected_nested = inner.map(|v| (v * 0.8 * 255.0).round() as u8);
+    assert_rgba_near(rgba_from_bgra(&nested_bgra, 32, 16, 16), expected_nested, 2, "nested Multiply");
+
+    // 2. El::dissolve() + El::blend_mode(BlendMode::Screen) coexist on one scope cleanly.
+    let c1 = srgb_rgba(0.6, 0.1, 0.0, 1.0);
+    let c2 = srgb_rgba(0.0, 0.1, 0.6, 1.0);
+    let mut rt_dissolve = Runtime::new(
+        (),
+        move |(), _: &mut Cx<()>| {
+            el().size(32.0, 32.0)
+                .child(el().absolute(0.0, 0.0).size(32.0, 32.0).fill(dst_col))
+                .child(
+                    el().absolute(4.0, 4.0)
+                        .size(24.0, 24.0)
+                        .dissolve()
+                        .blend_mode(BlendMode::Screen)
+                        .child(el().absolute(0.0, 0.0).size(24.0, 24.0).opacity(0.5).fill(c1))
+                        .child(el().absolute(0.0, 0.0).size(24.0, 24.0).opacity(0.5).fill(c2)),
+                )
+        },
+        (32.0, 32.0),
+        Env::new(true, 1.0),
+    );
+    rt_dissolve.set_srgb_blend(true);
+    rt_dissolve.frame(0.0);
+    let dissolve_layer = rt_dissolve
+        .instances
+        .iter()
+        .find(|i| i.params[1] == KIND_LAYER && i.layer_blend_mode() == BlendMode::Screen)
+        .expect("dissolve + blend_mode layer");
+    assert_eq!(dissolve_layer.layer_blend(), Blend::PlusLighter);
+    let dissolve_bgra = render_cpu(&rt_dissolve, 32, 32, [0.0, 0.0, 0.0, 0.0]);
+    let dissolved_src = BlendMode::PlusLighter.blend_premul_unorm(c1.premul_srgb(0.5), c2.premul_srgb(0.5));
+    let expected_screen = BlendMode::Screen
+        .blend_premul_unorm(dissolved_src, dst_col.premul_srgb(1.0))
+        .map(|v| (v * 255.0).round() as u8);
+    assert_rgba_near(rgba_from_bgra(&dissolve_bgra, 32, 16, 16), expected_screen, 2, "dissolve + Screen");
+
+    // 3. Quarter-turned layer (`El::rotate(FRAC_PI_2)`) with `El::blend_mode(BlendMode::Multiply)`.
+    let mut rt_turn = Runtime::new(
+        (),
+        move |(), _: &mut Cx<()>| {
+            el().size(32.0, 32.0)
+                .child(el().absolute(0.0, 0.0).size(32.0, 32.0).fill(dst_col))
+                .child(
+                    el().absolute(8.0, 8.0)
+                        .size(16.0, 16.0)
+                        .rotate(FRAC_PI_2)
+                        .blend_mode(BlendMode::Multiply)
+                        .child(el().size(16.0, 16.0).fill(src_col)),
+                )
+        },
+        (32.0, 32.0),
+        Env::new(true, 1.0),
+    );
+    rt_turn.set_srgb_blend(true);
+    rt_turn.frame(0.0);
+    let turn_bgra = render_cpu(&rt_turn, 32, 32, [0.0, 0.0, 0.0, 0.0]);
+    let expected_turn = BlendMode::Multiply
+        .blend_premul_unorm(src_col.premul_srgb(1.0), dst_col.premul_srgb(1.0))
+        .map(|v| (v * 255.0).round() as u8);
+    assert_rgba_near(rgba_from_bgra(&turn_bgra, 32, 16, 16), expected_turn, 2, "quarter-turn Multiply");
+}
+
+#[test]
+fn paint_keep_same_visual_and_snapshot_invalidation() {
+    assert!(same_visual(&el().vis, &el().blend_mode(BlendMode::Normal).vis));
+    assert!(!same_visual(&el().vis, &el().blend_mode(BlendMode::Multiply).vis));
+    assert!(!same_visual(
+        &el().blend_mode(BlendMode::Multiply).vis,
+        &el().blend_mode(BlendMode::Screen).vis,
+    ));
+    assert!(same_visual(
+        &el().blend_mode(BlendMode::Screen).vis,
+        &el().blend_mode(BlendMode::Screen).vis,
+    ));
+
+    let bg = srgb_rgba(0.5, 0.6, 0.8, 1.0);
+    let fg = srgb_rgba(0.8, 0.4, 0.2, 1.0);
+    let mut rt = Runtime::new(
+        BlendMode::Normal,
+        move |mode, _: &mut Cx<BlendMode>| {
+            el().size(32.0, 32.0)
+                .child(el().absolute(0.0, 0.0).size(32.0, 32.0).fill(bg))
+                .child(el().key("fx").absolute(4.0, 4.0).size(24.0, 24.0).fill(fg).blend_mode(*mode))
+        },
+        (32.0, 32.0),
+        Env::new(true, 1.0),
+    );
+    enable_strict_keep(&mut rt);
+    rt.set_srgb_blend(true);
+
+    let sequence = [
+        BlendMode::Normal,
+        BlendMode::Multiply,
+        BlendMode::Screen,
+        BlendMode::DstOut,
+        BlendMode::Normal,
+    ];
+    for (step, &mode) in sequence.iter().enumerate() {
+        if step > 0 {
+            rt.update(|s, tx| {
+                *s = mode;
+                tx.instant();
+            });
+        }
+        rt.frame(step as f64 * 0.016);
+        assert_no_keep_mismatches(&rt);
+
+        let layer_modes: Vec<BlendMode> = rt
+            .instances
+            .iter()
+            .filter(|i| i.params[1] == KIND_LAYER)
+            .map(Instance::layer_blend_mode)
+            .collect();
+        if mode.is_normal() {
+            assert!(layer_modes.is_empty(), "step {step}: Normal must emit zero layers");
+        } else {
+            assert_eq!(layer_modes, vec![mode], "step {step}: expected layer for {mode:?}");
+        }
+
+        let snap = rt.frame_snapshot(step as f64 * 0.016).snapshot;
+        let warned = snap.diagnostics.iter().any(|u| u.feature == "blend_mode");
+        assert_eq!(warned, !mode.is_normal(), "step {step}: snapshot blend_mode warning mismatch");
+
+        let px = render_cpu(&rt, 32, 32, [0.0, 0.0, 0.0, 0.0]);
+        let want = mode
+            .blend_premul_unorm(fg.premul_srgb(1.0), bg.premul_srgb(1.0))
+            .map(|v| (v * 255.0).round() as u8);
+        assert_rgba_near(rgba_from_bgra(&px, 32, 16, 16), want, 1, &format!("keep step {step} {mode:?}"));
+    }
+}
+
+#[test]
+fn gpu_offscreen_and_cpu_boot_parity_across_all_blend_modes() {
+    let Some(gpu) = Gpu::test_headless() else { return };
+
+    let bg = srgb_rgba(0.25, 0.5, 0.75, 0.8);
+    let fg = srgb_rgba(0.8, 0.4, 0.2, 0.5);
+    let mut renderer = Renderer::new(&gpu.device, OFFSCREEN_FORMAT);
+    let target = Offscreen::new(&gpu.device, 32, 32);
+
+    for &mode in &BlendMode::ALL {
+        let mut rt = Runtime::new(
+            mode,
+            move |m, _: &mut Cx<BlendMode>| {
+                el().size(32.0, 32.0)
+                    .child(el().absolute(0.0, 0.0).size(32.0, 32.0).fill(bg))
+                    .child(el().absolute(8.0, 8.0).size(16.0, 16.0).fill(fg).blend_mode(*m))
+            },
+            (32.0, 32.0),
+            Env::new(true, 1.0),
+        );
+        rt.transparent = true;
+        rt.set_srgb_blend(true);
+        rt.frame(0.0);
+
+        renderer.render_runtime_to_offscreen(&gpu.device, &gpu.queue, &target, &mut rt);
+        let gpu_rgba = target.read(&gpu.device);
+        let cpu_bgra = render_cpu(&rt, 32, 32, [0.0, 0.0, 0.0, 0.0]);
+
+        let g_in = rgba_at(&gpu_rgba, 32, 16, 16);
+        let c_in = rgba_from_bgra(&cpu_bgra, 32, 16, 16);
+        assert_rgba_near(g_in, c_in, 1, &format!("GPU vs CPU inside for {mode:?}"));
+
+        let g_out = rgba_at(&gpu_rgba, 32, 2, 2);
+        let c_out = rgba_from_bgra(&cpu_bgra, 32, 2, 2);
+        assert_rgba_near(g_out, c_out, 1, &format!("GPU vs CPU outside for {mode:?}"));
+    }
+}

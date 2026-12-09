@@ -91,6 +91,9 @@ pub(super) fn step_budget_sync(state: &mut BudgetSync, observed_budget: u64, bpp
 #[path = "layers/plan_frame_tests.rs"]
 mod plan_frame_tests;
 #[cfg(test)]
+#[path = "layers/blend_mode_tests.rs"]
+mod blend_mode_tests;
+#[cfg(test)]
 #[path = "layers/mask_tests.rs"]
 mod mask_tests;
 #[cfg(test)]
@@ -126,7 +129,7 @@ pub(super) struct Layers {
     /// kept for the next layer of their size: opening a menu or a popover again makes no texture.
     spare: Vec<Target>,
     stack: Vec<usize>,
-    pub(super) pipelines: Vec<(wgpu::TextureFormat, wgpu::RenderPipeline)>,
+    pub(super) pipelines: Vec<(wgpu::TextureFormat, wgpu::RenderPipeline)>, pub(super) blend_pipelines: Vec<(wgpu::TextureFormat, BlendMode, wgpu::RenderPipeline)>,
     pub(in crate::render) affine: Option<affine::AffinePipelines>, pub(in crate::render) mask: Option<mask::MaskPipelines>,
     pub additive: Option<(wgpu::RenderPipeline, wgpu::RenderPipeline)>,
     pub blur: Option<layer_blur::Pipeline>,
@@ -238,7 +241,7 @@ impl Default for Layers {
             tiled: tiles::TiledLayers::default(),
             spare: Vec::new(),
             stack: Vec::new(),
-            pipelines: Vec::new(), affine: None, mask: None,
+            pipelines: Vec::new(), blend_pipelines: Vec::new(), affine: None, mask: None,
             additive: None,
             blur: None,
             element_shaders: None,
@@ -410,7 +413,7 @@ impl Renderer {
                         limit,
                         fade: i.fade,
                         opacity,
-                        blend: if i.params[0] == 1.0 { Blend::PlusLighter } else { Blend::SourceOver },
+                        blend: i.layer_blend(), blend_mode: i.layer_blend_mode(),
                         blur, shader, mask,
                         support: parent.map_or(0.0, |p| self.layers.plan[p].support) + (3.0 * blur).ceil(),
                         cache,
@@ -732,9 +735,9 @@ impl Renderer {
         for l in &mut self.layers.plan {
             if !add { l.blend = Blend::SourceOver; }
             if !blur { l.blur = 0.0; }
-            if !isolate { l.shader = None; l.mask = None; }
+            if !isolate { l.shader = None; l.mask = None; l.blend_mode = BlendMode::Normal; }
         }
-        if isolate { self.ensure_affine_layer_pipelines(device, add && plus_lighter); self.ensure_mask_layer_pipelines(device, add && plus_lighter); }
+        if isolate { self.ensure_blend_mode_pipelines(device); self.ensure_affine_layer_pipelines(device, add && plus_lighter); self.ensure_mask_layer_pipelines(device, add && plus_lighter); }
         isolate
     }
 
@@ -742,7 +745,7 @@ impl Renderer {
     fn isolates(&self, index: usize) -> bool {
         let l = &self.layers.plan[index];
         let additive_parent = l.parent.is_some_and(|p| self.layers.plan[p].blend == Blend::PlusLighter);
-        spec_isolates(l.cache.is_some(), l.shader.is_some() || l.mask.is_some(), l.opacity, l.blend, additive_parent, l.blur, l.fade, l.clip, l.turn.is_some(), l.hole)
+        !l.blend_mode.is_normal() || spec_isolates(l.cache.is_some(), l.shader.is_some() || l.mask.is_some(), l.opacity, l.blend, additive_parent, l.blur, l.fade, l.clip, l.turn.is_some(), l.hole)
     }
 
     pub(super) fn add_layer_format(&mut self, device: &wgpu::Device, format: wgpu::TextureFormat) {
@@ -763,8 +766,9 @@ impl Renderer {
             self.cached_uber_pipeline(device, format, "vs", Blend::SourceOver)
         });
         self.layers.pipelines.push((format, pipeline));
-        if let Some(a) = &mut self.layers.affine { a.ensure(device, format, Blend::SourceOver); }
-        if let Some(m) = &mut self.layers.mask { m.ensure(device, format, Blend::SourceOver); }
+        if let Some(a) = &mut self.layers.affine { a.ensure_for_format(device, format); }
+        if let Some(m) = &mut self.layers.mask { m.ensure_for_format(device, format); }
+        self.ensure_blend_modes_for_format(device, format);
     }
 
     fn layer_target(&self, mut layer: Option<usize>) -> Option<usize> {
@@ -831,7 +835,9 @@ pub(super) fn needed_layer_features(instances: &[Instance]) -> (bool, bool, bool
                 let (parent_hidden, parent_additive) = stack.last().copied().unwrap_or((false, false));
                 let opacity = i.fill[3].clamp(0.0, 1.0);
                 let hidden = parent_hidden || opacity == 0.0;
-                let additive = i.params[0] == 1.0;
+                let blend = i.layer_blend();
+                let blend_mode = i.layer_blend_mode();
+                let additive = blend == Blend::PlusLighter;
                 stack.push((hidden, additive));
                 if !hidden {
                     let sigma = layer_blur::sigma(i.params[2]);
@@ -839,10 +845,9 @@ pub(super) fn needed_layer_features(instances: &[Instance]) -> (bool, bool, bool
                     let shader = i.params[3] == LAYER_SHADER_PARAM || i.params[3] == LAYER_MASK_PARAM;
                     let turn = i.layer_transform().is_some();
                     let hole = if cache { [0.0; 4] } else { i.radii };
-                    let blend = if additive { Blend::PlusLighter } else { Blend::SourceOver };
                     plus_lighter |= additive;
                     blur |= sigma > 0.0;
-                    isolation |= spec_isolates(
+                    isolation |= !blend_mode.is_normal() || spec_isolates(
                         cache,
                         shader,
                         opacity,

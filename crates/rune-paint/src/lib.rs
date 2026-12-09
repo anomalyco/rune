@@ -74,4 +74,5 @@ pub use layer::MAX_LAYER_BLUR_SIGMA;
 pub use layer::layer_blur_sigma;
 pub use place::Points;
 pub use rune_core::Blend;
+pub use rune_core::BlendMode;
 pub use rune_core::Color;

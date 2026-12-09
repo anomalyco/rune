@@ -83,10 +83,14 @@ impl Painter<'_, '_> {
                 let f = [local[0] - base[0], local[1] - base[1]];
                 let (bx, by) = (base[0] as i32, base[1] as i32);
                 let color = mix(mix(texel(bx, by), texel(bx + 1, by), f[0]), mix(texel(bx, by + 1), texel(bx + 1, by + 1), f[0]), f[1]);
-                if color == [0.0; 4] { continue; }
+                let mode = l.blend_mode;
+                let skip_zero = mode.preserves_transparent_source();
+                if skip_zero && color == [0.0; 4] { continue; }
                 let a = opacity * clip.alpha(p) * hole_alpha(p, l.hole);
                 let out = color.map(|v| v * a);
-                if out != [0.0; 4] { self.put(x, y, out); }
+                if !skip_zero || out != [0.0; 4] {
+                    if mode.is_normal() { self.put(x, y, out); } else { self.put_mode(x, y, out, mode); }
+                }
             }
         }
     }

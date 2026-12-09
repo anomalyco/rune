@@ -23,6 +23,7 @@ pub(super) struct Layer {
     pub(super) fade: [u32; 4],
     pub(super) opacity: f32,
     pub(super) blend: Blend,
+    pub(super) blend_mode: BlendMode,
     pub(super) blur: f32,
     pub(super) shader: Option<usize>,
     pub(super) mask: Option<usize>,
@@ -179,7 +180,8 @@ pub(crate) fn isolated_surfaces(
             Some(Kind::Layer) => {
                 let parent_additive = stack.last().is_some_and(|&(_, add)| add);
                 let opacity = inst.fill[3].clamp(0.0, 1.0);
-                let additive = inst.params[0] == 1.0;
+                let additive = inst.layer_blend() == Blend::PlusLighter;
+                let has_blend_mode = !inst.layer_blend_mode().is_normal();
                 let blur = layer_blur::sigma(inst.params[2]);
                 let cache = inst.params[3] == 1.0;
                 let shader = inst.params[3] == LAYER_SHADER_PARAM;
@@ -191,6 +193,7 @@ pub(crate) fn isolated_surfaces(
                     || mask
                     || opacity != 1.0
                     || additive
+                    || has_blend_mode
                     || parent_additive
                     || blur > 0.0
                     || inst.fade[3] != 0
@@ -496,7 +499,7 @@ impl Planner {
             // group draws straight into its parent too (`Renderer::draw_layer_range`). That keeps a
             // clipped pane's video in the window's own pass, where its own layer can show it.
             let scissor_clip = is_scissor_clip(layer.clip, layer.fade);
-            if cache.is_none() && layer.shader.is_none() && layer.mask.is_none() && layer.opacity == 1.0 && layer.blend == Blend::SourceOver && !additive_parent
+            if cache.is_none() && layer.shader.is_none() && layer.mask.is_none() && layer.opacity == 1.0 && layer.blend == Blend::SourceOver && layer.blend_mode.is_normal() && !additive_parent
                 && layer.blur == 0.0 && layer.fade[3] == 0 && scissor_clip
                 && layer.turn.is_none() && layer.hole[3] == 0.0 {
                 self.dispositions[index] = Disposition::Inline;

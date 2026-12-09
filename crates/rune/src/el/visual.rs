@@ -305,6 +305,8 @@ pub struct VisualCold {
     /// Cold 5×4 sRGB colour-matrix filter for this element and its subtree (`El::color_matrix`,
     /// `grayscale`, `saturate`, `contrast`, `sepia`, `invert`, `hue_rotate`).
     pub(crate) color_matrix: Option<Box<crate::color_matrix::ColorMatrix>>,
+    /// `El::blend_mode`: hardware-expressible composite blend mode (`Normal` adds zero layer cost).
+    pub(crate) blend_mode: crate::blend_mode::BlendMode,
     /// `El::paint_contained` / `El::paint_contained_self`: pixel-snapping containment mode.
     pub(crate) paint_contain: Option<PaintContain>,
     /// `El::motion_snaps`: while it moves, it and its subtree snap every frame.
@@ -431,6 +433,7 @@ impl Empty for VisualCold {
         group_scale: None,
         brightness_motion: None,
         color_matrix: None,
+        blend_mode: crate::blend_mode::BlendMode::Normal,
         paint_contain: None,
         motion_snaps: false,
         hairline: false,
@@ -565,6 +568,12 @@ impl Visual {
             b.border_width = width;
             b.border = c;
         }
+    }
+
+    /// Composite [`BlendMode`](crate::BlendMode) configured via [`El::blend_mode`](crate::El::blend_mode).
+    #[inline]
+    pub(crate) fn blend_mode(&self) -> crate::blend_mode::BlendMode {
+        self.cold.get().map_or(crate::blend_mode::BlendMode::Normal, |c| c.blend_mode)
     }
 
     /// Resolves the composed 5×4 sRGB colour matrix for this element (`own` applied first, then
