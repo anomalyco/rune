@@ -43,7 +43,6 @@ struct BlitPool {
 }
 
 struct PendingFrame {
-    surface: usize,
     state: Arc<HardwareBufferState>,
     textures: [wgpu::Texture; 2],
     lease: Option<Arc<()>>,
@@ -67,6 +66,7 @@ pub(crate) struct Importer {
     pending_blit_cbs: Vec<wgpu::CommandBuffer>,
     pending_batch: Vec<PendingFrame>,
     pending_wait_sems: Vec<ash::vk::Semaphore>,
+    has_submitted: bool,
 }
 
 impl Drop for Importer {
@@ -78,6 +78,8 @@ impl Drop for Importer {
             if let Some(blit) = item.in_flight.blit.take() {
                 blit.destroy(&self.device);
             }
+            drop(item.in_flight.target.take());
+            drop(item.in_flight.lease.take());
             drop(item.in_flight.ahb.take());
             drop(item.in_flight.release.take());
         }
@@ -119,10 +121,18 @@ impl Importer {
             pending_blit_cbs: Vec::new(),
             pending_batch: Vec::new(),
             pending_wait_sems: Vec::new(),
+            has_submitted: false,
         })
     }
 
     pub(crate) fn stop(&mut self) {
+        if std::mem::take(&mut self.has_submitted) {
+            rune_gpu::health::poll(
+                &self.device,
+                wgpu::PollType::Wait { submission_index: None, timeout: Some(READ_TIMEOUT) },
+            )
+            .ok();
+        }
         self.reads.stop();
     }
 
@@ -187,6 +197,8 @@ impl Importer {
                 if let Some(blit) = item.in_flight.blit.take() {
                     blit.destroy(&self.device);
                 }
+                drop(item.in_flight.target.take());
+                drop(item.in_flight.lease.take());
                 drop(item.in_flight.ahb.take());
                 drop(item.in_flight.release.take());
             }
@@ -215,6 +227,7 @@ impl Importer {
 
         acquire::stage_wait_semaphores(queue, &wait_sems);
         let submission = queue.submit(cbs);
+        self.has_submitted = true;
         self.pending_copy_sources.clear();
 
         let mut in_flight = Vec::with_capacity(self.pending_batch.len());
@@ -392,12 +405,13 @@ impl Importer {
             self.pending_wait_sems.push(sem);
         }
         self.pending_batch.push(PendingFrame {
-            surface,
             state: frame.state.clone(),
             textures: textures.clone(),
             lease: lease.clone(),
             in_flight: InFlightFrame {
                 blit: blit_in_flight,
+                target: Some(textures[0].clone()),
+                lease: lease.clone(),
                 ahb: Some(owned_ahb),
                 release: release_guard,
             },

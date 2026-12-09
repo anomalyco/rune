@@ -401,6 +401,9 @@ impl ProducerFence {
     /// `vkGetSemaphoreFdKHR` / `vkGetFenceFdKHR` `SYNC_FD`, `eglDupNativeFenceFDANDROID`, or
     /// `AImageReader_acquireLatestImageAsync`).
     ///
+    /// Android and Linux APIs return `-1` when a fence is already signaled; callers should pass
+    /// `None` (no acquire fence) for `-1` rather than wrapping it in an `OwnedFd`.
+    ///
     /// Closed automatically on `Drop`.
     #[cfg(any(target_os = "linux", target_os = "android"))]
     pub fn from_sync_file(fd: std::os::fd::OwnedFd) -> Self {

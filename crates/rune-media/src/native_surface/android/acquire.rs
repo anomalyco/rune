@@ -17,9 +17,13 @@ use super::ycbcr_blit::BlitInFlight;
 
 /// Per-frame temporary resources held until the GPU copy/blit submission completes.
 pub(super) struct InFlightFrame {
-    // Field order matters: Vulkan objects drop/destroy first, then `ahb` releases its NDK
-    // refcount (`AHardwareBuffer_release`), and finally `release` notifies the producer once.
+    // Field order matters: Vulkan blit source objects destroy/drop first, then `target` (retaining
+    // the pooled `wgpu::Texture` and its blit `VkFramebuffer`/`VkImageView`/`VkImage` drop
+    // callback), then `lease` (keeping the 3-slot pool entry occupied), then `ahb` releases its
+    // NDK refcount (`AHardwareBuffer_release`), and finally `release` notifies the producer once.
     pub(super) blit: Option<BlitInFlight>,
+    pub(super) target: Option<wgpu::Texture>,
+    pub(super) lease: Option<Arc<()>>,
     pub(super) ahb: Option<OwnedAhb>,
     pub(super) release: Option<Arc<release::ReleaseGuard>>,
 }
@@ -102,8 +106,9 @@ pub(super) fn make_wait_step(fd: OwnedFd) -> WaitStep {
     })
 }
 
-/// Retires temporary wait semaphores, imported AHB Vulkan resources, NDK AHB refcounts, and
-/// producer `on_release` guards once `submission` completes on the GPU.
+/// Retires temporary wait semaphores, imported AHB Vulkan resources, retained copy/blit targets
+/// and pool leases, NDK AHB refcounts, and producer `on_release` guards once `submission`
+/// completes on the GPU.
 pub(super) fn finish_batch(
     reads: &ReadWorker<(wgpu::SubmissionIndex, OnRead)>,
     device: &wgpu::Device,
@@ -118,30 +123,40 @@ pub(super) fn finish_batch(
     let has_vk = !wait_sems.is_empty() || in_flight.iter().any(|f| f.blit.is_some());
     let dev = has_vk.then(|| device.clone());
     let cleanup: OnRead = Box::new(move |result| {
-        if let Some(dev) = &dev
-            && result.is_ok()
-        {
+        if result.is_err() {
+            // The GPU wait timed out or the device was lost, so the submission may still be
+            // executing. Skip destroying `wait_sems` and leak each `InFlightFrame` rather than
+            // destroying active Vulkan targets/sources, recycling in-use pool slots, or firing
+            // `on_release` while the GPU could still read or write them.
+            for frame in in_flight {
+                std::mem::forget(frame);
+            }
+            return;
+        }
+        if let Some(dev) = &dev {
             destroy_semaphores(dev, wait_sems);
         }
         for mut frame in in_flight {
-            if let Some(blit) = frame.blit.take() {
-                if let Some(dev) = &dev
-                    && result.is_ok()
-                {
-                    blit.destroy(dev);
-                } else {
-                    drop(blit);
-                }
+            if let Some(blit) = frame.blit.take()
+                && let Some(dev) = &dev
+            {
+                blit.destroy(dev);
             }
-            // Drop `OwnedAhb` (`AHardwareBuffer_release`) strictly before dropping `ReleaseGuard`.
+            // Drop in strict order: `blit` (destroyed above) -> `target` (`wgpu::Texture` owning
+            // the blit `VkFramebuffer`/`VkImageView`/`VkImage`) -> `lease` (releases pool slot) ->
+            // `ahb` (`AHardwareBuffer_release`) -> `release` (fires producer `on_release` once).
+            drop(frame.target.take());
+            drop(frame.lease.take());
             drop(frame.ahb.take());
             drop(frame.release.take());
         }
     });
     if let Err((submission, f)) = reads.send((submission, cleanup)) {
-        let res = if device
-            .poll(wgpu::PollType::Wait { submission_index: Some(submission), timeout: Some(timeout) })
-            .is_ok()
+        let res = if rune_gpu::health::poll(
+            device,
+            wgpu::PollType::Wait { submission_index: Some(submission), timeout: Some(timeout) },
+        )
+        .is_ok()
         {
             Ok(())
         } else {

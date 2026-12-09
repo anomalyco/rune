@@ -215,19 +215,22 @@ pub(super) fn import_ahb_image(
     );
 
     let mut fmt_props = vk::AndroidHardwareBufferFormatPropertiesANDROID::default();
-    let mut ahb_props =
-        vk::AndroidHardwareBufferPropertiesANDROID::default().push_next(&mut fmt_props);
-    // SAFETY: `ahb_ptr` is kept alive by the caller's `OwnedAhb`; `fmt_props` stays pinned on
-    // stack for `vkGetAndroidHardwareBufferPropertiesANDROID`.
-    unsafe {
-        ext_ahb.get_android_hardware_buffer_properties(
-            ahb_ptr.cast::<vk::AHardwareBuffer>(),
-            &mut ahb_props,
-        )
-    }
-    .map_err(|e| format!("query AHardwareBuffer Vulkan properties: {e}"))?;
+    let (allocation_size, memory_type_bits) = {
+        let mut ahb_props =
+            vk::AndroidHardwareBufferPropertiesANDROID::default().push_next(&mut fmt_props);
+        // SAFETY: `ahb_ptr` is kept alive by the caller's `OwnedAhb`; `fmt_props` stays pinned on
+        // stack for `vkGetAndroidHardwareBufferPropertiesANDROID`.
+        unsafe {
+            ext_ahb.get_android_hardware_buffer_properties(
+                ahb_ptr.cast::<vk::AHardwareBuffer>(),
+                &mut ahb_props,
+            )
+        }
+        .map_err(|e| format!("query AHardwareBuffer Vulkan properties: {e}"))?;
+        (ahb_props.allocation_size, ahb_props.memory_type_bits)
+    };
 
-    if ahb_props.allocation_size == 0 {
+    if allocation_size == 0 {
         return Err("AHardwareBuffer reported zero Vulkan allocation size".into());
     }
 
@@ -239,7 +242,7 @@ pub(super) fn import_ahb_image(
         .map(|t| t.property_flags.as_raw())
         .collect();
     let memory_type_index = select_memory_type(
-        ahb_props.memory_type_bits,
+        memory_type_bits,
         &mem_flags,
         vk::MemoryPropertyFlags::DEVICE_LOCAL.as_raw(),
     )
@@ -263,7 +266,7 @@ pub(super) fn import_ahb_image(
             fmt_props.format,
             0,
             vk::ImageUsageFlags::TRANSFER_SRC,
-            ahb_props.allocation_size,
+            allocation_size,
             memory_type_index,
         )?;
         let mut desc = pipeline::descriptor(width, height, wgpu_fmt);
@@ -338,7 +341,7 @@ pub(super) fn import_ahb_image(
         fmt_props.format,
         external_format,
         vk::ImageUsageFlags::SAMPLED,
-        ahb_props.allocation_size,
+        allocation_size,
         memory_type_index,
     )?;
 
