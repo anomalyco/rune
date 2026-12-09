@@ -453,3 +453,165 @@ fn rune_table_with_spanning_headers_emits_windows_table_metadata() {
     let initial = link.service(&mut rt, "Sales").expect("initial table tree");
     update_with(&shared, hwnd, initial, &sample, &mut |events| drop(events));
 }
+
+#[test]
+fn vendored_accesskit_windows_raises_uia_notification_events_and_patch_preserves_it() {
+    let adapter_rs =
+        include_str!("../../../../vendor/accesskit_windows/src/adapter.rs").replace("\r\n", "\n");
+    let util_rs =
+        include_str!("../../../../vendor/accesskit_windows/src/util.rs").replace("\r\n", "\n");
+    let patch =
+        include_str!("../../../../vendor/accesskit_windows.patch").replace("\r\n", "\n");
+
+    for needle in [
+        "UiaRaiseNotificationEvent",
+        "NotificationKind_Other",
+        "NotificationProcessing_ImportantMostRecent",
+        "NotificationProcessing_All",
+        "UIA_LiveRegionChangedEventId",
+        "GetModuleHandleW",
+        "GetProcAddress",
+        "fn notification_processing_for_live(live: Live) -> Option<NotificationProcessing>",
+        "fn notification_display_string(wide: &[u16]) -> Option<BSTR>",
+        "fn notification_activity_id(node_id: FullNodeId) -> BSTR",
+        "fn bstr_abi(value: &BSTR) -> *mut core::ffi::c_void",
+        "fn resolve_uia_raise_notification_event() -> Option<UiaRaiseNotificationEventFn>",
+        "fn raise_notification_with(",
+        "QueuedEvent::Notification {",
+    ] {
+        assert!(
+            adapter_rs.contains(needle),
+            "vendor/accesskit_windows/src/adapter.rs must implement `{needle}`"
+        );
+        assert!(
+            patch.contains(needle),
+            "vendor/accesskit_windows.patch must record `{needle}` so scripts/vendor-accesskit-windows.sh preserves UIA notification events"
+        );
+    }
+
+    for needle in [
+        "pub(crate) fn as_slice(&self) -> &[u16]",
+        "pub(crate) fn trim_notification_wide(wide: &[u16]) -> &[u16]",
+        "Notification {",
+        "display_string: BSTR,",
+        "activity_id: BSTR,",
+    ] {
+        assert!(
+            util_rs.contains(needle),
+            "vendor/accesskit_windows/src/util.rs must implement `{needle}`"
+        );
+        assert!(
+            patch.contains(needle),
+            "vendor/accesskit_windows.patch must record `{needle}` from src/util.rs"
+        );
+    }
+}
+
+#[test]
+fn rune_announce_and_live_region_updates_deliver_through_windows_adapter() {
+    use accesskit::Live;
+    use crate::a11y::tree::ANNOUNCER;
+    use crate::{LiveRegion, Tx};
+
+    struct StatusApp {
+        status: String,
+    }
+
+    fn status_view(s: &StatusApp, _: &mut Cx<StatusApp>) -> El {
+        col()
+            .size(320.0, 160.0)
+            .child(text(&s.status).key("status_bar").role("status"))
+    }
+
+    let mut rt = Runtime::new(
+        StatusApp {
+            status: "Idle".to_owned(),
+        },
+        status_view,
+        (320.0, 160.0),
+        Env::new(true, 1.0),
+    );
+    rt.frame(0.0);
+
+    let hwnd: isize = 0x3004;
+    let sample = |h: isize| NativeFocus::from_handles(h, h, h);
+    let (shared, mut link) = make_shared(hwnd, sample(hwnd));
+    let activated = {
+        let mut s = shared.state.borrow_mut();
+        let s = &mut *s;
+        s.adapter
+            .handle_wm_getobject(WPARAM(0), LPARAM(OBJID_CLIENT as isize), &mut s.activation)
+    };
+    assert!(activated.is_some());
+    drop(activated);
+
+    let initial = link.service(&mut rt, "StatusApp").expect("initial tree");
+    update_with(&shared, hwnd, initial, &sample, &mut |events| drop(events));
+
+    // Queue same-frame Assertive + Polite announcements; Assertive drains first, Polite second.
+    assert!(!rt.update_if(|_, tx: &mut Tx| {
+        tx.announce("Save failed", LiveRegion::Assertive);
+        tx.announce("Draft synced", LiveRegion::Polite);
+        false
+    }));
+    rt.frame(1.0 / 60.0);
+
+    let u1 = link.service(&mut rt, "StatusApp").expect("assertive delta");
+    let (_, ann1) = u1
+        .nodes
+        .iter()
+        .find(|(id, _)| *id == ANNOUNCER)
+        .expect("announcer in u1");
+    assert_eq!(ann1.live(), Some(Live::Assertive));
+    assert_eq!(ann1.label().map(|s| s.trim_end_matches('\u{200B}')), Some("Save failed"));
+    let mut u1_raises = 0usize;
+    update_with(&shared, hwnd, u1, &sample, &mut |events| {
+        assert!(shared.state.try_borrow_mut().is_ok());
+        u1_raises += 1;
+        drop(events);
+    });
+    assert_eq!(u1_raises, 1);
+
+    let u2 = link.service(&mut rt, "StatusApp").expect("polite delta");
+    let (_, ann2) = u2
+        .nodes
+        .iter()
+        .find(|(id, _)| *id == ANNOUNCER)
+        .expect("announcer in u2");
+    assert_eq!(ann2.live(), Some(Live::Polite));
+    assert_eq!(ann2.label().map(|s| s.trim_end_matches('\u{200B}')), Some("Draft synced"));
+    let mut u2_raises = 0usize;
+    update_with(&shared, hwnd, u2, &sample, &mut |events| {
+        assert!(shared.state.try_borrow_mut().is_ok());
+        u2_raises += 1;
+        drop(events);
+    });
+    assert_eq!(u2_raises, 1);
+
+    // Repeat identical Polite text to exercise trailing ZWSP parity toggle + live region update.
+    assert!(rt.update_if(|s: &mut StatusApp, tx: &mut Tx| {
+        s.status = "Connected".to_owned();
+        tx.announce("Draft synced", LiveRegion::Polite);
+        true
+    }));
+    rt.frame(1.0 / 60.0);
+
+    let u3 = link.service(&mut rt, "StatusApp").expect("repeat + live status delta");
+    assert!(u3.nodes.iter().any(|(id, n)| {
+        *id == ANNOUNCER
+            && n.live() == Some(Live::Polite)
+            && n.label().map(|l| l.trim_end_matches('\u{200B}')) == Some("Draft synced")
+    }));
+    assert!(u3.nodes.iter().any(|(_, n)| {
+        n.author_id() == Some("status_bar")
+            && n.live() == Some(Live::Polite)
+            && n.label() == Some("Connected")
+    }));
+    let mut u3_raises = 0usize;
+    update_with(&shared, hwnd, u3, &sample, &mut |events| {
+        assert!(shared.state.try_borrow_mut().is_ok());
+        u3_raises += 1;
+        drop(events);
+    });
+    assert_eq!(u3_raises, 1);
+}
