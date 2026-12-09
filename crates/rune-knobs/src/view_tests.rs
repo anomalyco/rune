@@ -591,3 +591,233 @@ mod inline_width {
     }
 }
 
+mod zero_rebuild_drag {
+    use super::*;
+    use rune::Tracked;
+
+    struct TrackedHost {
+        knobs: Tracked<Box<Knobs>>,
+        lens_calls: usize,
+        rtl: bool,
+    }
+
+    impl TrackedHost {
+        fn open(rtl: bool) -> Self {
+            let mut k = Knobs::default();
+            k.show();
+            Self {
+                knobs: Tracked::new(Box::new(k)),
+                lens_calls: 0,
+                rtl,
+            }
+        }
+    }
+
+    fn counted_lens(s: &mut TrackedHost) -> &mut Knobs {
+        s.lens_calls += 1;
+        &mut s.knobs
+    }
+
+    fn tracked_view(s: &TrackedHost, _: &mut Cx<TrackedHost>) -> El {
+        let dir = if s.rtl { Direction::Rtl } else { Direction::Ltr };
+        el().key("root")
+            .w_full()
+            .h_full()
+            .dir(dir)
+            .child(
+                row()
+                    .key("cols")
+                    .w_full()
+                    .h_full()
+                    .child(col().key("left").w(400.0).h_full().child(el().key("inner").w(200.0).h(200.0)))
+                    .child(col().key("right").grow(1.0).h_full()),
+            )
+            .child(layer(&s.knobs, GROUPS, Style::dark(), counted_lens))
+    }
+
+    fn settle_tracked(rt: &mut Runtime<TrackedHost>) {
+        for _ in 0..4 {
+            rt.frame(1.0 / 60.0);
+        }
+    }
+
+    fn rect_of(rt: &Runtime<TrackedHost>, key: &str) -> [f32; 4] {
+        rt.elements()
+            .into_iter()
+            .find(|e| e.key.as_deref() == Some(key))
+            .unwrap_or_else(|| panic!("no {key}"))
+            .rect
+    }
+
+    fn grab_at(rt: &Runtime<TrackedHost>) -> (f32, f32) {
+        let head = rect_of(rt, "knobs-head");
+        (head[0] + 24.0, head[1] + head[3] * 0.5)
+    }
+
+    #[test]
+    fn floating_drag_moves_50_steps_on_live_offset_with_at_most_one_lens_call() {
+        let mut rt = Runtime::new(TrackedHost::open(false), tracked_view, (1000.0, 700.0), Env::new(true, 1.0));
+        settle_tracked(&mut rt);
+
+        let home = rect_of(&rt, "knobs-panel");
+        let (gx, gy) = grab_at(&rt);
+        rt.pointer_move(gx, gy);
+        rt.frame(1.0 / 120.0);
+        assert_eq!(rt.cursor(), Cursor::Grab);
+
+        // 1. Accidental click with sub-4pt tremor invokes `lens` 0 times.
+        rt.state.lens_calls = 0;
+        let v_before_click = Tracked::version(&rt.state.knobs);
+        rt.pointer_down(gx, gy);
+        rt.frame(1.0 / 120.0);
+        rt.pointer_move(gx - 3.0, gy + 2.0);
+        rt.frame(1.0 / 120.0);
+        rt.pointer_up(gx - 3.0, gy + 2.0);
+        rt.frame(1.0 / 120.0);
+        assert_eq!(rt.state.lens_calls, 0, "click within DRAG_SLOP must not call lens");
+        assert_eq!(Tracked::version(&rt.state.knobs), v_before_click);
+        assert_eq!(rt.state.knobs.panel_offset(), [0.0, 0.0]);
+
+        // 2. Press + 50 consecutive `Phase::Move` events (spanning >0.4s so debug live_only_check runs).
+        rt.state.lens_calls = 0;
+        let v_before_down = Tracked::version(&rt.state.knobs);
+        rt.pointer_down(gx, gy);
+        rt.frame(1.0 / 120.0);
+        assert_eq!(rt.state.lens_calls, 0, "Phase::Down must not call lens");
+        assert_eq!(Tracked::version(&rt.state.knobs), v_before_down);
+
+        let mut v_after_promote = None;
+        for step in 1..=50 {
+            let dx = -5.2 * step as f32; // step 1 is -5.2 pt (past 4 pt DRAG_SLOP); step 50 is -260 pt
+            let dy = 3.1 * step as f32; // step 50 is +155 pt
+            rt.pointer_move(gx + dx, gy + dy);
+            rt.frame(1.0 / 120.0);
+            assert_eq!(rt.cursor(), Cursor::Grabbing, "step {step}");
+            let cur = rect_of(&rt, "knobs-panel");
+            assert!((cur[0] - (home[0] + dx)).abs() < 0.5, "step {step} x: {cur:?} vs {home:?}");
+            assert!((cur[1] - (home[1] + dy)).abs() < 0.5, "step {step} y: {cur:?} vs {home:?}");
+            if step == 1 {
+                assert!(rt.state.lens_calls <= 1, "at most 1 lens call on Pending -> Dragging");
+                v_after_promote = Some(Tracked::version(&rt.state.knobs));
+            } else {
+                assert_eq!(
+                    Tracked::version(&rt.state.knobs),
+                    v_after_promote.unwrap(),
+                    "move {step} must not bump Tracked::version"
+                );
+            }
+        }
+        assert!(
+            rt.state.lens_calls <= 1,
+            "50 consecutive Phase::Move events called lens {} times (expected <= 1)",
+            rt.state.lens_calls
+        );
+        assert!(
+            rt.live_only_warnings().is_empty(),
+            "unexpected live_only warnings: {:?}",
+            rt.live_only_warnings()
+        );
+
+        // Release commits final `panel_offset` once and snaps `drag_live` back to zero with no jump.
+        let calls_before_up = rt.state.lens_calls;
+        rt.pointer_up(gx - 260.0, gy + 155.0);
+        settle_tracked(&mut rt);
+        assert_eq!(rt.state.lens_calls, calls_before_up + 1, "Phase::Up commits once");
+        assert_eq!(rt.cursor(), Cursor::Grab);
+        assert_eq!(rt.state.knobs.drag_live.live().get(), [0.0, 0.0]);
+        assert!((rt.state.knobs.panel_offset()[0] - (-260.0)).abs() < 1e-3);
+        assert!((rt.state.knobs.panel_offset()[1] - 155.0).abs() < 1e-3);
+        let landed = rect_of(&rt, "knobs-panel");
+        assert!((landed[0] - (home[0] - 260.0)).abs() < 0.5, "{landed:?} vs {home:?}");
+        assert!((landed[1] - (home[1] + 155.0)).abs() < 0.5, "{landed:?} vs {home:?}");
+
+        // 3. Cancel rollback restores pre-drag offset and clears live delta.
+        let (mx, my) = grab_at(&rt);
+        rt.state.lens_calls = 0;
+        rt.pointer_down(mx, my);
+        rt.frame(1.0 / 120.0);
+        for step in 1..=10 {
+            rt.pointer_move(mx - 12.0 * step as f32, my + 8.0 * step as f32);
+            rt.frame(1.0 / 120.0);
+        }
+        assert!(rt.state.lens_calls <= 1);
+        assert!((rect_of(&rt, "knobs-panel")[0] - (landed[0] - 120.0)).abs() < 0.5);
+        rt.cancel_pointer();
+        settle_tracked(&mut rt);
+        assert_eq!(rt.state.knobs.drag_live.live().get(), [0.0, 0.0]);
+        assert!((rt.state.knobs.panel_offset()[0] - (-260.0)).abs() < 1e-3);
+        assert!((rt.state.knobs.panel_offset()[1] - 155.0).abs() < 1e-3);
+        assert!((rect_of(&rt, "knobs-panel")[0] - landed[0]).abs() < 0.5);
+        assert!((rect_of(&rt, "knobs-panel")[1] - landed[1]).abs() < 0.5);
+
+        // 4. Clamping across 50 moves past window edges keeps panel inside 12 pt margins.
+        let (mx, my) = grab_at(&rt);
+        rt.state.lens_calls = 0;
+        rt.pointer_down(mx, my);
+        rt.frame(1.0 / 120.0);
+        for step in 1..=50 {
+            rt.pointer_move(mx - 30.0 * step as f32, my + 25.0 * step as f32);
+            rt.frame(1.0 / 120.0);
+        }
+        assert!(rt.state.lens_calls <= 1);
+        let clamped_mid = rect_of(&rt, "knobs-panel");
+        assert!((clamped_mid[0] - MARGIN).abs() < 0.5, "clamped left: {clamped_mid:?}");
+        assert!(
+            (clamped_mid[1] + clamped_mid[3] - (700.0 - MARGIN)).abs() < 0.5,
+            "clamped bottom: {clamped_mid:?}"
+        );
+        rt.pointer_up(mx - 1500.0, my + 1250.0);
+        settle_tracked(&mut rt);
+        assert!((rt.state.knobs.panel_offset()[0] - (MARGIN - home[0])).abs() < 0.5);
+        assert!((rect_of(&rt, "knobs-panel")[0] - MARGIN).abs() < 0.5);
+
+        // 5. Double-click header resets back to top-right smoothly without drag-phase lens churn.
+        let (cx, cy) = grab_at(&rt);
+        let clamped_pos = rect_of(&rt, "knobs-panel");
+        rt.state.lens_calls = 0;
+        rt.pointer_down(cx, cy);
+        rt.pointer_move(cx + 1.0, cy);
+        rt.pointer_up(cx + 1.0, cy);
+        rt.frame(0.05);
+        assert_eq!(rt.state.lens_calls, 0, "first click of double-click makes 0 lens calls");
+        rt.pointer_down(cx + 1.0, cy);
+        rt.pointer_move(cx, cy + 1.0);
+        rt.pointer_up(cx, cy + 1.0);
+        rt.frame(1.0 / 60.0);
+        assert_eq!(rt.state.lens_calls, 1, "only on_double_press calls lens once");
+        assert_eq!(rt.state.knobs.panel_offset(), [0.0, 0.0]);
+        let mid_flight = rect_of(&rt, "knobs-panel");
+        assert!(mid_flight[0] > clamped_pos[0] + 1.0 && mid_flight[0] < home[0] - 10.0);
+        rt.settle_all();
+        rt.frame(1.0 / 60.0);
+        let reset_rect = rect_of(&rt, "knobs-panel");
+        assert!((reset_rect[0] - home[0]).abs() < 0.5);
+        assert!((reset_rect[1] - home[1]).abs() < 0.5);
+
+        // 6. RTL ancestor keeps drag physical and zero-rebuild across 50 moves.
+        let mut rtl_rt = Runtime::new(TrackedHost::open(true), tracked_view, (1000.0, 700.0), Env::new(true, 1.0));
+        settle_tracked(&mut rtl_rt);
+        let rtl_home = rect_of(&rtl_rt, "knobs-panel");
+        assert!((rtl_home[0] - (1000.0 - MARGIN - W)).abs() < 0.5);
+        let (rx, ry) = grab_at(&rtl_rt);
+        rtl_rt.state.lens_calls = 0;
+        rtl_rt.pointer_down(rx, ry);
+        rtl_rt.frame(1.0 / 120.0);
+        for step in 1..=50 {
+            rtl_rt.pointer_move(rx - 4.5 * step as f32, ry + 2.0 * step as f32);
+            rtl_rt.frame(1.0 / 120.0);
+        }
+        assert!(rtl_rt.state.lens_calls <= 1);
+        assert!(rtl_rt.live_only_warnings().is_empty());
+        let rtl_mid = rect_of(&rtl_rt, "knobs-panel");
+        assert!((rtl_mid[0] - (rtl_home[0] - 225.0)).abs() < 0.5, "rtl x uninverted: {rtl_mid:?}");
+        assert!((rtl_mid[1] - (rtl_home[1] + 100.0)).abs() < 0.5, "rtl y: {rtl_mid:?}");
+        rtl_rt.pointer_up(rx - 225.0, ry + 100.0);
+        settle_tracked(&mut rtl_rt);
+        assert_eq!(rtl_rt.state.knobs.panel_offset(), [-225.0, 100.0]);
+        let rtl_landed = rect_of(&rtl_rt, "knobs-panel");
+        assert!((rtl_landed[0] - (rtl_home[0] - 225.0)).abs() < 0.5);
+        assert!((rtl_landed[1] - (rtl_home[1] + 100.0)).abs() < 0.5);
+    }
+}
+

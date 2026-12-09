@@ -321,8 +321,10 @@ pub struct Knobs {
     /// The floating panel's shift from its default top-right dock, in window points.
     /// Persists across toggle open/close within the session and clamps to window bounds on draw.
     panel_offset: [f32; 2],
-    /// Drag phase for the floating panel header.
-    panel_drag: drag::PanelDrag,
+    /// Live GPU offset while dragging the floating panel header.
+    drag_live: drag::DragLive,
+    /// Shared drag phase for the floating panel header.
+    panel_drag: drag::DragCell,
     /// The slider under the pointer, and the one being dragged.
     hot: Option<String>,
     /// The option of a choice under the pointer: its knob and index.
@@ -353,12 +355,12 @@ impl Knobs {
 
     /// The floating panel's offset `[dx, dy]` in window points from its default top-right dock.
     pub fn panel_offset(&self) -> [f32; 2] {
-        self.panel_offset
+        self.current_panel_offset()
     }
     /// Resets the floating panel back to its default top-right dock position `[0.0, 0.0]`.
     pub fn reset_panel_offset(&mut self) {
         self.panel_offset = [0.0, 0.0];
-        self.panel_drag = drag::PanelDrag::Idle;
+        self.reset_panel_drag();
     }
 
     /// The side panel's width, open or not.
@@ -406,7 +408,7 @@ impl Knobs {
         self.open = true;
         self.picking = false;
         self.kbd = false;
-        self.panel_drag = drag::PanelDrag::Idle;
+        self.reset_panel_drag();
         self.close_menu();
     }
     /// Starts picking a region of the window with the pointer.
@@ -481,7 +483,7 @@ impl Knobs {
         self.hot = None;
         self.hot_opt = None;
         self.drag = None;
-        self.panel_drag = drag::PanelDrag::Idle;
+        self.reset_panel_drag();
     }
     pub fn toggle(&mut self) {
         if self.open { self.close() } else { self.show() }
