@@ -301,13 +301,13 @@ pub(crate) fn sanitize_promise_name(raw: &str) -> String {
 }
 
 /// Returns collision-free leaf filenames (case-insensitively deduplicated with `" (2)"`, `" (3)"`,
-/// etc., preserving extensions and staying within `MAX_FILENAME_UNITS`) matching `promises` order.
+/// etc., preserving extensions and staying within `MAX_FILENAME_UNITS`) preserving input order.
 #[cfg_attr(not(any(test, target_os = "windows", all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))), allow(dead_code))]
-pub(crate) fn unique_promise_names(promises: &[PromisedFile]) -> Vec<String> {
+pub(crate) fn unique_sanitized_names<'a>(names: impl IntoIterator<Item = &'a str>) -> Vec<String> {
+    let iter = names.into_iter();
     let mut seen: FxHashSet<String> = FxHashSet::default();
-    let mut out = Vec::with_capacity(promises.len());
-    for promise in promises {
-        let base = promise.name();
+    let mut out = Vec::with_capacity(iter.size_hint().0);
+    for base in iter {
         let key = base.to_lowercase();
         if seen.insert(key) {
             out.push(base.to_owned());
@@ -326,6 +326,12 @@ pub(crate) fn unique_promise_names(promises: &[PromisedFile]) -> Vec<String> {
         }
     }
     out
+}
+
+/// Returns collision-free leaf filenames matching `promises` order.
+#[cfg_attr(not(any(test, target_os = "windows", all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))), allow(dead_code))]
+pub(crate) fn unique_promise_names(promises: &[PromisedFile]) -> Vec<String> {
+    unique_sanitized_names(promises.iter().map(PromisedFile::name))
 }
 
 fn is_bidi_control(c: char) -> bool {

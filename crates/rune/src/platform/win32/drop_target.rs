@@ -15,6 +15,8 @@
 #![cfg_attr(target_os = "windows", allow(unsafe_code))]
 
 #[cfg(target_os = "windows")]
+mod promise;
+#[cfg(target_os = "windows")]
 mod session;
 #[cfg(target_os = "windows")]
 mod text;
@@ -189,7 +191,7 @@ fn cleanup_ended_session(
     drop(ended.data);
 }
 
-fn uninstall_hwnd(hwnd: isize, token: u64) {
+pub(super) fn uninstall_hwnd(hwnd: isize, token: u64) {
     let Some(mut dest) = forget(hwnd, token) else { return };
     let uninit = dest.ole.take_uninitialize();
     if let Some(ended) = dest.session.end_session() {
@@ -291,9 +293,9 @@ pub(super) fn push_step(hwnd: isize, token: u64, step: FileStep) -> bool {
     })
 }
 
-fn push(hwnd: isize, token: u64, step: FileStep) {
+fn push(hwnd: isize, token: u64, step: FileStep) -> bool {
     if !push_step(hwnd, token, step) {
-        return;
+        return false;
     }
     // Turns the loop, whose `about_to_wait` drains the step (`Host::flush_files`).
     // SAFETY: a message with no meaning to a window we own.
@@ -305,6 +307,7 @@ fn push(hwnd: isize, token: u64, step: FileStep) {
             0,
         );
     }
+    true
 }
 
 #[cfg(test)]
@@ -600,9 +603,10 @@ impl IDropTarget_Impl for Target_Impl {
             cleanup_ended_session(self.hwnd, self.token, prior, prior_helper.as_ref(), true);
         }
 
-        let files = paths(data.as_ref());
-        let has_files = !files.is_empty();
         let unmuted = data.as_ref().filter(|_| !MUTED.with(|m| m.get()));
+        let mut files = paths(unmuted);
+        if let Some(d) = unmuted { files.extend(super::promise::read_descriptors(d).hover_paths()); }
+        let has_files = !files.is_empty();
         let text_offered = unmuted.is_some_and(super::text::has_text);
         let has_payload = has_files || text_offered;
         let chosen = resolve_effect(has_payload, allowed, None);
@@ -758,12 +762,21 @@ impl IDropTarget_Impl for Target_Impl {
             None => (false, None, None, false),
         };
 
-        let files = paths(data.as_ref());
-        let text = data.as_ref().filter(|_| !MUTED.with(|m| m.get())).and_then(super::text::read_text);
+        let unmuted = data.as_ref().filter(|_| !MUTED.with(|m| m.get()));
+        let mut files = paths(unmuted);
+        let promised = unmuted.map(super::promise::read_descriptors).unwrap_or_default();
+        let text = unmuted.and_then(super::text::read_text);
+        let has_offer = !files.is_empty() || !promised.is_empty() || text.is_some();
+        let would_choose = resolve_effect(has_offer, allowed, feedback.as_ref());
+        let mut staged = match unmuted {
+            Some(d) if would_choose != DROPEFFECT_NONE && !promised.is_empty() => {
+                super::promise::materialize_contents(d, &promised)
+            }
+            _ => super::promise::StagedPromises::default(),
+        };
+        files.extend(std::mem::take(&mut staged.paths));
         let has_payload = !files.is_empty() || text.is_some();
-        let chosen = resolve_effect(has_payload, allowed, feedback.as_ref());
-        write_effect(out, chosen);
-
+        let mut chosen = resolve_effect(has_payload, allowed, feedback.as_ref());
         if has_payload && chosen != DROPEFFECT_NONE {
             let at = self.at(pt);
             let operation = operation_from_effect(chosen);
@@ -773,10 +786,12 @@ impl IDropTarget_Impl for Target_Impl {
                 (false, Some(text)) => FileStep::DropTextWith { text, at, mods, allowed: allowed_ops, operation },
                 (false, None) => unreachable!(),
             };
-            push(self.hwnd, self.token, step);
-        } else if was_files {
-            push(self.hwnd, self.token, FileStep::Leave);
+            if !push(self.hwnd, self.token, step) { staged.cleanup(); chosen = DROPEFFECT_NONE; }
+        } else {
+            staged.cleanup();
+            if was_files { push(self.hwnd, self.token, FileStep::Leave); }
         }
+        write_effect(out, chosen);
 
         if let (Some(helper), Some(data)) = (helper, data.as_ref()) {
             // SAFETY: STA COM call on the UI thread; `DESTS` is not borrowed.
