@@ -12,7 +12,7 @@ use taffy::style::{
     BlockItemStyle, BoxGenerationMode, BoxSizing, CompactLength, Contain, CoreStyle, Dimension, Direction, Display,
     FlexDirection, FlexWrap, FlexboxContainerStyle, FlexboxItemStyle, GridAutoFlow, GridContainerStyle, GridItemStyle,
     GridPlacement, GridTemplateComponent, JustifyContent, JustifyItems, JustifySelf, LengthPercentage, LengthPercentageAuto, OofItemStyle, Overflow, Position,
-    RepetitionCount, Style, TextAlign,
+    RepetitionCount, Style, TextAlign, TrackSizingFunction,
 };
 use taffy::style_helpers::{TaffyAuto, TaffyZero, fr, length, line, minmax, repeat, span};
 

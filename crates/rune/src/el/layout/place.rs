@@ -393,38 +393,47 @@ impl El {
         self.style.set_auto_fill_rows(min_height);
         self
     }
-    /// Lay children out in a grid of these columns (CSS `grid-template-columns`, each track
-    /// `minmax(min, share fr)`): each column as wide as its share of the width, never narrower
-    /// than its `min`, and a column with no share exactly its `min`. Rows are as tall as their
-    /// cells need, and a cell over several rows shares the height it needs beyond theirs among
-    /// them (CSS `grid-auto-rows: auto`), as a table's merged cell does. Children fill the
-    /// cells in order unless placed with [`El::grid_place`].
+    /// Lay children out in a grid of these columns (CSS `grid-template-columns`), supporting fixed
+    /// point lengths ([`GridTrack::fixed`]), flexible shares ([`GridTrack::fr`],
+    /// [`GridTrack::new`]), intrinsic content sizing ([`GridTrack::auto`],
+    /// [`GridTrack::min_content`], [`GridTrack::max_content`], [`GridTrack::fit_content`]), and
+    /// bounded ranges ([`GridTrack::minmax`]). Existing row tracks are preserved (or remain
+    /// automatic), and a cell over several rows shares the height it needs beyond theirs among
+    /// them (CSS `grid-auto-rows: auto`), as a table's merged cell does. Children fill the cells in
+    /// order unless placed with [`El::grid_place`].
     ///
     /// ```
     /// # use rune::{GridTrack, col, text};
-    /// // A label column at least 80 points wide, a value column taking twice its share.
+    /// // An auto-sized label column beside a flexible value column.
     /// # let _ =
-    /// col().grid_columns(&[GridTrack::new(80.0, 1.0), GridTrack::new(40.0, 2.0)])
-    ///     .child(text("Rows that span").grid_place(0, 1, 0, 2))
-    ///     .child(text("first"))
-    ///     .child(text("second").grid_place(1, 1, 1, 1));
+    /// col().grid_columns(&[GridTrack::auto(), GridTrack::fr(1.0)])
+    ///     .child(text("Label"))
+    ///     .child(text("Value"));
     /// ```
+    #[inline]
     pub fn grid_columns(mut self, tracks: &[GridTrack]) -> Self {
-        let tracks: Vec<(f32, f32)> = tracks.iter().map(|t| (t.min, t.share)).collect();
-        self.style.set_grid_columns(&tracks);
+        self.set_grid_columns(tracks);
         self
     }
-    /// Lay children out in a grid of these rows (CSS `grid-template-rows`, each track
-    /// `minmax(min, share fr)`): each row as tall as its share of the height, never shorter than
-    /// its `min`, and a row with no share exactly its `min`. Existing column tracks are preserved
-    /// (or remain automatic). Children fill the cells in order unless placed with
-    /// [`El::grid_place`].
+    /// [`El::grid_columns`] in place.
+    #[inline]
+    pub fn set_grid_columns(&mut self, tracks: &[GridTrack]) -> &mut Self {
+        let tracks: Vec<TrackSizingFunction> = tracks.iter().map(|t| t.to_taffy()).collect();
+        self.style.set_grid_column_tracks(&tracks);
+        self
+    }
+    /// Lay children out in a grid of these rows (CSS `grid-template-rows`), supporting fixed point
+    /// lengths ([`GridTrack::fixed`]), flexible shares ([`GridTrack::fr`], [`GridTrack::new`]),
+    /// intrinsic content sizing ([`GridTrack::auto`], [`GridTrack::min_content`],
+    /// [`GridTrack::max_content`], [`GridTrack::fit_content`]), and bounded ranges
+    /// ([`GridTrack::minmax`]). Existing column tracks are preserved (or remain automatic).
+    /// Children fill the cells in order unless placed with [`El::grid_place`].
     ///
     /// ```
     /// # use rune::{GridTrack, col, text};
-    /// // A fixed header row, a flexible body row, and a fixed footer row.
+    /// // A fixed header row, a flexible body row, and an auto-sized footer row.
     /// # let _ =
-    /// col().h(400.0).grid_rows(&[GridTrack::fixed(40.0), GridTrack::new(80.0, 1.0), GridTrack::fixed(32.0)])
+    /// col().h(400.0).grid_rows(&[GridTrack::fixed(40.0), GridTrack::new(80.0, 1.0), GridTrack::auto()])
     ///     .child(text("header"))
     ///     .child(text("body"))
     ///     .child(text("footer"));
@@ -437,8 +446,8 @@ impl El {
     /// [`El::grid_rows`] in place.
     #[inline]
     pub fn set_grid_rows(&mut self, tracks: &[GridTrack]) -> &mut Self {
-        let tracks: Vec<(f32, f32)> = tracks.iter().map(|t| (t.min, t.share)).collect();
-        self.style.set_grid_rows(&tracks);
+        let tracks: Vec<TrackSizingFunction> = tracks.iter().map(|t| t.to_taffy()).collect();
+        self.style.set_grid_row_tracks(&tracks);
         self
     }
     /// Place this child of an [`El::grid_columns`] or [`El::grid_rows`] grid over columns
