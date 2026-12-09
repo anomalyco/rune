@@ -311,6 +311,7 @@ pub struct Markdown {
     reveal_unit: rune::RevealUnit,
     reveal_caret: Option<rune::Live<[f32; 4]>>,
     streaming: bool,
+    streaming_motion: bool,
     on_link: Option<LinkWire>,
     on_link_secondary: Option<LinkWire>,
     on_link_hover: Option<LinkWire>,
@@ -358,7 +359,7 @@ thread_local! {
 
 impl Markdown {
     pub fn new(src: impl Into<String>) -> Markdown {
-        Markdown { src: src.into(), style: None, block_keys: Vec::new(), highlights: Vec::new(), dialect: Dialect::default(), input_transform: None, reveal: -1.0, reveal_unit: rune::RevealUnit::Word, reveal_caret: None, streaming: false, on_link: None, on_link_secondary: None, on_link_hover: None, link_keys: links::LinkMemoKeys::default(), link_menu: true, link_look: None, link_help: None, link_ring: None, link_targets: None, code_link: None, text_links: None,
+        Markdown { src: src.into(), style: None, block_keys: Vec::new(), highlights: Vec::new(), dialect: Dialect::default(), input_transform: None, reveal: -1.0, reveal_unit: rune::RevealUnit::Word, reveal_caret: None, streaming: false, streaming_motion: true, on_link: None, on_link_secondary: None, on_link_hover: None, link_keys: links::LinkMemoKeys::default(), link_menu: true, link_look: None, link_help: None, link_ring: None, link_targets: None, code_link: None, text_links: None,
             on_task: None, tasks_read_only: false, selectable: false, copy_source: false, scroll_wide: false, wrap_code: false, wrap_anywhere: false, tentative: None, highlighter: Highlighter::builtin(),
             #[cfg(feature = "mermaid")]
             diagram_frame: None,
@@ -434,7 +435,8 @@ impl Markdown {
     /// its line arrives. The tail draws as what it's about to become: an emphasis, strike or
     /// code span still open draws styled (never its markers), markers at the very end wait for
     /// the next character, and a trailing `| …` line waits until it's a table or isn't. Off,
-    /// the text is whole.
+    /// the text is whole. Pair with [`Self::streaming_motion`]`(false)` to keep this structural
+    /// streaming behaviour without visual motion or transitions.
     pub fn streaming(mut self, on: bool) -> Self {
         self.streaming = on;
         self
@@ -734,7 +736,7 @@ impl Markdown {
                 self.reveal.to_bits(),
                 self.reveal_unit,
                 self.dialect,
-                [self.tasks_read_only, self.link_menu, self.selectable, self.scroll_wide, self.wrap_code, self.wrap_anywhere, self.justify],
+                [self.streaming_motion, self.tasks_read_only, self.link_menu, self.selectable, self.scroll_wide, self.wrap_code, self.wrap_anywhere, self.justify],
                 self.reveal_lines.map(f32::to_bits),
                 self.missing_image,
                 self.tentative,
@@ -801,6 +803,7 @@ impl Markdown {
         let root = memo::with_renderer(&r, || {
             bidi::directed(r.blocks_with_chunks(&blocks, Some(&meta), chunks.as_deref(), &maps, &keys, true, &dirs), root_dir).selection_group(self.selectable)
         });
+        let root = if self.streaming && !self.streaming_motion { root.instant_changes() } else { root };
         if !(self.selectable && self.copy_source) { return root; }
         let names = if chunked { Vec::new() } else { rendered_keys(blocks.len(), &keys) };
         root.selection_copy(move |sel| source_copy(&self.src, &starts, &names, chunked, sel))
@@ -817,6 +820,8 @@ mod justify_tests;
 mod perf_tests;
 #[cfg(test)]
 mod streaming_chunk_tests;
+#[cfg(test)]
+mod streaming_motion_tests;
 #[cfg(test)]
 mod style_tests;
 #[cfg(test)]
