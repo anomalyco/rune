@@ -42,6 +42,14 @@ fn key_ev(
     }
 }
 
+fn key_down(id: PopupId, serial: u32, physical: PhysicalKeyCode, key: Key) -> BackendEvent {
+    key_down(id, serial, physical, key)
+}
+
+fn push_ev(shared: &Rc<RefCell<MockShared>>, ev: BackendEvent) {
+    push_ev(&shared, ev);
+}
+
 fn push_click(
     shared: &Rc<RefCell<MockShared>>,
     id: PopupId,
@@ -128,21 +136,21 @@ fn pointer_hover_and_buttons_route_in_logical_coords_at_fractional_125x_scale() 
         .expect("open_interactive");
 
     // Initial configure paired with 1.25x fractional scale -> 180x120 logical = 225x150 buffer.
-    shared
-        .borrow_mut()
-        .pending_events
-        .push_back(BackendEvent::Configured {
+    push_ev(
+        &shared,
+        BackendEvent::Configured {
             id: popup.id(),
             serial: 1,
             rect: PopupAnchorRect::new(0.0, 0.0, 180.0, 120.0),
-        });
-    shared
-        .borrow_mut()
-        .pending_events
-        .push_back(BackendEvent::PreferredFractionalScale {
+        },
+    );
+    push_ev(
+        &shared,
+        BackendEvent::PreferredFractionalScale {
             id: popup.id(),
             scale_factor: 1.25,
-        });
+        },
+    );
     let _ = host.poll_events();
     assert_eq!(shared.borrow().last_env_scale, Some(1.25));
     assert_eq!(
@@ -155,14 +163,14 @@ fn pointer_hover_and_buttons_route_in_logical_coords_at_fractional_125x_scale() 
     // Note: if logical y=60 were wrongly divided by 1.25 -> 48 or multiplied -> 75, check edges:
     // y=36 hits row-a ONLY in logical coords (36 * 1.25 = 45 would wrongly hit row-b!).
     shared.borrow_mut().ops.clear();
-    shared
-        .borrow_mut()
-        .pending_events
-        .push_back(BackendEvent::PointerEnter {
+    push_ev(
+        &shared,
+        BackendEvent::PointerEnter {
             id: popup.id(),
             x: 50.0,
             y: 36.0,
-        });
+        },
+    );
     let _ = host.poll_events();
     assert_eq!(hover_log.borrow().as_slice(), &[("a", true)]);
     assert_eq!(host.content_pointer(popup.id()), Some((50.0, 36.0)));
@@ -187,14 +195,14 @@ fn pointer_hover_and_buttons_route_in_logical_coords_at_fractional_125x_scale() 
     assert_eq!(middle_hits.get(), 1);
 
     // Move to empty background below both rows, then idle poll triggers zero extra repaints.
-    shared
-        .borrow_mut()
-        .pending_events
-        .push_back(BackendEvent::PointerMotion {
+    push_ev(
+        &shared,
+        BackendEvent::PointerMotion {
             id: popup.id(),
             x: 50.0,
             y: 100.0,
-        });
+        },
+    );
     let _ = host.poll_events();
     assert_eq!(hover_log.borrow().last(), Some(&("a", false)));
     shared.borrow_mut().ops.clear();
@@ -205,18 +213,15 @@ fn pointer_hover_and_buttons_route_in_logical_coords_at_fractional_125x_scale() 
     );
 
     // Moving to row-b (y=44: 44 / 1.25 = 35.2 would wrongly hit row-a!) and leaving clears hover.
-    shared
-        .borrow_mut()
-        .pending_events
-        .push_back(BackendEvent::PointerMotion {
+    push_ev(
+        &shared,
+        BackendEvent::PointerMotion {
             id: popup.id(),
             x: 40.0,
             y: 44.0,
-        });
-    shared
-        .borrow_mut()
-        .pending_events
-        .push_back(BackendEvent::PointerLeave { id: popup.id() });
+        },
+    );
+    push_ev(&shared, BackendEvent::PointerLeave { id: popup.id() });
     let _ = host.poll_events();
     assert_eq!(
         &hover_log.borrow()[hover_log.borrow().len() - 2..],
@@ -286,23 +291,23 @@ fn scroll_wheel_discrete_and_continuous_scrolls_popup_list_without_idle_loop() {
     .next()
     .expect("wheel effect");
 
-    shared
-        .borrow_mut()
-        .pending_events
-        .push_back(BackendEvent::PointerEnter {
+    push_ev(
+        &shared,
+        BackendEvent::PointerEnter {
             id: popup.id(),
             x: 60.0,
             y: 60.0,
-        });
-    shared
-        .borrow_mut()
-        .pending_events
-        .push_back(BackendEvent::PointerWheel {
+        },
+    );
+    push_ev(
+        &shared,
+        BackendEvent::PointerWheel {
             id: popup.id(),
             x: 60.0,
             y: 60.0,
             wheel: discrete_wheel,
-        });
+        },
+    );
     let _ = host.poll_events();
     let after_discrete = host
         .content_scroll_offset_f64(popup.id(), "menu-scroll")
@@ -327,15 +332,15 @@ fn scroll_wheel_discrete_and_continuous_scrolls_popup_list_without_idle_loop() {
         notch: false,
         pinch: false,
     };
-    shared
-        .borrow_mut()
-        .pending_events
-        .push_back(BackendEvent::PointerWheel {
+    push_ev(
+        &shared,
+        BackendEvent::PointerWheel {
             id: popup.id(),
             x: 60.0,
             y: 60.0,
             wheel: continuous,
-        });
+        },
+    );
     let _ = host.poll_events();
     let after_cont = host
         .content_scroll_offset_f64(popup.id(), "menu-scroll")
@@ -434,32 +439,23 @@ fn stateful_keyboard_navigation_escape_consumption_and_checked_update() {
             id: popup.id(),
             focused: true,
         });
-        s.pending_events.push_back(key_ev(
+        s.pending_events.push_back(key_down(
             popup.id(),
             101,
-            Some(PhysicalKeyCode::ArrowDown),
+            PhysicalKeyCode::ArrowDown,
             Key::Down,
-            Mods::default(),
-            true,
-            false,
         ));
-        s.pending_events.push_back(key_ev(
+        s.pending_events.push_back(key_down(
             popup.id(),
             102,
-            Some(PhysicalKeyCode::Space),
+            PhysicalKeyCode::Space,
             Key::Text(" ".into()),
-            Mods::default(),
-            true,
-            false,
         ));
-        s.pending_events.push_back(key_ev(
+        s.pending_events.push_back(key_down(
             popup.id(),
             103,
-            Some(PhysicalKeyCode::Escape),
+            PhysicalKeyCode::Escape,
             Key::Escape,
-            Mods::default(),
-            true,
-            false,
         ));
     }
     let notes = host.poll_events();
@@ -485,15 +481,10 @@ fn stateful_keyboard_navigation_escape_consumption_and_checked_update() {
     assert_eq!(host.latest_serial().map(PopupSerial::serial), Some(103));
 
     // Second Escape is unconsumed -> Unhandled::Close dismisses with PopupDismissReason::Escape.
-    shared.borrow_mut().pending_events.push_back(key_ev(
-        popup.id(),
-        104,
-        Some(PhysicalKeyCode::Escape),
-        Key::Escape,
-        Mods::default(),
-        true,
-        false,
-    ));
+    push_ev(
+        &shared,
+        key_down(popup.id(), 104, PhysicalKeyCode::Escape, Key::Escape),
+    );
     let notes = host.poll_events();
     assert!(notes.contains(&PopupNotification::Dismissed {
         id: popup.id(),
@@ -530,24 +521,14 @@ fn stateful_keyboard_navigation_escape_consumption_and_checked_update() {
     assert_eq!(drained.len(), MAX_ACTIONS_PER_HOST);
     assert_eq!(drained.first().map(PopupAction::id), Some("a-10"));
 
-    shared.borrow_mut().pending_events.push_back(key_ev(
-        p2.id(),
-        200,
-        Some(PhysicalKeyCode::ArrowDown),
-        Key::Down,
-        Mods::default(),
-        true,
-        false,
-    ));
-    shared.borrow_mut().pending_events.push_back(key_ev(
-        p2.id(),
-        201,
-        Some(PhysicalKeyCode::Enter),
-        Key::Enter,
-        Mods::default(),
-        true,
-        false,
-    ));
+    push_ev(
+        &shared,
+        key_down(p2.id(), 200, PhysicalKeyCode::ArrowDown, Key::Down),
+    );
+    push_ev(
+        &shared,
+        key_down(p2.id(), 201, PhysicalKeyCode::Enter, Key::Enter),
+    );
     let notes = host.poll_events();
     assert_eq!(
         host.drain_actions(),
@@ -678,10 +659,7 @@ fn nested_submenu_hover_parent_row_click_and_outside_click_unwind_topmost_first(
 
     // Outside click during nested grab dismisses topmost-first (sibling BEFORE root).
     shared.borrow_mut().destroyed.clear();
-    shared
-        .borrow_mut()
-        .pending_events
-        .push_back(BackendEvent::OutsidePointerPress);
+    push_ev(&shared, BackendEvent::OutsidePointerPress);
     let _ = host.poll_events();
     assert_eq!(shared.borrow().destroyed, vec![sibling.id(), root.id()]);
     assert!(!host.has_live_popups());
@@ -699,14 +677,14 @@ fn retry_deadline_backs_off_for_acquire_miss_and_skips_frame_callback_wait() {
         .expect("open");
     shared.borrow_mut().defer_commit = true;
     shared.borrow_mut().defer_for_frame_cb = true;
-    shared
-        .borrow_mut()
-        .pending_events
-        .push_back(BackendEvent::Configured {
+    push_ev(
+        &shared,
+        BackendEvent::Configured {
             id: popup.id(),
             serial: 1,
             rect: PopupAnchorRect::new(0.0, 0.0, 120.0, 80.0),
-        });
+        },
+    );
     let _ = host.poll_events();
     assert!(host.has_pending_frames());
     assert!(!host.has_retryable_frames());
@@ -718,14 +696,17 @@ fn retry_deadline_backs_off_for_acquire_miss_and_skips_frame_callback_wait() {
 
     // FrameReady fires, then retry hits a transient acquire miss (no frame callback armed).
     shared.borrow_mut().defer_for_frame_cb = false;
-    shared
-        .borrow_mut()
-        .pending_events
-        .push_back(BackendEvent::FrameReady { id: popup.id() });
+    push_ev(&shared, BackendEvent::FrameReady { id: popup.id() });
     let _ = host.poll_events();
     assert!(host.has_pending_frames());
     assert!(host.has_retryable_frames());
-    assert_eq!(host.next_retry_deadline(f64::NAN), None);
+    assert_eq!(
+        (
+            host.next_retry_deadline(f64::NAN),
+            host.next_retry_deadline(-1.0)
+        ),
+        (None, None)
+    );
 
     let mut now = 10.0;
     let first = host.next_retry_deadline(now).expect("attempt 1");
@@ -955,6 +936,16 @@ fn reposition_rejected_preserves_earlier_in_flight_token_across_reactive_and_pai
             configure_serial: 2,
         },
     );
+    // Stray RepositionRejected on TokenAcked Repositioning preserves the acked token.
+    let _ = step(&mut st, PopupEvent::RepositionRejected);
+    assert!(matches!(
+        st,
+        PopupState::Repositioning {
+            token: 11,
+            phase: RepositionPhase::TokenAcked,
+            ..
+        }
+    ));
     let r3 = PopupAnchorRect::new(20.0, 30.0, 180.0, 120.0);
     let _ = step(
         &mut st,

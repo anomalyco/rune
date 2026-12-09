@@ -166,46 +166,69 @@ pub(crate) enum WirePopupEvent {
 }
 
 impl WirePopupEvent {
-    /// True when this event represents an initial Escape key press (never evicted before scale,
-    /// motion, or wheel noise when a host's mailbox reaches [`MAX_PENDING_EVENTS_PER_HOST`]).
-    fn is_escape_press(&self) -> bool {
-        matches!(
-            self,
+    /// Explicit mailbox eviction tier when a host queue reaches [`MAX_PENDING_EVENTS_PER_HOST`].
+    ///
+    /// - [`EvictionTier::Noisy`]: high-rate / coalescable events evicted first.
+    /// - [`EvictionTier::EnterOrPress`]: pointer/keyboard enter and non-Escape presses evicted
+    ///   only when no `Noisy` event exists; never displaces [`EvictionTier::Critical`].
+    /// - [`EvictionTier::Critical`]: lifecycle signals, `Configured`, leaves/blurs, button/key
+    ///   releases, and initial `Escape` presses — never dropped for noisy floods so buttons/keys
+    ///   cannot stick down and un-acked configures are never lost.
+    pub(super) fn eviction_tier(&self) -> EvictionTier {
+        match self {
+            Self::PointerMotion { .. }
+            | Self::PointerWheel { .. }
+            | Self::FrameReady { .. }
+            | Self::PreferredScale { .. }
+            | Self::PreferredFractionalScale { .. }
+            | Self::KeyboardModifiers { .. } => EvictionTier::Noisy,
+            Self::PointerEnter { .. }
+            | Self::PointerButton { pressed: true, .. }
+            | Self::KeyboardFocus { focused: true, .. } => EvictionTier::EnterOrPress,
             Self::KeyboardKey {
                 pressed: true,
-                repeat: false,
-                logical: Some(KeyEvent {
-                    key: Key::Escape,
-                    ..
-                }),
+                repeat,
+                logical,
                 ..
+            } => {
+                let is_escape = !repeat
+                    && matches!(
+                        logical,
+                        Some(KeyEvent {
+                            key: Key::Escape,
+                            ..
+                        })
+                    );
+                if is_escape {
+                    EvictionTier::Critical
+                } else {
+                    EvictionTier::EnterOrPress
+                }
             }
-        )
-    }
-
-    /// True for lower-priority/coalescable events evicted before critical lifecycle signals
-    /// (`PopupDone`, `DisplayLost`, `SeatRemoved`, `OutsidePointerPress`, `Escape` press,
-    /// `Repositioned`) when a host's mailbox hits [`MAX_PENDING_EVENTS_PER_HOST`].
-    pub(super) fn is_evictable_first(&self) -> bool {
-        if self.is_escape_press() {
-            return false;
+            Self::Configured { .. }
+            | Self::Repositioned { .. }
+            | Self::PopupDone { .. }
+            | Self::PointerLeave { .. }
+            | Self::PointerButton { pressed: false, .. }
+            | Self::OutsidePointerPress
+            | Self::KeyboardFocus { focused: false, .. }
+            | Self::KeyboardKey { pressed: false, .. }
+            | Self::SeatRemoved { .. }
+            | Self::DisplayLost => EvictionTier::Critical,
         }
-        matches!(
-            self,
-            Self::PreferredScale { .. }
-                | Self::PreferredFractionalScale { .. }
-                | Self::FrameReady { .. }
-                | Self::PointerEnter { .. }
-                | Self::PointerMotion { .. }
-                | Self::PointerLeave { .. }
-                | Self::PointerButton { .. }
-                | Self::PointerWheel { .. }
-                | Self::KeyboardFocus { .. }
-                | Self::KeyboardModifiers { .. }
-                | Self::KeyboardKey { .. }
-                | Self::Configured { .. }
-        )
     }
+}
+
+/// Ordered eviction priority tier for bounded per-host Wayland popup event mailboxes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(super) enum EvictionTier {
+    /// High-rate coalescable updates (`PointerMotion`, `PointerWheel`, `FrameReady`, scale hints,
+    /// `KeyboardModifiers`), evicted first.
+    Noisy = 0,
+    /// Enter and non-Escape press edges, evicted only after all `Noisy` events are gone.
+    EnterOrPress = 1,
+    /// Critical lifecycle, `Configured`, release, leave, blur, and initial `Escape` events.
+    Critical = 2,
 }
 
 /// Explicit staged `xdg_popup.configure` payload awaiting `xdg_surface.configure`.

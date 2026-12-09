@@ -99,7 +99,7 @@ pub(crate) fn step(
             now,
             has_retryable: true,
         } => {
-            if !now.is_finite() {
+            if !now.is_finite() || now < 0.0 {
                 return Effects::none();
             }
             match *state {

@@ -13,12 +13,12 @@ use winit::platform::scancode::PhysicalKeyExtScancode;
 
 use crate::input::key_table::mods_from_keys;
 use crate::input::xkb_mods::{ResolvedModMasks, resolve_keymap_masks};
-use crate::platform::layer_shell::xkb;
+use crate::platform::layer_shell::{modifier_keysym, named_keysym, xkb};
 use crate::platform::layer_shell_machine::keyboard::{
     ComposeOutcome, ModState, decode_keymap, key_event_from, physical_text, xkb_keycode,
 };
 use crate::platform::layer_shell_machine::keymap_cache::KeymapCache;
-use crate::{Key, KeyEvent, KeyModifierState, MediaKey, Modifier, Mods, PhysicalKeyCode};
+use crate::{Key, KeyEvent, KeyModifierState, Modifier, Mods, PhysicalKeyCode};
 
 #[derive(Clone)]
 struct CompiledPopupKeymap {
@@ -97,6 +97,7 @@ impl SeatKeymap {
 
     pub(super) fn apply_keymap_fd(&mut self, fd: OwnedFd, size: u32) {
         let Some(map) = read_keymap_fd(fd, size) else {
+            self.clear_xkb();
             return;
         };
         self.xkb = compile_cached_keymap(map).and_then(|compiled| {
@@ -219,58 +220,6 @@ impl SeatKeymap {
             modifier_state,
         }
     }
-}
-
-/// Mirrors `platform::layer_shell::keymap::modifier_keysym` (`pub(super)` inside `layer_shell`).
-fn modifier_keysym(symbol: u32, base_symbol: Option<u32>) -> Option<Modifier> {
-    match symbol {
-        0xfe03..=0xfe05 => Some(Modifier::AltGraph),
-        0xffed => Some(Modifier::HyperLeft),
-        0xffee => Some(Modifier::HyperRight),
-        0xffe7 => (!matches!(base_symbol, Some(0xffe9 | 0xffea))).then_some(Modifier::MetaLeft),
-        0xffe8 => (!matches!(base_symbol, Some(0xffe9 | 0xffea))).then_some(Modifier::MetaRight),
-        _ => None,
-    }
-}
-
-/// Mirrors `platform::layer_shell::keymap::named_keysym` (`pub(super)` inside `layer_shell`).
-fn named_keysym(symbol: u32) -> Option<Key> {
-    Some(match symbol {
-        0xff1b => Key::Escape,
-        0xff0d | 0xff8d => Key::Enter,
-        0xff08 => Key::Backspace,
-        0xffff | 0xff9f => Key::Delete,
-        0xff09 | 0xfe20 | 0xff89 => Key::Tab,
-        0xff50 | 0xff95 => Key::Home,
-        0xff57 | 0xff9c => Key::End,
-        0xff55 | 0xff9a => Key::PageUp,
-        0xff56 | 0xff9b => Key::PageDown,
-        0xff51 | 0xff96 => Key::Left,
-        0xff52 | 0xff97 => Key::Up,
-        0xff53 | 0xff98 => Key::Right,
-        0xff54 | 0xff99 => Key::Down,
-        0xffbe..=0xffd5 => Key::Function((symbol - 0xffbe + 1) as u8),
-        0xff91..=0xff94 => Key::Function((symbol - 0xff91 + 1) as u8),
-        0xff67 => Key::ContextMenu,
-        0xff63 | 0xff9e => Key::Insert,
-        0xff61 | 0xff15 => Key::PrintScreen,
-        0xffe5 => Key::CapsLock,
-        0xff7f => Key::NumLock,
-        0xff14 => Key::ScrollLock,
-        0xff7e => Key::ModeChange,
-        0xfe08 => Key::GroupNext,
-        0xff13 | 0xff6b => Key::Pause,
-        0x1008_ff14 => Key::Media(MediaKey::Play),
-        0x1008_ff31 => Key::Media(MediaKey::Pause),
-        0x1008_ff17 => Key::Media(MediaKey::Next),
-        0x1008_ff16 => Key::Media(MediaKey::Previous),
-        0x1008_ff15 => Key::Media(MediaKey::Stop),
-        0x1008_ff97 => Key::Media(MediaKey::FastForward),
-        0x1008_ff3e => Key::Media(MediaKey::Rewind),
-        0x1008_ff26 => Key::BrowserBack,
-        0x1008_ff27 => Key::BrowserForward,
-        _ => return None,
-    })
 }
 
 /// Fallback key translation from winit's canonical `PhysicalKeyCode` when no `wl_keyboard.keymap`

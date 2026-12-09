@@ -555,6 +555,7 @@ pub fn step(state: &mut PopupState, event: PopupEvent) -> PopupEffects {
                     grab_attached,
                     return_focus_on_dismiss,
                     keyboard_focus_held,
+                    phase: RepositionPhase::AwaitingToken,
                     prior: PriorReposition::None,
                     ..
                 } => {

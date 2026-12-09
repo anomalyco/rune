@@ -150,8 +150,8 @@ impl PopupActionSender {
             .push(PopupAction::with_payload(self.popup_id, id, payload));
     }
 
-    /// Enqueues `id` and asks the owning [`PopupHost`](super::PopupHost) to dismiss this popup
-    /// programmatically once the current input step finishes.
+    /// Enqueues `id` (stamped with `self.popup_id()`) and calls `tx.close_window()`, which
+    /// dismisses whichever popup runtime executes the handler once the current input step finishes.
     pub fn emit_and_dismiss(&self, id: impl Into<String>, tx: &mut Tx) {
         self.emit(id);
         tx.close_window();
@@ -167,8 +167,8 @@ impl PopupActionSender {
         })
     }
 
-    /// Builds a state-independent [`TxHandler`] that emits `id` and dismisses this popup
-    /// programmatically (the standard menu-item activation pattern).
+    /// Builds a state-independent [`TxHandler`] that emits `id` (stamped with `self.popup_id()`)
+    /// and dismisses whichever popup runtime executes the handler via `tx.close_window()`.
     pub fn on_press_dismiss(&self, id: impl Into<String>) -> TxHandler {
         let sender = self.clone();
         let action_id: Rc<str> = Rc::from(id.into());
@@ -187,8 +187,9 @@ impl PopupActionSender {
         })
     }
 
-    /// Builds a state-independent [`TxHandler`] that emits `(id, payload)` and dismisses this
-    /// popup programmatically.
+    /// Builds a state-independent [`TxHandler`] that emits `(id, payload)` (stamped with
+    /// `self.popup_id()`) and dismisses whichever popup runtime executes the handler via
+    /// `tx.close_window()`.
     pub fn on_press_with_dismiss(
         &self,
         id: impl Into<String>,
@@ -203,8 +204,8 @@ impl PopupActionSender {
         })
     }
 
-    /// Builds a state-independent [`TxHandler`] that dismisses this popup programmatically without
-    /// emitting an action.
+    /// Builds a state-independent [`TxHandler`] that dismisses whichever popup runtime executes
+    /// the handler via `tx.close_window()`, without emitting an action.
     pub fn dismiss_handler(&self) -> TxHandler {
         TxHandler::any(|tx| tx.close_window())
     }

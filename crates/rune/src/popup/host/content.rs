@@ -499,13 +499,15 @@ impl PopupHost {
     }
 
     /// Replaces the retained [`El`] subtree rendered into `id`'s native popup surface and marks it
-    /// dirty. Returns `false` if `id` is not open.
+    /// dirty. Calling this on a popup opened with [`Self::open_stateful`] drops and clears its
+    /// prior typed `S` runtime state. Returns `false` if `id` is not open.
     pub fn set_content(&mut self, id: PopupId, content: El) -> bool {
         self.install_context_source(id, ContentSource::Static(content))
     }
 
     /// Installs or replaces a retained `(rect, scale) -> El` view builder for `id` and marks it
-    /// dirty. Returns `false` if `id` is not open.
+    /// dirty. Calling this on a popup opened with [`Self::open_stateful`] drops and clears its
+    /// prior typed `S` runtime state. Returns `false` if `id` is not open.
     pub fn set_content_builder(
         &mut self,
         id: PopupId,
@@ -516,7 +518,8 @@ impl PopupHost {
     }
 
     /// Installs or replaces an interactive `&PopupContext -> El` view builder for `id` and marks
-    /// it dirty. Returns `false` if `id` is not open.
+    /// it dirty. Calling this on a popup opened with [`Self::open_stateful`] drops and clears its
+    /// prior typed `S` runtime state. Returns `false` if `id` is not open.
     pub fn set_interactive_builder(
         &mut self,
         id: PopupId,

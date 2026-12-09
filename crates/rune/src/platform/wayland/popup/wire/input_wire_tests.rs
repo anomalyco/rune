@@ -702,7 +702,163 @@ fn wire_pointer_wheel_keyboard_outside_click_coalescing_and_lazy_release() -> st
         }
     )));
 
-    // 4. Closing last popup releases wl_pointer and wl_keyboard immediately.
+    // 4. Tiered mailbox eviction: button release, key release, pointer leave, keyboard blur, and
+    //    `Configured` all survive a > MAX_PENDING_EVENTS_PER_HOST wheel/scale/modifier flood.
+    let wheel_sample = wheels[0];
+    state.push_event(
+        1,
+        WirePopupEvent::Configured {
+            id: k_root.popup_id,
+            serial: 501,
+            x: 10,
+            y: 20,
+            width: 180,
+            height: 120,
+        },
+    );
+    state.push_event(
+        1,
+        WirePopupEvent::PointerButton {
+            id: k_root.popup_id,
+            seat: 3,
+            serial: 502,
+            button: PointerButton::Primary,
+            pressed: false,
+            x: 12.0,
+            y: 14.0,
+        },
+    );
+    state.push_event(
+        1,
+        WirePopupEvent::KeyboardKey {
+            id: k_root.popup_id,
+            seat: 3,
+            serial: 503,
+            physical: Some(PhysicalKeyCode::Enter),
+            logical: Some(KeyEvent::from(Key::Enter)),
+            text: None,
+            consumed_mods: Default::default(),
+            logical_modifier: None,
+            mods: Default::default(),
+            modifier_state: Default::default(),
+            pressed: false,
+            repeat: false,
+        },
+    );
+    state.push_event(
+        1,
+        WirePopupEvent::PointerLeave {
+            id: k_root.popup_id,
+        },
+    );
+    state.push_event(
+        1,
+        WirePopupEvent::KeyboardFocus {
+            id: k_root.popup_id,
+            focused: false,
+        },
+    );
+    for i in 0..(MAX_PENDING_EVENTS_PER_HOST + 48) {
+        let noisy = match i % 3 {
+            0 => WirePopupEvent::PointerWheel {
+                id: k_root.popup_id,
+                x: 12.0,
+                y: 14.0,
+                wheel: wheel_sample,
+            },
+            1 => WirePopupEvent::PreferredFractionalScale {
+                id: k_root.popup_id,
+                scale_factor: 1.25,
+            },
+            _ => WirePopupEvent::KeyboardModifiers {
+                id: k_root.popup_id,
+                mods: Default::default(),
+                modifier_state: Default::default(),
+            },
+        };
+        state.push_event(1, noisy);
+    }
+    let tiered = drain_host(&mut state, 1);
+    assert_eq!(tiered.len(), MAX_PENDING_EVENTS_PER_HOST);
+    assert!(
+        tiered
+            .iter()
+            .any(|e| matches!(e, WirePopupEvent::Configured { serial: 501, .. }))
+    );
+    assert!(tiered.iter().any(|e| matches!(
+        e,
+        WirePopupEvent::PointerButton {
+            serial: 502,
+            pressed: false,
+            ..
+        }
+    )));
+    assert!(tiered.iter().any(|e| matches!(
+        e,
+        WirePopupEvent::KeyboardKey {
+            serial: 503,
+            pressed: false,
+            ..
+        }
+    )));
+    assert!(tiered.contains(&WirePopupEvent::PointerLeave {
+        id: k_root.popup_id
+    }));
+    assert!(tiered.contains(&WirePopupEvent::KeyboardFocus {
+        id: k_root.popup_id,
+        focused: false,
+    }));
+
+    // 5. Post-leave button release still delivers to the popup holding the press capture.
+    for cmd in [
+        ServerCmd::PtrEnter {
+            ptr: ptr_id,
+            serial: 60,
+            surface: root_sid,
+            x: 18.0,
+            y: 24.0,
+        },
+        ServerCmd::PtrButton {
+            ptr: ptr_id,
+            serial: 61,
+            button: BTN_LEFT,
+            pressed: true,
+        },
+        ServerCmd::PtrMotion {
+            ptr: ptr_id,
+            time: 62,
+            x: 30.0,
+            y: 32.0,
+        },
+        ServerCmd::PtrLeave {
+            ptr: ptr_id,
+            serial: 63,
+            surface: root_sid,
+        },
+        ServerCmd::PtrButton {
+            ptr: ptr_id,
+            serial: 64,
+            button: BTN_LEFT,
+            pressed: false,
+        },
+    ] {
+        cmd_tx.send(cmd).ok();
+    }
+    queue
+        .roundtrip(&mut state)
+        .expect("post-leave release roundtrip");
+    let cap_evs = drain_host(&mut state, 1);
+    assert!(cap_evs.contains(&WirePopupEvent::PointerButton {
+        id: k_root.popup_id,
+        seat: 3,
+        serial: 64,
+        button: PointerButton::Primary,
+        pressed: false,
+        x: 30.0,
+        y: 32.0,
+    }));
+
+    // 6. Closing last popup releases wl_pointer and wl_keyboard immediately.
     state.sync_seat_input(&conn, &qh, false);
     queue.roundtrip(&mut state).expect("release roundtrip");
     let released: Vec<SeatOp> = op_rx.try_iter().collect();

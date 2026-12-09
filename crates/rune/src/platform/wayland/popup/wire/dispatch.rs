@@ -29,8 +29,8 @@ use super::input::{
     apply_pointer_focus_event, handle_keyboard_event, handle_pointer_event,
 };
 use super::types::{
-    FractionalSource, MAX_PENDING_EVENTS_PER_HOST, SeatEntry, StagedConfigure, StagedGeometry,
-    WirePopupEvent, WirePopupKey, WirePopupPhase, WireScaleState,
+    EvictionTier, FractionalSource, MAX_PENDING_EVENTS_PER_HOST, SeatEntry, StagedConfigure,
+    StagedGeometry, WirePopupEvent, WirePopupKey, WirePopupPhase, WireScaleState,
 };
 use crate::platform::layer_shell_machine::frame_callback;
 
@@ -89,9 +89,22 @@ impl QueueState {
             return;
         }
         if queue.len() >= MAX_PENDING_EVENTS_PER_HOST {
-            if let Some(idx) = queue.iter().position(WirePopupEvent::is_evictable_first) {
+            let incoming = event.eviction_tier();
+            let evict_idx = queue
+                .iter()
+                .position(|e| e.eviction_tier() == EvictionTier::Noisy)
+                .or_else(|| {
+                    (incoming >= EvictionTier::EnterOrPress)
+                        .then(|| {
+                            queue
+                                .iter()
+                                .position(|e| e.eviction_tier() == EvictionTier::EnterOrPress)
+                        })
+                        .flatten()
+                });
+            if let Some(idx) = evict_idx {
                 let _ = queue.remove(idx);
-            } else if event.is_evictable_first() {
+            } else if incoming < EvictionTier::Critical {
                 return;
             } else {
                 let _ = queue.pop_front();

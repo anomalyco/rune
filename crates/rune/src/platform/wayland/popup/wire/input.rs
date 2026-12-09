@@ -206,10 +206,105 @@ pub(super) fn step_keyboard_focus(
     }
 }
 
-/// Per-seat pointer/keyboard focus, wheel axis accumulator, and lazy XKB translation state.
+const MAX_HELD_POINTER_BUTTONS: usize = 8;
+
+/// Explicit stack-allocated press-capture state per seat (zero heap allocations) so a
+/// `wl_pointer.button(Released)` delivered after `wl_pointer.leave` still releases the popup
+/// whose `RuntimeCore` received the press instead of leaving pointer capture stuck.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub(super) enum SeatPressedButtons {
+    #[default]
+    None,
+    Held {
+        key: WirePopupKey,
+        last_pos: (f32, f32),
+        buttons: [u32; MAX_HELD_POINTER_BUTTONS],
+        len: u8,
+    },
+}
+
+impl SeatPressedButtons {
+    fn press(&mut self, key: WirePopupKey, button: u32, x: f32, y: f32) {
+        match self {
+            Self::Held {
+                key: cur,
+                last_pos,
+                buttons,
+                len,
+            } if *cur == key => {
+                *last_pos = (x, y);
+                let count = usize::from(*len);
+                if !buttons[..count].contains(&button) && count < MAX_HELD_POINTER_BUTTONS {
+                    buttons[count] = button;
+                    *len += 1;
+                }
+            }
+            _ => {
+                let mut buttons = [0u32; MAX_HELD_POINTER_BUTTONS];
+                buttons[0] = button;
+                *self = Self::Held {
+                    key,
+                    last_pos: (x, y),
+                    buttons,
+                    len: 1,
+                };
+            }
+        }
+    }
+
+    fn update_pos(&mut self, key: WirePopupKey, x: f32, y: f32) {
+        if let Self::Held {
+            key: cur, last_pos, ..
+        } = self
+            && *cur == key
+        {
+            *last_pos = (x, y);
+        }
+    }
+
+    fn release(&mut self, button: u32) -> Option<(WirePopupKey, (f32, f32))> {
+        let Self::Held {
+            key,
+            last_pos,
+            buttons,
+            len,
+        } = self
+        else {
+            return None;
+        };
+        let count = usize::from(*len);
+        let pos = buttons[..count].iter().position(|&b| b == button)?;
+        let target = (*key, *last_pos);
+        let next_len = count - 1;
+        buttons.swap(pos, next_len);
+        buttons[next_len] = 0;
+        if next_len == 0 {
+            *self = Self::None;
+        } else {
+            *len = next_len as u8;
+        }
+        Some(target)
+    }
+
+    fn clear_popup(&mut self, dead: WirePopupKey) {
+        if let Self::Held { key, .. } = *self
+            && key == dead
+        {
+            *self = Self::None;
+        }
+    }
+
+    fn clear_all(&mut self) {
+        *self = Self::None;
+    }
+}
+
+/// Per-seat pointer/keyboard focus, held-button capture, wheel axis accumulator, and lazy XKB
+/// translation state.
 #[derive(Default)]
 pub(super) struct SeatInputState {
     pub(super) pointer_focus: SeatPointerFocus,
+    pub(super) pressed_buttons: SeatPressedButtons,
     pub(super) pointer_axis: PointerAxisState,
     pub(super) keyboard_focus: SeatKeyboardFocus,
     pub(super) keymap: SeatKeymap,
@@ -279,6 +374,21 @@ pub(super) fn apply_pointer_focus_event(
     let Some(entry) = state.seats.get_mut(&seat) else {
         return;
     };
+    match event {
+        PointerFocusEvent::Reset { .. } => entry.input.pressed_buttons.clear_all(),
+        PointerFocusEvent::PopupDestroyed { key } => entry.input.pressed_buttons.clear_popup(key),
+        PointerFocusEvent::EnterPopup { key, x, y } => {
+            entry.input.pressed_buttons.update_pos(key, x, y);
+        }
+        PointerFocusEvent::Motion { x, y } => {
+            if let SeatPointerFocus::OnPopup { key, .. } = entry.input.pointer_focus {
+                entry.input.pressed_buttons.update_pos(key, x, y);
+            }
+        }
+        PointerFocusEvent::EnterOther
+        | PointerFocusEvent::LeavePopup { .. }
+        | PointerFocusEvent::LeaveOther => {}
+    }
     let effects = step_pointer_focus(&mut entry.input.pointer_focus, event);
     let mut queued = Effects::none();
     for effect in effects {
@@ -417,22 +527,67 @@ pub(super) fn handle_pointer_event(
                 .get(&seat)
                 .map(|e| e.input.pointer_focus)
                 .unwrap_or_default();
-            match focus {
-                SeatPointerFocus::OnPopup { key, x, y } => {
-                    if pressed
-                        && let Some(entry) = state.seats.get(&seat)
-                        && entry.input.keymap.has_mod_state()
-                    {
-                        let (mods, modifier_state) = entry.input.keymap.current_mods();
+            if pressed {
+                match focus {
+                    SeatPointerFocus::OnPopup { key, x, y } => {
+                        let mod_sync = state.seats.get_mut(&seat).and_then(|entry| {
+                            entry.input.pressed_buttons.press(key, button, x, y);
+                            entry
+                                .input
+                                .keymap
+                                .has_mod_state()
+                                .then(|| entry.input.keymap.current_mods())
+                        });
+                        if let Some((mods, modifier_state)) = mod_sync {
+                            state.push_event(
+                                key.host_id,
+                                WirePopupEvent::KeyboardModifiers {
+                                    id: key.popup_id,
+                                    mods,
+                                    modifier_state,
+                                },
+                            );
+                        }
                         state.push_event(
                             key.host_id,
-                            WirePopupEvent::KeyboardModifiers {
+                            WirePopupEvent::PointerButton {
                                 id: key.popup_id,
-                                mods,
-                                modifier_state,
+                                seat,
+                                serial,
+                                button: mapped,
+                                pressed: true,
+                                x,
+                                y,
                             },
                         );
+                        state.broadcast_event_except(
+                            key.host_id,
+                            WirePopupEvent::OutsidePointerPress,
+                        );
                     }
+                    SeatPointerFocus::OnOtherSurface => {
+                        state.broadcast_event(WirePopupEvent::OutsidePointerPress);
+                    }
+                    SeatPointerFocus::Outside => {}
+                }
+            } else {
+                let captured = state
+                    .seats
+                    .get_mut(&seat)
+                    .and_then(|entry| entry.input.pressed_buttons.release(button));
+                let target = match (captured, focus) {
+                    (Some((cap_key, _)), SeatPointerFocus::OnPopup { key, x, y })
+                        if cap_key == key =>
+                    {
+                        Some((key, x, y))
+                    }
+                    // Release arriving after `wl_pointer.leave` (or after dragging onto another
+                    // surface) still delivers to the popup holding the press capture.
+                    (Some((cap_key, (cx, cy))), _) => Some((cap_key, cx, cy)),
+                    (None, SeatPointerFocus::OnPopup { key, x, y }) => Some((key, x, y)),
+                    (None, SeatPointerFocus::OnOtherSurface | SeatPointerFocus::Outside) => None,
+                };
+                if let Some((key, x, y)) = target {
                     state.push_event(
                         key.host_id,
                         WirePopupEvent::PointerButton {
@@ -440,22 +595,12 @@ pub(super) fn handle_pointer_event(
                             seat,
                             serial,
                             button: mapped,
-                            pressed,
+                            pressed: false,
                             x,
                             y,
                         },
                     );
-                    if pressed {
-                        state.broadcast_event_except(
-                            key.host_id,
-                            WirePopupEvent::OutsidePointerPress,
-                        );
-                    }
                 }
-                SeatPointerFocus::OnOtherSurface if pressed => {
-                    state.broadcast_event(WirePopupEvent::OutsidePointerPress);
-                }
-                SeatPointerFocus::OnOtherSurface | SeatPointerFocus::Outside => {}
             }
         }
         wl_pointer::Event::Axis {
