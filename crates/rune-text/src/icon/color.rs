@@ -167,6 +167,11 @@ impl ColorIcons {
         self.gauge.bytes()
     }
 
+    #[inline]
+    pub(crate) fn has_images(&self) -> bool {
+        !self.images.is_empty()
+    }
+
     /// Frees rasterized colour icon images while keeping icon classifications (`kinds`).
     pub(crate) fn release_images(&mut self) {
         self.images = FxMap::default();
