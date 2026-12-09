@@ -182,7 +182,7 @@ pub use el::CaretStyle;
 pub use el::Current;
 pub use el::Cursor;
 pub use el::CursorImage;
-pub use el::Cycle;
+pub use el::{Cycle, DotCycle, DotCycleDot};
 pub use el::Direction;
 pub use el::Drag;
 pub use el::DragAutoScroll;

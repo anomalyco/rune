@@ -192,6 +192,8 @@ pub struct VisualCold {
     pub(crate) shape_builder: Option<Rc<ShapeBuilder>>,
     /// A terminal's cell grid (`grid`), painted over the fill.
     pub(crate) grid: Option<Rc<crate::el::grid::Grid>>,
+    /// Single-element wall-clock dot-cycle grid (`El::dot_cycle`).
+    pub(crate) dot_cycle: Option<Box<crate::el::DotCycle>>,
     /// An RGBA image scaled into the element's rect, over the fill and shape.
     pub pixels: Option<crate::pixels::Pixels>,
     /// How `pixels` keeps its aspect ratio; `None` stretches it to the rect.
@@ -382,6 +384,7 @@ impl Empty for VisualCold {
         shape: None,
         shape_builder: None,
         grid: None,
+        dot_cycle: None,
         pixels: None,
         pixels_fit: None,
         pixels_wrap: None,

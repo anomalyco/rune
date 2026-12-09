@@ -124,6 +124,7 @@ impl RuntimeCore {
         self.paint.clear_materials();
         self.paint.clear_web_images();
         self.paint.clear_native_views();
+        self.paint.clear_dot_cycles();
         self.hit.clear_frame_hits();
         self.clear_help_hits();
         self.clear_drop_hits();
@@ -506,7 +507,7 @@ impl RuntimeCore {
         mut active_cache: Option<ActiveCache>,
         mut glyph_count: usize,
         video_signature: u64,
-        ambient: Option<f32>,
+        mut ambient: Option<f32>,
     ) -> bool {
         if !self.paint.caret_blink_seen {
             self.edit.caret_blink.deactivate();
@@ -567,6 +568,7 @@ impl RuntimeCore {
         }
         self.update_help();
         if self.paint.is_snapshot() { self.snapshot_drag_preview(); } else { self.paint_app_drag_preview(); }
+        self.resolve_ca_dot_cycles(&mut ambient);
         self.tree.built = true;
         self.tree.build_gen = self.tree.build_gen.wrapping_add(1);
         self.land_unseen_entrances();

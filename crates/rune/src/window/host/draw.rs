@@ -337,6 +337,30 @@ impl WindowFrame<'_> {
     }
 
     #[cfg(target_os = "macos")]
+    fn wants_native_dot_cycles(hidden: bool, rt: &RuntimeCore, tracing: bool) -> bool {
+        !hidden
+            && !rt.has_pending_frame_captures()
+            && !rt.has_pending_subtree_captures()
+            && !tracing
+            && !rt.loop_check_on()
+    }
+
+    #[cfg(target_os = "macos")]
+    fn ensure_dot_cycles_for_capture(&mut self, info: &mut StepInfo) {
+        let tracing = self.host.trace.is_some() || self.host.args.trace.is_some();
+        if !Self::wants_native_dot_cycles(self.state.hidden, self.host.app.rt(), tracing)
+            && !self.host.app.rt().paint.host_dot_cycles().is_empty()
+        {
+            self.host.app.rt_mut().paint.set_native_dot_cycles(false);
+            self.state.ran_loop_step = false;
+            self.state.looped = None;
+            let more = self.host.app.frame(0.0);
+            info.runtime_animating |= more;
+            info.animating |= more;
+        }
+    }
+
+    #[cfg(target_os = "macos")]
     fn frame_needs_copy_src(&self) -> bool {
         let Some(l) = self.host.win.as_ref() else { return false };
         let rt = self.host.app.rt();

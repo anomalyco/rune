@@ -158,7 +158,7 @@ pub(super) fn note_painted(rt: &mut RuntimeCore, i: usize, info: ShiftNode) {
         && !info.gliding
         && (!info.isolate || info.visible)
         && (!has_round || (info.visible && snapped_whole))
-        && n.vis.grid.is_none()
+        && n.vis.grid.is_none() && !(rt.paint.native_dot_cycles && n.vis.cold.get().is_some_and(|c| c.dot_cycle.is_some()))
         && !n.cold.get().is_some_and(|c| c.help_open)
         && !matches!(n.text_layout(), Some(TextLayout::Paragraphs(p)) if p.waiting());
     let shift_off = common_ok && !info.isolate && !has_round;
@@ -700,6 +700,7 @@ pub(super) fn copy_shifted(rt: &mut RuntimeCore, i: usize, o: usize, end: usize,
         fold_into_parent(&rt.tree.nodes, &mut k.shift, closed, i, p);
     }
     k.kept += len;
+    if plan.mode == ShiftMode::Visible { rt.keep_copy_dot_cycles(i, o, len, r.inst[0], at[0], [plan.ddx_px, plan.ddy_px]); }
 }
 
 #[cfg(debug_assertions)] use super::reclip::near_coord;
@@ -726,7 +727,8 @@ pub(super) fn check_shifted(rt: &mut RuntimeCore, r: usize, o: usize, plan: Shif
     } else {
         // Each instance against its shifted twin, one at a time: a list of them would be a heap
         // allocation in every scroll frame of a debug build (`tests/alloc.rs`).
-        if !layers::instances_match_shifted(&rt.instances[range(now.inst)], &k.instances[range(was.inst)], &plan) { differ.push("instances"); }
+        let was_slice = rt.resampled_was_instances_for_shift(o, k.end[r] as usize - r, was.inst[0], &k.instances[range(was.inst)]);
+        if !layers::instances_match_shifted(&rt.instances[range(now.inst)], was_slice.as_deref().unwrap_or(&k.instances[range(was.inst)]), &plan) { differ.push("instances"); }
         let (ah, bh) = (&rt.hit.hits[range(now.hits)], &k.hits[range(was.hits)]);
         if ah.len() != bh.len() || ah.iter().zip(bh).any(|(&(id1, r1), &(id2, r2))| id1 != id2 || !near_rect(r1, shift_hit(r2, &plan), r2, pow2)) { differ.push("hits"); }
         let (aw, bw) = (&rt.hit.wheel_hits[range(now.wheel)], &k.wheel[range(was.wheel)]);

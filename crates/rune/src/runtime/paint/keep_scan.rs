@@ -361,7 +361,8 @@ fn own_key_with(
             .parent()
             .is_some_and(|p| rt.paint.dissolve_scratch.get(p).copied().unwrap_or(false));
     let modal = !has_modal || rt.modal_member(i);
-    h.write_u8((dissolve as u8) | ((modal as u8) << 1) | ((additive_parent as u8) << 2));
+    let in_cached = rt.tree.has_cache && rt.paint.cache_inside_scratch.get(i).copied().unwrap_or(false);
+    h.write_u8((dissolve as u8) | ((modal as u8) << 1) | ((additive_parent as u8) << 2) | ((in_cached as u8) << 3));
     if has_versioned_shape
         && let Some(sb) = rt.tree.nodes[i].vis.cold.get().and_then(|vc| vc.shape_builder.as_ref())
         && sb.is_versioned()
@@ -432,6 +433,7 @@ pub(super) fn unmark_after(k: &mut PaintKeep, owner: usize, start: usize) {
             rec.keep = false;
         }
     }
+    RuntimeCore::unmark_dot_cycles_after(k, start);
     #[cfg(test)]
     { k.unmarked += 1; }
     #[cfg(test)]
@@ -561,12 +563,12 @@ impl PaintKeep {
         shrink_vec(&mut self.recs, nf);
         shrink_vec(&mut self.shift, nf);
         shrink_vec(&mut self.pages, 64);
-        shrink_vec(&mut self.images, 64);
+        shrink_vec(&mut self.images, 64); shrink_vec(&mut self.dot_cycles, 16);
         shrink_vec(&mut self.moved, 64);
         shrink_clear(&mut self.prev, scratch_nf);
         shrink_clear(&mut self.prev_shift, scratch_nf);
         shrink_clear(&mut self.prev_pages, 64);
-        shrink_clear(&mut self.prev_images, 64);
+        shrink_clear(&mut self.prev_images, 64); shrink_clear(&mut self.prev_dot_cycles, 16);
         shrink_clear(&mut self.instances, inst_floor);
         shrink_clear(&mut self.marks, inst_floor);
         for v in [&mut self.hits, &mut self.wheel] { shrink_clear(v, scratch_nf); }
@@ -676,7 +678,7 @@ impl state::PaintState {
         let acrylic = (self.windows_acrylic_materials as u8) << 2;
         #[cfg(not(any(test, all(target_os = "windows", feature = "windows-system-material"))))]
         let acrylic = 0;
-        (self.native_materials as u8) | ((self.wayland_blur_materials as u8) << 1) | acrylic
+        (self.native_materials as u8) | ((self.wayland_blur_materials as u8) << 1) | acrylic | ((self.native_dot_cycles as u8) << 3)
     }
 
     /// Whether the next paint has been forced fresh via `PaintKeep::off_once`.
@@ -747,7 +749,7 @@ pub(in crate::runtime::paint) fn rest_paint_state(
     shrink_clear(&mut ps.order_ranks, 32); shrink_clear(&mut ps.order_lifted_pos, 32); shrink_vec(&mut ps.layer_scratch, 32);
     for v in [&mut ps.cache_live_scratch, &mut ps.cache_check_scratch, &mut ps.cache_inside_scratch] { shrink_vec(v, 32); }
     shrink_vec(&mut ps.cache_paint_scratch, 32);
-    shrink_vec(&mut ps.materials, 16); shrink_vec(&mut ps.web_images, 16); shrink_vec(&mut ps.native_views, 16);
+    shrink_vec(&mut ps.materials, 16); shrink_vec(&mut ps.web_images, 16); shrink_vec(&mut ps.native_views, 16); shrink_vec(&mut ps.ca_dot_candidates, 16); shrink_vec(&mut ps.host_dot_cycles, 16);
     shrink_vec(&mut ps.wayland_material_blurs, 16); shrink_vec(&mut ps.material_fallbacks, 16); shrink_vec(&mut ps.icon_aprons, 16);
     #[cfg(any(test, all(target_os = "windows", feature = "windows-system-material")))]
     shrink_vec(&mut ps.windows_material_draws, 16);

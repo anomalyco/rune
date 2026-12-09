@@ -469,6 +469,7 @@ pub(crate) struct PresentFlag {
     moving: bool,
     materials: bool,
     native_views: bool,
+    dot_cycles: bool,
     live: bool,
     launch: bool,
     written: bool,
@@ -499,6 +500,12 @@ impl PresentFlag {
         self.write()
     }
 
+    /// Core Animation `El::dot_cycle` layers synced with the drawable switched on or off.
+    pub(crate) fn dot_cycles(&mut self, on: bool) -> Option<bool> {
+        self.dot_cycles = on;
+        self.write()
+    }
+
     /// The user started or stopped dragging the window's edge. The value to write, when it changed.
     pub(crate) fn live(&mut self, on: bool) -> Option<bool> {
         self.live = on;
@@ -513,7 +520,7 @@ impl PresentFlag {
     }
 
     fn write(&mut self) -> Option<bool> {
-        let on = self.moving || self.materials || self.native_views || self.live || self.launch;
+        let on = self.moving || self.materials || self.native_views || self.dot_cycles || self.live || self.launch;
         (on != self.written).then(|| { self.written = on; on })
     }
 }

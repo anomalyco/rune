@@ -251,6 +251,7 @@ mod live {
                 nv.set_wake(std::rc::Rc::new(move || handle.send(WakeEvent::App)));
                 nv
             };
+            let dot_cycles = crate::platform::macos::dot_cycle::DotCycleLayers::new(materials.present_flag());
             let native = Native {
                 // CPU windows pace animations with timer backoff rather than CVDisplayLink.
                 pacing: None,
@@ -261,6 +262,7 @@ mod live {
                 panel,
                 materials,
                 native_views,
+                dot_cycles,
                 help: Default::default(),
                 cursor_sync: Default::default(),
                 full_screen,

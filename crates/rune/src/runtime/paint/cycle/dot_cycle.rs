@@ -1,0 +1,553 @@
+//! Single-element wall-clock [`DotCycle`] painting, `PaintKeep` copy/re-sampling, `loop_step`
+//! patching, and macOS Core Animation offload eligibility + overlap fallback.
+
+use super::*;
+
+/// One visible, unobstructed [`crate::DotCycle`] element eligible for platform Core Animation
+/// offload, in physical device pixels and paint order.
+#[cfg_attr(any(target_arch = "wasm32", target_os = "ios", target_os = "android"), allow(dead_code))]
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct HostDotCycleDraw {
+    /// Stable element identity across frames while mounted.
+    pub(crate) id: NodeId,
+    /// Element rect `[x, y, w, h]` from the window's top left in physical device pixels.
+    pub(crate) rect: [f32; 4],
+    /// Effective rectangular clip `[x, y, w, h]` in physical device pixels (already intersected
+    /// with ancestor clips and the window viewport).
+    pub(crate) clip: [f32; 4],
+    /// Base sRGB ink colour (`Color`).
+    pub(crate) color: Color,
+    /// Element opacity multiplier (`1.0` for eligible layers).
+    pub(crate) opacity: f32,
+    /// Continuous corner curve (`El::continuous_corners`).
+    pub(crate) continuous: bool,
+    /// Mirror dots horizontally inside a right-to-left layout flow.
+    pub(crate) mirror_x: bool,
+    /// Dot grid definition (view box, static dots slice, cycle curves).
+    pub(crate) spec: crate::DotCycle,
+}
+
+impl HostDotCycleDraw {
+    /// Converts physical device pixels to window points using `scale` (`RuntimeCore::window_scale`).
+    #[cfg_attr(not(any(test, target_os = "macos")), allow(dead_code))]
+    #[inline]
+    pub(crate) fn points(&self, scale: f32) -> ([f64; 4], [f64; 4]) {
+        let s = f64::from(scale.max(1e-3));
+        (self.rect.map(|v| f64::from(v) / s), self.clip.map(|v| f64::from(v) / s))
+    }
+}
+
+/// Pending Core Animation offload candidate recorded during the paint walk before later
+/// overlapping instances (modals, popups, tooltips, sticky headers, drag previews) have painted.
+#[derive(Clone)]
+pub(in crate::runtime) struct CaDotCandidate {
+    pub(in crate::runtime::paint) node: usize,
+    pub(in crate::runtime::paint) id: NodeId,
+    /// Instance index right after this node's own non-dot instances; every later primitive sits
+    /// at `>= after_instance`.
+    pub(in crate::runtime::paint) after_instance: usize,
+    pub(in crate::runtime::paint) rect: [f32; 4],
+    pub(in crate::runtime::paint) visible_edges: [f32; 4],
+    pub(in crate::runtime::paint) content_clip: [f32; 4],
+    pub(in crate::runtime::paint) color: Color,
+    pub(in crate::runtime::paint) opacity: f32,
+    pub(in crate::runtime::paint) srgb: bool,
+    pub(in crate::runtime::paint) continuous: bool,
+    pub(in crate::runtime::paint) mirror_x: bool,
+    pub(in crate::runtime::paint) mark: u32,
+    pub(in crate::runtime::paint) wakes: bool,
+    pub(in crate::runtime::paint) node_time_scale: f32,
+    pub(in crate::runtime::paint) spec: crate::DotCycle,
+}
+
+impl CaDotCandidate {
+    fn to_host_draw(&self) -> HostDotCycleDraw {
+        let v = self.visible_edges;
+        HostDotCycleDraw {
+            id: self.id,
+            rect: self.rect,
+            clip: [v[0], v[1], (v[2] - v[0]).max(0.0), (v[3] - v[1]).max(0.0)],
+            color: self.color,
+            opacity: self.opacity,
+            continuous: self.continuous,
+            mirror_x: self.mirror_x,
+            spec: self.spec,
+        }
+    }
+}
+
+/// Recorded `DotCycle` slot inside `CyclePaint` for zero-repaint `loop_step` ticks when painted
+/// on the GPU.
+#[derive(Clone, Copy)]
+pub(in crate::runtime::paint) struct DotCycleSlot {
+    pub(in crate::runtime::paint) node: usize,
+    pub(in crate::runtime::paint) first_inst: usize,
+    pub(in crate::runtime::paint) count: usize,
+    pub(in crate::runtime::paint) spec: crate::DotCycle,
+    pub(in crate::runtime::paint) color: Color,
+    pub(in crate::runtime::paint) scale: f32,
+    pub(in crate::runtime::paint) srgb: bool,
+    pub(in crate::runtime::paint) first_rect: [f32; 4],
+}
+
+impl DotCycleSlot {
+    #[inline]
+    pub(in crate::runtime::paint) fn apply(&self, clock: f64, reduced_motion: bool, instances: &mut [Instance]) {
+        resample_dot_slice(&mut instances[self.first_inst..self.first_inst + self.count], &self.spec, self.color, self.scale, self.srgb, clock, reduced_motion);
+    }
+
+    #[inline]
+    pub(in crate::runtime::paint) fn push_indices(&self, out: &mut Vec<u32>) {
+        out.extend((self.first_inst as u32)..((self.first_inst + self.count) as u32));
+    }
+
+    #[inline]
+    pub(in crate::runtime::paint) fn holds(&self, instances: &[Instance]) -> bool {
+        self.count > 0
+            && self.first_inst + self.count <= instances.len()
+            && instances[self.first_inst].rect == self.first_rect
+            && instances[self.first_inst..self.first_inst + self.count].iter().all(|q| q.params[1] == KIND_RECT)
+    }
+}
+
+/// Kept GPU dot-cycle metadata stored in `PaintKeep` for copy-time clock re-sampling.
+#[derive(Clone, Copy)]
+pub(in crate::runtime::paint) struct KeptGpuDot {
+    pub(in crate::runtime::paint) slot: DotCycleSlot,
+    pub(in crate::runtime::paint) wakes: bool,
+    pub(in crate::runtime::paint) node_time_scale: f32,
+    pub(in crate::runtime::paint) steppable: bool,
+}
+
+/// Per-node `DotCycle` record kept by [`PaintKeep`] across frames so unchanged sibling rows copy
+/// cleanly and re-sample their dots at the paint clock without forcing an ancestor repaint.
+#[derive(Clone)]
+pub(in crate::runtime::paint) struct KeptDotCycle {
+    pub(in crate::runtime::paint) node: usize,
+    pub(in crate::runtime::paint) kind: KeptDotKind,
+}
+
+#[derive(Clone)]
+pub(in crate::runtime::paint) enum KeptDotKind {
+    Gpu(KeptGpuDot),
+    Ca(CaDotCandidate),
+}
+
+/// Local paint parameters passed from `primitives.rs` to [`RuntimeCore::paint_dot_cycle`].
+pub(in crate::runtime::paint) struct DotCyclePaint<'a> {
+    pub(in crate::runtime::paint) i: usize,
+    pub(in crate::runtime::paint) r: [f32; 4],
+    pub(in crate::runtime::paint) w: f32,
+    pub(in crate::runtime::paint) h: f32,
+    pub(in crate::runtime::paint) sc: f32,
+    pub(in crate::runtime::paint) o: f32,
+    pub(in crate::runtime::paint) hairline_alpha: f32,
+    pub(in crate::runtime::paint) effective_opacity: f32,
+    pub(in crate::runtime::paint) base_opacity: f32,
+    pub(in crate::runtime::paint) pinh: &'a Inh,
+    pub(in crate::runtime::paint) pcold: &'a InhCold,
+    pub(in crate::runtime::paint) content_clip: [f32; 4],
+    pub(in crate::runtime::paint) fade: [f32; 4],
+    pub(in crate::runtime::paint) vp: [f32; 4],
+    pub(in crate::runtime::paint) mark: u32,
+    pub(in crate::runtime::paint) isolate: bool,
+    pub(in crate::runtime::paint) in_cache: bool,
+    pub(in crate::runtime::paint) skip_paint: bool,
+    pub(in crate::runtime::paint) in_open_layer: bool,
+    pub(in crate::runtime::paint) loop_vis: bool,
+    pub(in crate::runtime::paint) turn_index: u32,
+    pub(in crate::runtime::paint) direct_shape_turn: Option<(f32, [f32; 2])>,
+    pub(in crate::runtime::paint) cover: Option<(f32, [f32; 2])>,
+}
+
+/// Samples one dot's opacity factor in `0.0..=1.0` at `clock` (or its frozen pose under reduced motion).
+#[inline]
+pub(in crate::runtime::paint) fn sample_dot_opacity(dot: &crate::DotCycleDot, clock: f64, reduced_motion: bool) -> f32 {
+    match dot.cycle {
+        Some(c) if !reduced_motion => c.sample(clock).clamp(0.0, 1.0),
+        Some(c) => c.still.clamp(0.0, 1.0),
+        None => dot.still.clamp(0.0, 1.0),
+    }
+}
+
+/// Re-samples a contiguous GPU slice of dot instances in place at `clock`.
+#[inline]
+pub(in crate::runtime::paint) fn resample_dot_slice(
+    slice: &mut [Instance],
+    spec: &crate::DotCycle,
+    color: Color,
+    scale: f32,
+    srgb: bool,
+    clock: f64,
+    reduced_motion: bool,
+) {
+    for (inst, dot) in slice.iter_mut().zip(spec.dots.iter()) {
+        let v = sample_dot_opacity(dot, clock, reduced_motion);
+        let dot_o = scale * v;
+        let base = blend::flat_base(color, srgb, color.a * dot_o < 1.0);
+        inst.fill = base.map(|c| c * dot_o);
+        inst.params[3] = dot_o;
+    }
+}
+
+/// Validates finite positive geometry and keyframe stops for Core Animation offload (>= 1 animated dot).
+fn ca_stops_valid(spec: &crate::DotCycle) -> bool {
+    if !spec.view.is_finite() || spec.view <= 0.0 || spec.dots.is_empty() { return false; }
+    let mut any_anim = false;
+    for d in spec.dots {
+        if !(d.x.is_finite() && d.y.is_finite() && d.size.is_finite() && d.size > 0.0
+            && d.radius.is_finite() && d.radius >= 0.0 && d.still.is_finite())
+        { return false; }
+        if let Some(c) = d.cycle {
+            if c.stops.is_empty() || !c.period.is_finite() || c.period <= 0.0 || !c.phase.is_finite() { return false; }
+            let mut prev = f32::NEG_INFINITY;
+            for &(at, a) in c.stops {
+                if !(at.is_finite() && (0.0..=1.0).contains(&at) && at >= prev && a.is_finite() && (0.0..=1.0).contains(&a)) {
+                    return false;
+                }
+                prev = at;
+            }
+            any_anim = true;
+        }
+    }
+    any_anim
+}
+
+/// Whether all dots stay strictly above the `0.0005` primitive alpha cull across every stop.
+fn all_dots_emitted_stably(spec: &crate::DotCycle, color: Color, scale: f32) -> bool {
+    if !(spec.view.is_finite() && spec.view > 0.0) || spec.dots.is_empty() || color.a <= 0.0 || scale <= 0.0 { return false; }
+    spec.dots.iter().all(|d| {
+        if !(d.size.is_finite() && d.size > 0.0) { return false; }
+        match d.cycle {
+            Some(c) => valid_stops(c).is_some_and(|(lo, _)| color.a * scale * lo > 0.0005 + 1e-6),
+            None => d.still.is_finite() && color.a * scale * d.still.clamp(0.0, 1.0) > 0.0005 + 1e-6,
+        }
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn emit_gpu_dots(
+    out: &mut Vec<Instance>, spec: &crate::DotCycle, rect_px: [f32; 4], mirror_x: bool, continuous: bool,
+    ink: Color, opacity_scale: f32, srgb: bool, clip: [f32; 4], fade: [u32; 4], clock: f64, reduced_motion: bool,
+) -> usize {
+    if !(spec.view.is_finite() && spec.view > 0.0 && rect_px[2] > 0.0 && rect_px[3] > 0.0) { return 0; }
+    let (ux, uy) = (rect_px[2] / spec.view, rect_px[3] / spec.view);
+    let ur = ux.min(uy);
+    let start = out.len();
+    for dot in spec.dots {
+        let (dw, dh) = (dot.size * ux, dot.size * uy);
+        if !(dw > 0.0 && dh > 0.0) { continue; }
+        let dot_o = opacity_scale * sample_dot_opacity(dot, clock, reduced_motion);
+        let fill = blend::flat_base(ink, srgb, ink.a * dot_o < 1.0).map(|c| c * dot_o);
+        if fill[3] <= 0.0005 { continue; }
+        let dx = if mirror_x { (spec.view - dot.x - dot.size) * ux } else { dot.x * ux };
+        let dy = dot.y * uy;
+        let rad = (dot.radius * ur).max(0.0);
+        let r = if continuous { -rad } else { rad };
+        out.push(Instance {
+            rect: [rect_px[0] + dx, rect_px[1] + dy, dw, dh], radii: [r; 4], fill,
+            border: [0.0; 4], params: [0.0, KIND_RECT, 0.0, dot_o], uv: [0.0; 4], clip, fade,
+        });
+    }
+    out.len() - start
+}
+
+fn instance_overlaps_rect(q: &Instance, vis: [f32; 4]) -> bool {
+    let kind = q.params[1];
+    if kind == crate::render::KIND_LAYER_END { return false; }
+    if kind == crate::render::KIND_LAYER {
+        if q.params[0] == 0.0 && q.params[2] == 0.0 && q.params[3] == 0.0 && q.border[1] == 0.0 && q.radii == [0.0; 4] {
+            return false;
+        }
+        return q.clip[2] > vis[0] && q.clip[0] < vis[2] && q.clip[3] > vis[1] && q.clip[1] < vis[3];
+    }
+    let raw = if kind == KIND_RECT && q.params[2] == 0.0 && q.uv == [0.0; 4] {
+        [q.rect[0], q.rect[1], q.rect[0] + q.rect[2], q.rect[1] + q.rect[3]]
+    } else if let Some((x0, y0, x1, y1)) = q.damage_quad_bounds() {
+        [x0, y0, x1, y1]
+    } else {
+        return false;
+    };
+    let b = intersect(raw, q.clip);
+    b[2] > vis[0] && b[0] < vis[2] && b[3] > vis[1] && b[1] < vis[3]
+}
+
+fn candidate_overlapped(cand: &CaDotCandidate, instances: &[Instance], surfaces: &[crate::native_surface::SurfaceDraw]) -> bool {
+    let vis = cand.visible_edges;
+    if instances[cand.after_instance..].iter().any(|q| instance_overlaps_rect(q, vis)) { return true; }
+    surfaces.iter().any(|s| {
+        s.before_instance as usize >= cand.after_instance && {
+            let b = intersect([s.rect[0], s.rect[1], s.rect[0] + s.rect[2], s.rect[1] + s.rect[3]], s.clip);
+            b[2] > vis[0] && b[0] < vis[2] && b[3] > vis[1] && b[1] < vis[3]
+        }
+    })
+}
+
+fn shift_slot_kind(kind: &mut SlotKind, at: usize, delta: usize) {
+    let bump = |idx: &mut usize| if *idx >= at { *idx += delta; };
+    match kind {
+        SlotKind::Rect { at: a, .. } => bump(a),
+        SlotKind::Layer { at: a, end, .. } => { bump(a); bump(end); }
+        SlotKind::Instances(items) => { for it in items { bump(&mut it.at); } }
+    }
+}
+
+impl CyclePaint {
+    /// Shifts all recorded instance indices at or after `at` upward by `delta` after a late
+    /// fallback splice into `RuntimeCore::instances`.
+    pub(in crate::runtime::paint) fn shift_after(&mut self, at: usize, delta: usize) {
+        if delta == 0 { return; }
+        let bump = |idx: &mut usize| if *idx >= at { *idx += delta; };
+        for s in &mut self.slots { shift_slot_kind(&mut s.kind, at, delta); }
+        for s in &mut self.dot_cycles { bump(&mut s.first_inst); }
+        for r in &mut self.rotations { bump(&mut r.at); }
+        for ic in &mut self.icons { bump(&mut ic.at); }
+        for ts in &mut self.track_slots { shift_slot_kind(&mut ts.kind, at, delta); }
+        for sl in &mut self.slides {
+            if sl.instances.start >= at {
+                sl.instances.start += delta;
+                sl.instances.end += delta;
+            } else if sl.instances.end > at {
+                sl.instances.end += delta;
+            }
+        }
+        self.scrolls.retain(|sc| sc.inst.end <= at);
+    }
+}
+
+impl RuntimeCore {
+    fn arm_dot_cycle_wake(&mut self, spec: &crate::DotCycle, wakes: bool, node_time_scale: f32, ambient_slot: Option<&mut Option<f32>>) {
+        if !wakes || self.reduced_motion || !self.frame.live.visible() || !spec.has_animated_dots() { return; }
+        self.paint.fast.had_painted_loop = true;
+        if let Some(dt) = spec.frame_interval() {
+            let dt32 = dt as f32;
+            match ambient_slot {
+                Some(amb) => *amb = Some(amb.map_or(dt32, |a| a.min(dt32))),
+                None => self.paint.dot_cycle_ambient = Some(self.paint.dot_cycle_ambient.map_or(dt32, |a| a.min(dt32))),
+            }
+            self.motion.arm_loop_wake(self.clock + dt, self.t + dt * f64::from(self.time_scale));
+        } else if self.time_scale > 0.0 && node_time_scale > 0.0 {
+            self.motion.mark_loops_active(true);
+        }
+    }
+
+    /// Paints an element's [`crate::DotCycle`] either as a macOS Core Animation candidate (0 GPU
+    /// dot instances, 0 wakes) or directly as GPU `KIND_RECT` dot instances with `CyclePaint` and
+    /// `PaintKeep` tracking.
+    pub(in crate::runtime::paint) fn paint_dot_cycle(&mut self, p: DotCyclePaint<'_>) {
+        let Some(spec) = self.tree.nodes[p.i].vis.cold.get().and_then(|c| c.dot_cycle.as_deref()).copied() else { return };
+        if !(spec.view.is_finite() && spec.view > 0.0 && p.w > 0.0 && p.h > 0.0 && spec.color.a > 0.0) { return; }
+        let n = &self.tree.nodes[p.i];
+        let (node_id, continuous, mirror_x) = (n.id, n.vis_flags.continuous_corners(), n.flow == crate::el::Flow::Rtl);
+        let node_time_scale = self.scene.store().node_time_scale(node_id);
+        let wakes = !self.reduced_motion && p.loop_vis && p.base_opacity >= 1.0 / 255.0 && spec.has_animated_dots();
+        let visible_edges = intersect(p.r, intersect(p.content_clip, p.vp));
+        let vis_non_empty = visible_edges[2] > visible_edges[0] && visible_edges[3] > visible_edges[1];
+        let no_filter = p.pcold.brightness == 1.0 && n.vis.brightness == 1.0
+            && n.vis.hover_brightness.is_none() && n.vis.press_brightness.is_none()
+            && !self.scene.store().is_animating(node_id, P_BRIGHTNESS)
+            && n.vis.resolve_color_matrix(p.pcold.color_matrix).is_none();
+
+        let in_cached_subtree = p.in_cache || self.paint.cache_inside_scratch.get(p.i).copied().unwrap_or(false);
+        let ca_eligible = self.paint.native_dot_cycles && !self.paint.is_snapshot() && !self.reduced_motion
+            && self.frame.live.visible() && self.time_scale > 0.0 && node_time_scale > 0.0 && self.paint.srgb_blend
+            && !self.paint.has_active_retained_layers() && self.motion.flying.is_empty() && self.motion.flights().is_empty()
+            && !self.subtree_exiting(p.i) && self.modal_member(p.i)
+            && !p.in_open_layer && !p.isolate && !in_cached_subtree && !p.skip_paint
+            && p.turn_index == 0 && p.direct_shape_turn.is_none() && p.cover.is_none() && (p.sc - 1.0).abs() <= 1e-5
+            && p.effective_opacity >= 1.0 - 1e-4 && p.o >= 1.0 - 1e-4 && p.pinh.opacity >= 1.0 - 1e-4
+            && p.pinh.paint_opacity >= 1.0 - 1e-4 && n.vis.layer_opacity >= 1.0 - 1e-4
+            && n.vis.paint_alpha >= 1.0 - 1e-4 && p.hairline_alpha >= 1.0 - 1e-4
+            && p.pcold.blur == 0.0 && n.vis.blur == 0.0 && n.vis.backdrop_blur == 0.0
+            && p.pcold.rounded.is_none() && n.vis.clip_radius.is_none() && n.vis.clip_corners.is_none()
+            && p.fade == [0.0; 4] && n.vis.slant == 0.0 && !n.vis.has_layer_affine() && n.vis.rotate == 0.0 && n.vis.rotate_y == 0.0
+            && n.vis.blend_mode.is_normal() && n.vis.cutouts.is_empty() && n.vis.mask.is_none()
+            && n.vis.motion_blur.is_none() && n.vis.shader.is_none() && n.vis.effect.is_none() && !n.vis_flags.cache()
+            && no_filter && vis_non_empty && ca_stops_valid(&spec);
+
+        if ca_eligible {
+            let cand = CaDotCandidate {
+                node: p.i, id: node_id, after_instance: self.instances.len(),
+                rect: [p.r[0], p.r[1], p.w, p.h], visible_edges, content_clip: p.content_clip,
+                color: spec.color, opacity: 1.0, srgb: self.paint.srgb_blend,
+                continuous, mirror_x, mark: p.mark, wakes, node_time_scale, spec,
+            };
+            self.paint.ca_dot_candidates.push(cand.clone());
+            if self.paint.keep.recording && !self.paint.keep.in_lifted {
+                self.paint.keep.dot_cycles.push(KeptDotCycle { node: p.i, kind: KeptDotKind::Ca(cand) });
+            }
+            return;
+        }
+
+        let srgb = self.paint.srgb_blend;
+        let first_inst = self.instances.len();
+        let packed_fade = crate::render::pack_fade(p.fade, p.content_clip, p.content_clip);
+        let count = emit_gpu_dots(
+            &mut self.instances, &spec, [p.r[0], p.r[1], p.w, p.h], mirror_x, continuous,
+            spec.color, p.o, srgb, p.content_clip, packed_fade, self.clock, self.reduced_motion,
+        );
+        self.arm_dot_cycle_wake(&spec, wakes, node_time_scale, None);
+        let stable = count == spec.dots.len() && all_dots_emitted_stably(&spec, spec.color, p.o);
+        let steppable = stable && wakes && !p.in_cache && !p.skip_paint && !p.isolate
+            && p.turn_index == 0 && p.direct_shape_turn.is_none() && p.cover.is_none() && no_filter
+            && self.paint.keep.cycles.open.is_none() && !self.paint.keep.cycles.has_open_cycle();
+        if wakes { self.paint.keep.cycles.dot_cycle_count += 1; }
+        let slot = (count > 0).then(|| DotCycleSlot {
+            node: p.i, first_inst, count, spec, color: spec.color, scale: p.o, srgb,
+            first_rect: self.instances[first_inst].rect,
+        });
+        if steppable && let Some(s) = slot { self.paint.keep.cycles.dot_cycles.push(s); }
+        if self.paint.keep.recording && !self.paint.keep.in_lifted {
+            if let Some(s) = slot.filter(|_| stable && no_filter) {
+                self.paint.keep.dot_cycles.push(KeptDotCycle {
+                    node: p.i,
+                    kind: KeptDotKind::Gpu(KeptGpuDot { slot: s, wakes, node_time_scale, steppable }),
+                });
+            } else if wakes {
+                self.paint.keep.recs[p.i].keep = false;
+            }
+        }
+    }
+
+    /// Re-samples and re-registers any [`KeptDotCycle`] entries in a subtree copied by `PaintKeep`.
+    pub(in crate::runtime::paint) fn keep_copy_dot_cycles(
+        &mut self, i: usize, o: usize, len: usize, was_inst0: u32, new_inst0: usize, shift_px: [f32; 2],
+    ) {
+        if self.paint.keep.prev_dot_cycles.is_empty() { return; }
+        let end_o = o + len;
+        let matches: Vec<KeptDotCycle> = self.paint.keep.prev_dot_cycles.iter()
+            .filter(|kd| kd.node >= o && kd.node < end_o).cloned().collect();
+        for kd in matches {
+            let new_node = i + (kd.node - o);
+            match kd.kind {
+                KeptDotKind::Gpu(mut g) => {
+                    g.slot.node = new_node;
+                    g.slot.first_inst = g.slot.first_inst - was_inst0 as usize + new_inst0;
+                    g.slot.first_rect[0] += shift_px[0];
+                    g.slot.first_rect[1] += shift_px[1];
+                    g.slot.apply(self.clock, self.reduced_motion, &mut self.instances);
+                    self.arm_dot_cycle_wake(&g.slot.spec, g.wakes, g.node_time_scale, None);
+                    if g.wakes { self.paint.keep.cycles.dot_cycle_count += 1; }
+                    if g.steppable { self.paint.keep.cycles.dot_cycles.push(g.slot); }
+                    self.paint.keep.dot_cycles.push(KeptDotCycle { node: new_node, kind: KeptDotKind::Gpu(g) });
+                }
+                KeptDotKind::Ca(mut cand) => {
+                    cand.node = new_node;
+                    cand.after_instance = cand.after_instance - was_inst0 as usize + new_inst0;
+                    cand.rect[0] += shift_px[0];
+                    cand.rect[1] += shift_px[1];
+                    cand.visible_edges[0] += shift_px[0];
+                    cand.visible_edges[1] += shift_px[1];
+                    cand.visible_edges[2] += shift_px[0];
+                    cand.visible_edges[3] += shift_px[1];
+                    self.paint.ca_dot_candidates.push(cand.clone());
+                    self.paint.keep.dot_cycles.push(KeptDotCycle { node: new_node, kind: KeptDotKind::Ca(cand) });
+                }
+            }
+        }
+    }
+
+    /// Adjusts `PaintKeep::dot_cycles` when a layer opened at `start` folds into its lone primitive.
+    pub(in crate::runtime::paint) fn unmark_dot_cycles_after(k: &mut PaintKeep, start: usize) {
+        for kd in &mut k.dot_cycles {
+            match &mut kd.kind {
+                KeptDotKind::Gpu(g) if g.slot.first_inst > start => g.slot.first_inst -= 1,
+                KeptDotKind::Ca(c) if c.after_instance > start => c.after_instance -= 1,
+                _ => {}
+            }
+        }
+    }
+
+    /// Debug builds: compares `now_insts` against `was_insts`, re-sampling any GPU `KeptDotCycle`
+    /// slices inside `o..o + len` at `self.clock` so `keep_check` verifies exact parity.
+    #[cfg(debug_assertions)]
+    pub(in crate::runtime::paint) fn keep_check_instances_match(
+        &self, o: usize, len: usize, was_inst0: u32, now_insts: &[Instance], was_insts: &[Instance],
+    ) -> bool {
+        let bytes = bytemuck::cast_slice::<Instance, u8>;
+        match self.resampled_was_instances_for_shift(o, len, was_inst0, was_insts) {
+            Some(resampled) => bytes(now_insts) == bytes(&resampled),
+            None => bytes(now_insts) == bytes(was_insts),
+        }
+    }
+
+    /// Debug builds: returns a resampled copy of `was_insts` when `o..o + len` holds any GPU
+    /// `KeptDotCycle` so `keep_check` and `shift::check_shifted` verify exact parity.
+    #[cfg(debug_assertions)]
+    pub(in crate::runtime::paint) fn resampled_was_instances_for_shift(
+        &self, o: usize, len: usize, was_inst0: u32, was_insts: &[Instance],
+    ) -> Option<Vec<Instance>> {
+        if self.paint.keep.prev_dot_cycles.is_empty() { return None; }
+        let end_o = o + len;
+        let has_gpu = self.paint.keep.prev_dot_cycles.iter()
+            .any(|kd| kd.node >= o && kd.node < end_o && matches!(kd.kind, KeptDotKind::Gpu(_)));
+        if !has_gpu { return None; }
+        let mut resampled = was_insts.to_vec();
+        for kd in &self.paint.keep.prev_dot_cycles {
+            if kd.node < o || kd.node >= end_o { continue; }
+            if let KeptDotKind::Gpu(g) = &kd.kind {
+                let rel = g.slot.first_inst - was_inst0 as usize;
+                if rel + g.slot.count <= resampled.len() {
+                    resample_dot_slice(&mut resampled[rel..rel + g.slot.count], &g.slot.spec, g.slot.color, g.slot.scale, g.slot.srgb, self.clock, self.reduced_motion);
+                }
+            }
+        }
+        Some(resampled)
+    }
+
+    /// Resolves pending macOS Core Animation dot-cycle candidates after all normal nodes, modals,
+    /// popups, sticky headers, tooltips, and drag previews have emitted their instances.
+    pub(in crate::runtime::paint) fn resolve_ca_dot_cycles(&mut self, ambient: &mut Option<f32>) {
+        if let Some(dt) = self.paint.dot_cycle_ambient.take() {
+            *ambient = Some(ambient.map_or(dt, |a| a.min(dt)));
+        }
+        if self.paint.ca_dot_candidates.is_empty() { return; }
+        let candidates = std::mem::take(&mut self.paint.ca_dot_candidates);
+        let mut fallbacks = Vec::new();
+        for cand in candidates {
+            if candidate_overlapped(&cand, &self.instances, &self.surfaces) {
+                fallbacks.push(cand);
+            } else {
+                self.paint.host_dot_cycles.push(cand.to_host_draw());
+            }
+        }
+        if fallbacks.is_empty() { return; }
+        let mut scratch = Vec::with_capacity(32);
+        for cand in fallbacks.into_iter().rev() {
+            scratch.clear();
+            let count = emit_gpu_dots(
+                &mut scratch, &cand.spec, cand.rect, cand.mirror_x, cand.continuous,
+                cand.color, cand.opacity, cand.srgb, cand.content_clip, [0; 4], self.clock, self.reduced_motion,
+            );
+            let at = cand.after_instance;
+            if count > 0 {
+                let first_rect = scratch[0].rect;
+                self.instances.splice(at..at, scratch.drain(..));
+                if self.track_marks {
+                    if self.marks.len() < at { self.marks.resize(at, 0); }
+                    self.marks.splice(at..at, std::iter::repeat_n(cand.mark, count));
+                    if cand.mark != 0 { self.paint.has_compositor_markers = true; }
+                }
+                for s in &mut self.surfaces { if s.before_instance as usize >= at { s.before_instance += count as u32; } }
+                for es in &mut self.paint.element_shaders { if es.layer_instance as usize >= at { es.layer_instance += count as u32; } }
+                for lm in &mut self.paint.layer_masks { if lm.layer_instance as usize >= at { lm.layer_instance += count as u32; } }
+                for mb in &mut self.paint.layer_motion_blurs { if mb.layer_instance as usize >= at { mb.layer_instance += count as u32; } }
+                self.paint.keep.cycles.shift_after(at, count);
+                self.paint.keep.off_once = true;
+                self.paint.keep.recording = false;
+                self.paint.keep.dot_cycles.clear();
+                let stable = count == cand.spec.dots.len() && all_dots_emitted_stably(&cand.spec, cand.color, cand.opacity);
+                if cand.wakes {
+                    self.paint.keep.cycles.dot_cycle_count += 1;
+                    if stable {
+                        self.paint.keep.cycles.dot_cycles.push(DotCycleSlot {
+                            node: cand.node, first_inst: at, count, spec: cand.spec,
+                            color: cand.color, scale: cand.opacity, srgb: cand.srgb, first_rect,
+                        });
+                    }
+                }
+            }
+            self.arm_dot_cycle_wake(&cand.spec, cand.wakes, cand.node_time_scale, Some(ambient));
+        }
+    }
+}

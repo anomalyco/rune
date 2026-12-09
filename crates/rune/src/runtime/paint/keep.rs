@@ -88,6 +88,8 @@ pub(in crate::runtime) struct PaintKeep {
     prev_pages: Vec<(u16, u32)>,
     pub(in crate::runtime) images: Vec<crate::pixels::Held>,
     prev_images: Vec<crate::pixels::Held>,
+    pub(super) dot_cycles: Vec<cycle::dot_cycle::KeptDotCycle>,
+    pub(super) prev_dot_cycles: Vec<cycle::dot_cycle::KeptDotCycle>,
     /// Nodes presented again since the last paint.
     pub(in crate::runtime) moved: Vec<NodeId>,
     moved_at: Vec<bool>,
@@ -284,7 +286,7 @@ impl RuntimeCore {
         swap(&mut k.recs, &mut k.prev);
         swap(&mut k.shift, &mut k.prev_shift);
         swap(&mut k.pages, &mut k.prev_pages);
-        swap(&mut k.images, &mut k.prev_images);
+        swap(&mut k.images, &mut k.prev_images); swap(&mut k.dot_cycles, &mut k.prev_dot_cycles);
         // The other pairs too, as the instances above: a paint that grows one buffer doesn't
         // leave the frame after it to grow the other.
         self.marks.clear();
@@ -298,12 +300,10 @@ impl RuntimeCore {
         twin(&mut self.paint.inh_cold, &k.inh_cold);
         twin(&mut k.pages, &k.prev_pages);
         k.pages.clear();
-        twin(&mut k.images, &k.prev_images);
-        k.images.clear();
-        k.recs.clear();
-        k.recs.resize(self.tree.nodes.len(), PaintRec::default());
-        k.shift.clear();
-        k.shift.resize(self.tree.nodes.len(), shift::ShiftRec::default());
+        twin(&mut k.images, &k.prev_images); k.images.clear();
+        twin(&mut k.dot_cycles, &k.prev_dot_cycles); k.dot_cycles.clear();
+        k.recs.clear(); k.recs.resize(self.tree.nodes.len(), PaintRec::default());
+        k.shift.clear(); k.shift.resize(self.tree.nodes.len(), shift::ShiftRec::default());
         k.open.clear();
         k.has_lifted = false;
         k.in_lifted = false;
@@ -331,7 +331,7 @@ impl RuntimeCore {
             let mut h = rune_motion::Fx::default();
             bits(&mut h, &[self.env.scale]);
             bits(&mut h, &vp);
-            (self.paint.srgb_blend, self.track_marks, self.reduced_motion, self.host.system_reduced_transparency, self.env.system_dark, self.text.emit_key(), self.tree.has_sticky, tree_order).hash(&mut h);
+            (self.paint.srgb_blend, self.paint.native_dot_cycles, self.time_scale > 0.0, self.track_marks, self.reduced_motion, self.host.system_reduced_transparency, self.env.system_dark, self.text.emit_key(), self.tree.has_sticky, tree_order).hash(&mut h);
             let ring = self.default_focus_ring();
             bits(&mut h, &[ring.width, ring.offset, ring.color.r, ring.color.g, ring.color.b, ring.color.a]);
             h.finish()
@@ -645,7 +645,7 @@ impl RuntimeCore {
             k.recs[p].keep &= closed.keep;
             shift::fold_into_parent(&self.tree.nodes, &mut k.shift, closed, i, p);
         }
-        k.kept += len;
+        k.kept += len; self.keep_copy_dot_cycles(i, o, len, r.inst[0], at[0], [0.0, 0.0]);
     }
 
     /// Node `i` painted itself (not yet its children): what it emitted, and what painting it
@@ -780,9 +780,8 @@ impl RuntimeCore {
         let k = &self.paint.keep;
         let (now, was) = (k.recs[r], k.prev[o]);
         let range = |a: [u32; 2]| a[0] as usize..a[1] as usize;
-        let bytes = bytemuck::cast_slice::<Instance, u8>;
         let mut differ = Vec::new();
-        if bytes(&self.instances[range(now.inst)]) != bytes(&k.instances[range(was.inst)]) { differ.push("instances"); }
+        if !self.keep_check_instances_match(o, k.end[r] as usize - r, was.inst[0], &self.instances[range(now.inst)], &k.instances[range(was.inst)]) { differ.push("instances"); }
         if self.hit.hits[range(now.hits)] != k.hits[range(was.hits)] { differ.push("hits"); }
         if self.hit.wheel_hits[range(now.wheel)] != k.wheel[range(was.wheel)] { differ.push("wheel hits"); }
         // Rebased hits compared in place, as the bytes are: a debug frame's check allocates nothing.

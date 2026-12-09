@@ -450,6 +450,8 @@ impl Host {
             nv
         };
         #[cfg(target_os = "macos")]
+        let dot_cycles = crate::platform::macos::dot_cycle::DotCycleLayers::new(materials.present_flag());
+        #[cfg(target_os = "macos")]
         let native = Native {
             // A window whose first frame is drawn here, at once (`prime`), gets its display link
             // after that frame. `RUNE_PACING_BEFORE_FRAME` keeps the old order.
@@ -461,6 +463,7 @@ impl Host {
             panel,
             materials,
             native_views,
+            dot_cycles,
             help: Default::default(),
             cursor_sync: Default::default(),
             full_screen,

@@ -16,6 +16,7 @@ use crate::runtime::paint::cache_layer::AnotherFrame;
 pub(crate) struct PaintCarry<'a> {
     core: &'a mut RuntimeCore,
     native_materials: bool,
+    native_dot_cycles: bool,
     wayland_blur_materials: bool,
     #[cfg(any(test, all(target_os = "windows", feature = "windows-system-material")))]
     windows_acrylic_materials: bool,
@@ -26,6 +27,9 @@ pub(crate) struct PaintCarry<'a> {
     windows_material_draws_len: usize,
     web_images_len: usize,
     native_views_len: usize,
+    ca_dot_candidates_len: usize,
+    host_dot_cycles_len: usize,
+    dot_cycle_ambient: Option<f32>,
     element_shaders_len: usize,
     layer_masks_len: usize,
     layer_motion_blurs_len: usize,
@@ -70,6 +74,7 @@ impl Drop for PaintCarry<'_> {
     fn drop(&mut self) {
         let paint = &mut self.core.paint;
         paint.native_materials = self.native_materials;
+        paint.native_dot_cycles = self.native_dot_cycles;
         paint.wayland_blur_materials = self.wayland_blur_materials;
         #[cfg(any(test, all(target_os = "windows", feature = "windows-system-material")))]
         {
@@ -81,6 +86,9 @@ impl Drop for PaintCarry<'_> {
         paint.wayland_material_blurs.truncate(self.wayland_material_blurs_len);
         paint.web_images.truncate(self.web_images_len);
         paint.native_views.truncate(self.native_views_len);
+        paint.ca_dot_candidates.truncate(self.ca_dot_candidates_len);
+        paint.host_dot_cycles.truncate(self.host_dot_cycles_len);
+        paint.dot_cycle_ambient = self.dot_cycle_ambient;
         // A drag preview's layers stay in `instances`, so its element shaders, shader-clock wake,
         // icon aprons and compositor markers stay paired with them, and a preview still settling a
         // scale keeps the frame it asked for. An isolated capture's instances are gone, so the
@@ -122,6 +130,7 @@ impl RuntimeCore {
     pub(crate) fn carry_paint(&mut self, keep_live_instances: bool) -> PaintCarry<'_> {
         PaintCarry {
             native_materials: std::mem::replace(&mut self.paint.native_materials, false),
+            native_dot_cycles: std::mem::replace(&mut self.paint.native_dot_cycles, false),
             wayland_blur_materials: std::mem::replace(&mut self.paint.wayland_blur_materials, false),
             #[cfg(any(test, all(target_os = "windows", feature = "windows-system-material")))]
             windows_acrylic_materials: std::mem::replace(&mut self.paint.windows_acrylic_materials, false),
@@ -132,6 +141,9 @@ impl RuntimeCore {
             windows_material_draws_len: self.paint.windows_material_draws.len(),
             web_images_len: self.paint.web_images.len(),
             native_views_len: self.paint.native_views.len(),
+            ca_dot_candidates_len: self.paint.ca_dot_candidates.len(),
+            host_dot_cycles_len: self.paint.host_dot_cycles.len(),
+            dot_cycle_ambient: self.paint.dot_cycle_ambient,
             element_shaders_len: self.paint.element_shaders.len(),
             layer_masks_len: self.paint.layer_masks.len(),
             layer_motion_blurs_len: self.paint.layer_motion_blurs.len(),

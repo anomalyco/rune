@@ -15,6 +15,7 @@ pub(super) mod grid;
 pub(super) mod helpers;
 pub(super) mod inh;
 pub(super) mod keep;
+pub(crate) use keep::cycle::dot_cycle::HostDotCycleDraw;
 pub(super) mod native_view;
 pub(super) mod pixel_snap;
 pub(super) mod quads;

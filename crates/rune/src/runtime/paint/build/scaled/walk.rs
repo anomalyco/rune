@@ -480,7 +480,7 @@ impl RuntimeCore {
                     m, clip, hit_clip, fade, fade_origin, vp, pressed, press_to, loop_value, blur_hole,
                     effect_emitted, cover, scale_motion, scale_lands_at_one: false,
                     snap_rest: None,
-                    next, default_ring, primitive_start, mark, isolate, in_cache, skip_paint,
+                    next, default_ring, primitive_start, mark, isolate, in_cache, skip_paint, in_open_layer: true,
                     loop_vis: false,
                     gliding: false,
                     pos_gliding: false,

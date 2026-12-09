@@ -643,7 +643,7 @@ impl RuntimeCore {
                     draw: p.draw, m, clip, hit_clip, fade, fade_origin, vp, pressed: 0.0, press_to: None,
                     loop_value: None, blur_hole, effect_emitted, cover: None,
                     scale_motion: ScaleMotion::Still, scale_lands_at_one: false, snap_rest: None, next, default_ring: None,
-                    primitive_start, mark: 0, isolate, in_cache, skip_paint, loop_vis: false,
+                    primitive_start, mark: 0, isolate, in_cache, skip_paint, in_open_layer: true, loop_vis: false,
                     gliding: false, pos_gliding: false, unscaled, un_snapped_offset: self.tree.nodes[i].vis.offset != [0.0; 2],
                     turn_index, direct_shape_turn: None, caret: None, video_clock,
                     sel_ranges: &[], mark_ranges: &[],

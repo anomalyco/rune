@@ -118,6 +118,7 @@ impl RuntimeCore {
         )
             .hash(&mut h);
         (
+            self.time_scale.to_bits(),
             self.text.font_smoothing(),
             self.host.page.is_some(),
             self.images.animated_images_paused(),

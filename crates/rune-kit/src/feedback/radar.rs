@@ -5,9 +5,11 @@
 
 use std::sync::OnceLock;
 
-use rune::Cycle;
+use rune::{Cycle, DotCycleDot};
 
 const SPAN: i32 = 5;
+/// Coordinate box side length in local units.
+pub(super) const VIEW: f32 = 16.0;
 /// Dot side and pitch, in a 16-unit box.
 const SIZE: f64 = 2.0;
 const PITCH: f64 = 3.0;
@@ -25,24 +27,14 @@ const FADE: [f64; 13] = [1.0, 0.987, 0.934, 0.812, 0.599, 0.384, 0.238, 0.143, 0
 /// `Spinner::fps(Cycle::DISPLAY_RATE)`.
 pub(super) const DEFAULT_FPS: f32 = rune_motion::AnimRate::DEFAULT_ICON_FPS;
 
-/// One dot in the 16-unit box: where it sits, its opacity under reduced motion (the sweep frozen
-/// a fifth of the way in) and, unless it's the steady centre, its loop.
-pub(super) struct Dot {
-    pub x: f32,
-    pub y: f32,
-    pub size: f32,
-    pub still: f32,
-    pub cycle: Option<Cycle>,
-}
-
-pub(super) fn dots() -> &'static [Dot] {
-    static DOTS: OnceLock<Vec<Dot>> = OnceLock::new();
+pub(super) fn dots() -> &'static [DotCycleDot] {
+    static DOTS: OnceLock<Vec<DotCycleDot>> = OnceLock::new();
     DOTS.get_or_init(layout)
 }
 
 type Stops = Vec<(f64, f64)>;
 
-fn layout() -> Vec<Dot> {
+fn layout() -> Vec<DotCycleDot> {
     let trail = trail();
     let cells: Vec<(i32, i32)> = (0..SPAN * SPAN).map(|i| (i % SPAN - (SPAN - 1) / 2, i / SPAN - (SPAN - 1) / 2)).collect();
     let steady = |c: (i32, i32)| c == (0, 0);
@@ -83,10 +75,11 @@ fn layout() -> Vec<Dot> {
             // The steady centre glows like the fresh trail, so the head stays the brightest dot.
             let level = if steady(c) { trail[0].1 } else { level_at(&shapes[shape], frac(0.22 - at) * 100.0) };
             let still = round(DIM + (1.0 - DIM) * level) as f32;
-            Dot {
+            DotCycleDot {
                 x: round(8.0 + f64::from(c.0) * PITCH - SIZE / 2.0) as f32,
                 y: round(8.0 + f64::from(c.1) * PITCH - SIZE / 2.0) as f32,
                 size: SIZE as f32,
+                radius: (SIZE * 0.24) as f32,
                 still,
                 // Every dot shares one loop on the wall clock, so all spinners on screen stay in
                 // phase (`syncSpinPhase`); a dot lights `at` of the way around.

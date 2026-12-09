@@ -24,6 +24,9 @@ impl RuntimeCore {
         for s in &c.slots {
             s.push_indices(&mut out);
         }
+        for s in &c.dot_cycles {
+            s.push_indices(&mut out);
+        }
         out.sort_unstable();
         out.dedup();
         (c.paint, out)
@@ -42,8 +45,10 @@ impl RuntimeCore {
         let Some((due, _)) = self.motion.loop_wake() else { return false };
         let wall = self.now_clock();
         let keep = &self.paint.keep.cycles;
-        if wall < due || keep.mixed || !keep.icons.is_empty() || keep.generation != self.commit.commits || keep.slots.is_empty()
-            || keep.slots.len() != keep.drawn_loops.len() || self.reduced_motion || self.time_scale <= 0.0
+        if wall < due || keep.mixed || !keep.icons.is_empty() || keep.generation != self.commit.commits
+            || (keep.slots.is_empty() && keep.dot_cycles.is_empty())
+            || keep.slots.len() != keep.drawn_loops.len() || keep.dot_cycles.len() != keep.dot_cycle_count
+            || self.reduced_motion || self.time_scale <= 0.0
             || !self.live_visible() || !self.rests_except_loop() || self.tracing()
             || self.scene.store().running()
             || self.poll_wake_deadline().is_some_and(|d| d <= wall)
@@ -95,7 +100,8 @@ impl RuntimeCore {
         let loops = keep.slots.len() + keep.rotations.len() + keep.slides.iter().map(super::super::slide::Slide::loop_count).sum::<usize>();
         let drawn_loops = keep.drawn_loops.len();
         let has_icons = !keep.icons.is_empty();
-        let has_loops = drawn_loops > 0;
+        let has_dot_cycles = keep.dot_cycle_count > 0;
+        let has_loops = drawn_loops > 0 || !keep.dot_cycles.is_empty();
         let has_track_slots = !keep.track_slots.is_empty();
         let has_live_slots = self.has_live_opacity_slots();
         let has_scroll_slots = !keep.scrolls.is_empty();
@@ -113,10 +119,11 @@ impl RuntimeCore {
             Some("a live value") if has_live && has_live_slots => self.waiting_work_after_live(),
             other => other,
         };
-        debug_assert!(keep.generation != self.commit.commits || loops <= drawn_loops);
+        debug_assert!(keep.generation != self.commit.commits || (loops <= drawn_loops && keep.dot_cycles.len() <= keep.dot_cycle_count));
         let why = if keep.generation != self.commit.commits { "other motion or a commit" }
-            else if !has_loops && !has_icons && !has_tracks && !live_src && !has_scroll { "no loop" }
-            else if has_loops && loops != drawn_loops { self.loop_refusal() }
+            else if !has_loops && !has_dot_cycles && !has_icons && !has_tracks && !live_src && !has_scroll { "no loop" }
+            else if drawn_loops > 0 && loops != drawn_loops { self.loop_refusal() }
+            else if has_dot_cycles && keep.dot_cycles.len() != keep.dot_cycle_count { "a dot cycle it can't step" }
             else if keep.mixed { "other motion or a commit" }
             else if (self.wall_start.is_none() && !virtual_check) || self.reduced_motion || self.time_scale <= 0.0 || !self.live_visible() || self.tracing() { "not live" }
             else if !dt.is_finite() || dt < 0.0 || ((self.animating || !has_icons) && dt > max_dt) { "late" }
@@ -160,6 +167,9 @@ impl RuntimeCore {
             let mut predicted = self.instances.clone();
             for s in &self.paint.keep.cycles.slots {
                 s.apply(s.curve.sample(wall), &mut predicted);
+            }
+            for s in &self.paint.keep.cycles.dot_cycles {
+                s.apply(wall, self.reduced_motion, &mut predicted);
             }
             for (r, &turn) in self.paint.keep.cycles.rotations.iter().zip(&turns) {
                 predicted[r.at].params[0] = turn;
@@ -271,6 +281,7 @@ impl RuntimeCore {
     fn slots_hold(&self) -> bool {
         let c = &self.paint.keep.cycles;
         c.slots.iter().all(|s| s.holds(&self.instances))
+            && c.dot_cycles.iter().all(|s| s.holds(&self.instances))
             && c.rotations.iter().all(|s| self.instances.get(s.at).is_some_and(|q| q.rect == s.rect && q.params[1] == KIND_GLYPH && q.uv == s.uv))
             && c.icons.iter().all(|s| self.instances.get(s.at).is_some_and(|q| q.rect == s.rect && q.params[1] == KIND_GLYPH))
             && c.track_slots.iter().all(|s| s.holds(&self.instances))
@@ -425,6 +436,10 @@ impl RuntimeCore {
             // Every slot, moved or not: what the screen shows is the renderer's to know (a frame
             // that missed its drawable drew nothing), and `arm_loop` redraws only those that
             // differ from what it holds.
+            s.push_indices(patched);
+        }
+        for s in &self.paint.keep.cycles.dot_cycles {
+            s.apply(self.clock, self.reduced_motion, &mut self.instances);
             s.push_indices(patched);
         }
     }

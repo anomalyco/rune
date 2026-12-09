@@ -503,10 +503,12 @@ pub(super) fn submit_and_present_window(
     l.window.pre_present_notify();
     #[cfg(target_os = "macos")]
     {
-        let (draws, scale) = crate::system_material::present_draws(host.app.rt());
-        let (nv_draws, _) = crate::native_view::present_draws(host.app.rt());
+        let rt = host.app.rt();
+        let (draws, scale) = crate::system_material::present_draws(rt);
+        let (nv_draws, _) = crate::native_view::present_draws(rt);
+        let (dc_draws, rt_clock) = (rt.paint.host_dot_cycles(), rt.clock);
         let native = &mut l.native;
-        native.native_views.present(nv_draws, scale, || native.materials.present(draws, scale, || gpu.queue.present(frame)));
+        native.dot_cycles.present(dc_draws, scale, rt_clock, || native.native_views.present(nv_draws, scale, || native.materials.present(draws, scale, || gpu.queue.present(frame))));
     }
     #[cfg(target_os = "windows")]
     if !gpu.forces_whole_frames()
