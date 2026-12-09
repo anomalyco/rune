@@ -222,17 +222,17 @@ impl RuntimeCore {
             };
             resolve_fill(rest_fill)
         };
-        let casts = !n.vis.shadows.is_empty() && native_material.is_none() && wayland_blur_hole.is_none() && windows_blur_hole.is_none() && blur_hole.is_none() && n.material.is_none();
+        let has_shadows = !n.vis.shadows.is_empty() || (n.vis.shadow_outside && !stuck_shadows.1.is_empty());
+        let casts = has_shadows && native_material.is_none() && wayland_blur_hole.is_none() && windows_blur_hole.is_none() && blur_hole.is_none() && (n.material.is_none() || n.vis.shadow_outside);
         let fill_a = if casts { resolved_fill.a } else { 0.0 };
         let solid = casts && fill_a >= 1.0;
-        // A box that paints itself solid hides the middle of its shadows (bands.rs). Dimmed
-        // (`El::dim`), or filled with a translucent colour, it leaves that middle clear, as
-        // CSS clips box-shadow to outside the box: a 6% white button shows the surface
-        // under it, not its own shadows.
+        // A solid box hides the middle of its shadows (bands.rs). Dimmed (`El::dim`), translucent,
+        // or `El::shadow_outside` boxes leave the middle clear like CSS `box-shadow`; plain
+        // unfilled boxes keep the full rect so they can act as shadow-only glows (#596).
         let slant = n.vis.slant;
         let slant_uv = if slant != 0.0 { [slant, 0.0, 0.0, -1.0] } else { [0.0; 4] };
         let opaque = solid && o >= 1.0 && slant == 0.0 && n.vis.gradient.is_none() && n.vis.radial.is_none() && n.vis.surface.is_none();
-        let see_through = casts && fill_a > 0.0 && fill_a < 1.0;
+        let see_through = casts && fill_a < 1.0 && (fill_a > 0.0 || n.vis.shadow_outside);
         let dim_hole = (slant == 0.0 && ((solid && o < 1.0) || see_through)).then(|| crate::system_material::clamp_radius(radii, w, h) * if n.vis_flags.continuous_corners() { -1.0 } else { 1.0 });
         let cast = shadow_paint::Caster {
             rect: [r[0], r[1], w, h], radii, shape: if n.vis_flags.continuous_corners() { radii.map(|v| -v) } else { radii },
@@ -800,3 +800,7 @@ mod group_paint_tests;
 #[cfg(test)]
 #[path = "slant_tests.rs"]
 mod slant_tests;
+
+#[cfg(test)]
+#[path = "shadow_outside_tests.rs"]
+mod shadow_outside_tests;
