@@ -527,13 +527,25 @@ mod tests {
 
             // Failing item returns E_FAIL and invokes on_error once.
             let q1 = FORMATETC { lindex: 1, ..q0 };
-            let err = data.GetData(&q1).expect_err("failing promise must error");
+            let err = match data.GetData(&q1) {
+                Err(err) => err,
+                Ok(mut stg) => {
+                    ReleaseStgMedium(&mut stg);
+                    panic!("failing promise must error");
+                }
+            };
             assert_eq!(err.code(), E_FAIL);
             assert_eq!(err_count.load(Ordering::SeqCst), 1);
 
             // Out-of-range lindex returns DV_E_LINDEX.
             let q_oob = FORMATETC { lindex: 2, ..q0 };
-            let err_oob = data.GetData(&q_oob).expect_err("oob lindex must error");
+            let err_oob = match data.GetData(&q_oob) {
+                Err(err) => err,
+                Ok(mut stg) => {
+                    ReleaseStgMedium(&mut stg);
+                    panic!("oob lindex must error");
+                }
+            };
             assert_eq!(err_oob.code(), DV_E_LINDEX);
 
             async_cap.EndOperation(S_OK, None, 0).expect("EndOperation");
