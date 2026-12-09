@@ -153,9 +153,9 @@ impl NodeShape {
 }
 
 const PAD: [f32; 2] = [28.0, 16.0];
-const GLYPH: f32 = 32.0;
+pub(super) const GLYPH: f32 = 32.0;
 /// How far a stacked shape's back copies sit up and to the right.
-const STACK: f32 = 5.0;
+pub(super) const STACK: f32 = 5.0;
 
 pub(crate) fn node_size(shape: NodeShape, t: [f32; 2]) -> [f32; 2] {
     let [w, h] = [t[0] + PAD[0], (t[1] + PAD[1]).max(36.0)];
@@ -432,6 +432,7 @@ pub(crate) fn draw(
     let (x0, y0, x1, y1) = bounds(ctr, size);
     let h = size[1];
     let line = |c: &mut Canvas, pts: Vec<[f32; 2]>| c.stroke(pts, false, 1.0, border);
+    let curve = || paint.analytic_fills.then(|| super::curves::node_fill(shape, ctr, size)).flatten();
     let mut at = ctr;
     match shape {
         S::Text => {}
@@ -447,10 +448,11 @@ pub(crate) fn draw(
             c.stroke(brace(x0 + 6.0, y0 + 2.0, y1 - 2.0, -1.0), false, 1.25, border);
             c.stroke(brace(x1 - 6.0, y0 + 2.0, y1 - 2.0, 1.0), false, 1.25, border);
         }
-        S::FilledCircle | S::Fork => c.fill(outline(shape, ctr, size), paint.line),
+        S::FilledCircle | S::Fork => c.fill_with_path(outline(shape, ctr, size), curve(), paint.line),
         S::FramedCircle => {
-            c.shape(outline(shape, ctr, size), fill, paint.line, 1.5);
-            c.fill(ellipse(ctr, 5.5, 5.5), paint.line);
+            c.shape_with_path(outline(shape, ctr, size), curve(), fill, paint.line, 1.5);
+            let dot = paint.analytic_fills.then(|| super::curves::ellipse(ctr, 5.5, 5.5));
+            c.fill_with_path(ellipse(ctr, 5.5, 5.5), dot, paint.line);
         }
         S::Hourglass => {
             let (g0, gy0, g1, gy1) = glyph_box(ctr, size);
@@ -461,7 +463,7 @@ pub(crate) fn draw(
         S::Bolt => {
             let (g0, gy0, _, _) = glyph_box(ctr, size);
             let p = |x: f32, y: f32| [g0 + x * GLYPH, gy0 + y * GLYPH];
-            c.shape(vec![p(0.6, 0.0), p(0.15, 0.58), p(0.45, 0.58), p(0.35, 1.0), p(0.85, 0.4), p(0.55, 0.4), p(0.75, 0.0)], fill, border, 1.0);
+            c.shape_with_path(vec![p(0.6, 0.0), p(0.15, 0.58), p(0.45, 0.58), p(0.35, 1.0), p(0.85, 0.4), p(0.55, 0.4), p(0.75, 0.0)], curve(), fill, border, 1.0);
             at[1] = gy0 + GLYPH + 6.0 + label.size[1] / 2.0;
         }
         S::Documents => {
@@ -475,17 +477,19 @@ pub(crate) fn draw(
         S::StackedRect => {
             for k in [2.0, 1.0] {
                 let d = k * STACK;
-                c.shape(rect(x0 + d, y0 + 2.0 * STACK - d, x1 - 2.0 * STACK + d, y1 - d), fill, border, 1.0);
+                let (rx0, ry0, rx1, ry1) = (x0 + d, y0 + 2.0 * STACK - d, x1 - 2.0 * STACK + d, y1 - d);
+                let back = paint.analytic_fills.then(|| super::curves::rounded_rect([rx0, ry0], rx1 - rx0, ry1 - ry0, 0.0));
+                c.shape_with_path(rect(rx0, ry0, rx1, ry1), back, fill, border, 1.0);
             }
-            c.shape(outline(shape, ctr, size), fill, border, 1.0);
+            c.shape_with_path(outline(shape, ctr, size), curve(), fill, border, 1.0);
             at = [ctr[0] - STACK, ctr[1] + STACK];
         }
         S::Note => {
-            c.shape(outline(shape, ctr, size), paint.note_fill, paint.note_border, 1.0);
+            c.shape_with_path(outline(shape, ctr, size), curve(), paint.note_fill, paint.note_border, 1.0);
             c.stroke(vec![[x1 - 10.0, y0], [x1 - 10.0, y0 + 10.0], [x1, y0 + 10.0]], false, 1.0, paint.note_border);
         }
         _ => {
-            c.shape(outline(shape, ctr, size), fill, border, 1.0);
+            c.shape_with_path(outline(shape, ctr, size), curve(), fill, border, 1.0);
             match shape {
                 S::Subroutine => {
                     line(c, vec![[x0 + 8.0, y0], [x0 + 8.0, y1]]);
@@ -495,17 +499,23 @@ pub(crate) fn draw(
                 // label sits in the body under it.
                 S::Cylinder => {
                     let ry = rim(size[0]);
-                    c.shape(ellipse([ctr[0], y0 + ry], size[0] / 2.0, ry), lid(fill, paint), border, 1.0);
+                    let top = [ctr[0], y0 + ry];
+                    let cap = paint.analytic_fills.then(|| super::curves::ellipse(top, size[0] / 2.0, ry));
+                    c.shape_with_path(ellipse(top, size[0] / 2.0, ry), cap, lid(fill, paint), border, 1.0);
                     at[1] += ry / 2.0;
                 }
                 S::LinedCylinder => {
                     let ry = rim(size[0]);
-                    c.shape(ellipse([ctr[0], y0 + ry], size[0] / 2.0, ry), lid(fill, paint), border, 1.0);
+                    let top = [ctr[0], y0 + ry];
+                    let cap = paint.analytic_fills.then(|| super::curves::ellipse(top, size[0] / 2.0, ry));
+                    c.shape_with_path(ellipse(top, size[0] / 2.0, ry), cap, lid(fill, paint), border, 1.0);
                     line(c, arc([ctr[0], y0 + ry + LINED], size[0] / 2.0, ry, 0.0, 180.0, 24));
                     at[1] += (ry + LINED) / 2.0;
                 }
                 S::HCylinder => {
-                    c.shape(ellipse([x1 - 8.0, ctr[1]], 8.0, h / 2.0), lid(fill, paint), border, 1.0);
+                    let end = [x1 - 8.0, ctr[1]];
+                    let cap = paint.analytic_fills.then(|| super::curves::ellipse(end, 8.0, h / 2.0));
+                    c.shape_with_path(ellipse(end, 8.0, h / 2.0), cap, lid(fill, paint), border, 1.0);
                     at[0] -= 4.0;
                 }
                 S::DoubleCircle => c.stroke(ellipse(ctr, size[0] / 2.0 - 5.0, size[1] / 2.0 - 5.0), true, 1.0, border),

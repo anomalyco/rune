@@ -474,6 +474,12 @@ impl super::Shape {
                 color: *color,
                 anti_alias: *anti_alias,
             },
+            super::Op::FillDiagram { spec, offset, color, budget } => super::Op::FillDiagram {
+                spec: spec.rotated(radians, [pivot[0] - offset[0], pivot[1] - offset[1]]),
+                offset: *offset,
+                color: *color,
+                budget: budget.clone(),
+            },
             super::Op::Rect { rect, radii, color } => super::Op::Fill {
                 points: rounded_rect_points(*rect, *radii).into_iter().map(rot).collect(),
                 color: *color,

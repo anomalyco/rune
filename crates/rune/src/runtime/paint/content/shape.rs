@@ -215,7 +215,7 @@ impl RuntimeCore {
             let shape_start = self.instances.len() as u32;
             let had_overlaps = resolved.as_deref().is_some_and(crate::Shape::overlaps);
             if let Some(shape) = resolved.as_deref() {
-                shape_patch::emit_shape_instances(&mut self.instances, shape, &emit, s, srgb);
+                shape_patch::emit_shape_instances(&mut self.instances, shape, &emit, s, srgb, Some(&mut self.text.atlas.outlines));
             }
             if is_versioned {
                 self.paint.fast.pending_shape_slot = Some(shape_patch::PendingShapeSlot {

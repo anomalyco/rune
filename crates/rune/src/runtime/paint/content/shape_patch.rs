@@ -153,6 +153,7 @@ pub(in crate::runtime::paint) fn emit_shape_instances(
     a: &ShapeEmitArgs,
     s: f32,
     srgb: bool,
+    outlines: Option<&mut crate::text::outline::OutlineStore>,
 ) {
     let (w, h) = ((a.r[2] - a.r[0]).max(0.0), (a.r[3] - a.r[1]).max(0.0));
     let (w_exact, h_exact) = ((a.r_exact[2] - a.r_exact[0]).max(0.0), (a.r_exact[3] - a.r_exact[1]).max(0.0));
@@ -191,11 +192,11 @@ pub(in crate::runtime::paint) fn emit_shape_instances(
     };
     if let Some(t) = a.trim {
         let end = t.x + (t.y - t.x) * a.draw;
-        push_shape(out, &shape.trimmed(t.x, end), origin, k, k_px, stroke_k_px, rect_snap, a.direct_turn, a.o, srgb, a.clip, a.fade);
+        push_shape(out, &shape.trimmed(t.x, end), origin, k, k_px, stroke_k_px, rect_snap, a.direct_turn, a.o, srgb, a.clip, a.fade, outlines);
     } else if a.draw < 1.0 {
-        push_shape(out, &shape.drawn(a.draw), origin, k, k_px, stroke_k_px, rect_snap, a.direct_turn, a.o, srgb, a.clip, a.fade);
+        push_shape(out, &shape.drawn(a.draw), origin, k, k_px, stroke_k_px, rect_snap, a.direct_turn, a.o, srgb, a.clip, a.fade, outlines);
     } else {
-        push_shape(out, shape, origin, k, k_px, stroke_k_px, rect_snap, a.direct_turn, a.o, srgb, a.clip, a.fade);
+        push_shape(out, shape, origin, k, k_px, stroke_k_px, rect_snap, a.direct_turn, a.o, srgb, a.clip, a.fade, outlines);
     }
 }
 
@@ -450,9 +451,16 @@ impl RuntimeCore {
             }
             let scratch_start = scratch.len();
             if let Some(shape) = new_shape.as_deref() {
-                emit_shape_instances(&mut scratch, shape, &slot.emit, s, srgb);
+                emit_shape_instances(&mut scratch, shape, &slot.emit, s, srgb, Some(&mut self.text.atlas.outlines));
             }
             let scratch_end = scratch.len();
+            if scratch[scratch_start..scratch_end]
+                .iter()
+                .any(|q| q.params[1] == crate::render::KIND_GLYPH && q.radii[3] > 0.0)
+            {
+                ok = false;
+                break;
+            }
             let old_len = abs_end - abs_start;
             let new_len = scratch_end - scratch_start;
             if new_len != old_len {

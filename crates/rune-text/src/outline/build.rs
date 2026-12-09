@@ -8,10 +8,11 @@
 //! radius and the shader applies `r` per pixel. A connector is a line between two moved copies of
 //! one point, owned by a single band.
 
+use rune_core::shape::{PathBudget, PathFallbackReason};
 use zeno::Command;
 
 /// A flat quadratic: x0, y0, cx, cy, x1, y1.
-type Quad = [f64; 6];
+pub(super) type Quad = [f64; 6];
 
 /// Pieces per band the bands aim for.
 const TARGET_PER_BAND: usize = 10;
@@ -22,12 +23,29 @@ pub(crate) const SORT_MIN: usize = 4;
 pub(crate) const CONNECTOR: u32 = 1 << 8;
 
 /// A built record, positions relative to its own first texel.
+#[derive(Clone, Debug)]
 pub(crate) struct Built {
     pub texels: Vec<[u32; 4]>,
     /// Ink box in font units before dilation: x0, y0, x1, y1 (y up).
     pub bbox: [f32; 4],
     /// Font units per em.
     pub upem: f32,
+}
+
+/// Band, curve and texel counts verified when building a bounded diagram outline record.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DiagramBuildStats {
+    pub band_count: u32,
+    pub total_curves: usize,
+    pub max_curves_in_band: usize,
+    pub texel_count: usize,
+}
+
+/// A built bounded diagram record paired with its verified [`DiagramBuildStats`].
+#[derive(Clone, Debug)]
+pub(crate) struct BoundedBuilt {
+    pub built: Built,
+    pub stats: DiagramBuildStats,
 }
 
 /// Builds `commands` (y up, `unit` font units each) leaning `skew` (tan of the oblique angle),
@@ -107,10 +125,45 @@ fn contours(commands: impl Iterator<Item = Command>, unit: f64, skew: f64) -> Ve
 /// A cubic as quadratics, as many as keep the error under `TOLERANCE` font units.
 fn cubic_quads(p: [[f64; 2]; 4], out: &mut Vec<Quad>) {
     const TOLERANCE: f64 = 0.1;
+    let err = cubic_quad_error(p);
+    let n = ((err / TOLERANCE).cbrt().ceil() as usize).clamp(1, 16);
+    cubic_quads_step(p, n, out);
+}
+
+fn cubic_quad_error(p: [[f64; 2]; 4]) -> f64 {
     // The error of one quadratic is √3/36 of the third difference.
     let d = [p[3][0] - 3.0 * p[2][0] + 3.0 * p[1][0] - p[0][0], p[3][1] - 3.0 * p[2][1] + 3.0 * p[1][1] - p[0][1]];
-    let err = (d[0] * d[0] + d[1] * d[1]).sqrt() * 3f64.sqrt() / 36.0;
-    let n = ((err / TOLERANCE).cbrt().ceil() as usize).clamp(1, 16);
+    (d[0] * d[0] + d[1] * d[1]).sqrt() * 3f64.sqrt() / 36.0
+}
+
+fn cubic_quads_bounded(
+    p: [[f64; 2]; 4],
+    tolerance: f64,
+    max_raw: usize,
+    raw_total: &mut usize,
+    out: &mut Vec<Quad>,
+) -> Result<(), PathFallbackReason> {
+    let err = cubic_quad_error(p);
+    if !err.is_finite() {
+        return Err(PathFallbackReason::NonFiniteGeometry);
+    }
+    let needed = (err / tolerance).cbrt().ceil();
+    if !needed.is_finite() {
+        return Err(PathFallbackReason::NonFiniteGeometry);
+    }
+    if needed > max_raw as f64 {
+        return Err(PathFallbackReason::TotalCurveBudgetExceeded);
+    }
+    let n = (needed as usize).max(1);
+    if raw_total.saturating_add(n) > max_raw {
+        return Err(PathFallbackReason::TotalCurveBudgetExceeded);
+    }
+    *raw_total += n;
+    cubic_quads_step(p, n, out);
+    Ok(())
+}
+
+fn cubic_quads_step(p: [[f64; 2]; 4], n: usize, out: &mut Vec<Quad>) {
     let at = |t: f64| {
         let u = 1.0 - t;
         let w = [u * u * u, 3.0 * u * u * t, 3.0 * u * t * t, t * t * t];
@@ -279,4 +332,249 @@ fn bands(elements: &[Element], y0: f64, y1: f64) -> Vec<[u32; 4]> {
         }
     }
     texels
+}
+/// Builds a strictly closed, non-self-intersecting, budget-bounded quadratic outline record from
+/// y-up `zeno::Command`s for opt-in monochrome solid diagram fills.
+///
+/// Unlike font glyph [`build`], open contours are rejected rather than implicitly closed,
+/// CoreGraphics dilation connectors are omitted (`radius == 0`), cubic error is bounded by
+/// `tolerance` without silent truncation, every row band is capped at
+/// `budget.max_curves_per_band`, and record texel length is capped at
+/// `budget.effective_max_record_texels()` (`<= u16::MAX`).
+pub(crate) fn build_bounded_closed(
+    commands: impl Iterator<Item = Command>,
+    tolerance: f64,
+    budget: &PathBudget,
+) -> Result<BoundedBuilt, PathFallbackReason> {
+    if !tolerance.is_finite() || tolerance <= 0.0 {
+        return Err(PathFallbackReason::NonFiniteGeometry);
+    }
+    let max_raw = budget.max_total_curves.saturating_mul(4).max(16);
+    let contours = contours_bounded(commands, tolerance, max_raw)?;
+    let area = signed_area(&contours);
+    if !area.is_finite() {
+        return Err(PathFallbackReason::NonFiniteGeometry);
+    }
+    let contours = if area < 0.0 { reverse(contours) } else { contours };
+
+    let neutral = code(0, 0) | (code(0, 0) << 4);
+    let mut elements = Vec::new();
+    let mut split = Vec::with_capacity(3);
+    for contour in &contours {
+        for q in contour {
+            if q[0] == q[2] && q[0] == q[4] && q[1] == q[3] && q[1] == q[5] {
+                continue;
+            }
+            split.clear();
+            monotone(q, &mut split);
+            for &s in &split {
+                if s[1] != s[3] || s[1] != s[5] {
+                    if elements.len() >= budget.max_total_curves {
+                        return Err(PathFallbackReason::TotalCurveBudgetExceeded);
+                    }
+                    elements.push(Element { q: s, code: neutral });
+                }
+            }
+        }
+    }
+    if elements.is_empty() {
+        return Err(PathFallbackReason::EmptyPath);
+    }
+    let bbox = elements.iter().fold([f64::MAX, f64::MAX, f64::MIN, f64::MIN], |b, e| {
+        let q = e.q;
+        [
+            b[0].min(q[0]).min(q[2]).min(q[4]),
+            b[1].min(q[1]).min(q[3]).min(q[5]),
+            b[2].max(q[0]).max(q[2]).max(q[4]),
+            b[3].max(q[1]).max(q[3]).max(q[5]),
+        ]
+    });
+    if !bbox.iter().all(|v| v.is_finite()) {
+        return Err(PathFallbackReason::NonFiniteGeometry);
+    }
+    let bbox_f32 = bbox.map(|v| v as f32);
+    if !bbox_f32.iter().all(|v| v.is_finite()) {
+        return Err(PathFallbackReason::NonFiniteGeometry);
+    }
+    if bbox[2] <= bbox[0] || bbox[3] <= bbox[1] || bbox_f32[2] <= bbox_f32[0] || bbox_f32[3] <= bbox_f32[1] {
+        return Err(PathFallbackReason::EmptyPath);
+    }
+    let (r, inv_h, mut buckets, max_curves_in_band, texel_count) =
+        bin_bands_bounded(&elements, bbox[1], bbox[3], budget)?;
+    if super::diagram::has_self_intersection(&contours) {
+        return Err(PathFallbackReason::SelfIntersecting);
+    }
+    if area.abs() <= 1.0e-9 {
+        return Err(PathFallbackReason::EmptyPath);
+    }
+    let f = |v: f64| (v as f32).to_bits();
+    let mut texels = Vec::with_capacity(texel_count);
+    texels.push([1, r as u32, f(bbox[1]), (inv_h as f32).to_bits()]);
+    texels.resize(1 + r, [0; 4]);
+    for (b, bucket) in buckets.iter_mut().enumerate() {
+        if bucket.len() > SORT_MIN {
+            bucket.sort_by(|&a, &c| elements[c].x_max().total_cmp(&elements[a].x_max()));
+        }
+        texels[1 + b] = [texels.len() as u32, bucket.len() as u32, 0, 0];
+        for &k in bucket.iter() {
+            let e = &elements[k];
+            texels.push([f(e.q[0]), f(e.q[1]), f(e.q[2]), f(e.q[3])]);
+            texels.push([f(e.q[4]), f(e.q[5]), e.code, f(e.x_max())]);
+        }
+    }
+    debug_assert_eq!(texels.len(), texel_count);
+    debug_assert!(u16::try_from(texels.len()).is_ok());
+    Ok(BoundedBuilt {
+        built: Built { texels, bbox: bbox_f32, upem: 0.0 },
+        stats: DiagramBuildStats {
+            band_count: r as u32,
+            total_curves: elements.len(),
+            max_curves_in_band,
+            texel_count,
+        },
+    })
+}
+
+fn finite_point(v: zeno::Point) -> Result<[f64; 2], PathFallbackReason> {
+    if v.x.is_finite() && v.y.is_finite() {
+        Ok([f64::from(v.x), f64::from(v.y)])
+    } else {
+        Err(PathFallbackReason::NonFiniteGeometry)
+    }
+}
+
+fn contours_bounded(
+    commands: impl Iterator<Item = Command>,
+    tolerance: f64,
+    max_raw: usize,
+) -> Result<Vec<Vec<Quad>>, PathFallbackReason> {
+    let mut out: Vec<Vec<Quad>> = Vec::new();
+    let (mut cur, mut start, mut open, mut has_seg) = ([0.0; 2], [0.0; 2], false, false);
+    let mut raw_total = 0usize;
+    let push_line = |out: &mut [Vec<Quad>], raw: &mut usize, a: [f64; 2], b: [f64; 2]| -> Result<(), PathFallbackReason> {
+        if a == b {
+            return Ok(());
+        }
+        if *raw >= max_raw {
+            return Err(PathFallbackReason::TotalCurveBudgetExceeded);
+        }
+        *raw += 1;
+        if let Some(c) = out.last_mut() {
+            c.push([a[0], a[1], (a[0] + b[0]) * 0.5, (a[1] + b[1]) * 0.5, b[0], b[1]]);
+        }
+        Ok(())
+    };
+    for command in commands {
+        match command {
+            Command::MoveTo(a) => {
+                if open && has_seg {
+                    return Err(PathFallbackReason::OpenContour);
+                }
+                let a = finite_point(a)?;
+                if !open {
+                    out.push(Vec::new());
+                }
+                (cur, start, open, has_seg) = (a, a, true, false);
+            }
+            Command::LineTo(a) => {
+                if !open {
+                    return Err(PathFallbackReason::OpenContour);
+                }
+                let a = finite_point(a)?;
+                has_seg = true;
+                push_line(&mut out, &mut raw_total, cur, a)?;
+                cur = a;
+            }
+            Command::QuadTo(c1, a) => {
+                if !open {
+                    return Err(PathFallbackReason::OpenContour);
+                }
+                let (c1, a) = (finite_point(c1)?, finite_point(a)?);
+                has_seg = true;
+                if a != cur || c1 != cur {
+                    if raw_total >= max_raw {
+                        return Err(PathFallbackReason::TotalCurveBudgetExceeded);
+                    }
+                    raw_total += 1;
+                    if let Some(c) = out.last_mut() {
+                        c.push([cur[0], cur[1], c1[0], c1[1], a[0], a[1]]);
+                    }
+                }
+                cur = a;
+            }
+            Command::CurveTo(c1, c2, a) => {
+                if !open {
+                    return Err(PathFallbackReason::OpenContour);
+                }
+                let (c1, c2, a) = (finite_point(c1)?, finite_point(c2)?, finite_point(a)?);
+                has_seg = true;
+                if (a != cur || c1 != cur || c2 != cur)
+                    && let Some(c) = out.last_mut()
+                {
+                    cubic_quads_bounded([cur, c1, c2, a], tolerance, max_raw, &mut raw_total, c)?;
+                }
+                cur = a;
+            }
+            Command::Close => {
+                if open && has_seg {
+                    push_line(&mut out, &mut raw_total, cur, start)?;
+                }
+                (cur, open, has_seg) = (start, false, false);
+            }
+        }
+    }
+    if open && has_seg {
+        return Err(PathFallbackReason::OpenContour);
+    }
+    out.retain(|c| !c.is_empty());
+    if out.is_empty() {
+        return Err(PathFallbackReason::EmptyPath);
+    }
+    Ok(out)
+}
+
+#[allow(clippy::type_complexity)]
+fn bin_bands_bounded(
+    elements: &[Element],
+    y0: f64,
+    y1: f64,
+    budget: &PathBudget,
+) -> Result<(usize, f64, Vec<Vec<usize>>, usize, usize), PathFallbackReason> {
+    if budget.max_curves_per_band == 0 {
+        return Err(PathFallbackReason::BandCurveBudgetExceeded);
+    }
+    let n = elements.len();
+    let r = if n <= TARGET_PER_BAND { 1 } else { n.div_ceil(TARGET_PER_BAND).min(MAX_BANDS) };
+    let raw_inv_h = if r > 1 && y1 > y0 { r as f64 / (y1 - y0) } else { 0.0 };
+    let (r, inv_h) = if raw_inv_h == 0.0 || !raw_inv_h.is_finite() || !(raw_inv_h as f32).is_finite() {
+        (1, 0.0)
+    } else {
+        (r, raw_inv_h)
+    };
+    let band = |y: f64| {
+        if r == 1 {
+            0
+        } else {
+            (((y - y0) * inv_h).floor().max(0.0) as usize).min(r - 1)
+        }
+    };
+    let mut buckets: Vec<Vec<usize>> = vec![Vec::new(); r];
+    let mut max_in_band = 0usize;
+    let mut total_refs = 0usize;
+    for (k, e) in elements.iter().enumerate() {
+        let (lo, hi) = e.y_range();
+        for bucket in &mut buckets[band(lo)..=band(hi)] {
+            if bucket.len() >= budget.max_curves_per_band {
+                return Err(PathFallbackReason::BandCurveBudgetExceeded);
+            }
+            bucket.push(k);
+            max_in_band = max_in_band.max(bucket.len());
+            total_refs += 1;
+        }
+    }
+    let texel_count = 1usize.saturating_add(r).saturating_add(total_refs.saturating_mul(2));
+    if texel_count > budget.effective_max_record_texels() {
+        return Err(PathFallbackReason::RecordOffsetOverflow);
+    }
+    Ok((r, inv_h, buckets, max_in_band, texel_count))
 }

@@ -11,12 +11,18 @@
 //! it once.
 
 mod area;
+mod diagram;
 mod gradient;
 mod planar;
 mod svg_path;
 mod triangulate;
 
 pub use area::Area;
+pub use diagram::{
+    DEFAULT_DIAGRAM_PATH_TOLERANCE, DiagramPaintKind, DiagramPathKey, DiagramPathSpec,
+    DiagramPathTransform, MAX_RECORD_OFFSET_TEXELS, PathBackendChoice, PathBudget, PathCommand,
+    PathFallbackReason,
+};
 pub use gradient::{Gradient, GradientKind, RadialRadius, rounded_rect_points};
 #[doc(hidden)]
 pub use svg_path::{SvgPathSink, parse_svg_path};
@@ -83,6 +89,12 @@ pub enum Op {
         area: Area,
         color: Color,
         anti_alias: bool,
+    },
+    FillDiagram {
+        spec: DiagramPathSpec,
+        offset: [f32; 2],
+        color: Color,
+        budget: Option<Box<PathBudget>>,
     },
     Rect {
         rect: [f32; 4],
@@ -441,6 +453,7 @@ impl Shape {
             Op::Fill { .. }
             | Op::FillCompound { .. }
             | Op::FillArea { .. }
+            | Op::FillDiagram { .. }
             | Op::Rect { .. }
             | Op::Tris { .. }
             | Op::FillGradient { .. }
@@ -526,6 +539,17 @@ impl Shape {
                             area: area.clone(),
                             color: Color { a: color.a * a, ..*color },
                             anti_alias: *anti_alias,
+                        });
+                    }
+                }
+                Op::FillDiagram { spec, offset, color, budget } => {
+                    let a = fill_fade(total, done, at, t);
+                    if a > 0.0 {
+                        ops.push(Op::FillDiagram {
+                            spec: spec.clone(),
+                            offset: *offset,
+                            color: Color { a: color.a * a, ..*color },
+                            budget: budget.clone(),
                         });
                     }
                 }
