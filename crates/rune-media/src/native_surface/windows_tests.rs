@@ -33,13 +33,13 @@ impl Drop for ProducerTexture {
     }
 }
 
-struct ProducerFence {
+struct TestSharedFence {
     name: String,
     fence: ID3D12Fence,
     handle: HANDLE,
 }
 
-impl Drop for ProducerFence {
+impl Drop for TestSharedFence {
     fn drop(&mut self) {
         // SAFETY: `handle` was created by `CreateSharedHandle` and is owned uniquely here.
         unsafe { CloseHandle(self.handle) }.ok();
@@ -84,7 +84,7 @@ fn make_shared_texture(device: &wgpu::Device, prefix: &str, width: u32, height: 
     ProducerTexture { name, size: [width, height], _resource: resource, handle }
 }
 
-fn make_shared_fence(device: &wgpu::Device, prefix: &str) -> ProducerFence {
+fn make_shared_fence(device: &wgpu::Device, prefix: &str) -> TestSharedFence {
     // SAFETY: borrows the raw DX12 device to create a shared fence for testing.
     let hal = unsafe { device.as_hal::<Dx12>() }.expect("DX12 backend");
     let raw = hal.raw_device();
@@ -94,7 +94,7 @@ fn make_shared_fence(device: &wgpu::Device, prefix: &str) -> ProducerFence {
     // SAFETY: creates a named shared NT handle for the live fence.
     let handle = unsafe { raw.CreateSharedHandle(&fence, None, GENERIC_ALL.0, &HSTRING::from(&name)) }
         .expect("CreateSharedHandle fence");
-    ProducerFence { name, fence, handle }
+    TestSharedFence { name, fence, handle }
 }
 
 fn wait_zero(gpu: &Gpu, counter: &std::sync::atomic::AtomicUsize, label: &str) {

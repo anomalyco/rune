@@ -574,11 +574,10 @@ impl<S: 'static> Frame<'_, S> {
     ///     }
     /// }
     /// ```
-    pub fn surface_texture(
-        &mut self,
-        surface: &crate::NativeSurface,
-    ) -> Result<Option<crate::native_surface::ImportedSurface>, String> {
-        self.ui.surface_texture(self.device, self.queue, surface)
+    pub fn surface_texture(&mut self, surface: &crate::NativeSurface) -> Result<Option<crate::native_surface::ImportedSurface>, String> {
+        let imported = self.ui.surface_texture(self.device, self.queue, surface)?;
+        if let Some(s) = &imported { drop(s.encode_wait(self.encoder)); }
+        Ok(imported)
     }
 
     /// Every effect slot of this frame paints what it painted in the last: with

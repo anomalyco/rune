@@ -7,6 +7,7 @@ mod external_texture_tests;
 mod frame;
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod frame_tests;
+mod imported;
 mod importer;
 
 pub use external_texture::{
@@ -80,6 +81,7 @@ impl SurfaceRenderer {
     pub fn draw_format(&self, _: &mut wgpu::RenderPass<'_>, _: usize, _: wgpu::TextureFormat) { match self.0 {} }
     #[doc(hidden)]
     pub fn draw_blended(&self, _: &mut wgpu::RenderPass<'_>, _: usize, _: wgpu::TextureFormat, _: Blend) { match self.0 {} }
+    pub fn encode_waits(&self, _: &mut wgpu::CommandEncoder) { match self.0 {} }
     pub fn submit(&self, _: &wgpu::Queue, _: wgpu::CommandEncoder) -> wgpu::SubmissionIndex { match self.0 {} }
 }
 
@@ -118,6 +120,8 @@ pub struct Building {
 #[cfg(any(not(target_arch = "wasm32"), feature = "web-video"))]
 struct Prepared {
     drawn: std::sync::atomic::AtomicBool,
+    #[cfg(target_os = "macos")]
+    wait_encoded: std::sync::atomic::AtomicBool,
     before: u32,
     bind: wgpu::BindGroup,
     uniform: wgpu::Buffer,
@@ -727,4 +731,45 @@ fn texture_entry(binding: u32) -> wgpu::BindGroupLayoutEntry {
         },
         count: None,
     }
+}
+
+/// Whether `device` can allocate `R16Unorm` / `Rg16Unorm` textures for 10-bit P010 planes.
+pub(super) fn supports_16bit_unorm(device: &wgpu::Device) -> bool {
+    if device.features().contains(wgpu::Features::TEXTURE_FORMAT_16BIT_NORM) {
+        return true;
+    }
+    #[cfg(all(target_vendor = "apple", feature = "metal-backend"))]
+    if rune_gpu::metal::raw_device(device).is_some() {
+        return true;
+    }
+    false
+}
+
+pub(super) fn upload(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    width: u32,
+    height: u32,
+    format: wgpu::TextureFormat,
+    bytes: &[u8],
+) -> wgpu::Texture {
+    let mut desc = descriptor(width, height, format);
+    desc.usage |= wgpu::TextureUsages::COPY_DST;
+    let texture = device.create_texture(&desc);
+    queue.write_texture(
+        wgpu::TexelCopyTextureInfo {
+            texture: &texture,
+            mip_level: 0,
+            origin: wgpu::Origin3d::ZERO,
+            aspect: wgpu::TextureAspect::All,
+        },
+        bytes,
+        wgpu::TexelCopyBufferLayout {
+            offset: 0,
+            bytes_per_row: Some(width * format.block_copy_size(None).unwrap()),
+            rows_per_image: None,
+        },
+        desc.size,
+    );
+    texture
 }

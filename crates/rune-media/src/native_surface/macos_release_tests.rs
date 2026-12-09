@@ -231,7 +231,12 @@ fn assert_rendered_release_after_gpu(gpu: Gpu) {
         .on_release(move || {
             seen_cb.store(planes_counter.load(Ordering::SeqCst), Ordering::SeqCst);
         });
-    let textures = direct_importer.import(&nv12, Format::Nv12Video, [16, 16]).expect("import nv12");
+    let fence::ImportStep::Ready(textures) = direct_importer
+        .import(&gpu.queue, &nv12, Format::Nv12Video, [16, 16])
+        .expect("import nv12")
+    else {
+        panic!("unfenced nv12 buffer must import immediately");
+    };
     assert_eq!(direct_importer.live_planes.load(Ordering::SeqCst), 2);
     drop(nv12);
     assert_eq!(seen_planes.load(Ordering::SeqCst), usize::MAX, "GPU plane owners must keep buffer live");

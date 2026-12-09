@@ -12,6 +12,7 @@
 //! instead. A frame replaced before it was drawn is never read and its callback is dropped
 //! without running: the next frame's covers it.
 
+mod acquire;
 mod post;
 mod vulkan;
 
@@ -214,6 +215,7 @@ impl DmabufState {
 pub struct Dmabuf {
     buffer: Arc<DmabufBuffer>,
     state: Arc<DmabufState>,
+    acquire: Option<super::fence::SyncFileFence>,
     color: ColorInfo,
     full_range: bool,
 }
@@ -227,9 +229,28 @@ impl Dmabuf {
                 release: Mutex::new(Release::Unasked),
                 copies: Mutex::new(Vec::new()),
             }),
+            acquire: None,
             color,
             full_range: false,
         }
+    }
+
+    /// Waits on a Linux `sync_file` fd before copying this dmabuf (GPU wait when
+    /// `VK_KHR_external_semaphore_fd` is enabled; off-UI-thread `poll` fallback otherwise).
+    pub fn acquire_fence(mut self, fd: OwnedFd) -> Self {
+        self.acquire = Some(super::fence::SyncFileFence::new(fd));
+        self
+    }
+
+    /// Attaches a [`ProducerFence`], replacing any previously attached fence.
+    pub fn with_producer_fence(mut self, fence: ProducerFence) -> Self {
+        self.acquire = Some(fence.into_sync_file());
+        self
+    }
+
+    /// Whether this dmabuf carries a producer acquire fence.
+    pub fn has_producer_fence(&self) -> bool {
+        self.acquire.is_some()
     }
 
     /// Overrides the frame's [`ColorInfo`] (matrix, transfer, gamut).
@@ -335,7 +356,7 @@ pub(crate) fn import(
     frame: &Dmabuf,
     max_texture_dimension_2d: u32,
     batch: bool,
-) -> Result<([wgpu::Texture; 2], bool), String> {
+) -> Result<fence::ImportStep<([wgpu::Texture; 2], bool)>, String> {
     let result = if frame.size().iter().any(|v| *v > max_texture_dimension_2d) {
         Err("video dimensions exceed this GPU device's texture limit".into())
     } else {
@@ -378,6 +399,7 @@ pub(crate) struct Importer {
     device: wgpu::Device,
     queue_family_index: u32,
     external_queue_family: ExternalQueueFamily,
+    has_external_semaphore_fd: bool,
     modifiers: DeviceModifiers,
     opened: Vec<(Weak<DmabufBuffer>, wgpu::Texture, BarrierAspects)>,
     copies: Vec<CopyPool>,
@@ -385,6 +407,7 @@ pub(crate) struct Importer {
     pending_copy: Option<wgpu::CommandEncoder>,
     pending_sources: Vec<(wgpu::Texture, BarrierAspects)>,
     pending_batch: Vec<PendingCopy>,
+    pending_wait_sems: Vec<ash::vk::Semaphore>,
     raw_images: Vec<(ash::vk::Image, BarrierAspects)>,
     unique_images: Vec<(ash::vk::Image, BarrierAspects)>,
     image_barriers: Vec<ash::vk::ImageMemoryBarrier<'static>>,
@@ -395,6 +418,7 @@ impl Drop for Importer {
         self.pending_copy = None;
         self.pending_sources.clear();
         self.pending_batch.clear();
+        acquire::destroy_semaphores(&self.device, std::mem::take(&mut self.pending_wait_sems));
         self.stop();
     }
 }
@@ -405,14 +429,13 @@ impl Importer {
         if !device.features().contains(wgpu::Features::VULKAN_EXTERNAL_MEMORY_DMA_BUF) {
             return Err("this GPU device doesn't import dmabufs".into());
         }
-        let (queue_family_index, external_queue_family) = {
+        let (queue_family_index, external_queue_family, has_external_semaphore_fd) = {
             // SAFETY: only queries immutable Vulkan queue-family and enabled-extension metadata.
-            let hal = unsafe { device.as_hal::<Vulkan>() }
-                .ok_or("dmabufs need wgpu's Vulkan backend")?;
-            let has_foreign = hal
-                .enabled_device_extensions()
-                .contains(&ash::ext::queue_family_foreign::NAME);
-            (hal.queue_family_index(), ExternalQueueFamily::from_extension_support(has_foreign))
+            let hal = unsafe { device.as_hal::<Vulkan>() }.ok_or("dmabufs need wgpu's Vulkan backend")?;
+            let exts = hal.enabled_device_extensions();
+            let has_foreign = exts.contains(&ash::ext::queue_family_foreign::NAME);
+            let has_sem_fd = exts.contains(&ash::khr::external_semaphore_fd::NAME);
+            (hal.queue_family_index(), ExternalQueueFamily::from_extension_support(has_foreign), has_sem_fd)
         };
         let modifiers = vulkan::query_device_modifiers(device);
         let reads = ReadWorker::spawn_device("rune-dmabuf-read", device.clone(), READ_TIMEOUT)
@@ -422,6 +445,7 @@ impl Importer {
             device: device.clone(),
             queue_family_index,
             external_queue_family,
+            has_external_semaphore_fd,
             modifiers,
             opened: Vec::new(),
             copies: Vec::new(),
@@ -429,6 +453,7 @@ impl Importer {
             pending_copy: None,
             pending_sources: Vec::new(),
             pending_batch: Vec::new(),
+            pending_wait_sems: Vec::new(),
             raw_images: Vec::new(),
             unique_images: Vec::new(),
             image_barriers: Vec::new(),
@@ -518,7 +543,9 @@ impl Importer {
 
     #[allow(unsafe_code)]
     pub(crate) fn flush_batch(&mut self, queue: &wgpu::Queue) {
+        let wait_sems = std::mem::take(&mut self.pending_wait_sems);
         let Some(encoder) = self.pending_copy.take() else {
+            acquire::destroy_semaphores(&self.device, wait_sems);
             self.pending_sources.clear();
             self.pending_batch.clear();
             return;
@@ -531,70 +558,53 @@ impl Importer {
             Some((unsafe { hal.raw_handle() }, *aspects))
         }));
         dmabuf_barrier::dedup_handles_into(&self.raw_images, &mut self.unique_images);
-        let acquire = self.encode_barrier(TransferPhase::Acquire);
+        let acquire_cb = self.encode_barrier(TransferPhase::Acquire);
         let copy = encoder.finish();
-        let release = self.encode_barrier(TransferPhase::Release);
-        let submission = queue.submit([acquire, Some(copy), release].into_iter().flatten());
+        let release_cb = self.encode_barrier(TransferPhase::Release);
+        acquire::stage_wait_semaphores(queue, &wait_sems);
+        let submission = queue.submit([acquire_cb, Some(copy), release_cb].into_iter().flatten());
         self.pending_sources.clear();
         let mut callbacks = Vec::new();
         for item in self.pending_batch.drain(..) {
             crate::lock::lock(&item.state.copies).push((self.device.clone(), item.textures, item.lease));
-            if let Some(f) = item.state.tell() {
-                callbacks.push(f);
-            }
+            if let Some(f) = item.state.tell() { callbacks.push(f); }
         }
-        if callbacks.is_empty() {
-            return;
-        }
-        let on_read: OnRead = match <[OnRead; 1]>::try_from(callbacks) {
-            Ok([only]) => only,
-            Err(callbacks) => Box::new(move |result| {
-                for f in callbacks {
-                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| f(result.clone()))).ok();
-                }
-            }),
-        };
-        if let Err((_, f)) = self.reads.send((submission, on_read)) {
-            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                f(Err("wait for the dmabuf copy: the dmabuf read thread stopped".into()));
-            }))
-            .ok();
-        }
+        acquire::finish_wait_semaphores(&self.reads, &self.device, READ_TIMEOUT, submission, wait_sems, callbacks);
     }
 
-    fn import(
-        &mut self,
-        queue: &wgpu::Queue,
-        surface: usize,
-        frame: &Dmabuf,
-        batch: bool,
-    ) -> Result<([wgpu::Texture; 2], bool), String> {
-        if let Some((_, copy, lease)) =
-            crate::lock::lock(&frame.state.copies).iter().find(|(d, _, _)| *d == self.device)
-        {
-            let reusable = lease.is_some()
-                && self.copies.iter().any(|p| p.surface == surface && p.slots.iter().any(|s| s.textures == *copy));
-            return Ok((copy.clone(), reusable));
+    fn import(&mut self, queue: &wgpu::Queue, surface: usize, frame: &Dmabuf, batch: bool) -> Result<fence::ImportStep<([wgpu::Texture; 2], bool)>, String> {
+        if let Some((_, copy, lease)) = crate::lock::lock(&frame.state.copies).iter().find(|(d, _, _)| *d == self.device) {
+            let reusable = lease.is_some() && self.copies.iter().any(|p| p.surface == surface && p.slots.iter().any(|s| s.textures == *copy));
+            return Ok(fence::ImportStep::Ready((copy.clone(), reusable)));
         }
         if let Some(pending) = self.pending_batch.iter().find(|p| Arc::ptr_eq(&p.state, &frame.state)) {
             let reusable = pending.lease.is_some() && pending.surface == surface;
-            return Ok((pending.textures.clone(), reusable));
+            return Ok(fence::ImportStep::Ready((pending.textures.clone(), reusable)));
         }
         if frame.told() {
             return Err("the producer may be writing this dmabuf again; another GPU device read it first".into());
         }
-        let (textures, lease) = self.encode_copy(surface, &frame.buffer)?;
-        let reusable = lease.is_some();
-        self.pending_batch.push(PendingCopy {
-            surface,
-            state: frame.state.clone(),
-            textures: textures.clone(),
-            lease,
-        });
-        if !batch {
-            self.flush_batch(queue);
+        let mut wait_sem = None;
+        if let Some(acq) = &frame.acquire {
+            let ready = acq.poll_ready()?;
+            match fence::resolve_wait_strategy(true, ready, acq.wait_mode(), self.has_external_semaphore_fd) {
+                fence::WaitStrategy::ReadyNow => {}
+                fence::WaitStrategy::DeferOffThread => return Ok(fence::ImportStep::Deferred(acquire::make_wait_step(acq.dup_fd()?))),
+                fence::WaitStrategy::GpuWait => wait_sem = Some(acquire::import_sync_file_semaphore(&self.device, acq.dup_fd()?)?),
+            }
         }
-        Ok((textures, reusable))
+        let (textures, lease) = match self.encode_copy(surface, &frame.buffer) {
+            Ok(ok) => ok,
+            Err(e) => {
+                if let Some(sem) = wait_sem { acquire::destroy_semaphores(&self.device, vec![sem]); }
+                return Err(e);
+            }
+        };
+        if let Some(sem) = wait_sem { self.pending_wait_sems.push(sem); }
+        let reusable = lease.is_some();
+        self.pending_batch.push(PendingCopy { surface, state: frame.state.clone(), textures: textures.clone(), lease });
+        if !batch { self.flush_batch(queue); }
+        Ok(fence::ImportStep::Ready((textures, reusable)))
     }
 
     pub(crate) fn forget_gone(&mut self, mut is_live_dmabuf: impl FnMut(usize) -> bool) -> bool {

@@ -5,7 +5,8 @@
 #![forbid(unsafe_code)]
 
 use rune_media::native_surface::{
-    ColorInfo, GpuFrame, GpuFrameContract, GpuFrameHandle, NativeSurface, Orient,
+    ColorInfo, FenceWaitMode, GpuFrame, GpuFrameContract, GpuFrameHandle, NativeSurface, Orient,
+    ProducerFence,
 };
 
 #[allow(dead_code)]
@@ -19,11 +20,20 @@ fn submit_shared_path(
     surface.push_gpu_frame(frame.with_orient(orient).with_color(ColorInfo::default()), seq)
 }
 
+#[allow(dead_code)]
+fn attach_optional_fence(frame: GpuFrame, fence: Option<ProducerFence>) -> GpuFrame {
+    match fence {
+        Some(f) => frame.with_producer_fence(f.with_wait_mode(FenceWaitMode::DeferUntilSignaled)),
+        None => frame,
+    }
+}
+
 #[test]
 fn public_gpu_frame_contract_matches_surface() {
     let contract: GpuFrameContract = GpuFrame::contract();
     assert_eq!(contract, NativeSurface::gpu_frame_contract());
     assert_eq!(contract, GpuFrameContract::current());
+    assert_eq!(FenceWaitMode::default(), FenceWaitMode::GpuOrDefer);
 }
 
 #[cfg(target_os = "macos")]

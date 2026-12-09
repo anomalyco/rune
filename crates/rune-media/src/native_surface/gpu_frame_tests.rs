@@ -19,21 +19,21 @@ fn contract_table_matches_target_semantics() {
     assert!(GpuFrameContract::MACOS.release_callback_on_skip);
     assert!(!GpuFrameContract::MACOS.gpu_release_fence);
     assert!(GpuFrameContract::MACOS.oriented);
-    assert!(!GpuFrameContract::MACOS.producer_acquire_fence);
+    assert!(GpuFrameContract::MACOS.producer_acquire_fence);
 
     assert!(GpuFrameContract::LINUX.supported);
     assert!(!GpuFrameContract::LINUX.zero_copy);
     assert!(GpuFrameContract::LINUX.release_callback_on_skip);
     assert!(!GpuFrameContract::LINUX.gpu_release_fence);
     assert!(GpuFrameContract::LINUX.oriented);
-    assert!(!GpuFrameContract::LINUX.producer_acquire_fence);
+    assert!(GpuFrameContract::LINUX.producer_acquire_fence);
 
     assert!(GpuFrameContract::WINDOWS.supported);
     assert!(!GpuFrameContract::WINDOWS.zero_copy);
     assert!(GpuFrameContract::WINDOWS.release_callback_on_skip);
     assert!(GpuFrameContract::WINDOWS.gpu_release_fence);
     assert!(GpuFrameContract::WINDOWS.oriented);
-    assert!(!GpuFrameContract::WINDOWS.producer_acquire_fence);
+    assert!(GpuFrameContract::WINDOWS.producer_acquire_fence);
 
     assert!(!GpuFrameContract::UNSUPPORTED.supported);
     assert!(!GpuFrameContract::UNSUPPORTED.zero_copy);

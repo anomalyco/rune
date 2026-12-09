@@ -1,0 +1,147 @@
+use super::super::*;
+
+pub(crate) struct Imported {
+    pub(super) frame: Arc<Frame>,
+    pub(super) textures: [wgpu::Texture; 2],
+    /// Whether `textures` come from a bounded pool or decoder ring that may be returned again,
+    /// so caching their bind group in `Prepared::binds` avoids per-frame reallocation without
+    /// retaining one-shot textures.
+    #[cfg_attr(all(target_arch = "wasm32", not(feature = "web-video")), allow(dead_code))]
+    pub(super) reusable: bool,
+    /// Keeps a pooled copy target reserved while this `Imported` is live (in `cache`,
+    /// `Prepared`, `ImportedSurface`, or an in-flight submission callback).
+    pub(super) _lease: Option<Arc<()>>,
+}
+
+/// A [`NativeSurface`]'s current frame imported onto a `wgpu::Device` as GPU texture plane(s).
+///
+/// Cloning is cheap (reference-counted). Holding an `ImportedSurface` keeps any underlying
+/// platform mapping or pooled copy slot reserved; when obtained through Rune's compositor
+/// (`Frame::surface_texture`, `Renderer::surface_texture`, or [`SurfaceRenderer::surface_texture`]),
+/// Rune also retains pooled slots until the frame's GPU submission completes.
+#[derive(Clone)]
+pub struct ImportedSurface {
+    pub(super) imported: Arc<Imported>,
+    pub(super) mirrored: bool,
+    pub(super) revision: u64,
+}
+
+impl std::fmt::Debug for ImportedSurface {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ImportedSurface")
+            .field("frame_id", &self.frame_id())
+            .field("revision", &self.revision)
+            .field("size", &self.size())
+            .field("format", &self.format())
+            .field("color", &self.color())
+            .field("orient", &self.orient())
+            .field("mirrored", &self.mirrored)
+            .field("planes", &self.planes().len())
+            .finish()
+    }
+}
+
+impl ImportedSurface {
+    /// The imported GPU texture plane(s):
+    /// - [`Format::Bgra`]: 1 RGB plane (`Bgra8Unorm` natively or `Rgba8Unorm` with `web-video`).
+    /// - [`Format::Rgba16Float`]: 1 half-float RGBA plane (`Rgba16Float`).
+    /// - [`Format::Nv12Video`] / [`Format::Nv12Full`]: 2 planes: plane 0 is luma (`R8Unorm`,
+    ///   `size()`) and plane 1 is interleaved chroma (`Rg8Unorm`, half width and height).
+    /// - [`Format::P010Video`] / [`Format::P010Full`]: 2 planes: plane 0 is 10-bit left-aligned
+    ///   luma (`R16Unorm`, `size()`) and plane 1 is interleaved chroma (`Rg16Unorm`, half width
+    ///   and height).
+    pub fn planes(&self) -> &[wgpu::Texture] {
+        match self.imported.frame.format {
+            Format::Bgra | Format::Rgba16Float => &self.imported.textures[..1],
+            Format::Nv12Video | Format::Nv12Full | Format::P010Video | Format::P010Full => {
+                &self.imported.textures[..2]
+            }
+        }
+    }
+
+    /// Plane 0: the sole RGB texture for [`Format::Bgra`] / [`Format::Rgba16Float`], the
+    /// `R8Unorm` luma (Y) plane for NV12 formats, or the `R16Unorm` luma plane for P010 formats.
+    pub fn texture(&self) -> &wgpu::Texture {
+        &self.imported.textures[0]
+    }
+
+    /// Plane 1: the interleaved chroma (CbCr) plane (`Rg8Unorm` for NV12, `Rg16Unorm` for P010),
+    /// or `None` for single-plane RGB formats ([`Format::Bgra`], [`Format::Rgba16Float`]).
+    pub fn chroma(&self) -> Option<&wgpu::Texture> {
+        match self.imported.frame.format {
+            Format::Bgra | Format::Rgba16Float => None,
+            Format::Nv12Video | Format::Nv12Full | Format::P010Video | Format::P010Full => {
+                Some(&self.imported.textures[1])
+            }
+        }
+    }
+
+    /// Buffer dimensions `[width, height]` in pixels, before applying [`Self::orient`].
+    pub fn size(&self) -> [u32; 2] {
+        self.imported.frame.size
+    }
+
+    /// Upright dimensions `[width, height]` in pixels after applying [`Self::orient`].
+    pub fn upright_size(&self) -> [u32; 2] {
+        self.imported.frame.orient.upright(self.imported.frame.size)
+    }
+
+    /// Pixel format and range of the imported plane(s).
+    pub fn format(&self) -> Format {
+        self.imported.frame.format
+    }
+
+    /// YCbCr matrix and transfer function for converting the plane(s) to RGB.
+    pub fn color(&self) -> ColorInfo {
+        self.imported.frame.color
+    }
+
+    /// Orientation matrix mapping centred upright coordinates to centred buffer coordinates.
+    pub fn orient(&self) -> Orient {
+        self.imported.frame.orient
+    }
+
+    /// Whether [`NativeSurface::set_mirrored`] requests a horizontal flip when sampling.
+    pub fn mirrored(&self) -> bool {
+        self.mirrored
+    }
+
+    /// Producer-supplied `frame_id` from the push call that published this frame.
+    pub fn frame_id(&self) -> u64 {
+        self.imported.frame.id
+    }
+
+    /// Monotonic revision of the surface's visible state (frame identity and mirror flag).
+    /// Changes on every push, clear, or mirror toggle even if a producer reuses `frame_id`.
+    pub fn revision(&self) -> u64 {
+        self.revision
+    }
+
+    /// Whether the underlying frame carried a [`ProducerFence`].
+    pub fn has_producer_fence(&self) -> bool {
+        #[cfg(target_os = "macos")]
+        if let Source::PixelBuffer(b) = &self.imported.frame.source { return b.has_producer_fence(); }
+        #[cfg(target_os = "linux")]
+        if let Source::Dmabuf(d) = &self.imported.frame.source { return d.has_producer_fence(); }
+        #[cfg(target_os = "windows")]
+        if let Source::Shared(t) = &self.imported.frame.source { return t.has_producer_fence(); }
+        false
+    }
+
+    /// Encodes this frame's producer acquire-fence wait directly onto `encoder` when required by
+    /// the active backend (Rune's native Metal backend on macOS) and not yet signaled.
+    ///
+    /// Call before opening the pass that samples [`Self::texture`] / [`Self::planes`]. On Windows
+    /// D3D12, Linux Vulkan, and `wgpu` Metal, waits are staged on the queue automatically during
+    /// import or [`SurfaceImporter::submit`] and this returns `false`.
+    pub fn encode_wait(&self, encoder: &mut wgpu::CommandEncoder) -> bool {
+        #[cfg(target_os = "macos")]
+        if let Source::PixelBuffer(b) = &self.imported.frame.source {
+            return b.encode_native_wait(encoder);
+        }
+        #[cfg(not(target_os = "macos"))]
+        let _ = encoder;
+        false
+    }
+}
+

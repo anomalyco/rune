@@ -17,9 +17,9 @@ use super::*;
 ///
 /// | Target | Backing handle | Copies | `on_release` callback | GPU release fence | Producer acquire fence | Formats |
 /// |---|---|---|---|---|---|---|
-/// | macOS | `macos::PixelBuffer` (`IOSurface` / `CVPixelBuffer`) | None (sampled in place) | Fires once after GPU release, drop, error, `clear`, or skip | None | Tracked in `#4655` | BGRA, RGBA16F, NV12, P010 |
-/// | Linux | `linux::Dmabuf` (Vulkan explicit DRM modifier) | 1 GPU copy into 3-slot pool | Fires once after copy completes, error, drop, `clear`, or skip | None | Tracked in `#4655` | ARGB8888, ABGR8888, XRGB8888, XBGR8888, ARGB2101010, XRGB2101010, ABGR2101010, XBGR2101010, ABGR16161616F, XBGR16161616F, NV12, P010 |
-/// | Windows | `windows::SharedTexture` (named D3D11/D3D12 handle) | 1 GPU copy into 3-slot pool | Fires once after copy completes, error, drop, `clear`, or skip | Named `ID3D12Fence` via `windows::SharedTexture::release_fence` (drawn frames only) | Tracked in `#4655` | BGRA8 |
+/// | macOS | `macos::PixelBuffer` (`IOSurface` / `CVPixelBuffer`) | None (sampled in place) | Fires once after GPU release, drop, error, `clear`, or skip | None | `MTLSharedEvent` + value (`ProducerFence::from_metal_shared_event`, `PixelBuffer::ready_after`) | BGRA, RGBA16F, NV12, P010 |
+/// | Linux | `linux::Dmabuf` (Vulkan explicit DRM modifier) | 1 GPU copy into 3-slot pool | Fires once after copy completes, error, drop, `clear`, or skip | None | `sync_file` fd (`ProducerFence::from_sync_file`, `Dmabuf::acquire_fence`; GPU wait with `VK_KHR_external_semaphore_fd`, off-thread `poll` fallback) | ARGB8888, ABGR8888, XRGB8888, XBGR8888, ARGB2101010, XRGB2101010, ABGR2101010, XBGR2101010, ABGR16161616F, XBGR16161616F, NV12, P010 |
+/// | Windows | `windows::SharedTexture` (named D3D11/D3D12 handle) | 1 GPU copy into 3-slot pool | Fires once after copy completes, error, drop, `clear`, or skip | Named `ID3D12Fence` via `windows::SharedTexture::release_fence` (drawn frames only) | Named or NT-handle `ID3D12Fence` + value (`ProducerFence::from_d3d12_*`, `SharedTexture::acquire_fence`) | BGRA8 |
 /// | Other (`ios`, `android`, `wasm32`, …) | Unsupported (`GpuFrameHandle` is uninhabited) | — | — | — | — | Use [`ByteFrame`] |
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[non_exhaustive]
@@ -47,7 +47,7 @@ impl GpuFrameContract {
         release_callback_on_skip: true,
         gpu_release_fence: false,
         oriented: true,
-        producer_acquire_fence: false,
+        producer_acquire_fence: true,
     };
 
     /// Contract for Linux (Vulkan `dmabuf` import with explicit DRM format modifiers).
@@ -57,7 +57,7 @@ impl GpuFrameContract {
         release_callback_on_skip: true,
         gpu_release_fence: false,
         oriented: true,
-        producer_acquire_fence: false,
+        producer_acquire_fence: true,
     };
 
     /// Contract for Windows (named D3D11/D3D12 shared BGRA8 texture import).
@@ -67,7 +67,7 @@ impl GpuFrameContract {
         release_callback_on_skip: true,
         gpu_release_fence: true,
         oriented: true,
-        producer_acquire_fence: false,
+        producer_acquire_fence: true,
     };
 
     /// Contract for targets without external GPU frame import (`ios`, `android`, `wasm32`, …).
@@ -172,12 +172,14 @@ impl From<windows::SharedTexture> for GpuFrameHandle {
 /// [`on_release`](Self::on_release) without `#[cfg]` branches.
 ///
 /// IPC handle transport (Mach ports, `SCM_RIGHTS`, duplicated NT handles) stays in the caller.
-/// Producer writes must finish before pushing (GPU-side producer acquire fences are tracked in
-/// `#4655`). See [`GpuFrameContract`] for the per-platform copy and release table.
+/// Producer writes must finish before pushing unless a [`ProducerFence`] is attached via
+/// [`with_producer_fence`](Self::with_producer_fence) (or on the underlying platform handle). See
+/// [`GpuFrameContract`] for the per-platform copy, release, and fence table.
 pub struct GpuFrame {
-    // Field order matters: `handle` drops before `release` so if a `GpuFrame` is dropped without
-    // being pushed, the platform handle is released strictly before notifying the producer.
+    // Field order matters: `handle` and `fence` drop before `release` so if a `GpuFrame` is
+    // dropped without being pushed, OS handles release strictly before notifying the producer.
     handle: GpuFrameHandle,
+    fence: Option<ProducerFence>,
     orient: Orient,
     color: Option<ColorInfo>,
     hdr_peak_nits: Option<f32>,
@@ -188,6 +190,7 @@ impl std::fmt::Debug for GpuFrame {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("GpuFrame")
             .field("handle", &self.handle)
+            .field("fence", &self.fence)
             .field("orient", &self.orient)
             .field("color", &self.color)
             .field("hdr_peak_nits", &self.hdr_peak_nits)
@@ -232,7 +235,7 @@ impl GpuFrame {
     /// Wraps a platform-native [`GpuFrameHandle`] with upright orientation ([`Orient::UP`]) and
     /// default color metadata from the handle.
     pub fn new(handle: GpuFrameHandle) -> Self {
-        Self { handle, orient: Orient::UP, color: None, hdr_peak_nits: None, release: None }
+        Self { handle, fence: None, orient: Orient::UP, color: None, hdr_peak_nits: None, release: None }
     }
 
     /// Wraps a retained macOS `CVPixelBuffer` (or `IOSurface`-backed `macos::PixelBuffer`).
@@ -323,6 +326,41 @@ impl GpuFrame {
     /// `f` may run synchronously on the caller's thread or on Rune's GPU completion thread, is
     /// never invoked while holding [`NativeSurface`]'s internal lock, and any panic inside `f` is
     /// caught so it cannot unwind across a GPU completion callback or destructor.
+    /// Attaches a [`ProducerFence`] that must signal before Rune samples or copies this frame,
+    /// so the producer does not need to block on the CPU before handing the frame over.
+    ///
+    /// Replaces any fence previously set via this method. When pushed (or extracted via
+    /// [`Self::into_handle`]), this fence also replaces any fence previously attached directly on
+    /// the wrapped platform handle.
+    pub fn with_producer_fence(mut self, fence: ProducerFence) -> Self {
+        self.fence = Some(fence);
+        self
+    }
+
+    /// Producer acquire fence attached via [`Self::with_producer_fence`], if any.
+    pub const fn producer_fence(&self) -> Option<&ProducerFence> {
+        self.fence.as_ref()
+    }
+
+    /// True if a producer acquire fence is attached either via [`Self::with_producer_fence`] or
+    /// directly on the wrapped platform handle.
+    pub fn has_producer_fence(&self) -> bool {
+        if self.fence.is_some() {
+            return true;
+        }
+        #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
+        match self.handle {}
+        #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
+        match &self.handle {
+            #[cfg(target_os = "macos")]
+            GpuFrameHandle::PixelBuffer(buffer) => buffer.has_producer_fence(),
+            #[cfg(target_os = "linux")]
+            GpuFrameHandle::Dmabuf(dmabuf) => dmabuf.has_producer_fence(),
+            #[cfg(target_os = "windows")]
+            GpuFrameHandle::SharedTexture(texture) => texture.has_producer_fence(),
+        }
+    }
+
     pub fn on_release(mut self, f: impl FnOnce() + Send + 'static) -> Self {
         release::replace(&mut self.release, f);
         self
@@ -356,24 +394,42 @@ impl GpuFrame {
     }
 
     /// Consumes this frame and returns the wrapped platform-native handle, transferring any
-    /// attached [`Self::on_release`] callback onto the handle so it does not fire prematurely.
-    /// Metadata overrides (`orient`, `color`, `hdr_peak_nits`) are discarded.
+    /// attached [`Self::with_producer_fence`] and [`Self::on_release`] callback onto the handle so
+    /// the callback does not fire prematurely. Metadata overrides (`orient`, `color`,
+    /// `hdr_peak_nits`) are discarded.
     pub fn into_handle(self) -> GpuFrameHandle {
-        attach_release(self.handle, self.release)
+        attach_sync(self.handle, self.fence, self.release)
     }
 }
 
-fn attach_release(
+fn attach_sync(
     handle: GpuFrameHandle,
+    fence: Option<ProducerFence>,
     release: Option<Arc<release::ReleaseGuard>>,
 ) -> GpuFrameHandle {
     #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
     {
+        drop(fence);
         drop(release);
         match handle {}
     }
     #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
     {
+        let handle = match fence {
+            None => handle,
+            Some(fence) => match handle {
+                #[cfg(target_os = "macos")]
+                GpuFrameHandle::PixelBuffer(b) => {
+                    GpuFrameHandle::PixelBuffer(b.with_producer_fence(fence))
+                }
+                #[cfg(target_os = "linux")]
+                GpuFrameHandle::Dmabuf(d) => GpuFrameHandle::Dmabuf(d.with_producer_fence(fence)),
+                #[cfg(target_os = "windows")]
+                GpuFrameHandle::SharedTexture(t) => {
+                    GpuFrameHandle::SharedTexture(t.with_producer_fence(fence))
+                }
+            },
+        };
         let Some(guard) = release else {
             return handle;
         };
@@ -440,8 +496,8 @@ impl NativeSurface {
         frame_id: u64,
         orient: Orient,
     ) -> Result<(), String> {
-        let GpuFrame { handle, orient: _, color, hdr_peak_nits, release } = frame;
-        let handle = attach_release(handle, release);
+        let GpuFrame { handle, fence, orient: _, color, hdr_peak_nits, release } = frame;
+        let handle = attach_sync(handle, fence, release);
         validate_orient(orient)?;
         #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
         {
