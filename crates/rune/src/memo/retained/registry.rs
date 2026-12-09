@@ -245,7 +245,7 @@ impl RetainedRegistry {
         let mut aspect = false;
         let mut redacted = false;
         for n in present_nodes {
-            aspect |= n.cold.get().is_some_and(|c| c.aspect_fit.is_some());
+            aspect |= n.has_aspect_fit();
             redacted |= n.text.as_ref().is_some_and(|t| t.redacted);
             if aspect && redacted {
                 break;

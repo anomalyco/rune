@@ -690,12 +690,14 @@ fn memo_inner(key: String, raw_version: u64, region: bool, build: &mut dyn FnMut
         if let Some((id, deps)) = validate {
             return Step::ValidateDeps { id, deps };
         }
-        if let Some(id) = reuse_id
-            && let Some((built, _)) = finish_entry_reuse(s, &id, version, pass)
-        {
-            return Step::Reuse(built);
-        }
-        let id: Rc<str> = name.into();
+        let id: Rc<str> = if let Some(id) = reuse_id {
+            if let Some((built, _)) = finish_entry_reuse(s, &id, version, pass) {
+                return Step::Reuse(built);
+            }
+            id
+        } else {
+            name.into()
+        };
         if let Some(parent) = s.nested.last_mut() {
             parent.push(id.clone());
         }

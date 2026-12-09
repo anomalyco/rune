@@ -452,6 +452,12 @@ impl Node {
         })
     }
 
+    /// Whether this node sets `El::aspect_fit`.
+    #[inline]
+    pub(crate) fn has_aspect_fit(&self) -> bool {
+        self.cold.get().is_some_and(|c| c.aspect_fit.is_some())
+    }
+
     /// Whether its text is a secret: marked secure, redacted, or a secure field.
     pub(crate) fn is_secure(&self) -> bool {
         self.cold.get().is_some_and(|c| c.a11y.secure)

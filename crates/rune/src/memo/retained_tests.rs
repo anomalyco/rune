@@ -7,7 +7,7 @@ use crate::memo::retained::{MountEffect, MountEvent, MountPhase, step_mount};
 use crate::rewind::Rewind;
 use crate::{
     Color, Cx, El, Env, Provided, RetainedFallbackReason, RetainedRegion, Runtime, Selector,
-    TextEdit, TextStyle, Tracked, Transition, Tx, col, el, memo, region, region_warnings, row,
+    TextEdit, TextStyle, Tracked, Transition, Tx, col, el, memo, region, row,
     text, text_input,
 };
 
@@ -120,7 +120,7 @@ fn selector_inside_rune_region_cuts_off_and_refreshes_dynamic_edges() {
     assert_eq!(cache.builds, 2, "active branch change must rebuild enclosing rune::region");
     assert_eq!(sel.evaluations(), 3);
     assert_eq!(sel.revision(), 2);
-    assert!(!region_warnings().iter().any(|w| w.contains("sel-region-cutoff")));
+    assert!(!super::region_warnings().iter().any(|w| w.contains("sel-region-cutoff")));
 }
 
 #[derive(Clone)]
