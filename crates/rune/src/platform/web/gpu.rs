@@ -507,9 +507,11 @@ pub(super) fn prepare_gpu_frame(
 
 /// Encodes the UI or custom compositor pass (plus optional hand-over drift readback copy) into
 /// `prepared.encoder`. Returns `true` when a custom compositor reported it is still animating.
+#[allow(clippy::too_many_arguments)]
 pub(super) fn encode_gpu_frame(
     side: &mut GpuSide,
     app: &mut dyn WebApp,
+    in_canvas: &mut super::windows::WebWindows,
     prepared: &mut PreparedGpu,
     frame_capture: &crate::frame::capture::CaptureClient,
     dt: f64,
@@ -537,6 +539,7 @@ pub(super) fn encode_gpu_frame(
         crate::frame::host_step::draw_ui(&mut side.renderer, &side.gpu, &mut prepared.encoder, &target, rt, prepared.size, clear);
         false
     };
+    in_canvas.draw_gpu_over(side, &mut prepared.encoder, &target, prepared.size, &side.proxy);
     // A copy of the frame for counting how many of its pixels the CPU's differ in (drift).
     if prepared.readback && side.config.usage.contains(wgpu::TextureUsages::COPY_SRC) {
         let (width, height) = (side.config.width, side.config.height);

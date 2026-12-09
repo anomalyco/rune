@@ -26,6 +26,8 @@ pub fn open_window<S: 'static>(spec: WindowSpec<S>) -> crate::WindowHandle {
     OPENED.with(|o| o.borrow_mut().push(opened));
     #[cfg(target_os = "android")]
     crate::platform::android::notify_opened();
+    #[cfg(target_arch = "wasm32")]
+    crate::platform::web::notify_opened();
     handle
 }
 
@@ -152,8 +154,18 @@ impl AnyWindowSpec {
     }
 
     #[cfg(target_arch = "wasm32")]
+    pub(crate) fn has_canvas_id(&self) -> bool {
+        self.0.has_canvas_id()
+    }
+
+    #[cfg(target_arch = "wasm32")]
     pub(crate) fn into_web_island(self) -> Result<crate::platform::web::PendingIsland, String> {
         self.0.into_web_island()
+    }
+
+    #[cfg(any(target_arch = "wasm32", test))]
+    pub(crate) fn into_web_in_canvas(self) -> Result<crate::platform::web_math::in_canvas::PendingInCanvasWindow, String> {
+        self.0.into_web_in_canvas()
     }
 }
 
@@ -194,7 +206,11 @@ trait ErasedWindow {
     #[cfg(any(target_os = "android", test))]
     fn into_android_page(self: Box<Self>) -> crate::platform::android::stack::PageEntry;
     #[cfg(target_arch = "wasm32")]
+    fn has_canvas_id(&self) -> bool { false }
+    #[cfg(target_arch = "wasm32")]
     fn into_web_island(self: Box<Self>) -> Result<crate::platform::web::PendingIsland, String>;
+    #[cfg(any(target_arch = "wasm32", test))]
+    fn into_web_in_canvas(self: Box<Self>) -> Result<crate::platform::web_math::in_canvas::PendingInCanvasWindow, String>;
 }
 
 struct Erased<S: 'static> {
@@ -302,14 +318,21 @@ impl<S: 'static> ErasedWindow for Erased<S> {
         crate::platform::android::stack::PageEntry::from_spec(spec, handle, secondary)
     }
     #[cfg(target_arch = "wasm32")]
+    fn has_canvas_id(&self) -> bool { self.spec.app.canvas_id.is_some() }
+    #[cfg(target_arch = "wasm32")]
     fn into_web_island(self: Box<Self>) -> Result<crate::platform::web::PendingIsland, String> {
         let Erased { mut spec, .. } = *self;
         let Some(canvas_id) = spec.app.canvas_id.clone() else {
-            return Err("web extra windows require WindowSpec::canvas_id; in-canvas windows are unsupported".into());
+            return Err("web extra windows without canvas_id must open in-canvas".into());
         };
         spec.app.window_options = spec.options;
         let control = crate::app::IslandControl::new(canvas_id.clone());
         crate::platform::web::pending_island_from_app(canvas_id, spec.key, spec.app, control, false)
+    }
+    #[cfg(any(target_arch = "wasm32", test))]
+    fn into_web_in_canvas(self: Box<Self>) -> Result<crate::platform::web_math::in_canvas::PendingInCanvasWindow, String> {
+        let Erased { spec, handle, secondary } = *self;
+        Ok(crate::platform::web_math::in_canvas::PendingInCanvasWindow::from_spec(spec, handle, secondary))
     }
 }
 
@@ -386,6 +409,12 @@ impl<S: 'static> ErasedWindow for ErasedShared<S> {
     #[cfg(target_arch = "wasm32")]
     fn into_web_island(self: Box<Self>) -> Result<crate::platform::web::PendingIsland, String> {
         Err("shared native windows are unsupported on web; use App::web_island or WebIsland".into())
+    }
+    #[cfg(any(target_arch = "wasm32", test))]
+    fn into_web_in_canvas(self: Box<Self>) -> Result<crate::platform::web_math::in_canvas::PendingInCanvasWindow, String> {
+        let reason = "shared native windows are unsupported on web; use App::web_island or WebIsland".to_owned();
+        self.handle.mark_closed(Some(reason.clone()));
+        Err(reason)
     }
 }
 

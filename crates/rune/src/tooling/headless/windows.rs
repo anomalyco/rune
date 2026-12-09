@@ -402,7 +402,6 @@ impl HostedWindow {
                 }
                 WakeEvent::Zoom(_) => {}
                 WakeEvent::Focus(_) if self.life.shown() => { changes.front = true; changes.keys = true; }
-                #[cfg(not(target_arch = "wasm32"))]
                 WakeEvent::Level(_, on) => self.on_top = on,
                 WakeEvent::ResizeAnchor(_, anchor) => {
                     self.resize_anchor = anchor;

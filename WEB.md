@@ -489,9 +489,11 @@ adding `web-video`.
 ## Scope and verification
 
 By default this target needs WebGPU; enable the opt-in `webgl` feature to fall back to WebGL2
-when WebGPU is unavailable (a page made with `--html` stays readable without either). It has no
-overlays,
-extra windows, native menus, drag-out, low-level `AudioOutput`, `Recorder`, `Thumbnails`,
+when WebGPU is unavailable (a page made with `--html` stays readable without either). `open_window`,
+`App::window` (without `canvas_id`), and `App::overlay` / `AppHandle::overlay` composite as
+in-canvas windows and overlays over the main canvas (on both CPU 2D and WebGPU/WebGL2) with z-order,
+click-to-focus, draggable title bars, edge resize handles, close buttons, and `WindowHandle`
+placement/close support. It has no native menus, drag-out, low-level `AudioOutput`, `Recorder`, `Thumbnails`,
 built-in HTTP client (see [HTTP requests (fetch)](#http-requests-fetch)) or hot patching.
 Native configuration types remain source-compatible, but their desktop host paths are not
 used on wasm. Unsupported window requests warn in the console; Show/Open are ignored.

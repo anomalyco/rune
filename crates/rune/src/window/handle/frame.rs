@@ -139,8 +139,30 @@ impl WindowHandle {
     /// let _ = spec;
     /// ```
     pub fn outer_size(&self) -> Option<(f32, f32)> {
-        let window = self.window().ok()?;
-        native_outer_size(&window)
+        if let Ok(window) = self.window() {
+            return native_outer_size(&window);
+        }
+        crate::sync::lock_unpoisoned(&self.native.non_winit_placement).as_ref().map(|(_, s)| *s)
+    }
+
+    #[cfg_attr(not(any(target_arch = "wasm32", test)), allow(dead_code))]
+    pub(crate) fn set_non_winit_placement(
+        &self,
+        placement: Option<crate::windows::WindowPlacement>,
+        outer_size: Option<(f32, f32)>,
+    ) {
+        *crate::sync::lock_unpoisoned(&self.native.non_winit_placement) =
+            placement.zip(outer_size);
+    }
+
+    #[cfg_attr(not(any(target_arch = "wasm32", test)), allow(dead_code))]
+    pub(crate) fn seed_click_through_flag(&self, click_through: bool) {
+        self.native.click_through.store(click_through, Ordering::Release);
+    }
+
+    #[cfg_attr(not(any(target_arch = "wasm32", test)), allow(dead_code))]
+    pub(crate) fn is_click_through_flag(&self) -> bool {
+        self.native.click_through.load(Ordering::Acquire)
     }
 
     /// Moves and resizes the window's outer frame atomically to top-left `position` and outer

@@ -10,12 +10,12 @@ extern "C" {
     fn mount(canvas: &web_sys::HtmlCanvasElement, callback: &js_sys::Function, embedded: bool, fit_height: bool, document: bool, test_id_attr: &str, automation: bool) -> JsValue;
     fn sync(handle: &JsValue, key: &str, text: &str, base: usize, anchor: u32, focus: u32, secure: bool, single_line: bool, input_mode: &str, autofill: &str, peer_key: &str, peer_secure: bool, peer_autofill: &str, peer_type: &str, test_id: &str, app_ime: bool);
     #[wasm_bindgen(js_name = syncCopy)]
-    fn sync_copy(handle: &JsValue, text: &str);
+    pub(super) fn sync_copy(handle: &JsValue, text: &str);
     #[wasm_bindgen(js_name = syncA11y)]
     fn sync_a11y(handle: &JsValue, json: &str);
     #[wasm_bindgen(js_name = syncScrollX)]
     fn sync_scroll_x(handle: &JsValue, path: &str, x: f32, rtl: bool);
-    fn activate(handle: &JsValue);
+    pub(super) fn activate(handle: &JsValue);
     #[wasm_bindgen(js_name = syncPage)]
     fn sync_page(handle: &JsValue, height: f32, focused: bool);
     #[wasm_bindgen(js_name = presented)]
@@ -34,19 +34,19 @@ extern "C" {
     #[wasm_bindgen(js_name = cancelA11y)]
     pub(super) fn cancel_a11y(handle: &JsValue);
     #[wasm_bindgen(js_name = syncSecondary)]
-    fn sync_secondary(handle: &JsValue, claim: &str);
+    pub(super) fn sync_secondary(handle: &JsValue, claim: &str);
     #[wasm_bindgen(js_name = syncMediaKeys)]
     fn sync_media_keys(handle: &JsValue, enabled: bool);
     #[wasm_bindgen(js_name = syncKeepAwake)]
     pub(super) fn sync_keep_awake(handle: &JsValue, enabled: bool);
     #[wasm_bindgen(js_name = syncWheel)]
-    fn sync_wheel(handle: &JsValue, used: bool);
+    pub(super) fn sync_wheel(handle: &JsValue, used: bool);
     #[wasm_bindgen(js_name = syncGesture)]
     fn sync_gesture(handle: &JsValue, used: bool);
     #[wasm_bindgen(js_name = syncKey)]
-    fn sync_key(handle: &JsValue, used: bool);
+    pub(super) fn sync_key(handle: &JsValue, used: bool);
     #[wasm_bindgen(js_name = syncCaret)]
-    fn sync_caret(handle: &JsValue, x: f32, y: f32, w: f32, h: f32);
+    pub(super) fn sync_caret(handle: &JsValue, x: f32, y: f32, w: f32, h: f32);
     #[wasm_bindgen(js_name = syncVisualViewport)]
     fn sync_visual_viewport(handle: &JsValue, top: f32, bottom: f32, layout_height: f32);
     #[wasm_bindgen(js_name = cancelIme)]
@@ -94,20 +94,17 @@ pub(super) struct Bridge {
     pub(super) handle: JsValue,
     _callback: Closure<dyn FnMut(String)>,
     dispose_viewport: js_sys::Function,
-    pub(super) mods: ModifiersState,
-    is_mac: bool,
+    pub(super) mods: ModifiersState, pub(super) is_mac: bool,
     pub(super) control_click: bool,
     pub(super) mirror: crate::runtime::web_runtime::Mirror,
     a11y: crate::runtime::web_a11y::A11yMirror,
-    copy_cache: String,
-    fit_height: bool,
-    document: bool,
+    pub(super) copy_cache: String, pub(super) fit_height: bool, pub(super) document: bool,
     /// The page height and control focus the page last heard.
     page: Option<(f32, bool)>,
     /// The horizontal offsets and RTL flags the mirror's containers were last set to.
     scroll_x: Vec<(String, f32, bool)>,
     /// The IME area the page's text field was last put at.
-    caret: Option<[f32; 4]>,
+    pub(super) caret: Option<[f32; 4]>,
     /// Latest unzoomed visual viewport band `[top, bottom, layout_h]`, last synced value, and keyboard tracker.
     visual_viewport: Option<[f32; 3]>, visual_viewport_sent: Option<[f32; 3]>,
     embedded_viewport: bool, viewport_kb: web_math::viewport_keyboard::WebViewportKeyboard,
@@ -160,7 +157,7 @@ impl Bridge {
         show_menu(&self.handle, &show.menu.to_json().to_string(), show.at.0, show.at.1, show.min_width, dark);
     }
 
-    fn sync_mirror(&self) {
+    pub(super) fn sync_mirror(&self) {
         let m = &self.mirror;
         let (pk, ps, pa, pt) = m.peer.as_ref().map_or(("", false, "", ""), |p| (p.key.as_str(), p.secure, p.autofill, p.html_type));
         sync(&self.handle, &m.key, &m.text, m.base, m.anchor, m.focus, m.secure, m.single_line, m.input_mode.as_html(), m.autofill.map_or("", crate::Autofill::as_html), pk, ps, pa, pt, &m.test_id, m.app_ime);
@@ -195,6 +192,7 @@ impl Running {
     }
 
     pub(super) fn sync_input(&mut self, focus: bool) {
+        if self.sync_focused_in_canvas_input(focus) { return; }
         self.sync_touch_hold();
         let (reset, caret) = crate::input::host_events::ime_sync_state(self.app.rt_mut());
         if reset {
@@ -310,7 +308,7 @@ impl Running {
     }
 
     pub(super) fn set_surface_viewport(&mut self, viewport: (f32, f32), scale: f32) {
-        self.app.rt_mut().set_viewport(viewport, scale);
+        self.app.rt_mut().set_viewport(viewport, scale); self.in_canvas.manager.set_canvas_size(viewport, scale);
         if self.input.viewport_kb.on_surface_resize(viewport.0, viewport.1) { self.app.rt_mut().clear_web_resized_viewport(); }
     }
 
@@ -380,6 +378,7 @@ impl Running {
     /// when it moves the band (the browser's compositor scrolls the pixels Rune already drew).
     pub(super) fn input_event(&mut self, event: &mut serde_json::Value, window: &Arc<Window>) -> bool {
         if matches!(self.draw, Draw::TerminalFailed) { return false; }
+        if let Some(redraw) = self.in_canvas_bridge_event(event, window) { return redraw; }
         use web_math::platform_events::{self as pe, InitAction, VisibilityAction};
         if event["kind"].as_str() == Some("mods") {
             let flag = |k: &str| event[k].as_bool().unwrap_or(false);
@@ -643,6 +642,7 @@ impl Running {
     }
 
     pub(super) fn window_input(&mut self, event: &WindowEvent, window: &Arc<Window>) -> bool {
+        if let Some(redraw) = self.in_canvas_window_input(event, window) { return redraw; }
         let scale = window.scale_factor() as f32;
         let mut activate = crate::input::host_events::WebActivate::Never;
         let (mut immediate, mut is_key_down) = (false, false);
