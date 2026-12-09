@@ -27,8 +27,8 @@ use crate::event::WindowEvent;
 use crate::platform_impl::wayland::event_loop::sink::EventSink;
 use crate::platform_impl::wayland::output::MonitorHandle;
 use crate::platform_impl::wayland::seat::{
-    PointerConstraintsState, PointerGesturesState, PointerWarpState, RelativePointerState,
-    TextInputState, WinitPointerData, WinitPointerDataExt, WinitSeatState,
+    HighResAxisState, PointerConstraintsState, PointerGesturesState, PointerWarpState,
+    RelativePointerState, TextInputState, WinitPointerData, WinitPointerDataExt, WinitSeatState,
 };
 use crate::platform_impl::wayland::types::kwin_blur::KWinBlurManager;
 use crate::platform_impl::wayland::types::wp_fractional_scaling::FractionalScalingManager;
@@ -55,6 +55,9 @@ pub struct WinitState {
 
     /// The seat state responsible for all sorts of input.
     pub seat_state: SeatState,
+
+    /// Companion `wl_seat` v8+ pointer axis handler (`wl_pointer::Event::AxisValue120`).
+    pub high_res_axis: HighResAxisState,
 
     /// The shm for software buffers, such as cursors.
     pub shm: Shm,
@@ -174,11 +177,14 @@ impl WinitState {
         }
 
         let seat_state = SeatState::new(globals, queue_handle);
+        let v7_seats: Vec<_> = seat_state.seats().collect();
 
         let mut seats = AHashMap::default();
-        for seat in seat_state.seats() {
+        for seat in &v7_seats {
             seats.insert(seat.id(), WinitSeatState::new());
         }
+
+        let high_res_axis = HighResAxisState::new(globals, queue_handle, &v7_seats);
 
         let (viewporter_state, fractional_scaling_manager) =
             if let Ok(fsm) = FractionalScalingManager::new(globals, queue_handle) {
@@ -196,6 +202,7 @@ impl WinitState {
             subcompositor_state: subcompositor_state.map(Arc::new),
             output_state,
             seat_state,
+            high_res_axis,
             shm,
             custom_cursor_pool,
 
@@ -445,7 +452,7 @@ impl CompositorHandler for WinitState {
 }
 
 impl ProvidesRegistryState for WinitState {
-    sctk::registry_handlers![OutputState, SeatState];
+    sctk::registry_handlers![OutputState, SeatState, HighResAxisState];
 
     fn registry(&mut self) -> &mut RegistryState {
         &mut self.registry_state

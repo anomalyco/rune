@@ -1046,7 +1046,7 @@ index f84c386..f92a326 100644
      if let Some(mut key_context) = keyboard_state.xkb_context.key_context() {
          let event = key_context.process_key_event(keycode, state, repeat);
 diff --git a/src/platform_impl/linux/wayland/seat/mod.rs b/src/platform_impl/linux/wayland/seat/mod.rs
-index eaecd93..f395b0b 100644
+index eaecd93..884b45c 100644
 --- a/src/platform_impl/linux/wayland/seat/mod.rs
 +++ b/src/platform_impl/linux/wayland/seat/mod.rs
 @@ -9,6 +9,7 @@ use sctk::reexports::client::backend::ObjectId;
@@ -1057,10 +1057,11 @@ index eaecd93..f395b0b 100644
  use sctk::reexports::protocols::wp::relative_pointer::zv1::client::zwp_relative_pointer_v1::ZwpRelativePointerV1;
  use sctk::reexports::protocols::wp::text_input::zv3::client::zwp_text_input_v3::ZwpTextInputV3;
  
-@@ -24,8 +25,11 @@ mod pointer;
+@@ -24,8 +25,12 @@ mod pointer;
  mod text_input;
  mod touch;
  
++pub use pointer::axis_value120::HighResAxisState;
 +pub use pointer::pointer_gestures::{PinchGestureData, PointerGesturesState};
  pub use pointer::relative_pointer::RelativePointerState;
 -pub use pointer::{PointerConstraintsState, WinitPointerData, WinitPointerDataExt};
@@ -1070,7 +1071,17 @@ index eaecd93..f395b0b 100644
  pub use text_input::{TextInputState, ZwpTextInputV3Ext};
  
  use keyboard::{KeyboardData, KeyboardState};
-@@ -49,6 +53,9 @@ pub struct WinitSeatState {
+@@ -37,6 +42,9 @@ pub struct WinitSeatState {
+     /// The pointer bound on the seat.
+     pointer: Option<Arc<ThemedPointer<WinitPointerData>>>,
+ 
++    /// Whether a companion `wl_seat` v8+ `wl_pointer` handles axis events for this seat.
++    pub(crate) has_high_res_pointer: bool,
++
+     /// The touch bound on the seat.
+     touch: Option<WlTouch>,
+ 
+@@ -49,6 +57,9 @@ pub struct WinitSeatState {
      /// The relative pointer bound on the seat.
      relative_pointer: Option<ZwpRelativePointerV1>,
  
@@ -1080,7 +1091,7 @@ index eaecd93..f395b0b 100644
      /// The keyboard bound on the seat.
      keyboard_state: Option<KeyboardState>,
  
-@@ -122,6 +129,14 @@ impl SeatHandler for WinitState {
+@@ -122,6 +133,14 @@ impl SeatHandler for WinitState {
                      )
                  });
  
@@ -1095,7 +1106,7 @@ index eaecd93..f395b0b 100644
                  let themed_pointer = Arc::new(themed_pointer);
  
                  // Register cursor surface.
-@@ -158,10 +173,6 @@ impl SeatHandler for WinitState {
+@@ -158,10 +177,6 @@ impl SeatHandler for WinitState {
              },
          };
  
@@ -1106,7 +1117,7 @@ index eaecd93..f395b0b 100644
          match capability {
              SeatCapability::Touch => {
                  if let Some(touch) = seat_state.touch.take() {
-@@ -171,6 +182,15 @@ impl SeatHandler for WinitState {
+@@ -171,6 +186,15 @@ impl SeatHandler for WinitState {
                  }
              },
              SeatCapability::Pointer => {
@@ -1122,7 +1133,7 @@ index eaecd93..f395b0b 100644
                  if let Some(relative_pointer) = seat_state.relative_pointer.take() {
                      relative_pointer.destroy();
                  }
-@@ -214,12 +234,37 @@ impl SeatHandler for WinitState {
+@@ -214,12 +238,37 @@ impl SeatHandler for WinitState {
          _queue_handle: &QueueHandle<Self>,
          seat: WlSeat,
      ) {
@@ -1161,8 +1172,648 @@ index eaecd93..f395b0b 100644
      fn on_keyboard_destroy(&mut self, seat: &ObjectId) {
          for (window_id, window) in self.windows.get_mut() {
              let mut window = window.lock().unwrap();
+diff --git a/src/platform_impl/linux/wayland/seat/pointer/axis_value120.rs b/src/platform_impl/linux/wayland/seat/pointer/axis_value120.rs
+new file mode 100644
+index 0000000..39e3ed6
+--- /dev/null
++++ b/src/platform_impl/linux/wayland/seat/pointer/axis_value120.rs
+@@ -0,0 +1,634 @@
++//! High-resolution Wayland pointer wheel (`wl_pointer::Event::AxisValue120`, `wl_seat` v8+).
++//!
++//! `smithay-client-toolkit 0.19.2` binds `wl_seat` at version `1..=7` and its `WlPointer`
++//! dispatcher does not handle `AxisValue120`. For compositors advertising `wl_seat` >= v8,
++//! `HighResAxisState` binds a companion v8 `wl_seat` and `wl_pointer` per seat so top-level
++//! windows receive proportional `axis_value120` wheel deltas without double-counting against
++//! sctk's v7 `wl_pointer` or disturbing `ThemedPointer` cursor theming.
++
++use std::sync::Mutex;
++
++use ahash::AHashMap;
++
++use sctk::compositor::SurfaceData;
++use sctk::reexports::client::backend::ObjectId;
++use sctk::reexports::client::globals::GlobalList;
++use sctk::reexports::client::protocol::wl_pointer::{self, AxisSource, WlPointer};
++use sctk::reexports::client::protocol::wl_seat::{self, WlSeat};
++use sctk::reexports::client::protocol::wl_surface::WlSurface;
++use sctk::reexports::client::{delegate_dispatch, Connection, Dispatch, Proxy, QueueHandle, WEnum};
++use sctk::registry::{ProvidesRegistryState, RegistryHandler};
++
++use crate::dpi::LogicalPosition;
++use crate::event::{MouseScrollDelta, TouchPhase, WindowEvent};
++use crate::platform_impl::wayland::state::WinitState;
++use crate::platform_impl::wayland::{self, DeviceId};
++
++/// Per-axis accumulated data for a single `wl_pointer` frame.
++#[derive(Clone, Copy, Debug, Default, PartialEq)]
++pub(crate) struct AxisFrame {
++    pub absolute: f64,
++    pub discrete: i32,
++    pub value120: i32,
++    pub stop: bool,
++}
++
++impl AxisFrame {
++    fn has_motion(self) -> bool {
++        self.value120 != 0 || self.discrete != 0 || self.absolute != 0.0
++    }
++}
++
++/// Pending axis events accumulated until `wl_pointer.frame`.
++#[derive(Clone, Copy, Debug, Default, PartialEq)]
++pub(crate) struct PendingAxisFrame {
++    pub horizontal: AxisFrame,
++    pub vertical: AxisFrame,
++    pub source: Option<AxisSource>,
++}
++
++/// Converts a Wayland `wl_pointer::axis_value120` delta into winit `LineDelta` detents.
++///
++/// Wayland's sign convention is the inverse of winit's (positive Wayland axis scrolls down/right;
++/// winit positive `LineDelta` moves content down/right). Multiples of `120` divide exactly so
++/// whole notches always satisfy `delta.fract() == 0.0`, while fractional detents (`15`, `30`,
++/// `60`, etc.) preserve exact proportional scaling.
++#[inline]
++pub(crate) fn value120_to_lines(value120: i32) -> f32 {
++    if value120 == 0 {
++        0.0
++    } else if value120 % 120 == 0 {
++        -(value120 / 120) as f32
++    } else {
++        -(f64::from(value120) / 120.0) as f32
++    }
++}
++
++/// Translates one Wayland `wl_pointer` axis frame into a winit `(MouseScrollDelta, TouchPhase)`,
++/// updating `stored_phase` in place.
++///
++/// Returns `None` when the frame carries no motion and does not terminate an active phased scroll
++/// gesture.
++pub(crate) fn translate_axis_frame(
++    frame: PendingAxisFrame,
++    scale_factor: f64,
++    framed: bool,
++    stored_phase: &mut TouchPhase,
++) -> Option<(MouseScrollDelta, TouchPhase)> {
++    // Chromium 152, wayland_pointer.cc: OnAxis converts surface units by
++    // kWheelDelta / kAxisValueScale. Only finger and continuous sources use
++    // this gain here: a wheel can send axis-only frames between detents on v7.
++    const FINGER_POINTS_PER_AXIS_UNIT: f64 = 120.0 / 10.0;
++
++    let clean = |v: f32| if v == 0.0 { 0.0 } else { v };
++    let (h, v) = (frame.horizontal, frame.vertical);
++    let has_value120 = h.value120 != 0 || v.value120 != 0;
++    let has_discrete = h.discrete != 0 || v.discrete != 0;
++    let any_stop = h.stop || v.stop;
++    let all_moving_stopped =
++        any_stop && (!h.has_motion() || h.stop) && (!v.has_motion() || v.stop);
++    let active = matches!(*stored_phase, TouchPhase::Started | TouchPhase::Moved);
++
++    // Prefer `axis_value120` (v8+), then `axis_discrete` (v5..=v7), then continuous `axis`.
++    // Never double-count `axis` when `axis_value120` or `axis_discrete` is present in the frame.
++    let (delta, moved) = if has_value120 {
++        (
++            MouseScrollDelta::LineDelta(
++                value120_to_lines(h.value120),
++                value120_to_lines(v.value120),
++            ),
++            true,
++        )
++    } else if has_discrete {
++        (
++            MouseScrollDelta::LineDelta(
++                clean((-i64::from(h.discrete)) as f32),
++                clean((-i64::from(v.discrete)) as f32),
++            ),
++            true,
++        )
++    } else {
++        let gain = match frame.source {
++            Some(AxisSource::Finger | AxisSource::Continuous) => FINGER_POINTS_PER_AXIS_UNIT,
++            _ => 1.0,
++        };
++        let dx = -h.absolute * gain;
++        let dy = -v.absolute * gain;
++        let moved = dx != 0.0 || dy != 0.0;
++        (
++            MouseScrollDelta::PixelDelta(
++                LogicalPosition::new(dx, dy).to_physical(scale_factor),
++            ),
++            moved,
++        )
++    };
++
++    if !moved && (!all_moving_stopped || !active) {
++        if all_moving_stopped {
++            *stored_phase = TouchPhase::Ended;
++        }
++        return None;
++    }
++
++    // Wayland never emits `axis_stop` for `Wheel` / `WheelTilt`, nor for unframed (< v5)
++    // pointers, so keep wheel frames unphased (`Moved` emitted, `stored_phase` idle as `Ended`).
++    let phased = framed
++        && !has_value120
++        && !has_discrete
++        && !matches!(frame.source, Some(AxisSource::Wheel | AxisSource::WheelTilt));
++
++    let phase = if all_moving_stopped {
++        *stored_phase = TouchPhase::Ended;
++        TouchPhase::Ended
++    } else if !phased {
++        *stored_phase = TouchPhase::Ended;
++        TouchPhase::Moved
++    } else if active {
++        *stored_phase = TouchPhase::Moved;
++        TouchPhase::Moved
++    } else {
++        *stored_phase = TouchPhase::Started;
++        TouchPhase::Started
++    };
++
++    Some((delta, phase))
++}
++
++#[derive(Debug)]
++pub struct HighResSeatData {
++    global_name: u32,
++}
++
++#[derive(Debug)]
++struct HighResPointerDataInner {
++    surface: Option<WlSurface>,
++    pending_surface: Option<WlSurface>,
++    pending: Option<PendingAxisFrame>,
++    phase: TouchPhase,
++}
++
++impl Default for HighResPointerDataInner {
++    fn default() -> Self {
++        Self {
++            surface: None,
++            pending_surface: None,
++            pending: None,
++            phase: TouchPhase::Ended,
++        }
++    }
++}
++
++#[derive(Debug, Default)]
++pub struct HighResPointerData {
++    inner: Mutex<HighResPointerDataInner>,
++}
++
++struct HighResSeatEntry {
++    v7_seat_id: Option<ObjectId>,
++    seat: WlSeat,
++    pointer: Option<WlPointer>,
++}
++
++impl Drop for HighResSeatEntry {
++    fn drop(&mut self) {
++        if let Some(pointer) = self.pointer.take() {
++            if pointer.version() >= 3 {
++                pointer.release();
++            }
++        }
++        if self.seat.version() >= 5 {
++            self.seat.release();
++        }
++    }
++}
++
++/// Companion `wl_seat` v8 registry manager providing `wl_pointer::Event::AxisValue120`.
++#[derive(Default)]
++pub struct HighResAxisState {
++    seats: AHashMap<u32, HighResSeatEntry>,
++}
++
++impl HighResAxisState {
++    pub fn new(
++        globals: &GlobalList,
++        queue_handle: &QueueHandle<WinitState>,
++        v7_seats: &[WlSeat],
++    ) -> Self {
++        let mut seats = AHashMap::default();
++        let seat_iface = WlSeat::interface().name;
++        globals.contents().with_list(|list| {
++            let seat_globals = list.iter().filter(|g| g.interface == seat_iface);
++            for (global, v7_seat) in seat_globals.zip(v7_seats.iter()) {
++                if global.version >= 8 {
++                    let seat: WlSeat = globals.registry().bind(
++                        global.name,
++                        8,
++                        queue_handle,
++                        HighResSeatData { global_name: global.name },
++                    );
++                    seats.insert(
++                        global.name,
++                        HighResSeatEntry {
++                            v7_seat_id: Some(v7_seat.id()),
++                            seat,
++                            pointer: None,
++                        },
++                    );
++                }
++            }
++        });
++        Self { seats }
++    }
++}
++
++impl RegistryHandler<WinitState> for HighResAxisState {
++    fn new_global(
++        state: &mut WinitState,
++        _conn: &Connection,
++        qh: &QueueHandle<WinitState>,
++        name: u32,
++        interface: &str,
++        version: u32,
++    ) {
++        if interface != WlSeat::interface().name || version < 8 {
++            return;
++        }
++        let v7_seat_id = state.seat_state.seats().last().map(|seat| seat.id());
++        let Ok(seat) = state.registry().bind_specific::<WlSeat, _, _>(
++            qh,
++            name,
++            8..=8,
++            HighResSeatData { global_name: name },
++        ) else {
++            return;
++        };
++        state.high_res_axis.seats.insert(
++            name,
++            HighResSeatEntry { v7_seat_id, seat, pointer: None },
++        );
++    }
++
++    fn remove_global(
++        state: &mut WinitState,
++        _conn: &Connection,
++        _qh: &QueueHandle<WinitState>,
++        name: u32,
++        interface: &str,
++    ) {
++        if interface != WlSeat::interface().name {
++            return;
++        }
++        if let Some(entry) = state.high_res_axis.seats.remove(&name) {
++            if let Some(v7_seat_id) = entry.v7_seat_id.as_ref() {
++                if let Some(winit_seat) = state.seats.get_mut(v7_seat_id) {
++                    winit_seat.has_high_res_pointer = false;
++                }
++            }
++        }
++    }
++}
++
++impl Dispatch<WlSeat, HighResSeatData, WinitState> for HighResAxisState {
++    fn event(
++        state: &mut WinitState,
++        seat: &WlSeat,
++        event: wl_seat::Event,
++        data: &HighResSeatData,
++        _conn: &Connection,
++        qh: &QueueHandle<WinitState>,
++    ) {
++        let wl_seat::Event::Capabilities { capabilities } = event else {
++            return;
++        };
++        let capabilities = wl_seat::Capability::from_bits_truncate(capabilities.into());
++        let has_pointer = capabilities.contains(wl_seat::Capability::Pointer);
++
++        let v7_seat_id = match state.high_res_axis.seats.get_mut(&data.global_name) {
++            Some(entry) => {
++                if has_pointer && entry.pointer.is_none() {
++                    entry.pointer = Some(seat.get_pointer(qh, HighResPointerData::default()));
++                } else if !has_pointer {
++                    if let Some(pointer) = entry.pointer.take() {
++                        if pointer.version() >= 3 {
++                            pointer.release();
++                        }
++                    }
++                }
++                entry.v7_seat_id.clone()
++            },
++            None => return,
++        };
++
++        if let Some(v7_seat_id) = v7_seat_id {
++            if let Some(winit_seat) = state.seats.get_mut(&v7_seat_id) {
++                winit_seat.has_high_res_pointer = has_pointer;
++            }
++        }
++    }
++}
++
++impl Dispatch<WlPointer, HighResPointerData, WinitState> for HighResAxisState {
++    fn event(
++        state: &mut WinitState,
++        pointer: &WlPointer,
++        event: wl_pointer::Event,
++        udata: &HighResPointerData,
++        _conn: &Connection,
++        _qh: &QueueHandle<WinitState>,
++    ) {
++        match event {
++            wl_pointer::Event::Enter { surface, .. } => {
++                let mut inner = udata.inner.lock().unwrap();
++                inner.surface = Some(surface);
++                if inner.pending.is_none() {
++                    inner.phase = TouchPhase::Ended;
++                }
++            },
++            wl_pointer::Event::Leave { surface, .. } => {
++                let mut inner = udata.inner.lock().unwrap();
++                if inner.surface.as_ref() == Some(&surface) {
++                    inner.surface = None;
++                }
++                if inner.pending.is_none() {
++                    inner.phase = TouchPhase::Ended;
++                }
++            },
++            wl_pointer::Event::Axis { axis: WEnum::Value(axis), value, .. } => {
++                if value.is_finite() {
++                    let mut inner = udata.inner.lock().unwrap();
++                    if inner.pending.is_none() {
++                        inner.pending_surface = inner.surface.clone();
++                    }
++                    let frame = inner.pending.get_or_insert_with(PendingAxisFrame::default);
++                    match axis {
++                        wl_pointer::Axis::VerticalScroll => frame.vertical.absolute += value,
++                        wl_pointer::Axis::HorizontalScroll => frame.horizontal.absolute += value,
++                        _ => {},
++                    }
++                }
++            },
++            wl_pointer::Event::AxisSource { axis_source: WEnum::Value(source) } => {
++                let mut inner = udata.inner.lock().unwrap();
++                if inner.pending.is_none() {
++                    inner.pending_surface = inner.surface.clone();
++                }
++                inner.pending.get_or_insert_with(PendingAxisFrame::default).source = Some(source);
++            },
++            wl_pointer::Event::AxisStop { axis: WEnum::Value(axis), .. } => {
++                let mut inner = udata.inner.lock().unwrap();
++                if inner.pending.is_none() {
++                    inner.pending_surface = inner.surface.clone();
++                }
++                let frame = inner.pending.get_or_insert_with(PendingAxisFrame::default);
++                match axis {
++                    wl_pointer::Axis::VerticalScroll => frame.vertical.stop = true,
++                    wl_pointer::Axis::HorizontalScroll => frame.horizontal.stop = true,
++                    _ => {},
++                }
++            },
++            wl_pointer::Event::AxisDiscrete { axis: WEnum::Value(axis), discrete } => {
++                let mut inner = udata.inner.lock().unwrap();
++                if inner.pending.is_none() {
++                    inner.pending_surface = inner.surface.clone();
++                }
++                let frame = inner.pending.get_or_insert_with(PendingAxisFrame::default);
++                match axis {
++                    wl_pointer::Axis::VerticalScroll => {
++                        frame.vertical.discrete = frame.vertical.discrete.saturating_add(discrete);
++                    },
++                    wl_pointer::Axis::HorizontalScroll => {
++                        frame.horizontal.discrete =
++                            frame.horizontal.discrete.saturating_add(discrete);
++                    },
++                    _ => {},
++                }
++            },
++            wl_pointer::Event::AxisValue120 { axis: WEnum::Value(axis), value120 } => {
++                let mut inner = udata.inner.lock().unwrap();
++                if inner.pending.is_none() {
++                    inner.pending_surface = inner.surface.clone();
++                }
++                let frame = inner.pending.get_or_insert_with(PendingAxisFrame::default);
++                match axis {
++                    wl_pointer::Axis::VerticalScroll => {
++                        frame.vertical.value120 = frame.vertical.value120.saturating_add(value120);
++                    },
++                    wl_pointer::Axis::HorizontalScroll => {
++                        frame.horizontal.value120 =
++                            frame.horizontal.value120.saturating_add(value120);
++                    },
++                    _ => {},
++                }
++            },
++            wl_pointer::Event::Frame => {
++                let (surface, frame, surface_changed) = {
++                    let mut inner = udata.inner.lock().unwrap();
++                    let pending = inner.pending.take();
++                    let pending_surface = inner.pending_surface.take();
++                    let Some(frame) = pending else {
++                        if inner.surface.is_none() {
++                            inner.phase = TouchPhase::Ended;
++                        }
++                        return;
++                    };
++                    let Some(surface) = pending_surface.or_else(|| inner.surface.clone()) else {
++                        inner.phase = TouchPhase::Ended;
++                        return;
++                    };
++                    let surface_changed = inner.surface.as_ref() != Some(&surface);
++                    (surface, frame, surface_changed)
++                };
++
++                let parent_surface = match surface.data::<SurfaceData>() {
++                    Some(data) => data.parent_surface().unwrap_or(&surface),
++                    None => {
++                        if surface_changed {
++                            udata.inner.lock().unwrap().phase = TouchPhase::Ended;
++                        }
++                        return;
++                    },
++                };
++                let window_id = wayland::make_wid(parent_surface);
++                let scale_factor = match state.windows.get_mut().get(&window_id) {
++                    Some(window) => window.lock().unwrap().scale_factor(),
++                    None => {
++                        if surface_changed {
++                            udata.inner.lock().unwrap().phase = TouchPhase::Ended;
++                        }
++                        return;
++                    },
++                };
++
++                let mut inner = udata.inner.lock().unwrap();
++                let wheel = translate_axis_frame(
++                    frame,
++                    scale_factor,
++                    pointer.version() >= 5,
++                    &mut inner.phase,
++                );
++                if surface_changed {
++                    inner.phase = TouchPhase::Ended;
++                }
++                drop(inner);
++
++                if let Some((delta, phase)) = wheel {
++                    let device_id =
++                        crate::event::DeviceId(crate::platform_impl::DeviceId::Wayland(DeviceId));
++                    state.events_sink.push_window_event(
++                        WindowEvent::MouseWheel { device_id, delta, phase },
++                        window_id,
++                    );
++                }
++            },
++            // Motion, Button, AxisRelativeDirection (v9), and unknown variants: cursor/button
++            // handling remains on sctk's ThemedPointer.
++            _ => {},
++        }
++    }
++}
++
++delegate_dispatch!(WinitState: [WlSeat: HighResSeatData] => HighResAxisState);
++delegate_dispatch!(WinitState: [WlPointer: HighResPointerData] => HighResAxisState);
++
++#[cfg(test)]
++mod tests {
++    use super::{translate_axis_frame, value120_to_lines, AxisFrame, PendingAxisFrame};
++    use crate::dpi::PhysicalPosition;
++    use crate::event::{MouseScrollDelta, TouchPhase};
++    use sctk::reexports::client::protocol::wl_pointer::AxisSource;
++
++    #[test]
++    fn value120_fractional_and_whole_detents_scale_proportionally() {
++        assert_eq!(value120_to_lines(0), 0.0);
++        assert_eq!(value120_to_lines(15), -0.125);
++        assert_eq!(value120_to_lines(30), -0.25);
++        assert_eq!(value120_to_lines(60), -0.5);
++        assert_eq!(value120_to_lines(120), -1.0);
++        assert_eq!(value120_to_lines(-120), 1.0);
++        assert_eq!(value120_to_lines(240), -2.0);
++        assert!(value120_to_lines(i32::MIN).is_finite());
++
++        let mut stored = TouchPhase::Ended;
++        for (v120, expected_y) in [(15, -0.125), (30, -0.25), (60, -0.5), (120, -1.0)] {
++            let frame = PendingAxisFrame {
++                vertical: AxisFrame {
++                    absolute: f64::from(v120) / 8.0,
++                    value120: v120,
++                    ..Default::default()
++                },
++                source: Some(AxisSource::Wheel),
++                ..Default::default()
++            };
++            let got = translate_axis_frame(frame, 2.0, true, &mut stored);
++            assert_eq!(got, Some((MouseScrollDelta::LineDelta(0.0, expected_y), TouchPhase::Moved)));
++            assert_eq!(stored, TouchPhase::Ended, "wheel must never stick stored_phase");
++        }
++    }
++
++    #[test]
++    fn v7_discrete_and_sub_detent_wheel_frames_never_stick_phase_or_double_count() {
++        let mut stored = TouchPhase::Ended;
++
++        // v7 sub-detent axis-only wheel frame: unphased Moved, stored_phase stays Ended.
++        let sub_detent = PendingAxisFrame {
++            vertical: AxisFrame { absolute: 1.875, ..Default::default() },
++            source: Some(AxisSource::Wheel),
++            ..Default::default()
++        };
++        assert_eq!(
++            translate_axis_frame(sub_detent, 2.0, true, &mut stored),
++            Some((
++                MouseScrollDelta::PixelDelta(PhysicalPosition::new(0.0, -3.75)),
++                TouchPhase::Moved,
++            )),
++        );
++        assert_eq!(stored, TouchPhase::Ended);
++
++        // v7 detent frame with both axis and discrete: emits LineDelta once without double-count.
++        let discrete = PendingAxisFrame {
++            vertical: AxisFrame { absolute: 15.0, discrete: 1, ..Default::default() },
++            source: Some(AxisSource::Wheel),
++            ..Default::default()
++        };
++        assert_eq!(
++            translate_axis_frame(discrete, 2.0, true, &mut stored),
++            Some((MouseScrollDelta::LineDelta(0.0, -1.0), TouchPhase::Moved)),
++        );
++        assert_eq!(stored, TouchPhase::Ended);
++
++        // Follow-up touchpad scroll begins cleanly with TouchPhase::Started.
++        let finger_start = PendingAxisFrame {
++            vertical: AxisFrame { absolute: 2.5, ..Default::default() },
++            source: Some(AxisSource::Finger),
++            ..Default::default()
++        };
++        assert_eq!(
++            translate_axis_frame(finger_start, 1.0, true, &mut stored),
++            Some((
++                MouseScrollDelta::PixelDelta(PhysicalPosition::new(0.0, -30.0)),
++                TouchPhase::Started,
++            )),
++        );
++        assert_eq!(stored, TouchPhase::Started);
++
++        // Partial axis_stop on non-moving horizontal axis keeps vertical gesture Moved.
++        let partial_stop = PendingAxisFrame {
++            horizontal: AxisFrame { stop: true, ..Default::default() },
++            vertical: AxisFrame { absolute: 1.0, ..Default::default() },
++            source: Some(AxisSource::Finger),
++        };
++        assert_eq!(
++            translate_axis_frame(partial_stop, 1.0, true, &mut stored),
++            Some((
++                MouseScrollDelta::PixelDelta(PhysicalPosition::new(0.0, -12.0)),
++                TouchPhase::Moved,
++            )),
++        );
++        assert_eq!(stored, TouchPhase::Moved);
++
++        // Final stop ends gesture; duplicate stop while idle emits None.
++        let finger_stop = PendingAxisFrame {
++            vertical: AxisFrame { stop: true, ..Default::default() },
++            source: Some(AxisSource::Finger),
++            ..Default::default()
++        };
++        assert_eq!(
++            translate_axis_frame(finger_stop, 1.0, true, &mut stored),
++            Some((
++                MouseScrollDelta::PixelDelta(PhysicalPosition::new(0.0, 0.0)),
++                TouchPhase::Ended,
++            )),
++        );
++        assert_eq!(stored, TouchPhase::Ended);
++        assert_eq!(translate_axis_frame(finger_stop, 1.0, true, &mut stored), None);
++    }
++
++    #[test]
++    fn wheel_tilt_and_pre_v5_unframed_stay_unphased() {
++        let mut stored = TouchPhase::Ended;
++
++        let tilt = PendingAxisFrame {
++            horizontal: AxisFrame { value120: -120, ..Default::default() },
++            source: Some(AxisSource::WheelTilt),
++            ..Default::default()
++        };
++        assert_eq!(
++            translate_axis_frame(tilt, 1.0, true, &mut stored),
++            Some((MouseScrollDelta::LineDelta(1.0, 0.0), TouchPhase::Moved)),
++        );
++        assert_eq!(stored, TouchPhase::Ended);
++
++        let pre_v5 = PendingAxisFrame {
++            vertical: AxisFrame { absolute: 15.0, ..Default::default() },
++            ..Default::default()
++        };
++        assert_eq!(
++            translate_axis_frame(pre_v5, 1.0, false, &mut stored),
++            Some((
++                MouseScrollDelta::PixelDelta(PhysicalPosition::new(0.0, -15.0)),
++                TouchPhase::Moved,
++            )),
++        );
++        assert_eq!(stored, TouchPhase::Ended);
++    }
++}
 diff --git a/src/platform_impl/linux/wayland/seat/pointer/mod.rs b/src/platform_impl/linux/wayland/seat/pointer/mod.rs
-index 3dcb00b..fd7c2f3 100644
+index 3dcb00b..71dde43 100644
 --- a/src/platform_impl/linux/wayland/seat/pointer/mod.rs
 +++ b/src/platform_impl/linux/wayland/seat/pointer/mod.rs
 @@ -16,6 +16,7 @@ use sctk::reexports::protocols::wp::pointer_constraints::zv1::client::zwp_locked
@@ -1173,43 +1824,133 @@ index 3dcb00b..fd7c2f3 100644
  use sctk::reexports::client::globals::{BindError, GlobalList};
  use sctk::reexports::csd_frame::FrameClick;
  use sctk::reexports::protocols::wp::viewporter::client::wp_viewport::WpViewport;
-@@ -33,6 +34,7 @@ use crate::event::{ElementState, MouseButton, MouseScrollDelta, TouchPhase, Wind
+@@ -28,13 +29,17 @@ use sctk::seat::pointer::{
+ use sctk::seat::SeatState;
+ 
+ use crate::dpi::{LogicalPosition, PhysicalPosition};
+-use crate::event::{ElementState, MouseButton, MouseScrollDelta, TouchPhase, WindowEvent};
++use crate::event::{ElementState, MouseButton, TouchPhase, WindowEvent};
+ 
  use crate::platform_impl::wayland::state::WinitState;
  use crate::platform_impl::wayland::{self, DeviceId, WindowId};
  
++pub mod axis_value120;
 +pub mod pointer_gestures;
  pub mod relative_pointer;
  
++use self::axis_value120::{translate_axis_frame, AxisFrame, PendingAxisFrame};
++
  impl PointerHandler for WinitState {
-@@ -169,7 +171,7 @@ impl PointerHandler for WinitState {
+     fn pointer_frame(
+         &mut self,
+@@ -52,6 +57,8 @@ impl PointerHandler for WinitState {
+             },
+         };
+ 
++        let has_high_res_pointer = seat_state.has_high_res_pointer;
++
+         let themed_pointer = match seat_state.pointer.as_ref() {
+             Some(pointer) => pointer,
+             None => {
+@@ -141,8 +148,11 @@ impl PointerHandler for WinitState {
+                 PointerEventKind::Leave { .. } => {
+                     window.pointer_left(Arc::downgrade(themed_pointer));
+ 
+-                    // Remove the active surface.
+-                    pointer.winit_data().inner.lock().unwrap().surface = None;
++                    // Remove the active surface and clear any stale scroll phase.
++                    let mut pointer_data = pointer.winit_data().inner.lock().unwrap();
++                    pointer_data.surface = None;
++                    pointer_data.phase = TouchPhase::Ended;
++                    drop(pointer_data);
+ 
+                     self.events_sink
+                         .push_window_event(WindowEvent::CursorLeft { device_id }, window_id);
+@@ -169,50 +179,42 @@ impl PointerHandler for WinitState {
                          window_id,
                      );
                  },
 -                PointerEventKind::Axis { horizontal, vertical, .. } => {
+-                    // Get the current phase.
+-                    let mut pointer_data = pointer.winit_data().inner.lock().unwrap();
+-
+-                    let has_discrete_scroll = horizontal.discrete != 0 || vertical.discrete != 0;
+-
+-                    // Figure out what to do about start/ended phases here.
+-                    //
+-                    // Figure out how to deal with `Started`. Also the `Ended` is not guaranteed
+-                    // to be sent for mouse wheels.
+-                    let phase = if horizontal.stop || vertical.stop {
+-                        TouchPhase::Ended
+-                    } else {
+-                        match pointer_data.phase {
+-                            // Discrete scroll only results in moved events.
+-                            _ if has_discrete_scroll => TouchPhase::Moved,
+-                            TouchPhase::Started | TouchPhase::Moved => TouchPhase::Moved,
+-                            _ => TouchPhase::Started,
+-                        }
+-                    };
 +                PointerEventKind::Axis { horizontal, vertical, source, .. } => {
-                     // Get the current phase.
-                     let mut pointer_data = pointer.winit_data().inner.lock().unwrap();
++                    // When a companion v8 wl_pointer is active on this seat, it owns all axis
++                    // frames (including `axis_value120`); skip the v7 pointer to avoid
++                    // double-counting.
++                    if has_high_res_pointer {
++                        continue;
++                    }
  
-@@ -203,8 +205,17 @@ impl PointerHandler for WinitState {
-                         )
-                     } else {
-                         // NOTE: Wayland sign convention is the inverse of winit.
-+                        use sctk::reexports::client::protocol::wl_pointer::AxisSource;
-+                        // Chromium 152, wayland_pointer.cc: OnAxis converts surface units by
-+                        // kWheelDelta / kAxisValueScale. Only finger and continuous sources use
-+                        // this gain here: a wheel can send axis-only frames between detents.
-+                        const FINGER_POINTS_PER_AXIS_UNIT: f64 = 120.0 / 10.0;
-+                        let gain = match source {
-+                            Some(AxisSource::Finger | AxisSource::Continuous) => FINGER_POINTS_PER_AXIS_UNIT,
-+                            _ => 1.0,
-+                        };
-                         MouseScrollDelta::PixelDelta(
+-                    // Update the phase.
+-                    pointer_data.phase = phase;
+-
+-                    // Mice events have both pixel and discrete delta's at the same time. So prefer
+-                    // the discrete values if they are present.
+-                    let delta = if has_discrete_scroll {
+-                        // NOTE: Wayland sign convention is the inverse of winit.
+-                        MouseScrollDelta::LineDelta(
+-                            (-horizontal.discrete) as f32,
+-                            (-vertical.discrete) as f32,
+-                        )
+-                    } else {
+-                        // NOTE: Wayland sign convention is the inverse of winit.
+-                        MouseScrollDelta::PixelDelta(
 -                            LogicalPosition::new(-horizontal.absolute, -vertical.absolute)
-+                            LogicalPosition::new(-horizontal.absolute * gain, -vertical.absolute * gain)
-                                 .to_physical(scale_factor),
-                         )
+-                                .to_physical(scale_factor),
+-                        )
++                    let mut pointer_data = pointer.winit_data().inner.lock().unwrap();
++                    let frame = PendingAxisFrame {
++                        horizontal: AxisFrame {
++                            absolute: horizontal.absolute,
++                            discrete: horizontal.discrete,
++                            value120: 0,
++                            stop: horizontal.stop,
++                        },
++                        vertical: AxisFrame {
++                            absolute: vertical.absolute,
++                            discrete: vertical.discrete,
++                            value120: 0,
++                            stop: vertical.stop,
++                        },
++                        source,
                      };
-@@ -432,6 +443,47 @@ impl Deref for PointerConstraintsState {
+ 
+-                    self.events_sink.push_window_event(
+-                        WindowEvent::MouseWheel { device_id, delta, phase },
+-                        window_id,
+-                    )
++                    if let Some((delta, phase)) = translate_axis_frame(
++                        frame,
++                        scale_factor,
++                        pointer.version() >= 5,
++                        &mut pointer_data.phase,
++                    ) {
++                        self.events_sink.push_window_event(
++                            WindowEvent::MouseWheel { device_id, delta, phase },
++                            window_id,
++                        );
++                    }
+                 },
+             }
+         }
+@@ -432,6 +434,47 @@ impl Deref for PointerConstraintsState {
      }
  }
  
@@ -1257,7 +1998,7 @@ index 3dcb00b..fd7c2f3 100644
  impl Dispatch<ZwpPointerConstraintsV1, GlobalData, WinitState> for PointerConstraintsState {
      fn event(
          _state: &mut WinitState,
-@@ -500,3 +552,4 @@ delegate_dispatch!(WinitState: [ WpCursorShapeDeviceV1: GlobalData] => SeatState
+@@ -500,3 +543,4 @@ delegate_dispatch!(WinitState: [ WpCursorShapeDeviceV1: GlobalData] => SeatState
  delegate_dispatch!(WinitState: [ZwpPointerConstraintsV1: GlobalData] => PointerConstraintsState);
  delegate_dispatch!(WinitState: [ZwpLockedPointerV1: GlobalData] => PointerConstraintsState);
  delegate_dispatch!(WinitState: [ZwpConfinedPointerV1: GlobalData] => PointerConstraintsState);
@@ -1630,7 +2371,7 @@ index 124504f..86dc8b4 100644
              };
  
 diff --git a/src/platform_impl/linux/wayland/state.rs b/src/platform_impl/linux/wayland/state.rs
-index 13ef99c..aec554f 100644
+index 13ef99c..0fe4738 100644
 --- a/src/platform_impl/linux/wayland/state.rs
 +++ b/src/platform_impl/linux/wayland/state.rs
 @@ -23,16 +23,18 @@ use sctk::shm::slot::SlotPool;
@@ -1643,8 +2384,8 @@ index 13ef99c..aec554f 100644
  use crate::platform_impl::wayland::seat::{
 -    PointerConstraintsState, RelativePointerState, TextInputState, WinitPointerData,
 -    WinitPointerDataExt, WinitSeatState,
-+    PointerConstraintsState, PointerGesturesState, PointerWarpState, RelativePointerState,
-+    TextInputState, WinitPointerData, WinitPointerDataExt, WinitSeatState,
++    HighResAxisState, PointerConstraintsState, PointerGesturesState, PointerWarpState,
++    RelativePointerState, TextInputState, WinitPointerData, WinitPointerDataExt, WinitSeatState,
  };
  use crate::platform_impl::wayland::types::kwin_blur::KWinBlurManager;
  use crate::platform_impl::wayland::types::wp_fractional_scaling::FractionalScalingManager;
@@ -1654,7 +2395,17 @@ index 13ef99c..aec554f 100644
  use crate::platform_impl::wayland::window::{WindowRequests, WindowState};
  use crate::platform_impl::wayland::{WaylandError, WindowId};
  use crate::platform_impl::OsError;
-@@ -94,12 +96,21 @@ pub struct WinitState {
+@@ -54,6 +56,9 @@ pub struct WinitState {
+     /// The seat state responsible for all sorts of input.
+     pub seat_state: SeatState,
+ 
++    /// Companion `wl_seat` v8+ pointer axis handler (`wl_pointer::Event::AxisValue120`).
++    pub high_res_axis: HighResAxisState,
++
+     /// The shm for software buffers, such as cursors.
+     pub shm: Shm,
+ 
+@@ -94,12 +99,21 @@ pub struct WinitState {
      /// Xdg activation.
      pub xdg_activation: Option<XdgActivationState>,
  
@@ -1676,7 +2427,7 @@ index 13ef99c..aec554f 100644
      /// Viewporter state on the given window.
      pub viewporter_state: Option<ViewporterState>,
  
-@@ -115,6 +126,11 @@ pub struct WinitState {
+@@ -115,6 +129,11 @@ pub struct WinitState {
      /// Whether we have dispatched events to the user thus we want to
      /// send `AboutToWait` and normally wakeup the user.
      pub dispatched_events: bool,
@@ -1688,7 +2439,7 @@ index 13ef99c..aec554f 100644
  }
  
  impl WinitState {
-@@ -123,6 +139,19 @@ impl WinitState {
+@@ -123,6 +142,19 @@ impl WinitState {
          queue_handle: &QueueHandle<Self>,
          loop_handle: LoopHandle<'static, WinitState>,
      ) -> Result<Self, OsError> {
@@ -1708,7 +2459,7 @@ index 13ef99c..aec554f 100644
          let registry_state = RegistryState::new(globals);
          let compositor_state =
              CompositorState::bind(globals, queue_handle).map_err(WaylandError::Bind)?;
-@@ -139,7 +168,10 @@ impl WinitState {
+@@ -139,15 +171,21 @@ impl WinitState {
          };
  
          let output_state = OutputState::new(globals, queue_handle);
@@ -1719,8 +2470,26 @@ index 13ef99c..aec554f 100644
 +        }
  
          let seat_state = SeatState::new(globals, queue_handle);
++        let v7_seats: Vec<_> = seat_state.seats().collect();
  
-@@ -169,6 +201,8 @@ impl WinitState {
+         let mut seats = AHashMap::default();
+-        for seat in seat_state.seats() {
++        for seat in &v7_seats {
+             seats.insert(seat.id(), WinitSeatState::new());
+         }
+ 
++        let high_res_axis = HighResAxisState::new(globals, queue_handle, &v7_seats);
++
+         let (viewporter_state, fractional_scaling_manager) =
+             if let Ok(fsm) = FractionalScalingManager::new(globals, queue_handle) {
+                 (ViewporterState::new(globals, queue_handle).ok(), Some(fsm))
+@@ -164,11 +202,14 @@ impl WinitState {
+             subcompositor_state: subcompositor_state.map(Arc::new),
+             output_state,
+             seat_state,
++            high_res_axis,
+             shm,
+             custom_cursor_pool,
  
              xdg_shell: XdgShell::bind(globals, queue_handle).map_err(WaylandError::Bind)?,
              xdg_activation: XdgActivationState::bind(globals, queue_handle).ok(),
@@ -1729,7 +2498,7 @@ index 13ef99c..aec554f 100644
  
              windows: Default::default(),
              window_requests: Default::default(),
-@@ -182,9 +216,11 @@ impl WinitState {
+@@ -182,9 +223,11 @@ impl WinitState {
              text_input_state: TextInputState::new(globals, queue_handle).ok(),
  
              relative_pointer: RelativePointerState::new(globals, queue_handle).ok(),
@@ -1741,7 +2510,7 @@ index 13ef99c..aec554f 100644
              pointer_surfaces: Default::default(),
  
              monitors: Arc::new(Mutex::new(monitors)),
-@@ -192,6 +228,7 @@ impl WinitState {
+@@ -192,6 +235,7 @@ impl WinitState {
              loop_handle,
              // Make it true by default.
              dispatched_events: true,
@@ -1749,7 +2518,7 @@ index 13ef99c..aec554f 100644
          })
      }
  
-@@ -283,7 +320,7 @@ impl WindowHandler for WinitState {
+@@ -283,7 +327,7 @@ impl WindowHandler for WinitState {
          };
  
          // Populate the configure to the window.
@@ -1758,7 +2527,7 @@ index 13ef99c..aec554f 100644
              .windows
              .get_mut()
              .get_mut(&window_id)
-@@ -291,6 +328,8 @@ impl WindowHandler for WinitState {
+@@ -291,6 +335,8 @@ impl WindowHandler for WinitState {
              .lock()
              .unwrap()
              .configure(configure, &self.shm, &self.subcompositor_state);
@@ -1767,7 +2536,7 @@ index 13ef99c..aec554f 100644
  
          // NOTE: configure demands wl_surface::commit, however winit doesn't commit on behalf of the
          // users, since it can break a lot of things, thus it'll ask users to redraw instead.
-@@ -312,24 +351,29 @@ impl OutputHandler for WinitState {
+@@ -312,24 +358,29 @@ impl OutputHandler for WinitState {
      }
  
      fn new_output(&mut self, _: &Connection, _: &QueueHandle<Self>, output: WlOutput) {
@@ -1805,7 +2574,7 @@ index 13ef99c..aec554f 100644
          }
      }
  }
-@@ -352,6 +396,8 @@ impl CompositorHandler for WinitState {
+@@ -352,6 +403,8 @@ impl CompositorHandler for WinitState {
          _: &WlSurface,
          _: &WlOutput,
      ) {
@@ -1814,7 +2583,7 @@ index 13ef99c..aec554f 100644
      }
  
      fn surface_leave(
-@@ -361,6 +407,8 @@ impl CompositorHandler for WinitState {
+@@ -361,6 +414,8 @@ impl CompositorHandler for WinitState {
          _: &WlSurface,
          _: &WlOutput,
      ) {
@@ -1823,7 +2592,16 @@ index 13ef99c..aec554f 100644
      }
  
      fn scale_factor_changed(
-@@ -433,3 +481,117 @@ sctk::delegate_registry!(WinitState);
+@@ -397,7 +452,7 @@ impl CompositorHandler for WinitState {
+ }
+ 
+ impl ProvidesRegistryState for WinitState {
+-    sctk::registry_handlers![OutputState, SeatState];
++    sctk::registry_handlers![OutputState, SeatState, HighResAxisState];
+ 
+     fn registry(&mut self) -> &mut RegistryState {
+         &mut self.registry_state
+@@ -433,3 +488,117 @@ sctk::delegate_registry!(WinitState);
  sctk::delegate_shm!(WinitState);
  sctk::delegate_xdg_shell!(WinitState);
  sctk::delegate_xdg_window!(WinitState);
