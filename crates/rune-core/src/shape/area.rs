@@ -144,6 +144,70 @@ impl Area {
         }))
     }
 
+    /// Returns a copy transformed by column-major 2×3 affine matrix `[a, b, c, d, tx, ty]`
+    /// (`x' = a * x + c * y + tx`, `y' = b * x + d * y + ty`), reusing the existing
+    /// triangulation without re-triangulating. Returns an empty `Area` for singular or
+    /// non-finite matrices, and flips triangle winding and AA edge bits under reflections.
+    pub fn transformed(&self, affine: [f32; 6]) -> Area {
+        if self.is_empty() {
+            return self.clone();
+        }
+        let [a, b, c, d, tx, ty] = affine;
+        if !affine.iter().all(|v| v.is_finite()) {
+            return Area(Arc::new(Inner {
+                contours: Vec::new(),
+                rule: self.0.rule,
+                bounds: None,
+                verts: Vec::new(),
+                tris: Vec::new(),
+            }));
+        }
+        if (a - 1.0).abs() <= 1e-6
+            && b.abs() <= 1e-6
+            && c.abs() <= 1e-6
+            && (d - 1.0).abs() <= 1e-6
+            && tx.abs() <= 1e-6
+            && ty.abs() <= 1e-6
+        {
+            return self.clone();
+        }
+        let det = a * d - b * c;
+        if !det.is_finite() || det.abs() <= 1e-12 {
+            return Area(Arc::new(Inner {
+                contours: Vec::new(),
+                rule: self.0.rule,
+                bounds: None,
+                verts: Vec::new(),
+                tris: Vec::new(),
+            }));
+        }
+        let xform = |p: [f32; 2]| [a * p[0] + c * p[1] + tx, b * p[0] + d * p[1] + ty];
+        let contours: Vec<Vec<[f32; 2]>> =
+            self.0.contours.iter().map(|ctr| ctr.iter().copied().map(xform).collect()).collect();
+        let verts: Vec<[f32; 2]> = self.0.verts.iter().copied().map(xform).collect();
+        let bounds = contours
+            .iter()
+            .flatten()
+            .filter(|p| p[0].is_finite() && p[1].is_finite())
+            .fold(None, |acc: Option<[f32; 4]>, p| {
+                let [x0, y0, x1, y1] = acc.unwrap_or([p[0], p[1], p[0], p[1]]);
+                Some([x0.min(p[0]), y0.min(p[1]), x1.max(p[0]), y1.max(p[1])])
+            });
+        let tris = if det < 0.0 {
+            self.0
+                .tris
+                .iter()
+                .map(|&([ia, ib, ic], aa)| {
+                    let flipped = (aa & 0b010) | ((aa & 0b001) << 2) | ((aa & 0b100) >> 2);
+                    ([ia, ic, ib], flipped)
+                })
+                .collect()
+        } else {
+            self.0.tris.clone()
+        };
+        Area(Arc::new(Inner { contours, rule: self.0.rule, bounds, verts, tris }))
+    }
+
     /// Whether `self` and `other` share one triangulation (one is a clone of the other).
     #[doc(hidden)]
     pub fn shares(&self, other: &Area) -> bool {

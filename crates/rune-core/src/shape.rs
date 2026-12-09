@@ -610,7 +610,7 @@ impl Shape {
 pub const DRAW_RAMP: f32 = 8.0;
 
 /// The polyline `points` from `from` to `to` along its length (`from` < `to`).
-fn slice(points: &[[f32; 2]], from: f32, to: f32) -> Vec<[f32; 2]> {
+pub(crate) fn slice(points: &[[f32; 2]], from: f32, to: f32) -> Vec<[f32; 2]> {
     let lerp = |a: [f32; 2], b: [f32; 2], at: f32, d: f32| {
         let k = if d > 0.0 { (at / d).clamp(0.0, 1.0) } else { 0.0 };
         [a[0] + (b[0] - a[0]) * k, a[1] + (b[1] - a[1]) * k]
@@ -635,15 +635,15 @@ fn slice(points: &[[f32; 2]], from: f32, to: f32) -> Vec<[f32; 2]> {
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
-struct Subpath {
-    points: Vec<[f32; 2]>,
-    closed: bool,
+pub(crate) struct Subpath {
+    pub(crate) points: Vec<[f32; 2]>,
+    pub(crate) closed: bool,
 }
 
 /// A path built from lines and Bézier curves, flattened to polylines for [`Shape`].
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Path {
-    subpaths: Vec<Subpath>,
+    pub(crate) subpaths: Vec<Subpath>,
 }
 
 /// Flattening tolerance, in points: curves stay within this of their true position.
@@ -786,7 +786,7 @@ impl Path {
     }
 }
 
-fn dist(a: [f32; 2], b: [f32; 2]) -> f32 {
+pub(crate) fn dist(a: [f32; 2], b: [f32; 2]) -> f32 {
     ((b[0] - a[0]).powi(2) + (b[1] - a[1]).powi(2)).sqrt()
 }
 
