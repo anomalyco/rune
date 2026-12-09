@@ -316,7 +316,7 @@ impl RuntimeCore {
                 clip = axes.intersect(clip, rs);
                 let (own, origin) = self.scroll_edge_fade(i, fade_axes.mask_fade(f), rs, sc * s, p.rect.edges()[3]);
                 own_child_fade = own;
-                inherit_fade(&mut fade, &mut fade_origin, origin, own);
+                inherit_fade(&mut fade, &mut fade_origin, clip, origin, own);
                 let root_inh = self.root_inh();
                 self.paint.note_slide(&self.tree.nodes, &self.motion, &self.scene, self.instances.len(), s, self.viewport, self.reduced_motion, root_inh, i, outer, rect_pt, rs, (if unscaled { 1.0 } else { sc }, sc));
             } else if n.collapsing() {
@@ -390,8 +390,8 @@ impl RuntimeCore {
                 outer = Some([pinh.clip, pcold.fade, pcold.fade_origin]);
             }
             if self.paint.is_snapshot() { self.paint.snapshot_push_child_clip(i, n.key.as_deref(), pre_child_clip, clip, own_child_fade, skip_paint, effective_opacity, s); }
-            inherit_fade(&mut hit_fade, &mut hit_origin, fade_origin, fade);
             let full_clip = intersect(hit_clip, clip);
+            inherit_fade(&mut hit_fade, &mut hit_origin, full_clip, fade_origin, fade);
             if node_turn.is_some() {
                 if self.paint.unturned_drawn.is_empty() {
                     self.paint.unturned_drawn.resize(n_nodes, ([0.0; 4], NO_CLIP));

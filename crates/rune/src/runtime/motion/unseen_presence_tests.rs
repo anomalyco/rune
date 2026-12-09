@@ -228,3 +228,69 @@ fn exit_scrolled_out_of_clip_ends_at_once_and_unmounts() {
     assert!(!rt.scene.contains(child_id), "clipped-out exit's child unmounts with it");
     assert!(!rt.tree.nodes.iter().any(|n| n.id == leaving_id || n.id == child_id), "clipped-out exit is pruned from the tree");
 }
+
+#[test]
+fn virtual_growth_row_under_zero_scale_ancestor_is_not_trapped_in_entering() {
+    fn row_count(mounted: bool) -> usize {
+        if mounted { 2 } else { 1 }
+    }
+    fn row_key(mounted: bool, i: usize) -> &'static str {
+        match (mounted, i) {
+            (true, 1) => "cmd",
+            _ => "head",
+        }
+    }
+    fn view(mounted: &bool, _: &mut Cx<bool>) -> El {
+        let on = *mounted;
+        let rows = col()
+            .key("rows")
+            .w_full()
+            .growth(crate::el::GrowthSpec::default())
+            .virtual_rows(
+                row_count(on),
+                30.0,
+                move |s: &bool, i| row_key(*s, i).into(),
+                move |s: &bool, i| match row_key(*s, i) {
+                    "cmd" => el()
+                        .w_full()
+                        .h(30.0)
+                        .fill(Color::WHITE)
+                        .fold_glide(Spring::new(0.26, 0.0))
+                        .transition(Transition::opacity()),
+                    _ => el().w_full().h(40.0).fill(Color::WHITE),
+                },
+            );
+        col()
+            .w_full()
+            .h_full()
+            .scale(0.0)
+            .child(col().w_full().h_full().scroll(ScrollSpec { stick_bottom: true }).child(rows))
+    }
+
+    let mut rt = Runtime::new(false, view, (240.0, 180.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+
+    // A 0-dt commit mounts `cmd` at `g.h == 0.0` (`rh == 0.0`); it waits one growth step.
+    rt.update(|mounted, tx| {
+        *mounted = true;
+        tx.grow_visible_tail("rows");
+    });
+    rt.frame(0.0);
+    assert!(
+        rt.commit.virtuals.values().any(|v| v.entering.contains("cmd")),
+        "0-dt mount waits in v.entering while g.h is still zero"
+    );
+
+    // As soon as `step_growth` advances `g.h > 1e-4`, `rh` stays `0.0` under `scale(0.0)`,
+    // and `land_unseen_entrances` must drain `v.entering` and land its unseen entrance.
+    rt.frame(1.0 / 120.0);
+    assert!(
+        rt.commit.virtuals.values().all(|v| v.entering.is_empty()),
+        "virtual growth row under zero-scale ancestor must not stay trapped in v.entering"
+    );
+    rt.frame(0.0);
+    let Some(cmd_node) = rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some("cmd")) else { panic!("cmd mounted") };
+    let Some(pres) = rt.scene.presented(cmd_node.id) else { panic!("cmd presented") };
+    let op = pres.opacity;
+    assert!((op - 1.0).abs() < 1e-3, "unseen zero-scale entrance lands immediately once g.h advances, got {op}");
+}

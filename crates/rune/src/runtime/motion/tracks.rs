@@ -888,7 +888,9 @@ impl RuntimeCore {
             for (k, id) in stack.order.iter().enumerate() {
                 let Some(g) = self.motion.grows.get_mut(id) else { continue };
                 let h0 = g.h;
-                let in_run = in_runs.contains(id);
+                let run_row = in_runs.iter().find(|&&(rid, _)| rid == *id).copied();
+                let in_run = run_row.is_some();
+                let started_zero = run_row.map_or(h0 <= 1e-4, |(_, z)| z);
                 if let Some(&at) = stack.closing.get(id)
                     && now >= at
                 {
@@ -913,7 +915,7 @@ impl RuntimeCore {
                 }
                 // A row nobody saw last frame draws no feather: it has none to ease, and grows one
                 // again as it comes into view. Skip rows just starting from zero height.
-                if g.mask > 0.0 && h0 > 1e-4 && self.tree.built
+                if g.mask > 0.0 && !started_zero && self.tree.built
                     && self.tree.node_index.get(id).is_some_and(|&i| !self.paint.was_seen(i, true))
                 {
                     g.mask = 0.0;

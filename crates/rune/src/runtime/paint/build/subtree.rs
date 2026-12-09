@@ -566,7 +566,7 @@ impl RuntimeCore {
                     (r[2] - ins[2]).min(clip[2]),
                     (r[3] - ins[3]).min(clip[3]),
                 ];
-                inherit_fade(&mut fade, &mut fade_origin, [r[0] + ins[0], r[1] + ins[1], r[2] - ins[2], r[3] - ins[3]], fea);
+                inherit_fade(&mut fade, &mut fade_origin, clip, [r[0] + ins[0], r[1] + ins[1], r[2] - ins[2], r[3] - ins[3]], fea);
             }
             let m = filter_margin + 2.0;
             let visible = match node_turn {
@@ -703,7 +703,7 @@ impl RuntimeCore {
                 );
                 clip = axes.intersect(clip, rs);
                 let (own, origin) = self.scroll_edge_fade(i, fade_axes.mask_fade(f), rs, sc * s, p.rect.edges()[3]);
-                inherit_fade(&mut fade, &mut fade_origin, origin, own);
+                inherit_fade(&mut fade, &mut fade_origin, clip, origin, own);
             } else if n.collapsing() {
                 clip = intersect(r, clip);
             }
@@ -716,7 +716,7 @@ impl RuntimeCore {
                     let top = if inset > 0.0 { (r[1] + inset * sc * s).floor() } else { r[1] };
                     clip[1] = clip[1].max(top);
                 }
-                inherit_fade(&mut fade, &mut fade_origin, r, [0.0, 0.0, 0.0, self.growth_feather(i)]);
+                inherit_fade(&mut fade, &mut fade_origin, clip, r, [0.0, 0.0, 0.0, self.growth_feather(i)]);
             }
 
             let mut dy = pinh.dy;
@@ -753,8 +753,8 @@ impl RuntimeCore {
                 cover_offset = [dx - plain[0], dy - plain[1]];
                 outer = Some([pinh.clip, pcold.fade, pcold.fade_origin]);
             }
-            inherit_fade(&mut hit_fade, &mut hit_origin, fade_origin, fade);
             let full_clip = intersect(hit_clip, clip);
+            inherit_fade(&mut hit_fade, &mut hit_origin, full_clip, fade_origin, fade);
             if node_turn.is_some() {
                 if self.paint.unturned_drawn.is_empty() {
                     self.paint.unturned_drawn.resize(n_nodes, ([0.0; 4], NO_CLIP));

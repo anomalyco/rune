@@ -251,7 +251,7 @@ impl RuntimeCore {
                 let line = self.tree.nodes[i].text_layout().and_then(TextLayout::single).map_or(crate::el::Flow::Ltr, |l| crate::el::Flow::of_layout(l));
                 let own = if (spec.align == Align::End) != (line == crate::el::Flow::Rtl) { [width, 0.0, 0.0, 0.0] }
                     else { [0.0, 0.0, width, 0.0] };
-                inherit_fade(&mut widths, &mut origins, bounds, own);
+                inherit_fade(&mut widths, &mut origins, text_clip, bounds, own);
             }
             let packed = crate::render::pack_fade(widths, origins, text_clip);
             for instance in &mut self.instances[text_start..] {

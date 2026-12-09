@@ -10,43 +10,55 @@ use rune::{
 };
 
 #[derive(Default)]
+enum AutoMount {
+    #[default]
+    Unscheduled,
+    Waiting(f64),
+    Done,
+}
+
+#[derive(Default)]
 pub(crate) struct LiveTailDemo {
     pub(crate) commands: usize,
-    start: Option<f64>,
-    auto_done: bool,
+    auto: AutoMount,
 }
 
 pub(crate) fn story() -> Story<LiveTailDemo> {
     Story::new("Lists/Live tail growth", LiveTailDemo::default, view)
         .poll(poll)
-        .trigger('r', "Replay timer mount", |s, _| {
-            *s = LiveTailDemo::default();
-        })
-        .trigger('a', "Mount another command row", |s, _| {
+        .trigger('r', "Replay timer mount", |_, _| {})
+        .trigger('a', "Mount another command row", |s, play| {
             s.commands = (s.commands + 1).min(4);
-            s.auto_done = true;
+            s.auto = AutoMount::Done;
+            play.grow_visible_tail("timeline");
         })
         .variant("Auto mount", |_| {})
         .variant("Settled", |s| {
             s.commands = 1;
-            s.auto_done = true;
+            s.auto = AutoMount::Done;
         })
 }
 
 fn poll(s: &mut LiveTailDemo, _clock: f64, tx: &mut Tx) -> bool {
-    if s.auto_done {
-        return false;
+    let now = tx.t();
+    match s.auto {
+        AutoMount::Done => false,
+        AutoMount::Unscheduled => {
+            s.auto = AutoMount::Waiting(now + 0.30);
+            tx.wake_after(Duration::from_millis(300));
+            false
+        }
+        AutoMount::Waiting(due) if now < due => {
+            tx.wake_after(Duration::from_secs_f64(due - now));
+            false
+        }
+        AutoMount::Waiting(_) => {
+            s.commands = 1;
+            s.auto = AutoMount::Done;
+            tx.grow_visible_tail("timeline");
+            true
+        }
     }
-    let t0 = *s.start.get_or_insert_with(|| tx.t());
-    let elapsed = tx.t() - t0;
-    if elapsed < 0.30 {
-        tx.wake_after(Duration::from_millis(20));
-        return false;
-    }
-    s.commands = 1;
-    s.auto_done = true;
-    tx.grow_visible_tail("timeline");
-    true
 }
 
 fn row_count(s: &LiveTailDemo) -> usize {

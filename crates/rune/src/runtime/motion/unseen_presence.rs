@@ -144,8 +144,9 @@ impl RuntimeCore {
                 let Some(&i) = node_index.get(&id) else { return false };
                 let Some(&[x, y, rw, rh]) = drawn.get(i) else { return false };
                 // A row mounting from zero height on a 0-dt poll/timer commit paints at `rh == 0`
-                // before `step_growth` advances `g.h`; wait for its first non-zero draw.
-                if rh <= 1e-4 && grows.get(&id).is_some_and(|g| g.target > 1e-4) {
+                // before `step_growth` advances `g.h`; wait only while `g.h` is still at zero so a
+                // zero-scale or singular-transform ancestor never traps the row in `entering`.
+                if rh <= 1e-4 && grows.get(&id).is_some_and(|g| g.h <= 1e-4 && g.target > 1e-4) {
                     return true;
                 }
                 let clip = screen_clip_of(nodes[i].parent(), inh, turns);
