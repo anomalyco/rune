@@ -932,10 +932,10 @@ mod tests {
     fn oversized_headers_and_invalid_bytes_are_rejected_before_decode() {
         let Some(pb) = test_pasteboard::unique() else { return };
 
-        // Patch a valid JPEG's SOF header to 65535×65535 (~4.3 GP > 64 MP).
+        // Patch a valid JPEG's SOF header to 9000×9000 (81 MP > 64 MP, within ImageIO's 65500-px JPEG cap).
         let mut jpeg_bomb = encode_with_imageio(&png_2x3(), "public.jpeg", None).expect("encode JPEG");
-        assert!(patch_jpeg_sof_dimensions(&mut jpeg_bomb, 65535, 65535));
-        assert_eq!(image_source_primary(&jpeg_bomb).map(|(_, _, sz)| sz), Some((65535, 65535)));
+        assert!(patch_jpeg_sof_dimensions(&mut jpeg_bomb, 9000, 9000));
+        assert_eq!(image_source_primary(&jpeg_bomb).map(|(_, _, sz)| sz), Some((9000, 9000)));
         assert!(image_to_png(&jpeg_bomb, MAX_IMAGE_BYTES).is_none());
         pb.clearContents();
         assert!(pb.setData_forType(Some(&NSData::with_bytes(&jpeg_bomb)), &NSString::from_str("public.jpeg")));
