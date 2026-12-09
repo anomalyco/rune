@@ -50,7 +50,7 @@ mod windows_tests;
 #[cfg(any(x11, test))]
 mod x11;
 #[cfg(target_os = "macos")]
-mod macos;
+pub(crate) mod macos;
 #[cfg(not(target_arch = "wasm32"))]
 #[doc(hidden)]
 pub mod native;
