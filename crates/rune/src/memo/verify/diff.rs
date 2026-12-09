@@ -144,7 +144,7 @@ fn diff_visual(a: &Visual, b: &Visual, path: &str) -> Option<MemoDiff> {
     if a.fill != b.fill {
         return Some(diff(path, "fill", None));
     }
-    if a.radii().iter().zip(b.radii()).any(|(&x, &y)| !f32_eq(x, y)) {
+    if a.radii().into_iter().zip(b.radii()).any(|(x, y)| !f32_eq(x, y)) {
         return Some(diff(path, "radius", None));
     }
     if !f32_eq(a.opacity, b.opacity) {
@@ -571,7 +571,7 @@ fn diff_handlers(a: &Handlers, b: &Handlers, path: &str) -> Option<MemoDiff> {
         }
         && match (&a.custom_a11y_actions, custom_a11y_actions) {
             (None, None) => true,
-            (Some(xa), Some(xb)) => xa.len() == xb.len() && xa.iter().zip(xb).all(|(x, y)| x.id == y.id && x.label == y.label),
+            (Some(xa), Some(xb)) => xa.len() == xb.len() && xa.iter().zip(xb.iter()).all(|(x, y)| x.id == y.id && x.label == y.label),
             _ => false,
         }
         && a.on_paste.as_ref().map(|p| p.rich) == on_paste.as_ref().map(|p| p.rich)
