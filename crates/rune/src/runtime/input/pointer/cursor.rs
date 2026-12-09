@@ -321,14 +321,14 @@ impl RuntimeCore {
     #[inline]
     pub fn hit_regions(&self) -> &[[f32; 4]] { self.hit.overlay_hits() }
 
-    /// The element the pointer's shape is read from: the pressed one while a gesture holds the
-    /// pointer (the text that holds the selection while a drag selects), else the one under
-    /// (`x`, `y`), or the held hover while moving layout holds it.
+    /// The element the pointer's shape is read from: the pressed or long-press-dragged one while
+    /// a gesture holds the pointer (the text that holds the selection while a drag selects), else
+    /// the one under (`x`, `y`), or the held hover while moving layout holds it.
     fn cursor_origin(&self, x: f32, y: f32) -> Option<usize> {
         if self.edit.selectable.phase.dragging() {
             return self.selection_holder();
         }
-        match self.pointer.press.path() {
+        match self.pointer.press.path().or_else(|| self.pointer.long_press.active_drag_path()) {
             Some(p) => self.live_index(p).filter(|&i| self.allowed(i)),
             // Moving layout holds hover: the cursor stays with what the pointer was over.
             None => self.held_hover().flatten().or_else(|| self.cursor_target(x, y)),

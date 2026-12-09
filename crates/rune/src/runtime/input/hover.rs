@@ -19,7 +19,7 @@ impl capture::PointerState {
     /// hasn't moved since the motion started.
     #[inline]
     pub(super) fn hover_may_hold(&self) -> bool {
-        self.pos.is_some() && !self.press.is_held() && !self.hover_hold.released()
+        self.pos.is_some() && !self.press.is_held() && !self.long_press.has_active_drag() && !self.hover_hold.released()
     }
 
     /// The pointer moved or pressed, or a hand scrolled: hover follows the pointer through the
@@ -77,10 +77,16 @@ impl RuntimeCore {
         })
     }
 
+    /// Primary press or active `on_long_press_drag` path that retains `hover_within`.
+    #[inline]
+    fn within_captured_path(&self) -> Option<&str> {
+        if self.press_retains_hover_capture() { self.pointer.press.path() } else { self.pointer.long_press.active_drag_path() }
+    }
+
     /// Captured path that gates hover (exempts pure `El::press_on_down` triggers).
     #[inline]
     pub(in crate::runtime) fn hover_captured_path(&self) -> Option<&str> {
-        if self.press_retains_hover_capture() { self.pointer.press.path() } else { self.pointer.secondary().path() }
+        self.within_captured_path().or_else(|| self.pointer.secondary().path())
     }
 
     /// Whether node `i` may enter or remain in `hover_hit` / `hover_within` / `hover_alone`
@@ -252,9 +258,10 @@ impl RuntimeCore {
                 w.inside.truncate(write);
             }
         }
-        // A held press stays inside what holds it until it releases, unless that element opted
-        // into tracking bounds (`El::hover_tracks_bounds`) or is a pure `press_on_down` trigger.
-        if !self.pointer.is_touch_input() && self.press_retains_hover_capture() && let Some(captured) = self.pointer.press.path() {
+        // A held press or active `on_long_press_drag` stays inside what holds it until it
+        // releases, unless that element opted into tracking bounds (`El::hover_tracks_bounds`) or
+        // is a pure `press_on_down` trigger.
+        if !self.pointer.is_touch_input() && let Some(captured) = self.within_captured_path() {
             for path in &self.pointer.hover_within {
                 if !has(&w.inside, path) && holds(path, captured)
                     && let Some(i) = self.tree.find_path(path, |i| self.allowed(i) && !self.tree.nodes[i].handlers.hover_tracks_bounds)

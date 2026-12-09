@@ -573,7 +573,10 @@ impl PointerState {
 
     #[inline]
     pub(in crate::runtime) fn captured_path(&self) -> Option<&str> {
-        self.press.path().or(self.secondary.path())
+        self.press
+            .path()
+            .or_else(|| self.long_press.active_drag_path())
+            .or_else(|| self.secondary.path())
     }
 
     #[inline]
@@ -713,15 +716,23 @@ impl PointerState {
         self.drag_gone.clear();
     }
 
-    /// Follows a held press whose path shifted across an unkeyed ancestor's sibling change.
+    /// Follows a held press or active `on_long_press_drag` whose path shifted across an unkeyed
+    /// ancestor's sibling change.
     pub(in crate::runtime) fn rebind_press_path(&mut self, next: &str) {
-        let Some(held) = self.press.held_mut() else { return };
-        let old = std::mem::replace(&mut held.path, next.to_owned());
-        self.press_repeat.rebind(&old, next);
-        self.app_drag.rebind_path(&old, next);
-        self.long_press.rebind_path(&old, next);
-        self.gesture_arena.rebind_path(&old, next);
-        self.hover_dirty = true;
+        if let Some(held) = self.press.held_mut() {
+            let old = std::mem::replace(&mut held.path, next.to_owned());
+            self.press_repeat.rebind(&old, next);
+            self.app_drag.rebind_path(&old, next);
+            self.long_press.rebind_path(&old, next);
+            self.gesture_arena.rebind_path(&old, next);
+            self.hover_dirty = true;
+            return;
+        }
+        if let Some(old) = self.long_press.active_drag_path().map(str::to_owned) {
+            self.long_press.rebind_path(&old, next);
+            self.gesture_arena.rebind_path(&old, next);
+            self.hover_dirty = true;
+        }
     }
 
     #[inline]
