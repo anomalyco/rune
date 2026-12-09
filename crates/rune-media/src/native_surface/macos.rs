@@ -9,14 +9,28 @@ use objc2_metal::{MTLPixelFormat, MTLTextureType};
 use std::ptr::{NonNull, null_mut};
 
 /// A retained, immutable CVPixelBuffer, normally supplied by VideoToolbox's output callback.
+///
+/// Attach [`Self::on_release`] when recycling pooled buffers (for example `IOSurface` rings) to be
+/// notified once Rune's host slot, every clone derived from the handle, and every GPU command
+/// buffer referencing it have finished reading the frame.
 #[derive(Clone)]
-pub struct PixelBuffer(CFRetained<CVPixelBuffer>);
-// SAFETY: CoreVideo retain/release and read-only buffer access are thread-safe. Construction requires
-// the caller to prohibit mutations, including through aliases, until the last owner is released.
+pub struct PixelBuffer {
+    // Field order matters: `buffer` releases CoreVideo's retain before `release` notifies the
+    // producer that it may overwrite or recycle the underlying surface.
+    buffer: CFRetained<CVPixelBuffer>,
+    release: Option<Arc<release::ReleaseGuard>>,
+}
+// SAFETY: CoreVideo retain/release and read-only buffer access are thread-safe, and `ReleaseGuard`
+// is `Send + Sync`. Construction requires the caller to prohibit mutations, including through
+// aliases, until the last owner is released.
 unsafe impl Send for PixelBuffer {}
-// SAFETY: CoreVideo retain/release and read-only pixel/attachment access are thread-safe while immutable.
+// SAFETY: CoreVideo retain/release and read-only pixel/attachment access are thread-safe while
+// immutable, and `ReleaseGuard` is `Send + Sync`.
 unsafe impl Sync for PixelBuffer {}
 impl PixelBuffer {
+    fn from_retained(buffer: CFRetained<CVPixelBuffer>) -> Self {
+        Self { buffer, release: None }
+    }
     /// Retain a borrowed CVPixelBufferRef (does not consume the caller's retain).
     ///
     /// # Safety
@@ -25,7 +39,7 @@ impl PixelBuffer {
     pub unsafe fn from_raw(raw: *mut std::ffi::c_void) -> Result<Self, String> {
         let ptr = NonNull::new(raw.cast::<CVPixelBuffer>()).ok_or("null CVPixelBuffer")?;
         // SAFETY: caller guarantees `raw` is a live, immutable `CVPixelBufferRef`; `retain` takes an owned reference.
-        Ok(Self(unsafe { CFRetained::retain(ptr) }))
+        Ok(Self::from_retained(unsafe { CFRetained::retain(ptr) }))
     }
     /// Wrap an IOSurface without copying. The new CVPixelBuffer retains the surface.
     ///
@@ -43,15 +57,51 @@ impl PixelBuffer {
             "CVPixelBufferCreateWithIOSurface",
         )?;
         // SAFETY: `CVPixelBufferCreateWithIOSurface` succeeded and transferred ownership of a retained `CVPixelBuffer` in `out`.
-        let buffer = Self(unsafe { CFRetained::from_raw(NonNull::new(out).ok_or("null pixel buffer")?) });
+        let buffer = Self::from_retained(unsafe { CFRetained::from_raw(NonNull::new(out).ok_or("null pixel buffer")?) });
         buffer.set_color(color);
         buffer.info()?;
         Ok(buffer)
     }
+    /// Runs `f` once after this handle, every clone made after this call, CoreVideo's metal
+    /// texture mapping, and every GPU command buffer referencing them have been released —
+    /// including when the frame is dropped, fails validation, or is replaced before ever being
+    /// drawn, or when [`NativeSurface`] / [`SurfaceRenderer`] is dropped.
+    ///
+    /// Replaces any callback previously attached to this handle: when no other clone shares the
+    /// prior callback, it is dropped outside internal locks without running. To recycle a pooled
+    /// surface across pushes, either wrap the `IOSurface` fresh per frame or clone an unattached
+    /// base `PixelBuffer` and attach `on_release` to each pushed handle.
+    ///
+    /// `f` may run synchronously on the caller's thread (for example on a superseding
+    /// [`NativeSurface::push`], [`NativeSurface::clear`], or [`SurfaceRenderer::prepare`]) or on
+    /// Rune's GPU completion thread once the last command buffer sampling the buffer retires. It
+    /// is never invoked while holding `NativeSurface`'s internal lock, and any panic inside `f`
+    /// is caught so it cannot unwind across a GPU completion callback or abort during teardown.
+    ///
+    /// ```no_run
+    /// # #[allow(unsafe_code)]
+    /// # fn demo(surface: &rune_media::NativeSurface, iosurface: *mut std::ffi::c_void, seq: u64) -> Result<(), String> {
+    /// use rune_media::native_surface::{ColorInfo, macos::PixelBuffer};
+    /// // SAFETY: `iosurface` is a live, immutable BGRA IOSurfaceRef until `on_release` fires.
+    /// let buffer = unsafe { PixelBuffer::from_iosurface(iosurface, ColorInfo::default()) }?
+    ///     .on_release(move || eprintln!("frame {seq} released"));
+    /// surface.push(buffer, seq)
+    /// # }
+    /// ```
+    pub fn on_release(mut self, f: impl FnOnce() + Send + 'static) -> Self {
+        release::replace(&mut self.release, f);
+        self
+    }
+    pub(crate) fn has_release(&self) -> bool {
+        self.release.is_some()
+    }
+    pub(crate) fn release_probe(&self) -> Option<release::ReleaseProbe> {
+        self.release.as_ref().map(release::ReleaseProbe::new)
+    }
     fn set_color(&self, color: ColorInfo) {
-        // SAFETY: `self.0` is a live owned `CVPixelBuffer` and the CoreVideo attachment keys and values are static `CFString` constants.
+        // SAFETY: `self.buffer` is a live owned `CVPixelBuffer` and the CoreVideo attachment keys and values are static `CFString` constants.
         unsafe {
-            self.0.set_attachment(
+            self.buffer.set_attachment(
                 kCVImageBufferYCbCrMatrixKey,
                 match color.matrix {
                     Matrix::Bt601 => kCVImageBufferYCbCrMatrix_ITU_R_601_4,
@@ -61,7 +111,7 @@ impl PixelBuffer {
                 .as_ref(),
                 CVAttachmentMode::ShouldPropagate,
             );
-            self.0.set_attachment(
+            self.buffer.set_attachment(
                 kCVImageBufferTransferFunctionKey,
                 match color.transfer {
                     Transfer::Srgb => kCVImageBufferTransferFunction_sRGB,
@@ -73,7 +123,7 @@ impl PixelBuffer {
                 .as_ref(),
                 CVAttachmentMode::ShouldPropagate,
             );
-            self.0.set_attachment(
+            self.buffer.set_attachment(
                 kCVImageBufferColorPrimariesKey,
                 match color.gamut {
                     ColorGamut::DisplayP3 => kCVImageBufferColorPrimaries_P3_D65,
@@ -87,7 +137,7 @@ impl PixelBuffer {
     }
     #[allow(non_upper_case_globals)] // CoreVideo's public fourcc names.
     pub(crate) fn info(&self) -> Result<([u32; 2], Format, ColorInfo), String> {
-        let b = &self.0;
+        let b = &self.buffer;
         let format = match CVPixelBufferGetPixelFormatType(b) {
             kCVPixelFormatType_32BGRA => Format::Bgra,
             kCVPixelFormatType_64RGBAHalf => Format::Rgba16Float,
@@ -215,7 +265,7 @@ impl PixelBuffer {
     /// falling back to `max_display_mastering_luminance`
     /// (`kCVImageBufferMasteringDisplayColorVolumeKey`). Returns `None` when absent or zero.
     pub fn hdr_peak_nits(&self) -> Option<f32> {
-        let b = &self.0;
+        let b = &self.buffer;
         // SAFETY: `b` is a live `CVPixelBuffer` and `kCVImageBufferContentLightLevelInfoKey` is an
         // immutable static `CFString` constant.
         let max_cll = unsafe { b.attachment(kCVImageBufferContentLightLevelInfoKey, null_mut()) }
@@ -270,20 +320,20 @@ impl PixelBuffer {
         let status = unsafe { CVPixelBufferCreate(None, w, h, format, Some(attrs.as_opaque()), NonNull::from(&mut raw)) };
         check(status, "CVPixelBufferCreate")?;
         // SAFETY: `CVPixelBufferCreate` returned 0 and transferred ownership of a retained `CVPixelBuffer` in `raw`.
-        let buffer = Self(unsafe { CFRetained::from_raw(NonNull::new(raw).ok_or("null created pixel buffer")?) });
+        let buffer = Self::from_retained(unsafe { CFRetained::from_raw(NonNull::new(raw).ok_or("null created pixel buffer")?) });
         // SAFETY: `buffer` is uniquely owned and locked for CPU writes; `frame.planes` lengths match `w`/`h` (checked above)
         // and each plane's non-null base address and stride >= row_bytes are verified before copying.
         unsafe {
-            check(CVPixelBufferLockBaseAddress(&buffer.0, CVPixelBufferLockFlags(0)), "lock synthetic buffer")?;
+            check(CVPixelBufferLockBaseAddress(&buffer.buffer, CVPixelBufferLockFlags(0)), "lock synthetic buffer")?;
             let mut copy_err = None;
             for plane in 0..if biplanar { 2 } else { 1 } {
                 let (ptr, stride) = if biplanar {
                     (
-                        CVPixelBufferGetBaseAddressOfPlane(&buffer.0, plane),
-                        CVPixelBufferGetBytesPerRowOfPlane(&buffer.0, plane),
+                        CVPixelBufferGetBaseAddressOfPlane(&buffer.buffer, plane),
+                        CVPixelBufferGetBytesPerRowOfPlane(&buffer.buffer, plane),
                     )
                 } else {
-                    (CVPixelBufferGetBaseAddress(&buffer.0), CVPixelBufferGetBytesPerRow(&buffer.0))
+                    (CVPixelBufferGetBaseAddress(&buffer.buffer), CVPixelBufferGetBytesPerRow(&buffer.buffer))
                 };
                 // For 4:2:0 biplanar formats both planes share row width `w * bpc`:
                 // plane 0 is `w` luma samples of `bpc` bytes; plane 1 is `w / 2` CbCr pairs of `2 * bpc` bytes.
@@ -301,7 +351,7 @@ impl PixelBuffer {
                     );
                 }
             }
-            CVPixelBufferUnlockBaseAddress(&buffer.0, CVPixelBufferLockFlags(0));
+            CVPixelBufferUnlockBaseAddress(&buffer.buffer, CVPixelBufferLockFlags(0));
             if let Some(err) = copy_err {
                 return Err(err);
             }
@@ -317,6 +367,8 @@ pub(crate) struct Importer {
     /// Whether `device` is Rune's native Metal backend's rather than wgpu-hal's.
     #[cfg_attr(not(feature = "metal-backend"), allow(dead_code))]
     native: bool,
+    pending_wake: std::sync::atomic::AtomicBool,
+    evicted: Vec<release::ReleaseProbe>,
     #[cfg(test)]
     pub(super) live_planes: Arc<std::sync::atomic::AtomicUsize>,
 }
@@ -324,17 +376,33 @@ pub(crate) struct Importer {
 // backend the texture's owner, keeps it for as long as any bind group or submitted command uses
 // that plane, rather than merely retaining MTLTexture.
 struct PlaneOwner {
-    _texture: CFRetained<CVMetalTexture>,
+    // Field order matters: `Drop::drop` releases `texture` and flushes `cache` (when an
+    // `on_release` callback is attached) before `_buffer` drops and invokes `on_release`.
+    texture: Option<CFRetained<CVMetalTexture>>,
+    cache: Option<CFRetained<CVMetalTextureCache>>,
     _buffer: PixelBuffer,
     #[cfg(test)]
     live_planes: Arc<std::sync::atomic::AtomicUsize>,
 }
-// SAFETY: `CVMetalTexture` and `PixelBuffer` retain/release are thread-safe and the backing pixels are immutable.
+// SAFETY: `CVMetalTexture`, `CVMetalTextureCache::flush`, and `PixelBuffer` retain/release are
+// thread-safe and the backing pixels are immutable.
 unsafe impl Send for PlaneOwner {}
-// SAFETY: `PlaneOwner` holds only immutable CoreVideo handles and an atomic counter.
+// SAFETY: `PlaneOwner` holds only thread-safe CoreVideo handles, immutable `PixelBuffer`, and an
+// atomic test counter.
 unsafe impl Sync for PlaneOwner {}
 impl Drop for PlaneOwner {
     fn drop(&mut self) {
+        let texture = self.texture.take();
+        let cache = self.cache.take();
+        if let Some(cache) = cache {
+            // Worker/completion threads may lack an Objective-C autorelease pool.
+            objc2::rc::autoreleasepool(|_| {
+                drop(texture);
+                cache.flush(0);
+            });
+        } else {
+            drop(texture);
+        }
         #[cfg(test)]
         self.live_planes.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
     }
@@ -369,23 +437,42 @@ impl Importer {
             cache,
             device: device.clone(),
             native,
+            pending_wake: std::sync::atomic::AtomicBool::new(false),
+            evicted: Vec::new(),
             #[cfg(test)]
             live_planes: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
         })
     }
-    pub fn flush(&self) {
+    pub fn mark_wake(&self) {
+        self.pending_wake.store(true, Ordering::Release);
+    }
+    pub fn has_pending_wake(&self) -> bool {
+        self.pending_wake.load(Ordering::Acquire)
+    }
+    pub fn take_wake(&self) -> bool {
+        self.pending_wake.swap(false, Ordering::AcqRel)
+    }
+    pub fn note_evicted(&mut self, source: &Source) {
+        if let Source::PixelBuffer(b) = source && let Some(p) = b.release_probe() {
+            self.evicted.push(p);
+        }
+    }
+    /// Flushes retired CoreVideo textures and reports whether any evicted `PixelBuffer` release
+    /// callback is still awaiting GPU completion.
+    pub fn flush(&mut self) -> bool {
         self.cache.flush(0);
+        self.evicted.drain(..).any(|p| p.is_pending())
     }
     pub fn import(&self, buffer: &PixelBuffer, format: Format, size: [u32; 2]) -> Result<[wgpu::Texture; 2], String> {
         let plane = |index: usize, width: u32, height: u32, metal_format, format| -> Result<wgpu::Texture, String> {
             let mut raw = null_mut();
             check(
-                // SAFETY: `self.cache` and `buffer.0` are live, `width`/`height`/`index` match `buffer.info()`, and `raw` is a valid out-pointer.
+                // SAFETY: `self.cache` and `buffer.buffer` are live, `width`/`height`/`index` match `buffer.info()`, and `raw` is a valid out-pointer.
                 unsafe {
                     CVMetalTextureCache::create_texture_from_image(
                         None,
                         &self.cache,
-                        &buffer.0,
+                        &buffer.buffer,
                         None,
                         metal_format,
                         width as usize,
@@ -400,7 +487,8 @@ impl Importer {
             let cv = unsafe { CFRetained::from_raw(NonNull::new(raw).ok_or("null CVMetalTexture")?) };
             let texture = CVMetalTextureGetTexture(&cv).ok_or("null MTLTexture")?;
             let owner = PlaneOwner {
-                _texture: cv,
+                texture: Some(cv),
+                cache: buffer.has_release().then(|| self.cache.clone()),
                 _buffer: buffer.clone(),
                 #[cfg(test)]
                 live_planes: self.live_planes.clone(),
@@ -467,3 +555,6 @@ fn cf_equal(value: &CFType, string: &CFString) -> bool {
 #[cfg(test)]
 #[path = "macos_tests.rs"]
 mod tests;
+#[cfg(test)]
+#[path = "macos_release_tests.rs"]
+mod release_tests;

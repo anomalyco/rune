@@ -215,10 +215,16 @@ impl SurfaceImporter {
 
     /// Drops all cached frame textures and releases cached platform handles and copy pools.
     pub fn clear(&mut self) {
+        #[cfg(target_os = "macos")]
+        if let Some(m) = &mut self.macos {
+            for e in self.cache.values() { m.note_evicted(&e.imported.frame.source); }
+            m.take_wake();
+        }
         self.cache.clear();
-        self.pending_submit.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        let pending = std::mem::take(&mut *self.pending_submit.lock().unwrap_or_else(|e| e.into_inner()));
+        drop(pending);
         #[cfg(not(target_arch = "wasm32"))]
-        let _ = self.finish_prepare(None, None);
+        drop(self.finish_prepare(None, None));
     }
 
     /// Submits `encoder` on `queue`, retaining any pooled copy leases until GPU completion,
@@ -238,7 +244,8 @@ impl SurfaceImporter {
     /// surfaces that are no longer sampled are evicted on the next import.
     ///
     /// For macOS `PixelBuffer` and portable `ByteFrame` surfaces, textures are self-retaining and
-    /// plain `Queue::submit` is also safe.
+    /// plain `Queue::submit` is also safe (for `PixelBuffer::on_release`, `submit` also wakes the
+    /// completion worker so callbacks fire promptly without polling manually).
     #[cfg(not(target_arch = "wasm32"))]
     pub fn submit(&self, queue: &wgpu::Queue, encoder: wgpu::CommandEncoder) -> wgpu::SubmissionIndex {
         let in_flight = self.take_pending_submit();
@@ -264,6 +271,8 @@ impl SurfaceImporter {
     /// copy lease or release a hardware-decoder fence.
     #[doc(hidden)]
     pub fn has_pending_submit(&self) -> bool {
+        #[cfg(target_os = "macos")]
+        if self.macos.as_ref().is_some_and(macos::Importer::has_pending_wake) { return true; }
         !self.pending_submit.lock().unwrap_or_else(|e| e.into_inner()).is_empty()
     }
 
@@ -280,9 +289,9 @@ impl SurfaceImporter {
 
         let key = surface.key();
         let Some((frame, mirrored, revision)) = surface.latest_snapshot() else {
-            if self.cache.remove(&key).is_some() {
+            if self.remove_cached(key) {
                 #[cfg(not(target_arch = "wasm32"))]
-                let _ = self.finish_prepare(Some(queue), completion);
+                drop(self.finish_prepare(Some(queue), completion));
             }
             return Ok(None);
         };
@@ -303,7 +312,7 @@ impl SurfaceImporter {
         match self.import_frame(queue, key, frame, false) {
             Ok(imported) => {
                 let imported = Arc::new(imported);
-                self.cache.insert(
+                self.replace_cached(
                     key,
                     CachedImport {
                         imported: imported.clone(),
@@ -314,15 +323,16 @@ impl SurfaceImporter {
                     },
                 );
                 surface.set_error(None);
-                self.flush_macos();
+                #[cfg(not(target_arch = "wasm32"))]
+                if self.flush_macos() { self.wake_completion(completion); }
                 self.record_pending(&imported);
                 Ok(Some(ImportedSurface { imported, mirrored, revision }))
             }
             Err(e) => {
                 surface.set_error(Some(e.clone()));
-                if self.cache.remove(&key).is_some() {
+                if self.remove_cached(key) {
                     #[cfg(not(target_arch = "wasm32"))]
-                    let _ = self.finish_prepare(Some(queue), completion);
+                    drop(self.finish_prepare(Some(queue), completion));
                 }
                 Err(e)
             }
@@ -333,11 +343,11 @@ impl SurfaceImporter {
     pub(super) fn prepare_retain(&mut self, draws: &[SurfaceDraw]) {
         let current_gen = *self.frame_gen.get_mut();
         self.last_prune_gen = current_gen;
-        self.cache.retain(|key, entry| {
+        self.retain_cached(|key, entry| {
             if entry.direct && entry.last_direct_gen.saturating_add(1) < current_gen {
                 entry.direct = false;
             }
-            entry.direct || draws.iter().any(|d| d.surface.key() == *key)
+            entry.direct || draws.iter().any(|d| d.surface.key() == key)
         });
     }
 
@@ -359,7 +369,7 @@ impl SurfaceImporter {
             Ok(imported) => {
                 let imported = Arc::new(imported);
                 let (direct, last_direct_gen) = prev.unwrap_or((false, 0));
-                self.cache.insert(key, CachedImport {
+                self.replace_cached(key, CachedImport {
                     imported: imported.clone(),
                     direct,
                     #[cfg(all(target_arch = "wasm32", feature = "web-video"))]
@@ -371,7 +381,7 @@ impl SurfaceImporter {
             }
             Err(e) => {
                 surface.set_error(Some(e.clone()));
-                self.cache.remove(&key);
+                self.remove_cached(key);
                 Err(e)
             }
         }
@@ -379,7 +389,7 @@ impl SurfaceImporter {
 
     #[cfg(any(not(target_arch = "wasm32"), feature = "web-video"))]
     pub(super) fn remove_for_draw(&mut self, key: usize) {
-        self.cache.remove(&key);
+        self.remove_cached(key);
     }
 
     #[cfg(not(target_arch = "wasm32"))]
@@ -390,7 +400,6 @@ impl SurfaceImporter {
     ) -> Vec<(usize, String)> {
         #[cfg(not(any(target_os = "windows", target_os = "linux")))]
         let _ = queue;
-        #[cfg_attr(not(any(target_os = "windows", target_os = "linux")), allow(unused_mut))]
         let mut wake = false;
         #[cfg_attr(not(target_os = "windows"), allow(unused_mut))]
         let mut signal_errors = Vec::new();
@@ -421,7 +430,7 @@ impl SurfaceImporter {
                 wake = true;
             }
         }
-        self.flush_macos();
+        wake |= self.flush_macos();
         if wake {
             self.wake_completion(completion);
         }
@@ -437,6 +446,11 @@ impl SurfaceImporter {
         self.frame_gen.fetch_add(1, Ordering::Relaxed);
     }
 
+    #[cfg(target_os = "macos")]
+    pub(super) fn clear_pending_wake(&self) {
+        if let Some(m) = &self.macos { m.take_wake(); }
+    }
+
     #[cfg(not(target_arch = "wasm32"))]
     pub(super) fn submit_in_flight(
         &self,
@@ -446,8 +460,14 @@ impl SurfaceImporter {
         completion: Option<&CompletionWorker>,
     ) -> wgpu::SubmissionIndex {
         self.advance_gen();
+        #[cfg(target_os = "macos")]
+        let wake = self.macos.as_ref().is_some_and(macos::Importer::take_wake);
+        #[cfg(not(target_os = "macos"))]
+        let wake = false;
         if in_flight.is_empty() {
-            return queue.submit([encoder.finish()]);
+            let index = queue.submit([encoder.finish()]);
+            if wake { self.wake_completion(completion); }
+            return index;
         }
         #[cfg(target_os = "windows")]
         let decoded: Vec<(Arc<windows::DecodedPlanes>, u64)> = in_flight
@@ -482,11 +502,9 @@ impl SurfaceImporter {
         }
         self.last_prune_gen = current_gen;
         let before = self.cache.len();
-        self.cache.retain(|_, entry| {
-            !entry.direct || entry.last_direct_gen.saturating_add(1) >= current_gen
-        });
+        self.retain_cached(|_, entry| !entry.direct || entry.last_direct_gen.saturating_add(1) >= current_gen);
         if self.cache.len() < before {
-            let _ = self.finish_prepare(None, completion);
+            drop(self.finish_prepare(None, completion));
         }
     }
 
@@ -502,26 +520,58 @@ impl SurfaceImporter {
         });
     }
 
-    fn flush_macos(&self) {
+    fn remove_cached(&mut self, key: usize) -> bool {
+        let Some(old) = self.cache.remove(&key) else { return false };
         #[cfg(target_os = "macos")]
-        if let Some(i) = &self.macos {
-            i.flush();
-        }
+        if let Some(m) = &mut self.macos { m.note_evicted(&old.imported.frame.source); }
+        drop(old);
+        true
+    }
+
+    fn replace_cached(&mut self, key: usize, next: CachedImport) {
+        let old = self.cache.insert(key, next);
+        #[cfg(target_os = "macos")]
+        if let (Some(m), Some(old)) = (&mut self.macos, &old) { m.note_evicted(&old.imported.frame.source); }
+        drop(old);
+    }
+
+    #[cfg(any(not(target_arch = "wasm32"), feature = "web-video"))]
+    fn retain_cached(&mut self, mut keep: impl FnMut(usize, &mut CachedImport) -> bool) {
+        #[cfg(target_os = "macos")]
+        let macos = &mut self.macos;
+        self.cache.retain(|key, entry| {
+            let kept = keep(*key, entry);
+            #[cfg(target_os = "macos")]
+            if !kept && let Some(m) = macos.as_mut() { m.note_evicted(&entry.imported.frame.source); }
+            kept
+        });
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn flush_macos(&mut self) -> bool {
+        #[cfg(target_os = "macos")]
+        { self.macos.as_mut().is_some_and(macos::Importer::flush) }
+        #[cfg(not(target_os = "macos"))]
+        { false }
     }
 
     fn record_pending(&self, imported: &Arc<Imported>) {
-        if !needs_submit_tracking(imported) {
-            return;
+        #[cfg(target_os = "macos")]
+        if let Source::PixelBuffer(b) = &imported.frame.source && b.has_release() && let Some(m) = &self.macos {
+            m.mark_wake();
         }
-        let mut pending = self.pending_submit.lock().unwrap_or_else(|e| e.into_inner());
-        if pending.iter().any(|existing| Arc::ptr_eq(&existing.frame, &imported.frame)) {
-            return;
-        }
-        #[cfg(any(target_os = "windows", target_os = "linux"))]
-        if pending.len() >= MAX_PENDING_SUBMIT {
-            pending.remove(0);
-        }
-        pending.push(imported.clone());
+        if !needs_submit_tracking(imported) { return; }
+        let evicted = {
+            let mut pending = self.pending_submit.lock().unwrap_or_else(|e| e.into_inner());
+            if pending.iter().any(|existing| Arc::ptr_eq(&existing.frame, &imported.frame)) { return; }
+            #[cfg(any(target_os = "windows", target_os = "linux"))]
+            let evicted = (pending.len() >= MAX_PENDING_SUBMIT).then(|| pending.remove(0));
+            #[cfg(not(any(target_os = "windows", target_os = "linux")))]
+            let evicted: Option<Arc<Imported>> = None;
+            pending.push(imported.clone());
+            evicted
+        };
+        drop(evicted);
     }
 
     #[cfg(not(target_arch = "wasm32"))]

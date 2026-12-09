@@ -3,16 +3,16 @@
 use super::*;
 
 fn set_matrix(buffer: &PixelBuffer, value: Option<&CFString>) {
-    // SAFETY: `buffer.0` is a uniquely owned `CVPixelBuffer` and `kCVImageBufferYCbCrMatrixKey`
+    // SAFETY: `buffer.buffer` is a uniquely owned `CVPixelBuffer` and `kCVImageBufferYCbCrMatrixKey`
     // is an immutable static `CFString` constant.
     unsafe {
         match value {
-            Some(v) => buffer.0.set_attachment(
+            Some(v) => buffer.buffer.set_attachment(
                 kCVImageBufferYCbCrMatrixKey,
                 v.as_ref(),
                 CVAttachmentMode::ShouldPropagate,
             ),
-            None => buffer.0.remove_attachment(kCVImageBufferYCbCrMatrixKey),
+            None => buffer.buffer.remove_attachment(kCVImageBufferYCbCrMatrixKey),
         }
     }
 }
@@ -74,16 +74,16 @@ fn ycbcr_matrix_5_and_6_map_to_bt601_and_other_codes_are_rejected() {
 }
 
 fn set_primaries(buffer: &PixelBuffer, value: Option<&CFString>) {
-    // SAFETY: `buffer.0` is a uniquely owned `CVPixelBuffer` and `kCVImageBufferColorPrimariesKey`
+    // SAFETY: `buffer.buffer` is a uniquely owned `CVPixelBuffer` and `kCVImageBufferColorPrimariesKey`
     // is an immutable static `CFString` constant.
     unsafe {
         match value {
-            Some(v) => buffer.0.set_attachment(
+            Some(v) => buffer.buffer.set_attachment(
                 kCVImageBufferColorPrimariesKey,
                 v.as_ref(),
                 CVAttachmentMode::ShouldPropagate,
             ),
-            None => buffer.0.remove_attachment(kCVImageBufferColorPrimariesKey),
+            None => buffer.buffer.remove_attachment(kCVImageBufferColorPrimariesKey),
         }
     }
 }
@@ -151,16 +151,16 @@ fn color_primaries_map_to_gamut_and_reject_unsupported_hdr() {
 }
 
 fn set_transfer(buffer: &PixelBuffer, value: Option<&CFString>) {
-    // SAFETY: `buffer.0` is a uniquely owned `CVPixelBuffer` and `kCVImageBufferTransferFunctionKey`
+    // SAFETY: `buffer.buffer` is a uniquely owned `CVPixelBuffer` and `kCVImageBufferTransferFunctionKey`
     // is an immutable static `CFString` constant.
     unsafe {
         match value {
-            Some(v) => buffer.0.set_attachment(
+            Some(v) => buffer.buffer.set_attachment(
                 kCVImageBufferTransferFunctionKey,
                 v.as_ref(),
                 CVAttachmentMode::ShouldPropagate,
             ),
-            None => buffer.0.remove_attachment(kCVImageBufferTransferFunctionKey),
+            None => buffer.buffer.remove_attachment(kCVImageBufferTransferFunctionKey),
         }
     }
 }
@@ -666,22 +666,22 @@ fn pq_hlg_and_hdr10_metadata_roundtrip_on_cvpixelbuffer() {
     let mdcv_data = CFData::from_bytes(&mdcv);
     let zero_clli = CFData::from_bytes(&[0, 0, 2, 0]);
     let clli_2500 = CFData::from_bytes(&[0x09, 0xc4, 0x01, 0x90]); // MaxCLL = 2500, MaxFALL = 400
-    // SAFETY: `pb.0` is uniquely owned in this test and CoreVideo attachment keys are static constants.
+    // SAFETY: `pb.buffer` is uniquely owned in this test and CoreVideo attachment keys are static constants.
     unsafe {
         set_transfer(&pb, Some(kCVImageBufferTransferFunction_SMPTE_ST_2084_PQ));
-        pb.0.set_attachment(
+        pb.buffer.set_attachment(
             kCVImageBufferMasteringDisplayColorVolumeKey,
             mdcv_data.as_ref(),
             CVAttachmentMode::ShouldPropagate,
         );
         assert_eq!(pb.hdr_peak_nits(), Some(4000.0));
-        pb.0.set_attachment(
+        pb.buffer.set_attachment(
             kCVImageBufferContentLightLevelInfoKey,
             zero_clli.as_ref(),
             CVAttachmentMode::ShouldPropagate,
         );
         assert_eq!(pb.hdr_peak_nits(), Some(4000.0));
-        pb.0.set_attachment(
+        pb.buffer.set_attachment(
             kCVImageBufferContentLightLevelInfoKey,
             clli_2500.as_ref(),
             CVAttachmentMode::ShouldPropagate,

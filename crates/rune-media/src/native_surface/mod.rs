@@ -32,6 +32,10 @@ pub mod macos;
 #[cfg(target_os = "windows")]
 mod dxbc;
 mod pipeline;
+#[cfg(any(target_os = "macos", test))]
+mod release;
+#[cfg(test)]
+mod release_tests;
 #[cfg(test)]
 mod transfer_tests;
 #[cfg(target_os = "windows")]

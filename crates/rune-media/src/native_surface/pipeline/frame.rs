@@ -468,6 +468,8 @@ impl SurfaceRenderer {
         if frames.is_empty() {
             return self.importer.submit_in_flight(queue, encoder, direct, Some(&self.completion));
         }
+        #[cfg(target_os = "macos")]
+        self.importer.clear_pending_wake();
         #[cfg(target_os = "windows")]
         let direct_decoded: Vec<(Arc<windows::DecodedPlanes>, u64)> = direct
             .iter()
@@ -499,11 +501,14 @@ impl SurfaceRenderer {
             // is timestamp metadata only, never a readback or wait on the video pixel path.
             encoder.on_submitted_work_done(move || {
                 let completed_at = rune_core::time::now();
+                // The video render submission has finished on the GPU, so drop imported frame
+                // references now instead of holding pooled surfaces through timestamp readback.
+                drop(direct);
+                let timings: Vec<_> = frames.into_iter().map(|(s, _imported, t)| (s, t)).collect();
                 // The renderer is gone (its device lost and replaced, or the app closing): nothing
                 // resolves the times.
                 if queue.strong_count() == 0 {
-                    drop(direct);
-                    for (s, _, mut t) in frames {
+                    for (s, mut t) in timings {
                         t.completed_at = Some(completed_at);
                         s.report(t);
                     }
@@ -534,8 +539,7 @@ impl SurfaceRenderer {
                     }
                     // The sample pair must survive both GPU submissions and CPU mapping.
                     drop(queries);
-                    drop(direct);
-                    for (s, _, mut t) in frames {
+                    for (s, mut t) in timings {
                         t.completed_at = Some(completed_at);
                         if let Some((a, b)) = times {
                             t.gpu_start_seconds = Some(a);
@@ -557,7 +561,8 @@ impl SurfaceRenderer {
         } else {
             encoder.on_submitted_work_done(move || {
                 drop(direct);
-                for (s, _, mut t) in frames {
+                let timings: Vec<_> = frames.into_iter().map(|(s, _imported, t)| (s, t)).collect();
+                for (s, mut t) in timings {
                     t.completed_at = Some(rune_core::time::now());
                     s.report(t);
                 }
