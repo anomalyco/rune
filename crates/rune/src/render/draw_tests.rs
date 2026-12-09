@@ -335,27 +335,27 @@ fn prepare_rebatches_when_glyph_lcd_classification_changes() {
 
     // Patched rotation (`write_patched` path): LCD glyph leaving/returning to 0 rebatches.
     instances[2] = gray_atlas_glyph();
-    renderer.next_instances(7, None);
+    renderer.next_instances(7, None, &instances);
     renderer.prepare(device, queue, &mut text.atlas, &instances, size);
     let runs_before = renderer.uploads.batch_runs;
 
     // Rotating a grayscale glyph must NOT rebatch.
     instances[2].params[0] = 0.5;
-    renderer.next_instances(7, Some(vec![2]));
+    renderer.next_instances(7, Some(vec![2]), &instances);
     renderer.prepare(device, queue, &mut text.atlas, &instances, size);
     assert_eq!(renderer.uploads.batch_runs, runs_before);
     assert_eq!(renderer.kinds[2], RunKind::GrayGlyph);
 
     // Rotating an unscaled LCD atlas glyph switches it to grayscale (`GrayGlyph`).
     instances[3].params[0] = 0.5;
-    renderer.next_instances(7, Some(vec![3]));
+    renderer.next_instances(7, Some(vec![3]), &instances);
     renderer.prepare(device, queue, &mut text.atlas, &instances, size);
     assert_eq!(renderer.uploads.batch_runs, runs_before + 1);
     assert_eq!(renderer.kinds[3], RunKind::GrayGlyph);
 
     // Returning rotation to 0.0 restores `LcdGlyph`.
     instances[3].params[0] = 0.0;
-    renderer.next_instances(7, Some(vec![3]));
+    renderer.next_instances(7, Some(vec![3]), &instances);
     renderer.prepare(device, queue, &mut text.atlas, &instances, size);
     assert_eq!(renderer.uploads.batch_runs, runs_before + 2);
     assert_eq!(renderer.kinds[3], RunKind::LcdGlyph);

@@ -276,7 +276,9 @@ impl super::Renderer {
         self.prepare_surfaces(device, queue, &rt.surfaces, size);
         self.set_fade_stops(rt.fade_stops());
         self.set_element_shaders(rt.element_shaders());
+        self.uploads.invalidate_ui_baseline();
         self.prepare_ui(device, queue, &mut rt.text.atlas, &rt.instances, size);
+        self.uploads.invalidate_ui_baseline();
         let mut encoder = device.create_command_encoder(&Default::default());
         self.draw(&mut encoder, &target.view, rt.clear_color());
         target.copy(&mut encoder);

@@ -411,7 +411,7 @@ impl RuntimeCore {
         self.paint.gradient_glyphs.clear();
     }
 
-    fn shrink_frame_tables(&mut self) {
+    fn shrink_frame_tables(&mut self, idle_rest: bool) {
         let live_nodes = self.tree.nodes.len();
         let live_inst = self.instances.len();
         shrink_vec(&mut self.instances, live_inst.max(128));
@@ -422,7 +422,7 @@ impl RuntimeCore {
             scope.rest();
         }
         self.scroll.rest();
-        self.paint.rest(live_nodes, live_inst, &self.tree);
+        self.paint.rest(live_nodes, live_inst, idle_rest, &self.tree);
         self.pointer.rest();
         self.edit.rest();
         self.frame.rest();
@@ -452,7 +452,7 @@ impl RuntimeCore {
         self.text.trim_unused();
         self.images.trim_unused();
         self.motion.rest(&self.tree.node_index);
-        self.shrink_frame_tables();
+        self.shrink_frame_tables(false);
     }
 
     /// Releases cached layouts, dormant scene slots, spare node/paint/memo capacity and companion
@@ -470,7 +470,7 @@ impl RuntimeCore {
             rewind.rest();
         }
         self.motion.rest(&self.tree.node_index);
-        self.shrink_frame_tables();
+        self.shrink_frame_tables(true);
         self.host.companion.rest(self.commit.commits);
         if self.host.companion.mark_at_rest() {
             run_thread_rest_hooks();

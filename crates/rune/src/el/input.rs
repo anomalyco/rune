@@ -525,7 +525,7 @@ impl El {
         } else if let Some(text) = &mut self.text {
             text.redacted = true;
             if text.selectable {
-                text.selectable = false;
+                text.selectable = false; text.flags.set(crate::el::text_spec::TextFlags::SELECTABLE_CURSOR, false);
                 if self.handlers.cursor == Some(Cursor::Text) {
                     self.handlers.cursor = None;
                 }

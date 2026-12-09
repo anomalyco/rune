@@ -4,15 +4,72 @@ use crate::text::LayoutId;
 
 /// Entries kept at most across all text nodes and paragraphs.
 pub(in crate::runtime) const MAX_TEXT_QUAD_ENTRIES: usize = 4096;
-/// Heap bytes all entries may hold before the least recently used go.
-pub(in crate::runtime) const MAX_TEXT_QUAD_BYTES: usize = 8 << 20;
+/// Heap bytes all entries may hold before the least recently used go (holds more glyphs than
+/// the previous 8 MiB `Instance` cap now that each cached entry is a 56 B `GlyphQuad`).
+pub(in crate::runtime) const MAX_TEXT_QUAD_BYTES: usize = 4 << 20;
 /// Frames an unused entry may stay before the periodic sweep drops it.
 const PRUNE_FRAMES: u64 = 64;
 /// Cap on a single recycled buffer pair kept in `spare`.
-const MAX_SPARE_BYTES: usize = 64 << 10;
+const MAX_SPARE_BYTES: usize = 32 << 10;
+
+/// Compact cached rasterized glyph quad (56 B vs 128 B `Instance`). Omitted `Instance` fields
+/// are constant for atlas glyphs (`radii[1..] == 0`, `border == 0`, `params[0] == 0`,
+/// `params[1] == KIND_GLYPH`) or overwritten on emit (`clip`, `fade`).
+#[derive(Clone, Copy)]
+#[repr(C)]
+pub(super) struct GlyphQuad {
+    rect: [f32; 4],
+    fill: [f32; 4],
+    uv: [f32; 4],
+    coverage: f32,
+    page: u16,
+    lcd: bool,
+}
+
+const _: () = assert!(size_of::<GlyphQuad>() == 56);
+const _: () = assert!(size_of::<GlyphQuad>() <= 64);
+
+impl GlyphQuad {
+    #[inline]
+    fn from_instance(inst: &Instance) -> Self {
+        let page = inst.params[2] as u16;
+        let lcd = inst.radii[0] != 0.0;
+        let q = Self {
+            rect: inst.rect,
+            fill: inst.fill,
+            uv: inst.uv,
+            coverage: inst.params[3],
+            page,
+            lcd,
+        };
+        debug_assert_eq!(inst.radii.map(f32::to_bits), [lcd as u8 as f32, 0.0, 0.0, 0.0].map(f32::to_bits));
+        debug_assert_eq!(inst.border.map(f32::to_bits), [0u32; 4]);
+        debug_assert_eq!(inst.params[0].to_bits(), 0);
+        debug_assert_eq!(inst.params[1].to_bits(), KIND_GLYPH.to_bits());
+        debug_assert_eq!(inst.params[2].to_bits(), (page as f32).to_bits());
+        q
+    }
+
+    #[inline]
+    fn to_instance(self, dx: f32, dy: f32, clip: [f32; 4], fade: [u32; 4]) -> Instance {
+        let mut rect = self.rect;
+        if dx != 0.0 { rect[0] += dx; }
+        if dy != 0.0 { rect[1] += dy; }
+        Instance {
+            rect,
+            radii: [self.lcd as u8 as f32, 0.0, 0.0, 0.0],
+            fill: self.fill,
+            border: [0.0; 4],
+            params: [0.0, KIND_GLYPH, self.page as f32, self.coverage],
+            uv: self.uv,
+            clip,
+            fade,
+        }
+    }
+}
 
 type Slot = (NodeId, usize);
-type SpareBufs = (Vec<Instance>, Vec<(u16, u32)>);
+type SpareBufs = (Vec<GlyphQuad>, Vec<(u16, u32)>);
 
 /// Geometry and draw-state fingerprint at the origin where a text piece's quads were recorded.
 #[derive(Clone, Copy)]
@@ -31,7 +88,7 @@ pub(in crate::runtime) struct QuadMeta {
 }
 
 pub(in crate::runtime) struct CachedQuads<'a> {
-    pub(in crate::runtime) instances: &'a [Instance],
+    pub(super) instances: &'a [GlyphQuad],
     pub(in crate::runtime) pages: &'a [(u16, u32)],
     pub(in crate::runtime) delta: [f32; 2],
     pub(in crate::runtime) cull: [f32; 4],
@@ -53,32 +110,24 @@ impl CachedQuads<'_> {
             && self.cull[3] + dy <= clip[3]
             && self.cull[1] + dy >= clip[1];
         if all_in {
-            let at = out.len();
-            out.extend_from_slice(self.instances);
-            for inst in &mut out[at..] {
-                if dx != 0.0 { inst.rect[0] += dx; }
-                if dy != 0.0 { inst.rect[1] += dy; }
-                inst.clip = clip;
-                inst.fade = packed_fade;
+            out.reserve(self.instances.len());
+            for &q in self.instances {
+                let inst = q.to_instance(dx, dy, clip, packed_fade);
                 cycles.glyph([inst.rect[0], inst.rect[1], inst.rect[0] + inst.rect[2], inst.rect[1] + inst.rect[3]], true);
+                out.push(inst);
             }
             return self.instances.len();
         }
         let mut emitted = 0usize;
-        for &inst in self.instances {
-            let (x0, y0) = (inst.rect[0] + dx, inst.rect[1] + dy);
-            let (x1, y1) = (x0 + inst.rect[2], y0 + inst.rect[3]);
+        for &q in self.instances {
+            let (x0, y0) = (q.rect[0] + dx, q.rect[1] + dy);
+            let (x1, y1) = (x0 + q.rect[2], y0 + q.rect[3]);
             let clipped = y0 > clip[3] || y1 < clip[1] || x0 > clip[2] || x1 < clip[0];
             cycles.glyph([x0, y0, x1, y1], !clipped);
             if clipped {
                 continue;
             }
-            let mut g = inst;
-            if dx != 0.0 { g.rect[0] = x0; }
-            if dy != 0.0 { g.rect[1] = y0; }
-            g.clip = clip;
-            g.fade = packed_fade;
-            out.push(g);
+            out.push(q.to_instance(dx, dy, clip, packed_fade));
             emitted += 1;
         }
         emitted
@@ -89,7 +138,7 @@ struct Entry {
     layout: LayoutId,
     meta: QuadMeta,
     complete: bool,
-    instances: Vec<Instance>,
+    instances: Vec<GlyphQuad>,
     pages: Vec<(u16, u32)>,
     used: u64,
     stamp: u64,
@@ -97,12 +146,12 @@ struct Entry {
 
 fn entry_bytes(inst_cap: usize, page_cap: usize) -> usize {
     size_of::<(Slot, Entry)>()
-        + inst_cap * size_of::<Instance>()
+        + inst_cap * size_of::<GlyphQuad>()
         + page_cap * size_of::<(u16, u32)>()
 }
 
 fn fill_bufs(
-    instances: &mut Vec<Instance>,
+    instances: &mut Vec<GlyphQuad>,
     pages: &mut Vec<(u16, u32)>,
     src_instances: &[Instance],
     src_pages: &[(u16, u32)],
@@ -115,14 +164,14 @@ fn fill_bufs(
     if pages.capacity() > src_pages.len().saturating_mul(2).max(8) {
         pages.shrink_to(src_pages.len().max(4));
     }
-    instances.extend_from_slice(src_instances);
+    instances.extend(src_instances.iter().map(GlyphQuad::from_instance));
     pages.extend_from_slice(src_pages);
     entry_bytes(instances.capacity(), pages.capacity())
 }
 
 fn translation_delta(
     meta: &QuadMeta,
-    instances: &[Instance],
+    instances: &[GlyphQuad],
     origin: [f32; 2],
     clip: [f32; 4],
     tk: f32,
@@ -225,17 +274,17 @@ impl TextQuads {
     fn stash_spare(
         spare: &mut Option<SpareBufs>,
         max_bytes: usize,
-        mut instances: Vec<Instance>,
+        mut instances: Vec<GlyphQuad>,
         mut pages: Vec<(u16, u32)>,
     ) {
         instances.clear();
         pages.clear();
-        let cap_bytes = instances.capacity() * size_of::<Instance>() + pages.capacity() * size_of::<(u16, u32)>();
+        let cap_bytes = instances.capacity() * size_of::<GlyphQuad>() + pages.capacity() * size_of::<(u16, u32)>();
         if cap_bytes == 0 || cap_bytes > MAX_SPARE_BYTES || cap_bytes > max_bytes {
             return;
         }
         let replace = spare.as_ref().is_none_or(|(si, sp)| {
-            si.capacity() * size_of::<Instance>() + sp.capacity() * size_of::<(u16, u32)>() < cap_bytes
+            si.capacity() * size_of::<GlyphQuad>() + sp.capacity() * size_of::<(u16, u32)>() < cap_bytes
         });
         if replace {
             *spare = Some((instances, pages));
@@ -427,7 +476,7 @@ impl TextQuads {
         }
     }
 
-    pub(super) fn instance_ptr_and_cap(&self, node: NodeId, piece: usize) -> Option<(*const Instance, usize)> {
+    pub(super) fn instance_ptr_and_cap(&self, node: NodeId, piece: usize) -> Option<(*const GlyphQuad, usize)> {
         self.entries.get(&(node, piece)).map(|e| (e.instances.as_ptr(), e.instances.capacity()))
     }
 }

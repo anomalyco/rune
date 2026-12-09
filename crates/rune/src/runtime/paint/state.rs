@@ -261,8 +261,8 @@ impl PaintState {
     }
 
     #[inline]
-    pub(in crate::runtime) fn rest(&mut self, live_nodes: usize, live_inst: usize, tree: &types::TreeState) {
-        paint_keep::rest_paint_state(self, live_nodes, live_inst, tree);
+    pub(in crate::runtime) fn rest(&mut self, live_nodes: usize, live_inst: usize, idle_rest: bool, tree: &types::TreeState) {
+        paint_keep::rest_paint_state(self, live_nodes, live_inst, idle_rest, tree);
     }
 
 

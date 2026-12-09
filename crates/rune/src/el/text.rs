@@ -349,8 +349,8 @@ impl El {
             && let Some(t) = &mut self.text
         {
             if next.is_none() {
-                if let Some(cold) = t.cold.get_mut_if_some() {
-                    cold.hanging_indent = next;
+                if let Some(rare) = t.cold.get_mut_if_some().and_then(|c| c.rare.get_mut_if_some()) {
+                    rare.hanging_indent = next;
                 }
             } else if t.cold.hanging_indent != next {
                 t.cold.hanging_indent = next;
@@ -386,8 +386,8 @@ impl El {
         let next = crate::text::HangingIndent::chars(chars);
         if let Some(t) = &mut self.text {
             if next.is_none() {
-                if let Some(cold) = t.cold.get_mut_if_some() {
-                    cold.hanging_indent = next;
+                if let Some(rare) = t.cold.get_mut_if_some().and_then(|c| c.rare.get_mut_if_some()) {
+                    rare.hanging_indent = next;
                 }
             } else if t.cold.hanging_indent != next {
                 t.cold.hanging_indent = next;
@@ -428,8 +428,8 @@ impl El {
         }
         if let Some(t) = &mut self.text {
             if layouts.is_empty() {
-                if let Some(cold) = t.cold.get_mut_if_some() {
-                    cold.line_layouts.clear();
+                if let Some(rare) = t.cold.get_mut_if_some().and_then(|c| c.rare.get_mut_if_some()) {
+                    rare.line_layouts.clear();
                 }
             } else if t.cold.line_layouts != layouts {
                 t.cold.line_layouts = layouts;
@@ -493,8 +493,8 @@ impl El {
             && t.cold.line_height_mode != mode
         {
             if mode == crate::text::LineHeightMode::Relative {
-                if let Some(cold) = t.cold.get_mut_if_some() {
-                    cold.line_height_mode = mode;
+                if let Some(rare) = t.cold.get_mut_if_some().and_then(|c| c.rare.get_mut_if_some()) {
+                    rare.line_height_mode = mode;
                 }
             } else {
                 t.cold.line_height_mode = mode;
@@ -526,8 +526,8 @@ impl El {
                 if t.cold.text_stroke != next {
                     t.cold.text_stroke = next;
                 }
-            } else if let Some(cold) = t.cold.get_mut_if_some() {
-                cold.text_stroke = None;
+            } else if let Some(rare) = t.cold.get_mut_if_some().and_then(|c| c.rare.get_mut_if_some()) {
+                rare.text_stroke = None;
             }
         }
         self
@@ -572,9 +572,9 @@ impl El {
     #[inline]
     pub fn clear_text_shadows(&mut self) -> &mut Self {
         if let Some(t) = &mut self.text
-            && let Some(cold) = t.cold.get_mut_if_some()
+            && let Some(rare) = t.cold.get_mut_if_some().and_then(|c| c.rare.get_mut_if_some())
         {
-            cold.text_shadows.clear();
+            rare.text_shadows.clear();
         }
         self
     }
@@ -601,8 +601,8 @@ impl El {
                 if t.cold.text_gradient != next {
                     t.cold.text_gradient = next;
                 }
-            } else if let Some(cold) = t.cold.get_mut_if_some() {
-                cold.text_gradient = None;
+            } else if let Some(rare) = t.cold.get_mut_if_some().and_then(|c| c.rare.get_mut_if_some()) {
+                rare.text_gradient = None;
             }
         }
         self

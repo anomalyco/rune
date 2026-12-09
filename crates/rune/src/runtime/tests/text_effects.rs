@@ -203,7 +203,8 @@ fn damage_plan_expands_to_cover_stroke_and_blurred_shadow_and_paint_keep_reuses(
     let plain_max_y = plain_glyphs.iter().map(|g| g.rect[1] + g.rect[3]).fold(0.0f32, f32::max);
 
     let mut damage = Damage::default();
-    let _ = damage.plan(&rt.instances, size, clear, 1, GlyphAtlas::of(&rt.text.atlas), true);
+    let _ = damage.plan(None, &rt.instances, size, clear, 1, GlyphAtlas::of(&rt.text.atlas), true);
+    let prev = rt.instances.clone();
 
     // Enable offset + blurred shadow and stroke; damage rect must expand to cover the full shadow.
     rt.state.stroke = true;
@@ -211,7 +212,7 @@ fn damage_plan_expands_to_cover_stroke_and_blurred_shadow_and_paint_keep_reuses(
     rt.invalidate();
     rt.frame(1.0 / 60.0);
 
-    let plan = damage.plan(&rt.instances, size, clear, 1, GlyphAtlas::of(&rt.text.atlas), true);
+    let plan = damage.plan(Some(&prev), &rt.instances, size, clear, 1, GlyphAtlas::of(&rt.text.atlas), true);
     let Plan::Part { draw, .. } = plan else {
         panic!("expected partial damage plan on toggling text effects, got {plan:?}");
     };

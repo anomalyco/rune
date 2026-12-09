@@ -207,7 +207,7 @@ pub(in crate::overlay) fn prepare_render(overlay: &mut OverlayFrame<'_>, drawabl
     {
         let rt = overlay.app.rt_mut();
         prepare_gpu_resources(renderer, gpu, rt, size, true);
-        renderer.next_instances(rt.paint_count(), overlay.looped.clone());
+        renderer.next_instances(rt.paint_count(), overlay.looped.clone(), &rt.instances);
     }
     let encoder = create_frame_encoder(gpu);
     // On a loop-only frame, redraw only where the loop drew into the renderer's kept frame and
@@ -231,20 +231,14 @@ pub(in crate::overlay) fn prepare_render(overlay: &mut OverlayFrame<'_>, drawabl
                 instances_only: !overlay.prewarm && !whole,
             });
         }
-        let armed = if !whole
-            && let Some(p) = overlay.looped.as_deref()
-            && live.damage.can_patch_loop(&rt.instances, p, size, clear, swap, atlas).is_ok()
-            && renderer.arm_loop(&gpu.device, &gpu.queue, rt.paint_count(), &rt.instances, p, clear, size, live.config.format, copy_dst).is_ok()
-        {
-            live.damage.patched(&rt.instances, p);
-            true
-        } else {
-            false
-        };
+        let armed = !whole && overlay.looped.as_deref().is_some_and(|p| {
+            live.damage.can_patch_loop(renderer.last_instances(), &rt.instances, p, size, clear, swap, atlas).is_ok()
+                && renderer.arm_loop(&gpu.device, &gpu.queue, rt.paint_count(), &rt.instances, p, clear, size, live.config.format, copy_dst).is_ok()
+        });
         if !armed {
             // Overlays only seed `Damage` for `can_patch_loop`; ordinary overlay frames draw whole,
             // so skip instance diffing here (`in_place = false`).
-            let _ = live.damage.plan(&rt.instances, size, clear, swap, atlas, false);
+            let _ = live.damage.plan(renderer.last_instances(), &rt.instances, size, clear, swap, atlas, false);
         }
     }
     RenderPrep::Ready(PreparedOverlayFrame {

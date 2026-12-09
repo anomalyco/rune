@@ -426,7 +426,7 @@ fn render_normal_offscreen(
     crate::frame::host_step::prepare_gpu_resources_with(renderer, gpu, rt, size, true, |r, _| {
         r.set_punched_surfaces(Vec::new());
     });
-    renderer.next_instances(rt.paint_count(), None);
+    renderer.next_instances(rt.paint_count(), None, &rt.instances);
     let mut encoder = gpu.device.create_command_encoder(&Default::default());
     let clear = rt.clear_color();
     crate::frame::host_step::draw_ui(renderer, gpu, &mut encoder, &view, rt, size, clear);
@@ -480,7 +480,7 @@ fn render_into_ring_slot(
     crate::frame::host_step::prepare_gpu_resources_with(renderer, gpu, rt, size, true, |r, _| {
         r.set_punched_surfaces(Vec::new());
     });
-    renderer.next_instances(rt.paint_count(), None);
+    renderer.next_instances(rt.paint_count(), None, &rt.instances);
     let (drag, target) = sync.borrow_slot(slot_idx).expect("borrow slot");
     drag.wait_before_d3d12(&gpu.queue, slot_release).expect("wait release");
     let mut encoder = gpu.device.create_command_encoder(&Default::default());
@@ -836,7 +836,7 @@ fn offscreen_gpu_only_rapid_resize_ring_allocates_at_most_two_textures() {
         crate::frame::host_step::prepare_gpu_resources_with(&mut renderer, &gpu, rt.core_mut(), (w, h), true, |r, _| {
             r.set_punched_surfaces(Vec::new());
         });
-        renderer.next_instances(rt.core().paint_count(), None);
+        renderer.next_instances(rt.core().paint_count(), None, &rt.instances);
         let (drag, target) = sync.borrow_slot(slot_idx).expect("borrow");
         drag.wait_before_d3d12(&gpu.queue, slot_release).expect("wait");
         let mut encoder = gpu.device.create_command_encoder(&Default::default());

@@ -157,6 +157,9 @@ fn own_el_heap_and_max_subtree(el: &El) -> (usize, usize) {
             .saturating_add(t.content.capacity())
             .saturating_add(t.spans.capacity().saturating_mul(std::mem::size_of::<crate::text::Span>()));
         if let Some(tc) = t.cold.get() {
+            if let Some(tr) = tc.rare.get() {
+                bytes = bytes.saturating_add(std::mem::size_of_val(tr));
+            }
             bytes = bytes
                 .saturating_add(std::mem::size_of_val(tc))
                 .saturating_add(tc.helps.capacity().saturating_mul(std::mem::size_of::<crate::el::TextHelp>()))

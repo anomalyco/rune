@@ -284,10 +284,10 @@ impl RuntimeCore {
         k.has_marks = had_markers;
         k.cycles.begin(self.commit.commits);
         std::mem::swap(&mut self.instances, &mut k.instances);
-        // Both sides of the swap retain the warmed paint budget, even if a reveal
-        // temporarily emits fewer glyphs on the frames painted into one of them.
+        // Reserve the live frame length rather than copying stale peak capacity across both
+        // swap buffers (which would immediately undo rest-time shrinking).
         self.instances.clear();
-        self.instances.reserve_exact(k.instances.capacity());
+        self.instances.reserve(k.instances.len());
         std::mem::swap(&mut self.marks, &mut k.marks);
         std::mem::swap(&mut self.hit.hits, &mut k.hits);
         std::mem::swap(&mut self.hit.wheel_hits, &mut k.wheel);
@@ -306,7 +306,8 @@ impl RuntimeCore {
         std::mem::swap(&mut k.images, &mut k.prev_images);
         // The other pairs too, as the instances above: a paint that grows one buffer doesn't
         // leave the frame after it to grow the other.
-        twin(&mut self.marks, &k.marks);
+        self.marks.clear();
+        self.marks.reserve(k.marks.len());
         twin(&mut self.hit.hits, &k.hits);
         twin(&mut self.hit.wheel_hits, &k.wheel);
         twin(&mut self.hit.overlay_hits, &k.overlay);

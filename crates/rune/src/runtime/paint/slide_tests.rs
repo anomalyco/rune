@@ -728,7 +728,7 @@ fn arm_loop_rebuilds_loop_units_so_overlapping_cycle_does_not_erase_moved_marque
             let rb = rune_staging::Readback::new(&gpu.device, "mq-loop-rb", size.0, size.1, 4);
             let clear = rt.clear_color();
             renderer.set_fade_stops(rt.fade_stops());
-            renderer.next_instances(rt.core().paint_count(), looped.cloned());
+            renderer.next_instances(rt.core().paint_count(), looped.cloned(), &rt.instances);
             let mut is_armed = false;
             if let Some(p) = looped {
                 let armed = renderer.arm_loop(

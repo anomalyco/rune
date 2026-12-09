@@ -68,9 +68,9 @@ struct Shape {
 /// The last frames' changes.
 #[derive(Default)]
 pub(crate) struct Damage {
-    /// The last frame's instances, and its size, clear colour, swap chain (the surface's
-    /// configuration, `configure::generation`), and glyph atlas reset count.
-    last: Vec<Instance>,
+    /// The last frame's size, clear colour, swap chain (the surface's configuration,
+    /// `configure::generation`), and glyph atlas reset count; its instances live in
+    /// `Renderer::last_instances`.
     shape: Option<Shape>,
     /// `Atlas::rasterized()` as of the last planned frame.
     atlas_rasterized: u64,
@@ -107,8 +107,10 @@ impl Damage {
     /// match, the glyph atlas has had no eviction, new rasterization or pending GPU fill since
     /// the last frame, and if CPU glyph rows are dirty (an animated icon's in-place slot write),
     /// at least one patched instance's bytes differ from the last frame's.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn can_patch_loop(
         &self,
+        prev: Option<&[Instance]>,
         instances: &[Instance],
         patched: &[u32],
         size: (u32, u32),
@@ -116,12 +118,13 @@ impl Damage {
         swap: u64,
         atlas: GlyphAtlas,
     ) -> Result<(), &'static str> {
-        self.can_patch_loop_with(instances, patched, size, clear, swap, atlas, whole_frames())
+        self.can_patch_loop_with(prev, instances, patched, size, clear, swap, atlas, whole_frames())
     }
 
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn can_patch_loop_with(
         &self,
+        prev: Option<&[Instance]>,
         instances: &[Instance],
         patched: &[u32],
         size: (u32, u32),
@@ -136,31 +139,26 @@ impl Damage {
         if !self.current(size, clear, swap) {
             return Err("a new swap chain");
         }
+        let Some(last) = prev else { return Err("no previous frame"); };
         if !self.shape.is_some_and(|s| s.atlas_resets == atlas.resets)
             || self.atlas_rasterized != atlas.rasterized
             || atlas.pending_fills
         {
             return Err("glyph atlas");
         }
-        if atlas.dirty_rows && !self.any_patched_differs(instances, patched) {
+        if atlas.dirty_rows && !any_patched_differs(last, instances, patched) {
             return Err("glyph atlas");
         }
         Ok(())
     }
 
-    fn any_patched_differs(&self, instances: &[Instance], patched: &[u32]) -> bool {
-        self.last.len() == instances.len()
-            && patched.iter().any(|&i| {
-                let idx = i as usize;
-                idx < instances.len()
-                    && bytemuck::bytes_of(&self.last[idx]) != bytemuck::bytes_of(&instances[idx])
-            })
-    }
-
     /// The frame about to draw `instances` into a `size` target cleared to `clear`, on swap chain
     /// `swap`, with glyph atlas state `atlas`; `in_place` when nothing but its instances draws there.
+    /// `prev` is the previously uploaded UI frame (`Renderer::last_instances`).
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn plan(
         &mut self,
+        prev: Option<&[Instance]>,
         instances: &[Instance],
         size: (u32, u32),
         clear: [f32; 4],
@@ -168,12 +166,13 @@ impl Damage {
         atlas: GlyphAtlas,
         in_place: bool,
     ) -> Plan {
-        self.plan_with(instances, size, clear, swap, atlas, in_place, whole_frames())
+        self.plan_with(prev, instances, size, clear, swap, atlas, in_place, whole_frames())
     }
 
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn plan_with(
         &mut self,
+        prev: Option<&[Instance]>,
         instances: &[Instance],
         size: (u32, u32),
         clear: [f32; 4],
@@ -198,20 +197,20 @@ impl Damage {
             prev_shape.is_some_and(|s| s.size == size && s.clear == clear && s.swap == swap),
             prev_shape.is_some_and(|s| s.atlas_resets == atlas.resets),
             !glyph_refill,
+            prev,
         ) {
-            (false, _, _, _, _) => (Area::All, if whole_frames { "whole frames" } else { "not in place" }),
-            (_, false, _, _, _) => (Area::All, "translucent clear"),
-            (_, _, false, _, _) => (Area::All, "new size, colour or swap chain"),
-            (_, _, _, false, _) => (Area::All, "glyph atlas reset"),
-            (_, _, _, _, false) => (Area::All, "glyph atlas fill"),
-            _ => {
-                let (now, why, seen) = classify_changed(&self.last, instances, size, atlas, prev_rasterized, &mut self.scratch);
+            (false, _, _, _, _, _) => (Area::All, if whole_frames { "whole frames" } else { "not in place" }),
+            (_, false, _, _, _, _) => (Area::All, "translucent clear"),
+            (_, _, false, _, _, _) => (Area::All, "new size, colour or swap chain"),
+            (_, _, _, false, _, _) => (Area::All, "glyph atlas reset"),
+            (_, _, _, _, false, _) => (Area::All, "glyph atlas fill"),
+            (_, _, _, _, _, None) => (Area::All, "no previous frame"),
+            (_, _, _, _, _, Some(last)) => {
+                let (now, why, seen) = classify_changed(last, instances, size, atlas, prev_rasterized, &mut self.scratch);
                 self.seen = seen;
                 (now, why)
             }
         };
-        self.last.clear();
-        self.last.extend_from_slice(instances);
         self.shape = Some(shape);
         self.atlas_rasterized = atlas.rasterized;
         match now {
@@ -234,14 +233,15 @@ impl Damage {
     pub(crate) fn current(&self, size: (u32, u32), clear: [f32; 4], swap: u64) -> bool {
         self.shape.is_some_and(|s| s.size == size && s.clear == clear && s.swap == swap)
     }
-
-    /// A loop-only frame changed only `patched` (ascending) and drew them where they were and
-    /// are (`Renderer::arm_loop` / `Renderer::arm_cycle`): the next frame compares with them.
-    pub(crate) fn patched(&mut self, instances: &[Instance], patched: &[u32]) {
-        if self.last.len() != instances.len() { self.shape = None; return; }
-        for &i in patched { self.last[i as usize] = instances[i as usize]; }
-    }
 }
+fn any_patched_differs(last: &[Instance], instances: &[Instance], patched: &[u32]) -> bool {
+    last.len() == instances.len()
+        && patched.iter().any(|&i| {
+            let idx = i as usize;
+            idx < instances.len() && bytemuck::bytes_of(&last[idx]) != bytemuck::bytes_of(&instances[idx])
+        })
+}
+
 fn classify_changed(
     last: &[Instance],
     instances: &[Instance],

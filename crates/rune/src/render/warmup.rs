@@ -185,7 +185,7 @@ impl Renderer {
         self.layers.clear_all();
         self.backdrops.clear();
         if let Some(blur) = &mut self.backdrop_blur { blur.give_back(); }
-        self.uploads.forget_instances();
+        self.uploads.give_back_instances();
         self.uploads.give_back_rect();
         self.uploads.trim();
         self.image_batches.clear();

@@ -129,13 +129,13 @@ impl Drop for TextSpec {
     fn drop(&mut self) {
         if self.redacted {
             wipe_string(&mut self.content);
-            if let Some(cold) = self.cold.get_mut_if_some() {
-                if let Some(src) = &mut cold.source {
+            if let Some(rare) = self.cold.get_mut_if_some().and_then(|c| c.rare.get_mut_if_some()) {
+                if let Some(src) = &mut rare.source {
                     wipe_string(&mut src.text);
                 }
-                wipe_replacements(&mut cold.replacements);
-                wipe_replacements(&mut cold.a11y_replacements);
-                wipe_replacements(&mut cold.source_a11y_replacements);
+                wipe_replacements(&mut rare.replacements);
+                wipe_replacements(&mut rare.a11y_replacements);
+                wipe_replacements(&mut rare.source_a11y_replacements);
             }
         }
     }
@@ -158,7 +158,7 @@ impl TextSpec {
             return;
         }
         let len = self.content.len();
-        let cold = &mut *self.cold;
+        let cold = &mut *self.cold.rare;
         for (b, a) in cold.inline_boxes.iter_mut().zip(&cold.inline_anchors) {
             let at = if a.trailing {
                 len
@@ -369,43 +369,44 @@ impl TextCold {
     /// Clears every byte-, line-, or paragraph-indexed vector tied to [`TextSpec::content`]
     /// (`wipe_links` when `wipe_sensitive`, else `links.clear()`).
     pub(crate) fn clear_content_ranges(&mut self, wipe_sensitive: bool) {
+        let Some(r) = self.rare.get_mut_if_some() else { return };
         if wipe_sensitive {
-            crate::el::wipe_links(&mut self.links);
-            wipe_text_helps(&mut self.helps);
+            crate::el::wipe_links(&mut r.links);
+            wipe_text_helps(&mut r.helps);
         } else {
-            self.links.clear();
-            self.helps.clear();
+            r.links.clear();
+            r.helps.clear();
         }
-        self.uncopied.clear();
-        self.rings.clear();
-        self.strikes.clear();
-        self.double_strikes.clear();
-        self.double_underlines.clear();
-        self.overlines.clear();
-        self.span_boxes.clear();
-        self.no_wrap_ranges.clear();
-        self.case_ranges.clear();
-        self.concealed.clear();
+        r.uncopied.clear();
+        r.rings.clear();
+        r.strikes.clear();
+        r.double_strikes.clear();
+        r.double_underlines.clear();
+        r.overlines.clear();
+        r.span_boxes.clear();
+        r.no_wrap_ranges.clear();
+        r.case_ranges.clear();
+        r.concealed.clear();
         if wipe_sensitive {
-            wipe_replacements(&mut self.replacements);
-            wipe_replacements(&mut self.a11y_replacements);
-            wipe_replacements(&mut self.source_a11y_replacements);
+            wipe_replacements(&mut r.replacements);
+            wipe_replacements(&mut r.a11y_replacements);
+            wipe_replacements(&mut r.source_a11y_replacements);
         } else {
-            self.replacements.clear();
-            self.a11y_replacements.clear();
-            self.source_a11y_replacements.clear();
+            r.replacements.clear();
+            r.a11y_replacements.clear();
+            r.source_a11y_replacements.clear();
         }
-        self.source_uncopied.clear();
-        self.span_styles.clear();
-        self.highlights.clear();
-        self.line_fills.clear();
-        self.isolates.clear();
-        self.inline_boxes.clear();
-        self.inline_anchors.clear();
-        self.line_widgets.clear();
-        self.pills.clear();
-        self.blocks.clear();
-        self.soft_breaks.clear();
+        r.source_uncopied.clear();
+        r.span_styles.clear();
+        r.highlights.clear();
+        r.line_fills.clear();
+        r.isolates.clear();
+        r.inline_boxes.clear();
+        r.inline_anchors.clear();
+        r.line_widgets.clear();
+        r.pills.clear();
+        r.blocks.clear();
+        r.soft_breaks.clear();
     }
 }
 
@@ -421,7 +422,7 @@ impl TextSpec {
         for span in &mut self.spans {
             (span.start, span.end) = map_range(span.start, span.end);
         }
-        if let Some(cold) = self.cold.get_mut_if_some() {
+        if let Some(cold) = self.cold.get_mut_if_some().and_then(|c| c.rare.get_mut_if_some()) {
             for link in &mut cold.links {
                 (link.start, link.end) = map_range(link.start, link.end);
             }
@@ -514,10 +515,12 @@ impl TextSpec {
             cold.secure_revealed = false;
             cold.clear_content_ranges(true);
             cold.text_indent = 0.0;
-            cold.hanging_indent = crate::text::HangingIndent::None;
-            cold.line_layouts.clear();
             cold.mono_tab_columns = crate::text::DEFAULT_MONO_TAB_COLUMNS;
-            cold.line_height_mode = crate::text::LineHeightMode::Relative;
+            if let Some(rare) = cold.rare.get_mut_if_some() {
+                rare.hanging_indent = crate::text::HangingIndent::None;
+                rare.line_layouts.clear();
+                rare.line_height_mode = crate::text::LineHeightMode::Relative;
+            }
         }
         self.wrap = false;
         self.set_wrap_anywhere(false);
@@ -531,13 +534,13 @@ impl TextSpec {
         self.clear_shape();
         if self.redacted {
             self.set_case(None);
-            if let Some(cold) = self.cold.get_mut_if_some() {
-                cold.case_ranges.clear();
-                cold.concealed.clear();
-                wipe_replacements(&mut cold.replacements);
-                wipe_replacements(&mut cold.a11y_replacements);
-                wipe_replacements(&mut cold.source_a11y_replacements);
-                cold.source_uncopied.clear();
+            if let Some(rare) = self.cold.get_mut_if_some().and_then(|c| c.rare.get_mut_if_some()) {
+                rare.case_ranges.clear();
+                rare.concealed.clear();
+                wipe_replacements(&mut rare.replacements);
+                wipe_replacements(&mut rare.a11y_replacements);
+                wipe_replacements(&mut rare.source_a11y_replacements);
+                rare.source_uncopied.clear();
             }
             return;
         }
