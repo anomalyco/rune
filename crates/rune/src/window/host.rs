@@ -29,6 +29,7 @@ pub(in crate::window) mod gpu_loss;
 mod init;
 pub(in crate::window) mod inspect;
 pub(in crate::window) mod lifecycle;
+mod opacity;
 pub(in crate::window) mod render;
 pub(in crate::window) mod shared;
 pub(in crate::window) mod shell_requests;
@@ -241,6 +242,10 @@ pub(in crate::window) struct Host {
     pub(in crate::window) wayland: bool,
     /// The frame moving or jumping to where a handler asked (`stepping::FrameMove`).
     pub(in crate::window) frame_move: Option<stepping::FrameMove>,
+    /// Whole-window opacity state machine (`Tx::set_window_opacity`, `WindowHandle::set_opacity`, `bind_opacity`).
+    pub(in crate::window) opacity: super::opacity::WindowOpacity,
+    /// Whether the native window's cursor hit-test is currently suppressed by `opacity == 0.0`.
+    pub(in crate::window) opacity_zero_hittest: bool,
     /// Present times of every window this host opens while tracing.
     #[cfg(target_os = "macos")]
     pub(in crate::window) present_log: Option<Arc<crate::frame::present_time::metal::Log>>,

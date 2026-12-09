@@ -9,6 +9,7 @@ pub(crate) mod heap_trim;
 pub(crate) mod hold;
 pub(in crate::window) mod life;
 pub(in crate::window) mod minimize;
+pub(crate) mod opacity;
 #[cfg(not(target_arch = "wasm32"))]
 pub(in crate::window) mod reopen;
 #[cfg(not(target_arch = "wasm32"))]

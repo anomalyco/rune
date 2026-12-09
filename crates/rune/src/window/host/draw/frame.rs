@@ -166,14 +166,12 @@ impl FrameHost for WindowFrame<'_> {
         let native_blocking = l.native.materials.native();
         #[cfg(not(any(target_os = "macos", all(target_os = "windows", feature = "windows-system-material"))))]
         let native_blocking = false;
+        let window_frame_pending = super::super::opacity::motion_pending(self.host.app.rt(), &self.host.opacity);
+        let frame_moving = super::super::opacity::motion_moving(&self.host.frame_move, &self.host.opacity);
         self.state.only_loops = crate::window::surface::LoopGate {
-            untouched,
-            app_wake_pending,
-            hidden,
-            live_resize,
+            untouched, app_wake_pending, hidden, live_resize,
             tracing: self.host.trace.is_some() || self.host.args.trace.is_some(),
-            window_frame_pending: self.host.app.rt().host.window_frame.is_some(),
-            frame_moving: FrameMove::moving(&self.host.frame_move),
+            window_frame_pending, frame_moving,
             compositor_animating: self.host.app.compositor_animating(),
             native_blocking,
         }
@@ -184,7 +182,7 @@ impl FrameHost for WindowFrame<'_> {
             && !self.host.app.compositor_draws_own()
             && self.host.trace.is_none() && self.host.args.trace.is_none()
             && self.host.app.rt().live_visible()
-            && self.host.app.rt().host.window_frame.is_none() && !FrameMove::moving(&self.host.frame_move)
+            && !window_frame_pending && !frame_moving
             && !self.host.app.rt().has_pending_frame_captures()
             && !self.host.app.rt().has_pending_after_presented()
             && renderer.srgb_blend() == self.host.app.rt().srgb_blend();
@@ -411,7 +409,7 @@ impl FrameHost for WindowFrame<'_> {
         let frame_time = self.state.target.unwrap_or(now);
         #[cfg(target_os = "macos")]
         { self.state.frame_time = Some(frame_time); }
-        self.host.app.rt_mut().host.window_resting = !FrameMove::moving(&self.host.frame_move) && self.host.app.rt().host.window_frame.is_none();
+        let resting = !self.host.window_motion_moving() && !self.host.window_motion_pending(); self.host.app.rt_mut().host.window_resting = resting;
         crate::marks::mark_once(&FIRST_BUILD, "frame.first.build");
         if self.state.hidden && self.host.win.as_ref().is_some_and(|l| l.first_frame.settles()) {
             self.host.app.rt_mut().settle_reveal();
@@ -738,6 +736,7 @@ impl FrameHost for WindowFrame<'_> {
         if record_trace_frame(self.host, now, submitted, self.state.target, trace_drawable) {
             return;
         }
+        let window_moving = self.host.window_motion_moving();
         let Some(l) = self.host.win.as_mut() else { return };
         // A poll asking for the next frame (`wake_after(Duration::ZERO)`) keeps a running display
         // link going; without one its timer waits a frame in `wake_deadline`.
@@ -748,7 +747,7 @@ impl FrameHost for WindowFrame<'_> {
             &mut l.presented,
             self.host.app.rt(),
             &l.config,
-            info.animating || FrameMove::moving(&self.host.frame_move),
+            info.animating || window_moving,
             next_tick,
             rests,
             self.host.app.compositor_draws_own(),
@@ -777,12 +776,10 @@ impl FrameHost for WindowFrame<'_> {
         // A frame change this frame's commit asked for starts with the layout springs it
         // started, which have shown a step unless they held for the window; the next frame
         // moves it. While the user drags the edge, it waits until they let go.
-        #[cfg(target_os = "macos")]
-        if !self.state.hidden && !self.state.live_resize && self.host.app.rt().host.window_frame.is_some() {
-            let frame_time = self.state.frame_time.unwrap_or(now);
-            let shown = if self.host.app.rt_mut().host.fit.take_held() { 0.0 } else { crate::frame::clock::RESUME_STEP };
-            let start = self.host.frame_secs(frame_time) - shown;
-            self.host.take_frame_request(start, true);
+        if !self.state.hidden && !self.state.live_resize {
+            #[cfg(target_os = "macos")] let frame_time = self.state.frame_time.unwrap_or(now);
+            #[cfg(not(target_os = "macos"))] let frame_time = self.state.target.unwrap_or(now);
+            self.host.latch_post_frame_requests(frame_time);
         }
     }
 }

@@ -256,6 +256,8 @@ tx_cold_fields! {
             window_backdrop: Option<crate::WindowBackdrop>,
             /// `Tx::set_window_transparent`: toggles native window transparency at runtime.
             window_transparent: Option<bool>,
+            /// `Tx::set_window_opacity`: target opacity clamped to `0.0..=1.0` (last call wins).
+            window_opacity: Option<f32>,
             resize_anchor: Option<crate::ResizeAnchor>,
             window_size_limits: Option<crate::window::spec::WindowSizeLimits>,
             /// `Tx::set_window_aspect_ratio`: `Some(Some((w, h)))` sets, `Some(None)` clears.

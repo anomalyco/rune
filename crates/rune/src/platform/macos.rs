@@ -321,6 +321,7 @@ pub(crate) fn is_visible(window: &winit::window::Window) -> bool {
 /// Sets `NSWindow.alphaValue` on `window` (or its adopting `NSPanel`). Returns `false` when
 /// `window` has no native `NSWindow`.
 pub(crate) fn set_alpha(window: &winit::window::Window, alpha: f64) -> bool {
+    let Some(_mtm) = MainThreadMarker::new() else { return false };
     let Some(w) = ns_window(window) else { return false };
     w.setAlphaValue(alpha);
     true

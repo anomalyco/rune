@@ -17,14 +17,14 @@ pub(super) struct NativeWindow {
     pub(super) scale_bits: std::sync::atomic::AtomicU64,
     /// Requested keep-awake state (`0` = unset, `1` = false, `2` = true).
     pub(super) keep_awake: std::sync::atomic::AtomicU8,
-    /// Whether pointer hit-testing is currently disabled (`WindowOptions::click_through` /
-    /// `WindowHandle::set_click_through`).
+    /// Whether pointer hit-testing is disabled (`set_click_through`).
     pub(super) click_through: AtomicBool,
-    /// Whether the window is currently concealed (`WindowHandle::set_concealed`): invisible and
-    /// transparent to pointer hit-testing while staying open, shown, and key.
+    /// Whether the window is concealed (`set_concealed`): invisible, click-through, still key.
     pub(super) concealed: AtomicBool,
-    #[cfg(target_os = "windows")]
-    pub(super) no_activate: AtomicBool,
+    /// Current window opacity XOR `1.0_f32.to_bits()` (`0` == `1.0`).
+    pub(super) opacity_xor: AtomicU32,
+    #[cfg(target_os = "windows")] pub(super) opacity_layered: AtomicBool,
+    #[cfg(target_os = "windows")] pub(super) no_activate: AtomicBool,
     #[cfg(target_os = "windows")]
     pub(super) tool_window: AtomicBool,
     #[cfg(target_os = "windows")]
@@ -379,7 +379,7 @@ impl WindowHandle {
     }
     pub fn set_click_through(&self, click_through: bool) -> Result<(), String> {
         let window = self.window()?;
-        let hittest = accepts_pointer_hittest(click_through, self.native.concealed.load(Ordering::Acquire));
+        let hittest = appearance::accepts_pointer_hittest_for(click_through, self.native.concealed.load(Ordering::Acquire), self.opacity());
         window.set_cursor_hittest(hittest).map_err(|e| e.to_string())?;
         self.native.click_through.store(click_through, Ordering::Release);
         self.reapply_win32_styles(&window);
@@ -403,20 +403,20 @@ impl WindowHandle {
         window.set_cursor_position(pos).map_err(|e| e.to_string())
     }
     #[cfg(target_os = "windows")]
-    fn reapply_win32_styles(&self, window: &Window) {
+    pub(super) fn reapply_win32_styles_base(&self, window: &Window) {
         if let Some(hwnd) = crate::platform::win32::hwnd(window) {
-            crate::platform::win32::apply_hwnd_styles(
-                hwnd,
-                self.native.no_activate.load(Ordering::Acquire),
-                self.native.tool_window.load(Ordering::Acquire),
-            );
+            crate::platform::win32::apply_hwnd_styles(hwnd, self.native.no_activate.load(Ordering::Acquire), self.native.tool_window.load(Ordering::Acquire));
             if self.native.skip_taskbar.load(Ordering::Acquire) {
                 let _ = crate::platform::win32::apply_hwnd_skip_taskbar(hwnd, true);
             }
         }
     }
     #[cfg(not(target_os = "windows"))]
-    fn reapply_win32_styles(&self, _: &Window) {}
+    pub(super) fn reapply_win32_styles_base(&self, _: &Window) {}
+    fn reapply_win32_styles(&self, window: &Window) {
+        self.reapply_win32_styles_base(window);
+        #[cfg(target_os = "windows")] self.reapply_win32_opacity(window);
+    }
     /// Conceals (`true`) or reveals (`false`) this window visually and makes it transparent to
     /// pointer hit-testing while keeping it open, shown, and key, so any press or drag it holds
     /// continues uninterrupted. Revealing restores full opacity and [`Self::set_click_through`].
@@ -755,7 +755,7 @@ pub(super) fn apply_conceal_with(native: &NativeWindow, concealed: bool, require
     let was = native.concealed.load(Ordering::Acquire);
     if require_visible && !seam.is_visible() && !(was && !concealed) { return false; }
     if was == concealed { return true; }
-    let hittest = accepts_pointer_hittest(native.click_through.load(Ordering::Acquire), concealed);
+    let hittest = appearance::accepts_pointer_hittest_for(native.click_through.load(Ordering::Acquire), concealed, appearance::load_opacity(native));
     if !seam.set_visually_concealed(concealed) { return false; }
     if !seam.set_cursor_hittest(hittest) { let _ = seam.set_visually_concealed(was); return false; }
     native.concealed.store(concealed, Ordering::Release);
@@ -772,7 +772,7 @@ impl ConcealSeam for NativeConcealSeam<'_> {
         #[cfg(target_os = "windows")] { crate::platform::win32::is_visible(self.window) }
     }
     fn set_visually_concealed(&mut self, concealed: bool) -> bool {
-        #[cfg(target_os = "macos")] { crate::platform::macos::set_alpha(self.window, if concealed { 0.0 } else { 1.0 }) }
+        #[cfg(target_os = "macos")] { crate::platform::macos::set_alpha(self.window, if concealed { 0.0 } else { f64::from(self.handle.opacity()) }) }
         #[cfg(target_os = "windows")] { crate::platform::win32::set_cloaked(self.window, concealed) }
     }
     fn set_cursor_hittest(&mut self, hittest: bool) -> bool {

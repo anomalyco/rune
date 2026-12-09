@@ -284,6 +284,7 @@ fn uniform_layout_matches_wgsl() {
         ("pad", offset_of!(Uniform, pad)),
         ("sigma", offset_of!(Uniform, sigma)),
         ("opacity", offset_of!(Uniform, opacity)),
+        ("window_opacity", offset_of!(Uniform, window_opacity)),
         ("unused", offset_of!(Uniform, _unused)),
     ];
     assert_eq!(members.len(), expected.len(), "W member count");
@@ -807,5 +808,77 @@ fn desktop_translucent_srgb_windows_composite_in_srgb_leaving_linear_unchanged()
     assert_close(overlap.get_pixel(32, 32).0, [243, 243, 243, 255], 1, "translucent paper over paper");
 
     std::fs::remove_dir_all(&dir).unwrap();
+
+#[test]
+fn virtual_desktop_window_opacity_spring_binding_and_zero_hit_passthrough() {
+    let args = Args::default();
+    let desktop = VirtualDesktop::from_script(None, 1.0).unwrap();
+    let make = |key: &str| {
+        let handle = crate::WindowHandle::new(key);
+        let spec = crate::WindowSpec::new(
+            key,
+            crate::AppSpec::new(key, (200.0, 200.0), || (), |_, _| crate::el()),
+        );
+        let spec = crate::WindowSpec {
+            options: crate::WindowOptions { position: Some((0, 0)), ..Default::default() },
+            ..spec
+        };
+        let mut w = Window::new(spec, Some(handle.clone()), &args, false, false, 1.0);
+        w.start(&desktop);
+        (w, handle)
+    };
+    let (bottom, _bottom_h) = make("bottom");
+    let (top, top_h) = make("top");
+    let mut desk = Desk {
+        members: vec![Box::new(bottom), Box::new(top)],
+        opened_on_frame: vec![None, None],
+        z: vec![0, 1],
+        focus: Focus::of(Some(1), true),
+        pointer: Pointer::Out,
+        files: Files::None,
+        origin: (0.0, 0.0),
+        scale: 1.0,
+        script_prefs: Default::default(),
+    };
+
+    // Full opacity hits the top window.
+    assert_eq!(desk.members[1].opacity(), 1.0);
+    assert_eq!(desk.hit((50.0, 50.0)), Some(1));
+
+    // Spring fade to 0.4 interpolates across frames and keeps receiving pointer hits.
+    top_h.set_opacity(0.4, Some(crate::Spring::new(0.25, 0.0)));
+    desk.members[1].drain(&desktop, 0.0);
+    desk.members[1].advance(0.0);
+    let mut saw_mid = false;
+    for k in 1..=120 {
+        desk.members[1].drain(&desktop, k as f64 / 60.0);
+        desk.members[1].advance(1.0 / 60.0);
+        let o = desk.members[1].opacity();
+        if o > 0.45 && o < 0.95 { saw_mid = true; }
+        assert_eq!(desk.hit((50.0, 50.0)), Some(1), "opacity {o} > 0 must take hits");
+    }
+    assert!(saw_mid, "expected spring fade interpolation");
+    assert!((desk.members[1].opacity() - 0.4).abs() <= 0.005);
+    assert!((top_h.opacity() - 0.4).abs() <= 0.005);
+
+    // Exact 0.0 passes pointer hits through to the window underneath without dropping focus.
+    top_h.set_opacity(0.0, None);
+    desk.members[1].drain(&desktop, 2.5);
+    desk.members[1].advance(1.0 / 60.0);
+    assert_eq!(desk.members[1].opacity(), 0.0);
+    assert_eq!(desk.hit((50.0, 50.0)), Some(0));
+    assert_eq!(desk.focus.key(), Some(1));
+
+    // Binding to Live<f32> restores partial opacity and pointer hit-testing.
+    let live = crate::Live::new(0.25_f32);
+    top_h.bind_opacity(&live);
+    desk.members[1].drain(&desktop, 2.6);
+    desk.members[1].advance(1.0 / 60.0);
+    assert_eq!(desk.members[1].opacity(), 0.25);
+    assert_eq!(desk.hit((50.0, 50.0)), Some(1));
+
+    live.set(0.75);
+    desk.members[1].advance(1.0 / 60.0);
+    assert_eq!(desk.members[1].opacity(), 0.75);
 }
 

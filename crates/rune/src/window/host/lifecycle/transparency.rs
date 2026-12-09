@@ -476,6 +476,7 @@ impl Host {
             self.life.hide(crate::platform::reopen::stamp);
             self.app.rt_mut().minimize_step(MinimizeEvent::Lost);
             self.land_frame();
+            self.land_opacity();
         }
         #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
         {

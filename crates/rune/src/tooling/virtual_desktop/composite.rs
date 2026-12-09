@@ -28,7 +28,8 @@ pub(super) struct Uniform {
     /// Blur sigma in mask texels.
     pub(super) sigma: f32,
     pub(super) opacity: f32,
-    pub(super) _unused: [f32; 2],
+    pub(super) window_opacity: f32,
+    pub(super) _unused: f32,
 }
 
 const _: () = {
@@ -43,7 +44,8 @@ const _: () = {
     assert!(offset_of!(Uniform, pad) == 44);
     assert!(offset_of!(Uniform, sigma) == 48);
     assert!(offset_of!(Uniform, opacity) == 52);
-    assert!(offset_of!(Uniform, _unused) == 56);
+    assert!(offset_of!(Uniform, window_opacity) == 56);
+    assert!(offset_of!(Uniform, _unused) == 60);
 };
 
 pub(super) const SHADER: &str = r#"
@@ -57,7 +59,8 @@ struct W {
     pad: f32,
     sigma: f32,
     opacity: f32,
-    unused: vec2<f32>,
+    window_opacity: f32,
+    unused: f32,
 };
 @group(0) @binding(0) var<uniform> w: W;
 @group(0) @binding(1) var tex: texture_2d<f32>;
@@ -99,7 +102,7 @@ fn rounded(p: vec2<f32>) -> f32 {
 @fragment fn fs_window(@builtin(position) p: vec4<f32>) -> @location(0) vec4<f32> {
     let local = p.xy - w.origin;
     let color = textureLoad(tex, vec2<i32>(floor(local)), 0);
-    return color * clamp(0.5 - rounded(local), 0.0, 1.0);
+    return color * (clamp(0.5 - rounded(local), 0.0, 1.0) * w.window_opacity);
 }
 
 // The window's alpha inside its corners, DOWN x DOWN pixels to a texel.

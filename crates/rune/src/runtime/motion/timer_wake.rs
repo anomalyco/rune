@@ -730,7 +730,7 @@ impl RuntimeCore {
         let stale = self.poll_alone(app);
         let steps = self.frame.pending.has_immediate_wake(self.clock);
         // A starved fill's wake draws the frame that resumes it; the poll alone never does.
-        Some(stale || self.host.window_frame.is_some() || steps || self.commit.virtual_fill.resuming(self.clock) || self.commit.virtual_items.fill_resuming(self.clock))
+        Some(stale || self.host.window_frame.is_some() || self.host.window_opacity.is_some() || steps || self.commit.virtual_fill.resuming(self.clock) || self.commit.virtual_items.fill_resuming(self.clock))
     }
 
     /// Whether the host asked for a frame after `resting_wake`. That frame doesn't poll again
@@ -780,7 +780,7 @@ impl RuntimeCore {
         #[cfg(feature = "hot")]
         if self.frame.has_hot() { return Some("live edit"); }
         if self.stale() { Some("a commit or input") }
-        else if self.commit.is_settling() || self.host.window_frame.is_some() { Some("a settle or window frame") }
+        else if self.commit.is_settling() || self.host.window_frame.is_some() || self.host.window_opacity.is_some() { Some("a settle or window frame") }
         else if self.pointer.hover_delays.waiting() || self.tooltip_waiting() || self.press_repeat_waiting() || self.drag_ends_pending() || self.pointer.drag_out_request.is_some() { Some("pointer work") }
         else if self.files_held() { Some("files") }
         else if self.live_pending() { Some("a live value") }

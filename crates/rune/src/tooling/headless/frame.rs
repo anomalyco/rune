@@ -716,6 +716,7 @@ pub(super) fn take_window_frame(
     if let Some(next) = rt.host.window_size_limits.take() {
         *limits = next.as_tuple();
     }
+    rt.host.window_opacity = None;
     rt.host.fit.take_held();
     let Some(request) = rt.host.window_frame.take() else { return };
     let Some(size) = request.size else { return };

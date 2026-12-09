@@ -42,6 +42,8 @@ pub(crate) enum WakeEvent {
     AppColorScheme,
     Place(usize, Box<crate::windows::PlaceRequest>),
     Frame(usize, crate::window::frame::FrameRequest),
+    Opacity(usize, crate::window::opacity::OpacityRequest),
+    BindOpacity(usize, Box<crate::live::Bound>),
     /// Windows: the window's or an overlay's swap chain can take the frame it waits for (`slot`).
     #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
     FrameSlot(usize),

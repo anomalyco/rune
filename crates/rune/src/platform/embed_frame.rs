@@ -294,6 +294,7 @@ pub(crate) fn flush_requests_with(rt: &mut RuntimeCore, app: &mut dyn AppDriver,
     }
     rt.ignore_minimize("an embedded layer");
     rt.host.window_frame = None;
+    rt.host.window_opacity = None;
 }
 
 /// Advances the runtime on `clock` for a frame whose drawable has already been acquired, passing

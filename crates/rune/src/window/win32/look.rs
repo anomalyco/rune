@@ -110,7 +110,7 @@ impl crate::window::host::Host {
         w.native.look = w.native.look.step(LookEvent::Found { seen, moving, now }).0;
         if self.life.covered_by(crate::window::state::Cover::Windows) != seen { return; }
         // Covered mid-move: land, so the window comes back at its new place.
-        if !seen { self.land_frame(); }
+        if !seen { self.land_frame(); self.land_opacity_if_occluded(); }
         self.set_cover(crate::window::state::Cover::Windows, !seen);
     }
 }
