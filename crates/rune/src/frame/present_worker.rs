@@ -16,6 +16,8 @@ pub(crate) struct PresentWorker {
     state: State,
     done: mpsc::Receiver<std::thread::Result<()>>,
     thread: Option<JoinHandle<()>>,
+    #[cfg(target_os = "android")]
+    tid: std::sync::Arc<std::sync::atomic::AtomicI32>,
 }
 
 /// Where jobs run.
@@ -65,15 +67,36 @@ impl PresentWorker {
     pub(crate) fn spawn() -> Option<PresentWorker> {
         let (jobs, inbox) = mpsc::channel::<Job>();
         let (finished, done) = mpsc::channel();
+        #[cfg(target_os = "android")]
+        let tid = std::sync::Arc::new(std::sync::atomic::AtomicI32::new(0));
+        #[cfg(target_os = "android")]
+        let worker_tid = std::sync::Arc::clone(&tid);
         let thread = std::thread::Builder::new().name("rune present".into()).spawn(move || {
             #[cfg(any(target_os = "macos", target_os = "android"))]
             interactive();
+            #[cfg(target_os = "android")]
+            worker_tid.store(current_android_tid(), std::sync::atomic::Ordering::Release);
             while let Ok(job) = inbox.recv() {
                 let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(job));
                 if finished.send(result).is_err() { break; }
             }
         }).ok()?;
-        Some(PresentWorker { state: State::Idle(jobs), done, thread: Some(thread) })
+        Some(PresentWorker {
+            state: State::Idle(jobs),
+            done,
+            thread: Some(thread),
+            #[cfg(target_os = "android")]
+            tid,
+        })
+    }
+
+    /// Returns the Android Linux thread ID (`gettid`) of the worker once started, for ADPF
+    /// `APerformanceHintSession` registration.
+    #[cfg(target_os = "android")]
+    #[inline]
+    pub(crate) fn android_tid(&self) -> Option<i32> {
+        let id = self.tid.load(std::sync::atomic::Ordering::Acquire);
+        (id > 0).then_some(id)
     }
 
     /// Runs `job` on the thread once the job before it has finished.
@@ -171,6 +194,13 @@ fn interactive() {
         // permission errors (`EACCES` / `EPERM`) return non-zero and are ignored.
         unsafe { libc::setpriority(libc::PRIO_PROCESS, 0, target) == 0 }
     });
+}
+
+#[cfg(target_os = "android")]
+#[allow(unsafe_code)]
+fn current_android_tid() -> i32 {
+    // SAFETY: `SYS_gettid` takes no arguments and returns the calling thread's Linux TID.
+    unsafe { libc::syscall(libc::SYS_gettid) as i32 }
 }
 
 #[cfg(test)]

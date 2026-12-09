@@ -39,7 +39,7 @@ fn outline_glyph(mode: f32) -> Instance {
 fn collect_draws(
     kinds: &[RunKind],
     span: std::ops::Range<u32>,
-    pinned: Option<[bool; 5]>,
+    pinned: Option<[bool; 6]>,
     lcd_pass: bool,
     force_split: bool,
 ) -> (bool, Vec<(std::ops::Range<u32>, RunPipeline)>) {
@@ -132,7 +132,7 @@ fn lcd_frame_keeps_pinned_rect_shadow_and_grayscale_glyph_in_order() {
     let len = kinds.len() as u32;
 
     // `lcd_frame == true`: Rect/Shadow/grayscale glyphs keep PINNED pipelines; only LCD glyphs use Lcd.
-    let (split_lcd, draws_lcd) = collect_draws(&kinds, 0..len, Some([true, true, true, false, false]), true, false);
+    let (split_lcd, draws_lcd) = collect_draws(&kinds, 0..len, Some([true, true, true, false, false, false]), true, false);
     assert!(split_lcd);
     assert_eq!(
         draws_lcd,
@@ -149,7 +149,7 @@ fn lcd_frame_keeps_pinned_rect_shadow_and_grayscale_glyph_in_order() {
     );
 
     // `lcd_frame == false`: adjacent grayscale and LCD glyphs coalesce onto a single PinnedGlyph run.
-    let (split_plain, draws_plain) = collect_draws(&kinds, 0..len, Some([true, true, true, false, false]), false, false);
+    let (split_plain, draws_plain) = collect_draws(&kinds, 0..len, Some([true, true, true, false, false, false]), false, false);
     assert!(split_plain);
     assert_eq!(
         draws_plain,
@@ -161,6 +161,22 @@ fn lcd_frame_keeps_pinned_rect_shadow_and_grayscale_glyph_in_order() {
             (70..80, RunPipeline::PinnedRect),
         ],
     );
+
+    // With outline-free `PinnedGlyphAtlas` active (Vulkan), atlas glyphs take `PinnedGlyphAtlas`
+    // while outline and LCD glyphs keep `PinnedGlyph` / `Lcd`.
+    let (split_vk, draws_vk) = collect_draws(&kinds, 0..len, Some([true, true, true, true, true, true]), false, false);
+    assert!(split_vk);
+    assert_eq!(
+        draws_vk,
+        vec![
+            (0..10, RunPipeline::PinnedRect),
+            (10..20, RunPipeline::PinnedShadow),
+            (20..30, RunPipeline::PinnedGlyphAtlas),
+            (30..60, RunPipeline::PinnedGlyph),
+            (60..70, RunPipeline::General),
+            (70..80, RunPipeline::PinnedRect),
+        ],
+    );
 }
 
 #[test]
@@ -168,13 +184,13 @@ fn partial_or_absent_pinned_pipelines_coalesce_cleanly_in_lcd_and_plain_frames()
     let mut kinds = Vec::new();
     kinds.extend(std::iter::repeat_n(RunKind::Rect, 10));
     kinds.extend(std::iter::repeat_n(RunKind::Shadow, 10));
-    kinds.extend(std::iter::repeat_n(RunKind::GrayGlyph, 10));
+    kinds.extend(std::iter::repeat_n(RunKind::AtlasGlyph, 10));
     kinds.extend(std::iter::repeat_n(RunKind::Other, 10));
     kinds.extend(std::iter::repeat_n(RunKind::LcdGlyph, 10));
     let len = kinds.len() as u32;
 
-    // Only Rect and Shadow pinned: GrayGlyph + Other merge into one General batch; LcdGlyph stays Lcd.
-    let (split, draws) = collect_draws(&kinds, 0..len, Some([true, true, false, false, false]), true, false);
+    // Only Rect and Shadow pinned: AtlasGlyph + Other merge into one General batch; LcdGlyph stays Lcd.
+    let (split, draws) = collect_draws(&kinds, 0..len, Some([true, true, false, false, false, false]), true, false);
     assert!(split);
     assert_eq!(
         draws,
@@ -186,8 +202,8 @@ fn partial_or_absent_pinned_pipelines_coalesce_cleanly_in_lcd_and_plain_frames()
         ],
     );
 
-    // Only Rect pinned: Shadow + GrayGlyph + Other merge into one General batch.
-    let (split, draws) = collect_draws(&kinds, 0..len, Some([true, false, false, false, false]), true, false);
+    // Only Rect pinned: Shadow + AtlasGlyph + Other merge into one General batch.
+    let (split, draws) = collect_draws(&kinds, 0..len, Some([true, false, false, false, false, false]), true, false);
     assert!(split);
     assert_eq!(
         draws,
@@ -199,7 +215,7 @@ fn partial_or_absent_pinned_pipelines_coalesce_cleanly_in_lcd_and_plain_frames()
     );
 
     // No pinned pipelines ready: unsplit draw on pass fallback (Lcd or General).
-    for pinned in [None, Some([false, false, false, false, false])] {
+    for pinned in [None, Some([false, false, false, false, false, false])] {
         assert_eq!(collect_draws(&kinds, 0..len, pinned, true, false), (false, vec![(0..len, RunPipeline::Lcd)]));
         assert_eq!(collect_draws(&kinds, 0..len, pinned, false, false), (false, vec![(0..len, RunPipeline::General)]));
     }
@@ -212,16 +228,16 @@ fn high_alternation_and_run_cap_keep_span_unsplit_unless_forced() {
         .collect();
 
     assert_eq!(
-        collect_draws(&alternating, 0..16, Some([true, true, true, false, false]), true, false),
+        collect_draws(&alternating, 0..16, Some([true, true, true, false, false, false]), true, false),
         (false, vec![(0..16, RunPipeline::Lcd)]),
     );
     assert_eq!(
-        collect_draws(&alternating, 0..16, Some([true, true, true, false, false]), false, false),
+        collect_draws(&alternating, 0..16, Some([true, true, true, false, false, false]), false, false),
         (false, vec![(0..16, RunPipeline::General)]),
     );
 
     let (forced_split, forced_draws) =
-        collect_draws(&alternating, 0..16, Some([true, true, true, false, false]), true, true);
+        collect_draws(&alternating, 0..16, Some([true, true, true, false, false, false]), true, true);
     assert!(forced_split);
     assert_eq!(forced_draws.len(), 16);
     for (i, (run, slot)) in forced_draws.into_iter().enumerate() {
@@ -236,7 +252,7 @@ fn high_alternation_and_run_cap_keep_span_unsplit_unless_forced() {
         at_cap.extend(std::iter::repeat_n(kind, MIN_RUN));
     }
     let (split_at, draws_at) =
-        collect_draws(&at_cap, 0..at_cap.len() as u32, Some([true, true, true, false, false]), true, false);
+        collect_draws(&at_cap, 0..at_cap.len() as u32, Some([true, true, true, false, false, false]), true, false);
     assert!(split_at);
     assert_eq!(draws_at.len(), MAX_RUNS);
 
@@ -248,7 +264,7 @@ fn high_alternation_and_run_cap_keep_span_unsplit_unless_forced() {
     }
     let len = over_cap.len() as u32;
     assert_eq!(
-        collect_draws(&over_cap, 0..len, Some([true, true, true, false, false]), true, false),
+        collect_draws(&over_cap, 0..len, Some([true, true, true, false, false, false]), true, false),
         (false, vec![(0..len, RunPipeline::Lcd)]),
     );
 }
@@ -257,15 +273,17 @@ fn high_alternation_and_run_cap_keep_span_unsplit_unless_forced() {
 fn single_run_other_unknown_and_empty_spans_route_correctly() {
     for (kind, lcd_expected, plain_expected) in [
         (RunKind::Rect, RunPipeline::PinnedRect, RunPipeline::PinnedRect),
+        (RunKind::RectLarge, RunPipeline::PinnedRect, RunPipeline::PinnedRect),
         (RunKind::Shadow, RunPipeline::PinnedShadow, RunPipeline::PinnedShadow),
-        (RunKind::GrayGlyph, RunPipeline::PinnedGlyph, RunPipeline::PinnedGlyph),
+        (RunKind::AtlasGlyph, RunPipeline::PinnedGlyph, RunPipeline::PinnedGlyph),
+        (RunKind::OutlineGlyph, RunPipeline::PinnedGlyph, RunPipeline::PinnedGlyph),
         (RunKind::LcdGlyph, RunPipeline::Lcd, RunPipeline::PinnedGlyph),
         (RunKind::Other, RunPipeline::General, RunPipeline::General),
         (RunKind::Unknown, RunPipeline::Lcd, RunPipeline::General),
     ] {
         let kinds = [kind];
-        assert_eq!(collect_draws(&kinds, 0..1, Some([true, true, true, false, false]), true, false), (true, vec![(0..1, lcd_expected)]));
-        assert_eq!(collect_draws(&kinds, 0..1, Some([true, true, true, false, false]), false, false), (true, vec![(0..1, plain_expected)]));
+        assert_eq!(collect_draws(&kinds, 0..1, Some([true, true, true, false, false, false]), true, false), (true, vec![(0..1, lcd_expected)]));
+        assert_eq!(collect_draws(&kinds, 0..1, Some([true, true, true, false, false, false]), false, false), (true, vec![(0..1, plain_expected)]));
     }
 
     // All non-pinned known kinds coalesce into a single `General` draw on both passes.
@@ -278,20 +296,20 @@ fn single_run_other_unknown_and_empty_spans_route_correctly() {
     .collect();
     let len = other_kinds.len() as u32;
     assert!(other_kinds.iter().all(|&k| k == RunKind::Other));
-    assert_eq!(collect_draws(&other_kinds, 0..len, Some([true, true, true, false, false]), true, false), (true, vec![(0..len, RunPipeline::General)]));
-    assert_eq!(collect_draws(&other_kinds, 0..len, Some([true, true, true, false, false]), false, false), (true, vec![(0..len, RunPipeline::General)]));
+    assert_eq!(collect_draws(&other_kinds, 0..len, Some([true, true, true, false, false, false]), true, false), (true, vec![(0..len, RunPipeline::General)]));
+    assert_eq!(collect_draws(&other_kinds, 0..len, Some([true, true, true, false, false, false]), false, false), (true, vec![(0..len, RunPipeline::General)]));
 
     // Non-integer kind (`2.1`) becomes `RunKind::Unknown` so it stays on `frame_pipeline`.
     assert_eq!(RunKind::of(&inst(2.1)), RunKind::Unknown);
 
     // Empty / inverted spans emit nothing.
     let kinds = [RunKind::Rect, RunKind::Shadow];
-    assert_eq!(collect_draws(&kinds, 0..0, Some([true, true, true, false, false]), true, false), (false, vec![]));
-    assert_eq!(collect_draws(&kinds, 2..2, Some([true, true, true, false, false]), true, false), (false, vec![]));
+    assert_eq!(collect_draws(&kinds, 0..0, Some([true, true, true, false, false, false]), true, false), (false, vec![]));
+    assert_eq!(collect_draws(&kinds, 2..2, Some([true, true, true, false, false, false]), true, false), (false, vec![]));
     #[allow(clippy::reversed_empty_ranges, reason = "intentionally tests inverted empty span handling")]
     let inverted = 2..1;
-    assert_eq!(collect_draws(&kinds, inverted.clone(), Some([true, true, true, false, false]), true, false), (false, vec![]));
-    assert_eq!(pipeline_runs(&kinds, inverted, [true, true, true, false, false], true).count(), 0);
+    assert_eq!(collect_draws(&kinds, inverted.clone(), Some([true, true, true, false, false, false]), true, false), (false, vec![]));
+    assert_eq!(pipeline_runs(&kinds, inverted, [true, true, true, false, false, false], true).count(), 0);
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -313,7 +331,7 @@ fn prepare_rebatches_when_glyph_lcd_classification_changes() {
     renderer.prepare(device, queue, &mut text.atlas, &instances, size);
     assert_eq!(
         renderer.kinds,
-        vec![RunKind::Rect, RunKind::Shadow, RunKind::GrayGlyph, RunKind::LcdGlyph, RunKind::GrayGlyph],
+        vec![RunKind::Rect, RunKind::Shadow, RunKind::AtlasGlyph, RunKind::LcdGlyph, RunKind::OutlineGlyph],
     );
 
     // Toggle atlas LCD flag (`radii[0]`) with identical `params` (`write_span` path).
@@ -324,7 +342,7 @@ fn prepare_rebatches_when_glyph_lcd_classification_changes() {
     // Toggle scaled/filtered width (`uv[2]`) on an LCD atlas glyph (`write_span` path).
     instances[3].uv[2] = 12.0;
     renderer.prepare(device, queue, &mut text.atlas, &instances, size);
-    assert_eq!(renderer.kinds[3], RunKind::GrayGlyph);
+    assert_eq!(renderer.kinds[3], RunKind::AtlasGlyph);
     instances[3].uv[2] = 0.0;
     renderer.prepare(device, queue, &mut text.atlas, &instances, size);
     assert_eq!(renderer.kinds[3], RunKind::LcdGlyph);
@@ -334,31 +352,46 @@ fn prepare_rebatches_when_glyph_lcd_classification_changes() {
     renderer.prepare(device, queue, &mut text.atlas, &instances, size);
     assert_eq!(renderer.kinds[4], RunKind::LcdGlyph);
 
+    // Transition outline glyph back to atlas glyph (`radii[3] = 0.0`) and resize rect across
+    // `LARGE_IMAGE_MIN_AREA` (`write_span` path).
+    instances[4] = gray_atlas_glyph();
+    instances[0].rect = [0.0, 0.0, 128.0, 128.0];
+    renderer.prepare(device, queue, &mut text.atlas, &instances, size);
+    assert_eq!(renderer.kinds[4], RunKind::AtlasGlyph);
+    assert_eq!(renderer.kinds[0], RunKind::RectLarge);
+
     // Patched rotation (`write_patched` path): LCD glyph leaving/returning to 0 rebatches.
     instances[2] = gray_atlas_glyph();
     renderer.next_instances(7, None, &instances);
     renderer.prepare(device, queue, &mut text.atlas, &instances, size);
     let runs_before = renderer.uploads.batch_runs;
 
-    // Rotating a grayscale glyph must NOT rebatch.
+    // Rotating an atlas glyph must NOT rebatch.
     instances[2].params[0] = 0.5;
     renderer.next_instances(7, Some(vec![2]), &instances);
     renderer.prepare(device, queue, &mut text.atlas, &instances, size);
     assert_eq!(renderer.uploads.batch_runs, runs_before);
-    assert_eq!(renderer.kinds[2], RunKind::GrayGlyph);
+    assert_eq!(renderer.kinds[2], RunKind::AtlasGlyph);
 
-    // Rotating an unscaled LCD atlas glyph switches it to grayscale (`GrayGlyph`).
+    // Switching an atlas glyph to an outline glyph (`radii[3] > 0`) via patched upload MUST rebatch.
+    instances[2] = outline_glyph(0.0);
+    renderer.next_instances(7, Some(vec![2]), &instances);
+    renderer.prepare(device, queue, &mut text.atlas, &instances, size);
+    assert_eq!(renderer.uploads.batch_runs, runs_before + 1);
+    assert_eq!(renderer.kinds[2], RunKind::OutlineGlyph);
+
+    // Rotating an unscaled LCD atlas glyph switches it to atlas grayscale (`AtlasGlyph`).
     instances[3].params[0] = 0.5;
     renderer.next_instances(7, Some(vec![3]), &instances);
     renderer.prepare(device, queue, &mut text.atlas, &instances, size);
-    assert_eq!(renderer.uploads.batch_runs, runs_before + 1);
-    assert_eq!(renderer.kinds[3], RunKind::GrayGlyph);
+    assert_eq!(renderer.uploads.batch_runs, runs_before + 2);
+    assert_eq!(renderer.kinds[3], RunKind::AtlasGlyph);
 
     // Returning rotation to 0.0 restores `LcdGlyph`.
     instances[3].params[0] = 0.0;
     renderer.next_instances(7, Some(vec![3]), &instances);
     renderer.prepare(device, queue, &mut text.atlas, &instances, size);
-    assert_eq!(renderer.uploads.batch_runs, runs_before + 2);
+    assert_eq!(renderer.uploads.batch_runs, runs_before + 3);
     assert_eq!(renderer.kinds[3], RunKind::LcdGlyph);
 }
 
@@ -428,12 +461,12 @@ fn fast_image_classification_covers_flags_wrap_corners_fade_and_area() {
 }
 
 #[test]
-fn pinned_image_routing_and_fallback_chain() {
+fn pinned_image_and_glyph_routing_and_fallback_chain() {
     for (mask, fast_expected, general_expected) in [
-        ([true, true, true, true, true], RunPipeline::PinnedImageFast, RunPipeline::PinnedImage),
-        ([true, true, true, true, false], RunPipeline::PinnedImage, RunPipeline::PinnedImage),
-        ([true, true, true, false, true], RunPipeline::PinnedImageFast, RunPipeline::General),
-        ([true, true, true, false, false], RunPipeline::General, RunPipeline::General),
+        ([true, true, true, true, true, true], RunPipeline::PinnedImageFast, RunPipeline::PinnedImage),
+        ([true, true, true, true, false, true], RunPipeline::PinnedImage, RunPipeline::PinnedImage),
+        ([true, true, true, false, true, true], RunPipeline::PinnedImageFast, RunPipeline::General),
+        ([true, true, true, false, false, false], RunPipeline::General, RunPipeline::General),
     ] {
         for kind in [RunKind::FastImage, RunKind::FastImageLarge] {
             assert_eq!(kind.pipeline(mask, false), fast_expected);
@@ -444,12 +477,25 @@ fn pinned_image_routing_and_fallback_chain() {
             assert_eq!(kind.pipeline(mask, true), general_expected);
         }
     }
+    // AtlasGlyph prefers outline-free PinnedGlyphAtlas, falling back to PinnedGlyph then General;
+    // OutlineGlyph never takes PinnedGlyphAtlas.
+    for (mask, atlas_expected, outline_expected) in [
+        ([true, true, true, true, true, true], RunPipeline::PinnedGlyphAtlas, RunPipeline::PinnedGlyph),
+        ([true, true, false, true, true, true], RunPipeline::PinnedGlyphAtlas, RunPipeline::General),
+        ([true, true, true, false, false, false], RunPipeline::PinnedGlyph, RunPipeline::PinnedGlyph),
+        ([true, true, false, false, false, false], RunPipeline::General, RunPipeline::General),
+    ] {
+        assert_eq!(RunKind::AtlasGlyph.pipeline(mask, false), atlas_expected);
+        assert_eq!(RunKind::AtlasGlyph.pipeline(mask, true), atlas_expected);
+        assert_eq!(RunKind::OutlineGlyph.pipeline(mask, false), outline_expected);
+        assert_eq!(RunKind::OutlineGlyph.pipeline(mask, true), outline_expected);
+    }
 }
 
 #[test]
-fn waterfall_image_spans_split_while_tiny_emoji_and_over_budget_spans_stay_unsplit() {
-    let all_pinned = Some([true, true, true, true, true]);
-    let no_image_pinned = Some([true, true, true, false, false]);
+fn waterfall_image_and_overlay_spans_split_while_tiny_emoji_and_over_budget_spans_stay_unsplit() {
+    let all_pinned = Some([true, true, true, true, true, true]);
+    let no_image_pinned = Some([true, true, true, false, false, false]);
 
     // 1. 16-card waterfall without overlays (`[Rect, FastImageLarge]` x 16 = 32 runs, 32 instances).
     let mut no_overlays = Vec::new();
@@ -463,37 +509,74 @@ fn waterfall_image_spans_split_while_tiny_emoji_and_over_budget_spans_stay_unspl
     assert!(draws.iter().step_by(2).all(|(_, p)| *p == RunPipeline::PinnedRect));
     assert!(draws.iter().skip(1).step_by(2).all(|(_, p)| *p == RunPipeline::PinnedImageFast));
 
-    // When image pinned pipelines are absent (e.g. Windows DX12), the same alternating span stays unsplit.
+    // When image & Vulkan atlas-glyph pinned pipelines are absent (Windows DX12), stays unsplit.
     let (split_dx12, _) = collect_draws(&no_overlays, 0..no_overlays.len() as u32, no_image_pinned, false, false);
     assert!(!split_dx12);
 
-    // 2. 16-card waterfall with overlay pills and labels (6 runs/card = 96 runs total).
+    // 2. 16-card waterfall with heavy 3-chip overlays (8 runs/card = 128 runs) splits onto
+    // PinnedRect + PinnedImageFast + outline-free PinnedGlyphAtlas.
     let mut with_overlays = Vec::new();
     for _ in 0..16 {
-        with_overlays.push(RunKind::Rect);
+        with_overlays.push(RunKind::RectLarge);
         with_overlays.push(RunKind::FastImageLarge);
         with_overlays.push(RunKind::Rect);
-        with_overlays.extend(std::iter::repeat_n(RunKind::GrayGlyph, 6));
+        with_overlays.extend(std::iter::repeat_n(RunKind::AtlasGlyph, 6));
         with_overlays.push(RunKind::Rect);
-        with_overlays.extend(std::iter::repeat_n(RunKind::GrayGlyph, 3));
+        with_overlays.extend(std::iter::repeat_n(RunKind::AtlasGlyph, 3));
+        with_overlays.push(RunKind::Rect);
+        with_overlays.extend(std::iter::repeat_n(RunKind::AtlasGlyph, 2));
     }
     let (split_ov, draws_ov) = collect_draws(&with_overlays, 0..with_overlays.len() as u32, all_pinned, false, false);
-    assert!(split_ov, "16-card waterfall with overlays must split onto pinned pipelines");
-    assert_eq!(draws_ov.len(), 96);
+    assert!(split_ov, "16-card waterfall with 3-chip overlays must split onto pinned pipelines");
+    assert_eq!(draws_ov.len(), 128);
+    assert!(draws_ov.iter().any(|(_, p)| *p == RunPipeline::PinnedGlyphAtlas));
+    assert!(!draws_ov.iter().any(|(_, p)| *p == RunPipeline::PinnedGlyph || *p == RunPipeline::General));
 
-    // 3. Inline tiny emoji (`FastImage`, < 4096 px^2) alternating with glyphs stays unsplit.
+    // 2b. Overlay-only tiles (`no_images`: large card Rect + overlay chips, zero images) MUST
+    // split onto PinnedRect + outline-free PinnedGlyphAtlas instead of monolithic Windfoil (#4988).
+    let mut no_images_overlays = Vec::new();
+    for _ in 0..18 {
+        no_images_overlays.push(RunKind::RectLarge);
+        no_images_overlays.push(RunKind::Rect);
+        no_images_overlays.extend(std::iter::repeat_n(RunKind::AtlasGlyph, 4));
+        no_images_overlays.push(RunKind::Rect);
+        no_images_overlays.extend(std::iter::repeat_n(RunKind::AtlasGlyph, 3));
+    }
+    let (split_no_img, draws_no_img) = collect_draws(
+        &no_images_overlays,
+        0..no_images_overlays.len() as u32,
+        all_pinned,
+        false,
+        false,
+    );
+    assert!(split_no_img, "overlay-only tile grid (no_images) must split on Vulkan");
+    assert!(draws_no_img.iter().all(|(_, p)| matches!(p, RunPipeline::PinnedRect | RunPipeline::PinnedGlyphAtlas)));
+
+    // 2c. Floating overlay chips without card backgrounds (`[Rect, AtlasGlyph*3]` x 40 = 80 runs,
+    // 160 instances) also split on Vulkan while staying unsplit on DX12.
+    let mut chips_only = Vec::new();
+    for _ in 0..40 {
+        chips_only.push(RunKind::Rect);
+        chips_only.extend(std::iter::repeat_n(RunKind::AtlasGlyph, 3));
+    }
+    let (split_chips, _) = collect_draws(&chips_only, 0..chips_only.len() as u32, all_pinned, false, false);
+    assert!(split_chips, "floating overlay chips with >= 2 instances/run must split on Vulkan");
+    let (split_chips_dx12, _) = collect_draws(&chips_only, 0..chips_only.len() as u32, no_image_pinned, false, false);
+    assert!(!split_chips_dx12, "DX12 keeps its MIN_RUN=8 threshold for chip spans");
+
+    // 3. Inline tiny emoji (`FastImage`, < 4096 px^2) alternating 1:1 with glyphs stays unsplit.
     let mut emoji_chat = Vec::new();
     for _ in 0..20 {
-        emoji_chat.push(RunKind::GrayGlyph);
+        emoji_chat.push(RunKind::AtlasGlyph);
         emoji_chat.push(RunKind::FastImage);
     }
     let (split_emoji, _) = collect_draws(&emoji_chat, 0..emoji_chat.len() as u32, all_pinned, false, false);
     assert!(!split_emoji, "tiny inline emoji alternating with glyphs must not over-split");
 
-    // 4. Single large image + 80 tiny alternating chips exceeds the per-image run budget and stays unsplit.
+    // 4. Single large image + 80 tiny alternating chips exceeds the per-tile run budget and stays unsplit.
     let mut over_budget = vec![RunKind::FastImageLarge];
     for i in 0..80 {
-        over_budget.push(if i % 2 == 0 { RunKind::Rect } else { RunKind::GrayGlyph });
+        over_budget.push(if i % 2 == 0 { RunKind::Rect } else { RunKind::AtlasGlyph });
     }
     let (split_over, _) = collect_draws(&over_budget, 0..over_budget.len() as u32, all_pinned, false, false);
     assert!(!split_over, "one large image must not allow unbounded chip alternation");
@@ -606,8 +689,15 @@ fn pinned_image_fast_and_pinned_image_match_uber_shader_pixels() {
     let mut round_clip_fade = [0u32; 4];
     round_clip_fade[3] = super::pack_clip_radii(round_clip, [14.0; 4]);
 
-    let mut text = crate::text::TextSystem::new(&[], ("Inter", "Inter"));
     for format in [super::OFFSCREEN_FORMAT, super::OFFSCREEN_FORMAT_LINEAR] {
+        let mut text = crate::text::TextSystem::new(&[], ("Inter", "Inter"));
+        text.atlas.data.resize((crate::text::ATLAS_SIZE * crate::text::ATLAS_SIZE) as usize, 0);
+        for y in 0..16usize {
+            for x in 0..16usize {
+                text.atlas.data[y * crate::text::ATLAS_SIZE as usize + x] = ((x * 15 + y * 9) & 0xff) as u8;
+            }
+        }
+        text.atlas.dirty = Some((0, 16));
         // Fresh atlas per format with bright magenta neighbours to verify clamped UVs don't bleed.
         let mut atlas_images = crate::pixels::ImageAtlas::default();
         assert!(atlas_images.place(&guard, [16.0, 16.0]).is_some());
@@ -661,6 +751,27 @@ fn pinned_image_fast_and_pinned_image_match_uber_shader_pixels() {
                 clip: NO_CLIP,
                 fade: [0; 4],
             },
+            // 5. Overlay chip fill + atlas glyph (routes to PinnedRect + outline-free PinnedGlyphAtlas).
+            Instance {
+                rect: [14.0, 14.0, 32.0, 20.0],
+                radii: [10.0; 4],
+                fill: [0.05, 0.06, 0.08, 0.72],
+                border: [0.0; 4],
+                params: [0.0, KIND_RECT, 0.0, 1.0],
+                uv: [0.0; 4],
+                clip: NO_CLIP,
+                fade: [0; 4],
+            },
+            Instance {
+                rect: [22.0, 16.0, 16.0, 16.0],
+                radii: [0.0; 4],
+                fill: [0.96, 0.96, 0.98, 1.0],
+                border: [0.0; 4],
+                params: [0.0, KIND_GLYPH, 0.0, 1.35],
+                uv: [0.0, 0.0, 0.0, 0.0],
+                clip: NO_CLIP,
+                fade: [0; 4],
+            },
         ];
 
         let mut renderer = super::Renderer::try_create(device, format, false).expect("windfoil renderer");
@@ -682,11 +793,19 @@ fn pinned_image_fast_and_pinned_image_match_uber_shader_pixels() {
                 super::blend_state(super::Blend::SourceOver),
             )
         };
+        let pinned_rect = compile_pipe(
+            &super::variant::pinned_classic_wgsl(super::Kind::Rect.as_u32()).expect("pinned classic rect wgsl"),
+            "test pinned rect",
+        );
         let pinned_img = compile_pipe(
-            &super::variant::pinned_wgsl(super::Kind::Image.as_u32()).expect("pinned image wgsl"),
+            &super::variant::pinned_classic_wgsl(super::Kind::Image.as_u32()).expect("pinned classic image wgsl"),
             "test pinned image",
         );
         let pinned_fast = compile_pipe(super::variant::image_fast_wgsl(), "test pinned image fast");
+        let pinned_glyph_atlas = compile_pipe(
+            &super::variant::pinned_classic_wgsl(super::Kind::Glyph.as_u32()).expect("pinned classic glyph wgsl"),
+            "test pinned glyph atlas",
+        );
 
         // Reference draw: monolithic uber pipeline only (`pinned = empty`).
         renderer.pinned_building = None;
@@ -694,7 +813,14 @@ fn pinned_image_fast_and_pinned_image_match_uber_shader_pixels() {
         renderer.prepare(device, queue, &mut text.atlas, &instances, (w, h));
         assert_eq!(
             renderer.kinds,
-            vec![RunKind::FastImageLarge, RunKind::FastImageLarge, RunKind::FastImage, RunKind::Image],
+            vec![
+                RunKind::FastImageLarge,
+                RunKind::FastImageLarge,
+                RunKind::FastImage,
+                RunKind::Image,
+                RunKind::Rect,
+                RunKind::AtlasGlyph,
+            ],
         );
         let mut enc = device.create_command_encoder(&Default::default());
         renderer.draw(&mut enc, &target.view, [0.12, 0.16, 0.22, 1.0]);
@@ -702,8 +828,8 @@ fn pinned_image_fast_and_pinned_image_match_uber_shader_pixels() {
         renderer.submit(queue, enc);
         let reference = target.read(device);
 
-        // Specialized draw: `PinnedImage` (slot 3) + `PinnedImageFast` (slot 4).
-        renderer.pinned = Some(vec![None, None, None, Some(pinned_img), Some(pinned_fast)]);
+        // Specialized draw: PinnedRect (0) + PinnedImage (3) + PinnedImageFast (4) + PinnedGlyphAtlas (5).
+        renderer.pinned = Some(vec![Some(pinned_rect), None, None, Some(pinned_img), Some(pinned_fast), Some(pinned_glyph_atlas)]);
         let mut enc = device.create_command_encoder(&Default::default());
         renderer.draw(&mut enc, &target.view, [0.12, 0.16, 0.22, 1.0]);
         target.copy(&mut enc);

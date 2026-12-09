@@ -8,6 +8,8 @@
 use std::ffi::c_void;
 #[cfg(target_os = "android")]
 use std::sync::Arc;
+#[cfg(target_os = "android")]
+use std::sync::atomic::{AtomicU64, Ordering};
 
 #[cfg(target_os = "android")]
 use crate::compose::{Compositor, Frame};
@@ -296,6 +298,8 @@ pub(crate) struct AndroidSurface {
     generation: u64,
     suspended: bool,
     surface_health: EmbedSurfaceHealth,
+    last_submit_nanos: Arc<AtomicU64>,
+    last_wait_present_nanos: u64,
 }
 
 #[cfg(target_os = "android")]
@@ -329,6 +333,8 @@ impl AndroidSurface {
             generation: 1,
             suspended: viewport.0 <= 0.0 || viewport.1 <= 0.0,
             surface_health: EmbedSurfaceHealth::default(),
+            last_submit_nanos: Arc::new(AtomicU64::new(0)),
+            last_wait_present_nanos: 0,
         };
         Ok((surface, size, scale))
     }
@@ -381,8 +387,25 @@ impl AndroidSurface {
 
     fn wait_present(&mut self) {
         if let Some(worker) = &mut self.present {
+            let t0 = crate::time::now();
             worker.wait();
+            let elapsed = t0.elapsed().as_nanos().min(u64::MAX as u128) as u64;
+            self.last_wait_present_nanos = self.last_wait_present_nanos.saturating_add(elapsed);
         }
+    }
+
+    /// Returns the Vulkan `PresentWorker` thread's Linux TID once spawned, for ADPF session registration.
+    pub(crate) fn present_worker_tid(&self) -> Option<i32> {
+        self.present.as_ref().and_then(|w| w.android_tid())
+    }
+
+    /// Drains the last frame's `wait_present` duration and reads the latest `PresentWorker`
+    /// `encoder.finish() + queue.submit()` duration in nanoseconds for ADPF reporting.
+    pub(crate) fn take_frame_timing_nanos(&mut self) -> (u64, u64) {
+        (
+            std::mem::replace(&mut self.last_wait_present_nanos, 0),
+            self.last_submit_nanos.load(Ordering::Acquire),
+        )
     }
 
     /// Reattaches a fresh `ANativeWindow *` after [`Self::detach_surface`].
@@ -532,6 +555,7 @@ impl AndroidSurface {
         rt: &mut Runtime<S>,
         target: Option<Instant>,
     ) -> EmbedFrame {
+        self.last_wait_present_nanos = 0;
         let mut draw = PageDraw { surface: self, renderer, damage, clock, compositor, rt };
         embed_frame::run_embed_frame_at(&mut draw, target).into()
     }
@@ -612,11 +636,15 @@ impl AndroidSurface {
             renderer.note_plain_submit();
             let queue = self.gpu.queue.clone();
             let frame = prepared.frame;
+            let submit_nanos = Arc::clone(&self.last_submit_nanos);
             worker.run(move || {
+                let t0 = crate::time::now();
                 queue.submit([encoder.finish()]);
+                submit_nanos.store(t0.elapsed().as_nanos().min(u64::MAX as u128) as u64, Ordering::Release);
                 queue.present(frame);
             });
         } else {
+            self.last_submit_nanos.store(0, Ordering::Release);
             renderer.submit(&self.gpu.queue, prepared.encoder);
             self.gpu.queue.present(prepared.frame);
         }

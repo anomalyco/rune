@@ -9,7 +9,7 @@ use std::sync::{Arc, Mutex};
 use jni_sys::{JNI_FALSE, JNI_TRUE, JNIEnv, jlong, jmethodID, jobject, jvalue};
 
 use crate::platform::android::bridge::{
-    self, LocalRef, call_void_0, call_void_4_ints, call_void_bool, call_void_long,
+    self, LocalRef, call_float_0, call_void_0, call_void_4_ints, call_void_bool, call_void_long,
     jni_clear_exception, jni_delete_global_ref, to_jstring_ref,
 };
 use crate::platform::android::document;
@@ -182,11 +182,35 @@ pub(super) fn dispatch_with_target(
     let mut queued_a11y_events: Option<accesskit_android::QueuedEvents> = None;
     let is_suspend = matches!(event, Event::Paused | Event::Stopped | Event::SurfaceDestroyed | Event::Destroy);
     let is_resume = matches!(event, Event::Resumed | Event::SurfaceCreated { .. });
+    let refresh_hz = if matches!(event, Event::Resumed | Event::SurfaceCreated { .. } | Event::SurfaceChanged { .. })
+        && !view_obj.is_null()
+    {
+        let method = HOST.with(|slot| {
+            slot.borrow().as_ref().and_then(|host| {
+                host.bridge
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .as_ref()
+                    .map(|v| v.target_refresh_hz)
+            })
+        });
+        match method {
+            // SAFETY: `env` is the UI thread's valid `JNIEnv*`, `view_obj` is live, and `HOST` is not borrowed.
+            Some(m) if !m.is_null() => unsafe { call_float_0(env, view_obj, m) },
+            _ => None,
+        }
+    } else {
+        None
+    };
 
     HOST.with(|slot| {
         let mut borrow = slot.borrow_mut();
         let Some(host) = borrow.as_mut() else { return };
+        if let Some(hz) = refresh_hz {
+            host.perf_hint.set_target_hz(hz);
+        }
         if is_suspend {
+            host.perf_hint.on_suspend();
             let (apply, _) = step_selection(host, selection::Event::Suspend);
             if let Some(p) = apply {
                 pending_ui = Some((Arc::clone(&host.bridge), host.current_scale(), p));
@@ -276,6 +300,10 @@ pub(super) fn dispatch_with_target(
                 Effect::SetTouchControls(touch) => host.stack.set_touch_controls(touch),
                 Effect::SetTouchLongPress(secs) => host.stack.set_touch_long_press(secs),
                 Effect::Touch { id, phase, x, y, time_secs, telemetry } => {
+                    if phase == crate::TouchPhase::Started {
+                        let present_tid = host.surface.as_ref().and_then(|s| s.present_worker_tid());
+                        host.perf_hint.on_gesture_wake(crate::time::now(), present_tid);
+                    }
                     host.stack.touch_with_telemetry(id, phase, x, y, time_secs, telemetry);
                 }
                 Effect::PointerHover { x, y, telemetry } => {
@@ -320,11 +348,29 @@ pub(super) fn dispatch_with_target(
                     apply_view_schedule(env, &host.bridge, effect);
                 }
                 Effect::DrawFrame => {
+                    let frame_started = crate::time::now();
+                    let present_tid = host.surface.as_ref().and_then(|s| s.present_worker_tid());
+                    host.perf_hint.on_frame_start(frame_started, present_tid);
                     #[cfg(feature = "accessibility")]
                     let _ = host.stack.a11y_receive(&mut host.a11y);
-                    let frame_result = host.surface.as_mut().and_then(|surface| {
-                        host.stack.draw_top(surface, frame_target)
-                    });
+                    let frame_result = if let Some(surface) = host.surface.as_mut() {
+                        let res = host.stack.draw_top(surface, frame_target);
+                        if let Some((ref outcome, ..)) = res {
+                            let draw_wall_ns = frame_started.elapsed().as_nanos().min(u64::MAX as u128) as u64;
+                            let (wait_present_ns, submit_ns) = surface.take_frame_timing_nanos();
+                            host.perf_hint.on_frame_complete(
+                                crate::time::now(),
+                                outcome.drew,
+                                surface.present_worker_tid(),
+                                draw_wall_ns,
+                                wait_present_ns,
+                                submit_ns,
+                            );
+                        }
+                        res
+                    } else {
+                        None
+                    };
                     if let Some((outcome, pending_haptics, pick_step, presence_step, (editor, window_sync))) = frame_result {
                         if !pending_haptics.is_empty()
                             && let Some(v) = host.bridge.lock().unwrap_or_else(|e| e.into_inner()).as_ref()

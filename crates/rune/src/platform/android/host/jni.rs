@@ -136,6 +136,7 @@ unsafe fn build_view_bridge(env: *mut JNIEnv, view: jobject) -> Option<ViewBridg
         let update_selection_ui = get_method(c"updateSelectionUi", selection_jni::UPDATE_SELECTION_UI_SIG);
         let set_surface_translucent = get_method(c"setSurfaceTranslucent", c"(Z)V");
         let start_user_presence = get_method(c"startUserPresence", c"(JLjava/lang/String;Ljava/lang/String;Z)V");
+        let target_refresh_hz = get_method(c"targetRefreshHz", c"()F");
         if let Some(del) = (**env).DeleteLocalRef { del(env, cls); }
         if !open_url.is_null() { bridge::set_link_target(env, view, open_url); }
         if !get_clipboard.is_null() { bridge::init_clipboard(env, view, get_clipboard); }
@@ -163,6 +164,7 @@ unsafe fn build_view_bridge(env: *mut JNIEnv, view: jobject) -> Option<ViewBridg
             open_document_fd,
             update_selection_ui,
             set_surface_translucent,
+            target_refresh_hz,
         })
     }
 }

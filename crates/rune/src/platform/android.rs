@@ -35,6 +35,9 @@ pub(crate) mod machine;
 #[cfg(test)]
 mod machine_tests;
 mod page;
+pub(crate) mod perf_hint;
+#[cfg(test)]
+mod perf_hint_tests;
 pub(crate) mod picker;
 #[cfg(test)]
 mod picker_tests;

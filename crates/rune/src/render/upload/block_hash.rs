@@ -109,8 +109,9 @@ pub(super) fn hash_block_batch(block: &[Instance]) -> u64 {
     for inst in block {
         let kind_bits = inst.params[1].to_bits();
         let (page_bits, mode_bits) = match inst.kind() {
+            Some(Kind::Rect) => (0u32, RunKind::of(inst) as u32),
             Some(Kind::Image) => (inst.params[0].to_bits(), RunKind::of(inst) as u32),
-            Some(Kind::Glyph) => (inst.params[2].to_bits(), u32::from(inst.is_lcd_glyph())),
+            Some(Kind::Glyph) => (inst.params[2].to_bits(), RunKind::of(inst) as u32),
             _ => (0u32, 0u32),
         };
         let packed = u64::from(kind_bits) | (u64::from(page_bits) << 32);
@@ -268,8 +269,9 @@ pub(super) fn write_patched_slots(
         for (offset, (h, i)) in held[start..end].iter().zip(&instances[start..end]).enumerate() {
             if !outcome.rebatch && (
                 h.params[1] != i.params[1]
-                    || (i.kind() == Some(Kind::Image) && (h.params[0] != i.params[0] || RunKind::of(h) != RunKind::of(i)))
-                    || (i.kind() == Some(Kind::Glyph) && (h.params[2] != i.params[2] || h.is_lcd_glyph() != i.is_lcd_glyph()))
+                    || (i.kind() == Some(Kind::Image) && h.params[0] != i.params[0])
+                    || (i.kind() == Some(Kind::Glyph) && h.params[2] != i.params[2])
+                    || (matches!(i.kind(), Some(Kind::Rect | Kind::Image | Kind::Glyph)) && RunKind::of(h) != RunKind::of(i))
             ) {
                 outcome.rebatch = true;
             }
@@ -339,8 +341,7 @@ fn write_shadow_span(
     for (offset, (h, i)) in held[span.clone()].iter().zip(&instances[span.clone()]).enumerate() {
         if !outcome.rebatch
             && (params(h) != params(i)
-                || h.is_lcd_glyph() != i.is_lcd_glyph()
-                || (i.kind() == Some(Kind::Image) && RunKind::of(h) != RunKind::of(i)))
+                || (matches!(i.kind(), Some(Kind::Rect | Kind::Image | Kind::Glyph)) && RunKind::of(h) != RunKind::of(i)))
         {
             outcome.rebatch = true;
         }
