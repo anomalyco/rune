@@ -768,6 +768,17 @@ fn retire_fences_on(
     true
 }
 
+impl Importer {
+    /// Logical bytes and distinct plane count of unleased copy-ring slots (`in_use == 0`).
+    pub(super) fn idle_pool_residency(&self) -> (u64, u32) {
+        self.copies.iter().flat_map(|r| &r.slots).filter(|s| s.in_use.strong_count() == 0)
+            .fold((0u64, 0u32), |(b, n), s| {
+                let (sb, sn) = pipeline::copy_slot_bytes(&s.textures);
+                (b.saturating_add(sb), n.saturating_add(sn))
+            })
+    }
+}
+
 #[cfg(test)]
 impl Importer {
     pub(super) fn cached_texture_names(&self) -> Vec<&str> {

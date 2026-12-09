@@ -116,6 +116,42 @@ impl SparsePage {
             .saturating_add(self.cpu_slots.capacity().saturating_mul(size_of::<CpuSlot>()))
     }
 
+    /// CPU heap residency `(allocated, used, pinned, evictable)` matching [`Self::trim_unused`].
+    pub(super) fn residency_bytes(&self) -> (u64, u64, u64, u64) {
+        let allocated = self.heap_bytes() as u64;
+        if allocated == 0 {
+            return (0, 0, 0, 0);
+        }
+        let used = (self.slab.len()
+            .saturating_add(self.entries.len().saturating_mul(size_of::<SparseEntry>()))
+            .saturating_add(self.pending.len().saturating_mul(size_of::<u32>()))
+            .saturating_add(self.index.len().saturating_mul(size_of::<((u16, u16), u32)>()))
+            .saturating_add(self.cpu_slots.len().saturating_mul(size_of::<CpuSlot>()))) as u64;
+        let used = used.min(allocated);
+        let evictable = if self.entries.is_empty() {
+            allocated.saturating_sub(self.cpu_slots.capacity().saturating_mul(size_of::<CpuSlot>()) as u64)
+        } else {
+            let mut ev = 0u64;
+            if self.pending.is_empty() {
+                ev = ev.saturating_add(self.pending.capacity().saturating_mul(size_of::<u32>()) as u64);
+            }
+            let slab_keep = self.slab.len().saturating_mul(2).max(4096);
+            if self.slab.capacity() > slab_keep {
+                ev = ev.saturating_add((self.slab.capacity() - slab_keep) as u64);
+            }
+            let ent_keep = self.entries.len().saturating_mul(2).max(32);
+            if self.entries.capacity() > ent_keep {
+                ev = ev.saturating_add((self.entries.capacity() - ent_keep).saturating_mul(size_of::<SparseEntry>()) as u64);
+            }
+            let idx_keep = self.index.len().saturating_mul(2).max(32);
+            if self.index.capacity() > idx_keep {
+                ev = ev.saturating_add((self.index.capacity() - idx_keep).saturating_mul(size_of::<((u16, u16), u32)>()) as u64);
+            }
+            ev.min(allocated)
+        };
+        (allocated, used, allocated.saturating_sub(evictable), evictable)
+    }
+
     #[inline]
     pub(super) fn has_masks(&self) -> bool {
         !self.entries.is_empty()

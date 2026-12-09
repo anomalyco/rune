@@ -61,6 +61,7 @@ impl Drop for CompanionScope {
 pub(in crate::runtime) struct CompanionStore {
     runtime_id: u64,
     inner: std::rc::Rc<RefCell<CompanionInner>>,
+    gpu_residency: std::cell::Cell<Option<crate::render::WindowResidency>>,
 }
 
 impl CompanionStore {
@@ -68,7 +69,24 @@ impl CompanionStore {
         Self {
             runtime_id,
             inner: std::rc::Rc::new(RefCell::new(CompanionInner::default())),
+            gpu_residency: std::cell::Cell::new(None),
         }
+    }
+
+    #[inline]
+    pub(in crate::runtime) fn runtime_id(&self) -> u64 {
+        self.runtime_id
+    }
+
+    #[inline]
+    pub(in crate::runtime) fn gpu_residency(&self) -> Option<crate::render::WindowResidency> {
+        self.gpu_residency.get()
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[inline]
+    pub(in crate::runtime) fn set_gpu_residency(&self, snapshot: Option<crate::render::WindowResidency>) {
+        self.gpu_residency.set(snapshot);
     }
 
     pub(in crate::runtime) fn note_commit(&self, global_commit: u64) {
@@ -506,6 +524,34 @@ impl RuntimeCore {
         if self.host.companion.mark_at_rest() {
             run_thread_rest_hooks();
         }
+    }
+
+    /// Stable per-runtime window identifier used to key [`crate::render::WindowResidency`].
+    #[cfg(not(target_arch = "wasm32"))]
+    #[inline]
+    pub(crate) fn residency_window_id(&self) -> u64 {
+        self.host.companion.runtime_id()
+    }
+
+    /// Stores the latest GPU residency snapshot published by this window's renderer (or `None`
+    /// after GPU teardown/loss).
+    #[cfg(not(target_arch = "wasm32"))]
+    #[inline]
+    pub(crate) fn set_gpu_residency(&self, snapshot: Option<crate::render::WindowResidency>) {
+        self.host.companion.set_gpu_residency(snapshot);
+    }
+
+    /// Zero-allocation CPU/GPU residency snapshot combining the latest published GPU residency
+    /// (if a GPU renderer is attached) with fresh CPU glyph-atlas and outline counters.
+    pub(crate) fn residency_snapshot(&self) -> crate::render::WindowResidency {
+        let mut snap = crate::render::residency::runtime_cpu_residency(
+            &self.text.atlas,
+            self.host.companion.gpu_residency(),
+        );
+        if snap.window_id == 0 {
+            snap.window_id = self.host.companion.runtime_id();
+        }
+        snap
     }
 }
 

@@ -1,6 +1,6 @@
 use super::super::*;
 pub(crate) use super::imported::Imported;
-pub use super::imported::ImportedSurface;
+pub use super::imported::{ImportResidency, ImportedSurface};
 use super::{supports_16bit_unorm, upload};
 #[cfg(not(target_arch = "wasm32"))]
 use super::completion::{CompletionWorker, Parked};
@@ -706,6 +706,54 @@ impl SurfaceImporter {
     #[cfg(all(test, target_os = "windows"))]
     pub(crate) fn windows_importer(&self) -> Option<&windows::Importer> {
         self.windows.as_ref()
+    }
+
+    /// Zero-allocation logical GPU residency snapshot for imported native-surface textures and
+    /// unleased platform copy pools, deduplicating frames shared between `cache` and `pending_submit`.
+    pub fn residency(&self) -> ImportResidency {
+        let (mut out, mut seen, mut seen_len) = (ImportResidency::default(), [0usize; 64], 0usize);
+        if let Ok(pending) = self.pending_submit.try_lock() {
+            for imp in pending.iter() {
+                let ptr = Arc::as_ptr(imp) as usize;
+                if seen[..seen_len].contains(&ptr) { continue; }
+                if seen_len < seen.len() { seen[seen_len] = ptr; seen_len += 1; }
+                let (bytes, planes) = imp.logical_plane_bytes();
+                out.allocated_bytes = out.allocated_bytes.saturating_add(bytes);
+                out.used_bytes = out.used_bytes.saturating_add(bytes);
+                out.in_flight_bytes = out.in_flight_bytes.saturating_add(bytes);
+                out.allocations = out.allocations.saturating_add(planes);
+            }
+        }
+        let frame_gen = self.frame_gen.load(Ordering::Acquire);
+        for entry in self.cache.values() {
+            let ptr = Arc::as_ptr(&entry.imported) as usize;
+            if !seen[..seen_len].contains(&ptr) {
+                let (bytes, planes) = entry.imported.logical_plane_bytes();
+                out.allocated_bytes = out.allocated_bytes.saturating_add(bytes);
+                out.used_bytes = out.used_bytes.saturating_add(bytes);
+                if entry.direct && entry.last_direct_gen < frame_gen {
+                    out.evictable_bytes = out.evictable_bytes.saturating_add(bytes);
+                } else {
+                    out.pinned_bytes = out.pinned_bytes.saturating_add(bytes);
+                }
+                out.allocations = out.allocations.saturating_add(planes);
+            }
+        }
+        #[cfg(target_os = "windows")]
+        if let Some(win) = &self.windows {
+            let (bytes, slots) = win.idle_pool_residency();
+            out.allocated_bytes = out.allocated_bytes.saturating_add(bytes);
+            out.evictable_bytes = out.evictable_bytes.saturating_add(bytes);
+            out.allocations = out.allocations.saturating_add(slots);
+        }
+        #[cfg(target_os = "linux")]
+        if let Some(linux) = &self.linux {
+            let (bytes, slots) = linux.idle_pool_residency();
+            out.allocated_bytes = out.allocated_bytes.saturating_add(bytes);
+            out.evictable_bytes = out.evictable_bytes.saturating_add(bytes);
+            out.allocations = out.allocations.saturating_add(slots);
+        }
+        out
     }
 
     #[cfg(test)]

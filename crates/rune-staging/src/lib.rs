@@ -97,6 +97,32 @@ pub struct Staging {
     busy: Arc<AtomicBool>,
     oversized_active: Arc<AtomicBool>,
     oversized_in_flight: Arc<AtomicUsize>,
+    counters: Arc<InFlightCounters>,
+}
+
+/// Logical backing-buffer residency snapshot for one [`Staging`] ring.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct StagingResidency {
+    /// Total logical GPU backing buffer bytes (active + free + oversized_free + returned + in_flight).
+    pub allocated_bytes: u64,
+    /// Bytes holding pending writes or actively referenced by in-flight GPU copies.
+    pub used_bytes: u64,
+    /// Bytes in active mapped chunks with pending writes (cannot be evicted before flush).
+    pub pinned_bytes: u64,
+    /// Bytes in reusable idle chunks (free + oversized_free + returned) reclaimable by `trim()`.
+    pub evictable_bytes: u64,
+    /// Bytes in chunks submitted to the GPU and awaiting completion/remapping.
+    pub in_flight_bytes: u64,
+    /// Total distinct staging chunk allocations currently tracked.
+    pub allocations: u32,
+}
+
+#[derive(Default)]
+struct InFlightCounters {
+    in_flight_bytes: AtomicU64,
+    in_flight_chunks: AtomicUsize,
+    returned_bytes: AtomicU64,
+    returned_chunks: AtomicUsize,
 }
 
 /// Counters, for tests and benchmarks.
@@ -167,10 +193,24 @@ struct Return {
     in_flight: Option<Arc<AtomicUsize>>,
     /// For recyclable oversized chunks, the generation flag at encode time (`false` once evicted).
     keep: Option<Arc<AtomicBool>>,
+    counters: Arc<InFlightCounters>,
+    in_flight_size: u64,
+}
+
+impl Return {
+    fn finish_in_flight(&mut self) -> u64 {
+        let size = std::mem::take(&mut self.in_flight_size);
+        if size > 0 {
+            self.counters.in_flight_bytes.fetch_sub(size, Ordering::Relaxed);
+            self.counters.in_flight_chunks.fetch_sub(1, Ordering::Relaxed);
+        }
+        size
+    }
 }
 
 impl Drop for Return {
     fn drop(&mut self) {
+        self.finish_in_flight();
         if let Some(in_flight) = &self.in_flight {
             in_flight.fetch_sub(1, Ordering::AcqRel);
         }
@@ -183,6 +223,8 @@ impl Drop for Return {
 struct LostGuard {
     ran: bool,
     lost: Arc<AtomicU64>,
+    counters: Option<Arc<InFlightCounters>>,
+    in_flight_size: u64,
 }
 
 impl LostGuard {
@@ -193,6 +235,10 @@ impl LostGuard {
 
 impl Drop for LostGuard {
     fn drop(&mut self) {
+        if self.in_flight_size > 0 && let Some(c) = &self.counters {
+            c.in_flight_bytes.fetch_sub(self.in_flight_size, Ordering::Relaxed);
+            c.in_flight_chunks.fetch_sub(1, Ordering::Relaxed);
+        }
         if !self.ran { self.lost.fetch_add(1, Ordering::Relaxed); }
     }
 }
@@ -211,6 +257,7 @@ impl Staging {
             busy: Arc::default(),
             oversized_active: Arc::default(),
             oversized_in_flight: Arc::default(),
+            counters: Arc::default(),
         }
     }
 
@@ -359,7 +406,7 @@ impl Staging {
         let copy_only = s.active.is_empty();
         s.copy(encoder);
         if copy_only {
-            let mut guard = LostGuard { ran: false, lost: self.lost.clone() };
+            let mut guard = LostGuard { ran: false, lost: self.lost.clone(), counters: None, in_flight_size: 0 };
             encoder.on_submitted_work_done(move || guard.complete());
             self.busy.store(false, Ordering::Release);
         }
@@ -398,12 +445,46 @@ impl Staging {
         self.lock().stats
     }
 
+    /// Snapshots current logical staging-buffer residency with zero heap allocation.
+    pub fn residency(&self) -> StagingResidency {
+        let s = self.lock();
+        let mut out = StagingResidency::default();
+        for c in &s.active {
+            let size = c.buffer.size();
+            out.allocated_bytes = out.allocated_bytes.saturating_add(size);
+            out.used_bytes = out.used_bytes.saturating_add(c.used.min(size));
+            out.pinned_bytes = out.pinned_bytes.saturating_add(size);
+            out.allocations = out.allocations.saturating_add(1);
+        }
+        for c in s.free.iter().chain(s.oversized_free.iter()) {
+            let size = c.buffer.size();
+            out.allocated_bytes = out.allocated_bytes.saturating_add(size);
+            out.evictable_bytes = out.evictable_bytes.saturating_add(size);
+            out.allocations = out.allocations.saturating_add(1);
+        }
+        let returned_bytes = self.counters.returned_bytes.load(Ordering::Relaxed);
+        let returned_chunks = self.counters.returned_chunks.load(Ordering::Relaxed);
+        out.allocated_bytes = out.allocated_bytes.saturating_add(returned_bytes);
+        out.evictable_bytes = out.evictable_bytes.saturating_add(returned_bytes);
+        out.allocations = out.allocations.saturating_add(returned_chunks.min(u32::MAX as usize) as u32);
+        let in_flight_bytes = self.counters.in_flight_bytes.load(Ordering::Relaxed);
+        let in_flight_chunks = self.counters.in_flight_chunks.load(Ordering::Relaxed);
+        out.allocated_bytes = out.allocated_bytes.saturating_add(in_flight_bytes);
+        out.used_bytes = out.used_bytes.saturating_add(in_flight_bytes);
+        out.in_flight_bytes = out.in_flight_bytes.saturating_add(in_flight_bytes);
+        out.allocations = out.allocations.saturating_add(in_flight_chunks.min(u32::MAX as usize) as u32);
+        out
+    }
+
     /// Frees the chunks kept for reuse, those the GPU has handed back included; the next write
     /// makes a new one. Chunks holding pending writes stay.
     pub fn trim(&self) {
         let mut s = self.lock();
         s.step_oversized_no_receive(self, oversized::Event::Trim);
-        while s.returned.try_recv().is_ok() {}
+        while let Ok(chunk) = s.returned.try_recv() {
+            self.counters.returned_bytes.fetch_sub(chunk.buffer.size(), Ordering::Relaxed);
+            self.counters.returned_chunks.fetch_sub(1, Ordering::Relaxed);
+        }
         s.free.clear();
     }
 
@@ -419,6 +500,8 @@ impl Staging {
         // small warm chunk. Oversized and `> IDLE_KEEP_BYTES` chunks drop immediately.
         s.step_oversized_no_receive(self, oversized::Event::Trim);
         while let Ok(mut chunk) = s.returned.try_recv() {
+            self.counters.returned_bytes.fetch_sub(chunk.buffer.size(), Ordering::Relaxed);
+            self.counters.returned_chunks.fetch_sub(1, Ordering::Relaxed);
             if chunk.buffer.size() <= IDLE_KEEP_BYTES {
                 chunk.used = 0;
                 s.free.push(chunk);
@@ -488,7 +571,7 @@ impl Inner {
             // Drain already-returned chunks now that `oversized` is `Cold`: normal <= 4 MiB
             // chunks move into `free`, while returned oversized buffers drop immediately instead
             // of staying queued in `returned` across empty flushes until the next `stage` miss.
-            self.receive();
+            self.receive(&staging.counters);
         }
         effect
     }
@@ -514,7 +597,7 @@ impl Inner {
         let index = match self.active.iter().position(fits) {
             Some(i) => i,
             None => {
-                self.receive();
+                self.receive(&staging.counters);
                 let chunk = if is_oversized {
                     let reused = recyclable.then(|| {
                         self.oversized_free.iter().enumerate()
@@ -583,10 +666,12 @@ impl Inner {
     }
 
     /// Moves chunks the GPU is done with to the free lists, within their keep bounds.
-    fn receive(&mut self) {
+    fn receive(&mut self, counters: &InFlightCounters) {
         while let Ok(mut chunk) = self.returned.try_recv() {
-            chunk.used = 0;
             let size = chunk.buffer.size();
+            counters.returned_bytes.fetch_sub(size, Ordering::Relaxed);
+            counters.returned_chunks.fetch_sub(1, Ordering::Relaxed);
+            chunk.used = 0;
             if size <= KEEP_CHUNK_MAX {
                 let kept: u64 = self.free.iter().map(|c| c.buffer.size()).sum();
                 if self.free.len() < KEEP_CHUNKS && kept + size <= KEEP_BYTES {
@@ -607,7 +692,7 @@ impl Inner {
         let had_pending = !self.pending.is_empty();
         self.copy(encoder);
         if had_pending && self.active.is_empty() {
-            let mut guard = LostGuard { ran: false, lost: staging.lost.clone() };
+            let mut guard = LostGuard { ran: false, lost: staging.lost.clone(), counters: None, in_flight_size: 0 };
             encoder.on_submitted_work_done(move || guard.complete());
         }
         let mut had_oversized = false;
@@ -620,9 +705,16 @@ impl Inner {
             had_oversized |= is_oversized && size <= oversized::OVERSIZED_KEEP_BYTES;
             chunk.view = None;
             chunk.buffer.unmap();
+            staging.counters.in_flight_bytes.fetch_add(size, Ordering::Relaxed);
+            staging.counters.in_flight_chunks.fetch_add(1, Ordering::Relaxed);
             if !chunk.recyclable {
                 drop(chunk);
-                let mut guard = LostGuard { ran: false, lost: staging.lost.clone() };
+                let mut guard = LostGuard {
+                    ran: false,
+                    lost: staging.lost.clone(),
+                    counters: Some(Arc::clone(&staging.counters)),
+                    in_flight_size: size,
+                };
                 encoder.on_submitted_work_done(move || guard.complete());
                 continue;
             }
@@ -632,11 +724,25 @@ impl Inner {
             });
             let keep = is_oversized.then(|| Arc::clone(&self.oversized_keep));
             let buffer = chunk.buffer.clone();
-            let mut back = Return { chunk: Some(chunk), recycle: self.recycle.clone(), lost: staging.lost.clone(), in_flight, keep };
+            let mut back = Return {
+                chunk: Some(chunk),
+                recycle: self.recycle.clone(),
+                lost: staging.lost.clone(),
+                in_flight,
+                keep,
+                counters: Arc::clone(&staging.counters),
+                in_flight_size: size,
+            };
             encoder.map_buffer_on_submit(&buffer, wgpu::MapMode::Write, .., move |mapped| {
+                let done_size = back.finish_in_flight();
                 if mapped.is_ok() && let Some(chunk) = back.chunk.take() {
                     if back.keep.as_ref().is_none_or(|k| k.load(Ordering::Acquire)) {
-                        back.recycle.send(chunk).ok();
+                        back.counters.returned_bytes.fetch_add(done_size, Ordering::Relaxed);
+                        back.counters.returned_chunks.fetch_add(1, Ordering::Relaxed);
+                        if back.recycle.send(chunk).is_err() {
+                            back.counters.returned_bytes.fetch_sub(done_size, Ordering::Relaxed);
+                            back.counters.returned_chunks.fetch_sub(1, Ordering::Relaxed);
+                        }
                     }
                     // Evicted/trimmed while in flight: `chunk` is already taken (so `Drop` does
                     // not record a lost write) and drops here instead of queuing in `returned`.

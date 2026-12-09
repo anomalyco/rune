@@ -652,3 +652,40 @@ fn memory_export_includes_trailing_anon_rss_column_some_and_null() {
     assert_eq!(rows[1].as_arr().len(), cols.len());
     assert_eq!(rows[1].as_arr()[7], Json::Null);
 }
+
+#[test]
+fn export_residency_stays_separate_from_heap_breakdown_and_os_rows() {
+    let base = rune::time::now();
+    let mon = WindowMonitor::new(MonitorConfig::default()).unwrap();
+    let mut snap = rune::render::WindowResidency::new(3, 99);
+    snap.owner_mut(rune::render::ResourceOwner::LayerSurfaces).add_evictable(8 << 20, 0, 2);
+    snap.owner_mut(rune::render::ResourceOwner::CpuGlyphAtlas).add_pinned(512 << 10, 256 << 10, 1);
+
+    let export = mon
+        .capture_export_at(base, ExportMeta::default(), None, "idle")
+        .with_memory_breakdown([("app.transcripts", 1 << 20)])
+        .with_residency(snap);
+    assert_eq!(export.residency(), Some(snap));
+
+    let raw = export.to_json_string();
+    let parsed = JsonParser::parse(&raw).expect("valid residency export json");
+    let mem_obj = parsed.get("memory");
+    // Breakdown holds heap entries only; GPU logical bytes are never summed into it.
+    let breakdown = mem_obj.get("breakdown");
+    assert_eq!(breakdown.get("app.transcripts").as_f64(), (1u64 << 20) as f64);
+
+    let res = mem_obj.get("residency");
+    assert_eq!(res.get("deviceEpoch").as_f64(), 3.0);
+    assert_eq!(res.get("windowId").as_f64(), 99.0);
+    assert_eq!(res.get("gpuLogical").get("allocated").as_f64(), (8u64 << 20) as f64);
+    assert_eq!(res.get("gpuLogical").get("evictable").as_f64(), (8u64 << 20) as f64);
+    assert_eq!(res.get("cpuHeap").get("allocated").as_f64(), (512u64 << 10) as f64);
+    assert_eq!(
+        res.get("owners").get("layer_surfaces").get("domain").as_str(),
+        "gpu_logical"
+    );
+    assert_eq!(
+        res.get("owners").get("cpu_glyph_atlas").get("domain").as_str(),
+        "cpu_heap"
+    );
+}

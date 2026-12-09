@@ -277,11 +277,10 @@ impl Pipeline {
 
 impl Scratch {
     pub fn bytes(&self) -> u64 {
-        let tex_bytes = |t: &wgpu::Texture| {
-            u64::from(t.width()) * u64::from(t.height()) * u64::from(t.format().block_copy_size(None).unwrap())
-        };
-        tex_bytes(&self.texture) + self.work.as_ref().map_or(0, |(t, _, _)| tex_bytes(t))
+        super::residency::texture_logical_bytes(&self.texture)
+            .saturating_add(self.work.as_ref().map_or(0, |(t, _, _)| super::residency::texture_logical_bytes(t)))
     }
+    pub(super) fn allocations(&self) -> u32 { 1 + u32::from(self.work.is_some()) }
     pub fn passes(&self) -> usize { self.mode.passes() }
 
     /// Makes the next `prepare` write the uniforms again.

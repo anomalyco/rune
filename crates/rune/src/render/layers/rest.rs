@@ -386,16 +386,53 @@ impl Renderer {
         self.breakers.reset_all();
     }
 
+    /// Populates `LayerSurfaces` and `BlurSurfaces` residency across monolithic targets, tiled
+    /// `El::cache` layers, retained pools, and spares without double-counting blur scratches.
+    pub(in crate::render) fn collect_layer_and_blur_residency(
+        &self,
+        layers_out: &mut super::residency::OwnerResidency,
+        blur_out: &mut super::residency::OwnerResidency,
+    ) {
+        let base_bytes = |t: &Target| super::residency::texture_logical_bytes(&t.texture)
+            .saturating_add(t.projection.size()).saturating_add(t.quad.size());
+        for (index, slot) in self.layers.targets.iter().enumerate() {
+            let Some(t) = slot else { continue };
+            let b = base_bytes(t);
+            layers_out.add_pinned(b, b, 3);
+            let cached = matches!(self.layers.planner.dispositions.get(index), Some(Disposition::Cached { .. }));
+            if let Some(s) = &t.shader {
+                if cached { layers_out.add_evictable(s.bytes(), 0, 1); } else { layers_out.add_pinned(s.bytes(), s.bytes(), 1); }
+            }
+            if let Some(bl) = &t.blur {
+                if cached { blur_out.add_evictable(bl.bytes(), 0, bl.allocations()); } else { blur_out.add_pinned(bl.bytes(), bl.bytes(), bl.allocations()); }
+            }
+        }
+        for t in self.layers.tiled.active.iter().flat_map(|al| al.tiles.iter().map(|tile| &tile.target)) {
+            let b = base_bytes(t);
+            layers_out.add_pinned(b, b, 3);
+            if let Some(s) = &t.shader { layers_out.add_evictable(s.bytes(), 0, 1); }
+            if let Some(bl) = &t.blur { blur_out.add_evictable(bl.bytes(), 0, bl.allocations()); }
+        }
+        let mut add_evictable = |t: &Target, used_base: bool| {
+            let b = base_bytes(t);
+            layers_out.add_evictable(b, if used_base { b } else { 0 }, 3);
+            if let Some(s) = &t.shader { layers_out.add_evictable(s.bytes(), 0, 1); }
+            if let Some(bl) = &t.blur { blur_out.add_evictable(bl.bytes(), 0, bl.allocations()); }
+        };
+        for t in self.layers.retained.iter().chain(self.layers.tiled.retained.iter().map(|rt| &rt.target)) {
+            add_evictable(t, true);
+        }
+        for t in &self.layers.spare { add_evictable(t, false); }
+    }
+
     /// With `alloc-sites` (a measuring build), the heap dump's `rune-gpu` section lists what this
-    /// renderer's pools hold after its latest frame or rest, as `<pool> <count> <bytes>`.
+    /// renderer's pools hold after its latest frame or rest, as `<pool> <count> <bytes>` followed
+    /// by the structured per-owner residency breakdown.
     #[cfg(all(feature = "alloc-sites", not(target_arch = "wasm32")))]
     pub(in crate::render) fn report_pools(&self) {
         static POOLS: std::sync::Mutex<String> = std::sync::Mutex::new(String::new());
         static ONCE: std::sync::Once = std::sync::Once::new();
-        fn texture_bytes(t: &wgpu::Texture) -> u64 {
-            let block = u64::from(t.format().block_copy_size(None).unwrap_or(4));
-            (0..t.mip_level_count()).map(|m| u64::from((t.width() >> m).max(1)) * u64::from((t.height() >> m).max(1)) * block).sum()
-        }
+        let texture_bytes = super::residency::texture_logical_bytes;
         let pool = |name: &str, ts: &mut dyn Iterator<Item = u64>| {
             let (n, bytes) = ts.fold((0, 0), |(n, b), x| (n + 1, b + x));
             format!("{name} {n} {bytes}\n")
@@ -409,6 +446,7 @@ impl Renderer {
             pool("backdrops", &mut self.backdrops.iter().map(|b| texture_bytes(&b.texture))),
             pool("glyph-atlas", &mut std::iter::once(&self.atlas).chain(self.atlas_pages.iter().map(|p| &p.0)).map(texture_bytes)),
             pool("image-pages", &mut self.images.iter().flatten().map(|p| texture_bytes(&p.0))),
+            self.format_residency_pools(),
         ].concat();
         *POOLS.lock().unwrap_or_else(|e| e.into_inner()) = out;
         ONCE.call_once(|| procwatch::alloc::sites::contribute("rune-gpu", || POOLS.lock().unwrap_or_else(|e| e.into_inner()).clone()));

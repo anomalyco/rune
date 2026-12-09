@@ -290,6 +290,27 @@ impl BackdropBlur {
         self.first.clear();
     }
 
+    /// Returns `(pyramid_bytes, pyramid_allocs, persistent_bytes, persistent_used_bytes, persistent_allocs)`.
+    pub(super) fn residency_bytes(&self) -> (u64, u32, u64, u64, u32) {
+        let bpp = u64::from(self.warmed.format.block_copy_size(None).unwrap_or(4));
+        let (pyr_bytes, pyr_allocs) = match &self.pyramid {
+            Some(p) => {
+                let mips = p.down.len() as u32;
+                let one = super::residency::mip_chain_bytes(p.size[0], p.size[1], mips, 1, bpp);
+                (one.saturating_mul(2), 2)
+            }
+            None => (0, 0),
+        };
+        let uniforms = self.uniforms.size();
+        let uniforms_used = ((self.records.len().saturating_mul(SLOTS)) as u64)
+            .saturating_mul(SLOT)
+            .min(uniforms);
+        let stand_ins = super::residency::texture_logical_bytes(&self.white).saturating_add(bpp);
+        let persistent = uniforms.saturating_add(stand_ins);
+        let persistent_used = uniforms_used.saturating_add(stand_ins);
+        (pyr_bytes, pyr_allocs, persistent, persistent_used, 3)
+    }
+
     /// Drops the retained composite `ShaderModule` while keeping compiled composite pipelines.
     #[cfg(not(target_arch = "wasm32"))]
     pub(super) fn drop_shader_module(&mut self) {

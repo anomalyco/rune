@@ -790,4 +790,9 @@ impl Importer {
         }
         Ok((texture, aspects))
     }
+
+    pub(super) fn idle_pool_residency(&self) -> (u64, u32) {
+        self.copies.iter().flat_map(|p| &p.slots).filter(|s| s.in_use.strong_count() == 0)
+            .fold((0u64, 0u32), |(b, n), s| { let (sb, sn) = pipeline::copy_slot_bytes(&s.textures); (b.saturating_add(sb), n.saturating_add(sn)) })
+    }
 }

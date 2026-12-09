@@ -301,6 +301,21 @@ impl ImagePage {
         self.data.len()
     }
 
+    /// Logical RGBA8 bytes currently occupied by live shelf rows (`<= pixel_bytes()`).
+    pub fn used_pixel_bytes(&self) -> usize {
+        if self.active {
+            let rows = self.shelves.used_rows().min(self.height) as usize;
+            (self.width as usize).saturating_mul(rows).saturating_mul(4)
+        } else {
+            0
+        }
+    }
+
+    /// Whether this page was drawn from in the last completed frame (or current frame in flight).
+    pub fn is_shown(&self) -> bool {
+        self.shown || self.touched
+    }
+
     pub(crate) fn is_shelf(&self) -> bool {
         self.active && self.width == IMAGE_ATLAS_SIZE && self.height <= IMAGE_ATLAS_SIZE
     }

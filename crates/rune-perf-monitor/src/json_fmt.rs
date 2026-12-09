@@ -273,6 +273,9 @@ fn write_memory(exp: &CaptureExport, out: &mut impl Write) -> io::Result<()> {
         }
         out.write_all(b" }")?;
     }
+    if let Some(res) = exp.residency {
+        write_residency(res, out)?;
+    }
     out.write_all(
         b",\n    \"cols\": [\"atMs\",\"rss\",\"footprint\",\"commit\",\"heapLive\",\"rssPeak\",\"footprintPeak\",\"anonRss\"],\n    \"rows\": [",
     )?;
@@ -290,6 +293,39 @@ fn write_memory(exp: &CaptureExport, out: &mut impl Write) -> io::Result<()> {
     }
     if !exp.memory_rows.is_empty() { out.write_all(b"\n    ")?; }
     out.write_all(b"]\n  }")
+}
+
+fn write_owner_residency(r: rune::render::OwnerResidency, domain: Option<&'static str>, out: &mut impl Write) -> io::Result<()> {
+    out.write_all(b"{ ")?;
+    if let Some(d) = domain {
+        out.write_all(b"\"domain\": ")?;
+        write_json_str(out, d)?;
+        out.write_all(b", ")?;
+    }
+    write!(
+        out,
+        "\"allocated\": {}, \"used\": {}, \"pinned\": {}, \"evictable\": {}, \"inFlight\": {}, \"allocations\": {} }}",
+        r.allocated_bytes, r.used_bytes, r.pinned_bytes, r.evictable_bytes, r.in_flight_bytes, r.allocations,
+    )
+}
+
+fn write_residency(res: rune::render::WindowResidency, out: &mut impl Write) -> io::Result<()> {
+    write!(
+        out,
+        ",\n    \"residency\": {{\n      \"deviceEpoch\": {},\n      \"windowId\": {},\n      \"gpuLogical\": ",
+        res.device_epoch, res.window_id,
+    )?;
+    write_owner_residency(res.gpu_logical_totals(), None, out)?;
+    out.write_all(b",\n      \"cpuHeap\": ")?;
+    write_owner_residency(res.cpu_heap_totals(), None, out)?;
+    out.write_all(b",\n      \"owners\": {")?;
+    for (i, (owner, r)) in res.iter().enumerate() {
+        out.write_all(if i == 0 { b"\n        " } else { b",\n        " })?;
+        write_json_str(out, owner.as_str())?;
+        out.write_all(b": ")?;
+        write_owner_residency(r, Some(owner.domain().as_str()), out)?;
+    }
+    out.write_all(b"\n      }\n    }")
 }
 
 fn write_frames(exp: &CaptureExport, out: &mut impl Write) -> io::Result<()> {

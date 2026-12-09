@@ -214,6 +214,21 @@ impl Uploads {
             || self.frame_writes.as_ref().is_some_and(Staging::has_oversized_in_flight)
     }
 
+    /// Combined logical residency across both staging rings (`staging` + `frame_writes`).
+    pub(super) fn staging_residency(&self) -> rune_staging::StagingResidency {
+        let mut out = self.staging.as_ref().map(Staging::residency).unwrap_or_default();
+        if let Some(fw) = &self.frame_writes {
+            let b = fw.residency();
+            out.allocated_bytes = out.allocated_bytes.saturating_add(b.allocated_bytes);
+            out.used_bytes = out.used_bytes.saturating_add(b.used_bytes);
+            out.pinned_bytes = out.pinned_bytes.saturating_add(b.pinned_bytes);
+            out.evictable_bytes = out.evictable_bytes.saturating_add(b.evictable_bytes);
+            out.in_flight_bytes = out.in_flight_bytes.saturating_add(b.in_flight_bytes);
+            out.allocations = out.allocations.saturating_add(b.allocations);
+        }
+        out
+    }
+
     #[cfg(test)]
     pub(super) fn stats(&self) -> rune_staging::Stats {
         self.staging.as_ref().map(Staging::stats).unwrap_or_default()

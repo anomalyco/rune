@@ -21,6 +21,21 @@ use crate::window::surface::{
     BackoffEvent, SurfaceParams, alpha_pass, configure_surface, drawable_size, effective_srgb_blend_for_config, max_surface_dim,
 };
 
+/// Field-split helper clearing cached per-window GPU residency when another `Host` field is borrowed.
+pub(in crate::window) fn clear_gpu_residency_fields(
+    rt: &crate::runtime::RuntimeCore,
+    handle: &crate::window::handle::WindowHandle,
+    lost_epoch: Option<u64>,
+) {
+    let wid = rt.residency_window_id();
+    rt.set_gpu_residency(None);
+    handle.set_residency(None);
+    crate::render::residency::remove_window_residency(wid);
+    if let Some(epoch) = lost_epoch {
+        crate::render::residency::purge_lost_device_epoch(epoch);
+    }
+}
+
 /// The wake hook a window registers on its terminal latch: publishes the first failure reason
 /// into `SharedCore::window_error` before waking the event loop, so `AppHandle::window_error()` is
 /// already populated when `AppSpec::poll` runs.
@@ -231,6 +246,8 @@ impl Host {
         }
         self.reset_frame_presented();
         self.recover_wake.disconnect();
+        let lost_epoch = self.gpu.as_ref().map(|(_, r)| r.device_key().as_u64());
+        self.clear_gpu_residency(lost_epoch);
         self.gpu = None;
         #[cfg(not(any(target_os = "macos", target_arch = "wasm32")))]
         {
@@ -265,6 +282,12 @@ impl Host {
         self.mods = ModifiersState::empty();
         self.idle = true;
         self.reset_frame_hold();
+    }
+
+    /// Clears cached per-window GPU residency across `rt`, `native_handle`, and the global ledger,
+    /// purging `lost_epoch` when the torn-down GPU device was lost.
+    pub(in crate::window) fn clear_gpu_residency(&self, lost_epoch: Option<u64>) {
+        clear_gpu_residency_fields(self.app.rt(), &self.native_handle, lost_epoch);
     }
 
     /// Drains updates, runs one `AppSpec::poll` (`poll_hidden`, no view rebuild/layout/draw) when

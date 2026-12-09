@@ -147,3 +147,59 @@ impl ImportedSurface {
     }
 }
 
+/// Logical GPU residency snapshot for imported native-surface textures and idle copy pools.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ImportResidency {
+    /// Total logical texel bytes across live imports, pending submits, and idle copy pools.
+    pub allocated_bytes: u64,
+    /// Bytes actively backing imported frames (`used_bytes <= allocated_bytes`).
+    pub used_bytes: u64,
+    /// Bytes pinned by current-frame cached/drawn imports.
+    pub pinned_bytes: u64,
+    /// Bytes in stale cached imports or unleased copy-pool slots reclaimable on prune/clear.
+    pub evictable_bytes: u64,
+    /// Bytes in imports awaiting GPU submission/completion fences.
+    pub in_flight_bytes: u64,
+    /// Distinct GPU texture plane allocations counted.
+    pub allocations: u32,
+}
+
+impl Imported {
+    /// Exact logical mip-chain texel bytes and plane count for this imported frame.
+    pub(super) fn logical_plane_bytes(&self) -> (u64, u32) {
+        let planes: &[wgpu::Texture] = match self.frame.format {
+            Format::Bgra | Format::Rgba16Float => &self.textures[..1],
+            Format::Nv12Video | Format::Nv12Full | Format::P010Video | Format::P010Full => &self.textures[..2],
+        };
+        let mut total = 0u64;
+        for t in planes {
+            let bpp = u64::from(t.format().block_copy_size(None).unwrap_or(4));
+            let layers = u64::from(t.depth_or_array_layers().max(1));
+            let mut mip_sum = 0u64;
+            for m in 0..t.mip_level_count().max(1) {
+                let mw = u64::from(t.width().checked_shr(m).unwrap_or(0).max(1));
+                let mh = u64::from(t.height().checked_shr(m).unwrap_or(0).max(1));
+                mip_sum = mip_sum.saturating_add(mw.saturating_mul(mh).saturating_mul(bpp));
+            }
+            total = total.saturating_add(mip_sum.saturating_mul(layers));
+        }
+        (total, planes.len() as u32)
+    }
+}
+
+/// Exact logical bytes and distinct plane count for one pooled `CopySlot::textures` pair.
+/// Single-plane slots store `[t0.clone(), t0]`; count `textures[1]` only when distinct.
+#[cfg(any(target_os = "windows", target_os = "linux", test))]
+pub(crate) fn copy_slot_bytes(textures: &[wgpu::Texture; 2]) -> (u64, u32) {
+    let tex_bytes = |t: &wgpu::Texture| {
+        let bpp = u64::from(t.format().block_copy_size(None).unwrap_or(4));
+        u64::from(t.width()).saturating_mul(u64::from(t.height())).saturating_mul(bpp)
+    };
+    let b0 = tex_bytes(&textures[0]);
+    if textures[0] == textures[1] {
+        (b0, 1)
+    } else {
+        (b0.saturating_add(tex_bytes(&textures[1])), 2)
+    }
+}
+

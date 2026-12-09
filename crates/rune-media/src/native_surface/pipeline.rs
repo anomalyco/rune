@@ -13,8 +13,9 @@ mod importer;
 pub use external_texture::{
     ExternalSurface, ExternalTextureColorSpace, ExternalTextureOptions, external_texture_descriptor,
 };
-pub use importer::ImportedSurface;
-pub use importer::SurfaceImporter;
+#[cfg(any(target_os = "windows", target_os = "linux", test))]
+pub(super) use imported::copy_slot_bytes;
+pub use importer::{ImportResidency, ImportedSurface, SurfaceImporter};
 
 use super::*;
 #[cfg(any(not(all(target_arch = "wasm32", target_os = "unknown")), feature = "web-video"))]
@@ -63,6 +64,8 @@ impl SurfaceRenderer {
     pub fn adopt_importer(&mut self, _: SurfaceImporter) { match self.0 {} }
     #[doc(hidden)]
     pub fn note_frame_submitted(&self) { match self.0 {} }
+    /// Logical GPU residency snapshot for imported native-surface textures.
+    pub fn residency(&self) -> ImportResidency { match self.0 {} }
     pub fn prepare(&mut self, _: &wgpu::Device, _: &wgpu::Queue, _: &[SurfaceDraw], _: (u32, u32)) { match self.0 {} }
     pub fn len(&self) -> usize { match self.0 {} }
     pub fn is_empty(&self) -> bool { match self.0 {} }
@@ -630,6 +633,11 @@ impl SurfaceRenderer {
     #[doc(hidden)]
     pub fn note_frame_submitted(&self) {
         self.importer.note_frame_submitted();
+    }
+
+    /// Logical GPU residency snapshot for imported native-surface textures and copy pools.
+    pub fn residency(&self) -> ImportResidency {
+        self.importer.residency()
     }
 
     #[cfg(all(test, target_os = "macos"))]

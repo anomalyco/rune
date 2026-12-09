@@ -85,6 +85,13 @@ impl FillPass {
         self.binds = self.projections.iter().map(|p| Self::bind(device, &bindings, p)).collect();
     }
 
+    /// Logical GPU bytes and allocation count of this fill pass's uniform and vertex buffers.
+    pub(super) fn buffer_residency(&self) -> (u64, u32) {
+        let proj_bytes = self.projections.iter().fold(0u64, |acc, b| acc.saturating_add(b.size()));
+        let bytes = proj_bytes.saturating_add(self.instances.buffer().size());
+        (bytes, (self.projections.len() as u32).saturating_add(1))
+    }
+
     /// Writes the instances of `pages`' fills through `staging`, for [`FillPass::encode`]: the
     /// instance range each page draws.
     fn stage(&mut self, device: &wgpu::Device, staging: &rune_staging::Staging, pages: &[(usize, Vec<QueuedFill>)]) -> Vec<(usize, std::ops::Range<u32>)> {

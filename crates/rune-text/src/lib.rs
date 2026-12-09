@@ -47,6 +47,7 @@ pub use atlas::ATLAS_SIZE;
 pub use atlas::Atlas;
 #[doc(hidden)]
 pub use atlas::AtlasBacking;
+pub use atlas::AtlasCpuResidency;
 pub use outline::OutlineBacking;
 pub use atlas::AtlasPage;
 pub use atlas::GlyphQuad;

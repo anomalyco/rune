@@ -665,6 +665,18 @@ impl FrameHost for WindowFrame<'_> {
         self.host.frame_reports.set_cache_counts(cache);
         let report_started = self.state.report_started.unwrap_or(now);
         let frame_seq = self.host.frame_reports.drawn_with_present(self.state.encoded, self.state.present_returned, info.presents_at, report_started, info.update_ms, self.state.urgent_admitted);
+        if crate::render::residency_tracking_enabled() && let Some((_, renderer)) = &self.host.gpu {
+            let rt = self.host.app.rt();
+            if let Some(snap) = crate::render::residency::publish_frame_residency_if_enabled(
+                renderer,
+                rt.residency_window_id(),
+                &rt.text.atlas,
+                &rt.images,
+            ) {
+                rt.set_gpu_residency(Some(snap));
+                self.host.native_handle.set_residency(Some(snap));
+            }
+        }
         self.host.app.inspect_frame();
         let drawable = self.state.drawable; self.host.note_retained_frame_encoded(frame_seq, drawable, info.presents_at);
         #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]

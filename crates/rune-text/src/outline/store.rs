@@ -594,6 +594,42 @@ impl OutlineStore {
         (total as u32).div_ceil(WIDTH)
     }
 
+    /// CPU heap residency `(allocated_bytes, used_bytes, pinned_bytes, evictable_bytes)` for the
+    /// outline texel store, matching [`OutlineBacking::Gpu`] tail-drop and [`Self::trim_unused`].
+    pub fn cpu_residency_bytes(&self) -> (u64, u64, u64, u64) {
+        let elem = std::mem::size_of::<[u32; 4]>() as u64;
+        let allocated = (self.texels.capacity() as u64).saturating_mul(elem);
+        if allocated == 0 {
+            return (0, 0, 0, 0);
+        }
+        let cpu_live = self.used.saturating_sub(self.texel_base).min(self.texels.len());
+        let used = (cpu_live as u64).saturating_mul(elem).min(allocated);
+        let evictable = if self.backing == OutlineBacking::Gpu {
+            if self.dirty_texels.is_none() {
+                allocated
+            } else if self.texels.capacity() > self.texels.len().saturating_add(WIDTH as usize) {
+                allocated.saturating_sub((self.texels.len() as u64).saturating_mul(elem))
+            } else {
+                0
+            }
+        } else {
+            let dirty_end = self.dirty_texels.map_or(0, |(_, end)| end);
+            if self.used <= 1 && dirty_end == 0 {
+                allocated
+            } else {
+                let used_rows = (self.used.max(dirty_end) as u32).div_ceil(WIDTH);
+                let target_len = used_rows as usize * WIDTH as usize;
+                let keep_cap = target_len.saturating_add(OUTLINE_GROW_ROWS * WIDTH as usize);
+                if self.texels.capacity() > keep_cap {
+                    allocated.saturating_sub((target_len as u64).saturating_mul(elem))
+                } else {
+                    0
+                }
+            }
+        };
+        (allocated, used, allocated.saturating_sub(evictable), evictable)
+    }
+
     /// Discards pending dirty tracking without uploading (used when rows exceed a device limit).
     #[doc(hidden)]
     pub fn clear_dirty(&mut self) {

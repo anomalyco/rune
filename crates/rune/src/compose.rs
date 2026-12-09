@@ -241,12 +241,12 @@ pub struct Frame<'a, S: 'static> {
 /// `Frame::device`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct DeviceKey(u64);
-
 impl DeviceKey {
     pub(crate) fn next() -> DeviceKey {
         static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         DeviceKey(NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed))
     }
+    #[inline] pub const fn as_u64(self) -> u64 { self.0 }
 }
 
 /// What a [`GpuHandle`] lends: a Rune GPU's device and queue. The GPU holds the only strong
