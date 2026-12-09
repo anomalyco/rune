@@ -6,7 +6,7 @@ use rune::runtime::Runtime;
 use crate::knobs::{Scene, specs};
 use crate::{Lab, ui};
 
-use super::{LabGfx, apply_opacity};
+use super::{LabGfx, LitRun, LitRunKind, apply_opacity, interleaved_lit_bounds, push_lit_run};
 
 fn draw_on(gfx: &mut LabGfx, rt: &mut Runtime<Lab>, gpu: &Gpu, ui_ren: &mut Renderer, off: &Offscreen, dt: f64) {
     rt.frame(dt);
@@ -523,5 +523,355 @@ fn lab_gfx_records_fx_uploads_into_frame_encoder() {
     assert_eq!(stats.submits, 0, "lab must record fx uploads into the frame encoder: {stats:?}");
     assert!(stats.writes >= 2, "expected fx uploads across frames: {stats:?}");
     assert!(stats.direct == stats.writes || stats.flushes >= 2, "staged uploads must flush into encoder: {stats:?}");
+    assert!(!gpu.is_lost());
+}
+
+#[test]
+fn lit_runs_coalesce_and_detect_interleaving() {
+    let build = |kinds: &[LitRunKind]| {
+        let mut runs = Vec::new();
+        for (i, &k) in kinds.iter().enumerate() {
+            push_lit_run(&mut runs, k, i as u32);
+        }
+        runs
+    };
+
+    assert_eq!(interleaved_lit_bounds(&build(&[])), None);
+
+    let only_base = build(&[LitRunKind::Base, LitRunKind::Base]);
+    assert_eq!(only_base, vec![LitRun { kind: LitRunKind::Base, start: 0, end: 2 }]);
+    assert_eq!(interleaved_lit_bounds(&only_base), None);
+
+    let only_text = build(&[LitRunKind::Text, LitRunKind::Text]);
+    assert_eq!(only_text, vec![LitRun { kind: LitRunKind::Text, start: 0, end: 2 }]);
+    assert_eq!(interleaved_lit_bounds(&only_text), None);
+
+    // card -> label does not require two-bucket merge.
+    let card_then_label = build(&[LitRunKind::Base, LitRunKind::Base, LitRunKind::Text]);
+    assert_eq!(
+        card_then_label,
+        vec![
+            LitRun { kind: LitRunKind::Base, start: 0, end: 2 },
+            LitRun { kind: LitRunKind::Text, start: 2, end: 3 },
+        ]
+    );
+    assert_eq!(interleaved_lit_bounds(&card_then_label), None);
+
+    // label -> card requires two-bucket merge.
+    let label_then_card = build(&[LitRunKind::Text, LitRunKind::Base]);
+    assert_eq!(interleaved_lit_bounds(&label_then_card), Some((0, 1)));
+
+    // card -> label -> card -> trailing label bounds only the interleaved span.
+    let interleaved = build(&[
+        LitRunKind::Base,
+        LitRunKind::Text,
+        LitRunKind::Text,
+        LitRunKind::Base,
+        LitRunKind::Text,
+    ]);
+    assert_eq!(
+        interleaved,
+        vec![
+            LitRun { kind: LitRunKind::Base, start: 0, end: 1 },
+            LitRun { kind: LitRunKind::Text, start: 1, end: 3 },
+            LitRun { kind: LitRunKind::Base, start: 3, end: 4 },
+            LitRun { kind: LitRunKind::Text, start: 4, end: 5 },
+        ]
+    );
+    assert_eq!(interleaved_lit_bounds(&interleaved), Some((1, 2)));
+}
+
+#[test]
+fn two_bucket_porter_duff_matches_direct_painter_order() {
+    let irr = [0.62_f32, 0.63, 0.70];
+    let diff = [0.18_f32, 0.14, 0.10];
+    let albedo_floor = 0.07_f32;
+    let spec = [0.12_f32, 0.11, 0.09];
+    let tf = [0.82_f32, 0.82, 0.82];
+    let text_spec = 0.15_f32;
+    let airc = [0.05_f32, 0.04, 0.03];
+
+    let lit_base = |rgb: [f32; 3]| -> [f32; 3] {
+        std::array::from_fn(|c| rgb[c] * irr[c] + (rgb[c] + albedo_floor) * diff[c] + spec[c])
+    };
+    let lit_text_straight = |rgb: [f32; 3]| -> [f32; 3] {
+        std::array::from_fn(|c| rgb[c] * tf[c] + spec[c] * text_spec)
+    };
+    let src_over = |dst: [f32; 4], src: [f32; 4]| -> [f32; 4] {
+        let inv = 1.0 - src[3];
+        [
+            src[0] + dst[0] * inv,
+            src[1] + dst[1] * inv,
+            src[2] + dst[2] * inv,
+            src[3] + dst[3] * inv,
+        ]
+    };
+    let dst_out = |dst: [f32; 4], a: f32| -> [f32; 4] {
+        let inv = 1.0 - a;
+        [dst[0] * inv, dst[1] * inv, dst[2] * inv, dst[3] * inv]
+    };
+
+    let stage = [0.05_f32, 0.10, 0.90];
+    let cases: &[(&str, &[(LitRunKind, [f32; 3], f32)])] = &[
+        ("label -> opaque card", &[
+            (LitRunKind::Text, [1.0, 0.0, 0.0], 1.0),
+            (LitRunKind::Base, [0.0, 1.0, 0.0], 1.0),
+        ]),
+        ("card -> label", &[
+            (LitRunKind::Base, [0.0, 1.0, 0.0], 1.0),
+            (LitRunKind::Text, [1.0, 0.0, 0.0], 0.75),
+        ]),
+        ("opaque label -> half-alpha card", &[
+            (LitRunKind::Text, [1.0, 0.0, 0.0], 1.0),
+            (LitRunKind::Base, [0.0, 1.0, 0.0], 0.5),
+        ]),
+        ("fractional label -> half-alpha card", &[
+            (LitRunKind::Text, [1.0, 0.2, 0.1], 0.4),
+            (LitRunKind::Base, [0.1, 0.9, 0.2], 0.5),
+        ]),
+        ("card -> label -> half-alpha card -> trailing label", &[
+            (LitRunKind::Base, [0.2, 0.2, 0.8], 0.8),
+            (LitRunKind::Text, [1.0, 0.0, 0.0], 1.0),
+            (LitRunKind::Base, [0.0, 1.0, 0.0], 0.5),
+            (LitRunKind::Text, [0.9, 0.8, 0.1], 0.5),
+        ]),
+    ];
+
+    for &(name, layers) in cases {
+        // Direct painter-order reference under single-layer lighting.
+        let mut expected: [f32; 3] = std::array::from_fn(|c| lit_base(stage)[c] + airc[c]);
+        for &(kind, rgb, a) in layers {
+            let fg: [f32; 3] = match kind {
+                LitRunKind::Base => std::array::from_fn(|c| lit_base(rgb)[c] + airc[c]),
+                LitRunKind::Text => std::array::from_fn(|c| lit_text_straight(rgb)[c] + airc[c] * 0.4),
+            };
+            expected = std::array::from_fn(|c| fg[c] * a + expected[c] * (1.0 - a));
+        }
+
+        // Two-bucket algorithm (including trailing-text direct draw skipping base_vis erase).
+        let mut runs = Vec::new();
+        for (i, &(kind, _, _)) in layers.iter().enumerate() {
+            push_lit_run(&mut runs, kind, i as u32);
+        }
+        let mut base_vis = [stage[0], stage[1], stage[2], 1.0];
+        let mut text_vis = [0.0_f32; 4];
+        if let Some((first_text, last_base)) = interleaved_lit_bounds(&runs) {
+            for run in &runs[..first_text] {
+                for &(_, rgb, a) in &layers[run.start as usize..run.end as usize] {
+                    base_vis = src_over(base_vis, [rgb[0] * a, rgb[1] * a, rgb[2] * a, a]);
+                }
+            }
+            for (idx, run) in runs.iter().enumerate().skip(first_text) {
+                let mut scratch = [0.0_f32; 4];
+                for &(_, rgb, a) in &layers[run.start as usize..run.end as usize] {
+                    scratch = src_over(scratch, [rgb[0] * a, rgb[1] * a, rgb[2] * a, a]);
+                }
+                if idx > last_base {
+                    text_vis = src_over(text_vis, scratch);
+                    continue;
+                }
+                match run.kind {
+                    LitRunKind::Base => {
+                        base_vis = src_over(base_vis, scratch);
+                        text_vis = dst_out(text_vis, scratch[3]);
+                    }
+                    LitRunKind::Text => {
+                        text_vis = src_over(text_vis, scratch);
+                        base_vis = dst_out(base_vis, scratch[3]);
+                    }
+                }
+            }
+        } else {
+            for &(kind, rgb, a) in layers {
+                let p = [rgb[0] * a, rgb[1] * a, rgb[2] * a, a];
+                match kind {
+                    LitRunKind::Base => base_vis = src_over(base_vis, p),
+                    LitRunKind::Text => text_vis = src_over(text_vis, p),
+                }
+            }
+        }
+        let base_straight = if base_vis[3] > 0.0001 {
+            [base_vis[0] / base_vis[3], base_vis[1] / base_vis[3], base_vis[2] / base_vis[3]]
+        } else {
+            [0.0; 3]
+        };
+        let col_base = lit_base(base_straight);
+        let actual: [f32; 3] = std::array::from_fn(|c| {
+            col_base[c] * (1.0 - text_vis[3])
+                + text_vis[c] * tf[c]
+                + spec[c] * text_vis[3] * text_spec
+                + airc[c] * (1.0 - 0.6 * text_vis[3])
+        });
+
+        for c in 0..3 {
+            assert!(
+                (actual[c] - expected[c]).abs() < 1e-5,
+                "{name}: channel {c} mismatch: actual={actual:?} expected={expected:?}",
+            );
+        }
+    }
+}
+
+const SOLID_GLYPH: rune::Icon = rune::Icon {
+    name: "lab-test-solid-glyph",
+    view: 16.0,
+    body: r#"<rect x="0" y="0" width="16" height="16" fill="currentColor"/>"#,
+};
+
+fn ambient_only_lamp() -> Lab {
+    let mut lab = Lab::new();
+    lab.scene = Scene::Lamp;
+    lab.lamp = [5000.0, 5000.0];
+    let set = |lab: &mut Lab, id: &str, v: f32| {
+        let idx = specs(Scene::Lamp).iter().position(|k| k.id == id).unwrap();
+        lab.vals[Scene::Lamp.idx()][idx] = v;
+    };
+    set(&mut lab, "intensity", 0.0);
+    set(&mut lab, "fill", 0.0);
+    set(&mut lab, "bounce", 0.0);
+    lab
+}
+
+fn draw_and_read(gfx: &mut LabGfx, rt: &mut Runtime<Lab>, gpu: &Gpu, ui_ren: &mut Renderer, off: &Offscreen, dt: f64) -> Vec<u8> {
+    rt.frame(dt);
+    let mut encoder = gpu.device.create_command_encoder(&Default::default());
+    let mut frame = Frame {
+        device: &gpu.device,
+        queue: &gpu.queue,
+        encoder: &mut encoder,
+        target: &off.view,
+        format: OFFSCREEN_FORMAT,
+        size: (off.width, off.height),
+        dt,
+        update_ms: 0.0,
+        rt,
+        ui: ui_ren,
+    };
+    gfx.render(&mut frame);
+    off.copy(&mut encoder);
+    ui_ren.submit(&gpu.queue, encoder);
+    off.read(&gpu.device)
+}
+
+fn assert_rgb_near(actual: [u8; 4], expected: [u8; 3], tol: u8, label: &str) {
+    assert_eq!(actual[3], 255, "{label}: expected opaque output alpha, got {actual:?}");
+    for (ch, name) in [(0, "R"), (1, "G"), (2, "B")] {
+        assert!(
+            actual[ch].abs_diff(expected[ch]) <= tol,
+            "{label}: channel {name} expected {} ± {tol}, got {} (actual={actual:?})",
+            expected[ch],
+            actual[ch],
+        );
+    }
+}
+
+#[test]
+fn lit_lab_preserves_painter_order_for_covered_glyphs() {
+    use rune::compose::is_glyph;
+    use rune::{Color, Cx, El, el, icon};
+
+    use crate::stage;
+
+    let _lock = GPU_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(gpu) = Gpu::test_headless() else { return };
+
+    const STAGE_BLUE: Color = Color { r: 0.0, g: 0.0, b: 1.0, a: 1.0 };
+
+    fn glyph(x: f32, a: f32) -> El {
+        icon(&SOLID_GLYPH, 32.0)
+            .absolute(x, 16.0)
+            .color(Color { r: 1.0, g: 0.0, b: 0.0, a })
+            .mark(stage::mk(Scene::Lamp, 0, 0))
+    }
+
+    fn card(x: f32, a: f32) -> El {
+        el().absolute(x, 16.0)
+            .size(32.0, 32.0)
+            .fill(Color { r: 0.0, g: 1.0, b: 0.0, a })
+            .mark(stage::mk(Scene::Lamp, stage::mat::FLAT, 0))
+    }
+
+    fn interleaved_view(_s: &Lab, _cx: &mut Cx<Lab>) -> El {
+        el().key("stage")
+            .size(208.0, 64.0)
+            .fill(STAGE_BLUE)
+            .mark(stage::STAGE_MARK)
+            .child(
+                el().key("canvas-lamp")
+                    .size(208.0, 64.0)
+                    .mark(stage::mk(Scene::Lamp, 0, 0))
+                    .children(vec![
+                        // Tile 0 (x=8): opaque glyph -> opaque card (card wins completely).
+                        glyph(8.0, 1.0),
+                        card(8.0, 1.0),
+                        // Tile 1 (x=48): opaque card -> opaque glyph (glyph stays on top).
+                        card(48.0, 1.0),
+                        glyph(48.0, 1.0),
+                        // Tile 2 (x=88): opaque glyph -> half-alpha card (50/50 glyph & card, zero stage blue leak).
+                        glyph(88.0, 1.0),
+                        card(88.0, 0.5),
+                        // Tile 3 (x=128): half-alpha glyph -> half-alpha card (25% glyph, 50% card, 25% blue stage).
+                        glyph(128.0, 0.5),
+                        card(128.0, 0.5),
+                        // Tile 4 (x=168): opaque glyph -> half-alpha card -> trailing half-alpha glyph (75% glyph, 25% card).
+                        glyph(168.0, 1.0),
+                        card(168.0, 0.5),
+                        glyph(168.0, 0.5),
+                    ]),
+            )
+    }
+
+    fn glyph_only_view(_s: &Lab, _cx: &mut Cx<Lab>) -> El {
+        el().key("stage")
+            .size(64.0, 64.0)
+            .fill(STAGE_BLUE)
+            .mark(stage::STAGE_MARK)
+            .child(
+                el().key("canvas-lamp")
+                    .size(64.0, 64.0)
+                    .mark(stage::mk(Scene::Lamp, 0, 0))
+                    .child(glyph(16.0, 1.0)),
+            )
+    }
+
+    let size = (208_u32, 64_u32);
+    let mut rt = Runtime::new(ambient_only_lamp(), interleaved_view, (size.0 as f32, size.1 as f32), Env::new(true, 1.0));
+    rt.track_marks = true;
+    let mut ui_ren = Renderer::new(&gpu.device, OFFSCREEN_FORMAT);
+    ui_ren.attach_text(&mut rt.text.atlas);
+    let off = Offscreen::new(&gpu.device, size.0, size.1);
+    let mut gfx = LabGfx::default();
+
+    let rgba = draw_and_read(&mut gfx, &mut rt, &gpu, &mut ui_ren, &off, 0.0);
+    assert!(!gpu.is_lost());
+    assert!(gfx.res.as_ref().unwrap().light.is_some(), "expected lit pass to run");
+    assert_eq!(rt.instances.iter().filter(|i| is_glyph(i)).count(), 6, "expected 6 glyph instances");
+
+    let px = |x: u32, y: u32| -> [u8; 4] {
+        let i = ((y * size.0 + x) * 4) as usize;
+        [rgba[i], rgba[i + 1], rgba[i + 2], rgba[i + 3]]
+    };
+
+    // Scene::Lamp ambient = [0.62, 0.63, 0.70]; default TextPolicy floor = 0.82 (shoulder(0.82) ~= 0.819).
+    assert_rgb_near(px(4, 4), [0, 0, 179], 4, "bare blue stage");
+    assert_rgb_near(px(24, 32), [0, 161, 0], 4, "label -> opaque card");
+    assert_rgb_near(px(64, 32), [209, 0, 0], 4, "opaque card -> label");
+    assert_rgb_near(px(104, 32), [105, 80, 0], 4, "opaque label -> half-alpha card");
+    assert_rgb_near(px(144, 32), [52, 80, 45], 4, "half-alpha label -> half-alpha card");
+    assert_rgb_near(px(184, 32), [157, 40, 0], 4, "opaque label -> half-alpha card -> trailing half-alpha label");
+
+    // Non-interleaved glyph-only lit canvas still lights and renders the glyph.
+    let mut rt_text = Runtime::new(ambient_only_lamp(), glyph_only_view, (64.0, 64.0), Env::new(true, 1.0));
+    rt_text.track_marks = true;
+    let mut ui_text = Renderer::new(&gpu.device, OFFSCREEN_FORMAT);
+    ui_text.attach_text(&mut rt_text.text.atlas);
+    let off_text = Offscreen::new(&gpu.device, 64, 64);
+    let rgba_text = draw_and_read(&mut gfx, &mut rt_text, &gpu, &mut ui_text, &off_text, 0.0);
+    let px_text = |x: u32, y: u32| -> [u8; 4] {
+        let i = ((y * 64 + x) * 4) as usize;
+        [rgba_text[i], rgba_text[i + 1], rgba_text[i + 2], rgba_text[i + 3]]
+    };
+    assert_rgb_near(px_text(4, 4), [0, 0, 179], 4, "glyph-only bare stage");
+    assert_rgb_near(px_text(32, 32), [209, 0, 0], 4, "glyph-only lit label");
     assert!(!gpu.is_lost());
 }

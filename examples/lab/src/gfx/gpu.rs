@@ -78,7 +78,48 @@ fn fs_blit(in: V) -> @location(0) vec4f {
     let c = textureLoad(src, vec2i(in.pos.xy), 0);
     return vec4f(from_srgb(c.rgb) * alpha.x, alpha.x);
 }
+
+struct MergeOut {
+    @location(0) add: vec4f,
+    @location(1) erase: vec4f,
+}
+
+// Merge one premultiplied lit run into its own bucket (SRC_OVER) while attenuating the opposing
+// bucket by (1 - run.a) (DST_OUT) so painter order and fractional coverage stay exact.
+@fragment
+fn fs_merge(in: V) -> MergeOut {
+    let c = textureLoad(src, vec2i(in.pos.xy), 0);
+    let a = clamp(c.a, 0.0, 1.0);
+    var o: MergeOut;
+    o.add = vec4f(c.rgb, a);
+    o.erase = vec4f(0.0, 0.0, 0.0, a);
+    return o;
+}
+
+// Recover straight non-glyph RGB from premultiplied visible base so rune-light's composite
+// (col * (1.0 - text.a) + text.rgb * tf) preserves exact painter-ordered weights.
+@fragment
+fn fs_unpremul(in: V) -> @location(0) vec4f {
+    let c = textureLoad(src, vec2i(in.pos.xy), 0);
+    if (c.a > 0.0001) {
+        return vec4f(clamp(c.rgb / c.a, vec3f(0.0), vec3f(65000.0)), 1.0);
+    }
+    return vec4f(0.0, 0.0, 0.0, 1.0);
+}
 "#;
+
+const DST_OUT: wgpu::BlendState = wgpu::BlendState {
+    color: wgpu::BlendComponent {
+        src_factor: wgpu::BlendFactor::Zero,
+        dst_factor: wgpu::BlendFactor::OneMinusSrcAlpha,
+        operation: wgpu::BlendOperation::Add,
+    },
+    alpha: wgpu::BlendComponent {
+        src_factor: wgpu::BlendFactor::Zero,
+        dst_factor: wgpu::BlendFactor::OneMinusSrcAlpha,
+        operation: wgpu::BlendOperation::Add,
+    },
+};
 
 pub(super) struct Fullscreen {
     pub(super) pipeline: wgpu::RenderPipeline,
@@ -86,6 +127,20 @@ pub(super) struct Fullscreen {
 }
 
 fn fullscreen(device: &wgpu::Device, module: &wgpu::ShaderModule, entry: &str, format: wgpu::TextureFormat, blend: Option<wgpu::BlendState>) -> Fullscreen {
+    fullscreen_targets(
+        device,
+        module,
+        entry,
+        &[Some(wgpu::ColorTargetState { format, blend, write_mask: wgpu::ColorWrites::ALL })],
+    )
+}
+
+fn fullscreen_targets(
+    device: &wgpu::Device,
+    module: &wgpu::ShaderModule,
+    entry: &str,
+    targets: &[Option<wgpu::ColorTargetState>],
+) -> Fullscreen {
     let bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
         label: Some(entry),
         entries: &[
@@ -119,7 +174,7 @@ fn fullscreen(device: &wgpu::Device, module: &wgpu::ShaderModule, entry: &str, f
             module,
             entry_point: Some(entry),
             compilation_options: Default::default(),
-            targets: &[Some(wgpu::ColorTargetState { format, blend, write_mask: wgpu::ColorWrites::ALL })],
+            targets,
         }),
         multiview_mask: None,
         cache: None,
@@ -202,15 +257,21 @@ pub(super) struct Res {
     pub(super) backdrop: Tex,
     pub(super) node: Tex,
     pub(super) base: Tex,
+    pub(super) base_vis: Tex,
     pub(super) text: Tex,
+    pub(super) run: Tex,
     pub(super) lit: Tex,
     pub(super) pyramid: MaskPyramid,
     pub(super) light: Option<LightRenderer>,
     pub(super) fx: FxRenderer,
     pub(super) resolve: Fullscreen,
     pub(super) blit: Fullscreen,
+    pub(super) merge: Fullscreen,
+    pub(super) unpremul: Fullscreen,
     pub(super) resolve_bg: wgpu::BindGroup,
     pub(super) blit_bg: wgpu::BindGroup,
+    pub(super) merge_bg: wgpu::BindGroup,
+    pub(super) unpremul_bg: wgpu::BindGroup,
     pub(super) blit_alpha: wgpu::Buffer,
     pub(super) timer: Option<Timer>,
 }
@@ -224,11 +285,31 @@ impl Res {
         let backdrop = tex(device, "lab backdrop", size, U::TEXTURE_BINDING | U::COPY_DST);
         let node = tex(device, "lab node layer", size, rt);
         let base = tex(device, "lab base", size, rt);
+        let base_vis = tex(device, "lab base vis", size, rt);
         let text = tex(device, "lab text", size, rt);
+        let run = tex(device, "lab lit run", size, rt);
         let lit = tex(device, "lab lit", size, rt);
         let module = device.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some("lab"), source: wgpu::ShaderSource::Wgsl(SHADERS.into()) });
         let resolve = fullscreen(device, &module, if format.is_srgb() { "fs_resolve_srgb" } else { "fs_resolve_unorm" }, format, None);
         let blit = fullscreen(device, &module, "fs_blit", HDR, Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING));
+        let merge = fullscreen_targets(
+            device,
+            &module,
+            "fs_merge",
+            &[
+                Some(wgpu::ColorTargetState {
+                    format: HDR,
+                    blend: Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING),
+                    write_mask: wgpu::ColorWrites::ALL,
+                }),
+                Some(wgpu::ColorTargetState {
+                    format: HDR,
+                    blend: Some(DST_OUT),
+                    write_mask: wgpu::ColorWrites::ALL,
+                }),
+            ],
+        );
+        let unpremul = fullscreen(device, &module, "fs_unpremul", HDR, None);
         let blit_alpha = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("lab blit alpha"),
             size: 16,
@@ -247,6 +328,8 @@ impl Res {
         };
         let resolve_bg = bind(&resolve, &scene.view);
         let blit_bg = bind(&blit, &lit.view);
+        let merge_bg = bind(&merge, &run.view);
+        let unpremul_bg = bind(&unpremul, &base_vis.view);
         Res {
             device_key,
             size,
@@ -264,12 +347,18 @@ impl Res {
             backdrop,
             node,
             base,
+            base_vis,
             text,
+            run,
             lit,
             resolve,
             blit,
+            merge,
+            unpremul,
             resolve_bg,
             blit_bg,
+            merge_bg,
+            unpremul_bg,
             blit_alpha,
         }
     }
@@ -277,6 +366,29 @@ impl Res {
 
 pub(super) fn pass<'e>(enc: &'e mut wgpu::CommandEncoder, view: &'e wgpu::TextureView, clear: Option<[f32; 4]>) -> wgpu::RenderPass<'e> {
     pass_ts(enc, view, clear, None)
+}
+
+pub(super) fn pass_merge<'e>(
+    enc: &'e mut wgpu::CommandEncoder,
+    add: &'e wgpu::TextureView,
+    erase: &'e wgpu::TextureView,
+) -> wgpu::RenderPass<'e> {
+    let attachment = |view: &'e wgpu::TextureView| {
+        Some(wgpu::RenderPassColorAttachment {
+            view,
+            depth_slice: None,
+            resolve_target: None,
+            ops: wgpu::Operations { load: wgpu::LoadOp::Load, store: wgpu::StoreOp::Store },
+        })
+    };
+    enc.begin_render_pass(&wgpu::RenderPassDescriptor {
+        label: Some("lab lit merge"),
+        color_attachments: &[attachment(add), attachment(erase)],
+        depth_stencil_attachment: None,
+        timestamp_writes: None,
+        occlusion_query_set: None,
+        multiview_mask: None,
+    })
 }
 
 pub(super) fn pass_ts<'e>(
