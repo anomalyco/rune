@@ -226,3 +226,64 @@ fn the_state_holds_the_sender_only_while_jobs_go_to_the_thread() {
     assert!(step(&mut state, Event::Sent).is_empty() && step(&mut state, Event::Wait).is_empty());
     assert!(matches!(state, State::Inline), "a panicked worker runs jobs inline for good");
 }
+
+#[test]
+fn android_priority_raises_toward_urgent_display_with_display_fallback_without_downgrade() {
+    // Default nice(0) raises to URGENT_DISPLAY (-8) on the first try.
+    let mut attempts = Vec::new();
+    let got = raise_android_priority(Some(0), |target| {
+        attempts.push(target);
+        true
+    });
+    assert_eq!(got, Some(ANDROID_PRIORITY_URGENT_DISPLAY));
+    assert_eq!(attempts, vec![ANDROID_PRIORITY_URGENT_DISPLAY]);
+
+    // When -8 is refused (EACCES/RLIMIT_NICE), falls back to DISPLAY (-4).
+    let mut attempts = Vec::new();
+    let got = raise_android_priority(Some(0), |target| {
+        attempts.push(target);
+        target == ANDROID_PRIORITY_DISPLAY
+    });
+    assert_eq!(got, Some(ANDROID_PRIORITY_DISPLAY));
+    assert_eq!(attempts, vec![ANDROID_PRIORITY_URGENT_DISPLAY, ANDROID_PRIORITY_DISPLAY]);
+
+    // When both fail (sandbox/EACCES), returns None cleanly without panicking.
+    let mut attempts = Vec::new();
+    let got = raise_android_priority(Some(10), |target| {
+        attempts.push(target);
+        false
+    });
+    assert_eq!(got, None);
+    assert_eq!(attempts, vec![ANDROID_PRIORITY_URGENT_DISPLAY, ANDROID_PRIORITY_DISPLAY]);
+
+    // Already at or above URGENT_DISPLAY (e.g. inherited TOP_APP_BOOST -10 or -8): never downgrade.
+    for inherited in [-10, ANDROID_PRIORITY_URGENT_DISPLAY] {
+        let mut attempts = Vec::new();
+        let got = raise_android_priority(Some(inherited), |target| {
+            attempts.push(target);
+            true
+        });
+        assert_eq!(got, None);
+        assert!(attempts.is_empty(), "must not downgrade inherited nice {inherited}");
+    }
+
+    // Already at -6 or DISPLAY (-4): tries -8, and if refused does not downgrade or repeat -4.
+    for inherited in [-6, ANDROID_PRIORITY_DISPLAY] {
+        let mut attempts = Vec::new();
+        let got = raise_android_priority(Some(inherited), |target| {
+            attempts.push(target);
+            false
+        });
+        assert_eq!(got, None);
+        assert_eq!(attempts, vec![ANDROID_PRIORITY_URGENT_DISPLAY]);
+    }
+
+    // Unknown current priority (getpriority failure) still attempts -8 then -4.
+    let mut attempts = Vec::new();
+    let got = raise_android_priority(None, |target| {
+        attempts.push(target);
+        target == ANDROID_PRIORITY_DISPLAY
+    });
+    assert_eq!(got, Some(ANDROID_PRIORITY_DISPLAY));
+    assert_eq!(attempts, vec![ANDROID_PRIORITY_URGENT_DISPLAY, ANDROID_PRIORITY_DISPLAY]);
+}

@@ -66,7 +66,7 @@ impl PresentWorker {
         let (jobs, inbox) = mpsc::channel::<Job>();
         let (finished, done) = mpsc::channel();
         let thread = std::thread::Builder::new().name("rune present".into()).spawn(move || {
-            #[cfg(target_os = "macos")]
+            #[cfg(any(target_os = "macos", target_os = "android"))]
             interactive();
             while let Ok(job) = inbox.recv() {
                 let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(job));
@@ -116,6 +116,61 @@ fn interactive() {
     }
     // SAFETY: sets the calling thread's own QoS class.
     unsafe { pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0) };
+}
+
+/// Android `Process.THREAD_PRIORITY_URGENT_DISPLAY` (`-8`) and `THREAD_PRIORITY_DISPLAY` (`-4`).
+#[cfg(any(target_os = "android", test))]
+const ANDROID_PRIORITY_URGENT_DISPLAY: i32 = -8;
+#[cfg(any(target_os = "android", test))]
+const ANDROID_PRIORITY_DISPLAY: i32 = -4;
+
+/// Raises an Android present worker thread's Linux nice value toward display priority without
+/// downgrading a thread that already inherited a higher priority (lower nice value, such as
+/// `THREAD_PRIORITY_TOP_APP_BOOST` at `-10`).
+///
+/// Tries `ANDROID_PRIORITY_URGENT_DISPLAY` (`-8`) first, then falls back to
+/// `ANDROID_PRIORITY_DISPLAY` (`-4`) if the kernel or `RLIMIT_NICE` refuses `-8` (`EACCES` /
+/// `EPERM`). Permission errors are ignored so worker startup never fails.
+#[cfg(any(target_os = "android", test))]
+fn raise_android_priority(
+    current: Option<i32>,
+    mut set_nice: impl FnMut(i32) -> bool,
+) -> Option<i32> {
+    for target in [ANDROID_PRIORITY_URGENT_DISPLAY, ANDROID_PRIORITY_DISPLAY] {
+        if current.is_some_and(|nice| nice <= target) {
+            return None;
+        }
+        if set_nice(target) {
+            return Some(target);
+        }
+    }
+    None
+}
+
+/// Presents keep pace with the display only at display-thread priority: without a boost,
+/// Android's EAS/CFS scheduler can place the periodic present worker on a LITTLE core or
+/// preempt it behind lower-priority work on 120 Hz big.LITTLE SoCs.
+#[cfg(target_os = "android")]
+#[allow(unsafe_code)]
+fn interactive() {
+    let current = {
+        // SAFETY: clears and reads the calling thread's own errno and Linux nice value
+        // (`PRIO_PROCESS` with `who = 0` targets the calling thread on Android/Linux).
+        unsafe {
+            *libc::__errno() = 0;
+            let nice = libc::getpriority(libc::PRIO_PROCESS, 0);
+            if nice == -1 && *libc::__errno() != 0 {
+                None
+            } else {
+                Some(nice)
+            }
+        }
+    };
+    let _ = raise_android_priority(current, |target| {
+        // SAFETY: updates only the calling thread's own nice value (`PRIO_PROCESS`, `who = 0`);
+        // permission errors (`EACCES` / `EPERM`) return non-zero and are ignored.
+        unsafe { libc::setpriority(libc::PRIO_PROCESS, 0, target) == 0 }
+    });
 }
 
 #[cfg(test)]
