@@ -228,12 +228,6 @@ impl Atlas {
         self.clock
     }
 
-    /// Copies `quad`'s grayscale coverage mask (`w × h` bytes, `0..=255`, row-major) into `out`.
-    ///
-    /// Works for CPU-uploaded alpha and LCD masks (averaging 3-subpixel LCD masks to grayscale
-    /// coverage per pixel) as well as GPU-filled Windfoil masks (`Residency::Pending` /
-    /// `Residency::Filled`) and direct outline quads.
-    #[doc(hidden)]
     pub(crate) fn outline_fill_for_quad(&self, quad: &GlyphQuad) -> Option<(Fill, [u32; 2], u32, u32, bool, u32, usize)> {
         if quad.color != 0 {
             return None;
@@ -273,6 +267,15 @@ impl Atlas {
         Some((fill, [u32::from(g.x), u32::from(g.y)], u32::from(g.w), u32::from(g.h), g.lcd, w, need))
     }
 
+    /// Copies `quad`'s grayscale coverage mask (`w × h` bytes, `0..=255`, row-major) into `out`.
+    ///
+    /// Works for CPU-uploaded alpha and LCD masks (averaging 3-subpixel LCD masks to grayscale
+    /// coverage per pixel) as well as GPU-filled Windfoil masks (`Residency::Pending` /
+    /// `Residency::Filled`) and direct outline quads while their outline texels are retained on
+    /// the CPU. Returns `None` for outline quads whose texels were dropped in
+    /// [`crate::outline::OutlineBacking::Gpu`] (call [`crate::TextSystem::copy_glyph_mask`] to
+    /// re-extract on demand).
+    #[doc(hidden)]
     pub fn copy_glyph_mask(&self, quad: &GlyphQuad, out: &mut Vec<u8>) -> Option<(u32, u32)> {
         if quad.color != 0 {
             return None;

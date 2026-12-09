@@ -510,7 +510,7 @@ impl Renderer {
         viewport: (u32, u32),
     ) {
         // Preserve UI baseline when a Compositor::partial_frames() passes the exact expected UI slice.
-        let _ = self.prepare_inner(device, queue, atlas, instances, viewport, false, false);
+        let _ = self.prepare_inner(device, queue, atlas, instances, viewport, false, false, false);
     }
 
     /// The default UI pass draws the root into one known target. Its float intermediate layers
@@ -518,16 +518,26 @@ impl Renderer {
     pub(crate) fn prepare_ui(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, atlas: &mut Atlas,
         instances: &[Instance], viewport: (u32, u32)) {
         let bytes = self.srgb_blend && matches!(self.format, wgpu::TextureFormat::Bgra8Unorm | wgpu::TextureFormat::Rgba8Unorm);
-        let _ = self.prepare_inner(device, queue, atlas, instances, viewport, bytes, true);
+        let _ = self.prepare_inner(device, queue, atlas, instances, viewport, bytes, true, false);
+    }
+
+    /// Like [`Self::prepare_ui`], keeping CPU glyph-page and outline shadows while a CPU painter
+    /// still shares the atlas during Windows CPU-to-GPU handover before commit.
+    #[cfg(target_os = "windows")]
+    pub(crate) fn prepare_ui_retaining_cpu(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, atlas: &mut Atlas,
+        instances: &[Instance], viewport: (u32, u32)) {
+        let bytes = self.srgb_blend && matches!(self.format, wgpu::TextureFormat::Bgra8Unorm | wgpu::TextureFormat::Rgba8Unorm);
+        let _ = self.prepare_inner(device, queue, atlas, instances, viewport, bytes, true, true);
     }
 
     pub(super) fn prepare_with_precision(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, atlas: &mut Atlas,
         instances: &[Instance], viewport: (u32, u32), byte_source: bool) -> bool {
-        self.prepare_inner(device, queue, atlas, instances, viewport, byte_source, false)
+        self.prepare_inner(device, queue, atlas, instances, viewport, byte_source, false, false)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn prepare_inner(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, atlas: &mut Atlas,
-        instances: &[Instance], viewport: (u32, u32), byte_source: bool, is_ui: bool) -> bool {
+        instances: &[Instance], viewport: (u32, u32), byte_source: bool, is_ui: bool, retain_cpu: bool) -> bool {
         // The pinned pipelines (`variant::start_pinned`): asked for at the first prepare, taken once their thread has them.
         if self.pinned.is_none() && self.pinned_building.is_none() { self.start_pinned(device); }
         self.take_pinned();
@@ -605,10 +615,11 @@ impl Renderer {
             }
             Self::upload_atlas_page(&staging, &self.atlas_pages[index].0, atlas, index + 1, created, &mut self.uploads.atlas_rect);
         }
-        atlas.release_cpu_pages();
+        if !retain_cpu { atlas.release_cpu_pages(); }
         if glyph_dropped_or_replaced { self.layers.prune_stale_glyph_bindings(); }
         self.upload_outlines(device, &staging, atlas);
         self.fill_atlas(device, queue, &staging, atlas);
+        Self::release_cpu_outlines(atlas, retain_cpu);
         glyph_atlas_stage.end();
         if self.instances.ensure(device, instances.len()) {
             self.uploads.forget_instances();

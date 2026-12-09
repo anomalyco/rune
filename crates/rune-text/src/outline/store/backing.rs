@@ -88,12 +88,13 @@ impl OutlineStore {
                     } else {
                         start.max(self.texel_base)
                     };
-                    let hi = raw_end.min(self.used).min(avail_end);
-                    if hi > start.max(lo) {
+                    let hi = self.used.min(avail_end);
+                    let dirty_hi = raw_end.min(hi);
+                    if dirty_hi > start.max(lo) {
                         let tail = self.texels[lo - self.texel_base..hi - self.texel_base].to_vec();
                         self.texels = tail;
                         self.texel_base = lo;
-                        self.dirty_texels = Some((start.max(lo), hi));
+                        self.dirty_texels = Some((start.max(lo), dirty_hi));
                     } else {
                         self.texels = Vec::new();
                         self.texel_base = self.used;
@@ -150,7 +151,7 @@ impl OutlineStore {
     #[doc(hidden)]
     pub fn drain_dirty_rects(&mut self, mut upload: impl FnMut(u32, u32, u32, u32, &[u8])) {
         let Some((start, raw_end)) = self.dirty_texels.take() else {
-            if self.backing == OutlineBacking::Gpu && !self.texels.is_empty() {
+            if self.backing == OutlineBacking::Gpu && self.texels.capacity() > 0 {
                 self.texels = Vec::new();
                 self.texel_base = self.used;
                 self.sync_gauge();
@@ -197,7 +198,6 @@ impl OutlineStore {
     #[doc(hidden)]
     pub fn take_dirty(&mut self) -> Option<(u32, &[u8])> {
         if self.texel_base != 0 {
-            self.dirty_texels = None;
             return None;
         }
         let (start, raw_end) = self.dirty_texels.take()?;

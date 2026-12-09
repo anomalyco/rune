@@ -536,7 +536,13 @@ impl OutlineStore {
     /// A store holding `texels` (a recording's `used_texels`) and nothing else.
     #[doc(hidden)]
     pub fn from_texels(texels: Vec<[u32; 4]>) -> OutlineStore {
-        let mut store = OutlineStore { used: texels.len(), texels, ..OutlineStore::default() };
+        let len = texels.len();
+        let mut store = OutlineStore {
+            used: len,
+            dirty_texels: (len > 0).then_some((0, len)),
+            texels,
+            ..OutlineStore::default()
+        };
         store.sync_gauge();
         store
     }

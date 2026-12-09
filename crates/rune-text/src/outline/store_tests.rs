@@ -536,3 +536,25 @@ fn gpu_backing_reextracts_on_demand_for_copy_glyph_mask_and_mask_cache() {
     assert!(!gpu_ts.atlas.outlines.has_records());
     assert!(!gpu_ts.atlas.has_pending_fills());
 }
+#[test]
+fn from_texels_preserves_unuploaded_data_on_gpu_switch_and_take_dirty_keeps_gpu_pending() {
+    // 1. Fresh `from_texels` followed immediately by `set_backing(Gpu)` must preserve all texels
+    // until `drain_dirty_rects` actually consumes them.
+    let mut store = OutlineStore::from_texels(vec![[0, 0, 0, 0], [1, 2, 3, 4], [5, 6, 7, 8]]);
+    assert!(!store.set_backing(OutlineBacking::Gpu));
+    assert!(store.has_full_cpu_texels());
+    let mut uploaded = Vec::new();
+    store.drain_dirty_rects(|x, y, w, h, b| uploaded.push((x, y, w, h, b.len())));
+    assert_eq!(uploaded, vec![(0, 0, 3, 1, 3 * 16)]);
+    assert_eq!(store.cpu_texel_bytes(), 0);
+    assert_eq!(store.gpu_uploaded_texels(), 3);
+
+    // 2. `take_dirty()` in Gpu mode after drop (`texel_base > 0`) must return None WITHOUT wiping
+    // pending `dirty_texels` needed by `drain_dirty_rects`.
+    let Found::Outline(_) = store.glyph(key(77), || Some(built_dummy(77))) else { panic!() };
+    assert!(store.take_dirty().is_none());
+    uploaded.clear();
+    store.drain_dirty_rects(|x, y, w, h, b| uploaded.push((x, y, w, h, b.len())));
+    assert_eq!(uploaded, vec![(3, 0, 4, 1, 4 * 16)]);
+    assert_eq!(store.cpu_texel_bytes(), 0);
+}

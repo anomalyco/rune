@@ -762,3 +762,39 @@ fn copy_texture_rows_preserves_fifo_order_between_staged_writes() {
     assert_eq!(&got[512..768], &row2[..]);
     assert_eq!(&got[768..1024], &[0u8; 256]);
 }
+
+#[test]
+fn copy_only_record_clears_busy_and_tracks_dropped_encoder_loss() {
+    let Some((device, queue)) = gpu() else { return };
+    let make_copyable = |h: u32| {
+        device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("copy-only staging test"),
+            size: wgpu::Extent3d { width: 64, height: h, depth_or_array_layers: 1 },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba8Unorm,
+            usage: wgpu::TextureUsages::COPY_DST | wgpu::TextureUsages::COPY_SRC,
+            view_formats: &[],
+        })
+    };
+    let old = make_copyable(2);
+    let grown = make_copyable(4);
+    let st = Staging::new(&device, &queue);
+    st.copy_texture_rows(&old, &grown, 2);
+    assert!(st.busy());
+
+    let before_lost = st.lost();
+    {
+        let mut enc = device.create_command_encoder(&Default::default());
+        st.record(&mut enc);
+        assert!(!st.busy(), "copy-only record must clear busy once pending is drained");
+        // Drop encoder without submitting: LostGuard must increment `lost()`.
+    }
+    assert_eq!(st.lost(), before_lost + 1, "dropped unsubmitted copy-only record must increment lost()");
+
+    // Verify flush() with empty pending & active clears a stale busy flag safely.
+    let mut enc = device.create_command_encoder(&Default::default());
+    st.flush(&mut enc);
+    assert!(!st.busy());
+}

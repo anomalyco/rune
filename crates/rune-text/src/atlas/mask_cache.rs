@@ -547,7 +547,16 @@ impl TextSystem {
                 }
             }
             let records = self.atlas.outlines.collect_keys_for_records(&wanted);
-            (None, Some(OutlineRebuild { records, hints, coords: self.outline_coords.clone() }))
+            let mut coords = FxHashMap::default();
+            for key in records.values() {
+                let ck = (key.font, key.index, key.coords);
+                if !coords.contains_key(&ck)
+                    && let Some(c) = self.outline_coords.get(&ck)
+                {
+                    coords.insert(ck, c.clone());
+                }
+            }
+            (None, Some(OutlineRebuild { records, hints, coords }))
         };
         let fonts = self.masks.fonts.iter().map(|(&id, (blob, hash))| (id, (blob.clone(), *hash))).collect();
         Snapshot { stamp, items, icons, fills, store, rebuild, fonts, earlier: self.masks.offered.clone() }
@@ -570,7 +579,7 @@ enum Item {
 struct OutlineRebuild {
     records: FxHashMap<u32, outline::Key>,
     hints: FxHashMap<u32, [u32; 11]>,
-    coords: FxHashMap<u64, Box<[i16]>>,
+    coords: FxHashMap<(u64, u32, u64), Box<[i16]>>,
 }
 
 /// A write's inputs, owned, for its thread.
@@ -589,6 +598,9 @@ impl Snapshot {
     /// The cache's bytes: the masks in use (the GPU's filled again here), then earlier ones not
     /// among them, until [`BUDGET`].
     fn encode(mut self) -> Vec<u8> {
+        let mut filled: Vec<Vec<u8>> = vec![Vec::new(); self.fills.len()];
+        let mut active_indices: Option<Vec<usize>> = None;
+        let mut active_fills: Vec<QueuedFill> = Vec::new();
         if self.store.is_none()
             && let Some(rebuild) = self.rebuild.take()
         {
@@ -604,7 +616,10 @@ impl Snapshot {
             for (old_rec, key) in rebuild.records {
                 let Some((blob, _)) = self.fonts.get(&key.font) else { continue };
                 let Ok(font_ref) = skrifa::FontRef::from_index(blob.as_ref(), key.index) else { continue };
-                let coords: &[i16] = rebuild.coords.get(&key.coords).map_or(&[], |c| c.as_ref());
+                let coords: &[i16] = rebuild
+                    .coords
+                    .get(&(key.font, key.index, key.coords))
+                    .map_or(&[], |c| c.as_ref());
                 let hinting = outline::Hinting::from_key(key.hinted);
                 if let outline::Found::Outline(g) = local.glyph(key, || {
                     outline::extract(&font_ref, key.font, key.index, coords, key.glyph as u16, key.skew, hinting)
@@ -612,18 +627,30 @@ impl Snapshot {
                     rec_map.insert(old_rec, g.record);
                 }
             }
-            for q in &mut self.fills {
-                q.fill.record = rec_map.get(&q.fill.record).copied().unwrap_or(0);
-                q.fill.hint = if q.fill.hint != 0 { hint_map.get(&q.fill.hint).copied().unwrap_or(0) } else { 0 };
+            let mut idx_map = Vec::with_capacity(self.fills.len());
+            for (orig_idx, q) in self.fills.iter().enumerate() {
+                let Some(&record) = rec_map.get(&q.fill.record) else { continue };
+                let hint = if q.fill.hint == 0 {
+                    0
+                } else {
+                    let Some(&h) = hint_map.get(&q.fill.hint) else { continue };
+                    h
+                };
+                idx_map.push(orig_idx);
+                active_fills.push(QueuedFill { rect: q.rect, fill: crate::atlas::fill::Fill { record, hint, ..q.fill } });
             }
+            active_indices = Some(idx_map);
             self.store = Some(local);
         }
-        let mut filled: Vec<Vec<u8>> = vec![Vec::new(); self.fills.len()];
         if let Some(store) = &self.store {
-            for group in outline::share_rows(&self.fills) {
+            let fills_slice: &[QueuedFill] = if active_indices.is_some() { &active_fills } else { &self.fills };
+            for group in outline::share_rows(fills_slice) {
                 let mut outs: Vec<Vec<u8>> = group.iter().map(|_| Vec::new()).collect();
-                outline::fill_shared::<outline::F4>(store, &self.fills, &group, &mut outs, None);
-                for (&i, bytes) in group.iter().zip(outs) { filled[i as usize] = bytes; }
+                outline::fill_shared::<outline::F4>(store, fills_slice, &group, &mut outs, None);
+                for (&i, bytes) in group.iter().zip(outs) {
+                    let dst = active_indices.as_ref().map_or(i as usize, |m| m[i as usize]);
+                    filled[dst] = bytes;
+                }
             }
         }
         let font = |id: u64| self.fonts.get(&id).map(|(blob, hash)| hash.unwrap_or_else(|| font_identity(blob.as_ref())));

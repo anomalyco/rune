@@ -308,7 +308,7 @@ impl Host {
             renderer.set_element_shaders(rt.element_shaders());
             renderer.set_layer_masks(rt.layer_masks());
             renderer.set_layer_motion_blurs(rt.layer_motion_blurs());
-            renderer.prepare_ui(&gpu.device, &gpu.queue, &mut rt.text.atlas, &rt.instances, size);
+            renderer.prepare_ui_retaining_cpu(&gpu.device, &gpu.queue, &mut rt.text.atlas, &rt.instances, size);
             renderer.draw(&mut enc, &view, rt.clear_color());
         }
         // Keep `resident_caches` empty while `HandingOver` so a subsequent CPU redraw never sees

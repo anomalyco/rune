@@ -340,6 +340,7 @@ impl Staging {
         if !busy && !self.oversized_active.load(Ordering::Acquire) { return; }
         let mut s = self.lock();
         if s.pending.is_empty() && s.active.is_empty() {
+            self.busy.store(false, Ordering::Release);
             s.step_oversized(self, oversized::Event::Flush { had_oversized: false });
             return;
         }
@@ -355,7 +356,13 @@ impl Staging {
         if !self.busy() { return; }
         let mut s = self.lock();
         if s.pending.is_empty() { return; }
+        let copy_only = s.active.is_empty();
         s.copy(encoder);
+        if copy_only {
+            let mut guard = LostGuard { ran: false, lost: self.lost.clone() };
+            encoder.on_submitted_work_done(move || guard.complete());
+            self.busy.store(false, Ordering::Release);
+        }
         s.stats.flushes += 1;
     }
 

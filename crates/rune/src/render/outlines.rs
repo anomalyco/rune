@@ -13,8 +13,19 @@ mod texture_limit_tests;
 /// Rows the texture starts with (256 KB).
 pub(super) const MIN_ROWS: u32 = 16;
 
+/// On non-Apple targets (`DX12`, `Vulkan`, `WebGPU`, `GL`), outline textures already live in
+/// GPU-private memory, so enabling `COPY_SRC` lets growth copy existing rows GPU-to-GPU and drop
+/// the retained CPU texel shadow (`OutlineBacking::Gpu`). On Apple Silicon native Metal, omitting
+/// `COPY_SRC` keeps `outline_texture` in `MTLStorageMode::Shared` for zero-blit `replaceRegion`.
+const GPU_OUTLINE_BACKING: bool = !cfg!(target_vendor = "apple");
+
 impl Renderer {
     pub(super) fn outline_texture(device: &wgpu::Device, rows: u32) -> wgpu::Texture {
+        let usage = if GPU_OUTLINE_BACKING {
+            wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST | wgpu::TextureUsages::COPY_SRC
+        } else {
+            wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST
+        };
         device.create_texture(&wgpu::TextureDescriptor {
             label: Some("glyph outlines"),
             size: wgpu::Extent3d { width: crate::text::outline::WIDTH, height: rows, depth_or_array_layers: 1 },
@@ -22,9 +33,7 @@ impl Renderer {
             sample_count: 1,
             dimension: wgpu::TextureDimension::D2,
             format: wgpu::TextureFormat::Rgba32Uint,
-            // `COPY_SRC` enables GPU-to-GPU row copies on texture growth so `OutlineStore` can
-            // drop its retained CPU texel shadow after upload (`OutlineBacking::Gpu`).
-            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST | wgpu::TextureUsages::COPY_SRC,
+            usage,
             view_formats: &[],
         })
     }
@@ -55,8 +64,18 @@ impl Renderer {
         store.drain_dirty_rects(|x, y, w, h, bytes| {
             staging.write_texture_rect(outlines, x, y, w, h, bytes);
         });
-        if store.backing() == crate::text::OutlineBacking::Cpu && store.has_records() {
-            store.set_backing(crate::text::OutlineBacking::Gpu);
+    }
+
+    /// Transitions `OutlineStore` to [`crate::text::OutlineBacking::Gpu`] after `fill_atlas` has
+    /// finished consuming CPU texels (e.g. `RUNE_FILL_RECORD`), dropping the CPU shadow to `0 B`.
+    pub(super) fn release_cpu_outlines(atlas: &mut Atlas, retain_cpu: bool) {
+        if GPU_OUTLINE_BACKING
+            && !retain_cpu
+            && !crate::text::fill_bench::is_recording()
+            && atlas.outlines.backing() == crate::text::OutlineBacking::Cpu
+            && atlas.outlines.has_records()
+        {
+            atlas.outlines.set_backing(crate::text::OutlineBacking::Gpu);
         }
     }
 

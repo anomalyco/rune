@@ -573,9 +573,10 @@ pub struct TextSystem {
     paths: outline::Paths,
     /// What each face (font, index) is, for drawing it from outlines.
     face_kinds: FxHashMap<(u64, u32), windfoil::FaceKind>,
-    /// Variation coordinates (`coords_key -> coords`) recorded for outlined glyphs so rare CPU
-    /// readers can re-extract a single glyph on demand after `OutlineBacking::Gpu` drops CPU texels.
-    outline_coords: FxHashMap<u64, Box<[i16]>>,
+    /// Variation coordinates (`(font_id, face_index, coords_key) -> coords`) recorded for outlined
+    /// glyphs so rare CPU readers can re-extract a single glyph on demand after `OutlineBacking::Gpu`
+    /// drops CPU texels without cross-face hash aliasing.
+    outline_coords: FxHashMap<(u64, u32, u64), Box<[i16]>>,
     /// Masks kept across launches (`mask_cache`).
     masks: mask_cache::Masks,
     /// Monotonic per-instance identifier for scoping lent `font_epoch()` values.

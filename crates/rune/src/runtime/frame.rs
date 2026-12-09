@@ -124,6 +124,16 @@ impl RuntimeCore {
         self.commit.dirty = true;
     }
 
+    /// Invalidates the text atlas for a recreated renderer/surface, also invalidating cached
+    /// runtime instances when GPU-backed outlines had to reset.
+    pub(crate) fn invalidate_text_atlas(&mut self) {
+        let outlines_before = self.text.atlas.outlines.generation();
+        self.text.atlas.invalidate();
+        if self.text.atlas.outlines.generation() != outlines_before {
+            self.invalidate();
+        }
+    }
+
     /// Lands every track before the next frame: growth, reveals and follow-the-end (guarantee 8,
     /// for returning to a session).
     pub fn settle_all(&mut self) {

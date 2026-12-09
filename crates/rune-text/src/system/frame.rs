@@ -74,6 +74,7 @@ impl TextSystem {
         self.sync_color_gauge();
         self.color_icons.release_images();
         self.animated_icons.release_slots();
+        self.outline_coords.clear();
     }
 
     /// [`Self::begin_frame`] keeping the pages in `pinned_mask`. Returns when the window should

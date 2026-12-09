@@ -303,3 +303,36 @@ fn mask_snapshot_rebuilds_windfoil_fills_after_gpu_outline_drop() {
         );
     }
 }
+#[test]
+fn mask_snapshot_skips_unmapped_record_or_hint_instead_of_writing_blank_masks() {
+    let mut ts = TextSystem::default();
+    ts.set_font_smoothing(FontSmoothing::WindfoilChromium);
+    ts.atlas.outlines.set_support(outline::Support::Drawn);
+    let style = TextStyle::new(15.0, 400.0);
+    let layout = ts.layout_rich("AB", &[], style, 1.0, None);
+    let mut quads = Vec::new();
+    ts.glyphs_for_layout(&layout, 1.0, [0.0, 0.0], true, &mut quads);
+    ts.atlas.outlines.drain_dirty_rects(|_, _, _, _, _| {});
+    ts.atlas.outlines.set_backing(outline::OutlineBacking::Gpu);
+
+    // Snapshot with missing record metadata: every fill whose record fails to remap must be
+    // omitted rather than written as an all-zero mask.
+    let mut snap_missing_rec = ts.mask_snapshot(88);
+    if let Some(ref mut rb) = snap_missing_rec.rebuild {
+        rb.records.clear();
+    }
+    let decoded_rec = decode(&snap_missing_rec.encode(), Some(88)).expect("valid cache");
+    assert!(decoded_rec.entries.is_empty(), "unmapped record fills must be skipped, not written blank");
+
+    // Snapshot where every fill expects a non-zero hint that is missing from `rebuild.hints`:
+    // those fills must also be skipped rather than silently falling back to hint = 0.
+    let mut snap_missing_hint = ts.mask_snapshot(89);
+    for q in &mut snap_missing_hint.fills {
+        q.fill.hint = 9999;
+    }
+    if let Some(ref mut rb) = snap_missing_hint.rebuild {
+        rb.hints.clear();
+    }
+    let decoded_hint = decode(&snap_missing_hint.encode(), Some(89)).expect("valid cache");
+    assert!(decoded_hint.entries.is_empty(), "unmapped non-zero hint fills must be skipped");
+}

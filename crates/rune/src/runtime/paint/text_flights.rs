@@ -20,8 +20,10 @@ impl state::PaintState {
     ) -> bool {
         let srgb = self.srgb_blend;
         let viewport = [0.0, 0.0, viewport.0, viewport.1];
-        flights.retain(|f| nodes.iter().any(|n| f.lands(&n.path, n.key.as_deref())
-            && !matches!(scene.phase(n.id), Some(PresencePhase::Exiting { .. }))));
+        let outlines_gen = text.atlas.outlines.generation();
+        flights.retain(|f| f.outline_generation == outlines_gen
+            && nodes.iter().any(|n| f.lands(&n.path, n.key.as_deref())
+                && !matches!(scene.phase(n.id), Some(PresencePhase::Exiting { .. }))));
         let mut done = Vec::new();
         for (fi, f) in flights.iter_mut().enumerate() {
             let Some((i, n)) = nodes.iter().enumerate().find(|(_, n)| f.lands(&n.path, n.key.as_deref())) else { continue };
