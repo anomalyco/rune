@@ -1,5 +1,17 @@
 use super::*;
 
+mod classify;
+mod glyph_pack;
+#[cfg(test)]
+mod glyph_pack_tests;
+
+pub(in crate::render) use glyph_pack::GlyphPackRecorder;
+pub use glyph_pack::{
+    COMPACT_GLYPH_BYTES, COMPACT_MAX_STYLES, COMPACT_STYLE_ENTRY_BYTES,
+    GLYPH_PACK_SAVED_BYTES_PER_GLYPH, GlyphPackReasonBucket, GlyphPackRejectReasons,
+    GlyphPackStats, LogicalGlyphStats, WIDE_INSTANCE_BYTES, classify_logical_instances,
+};
+
 impl Renderer {
     /// Draws uploaded instances `range` into a pass whose target has `format` (the renderer's
     /// own, or one added with `add_format`). Call `encode_layers` before opening the pass.
@@ -271,16 +283,26 @@ impl Renderer {
         let force_split = false;
         #[cfg(feature = "frame-profile")]
         let force_split = pinned_forced() == Some(true);
+        let mut local_glyph_pack = self.uploads.glyph_pack.is_enabled().then(GlyphPackStats::new);
+        let shadow_instances = local_glyph_pack.is_some().then(|| self.uploads.shadow_instances()).flatten();
+        let eligible_window_pass = pinned_enabled && target.is_none() && self.vertex_entry == "vs";
         let mut bound: Option<&wgpu::RenderPipeline> = None;
         let mut bound_group: Option<BatchBind> = None;
         let mut vertex_bound = false;
         let start = self.image_batches.partition_point(|(batch, _)| batch.end <= range.start);
         for (batch, bind_kind) in self.image_batches[start..].iter().take_while(|(batch, _)| batch.start < range.end) {
             let span = batch.start.max(range.start)..batch.end.min(range.end);
+            let expected_page = match *bind_kind {
+                BatchBind::Image(_) => 0,
+                BatchBind::Glyph(page) => (page + 1) as u32,
+            };
             let mut draw_vis = |vis: std::ops::Range<u32>| {
                 if !vertex_bound {
                     pass.set_vertex_buffer(0, self.instances.slice(..));
                     vertex_bound = true;
+                    if let Some(stats) = &mut local_glyph_pack {
+                        stats.vertex_buffer_binds += 1;
+                    }
                 }
                 if bound_group != Some(*bind_kind) {
                     let bind = match (*bind_kind, target) {
@@ -301,13 +323,14 @@ impl Renderer {
                     };
                     pass.set_bind_group(0, bind, &[]);
                     bound_group = Some(*bind_kind);
+                    if let Some(stats) = &mut local_glyph_pack {
+                        stats.bind_group_binds += 1;
+                    }
                 }
-                #[cfg(feature = "frame-profile")]
                 let span_len = vis.end - vis.start;
                 // A span whose pipelines alternate (a chip behind each token, a terminal's cell backgrounds
                 // between its glyphs) draws in one call with `frame_pipeline`: a draw and a pipeline switch
                 // per run cost more than the smaller shader saves.
-                #[cfg_attr(not(feature = "frame-profile"), allow(unused_variables))]
                 let is_split = emit_span_draws(&self.kinds, vis, pinned_ready, is_lcd_pass, force_split, |run, slot| {
                     let pipeline = match (pinned_slice, slot) {
                         (None, _) => frame_pipeline,
@@ -323,9 +346,34 @@ impl Renderer {
                     if !bound.is_some_and(|b| std::ptr::eq(b, pipeline)) {
                         pass.set_pipeline(pipeline);
                         bound = Some(pipeline);
+                        if let Some(stats) = &mut local_glyph_pack {
+                            stats.pipeline_binds += 1;
+                        }
+                    }
+                    if let Some(stats) = &mut local_glyph_pack {
+                        if let Some(instances) = shadow_instances {
+                            stats.record_emitted_draw(
+                                instances,
+                                run.clone(),
+                                slot,
+                                eligible_window_pass,
+                                expected_page,
+                            );
+                        } else {
+                            stats.record_shadow_absent_draw(&self.kinds, run.clone());
+                        }
                     }
                     pass.draw(0..4, run);
                 });
+                if let Some(stats) = &mut local_glyph_pack
+                    && span_len > 0
+                {
+                    if is_split {
+                        stats.split_spans += 1;
+                    } else {
+                        stats.unsplit_spans += 1;
+                    }
+                }
                 #[cfg(feature = "frame-profile")]
                 PINNED_DRAWN[usize::from(is_split)].fetch_add(u64::from(span_len), std::sync::atomic::Ordering::Relaxed);
             };
@@ -335,6 +383,39 @@ impl Renderer {
                 draw_vis(span);
             }
         }
+        if let Some(stats) = local_glyph_pack
+            && stats.emitted_draws > 0
+        {
+            self.uploads.glyph_pack.merge(&stats);
+            #[cfg(feature = "frame-profile")]
+            super::record_glyph_pack_report(&stats);
+        }
+    }
+
+    /// Enables or disables emitted-draw and upload telemetry for the compact gray-glyph
+    /// (`128 B → 24 B`) measurement gate. Off by default in ordinary builds (zero per-glyph work).
+    pub fn set_glyph_pack_telemetry(&self, enabled: bool) {
+        self.uploads.glyph_pack.set_enabled(enabled);
+    }
+
+    /// Whether compact gray-glyph telemetry is currently enabled on this renderer.
+    pub fn glyph_pack_telemetry_enabled(&self) -> bool {
+        self.uploads.glyph_pack.is_enabled()
+    }
+
+    /// Returns a snapshot of accumulated compact gray-glyph telemetry without resetting counters.
+    pub fn glyph_pack_stats(&self) -> GlyphPackStats {
+        self.uploads.glyph_pack.snapshot()
+    }
+
+    /// Returns accumulated compact gray-glyph telemetry and resets counters to zero.
+    pub fn take_glyph_pack_stats(&self) -> GlyphPackStats {
+        self.uploads.glyph_pack.take()
+    }
+
+    /// Resets accumulated compact gray-glyph telemetry counters without changing the enabled state.
+    pub fn reset_glyph_pack_stats(&self) {
+        self.uploads.glyph_pack.reset();
     }
 
     /// The format of the target the renderer was built for (`draw_range` with this format).

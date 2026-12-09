@@ -1,0 +1,1 @@
+- `render`: add opt-in emitted-draw and upload eligibility telemetry (`GlyphPackStats`, `Renderer::set_glyph_pack_telemetry`, and `RUNE_GLYPH_PACK_STATS` under `frame-profile`) to measure whole-draw vs mixed-draw eligibility, rejection reason buckets, and `128 B` vs hypothetical `24 B` gray-glyph upload bytes with zero visual, shader, or disabled-path overhead.
