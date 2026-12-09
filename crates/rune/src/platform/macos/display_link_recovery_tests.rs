@@ -238,6 +238,10 @@ fn display_link_native_source_detaches_callback_observes_wake_and_avoids_instant
         link_src.contains("detach_cv_link(&link)"),
         "display_link.rs must stop and detach CVDisplayLink unconditionally before release"
     );
+    assert!(
+        link_src.contains("ca.invalidate()"),
+        "display_link.rs must invalidate unified CADisplayLink unconditionally before release"
+    );
     for notice in [
         "NSWorkspaceScreensDidSleepNotification",
         "NSWorkspaceWillSleepNotification",
