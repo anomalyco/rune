@@ -172,6 +172,55 @@ impl RuntimeCore {
         ]
     }
 
+    /// Whether a `single_line` text input's horizontal clip (`[x0, x1]`) either leaves `clip`
+    /// unchanged or keeps all conservative text and placeholder ink strictly clear of the
+    /// ancestor rounded `mask`'s corners.
+    pub(in crate::runtime) fn single_line_clear_of_rounded(
+        &self,
+        i: usize,
+        (r, r_exact): ([f32; 4], [f32; 4]),
+        sc: f32,
+        clip: [f32; 4],
+        (mask, radii): ([f32; 4], [f32; 4]),
+    ) -> bool {
+        let s = self.env.scale;
+        let n = &self.tree.nodes[i];
+        let (Some(spec), Some(inp)) = (&n.text, &n.input) else {
+            return true;
+        };
+        if n.text_layout.is_none() {
+            return true;
+        }
+        if inp.geometry.is_some() {
+            return false;
+        }
+        let ins = n.inset.map(|v| v * sc * s);
+        let (rx0, rx1) = (r[0] + ins[0], r[2] - ins[2]);
+        if rx0 <= clip[0] && rx1 >= clip[2] {
+            return true;
+        }
+        let x0 = rx0.min(r_exact[0] + ins[0]);
+        let x1 = rx1.max(r_exact[2] - ins[2]);
+        let tc = [clip[0].max(x0), clip[1], clip[2].min(x1), clip[3]];
+        if tc[2] <= tc[0] || tc[3] <= tc[1] {
+            return true;
+        }
+        let mut ink = self.text_ink_bounds(i, (r, r_exact), sc, tc);
+        if inp.edit.text.is_empty() && inp.edit.preedit().is_none() && !inp.placeholder.is_empty() {
+            let pl_style = inp.placeholder_style.unwrap_or(spec.style);
+            let pl_vgap = crate::runtime::commit::text_layout::placeholder_vgap(spec, s) * sc;
+            let pl_h = pl_style.line_px().max(pl_style.size * 1.5) * s * sc;
+            let pl_pad = 2.0_f32.max(0.25 * pl_style.size * s * sc) + spec.paint_bleed_pt() * s * sc;
+            let y0 = r[1].min(r_exact[1]) + ins[1];
+            let y1 = r[3].max(r_exact[3]) - ins[3];
+            let oy_a = text_y(spec, r[1] + ins[1], r[3] - ins[3], pl_h) + pl_vgap;
+            let oy_b = text_y(spec, r_exact[1] + ins[1], r_exact[3] - ins[3], pl_h) + pl_vgap;
+            ink[1] = ink[1].min(y0.min(oy_a.min(oy_b)) - pl_pad).max(tc[1]);
+            ink[3] = ink[3].max(y1.max(oy_a.max(oy_b) + pl_h) + pl_pad).min(tc[3]);
+        }
+        inside_rounded(ink, mask, radii)
+    }
+
     /// Text-only clipping leaves the box's fill/border and descendants untouched, while clipping
     /// and fading every primitive emitted by the text leaf itself (glyphs, selection highlights,
     /// marks, decorations, inline images/icons, and carets).
@@ -240,4 +289,163 @@ pub(super) fn band_line_range(layout: &parley::Layout<crate::text::Ink>, band: &
         a
     };
     (lo, hi)
+}
+
+#[inline(always)]
+fn corner_deltas(rect: [f32; 4], mask: [f32; 4], k: usize) -> (f32, f32) {
+    match k {
+        0 => (rect[0] - mask[0], rect[1] - mask[1]),
+        1 => (mask[2] - rect[2], rect[1] - mask[1]),
+        2 => (mask[2] - rect[2], mask[3] - rect[3]),
+        _ => (rect[0] - mask[0], mask[3] - rect[3]),
+    }
+}
+
+/// True when a sharp rectangular clip corner inset `(dx, dy)` inside a rounded mask corner with
+/// signed `radius` misses that corner's curve, including a `0.5` px AA band on both masks. For
+/// continuous corners (`radius < 0`), `sd_continuous`'s polynomial factor `g(u)` stays strictly
+/// above `1.0` across `[-1, 1]`, so `sd_continuous(p, -radius) < sd_circular(p, e)`.
+#[inline(always)]
+fn corner_point_clear(dx: f32, dy: f32, radius: f32) -> bool {
+    if !dx.is_finite() || !dy.is_finite() || dx < 0.0 || dy < 0.0 {
+        return false;
+    }
+    let e = crate::render::corner_extent(radius);
+    if e <= 0.0 || dx >= e || dy >= e {
+        return true;
+    }
+    let qx = (e - dx + 0.5).max(0.0);
+    let qy = (e - dy + 0.5).max(0.0);
+    qx.hypot(qy) <= e - 0.5
+}
+
+/// True when an inner rounded corner (`r_in`) inset `(dx, dy)` inside an outer rounded corner
+/// (`r_out`) stays clear of the outer corner's curve, including the `0.5` px AA band on both.
+#[inline(always)]
+fn corner_arc_clear(dx: f32, dy: f32, r_out: f32, r_in: f32) -> bool {
+    if corner_point_clear(dx, dy, r_out) {
+        return true;
+    }
+    if r_in <= 0.0 || dx < 1.0 || dy < 1.0 {
+        return false;
+    }
+    let e_out = crate::render::corner_extent(r_out);
+    if e_out < 1.0 {
+        return false;
+    }
+    // `sd_rounded` is monotonically non-decreasing in radius, so clamping `r_in` to `e_out - 1.0`
+    // covers pills (`r_in >= e_out`) strictly nested inside a smaller outer radius.
+    let r_eff = r_in.min(e_out - 1.0);
+    let cx = (e_out - dx - r_eff).max(0.0);
+    let cy = (e_out - dy - r_eff).max(0.0);
+    cx.hypot(cy) + r_eff + 0.5 <= e_out - 0.5
+}
+
+#[inline(always)]
+fn corner_fits_cut(cut: [f32; 4], src: [f32; 4], radius: f32) -> bool {
+    let half_w = (cut[2] - cut[0]) * 0.5;
+    let half_h = (cut[3] - cut[1]) * 0.5;
+    let abs_r = radius.abs();
+    if abs_r > half_w || abs_r > half_h {
+        return false;
+    }
+    let e = crate::render::corner_extent(radius);
+    (e <= half_w || (cut[0] == src[0] && cut[2] == src[2]))
+        && (e <= half_h || (cut[1] == src[1] && cut[3] == src[3]))
+}
+
+#[inline(always)]
+fn radii_pack_exact(rect: [f32; 4], radii: [f32; 4]) -> bool {
+    let has_pos = radii.iter().any(|&r| r > 0.0);
+    let has_neg = radii.iter().any(|&r| r < 0.0);
+    !(has_pos && has_neg)
+        && crate::render::unpack_clip_radii(crate::render::pack_clip_radii(rect, radii)) == radii
+}
+
+/// Simplifies `*round` against the rectangular `*clip`. Returns `true` when `*round` collapses to
+/// a plain rectangle (`*round = None`, `*clip = cut`). When only a subset of corners are cleared
+/// on integer-aligned trimmed edges, drops those corners to `0.0` in place; `narrow_on_trim` also
+/// tightens `*clip` to `cut`.
+#[inline(always)]
+pub(in crate::runtime::paint) fn trim_round_mask(
+    clip: &mut [f32; 4],
+    round: &mut Option<([f32; 4], [f32; 4])>,
+    narrow_on_trim: bool,
+) -> bool {
+    let Some((mask, radii)) = *round else { return false };
+    let cut = intersect(*clip, mask);
+    if cut[2] <= cut[0] || cut[3] <= cut[1] || radii == [0.0; 4] {
+        *clip = cut;
+        *round = None;
+        return true;
+    }
+    if cut == mask {
+        return false;
+    }
+    let q = crate::render::unpack_clip_radii(crate::render::pack_clip_radii(mask, radii));
+    if q == [0.0; 4] {
+        *clip = cut;
+        *round = None;
+        return true;
+    }
+    let mut next = [0.0f32; 4];
+    for (k, slot) in next.iter_mut().enumerate() {
+        let (dx, dy) = corner_deltas(cut, mask, k);
+        if corner_point_clear(dx, dy, q[k]) {
+            *slot = 0.0;
+        } else if dx == 0.0 && dy == 0.0 && corner_fits_cut(cut, mask, q[k]) {
+            *slot = q[k];
+        } else {
+            return false;
+        }
+    }
+    if next == [0.0; 4] {
+        *clip = cut;
+        *round = None;
+        return true;
+    }
+    // Keep newly trimmed straight edges integer-aligned so `sd_rounded` never squares fractional AA.
+    if (0..4).any(|e| cut[e] != mask[e] && cut[e].fract() != 0.0) || !radii_pack_exact(cut, next) {
+        return false;
+    }
+    *round = Some((cut, next));
+    if narrow_on_trim {
+        *clip = cut;
+    }
+    false
+}
+
+/// True when `inner` lies completely inside `outer` and every corner of `outer` is either cleared
+/// (including `0.5` px AA bands) or identically matched by `inner`, so `outer` can be dropped.
+pub(in crate::runtime::paint) fn rounded_contains(
+    (o_rect, o_r): ([f32; 4], [f32; 4]),
+    (i_rect, i_r): ([f32; 4], [f32; 4]),
+) -> bool {
+    if o_rect == i_rect && o_r == i_r {
+        return true;
+    }
+    if i_rect[2] <= i_rect[0]
+        || i_rect[3] <= i_rect[1]
+        || i_rect[0] < o_rect[0]
+        || i_rect[1] < o_rect[1]
+        || i_rect[2] > o_rect[2]
+        || i_rect[3] > o_rect[3]
+        || !o_rect.iter().all(|v| v.is_finite())
+        || !i_rect.iter().all(|v| v.is_finite())
+    {
+        return false;
+    }
+    if (0..4).any(|e| (i_rect[e] - o_rect[e]).abs() < 1.0 && o_rect[e].fract() != 0.0) {
+        return false;
+    }
+    let oq = crate::render::unpack_clip_radii(crate::render::pack_clip_radii(o_rect, o_r));
+    if oq == [0.0; 4] {
+        return true;
+    }
+    let iq = crate::render::unpack_clip_radii(crate::render::pack_clip_radii(i_rect, i_r));
+    (0..4).all(|k| {
+        let (dx, dy) = corner_deltas(i_rect, o_rect, k);
+        corner_arc_clear(dx, dy, oq[k], iq[k])
+            || (dx == 0.0 && dy == 0.0 && oq[k] == iq[k] && corner_fits_cut(i_rect, o_rect, oq[k]))
+    })
 }
