@@ -2,11 +2,18 @@
 //! monochrome look (flat slider fills with a hairline handle, label left and readout right on one
 //! row, rows sharing one card, a searchable group picker, and a preset tray).
 
-use rune::{Cursor, Curve, Drag, El, Icon, Phase, ScrollSpec, TextStyle, Tx, col, el, icon, row, spacer, text};
+use rune::{
+    Cursor, Curve, Direction, Drag, El, Icon, Phase, ScrollSpec, TextStyle, Tx, col, el, icon, row,
+    spacer, text,
+};
 
+use crate::drag::{
+    Bounds, HEAD_H, HEAD_PAD_BOTTOM, HEADER_STRIP_H, MARGIN, PanelDragEvent, PanelDragOutcome,
+    clamp_panel_offset, sanitize_offset,
+};
 use crate::menu::{Host, group_picker, overlays};
 use crate::rows::{Ctx, LABEL, PAD, ROW, TITLE, VALUE, card, presets};
-use crate::{Action, Group, Knobs, PanelDrag, Style, icons};
+use crate::{Action, Group, Knobs, Style, icons};
 
 const W: f32 = 300.0;
 const CARD_W: f32 = W - 2.0 * PAD;
@@ -14,108 +21,8 @@ const CARD_W: f32 = W - 2.0 * PAD;
 /// playground's side column.
 const INLINE_CARD_W: f32 = 220.0;
 const BODY_MAX_H: f32 = 520.0;
-/// Inset from the window edges for the floating panel's default top-right dock and drag clamp.
-const MARGIN: f32 = 12.0;
-/// Header row content height (matches the header tool button height).
-const HEAD_H: f32 = 22.0;
-/// Bottom padding extending the floating header's grab zone toward the group bar / body.
-const HEAD_PAD_BOTTOM: f32 = 4.0;
-/// Total height of the floating panel's draggable header strip.
-const HEADER_STRIP_H: f32 = PAD + HEAD_H + HEAD_PAD_BOTTOM;
 
 const TAG: TextStyle = TextStyle::new(11.0, 550.0).lh(14.0);
-
-type Bounds = ((f32, f32), (f32, f32));
-
-/// Events driving the floating panel's [`PanelDrag`] state machine.
-pub(crate) enum PanelDragEvent {
-    Down { clamped: [f32; 2] },
-    Move { dx: f32, dy: f32, bounds: Option<Bounds> },
-    Up { cancelled: bool },
-}
-
-fn sanitize_offset(offset: [f32; 2]) -> [f32; 2] {
-    [
-        if offset[0].is_finite() { offset[0] } else { 0.0 },
-        if offset[1].is_finite() { offset[1] } else { 0.0 },
-    ]
-}
-
-/// Clamps the floating panel's `[dx, dy]` shift from its default top-right dock position
-/// `(layer_w - MARGIN - panel_w, MARGIN)` so the panel stays inside `MARGIN` when it fits, and
-/// keeps the draggable header reachable when the window shrinks below the panel's size.
-pub(crate) fn clamp_panel_offset(offset: [f32; 2], layer: (f32, f32), panel: (f32, f32)) -> [f32; 2] {
-    let [dx, dy] = sanitize_offset(offset);
-    let (lw, lh) = (
-        if layer.0.is_finite() { layer.0.max(0.0) } else { 0.0 },
-        if layer.1.is_finite() { layer.1.max(0.0) } else { 0.0 },
-    );
-    let (pw, ph) = (
-        if panel.0.is_finite() { panel.0.max(0.0) } else { 0.0 },
-        if panel.1.is_finite() { panel.1.max(0.0) } else { 0.0 },
-    );
-    if lw <= 0.0 || lh <= 0.0 || pw <= 0.0 || ph <= 0.0 {
-        return [dx, dy];
-    }
-    let default_x = lw - MARGIN - pw;
-    let x = if lw >= pw + 2.0 * MARGIN {
-        (default_x + dx).clamp(MARGIN, default_x)
-    } else {
-        (lw - pw).max(0.0) * 0.5
-    };
-    let default_y = MARGIN;
-    let y = if lh >= ph + 2.0 * MARGIN {
-        (default_y + dy).clamp(MARGIN, lh - MARGIN - ph)
-    } else {
-        (lh - HEADER_STRIP_H).clamp(0.0, MARGIN)
-    };
-    [x - default_x, y - default_y]
-}
-
-impl Knobs {
-    pub(crate) fn is_dragging_panel(&self) -> bool {
-        matches!(self.panel_drag, PanelDrag::Dragging { .. })
-    }
-
-    /// Transitions [`PanelDrag`]; returns `true` when visible state changed.
-    pub(crate) fn step_panel_drag(&mut self, event: PanelDragEvent) -> bool {
-        match event {
-            PanelDragEvent::Down { clamped } => {
-                let anchor = sanitize_offset(clamped);
-                let before = sanitize_offset(self.panel_offset);
-                self.close_menu();
-                self.kbd = true;
-                self.panel_drag = PanelDrag::Dragging { anchor, before };
-                true
-            }
-            PanelDragEvent::Move { dx, dy, bounds } => {
-                let PanelDrag::Dragging { anchor, .. } = self.panel_drag else {
-                    return false;
-                };
-                let raw = sanitize_offset([anchor[0] + dx, anchor[1] + dy]);
-                let next = match bounds {
-                    Some((layer, panel)) => clamp_panel_offset(raw, layer, panel),
-                    None => raw,
-                };
-                if next == self.panel_offset {
-                    return false;
-                }
-                self.panel_offset = next;
-                true
-            }
-            PanelDragEvent::Up { cancelled } => {
-                let PanelDrag::Dragging { before, .. } = self.panel_drag else {
-                    return false;
-                };
-                if cancelled {
-                    self.panel_offset = before;
-                }
-                self.panel_drag = PanelDrag::Idle;
-                true
-            }
-        }
-    }
-}
 
 /// The smallest region under the point.
 fn region_at(rects: &[(&'static str, [f32; 4])], x: f32, y: f32) -> Option<&'static str> {
@@ -158,7 +65,7 @@ pub fn layer<S: 'static>(k: &Knobs, groups: &'static [Group], st: Style, lens: f
 /// Region picking and the outline around a group's region, over the element keyed `key`
 /// (which this is): it reads that element's place to put window rects inside it.
 pub(crate) fn overlay<S: 'static>(k: &Knobs, groups: &'static [Group], st: Style, lens: fn(&mut S) -> &mut Knobs, key: &'static str) -> El {
-    let mut l = el().key(key).absolute(0.0, 0.0).w_full().h_full();
+    let mut l = el().key(key).absolute(0.0, 0.0).w_full().h_full().unmirrored().dir(Direction::Ltr);
     if !k.open {
         return l;
     }
@@ -384,10 +291,10 @@ fn floating_head<S: 'static>(
                 Phase::Move => PanelDragEvent::Move { dx: d.dx, dy: d.dy, bounds },
                 Phase::Up => PanelDragEvent::Up { cancelled: d.cancelled() },
             };
-            if k.step_panel_drag(event) {
-                tx.instant();
-            } else {
-                tx.live_only();
+            match k.step_panel_drag(event) {
+                PanelDragOutcome::Moved => tx.instant(),
+                PanelDragOutcome::Changed => {}
+                PanelDragOutcome::Unchanged => tx.live_only(),
             }
         })
         .on_double_press(move |s: &mut S, tx: &mut Tx| {
@@ -465,9 +372,12 @@ fn floating_panel<S: 'static>(
         .focus_on_press()
         .no_focus_ring()
         .on_key(move |s: &mut S, ev, tx: &mut Tx| {
-            tx.instant();
-            let ret = tx.focused().filter(|_| !tx.text_focused());
-            lens(s).panel_key_with_focus(groups, ev, ret, Some(tx))
+            let ret = tx.focused().map(str::to_owned).filter(|_| !tx.text_focused());
+            let taken = lens(s).panel_key_with_focus(groups, ev, ret.as_deref(), Some(tx));
+            if taken {
+                tx.instant();
+            }
+            taken
         })
         .on_press(move |s: &mut S, tx: &mut Tx| {
             tx.instant();
@@ -518,3 +428,7 @@ fn inline_body<S: 'static>(p: El, k: &Knobs, groups: &[Group], g: &Group, st: St
 #[cfg(test)]
 #[path = "view_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "drag_tests.rs"]
+mod drag_tests;

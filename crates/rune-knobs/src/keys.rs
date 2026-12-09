@@ -13,12 +13,20 @@ const TOGGLE_OTHER: rune::Chord = rune::Chord::new(rune::ChordKey::Char('k'))
     .with(rune::ChordMod::Primary)
     .with(rune::ChordMod::Alt)
     .with(rune::ChordMod::Shift);
-const PREV_GROUP: rune::Chord = rune::Chord::new(rune::ChordKey::Char('['))
+const PREV_GROUP_MAC: rune::Chord = rune::Chord::new(rune::ChordKey::Char('['))
     .with(rune::ChordMod::Ctrl)
     .with(rune::ChordMod::Alt);
-const NEXT_GROUP: rune::Chord = rune::Chord::new(rune::ChordKey::Char(']'))
+const PREV_GROUP_OTHER: rune::Chord = rune::Chord::new(rune::ChordKey::Char('['))
+    .with(rune::ChordMod::Primary)
+    .with(rune::ChordMod::Alt)
+    .with(rune::ChordMod::Shift);
+const NEXT_GROUP_MAC: rune::Chord = rune::Chord::new(rune::ChordKey::Char(']'))
     .with(rune::ChordMod::Ctrl)
     .with(rune::ChordMod::Alt);
+const NEXT_GROUP_OTHER: rune::Chord = rune::Chord::new(rune::ChordKey::Char(']'))
+    .with(rune::ChordMod::Primary)
+    .with(rune::ChordMod::Alt)
+    .with(rune::ChordMod::Shift);
 
 /// Default keybind that toggles the knobs panel: `⌃⌥⌘K` on macOS (`ctrl+alt+mod+k`),
 /// `Ctrl+Alt+Shift+K` on Windows and Linux.
@@ -29,70 +37,63 @@ pub fn keybind() -> rune::Keybind {
 }
 
 /// Default keybind that steps to the previous group while the panel is open: `⌃⌥[` on macOS,
-/// `Ctrl+Alt+[` on Windows and Linux.
+/// `Ctrl+Alt+Shift+[` on Windows and Linux.
 pub fn prev_group_keybind() -> rune::Keybind {
-    rune::Keybind::from(PREV_GROUP)
+    rune::Keybind::from(PREV_GROUP_MAC)
+        .on_chords(rune::KeyPlatform::Windows, &[PREV_GROUP_OTHER])
+        .on_chords(rune::KeyPlatform::Linux, &[PREV_GROUP_OTHER])
 }
 
 /// Default keybind that steps to the next group while the panel is open: `⌃⌥]` on macOS,
-/// `Ctrl+Alt+]` on Windows and Linux.
+/// `Ctrl+Alt+Shift+]` on Windows and Linux.
 pub fn next_group_keybind() -> rune::Keybind {
-    rune::Keybind::from(NEXT_GROUP)
+    rune::Keybind::from(NEXT_GROUP_MAC)
+        .on_chords(rune::KeyPlatform::Windows, &[NEXT_GROUP_OTHER])
+        .on_chords(rune::KeyPlatform::Linux, &[NEXT_GROUP_OTHER])
 }
 
-fn is_toggle(ev: &KeyEvent) -> bool {
-    match rune::KeyPlatform::current() {
-        rune::KeyPlatform::Mac => TOGGLE_MAC.matches(ev),
-        _ => TOGGLE_OTHER.matches(ev),
+pub(crate) fn group_step_chord(ev: &KeyEvent, tx: Option<&rune::Tx>) -> Option<bool> {
+    if tx.is_some_and(|tx| tx.key_modifier_state().alt_graph()) {
+        return None;
     }
-}
-
-fn group_step_chord(ev: &KeyEvent, tx: Option<&rune::Tx>) -> Option<bool> {
     let (prev, next) = match tx {
-        Some(tx) => (PREV_GROUP.matches_tx(ev, tx), NEXT_GROUP.matches_tx(ev, tx)),
-        None => (PREV_GROUP.matches(ev), NEXT_GROUP.matches(ev)),
+        Some(tx) => (
+            prev_group_keybind().matches_tx(ev, tx),
+            next_group_keybind().matches_tx(ev, tx),
+        ),
+        None => (
+            prev_group_keybind().matches(ev),
+            next_group_keybind().matches(ev),
+        ),
     };
     if prev {
-        return Some(true);
+        Some(true)
+    } else if next {
+        Some(false)
+    } else {
+        None
     }
-    if next {
-        return Some(false);
-    }
-    // Without `Tx`, macOS may deliver Option smart quotes or Ctrl ASCII bytes for `⌃⌥[` / `⌃⌥]`.
-    if tx.is_none()
-        && rune::KeyPlatform::current() == rune::KeyPlatform::Mac
-        && ev.mods.ctrl
-        && ev.mods.alt
-        && !ev.mods.cmd
-        && !ev.mods.shift
-        && let Key::Text(t) = &ev.key
-    {
-        return match t.as_str() {
-            "\u{201c}" | "\u{1b}" => Some(true),
-            "\u{2018}" | "\u{1d}" => Some(false),
-            _ => None,
-        };
-    }
-    None
+}
+
+fn plain_escape(ev: &KeyEvent) -> bool {
+    ev.key == Key::Escape && !(ev.mods.cmd || ev.mods.alt || ev.mods.ctrl || ev.mods.shift)
 }
 
 /// ⌃⌥⌘K (`Ctrl+Alt+Shift+K` on Windows and Linux) toggles the layer, and Esc closes an open
 /// popover menu or the layer. Returns true when it took the key.
 ///
-/// Use [`key_groups`] instead if you also want `⌃⌥[` / `⌃⌥]` (`Ctrl+Alt+[` / `Ctrl+Alt+]`) to
-/// switch groups while the panel is open regardless of which element has focus.
+/// Use [`key_groups`] instead in `AppSpec::on_key` when you also want `⌃⌥[` / `⌃⌥]`
+/// (`Ctrl+Alt+Shift+[` / `Ctrl+Alt+Shift+]` on Windows and Linux) to switch groups while the panel
+/// is open, with slide motion applied only to panel open/close.
 pub fn key(k: &mut Knobs, ev: &KeyEvent) -> bool {
     if !cfg!(feature = "panel") {
         return false;
     }
-    if is_toggle(ev) {
+    if keybind().matches(ev) {
         k.toggle();
         return true;
     }
-    if ev.key == Key::Escape
-        && k.open
-        && !(ev.mods.cmd || ev.mods.alt || ev.mods.ctrl || ev.mods.shift)
-    {
+    if plain_escape(ev) && k.open && !k.is_composing() {
         if k.menu_open() {
             k.close_menu();
         } else {
@@ -103,21 +104,37 @@ pub fn key(k: &mut Knobs, ev: &KeyEvent) -> bool {
     false
 }
 
-/// Like [`key`], and while the panel is open also handles `⌃⌥[` / `⌃⌥]` (`Ctrl+Alt+[` /
-/// `Ctrl+Alt+]` on Windows and Linux) to cycle through `groups` without stealing plain typing or
-/// window/tab shortcuts.
-pub fn key_groups(k: &mut Knobs, groups: &[Group], ev: &KeyEvent) -> bool {
+/// Like [`key`], using layout-aware [`rune::Keybind::matches_tx`] (rejecting `AltGr`), applying
+/// `tx.motion(k.slide())` on panel open/close and `tx.instant()` on menu dismissal or `⌃⌥[` / `⌃⌥]`
+/// (`Ctrl+Alt+Shift+[` / `Ctrl+Alt+Shift+]` on Windows and Linux) group cycling while open.
+pub fn key_groups(k: &mut Knobs, groups: &[Group], ev: &KeyEvent, tx: &mut rune::Tx) -> bool {
     if !cfg!(feature = "panel") {
+        let _ = (k, groups, ev, tx);
         return false;
     }
-    if key(k, ev) {
+    if !tx.key_modifier_state().alt_graph() && keybind().matches_tx(ev, tx) {
+        k.toggle();
+        tx.motion(k.slide());
+        return true;
+    }
+    if plain_escape(ev) && k.open && !k.is_composing() {
+        if k.menu_open() {
+            k.close_menu();
+            tx.instant();
+        } else {
+            k.close();
+            tx.motion(k.slide());
+        }
         return true;
     }
     if k.open
         && groups.len() > 1
-        && let Some(back) = group_step_chord(ev, None)
+        && !k.is_composing()
+        && let Some(back) = group_step_chord(ev, Some(tx))
+        && k.step_group(groups, back)
     {
-        return k.step_group(groups, back);
+        tx.instant();
+        return true;
     }
     false
 }
@@ -146,8 +163,8 @@ pub fn side_key<S: 'static>(
         {
             return false;
         }
-        let ret = tx.focused().filter(|_| !tx.text_focused());
-        let taken = k.panel_key_with_focus(groups, ev, ret, Some(tx));
+        let ret = tx.focused().map(str::to_owned).filter(|_| !tx.text_focused());
+        let taken = k.panel_key_with_focus(groups, ev, ret.as_deref(), Some(tx));
         if taken {
             tx.instant();
         }
@@ -177,16 +194,6 @@ impl Knobs {
         let next = (cur + if back { -1 } else { 1 }).rem_euclid(groups.len() as i32) as usize;
         self.pick(groups[next].name);
         true
-    }
-
-    /// Switches to the previous group in `groups`, wrapping to the last.
-    pub fn prev_group(&mut self, groups: &[Group]) -> bool {
-        self.step_group(groups, true)
-    }
-
-    /// Switches to the next group in `groups`, wrapping to the first.
-    pub fn next_group(&mut self, groups: &[Group]) -> bool {
-        self.step_group(groups, false)
     }
 
     /// Opens the searchable group picker on the current group when `groups` has more than one
@@ -264,7 +271,7 @@ impl Knobs {
         groups: &[Group],
         ev: &KeyEvent,
         focused: Option<&str>,
-        tx: Option<&rune::Tx>,
+        tx: Option<&mut rune::Tx>,
     ) -> bool {
         self.prune_menu(groups, groups.len() > 1, None);
         // Focus left the filter field without the panel hearing of it.
@@ -273,12 +280,16 @@ impl Knobs {
         }
         if groups.len() > 1
             && !self.filtering
-            && let Some(back) = group_step_chord(ev, tx)
+            && !self.is_composing()
+            && let Some(back) = group_step_chord(ev, tx.as_deref())
         {
             return self.step_group(groups, back);
         }
         if self.menu_open() {
-            return self.menu_key(groups, ev).handled;
+            return match tx {
+                Some(tx) => self.handle_menu_key(groups, ev, tx),
+                None => self.menu_key(groups, ev).handled,
+            };
         }
         if ev.mods.cmd || ev.mods.alt || ev.mods.ctrl || self.filtering {
             return false;

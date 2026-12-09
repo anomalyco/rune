@@ -6,7 +6,7 @@ use rune::{Color, Drag, El, Phase, TextStyle, Tx, col, el, icon, row, spacer, te
 use crate::menu::{Event as MenuEvent, choice_anchor_key};
 use crate::{DEFAULT, Group, Knob, Knobs, Style, icons};
 
-pub(crate) const PAD: f32 = 10.0;
+pub(crate) const PAD: f32 = crate::drag::PANEL_PAD;
 pub(crate) const ROW: f32 = 32.0;
 
 pub(crate) const LABEL: TextStyle = TextStyle::new(12.0, 450.0).lh(16.0);

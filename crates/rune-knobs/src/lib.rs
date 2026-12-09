@@ -39,6 +39,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+mod drag;
 #[cfg(feature = "panel")]
 mod icons;
 mod keys;
@@ -267,20 +268,6 @@ impl Group {
     }
 }
 
-/// Explicit drag phase for the floating [`layer`] panel header.
-#[cfg_attr(not(feature = "panel"), allow(dead_code))]
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
-pub(crate) enum PanelDrag {
-    #[default]
-    Idle,
-    /// Pointer is held on the header handle; `anchor` is the clamped visible offset at press, and
-    /// `before` is the prior stored offset restored when a drag is cancelled.
-    Dragging {
-        anchor: [f32; 2],
-        before: [f32; 2],
-    },
-}
-
 /// A preset saved from the panel.
 pub type Saved = Vec<(String, BTreeMap<String, f32>)>;
 
@@ -335,7 +322,7 @@ pub struct Knobs {
     /// Persists across toggle open/close within the session and clamps to window bounds on draw.
     panel_offset: [f32; 2],
     /// Drag phase for the floating panel header.
-    panel_drag: PanelDrag,
+    panel_drag: drag::PanelDrag,
     /// The slider under the pointer, and the one being dragged.
     hot: Option<String>,
     /// The option of a choice under the pointer: its knob and index.
@@ -371,7 +358,7 @@ impl Knobs {
     /// Resets the floating panel back to its default top-right dock position `[0.0, 0.0]`.
     pub fn reset_panel_offset(&mut self) {
         self.panel_offset = [0.0, 0.0];
-        self.panel_drag = PanelDrag::Idle;
+        self.panel_drag = drag::PanelDrag::Idle;
     }
 
     /// The side panel's width, open or not.
@@ -419,7 +406,7 @@ impl Knobs {
         self.open = true;
         self.picking = false;
         self.kbd = false;
-        self.panel_drag = PanelDrag::Idle;
+        self.panel_drag = drag::PanelDrag::Idle;
         self.close_menu();
     }
     /// Starts picking a region of the window with the pointer.
@@ -494,7 +481,7 @@ impl Knobs {
         self.hot = None;
         self.hot_opt = None;
         self.drag = None;
-        self.panel_drag = PanelDrag::Idle;
+        self.panel_drag = drag::PanelDrag::Idle;
     }
     pub fn toggle(&mut self) {
         if self.open { self.close() } else { self.show() }
@@ -719,7 +706,7 @@ fn trim(v: f32) -> String {
 /// Without the `panel` feature the layer is an empty element.
 #[cfg(not(feature = "panel"))]
 pub fn layer<S: 'static>(_: &Knobs, _: &'static [Group], _: Style, _: fn(&mut S) -> &mut Knobs) -> rune::El {
-    rune::el().key("knobs-layer")
+    rune::el().key("knobs-layer").unmirrored().dir(rune::Direction::Ltr)
 }
 
 #[cfg(not(feature = "panel"))]

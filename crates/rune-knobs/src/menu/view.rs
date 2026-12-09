@@ -91,7 +91,7 @@ pub(crate) fn group_picker<S: 'static>(
             .role("button")
             .label(label)
             .help(hint)
-            .preserve_focus_on_press(preserve_focus)
+            .preserve_focus_on_press(true)
             .w(22.0)
             .h(28.0)
             .radius(6.0)
@@ -156,6 +156,7 @@ fn backdrop_el<S: 'static>(
     let b = el().key(key).role("none");
     let b = if full_window { b.w_full().h_full() } else { b.w(16384.0).h(16384.0) };
     b.anchored_backdrop(anchor)
+        .press_on_down()
         .wheel_dismiss_below(true)
         .on_press(move |s: &mut S, tx: &mut Tx| {
             tx.instant();
