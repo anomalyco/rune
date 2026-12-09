@@ -1,0 +1,578 @@
+//! Unit and GPU pixel-equivalence tests for axis-aligned vertex-shader clip clamping in
+//! `shader.wgsl` (`base_vs`), `image_fast.wgsl` (`vs`), and `backdrop_composite.wgsl` (`vs`).
+
+use bytemuck::Zeroable as _;
+
+use super::{
+    Instance, KIND_GLYPH, KIND_IMAGE, KIND_LAYER, KIND_RECT, KIND_SHADOW, NO_CLIP,
+};
+#[cfg(not(target_arch = "wasm32"))]
+use super::{
+    Blend, Gpu, KIND_BACKDROP_BLUR, LayerSpec, OFFSCREEN_FORMAT, OFFSCREEN_FORMAT_LINEAR,
+    Offscreen, Renderer, RunKind, blend_state, cpu_boot, dxbc, pack_clip_radii, pack_fade,
+    shader_consts, variant,
+};
+
+/// Exact Rust mirror of the vertex clip-clamp helper in `shader.wgsl`, `image_fast.wgsl`, and
+/// `backdrop_composite.wgsl`.
+fn vs_clip_clamp(lo: [f32; 2], hi: [f32; 2], clip: [f32; 4], rotated: bool) -> ([f32; 2], [f32; 2]) {
+    let clip_finite = clip.iter().all(|v| (v.to_bits() & 0x7F80_0000) < 0x7100_0000);
+    let quad_finite = [lo[0], lo[1], hi[0], hi[1]]
+        .iter()
+        .all(|v| (v.to_bits() & 0x7F80_0000) < 0x7100_0000);
+    if !rotated && clip_finite && quad_finite {
+        if clip[2] <= clip[0] || clip[3] <= clip[1] {
+            return (lo, lo);
+        }
+        let nlo = [lo[0].max(clip[0] - 1.0), lo[1].max(clip[1] - 1.0)];
+        let nhi = [hi[0].min(clip[2] + 1.0), hi[1].min(clip[3] + 1.0)];
+        if nhi[0] <= nlo[0] || nhi[1] <= nlo[1] {
+            return (nlo, nlo);
+        }
+        return (nlo, nhi);
+    }
+    (lo, hi)
+}
+
+/// Mirror of `shader.wgsl::base_vs` pre-rotation `[lo, hi]` after band and clip clamping.
+fn base_vs_bounds(i: &Instance) -> ([f32; 2], [f32; 2]) {
+    let kind = i.params[1];
+    let mut grow = 1.0 + i.params[2] * 2.0;
+    if kind > 0.5 && kind < 1.5 {
+        grow = i.params[2] * 3.0 + 1.0;
+    } else if kind > 1.5 && kind < 2.5 {
+        grow = 0.0;
+    } else if (kind > 2.5 && kind < 3.5) || (kind > 4.5 && kind < 9.5) {
+        grow = 1.0;
+    }
+    let mut lo = [i.rect[0] - grow, i.rect[1] - grow];
+    let size = if kind > 11.5 { [0.0, 0.0] } else { [i.rect[2] + 2.0 * grow, i.rect[3] + 2.0 * grow] };
+    let mut hi = [lo[0] + size[0], lo[1] + size[1]];
+    if kind < 1.5 && i.uv[2] < 0.0 {
+        lo = [lo[0].max(i.rect[0] + i.uv[0]), lo[1].max(i.rect[1] + i.uv[1])];
+        hi = [hi[0].min(i.rect[0] - i.uv[2]).max(lo[0]), hi[1].min(i.rect[1] + i.uv[3]).max(lo[1])];
+    }
+    let rotated = (kind > 1.5 && kind < 2.5 && i.params[0] != 0.0)
+        || (kind > 7.5 && kind < 8.5 && i.border[1] != 0.0);
+    vs_clip_clamp(lo, hi, i.clip, rotated)
+}
+
+#[test]
+fn vs_clip_clamp_tightens_axis_aligned_quads_and_collapses_disjoint_or_empty() {
+    // Partially clipped card keeps ±1 px AA apron.
+    let card = Instance {
+        rect: [10.0, 10.0, 400.0, 300.0],
+        params: [0.0, KIND_RECT, 0.0, 1.0],
+        clip: [50.0, 60.0, 180.0, 140.0],
+        ..Instance::zeroed()
+    };
+    assert_eq!(base_vs_bounds(&card), ([49.0, 59.0], [181.0, 141.0]));
+
+    // Partially clipped drop shadow (grow = 3*sigma + 1 = 25) clamps blurred apron to clip ±1 px.
+    let shadow = Instance {
+        rect: [40.0, 40.0, 200.0, 120.0],
+        params: [0.0, KIND_SHADOW, 8.0, 1.0],
+        clip: [60.0, 20.0, 220.0, 130.0],
+        ..Instance::zeroed()
+    };
+    assert_eq!(base_vs_bounds(&shadow), ([59.0, 19.0], [221.0, 131.0]));
+
+    // Single-axis clip (`El::clip_y` with NO_CLIP horizontal sentinels) clamps only Y.
+    let y_only = Instance {
+        rect: [20.0, 10.0, 80.0, 200.0],
+        params: [0.0, KIND_IMAGE, 0.0, 1.0],
+        clip: [NO_CLIP[0], 40.0, NO_CLIP[2], 120.0],
+        ..Instance::zeroed()
+    };
+    assert_eq!(base_vs_bounds(&y_only), ([19.0, 39.0], [101.0, 121.0]));
+
+    // NO_CLIP leaves normal quads untouched.
+    let open = Instance { clip: NO_CLIP, ..card };
+    assert_eq!(base_vs_bounds(&open), ([9.0, 9.0], [411.0, 311.0]));
+
+    // Completely outside clip collapses to zero-area degenerate quad (`hi == lo`).
+    let disjoint = Instance { clip: [500.0, 500.0, 600.0, 600.0], ..card };
+    let (lo, hi) = base_vs_bounds(&disjoint);
+    assert_eq!(lo, hi, "disjoint clip must emit degenerate zero-area quad");
+
+    // Empty (`z == x`) and inverted (`z < x` or `w < y`) clips collapse to `hi == lo`.
+    for bad_clip in [
+        [80.0, 20.0, 80.0, 100.0],
+        [80.25, 20.0, 80.25, 100.0],
+        [100.0, 20.0, 80.0, 100.0],
+        [20.0, 100.0, 100.0, 90.0],
+    ] {
+        let inst = Instance { clip: bad_clip, ..card };
+        let (lo, hi) = base_vs_bounds(&inst);
+        assert_eq!(lo, hi, "empty/inverted clip {bad_clip:?} must collapse to degenerate quad");
+    }
+
+    // Banded shadow whose band falls outside clip collapses to `hi == lo`.
+    let band_outside = Instance {
+        rect: [40.0, 40.0, 100.0, 100.0],
+        params: [0.0, KIND_SHADOW, 6.0, 1.0],
+        uv: [90.0, -19.0, -119.0, 119.0],
+        clip: [0.0, 0.0, 80.0, 200.0],
+        ..Instance::zeroed()
+    };
+    let (blo, bhi) = base_vs_bounds(&band_outside);
+    assert_eq!(blo, bhi, "out-of-clip shadow band must collapse to degenerate quad");
+}
+
+#[test]
+fn vs_clip_clamp_skips_rotated_quads_and_non_finite_inputs() {
+    // Rotated glyph skips clamping (interpolated `i.p` and rotated corners stay intact).
+    let rot_glyph = Instance {
+        rect: [40.0, 40.0, 32.0, 16.0],
+        params: [0.45, KIND_GLYPH, 0.0, 1.0],
+        clip: [48.0, 44.0, 60.0, 52.0],
+        ..Instance::zeroed()
+    };
+    assert_eq!(base_vs_bounds(&rot_glyph), ([40.0, 40.0], [72.0, 56.0]));
+
+    // Upright glyph clamps normally (grow = 0, never expands past original glyph quad).
+    let upright_glyph = Instance { params: [0.0, KIND_GLYPH, 0.0, 1.0], ..rot_glyph };
+    assert_eq!(base_vs_bounds(&upright_glyph), ([47.0, 43.0], [61.0, 53.0]));
+
+    // Turned layer composite skips clamping; upright layer clamps normally.
+    let turned_layer = Instance {
+        rect: [20.0, 20.0, 100.0, 80.0],
+        border: [0.0, 0.6, 70.0, 60.0],
+        params: [0.0, KIND_LAYER, 0.0, 1.0],
+        clip: [40.0, 30.0, 90.0, 70.0],
+        ..Instance::zeroed()
+    };
+    assert_eq!(base_vs_bounds(&turned_layer), ([19.0, 19.0], [121.0, 101.0]));
+
+    let upright_layer = Instance { border: [0.0; 4], ..turned_layer };
+    assert_eq!(base_vs_bounds(&upright_layer), ([39.0, 29.0], [91.0, 71.0]));
+
+    // Non-finite or oversized clip (`NaN`, `±Inf`, `±1e30`) skips clamping cleanly without UB.
+    for clip in [
+        [f32::NAN, 0.0, 100.0, 100.0],
+        [f32::NEG_INFINITY, f32::NEG_INFINITY, f32::INFINITY, f32::INFINITY],
+        [-1e30, -1e30, 1e30, 1e30],
+    ] {
+        let inst = Instance {
+            rect: [10.0, 20.0, 60.0, 40.0],
+            params: [0.0, KIND_RECT, 0.0, 1.0],
+            clip,
+            ..Instance::zeroed()
+        };
+        assert_eq!(base_vs_bounds(&inst), ([9.0, 19.0], [71.0, 61.0]));
+    }
+
+    // Non-finite quad (`NaN` rect) must not have `NaN` replaced by finite clip bounds.
+    let nan_rect = Instance {
+        rect: [f32::NAN, 10.0, 50.0, 50.0],
+        params: [0.0, KIND_RECT, 0.0, 1.0],
+        clip: [20.0, 20.0, 80.0, 80.0],
+        ..Instance::zeroed()
+    };
+    let (nlo, nhi) = base_vs_bounds(&nan_rect);
+    assert!(nlo[0].is_nan() && nhi[0].is_nan(), "NaN rect must remain NaN instead of clamping to finite");
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn assert_interior_exact_and_outside_clear(
+    label: &str,
+    clipped: &[u8],
+    unclipped: &[u8],
+    clear_px: [u8; 4],
+    size: (u32, u32),
+    clip: [f32; 4],
+) {
+    let (w, h) = size;
+    let in_x0 = (clip[0].ceil() as i32 + 2).clamp(0, w as i32) as u32;
+    let in_y0 = (clip[1].ceil() as i32 + 2).clamp(0, h as i32) as u32;
+    let in_x1 = (clip[2].floor() as i32 - 2).clamp(0, w as i32) as u32;
+    let in_y1 = (clip[3].floor() as i32 - 2).clamp(0, h as i32) as u32;
+    let out_x0 = (clip[0].floor() as i32 - 1).clamp(0, w as i32) as u32;
+    let out_y0 = (clip[1].floor() as i32 - 1).clamp(0, h as i32) as u32;
+    let out_x1 = (clip[2].ceil() as i32 + 1).clamp(0, w as i32) as u32;
+    let out_y1 = (clip[3].ceil() as i32 + 1).clamp(0, h as i32) as u32;
+
+    for y in 0..h {
+        for x in 0..w {
+            let at = ((y * w + x) * 4) as usize;
+            let got = &clipped[at..at + 4];
+            if x >= in_x0 && x < in_x1 && y >= in_y0 && y < in_y1 {
+                assert_eq!(
+                    got,
+                    &unclipped[at..at + 4],
+                    "{label}: clip interior ({x},{y}) drifted from unclipped GPU render"
+                );
+            } else if x < out_x0 || x >= out_x1 || y < out_y0 || y >= out_y1 {
+                assert_eq!(got, &clear_px, "{label}: pixel ({x},{y}) outside clip was not clear");
+            }
+        }
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn gpu_vs_clip_matches_cpu_and_unclipped_across_cards_shadows_images_glyphs_and_layers() {
+    let Some(gpu) = Gpu::test_headless() else { return };
+    let (device, queue) = (&gpu.device, &gpu.queue);
+    let (w, h) = (192u32, 160u32);
+    let format = wgpu::TextureFormat::Bgra8Unorm;
+    let clear = [16.0 / 255.0, 20.0 / 255.0, 32.0 / 255.0, 1.0];
+
+    let mut text = crate::text::TextSystem::new(&[], ("Inter", "Inter"));
+    text.atlas.data.resize((crate::text::ATLAS_SIZE * crate::text::ATLAS_SIZE) as usize, 0);
+    for y in 0..24usize {
+        for x in 0..24usize {
+            let v = if (2..22).contains(&x) && (2..22).contains(&y) {
+                (((x * 11 + y * 7) % 200) + 55) as u8
+            } else {
+                0
+            };
+            text.atlas.data[(y + 4) * crate::text::ATLAS_SIZE as usize + (x + 4)] = v;
+        }
+    }
+    text.atlas.dirty = Some((0, 32));
+
+    let mut rgba = Vec::with_capacity(16 * 16 * 4);
+    for y in 0..16u8 {
+        for x in 0..16u8 {
+            rgba.extend_from_slice(&[x * 16, y * 16, 255 - x * 12, if y < 12 { 255 } else { 180 }]);
+        }
+    }
+    let cache = crate::ImageCache::new(std::sync::Arc::new(|| {}));
+    let decoded = cache.rgba(16, 16, rgba);
+    decoded.wait().expect("decode image");
+    let guard = crate::pixels::Pixels::from_rgba(16, 16, [255, 0, 255, 255].repeat(256));
+    let mut images = crate::pixels::ImageAtlas::default();
+    assert!(images.place(&guard, [16.0, 16.0]).is_some());
+    let placed = images.place(decoded.pixels(), [64.0, 64.0]).expect("place image");
+    assert!(images.place(&guard, [16.0, 16.0]).is_some());
+    let uv = placed.rect.map(|v| v as f32);
+    let pm = shader_consts::IMAGE_FLAG_PREMULTIPLIED as f32;
+
+    let soft_clip = [14.0, 12.0, 74.0, 56.0];
+    let round_clip = [104.0, 14.0, 172.0, 68.0];
+    let mut round_fade = [0u32; 4];
+    round_fade[3] = pack_clip_radii(round_clip, [-12.0; 4]);
+
+    let instances = vec![
+        // 1. Partially clipped rounded card with border + soft fade clip.
+        Instance {
+            rect: [4.0, 4.0, 96.0, 68.0],
+            radii: [10.0; 4],
+            fill: [0.22, 0.48, 0.85, 0.95],
+            border: [0.92, 0.95, 1.0, 1.0],
+            params: [2.0, KIND_RECT, 0.0, 0.95],
+            clip: soft_clip,
+            fade: pack_fade([8.0, 6.0, 8.0, 6.0], soft_clip, soft_clip),
+            ..Instance::zeroed()
+        },
+        // 2. Partially clipped drop shadow (`sigma = 8.0`, blur apron extends 25 px).
+        Instance {
+            rect: [96.0, 8.0, 84.0, 68.0],
+            radii: [10.0; 4],
+            fill: [0.0, 0.0, 0.0, 0.65],
+            params: [0.0, KIND_SHADOW, 8.0, 1.0],
+            clip: round_clip,
+            fade: round_fade,
+            ..Instance::zeroed()
+        },
+        // 3. Partially clipped image with fractional clip edge (checks UV invariance + AA apron).
+        Instance {
+            rect: [8.0, 82.0, 76.0, 64.0],
+            radii: [6.0; 4],
+            fill: [0.0, 0.0, 0.0, 1.0],
+            params: [placed.page as f32, KIND_IMAGE, pm, 1.0],
+            uv,
+            clip: [20.3, 90.6, 72.7, 136.4],
+            ..Instance::zeroed()
+        },
+        // 4. Partially clipped upright + rotated glyphs.
+        Instance {
+            rect: [96.0, 86.0, 24.0, 24.0],
+            fill: [0.95, 0.9, 0.25, 1.0],
+            params: [0.0, KIND_GLYPH, 0.0, 1.2],
+            uv: [4.0, 4.0, 0.0, 0.0],
+            clip: [102.0, 90.0, 118.0, 106.0],
+            ..Instance::zeroed()
+        },
+        Instance {
+            rect: [132.0, 88.0, 36.0, 20.0],
+            fill: [0.35, 0.95, 0.65, 1.0],
+            params: [0.45, KIND_GLYPH, 0.0, 1.2],
+            uv: [4.0, 4.0, 24.0, 24.0],
+            clip: [138.0, 86.0, 164.0, 110.0],
+            ..Instance::zeroed()
+        },
+        // 5. Fully clipped / empty / inverted bright-magenta quads: must emit zero fragments.
+        Instance {
+            rect: [10.0, 10.0, 170.0, 140.0],
+            fill: [1.0, 0.0, 1.0, 1.0],
+            params: [0.0, KIND_RECT, 0.0, 1.0],
+            clip: [250.0, 250.0, 300.0, 300.0],
+            ..Instance::zeroed()
+        },
+        Instance {
+            rect: [10.0, 10.0, 170.0, 140.0],
+            fill: [1.0, 0.0, 1.0, 1.0],
+            params: [0.0, KIND_RECT, 0.0, 1.0],
+            clip: [90.0, 40.0, 90.0, 120.0],
+            ..Instance::zeroed()
+        },
+        Instance {
+            rect: [10.0, 10.0, 170.0, 140.0],
+            fill: [1.0, 0.0, 1.0, 1.0],
+            params: [0.0, KIND_RECT, 0.0, 1.0],
+            clip: [120.0, 40.0, 80.0, 120.0],
+            ..Instance::zeroed()
+        },
+    ];
+
+    let mut renderer = Renderer::new(device, format);
+    renderer.set_srgb_blend(true);
+    renderer.upload_images(device, queue, &mut images);
+    renderer.prepare(device, queue, &mut text.atlas, &instances, (w, h));
+    let target = Offscreen::with_format(device, w, h, format);
+    let mut enc = device.create_command_encoder(&Default::default());
+    renderer.draw(&mut enc, &target.view, clear);
+    target.copy(&mut enc);
+    renderer.submit(queue, enc);
+    let gpu_px = target.read(device);
+
+    let scene = cpu_boot::Scene::new(&instances, &text.atlas, &images, (w, h), clear).srgb_blend(true);
+    let mut cpu_px = vec![0u8; (w * h * 4) as usize];
+    cpu_boot::paint(&scene, &mut cpu_boot::Target::new(&mut cpu_px, w, h), 1).expect("cpu paint");
+
+    let mut max_diff = 0u8;
+    for (&a, &b) in gpu_px.iter().zip(&cpu_px) {
+        max_diff = max_diff.max(a.abs_diff(b));
+    }
+    assert!(max_diff <= 2, "GPU VS-clipped scene drifted from CPU reference by {max_diff} LSB");
+
+    // Verify fully-clipped quads alone leave every pixel at the exact clear color.
+    let only_hidden = &instances[5..];
+    renderer.prepare(device, queue, &mut text.atlas, only_hidden, (w, h));
+    let mut enc = device.create_command_encoder(&Default::default());
+    renderer.draw(&mut enc, &target.view, clear);
+    target.copy(&mut enc);
+    renderer.submit(queue, enc);
+    let hidden_px = target.read(device);
+    let clear_bgra = [32u8, 20, 16, 255];
+    for chunk in hidden_px.chunks_exact(4) {
+        assert_eq!(chunk, &clear_bgra, "fully-clipped/empty/inverted quad leaked non-clear pixel");
+    }
+
+    // Verify upright & turned clipped layers match NO_CLIP bit-for-bit strictly inside the clip.
+    for turned in [false, true] {
+        let clip = [36.0, 28.0, 124.0, 108.0];
+        let build_layer = |layer_clip: [f32; 4]| {
+            let open = Instance::begin_layer([20.0, 20.0, 120.0, 100.0], layer_clip, LayerSpec { opacity: 0.85, ..Default::default() });
+            let open = if turned { open.turned(0.35, [80.0, 70.0]) } else { open };
+            vec![
+                open,
+                Instance {
+                    rect: [28.0, 28.0, 104.0, 84.0],
+                    radii: [8.0; 4],
+                    fill: [0.85, 0.35, 0.25, 1.0],
+                    params: [0.0, KIND_RECT, 0.0, 1.0],
+                    clip: NO_CLIP,
+                    ..Instance::zeroed()
+                },
+                Instance::end_layer(),
+            ]
+        };
+        let mut render = |insts: &[Instance]| {
+            renderer.prepare(device, queue, &mut text.atlas, insts, (w, h));
+            let mut enc = device.create_command_encoder(&Default::default());
+            renderer.draw(&mut enc, &target.view, clear);
+            target.copy(&mut enc);
+            renderer.submit(queue, enc);
+            target.read(device)
+        };
+        let clipped_px = render(&build_layer(clip));
+        let unclipped_px = render(&build_layer(NO_CLIP));
+        assert_interior_exact_and_outside_clear(
+            if turned { "turned_layer" } else { "upright_layer" },
+            &clipped_px,
+            &unclipped_px,
+            clear_bgra,
+            (w, h),
+            clip,
+        );
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn gpu_vs_clip_image_fast_and_backdrop_composite_preserve_interior_bits_and_drop_outside() {
+    let Some(gpu) = Gpu::test_headless() else { return };
+    let (device, queue) = (&gpu.device, &gpu.queue);
+    let (w, h) = (160u32, 128u32);
+    let clear = [0.1, 0.14, 0.2, 1.0];
+
+    let mut rgba = Vec::with_capacity(16 * 16 * 4);
+    for y in 0..16u8 {
+        for x in 0..16u8 {
+            rgba.extend_from_slice(&[x * 16, y * 16, 240 - x * 12, 255]);
+        }
+    }
+    let cache = crate::ImageCache::new(std::sync::Arc::new(|| {}));
+    let decoded = cache.rgba(16, 16, rgba);
+    decoded.wait().expect("decode image");
+    let guard = crate::pixels::Pixels::from_rgba(16, 16, [255, 0, 255, 255].repeat(256));
+    let pm = shader_consts::IMAGE_FLAG_PREMULTIPLIED as f32;
+
+    // 1. `image_fast.wgsl`: partially clipped scaled image must match unclipped bit-for-bit
+    //    inside the clip (verifying UV invariance) and match uber `shader.wgsl` across the clip.
+    for format in [OFFSCREEN_FORMAT, OFFSCREEN_FORMAT_LINEAR] {
+        let mut text = crate::text::TextSystem::new(&[], ("Inter", "Inter"));
+        let mut images = crate::pixels::ImageAtlas::default();
+        assert!(images.place(&guard, [16.0, 16.0]).is_some());
+        let placed = images.place(decoded.pixels(), [96.0, 80.0]).expect("place image");
+        assert!(images.place(&guard, [16.0, 16.0]).is_some());
+        let uv = placed.rect.map(|v| v as f32);
+
+        let clip = [36.25, 28.75, 116.5, 92.25];
+        let mut round_fade = [0u32; 4];
+        round_fade[3] = pack_clip_radii(clip, [10.0; 4]);
+        let make_img = |c: [f32; 4], fade: [u32; 4]| {
+            vec![Instance {
+                rect: [16.0, 12.0, 128.0, 104.0],
+                radii: [8.0; 4],
+                fill: [0.0, 0.0, 0.0, 0.95],
+                params: [placed.page as f32, KIND_IMAGE, pm, 1.0],
+                uv,
+                clip: c,
+                fade,
+                ..Instance::zeroed()
+            }]
+        };
+
+        let mut renderer = Renderer::try_create(device, format, false).expect("windfoil renderer");
+        renderer.upload_images(device, queue, &mut images);
+        let fast_shader = dxbc::Shaders::one(device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("vs clip test image_fast"),
+            source: wgpu::ShaderSource::Wgsl(variant::image_fast_wgsl().into()),
+        }));
+        let fast_pipe = Renderer::pipeline_with(
+            device,
+            &renderer.layout,
+            &fast_shader,
+            format,
+            renderer.vertex_entry,
+            "vs clip test image_fast",
+            blend_state(Blend::SourceOver),
+        );
+        let target = Offscreen::with_format(device, w, h, format);
+
+        let draw_once = |renderer: &mut Renderer, text: &mut crate::text::TextSystem, insts: &[Instance]| {
+            renderer.prepare(device, queue, &mut text.atlas, insts, (w, h));
+            assert_eq!(renderer.kinds, vec![RunKind::FastImageLarge]);
+            let mut enc = device.create_command_encoder(&Default::default());
+            renderer.draw(&mut enc, &target.view, clear);
+            target.copy(&mut enc);
+            renderer.submit(queue, enc);
+            target.read(device)
+        };
+
+        let clipped_insts = make_img(clip, round_fade);
+        let unclipped_insts = make_img(NO_CLIP, [0; 4]);
+        renderer.pinned_building.cancel_and_join();
+        renderer.pinned = Some(Vec::new());
+        let uber_clipped = draw_once(&mut renderer, &mut text, &clipped_insts);
+
+        renderer.pinned = Some(vec![None, None, None, None, Some(fast_pipe)]);
+        let fast_unclipped = draw_once(&mut renderer, &mut text, &unclipped_insts);
+        let fast_clipped = draw_once(&mut renderer, &mut text, &clipped_insts);
+
+        let mut max_diff = 0u8;
+        for (&a, &b) in uber_clipped.iter().zip(&fast_clipped) {
+            max_diff = max_diff.max(a.abs_diff(b));
+        }
+        assert!(max_diff <= 1, "{format:?}: image_fast clipped drifted from uber by {max_diff} LSB");
+
+        // Compare clear pixel from corner (0, 0) which is outside `rect`.
+        let clear_px: [u8; 4] = fast_clipped[0..4].try_into().unwrap();
+        // Rounded clip has radius 10 at corners, so check bit-exact interior inset past corner radius.
+        let inner = [clip[0] + 10.0, clip[1] + 10.0, clip[2] - 10.0, clip[3] - 10.0];
+        for y in (inner[1].ceil() as u32)..(inner[3].floor() as u32) {
+            for x in (inner[0].ceil() as u32)..(inner[2].floor() as u32) {
+                let at = ((y * w + x) * 4) as usize;
+                assert_eq!(
+                    &fast_clipped[at..at + 4],
+                    &fast_unclipped[at..at + 4],
+                    "{format:?}: image_fast interior ({x},{y}) drifted from NO_CLIP"
+                );
+            }
+        }
+        // Fully clipped `image_fast` emits zero fragments.
+        let hidden = make_img([200.0, 200.0, 240.0, 240.0], [0; 4]);
+        let hidden_px = draw_once(&mut renderer, &mut text, &hidden);
+        for chunk in hidden_px.chunks_exact(4) {
+            assert_eq!(chunk, &clear_px, "{format:?}: disjoint image_fast quad leaked non-clear pixel");
+        }
+    }
+
+    // 2. `backdrop_composite.wgsl`: partially clipped backdrop blur matches unclipped interior
+    //    bit-for-bit and leaves pixels outside the clip untouched.
+    let mut renderer = Renderer::new(device, OFFSCREEN_FORMAT);
+    let mut text = crate::text::TextSystem::new(&[], ("Inter", "Inter"));
+    let target = Offscreen::with_format(device, w, h, OFFSCREEN_FORMAT);
+    let clip = [36.0, 24.0, 124.0, 100.0];
+    let build_scene = |blur_clip: [f32; 4]| {
+        let mut scene = Vec::new();
+        for x in (0..w).step_by(8) {
+            let fill = if (x / 8) % 2 == 0 { [0.9, 0.2, 0.15, 1.0] } else { [0.15, 0.85, 0.3, 1.0] };
+            scene.push(Instance {
+                rect: [x as f32, 0.0, 8.0, h as f32],
+                fill,
+                params: [0.0, KIND_RECT, 0.0, 1.0],
+                clip: NO_CLIP,
+                ..Instance::zeroed()
+            });
+        }
+        scene.push(Instance {
+            rect: [12.0, 10.0, 136.0, 108.0],
+            radii: [8.0; 4],
+            fill: [0.0, 0.0, 0.0, 1.0],
+            params: [8.0, KIND_BACKDROP_BLUR, 0.0, 1.0],
+            clip: blur_clip,
+            ..Instance::zeroed()
+        });
+        scene
+    };
+    let render_bd = |renderer: &mut Renderer, text: &mut crate::text::TextSystem, insts: &[Instance]| {
+        renderer.prepare(device, queue, &mut text.atlas, insts, (w, h));
+        let mut enc = device.create_command_encoder(&Default::default());
+        renderer.draw(&mut enc, &target.view, clear);
+        target.copy(&mut enc);
+        renderer.submit(queue, enc);
+        target.read(device)
+    };
+    let stripes_only = &build_scene(NO_CLIP)[..20];
+    let bg_px = render_bd(&mut renderer, &mut text, stripes_only);
+    let bd_unclipped = render_bd(&mut renderer, &mut text, &build_scene(NO_CLIP));
+    let bd_clipped = render_bd(&mut renderer, &mut text, &build_scene(clip));
+    let bd_hidden = render_bd(&mut renderer, &mut text, &build_scene([200.0, 200.0, 240.0, 240.0]));
+    assert_eq!(bd_hidden, bg_px, "disjoint backdrop_composite quad must not alter background");
+
+    // Inside the clip interior, backdrop blur samples must match unclipped bit-for-bit,
+    // and outside the clip ±1 px apron, pixels must match the unblurred stripes bit-for-bit.
+    for y in 0..h {
+        for x in 0..w {
+            let at = ((y * w + x) * 4) as usize;
+            if x >= 38 && x < 122 && y >= 26 && y < 98 {
+                assert_eq!(
+                    &bd_clipped[at..at + 4],
+                    &bd_unclipped[at..at + 4],
+                    "backdrop_composite interior ({x},{y}) drifted from unclipped"
+                );
+            } else if x < 35 || x >= 125 || y < 23 || y >= 101 {
+                assert_eq!(
+                    &bd_clipped[at..at + 4],
+                    &bg_px[at..at + 4],
+                    "backdrop_composite outside clip ({x},{y}) modified background"
+                );
+            }
+        }
+    }
+}

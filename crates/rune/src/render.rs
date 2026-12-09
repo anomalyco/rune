@@ -94,6 +94,8 @@ mod residency_tests;
 #[cfg(test)]
 pub(crate) use prewarm_tests::lock_prewarm_for_test;
 #[cfg(test)]
+mod vs_clip_tests;
+#[cfg(test)]
 #[path = "render/warm_tests.rs"]
 mod warm_tests;
 #[cfg(all(test, not(target_arch = "wasm32")))]
