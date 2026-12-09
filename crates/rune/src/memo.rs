@@ -81,6 +81,9 @@ mod selector_fast_path_tests;
 pub(crate) mod snapshot;
 #[cfg(test)]
 mod tests;
+mod verify;
+#[cfg(test)]
+mod verify_tests;
 
 pub(crate) use built::Built;
 #[cfg(test)]
@@ -135,6 +138,12 @@ pub use retained::RetainedKey;
 pub use retained::RetainedRegion;
 pub use retained::RetainedStats;
 pub use snapshot::snapshot;
+pub use verify::MemoVerifyMode;
+pub use verify::clear_stale_memo_reuses;
+pub use verify::clear_verify_mode;
+pub use verify::set_verify_mode;
+pub use verify::stale_memo_reuses;
+pub use verify::verify_mode;
 
 struct Entry {
     id: Rc<str>,
@@ -182,6 +191,12 @@ pub(crate) struct MemoCache {
     pub(crate) hits: u64,
     pub(crate) misses: u64,
     gauges: retention::MemoGauges,
+    #[cfg(debug_assertions)]
+    verify_mode: Option<verify::MemoVerifyMode>,
+    #[cfg(debug_assertions)]
+    verify_hits: u64,
+    #[cfg(debug_assertions)]
+    stale_reuses: Vec<String>,
     #[cfg(test)]
     pub(crate) builds: usize,
     #[cfg(test)]
@@ -206,7 +221,45 @@ impl MemoCache {
 
     /// No memos, counting passes on from this cache's, for a build that must start from scratch.
     pub(crate) fn emptied(&self) -> MemoCache {
-        MemoCache { pass: self.pass, keep_epoch: self.keep_epoch, hits: self.hits, misses: self.misses, ..MemoCache::default() }
+        MemoCache {
+            pass: self.pass,
+            keep_epoch: self.keep_epoch,
+            hits: self.hits,
+            misses: self.misses,
+            #[cfg(debug_assertions)]
+            verify_mode: self.verify_mode,
+            #[cfg(debug_assertions)]
+            verify_hits: self.verify_hits,
+            ..MemoCache::default()
+        }
+    }
+
+    #[inline]
+    pub(crate) fn set_verify_mode(&mut self, mode: verify::MemoVerifyMode) {
+        #[cfg(debug_assertions)]
+        {
+            self.verify_mode = Some(mode);
+        }
+        #[cfg(not(debug_assertions))]
+        let _ = mode;
+    }
+
+    #[inline]
+    pub(crate) fn stale_reuses(&self) -> &[String] {
+        #[cfg(debug_assertions)]
+        {
+            &self.stale_reuses
+        }
+        #[cfg(not(debug_assertions))]
+        {
+            &[]
+        }
+    }
+
+    #[inline]
+    pub(crate) fn clear_stale_reuses(&mut self) {
+        #[cfg(debug_assertions)]
+        self.stale_reuses.clear();
     }
 
     #[cfg(test)]
@@ -811,7 +864,16 @@ fn prepare_memo_step(key: &str, raw_version: u64) -> MemoStep {
 #[cfg_attr(debug_assertions, track_caller)]
 fn memo_inner(key: String, raw_version: u64, region: bool, build: &mut dyn FnMut() -> El) -> El {
     let (id, version, store) = match prepare_memo_step(&key, raw_version) {
-        MemoStep::Reuse(built) => return built.placeholder(Some(key)),
+        MemoStep::Reuse(built) => {
+            #[cfg(debug_assertions)]
+            if !region && let Some(strict) = verify::should_verify_hit() {
+                let check_key = key.clone();
+                let el = built.placeholder(Some(key));
+                verify::verify_memo_hit(&el, &built, check_key, strict, build);
+                return el;
+            }
+            return built.placeholder(Some(key));
+        }
         MemoStep::Plain => return keyed(build(), key),
         MemoStep::Build { id, version, store } => (id, version, store),
     };
