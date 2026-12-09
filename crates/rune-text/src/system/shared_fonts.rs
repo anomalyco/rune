@@ -1,15 +1,19 @@
-//! Process-wide shared default `fontique::Collection`, `SourceCache`, `FamilyAliases`, and
-//! `LoadedFiles` for multi-window and thread-local `TextSystem`s constructed with default
-//! (`fonts.is_empty()`) fonts.
+//! Process-wide shared `fontique::Collection`, `SourceCache`, `FamilyAliases`, and `LoadedFiles`
+//! for multi-window and thread-local `TextSystem`s constructed with default (`fonts.is_empty()`)
+//! or repeated custom `&'static [u8]` font slices.
 //!
-//! Custom non-empty `fonts` slices, `TextSystem::empty()`, and isolated unit-test instances keep
-//! private collections so custom app fonts and parallel tests never interfere with each other.
+//! Each distinct custom `&'static [u8]` font set (up to [`MAX_CUSTOM_FONT_SETS`]) gets its own
+//! isolated shared store keyed by exact `(ptr, len)` slice identities. `TextSystem::empty()`,
+//! `TextSystem::with_config`, overflow custom font sets, and isolated unit-test instances keep
+//! private collections so independent apps and parallel tests never interfere with each other.
 
 use std::sync::{Arc, Mutex, OnceLock};
 
 use parley::fontique::{Collection, CollectionOptions, FamilyId, SourceCache};
 
 use crate::fonts::aliases::FamilyAliases;
+#[cfg(all(target_arch = "wasm32", feature = "embedded-fonts"))]
+use crate::fonts::default_fonts::DEFAULT_FAMILIES;
 use crate::fonts::default_fonts::DEFAULT_FONTS;
 use crate::fonts::face_weights;
 #[cfg(all(target_arch = "wasm32", feature = "embedded-fonts"))]
@@ -18,8 +22,20 @@ use crate::fonts::full_faces;
 use crate::fonts::platform_face;
 use crate::fonts::system_fonts::LoadedFiles;
 
-/// Coordinates collection-wide mutations across every `TextSystem` sharing one default
-/// `fontique::Collection`.
+/// Maximum number of distinct custom `&'static [u8]` font sets retained in the process-wide cache.
+/// Callers beyond this bound fall back to an isolated per-`TextSystem` collection.
+pub(crate) const MAX_CUSTOM_FONT_SETS: usize = 8;
+
+type FontSetKey = Vec<(usize, usize)>;
+type FontSetSlot = Arc<OnceLock<Arc<SharedDefaultFonts>>>;
+
+#[inline]
+fn slice_identity(data: &'static [u8]) -> (usize, usize) {
+    (data.as_ptr() as usize, data.len())
+}
+
+/// Coordinates collection-wide mutations across every `TextSystem` sharing one
+/// `fontique::Collection` (either the default store or a cached custom `&'static [u8]` font set).
 #[derive(Default)]
 pub(crate) struct SharedCollectionState {
     /// Count of runtime-added faces (`full_faces::ARRIVED`) already swapped into the shared
@@ -44,8 +60,10 @@ pub(crate) struct SharedFontParts {
     pub(crate) state: Arc<SharedCollectionState>,
 }
 
-/// Process-wide template holding the default bundled faces (`DEFAULT_FONTS`) in a shared
-/// `fontique::Collection` and `SourceCache` alongside shared alias and loaded-file tracking.
+/// Process-wide template holding default bundled faces (`DEFAULT_FONTS`) or a cached custom
+/// `&'static [u8]` font set in a shared `fontique::Collection` and `SourceCache` alongside shared
+/// alias and loaded-file tracking. Callers passing custom fonts should prefer `static` slices
+/// over `const` items so `(ptr, len)` cache keys remain address-stable across call sites.
 pub(crate) struct SharedDefaultFonts {
     collection: Collection,
     source_cache: SourceCache,
@@ -58,17 +76,41 @@ pub(crate) struct SharedDefaultFonts {
 impl SharedDefaultFonts {
     /// Builds a fresh shared default store containing `DEFAULT_FONTS` (and web's `platform_face`).
     pub(crate) fn new() -> Self {
+        Self::with_fonts(&[])
+    }
+
+    /// Builds a fresh shared font store containing `fonts` (or `DEFAULT_FONTS` when `fonts` is
+    /// empty), keeping web's fallback fill-in and `platform_face` registration identical to
+    /// `TextSystem::new_isolated`.
+    pub(crate) fn with_fonts(fonts: &[&'static [u8]]) -> Self {
         let mut collection =
             Collection::new(CollectionOptions { shared: false, system_fonts: false });
         let mut family_aliases = FamilyAliases::new_shared();
+        let list: &[&'static [u8]] = if fonts.is_empty() { DEFAULT_FONTS } else { fonts };
         let mut registered = Vec::new();
-        for data in DEFAULT_FONTS {
+        for data in list {
             let mut added = face_weights::register(&mut collection, &mut family_aliases, data);
             added.sort_unstable();
             registered.extend(added);
         }
+        // A web app's own fonts first: the embedded faces fill in only a family it brought none
+        // of, so they never stand in for its own, and the full Inter faces are fetched only when
+        // the embedded Inter is in use.
         #[cfg(all(target_arch = "wasm32", feature = "embedded-fonts"))]
-        full_faces::note_embedded_inter();
+        {
+            let fill: Vec<bool> = DEFAULT_FAMILIES
+                .iter()
+                .map(|f| fonts.is_empty() || family_aliases.resolve_id(&mut collection, f).is_none())
+                .collect();
+            for (data, _) in
+                DEFAULT_FONTS.iter().zip(&fill).filter(|(_, fill)| **fill && !fonts.is_empty())
+            {
+                face_weights::register(&mut collection, &mut family_aliases, data);
+            }
+            if fill[0] {
+                full_faces::note_embedded_inter();
+            }
+        }
         #[cfg(target_arch = "wasm32")]
         platform_face::register(&mut collection);
         // Promote to a shared collection after initial registration so the template's local
@@ -91,6 +133,16 @@ impl SharedDefaultFonts {
         DEFAULT.get_or_init(Self::new)
     }
 
+    /// The process-wide shared store for a non-empty custom `&'static [u8]` font set, initialized
+    /// once outside the cache lock. Returns `None` once [`MAX_CUSTOM_FONT_SETS`] distinct custom
+    /// sets are already cached so callers fall back to an isolated collection.
+    #[cfg_attr(test, allow(dead_code))]
+    pub(crate) fn for_custom(fonts: &[&'static [u8]]) -> Option<Arc<Self>> {
+        static CUSTOM: CustomFontCache = CustomFontCache::new();
+        debug_assert!(!fonts.is_empty(), "empty fonts should use SharedDefaultFonts::global()");
+        CUSTOM.get_or_init(fonts)
+    }
+
     /// Clones cheap shared handles for a new `TextSystem`.
     pub(crate) fn clone_parts(&self) -> SharedFontParts {
         SharedFontParts {
@@ -104,10 +156,63 @@ impl SharedDefaultFonts {
     }
 }
 
-// Compile-time check that `SharedDefaultFonts` stays `Send + Sync` for lock-free `OnceLock` reuse.
+/// Bounded cache of shared font stores keyed by exact `(ptr, len)` tuples of `&'static [u8]`
+/// slices. `'static` guarantees pointers and contents remain valid and immutable for the process
+/// lifetime and are never freed or reused. Per-entry `OnceLock` slots keep the mutex unlocked
+/// across font parsing while ensuring each distinct key is registered once.
+#[derive(Default)]
+pub(crate) struct CustomFontCache {
+    entries: Mutex<Vec<(FontSetKey, FontSetSlot)>>,
+}
+
+impl CustomFontCache {
+    pub(crate) const fn new() -> Self {
+        Self { entries: Mutex::new(Vec::new()) }
+    }
+
+    /// Returns the shared store for `fonts`, or `None` when [`MAX_CUSTOM_FONT_SETS`] distinct
+    /// custom font sets are already cached.
+    pub(crate) fn get_or_init(&self, fonts: &[&'static [u8]]) -> Option<Arc<SharedDefaultFonts>> {
+        self.get_or_init_with(fonts, || SharedDefaultFonts::with_fonts(fonts))
+    }
+
+    /// Returns the shared store for `fonts`, running `build` at most once outside the cache mutex
+    /// on first insertion, or `None` once [`MAX_CUSTOM_FONT_SETS`] entries are cached.
+    pub(crate) fn get_or_init_with(
+        &self,
+        fonts: &[&'static [u8]],
+        build: impl FnOnce() -> SharedDefaultFonts,
+    ) -> Option<Arc<SharedDefaultFonts>> {
+        let slot = {
+            let mut entries = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some((_, slot)) = entries
+                .iter()
+                .find(|(k, _)| k.iter().copied().eq(fonts.iter().copied().map(slice_identity)))
+            {
+                Arc::clone(slot)
+            } else if entries.len() < MAX_CUSTOM_FONT_SETS {
+                let key: FontSetKey = fonts.iter().copied().map(slice_identity).collect();
+                let slot = Arc::new(OnceLock::new());
+                entries.push((key, Arc::clone(&slot)));
+                slot
+            } else {
+                return None;
+            }
+        };
+        Some(Arc::clone(slot.get_or_init(|| Arc::new(build()))))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn len(&self) -> usize {
+        self.entries.lock().unwrap_or_else(|e| e.into_inner()).len()
+    }
+}
+
+// Compile-time check that shared stores stay `Send + Sync` for lock-free `OnceLock` reuse.
 const _: fn() = || {
     fn assert_send_sync<T: Send + Sync>() {}
     assert_send_sync::<SharedDefaultFonts>();
+    assert_send_sync::<CustomFontCache>();
 };
 
 #[cfg(test)]

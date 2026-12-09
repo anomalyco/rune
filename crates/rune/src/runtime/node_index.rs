@@ -45,6 +45,12 @@ impl NodeIndex {
     pub(in crate::runtime) fn contains_key(&self, id: &NodeId) -> bool { self.get(id).is_some() }
     pub(in crate::runtime) fn len(&self) -> usize { self.len }
 
+    #[inline]
+    pub(in crate::runtime) fn retained_bytes(&self) -> usize {
+        self.slots.capacity() * size_of::<(NodeId, usize)>()
+            + self.overflow.capacity() * size_of::<(NodeId, usize)>()
+    }
+
     pub(in crate::runtime) fn rest(&mut self, nodes: &[super::Node]) {
         let target_slots = nodes.len().max(1).next_power_of_two();
         let slot_floor = (target_slots.saturating_mul(2)).max(64);
