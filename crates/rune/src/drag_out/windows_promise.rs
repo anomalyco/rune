@@ -33,7 +33,7 @@ use super::promise::{PromisedFile, create_staging_dir, unique_promise_names};
 
 const FILE_ATTR_NORMAL: u32 = windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_NORMAL;
 
-fn file_descriptor_format() -> u16 {
+pub(crate) fn file_descriptor_format() -> u16 {
     static FMT: OnceLock<u16> = OnceLock::new();
     // SAFETY: `wide(...)` returns a NUL-terminated UTF-16 string.
     *FMT.get_or_init(|| unsafe {
@@ -43,7 +43,7 @@ fn file_descriptor_format() -> u16 {
     })
 }
 
-fn file_contents_format() -> u16 {
+pub(crate) fn file_contents_format() -> u16 {
     static FMT: OnceLock<u16> = OnceLock::new();
     // SAFETY: `wide(...)` returns a NUL-terminated UTF-16 string.
     *FMT.get_or_init(|| unsafe {

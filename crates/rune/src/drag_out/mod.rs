@@ -33,8 +33,10 @@ pub(crate) mod promise;
 mod snapshot;
 #[cfg(target_os = "windows")]
 mod windows;
+#[cfg(all(test, target_os = "windows"))]
+pub(crate) use windows::populate_data_object;
 #[cfg(target_os = "windows")]
-mod windows_promise;
+pub(crate) mod windows_promise;
 pub use promise::PromisedFile;
 #[cfg(not(target_arch = "wasm32"))]
 mod start;
