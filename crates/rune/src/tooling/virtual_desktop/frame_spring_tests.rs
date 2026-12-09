@@ -19,7 +19,7 @@ fn plain_view(_s: &LandState, _: &mut crate::Cx<LandState>) -> El {
 
 fn open_window(app: App<LandState>, handle: Option<WindowHandle>, scale: f32) -> (Window, VirtualDesktop) {
     let mut w = Window::new(WindowSpec::from_app("panel", app), handle, &Args::default(), true, true, scale);
-    let desktop = VirtualDesktop::from_script(None, scale).unwrap();
+    let desktop = VirtualDesktop::from_script(None, f64::from(scale)).unwrap();
     w.start(&desktop);
     w.advance(0.0);
     (w, desktop)
@@ -194,10 +194,10 @@ fn window_handle_set_frame_honors_custom_spring_none_jump_and_clamping() {
 
 #[test]
 fn chaining_next_move_inside_on_frame_landed_sequences_without_timeouts() {
-    let step1 = [300.0, 200.0, 500.0, 350.0];
-    let step2 = [800.0, 420.0, 620.0, 440.0];
-    let app = App::new(AppSpec::new("panel", (400.0, 300.0), move || LandState {
-        chain_target: Some(step2),
+    const STEP1: [f32; 4] = [300.0, 200.0, 500.0, 350.0];
+    const STEP2: [f32; 4] = [800.0, 420.0, 620.0, 440.0];
+    let app = App::new(AppSpec::new("panel", (400.0, 300.0), || LandState {
+        chain_target: Some(STEP2),
         ..Default::default()
     }, plain_view))
     .window_options(WindowOptions { position: Some((100, 100)), ..Default::default() })
@@ -213,19 +213,19 @@ fn chaining_next_move_inside_on_frame_landed_sequences_without_timeouts() {
     let (mut w, _desktop) = open_window(app, None, 1.0);
     let dt = 1.0 / 60.0;
 
-    w.rt_mut::<LandState>().update(move |_, tx| {
+    w.rt_mut::<LandState>().update(|_, tx| {
         tx.instant();
-        tx.set_window_frame(step1);
+        tx.set_window_frame(STEP1);
     });
     for _ in 0..5 {
         w.advance(dt);
     }
-    assert_eq!(w.frame(), step2);
+    assert_eq!(w.frame(), STEP2);
     assert_eq!(
         w.rt_mut::<LandState>().state.events,
         vec![
-            FrameLanded { frame: step1, superseded: false },
-            FrameLanded { frame: step2, superseded: false },
+            FrameLanded { frame: STEP1, superseded: false },
+            FrameLanded { frame: STEP2, superseded: false },
         ],
     );
 }
