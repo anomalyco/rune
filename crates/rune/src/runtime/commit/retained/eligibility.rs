@@ -40,6 +40,7 @@ pub(super) fn node_subtree_spliceable(n: &Node) -> bool {
         && !n.is_secure()
         && !n.virtual_list()
         && !n.virtual_items()
+        && !n.has_portal_state()
         && n.handlers.get().is_none_or(|h| h.modal.is_none())
         && n.cold.get().is_none_or(|c| {
             c.scroll.is_none()
@@ -66,6 +67,7 @@ pub(super) fn el_splice_blocker(el: &El) -> Option<RetainedFallbackReason> {
             || c.scroll.is_some()
             || c.growth.is_some()
             || c.above.is_some()
+            || c.portal.is_some()
             || c.aspect_fit > 0.0
             || c.matched.is_some()
             || c.sticky.is_some()
@@ -89,7 +91,7 @@ pub(super) fn el_splice_blocker(el: &El) -> Option<RetainedFallbackReason> {
         if shared.focused_input {
             return Some(RetainedFallbackReason::FocusOrIme);
         }
-        if shared.has_virtual {
+        if shared.has_virtual || shared.has_portal || shared.has_overlay_target {
             return Some(RetainedFallbackReason::UnsupportedSubtree);
         }
         for child in &shared.children {

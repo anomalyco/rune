@@ -238,6 +238,7 @@ impl Measurement<'_> {
                 || container.growth.is_some()
                 || container.virtual_list()
                 || container.virtual_items()
+                || container.has_portal_state()
                 || container.text.is_some()
                 || container.input.is_some()
                 || container.is_secure()

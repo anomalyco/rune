@@ -181,6 +181,7 @@ fn own_has_retained(el: &El) -> bool {
 /// Whether `el` or anything under it mounts a [`RetainedRegion`](super::retained::RetainedRegion).
 fn el_has_retained(el: &El) -> bool {
     own_has_retained(el)
+        || el.cold.get().is_some_and(|c| c.portal.as_deref().is_some_and(|p| p.portals.iter().any(|e| el_has_retained(&e.content))))
         || el.memo_children().is_some_and(|m| m.has_retained)
         || el.children.iter().any(el_has_retained)
 }
