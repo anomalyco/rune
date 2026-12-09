@@ -338,7 +338,7 @@ pub(crate) fn plan_lru_evictions(entries: &[(u64, u64)], available_bytes: u64, m
     let mut total: u64 = alive.iter().map(|e| e.2).fold(0u64, u64::saturating_add);
     let mut evicted = Vec::new();
     while total > available_bytes || alive.len() > max_count {
-        let Some((pos, _)) = alive.iter().enumerate().min_by_key(|(_, &(idx, used, _))| (used, idx)) else {
+        let Some((pos, _)) = alive.iter().enumerate().min_by_key(|&(_, &(idx, used, _))| (used, idx)) else {
             break;
         };
         let (orig_idx, _, bytes) = alive.swap_remove(pos);
