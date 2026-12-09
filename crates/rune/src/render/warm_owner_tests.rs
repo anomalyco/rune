@@ -403,3 +403,50 @@ fn app_handle_cloned_before_or_after_gpu_loss_policy_shares_latch_and_refuses_wa
     });
     assert!(!ran.load(Ordering::SeqCst));
 }
+
+#[test]
+fn warmed_drop_joins_pinned_state_before_dropping_gpu() {
+    let Some(gpu) = test_gpu() else { return };
+    let device = gpu.device.clone();
+    let had_cache = crate::render::pipelines::cache::is_registered(&device);
+    let lease_after = Arc::downgrade(&gpu.lease);
+    let lease_worker = Arc::downgrade(&gpu.lease);
+    let device_worker = gpu.device.clone();
+
+    let Ok(mut renderer) = Renderer::try_new_warm(&gpu.device, FORMAT) else { return };
+    let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+    let gpu_alive_on_cancel = Arc::new(AtomicBool::new(false));
+    let cache_alive_on_cancel = Arc::new(AtomicBool::new(false));
+    let alive_flag = Arc::clone(&gpu_alive_on_cancel);
+    let cache_flag = Arc::clone(&cache_alive_on_cancel);
+
+    assert!(renderer.pinned_building.spawn(FORMAT, move |cancel, _sent| {
+        entered_tx.send(()).ok();
+        while !cancel.load(Ordering::Acquire) {
+            std::thread::yield_now();
+        }
+        alive_flag.store(lease_worker.strong_count() > 0, Ordering::Release);
+        cache_flag.store(
+            !had_cache || crate::render::pipelines::cache::is_registered(&device_worker),
+            Ordering::Release,
+        );
+    }));
+    entered_rx.recv().expect("pinned worker entered");
+
+    let warmed = Warmed::new(gpu, renderer, None);
+    drop(warmed);
+
+    assert!(
+        gpu_alive_on_cancel.load(Ordering::Acquire),
+        "Warmed::drop must cancel and join PinnedState before dropping Gpu",
+    );
+    assert!(
+        cache_alive_on_cancel.load(Ordering::Acquire),
+        "Warmed::drop must keep DevicePipelineGuard registered until PinnedState joins",
+    );
+    assert_eq!(lease_after.strong_count(), 0, "Gpu must drop after WarmRenderer");
+    assert!(
+        !crate::render::pipelines::cache::is_registered(&device),
+        "DevicePipelineGuard must evict after Warmed drops",
+    );
+}

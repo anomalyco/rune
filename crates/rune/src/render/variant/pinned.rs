@@ -119,7 +119,7 @@ impl PinnedState {
         target_os = "linux",
         all(test, not(target_arch = "wasm32"))
     ))]
-    pub(super) fn spawn(
+    pub(in crate::render) fn spawn(
         &mut self,
         format: wgpu::TextureFormat,
         work: impl FnOnce(Arc<AtomicBool>, mpsc::Sender<Vec<Option<wgpu::RenderPipeline>>>) + Send + 'static,
@@ -171,7 +171,7 @@ impl Renderer {
     /// `wgpu::PipelineCache`-backed WGSL on hardware Vulkan). General shader draws until ready.
     #[cfg_attr(target_os = "windows", allow(unsafe_code))]
     #[cfg_attr(not(any(target_os = "windows", target_os = "android", target_os = "linux")), allow(unused_variables))]
-    pub(super) fn start_pinned(&mut self, device: &wgpu::Device) {
+    pub(in crate::render) fn start_pinned(&mut self, device: &wgpu::Device) {
         self.pinned = None;
         self.pinned_building.cancel_active();
         #[cfg(target_os = "windows")]
@@ -230,7 +230,7 @@ impl Renderer {
 
     /// Takes the pinned pipelines once their thread has made them for this format (one made for a
     /// format the renderer has since left is dropped, and that format's next use starts again).
-    pub(super) fn take_pinned(&mut self) {
+    pub(in crate::render) fn take_pinned(&mut self) {
         #[cfg(not(target_arch = "wasm32"))]
         {
             let Some(job) = &self.pinned_building.active else {
