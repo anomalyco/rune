@@ -97,6 +97,53 @@ fn check_svg_xmlns(tag: &str, name: &str, val: &str) -> Result<bool, SvgDiagnost
     Ok(true)
 }
 
+fn apply_presentation(
+    tag: &str,
+    name: &str,
+    val: &str,
+    out: &mut Vec<(&'static str, String)>,
+    limits: &SvgLimits,
+) -> Result<(), SvgDiagnostic> {
+    match validate_presentation(tag, name, val, limits)? {
+        Pres::Emit(k, v) => {
+            set_attr(out, k, v);
+            Ok(())
+        }
+        Pres::Drop => Ok(()),
+        Pres::Unknown => Err(SvgDiagnostic::on_attr(
+            SvgDiagnosticKind::DisallowedAttribute,
+            tag,
+            name,
+            format!("disallowed attribute {name:?} on <{tag}>"),
+        )),
+    }
+}
+
+fn check_enum(tag: &str, attr: &str, val: &str, ok: &[&str]) -> Result<(), SvgDiagnostic> {
+    if ok.contains(&val.trim()) {
+        Ok(())
+    } else {
+        Err(SvgDiagnostic::on_attr(
+            SvgDiagnosticKind::InvalidValue,
+            tag,
+            attr,
+            format!("invalid {attr} {val:?} on <{tag}>"),
+        ))
+    }
+}
+
+fn check_xml_space(tag: &str, val: &str) -> Result<(), SvgDiagnostic> {
+    if matches!(val.trim(), "default" | "preserve") {
+        return Ok(());
+    }
+    Err(SvgDiagnostic::on_attr(
+        SvgDiagnosticKind::InvalidValue,
+        tag,
+        "xml:space",
+        format!("invalid xml:space {val:?} on <{tag}>"),
+    ))
+}
+
 pub(super) type RootMeta = (f32, f32, f32, Vec<(&'static str, String)>);
 
 pub(super) fn validate_root(
@@ -155,47 +202,21 @@ pub(super) fn validate_root(
             "x" | "y" => {
                 parse_length("svg", name, val, -limits.max_view_dim, limits.max_view_dim)?;
             }
-            "version" => {
-                if !matches!(val.trim(), "1.0" | "1.1" | "2.0") {
-                    return Err(SvgDiagnostic::on_attr(
-                        SvgDiagnosticKind::InvalidValue,
-                        "svg",
-                        "version",
-                        format!("invalid version {val:?} on <svg>"),
-                    ));
-                }
-            }
-            "xml:space" => {
-                if !matches!(val.trim(), "default" | "preserve") {
-                    return Err(SvgDiagnostic::on_attr(
-                        SvgDiagnosticKind::InvalidValue,
-                        "svg",
-                        "xml:space",
-                        format!("invalid xml:space {val:?} on <svg>"),
-                    ));
-                }
-            }
-            "overflow" => {
-                if !matches!(val.trim(), "visible" | "hidden" | "auto" | "scroll") {
-                    return Err(SvgDiagnostic::on_attr(
-                        SvgDiagnosticKind::InvalidValue,
-                        "svg",
-                        "overflow",
-                        format!("invalid overflow {val:?} on <svg>"),
-                    ));
-                }
-            }
+            "version" => check_enum("svg", "version", val, &["1.0", "1.1", "2.0"])?,
+            "xml:space" => check_xml_space("svg", val)?,
+            "overflow" => check_enum(
+                "svg",
+                "overflow",
+                val,
+                &["visible", "hidden", "auto", "scroll"],
+            )?,
             "preserveAspectRatio" => validate_preserve_aspect_ratio(val)?,
-            "image-rendering" => {
-                if !matches!(val.trim(), "auto" | "optimizeSpeed" | "optimizeQuality") {
-                    return Err(SvgDiagnostic::on_attr(
-                        SvgDiagnosticKind::InvalidValue,
-                        "svg",
-                        "image-rendering",
-                        format!("invalid image-rendering {val:?} on <svg>"),
-                    ));
-                }
-            }
+            "image-rendering" => check_enum(
+                "svg",
+                "image-rendering",
+                val,
+                &["auto", "optimizeSpeed", "optimizeQuality"],
+            )?,
             "text-rendering" => {
                 if !matches!(
                     val.trim(),
@@ -212,18 +233,7 @@ pub(super) fn validate_root(
             "style" => inline_style = Some(val.as_str()),
             "id" | "class" | "role" | "aria-hidden" | "aria-label" | "focusable" | "tabindex" => {}
             _ if name.starts_with("data-") => {}
-            other => match validate_presentation("svg", other, val, limits)? {
-                Pres::Emit(k, v) => set_attr(&mut pres, k, v),
-                Pres::Drop => {}
-                Pres::Unknown => {
-                    return Err(SvgDiagnostic::on_attr(
-                        SvgDiagnosticKind::DisallowedAttribute,
-                        "svg",
-                        other,
-                        format!("disallowed attribute {other:?} on <svg>"),
-                    ));
-                }
-            },
+            other => apply_presentation("svg", other, val, &mut pres, limits)?,
         }
     }
     if let Some(style) = inline_style {
@@ -284,15 +294,20 @@ pub(super) fn validate_metadata(tag: &str, attrs: &[(&str, String)]) -> Result<(
                 format!("disallowed attribute {name:?} on <{tag}>"),
             ));
         }
+        if *name == "xml:space" {
+            check_xml_space(tag, val)?;
+        }
     }
     Ok(())
 }
 
 pub(super) fn validate_group(
     attrs: &[(&str, String)],
+    parent_ctm: [f64; 6],
     limits: &SvgLimits,
-) -> Result<Vec<(&'static str, String)>, SvgDiagnostic> {
+) -> Result<(Vec<(&'static str, String)>, [f64; 6]), SvgDiagnostic> {
     let mut out = Vec::new();
+    let mut ctm = parent_ctm;
     let mut inline_style: Option<&str> = None;
     for (name, val) in attrs {
         if check_svg_xmlns("g", name, val)? {
@@ -300,37 +315,32 @@ pub(super) fn validate_group(
         }
         check_forbidden_attr("g", name, val)?;
         match *name {
-            "transform" => set_attr(&mut out, "transform", validate_transform("g", val, limits)?),
+            "transform" => {
+                let (s, next) = validate_transform("g", val, parent_ctm, limits)?;
+                ctm = next;
+                set_attr(&mut out, "transform", s);
+            }
             "style" => inline_style = Some(val.as_str()),
             "id" | "class" | "role" | "aria-hidden" | "aria-label" => {}
             _ if name.starts_with("data-") => {}
-            other => match validate_presentation("g", other, val, limits)? {
-                Pres::Emit(k, v) => set_attr(&mut out, k, v),
-                Pres::Drop => {}
-                Pres::Unknown => {
-                    return Err(SvgDiagnostic::on_attr(
-                        SvgDiagnosticKind::DisallowedAttribute,
-                        "g",
-                        other,
-                        format!("disallowed attribute {other:?} on <g>"),
-                    ));
-                }
-            },
+            other => apply_presentation("g", other, val, &mut out, limits)?,
         }
     }
     if let Some(style) = inline_style {
         validate_safe_style("g", style, &mut out, limits)?;
     }
-    Ok(out)
+    Ok((out, ctm))
 }
 
 pub(super) fn validate_shape(
     kind: ShapeKind,
     attrs: &[(&str, String)],
+    parent_ctm: [f64; 6],
     limits: &SvgLimits,
-) -> Result<Vec<(&'static str, String)>, SvgDiagnostic> {
+) -> Result<(Vec<(&'static str, String)>, [f64; 6]), SvgDiagnostic> {
     let tag = kind.tag();
     let mut out = Vec::new();
+    let mut ctm = parent_ctm;
     let mut has_d = false;
     let mut has_points = false;
     let mut inline_style: Option<&str> = None;
@@ -395,7 +405,11 @@ pub(super) fn validate_shape(
                 out.push(("points", validate_points(tag, val, limits)?));
                 has_points = true;
             }
-            (_, "transform") => out.push(("transform", validate_transform(tag, val, limits)?)),
+            (_, "transform") => {
+                let (s, next) = validate_transform(tag, val, parent_ctm, limits)?;
+                ctm = next;
+                set_attr(&mut out, "transform", s);
+            }
             (_, "pathLength") => {
                 let n = parse_finite(tag, "pathLength", val)?;
                 if !(0.0..=1e6).contains(&n) || n == 0.0 {
@@ -410,18 +424,7 @@ pub(super) fn validate_shape(
             (_, "style") => inline_style = Some(val.as_str()),
             (_, "id" | "class" | "role" | "aria-hidden" | "aria-label") => {}
             (_, n) if n.starts_with("data-") => {}
-            (_, other) => match validate_presentation(tag, other, val, limits)? {
-                Pres::Emit(k, v) => set_attr(&mut out, k, v),
-                Pres::Drop => {}
-                Pres::Unknown => {
-                    return Err(SvgDiagnostic::on_attr(
-                        SvgDiagnosticKind::DisallowedAttribute,
-                        tag,
-                        other,
-                        format!("disallowed attribute {other:?} on <{tag}>"),
-                    ));
-                }
-            },
+            (_, other) => apply_presentation(tag, other, val, &mut out, limits)?,
         }
     }
     if let Some(style) = inline_style {
@@ -441,7 +444,7 @@ pub(super) fn validate_shape(
             format!("<{tag}> missing points attribute"),
         ));
     }
-    Ok(out)
+    Ok((out, ctm))
 }
 
 pub(super) fn validate_anim(

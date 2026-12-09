@@ -603,3 +603,57 @@ fn validates_metadata_attrs_nesting_wrapper_limits_output_cap_and_strict_scanner
         );
     }
 }
+#[test]
+fn rejects_chained_and_nested_transform_amplification_reflected_quad_and_bad_meta_xml_space() {
+    // Chained scale ops in one transform attribute exceed combined scale bound (256x).
+    let chained = admit_icon_svg(
+        r##"<svg viewBox="0 0 16 16"><path d="M0 0 C4 0 4 4 8 4" stroke="#f00" stroke-dasharray="1 1" transform="scale(64) scale(64) scale(64) scale(64)"/></svg>"##,
+    )
+    .expect_err("chained scale(64)^4 rejected");
+    assert_eq!(chained.kind, SvgDiagnosticKind::LimitExceeded);
+
+    // Intermediate spike cannot hide behind a trailing downscale.
+    let spike = admit_icon_svg(
+        r#"<svg viewBox="0 0 16 16"><path d="M0 0h4" transform="scale(64) scale(64) scale(0.001)"/></svg>"#,
+    )
+    .expect_err("intermediate scale spike rejected");
+    assert_eq!(spike.kind, SvgDiagnosticKind::LimitExceeded);
+
+    // Nested group transforms accumulate scale.
+    let nested = admit_icon_svg(
+        r#"<svg viewBox="0 0 16 16"><g transform="scale(32)"><g transform="scale(32)"><path d="M0 0h4"/></g></g></svg>"#,
+    )
+    .expect_err("nested scale(32)*scale(32) rejected");
+    assert_eq!(nested.kind, SvgDiagnosticKind::LimitExceeded);
+
+    // Sibling groups do not leak CTM to each other; valid scale stays accepted.
+    assert!(
+        admit_icon_svg(
+            r#"<svg viewBox="0 0 16 16"><g transform="scale(32)"><path d="M0 0h1"/></g><g transform="scale(32)"><path d="M0 0h1"/></g></svg>"#,
+        )
+        .is_ok()
+    );
+
+    // Smooth quadratic T/t reflected control point amplification is bounded by ±max_coord.
+    assert!(
+        admit_icon_svg(r#"<svg viewBox="0 0 16 16"><path d="M0 8 Q4 2 8 8 T16 8"/></svg>"#).is_ok()
+    );
+    let quad_grow = admit_icon_svg(
+        r#"<svg viewBox="0 0 16 16"><path d="M0 0 Q1000 0 1500 0 T0 0 T1500 0 T0 0"/></svg>"#,
+    )
+    .expect_err("reflected T control point exceeds ±max_coord");
+    assert_eq!(quad_grow.kind, SvgDiagnosticKind::LimitExceeded);
+
+    // <title>/<desc> xml:space validates value strictly.
+    assert!(
+        admit_icon_svg(
+            r#"<svg viewBox="0 0 16 16"><title xml:space="preserve">ok</title><path d="M0 0"/></svg>"#,
+        )
+        .is_ok()
+    );
+    let bad_space = admit_icon_svg(
+        r#"<svg viewBox="0 0 16 16"><title xml:space="bogus">no</title><path d="M0 0"/></svg>"#,
+    )
+    .expect_err("invalid xml:space on <title> rejected");
+    assert_eq!(bad_space.kind, SvgDiagnosticKind::InvalidValue);
+}

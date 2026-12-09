@@ -33,7 +33,7 @@ use std::fmt::{self, Write as _};
 
 use scan::{Scanner, Token, emit_attrs, validate_entities};
 use validate::{validate_anim, validate_group, validate_metadata, validate_root, validate_shape};
-use values::fmt_num;
+use values::{IDENTITY_CTM, fmt_num};
 
 /// Hard admission limits for [`sanitize_svg`].
 ///
@@ -322,7 +322,7 @@ pub fn sanitize_svg(raw: &str, limits: &SvgLimits) -> Result<SanitizedSvg, SvgDi
     check_control_bytes(raw)?;
 
     let mut parser = Scanner::new(raw, limits.max_attrs_per_tag);
-    let mut stack: Vec<(&str, TagKind)> = Vec::new();
+    let mut stack: Vec<(&str, TagKind, [f64; 6])> = Vec::new();
     let mut elements = 0usize;
     let mut shapes = 0usize;
     let mut layers = 0usize;
@@ -335,7 +335,7 @@ pub fn sanitize_svg(raw: &str, limits: &SvgLimits) -> Result<SanitizedSvg, SvgDi
     while let Some(tok) = parser.next_token()? {
         match tok {
             Token::Text(txt) => {
-                if matches!(stack.last(), Some((_, TagKind::Skip))) {
+                if matches!(stack.last(), Some((_, TagKind::Skip, _))) {
                     validate_entities(txt)?;
                 } else if !txt.trim().is_empty() {
                     return Err(SvgDiagnostic::new(
@@ -345,7 +345,7 @@ pub fn sanitize_svg(raw: &str, limits: &SvgLimits) -> Result<SanitizedSvg, SvgDi
                 }
             }
             Token::Close(name) => {
-                let Some((open_name, kind)) = stack.pop() else {
+                let Some((open_name, kind, _)) = stack.pop() else {
                     return Err(SvgDiagnostic::on_element(
                         SvgDiagnosticKind::MalformedXml,
                         name,
@@ -377,7 +377,7 @@ pub fn sanitize_svg(raw: &str, limits: &SvgLimits) -> Result<SanitizedSvg, SvgDi
                 attrs,
                 self_closing,
             } => {
-                if matches!(stack.last(), Some((_, TagKind::Skip))) {
+                if matches!(stack.last(), Some((_, TagKind::Skip, _))) {
                     return Err(SvgDiagnostic::on_element(
                         SvgDiagnosticKind::DisallowedElement,
                         name,
@@ -416,14 +416,14 @@ pub fn sanitize_svg(raw: &str, limits: &SvgLimits) -> Result<SanitizedSvg, SvgDi
                         format!("SVG exceeds element limit ({})", limits.max_elements),
                     ));
                 }
-                if matches!(stack.last(), Some((_, TagKind::Anim(_)))) {
+                if matches!(stack.last(), Some((_, TagKind::Anim(_), _))) {
                     return Err(SvgDiagnostic::on_element(
                         SvgDiagnosticKind::DisallowedElement,
                         name,
                         format!("nested element <{name}> inside animation tag"),
                     ));
                 }
-                if matches!(stack.last(), Some((_, TagKind::Shape(_))))
+                if matches!(stack.last(), Some((_, TagKind::Shape(_), _)))
                     && !matches!(kind, TagKind::Anim(_) | TagKind::Skip)
                 {
                     return Err(SvgDiagnostic::on_element(
@@ -486,17 +486,24 @@ pub fn sanitize_svg(raw: &str, limits: &SvgLimits) -> Result<SanitizedSvg, SvgDi
                                 body.push('>');
                                 wrap_open = true;
                             }
-                            stack.push((name, kind));
+                            let root_ctm = if need_tx {
+                                [1.0, 0.0, 0.0, 1.0, f64::from(tx), f64::from(ty)]
+                            } else {
+                                IDENTITY_CTM
+                            };
+                            stack.push((name, kind, root_ctm));
                         }
                     }
                     TagKind::Skip => {
                         validate_metadata(name, &attrs)?;
+                        let ctm = stack.last().map_or(IDENTITY_CTM, |e| e.2);
                         if !self_closing {
-                            stack.push((name, kind));
+                            stack.push((name, kind, ctm));
                         }
                     }
                     TagKind::Group => {
-                        let kept = validate_group(&attrs, limits)?;
+                        let parent_ctm = stack.last().map_or(IDENTITY_CTM, |e| e.2);
+                        let (kept, ctm) = validate_group(&attrs, parent_ctm, limits)?;
                         if has_translucent_opacity(&kept) {
                             layers += 1;
                             if layers > limits.max_layers {
@@ -516,7 +523,7 @@ pub fn sanitize_svg(raw: &str, limits: &SvgLimits) -> Result<SanitizedSvg, SvgDi
                             body.push_str("/>");
                         } else {
                             body.push('>');
-                            stack.push((name, kind));
+                            stack.push((name, kind, ctm));
                         }
                     }
                     TagKind::Shape(sk) => {
@@ -528,18 +535,22 @@ pub fn sanitize_svg(raw: &str, limits: &SvgLimits) -> Result<SanitizedSvg, SvgDi
                                 format!("SVG exceeds shape limit ({})", limits.max_shapes),
                             ));
                         }
-                        let kept = validate_shape(sk, &attrs, limits)?;
+                        let parent_ctm = stack.last().map_or(IDENTITY_CTM, |e| e.2);
+                        let (kept, ctm) = validate_shape(sk, &attrs, parent_ctm, limits)?;
                         write!(body, "<{name}").ok();
                         emit_attrs(&mut body, &kept);
                         if self_closing {
                             body.push_str("/>");
                         } else {
                             body.push('>');
-                            stack.push((name, kind));
+                            stack.push((name, kind, ctm));
                         }
                     }
                     TagKind::Anim(ak) => {
-                        if !matches!(stack.last(), Some((_, TagKind::Group | TagKind::Shape(_)))) {
+                        if !matches!(
+                            stack.last(),
+                            Some((_, TagKind::Group | TagKind::Shape(_), _))
+                        ) {
                             return Err(SvgDiagnostic::on_element(
                                 SvgDiagnosticKind::InvalidValue,
                                 name,
@@ -555,13 +566,14 @@ pub fn sanitize_svg(raw: &str, limits: &SvgLimits) -> Result<SanitizedSvg, SvgDi
                             ));
                         }
                         let kept = validate_anim(ak, &attrs, limits)?;
+                        let ctm = stack.last().map_or(IDENTITY_CTM, |e| e.2);
                         write!(body, "<{name}").ok();
                         emit_attrs(&mut body, &kept);
                         if self_closing {
                             body.push_str("/>");
                         } else {
                             body.push('>');
-                            stack.push((name, kind));
+                            stack.push((name, kind, ctm));
                         }
                     }
                 }

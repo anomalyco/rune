@@ -47,6 +47,7 @@ pub(super) fn validate_path_data(d: &str, limits: &SvgLimits) -> Result<String, 
     };
     let mut cur = (0.0f64, 0.0f64);
     let mut sub = (0.0f64, 0.0f64);
+    let mut last_quad_ctrl: Option<(f64, f64)> = None;
     let mut segments = 0usize;
     let mut cmd: Option<u8> = None;
 
@@ -81,18 +82,35 @@ pub(super) fn validate_path_data(d: &str, limits: &SvgLimits) -> Result<String, 
         match active {
             b'Z' | b'z' => {
                 cur = sub;
+                last_quad_ctrl = None;
                 cmd = Some(active);
             }
             b'M' | b'm' => {
                 let (x, y) = p.read_pair(first_comma)?;
                 cur = p.step_point(cur, x, y, active == b'm')?;
                 sub = cur;
+                last_quad_ctrl = None;
                 cmd = Some(if active == b'M' { b'L' } else { b'l' });
             }
-            b'L' | b'l' | b'T' | b't' => {
-                let rel = active.is_ascii_lowercase();
+            b'L' | b'l' => {
                 let (x, y) = p.read_pair(first_comma)?;
-                cur = p.step_point(cur, x, y, rel)?;
+                cur = p.step_point(cur, x, y, active == b'l')?;
+                last_quad_ctrl = None;
+                cmd = Some(active);
+            }
+            b'T' | b't' => {
+                let cp = match last_quad_ctrl {
+                    Some((qx, qy)) => {
+                        let r = (2.0 * cur.0 - qx, 2.0 * cur.1 - qy);
+                        p.check_coord(r.0)?;
+                        p.check_coord(r.1)?;
+                        r
+                    }
+                    None => cur,
+                };
+                let (x, y) = p.read_pair(first_comma)?;
+                cur = p.step_point(cur, x, y, active == b't')?;
+                last_quad_ctrl = Some(cp);
                 cmd = Some(active);
             }
             b'H' | b'h' => {
@@ -100,6 +118,7 @@ pub(super) fn validate_path_data(d: &str, limits: &SvgLimits) -> Result<String, 
                 let nx = if active == b'h' { cur.0 + x } else { x };
                 p.check_coord(nx)?;
                 cur.0 = nx;
+                last_quad_ctrl = None;
                 cmd = Some(active);
             }
             b'V' | b'v' => {
@@ -107,14 +126,25 @@ pub(super) fn validate_path_data(d: &str, limits: &SvgLimits) -> Result<String, 
                 let ny = if active == b'v' { cur.1 + y } else { y };
                 p.check_coord(ny)?;
                 cur.1 = ny;
+                last_quad_ctrl = None;
                 cmd = Some(active);
             }
-            b'S' | b's' | b'Q' | b'q' => {
-                let rel = active.is_ascii_lowercase();
+            b'S' | b's' => {
+                let rel = active == b's';
                 let (x1, y1) = p.read_pair(first_comma)?;
                 let _ = p.step_point(cur, x1, y1, rel)?;
                 let (x, y) = p.read_pair(true)?;
                 cur = p.step_point(cur, x, y, rel)?;
+                last_quad_ctrl = None;
+                cmd = Some(active);
+            }
+            b'Q' | b'q' => {
+                let rel = active == b'q';
+                let (x1, y1) = p.read_pair(first_comma)?;
+                let cp = p.step_point(cur, x1, y1, rel)?;
+                let (x, y) = p.read_pair(true)?;
+                cur = p.step_point(cur, x, y, rel)?;
+                last_quad_ctrl = Some(cp);
                 cmd = Some(active);
             }
             b'C' | b'c' => {
@@ -125,6 +155,7 @@ pub(super) fn validate_path_data(d: &str, limits: &SvgLimits) -> Result<String, 
                 let _ = p.step_point(cur, x2, y2, rel)?;
                 let (x, y) = p.read_pair(true)?;
                 cur = p.step_point(cur, x, y, rel)?;
+                last_quad_ctrl = None;
                 cmd = Some(active);
             }
             b'A' | b'a' => {
@@ -139,6 +170,7 @@ pub(super) fn validate_path_data(d: &str, limits: &SvgLimits) -> Result<String, 
                 p.read_flag()?;
                 let (x, y) = p.read_pair(true)?;
                 cur = p.step_point(cur, x, y, rel)?;
+                last_quad_ctrl = None;
                 cmd = Some(active);
             }
             _ => return Err(invalid_err("invalid command in SVG path d attribute")),

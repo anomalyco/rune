@@ -504,14 +504,15 @@ impl RuntimeCore {
             self.paint.icon_anim_clocks.retain(|&(id, scope_id, icon_key), _| {
                 let Some(&idx) = tree.node_index.get(&id) else { return false };
                 let n = &tree.nodes[idx];
-                if scope_id == id.0 && n.vis.icon.as_ref().is_some_and(|(ic, _)| ic.cache_key() == icon_key) {
-                    return true;
+                if scope_id == id.0 {
+                    return n.vis.icon.as_ref().is_some_and(|(ic, _)| ic.cache_key() == icon_key);
                 }
+                // Paragraph-split (`ISOLATE`) and middle-elided chip pills paint with shifted byte
+                // offsets in `scope_id`, so retain live pill clocks by `(id, icon_key)`.
                 n.text.as_ref().is_some_and(|t| {
                     t.cold.pills.iter().any(|p| {
                         p.icon.is_some_and(|ic| {
-                            super::super::content::icon::pill_icon_scope(id, p.start) == scope_id
-                                && crate::text::IconCacheKey::Static(ic as *const crate::text::Icon as usize) == icon_key
+                            crate::text::IconCacheKey::Static(ic as *const crate::text::Icon as usize) == icon_key
                         })
                     })
                 })

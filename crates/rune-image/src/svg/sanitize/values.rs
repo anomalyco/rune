@@ -5,6 +5,80 @@
 use super::{PRESENTATION_ATTRS, SvgDiagnostic, SvgDiagnosticKind, SvgLimits};
 
 const MAX_STYLE_DECLARATIONS: usize = 32;
+/// Upper bound on combined linear scale (column and row norms) across chained and nested transforms.
+const MAX_COMBINED_SCALE: f64 = 256.0;
+pub(super) const IDENTITY_CTM: [f64; 6] = [1.0, 0.0, 0.0, 1.0, 0.0, 0.0];
+
+fn mul_affine(p: [f64; 6], c: [f64; 6]) -> [f64; 6] {
+    [
+        p[0] * c[0] + p[2] * c[1],
+        p[1] * c[0] + p[3] * c[1],
+        p[0] * c[2] + p[2] * c[3],
+        p[1] * c[2] + p[3] * c[3],
+        p[0] * c[4] + p[2] * c[5] + p[4],
+        p[1] * c[4] + p[3] * c[5] + p[5],
+    ]
+}
+
+fn check_ctm(tag: &str, m: [f64; 6], limits: &SvgLimits) -> Result<(), SvgDiagnostic> {
+    let max_tx = f64::from(limits.max_coord) * 4.0;
+    let finite = m.iter().all(|v| v.is_finite());
+    let scale_ok = m[0].hypot(m[1]) <= MAX_COMBINED_SCALE
+        && m[2].hypot(m[3]) <= MAX_COMBINED_SCALE
+        && m[0].hypot(m[2]) <= MAX_COMBINED_SCALE
+        && m[1].hypot(m[3]) <= MAX_COMBINED_SCALE;
+    if !finite || !scale_ok || m[4].abs() > max_tx || m[5].abs() > max_tx {
+        return Err(SvgDiagnostic::on_attr(
+            SvgDiagnosticKind::LimitExceeded,
+            tag,
+            "transform",
+            format!("combined transform exceeds safe scale/translation bounds on <{tag}>"),
+        ));
+    }
+    Ok(())
+}
+
+fn op_affine(op: &str, nums: &[f32]) -> [f64; 6] {
+    let f = |i: usize| f64::from(nums[i]);
+    match op {
+        "matrix" => [f(0), f(1), f(2), f(3), f(4), f(5)],
+        "translate" => [
+            1.0,
+            0.0,
+            0.0,
+            1.0,
+            f(0),
+            nums.get(1).map_or(0.0, |&v| f64::from(v)),
+        ],
+        "scale" => [
+            f(0),
+            0.0,
+            0.0,
+            nums.get(1).map_or_else(|| f(0), |&v| f64::from(v)),
+            0.0,
+            0.0,
+        ],
+        "rotate" => {
+            let (sin, cos) = f(0).to_radians().sin_cos();
+            let (cx, cy) = if nums.len() == 3 {
+                (f(1), f(2))
+            } else {
+                (0.0, 0.0)
+            };
+            [
+                cos,
+                sin,
+                -sin,
+                cos,
+                cx - cos * cx + sin * cy,
+                cy - sin * cx - cos * cy,
+            ]
+        }
+        "skewX" => [1.0, 0.0, f(0).to_radians().tan(), 1.0, 0.0, 0.0],
+        "skewY" => [1.0, f(0).to_radians().tan(), 0.0, 1.0, 0.0, 0.0],
+        _ => IDENTITY_CTM,
+    }
+}
 
 pub(super) enum Pres {
     Unknown,
@@ -452,8 +526,10 @@ pub(super) fn validate_points(
 pub(super) fn validate_transform(
     tag: &str,
     raw: &str,
+    parent_ctm: [f64; 6],
     limits: &SvgLimits,
-) -> Result<String, SvgDiagnostic> {
+) -> Result<(String, [f64; 6]), SvgDiagnostic> {
+    let mut ctm = parent_ctm;
     let mut ops = Vec::new();
     let mut rest = raw.trim();
     while !rest.is_empty() {
@@ -532,10 +608,12 @@ pub(super) fn validate_transform(
                 format!("invalid transform {op:?} arguments on <{tag}>"),
             ));
         }
+        ctm = mul_affine(ctm, op_affine(op, &nums));
+        check_ctm(tag, ctm, limits)?;
         ops.push(format!("{op}({})", fmt_num_list(&nums)));
         rest = tail.trim().trim_start_matches(',').trim();
     }
-    Ok(ops.join(" "))
+    Ok((ops.join(" "), ctm))
 }
 
 pub(super) fn parse_numbers(
