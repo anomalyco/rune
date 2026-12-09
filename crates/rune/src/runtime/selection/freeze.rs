@@ -306,7 +306,7 @@ impl RuntimeCore {
             && n.input.is_none()
             && !self.subtree_exiting(i)
             && self.selection_allowed(i)
-            && n.text().is_some_and(text_freezable)
+            && n.text().is_some_and(|t| text_freezable(t))
     }
 
     /// True when the current selection phase should keep snapshots frozen (an active press/drag

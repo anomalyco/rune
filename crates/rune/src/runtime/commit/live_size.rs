@@ -769,6 +769,7 @@ impl RuntimeCore {
             kept_lists: Vec::new(),
             released_layouts: &mut self.commit.apply_scratch.released_layouts,
             panic: &mut self.commit.panic,
+            frozen_texts: None,
         }
     }
 }
