@@ -5,6 +5,7 @@ members = [
     "crates/rune-cli",
     "crates/rune-core",
     "crates/rune-edit",
+    "crates/rune-embed",
     "crates/rune-gpu",
     "crates/rune-image",
     "crates/rune-media",
@@ -220,6 +221,7 @@ procwatch = { path = "crates/procwatch" }
 rune = { path = "crates/rune", default-features = false }
 rune-core = { path = "crates/rune-core", default-features = false }
 rune-edit = { path = "crates/rune-edit" }
+rune-embed = { path = "crates/rune-embed" }
 rune-fx = { path = "crates/rune-fx" }
 rune-gpu = { path = "crates/rune-gpu", default-features = false }
 rune-headless = { path = "crates/rune-headless" }
