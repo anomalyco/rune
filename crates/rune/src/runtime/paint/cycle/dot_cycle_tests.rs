@@ -352,12 +352,14 @@ fn dot_cycle_ca_eligibility_and_fallback_matrix() {
 #[test]
 fn dot_cycle_rtl_hidpi_and_clip_rect() {
     fn view(_: &(), _: &mut Cx<()>) -> El {
-        el().key("clip")
-            .dir(Direction::Rtl)
-            .absolute(10.0, 10.0)
-            .size(40.0, 10.0)
-            .clip_soft(0.0)
-            .child(spinner_el(Color::WHITE, 30.0).key("spin"))
+        el().key("root").size(100.0, 60.0).child(
+            el().key("clip")
+                .dir(Direction::Rtl)
+                .absolute(10.0, 10.0)
+                .size(40.0, 10.0)
+                .clip_soft(0.0)
+                .child(spinner_el(Color::WHITE, 30.0).key("spin")),
+        )
     }
     let mut rt = Runtime::new((), view, (100.0, 60.0), Env::new(true, 2.0));
     rt.core_mut().paint.set_native_dot_cycles(true);
@@ -425,6 +427,7 @@ fn dot_cycle_raised_modal_fallback_keeps_paint_keep_sound() {
             .key("spin-row")
             .absolute(10.0, 10.0)
             .size(120.0, 24.0)
+            .gap(8.0)
             .child(spinner_el(Color::WHITE, 30.0).key("spin"))
             .child(text(s.label).key("label"));
         let trailing = el()

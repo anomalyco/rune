@@ -261,7 +261,14 @@ fn instance_overlaps_rect(q: &Instance, vis: [f32; 4]) -> bool {
         }
         return q.clip[2] > vis[0] && q.clip[0] < vis[2] && q.clip[3] > vis[1] && q.clip[1] < vis[3];
     }
-    let b = intersect(super::super::shift::reach(q), q.clip);
+    let raw = if kind == KIND_RECT && q.params[2] == 0.0 && q.uv == [0.0; 4] {
+        [q.rect[0], q.rect[1], q.rect[0] + q.rect[2], q.rect[1] + q.rect[3]]
+    } else if let Some((x0, y0, x1, y1)) = q.damage_quad_bounds() {
+        [x0, y0, x1, y1]
+    } else {
+        return false;
+    };
+    let b = intersect(raw, q.clip);
     b[2] > vis[0] && b[0] < vis[2] && b[3] > vis[1] && b[1] < vis[3]
 }
 
@@ -341,11 +348,12 @@ impl RuntimeCore {
             && !self.scene.store().is_animating(node_id, P_BRIGHTNESS)
             && n.vis.resolve_color_matrix(p.pcold.color_matrix).is_none();
 
+        let in_cached_subtree = p.in_cache || self.paint.cache_inside_scratch.get(p.i).copied().unwrap_or(false);
         let ca_eligible = self.paint.native_dot_cycles && !self.paint.is_snapshot() && !self.reduced_motion
             && self.frame.live.visible() && self.time_scale > 0.0 && node_time_scale > 0.0 && self.paint.srgb_blend
             && !self.paint.has_active_retained_layers() && self.motion.flying.is_empty() && self.motion.flights().is_empty()
             && !self.subtree_exiting(p.i) && self.modal_member(p.i)
-            && !p.in_open_layer && !p.isolate && !p.in_cache && !p.skip_paint
+            && !p.in_open_layer && !p.isolate && !in_cached_subtree && !p.skip_paint
             && p.turn_index == 0 && p.direct_shape_turn.is_none() && p.cover.is_none() && (p.sc - 1.0).abs() <= 1e-5
             && p.effective_opacity >= 1.0 - 1e-4 && p.o >= 1.0 - 1e-4 && p.pinh.opacity >= 1.0 - 1e-4
             && p.pinh.paint_opacity >= 1.0 - 1e-4 && n.vis.layer_opacity >= 1.0 - 1e-4
