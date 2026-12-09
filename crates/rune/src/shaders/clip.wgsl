@@ -125,6 +125,9 @@ fn unpack_f16x2(packed: u32) -> vec2<f32> {
 }
 
 fn clip_alpha_stops(p: vec2<f32>, c: vec4<f32>, packed: vec4<u32>, stops: vec2<f32>) -> f32 {
+    if (!(c.z > c.x && c.w > c.y)) {
+        return 0.0;
+    }
     var f = vec4<f32>(0.0);
     if ((packed.x | packed.y) != 0u) {
         f = vec4<f32>(unpack_f16x2(packed.x), unpack_f16x2(packed.y));

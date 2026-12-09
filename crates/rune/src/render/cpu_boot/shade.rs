@@ -135,6 +135,9 @@ impl Clip {
     #[inline]
     pub(super) fn alpha(&self, p: [f32; 2]) -> f32 {
         let c = self.rect;
+        if !(c[2] > c[0] && c[3] > c[1]) {
+            return 0.0;
+        }
         if self.plain {
             return clamp01(p[0] - c[0] + 0.5)
                 * clamp01(p[1] - c[1] + 0.5)

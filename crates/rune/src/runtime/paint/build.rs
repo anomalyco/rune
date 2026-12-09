@@ -568,11 +568,13 @@ impl RuntimeCore {
             if matches!(direct_turn, Some((_, _, DirectTurn::Box { overlap: true }))) && effective_opacity > 0.001
                 && (paint_own * pinh.paint_opacity < 0.999 || rounded.is_some() || fade != [0.0; 4]) { isolate = true; }
             if let Some(lt) = own_turn {
-                if direct_shape_turn.is_none() && !pinh.skip_paint() && !node_turn.is_some_and(Turn::is_singular) {
+                let empty_clip = !(clip[2] > clip[0] && clip[3] > clip[1])
+                    || (!pinh.in_cache() && node_turn.is_some_and(|t| !(t.outer_clip[2] > t.outer_clip[0] && t.outer_clip[3] > t.outer_clip[1])));
+                if direct_shape_turn.is_none() && !pinh.skip_paint() && !node_turn.is_some_and(Turn::is_singular) && !empty_clip {
                     snapshot::open_turned_or_snapshot(&mut self.paint, &mut self.instances, &mut layers, (i, n.key.as_deref(), self.surfaces.len()),
                         [r[0], r[1], w, h], lt, (&mut clip, &mut fade, &mut fade_origin, &mut rounded), s);
                 } else if direct_shape_turn.is_none() {
-                    let next_clip = if node_turn.is_some_and(Turn::is_singular) { [0.0; 4] } else { NO_CLIP };
+                    let next_clip = if node_turn.is_some_and(Turn::is_singular) || empty_clip { [0.0; 4] } else { NO_CLIP };
                     (clip, fade, fade_origin, rounded) = (next_clip, [0.0; 4], NO_CLIP, None);
                 }
                 pinh.clip = NO_CLIP;
@@ -632,7 +634,7 @@ impl RuntimeCore {
                 Some(t) if !t.is_singular() => {
                     let lc = if direct_shape_turn.is_some() { NO_CLIP } else { intersect(pinh.clip, clip) };
                     let oc = t.outer_clip;
-                    r[2] >= lc[0] - m && r[0] <= lc[2] + m && r[3] >= lc[1] - m && r[1] <= lc[3] + m
+                    lc[2] > lc[0] && lc[3] > lc[1] && oc[2] > oc[0] && oc[3] > oc[1] && r[2] >= lc[0] - m && r[0] <= lc[2] + m && r[3] >= lc[1] - m && r[1] <= lc[3] + m
                         && screen_r[2] >= oc[0].max(vp[0]) - m
                         && screen_r[0] <= oc[2].min(vp[2]) + m
                         && screen_r[3] >= oc[1].max(vp[1]) - m
@@ -720,7 +722,7 @@ impl RuntimeCore {
                 self.edit.ime_option_as_alt = n.ime_option_as_alt();
                 self.edit.ime_purpose = n.ime_purpose();
             }
-            let paint_visible = if in_cache {
+            let paint_visible = clip[2] > clip[0] && clip[3] > clip[1] && if in_cache {
                 let cr = direct_shape_turn.map_or_else(
                     || paint_content::clip::expand_text_line_layout_x(n, r, sc, s),
                     |(angle, pivot)| Turn::from_layer(crate::render::LayerTransform::Rotate { angle, pivot }, [r[0], r[1], w, h], NO_CLIP).bbox(r),

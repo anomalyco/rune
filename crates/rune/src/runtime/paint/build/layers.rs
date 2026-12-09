@@ -377,7 +377,8 @@ impl RuntimeCore {
                 [r[0] - sh, r[1] - sh, r[2] + sh, r[3] + sh]
             };
             let cache_vis = match node_turn {
-                None => est_bounds[2] >= clip[0].max(vp[0]) - m
+                None => clip[2] > clip[0] && clip[3] > clip[1]
+                    && est_bounds[2] >= clip[0].max(vp[0]) - m
                     && est_bounds[0] <= clip[2].min(vp[2]) + m
                     && est_bounds[3] >= clip[1].max(vp[1]) - m
                     && est_bounds[1] <= clip[3].min(vp[3]) + m,
@@ -385,7 +386,8 @@ impl RuntimeCore {
                     let lc = intersect(pinh.clip, *clip);
                     let sb = t.bbox(est_bounds);
                     let oc = t.outer_clip;
-                    est_bounds[2] >= lc[0] - m && est_bounds[0] <= lc[2] + m
+                    lc[2] > lc[0] && lc[3] > lc[1] && oc[2] > oc[0] && oc[3] > oc[1]
+                        && est_bounds[2] >= lc[0] - m && est_bounds[0] <= lc[2] + m
                         && est_bounds[3] >= lc[1] - m && est_bounds[1] <= lc[3] + m
                         && sb[2] >= oc[0].max(vp[0]) - m && sb[0] <= oc[2].min(vp[2]) + m
                         && sb[3] >= oc[1].max(vp[1]) - m && sb[1] <= oc[3].min(vp[3]) + m
@@ -438,7 +440,7 @@ impl RuntimeCore {
         // element opens (a fade still blurs the window) and of its shadows, which skip it.
         // Under Reduce Transparency, skip the blur record so the element draws only its fill.
         let mut blur_hole = (n.vis.backdrop_blur > 0.0 && !self.host.system_reduced_transparency
-            && !skip_paint && visible
+            && !skip_paint && visible && clip[2] > clip[0] && clip[3] > clip[1]
             && effective_opacity > 0.001 && paint_own * pinh.paint_opacity * n.vis.paint_alpha > 0.001)
             .then(|| paint_slots::push_backdrop_blur(&mut self.instances, n.vis.backdrop_blur, ([r[0], r[1], w, h], radii, n.vis_flags.continuous_corners()),
                 (*clip, *fade, *fade_origin), *rounded, sc * s, (paint_own * pinh.paint_opacity * n.vis.paint_alpha).clamp(0.0, 1.0)));
@@ -458,17 +460,21 @@ impl RuntimeCore {
         }
         // The packed ABI carries one clip rectangle. Preserve a rectangular cut through
         // a rounded corner on a separate outer scope, never recenter the rounded mask.
-        if !skip_paint && paint_visible_alpha && let Some((mask, _)) = rounded.or(own_round)
-            && intersect(*clip, mask) != mask {
-            let mut marker = Instance::begin_layer([r[0], r[1], w, h], *clip, Default::default());
-            marker.fade = crate::render::pack_fade(*fade, *fade_origin, *clip);
-            layers.push((i, self.instances.len(), self.surfaces.len()));
-            self.instances.push(marker);
-            *clip = NO_CLIP; *fade = [0.0; 4]; *fade_origin = NO_CLIP;
+        if let Some((mask, _)) = rounded.or(own_round) {
+            let cut = intersect(*clip, mask);
+            if !(cut[2] > cut[0] && cut[3] > cut[1]) {
+                *clip = cut; *rounded = None; own_round = None;
+            } else if !skip_paint && paint_visible_alpha && cut != mask {
+                let mut marker = Instance::begin_layer([r[0], r[1], w, h], *clip, Default::default());
+                marker.fade = crate::render::pack_fade(*fade, *fade_origin, *clip);
+                layers.push((i, self.instances.len(), self.surfaces.len()));
+                self.instances.push(marker);
+                *clip = NO_CLIP; *fade = [0.0; 4]; *fade_origin = NO_CLIP;
+            }
         }
         // Two rounded rectangles cannot generally be represented by one rounded rectangle.
         // Consume the ancestor on an outer composite, retaining both original corner centres.
-        if !skip_paint && paint_visible_alpha && rounded.is_some() && own_round.is_some() && *rounded != own_round {
+        if !skip_paint && paint_visible_alpha && clip[2] > clip[0] && clip[3] > clip[1] && rounded.is_some() && own_round.is_some() && *rounded != own_round {
             let (mask, radii) = rounded.take().unwrap();
             let mut marker = Instance::begin_layer([r[0], r[1], w, h], mask, Default::default());
             marker.fade = crate::render::pack_fade(*fade, *fade_origin, mask);
@@ -481,10 +487,11 @@ impl RuntimeCore {
         if let Some((mask, _)) = *rounded {
             *clip = intersect(*clip, mask);
         }
+        let clip_non_empty = clip[2] > clip[0] && clip[3] > clip[1];
         // `El::cutout_circle` / `El::cutout_circles`: the subtree draws in one layer per hole
         // whose composite cuts it. The outermost hole takes any clips from above; further holes
         // nest inside it with `NO_CLIP`, intersecting their alpha masks.
-        if !skip_paint && paint_visible_alpha && !n.vis.cutouts.is_empty() {
+        if !skip_paint && paint_visible_alpha && clip_non_empty && !n.vis.cutouts.is_empty() {
             let k = sc * s;
             for &c in &n.vis.cutouts {
                 let mut marker = Instance::begin_layer([r[0], r[1], w, h], *clip, Default::default());
@@ -498,7 +505,7 @@ impl RuntimeCore {
         }
         // `El::mask_linear` / `mask_fade_x` / `mask_fade_y`: isolated layer whose composite multiplies
         // premultiplied RGBA by the evaluated gradient alpha over this element's laid-out box.
-        if !skip_paint && paint_visible_alpha && w > 0.0 && h > 0.0
+        if !skip_paint && paint_visible_alpha && clip_non_empty && w > 0.0 && h > 0.0
             && let Some(mask) = n.vis.cold.get().and_then(|vc| vc.mask.as_deref())
         {
             let start_idx = self.instances.len();
@@ -525,7 +532,7 @@ impl RuntimeCore {
         // `El::motion_blur` / `live_motion_blur` / `live_motion_blur_affine`: isolated layer whose
         // composite smears along the resolved screen-space affine velocity field while the shutter
         // is open. Stationary elements (< 0.25 px) and Reduce Motion skip isolation completely.
-        if !skip_paint && paint_visible_alpha && w > 0.0 && h > 0.0 {
+        if !skip_paint && paint_visible_alpha && clip_non_empty && w > 0.0 && h > 0.0 {
             let start_idx = self.instances.len();
             if let Some(draw) = self.resolve_node_motion_blur(n, start_idx as u32, [r[0], r[1], w, h], sc * s) {
                 let mut marker = Instance::begin_layer([r[0], r[1], w, h], *clip, Default::default());
@@ -596,7 +603,7 @@ impl RuntimeCore {
         {
             effect_emitted = true;
             let slot_o = (paint_own * pinh.paint_opacity * n.vis.paint_alpha * hairline_alpha).clamp(0.0, 1.0);
-            if !skip_paint && visible && effective_opacity > 0.001 && slot_o > 0.001 {
+            if !skip_paint && visible && clip_non_empty && effective_opacity > 0.001 && slot_o > 0.001 {
                 let hole = paint_slots::push_backdrop_effect(
                     &mut self.instances,
                     (effect, mark),
@@ -611,7 +618,7 @@ impl RuntimeCore {
                 }
             }
         }
-        if !paint_visible_alpha { *isolate = false; }
+        if !paint_visible_alpha || !clip_non_empty { *isolate = false; open_cache = false; }
         let o = if *isolate { 1.0 } else { (paint_own * pinh.paint_opacity).clamp(0.0, 1.0) };
         if !skip_paint && *isolate {
             let start_idx = self.instances.len();

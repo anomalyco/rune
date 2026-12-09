@@ -498,24 +498,29 @@ impl Renderer {
             self.draw_tile_instances(pass, format, cursor..l.begin, layer_index, target, range.end);
             if l.planned == Planned::Inline {
                 if l.clip != NO_CLIP {
-                    let edge = |v: f32, o: f32, max: u32| (v - o).clamp(0.0, max as f32) as u32;
-                    let mut x0 = edge(l.clip[0].floor(), tile_origin[0], tile_size[0]);
-                    let mut y0 = edge(l.clip[1].floor(), tile_origin[1], tile_size[1]);
-                    let mut x1 = edge(l.clip[2].ceil(), tile_origin[0], tile_size[0]);
-                    let mut y1 = edge(l.clip[3].ceil(), tile_origin[1], tile_size[1]);
-                    if let Some([ox, oy, ow, oh]) = outer_scissor {
-                        x0 = x0.max(ox);
-                        y0 = y0.max(oy);
-                        x1 = x1.min(ox + ow);
-                        y1 = y1.min(oy + oh);
-                    }
-                    if x1 > x0 && y1 > y0 {
-                        let next = [x0, y0, x1 - x0, y1 - y0];
-                        pass.set_scissor_rect(next[0], next[1], next[2], next[3]);
-                        self.draw_tile_range(pass, format, l.begin + 1..l.end, layer_index, target, tile_origin, tile_size, Some(next));
-                        match outer_scissor {
-                            Some([ox, oy, ow, oh]) => pass.set_scissor_rect(ox, oy, ow, oh),
-                            None => pass.set_scissor_rect(0, 0, tile_size[0], tile_size[1]),
+                    let cx0 = l.clip[0].max(tile_origin[0]);
+                    let cy0 = l.clip[1].max(tile_origin[1]);
+                    let cx1 = l.clip[2].min(tile_origin[0] + tile_size[0] as f32);
+                    let cy1 = l.clip[3].min(tile_origin[1] + tile_size[1] as f32);
+                    if cx1 > cx0 && cy1 > cy0 {
+                        let mut x0 = ((cx0 - tile_origin[0]).floor().clamp(0.0, tile_size[0] as f32)) as u32;
+                        let mut y0 = ((cy0 - tile_origin[1]).floor().clamp(0.0, tile_size[1] as f32)) as u32;
+                        let mut x1 = ((cx1 - tile_origin[0]).ceil().clamp(0.0, tile_size[0] as f32)) as u32;
+                        let mut y1 = ((cy1 - tile_origin[1]).ceil().clamp(0.0, tile_size[1] as f32)) as u32;
+                        if let Some([ox, oy, ow, oh]) = outer_scissor {
+                            x0 = x0.max(ox);
+                            y0 = y0.max(oy);
+                            x1 = x1.min(ox + ow);
+                            y1 = y1.min(oy + oh);
+                        }
+                        if x1 > x0 && y1 > y0 {
+                            let next = [x0, y0, x1 - x0, y1 - y0];
+                            pass.set_scissor_rect(next[0], next[1], next[2], next[3]);
+                            self.draw_tile_range(pass, format, l.begin + 1..l.end, layer_index, target, tile_origin, tile_size, Some(next));
+                            match outer_scissor {
+                                Some([ox, oy, ow, oh]) => pass.set_scissor_rect(ox, oy, ow, oh),
+                                None => pass.set_scissor_rect(0, 0, tile_size[0], tile_size[1]),
+                            }
                         }
                     }
                 } else {

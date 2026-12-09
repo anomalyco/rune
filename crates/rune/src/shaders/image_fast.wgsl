@@ -78,7 +78,7 @@ fn vs(i: In) -> Out {
     var clip_r = vec4<f32>(0.0);
     var has_clip_r = 0.0;
     if (i.fade.w != 0u) {
-        let ch = (i.clip.zw - i.clip.xy) * 0.5;
+        let ch = max((i.clip.zw - i.clip.xy) * 0.5, vec2<f32>(0.0));
         clip_r = min(unpack_clip_radii_pos(i.fade.w), vec4<f32>(min(ch.x, ch.y)));
         has_clip_r = 1.0;
     }
@@ -119,7 +119,7 @@ fn fs(i: Out) -> @location(0) vec4<f32> {
     let screen = i.pos.xy + projection.xy;
     let d = sd_rounded_clamped(screen - (i.rect_half.xy + i.rect_half.zw), i.rect_half.zw, i.radii);
     let cov = clamp(0.5 - d, 0.0, 1.0);
-    if (cov <= 0.0) {
+    if (cov <= 0.0 || !(i.clip.z > i.clip.x && i.clip.w > i.clip.y)) {
         return vec4<f32>(0.0);
     }
     let hard = clamp(vec4<f32>(screen - i.clip.xy, i.clip.zw - screen) + vec4<f32>(0.5), vec4<f32>(0.0), vec4<f32>(1.0));
