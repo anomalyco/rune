@@ -737,8 +737,8 @@ impl<S: 'static> AppHandle<S> {
     /// the returned handle before `build` runs (such as `show`, `update`, or `close`) apply as
     /// soon as the overlay connects. Inherits this app's fonts, font families, font smoothing
     /// (unless overridden on [`OverlaySpec`](crate::OverlaySpec)), emoji family,
-    /// prewarmed effects, and GPU-loss policy. Headless runs and web (`wasm32`) return a
-    /// disconnected handle.
+    /// prewarmed effects, and GPU-loss policy. Headless runs host queued overlays on the next
+    /// frame turn; web (`wasm32`) returns a disconnected handle.
     pub fn overlay<T: 'static>(
         &self,
         build: impl FnOnce() -> (crate::OverlaySpec<T>, T) + Send + 'static,

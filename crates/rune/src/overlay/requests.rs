@@ -66,7 +66,7 @@ impl<F> Queue<F> {
         }
     }
 
-    #[cfg(test)]
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     pub(super) fn is_empty(&self) -> bool {
         match self {
             Self::Open(pending) => pending.is_empty(),
@@ -286,6 +286,23 @@ pub(super) struct Requests {
     /// The `setup` waker fired.
     #[cfg(not(target_arch = "wasm32"))]
     pub woken: bool,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[cfg_attr(not(any(feature = "tooling", debug_assertions)), allow(dead_code))]
+impl Requests {
+    pub(super) fn has_pending(&self) -> bool {
+        self.input.is_some() || self.follow_pointer.is_some() || self.placement.is_some()
+            || self.display.is_some() || self.keys.is_some() || self.refollow
+            || self.visibility.is_some() || self.edge.is_some() || self.margin.is_some()
+            || self.align.is_some() || self.size.is_some() || self.fit_size.is_some()
+            || self.macos_level.is_some() || self.window_backdrop.is_some()
+            || self.exclude_from_capture.is_some() || self.xwayland_input.is_some()
+            || self.inhibit_idle.is_some() || self.inhibit_shortcuts.is_some()
+            || self.outside.is_some() || self.wayland_layer.is_some()
+            || self.exclusive_zone.is_some() || self.span_edge.is_some()
+            || self.span_insets.is_some() || !self.tokens.is_empty() || self.woken
+    }
 }
 
 #[cfg(test)]

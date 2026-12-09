@@ -22,6 +22,7 @@ impl<T: 'static> OverlaySpec<T> {
             outside_hole_frame: crate::OutsideHoleFrame::Catcher, on_outside_press: None,
             wayland_layer: crate::overlay::wayland_layer::WaylandLayerConfig::default(),
             wayland_surface: WaylandSurface::Layer,
+            scenes: &[],
         }
     }
 
@@ -206,7 +207,7 @@ impl<T: 'static> OverlaySpec<T> {
     /// (an `ImageCache` decode, a channel). It runs on the event thread when the event loop
     /// starts, before the overlay's first frame and before updates queued through its handle.
     /// Waking a shown overlay draws a frame, which polls; a hidden one runs a frame without
-    /// drawing. Headless runs don't create overlays, so they don't call it.
+    /// drawing. Headless runs invoke it once before the overlay's first frame.
     pub fn setup(mut self, f: fn(&mut T, crate::Waker)) -> Self { self.setup = Some(f); self }
     /// Called on the event thread after native creation, before the first show, and again for
     /// each window made later (Windows and macOS make a new one for each show with
@@ -628,6 +629,13 @@ impl<T: 'static> OverlaySpec<T> {
     /// holes are ignored while `bands` still apply. Ignored on other platforms.
     pub fn outside_hole_frame(mut self, frame: crate::OutsideHoleFrame) -> Self {
         self.outside_hole_frame = frame;
+        self
+    }
+    /// Named review states, as [`AppSpec::scenes`](crate::tooling::AppSpec::scenes):
+    /// `--window <overlay key> --scene NAME` shows the overlay with this state applied before its
+    /// first frame.
+    pub fn scenes(mut self, scenes: &'static [(&'static str, fn(&mut T))]) -> Self {
+        self.scenes = scenes;
         self
     }
 }

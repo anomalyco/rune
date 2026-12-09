@@ -625,8 +625,7 @@ fn run_window_factory(options: crate::RunOptions, args: Args, scope: RunScope, f
 /// own state. Windows that apps added with `App::window` or opened with `open_window` are
 /// selectable too.
 fn headless_window(windows: Vec<crate::AnyWindowSpec>, displays: &[crate::Display], args: Args, options: crate::RunOptions) -> Result<(), StartError> {
-    let mut windows = crate::windows::flatten(windows);
-    windows.extend(crate::windows::flatten(crate::windows::take_opened()));
+    let mut windows = crate::windows::flatten_with_overlays(windows.into_iter().chain(crate::windows::take_opened()));
     crate::windows::validate(&windows).map_err(StartError::Headless)?;
     let scale = displays.iter().find(|d| d.primary).unwrap_or(&displays[0]).scale as f32;
     if args.list_windows {
@@ -651,7 +650,7 @@ fn headless_window(windows: Vec<crate::AnyWindowSpec>, displays: &[crate::Displa
         return run_headless_windows(windows, args, scale);
     };
     if windows.len() > 1
-        && windows.iter().any(crate::AnyWindowSpec::is_shared)
+        && windows.iter().any(|w| w.is_shared() || w.is_overlay())
         && args.html.is_none()
         && !args.list_scenes
         && args.list_stories.is_none()

@@ -67,6 +67,7 @@ impl Window {
             WindowInit {
                 key: spec.key,
                 shared_core,
+                #[cfg(not(target_arch = "wasm32"))] overlay_defaults: None,
                 shortcuts_core,
                 shortcuts,
                 menus,

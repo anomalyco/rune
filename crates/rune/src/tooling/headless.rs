@@ -18,6 +18,7 @@ mod chrome;
 #[path = "headless/frame.rs"]
 mod frame;
 #[path = "headless/gpu_sink.rs"] mod gpu_sink;
+#[cfg(not(target_arch = "wasm32"))] #[path = "headless/overlay.rs"] mod overlay;
 #[path = "headless/plan.rs"] mod plan;
 #[path = "headless/shared.rs"]
 mod shared;
@@ -34,6 +35,7 @@ pub(super) use chrome::traffic_light_overlaps;
 use chrome::report_traffic_light_overlaps;
 use frame::{HeadlessFrame, HeadlessLoop};
 pub(crate) use timeline::Timeline;
+#[cfg(not(target_arch = "wasm32"))] pub(crate) use overlay::headless_overlay_standalone;
 pub(crate) use windows::{HostedWindow, OpenedGuard};
 use windows::{WindowPool, await_key_in_pool, fire_in_pool};
 
@@ -104,7 +106,7 @@ pub fn headless<S: 'static>(app: crate::app::App<S>, args: Args) {
 pub(crate) fn try_headless<S: 'static>(mut app: crate::app::App<S>, args: Args) -> Result<(), StartError> {
     crate::render::discard_prewarm();
     let _opened = OpenedGuard::new();
-    if app.windows.is_empty() && args.desktop.is_none() {
+    if app.windows.is_empty() && !app.has_pending_headless_overlays() && args.desktop.is_none() {
         let scale = args.scale.unwrap_or(2.0);
         let script = try_read_script(&args).map_err(StartError::Headless)?;
         let displays = try_desktop(&args, script.as_ref()).map_err(StartError::Headless)?.displays();
@@ -813,3 +815,6 @@ mod scene_window_tests;
 #[cfg(all(test, not(target_arch = "wasm32")))]
 #[path = "headless/gpu_sink_tests.rs"]
 mod gpu_sink_tests;
+#[cfg(all(test, not(target_arch = "wasm32")))]
+#[path = "headless/overlay_tests.rs"]
+mod overlay_tests;

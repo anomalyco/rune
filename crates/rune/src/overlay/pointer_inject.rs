@@ -87,6 +87,9 @@ impl PointerQueue {
         self.len = 0;
     }
 
+    #[cfg_attr(not(any(feature = "tooling", debug_assertions)), allow(dead_code))]
+    pub(super) fn is_empty(&self) -> bool { self.len == 0 }
+
     #[cfg(test)]
     pub(super) fn len(&self) -> usize { self.len }
 }
