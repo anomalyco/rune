@@ -4,7 +4,7 @@
 //! starting line's indent. A marker that stops matching fails the tests.
 
 use rune::{El, Span, col, rich, row, text};
-use rune_kit::syntax::{Paint, Syntax, highlight};
+use rune_kit::syntax::{Highlighter, Paint, Syntax};
 
 use crate::REPO;
 use crate::tokens::*;
@@ -101,7 +101,7 @@ fn paint(kind: Syntax) -> rune::Color {
 
 /// `code` as Rust, coloured like the rest of the page's code.
 pub fn colored(code: &str) -> Vec<Span> {
-    highlight(Some("rust"), code)
+    Highlighter::builtin().highlight(Some("rust"), code)
         .iter()
         .map(|(range, p)| {
             let color = match p {
