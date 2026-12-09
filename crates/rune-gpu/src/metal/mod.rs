@@ -21,7 +21,9 @@
 //!
 //! Rune's layer tweaks (materials, present timing, transactions, occlusion) reach this backend's
 //! CAMetalLayer through `gpu::with_layer`. Video planes from CoreVideo wrap as textures
-//! (`texture_from_raw`) whose owner the bind groups and command buffers using them keep.
+//! (`texture_from_raw`) whose owner the bind groups and command buffers using them keep, and
+//! bind through `wgpu::ExternalTexture` / WGSL `texture_external` (`EXTERNAL_TEXTURE`) via
+//! Naga's 3-plane + `NagaExternalTextureParams` MSL lowering.
 //! Pipeline caches (`PIPELINE_CACHE`) keep pipelines' GPU code in an `MTLBinaryArchive` (`cache`).
 //! Compute passes (including indirect dispatches), occlusion queries (`QueryType::Occlusion`),
 //! pass-boundary and between-pass timestamps (`TIMESTAMP_QUERY`,
@@ -66,6 +68,9 @@ mod encode;
 mod encode_tests;
 #[cfg(test)]
 mod errors_tests;
+mod external_texture;
+#[cfg(all(test, target_os = "macos"))]
+mod external_texture_tests;
 #[cfg(all(test, target_os = "macos"))]
 mod feature_tests;
 mod format;
@@ -182,8 +187,8 @@ pub fn module_ready(module: &wgpu::ShaderModule) -> bool {
 #[doc(hidden)]
 pub fn render_msl(wgsl: &str, entries: &[wgpu::BindGroupLayoutEntry], lang: (u8, u8)) -> [String; 2] {
     let ir = shader::Ir::parse("render_msl", wgsl, wgpu::ShaderRuntimeChecks::checked());
-    let group = layout::BindGroupLayout::new(&wgpu::BindGroupLayoutDescriptor { label: None, entries });
-    let layout = layout::PipelineLayout::from_groups(&[Some(&group)], 0);
+    let group = layout::BindGroupLayout::from_entries_unchecked(entries);
+    let layout = layout::PipelineLayout::try_from_groups(&[Some(&group)], 0).unwrap_or_else(|e| panic!("{e}"));
     [(wgpu::naga::ShaderStage::Vertex, "vs", 0), (wgpu::naga::ShaderStage::Fragment, "fs", 1)].map(|(kind, entry, s)| {
         let point = shader::Point { kind, entry: Some(entry), constants: &[] };
         shader::translate(&ir, &point, &layout.raw.stages[s], false, lang).unwrap_or_else(|e| panic!("{e}")).source

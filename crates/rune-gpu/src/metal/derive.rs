@@ -20,7 +20,7 @@ pub(super) struct Use<'a> {
     pub(super) kind: naga::ShaderStage,
 }
 
-pub(super) fn layout(uses: &[Use<'_>]) -> Result<Arc<LayoutRaw>, String> {
+pub(super) fn layout(uses: &[Use<'_>], device_features: wgpu::Features) -> Result<Arc<LayoutRaw>, String> {
     let mut groups: BTreeMap<u32, BTreeMap<u32, wgpu::BindGroupLayoutEntry>> = BTreeMap::new();
     let mut immediates = 0;
     for point in uses {
@@ -48,7 +48,7 @@ pub(super) fn layout(uses: &[Use<'_>]) -> Result<Arc<LayoutRaw>, String> {
             if binding.group >= 8 {
                 return Err(format!("bind group {} exceeds maximum (8)", binding.group));
             }
-            let ty = binding_type(module, var).map_err(|what| super::unsupported_message(format_args!("{what}")))?;
+            let ty = binding_type(module, var, device_features)?;
             match groups.entry(binding.group).or_default().entry(binding.binding) {
                 std::collections::btree_map::Entry::Occupied(mut existing) => {
                     if existing.get().ty != ty {
@@ -76,10 +76,10 @@ pub(super) fn layout(uses: &[Use<'_>]) -> Result<Arc<LayoutRaw>, String> {
     let count = groups.keys().next_back().map_or(0, |&g| g + 1);
     let layouts: Vec<BindGroupLayout> = (0..count).map(|g| {
         let entries: Vec<_> = groups.get(&g).map(|g| g.values().copied().collect()).unwrap_or_default();
-        BindGroupLayout::new(&wgpu::BindGroupLayoutDescriptor { label: None, entries: &entries })
+        BindGroupLayout::from_entries_unchecked(&entries)
     }).collect();
     let refs: Vec<_> = layouts.iter().map(Some).collect();
-    Ok(PipelineLayout::from_groups(&refs, immediates).raw)
+    PipelineLayout::try_from_groups(&refs, immediates).map(|p| p.raw)
 }
 
 /// The index of `point`'s entry point: the named one, or the module's only one of its kind.
@@ -94,8 +94,8 @@ fn entry(module: &naga::Module, point: &Use<'_>) -> Result<usize, String> {
     }
 }
 
-/// The binding type `var`'s declaration implies, or what this backend can't bind.
-fn binding_type(module: &naga::Module, var: &naga::GlobalVariable) -> Result<wgpu::BindingType, String> {
+/// The binding type `var`'s declaration implies, or a validation error if unsupported or missing a device feature.
+fn binding_type(module: &naga::Module, var: &naga::GlobalVariable, device_features: wgpu::Features) -> Result<wgpu::BindingType, String> {
     let buffer = |ty| Ok(wgpu::BindingType::Buffer { ty, has_dynamic_offset: false, min_binding_size: None });
     match var.space {
         naga::AddressSpace::Uniform => return buffer(wgpu::BufferBindingType::Uniform),
@@ -145,9 +145,12 @@ fn binding_type(module: &naga::Module, var: &naga::GlobalVariable) -> Result<wgp
                     format: wgpu_naga_bridge::map_storage_format_from_naga(format),
                     view_dimension,
                 },
-                naga::ImageClass::External => return Err("external textures".into()),
+                naga::ImageClass::External => {
+                    crate::external_texture::require_feature(device_features, "derived pipeline layout")?;
+                    wgpu::BindingType::ExternalTexture
+                }
             }
         }
-        ref other => return Err(format!("a binding of type {other:?}")),
+        ref other => return Err(super::unsupported_message(format_args!("a binding of type {other:?}"))),
     })
 }
