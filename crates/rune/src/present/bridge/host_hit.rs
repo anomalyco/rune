@@ -497,7 +497,7 @@ impl PresentBridge {
         self.gauge.set(0);
     }
 
-    fn shutdown_executor_only(&mut self) {
+    pub(super) fn shutdown_executor_only(&mut self) {
         match &mut self.executor {
             Executor::Inline(p) => p.shutdown(),
             #[cfg(not(target_arch = "wasm32"))]
@@ -529,7 +529,7 @@ impl PresentBridge {
         contents + prev + base + aux
     }
 
-    fn update_gauge(&mut self) {
+    pub(super) fn update_gauge(&mut self) {
         if procwatch::gauges_enabled() {
             let bytes = self.approx_heap_bytes();
             self.gauge.set(bytes);

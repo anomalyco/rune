@@ -12,6 +12,8 @@ use crate::present::content::{RetainedLayerContent, RetainedLayerSpec, RetainedT
 use crate::present::feedback::{MAX_FEEDBACK_QUEUE, PresenterFeedback, push_feedback_bounded};
 use crate::present::frame::PresentedFrame;
 use crate::present::geom::PresentRect;
+#[cfg(not(target_arch = "wasm32"))]
+use crate::present::patch::SnapshotReason;
 use crate::present::patch::{
     FallbackRejection, PatchApplyError, PropertyUpdate, ScenePatch, SceneSnapshot, StructuralOp,
 };
@@ -147,16 +149,19 @@ impl PresentBridge {
         let mut pending_impulses: Vec<(RetainedLayerId, Vec2)> = Vec::new();
 
         for (spec, content) in eligible {
-            let prev = self.committed.get(&spec.id);
+            let prev = self
+                .committed
+                .get(&spec.id)
+                .map(|m| (m.generation, m.last_scroll_impulse_seq));
             let generation = match prev {
-                Some(m) => m.generation,
+                Some((layer_gen, _)) => layer_gen,
                 None => self.layer_generation_for(spec.id, false),
             };
             let hit_regions = Self::build_hit_regions(&content.targets);
             let desc = Self::make_layer_desc(&spec, &content, generation, hit_regions.clone());
             descs.push(desc);
             if let Some((seq, vel)) = spec.scroll_impulse
-                && prev.and_then(|m| m.last_scroll_impulse_seq) != Some(seq)
+                && prev.and_then(|(_, last_seq)| last_seq) != Some(seq)
                 && spec.scroll.is_some()
             {
                 pending_impulses.push((spec.id, vel));
@@ -403,6 +408,7 @@ impl PresentBridge {
                         id: spec.id,
                         target: spec.opacity,
                         spring: spec.opacity_spring,
+                        force_isolated: Some(spec.force_isolated),
                     });
                     meta.opacity = spec.opacity;
                     ops_added = true;
@@ -573,9 +579,11 @@ impl PresentBridge {
         if self.contents.is_empty() {
             self.manual_active = true;
         }
-        self.next_seq = patch.end_seq.wrapping_add(1);
-        self.scene_gen = patch.scene_gen;
-        match &mut self.executor {
+        let next_seq = patch.end_seq.wrapping_add(1);
+        let scene_gen = patch.scene_gen;
+        #[cfg(not(target_arch = "wasm32"))]
+        let expected_seq = self.next_seq;
+        let res = match &mut self.executor {
             Executor::Inline(p) => p.apply_patch(patch, now_s),
             #[cfg(not(target_arch = "wasm32"))]
             Executor::Threaded(t) => match t.submit_patch(patch, now_s) {
@@ -583,9 +591,17 @@ impl PresentBridge {
                     let _ = t.sync();
                     Ok(t.latest_frame())
                 }
-                Err(_) => Err(PatchApplyError::AwaitingSnapshot),
+                Err(SubmitError::ChannelFullNeedsSnapshot) => Err(PatchApplyError::NeedsSnapshot(
+                    SnapshotReason::ChannelOverflow { expected_seq },
+                )),
+                Err(SubmitError::Disconnected) => Err(PatchApplyError::Stopped),
             },
+        };
+        if res.is_ok() {
+            self.next_seq = next_seq;
+            self.scene_gen = scene_gen;
         }
+        res
     }
 
     /// Advances `InlinePresenter` if a tick is due at `now_s`, or reads the latest frame emitted by

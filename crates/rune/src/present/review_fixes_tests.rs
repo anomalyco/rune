@@ -354,11 +354,12 @@ fn threaded_presenter_released_fences_are_lossless_past_4096() {
 
     let total: usize = MAX_RELEASED_FENCES + 512;
     let vp = PresentRect::new(0.0, 0.0, 200.0, 200.0);
-    let mut presenter = ThreadedPresenter::spawn(
+    let mut presenter = ThreadedPresenter::spawn_with(
         PresenterConfig::default().with_max_in_flight_gpu_frames(1),
         vp,
         1.0,
         ThreadedPacing::Manual,
+        None,
     )
     .unwrap();
     let expected: Vec<ResourceFence> = (1..=(total as u64)).map(ResourceFence).collect();
@@ -383,7 +384,7 @@ fn threaded_presenter_released_fences_are_lossless_past_4096() {
             0.0,
         )
         .unwrap();
-    presenter.sync().unwrap();
+    assert!(presenter.sync());
     let f1 = presenter.latest_frame().unwrap().frame_id;
     presenter
         .submit_patch(
@@ -400,7 +401,7 @@ fn threaded_presenter_released_fences_are_lossless_past_4096() {
         )
         .unwrap();
     presenter.retire_gpu_frame(f1).unwrap();
-    presenter.sync().unwrap();
+    assert!(presenter.sync());
 
     assert!(presenter.has_fence_backpressure());
     assert_eq!(presenter.pending_released_fence_count(), total);
