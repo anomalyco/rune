@@ -115,7 +115,7 @@ fn dimension_crop_and_handle_validation() {
             .contains("exceeds texture bounds")
     );
     assert!(
-        validate_crop_rect([64, 64], [u32::MAX, 0, 2, 2], Format::Nv12Video)
+        validate_crop_rect([64, 64], [u32::MAX - 1, 0, 2, 2], Format::Nv12Video)
             .unwrap_err()
             .contains("overflows")
     );
