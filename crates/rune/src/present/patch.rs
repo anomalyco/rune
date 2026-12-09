@@ -140,6 +140,13 @@ pub enum StructuralOp {
         id: RetainedLayerId,
         content_id: Option<u64>,
     },
+    /// Update a layer's base layout box and rectangular clip in place without resetting live
+    /// translation/opacity springs or scroll offset (re-clamping scroll to the new viewport size).
+    UpdateBounds {
+        id: RetainedLayerId,
+        local_bounds: PresentRect,
+        clip_rect: PresentRect,
+    },
     /// Update the window viewport rectangle and display DPI scale.
     SetViewport {
         viewport: PresentRect,

@@ -157,6 +157,8 @@ pub(crate) struct ElCold {
     pub(crate) virtual_items: Option<Rc<dyn crate::el::items::VirtualItems>>,
     /// [`El::retained`](crate::El::retained): opt-in keyed retained reactive boundary.
     pub(crate) retained: Option<Rc<crate::memo::retained::RetainedSpec>>,
+    /// [`El::retained_layer`](crate::El::retained_layer): opt-in independently presented 2D layer.
+    pub(crate) retained_layer: Option<Box<crate::present::RetainedLayerSpec>>,
     /// The memo this element was expanded from (`El::expand_memo`) to mount virtual rows.
     pub(crate) expanded_memo: Option<Rc<crate::memo::Built>>,
     /// Preserved public `memo` / `region` `(path, version)` identity when `El::expand_memo` runs.
@@ -265,6 +267,7 @@ impl Empty for ElCold {
         virtual_sticky_headers: None,
         virtual_items: None,
         retained: None,
+        retained_layer: None,
         expanded_memo: None,
         memo_identity: None,
         virtual_flat: VirtualFlat::None,

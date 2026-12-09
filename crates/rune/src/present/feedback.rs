@@ -1,4 +1,5 @@
-//! Priority-bounded presenter feedback queue and deduplicated resource fence release buffers.
+//! Priority-bounded presenter feedback queue and lossless deduplicated resource fence release
+//! buffers with soft-cap backpressure and secondary overflow draining.
 
 use std::collections::VecDeque;
 
@@ -9,7 +10,11 @@ use super::types::{FrameId, ResourceFence};
 /// Upper bound on buffered non-fence feedback notifications so a stalled app cannot grow unbounded.
 pub(crate) const MAX_FEEDBACK_QUEUE: usize = 1024;
 
-/// Upper bound on buffered released resource fence tokens before oldest entries drop.
+/// Soft batch capacity for [`ReleasedFenceQueue`]'s primary buffer.
+///
+/// Released GPU resource fence tokens past this threshold spill losslessly into the secondary
+/// overflow store and raise backpressure (`has_backpressure() == true`) instead of discarding
+/// tokens, so un-drained GPU textures or atlas slots can never leak permanently.
 pub(crate) const MAX_RELEASED_FENCES: usize = 4096;
 
 /// Advisory and lifecycle feedback produced by a presenter for the app thread.
@@ -78,41 +83,161 @@ pub(crate) fn push_feedback_bounded(
     queue.push_back(item);
 }
 
-/// Appends released resource fences with deduplication and a hard capacity ceiling.
-pub(crate) fn push_released_fences_bounded(
-    buf: &mut Vec<ResourceFence>,
-    mut incoming: Vec<ResourceFence>,
-    max_len: usize,
-) {
-    if incoming.is_empty() {
-        return;
-    }
-    buf.append(&mut incoming);
-    if buf.len() > 64 {
-        buf.sort_unstable();
-        buf.dedup();
-    }
-    if buf.len() > max_len {
-        let drop_n = buf.len() - max_len;
-        buf.drain(..drop_n);
-    }
+/// Lossless, deduplicated queue for released GPU [`ResourceFence`] tokens.
+///
+/// Keeps up to `MAX_RELEASED_FENCES` (`4,096`) sorted tokens in `primary`. Any unique released
+/// tokens beyond `soft_cap` spill into `overflow` (setting `has_backpressure() == true`) rather
+/// than being dropped, and remain drainable either in bounded chunks via [`Self::drain_batch`] or
+/// all at once via [`Self::drain_all`]. When empty or below hysteresis thresholds, backing buffers
+/// shrink cleanly.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct ReleasedFenceQueue {
+    primary: Vec<ResourceFence>,
+    overflow: Vec<ResourceFence>,
 }
 
-/// Drains sorted, deduplicated fences with `shrink_to` hysteresis, filtering out any token that
-/// was re-pinned before draining (`is_released(fence) == false`).
-pub(crate) fn drain_fences_with_hysteresis(
-    buf: &mut Vec<ResourceFence>,
-    is_released: impl Fn(ResourceFence) -> bool,
-) -> Vec<ResourceFence> {
-    if buf.is_empty() {
-        return Vec::new();
+impl ReleasedFenceQueue {
+    /// Returns `true` when unique un-drained released fences exceeded `MAX_RELEASED_FENCES` and
+    /// spilled into the lossless secondary overflow buffer.
+    #[inline]
+    pub(crate) fn has_backpressure(&self) -> bool {
+        !self.overflow.is_empty()
     }
-    let mut out = core::mem::take(buf);
-    out.sort_unstable();
-    out.dedup();
-    out.retain(|&f| is_released(f));
-    if out.capacity() > 256 && out.len() <= 64 {
-        out.shrink_to(64);
+
+    /// Total pending unique released fence tokens across primary and overflow buffers.
+    #[inline]
+    pub(crate) fn pending_len(&self) -> usize {
+        self.primary.len().saturating_add(self.overflow.len())
     }
-    out
+
+    /// Appends released resource fences with deduplication, pruning any re-pinned token before
+    /// spilling excess unique tokens losslessly into `overflow`.
+    pub(crate) fn push_filtering(
+        &mut self,
+        mut incoming: Vec<ResourceFence>,
+        soft_cap: usize,
+        is_released: impl Fn(ResourceFence) -> bool,
+    ) {
+        if incoming.is_empty() {
+            return;
+        }
+        let cap = soft_cap.max(1);
+        self.primary.append(&mut incoming);
+        if self.primary.len() > 64 || !self.overflow.is_empty() {
+            self.primary.sort_unstable();
+            self.primary.dedup();
+        }
+        if self.primary.len() > cap || !self.overflow.is_empty() {
+            self.primary.retain(|&f| is_released(f));
+            self.overflow.retain(|&f| is_released(f));
+            if !self.overflow.is_empty() {
+                self.primary.append(&mut self.overflow);
+                self.primary.sort_unstable();
+                self.primary.dedup();
+            }
+            if self.primary.len() > cap {
+                self.overflow = self.primary.split_off(cap);
+            } else {
+                self.shrink_empty_overflow();
+            }
+        }
+    }
+
+    /// Filters out tokens that were re-pinned before draining, promoting overflow back into
+    /// `primary` up to `soft_cap`.
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    pub(crate) fn retain(&mut self, is_released: impl Fn(ResourceFence) -> bool, soft_cap: usize) {
+        if self.primary.is_empty() && self.overflow.is_empty() {
+            return;
+        }
+        self.primary.retain(|&f| is_released(f));
+        if !self.overflow.is_empty() {
+            self.overflow.retain(|&f| is_released(f));
+            self.promote_overflow(soft_cap.max(1));
+        }
+    }
+
+    /// Drains every sorted, deduplicated fence across both `primary` and `overflow`, keeping only
+    /// tokens with `is_released(fence) == true`, with `shrink_to` hysteresis. Never drops tokens.
+    pub(crate) fn drain_all(
+        &mut self,
+        is_released: impl Fn(ResourceFence) -> bool,
+    ) -> Vec<ResourceFence> {
+        if self.primary.is_empty() && self.overflow.is_empty() {
+            return Vec::new();
+        }
+        let mut out = core::mem::take(&mut self.primary);
+        if !self.overflow.is_empty() {
+            let mut extra = core::mem::take(&mut self.overflow);
+            out.append(&mut extra);
+        }
+        out.sort_unstable();
+        out.dedup();
+        out.retain(|&f| is_released(f));
+        if out.capacity() > 256 && out.len() <= 64 {
+            out.shrink_to(64);
+        }
+        out
+    }
+
+    /// Secondary bounded drain returning up to `max_count` unique released fences per call while
+    /// preserving all remaining tokens in `primary`/`overflow` without loss.
+    pub(crate) fn drain_batch(
+        &mut self,
+        max_count: usize,
+        is_released: impl Fn(ResourceFence) -> bool,
+        soft_cap: usize,
+    ) -> Vec<ResourceFence> {
+        if max_count == 0 || (self.primary.is_empty() && self.overflow.is_empty()) {
+            return Vec::new();
+        }
+        let cap = soft_cap.max(1);
+        self.primary.sort_unstable();
+        self.primary.dedup();
+        self.primary.retain(|&f| is_released(f));
+        if self.primary.len() < max_count && !self.overflow.is_empty() {
+            self.overflow.retain(|&f| is_released(f));
+            self.primary.append(&mut self.overflow);
+            self.primary.sort_unstable();
+            self.primary.dedup();
+        }
+        let take = max_count.min(self.primary.len());
+        let out: Vec<ResourceFence> = self.primary.drain(..take).collect();
+        self.promote_overflow(cap);
+        if self.primary.len() > cap {
+            let mut tail = self.primary.split_off(cap);
+            if self.overflow.is_empty() {
+                self.overflow = tail;
+            } else {
+                tail.append(&mut self.overflow);
+                tail.sort_unstable();
+                tail.dedup();
+                self.overflow = tail;
+            }
+        }
+        if self.primary.capacity() > 256 && self.primary.len() <= 64 {
+            self.primary.shrink_to(64);
+        }
+        out
+    }
+
+    fn promote_overflow(&mut self, cap: usize) {
+        if self.overflow.is_empty() {
+            self.shrink_empty_overflow();
+            return;
+        }
+        let room = cap.saturating_sub(self.primary.len());
+        if room > 0 {
+            let move_n = room.min(self.overflow.len());
+            self.primary.extend(self.overflow.drain(..move_n));
+        }
+        self.shrink_empty_overflow();
+    }
+
+    #[inline]
+    fn shrink_empty_overflow(&mut self) {
+        if self.overflow.is_empty() && self.overflow.capacity() > 0 {
+            self.overflow = Vec::new();
+        }
+    }
 }

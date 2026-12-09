@@ -68,6 +68,26 @@ impl RetainedLayer {
         }
     }
 
+    /// Updates base layout bounds and clip rect in place, preserving live spring/opacity tracks
+    /// and re-clamping any active scroll track to the new viewport size without resetting offset.
+    pub(crate) fn update_bounds(
+        &mut self,
+        local_bounds: PresentRect,
+        clip_rect: PresentRect,
+    ) -> (Option<ScrollReport>, bool) {
+        self.local_bounds = local_bounds;
+        self.clip_rect = clip_rect;
+        if let Some(scroll) = &mut self.scroll {
+            let pop = scroll.populated();
+            let (moved, edges) = scroll.set_populated(pop, local_bounds.size());
+            let clamped = edges.is_any();
+            let report = (moved || clamped).then(|| scroll.make_report(self.id, Vec2::ZERO));
+            (report, clamped)
+        } else {
+            (None, false)
+        }
+    }
+
     /// Builds a layer for snapshot recovery, carrying over active spring/opacity/scroll tracks
     /// whenever `old` matches `(id, generation)` so recovery neither freezes mid-flight motion nor
     /// breaks in-flight scroll reconciliation.
@@ -318,6 +338,22 @@ pub(crate) fn build_hit_order(
         }
     }
     hit_order
+}
+
+/// Computes approximate Rust heap bytes owned by a `CommittedScene`.
+pub(crate) fn scene_heap_bytes(
+    layers: &Vec<RetainedLayer>,
+    index_cap: usize,
+    visuals_cap: usize,
+    targets_bytes: usize,
+) -> usize {
+    let layers_bytes: usize = layers.iter().map(RetainedLayer::approx_heap_bytes).sum();
+    layers.capacity() * core::mem::size_of::<RetainedLayer>()
+        + layers_bytes
+        + index_cap * (core::mem::size_of::<RetainedLayerId>() + core::mem::size_of::<usize>())
+        + visuals_cap
+            * (core::mem::size_of::<RetainedLayerId>() + core::mem::size_of::<PrevLayerVisual>())
+        + targets_bytes
 }
 
 static SCENE_GAUGE: procwatch::Gauge = procwatch::Gauge::heap("rune.present.scene");

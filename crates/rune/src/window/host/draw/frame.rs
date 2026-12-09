@@ -175,7 +175,7 @@ impl FrameHost for WindowFrame<'_> {
             compositor_animating: self.host.app.compositor_animating(),
             native_blocking,
         }
-        .allowed();
+        .allowed() && !self.host.app.rt().has_active_retained_layers();
         // Only a timer woke the resting window: build the frame first, and take no drawable
         // when it draws what's on screen.
         let quiet = l.timer_frame.take_quiet() && !hidden && !live_resize && Presented::is_valid(&l.presented)
@@ -282,7 +282,7 @@ impl FrameHost for WindowFrame<'_> {
         let next_tick = if self.state.deferred { l.native.pacing.as_ref().map(|p| p.tick_after(now)) } else { l.next_tick(now) };
         #[cfg(not(target_os = "macos"))]
         let next_tick = l.next_tick(now);
-        self.state.looped.is_none()
+        self.state.looped.is_none() && !self.host.app.rt().has_uncomposited_retained_frame()
             && renderer.srgb_blend() == self.host.app.rt().srgb_blend()
             && l.presented.as_ref().is_some_and(|p| p.unchanged_core(self.host.app.rt(), &l.config, info.animating, next_tick))
     }
@@ -577,7 +577,7 @@ impl FrameHost for WindowFrame<'_> {
         #[cfg(target_os = "macos")]
         {
             self.state.transactional = l.native.materials.presents_with_transaction();
-            if !self.state.hidden && self.host.app.rt().has_pending_after_presented() && l.native.present.is_some()
+            if !self.state.hidden && (self.host.app.rt().has_pending_after_presented() || self.host.app.rt().wants_present_feedback()) && l.native.present.is_some()
                 && let Some(log) = l.native.present_log.as_ref() { log.set_after_presented_active(true); }
         }
         l.backoff_step(BackoffEvent::Presented);
@@ -616,7 +616,7 @@ impl FrameHost for WindowFrame<'_> {
             self.state.frame_scope.end();
             #[cfg(target_os = "windows")]
             self.host.on_resize_sync_event(crate::window::win32::resize_sync::Event::DeviceLost);
-            self.host.reset_frame_presented();
+            self.host.reset_frame_presented(); self.host.note_retained_present_device_lost();
             self.host.cancel_window_after_presented();
             let outcome = if let Some(l) = self.host.win.as_mut() {
                 #[cfg(target_os = "windows")]
@@ -666,7 +666,7 @@ impl FrameHost for WindowFrame<'_> {
         let report_started = self.state.report_started.unwrap_or(now);
         let frame_seq = self.host.frame_reports.drawn_with_present(self.state.encoded, self.state.present_returned, info.presents_at, report_started, info.update_ms, self.state.urgent_admitted);
         self.host.app.inspect_frame();
-        let drawable = self.state.drawable;
+        let drawable = self.state.drawable; self.host.note_retained_frame_encoded(frame_seq, drawable, info.presents_at);
         #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
         if !self.state.hidden && self.host.wayland && let Some(seq) = drawable {
             self.host.rearm_window_wayland_presentation(seq);
@@ -702,15 +702,15 @@ impl FrameHost for WindowFrame<'_> {
             let _ = (frame_seq, drawable_seq);
         }
         #[cfg(target_os = "macos")]
-        if self.host.after_presented.has_pending_drawable() && !self.host.frame_presented.has_pending() {
+        if (self.host.after_presented.has_pending_drawable() || self.host.app.rt().has_pending_present_confirmations()) && !self.host.frame_presented.has_pending() {
             self.host.drain_macos_after_presented_only();
         }
         #[cfg(target_os = "windows")]
-        if self.host.frame_presented.has_pending() || self.host.after_presented.has_pending_drawable() {
+        if self.host.frame_presented.has_pending() || self.host.after_presented.has_pending_drawable() || self.host.app.rt().has_pending_present_confirmations() {
             self.host.poll_dxgi_present();
         }
         #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
-        if self.host.frame_presented.has_pending() || self.host.after_presented.has_in_flight_wayland_presentation() {
+        if self.host.frame_presented.has_pending() || self.host.after_presented.has_in_flight_wayland_presentation() || self.host.app.rt().has_pending_present_confirmations() {
             self.host.poll_wayland_present();
         }
         let trace_drawable = if cfg!(target_os = "macos") { drawable } else { None };
@@ -728,7 +728,7 @@ impl FrameHost for WindowFrame<'_> {
             &mut l.presented,
             self.host.app.rt(),
             &l.config,
-            info.animating || window_moving,
+            info.animating || window_moving || self.host.app.rt().retained_present_animating(),
             next_tick,
             rests,
             self.host.app.compositor_draws_own(),

@@ -373,6 +373,7 @@ impl RuntimeCore {
             || self.tree.has_raise
             || self.paint.has_lifted_anchors()
             || self.paint.paint_rank.is_some()
+            || self.paint.has_active_retained_layers()
             || crate::app_drag::peek_global().is_some()
             || self.paint.keep.recs_len() != self.tree.nodes.len()
             || (self.track_marks && self.marks.len() != self.instances.len())

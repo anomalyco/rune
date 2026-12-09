@@ -216,6 +216,12 @@ impl LayerTraits {
         Self(self.0 | Self::NON_RECTANGULAR_CLIP)
     }
 
+    /// Combines two trait bitmasks.
+    #[inline]
+    pub const fn union(self, other: Self) -> Self {
+        Self(self.0 | other.0)
+    }
+
     /// Returns the first unsupported Phase 1 trait, or `None` when eligible for independent present.
     #[inline]
     pub const fn first_unsupported(self) -> Option<FallbackReason> {

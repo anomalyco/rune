@@ -9,6 +9,7 @@ mod elements;
 mod frame;
 mod keymap;
 mod motion;
+mod present;
 mod selection;
 mod settings;
 mod test_support;

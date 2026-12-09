@@ -16,7 +16,7 @@ use crate::sync::lock_unpoisoned;
 use crate::time::{Instant, now};
 
 use super::engine::PresenterEngine;
-use super::feedback::{PresenterFeedback, drain_fences_with_hysteresis};
+use super::feedback::{MAX_RELEASED_FENCES, PresenterFeedback, ReleasedFenceQueue};
 use super::frame::{
     FrameStatus, FrameTiming, PresentCadenceStats, PresentedFrame, PresenterConfig,
 };
@@ -24,7 +24,7 @@ use super::geom::PresentRect;
 use super::hit::PresentedFrameRing;
 use super::machine::PresentState;
 use super::patch::{ScenePatch, SceneSnapshot};
-use super::query::{HitOutcome, HitQuery};
+use super::query::{HitOutcome, HitQuery, HitRejectReason, HitTimestampTrust};
 use super::registry::TargetRegistry;
 use super::types::{DeviceGeneration, FrameId, ResourceFence, SurfaceGeneration};
 
@@ -131,7 +131,7 @@ pub(super) struct PublishedState {
     pub(super) targets_gen: u64,
     pub(super) stats: PresentCadenceStats,
     pub(super) feedback: VecDeque<PresenterFeedback>,
-    pub(super) released_fences: Vec<ResourceFence>,
+    pub(super) released_fences: ReleasedFenceQueue,
     pub(super) active_fences: usize,
     pub(super) worker_wakeups: u64,
     pub(super) sync_done: u64,
@@ -213,7 +213,7 @@ impl ThreadedPresenter {
                 targets_gen: 0,
                 stats: PresentCadenceStats::default(),
                 feedback: VecDeque::new(),
-                released_fences: Vec::new(),
+                released_fences: ReleasedFenceQueue::default(),
                 active_fences: 0,
                 worker_wakeups: 0,
                 sync_done: 0,
@@ -510,6 +510,16 @@ impl ThreadedPresenter {
         guard.history.hit_test(query, &guard.targets)
     }
 
+    pub(crate) fn select_frame_for_query(
+        &self,
+        query: &HitQuery,
+    ) -> Result<(Arc<PresentedFrame>, HitTimestampTrust, Arc<TargetRegistry>), HitRejectReason>
+    {
+        let guard = lock_unpoisoned(&self.published.state);
+        let (frame, trust) = guard.history.select_frame_for_query(query)?;
+        Ok((frame, trust, Arc::clone(&guard.targets)))
+    }
+
     pub fn state(&self) -> PresentState {
         let guard = lock_unpoisoned(&self.published.state);
         guard.state
@@ -564,16 +574,37 @@ impl ThreadedPresenter {
         if guard.feedback.capacity() > 256 {
             guard.feedback.shrink_to(64);
         }
-        let fences = drain_fences_with_hysteresis(&mut guard.released_fences, |_| true);
+        let fences = guard.released_fences.drain_all(|_| true);
         if !fences.is_empty() {
             out.push(PresenterFeedback::ResourcesReleased { fences });
         }
         out
     }
 
+    /// `true` when un-drained released GPU resource fences spilled past `4,096` into overflow.
+    pub fn has_fence_backpressure(&self) -> bool {
+        let guard = lock_unpoisoned(&self.published.state);
+        guard.released_fences.has_backpressure()
+    }
+
+    /// Number of pending released GPU resource fence tokens across primary and overflow buffers.
+    pub fn pending_released_fence_count(&self) -> usize {
+        let guard = lock_unpoisoned(&self.published.state);
+        guard.released_fences.pending_len()
+    }
+
+    /// Drains all unpinned released resource fences losslessly (primary + overflow).
     pub fn drain_released_fences(&self) -> Vec<ResourceFence> {
         let mut guard = lock_unpoisoned(&self.published.state);
-        drain_fences_with_hysteresis(&mut guard.released_fences, |_| true)
+        guard.released_fences.drain_all(|_| true)
+    }
+
+    /// Drains up to `max_count` unpinned released resource fences without discarding the rest.
+    pub fn drain_released_fences_batch(&self, max_count: usize) -> Vec<ResourceFence> {
+        let mut guard = lock_unpoisoned(&self.published.state);
+        guard
+            .released_fences
+            .drain_batch(max_count, |_| true, MAX_RELEASED_FENCES)
     }
 
     /// Signals shutdown, releases all resource fences, and joins the presenter thread cleanly.

@@ -236,6 +236,7 @@ pub(super) fn prepare_window_render(
     info: &mut StepInfo,
 ) -> RenderPrep<PreparedWindowFrame> {
     let _upload = StageGuard::enter(FrameStage::Upload);
+    host.sync_retained_present_before_render();
     let (Some(l), Some((gpu, renderer))) = (host.win.as_mut(), host.gpu.as_mut()) else {
         unreachable!("window and gpu live across frame");
     };
@@ -538,7 +539,7 @@ pub(super) fn submit_and_present_window(
         );
     }
     #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
-    if host.wayland && (host.frame_presented.wanted() || host.app.rt().has_pending_after_presented() || host.after_presented.has_pending_wayland_presentation()) {
+    if host.wayland && (host.frame_presented.wanted() || host.app.rt().has_pending_after_presented() || host.after_presented.has_pending_wayland_presentation() || host.app.rt().wants_present_feedback()) {
         if l.native.wayland_present.is_none() && !l.native.wayland_present_probed {
             l.native.wayland_present_probed = true;
             l.native.wayland_present = crate::platform::wayland::presentation::SurfacePresentation::for_window(&l.window);
@@ -584,7 +585,7 @@ pub(super) fn submit_and_present_window(
     #[cfg(target_os = "windows")]
     l.native.slot.presented();
     #[cfg(target_os = "windows")]
-    if (host.frame_presented.wanted() || host.app.rt().has_pending_after_presented())
+    if (host.frame_presented.wanted() || host.app.rt().has_pending_after_presented() || host.app.rt().wants_present_feedback())
         && !gpu.is_lost()
         && let Some(surface) = l.surface.as_ref()
     {

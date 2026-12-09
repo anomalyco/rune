@@ -522,6 +522,7 @@ impl Host {
             native.materials.teardown(native.mode.handover_mut());
         }
         self.reset_frame_presented();
+        self.shutdown_retained_present();
         #[cfg(target_os = "windows")]
         self.menus.detach_window();
         self.win = None;

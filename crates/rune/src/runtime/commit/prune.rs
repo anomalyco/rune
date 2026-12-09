@@ -36,6 +36,7 @@ const F_HOVER_SCALE: u32 = 1 << 24;
 const F_GROUP_SCALE: u32 = 1 << 25;
 const F_POINTER_MOVE: u32 = 1 << 26;
 const F_NON_PREORDER: u32 = 1 << 27;
+const F_RETAINED_LAYER: u32 = 1 << 28;
 
 /// Sparse node-flag and input-routing summary for `0..present_len`, carried across `memo_reused`
 /// spans so `apply` populates `TreeState` flags and `InputIndices` without a full-tree scan.
@@ -308,6 +309,7 @@ fn classify_node_flags(
                 portal_roots.push(node_idx);
             }
             if r.looping.is_some() { bits |= F_LOOP; }
+            if r.retained_layer.is_some() { bits |= F_RETAINED_LAYER; }
             if let Some(packed) = r.scroll_edges.fade_style.packed_stops() {
                 on_fade_stops(packed);
             }
@@ -470,6 +472,7 @@ impl RuntimeCore {
     fn apply_node_flags(&mut self, bits: u32, fade_stops: Option<[f32; 2]>) -> bool {
         self.tree.has_dissolve = (bits & F_DISSOLVE) != 0;
         self.tree.has_cache = (bits & F_CACHE) != 0;
+        self.tree.has_retained_layer = (bits & F_RETAINED_LAYER) != 0;
         self.tree.has_pixel_aspect = (bits & F_PIXEL_ASPECT) != 0;
         self.tree.has_drawn_layout = (bits & F_DRAWN_LAYOUT) != 0;
         self.tree.has_mount = (bits & F_MOUNT) != 0;

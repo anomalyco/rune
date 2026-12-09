@@ -617,15 +617,16 @@ impl RuntimeCore {
             }
             let m = filter_margin + 2.0;
             let vis_r = paint_content::clip::expand_text_line_layout_x(n, screen_r, sc, s);
-            let visible = match node_turn {
+            let eff_vp = self.paint.retained_capture_cull_px().unwrap_or(vp);
+            let mut visible = match node_turn {
                 None => {
                     let vis_clip = if pinh.in_cache() { intersect(pinh.clip, clip) } else { clip };
                     // Under a clip with no area nothing draws, however near its edge.
                     vis_clip[2] > vis_clip[0] && vis_clip[3] > vis_clip[1]
-                        && vis_r[2] >= vis_clip[0].max(vp[0]) - m
-                        && vis_r[0] <= vis_clip[2].min(vp[2]) + m
-                        && vis_r[3] >= vis_clip[1].max(vp[1]) - m
-                        && vis_r[1] <= vis_clip[3].min(vp[3]) + m
+                        && vis_r[2] >= vis_clip[0].max(eff_vp[0]) - m
+                        && vis_r[0] <= vis_clip[2].min(eff_vp[2]) + m
+                        && vis_r[3] >= vis_clip[1].max(eff_vp[1]) - m
+                        && vis_r[1] <= vis_clip[3].min(eff_vp[3]) + m
                 }
                 Some(t) if !t.is_singular() => {
                     let lc = if direct_shape_turn.is_some() { NO_CLIP } else { intersect(pinh.clip, clip) };
@@ -667,6 +668,7 @@ impl RuntimeCore {
                 self.motion.schedule_loop_wake(&mut self.paint, &self.scene, self.clock, self.time_scale, node_id, lnow, now, &mut ambient);
             }
 
+            if self.tree.has_retained_layer { self.maybe_open_retained_layer(super::retained::RetainedOpenArgs { node_index: i, scale: s, r_exact, clip_px: clip, fade, has_rounded_clip: rounded.is_some(), is_turned: node_turn.is_some() || own_turn.is_some(), in_cache: active_cache.is_some(), blur, lifted: is_flight || raised, layer_depth: layers.len() }, &mut clip, &mut pinh.clip, &mut visible); }
             let layers::LayerScope {
                 o,
                 skip_paint,

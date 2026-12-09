@@ -19,6 +19,7 @@ pub(super) mod native_view;
 pub(super) mod pixel_snap;
 pub(super) mod quads;
 pub(super) mod raster_check;
+pub(super) mod retained;
 pub(super) mod shadow;
 pub(super) mod shape;
 pub(super) mod slots;

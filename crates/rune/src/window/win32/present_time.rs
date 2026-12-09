@@ -359,17 +359,19 @@ impl DxgiPresentTracker {
 
     /// Polls `surface`'s DXGI swap chain and applies any landed presentation timestamps directly
     /// to `reports`.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn poll_surface(
         &mut self,
         surface: &wgpu::Surface<'_>,
         reports: &mut crate::frame::presented::FramePresentReports,
         after: &crate::frame::after_presented::AfterPresentedTracker,
+        extra_pending: &[u64],
         now: Instant,
         refresh_hz: Option<f64>,
         after_out: &mut Vec<(u64, Option<Instant>)>,
     ) -> bool {
         after_out.clear();
-        if !reports.has_pending() && !after.has_pending_drawable() {
+        if !reports.has_pending() && !after.has_pending_drawable() && extra_pending.is_empty() {
             if matches!(self.state, State::Waiting { .. }) {
                 self.state = State::Idle;
             }
@@ -389,6 +391,11 @@ impl DxgiPresentTracker {
         let mut completions = std::mem::take(&mut self.completions_scratch);
         reports.waiting_drawables(&mut pending);
         after.extend_waiting_drawables(&mut pending);
+        for &seq in extra_pending {
+            if !pending.contains(&seq) {
+                pending.push(seq);
+            }
+        }
         completions.clear();
         let action = self.poll_with(
             &SwapChainSeam(&swap_chain),

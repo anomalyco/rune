@@ -66,7 +66,8 @@ fn needs_node_rare(c: &crate::el::ElCold, meta: &ColdMeta) -> bool {
         || c.help_cut_rest != 0
         || c.help_delay.is_some()
         || c.help_anchor.is_some()
-        || !c.data.is_empty();
+        || !c.data.is_empty()
+        || c.retained_layer.is_some();
     #[cfg(debug_assertions)]
     let base = base || c.scroll_source.is_some();
     base
@@ -118,6 +119,7 @@ fn node_cold_meta_only(meta: ColdMeta) -> NodeCold {
             help_delay: None,
             help_anchor: None,
             data: Vec::new(),
+            retained_layer: None,
             #[cfg(debug_assertions)]
             scroll_source: None,
         })
@@ -209,6 +211,7 @@ macro_rules! node_cold_from {
                 help_delay: $c.help_delay,
                 help_anchor: take_field!($mode, $c.help_anchor),
                 data: take_field!($mode, $c.data),
+                retained_layer: take_field!($mode, $c.retained_layer),
                 #[cfg(debug_assertions)]
                 scroll_source: $c.scroll_source,
             })
