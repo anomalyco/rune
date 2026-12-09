@@ -26,9 +26,10 @@ const PRELUDE: &str = include_str!("prelude.js");
 /// Base `psychoscript::Runtime` holding `prelude.js` as a precompiled boot module.
 ///
 /// Cloning this base and applying per-script [`Limits`] preserves the shared `BootImage` cache
-/// inside `psychoscript::Runtime`, so `prelude.js` is compiled and evaluated once per process and
-/// all VMs share its immutable `Arc<FuncProto>` bytecode while getting isolated heap objects and
-/// closure cells on boot.
+/// inside `psychoscript::Runtime`, so `prelude.js` is compiled once per process, its lazy
+/// built-in `console` slot is retired once at boot, and all VMs share its immutable
+/// `Arc<FuncProto>` bytecode while instantiating mutable prelude objects per VM above
+/// `snapshot_base.heap`.
 fn prelude_base_runtime() -> Result<&'static psychoscript::Runtime, ScriptError> {
     static BASE: OnceLock<Result<psychoscript::Runtime, String>> = OnceLock::new();
     match BASE.get_or_init(|| {
@@ -66,8 +67,7 @@ fn prelude_runtime(
     if map.len() >= 64 {
         map.clear();
     }
-    map.insert((max_heap_bytes, slice_ms), rt.clone());
-    Ok(rt)
+    Ok(map.entry((max_heap_bytes, slice_ms)).or_insert(rt).clone())
 }
 
 pub(crate) struct Vm {
@@ -222,21 +222,29 @@ impl Base {
         let (view, run_task, dispose_abort) = session
             .with_ctx(
                 |ctx| -> Result<(Option<ValHandle>, FnHandle, FnHandle), ScriptError> {
-                    // `prelude.js` already executed once into the shared `BootImage`, pre-binding
-                    // global `task`, `console`, timers, `AbortController`, and `AbortSignal`.
-                    // Bind this VM's host bridge via the one-shot bootstrap hook, then clear it.
-                    let bind_fn = ctx.get_global("__rune_prelude_bind").ok_or_else(|| {
-                        ScriptError::new(ErrorKind::Runtime, "prelude.__rune_prelude_bind missing")
+                    // `prelude.js` bytecode is shared via `BootImage`; clear its factory global
+                    // immediately and instantiate this VM's mutable prelude objects above
+                    // `snapshot_base.heap` so heap metering and GC track script mutations.
+                    let init_fn = ctx.get_global("__rune_prelude_init").ok_or_else(|| {
+                        ScriptError::new(ErrorKind::Runtime, "prelude.__rune_prelude_init missing")
                     })?;
-                    ctx.set_global("__rune_prelude_bind", Val::UNDEFINED);
+                    ctx.set_global("__rune_prelude_init", Val::UNDEFINED);
                     let bridge = task::build_host_bridge(ctx, log_fn);
                     let prelude = ctx
-                        .call_fn_val(bind_fn, Val::UNDEFINED, &[bridge])
+                        .call_fn_val(init_fn, Val::UNDEFINED, &[bridge])
                         .map_err(|e| ScriptError::new(ErrorKind::Runtime, ctx.format_val(e)))?;
 
                     let get = |ctx: &HostCtx<'_>, k: &str| {
                         ctx.obj_get_str(prelude, k).unwrap_or(Val::UNDEFINED)
                     };
+                    let task_val = get(ctx, "task");
+                    let console_val = get(ctx, "console");
+                    let set_timeout_val = get(ctx, "setTimeout");
+                    let clear_timeout_val = get(ctx, "clearTimeout");
+                    let set_interval_val = get(ctx, "setInterval");
+                    let clear_interval_val = get(ctx, "clearInterval");
+                    let abort_ctrl_val = get(ctx, "AbortController");
+                    let abort_sig_val = get(ctx, "AbortSignal");
                     let dispose_sig_val = get(ctx, "disposeSignal");
                     let abort_dispose_val = get(ctx, "abortDispose");
                     let sig_val = get(ctx, "signal");
@@ -263,6 +271,15 @@ impl Base {
                     let dispose_signal = ctx.pin_val(dispose_sig_val);
 
                     ctx.with_user_data_mut::<Sched, _>(|s| s.set_prelude_async(async_fn));
+
+                    ctx.set_global("task", task_val);
+                    ctx.set_global("console", console_val);
+                    ctx.set_global("setTimeout", set_timeout_val);
+                    ctx.set_global("clearTimeout", clear_timeout_val);
+                    ctx.set_global("setInterval", set_interval_val);
+                    ctx.set_global("clearInterval", clear_interval_val);
+                    ctx.set_global("AbortController", abort_ctrl_val);
+                    ctx.set_global("AbortSignal", abort_sig_val);
 
                     let signal_mod = ctx.new_object(1);
                     let ssf = ctx.get_fn(script_sig_fn);
@@ -599,3 +616,7 @@ mod tests;
 #[cfg(test)]
 #[path = "abort_tests.rs"]
 mod abort_tests;
+
+#[cfg(test)]
+#[path = "vm_boot_tests.rs"]
+mod boot_tests;
