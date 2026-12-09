@@ -13,7 +13,10 @@ use std::ops::{Deref, DerefMut};
 
 mod walk;
 
-use super::subtree::{MAX_CAPTURE_BYTES, MAX_CAPTURE_DIM, collect_subtree_order, isolated_root_inh};
+use super::subtree::{
+    MAX_CAPTURE_BYTES, MAX_CAPTURE_DIM, collect_subtree_order, isolated_root_inh,
+    translate_layer_draws,
+};
 use super::*;
 
 /// Minimum target pixel dimension accepted by `paint_at_scale` / `paint_subtree_at_scale`.
@@ -362,13 +365,19 @@ impl RuntimeCore {
         };
 
         let mut guard = ScaledGuard::enter(self, order);
-        let (walk_res, element_shaders, mut layer_masks) = RuntimeCore::with_passive_shape_mode_in(&mut *guard, |rt| rt, off_mode, |rt| {
+        let (walk_res, mut element_shaders, mut layer_masks) = RuntimeCore::with_passive_shape_mode_in(&mut *guard, |rt| rt, off_mode, |rt| {
             let shader_base = rt.paint.element_shaders.len();
             let mask_base = rt.paint.layer_masks.len();
             let mut carry = rt.carry_paint(false);
             let res = carry.paint_scaled_nodes(order, scale, ratio, scope);
-            let shaders = carry.paint.element_shaders[shader_base..].to_vec();
-            let masks = carry.paint.layer_masks[mask_base..].to_vec();
+            let (shaders, masks) = if res.is_ok() {
+                (
+                    carry.paint.element_shaders.split_off(shader_base),
+                    carry.paint.layer_masks.split_off(mask_base),
+                )
+            } else {
+                (Vec::new(), Vec::new())
+            };
             (res, shaders, masks)
         });
         let (mut instances, marks, mut surfaces) = guard.take_outputs();
@@ -387,12 +396,13 @@ impl RuntimeCore {
                 if surf.clip[2].is_finite() { surf.clip[2] -= origin_px[0]; }
                 if surf.clip[3].is_finite() { surf.clip[3] -= origin_px[1]; }
             }
-            for mask in &mut layer_masks {
-                mask.translate(-origin_px[0], -origin_px[1]);
-                if let Some(inst) = instances.get_mut(mask.layer_instance as usize) {
-                    inst.uv = crate::render::pack_u64_f32(mask.state_hash);
-                }
-            }
+            translate_layer_draws(
+                &mut instances,
+                &mut element_shaders,
+                &mut layer_masks,
+                -origin_px[0],
+                -origin_px[1],
+            );
         }
 
         Ok(ScaledPaint {

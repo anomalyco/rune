@@ -198,6 +198,23 @@ impl ElementShaderDraw {
         }
     }
 
+    /// Translates the element rect in device pixels (used by isolated subtree captures and
+    /// origin-translated scaled paints) so `layer_offset` and `state_hash` stay aligned with
+    /// translated layer instances.
+    pub(crate) fn translate(&mut self, dx: f32, dy: f32) {
+        self.element_rect[0] += dx;
+        self.element_rect[1] += dy;
+        self.state_hash = hash_draw_state(
+            self.spec.content_hash(),
+            self.logical_size,
+            self.element_rect,
+            self.scale,
+            self.time,
+            &self.params,
+            self.param_count,
+        );
+    }
+
     pub(crate) fn uniform_block(&self, layer_rect: [f32; 4], srgb_blend: bool) -> UniformBlock {
         UniformBlock {
             size: self.logical_size,
