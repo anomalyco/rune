@@ -1,6 +1,8 @@
 //! Deterministic builder and freshness verifier for `crates/rune-kit/assets/math/*` and
 //! `crates/rune-kit/src/math/wasm_hash.rs`.
 
+#![forbid(unsafe_code)]
+
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
