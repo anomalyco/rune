@@ -20,6 +20,11 @@ fn demo_scene() -> Arc<VectorScene> {
     )
 }
 
+struct LiveState {
+    builds: Arc<AtomicUsize>,
+    live: LiveShape,
+}
+
 #[test]
 fn canvas_vector_helpers_live_sync_and_size_invariants() {
     assert_eq!(std::mem::size_of::<El>(), 192, "El must remain 192 bytes");
@@ -32,21 +37,21 @@ fn canvas_vector_helpers_live_sync_and_size_invariants() {
     let scene = demo_scene();
 
     // 1. canvas_vector and canvas_vector_fit emit geometry into the uber-quad pipeline.
-    let s1 = scene.clone();
     let mut rt = Runtime::new(
-        (),
-        move |_, _: &mut Cx<()>| canvas_vector(&s1, 0.5).size(200.0, 200.0),
+        Arc::clone(&scene),
+        |s: &Arc<VectorScene>, _: &mut Cx<Arc<VectorScene>>| {
+            canvas_vector(s, 0.5).size(200.0, 200.0)
+        },
         (200.0, 200.0),
         Env::new(true, 1.0),
     );
     let _anim = rt.frame(0.0);
     assert!(!rt.instances.is_empty(), "canvas_vector should emit rect instance");
 
-    let s2 = scene.clone();
     let mut rt_fit = Runtime::new(
-        (),
-        move |_, _: &mut Cx<()>| {
-            canvas_vector_fit(s2.clone(), 0.0, VectorFit::Contain).size(400.0, 200.0)
+        Arc::clone(&scene),
+        |s: &Arc<VectorScene>, _: &mut Cx<Arc<VectorScene>>| {
+            canvas_vector_fit(Arc::clone(s), 0.0, VectorFit::Contain).size(400.0, 200.0)
         },
         (400.0, 200.0),
         Env::new(true, 1.0),
@@ -60,18 +65,16 @@ fn canvas_vector_helpers_live_sync_and_size_invariants() {
 
     // 2. VectorPlayer + LiveShape updates canvas_live with zero view rebuilds.
     let builds = Arc::new(AtomicUsize::new(0));
-    let builds_view = builds.clone();
     let live = LiveShape::default();
     let mut player = VectorPlayer::new(scene).with_playback(AnimPlayback::play().once());
     let init = player.step_and_sync(0.0, false, true, &live);
     assert!(init.changed);
 
-    let live_view = live.clone();
     let mut rt_live = Runtime::new(
-        (),
-        move |_, _: &mut Cx<()>| {
-            builds_view.fetch_add(1, Ordering::Relaxed);
-            canvas_live(&live_view).size(100.0, 100.0)
+        LiveState { builds: Arc::clone(&builds), live: live.clone() },
+        |st: &LiveState, _: &mut Cx<LiveState>| {
+            st.builds.fetch_add(1, Ordering::Relaxed);
+            canvas_live(&st.live).size(100.0, 100.0)
         },
         (100.0, 100.0),
         Env::new(true, 1.0),

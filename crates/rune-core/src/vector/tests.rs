@@ -29,8 +29,8 @@ fn affine2_composition_inverse_and_parity_with_motion_transform() {
     };
     let a = t.to_affine();
     let ma = mt.to_affine(Vec2::new(10.0, 20.0));
-    for i in 0..6 {
-        assert!(approx(a.0[i], ma[i], 1e-5), "lane {i}: {} vs {}", a.0[i], ma[i]);
+    for (i, (&got, &want)) in a.0.iter().zip(ma.iter()).enumerate() {
+        assert!(approx(got, want, 1e-5), "lane {i}: {got} vs {want}");
     }
 
     let inv = a.inverse().expect("non-singular matrix has inverse");
