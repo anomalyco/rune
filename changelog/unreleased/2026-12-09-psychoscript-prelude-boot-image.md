@@ -1,0 +1,1 @@
+- **PsychoScript (`rune-psychoscript`):** Compiled `prelude.js` once per process into a shared PsychoScript boot image and instantiated per-VM globals (`task`, `console`, timers, `AbortController`, `AbortSignal`) from its factory, cutting per-VM memory and startup time while keeping heap metering, GC, and `console` behavior intact (#4937).
