@@ -17,14 +17,14 @@ fn rgba_at(buf: &[u8], w: u32, x: u32, y: u32) -> [u8; 4] {
     [buf[off + 2], buf[off + 1], buf[off], buf[off + 3]]
 }
 
-fn render_shape(shape: Shape, w: f32, h: f32) -> (Runtime<Shape>, Vec<u8>) {
+fn render_shape(shape: Shape, w: f32, h: f32) -> (Runtime<(Shape, f32, f32)>, Vec<u8>) {
     let mut rt = Runtime::new(
-        shape,
-        |s, _| {
+        (shape, w, h),
+        |(s, w, h), _| {
             el().w_full()
                 .h_full()
                 .fill(Color::BLACK)
-                .child(canvas(s.clone()).size(w, h))
+                .child(canvas(s.clone()).size(*w, *h))
         },
         (w, h),
         Env::new(true, 1.0),

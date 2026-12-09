@@ -523,9 +523,9 @@ fn expand_piece_contours(
     if piece.closed {
         let mut right = Vec::with_capacity(m * 2);
         let mut left = Vec::with_capacity(m * 2);
-        for i in 0..m {
+        for (i, &start) in starts.iter().enumerate() {
             let prev = (i + m - 1) % m;
-            push_right(&mut right, prev, i, starts[i]);
+            push_right(&mut right, prev, i, start);
         }
         for i in (0..m).rev() {
             let prev = (i + m - 1) % m;
@@ -544,8 +544,8 @@ fn expand_piece_contours(
         } else {
             poly.push([p0[0] + right_n[0][0] * hw, p0[1] + right_n[0][1] * hw]);
         }
-        for i in 1..m {
-            push_right(&mut poly, i - 1, i, starts[i]);
+        for (i, &start) in starts.iter().enumerate().skip(1) {
+            push_right(&mut poly, i - 1, i, start);
         }
         let last = m - 1;
         if cap == LineCap::Square {
