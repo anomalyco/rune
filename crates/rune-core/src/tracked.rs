@@ -122,7 +122,7 @@ pub fn dedup_deps(deps: &mut Vec<RecordedDep>) {
     }
     let mut seen: crate::HashMap<u64, usize> =
         crate::HashMap::with_capacity_and_hasher(deps.len(), Default::default());
-    let mut out = Vec::with_capacity(deps.len());
+    let mut out: Vec<RecordedDep> = Vec::with_capacity(deps.len());
     for dep in deps.drain(..) {
         if let Some(&idx) = seen.get(&dep.id) {
             if dep.rev > out[idx].rev {
