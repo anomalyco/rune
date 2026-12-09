@@ -78,8 +78,12 @@ Simulated fire and smoke: `fx.set_fire_sim(&device, true)` makes `Top` and `Heat
 GPU fluid simulation per layer (stable fluids at 1–3 pt cells: buoyancy, vorticity confinement,
 expansion at the fuel line, cooling into smoke, monotone cubic advection) instead of noise. Call
 `fx.simulate(&queue, &mut encoder, None)` after `prepare` and before drawing. Steps are fixed
-1/60 s (at most 4 per frame); a new or time-jumped grid warms up 1.2 s in one frame; reduced motion
-settles one pose and then steps nothing. Flames are blackbody light (1000–2700 K) with a
+1/60 s (at most 4 per frame in steady state); a new or time-jumped grid amortizes its 1.2 s
+(72-step) warmup across 12 frames (at most 6 steps per frame, keeping grids alive across an 8-frame
+occlusion grace window and capping grid dimensions at 512 cells/axis and 65,536 total cells). Call
+`fx.set_fire_sim_sync_warmup(true)` for single-frame deterministic headless warmup, and poll
+`fx.fire_sim_warming_up()` to check whether warmup steps remain; reduced motion finishes warming up
+to its initial pose and then steps nothing. Flames are blackbody light (1000–2700 K) with a
 per-channel shoulder; `FireParams::smoke` sets how much smoke the cooling flame leaves, and smoke
 covers what is behind it, lit warm from below. The lab's fire scene costs 0.8–0.9 ms GPU per frame at 2×.
 

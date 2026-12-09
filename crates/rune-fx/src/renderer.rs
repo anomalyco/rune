@@ -222,6 +222,7 @@ pub struct FxRenderer {
     pipeline_cache: Option<wgpu::PipelineCache>,
     sims: Option<crate::sim::Sims>,
     sims_compiled: usize,
+    fire_sim_sync_warmup: bool,
     /// Upload staging, made by the first `prepare`, and the globals it last wrote.
     staging: Option<(rune_staging::Staging, Globals)>,
     /// Packed explicit scroll-fade stops (`rune::Runtime::fade_stops`) uploaded into `backdrop_encoding.zw`.
@@ -433,6 +434,7 @@ impl FxRenderer {
             pipeline_cache,
             sims: None,
             sims_compiled: 0,
+            fire_sim_sync_warmup: false,
             staging: None,
             fade_stops: [0.0; 2],
             uploaded_fade_stops: [0.0; 2],
@@ -514,12 +516,32 @@ impl FxRenderer {
     pub fn set_fire_sim(&mut self, device: &wgpu::Device, on: bool) {
         match (on, self.sims.is_some()) {
             (true, false) => {
-                self.sims = Some(crate::sim::Sims::new(device, self.pipeline_cache.as_ref()));
+                self.sims = Some(crate::sim::Sims::new(device, self.pipeline_cache.as_ref(), self.fire_sim_sync_warmup));
                 self.sims_compiled += crate::sim::PIPELINE_COUNT;
             }
             (false, true) => self.sims = None,
             _ => {}
         }
+    }
+
+    /// Run all 72 fire-simulation warmup steps synchronously in one frame when `sync` is true.
+    /// Defaults to `false` (amortized at 6 steps/frame across 12 frames). Enable for deterministic
+    /// single-frame headless/snapshot captures. Persists across `set_fire_sim` toggles.
+    pub fn set_fire_sim_sync_warmup(&mut self, sync: bool) {
+        self.fire_sim_sync_warmup = sync;
+        if let Some(sims) = self.sims.as_mut() {
+            sims.set_sync_warmup(sync);
+        }
+    }
+
+    /// Whether synchronous single-frame fire-simulation warmup is enabled.
+    pub fn fire_sim_sync_warmup(&self) -> bool {
+        self.fire_sim_sync_warmup
+    }
+
+    /// Whether any active simulated fire grid still has warmup steps remaining.
+    pub fn fire_sim_warming_up(&self) -> bool {
+        self.sims.as_ref().is_some_and(crate::sim::Sims::warming_up)
     }
 
     /// Whether `simulate` has steps to record this frame (false when every fire is frozen or culled).
