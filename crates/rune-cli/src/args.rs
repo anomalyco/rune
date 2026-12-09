@@ -115,17 +115,14 @@ pub struct ReplayArgs {
     pub json: bool,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct InspectMcpArgs {
-    pub socket: PathBuf,
-}
+pub use crate::inspect::{
+    InspectActionArgs, InspectActionTarget, InspectCallArgs, InspectCaptureSaveArgs,
+    InspectClockArgs, InspectCommand, InspectHelloArgs, InspectInputArgs, InspectJsonSource,
+    InspectMcpArgs, InspectSnapArgs, InspectTreeArgs, InspectTreeDiffArgs, InspectWaitArgs,
+    InspectWindowsArgs,
+};
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum InspectCommand {
-    Mcp(InspectMcpArgs),
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum Command {
     New(NewArgs),
     Dev(DevArgs),
@@ -168,7 +165,7 @@ pub fn parse(argv: &[String]) -> Result<Command, CliError> {
         "preview" => crate::preview::parse_preview(&slice[1..]),
         "capture" => parse_capture(&slice[1..]),
         "replay" => parse_replay(&slice[1..]),
-        "inspect" => parse_inspect(&slice[1..]),
+        "inspect" => crate::inspect::parse_inspect(&slice[1..]),
         other => Err(CliError::usage(format!(
             "unknown command '{other}'. Run `rune --help` to see available commands."
         ))),
@@ -645,40 +642,7 @@ fn parse_replay(args: &[String]) -> Result<Command, CliError> {
     }))
 }
 
-fn parse_inspect(args: &[String]) -> Result<Command, CliError> {
-    let Some(sub) = args.first().map(String::as_str) else {
-        return Ok(Command::Help(Some("inspect".to_string())));
-    };
-    match sub {
-        "-h" | "--help" => Ok(Command::Help(Some("inspect".to_string()))),
-        "mcp" => {
-            let mut socket: Option<PathBuf> = None;
-            let tail = &args[1..];
-            let mut i = 0;
-            while i < tail.len() {
-                let (flag, inline) = split_flag(tail[i].as_str());
-                match flag {
-                    "-h" | "--help" => return Ok(Command::Help(Some("inspect".to_string()))),
-                    "--socket" => {
-                        socket = Some(PathBuf::from(value_or_next(tail, &mut i, "--socket", inline)?));
-                    }
-                    other => {
-                        return Err(CliError::usage(format!(
-                            "unknown argument for `rune inspect mcp`: {other}"
-                        )));
-                    }
-                }
-                i += 1;
-            }
-            let socket = socket
-                .ok_or_else(|| CliError::usage("`rune inspect mcp` requires --socket <path>"))?;
-            Ok(Command::Inspect(InspectCommand::Mcp(InspectMcpArgs { socket })))
-        }
-        other => Err(CliError::usage(format!(
-            "unknown `rune inspect` subcommand '{other}'; expected: mcp"
-        ))),
-    }
-}
+
 
 pub fn help_text(topic: Option<&str>) -> &'static str {
     match topic {
@@ -764,14 +728,7 @@ Notes:
   ipc_responses, assets) to be declared explicitly. Exit codes: 0 matched (or valid with
   --validate-only), 3 missing external effects, 4 diverged, 5 no actual revisions supplied.
 ",
-        Some("inspect") => "Live inspector protocol adapter over Unix sockets and Windows named pipes.
-
-Usage:
-  rune inspect mcp --socket <path>
-
-Notes:
-  Bridges newline-delimited MCP JSON-RPC 2.0 on stdio to a running tooling-enabled Rune window.
-",
+        Some("inspect") => crate::inspect::INSPECT_HELP,
 
         Some("doctor") => "Inspect local toolchain, `dx` hot-reload readiness, and current project configuration.
 
@@ -796,7 +753,7 @@ Commands:
   preview      Build or verify an offline static-first story preview bundle
   capture      Inspect, diff, or save privacy-safe observed .runecap diagnostic bundles
   replay       Validate a declared fixture replay plan and pinpoint semantic divergence
-  inspect mcp  Run a stdio MCP JSON-RPC adapter over a local inspect socket or named pipe
+  inspect      Query, control, capture, or bridge MCP over a live --inspect-socket
   help [cmd]   Show help for a command
 
 Flags:
