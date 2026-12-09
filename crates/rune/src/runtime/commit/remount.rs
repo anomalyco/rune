@@ -135,6 +135,7 @@ impl Measurement<'_> {
             let inert = v.selection.scope.inert;
             let selection_off = v.selection.scope.selection_off;
             let freeze_while_selected = v.selection.scope.freeze_while_selected;
+            let in_secure = v.selection.scope.in_secure;
             // Cleared in place: a later plan that falls back keeps this list's buffers too.
             v.selection.pins.clear_texts();
             let rows = v.selection.pins.source().and_then(|s| s.rebuild())
@@ -184,6 +185,7 @@ impl Measurement<'_> {
                 inert,
                 selection_off,
                 freeze_while_selected,
+                in_secure,
                 quiet: Vec::new(),
                 built_rows: Vec::new(),
                 keep_flat,
@@ -386,7 +388,7 @@ impl Measurement<'_> {
                                 plan.selection_off,
                             );
                             if let Some(fm) = self.frozen_texts && let Some((texts, _)) = v.selection.pins.text_buffers() {
-                                selectable::freeze::apply_frozen_offscreen(&row, &plan.path, &v.keys[i], plan.freeze_while_selected, fm, &mut texts[before..]);
+                                selectable::freeze::apply_frozen_offscreen(&row, &plan.path, &v.keys[i], plan.freeze_while_selected, plan.in_secure, fm, &mut texts[before..]);
                             }
                         }
                     }
@@ -407,7 +409,7 @@ impl Measurement<'_> {
                             plan.selection_off,
                         );
                         if let Some(fm) = self.frozen_texts && let Some((texts, _)) = v.selection.pins.text_buffers() {
-                            selectable::freeze::apply_frozen_offscreen(&row, &plan.path, &v.keys[i], plan.freeze_while_selected, fm, &mut texts[before..]);
+                            selectable::freeze::apply_frozen_offscreen(&row, &plan.path, &v.keys[i], plan.freeze_while_selected, plan.in_secure, fm, &mut texts[before..]);
                         }
                     }
                     let mounted_iter = plan.mounted_indices();

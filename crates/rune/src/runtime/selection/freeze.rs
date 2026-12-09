@@ -69,6 +69,11 @@ fn text_differs_from_frozen(new_t: &TextSpec, snap: &TextSpec) -> bool {
         || new_t.max_lines != snap.max_lines
 }
 
+#[inline]
+fn text_freezable(t: &TextSpec) -> bool {
+    t.selectable && !t.redacted && !t.cold.secure_revealed
+}
+
 /// Substitutes a frozen `TextSpec` snapshot during flattening when `path` is actively frozen and
 /// the newly built element remains eligible (opted in, selectable, non-secure, non-input, not
 /// inert/disabled). Returns any `(live_placeholder, live_text_seen)` to restore onto the new node.
@@ -77,6 +82,7 @@ pub(in crate::runtime) fn apply_frozen_in_flatten(
     frozen_map: &FrozenMap,
     path: &str,
     freeze_enabled: bool,
+    in_secure: bool,
     selection_off: bool,
     inert: bool,
     has_input: bool,
@@ -84,11 +90,11 @@ pub(in crate::runtime) fn apply_frozen_in_flatten(
     scale: f32,
     text: &mut Option<SharedBox<TextSpec>>,
 ) -> Option<(Option<Box<LivePlaceholder>>, Option<u128>)> {
-    if frozen_map.is_empty() || !freeze_enabled || selection_off || inert || has_input {
+    if frozen_map.is_empty() || !freeze_enabled || in_secure || selection_off || inert || has_input {
         return None;
     }
     let new_t = text.as_deref()?;
-    if !new_t.selectable || new_t.redacted {
+    if !text_freezable(new_t) {
         return None;
     }
     let entry = lookup_frozen(frozen_map, path)?;
@@ -146,6 +152,8 @@ pub(in crate::runtime) fn apply_frozen_in_flatten(
 pub(in crate::runtime) fn has_frozen_live_node(frozen: &FrozenMap, node: &Node) -> bool {
     if frozen.is_empty()
         || !node.freeze_while_selected()
+        || node.in_secure()
+        || node.is_secure()
         || node.selection_off
         || node.inert
         || node.input.is_some()
@@ -154,7 +162,7 @@ pub(in crate::runtime) fn has_frozen_live_node(frozen: &FrozenMap, node: &Node) 
     }
     node.text_node
         .as_deref()
-        .is_some_and(|tn| tn.spec.selectable && !tn.spec.redacted)
+        .is_some_and(|tn| text_freezable(&tn.spec))
         && lookup_frozen(frozen, &node.path).is_some()
 }
 
@@ -163,6 +171,8 @@ pub(in crate::runtime) fn has_frozen_live_node(frozen: &FrozenMap, node: &Node) 
 pub(in crate::runtime) fn suppress_frozen_live_node(frozen: &FrozenMap, node: &Node) -> bool {
     if frozen.is_empty()
         || !node.freeze_while_selected()
+        || node.in_secure()
+        || node.is_secure()
         || node.selection_off
         || node.inert
         || node.input.is_some()
@@ -170,7 +180,7 @@ pub(in crate::runtime) fn suppress_frozen_live_node(frozen: &FrozenMap, node: &N
         return false;
     }
     let Some(tn) = node.text_node.as_deref() else { return false };
-    if !tn.spec.selectable || tn.spec.redacted {
+    if !text_freezable(&tn.spec) {
         return false;
     }
     let Some(entry) = lookup_frozen(frozen, &node.path) else {
@@ -186,8 +196,13 @@ fn collect_freezable_paths(
     parent_inert: bool,
     parent_selection_off: bool,
     parent_freeze: bool,
+    parent_secure: bool,
     out: &mut Vec<String>,
 ) {
+    let in_secure = parent_secure || el.cold.a11y.secure;
+    if in_secure {
+        return;
+    }
     let inert = parent_inert || el.flags.has(ElFlags::INERT);
     let selection_off = crate::el::selection_off(el.cold.selection_enabled, parent_selection_off);
     let freeze = crate::el::freeze_selected(el.cold.freeze_while_selected, parent_freeze);
@@ -196,14 +211,13 @@ fn collect_freezable_paths(
         && freeze
         && el.cold.input.is_none()
         && let Some(t) = &el.text
-        && t.selectable
-        && !t.redacted
+        && text_freezable(t)
     {
         out.push(path.to_owned());
     }
     for (i, child) in el.all_children().enumerate() {
         let child_path = crate::runtime::flatten::node_path(path, child.key.as_deref(), i);
-        collect_freezable_paths(child, &child_path, inert, selection_off, freeze, out);
+        collect_freezable_paths(child, &child_path, inert, selection_off, freeze, in_secure, out);
     }
 }
 
@@ -214,17 +228,24 @@ pub(in crate::runtime) fn apply_frozen_offscreen(
     list_path: &str,
     row_key: &str,
     parent_freeze: bool,
+    parent_secure: bool,
     frozen: &FrozenMap,
     texts: &mut [OffscreenText],
 ) {
-    if frozen.is_empty() || texts.is_empty() {
+    if parent_secure || frozen.is_empty() || texts.is_empty() {
+        return;
+    }
+    if !texts
+        .iter()
+        .any(|t| text_freezable(&t.spec) && lookup_frozen(frozen, &t.path).is_some())
+    {
         return;
     }
     let row_path = crate::runtime::flatten::node_path(list_path, Some(row_key), 0);
     let mut allowed = Vec::new();
-    collect_freezable_paths(row_el, &row_path, false, false, parent_freeze, &mut allowed);
+    collect_freezable_paths(row_el, &row_path, false, false, parent_freeze, false, &mut allowed);
     for item in texts.iter_mut() {
-        if !item.spec.selectable || item.spec.redacted {
+        if !text_freezable(&item.spec) {
             continue;
         }
         if !allowed.iter().any(|p| p == &item.path) {
@@ -240,8 +261,11 @@ pub(in crate::runtime) fn apply_frozen_offscreen(
 }
 
 fn snapshot_node(n: &Node) -> Option<FrozenText> {
+    if n.in_secure() || n.is_secure() || n.input.is_some() {
+        return None;
+    }
     let spec = n.text()?;
-    if !spec.selectable || spec.redacted || n.input.is_some() {
+    if !text_freezable(spec) {
         return None;
     }
     let (live_placeholder, live_text_seen) = n
@@ -260,17 +284,29 @@ fn snapshot_node(n: &Node) -> Option<FrozenText> {
 }
 
 impl RuntimeCore {
+    fn in_secure_subtree(&self, i: usize) -> bool {
+        let n = &self.tree.nodes[i];
+        if n.in_secure() || n.is_secure() {
+            return true;
+        }
+        std::iter::successors(n.parent(), |&p| self.tree.nodes[p].parent()).any(|p| {
+            let pn = &self.tree.nodes[p];
+            pn.in_secure() || pn.is_secure()
+        })
+    }
+
     /// Whether node `i` is eligible to hold a frozen selection snapshot.
     #[inline]
     pub(in crate::runtime) fn can_freeze_selection(&self, i: usize) -> bool {
         let n = &self.tree.nodes[i];
         n.freeze_while_selected()
+            && !self.in_secure_subtree(i)
             && !n.selection_off
             && !n.inert
             && n.input.is_none()
             && !self.subtree_exiting(i)
             && self.selection_allowed(i)
-            && n.text().is_some_and(|t| t.selectable && !t.redacted)
+            && n.text().is_some_and(text_freezable)
     }
 
     /// True when the current selection phase should keep snapshots frozen (an active press/drag
@@ -373,10 +409,16 @@ impl RuntimeCore {
         }
         if dirty_commit {
             self.commit.dirty = true;
+            self.edit.selectable.unfroze_dirty = true;
         }
         if dirty_live {
             self.frame.live.set();
         }
+    }
+
+    #[inline]
+    pub(in crate::runtime) fn take_unfroze_dirty(&mut self) -> bool {
+        self.edit.selectable.take_unfroze_dirty()
     }
 
     /// Synchronizes `edit.selectable.frozen_texts` with the active selection phase and live tree:
@@ -461,25 +503,6 @@ impl RuntimeCore {
         }
     }
 
-    /// Prunes the text selection after a commit and, if dropping a selection released a frozen
-    /// snapshot with deferred text updates, runs one immediate follow-up commit so the latest
-    /// value is revealed and laid out in the same frame.
-    pub(in crate::runtime) fn prune_text_selection_and_unfreeze(
-        &mut self,
-        app: &mut dyn crate::runtime::AppDriver,
-    ) {
-        let dirty_before = self.commit.dirty;
-        self.prune_text_selection();
-        if !dirty_before && self.commit.dirty {
-            let follow_tx = crate::el::Tx { commit: crate::el::Commit::Instant, ..crate::el::Tx::default() };
-            self.prepare_keymap_cx();
-            let mut next_measured = self.measure_commit(app, &follow_tx);
-            next_measured = self.settle_layout_reads(app, next_measured, &follow_tx);
-            let _follow_focus = self.apply(app, next_measured, &follow_tx);
-            self.resolve_caret_follow();
-            self.prune_text_selection();
-        }
-    }
 }
 
 #[cfg(test)]

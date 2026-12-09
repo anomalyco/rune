@@ -56,7 +56,13 @@ impl RuntimeCore {
     ) {
         let Some(v) = self.commit.virtuals.get(list_path) else { return };
         let Some(key) = v.keys.get(r) else { return };
-        let (group_path, inert, off, freeze) = (v.selection.scope.group_path.as_deref(), v.selection.scope.inert, v.selection.scope.selection_off, v.selection.scope.freeze_while_selected);
+        let (group_path, inert, off, freeze, in_secure) = (
+            v.selection.scope.group_path.as_deref(),
+            v.selection.scope.inert,
+            v.selection.scope.selection_off,
+            v.selection.scope.freeze_while_selected,
+            v.selection.scope.in_secure,
+        );
         let before = texts.len();
         match v.selection.pins.source() {
             Some(Source::Rebuild(rows)) => {
@@ -66,12 +72,12 @@ impl RuntimeCore {
                     let _ = crate::input::key_diagnostics::repair_at(&mut row, &format!("{list_path}/{key}"));
                 }
                 collect_virtual_row_selection(&row, list_path, key, r, group_path, inert, off, texts, providers);
-                super::freeze::apply_frozen_offscreen(&row, list_path, key, freeze, &self.edit.selectable.frozen_texts, &mut texts[before..]);
+                crate::runtime::selectable::freeze::apply_frozen_offscreen(&row, list_path, key, freeze, in_secure, &self.edit.selectable.frozen_texts, &mut texts[before..]);
             }
             Some(Source::Stored) => {
                 if let Some(row) = v.selection.stored.get(&r) {
                     collect_virtual_row_selection(row, list_path, key, r, group_path, inert, off, texts, providers);
-                    super::freeze::apply_frozen_offscreen(row, list_path, key, freeze, &self.edit.selectable.frozen_texts, &mut texts[before..]);
+                    crate::runtime::selectable::freeze::apply_frozen_offscreen(row, list_path, key, freeze, in_secure, &self.edit.selectable.frozen_texts, &mut texts[before..]);
                 }
             }
             // Before the list's first commit there is nothing to build a row from, as dev's

@@ -564,9 +564,9 @@ impl RuntimeCore {
         }
         if let Some(request) = tx.take_cold(|cold| &mut cold.select) {
             let from_change = tx.take_cold(|cold| &mut cold.select_from_change);
-            let dirty_before = self.commit.dirty;
+            self.edit.selectable.unfroze_dirty = false;
             self.apply_select_request(app, request, from_change);
-            if !dirty_before && self.commit.dirty {
+            if self.take_unfroze_dirty() {
                 self.commit_for(app, &Tx { commit: Commit::Instant, ..Tx::default() }, CommitWhy::DIRTY);
             }
         }

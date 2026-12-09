@@ -43,12 +43,20 @@ pub(in crate::runtime) struct TextSel {
     pub(in crate::runtime) hidden_ui_groups: HashSet<String>,
     /// Active frozen read-only text snapshots (`El::freeze_while_selected`), keyed by path.
     pub(in crate::runtime) frozen_texts: super::freeze::FrozenMap,
+    /// Set only when releasing a frozen snapshot that had deferred app commit changes, so the
+    /// current commit/frame runs one immediate reveal pass without altering default commit paths.
+    pub(in crate::runtime) unfroze_dirty: bool,
 }
 
 impl TextSel {
     #[inline]
     pub(in crate::runtime) fn bump_revision(&mut self) {
         self.revision = self.revision.wrapping_add(1);
+    }
+
+    #[inline]
+    pub(in crate::runtime) fn take_unfroze_dirty(&mut self) -> bool {
+        std::mem::take(&mut self.unfroze_dirty)
     }
 }
 
@@ -69,6 +77,7 @@ impl Default for TextSel {
             host_scroll_delta: [0.0, 0.0],
             hidden_ui_groups: HashSet::default(),
             frozen_texts: HashMap::default(),
+            unfroze_dirty: false,
         }
     }
 }

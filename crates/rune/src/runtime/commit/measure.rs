@@ -284,7 +284,7 @@ impl Measurement<'_> {
         // fits its content lays its root out at its natural height, which nothing bounds.
         let bound_w = if self.content_sizing.fits_width() { f32::INFINITY } else { self.viewport.0 };
         let bound = if self.content_sizing.fits_height() { f32::INFINITY } else { self.viewport.1 };
-        self.window_tree(&mut root, "", 0, None, tx, force_all, (bound_w, bound), false, false, false, false, None, false, keep_windows, false);
+        self.window_tree(&mut root, "", 0, None, tx, force_all, (bound_w, bound), false, false, false, false, false, None, false, keep_windows, false);
         // Expand any retained regions constructed lazily inside virtual rows (`O(1)` no-op otherwise).
         self.expand_retained(&mut root, cx);
         portal::relocate_portals(self, &mut root, cx, tx, force_all, (bound_w, bound), keep_windows, portal_marks);

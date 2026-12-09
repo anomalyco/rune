@@ -759,3 +759,182 @@ fn container_subtree_opt_in_child_opt_out_and_text_input_untouched() {
     rt.frame(0.0);
     assert_eq!(rt.state.edit.text, "wxyz");
 }
+
+#[test]
+fn secure_ancestor_blocks_freeze_static_and_dynamic() {
+    struct AncestorState {
+        value: String,
+        ancestor_secure: bool,
+    }
+    fn view(s: &AncestorState, _: &mut Cx<AncestorState>) -> El {
+        let mut wrap = col()
+            .key("wrap")
+            .freeze_while_selected(true)
+            .child(
+                text(s.value.clone())
+                    .key("secret")
+                    .font(style())
+                    .self_start()
+                    .selectable(true)
+                    .freeze_while_selected(true),
+            );
+        if s.ancestor_secure {
+            wrap = wrap.secure();
+        }
+        col()
+            .key("root")
+            .size(360.0, 220.0)
+            .padding(10.0)
+            .gap(6.0)
+            .child(wrap)
+            .child(el().key("blank").size(200.0, 40.0))
+    }
+
+    // 1. Static `.secure()` ancestor prevents any descendant snapshot even with explicit opt-in.
+    let mut static_rt = Runtime::new(
+        AncestorState { value: "1234".into(), ancestor_secure: true },
+        view,
+        (360.0, 220.0),
+        Env::new(true, 1.0),
+    );
+    static_rt.frame(0.0);
+    let y = mid_y(&static_rt, "secret");
+    let x0 = byte_x(&static_rt, "secret", 0);
+    let x2 = byte_x(&static_rt, "secret", 2);
+    static_rt.pointer_move(x0, y);
+    static_rt.pointer_down(x0, y);
+    static_rt.pointer_move(x2, y);
+    static_rt.pointer_up(x2, y);
+    static_rt.frame(0.0);
+    assert!(
+        static_rt.core().edit.selectable.frozen_texts.is_empty(),
+        "selectable text inside col().secure() must never store a frozen snapshot",
+    );
+    static_rt.update(|s, _| s.value = "5678".into());
+    static_rt.frame(0.0);
+    assert_eq!(text_of(&static_rt, "secret"), "5678");
+    assert!(static_rt.core().edit.selectable.frozen_texts.is_empty());
+
+    // 2. Dynamically toggling `.secure()` ON on an ancestor purges an active snapshot immediately.
+    let mut dyn_rt = Runtime::new(
+        AncestorState { value: "1234".into(), ancestor_secure: false },
+        view,
+        (360.0, 220.0),
+        Env::new(true, 1.0),
+    );
+    dyn_rt.frame(0.0);
+    let dy = mid_y(&dyn_rt, "secret");
+    let dx0 = byte_x(&dyn_rt, "secret", 0);
+    let dx2 = byte_x(&dyn_rt, "secret", 2);
+    dyn_rt.pointer_move(dx0, dy);
+    dyn_rt.pointer_down(dx0, dy);
+    dyn_rt.pointer_move(dx2, dy);
+    dyn_rt.pointer_up(dx2, dy);
+    dyn_rt.frame(0.0);
+    assert_eq!(dyn_rt.selected_text().as_deref(), Some("12"));
+    assert!(!dyn_rt.core().edit.selectable.frozen_texts.is_empty());
+
+    dyn_rt.update(|s, _| s.value = "5678".into());
+    dyn_rt.frame(0.0);
+    assert_eq!(text_of(&dyn_rt, "secret"), "1234");
+
+    dyn_rt.update(|s, _| {
+        s.ancestor_secure = true;
+        s.value = "9012".into();
+    });
+    dyn_rt.frame(0.0);
+    assert!(
+        dyn_rt.core().edit.selectable.frozen_texts.is_empty(),
+        "toggling ancestor .secure() on must immediately purge frozen snapshots",
+    );
+    assert_eq!(text_of(&dyn_rt, "secret"), "9012");
+
+    // Re-selecting while ancestor remains `.secure()` still never creates a snapshot.
+    let dy2 = mid_y(&dyn_rt, "secret");
+    let dx0_2 = byte_x(&dyn_rt, "secret", 0);
+    let dx2_2 = byte_x(&dyn_rt, "secret", 2);
+    dyn_rt.pointer_move(dx0_2, dy2);
+    dyn_rt.pointer_down(dx0_2, dy2);
+    dyn_rt.pointer_move(dx2_2, dy2);
+    dyn_rt.pointer_up(dx2_2, dy2);
+    dyn_rt.frame(0.0);
+    assert!(dyn_rt.core().edit.selectable.frozen_texts.is_empty());
+}
+
+#[test]
+fn secure_revealed_text_never_freezes() {
+    struct RevealedState {
+        value: String,
+    }
+    fn view(s: &RevealedState, _: &mut Cx<RevealedState>) -> El {
+        col()
+            .key("root")
+            .size(360.0, 220.0)
+            .padding(10.0)
+            .gap(6.0)
+            .freeze_while_selected(true)
+            .child(
+                text(s.value.clone())
+                    .key("sec_rev")
+                    .font(style())
+                    .self_start()
+                    .secure()
+                    .revealed(true)
+                    .selectable(true)
+                    .freeze_while_selected(true),
+            )
+            .child(
+                text(s.value.clone())
+                    .key("rev_only")
+                    .font(style())
+                    .self_start()
+                    .revealed(true)
+                    .selectable(true)
+                    .freeze_while_selected(true),
+            )
+            .child(el().key("blank").size(200.0, 40.0))
+    }
+
+    let mut rt = Runtime::new(
+        RevealedState { value: "1234".into() },
+        view,
+        (360.0, 220.0),
+        Env::new(true, 1.0),
+    );
+    rt.frame(0.0);
+
+    // 1. `.secure().revealed(true)` text cannot select or freeze.
+    let sr = rect_of(&rt, "sec_rev");
+    let sy = sr[1] + sr[3] * 0.5;
+    rt.pointer_move(sr[0] + 1.0, sy);
+    rt.pointer_down(sr[0] + 1.0, sy);
+    rt.pointer_move(sr[0] + sr[2] - 1.0, sy);
+    rt.pointer_up(sr[0] + sr[2] - 1.0, sy);
+    rt.frame(0.0);
+    assert_eq!(rt.selected_text(), None);
+    assert!(
+        rt.core().edit.selectable.frozen_texts.is_empty(),
+        "secure().revealed(true) text must never store a frozen snapshot",
+    );
+
+    // 2. Plain `.revealed(true)` (`secure_revealed == true`) selectable text never freezes.
+    let ry = mid_y(&rt, "rev_only");
+    let rx0 = byte_x(&rt, "rev_only", 0);
+    let rx2 = byte_x(&rt, "rev_only", 2);
+    rt.pointer_move(rx0, ry);
+    rt.pointer_down(rx0, ry);
+    rt.pointer_move(rx2, ry);
+    rt.pointer_up(rx2, ry);
+    rt.frame(0.0);
+    assert_eq!(rt.selected_text().as_deref(), Some("12"));
+    assert!(
+        rt.core().edit.selectable.frozen_texts.is_empty(),
+        "secure_revealed text must never store a frozen snapshot",
+    );
+
+    rt.update(|s, _| s.value = "5678".into());
+    rt.frame(0.0);
+    assert_eq!(text_of(&rt, "rev_only"), "5678");
+    assert_eq!(rt.selected_text(), None);
+    assert!(rt.core().edit.selectable.frozen_texts.is_empty());
+}

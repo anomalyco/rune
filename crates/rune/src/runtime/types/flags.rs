@@ -1,6 +1,6 @@
 //! Bit-packed boolean and small-enum flags on [`super::Node`].
 //!
-//! Packs 24 single-byte fields into one `u32` (30 of 32 bits used) so `Node` stays packed in
+//! Packs 26 single-byte fields into one `u32` (all 32 bits used) so `Node` stays packed in
 //! 192 bytes (three 64-byte cache lines) without extra heap indirection.
 
 use super::RowLayout;
@@ -49,6 +49,8 @@ impl NodeFlags {
     pub(in crate::runtime) const REPAINTED: u32 = 1 << 29;
     /// Inside an `El::freeze_while_selected(true)` subtree no `false` opts out of.
     pub(in crate::runtime) const FREEZE_WHILE_SELECTED: u32 = 1 << 30;
+    /// Inside an `El::secure()` element or ancestor subtree.
+    pub(in crate::runtime) const IN_SECURE: u32 = 1 << 31;
 
     const COMMIT_MARKS: u32 = Self::REBUILT | Self::REPAINTED;
 
@@ -60,7 +62,8 @@ impl NodeFlags {
         | Self::SCALE_TRACK
         | Self::GROUP_FADE
         | Self::IN_FLOW
-        | Self::FREEZE_WHILE_SELECTED;
+        | Self::FREEZE_WHILE_SELECTED
+        | Self::IN_SECURE;
 
     #[inline(always)]
     pub(in crate::runtime) const fn moved_stub(old: Self) -> Self {

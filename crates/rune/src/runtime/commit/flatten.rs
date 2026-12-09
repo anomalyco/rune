@@ -432,10 +432,14 @@ fn flatten_node<E: FlattenEl>(mut el: E, at: Place, t: &mut FlattenTarget<'_, '_
         el_ref.cold.selection_enabled,
         portal_meta.is_some_and(|m| m.owner_selection_off) || parent.is_some_and(|p| t.nodes[p].selection_off),
     );
-    let freeze_while_selected = crate::el::freeze_selected(
-        el_ref.cold.freeze_while_selected,
-        portal_meta.is_some_and(|m| m.owner_freeze_while_selected) || parent.is_some_and(|p| t.nodes[p].freeze_while_selected()),
-    );
+    let in_secure = el_ref.cold.a11y.secure
+        || portal_meta.is_some_and(|m| m.owner_in_secure)
+        || parent.is_some_and(|p| t.nodes[p].in_secure());
+    let freeze_while_selected = !in_secure
+        && crate::el::freeze_selected(
+            el_ref.cold.freeze_while_selected,
+            portal_meta.is_some_and(|m| m.owner_freeze_while_selected) || parent.is_some_and(|p| t.nodes[p].freeze_while_selected()),
+        );
     let mirror = dir_effect == crate::el::DirEffect::Mirror;
     let frozen_before = t.memo_ctx.frozen_applied;
     let mut frozen_live_state: Option<(Option<Box<types::LivePlaceholder>>, Option<u128>)> = None;
@@ -450,6 +454,7 @@ fn flatten_node<E: FlattenEl>(mut el: E, at: Place, t: &mut FlattenTarget<'_, '_
                     frozen_map,
                     path.as_str(),
                     freeze_while_selected,
+                    in_secure,
                     selection_off,
                     inert,
                     input.is_some(),
@@ -637,6 +642,7 @@ fn flatten_node<E: FlattenEl>(mut el: E, at: Place, t: &mut FlattenTarget<'_, '_
     node_flags.set(types::NodeFlags::REBUILT, true);
     node_flags.set(types::NodeFlags::REPAINTED, true);
     node_flags.set(types::NodeFlags::FREEZE_WHILE_SELECTED, freeze_while_selected);
+    node_flags.set(types::NodeFlags::IN_SECURE, in_secure);
     t.nodes.push(Node {
         id, path, key,
         text_node: text.map(|spec| Box::new(types::NodeText::new(spec))),

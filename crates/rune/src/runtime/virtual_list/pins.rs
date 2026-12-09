@@ -54,6 +54,7 @@ pub(crate) struct Scope {
     pub inert: bool,
     pub selection_off: bool,
     pub freeze_while_selected: bool,
+    pub in_secure: bool,
 }
 
 /// Offscreen selection state retained on a [`crate::el::virtual_list::VirtualList`].

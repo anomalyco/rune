@@ -23,6 +23,7 @@ pub(super) struct ListPlan {
     pub(super) inert: bool,
     pub(super) selection_off: bool,
     pub(super) freeze_while_selected: bool,
+    pub(super) in_secure: bool,
     pub(super) quiet: Vec<bool>,
     pub(super) built_rows: Vec<(usize, usize, El)>,
     #[allow(clippy::type_complexity)]

@@ -18,6 +18,7 @@ pub(crate) struct InheritedFlatten {
     /// The parent's `El::selection_enabled(false)` subtree.
     pub(in crate::runtime) selection_off: bool,
     pub(in crate::runtime) freeze_while_selected: bool,
+    pub(in crate::runtime) in_secure: bool,
     /// The parent's flow (`El::dir`).
     pub(in crate::runtime) flow: crate::el::Flow,
     pub(in crate::runtime) directed: bool,
@@ -416,7 +417,9 @@ pub(in crate::runtime) fn inherited_for(
             instant_entrances,
             inert,
             selection_off: parent.is_some_and(|p| nodes[p].selection_off),
-            freeze_while_selected: parent.is_some_and(|p| nodes[p].freeze_while_selected()),
+            freeze_while_selected: !parent.is_some_and(|p| nodes[p].in_secure())
+                && parent.is_some_and(|p| nodes[p].freeze_while_selected()),
+            in_secure: parent.is_some_and(|p| nodes[p].in_secure()),
             flow: parent.map_or(crate::el::Flow::Ltr, |p| nodes[p].flow),
             directed: parent.is_some_and(|p| nodes[p].directed()),
             trace_namespace,
