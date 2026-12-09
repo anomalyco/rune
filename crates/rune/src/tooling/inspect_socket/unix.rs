@@ -183,7 +183,7 @@ pub(crate) fn bind_unix_listener(path: &Path) -> io::Result<UnixListener> {
     let (parent, file_name) = split_socket_path(path)?;
 
     #[cfg(target_os = "linux")]
-    if let Some(res) = try_proc_fd_op(parent, file_name, UnixListener::bind) {
+    if let Some(res) = try_proc_fd_op(parent, file_name, |p: &Path| UnixListener::bind(p)) {
         return res;
     }
 
@@ -211,7 +211,7 @@ pub(crate) fn connect_unix_stream(path: &Path) -> io::Result<UnixStream> {
     let (parent, file_name) = split_socket_path(path)?;
 
     #[cfg(target_os = "linux")]
-    if let Some(res) = try_proc_fd_op(parent, file_name, UnixStream::connect) {
+    if let Some(res) = try_proc_fd_op(parent, file_name, |p: &Path| UnixStream::connect(p)) {
         return res;
     }
 
