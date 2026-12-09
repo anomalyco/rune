@@ -127,10 +127,16 @@ fn blit_request_is_honored_even_when_target_texture_has_copy_dst() {
         renderer.set_srgb_blend(srgb_blend);
 
         // Target has COPY_DST (like CAMetalDrawable on macOS), but arm passes copy_dst = false.
+        // First armed frame primes directly without allocating retained texture; second allocates & blits.
+        let (_, d0, r0) = render_copy_dst_target(
+            &gpu, &mut renderer, &mut rt, size, format, Some(&[[72, 8, 44, 44]]), false,
+        );
+        assert_eq!(d0, Ok(KeptDraw::Whole), "{format:?}: first armed frame primes direct");
+        assert_eq!(r0, None, "{format:?}: priming frame draws directly without restore");
         let (frame1, d1, r1) = render_copy_dst_target(
             &gpu, &mut renderer, &mut rt, size, format, Some(&[[72, 8, 44, 44]]), false,
         );
-        assert_eq!(d1, Ok(KeptDraw::Whole), "{format:?}: first frame catches up whole");
+        assert_eq!(d1, Ok(KeptDraw::Whole), "{format:?}: second frame allocates and catches up whole");
         assert_eq!(r1, Some(RestorePath::Blit), "{format:?}: whole catch-up must use Blit, not Copy");
 
         let mut fresh_rt = Runtime::new(0u8, view, (size.0 as f32, size.1 as f32), Env::new(true, 1.0));
@@ -199,6 +205,11 @@ fn mixed_srgb_texture_and_unorm_view_blits_exact_pixels() {
     rt.frame(0.0);
     let mut renderer = Renderer::new(&gpu.device, OFFSCREEN_FORMAT);
 
+    let (_, d0, r0) = render_with_view_format(
+        &gpu, &mut renderer, &mut rt, size, OFFSCREEN_FORMAT_LINEAR, OFFSCREEN_FORMAT, Some(&[[8, 6, 48, 36]]), false,
+    );
+    assert_eq!(d0, Ok(KeptDraw::Whole));
+    assert_eq!(r0, None);
     let (f1, d1, r1) = render_with_view_format(
         &gpu, &mut renderer, &mut rt, size, OFFSCREEN_FORMAT_LINEAR, OFFSCREEN_FORMAT, Some(&[[8, 6, 48, 36]]), false,
     );
@@ -241,7 +252,10 @@ fn toggling_copy_dst_on_same_renderer_switches_restore_path_and_reuses_retained(
     rt.frame(0.0);
     let mut renderer = Renderer::new(&gpu.device, OFFSCREEN_FORMAT);
 
-    // 1. Copy path does not allocate a Blit pipeline.
+    // 1. Copy path primes directly, then allocates retained without a Blit pipeline.
+    let (_, d0, r0) = render_copy_dst_target(&gpu, &mut renderer, &mut rt, size, OFFSCREEN_FORMAT, Some(&rect), true);
+    assert_eq!(d0, Ok(KeptDraw::Whole));
+    assert_eq!(r0, None);
     let (_, d1, r1) = render_copy_dst_target(&gpu, &mut renderer, &mut rt, size, OFFSCREEN_FORMAT, Some(&rect), true);
     assert_eq!(d1, Ok(KeptDraw::Whole));
     assert_eq!(r1, Some(RestorePath::Copy));
@@ -340,9 +354,12 @@ fn translucent_target_with_copy_dst_blits_without_ghosting_and_handles_backdrop_
     assert!(matches!(d1, Err("effect" | "backdrop blur")), "backdrop_blur must decline partial damage, got {d1:?}");
     assert_eq!(r1, None);
 
-    // Frame 2: unmount backdrop_blur -> catches up whole into retained and blits into COPY_DST target.
+    // Frame 2 primes directly; frame 3 catches up whole into retained and blits into COPY_DST target.
     rt.update(|s, tx| { s.blur = false; tx.instant(); });
     rt.frame(0.0);
+    let (_, d_prime, r_prime) = step(&mut renderer, &mut rt, true);
+    assert_eq!(d_prime, Ok(KeptDraw::Whole));
+    assert_eq!(r_prime, None);
     let (f2, d2, r2) = step(&mut renderer, &mut rt, true);
     assert_eq!(d2, Ok(KeptDraw::Whole));
     assert_eq!(r2, Some(RestorePath::Blit));
@@ -442,9 +459,11 @@ fn arm_loop_and_give_back_respect_restore_via_copy_on_copy_dst_target() {
             (readback.read(&gpu.device), drawn, restore, used_loop)
         };
 
-        // Frame 1 seeds baseline (whole), frame 2 runs arm_loop (Whole catch-up), frame 3 runs Partial.
+        // Frame 1 baseline, frame 2 arm_loop primes direct, frame 3 allocates & catches up, frame 4 Partial.
         let (_, _, _, l1) = step_loop(&mut rt, &mut renderer, &mut damage, 0, false);
         assert!(!l1);
+        let (_, dp, rp, lp) = step_loop(&mut rt, &mut renderer, &mut damage, 125, true);
+        assert!(lp && dp == Ok(KeptDraw::Whole) && rp.is_none());
         let (_, d2, r2, l2) = step_loop(&mut rt, &mut renderer, &mut damage, 250, true);
         assert!(l2);
         assert_eq!(d2, Ok(KeptDraw::Whole));
@@ -467,15 +486,21 @@ fn arm_loop_and_give_back_respect_restore_via_copy_on_copy_dst_target() {
         assert!(!renderer.has_retained_damage());
         assert_eq!(lock(&renderer.damage).blit.is_some(), expected_restore == RestorePath::Blit);
 
-        // Resize + wake recovers cleanly via expected restore path.
+        // Resize + wake primes directly, then catches up cleanly via expected restore path.
         let size2 = (144u32, 64u32);
         rt.set_viewport((size2.0 as f32, size2.1 as f32), 1.0);
         rt.frame(0.75);
+        let (woke0, d_wake0, r_wake0) = render_copy_dst_target(
+            &gpu, &mut renderer, &mut rt, size2, OFFSCREEN_FORMAT, Some(&[[8, 8, 32, 32]]), arm_copy_dst,
+        );
+        assert_eq!(d_wake0, Ok(KeptDraw::Whole));
+        assert_eq!(r_wake0, None);
         let (woke, d_wake, r_wake) = render_copy_dst_target(
             &gpu, &mut renderer, &mut rt, size2, OFFSCREEN_FORMAT, Some(&[[8, 8, 32, 32]]), arm_copy_dst,
         );
         assert_eq!(d_wake, Ok(KeptDraw::Whole));
         assert_eq!(r_wake, Some(expected_restore));
+        assert_eq!(woke0, woke);
         let (fresh_wake, _, _) = render_copy_dst_target(
             &gpu, &mut fresh_renderer, &mut rt, size2, OFFSCREEN_FORMAT, None, arm_copy_dst,
         );

@@ -603,9 +603,22 @@ impl Renderer {
         self.report_pools();
     }
 
+    /// Releases `wgpu-hal`'s internal DX12 HLSL/blob `shader_cache` on Windows so compiled
+    /// HLSL source strings and `ID3DBlob`/`IDxcBlob` COM buffers do not stay pinned at rest.
+    /// Already-compiled `ID3D12PipelineState` objects remain valid.
+    #[cfg(target_os = "windows")]
+    #[allow(unsafe_code)]
+    pub(crate) fn clear_dx12_shader_cache(device: &wgpu::Device) -> usize {
+        // SAFETY: borrows the live DX12 HAL device only to clear its mutex-guarded shader cache;
+        // dropped COM blobs are released outside the mutex without touching device ownership.
+        unsafe { device.as_hal::<wgpu::hal::api::Dx12>() }
+            .map_or(0, |hal| hal.clear_shader_cache())
+    }
+
     /// Drops retained `wgpu::ShaderModule` handles on this renderer and its device pipeline cache
     /// (so one window resting releases device-cached shader modules while keeping all compiled
     /// `RenderPipeline`s and layouts warm; any uncached pipeline recreates its module lazily).
+    /// On Windows DX12, also clears `wgpu-hal`'s internal `shader_cache` via the attached GPU.
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn drop_shader_modules(&mut self) {
         self.shader = None;
@@ -614,6 +627,10 @@ impl Renderer {
         }
         if let Some(cache) = self.pipeline_cache.as_ref().and_then(std::sync::Weak::upgrade) {
             cache.drop_shader_modules();
+        }
+        #[cfg(target_os = "windows")]
+        if let Some(handle) = self.gpu_handle() {
+            handle.with(|device, _| Self::clear_dx12_shader_cache(device));
         }
     }
 

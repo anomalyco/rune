@@ -761,7 +761,7 @@ fn arm_loop_rebuilds_loop_units_so_overlapping_cycle_does_not_erase_moved_marque
             rt.wall_start = Some(crate::time::now() - std::time::Duration::from_secs_f64(elapsed));
             let p = rt.core_mut().loop_step(dt).expect("marquee + cycle loop_step");
             let (_, d) = draw(&mut renderer, &mut rt, Some(&p));
-            if step == 1 {
+            if step <= 2 {
                 assert_eq!(d, Ok(KeptDraw::Whole));
             } else {
                 assert_eq!(d, Ok(KeptDraw::Partial));

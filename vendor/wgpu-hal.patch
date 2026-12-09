@@ -2844,7 +2844,29 @@ index 63fb313..37114d6 100644
          Ok(())
      }
  
-@@ -825,8 +1001,13 @@ impl crate::Device for super::Device {
+@@ -454,6 +630,20 @@ impl super::Device {
+         Ok(compiled_shader)
+     }
+-
++
++    /// Clears cached HLSL source strings and compiled `ID3DBlob`/`IDxcBlob` buffers retained by
++    /// `shader_cache`, releasing their heap allocations and COM references outside the mutex lock.
++    /// Already-compiled `ID3D12PipelineState` objects remain valid; subsequent uncached pipeline
++    /// compilations repopulate entries on demand. Returns the number of evicted entries.
++    pub fn clear_shader_cache(&self) -> usize {
++        let dropped = {
++            let mut shader_cache = self.shader_cache.lock();
++            core::mem::take(&mut shader_cache.entries)
++        };
++        let count = dropped.len();
++        drop(dropped);
++        count
++    }
++
+     pub fn raw_device(&self) -> &Direct3D12::ID3D12Device {
+         &self.raw
+     }
+@@ -825,8 +1015,13 @@ impl crate::Device for super::Device {
              temp_rtv_handles: Vec::new(),
              intermediate_copy_bufs: Vec::new(),
              null_rtv_handle: self.null_rtv_handle,
@@ -2859,7 +2881,7 @@ index 63fb313..37114d6 100644
              pass: super::PassState::new(),
              temp: super::Temp::default(),
              end_of_pass_timer_query: None,
-@@ -1760,41 +1941,7 @@ impl crate::Device for super::Device {
+@@ -1760,41 +1955,7 @@ impl crate::Device for super::Device {
          }
  
          let sampler_index_buffer = if !sampler_indexes.is_empty() {
@@ -2902,7 +2924,7 @@ index 63fb313..37114d6 100644
  
              let srv_desc = Direct3D12::D3D12_SHADER_RESOURCE_VIEW_DESC {
                  Format: Dxgi::Common::DXGI_FORMAT_UNKNOWN,
-@@ -1816,27 +1963,35 @@ impl crate::Device for super::Device {
+@@ -1816,27 +1977,35 @@ impl crate::Device for super::Device {
  
              unsafe {
                  self.raw
@@ -2943,7 +2965,7 @@ index 63fb313..37114d6 100644
              }
              None => None,
          };
-@@ -1856,8 +2011,7 @@ impl crate::Device for super::Device {
+@@ -1856,8 +2025,7 @@ impl crate::Device for super::Device {
          }
  
          if let Some(sampler_buffer) = group.sampler_index_buffer {
@@ -2953,7 +2975,7 @@ index 63fb313..37114d6 100644
          }
  
          self.counters.bind_groups.sub(1);
-@@ -2163,7 +2317,11 @@ impl crate::Device for super::Device {
+@@ -2163,7 +2331,11 @@ impl crate::Device for super::Device {
                  let mut stream = stream_desc.to_stream();
                  unsafe {
                      profiling::scope!("ID3D12Device2::CreatePipelineState");
@@ -2966,7 +2988,7 @@ index 63fb313..37114d6 100644
                          crate::PipelineError::Linkage(shader_stages, err.to_string())
                      })?
                  }
-@@ -2171,7 +2329,11 @@ impl crate::Device for super::Device {
+@@ -2171,7 +2343,11 @@ impl crate::Device for super::Device {
                  unsafe {
                      // Safety: `stream_desc` entirely outlives the `desc`.
                      let desc = stream_desc.to_graphics_pipeline_descriptor();
@@ -2979,7 +3001,7 @@ index 63fb313..37114d6 100644
                          crate::PipelineError::Linkage(shader_stages, err.to_string())
                      })?
                  }
-@@ -2208,6 +2370,7 @@ impl crate::Device for super::Device {
+@@ -2208,6 +2384,7 @@ impl crate::Device for super::Device {
  
          let pair = {
              profiling::scope!("ID3D12Device::CreateComputePipelineState");
@@ -2987,7 +3009,7 @@ index 63fb313..37114d6 100644
              unsafe {
                  self.raw.CreateComputePipelineState(
                      &Direct3D12::D3D12_COMPUTE_PIPELINE_STATE_DESC {
-@@ -2346,7 +2509,7 @@ impl crate::Device for super::Device {
+@@ -2346,7 +2523,7 @@ impl crate::Device for super::Device {
  
          self.counters.fences.add(1);
  
@@ -2996,7 +3018,7 @@ index 63fb313..37114d6 100644
      }
      unsafe fn destroy_fence(&self, _fence: super::Fence) {
          self.counters.fences.sub(1);
-@@ -2356,7 +2519,7 @@ impl crate::Device for super::Device {
+@@ -2356,7 +2533,7 @@ impl crate::Device for super::Device {
          &self,
          fence: &super::Fence,
      ) -> Result<crate::FenceValue, crate::DeviceError> {
@@ -3005,7 +3027,7 @@ index 63fb313..37114d6 100644
      }
      unsafe fn wait(
          &self,
-@@ -2367,7 +2530,8 @@ impl crate::Device for super::Device {
+@@ -2367,7 +2544,8 @@ impl crate::Device for super::Device {
          let timeout = timeout.unwrap_or(Duration::MAX);
  
          // We first check if the fence has already reached the value we're waiting for.
@@ -3015,7 +3037,7 @@ index 63fb313..37114d6 100644
          if fence_value >= value {
              return Ok(true);
          }
-@@ -2408,17 +2572,23 @@ impl crate::Device for super::Device {
+@@ -2408,17 +2586,23 @@ impl crate::Device for super::Device {
  
              log::trace!("Waiting for fence value {value} for {remaining_wait_duration:?}");
  
@@ -3043,7 +3065,7 @@ index 63fb313..37114d6 100644
                  Foundation::WAIT_TIMEOUT => {
                      log::trace!("Wait timed out!");
                      break Ok(false);
-@@ -2429,7 +2599,10 @@ impl crate::Device for super::Device {
+@@ -2429,7 +2613,10 @@ impl crate::Device for super::Device {
                  }
              };
  
@@ -3055,7 +3077,7 @@ index 63fb313..37114d6 100644
              log::trace!("Wait complete! Fence actual value: {fence_value}");
  
              if fence_value >= value {
-@@ -2689,3 +2862,110 @@ impl crate::Device for super::Device {
+@@ -2689,3 +2876,110 @@ impl crate::Device for super::Device {
          Ok(())
      }
  }

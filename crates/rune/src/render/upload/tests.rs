@@ -416,14 +416,16 @@ fn arm_loop_replans_rotating_glyph_inside_open_opacity_layer() {
         Instance::end_layer(),
     ];
 
-    // Frame 0: establish kept frame and held instances for paint 1.
+    // Frames 0..2: prime then establish kept frame and held instances for paint 1.
     renderer.next_instances(1, None, &instances);
-    renderer.arm_damage(device, queue, &[[0, 0, size.0, size.1]], clear, size, OFFSCREEN_FORMAT, true);
-    renderer.prepare(device, queue, &mut text.atlas, &instances, size);
-    let mut enc = device.create_command_encoder(&Default::default());
-    assert!(renderer.draw_armed(&mut enc, &view));
-    renderer.submit(queue, enc);
-    assert_eq!(renderer.damage_drawn(), Ok(damaged::KeptDraw::Whole));
+    for _ in 0..2 {
+        renderer.arm_damage(device, queue, &[[0, 0, size.0, size.1]], clear, size, OFFSCREEN_FORMAT, true);
+        renderer.prepare(device, queue, &mut text.atlas, &instances, size);
+        let mut enc = device.create_command_encoder(&Default::default());
+        assert!(renderer.draw_armed(&mut enc, &view));
+        renderer.submit(queue, enc);
+        assert_eq!(renderer.damage_drawn(), Ok(damaged::KeptDraw::Whole));
+    }
     let runs_before = renderer.uploads.batch_runs;
     let edges_upright = renderer.layers.plan_edges(0);
 

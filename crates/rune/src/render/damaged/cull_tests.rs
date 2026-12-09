@@ -188,7 +188,14 @@ fn arm_damage_culled_matches_cull_runs_and_reuses_scratch_capacity() {
     let expected_units = units(&insts, size).expect("units");
     let (_, expected_runs, expected_layers) = cull_runs(&insts, &expected_units, &rects_i32, &[]);
 
-    // Frame 1: warm up retained texture (whole) and scratch buffers.
+    // Frame 0 primes directly without allocating retained texture; frame 1 allocates & catches up whole.
+    for _ in 0..2 {
+        renderer.arm_damage_culled(&gpu.device, &gpu.queue, &insts, &rects_u32, clear, size, OFFSCREEN_FORMAT, true);
+        let mut enc = gpu.device.create_command_encoder(&Default::default());
+        renderer.draw(&mut enc, &view, clear);
+        assert_eq!(renderer.damage_drawn(), Ok(KeptDraw::Whole));
+        renderer.submit(&gpu.queue, enc);
+    }
     renderer.arm_damage_culled(&gpu.device, &gpu.queue, &insts, &rects_u32, clear, size, OFFSCREEN_FORMAT, true);
     let (units_cap, armed_cap, runs_ptr) = {
         let d = renderer.lock_damage();
@@ -199,7 +206,7 @@ fn arm_damage_culled_matches_cull_runs_and_reuses_scratch_capacity() {
     };
     let mut enc = gpu.device.create_command_encoder(&Default::default());
     renderer.draw(&mut enc, &view, clear);
-    assert_eq!(renderer.damage_drawn(), Ok(KeptDraw::Whole));
+    assert_eq!(renderer.damage_drawn(), Ok(KeptDraw::Partial));
     renderer.submit(&gpu.queue, enc);
 
     // Frames 2..=5: partial draws reuse units_scratch, armed, and runs Arc without reallocating.
