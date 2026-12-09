@@ -97,20 +97,23 @@ fn clone_visual_node(old: &Node, id: NodeId, parent: Option<usize>, local: MRect
     let mut text_node = old.text_node.clone();
     let mut cold = old.cold.clone();
     if let Some(c) = cold.get_mut_if_some() {
-        // Materialize direct-borrowed input text before dropping `c.input` so standalone preview
-        // nodes stay self-contained (zero extra allocation by moving the cloned `edit.text`).
-        if let Some(mut inp) = c.input.take()
-            && text_node.as_deref().is_some_and(|tn| tn.spec.is_input_plain_content())
-            && let Some(tn) = text_node.as_deref_mut()
-        {
-            tn.spec.content = std::mem::take(&mut inp.edit.text);
-            tn.spec.set_input_plain_content(false);
-        }
         c.focus = Default::default();
         c.time_scale = 1.0;
-        c.live.clear();
-        (c.looping, c.above, c.above_boundary, c.portal, c.span_y_of, c.resolved_anchor) = (None, None, None, None, None, None);
-        (c.scroll, c.sticky, c.growth, c.glide, c.matched, c.matched_motion, c.native_view) = (None, None, None, None, None, None, None);
+        c.scroll = None;
+        if let Some(r) = c.rare.get_mut_if_some() {
+            // Materialize direct-borrowed input text before dropping `r.input` so standalone preview
+            // nodes stay self-contained (zero extra allocation by moving the cloned `edit.text`).
+            if let Some(mut inp) = r.input.take()
+                && text_node.as_deref().is_some_and(|tn| tn.spec.is_input_plain_content())
+                && let Some(tn) = text_node.as_deref_mut()
+            {
+                tn.spec.content = std::mem::take(&mut inp.edit.text);
+                tn.spec.set_input_plain_content(false);
+            }
+            r.live.clear();
+            (r.looping, r.above, r.above_boundary, r.portal, r.span_y_of, r.resolved_anchor) = (None, None, None, None, None, None);
+            (r.sticky, r.growth, r.glide, r.matched, r.matched_motion, r.native_view) = (None, None, None, None, None, None);
+        }
     }
     let mut node_flags = types::NodeFlags::default();
     node_flags.set(types::NodeFlags::INSTANT_CHANGES, true);

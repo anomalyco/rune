@@ -246,8 +246,11 @@ impl TreeState {
             if n.has_text() {
                 text_box_bytes += size_of::<NodeText>();
             }
-            if n.cold.get().is_some() {
+            if let Some(c) = n.cold.get() {
                 cold_box_bytes += size_of::<NodeCold>();
+                if c.rare.get().is_some() {
+                    cold_box_bytes += size_of::<NodeRare>();
+                }
             }
         }
         (self.nodes.capacity() + self.spare_nodes.capacity()) * size_of::<Node>()

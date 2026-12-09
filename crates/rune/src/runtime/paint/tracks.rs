@@ -355,16 +355,18 @@ pub(in crate::runtime) fn unchanged_node_resting(
     let n = &nodes[i];
     let plain_cold = |nd: &Node| {
         nd.cold.get().is_none_or(|c| {
-            c.matched.is_none()
-                && c.matched_motion.is_none()
-                && c.looping.is_none()
-                && c.loop_times.is_none()
-                && c.live.is_empty()
-                && c.transition.is_none()
-                && c.transition_motion.is_none()
-                && c.transition_opacity_motion.is_none()
-                && c.frame_motion.is_none()
-                && c.opacity_motion.is_none()
+            c.transition.is_none()
+                && c.rare.get().is_none_or(|r| {
+                    r.matched.is_none()
+                        && r.matched_motion.is_none()
+                        && r.looping.is_none()
+                        && r.loop_times.is_none()
+                        && r.live.is_empty()
+                        && r.transition_motion.is_none()
+                        && r.transition_opacity_motion.is_none()
+                        && r.frame_motion.is_none()
+                        && r.opacity_motion.is_none()
+                })
         })
     };
     n.local == o.local

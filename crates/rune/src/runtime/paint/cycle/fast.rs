@@ -559,8 +559,8 @@ impl RuntimeCore {
                     (s.node, s.node_id)
                 };
                 let mut v_commit = None;
-                if let Some(cold) = self.tree.nodes[node_idx].cold.get_mut_if_some() {
-                    for bound in &mut cold.live {
+                if let Some(rare) = self.tree.nodes[node_idx].cold.get_mut_if_some().and_then(|c| c.rare.get_mut_if_some()) {
+                    for bound in &mut rare.live {
                         if bound.property == Property::Opacity && bound.is_tween() && bound.enter.is_none() && bound.leave.is_none() {
                             let prev_seen = bound.seen;
                             let (op, act) = bound.read(&self.frame.live_clock, wall);

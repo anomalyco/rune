@@ -1,0 +1,216 @@
+//! Compact cold node metadata ([`NodeCold`]) and rare boxed tail ([`NodeRare`]).
+//!
+//! Common per-node metadata (`label`, `help`, `a11y`, `focus`, `elided`, `transition`,
+//! `scroll`, `memo`, scales) stays inline inside the compact `NodeCold` box (`<= 160 B` on
+//! 64-bit) while rare layout/motion/overlay/native-view/binding fields wait behind
+//! `NodeCold::rare: Cold<NodeRare>` so nodes that only set common metadata never pay for the
+//! rare tail.
+
+use super::*;
+
+/// Compact per-node cold metadata kept behind `Cold<NodeCold>` so `Node` stays packed at 192
+/// bytes and common cold nodes (`label`, `help`, `a11y`, `focus`, `elided`, `transition`,
+/// `scroll`, `memo`) fit within `<= 160` bytes on 64-bit without allocating [`NodeRare`].
+#[derive(Clone)]
+pub(crate) struct NodeCold {
+    /// Rarely set bindings, overlays, portals, native views, and motion/scroll/help extras.
+    pub(crate) rare: crate::cold::Cold<NodeRare>,
+    /// Where `text_layout` cut the text for `El::truncate` and its kin.
+    pub(crate) elided: Option<Elision>,
+    pub label: Option<std::borrow::Cow<'static, str>>,
+    pub(crate) a11y: crate::el::A11y,
+    /// Public `memo` / `region` `(path, version)` identity stamped on a memo root node.
+    pub(in crate::runtime) memo: Option<(Rc<str>, u64)>,
+    /// `El::help`.
+    pub(crate) help: Option<Box<str>>,
+    pub(crate) focus: crate::cold::Cold<crate::el::FocusSpec>,
+    pub(in crate::runtime) transition: Option<Box<Transition>>,
+    /// `El::scale`: a factor on the element's own scale, springing on `P_SCALE`.
+    pub(in crate::runtime) static_scale: f32,
+    /// `El::time_scale`: this element's own factor; the scene multiplies ancestors' in.
+    pub(in crate::runtime) time_scale: f32,
+    pub(crate) scroll: Option<ScrollSpec>,
+    pub(in crate::runtime) scroll_axes: crate::el::ScrollAxes,
+    /// `El::help_when_truncated`.
+    pub(crate) help_cut: bool,
+    /// `El::help_open`.
+    pub(in crate::runtime) help_open: bool,
+    /// `El::help_side`.
+    pub(in crate::runtime) help_side: Option<crate::Side>,
+    /// `El::trailing_space_on_double_click`.
+    pub(in crate::runtime) trailing_space_on_double_click: Option<bool>,
+}
+
+impl std::ops::Deref for NodeCold {
+    type Target = NodeRare;
+
+    #[inline(always)]
+    fn deref(&self) -> &NodeRare {
+        &self.rare
+    }
+}
+
+impl NodeCold {
+    /// Allocates (or clones if shared) the boxed [`NodeRare`] tail for mutation.
+    ///
+    /// `NodeCold` intentionally omits `DerefMut` so clearing or inspecting rare fields on a
+    /// mutable `&mut NodeCold` cannot accidentally allocate `NodeRare`.
+    #[inline]
+    pub(in crate::runtime) fn rare_mut(&mut self) -> &mut NodeRare {
+        &mut self.rare
+    }
+}
+
+/// Rarely set per-node bindings, motion overrides, overlays, portals, scroll extras, native
+/// views, materials, and debug metadata, allocated behind `NodeCold::rare` only when populated.
+#[derive(Clone)]
+pub(crate) struct NodeRare {
+    /// Non-canonical role name read when `Node::role_tag == RoleTag::CUSTOM`.
+    pub(in crate::runtime) custom_role: Option<&'static str>,
+    pub(crate) input: Option<Box<InputSpec>>,
+    pub trace_name: Option<&'static str>,
+    pub trace_namespace: Option<(&'static str, &'static str)>,
+    pub(in crate::runtime) ride_bottom: Option<f32>,
+    pub(in crate::runtime) live: Vec<crate::live::Bound>,
+    /// The run a cell measures and draws from (see `El::advance_in`).
+    pub(in crate::runtime) run_layout: Option<Rc<crate::text::RunLayout>>,
+    /// Verified tabular-digit glyph substitution for a single-line `LiveText` node.
+    pub(in crate::runtime) tabular_layout: Option<Rc<crate::text::TabularGlyphs>>,
+    pub(in crate::runtime) live_text_seen: Option<u128>,
+    /// Authored placeholder preserved once `LiveText` overwrites `TextSpec::content`, so layout
+    /// re-measures keep the reserved placeholder size.
+    pub(in crate::runtime) live_placeholder: Option<Box<LivePlaceholder>>,
+    pub(in crate::runtime) looping: Option<Box<rune_motion::LoopSpec>>,
+    pub(in crate::runtime) loop_times: Option<u32>,
+    pub(in crate::runtime) frame_motion: Option<Box<rune_motion::Anim>>,
+    pub(in crate::runtime) opacity_motion: Option<Box<rune_motion::Anim>>,
+    pub(in crate::runtime) lead: Option<(Spring, Spring)>,
+    pub(in crate::runtime) transition_motion: Option<Box<(rune_motion::Anim, rune_motion::Anim)>>,
+    pub(in crate::runtime) transition_opacity_motion: Option<Box<(rune_motion::Anim, rune_motion::Anim)>>,
+    pub(in crate::runtime) enter_in_instant: bool,
+    /// `El::matched` id, with the element's own (not inherited) layout spring.
+    pub(in crate::runtime) matched: Option<(Rc<str>, Option<Spring>)>,
+    pub(in crate::runtime) matched_motion: Option<Box<rune_motion::Anim>>,
+    pub(in crate::runtime) above: Option<crate::el::Anchor>,
+    pub(in crate::runtime) above_boundary: Option<String>,
+    pub(crate) portal: Option<Box<crate::el::NodePortalCold>>,
+    pub(in crate::runtime) span_y_of: Option<Rc<str>>,
+    pub(in crate::runtime) resolved_anchor: Option<(crate::Side, crate::Align)>,
+    pub(in crate::runtime) scroll_edges: crate::el::ScrollEdges,
+    /// `El::wheel_scrolls`: the viewport a wheel over this node scrolls, in place of what it
+    /// starts on.
+    pub(in crate::runtime) wheel_scrolls: Option<Box<str>>,
+    /// `El::stick_bottom_stop_at`: `(target_key, top_offset)` guard that detaches `stick_bottom`
+    /// before clamping to the bottom pushes `target_key` above `viewport.top + top_offset`.
+    pub(in crate::runtime) stick_bottom_stop: Option<(Rc<str>, f32)>,
+    /// Cold CSS Scroll Snap viewport and/or item spec (`El::scroll_snap_*`, `scroll_padding*`).
+    pub(in crate::runtime) scroll_snap: Option<Box<crate::el::ScrollSnapSpec>>,
+    /// `El::sticky_top`, `El::sticky_bottom` and `El::stuck_shadow`.
+    pub(in crate::runtime) sticky: Option<Box<crate::el::Sticky>>,
+    pub(in crate::runtime) growth: Option<Box<GrowthSpec>>,
+    pub(in crate::runtime) glide: Option<crate::growth::FoldGlide>,
+    /// The image ratio this picture's layout took, when it sizes one side from its pixels.
+    pub(in crate::runtime) pixel_aspect: Option<f32>,
+    /// `El::aspect_fit`: the ratio and the element's own style, which the fitted size replaces.
+    pub(in crate::runtime) aspect_fit: Option<Box<(f32, CompactStyle)>>,
+    pub(in crate::runtime) material: Option<(crate::SystemMaterial, crate::MaterialParams)>,
+    pub(crate) native_view: Option<crate::NativeView>,
+    /// Per-keycap icons for `El::help_keys`.
+    pub(crate) help_icons: Vec<(u32, crate::el::HelpKeyIcon)>,
+    /// Relative descendant key path whose visible text node gates `help_cut`.
+    pub(crate) help_cut_target: Option<String>,
+    /// Byte offset inside `help` of trailing rows kept visible when untruncated (`0` = none).
+    pub(crate) help_cut_rest: usize,
+    /// `El::help_delay`.
+    pub(in crate::runtime) help_delay: Option<f64>,
+    /// `El::help_anchor`.
+    pub(in crate::runtime) help_anchor: Option<String>,
+    /// `El::data`.
+    pub(in crate::runtime) data: Vec<crate::el::data::ElData>,
+    #[cfg(debug_assertions)]
+    pub(in crate::runtime) scroll_source: Option<&'static std::panic::Location<'static>>,
+}
+
+impl crate::cold::Empty for NodeCold {
+    const EMPTY: &'static Self = &NodeCold {
+        rare: crate::cold::Cold::NONE,
+        elided: None,
+        label: None,
+        a11y: crate::el::A11y::EMPTY,
+        memo: None,
+        help: None,
+        focus: crate::cold::Cold::NONE,
+        transition: None,
+        static_scale: 1.0,
+        time_scale: 1.0,
+        scroll: None,
+        scroll_axes: crate::el::ScrollAxes::Y,
+        help_cut: false,
+        help_open: false,
+        help_side: None,
+        trailing_space_on_double_click: None,
+    };
+}
+
+impl crate::cold::Empty for NodeRare {
+    const EMPTY: &'static Self = &NodeRare {
+        custom_role: None,
+        input: None,
+        trace_name: None,
+        trace_namespace: None,
+        ride_bottom: None,
+        live: Vec::new(),
+        run_layout: None,
+        tabular_layout: None,
+        live_text_seen: None,
+        live_placeholder: None,
+        looping: None,
+        loop_times: None,
+        frame_motion: None,
+        opacity_motion: None,
+        lead: None,
+        transition_motion: None,
+        transition_opacity_motion: None,
+        enter_in_instant: false,
+        matched: None,
+        matched_motion: None,
+        above: None,
+        above_boundary: None,
+        portal: None,
+        span_y_of: None,
+        resolved_anchor: None,
+        scroll_edges: crate::el::ScrollEdges {
+            fade: 0.0,
+            fade_style: crate::el::FadeStyle::SMOOTH,
+            margin: 0.0,
+            anchor: false,
+            no_anchor: false,
+            resize_proportion: false,
+            x_wheel: false,
+            drag_auto_scroll: None,
+        },
+        wheel_scrolls: None,
+        stick_bottom_stop: None,
+        scroll_snap: None,
+        sticky: None,
+        growth: None,
+        glide: None,
+        pixel_aspect: None,
+        aspect_fit: None,
+        material: None,
+        native_view: None,
+        help_icons: Vec::new(),
+        help_cut_target: None,
+        help_cut_rest: 0,
+        help_delay: None,
+        help_anchor: None,
+        data: Vec::new(),
+        #[cfg(debug_assertions)]
+        scroll_source: None,
+    };
+}
+
+// Keep `NodeCold` compact so common cold nodes (`label`, `help`, `a11y`, `focus`, `elided`,
+// `transition`, `scroll`, `memo`) never pay for the rare tail.
+#[cfg(target_pointer_width = "64")]
+const _: () = assert!(std::mem::size_of::<NodeCold>() <= 160);
