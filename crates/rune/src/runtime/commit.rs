@@ -431,7 +431,7 @@ impl CommitState {
     }
 
     #[inline] pub(crate) fn clear_memo(&mut self) { self.memo.clear(); self.recent_virtuals.clear(); for v in self.virtuals.values_mut() { v.clear_heights_stamp(); } }
-    #[inline] pub(in crate::runtime) fn memo_counts(&self) -> (u64, u64) { (self.memo.hits, self.memo.misses) }
+    #[inline] pub(crate) fn memo_counts(&self) -> (u64, u64) { (self.memo.hits, self.memo.misses) }
     #[inline] pub(crate) fn memo_has_pixels(&self) -> bool { self.memo.has_pixels() }
     #[inline] pub(crate) fn evict_memo_prefix(&mut self, prefix: &str) { self.memo.evict_prefix(prefix); }
     #[cfg(test)] #[inline] pub(in crate::runtime) fn memo_builds(&self) -> usize { self.memo.builds }
