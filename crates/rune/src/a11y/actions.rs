@@ -2,9 +2,10 @@
 //! handlers a pointer or keyboard user reaches: a click presses it, an increment steps it as
 //! an arrow key does, a new value goes through the field's editor and its change handler.
 //!
-//! Incoming requests can carry a [`SemanticActionFence`] (`NodeCurrent` or `Exact`) checked on
-//! the runtime side at both intake and execution time so stale actions targeting unmounted,
-//! replaced, reset, or re-revisioned nodes are rejected before mutating state.
+//! Incoming requests can carry a [`SemanticActionFence::Generation`] token checked on the runtime
+//! side at both intake and execution drain so stale actions from deactivated/reset trees or
+//! targeting unmounted, replaced, exiting, or modal-occluded nodes are rejected before mutating
+//! state, while incremental node updates within the same generation remain valid.
 
 use accesskit::{Action as Ak, ActionData, ActionRequest, NodeId as AkId, ScrollUnit};
 
@@ -101,84 +102,55 @@ pub(super) fn push_custom_actions(handlers: Option<&crate::el::Handlers>, node: 
 const LINE: f32 = 40.0;
 
 /// Checks `fence` against the runtime's active accessibility tree without mutating state.
+///
+/// Fences strictly on active tree generation (`reset_revision..=current`, not deactivated or reset
+/// pending) and node presence in `sent`, so incremental label, value, caret, bounds, or scroll
+/// updates within the same generation never drop valid screen-reader actions.
 pub(crate) fn check_action_fence(
     view: SemanticView<'_>,
     target: AkId,
     fence: SemanticActionFence,
 ) -> Result<(), SemanticActionRejection> {
-    match fence {
-        SemanticActionFence::Unfenced => Ok(()),
-        SemanticActionFence::NodeCurrent(requested) => {
-            let Some(active_tree) = view.a11y() else {
-                return Err(SemanticActionRejection::InactiveTree);
-            };
-            if active_tree.is_full_pending() || tree::view_changed(view) {
-                return Err(SemanticActionRejection::ResetPending);
-            }
-            let current = active_tree.revision();
-            if current.is_none() {
-                return Err(SemanticActionRejection::InactiveTree);
-            }
-            if requested.is_none() || requested < active_tree.reset_revision() || requested > current {
-                return Err(SemanticActionRejection::StaleRevision { requested, current });
-            }
-            if target == ROOT {
-                return Err(SemanticActionRejection::NodeUnmounted { target });
-            }
-            let Some(node_revision) = active_tree.sent_revision(target) else {
-                return Err(SemanticActionRejection::NodeUnmounted { target });
-            };
-            if node_revision > requested {
-                return Err(SemanticActionRejection::NodeReRevisioned {
-                    target,
-                    requested,
-                    node_revision,
-                });
-            }
-            Ok(())
-        }
-        SemanticActionFence::Exact(requested) => {
-            let Some(active_tree) = view.a11y() else {
-                return Err(SemanticActionRejection::InactiveTree);
-            };
-            if active_tree.is_full_pending() || tree::view_changed(view) {
-                return Err(SemanticActionRejection::ResetPending);
-            }
-            let current = active_tree.revision();
-            if current.is_none() {
-                return Err(SemanticActionRejection::InactiveTree);
-            }
-            if requested.is_none() || requested != current {
-                return Err(SemanticActionRejection::StaleRevision { requested, current });
-            }
-            if target == ROOT || active_tree.sent_revision(target).is_none() {
-                return Err(SemanticActionRejection::NodeUnmounted { target });
-            }
-            let (id, _) = split_id(target);
-            let Some(i) = view.index_of_id(id) else {
-                return Err(SemanticActionRejection::NodeUnmounted { target });
-            };
-            if !view.allowed(i) || view.subtree_exiting(i) {
-                return Err(SemanticActionRejection::NodeUnmounted { target });
-            }
-            if active_tree.has_unpublished_commit(view.commits(), view.live_text_gen()) {
-                return Err(SemanticActionRejection::UnpublishedCommit { current });
-            }
-            Ok(())
-        }
+    let SemanticActionFence::Generation(requested) = fence else {
+        return Ok(());
+    };
+    let Some(active_tree) = view.a11y() else {
+        return Err(SemanticActionRejection::InactiveTree);
+    };
+    if active_tree.is_full_pending() || tree::view_changed(view) {
+        return Err(SemanticActionRejection::ResetPending);
     }
+    let current = active_tree.revision();
+    if current.is_none() {
+        return Err(SemanticActionRejection::InactiveTree);
+    }
+    if requested.is_none() || requested < active_tree.reset_revision() || requested > current {
+        return Err(SemanticActionRejection::StaleRevision { requested, current });
+    }
+    if target == ROOT || !active_tree.contains_sent(target) {
+        return Err(SemanticActionRejection::NodeUnmounted { target });
+    }
+    Ok(())
 }
 
 /// Re-verifies a queued accessibility action right before running it during frame drain so an
-/// intervening deactivation, reactivation, commit, or node replacement rejects it cleanly.
+/// intervening deactivation, reactivation, or node unmount/replacement/occlusion drops it cleanly.
+/// Logs rejected actions when `RUNE_A11Y_LOG` is enabled.
 pub(crate) fn verify_queued_fence(view: SemanticView<'_>, queued: QueuedActionFence) -> bool {
-    if check_action_fence(view, queued.target, queued.fence).is_err() {
+    let reason = match check_action_fence(view, queued.target, queued.fence) {
+        Err(reason) => Some(reason),
+        Ok(()) => match view.index_of_id(queued.node_id) {
+            Some(i) if view.allowed(i) && !view.subtree_exiting(i) => None,
+            _ => Some(SemanticActionRejection::NodeUnmounted { target: queued.target }),
+        },
+    };
+    if let Some(reason) = reason {
+        if super::log() {
+            eprintln!("rune: a11y drain: dropped action on {:?} ({reason:?})", queued.target);
+        }
         return false;
     }
-    let Some(i) = view.index_of_id(queued.node_id) else {
-        return false;
-    };
-    view.allowed(i) && !view.subtree_exiting(i)
+    true
 }
 
 /// Queues what `request` asks for its frame (unfenced), if it names an element that can do it.
@@ -188,7 +160,7 @@ pub(crate) fn action(host: &mut SemanticHost<'_>, request: &ActionRequest) -> bo
 }
 
 /// Queues `request` for the next frame after verifying `fence` and live element eligibility.
-/// Rejects stale, unmounted, replaced, reset, re-revisioned, or unsupported requests cleanly
+/// Rejects stale-generation, unmounted, replaced, reset, or unsupported requests cleanly
 /// before mutating state.
 pub(crate) fn action_fenced(
     host: &mut SemanticHost<'_>,

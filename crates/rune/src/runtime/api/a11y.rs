@@ -10,12 +10,6 @@ impl<S: 'static> Runtime<S> {
 
     #[cfg(test)]
     #[inline(always)]
-    pub(crate) fn a11y_action_at(&mut self, request: &accesskit::ActionRequest, revision: crate::a11y::SemanticRevision) -> Result<(), crate::a11y::SemanticActionRejection> {
-        self.core_mut().a11y_action_at(request, revision)
-    }
-
-    #[cfg(test)]
-    #[inline(always)]
     pub(crate) fn a11y_action_fenced(&mut self, request: &accesskit::ActionRequest, fence: crate::a11y::SemanticActionFence) -> Result<(), crate::a11y::SemanticActionRejection> {
         self.core_mut().a11y_action_fenced(request, fence)
     }
@@ -40,10 +34,6 @@ impl<S: 'static> Runtime<S> {
     #[cfg(test)]
     #[inline(always)]
     pub(crate) fn a11y_update(&mut self) -> Option<accesskit::TreeUpdate> { self.core_mut().a11y_update() }
-
-    #[cfg(test)]
-    #[inline(always)]
-    pub(crate) fn a11y_semantic_update(&mut self) -> Option<crate::a11y::SemanticUpdate> { self.core_mut().a11y_semantic_update() }
 
     #[cfg(test)]
     #[inline(always)]

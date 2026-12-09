@@ -23,7 +23,6 @@ pub(crate) struct SemanticView<'a> {
     core: &'a RuntimeCore,
 }
 
-#[allow(dead_code)]
 impl<'a> SemanticView<'a> {
     #[inline(always)]
     pub(crate) fn nodes(self) -> &'a [Node] {
@@ -205,6 +204,7 @@ impl<'a> SemanticView<'a> {
         self.core.host.a11y()
     }
 
+    #[cfg(test)]
     #[inline(always)]
     pub(crate) fn last_semantic_revision(self) -> SemanticRevision {
         self.core.host.a11y_revision()
@@ -365,6 +365,7 @@ impl<'a> SemanticView<'a> {
         self.core.pointer_event(i, x, y)
     }
 
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     #[inline(always)]
     pub(crate) fn motion_active(self) -> bool {
         self.core.a11y_scroll_active()
@@ -380,7 +381,6 @@ pub(crate) struct SemanticHost<'a> {
     core: &'a mut RuntimeCore,
 }
 
-#[allow(dead_code)]
 impl<'a> SemanticHost<'a> {
     #[inline(always)]
     pub(crate) fn view(&self) -> SemanticView<'_> {
@@ -405,11 +405,6 @@ impl<'a> SemanticHost<'a> {
     #[inline(always)]
     pub(crate) fn deactivate_a11y(&mut self) {
         self.core.host.a11y_deactivate();
-    }
-
-    #[inline(always)]
-    pub(crate) fn last_semantic_revision(&self) -> SemanticRevision {
-        self.core.host.a11y_revision()
     }
 
     #[inline(always)]

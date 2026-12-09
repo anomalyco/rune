@@ -14,7 +14,7 @@ use rune_motion::NodeId;
 
 use super::key_index::Relations;
 use super::node;
-use super::semantic::{DeltaBuf, ProducedUpdate, SemanticDelta, SemanticRevision, SemanticUpdate, SemanticUpdateKind};
+use super::semantic::SemanticRevision;
 use super::text;
 use crate::runtime::HashMap;
 use crate::runtime::semantic::{SemanticHost, SemanticView};
@@ -65,7 +65,7 @@ pub(super) fn sub_link(sub: u64) -> Option<usize> { (LINK_BASE..BLOCK_BASE).cont
 /// An activated tree: what the platform adapter holds, to diff the next update against.
 #[derive(Default)]
 pub(crate) struct A11yTree {
-    /// Each node as last sent: its fingerprint, pass, revision, and retained node snapshot.
+    /// Each node as last sent: its fingerprint, the update that last saw it, and the node.
     sent: HashMap<u64, Sent>,
     /// Counts updates, to find nodes an update no longer has.
     pass: u32,
@@ -73,8 +73,6 @@ pub(crate) struct A11yTree {
     revision: SemanticRevision,
     /// [`SemanticRevision`] of the most recent `Full` / `Reset` emission on this tree.
     reset_revision: SemanticRevision,
-    /// Accessibility focus id emitted in the most recent update.
-    last_focus: Option<AkId>,
     /// The last walk's scroll viewports (node index and place), which a turn that only
     /// scrolled rebuilds alone.
     scrollers: Vec<(usize, Walk)>,
@@ -146,15 +144,8 @@ impl A11yTree {
     }
 
     #[inline]
-    pub(super) fn sent_revision(&self, id: AkId) -> Option<SemanticRevision> {
-        self.sent.get(&id.0).map(|s| s.revision)
-    }
-
-    #[inline]
-    pub(super) fn has_unpublished_commit(&self, commits: u64, live_texts: u64) -> bool {
-        self.stamp
-            .as_ref()
-            .is_some_and(|s| s.commits != commits || s.live_texts != live_texts)
+    pub(super) fn contains_sent(&self, id: AkId) -> bool {
+        self.sent.contains_key(&id.0)
     }
 
     pub(crate) fn rest(&mut self) {
@@ -256,7 +247,6 @@ pub(crate) struct Changes {
 struct Sent {
     print: u64,
     pass: u32,
-    revision: SemanticRevision,
     live_sig: Option<u64>,
     node: AkNode,
 }
@@ -459,37 +449,26 @@ pub(crate) fn changes(view: SemanticView<'_>) -> Changes {
 }
 
 /// Latest published [`SemanticRevision`] on this runtime (`SemanticRevision::NONE` before first
-/// update; stays monotonic across deactivation).
-#[cfg_attr(not(test), allow(dead_code))]
+/// update; stays strictly monotonic across deactivation and between `activate()` and its first
+/// `update()`).
+#[cfg(test)]
 #[inline]
 pub(crate) fn current_revision(view: SemanticView<'_>) -> SemanticRevision {
-    view.a11y().map_or_else(|| view.last_semantic_revision(), A11yTree::revision)
+    view.last_semantic_revision()
 }
 
 /// The AccessKit [`TreeUpdate`] to send the adapter, when active and something it shows changed.
+#[cfg(test)]
 pub(crate) fn update(host: &mut SemanticHost<'_>) -> Option<TreeUpdate> {
     update_with_revision(host).map(|(upd, _)| upd)
 }
 
-/// Same as [`update`], also returning the monotonic [`SemanticRevision`] assigned to this update.
-pub(super) fn update_with_revision(host: &mut SemanticHost<'_>) -> Option<(TreeUpdate, SemanticRevision)> {
-    match update_core(host, false)? {
-        (ProducedUpdate::AccessKit(upd), rev) => Some((upd, rev)),
-        (ProducedUpdate::Semantic(_), _) => unreachable!("requested AccessKit output"),
-    }
-}
-
-/// Revisioned [`SemanticUpdate`] delta projection (`Full`/`Reset` or incremental
-/// `Insert`/`Change`/`Remove`/`Focus`), or `None` when inactive or nothing changed (zero allocs).
-#[cfg_attr(not(test), allow(dead_code))]
-pub(crate) fn semantic_update(host: &mut SemanticHost<'_>) -> Option<SemanticUpdate> {
-    match update_core(host, true)? {
-        (ProducedUpdate::Semantic(upd), _) => Some(upd),
-        (ProducedUpdate::AccessKit(_), _) => unreachable!("requested Semantic output"),
-    }
-}
-
-fn update_core(host: &mut SemanticHost<'_>, semantic: bool) -> Option<(ProducedUpdate, SemanticRevision)> {
+/// Builds the incremental or full AccessKit [`TreeUpdate`] and returns it paired with the
+/// monotonic [`SemanticRevision`] assigned to this emission, or `None` on an unchanged turn
+/// (zero heap allocations).
+pub(super) fn update_with_revision(
+    host: &mut SemanticHost<'_>,
+) -> Option<(TreeUpdate, SemanticRevision)> {
     {
         let view = host.view();
         let nodes = view.nodes();
@@ -530,36 +509,25 @@ fn update_core(host: &mut SemanticHost<'_>, semantic: bool) -> Option<(ProducedU
     let result = if scrolled_only {
         #[cfg(test)]
         if let Some(tree) = host.a11y_mut() { tree.last_stats = cache::A11yWalkStats::default(); }
-        scroll::scrolled(host, stamp, semantic)?
+        scroll::scrolled(host, stamp)?
     } else if focus_only {
         let focus = focus_now(host.view());
-        let base = host.a11y()?.revision;
         let revision = host.next_semantic_revision();
         let tree = host.a11y_mut()?;
         tree.stamp = Some(stamp);
         tree.changes = Changes::default();
         tree.revision = revision;
-        tree.last_focus = Some(focus);
         #[cfg(test)]
         { tree.last_stats = cache::A11yWalkStats { focus_only: true, ..Default::default() }; }
-        let produced = if semantic {
-            ProducedUpdate::Semantic(SemanticUpdate {
-                revision,
-                kind: SemanticUpdateKind::Incremental { base },
-                tree_id: TreeId::ROOT,
-                focus,
-                deltas: vec![SemanticDelta::Focus { id: focus }],
-                changes: Changes::default(),
-            })
-        } else {
-            ProducedUpdate::AccessKit(TreeUpdate {
+        (
+            TreeUpdate {
                 nodes: Vec::new(),
                 tree: None,
                 tree_id: TreeId::ROOT,
                 focus,
-            })
-        };
-        (produced, revision)
+            },
+            revision,
+        )
     } else {
         let modal_mask = node::modal_mask(host.view());
         let rels = Relations::with_modal_mask(modal_mask.as_ref());
@@ -613,11 +581,8 @@ fn update_core(host: &mut SemanticHost<'_>, semantic: bool) -> Option<(ProducedU
             }
         }
         let focus = found.focus;
-        let reset = host.last_semantic_revision() != SemanticRevision::NONE;
         let revision = host.next_semantic_revision();
         let tree = host.a11y_mut()?;
-        let base = tree.revision;
-        let prev_focus = tree.last_focus;
         tree.stamp = Some(stamp);
         tree.full = false;
         tree.held = hold;
@@ -626,7 +591,7 @@ fn update_core(host: &mut SemanticHost<'_>, semantic: bool) -> Option<(ProducedU
         for s in found.slots {
             if let Some(old) = tree.sent.get_mut(&s.id.0) { old.pass = pass; }
         }
-        let mut out = DeltaBuf::with_capacity(semantic, nodes.len());
+        let mut out = Vec::with_capacity(nodes.len());
         let (mut structure, mut moved) = (false, false);
         for (id, built_node, print) in nodes {
             // A text's lines and links come and go with it, and carry its fingerprint.
@@ -636,20 +601,14 @@ fn update_core(host: &mut SemanticHost<'_>, semantic: bool) -> Option<(ProducedU
                     moved |= old.node.bounds() != built_node.bounds() || old.node.transform() != built_node.transform();
                     old.pass = pass;
                     old.print = print;
-                    old.revision = revision;
                     old.node = built_node.clone();
-                    if full {
-                        out.push_insert(id, built_node);
-                    } else {
-                        out.push_change(id, built_node);
-                    }
                 }
                 None => {
                     structure = true;
-                    tree.sent.insert(id.0, Sent { print, pass, revision, live_sig: None, node: built_node.clone() });
-                    out.push_insert(id, built_node);
+                    tree.sent.insert(id.0, Sent { print, pass, live_sig: None, node: built_node.clone() });
                 }
             }
+            out.push((id, built_node));
         }
         for s in found.slots {
             if let Some(old) = tree.sent.get_mut(&s.id.0) { old.live_sig = s.live_sig; }
@@ -679,26 +638,11 @@ fn update_core(host: &mut SemanticHost<'_>, semantic: bool) -> Option<(ProducedU
             }
         }
         let before = tree.sent.len();
-        if !full && out.is_semantic() {
-            let remove_start = out.len();
-            tree.sent.retain(|&id, s| {
-                let keep = s.pass == pass;
-                if !keep { out.push_remove(AkId(id)); }
-                keep
-            });
-            out.sort_trailing_removes(remove_start);
-        } else {
-            tree.sent.retain(|_, s| s.pass == pass);
-        }
+        tree.sent.retain(|_, s| s.pass == pass);
         structure |= tree.sent.len() != before;
-        if !full && prev_focus != Some(focus) {
-            out.push_focus(focus);
-        }
-        let changes = Changes { structure, moved };
-        tree.changes = changes;
+        tree.changes = Changes { structure, moved };
         tree.revision = revision;
         if full { tree.reset_revision = revision; }
-        tree.last_focus = Some(focus);
         tree.scrollers.clear();
         tree.scrollers.extend_from_slice(found.scrollers);
         tree.sticky_nodes.clear();
@@ -712,7 +656,7 @@ fn update_core(host: &mut SemanticHost<'_>, semantic: bool) -> Option<(ProducedU
         tree.changed_scratch = changed;
         tree.kept_boxes_scratch = kept_boxes;
         tree.sub_stack = sub_stack;
-        (out.finish(revision, full.then(|| (tree_info(), reset)), base, focus, changes), revision)
+        (TreeUpdate { nodes: out, tree: full.then(tree_info), tree_id: TreeId::ROOT, focus }, revision)
     };
     if !focus_only && !scrolled_only && let Some(tree) = host.a11y_mut() { tree.sync_gauge(); }
     #[cfg(test)]

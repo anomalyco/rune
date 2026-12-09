@@ -1,94 +1,54 @@
-//! Unit tests for the revisioned `SemanticUpdate` delta contract, monotonic `SemanticRevision`
-//! lifecycle, runtime-side stale-action fencing (`NodeCurrent` and `Exact`, intake and execution
-//! drain), zero-allocation idle and focus-only paths, wide `f64` scroll bounds past `2^24` pt,
-//! secure-subtree suppression, modal isolation, and `El::portal` single-parent / `aria-owns`.
+//! Unit tests for monotonic `SemanticRevision` generation tracking, runtime-side generation
+//! action fencing (`SemanticActionFence::Generation` at intake and frame drain), regression tests
+//! ensuring incremental node updates never drop valid adapter actions (relabeled control, double
+//! `ReplaceSelectedText`, double scroll), zero-allocation idle and focus-only paths, wide `f64`
+//! bounds past `2^24` pt, secure-subtree suppression, modal isolation, and `El::portal` invariants.
 
 use std::collections::{HashMap, HashSet};
 
-use accesskit::{Action as Ak, ActionRequest, Node as AkNode, NodeId as AkId, TreeId};
+use accesskit::{
+    Action as Ak, ActionData, ActionRequest, Node as AkNode, NodeId as AkId, ScrollUnit, TreeId,
+    TreeUpdate,
+};
 
 use super::AccessibilityLink;
-use super::semantic::{
-    SemanticActionFence, SemanticActionRejection, SemanticDelta, SemanticRevision, SemanticUpdate,
-    SemanticUpdateKind,
-};
-use super::tests_support::press_key;
+use super::semantic::{SemanticActionFence, SemanticActionRejection, SemanticRevision};
 use super::tree::{CHECK_SENT, ROOT};
-use crate::edit::{Key, TextEdit};
+use crate::edit::TextEdit;
 use crate::{
-    Color, Cx, El, Env, GrowthSpec, LiveRegion, OverlayTarget, Runtime, ScrollSpec, WheelEvent,
-    col, el, row, text, text_input,
+    Color, Cx, El, Env, GrowthSpec, LiveRegion, OverlayTarget, Runtime, ScrollSpec, Transition,
+    WheelEvent, col, el, row, text, text_input,
 };
 
-/// Minimal mirror applying `SemanticUpdate` batches directly (without converting to `TreeUpdate`)
-/// to validate `Full`/`Reset` and incremental `Insert`/`Change`/`Remove`/`Focus` semantics.
 #[derive(Default)]
-struct SemanticMirror {
-    revision: SemanticRevision,
+struct TreeMirror {
     root: Option<AkId>,
     focus: Option<AkId>,
     nodes: HashMap<u64, AkNode>,
 }
 
-impl SemanticMirror {
-    fn apply(&mut self, update: &SemanticUpdate) {
-        assert!(
-            !update.revision.is_none(),
-            "emitted revisions are always non-zero"
-        );
-        assert!(
-            update.revision > self.revision,
-            "revision must be strictly monotonic: {:?} -> {:?}",
-            self.revision,
-            update.revision,
-        );
-        match &update.kind {
-            SemanticUpdateKind::Full { tree, .. } => {
-                self.nodes.clear();
-                self.root = Some(tree.root);
-                for delta in &update.deltas {
-                    match delta {
-                        SemanticDelta::Insert { id, node } => {
-                            self.nodes.insert(id.0, node.clone());
-                        }
-                        other => {
-                            panic!("Full update must contain only Insert deltas, got {other:?}")
-                        }
-                    }
-                }
-            }
-            SemanticUpdateKind::Incremental { base } => {
-                assert_eq!(
-                    *base, self.revision,
-                    "incremental base must chain previous revision"
-                );
-                let mut seen_focus = None;
-                for delta in &update.deltas {
-                    match delta {
-                        SemanticDelta::Insert { id, node } => {
-                            let prev = self.nodes.insert(id.0, node.clone());
-                            assert!(prev.is_none(), "Insert delta targeted existing node {id:?}");
-                        }
-                        SemanticDelta::Change { id, node } => {
-                            let prev = self.nodes.insert(id.0, node.clone());
-                            assert!(prev.is_some(), "Change delta targeted missing node {id:?}");
-                        }
-                        SemanticDelta::Remove { id } => {
-                            let prev = self.nodes.remove(&id.0);
-                            assert!(prev.is_some(), "Remove delta targeted missing node {id:?}");
-                        }
-                        SemanticDelta::Focus { id } => {
-                            seen_focus = Some(*id);
-                        }
-                    }
-                }
-                if let Some(f) = seen_focus {
-                    assert_eq!(f, update.focus, "Focus delta must match update.focus");
-                }
-            }
+impl TreeMirror {
+    fn apply(&mut self, update: &TreeUpdate) {
+        if let Some(tree) = &update.tree {
+            self.nodes.clear();
+            self.root = Some(tree.root);
         }
         self.focus = Some(update.focus);
-        self.revision = update.revision;
+        for (id, node) in &update.nodes {
+            self.nodes.insert(id.0, node.clone());
+        }
+        if let Some(root) = self.root {
+            let mut reachable = HashSet::new();
+            let mut stack = vec![root.0];
+            while let Some(id) = stack.pop() {
+                if reachable.insert(id)
+                    && let Some(node) = self.nodes.get(&id)
+                {
+                    stack.extend(node.children().iter().map(|c| c.0));
+                }
+            }
+            self.nodes.retain(|id, _| reachable.contains(id));
+        }
     }
 
     fn by_key(&self, key: &str) -> Option<(AkId, &AkNode)> {
@@ -98,7 +58,7 @@ impl SemanticMirror {
             .map(|(&id, n)| (AkId(id), n))
     }
 
-    fn assert_matches_snapshot(&self, snapshot: &accesskit::TreeUpdate, phase: &str) {
+    fn assert_matches_snapshot(&self, snapshot: &TreeUpdate, phase: &str) {
         assert_eq!(self.focus, Some(snapshot.focus), "{phase}: focus mismatch");
         assert_eq!(
             self.nodes.len(),
@@ -167,27 +127,55 @@ fn click_req(target_node: AkId) -> ActionRequest {
     }
 }
 
+fn replace_req(target_node: AkId, value: &str) -> ActionRequest {
+    ActionRequest {
+        action: Ak::ReplaceSelectedText,
+        target_tree: TreeId::ROOT,
+        target_node,
+        data: Some(ActionData::Value(value.into())),
+    }
+}
+
+fn scroll_down_item_req(target_node: AkId) -> ActionRequest {
+    ActionRequest {
+        action: Ak::ScrollDown,
+        target_tree: TreeId::ROOT,
+        target_node,
+        data: Some(ActionData::ScrollUnit(ScrollUnit::Item)),
+    }
+}
+
+fn find_id(tree: &TreeUpdate, key: &str) -> AkId {
+    tree.nodes
+        .iter()
+        .find(|(_, n)| n.author_id() == Some(key))
+        .unwrap_or_else(|| panic!("missing AccessKit node keyed {key:?}"))
+        .0
+}
+
 #[derive(Default)]
 struct DemoState {
     label_a: &'static str,
-    show_extra: bool,
+    show_a: bool,
+    show_fade: bool,
     slot_key: &'static str,
     clicks_a: usize,
     clicks_b: usize,
     clicks_slot: usize,
-    show_a: bool,
+    clicks_fade: usize,
 }
 
 impl DemoState {
     fn initial() -> Self {
         Self {
             label_a: "Save",
-            show_extra: false,
+            show_a: true,
+            show_fade: true,
             slot_key: "slot-v1",
             clicks_a: 0,
             clicks_b: 0,
             clicks_slot: 0,
-            show_a: true,
+            clicks_fade: 0,
         }
     }
 }
@@ -214,14 +202,16 @@ fn demo_view(s: &DemoState, _: &mut Cx<DemoState>) -> El {
             .size(100.0, 30.0)
             .on_press(|st: &mut DemoState| st.clicks_b += 1),
     );
-    if s.show_extra {
+    if s.show_fade {
         root = root.child(
             row()
-                .key("extra")
+                .key("fade-btn")
                 .role("button")
-                .label("Extra")
+                .label("Fade")
                 .focusable(true)
-                .size(100.0, 30.0),
+                .size(100.0, 30.0)
+                .transition(Transition::opacity())
+                .on_press(|st: &mut DemoState| st.clicks_fade += 1),
         );
     }
     root.child(
@@ -236,7 +226,7 @@ fn demo_view(s: &DemoState, _: &mut Cx<DemoState>) -> El {
 }
 
 #[test]
-fn full_reset_and_incremental_insert_change_remove_focus_deltas() {
+fn revisions_stay_monotonic_across_deactivate_pending_activate_and_link_readoption() {
     let mut rt = Runtime::new(
         DemoState::initial(),
         demo_view,
@@ -245,170 +235,68 @@ fn full_reset_and_incremental_insert_change_remove_focus_deltas() {
     );
     rt.frame(0.0);
     assert_eq!(rt.a11y_revision(), SemanticRevision::NONE);
-    assert!(rt.a11y_semantic_update().is_none());
-
-    let mut mirror = SemanticMirror::default();
-    rt.a11y_activate("Demo");
-
-    // 1. Initial activation emits Full { reset: false } at r1.
-    let u1 = rt.a11y_semantic_update().expect("initial full update");
-    assert!(u1.is_full());
-    assert!(!u1.is_reset());
-    assert_eq!(u1.base_revision(), None);
-    assert_eq!(u1.revision, SemanticRevision::new(1));
-    mirror.apply(&u1);
-    mirror.assert_matches_snapshot(&rt.accessibility_tree(), "initial");
-
-    // `into_tree_update()` keeps exact node list and tree metadata.
-    let ak_u1 = u1.clone().into_tree_update();
-    assert!(ak_u1.tree.is_some());
-    assert_eq!(ak_u1.nodes.len(), u1.deltas.len());
-    assert_eq!(ak_u1.focus, u1.focus);
-
-    // 2. Idle frame produces None without advancing revision.
-    rt.frame(0.0);
-    assert!(rt.a11y_semantic_update().is_none());
-    assert_eq!(rt.a11y_revision(), u1.revision);
-
-    // 3. Label mutation emits Incremental Change delta for `btn-a`.
-    let btn_a_id = mirror.by_key("btn-a").unwrap().0;
-    rt.update(|s, _| s.label_a = "Delete");
-    rt.frame(0.0);
-    let u2 = rt.a11y_semantic_update().expect("label change delta");
-    assert!(!u2.is_full());
-    assert_eq!(u2.base_revision(), Some(u1.revision));
-    assert_eq!(u2.revision, SemanticRevision::new(2));
-    assert!(u2.deltas.iter().any(|d| matches!(
-        d,
-        SemanticDelta::Change { id, node } if *id == btn_a_id && node.label() == Some("Delete")
-    )));
-    assert!(
-        !u2.deltas
-            .iter()
-            .any(|d| matches!(d, SemanticDelta::Remove { .. }))
-    );
-    mirror.apply(&u2);
-    mirror.assert_matches_snapshot(&rt.accessibility_tree(), "change");
-
-    // 4. Mounting a child emits Insert delta for `extra`.
-    rt.update(|s, _| s.show_extra = true);
-    rt.frame(0.0);
-    let u3 = rt.a11y_semantic_update().expect("insert delta");
-    assert_eq!(u3.base_revision(), Some(u2.revision));
-    assert!(u3.deltas.iter().any(|d| matches!(
-        d,
-        SemanticDelta::Insert { node, .. } if node.author_id() == Some("extra")
-    )));
-    mirror.apply(&u3);
-    let extra_id = mirror.by_key("extra").unwrap().0;
-    mirror.assert_matches_snapshot(&rt.accessibility_tree(), "insert");
-
-    // 5. Removing `extra` emits Remove delta with `extra_id`.
-    rt.update(|s, _| s.show_extra = false);
-    rt.frame(0.0);
-    let u4 = rt.a11y_semantic_update().expect("remove delta");
-    assert_eq!(u4.base_revision(), Some(u3.revision));
-    assert!(
-        u4.deltas
-            .iter()
-            .any(|d| *d == SemanticDelta::Remove { id: extra_id })
-    );
-    let ak_u4 = u4.clone().into_tree_update();
-    assert!(ak_u4.tree.is_none());
-    assert!(ak_u4.nodes.iter().all(|(id, _)| *id != extra_id));
-    mirror.apply(&u4);
-    assert!(mirror.by_key("extra").is_none());
-    mirror.assert_matches_snapshot(&rt.accessibility_tree(), "remove");
-
-    // 6. Commit-free focus move hits the focus-only fast path and emits one Focus delta.
-    let btn_b_id = mirror.by_key("btn-b").unwrap().0;
-    focus_no_commit(&mut rt, "btn-a", false);
-    let u5 = rt.a11y_semantic_update().expect("focus-only delta");
-    assert_eq!(u5.base_revision(), Some(u4.revision));
-    assert_eq!(u5.focus, btn_a_id);
-    assert_eq!(u5.deltas, vec![SemanticDelta::Focus { id: btn_a_id }]);
-    assert!(rt.core().a11y_last_walk_stats().focus_only);
-    let ak_u5 = u5.clone().into_tree_update();
-    assert!(ak_u5.nodes.is_empty());
-    assert_eq!(ak_u5.focus, btn_a_id);
-    mirror.apply(&u5);
-    mirror.assert_matches_snapshot(&rt.accessibility_tree(), "focus-only");
-
-    // Tab commits via KeyOutcome::Handled and still emits a Focus delta on the incremental walk.
-    press_key(&mut rt, Key::Tab);
-    let u5b = rt.a11y_semantic_update().expect("tab focus delta");
-    assert_eq!(u5b.base_revision(), Some(u5.revision));
-    assert_eq!(u5b.focus, btn_b_id);
-    assert_eq!(u5b.deltas, vec![SemanticDelta::Focus { id: btn_b_id }]);
-    mirror.apply(&u5b);
-    mirror.assert_matches_snapshot(&rt.accessibility_tree(), "tab-focus");
-
-    // 7. Re-activation on an active tree emits Full { reset: true } with strictly higher revision.
-    rt.a11y_activate("Demo");
-    let u6 = rt.a11y_semantic_update().expect("reset snapshot");
-    assert!(u6.is_full());
-    assert!(u6.is_reset());
-    assert_eq!(u6.base_revision(), None);
-    assert!(u6.revision > u5b.revision);
-    mirror.apply(&u6);
-    mirror.assert_matches_snapshot(&rt.accessibility_tree(), "reset");
-}
-
-#[test]
-fn revisions_stay_monotonic_across_deactivate_reactivate_and_link_readoption() {
-    let mut rt = Runtime::new(
-        DemoState::initial(),
-        demo_view,
-        (320.0, 240.0),
-        Env::new(true, 1.0),
-    );
-    rt.frame(0.0);
 
     let mut link1 = AccessibilityLink::new();
     assert_eq!(link1.published_revision(), SemanticRevision::NONE);
     link1.activate();
-    let u1 = link1.service_semantic(&mut rt, "Demo").expect("initial");
-    assert!(!u1.is_reset());
-    assert_eq!(link1.published_revision(), u1.revision);
+    let u1 = link1.service(&mut rt, "Demo").expect("initial full tree");
+    assert!(u1.tree.is_some());
+    let r1 = link1.published_revision();
+    assert_eq!(r1, SemanticRevision::new(1));
+    assert_eq!(rt.a11y_revision(), r1);
+
+    // Idle frame emits nothing and does not advance revision.
+    rt.frame(0.0);
+    assert!(link1.service(&mut rt, "Demo").is_none());
+    assert_eq!(rt.a11y_revision(), r1);
 
     rt.update(|s, _| s.label_a = "Apply");
     rt.frame(0.0);
-    let u2 = link1
-        .service_semantic(&mut rt, "Demo")
-        .expect("incremental");
-    assert!(u2.revision > u1.revision);
-    assert_eq!(link1.published_revision(), u2.revision);
+    let u2 = link1.service(&mut rt, "Demo").expect("incremental update");
+    assert!(u2.tree.is_none());
+    let r2 = link1.published_revision();
+    assert!(r2 > r1);
+    assert_eq!(rt.a11y_revision(), r2);
 
-    // Deactivation drops A11yTree but keeps the runtime's monotonic counter.
+    // Deactivation drops A11yTree while keeping the runtime's monotonic counter.
     link1.deactivate();
     assert!(!link1.receive_core(rt.core_mut(), "Demo"));
     assert_eq!(link1.published_revision(), SemanticRevision::NONE);
-    assert_eq!(rt.a11y_revision(), u2.revision);
-    assert!(rt.a11y_semantic_update().is_none());
+    assert_eq!(rt.a11y_revision(), r2);
+    assert!(rt.a11y_update().is_none());
 
-    // Reactivating on the same link emits a Reset snapshot at a strictly higher revision.
+    // Regression: right after `activate()` and BEFORE the first `update()`, `a11y_revision()`
+    // must remain `r2` instead of dipping back to `NONE`.
     link1.activate();
-    let u3 = link1
-        .service_semantic(&mut rt, "Demo")
-        .expect("reactivated");
-    assert!(u3.is_reset());
-    assert!(u3.revision > u2.revision);
-    assert_eq!(link1.published_revision(), u3.revision);
+    let _ = link1.receive_core(rt.core_mut(), "Demo");
+    assert_eq!(
+        rt.a11y_revision(),
+        r2,
+        "a11y_revision() must never drop back to NONE while activation update is pending",
+    );
+
+    let u3 = link1.service(&mut rt, "Demo").expect("reactivated tree");
+    assert!(u3.tree.is_some());
+    let r3 = link1.published_revision();
+    assert!(r3 > r2);
+    assert_eq!(rt.a11y_revision(), r3);
 
     // A brand-new link (reopened surface) drops the old tree and advances revision again.
     drop(link1);
     let mut link2 = AccessibilityLink::new();
     assert_eq!(link2.published_revision(), SemanticRevision::NONE);
-    assert!(link2.service_semantic(&mut rt, "Demo").is_none());
+    assert!(link2.service(&mut rt, "Demo").is_none());
+    assert_eq!(rt.a11y_revision(), r3);
     link2.activate();
-    let u4 = link2.service_semantic(&mut rt, "Demo").expect("re-adopted");
-    assert!(u4.is_reset());
-    assert!(u4.revision > u3.revision);
-    assert_eq!(link2.published_revision(), u4.revision);
+    let u4 = link2.service(&mut rt, "Demo").expect("re-adopted tree");
+    assert!(u4.tree.is_some());
+    let r4 = link2.published_revision();
+    assert!(r4 > r3);
+    assert_eq!(rt.a11y_revision(), r4);
 }
 
 #[test]
-fn stale_actions_are_rejected_for_unmounted_replaced_reset_and_rerevisioned_nodes() {
+fn adapter_click_executes_when_label_changes_between_publish_and_drain() {
     let mut rt = Runtime::new(
         DemoState::initial(),
         demo_view,
@@ -417,27 +305,173 @@ fn stale_actions_are_rejected_for_unmounted_replaced_reset_and_rerevisioned_node
     );
     rt.frame(0.0);
 
-    let initial_tree = rt.accessibility_tree();
-    let find_id = |tree: &accesskit::TreeUpdate, key: &str| {
-        tree.nodes
-            .iter()
-            .find(|(_, n)| n.author_id() == Some(key))
-            .unwrap()
-            .0
-    };
-    let btn_a = find_id(&initial_tree, "btn-a");
-    let btn_b = find_id(&initial_tree, "btn-b");
-    let slot_v1 = find_id(&initial_tree, "slot-v1");
+    let mut link = AccessibilityLink::new();
+    link.activate();
+    let initial = link.service(&mut rt, "Demo").expect("initial");
+    let r1 = link.published_revision();
+    let btn_a = find_id(&initial, "btn-a");
 
-    // Inactive tree rejects revisioned actions.
+    // 1. In-flight click captured at `r1` arrives after `btn-a`'s label changed and `r2` published.
+    rt.update(|s, _| s.label_a = "Save*");
+    rt.frame(0.0);
+    let _ = link.service(&mut rt, "Demo").expect("relabel update r2");
+    let r2 = link.published_revision();
+    assert!(r2 > r1);
+
+    link.queue_action_at_revision(click_req(btn_a), r1);
+    assert!(link.receive_core(rt.core_mut(), "Demo"));
+    rt.frame(0.0);
     assert_eq!(
-        rt.a11y_action_at(&click_req(btn_a), SemanticRevision::new(1)),
-        Err(SemanticActionRejection::InactiveTree),
+        rt.state.clicks_a, 1,
+        "relabeling a live node within the same generation must not drop its click",
     );
+
+    // 2. Click queued at `r2` while label changes and commits before `service` publishes `r3`,
+    //    then drains on the next frame (exercises both intake and drain-time fence checks).
+    link.queue_action(click_req(btn_a));
+    rt.update(|s, _| s.label_a = "Saving...");
+    rt.frame(0.0);
+    let _ = link.service(&mut rt, "Demo").expect("relabel update r3");
+    assert!(link.published_revision() > r2);
+    rt.frame(0.0);
+    assert_eq!(
+        rt.state.clicks_a, 2,
+        "queued adapter click must still execute across same-generation label change and drain",
+    );
+}
+
+#[test]
+fn adapter_double_replace_selected_text_executes_both() {
+    struct FieldState {
+        edit: TextEdit,
+    }
+    fn field_view(s: &FieldState, _: &mut Cx<FieldState>) -> El {
+        col().key("root").size(320.0, 120.0).child(
+            text_input(&s.edit, crate::tok::type_::BODY)
+                .key("note")
+                .label("Note")
+                .size(260.0, 80.0)
+                .on_edit(|st: &mut FieldState| &mut st.edit),
+        )
+    }
+
+    let mut rt = Runtime::new(
+        FieldState {
+            edit: TextEdit::new(""),
+        },
+        field_view,
+        (320.0, 120.0),
+        Env::new(true, 1.0),
+    );
+    rt.frame(0.0);
+
+    let mut link = AccessibilityLink::new();
+    link.activate();
+    let initial = link.service(&mut rt, "Editor").expect("initial");
+    let r1 = link.published_revision();
+    let note_id = find_id(&initial, "note");
+
+    // First dictation/braille chunk tagged `r1` executes and updates value/caret in `r2`.
+    link.queue_action_at_revision(replace_req(note_id, "hello"), r1);
+    assert!(link.receive_core(rt.core_mut(), "Editor"));
+    rt.frame(0.0);
+    assert_eq!(rt.state.edit.text, "hello");
+    let _ = link
+        .service(&mut rt, "Editor")
+        .expect("value/caret update r2");
+    assert!(link.published_revision() > r1);
+
+    // Second in-flight chunk STILL tagged `r1` must also execute instead of being dropped.
+    link.queue_action_at_revision(replace_req(note_id, " world"), r1);
+    assert!(link.receive_core(rt.core_mut(), "Editor"));
+    rt.frame(0.0);
+    assert_eq!(rt.state.edit.text, "hello world");
+
+    // Two back-to-back chunks queued in the same turn also both apply.
+    link.queue_action(replace_req(note_id, "!"));
+    link.queue_action(replace_req(note_id, "!"));
+    assert!(link.receive_core(rt.core_mut(), "Editor"));
+    rt.frame(0.0);
+    assert_eq!(rt.state.edit.text, "hello world!!");
+}
+
+#[test]
+fn adapter_double_scroll_executes_both() {
+    fn scroll_view(_: &(), _: &mut Cx<()>) -> El {
+        col().key("root").size(240.0, 120.0).child(
+            col()
+                .key("scroller")
+                .size(200.0, 60.0)
+                .scroll(ScrollSpec {
+                    stick_bottom: false,
+                })
+                .child(el().key("tall").size(200.0, 400.0).min_h(400.0)),
+        )
+    }
+
+    let mut rt = Runtime::new((), scroll_view, (240.0, 120.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+    rt.frame(1.0 / 60.0);
+
+    let mut link = AccessibilityLink::new();
+    link.activate();
+    let initial = link.service(&mut rt, "Scroll").expect("initial");
+    let r1 = link.published_revision();
+    let scroller_id = find_id(&initial, "scroller");
+
+    let scroll_y = |rt: &Runtime<()>| {
+        rt.elements()
+            .into_iter()
+            .find(|e| e.key.as_deref() == Some("tall"))
+            .expect("tall")
+            .scrolled[1]
+    };
+    let y0 = scroll_y(&rt);
+
+    // First scroll at `r1` updates the scroller transform and publishes `r2`.
+    link.queue_action_at_revision(scroll_down_item_req(scroller_id), r1);
+    assert!(link.receive_core(rt.core_mut(), "Scroll"));
+    rt.frame(1.0 / 60.0);
+    let y1 = scroll_y(&rt);
+    assert!(
+        y1 > y0,
+        "first scroll must advance offset: y0={y0}, y1={y1}"
+    );
+    let _ = link.service(&mut rt, "Scroll").expect("scroll update r2");
+    assert!(link.published_revision() > r1);
+
+    // Second repeat scroll STILL tagged `r1` (e.g. VoiceOver after UIKit returned YES) must run.
+    link.queue_action_at_revision(scroll_down_item_req(scroller_id), r1);
+    assert!(link.receive_core(rt.core_mut(), "Scroll"));
+    rt.frame(1.0 / 60.0);
+    let y2 = scroll_y(&rt);
+    assert!(
+        y2 > y1,
+        "second repeat scroll in same generation must advance offset: y1={y1}, y2={y2}",
+    );
+}
+
+#[test]
+fn stale_actions_rejected_for_unmounted_replaced_exiting_and_reset_generations() {
+    let mut rt = Runtime::new(
+        DemoState::initial(),
+        demo_view,
+        (320.0, 240.0),
+        Env::new(true, 1.0),
+    );
+    rt.frame(0.0);
+
+    let snapshot = rt.accessibility_tree();
+    let btn_a = find_id(&snapshot, "btn-a");
+    let btn_b = find_id(&snapshot, "btn-b");
+    let fade_btn = find_id(&snapshot, "fade-btn");
+    let slot_v1 = find_id(&snapshot, "slot-v1");
+
+    // Inactive tree rejects generation-fenced actions.
     assert_eq!(
         rt.a11y_action_fenced(
             &click_req(btn_a),
-            SemanticActionFence::NodeCurrent(SemanticRevision::new(1))
+            SemanticActionFence::Generation(SemanticRevision::new(1)),
         ),
         Err(SemanticActionRejection::InactiveTree),
     );
@@ -445,170 +479,141 @@ fn stale_actions_are_rejected_for_unmounted_replaced_reset_and_rerevisioned_node
     // Activated before initial publish rejects with ResetPending.
     rt.a11y_activate("Demo");
     assert_eq!(
-        rt.a11y_action_at(&click_req(btn_a), SemanticRevision::new(1)),
+        rt.a11y_action_fenced(
+            &click_req(btn_a),
+            SemanticActionFence::Generation(SemanticRevision::new(1)),
+        ),
         Err(SemanticActionRejection::ResetPending),
     );
 
-    let u1 = rt.a11y_semantic_update().expect("r1");
-    let r1 = u1.revision;
+    let _ = rt.a11y_update().expect("initial update r1");
+    let r1 = rt.a11y_revision();
     assert_eq!(
-        rt.a11y_action_at(&click_req(btn_a), SemanticRevision::NONE),
+        rt.a11y_action_fenced(
+            &click_req(btn_a),
+            SemanticActionFence::Generation(SemanticRevision::NONE),
+        ),
         Err(SemanticActionRejection::StaleRevision {
             requested: SemanticRevision::NONE,
-            current: r1
+            current: r1,
         }),
     );
     assert_eq!(
-        rt.a11y_action_at(&click_req(btn_a), SemanticRevision::new(99)),
+        rt.a11y_action_fenced(
+            &click_req(btn_a),
+            SemanticActionFence::Generation(SemanticRevision::new(99)),
+        ),
         Err(SemanticActionRejection::StaleRevision {
             requested: SemanticRevision::new(99),
-            current: r1
+            current: r1,
         }),
     );
     assert_eq!(
-        rt.a11y_action_at(&click_req(ROOT), r1),
+        rt.a11y_action_fenced(&click_req(ROOT), SemanticActionFence::Generation(r1)),
         Err(SemanticActionRejection::NodeUnmounted { target: ROOT }),
     );
 
-    // Valid Exact action runs cleanly.
-    assert_eq!(rt.a11y_action_at(&click_req(btn_a), r1), Ok(()));
-    rt.frame(0.0);
-    assert_eq!(rt.state.clicks_a, 1);
+    // Exiting node (fading out) is rejected cleanly.
+    rt.update(|s, _| s.show_fade = false);
+    rt.frame(1.0 / 60.0);
+    assert_eq!(
+        rt.a11y_action_fenced(&click_req(fade_btn), SemanticActionFence::Generation(r1)),
+        Err(SemanticActionRejection::NodeUnmounted { target: fade_btn }),
+    );
+    assert_eq!(rt.state.clicks_fade, 0);
 
-    // Re-revision `btn-a` while leaving sibling `btn-b` untouched.
-    rt.update(|s, _| s.label_a = "Confirm");
-    rt.frame(0.0);
-    assert_eq!(
-        rt.a11y_action_at(&click_req(btn_a), r1),
-        Err(SemanticActionRejection::UnpublishedCommit { current: r1 }),
-    );
-    let u2 = rt.a11y_semantic_update().expect("r2");
-    let r2 = u2.revision;
-
-    // Exact(r1) rejects both; NodeCurrent(r1) rejects modified `btn-a` but accepts unchanged `btn-b`.
-    assert_eq!(
-        rt.a11y_action_at(&click_req(btn_a), r1),
-        Err(SemanticActionRejection::StaleRevision {
-            requested: r1,
-            current: r2
-        }),
-    );
-    assert_eq!(
-        rt.a11y_action_at(&click_req(btn_b), r1),
-        Err(SemanticActionRejection::StaleRevision {
-            requested: r1,
-            current: r2
-        }),
-    );
-    assert_eq!(
-        rt.a11y_action_fenced(&click_req(btn_a), SemanticActionFence::NodeCurrent(r1)),
-        Err(SemanticActionRejection::NodeReRevisioned {
-            target: btn_a,
-            requested: r1,
-            node_revision: r2
-        }),
-    );
-    assert_eq!(
-        rt.a11y_action_fenced(&click_req(btn_b), SemanticActionFence::NodeCurrent(r1)),
-        Ok(()),
-    );
-    rt.frame(0.0);
-    assert_eq!((rt.state.clicks_a, rt.state.clicks_b), (1, 1));
-
-    // Unmounting `btn-a` rejects immediately (both before and after publishing r3).
+    // Unmounting `btn-a` rejects both before and after publishing the next update.
     rt.update(|s, _| s.show_a = false);
     rt.frame(0.0);
     assert_eq!(
-        rt.a11y_action_at(&click_req(btn_a), r2),
+        rt.a11y_action_fenced(&click_req(btn_a), SemanticActionFence::Generation(r1)),
         Err(SemanticActionRejection::NodeUnmounted { target: btn_a }),
     );
+    let _ = rt.a11y_update().expect("unmount update r2");
+    let r2 = rt.a11y_revision();
     assert_eq!(
-        rt.a11y_action_fenced(&click_req(btn_a), SemanticActionFence::NodeCurrent(r2)),
-        Err(SemanticActionRejection::NodeUnmounted { target: btn_a }),
-    );
-    let u3 = rt.a11y_semantic_update().expect("r3");
-    let r3 = u3.revision;
-    assert_eq!(
-        rt.a11y_action_at(&click_req(btn_a), r3),
+        rt.a11y_action_fenced(&click_req(btn_a), SemanticActionFence::Generation(r2)),
         Err(SemanticActionRejection::NodeUnmounted { target: btn_a }),
     );
 
-    // Replacing `slot-v1` with `slot-v2` produces a fresh NodeId and rejects stale `slot_v1`.
+    // Replacing `slot-v1` with `slot-v2` yields a fresh NodeId and rejects stale `slot_v1`.
     rt.update(|s, _| s.slot_key = "slot-v2");
     rt.frame(0.0);
-    let u4 = rt.a11y_semantic_update().expect("r4");
-    let r4 = u4.revision;
+    let _ = rt.a11y_update().expect("replace update r3");
+    let r3 = rt.a11y_revision();
     let slot_v2 = find_id(&rt.accessibility_tree(), "slot-v2");
     assert_ne!(slot_v1, slot_v2);
-    assert!(
-        u4.deltas
-            .iter()
-            .any(|d| *d == SemanticDelta::Remove { id: slot_v1 })
-    );
-    assert!(
-        u4.deltas
-            .iter()
-            .any(|d| matches!(d, SemanticDelta::Insert { id, .. } if *id == slot_v2))
-    );
     assert_eq!(
-        rt.a11y_action_at(&click_req(slot_v1), r4),
-        Err(SemanticActionRejection::NodeUnmounted { target: slot_v1 }),
-    );
-    assert_eq!(
-        rt.a11y_action_fenced(&click_req(slot_v1), SemanticActionFence::NodeCurrent(r3)),
+        rt.a11y_action_fenced(&click_req(slot_v1), SemanticActionFence::Generation(r3)),
         Err(SemanticActionRejection::NodeUnmounted { target: slot_v1 }),
     );
     assert!(!rt.a11y_action(&click_req(slot_v1)));
-    assert_eq!(rt.a11y_action_at(&click_req(slot_v2), r4), Ok(()));
+    assert_eq!(
+        rt.a11y_action_fenced(&click_req(slot_v2), SemanticActionFence::Generation(r3)),
+        Ok(()),
+    );
     rt.frame(0.0);
     assert_eq!(rt.state.clicks_slot, 1);
 
-    // Clicking `slot-v2` committed a frame; publish its revision before issuing the next Exact fence.
-    let r4b = rt.a11y_semantic_update().expect("r4b").revision;
-    assert!(r4b > r4);
-
     // Queued revisioned click is dropped if the tree deactivates before `rt.frame` drains it.
-    assert_eq!(rt.a11y_action_at(&click_req(btn_b), r4b), Ok(()));
+    assert_eq!(
+        rt.a11y_action_fenced(&click_req(btn_b), SemanticActionFence::Generation(r3)),
+        Ok(()),
+    );
     rt.a11y_deactivate();
     rt.frame(0.0);
     assert_eq!(
-        rt.state.clicks_b, 1,
-        "deactivation must cancel queued revisioned press"
+        rt.state.clicks_b, 0,
+        "deactivation must cancel queued revisioned press before frame drain",
     );
 
-    // After reactivation (reset), `r4b` is rejected even for `btn-b`'s identical NodeId.
+    // Same-tree or post-deactivation reset bumps `reset_revision` and rejects prior generations
+    // even when `btn-b` retains the identical `NodeId`.
     rt.a11y_activate("Demo");
-    let u5 = rt.a11y_semantic_update().expect("r5");
-    let r5 = u5.revision;
-    assert!(u5.is_reset() && r5 > r4b);
+    let _ = rt.a11y_update().expect("reset update r4");
+    let r4 = rt.a11y_revision();
+    assert!(r4 > r3);
     assert_eq!(
-        rt.a11y_action_fenced(&click_req(btn_b), SemanticActionFence::NodeCurrent(r4b)),
+        rt.a11y_action_fenced(&click_req(btn_b), SemanticActionFence::Generation(r3)),
         Err(SemanticActionRejection::StaleRevision {
-            requested: r4b,
+            requested: r3,
+            current: r4,
+        }),
+    );
+
+    // Same-tree `a11y_activate` also advances `reset_revision` and rejects `r4`.
+    rt.a11y_activate("Demo");
+    assert_eq!(
+        rt.a11y_action_fenced(&click_req(btn_b), SemanticActionFence::Generation(r4)),
+        Err(SemanticActionRejection::ResetPending),
+    );
+    let _ = rt.a11y_update().expect("second reset r5");
+    let r5 = rt.a11y_revision();
+    assert!(r5 > r4);
+    assert_eq!(
+        rt.a11y_action_fenced(&click_req(btn_b), SemanticActionFence::Generation(r4)),
+        Err(SemanticActionRejection::StaleRevision {
+            requested: r4,
             current: r5,
         }),
     );
-    assert_eq!(rt.state.clicks_b, 1);
 
-    // AccessibilityLink tags `queue_action` with its published revision and rejects pre-publish actions.
+    // Pre-publish `AccessibilityLink::queue_action` is rejected; post-publish succeeds.
     let mut link = AccessibilityLink::new();
     link.queue_action(click_req(btn_b));
     assert!(!link.receive_core(rt.core_mut(), "Demo"));
     link.activate();
-    let u6 = link.service_semantic(&mut rt, "Demo").expect("r6");
-    link.queue_action_at(click_req(btn_b), r5);
-    assert!(!link.receive_core(rt.core_mut(), "Demo"));
-    link.queue_action_for_node(click_req(btn_b), r5);
+    assert!(link.service(&mut rt, "Demo").is_some());
+    link.queue_action_at_revision(click_req(btn_b), r5);
     assert!(!link.receive_core(rt.core_mut(), "Demo"));
     link.queue_action(click_req(btn_b));
     assert!(link.receive_core(rt.core_mut(), "Demo"));
     rt.frame(0.0);
-    assert_eq!(rt.state.clicks_b, 2);
-    assert_eq!(link.published_revision(), u6.revision);
+    assert_eq!(rt.state.clicks_b, 1);
 }
 
 #[test]
-fn zero_alloc_on_inactive_noop_and_accesskit_focus_only_frames() {
+fn zero_alloc_on_inactive_noop_and_focus_only_frames() {
     let mut rt = Runtime::new(
         DemoState::initial(),
         demo_view,
@@ -620,26 +625,23 @@ fn zero_alloc_on_inactive_noop_and_accesskit_focus_only_frames() {
     // 1. Inactive runtime allocates nothing.
     let before = crate::tooling::test_alloc::allocs();
     assert!(rt.a11y_update().is_none());
-    assert!(rt.a11y_semantic_update().is_none());
     assert_eq!(
         crate::tooling::test_alloc::allocs() - before,
         0,
-        "inactive queries must not allocate"
+        "inactive query must not allocate",
     );
 
-    // 2. Active steady-state no-op turns allocate nothing on both TreeUpdate and SemanticUpdate.
+    // 2. Active steady-state no-op turns allocate nothing.
     let mut link = AccessibilityLink::new();
     link.activate();
-    assert!(link.service_semantic(&mut rt, "Demo").is_some());
+    assert!(link.service(&mut rt, "Demo").is_some());
     rt.frame(0.0);
-    assert!(link.service_semantic(&mut rt, "Demo").is_none());
+    assert!(link.service(&mut rt, "Demo").is_none());
 
     let before = crate::tooling::test_alloc::allocs();
     for _ in 0..8 {
         assert!(rt.a11y_update().is_none());
-        assert!(rt.a11y_semantic_update().is_none());
         assert!(link.service(&mut rt, "Demo").is_none());
-        assert!(link.service_semantic(&mut rt, "Demo").is_none());
     }
     assert_eq!(
         crate::tooling::test_alloc::allocs() - before,
@@ -647,8 +649,7 @@ fn zero_alloc_on_inactive_noop_and_accesskit_focus_only_frames() {
         "steady-state unchanged accessibility turns must perform zero heap allocations",
     );
 
-    // 3. Focus-only fast path on `a11y_update()` allocates zero bytes (disabling the test-only
-    //    full-tree oracle so only production update code is measured).
+    // 3. Focus-only fast path allocates zero bytes (test-only full-tree oracle disabled).
     focus_no_commit(&mut rt, "btn-a", false);
     let _guard = CheckSentGuard::disable();
     let before = crate::tooling::test_alloc::allocs();
@@ -656,14 +657,14 @@ fn zero_alloc_on_inactive_noop_and_accesskit_focus_only_frames() {
     let focus_allocs = crate::tooling::test_alloc::allocs() - before;
     assert_eq!(
         focus_allocs, 0,
-        "AccessKit focus-only fast path must allocate zero bytes"
+        "focus-only fast path must allocate zero bytes"
     );
     assert!(focus_upd.nodes.is_empty());
     assert!(rt.core().a11y_last_walk_stats().focus_only);
 }
 
 #[test]
-fn semantic_update_preserves_f64_bounds_and_transform_past_2_pow_24() {
+fn wide_f64_bounds_and_transform_preserved_past_2_pow_24() {
     const LEAD_ROWS: usize = 10_000;
     const LEAD_H: f32 = 32_000.0;
     const BASE_Y: f64 = (LEAD_ROWS as f64) * (LEAD_H as f64); // 320,000,000.0 (> 2^24)
@@ -725,16 +726,13 @@ fn semantic_update_preserves_f64_bounds_and_transform_past_2_pow_24() {
     rt.update(|_, tx| tx.scroll_to_y_f64("scroll", BASE_Y));
     settle(&mut rt);
 
-    let mut mirror = SemanticMirror::default();
+    let mut mirror = TreeMirror::default();
     rt.a11y_activate("Wide");
-    let u1 = rt.a11y_semantic_update().expect("initial wide snapshot");
-    mirror.apply(&u1);
+    mirror.apply(&rt.a11y_update().expect("initial wide snapshot"));
 
     rt.wheel_event(WheelEvent::new(0.0, -1.0).at(40.0, 40.0).precise(true));
     settle(&mut rt);
-    let u2 = rt.a11y_semantic_update().expect("wide scroll delta");
-    assert_eq!(u2.base_revision(), Some(u1.revision));
-    mirror.apply(&u2);
+    mirror.apply(&rt.a11y_update().expect("wide scroll update"));
 
     let find_label = |lbl: &str| {
         mirror
@@ -768,7 +766,7 @@ fn semantic_update_preserves_f64_bounds_and_transform_past_2_pow_24() {
 }
 
 #[test]
-fn semantic_update_preserves_secure_suppression_modal_isolation_and_portal_owns() {
+fn secure_suppression_modal_isolation_and_portal_owns_preserved() {
     const POPOVERS: OverlayTarget = OverlayTarget::new("popovers");
 
     struct S {
@@ -858,14 +856,12 @@ fn semantic_update_preserves_secure_suppression_modal_isolation_and_portal_owns(
         rt.frame(0.016);
     }
 
-    let mut mirror = SemanticMirror::default();
+    let mut mirror = TreeMirror::default();
     rt.a11y_activate("Secure");
-    let u1 = rt.a11y_semantic_update().expect("initial");
-    mirror.apply(&u1);
+    mirror.apply(&rt.a11y_update().expect("initial"));
     mirror.assert_single_parent();
     mirror.assert_matches_snapshot(&rt.accessibility_tree(), "portal+secure");
 
-    // Secure input value and secure-container descendant text must never appear in deltas.
     for node in mirror.nodes.values() {
         assert_ne!(node.value(), Some("hunter2-secret"));
         assert_ne!(node.label(), Some("hunter2-secret"));
@@ -873,7 +869,6 @@ fn semantic_update_preserves_secure_suppression_modal_isolation_and_portal_owns(
         assert_ne!(node.label(), Some("TOP_SECRET_CHILD"));
     }
 
-    // Portal stays single-parented under `pop-host` and referenced via `owns` on `trig`.
     let (trig_id, trig_node) = mirror.by_key("trig").unwrap();
     let (pop_id, _) = mirror.by_key("pop").unwrap();
     assert_eq!(trig_node.owns(), &[pop_id]);
@@ -887,34 +882,26 @@ fn semantic_update_preserves_secure_suppression_modal_isolation_and_portal_owns(
             .contains(&pop_id)
     );
 
-    // Opening a modal removes background `trig` and rejects fenced clicks targeting it.
+    // Opening a modal hides background `trig` and rejects fenced clicks targeting it.
     rt.update(|s, _| s.modal_open = true);
     rt.frame(0.016);
-    let u2 = rt.a11y_semantic_update().expect("modal open");
-    assert!(
-        u2.deltas
-            .iter()
-            .any(|d| *d == SemanticDelta::Remove { id: trig_id })
-    );
-    mirror.apply(&u2);
+    mirror.apply(&rt.a11y_update().expect("modal open"));
+    let r_modal = rt.a11y_revision();
     assert!(mirror.by_key("trig").is_none());
     assert!(mirror.by_key("dlg").is_some());
     assert_eq!(
-        rt.a11y_action_at(&click_req(trig_id), u2.revision),
+        rt.a11y_action_fenced(
+            &click_req(trig_id),
+            SemanticActionFence::Generation(r_modal)
+        ),
         Err(SemanticActionRejection::NodeUnmounted { target: trig_id }),
     );
     assert_eq!(rt.state.bg_clicks, 0);
 
-    // Closing the modal restores `trig` via Insert and keeps single-parent + parity intact.
+    // Closing the modal restores `trig` and preserves single-parent + full-snapshot parity.
     rt.update(|s, _| s.modal_open = false);
     rt.frame(0.016);
-    let u3 = rt.a11y_semantic_update().expect("modal close");
-    assert!(
-        u3.deltas
-            .iter()
-            .any(|d| matches!(d, SemanticDelta::Insert { id, .. } if *id == trig_id))
-    );
-    mirror.apply(&u3);
+    mirror.apply(&rt.a11y_update().expect("modal close"));
     mirror.assert_single_parent();
     mirror.assert_matches_snapshot(&rt.accessibility_tree(), "modal closed");
 }

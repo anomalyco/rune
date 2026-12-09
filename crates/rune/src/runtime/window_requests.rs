@@ -482,6 +482,7 @@ impl HostState {
         self.a11y = None;
     }
 
+    #[cfg(test)]
     #[inline]
     pub(crate) fn a11y_revision(&self) -> crate::a11y::SemanticRevision {
         crate::a11y::SemanticRevision::new(self.a11y_revision)

@@ -12,11 +12,7 @@ use accesskit::{ActionHandler, ActionRequest, ActivationHandler, DeactivationHan
 
 use crate::runtime::Runtime;
 
-#[cfg_attr(not(test), allow(unused_imports))]
-pub(crate) use semantic::{
-    SemanticActionFence, SemanticActionRejection, SemanticDelta, SemanticRevision, SemanticUpdate,
-    SemanticUpdateKind,
-};
+pub(crate) use semantic::{SemanticActionFence, SemanticActionRejection, SemanticRevision};
 
 pub(crate) mod actions;
 #[cfg(test)]
@@ -293,7 +289,7 @@ impl Inbox {
     }
 
     fn push_action(&mut self, request: ActionRequest) {
-        let fence = SemanticActionFence::NodeCurrent(self.published_revision);
+        let fence = SemanticActionFence::Generation(self.published_revision);
         self.actions.push(QueuedAction { request, fence });
     }
 
@@ -387,31 +383,24 @@ impl AccessibilityLink {
     pub(crate) fn deactivate(&self) { self.shared.push(Inbox::deactivate); }
 
     /// Queues one AccessKit action request tagged with the link's latest published
-    /// [`SemanticRevision`] (`NodeCurrent`) and wakes the host to run it on the next frame.
+    /// [`SemanticRevision`] generation (`Generation`) and wakes the host to run it on the next frame.
     #[cfg_attr(not(any(all(feature = "accessibility", target_os = "ios"), test)), allow(dead_code))]
     pub(crate) fn queue_action(&self, request: ActionRequest) {
         self.shared.push(|i| i.push_action(request));
     }
 
-    /// Queues one AccessKit action request fenced strictly to `revision` (`Exact`).
-    #[cfg_attr(not(test), allow(dead_code))]
-    pub(crate) fn queue_action_at(&self, request: ActionRequest, revision: SemanticRevision) {
+    /// Queues one AccessKit action request tagged with an explicit [`SemanticRevision`] generation
+    /// (simulates an in-flight adapter action captured at an earlier published revision).
+    #[cfg(test)]
+    pub(crate) fn queue_action_at_revision(&self, request: ActionRequest, revision: SemanticRevision) {
         self.shared.push(|i| {
-            i.actions.push(QueuedAction { request, fence: SemanticActionFence::Exact(revision) });
-        });
-    }
-
-    /// Queues one AccessKit action request fenced to `revision` at node granularity (`NodeCurrent`).
-    #[cfg_attr(not(test), allow(dead_code))]
-    pub(crate) fn queue_action_for_node(&self, request: ActionRequest, revision: SemanticRevision) {
-        self.shared.push(|i| {
-            i.actions.push(QueuedAction { request, fence: SemanticActionFence::NodeCurrent(revision) });
+            i.actions.push(QueuedAction { request, fence: SemanticActionFence::Generation(revision) });
         });
     }
 
     /// Latest [`SemanticRevision`] published through this link (`NONE` before initial sync or
     /// after deactivation).
-    #[cfg_attr(not(test), allow(dead_code))]
+    #[cfg(test)]
     pub(crate) fn published_revision(&self) -> SemanticRevision {
         self.shared.inbox.lock().map_or(SemanticRevision::NONE, |i| i.published_revision)
     }
@@ -427,15 +416,6 @@ impl AccessibilityLink {
     #[inline(always)]
     pub fn service<S: 'static>(&mut self, rt: &mut Runtime<S>, name: &str) -> Option<TreeUpdate> {
         self.service_core(rt.core_mut(), name)
-    }
-
-    /// Runs what the link heard on `rt`, then returns a revisioned [`SemanticUpdate`] delta batch.
-    #[cfg_attr(not(test), allow(dead_code))]
-    #[inline(always)]
-    pub(crate) fn service_semantic<S: 'static>(&mut self, rt: &mut Runtime<S>, name: &str) -> Option<SemanticUpdate> {
-        let core = rt.core_mut();
-        self.receive(core, name);
-        self.update_semantic(core)
     }
 
     fn service_core(&mut self, rt: &mut crate::runtime::RuntimeCore, name: &str) -> Option<TreeUpdate> {
@@ -526,15 +506,6 @@ impl AccessibilityLink {
         Some(update)
     }
 
-    #[cfg_attr(not(test), allow(dead_code))]
-    pub(super) fn update_semantic(&mut self, rt: &mut crate::runtime::RuntimeCore) -> Option<SemanticUpdate> {
-        self.adopt(rt);
-        let started = log().then(crate::time::now);
-        let update = tree::semantic_update(&mut rt.semantic_host())?;
-        self.record_published_revision(update.revision);
-        if let Some(t) = started { eprintln!("rune: a11y semantic update ({}): {} deltas in {:.0} us", update.revision, update.deltas.len(), t.elapsed().as_secs_f64() * 1e6); }
-        Some(update)
-    }
 
     /// Paced variant of [`Self::update`] for desktop window turns: during active scroll or drag,
     /// non-urgent updates wait up to [`throttle::SYNC_INTERVAL`] (80 ms), while urgent changes
@@ -692,7 +663,7 @@ impl Adapter {
 }
 
 /// `RUNE_A11Y_LOG=1`: log activations, actions and updates to stderr.
-fn log() -> bool {
+pub(super) fn log() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("RUNE_A11Y_LOG").is_some_and(|v| v != "0"))
 }

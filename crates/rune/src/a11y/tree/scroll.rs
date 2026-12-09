@@ -1,13 +1,13 @@
-//! Scroll-only and lazy-paragraph-fill incremental accessibility tree updates.
+//! Scroll-only and lazy-paragraph-fill incremental AccessKit tree updates.
 //! Rebuilds scroll viewports, sticky subtree nodes (plus any owned text/link/icon sub-nodes),
 //! and affected long-field `lines_box_id` containers without walking regular scrolling rows.
 
 use std::hash::{Hash, Hasher};
 
-use accesskit::{Node as AkNode, NodeId as AkId, Rect as AkRect, Role};
+use accesskit::{Node as AkNode, NodeId as AkId, Rect as AkRect, Role, TreeId, TreeUpdate};
 
 use super::super::key_index::Relations;
-use super::super::semantic::{DeltaBuf, ProducedUpdate, SemanticRevision};
+use super::super::semantic::SemanticRevision;
 use super::super::{node, text};
 use super::{Changes, Sent, Stamp, Walk, element_id, focus_now, lines_box_id, rect, split_id};
 use crate::runtime::semantic::{SemanticHost, SemanticView};
@@ -44,21 +44,17 @@ impl Walk {
 pub(super) fn scrolled(
     host: &mut SemanticHost<'_>,
     stamp: Stamp,
-    semantic: bool,
-) -> Option<(ProducedUpdate, SemanticRevision)> {
-    let (scrollers, mut sticky_nodes, long_fields, base, prev_focus) = {
+) -> Option<(TreeUpdate, SemanticRevision)> {
+    let (scrollers, mut sticky_nodes, long_fields) = {
         let tree = host.a11y_mut()?;
         (
             std::mem::take(&mut tree.scrollers),
             std::mem::take(&mut tree.sticky_nodes),
             std::mem::take(&mut tree.long_fields),
-            tree.revision,
-            tree.last_focus,
         )
     };
-    let revision = host.next_semantic_revision();
     let rels = Relations::lazy();
-    let mut changed = DeltaBuf::new(semantic);
+    let mut changed = Vec::new();
     let (mut structure, mut moved) = (false, false);
     for &(i, w) in &scrollers {
         let view = host.view();
@@ -86,16 +82,15 @@ pub(super) fn scrolled(
             }
             if old.node != built {
                 moved = true;
-                changed.push_change(id, built.clone());
+                changed.push((id, built.clone()));
                 old.node = built;
-                old.revision = revision;
             }
             // Its fingerprint no longer matches what was sent: the next walk rebuilds it.
             old.print = old.print.wrapping_add(1);
             has_text
         };
         if has_text_kids {
-            sync_sticky_text(host, i, id, resolved_role, &w, None, lbox, revision, &mut changed, &mut structure, &mut moved);
+            sync_sticky_text(host, i, id, resolved_role, &w, None, lbox, &mut changed, &mut structure, &mut moved);
         }
     }
     for &mut (i, ref mut last_origin) in &mut sticky_nodes {
@@ -119,8 +114,7 @@ pub(super) fn scrolled(
                 if !bounds_same {
                     match new_bounds { Some(b) => old.node.set_bounds(b), None => old.node.clear_bounds() }
                     old.print = old.print.wrapping_add(1);
-                    old.revision = revision;
-                    changed.push_change(id, old.node.clone());
+                    changed.push((id, old.node.clone()));
                     moved = true;
                 }
                 None
@@ -134,7 +128,7 @@ pub(super) fn scrolled(
             }
         };
         if let Some(resolved_role) = text_role {
-            sync_sticky_text(host, i, id, resolved_role, &w, Some(new_bounds), lbox, revision, &mut changed, &mut structure, &mut moved);
+            sync_sticky_text(host, i, id, resolved_role, &w, Some(new_bounds), lbox, &mut changed, &mut structure, &mut moved);
         }
         *last_origin = origin;
     }
@@ -153,7 +147,6 @@ pub(super) fn scrolled(
         for old_kid in old_kids {
             if !new_kids.contains(&old_kid) {
                 tree.sent.remove(&old_kid.0);
-                changed.push_remove(old_kid);
                 structure = true;
             }
         }
@@ -164,35 +157,30 @@ pub(super) fn scrolled(
                     if old.node != built_node {
                         structure |= old.node.children() != built_node.children();
                         moved |= old.node.bounds() != built_node.bounds();
-                        changed.push_change(id, built_node.clone());
+                        changed.push((id, built_node.clone()));
                         old.node = built_node;
-                        old.revision = revision;
                     }
                     old.print = box_print;
                     old.pass = pass;
                 }
                 None => {
                     structure = true;
-                    tree.sent.insert(id.0, Sent { print: box_print, pass, revision, live_sig: None, node: built_node.clone() });
-                    changed.push_insert(id, built_node);
+                    tree.sent.insert(id.0, Sent { print: box_print, pass, live_sig: None, node: built_node.clone() });
+                    changed.push((id, built_node));
                 }
             }
         }
     }
-    let changes = Changes { structure, moved };
+    let revision = host.next_semantic_revision();
     let focus = focus_now(host.view());
-    if prev_focus != Some(focus) {
-        changed.push_focus(focus);
-    }
     let tree = host.a11y_mut()?;
     tree.scrollers = scrollers;
     tree.sticky_nodes = sticky_nodes;
     tree.long_fields = long_fields;
     tree.stamp = Some(stamp);
-    tree.changes = changes;
+    tree.changes = Changes { structure, moved };
     tree.revision = revision;
-    tree.last_focus = Some(focus);
-    Some((changed.finish(revision, None, base, focus, changes), revision))
+    Some((TreeUpdate { nodes: changed, tree: None, tree_id: TreeId::ROOT, focus }, revision))
 }
 
 /// Rebuilds the non-`lines_box_id` text sub-nodes (runs, heading blocks, inline links, named
@@ -207,8 +195,7 @@ fn sync_sticky_text(
     w: &Walk,
     new_bounds: Option<Option<AkRect>>,
     lbox: AkId,
-    revision: SemanticRevision,
-    changed: &mut DeltaBuf,
+    changed: &mut Vec<(AkId, AkNode)>,
     structure: &mut bool,
     moved: &mut bool,
 ) {
@@ -260,8 +247,11 @@ fn sync_sticky_text(
         }
         if parent_changed {
             old.print = old.print.wrapping_add(1);
-            old.revision = revision;
-            changed.upsert_change(id, old.node.clone());
+            if let Some((_, existing)) = changed.iter_mut().find(|(k, _)| *k == id) {
+                *existing = old.node.clone();
+            } else {
+                changed.push((id, old.node.clone()));
+            }
         }
         parent_print = old.print;
     }
@@ -269,7 +259,6 @@ fn sync_sticky_text(
     for old_k in old_sub_ids {
         if built_ids.binary_search(&old_k).is_err() {
             tree.sent.remove(&old_k);
-            changed.push_remove(AkId(old_k));
             *structure = true;
             any_sub_changed = true;
         }
@@ -280,9 +269,8 @@ fn sync_sticky_text(
                 if old.node != sub_node {
                     *structure |= old.node.children() != sub_node.children();
                     *moved |= old.node.bounds() != sub_node.bounds() || old.node.transform() != sub_node.transform();
-                    changed.push_change(sub_id, sub_node.clone());
+                    changed.push((sub_id, sub_node.clone()));
                     old.node = sub_node;
-                    old.revision = revision;
                     any_sub_changed = true;
                 }
                 old.print = parent_print;
@@ -290,8 +278,8 @@ fn sync_sticky_text(
             }
             None => {
                 *structure = true;
-                tree.sent.insert(sub_id.0, Sent { print: parent_print, pass, revision, live_sig: None, node: sub_node.clone() });
-                changed.push_insert(sub_id, sub_node);
+                tree.sent.insert(sub_id.0, Sent { print: parent_print, pass, live_sig: None, node: sub_node.clone() });
+                changed.push((sub_id, sub_node));
                 any_sub_changed = true;
             }
         }

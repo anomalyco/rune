@@ -6,10 +6,9 @@ use accesskit::{Action as Ak, ActionData, ActionRequest, Role, TreeUpdate};
 use super::{SemanticHost, SemanticView};
 use crate::a11y::actions::A11yAct;
 use crate::a11y::node::A11yModalMask;
-use crate::a11y::semantic::{
-    QueuedActionFence, SemanticActionFence, SemanticActionRejection, SemanticRevision,
-    SemanticUpdate,
-};
+use crate::a11y::semantic::QueuedActionFence;
+#[cfg(test)]
+use crate::a11y::semantic::{SemanticActionFence, SemanticActionRejection, SemanticRevision};
 use crate::a11y::tree::Changes;
 use crate::el::Tx;
 use crate::runtime::{AppDriver, RuntimeCore};
@@ -29,6 +28,7 @@ impl RuntimeCore {
     }
 
     /// An assistive client asked for this surface's tree: the next update holds all of it.
+    #[cfg(test)]
     #[inline]
     pub(crate) fn a11y_activate(&mut self, name: &str) {
         crate::a11y::tree::activate(&mut self.semantic_host(), name);
@@ -90,23 +90,17 @@ impl RuntimeCore {
     }
 
     /// Latest published [`SemanticRevision`] for this runtime (`NONE` before first update).
-    #[cfg_attr(not(test), allow(dead_code))]
+    #[cfg(test)]
     #[inline]
     pub(crate) fn a11y_revision(&self) -> SemanticRevision {
         crate::a11y::tree::current_revision(self.semantic_view())
     }
 
     /// The update to send the adapter, when the tree is active and something it shows changed.
+    #[cfg(test)]
     #[inline]
     pub(crate) fn a11y_update(&mut self) -> Option<TreeUpdate> {
         crate::a11y::tree::update(&mut self.semantic_host())
-    }
-
-    /// Revisioned [`SemanticUpdate`] delta projection for the current turn, or `None` on no-op.
-    #[cfg_attr(not(test), allow(dead_code))]
-    #[inline]
-    pub(crate) fn a11y_semantic_update(&mut self) -> Option<SemanticUpdate> {
-        crate::a11y::tree::semantic_update(&mut self.semantic_host())
     }
 
     /// The whole tree now, whether or not a client listens: `--tree` and tests read it.
@@ -129,23 +123,8 @@ impl RuntimeCore {
         crate::a11y::actions::action(&mut self.semantic_host(), request)
     }
 
-    /// Queues `request` fenced strictly to `revision` (`SemanticActionFence::Exact`).
-    #[cfg_attr(not(test), allow(dead_code))]
-    #[inline]
-    pub(crate) fn a11y_action_at(
-        &mut self,
-        request: &ActionRequest,
-        revision: SemanticRevision,
-    ) -> Result<(), SemanticActionRejection> {
-        crate::a11y::actions::action_fenced(
-            &mut self.semantic_host(),
-            request,
-            SemanticActionFence::Exact(revision),
-        )
-    }
-
     /// Queues `request` checked against `fence` on the runtime side before mutating state.
-    #[cfg_attr(not(test), allow(dead_code))]
+    #[cfg(test)]
     #[inline]
     pub(crate) fn a11y_action_fenced(
         &mut self,
