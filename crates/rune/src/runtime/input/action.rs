@@ -621,11 +621,18 @@ impl RuntimeCore {
         }
     }
 
+    #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
     pub(crate) fn queue_a11y(&mut self, path: String, act: crate::a11y::actions::A11yAct) {
         self.frame.queue.push(Action::A11y(path, act));
     }
+    pub(in crate::runtime) fn queue_a11y_fenced(&mut self, path: String, act: crate::a11y::actions::A11yAct, fence: crate::a11y::semantic::QueuedActionFence) {
+        self.frame.queue.push_a11y(Action::A11y(path, act), fence);
+    }
     pub(crate) fn clear_a11y_proxy_actions(&mut self) {
         self.frame.queue.retain(|a| !matches!(a, Action::A11y(_, crate::a11y::actions::A11yAct::Delegate { proxy: Some(_), .. })));
+    }
+    pub(in crate::runtime) fn clear_revisioned_a11y_actions(&mut self) {
+        self.frame.queue.retain_queued(|q| q.a11y_fence.is_none_or(|f| !f.is_revisioned()));
     }
     pub(crate) fn clear_a11y_steps(&mut self, path: &str) -> bool {
         let before = self.frame.queue.len();
@@ -779,17 +786,25 @@ impl RuntimeCore {
         self.frame.queue.retain(|a| !matches!(a, Action::AfterPresented(..)));
     }
 
+    #[cfg(test)]
     pub(crate) fn queue_a11y_press(&mut self, path: String) {
         self.frame.queue.push(Action::Press(path, crate::PointerButton::Primary, false, None));
     }
-    pub(crate) fn queue_a11y_secondary_press(&mut self, path: String, ev: PointerEvent) {
-        self.frame.queue.push(Action::SecondaryPress(path, ev));
+    pub(in crate::runtime) fn queue_a11y_press_fenced(&mut self, path: String, fence: crate::a11y::semantic::QueuedActionFence) {
+        self.frame.queue.push_a11y(Action::Press(path, crate::PointerButton::Primary, false, None), fence);
     }
+    pub(in crate::runtime) fn queue_a11y_secondary_press_fenced(&mut self, path: String, ev: PointerEvent, fence: crate::a11y::semantic::QueuedActionFence) {
+        self.frame.queue.push_a11y(Action::SecondaryPress(path, ev), fence);
+    }
+    #[cfg(test)]
     pub(crate) fn queue_a11y_link(&mut self, path: String, link: usize) {
         self.frame.queue.push(Action::Link(path, link, crate::PointerButton::Primary));
     }
-    pub(crate) fn queue_a11y_link_secondary(&mut self, path: String, link: usize, ev: PointerEvent) {
-        self.frame.queue.push(Action::LinkSecondary(path, link, ev));
+    pub(in crate::runtime) fn queue_a11y_link_fenced(&mut self, path: String, link: usize, fence: crate::a11y::semantic::QueuedActionFence) {
+        self.frame.queue.push_a11y(Action::Link(path, link, crate::PointerButton::Primary), fence);
+    }
+    pub(in crate::runtime) fn queue_a11y_link_secondary_fenced(&mut self, path: String, link: usize, ev: PointerEvent, fence: crate::a11y::semantic::QueuedActionFence) {
+        self.frame.queue.push_a11y(Action::LinkSecondary(path, link, ev), fence);
     }
 }
 

@@ -104,6 +104,7 @@ mod rest;
 pub use rest::{is_live_commit, register_thread_rest_hook, runtime_commit_generation, runtime_slot};
 mod scroll;
 pub(crate) mod selection;
+pub(crate) mod semantic;
 pub(crate) mod shared_state;
 pub(crate) use shared_state::{HeadlessLifecycle, HostRuntime, SharedState, SharedWindowDefaults, shared_runtime_for_spec};
 pub(crate) mod subtree_capture;

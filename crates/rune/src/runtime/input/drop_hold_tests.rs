@@ -43,7 +43,7 @@ fn queue(q: Q) -> ActionQueue {
         Q::LeaveFocus => vec![Action::Files(FileEvent::Leave), Action::WindowFocus(false)],
         Q::FocusMoveLeave => vec![Action::WindowFocus(true), Action::Files(FileEvent::Move), Action::Files(FileEvent::Leave)],
     };
-    actions.into_iter().map(|action| Queued { action, at: None, input: true, press_activation: None }).collect()
+    actions.into_iter().map(|action| Queued { action, at: None, input: true, press_activation: None, a11y_fence: None }).collect()
 }
 
 fn tags(queued: impl IntoIterator<Item = Queued>) -> Vec<&'static str> {

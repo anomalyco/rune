@@ -12,6 +12,8 @@ use accesskit::{ActionHandler, ActionRequest, ActivationHandler, DeactivationHan
 
 use crate::runtime::Runtime;
 
+pub(crate) use semantic::{SemanticActionFence, SemanticActionRejection, SemanticRevision};
+
 pub(crate) mod actions;
 #[cfg(test)]
 mod actions_tests;
@@ -47,6 +49,9 @@ mod proxy_tests;
 #[cfg(test)]
 mod role_description_tests;
 pub(crate) mod roles;
+pub(crate) mod semantic;
+#[cfg(test)]
+mod semantic_tests;
 #[cfg(test)]
 mod tests;
 #[cfg(test)]
@@ -244,14 +249,30 @@ impl Announcement {
     }
 }
 
+/// An action request queued by an adapter handler paired with its runtime staleness fence.
+struct QueuedAction {
+    request: ActionRequest,
+    fence: SemanticActionFence,
+}
+
+/// Pending inbox items drained by [`AccessibilityLink::take`], preserving `published_revision`.
+#[derive(Default)]
+struct PendingInbox {
+    asked: Asked,
+    actions: Vec<QueuedAction>,
+    settings: bool,
+}
+
 /// What the adapter's handlers heard since the host last looked.
 #[derive(Default)]
 pub(crate) struct Inbox {
     asked: Asked,
-    actions: Vec<ActionRequest>,
+    actions: Vec<QueuedAction>,
     /// The system's accessibility settings or colours changed (reduced motion, a contrast
     /// theme): the runtime reads them again.
     settings: bool,
+    /// Latest [`SemanticRevision`] emitted through this link, used to tag async adapter actions.
+    published_revision: SemanticRevision,
 }
 
 impl Inbox {
@@ -266,6 +287,20 @@ impl Inbox {
     fn deactivate(&mut self) {
         self.asked = Asked::Deactivate;
         self.actions.clear();
+        self.published_revision = SemanticRevision::NONE;
+    }
+
+    fn push_action(&mut self, request: ActionRequest) {
+        let fence = SemanticActionFence::Generation(self.published_revision);
+        self.actions.push(QueuedAction { request, fence });
+    }
+
+    fn take_pending(&mut self) -> PendingInbox {
+        PendingInbox {
+            asked: std::mem::take(&mut self.asked),
+            actions: std::mem::take(&mut self.actions),
+            settings: std::mem::take(&mut self.settings),
+        }
     }
 }
 
@@ -307,7 +342,7 @@ impl ActivationHandler for Activation {
 pub(super) struct Actions(pub(super) Arc<Shared>);
 impl ActionHandler for Actions {
     fn do_action(&mut self, request: ActionRequest) {
-        self.0.push(|i| i.actions.push(request));
+        self.0.push(|i| i.push_action(request));
     }
 }
 
@@ -349,10 +384,27 @@ impl AccessibilityLink {
     #[cfg_attr(not(any(all(feature = "accessibility", target_os = "ios"), test)), allow(dead_code))]
     pub(crate) fn deactivate(&self) { self.shared.push(Inbox::deactivate); }
 
-    /// Queues one AccessKit action request and wakes the host to run it on the next frame.
+    /// Queues one AccessKit action request tagged with the link's latest published
+    /// [`SemanticRevision`] generation (`Generation`) and wakes the host to run it on the next frame.
     #[cfg_attr(not(any(all(feature = "accessibility", target_os = "ios"), test)), allow(dead_code))]
     pub(crate) fn queue_action(&self, request: ActionRequest) {
-        self.shared.push(|i| i.actions.push(request));
+        self.shared.push(|i| i.push_action(request));
+    }
+
+    /// Queues one AccessKit action request tagged with an explicit [`SemanticRevision`] generation
+    /// (simulates an in-flight adapter action captured at an earlier published revision).
+    #[cfg(test)]
+    pub(crate) fn queue_action_at_revision(&self, request: ActionRequest, revision: SemanticRevision) {
+        self.shared.push(|i| {
+            i.actions.push(QueuedAction { request, fence: SemanticActionFence::Generation(revision) });
+        });
+    }
+
+    /// Latest [`SemanticRevision`] published through this link (`NONE` before initial sync or
+    /// after deactivation).
+    #[cfg(test)]
+    pub(crate) fn published_revision(&self) -> SemanticRevision {
+        self.shared.inbox.lock().map_or(SemanticRevision::NONE, |i| i.published_revision)
     }
 
     /// Marks OS accessibility settings dirty so the runtime re-samples them on the next turn.
@@ -376,11 +428,24 @@ impl AccessibilityLink {
     /// The runtime's tree belonged to an earlier adapter: drop it before this link reads or
     /// writes it.
     fn adopt(&mut self, rt: &mut crate::runtime::RuntimeCore) {
-        if !std::mem::replace(&mut self.adopted, true) { rt.a11y_deactivate(); }
+        if !std::mem::replace(&mut self.adopted, true) {
+            if let Ok(mut inbox) = self.shared.inbox.lock() {
+                inbox.published_revision = SemanticRevision::NONE;
+            }
+            rt.a11y_deactivate();
+        }
     }
 
-    fn take(&self) -> Inbox {
-        self.shared.inbox.lock().map(|mut i| std::mem::take(&mut *i)).unwrap_or_default()
+    fn record_published_revision(&self, rev: SemanticRevision) {
+        if let Ok(mut inbox) = self.shared.inbox.lock()
+            && inbox.asked == Asked::Nothing
+        {
+            inbox.published_revision = rev;
+        }
+    }
+
+    fn take(&self) -> PendingInbox {
+        self.shared.inbox.lock().map(|mut i| i.take_pending()).unwrap_or_default()
     }
 
     #[cfg(test)]
@@ -393,25 +458,21 @@ impl AccessibilityLink {
         let view_was_current = (!self.adopted || inbox.asked != Asked::Nothing)
             && !rt.a11y_view_changed();
         self.adopt(rt);
+        let mut host = rt.semantic_host();
         let mut queued = false;
         if inbox.settings {
-            let was_dirty = rt.commit.dirty;
-            rt.set_system_reduced_motion(crate::platform::preferences::reduced_motion());
-            rt.set_system_caret_blink(crate::platform::caret_blink::current());
-            let contrast = crate::platform::preferences::contrast();
-            rt.set_system_contrast(contrast);
-            rt.set_system_increased_contrast(crate::platform::preferences::increased_contrast_with(contrast.is_some()));
-            rt.set_system_text_scale(crate::platform::text_scale::current());
-            rt.set_system_reduced_transparency(crate::platform::preferences::reduced_transparency());
-            queued |= !was_dirty && rt.commit.dirty;
+            queued |= host.refresh_system_preferences();
         }
         match inbox.asked {
             Asked::Activate | Asked::Reactivate => {
-                if inbox.asked == Asked::Reactivate { rt.clear_a11y_proxy_actions(); }
-                rt.a11y_activate(name);
-                queued |= rt.a11y_activation_build_pending();
+                if inbox.asked == Asked::Reactivate {
+                    host.clear_a11y_proxy_actions();
+                    host.clear_revisioned_a11y_actions();
+                }
+                tree::activate(&mut host, name);
+                queued |= tree::activation_build_pending(host.view());
             }
-            Asked::Deactivate => rt.a11y_deactivate(),
+            Asked::Deactivate => tree::deactivate(&mut host),
             Asked::Nothing => {}
         }
         if log() && inbox.asked != Asked::Nothing {
@@ -419,10 +480,20 @@ impl AccessibilityLink {
             eprintln!("rune: a11y {name:?}: {said}");
         }
         // Hidden surfaces can keep an outdated view until shown. Wake only on the change.
-        queued |= view_was_current && rt.a11y_view_changed();
-        for request in &inbox.actions {
-            let ran = rt.host.a11y().is_some() && rt.a11y_action(request);
-            if log() { eprintln!("rune: a11y {name:?}: {:?} on {:?} {}", request.action, request.target_node, if ran { "queued" } else { "refused" }); }
+        queued |= view_was_current && tree::view_changed(host.view());
+        for item in &inbox.actions {
+            let result = if host.a11y().is_some() {
+                actions::action_fenced(&mut host, &item.request, item.fence)
+            } else {
+                Err(SemanticActionRejection::InactiveTree)
+            };
+            let ran = result.is_ok();
+            if log() {
+                match result {
+                    Ok(()) => eprintln!("rune: a11y {name:?}: {:?} on {:?} queued", item.request.action, item.request.target_node),
+                    Err(reason) => eprintln!("rune: a11y {name:?}: {:?} on {:?} refused ({reason:?})", item.request.action, item.request.target_node),
+                }
+            }
             queued |= ran;
         }
         queued
@@ -431,10 +502,12 @@ impl AccessibilityLink {
     pub(super) fn update(&mut self, rt: &mut crate::runtime::RuntimeCore) -> Option<TreeUpdate> {
         self.adopt(rt);
         let started = log().then(crate::time::now);
-        let update = rt.a11y_update()?;
-        if let Some(t) = started { eprintln!("rune: a11y update: {} nodes in {:.0} us", update.nodes.len(), t.elapsed().as_secs_f64() * 1e6); }
+        let (update, revision) = tree::update_with_revision(&mut rt.semantic_host())?;
+        self.record_published_revision(revision);
+        if let Some(t) = started { eprintln!("rune: a11y update ({revision}): {} nodes in {:.0} us", update.nodes.len(), t.elapsed().as_secs_f64() * 1e6); }
         Some(update)
     }
+
 
     /// Paced variant of [`Self::update`] for desktop window turns: during active scroll or drag,
     /// non-urgent updates wait up to [`throttle::SYNC_INTERVAL`] (80 ms), while urgent changes
@@ -592,7 +665,7 @@ impl Adapter {
 }
 
 /// `RUNE_A11Y_LOG=1`: log activations, actions and updates to stderr.
-fn log() -> bool {
+pub(super) fn log() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("RUNE_A11Y_LOG").is_some_and(|v| v != "0"))
 }

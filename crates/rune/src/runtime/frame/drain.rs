@@ -125,7 +125,10 @@ impl RuntimeCore {
         #[cfg(debug_assertions)] ran_other: &mut bool,
     ) {
         let mut iter = queue.into_iter();
-        while let Some(Queued { action, at, input, press_activation }) = iter.next() {
+        while let Some(Queued { action, at, input, press_activation, a11y_fence }) = iter.next() {
+            if let Some(fence) = a11y_fence && !self.verify_queued_a11y_fence(fence) {
+                continue;
+            }
             if *drag_cancelled {
                 match &action {
                     Action::Drag(_, d, _) | Action::DragRepeat(_, d, _) if d.phase != Phase::Down => continue,
@@ -220,6 +223,9 @@ impl RuntimeCore {
                     self.drop_scroll_holds();
                     for r in tx.take_cold(|cold| &mut cold.scroll_to) { self.reveal_row(app, &r, tx.commit.snaps(), &released); }
                 }
+            }
+            if let Some(fence) = a11y_fence && !self.verify_queued_a11y_fence(fence) {
+                continue;
             }
             let _input = crate::input::time::scope(at);
             if matches!(action, Action::Key { .. } | Action::Physical(..)) && let Some(request) = tx.take_cold(|cold| &mut cold.select) {

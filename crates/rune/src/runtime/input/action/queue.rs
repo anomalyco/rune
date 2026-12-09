@@ -106,6 +106,7 @@ pub(in crate::runtime) struct Queued {
     pub(in crate::runtime) at: Option<Instant>,
     pub(in crate::runtime) input: bool,
     pub(in crate::runtime) press_activation: Option<crate::PressActivation>,
+    pub(in crate::runtime) a11y_fence: Option<crate::a11y::semantic::QueuedActionFence>,
 }
 
 /// The actions waiting for the next frame, in order, each with its input's arrival time.
@@ -202,7 +203,13 @@ impl ActionQueue {
         // callbacks don't become input unless queued inside an active host input scope.
         let at = crate::input::time::current();
         let input = action.is_user_input_by_default() || at.is_some();
-        self.0.push(Queued { action, at, input, press_activation });
+        self.0.push(Queued { action, at, input, press_activation, a11y_fence: None });
+    }
+    /// Queues an accessibility action tagged with its execution-time staleness fence.
+    pub(in crate::runtime) fn push_a11y(&mut self, action: Action, fence: crate::a11y::semantic::QueuedActionFence) {
+        let at = crate::input::time::current();
+        let input = action.is_user_input_by_default() || at.is_some();
+        self.0.push(Queued { action, at, input, press_activation: None, a11y_fence: Some(fence) });
     }
     /// A stationary pointer was re-hit after layout; no pointer event asked for that hover.
     pub(in crate::runtime) fn observe_since(&mut self, start: usize) {
@@ -220,6 +227,7 @@ impl ActionQueue {
     pub(in crate::runtime) fn len(&self) -> usize { self.0.len() }
     pub(in crate::runtime) fn is_empty(&self) -> bool { self.0.is_empty() }
     pub(in crate::runtime) fn retain(&mut self, mut keep: impl FnMut(&Action) -> bool) { self.0.retain(|q| keep(&q.action)); }
+    pub(in crate::runtime) fn retain_queued(&mut self, keep: impl FnMut(&Queued) -> bool) { self.0.retain(keep); }
     pub(in crate::runtime) fn remove(&mut self, index: usize) -> Action { self.0.remove(index).action }
     pub(in crate::runtime) fn split_off(&mut self, at: usize) -> Vec<Queued> { self.0.split_off(at) }
 
@@ -384,7 +392,7 @@ pub(crate) fn merge(tx: &mut Tx, one: Tx) {
 /// runs at a time and hosts report ends in order, so each belongs to the oldest open drag: it
 /// runs before any later drag's start, and after its own start when both are queued.
 pub(in crate::runtime) fn order_drag_ends(queue: ActionQueue, ended: Vec<(String, crate::DragOutcome)>, open: &mut usize) -> ActionQueue {
-    let mut ended = ended.into_iter().map(|(path, outcome)| Queued { action: Action::DragEnd(path, outcome), at: None, input: true, press_activation: None });
+    let mut ended = ended.into_iter().map(|(path, outcome)| Queued { action: Action::DragEnd(path, outcome), at: None, input: true, press_activation: None, a11y_fence: None });
     let mut out = Vec::with_capacity(queue.len() + ended.len());
     for queued in queue {
         match &queued.action {
