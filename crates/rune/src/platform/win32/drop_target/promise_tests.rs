@@ -648,7 +648,7 @@ fn mixed_hdrop_and_promise_drag_preserves_existing_path_and_materializes_promise
     let guard = install_hwnd(win.hwnd()).expect("install");
     let target: IDropTarget = Target { hwnd: win.key(), token: guard.token }.into();
 
-    let existing = PathBuf::from(r"C:une-nonexistent-test-direxisting.txt");
+    let existing = PathBuf::from(r"C:\rune-nonexistent-test-dir\existing.txt");
     let item = DragItem::new()
         .file(existing.clone())
         .promise_bytes("virtual.txt", || Ok(b"virt-bytes".to_vec()))

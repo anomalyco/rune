@@ -214,7 +214,7 @@ fn custom_format(mime: &str) -> Option<u16> {
 
 /// Builds and populates the shell `IDataObject` with built-in formats (files, PNG, text) and any
 /// custom MIME entries from `DragItem::data`.
-pub(super) unsafe fn populate_data_object(item: &DragItem) -> Option<IDataObject> {
+pub(crate) unsafe fn populate_data_object(item: &DragItem) -> Option<IDataObject> {
     // SAFETY: caller ensures COM/OLE is initialized on this thread; every HGLOBAL handed to
     // `set` is either owned by `data` on success or freed on error.
     unsafe {
