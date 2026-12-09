@@ -1,1 +1,1 @@
-- **Runtime (`rune`):** Fixed `--features hot` compilation in `hot_state` after the `NodePath` migration.
+- **Runtime (`rune`):** Fixed `--features hot` compilation in `hot_state` after the `NodePath` migration. (#4955)
