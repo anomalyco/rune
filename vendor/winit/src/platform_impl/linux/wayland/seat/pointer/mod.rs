@@ -29,13 +29,16 @@ use sctk::seat::pointer::{
 use sctk::seat::SeatState;
 
 use crate::dpi::{LogicalPosition, PhysicalPosition};
-use crate::event::{ElementState, MouseButton, MouseScrollDelta, TouchPhase, WindowEvent};
+use crate::event::{ElementState, MouseButton, TouchPhase, WindowEvent};
 
 use crate::platform_impl::wayland::state::WinitState;
 use crate::platform_impl::wayland::{self, DeviceId, WindowId};
 
+pub mod axis_value120;
 pub mod pointer_gestures;
 pub mod relative_pointer;
+
+use self::axis_value120::{translate_axis_frame, AxisFrame, PendingAxisFrame};
 
 impl PointerHandler for WinitState {
     fn pointer_frame(
@@ -53,6 +56,8 @@ impl PointerHandler for WinitState {
                 return;
             },
         };
+
+        let has_high_res_pointer = seat_state.has_high_res_pointer;
 
         let themed_pointer = match seat_state.pointer.as_ref() {
             Some(pointer) => pointer,
@@ -143,8 +148,11 @@ impl PointerHandler for WinitState {
                 PointerEventKind::Leave { .. } => {
                     window.pointer_left(Arc::downgrade(themed_pointer));
 
-                    // Remove the active surface.
-                    pointer.winit_data().inner.lock().unwrap().surface = None;
+                    // Remove the active surface and clear any stale scroll phase.
+                    let mut pointer_data = pointer.winit_data().inner.lock().unwrap();
+                    pointer_data.surface = None;
+                    pointer_data.phase = TouchPhase::Ended;
+                    drop(pointer_data);
 
                     self.events_sink
                         .push_window_event(WindowEvent::CursorLeft { device_id }, window_id);
@@ -172,58 +180,41 @@ impl PointerHandler for WinitState {
                     );
                 },
                 PointerEventKind::Axis { horizontal, vertical, source, .. } => {
-                    // Get the current phase.
+                    // When a companion v8 wl_pointer is active on this seat, it owns all axis
+                    // frames (including `axis_value120`); skip the v7 pointer to avoid
+                    // double-counting.
+                    if has_high_res_pointer {
+                        continue;
+                    }
+
                     let mut pointer_data = pointer.winit_data().inner.lock().unwrap();
-
-                    let has_discrete_scroll = horizontal.discrete != 0 || vertical.discrete != 0;
-
-                    // Figure out what to do about start/ended phases here.
-                    //
-                    // Figure out how to deal with `Started`. Also the `Ended` is not guaranteed
-                    // to be sent for mouse wheels.
-                    let phase = if horizontal.stop || vertical.stop {
-                        TouchPhase::Ended
-                    } else {
-                        match pointer_data.phase {
-                            // Discrete scroll only results in moved events.
-                            _ if has_discrete_scroll => TouchPhase::Moved,
-                            TouchPhase::Started | TouchPhase::Moved => TouchPhase::Moved,
-                            _ => TouchPhase::Started,
-                        }
+                    let frame = PendingAxisFrame {
+                        horizontal: AxisFrame {
+                            absolute: horizontal.absolute,
+                            discrete: horizontal.discrete,
+                            value120: 0,
+                            stop: horizontal.stop,
+                        },
+                        vertical: AxisFrame {
+                            absolute: vertical.absolute,
+                            discrete: vertical.discrete,
+                            value120: 0,
+                            stop: vertical.stop,
+                        },
+                        source,
                     };
 
-                    // Update the phase.
-                    pointer_data.phase = phase;
-
-                    // Mice events have both pixel and discrete delta's at the same time. So prefer
-                    // the discrete values if they are present.
-                    let delta = if has_discrete_scroll {
-                        // NOTE: Wayland sign convention is the inverse of winit.
-                        MouseScrollDelta::LineDelta(
-                            (-horizontal.discrete) as f32,
-                            (-vertical.discrete) as f32,
-                        )
-                    } else {
-                        // NOTE: Wayland sign convention is the inverse of winit.
-                        use sctk::reexports::client::protocol::wl_pointer::AxisSource;
-                        // Chromium 152, wayland_pointer.cc: OnAxis converts surface units by
-                        // kWheelDelta / kAxisValueScale. Only finger and continuous sources use
-                        // this gain here: a wheel can send axis-only frames between detents.
-                        const FINGER_POINTS_PER_AXIS_UNIT: f64 = 120.0 / 10.0;
-                        let gain = match source {
-                            Some(AxisSource::Finger | AxisSource::Continuous) => FINGER_POINTS_PER_AXIS_UNIT,
-                            _ => 1.0,
-                        };
-                        MouseScrollDelta::PixelDelta(
-                            LogicalPosition::new(-horizontal.absolute * gain, -vertical.absolute * gain)
-                                .to_physical(scale_factor),
-                        )
-                    };
-
-                    self.events_sink.push_window_event(
-                        WindowEvent::MouseWheel { device_id, delta, phase },
-                        window_id,
-                    )
+                    if let Some((delta, phase)) = translate_axis_frame(
+                        frame,
+                        scale_factor,
+                        pointer.version() >= 5,
+                        &mut pointer_data.phase,
+                    ) {
+                        self.events_sink.push_window_event(
+                            WindowEvent::MouseWheel { device_id, delta, phase },
+                            window_id,
+                        );
+                    }
                 },
             }
         }
