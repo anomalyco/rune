@@ -337,9 +337,6 @@ pub(super) fn gather_bounds(bounds: impl Iterator<Item = [i32; 4]>, size: (u32, 
 /// allocation.
 pub(super) fn units_into(instances: &[Instance], size: (u32, u32), out: &mut Units) -> Result<(), &'static str> {
     out.clear();
-    if out.capacity() < instances.len() {
-        out.reserve(instances.len());
-    }
     let (w, h) = (size.0 as i32, size.1 as i32);
     let mut n = 0;
     while n < instances.len() {

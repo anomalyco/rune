@@ -358,7 +358,7 @@ impl RuntimeCore {
             || !self.tree.built_matches()
             || !self.paint.keep.is_recording()
             || self.paint.fast.last_build_tree_order
-            || self.paint.fast.last_build_interaction
+            || !self.paint.fast.can_reuse_keep_same_frame()
             || self.paint.fast.had_painted_loop
             || self.paint.animated_icons_shown()
             || !self.motion.flights().is_empty()
