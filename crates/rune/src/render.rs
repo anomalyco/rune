@@ -158,14 +158,7 @@ pub(crate) use warmup::surface_gpu;
 #[cfg(target_os = "linux")]
 pub(crate) use warmup::{warm_gpu_made, warm_gpu_then};
 
-pub use backdrop_blur::AlphaContract;
-pub use backdrop_blur::BackdropColorSpace;
-pub use backdrop_blur::BackdropFilterBackend;
-pub use backdrop_blur::BackdropPrefixSpec;
-pub use backdrop_blur::ColorTransferPolicy;
 pub use backdrop_blur::MAX_BACKDROP_BLURS;
-pub use backdrop_blur::PainterPrefixKey;
-pub use backdrop_blur::TransferEncoding;
 pub use device::Gpu;
 pub use device::prewarm_gpu;
 pub use device::prewarm_gpu_on;
@@ -431,8 +424,6 @@ pub struct Renderer {
     backdrops: Vec<Backdrop>,
     /// The last prepared frame had an effect reading the backdrop: a rest keeps the copies.
     backdrop_used: bool,
-    /// Downsample filter backend policy for `backdrop_blur` pyramids.
-    backdrop_filter_backend: backdrop_blur::BackdropFilterBackend,
     /// Pipelines and pyramid for backdrop blur records, built on the first one.
     backdrop_blur: Option<backdrop_blur::BackdropBlur>,
     /// Which lazily built pipelines the device took (`breaker`).

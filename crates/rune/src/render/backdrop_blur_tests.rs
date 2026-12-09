@@ -1,13 +1,12 @@
 use bytemuck::Zeroable;
 
 use super::plan::{
-    LayerStep, MAX_BATCH_MEMBERS, PreparedInput, batch_pyramid_passes, clip_bounds,
-    composite_within_viewport, pack_area_limit, pack_batch, plan_batches, pyramid_cap,
-    tile_level_scissor,
+    LayerStep, MAX_BATCH_MEMBERS, PreparedInput, batch_pyramid_passes, composite_within_viewport,
+    pack_area_limit, pack_batch, plan_batches, pyramid_cap, tile_level_scissor,
 };
 use super::{
-    ColorTransferPolicy, MAX_BACKDROP_BLURS, MIPS, SIGMAS, SLOT, SLOTS, STEP, levels, plan_region,
-    pyramid_target_size, target_capacity,
+    MAX_BACKDROP_BLURS, MIPS, SIGMAS, SLOT, SLOTS, STEP, levels, plan_region, pyramid_target_size,
+    target_capacity,
 };
 use crate::render::{
     Gpu, Instance, KIND_BACKDROP_BLUR, KIND_EFFECT, NO_CLIP, OFFSCREEN_FORMAT, Offscreen, Renderer,
@@ -38,25 +37,13 @@ fn effect_inst(rect: [f32; 4], reads_backdrop: bool) -> Instance {
     }
 }
 
-fn sdr_policy() -> ColorTransferPolicy {
-    ColorTransferPolicy::from_format(OFFSCREEN_FORMAT, true, false)
-}
-
 fn collect_inputs(instances: &[Instance], viewport: (u32, u32)) -> Vec<PreparedInput> {
-    let color = sdr_policy();
     instances
         .iter()
         .enumerate()
         .filter_map(|(i, inst)| {
             if inst.params[1] != KIND_BACKDROP_BLUR { return None; }
-            Some(PreparedInput {
-                at: i as u32,
-                target: None,
-                batchable: true,
-                color,
-                clip_rect: clip_bounds(inst, viewport),
-                plan: plan_region(inst, viewport)?,
-            })
+            Some(PreparedInput { at: i as u32, target: None, batchable: true, plan: plan_region(inst, viewport)? })
         })
         .collect()
 }
@@ -73,6 +60,19 @@ fn total_passes(inputs: &[PreparedInput], groups: &[super::plan::BatchGroup]) ->
 
 fn unbatched_passes(inputs: &[PreparedInput]) -> usize {
     inputs.iter().map(|i| batch_pyramid_passes(i.plan.levels)).sum()
+}
+
+#[test]
+fn jimenez_down13_conserves_energy_and_preserves_extended_range() {
+    let hot = [6.0, -0.25, 0.125, 0.5];
+    let zero = [0.0; 4];
+    // Constant field preserves extended > 1.0 highlights, negative wide-gamut channels, and alpha.
+    assert_eq!(super::jimenez_down13([hot; 13]), hot);
+    // Four inner taps (d, e, i, j) carry total weight 4 * 0.125 = 0.5 without clamping.
+    let mixed = super::jimenez_down13([
+        zero, zero, zero, hot, hot, zero, zero, zero, hot, hot, zero, zero, zero,
+    ]);
+    assert_eq!(mixed, [3.0, -0.125, 0.0625, 0.25]);
 }
 
 #[test]
@@ -370,11 +370,10 @@ fn diagonal_fast_reject_fallback_and_isolated_layer_steps() {
         Instance::end_layer(),
         blur_inst([20.0, 700.0, 60.0, 40.0], 4.0),
     ];
-    let c = sdr_policy();
     let inputs = vec![
-        PreparedInput { at: 0, target: None, batchable: true, color: c, clip_rect: clip_bounds(&with_layer[0], vp), plan: plan_region(&with_layer[0], vp).unwrap() },
-        PreparedInput { at: 3, target: Some(0), batchable: true, color: c, clip_rect: clip_bounds(&with_layer[3], vp), plan: plan_region(&with_layer[3], vp).unwrap() },
-        PreparedInput { at: 5, target: None, batchable: true, color: c, clip_rect: clip_bounds(&with_layer[5], vp), plan: plan_region(&with_layer[5], vp).unwrap() },
+        PreparedInput { at: 0, target: None, batchable: true, plan: plan_region(&with_layer[0], vp).unwrap() },
+        PreparedInput { at: 3, target: Some(0), batchable: true, plan: plan_region(&with_layer[3], vp).unwrap() },
+        PreparedInput { at: 5, target: None, batchable: true, plan: plan_region(&with_layer[5], vp).unwrap() },
     ];
     let disjoint_layer = plan_batches(&inputs, &with_layer, &[], true, max_dim, max_area, |b| {
         (b == 1).then_some(LayerStep::Composite { end: 4, bounds: [19.0, 19.0, 81.0, 61.0] })
@@ -521,22 +520,17 @@ fn isolated_layer_blur_extending_past_viewport_stays_singleton() {
     assert!(!composite_within_viewport(&blur_b, layer_origin, layer_size, vp));
 
     let insts = [blur_a, blur_b];
-    let c = sdr_policy();
     let inputs = vec![
         PreparedInput {
             at: 0,
             target: Some(0),
             batchable: composite_within_viewport(&blur_a, layer_origin, layer_size, vp),
-            color: c,
-            clip_rect: clip_bounds(&blur_a, vp),
             plan: plan_region(&blur_a, vp).unwrap(),
         },
         PreparedInput {
             at: 1,
             target: Some(0),
             batchable: composite_within_viewport(&blur_b, layer_origin, layer_size, vp),
-            color: c,
-            clip_rect: clip_bounds(&blur_b, vp),
             plan: plan_region(&blur_b, vp).unwrap(),
         },
     ];
@@ -559,8 +553,8 @@ fn isolated_layer_blur_extending_past_viewport_stays_singleton() {
     let blur_in = blur_inst([10.0, 40.0, 60.0, 60.0], 6.0);
     let in_insts = [blur_a, blur_in];
     let in_inputs = vec![
-        PreparedInput { at: 0, target: Some(0), batchable: true, color: c, clip_rect: clip_bounds(&blur_a, vp), plan: plan_region(&blur_a, vp).unwrap() },
-        PreparedInput { at: 1, target: Some(0), batchable: true, color: c, clip_rect: clip_bounds(&blur_in, vp), plan: plan_region(&blur_in, vp).unwrap() },
+        PreparedInput { at: 0, target: Some(0), batchable: true, plan: plan_region(&blur_a, vp).unwrap() },
+        PreparedInput { at: 1, target: Some(0), batchable: true, plan: plan_region(&blur_in, vp).unwrap() },
     ];
     assert_eq!(plan_batches(&in_inputs, &in_insts, &[], true, max_dim, max_area, |_| None).len(), 1);
 }

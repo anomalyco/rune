@@ -63,11 +63,49 @@ enum WatchPhase {
     /// Last committed headroom matches the latest observed display notification.
     #[default]
     Clean,
-    /// Marked stale (for example after occlusion reset); the next drawn frame re-samples once.
+    /// Marked stale (for example after occlusion reset or while no live surface exists yet); the
+    /// next drawn frame re-samples once.
     Stale,
     /// A headroom change armed one paced frame redraw; further notifications coalesce without
     /// querying the OS until the frame flushes.
     FrameArmed,
+}
+
+/// Outcome of querying a window's display EDR headroom.
+#[cfg(any(test, not(target_arch = "wasm32")))]
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) enum EdrSample {
+    /// No live surface exists yet; keep `last` untouched and keep [`EdrWatch`] in `Stale` so it
+    /// re-samples once a surface attaches.
+    NoSurface,
+    /// A live surface was queried, and the backend reported no verified HDR metadata; resolves
+    /// explicitly to [`EdrHeadroom::SDR`] so stale `> 1.0` headroom never lingers.
+    Unverified,
+    /// A live surface or screen reported an explicit headroom value (sanitized before commit).
+    Reported(EdrHeadroom),
+}
+
+#[cfg(any(test, not(target_arch = "wasm32")))]
+impl EdrSample {
+    /// Classifies a raw OS query result based on whether a live surface is attached.
+    #[inline]
+    pub(crate) fn from_query(has_surface: bool, sample: Option<EdrHeadroom>) -> Self {
+        match sample {
+            Some(h) => Self::Reported(h),
+            None if has_surface => Self::Unverified,
+            None => Self::NoSurface,
+        }
+    }
+
+    /// Resolves to the sanitized [`EdrHeadroom`], or `None` when no live surface exists yet.
+    #[inline]
+    fn resolve(self) -> Option<EdrHeadroom> {
+        match self {
+            Self::NoSurface => None,
+            Self::Unverified => Some(EdrHeadroom::SDR),
+            Self::Reported(h) => Some(h.sanitized()),
+        }
+    }
 }
 
 /// Pure, frame-paced coalescing state machine for per-window [`EdrHeadroom`] updates.
@@ -79,7 +117,7 @@ enum WatchPhase {
 /// - **Windows**: derived from `wgpu::Surface::display_hdr_info` DXGI luminance while HDR output
 ///   is active, or [`EdrHeadroom::SDR`] when SDR output is active.
 /// - **Wayland / X11 / Android**: queries `wgpu::Surface::display_hdr_info` and falls back
-///   explicitly to [`EdrHeadroom::SDR`] whenever the backend reports no verified HDR info;
+///   explicitly to [`EdrHeadroom::SDR`] whenever a live surface reports no verified HDR info;
 ///   never synthesizes `> 1.0` headroom when unverified.
 /// - **Web (`wasm32`) / headless**: reports [`EdrHeadroom::SDR`] unless explicitly overridden via
 ///   [`Runtime::set_edr_headroom`](crate::Runtime::set_edr_headroom).
@@ -110,11 +148,24 @@ impl EdrWatch {
         self.last
     }
 
+    /// Whether the watch is waiting in `Stale` to re-sample on the next frame or notification.
+    #[cfg(test)]
+    #[inline]
+    pub(crate) const fn is_stale(&self) -> bool {
+        matches!(self.phase, WatchPhase::Stale)
+    }
+
     /// Handles an OS screen-parameter notification or display move.
     ///
     /// - In `FrameArmed`, coalesces without calling `peek` or requesting another redraw.
-    /// - In `Clean` / `Stale`, calls `peek()`. If headroom is unavailable or unchanged, returns
-    ///   to `Clean` with `EdrNotice::Unchanged` so unrelated notifications cause zero redraws.
+    /// - In `Clean` / `Stale`, calls `peek()`:
+    ///   - [`EdrSample::NoSurface`] leaves `last` unchanged, marks the watch `Stale`, and returns
+    ///     `EdrNotice::Unchanged` without scheduling a redraw before a surface exists.
+    ///   - [`EdrSample::Unverified`] resolves to [`EdrHeadroom::SDR`] (resetting any stale `> 1.0`
+    ///     value when a live surface no longer reports HDR metadata).
+    ///   - [`EdrSample::Reported`] sanitizes the reading before comparison.
+    /// - When the resolved headroom matches `last`, transitions to `Clean` with
+    ///   `EdrNotice::Unchanged` so unrelated notifications cause zero redraws.
     /// - When headroom changed and `wants_redraw` is `true`, transitions to `FrameArmed` and
     ///   returns `EdrNotice::RequestRedraw` so [`Self::flush_for_frame`] delivers the freshest
     ///   sample once on the upcoming paced frame.
@@ -124,13 +175,13 @@ impl EdrWatch {
     pub(crate) fn on_notification(
         &mut self,
         wants_redraw: bool,
-        peek: impl FnOnce() -> Option<EdrHeadroom>,
+        peek: impl FnOnce() -> EdrSample,
     ) -> EdrNotice {
         if self.phase == WatchPhase::FrameArmed {
             return EdrNotice::Coalesced;
         }
-        let Some(sample) = peek().map(EdrHeadroom::sanitized) else {
-            self.phase = WatchPhase::Clean;
+        let Some(sample) = peek().resolve() else {
+            self.phase = WatchPhase::Stale;
             return EdrNotice::Unchanged;
         };
         if sample == self.last {
@@ -149,17 +200,25 @@ impl EdrWatch {
 
     /// Called once per drawn frame right before `Runtime::frame` / `Compositor::render`.
     ///
-    /// Does zero work when `Clean`. Otherwise transitions back to `Clean`, takes one fresh
-    /// sample, and returns `Some(next)` strictly when `next != self.last`.
+    /// Does zero work when `Clean`. When `Stale` or `FrameArmed`, takes one fresh sample:
+    /// - [`EdrSample::NoSurface`] stays `Stale` and returns `None` so sampling runs once a surface
+    ///   is attached.
+    /// - [`EdrSample::Unverified`] resolves to [`EdrHeadroom::SDR`] and transitions to `Clean`,
+    ///   delivering `Some(EdrHeadroom::SDR)` if `last` previously held `> 1.0` headroom.
+    /// - [`EdrSample::Reported`] sanitizes, transitions to `Clean`, and returns `Some(next)`
+    ///   strictly when `next != self.last`.
     pub(crate) fn flush_for_frame(
         &mut self,
-        sample: impl FnOnce() -> Option<EdrHeadroom>,
+        sample: impl FnOnce() -> EdrSample,
     ) -> Option<EdrHeadroom> {
         if self.phase == WatchPhase::Clean {
             return None;
         }
+        let Some(next) = sample().resolve() else {
+            self.phase = WatchPhase::Stale;
+            return None;
+        };
         self.phase = WatchPhase::Clean;
-        let next = sample()?.sanitized();
         if next == self.last {
             return None;
         }
@@ -181,7 +240,7 @@ impl EdrWatch {
 pub(crate) enum EdrNotice {
     /// A redraw is already armed for this frame; notification coalesced with zero OS query.
     Coalesced,
-    /// Headroom was unavailable or unchanged; no redraw needed.
+    /// No surface exists yet, or headroom was unchanged; no redraw needed.
     Unchanged,
     /// Headroom changed and a listener (compositor, `on_edr_headroom`, or `Cx::edr_headroom`)
     /// wants a paced frame.
@@ -197,23 +256,30 @@ fn query_window_edr(
     win: Option<&crate::window::surface::Win>,
     gpu: Option<&(std::sync::Arc<crate::render::Gpu>, crate::render::Renderer)>,
     allow_main_fallback: bool,
-) -> Option<EdrHeadroom> {
+) -> EdrSample {
+    let has_surface = win.and_then(|w| w.surface.as_ref()).is_some();
     #[cfg(target_os = "macos")]
     {
         let _ = gpu;
-        win.and_then(|w| crate::platform::macos::edr::window_edr_headroom(&w.window))
+        let sample = win
+            .and_then(|w| crate::platform::macos::edr::window_edr_headroom(&w.window))
             .or_else(|| {
                 allow_main_fallback
                     .then(crate::platform::macos::edr::main_screen_edr_headroom)
                     .flatten()
-            })
+            });
+        EdrSample::from_query(has_surface, sample)
     }
     #[cfg(not(target_os = "macos"))]
     {
         let _ = allow_main_fallback;
-        let surface = win.and_then(|w| w.surface.as_ref())?;
-        let (gpu, _) = gpu?;
-        EdrHeadroom::from_display_hdr_info(&surface.display_hdr_info(&gpu.adapter))
+        let sample =
+            win.and_then(|w| w.surface.as_ref())
+                .zip(gpu)
+                .and_then(|(surface, (gpu, _))| {
+                    EdrHeadroom::from_display_hdr_info(&surface.display_hdr_info(&gpu.adapter))
+                });
+        EdrSample::from_query(has_surface && gpu.is_some(), sample)
     }
 }
 
@@ -226,19 +292,24 @@ impl crate::window::host::Host {
 
     #[inline]
     fn wants_edr_redraw(&self) -> bool {
-        self.app.has_compositor()
-            || self.app.watches_edr()
-            || self.app.rt().host.edr_headroom_read
+        self.app.has_compositor() || self.app.watches_edr() || self.app.rt().host.edr_headroom_read
     }
 
     /// Samples initial [`EdrHeadroom`] when a native window is created and installs the platform
     /// change observer when the window uses `wide_color` or registered `on_edr_headroom`.
     /// Falls back explicitly to [`EdrHeadroom::SDR`] when the backend reports no verified HDR info.
     pub(in crate::window) fn init_edr_headroom(&mut self) {
-        let initial = query_window_edr(self.win.as_ref(), self.gpu.as_ref(), true)
-            .unwrap_or(EdrHeadroom::SDR);
-        let _ = self.edr_watch.seed(initial);
-        let _ = self.app.rt_mut().sync_edr_headroom(initial);
+        match query_window_edr(self.win.as_ref(), self.gpu.as_ref(), true).resolve() {
+            Some(initial) => {
+                let _ = self.edr_watch.seed(initial);
+                let _ = self.app.rt_mut().sync_edr_headroom(initial);
+            }
+            None => {
+                let _ = self.edr_watch.seed(EdrHeadroom::SDR);
+                self.edr_watch.reset_armed();
+                let _ = self.app.rt_mut().sync_edr_headroom(EdrHeadroom::SDR);
+            }
+        }
         self.ensure_edr_observer();
     }
 

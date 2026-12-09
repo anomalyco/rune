@@ -4,7 +4,6 @@
 //! `ActivePass::split` and one packed pyramid texture (with one render pass per mip level across
 //! the whole batch) whenever no draw between the batch leader and the candidate record can write
 //! to the candidate's copied blur region (`rect` plus `3σ + 2` reach).
-use super::color::{BackdropPrefixSpec, ColorTransferPolicy, PainterPrefixKey, optical_reach};
 use super::{MAX_BACKDROP_BLURS, MIPS, SIGMAS, SLOT, SLOTS, STEP};
 use crate::render::{Instance, Kind};
 
@@ -76,8 +75,6 @@ pub(in crate::render) struct Plan {
     /// The up chain starts at this level (at least 1), mixing `share` of it with the finer level.
     pub levels: usize,
     pub share: f32,
-    /// Optical sample reach (`3σ + 2` device pixels, clamped at `SIGMAS[levels]`).
-    pub reach: f32,
     /// Window device pixels blurred: the rect plus the blur's reach, inside the viewport.
     pub region: [f32; 4],
     /// The pyramid's window origin, aligned to a texel of level `levels`.
@@ -92,7 +89,7 @@ pub(in crate::render) fn plan_region(i: &Instance, viewport: (u32, u32)) -> Opti
     let sigma = i.params[0];
     if !sigma.is_finite() || !i.rect.iter().all(|v| v.is_finite()) { return None; }
     let (n, share) = levels(sigma, MIPS as usize - 1);
-    let reach = optical_reach(sigma, SIGMAS[n]);
+    let reach = sigma.max(0.0).min(SIGMAS[n]) * 3.0 + 2.0;
     let v = [viewport.0 as f32, viewport.1 as f32];
     let region = [
         (i.rect[0] - reach).max(0.0),
@@ -105,21 +102,7 @@ pub(in crate::render) fn plan_region(i: &Instance, viewport: (u32, u32)) -> Opti
     let align = (2u32 << n) as f32;
     let origin = [(region[0] / align).floor() * align, (region[1] / align).floor() * align];
     let size = [0, 1].map(|k| ((((region[k + 2] - origin[k]) / 2.0).ceil() as u32).next_multiple_of(STEP)).max(STEP));
-    Some(Plan { levels: n, share, reach, region, origin, size })
-}
-
-/// Finite, viewport-clamped clipped composite bounds `[x0, y0, x1, y1]` of `inst`.
-pub(super) fn clip_bounds(inst: &Instance, viewport: (u32, u32)) -> [f32; 4] {
-    let (r, c) = (inst.rect, inst.clip);
-    if !r.iter().all(|v| v.is_finite()) || !c.iter().all(|v| v.is_finite()) {
-        return [0.0; 4];
-    }
-    let (vw, vh) = (viewport.0 as f32, viewport.1 as f32);
-    let x0 = r[0].max(c[0]).clamp(0.0, vw);
-    let y0 = r[1].max(c[1]).clamp(0.0, vh);
-    let x1 = (r[0] + r[2]).min(c[2]).clamp(x0, vw);
-    let y1 = (r[1] + r[3]).min(c[3]).clamp(y0, vh);
-    [x0, y0, x1, y1]
+    Some(Plan { levels: n, share, region, origin, size })
 }
 
 /// Inclusive-start, exclusive-end texel bounds `(x0, y0, x1, y1)` of pyramid level `m` covering
@@ -199,10 +182,6 @@ pub(super) struct PreparedInput {
     /// `false` when the record must stay in its own singleton batch (e.g. an isolated-layer
     /// composite extending outside the viewport).
     pub batchable: bool,
-    /// Source color-space, transfer-encoding, range, and premultiplied-alpha contract.
-    pub color: ColorTransferPolicy,
-    /// Viewport-clamped clipped composite bounds `[x0, y0, x1, y1]` in window device pixels.
-    pub clip_rect: [f32; 4],
     pub plan: Plan,
 }
 
@@ -234,8 +213,6 @@ pub(super) struct BatchGroup {
     pub tiles: Vec<PackedTile>,
     /// Minimum level-0 pyramid dimensions required by this batch (multiples of `STEP`).
     pub total_size: [u32; 2],
-    /// Exact painter-order prefix, color contract, clip, copy region, and optical sample reach.
-    pub spec: BackdropPrefixSpec,
 }
 
 /// How a `Kind::Layer` record encountered between two blurs executes inside their pass.
@@ -510,39 +487,9 @@ fn gap_touches_region(
     false
 }
 
-fn build_prefix_spec(inputs: &[PreparedInput], members: &[usize]) -> BackdropPrefixSpec {
-    let first = inputs[members[0]];
-    let last = inputs[members[members.len() - 1]];
-    let mut clip: Option<[f32; 4]> = None;
-    let mut copy: Option<[f32; 4]> = None;
-    let mut max_reach = 0.0f32;
-    for &idx in members {
-        let inp = inputs[idx];
-        let c = inp.clip_rect;
-        if c[2] > c[0] && c[3] > c[1] {
-            clip = Some(union_rect(clip, c));
-        }
-        copy = Some(union_rect(copy, inp.plan.region));
-        max_reach = max_reach.max(inp.plan.reach);
-    }
-    BackdropPrefixSpec {
-        prefix: PainterPrefixKey {
-            target: first.target.map(|t| t as u32),
-            split_at: first.at,
-            last_at: last.at,
-            member_count: members.len() as u32,
-        },
-        color: first.color,
-        clip_rect: clip.unwrap_or(first.clip_rect),
-        copy_region: copy.unwrap_or(first.plan.region),
-        max_sample_reach: max_reach,
-    }
-}
-
 /// Groups eligible `BackdropBlur` records by render pass (`target`) and merges consecutive
-/// records into shared split batches whenever they share the exact same `ColorTransferPolicy`,
-/// no intervening draw in that pass touches the candidate's copied optical region (`3σ + 2`),
-/// and the packed tiles fit within `(max_dim, max_area)`.
+/// records into shared split batches whenever no intervening draw in that pass touches the
+/// candidate's copied blur region and the packed tiles fit within `(max_dim, max_area)`.
 pub(super) fn plan_batches(
     inputs: &[PreparedInput],
     instances: &[Instance],
@@ -565,7 +512,6 @@ pub(super) fn plan_batches(
                     tile_size: inp.plan.size,
                 }],
                 total_size: inp.plan.size,
-                spec: build_prefix_spec(inputs, &[idx]),
             })
             .collect();
     }
@@ -595,7 +541,6 @@ pub(super) fn plan_batches(
                 members: vec![idx],
                 tiles: vec![PackedTile { origin: p.origin, tile_origin: [0, 0], tile_size: p.size }],
                 total_size: p.size,
-                spec: build_prefix_spec(inputs, &[idx]),
             });
             continue;
         }
@@ -616,11 +561,8 @@ pub(super) fn plan_batches(
         for pos in 1..list.len() {
             let r = inputs[list[pos]].plan.region;
             let region_px = [r[0].floor(), r[1].floor(), r[2].ceil(), r[3].ceil()];
-            let leader = inputs[list[batch_start]];
-            let cand = inputs[list[pos]];
-            let independent = leader.batchable
-                && cand.batchable
-                && leader.color.can_share_snapshot(cand.color)
+            let independent = inputs[list[batch_start]].batchable
+                && inputs[list[pos]].batchable
                 && (pos - batch_start) < MAX_BATCH_MEMBERS
                 && (batch_start..pos).all(|g| !gap_touches_region(gaps[g], region_px, instances, &layer_at));
             let next_pack = if independent {
@@ -635,12 +577,10 @@ pub(super) fn plan_batches(
             } else {
                 frame_need[0] = frame_need[0].max(cur_pack.total_size[0]);
                 frame_need[1] = frame_need[1].max(cur_pack.total_size[1]);
-                let slice = &list[batch_start..pos];
                 out.push(BatchGroup {
-                    members: slice.to_vec(),
+                    members: list[batch_start..pos].to_vec(),
                     tiles: cur_pack.tiles,
                     total_size: cur_pack.total_size,
-                    spec: build_prefix_spec(inputs, slice),
                 });
                 batch_start = pos;
                 let p = inputs[list[pos]].plan;
@@ -652,12 +592,10 @@ pub(super) fn plan_batches(
         }
         frame_need[0] = frame_need[0].max(cur_pack.total_size[0]);
         frame_need[1] = frame_need[1].max(cur_pack.total_size[1]);
-        let slice = &list[batch_start..];
         out.push(BatchGroup {
-            members: slice.to_vec(),
+            members: list[batch_start..].to_vec(),
             tiles: cur_pack.tiles,
             total_size: cur_pack.total_size,
-            spec: build_prefix_spec(inputs, slice),
         });
     }
     out.sort_by_key(|g| inputs[g.members[0]].at);
