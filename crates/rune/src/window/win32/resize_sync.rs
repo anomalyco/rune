@@ -26,13 +26,13 @@ mod present;
 #[cfg(test)]
 mod entry_tests;
 #[cfg(test)]
+mod preprime_tests;
+#[cfg(test)]
 mod tests;
 
 use frame::DragFramePhase;
 use gpu::{DragDevice, DragSeam, DragSlot, DragTargetRing, SharedDragTarget};
-#[cfg(test)]
-pub(crate) use machine::DETACH_DWM_FRAMES;
-pub(crate) use machine::{Effect, Eligibility, Event, State, step, valid_rects};
+pub(crate) use machine::{DETACH_DWM_FRAMES, Effect, Eligibility, Event, State, step, valid_rects};
 use present::{DxgiDragSwapChain, Win32DragSeam};
 
 use crate::machine::Seq;
@@ -41,7 +41,10 @@ use crate::time::Instant;
 use crate::window::WakeEvent;
 use crate::window::host::Host;
 use crate::window::host::stepping::FrameMove;
-use crate::window::surface::{configure, drawable_size, max_surface_dim};
+use crate::window::resize_sync::{
+    PreprimeInputs, PrimingRedrawAction, preprime_target_size, priming_redraw_action,
+};
+use crate::window::surface::{Redraw, configure, drawable_size, max_surface_dim};
 use crate::window::win32::handover::SurfaceMode;
 
 /// Transient D3D11/shared-texture GPU resources owned strictly for the duration of one resize
@@ -80,6 +83,11 @@ impl DragResizeSync {
     /// Whether the window is waiting for DWM to compose enough frames before detaching DComp.
     pub(super) fn is_priming(&self) -> bool {
         self.state.is_priming()
+    }
+
+    /// DWM composed frame count recorded at the first drag present while priming.
+    fn priming_presented_at(&self) -> Option<u64> {
+        self.state.priming_presented_at()
     }
 
     /// Whether the window is waiting for one completed post-drag D3D12 flip-model frame before
@@ -237,31 +245,59 @@ impl Host {
     }
 
     /// Pulls any queued `WM_ENTERSIZEMOVE` / `WM_EXITSIZEMOVE` / `WM_NCDESTROY` signal from
-    /// `dpi_drag` and steps the drag state machine.
-    pub(in crate::window) fn sync_resize_signals(&mut self) {
+    /// `dpi_drag` and steps the drag state machine. Returns `true` when `WM_SYSCOMMAND(SC_SIZE)`
+    /// pre-priming successfully presented the initial copy-model frame during this call so a
+    /// `WM_PAINT` caller skips drawing a duplicate frame on the same turn.
+    fn sync_resize_signals_with(&mut self, allow_preprime: bool) -> bool {
         if !self.resize_sync_enabled() {
-            return;
+            return false;
         }
         let Some(hwnd) = self.win.as_ref().and_then(|w| crate::platform::win32::hwnd(&w.window)) else {
-            return;
+            return false;
         };
         let signal = crate::platform::win32::take_resize_sync_signal(hwnd);
         if signal.destroyed {
             self.drive_resize_sync(Event::Destroy);
-            return;
+            return false;
         }
+        let mut preprimed = false;
         if signal.entered {
             let eligibility = self.resize_sync_eligibility();
-            self.drive_resize_sync(Event::EnterSizeMove { eligibility });
+            let max_dim = max_surface_dim(self.gpu.as_ref().map(|(gpu, _)| &**gpu));
+            let preprime = self.win.as_ref().and_then(|w| {
+                let config_size = (w.config.width, w.config.height);
+                let inner = w.window.inner_size();
+                let client_drawable_size = if inner.width == 0 || inner.height == 0 {
+                    (0, 0)
+                } else {
+                    drawable_size(Some(config_size), (inner.width, inner.height), max_dim)
+                };
+                preprime_target_size(PreprimeInputs {
+                    allow_preprime,
+                    size_drag: signal.size_drag,
+                    exited: signal.exited,
+                    in_size_move: crate::platform::win32::in_size_move(&w.window),
+                    drawable: self.life.shown() && self.life.uncovered() && !w.minimized(),
+                    config_size,
+                    client_drawable_size,
+                })
+            });
+            if let Some(size) = preprime {
+                preprimed = self.drive_resize_sync_preprime(Event::PreprimeResize { size, eligibility });
+            } else {
+                self.drive_resize_sync(Event::EnterSizeMove { eligibility });
+            }
         }
         if signal.exited {
             self.drive_resize_sync(Event::ExitSizeMove { now: crate::time::now() });
         }
+        preprimed
     }
 
-    /// Handles `WakeEvent::ResizeSync` posted when `WM_EXITSIZEMOVE` fires.
+    /// Handles `WakeEvent::ResizeSync` posted when `WM_ENTERSIZEMOVE` (for `SC_SIZE`) or
+    /// `WM_EXITSIZEMOVE` fires.
     pub(in crate::window) fn handle_resize_sync_wake(&mut self) {
-        self.sync_resize_signals();
+        self.sync_resize_signals_with(true);
     }
 
     /// Checks the `Leaving` safety timer on each event-loop turn.
@@ -269,7 +305,7 @@ impl Host {
         if !self.resize_sync_enabled() {
             return;
         }
-        self.sync_resize_signals();
+        self.sync_resize_signals_with(false);
         let due = self.win.as_ref().and_then(|w| {
             let attempt = w.native.resize_sync.state.leaving_attempt()?;
             let deadline = w.native.resize_sync.state.deadline()?;
@@ -293,7 +329,9 @@ impl Host {
         if !self.resize_sync_enabled() {
             return false;
         }
-        self.sync_resize_signals();
+        // A new size step is already in hand, so skip pre-priming at the old size to avoid
+        // rendering two frames back-to-back inside the same `WM_SIZE` callback.
+        self.sync_resize_signals_with(false);
         let in_loop = self
             .win
             .as_ref()
@@ -343,12 +381,42 @@ impl Host {
         if !self.resize_sync_enabled() {
             return false;
         }
-        self.sync_resize_signals();
-        let Some(w) = self.win.as_mut() else { return false };
-        if !w.native.resize_sync.is_dragging() {
+        if self.sync_resize_signals_with(true) {
+            return true;
+        }
+        let (is_dragging, presented_at, prev_surface_size) = match self.win.as_ref() {
+            Some(w) => (
+                w.native.resize_sync.is_dragging(),
+                w.native.resize_sync.priming_presented_at(),
+                w.native.resize_sync.surface_size_before_drag,
+            ),
+            None => return false,
+        };
+        if !is_dragging {
             return false;
         }
-        let prev_surface_size = w.native.resize_sync.surface_size_before_drag;
+        if let Some(presented_at) = presented_at
+            && !self.resize_sync_needs_frame()
+        {
+            let dwm_frame = crate::platform::win32::dwm_composed_frame();
+            match priming_redraw_action(false, presented_at, dwm_frame, DETACH_DWM_FRAMES) {
+                PrimingRedrawAction::DetachWithoutRender => {
+                    if self.step_priming_frame_presented(dwm_frame) {
+                        self.sync_modal_tick();
+                        return true;
+                    }
+                    self.reconfigure_surface_after_redraw_fallback(prev_surface_size);
+                    return false;
+                }
+                PrimingRedrawAction::AbortUnavailable => {
+                    self.step_priming_frame_presented(None);
+                    self.reconfigure_surface_after_redraw_fallback(prev_surface_size);
+                    return false;
+                }
+                PrimingRedrawAction::RenderAndPoll => {}
+            }
+        }
+        let Some(w) = self.win.as_mut() else { return false };
         let effects = step(
             &mut w.native.resize_sync.seq,
             &mut w.native.resize_sync.state,
@@ -394,6 +462,43 @@ impl Host {
         for effect in effects {
             self.apply_resize_sync_effect(effect);
         }
+    }
+
+    fn drive_resize_sync_preprime(&mut self, event: Event) -> bool {
+        let Some(w) = self.win.as_mut() else { return false };
+        let effects = step(&mut w.native.resize_sync.seq, &mut w.native.resize_sync.state, event);
+        let mut began = false;
+        for effect in effects {
+            match effect {
+                Effect::BeginDrag { size } => {
+                    began |= self.execute_begin_drag(size);
+                }
+                other => self.apply_resize_sync_effect(other),
+            }
+        }
+        began
+    }
+
+    fn resize_sync_needs_frame(&self) -> bool {
+        let rt = self.app.rt();
+        let now = crate::time::now();
+        let redraw_again = self
+            .win
+            .as_ref()
+            .is_some_and(|w| matches!(w.redraw.get(), Redraw::Wants | Redraw::PaintingAgain));
+        redraw_again
+            || !self.idle
+            || rt.animating
+            || self.app.compositor_animating()
+            || rt.stale()
+            || rt.live_pending()
+            || rt.text.async_fallbacks_ready()
+            || rt.has_pending_input()
+            || rt.has_pending_frame_captures()
+            || rt.has_pending_after_presented()
+            || rt.host.window_frame.is_some()
+            || (self.trace.is_some() && self.args.frames.is_some())
+            || self.poll_deadline().is_some_and(|d| d <= now)
     }
 
     fn apply_resize_sync_effect(&mut self, effect: Effect) {
@@ -542,7 +647,9 @@ impl Host {
     /// until DWM has composed at least two frames.
     fn execute_begin_drag(&mut self, size: (u32, u32)) -> bool {
         if let Some(w) = self.win.as_mut() {
+            let config_size = (w.config.width, w.config.height);
             let native = &mut w.native;
+            native.resize_sync.surface_size_before_drag.get_or_insert(config_size);
             native.video_layers.release(native.mode.handover());
         }
         match self.render_and_present_drag(size, DragFramePhase::Begin) {
@@ -573,44 +680,8 @@ impl Host {
         let phase = if was_priming { DragFramePhase::Priming } else { DragFramePhase::Steady };
         match self.render_and_present_drag(size, phase) {
             Ok(outcome) => {
-                if was_priming {
-                    let effects = {
-                        let Some(w) = self.win.as_mut() else { return false };
-                        step(
-                            &mut w.native.resize_sync.seq,
-                            &mut w.native.resize_sync.state,
-                            Event::DragFramePresented { dwm_frame: outcome.dwm_frame },
-                        )
-                    };
-                    let mut detach_failed = None;
-                    let mut aborted = false;
-                    for effect in effects {
-                        match effect {
-                            Effect::DetachDcomp => {
-                                if let Err(err) = self.try_detach_dcomp() {
-                                    detach_failed = Some(err);
-                                }
-                            }
-                            Effect::ReleaseDragResources => {
-                                aborted = true;
-                                self.apply_resize_sync_effect(Effect::ReleaseDragResources);
-                            }
-                            other => self.apply_resize_sync_effect(other),
-                        }
-                    }
-                    if let Some(err) = detach_failed {
-                        if let Some(w) = self.win.as_mut() {
-                            w.native.resize_sync.log_error_once(&err);
-                        }
-                        self.drive_resize_sync(Event::DragFailed);
-                        return false;
-                    }
-                    if aborted {
-                        if let Some(w) = self.win.as_mut() {
-                            w.native.resize_sync.log_error_once("DWM composition frame count unavailable");
-                        }
-                        return false;
-                    }
+                if was_priming && !self.step_priming_frame_presented(outcome.dwm_frame) {
+                    return false;
                 }
                 self.sync_modal_tick();
                 true
@@ -624,6 +695,49 @@ impl Host {
                 false
             }
         }
+    }
+
+    /// Steps `Event::DragFramePresented` while priming and executes any resulting detach or
+    /// fallback cleanup. Returns `true` if drag sync remains active.
+    fn step_priming_frame_presented(&mut self, dwm_frame: Option<u64>) -> bool {
+        let effects = {
+            let Some(w) = self.win.as_mut() else { return false };
+            step(
+                &mut w.native.resize_sync.seq,
+                &mut w.native.resize_sync.state,
+                Event::DragFramePresented { dwm_frame },
+            )
+        };
+        let mut detach_failed = None;
+        let mut aborted = false;
+        for effect in effects {
+            match effect {
+                Effect::DetachDcomp => {
+                    if let Err(err) = self.try_detach_dcomp() {
+                        detach_failed = Some(err);
+                    }
+                }
+                Effect::ReleaseDragResources => {
+                    aborted = true;
+                    self.apply_resize_sync_effect(Effect::ReleaseDragResources);
+                }
+                other => self.apply_resize_sync_effect(other),
+            }
+        }
+        if let Some(err) = detach_failed {
+            if let Some(w) = self.win.as_mut() {
+                w.native.resize_sync.log_error_once(&err);
+            }
+            self.drive_resize_sync(Event::DragFailed);
+            return false;
+        }
+        if aborted {
+            if let Some(w) = self.win.as_mut() {
+                w.native.resize_sync.log_error_once("DWM composition frame count unavailable");
+            }
+            return false;
+        }
+        true
     }
 
     /// Reconfigures the hidden D3D12 composition swap chain once to the final drag size and

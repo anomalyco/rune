@@ -20,10 +20,16 @@
 /// composition swap chain. On `WM_EXITSIZEMOVE`, one normal D3D12 flip-model frame completes
 /// before DirectComposition re-attaches and drag textures and the copy-model swap chain are freed.
 ///
+/// To avoid unsynced steps at the start of a border drag while waiting for those two DWM
+/// compositions, `WM_ENTERSIZEMOVE` entered from `WM_SYSCOMMAND(SC_SIZE)` (and never
+/// `SC_MOVE` title-bar drags) wakes the window to pre-prime the first copy-model frame at the
+/// current size and arm `WVR_VALIDRECTS` before the first resize step arrives.
+///
 /// # Cost and documented-API limit
 ///
-/// - **Launch and non-drag cost**: zero. When disabled (the default today) or before the first
-///   drag, no D3D11 device, shared texture, or second swap chain is created.
+/// - **Launch and non-drag cost**: zero. When disabled (the default today), during title-bar
+///   moves (`SC_MOVE`), or before the first border resize, no D3D11 device, shared texture, or
+///   second swap chain is created.
 /// - **Drag and post-drag memory**: the lazily created D3D11 device, shared fences, capacited
 ///   2-slot shared texture ring, and copy-model swap chain live only for the active drag and are
 ///   trimmed and released as soon as the drag finishes and steady-state DirectComposition
@@ -222,6 +228,171 @@ pub(crate) fn wait_for_fence_value(
                 return Err(format!("D3D11 present fence wait timed out or failed ({code:#x})"));
             }
         }
+    }
+}
+
+/// Win32 `WM_SYSCOMMAND` low-4-bit mask documented on Microsoft Learn: bits `0..=3` carry
+/// internal system codes (such as `WMSZ_*` resize edges), so callers must mask `wParam` with
+/// `0xFFF0` before comparing against `SC_SIZE`.
+#[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
+pub(crate) const SYSCOMMAND_MASK: usize = 0xFFF0;
+
+/// Win32 `SC_SIZE` system command identifier (`0xF000`).
+#[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
+pub(crate) const SYSCOMMAND_SC_SIZE: usize = 0xF000;
+
+/// Returns `true` when a `WM_SYSCOMMAND` `wParam` starts a window resize loop (`SC_SIZE`,
+/// covering mouse border/corner drags `SC_SIZE | 1..=8` and keyboard system-menu Size
+/// `SC_SIZE | 0`), and `false` for title-bar moves (`SC_MOVE = 0xF010`) and other commands.
+#[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
+pub(crate) const fn syscommand_is_size(wparam: usize) -> bool {
+    (wparam & SYSCOMMAND_MASK) == SYSCOMMAND_SC_SIZE
+}
+
+/// Pending modal size-move edge transitions captured by the Win32 `dpi_drag` subclass.
+#[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct ResizeSyncSignal {
+    pub entered: bool,
+    /// `true` when `WM_ENTERSIZEMOVE` fired inside `WM_SYSCOMMAND(SC_SIZE)` (border/corner drag
+    /// or keyboard system-menu Size), `false` for `SC_MOVE` title-bar drags or loops entered
+    /// outside `WM_SYSCOMMAND(SC_SIZE)`.
+    pub size_drag: bool,
+    pub exited: bool,
+    pub destroyed: bool,
+}
+
+/// Pure per-HWND flag tracker for the Win32 `dpi_drag` subclass handoff of
+/// `WM_SYSCOMMAND(SC_SIZE)`, `WM_ENTERSIZEMOVE`, and `WM_EXITSIZEMOVE` to `Host`.
+#[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct ResizeSyncFlags {
+    pub active: bool,
+    size_command_depth: u32,
+    entered: bool,
+    size_drag: bool,
+    exited: bool,
+    destroyed: bool,
+}
+
+#[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
+impl ResizeSyncFlags {
+    /// Marks entry into a `WM_SYSCOMMAND(SC_SIZE)` dispatch frame on this HWND's call stack.
+    pub(crate) fn push_size_command(&mut self) {
+        self.size_command_depth = self.size_command_depth.saturating_add(1);
+    }
+
+    /// Marks exit from a `WM_SYSCOMMAND(SC_SIZE)` dispatch frame on normal return or unwind.
+    pub(crate) fn pop_size_command(&mut self) {
+        self.size_command_depth = self.size_command_depth.saturating_sub(1);
+    }
+
+    /// Records `WM_ENTERSIZEMOVE`. Returns `true` when entered inside `WM_SYSCOMMAND(SC_SIZE)`
+    /// so the subclass wakes `Host` to pre-prime the copy-model swap chain at the current size
+    /// before the first resize step arrives.
+    pub(crate) fn on_enter_size_move(&mut self) -> bool {
+        let is_size = self.size_command_depth > 0;
+        self.entered = true;
+        self.size_drag = is_size;
+        self.exited = false;
+        is_size
+    }
+
+    /// Records `WM_EXITSIZEMOVE`, clearing `active` (`WVR_VALIDRECTS` / erase suppression) and
+    /// any unconsumed `size_drag` pre-prime hint so a brief click-and-release allocates nothing.
+    pub(crate) fn on_exit_size_move(&mut self) {
+        self.active = false;
+        self.size_drag = false;
+        self.exited = true;
+    }
+
+    /// Drains all pending edge flags for this HWND.
+    pub(crate) fn take(&mut self) -> ResizeSyncSignal {
+        ResizeSyncSignal {
+            entered: std::mem::take(&mut self.entered),
+            size_drag: std::mem::take(&mut self.size_drag),
+            exited: std::mem::take(&mut self.exited),
+            destroyed: std::mem::take(&mut self.destroyed),
+        }
+    }
+}
+
+/// Inputs deciding whether a drained `WM_ENTERSIZEMOVE` signal should pre-prime the drag-resize
+/// copy-model swap chain at the window's current size before the first resize step arrives.
+#[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct PreprimeInputs {
+    /// Caller is on an idle wake or paint rather than a `WM_SIZE` handler that already holds
+    /// the next size step (prevents back-to-back rendering of stale and new sizes).
+    pub allow_preprime: bool,
+    /// `WM_ENTERSIZEMOVE` fired inside `WM_SYSCOMMAND(SC_SIZE)` (never `SC_MOVE`).
+    pub size_drag: bool,
+    /// `WM_EXITSIZEMOVE` was already captured in the same drained batch.
+    pub exited: bool,
+    /// Window is still inside the modal size-move loop.
+    pub in_size_move: bool,
+    /// Window is shown, uncovered, and not minimized.
+    pub drawable: bool,
+    /// Current swap-chain configuration size `(width, height)`.
+    pub config_size: (u32, u32),
+    /// Current live client inner size mapped through `drawable_size`.
+    pub client_drawable_size: (u32, u32),
+}
+
+/// Returns the current drawable size to pre-prime at `WM_ENTERSIZEMOVE`, or `None` to stay in
+/// `State::Entering` with zero GPU allocations until a resize step arrives.
+#[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
+pub(crate) const fn preprime_target_size(inputs: PreprimeInputs) -> Option<(u32, u32)> {
+    let (w, h) = inputs.config_size;
+    if inputs.allow_preprime
+        && inputs.size_drag
+        && !inputs.exited
+        && inputs.in_size_move
+        && inputs.drawable
+        && w > 0
+        && h > 0
+        && inputs.client_drawable_size.0 == w
+        && inputs.client_drawable_size.1 == h
+    {
+        Some((w, h))
+    } else {
+        None
+    }
+}
+
+/// Action taken by a `Redraw` tick while `ResizeSync` is in `DcompPhase::Priming`.
+#[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum PrimingRedrawAction {
+    /// DWM has already composed at least `detach_frames` compositions since the first drag
+    /// present and the window has no animation or dirty state pending: detach DirectComposition
+    /// directly without a redundant GPU render and present.
+    DetachWithoutRender,
+    /// DWM composition timing became unavailable: abort drag sync and fall back cleanly to
+    /// normal DirectComposition presentation.
+    AbortUnavailable,
+    /// Render and present a drag frame (either the window needs a new frame, or DWM has not yet
+    /// reached `presented_at + detach_frames` so a present nudges composition even on PSR panels).
+    RenderAndPoll,
+}
+
+/// Chooses how a `Redraw` during `DcompPhase::Priming` advances the DWM detach gate.
+#[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
+pub(crate) const fn priming_redraw_action(
+    needs_frame: bool,
+    presented_at: u64,
+    dwm_frame: Option<u64>,
+    detach_frames: u64,
+) -> PrimingRedrawAction {
+    if needs_frame {
+        return PrimingRedrawAction::RenderAndPoll;
+    }
+    match dwm_frame {
+        None => PrimingRedrawAction::AbortUnavailable,
+        Some(now) if now >= presented_at && now - presented_at >= detach_frames => {
+            PrimingRedrawAction::DetachWithoutRender
+        }
+        Some(_) => PrimingRedrawAction::RenderAndPoll,
     }
 }
 
