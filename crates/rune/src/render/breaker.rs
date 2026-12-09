@@ -246,10 +246,14 @@ impl Renderer {
                         vertex_entry: self.vertex_entry,
                         blend: Blend::SourceOver,
                     };
+                    let mut shader = self.shader.clone();
                     let pipeline = device_cache
                         .as_ref()
                         .and_then(|c| c.get_uber_pipeline(key))
-                        .unwrap_or_else(|| Self::pipeline(device, &self.layout, &self.shader, format, self.vertex_entry, Blend::SourceOver));
+                        .unwrap_or_else(|| Self::build_uber_pipeline_lazy(device, self.uber_key, &self.layout, &mut shader, format, self.vertex_entry, Blend::SourceOver).0);
+                    if !refused && self.shader.is_none() {
+                        self.shader = shader;
+                    }
                     if !refused && layer_fmt != self.format && !self.extra.iter().any(|(f, _)| *f == layer_fmt) {
                         self.extra.push((layer_fmt, pipeline));
                     }
@@ -264,10 +268,11 @@ impl Renderer {
                     vertex_entry: self.vertex_entry,
                     blend: Blend::PlusLighter,
                 };
+                let mut shader = self.shader.clone();
                 let primary = device_cache
                     .as_ref()
                     .and_then(|c| c.get_uber_pipeline(primary_key))
-                    .unwrap_or_else(|| Self::pipeline(device, &self.layout, &self.shader, format, self.vertex_entry, Blend::PlusLighter));
+                    .unwrap_or_else(|| Self::build_uber_pipeline_lazy(device, self.uber_key, &self.layout, &mut shader, format, self.vertex_entry, Blend::PlusLighter).0);
                 let composite = if self.vertex_entry == "vs" {
                     primary.clone()
                 } else {
@@ -280,8 +285,11 @@ impl Renderer {
                     device_cache
                         .as_ref()
                         .and_then(|c| c.get_uber_pipeline(comp_key))
-                        .unwrap_or_else(|| Self::pipeline(device, &self.layout, &self.shader, format, "vs", Blend::PlusLighter))
+                        .unwrap_or_else(|| Self::build_uber_pipeline_lazy(device, self.uber_key, &self.layout, &mut shader, format, "vs", Blend::PlusLighter).0)
                 };
+                if !refused && self.shader.is_none() {
+                    self.shader = shader;
+                }
                 self.layers.additive = Some((primary, composite));
             }
             Feature::LayerBlur => {
@@ -304,6 +312,12 @@ impl Renderer {
             return;
         }
         let Some(c) = cache::for_device(device) else { return };
+        if matches!(feature, Feature::Isolation | Feature::PlusLighter)
+            && let Some(s) = &self.shader
+            && c.get_uber(self.uber_key).is_some_and(|u| u.shader.is_none())
+        {
+            c.set_uber_shader(self.uber_key, s.clone());
+        }
         let layer_fmt = self.layer_format();
         match feature {
             Feature::Isolation => {

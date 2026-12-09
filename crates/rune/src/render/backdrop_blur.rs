@@ -290,6 +290,12 @@ impl BackdropBlur {
         self.first.clear();
     }
 
+    /// Drops the retained composite `ShaderModule` while keeping compiled composite pipelines.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(super) fn drop_shader_module(&mut self) {
+        self.warmed.drop_shader_module();
+    }
+
     /// Points the first down pass at the pooled backdrop of `format` (new or resized).
     pub(super) fn bind_backdrop(&mut self, device: &wgpu::Device, format: wgpu::TextureFormat, view: &wgpu::TextureView) {
         let bind = self.level_bind(device, view, &self.dummy);

@@ -90,7 +90,9 @@ struct Blit {
 impl Blit {
     fn new(device: &wgpu::Device, format: wgpu::TextureFormat) -> Self {
         let cache = super::pipelines::cache::for_device(device);
-        let base = cache.as_ref().and_then(|c| c.get_damage_blit_base()).unwrap_or_else(|| {
+        let mut base_missing = false;
+        let mut base = cache.as_ref().and_then(|c| c.get_damage_blit_base()).unwrap_or_else(|| {
+            base_missing = true;
             let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
                 label: Some("damage blit source"),
                 entries: &[wgpu::BindGroupLayoutEntry {
@@ -104,20 +106,20 @@ impl Blit {
             let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
                 label: Some("damage blit"), bind_group_layouts: &[Some(&layout)], immediate_size: 0,
             });
-            let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-                label: Some("damage blit"), source: wgpu::ShaderSource::Wgsl(BLIT_WGSL.into()),
-            });
-            let base = super::pipelines::cache::DamageBlitBase { layout, pipeline_layout, module };
-            if let Some(c) = &cache { c.put_damage_blit_base(base.clone()); }
-            base
+            super::pipelines::cache::DamageBlitBase { layout, pipeline_layout, module: None }
         });
         let pipeline = cache.as_ref().and_then(|c| c.get_damage_blit(format)).unwrap_or_else(|| {
-            let p = super::pipelines::fullscreen::fullscreen_pipeline(device, super::pipelines::fullscreen::FullscreenPipeline::new(
-                "damage blit", &base.pipeline_layout, &base.module, &base.module, format,
-            ));
+            let m = base.module.get_or_insert_with(|| {
+                base_missing = false;
+                let m = device.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some("damage blit"), source: wgpu::ShaderSource::Wgsl(BLIT_WGSL.into()) });
+                if let Some(c) = &cache { c.put_damage_blit_base(super::pipelines::cache::DamageBlitBase { layout: base.layout.clone(), pipeline_layout: base.pipeline_layout.clone(), module: Some(m.clone()) }); }
+                m
+            });
+            let p = super::pipelines::fullscreen::fullscreen_pipeline(device, super::pipelines::fullscreen::FullscreenPipeline::new("damage blit", &base.pipeline_layout, m, m, format));
             if let Some(c) = &cache { c.put_damage_blit(format, p.clone()); }
             p
         });
+        if base_missing && let Some(c) = &cache { c.put_damage_blit_base(base.clone()); }
         Self { layout: base.layout, pipeline, format }
     }
 
@@ -145,20 +147,16 @@ impl Clear {
     fn new(device: &wgpu::Device, format: wgpu::TextureFormat) -> Self {
         let cache = super::pipelines::cache::for_device(device);
         let pipeline = cache.as_ref().and_then(|c| c.get_damage_clear(format)).unwrap_or_else(|| {
-            let base = cache.as_ref().and_then(|c| c.get_damage_clear_base()).unwrap_or_else(|| {
-                let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-                    label: Some("damage clear transparent"), bind_group_layouts: &[], immediate_size: 0,
-                });
-                let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-                    label: Some("damage clear transparent"), source: wgpu::ShaderSource::Wgsl(CLEAR_WGSL.into()),
-                });
-                let base = super::pipelines::cache::DamageClearBase { pipeline_layout, module };
-                if let Some(c) = &cache { c.put_damage_clear_base(base.clone()); }
-                base
+            let mut base = cache.as_ref().and_then(|c| c.get_damage_clear_base()).unwrap_or_else(|| {
+                let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor { label: Some("damage clear transparent"), bind_group_layouts: &[], immediate_size: 0 });
+                super::pipelines::cache::DamageClearBase { pipeline_layout, module: None }
             });
-            let p = super::pipelines::fullscreen::fullscreen_pipeline(device, super::pipelines::fullscreen::FullscreenPipeline::new(
-                "damage clear transparent", &base.pipeline_layout, &base.module, &base.module, format,
-            ));
+            let m = base.module.get_or_insert_with(|| {
+                let m = device.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some("damage clear transparent"), source: wgpu::ShaderSource::Wgsl(CLEAR_WGSL.into()) });
+                if let Some(c) = &cache { c.put_damage_clear_base(super::pipelines::cache::DamageClearBase { pipeline_layout: base.pipeline_layout.clone(), module: Some(m.clone()) }); }
+                m
+            });
+            let p = super::pipelines::fullscreen::fullscreen_pipeline(device, super::pipelines::fullscreen::FullscreenPipeline::new("damage clear transparent", &base.pipeline_layout, m, m, format));
             if let Some(c) = &cache { c.put_damage_clear(format, p.clone()); }
             p
         });

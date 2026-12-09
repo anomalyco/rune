@@ -36,6 +36,18 @@ fn composite_from_wgsl(device: &wgpu::Device, wgsl: &str) -> crate::render::dxbc
     }))
 }
 
+fn make_composite_shaders(device: &wgpu::Device) -> (crate::render::dxbc::Shaders, bool) {
+    let wgsl = composite_wgsl();
+    #[cfg(target_os = "windows")]
+    let composite = crate::render::dxbc::backdrop_composite(device, &wgsl);
+    #[cfg(not(target_os = "windows"))]
+    let composite = None;
+    let precompiled = composite.is_some();
+    #[allow(clippy::unnecessary_literal_unwrap, reason = "off Windows there is no precompiled bytecode, so the option is a literal None")]
+    let composite = composite.unwrap_or_else(|| composite_from_wgsl(device, &wgsl));
+    (composite, precompiled)
+}
+
 /// Pre-compiled pipelines, layouts, shaders and sampler for [`super::BackdropBlur`], built
 /// off-thread without allocating any GPU textures, buffers or bind groups until the first blurred
 /// frame.
@@ -47,8 +59,11 @@ pub(in crate::render) struct WarmedBackdropBlur {
     pub(super) level_layout: wgpu::BindGroupLayout,
     pub(super) result_layout: wgpu::BindGroupLayout,
     composite_layout: wgpu::PipelineLayout,
-    /// The composite's stages: precompiled (`composite_precompiled`) or from WGSL.
-    composite: crate::render::dxbc::Shaders,
+    /// The composite's stages: precompiled (`composite_precompiled`) or from WGSL; cleared after
+    /// warmup or when a window rests (`give_back` releases device-cached shader modules while
+    /// keeping compiled `RenderPipeline`s warm) and recreated lazily only when an uncached
+    /// pipeline misses `DevicePipelineCache`.
+    composite: Option<crate::render::dxbc::Shaders>,
     #[cfg(target_os = "windows")]
     composite_precompiled: bool,
     pub(super) composites: Vec<(wgpu::TextureFormat, crate::render::pipelines::cache::BackdropCompositePipelines)>,
@@ -146,14 +161,7 @@ impl WarmedBackdropBlur {
             .as_ref()
             .and_then(|c| c.get_backdrop_composite_base(uber_key, precompiled_flag))
             .unwrap_or_else(|| {
-                let composite_wgsl = composite_wgsl();
-                #[cfg(target_os = "windows")]
-                let composite = crate::render::dxbc::backdrop_composite(device, &composite_wgsl);
-                #[cfg(not(target_os = "windows"))]
-                let composite = None;
-                let composite_precompiled = composite.is_some();
-                #[allow(clippy::unnecessary_literal_unwrap, reason = "off Windows there is no precompiled bytecode, so the option is a literal None")]
-                let composite = composite.unwrap_or_else(|| composite_from_wgsl(device, &composite_wgsl));
+                let (composite, composite_precompiled) = make_composite_shaders(device);
                 let composite_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
                     label: Some("backdrop blur composite"),
                     bind_group_layouts: &[Some(uber), Some(&base.result_layout)],
@@ -161,7 +169,7 @@ impl WarmedBackdropBlur {
                 });
                 let comp_base = cache::BackdropCompositeBase {
                     composite_layout,
-                    composite,
+                    composite: Some(composite),
                     composite_precompiled,
                 };
                 if let Some(c) = &device_cache {
@@ -185,6 +193,53 @@ impl WarmedBackdropBlur {
         }
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(in crate::render) fn drop_shader_module(&mut self) {
+        self.composite = None;
+    }
+
+    fn ensure_composite_shaders(
+        &mut self,
+        device: &wgpu::Device,
+        device_cache: Option<&crate::render::pipelines::cache::CacheHandle>,
+        precompiled_flag: bool,
+    ) {
+        if self.composite.is_some() { return; }
+        let cached_base = device_cache.and_then(|c| c.get_backdrop_composite_base(self.uber_key, precompiled_flag));
+        if let Some(base) = &cached_base
+            && let Some(shaders) = base.composite.clone()
+        {
+            self.composite = Some(shaders);
+            #[cfg(target_os = "windows")]
+            { self.composite_precompiled = base.composite_precompiled; }
+            return;
+        }
+        #[cfg(target_os = "windows")]
+        let (shaders, precompiled) = if self.composite_precompiled && cached_base.as_ref().is_none_or(|b| b.composite_precompiled) {
+            make_composite_shaders(device)
+        } else {
+            (composite_from_wgsl(device, &composite_wgsl()), false)
+        };
+        #[cfg(not(target_os = "windows"))]
+        let (shaders, precompiled) = (composite_from_wgsl(device, &composite_wgsl()), false);
+        if let Some(c) = device_cache {
+            c.put_backdrop_composite_base(
+                self.uber_key,
+                precompiled_flag,
+                crate::render::pipelines::cache::BackdropCompositeBase {
+                    composite_layout: self.composite_layout.clone(),
+                    composite: Some(shaders.clone()),
+                    composite_precompiled: precompiled,
+                },
+            );
+        }
+        self.composite = Some(shaders);
+        #[cfg(target_os = "windows")]
+        { self.composite_precompiled = precompiled; }
+        #[cfg(not(target_os = "windows"))]
+        let _ = precompiled;
+    }
+
     pub(in crate::render) fn ensure_composite(&mut self, device: &wgpu::Device, format: wgpu::TextureFormat) {
         if self.composites.iter().any(|(f, _)| *f == format) { return; }
         let device_cache = crate::render::pipelines::cache::for_device(device);
@@ -196,6 +251,7 @@ impl WarmedBackdropBlur {
             self.composites.push((format, cached));
             return;
         }
+        self.ensure_composite_shaders(device, device_cache.as_ref(), precompiled_flag);
         let composite_layout = &self.composite_layout;
         let make_one = |shaders: &crate::render::dxbc::Shaders, label: &'static str, blend: wgpu::BlendState| {
             crate::render::pipelines::fullscreen::fullscreen_pipeline(
@@ -214,17 +270,30 @@ impl WarmedBackdropBlur {
         };
         #[cfg(target_os = "windows")]
         if self.composite_precompiled {
-            if let Some(pipelines) = crate::render::dxbc::checked(device, "backdrop blur composite", "compiling WGSL", || make(&self.composite)) {
+            let shaders = self.composite.as_ref().expect("composite shaders ensured");
+            if let Some(pipelines) = crate::render::dxbc::checked(device, "backdrop blur composite", "compiling WGSL", || make(shaders)) {
                 if let Some(c) = &device_cache {
                     c.put_backdrop_composite_pipeline(self.uber_key, format, precompiled_flag, pipelines.clone());
                 }
                 self.composites.push((format, pipelines));
                 return;
             }
-            self.composite = composite_from_wgsl(device, &composite_wgsl());
+            let wgsl = composite_from_wgsl(device, &composite_wgsl());
+            if let Some(c) = &device_cache {
+                c.put_backdrop_composite_base(
+                    self.uber_key,
+                    precompiled_flag,
+                    crate::render::pipelines::cache::BackdropCompositeBase {
+                        composite_layout: self.composite_layout.clone(),
+                        composite: Some(wgsl.clone()),
+                        composite_precompiled: false,
+                    },
+                );
+            }
+            self.composite = Some(wgsl);
             self.composite_precompiled = false;
         }
-        let pipelines = make(&self.composite);
+        let pipelines = make(self.composite.as_ref().expect("composite shaders ensured"));
         if let Some(c) = &device_cache {
             c.put_backdrop_composite_pipeline(self.uber_key, format, precompiled_flag, pipelines.clone());
         }

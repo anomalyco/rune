@@ -72,8 +72,9 @@ fn two_renderers_on_same_gpu_share_uber_shaders_layouts_and_pipelines() {
     );
 
     assert_eq!(r1.pipeline, r2.pipeline, "renderers on one device share the uber pipeline");
-    assert_eq!(r1.shader.vertex, r2.shader.vertex, "renderers share uber vertex module");
-    assert_eq!(r1.shader.fragment, r2.shader.fragment, "renderers share uber fragment module");
+    let (s1, s2) = (r1.shader.as_ref().expect("r1 shader resident"), r2.shader.as_ref().expect("r2 shader resident"));
+    assert_eq!(s1.vertex, s2.vertex, "renderers share uber vertex module");
+    assert_eq!(s1.fragment, s2.fragment, "renderers share uber fragment module");
     assert_eq!(r1.bind_layout, r2.bind_layout, "renderers share uber bind group layout");
     assert_eq!(r1.layout, r2.layout, "renderers share uber pipeline layout");
     assert_ne!(r1.globals, r2.globals, "mutable uniform buffers remain per-Renderer");
@@ -96,7 +97,7 @@ fn classic_renderers_share_pipelines_and_shaders() {
     let c1 = Renderer::new_classic(&gpu.device, OFFSCREEN_FORMAT);
     let c2 = Renderer::new_classic(&gpu.device, OFFSCREEN_FORMAT);
     assert_eq!(c1.pipeline, c2.pipeline);
-    assert_eq!(c1.shader.vertex, c2.shader.vertex);
+    assert_eq!(c1.shader.as_ref().expect("c1 shader").vertex, c2.shader.as_ref().expect("c2 shader").vertex);
     assert_eq!(c1.bind_layout, c2.bind_layout);
 }
 
@@ -331,7 +332,11 @@ fn without_cache_isolates_throwaway_renderer_and_restores_on_nested_or_unwind() 
     // The real renderer built afterwards builds real pipelines and populates the cache.
     let real1 = Renderer::new(&gpu.device, format);
     assert_ne!(real1.pipeline, warm.pipeline, "real renderer must not adopt the bypassed warm pipeline");
-    assert_ne!(real1.shader.vertex, warm.shader.vertex, "real renderer must not adopt the bypassed shader");
+    assert_ne!(
+        real1.shader.as_ref().expect("real1 shader").vertex,
+        warm.shader.as_ref().expect("warm shader").vertex,
+        "real renderer must not adopt the bypassed shader",
+    );
     assert!(cache.total_entries() > 0, "real renderer must populate the device cache");
 
     // Subsequent real renderers (e.g. shared-device web islands) reuse the real cached pipeline.
@@ -408,7 +413,7 @@ fn deferred_windfoil_fallback_leaves_cache_clean_and_marks_unavailable() {
         "unverified Windfoil fill pipeline must not be cached",
     );
     let rejected_pipeline = unverified_windfoil.pipeline.clone();
-    let rejected_vertex = unverified_windfoil.shader.vertex.clone();
+    let rejected_vertex = unverified_windfoil.shader.as_ref().expect("unverified shader").vertex.clone();
     drop(unverified_windfoil);
 
     // Simulate `GlLinkEffect::BuildClassic`: bypass cache for deferred Classic and mark Windfoil
@@ -437,14 +442,14 @@ fn deferred_windfoil_fallback_leaves_cache_clean_and_marks_unavailable() {
     atlas.outlines = OutlineStore::from_texels(vec![[0; 4]; WIDTH as usize]);
     assert!(atlas.outlines.has_records());
     let classic_pipeline = fallback.pipeline.clone();
-    let classic_vertex = fallback.shader.vertex.clone();
+    let classic_vertex = fallback.shader.as_ref().expect("classic shader").vertex.clone();
     fallback.prepare(&gpu.device, &gpu.queue, &mut atlas, &[], (32, 32));
     assert_eq!(fallback.uber_shader(), "unavailable");
     assert!(fallback.uber.outlines().is_none());
     assert_eq!(fallback.pipeline, classic_pipeline);
-    assert_eq!(fallback.shader.vertex, classic_vertex);
+    assert_eq!(fallback.shader.as_ref().expect("classic shader").vertex, classic_vertex);
     assert_ne!(fallback.pipeline, rejected_pipeline);
-    assert_ne!(fallback.shader.vertex, rejected_vertex);
+    assert_ne!(fallback.shader.as_ref().expect("classic shader").vertex, rejected_vertex);
     assert_eq!(atlas.outlines.support(), Support::Unavailable);
     assert!(
         cache.get_uber(windfoil_key).is_none(),
@@ -460,7 +465,88 @@ fn deferred_windfoil_fallback_leaves_cache_clean_and_marks_unavailable() {
     fallback.prepare(&gpu.device, &gpu.queue, &mut atlas, &[], (32, 32));
     assert_eq!(fallback.uber_shader(), "unavailable");
     assert_eq!(fallback.pipeline, classic_pipeline);
-    assert_eq!(fallback.shader.vertex, classic_vertex);
+    assert_eq!(fallback.shader.as_ref().expect("classic shader").vertex, classic_vertex);
     assert_ne!(fallback.pipeline, cached_windfoil.pipeline);
     assert_eq!(atlas.outlines.support(), Support::Unavailable);
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn drop_shader_modules_clears_modules_keeps_pipelines_and_rebuilds_lazily() {
+    let Some(gpu) = Gpu::test_headless() else { return };
+    let mut r1 = Renderer::new(&gpu.device, OFFSCREEN_FORMAT);
+    let mut atlas = crate::text::TextSystem::default().atlas;
+    let target = Offscreen::new(&gpu.device, 32, 32);
+    let rects = [rect([2.0, 2.0, 12.0, 12.0], [1.0, 0.5, 0.2, 1.0])];
+    for _ in 0..2 {
+        r1.prepare(&gpu.device, &gpu.queue, &mut atlas, &rects, (32, 32));
+        r1.arm_damage(&gpu.device, &gpu.queue, &[[2, 2, 12, 12]], [0.0; 4], (32, 32), OFFSCREEN_FORMAT, false);
+        let mut enc = gpu.device.create_command_encoder(&Default::default());
+        r1.draw(&mut enc, &target.view, [0.0; 4]);
+        r1.submit(&gpu.queue, enc);
+    }
+    r1.wait_pinned();
+    let precompiled = super::pass_precompiled();
+    let _alpha1 = AlphaSurface::new(&gpu.device, OFFSCREEN_FORMAT, (8, 8));
+    let _csd1 = CsdCorners::new(&gpu.device, OFFSCREEN_FORMAT);
+    let mut bb1 = backdrop_blur::WarmedBackdropBlur::new(&gpu.device, &r1.bind_layout, r1.uber_key, r1.layer_format());
+    bb1.ensure_composite(&gpu.device, OFFSCREEN_FORMAT);
+
+    let cache = for_device(&gpu.device).expect("live cache");
+    assert!(r1.shader.is_some());
+    assert!(cache.get_uber(r1.uber_key).and_then(|u| u.shader).is_some());
+    assert!(cache.get_backdrop_composite_base(r1.uber_key, precompiled).and_then(|b| b.composite).is_some());
+    assert!(cache.get_surface_alpha_base(precompiled).and_then(|b| b.shaders).is_some());
+    assert!(cache.get_damage_blit_base().and_then(|b| b.module).is_some());
+    assert!(cache.get_damage_clear_base().and_then(|b| b.module).is_some());
+    assert!(cache.get_csd_corners_shader().is_some());
+
+    // Simulate idle rest: clear retained ShaderModules on the renderer and device cache.
+    r1.give_back(false, &mut atlas.resident_caches, &crate::pixels::ImageAtlas::default());
+    assert!(r1.shader.is_none(), "give_back must release Renderer::shader");
+    assert!(cache.get_uber(r1.uber_key).expect("uber base kept").shader.is_none());
+    assert!(cache.get_backdrop_composite_base(r1.uber_key, precompiled).expect("composite base kept").composite.is_none());
+    assert!(cache.get_surface_alpha_base(precompiled).expect("alpha base kept").shaders.is_none());
+    assert!(cache.get_damage_blit_base().expect("damage blit base kept").module.is_none());
+    assert!(cache.get_damage_clear_base().expect("damage clear base kept").module.is_none());
+    assert!(cache.get_csd_corners_shader().is_none());
+    assert!(cache.get_lcd_shader(false).is_none() && cache.get_lcd_shader(true).is_none());
+
+    // Compiled RenderPipelines stay cached and serve new instances with zero shader compiles.
+    #[cfg(feature = "test-gpu-counters")]
+    let after_drop = hal_counters(&gpu.device);
+    let mut r2 = Renderer::new(&gpu.device, OFFSCREEN_FORMAT);
+    r2.wait_pinned();
+    let _alpha2 = AlphaSurface::new(&gpu.device, OFFSCREEN_FORMAT, (8, 8));
+    let _csd2 = CsdCorners::new(&gpu.device, OFFSCREEN_FORMAT);
+    let mut bb2 = backdrop_blur::WarmedBackdropBlur::new(&gpu.device, &r2.bind_layout, r2.uber_key, r2.layer_format());
+    bb2.ensure_composite(&gpu.device, OFFSCREEN_FORMAT);
+    #[cfg(feature = "test-gpu-counters")]
+    assert_eq!(
+        hal_counters(&gpu.device),
+        after_drop,
+        "cached format hits after drop_shader_modules must allocate zero shaders or pipelines",
+    );
+    assert_eq!(r1.pipeline, r2.pipeline);
+    assert!(r2.shader.is_none(), "cache hit after rest must not recreate uber shader");
+    assert!(cache.get_uber(r1.uber_key).expect("uber base kept").shader.is_none());
+
+    // A brand-new uncached TextureFormat lazily recreates modules and renders cleanly.
+    r1.set_format(&gpu.device, OFFSCREEN_FORMAT_LINEAR);
+    r1.wait_pinned();
+    bb2.ensure_composite(&gpu.device, OFFSCREEN_FORMAT_LINEAR);
+    let _alpha_lin = AlphaSurface::new(&gpu.device, OFFSCREEN_FORMAT_LINEAR, (8, 8));
+    let _csd_lin = CsdCorners::new(&gpu.device, OFFSCREEN_FORMAT_LINEAR);
+    assert!(r1.shader.is_some(), "new uncached format lazily refills Renderer::shader");
+    assert!(cache.get_uber(r1.uber_key).and_then(|u| u.shader).is_some());
+    assert!(cache.get_backdrop_composite_base(r1.uber_key, precompiled).and_then(|b| b.composite).is_some());
+    assert!(cache.get_surface_alpha_base(precompiled).and_then(|b| b.shaders).is_some());
+    assert!(cache.get_csd_corners_shader().is_some());
+    let _ = bb1;
+    drop(bb2);
+
+    let target_lin = Offscreen::with_format(&gpu.device, 16, 16, OFFSCREEN_FORMAT_LINEAR);
+    let px = render_one(&gpu, &mut r1, &target_lin, &[rect([0.0, 0.0, 16.0, 16.0], [0.0, 1.0, 0.0, 1.0])]);
+    let center = (8 * 16 + 8) * 4;
+    assert_eq!(&px[center..center + 4], &[0, 255, 0, 255]);
 }
