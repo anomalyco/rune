@@ -1,0 +1,1 @@
+- Fixed Windows `CF_DIBV5` (`BI_BITFIELDS`) clipboard decoding in `resolve_dib_pixel_offset` rejecting packed 12-byte pixel payloads whose pixels match the three RGB channel masks when followed by a trailing embedded or linked ICC profile (Fixes #4950).

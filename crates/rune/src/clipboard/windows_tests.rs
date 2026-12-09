@@ -146,6 +146,27 @@ fn unpack_dib_handles_v5_embedded_and_linked_icc_profiles() {
         trailing_packed.extend_from_slice(&profile);
         assert_eq!(unpack_dib(&trailing_packed), Some((3, 1, mask_like_rgba.clone())));
 
+        // Trailing Win32 GlobalSize rounding slack (< pixel_bytes) after the ICC profile must still
+        // decode the packed pixels before the profile instead of rejecting.
+        let mut trailing_packed_slack = trailing_packed.clone();
+        trailing_packed_slack.extend_from_slice(&[0xAA; 8]);
+        assert_eq!(unpack_dib(&trailing_packed_slack), Some((3, 1, mask_like_rgba.clone())));
+
+        // 1b. Packed 4x1 whose first 12 pixel bytes equal the RGB masks + trailing profile (+ slack).
+        let mut trailing_packed_4x1 = make_header(124, 4, -1, 32, BI_BITFIELDS);
+        write_bgra_masks(&mut trailing_packed_4x1, 40, 0xFF00_0000);
+        write_u32(&mut trailing_packed_4x1, 56, cs_type);
+        write_u32(&mut trailing_packed_4x1, 112, 124 + 16);
+        write_u32(&mut trailing_packed_4x1, 116, profile.len() as u32);
+        trailing_packed_4x1.extend_from_slice(&mask_like_bgra);
+        trailing_packed_4x1.extend_from_slice(&[40, 50, 60, 210]);
+        trailing_packed_4x1.extend_from_slice(&profile);
+        let mut expected_4x1 = mask_like_rgba.clone();
+        expected_4x1.extend_from_slice(&[60, 50, 40, 210]);
+        assert_eq!(unpack_dib(&trailing_packed_4x1), Some((4, 1, expected_4x1.clone())));
+        trailing_packed_4x1.extend_from_slice(&[0xBB; 16]);
+        assert_eq!(unpack_dib(&trailing_packed_4x1), Some((4, 1, expected_4x1)));
+
         // 2. GDI 12-byte duplicate masks + pixels + trailing profile.
         let mut trailing_gdi = make_header(124, 1, -1, 32, BI_BITFIELDS);
         write_bgra_masks(&mut trailing_gdi, 40, 0xFF00_0000);
@@ -178,6 +199,37 @@ fn unpack_dib_handles_v5_embedded_and_linked_icc_profiles() {
         leading_gdi.extend_from_slice(&profile);
         leading_gdi.extend_from_slice(&[44, 55, 66, 123]);
         assert_eq!(unpack_dib(&leading_gdi), Some((1, 1, vec![66, 55, 44, 123])));
+
+        // 4b. GDI 12-byte duplicate masks + leading profile + 3x1 pixels (12 bytes == dup size).
+        let mut leading_gdi_3x1 = make_header(124, 3, -1, 32, BI_BITFIELDS);
+        write_bgra_masks(&mut leading_gdi_3x1, 40, 0xFF00_0000);
+        write_u32(&mut leading_gdi_3x1, 56, cs_type);
+        write_u32(&mut leading_gdi_3x1, 112, 124 + 12);
+        write_u32(&mut leading_gdi_3x1, 116, profile.len() as u32);
+        leading_gdi_3x1.extend_from_slice(&dup);
+        leading_gdi_3x1.extend_from_slice(&profile);
+        leading_gdi_3x1.extend_from_slice(&[1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]);
+        assert_eq!(
+            unpack_dib(&leading_gdi_3x1),
+            Some((3, 1, vec![3, 2, 1, 4, 7, 6, 5, 8, 11, 10, 9, 12]))
+        );
+
+        // 5. Truncated GDI duplicate masks + leading profile must reject rather than decoding
+        //    duplicate mask bytes as pixels.
+        for (width, tail_bytes) in [(1i32, 0usize), (1, 2), (4, 8)] {
+            let mut trunc_gdi = make_header(124, width, -1, 32, BI_BITFIELDS);
+            write_bgra_masks(&mut trunc_gdi, 40, 0xFF00_0000);
+            write_u32(&mut trunc_gdi, 56, cs_type);
+            write_u32(&mut trunc_gdi, 112, 124 + 12);
+            write_u32(&mut trunc_gdi, 116, profile.len() as u32);
+            trunc_gdi.extend_from_slice(&dup);
+            trunc_gdi.extend_from_slice(&profile);
+            trunc_gdi.resize(trunc_gdi.len() + tail_bytes, 0xCC);
+            assert!(
+                unpack_dib(&trunc_gdi).is_none(),
+                "expected rejection for truncated GDI leading-profile {width}x1 (tail {tail_bytes})"
+            );
+        }
     }
 }
 
@@ -380,7 +432,9 @@ fn unpack_dib_rejects_malformed_truncated_and_overflowing_headers() {
     // Malformed / overflowing V5 ICC profile offsets.
     for (p_start, p_size, clr_used) in [
         (80u32, 16u32, 0u32),       // inside header
+        (123, 4, 0),                // 1 byte inside header
         (u32::MAX, 16, 0),          // offset + size overflow
+        (124, u32::MAX, 0),         // size overflow past end
         (124, 200, 0),              // past buffer end
         (124, 8, 2),                // overlaps palette (base = 132)
         (126, 4, 0),                // splits 4-byte pixel area with no room after

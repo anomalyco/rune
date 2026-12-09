@@ -264,7 +264,15 @@ fn resolve_dib_pixel_offset(raw: &[u8], header_size: usize, comp: u32, base: usi
         Some((p_start, _)) if p_start < base => None,
         Some((p_start, p_end)) => {
             if dup_masks && let Some(dup) = base.checked_add(12) {
-                if p_start == dup { return fits(p_end, raw.len()).then_some(p_end); }
+                if p_start == dup {
+                    return if fits(p_end, raw.len()) {
+                        Some(p_end)
+                    } else if pixel_bytes == 12 {
+                        Some(base)
+                    } else {
+                        None
+                    };
+                }
                 if fits(dup, p_start) { return Some(dup); }
             }
             if fits(base, p_start) { Some(base) } else { fits(p_end, raw.len()).then_some(p_end) }
