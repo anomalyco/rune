@@ -271,6 +271,19 @@ pub(in crate::runtime) fn shrink_set<K: Eq + std::hash::Hash, S: std::hash::Buil
     }
 }
 
+impl paint_state::PaintState {
+    /// Syncs `rune.runtime.paint` (`RuntimeCore.instances`/`marks` + `PaintKeep` swap arenas).
+    #[inline]
+    pub(in crate::runtime) fn sync_paint_gauge(&mut self, inst_cap: usize, marks_cap: usize) {
+        if procwatch::gauges_enabled() {
+            let bytes = inst_cap * size_of::<Instance>()
+                + marks_cap * size_of::<u32>()
+                + self.keep.retained_bytes();
+            self.paint_gauge.set(bytes);
+        }
+    }
+}
+
 impl types::TreeState {
     pub(super) fn rest(&mut self) {
         let live = self.nodes.len();
@@ -296,6 +309,7 @@ impl types::TreeState {
         }
         self.key_index.rest();
         self.lists.rest();
+        self.sync_nodes_gauge();
     }
 }
 
@@ -423,6 +437,7 @@ impl RuntimeCore {
         }
         self.scroll.rest();
         self.paint.rest(live_nodes, live_inst, idle_rest, &self.tree);
+        self.paint.sync_paint_gauge(self.instances.capacity(), self.marks.capacity());
         self.pointer.rest();
         self.edit.rest();
         self.frame.rest();

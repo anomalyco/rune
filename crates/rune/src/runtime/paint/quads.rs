@@ -247,6 +247,15 @@ fn translation_delta(
 /// Each still text piece's quads as it last drew them, keyed by `(NodeId, piece_index)` so a
 /// changing text drops its superseded quads immediately instead of holding every recent value
 /// until the 64-frame sweep. Bounded in entries and heap bytes with least-recently-used eviction.
+static TEXT_QUADS_GAUGE: procwatch::Gauge = procwatch::Gauge::heap("rune.runtime.text_quads");
+
+#[inline]
+fn spare_bytes(spare: &Option<SpareBufs>) -> usize {
+    spare.as_ref().map_or(0, |(si, sp)| {
+        si.capacity() * size_of::<GlyphQuad>() + sp.capacity() * size_of::<(u16, u32)>()
+    })
+}
+
 pub(in crate::runtime) struct TextQuads {
     entries: HashMap<Slot, Entry>,
     spare: Option<SpareBufs>,
@@ -255,6 +264,7 @@ pub(in crate::runtime) struct TextQuads {
     stamp: u64,
     max_entries: usize,
     max_bytes: usize,
+    gauge: procwatch::Lease,
 }
 
 impl TextQuads {
@@ -268,6 +278,22 @@ impl TextQuads {
             stamp: 0,
             max_entries: MAX_TEXT_QUAD_ENTRIES,
             max_bytes: MAX_TEXT_QUAD_BYTES,
+            gauge: procwatch::Lease::empty(&TEXT_QUADS_GAUGE),
+        }
+    }
+
+    /// Exact O(1) retained heap bytes: live entry payloads and table slots (`self.bytes`),
+    /// unused bucket slack in `entries`, and the recycled `spare` buffer pair.
+    #[inline]
+    fn retained_bytes(&self) -> usize {
+        let slack = self.entries.capacity().saturating_sub(self.entries.len()) * size_of::<(Slot, Entry)>();
+        self.bytes + slack + spare_bytes(&self.spare)
+    }
+
+    #[inline]
+    fn sync_gauge(&mut self) {
+        if procwatch::gauges_enabled() {
+            self.gauge.set(self.retained_bytes());
         }
     }
 
@@ -283,10 +309,7 @@ impl TextQuads {
         if cap_bytes == 0 || cap_bytes > MAX_SPARE_BYTES || cap_bytes > max_bytes {
             return;
         }
-        let replace = spare.as_ref().is_none_or(|(si, sp)| {
-            si.capacity() * size_of::<GlyphQuad>() + sp.capacity() * size_of::<(u16, u32)>() < cap_bytes
-        });
-        if replace {
+        if spare_bytes(spare) < cap_bytes {
             *spare = Some((instances, pages));
         }
     }
@@ -295,6 +318,7 @@ impl TextQuads {
     pub(super) fn begin_frame(&mut self) {
         self.frame += 1;
         if self.frame.is_multiple_of(PRUNE_FRAMES) && !self.entries.is_empty() {
+            let before = self.entries.len();
             let frame = self.frame;
             let bytes = &mut self.bytes;
             let spare = &mut self.spare;
@@ -307,6 +331,9 @@ impl TextQuads {
                 }
                 keep
             });
+            if self.entries.len() != before {
+                self.sync_gauge();
+            }
         }
     }
 
@@ -352,6 +379,7 @@ impl TextQuads {
         {
             self.bytes -= entry_bytes(old.instances.capacity(), old.pages.capacity());
             Self::stash_spare(&mut self.spare, self.max_bytes, old.instances, old.pages);
+            self.sync_gauge();
         }
     }
 
@@ -378,6 +406,7 @@ impl TextQuads {
                 if let Some(old) = self.entries.remove(&slot) {
                     Self::stash_spare(&mut self.spare, self.max_bytes, old.instances, old.pages);
                 }
+                self.sync_gauge();
                 return;
             }
             self.stamp += 1;
@@ -387,11 +416,13 @@ impl TextQuads {
             if self.bytes > self.max_bytes {
                 self.evict(newest);
             }
+            self.sync_gauge();
             return;
         }
         let (mut instances, mut pages) = self.spare.take().unwrap_or_default();
         let cost = fill_bufs(&mut instances, &mut pages, src_instances, src_pages);
         if cost > self.max_bytes {
+            self.sync_gauge();
             return;
         }
         self.stamp += 1;
@@ -404,6 +435,7 @@ impl TextQuads {
         if self.entries.len() > self.max_entries || self.bytes > self.max_bytes {
             self.evict(newest);
         }
+        self.sync_gauge();
     }
 
     /// Drops every cached quad entry and spare buffer, freeing their heap storage.
@@ -412,6 +444,7 @@ impl TextQuads {
         self.entries = HashMap::default();
         self.spare = None;
         self.bytes = 0;
+        self.sync_gauge();
     }
 
     /// Drops cached quads for unmounted nodes and shrinks the bucket table at rest.
@@ -429,6 +462,7 @@ impl TextQuads {
         if self.entries.capacity() > cap {
             self.entries.shrink_to(cap);
         }
+        self.sync_gauge();
     }
 
     fn evict(&mut self, keep_stamp: u64) {
@@ -474,6 +508,11 @@ impl TextQuads {
         if self.entries.len() > self.max_entries || self.bytes > self.max_bytes {
             self.evict(u64::MAX);
         }
+        self.sync_gauge();
+    }
+
+    pub(super) fn gauge_bytes(&self) -> usize {
+        self.gauge.bytes()
     }
 
     pub(super) fn instance_ptr_and_cap(&self, node: NodeId, piece: usize) -> Option<(*const GlyphQuad, usize)> {

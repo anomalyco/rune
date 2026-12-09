@@ -540,6 +540,15 @@ impl PaintKeep {
         shrink_clear(&mut self.verify_shift, nf);
         self.cycles.rest();
     }
+
+    /// O(1) retained heap bytes of `PaintKeep`'s primary instance, mark, record, and shift swap arenas.
+    #[inline]
+    pub(in crate::runtime) fn retained_bytes(&self) -> usize {
+        self.instances.capacity() * size_of::<Instance>()
+            + self.marks.capacity() * size_of::<u32>()
+            + (self.recs.capacity() + self.prev.capacity()) * size_of::<PaintRec>()
+            + (self.shift.capacity() + self.prev_shift.capacity()) * size_of::<shift::ShiftRec>()
+    }
 }
 
 impl RuntimeCore {

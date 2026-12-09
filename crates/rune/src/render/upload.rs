@@ -54,6 +54,7 @@ pub(super) struct Uploads {
     promoted: Vec<Instance>,
     /// Conservative front-to-back opaque-occluder map for skipping hidden draw subranges.
     pub(super) occlusion: occlude::Occlusion,
+    gauge: procwatch::Lease,
     #[cfg(test)]
     pub(super) globals_writes: u64,
     #[cfg(test)]
@@ -62,7 +63,8 @@ pub(super) struct Uploads {
 
 impl Default for Uploads {
     fn default() -> Uploads {
-        Uploads { staging: None, frame_writes: None, instances: Vec::new(), ui_instances_valid: false, batched: false, has_layers: false, viewport: AtomicU64::new(u64::MAX), srgb: None, lost: (0, 0), next: None, held_paint: None, patched: false, atlas_rect: Vec::new(), lists: Vec::new(), promoted: Vec::new(), occlusion: occlude::Occlusion::default(),
+        static UPLOADS_GAUGE: procwatch::Gauge = procwatch::Gauge::heap("rune.render.uploads");
+        Uploads { staging: None, frame_writes: None, instances: Vec::new(), ui_instances_valid: false, batched: false, has_layers: false, viewport: AtomicU64::new(u64::MAX), srgb: None, lost: (0, 0), next: None, held_paint: None, patched: false, atlas_rect: Vec::new(), lists: Vec::new(), promoted: Vec::new(), occlusion: occlude::Occlusion::default(), gauge: procwatch::Lease::empty(&UPLOADS_GAUGE),
             #[cfg(test)] globals_writes: 0, #[cfg(test)] batch_runs: 0 }
     }
 }
@@ -82,6 +84,15 @@ impl Uploads {
         self.staging.get_or_insert_with(|| Staging::new(device, queue)).clone()
     }
 
+    /// Syncs `rune.render.uploads` for `instances` + `lists` retained CPU shadow capacities.
+    #[inline]
+    fn sync_gauge(&mut self) {
+        if procwatch::gauges_enabled() {
+            let bytes = (self.instances.capacity() + self.lists.capacity()) * std::mem::size_of::<Instance>();
+            self.gauge.set(bytes);
+        }
+    }
+
     /// Frees the gathered glyph atlas rectangle and `prepare_lists` scratch (`Renderer::give_back(true)`).
     #[cfg(not(target_arch = "wasm32"))]
     pub(super) fn give_back_rect(&mut self) {
@@ -89,6 +100,7 @@ impl Uploads {
         self.lists = Vec::new();
         self.promoted = Vec::new();
         self.occlusion.give_back();
+        self.sync_gauge();
     }
     /// Shrinks excess instance-shadow capacity and releases empty `lists` scratch at visible rest (`give_back(false)`).
     #[cfg(not(target_arch = "wasm32"))]
@@ -97,9 +109,10 @@ impl Uploads {
         if self.instances.capacity() > target.saturating_mul(2) { self.instances.shrink_to(target); }
         if self.lists.is_empty() { self.lists = Vec::new(); }
         if self.promoted.is_empty() { self.promoted = Vec::new(); }
+        self.sync_gauge();
     }
     #[cfg(not(target_arch = "wasm32"))]
-    pub(super) fn give_back_instances(&mut self) { self.forget_instances(); self.instances = Vec::new(); }
+    pub(super) fn give_back_instances(&mut self) { self.forget_instances(); self.instances = Vec::new(); self.sync_gauge(); }
 
     /// Frees the staging chunks kept for reuse (`Renderer::give_back`).
     #[cfg(not(target_arch = "wasm32"))]
@@ -369,6 +382,7 @@ impl Renderer {
         self.uploads.invalidate_ui_baseline();
         all.clear();
         self.uploads.lists = all;
+        self.uploads.sync_gauge();
         ranges
     }
 
@@ -688,6 +702,7 @@ impl Renderer {
         }
         self.uploads.held_paint = next.map(|n| n.0);
         let (held, scratch) = (&mut self.uploads.instances, &mut self.uploads.promoted);
+        let prev_cap = held.capacity();
         let shared = instances.len().min(held.len());
         let mut rebatch = instances.len() != held.len();
         let mut changed = rebatch;
@@ -708,6 +723,7 @@ impl Renderer {
         if let Some(span) = open { rebatch |= Self::write_span(self.instances.buffer(), held, scratch, staging, instances, span); }
         self.uploads.batched &= !rebatch;
         if changed { self.uploads.occlusion.invalidate(); }
+        if self.uploads.instances.capacity() != prev_cap { self.uploads.sync_gauge(); }
         matched_ui
     }
 

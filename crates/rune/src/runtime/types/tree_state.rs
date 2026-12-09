@@ -87,6 +87,8 @@ pub(crate) struct TreeState {
     /// Compact per-commit input-routing node indices built during `refresh_node_flags`, so
     /// key/overlay/textbox/modal queries stay O(K) instead of scanning `0..nodes.len()`.
     pub(in crate::runtime) input_indices: InputIndices,
+    /// `rune.runtime.nodes` heap-breakdown lease (cold tail keeps hot fields inside `disp8`).
+    nodes_gauge: procwatch::Lease,
 }
 
 /// Compact ascending indices into `TreeState::nodes` collected once per commit/prune in
@@ -169,6 +171,7 @@ impl TreeState {
     // codegen unit instead of shifting partitioning and dropping inlining in the paint walk.
     #[inline]
     pub(in crate::runtime) fn new() -> Self {
+        static NODES_GAUGE: procwatch::Gauge = procwatch::Gauge::heap("rune.runtime.nodes");
         Self {
             nodes: Vec::new(),
             has_sticky: false,
@@ -220,6 +223,24 @@ impl TreeState {
             lists: Default::default(),
             versioned_shape_nodes: Vec::new(),
             input_indices: InputIndices::default(),
+            nodes_gauge: procwatch::Lease::empty(&NODES_GAUGE),
+        }
+    }
+
+    /// Retained heap bytes of the node arenas and id/path/key lookup tables (O(1), capacity-based).
+    #[inline]
+    pub(in crate::runtime) fn retained_bytes(&self) -> usize {
+        (self.nodes.capacity() + self.spare_nodes.capacity()) * size_of::<Node>()
+            + self.node_index.retained_bytes()
+            + self.path_ids.capacity() * size_of::<(String, NodeId)>()
+            + self.key_index.retained_bytes()
+    }
+
+    /// Syncs `rune.runtime.nodes` (exact on `trim_unused`/`rest`, commit-sampled otherwise).
+    #[inline]
+    pub(in crate::runtime) fn sync_nodes_gauge(&mut self) {
+        if procwatch::gauges_enabled() {
+            self.nodes_gauge.set(self.retained_bytes());
         }
     }
 
@@ -368,5 +389,15 @@ impl TreeState {
     #[inline]
     pub(in crate::runtime) fn direct_child_by_path(&self, parent: usize, end: usize, path: &str) -> Option<usize> {
         (parent + 1..end).find(|&j| self.nodes[j].parent == Some(parent) && self.nodes[j].path == path)
+    }
+}
+
+impl RuntimeCore {
+    /// Syncs commit-sampled `procwatch::Gauge::heap` arena leases (`layout`, `nodes`, `paint`).
+    #[inline]
+    pub(in crate::runtime) fn sync_arena_gauges(&mut self) {
+        self.commit.sync_layout_gauge();
+        self.tree.sync_nodes_gauge();
+        self.paint.sync_paint_gauge(self.instances.capacity(), self.marks.capacity());
     }
 }
