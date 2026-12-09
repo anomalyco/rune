@@ -207,7 +207,7 @@ impl NativeViewFocus {
                     self.pending = Some(ResponderCommand::Enter { view: next, dir, seq });
                 }
             }
-            (KeyboardOwner::Hosted { view: _, .. }, Some(next)) => {
+            (KeyboardOwner::Hosted { .. }, Some(next)) => {
                 // Focus moved directly from one hosted slot to another (including slot swap on
                 // the same element key/path).
                 let seq = self.next_seq();

@@ -60,6 +60,8 @@ pub(super) const CONTAINER_CLASS: &[u16] = &[
 pub(super) struct SlotWndState {
     pub(super) id: NativeViewId,
     pub(super) hit_enabled: Cell<bool>,
+    pub(super) clip_alive: Cell<bool>,
+    pub(super) container_alive: Cell<bool>,
     pub(super) inbox: RefCell<Option<Weak<FocusInbox>>>,
 }
 
@@ -68,6 +70,8 @@ impl SlotWndState {
         Rc::new(Self {
             id,
             hit_enabled: Cell::new(true),
+            clip_alive: Cell::new(true),
+            container_alive: Cell::new(true),
             inbox: RefCell::new(None),
         })
     }
@@ -93,9 +97,9 @@ pub(super) fn unregister_hwnd(hwnd: HWND) {
     if hwnd.is_null() {
         return;
     }
-    drop(SLOTS.try_with(|m| {
+    let _ = SLOTS.try_with(|m| {
         m.borrow_mut().remove(&(hwnd as usize));
-    }));
+    });
 }
 
 fn lookup_slot(hwnd: HWND) -> Option<Rc<SlotWndState>> {
@@ -148,9 +152,9 @@ impl ParkingWindow {
             return None;
         }
         let parking = Rc::new(Self { hwnd });
-        drop(PARKING.try_with(|slot| {
+        let _ = PARKING.try_with(|slot| {
             *slot.borrow_mut() = Rc::downgrade(&parking);
-        }));
+        });
         Some(parking)
     }
 
@@ -333,6 +337,9 @@ unsafe extern "system" fn clip_wndproc(
                 }
             }
             WM_NCDESTROY => {
+                if let Some(slot) = lookup_slot(hwnd) {
+                    slot.clip_alive.set(false);
+                }
                 unregister_hwnd(hwnd);
             }
             _ => {}
@@ -395,6 +402,9 @@ unsafe extern "system" fn container_wndproc(
                 }
             }
             WM_NCDESTROY => {
+                if let Some(slot) = lookup_slot(hwnd) {
+                    slot.container_alive.set(false);
+                }
                 unregister_hwnd(hwnd);
             }
             _ => {}

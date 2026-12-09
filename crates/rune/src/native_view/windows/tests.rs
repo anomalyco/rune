@@ -160,7 +160,7 @@ fn win32_backend_raii_lifecycle_clip_region_inert_and_zero_leaks() {
         el().size(300.0, 200.0).child(
             el().key("sc")
                 .size(160.0, 80.0)
-                .scroll(ScrollSpec::vertical())
+                .scroll(ScrollSpec::default())
                 .child(host),
         )
     }

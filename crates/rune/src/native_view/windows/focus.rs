@@ -40,14 +40,19 @@ const FOCUS_MSG_NAME: &[u16] = &[
     b'F' as u16, b'o' as u16, b'c' as u16, b'u' as u16, b's' as u16, 0,
 ];
 
+struct FocusHookEntry {
+    hook: HWINEVENTHOOK,
+    dispatch: Weak<WinDispatch>,
+}
+
 thread_local! {
     /// Set while Rune itself is executing a deferred `Enter` into a hosted container.
     static ENTERING: Cell<bool> = const { Cell::new(false) };
     /// Set while Rune itself is executing a deferred `Reclaim` back to its parent `HWND`.
     static RECLAIMING: Cell<bool> = const { Cell::new(false) };
-    /// Per-thread list of active `(parent_hwnd, Weak<WinDispatch>)` entries notified by
+    /// Per-thread list of active `(HWINEVENTHOOK, Weak<WinDispatch>)` entries notified by
     /// `EVENT_OBJECT_FOCUS` (`WINEVENT_OUTOFCONTEXT`).
-    static FOCUS_HOOKS: RefCell<Vec<(usize, Weak<WinDispatch>)>> = const { RefCell::new(Vec::new()) };
+    static FOCUS_HOOKS: RefCell<Vec<FocusHookEntry>> = const { RefCell::new(Vec::new()) };
 }
 
 /// RAII guard restoring a thread-local boolean flag even across early returns or panics.
@@ -225,6 +230,7 @@ pub(super) struct WinDispatch {
     pending: Cell<Option<ResponderCommand>>,
     armed: Cell<bool>,
     last_active_hosted: Cell<Option<NativeViewId>>,
+    subclass_installed: Cell<bool>,
 }
 
 impl WinDispatch {
@@ -236,6 +242,7 @@ impl WinDispatch {
             pending: Cell::new(None),
             armed: Cell::new(false),
             last_active_hosted: Cell::new(None),
+            subclass_installed: Cell::new(false),
         })
     }
 
@@ -321,6 +328,7 @@ impl WinDispatch {
                         .iter()
                         .find(|(id, _)| *id == target)
                         .and_then(|(_, w)| w.upgrade())
+                        .filter(|slot| slot.backend.is_backed())
                         .map(|slot| slot.backend.clip_hwnd())
                 });
                 let restored = reclaim_to_parent(parent, scope);
@@ -389,6 +397,7 @@ impl WinDispatch {
 /// `WM_KILLFOCUS`/`WM_SETFOCUS` handoff, and `WM_DESTROY` detach safety.
 pub(super) struct ParentHook {
     hwnd: HWND,
+    dispatch: Rc<WinDispatch>,
     raw: *const WinDispatch,
 }
 
@@ -398,8 +407,8 @@ impl ParentHook {
             return None;
         }
         let raw = Rc::into_raw(Rc::clone(dispatch));
-        // SAFETY: `raw` is reclaimed exactly once, either by `Drop` or `WM_NCDESTROY`, whichever
-        // succeeds in removing this subclass.
+        // SAFETY: `raw` is reclaimed exactly once, either by `Drop` or `WM_NCDESTROY`, gated on
+        // `dispatch.subclass_installed` so a destroyed/recycled `HWND` is never detached twice.
         if unsafe { SetWindowSubclass(hwnd, Some(parent_subclass_proc), SUBCLASS_ID, raw as usize) }
             == 0
         {
@@ -407,7 +416,8 @@ impl ParentHook {
             drop(unsafe { Rc::from_raw(raw) });
             return None;
         }
-        Some(Self { hwnd, raw })
+        dispatch.subclass_installed.set(true);
+        Some(Self { hwnd, dispatch: Rc::clone(dispatch), raw })
     }
 
     #[inline]
@@ -418,9 +428,10 @@ impl ParentHook {
 
 impl Drop for ParentHook {
     fn drop(&mut self) {
-        if is_live_hwnd(self.hwnd) {
-            // SAFETY: removes this subclass on the owning UI thread; if it was still installed,
-            // reclaims the exact `Rc` reference handed to `SetWindowSubclass`.
+        if self.dispatch.subclass_installed.replace(false) && is_live_hwnd(self.hwnd) {
+            // SAFETY: `subclass_installed` was still `true`, so `WM_NCDESTROY` has not run for
+            // this `HWND` (ruling out a recycled handle). Removing the subclass reclaims the exact
+            // `Rc` reference handed to `SetWindowSubclass`.
             unsafe {
                 if RemoveWindowSubclass(self.hwnd, Some(parent_subclass_proc), SUBCLASS_ID) != 0 {
                     drop(Rc::from_raw(self.raw));
@@ -444,13 +455,15 @@ unsafe extern "system" fn parent_subclass_proc(
         return unsafe { DefSubclassProc(hwnd, msg, wparam, lparam) };
     }
     if msg == WM_NCDESTROY {
-        // SAFETY: removes this subclass on window destruction; if still installed, reclaims the
-        // `Rc` reference installed by `ParentHook::attach`.
-        drop(catch_unwind(AssertUnwindSafe(|| unsafe {
-            if RemoveWindowSubclass(hwnd, Some(parent_subclass_proc), SUBCLASS_ID) != 0 {
+        // SAFETY: clears `subclass_installed` before `RemoveWindowSubclass` so `ParentHook::drop`
+        // can never detach a recycled `HWND`'s subclass or double-free `Rc<WinDispatch>`.
+        let _ = catch_unwind(AssertUnwindSafe(|| unsafe {
+            if (*ptr).subclass_installed.replace(false)
+                && RemoveWindowSubclass(hwnd, Some(parent_subclass_proc), SUBCLASS_ID) != 0
+            {
                 drop(Rc::from_raw(ptr));
             }
-        })));
+        }));
         // SAFETY: forwards `WM_NCDESTROY` down the subclass chain.
         return unsafe { DefSubclassProc(hwnd, msg, wparam, lparam) };
     }
@@ -515,18 +528,11 @@ unsafe extern "system" fn parent_subclass_proc(
 /// Thread-scoped `EVENT_OBJECT_FOCUS` WinEvent hook catching direct clicks into hosted child
 /// `HWND`s even when focus moves between two hosted slots or from another application.
 pub(super) struct FocusHook {
-    parent_key: usize,
     hook: HWINEVENTHOOK,
 }
 
 impl FocusHook {
-    pub(super) fn attach(parent: HWND, dispatch: &Rc<WinDispatch>) -> Option<Self> {
-        let parent_key = parent as usize;
-        FOCUS_HOOKS.with(|list| {
-            let mut list = list.borrow_mut();
-            list.retain(|(k, w)| *k != parent_key && w.strong_count() > 0);
-            list.push((parent_key, Rc::downgrade(dispatch)));
-        });
+    pub(super) fn attach(dispatch: &Rc<WinDispatch>) -> Option<Self> {
         // SAFETY: installs a thread-local `WINEVENT_OUTOFCONTEXT` hook scoped strictly to our own
         // process and UI thread; `Drop` removes it via `UnhookWinEvent`.
         let hook = unsafe {
@@ -541,25 +547,27 @@ impl FocusHook {
             )
         };
         if hook.is_null() {
-            drop(FOCUS_HOOKS.try_with(|list| {
-                list.borrow_mut().retain(|(k, _)| *k != parent_key);
-            }));
             return None;
         }
-        Some(Self { parent_key, hook })
+        FOCUS_HOOKS.with(|list| {
+            let mut list = list.borrow_mut();
+            list.retain(|entry| entry.hook != hook && entry.dispatch.strong_count() > 0);
+            list.push(FocusHookEntry { hook, dispatch: Rc::downgrade(dispatch) });
+        });
+        Some(Self { hook })
     }
 }
 
 impl Drop for FocusHook {
     fn drop(&mut self) {
-        let key = self.parent_key;
-        drop(FOCUS_HOOKS.try_with(|list| {
-            list.borrow_mut().retain(|(k, _)| *k != key);
-        }));
-        if !self.hook.is_null() {
-            // SAFETY: `self.hook` is a valid handle returned by `SetWinEventHook` on this thread.
+        let hook = self.hook;
+        let _ = FOCUS_HOOKS.try_with(|list| {
+            list.borrow_mut().retain(|entry| entry.hook != hook);
+        });
+        if !hook.is_null() {
+            // SAFETY: `hook` is a valid handle returned by `SetWinEventHook` on this thread.
             unsafe {
-                UnhookWinEvent(self.hook);
+                UnhookWinEvent(hook);
             }
             self.hook = ptr::null_mut();
         }
@@ -567,7 +575,7 @@ impl Drop for FocusHook {
 }
 
 unsafe extern "system" fn win_event_focus_proc(
-    _hook: HWINEVENTHOOK,
+    hook: HWINEVENTHOOK,
     event: u32,
     hwnd: HWND,
     id_object: i32,
@@ -582,16 +590,19 @@ unsafe extern "system" fn win_event_focus_proc(
     {
         return;
     }
-    drop(catch_unwind(AssertUnwindSafe(|| {
-        let dispatchers: Vec<Rc<WinDispatch>> = FOCUS_HOOKS
+    let _ = catch_unwind(AssertUnwindSafe(|| {
+        let dispatch = FOCUS_HOOKS
             .try_with(|list| {
                 let mut list = list.borrow_mut();
-                list.retain(|(_, w)| w.strong_count() > 0);
-                list.iter().filter_map(|(_, w)| w.upgrade()).collect()
+                list.retain(|entry| entry.dispatch.strong_count() > 0);
+                list.iter()
+                    .find(|entry| entry.hook == hook)
+                    .and_then(|entry| entry.dispatch.upgrade())
             })
-            .unwrap_or_default();
-        for dispatch in dispatchers {
+            .ok()
+            .flatten();
+        if let Some(dispatch) = dispatch {
             dispatch.note_focus_changed(hwnd);
         }
-    })));
+    }));
 }

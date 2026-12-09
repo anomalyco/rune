@@ -147,10 +147,11 @@ mod host {
                 self.dispatch.set_parent(parent);
             }
             if self.parent_hook.as_ref().is_none_or(|h| h.hwnd() != parent) {
+                self.parent_hook = None;
                 self.parent_hook = ParentHook::attach(parent, &self.dispatch);
             }
             if self.focus_hook.is_none() {
-                self.focus_hook = FocusHook::attach(parent, &self.dispatch);
+                self.focus_hook = FocusHook::attach(&self.dispatch);
             }
         }
 

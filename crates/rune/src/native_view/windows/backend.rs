@@ -146,6 +146,8 @@ impl Backend {
     }
 
     fn unbacked(owner_thread: u32, hinstance: HMODULE, state: Rc<SlotWndState>) -> Self {
+        state.clip_alive.set(false);
+        state.container_alive.set(false);
         Self {
             alive: Cell::new(false),
             owner_thread,
@@ -162,6 +164,8 @@ impl Backend {
     #[inline]
     pub(crate) fn is_backed(&self) -> bool {
         self.alive.get()
+            && self.state.clip_alive.get()
+            && self.state.container_alive.get()
             && current_thread_id() == self.owner_thread
             && is_live_hwnd(self.clip_hwnd)
             && is_live_hwnd(self.container_hwnd)
@@ -392,23 +396,29 @@ impl Drop for Backend {
         self.alive.set(false);
         *self.state.inbox.borrow_mut() = None;
         self.attached_parent.set(None);
-        unregister_hwnd(self.container_hwnd);
-        unregister_hwnd(self.clip_hwnd);
         if current_thread_id() == self.owner_thread {
-            if is_live_hwnd(self.clip_hwnd) {
-                // SAFETY: `clip_hwnd` is owned by the current thread; destroying it also destroys
-                // its child `container_hwnd` cleanly before `self.parking` drops.
+            if self.state.clip_alive.get() && is_live_hwnd(self.clip_hwnd) {
+                // SAFETY: `clip_alive` confirms `clip_hwnd` has not received `WM_NCDESTROY`
+                // (ruling out a recycled handle); destroying it also destroys its child
+                // `container_hwnd` cleanly before `self.parking` drops.
                 unsafe {
                     DestroyWindow(self.clip_hwnd);
                 }
             }
-            if is_live_hwnd(self.container_hwnd) {
-                // SAFETY: fallback cleanup if `container_hwnd` was somehow reparented out of
-                // `clip_hwnd` before drop.
+            if self.state.container_alive.get() && is_live_hwnd(self.container_hwnd) {
+                // SAFETY: `container_alive` confirms `container_hwnd` is still our live child
+                // window (e.g. if reparented out of `clip_hwnd` before drop), never a recycled
+                // handle.
                 unsafe {
                     DestroyWindow(self.container_hwnd);
                 }
             }
+        }
+        if self.state.container_alive.replace(false) {
+            unregister_hwnd(self.container_hwnd);
+        }
+        if self.state.clip_alive.replace(false) {
+            unregister_hwnd(self.clip_hwnd);
         }
         self.clip_hwnd = ptr::null_mut();
         self.container_hwnd = ptr::null_mut();

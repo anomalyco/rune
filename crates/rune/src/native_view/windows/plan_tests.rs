@@ -116,7 +116,7 @@ fn visibility_modal_unmount_and_inert_state_transitions() {
         if s.modal_open {
             root = root.child(
                 el().key("modal")
-                    .modal()
+                    .modal(true, |_: &mut State| {})
                     .size(200.0, 120.0)
                     .child(el().key("inside").size(80.0, 40.0).native_view(&s.modal_slot)),
             );
