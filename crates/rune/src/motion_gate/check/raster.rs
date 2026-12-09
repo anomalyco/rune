@@ -113,6 +113,9 @@ fn draws(q: &Instance, apron: bool) -> Vec<Draw> {
             let t = (q.params[3] % 2.0 - q.params[0] % 2.0).abs().clamp(0.0, 1.0);
             out.push(solid(lerp(q.fill, q.border, 0.5), t));
         }
+        Some(Kind::Dashed) if q.uv[3] > 0.5 => {
+            out.push(solid(q.fill, 0.5));
+        }
         Some(Kind::Dashed) => {
             out.push(Draw { bottom: Some(q.border), ..ring(q.fill, q.params[0], 0.5) });
         }

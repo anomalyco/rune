@@ -738,22 +738,49 @@ pub(in crate::runtime) fn box_reaches_clip(r: [f32; 4], clip: [f32; 4], vp: [f32
 /// (Linear light: #FF3B30 on macOS, #FF0000 elsewhere.)
 pub(in crate::runtime) const SPELLING: Color = if cfg!(target_os = "macos") { Color { r: 1.0, g: 0.0437, b: 0.0296, a: 1.0 } } else { Color { r: 1.0, g: 0.0, b: 0.0, a: 1.0 } };
 
+/// One analytic 1-quad styled text-decoration line (`KIND_DASHED`, `uv.w > 0.5`).
+pub(in crate::runtime) fn deco_line_inst(
+    rect: [f32; 4],
+    fill: [f32; 4],
+    pat: crate::text::DecoPattern,
+    clip: [f32; 4],
+    fade: [f32; 4],
+) -> Instance {
+    Instance {
+        rect,
+        radii: [0.0; 4],
+        fill,
+        border: [0.0; 4],
+        params: [pat.thickness, KIND_DASHED, 0.0, 1.0],
+        uv: [pat.period, pat.aux, pat.phase, pat.mode],
+        clip,
+        fade: crate::render::pack_fade(fade, clip, clip),
+    }
+}
+
 /// The spelling marker from device x `x0` to `x1`, its top at `y`, `k` device px a point: on
 /// macOS 3 pt dots every 4 pt, elsewhere Chromium's 1 pt line waving 2 pt down and back every 6 pt.
+/// Emits a single analytic SDF `KIND_DASHED` quad per word segment.
 #[allow(clippy::too_many_arguments)]
 pub(in crate::runtime) fn push_spelling_marker(out: &mut Vec<Instance>, x0: f32, x1: f32, y: f32, k: f32, color: [f32; 4], clip: [f32; 4], fade: [f32; 4]) {
+    if x1 <= x0 || k <= 0.0 {
+        return;
+    }
     if cfg!(target_os = "macos") {
         let (d, step) = (3.0 * k, 4.0 * k);
         let count = ((x1 - x0 - d) / step).floor().max(0.0) as usize + 1;
-        let x = x0 + ((x1 - x0) - (count - 1) as f32 * step - d) / 2.0;
-        out.extend((0..count).map(|n| rect_inst([x + n as f32 * step, y, d, d], color, d / 2.0, clip, fade)));
+        let span = (count - 1) as f32 * step + d;
+        let x = x0 + ((x1 - x0) - span) * 0.5;
+        let pat = crate::text::DecoPattern { mode: crate::text::DecoPattern::DOTTED, thickness: d, period: step, aux: 0.0, phase: (step - d) * 0.5 };
+        out.push(deco_line_inst([x, y, span, d], color, pat, clip, fade));
         return;
     }
-    const WAVE: [f32; 6] = [0.0, 1.0, 2.0, 2.0, 1.0, 0.0];
     let t = k.max(1.0).round();
     let start = x0.round();
-    out.extend((0..(x1.round() - start).max(0.0) as usize).map(|n| {
-        let wave = WAVE[(n as f32 / k) as usize % WAVE.len()];
-        rect_inst([start + n as f32, (y + wave * k).round(), 1.0, t], color, 0.0, clip, fade)
-    }));
+    let w = (x1.round() - start).max(0.0);
+    if w <= 0.0 {
+        return;
+    }
+    let pat = crate::text::DecoPattern { mode: crate::text::DecoPattern::WAVY, thickness: t, period: (6.0 * k).max(1.0), aux: k, phase: 0.0 };
+    out.push(deco_line_inst([start, y.round(), w, 2.0 * k + t], color, pat, clip, fade));
 }

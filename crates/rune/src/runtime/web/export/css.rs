@@ -447,7 +447,7 @@ pub(super) fn text_html(spec: &TextSpec, input: Option<&crate::el::InputSpec>) -
     for s in &spec.spans { cuts.extend([s.start as usize, s.end as usize]); }
     for &(s, e) in &spec.cold.no_wrap_ranges { cuts.extend([s as usize, e as usize]); }
     for &(s, e, _) in &spec.cold.case_ranges { cuts.extend([s as usize, e as usize]); }
-    for s in &spec.cold.span_styles { cuts.extend([s.start() as usize, s.end() as usize]); }
+    for s in &spec.cold.span_styles { cuts.extend([s.start() as usize, s.end() as usize]); } super::deco::push_cuts(&mut cuts, spec);
     for (k, l) in spec.cold.links.iter().enumerate() {
         if hrefs[k].is_some() { cuts.extend([l.start as usize, l.end as usize]); }
     }
@@ -494,15 +494,15 @@ pub(super) fn text_html(spec: &TextSpec, input: Option<&crate::el::InputSpec>) -
             style.push_str(tt);
             style.push(';');
         }
-        if let Some(s) = spec.spans.iter().rev().find(|s| (s.start as usize) <= a && b <= s.end as usize) {
+        let mut span_ul = None; if let Some(s) = spec.spans.iter().rev().find(|s| (s.start as usize) <= a && b <= s.end as usize) {
             if let Some(w) = s.weight { write!(style, "font-weight:{};", num(w)).ok(); }
             if s.mono { style.push_str("font-family:var(--rune-mono);"); }
             if let Some(z) = s.size { write!(style, "font-size:{};", px(z)).ok(); }
             if let Some(c) = s.color { write!(style, "color:{};", color(c)).ok(); }
             if let Some(c) = s.bg { write!(style, "background:{};border-radius:3px;padding:0 {};", color(c), px(s.bg_pad)).ok(); }
-            if let Some(c) = s.underline { write!(style, "text-decoration:underline {};", color(c)).ok(); }
             if s.italic { style.push_str("font-style:italic;"); }
-        }
+            span_ul = s.underline;
+        } super::deco::write_text_decorations(&mut style, spec, a, b, span_ul);
         let mut span_fam: Option<&crate::text::SpanFamily> = None;
         let mut span_feats: Vec<([u8; 4], u16)> = Vec::new();
         let mut span_baseline: Option<f32> = None;

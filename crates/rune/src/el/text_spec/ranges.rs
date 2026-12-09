@@ -400,6 +400,7 @@ impl TextCold {
         r.double_strikes.clear();
         r.double_underlines.clear();
         r.overlines.clear();
+        r.text_decorations.clear();
         r.span_boxes.clear();
         r.no_wrap_ranges.clear();
         r.case_ranges.clear();
@@ -463,6 +464,9 @@ impl TextSpec {
             }
             for r in &mut cold.overlines {
                 (r.0, r.1) = map_range(r.0, r.1);
+            }
+            for d in &mut cold.text_decorations {
+                (d.start, d.end) = map_range(d.start, d.end);
             }
             for b in &mut cold.span_boxes {
                 (b.start, b.end) = map_range(b.start, b.end);

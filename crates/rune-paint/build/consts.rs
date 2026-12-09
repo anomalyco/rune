@@ -183,7 +183,7 @@ pub(super) fn parse_shader_consts(src: &WgslSources<'_>) -> String {
         shader_path,
         "fs dashed branch",
         &fs,
-        "else if (kind > {}) { let soft = max(i.params.z, {}); let bw = i.params.x; let ring =",
+        "else if (kind > {}) { if (i.uv.w > 0.5) { col = i.fill * deco_line_cov(screen - i.rect.xy, i.rect.zw, i.params.x, i.uv); } else { let soft = max(i.params.z, {}); let bw = i.params.x; let ring =",
     );
     let dashed_lo = parse_f32(shader_path, "fs dashed lo", dashed_caps[0]).0;
     let kind_dashed = unique_kind_in(shader_path, "KIND_DASHED", dashed_lo, radial_lo);

@@ -2,9 +2,11 @@
 
 use crate::*;
 
+mod decoration;
 mod link;
 mod style;
 
+pub use decoration::{DecorationLine, DecorationStyle, TextDecoration};
 pub use link::{Link, LinkPaint};
 pub use style::{LineHeightMode, SpanFamily, SpanStyle, parse_css_features, push_feature};
 pub(crate) use style::{flatten_span_styles, merge_parley_features};

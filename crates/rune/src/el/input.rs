@@ -272,6 +272,8 @@ pub struct InputSpec {
     pub(crate) decoration_double_underlines: Vec<(u32, u32, Option<Color>)>,
     /// [`El::overline`] ranges over `edit.text`, mapped onto the drawn text with the spans.
     pub(crate) decoration_overlines: Vec<(u32, u32, Option<Color>)>,
+    /// [`El::text_decoration`] ranges over `edit.text`, mapped onto the drawn text with the spans.
+    pub(crate) decoration_lines: Vec<crate::text::TextDecoration>,
     /// [`El::line_fills`] ranges over `edit.text`, mapped onto the drawn text with the spans.
     pub(crate) line_fills: Vec<LineFill>,
     /// [`El::line_widget`] slots anchored at model bytes of `edit.text`, shifted across IME preedit.
@@ -397,6 +399,7 @@ pub fn text_input(edit: &TextEdit, style: TextStyle) -> El {
         decoration_double_strikes: Vec::new(),
         decoration_double_underlines: Vec::new(),
         decoration_overlines: Vec::new(),
+        decoration_lines: Vec::new(),
         line_fills: Vec::new(),
         line_widgets: Vec::new(),
         line_layouts: Vec::new(),

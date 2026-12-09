@@ -13,6 +13,7 @@ use crate::a11y::roles;
 use crate::runtime::web_a11y::anchor_id;
 
 mod css;
+mod deco;
 mod page;
 pub(crate) use page::{page, page_with_count};
 

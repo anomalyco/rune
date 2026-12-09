@@ -790,7 +790,7 @@ pub use text::SpanFamily;
 pub use text::SpanStyle;
 pub use text::TextCase;
 pub use text::TextColumns;
-pub use text::TextHighlight;
+pub use text::{DecorationLine, DecorationStyle, TextDecoration, TextHighlight};
 pub use theme::Theme;
 pub use time::LocalTime;
 pub use titlebar::ChromeInsets;

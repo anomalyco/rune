@@ -238,6 +238,60 @@ fn dash_cov(s: f32, total: f32, d: [f32; 3]) -> f32 {
     clamp(dash * 0.5 - m.abs() + 0.5)
 }
 
+/// Analytic 1-quad coverage for styled text-decoration lines (`shader.wgsl` `deco_line_cov`).
+fn deco_line_cov(local: [f32; 2], size: [f32; 2], thickness: f32, uv: [f32; 4]) -> f32 {
+    if thickness <= 0.0 || size[0] <= 0.0 || size[1] <= 0.0 { return 0.0; }
+    let hx = clamp(size[0].min(local[0] + 0.5) - 0.0_f32.max(local[0] - 0.5));
+    if hx <= 0.0 { return 0.0; }
+    let period = uv[0].max(1.0);
+    let y_mid = local[1] - size[1] * 0.5;
+    let hw = thickness * 0.5;
+    let r = hw.max(0.5);
+    let weight = thickness.min(1.0);
+    if uv[3] < 1.5 {
+        let u = local[0] + uv[2];
+        let dx = u - (floorf(u / period) + 0.5) * period;
+        let d = sqrtf(dx * dx + y_mid * y_mid) - r;
+        return clamp(0.5 - d) * weight * hx;
+    }
+    if uv[3] < 2.5 {
+        let dash = uv[1].clamp(0.0, period);
+        let hy = clamp(hw.min(y_mid + 0.5) - (-hw).max(y_mid - 0.5));
+        if dash >= period { return hx * hy; }
+        let a = local[0] + uv[2] - dash * 0.5;
+        let m = a - period * floorf(a / period + 0.5);
+        let dh = dash * 0.5;
+        let cx = clamp(dh.min(m + 0.5) - (-dh).max(m - 0.5));
+        return cx * hx * hy;
+    }
+    let amp = uv[1].max(0.0);
+    let half_p = period * 0.5;
+    let quarter_p = period * 0.25;
+    let k = std::f32::consts::TAU / period;
+    let x = local[0] + uv[2];
+    let mut u = x - period * floorf(x / period);
+    let mut y = y_mid;
+    if u >= half_p { u -= half_p; y = -y; }
+    if u > quarter_p { u = half_p - u; }
+    let hm = quarter_p * 0.5;
+    let mut t = 0.0_f32;
+    let mut best = u * u + y * y;
+    let d45 = amp * std::f32::consts::FRAC_1_SQRT_2;
+    for (cand, sy) in [(hm, d45), (quarter_p, amp), (-hm, -d45)] {
+        let dy = sy - y;
+        let d2 = (cand - u) * (cand - u) + dy * dy;
+        if d2 < best { best = d2; t = cand; }
+    }
+    for _ in 0..2 {
+        let f = amp * sinf(k * t) - y;
+        let fp = amp * k * cosf(k * t);
+        t = (t - ((t - u) + f * fp) / (1.0 + fp * fp)).clamp(-quarter_p, quarter_p);
+    }
+    let dy = amp * sinf(k * t) - y;
+    let dist = sqrtf((t - u) * (t - u) + dy * dy);
+    clamp(0.5 - (dist - r)) * weight * hx
+}
+
 /// A border over its own background, as CSS paints one (shader.wgsl `border_over`).
 #[allow(clippy::too_many_arguments)]
 fn border_over(fill: [f32; 4], edge: [f32; 4], d: f32, inner_d: f32, soft: f32, bw: f32, opacity: f32, shrink: bool) -> [f32; 4] {
@@ -413,14 +467,19 @@ pub(crate) fn fragment(i: &Primitive, atlas: &Atlas, screen: [f32; 2]) -> [f32; 
             col = i.fill.map(|c| c * cov);
         }
         10 => {
-            let d = sd(q, h, i.radii);
-            let soft = i.params[2].max(0.5);
-            let ring = clamp(0.5 - d / (soft * 2.0)) - clamp(0.5 - (d + i.params[0]) / (soft * 2.0));
-            let t = clamp((p[1] - i.rect[1]) / i.rect[3].max(1.0));
             let local = [p[0] - i.rect[0], p[1] - i.rect[1]];
-            let (s, total) = ring_arc(local, [i.rect[2], i.rect[3]], i.radii, i.params[0]);
-            let cov = ring * dash_cov(s, total, [i.uv[0], i.uv[1], i.uv[2]]);
-            col = std::array::from_fn(|c| mix(i.fill[c], i.border[c], t) * cov);
+            if i.uv[3] > 0.5 {
+                let cov = deco_line_cov(local, [i.rect[2], i.rect[3]], i.params[0], i.uv);
+                col = i.fill.map(|c| c * cov);
+            } else {
+                let d = sd(q, h, i.radii);
+                let soft = i.params[2].max(0.5);
+                let ring = clamp(0.5 - d / (soft * 2.0)) - clamp(0.5 - (d + i.params[0]) / (soft * 2.0));
+                let t = clamp((p[1] - i.rect[1]) / i.rect[3].max(1.0));
+                let (s, total) = ring_arc(local, [i.rect[2], i.rect[3]], i.radii, i.params[0]);
+                let cov = ring * dash_cov(s, total, [i.uv[0], i.uv[1], i.uv[2]]);
+                col = std::array::from_fn(|c| mix(i.fill[c], i.border[c], t) * cov);
+            }
         }
         11 => {
             let d = if i.uv[2] == 0.0 && i.uv[3] != 0.0 {
@@ -686,5 +745,30 @@ mod tests {
         assert_eq!(inset_radius(6.0, -4.0), 10.0);
         assert_eq!(inset_radius(-6.0, -4.0), -10.0);
         assert_eq!(inset_radius(-6.0, 8.0), -0.0);
+    }
+
+    #[test]
+    fn deco_line_cov_renders_dotted_dashed_and_wavy_in_one_quad() {
+        // Dotted 1 px: alternating crisp dots and clear gaps.
+        assert_eq!(deco_line_cov([0.5, 0.5], [10.0, 1.0], 1.0, [2.0, 0.0, 0.5, 1.0]), 1.0);
+        assert_eq!(deco_line_cov([1.5, 0.5], [10.0, 1.0], 1.0, [2.0, 0.0, 0.5, 1.0]), 0.0);
+        assert_eq!(deco_line_cov([2.5, 0.5], [10.0, 1.0], 1.0, [2.0, 0.0, 0.5, 1.0]), 1.0);
+        assert_eq!(deco_line_cov([10.5, 0.5], [10.0, 1.0], 1.0, [2.0, 0.0, 0.5, 1.0]), 0.0);
+
+        // Dashed 1 px: 3-on / 2-off.
+        let dash_row: Vec<f32> = (0..6)
+            .map(|x| deco_line_cov([x as f32 + 0.5, 0.5], [12.0, 1.0], 1.0, [5.0, 3.0, 0.0, 2.0]))
+            .collect();
+        assert_eq!(dash_row, vec![1.0, 1.0, 1.0, 0.0, 0.0, 1.0]);
+
+        // Wavy 2x (period 12, amp 2, thickness 2, height 6): hits trough at x=3, crest at x=9.
+        let uv_wave = [12.0, 2.0, 0.0, 3.0];
+        assert!(deco_line_cov([3.0, 5.0], [24.0, 6.0], 2.0, uv_wave) > 0.9);
+        assert!(deco_line_cov([3.0, 1.0], [24.0, 6.0], 2.0, uv_wave) < 0.05);
+        assert!(deco_line_cov([9.0, 1.0], [24.0, 6.0], 2.0, uv_wave) > 0.9);
+        assert!(deco_line_cov([9.0, 5.0], [24.0, 6.0], 2.0, uv_wave) < 0.05);
+
+        // Degenerate zero thickness draws nothing.
+        assert_eq!(deco_line_cov([3.0, 3.0], [24.0, 6.0], 0.0, uv_wave), 0.0);
     }
 }

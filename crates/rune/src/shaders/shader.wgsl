@@ -351,6 +351,89 @@ fn dash_cov(s: f32, total: f32, d: vec3<f32>) -> f32 {
     return clamp(dash * 0.5 - abs(m) + 0.5, 0.0, 1.0);
 }
 
+// Analytic 1-quad coverage for styled text-decoration lines packed into `KIND_DASHED` (`uv.w > 0.5`).
+// `uv` = [period, aux, phase, mode] in device px: mode 1 = dotted circles of diameter `thickness`,
+// mode 2 = dashed bars (`aux` = dash length), mode 3 = sine wave (`aux` = peak amplitude).
+// Strokes thinner than 1 px keep a 1 px AA footprint scaled by `thickness` (as `segment` does).
+fn deco_line_cov(local: vec2<f32>, size: vec2<f32>, thickness: f32, uv: vec4<f32>) -> f32 {
+    if (thickness <= 0.0 || size.x <= 0.0 || size.y <= 0.0) {
+        return 0.0;
+    }
+    let hx = clamp(min(size.x, local.x + 0.5) - max(0.0, local.x - 0.5), 0.0, 1.0);
+    if (hx <= 0.0) {
+        return 0.0;
+    }
+    let period = max(uv.x, 1.0);
+    let y_mid = local.y - size.y * 0.5;
+    let hw = thickness * 0.5;
+    let r = max(hw, 0.5);
+    let weight = min(thickness, 1.0);
+    if (uv.w < 1.5) {
+        let u = local.x + uv.z;
+        let dx = u - (floor(u / period) + 0.5) * period;
+        let d = length(vec2<f32>(dx, y_mid)) - r;
+        return clamp(0.5 - d, 0.0, 1.0) * weight * hx;
+    }
+    if (uv.w < 2.5) {
+        let dash = clamp(uv.y, 0.0, period);
+        let hy = clamp(min(hw, y_mid + 0.5) - max(-hw, y_mid - 0.5), 0.0, 1.0);
+        if (dash >= period) {
+            return hx * hy;
+        }
+        let a = local.x + uv.z - dash * 0.5;
+        let m = a - period * floor(a / period + 0.5);
+        let dh = dash * 0.5;
+        let cx = clamp(min(dh, m + 0.5) - max(-dh, m - 0.5), 0.0, 1.0);
+        return cx * hx * hy;
+    }
+    let amp = max(uv.y, 0.0);
+    let half_p = period * 0.5;
+    let quarter_p = period * 0.25;
+    let k = 6.2831853 / period;
+    let x = local.x + uv.z;
+    var u = x - period * floor(x / period);
+    var y = y_mid;
+    if (u >= half_p) {
+        u = u - half_p;
+        y = -y;
+    }
+    if (u > quarter_p) {
+        u = half_p - u;
+    }
+    let hm = quarter_p * 0.5;
+    var t = 0.0;
+    var best = u * u + y * y;
+    let dy1 = amp * 0.70710678 - y;
+    let d1 = (hm - u) * (hm - u) + dy1 * dy1;
+    if (d1 < best) {
+        best = d1;
+        t = hm;
+    }
+    let dy2 = amp - y;
+    let d2 = (quarter_p - u) * (quarter_p - u) + dy2 * dy2;
+    if (d2 < best) {
+        best = d2;
+        t = quarter_p;
+    }
+    let dy3 = -amp * 0.70710678 - y;
+    let d3 = (-hm - u) * (-hm - u) + dy3 * dy3;
+    if (d3 < best) {
+        t = -hm;
+    }
+    let s0 = sin(k * t);
+    let c0 = cos(k * t);
+    let f0 = amp * s0 - y;
+    let fp0 = amp * k * c0;
+    t = clamp(t - ((t - u) + f0 * fp0) / (1.0 + fp0 * fp0), -quarter_p, quarter_p);
+    let s1 = sin(k * t);
+    let c1 = cos(k * t);
+    let f1 = amp * s1 - y;
+    let fp1 = amp * k * c1;
+    t = clamp(t - ((t - u) + f1 * fp1) / (1.0 + fp1 * fp1), -quarter_p, quarter_p);
+    let dist = length(vec2<f32>(t - u, amp * sin(k * t) - y));
+    return clamp(0.5 - (dist - r), 0.0, 1.0) * weight * hx;
+}
+
 // A border over its own background, as CSS paints one: the background runs under the border to
 // the outer edge (`background-clip: border-box`) and the ring of `edge` draws over it. `d` and
 // `inner_d` are the distances to the outer and inner edges. `opacity` is what the colours were
@@ -539,14 +622,19 @@ fn fs(i: Out) -> @location(0) vec4<f32> {
                 col = mix(i.fill, i.border, u) * cov;
             }
         } else if (kind > 9.5) {
-            // Dashed border: kind 0's ring, colour running from `fill` (top) to `border`
-            // (bottom), masked by the dash pattern in `uv.xyz` along the ring's centre line.
-            let soft = max(i.params.z, 0.5);
-            let bw = i.params.x;
-            let ring = clamp(0.5 - d / (soft * 2.0), 0.0, 1.0) - clamp(0.5 - (d + bw) / (soft * 2.0), 0.0, 1.0);
-            let t = clamp((screen.y - i.rect.y) / max(i.rect.w, 1.0), 0.0, 1.0);
-            let arc = ring_arc(screen - i.rect.xy, i.rect.zw, i.radii, bw);
-            col = mix(i.fill, i.border, t) * (ring * dash_cov(arc.x, arc.y, i.uv.xyz));
+            if (i.uv.w > 0.5) {
+                // Analytic 1-quad text decoration line (`uv` = [period, aux, phase, mode]).
+                col = i.fill * deco_line_cov(screen - i.rect.xy, i.rect.zw, i.params.x, i.uv);
+            } else {
+                // Dashed border: kind 0's ring, colour running from `fill` (top) to `border`
+                // (bottom), masked by the dash pattern in `uv.xyz` along the ring's centre line.
+                let soft = max(i.params.z, 0.5);
+                let bw = i.params.x;
+                let ring = clamp(0.5 - d / (soft * 2.0), 0.0, 1.0) - clamp(0.5 - (d + bw) / (soft * 2.0), 0.0, 1.0);
+                let t = clamp((screen.y - i.rect.y) / max(i.rect.w, 1.0), 0.0, 1.0);
+                let arc = ring_arc(screen - i.rect.xy, i.rect.zw, i.radii, bw);
+                col = mix(i.fill, i.border, t) * (ring * dash_cov(arc.x, arc.y, i.uv.xyz));
+            }
         } else {
             // Image (kind 7): params.z is a bitmask: bit 0 = premultiplied, bit 1 = alpha tint in
             // fill, bit 2 = nearest-neighbour sampling, bit 3 = Display P3 gamut. params.w selects

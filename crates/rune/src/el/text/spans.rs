@@ -391,6 +391,41 @@ impl El {
         }
         self
     }
+    /// A paint-only styled line decoration ([`TextDecoration`](crate::TextDecoration): underline,
+    /// overline, or strikethrough in solid, double, dotted, dashed, or wavy style, with optional
+    /// custom thickness and CSS `text-underline-offset`-style vertical offset) over UTF-8 bytes of
+    /// the text.
+    ///
+    /// Drawn from the shaped layout's glyph boxes without splitting runs or triggering Parley
+    /// reshapes. Dotted, dashed, and wavy lines render in a single analytic SDF quad per visual
+    /// line. Ranges follow [`El::text_case`], [`El::isolate`], and elision, clear on masked
+    /// secure fields, and on a [`text_input`] shift automatically across active IME preedits.
+    pub fn text_decoration(mut self, decoration: crate::text::TextDecoration) -> Self {
+        if decoration.start >= decoration.end {
+            return self;
+        }
+        if let Some(inp) = self.cold.get_mut_if_some().and_then(|c| c.input.as_deref_mut()) {
+            inp.decoration_lines.push(decoration);
+            self.sync_input_rich();
+        } else if let Some(t) = &mut self.text {
+            t.cold.text_decorations.push(decoration);
+        }
+        self
+    }
+    /// Paint-only styled line decorations ([`TextDecoration`](crate::TextDecoration)) over bytes
+    /// of the text (see [`El::text_decoration`]).
+    pub fn text_decorations(mut self, decorations: impl IntoIterator<Item = crate::text::TextDecoration>) -> Self {
+        if let Some(inp) = self.cold.get_mut_if_some().and_then(|c| c.input.as_deref_mut()) {
+            let before = inp.decoration_lines.len();
+            inp.decoration_lines.extend(decorations.into_iter().filter(|d| d.start < d.end));
+            if inp.decoration_lines.len() != before {
+                self.sync_input_rich();
+            }
+        } else if let Some(t) = &mut self.text {
+            t.cold.text_decorations.extend(decorations.into_iter().filter(|d| d.start < d.end));
+        }
+        self
+    }
     /// A paint-only [`TextHighlight`](crate::TextHighlight) over bytes of the text.
     ///
     /// Drawn from the shaped layout's glyph boxes without splitting runs, so adding, moving or
