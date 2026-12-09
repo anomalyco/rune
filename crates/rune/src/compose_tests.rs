@@ -583,6 +583,8 @@ fn compositor_samples_native_surface_in_effect_slot_and_reuses_cache_across_adop
     let draw = SurfaceDraw {
         surface: surface.clone(),
         fit: SurfaceFit::Fit,
+        place: crate::native_surface::SurfacePlace::CENTRED,
+        filter: crate::native_surface::ImageFilter::Linear,
         before_instance: 0,
         rect: [0.0, 0.0, 32.0, 32.0],
         radii: [0.0; 4],

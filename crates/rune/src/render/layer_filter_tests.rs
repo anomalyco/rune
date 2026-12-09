@@ -255,14 +255,14 @@ fn filtered_video_and_image_page_match_primitive_source() {
     let surface = NativeSurface::new();
     surface.push_bytes(ByteFrame { width: 1, height: 1, format: Format::Bgra, color: ColorInfo::default(),
         planes: [vec![255; 4], vec![]] }, 1).unwrap();
-    renderer.prepare_surfaces(&gpu.device, &gpu.queue, &[SurfaceDraw { surface: surface.clone(), fit: SurfaceFit::Fill,
-        before_instance: 1, rect: bounds, radii: [0.0; 4], clip: NO_CLIP, fade: [0; 4], opacity: 1.0 }], (64, 48));
+    renderer.prepare_surfaces(&gpu.device, &gpu.queue, &[SurfaceDraw { fit: SurfaceFit::Fill, before_instance: 1,
+        ..SurfaceDraw::new(surface.clone(), bounds) }], (64, 48));
     let vid_px = pixels(&gpu, &renderer, &target);
     assert!(vid_px.iter().zip(&reference).all(|(a, b)| a.abs_diff(*b) <= 1), "filtered video matches primitive source within 1 LSB");
     surface.push_bytes(ByteFrame { width: 1, height: 1, format: Format::Bgra, color: ColorInfo::default(),
         planes: [vec![0, 0, 0, 255], vec![]] }, 2).unwrap();
-    renderer.prepare_surfaces(&gpu.device, &gpu.queue, &[SurfaceDraw { surface, fit: SurfaceFit::Fill,
-        before_instance: 1, rect: bounds, radii: [0.0; 4], clip: NO_CLIP, fade: [0; 4], opacity: 1.0 }], (64, 48));
+    renderer.prepare_surfaces(&gpu.device, &gpu.queue, &[SurfaceDraw { fit: SurfaceFit::Fill, before_instance: 1,
+        ..SurfaceDraw::new(surface, bounds) }], (64, 48));
     let black = pixels(&gpu, &renderer, &target);
     assert_eq!(black[(18 * 64 + 22) * 4], 0, "new video frame is never cached");
     assert_eq!(black[(18 * 64 + 22) * 4 + 3], reference[(18 * 64 + 22) * 4 + 3]);

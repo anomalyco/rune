@@ -418,10 +418,12 @@ fn image_filter_nearest_upscale_downscale_and_dynamic_toggle_on(gpu: Gpu) {
         assert!(levels.len() > 2, "{label}: Linear must blend into intermediate levels, got {levels:?}");
     };
 
-    // Literal SurfaceDraw defaults to Linear; with_image_filter opts into Nearest.
+    // Explicit per-draw place/filter on SurfaceDraw; with_image_filter updates `filter`.
     let linear_draw = SurfaceDraw {
         surface: surface.clone(),
         fit: SurfaceFit::Fill,
+        place: SurfacePlace::CENTRED,
+        filter: ImageFilter::Linear,
         before_instance: 0,
         rect: [0.0, 0.0, 16.0, 16.0],
         radii: [0.0; 4],
@@ -429,8 +431,10 @@ fn image_filter_nearest_upscale_downscale_and_dynamic_toggle_on(gpu: Gpu) {
         fade: [0; 4],
         opacity: 1.0,
     };
+    assert_eq!(linear_draw.filter, ImageFilter::Linear);
     assert_eq!(linear_draw.image_filter(), ImageFilter::Linear);
     let nearest_draw = linear_draw.clone().with_image_filter(ImageFilter::Nearest);
+    assert_eq!(nearest_draw.filter, ImageFilter::Nearest);
     assert_eq!(nearest_draw.image_filter(), ImageFilter::Nearest);
 
     // Dynamic filter toggle on the same renderer & unchanged frame: Linear -> Nearest -> Linear.
@@ -443,12 +447,30 @@ fn image_filter_nearest_upscale_downscale_and_dynamic_toggle_on(gpu: Gpu) {
     let p_lin2 = render(&gpu, &mut renderer, &[linear_draw], (16, 16));
     assert_blurred_8x(&p_lin2, 16, 0, "toggled back to Linear");
 
-    // Same NativeSurface drawn twice in one frame: Linear on the left, Nearest on the right.
-    let left = SurfaceDraw { rect: [0.0, 0.0, 16.0, 16.0], ..draw(&surface, [0.0, 0.0, 16.0, 16.0]) };
+    // Same NativeSurface drawn twice in one frame: Linear on the left, Nearest on the right,
+    // sharing one cached GPU import without duplicating textures.
+    let left = draw(&surface, [0.0, 0.0, 16.0, 16.0]);
     let right = draw(&surface, [16.0, 0.0, 16.0, 16.0]).with_image_filter(ImageFilter::Nearest);
-    let p_both = render(&gpu, &mut renderer, &[left, right], (32, 16));
+    let p_both = render(&gpu, &mut renderer, &[left.clone(), right.clone()], (32, 16));
+    assert_eq!(renderer.draws.len(), 2);
+    assert!(
+        Arc::ptr_eq(&renderer.draws[0].imported, &renderer.draws[1].imported),
+        "two draws of one NativeSurface must share one imported GPU frame"
+    );
+    assert_eq!(renderer.draws[0].filter, ImageFilter::Linear);
+    assert_eq!(renderer.draws[1].filter, ImageFilter::Nearest);
     assert_blurred_8x(&p_both, 32, 0, "same frame Linear");
     assert_crisp_8x(&p_both, 32, 16, "same frame Nearest");
+
+    // Swapping filters across reused Prepared slots updates each slot independently.
+    let left_near = left.with_image_filter(ImageFilter::Nearest);
+    let right_lin = right.with_image_filter(ImageFilter::Linear);
+    let p_swapped = render(&gpu, &mut renderer, &[left_near, right_lin], (32, 16));
+    assert!(Arc::ptr_eq(&renderer.draws[0].imported, &renderer.draws[1].imported));
+    assert_eq!(renderer.draws[0].filter, ImageFilter::Nearest);
+    assert_eq!(renderer.draws[1].filter, ImageFilter::Linear);
+    assert_crisp_8x(&p_swapped, 32, 0, "swapped slot 0 Nearest");
+    assert_blurred_8x(&p_swapped, 32, 16, "swapped slot 1 Linear");
 
     // Downscaling (8x8 checkerboard -> 4x4): Nearest point-samples without multi-tap averaging,
     // whereas Linear averages taps into intermediate grey values.

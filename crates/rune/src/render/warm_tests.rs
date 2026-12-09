@@ -46,6 +46,8 @@ mod warm_renderer {
             let draw = crate::native_surface::SurfaceDraw {
                 surface: crate::native_surface::NativeSurface::new(),
                 fit: crate::native_surface::SurfaceFit::Fill,
+                place: crate::native_surface::SurfacePlace::CENTRED,
+                filter: crate::native_surface::ImageFilter::Linear,
                 before_instance: 0,
                 rect: [0.0, 0.0, 16.0, 16.0],
                 radii: [0.0; 4],

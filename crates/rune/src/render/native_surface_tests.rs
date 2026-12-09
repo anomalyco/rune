@@ -42,7 +42,7 @@ fn the_element_carries_its_placement_to_the_draw() {
         let mut rt = Runtime::new((surface.clone(), anchored), view, (80.0, 60.0), Env::new(true, 1.0));
         rt.frame(0.0);
         assert_eq!(rt.surfaces.len(), 1);
-        assert_eq!(rt.surfaces[0].surface.place(), want);
+        assert_eq!(rt.surfaces[0].place, want);
         assert_eq!(rt.surfaces[0].surface.key(), surface.key(), "same frames");
     }
 }
@@ -205,6 +205,8 @@ fn video_continuous_corners_match_uber_shader() {
         let draw = crate::native_surface::SurfaceDraw {
             surface: surface.clone(),
             fit: SurfaceFit::Fill,
+            place: SurfacePlace::CENTRED,
+            filter: ImageFilter::Linear,
             before_instance: 0,
             rect: box_rect,
             radii,
@@ -270,10 +272,52 @@ fn the_element_carries_image_filter_to_the_draw() {
         let mut rt = Runtime::new((surface.clone(), want), view, (80.0, 60.0), Env::new(true, 1.0));
         rt.frame(0.0);
         assert_eq!(rt.surfaces.len(), 1);
+        assert_eq!(rt.surfaces[0].filter, want);
         assert_eq!(rt.surfaces[0].image_filter(), want);
-        assert_eq!(rt.surfaces[0].surface.filter(), want);
         assert_eq!(rt.surfaces[0].surface.key(), surface.key(), "same frames");
     }
+}
+
+#[test]
+fn two_elements_sharing_surface_emit_independent_draw_settings() {
+    fn view(s: &NativeSurface, _: &mut Cx<NativeSurface>) -> El {
+        row()
+            .size(160.0, 60.0)
+            .child(
+                el().size(80.0, 60.0)
+                    .native_surface(s, SurfaceFit::Fit)
+                    .surface_anchor(Align::Start, Align::End)
+                    .surface_unscaled(true)
+                    .image_filter(ImageFilter::Nearest)
+                    .opacity(0.6),
+            )
+            .child(
+                el().size(80.0, 60.0)
+                    .native_surface(s, SurfaceFit::Fill)
+                    .surface_anchor(Align::End, Align::Start)
+                    .image_filter(ImageFilter::Linear),
+            )
+    }
+    let surface = NativeSurface::new();
+    surface
+        .push_bytes(
+            ByteFrame { width: 4, height: 2, format: Format::Bgra, color: ColorInfo::default(), planes: [vec![0; 32], vec![]] },
+            1,
+        )
+        .unwrap();
+    let mut rt = Runtime::new(surface.clone(), view, (160.0, 60.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+    assert_eq!(rt.surfaces.len(), 2);
+    assert_eq!(rt.surfaces[0].surface.key(), surface.key());
+    assert_eq!(rt.surfaces[1].surface.key(), surface.key());
+    assert_eq!(rt.surfaces[0].fit, SurfaceFit::Fit);
+    assert_eq!(rt.surfaces[0].place, SurfacePlace::anchored(Align::Start, Align::End).with_unscaled(true));
+    assert_eq!(rt.surfaces[0].filter, ImageFilter::Nearest);
+    assert!((rt.surfaces[0].opacity - 0.6).abs() < 1e-6);
+    assert_eq!(rt.surfaces[1].fit, SurfaceFit::Fill);
+    assert_eq!(rt.surfaces[1].place, SurfacePlace::anchored(Align::End, Align::Start));
+    assert_eq!(rt.surfaces[1].filter, ImageFilter::Linear);
+    assert!((rt.surfaces[1].opacity - 1.0).abs() < 1e-6);
 }
 
 on_each_backend!(
