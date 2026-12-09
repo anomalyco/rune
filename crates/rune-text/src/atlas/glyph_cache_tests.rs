@@ -452,24 +452,25 @@ fn packed_atlas_glyph_and_glyph_cache_roundtrip() {
     assert!(color_as_mask(huge).is_none());
 }
 
-/// `TextSystem::rest()` evicts colour glyphs not drawn on the latest frame even when total bytes
-/// are well below `COLOR_GLYPH_BUDGET`, compacts `color_pixels`, syncs `color_gauge`, bumps
-/// `color_epoch`, and retains active glyphs across repeated `rest()` calls.
+/// `TextSystem::rest()` keeps small emoji sets (`<= COLOR_GLYPH_IDLE_BUDGET`) intact without
+/// bumping `color_epoch` (avoiding wake repaint churn), `trim_unused()` never renumbers colour
+/// slots mid-frame, and `rest()` evicts unshown emoji bursts above `COLOR_GLYPH_IDLE_BUDGET`
+/// while keeping the active working set and syncing `color_gauge`.
 #[test]
 fn rest_evicts_unshown_color_pixels_and_keeps_active_working_set() {
     let mut ts = TextSystem::default();
     let layout = ts.layout_rich("AxB", &[], TextStyle::new(16.0, 400.0), 1.0, None);
 
-    // Slot 1: unshown emoji (64x64 = 16 KiB, well under 8 MiB COLOR_GLYPH_BUDGET).
-    let stale_px = rune_image::pixels::Pixels::new();
-    stale_px.set(64, 64, vec![7u8; 64 * 64 * 4]);
-    ts.color_pixels.push(stale_px);
+    // Slot 1: small unshown emoji (64x64 = 16 KiB, under 1 MiB COLOR_GLYPH_IDLE_BUDGET).
+    let small_px = rune_image::pixels::Pixels::new();
+    small_px.set(64, 64, vec![7u8; 64 * 64 * 4]);
+    ts.color_pixels.push(small_px);
     ts.color_used.push(false);
-    let stale_key = GlyphKey {
+    let small_key = GlyphKey {
         font: u64::MAX - 1, index: 0, glyph: 4242, size: 16.0f32.to_bits(), coords: 0,
         subpx: 0, subpy: 0, dilation: 0, apple: 0, skew: 0, bold: false,
     };
-    ts.color_glyphs.insert(stale_key, ColorGlyph { index: 1, used: false, left: 0, top: 0, w: 64, h: 64 });
+    ts.color_glyphs.insert(small_key, ColorGlyph { index: 1, used: false, left: 0, top: 0, w: 64, h: 64 });
     ts.color_bytes = 64 * 64 * 4;
 
     // Slot 2: active emoji painted in `layout` (16x16 = 1 KiB).
@@ -485,14 +486,42 @@ fn rest_evicts_unshown_color_pixels_and_keeps_active_working_set() {
     ts.begin_frame();
     let _ = cached(&mut ts, &layout, [0.0, 0.0], 1.0, false, all.clone());
 
-    let epoch_before = ts.color_epoch;
+    // Below 1 MiB idle floor: rest() must NOT evict or bump color_epoch (no wake repaint churn).
+    let epoch_small = ts.color_epoch;
+    ts.rest();
+    assert_eq!(ts.color_pixels.len(), 2, "small emoji working set stays resident at rest");
+    assert_eq!(ts.color_epoch, epoch_small, "rest() under 1 MiB floor must not bump color_epoch");
+
+    // Add a large unshown emoji burst (1024x512 = 2 MiB, above 1 MiB idle floor, below 8 MiB budget).
+    let burst_px = rune_image::pixels::Pixels::new();
+    burst_px.set(1, 1, vec![9, 9, 9, 255]);
+    ts.color_pixels.push(burst_px);
+    ts.color_used.push(false);
+    let burst_key = GlyphKey {
+        font: u64::MAX - 2, index: 0, glyph: 4243, size: 16.0f32.to_bits(), coords: 0,
+        subpx: 0, subpy: 0, dilation: 0, apple: 0, skew: 0, bold: false,
+    };
+    ts.color_glyphs.insert(burst_key, ColorGlyph { index: 3, used: false, left: 0, top: 0, w: 1024, h: 512 });
+    ts.color_bytes = ts.color_bytes.saturating_add(1024 * 512 * 4);
+    ts.sync_color_gauge();
+    assert!(ts.color_bytes > crate::atlas::COLOR_GLYPH_IDLE_BUDGET);
+    assert!(ts.color_bytes < COLOR_GLYPH_BUDGET);
+
+    // Active trim_unused() must NOT evict or renumber live colour slots mid-frame.
+    let epoch_before_trim = ts.color_epoch;
+    ts.trim_unused();
+    assert_eq!(ts.color_pixels.len(), 3, "trim_unused() must not renumber live colour slots");
+    assert_eq!(ts.color_epoch, epoch_before_trim);
+
+    // Idle rest() above 1 MiB evicts unshown emoji, retains active emoji, and syncs color_gauge.
     let gauge_before = ts.color_gauge.bytes();
     ts.rest();
 
-    assert_eq!(ts.color_pixels.len(), 1, "unshown emoji must be evicted at rest");
-    assert!(!ts.color_glyphs.contains_key(&stale_key));
+    assert_eq!(ts.color_pixels.len(), 1, "unshown emoji burst must evict at rest");
+    assert!(!ts.color_glyphs.contains_key(&small_key));
+    assert!(!ts.color_glyphs.contains_key(&burst_key));
     assert_eq!(ts.color_bytes, 16 * 16 * 4);
-    assert_eq!(ts.color_epoch, epoch_before.wrapping_add(1), "compaction must bump color_epoch");
+    assert_eq!(ts.color_epoch, epoch_before_trim.wrapping_add(1), "compaction must bump color_epoch");
     if procwatch::gauges_enabled() {
         assert_eq!(ts.color_gauge.bytes(), 16 * 16 * 4);
         assert!(ts.color_gauge.bytes() < gauge_before);
@@ -508,14 +537,4 @@ fn rest_evicts_unshown_color_pixels_and_keeps_active_working_set() {
     let after = cached(&mut ts, &layout, [0.0, 0.0], 1.0, false, all);
     assert_eq!(after[1][8], 1);
     assert_eq!(&ts.color_glyph(1).rgba()[..4], &active_rgba);
-
-    // Frame with no emoji drawn followed by rest() frees the remaining slot down to 0 bytes.
-    ts.begin_frame();
-    ts.rest();
-    assert!(ts.color_pixels.is_empty());
-    assert!(ts.color_glyphs.is_empty());
-    assert_eq!(ts.color_bytes, 0);
-    if procwatch::gauges_enabled() {
-        assert_eq!(ts.color_gauge.bytes(), 0);
-    }
 }

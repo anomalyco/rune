@@ -98,7 +98,7 @@ pub(super) const MAX_BLANKS: usize = 2048;
 pub(super) const MAX_EMPTY_ICONS: usize = 1024;
 /// CPU byte budget for cached RGBA colour glyphs (`color_pixels`) before frame-boundary eviction.
 pub(super) const COLOR_GLYPH_BUDGET: usize = 8 * 1024 * 1024;
-/// Soft byte floor for active-trim (`trim_unused`) eviction of unshown RGBA colour glyphs.
+/// Idle byte floor for `TextSystem::rest()` eviction of unshown RGBA colour glyphs.
 pub(super) const COLOR_GLYPH_IDLE_BUDGET: usize = 1024 * 1024;
 
 /// A shelf's use, relative to the frame now in progress: `LastFrame` means it drew a frame ago

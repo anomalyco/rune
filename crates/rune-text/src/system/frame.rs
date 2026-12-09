@@ -23,15 +23,11 @@ impl TextSystem {
         self.glyph_cache = Default::default();
     }
 
-    /// Frees the glyph and icon mask pages, placement and icon maps, fill queues, outline records
-    /// (keeping the renderer's support and row limit), glyph run cache, colour glyphs, colour icon
-    /// images and animated icon slots, advancing the atlas page generation so no earlier placement
-    /// or slot matches again. Compiled icon animations and classifications stay.
     /// Evicts cached RGBA colour glyphs that were not painted on the latest frame, compacting
     /// `color_pixels`, bumping `color_epoch`, and syncing `color_gauge`.
     ///
-    /// When `keep_used_flags` is `true` (idle `rest()` / soft trim), surviving glyphs stay marked
-    /// used so repeated trims before the next frame keep the currently visible working set.
+    /// When `keep_used_flags` is `true` (idle `rest()`), surviving glyphs stay marked used so
+    /// repeated `rest()` calls before the next frame keep the currently visible working set.
     pub(crate) fn evict_unused_color_glyphs(&mut self, keep_used_flags: bool) {
         if self.color_glyphs.is_empty() {
             return;
@@ -51,7 +47,8 @@ impl TextSystem {
                 self.color_pixels.push(old[c.index as usize - 1].clone());
                 c.index = self.color_pixels.len() as u32;
                 c.used = keep_used_flags;
-                self.color_bytes += c.w as usize * c.h as usize * 4;
+                let bytes = (c.w as usize).saturating_mul(c.h as usize).saturating_mul(4);
+                self.color_bytes = self.color_bytes.saturating_add(bytes);
             }
             self.color_used.clear();
             self.color_used.resize(self.color_pixels.len(), keep_used_flags);
@@ -60,11 +57,14 @@ impl TextSystem {
         }
     }
 
+    /// Frees the glyph and icon mask pages, placement and icon maps, fill queues, outline records
+    /// (keeping the renderer's support and row limit), glyph run cache, colour glyphs, colour icon
+    /// images and animated icon slots, advancing the atlas page generation so no earlier placement
+    /// or slot matches again. Compiled icon animations and classifications stay.
     #[doc(hidden)]
     pub fn release_masks(&mut self) {
         self.atlas.release_masks();
         self.glyph_cache.release();
-        self.masks.drop_offered();
         self.color_glyphs = GlyphMap::default();
         self.color_faces = Default::default();
         self.color_pixels = Vec::new();

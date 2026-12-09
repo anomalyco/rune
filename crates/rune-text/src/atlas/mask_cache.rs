@@ -168,40 +168,75 @@ fn decode(bytes: &[u8], stamp: Option<u64>) -> Option<MaskCache> {
     Some(MaskCache { entries, data, color, _gauge: gauge })
 }
 
+/// Thread-safe slot holding the decoded boot-time mask snapshot until startup settles.
+struct OfferedSlot {
+    cache: Mutex<Option<Arc<MaskCache>>>,
+    /// Fast lock-free mirror of `cache.is_some()`, updated while holding `cache`.
+    present: AtomicBool,
+}
+
+impl OfferedSlot {
+    const fn new() -> Self {
+        Self { cache: Mutex::new(None), present: AtomicBool::new(false) }
+    }
+
+    fn set(&self, cache: MaskCache) {
+        let mut guard = self.cache.lock().unwrap_or_else(|e| e.into_inner());
+        if cache.is_empty() {
+            *guard = None;
+            self.present.store(false, Ordering::Release);
+        } else {
+            *guard = Some(Arc::new(cache));
+            self.present.store(true, Ordering::Release);
+        }
+    }
+
+    fn get(&self) -> Option<Arc<MaskCache>> {
+        if !self.present.load(Ordering::Acquire) {
+            return None;
+        }
+        self.cache.lock().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+
+    fn holds_same(&self, target: &Arc<MaskCache>) -> bool {
+        if !self.present.load(Ordering::Acquire) {
+            return false;
+        }
+        self.cache.lock().unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .is_some_and(|cur| Arc::ptr_eq(cur, target))
+    }
+
+    /// Clears the slot only if it still holds the exact `Arc<MaskCache>` snapshot `consumed`,
+    /// so a settled window can never discard a newer `offer()`.
+    fn clear_if_same(&self, consumed: &Arc<MaskCache>) {
+        if !self.present.load(Ordering::Acquire) {
+            return;
+        }
+        let mut guard = self.cache.lock().unwrap_or_else(|e| e.into_inner());
+        if guard.as_ref().is_some_and(|cur| Arc::ptr_eq(cur, consumed)) {
+            *guard = None;
+            self.present.store(false, Ordering::Release);
+        }
+    }
+
+    #[cfg(test)]
+    fn is_present(&self) -> bool {
+        self.present.load(Ordering::Acquire)
+    }
+}
+
 /// The masks offered for the text systems made from now on, and those already running.
-static OFFERED: Mutex<Option<Arc<MaskCache>>> = Mutex::new(None);
-/// Fast lock-free mirror of `OFFERED.is_some()`, updated under the `OFFERED` lock.
-static HAS_OFFERED: AtomicBool = AtomicBool::new(false);
+static OFFERED: OfferedSlot = OfferedSlot::new();
 /// Where text systems hand the masks they save.
 static SINK: OnceLock<fn(Vec<u8>)> = OnceLock::new();
 
 /// Gives every text system the masks an earlier launch saved (`bytes` as [`save_with`]'s sink
 /// got them): decoded here, on the caller's thread. Call it as early as the bytes are read, on
-/// any thread; a text system takes it at its next frame, the first one included.
+/// any thread; a text system takes it at its next frame, the first one included, and releases it
+/// once startup saving settles.
 pub fn offer(bytes: &[u8]) {
-    set_offered(MaskCache::decode(bytes));
-}
-
-fn set_offered(cache: MaskCache) {
-    let mut guard = OFFERED.lock().unwrap_or_else(|e| e.into_inner());
-    if cache.is_empty() {
-        *guard = None;
-        HAS_OFFERED.store(false, Ordering::Release);
-    } else {
-        *guard = Some(Arc::new(cache));
-        HAS_OFFERED.store(true, Ordering::Release);
-    }
-}
-
-/// Drops the process-wide offered boot snapshot once startup has settled so its decoded buffer
-/// does not stay pinned for the rest of the process lifetime.
-fn clear_offered() {
-    if !HAS_OFFERED.load(Ordering::Acquire) {
-        return;
-    }
-    let mut guard = OFFERED.lock().unwrap_or_else(|e| e.into_inner());
-    *guard = None;
-    HAS_OFFERED.store(false, Ordering::Release);
+    OFFERED.set(MaskCache::decode(bytes));
 }
 
 /// Where text systems hand the masks to keep: `sink` gets the encoded bytes on a thread of the
@@ -253,6 +288,9 @@ pub(super) enum SavingEvent {
     /// A timer's poll on a window that draws nothing new: it writes when due, but never starts
     /// the settling (the first frame does).
     Poll { now: Instant, placed: u64 },
+    /// A rest or trim check: advances a completed background write (`Writing` -> `Written`)
+    /// without starting settling or scheduling a new write.
+    Settle { now: Instant },
 }
 
 #[derive(PartialEq, Eq)]
@@ -265,19 +303,33 @@ pub(super) enum SavingEffect {
 
 impl Saving {
     pub(super) fn step(&mut self, event: SavingEvent) -> Effects<SavingEffect> {
-        let (now, placed, frame) = match event {
-            SavingEvent::Frame { now, placed } => (now, placed, true),
-            SavingEvent::Poll { now, placed } => (now, placed, false),
-        };
-        match self {
-            Saving::Unstarted if frame => {
-                *self = Saving::Settling { since: now };
-                return Effects::one(SavingEffect::WakeIn(std::time::Duration::from_secs_f64(SETTLE)));
+        match event {
+            SavingEvent::Settle { now } => {
+                if let Saving::Writing { done, placed } = self
+                    && done.load(Ordering::Acquire)
+                {
+                    *self = Saving::Written { at: now, placed: *placed };
+                }
             }
-            Saving::Settling { since } if now.duration_since(*since).as_secs_f64() >= SETTLE => return Effects::one(SavingEffect::Write),
-            Saving::Writing { done, placed: p } if done.load(Ordering::Acquire) => *self = Saving::Written { at: now, placed: *p },
-            Saving::Written { at, placed: p } if *p != placed && now.duration_since(*at).as_secs_f64() >= BETWEEN => return Effects::one(SavingEffect::Write),
-            _ => {}
+            SavingEvent::Frame { now, placed } | SavingEvent::Poll { now, placed } => {
+                let frame = matches!(event, SavingEvent::Frame { .. });
+                match self {
+                    Saving::Unstarted if frame => {
+                        *self = Saving::Settling { since: now };
+                        return Effects::one(SavingEffect::WakeIn(std::time::Duration::from_secs_f64(SETTLE)));
+                    }
+                    Saving::Settling { since } if now.duration_since(*since).as_secs_f64() >= SETTLE => {
+                        return Effects::one(SavingEffect::Write);
+                    }
+                    Saving::Writing { done, placed: p } if done.load(Ordering::Acquire) => {
+                        *self = Saving::Written { at: now, placed: *p };
+                    }
+                    Saving::Written { at, placed: p } if *p != placed && now.duration_since(*at).as_secs_f64() >= BETWEEN => {
+                        return Effects::one(SavingEffect::Write);
+                    }
+                    _ => {}
+                }
+            }
         }
         Effects::none()
     }
@@ -301,27 +353,27 @@ pub(crate) struct Masks {
 }
 
 impl Masks {
-    /// Drops this text system's retained boot-time mask snapshot (and clears the process-wide
-    /// `OFFERED` slot) once startup saving has completed, or on idle `rest()` when no save sink
-    /// or build stamp is active.
+    /// Drops this text system's retained boot-time mask snapshot and clears `OFFERED` (only if
+    /// `Arc::ptr_eq` matches the snapshot this window consumed) once this window's own write has
+    /// settled—or on idle `rest()` when no save sink / build stamp is configured—and drops a stale
+    /// local clone once another settled window has retired that snapshot.
     pub(crate) fn trim(&mut self, idle_rest: bool) {
-        if let Saving::Writing { ref done, placed } = self.saving
-            && done.load(Ordering::Acquire)
-        {
-            self.saving = Saving::Written { at: rune_core::time::now(), placed };
-        }
-        let settled = matches!(self.saving, Saving::Written { .. })
-            || (idle_rest && (SINK.get().is_none() || build_stamp().is_none()));
-        if settled {
-            self.offered = None;
-            clear_offered();
-        } else if !HAS_OFFERED.load(Ordering::Acquire) {
-            self.offered = None;
-        }
+        self.trim_with(&OFFERED, idle_rest, SINK.get().is_some() && build_stamp().is_some());
     }
 
-    pub(crate) fn drop_offered(&mut self) {
-        self.offered = None;
+    fn trim_with(&mut self, slot: &OfferedSlot, idle_rest: bool, has_sink_and_stamp: bool) {
+        let _ = self.saving.step(SavingEvent::Settle { now: rune_core::time::now() });
+        let settled = matches!(self.saving, Saving::Written { .. })
+            || (idle_rest && !has_sink_and_stamp);
+        if settled {
+            if let Some(consumed) = self.offered.take() {
+                slot.clear_if_same(&consumed);
+            }
+        } else if let Some(cur) = &self.offered
+            && !slot.holds_same(cur)
+        {
+            self.offered = None;
+        }
     }
 }
 
@@ -398,11 +450,8 @@ impl TextSystem {
     /// write when it's due. Returns when the window should wake for the first write.
     #[doc(hidden)]
     pub fn mask_cache_frame(&mut self, frame: bool) -> Option<std::time::Duration> {
-        if self.masks.offered.is_none()
-            && !matches!(self.masks.saving, Saving::Written { .. })
-            && HAS_OFFERED.load(Ordering::Acquire)
-        {
-            self.masks.offered = OFFERED.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        if self.masks.offered.is_none() && !matches!(self.masks.saving, Saving::Written { .. }) {
+            self.masks.offered = OFFERED.get();
         }
         let &sink = SINK.get()?;
         let placed = self.atlas.rasterized + self.color_placed;
@@ -416,9 +465,10 @@ impl TextSystem {
                 SavingEffect::WakeIn(after) => wake = Some(after),
             }
         }
-        if matches!(self.masks.saving, Saving::Written { .. }) {
-            self.masks.offered = None;
-            clear_offered();
+        if matches!(self.masks.saving, Saving::Written { .. })
+            && let Some(consumed) = self.masks.offered.take()
+        {
+            OFFERED.clear_if_same(&consumed);
         }
         if !write { return wake; }
         let Some(stamp) = build_stamp() else { return wake };

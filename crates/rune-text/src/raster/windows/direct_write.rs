@@ -52,7 +52,9 @@ pub(crate) struct DirectWrite {
     faces: HashMap<(u64, u32, u64), Option<IDWriteFontFace>>,
     /// Per font blob and index: its resource and the `gasp` facts the rendering mode needs.
     sources: HashMap<(u64, u32), Option<Source>>,
-    loader: IDWriteInMemoryFontFileLoader,
+    /// Retired (unregistered and dropped) when sources clear so DirectWrite releases in-memory
+    /// font file entries and their `Owner` blob references, then lazily recreated on the next miss.
+    loader: Option<IDWriteInMemoryFontFileLoader>,
     /// The same factory as IDWriteFactory2, whose glyph analysis takes a grid-fit mode.
     factory2: IDWriteFactory2,
     factory: IDWriteFactory6,
@@ -78,7 +80,7 @@ impl DirectWrite {
             let factory2 = factory.cast().ok()?;
             let loader = factory.CreateInMemoryFontFileLoader().ok()?;
             factory.RegisterFontFileLoader(&loader).ok()?;
-            Some(DirectWrite { faces: HashMap::new(), sources: HashMap::new(), loader, factory2, factory, tables: Default::default(), scratch: Vec::new() })
+            Some(DirectWrite { faces: HashMap::new(), sources: HashMap::new(), loader: Some(loader), factory2, factory, tables: Default::default(), scratch: Vec::new() })
         }
     }
 
@@ -156,8 +158,7 @@ impl DirectWrite {
         if (self.faces.len() >= MAX_FACES && !self.faces.contains_key(&job.key))
             || (self.sources.len() >= MAX_FACES && !self.sources.contains_key(&source_key))
         {
-            self.faces.clear();
-            self.sources.clear();
+            self.retire_loader();
         }
         if !self.sources.contains_key(&source_key) {
             let source = self.source(job.font, job.blob, job.key.1);
@@ -173,16 +174,27 @@ impl DirectWrite {
         Some((face.clone()?, mode, em))
     }
 
+    /// Drops faces, sources, and the registered in-memory loader so DirectWrite releases every
+    /// in-memory font file reference and its `Owner` blob instead of accumulating them across resets.
+    fn retire_loader(&mut self) {
+        // Faces and sources reference files the loader serves: release them first.
+        self.faces.clear();
+        self.sources.clear();
+        if let Some(loader) = self.loader.take() {
+            // SAFETY: `loader` was registered with `self.factory` in `new` or `source`.
+            unsafe { self.factory.UnregisterFontFileLoader(&loader) }.ok();
+        }
+    }
+
     pub(crate) fn trim(&mut self, idle_rest: bool) {
         self.scratch.clear();
         if self.scratch.capacity() > 4096 {
             self.scratch.shrink_to(4096);
         }
         if idle_rest {
-            // Release faces before sources (faces reference files served by the loader).
-            // Any later glyph miss lazily recreates only the source and face it needs.
-            self.faces.clear();
-            self.sources.clear();
+            if !self.faces.is_empty() || !self.sources.is_empty() || self.loader.is_some() {
+                self.retire_loader();
+            }
             if self.faces.capacity() > 16 {
                 self.faces.shrink_to(0);
             }
@@ -197,13 +209,29 @@ impl DirectWrite {
         (self.faces.len(), self.sources.len())
     }
 
-    fn source(&self, font: &FontRef<'_>, blob: &parley::fontique::Blob<u8>, index: u32) -> Option<Source> {
+    #[cfg(test)]
+    pub(crate) fn loader_file_count(&self) -> u32 {
+        // SAFETY: `GetFileCount` is a read-only COM query on a live `IDWriteInMemoryFontFileLoader`.
+        self.loader.as_ref().map_or(0, |l| unsafe { l.GetFileCount() })
+    }
+
+    fn source(&mut self, font: &FontRef<'_>, blob: &parley::fontique::Blob<u8>, index: u32) -> Option<Source> {
+        if self.loader.is_none() {
+            // SAFETY: plain COM loader creation and registration on `self.factory`.
+            let loader = unsafe {
+                let loader = self.factory.CreateInMemoryFontFileLoader().ok()?;
+                self.factory.RegisterFontFileLoader(&loader).ok()?;
+                loader
+            };
+            self.loader = Some(loader);
+        }
+        let loader = self.loader.as_ref()?;
         let data = blob.as_ref();
         // SAFETY: the owner keeps `data` alive for as long as DirectWrite holds the reference,
         // so it reads the bytes in place instead of copying them.
         let resource = unsafe {
             let owner = owner::new(blob.clone());
-            let file = self.loader.CreateInMemoryFontFileReference(&self.factory, data.as_ptr().cast(), data.len() as u32, &owner).ok()?;
+            let file = loader.CreateInMemoryFontFileReference(&self.factory, data.as_ptr().cast(), data.len() as u32, &owner).ok()?;
             self.factory.CreateFontResource(&file, index).ok()?
         };
         Some(Source { resource, gasp: gasp(font), hinted: hinted(font) })
@@ -212,11 +240,7 @@ impl DirectWrite {
 
 impl Drop for DirectWrite {
     fn drop(&mut self) {
-        // The faces and sources reference files the loader serves: release them first.
-        self.faces.clear();
-        self.sources.clear();
-        // SAFETY: the loader was registered with this factory in `new`.
-        unsafe { self.factory.UnregisterFontFileLoader(&self.loader) }.ok();
+        self.retire_loader();
     }
 }
 

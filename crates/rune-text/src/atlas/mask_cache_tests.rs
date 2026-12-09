@@ -192,70 +192,76 @@ fn blank_entries_count_toward_snapshot_budget() {
     assert_eq!(cache.len(), BUDGET / ENTRY_BYTES);
 }
 
-/// Global `OFFERED` and per-`TextSystem` boot snapshots drop once startup settles (`Saving::Written`
-/// or idle `rest()`), while multi-window burst launches share the snapshot before settling and
-/// later windows still rasterize cleanly after release.
+/// Local `OfferedSlot` and per-`Masks` boot snapshots drop once startup settles (`Saving::Written`
+/// via `SavingEvent::Settle`, or idle `rest()` when no sink/stamp is active), preserve newer
+/// `offer()` snapshots via `Arc::ptr_eq`, and leave later windows rasterizing cleanly.
 #[test]
 fn offered_mask_cache_releases_after_settle_and_rest() {
-    static TEST_LOCK: Mutex<()> = Mutex::new(());
-    let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-
     let mut source = TextSystem::default();
     let drawn = slots(&mut source);
     let encoded = source.mask_snapshot(13).encode();
     let decoded = decode(&encoded, Some(13)).expect("valid snapshot");
     assert_eq!(decoded.len(), ASKS.len());
 
-    // Publish into global OFFERED and warm two burst-startup windows.
-    set_offered(decoded);
-    assert!(HAS_OFFERED.load(Ordering::Acquire));
+    // Isolated local slot: zero shared-state interference with parallel tests.
+    let slot = OfferedSlot::new();
+    slot.set(decoded);
+    assert!(slot.is_present());
 
-    let mut win1 = TextSystem::default();
-    let mut win2 = TextSystem::default();
-    let _ = win1.mask_cache_frame(true);
-    let _ = win2.mask_cache_frame(true);
-    assert!(win1.masks.offered.is_some());
-    assert!(win2.masks.offered.is_some());
-    let weak = Arc::downgrade(win1.masks.offered.as_ref().expect("win1 offered"));
+    let mut win1 = Masks::default();
+    let mut win2 = Masks::default();
+    win1.offered = slot.get();
+    win2.offered = slot.get();
+    let weak = Arc::downgrade(win1.offered.as_ref().expect("win1 offered"));
 
-    // Soft trim_unused() before Writing completes keeps OFFERED alive for startup warming.
-    win1.trim_unused();
-    assert!(HAS_OFFERED.load(Ordering::Acquire));
-    assert!(win1.masks.offered.is_some());
+    // Soft trim and idle rest before win1's write finishes keep the slot warm for startup.
+    win1.trim_with(&slot, false, true);
+    win1.trim_with(&slot, true, true);
+    assert!(slot.is_present());
+    assert!(win1.offered.is_some());
 
-    // Once win1 finishes writing (done == true), trim_unused() advances Writing -> Written and
-    // clears both win1.masks.offered and process-wide OFFERED.
-    win1.masks.saving.writing(Arc::new(AtomicBool::new(true)), 1);
-    win1.trim_unused();
-    assert!(matches!(win1.masks.saving, Saving::Written { .. }));
-    assert!(win1.masks.offered.is_none());
-    assert!(!HAS_OFFERED.load(Ordering::Acquire));
-    assert!(OFFERED.lock().unwrap_or_else(|e| e.into_inner()).is_none());
+    // Once win1 finishes writing (done == true), trim_with routes through Saving::step(Settle),
+    // transitions Writing -> Written, drops win1.offered, and clears the matching slot.
+    win1.saving.writing(Arc::new(AtomicBool::new(true)), 1);
+    win1.trim_with(&slot, false, true);
+    assert!(matches!(win1.saving, Saving::Written { .. }));
+    assert!(win1.offered.is_none());
+    assert!(!slot.is_present());
 
-    // win2 releases its clone on rest() once OFFERED is gone, dropping the MaskCache allocation.
-    win2.rest();
-    assert!(win2.masks.offered.is_none());
+    // win2 drops its stale clone on rest() once the slot retired it, freeing the MaskCache.
+    win2.trim_with(&slot, true, true);
+    assert!(win2.offered.is_none());
     assert!(weak.upgrade().is_none(), "last Arc<MaskCache> must drop after rest()");
 
     // A later window opened post-boot starts cleanly with no offered snapshot and draws identically.
     let mut late = TextSystem::default();
-    let _ = late.mask_cache_frame(true);
+    late.masks.offered = slot.get();
     assert!(late.masks.offered.is_none());
     assert_eq!(slots(&mut late), drawn);
 
-    // Without a save sink / build stamp, idle rest() alone also releases OFFERED.
-    let decoded2 = decode(&encoded, Some(13)).expect("valid snapshot");
-    set_offered(decoded2);
-    let mut win3 = TextSystem::default();
-    let _ = win3.mask_cache_frame(true);
-    let weak2 = Arc::downgrade(win3.masks.offered.as_ref().expect("win3 offered"));
-    if SINK.get().is_none() || build_stamp().is_none() {
-        win3.rest();
-        assert!(win3.masks.offered.is_none());
-        assert!(!HAS_OFFERED.load(Ordering::Acquire));
-        assert!(weak2.upgrade().is_none());
-    } else {
-        clear_offered();
-        win3.rest();
-    }
+    // Arc::ptr_eq guard: a settled window never discards a newer offer() placed in the slot.
+    slot.set(decode(&encoded, Some(13)).expect("v1"));
+    let mut older = Masks::default();
+    older.offered = slot.get();
+    let older_weak = Arc::downgrade(older.offered.as_ref().expect("older offered"));
+    slot.set(decode(&encoded, Some(13)).expect("v2"));
+    let newer_arc = slot.get().expect("v2 present");
+    older.saving.writing(Arc::new(AtomicBool::new(true)), 1);
+    older.trim_with(&slot, false, true);
+    assert!(older.offered.is_none());
+    assert!(older_weak.upgrade().is_none(), "old snapshot dropped");
+    assert!(slot.holds_same(&newer_arc), "newer offer() must remain intact");
+    drop(newer_arc);
+
+    // Without a save sink / build stamp, soft trim keeps it, while idle rest releases the matching slot.
+    let mut ro = Masks::default();
+    ro.offered = slot.get();
+    let ro_weak = Arc::downgrade(ro.offered.as_ref().expect("ro offered"));
+    ro.trim_with(&slot, false, false);
+    assert!(slot.is_present());
+    assert!(ro.offered.is_some());
+    ro.trim_with(&slot, true, false);
+    assert!(ro.offered.is_none());
+    assert!(!slot.is_present());
+    assert!(ro_weak.upgrade().is_none());
 }

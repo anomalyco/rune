@@ -417,7 +417,7 @@ impl TextSystem {
         self.paths.trim();
         self.windows.trim(idle_rest);
         self.apple.trim();
-        if idle_rest || self.color_bytes > crate::atlas::COLOR_GLYPH_IDLE_BUDGET {
+        if idle_rest && self.color_bytes > crate::atlas::COLOR_GLYPH_IDLE_BUDGET {
             self.evict_unused_color_glyphs(true);
         }
         shrink_map(&mut self.color_glyphs, 16);
