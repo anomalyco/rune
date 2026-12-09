@@ -7,39 +7,8 @@ use bytemuck::{Pod, Zeroable};
 
 use rune_core::{Blend, Color};
 
+use crate::layer::{ClipCurve, LayerSpec, encode_signed_clip_radius, layer_blur_sigma};
 use crate::shader_consts;
-
-/// Maximum Gaussian blur standard deviation (in device pixels) supported on isolated layers.
-pub const MAX_LAYER_BLUR_SIGMA: f32 = 64.0;
-
-/// Clamps a layer Gaussian blur standard deviation to `0.0..=MAX_LAYER_BLUR_SIGMA`, turning NaN
-/// into `0.0` so an invalid blur radius disables filtering.
-// Not `clamp`: that passes a NaN through, and a NaN blur radius must blur nothing.
-#[allow(clippy::manual_clamp)]
-#[inline]
-pub fn layer_blur_sigma(value: f32) -> f32 {
-    value.max(0.0).min(MAX_LAYER_BLUR_SIGMA)
-}
-
-/// Composition properties of an isolated subtree. Filters can extend this contract without
-/// changing painter-stream scopes or the target pool.
-#[derive(Clone, Copy, Debug)]
-pub struct LayerSpec {
-    pub opacity: f32,
-    pub blend: Blend,
-    /// Gaussian standard deviation in device pixels, clamped to 64. Zero bypasses filtering.
-    pub blur: f32,
-    /// Radius of the rounded `clip` rectangle, in device pixels; zero is rectangular and a
-    /// negative radius rounds with continuous corners (`El::continuous_corners`). Applied to
-    /// the completed layer after filtering. The caller supplies finite clip edges.
-    pub clip_radius: f32,
-}
-
-impl Default for LayerSpec {
-    fn default() -> Self {
-        Self { opacity: 1.0, blend: Blend::SourceOver, blur: 0.0, clip_radius: 0.0 }
-    }
-}
 
 /// Primitive kind stored in [`Instance::params`]`[1]`.
 ///
@@ -555,11 +524,13 @@ impl Instance {
     }
 
     /// Rounded clipping shares the packed fade ABI across primitives and layer composites.
-    /// A negative radius keeps its sign: continuous corners (`corner_extent`).
+    /// Sanitizes `radius` (clamping negative and non-finite inputs to `0.0`) and encodes `curve`
+    /// into the internal signed-radius word in `fade[3]` (negative = continuous corners,
+    /// `corner_extent`).
     #[inline]
     #[doc(hidden)]
-    pub fn round_clip(&mut self, radius: f32) {
-        self.round_clip_corners([radius; 4]);
+    pub fn round_clip(&mut self, radius: f32, curve: ClipCurve) {
+        self.round_clip_corners([encode_signed_clip_radius(radius, curve); 4]);
     }
 
     #[inline]
@@ -575,7 +546,7 @@ impl Instance {
         let mut instance = Self { rect: bounds, clip, fill: [0.0, 0.0, 0.0, spec.opacity.clamp(0.0, 1.0)],
             params: [if spec.blend == Blend::PlusLighter { shader_consts::LAYER_ADDITIVE_PARAM } else { 0.0 }, KIND_LAYER,
                 layer_blur_sigma(spec.blur), 0.0], ..Self::zeroed() };
-        instance.round_clip(spec.clip_radius);
+        instance.round_clip(spec.clip_radius, spec.clip_curve);
         instance
     }
 

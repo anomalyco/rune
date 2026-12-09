@@ -572,7 +572,7 @@ impl RuntimeCore {
             let mut marker = Instance::begin_layer([r[0], r[1], w, h], *clip,
                 crate::render::LayerSpec { opacity: paint_own * pinh.paint_opacity,
                     blend: if dissolve { crate::render::Blend::PlusLighter } else { crate::render::Blend::SourceOver },
-                    blur: p.blur * sc * s, clip_radius: 0.0 });
+                    blur: p.blur * sc * s, clip_radius: 0.0, clip_curve: crate::render::ClipCurve::Circular });
             marker.fade = crate::render::pack_fade(*fade, *fade_origin, *clip);
             if let Some((_, radii)) = *rounded { marker.round_clip_corners(radii); }
             if shader_isolate && let Some(shader) = own_shader.as_ref() {

@@ -2,6 +2,7 @@
 //! cross-crate outline texture width assertion and `end_layer` scope folding (which touches
 //! `SurfaceDraw` from `rune-media`).
 
+pub use rune_paint::ClipCurve;
 pub(crate) use rune_paint::Globals;
 pub(crate) use rune_paint::INSTANCE_WORDS;
 pub use rune_paint::Instance;
