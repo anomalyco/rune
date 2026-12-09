@@ -388,6 +388,9 @@ pub struct Scene {
     presence_opacity_tracks: FxMap<u64, TrackId>,
     /// `keep_flights`: landings leave motion already on its way to the same value.
     keep: bool,
+    /// Monotonic counter bumped on presence-mutating operations (`insert`, `remove`, `unmount`,
+    /// `reenter`, finished exit removal) so callers can detect external mutations.
+    mutation_gen: u64,
 }
 
 impl Default for Scene {
@@ -427,6 +430,7 @@ impl Scene {
             transition_opacity_motion: FxMap::default(),
             presence_opacity_tracks: FxMap::default(),
             keep: false,
+            mutation_gen: 0,
         }
     }
 
@@ -622,6 +626,17 @@ impl Scene {
         self.index.is_empty()
     }
 
+    /// Monotonic counter bumped whenever a node is inserted, removed, unmounted, or re-entered.
+    #[inline]
+    pub fn mutation_gen(&self) -> u64 {
+        self.mutation_gen
+    }
+
+    #[inline]
+    pub(super) fn bump_mutation_gen(&mut self) {
+        self.mutation_gen = self.mutation_gen.wrapping_add(1);
+    }
+
     fn slot(&self, id: NodeId) -> Option<usize> {
         self.index.get(&id.0).map(|&i| i as usize)
     }
@@ -635,6 +650,7 @@ impl Scene {
 
     /// Unmounts a node and its subtree now (no exit), reporting them in `exited`.
     fn remove_now(&mut self, i: usize) {
+        self.bump_mutation_gen();
         // Children first.
         let mut c = self.nodes[i].first_child;
         while c != NONE {

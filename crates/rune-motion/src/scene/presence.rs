@@ -19,6 +19,7 @@ impl Scene {
     /// [`land_waiting`](Self::land_waiting) lands it. Removed while it waits, it unmounts at
     /// once if its insertion effect is invisible, or else leaves from that effect.
     pub fn insert_delayed(&mut self, id: NodeId, spec: NodeSpec, mount: Mount, delay: f32) {
+        self.bump_mutation_gen();
         if let Some(i) = self.slot(id) {
             self.nodes[i].transition = spec.transition;
             let exiting = self.nodes[i].presence.exiting();
@@ -301,6 +302,7 @@ impl Scene {
         if self.nodes[i].presence.exiting() {
             return;
         }
+        self.bump_mutation_gen();
         let p = self.presence_now(i);
         let p_fx = self.presence_opacity_now(i, p);
         let rem = self.nodes[i].transition.removal.kit_rules(true);
@@ -353,6 +355,7 @@ impl Scene {
         if let Some(i) = self.slot(id)
             && self.nodes[i].presence.resting()
         {
+            self.bump_mutation_gen();
             self.track_set(i, prop::PRESENCE, 0.0);
             if self.presence_opacity_track(i).is_some() || self.enter_opacity_anim(i).is_some() {
                 self.track_set(i, prop::PRESENCE_OPACITY, 0.0);

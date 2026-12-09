@@ -75,6 +75,113 @@ pub(in crate::runtime) fn is_in_clean_spans(spans: &[CleanApplySpan], i: usize) 
     }
 }
 
+/// Visits every index in `0..old_len` outside matching [`ReusedSpan`]s, stopping early if `f`
+/// returns `true`. When `only_moved` is true, skips only spans where every old slot is a
+/// `Node::moved_stub`; otherwise skips every `same_path` span. Fast-paths ordered spans with
+/// zero allocation; falls back to sorting into `spans_scratch` only when spans arrive out of
+/// `old_start` order.
+pub(in crate::runtime) fn any_outside_old_spans(
+    old_len: usize,
+    new_len: usize,
+    reused: &[ReusedSpan],
+    only_moved: bool,
+    spans_scratch: &mut Vec<(usize, usize)>,
+    mut f: impl FnMut(usize) -> bool,
+) -> bool {
+    if old_len == 0 {
+        return false;
+    }
+    let active = |s: &ReusedSpan| -> bool {
+        let ok = if only_moved { s.moved } else { s.same_path };
+        ok && s.len > 0
+            && s.old_start.checked_add(s.len).is_some_and(|e| e <= old_len)
+            && s.new_start.checked_add(s.len).is_some_and(|e| e <= new_len)
+    };
+    let mut prev_end = 0usize;
+    let mut ordered = true;
+    let mut any_span = false;
+    for s in reused {
+        if !active(s) {
+            continue;
+        }
+        any_span = true;
+        if s.old_start < prev_end {
+            ordered = false;
+            break;
+        }
+        prev_end = s.old_start + s.len;
+    }
+    if !any_span {
+        for oi in 0..old_len {
+            if f(oi) {
+                return true;
+            }
+        }
+        return false;
+    }
+    if ordered {
+        let mut cur = 0usize;
+        for s in reused {
+            if !active(s) {
+                continue;
+            }
+            for oi in cur..s.old_start {
+                if f(oi) {
+                    return true;
+                }
+            }
+            cur = s.old_start + s.len;
+        }
+        for oi in cur..old_len {
+            if f(oi) {
+                return true;
+            }
+        }
+        return false;
+    }
+    spans_scratch.clear();
+    spans_scratch.extend(
+        reused
+            .iter()
+            .filter(|s| active(s))
+            .map(|s| (s.old_start, s.old_start + s.len)),
+    );
+    spans_scratch.sort_unstable_by_key(|&(start, _)| start);
+    let mut cur = 0usize;
+    for &(start, end) in spans_scratch.iter() {
+        for oi in cur..start {
+            if f(oi) {
+                return true;
+            }
+        }
+        if end > cur {
+            cur = end;
+        }
+    }
+    for oi in cur..old_len {
+        if f(oi) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Visits every index in `0..old_len` outside matching [`ReusedSpan`]s.
+#[inline]
+pub(in crate::runtime) fn for_each_outside_old_spans(
+    old_len: usize,
+    new_len: usize,
+    reused: &[ReusedSpan],
+    only_moved: bool,
+    spans_scratch: &mut Vec<(usize, usize)>,
+    mut f: impl FnMut(usize),
+) {
+    any_outside_old_spans(old_len, new_len, reused, only_moved, spans_scratch, |oi| {
+        f(oi);
+        false
+    });
+}
+
 fn push_clean_span(out: &mut Vec<CleanApplySpan>, new_start: usize, old_start: usize, len: usize) {
     if let Some(last) = out.last_mut()
         && last.new_start + last.len == new_start
@@ -87,25 +194,42 @@ fn push_clean_span(out: &mut Vec<CleanApplySpan>, new_start: usize, old_start: u
 }
 
 impl CommitState {
+    #[allow(clippy::too_many_arguments)]
+    #[inline]
     fn node_clean_for_apply(
         tree: &types::TreeState,
         scene: &Scene,
         motion: &tracks::MotionState,
         live_rows: &HashMap<NodeId, row_reorder::LiveRow>,
+        entering_ids: &HashSet<NodeId>,
         new_n: &Node,
         old_n: &Node,
         any_animating: bool,
+        assume_present: bool,
+        has_entering: bool,
+        has_live_rows: bool,
+        has_flights: bool,
+        has_aspect_snap: bool,
+        span_has_matched_or_loop: bool,
+        span_has_reveal_text: bool,
     ) -> bool {
-        new_n.id == old_n.id
-            && new_n.local == old_n.local
+        if new_n.id != old_n.id || new_n.local != old_n.local || old_n.group_fade() {
+            return false;
+        }
+        let is_present = if assume_present {
+            let ok = !has_entering || !entering_ids.contains(&new_n.id);
+            debug_assert_eq!(scene.phase(new_n.id) == Some(PresencePhase::Present), ok);
+            ok
+        } else {
+            scene.phase(new_n.id) == Some(PresencePhase::Present)
+        };
+        is_present
             && (!any_animating || !scene.store().is_node_animating(new_n.id))
-            && scene.phase(new_n.id) == Some(PresencePhase::Present)
-            && !old_n.group_fade()
-            && new_n.cold.get().is_none_or(|c| c.matched.is_none() && c.looping.is_none())
-            && (live_rows.is_empty() || !live_rows.contains_key(&new_n.id))
-            && (motion.flying.is_empty() || !motion.flying.iter().any(|f| f.0 == new_n.id))
-            && (tree.aspect_snap.is_empty() || !tree.aspect_snap.contains(&new_n.id))
-            && new_n.text().is_none_or(|t| t.reveal < 0.0 || motion.reveal_caught_up(new_n.id, t.display_str(new_n.input.as_deref()).len()))
+            && (!span_has_matched_or_loop || new_n.cold.get().is_none_or(|c| c.matched.is_none() && c.looping.is_none()))
+            && (!has_live_rows || !live_rows.contains_key(&new_n.id))
+            && (!has_flights || !motion.flying.iter().any(|f| f.0 == new_n.id))
+            && (!has_aspect_snap || !tree.aspect_snap.contains(&new_n.id))
+            && (!span_has_reveal_text || new_n.text().is_none_or(|t| t.reveal < 0.0 || motion.reveal_caught_up(new_n.id, t.display_str(new_n.input.as_deref()).len())))
     }
 
     fn first_child_snaps_moved(&self, scene: &Scene, nodes: &[Node], i: usize) -> bool {
@@ -125,6 +249,7 @@ impl CommitState {
 
     /// Fills `out` with maximal contiguous clean sub-runs inside reused memo slices that can
     /// skip `apply`'s per-node diff loop.
+    #[cfg(test)]
     #[allow(clippy::too_many_arguments)]
     pub(in crate::runtime) fn clean_apply_spans(
         &self,
@@ -138,15 +263,46 @@ impl CommitState {
         reorder_jump: impl Fn(usize) -> f32,
         out: &mut Vec<CleanApplySpan>,
     ) {
+        let empty_entering = HashSet::default();
+        self.clean_apply_spans_with_summary(
+            tree, scene, motion, live_rows, None, &empty_entering, false, 0,
+            nodes, reused, can_skip, reorder_jump, out,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(in crate::runtime) fn clean_apply_spans_with_summary(
+        &self,
+        tree: &types::TreeState,
+        scene: &Scene,
+        motion: &tracks::MotionState,
+        live_rows: &HashMap<NodeId, row_reorder::LiveRow>,
+        summary: Option<&super::apply::scan::TreeScanSummary>,
+        entering_ids: &HashSet<NodeId>,
+        assume_old_present: bool,
+        prev_present_len: usize,
+        nodes: &[Node],
+        reused: &[ReusedSpan],
+        can_skip: bool,
+        reorder_jump: impl Fn(usize) -> f32,
+        out: &mut Vec<CleanApplySpan>,
+    ) {
         out.clear();
         if !can_skip || reused.is_empty() { return; }
         out.reserve(reused.len());
         let any_animating = scene.store().active_len() > 0;
+        let has_entering = !entering_ids.is_empty();
+        let has_live_rows = !live_rows.is_empty();
         let has_flights = !motion.flying.is_empty();
+        let has_aspect_snap = !tree.aspect_snap.is_empty();
         for span in reused {
             if !span.same_path || span.len == 0 || span.old_start + span.len > tree.nodes.len() || span.new_start + span.len > nodes.len() { continue; }
             let (r_new, r_old) = (&nodes[span.new_start], &tree.nodes[span.old_start]);
             if !scene.contains(r_new.id) || matches!(scene.phase(r_new.id), Some(PresencePhase::Exiting { .. })) { continue; }
+            let span_assume_present = assume_old_present && span.old_start + span.len <= prev_present_len;
+            let span_end = span.new_start + span.len;
+            let span_has_matched_or_loop = summary.is_none_or(|s| s.has_any_in_matched_or_loop(span.new_start, span_end));
+            let span_has_reveal_text = summary.is_none_or(|s| s.has_any_in_reveal_text(span.new_start, span_end));
             let mut scene_rect = r_new.local;
             if !self.virtuals.is_empty() && let Some(v) = r_new.parent().and_then(|p| self.virtuals.get(nodes[p].path.as_str())) && v.uses_growth_rows() { scene_rect.y -= v.taffy_before(); }
             let parent_top_clean = r_new.in_row() != RowLayout::Snaps
@@ -159,7 +315,11 @@ impl CommitState {
                         }
                     })
                 });
-            let root_clean = Self::node_clean_for_apply(tree, scene, motion, live_rows, r_new, r_old, any_animating)
+            let root_clean = Self::node_clean_for_apply(
+                tree, scene, motion, live_rows, entering_ids, r_new, r_old,
+                any_animating, span_assume_present, has_entering, has_live_rows, has_flights,
+                has_aspect_snap, span_has_matched_or_loop, span_has_reveal_text,
+            )
                 && parent_top_clean
                 && r_new.parent().map(|p| nodes[p].id) == r_old.parent().map(|p| tree.nodes[p].id)
                 && (self.virtuals.is_empty() || !self.virtuals.contains_key(r_new.path.as_str()))
@@ -182,7 +342,11 @@ impl CommitState {
             for k in 1..span.len {
                 let ni = span.new_start + k;
                 let oi = span.old_start + k;
-                if Self::node_clean_for_apply(tree, scene, motion, live_rows, &nodes[ni], &tree.nodes[oi], any_animating) {
+                if Self::node_clean_for_apply(
+                    tree, scene, motion, live_rows, entering_ids, &nodes[ni], &tree.nodes[oi],
+                    any_animating, span_assume_present, has_entering, has_live_rows, has_flights,
+                    has_aspect_snap, span_has_matched_or_loop, span_has_reveal_text,
+                ) {
                     run_start.get_or_insert(k);
                 } else {
                     if let Some(start) = run_start.take() {

@@ -234,6 +234,7 @@ impl<'a> SkipRanges<'a> {
 /// Interior nodes (`1..span.len`) of `same_path` reused memo subtrees have identical internal
 /// children and keys between `old_nodes` and `nodes` and are skipped; each span root (`0`) stays
 /// checked under its parent.
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 pub(super) fn check_unkeyed_shifts(
     old_nodes: &[Node],
@@ -246,15 +247,40 @@ pub(super) fn check_unkeyed_shifts(
     new_unkeyed: &mut Vec<u32>,
     snap: &mut Vec<bool>,
 ) {
+    let mut touched = Vec::new();
+    check_unkeyed_shifts_into(
+        old_nodes, nodes, reused, node_index, taffy, key_warnings, old_unkeyed, new_unkeyed,
+        &mut touched, snap,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn check_unkeyed_shifts_into(
+    old_nodes: &[Node],
+    nodes: &[Node],
+    reused: &[memo_reuse::ReusedSpan],
+    node_index: &NodeIndex,
+    taffy: &LayoutEngine,
+    key_warnings: &mut Option<Vec<String>>,
+    old_unkeyed: &mut Vec<u32>,
+    new_unkeyed: &mut Vec<u32>,
+    touched: &mut Vec<usize>,
+    snap: &mut Vec<bool>,
+) {
     snap.clear();
     if old_nodes.is_empty() || nodes.is_empty() {
         return;
     }
 
-    old_unkeyed.clear();
-    old_unkeyed.resize(nodes.len(), 0);
-    new_unkeyed.clear();
-    new_unkeyed.resize(nodes.len(), 0);
+    if old_unkeyed.len() < nodes.len() {
+        old_unkeyed.resize(nodes.len(), 0);
+    }
+    if new_unkeyed.len() < nodes.len() {
+        new_unkeyed.resize(nodes.len(), 0);
+    }
+    debug_assert!(old_unkeyed[..nodes.len()].iter().all(|&c| c == 0));
+    debug_assert!(new_unkeyed[..nodes.len()].iter().all(|&c| c == 0));
+    touched.clear();
 
     let old_skip = SkipRanges::build(reused, old_nodes.len(), nodes.len(), true);
     let new_skip = SkipRanges::build(reused, old_nodes.len(), nodes.len(), false);
@@ -266,102 +292,107 @@ pub(super) fn check_unkeyed_shifts(
             return;
         }
         let Some(old_parent) = old_nodes.get(op) else { return };
-        if let Some(count) = node_index
-            .get(&old_parent.id)
-            .and_then(|&new_p| old_unkeyed.get_mut(new_p))
+        if let Some(&new_p) = node_index.get(&old_parent.id)
+            && new_p < nodes.len()
         {
-            *count = count.saturating_add(1);
+            if old_unkeyed[new_p] == 0 {
+                touched.push(new_p);
+            }
+            old_unkeyed[new_p] = old_unkeyed[new_p].saturating_add(1);
         }
     });
 
     new_skip.for_each_index(nodes.len(), |i| {
         let n = &nodes[i];
         let Some(p) = n.parent() else { return };
-        if n.key.is_none()
-            && let Some(count) = new_unkeyed.get_mut(p)
-        {
-            *count = count.saturating_add(1);
+        if n.key.is_none() && p < nodes.len() {
+            if new_unkeyed[p] == 0 && old_unkeyed[p] == 0 {
+                touched.push(p);
+            }
+            new_unkeyed[p] = new_unkeyed[p].saturating_add(1);
         }
     });
 
-    let any_changed = old_unkeyed
-        .iter()
-        .zip(new_unkeyed.iter())
-        .any(|(&o, &n)| o != n && o > 0 && n > 0);
-    if !any_changed {
-        return;
+    let any_changed = touched.iter().any(|&p| {
+        let (o, n) = (old_unkeyed[p], new_unkeyed[p]);
+        o != n && o > 0 && n > 0
+    });
+    if any_changed {
+        let mut old_by_id: HashMap<NodeId, usize> = HashMap::default();
+        old_skip.for_each_index(old_nodes.len(), |o| {
+            let old = &old_nodes[o];
+            let Some(op) = old.parent() else { return };
+            let Some(old_parent) = old_nodes.get(op) else { return };
+            let Some(&new_p) = node_index.get(&old_parent.id).filter(|&&p| p < nodes.len()) else { return };
+            let (oc, nc) = (old_unkeyed[new_p], new_unkeyed[new_p]);
+            if oc == nc || oc == 0 || nc == 0 {
+                return;
+            }
+            if old_is_unkeyed(old, nodes, node_index) {
+                old_by_id.insert(old.id, o);
+            }
+        });
+
+        if !old_by_id.is_empty() {
+            let check_warn = cfg!(debug_assertions) || key_warnings.is_some();
+            let mut seen_unkeyed: HashMap<usize, u32> = HashMap::default();
+            let mut parent_warned_this_commit: HashSet<usize> = HashSet::default();
+
+            new_skip.for_each_index(nodes.len(), |i| {
+                let n = &nodes[i];
+                let Some(p) = n.parent() else { return };
+                if n.key.is_some() {
+                    return;
+                }
+                let Some(&oc) = old_unkeyed.get(p) else { return };
+                let nc = new_unkeyed[p];
+                if oc == nc || oc == 0 || nc == 0 {
+                    return;
+                }
+                let counter = seen_unkeyed.entry(p).or_insert(0);
+                let ord = *counter;
+                *counter += 1;
+
+                let Some(&o) = old_by_id.get(&n.id) else { return };
+                let old = &old_nodes[o];
+                if old.parent().and_then(|op| old_nodes.get(op)).is_none_or(|op| op.id != nodes[p].id) {
+                    return;
+                }
+
+                if taffy.style(n.taffy).position() == Position::Absolute && old.local != n.local {
+                    if snap.is_empty() {
+                        snap.resize(nodes.len(), false);
+                    }
+                    snap[i] = true;
+                }
+
+                if check_warn && ord < oc.min(nc) && !parent_warned_this_commit.contains(&p) {
+                    let new_mask = input_handler_mask(n);
+                    let (old_role, old_mask) = if old.is_moved_stub() {
+                        (n.role(), new_mask)
+                    } else {
+                        (old.role(), input_handler_mask(old))
+                    };
+                    let changed = rect_changed(old.local, n.local) || old_role != n.role() || old_mask != new_mask;
+                    if changed
+                        && (new_mask != 0
+                            || old_mask != 0
+                            || subtree_takes_input(nodes, i)
+                            || (!old.is_moved_stub() && subtree_takes_input(old_nodes, o)))
+                    {
+                        parent_warned_this_commit.insert(p);
+                        emit_warning(&nodes[p].path, &n.path, oc, nc, key_warnings);
+                    }
+                }
+            });
+        }
     }
 
-    let mut old_by_id: HashMap<NodeId, usize> = HashMap::default();
-    old_skip.for_each_index(old_nodes.len(), |o| {
-        let old = &old_nodes[o];
-        let Some(op) = old.parent() else { return };
-        let Some(old_parent) = old_nodes.get(op) else { return };
-        let Some(&new_p) = node_index.get(&old_parent.id).filter(|&&p| p < nodes.len()) else { return };
-        let (oc, nc) = (old_unkeyed[new_p], new_unkeyed[new_p]);
-        if oc == nc || oc == 0 || nc == 0 {
-            return;
-        }
-        if old_is_unkeyed(old, nodes, node_index) {
-            old_by_id.insert(old.id, o);
-        }
-    });
-
-    if old_by_id.is_empty() {
-        return;
+    for &p in touched.iter() {
+        old_unkeyed[p] = 0;
+        new_unkeyed[p] = 0;
     }
-
-    let check_warn = cfg!(debug_assertions) || key_warnings.is_some();
-    let mut seen_unkeyed: HashMap<usize, u32> = HashMap::default();
-    let mut parent_warned_this_commit: HashSet<usize> = HashSet::default();
-
-    new_skip.for_each_index(nodes.len(), |i| {
-        let n = &nodes[i];
-        let Some(p) = n.parent() else { return };
-        if n.key.is_some() {
-            return;
-        }
-        let Some(&oc) = old_unkeyed.get(p) else { return };
-        let nc = new_unkeyed[p];
-        if oc == nc || oc == 0 || nc == 0 {
-            return;
-        }
-        let counter = seen_unkeyed.entry(p).or_insert(0);
-        let ord = *counter;
-        *counter += 1;
-
-        let Some(&o) = old_by_id.get(&n.id) else { return };
-        let old = &old_nodes[o];
-        if old.parent().and_then(|op| old_nodes.get(op)).is_none_or(|op| op.id != nodes[p].id) {
-            return;
-        }
-
-        if taffy.style(n.taffy).position() == Position::Absolute && old.local != n.local {
-            if snap.is_empty() {
-                snap.resize(nodes.len(), false);
-            }
-            snap[i] = true;
-        }
-
-        if check_warn && ord < oc.min(nc) && !parent_warned_this_commit.contains(&p) {
-            let new_mask = input_handler_mask(n);
-            let (old_role, old_mask) = if old.is_moved_stub() {
-                (n.role(), new_mask)
-            } else {
-                (old.role(), input_handler_mask(old))
-            };
-            let changed = rect_changed(old.local, n.local) || old_role != n.role() || old_mask != new_mask;
-            if changed
-                && (new_mask != 0
-                    || old_mask != 0
-                    || subtree_takes_input(nodes, i)
-                    || (!old.is_moved_stub() && subtree_takes_input(old_nodes, o)))
-            {
-                parent_warned_this_commit.insert(p);
-                emit_warning(&nodes[p].path, &n.path, oc, nc, key_warnings);
-            }
-        }
-    });
+    touched.clear();
 }
 
 /// Isolates unkeyed-shift debug warn-once tracking on the current thread for the duration of a test.

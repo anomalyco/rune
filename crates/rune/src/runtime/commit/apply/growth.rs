@@ -6,7 +6,7 @@ impl RuntimeCore {
     #[allow(clippy::too_many_arguments)]
     pub(super) fn apply_growth_stacks(
         &mut self,
-        start: usize,
+        growth_indices: &[usize],
         nodes: &[Node],
         taffy: &LayoutEngine,
         tx: &Tx,
@@ -22,7 +22,7 @@ impl RuntimeCore {
         live_by_id: &mut HashMap<NodeId, row_reorder::LiveRow>,
         exit_parents: &mut HashSet<NodeId>,
     ) {
-        for c in start..nodes.len() {
+        for &c in growth_indices {
             if nodes[c].cold.get().is_none_or(|nd| nd.growth.is_none()) { continue }
             self.apply_growth_stack(
                 c, nodes, taffy, tx, scratch, held, unseen_ids,

@@ -1,0 +1,701 @@
+//! Parity tests for `RuntimeCore::apply` fast paths: skipping `memo_reused` spans in `any_gone`,
+//! `preserve_unchanged_epochs`, `carry_live_bindings`, `scan_new_tree`, `landing_holds`, scroll
+//! viewport sync, `clean_apply_spans`, `check_unkeyed_shifts_into`, and the
+//! `update_layer_paint_order` structural guard.
+use super::*;
+use crate::el::{Align, Side};
+use crate::{Color, Cx, El, Env, Runtime, ScrollSpec, col, el, memo, text};
+
+#[test]
+fn any_outside_old_spans_matches_full_scan_for_ordered_reordered_and_moved_modes() {
+    use memo_reuse::{ReusedSpan, any_outside_old_spans};
+
+    let old_len = 24usize;
+    let new_len = 26usize;
+
+    let collect_fast = |reused: &[ReusedSpan], only_moved: bool| -> Vec<usize> {
+        let mut scratch = Vec::new();
+        let mut visited = Vec::new();
+        let hit = any_outside_old_spans(old_len, new_len, reused, only_moved, &mut scratch, |oi| {
+            visited.push(oi);
+            false
+        });
+        assert!(!hit);
+        visited
+    };
+
+    let collect_naive = |reused: &[ReusedSpan], only_moved: bool| -> Vec<usize> {
+        (0..old_len)
+            .filter(|&oi| {
+                !reused.iter().any(|s| {
+                    let ok = if only_moved { s.moved } else { s.same_path };
+                    ok && s.len > 0
+                        && s.old_start.checked_add(s.len).is_some_and(|e| e <= old_len)
+                        && s.new_start.checked_add(s.len).is_some_and(|e| e <= new_len)
+                        && oi >= s.old_start
+                        && oi < s.old_start + s.len
+                })
+            })
+            .collect()
+    };
+
+    // Ordered spans (zero-alloc path) with mixed `moved`, `same_path: false`, and out-of-bounds.
+    let ordered = [
+        ReusedSpan { new_start: 1, old_start: 2, len: 4, same_path: true, moved: true },
+        ReusedSpan { new_start: 6, old_start: 7, len: 3, same_path: true, moved: false },
+        ReusedSpan { new_start: 10, old_start: 11, len: 3, same_path: false, moved: false },
+        ReusedSpan { new_start: 15, old_start: 16, len: 4, same_path: true, moved: true },
+        ReusedSpan { new_start: 24, old_start: 22, len: 5, same_path: true, moved: true },
+    ];
+    assert_eq!(collect_fast(&ordered, false), collect_naive(&ordered, false));
+    assert_eq!(collect_fast(&ordered, true), collect_naive(&ordered, true));
+
+    // Reordered `old_start` (sorted fallback path).
+    let reordered = [
+        ReusedSpan { new_start: 1, old_start: 14, len: 4, same_path: true, moved: true },
+        ReusedSpan { new_start: 6, old_start: 3, len: 5, same_path: true, moved: false },
+        ReusedSpan { new_start: 12, old_start: 9, len: 2, same_path: true, moved: true },
+    ];
+    assert_eq!(collect_fast(&reordered, false), collect_naive(&reordered, false));
+    assert_eq!(collect_fast(&reordered, true), collect_naive(&reordered, true));
+
+    // Early exit stops at the first matching un-reused index.
+    let mut scratch = Vec::new();
+    let mut seen = Vec::new();
+    let found = any_outside_old_spans(old_len, new_len, &reordered, false, &mut scratch, |oi| {
+        seen.push(oi);
+        oi == 8
+    });
+    assert!(found);
+    assert_eq!(seen, vec![0, 1, 2, 8]);
+}
+
+#[test]
+fn any_gone_parity_across_streaming_memo_reuse_removal_and_revival() {
+    #[derive(Clone)]
+    struct State {
+        use_memo: bool,
+        tokens: u32,
+        show_badge: bool,
+    }
+
+    fn view(s: &State, _: &mut Cx<State>) -> El {
+        let past = |k: u32| {
+            let build = move || {
+                col().size(200.0, 24.0).children([
+                    text(format!("row-{k}")),
+                    el().size(12.0, 12.0).fill(Color::WHITE),
+                ])
+            };
+            if s.use_memo {
+                memo(format!("past-{k}"), k, build)
+            } else {
+                build().key(format!("past-{k}"))
+            }
+        };
+        let mut root = col().w_full().h_full().children((0..8).map(past));
+        if s.show_badge {
+            root = root.child(
+                el().key("badge")
+                    .size(40.0, 20.0)
+                    .fill(Color::BLACK)
+                    .transition(rune_motion::Transition::opacity()),
+            );
+        }
+        root.child(text(format!("stream-{}", s.tokens)).key("stream"))
+    }
+
+    let make = |use_memo| {
+        Runtime::new(
+            State { use_memo, tokens: 0, show_badge: true },
+            view,
+            (400.0, 300.0),
+            Env::new(true, 1.0),
+        )
+    };
+    let (mut memo_rt, mut fresh_rt) = (make(true), make(false));
+    let mut t = 0.0;
+    memo_rt.frame(t);
+    fresh_rt.frame(t);
+
+    let step_both = |memo_rt: &mut Runtime<State>, fresh_rt: &mut Runtime<State>, t: &mut f64, f: fn(&mut State)| {
+        *t += 1.0 / 60.0;
+        memo_rt.update(|s, _| f(s));
+        fresh_rt.update(|s, _| f(s));
+        memo_rt.frame(*t);
+        fresh_rt.frame(*t);
+        assert_eq!(memo_rt.core().tree.nodes.len(), fresh_rt.core().tree.nodes.len());
+        assert_eq!(memo_rt.core().scene.exiting().len(), fresh_rt.core().scene.exiting().len());
+        for (a, b) in memo_rt.core().tree.nodes.iter().zip(&fresh_rt.core().tree.nodes) {
+            assert_eq!((a.id, a.parent(), a.local), (b.id, b.parent(), b.local));
+        }
+    };
+
+    // Streaming token with memo reuse (`any_gone == false`).
+    step_both(&mut memo_rt, &mut fresh_rt, &mut t, |s| s.tokens += 1);
+    assert!(memo_rt.core().scene.exiting().is_empty());
+
+    // Remove badge (`any_gone == true` -> retained exit node appended).
+    step_both(&mut memo_rt, &mut fresh_rt, &mut t, |s| s.show_badge = false);
+    assert_eq!(memo_rt.core().scene.exiting().len(), 1);
+
+    // Stream while badge is still exiting (exiting tail past `old_present_len` must keep `any_gone == true`).
+    step_both(&mut memo_rt, &mut fresh_rt, &mut t, |s| s.tokens += 1);
+    assert_eq!(memo_rt.core().scene.exiting().len(), 1);
+
+    // Revive badge mid-exit.
+    step_both(&mut memo_rt, &mut fresh_rt, &mut t, |s| s.show_badge = true);
+    assert!(memo_rt.core().scene.exiting().is_empty());
+}
+
+#[test]
+fn preserve_unchanged_epochs_skips_same_path_reused_spans_with_exact_parity() {
+    struct State {
+        streaming: u32,
+    }
+
+    fn view(s: &State, _: &mut Cx<State>) -> El {
+        col().w_full().h_full().children([
+            memo("fixed-memo", 1u32, || {
+                col().size(120.0, 40.0).children([
+                    el().key("m-a").size(20.0, 20.0).fill(Color::WHITE),
+                    text("memo-label").key("m-t"),
+                ])
+            }),
+            el().key("rebuilt-same").size(40.0, 20.0).fill(Color::BLACK),
+            text(format!("tok-{}", s.streaming)).key("rebuilt-diff"),
+        ])
+    }
+
+    let mut rt = Runtime::new(State { streaming: 0 }, view, (300.0, 200.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+
+    let find_epoch = |rt: &Runtime<State>, key: &str| {
+        let n = rt.core().tree.nodes.iter().find(|n| n.key.as_deref() == Some(key)).unwrap();
+        (n.epoch(), n.repainted())
+    };
+    let same_before = find_epoch(&rt, "rebuilt-same");
+    let memo_before = find_epoch(&rt, "m-a");
+    let diff_before = find_epoch(&rt, "rebuilt-diff");
+
+    rt.update(|s, _| s.streaming = 1);
+    rt.frame(1.0 / 60.0);
+
+    // Rebuilt unchanged node keeps its epoch; memo-reused node keeps its epoch; changed node bumps.
+    assert_eq!(find_epoch(&rt, "rebuilt-same").0, same_before.0);
+    assert!(!find_epoch(&rt, "rebuilt-same").1);
+    assert_eq!(find_epoch(&rt, "m-a").0, memo_before.0);
+    assert_ne!(find_epoch(&rt, "rebuilt-diff").0, diff_before.0);
+
+    // Direct call parity: `preserve_unchanged_epochs` with empty reused vs `same_path` reused span.
+    let core = rt.core();
+    let old_nodes = core.tree.nodes.clone();
+    let mut nodes_full = core.tree.nodes.clone();
+    for n in &mut nodes_full {
+        n.epoch = crate::runtime::paint_keep::next_epoch();
+    }
+    let memo_idx = old_nodes.iter().position(|n| n.key.as_deref() == Some("fixed-memo")).unwrap();
+    let mut nodes_fast = nodes_full.clone();
+    // Simulate a `same_path` moved memo span whose epochs already match `old_nodes`.
+    for k in 0..3 {
+        nodes_full[memo_idx + k].epoch = old_nodes[memo_idx + k].epoch;
+        nodes_fast[memo_idx + k].epoch = old_nodes[memo_idx + k].epoch;
+    }
+    let mut scratch = Vec::new();
+    let span = [memo_reuse::ReusedSpan {
+        new_start: memo_idx,
+        old_start: memo_idx,
+        len: 3,
+        same_path: true,
+        moved: true,
+    }];
+    keep_epoch::preserve_unchanged_epochs(&old_nodes, &mut nodes_full, &[], &mut scratch, &core.tree.node_index, &[], &core.text);
+    keep_epoch::preserve_unchanged_epochs(&old_nodes, &mut nodes_fast, &span, &mut scratch, &core.tree.node_index, &[], &core.text);
+    let epochs = |ns: &[Node]| ns.iter().map(|n| (n.epoch(), n.repainted())).collect::<Vec<_>>();
+    assert_eq!(epochs(&nodes_fast), epochs(&nodes_full));
+}
+
+#[test]
+fn scroll_viewport_sync_parity_across_memo_reused_scroll_containers() {
+    struct State {
+        use_memo: bool,
+        tick: u32,
+        stick: bool,
+    }
+
+    fn view(s: &State, _: &mut Cx<State>) -> El {
+        let stick = s.stick;
+        let build_scroll = move || {
+            let spec = if stick { ScrollSpec::stick_bottom() } else { ScrollSpec::default() };
+            col()
+                .size(200.0, 80.0)
+                .scroll(spec)
+                .children((0..10).map(|k| el().key(format!("item-{k}")).size(180.0, 24.0)))
+        };
+        let sc = if s.use_memo {
+            memo("memo-scroll", stick, build_scroll)
+        } else {
+            build_scroll().key("memo-scroll")
+        };
+        col().w_full().h_full().children([
+            sc,
+            text(format!("tick-{}", s.tick)).key("ticker"),
+        ])
+    }
+
+    let make = |use_memo| {
+        Runtime::new(State { use_memo, tick: 0, stick: true }, view, (300.0, 200.0), Env::new(true, 1.0))
+    };
+    let (mut memo_rt, mut fresh_rt) = (make(true), make(false));
+    memo_rt.frame(0.0);
+    fresh_rt.frame(0.0);
+
+    let scroll_state = |rt: &Runtime<State>| {
+        let id = rt.core().tree.nodes.iter().find(|n| n.key.as_deref() == Some("memo-scroll")).unwrap().id;
+        let st = rt.core().scroll.scrolls.get(&id).expect("scroll viewport registered");
+        (st.pinned(), st.let_down, st.slack.follow, st.slack.window)
+    };
+    assert_eq!(scroll_state(&memo_rt), scroll_state(&fresh_rt));
+    assert!(scroll_state(&memo_rt).0, "sticky viewport starts pinned");
+
+    // Memo-reused commit with `follow_edge` set.
+    memo_rt.update(|s, tx| { s.tick = 1; tx.follow_edge = true; });
+    fresh_rt.update(|s, tx| { s.tick = 1; tx.follow_edge = true; });
+    memo_rt.frame(1.0 / 60.0);
+    fresh_rt.frame(1.0 / 60.0);
+    assert_eq!(scroll_state(&memo_rt), scroll_state(&fresh_rt));
+
+    // Unpin by disabling `stick_bottom`.
+    memo_rt.update(|s, _| s.stick = false);
+    fresh_rt.update(|s, _| s.stick = false);
+    memo_rt.frame(2.0 / 60.0);
+    fresh_rt.frame(2.0 / 60.0);
+    assert_eq!(scroll_state(&memo_rt), scroll_state(&fresh_rt));
+    assert!(!scroll_state(&memo_rt).0);
+}
+
+#[test]
+fn landing_holds_skip_when_unchanged_and_fire_when_width_changes() {
+    struct State {
+        width: f32,
+        tick: u32,
+    }
+
+    fn view(s: &State, _: &mut Cx<State>) -> El {
+        col().w_full().h_full().children([
+            col()
+                .key("held-col")
+                .w(s.width)
+                .h(200.0)
+                .hold_landing_width()
+                .children([
+                    memo("held-child", 0u32, || {
+                        col().size(120.0, 40.0).child(text("stable"))
+                    }),
+                    text(format!("tok-{}", s.tick)).key("tok"),
+                ]),
+        ])
+    }
+
+    let mut rt = Runtime::new(State { width: 300.0, tick: 0 }, view, (500.0, 300.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+    let held_id = rt.core().tree.nodes.iter().find(|n| n.key.as_deref() == Some("held-col")).unwrap().id;
+    assert_eq!(rt.core().commit.apply_scratch.prev_summary.hold_landing.len(), 1);
+
+    // Streaming tick at unchanged width: `landing_holds` guard skips without activating a hold.
+    rt.update(|s, _| s.tick = 1);
+    rt.frame(1.0 / 60.0);
+    assert!(!rt.core().motion.holds_landing(held_id));
+
+    // Animated width change: `any_landing_hold_changing` triggers `landing_holds`.
+    rt.update(|s, _| s.width = 420.0);
+    rt.frame(2.0 / 60.0);
+    assert!(rt.core().motion.holds_landing(held_id));
+}
+
+#[test]
+fn revealed_summary_detects_conceal_across_memo_reuse_and_clean_spans_keep_scale_track() {
+    struct State {
+        revealed: bool,
+        tick: u32,
+        show_entering: bool,
+    }
+
+    fn view(s: &State, _: &mut Cx<State>) -> El {
+        let mut root = col().w_full().h_full().children([
+            memo("scaled-memo", 1u32, || {
+                col().size(100.0, 40.0).child(
+                    el().key("scaled-box").size(30.0, 30.0).scale(1.25).fill(Color::WHITE),
+                )
+            }),
+            text("top-secret")
+                .key("secret")
+                .secure()
+                .revealed(s.revealed),
+            text(format!("tick-{}", s.tick)).key("tick"),
+        ]);
+        if s.show_entering {
+            root = root.child(
+                el().key("entering-box")
+                    .size(20.0, 20.0)
+                    .fill(Color::BLACK)
+                    .transition(rune_motion::Transition::opacity()),
+            );
+        }
+        root
+    }
+
+    let mut rt = Runtime::new(
+        State { revealed: true, tick: 0, show_entering: false },
+        view,
+        (300.0, 200.0),
+        Env::new(true, 1.0),
+    );
+    rt.frame(0.0);
+    assert!(rt.core().commit.apply_scratch.has_revealed);
+    assert!(!rt.core().commit.apply_scratch.prev_summary.revealed.is_empty());
+    let scaled_track = |rt: &Runtime<State>| {
+        rt.core().tree.nodes.iter().find(|n| n.key.as_deref() == Some("scaled-box")).unwrap().scale_track()
+    };
+    assert!(scaled_track(&rt));
+
+    // Streaming commit while revealed: memo-reused `scaled-box` preserves `scale_track` via
+    // `sync_scale_tracks_for_span`, and `has_revealed` stays true.
+    rt.update(|s, _| s.tick = 1);
+    rt.frame(1.0 / 60.0);
+    assert!(rt.core().commit.apply_scratch.has_revealed);
+    assert!(scaled_track(&rt));
+
+    // Mount an entering node -> recorded in `entering_ids` until it settles to `Present`.
+    rt.update(|s, _| s.show_entering = true);
+    rt.frame(2.0 / 60.0);
+    let entering_id = rt.core().tree.nodes.iter().find(|n| n.key.as_deref() == Some("entering-box")).unwrap().id;
+    assert!(rt.core().commit.apply_scratch.entering_ids.contains(&entering_id));
+
+    // Once settled, `entering_ids` drains cleanly on the next commit.
+    rt.frame(3.0);
+    rt.update(|s, _| s.tick = 2);
+    rt.frame(3.1);
+    assert!(!rt.core().commit.apply_scratch.entering_ids.contains(&entering_id));
+    assert!(scaled_track(&rt));
+
+    // Conceal the revealed secure text -> `has_revealed` drops to false cleanly.
+    rt.update(|s, _| s.revealed = false);
+    rt.frame(3.2);
+    assert!(!rt.core().commit.apply_scratch.has_revealed);
+    assert!(rt.core().commit.apply_scratch.prev_summary.revealed.is_empty());
+}
+
+#[test]
+fn entering_ids_prunes_unmounted_entering_nodes_without_leaking() {
+    struct State {
+        show: bool,
+        tick: u32,
+    }
+
+    fn view(s: &State, _: &mut Cx<State>) -> El {
+        let mut root = col().w_full().h_full().child(text(format!("t-{}", s.tick)).key("t"));
+        if s.show {
+            root = root.child(
+                el().key("ephemeral")
+                    .size(20.0, 20.0)
+                    .fill(Color::WHITE)
+                    .transition(rune_motion::Transition::opacity()),
+            );
+        }
+        root
+    }
+
+    let mut rt = Runtime::new(State { show: false, tick: 0 }, view, (200.0, 200.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+    rt.update(|s, _| s.show = true);
+    rt.frame(1.0 / 60.0);
+    let eph_id = rt.core().tree.nodes.iter().find(|n| n.key.as_deref() == Some("ephemeral")).unwrap().id;
+    assert!(rt.core().commit.apply_scratch.entering_ids.contains(&eph_id));
+
+    // Remove the node immediately with `tx.instant()` so it unmounts (`phase == None`) while
+    // still recorded in `entering_ids`.
+    rt.update(|s, tx| {
+        s.show = false;
+        tx.instant();
+    });
+    rt.frame(2.0 / 60.0);
+    assert!(rt.scene.phase(eph_id).is_none());
+
+    // Next commit must prune the `None`-phase ID instead of leaking it in `entering_ids`.
+    rt.update(|s, _| s.tick = 1);
+    rt.frame(3.0 / 60.0);
+    assert!(rt.core().commit.apply_scratch.entering_ids.is_empty());
+}
+
+#[test]
+fn external_scene_mutation_disables_assume_old_present_and_reconciles_safely() {
+    struct State {
+        tick: u32,
+    }
+
+    fn view(s: &State, _: &mut Cx<State>) -> El {
+        col().w_full().h_full().children([
+            memo("stable-memo", 1u32, || {
+                col().size(120.0, 40.0).children([
+                    el().key("memo-a").size(20.0, 20.0).fill(Color::WHITE),
+                    el().key("memo-b").size(20.0, 20.0).fill(Color::BLACK),
+                ])
+            }),
+            text(format!("tok-{}", s.tick)).key("stream"),
+        ])
+    }
+
+    let mut rt = Runtime::new(State { tick: 0 }, view, (300.0, 200.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+    let victim = rt.core().tree.nodes.iter().find(|n| n.key.as_deref() == Some("memo-b")).unwrap().id;
+    assert!(rt.scene.contains(victim));
+
+    // Externally unmount a settled memoized child AND insert an unrelated node so
+    // `scene.len() >= old_present_len` and `exiting().is_empty()` both still hold.
+    let gen_before = rt.scene.mutation_gen();
+    rt.scene.unmount(victim);
+    rt.scene.insert(
+        NodeId(999_999),
+        rune_motion::NodeSpec::new(MRect::new(0.0, 0.0, 10.0, 10.0)),
+        rune_motion::Mount::Initial,
+    );
+    assert_ne!(rt.scene.mutation_gen(), gen_before);
+    assert!(!rt.scene.contains(victim));
+
+    // Next streaming commit detects `mutation_gen` mismatch, skips `assume_old_present`,
+    // and safely re-inserts the unmounted memoized node without tripping debug assertions.
+    rt.update(|s, _| s.tick = 1);
+    rt.frame(1.0 / 60.0);
+    assert!(rt.scene.contains(victim));
+}
+
+#[test]
+fn prune_exited_invalidates_prev_summary_and_rebuilds_cleanly() {
+    struct State {
+        show_badge: bool,
+        tick: u32,
+    }
+
+    fn view(s: &State, _: &mut Cx<State>) -> El {
+        let mut root = col().w_full().h_full().children([
+            memo("scroll-memo", 1u32, || {
+                col()
+                    .size(160.0, 60.0)
+                    .scroll(ScrollSpec::stick_bottom())
+                    .child(el().key("sc-item").size(140.0, 24.0))
+            }),
+            text(format!("tok-{}", s.tick)).key("tok"),
+        ]);
+        if s.show_badge {
+            root = root.child(
+                el().key("exit-badge")
+                    .size(30.0, 20.0)
+                    .fill(Color::BLACK)
+                    .transition(rune_motion::Transition::opacity()),
+            );
+        }
+        root
+    }
+
+    let mut rt = Runtime::new(State { show_badge: true, tick: 0 }, view, (300.0, 200.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+    assert_eq!(rt.core().commit.apply_scratch.prev_summary.scroll.len(), 1);
+
+    rt.update(|s, _| s.show_badge = false);
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.scene.exiting().len(), 1);
+
+    // Advance until exit finishes, then compact via `prune_exited`.
+    rt.frame(5.0);
+    rt.prune_exited();
+    assert!(rt.scene.exiting().is_empty());
+
+    // Commit after `prune_exited`: invalidated summary falls back cleanly and rebuilds exact indices.
+    rt.update(|s, _| s.tick = 1);
+    rt.frame(5.1);
+    let scroll_idx = rt.core().tree.nodes.iter().position(|n| n.key.as_deref() == Some("scroll-memo")).unwrap();
+    assert_eq!(rt.core().commit.apply_scratch.prev_summary.scroll, vec![scroll_idx]);
+
+    // Follow-up streaming commit reuses the rebuilt summary cleanly.
+    rt.update(|s, _| s.tick = 2);
+    rt.frame(5.2);
+    assert_eq!(rt.core().commit.apply_scratch.prev_summary.scroll, vec![scroll_idx]);
+}
+
+#[test]
+fn check_unkeyed_shifts_into_resets_touched_counters_across_repeated_commits() {
+    fn view(extra: &bool, _: &mut Cx<bool>) -> El {
+        let mut root = col().size(300.0, 200.0).child(
+            el().absolute(10.0, if *extra { 60.0 } else { 10.0 }).size(40.0, 20.0),
+        );
+        if *extra {
+            root = root.child(el().absolute(100.0, 10.0).size(20.0, 20.0));
+        }
+        root
+    }
+
+    let mut rt = Runtime::new(false, view, (300.0, 200.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+    let old_nodes = rt.core().tree.nodes.clone();
+    rt.update(|s, _| *s = true);
+    rt.frame(1.0 / 60.0);
+    let core = rt.core();
+
+    let mut old_u = Vec::new();
+    let mut new_u = Vec::new();
+    let mut touched = Vec::new();
+    let mut snap = Vec::new();
+    let mut warnings = Some(Vec::new());
+
+    for _ in 0..3 {
+        unkeyed::check_unkeyed_shifts_into(
+            &old_nodes,
+            &core.tree.nodes,
+            &[],
+            &core.tree.node_index,
+            &core.commit.layout,
+            &mut warnings,
+            &mut old_u,
+            &mut new_u,
+            &mut touched,
+            &mut snap,
+        );
+        assert!(snap.iter().any(|&s| s), "absolute unkeyed sibling must snap on shift");
+        assert!(old_u.iter().all(|&c| c == 0), "old_unkeyed must be reset to zero");
+        assert!(new_u.iter().all(|&c| c == 0), "new_unkeyed must be reset to zero");
+        assert!(touched.is_empty());
+    }
+}
+
+#[test]
+fn update_layer_paint_order_guard_skips_streaming_and_rebuilds_on_structural_changes() {
+    #[derive(Clone)]
+    struct State {
+        tokens: u32,
+        sticky: bool,
+        raised: bool,
+        order: i16,
+        prefix_before_memo: bool,
+        swap_siblings: bool,
+        extra_child: bool,
+        show_above: bool,
+    }
+
+    fn view(s: &State, _: &mut Cx<State>) -> El {
+        let mut header = el().key("header").size(200.0, 30.0).fill(Color::BLACK);
+        if s.sticky {
+            header = header.sticky_top(0.0);
+        }
+        let mut badge = el().key("badge").size(40.0, 20.0).paint_order(s.order);
+        if s.raised {
+            badge = badge.raise();
+        }
+        let body = memo("body-memo", 1u32, || {
+            col().size(200.0, 80.0).children([
+                el().key("row-1").size(180.0, 20.0),
+                el().key("row-2").size(180.0, 20.0),
+            ])
+        });
+        let stream = text(format!("stream-{}", s.tokens)).key("stream");
+        let mut root = col().w_full().h_full().child(header);
+        if s.prefix_before_memo {
+            root = root.child(el().key("prefix").size(10.0, 10.0));
+        }
+        if s.swap_siblings {
+            root = root.children([badge, body, stream]);
+        } else {
+            root = root.children([body, badge, stream]);
+        }
+        if s.extra_child {
+            root = root.child(el().key("extra").size(20.0, 20.0));
+        }
+        if s.show_above {
+            root = root.child(
+                el().key("tip")
+                    .size(40.0, 20.0)
+                    .anchored("badge", Side::Bottom, Align::Start, 4.0),
+            );
+        }
+        root
+    }
+
+    let reference_order = |state: &State| -> (Vec<usize>, bool) {
+        let mut ref_rt = Runtime::new(state.clone(), view, (300.0, 300.0), Env::new(true, 1.0));
+        ref_rt.frame(0.0);
+        (
+            ref_rt.core().paint.layer_paint_order().to_vec(),
+            ref_rt.core().paint.has_lifted_anchors(),
+        )
+    };
+
+    let init = State {
+        tokens: 0,
+        sticky: true,
+        raised: false,
+        order: 0,
+        prefix_before_memo: false,
+        swap_siblings: false,
+        extra_child: false,
+        show_above: false,
+    };
+    let mut cur = init.clone();
+    let mut rt = Runtime::new(init.clone(), view, (300.0, 300.0), Env::new(true, 1.0));
+    let mut t = 0.0;
+    rt.frame(t);
+    assert!(!rt.core().paint.layer_paint_order().is_empty(), "sticky header populates layer_paint_order");
+    let (exp_order, exp_lifted) = reference_order(&cur);
+    assert_eq!(rt.core().paint.layer_paint_order(), exp_order.as_slice());
+    assert_eq!(rt.core().paint.has_lifted_anchors(), exp_lifted);
+
+    // Streaming token update (same structure, memo reused in place): guard SKIPS rebuild.
+    let gen_before_stream = rt.core().paint.layer_order_gen();
+    t += 1.0 / 60.0;
+    cur.tokens += 1;
+    rt.update(|s, _| s.tokens += 1);
+    rt.frame(t);
+    assert_eq!(rt.core().paint.layer_order_gen(), gen_before_stream, "streaming commit must skip layer_paint_order rebuild");
+    assert_eq!(rt.core().paint.layer_paint_order(), exp_order.as_slice());
+
+    // Never call `rt.core_mut().update_layer_paint_order()` on `rt` between steps: compare against
+    // a separate fresh `Runtime` so `rt`'s structural guard stays armed across every transition.
+    let assert_rebuilds_and_matches = |rt: &mut Runtime<State>, cur: &mut State, t: &mut f64, label: &str, expect_rearm: bool, f: fn(&mut State)| {
+        let prev_gen = rt.core().paint.layer_order_gen();
+        *t += 1.0 / 60.0;
+        f(cur);
+        rt.update(|s, _| f(s));
+        rt.frame(*t);
+        assert_ne!(rt.core().paint.layer_order_gen(), prev_gen, "{label}: must rebuild layer_paint_order");
+        let (exp, exp_lift) = reference_order(cur);
+        assert_eq!(rt.core().paint.layer_paint_order(), exp.as_slice(), "{label}: order parity");
+        assert_eq!(rt.core().paint.has_lifted_anchors(), exp_lift, "{label}: lifted_anchors parity");
+
+        if expect_rearm {
+            let armed_gen = rt.core().paint.layer_order_gen();
+            *t += 1.0 / 60.0;
+            cur.tokens += 1;
+            rt.update(|s, _| s.tokens += 1);
+            rt.frame(*t);
+            assert_eq!(rt.core().paint.layer_order_gen(), armed_gen, "{label}: follow-up streaming commit must skip rebuild");
+            assert_eq!(rt.core().paint.layer_paint_order(), exp.as_slice(), "{label}: follow-up order parity");
+        }
+    };
+
+    assert_rebuilds_and_matches(&mut rt, &mut cur, &mut t, "toggle raise", true, |s| s.raised = true);
+    assert_rebuilds_and_matches(&mut rt, &mut cur, &mut t, "change paint_order", true, |s| s.order = 3);
+    assert_rebuilds_and_matches(&mut rt, &mut cur, &mut t, "shift memo span before body", true, |s| s.prefix_before_memo = true);
+    assert_rebuilds_and_matches(&mut rt, &mut cur, &mut t, "reorder siblings", true, |s| s.swap_siblings = true);
+    assert_rebuilds_and_matches(&mut rt, &mut cur, &mut t, "append child", true, |s| s.extra_child = true);
+    assert_rebuilds_and_matches(&mut rt, &mut cur, &mut t, "add anchored overlay", false, |s| s.show_above = true);
+
+    // Disabling all ordering features clears `layer_paint_order`.
+    t += 1.0 / 60.0;
+    rt.update(|s, _| {
+        s.sticky = false;
+        s.raised = false;
+        s.order = 0;
+        s.show_above = false;
+    });
+    rt.frame(t);
+    assert!(rt.core().paint.layer_paint_order().is_empty());
+}

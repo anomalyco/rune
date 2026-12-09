@@ -663,23 +663,28 @@ fn is_line_widget_parent(n: &Node) -> bool {
 }
 
 /// Gives each rebuilt node in `nodes` the previous commit's `epoch` when its corresponding node in
-/// `old_nodes` would paint and hit-test identically.
+/// `old_nodes` would paint and hit-test identically, skipping `same_path` reused memo spans whose
+/// slots are either `moved_stub`s, unchanged-epoch clones, or inputs that never keep their epoch.
+#[allow(clippy::too_many_arguments)]
 pub(super) fn preserve_unchanged_epochs(
     old_nodes: &[Node],
     nodes: &mut [Node],
+    reused: &[memo_reuse::ReusedSpan],
+    spans_scratch: &mut Vec<(usize, usize)>,
     node_index: &NodeIndex,
     released_layouts: &[Option<(NodeId, crate::text::LayoutId)>],
     text: &TextSystem,
 ) {
-    for (oi, old) in old_nodes.iter().enumerate() {
+    memo_reuse::for_each_outside_old_spans(old_nodes.len(), nodes.len(), reused, false, spans_scratch, |oi| {
+        let old = &old_nodes[oi];
         if old.is_moved_stub() {
-            continue;
+            return;
         }
         let Some(&ni) = node_index.get(&old.id) else {
-            continue;
+            return;
         };
         if ni >= nodes.len() || nodes[ni].epoch == old.epoch {
-            continue;
+            return;
         }
         // `register_node_hits` promotes direct children of a text node with `line_widgets` into
         // hit targets, so a child cannot keep its epoch if its parent toggled `line_widgets`.
@@ -692,7 +697,7 @@ pub(super) fn preserve_unchanged_epochs(
             }
         });
         if old_lw != new_lw {
-            continue;
+            return;
         }
         let released = released_layouts
             .get(oi)
@@ -704,5 +709,5 @@ pub(super) fn preserve_unchanged_epochs(
             nodes[ni].epoch = old.epoch;
             nodes[ni].clear_repainted();
         }
-    }
+    });
 }
