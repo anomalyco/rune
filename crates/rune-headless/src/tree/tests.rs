@@ -1,6 +1,6 @@
 use std::rc::Rc;
 
-use rune::{Cx, El, Env, Key, KeyEvent, Mods, Runtime, col, row, text};
+use rune::{Cx, El, Env, GrowthSpec, Key, KeyEvent, Mods, Runtime, Spring, col, edge, row, text};
 
 use super::*;
 
@@ -164,4 +164,107 @@ fn headless_virtualized_tree_builder_navigates_and_exposes_aria() {
     );
     rt2.frame(0.0);
     assert_eq!(find_a11y(&rt2.accessibility_json(), "erased-item-only").expect("only")["role"], "tree-item");
+}
+
+#[test]
+fn headless_virtualized_tree_builder_default_and_explicit_growth() {
+    let custom = GrowthSpec {
+        spring: Spring::new(0.18, 0.0),
+        edge: edge::FAST_FEATHER,
+    };
+    assert_ne!(custom, GrowthSpec::default());
+    assert_eq!(Tree::new("files").growth_spec(), GrowthSpec::default());
+    assert_eq!(Tree::new("files").growth(custom).growth_spec(), custom);
+
+    struct Empty {
+        tree: TreeState,
+    }
+    let mut empty_rt = Runtime::new(
+        Empty { tree: TreeState::new() },
+        |s, _| {
+            Tree::new("empty")
+                .container(col().size(200.0, 80.0))
+                .state(|a: &Empty| &a.tree, |a: &mut Empty| &mut a.tree)
+                .build(&s.tree)
+        },
+        (220.0, 100.0),
+        Env::new(true, 1.0),
+    );
+    empty_rt.frame(0.0);
+    assert_eq!(
+        find_a11y(&empty_rt.accessibility_json(), "empty").expect("empty tree")["role"],
+        "tree"
+    );
+
+    struct App {
+        key: &'static str,
+        growth: Option<GrowthSpec>,
+        virtualized: bool,
+        tree: TreeState,
+    }
+
+    fn view(s: &App, _: &mut Cx<App>) -> El {
+        let mut builder = Tree::new(s.key)
+            .label("Entries")
+            .container(col().size(240.0, 120.0))
+            .estimated_row_height(24.0)
+            .virtualized(s.virtualized)
+            .state(|a: &App| &a.tree, |a: &mut App| &mut a.tree)
+            .render_row(|_: &App, r| row().size(240.0, 24.0).child(text(r.row.id.to_owned())));
+        if let Some(spec) = s.growth {
+            builder = builder.growth(spec);
+        }
+        builder.build(&s.tree)
+    }
+
+    for (key, growth) in [("default-tree", None), ("custom-tree", Some(custom))] {
+        let mut tree = TreeState::new();
+        for i in 0..200 {
+            assert!(tree.insert(None, format!("n{i}"), false));
+        }
+        let mut rt = Runtime::new(
+            App { key, growth, virtualized: true, tree },
+            view,
+            (260.0, 140.0),
+            Env::new(true, 1.0),
+        );
+        rt.frame(0.0);
+
+        let a11y = rt.accessibility_json();
+        assert_eq!(find_a11y(&a11y, key).expect("tree root")["role"], "tree");
+        let first_key = tree_item_key(key, "n0");
+        assert_eq!(find_a11y(&a11y, &first_key).expect("first item")["role"], "tree-item");
+
+        let rows_key = format!("{key}-rows");
+        let item_prefix = format!("{key}-item-");
+        let elems = rt.elements();
+        assert!(elems.iter().any(|e| e.key.as_deref() == Some(rows_key.as_str())));
+        let mounted = elems
+            .iter()
+            .filter(|e| e.key.as_deref().is_some_and(|k| k.starts_with(item_prefix.as_str())))
+            .count();
+        assert!(mounted > 0 && mounted < 200, "expected virtualized window for {key}, got {mounted}");
+    }
+
+    // Eager mode (.virtualized(false)) accepts an explicit .growth(..) without panicking.
+    let mut eager_tree = TreeState::new();
+    for i in 0..3 {
+        assert!(eager_tree.insert(None, format!("e{i}"), false));
+    }
+    let mut eager_rt = Runtime::new(
+        App { key: "eager-tree", growth: Some(custom), virtualized: false, tree: eager_tree },
+        view,
+        (260.0, 140.0),
+        Env::new(true, 1.0),
+    );
+    eager_rt.frame(0.0);
+    let eager_a11y = eager_rt.accessibility_json();
+    assert_eq!(
+        find_a11y(&eager_a11y, "eager-tree-item-e0").expect("eager item 0")["role"],
+        "tree-item"
+    );
+    assert_eq!(
+        find_a11y(&eager_a11y, "eager-tree-item-e2").expect("eager item 2")["role"],
+        "tree-item"
+    );
 }

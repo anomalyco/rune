@@ -5,7 +5,7 @@ use std::borrow::Cow;
 use std::rc::Rc;
 
 use rune::{
-    El, KeyHandler, ScrollSpec, StateAccess, StateRef, Tx, TxHandler, col, el,
+    El, GrowthSpec, KeyHandler, ScrollSpec, StateAccess, StateRef, Tx, TxHandler, col, el,
 };
 
 use crate::{Lens, StrHandler, pin_lens};
@@ -159,6 +159,7 @@ pub struct Tree {
     key: String,
     label: Option<String>,
     estimated_row_height: f32,
+    growth: GrowthSpec,
     toggle_on_click: bool,
     virtualized: bool,
     container: Option<El>,
@@ -179,6 +180,7 @@ impl Tree {
             key: key.into(),
             label: None,
             estimated_row_height: 24.0,
+            growth: GrowthSpec::default(),
             toggle_on_click: true,
             virtualized: true,
             container: None,
@@ -203,6 +205,18 @@ impl Tree {
     pub fn estimated_row_height(mut self, height: f32) -> Self {
         self.estimated_row_height = if height.is_finite() { height.max(1.0) } else { 24.0 };
         self
+    }
+
+    /// Sets the [`GrowthSpec`] attached to the virtualized `{key}-rows` column
+    /// (`GrowthSpec::default()` by default). Ignored when [`Self::virtualized`] is `false`.
+    pub fn growth(mut self, spec: GrowthSpec) -> Self {
+        self.growth = spec;
+        self
+    }
+
+    #[cfg(test)]
+    pub(super) fn growth_spec(&self) -> GrowthSpec {
+        self.growth
     }
 
     /// Controls whether a plain click on a branch toggles its expanded state (`true` by default).
@@ -391,6 +405,7 @@ impl Tree {
             let list = col()
                 .key(format!("{tree_key}-rows"))
                 .w_full()
+                .growth(self.growth)
                 .virtual_rows_erased(
                     count,
                     self.estimated_row_height,
