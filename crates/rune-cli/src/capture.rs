@@ -326,12 +326,12 @@ pub fn find_first_bad_frame(payload: &Value) -> Option<Value> {
 
     if let Some(frames) = payload["timelineFrames"].as_array() {
         for (idx, frame) in frames.iter().enumerate() {
-            let rel_ms = frame.first().and_then(Value::as_f64);
+            let rel_ms = frame.get(0).and_then(Value::as_f64);
             let mut jump_ids = Vec::new();
             if let Some(deltas) = frame.get(1).and_then(Value::as_array) {
                 for d in deltas {
                     if d.get(2).and_then(Value::as_u64).unwrap_or(0) != 0
-                        && let Some(id) = d.first().and_then(Value::as_u64)
+                        && let Some(id) = d.get(0).and_then(Value::as_u64)
                     {
                         jump_ids.push(id);
                     }

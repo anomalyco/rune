@@ -294,7 +294,7 @@ pub(crate) fn dispatch_semantic_action(
                 .handlers
                 .get()
                 .and_then(|h| h.custom_a11y_actions.as_deref())
-                .unwrap_or(&[]);
+                .map_or(&[][..], Vec::as_slice);
             let ids = resolve_custom_action_ids(actions);
             let Some(pos) = actions.iter().position(|a| a.id == wanted) else {
                 return Err(ActionDispatchError::Rejected(format!(
