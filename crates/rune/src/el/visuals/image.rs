@@ -133,6 +133,12 @@ impl El {
     }
 
     /// Paint the newest video frame inside this node. Node dimensions are in points.
+    ///
+    /// Frames pushed with an [`Orient`](crate::native_surface::Orient) are rotated or flipped while
+    /// sampling without rotating this element's layout or hit-testing box; `fit`,
+    /// [`surface_anchor`](Self::surface_anchor), and [`surface_unscaled`](Self::surface_unscaled)
+    /// place [`Orient::upright`](crate::native_surface::Orient::upright) inside the node, so size
+    /// the element to the upright dimensions (swapped for quarter turns) to avoid bars or cropping.
     pub fn native_surface(mut self, surface: &crate::NativeSurface, fit: crate::SurfaceFit) -> Self {
         self.vis.cold_mut().surface = Some((surface.clone(), fit));
         self
