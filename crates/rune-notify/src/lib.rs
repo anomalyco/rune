@@ -18,12 +18,14 @@
 //!   (`FLATPAK_ID` or `/.flatpak-info`), uses the XDG Notification portal
 //!   (`org.freedesktop.portal.Notification`, gating v2-only keys such as `sound` on
 //!   `version >= 2`) and falls back to `org.freedesktop.Notifications` if the portal is
-//!   unavailable; outside a sandbox, talks to `org.freedesktop.Notifications`. `available` is
-//!   whether a backend answered; the first call connects, waiting up to about 2.5 s, so make it
-//!   after the first frame (`on_ready`). Buttons post where supported; text boxes
-//!   (`Notification::reply`) are left out. A click comes back while the process that posted
-//!   runs, with the activation token (`Click::activation_token`) when provided. `register` names
-//!   the app and its desktop entry for `org.freedesktop.Notifications`.
+//!   unavailable; outside a sandbox, talks to `org.freedesktop.Notifications`. Calls never block
+//!   on D-Bus: the first call spawns the background worker (call `prepare`, `permission`, or
+//!   `on_permission_change` early to observe readiness live). The worker watches
+//!   `org.freedesktop.DBus::NameOwnerChanged` to reconnect and refresh capabilities when a daemon
+//!   starts or restarts. Buttons post where supported; text boxes (`Notification::reply`) are left
+//!   out. A click comes back while the process that posted runs, with the activation token
+//!   (`Click::activation_token`) when provided. `register` names the app, its optional themed or
+//!   local `app_icon`, and its desktop entry for `org.freedesktop.Notifications`.
 //! - **Elsewhere:** `available` is false and every call does nothing.
 //!
 //! Notifications are silent by default; call `Notification::sound(true)` to opt into the
@@ -165,6 +167,8 @@ pub struct Identity {
     id: String,
     name: String,
     icon: Option<PathBuf>,
+    #[cfg_attr(not(any(target_os = "linux", test)), allow(dead_code))]
+    icon_name: Option<String>,
     scheme: Option<String>,
 }
 
@@ -172,12 +176,23 @@ impl Identity {
     /// `id` is the app's reverse-DNS identifier (on Windows its `AppUserModelID`, which also
     /// groups its windows on the taskbar); `name` is what people see.
     pub fn new(id: impl Into<String>, name: impl Into<String>) -> Self {
-        Identity { id: id.into(), name: name.into(), icon: None, scheme: None }
+        Identity { id: id.into(), name: name.into(), icon: None, icon_name: None, scheme: None }
     }
 
-    /// An image file (PNG or ICO) for the app's toasts on Windows.
+    /// An image file (PNG or ICO) for the app's toasts on Windows. On Linux
+    /// (`org.freedesktop.Notifications`), accepts a freedesktop themed icon name directly (without
+    /// requiring a file on disk), an existing POSIX absolute path, or a local `file:///` URI.
     pub fn icon(mut self, path: impl Into<PathBuf>) -> Self {
         self.icon = Some(path.into());
+        self
+    }
+
+    /// Linux: a freedesktop themed icon name (such as `com.example.App` or `dialog-information`)
+    /// passed as `app_icon` to `org.freedesktop.Notifications.Notify`. Takes precedence over
+    /// [`Identity::icon`] on Linux so cross-platform apps can supply both a Windows image file and
+    /// a Linux themed icon name. Ignored on other platforms.
+    pub fn icon_name(mut self, name: impl Into<String>) -> Self {
+        self.icon_name = Some(name.into());
         self
     }
 
@@ -211,7 +226,7 @@ pub fn register(identity: &Identity) -> Result<(), String> {
     }
     #[cfg(target_os = "linux")]
     {
-        linux::register(&identity.id, &identity.name);
+        linux::register(identity);
         Ok(())
     }
     #[cfg(not(any(target_os = "linux", target_os = "windows")))]
@@ -241,9 +256,15 @@ pub fn adopt(identity: &Identity) -> Result<(), String> {
 /// Shared rather than owned, so a click takes its handler out from under the lock instead of
 /// running it there: the handler is free to call `on_click` itself.
 type Handler = Arc<dyn Fn(Click) + Send + Sync>;
+type PermissionHandler = Arc<dyn Fn(Permission) + Send + Sync>;
 
 fn handler() -> &'static Mutex<Option<Handler>> {
     static HANDLER: OnceLock<Mutex<Option<Handler>>> = OnceLock::new();
+    HANDLER.get_or_init(|| Mutex::new(None))
+}
+
+fn permission_handler() -> &'static Mutex<Option<PermissionHandler>> {
+    static HANDLER: OnceLock<Mutex<Option<PermissionHandler>>> = OnceLock::new();
     HANDLER.get_or_init(|| Mutex::new(None))
 }
 
@@ -277,6 +298,13 @@ fn deliver(click: Click) {
     // `extern "system"` on Windows): a panic must not unwind across it, so it is logged and the
     // click is dropped.
     caught("a click handler", (), || f(click));
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn deliver_permission(permission: Permission) {
+    let handler = permission_handler().lock().unwrap_or_else(|e| e.into_inner()).clone();
+    let Some(f) = handler else { return };
+    caught("a permission-change handler", (), || f(permission));
 }
 
 /// Delivers `click` immediately when a handler is registered, or buffers it in FIFO order until
@@ -318,8 +346,10 @@ pub enum Permission {
     /// The user has not been asked yet (macOS `NotDetermined`); call [`request_permission`] to
     /// ask without posting a notification.
     NotDetermined,
-    /// Notifications are turned off (macOS `Denied`; Windows `DisabledForApplication`,
-    /// `DisabledForUser`, `DisabledByGroupPolicy`, or `DisabledByManifest`).
+    /// Notifications are turned off or explicitly blocked (macOS `Denied`; Windows
+    /// `DisabledForApplication`, `DisabledForUser`, `DisabledByGroupPolicy`, or
+    /// `DisabledByManifest`; Linux D-Bus `AccessDenied` / `InteractiveAuthorizationRequired` or
+    /// portal `NotAllowed`).
     Denied,
     /// This process cannot check or post notifications (not a `.app` bundle on macOS, not
     /// registered or adopted on Windows, no notification server on Linux, or an unsupported
@@ -386,9 +416,11 @@ pub fn available() -> bool {
 ///   registered `AppUserModelID` with no per-app settings entry yet), `Denied` when disabled (for
 ///   the app, for the user, by group policy, or by manifest), or `Unavailable` before
 ///   `register`/`adopt` or if the query fails for another reason.
-/// - **Linux:** reports `Allowed` when a notification backend answers on the session bus and
-///   `Unavailable` otherwise. When the backend has not been probed yet, the probe runs on a
-///   background thread so the calling thread does not block.
+/// - **Linux:** reports `Allowed` when a notification backend answers on the session bus,
+///   `Denied` when the bus, daemon, or portal returns `AccessDenied`,
+///   `InteractiveAuthorizationRequired`, or `org.freedesktop.portal.Error.NotAllowed`, and
+///   `Unavailable` otherwise. When the backend has not been probed yet, `cb` is queued until the
+///   background worker's initial probe completes so the calling thread never blocks.
 /// - **Elsewhere:** reports `Unavailable`.
 pub fn permission(cb: impl FnOnce(Permission) + Send + 'static) {
     #[cfg(target_os = "ios")]
@@ -526,12 +558,32 @@ pub fn click_from_url(url: &str) -> Option<Click> {
 ///   `application:didFinishLaunchingWithOptions:` returns so a tap that cold-launched the app is
 ///   delivered. Any taps received before [`on_click`] runs are buffered in FIFO order and flushed
 ///   immediately once [`on_click`] is installed. Does nothing when not [`available`].
+/// - **Linux:** spawns the background D-Bus probe and `NameOwnerChanged` observer without blocking
+///   so notification readiness is resolved before the first [`post`].
 /// - **Elsewhere:** does nothing.
 pub fn prepare() {
     #[cfg(target_os = "ios")]
     if available() {
         ios::install_delegate();
     }
+    #[cfg(target_os = "linux")]
+    linux::prepare();
+}
+
+/// Calls `f` whenever the system notification [`Permission`] changes while the process runs, from
+/// any thread (wake the app's loop from it).
+///
+/// - **Linux:** starts the background D-Bus worker (if not already running) and observes
+///   `org.freedesktop.DBus::NameOwnerChanged` for `org.freedesktop.Notifications` (and, inside a
+///   Flatpak sandbox, `org.freedesktop.portal.Desktop`), reporting live transitions between
+///   `Allowed`, `Denied`, and `Unavailable` as the notification daemon starts, restarts, exits, or
+///   denies access. Read the current snapshot with [`permission`].
+/// - **Elsewhere:** stores the handler without starting a background observer.
+pub fn on_permission_change(f: impl Fn(Permission) + Send + Sync + 'static) {
+    let f: PermissionHandler = Arc::new(f);
+    *permission_handler().lock().unwrap_or_else(|e| e.into_inner()) = Some(f);
+    #[cfg(target_os = "linux")]
+    linux::prepare();
 }
 
 /// Calls `f` for every click on one of the app's notifications, from any thread (wake the app's
