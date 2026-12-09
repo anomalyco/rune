@@ -21,6 +21,7 @@ use bytemuck::Zeroable;
 #[cfg(test)]
 use block_hash::{BLOCK, hash_block_batch, hash_block_bytes, same};
 pub(crate) use image_fast::is_unit_aligned_image;
+pub(crate) use occlude::occluder_opaque_box_max_area;
 
 /// Explicit CPU tracking state for what the GPU instance buffer currently holds.
 ///

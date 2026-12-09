@@ -74,6 +74,8 @@ pub(super) struct Scratch {
     old_layers: Vec<u64>,
     new_layers: Vec<u64>,
     pub(super) clip_stack: Vec<[u32; 4]>,
+    suffix_occluders: Vec<[u32; 4]>,
+    sub_scratch: Vec<[u32; 4]>,
     pub(super) small_frames: u8,
     small_peak: usize,
 }
@@ -130,18 +132,32 @@ fn push_old(inst: &Instance, idx: usize, s: &mut Scratch, has_layer: &mut bool, 
     entry.0 += 1;
 }
 
-/// What differs between `old_full` and `new_full`.
-pub(super) fn changed(old_full: &[Instance], new_full: &[Instance], size: (u32, u32), s: &mut Scratch) -> Area {
-    let (area, used) = changed_inner(old_full, new_full, size, s, true);
+/// What differs between `old_full` and `new_full`, optionally subtracting static opaque overlays
+/// in the byte-identical suffix. Returns `(area, raw_unchanged)` where `raw_unchanged` is true
+/// only when the un-subtracted diff found zero changed rectangles.
+pub(super) fn changed_with_occlude(
+    old_full: &[Instance],
+    new_full: &[Instance],
+    size: (u32, u32),
+    s: &mut Scratch,
+    allow_suffix_occlude: bool,
+) -> (Area, bool) {
+    let (area, raw_unchanged, used) = changed_inner(old_full, new_full, size, s, true, allow_suffix_occlude);
     s.record_usage(used);
-    area
+    (area, raw_unchanged)
+}
+
+/// What differs between `old_full` and `new_full`.
+#[cfg(test)]
+pub(super) fn changed(old_full: &[Instance], new_full: &[Instance], size: (u32, u32), s: &mut Scratch) -> Area {
+    changed_with_occlude(old_full, new_full, size, s, true).0
 }
 
 /// Test-only entry point exercising the general streaming multiset diff directly so unit tests
 /// can verify exact parity against the same-length fast path.
 #[cfg(test)]
 pub(super) fn changed_general(old_full: &[Instance], new_full: &[Instance], size: (u32, u32), s: &mut Scratch) -> Area {
-    let (area, used) = changed_inner(old_full, new_full, size, s, false);
+    let (area, _, used) = changed_inner(old_full, new_full, size, s, false, true);
     s.record_usage(used);
     area
 }
@@ -277,28 +293,50 @@ fn finalize_each(each: &mut Vec<[u32; 4]>, size: (u32, u32)) -> Area {
     Area::Rects(rects)
 }
 
+fn narrow_with_suffix(
+    old_full: &[Instance],
+    new_full: &[Instance],
+    start: usize,
+    end: usize,
+    size: (u32, u32),
+    rects: Vec<[u32; 4]>,
+    s: &mut Scratch,
+) -> Vec<[u32; 4]> {
+    if end == 0 || rects.is_empty() {
+        return rects;
+    }
+    super::occlude::collect_suffix_occluders(old_full, new_full, start, end, size, &mut s.suffix_occluders);
+    super::occlude::subtract_occluders(rects, &s.suffix_occluders, &mut s.sub_scratch)
+}
+
 fn changed_inner(
     old_full: &[Instance],
     new_full: &[Instance],
     size: (u32, u32),
     s: &mut Scratch,
     allow_fast: bool,
-) -> (Area, usize) {
+    allow_suffix_occlude: bool,
+) -> (Area, bool, usize) {
     fn bytes(i: &Instance) -> &[u8] { bytemuck::bytes_of(i) }
     let start = old_full.iter().zip(new_full).take_while(|(a, b)| bytes(a) == bytes(b)).count();
     let end = old_full[start..].iter().rev().zip(new_full[start..].iter().rev()).take_while(|(a, b)| bytes(a) == bytes(b)).count();
     let (old, new) = (&old_full[start..old_full.len() - end], &new_full[start..new_full.len() - end]);
     if old.is_empty() && new.is_empty() {
-        return (Area::Rects(Vec::new()), 0);
+        return (Area::Rects(Vec::new()), true, 0);
     }
     if allow_fast && old.len() == new.len()
-        && let Some(res) = try_same_len_fast_diff(old, new, size, s)
+        && let Some((area, used)) = try_same_len_fast_diff(old, new, size, s)
     {
-        return res;
+        return match area {
+            Area::Rects(r) if r.is_empty() => (Area::Rects(r), true, used),
+            Area::Rects(r) if allow_suffix_occlude => (Area::Rects(narrow_with_suffix(old_full, new_full, start, end, size, r, s)), false, used),
+            Area::Rects(r) => (Area::Rects(r), false, used),
+            other => (other, false, used),
+        };
     }
     // Pigeonhole fast bail: adding or removing > MANY instances skips all hashing and map clears.
     if old.len().abs_diff(new.len()) > MANY {
-        return (middle_union(old_full, new_full, start, end, size, &mut s.clip_stack, Area::Many), 0);
+        return (middle_union_with_occlude(old_full, new_full, start, end, size, s, Area::Many, allow_suffix_occlude), false, 0);
     }
     // Conservation (`removed - added == old.len() - new.len()`): crossing `max_added` guarantees
     // either `added > MANY` or `removed > MANY`.
@@ -327,7 +365,7 @@ fn changed_inner(
                 added += 1;
                 if added > max_added {
                     let used = s.counts.len().max(s.old.len()).max(s.new.len());
-                    return (middle_union(old_full, new_full, start, end, size, &mut s.clip_stack, Area::Many), used);
+                    return (middle_union_with_occlude(old_full, new_full, start, end, size, s, Area::Many, allow_suffix_occlude), false, used);
                 }
                 if entry.0 == 0 { entry.1 = old.len() + i; }
                 entry.0 -= 1;
@@ -336,7 +374,7 @@ fn changed_inner(
             added += 1;
             if added > max_added {
                 let used = s.counts.len().max(s.old.len()).max(s.new.len());
-                return (middle_union(old_full, new_full, start, end, size, &mut s.clip_stack, Area::Many), used);
+                return (middle_union_with_occlude(old_full, new_full, start, end, size, s, Area::Many, allow_suffix_occlude), false, used);
             }
             s.counts.insert(h, (-1, old.len() + i));
         }
@@ -358,12 +396,12 @@ fn changed_inner(
             if j < s.new.len() && s.new[j] == h { j += 1; continue; }
             while j < s.new.len() && counts[&s.new[j]].0 != 0 { j += 1; }
             if j >= s.new.len() || s.new[j] != h {
-                return (middle_union(old_full, new_full, start, end, size, &mut s.clip_stack, Area::All), hash_used);
+                return (middle_union_with_occlude(old_full, new_full, start, end, size, s, Area::All, allow_suffix_occlude), false, hash_used);
             }
             j += 1;
         }
         if s.new[j..].iter().any(|h| counts[h].0 == 0) {
-            return (middle_union(old_full, new_full, start, end, size, &mut s.clip_stack, Area::All), hash_used);
+            return (middle_union_with_occlude(old_full, new_full, start, end, size, s, Area::All, allow_suffix_occlude), false, hash_used);
         }
     } else {
         s.old_layers.clear();
@@ -380,7 +418,8 @@ fn changed_inner(
                 j += 1;
             }
             if j >= s.new.len() || s.new[j] != h {
-                return (middle_union(old_full, new_full, start, end, size, &mut s.clip_stack, Area::All), hash_used.max(s.each.len()));
+                let used = hash_used.max(s.each.len());
+                return (middle_union_with_occlude(old_full, new_full, start, end, size, s, Area::All, allow_suffix_occlude), false, used);
             }
             if (old_base != new_base || s.old_layers != s.new_layers)
                 && let Some(r) = bounds(&old[i], size)
@@ -393,7 +432,8 @@ fn changed_inner(
         }
         for (k, &h) in s.new[j..].iter().enumerate() {
             if counts[&h].0 == 0 {
-                return (middle_union(old_full, new_full, start, end, size, &mut s.clip_stack, Area::All), hash_used.max(s.each.len()));
+                let used = hash_used.max(s.each.len());
+                return (middle_union_with_occlude(old_full, new_full, start, end, size, s, Area::All, allow_suffix_occlude), false, used);
             }
             step_layer_stack(&new[j + k], h, &mut new_base, &mut s.new_layers);
         }
@@ -402,7 +442,7 @@ fn changed_inner(
                 && s.old_layers.iter().all(|h| counts[h].0 == 0)
                 && s.new_layers.iter().all(|h| counts[h].0 == 0))
         {
-            return (Area::All, hash_used.max(s.each.len()));
+            return (Area::All, false, hash_used.max(s.each.len()));
         }
     }
     // In reading order, so neighbours gather before rectangles run out.
@@ -417,14 +457,19 @@ fn changed_inner(
         && (!expand_changed_layers(old_full, start, &s.old, counts, size, &mut s.clip_stack, &mut s.each)
             || !expand_changed_layers(new_full, start, &s.new, counts, size, &mut s.clip_stack, &mut s.each))
     {
-        return (Area::All, hash_used.max(s.each.len()));
+        return (Area::All, false, hash_used.max(s.each.len()));
     }
     let used = hash_used.max(s.each.len());
-    (finalize_each(&mut s.each, size), used)
+    let raw_unchanged = s.each.is_empty();
+    let area = match finalize_each(&mut s.each, size) {
+        Area::Rects(r) if !raw_unchanged && allow_suffix_occlude => Area::Rects(narrow_with_suffix(old_full, new_full, start, end, size, r, s)),
+        other => other,
+    };
+    (area, raw_unchanged, used)
 }
 
 #[derive(Clone, Copy)]
-struct UnionCtx { size: (u32, u32), prefix_clip: Option<[u32; 4]>, max_area: f32 }
+struct UnionCtx { size: (u32, u32), prefix_clip: Option<[u32; 4]>, max_area: f32, check_max: bool }
 
 enum MiddleStep { Done(usize), Most, Unsafe }
 
@@ -487,7 +532,7 @@ fn accumulate_slice_union(
         let Some(maybe_r) = checked_bounds(inst, ctx.size) else { return MiddleStep::Unsafe; };
         if let Some(r) = maybe_r.and_then(|r| clip_for_inst.map_or(Some(r), |c| intersect_rect(r, c))) {
             let u = acc.map_or(r, |a| join(a, r));
-            if area_u64(u) as f32 > ctx.max_area { return MiddleStep::Most; }
+            if ctx.check_max && area_u64(u) as f32 > ctx.max_area { return MiddleStep::Most; }
             *acc = Some(u);
         }
         k += 1;
@@ -496,22 +541,54 @@ fn accumulate_slice_union(
 }
 
 /// Bounds a reordered or `> MANY` middle slice (plus any matching suffix layer tail) as one union
+/// rect, narrowing around static opaque suffix occluders when `allow_suffix_occlude` is true, and
+/// returning `Area::All` if unsafe or `fallback` if the remaining area exceeds `MOST` of `size`.
+#[allow(clippy::too_many_arguments)]
+fn middle_union_with_occlude(
+    old_full: &[Instance], new_full: &[Instance], start: usize, end: usize,
+    size: (u32, u32), s: &mut Scratch, fallback: Area, allow_suffix_occlude: bool,
+) -> Area {
+    let Some(prefix_clip) = prefix_layer_clip(&old_full[..start], size, &mut s.clip_stack) else { return Area::All; };
+    if allow_suffix_occlude && end > 0 {
+        super::occlude::collect_suffix_occluders(old_full, new_full, start, end, size, &mut s.suffix_occluders);
+    } else {
+        s.suffix_occluders.clear();
+    }
+    let ctx = UnionCtx {
+        size,
+        prefix_clip,
+        max_area: MOST * (u64::from(size.0) * u64::from(size.1)) as f32,
+        check_max: s.suffix_occluders.is_empty(),
+    };
+    let mut acc = None;
+    let old_tail = match accumulate_slice_union(old_full, start, old_full.len() - end, ctx, &mut s.clip_stack, &mut acc) {
+        MiddleStep::Done(t) => t, MiddleStep::Most => return fallback, MiddleStep::Unsafe => return Area::All,
+    };
+    let new_tail = match accumulate_slice_union(new_full, start, new_full.len() - end, ctx, &mut s.clip_stack, &mut acc) {
+        MiddleStep::Done(t) => t, MiddleStep::Most => return fallback, MiddleStep::Unsafe => return Area::All,
+    };
+    if old_tail != new_tail { return Area::All; }
+    let Some(u) = acc else { return Area::Rects(Vec::new()); };
+    if !s.suffix_occluders.is_empty() {
+        let rects = super::occlude::subtract_occluders(vec![u], &s.suffix_occluders, &mut s.sub_scratch);
+        let total: u64 = rects.iter().map(|&r| area_u64(r)).sum();
+        if total as f32 > ctx.max_area { return fallback; }
+        return Area::Rects(rects);
+    }
+    Area::Rects(vec![u])
+}
+
+/// Bounds a reordered or `> MANY` middle slice (plus any matching suffix layer tail) as one union
 /// rect, returning `Area::All` if unsafe or `fallback` if the union exceeds `MOST` of `size`.
+#[cfg(test)]
 pub(super) fn middle_union(
     old_full: &[Instance], new_full: &[Instance], start: usize, end: usize,
     size: (u32, u32), clip_stack: &mut Vec<[u32; 4]>, fallback: Area,
 ) -> Area {
-    let Some(prefix_clip) = prefix_layer_clip(&old_full[..start], size, clip_stack) else { return Area::All; };
-    let ctx = UnionCtx { size, prefix_clip, max_area: MOST * (u64::from(size.0) * u64::from(size.1)) as f32 };
-    let mut acc = None;
-    let old_tail = match accumulate_slice_union(old_full, start, old_full.len() - end, ctx, clip_stack, &mut acc) {
-        MiddleStep::Done(t) => t, MiddleStep::Most => return fallback, MiddleStep::Unsafe => return Area::All,
-    };
-    let new_tail = match accumulate_slice_union(new_full, start, new_full.len() - end, ctx, clip_stack, &mut acc) {
-        MiddleStep::Done(t) => t, MiddleStep::Most => return fallback, MiddleStep::Unsafe => return Area::All,
-    };
-    if old_tail != new_tail { return Area::All; }
-    Area::Rects(acc.into_iter().collect())
+    let mut s = Scratch { clip_stack: std::mem::take(clip_stack), ..Scratch::default() };
+    let area = middle_union_with_occlude(old_full, new_full, start, end, size, &mut s, fallback, true);
+    *clip_stack = s.clip_stack;
+    area
 }
 
 fn step_layer_stack(inst: &Instance, h: u64, base_depth: &mut i32, stack: &mut Vec<u64>) {

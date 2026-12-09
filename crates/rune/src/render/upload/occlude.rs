@@ -332,7 +332,7 @@ impl Occlusion {
                 self.culled_count += 1;
             }
 
-            if let Some(opaque) = occluder_opaque_box(inst) {
+            if let Some(opaque) = occluder_opaque_box_max_area(inst) {
                 let area = (opaque[2] - opaque[0]) * (opaque[3] - opaque[1]);
                 insert_occluder(
                     &mut occluders,
@@ -367,13 +367,45 @@ pub(super) fn preserves_occlusion(old: &Instance, new: &Instance) -> bool {
     if candidate_bounds(old) != candidate_bounds(new) {
         return false;
     }
-    kind != Kind::Rect || occluder_opaque_box(old) == occluder_opaque_box(new)
+    kind != Kind::Rect || occluder_opaque_box_max_area(old) == occluder_opaque_box_max_area(new)
+}
+
+#[derive(Clone, Copy)]
+enum InscribedTrim {
+    Both,
+    Vertical,
+    Horizontal,
 }
 
 /// Returns the conservative inscribed axis-aligned opaque box `[x0, y0, x1, y1]` (window device
 /// pixels) where `inst` is guaranteed to shade with `alpha == 1.0` and overwrite the destination
 /// under `Blend::SourceOver`, or `None` if `inst` cannot safely act as an occluder.
+#[cfg(test)]
 pub(in crate::render) fn occluder_opaque_box(inst: &Instance) -> Option<[f32; 4]> {
+    occluder_opaque_box_with(inst, InscribedTrim::Both)
+}
+
+/// Returns the larger-area conservative axis-trimmed opaque core `[x0, y0, x1, y1]`
+/// (full-width vertical trim vs full-height horizontal trim) so rounded bottom sheets and dialogs
+/// keep their full horizontal interior clear of rounded corner insets.
+pub(crate) fn occluder_opaque_box_max_area(inst: &Instance) -> Option<[f32; 4]> {
+    if inst.radii == [0.0; 4] {
+        return occluder_opaque_box_with(inst, InscribedTrim::Both);
+    }
+    let v = occluder_opaque_box_with(inst, InscribedTrim::Vertical);
+    let h = occluder_opaque_box_with(inst, InscribedTrim::Horizontal);
+    match (v, h) {
+        (Some(vb), Some(hb)) => {
+            let va = (vb[2] - vb[0]) * (vb[3] - vb[1]);
+            let ha = (hb[2] - hb[0]) * (hb[3] - hb[1]);
+            Some(if va >= ha { vb } else { hb })
+        }
+        (Some(b), None) | (None, Some(b)) => Some(b),
+        (None, None) => None,
+    }
+}
+
+fn occluder_opaque_box_with(inst: &Instance, trim: InscribedTrim) -> Option<[f32; 4]> {
     if inst.kind() != Some(Kind::Rect) || inst.fade != [0; 4] {
         return None;
     }
@@ -414,11 +446,11 @@ pub(in crate::render) fn occluder_opaque_box(inst: &Instance) -> Option<[f32; 4]
         if inst.uv != [0.0; 4] {
             return None;
         }
-        inscribed_rounded_box(outer, inst.radii, AA_MARGIN)
+        inscribed_rounded_box(outer, inst.radii, AA_MARGIN, trim)
     } else if inst.uv == [0.0; 4] {
         // Uniform border: `d <= -(bw + AA_MARGIN)` guarantees `ring == 0` and `under == 1` in
         // `shader.wgsl`'s `border_over`, emitting `fill` unchanged regardless of border alpha.
-        inscribed_rounded_box(outer, inst.radii, bw + AA_MARGIN)
+        inscribed_rounded_box(outer, inst.radii, bw + AA_MARGIN, trim)
     } else {
         // Per-side border widths `[top, right, bottom, left]` in `uv`. Intersect the outer and
         // inner inscribed boxes so both `d <= -AA_MARGIN` and `inner_d <= -AA_MARGIN` hold even
@@ -435,8 +467,8 @@ pub(in crate::render) fn occluder_opaque_box(inst: &Instance) -> Option<[f32; 4]
         let inner_radii = std::array::from_fn(|n| {
             (inst.radii[n].abs() - cut[n]).max(0.0).copysign(inst.radii[n])
         });
-        let a = inscribed_rounded_box(outer, inst.radii, AA_MARGIN);
-        let b = inscribed_rounded_box(inner, inner_radii, AA_MARGIN);
+        let a = inscribed_rounded_box(outer, inst.radii, AA_MARGIN, trim);
+        let b = inscribed_rounded_box(inner, inner_radii, AA_MARGIN, trim);
         [a[0].max(b[0]), a[1].max(b[1]), a[2].min(b[2]), a[3].min(b[3])]
     };
 
@@ -463,10 +495,12 @@ pub(in crate::render) fn occluder_opaque_box(inst: &Instance) -> Option<[f32; 4]
     (area.is_finite() && area >= MIN_OCCLUDER_AREA).then_some([ox0, oy0, ox1, oy1])
 }
 
-/// Shrinks `edges = [x0, y0, x1, y1]` past all four corner arcs (circular and negative Apple
-/// continuous corners) plus `margin` on every edge.
+/// Shrinks `edges = [x0, y0, x1, y1]` past corner arcs (circular and negative Apple continuous
+/// corners) plus `margin`. Both `Vertical` and `Horizontal` trims lie strictly inside
+/// `sd_rounded <= -margin` because past a corner's extent along either axis both circular and
+/// continuous SDFs reduce to straight-edge distance.
 #[inline]
-fn inscribed_rounded_box(edges: [f32; 4], radii: [f32; 4], margin: f32) -> [f32; 4] {
+fn inscribed_rounded_box(edges: [f32; 4], radii: [f32; 4], margin: f32, trim: InscribedTrim) -> [f32; 4] {
     let max_r = ((edges[2] - edges[0]) * 0.5).min((edges[3] - edges[1]) * 0.5);
     let reach = |r: f32| {
         if r < 0.0 {
@@ -476,12 +510,26 @@ fn inscribed_rounded_box(edges: [f32; 4], radii: [f32; 4], margin: f32) -> [f32;
         }
     };
     let [r_tl, r_tr, r_br, r_bl] = radii.map(reach);
-    [
-        edges[0] + r_tl.max(r_bl) + margin,
-        edges[1] + r_tl.max(r_tr) + margin,
-        edges[2] - r_tr.max(r_br) - margin,
-        edges[3] - r_bl.max(r_br) - margin,
-    ]
+    match trim {
+        InscribedTrim::Both => [
+            edges[0] + r_tl.max(r_bl) + margin,
+            edges[1] + r_tl.max(r_tr) + margin,
+            edges[2] - r_tr.max(r_br) - margin,
+            edges[3] - r_bl.max(r_br) - margin,
+        ],
+        InscribedTrim::Vertical => [
+            edges[0] + margin,
+            edges[1] + r_tl.max(r_tr) + margin,
+            edges[2] - margin,
+            edges[3] - r_bl.max(r_br) - margin,
+        ],
+        InscribedTrim::Horizontal => [
+            edges[0] + r_tl.max(r_bl) + margin,
+            edges[1] + margin,
+            edges[2] - r_tr.max(r_br) - margin,
+            edges[3] - margin,
+        ],
+    }
 }
 
 /// Conservative source-pixel reach `[x0, y0, x1, y1]` sampled by a `Kind::BackdropBlur` (`+3σ + 2`
