@@ -498,7 +498,7 @@ fn newline_edit_keeps_origin_inside_budget_and_col0_delete_merges_lines() {
     let enter = map_key_event(KEYCODE_ENTER, 0, 0, 0).unwrap();
     assert!(apply_text_input(
         h.rt.core_mut(),
-        TextInputAction::KeyDown { event: enter, repeat: false },
+        TextInputAction::key_down(enter, false),
     ));
     let (effects, sync) = h.step_frame();
     assert!(effects.is_empty());

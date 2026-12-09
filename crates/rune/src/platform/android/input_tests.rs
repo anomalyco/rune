@@ -2,7 +2,11 @@
 //! and end-to-end `InputConnection` text editing through `Runtime` and `ImeSync`.
 
 use crate::edit::{Ime, TextEdit};
-use crate::{Cx, El, Env, Key, KeyEvent, MediaKey, Mods, Runtime, TextStyle, col, el, row, text_input};
+use crate::runtime::HostRuntime;
+use crate::{
+    Cx, El, Env, Key, KeyEvent, KeyPlatform, Keybind, MediaKey, Mods, PhysicalKeyCode, Runtime,
+    TextStyle, col, el, row, text_input,
+};
 
 use super::editor::{EditorConfig, sample_editor};
 use super::input::*;
@@ -334,8 +338,8 @@ fn end_to_end_input_connection_flow_and_ime_sync_on_host() {
 
     // Move caret left twice then delete 1 before and 1 after.
     let left = map_key_event(KEYCODE_DPAD_LEFT, 0, 0, 0).unwrap();
-    assert!(apply_text_input(rt.core_mut(), TextInputAction::KeyDown { event: left.clone(), repeat: false }));
-    assert!(apply_text_input(rt.core_mut(), TextInputAction::KeyDown { event: left, repeat: false }));
+    assert!(apply_text_input(rt.core_mut(), TextInputAction::key_down(left.clone(), false)));
+    assert!(apply_text_input(rt.core_mut(), TextInputAction::key_down(left, false)));
     assert!(apply_text_input(
         rt.core_mut(),
         TextInputAction::DeleteSurrounding { before: 1, after: 1 },
@@ -345,19 +349,19 @@ fn end_to_end_input_connection_flow_and_ime_sync_on_host() {
 
     // 5. sendKeyEvent Backspace (KEYCODE_DEL) deletes one more character.
     let del = map_key_event(KEYCODE_DEL, 0, 0, 0).unwrap();
-    assert!(apply_text_input(rt.core_mut(), TextInputAction::KeyDown { event: del, repeat: false }));
+    assert!(apply_text_input(rt.core_mut(), TextInputAction::key_down(del, false)));
     rt.frame(0.016);
     assert_eq!(rt.state.first.text, "he ");
 
     // 6. Editor action DONE submits the single-line field.
     let done = map_editor_action(IME_ACTION_DONE).unwrap();
-    assert!(apply_text_input(rt.core_mut(), TextInputAction::KeyDown { event: done, repeat: false }));
+    assert!(apply_text_input(rt.core_mut(), TextInputAction::key_down(done, false)));
     rt.frame(0.016);
     assert_eq!(rt.state.submitted, ["he "]);
 
     // 7. Editor action NEXT tabs focus to the second field, where commitText lands.
     let next = map_editor_action(IME_ACTION_NEXT).unwrap();
-    assert!(apply_text_input(rt.core_mut(), TextInputAction::KeyDown { event: next, repeat: false }));
+    assert!(apply_text_input(rt.core_mut(), TextInputAction::key_down(next, false)));
     rt.frame(0.016);
     assert!(apply_text_input(
         rt.core_mut(),
@@ -395,10 +399,7 @@ fn media_keys_respect_runtime_opt_in() {
     // Off by default: unconsumed so Android system media controls still receive it.
     assert!(!apply_text_input(
         rt.core_mut(),
-        TextInputAction::KeyDown {
-            event: play_pause.clone(),
-            repeat: false,
-        },
+        TextInputAction::key_down(play_pause.clone(), false),
     ));
     rt.frame(0.016);
     assert!(rt.state.media_seen.is_empty());
@@ -407,10 +408,7 @@ fn media_keys_respect_runtime_opt_in() {
     rt.set_media_keys(true);
     assert!(apply_text_input(
         rt.core_mut(),
-        TextInputAction::KeyDown {
-            event: play_pause,
-            repeat: false,
-        },
+        TextInputAction::key_down(play_pause, false),
     ));
     rt.frame(0.016);
     assert_eq!(rt.state.media_seen, [MediaKey::PlayPause]);
@@ -441,7 +439,7 @@ fn android_tv_dpad_arrows_and_center_navigate_and_activate_from_cold_launch() {
     };
     let send = |rt: &mut Runtime<TvState>, key_code: i32, repeat: bool| {
         let event = map_key_event(key_code, 0, 0, 0).expect("mapped d-pad key");
-        assert!(apply_text_input(rt.core_mut(), TextInputAction::KeyDown { event, repeat }));
+        assert!(apply_text_input(rt.core_mut(), TextInputAction::key_down(event, repeat)));
         rt.frame(0.016);
     };
 
@@ -470,4 +468,198 @@ fn android_tv_dpad_arrows_and_center_navigate_and_activate_from_cold_launch() {
 
     // KEYCODE_BACK stays unmapped in map_key_event (routed via RuneActivity -> nativeBack -> Escape).
     assert_eq!(map_key_event(KEYCODE_BACK, 0, 0, 0), None);
+}
+
+#[test]
+fn ctrl_shift_punctuation_maps_shifted_command_and_preserves_key_base() {
+    let ctrl = 0x1000;
+    let ctrl_shift = 0x1000 | 0x01;
+
+    // US Ctrl+Shift+, / = / - report the shifted command character both when Android omits
+    // unicodeChar (0) or returns a control byte and when the shifted character is supplied.
+    for (code, unmod, unicode, want_cmd, want_phys) in [
+        (KEYCODE_COMMA, ',', 0, '<', PhysicalKeyCode::Comma),
+        (KEYCODE_COMMA, ',', '<' as i32, '<', PhysicalKeyCode::Comma),
+        (KEYCODE_EQUALS, '=', 0, '+', PhysicalKeyCode::Equal),
+        (KEYCODE_EQUALS, '=', '+' as i32, '+', PhysicalKeyCode::Equal),
+        (KEYCODE_MINUS, '-', 0, '_', PhysicalKeyCode::Minus),
+        (KEYCODE_MINUS, '-', '_' as i32, '_', PhysicalKeyCode::Minus),
+        (KEYCODE_MINUS, '-', 0x1F, '_', PhysicalKeyCode::Minus),
+        (KEYCODE_LEFT_BRACKET, '[', 0, '{', PhysicalKeyCode::BracketLeft),
+        (KEYCODE_RIGHT_BRACKET, ']', 0, '}', PhysicalKeyCode::BracketRight),
+        (KEYCODE_PERIOD, '.', 0, '>', PhysicalKeyCode::Period),
+        (KEYCODE_SLASH, '/', 0, '?', PhysicalKeyCode::Slash),
+        (KEYCODE_SEMICOLON, ';', 0, ':', PhysicalKeyCode::Semicolon),
+        (KEYCODE_APOSTROPHE, '\'', 0, '"', PhysicalKeyCode::Quote),
+        (KEYCODE_BACKSLASH, '\\', 0, '|', PhysicalKeyCode::Backslash),
+        (KEYCODE_GRAVE, '`', 0, '~', PhysicalKeyCode::Backquote),
+    ] {
+        let mapped = map_key(code, ctrl_shift, unicode, unmod as i32)
+            .unwrap_or_else(|| panic!("unmapped keycode {code}"));
+        assert_eq!(mapped.event.key, Key::Command(want_cmd), "keycode {code} unicode {unicode}");
+        assert!(mapped.event.mods.cmd && mapped.event.mods.ctrl && mapped.event.mods.shift);
+        assert_eq!(mapped.base, Some(unmod), "base for keycode {code}");
+        assert_eq!(mapped.physical, Some(want_phys), "physical for keycode {code}");
+    }
+
+    // Synthetic Ctrl+Shift+= (unicodeChar == 0, unmodifiedChar == 0) still yields '+' and base '='.
+    let synth_plus = map_key(KEYCODE_EQUALS, ctrl_shift, 0, 0).expect("synthetic ctrl+shift+=");
+    assert_eq!(synth_plus.event.key, Key::Command('+'));
+    assert_eq!(synth_plus.base, Some('='));
+    assert_eq!(synth_plus.physical, Some(PhysicalKeyCode::Equal));
+
+    // Unshifted Ctrl punctuation keeps its unmodified character and base.
+    let ctrl_comma = map_key(KEYCODE_COMMA, ctrl, 0, ',' as i32).expect("ctrl+,");
+    assert_eq!(ctrl_comma.event.key, Key::Command(','));
+    assert_eq!(ctrl_comma.base, Some(','));
+
+    // Non-US layout supplying the shifted ASCII character honors it while preserving base.
+    let de_comma = map_key(KEYCODE_COMMA, ctrl_shift, ';' as i32, ',' as i32).expect("de ctrl+shift+,");
+    assert_eq!(de_comma.event.key, Key::Command(';'));
+    assert_eq!(de_comma.base, Some(','));
+
+    // Non-US layout with unicodeChar == 0 where unmodified differs from US base keeps its own
+    // character instead of fabricating a US shifted symbol (German '+' on KEYCODE_RIGHT_BRACKET).
+    let de_plus = map_key(KEYCODE_RIGHT_BRACKET, ctrl_shift, 0, '+' as i32).expect("de ctrl+shift++");
+    assert_eq!(de_plus.event.key, Key::Command('+'));
+    assert_eq!(de_plus.base, Some('+'));
+
+    // Non-ASCII shifted character on an ASCII base key (German Shift+3 -> '§') keeps '3'.
+    let de_section = map_key(KEYCODE_0 + 3, ctrl_shift, '§' as i32, '3' as i32).expect("de ctrl+shift+3");
+    assert_eq!(de_section.event.key, Key::Command('3'));
+    assert_eq!(de_section.base, Some('3'));
+
+    // Non-ASCII layout punctuation key (Cyrillic 'б' on KEYCODE_COMMA) uses US shifted '<' so it
+    // never collides with unshifted mod+comma when base is 'б'.
+    let ru_comma = map_key(KEYCODE_COMMA, ctrl_shift, 'Б' as i32, 'б' as i32).expect("ru ctrl+shift+comma");
+    assert_eq!(ru_comma.event.key, Key::Command('<'));
+    assert_eq!(ru_comma.base, Some('б'));
+
+    // Ctrl+Shift+Space keeps Text(" ") and carries base Some(' ').
+    let ctrl_shift_space = map_key(KEYCODE_SPACE, ctrl_shift, 0, ' ' as i32).expect("ctrl+shift+space");
+    assert_eq!(ctrl_shift_space.event.key, Key::Text(" ".into()));
+    assert_eq!(ctrl_shift_space.base, Some(' '));
+    assert_eq!(ctrl_shift_space.physical, Some(PhysicalKeyCode::Space));
+}
+
+#[test]
+fn ctrl_shift_punctuation_through_driver_does_not_match_unshifted_bindings() {
+    #[derive(Default)]
+    struct ChordLog {
+        downs: Vec<(Key, Option<PhysicalKeyCode>, Option<char>, bool, Vec<&'static str>)>,
+        ups: Vec<(Key, Option<PhysicalKeyCode>, Option<char>)>,
+    }
+
+    const SPECS: &[&str] = &[
+        "mod+comma",
+        "mod+shift+comma",
+        "mod+plus",
+        "mod+shift+plus",
+        "mod+=",
+        "mod+shift+=",
+        "mod+minus",
+        "mod+shift+minus",
+        "mod+space",
+        "mod+shift+space",
+    ];
+
+    fn view(_: &ChordLog, _: &mut Cx<ChordLog>) -> El {
+        col().size(320.0, 200.0).on_key_up(|s: &mut ChordLog, ev, tx| {
+            s.ups.push((ev.key.clone(), tx.physical_key(), tx.key_base()));
+            true
+        })
+    }
+
+    let mut rt = Runtime::new(ChordLog::default(), view, (320.0, 200.0), Env::new(true, 1.0));
+    rt.on_key = Some(|s, ev, tx| {
+        assert!(ev.mods.ctrl && ev.mods.cmd);
+        let android_ev = if cfg!(any(target_os = "macos", target_os = "ios")) {
+            // On Apple builds `held()` folds `Mods::cmd` into `Super`; Android uses Ctrl as primary.
+            KeyEvent { key: ev.key.clone(), mods: Mods { cmd: false, ..ev.mods } }
+        } else {
+            ev.clone()
+        };
+        let matched = SPECS
+            .iter()
+            .copied()
+            .filter(|spec| Keybind::new(spec).matches_tx_on(&android_ev, tx, KeyPlatform::Linux))
+            .collect();
+        s.downs.push((ev.key.clone(), tx.physical_key(), tx.key_base(), tx.key_repeat(), matched));
+        true
+    });
+    rt.frame(0.016);
+
+    let mut host = HostRuntime::from(rt);
+    let ctrl = 0x1000;
+    let ctrl_shift = 0x1000 | 0x01;
+
+    let send_down = |host: &mut HostRuntime<ChordLog>, code: i32, meta: i32, unicode: i32, unmod: i32, repeat: bool| {
+        let mapped = map_key(code, meta, unicode, unmod).expect("mapped key");
+        let mut action = Some(TextInputAction::mapped_key_down(mapped, repeat));
+        let mut accepted = false;
+        host.with_driver(&mut |core, app| {
+            if let Some(a) = action.take() {
+                accepted = apply_text_input_with_driver(core, app, a);
+            }
+        });
+        assert!(accepted);
+        let HostRuntime::Owned(rt) = host else { unreachable!() };
+        rt.frame(0.016);
+    };
+
+    // Ctrl+Shift+, (both unicode=0 and unicode='<') matches only mod+shift+comma, not mod+comma.
+    send_down(&mut host, KEYCODE_COMMA, ctrl_shift, 0, ',' as i32, false);
+    send_down(&mut host, KEYCODE_COMMA, ctrl_shift, '<' as i32, ',' as i32, true);
+    // Plain Ctrl+, matches only mod+comma.
+    send_down(&mut host, KEYCODE_COMMA, ctrl, 0, ',' as i32, false);
+    // Ctrl+Shift+= (both unicode=0 and unicode='+') matches mod+plus and mod+shift+=, not mod+=.
+    send_down(&mut host, KEYCODE_EQUALS, ctrl_shift, 0, '=' as i32, false);
+    send_down(&mut host, KEYCODE_EQUALS, ctrl_shift, '+' as i32, '=' as i32, false);
+    // Ctrl+Shift+- matches only mod+shift+minus, not mod+minus.
+    send_down(&mut host, KEYCODE_MINUS, ctrl_shift, 0, '-' as i32, false);
+    // German Ctrl+Shift++ with unicode=0 keeps base '+' so mod+plus does not match.
+    send_down(&mut host, KEYCODE_RIGHT_BRACKET, ctrl_shift, 0, '+' as i32, false);
+    // Ctrl+Shift+Space carries base ' ' so mod+space does not match.
+    send_down(&mut host, KEYCODE_SPACE, ctrl_shift, 0, ' ' as i32, false);
+
+    // Key release carries matching physical_key and key_base to on_key_up.
+    let mut up = Some(map_key(KEYCODE_COMMA, ctrl_shift, 0, ',' as i32).expect("mapped up"));
+    let mut took_up = false;
+    host.with_driver(&mut |core, app| {
+        if let Some(m) = up.take() {
+            took_up = apply_key_up(core, app, m);
+        }
+    });
+    assert!(took_up);
+
+    // Media key release stays ignored while media_keys opt-in is off.
+    let mut media_up = Some(map_key(KEYCODE_MEDIA_PLAY_PAUSE, 0, 0, 0).expect("media up"));
+    let mut took_media = true;
+    host.with_driver(&mut |core, app| {
+        if let Some(m) = media_up.take() {
+            took_media = apply_key_up(core, app, m);
+        }
+    });
+    assert!(!took_media);
+
+    let HostRuntime::Owned(rt) = &mut host else { unreachable!() };
+    rt.frame(0.016);
+
+    assert_eq!(
+        rt.state.downs,
+        vec![
+            (Key::Command('<'), Some(PhysicalKeyCode::Comma), Some(','), false, vec!["mod+shift+comma"]),
+            (Key::Command('<'), Some(PhysicalKeyCode::Comma), Some(','), true, vec!["mod+shift+comma"]),
+            (Key::Command(','), Some(PhysicalKeyCode::Comma), Some(','), false, vec!["mod+comma"]),
+            (Key::Command('+'), Some(PhysicalKeyCode::Equal), Some('='), false, vec!["mod+plus", "mod+shift+plus", "mod+shift+="]),
+            (Key::Command('+'), Some(PhysicalKeyCode::Equal), Some('='), false, vec!["mod+plus", "mod+shift+plus", "mod+shift+="]),
+            (Key::Command('_'), Some(PhysicalKeyCode::Minus), Some('-'), false, vec!["mod+shift+minus"]),
+            (Key::Command('+'), Some(PhysicalKeyCode::BracketRight), Some('+'), false, vec!["mod+shift+plus"]),
+            (Key::Text(" ".into()), Some(PhysicalKeyCode::Space), Some(' '), false, vec!["mod+shift+space"]),
+        ],
+    );
+    assert_eq!(
+        rt.state.ups,
+        vec![(Key::Command('<'), Some(PhysicalKeyCode::Comma), Some(','))],
+    );
 }

@@ -5,8 +5,8 @@
 //! verified by unit tests off-device.
 
 use crate::edit::Ime;
-use crate::runtime::RuntimeCore;
-use crate::{Key, KeyEvent, MediaKey, Mods};
+use crate::runtime::{AppDriver, RuntimeCore};
+use crate::{Key, KeyEvent, MediaKey, Mods, PhysicalInput, PhysicalKeyCode};
 
 /// Android `KeyEvent.META_SHIFT_ON | META_SHIFT_LEFT_ON | META_SHIFT_RIGHT_ON`.
 pub(crate) const META_SHIFT_MASK: i32 = 0x01 | 0x40 | 0x80;
@@ -97,13 +97,37 @@ pub(crate) const IME_ACTION_NEXT: i32 = 5;
 pub(crate) const IME_ACTION_DONE: i32 = 6;
 pub(crate) const IME_ACTION_PREVIOUS: i32 = 7;
 
+/// Translated Android key event with its optional US physical key code
+/// (`Tx::physical_key`) and unmodified layout character (`Tx::key_base`).
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct MappedKey {
+    pub(crate) event: KeyEvent,
+    pub(crate) physical: Option<PhysicalKeyCode>,
+    pub(crate) base: Option<char>,
+}
+
 /// Translated text or key action ready to apply to a Rune `RuntimeCore`.
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) enum TextInputAction {
     Ime(Ime),
     FinishCompositionFromIme,
     DeleteSurrounding { before: usize, after: usize },
-    KeyDown { event: KeyEvent, repeat: bool },
+    KeyDown {
+        event: KeyEvent,
+        physical: Option<PhysicalKeyCode>,
+        base: Option<char>,
+        repeat: bool,
+    },
+}
+
+impl TextInputAction {
+    pub(crate) fn key_down(event: KeyEvent, repeat: bool) -> Self {
+        Self::KeyDown { event, physical: None, base: None, repeat }
+    }
+
+    pub(crate) fn mapped_key_down(mapped: MappedKey, repeat: bool) -> Self {
+        Self::KeyDown { event: mapped.event, physical: mapped.physical, base: mapped.base, repeat }
+    }
 }
 
 /// Maps Android `KeyEvent.getMetaState()` bits to Rune `Mods`.
@@ -229,7 +253,67 @@ fn us_shifted_char(key_code: i32) -> Option<char> {
     })
 }
 
-/// Translates an Android `KeyEvent`'s fields into a Rune `KeyEvent`.
+fn physical_key_code(key_code: i32) -> Option<PhysicalKeyCode> {
+    use PhysicalKeyCode as C;
+    const DIGITS: [C; 10] = [C::Digit0, C::Digit1, C::Digit2, C::Digit3, C::Digit4, C::Digit5, C::Digit6, C::Digit7, C::Digit8, C::Digit9];
+    const LETTERS: [C; 26] = [
+        C::KeyA, C::KeyB, C::KeyC, C::KeyD, C::KeyE, C::KeyF, C::KeyG, C::KeyH, C::KeyI,
+        C::KeyJ, C::KeyK, C::KeyL, C::KeyM, C::KeyN, C::KeyO, C::KeyP, C::KeyQ, C::KeyR,
+        C::KeyS, C::KeyT, C::KeyU, C::KeyV, C::KeyW, C::KeyX, C::KeyY, C::KeyZ,
+    ];
+    const NUMPAD: [C; 10] = [C::Numpad0, C::Numpad1, C::Numpad2, C::Numpad3, C::Numpad4, C::Numpad5, C::Numpad6, C::Numpad7, C::Numpad8, C::Numpad9];
+    const FKEYS: [C; 12] = [C::F1, C::F2, C::F3, C::F4, C::F5, C::F6, C::F7, C::F8, C::F9, C::F10, C::F11, C::F12];
+    const TABLE: &[(i32, C)] = &[
+        (KEYCODE_DPAD_UP, C::ArrowUp), (KEYCODE_DPAD_DOWN, C::ArrowDown), (KEYCODE_DPAD_LEFT, C::ArrowLeft), (KEYCODE_DPAD_RIGHT, C::ArrowRight),
+        (KEYCODE_DPAD_CENTER, C::Enter), (KEYCODE_COMMA, C::Comma), (KEYCODE_PERIOD, C::Period), (KEYCODE_TAB, C::Tab),
+        (KEYCODE_SPACE, C::Space), (KEYCODE_ENTER, C::Enter), (KEYCODE_DEL, C::Backspace), (KEYCODE_GRAVE, C::Backquote),
+        (KEYCODE_MINUS, C::Minus), (KEYCODE_EQUALS, C::Equal), (KEYCODE_LEFT_BRACKET, C::BracketLeft), (KEYCODE_RIGHT_BRACKET, C::BracketRight),
+        (KEYCODE_BACKSLASH, C::Backslash), (KEYCODE_SEMICOLON, C::Semicolon), (KEYCODE_APOSTROPHE, C::Quote), (KEYCODE_SLASH, C::Slash),
+        (KEYCODE_MENU, C::ContextMenu), (KEYCODE_MEDIA_PLAY_PAUSE, C::MediaPlayPause), (KEYCODE_MEDIA_STOP, C::MediaStop),
+        (KEYCODE_MEDIA_NEXT, C::MediaTrackNext), (KEYCODE_MEDIA_PREVIOUS, C::MediaTrackPrevious),
+        (KEYCODE_PAGE_UP, C::PageUp), (KEYCODE_PAGE_DOWN, C::PageDown), (KEYCODE_ESCAPE, C::Escape), (KEYCODE_FORWARD_DEL, C::Delete),
+        (KEYCODE_CAPS_LOCK, C::CapsLock), (KEYCODE_SCROLL_LOCK, C::ScrollLock), (KEYCODE_SYSRQ, C::PrintScreen), (KEYCODE_BREAK, C::Pause),
+        (KEYCODE_MOVE_HOME, C::Home), (KEYCODE_MOVE_END, C::End), (KEYCODE_INSERT, C::Insert), (KEYCODE_FORWARD, C::BrowserForward),
+        (KEYCODE_NUM_LOCK, C::NumLock), (KEYCODE_NUMPAD_DIVIDE, C::NumpadDivide), (KEYCODE_NUMPAD_MULTIPLY, C::NumpadMultiply),
+        (KEYCODE_NUMPAD_SUBTRACT, C::NumpadSubtract), (KEYCODE_NUMPAD_ADD, C::NumpadAdd), (KEYCODE_NUMPAD_DOT, C::NumpadDecimal),
+        (KEYCODE_NUMPAD_COMMA, C::NumpadComma), (KEYCODE_NUMPAD_ENTER, C::NumpadEnter), (KEYCODE_NUMPAD_EQUALS, C::NumpadEqual),
+        (KEYCODE_NUMPAD_LEFT_PAREN, C::NumpadParenLeft), (KEYCODE_NUMPAD_RIGHT_PAREN, C::NumpadParenRight),
+    ];
+    match key_code {
+        KEYCODE_0..=KEYCODE_9 => Some(DIGITS[(key_code - KEYCODE_0) as usize]),
+        KEYCODE_A..=KEYCODE_Z => Some(LETTERS[(key_code - KEYCODE_A) as usize]),
+        KEYCODE_F1..=KEYCODE_F12 => Some(FKEYS[(key_code - KEYCODE_F1) as usize]),
+        KEYCODE_NUMPAD_0..=KEYCODE_NUMPAD_9 => Some(NUMPAD[(key_code - KEYCODE_NUMPAD_0) as usize]),
+        _ => TABLE.iter().find(|&&(k, _)| k == key_code).map(|&(_, c)| c),
+    }
+}
+
+fn map_command_char(key_code: i32, shift: bool, unicode_char: i32, unmodified_char: i32) -> Option<char> {
+    let typed_raw = decode_unicode_char(unicode_char);
+    let typed = typed_raw.filter(|c| c.is_ascii() && *c != ' ');
+    let unmod = decode_unicode_char(unmodified_char).filter(|c| c.is_ascii() && *c != ' ');
+    let ch = if shift {
+        typed.or_else(|| match unmod {
+            // Android reports unicodeChar == 0 under Ctrl; synthesize the US shifted character
+            // only when the unmodified key matches the US base so non-US punctuation keeps its
+            // own layout character instead of inheriting a US shifted symbol.
+            Some(u) if typed_raw.is_none() && us_base_char(key_code) == Some(u) => us_shifted_char(key_code),
+            Some(u) => Some(u),
+            None => us_shifted_char(key_code),
+        })?
+    } else {
+        unmod.or(typed).or_else(|| us_base_char(key_code))?
+    };
+    Some(ch.to_ascii_lowercase())
+}
+
+fn map_key_base(key_code: i32, unmodified_char: i32) -> Option<char> {
+    decode_unicode_char(unmodified_char)
+        .map(|c| if c.is_alphabetic() { crate::input::chord::lower(c) } else { c })
+        .or_else(|| us_base_char(key_code))
+}
+
+/// Translates an Android `KeyEvent`'s fields into a [`MappedKey`].
 ///
 /// - `key_code`: `event.getKeyCode()`
 /// - `meta_state`: `event.getMetaState()`
@@ -238,70 +322,39 @@ fn us_shifted_char(key_code: i32) -> Option<char> {
 ///
 /// Returns `None` for system keys Rune does not intercept (Back, Home, Volume,
 /// Power), standalone modifier presses, and dead keys (`COMBINING_ACCENT`).
+pub(crate) fn map_key(key_code: i32, meta_state: i32, unicode_char: i32, unmodified_char: i32) -> Option<MappedKey> {
+    let mods = map_mods(meta_state);
+    let physical = physical_key_code(key_code);
+    let wrap = |key, base| Some(MappedKey { event: KeyEvent { key, mods }, physical, base });
+    if let Some(key) = named_key(key_code) {
+        return wrap(key, None);
+    }
+    if key_code == KEYCODE_SPACE {
+        let ch = if !mods.cmd && !mods.alt && !mods.logo { decode_unicode_char(unicode_char).unwrap_or(' ') } else { ' ' };
+        return wrap(Key::Text(ch.to_string()), Some(' '));
+    }
+    let base = map_key_base(key_code, unmodified_char);
+    if mods.cmd {
+        return wrap(Key::Command(map_command_char(key_code, mods.shift, unicode_char, unmodified_char)?), base);
+    }
+    // Combining accent (dead key): wait for the composed character instead of emitting text.
+    if ((unicode_char as u32) & COMBINING_ACCENT) != 0 {
+        return None;
+    }
+    let ch = decode_unicode_char(unicode_char)
+        .or_else(|| decode_unicode_char(unmodified_char))
+        .or_else(|| if mods.shift { us_shifted_char(key_code) } else { us_base_char(key_code) })?;
+    wrap(Key::Text(ch.to_string()), base)
+}
+
+#[cfg(test)]
 pub(crate) fn map_key_event(
     key_code: i32,
     meta_state: i32,
     unicode_char: i32,
     unmodified_char: i32,
 ) -> Option<KeyEvent> {
-    let mods = map_mods(meta_state);
-
-    if let Some(key) = named_key(key_code) {
-        return Some(KeyEvent { key, mods });
-    }
-
-    if key_code == KEYCODE_SPACE {
-        let ch = if !mods.cmd && !mods.alt && !mods.logo {
-            decode_unicode_char(unicode_char).unwrap_or(' ')
-        } else {
-            ' '
-        };
-        return Some(KeyEvent {
-            key: Key::Text(ch.to_string()),
-            mods,
-        });
-    }
-
-    if mods.cmd {
-        let ch = decode_unicode_char(unmodified_char)
-            .or_else(|| decode_unicode_char(unicode_char))
-            .filter(|c| c.is_ascii() && *c != ' ')
-            .map(|c| c.to_ascii_lowercase())
-            .or_else(|| us_base_char(key_code))?;
-        return Some(KeyEvent {
-            key: Key::Command(ch),
-            mods,
-        });
-    }
-
-    // Combining accent (dead key): wait for the composed character instead of emitting text.
-    if ((unicode_char as u32) & COMBINING_ACCENT) != 0 {
-        return None;
-    }
-
-    if let Some(ch) = decode_unicode_char(unicode_char) {
-        return Some(KeyEvent {
-            key: Key::Text(ch.to_string()),
-            mods,
-        });
-    }
-
-    if let Some(ch) = decode_unicode_char(unmodified_char) {
-        return Some(KeyEvent {
-            key: Key::Text(ch.to_string()),
-            mods,
-        });
-    }
-
-    let ch = if mods.shift {
-        us_shifted_char(key_code)
-    } else {
-        us_base_char(key_code)
-    }?;
-    Some(KeyEvent {
-        key: Key::Text(ch.to_string()),
-        mods,
-    })
+    map_key(key_code, meta_state, unicode_char, unmodified_char).map(|m| m.event)
 }
 
 /// Maps an Android `EditorInfo.IME_ACTION_*` code from `InputConnection.performEditorAction`
@@ -348,9 +401,7 @@ pub(crate) fn clamp_delete_count(count: i32) -> usize {
     count.clamp(0, MAX_DELETE_SURROUNDING as i32) as usize
 }
 
-/// Applies one translated Android text or key action to `rt`, returning whether the runtime
-/// accepted work and needs a frame.
-pub(crate) fn apply_text_input(rt: &mut RuntimeCore, action: TextInputAction) -> bool {
+fn apply_text_input_inner(rt: &mut RuntimeCore, app: Option<&mut dyn AppDriver>, action: TextInputAction) -> bool {
     match action {
         TextInputAction::Ime(mut ev) => {
             if rt.has_secure_focus() {
@@ -381,17 +432,48 @@ pub(crate) fn apply_text_input(rt: &mut RuntimeCore, action: TextInputAction) ->
             }
             true
         }
-        TextInputAction::KeyDown { event, repeat } => {
+        TextInputAction::KeyDown { event, physical, base, repeat } => {
             if matches!(event.key, Key::Media(_)) && !rt.media_keys() {
                 return false;
             }
-            if repeat {
-                rt.repeat_key(event);
-            } else {
-                rt.key(event);
+            if let (Some(app), Some(key)) = (app, physical) {
+                let text = match &event.key { Key::Text(t) => Some(t.clone()), _ => None };
+                let base_str = base.map(String::from);
+                let consumed_mods = crate::window::consumed_from(false, event.mods, text.as_deref(), base_str.as_deref());
+                let input = PhysicalInput::Key { key, mods: event.mods, pressed: true, repeat, text, consumed_mods };
+                return rt.physical_then(app, input, Some(event), base, None);
             }
+            if repeat { rt.repeat_key(event); } else { rt.key(event); }
             true
         }
+    }
+}
+
+/// Applies one translated Android text or key action to `rt`, returning whether the runtime
+/// accepted work and needs a frame.
+pub(crate) fn apply_text_input(rt: &mut RuntimeCore, action: TextInputAction) -> bool {
+    apply_text_input_inner(rt, None, action)
+}
+
+/// Applies one translated Android text or key action with an [`AppDriver`] so hardware key
+/// presses preserve `Tx::physical_key()` and `Tx::key_base()`.
+pub(crate) fn apply_text_input_with_driver(rt: &mut RuntimeCore, app: &mut dyn AppDriver, action: TextInputAction) -> bool {
+    apply_text_input_inner(rt, Some(app), action)
+}
+
+/// Applies one translated Android key release with an [`AppDriver`] so held-key tracking and
+/// `on_key_up` handlers match the press's `Tx::physical_key()` and `Tx::key_base()`.
+pub(crate) fn apply_key_up(rt: &mut RuntimeCore, app: &mut dyn AppDriver, mapped: MappedKey) -> bool {
+    if matches!(mapped.event.key, Key::Media(_)) && !rt.media_keys() {
+        return false;
+    }
+    if let Some(key) = mapped.physical {
+        let mods = mapped.event.mods;
+        let logical = rt.wants_key_up().then_some(mapped.event);
+        let input = PhysicalInput::Key { key, mods, pressed: false, repeat: false, text: None, consumed_mods: Mods::default() };
+        rt.physical_then(app, input, logical, mapped.base, None)
+    } else {
+        rt.key_up(app, mapped.event)
     }
 }
 
@@ -405,7 +487,7 @@ pub(super) mod jni {
         JNI_FALSE, JNI_TRUE, JNIEnv, JNINativeMethod, jboolean, jint, jintArray, jobject, jstring,
     };
 
-    use super::{TextInputAction, map_editor_action, map_key_event};
+    use super::{TextInputAction, map_editor_action, map_key};
     use crate::platform::android::ime_window::ImeEdit;
     use crate::platform::android::{bridge, host};
 
@@ -660,7 +742,7 @@ pub(super) mod jni {
             let Some(event) = map_editor_action(action_code) else {
                 return JNI_FALSE;
             };
-            if host::deliver_text_input(env, TextInputAction::KeyDown { event, repeat: false }) {
+            if host::deliver_text_input(env, TextInputAction::key_down(event, false)) {
                 JNI_TRUE
             } else {
                 JNI_FALSE
@@ -678,18 +760,10 @@ pub(super) mod jni {
         repeat: jboolean,
     ) -> jboolean {
         bridge::jni_guard(JNI_FALSE, || {
-            let Some(event) =
-                map_key_event(key_code, meta_state, unicode_char, unmodified_char)
-            else {
+            let Some(mapped) = map_key(key_code, meta_state, unicode_char, unmodified_char) else {
                 return JNI_FALSE;
             };
-            if host::deliver_text_input(
-                env,
-                TextInputAction::KeyDown {
-                    event,
-                    repeat: repeat != JNI_FALSE,
-                },
-            ) {
+            if host::deliver_text_input(env, TextInputAction::mapped_key_down(mapped, repeat != JNI_FALSE)) {
                 JNI_TRUE
             } else {
                 JNI_FALSE
@@ -706,12 +780,10 @@ pub(super) mod jni {
         unmodified_char: jint,
     ) -> jboolean {
         bridge::jni_guard(JNI_FALSE, || {
-            let Some(event) =
-                map_key_event(key_code, meta_state, unicode_char, unmodified_char)
-            else {
+            let Some(mapped) = map_key(key_code, meta_state, unicode_char, unmodified_char) else {
                 return JNI_FALSE;
             };
-            if host::deliver_key_up(env, event) {
+            if host::deliver_key_up(env, mapped) {
                 JNI_TRUE
             } else {
                 JNI_FALSE
