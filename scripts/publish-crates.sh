@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# Stage, package, verify, and (optionally) publish Rune's 15-crate development build
-# (`rune-ui` plus fourteen `rune-ui-*` internal crates) to crates.io without modifying any
+# Stage, package, verify, and (optionally) publish Rune's 16-crate development build
+# (`rune-ui` plus fifteen `rune-ui-*` internal crates) to crates.io without modifying any
 # committed manifest in the repository.
 #
 # Usage:
@@ -18,8 +18,8 @@ usage() {
 Usage: scripts/publish-crates.sh --version <semver> [options]
 
 Stages a clean git archive of <rev> outside the repository, rewrites only the
-staged manifests for the 15-crate core closure (rune-ui + fourteen rune-ui-*
-internal crates), scans for public-repo hygiene and secrets, packages all 15
+staged manifests for the 16-crate core closure (rune-ui + fifteen rune-ui-*
+internal crates), scans for public-repo hygiene and secrets, packages all 16
 .crate archives in dependency order, verifies an isolated unpacked consumer
 build, and publishes only when --publish is explicitly passed.
 
@@ -157,7 +157,7 @@ fi
 CARGO_TARGET_HOST="$(to_host_path "$TARGET_DIR")"
 export CARGO_TARGET_DIR="$CARGO_TARGET_HOST"
 
-# 15-crate minimal core closure in topological publish order:
+# 16-crate minimal core closure in topological publish order:
 #   folder|repo_package|published_name|lib_name|license
 CRATES=(
   "crates/rune-motion|rune-motion|rune-ui-motion|rune_ui_motion|MIT"
@@ -174,6 +174,7 @@ CRATES=(
   "crates/rune-text|rune-text|rune-ui-text|rune_ui_text|MIT AND OFL-1.1"
   "crates/rune-edit|rune-edit|rune-ui-edit|rune_ui_edit|MIT"
   "crates/rune-media|rune-media|rune-ui-media|rune_ui_media|MIT"
+  "crates/rune-preview|rune-preview|rune-ui-preview|rune_ui_preview|MIT"
   "crates/rune|rune|rune-ui|rune|MIT"
 )
 CRATE_COUNT="${#CRATES[@]}"
