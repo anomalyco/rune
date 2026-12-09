@@ -336,7 +336,7 @@ impl Measurement<'_> {
             );
         }
         let (layout, mut nodes, above_fit_styles) = self.solve(text, taffy, root, nodes, &reused);
-        if self.measure_virtuals(&nodes, false, Some(tx)) || self.windows_move() {
+        if self.measure_virtuals(&nodes, false, Some(tx)) || self.windows_move(&nodes) {
             memo_reuse::restore_moved_nodes(self.nodes, &mut nodes, &reused);
             reused.clear();
             self.memo.reused_scratch = reused;
@@ -402,13 +402,27 @@ impl Measurement<'_> {
 
     /// Whether a virtual list's viewport came near the edge of its mounted rows, or its rows grew
     /// a viewport past the overscan; the view then mounts the window again.
-    pub(super) fn windows_move(&self) -> bool {
-        self.virtuals.values().any(|v| {
+    pub(super) fn windows_move(&self, nodes: &[Node]) -> bool {
+        let is_hidden_at = |path: &str, keep: fn(&Node) -> bool| {
+            self.path_ids
+                .get(path)
+                .and_then(|id| self.node_index.get(id))
+                .copied()
+                .filter(|&i| nodes.get(i).is_some_and(|n| n.path == path && keep(n)))
+                .or_else(|| nodes.iter().position(|n| n.path == path && keep(n)))
+                .is_some_and(|i| nodes[i].hidden)
+        };
+        self.virtuals.iter().any(|(path, v)| {
+            if is_hidden_at(path, Node::virtual_list) || is_hidden_at(&v.scroll_path, |_| true) {
+                return false;
+            }
             self.path_ids.get(v.scroll_path.as_str()).and_then(|id| self.scrolls.get(id)).is_some_and(|s| {
                 let (offset, pinned) = if v.horizontal { v.at(s.x.offset, false) } else { v.at(s.offset, s.pinned()) };
                 v.needs_window(offset, pinned) || v.spare(offset, pinned) > v.viewport
             })
-        }) || self.virtual_items.iter().any(|(path, c)| c.wants_window(path, self.focused))
+        }) || self.virtual_items.iter().any(|(path, c)| {
+            !is_hidden_at(path, Node::virtual_items) && c.wants_window(path, self.focused)
+        })
     }
 
     /// Lays `nodes` out from `root_id` at the viewport, places them, and lays out their text.

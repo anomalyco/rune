@@ -234,9 +234,10 @@ pub(super) fn dispatch_with_target(
                     if !guard.host.native_window.is_null() {
                         let srgb_blend = guard.host.stack.top_srgb_blend();
                         let transparent = guard.host.stack.top_transparent();
-                        let res = if let Some(surface) = &mut guard.host.surface {
+                        let (res, gpu_replaced) = if let Some(surface) = &mut guard.host.surface {
+                            let prev_gpu_gen = surface.gpu_generation();
                             // SAFETY: `host.native_window` is live until `detach_surface` / drop.
-                            unsafe {
+                            let res = unsafe {
                                 surface.attach_native_window(
                                     guard.host.native_window.cast::<c_void>(),
                                     viewport,
@@ -244,10 +245,11 @@ pub(super) fn dispatch_with_target(
                                     srgb_blend,
                                     transparent,
                                 )
-                            }
+                            };
+                            (res, surface.gpu_generation() != prev_gpu_gen)
                         } else {
                             // SAFETY: `host.native_window` is live until `detach_surface` / drop.
-                            unsafe {
+                            let res = unsafe {
                                 AndroidSurface::from_native_window(
                                     guard.host.native_window.cast::<c_void>(),
                                     viewport,
@@ -259,15 +261,25 @@ pub(super) fn dispatch_with_target(
                             .map(|(surface, size, applied_scale)| {
                                 guard.host.surface = Some(surface);
                                 (size, applied_scale)
-                            })
+                            });
+                            (res, false)
                         };
                         match res {
                             Ok((size, applied_scale)) => {
+                                if gpu_replaced {
+                                    guard.host.stack.drop_renderers();
+                                }
                                 guard.host.stack.set_viewport(size, applied_scale);
                                 let _ = guard.host.stack.pump();
                                 guard.committed = true;
                             }
-                            Err(err) => eprintln!("rune: android surface attach failed: {err}"),
+                            Err(err) => {
+                                if guard.host.surface.as_ref().is_some_and(AndroidSurface::is_gpu_lost) {
+                                    guard.host.surface = None;
+                                    guard.host.stack.drop_renderers();
+                                }
+                                eprintln!("rune: android surface attach failed: {err}");
+                            }
                         }
                     }
                 }

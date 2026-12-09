@@ -147,3 +147,324 @@ fn auto_fit_and_auto_fill_rows_behave_symmetrically() {
     assert_eq!([rect(&rt, "fip0")[3], rect(&rt, "fip1")[3]], [150.0, 150.0]);
     assert_eq!([rect(&rt, "lip0")[3], rect(&rt, "lip1")[3]], [100.0, 100.0]);
 }
+
+/// `El::grid_auto_flow` drives column flow as well as sparse vs dense backfill (`RowDense`,
+/// `ColumnDense`).
+#[test]
+fn grid_auto_flow_column_and_dense_packing_place_items_at_exact_cells() {
+    use crate::{GridAutoFlow, el};
+    use taffy::geometry::Line;
+    use taffy::style::GridPlacement;
+    use taffy::style_helpers::span;
+
+    fn span_cols(mut e: El, n: u16) -> El {
+        e.style.modify_cold(|s| s.grid_column = Line { start: GridPlacement::Auto, end: span(n) });
+        e
+    }
+    fn span_rows(mut e: El, n: u16) -> El {
+        e.style.modify_cold(|s| s.grid_row = Line { start: GridPlacement::Auto, end: span(n) });
+        e
+    }
+
+    fn view(_: &(), _: &mut Cx<()>) -> El {
+        let row_grid = |key: &str, flow: GridAutoFlow, prefix: &str| {
+            el().key(key).w(200.0)
+                .grid_columns(&[GridTrack::fixed(100.0), GridTrack::fixed(100.0)])
+                .grid_rows(&[GridTrack::fixed(30.0), GridTrack::fixed(30.0), GridTrack::fixed(30.0)])
+                .grid_auto_flow(flow)
+                .child(el().key(format!("{prefix}_a")))
+                .child(span_cols(el().key(format!("{prefix}_wide")), 2))
+                .child(el().key(format!("{prefix}_fill")))
+        };
+        let col_grid = |key: &str, flow: GridAutoFlow, prefix: &str| {
+            el().key(key).size(300.0, 100.0)
+                .grid_columns(&[GridTrack::fixed(100.0), GridTrack::fixed(100.0), GridTrack::fixed(100.0)])
+                .grid_rows(&[GridTrack::fixed(50.0), GridTrack::fixed(50.0)])
+                .grid_auto_flow(flow)
+                .child(el().key(format!("{prefix}_a")))
+                .child(span_rows(el().key(format!("{prefix}_tall")), 2))
+                .child(el().key(format!("{prefix}_fill")))
+        };
+        col()
+            .child(row_grid("rg_sparse", GridAutoFlow::Row, "rs"))
+            .child(row_grid("rg_dense", GridAutoFlow::RowDense, "rd"))
+            .child(col_grid("cg_sparse", GridAutoFlow::Column, "cs"))
+            .child(col_grid("cg_dense", GridAutoFlow::ColumnDense, "cd"))
+    }
+
+    let rt = run(view);
+    let rel = |grid_k: &str, child_k: &str| {
+        let g = rect(&rt, grid_k);
+        let c = rect(&rt, child_k);
+        [c[0] - g[0], c[1] - g[1], c[2], c[3]]
+    };
+
+    assert_eq!(rel("rg_sparse", "rs_wide"), [0.0, 30.0, 200.0, 30.0]);
+    assert_eq!(rel("rg_sparse", "rs_fill"), [0.0, 60.0, 100.0, 30.0]);
+    assert_eq!(rel("rg_dense", "rd_wide"), [0.0, 30.0, 200.0, 30.0]);
+    assert_eq!(rel("rg_dense", "rd_fill"), [100.0, 0.0, 100.0, 30.0]);
+
+    assert_eq!(rel("cg_sparse", "cs_tall"), [100.0, 0.0, 100.0, 100.0]);
+    assert_eq!(rel("cg_sparse", "cs_fill"), [200.0, 0.0, 100.0, 50.0]);
+    assert_eq!(rel("cg_dense", "cd_tall"), [100.0, 0.0, 100.0, 100.0]);
+    assert_eq!(rel("cg_dense", "cd_fill"), [0.0, 50.0, 100.0, 50.0]);
+}
+
+/// Mutating `align_content`, `justify_items`, `justify_self`, or `grid_auto_flow` on a memo
+/// placeholder root invalidates `memo_reuse` and updates layout immediately.
+#[test]
+fn memo_reuse_invalidates_when_align_content_justify_or_grid_auto_flow_changes() {
+    use crate::{AlignContent, GridAutoFlow, JustifyItems, JustifySelf, memo, row};
+
+    assert_eq!(std::mem::size_of::<El>(), 192, "El must remain 192 bytes");
+
+    struct S {
+        ac: AlignContent,
+        ji: JustifyItems,
+        js: JustifySelf,
+        flow: GridAutoFlow,
+    }
+
+    fn view(s: &S, _: &mut Cx<S>) -> El {
+        col().w(300.0)
+            .child(
+                memo("m_ac", 0u64, || {
+                    row().key("wrap").size(100.0, 100.0).flex_wrap()
+                        .child(el().key("w0").size(40.0, 20.0))
+                        .child(el().key("w1").size(40.0, 20.0))
+                        .child(el().key("w2").size(40.0, 20.0))
+                })
+                .align_content(s.ac),
+            )
+            .child(
+                memo("m_ji", 0u64, || {
+                    el().key("jgrid").w(200.0).equal_columns(2)
+                        .child(el().key("ja").size(40.0, 20.0))
+                        .child(el().key("jb").size(40.0, 20.0))
+                })
+                .justify_items(s.ji),
+            )
+            .child(
+                el().key("jsgrid").w(200.0).equal_columns(2).justify_items(JustifyItems::Start)
+                    .child(memo("m_js", 0u64, || el().key("js_item").size(40.0, 20.0)).justify_self(s.js)),
+            )
+            .child(
+                memo("m_flow", 0u64, || {
+                    el().key("fgrid").size(200.0, 100.0)
+                        .grid_columns(&[GridTrack::fixed(100.0), GridTrack::fixed(100.0)])
+                        .grid_rows(&[GridTrack::fixed(50.0), GridTrack::fixed(50.0)])
+                        .child(el().key("f0"))
+                        .child(el().key("f1"))
+                })
+                .grid_auto_flow(s.flow),
+            )
+    }
+
+    let mut rt = Runtime::new(
+        S {
+            ac: AlignContent::Normal,
+            ji: JustifyItems::Normal,
+            js: JustifySelf::Auto,
+            flow: GridAutoFlow::Row,
+        },
+        view,
+        (400.0, 400.0),
+        Env::new(true, 1.0),
+    );
+    let target = |rt: &Runtime<S>, key: &str| {
+        rt.elements().into_iter().find(|e| e.key.as_deref() == Some(key)).unwrap().target
+    };
+    let rel_y = |rt: &Runtime<S>, parent: &str, child: &str| target(rt, child)[1] - target(rt, parent)[1];
+    let rel_x = |rt: &Runtime<S>, parent: &str, child: &str| target(rt, child)[0] - target(rt, parent)[0];
+
+    // Frame 1 matches each memo's built root style so all four commit into the flattened memo cache.
+    rt.frame(0.0);
+    assert_eq!(rel_y(&rt, "wrap", "w2"), 50.0);
+    assert_eq!(rel_x(&rt, "jgrid", "ja"), 0.0);
+    assert_eq!(rel_x(&rt, "jsgrid", "js_item"), 0.0);
+    assert_eq!((rel_x(&rt, "fgrid", "f1"), rel_y(&rt, "fgrid", "f1")), (100.0, 0.0));
+
+    // Frame 2 mutates only the post-memo placeholder root styles; memo reuse must invalidate.
+    rt.update(|s, _| {
+        s.ac = AlignContent::End;
+        s.ji = JustifyItems::End;
+        s.js = JustifySelf::Center;
+        s.flow = GridAutoFlow::Column;
+    });
+    rt.frame(0.0);
+    assert_eq!(rel_y(&rt, "wrap", "w2"), 80.0);
+    assert_eq!(rel_x(&rt, "jgrid", "ja"), 60.0);
+    assert_eq!(rel_x(&rt, "jsgrid", "js_item"), 30.0);
+    assert_eq!((rel_x(&rt, "fgrid", "f1"), rel_y(&rt, "fgrid", "f1")), (0.0, 50.0));
+
+    // Frame 3 restores defaults cleanly.
+    rt.update(|s, _| {
+        s.ac = AlignContent::Normal;
+        s.ji = JustifyItems::Normal;
+        s.js = JustifySelf::Auto;
+        s.flow = GridAutoFlow::Row;
+    });
+    rt.frame(0.0);
+    assert_eq!(rel_y(&rt, "wrap", "w2"), 50.0);
+    assert_eq!(rel_x(&rt, "jgrid", "ja"), 0.0);
+    assert_eq!(rel_x(&rt, "jsgrid", "js_item"), 0.0);
+    assert_eq!((rel_x(&rt, "fgrid", "f1"), rel_y(&rt, "fgrid", "f1")), (100.0, 0.0));
+}
+
+/// `[auto, 1fr]` columns size column 0 to its widest child and give remaining width to column 1
+/// (for both `El::grid_columns` and in-place `El::set_grid_columns`).
+#[test]
+fn intrinsic_auto_and_fr_columns_size_to_widest_child_and_give_rest_to_fr() {
+    fn view(_: &(), _: &mut Cx<()>) -> El {
+        let mut in_place = el().key("ip").w(300.0);
+        in_place.set_grid_columns(&[GridTrack::auto(), GridTrack::fr(1.0)]);
+        col()
+            .child(
+                el().key("grid").w(300.0).grid_columns(&[GridTrack::auto(), GridTrack::fr(1.0)])
+                    .child(el().key("l0").size(60.0, 20.0))
+                    .child(el().key("v0").h(20.0))
+                    .child(el().key("l1").size(120.0, 20.0))
+                    .child(el().key("v1").h(20.0)),
+            )
+            .child(
+                in_place
+                    .child(el().key("ip0").size(90.0, 20.0))
+                    .child(el().key("ip1").h(20.0)),
+            )
+    }
+    let rt = run(view);
+    assert_eq!(rect(&rt, "l0"), [0.0, 0.0, 60.0, 20.0]);
+    assert_eq!(rect(&rt, "v0"), [120.0, 0.0, 180.0, 20.0]);
+    assert_eq!(rect(&rt, "l1"), [0.0, 20.0, 120.0, 20.0]);
+    assert_eq!(rect(&rt, "v1"), [120.0, 20.0, 180.0, 20.0]);
+
+    let g = rect(&rt, "ip");
+    let ip0 = rect(&rt, "ip0");
+    let ip1 = rect(&rt, "ip1");
+    assert_eq!([ip0[0] - g[0], ip0[2]], [0.0, 90.0]);
+    assert_eq!([ip1[0] - g[0], ip1[2]], [90.0, 210.0]);
+}
+
+/// `min_content`, `max_content`, and `fit_content(max)` resolve intrinsic track widths and clamp
+/// `fit_content` between `min-content` and `max-content`.
+#[test]
+fn intrinsic_min_content_max_content_and_fit_content_columns() {
+    fn wrapped_chips(key: &str) -> El {
+        crate::row().key(key).flex_wrap()
+            .child(el().size(50.0, 20.0))
+            .child(el().size(50.0, 20.0))
+            .child(el().size(50.0, 20.0))
+    }
+    fn grid_case(gkey: &str, c0: &str, c1: &str, track: GridTrack) -> El {
+        el().key(gkey).w(300.0).grid_columns(&[track, GridTrack::fr(1.0)])
+            .child(wrapped_chips(c0))
+            .child(el().key(c1).h(20.0))
+    }
+    fn view(_: &(), _: &mut Cx<()>) -> El {
+        col()
+            .child(grid_case("g_min", "min_c0", "min_c1", GridTrack::min_content()))
+            .child(grid_case("g_max", "max_c0", "max_c1", GridTrack::max_content()))
+            .child(grid_case("g_fit_mid", "fm_c0", "fm_c1", GridTrack::fit_content(100.0)))
+            .child(grid_case("g_fit_hi", "fh_c0", "fh_c1", GridTrack::fit_content(200.0)))
+            .child(grid_case("g_fit_lo", "fl_c0", "fl_c1", GridTrack::fit_content(30.0)))
+    }
+    let rt = run(view);
+    for (c0, c1, w0, h0) in [
+        ("min_c0", "min_c1", 50.0, 60.0),
+        ("max_c0", "max_c1", 150.0, 20.0),
+        ("fm_c0", "fm_c1", 100.0, 40.0),
+        ("fh_c0", "fh_c1", 150.0, 20.0),
+        ("fl_c0", "fl_c1", 50.0, 60.0),
+    ] {
+        let r0 = rect(&rt, c0);
+        let r1 = rect(&rt, c1);
+        assert_eq!((r0[0], r0[2], r0[3]), (0.0, w0, h0), "{c0}: {r0:?}");
+        assert_eq!((r1[0], r1[2]), (w0, 300.0 - w0), "{c1}: {r1:?}");
+    }
+}
+
+/// Intrinsic `grid_rows`, `GridTrack::minmax` with intrinsic bounds, `fr` vs `minmax(0, fr)`,
+/// non-finite sanitization, and `El`/`Node` size budgets.
+#[test]
+fn intrinsic_grid_rows_minmax_and_sanitization() {
+    assert_eq!(std::mem::size_of::<El>(), 192, "El must remain 192 bytes");
+    assert_eq!(std::mem::size_of::<Node>(), 192, "Node must remain 192 bytes");
+    assert_eq!(GridTrack::default(), GridTrack::fixed(0.0));
+    assert_eq!(GridTrack::fixed(40.0), GridTrack::new(40.0, 0.0));
+    assert_ne!(GridTrack::auto(), GridTrack::fixed(0.0));
+    assert_ne!(GridTrack::fr(1.0), GridTrack::new(0.0, 1.0));
+
+    fn view(_: &(), _: &mut Cx<()>) -> El {
+        col()
+            .child(
+                el().key("rgrid").size(200.0, 200.0)
+                    .grid_rows(&[GridTrack::auto(), GridTrack::fr(1.0), GridTrack::min_content()])
+                    .child(el().key("r0").h(40.0))
+                    .child(el().key("r1"))
+                    .child(el().key("r2").h(30.0)),
+            )
+            .child(
+                el().key("mm_small").w(300.0)
+                    .grid_columns(&[GridTrack::minmax(GridTrack::fixed(80.0), GridTrack::max_content()), GridTrack::fr(1.0)])
+                    .child(el().key("mms0").size(40.0, 20.0))
+                    .child(el().key("mms1").h(20.0)),
+            )
+            .child(
+                el().key("mm_big").w(300.0)
+                    .grid_columns(&[GridTrack::minmax(GridTrack::fixed(80.0), GridTrack::max_content()), GridTrack::fr(1.0)])
+                    .child(el().key("mmb0").size(120.0, 20.0))
+                    .child(el().key("mmb1").h(20.0)),
+            )
+            .child(
+                el().key("zero_fr").w(100.0)
+                    .grid_columns(&[GridTrack::new(0.0, 1.0), GridTrack::fixed(70.0)])
+                    .child(el().size(50.0, 20.0))
+                    .child(el().key("zf1").h(20.0)),
+            )
+            .child(
+                el().key("min_fr").w(100.0)
+                    .grid_columns(&[GridTrack::minmax(GridTrack::min_content(), GridTrack::fr(1.0)), GridTrack::fixed(70.0)])
+                    .child(el().size(50.0, 20.0))
+                    .child(el().key("mf1").h(20.0)),
+            )
+            .child(
+                el().key("auto_fr").w(100.0)
+                    .grid_columns(&[GridTrack::fr(1.0), GridTrack::fixed(70.0)])
+                    .child(el().size(50.0, 20.0))
+                    .child(el().key("af1").h(20.0)),
+            )
+            .child(
+                el().key("san").w(200.0)
+                    .grid_columns(&[
+                        GridTrack::fit_content(-10.0),
+                        GridTrack::fit_content(f32::NAN),
+                        GridTrack::fr(-2.0),
+                        GridTrack::fr(f32::INFINITY),
+                        GridTrack::minmax(GridTrack::fixed(-5.0), GridTrack::fr(f32::NAN)),
+                    ])
+                    .child(el().key("s0").h(10.0))
+                    .child(el().key("s1").h(10.0))
+                    .child(el().key("s2").h(10.0))
+                    .child(el().key("s3").h(10.0))
+                    .child(el().key("s4").h(10.0)),
+            )
+    }
+
+    let rt = run(view);
+    let rg = rect(&rt, "rgrid");
+    assert_eq!((rect(&rt, "r0")[1] - rg[1], rect(&rt, "r0")[3]), (0.0, 40.0));
+    assert_eq!((rect(&rt, "r1")[1] - rg[1], rect(&rt, "r1")[3]), (40.0, 130.0));
+    assert_eq!((rect(&rt, "r2")[1] - rg[1], rect(&rt, "r2")[3]), (170.0, 30.0));
+
+    assert_eq!((rect(&rt, "mms1")[0], rect(&rt, "mms1")[2]), (80.0, 220.0));
+    assert_eq!((rect(&rt, "mmb1")[0], rect(&rt, "mmb1")[2]), (120.0, 180.0));
+
+    assert_eq!(rect(&rt, "zf1")[0], 30.0, "minmax(0, 1fr) shrinks below content");
+    assert_eq!(rect(&rt, "mf1")[0], 50.0, "minmax(min-content, 1fr) respects content min");
+    assert_eq!(rect(&rt, "af1")[0], 50.0, "1fr (= minmax(auto, 1fr)) respects content min");
+
+    for key in ["s0", "s1", "s2", "s3", "s4"] {
+        let r = rect(&rt, key);
+        assert!(r.iter().all(|v| v.is_finite()), "non-finite layout for {key}: {r:?}");
+    }
+}

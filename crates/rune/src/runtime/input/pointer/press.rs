@@ -185,6 +185,7 @@ impl RuntimeCore {
             self.edit.clear_input_click();
         }
         if let Some(i) = self.modal_blocking_point(x, y) {
+            if !touch { self.cancel_gesture_arena(); }
             self.pointer.clear_press_clicks();
             self.host.titlebar.other_press();
             if self.tree.nodes[i].handlers.modal.as_ref().is_some_and(|m| m.outside && m.dismiss.is_some()) {
@@ -193,9 +194,23 @@ impl RuntimeCore {
             return false;
         }
         if target.is_none() && self.point_in_any_modal(x, y) {
+            if !touch { self.cancel_gesture_arena(); }
             self.pointer.clear_press_clicks();
             self.host.titlebar.other_press();
             return false;
+        }
+        if !touch && !target.is_some_and(|ti| self.bare_resize_edge(ti).is_some()) {
+            let now = self.input_clock();
+            if self.arena_pointer_down(
+                app,
+                crate::runtime::input::arena::MOUSE_CONTACT_ID,
+                (x, y),
+                now,
+                false,
+                activation,
+            ) {
+                return true;
+            }
         }
         self.playground_pointer_down(app, x);
         if !touch {
@@ -299,6 +314,28 @@ impl RuntimeCore {
         }
         let (x, y) = self.locked_point(x, y);
         self.pointer.note_button_up(crate::PointerButton::Primary);
+        if !self.pointer.is_touch_input() && self.pointer.gesture_arena.has_mouse_contact() {
+            let left = self.pointer.left();
+            let now = self.input_clock();
+            if self.arena_pointer_up(
+                app,
+                crate::runtime::input::arena::MOUSE_CONTACT_ID,
+                (x, y),
+                now,
+                false,
+                false,
+            ) {
+                self.pointer.pos = Some((x, y));
+                if self.in_viewport(x, y) {
+                    self.pointer.set_left(false);
+                }
+                if !left {
+                    self.refresh_hover(x, y);
+                }
+                self.leave_after_release(left);
+                return;
+            }
+        }
         self.pointer.long_press.disarm_mouse();
         if self.pointer.autoscroll_release(crate::PointerButton::Primary) { self.pointer.pos = Some((x, y)); return; }
         #[cfg(target_os = "linux")]
@@ -335,6 +372,21 @@ impl RuntimeCore {
     #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     pub(crate) fn pointer_release_lost(&mut self, app: &dyn ViewDriver, x: f32, y: f32) {
         self.pointer.note_button_up(crate::PointerButton::Primary);
+        if self.pointer.gesture_arena.has_mouse_contact() {
+            let now = self.input_clock();
+            if self.arena_pointer_up(
+                app,
+                crate::runtime::input::arena::MOUSE_CONTACT_ID,
+                (x, y),
+                now,
+                false,
+                true,
+            ) {
+                self.pointer.pos = Some((x, y));
+                self.leave_after_release(false);
+                return;
+            }
+        }
         self.pointer.long_press.disarm_mouse();
         if self.cancel_app_drag_with(false) || self.cancel_long_press_drag_with(false) {
             self.pointer.pos = Some((x, y));

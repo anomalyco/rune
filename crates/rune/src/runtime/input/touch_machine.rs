@@ -225,6 +225,14 @@ impl TouchState {
         matches!(self, Self::Single(f) if f.mode.hold_eligible())
     }
 
+    pub(super) fn cancel_all(&mut self) -> Effects<TouchEffect> {
+        match std::mem::take(self) {
+            Self::Single(f) => step_single_end(f, f.pos, f.at, true),
+            Self::TwoFinger(tf) => step_two_finger_end(tf, tf.first.id, tf.first.pos, true)
+                .map_or_else(Effects::none, |(_, e)| e),
+            Self::Idle | Self::PostPinch(_) => Effects::none(),
+        }
+    }
     /// If a newly landed finger `id` at `pos` is eligible to enter a two-finger gesture from
     /// this state, returns the initial midpoint to query handlers at.
     #[inline]

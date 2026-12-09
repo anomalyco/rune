@@ -1,0 +1,1 @@
+- Headless `--inspect-socket`: propagate `AppHandle::wake` and `AppHandle::wake_urgent` (and latched `Tx::request_urgent_frame`) from `HostedWindow::drain_requests` into the headless inspect event loop so `AppSpec::poll` runs immediately for both visible and hidden windows without waiting for socket input or busy-spinning once drained (Fixes #5102).

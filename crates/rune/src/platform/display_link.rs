@@ -2,15 +2,19 @@
 //! acquisition may return immediately even with FIFO presentation enabled. The exception is a
 //! frame after rest, such as the first after a key press: it draws at once (`rested`).
 //!
+//! On macOS 14+ (runtime-checked via `-[NSView respondsToSelector:@selector(displayLinkWithTarget:selector:)]`),
+//! frame pacing and ProMotion `CAFrameRateRange` hints are unified onto a single main-run-loop
+//! `NSView` `CADisplayLink` (`NSRunLoopCommonModes`), avoiding both a background `CVDisplayLink`
+//! thread and a duplicate second link. On macOS 12–13 or views without an `NSView`, `CVDisplayLink`
+//! remains the runtime fallback.
+//!
 //! When a visible window settles idle after presenting, the link coasts briefly (`LinkState::Coasting`,
 //! ~150 ms) without waking the main thread, drawing, or presenting, so trackpad wheel deltas and
-//! steady `NativeSurface` pushes resume without cold `CVDisplayLinkStop`/`Start` stalls.
-//!
-//! Low Power Mode caps frame pacing at 60 Hz across both built-in ProMotion panels (where
-//! CVDisplayLink, CADisplayLink and NSScreen still report 120 Hz) and high-refresh external
-//! displays. Thermal pressure (`NSProcessInfo.thermalState`) steps pacing down automatically
-//! under `Fair`, `Serious`, and `Critical` load, and active links re-poll both once a second.
-#![allow(deprecated)] // CVDisplayLink supports the same macOS versions as winit.
+//! steady `NativeSurface` pushes resume without cold start stalls. Low Power Mode caps frame pacing
+//! at 60 Hz across both built-in ProMotion panels and high-refresh external displays; thermal
+//! pressure (`NSProcessInfo.thermalState`) steps pacing down automatically and active links re-poll
+//! both once a second.
+#![allow(deprecated)] // CVDisplayLink fallback supports macOS 12–13 alongside winit.
 #![allow(unsafe_code)]
 
 use std::ffi::c_void;
@@ -29,7 +33,11 @@ use super::macos::display_link_recovery::{
     AttachmentEffect, AttachmentEvent, AttachmentState, DisplayWakeObserver, WakeSignal, retry_due,
     step_attachment,
 };
-use super::promotion::{PromotionHint, compute_promotion_range, effective_refresh_hz, screen_max_refresh_hz};
+use super::promotion::{
+    CaDisplayLink, PromotionHint, ca_period_ns, compute_promotion_range, current_media_time,
+    effective_refresh_hz, hz_period_ns, media_target_time, media_tick_age, resolve_ca_target_secs,
+    screen_max_refresh_hz,
+};
 
 const INITIAL_PERIOD_NS: u64 = 1_000_000_000 / 60;
 const MODE_ACTIVE: u8 = 0;
@@ -121,19 +129,27 @@ impl Callback {
     }
 }
 
+enum NativeBackend {
+    /// macOS 14+: single main-run-loop `NSView` `CADisplayLink` driving frame pacing and
+    /// `CAFrameRateRange` ProMotion votes without a `CVDisplayLink` thread.
+    Ca(CaDisplayLink),
+    /// macOS 12–13 (or headless views without `NSView`): background-thread `CVDisplayLink`
+    /// fallback paired with `PromotionHint`.
+    Cv { link: CFRetained<CVDisplayLink>, promotion: PromotionHint },
+}
+
 pub(crate) struct DisplayLink {
     observers: Option<DisplayWakeObserver>,
-    link: Option<CFRetained<CVDisplayLink>>,
-    // Stable heap allocation; `link` is always stopped, callback-detached, and dropped before
-    // `callback` is freed.
-    callback: Box<Callback>,
+    backend: Option<NativeBackend>,
+    // Stable heap allocation; `CVDisplayLink` is always stopped, callback-detached, and dropped
+    // before `callback` is freed, and `CaDisplayLinkTarget` shares only this atomic-only `Arc`.
+    callback: Arc<Callback>,
     wake_signal: Arc<WakeSignal>,
     attachment: AttachmentState,
     core: DisplayLinkCore,
     display: Option<u32>,
     screen_max_hz: Option<f64>,
     last_power_check: Option<Instant>,
-    promotion: PromotionHint,
 }
 
 static CREATE_FAILED: AtomicBool = AtomicBool::new(false);
@@ -243,6 +259,27 @@ unsafe extern "C-unwind" fn tick(
     0
 }
 
+fn on_ca_tick(callback: &Callback, timestamp: f64, target_timestamp: f64, duration: f64) {
+    if let Some(ns) = ca_period_ns(timestamp, target_timestamp, duration) {
+        callback.period_ns.store(ns, Ordering::Relaxed);
+    }
+    let media_now = current_media_time();
+    let fallback_ns = callback.period_ns.load(Ordering::Relaxed);
+    let target_secs =
+        resolve_ca_target_secs(target_timestamp, timestamp, duration, media_now, fallback_ns);
+    let target_bits = if target_secs.is_finite() && target_secs > 0.0 { target_secs.to_bits() } else { 0 };
+    let fired_bits = if media_now.is_finite() && media_now > 0.0 { media_now.to_bits() } else { 0 };
+    if callback.on_tick(target_bits, fired_bits) { (callback.wake)(); }
+}
+
+fn create_backend(window: &Window, callback: &Arc<Callback>) -> Result<NativeBackend, (&'static str, i32)> {
+    let cb = Arc::clone(callback);
+    if let Some(ca) = CaDisplayLink::new(window, move |ts, target_ts, dur| on_ca_tick(&cb, ts, target_ts, dur)) {
+        return Ok(NativeBackend::Ca(ca));
+    }
+    Ok(NativeBackend::Cv { link: create_cv_link(callback)?, promotion: PromotionHint::new(window) })
+}
+
 impl DisplayLink {
     /// True only while actively driving redraws (`LinkState::Active`); false while `Coasting` or `Stopped`.
     pub(crate) fn paced(&self) -> bool { self.core.paced() }
@@ -260,17 +297,20 @@ impl DisplayLink {
     }
 
     fn sync_promotion(&mut self, now: Instant) {
-        let desired = if self.core.hardware_running() {
+        let running = self.core.hardware_running();
+        let desired = running.then(|| {
             let hz = effective_refresh_hz(
                 self.core.hw_period(),
                 self.core.cap_period_at(now),
                 self.screen_max_hz,
             );
             compute_promotion_range(hz, true)
-        } else {
-            None
-        };
-        self.promotion.sync(desired);
+        }).flatten();
+        match &mut self.backend {
+            Some(NativeBackend::Ca(ca)) if running => ca.set_desired_range(desired),
+            Some(NativeBackend::Cv { promotion, .. }) => promotion.sync(desired),
+            Some(NativeBackend::Ca(_)) | None => {}
+        }
     }
 
     /// Whether a non-zero CoreVideo status broke this handle and its `Option<DisplayLink>` slot
@@ -279,7 +319,7 @@ impl DisplayLink {
 
     pub(crate) fn new(window: &Window, wake: crate::runtime::Waker) -> Option<Self> {
         let observer_wake = Arc::clone(&wake);
-        let callback = Box::new(Callback {
+        let callback = Arc::new(Callback {
             seq: AtomicU64::new(0),
             consumed_seq: AtomicU64::new(0),
             target: AtomicU64::new(0),
@@ -290,10 +330,10 @@ impl DisplayLink {
             wake,
             host_frequency: CVGetHostClockFrequency(),
         });
-        let link = match create_cv_link(&callback) {
-            Ok(link) => {
+        let backend = match create_backend(window, &callback) {
+            Ok(backend) => {
                 clear_failure();
-                link
+                backend
             }
             Err((what, status)) => {
                 record_failure(what, status, crate::time::now());
@@ -304,7 +344,7 @@ impl DisplayLink {
         let observers = DisplayWakeObserver::new(Arc::clone(&wake_signal), observer_wake);
         let mut pacing = Self {
             observers,
-            link: Some(link),
+            backend: Some(backend),
             callback,
             wake_signal,
             attachment: AttachmentState::Attached,
@@ -312,7 +352,6 @@ impl DisplayLink {
             display: None,
             screen_max_hz: None,
             last_power_check: None,
-            promotion: PromotionHint::new(window),
         };
         pacing.apply_display(window);
         Some(pacing)
@@ -410,22 +449,36 @@ impl DisplayLink {
         }
     }
 
+    fn stop_backend(&mut self) {
+        match &mut self.backend {
+            Some(NativeBackend::Ca(ca)) => ca.set_paused(true),
+            Some(NativeBackend::Cv { link, promotion }) => {
+                link.stop();
+                promotion.sync(None);
+            }
+            None => {}
+        }
+    }
+
     fn stop_and_detach_link(&mut self) {
-        if let Some(link) = self.link.take() {
-            detach_cv_link(&link);
-            drop(link);
+        if let Some(backend) = self.backend.take() {
+            match backend {
+                NativeBackend::Ca(mut ca) => ca.invalidate(),
+                NativeBackend::Cv { link, mut promotion } => {
+                    detach_cv_link(&link);
+                    drop(link);
+                    promotion.invalidate();
+                }
+            }
         }
         self.callback.reset();
         self.wake_signal.set_hw_running(false);
-        self.promotion.invalidate();
     }
 
     fn reset_core_for_rebuild(&mut self) {
         for effect in self.core.stop() {
-            if effect == LinkEffect::StopLink
-                && let Some(link) = &self.link
-            {
-                link.stop();
+            if effect == LinkEffect::StopLink {
+                self.stop_backend();
             }
         }
         self.core.reset_display_drain();
@@ -442,27 +495,21 @@ impl DisplayLink {
                     self.core.reset_display_drain();
                 }
                 AttachmentEffect::RecordFailure { status } => record_failure(what, status, now),
-                AttachmentEffect::ClearFailure
-                | AttachmentEffect::CreateLink { .. }
-                | AttachmentEffect::RestartLink => {}
+                AttachmentEffect::ClearFailure | AttachmentEffect::CreateLink { .. } | AttachmentEffect::RestartLink => {}
             }
         }
     }
 
     fn detach(&mut self) {
         for effect in step_attachment(&mut self.attachment, AttachmentEvent::Detach) {
-            if effect == AttachmentEffect::StopAndDetachLink {
-                self.stop_and_detach_link();
-            }
+            if effect == AttachmentEffect::StopAndDetachLink { self.stop_and_detach_link(); }
         }
-        // Defensive guarantee: even after a mid-transition unwind, no `CVDisplayLink` can
-        // outlive `Drop::drop` with a callback referencing `self.callback`.
+        // Defensive guarantee: even after an unwind, no link outlives `Drop` referencing `callback`.
         self.stop_and_detach_link();
     }
 
-    /// Unconditionally stops and detaches the current `CVDisplayLink`, invalidates
-    /// `PromotionHint`'s `CADisplayLink`, and recreates `CVDisplayLink` for `window`'s current
-    /// display — even when `CGDirectDisplayID` and `NSView*` are unchanged after sleep/wake.
+    /// Unconditionally stops/detaches or invalidates the current display link and recreates it for
+    /// `window` — even when `CGDirectDisplayID` and `NSView*` stay unchanged after sleep/wake.
     fn rebuild(&mut self, window: &Window) -> bool {
         drop(self.wake_signal.take_stale());
         let was_active = self.core.paced();
@@ -472,39 +519,27 @@ impl DisplayLink {
                 AttachmentEffect::StopAndDetachLink => self.stop_and_detach_link(),
                 AttachmentEffect::ResetCore => self.reset_core_for_rebuild(),
                 AttachmentEffect::CreateLink { restart } => create_restart = Some(restart),
-                AttachmentEffect::ClearFailure
-                | AttachmentEffect::RestartLink
-                | AttachmentEffect::RecordFailure { .. } => {}
+                AttachmentEffect::ClearFailure | AttachmentEffect::RestartLink | AttachmentEffect::RecordFailure { .. } => {}
             }
         }
-        let Some(restart) = create_restart else {
-            return self.attachment.is_attached();
-        };
-        match create_cv_link(&self.callback) {
-            Ok(new_link) => {
-                self.link = Some(new_link);
+        let Some(restart) = create_restart else { return self.attachment.is_attached(); };
+        match create_backend(window, &self.callback) {
+            Ok(new_backend) => {
+                self.backend = Some(new_backend);
                 self.display = None;
                 let mut should_restart = false;
                 for effect in step_attachment(&mut self.attachment, AttachmentEvent::Rebuilt { restart }) {
                     match effect {
                         AttachmentEffect::ClearFailure => clear_failure(),
                         AttachmentEffect::RestartLink => should_restart = true,
-                        AttachmentEffect::StopAndDetachLink
-                        | AttachmentEffect::ResetCore
-                        | AttachmentEffect::CreateLink { .. }
-                        | AttachmentEffect::RecordFailure { .. } => {}
+                        AttachmentEffect::StopAndDetachLink | AttachmentEffect::ResetCore | AttachmentEffect::CreateLink { .. } | AttachmentEffect::RecordFailure { .. } => {}
                     }
                 }
                 self.apply_display(window);
-                if should_restart {
-                    return self.start();
-                }
+                if should_restart { return self.start(); }
                 true
             }
-            Err((what, status)) => {
-                self.record_attachment_failure(what, status);
-                false
-            }
+            Err((what, status)) => { self.record_attachment_failure(what, status); false }
         }
     }
 
@@ -518,20 +553,27 @@ impl DisplayLink {
     }
 
     fn apply_display(&mut self, window: &Window) {
-        self.promotion.set_view(window);
+        if let Some(NativeBackend::Ca(ca)) = &self.backend
+            && !ca.matches_view(window)
+        {
+            drop(self.rebuild(window));
+            return;
+        }
         self.screen_max_hz = screen_max_refresh_hz(window);
         let monitor = window.current_monitor();
         let display = monitor.as_ref().map(|m| m.native_id());
         let changed = display != self.display;
-        let nominal = if let Some(link) = &self.link {
-            if changed && let Some(display) = display {
-                link.set_current_cg_display(display);
+        let nominal = match &mut self.backend {
+            Some(NativeBackend::Cv { link, promotion }) => {
+                promotion.set_view(window);
+                if changed && let Some(display) = display {
+                    link.set_current_cg_display(display);
+                }
+                (changed || !self.core.hardware_running())
+                    .then(|| nominal_period_ns(link.nominal_output_video_refresh_period()))
+                    .flatten()
             }
-            (changed || !self.core.hardware_running())
-                .then(|| nominal_period_ns(link.nominal_output_video_refresh_period()))
-                .flatten()
-        } else {
-            None
+            Some(NativeBackend::Ca(_)) | None => None,
         };
         if changed {
             self.display = display;
@@ -540,6 +582,7 @@ impl DisplayLink {
         if (changed || !self.core.hardware_running())
             && let Some(ns) = nominal
                 .or_else(|| monitor.as_ref().and_then(|m| m.refresh_rate_millihertz()).and_then(millihertz_period_ns))
+                .or_else(|| self.screen_max_hz.and_then(hz_period_ns))
         {
             self.callback.period_ns.store(ns, Ordering::Relaxed);
             self.core.set_period(Duration::from_nanos(ns));
@@ -564,21 +607,31 @@ impl DisplayLink {
         self.sync_period();
         for effect in self.core.start() {
             match effect {
-                LinkEffect::StartLink => {
-                    let Some(link) = &self.link else {
+                LinkEffect::StartLink => match &mut self.backend {
+                    Some(NativeBackend::Ca(_)) => {
+                        self.callback.arm_active();
+                        // Refresh power/thermal and sync CAFrameRateRange BEFORE unpausing.
+                        self.refresh_power_state(crate::time::now());
+                        if let Some(NativeBackend::Ca(ca)) = &mut self.backend {
+                            ca.set_paused(false);
+                        }
+                        self.wake_signal.set_hw_running(true);
+                    }
+                    Some(NativeBackend::Cv { link, .. }) => {
+                        self.callback.arm_active();
+                        let status = link.start();
+                        if status != 0 {
+                            self.record_attachment_failure("start", status);
+                            return false;
+                        }
+                        self.wake_signal.set_hw_running(true);
+                        self.refresh_power_state(crate::time::now());
+                    }
+                    None => {
                         self.record_attachment_failure("start", -1);
                         return false;
-                    };
-                    self.callback.arm_active();
-                    let status = link.start();
-                    if status != 0 {
-                        self.record_attachment_failure("start", status);
-                        return false;
                     }
-                    self.wake_signal.set_hw_running(true);
-                    // Power and thermal state can change while idle; each burst rechecks them.
-                    self.refresh_power_state(crate::time::now());
-                }
+                },
                 LinkEffect::ResumeActive => {
                     self.callback.arm_active();
                     self.sync_promotion(crate::time::now());
@@ -594,7 +647,7 @@ impl DisplayLink {
     pub(crate) fn admit_once(&mut self) { self.core.admit_once(); }
 
     /// Consumes any pending one-shot urgent admission when a frame draws without `next_frame`.
-    pub(crate) fn consume_urgent(&mut self) { let _ = self.core.take_urgent(); }
+    pub(crate) fn consume_urgent(&mut self) { drop(self.core.take_urgent()); }
 
     /// Whether a one-shot urgent admission is currently armed.
     pub(crate) fn is_urgent(&self) -> bool { self.core.is_urgent() }
@@ -605,27 +658,33 @@ impl DisplayLink {
     pub(crate) fn next_frame(&mut self) -> Opportunity {
         let was_coasting = !self.core.paced();
         if !self.start() {
-            let _ = self.core.take_urgent();
+            drop(self.core.take_urgent());
             return Opportunity::Now;
         }
-        let (host_target, host_fired) = self.callback.take_target();
+        let (raw_target, raw_fired) = self.callback.take_target();
         let now = crate::time::now();
         if power_poll_due(self.last_power_check, now) {
             self.refresh_power_state(now);
         }
         self.sync_period();
-        let host_now = CVGetCurrentHostTime();
-        let tick = (host_target != 0)
-            .then(|| {
-                let age = if host_fired != 0 && host_now >= host_fired {
-                    Duration::from_secs_f64((host_now - host_fired) as f64 / self.callback.host_frequency)
+        let tick = (raw_target != 0).then(|| match &self.backend {
+            Some(NativeBackend::Ca(_)) => {
+                let media_now = current_media_time();
+                let age = media_tick_age(media_now, f64::from_bits(raw_fired));
+                tick_is_fresh(age, self.core.hw_period(), was_coasting)
+                    .then(|| media_target_time(now, media_now, f64::from_bits(raw_target)))
+            }
+            Some(NativeBackend::Cv { .. }) | None => {
+                let host_now = CVGetCurrentHostTime();
+                let age = if raw_fired != 0 && host_now >= raw_fired {
+                    Duration::from_secs_f64((host_now - raw_fired) as f64 / self.callback.host_frequency)
                 } else {
                     Duration::ZERO
                 };
                 tick_is_fresh(age, self.core.hw_period(), was_coasting)
-                    .then(|| target_time(now, host_now, host_target, self.callback.host_frequency))
-            })
-            .flatten();
+                    .then(|| target_time(now, host_now, raw_target, self.callback.host_frequency))
+            }
+        }).flatten();
         let opportunity = self.core.claim(tick, now);
         self.sync_promotion(now);
         opportunity
@@ -647,45 +706,14 @@ impl DisplayLink {
         core.tick_after(now)
     }
 
-    pub(crate) fn with_ambient_period(mut self, period: Option<Duration>) -> Self {
-        self.core.set_ambient_period(period);
-        self
-    }
-
-    pub(crate) fn with_unfocused_period(mut self, period: Option<Duration>) -> Self {
-        self.core.set_unfocused_period(period);
-        self
-    }
-
-    pub(crate) fn with_focused(mut self, focused: bool) -> Self {
-        self.core.set_focused(focused);
-        self
-    }
-
-    pub(crate) fn set_focused(&mut self, focused: bool) {
-        self.core.set_focused(focused);
-        self.sync_promotion(crate::time::now());
-    }
-
-    pub(crate) fn note_input(&mut self, at: Instant) {
-        self.core.note_input(at);
-        self.sync_promotion(at);
-    }
-
-    pub(crate) fn presented(&mut self, at: Instant) {
-        self.core.presented(at);
-        self.sync_promotion(at);
-    }
-
-    pub(crate) fn note_submitted(&mut self, drawable_seq: u64, target: Instant, cpu_work: Duration) {
-        self.sync_period();
-        self.core.note_submitted(drawable_seq, target, cpu_work);
-    }
-
-    pub(crate) fn note_presented(&mut self, drawable_seq: u64, presented_at: Option<Instant>) {
-        self.sync_period();
-        self.core.note_presented(drawable_seq, presented_at);
-    }
+    pub(crate) fn with_ambient_period(mut self, period: Option<Duration>) -> Self { self.core.set_ambient_period(period); self }
+    pub(crate) fn with_unfocused_period(mut self, period: Option<Duration>) -> Self { self.core.set_unfocused_period(period); self }
+    pub(crate) fn with_focused(mut self, focused: bool) -> Self { self.core.set_focused(focused); self }
+    pub(crate) fn set_focused(&mut self, focused: bool) { self.core.set_focused(focused); self.sync_promotion(crate::time::now()); }
+    pub(crate) fn note_input(&mut self, at: Instant) { self.core.note_input(at); self.sync_promotion(at); }
+    pub(crate) fn presented(&mut self, at: Instant) { self.core.presented(at); self.sync_promotion(at); }
+    pub(crate) fn note_submitted(&mut self, drawable_seq: u64, target: Instant, cpu_work: Duration) { self.sync_period(); self.core.note_submitted(drawable_seq, target, cpu_work); }
+    pub(crate) fn note_presented(&mut self, drawable_seq: u64, presented_at: Option<Instant>) { self.sync_period(); self.core.note_presented(drawable_seq, presented_at); }
 
     pub(crate) fn note_transactional_frame(&mut self) { self.core.note_transactional_frame(); }
 
@@ -709,12 +737,9 @@ impl DisplayLink {
         let mut stopped = false;
         for effect in self.core.stop_if_expired(expired) {
             if effect == LinkEffect::StopLink {
-                if let Some(link) = &self.link {
-                    link.stop();
-                }
+                self.stop_backend();
                 self.wake_signal.set_hw_running(false);
                 self.callback.reset();
-                self.promotion.sync(None);
                 stopped = true;
             }
         }
@@ -725,15 +750,15 @@ impl DisplayLink {
     /// prewarm, device loss, or drop).
     pub(crate) fn stop(&mut self) {
         for effect in self.core.stop() {
-            if effect == LinkEffect::StopLink
-                && let Some(link) = &self.link
-            {
-                link.stop();
+            if effect == LinkEffect::StopLink {
+                self.stop_backend();
             }
         }
         self.wake_signal.set_hw_running(false);
         self.callback.reset();
-        self.promotion.sync(None);
+        if let Some(NativeBackend::Cv { promotion, .. }) = &mut self.backend {
+            promotion.sync(None);
+        }
     }
 }
 
@@ -898,4 +923,44 @@ mod tests {
         drop(link);
         drop(cb);
     }
+
+    #[test]
+    fn on_ca_tick_updates_period_coalesces_wakes_and_coasts_cleanly() {
+        use std::sync::atomic::AtomicUsize;
+        let wakes = Arc::new(AtomicUsize::new(0));
+        let wakes_cb = Arc::clone(&wakes);
+        let cb = Callback {
+            seq: AtomicU64::new(0),
+            consumed_seq: AtomicU64::new(0),
+            target: AtomicU64::new(0),
+            fired_at: AtomicU64::new(0),
+            period_ns: AtomicU64::new(INITIAL_PERIOD_NS),
+            coast: AtomicU8::new(MODE_ACTIVE),
+            wake_pending: AtomicBool::new(false),
+            wake: Arc::new(move || { wakes_cb.fetch_add(1, Ordering::SeqCst); }),
+            host_frequency: CVGetHostClockFrequency(),
+        };
+        let period_120 = 1.0 / 120.0;
+        on_ca_tick(&cb, 100.0, 100.0 + period_120, period_120);
+        assert_eq!(wakes.load(Ordering::SeqCst), 1);
+        let ns_120 = cb.period_ns.load(Ordering::Relaxed);
+        assert!((1.0 / Duration::from_nanos(ns_120).as_secs_f64() - 120.0).abs() < 0.01);
+
+        // Coalesced second active tick updates target without an extra wake.
+        on_ca_tick(&cb, 100.0 + period_120, 100.0 + 2.0 * period_120, period_120);
+        assert_eq!(wakes.load(Ordering::SeqCst), 1);
+        let (target_bits, fired_bits) = cb.take_target();
+        assert_eq!(f64::from_bits(target_bits), 100.0 + 2.0 * period_120);
+        assert!(f64::from_bits(fired_bits) > 0.0);
+
+        // Coasting suppresses wakes until the final tick expires.
+        cb.arm_coast(2);
+        on_ca_tick(&cb, 101.0, 101.0 + period_120, period_120);
+        assert_eq!(wakes.load(Ordering::SeqCst), 1);
+        assert!(!cb.coast_expired());
+        on_ca_tick(&cb, 101.0 + period_120, 101.0 + 2.0 * period_120, period_120);
+        assert_eq!(wakes.load(Ordering::SeqCst), 2);
+        assert!(cb.coast_expired());
+    }
+
 }

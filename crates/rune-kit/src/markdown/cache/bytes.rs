@@ -11,8 +11,12 @@ use std::rc::Rc;
 use super::super::memo::PreBlock;
 use super::super::parser::{BlockMap, Cut, Source, SpanMap};
 use super::super::{Align, Block, Inline, Style, TaskState};
+use std::cell::RefCell;
+
 use super::Parsed;
 use super::key::CacheKey;
+use super::source::EpochBacking;
+use super::verified::{VerifiedEntry, VerifiedSlot, VerifiedSlotKey};
 
 const RC_HEADER: usize = 2 * size_of::<usize>();
 
@@ -109,10 +113,9 @@ fn table_map_heap_bytes(head: &[SpanMap], head_cap: usize, rows: &[Vec<SpanMap>]
 /// Leaf maps return without allocating; nested containers walk iteratively (`O(1)` call stack).
 pub(super) fn block_map_heap_bytes(root: &BlockMap) -> usize {
     match root {
-        BlockMap::Inline(s)
-        | BlockMap::Code(s)
-        | BlockMap::Diff { map: s, .. }
-        | BlockMap::DeepTail { map: s, .. } => return s.heap_bytes(),
+        BlockMap::Inline(s) | BlockMap::Code(s) | BlockMap::Diff { map: s, .. } | BlockMap::DeepTail { map: s, .. } => {
+            return s.heap_bytes();
+        }
         BlockMap::Table { head, rows } => return table_map_heap_bytes(head, head.capacity(), rows, rows.capacity()),
         BlockMap::None => return 0,
         BlockMap::Quote(_) | BlockMap::List(_) => {}
@@ -136,7 +139,9 @@ pub(super) fn block_map_heap_bytes(root: &BlockMap) -> usize {
                     stack.extend(item.iter());
                 }
             }
-            BlockMap::Table { head, rows } => total += table_map_heap_bytes(head, head.capacity(), rows, rows.capacity()),
+            BlockMap::Table { head, rows } => {
+                total += table_map_heap_bytes(head, head.capacity(), rows, rows.capacity())
+            }
             BlockMap::None => {}
         }
     }
@@ -154,10 +159,8 @@ pub(super) fn doc_ast_bytes(blocks: &[Block], maps: &[BlockMap], sources: &[Sour
         + sources.iter().map(source_heap_bytes).sum::<usize>()
 }
 
-/// Total owned heap bytes for a cached `(key, parsed)` entry, combining the incrementally
-/// maintained `parsed.ast_bytes` and `parsed.meta_bytes` with top-level `Vec`/`Rc` capacities
-/// and `key.src` in `O(1)`.
-pub(super) fn parsed_heap_bytes(key: &CacheKey, parsed: &Parsed) -> usize {
+#[inline]
+fn parsed_body_heap_bytes(parsed: &Parsed) -> usize {
     let (blocks, sources, tasks, starts, maps) = &parsed.doc;
     let top_vecs = blocks.capacity() * size_of::<Block>()
         + sources.capacity() * size_of::<Source>()
@@ -167,8 +170,22 @@ pub(super) fn parsed_heap_bytes(key: &CacheKey, parsed: &Parsed) -> usize {
         + parsed.cuts.capacity() * size_of::<Cut>()
         + parsed.meta.capacity() * size_of::<Rc<PreBlock>>()
         + parsed.meta.len() * (RC_HEADER + size_of::<PreBlock>());
-    // 8 top-level `Rc` control blocks (`doc` 5 + `cuts` + `meta` + `chunks`) plus `key.src` and
-    // map-entry bookkeeping.
-    let rc_overhead = 8 * RC_HEADER + RC_HEADER + key.src.len() + size_of::<Parsed>() + size_of::<CacheKey>() + 64;
-    rc_overhead + top_vecs + parsed.ast_bytes + parsed.meta_bytes + parsed.chunks.heap_bytes()
+    8 * RC_HEADER + top_vecs + parsed.ast_bytes + parsed.meta_bytes + parsed.chunks.heap_bytes()
+}
+
+/// Total owned heap bytes for a cached `(key, parsed)` entry, combining the incrementally
+/// maintained `parsed.ast_bytes` and `parsed.meta_bytes` with top-level `Vec`/`Rc` capacities
+/// and `key.src` in `O(1)`.
+pub(super) fn parsed_heap_bytes(key: &CacheKey, parsed: &Parsed) -> usize {
+    let entry_overhead = RC_HEADER + key.src.len() + size_of::<Parsed>() + size_of::<CacheKey>() + 64;
+    entry_overhead + parsed_body_heap_bytes(parsed)
+}
+
+/// Total owned heap bytes for a cached [`VerifiedEntry`] (AST + maps + meta + chunks + optional
+/// append-only `copy_source` backing + map-slot overhead) in `O(1)`.
+pub(super) fn verified_entry_heap_bytes(entry: &VerifiedEntry) -> usize {
+    let backing_bytes =
+        entry.backing.as_ref().map_or(0, |b| RC_HEADER + size_of::<RefCell<EpochBacking>>() + b.borrow().heap_bytes());
+    let slot_overhead = size_of::<VerifiedSlotKey>() + size_of::<VerifiedSlot>() + 64;
+    slot_overhead + backing_bytes + parsed_body_heap_bytes(&entry.parsed)
 }

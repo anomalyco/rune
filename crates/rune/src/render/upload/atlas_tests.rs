@@ -480,3 +480,50 @@ fn gpu_prepare_drops_flat_cpu_page_shadows_and_survives_invalidate() {
         assert_page_matches(device, queue, &recovered.atlas, &text.atlas, 0, "recovered after invalidate");
     }
 }
+
+/// Scale-change mask purge preserves GPU sparse backing, reclaims overflow GPU pages, and bumps
+/// `atlas_content_gen` on both overflow drops and page-0-only resets even with zero new uploads.
+#[test]
+fn scale_purge_reclaims_overflow_gpu_pages_and_invalidates_layer_render_sig() {
+    let Some(gpu) = Gpu::test_headless_or_noop() else { return };
+    let (device, queue) = (&gpu.device, &gpu.queue);
+    let mut renderer = Renderer::new(device, OFFSCREEN_FORMAT);
+    let mut text = TextSystem::default();
+    outlined(&mut text.atlas);
+
+    // Populate page 0 and overflow page 1, then migrate to GPU-backed storage via prepare.
+    text.begin_frame();
+    assert!(text.icon_quad(&ICON, 1000, [0.0, 0.0]).is_some());
+    assert!(text.icon_quad(&ICON, 1042, [0.0, 0.0]).is_some());
+    assert_eq!(text.atlas.page_count(), 2);
+    renderer.prepare(device, queue, &mut text.atlas, &[], SIZE);
+    assert_eq!(renderer.atlas_pages.len(), 1);
+    assert_eq!(text.atlas.backing(), crate::text::AtlasBacking::Gpu);
+    let gen_after_overflow = renderer.layers.atlas_content_gen;
+
+    // Purging stale-scale masks keeps GPU backing and drops overflow GPU page textures cleanly.
+    text.release_masks_keeping_backing();
+    assert_eq!(text.atlas.backing(), crate::text::AtlasBacking::Gpu);
+    assert_eq!(text.atlas.page_count(), 1);
+    assert!(text.atlas.data.is_empty() && text.atlas.data.capacity() == 0);
+    renderer.prepare(device, queue, &mut text.atlas, &[], SIZE);
+    assert!(renderer.atlas_pages.is_empty(), "overflow GPU page texture reclaimed");
+    assert!(renderer.layers.atlas_content_gen > gen_after_overflow);
+
+    // Re-populate page 0 only (zero flat CPU shadow allocation), then purge again with zero new
+    // uploads on the following prepare: atlas_content_gen must still bump for LayerRenderSig.
+    text.begin_frame();
+    assert!(text.icon_quad(&ICON, 40, [0.0, 0.0]).is_some());
+    assert!(text.atlas.data.is_empty() && text.atlas.data.capacity() == 0);
+    renderer.prepare(device, queue, &mut text.atlas, &[], SIZE);
+    let gen_before_page0_purge = renderer.layers.atlas_content_gen;
+
+    text.release_masks_keeping_backing();
+    renderer.prepare(device, queue, &mut text.atlas, &[], SIZE);
+    assert!(
+        renderer.layers.atlas_content_gen > gen_before_page0_purge,
+        "page-0-only reset bumps atlas_content_gen even when zero new glyphs upload",
+    );
+    assert_eq!(text.atlas.backing(), crate::text::AtlasBacking::Gpu);
+    assert!(text.atlas.data.is_empty() && text.atlas.data.capacity() == 0);
+}

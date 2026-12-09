@@ -66,6 +66,8 @@ pub(super) struct SpatialGrid {
 struct PresentIds {
     stamp: Option<(u64, usize, *const ())>,
     ids: HashSet<NodeId>,
+    #[cfg(test)]
+    rebuilds: usize,
 }
 
 #[derive(Default)]
@@ -754,16 +756,13 @@ impl RuntimeCore {
         self.find_drop_hit_at(x, y, |hid, r, _| (hid == id && self.hit_contains(hid, r, x, y)).then_some(())).is_some()
     }
 
-    /// Whether `id` has any hit rects this frame, and if so whether any contains `(x, y)`.
+    /// Whether `id` appears anywhere in the current frame's base `hit.hits` list, using a
+    /// lazily cached `NodeId` set (`O(1)` lookup) once `hits.len() >= GRID_THRESHOLD`.
     #[inline]
-    pub(in crate::runtime) fn has_node_hit_at(&self, id: NodeId, x: f32, y: f32) -> Option<bool> {
-        if let Some(hit) = self.has_retained_node_hit_at(id, x, y) { return Some(hit); }
-        if self.node_in_hits_at(id, x, y) {
-            return Some(true);
-        }
+    pub(in crate::runtime::input::hit) fn has_base_hit_id(&self, id: NodeId) -> bool {
         let slice = &self.hit.hits;
         if slice.len() < GRID_THRESHOLD {
-            return slice.iter().any(|&(hid, _)| hid == id).then_some(false);
+            return slice.iter().any(|&(hid, _)| hid == id);
         }
         let stamp = (self.hit.grid_seq(), slice.len(), slice.as_ptr().cast());
         let needs_rebuild = self.hit.grids.borrow().as_deref()
@@ -774,10 +773,25 @@ impl RuntimeCore {
             grids.present_hits.ids.clear();
             grids.present_hits.ids.extend(slice.iter().map(|&(hid, _)| hid));
             grids.present_hits.stamp = Some(stamp);
+            #[cfg(test)]
+            { grids.present_hits.rebuilds += 1; }
         }
         let borrow = self.hit.grids.borrow();
-        borrow.as_deref()
-            .is_some_and(|g| g.present_hits.ids.contains(&id))
-            .then_some(false)
+        borrow.as_deref().is_some_and(|g| g.present_hits.ids.contains(&id))
+    }
+
+    #[cfg(test)]
+    pub(in crate::runtime::input) fn present_hits_rebuilds(&self) -> usize {
+        self.hit.grids.borrow().as_deref().map_or(0, |g| g.present_hits.rebuilds)
+    }
+
+    /// Whether `id` has any hit rects this frame, and if so whether any contains `(x, y)`.
+    #[inline]
+    pub(in crate::runtime) fn has_node_hit_at(&self, id: NodeId, x: f32, y: f32) -> Option<bool> {
+        if let Some(hit) = self.has_retained_node_hit_at(id, x, y) { return Some(hit); }
+        if self.node_in_hits_at(id, x, y) {
+            return Some(true);
+        }
+        self.has_base_hit_id(id).then_some(false)
     }
 }

@@ -299,6 +299,8 @@ pub(crate) fn set_exclude_from_capture(window: &winit::window::Window, exclude: 
 
 /// Orders a window front without making it key or activating the app.
 pub(crate) fn show_without_focus(window: &winit::window::Window) {
+    use winit::platform::macos::WindowExtMacOS;
+    window.cancel_pending_hide();
     let Some(w) = ns_window(window) else { return };
     w.orderFrontRegardless();
 }
@@ -306,6 +308,8 @@ pub(crate) fn show_without_focus(window: &winit::window::Window) {
 /// Orders an initially hidden window front after deferred setup (such as
 /// `MacWindowOptions::restorable_state`), matching winit's `create_window` ordering.
 pub(crate) fn order_front(window: &winit::window::Window, focus: bool) {
+    use winit::platform::macos::WindowExtMacOS;
+    window.cancel_pending_hide();
     let Some(w) = ns_window(window) else { return };
     if focus {
         w.makeKeyAndOrderFront(None);

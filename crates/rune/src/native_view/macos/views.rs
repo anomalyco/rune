@@ -8,16 +8,16 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::ptr;
 use std::rc::{Rc, Weak};
 
-use objc2::rc::Retained;
+use objc2::rc::{Retained, Weak as ObjcWeak};
 use objc2::runtime::{AnyClass, AnyObject};
 use objc2::{DefinedClass, define_class, msg_send};
-use objc2_app_kit::{NSAutoresizingMaskOptions, NSResponder, NSView};
+use objc2_app_kit::{NSAutoresizingMaskOptions, NSEvent, NSResponder, NSView};
 use objc2_core_foundation::{CGPoint, CGRect, CGSize};
 use objc2_foundation::{NSArray, NSObject};
 
 use super::super::NativeViewId;
 use super::super::focus::{FocusDir, FocusInbox, PlatformFocusEvent};
-use super::focus::{is_guard_active, link_key_views_for_container};
+use super::focus::{is_guard_active, is_responder_inside_container, link_key_views_for_container};
 use super::watch::FirstResponderWatch;
 
 /// Objective-C class name for Rune's zero-size key-view exit sentinel views.
@@ -187,11 +187,14 @@ define_class!(
 
 pub(super) struct ClipIvars {
     pub(super) hit_enabled: Rc<Cell<bool>>,
+    pub(super) container: ObjcWeak<NSView>,
 }
 
 define_class!(
     /// Per-slot outer clipping wrapper. Clips the inner container to the visible intersection of
-    /// ancestor clips and window bounds, and disables hit testing & VoiceOver while `El::inert`.
+    /// ancestor clips and window bounds, disables hit testing & VoiceOver while `El::inert`, and
+    /// gates `performKeyEquivalent:` so unfocused, hidden, or inert native views never hijack
+    /// `Cmd+*` shortcuts.
     #[unsafe(super(NSView, NSResponder, NSObject))]
     #[name = "RuneNativeViewClip"]
     #[ivars = ClipIvars]
@@ -215,6 +218,28 @@ define_class!(
                 if hit == self_ptr { ptr::null_mut() } else { hit }
             }))
             .unwrap_or(ptr::null_mut())
+        }
+
+        #[unsafe(method(performKeyEquivalent:))]
+        fn perform_key_equivalent(&self, event: &NSEvent) -> bool {
+            catch_unwind(AssertUnwindSafe(|| {
+                if !self.ivars().hit_enabled.get() || self.isHiddenOrHasHiddenAncestor() {
+                    return false;
+                }
+                let Some(window) = self.window() else {
+                    return false;
+                };
+                let Some(container) = self.ivars().container.load() else {
+                    return false;
+                };
+                if !is_responder_inside_container(window.firstResponder().as_deref(), &container) {
+                    return false;
+                }
+                // SAFETY: `ClipView` inherits `NSView::performKeyEquivalent:` on the main thread,
+                // and `event` is a live `NSEvent` passed by AppKit.
+                unsafe { msg_send![super(self), performKeyEquivalent: event] }
+            }))
+            .unwrap_or(false)
         }
 
         #[unsafe(method(isAccessibilityElement))]

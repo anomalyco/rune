@@ -70,6 +70,52 @@ impl CompositeShifts {
         }
         base.saturating_add(add).min(u32::MAX as usize) as u32
     }
+
+    /// Maps a composited `RuntimeCore::instances` index back to its original index in
+    /// `PresentBridge::base_instances`, or `None` if `composited_index` belongs to a spliced
+    /// retained layer.
+    #[inline]
+    pub fn base_index_for(&self, composited_index: usize) -> Option<usize> {
+        let mut add = 0usize;
+        for entry in &self.entries {
+            let start = entry.z_slot.saturating_add(add);
+            let end = start.saturating_add(entry.inserted);
+            if composited_index < start {
+                return Some(composited_index - add);
+            }
+            if composited_index < end {
+                return None;
+            }
+            add = add.saturating_add(entry.inserted);
+        }
+        Some(composited_index - add)
+    }
+
+    /// Returns `true` when no non-empty retained splice splits the interior of
+    /// `[base_start, base_end)`.
+    #[inline]
+    pub fn range_is_contiguous(&self, base_start: usize, base_end: usize) -> bool {
+        if base_start >= base_end {
+            return true;
+        }
+        !self
+            .entries
+            .iter()
+            .any(|e| e.inserted > 0 && e.z_slot > base_start && e.z_slot < base_end)
+    }
+
+    /// Allocation-free fingerprint of the splice layout for detecting changes across recomposites.
+    #[inline]
+    pub fn fingerprint(&self) -> u64 {
+        let mut h = 0xcbf2_9ce4_8422_2325u64 ^ (self.entries.len() as u64);
+        for e in &self.entries {
+            for v in [e.z_slot as u64, e.surface_slot as u64, e.inserted as u64] {
+                h ^= v;
+                h = h.wrapping_mul(0x0000_0100_0000_01b3);
+            }
+        }
+        h
+    }
 }
 
 /// Normalizes outer ancestor clip edges on captured instances to `NO_CLIP` so translating a
@@ -341,14 +387,40 @@ pub fn composite_presented_instances(
     frame: &PresentedFrame,
     contents: &[RetainedLayerContent],
     out_instances: &mut Vec<Instance>,
+    out_marks: Option<&mut Vec<u32>>,
+    shifts: &mut CompositeShifts,
+) {
+    composite_presented_instances_with_captures(
+        base_instances,
+        base_marks,
+        frame,
+        contents,
+        out_instances,
+        out_marks,
+        shifts,
+        None,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn composite_presented_instances_with_captures(
+    base_instances: &[Instance],
+    base_marks: Option<&[u32]>,
+    frame: &PresentedFrame,
+    contents: &[RetainedLayerContent],
+    out_instances: &mut Vec<Instance>,
     mut out_marks: Option<&mut Vec<u32>>,
     shifts: &mut CompositeShifts,
+    mut spliced_captures: Option<&mut Vec<(usize, usize, usize, usize)>>,
 ) {
     out_instances.clear();
     if let Some(marks) = out_marks.as_deref_mut() {
         marks.clear();
     }
     shifts.clear();
+    if let Some(caps) = spliced_captures.as_deref_mut() {
+        caps.clear();
+    }
 
     if contents.is_empty() || frame.layers.is_empty() {
         out_instances.extend_from_slice(base_instances);
@@ -411,6 +483,9 @@ pub fn composite_presented_instances(
             out_marks.as_deref_mut(),
         );
         if inserted > 0 {
+            if let Some(caps) = spliced_captures.as_deref_mut() {
+                caps.push((slot, content_idx, content.surface_slot, inserted));
+            }
             if let Some(last) = shifts.entries.last_mut()
                 && last.z_slot == slot
                 && last.surface_slot == content.surface_slot

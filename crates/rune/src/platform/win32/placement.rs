@@ -13,10 +13,11 @@ use windows_sys::Win32::Graphics::Gdi::{
 };
 use windows_sys::Win32::UI::HiDpi::GetDpiForWindow;
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    GWL_EXSTYLE, GetClientRect, GetWindowLongPtrW, GetWindowPlacement, GetWindowRect, IsIconic,
-    IsZoomed, SW_MAXIMIZE, SW_RESTORE, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOOWNERZORDER, SWP_NOSIZE,
-    SWP_NOZORDER, SetWindowPos, ShowWindow, WINDOWPLACEMENT, WPF_RESTORETOMAXIMIZED,
-    WS_EX_TOOLWINDOW,
+    GWL_EXSTYLE, GWL_STYLE, GetClientRect, GetWindowLongPtrW, GetWindowPlacement, GetWindowRect,
+    IsIconic, IsZoomed, SIZE_RESTORED, SW_MAXIMIZE, SW_RESTORE, SWP_FRAMECHANGED, SWP_NOACTIVATE,
+    SWP_NOMOVE, SWP_NOOWNERZORDER, SWP_NOSIZE, SWP_NOZORDER, SendMessageW, SetWindowLongPtrW,
+    SetWindowPos, ShowWindow, WINDOWPLACEMENT, WM_SIZE, WPF_RESTORETOMAXIMIZED, WS_EX_TOOLWINDOW,
+    WS_MAXIMIZE,
 };
 
 /// What one atomic Win32 `SetWindowPos` call will do for a window frame request.
@@ -97,29 +98,119 @@ pub(crate) fn plan_window_pos_with_origin(
     Win32WindowPosPlan { x, y, cx, cy, flags, moved, resized, content_size: None, content_frame: None }
 }
 
-/// Atomically applies a window origin, size, and/or centring request on Windows in one
-/// `SetWindowPos`, honouring `anchor` (when no explicit `origin` is supplied) and clamping both
-/// size and position against the target monitor's work area (`rcWork`), without shrinking below
-/// `min_size`, so combined move+resize calls never tear between separate Win32 calls.
-pub(crate) fn apply_window_frame(
-    window: &winit::window::Window,
+/// Clears `WS_MAXIMIZE` from a `GWL_STYLE` bitmask without altering any other style bits.
+pub(super) const fn strip_maximize_style(style: isize) -> isize {
+    style & !(WS_MAXIMIZE as isize)
+}
+
+/// Adds `SWP_FRAMECHANGED` to `flags` when `WS_MAXIMIZE` was cleared via `SetWindowLongPtrW`,
+/// so the atomic `SetWindowPos` recalculates non-client metrics (`WM_NCCALCSIZE`) at the target
+/// rect without calling `ShowWindow(SW_RESTORE)`.
+pub(super) const fn swp_flags_for_unmaximize(flags: u32, was_zoomed: bool) -> u32 {
+    if was_zoomed {
+        flags | SWP_FRAMECHANGED
+    } else {
+        flags
+    }
+}
+
+/// Packs client `(width, height)` into a Win32 `WM_SIZE` `LPARAM` (`MAKELPARAM(w, h)`),
+/// clamping negative values to 0 and oversized values to `u16::MAX`.
+pub(super) const fn pack_wm_size_lparam(width: i32, height: i32) -> isize {
+    let w = if width < 0 {
+        0
+    } else if width > u16::MAX as i32 {
+        u16::MAX as u32
+    } else {
+        width as u32
+    };
+    let h = if height < 0 {
+        0
+    } else if height > u16::MAX as i32 {
+        u16::MAX as u32
+    } else {
+        height as u32
+    };
+    ((h << 16) | w) as isize
+}
+
+/// Clears `WS_MAXIMIZE` directly on `hwnd` via `SetWindowLongPtrW` instead of calling
+/// `ShowWindow(hwnd, SW_RESTORE)`, which would both unhide a hidden window and activate it
+/// (stealing foreground focus and flashing `rcNormalPosition`).
+///
+/// Returns `true` when `WS_MAXIMIZE` was set and cleared; callers must include
+/// `SWP_FRAMECHANGED` in the subsequent `SetWindowPos` and call `notify_restored_size` if
+/// `winit`'s cached `WindowFlags::MAXIMIZED` remains set afterwards.
+pub(super) unsafe fn clear_maximize_style(hwnd: HWND) -> bool {
+    // SAFETY: caller guarantees `hwnd` is a live top-level window owned by this thread.
+    unsafe {
+        if IsZoomed(hwnd) == 0 {
+            return false;
+        }
+        let style = GetWindowLongPtrW(hwnd, GWL_STYLE);
+        SetWindowLongPtrW(hwnd, GWL_STYLE, strip_maximize_style(style));
+        true
+    }
+}
+
+/// Dispatches a synchronous `WM_SIZE(SIZE_RESTORED)` with `hwnd`'s current client dimensions
+/// so `winit`'s window procedure clears its cached `WindowFlags::MAXIMIZED` in place without
+/// calling `ShowWindow(SW_RESTORE)` when a move-only or same-size unmaximize did not emit
+/// `WM_SIZE` on its own.
+pub(super) unsafe fn notify_restored_size(hwnd: HWND) {
+    // SAFETY: caller guarantees `hwnd` is a live top-level window owned by this thread.
+    unsafe {
+        let mut client = RECT { left: 0, top: 0, right: 0, bottom: 0 };
+        if GetClientRect(hwnd, &mut client) != 0 {
+            let lparam = pack_wm_size_lparam(client.right - client.left, client.bottom - client.top);
+            SendMessageW(hwnd, WM_SIZE, SIZE_RESTORED as usize, lparam);
+        }
+    }
+}
+
+/// Resizes `hwnd` in place (`SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOOWNERZORDER`)
+/// to the outer dimensions returned by `outer_for_hwnd`, clearing `WS_MAXIMIZE` directly via
+/// `SetWindowLongPtrW` + `SWP_FRAMECHANGED` instead of `ShowWindow(SW_RESTORE)`.
+///
+/// `outer_for_hwnd` runs after `WS_MAXIMIZE` is cleared so border metrics reflect the restored
+/// style. Returns `true` when `WS_MAXIMIZE` was cleared.
+pub(super) unsafe fn resize_hwnd_no_activate(
+    hwnd: HWND,
+    outer_for_hwnd: impl FnOnce(HWND) -> (i32, i32),
+) -> bool {
+    // SAFETY: caller guarantees `hwnd` is a live top-level window owned by this thread.
+    unsafe {
+        let was_zoomed = clear_maximize_style(hwnd);
+        let (cx, cy) = outer_for_hwnd(hwnd);
+        let flags = swp_flags_for_unmaximize(
+            SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOOWNERZORDER,
+            was_zoomed,
+        );
+        SetWindowPos(hwnd, std::ptr::null_mut(), 0, 0, cx.max(1), cy.max(1), flags);
+        was_zoomed
+    }
+}
+
+/// `HWND`-level core of [`apply_window_frame`]; returns the applied plan and whether
+/// `WS_MAXIMIZE` was cleared.
+#[allow(clippy::too_many_arguments)]
+pub(super) unsafe fn apply_hwnd_frame(
+    hwnd: HWND,
+    scale: f64,
     origin: Option<(f32, f32)>,
     size: Option<(f32, f32)>,
     min_size: (f32, f32),
     center: bool,
     anchor: crate::ResizeAnchor,
     aspect_ratio: Option<(f32, f32)>,
-) -> Option<Win32WindowPosPlan> {
-    let hwnd = super::hwnd(window)?;
-    let scale = crate::window::handle::sanitize_scale(window.scale_factor());
-    // SAFETY: Win32 queries and `SetWindowPos` on a live window owned by this thread.
+) -> Option<(Win32WindowPosPlan, bool)> {
+    // SAFETY: caller guarantees `hwnd` is a live top-level window owned by this thread.
     unsafe {
-        let was_zoomed = (size.is_some() || origin.is_some()) && IsZoomed(hwnd) != 0;
-        if was_zoomed {
-            ShowWindow(hwnd, SW_RESTORE);
-        }
         let mut r = RECT { left: 0, top: 0, right: 0, bottom: 0 };
-        if GetWindowRect(hwnd, &mut r) == 0 { return None; }
+        if GetWindowRect(hwnd, &mut r) == 0 {
+            return None;
+        }
+        let was_zoomed = (size.is_some() || origin.is_some()) && clear_maximize_style(hwnd);
         let current = [r.left, r.top, (r.right - r.left).max(1), (r.bottom - r.top).max(1)];
         let dpi = match GetDpiForWindow(hwnd) {
             0 => (scale * 96.0).round().max(96.0) as u32,
@@ -154,6 +245,7 @@ pub(crate) fn apply_window_frame(
         let chrome = ((borders.left + borders.right).max(0) as f32, (borders.top + borders.bottom).max(0) as f32);
         let aspect = aspect_ratio.map(|ratio| crate::window::frame::AspectConstraint { ratio, chrome });
         let mut plan = plan_window_pos_with_origin(current, outer_origin, outer, min_outer, center, visible, anchor, aspect);
+        plan.flags = swp_flags_for_unmaximize(plan.flags, was_zoomed);
         let cw = ((plan.cx - borders.left - borders.right).max(1) as f32 / scale as f32).max(min_size.0);
         let ch = ((plan.cy - borders.top - borders.bottom).max(1) as f32 / scale as f32).max(min_size.1);
         let cx_pt = (plan.x + borders.left) as f32 / scale as f32;
@@ -162,10 +254,37 @@ pub(crate) fn apply_window_frame(
             plan.content_size = Some((cw, ch));
         }
         plan.content_frame = Some([cx_pt, cy_pt, cw, ch]);
-        if plan.moved || plan.resized {
+        if plan.moved || plan.resized || was_zoomed {
             SetWindowPos(hwnd, std::ptr::null_mut(), plan.x, plan.y, plan.cx, plan.cy, plan.flags);
         }
         plan.resized |= was_zoomed;
+        Some((plan, was_zoomed))
+    }
+}
+
+/// Atomically applies a window origin, size, and/or centring request on Windows in one
+/// `SetWindowPos`, honouring `anchor` (when no explicit `origin` is supplied) and clamping both
+/// size and position against the target monitor's work area (`rcWork`), without shrinking below
+/// `min_size`, so combined move+resize calls never tear between separate Win32 calls.
+pub(crate) fn apply_window_frame(
+    window: &winit::window::Window,
+    origin: Option<(f32, f32)>,
+    size: Option<(f32, f32)>,
+    min_size: (f32, f32),
+    center: bool,
+    anchor: crate::ResizeAnchor,
+    aspect_ratio: Option<(f32, f32)>,
+) -> Option<Win32WindowPosPlan> {
+    let hwnd = super::hwnd(window)?;
+    let scale = crate::window::handle::sanitize_scale(window.scale_factor());
+    // SAFETY: Win32 queries and `SetWindowPos` on a live window owned by this thread.
+    unsafe {
+        let (plan, was_zoomed) = apply_hwnd_frame(
+            hwnd, scale, origin, size, min_size, center, anchor, aspect_ratio,
+        )?;
+        if was_zoomed && window.is_maximized() {
+            notify_restored_size(hwnd);
+        }
         Some(plan)
     }
 }
@@ -270,8 +389,36 @@ pub(crate) fn plan_outer_frame(
     Win32WindowPosPlan { x, y, cx, cy, flags, moved, resized, content_size: None, content_frame: None }
 }
 
+/// `HWND`-level core of [`set_outer_frame`]; returns the applied plan and whether
+/// `WS_MAXIMIZE` was cleared.
+pub(super) unsafe fn set_hwnd_outer_frame(
+    hwnd: HWND,
+    position: (f64, f64),
+    size: (f32, f32),
+    scale: f64,
+) -> Option<(Win32WindowPosPlan, bool)> {
+    // SAFETY: caller guarantees `hwnd` is a live top-level window owned by this thread.
+    unsafe {
+        let mut r = RECT { left: 0, top: 0, right: 0, bottom: 0 };
+        if GetWindowRect(hwnd, &mut r) == 0 {
+            return None;
+        }
+        let was_zoomed = clear_maximize_style(hwnd);
+        let current = [r.left, r.top, (r.right - r.left).max(1), (r.bottom - r.top).max(1)];
+        let mut plan = plan_outer_frame(current, position, size, scale);
+        plan.flags = swp_flags_for_unmaximize(plan.flags, was_zoomed);
+        if plan.moved || plan.resized || was_zoomed {
+            SetWindowPos(hwnd, std::ptr::null_mut(), plan.x, plan.y, plan.cx, plan.cy, plan.flags);
+        }
+        plan.resized |= was_zoomed;
+        Some((plan, was_zoomed))
+    }
+}
+
 /// Atomically moves and resizes `window`'s outer frame to logical `position` and `size` in a
-/// single `SetWindowPos` call, restoring first if maximized so `WS_MAXIMIZE` clears cleanly.
+/// single `SetWindowPos` call, clearing `WS_MAXIMIZE` directly if maximized without calling
+/// `ShowWindow(SW_RESTORE)` so hidden windows stay hidden and unfocused windows never steal
+/// foreground focus or flash `rcNormalPosition`.
 pub(crate) fn set_outer_frame(
     window: &winit::window::Window,
     position: (f64, f64),
@@ -281,18 +428,9 @@ pub(crate) fn set_outer_frame(
     let scale = crate::window::handle::sanitize_scale(window.scale_factor());
     // SAFETY: Win32 queries and `SetWindowPos` on a live window owned by this thread.
     unsafe {
-        let was_zoomed = IsZoomed(hwnd) != 0;
-        if was_zoomed {
-            ShowWindow(hwnd, SW_RESTORE);
-        }
-        let mut r = RECT { left: 0, top: 0, right: 0, bottom: 0 };
-        if GetWindowRect(hwnd, &mut r) == 0 {
-            return None;
-        }
-        let current = [r.left, r.top, (r.right - r.left).max(1), (r.bottom - r.top).max(1)];
-        let mut plan = plan_outer_frame(current, position, size, scale);
-        if plan.moved || plan.resized {
-            SetWindowPos(hwnd, std::ptr::null_mut(), plan.x, plan.y, plan.cx, plan.cy, plan.flags);
+        let (mut plan, was_zoomed) = set_hwnd_outer_frame(hwnd, position, size, scale)?;
+        if was_zoomed && window.is_maximized() {
+            notify_restored_size(hwnd);
         }
         let new_scale = crate::window::handle::sanitize_scale(window.scale_factor());
         let mut client = RECT { left: 0, top: 0, right: 0, bottom: 0 };
@@ -306,7 +444,6 @@ pub(crate) fn set_outer_frame(
                 ));
             }
         }
-        plan.resized |= was_zoomed;
         Some(plan)
     }
 }

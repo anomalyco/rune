@@ -16,6 +16,8 @@ impl types::TreeState {
         let fresh = self.is_built() && drawn.len() == self.nodes.len();
         let nodes = &self.nodes;
         for (path, v) in virtuals.iter_mut() {
+            if let Some(list) = self.index_of_path(path) && nodes[list].hidden { continue; }
+            if let Some(view) = self.index_of_path(&v.scroll_path) && nodes[view].hidden { continue; }
             v.drawn.clear();
             let (true, Some(list), Some(view)) = (fresh, self.index_of_path(path), self.index_of_path(&v.scroll_path)) else { continue };
             let (start, end) = if v.horizontal {
@@ -60,7 +62,7 @@ impl RuntimeCore {
         let focused = self.kbd.focus.path();
         self.commit.virtual_items.iter().any(|(path, c)| {
             let Some(i) = self.tree.id_of_path(path).and_then(|id| self.tree.index_of_id(id)) else { return false };
-            !self.subtree_exiting(i) && c.wants_window(path, focused)
+            !self.tree.nodes[i].hidden && !self.subtree_exiting(i) && c.wants_window(path, focused)
         })
     }
 
@@ -72,7 +74,7 @@ impl RuntimeCore {
 
     fn viewport_uncovered(&self, path: &str, v: &crate::el::virtual_list::VirtualList) -> bool {
         let Some(i) = self.tree.id_of_path(path).and_then(|id| self.tree.index_of_id(id)) else { return false };
-        if self.subtree_exiting(i) { return false; }
+        if self.tree.nodes[i].hidden || self.subtree_exiting(i) { return false; }
         let (offset, pinned) = self.tree.virtual_window_offset(&self.scroll.scrolls, v);
         v.viewport_uncovered(offset, pinned)
     }
@@ -85,7 +87,7 @@ impl RuntimeCore {
         let mut reports = Vec::new();
         let lists = self.node_lists();
         for &i in &lists.on_visible_rows {
-            if self.subtree_exiting(i) { continue; }
+            if self.tree.nodes[i].hidden || self.subtree_exiting(i) { continue; }
             let path = &self.tree.nodes[i].path;
             let Some(v) = self.commit.virtuals.get_mut(path.as_str()) else { continue };
             let (offset, pinned) = self.tree.virtual_window_offset(&self.scroll.scrolls, v);
@@ -173,7 +175,7 @@ impl RuntimeCore {
 
     pub(in crate::runtime) fn wants_window(&self, path: &str, v: &crate::el::virtual_list::VirtualList) -> bool {
         let Some(i) = self.tree.id_of_path(path).and_then(|id| self.tree.index_of_id(id)) else { return false };
-        if self.subtree_exiting(i) { return false; }
+        if self.tree.nodes[i].hidden || self.subtree_exiting(i) { return false; }
         let (offset, pinned) = self.tree.virtual_window_offset(&self.scroll.scrolls, v);
         v.needs_window(offset, pinned)
     }

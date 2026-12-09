@@ -87,6 +87,7 @@ impl RuntimeCore {
             Action::WheelRepost(_) => ("on_wheel", 2, None),
             Action::Gesture(chain, _) => ("gesture", 2, chain.first().map(String::as_str)),
             Action::Touch(ev) => ("on_touch", 2, ev.path()),
+            Action::GestureArena(ev) => ("on_gesture_arena", 2, Some(ev.path.as_str())),
             Action::Hover(p) => ("on_hover", 1, Some(p)),
             Action::HoverChange(p, _) => ("on_hover_change", 1, Some(p)),
             Action::LinkHover(p, ..) => ("on_link_hover", 1, Some(p)),

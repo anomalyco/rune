@@ -10,6 +10,7 @@ use super::*;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct LayerRenderSig {
     rect_bits: [u32; 4],
+    blur_bits: u32,
     blend: u8,
     format: wgpu::TextureFormat,
     srgb_blend: bool,
@@ -331,12 +332,12 @@ impl Renderer {
     }
 
     /// Computes the exact content fingerprint for an uncached isolated `Disposition::Render`
-    /// layer, returning `None` when effects, native surfaces, post-process passes, or nested
-    /// caches/filters require a fresh offscreen render every frame.
+    /// layer, returning `None` when effects, native surfaces, custom shaders/masks/motion blur,
+    /// or nested caches require a fresh offscreen render every frame.
     fn compute_layer_render_sig(&self, index: usize, rect: [f32; 4], instances: &[Instance]) -> Option<LayerRenderSig> {
         let l = self.layers.plan[index];
         if l.cache.is_some()
-            || l.blur != 0.0
+            || !l.blur.is_finite()
             || l.shader.is_some()
             || l.mask.is_some()
             || l.motion_blur.is_some()
@@ -361,23 +362,63 @@ impl Renderer {
         {
             return None;
         }
-        for child in &self.layers.plan[index + 1..] {
+        let (mut child_h1, mut child_h2) = (0xcbf2_9ce4_8422_2325u64, 0x9e37_79b9_7f4a_7c15u64);
+        for (child_idx, child) in self.layers.plan.iter().enumerate().skip(index + 1) {
             if child.begin >= l.end {
                 break;
             }
             if child.cache.is_some()
-                || child.blur != 0.0
+                || !child.blur.is_finite()
                 || child.shader.is_some()
                 || child.mask.is_some()
                 || child.motion_blur.is_some()
             {
                 return None;
             }
+            // Fold each descendant's settled disposition, rect, effective blur sigma, and blend
+            // mode (after breaker fallbacks and ancestor clip/support clamping) so changes to
+            // breaker health or enclosing filter support invalidate the parent even when raw
+            // instance bytes are unchanged.
+            let disp = self.layers.planner.dispositions.get(child_idx).copied()?;
+            let (disp_tag, disp_rect) = match disp {
+                Disposition::Skip => (0u32, [0.0; 4]),
+                Disposition::Inline => (1u32, [0.0; 4]),
+                Disposition::Render { rect, cache: None } => (2u32, rect),
+                Disposition::Render { cache: Some(_), .. }
+                | Disposition::Cached { .. }
+                | Disposition::Tiled { .. } => return None,
+            };
+            if !disp_rect.iter().all(|v| v.is_finite()) {
+                return None;
+            }
+            let r = super::super::damaged::f32x4_bits(disp_rect);
+            let words = [
+                disp_tag,
+                r[0],
+                r[1],
+                r[2],
+                r[3],
+                super::super::damaged::f32_bits(child.blur),
+                u32::from(child.blend == Blend::PlusLighter) | (u32::from(child.blend_mode.as_u8()) << 1),
+            ];
+            super::super::damaged::mix_words(&mut child_h1, &mut child_h2, &words);
         }
         let slice = &instances[start..end];
         let has_images = slice.iter().any(|i| i.kind() == Some(Kind::Image));
+        let (mut h1, mut h2) = super::super::damaged::hash_instances(slice);
+        super::super::damaged::mix_words(
+            &mut h1,
+            &mut h2,
+            &[
+                child_h1 as u32,
+                (child_h1 >> 32) as u32,
+                child_h2 as u32,
+                (child_h2 >> 32) as u32,
+            ],
+        );
         Some(LayerRenderSig {
             rect_bits: super::super::damaged::f32x4_bits(rect),
+            blur_bits: super::super::damaged::f32_bits(l.blur),
             blend: u8::from(l.blend == Blend::PlusLighter),
             format: self.layer_format(),
             srgb_blend: self.srgb_blend,
@@ -389,7 +430,7 @@ impl Renderer {
             atlas_gen: self.layers.atlas_content_gen,
             image_gen: if has_images { self.layers.image_content_gen } else { 0 },
             len: slice.len() as u32,
-            hash: super::super::damaged::hash_instances(slice),
+            hash: (h1, h2),
         })
     }
 

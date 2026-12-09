@@ -5,6 +5,7 @@
 #![allow(unsafe_code)]
 
 use std::ffi::{CStr, c_void};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock};
 
 #[cfg(any(target_os = "macos", target_os = "ios"))]
@@ -29,12 +30,19 @@ use crate::surface_hdr::{
 
 use super::format::try_pixel_format;
 use super::resource::{MetalTexture, TextureRaw};
+use super::submit::{IN_FLIGHT, PaceWake};
 use super::{MetalDevice, Obj, Shared, send_sync};
+
+/// Monotonic surface identifier for per-surface in-flight pacing and completion wakes.
+static NEXT_SURFACE_ID: AtomicU64 = AtomicU64::new(1);
 
 struct ConfiguredSurface {
     shared: Arc<Shared>,
     format: wgpu::TextureFormat,
     usage: wgpu::TextureUsages,
+    /// Maximum in-flight GPU frames for this surface (`1` for 2-drawable double buffering, `2`
+    /// for 3-drawable triple buffering), matching `CAMetalLayer.maximumDrawableCount - 1`.
+    max_in_flight: usize,
     /// When `configure` explicitly tags the layer (`Srgb`, `DisplayP3`, `Extended*`, `Bt2100*`),
     /// keeps the layer's pre-override `colorspace` (`Some(cs)` or `None` for unmanaged) so a later
     /// `SurfaceColorSpace::Auto` reconfigure restores it instead of leaving an HDR tag behind.
@@ -45,6 +53,7 @@ impl std::fmt::Debug for ConfiguredSurface {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("ConfiguredSurface")
             .field("format", &self.format)
+            .field("max_in_flight", &self.max_in_flight)
             .field("has_overridden_colorspace", &self.overridden_auto_colorspace.is_some())
             .finish()
     }
@@ -52,8 +61,18 @@ impl std::fmt::Debug for ConfiguredSurface {
 
 #[derive(Debug)]
 pub(crate) struct MetalSurface {
+    id: u64,
     layer: Retained<CAMetalLayer>,
     configured: Mutex<Option<ConfiguredSurface>>,
+    pace_wake: Mutex<Option<PaceWake>>,
+}
+
+impl Drop for MetalSurface {
+    fn drop(&mut self) {
+        if let Some(cfg) = self.configured.get_mut().take() {
+            cfg.shared.cancel_pace_wake(self.id);
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -61,6 +80,7 @@ pub(crate) struct MetalOutput {
     pub(super) drawable: Option<Obj<dyn CAMetalDrawable>>,
     /// The layer's `presentsWithTransaction` when the drawable was acquired.
     pub(super) transaction: bool,
+    pub(super) surface_id: u64,
     shared: Option<Arc<Shared>>,
 }
 
@@ -339,11 +359,21 @@ pub(super) unsafe fn create(target: wgpu::SurfaceTargetUnsafe) -> DispatchSurfac
     };
     // SAFETY: `into_raw` hands over its retain of a CAMetalLayer.
     let layer = unsafe { Retained::from_raw(layer.into_raw().as_ptr().cast::<CAMetalLayer>()) }.expect("a CAMetalLayer");
-    DispatchSurface::custom(MetalSurface { layer, configured: Mutex::new(None) })
+    let id = NEXT_SURFACE_ID.fetch_add(1, Ordering::Relaxed);
+    DispatchSurface::custom(MetalSurface {
+        id,
+        layer,
+        configured: Mutex::new(None),
+        pace_wake: Mutex::new(None),
+    })
 }
 
 impl MetalSurface {
     pub(super) fn layer(&self) -> &CAMetalLayer { &self.layer }
+
+    pub(super) fn set_pace_wake(&self, wake: Option<PaceWake>) {
+        *self.pace_wake.lock() = wake;
+    }
 }
 
 /// The `NSWindow` (macOS) or `UIWindow` (iOS) hosting `layer`: the first ancestor layer whose
@@ -638,9 +668,11 @@ impl SurfaceInterface for MetalSurface {
         // macOS, which would otherwise silently re-tag an `Unmanaged` (`nil`) layer on resize.
         // When explicitly tagging the layer (`Srgb`, `DisplayP3`, `Extended*`, `Bt2100*`), save
         // the pre-override `colorspace` so returning to `Auto` restores it cleanly.
+        let max_in_flight = config.desired_maximum_frame_latency.clamp(1, 2) as usize;
         let current_colorspace = layer.colorspace();
-        let (target_space, wants_edr) = {
+        let (target_space, wants_edr, replaced_shared) = {
             let mut guard = self.configured.lock();
+            let prev_shared = guard.as_ref().map(|c| c.shared.clone());
             let prev_override = guard.as_mut().and_then(|c| c.overridden_auto_colorspace.take());
             let (target, saved) = match resolved_tagged {
                 None => (
@@ -656,10 +688,15 @@ impl SurfaceInterface for MetalSurface {
                 shared: device.shared.clone(),
                 format: config.format,
                 usage: config.usage,
+                max_in_flight,
                 overridden_auto_colorspace: saved,
             });
-            (target, action.wants_edr())
+            let replaced = prev_shared.filter(|prev| !Arc::ptr_eq(prev, &device.shared));
+            (target, action.wants_edr(), replaced)
         };
+        if let Some(prev) = replaced_shared {
+            prev.cancel_pace_wake(self.id);
+        }
 
         layer.setDevice(Some(&device.shared.device));
         layer.setPixelFormat(mtl_format);
@@ -677,39 +714,60 @@ impl SurfaceInterface for MetalSurface {
             wgpu::CompositeAlphaMode::PostMultiplied => layer.setOpaque(false),
             _ => {}
         }
-        layer.setMaximumDrawableCount(config.desired_maximum_frame_latency.clamp(1, 2) as usize + 1);
+        layer.setMaximumDrawableCount(max_in_flight + 1);
         layer.setDrawableSize(CGSize::new(f64::from(config.width), f64::from(config.height)));
-        // iOS layers are always display-synced, and keep the drawable timeout as wgpu-hal does: with
-        // no occlusion check, a host that misses a background transition gets a skipped frame
-        // rather than a main thread waiting forever.
+        // Allow `nextDrawable()` to time out cleanly into `SurfaceStatus::Timeout` instead of
+        // blocking the AppKit main thread indefinitely if WindowServer holds all drawables.
         #[cfg(target_os = "macos")]
         {
-            layer.setAllowsNextDrawableTimeout(false);
+            layer.setAllowsNextDrawableTimeout(true);
             layer.setDisplaySyncEnabled(!matches!(config.present_mode, wgpu::PresentMode::Immediate | wgpu::PresentMode::AutoNoVsync));
         }
     }
 
     fn get_current_texture(&self) -> (Option<DispatchTexture>, wgpu::SurfaceStatus, DispatchSurfaceOutputDetail) {
-        let (shared, format, usage) = match self.configured.lock().as_ref() {
-            Some(cfg) => (Some(cfg.shared.clone()), cfg.format, cfg.usage),
-            None => (None, wgpu::TextureFormat::Bgra8Unorm, wgpu::TextureUsages::RENDER_ATTACHMENT),
+        let (shared, format, usage, max_in_flight) = match self.configured.lock().as_ref() {
+            Some(cfg) => (Some(cfg.shared.clone()), cfg.format, cfg.usage, cfg.max_in_flight),
+            None => (None, wgpu::TextureFormat::Bgra8Unorm, wgpu::TextureUsages::RENDER_ATTACHMENT, IN_FLIGHT),
         };
-        let none = |status, shared| (None, status, DispatchSurfaceOutputDetail::custom(MetalOutput { drawable: None, transaction: false, shared }));
+        let surface_id = self.id;
+        let none = |status, shared| {
+            (None, status, DispatchSurfaceOutputDetail::custom(MetalOutput { drawable: None, transaction: false, surface_id, shared }))
+        };
         if occluded(&self.layer) { return none(wgpu::SurfaceStatus::Occluded, shared) }
+        let transaction = self.layer.presentsWithTransaction();
         if let Some(shared) = &shared {
             // Drop completed `CAMetalDrawable`s before asking the layer for a new one.
             shared.reap();
-            shared.pace();
+            if transaction {
+                // Synchronous Core Animation transaction (`presentsWithTransaction = YES`: live
+                // resize, native materials, first frame, DotCycle handoff): wait for an in-flight
+                // frame to retire so the transaction acquires its drawable in order.
+                shared.pace_surface(surface_id, max_in_flight);
+            } else if let Err(target) = shared.try_pace_surface(surface_id, max_in_flight) {
+                // Non-transactional frame: yield immediately as `Timeout` instead of stalling the
+                // AppKit main thread, while retiring the oldest in-flight frame and waking off-thread.
+                let wake = self.pace_wake.lock().clone();
+                shared.arm_pace_wake(surface_id, target, wake);
+                return none(wgpu::SurfaceStatus::Timeout, Some(shared.clone()));
+            }
         }
         let Some((drawable, raw_texture)) = autoreleasepool(|_| {
             let drawable = self.layer.nextDrawable()?;
             let texture = drawable.texture();
             Some((drawable, texture))
         }) else {
+            if !transaction
+                && let Some(shared) = &shared
+                && let Some(target) = shared.oldest_in_flight_surface(surface_id)
+            {
+                let wake = self.pace_wake.lock().clone();
+                shared.arm_pace_wake(surface_id, target, wake);
+            }
             return none(wgpu::SurfaceStatus::Timeout, shared);
         };
         let texture = MetalTexture { raw: Arc::new(TextureRaw::drawable(raw_texture, format, usage)), shared: None };
-        let output = MetalOutput { drawable: Some(drawable), transaction: self.layer.presentsWithTransaction(), shared };
+        let output = MetalOutput { drawable: Some(drawable), transaction: self.layer.presentsWithTransaction(), surface_id, shared };
         (Some(DispatchTexture::custom(texture)), wgpu::SurfaceStatus::Good, DispatchSurfaceOutputDetail::custom(output))
     }
 }

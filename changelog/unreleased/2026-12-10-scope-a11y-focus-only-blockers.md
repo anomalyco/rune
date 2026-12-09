@@ -1,0 +1,1 @@
+- `a11y`: scope accessibility `focus_only` fast-path blockers in `WalkCache` to input focus/selection endpoints, changed `help_when_descendant_truncated` tooltips, and mutated `live_*` geometry bindings instead of disabling `focus_only` globally whenever any such node exists in the window. Fixes #5094.

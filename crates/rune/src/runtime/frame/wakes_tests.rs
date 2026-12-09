@@ -476,3 +476,150 @@ fn unkeyed_wake_methods_still_return_unit_and_sizes_stay_within_budget() {
     assert!(std::mem::size_of::<Tx>() <= 400);
     assert_eq!(std::mem::size_of::<WakeKey>(), 8);
 }
+
+#[test]
+fn scale_factor_changed_and_cx_zoom_purge_stale_masks_preserve_gpu_backing_and_keep_same_scale_warm() {
+    static TEST_ICON: crate::Icon = crate::Icon {
+        name: "scale-purge-box",
+        view: 16.0,
+        body: r#"<rect x="2" y="2" width="12" height="12" fill="currentColor"/>"#,
+    };
+
+    struct ScaleState {
+        zoom: f32,
+    }
+
+    fn scale_view(s: &ScaleState, cx: &mut Cx<ScaleState>) -> El {
+        cx.zoom(s.zoom);
+        crate::col()
+            .w_full()
+            .h_full()
+            .child(
+                crate::col()
+                    .key("card")
+                    .size(260.0, 80.0)
+                    .cache()
+                    .child(crate::el::text("Scale purge check 12345").key("label"))
+                    .child(crate::icon(&TEST_ICON, 16.0)),
+            )
+            .child(
+                crate::el()
+                    .key("retained")
+                    .size(200.0, 48.0)
+                    .retained_layer(crate::present::RetainedLayerSpec::new(
+                        crate::present::RetainedLayerId(77),
+                    ))
+                    .child(crate::el::text("Retained label").key("retained_label")),
+            )
+    }
+
+    fn glyph_quads(instances: &[crate::render::Instance]) -> Vec<([f32; 4], [f32; 4], [f32; 4])> {
+        instances
+            .iter()
+            .filter(|i| i.params[1] == crate::render::KIND_GLYPH)
+            .map(|i| (i.rect, i.uv, i.params))
+            .collect()
+    }
+
+    // 1. Pre-first-paint scale change on an empty atlas does not falsely bump atlas resets.
+    let mut rt = Runtime::new(ScaleState { zoom: 1.0 }, scale_view, (320.0, 200.0), Env::new(true, 1.0));
+    rt.set_viewport((320.0, 200.0), 1.5);
+    assert_eq!(rt.core().text.atlas.resets(), 0, "empty atlas skips reset on initial set_viewport");
+    rt.set_viewport((320.0, 200.0), 1.0);
+    assert_eq!(rt.core().text.atlas.resets(), 0);
+
+    // 2. Render at 1x, switch to GPU-backed sparse storage, and verify steady caches are warm.
+    rt.frame(0.0);
+    rt.core_mut().text.atlas.release_cpu_pages();
+    assert!(!rt.core_mut().text.atlas.outlines.set_backing(crate::text::OutlineBacking::Gpu));
+    rt.core_mut().text.atlas.resident_caches.insert(1, 42);
+    let entries_1x = rt.core().text.atlas.glyph_entries();
+    let icons_1x = rt.core().text.atlas.icon_entries();
+    assert!(entries_1x > 0 && icons_1x > 0, "1x frame populated glyph and icon masks");
+    assert!(rt.core().paint.text_quads.len() > 0);
+    assert_eq!(rt.core().text.atlas.backing(), crate::text::AtlasBacking::Gpu);
+    assert_eq!(rt.core().text.atlas.resets(), 0);
+
+    // 3. Same-scale viewport resize keeps active-scale glyphs intact and does not reset the atlas.
+    rt.set_viewport((420.0, 220.0), 1.0);
+    assert_eq!(rt.core().text.atlas.resets(), 0, "same-scale resize must keep active-scale masks");
+    assert_eq!(rt.core().text.atlas.glyph_entries(), entries_1x);
+    assert_eq!(rt.core().text.atlas.icon_entries(), icons_1x);
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.core().text.atlas.resets(), 0);
+    assert_eq!(rt.core().text.atlas.backing(), crate::text::AtlasBacking::Gpu);
+    assert!(rt.core().text.atlas.data.is_empty() && rt.core().text.atlas.data.capacity() == 0);
+
+    // 4. ScaleFactorChanged (1x -> 2x) purges stale 1x masks immediately, keeps GPU backing, and
+    //    avoids double-resetting across consecutive scale updates before the next paint.
+    let (clock_before, outlines_before) = (
+        rt.core().text.atlas.clock(),
+        rt.core().text.atlas.outlines.generation(),
+    );
+    rt.set_viewport((420.0, 220.0), 1.75);
+    assert_eq!(rt.core().text.atlas.resets(), 1);
+    rt.set_viewport((420.0, 220.0), 2.0);
+    assert_eq!(rt.core().text.atlas.resets(), 1, "consecutive pre-paint scale update does not double-reset");
+    assert_eq!(rt.core().text.atlas.backing(), crate::text::AtlasBacking::Gpu);
+    assert_eq!(rt.core().text.atlas.outlines.backing(), crate::text::OutlineBacking::Gpu);
+    assert_eq!(rt.core().text.atlas.glyph_entries(), 0);
+    assert_eq!(rt.core().text.atlas.icon_entries(), 0);
+    assert_eq!(rt.core().text.atlas.page_count(), 1);
+    assert_eq!(rt.core().text.atlas.page_rows(0), 0);
+    assert_eq!(rt.core().paint.text_quads.len(), 0);
+    assert_eq!(rt.core().paint.gradient_glyphs.len(), 0);
+    assert!(rt.core().text.atlas.resident_caches.is_empty());
+    assert!(rt.core().text.atlas.clock() > clock_before);
+    assert!(rt.core().text.atlas.outlines.generation() > outlines_before);
+
+    // 5. Next frame at 2x packs cleanly from page 0 with zero flat CPU shadow bytes, matches a
+    //    fresh 2x runtime's glyph UVs and entry counts, and re-captures retained layers cleanly.
+    rt.frame(1.0 / 60.0);
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.core().text.atlas.backing(), crate::text::AtlasBacking::Gpu);
+    assert!(rt.core().text.atlas.data.is_empty() && rt.core().text.atlas.data.capacity() == 0);
+    assert_eq!(rt.core().text.atlas.page_count(), 1);
+    assert_eq!(rt.paint_keep_mismatches(), 0, "PaintKeep stays clean after ScaleFactorChanged");
+    let ret_2x = rt
+        .present_layer_content(crate::present::RetainedLayerId(77))
+        .expect("retained layer re-captured at 2x");
+    assert_eq!(ret_2x.dpi_scale, 2.0);
+
+    let mut fresh_2x = Runtime::new(ScaleState { zoom: 1.0 }, scale_view, (420.0, 220.0), Env::new(true, 2.0));
+    fresh_2x.frame(0.0);
+    assert_eq!(
+        glyph_quads(&rt.instances),
+        glyph_quads(&fresh_2x.instances),
+        "2x glyph quads and UVs match a fresh 2x atlas (zero stale UVs)",
+    );
+    assert_eq!(rt.core().text.atlas.glyph_entries(), fresh_2x.core().text.atlas.glyph_entries());
+    assert_eq!(rt.core().text.atlas.icon_entries(), fresh_2x.core().text.atlas.icon_entries());
+
+    // 6. Stepping Cx::zoom (1.0 -> 1.5 at 2x display scale -> 3x effective scale) purges 2x masks,
+    //    preserves GPU backing, and matches a fresh 3x runtime with zero PaintKeep mismatches.
+    let resets_before_zoom = rt.core().text.atlas.resets();
+    rt.update(|s, _| s.zoom = 1.5);
+    rt.frame(1.0 / 60.0);
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.core().text.atlas.resets(), resets_before_zoom + 1, "Cx::zoom purged 2x masks once");
+    assert_eq!(rt.core().text.atlas.backing(), crate::text::AtlasBacking::Gpu);
+    assert_eq!(rt.core().text.atlas.outlines.backing(), crate::text::OutlineBacking::Gpu);
+    assert!(rt.core().text.atlas.data.is_empty() && rt.core().text.atlas.data.capacity() == 0);
+    assert_eq!(rt.core().text.atlas.page_count(), 1);
+    assert_eq!(rt.paint_keep_mismatches(), 0, "PaintKeep stays clean after Cx::zoom");
+    let ret_3x = rt
+        .present_layer_content(crate::present::RetainedLayerId(77))
+        .expect("retained layer re-captured at 3x");
+    assert_eq!(ret_3x.dpi_scale, 3.0);
+
+    let mut fresh_3x = Runtime::new(ScaleState { zoom: 1.5 }, scale_view, (420.0, 220.0), Env::new(true, 2.0));
+    fresh_3x.frame(0.0);
+    assert_eq!(fresh_3x.core().text.atlas.resets(), 0, "first-commit Cx::zoom on empty atlas skips reset");
+    assert_eq!(
+        glyph_quads(&rt.instances),
+        glyph_quads(&fresh_3x.instances),
+        "zoomed glyph quads and UVs match a fresh zoomed atlas (zero stale UVs)",
+    );
+    assert_eq!(rt.core().text.atlas.glyph_entries(), fresh_3x.core().text.atlas.glyph_entries());
+    assert_eq!(rt.core().text.atlas.icon_entries(), fresh_3x.core().text.atlas.icon_entries());
+}

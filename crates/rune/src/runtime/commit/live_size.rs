@@ -236,14 +236,7 @@ impl RuntimeCore {
             && self.commit.virtuals.is_empty()
             && self.commit.virtual_items.is_empty()
             && self.motion.stacks.is_empty()
-            && let Some((subroot, sub_end)) = reflow::find_reflow_subroot(
-                &self.commit.layout,
-                &self.tree.nodes[..present_len],
-                &self.tree.node_index,
-                &self.scene,
-                reflows,
-            )
-            && let Some(res) = self.try_run_reflow_subtree(present_len, subroot, sub_end, reflows)
+            && let Some(res) = self.try_reflow_subtree(present_len, reflows)
         {
             return res;
         }
@@ -511,7 +504,7 @@ impl RuntimeCore {
         if has_virtual_lists || has_virtual_items {
             let mut m = self.light_measurement(app, content_sizing, content_limits);
             let retry = has_virtual_lists && m.measure_virtuals(&all_nodes[..present_len], false, None);
-            if retry || m.windows_move() {
+            if retry || m.windows_move(&all_nodes[..present_len]) {
                 needs_virtual_commit = true;
             }
         }

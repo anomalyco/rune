@@ -30,6 +30,7 @@ struct FlagsSnapshot {
     has_hover_alone: bool,
     has_hover_share: bool,
     has_hover_change: bool,
+    has_hover_group: bool,
     has_group_motion: bool,
     has_hover_scale: bool,
     has_group_scale: bool,
@@ -41,6 +42,7 @@ struct FlagsSnapshot {
     versioned_shape_nodes: Vec<usize>,
     key_layers: Vec<usize>,
     above_overlays: Vec<usize>,
+    span_y_nodes: Vec<usize>,
     inputs: Vec<usize>,
     default_buttons: Vec<usize>,
     escape_nodes: Vec<usize>,
@@ -49,6 +51,7 @@ struct FlagsSnapshot {
     modal_nodes: Vec<usize>,
     portal_roots: Vec<usize>,
     has_pointer_move: bool,
+    has_backdrop_boundary: bool,
     preorder: bool,
 }
 
@@ -76,6 +79,7 @@ fn snapshot_flags(core: &RuntimeCore) -> FlagsSnapshot {
         has_hover_alone: t.has_hover_alone,
         has_hover_share: t.has_hover_share,
         has_hover_change: t.has_hover_change,
+        has_hover_group: t.has_hover_group,
         has_group_motion: t.has_group_motion,
         has_hover_scale: t.has_hover_scale,
         has_group_scale: t.has_group_scale,
@@ -87,6 +91,7 @@ fn snapshot_flags(core: &RuntimeCore) -> FlagsSnapshot {
         versioned_shape_nodes: t.versioned_shape_nodes.clone(),
         key_layers: idx.key_layers.clone(),
         above_overlays: idx.above_overlays.clone(),
+        span_y_nodes: idx.span_y_nodes.clone(),
         inputs: idx.inputs.clone(),
         default_buttons: idx.default_buttons.clone(),
         escape_nodes: idx.escape_nodes.clone(),
@@ -95,6 +100,7 @@ fn snapshot_flags(core: &RuntimeCore) -> FlagsSnapshot {
         modal_nodes: idx.modal_nodes.clone(),
         portal_roots: idx.portal_roots.clone(),
         has_pointer_move: idx.has_pointer_move,
+        has_backdrop_boundary: idx.has_backdrop_boundary,
         preorder: idx.preorder,
     }
 }
@@ -159,6 +165,8 @@ fn streaming_memo_reuse_incremental_flags_and_node_lists_parity() {
                 el().key("modal-box").size(60.0, 30.0).modal(false, |_: &mut State| {}),
                 el().key("anchor-trig").size(40.0, 20.0),
                 el().key("anchored-pop").size(40.0, 20.0).anchored("anchor-trig", Side::Bottom, Align::Start, 4.0),
+                el().key("span-bg").pin(Some(0.0), Some(0.0), Some(0.0), None).span_y_of("anchor-trig"),
+                el().key("bdrop-pop").size(20.0, 20.0).anchored_backdrop("anchor-trig").anchored_in("modal-box"),
             ])
         });
         col().w_full().h_full().children([
@@ -197,6 +205,8 @@ fn streaming_memo_reuse_incremental_flags_and_node_lists_parity() {
     assert_eq!(rt.core().tree.input_indices.inputs.len(), 1);
     assert_eq!(rt.core().tree.input_indices.modal_nodes.len(), 1);
     assert_eq!(rt.core().tree.input_indices.escape_nodes.len(), 1);
+    assert_eq!(rt.core().tree.input_indices.span_y_nodes.len(), 1);
+    assert!(rt.core().tree.input_indices.has_backdrop_boundary);
 
     let hits_before = rt.core().commit.memo_counts().0;
     for step in 1..=5 {
@@ -230,7 +240,7 @@ fn removing_flagged_nodes_flips_booleans_and_shrinks_lists_identically() {
             let shape_rev = Rc::clone(&s.shape_rev);
             root = root.child(
                 col().key("flagged").size(160.0, 80.0).on_escape(|_: &mut State, _| {}).on_any_press(|_: &mut State, _, _, _| {}).children([
-                    el().key("st").size(60.0, 20.0).sticky_top(0.0).raise().paint_order(3).disabled(true).hover_scale(1.1),
+                    el().key("st").size(60.0, 20.0).sticky_top(0.0).raise().paint_order(3).disabled(true).hover_group().hover_scale(1.1),
                     el().key("dr").size(60.0, 20.0).drawn_rect_into(&rect_slot).cursor(Cursor::Grab).live_opacity(&live_op),
                     el().key("sh").size(40.0, 20.0).shape_with_rev(shape_rev, |_, _, sh| sh),
                     el().key("lp").size(20.0, 20.0).looping(crate::LoopSpec::rotation(1.0)),
@@ -268,7 +278,7 @@ fn removing_flagged_nodes_flips_booleans_and_shrinks_lists_identically() {
     rt.frame(0.0);
     assert_incremental_matches_fresh(&mut rt, "all flags present", true);
     assert!(rt.core().tree.has_sticky && rt.core().tree.has_raise && rt.core().tree.has_paint_order && rt.core().tree.has_drawn_layout);
-    assert!(rt.core().tree.has_above && rt.core().tree.has_any_press && rt.core().tree.has_hover_scale && rt.core().tree.has_disabled && rt.core().tree.has_explicit_cursor);
+    assert!(rt.core().tree.has_above && rt.core().tree.has_any_press && rt.core().tree.has_hover_group && rt.core().tree.has_hover_scale && rt.core().tree.has_disabled && rt.core().tree.has_explicit_cursor);
 
     rt.update(|s, tx| {
         s.show_flags = false;
@@ -283,6 +293,7 @@ fn removing_flagged_nodes_flips_booleans_and_shrinks_lists_identically() {
     assert!(!rt.core().tree.has_drawn_layout);
     assert!(!rt.core().tree.has_above);
     assert!(!rt.core().tree.has_any_press);
+    assert!(!rt.core().tree.has_hover_group);
     assert!(!rt.core().tree.has_hover_scale);
     assert!(!rt.core().tree.has_disabled);
     assert!(!rt.core().tree.has_explicit_cursor);

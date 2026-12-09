@@ -43,6 +43,64 @@ fn any_node_at_path(
     found
 }
 
+/// Collects ascending indices of `r.input.is_some()` nodes in `nodes`, carrying sparse indices
+/// across `reused` spans from `prev_inputs` when available so memo-reused subtrees are skipped in
+/// O(log inputs + inputs_in_span) instead of scanning all `nodes`.
+fn collect_new_inputs(
+    nodes: &[Node],
+    reused: &[crate::runtime::commit::memo_reuse::ReusedSpan],
+    prev_inputs: Option<(&[usize], usize)>,
+) -> Vec<usize> {
+    let mut out = Vec::new();
+    let push_if_input = |i: usize, out: &mut Vec<usize>| {
+        #[cfg(test)]
+        note_focus_input_visit();
+        if nodes[i].cold.get().and_then(|c| c.rare.get()).is_some_and(|r| r.input.is_some()) {
+            out.push(i);
+        }
+    };
+    let Some((prev, prev_present_len)) = prev_inputs else {
+        for i in 0..nodes.len() {
+            push_if_input(i, &mut out);
+        }
+        return out;
+    };
+    let n = nodes.len();
+    let mut cur = 0usize;
+    for span in reused {
+        if span.len == 0
+            || span.new_start < cur
+            || span.new_start.checked_add(span.len).is_none_or(|e| e > n)
+            || span.old_start.checked_add(span.len).is_none_or(|e| e > prev_present_len)
+        {
+            continue;
+        }
+        for i in cur..span.new_start {
+            push_if_input(i, &mut out);
+        }
+        let r = span.new_start;
+        if span.len <= 2 {
+            for i in r..r + span.len {
+                push_if_input(i, &mut out);
+            }
+        } else if !prev.is_empty() {
+            let old_end = span.old_start + span.len;
+            let lo = prev.partition_point(|&i| i < span.old_start);
+            for &oi in &prev[lo..] {
+                if oi >= old_end {
+                    break;
+                }
+                out.push(r + (oi - span.old_start));
+            }
+        }
+        cur = r + span.len;
+    }
+    for i in cur..n {
+        push_if_input(i, &mut out);
+    }
+    out
+}
+
 impl RuntimeCore {
     pub(in crate::runtime) fn refresh_modal_index(&mut self) {
         let nodes_gen = self.tree.nodes_gen();
@@ -71,7 +129,13 @@ impl RuntimeCore {
         self.kbd.set_modal_scope(scope);
     }
 
-    pub(in crate::runtime) fn sync_requested_focus(&mut self, app: &mut dyn AppDriver, nodes: &mut Vec<Node>, no_focus_rescue: bool) -> bool {
+    pub(in crate::runtime) fn sync_requested_focus(
+        &mut self,
+        app: &mut dyn AppDriver,
+        nodes: &mut Vec<Node>,
+        reused: &[crate::runtime::commit::memo_reuse::ReusedSpan],
+        no_focus_rescue: bool,
+    ) -> bool {
         let old_present_len = self.commit.memo.present_len.min(self.tree.nodes.len());
         let summary_ready = self.commit.summary_ready_for_apply(
             self.tree.nodes_gen(),
@@ -92,6 +156,20 @@ impl RuntimeCore {
                 }
             }
         }
+        let new_inputs = collect_new_inputs(
+            nodes,
+            reused,
+            summary_ready.then(|| (self.commit.prev_summary_inputs(), old_present_len)),
+        );
+        #[cfg(test)]
+        if summary_ready {
+            let expected: Vec<usize> = nodes.iter().enumerate()
+                .filter_map(|(i, n)| {
+                    n.cold.get().and_then(|c| c.rare.get()).is_some_and(|r| r.input.is_some()).then_some(i)
+                })
+                .collect();
+            assert_eq!(new_inputs, expected, "collect_new_inputs diverged from full scan");
+        }
         // A `Tx::focus_when_shown` still owed stands until the user's own input or another ask,
         // whatever focus did meanwhile (a closing palette leaves it nowhere, then on the prompt).
         let owed = self.kbd.focus_owed.take().map(|(key, ring)| (key, ring, crate::el::FocusAsk::WhenShown));
@@ -107,6 +185,7 @@ impl RuntimeCore {
             &self.tree.nodes,
             summary_ready.then(|| (self.commit.prev_summary_inputs(), old_present_len)),
             nodes,
+            &new_inputs,
             &self.tree.path_ids,
             &self.tree.node_index,
             &self.commit.virtual_inputs,
@@ -244,10 +323,13 @@ impl RuntimeCore {
         // A newly requested text field wins; a focused control otherwise retains focus. Nothing
         // inside an `El::inert` subtree or disabled by `El::disabled` takes or keeps it.
         // Collect both the first newly requested field (stopping immediately) and the first
-        // focused field overall in a single pass over `nodes`.
+        // focused field overall in a single pass over `new_inputs`.
         let mut first_newly_requested: Option<&str> = None;
         let mut first_requested: Option<&str> = None;
-        for (j, n) in nodes.iter().enumerate() {
+        for &j in &new_inputs {
+            #[cfg(test)]
+            note_focus_input_visit();
+            let n = &nodes[j];
             let Some(input) = n.cold.get().and_then(|c| c.rare.get()).and_then(|r| r.input.as_deref()) else {
                 continue;
             };
@@ -309,7 +391,7 @@ impl RuntimeCore {
         let was_built = std::mem::replace(&mut self.tree.built, false);
         std::mem::swap(&mut self.tree.nodes, nodes);
         self.nodes_replaced();
-        let mut changed = self.set_focus_entry(app, next, keyboard, focus_machine::FocusPass::SyncAll { keep_entry }, select_all);
+        let mut changed = self.set_focus_entry_with_inputs(app, next, keyboard, focus_machine::FocusPass::SyncAll { keep_entry }, select_all, Some(&new_inputs));
         if let Some(link) = target_link {
             match link {
                 Some(k) => self.edit.set_link_focus(k),
@@ -351,7 +433,7 @@ impl RuntimeCore {
         if !self.pointer.press.is_held() {
             self.kbd.focus.step(focus_machine::FocusEvent::Settled);
         }
-        self.kbd.prune_unmounted_focused(nodes, &self.commit.virtual_inputs);
+        self.kbd.prune_unmounted_focused(nodes, &new_inputs, &self.commit.virtual_inputs);
         changed
     }
 
@@ -374,11 +456,13 @@ impl focus_machine::KeyboardState {
         self.modal_scope = scope;
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(in crate::runtime::input) fn record_unmounted_focused(
         &mut self,
         old_nodes: &[Node],
         old_inputs: Option<(&[usize], usize)>,
         new_nodes: &[Node],
+        new_inputs: &[usize],
         path_ids: &HashMap<types::NodePath, NodeId>,
         node_index: &NodeIndex,
         virtual_inputs: &HashMap<String, Box<InputSpec>>,
@@ -387,8 +471,8 @@ impl focus_machine::KeyboardState {
             if let Some(input) = old.cold.get().and_then(|c| c.rare.get()).and_then(|r| r.input.as_deref())
                 && input.edit.focused
                 && !any_node_at_path(path_ids, node_index, new_nodes, old.path.as_str(), |_, _| true)
-                && !new_nodes.iter().any(|n| {
-                    n.cold.get().and_then(|c| c.rare.get()).and_then(|r| r.input.as_deref()).is_some_and(|i| i.edit.same_model(&input.edit))
+                && !new_inputs.iter().any(|&j| {
+                    new_nodes[j].cold.get().and_then(|c| c.rare.get()).and_then(|r| r.input.as_deref()).is_some_and(|i| i.edit.same_model(&input.edit))
                 })
                 && !virtual_inputs.values().any(|i| i.edit.same_model(&input.edit))
                 && !self.unmounted_focused.iter().any(|w| input.edit.matches_history(w))
@@ -418,11 +502,12 @@ impl focus_machine::KeyboardState {
     pub(in crate::runtime::input) fn prune_unmounted_focused(
         &mut self,
         new_nodes: &[Node],
+        new_inputs: &[usize],
         virtual_inputs: &HashMap<String, Box<InputSpec>>,
     ) {
         self.unmounted_focused.retain(|w| {
             w.strong_count() > 0
-                && !new_nodes.iter().any(|n| n.input.as_ref().is_some_and(|i| i.edit.matches_history(w)))
+                && !new_inputs.iter().any(|&j| new_nodes[j].input.as_ref().is_some_and(|i| i.edit.matches_history(w)))
                 && !virtual_inputs.values().any(|i| i.edit.matches_history(w))
         });
     }

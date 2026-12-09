@@ -40,10 +40,215 @@ use crate::{
 pub(crate) struct NodeWrapper<'a>(pub(crate) &'a NodeRef<'a>);
 
 /// Rune (vendor/accesskit_atspi_common.patch): a table cell with its place (ARIA's row and column
-/// index) reaches AT-SPI as a TableCell, its span and table with it, which Orca reads with a merged
-/// cell.
+/// index) reaches AT-SPI as a TableCell, its span, table and headers with it, which Orca reads
+/// with merged cells and headers.
+fn is_table_role(role: Role) -> bool {
+    matches!(role, Role::Table | Role::Grid | Role::TreeGrid)
+}
+
+fn is_table_cell_role(role: Role) -> bool {
+    matches!(
+        role,
+        Role::Cell | Role::GridCell | Role::ColumnHeader | Role::RowHeader
+    )
+}
+
+/// A cell's row index, else its row's: ARIA's `aria-rowindex` on a row applies to its cells.
+fn cell_row_index(node: &NodeRef) -> Option<usize> {
+    node.data().row_index().or_else(|| {
+        node.filtered_parent(&filter)
+            .filter(|p| p.role() == Role::Row)
+            .and_then(|p| p.data().row_index())
+    })
+}
+
 fn is_table_cell(node: &NodeRef) -> bool {
-    matches!(node.role(), Role::Cell | Role::GridCell | Role::ColumnHeader | Role::RowHeader) && node.data().row_index().is_some() && node.data().column_index().is_some()
+    is_table_cell_role(node.role())
+        && cell_row_index(node).is_some()
+        && node.data().column_index().is_some()
+}
+
+fn enclosing_table<'a>(node: &NodeRef<'a>) -> Option<NodeRef<'a>> {
+    let mut up = node.filtered_parent(&filter);
+    while let Some(p) = up {
+        if is_table_role(p.role()) {
+            return Some(p);
+        }
+        up = p.filtered_parent(&filter);
+    }
+    None
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum TableHeaderAxis {
+    Column,
+    Row,
+}
+
+struct TableCellInfo {
+    id: FullNodeId,
+    role: Role,
+    row_range: Option<std::ops::Range<usize>>,
+    col_range: Option<std::ops::Range<usize>>,
+}
+
+struct TableScan {
+    next_row_index: usize,
+    row_spans: Vec<(std::ops::Range<usize>, std::ops::Range<usize>)>,
+    cells: Vec<TableCellInfo>,
+}
+
+fn ranges_overlap(a: &std::ops::Range<usize>, b: &std::ops::Range<usize>) -> bool {
+    a.start < b.end && b.start < a.end
+}
+
+fn advance_past_occupied(
+    mut col: usize,
+    row: usize,
+    row_spans: &[(std::ops::Range<usize>, std::ops::Range<usize>)],
+) -> usize {
+    loop {
+        let Some((_, cols)) = row_spans
+            .iter()
+            .find(|(rows, cols)| rows.contains(&row) && cols.contains(&col))
+        else {
+            return col;
+        };
+        if cols.end <= col {
+            return col;
+        }
+        col = cols.end;
+    }
+}
+
+fn scan_table_row(
+    node: NodeRef<'_>,
+    row_idx: usize,
+    col_cursor: &mut usize,
+    scan: &mut TableScan,
+) {
+    for child in node.filtered_children(&filter) {
+        let role = child.role();
+        if is_table_role(role) {
+            continue;
+        }
+        if role == Role::Row {
+            let nested_row = child.data().row_index().unwrap_or(scan.next_row_index);
+            scan.next_row_index = nested_row.saturating_add(1);
+            let mut nested_col = 0;
+            scan_table_row(child, nested_row, &mut nested_col, scan);
+        } else if is_table_cell_role(role) {
+            let d = child.data();
+            let row_span = d.row_span().unwrap_or(1).max(1);
+            let col_span = d.column_span().unwrap_or(1).max(1);
+            let r = d.row_index().unwrap_or(row_idx);
+            let row_range = r..r.saturating_add(row_span);
+            let c = d
+                .column_index()
+                .unwrap_or_else(|| advance_past_occupied(*col_cursor, r, &scan.row_spans));
+            let col_range = c..c.saturating_add(col_span);
+            *col_cursor = col_range.end;
+            if row_span > 1 {
+                scan.row_spans.push((row_range.clone(), col_range.clone()));
+            }
+            scan.cells.push(TableCellInfo {
+                id: child.id(),
+                role,
+                row_range: Some(row_range),
+                col_range: Some(col_range),
+            });
+        } else {
+            scan_table_row(child, row_idx, col_cursor, scan);
+        }
+    }
+}
+
+fn scan_table_descendants(node: NodeRef<'_>, scan: &mut TableScan) {
+    for child in node.filtered_children(&filter) {
+        let role = child.role();
+        if is_table_role(role) {
+            continue;
+        }
+        if role == Role::Row {
+            let row_idx = child.data().row_index().unwrap_or(scan.next_row_index);
+            scan.next_row_index = row_idx.saturating_add(1);
+            let mut col_cursor = 0;
+            scan_table_row(child, row_idx, &mut col_cursor, scan);
+        } else if is_table_cell_role(role) {
+            let d = child.data();
+            let row_span = d.row_span().unwrap_or(1).max(1);
+            let col_span = d.column_span().unwrap_or(1).max(1);
+            let row_range = d.row_index().map(|r| r..r.saturating_add(row_span));
+            let col_range = d.column_index().map(|c| c..c.saturating_add(col_span));
+            if row_span > 1
+                && let (Some(rows), Some(cols)) = (&row_range, &col_range)
+            {
+                scan.row_spans.push((rows.clone(), cols.clone()));
+            }
+            scan.cells.push(TableCellInfo {
+                id: child.id(),
+                role,
+                row_range,
+                col_range,
+            });
+        } else {
+            scan_table_descendants(child, scan);
+        }
+    }
+}
+
+fn table_cell_headers(node: &NodeRef<'_>, axis: TableHeaderAxis) -> Vec<FullNodeId> {
+    if !is_table_cell_role(node.role()) {
+        return Vec::new();
+    }
+    let Some(table) = enclosing_table(node) else {
+        return Vec::new();
+    };
+    let mut scan = TableScan {
+        next_row_index: 0,
+        row_spans: Vec::new(),
+        cells: Vec::new(),
+    };
+    scan_table_descendants(table, &mut scan);
+    let target_id = node.id();
+    let Some(target) = scan.cells.iter().find(|cell| cell.id == target_id) else {
+        return Vec::new();
+    };
+    let (header_role, target_primary, target_secondary) = match axis {
+        TableHeaderAxis::Column => (Role::ColumnHeader, &target.col_range, &target.row_range),
+        TableHeaderAxis::Row => (Role::RowHeader, &target.row_range, &target.col_range),
+    };
+    let Some(target_primary) = target_primary.as_ref() else {
+        return Vec::new();
+    };
+    let target_is_same_header = target.role == header_role;
+    scan.cells
+        .iter()
+        .filter(|cell| {
+            if cell.id == target_id || cell.role != header_role {
+                return false;
+            }
+            let (cell_primary, cell_secondary) = match axis {
+                TableHeaderAxis::Column => (&cell.col_range, &cell.row_range),
+                TableHeaderAxis::Row => (&cell.row_range, &cell.col_range),
+            };
+            let Some(cell_primary) = cell_primary.as_ref() else {
+                return false;
+            };
+            if !ranges_overlap(cell_primary, target_primary) {
+                return false;
+            }
+            if target_is_same_header {
+                match (cell_secondary.as_ref(), target_secondary.as_ref()) {
+                    (Some(hdr_sec), Some(tgt_sec)) => hdr_sec.end <= tgt_sec.start,
+                    _ => false,
+                }
+            } else {
+                true
+            }
+        })
+        .map(|cell| cell.id)
+        .collect()
 }
 
 impl NodeWrapper<'_> {
@@ -950,7 +1155,7 @@ impl PlatformNode {
         self.resolve(|node| {
             let d = node.data();
             let n = |v: Option<usize>| i32::try_from(v.unwrap_or(0)).unwrap_or(i32::MAX);
-            Ok((n(d.row_index()), n(d.column_index())))
+            Ok((n(cell_row_index(&node)), n(d.column_index())))
         })
     }
 
@@ -965,16 +1170,17 @@ impl PlatformNode {
 
     /// Rune (vendor/accesskit_atspi_common.patch): the table a cell is in.
     pub fn table_cell_table(&self) -> Result<Option<FullNodeId>> {
-        self.resolve(|node| {
-            let mut up = node.filtered_parent(&filter);
-            while let Some(p) = up {
-                if matches!(p.role(), Role::Table | Role::Grid | Role::TreeGrid) {
-                    return Ok(Some(p.id()));
-                }
-                up = p.filtered_parent(&filter);
-            }
-            Ok(None)
-        })
+        self.resolve(|node| Ok(enclosing_table(&node).map(|table| table.id())))
+    }
+
+    /// Rune (vendor/accesskit_atspi_common.patch): the column header cells for a table cell.
+    pub fn table_cell_column_header_cells(&self) -> Result<Vec<FullNodeId>> {
+        self.resolve(|node| Ok(table_cell_headers(&node, TableHeaderAxis::Column)))
+    }
+
+    /// Rune (vendor/accesskit_atspi_common.patch): the row header cells for a table cell.
+    pub fn table_cell_row_header_cells(&self) -> Result<Vec<FullNodeId>> {
+        self.resolve(|node| Ok(table_cell_headers(&node, TableHeaderAxis::Row)))
     }
 
     pub fn adapter_id(&self) -> usize {
@@ -2561,5 +2767,397 @@ mod tests {
         assert_eq!(btn_wrap.get_action_name(0), "click");
         assert_eq!(btn_wrap.get_action_name(1), "Pin");
         assert_eq!(btn_wrap.get_action_name(-1), "");
+    }
+
+    struct NoopCallback;
+    impl crate::AdapterCallback for NoopCallback {
+        fn register_interfaces(&self, _: &Adapter, _: FullNodeId, _: InterfaceSet) {}
+        fn unregister_interfaces(&self, _: &Adapter, _: FullNodeId, _: InterfaceSet) {}
+        fn emit_event(&self, _: &Adapter, _: crate::Event) {}
+    }
+
+    struct NoopActions;
+    impl accesskit::ActionHandler for NoopActions {
+        fn do_action(&mut self, _: ActionRequest) {}
+    }
+
+    fn build_table_adapter(nodes: Vec<(NodeId, Node)>) -> Adapter {
+        let app_context = AppContext::new(None);
+        Adapter::new(
+            &app_context,
+            NoopCallback,
+            TreeUpdate {
+                nodes,
+                tree: Some(TreeInfo::new(NodeId(0))),
+                tree_id: TreeId::ROOT,
+                focus: NodeId(0),
+            },
+            true,
+            crate::WindowBounds::default(),
+            NoopActions,
+        )
+    }
+
+    fn find_platform_node(adapter: &Adapter, id: FullNodeId, key: &str) -> Option<PlatformNode> {
+        let node = adapter.platform_node(id);
+        if node.accessible_id().ok().as_deref() == Some(key) {
+            return Some(node);
+        }
+        let children: Vec<FullNodeId> = node.map_children(|c| c).ok()?;
+        for child in children {
+            if let Some(found) = find_platform_node(adapter, child, key) {
+                return Some(found);
+            }
+        }
+        None
+    }
+
+    fn node_by_key(adapter: &Adapter, key: &str) -> PlatformNode {
+        find_platform_node(adapter, adapter.root_id(), key)
+            .unwrap_or_else(|| panic!("missing node with author_id {key:?}"))
+    }
+
+    fn header_keys(adapter: &Adapter, ids: Vec<FullNodeId>) -> Vec<String> {
+        ids.into_iter()
+            .map(|id| adapter.platform_node(id).accessible_id().unwrap())
+            .collect()
+    }
+
+    fn make_cell(
+        role: Role,
+        key: &str,
+        row: Option<usize>,
+        col: Option<usize>,
+        row_span: Option<usize>,
+        col_span: Option<usize>,
+    ) -> Node {
+        let mut n = Node::new(role);
+        n.set_author_id(key);
+        if let Some(r) = row {
+            n.set_row_index(r);
+        }
+        if let Some(c) = col {
+            n.set_column_index(c);
+        }
+        if let Some(rs) = row_span {
+            n.set_row_span(rs);
+        }
+        if let Some(cs) = col_span {
+            n.set_column_span(cs);
+        }
+        n
+    }
+
+    #[test]
+    fn table_cell_headers_resolve_regular_table_and_exclude_self() {
+        let mut root = Node::new(Role::Window);
+        root.set_children(vec![NodeId(1)]);
+
+        let mut table = Node::new(Role::Table);
+        table.set_author_id("table");
+        table.set_children(vec![NodeId(2), NodeId(3), NodeId(4)]);
+
+        let mut r0 = Node::new(Role::Row);
+        r0.set_children(vec![NodeId(10), NodeId(11), NodeId(12)]);
+        let mut r1 = Node::new(Role::Row);
+        r1.set_children(vec![NodeId(20), NodeId(21), NodeId(22)]);
+        let mut r2 = Node::new(Role::Row);
+        r2.set_children(vec![NodeId(30), NodeId(31), NodeId(32)]);
+
+        let adapter = build_table_adapter(vec![
+            (NodeId(0), root),
+            (NodeId(1), table),
+            (NodeId(2), r0),
+            (NodeId(3), r1),
+            (NodeId(4), r2),
+            (NodeId(10), make_cell(Role::ColumnHeader, "h_item", Some(0), Some(0), None, None)),
+            (NodeId(11), make_cell(Role::ColumnHeader, "h_price", Some(0), Some(1), None, None)),
+            (NodeId(12), make_cell(Role::ColumnHeader, "h_qty", Some(0), Some(2), None, None)),
+            (NodeId(20), make_cell(Role::RowHeader, "r_apples", Some(1), Some(0), None, None)),
+            (NodeId(21), make_cell(Role::Cell, "c_apple_price", Some(1), Some(1), None, None)),
+            (NodeId(22), make_cell(Role::Cell, "c_apple_qty", Some(1), Some(2), None, None)),
+            (NodeId(30), make_cell(Role::RowHeader, "r_pears", Some(2), Some(0), None, None)),
+            (NodeId(31), make_cell(Role::GridCell, "c_pear_price", Some(2), Some(1), None, None)),
+            (NodeId(32), make_cell(Role::GridCell, "c_pear_qty", Some(2), Some(2), None, None)),
+        ]);
+
+        let table_node = node_by_key(&adapter, "table");
+        let apple_price = node_by_key(&adapter, "c_apple_price");
+        assert!(apple_price.interfaces().unwrap().contains(Interface::TableCell));
+        assert_eq!(apple_price.table_cell_table().unwrap(), Some(table_node.id()));
+        assert_eq!(
+            header_keys(&adapter, apple_price.table_cell_column_header_cells().unwrap()),
+            vec!["h_price"]
+        );
+        assert_eq!(
+            header_keys(&adapter, apple_price.table_cell_row_header_cells().unwrap()),
+            vec!["r_apples"]
+        );
+
+        let pear_qty = node_by_key(&adapter, "c_pear_qty");
+        assert_eq!(
+            header_keys(&adapter, pear_qty.table_cell_column_header_cells().unwrap()),
+            vec!["h_qty"]
+        );
+        assert_eq!(
+            header_keys(&adapter, pear_qty.table_cell_row_header_cells().unwrap()),
+            vec!["r_pears"]
+        );
+
+        // Header cells exclude themselves; a row header still resolves its column header.
+        let h_price = node_by_key(&adapter, "h_price");
+        assert!(h_price.table_cell_column_header_cells().unwrap().is_empty());
+        assert!(h_price.table_cell_row_header_cells().unwrap().is_empty());
+
+        let r_apples = node_by_key(&adapter, "r_apples");
+        assert_eq!(
+            header_keys(&adapter, r_apples.table_cell_column_header_cells().unwrap()),
+            vec!["h_item"]
+        );
+        assert!(r_apples.table_cell_row_header_cells().unwrap().is_empty());
+    }
+
+    #[test]
+    fn table_cell_headers_resolve_spanned_headers_and_merged_cells() {
+        let mut root = Node::new(Role::Window);
+        root.set_children(vec![NodeId(1)]);
+
+        let mut table = Node::new(Role::Table);
+        table.set_author_id("table");
+        table.set_children(vec![
+            NodeId(2),
+            NodeId(3),
+            NodeId(4),
+            NodeId(5),
+            NodeId(6),
+            NodeId(7),
+        ]);
+
+        // Row 0: corner (r=0..2, c=0), sales (r=0, c=1..3)
+        let mut r0 = Node::new(Role::Row);
+        r0.set_children(vec![NodeId(10), NodeId(11)]);
+        // Row 1: q1 (r=1, c=1), q2 (r=1, c=2)
+        let mut r1 = Node::new(Role::Row);
+        r1.set_children(vec![NodeId(12), NodeId(13)]);
+        // Row 2: region_east (r=2..4, c=0), east_q1 (r=2, c=1), east_q2 (r=2, c=2)
+        let mut r2 = Node::new(Role::Row);
+        r2.set_children(vec![NodeId(20), NodeId(21), NodeId(22)]);
+        // Row 3: east_total (r=3, c=1..3)
+        let mut r3 = Node::new(Role::Row);
+        r3.set_children(vec![NodeId(23)]);
+        // Row 4: west_a (r=4, c=0), west_merged (r=4..6, c=1)
+        let mut r4 = Node::new(Role::Row);
+        r4.set_children(vec![NodeId(30), NodeId(31)]);
+        // Row 5: west_b (r=5, c=0)
+        let mut r5 = Node::new(Role::Row);
+        r5.set_children(vec![NodeId(32)]);
+
+        let adapter = build_table_adapter(vec![
+            (NodeId(0), root),
+            (NodeId(1), table),
+            (NodeId(2), r0),
+            (NodeId(3), r1),
+            (NodeId(4), r2),
+            (NodeId(5), r3),
+            (NodeId(6), r4),
+            (NodeId(7), r5),
+            (NodeId(10), make_cell(Role::ColumnHeader, "corner", Some(0), Some(0), Some(2), None)),
+            (NodeId(11), make_cell(Role::ColumnHeader, "sales", Some(0), Some(1), None, Some(2))),
+            (NodeId(12), make_cell(Role::ColumnHeader, "q1", Some(1), Some(1), None, None)),
+            (NodeId(13), make_cell(Role::ColumnHeader, "q2", Some(1), Some(2), None, None)),
+            (NodeId(20), make_cell(Role::RowHeader, "region_east", Some(2), Some(0), Some(2), None)),
+            (NodeId(21), make_cell(Role::Cell, "east_q1", Some(2), Some(1), None, None)),
+            (NodeId(22), make_cell(Role::Cell, "east_q2", Some(2), Some(2), None, None)),
+            (NodeId(23), make_cell(Role::Cell, "east_total", Some(3), Some(1), None, Some(2))),
+            (NodeId(30), make_cell(Role::RowHeader, "west_a", Some(4), Some(0), None, None)),
+            (NodeId(31), make_cell(Role::Cell, "west_merged", Some(4), Some(1), Some(2), None)),
+            (NodeId(32), make_cell(Role::RowHeader, "west_b", Some(5), Some(0), None, None)),
+        ]);
+
+        let east_q1 = node_by_key(&adapter, "east_q1");
+        assert_eq!(
+            header_keys(&adapter, east_q1.table_cell_column_header_cells().unwrap()),
+            vec!["sales", "q1"]
+        );
+        assert_eq!(
+            header_keys(&adapter, east_q1.table_cell_row_header_cells().unwrap()),
+            vec!["region_east"]
+        );
+
+        let east_total = node_by_key(&adapter, "east_total");
+        assert_eq!(
+            header_keys(&adapter, east_total.table_cell_column_header_cells().unwrap()),
+            vec!["sales", "q1", "q2"]
+        );
+        assert_eq!(
+            header_keys(&adapter, east_total.table_cell_row_header_cells().unwrap()),
+            vec!["region_east"]
+        );
+
+        let west_merged = node_by_key(&adapter, "west_merged");
+        assert_eq!(
+            header_keys(&adapter, west_merged.table_cell_column_header_cells().unwrap()),
+            vec!["sales", "q1"]
+        );
+        assert_eq!(
+            header_keys(&adapter, west_merged.table_cell_row_header_cells().unwrap()),
+            vec!["west_a", "west_b"]
+        );
+
+        // Super-header excludes itself and child headers; sub-header resolves its super-header.
+        let sales = node_by_key(&adapter, "sales");
+        assert!(sales.table_cell_column_header_cells().unwrap().is_empty());
+        let q1 = node_by_key(&adapter, "q1");
+        assert_eq!(
+            header_keys(&adapter, q1.table_cell_column_header_cells().unwrap()),
+            vec!["sales"]
+        );
+        let region_east = node_by_key(&adapter, "region_east");
+        assert_eq!(
+            header_keys(&adapter, region_east.table_cell_column_header_cells().unwrap()),
+            vec!["corner"]
+        );
+        assert!(region_east.table_cell_row_header_cells().unwrap().is_empty());
+    }
+
+    #[test]
+    fn table_cell_headers_do_not_cross_nested_tables() {
+        let mut root = Node::new(Role::Window);
+        root.set_children(vec![NodeId(1)]);
+
+        let mut outer = Node::new(Role::Grid);
+        outer.set_author_id("outer_grid");
+        outer.set_children(vec![NodeId(2), NodeId(3)]);
+
+        let mut or0 = Node::new(Role::Row);
+        or0.set_children(vec![NodeId(10), NodeId(11)]);
+        let mut or1 = Node::new(Role::Row);
+        or1.set_children(vec![NodeId(12), NodeId(13)]);
+
+        let mut outer_host = make_cell(Role::GridCell, "outer_host", Some(1), Some(1), None, None);
+        outer_host.set_children(vec![NodeId(100)]);
+
+        let mut inner = Node::new(Role::TreeGrid);
+        inner.set_author_id("inner_treegrid");
+        inner.set_children(vec![NodeId(101), NodeId(102)]);
+
+        let mut ir0 = Node::new(Role::Row);
+        ir0.set_children(vec![NodeId(110), NodeId(111)]);
+        let mut ir1 = Node::new(Role::Row);
+        ir1.set_children(vec![NodeId(112), NodeId(113)]);
+
+        let adapter = build_table_adapter(vec![
+            (NodeId(0), root),
+            (NodeId(1), outer),
+            (NodeId(2), or0),
+            (NodeId(3), or1),
+            (NodeId(10), make_cell(Role::ColumnHeader, "outer_c0", Some(0), Some(0), None, None)),
+            (NodeId(11), make_cell(Role::ColumnHeader, "outer_c1", Some(0), Some(1), None, None)),
+            (NodeId(12), make_cell(Role::RowHeader, "outer_r1", Some(1), Some(0), None, None)),
+            (NodeId(13), outer_host),
+            (NodeId(100), inner),
+            (NodeId(101), ir0),
+            (NodeId(102), ir1),
+            (NodeId(110), make_cell(Role::ColumnHeader, "inner_c0", Some(0), Some(0), None, None)),
+            (NodeId(111), make_cell(Role::ColumnHeader, "inner_c1", Some(0), Some(1), None, None)),
+            (NodeId(112), make_cell(Role::RowHeader, "inner_r1", Some(1), Some(0), None, None)),
+            (NodeId(113), make_cell(Role::GridCell, "inner_val", Some(1), Some(1), None, None)),
+        ]);
+
+        let outer_cell = node_by_key(&adapter, "outer_host");
+        assert_eq!(
+            header_keys(&adapter, outer_cell.table_cell_column_header_cells().unwrap()),
+            vec!["outer_c1"]
+        );
+        assert_eq!(
+            header_keys(&adapter, outer_cell.table_cell_row_header_cells().unwrap()),
+            vec!["outer_r1"]
+        );
+
+        let inner_cell = node_by_key(&adapter, "inner_val");
+        assert_eq!(
+            header_keys(&adapter, inner_cell.table_cell_column_header_cells().unwrap()),
+            vec!["inner_c1"]
+        );
+        assert_eq!(
+            header_keys(&adapter, inner_cell.table_cell_row_header_cells().unwrap()),
+            vec!["inner_r1"]
+        );
+    }
+
+    #[test]
+    fn table_cell_headers_handle_missing_explicit_indices_and_non_table_cells() {
+        let mut root = Node::new(Role::Window);
+        root.set_children(vec![NodeId(1), NodeId(50), NodeId(51)]);
+
+        let mut table = Node::new(Role::Table);
+        table.set_author_id("implicit_table");
+        table.set_children(vec![NodeId(2), NodeId(3), NodeId(4)]);
+
+        // Row 0: h_cat (col 0), h_vals (col 1..3) — no explicit indices.
+        let mut r0 = Node::new(Role::Row);
+        r0.set_children(vec![NodeId(10), NodeId(11)]);
+        // Row 1: r_group (row 1..3, col 0), v1 (col 1), v2 (col 2) — no explicit indices.
+        let mut r1 = Node::new(Role::Row);
+        r1.set_children(vec![NodeId(20), NodeId(21), NodeId(22)]);
+        // Row 2: v3 (skips col 0 -> col 1), v4 (col 2), plus an inner button inside v3.
+        let mut r2 = Node::new(Role::Row);
+        r2.set_children(vec![NodeId(30), NodeId(31)]);
+
+        let mut v3 = make_cell(Role::Cell, "v3", None, None, None, None);
+        v3.set_children(vec![NodeId(32)]);
+        let mut inner_btn = Node::new(Role::Button);
+        inner_btn.set_author_id("inner_btn");
+
+        let mut outside_btn = Node::new(Role::Button);
+        outside_btn.set_author_id("outside_btn");
+        let orphan_cell = make_cell(Role::Cell, "orphan_cell", Some(0), Some(0), None, None);
+
+        let adapter = build_table_adapter(vec![
+            (NodeId(0), root),
+            (NodeId(1), table),
+            (NodeId(2), r0),
+            (NodeId(3), r1),
+            (NodeId(4), r2),
+            (NodeId(10), make_cell(Role::ColumnHeader, "h_cat", None, None, None, None)),
+            (NodeId(11), make_cell(Role::ColumnHeader, "h_vals", None, None, None, Some(2))),
+            (NodeId(20), make_cell(Role::RowHeader, "r_group", None, None, Some(2), None)),
+            (NodeId(21), make_cell(Role::Cell, "v1", None, None, None, None)),
+            (NodeId(22), make_cell(Role::Cell, "v2", None, None, None, None)),
+            (NodeId(30), v3),
+            (NodeId(31), make_cell(Role::Cell, "v4", None, None, None, None)),
+            (NodeId(32), inner_btn),
+            (NodeId(50), outside_btn),
+            (NodeId(51), orphan_cell),
+        ]);
+
+        let v1_node = node_by_key(&adapter, "v1");
+        assert_eq!(
+            header_keys(&adapter, v1_node.table_cell_column_header_cells().unwrap()),
+            vec!["h_vals"]
+        );
+        assert_eq!(
+            header_keys(&adapter, v1_node.table_cell_row_header_cells().unwrap()),
+            vec!["r_group"]
+        );
+
+        // v3 has no explicit column_index, so it must skip col 0 occupied by r_group's row_span=2.
+        let v3_node = node_by_key(&adapter, "v3");
+        assert_eq!(
+            header_keys(&adapter, v3_node.table_cell_column_header_cells().unwrap()),
+            vec!["h_vals"]
+        );
+        assert_eq!(
+            header_keys(&adapter, v3_node.table_cell_row_header_cells().unwrap()),
+            vec!["r_group"]
+        );
+
+        // Non-table cells and cells outside any table return empty lists.
+        for key in ["inner_btn", "outside_btn", "orphan_cell"] {
+            let n = node_by_key(&adapter, key);
+            assert!(n.table_cell_column_header_cells().unwrap().is_empty(), "{key}");
+            assert!(n.table_cell_row_header_cells().unwrap().is_empty(), "{key}");
+        }
+        assert_eq!(node_by_key(&adapter, "orphan_cell").table_cell_table().unwrap(), None);
     }
 }

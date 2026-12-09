@@ -86,6 +86,9 @@ pub(super) struct Uploads {
     srgb: Option<(bool, bool, [u32; 2])>,
     /// `Staging::lost` as last seen by `prepare` and by `upload_images`.
     lost: (u64, u64),
+    /// `Atlas::resets` as last seen by `prepare`, so page resets invalidate layer render reuse
+    /// even when zero new glyphs upload on the same frame.
+    atlas_resets: u64,
     /// `(paint, patched, (ptr, len))` of the next live UI frame (`Renderer::next_instances`).
     next: Option<(u64, Option<Vec<u32>>, (usize, usize))>,
     /// The last `prepare` wrote only a loop-only frame's slots.
@@ -111,7 +114,7 @@ pub(super) struct Uploads {
 impl Default for Uploads {
     fn default() -> Uploads {
         static UPLOADS_GAUGE: procwatch::Gauge = procwatch::Gauge::heap("rune.render.uploads");
-        Uploads { staging: None, frame_writes: None, baseline: Baseline::Empty, batched: false, has_layers: false, viewport: AtomicU64::new(u64::MAX), srgb: None, lost: (0, 0), next: None, patched: false, atlas_rect: Vec::new(), lists: Vec::new(), promoted: Vec::new(), occlusion: occlude::Occlusion::default(), glyph_pack: draw::GlyphPackRecorder::default(), gauge: procwatch::Lease::empty(&UPLOADS_GAUGE),
+        Uploads { staging: None, frame_writes: None, baseline: Baseline::Empty, batched: false, has_layers: false, viewport: AtomicU64::new(u64::MAX), srgb: None, lost: (0, 0), atlas_resets: 0, next: None, patched: false, atlas_rect: Vec::new(), lists: Vec::new(), promoted: Vec::new(), occlusion: occlude::Occlusion::default(), glyph_pack: draw::GlyphPackRecorder::default(), gauge: procwatch::Lease::empty(&UPLOADS_GAUGE),
             #[cfg(test)] globals_writes: 0, #[cfg(test)] batch_runs: 0 }
     }
 }
@@ -575,7 +578,7 @@ impl Renderer {
     fn prepare_inner(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, atlas: &mut Atlas,
         instances: &[Instance], viewport: (u32, u32), byte_source: bool, is_ui: bool, retain_cpu: bool) -> bool {
         // The pinned pipelines (`variant::start_pinned`): asked for at the first prepare, taken once their thread has them.
-        if self.pinned.is_none() && self.pinned_building.is_none() { self.start_pinned(device); }
+        if self.pinned.is_none() && !self.pinned_building.is_building() { self.start_pinned(device); }
         self.take_pinned();
         self.poll_effect_warm();
         #[cfg(feature = "frame-profile")]
@@ -598,6 +601,10 @@ impl Renderer {
             crate::frame::stage::StageGuard::default()
         };
         let bindings_before = self.layers.binding_generation();
+        let atlas_reset = self.uploads.atlas_resets != atlas.resets();
+        if atlas_reset {
+            self.uploads.atlas_resets = atlas.resets();
+        }
         let mut atlas_mutated = false;
         // The Windfoil shader, built the first time text draws from outlines (render/variant.rs),
         // fills atlas pages on the GPU, so the pages are made again as ones it can draw into.
@@ -658,7 +665,7 @@ impl Renderer {
         if glyph_dropped_or_replaced { self.layers.prune_stale_glyph_bindings(); }
         let outlines_mutated = self.upload_outlines(device, &staging, atlas);
         let fills_mutated = self.fill_atlas(device, queue, &staging, atlas);
-        if atlas_mutated || atlas_changed || outlines_mutated || fills_mutated {
+        if atlas_mutated || atlas_changed || atlas_reset || outlines_mutated || fills_mutated {
             self.layers.bump_atlas_content_gen();
         }
         Self::release_cpu_outlines(atlas, retain_cpu);

@@ -12,6 +12,9 @@ mod macos;
 #[cfg(any(macos_platform, test))]
 pub(crate) mod macos_ime;
 #[cfg(all(test, not(macos_platform)))]
+#[path = "macos/fullscreen_hide.rs"]
+mod macos_fullscreen_hide_tests;
+#[cfg(all(test, not(macos_platform)))]
 #[path = "macos/swipe.rs"]
 mod macos_swipe_tests;
 #[cfg(orbital_platform)]

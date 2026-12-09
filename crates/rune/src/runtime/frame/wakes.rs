@@ -70,6 +70,9 @@ impl RuntimeCore {
             if scale_changed {
                 self.motion.clear_flights();
                 self.commit.step_feedback(layout_read::FeedbackEvent::Reopened);
+                if self.env.scale > 0.0 {
+                    self.purge_stale_scale_masks();
+                }
             }
             self.viewport = viewport;
             self.env.scale = scale;
@@ -77,6 +80,21 @@ impl RuntimeCore {
             self.commit.relayout = true;
         }
         changed
+    }
+
+    /// Purges stale-scale glyph/icon masks and quad caches when `env.scale` changes (display DPI
+    /// move or [`Cx::zoom`]), preserving GPU sparse backing on live GPU windows so new-scale
+    /// glyphs pack cleanly onto page 0 without allocating flat CPU page shadows.
+    fn purge_stale_scale_masks(&mut self) {
+        self.paint.fast.invalidate_idle();
+        self.paint.text_quads.clear();
+        self.paint.gradient_glyphs.clear();
+        if self.text.has_masks() {
+            self.text.release_masks_keeping_backing();
+        } else {
+            self.text.atlas.resident_caches.clear();
+            self.text.atlas.resident_cache_tiles.clear();
+        }
     }
 
     /// Queue a native focus transition. Repeated notifications do not repeat the callback.
@@ -274,6 +292,7 @@ impl RuntimeCore {
         next_frame_wake.into_iter()
             .chain(self.pointer.touch_hold_deadline())
             .chain(self.pointer.mouse_long_press_deadline())
+            .chain(self.pointer.gesture_arena_deadline())
             .chain(self.pointer.help_wake_deadline(self.clock))
             .chain(self.pointer.press_repeat_deadline())
             .chain(self.kbd.keymap.pending_deadline())

@@ -1,0 +1,198 @@
+//! Base-stream synchronization and capture-order splice helpers for [`PresentBridge`], keeping
+//! `base_instances`, `base_marks`, `contents[*].z_slot`, `spliced_captures`, `shifts`, and
+//! `base_*_offsets` bit-exact when idle-layer fast paths (`loop_step`, `shape_patch`, and
+//! `DotCycle` CA fallback) mutate `RuntimeCore::instances` in place.
+
+use rune_paint::Instance;
+
+use super::{CapturedLayer, PresentBridge};
+use crate::composite::CompositeShift;
+
+impl PresentBridge {
+    /// Returns `true` when this bridge has been manually driven outside `El::retained_layer`.
+    #[inline]
+    pub fn is_manual_active(&self) -> bool {
+        self.manual_active
+    }
+
+    /// Number of eligible retained layers already captured during the current `build()`.
+    #[inline]
+    pub fn eligible_capture_count(&self) -> usize {
+        self.frame_captures
+            .iter()
+            .filter(|c| matches!(c, CapturedLayer::Eligible { .. }))
+            .count()
+    }
+
+    /// Maps a base-stream index recorded after `retained_slot` eligible retained captures into its
+    /// composited `RuntimeCore::instances` index, keeping earlier captures behind it and later
+    /// captures in front of it even on equal `z_slot`.
+    #[inline]
+    pub fn composited_offset_for_capture(&self, base_index: usize, retained_slot: usize) -> usize {
+        let mut add = 0usize;
+        for &(z_slot, content_idx, _, inserted) in &self.spliced_captures {
+            if z_slot < base_index || (z_slot == base_index && content_idx < retained_slot) {
+                add = add.saturating_add(inserted);
+            } else if z_slot > base_index {
+                break;
+            }
+        }
+        base_index.saturating_add(add)
+    }
+
+    /// Mirrors in-place mutations made to composited `instances` at `patched` back into
+    /// `base_instances`. Returns `false` and invalidates `has_base_stream` if any index fell
+    /// inside a retained splice or out of bounds.
+    pub fn sync_base_instances_from_composited(
+        &mut self,
+        composited: &[Instance],
+        patched: &[u32],
+    ) -> bool {
+        if !self.has_base_stream || patched.is_empty() {
+            return true;
+        }
+        for &comp_idx in patched {
+            let c = comp_idx as usize;
+            let Some(b) = self.shifts.base_index_for(c) else {
+                self.has_base_stream = false;
+                return false;
+            };
+            if let (Some(src), Some(dst)) = (composited.get(c), self.base_instances.get_mut(b)) {
+                *dst = *src;
+            } else {
+                self.has_base_stream = false;
+                return false;
+            }
+        }
+        true
+    }
+
+    /// Mirrors a base-stream leaf splice (`base_start..base_end` -> `new_slice`) into
+    /// `base_instances`, `base_marks`, and all base-coordinate slot offsets.
+    pub fn splice_base_instances(
+        &mut self,
+        base_start: usize,
+        base_end: usize,
+        new_slice: &[Instance],
+        mark: Option<u32>,
+    ) {
+        if !self.has_base_stream || base_start > base_end || base_end > self.base_instances.len() {
+            return;
+        }
+        let delta = new_slice.len() as isize - (base_end - base_start) as isize;
+        if delta == 0 {
+            self.base_instances[base_start..base_end].copy_from_slice(new_slice);
+            if let (Some(m), Some(base_marks)) = (mark, self.base_marks.as_mut())
+                && base_end <= base_marks.len()
+            {
+                base_marks[base_start..base_end].fill(m);
+            }
+            return;
+        }
+        self.base_instances
+            .splice(base_start..base_end, new_slice.iter().copied());
+        if let (Some(m), Some(base_marks)) = (mark, self.base_marks.as_mut())
+            && base_end <= base_marks.len()
+        {
+            base_marks.splice(
+                base_start..base_end,
+                core::iter::repeat_n(m, new_slice.len()),
+            );
+        }
+        let shift_usize = |v: &mut usize| {
+            if *v >= base_end {
+                *v = (*v as isize + delta) as usize;
+            }
+        };
+        let shift_u32 = |v: &mut u32| {
+            if *v as usize >= base_end {
+                *v = (*v as isize + delta) as u32;
+            }
+        };
+        for c in &mut self.contents {
+            shift_usize(&mut c.z_slot);
+        }
+        for (z_slot, _, _, _) in &mut self.spliced_captures {
+            shift_usize(z_slot);
+        }
+        for e in &mut self.shifts.entries {
+            shift_usize(&mut e.z_slot);
+        }
+        for off in &mut self.base_surface_offsets {
+            shift_u32(off);
+        }
+        for off in &mut self.base_shader_offsets {
+            shift_u32(off);
+        }
+        for off in &mut self.base_mask_offsets {
+            shift_u32(off);
+        }
+        self.update_gauge();
+    }
+
+    /// Mirrors a late zero-length base-stream insertion at `(base_at, retained_slot)` (such as a
+    /// `DotCycle` CA fallback) into `base_instances`, `base_marks`, `contents[*].z_slot`, and
+    /// `shifts`.
+    pub fn insert_base_instances_at_capture(
+        &mut self,
+        base_at: usize,
+        retained_slot: usize,
+        new_slice: &[Instance],
+        mark: Option<u32>,
+    ) {
+        let count = new_slice.len();
+        if !self.has_base_stream || count == 0 || base_at > self.base_instances.len() {
+            return;
+        }
+        self.base_instances
+            .splice(base_at..base_at, new_slice.iter().copied());
+        if let (Some(m), Some(base_marks)) = (mark, self.base_marks.as_mut()) {
+            if base_marks.len() < base_at {
+                base_marks.resize(base_at, 0);
+            }
+            base_marks.splice(base_at..base_at, core::iter::repeat_n(m, count));
+        }
+        for (idx, c) in self.contents.iter_mut().enumerate() {
+            if c.z_slot > base_at || (c.z_slot == base_at && idx >= retained_slot) {
+                c.z_slot = c.z_slot.saturating_add(count);
+            }
+        }
+        for (z_slot, content_idx, _, _) in &mut self.spliced_captures {
+            if *z_slot > base_at || (*z_slot == base_at && *content_idx >= retained_slot) {
+                *z_slot = z_slot.saturating_add(count);
+            }
+        }
+        self.shifts.clear();
+        for &(z_slot, _, surface_slot, inserted) in &self.spliced_captures {
+            if let Some(last) = self.shifts.entries.last_mut()
+                && last.z_slot == z_slot
+                && last.surface_slot == surface_slot
+            {
+                last.inserted = last.inserted.saturating_add(inserted);
+            } else {
+                self.shifts.entries.push(CompositeShift {
+                    z_slot,
+                    surface_slot,
+                    inserted,
+                });
+            }
+        }
+        let add = count as u32;
+        for off in &mut self.base_surface_offsets {
+            if *off as usize >= base_at {
+                *off = off.saturating_add(add);
+            }
+        }
+        for off in &mut self.base_shader_offsets {
+            if *off as usize >= base_at {
+                *off = off.saturating_add(add);
+            }
+        }
+        for off in &mut self.base_mask_offsets {
+            if *off as usize >= base_at {
+                *off = off.saturating_add(add);
+            }
+        }
+        self.update_gauge();
+    }
+}

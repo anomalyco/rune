@@ -92,6 +92,7 @@ impl RuntimeCore {
             | Action::Focus(p, ..)
             | Action::FieldMenu(p, ..)
             | Action::A11y(p, _) => self.path_local_only(p),
+            Action::GestureArena(ev) => self.path_local_only(&ev.path),
             Action::HandleDrag(..) => self.focused_input_local_only(),
             _ => false,
         }
@@ -192,6 +193,7 @@ impl Action {
             | Action::WheelRepost(_)
             | Action::Gesture(..)
             | Action::Touch(..)
+            | Action::GestureArena(..)
             | Action::Ime(_)
             | Action::FinishIme { reset_ime: false }
             | Action::KeyboardEdit { .. }
@@ -352,6 +354,7 @@ pub(in crate::runtime) fn live_only_handler(action: &Action) -> Option<&'static 
         Action::Gesture(_, gesture_dispatch::Gesture::SmartMagnify(..)) => "on_smart_magnify",
         Action::Gesture(_, gesture_dispatch::Gesture::Button { .. }) => "on_button",
         Action::Touch(..) => "on_touch",
+        Action::GestureArena(..) => "on_gesture_arena",
         Action::A11y(_, crate::a11y::actions::A11yAct::Delegate { .. }) => "on_a11y_action",
         Action::A11y(_, crate::a11y::actions::A11yAct::CustomAction(_)) => "a11y_action",
         Action::AppDrag(app_drag::AppDragAction::HoverMove { .. } | app_drag::AppDragAction::HoverLeave) => "on_payload_hover",
@@ -368,6 +371,7 @@ pub(in crate::runtime) fn action_path(action: &Action) -> Option<&str> {
         Action::Wheel { chain, .. } => chain.as_deref().and_then(|c| c.first()).map(String::as_str),
         Action::Gesture(chain, _) => chain.first().map(String::as_str),
         Action::Touch(ev) => ev.path(),
+        Action::GestureArena(ev) => Some(&ev.path),
         _ => None,
     }
 }
@@ -411,7 +415,7 @@ pub(super) fn handler_name(action: &Action) -> &'static str {
         | Action::AnyPress(..) | Action::Link(..) | Action::LinkSecondary(..) | Action::LinkHover(..)
         | Action::SecondaryPress(..) | Action::Drag(..) | Action::DragRepeat(..) | Action::DragStart(_)
         | Action::DragEnd(..) | Action::LongPress(..) | Action::LongPressDrag(..) | Action::EdgeDrag(..) | Action::Key { .. } | Action::KeyUp(_) | Action::Keymap(_)
-        | Action::Wheel { .. } | Action::WheelRepost(_) | Action::Gesture(..) | Action::Touch(..) => "a handler",
+        | Action::Wheel { .. } | Action::WheelRepost(_) | Action::Gesture(..) | Action::Touch(..) | Action::GestureArena(..) => "a handler",
     })
 }
 
