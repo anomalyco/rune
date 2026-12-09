@@ -609,8 +609,9 @@ impl Renderer {
     #[cfg(target_os = "windows")]
     #[allow(unsafe_code)]
     pub(crate) fn clear_dx12_shader_cache(device: &wgpu::Device) -> usize {
-        // SAFETY: borrows the live DX12 HAL device only to clear its mutex-guarded shader cache;
-        // dropped COM blobs are released outside the mutex without touching device ownership.
+        // SAFETY: borrows the live DX12 HAL device for the duration of this call only;
+        // `clear_shader_cache` swaps out its mutex-guarded map and drops COM blobs outside the lock
+        // without invalidating `wgpu`'s device state, pipelines, or ownership invariants.
         unsafe { device.as_hal::<wgpu::hal::api::Dx12>() }
             .map_or(0, |hal| hal.clear_shader_cache())
     }

@@ -944,6 +944,7 @@ mod damage_tests {
             );
             assert_eq!(host.tick(), Err("not armed"));
             assert_eq!(host.toggle_caret(), Ok(KeptDraw::Whole));
+            assert_eq!(host.toggle_caret(), Ok(KeptDraw::Whole));
             assert_eq!(host.toggle_caret(), Ok(KeptDraw::Partial));
 
             // Simulate a mid-frame panic caught by Android `jni_guard`: prepare() arms and sets `pending`, skipping finish().

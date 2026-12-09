@@ -417,8 +417,8 @@ fn arm_loop_replans_rotating_glyph_inside_open_opacity_layer() {
     ];
 
     // Frames 0..2: prime then establish kept frame and held instances for paint 1.
-    renderer.next_instances(1, None, &instances);
     for _ in 0..2 {
+        renderer.next_instances(1, None, &instances);
         renderer.arm_damage(device, queue, &[[0, 0, size.0, size.1]], clear, size, OFFSCREEN_FORMAT, true);
         renderer.prepare(device, queue, &mut text.atlas, &instances, size);
         let mut enc = device.create_command_encoder(&Default::default());

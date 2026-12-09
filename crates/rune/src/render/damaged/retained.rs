@@ -245,7 +245,7 @@ impl RetainedState {
     }
 
     #[inline]
-    #[cfg(all(test, not(target_arch = "wasm32")))]
+    #[cfg(test)]
     pub(super) fn is_allocated(&self) -> bool {
         matches!(self, Self::Behind(_) | Self::Current(_))
     }

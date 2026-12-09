@@ -597,8 +597,10 @@ fn gpu_arm_loop_keeps_partial_with_disjoint_blur_and_turned_layer_and_aborts_on_
     insts.push(rect_inst([260.0, 80.0, 20.0, 20.0], [1.0, 0.0, 0.0, 1.0]));
 
     // Prime then seed held instances and retained frame with the disjoint indicator rect.
-    renderer.next_instances(1, None, &insts);
-    for _ in 0..2 { assert_eq!(render_armed_scene(&gpu, &mut renderer, atlas, &insts, Some(&[[258, 78, 24, 24]]), clear, size).1, Ok(KeptDraw::Whole)); }
+    for _ in 0..2 {
+        renderer.next_instances(1, None, &insts);
+        assert_eq!(render_armed_scene(&gpu, &mut renderer, atlas, &insts, Some(&[[258, 78, 24, 24]]), clear, size).1, Ok(KeptDraw::Whole));
+    }
 
     // Patch the disjoint indicator via arm_loop -> keeps partial damage and leaves layers untouched.
     insts[indicator_idx as usize].fill = [0.0, 1.0, 0.3, 1.0];
@@ -787,8 +789,10 @@ fn gpu_rejected_arm_loop_fallback_replans_layers_and_clears_loop_units() {
     let mid_dirty = [[98u32, 118, 28, 28]];
 
     // Frames 1..2: prime then seed kept frame and held instances.
-    renderer.next_instances(1, None, &insts);
-    for _ in 0..2 { assert_eq!(render_armed_scene(&gpu, &mut renderer, atlas, &insts, Some(&mid_dirty), clear, size).1, Ok(KeptDraw::Whole)); }
+    for _ in 0..2 {
+        renderer.next_instances(1, None, &insts);
+        assert_eq!(render_armed_scene(&gpu, &mut renderer, atlas, &insts, Some(&mid_dirty), clear, size).1, Ok(KeptDraw::Whole));
+    }
 
     // Frame 2: valid arm_loop on disjoint middle swatch populates cached `loop_units`.
     insts[mid_idx as usize].fill = [0.1, 0.9, 0.5, 1.0];
@@ -940,8 +944,10 @@ fn gpu_partial_damage_caret_painter_order_within_backdrop_blur_reach() {
         let mut r = Renderer::new(&gpu.device, OFFSCREEN_FORMAT);
         let mut insts = scene_after(white, false);
         let caret_idx = 5u32;
-        r.next_instances(1, None, &insts);
-        for _ in 0..2 { assert_eq!(render_armed_scene(&gpu, &mut r, atlas, &insts, Some(&caret_dirty), clear, size).1, Ok(KeptDraw::Whole)); }
+        for _ in 0..2 {
+            r.next_instances(1, None, &insts);
+            assert_eq!(render_armed_scene(&gpu, &mut r, atlas, &insts, Some(&caret_dirty), clear, size).1, Ok(KeptDraw::Whole));
+        }
         insts[caret_idx as usize].fill = dim;
         assert!(r.arm_loop(&gpu.device, &gpu.queue, 1, &insts, &[caret_idx], clear, size, OFFSCREEN_FORMAT, true).is_ok());
         r.next_instances(1, Some(vec![caret_idx]), &insts);

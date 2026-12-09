@@ -1,6 +1,10 @@
 use super::*;
+use crate::render::OFFSCREEN_FORMAT;
+#[cfg(not(target_arch = "wasm32"))]
 use crate::render::damaged::{KeptDraw, lock};
-use crate::render::{Gpu, OFFSCREEN_FORMAT, Renderer};
+#[cfg(not(target_arch = "wasm32"))]
+use crate::render::{Gpu, Renderer};
+#[cfg(not(target_arch = "wasm32"))]
 use crate::{Color, Cx, El, Env, Runtime, el};
 
 fn spec(size: (u32, u32), format: wgpu::TextureFormat, needs_blit: bool) -> RetainedSpec {
@@ -158,7 +162,7 @@ fn give_back_clears_dx12_hal_shader_cache_while_keeping_pipelines_valid() {
         bind_group_layouts: &[],
         immediate_size: 0,
     });
-    let _pipeline = gpu.device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+    let pipeline = gpu.device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
         label: Some("dx12-shader-cache-test-pso"),
         layout: Some(&layout),
         vertex: wgpu::VertexState { module: &module, entry_point: Some("vs"), compilation_options: Default::default(), buffers: &[] },
@@ -186,6 +190,39 @@ fn give_back_clears_dx12_hal_shader_cache_while_keeping_pipelines_valid() {
         0,
         "give_back must have already drained wgpu-hal's DX12 shader_cache",
     );
+
+    // Pre-eviction compiled pipeline remains valid and draws cleanly after cache eviction.
+    let rt_tex = gpu.device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("dx12-shader-cache-post-evict-rt"),
+        size: wgpu::Extent3d { width: 4, height: 4, depth_or_array_layers: 1 },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: OFFSCREEN_FORMAT,
+        usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+        view_formats: &[],
+    });
+    let rt_view = rt_tex.create_view(&Default::default());
+    let mut enc = gpu.device.create_command_encoder(&Default::default());
+    {
+        let mut pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some("dx12-shader-cache-post-evict"),
+            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                view: &rt_view,
+                depth_slice: None,
+                resolve_target: None,
+                ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color::BLACK), store: wgpu::StoreOp::Store },
+            })],
+            depth_stencil_attachment: None,
+            timestamp_writes: None,
+            occlusion_query_set: None,
+            multiview_mask: None,
+        });
+        pass.set_pipeline(&pipeline);
+        pass.draw(0..3, 0..1);
+    }
+    gpu.queue.submit([enc.finish()]);
+    gpu.device.poll(wgpu::PollType::wait_indefinitely()).expect("post-eviction draw");
 
     // Compiling a fresh WGSL shader repopulates the cache, and direct clear drains >= 2 entries (vs + fs).
     let module2 = gpu.device.create_shader_module(wgpu::ShaderModuleDescriptor {
