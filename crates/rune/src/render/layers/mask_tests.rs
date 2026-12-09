@@ -10,8 +10,7 @@ use crate::render::{
     Gpu, Instance, KIND_LAYER, OFFSCREEN_FORMAT, OFFSCREEN_FORMAT_LINEAR, Offscreen, Renderer,
     pack_u64_f32,
 };
-use crate::runtime::commit::memo_reuse::same_visual;
-use crate::runtime::types::Node;
+use crate::runtime::{Node, same_visual};
 use crate::{Color, Cx, Direction, El, Env, Runtime, el};
 
 fn srgb_color(r: f32, g: f32, b: f32) -> Color {

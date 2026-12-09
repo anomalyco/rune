@@ -492,8 +492,14 @@ impl Renderer {
         target: &Target,
         mask_idx: usize,
     ) {
-        let cache = self.layers.mask.as_ref().expect("prepared linear mask layer composite cache");
-        let pipeline = cache.get(format, blend).expect("prepared linear mask layer composite pipeline");
+        let Some(cache) = self.layers.mask.as_ref() else {
+            debug_assert!(false, "prepared linear mask layer composite cache");
+            return;
+        };
+        let Some(pipeline) = cache.get(format, blend) else {
+            debug_assert!(false, "prepared linear mask layer composite pipeline");
+            return;
+        };
         pass.set_pipeline(pipeline);
         pass.set_bind_group(0, &target.composite, &[]);
         pass.set_bind_group(1, &cache.bind_group, &[cache.dynamic_offset(mask_idx)]);

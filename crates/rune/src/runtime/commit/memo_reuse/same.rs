@@ -101,7 +101,7 @@ fn same_visual_cold(a: &crate::el::VisualCold, b: &crate::el::VisualCold) -> boo
         && a.blur == *blur && a.rotate == *rotate && a.slant == *slant && opt_box_eq(&a.affine, affine) && opt_box_eq(&a.mask, mask) && a.mark == *mark && a.mirror_rtl == *mirror_rtl && a.paint_order == *paint_order && a.screen_units == *screen_units
 }
 
-pub(in crate::runtime) fn same_visual(a: &Visual, b: &Visual) -> bool {
+pub(crate) fn same_visual(a: &Visual, b: &Visual) -> bool {
     let Visual { fill, radius, opacity, box_paint, cold } = b;
     a.fill == *fill && a.radius.to_bits() == radius.to_bits() && a.opacity == *opacity
         && (crate::cold::Cold::ptr_eq(&a.box_paint, box_paint) || *a.box_paint == **box_paint)
