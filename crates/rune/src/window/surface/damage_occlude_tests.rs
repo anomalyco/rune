@@ -222,3 +222,103 @@ fn suffix_occlusion_bails_safely_on_translucent_blur_effect_open_layer_and_inpla
     let inplace_atlas = GlyphAtlas { resets: 0, rasterized: 0, dirty_rows: true, pending_fills: false };
     assert!(matches!(dmg.plan_with(Some(&oa), &ob, size, clear, 1, inplace_atlas, true, false), Plan::All(_)));
 }
+
+#[test]
+fn middle_backdrop_blur_overlapping_occluded_change_disables_suffix_subtraction() {
+    let size = (1220u32, 2712u32);
+    let opaque_sheet = rounded_rect(0.0, 760.0, 1220.0, 1952.0, [28.8, 28.8, 0.0, 0.0], [0.12, 0.13, 0.16, 1.0]);
+    // Unchanged `Kind::BackdropBlur` sitting above the sheet edge (`y = 660..780`) whose `+3σ = 60 px`
+    // halo reaches down to `y = 840`, overlapping the changed node at `y = 800..900` behind the sheet.
+    let mid_blur = Instance {
+        rect: [180.0, 660.0, 240.0, 120.0],
+        params: [20.0, KIND_BACKDROP_BLUR, 0.0, 1.0],
+        clip: NO_CLIP,
+        ..Instance::zeroed()
+    };
+    let build = |fill: [f32; 4]| {
+        vec![
+            rect(200.0, 800.0, 200.0, 100.0, fill),
+            mid_blur,
+            rect(600.0, 900.0, 100.0, 100.0, fill),
+            opaque_sheet,
+            glyph(100.0, 1000.0, 1.0),
+        ]
+    };
+    let frame_a = build([0.2, 0.3, 0.4, 1.0]);
+    let frame_b = build([0.8, 0.2, 0.1, 1.0]);
+
+    let mut s_fast = Scratch::default();
+    let mut s_gen = Scratch::default();
+    let fast = changed(&frame_a, &frame_b, size, &mut s_fast);
+    let general = changed_general(&frame_a, &frame_b, size, &mut s_gen);
+    assert_eq!(fast, general);
+    let Area::Rects(rects) = fast else {
+        panic!("expected Area::Rects without suffix subtraction, got {fast:?}");
+    };
+    assert!(
+        rects.iter().any(|&r| r[0] <= 200 && r[1] <= 800 && r[2] >= 400 && r[3] >= 900),
+        "middle BackdropBlur must prevent suffix occluder from subtracting behind-sheet dirty rect: {rects:?}",
+    );
+}
+
+#[test]
+fn non_in_place_middle_and_prefix_open_layers_disable_suffix_subtraction() {
+    let size = (1220u32, 2712u32);
+    let opaque_sheet = rounded_rect(0.0, 760.0, 1220.0, 1952.0, [28.8, 28.8, 0.0, 0.0], [0.12, 0.13, 0.16, 1.0]);
+
+    // 1. Blurred `Kind::Layer` opened and closed inside the changed middle slice behind the static sheet.
+    let blurred_layer = Instance::begin_layer(
+        [180.0, 720.0, 260.0, 200.0],
+        NO_CLIP,
+        LayerSpec { blur: 24.0, ..Default::default() },
+    );
+    let build_mid = |fill: [f32; 4]| {
+        vec![
+            rect(100.0, 900.0, 80.0, 80.0, fill),
+            blurred_layer,
+            rect(220.0, 810.0, 160.0, 80.0, fill),
+            Instance::end_layer(),
+            rect(700.0, 950.0, 80.0, 80.0, fill),
+            opaque_sheet,
+            glyph(100.0, 1000.0, 1.0),
+        ]
+    };
+    let (ma, mb) = (build_mid([0.2, 0.4, 0.6, 1.0]), build_mid([0.9, 0.3, 0.2, 1.0]));
+    let mut s_fast = Scratch::default();
+    let mut s_gen = Scratch::default();
+    let fast_mid = changed(&ma, &mb, size, &mut s_fast);
+    let gen_mid = changed_general(&ma, &mb, size, &mut s_gen);
+    assert_eq!(fast_mid, gen_mid);
+    let Area::Rects(mid_rects) = fast_mid else {
+        panic!("expected Area::Rects without suffix subtraction for blurred middle layer, got {fast_mid:?}");
+    };
+    assert!(
+        mid_rects.iter().any(|&r| r[0] <= 220 && r[1] <= 810 && r[2] >= 380 && r[3] >= 890),
+        "blurred middle layer must prevent suffix occluder subtraction: {mid_rects:?}",
+    );
+
+    // 2. Rotated `Kind::Layer` opened in the unchanged prefix, open across `start`, and closed in the middle slice.
+    let rotated_layer = Instance::begin_layer([180.0, 720.0, 260.0, 200.0], NO_CLIP, LayerSpec::default())
+        .turned(0.6, [310.0, 820.0]);
+    let build_prefix = |fill: [f32; 4]| {
+        vec![
+            rotated_layer,
+            rect(220.0, 810.0, 160.0, 80.0, fill),
+            Instance::end_layer(),
+            rect(700.0, 950.0, 80.0, 80.0, fill),
+            opaque_sheet,
+            glyph(100.0, 1000.0, 1.0),
+        ]
+    };
+    let (pa, pb) = (build_prefix([0.2, 0.4, 0.6, 1.0]), build_prefix([0.9, 0.3, 0.2, 1.0]));
+    let fast_prefix = changed(&pa, &pb, size, &mut s_fast);
+    let gen_prefix = changed_general(&pa, &pb, size, &mut s_gen);
+    assert_eq!(fast_prefix, gen_prefix);
+    let Area::Rects(prefix_rects) = fast_prefix else {
+        panic!("expected Area::Rects without suffix subtraction for prefix-open rotated layer, got {fast_prefix:?}");
+    };
+    assert!(
+        prefix_rects.iter().any(|&r| r[0] <= 220 && r[1] <= 810 && r[2] >= 380 && r[3] >= 890),
+        "prefix-open rotated layer must prevent suffix occluder subtraction: {prefix_rects:?}",
+    );
+}

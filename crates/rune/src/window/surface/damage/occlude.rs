@@ -9,21 +9,60 @@
 
 use crate::render::{Instance, Kind, occluder_opaque_box_max_area};
 
-use super::diff::{area_u64, join};
+use super::diff::{area_u64, join, layer_is_in_place};
 use super::RECTS;
 
 /// Maximum distinct suffix opaque occluders tracked per frame.
 pub(super) const MAX_SUFFIX_OCCLUDERS: usize = 8;
 
-/// Returns the layer nesting depth after scanning `slice` starting from `depth`, or `None` if a
-/// `Kind::LayerEnd` underflows depth zero.
 #[inline]
-fn layer_depth_after(slice: &[Instance], mut depth: usize) -> Option<usize> {
+fn is_safe_layer(inst: &Instance) -> bool {
+    layer_is_in_place(inst) && !inst.clip.iter().any(|v| v.is_nan())
+}
+
+/// Returns the layer nesting depth after scanning the shared `prefix` (`old_full[..start]`), or
+/// `None` if a `Kind::LayerEnd` underflows depth zero or a non-in-place / NaN-clip `Kind::Layer`
+/// remains open across `start`.
+#[inline]
+fn prefix_layer_depth(prefix: &[Instance]) -> Option<usize> {
+    let mut depth = 0usize;
+    let mut unsafe_depth: Option<usize> = None;
+    for inst in prefix {
+        match inst.kind() {
+            Some(Kind::Layer) => {
+                if unsafe_depth.is_none() && !is_safe_layer(inst) {
+                    unsafe_depth = Some(depth);
+                }
+                depth = depth.checked_add(1)?;
+            }
+            Some(Kind::LayerEnd) => {
+                depth = depth.checked_sub(1)?;
+                if unsafe_depth == Some(depth) {
+                    unsafe_depth = None;
+                }
+            }
+            _ => {}
+        }
+    }
+    unsafe_depth.is_none().then_some(depth)
+}
+
+/// Returns the layer nesting depth after scanning a differing middle slice starting from `depth`,
+/// or `None` if it contains `Kind::BackdropBlur`, `Kind::Effect`, an unrecognised kind, a
+/// non-in-place / NaN-clip `Kind::Layer`, or an underflowing `Kind::LayerEnd`.
+#[inline]
+fn middle_layer_depth(slice: &[Instance], mut depth: usize) -> Option<usize> {
     for inst in slice {
         match inst.kind() {
-            Some(Kind::Layer) => depth = depth.checked_add(1)?,
+            Some(Kind::Layer) => {
+                if !is_safe_layer(inst) {
+                    return None;
+                }
+                depth = depth.checked_add(1)?;
+            }
             Some(Kind::LayerEnd) => depth = depth.checked_sub(1)?,
-            _ => {}
+            Some(Kind::BackdropBlur | Kind::Effect) | None => return None,
+            Some(_) => {}
         }
     }
     Some(depth)
@@ -55,9 +94,10 @@ fn push_occluder(out: &mut Vec<[u32; 4]>, rect: [u32; 4]) {
 /// `new_full[new_full.len() - end..]` that unconditionally overwrite pixels drawn by earlier
 /// differing instances.
 ///
-/// Clears `out` whenever `suffix` is empty, contains `Kind::Effect`, `Kind::BackdropBlur`, or an
-/// unrecognised kind, has unbalanced layers, or is not entered at top-level layer depth `0` in
-/// both `old_full` and `new_full`.
+/// Clears `out` whenever `suffix` is empty, either middle slice or `suffix` contains
+/// `Kind::Effect`, `Kind::BackdropBlur`, an unrecognised kind, or a non-in-place `Kind::Layer`,
+/// a non-in-place `Kind::Layer` stays open across `start`, layers are unbalanced, or `suffix` is
+/// not entered at top-level layer depth `0` in both `old_full` and `new_full`.
 pub(super) fn collect_suffix_occluders(
     old_full: &[Instance],
     new_full: &[Instance],
@@ -74,7 +114,13 @@ pub(super) fn collect_suffix_occluders(
     let mut depth = 0usize;
     for inst in suffix {
         match inst.kind() {
-            Some(Kind::Layer) => depth += 1,
+            Some(Kind::Layer) => {
+                if !is_safe_layer(inst) {
+                    out.clear();
+                    return;
+                }
+                depth += 1;
+            }
             Some(Kind::LayerEnd) => {
                 if depth == 0 {
                     out.clear();
@@ -104,12 +150,12 @@ pub(super) fn collect_suffix_occluders(
         out.clear();
         return;
     }
-    let Some(prefix_depth) = layer_depth_after(&old_full[..start], 0) else {
+    let Some(prefix_depth) = prefix_layer_depth(&old_full[..start]) else {
         out.clear();
         return;
     };
-    if layer_depth_after(&old_full[start..old_full.len() - end], prefix_depth) != Some(0)
-        || layer_depth_after(&new_full[start..new_full.len() - end], prefix_depth) != Some(0)
+    if middle_layer_depth(&old_full[start..old_full.len() - end], prefix_depth) != Some(0)
+        || middle_layer_depth(&new_full[start..new_full.len() - end], prefix_depth) != Some(0)
     {
         out.clear();
     }
