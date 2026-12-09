@@ -252,3 +252,41 @@ fn runtime_virtual_rows_rekey_preserves_anchor_and_measured_heights_on_version_b
     assert!((after.rect[1] - visible_top).abs() < 0.5, "anchor shifted from {visible_top} to {}", after.rect[1]);
     assert_eq!(rt.commit.virtuals()["scroll/rows"].height(&visible_key), 32.0);
 }
+
+#[test]
+fn mounts_quietly_gates_existing_unmounted_rows_on_replaced_view() {
+    let mut v = VirtualList { viewport: 400.0, ..Default::default() };
+    v.set_estimate(60.0);
+    v.set_keys_deduping((0..60).map(|i| format!("r{i}")).collect(), 1, None, false);
+    v.select(0.0, true, None);
+    assert_eq!(v.range, 28..60);
+    v.shown = v.range.clone().map(|i| v.keys[i].clone()).collect();
+    v.frame_begins();
+
+    // Shrinking a pinned list shifts older existing rows (r18..r27) out of pad_top into the
+    // mounted window without replacing the view: they must mount quietly at full height.
+    v.set_keys_deduping((0..50).map(|i| format!("r{i}")).collect(), 2, None, false);
+    assert!(!v.replaced_view(), "shrinking kept rows in the list");
+    v.select(0.0, true, None);
+    assert_eq!(v.range, 18..50);
+    assert!(v.mounts_quietly(18, 2), "existing row shifted out of pad_top must mount quietly");
+    assert!(v.entering.is_empty(), "quiet mount must not queue entering");
+
+    // Replacing every visible row (a filter from a scrolled viewport) still lets newly revealed
+    // existing rows fade in.
+    v.shown = v.range.clone().map(|i| v.keys[i].clone()).collect();
+    v.frame_begins();
+    v.set_keys_deduping(vec!["r0".into(), "r1".into()], 3, Some(2600.0), false);
+    assert!(v.replaced_view(), "filtering out all visible rows replaces the view");
+    v.select(0.0, false, None);
+    assert!(!v.mounts_quietly(0, 3), "view-replacing filter still fades in newly revealed existing rows");
+    assert!(v.entering.contains("r0"));
+
+    // Newly born rows still enter animated when the view is not replaced.
+    v.shown = v.range.clone().map(|i| v.keys[i].clone()).collect();
+    v.entering.clear();
+    v.frame_begins();
+    v.set_keys_deduping(vec!["r0".into(), "r1".into(), "r_new".into()], 4, None, false);
+    assert!(!v.replaced_view());
+    assert!(!v.mounts_quietly(2, 4), "newly born row still enters animated");
+}

@@ -706,3 +706,210 @@ fn virtual_rows_estimate_and_key_change_keeps_surviving_anchor_over_unmeasured_r
         y_of(&rt, "r301"),
     );
 }
+
+/// Removing rows, adding rows, or replacing tail rows in one animated commit inside a `GrowthSpec`
+/// stack under a pinned `stick_bottom` viewport keeps `offset` tracking `max` on every frame with
+/// no spurious `on_at_bottom(false)` report, for both plain keyed children and `virtual_rows`,
+/// while user wheel scroll-up still detaches cleanly.
+#[test]
+fn stick_bottom_stays_pinned_through_animated_shrink_for_plain_and_virtual_rows() {
+    use crate::el::{GrowthSpec, ScrollSpec};
+    struct State {
+        keys: Vec<String>,
+        virtual_rows: bool,
+        reports: Vec<bool>,
+    }
+    fn view(s: &State, _: &mut Cx<State>) -> El {
+        let rows = col().key("rows").w_full().growth(GrowthSpec::default());
+        let rows = if s.virtual_rows {
+            rows.virtual_rows(
+                s.keys.len(),
+                60.0,
+                |s: &State, i| std::borrow::Cow::Borrowed(s.keys[i].as_str()),
+                |_: &State, _| el().w_full().h(60.0),
+            )
+        } else {
+            rows.children(s.keys.iter().map(|k| el().key(k.clone()).w_full().h(60.0)))
+        };
+        col().w_full().h_full().child(
+            col()
+                .key("scroll")
+                .w_full()
+                .h(400.0)
+                .scroll(ScrollSpec { stick_bottom: true })
+                .on_at_bottom(|s: &mut State, at| s.reports.push(at))
+                .child(rows),
+        )
+    }
+
+    for virtual_rows in [false, true] {
+        let keys = (0..60).map(|i| format!("r{i}")).collect();
+        let mut rt = Runtime::new(
+            State { keys, virtual_rows, reports: Vec::new() },
+            view,
+            (300.0, 600.0),
+            Env::default(),
+        );
+        rt.frame(0.0);
+        while rt.frame(1.0 / 60.0) {}
+        assert_eq!(rt.scroll_offset_f64("scroll"), Some((0.0, 3200.0)), "virtual_rows={virtual_rows}");
+        assert_eq!(rt.scroll_max_f64("scroll"), Some((0.0, 3200.0)), "virtual_rows={virtual_rows}");
+        assert_eq!(rt.scroll_pinned("scroll"), Some(true), "virtual_rows={virtual_rows}");
+        rt.state.reports.clear();
+
+        // 1. Animated shrink removing the last 10 rows: offset tracks max monotonically to 2600.
+        rt.update(|s, _| s.keys.truncate(50));
+        let mut prev_max = 3200.0_f64;
+        for f in 0..90 {
+            rt.frame(1.0 / 60.0);
+            let (_, offset) = rt.scroll_offset_f64("scroll").unwrap();
+            let (_, max) = rt.scroll_max_f64("scroll").unwrap();
+            assert!(
+                (max - offset).abs() <= 0.5,
+                "virtual_rows={virtual_rows} shrink frame {f}: left bottom offset={offset} max={max}",
+            );
+            assert!(
+                max <= prev_max + 1e-4,
+                "virtual_rows={virtual_rows} shrink frame {f}: max rose from {prev_max} to {max}",
+            );
+            assert_eq!(rt.scroll_pinned("scroll"), Some(true), "virtual_rows={virtual_rows} shrink frame {f}");
+            prev_max = max;
+        }
+        assert!(
+            rt.state.reports.is_empty(),
+            "virtual_rows={virtual_rows} shrink fired on_at_bottom: {:?}",
+            rt.state.reports,
+        );
+        let (_, offset) = rt.scroll_offset_f64("scroll").unwrap();
+        let (_, max) = rt.scroll_max_f64("scroll").unwrap();
+        assert!(
+            (offset - 2600.0).abs() < 0.05 && (max - 2600.0).abs() < 0.05,
+            "virtual_rows={virtual_rows} shrink settled at offset={offset} max={max}",
+        );
+
+        // 2. Animated addition appending 5 new rows: stays pinned to 2900.
+        rt.update(|s, _| s.keys.extend((50..55).map(|i| format!("r{i}"))));
+        for f in 0..90 {
+            rt.frame(1.0 / 60.0);
+            let (_, offset) = rt.scroll_offset_f64("scroll").unwrap();
+            let (_, max) = rt.scroll_max_f64("scroll").unwrap();
+            assert!(
+                (max - offset).abs() <= 0.5,
+                "virtual_rows={virtual_rows} grow frame {f}: left bottom offset={offset} max={max}",
+            );
+            assert_eq!(rt.scroll_pinned("scroll"), Some(true), "virtual_rows={virtual_rows} grow frame {f}");
+        }
+        assert!(
+            rt.state.reports.is_empty(),
+            "virtual_rows={virtual_rows} grow fired on_at_bottom: {:?}",
+            rt.state.reports,
+        );
+        let (_, offset) = rt.scroll_offset_f64("scroll").unwrap();
+        let (_, max) = rt.scroll_max_f64("scroll").unwrap();
+        assert!(
+            (offset - 2900.0).abs() < 0.05 && (max - 2900.0).abs() < 0.05,
+            "virtual_rows={virtual_rows} grow settled at offset={offset} max={max}",
+        );
+
+        // 3. Simultaneous animated remove + add (remove 2 seen tail rows, add 4 new rows):
+        // closing rows hold for 0.15 s while new rows grow past the layout end, yet the pinned
+        // viewport tracks max and never reports on_at_bottom(false).
+        rt.update(|s, _| {
+            s.keys.truncate(53);
+            s.keys.extend((0..4).map(|i| format!("new{i}")));
+        });
+        for f in 0..90 {
+            rt.frame(1.0 / 60.0);
+            let (_, offset) = rt.scroll_offset_f64("scroll").unwrap();
+            let (_, max) = rt.scroll_max_f64("scroll").unwrap();
+            assert!(
+                (max - offset).abs() <= 0.5,
+                "virtual_rows={virtual_rows} replace frame {f}: left bottom offset={offset} max={max}",
+            );
+            assert_eq!(rt.scroll_pinned("scroll"), Some(true), "virtual_rows={virtual_rows} replace frame {f}");
+        }
+        assert!(
+            rt.state.reports.is_empty(),
+            "virtual_rows={virtual_rows} replace fired on_at_bottom: {:?}",
+            rt.state.reports,
+        );
+        let (_, offset) = rt.scroll_offset_f64("scroll").unwrap();
+        let (_, max) = rt.scroll_max_f64("scroll").unwrap();
+        assert!(
+            (offset - 3020.0).abs() < 0.05 && (max - 3020.0).abs() < 0.05,
+            "virtual_rows={virtual_rows} replace settled at offset={offset} max={max}",
+        );
+
+        // 4. User wheel scroll-up still detaches stick_bottom and fires on_at_bottom(false).
+        rt.wheel(150.0, 200.0, 180.0);
+        for _ in 0..30 {
+            rt.frame(1.0 / 60.0);
+        }
+        let (_, offset) = rt.scroll_offset_f64("scroll").unwrap();
+        let (_, max) = rt.scroll_max_f64("scroll").unwrap();
+        assert_eq!(rt.scroll_pinned("scroll"), Some(false), "virtual_rows={virtual_rows} wheel unpins");
+        assert!(offset < max - 10.0, "virtual_rows={virtual_rows} wheel moved off bottom: {offset} vs {max}");
+        assert_eq!(rt.state.reports, vec![false], "virtual_rows={virtual_rows} wheel reports false");
+    }
+}
+
+/// Chat pattern: `on_at_bottom` toggles `stick_bottom`. Dropping more rows than the mounted
+/// virtual window (so every newly mounted tail row was previously off-window) keeps `stick_bottom`
+/// latched and lands flush at the new bottom.
+#[test]
+fn stick_bottom_virtual_rows_chat_toggle_stays_pinned_past_window_drop() {
+    use crate::el::{GrowthSpec, ScrollSpec};
+    struct Chat {
+        n: usize,
+        stick_bottom: bool,
+        reports: Vec<bool>,
+    }
+    fn view(s: &Chat, _: &mut Cx<Chat>) -> El {
+        let rows = col()
+            .key("rows")
+            .w_full()
+            .growth(GrowthSpec::default())
+            .virtual_rows(
+                s.n,
+                60.0,
+                |_: &Chat, i| std::borrow::Cow::Owned(format!("r{i}")),
+                |_: &Chat, _| el().w_full().h(60.0),
+            );
+        col().w_full().h_full().child(
+            col()
+                .key("scroll")
+                .w_full()
+                .h(400.0)
+                .scroll(ScrollSpec { stick_bottom: s.stick_bottom })
+                .on_at_bottom(|s: &mut Chat, at| {
+                    s.reports.push(at);
+                    s.stick_bottom = at;
+                })
+                .child(rows),
+        )
+    }
+
+    let mut rt = Runtime::new(
+        Chat { n: 120, stick_bottom: true, reports: Vec::new() },
+        view,
+        (300.0, 600.0),
+        Env::default(),
+    );
+    rt.frame(0.0);
+    while rt.frame(1.0 / 60.0) {}
+    rt.state.reports.clear();
+
+    // Drop 50 tail rows (exceeding the 32-row pinned virtual window).
+    rt.update(|s, _| s.n = 70);
+    for f in 0..90 {
+        rt.frame(1.0 / 60.0);
+        let (_, offset) = rt.scroll_offset_f64("scroll").unwrap();
+        let (_, max) = rt.scroll_max_f64("scroll").unwrap();
+        assert!(rt.state.stick_bottom, "frame {f}: stick_bottom detached");
+        assert!((max - offset).abs() <= 0.5, "frame {f}: offset={offset} max={max}");
+    }
+    assert!(rt.state.reports.is_empty(), "spurious on_at_bottom reports: {:?}", rt.state.reports);
+    let (_, offset) = rt.scroll_offset_f64("scroll").unwrap();
+    let (_, max) = rt.scroll_max_f64("scroll").unwrap();
+    assert!((offset - 3800.0).abs() < 0.05 && (max - 3800.0).abs() < 0.05, "offset={offset} max={max}");
+}

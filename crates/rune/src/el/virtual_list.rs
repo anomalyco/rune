@@ -229,12 +229,13 @@ impl VirtualList {
     }
 
     /// Whether row `i`, mounting in `commit`, skips its insertion transition. A row scrolled into
-    /// view was there all along, so it does. One new to the rows enters as an insertion, and so
-    /// does one that a change to the rows this frame (a filter, a sort) mounts: the rows it
+    /// view, or pulled into the window by a change that kept the reader's view, was there all
+    /// along, so it does. One new to the rows enters as an insertion, and so does one that a
+    /// view-replacing change this frame (`replaced_view`, such as a filter) mounts: the rows it
     /// replaces leave with their exits. Rows mounting with their transition are noted in
     /// `entering`, and the runtime lands the ones that drew out of view, so only what shows fades.
     pub fn mounts_quietly(&mut self, i: usize, commit: u64) -> bool {
-        let quiet = self.born[i] < commit && !(self.keys_fresh && !self.shown.contains(&self.keys[i]));
+        let quiet = self.born[i] < commit && !(self.replaced_view() && !self.shown.contains(&self.keys[i]));
         if !quiet { self.entering.insert(self.keys[i].clone()); }
         quiet
     }

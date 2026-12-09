@@ -237,9 +237,7 @@ impl RuntimeCore {
                 .as_ref()
                 .map(|(k, _)| k.as_ref());
             let Some(st) = self.scroll.scrolls.get_mut(&id) else { return };
-            let bottom = laid
-                .filter(|&end| st.offset <= end + 1e-6)
-                .map_or(st.max, |end| st.max.min(end));
+            let bottom = st.collapse_tail_end(laid).map_or(st.max, |end| st.max.min(end));
             let disarmed = match active_key {
                 Some(k) => {
                     st.stop.sync_key(k);
