@@ -257,10 +257,13 @@ impl Animatable for Transform {
     }
 }
 
-/// An sRGB colour with straight (unpremultiplied) alpha, components in 0…1.
+/// An encoded (gamma-compressed) sRGB colour with straight (unpremultiplied) alpha, components in
+/// 0…1.
 ///
-/// It animates in **premultiplied OKLab** (`[L·α, a·α, b·α, α]`): hue changes don't pass through
-/// grey, and fading to transparent doesn't drag the colour toward black.
+/// Channels are decoded through [`srgb_decode`] before converting to OKLab (contrast with linear
+/// light `rune_core::Color`). It animates in **premultiplied OKLab** (`[L·α, a·α, b·α, α]`): hue
+/// changes don't pass through grey, and fading to transparent doesn't drag the colour toward
+/// black.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct Color {
@@ -269,6 +272,10 @@ pub struct Color {
     pub b: f32,
     pub a: f32,
 }
+
+/// Explicit name for [`Color`], clarifying that RGB channels hold encoded sRGB rather than linear
+/// light.
+pub type SrgbColor = Color;
 
 impl Color {
     pub const TRANSPARENT: Color = Color { r: 0.0, g: 0.0, b: 0.0, a: 0.0 };
@@ -294,17 +301,26 @@ impl Color {
     }
 
     /// `[L, a, b]` in OKLab (Björn Ottosson's matrices).
+    #[inline]
     pub fn to_oklab(self) -> [f32; 3] {
         linear_to_oklab(srgb_decode(self.r), srgb_decode(self.g), srgb_decode(self.b))
     }
 
+    #[inline]
     pub fn from_oklab(lab: [f32; 3], alpha: f32) -> Color {
         let [r, g, b] = oklab_to_linear(lab).map(|c| srgb_encode(c.clamp(0.0, 1.0)));
         Color { r, g, b, a: alpha }
     }
 }
 
+/// Alpha floor below which premultiplied OKLab lanes decode to transparent.
+const PREMUL_ALPHA_EPS: f32 = 1e-6;
+
 /// Linear sRGB `[r, g, b]` to OKLab `[L, a, b]` (Björn Ottosson's matrices).
+///
+/// Accepts unclamped linear values (including extended-range / wide-gamut channels outside
+/// `0.0..=1.0`).
+#[inline]
 pub fn linear_to_oklab(r: f32, g: f32, b: f32) -> [f32; 3] {
     let l = (0.412_221_47 * r + 0.536_332_55 * g + 0.051_445_995 * b).cbrt();
     let m = (0.211_903_5 * r + 0.680_699_5 * g + 0.107_396_96 * b).cbrt();
@@ -316,8 +332,19 @@ pub fn linear_to_oklab(r: f32, g: f32, b: f32) -> [f32; 3] {
     ]
 }
 
-/// OKLab `[L, a, b]` to unclamped linear sRGB `[r, g, b]`.
+/// OKLab `[L, a, b]` to unclamped linear sRGB `[r, g, b]` with an exact neutral-axis fast path.
+///
+/// The OKLab `M2⁻¹` matrix rows sum to `1` analytically, so any achromatic input (`a == 0.0 &&
+/// b == 0.0`) maps to `[L³, L³, L³]`. Evaluating that directly avoids 1-ULP `f32` accumulation
+/// drift (such as `L = 1.0` rounding the blue channel to `0.99999994`) and normalizes `-0.0` to
+/// `+0.0`.
+#[inline]
 pub fn oklab_to_linear([ll, a, b]: [f32; 3]) -> [f32; 3] {
+    if a == 0.0 && b == 0.0 {
+        let y = ll * ll * ll;
+        let y = if y == 0.0 { 0.0 } else { y };
+        return [y, y, y];
+    }
     let l = ll + 0.396_337_78 * a + 0.215_803_76 * b;
     let m = ll - 0.105_561_346 * a - 0.063_854_17 * b;
     let s = ll - 0.089_484_18 * a - 1.291_485_5 * b;
@@ -329,10 +356,32 @@ pub fn oklab_to_linear([ll, a, b]: [f32; 3]) -> [f32; 3] {
     ]
 }
 
+/// Premultiplies straight OKLab `[L, a, b]` and `alpha` into four animation lanes
+/// `[L·α, a·α, b·α, α]`.
+#[inline]
+pub fn premul_oklab_lanes(lab: [f32; 3], alpha: f32) -> [f32; 4] {
+    [lab[0] * alpha, lab[1] * alpha, lab[2] * alpha, alpha]
+}
+
+/// Un-premultiplies four animation lanes `[L·α, a·α, b·α, α]` into straight OKLab `[L, a, b]` and
+/// clamped straight alpha (`0.0..=1.0`), returning `None` when `α <= 1e-6`.
+///
+/// Divides by the raw alpha lane rather than the clamped alpha so spring overshoot above `1.0`
+/// recovers the original lightness and chroma instead of brightening the colour.
+#[inline]
+pub fn unpremul_oklab_lanes([pl, pa, pb, raw_alpha]: [f32; 4]) -> Option<([f32; 3], f32)> {
+    if raw_alpha <= PREMUL_ALPHA_EPS {
+        return None;
+    }
+    Some(([pl / raw_alpha, pa / raw_alpha, pb / raw_alpha], raw_alpha.clamp(0.0, 1.0)))
+}
+
+#[inline]
 pub fn srgb_decode(c: f32) -> f32 {
     if c <= 0.040_45 { c / 12.92 } else { ((c + 0.055) / 1.055).powf(2.4) }
 }
 
+#[inline]
 pub fn srgb_encode(c: f32) -> f32 {
     if c <= 0.003_130_8 { c * 12.92 } else { 1.055 * c.powf(1.0 / 2.4) - 0.055 }
 }
@@ -340,16 +389,13 @@ pub fn srgb_encode(c: f32) -> f32 {
 impl Animatable for Color {
     const LANES: usize = 4;
     fn write_lanes(&self, out: &mut [f32]) {
-        let [l, a, b] = self.to_oklab();
-        let al = self.a;
-        out[..4].copy_from_slice(&[l * al, a * al, b * al, al]);
+        out[..4].copy_from_slice(&premul_oklab_lanes(self.to_oklab(), self.a));
     }
     fn read_lanes(x: &[f32]) -> Self {
-        let alpha = x[3].clamp(0.0, 1.0);
-        if x[3] <= 1e-6 {
-            return Color::TRANSPARENT;
+        match unpremul_oklab_lanes([x[0], x[1], x[2], x[3]]) {
+            Some((lab, alpha)) => Color::from_oklab(lab, alpha),
+            None => Color::TRANSPARENT,
         }
-        Color::from_oklab([x[0] / x[3], x[1] / x[3], x[2] / x[3]], alpha)
     }
 }
 
@@ -428,5 +474,114 @@ mod tests {
         // The anchor stays put.
         let (x, y) = (a * 10.0 + c * 10.0 + tx, b * 10.0 + d * 10.0 + ty);
         assert!((x - 10.0).abs() < 1e-4 && (y - 10.0).abs() < 1e-4);
+    }
+
+    #[test]
+    fn oklab_neutral_axis_matches_l_cubed_without_signed_zero_drift() {
+        let zeros = [0.0_f32, -0.0];
+        let lightnesses = [0.0_f32, -0.0, -1e-20, 0.25, 0.5, 0.75, 1.0, 1.5, -0.5];
+        for l in lightnesses {
+            let raw_y = l * l * l;
+            let expected = if raw_y == 0.0 { 0.0 } else { raw_y };
+            for a in zeros {
+                for b in zeros {
+                    let rgb = oklab_to_linear([l, a, b]);
+                    assert_eq!(rgb.map(f32::to_bits), [expected.to_bits(); 3], "L={l} a={a} b={b}");
+                    if expected == 0.0 {
+                        assert!(
+                            rgb.iter().all(|c| !c.is_sign_negative()),
+                            "signed zero leaked for L={l}: {rgb:?}"
+                        );
+                    }
+                }
+            }
+        }
+        // Encoded Color::from_oklab keeps all three neutral channels bit-identical (no 1-ULP blue drift).
+        let white = Color::from_oklab([1.0, 0.0, 0.0], 1.0);
+        let enc_one = srgb_encode(1.0);
+        assert_eq!(
+            [white.r.to_bits(), white.g.to_bits(), white.b.to_bits()],
+            [enc_one.to_bits(); 3]
+        );
+        let black = Color::from_oklab([-0.0, -0.0, -0.0], 1.0);
+        assert_eq!(
+            [black.r.to_bits(), black.g.to_bits(), black.b.to_bits()],
+            [0.0_f32.to_bits(); 3]
+        );
+    }
+
+    #[test]
+    fn achromatic_and_extended_range_round_trip_without_clipping() {
+        for v in [0.0_f32, -0.0, 0.125, 0.5, 1.0, 1.5, 3.375, -0.125, -0.5] {
+            let lab = linear_to_oklab(v, v, v);
+            if v == 0.0 {
+                assert_eq!(lab.map(f32::to_bits), [0.0_f32.to_bits(); 3], "v={v}");
+                assert!(lab.iter().all(|c| !c.is_sign_negative()));
+            }
+            let back = oklab_to_linear(lab);
+            for c in back {
+                assert!((c - v).abs() < 1e-5, "neutral round-trip v={v} -> {lab:?} -> {back:?}");
+            }
+            if v == 0.0 {
+                assert!(back.iter().all(|c| !c.is_sign_negative()));
+            }
+            // Exact neutral axis from recovered L yields bit-exact [L^3; 3].
+            let expected_y = lab[0] * lab[0] * lab[0];
+            let expected_y = if expected_y == 0.0 { 0.0 } else { expected_y };
+            assert_eq!(
+                oklab_to_linear([lab[0], 0.0, 0.0]).map(f32::to_bits),
+                [expected_y.to_bits(); 3]
+            );
+        }
+        // Non-neutral path matches raw Ottosson matrix bit-for-bit.
+        let sample = [0.62_f32, 0.18, -0.11];
+        let l = sample[0] + 0.396_337_78 * sample[1] + 0.215_803_76 * sample[2];
+        let m = sample[0] - 0.105_561_346 * sample[1] - 0.063_854_17 * sample[2];
+        let s = sample[0] - 0.089_484_18 * sample[1] - 1.291_485_5 * sample[2];
+        let (l, m, s) = (l * l * l, m * m * m, s * s * s);
+        let raw = [
+            4.076_741_7 * l - 3.307_711_6 * m + 0.230_969_94 * s,
+            -1.268_438 * l + 2.609_757_4 * m - 0.341_319_38 * s,
+            -0.004_196_086_3 * l - 0.703_418_6 * m + 1.707_614_7 * s,
+        ];
+        assert_eq!(oklab_to_linear(sample).map(f32::to_bits), raw.map(f32::to_bits));
+    }
+
+    #[test]
+    fn premul_oklab_lanes_handle_encoded_srgb_alpha_zero_and_overshoot() {
+        assert_eq!(core::mem::size_of::<Color>(), 16);
+        assert_eq!(core::mem::size_of::<SrgbColor>(), 16);
+
+        // Encoded mid-gray 0.5 decodes to ~0.214 linear before OKLab conversion.
+        let mid: SrgbColor = Color::rgba(0.5, 0.5, 0.5, 1.0);
+        let lin_mid = srgb_decode(0.5);
+        assert!((lin_mid - 0.214_041_14).abs() < 1e-6);
+        assert_eq!(mid.to_oklab().map(f32::to_bits), linear_to_oklab(lin_mid, lin_mid, lin_mid).map(f32::to_bits));
+
+        // Zero / sub-epsilon / negative alpha collapses to transparent.
+        for a in [-0.5_f32, -0.0, 0.0, 1e-7, 1e-6] {
+            assert_eq!(unpremul_oklab_lanes([0.5, 0.1, -0.1, a]), None);
+            assert_eq!(Color::read_lanes(&[0.5, 0.1, -0.1, a]), Color::TRANSPARENT);
+        }
+
+        // Semi-transparent fade to alpha == 0 keeps hue/lightness instead of dragging toward black.
+        let coral = Color::rgba(0.95, 0.35, 0.25, 0.8);
+        let faded = coral.lerp(Color::TRANSPARENT, 0.5);
+        assert!((faded.a - 0.4).abs() < 1e-6);
+        assert!((faded.r - coral.r).abs() < 1e-4);
+        assert!((faded.g - coral.g).abs() < 1e-4);
+        assert!((faded.b - coral.b).abs() < 1e-4);
+
+        // Spring overshoot above alpha == 1.0 divides by raw alpha, preserving [L, a, b].
+        let lab = coral.to_oklab();
+        let over = premul_oklab_lanes(lab, 1.25);
+        let decoded = unpremul_oklab_lanes(over);
+        assert!(decoded.is_some());
+        if let Some((got_lab, got_a)) = decoded {
+            assert_eq!(got_a, 1.0);
+            for i in 0..3 {
+                assert!((got_lab[i] - lab[i]).abs() < 1e-6);
+            }
+        }
     }
 }
