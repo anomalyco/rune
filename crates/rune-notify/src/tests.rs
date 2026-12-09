@@ -131,6 +131,96 @@ fn windows_notification_setting_maps_to_permission() {
     assert_eq!(windows::permission_from_setting(NotificationSetting(99)), Permission::Unavailable);
 }
 
+#[cfg(target_os = "windows")]
+#[test]
+fn windows_setting_error_maps_error_not_found_to_allowed() {
+    use ::windows::Win32::Foundation::{E_ACCESSDENIED, E_FAIL, ERROR_FILE_NOT_FOUND, ERROR_NOT_FOUND};
+    use ::windows::core::HRESULT;
+
+    assert_eq!(
+        windows::permission_from_setting_error(HRESULT::from_win32(ERROR_NOT_FOUND.0)),
+        Permission::Allowed
+    );
+    assert_eq!(
+        windows::permission_from_setting_error(HRESULT::from_win32(ERROR_FILE_NOT_FOUND.0)),
+        Permission::Unavailable
+    );
+    assert_eq!(windows::permission_from_setting_error(E_ACCESSDENIED), Permission::Unavailable);
+    assert_eq!(windows::permission_from_setting_error(E_FAIL), Permission::Unavailable);
+}
+
+#[cfg(target_os = "windows")]
+#[test]
+fn windows_enter_winrt_apartment_balances_fresh_mta_and_sta_threads() {
+    use ::windows::Win32::Foundation::{S_FALSE, S_OK};
+    use ::windows::Win32::System::Com::{
+        COINIT_APARTMENTTHREADED, COINIT_MULTITHREADED, CoInitializeEx, CoUninitialize,
+    };
+
+    // 1. Fresh worker thread: enters MTA and tears it down cleanly on drop.
+    std::thread::spawn(|| {
+        let guard = windows::enter_winrt_apartment().expect("fresh thread enters WinRT MTA");
+        assert!(guard.needs_uninit());
+        drop(guard);
+        // SAFETY: dedicated thread whose MTA guard already dropped; verified STA init is balanced
+        // immediately below.
+        unsafe {
+            assert_eq!(
+                CoInitializeEx(None, COINIT_APARTMENTTHREADED),
+                S_OK,
+                "dropping guard on a fresh thread must balance RoUninitialize"
+            );
+            CoUninitialize();
+        }
+    })
+    .join()
+    .expect("fresh thread panicked");
+
+    // 2. Already-MTA thread: S_FALSE is balanced without tearing down or leaking the outer MTA.
+    std::thread::spawn(|| {
+        // SAFETY: dedicated thread with no prior COM init; every successful call is balanced below.
+        unsafe {
+            assert_eq!(CoInitializeEx(None, COINIT_MULTITHREADED), S_OK);
+        }
+        {
+            let guard = windows::enter_winrt_apartment().expect("MTA thread increments refcount");
+            assert!(guard.needs_uninit());
+        }
+        // SAFETY: verifies the outer MTA reference remains alive (S_FALSE) and no extra ref leaked.
+        unsafe {
+            assert_eq!(CoInitializeEx(None, COINIT_MULTITHREADED), S_FALSE);
+            CoUninitialize();
+            CoUninitialize();
+            assert_eq!(CoInitializeEx(None, COINIT_APARTMENTTHREADED), S_OK);
+            CoUninitialize();
+        }
+    })
+    .join()
+    .expect("MTA thread panicked");
+
+    // 3. Already-STA thread: RPC_E_CHANGED_MODE reuses STA without calling RoUninitialize.
+    std::thread::spawn(|| {
+        // SAFETY: dedicated thread with no prior COM init; every successful call is balanced below.
+        unsafe {
+            assert_eq!(CoInitializeEx(None, COINIT_APARTMENTTHREADED), S_OK);
+        }
+        {
+            let guard = windows::enter_winrt_apartment().expect("STA thread reuses existing apartment");
+            assert!(!guard.needs_uninit());
+        }
+        // SAFETY: verifies STA was neither uninitialized nor leaked on RPC_E_CHANGED_MODE.
+        unsafe {
+            assert_eq!(CoInitializeEx(None, COINIT_APARTMENTTHREADED), S_FALSE);
+            CoUninitialize();
+            CoUninitialize();
+            assert_eq!(CoInitializeEx(None, COINIT_MULTITHREADED), S_OK);
+            CoUninitialize();
+        }
+    })
+    .join()
+    .expect("STA thread panicked");
+}
+
 #[cfg(target_os = "macos")]
 #[test]
 fn macos_auth_options_include_sound_only_when_requested() {
