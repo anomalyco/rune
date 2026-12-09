@@ -790,3 +790,98 @@ export default {
     assert_eq!(text_of("k-get-new").as_deref(), Some("via-brand-new-getter"));
     assert_eq!(text_of("k-lazy").as_deref(), Some("still-lazy-ok"));
 }
+
+#[test]
+fn allocated_bytes_reports_breakdown_shrinks_on_gc_and_deduplicates_boot_image() {
+    use std::collections::HashSet;
+
+    use crate::AllocatedBytes;
+
+    // Failed script (no live VM) returns AllocatedBytes::default() without panicking.
+    let broken = Script::new("broken_alloc", Sources::single("const = ???;"));
+    assert!(broken.error().is_some());
+    assert_eq!(broken.allocated_bytes(), AllocatedBytes::default());
+    assert_eq!(broken.allocated_bytes().total(), 0);
+    let mut seen_broken = HashSet::new();
+    assert_eq!(
+        broken.allocated_bytes_dedup(&mut seen_broken),
+        AllocatedBytes::default()
+    );
+    assert!(seen_broken.is_empty());
+
+    let src = r#"
+let stash = null;
+module.exports = {
+    grow() {
+        const list = [];
+        for (let i = 0; i < 4000; i += 1) {
+            list.push({ idx: i, tag: "item-" + i, pad: "x".repeat(48) });
+        }
+        stash = list;
+        return list.length;
+    },
+    clear() {
+        stash = null;
+    },
+};
+"#;
+    let s1 = Script::new("alloc_1", Sources::single(src));
+    let s2 = Script::new("alloc_2", Sources::single(src));
+    assert!(s1.error().is_none(), "s1 start: {:?}", s1.error());
+    assert!(s2.error().is_none(), "s2 start: {:?}", s2.error());
+
+    // Re-entrant query while the session is mutably borrowed returns default without panicking.
+    let reentrant = s1
+        .with_ctx(|_| s1.allocated_bytes())
+        .expect("with_ctx enters live VM");
+    assert_eq!(reentrant, AllocatedBytes::default());
+
+    let base = s1.allocated_bytes();
+    assert!(
+        base.total() > 0,
+        "live VM must report non-zero allocated_bytes (got {base:?})"
+    );
+    assert!(base.heap_chunks > 0, "expected heap_chunks > 0: {base:?}");
+    assert!(
+        base.protos_shared > 0,
+        "expected shared BootImage protos_shared > 0: {base:?}"
+    );
+
+    // Growing the heap expands heap_chunks, and detaching + collect_garbage() shrinks it back.
+    assert_eq!(s1.query("grow", []).expect("grow").as_i64(), Some(4000));
+    let peak = s1.allocated_bytes();
+    assert!(
+        peak.heap_chunks > base.heap_chunks,
+        "heap_chunks must grow after allocating 4000 objects (base={base:?}, peak={peak:?})"
+    );
+
+    s1.query("clear", []).expect("clear");
+    s1.collect_garbage();
+    let after = s1.allocated_bytes();
+    assert!(
+        after.heap_chunks < peak.heap_chunks,
+        "collect_garbage must shrink heap_chunks (peak={peak:?}, after={after:?})"
+    );
+    assert!(
+        after.total() < peak.total(),
+        "collect_garbage must shrink total allocated bytes (peak={peak:?}, after={after:?})"
+    );
+
+    // Two scripts sharing the prelude BootImage deduplicate protos_shared via seen_shared.
+    let s2_solo = s2.allocated_bytes();
+    let mut seen = HashSet::new();
+    let d1 = s1.allocated_bytes_dedup(&mut seen);
+    let d2 = s2.allocated_bytes_dedup(&mut seen);
+    assert!(
+        d1.protos_shared > 0,
+        "first script must account for shared BootImage protos (d1={d1:?})"
+    );
+    assert!(
+        d2.protos_shared < s2_solo.protos_shared,
+        "second script sharing BootImage must deduplicate protos_shared (solo={s2_solo:?}, dedup={d2:?})"
+    );
+    assert!(
+        d2.protos_shared < d1.protos_shared,
+        "second script must report strictly less protos_shared than first (d1={d1:?}, d2={d2:?})"
+    );
+}
