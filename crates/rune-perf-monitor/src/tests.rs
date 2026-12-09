@@ -461,6 +461,79 @@ fn process_sampler_generation_rejects_stale_inflight_completion() {
     assert_eq!(sampler.latest(), Some(stale_sample));
 }
 
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn stale_worker_exit_guard_preserves_newer_worker_state_and_current_resets() {
+    use crate::process::native::WorkerState;
+
+    let sampler = ProcessSampler::default();
+    assert_eq!(sampler.worker_state_for_test(), WorkerState::Stopped);
+
+    // Spawn worker A and hold its exit guard past the point where it transitions to Stopped.
+    let lease_a = sampler.subscribe();
+    let Some(gen_a) = sampler.step_request_for_test() else {
+        panic!("initial request must spawn worker A");
+    };
+    assert_eq!(sampler.worker_state_for_test(), WorkerState::Requested);
+    let guard_a = sampler.exit_guard_for_test(gen_a);
+    let read_gen_a = sampler.generation();
+    sampler.set_worker_state_for_test(WorkerState::Reading { queued: false });
+
+    // Last lease drops and worker A marks itself Stopped via complete_read before guard_a drops.
+    drop(lease_a);
+    let sample = MemorySample {
+        at: rune::time::now(),
+        usage: Usage::default(),
+        heap_live_bytes: None,
+    };
+    sampler.complete_read_for_test(read_gen_a, sample);
+    assert_eq!(sampler.worker_state_for_test(), WorkerState::Stopped);
+
+    // UI re-subscribes and spawns worker B in the gap before worker A's guard runs Drop.
+    let lease_b = sampler.subscribe();
+    let Some(gen_b) = sampler.step_request_for_test() else {
+        panic!("re-subscribe request must spawn worker B");
+    };
+    assert_eq!(gen_b, gen_a.wrapping_add(1));
+    assert_eq!(sampler.worker_state_for_test(), WorkerState::Requested);
+    let guard_b = sampler.exit_guard_for_test(gen_b);
+
+    // Dropping stale guard_a must leave worker B's Requested state intact and prevent a 3rd spawn.
+    drop(guard_a);
+    assert_eq!(sampler.worker_state_for_test(), WorkerState::Requested);
+    assert_eq!(sampler.step_request_for_test(), None);
+
+    // Stale worker guards must also leave Reading (unqueued/queued) and Idle states untouched.
+    sampler.set_worker_state_for_test(WorkerState::Reading { queued: false });
+    drop(sampler.exit_guard_for_test(gen_a));
+    assert_eq!(sampler.worker_state_for_test(), WorkerState::Reading { queued: false });
+    assert_eq!(sampler.step_request_for_test(), None);
+    assert_eq!(sampler.worker_state_for_test(), WorkerState::Reading { queued: true });
+    drop(sampler.exit_guard_for_test(gen_a));
+    assert_eq!(sampler.worker_state_for_test(), WorkerState::Reading { queued: true });
+    sampler.set_worker_state_for_test(WorkerState::Idle);
+    drop(sampler.exit_guard_for_test(gen_a));
+    assert_eq!(sampler.worker_state_for_test(), WorkerState::Idle);
+
+    // Current worker B's guard still resets to Stopped even after a subscriber generation bump.
+    sampler.set_worker_state_for_test(WorkerState::Reading { queued: false });
+    let prev_sub_gen = sampler.generation();
+    drop(lease_b);
+    let _lease_c = sampler.subscribe();
+    assert_ne!(sampler.generation(), prev_sub_gen);
+    drop(guard_b);
+    assert_eq!(sampler.worker_state_for_test(), WorkerState::Stopped);
+
+    // Subsequent request spawns a fresh worker C with the next monotonic generation.
+    let Some(gen_c) = sampler.step_request_for_test() else {
+        panic!("request after current worker exit must spawn worker C");
+    };
+    assert_eq!(gen_c, gen_b.wrapping_add(1));
+    assert_eq!(sampler.worker_state_for_test(), WorkerState::Requested);
+    drop(sampler.exit_guard_for_test(gen_c));
+    assert_eq!(sampler.worker_state_for_test(), WorkerState::Stopped);
+}
+
 #[test]
 fn record_cache_is_noop_while_hidden() {
     let mut mon = WindowMonitor::new(MonitorConfig::default()).unwrap();
