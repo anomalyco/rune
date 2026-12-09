@@ -386,7 +386,7 @@ fn renderer_evictable_bytes_drop_to_zero_after_trim_unused_and_rest_release() {
     let mut enc = device.create_command_encoder(&Default::default());
     renderer.draw(&mut enc, &view, rt.clear_color());
     queue.submit([enc.finish()]);
-    let _ = rune_gpu::health::poll(device, wgpu::PollType::wait_indefinitely());
+    rune_gpu::health::poll(device, wgpu::PollType::wait_indefinitely()).ok();
 
     let active_snap =
         renderer.residency_snapshot(1, Some(&rt.core().text.atlas), Some(&rt.core().images));
@@ -438,7 +438,7 @@ fn renderer_evictable_bytes_drop_to_zero_after_trim_unused_and_rest_release() {
     let mut enc = device.create_command_encoder(&Default::default());
     renderer.draw(&mut enc, &view, rt.clear_color());
     queue.submit([enc.finish()]);
-    let _ = rune_gpu::health::poll(device, wgpu::PollType::wait_indefinitely());
+    rune_gpu::health::poll(device, wgpu::PollType::wait_indefinitely()).ok();
 
     let before_reclaim =
         renderer.residency_snapshot(1, Some(&rt.core().text.atlas), Some(&rt.core().images));
@@ -508,7 +508,7 @@ fn renderer_evictable_bytes_drop_to_zero_after_trim_unused_and_rest_release() {
         let core = rt.core_mut();
         core.rest();
         renderer.give_back(true, &mut core.text.atlas.resident_caches, &core.images);
-        let _ = rune_gpu::health::poll(device, wgpu::PollType::wait_indefinitely());
+        rune_gpu::health::poll(device, wgpu::PollType::wait_indefinitely()).ok();
         renderer.trim_uploads();
     }
     let after_rest =
@@ -555,7 +555,7 @@ fn staging_residency_tracks_pinned_in_flight_evictable_and_trim_to_zero() {
 
     // 2. Submit and wait for GPU completion => chunk moves to returned/evictable (or 0 if direct writer).
     staging.submit();
-    let _ = rune_gpu::health::poll(device, wgpu::PollType::wait_indefinitely());
+    rune_gpu::health::poll(device, wgpu::PollType::wait_indefinitely()).ok();
     let r_returned = staging.residency();
     assert!(r_returned.used_bytes <= r_returned.allocated_bytes);
     assert_eq!(r_returned.in_flight_bytes, 0);
@@ -616,7 +616,7 @@ fn gpu_backed_atlas_and_outline_shadows_drop_cleanly_without_losing_gpu_usage() 
     let mut enc = device.create_command_encoder(&Default::default());
     renderer.draw(&mut enc, &view, rt.clear_color());
     queue.submit([enc.finish()]);
-    let _ = rune_gpu::health::poll(device, wgpu::PollType::wait_indefinitely());
+    rune_gpu::health::poll(device, wgpu::PollType::wait_indefinitely()).ok();
 
     let snap = renderer.residency_snapshot(7, Some(&rt.core().text.atlas), Some(&rt.core().images));
     assert!(snap.check_invariants());

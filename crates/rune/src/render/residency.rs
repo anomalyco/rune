@@ -478,7 +478,7 @@ impl ResidencyLedger {
         let agg = self.aggregate();
         let mut out = String::new();
         let (g, c) = (agg.gpu_logical, agg.cpu_heap);
-        let _ = writeln!(
+        writeln!(
             out,
             "ledger windows={} shared={} epoch={} gpu_logical_alloc={} gpu_logical_evictable={} cpu_heap_alloc={} cpu_heap_evictable={}",
             agg.window_count,
@@ -488,7 +488,7 @@ impl ResidencyLedger {
             g.evictable_bytes,
             c.allocated_bytes,
             c.evictable_bytes,
-        );
+        ).ok();
         for o in ResourceOwner::ALL {
             write_owner_line(&mut out, "owner=", o, agg.owner(o));
         }
@@ -584,7 +584,7 @@ pub(crate) fn runtime_cpu_residency(
 }
 
 fn write_owner_line(out: &mut String, prefix: &str, o: ResourceOwner, r: OwnerResidency) {
-    let _ = writeln!(
+    writeln!(
         out,
         "{prefix}{} domain={} alloc={} used={} pinned={} evictable={} in_flight={} count={}",
         o.as_str(),
@@ -595,7 +595,8 @@ fn write_owner_line(out: &mut String, prefix: &str, o: ResourceOwner, r: OwnerRe
         r.evictable_bytes,
         r.in_flight_bytes,
         r.allocations,
-    );
+    )
+    .ok();
 }
 
 fn add_import(dst: &mut OwnerResidency, r: crate::native_surface::ImportResidency) {
@@ -777,7 +778,7 @@ impl Renderer {
         let snap = self.residency();
         let g = snap.gpu_logical_totals();
         let mut out = String::new();
-        let _ = writeln!(
+        writeln!(
             out,
             "residency epoch={} gpu_logical_alloc={} gpu_logical_used={} gpu_logical_pinned={} gpu_logical_evictable={} gpu_logical_in_flight={}",
             snap.device_epoch,
@@ -786,7 +787,7 @@ impl Renderer {
             g.pinned_bytes,
             g.evictable_bytes,
             g.in_flight_bytes,
-        );
+        ).ok();
         for (o, r) in snap.iter() {
             if r.allocated_bytes > 0 || r.allocations > 0 {
                 write_owner_line(&mut out, "residency-owner ", o, r);
