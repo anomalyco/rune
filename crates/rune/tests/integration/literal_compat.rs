@@ -13,7 +13,7 @@
 //! `crates/rune-kit/tests/integration/elevation_compat.rs`.
 
 use rune::native_surface::{ByteFrame, ColorInfo, Format, ImageFilter, NativeSurface, SurfaceDraw, SurfaceFit, SurfacePlace};
-use rune::render::{Blend, LayerSpec};
+use rune::render::{Blend, ClipCurve, LayerSpec};
 use rune::{Color, Family, OpticalSize, RunOptions, ScrollSpec, Span, TextStyle};
 
 const RUN_OPTIONS: RunOptions = RunOptions { accessory: true };
@@ -52,6 +52,7 @@ const LAYER_SPEC: LayerSpec = LayerSpec {
     blend: Blend::SourceOver,
     blur: 4.0,
     clip_radius: 8.0,
+    clip_curve: ClipCurve::Continuous,
 };
 
 #[test]
@@ -170,9 +171,16 @@ fn surface_draw_exhaustive_literal_compiles() {
 
 #[test]
 fn layer_spec_exhaustive_literal_compiles() {
-    let LayerSpec { opacity, blend, blur, clip_radius } = LAYER_SPEC;
+    let LayerSpec { opacity, blend, blur, clip_radius, clip_curve } = LAYER_SPEC;
     assert_eq!(opacity, 0.75);
     assert_eq!(blend, Blend::SourceOver);
     assert_eq!(blur, 4.0);
     assert_eq!(clip_radius, 8.0);
+    assert_eq!(clip_curve, ClipCurve::Continuous);
+    let defaults = LayerSpec::default();
+    assert_eq!(defaults.opacity, 1.0);
+    assert_eq!(defaults.blend, Blend::SourceOver);
+    assert_eq!(defaults.blur, 0.0);
+    assert_eq!(defaults.clip_radius, 0.0);
+    assert_eq!(defaults.clip_curve, ClipCurve::Circular);
 }

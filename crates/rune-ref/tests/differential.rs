@@ -448,7 +448,7 @@ fn cpu_gpu_cached_subtrees() {
 
 #[test]
 fn cpu_gpu_cached_rounded_clip() {
-    use rune::render::{Instance, LayerSpec};
+    use rune::render::{ClipCurve, Instance, LayerSpec};
     let mut scene = generate::scene(&[]);
     scene.width = 32;
     scene.height = 32;
@@ -467,8 +467,33 @@ fn cpu_gpu_cached_rounded_clip() {
         Primitive::from_instance(&Instance::end_layer(), 3, "end".into())];
     assert_eq!(f32::from_bits(Instance::from(&scene.primitives[0]).fade[3]), 8.0,
         "replay capture must preserve the rounded clip, not compare two square layers");
+
+    let continuous = Instance::begin_layer(
+        [0.0, 0.0, 24.0, 24.0],
+        [0.0, 0.0, 24.0, 24.0],
+        LayerSpec { clip_radius: 8.0, clip_curve: ClipCurve::Continuous, ..Default::default() },
+    );
+    let cont_prim = Primitive::from_instance(&continuous, 1, "continuous".into());
+    assert_eq!(cont_prim.border, [-8.0; 4]);
+    assert_eq!(Instance::from(&cont_prim).fade[3], (-8.0_f32).to_bits());
+
+    for bad in [-8.0_f32, f32::NAN] {
+        let rect_layer = Instance::begin_layer(
+            [0.0, 0.0, 24.0, 24.0],
+            [0.0, 0.0, 24.0, 24.0],
+            LayerSpec { clip_radius: bad, clip_curve: ClipCurve::Continuous, ..Default::default() },
+        );
+        let prim = Primitive::from_instance(&rect_layer, 1, "sanitized".into());
+        assert_eq!(prim.border, [0.0; 4]);
+        assert_eq!(Instance::from(&prim).fade[3], 0);
+    }
+
     let Some(mut gpu) = GpuRenderer::test_new() else { return };
     check(&mut gpu, &scene, 2).expect("rounded layer survives replay capture");
+
+    scene.primitives = vec![cont_prim, paint.clone(),
+        Primitive::from_instance(&Instance::end_layer(), 3, "end".into())];
+    check(&mut gpu, &scene, 2).expect("continuous rounded layer survives replay capture");
 
     let mut mixed = Instance::begin_layer([0.0, 0.0, 24.0, 24.0], [0.0, 0.0, 24.0, 24.0], LayerSpec::default());
     mixed.fade[3] = rune::render::pack_clip_radii(mixed.clip, [-10.0, -10.0, 0.0, -4.0]);

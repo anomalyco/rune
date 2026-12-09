@@ -228,7 +228,7 @@ fn rounded_clip_preserves_every_primitive_lane_and_feathers() {
         }
         renderer.prepare(&gpu.device, &gpu.queue, &mut atlas, &[instance], (64, 48));
         let plain = pixels(&gpu, &renderer, &target);
-        instance.round_clip(16.0);
+        instance.round_clip(16.0, crate::render::ClipCurve::Circular);
         renderer.prepare(&gpu.device, &gpu.queue, &mut atlas, &[instance], (64, 48));
         let clipped = pixels(&gpu, &renderer, &target);
         assert_eq!(renderer.layer_stats().extra_passes, 0);
