@@ -99,12 +99,12 @@ fn instance_is_lcd_glyph_matches_shader_branches() {
 }
 
 #[test]
-fn can_use_pinned_allows_plain_and_lcd_window_passes_only() {
+fn can_use_pinned_allows_plain_same_format_layers_and_lcd_window_passes() {
     for is_plain in [false, true] {
         for is_lcd in [false, true] {
             for is_window in [false, true] {
                 for same_format in [false, true] {
-                    let expected = (is_plain || is_lcd) && is_window && same_format;
+                    let expected = (is_plain || (is_lcd && is_window)) && same_format;
                     assert_eq!(
                         can_use_pinned(is_plain, is_lcd, is_window, same_format),
                         expected,
@@ -573,13 +573,15 @@ fn waterfall_image_and_overlay_spans_split_while_tiny_emoji_and_over_budget_span
     let (split_emoji, _) = collect_draws(&emoji_chat, 0..emoji_chat.len() as u32, all_pinned, false, false);
     assert!(!split_emoji, "tiny inline emoji alternating with glyphs must not over-split");
 
-    // 4. Single large image + 80 tiny alternating chips exceeds the per-tile run budget and stays unsplit.
+    // 4. Single large image + 80 tiny alternating chips exceeds `few_pipeline_runs` and uses
+    //    hybrid coalescing: 1 `PinnedImageFast` draw for the tile + 1 `General` draw for all 80 chips.
     let mut over_budget = vec![RunKind::FastImageLarge];
     for i in 0..80 {
         over_budget.push(if i % 2 == 0 { RunKind::Rect } else { RunKind::AtlasGlyph });
     }
-    let (split_over, _) = collect_draws(&over_budget, 0..over_budget.len() as u32, all_pinned, false, false);
-    assert!(!split_over, "one large image must not allow unbounded chip alternation");
+    let (split_over, draws_over) = collect_draws(&over_budget, 0..over_budget.len() as u32, all_pinned, false, false);
+    assert!(split_over, "hybrid coalescing keeps the large image on PinnedImageFast without chip explosion");
+    assert_eq!(draws_over, vec![(0..1, RunPipeline::PinnedImageFast), (1..81, RunPipeline::General)]);
 
     // 5. Exceeding `MAX_IMAGE_SPAN_RUNS` stays unsplit even with many large images.
     let mut over_cap = Vec::new();
@@ -845,4 +847,108 @@ fn pinned_image_fast_and_pinned_image_match_uber_shader_pixels() {
             "{format:?}: pinned image pipelines drifted from uber shader by {max_diff} LSB (expected <= 1)",
         );
     }
+}
+
+#[test]
+fn dense_settings_sheet_over_image_grid_preserves_pinned_and_image_fast_via_hybrid_coalescing() {
+    let all_pinned = Some([true, true, true, true, true, true]);
+    let mut kinds = Vec::new();
+    // 16 photo grid cards (~96 runs): card background (`RectLarge`), photo (`FastImageLarge`), pills + labels.
+    for _ in 0..16 {
+        kinds.push(RunKind::RectLarge);
+        kinds.push(RunKind::FastImageLarge);
+        kinds.push(RunKind::Rect);
+        kinds.extend(std::iter::repeat_n(RunKind::AtlasGlyph, 4));
+        kinds.push(RunKind::Rect);
+        kinds.extend(std::iter::repeat_n(RunKind::AtlasGlyph, 3));
+    }
+    // Full-screen scrim (`RectLarge`) + solid 912 px settings card (`RectLarge`).
+    let scrim_idx = kinds.len() as u32;
+    kinds.push(RunKind::RectLarge);
+    kinds.push(RunKind::RectLarge);
+    // 40 dense settings rows pushing total runs past `MAX_IMAGE_SPAN_RUNS` (256):
+    // alternating long labels (`>= MIN_RUN` glyphs) and tiny toggle/slider/chip controls.
+    for _ in 0..40 {
+        kinds.extend(std::iter::repeat_n(RunKind::AtlasGlyph, 12));
+        kinds.push(RunKind::Rect);
+        kinds.extend(std::iter::repeat_n(RunKind::AtlasGlyph, 3));
+        kinds.push(RunKind::Rect);
+    }
+
+    let len = kinds.len() as u32;
+    assert!(pipeline_runs(&kinds, 0..len, all_pinned.unwrap(), false).count() > MAX_IMAGE_SPAN_RUNS);
+    let (split, draws) = collect_draws(&kinds, 0..len, all_pinned, false, false);
+    assert!(split, "grid + settings sheet span must not fall back to monolithic uber shader");
+    assert!(draws.len() <= MAX_IMAGE_SPAN_RUNS, "hybrid draws must stay bounded: {}", draws.len());
+    assert_eq!(
+        draws.iter().filter(|(_, p)| *p == RunPipeline::PinnedImageFast).count(),
+        16,
+        "all 16 grid photos must stay on PinnedImageFast",
+    );
+    assert!(
+        draws.iter().any(|(r, p)| *p == RunPipeline::PinnedRect && r.contains(&scrim_idx)),
+        "full-screen scrim and settings card must stay on PinnedRect",
+    );
+    assert_eq!(
+        draws.iter().filter(|(_, p)| *p == RunPipeline::PinnedGlyphAtlas).count(),
+        40,
+        "all 40 >= MIN_RUN settings labels must stay on PinnedGlyphAtlas",
+    );
+
+    // Standalone text-heavy settings sheet (> MAX_RUNS, zero large images) also keeps pinned shaders.
+    let (sheet_split, sheet_draws) = collect_draws(&kinds, scrim_idx..len, all_pinned, false, false);
+    assert!(sheet_split, "standalone settings sheet must keep PinnedRect + PinnedGlyphAtlas");
+    assert!(sheet_draws.iter().any(|(_, p)| *p == RunPipeline::PinnedRect));
+    assert_eq!(sheet_draws.iter().filter(|(_, p)| *p == RunPipeline::PinnedGlyphAtlas).count(), 40);
+
+    // Extreme tail (120 alternating RectLarge input boxes + labels after 16 grid photos): even when
+    // Full and FillHeavy exceed `MAX_IMAGE_SPAN_RUNS`, ImagesOnly still keeps all 16 grid photos
+    // on `PinnedImageFast` while coalescing the massive sheet tail onto `General`.
+    let mut extreme = Vec::new();
+    for _ in 0..16 {
+        extreme.push(RunKind::RectLarge);
+        extreme.push(RunKind::FastImageLarge);
+    }
+    for _ in 0..120 {
+        extreme.push(RunKind::RectLarge);
+        extreme.extend(std::iter::repeat_n(RunKind::AtlasGlyph, 10));
+    }
+    let ext_len = extreme.len() as u32;
+    let (ext_split, ext_draws) = collect_draws(&extreme, 0..ext_len, all_pinned, false, false);
+    assert!(ext_split, "ImagesOnly tier must preserve grid PinnedImageFast under huge RectLarge sheet tails");
+    assert!(ext_draws.len() <= MAX_IMAGE_SPAN_RUNS);
+    assert_eq!(ext_draws.iter().filter(|(_, p)| *p == RunPipeline::PinnedImageFast).count(), 16);
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn rect_large_classification_and_rebatch_on_area_threshold() {
+    let small = Instance { rect: [0.0, 0.0, 32.0, 32.0], ..inst(KIND_RECT) };
+    let large = Instance { rect: [0.0, 0.0, 128.0, 128.0], ..inst(KIND_RECT) };
+    assert_eq!(RunKind::of(&small), RunKind::Rect);
+    assert_eq!(RunKind::of(&large), RunKind::RectLarge);
+
+    let Some(gpu) = super::Gpu::test_headless_or_noop() else { return };
+    let (device, queue) = (&gpu.device, &gpu.queue);
+    let mut renderer = super::Renderer::new(device, super::OFFSCREEN_FORMAT);
+    let mut text = crate::text::TextSystem::new(&[], ("Inter", "Inter"));
+    let mut instances = vec![small];
+    renderer.next_instances(21, None, &instances);
+    renderer.prepare(device, queue, &mut text.atlas, &instances, (256, 256));
+    assert_eq!(renderer.kinds, vec![RunKind::Rect]);
+    let runs_before = renderer.uploads.batch_runs;
+
+    // Translating a small rect does not rebatch.
+    instances[0].rect[0] = 10.0;
+    renderer.next_instances(22, None, &instances);
+    renderer.prepare(device, queue, &mut text.atlas, &instances, (256, 256));
+    assert_eq!(renderer.uploads.batch_runs, runs_before);
+
+    // Growing across `LARGE_IMAGE_MIN_AREA` rebatches to `RectLarge`.
+    instances[0].rect[2] = 128.0;
+    instances[0].rect[3] = 128.0;
+    renderer.next_instances(23, None, &instances);
+    renderer.prepare(device, queue, &mut text.atlas, &instances, (256, 256));
+    assert_eq!(renderer.uploads.batch_runs, runs_before + 1);
+    assert_eq!(renderer.kinds, vec![RunKind::RectLarge]);
 }

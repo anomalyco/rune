@@ -594,3 +594,24 @@ fn gpu_pixel_parity_between_culled_and_unculled_scenes() {
     assert_eq!(culled_px.len(), (w * h * 4) as usize);
     assert_eq!(culled_px, unculled_px, "culled GPU output must match unculled output bit-for-bit");
 }
+
+#[test]
+fn tall_rounded_settings_card_uses_full_width_vertical_opaque_core() {
+    use super::occlude::occluder_opaque_box_max_area;
+    // 912x1800 rounded card (`radius = 28 px`, ~12 pt at 2.4x): vertical-trimmed core keeps full
+    // horizontal width `[155..1065]` instead of shrinking X by `29 px` on each side.
+    let card = Instance {
+        radii: [28.0; 4],
+        ..opaque_rect(154.0, 300.0, 912.0, 1800.0)
+    };
+    let core = occluder_opaque_box_max_area(&card).expect("tall rounded card core");
+    assert_eq!(core, [155.0, 329.0, 1065.0, 2071.0]);
+    let scene = [
+        image_inst(160.0, 500.0, 400.0, 300.0, 0.0), // 0: near left edge below top corners -> culled!
+        image_inst(160.0, 304.0, 24.0, 24.0, 0.0),   // 1: inside TL rounded corner -> stays visible!
+        card,                                        // 2
+    ];
+    let occ = build(&scene);
+    assert_eq!(occ.occluded_by(0), Some(2));
+    assert_eq!(occ.occluded_by(1), None);
+}

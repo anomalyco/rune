@@ -21,13 +21,14 @@ use crate::render::Instance;
 
 mod diff;
 mod images;
+mod occlude;
 
 use diff::{
-    Scratch, add, area_u64, bounds, bounds_from_quad, changed, clip_bounds, cluster_many,
-    intersect_rect, join,
+    Scratch, add, area_u64, bounds, bounds_from_quad, changed_with_occlude, clip_bounds,
+    cluster_many, intersect_rect, join,
 };
 #[cfg(test)]
-use diff::{changed_general, middle_union};
+use diff::{changed, changed_general, middle_union};
 
 /// Above this share of the window, a frame draws all of it.
 const MOST: f32 = 0.6;
@@ -317,10 +318,11 @@ fn classify_changed(
     prev_rasterized: u64,
     scratch: &mut Scratch,
 ) -> (Area, &'static str, Option<[u32; 4]>) {
-    let now = changed(last, instances, size, scratch);
+    let allow_suffix_occlude = !(atlas.dirty_rows && atlas.rasterized == prev_rasterized);
+    let (now, raw_unchanged) = changed_with_occlude(last, instances, size, scratch, allow_suffix_occlude);
     let seen = match &now { Area::Rects(r) => r.iter().copied().reduce(join), Area::All | Area::Many => None };
     let (out, why) = match now {
-        Area::Rects(r) if r.is_empty() && (atlas.dirty_rows || atlas.pending_fills || atlas.rasterized != prev_rasterized) => {
+        Area::Rects(r) if r.is_empty() && raw_unchanged && (atlas.dirty_rows || atlas.pending_fills || atlas.rasterized != prev_rasterized) => {
             (Area::All, "glyph atlas")
         }
         Area::Rects(r) if r.iter().map(|r| area_u64(*r)).sum::<u64>() as f32 > MOST * (u64::from(size.0) * u64::from(size.1)) as f32 => {
@@ -498,3 +500,6 @@ mod fast_bail_tests;
 #[cfg(test)]
 #[path = "damage_fast_diff_tests.rs"]
 mod fast_diff_tests;
+#[cfg(test)]
+#[path = "damage_occlude_tests.rs"]
+mod occlude_tests;

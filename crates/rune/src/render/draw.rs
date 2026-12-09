@@ -247,10 +247,10 @@ impl Renderer {
             _ => None,
         };
         let is_lcd_pass = lcd_pipeline.is_some_and(|lcd| std::ptr::eq(frame_pipeline, lcd));
-        // The pinned pipelines draw the frame pass's runs of one kind (`variant::PINNED`), in paint order:
-        // allowed on both the plain and dual-source LCD frame pipelines (never a layer target, an additive
-        // layer or an extra format). Non-LCD runs emit `DualOut(c, vec4(c.a))` under `DUAL_ENTRY`, identical
-        // to `Blend::SourceOver`; only `RunKind::LcdGlyph` (and unrecognised kinds) route to `self.lcd`.
+        // Pinned pipelines draw runs of one kind (`variant::PINNED`) in paint order on plain
+        // `SourceOver` passes matching `self.format` (window and SDR layers) and window LCD passes
+        // (never additive layers or extra formats). Non-LCD runs emit `DualOut(c, vec4(c.a))` under
+        // `DUAL_ENTRY`; only `RunKind::LcdGlyph` and unrecognised kinds route to `self.lcd`.
         let pinned_enabled = can_use_pinned(
             std::ptr::eq(frame_pipeline, &self.pipeline),
             is_lcd_pass,
@@ -445,7 +445,7 @@ const MAX_FAST_IMAGE_UV: f32 = 1_048_576.0;
 pub(super) enum RunKind {
     /// Small (`< LARGE_IMAGE_MIN_AREA`) `Kind::Rect` (`variant::PINNED_SLOT_RECT`).
     Rect,
-    /// Large (`>= LARGE_IMAGE_MIN_AREA`) `Kind::Rect` (card/tile fills).
+    /// Large (`>= LARGE_IMAGE_MIN_AREA`) `Kind::Rect` (scrims, sheet panels, card/tile fills).
     RectLarge,
     /// `Kind::Shadow` (`variant::PINNED_SLOT_SHADOW`).
     Shadow,
@@ -646,7 +646,8 @@ const fn fallback_pipeline(lcd_pass: bool) -> RunPipeline {
     if lcd_pass { RunPipeline::Lcd } else { RunPipeline::General }
 }
 
-/// Whether the current pass may split spans across specialized `PINNED` pipelines.
+/// Whether the current pass may split spans across specialized `PINNED` pipelines (plain
+/// `SourceOver` passes matching `self.format` — including SDR isolated layers — and window LCD).
 #[inline]
 pub(super) const fn can_use_pinned(
     is_plain_frame: bool,
@@ -654,7 +655,7 @@ pub(super) const fn can_use_pinned(
     is_window_target: bool,
     same_format: bool,
 ) -> bool {
-    (is_plain_frame || is_lcd_frame) && is_window_target && same_format
+    (is_plain_frame || (is_lcd_frame && is_window_target)) && same_format
 }
 
 #[inline]
@@ -728,31 +729,61 @@ pub(super) fn pipeline_runs(
     })
 }
 
+#[derive(Clone, Copy)]
+enum HybridTier { Full, FillHeavy, ImagesOnly }
+
+fn for_each_hybrid_run(
+    kinds: &[RunKind], span: std::ops::Range<u32>, pinned: [bool; variant::PINNED_SLOTS],
+    lcd_pass: bool, tier: HybridTier, mut emit: impl FnMut(std::ops::Range<u32>, RunPipeline),
+) {
+    let fallback = fallback_pipeline(lcd_pass);
+    let mut open: Option<(std::ops::Range<u32>, RunPipeline)> = None;
+    for (run, slot) in pipeline_runs(kinds, span, pinned, lcd_pass) {
+        let slice = &kinds[(run.start as usize).min(kinds.len())..(run.end as usize).min(kinds.len())];
+        let promoted = match (tier, slot) {
+            (_, RunPipeline::PinnedImageFast | RunPipeline::PinnedImage) => slice.iter().any(|k| k.is_large_pinned_tile(pinned, false)),
+            (HybridTier::Full | HybridTier::FillHeavy, RunPipeline::PinnedRect) => slice.contains(&RunKind::RectLarge),
+            (HybridTier::Full | HybridTier::FillHeavy, RunPipeline::PinnedShadow) => true,
+            (HybridTier::Full, RunPipeline::PinnedGlyph | RunPipeline::PinnedGlyphAtlas) => run.len() >= MIN_RUN,
+            _ => false,
+        };
+        let eff = if promoted { slot } else { fallback };
+        match &mut open {
+            Some((r, s)) if *s == eff => r.end = run.end,
+            _ => if let Some((r, s)) = open.replace((run, eff)) { emit(r, s); },
+        }
+    }
+    if let Some((r, s)) = open { emit(r, s); }
+}
+
 /// Visits the exact `(instance_range, pipeline_slot)` draws for `span` in painter order.
 /// Returns `true` when `span` was split into per-pipeline runs, `false` when drawn unsplit on
 /// the pass's fallback pipeline (or when `span` is empty).
 pub(super) fn emit_span_draws(
-    kinds: &[RunKind],
-    span: std::ops::Range<u32>,
-    pinned: Option<[bool; variant::PINNED_SLOTS]>,
-    lcd_pass: bool,
-    force_split: bool,
-    mut emit: impl FnMut(std::ops::Range<u32>, RunPipeline),
+    kinds: &[RunKind], span: std::ops::Range<u32>, pinned: Option<[bool; variant::PINNED_SLOTS]>,
+    lcd_pass: bool, force_split: bool, mut emit: impl FnMut(std::ops::Range<u32>, RunPipeline),
 ) -> bool {
-    if span.is_empty() {
-        return false;
+    if span.is_empty() { return false; }
+    let fallback = fallback_pipeline(lcd_pass);
+    let Some(ready) = pinned.filter(|r| r.iter().any(|&on| on)) else { emit(span, fallback); return false; };
+    if force_split || few_pipeline_runs(kinds, span.clone(), ready, lcd_pass) {
+        for (run, slot) in pipeline_runs(kinds, span, ready, lcd_pass) { emit(run, slot); }
+        return true;
     }
-    let Some(ready) = pinned
-        .filter(|r| r.iter().any(|&on| on))
-        .filter(|&r| force_split || few_pipeline_runs(kinds, span.clone(), r, lcd_pass))
-    else {
-        emit(span, fallback_pipeline(lcd_pass));
-        return false;
-    };
-    for (run, slot) in pipeline_runs(kinds, span, ready, lcd_pass) {
-        emit(run, slot);
+    for tier in [HybridTier::Full, HybridTier::FillHeavy, HybridTier::ImagesOnly] {
+        let (mut draws, mut promoted) = (0usize, 0usize);
+        for_each_hybrid_run(kinds, span.clone(), ready, lcd_pass, tier, |_, s| {
+            draws += 1;
+            if s != fallback { promoted += 1; }
+        });
+        if promoted == 0 { break; }
+        if draws <= MAX_IMAGE_SPAN_RUNS {
+            for_each_hybrid_run(kinds, span, ready, lcd_pass, tier, emit);
+            return true;
+        }
     }
-    true
+    emit(span, fallback);
+    false
 }
 
 /// Whether `load` initializes every destination pixel with opaque alpha (`>= 1.0`).

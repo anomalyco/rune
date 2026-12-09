@@ -65,6 +65,7 @@ pub mod cpu_boot;
 #[cfg_attr(not(target_os = "windows"), allow(unused_imports))]
 pub(crate) use layers::isolated_surfaces;
 pub use loss_latch::GpuLossPolicy;
+pub(crate) use upload::occluder_opaque_box_max_area;
 
 #[cfg(test)]
 mod abi_tests;
