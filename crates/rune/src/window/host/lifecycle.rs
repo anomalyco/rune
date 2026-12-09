@@ -782,11 +782,10 @@ impl Host {
         if let Some(w) = self.win.as_mut() && (all || !crate::window::Presented::is_valid(&w.presented)) {
             w.presented = None;
         }
-        if all && !self.launcher() {
-            self.app.rt_mut().drop_images();
+        let launcher = self.launcher();
+        if super::app::give_back_app(&mut *self.app, all, launcher) {
+            self.request_active_redraw();
         }
-        self.app.rt_mut().rest();
-        self.app.run_on_rest();
         if let Some((gpu, renderer)) = &mut self.gpu {
             // Out of sight, what the last frame used goes too, and the staging chunks, without
             // waiting on the GPU: work still in flight retires on a later turn (`retire_due`).

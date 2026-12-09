@@ -44,6 +44,9 @@ mod frame_move_tests;
 #[cfg(test)]
 #[path = "host/park_gpu_tests.rs"]
 mod park_gpu_tests;
+#[cfg(test)]
+#[path = "host/rest_tests.rs"]
+mod rest_tests;
 
 pub(in crate::window) use app::{CompositorFrame, WindowApp};
 use init::{HostInit, HostWaker};

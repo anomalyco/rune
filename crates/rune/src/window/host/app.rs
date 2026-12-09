@@ -29,6 +29,19 @@ pub(in crate::window) fn trim_unused_app(app: &mut dyn WindowApp) -> bool {
     stale
 }
 
+/// Runs the runtime and app half of [`crate::window::RestEffect::GiveBackUnused`] (`all == false`)
+/// or [`crate::window::RestEffect::GiveBackAll`] (`all == true`): drops images on unseen
+/// non-launcher windows, trims Rune's rest caches, invokes `on_rest` (if any), and returns whether
+/// a still-visible window (`!all`) became stale and needs a redraw.
+pub(in crate::window) fn give_back_app(app: &mut dyn WindowApp, all: bool, launcher: bool) -> bool {
+    if all && !launcher {
+        app.rt_mut().drop_images();
+    }
+    app.rt_mut().rest();
+    let stale = app.run_on_rest();
+    !all && stale
+}
+
 /// Everything the non-generic window host needs of its typed app state `S`.
 pub(crate) trait WindowApp {
     fn rt(&self) -> &RuntimeCore;
@@ -46,7 +59,7 @@ pub(crate) trait WindowApp {
     fn quit_cleanup_timeout(&self) -> Option<std::time::Duration>;
     fn keep_visible_during_quit_cleanup(&self) -> bool;
     fn run_on_quit_cleanup(&mut self, cleanup: crate::QuitCleanup) -> bool;
-    fn run_on_rest(&mut self);
+    fn run_on_rest(&mut self) -> bool;
     fn run_on_active_trim(&mut self) -> bool;
     fn queue_on_reopen(&mut self, has_visible_windows: bool) -> Option<Arc<AtomicBool>>;
     fn has_power(&self) -> bool;
@@ -540,14 +553,14 @@ impl<S: 'static> WindowApp for TypedWindowApp<S> {
         true
     }
 
-    fn run_on_rest(&mut self) {
+    fn run_on_rest(&mut self) -> bool {
         self.keep_layout();
-        if let Some(f) = self.on_rest {
-            #[cfg(feature = "hot")]
-            self.rt.update_if(|s, tx| crate::hot::patched_or_original!("on_rest", f, s, tx));
-            #[cfg(not(feature = "hot"))]
-            self.rt.update_if(f);
-        }
+        let Some(f) = self.on_rest else { return false };
+        #[cfg(feature = "hot")]
+        let stale = self.rt.update_if(|s, tx| crate::hot::patched_or_original!("on_rest", f, s, tx));
+        #[cfg(not(feature = "hot"))]
+        let stale = self.rt.update_if(f);
+        stale
     }
 
     fn run_on_active_trim(&mut self) -> bool {
