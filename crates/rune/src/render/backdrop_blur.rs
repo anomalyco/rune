@@ -9,9 +9,17 @@ use bytemuck::{Pod, Zeroable};
 
 use super::*;
 
+mod color;
+mod compute;
 mod pipelines;
 mod plan;
 
+pub use color::{
+    AlphaContract, BackdropColorSpace, BackdropPrefixSpec, ColorTransferPolicy, PainterPrefixKey,
+    TransferEncoding,
+};
+pub(in crate::render) use color::{BackdropSnapshotKey, jimenez_down13};
+pub use compute::BackdropFilterBackend;
 pub(super) use pipelines::WarmedBackdropBlur;
 pub(in crate::render) use plan::{LayerStep, Plan, level_scissor, plan_region};
 #[cfg(test)]
@@ -91,15 +99,23 @@ struct Record {
 struct Batch {
     /// Exclusive end index inside `BackdropBlur::batch_members` / `batch_regions`.
     end: u32,
+    /// Explicit painter-order prefix, color-space, clip, and optical-reach contract.
+    spec: BackdropPrefixSpec,
 }
 
 struct Pyramid {
     /// Level 0 in texels; level m is `size >> m`.
     size: [u32; 2],
+    /// Concrete downsample backend active for this pyramid allocation.
+    backend: compute::ResolvedBackend,
     down: Vec<wgpu::TextureView>,
     up: Vec<wgpu::TextureView>,
-    /// The down pass into level m + 1 reads level m.
+    /// Raster down pass into level m + 1 reads level m (empty in `ComputeDown` mode).
     down_binds: Vec<wgpu::BindGroup>,
+    /// Compute down pass into level 0, sampling the pooled backdrop of each format into `down[0]`.
+    compute_first: Vec<(wgpu::TextureFormat, wgpu::BindGroup)>,
+    /// Compute down pass into level m + 1 reading `down[m]` into storage view `down[m + 1]`.
+    compute_down_binds: Vec<wgpu::BindGroup>,
     /// The up pass into level m reads down level m + 1 (where the chain starts) or up level m + 1.
     up_binds: Vec<(wgpu::BindGroup, Option<wgpu::BindGroup>)>,
     /// Up level 0, what the composite samples.
@@ -111,6 +127,10 @@ struct Pyramid {
 
 pub(super) struct BackdropBlur {
     warmed: WarmedBackdropBlur,
+    backend: BackdropFilterBackend,
+    compute_caps: compute::ComputeDownCaps,
+    /// Lazily compiled only when `ResolvedBackend::ComputeDown` is actually selected.
+    compute_down: Option<compute::ComputeDownPipeline>,
     dummy: wgpu::TextureView,
     white: wgpu::Texture,
     white_view: wgpu::TextureView,
@@ -120,7 +140,7 @@ pub(super) struct BackdropBlur {
     pyramid: Option<Pyramid>,
     /// Releases `pyramid` after `BACKDROP_IDLE_FRAMES` consecutive prepared frames with no blur.
     pyramid_retention: pass::BackdropRetention,
-    /// The down pass into level 0, reading the pooled backdrop of each format.
+    /// The raster down pass into level 0, reading the pooled backdrop of each format.
     first: Vec<(wgpu::TextureFormat, wgpu::BindGroup)>,
     records: Vec<Record>,
     batches: Vec<Batch>,
@@ -163,8 +183,12 @@ impl BackdropBlur {
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
+        let compute_caps = compute::ComputeDownCaps::from_device(device);
         BackdropBlur {
             warmed,
+            backend: BackdropFilterBackend::Auto,
+            compute_caps,
+            compute_down: None,
             dummy,
             white,
             white_view,
@@ -209,11 +233,21 @@ impl BackdropBlur {
         })
     }
 
+    pub(super) fn set_backend(&mut self, backend: BackdropFilterBackend) {
+        self.backend = backend;
+    }
+
+    #[cfg(test)]
+    pub(super) fn resolved_backend(&self) -> Option<compute::ResolvedBackend> {
+        self.pyramid.as_ref().map(|p| p.backend)
+    }
+
     /// Drops the blur pyramid and its per-frame scratch buffers while leaving live backdrop source
     /// bindings intact.
     pub(super) fn drop_pyramid(&mut self) {
         self.pyramid = None;
         self.pyramid_retention = pass::BackdropRetention::Active;
+        self.records = Vec::new();
         self.inputs = Vec::new();
         self.surface_positions = Vec::new();
         self.batches = Vec::new();
@@ -222,10 +256,13 @@ impl BackdropBlur {
         self.levels = Vec::new();
     }
 
-    /// Drops the cached source bind group for `format` when its pooled backdrop texture is freed,
-    /// so `wgpu` does not keep the dropped texture alive through `first`.
+    /// Drops the cached source bind groups for `format` when its pooled backdrop texture is freed,
+    /// so `wgpu` does not keep the dropped texture alive through `first` or `compute_first`.
     pub(super) fn unbind_backdrop(&mut self, format: wgpu::TextureFormat) {
         self.first.retain(|(f, _)| *f != format);
+        if let Some(pyramid) = &mut self.pyramid {
+            pyramid.compute_first.retain(|(f, _)| *f != format);
+        }
     }
 
     #[cfg(test)]
@@ -272,6 +309,15 @@ impl BackdropBlur {
             Some(slot) => slot.1 = bind,
             None => self.first.push((format, bind)),
         }
+        if let (Some(pyramid), Some(pipe)) = (&mut self.pyramid, &self.compute_down)
+            && matches!(pyramid.backend, compute::ResolvedBackend::ComputeDown(_))
+        {
+            let cbind = pipe.bind(device, view, &self.warmed.sampler, &pyramid.down[0], &self.uniforms);
+            match pyramid.compute_first.iter_mut().find(|(f, _)| *f == format) {
+                Some(slot) => slot.1 = cbind,
+                None => pyramid.compute_first.push((format, cbind)),
+            }
+        }
     }
 
     pub(super) fn ensure_composite(&mut self, device: &wgpu::Device, format: wgpu::TextureFormat) {
@@ -299,31 +345,53 @@ impl BackdropBlur {
         self.capacity
     }
 
-    /// Makes the pyramid's level 0 fit `need` texels (in `STEP`s), shrinking back to `need` when
-    /// `have` exceeds four times `need`'s area (matching `Renderer::backdrop_frame`).
-    fn ensure_pyramid(&mut self, device: &wgpu::Device, need: [u32; 2], cap: [u32; 2]) {
+    /// Makes the pyramid's level 0 fit `need` texels (in `STEP`s) for the resolved backend,
+    /// shrinking back to `need` when `have` exceeds four times `need`'s area.
+    fn ensure_pyramid(&mut self, device: &wgpu::Device, need: [u32; 2], cap: [u32; 2], backdrops: &[pass::Backdrop]) {
         let have = self.pyramid.as_ref().map(|p| p.size);
         let size = plan::pyramid_target_size(have, need, cap);
-        if have == Some(size) { return; }
+        let backend = compute::resolve_backend(self.backend, self.warmed.format, size, self.compute_caps);
+        if have == Some(size) && self.pyramid.as_ref().is_some_and(|p| p.backend == backend) { return; }
         let mips = MIPS;
-        let chain = |label| {
+        let chain = |label, format, usage| {
             let t = device.create_texture(&wgpu::TextureDescriptor {
                 label: Some(label),
                 size: wgpu::Extent3d { width: size[0], height: size[1], depth_or_array_layers: 1 },
                 mip_level_count: mips,
                 sample_count: 1,
                 dimension: wgpu::TextureDimension::D2,
-                format: self.warmed.format,
-                usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+                format,
+                usage,
                 view_formats: &[],
             });
             (0..mips)
                 .map(|m| t.create_view(&wgpu::TextureViewDescriptor { base_mip_level: m, mip_level_count: Some(1), ..Default::default() }))
                 .collect::<Vec<_>>()
         };
-        let (down, up) = (chain("backdrop blur down"), chain("backdrop blur up"));
+        let render_usage = wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING;
+        let (down_fmt, down_usage) = match backend {
+            compute::ResolvedBackend::RasterDual => (self.warmed.format, render_usage),
+            compute::ResolvedBackend::ComputeDown(sf) => {
+                (sf.wgpu_format(), wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::STORAGE_BINDING)
+            }
+        };
+        let down = chain("backdrop blur down", down_fmt, down_usage);
+        let up = chain("backdrop blur up", self.warmed.format, render_usage);
         let m = down.len();
-        let down_binds = (1..m).map(|k| self.level_bind(device, &down[k - 1], &self.dummy)).collect();
+        let (down_binds, compute_first, compute_down_binds) = match backend {
+            compute::ResolvedBackend::RasterDual => (
+                (1..m).map(|k| self.level_bind(device, &down[k - 1], &self.dummy)).collect(),
+                Vec::new(),
+                Vec::new(),
+            ),
+            compute::ResolvedBackend::ComputeDown(sf) => {
+                let pipe = self.compute_down.take().filter(|p| p.format == sf).unwrap_or_else(|| compute::ComputeDownPipeline::new(device, sf));
+                let c_first = backdrops.iter().map(|bd| (bd.format, pipe.bind(device, &bd.view, &self.warmed.sampler, &down[0], &self.uniforms))).collect();
+                let c_down = (1..m).map(|k| pipe.bind(device, &down[k - 1], &self.warmed.sampler, &down[k], &self.uniforms)).collect();
+                self.compute_down = Some(pipe);
+                (Vec::new(), c_first, c_down)
+            }
+        };
         let up_binds = (0..m.saturating_sub(1))
             .map(|k| (self.level_bind(device, &down[k + 1], &down[k]), (k + 2 < m).then(|| self.level_bind(device, &up[k + 1], &down[k]))))
             .collect();
@@ -338,13 +406,13 @@ impl BackdropBlur {
         });
         let result = result_bind("backdrop blur result", &up[0]);
         let mask = result_bind("backdrop blur mask", &self.white_view);
-        self.pyramid = Some(Pyramid { size, down, up, down_binds, up_binds, result, mask });
+        self.pyramid = Some(Pyramid { size, backend, down, up, down_binds, compute_first, compute_down_binds, up_binds, result, mask });
     }
 
-    /// Records one down pass and one up pass per mip level across all `members` of a batch,
-    /// scissoring each member to its disjoint tile inside the shared pyramid texture.
+    /// Records one down pass (compute or raster) and one raster up pass per mip level across all
+    /// `members` of a batch, bounding each member to its disjoint tile inside the shared pyramid.
     fn encode_batch(&self, encoder: &mut wgpu::CommandEncoder, format: wgpu::TextureFormat, members: &[u32]) {
-        let (Some(pyramid), Some((_, first))) = (&self.pyramid, self.first.iter().find(|(f, _)| *f == format)) else { return };
+        let Some(pyramid) = &self.pyramid else { return };
         let Some(max_n) = members.iter().map(|&idx| self.records[idx as usize].levels).max() else { return };
         fn open_pass<'e>(encoder: &'e mut wgpu::CommandEncoder, dst: &wgpu::TextureView) -> wgpu::RenderPass<'e> {
             encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
@@ -362,21 +430,30 @@ impl BackdropBlur {
                 multiview_mask: None,
             })
         }
-        for m in 0..=max_n {
-            let mut pass = open_pass(encoder, &pyramid.down[m]);
-            pass.set_pipeline(&self.warmed.down);
-            let bind = if m == 0 { first } else { &pyramid.down_binds[m - 1] };
-            let uniform = if m == 0 { MIPS as usize } else { m };
-            for &idx in members {
-                let record = &self.records[idx as usize];
-                if record.levels < m { continue; }
-                let (x, y, w, h) = plan::tile_level_scissor(
-                    record.region, record.origin, record.tile_origin, record.tile_size,
-                    pyramid.size, record.batched, m,
-                );
-                pass.set_scissor_rect(x, y, w, h);
-                pass.set_bind_group(0, bind, &[((record.slot * SLOTS + uniform) as u64 * SLOT) as u32]);
-                pass.draw(0..3, 0..1);
+        match pyramid.backend {
+            compute::ResolvedBackend::ComputeDown(_) => {
+                let (Some(pipe), Some((_, c_first))) = (&self.compute_down, pyramid.compute_first.iter().find(|(f, _)| *f == format)) else { return };
+                pipe.encode_down_chain(encoder, c_first, &pyramid.compute_down_binds, pyramid.size, max_n, members, &self.records);
+            }
+            compute::ResolvedBackend::RasterDual => {
+                let Some((_, first)) = self.first.iter().find(|(f, _)| *f == format) else { return };
+                for m in 0..=max_n {
+                    let mut pass = open_pass(encoder, &pyramid.down[m]);
+                    pass.set_pipeline(&self.warmed.down);
+                    let bind = if m == 0 { first } else { &pyramid.down_binds[m - 1] };
+                    let uniform = if m == 0 { MIPS as usize } else { m };
+                    for &idx in members {
+                        let record = &self.records[idx as usize];
+                        if record.levels < m { continue; }
+                        let (x, y, w, h) = plan::tile_level_scissor(
+                            record.region, record.origin, record.tile_origin, record.tile_size,
+                            pyramid.size, record.batched, m,
+                        );
+                        pass.set_scissor_rect(x, y, w, h);
+                        pass.set_bind_group(0, bind, &[((record.slot * SLOTS + uniform) as u64 * SLOT) as u32]);
+                        pass.draw(0..3, 0..1);
+                    }
+                }
             }
         }
         for m in (0..max_n).rev() {
@@ -442,12 +519,39 @@ fn write_record_uniforms(dst: &mut [u8], record: &Record, share: f32, pyramid_si
             map,
             place,
         };
+        let down_mip = (m == MIPS as usize).then_some(0).or_else(|| (1..=record.levels).contains(&m).then_some(m));
+        let scissor = down_mip.map_or([0; 4], |dm| {
+            let (x, y, w, h) = plan::tile_level_scissor(record.region, record.origin, record.tile_origin, record.tile_size, pyramid_size, record.batched, dm);
+            [x, y, w, h]
+        });
+        let down_level = compute::DownLevel { level, scissor };
         let at = (record.slot * SLOTS + m) * SLOT as usize;
-        dst[at..at + std::mem::size_of::<Level>()].copy_from_slice(bytemuck::bytes_of(&level));
+        dst[at..at + std::mem::size_of::<compute::DownLevel>()].copy_from_slice(bytemuck::bytes_of(&down_level));
     }
 }
 
 impl Renderer {
+    /// Active downsample filter backend policy for in-window `El::backdrop_blur` pyramids.
+    #[inline]
+    pub fn backdrop_filter_backend(&self) -> BackdropFilterBackend {
+        self.backdrop_filter_backend
+    }
+
+    /// Selects the downsample filter backend policy for in-window `El::backdrop_blur` pyramids.
+    /// Defaults to [`BackdropFilterBackend::Auto`]; [`BackdropFilterBackend::ComputeDown`] falls
+    /// back safely to raster when device limits or pixel format prohibit core RGBA storage output.
+    pub fn set_backdrop_filter_backend(&mut self, backend: BackdropFilterBackend) {
+        self.backdrop_filter_backend = backend;
+        if let Some(blur) = &mut self.backdrop_blur {
+            blur.set_backend(backend);
+        }
+    }
+
+    /// Planned [`BackdropPrefixSpec`] snapshot contracts for the most recently prepared frame.
+    pub fn backdrop_blur_specs(&self) -> impl Iterator<Item = BackdropPrefixSpec> + '_ {
+        self.backdrop_blur.iter().flat_map(|b| b.batches.iter().map(|batch| batch.spec))
+    }
+
     pub(super) fn has_backdrop_blur(&self) -> bool {
         self.backdrop_blur.as_ref().is_some_and(|b| !b.records.is_empty())
     }
@@ -493,6 +597,7 @@ impl Renderer {
             .as_mut()
             .map_or_else(Vec::new, |b| std::mem::take(&mut b.inputs));
         inputs.clear();
+        let layer_fmt = self.layer_format();
         for (at, i) in &self.effects {
             if i.kind() != Some(Kind::BackdropBlur) { continue; }
             let Some((target, _)) = self.effect_target(*at) else { continue };
@@ -504,7 +609,10 @@ impl Renderer {
                     plan::composite_within_viewport(i, origin, size, (vw, vh))
                 }
             };
-            inputs.push(plan::PreparedInput { at: *at, target, batchable, plan });
+            let src_fmt = if target.is_some() { layer_fmt } else { self.format };
+            let color = ColorTransferPolicy::from_format(src_fmt, self.srgb_blend, false);
+            let clip_rect = plan::clip_bounds(i, (vw, vh));
+            inputs.push(plan::PreparedInput { at: *at, target, batchable, color, clip_rect, plan });
         }
         let mut surface_positions = self
             .backdrop_blur
@@ -514,13 +622,14 @@ impl Renderer {
         if let Some(s) = &self.surfaces {
             surface_positions.extend((0..s.len()).map(|i| s.before_instance(i)));
         }
+        let pyramid_fmt = inputs.iter().fold(layer_fmt, |acc, inp| inp.color.pyramid_format(acc));
         let staging = self.uploads.staging(device, queue);
-        let layer_fmt = self.layer_format();
         if self.backdrop_blur.is_none() {
             let mut blur = match self.harvest_warmed_backdrop_blur() {
-                Some(warmed) if warmed.format == layer_fmt => BackdropBlur::from_warmed(device, warmed),
-                _ => BackdropBlur::new(device, &self.bind_layout, self.uber_key, layer_fmt),
+                Some(warmed) if warmed.format == pyramid_fmt => BackdropBlur::from_warmed(device, warmed),
+                _ => BackdropBlur::new(device, &self.bind_layout, self.uber_key, pyramid_fmt),
             };
+            blur.set_backend(self.backdrop_filter_backend);
             for bd in &self.backdrops { blur.bind_backdrop(device, bd.format, &bd.view); }
             self.backdrop_blur = Some(blur);
         }
@@ -568,7 +677,7 @@ impl Renderer {
         }
         let cap = plan::pyramid_cap(need, max_dim);
         let _retention = blur.pyramid_retention.step(pass::BackdropRetentionEvent::Used);
-        blur.ensure_pyramid(device, need, cap);
+        blur.ensure_pyramid(device, need, cap, &self.backdrops);
         let Some(pyramid_size) = blur.pyramid.as_ref().map(|p| p.size) else {
             blur.inputs = inputs;
             blur.surface_positions = surface_positions;
@@ -613,7 +722,7 @@ impl Renderer {
                 blur.records[input_idx] = rec;
                 write_record_uniforms(&mut blur.levels, &rec, inp.plan.share, pyramid_size, corner, held);
             }
-            blur.batches.push(Batch { end: blur.batch_members.len() as u32 });
+            blur.batches.push(Batch { end: blur.batch_members.len() as u32, spec: group.spec });
         }
         blur.inputs = inputs;
         blur.surface_positions = surface_positions;
@@ -646,16 +755,23 @@ impl Renderer {
         let [sx, sy, sw, sh] = scope.unwrap_or([0, 0, size[0], size[1]]);
         let (x0, y0, x1, y1) = (x0.max(sx), y0.max(sy), x1.min(sx + sw), y1.min(sy + sh));
         if x1 <= x0 || y1 <= y0 { return; }
-        if pass.blur_batch() != Some(record.batch) {
-            let batch_end = blur.batches[record.batch as usize].end as usize;
+        let batch = &blur.batches[record.batch as usize];
+        let opaque = target.is_none() && pass.is_opaque();
+        let snapshot_key = BackdropSnapshotKey {
+            batch: record.batch,
+            prefix: batch.spec.prefix,
+            color: ColorTransferPolicy::from_format(format, self.srgb_blend, opaque),
+        };
+        if pass.blur_snapshot() != Some(snapshot_key) {
+            let batch_end = batch.end as usize;
             let start = record.batch_pos as usize;
             let members = &blur.batch_members[start..batch_end];
             let regions = &blur.batch_regions[start..batch_end];
             let split = pass.split(self, format, origin, size, target.is_some(), Some(regions), |encoder, backdrop| {
-                blur.encode_batch(encoder, backdrop.format, members);
+                blur.encode_batch(encoder, backdrop.color.source_format, members);
             });
             if split.is_none() { return; }
-            pass.set_blur_batch(Some(record.batch));
+            pass.set_blur_snapshot(Some(snapshot_key));
         }
         let bind = match target {
             Some(index) => &self.layers.targets[index].as_ref().unwrap().base,

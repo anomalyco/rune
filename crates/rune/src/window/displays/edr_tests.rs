@@ -123,6 +123,31 @@ fn transient_bounce_back_to_last_suppresses_spurious_callback() {
     assert_eq!(watch.flush_for_frame(|| Some(EdrHeadroom::new(2.0, 16.0, None))), None);
 }
 
+#[test]
+fn unverified_backend_fallback_stays_at_sdr_with_zero_redraws() {
+    let mut watch = EdrWatch::default();
+    assert_eq!(watch.last(), EdrHeadroom::SDR);
+    assert_eq!(watch.on_notification(true, || None), EdrNotice::Unchanged);
+    assert_eq!(watch.last(), EdrHeadroom::SDR);
+    let mut samples = 0;
+    assert_eq!(watch.flush_for_frame(|| { samples += 1; None }), None);
+    assert_eq!(samples, 0, "clean fallback after None must not query on frame");
+}
+
+#[test]
+fn stale_phase_after_reset_armed_flushes_directly_and_handles_hdr_to_sdr_move() {
+    let mut watch = EdrWatch::default();
+    watch.seed(EdrHeadroom::new(8.0, 16.0, Some(10.0)));
+    watch.reset_armed();
+    // Window moved to an SDR display while occluded and immediately draws without a second notice.
+    assert_eq!(watch.flush_for_frame(|| Some(EdrHeadroom::SDR)), Some(EdrHeadroom::SDR));
+    assert_eq!(watch.last(), EdrHeadroom::SDR);
+    // Subsequent frame is Clean and performs zero queries.
+    let mut queries = 0;
+    assert_eq!(watch.flush_for_frame(|| { queries += 1; Some(EdrHeadroom::SDR) }), None);
+    assert_eq!(queries, 0);
+}
+
 #[cfg(not(target_arch = "wasm32"))]
 #[test]
 fn app_and_window_specs_retain_on_edr_headroom_hook() {

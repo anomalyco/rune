@@ -56,16 +56,38 @@ impl<S: 'static> crate::App<S> {
     }
 }
 
+/// Explicit phase of [`EdrWatch`]; makes armed-but-clean states unrepresentable.
+#[cfg(any(test, not(target_arch = "wasm32")))]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum WatchPhase {
+    /// Last committed headroom matches the latest observed display notification.
+    #[default]
+    Clean,
+    /// Marked stale (for example after occlusion reset); the next drawn frame re-samples once.
+    Stale,
+    /// A headroom change armed one paced frame redraw; further notifications coalesce without
+    /// querying the OS until the frame flushes.
+    FrameArmed,
+}
+
 /// Pure, frame-paced coalescing state machine for per-window [`EdrHeadroom`] updates.
 ///
-/// Tracks the last committed [`EdrHeadroom`], whether an OS notification or window move marked it
-/// stale (`dirty`), and whether a paced frame redraw has already been armed (`frame_armed`).
+/// Cross-platform headroom contract:
+/// - **macOS**: queried from the hosting `NSScreen` (with main-screen fallback on init).
+/// - **iOS**: sampled per frame via `UIScreen` (`currentEDRHeadroom` / `potentialEDRHeadroom`,
+///   iOS 16+) in `platform::ios::view::step`.
+/// - **Windows**: derived from `wgpu::Surface::display_hdr_info` DXGI luminance while HDR output
+///   is active, or [`EdrHeadroom::SDR`] when SDR output is active.
+/// - **Wayland / X11 / Android**: queries `wgpu::Surface::display_hdr_info` and falls back
+///   explicitly to [`EdrHeadroom::SDR`] whenever the backend reports no verified HDR info;
+///   never synthesizes `> 1.0` headroom when unverified.
+/// - **Web (`wasm32`) / headless**: reports [`EdrHeadroom::SDR`] unless explicitly overridden via
+///   [`Runtime::set_edr_headroom`](crate::Runtime::set_edr_headroom).
 #[cfg(any(test, not(target_arch = "wasm32")))]
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub(crate) struct EdrWatch {
     last: EdrHeadroom,
-    dirty: bool,
-    frame_armed: bool,
+    phase: WatchPhase,
 }
 
 #[cfg(any(test, not(target_arch = "wasm32")))]
@@ -77,8 +99,7 @@ impl EdrWatch {
         let clean = initial.sanitized();
         let changed = self.last != clean;
         self.last = clean;
-        self.dirty = false;
-        self.frame_armed = false;
+        self.phase = WatchPhase::Clean;
         changed
     }
 
@@ -91,11 +112,10 @@ impl EdrWatch {
 
     /// Handles an OS screen-parameter notification or display move.
     ///
-    /// - When a frame is already armed (`frame_armed == true`), coalesces without calling `peek`
-    ///   or requesting another redraw.
-    /// - When idle, calls `peek()`. If headroom is unchanged (or unavailable), clears `dirty` and
-    ///   returns `EdrNotice::Unchanged` so unrelated display notifications cause zero redraws.
-    /// - When headroom changed and `wants_redraw` is `true`, marks `frame_armed = true` and
+    /// - In `FrameArmed`, coalesces without calling `peek` or requesting another redraw.
+    /// - In `Clean` / `Stale`, calls `peek()`. If headroom is unavailable or unchanged, returns
+    ///   to `Clean` with `EdrNotice::Unchanged` so unrelated notifications cause zero redraws.
+    /// - When headroom changed and `wants_redraw` is `true`, transitions to `FrameArmed` and
     ///   returns `EdrNotice::RequestRedraw` so [`Self::flush_for_frame`] delivers the freshest
     ///   sample once on the upcoming paced frame.
     /// - When headroom changed and `wants_redraw` is `false` (no compositor, no `on_edr_headroom`,
@@ -106,41 +126,39 @@ impl EdrWatch {
         wants_redraw: bool,
         peek: impl FnOnce() -> Option<EdrHeadroom>,
     ) -> EdrNotice {
-        self.dirty = true;
-        if self.frame_armed {
+        if self.phase == WatchPhase::FrameArmed {
             return EdrNotice::Coalesced;
         }
         let Some(sample) = peek().map(EdrHeadroom::sanitized) else {
-            self.dirty = false;
+            self.phase = WatchPhase::Clean;
             return EdrNotice::Unchanged;
         };
         if sample == self.last {
-            self.dirty = false;
+            self.phase = WatchPhase::Clean;
             return EdrNotice::Unchanged;
         }
         if wants_redraw {
-            self.frame_armed = true;
+            self.phase = WatchPhase::FrameArmed;
             EdrNotice::RequestRedraw
         } else {
             self.last = sample;
-            self.dirty = false;
+            self.phase = WatchPhase::Clean;
             EdrNotice::SilentUpdate(sample)
         }
     }
 
     /// Called once per drawn frame right before `Runtime::frame` / `Compositor::render`.
     ///
-    /// Does zero work when neither `dirty` nor `frame_armed` is set. Otherwise clears both flags,
-    /// takes one fresh sample, and returns `Some(next)` strictly when `next != self.last`.
+    /// Does zero work when `Clean`. Otherwise transitions back to `Clean`, takes one fresh
+    /// sample, and returns `Some(next)` strictly when `next != self.last`.
     pub(crate) fn flush_for_frame(
         &mut self,
         sample: impl FnOnce() -> Option<EdrHeadroom>,
     ) -> Option<EdrHeadroom> {
-        if !self.dirty && !self.frame_armed {
+        if self.phase == WatchPhase::Clean {
             return None;
         }
-        self.dirty = false;
-        self.frame_armed = false;
+        self.phase = WatchPhase::Clean;
         let next = sample()?.sanitized();
         if next == self.last {
             return None;
@@ -149,12 +167,11 @@ impl EdrWatch {
         Some(next)
     }
 
-    /// Resets any armed redraw when the window becomes covered or occluded so uncovering
-    /// re-samples cleanly.
+    /// Resets any armed redraw when the window becomes covered or occluded so uncovering or the
+    /// next drawn frame re-samples cleanly.
     #[inline]
     pub(crate) fn reset_armed(&mut self) {
-        self.frame_armed = false;
-        self.dirty = true;
+        self.phase = WatchPhase::Stale;
     }
 }
 
@@ -173,6 +190,33 @@ pub(crate) enum EdrNotice {
     SilentUpdate(EdrHeadroom),
 }
 
+/// Reads verified per-window EDR headroom without inventing `> 1.0` values on platforms whose
+/// backend has not reported HDR luminance or headroom metadata.
+#[cfg(not(target_arch = "wasm32"))]
+fn query_window_edr(
+    win: Option<&crate::window::surface::Win>,
+    gpu: Option<&(std::sync::Arc<crate::render::Gpu>, crate::render::Renderer)>,
+    allow_main_fallback: bool,
+) -> Option<EdrHeadroom> {
+    #[cfg(target_os = "macos")]
+    {
+        let _ = gpu;
+        win.and_then(|w| crate::platform::macos::edr::window_edr_headroom(&w.window))
+            .or_else(|| {
+                allow_main_fallback
+                    .then(crate::platform::macos::edr::main_screen_edr_headroom)
+                    .flatten()
+            })
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = allow_main_fallback;
+        let surface = win.and_then(|w| w.surface.as_ref())?;
+        let (gpu, _) = gpu?;
+        EdrHeadroom::from_display_hdr_info(&surface.display_hdr_info(&gpu.adapter))
+    }
+}
+
 #[cfg(not(target_arch = "wasm32"))]
 impl crate::window::host::Host {
     #[inline]
@@ -187,36 +231,12 @@ impl crate::window::host::Host {
             || self.app.rt().host.edr_headroom_read
     }
 
-    fn sample_edr_headroom(&self, allow_main_fallback: bool) -> Option<EdrHeadroom> {
-        #[cfg(target_os = "macos")]
-        {
-            self.win
-                .as_ref()
-                .and_then(|w| crate::platform::macos::edr::window_edr_headroom(&w.window))
-                .or_else(|| {
-                    allow_main_fallback
-                        .then(crate::platform::macos::edr::main_screen_edr_headroom)
-                        .flatten()
-                })
-        }
-        #[cfg(target_os = "windows")]
-        {
-            let _ = allow_main_fallback;
-            let surface = self.win.as_ref().and_then(|w| w.surface.as_ref())?;
-            let (gpu, _) = self.gpu.as_ref()?;
-            EdrHeadroom::from_display_hdr_info(&surface.display_hdr_info(&gpu.adapter))
-        }
-        #[cfg(not(any(target_os = "macos", target_os = "windows")))]
-        {
-            let _ = allow_main_fallback;
-            Some(EdrHeadroom::SDR)
-        }
-    }
-
     /// Samples initial [`EdrHeadroom`] when a native window is created and installs the platform
     /// change observer when the window uses `wide_color` or registered `on_edr_headroom`.
+    /// Falls back explicitly to [`EdrHeadroom::SDR`] when the backend reports no verified HDR info.
     pub(in crate::window) fn init_edr_headroom(&mut self) {
-        let initial = self.sample_edr_headroom(true).unwrap_or(EdrHeadroom::SDR);
+        let initial = query_window_edr(self.win.as_ref(), self.gpu.as_ref(), true)
+            .unwrap_or(EdrHeadroom::SDR);
         let _ = self.edr_watch.seed(initial);
         let _ = self.app.rt_mut().sync_edr_headroom(initial);
         self.ensure_edr_observer();
@@ -263,25 +283,9 @@ impl crate::window::host::Host {
         let wants_redraw = self.wants_edr_redraw();
         let notice = {
             let win = self.win.as_ref();
-            #[cfg(target_os = "windows")]
             let gpu = self.gpu.as_ref();
-            self.edr_watch.on_notification(wants_redraw, || {
-                #[cfg(target_os = "macos")]
-                {
-                    win.and_then(|w| crate::platform::macos::edr::window_edr_headroom(&w.window))
-                }
-                #[cfg(target_os = "windows")]
-                {
-                    let surface = win.and_then(|w| w.surface.as_ref())?;
-                    let (gpu, _) = gpu?;
-                    EdrHeadroom::from_display_hdr_info(&surface.display_hdr_info(&gpu.adapter))
-                }
-                #[cfg(not(any(target_os = "macos", target_os = "windows")))]
-                {
-                    let _ = win;
-                    None
-                }
-            })
+            self.edr_watch
+                .on_notification(wants_redraw, || query_window_edr(win, gpu, false))
         };
         match notice {
             EdrNotice::Coalesced | EdrNotice::Unchanged => {}
@@ -308,25 +312,9 @@ impl crate::window::host::Host {
         }
         let next = {
             let win = self.win.as_ref();
-            #[cfg(target_os = "windows")]
             let gpu = self.gpu.as_ref();
-            self.edr_watch.flush_for_frame(|| {
-                #[cfg(target_os = "macos")]
-                {
-                    win.and_then(|w| crate::platform::macos::edr::window_edr_headroom(&w.window))
-                }
-                #[cfg(target_os = "windows")]
-                {
-                    let surface = win.and_then(|w| w.surface.as_ref())?;
-                    let (gpu, _) = gpu?;
-                    EdrHeadroom::from_display_hdr_info(&surface.display_hdr_info(&gpu.adapter))
-                }
-                #[cfg(not(any(target_os = "macos", target_os = "windows")))]
-                {
-                    let _ = win;
-                    None
-                }
-            })
+            self.edr_watch
+                .flush_for_frame(|| query_window_edr(win, gpu, false))
         };
         let Some(next) = next else { return false };
         let _ = self.app.rt_mut().sync_edr_headroom(next);

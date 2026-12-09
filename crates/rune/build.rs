@@ -40,6 +40,8 @@ fn main() {
     let outline_wgsl = read("src/shaders/outline.wgsl");
     let layer_blur_wgsl = read("src/shaders/layer_blur.wgsl");
     let backdrop_blur_wgsl = read("src/shaders/backdrop_blur.wgsl");
+    let backdrop_blur_down_wgsl = read("src/shaders/backdrop_blur_down.wgsl");
+    assert_jimenez_down13_parity(&backdrop_blur_wgsl, &backdrop_blur_down_wgsl);
     let backdrop_composite_wgsl = read("src/shaders/backdrop_composite.wgsl");
     let surface_alpha_wgsl = read("src/shaders/surface_alpha.wgsl");
 
@@ -104,6 +106,7 @@ fn main() {
     let outline_embed = embed(&outline_wgsl);
     let layer_blur_embed = embed(&layer_blur_wgsl);
     let backdrop_blur_embed = embed(&backdrop_blur_wgsl);
+    let backdrop_blur_down_embed = embed(&backdrop_blur_down_wgsl);
     let backdrop_composite_embed = embed(&backdrop_composite_wgsl);
     let surface_alpha_embed = embed(&surface_alpha_wgsl);
     let glyph_branch = if is_wasm { wgsl_minify::minify(GLYPH_BRANCH) } else { GLYPH_BRANCH.to_owned() };
@@ -120,6 +123,7 @@ fn main() {
     write("outline.wgsl", &outline_embed);
     write("layer_blur.wgsl", &layer_blur_embed);
     write("backdrop_blur.wgsl", &backdrop_blur_embed);
+    write("backdrop_blur_down.wgsl", &backdrop_blur_down_embed);
     write("backdrop_composite.wgsl", &backdrop_composite_embed);
     write("surface_alpha.wgsl", &surface_alpha_embed);
     write("uber_wgsl.rs", &format!(
@@ -133,6 +137,8 @@ fn main() {
          pub(crate) const LAYER_BLUR: &str = include_str!(concat!(env!(\"OUT_DIR\"), \"/layer_blur.wgsl\"));\n\
          /// Backdrop blur shader (`backdrop_blur.wgsl`), embedded once.\n\
          pub(crate) const BACKDROP_BLUR: &str = include_str!(concat!(env!(\"OUT_DIR\"), \"/backdrop_blur.wgsl\"));\n\
+         /// Region-bounded compute backdrop downsample shader (`backdrop_blur_down.wgsl`), embedded once.\n\
+         pub(crate) const BACKDROP_BLUR_DOWN: &str = include_str!(concat!(env!(\"OUT_DIR\"), \"/backdrop_blur_down.wgsl\"));\n\
          /// Backdrop composite shader (`backdrop_composite.wgsl`), embedded once.\n\
          pub(crate) const BACKDROP_COMPOSITE: &str = include_str!(concat!(env!(\"OUT_DIR\"), \"/backdrop_composite.wgsl\"));\n\
          /// Surface alpha shader (`surface_alpha.wgsl`), embedded once.\n\
@@ -156,6 +162,47 @@ fn main() {
          #[cfg_attr(not(target_os = \"windows\"), allow(dead_code))]\n\
          pub(crate) const PINNED_VS_BLAKE3: &str = \"{pinned_vs}\";\n",
         pinned_wgsl[0], pinned_wgsl[1], pinned_wgsl[2], pinned_fs[0], pinned_fs[1], pinned_fs[2]));
+}
+
+/// Verifies that the raster (`backdrop_blur.wgsl::fs_down`) and compute
+/// (`backdrop_blur_down.wgsl::cs_down`) Jimenez 13-tap downsample shaders share identical tap
+/// offset coordinates and weight summation expressions without perturbing precompiled hashes.
+fn assert_jimenez_down13_parity(raster_wgsl: &str, compute_wgsl: &str) {
+    let normalize = |src: &str| {
+        src.lines()
+            .map(|l| l.split_once("//").map_or(l, |(code, _)| code))
+            .collect::<Vec<_>>()
+            .join(" ")
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ")
+    };
+    let extract_taps_and_sum = |path: &str, src: &str, prefix: &str| -> (String, String) {
+        let norm = normalize(src);
+        let start = norm
+            .find("let a = s(uv + t * vec2<f32>(-2.0, -2.0));")
+            .unwrap_or_else(|| panic!("{path}: missing Jimenez 13-tap start"));
+        let tail = &norm[start..];
+        let sum_at = tail
+            .find(prefix)
+            .unwrap_or_else(|| panic!("{path}: missing Jimenez 13-tap sum prefix `{prefix}`"));
+        let taps = tail[..sum_at].trim().to_owned();
+        let after = &tail[sum_at + prefix.len()..];
+        let end = after
+            .find(';')
+            .unwrap_or_else(|| panic!("{path}: missing `;` after Jimenez 13-tap sum"));
+        (taps, after[..end].trim().to_owned())
+    };
+    let (r_taps, r_sum) = extract_taps_and_sum("src/shaders/backdrop_blur.wgsl", raster_wgsl, "return ");
+    let (c_taps, c_sum) = extract_taps_and_sum("src/shaders/backdrop_blur_down.wgsl", compute_wgsl, "let col = ");
+    assert_eq!(
+        r_taps, c_taps,
+        "backdrop_blur_down.wgsl 13-tap coordinates drifted from backdrop_blur.wgsl"
+    );
+    assert_eq!(
+        r_sum, c_sum,
+        "backdrop_blur_down.wgsl 13-tap weights drifted from backdrop_blur.wgsl"
+    );
 }
 
 /// Finds the unique top-level `const PINNED_KIND: f32 = ...;` declaration in `shader.wgsl`.

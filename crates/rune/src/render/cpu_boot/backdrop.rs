@@ -113,8 +113,8 @@ pub(super) struct Blurred {
     place: [f32; 4],
 }
 
-/// Blurs the window's pixels under `rec`: `window(x, y)` reads pixel `(x, y)` as the target
-/// holds it, R, G, B, A in 0..=1.
+/// Blurs the window's pixels under `rec`: `window(x, y)` reads premultiplied pixel `(x, y)` as
+/// the target holds it (including negative wide-gamut and `> 1.0` extended-range float channels).
 pub(super) fn blur(rec: &Record, viewport: (u32, u32), exec: &dyn Exec, window: impl Fn(u32, u32) -> [f32; 4] + Sync) -> Blurred {
     let [pw, ph] = rec.size;
     let extent = [pw as f32 * 2.0, ph as f32 * 2.0];
@@ -218,20 +218,15 @@ pub(super) fn blur(rec: &Record, viewport: (u32, u32), exec: &dyn Exec, window: 
     }    Blurred { up: coarse.unwrap_or_else(|| down.swap_remove(0)), place: [rec.origin[0], rec.origin[1], extent[0], extent[1]] }
 }
 
-/// `fs_down`'s 13 taps, `s` sampling at a texel offset, summed in its order.
+/// `fs_down`'s 13 taps, `s` sampling at a texel offset, summed in canonical shader order.
 fn down13(s: impl Fn([f32; 2]) -> [f32; 4]) -> [f32; 4] {
-    let (a, b, c) = (s([-2.0, -2.0]), s([0.0, -2.0]), s([2.0, -2.0]));
-    let (d, e) = (s([-1.0, -1.0]), s([1.0, -1.0]));
-    let (f, g, h) = (s([-2.0, 0.0]), s([0.0, 0.0]), s([2.0, 0.0]));
-    let (i, j) = (s([-1.0, 1.0]), s([1.0, 1.0]));
-    let (k, l, m) = (s([-2.0, 2.0]), s([0.0, 2.0]), s([2.0, 2.0]));
-    std::array::from_fn(|ch| {
-        (d[ch] + e[ch] + i[ch] + j[ch]) * shader_consts::BACKDROP_DOWN_INNER_WEIGHT
-            + (a[ch] + b[ch] + g[ch] + f[ch]) * shader_consts::BACKDROP_DOWN_OUTER_WEIGHT
-            + (b[ch] + c[ch] + h[ch] + g[ch]) * shader_consts::BACKDROP_DOWN_OUTER_WEIGHT
-            + (f[ch] + g[ch] + l[ch] + k[ch]) * shader_consts::BACKDROP_DOWN_OUTER_WEIGHT
-            + (g[ch] + h[ch] + m[ch] + l[ch]) * shader_consts::BACKDROP_DOWN_OUTER_WEIGHT
-    })
+    crate::render::backdrop_blur::jimenez_down13([
+        s([-2.0, -2.0]), s([0.0, -2.0]), s([2.0, -2.0]),
+        s([-1.0, -1.0]), s([1.0, -1.0]),
+        s([-2.0, 0.0]), s([0.0, 0.0]), s([2.0, 0.0]),
+        s([-1.0, 1.0]), s([1.0, 1.0]),
+        s([-2.0, 2.0]), s([0.0, 2.0]), s([2.0, 2.0]),
+    ])
 }
 
 /// The composite at pixel centre `p`: the blurred premultiplied sample and the rounded-rect,

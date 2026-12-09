@@ -65,6 +65,9 @@ impl BackdropRetention {
 
 pub(super) struct Backdrop {
     pub(super) format: wgpu::TextureFormat,
+    /// Explicit color-space, transfer-encoding, range, and premultiplied-alpha contract of texels
+    /// copied into this texture.
+    pub(super) color: backdrop_blur::ColorTransferPolicy,
     pub(super) texture: wgpu::Texture,
     pub(super) view: wgpu::TextureView,
     /// Where its first texel sits in the window, in device pixels: `[0, 0]` for a copy of the
@@ -129,9 +132,9 @@ pub(super) struct OpenPass<'a, 'p> {
     timestamps: Option<wgpu::RenderPassTimestampWrites<'a>>,
     /// Whether every destination pixel in `view` is guaranteed to have `alpha == 1.0`.
     opaque: bool,
-    /// ID of the `backdrop_blur` batch whose shared pyramid was most recently encoded in this
-    /// pass. Cleared whenever the pass splits again (for another blur batch or an effect hook).
-    blur_batch: Option<u32>,
+    /// Snapshot key (batch, painter-order prefix, and color contract) currently live in the
+    /// renderer's shared pyramid for this pass. Cleared whenever the pass splits again.
+    blur_snapshot: Option<backdrop_blur::BackdropSnapshotKey>,
 }
 
 impl<'a, 'p> ActivePass<'a, 'p> {
@@ -158,20 +161,20 @@ impl<'a, 'p> ActivePass<'a, 'p> {
         view: &'a wgpu::TextureView,
         timestamps: Option<wgpu::RenderPassTimestampWrites<'a>>,
     ) -> Self {
-        ActivePass::Owned(OpenPass { pass, encoder, view, scissor: None, timestamps, opaque: false, blur_batch: None })
+        ActivePass::Owned(OpenPass { pass, encoder, view, scissor: None, timestamps, opaque: false, blur_snapshot: None })
     }
 
-    /// ID of the `backdrop_blur` batch currently live in the renderer's shared pyramid for this pass.
-    pub(super) fn blur_batch(&self) -> Option<u32> {
+    /// Snapshot key currently live in the renderer's shared blur pyramid for this pass.
+    pub(super) fn blur_snapshot(&self) -> Option<backdrop_blur::BackdropSnapshotKey> {
         match self {
-            ActivePass::Owned(owned) => owned.blur_batch,
+            ActivePass::Owned(owned) => owned.blur_snapshot,
             ActivePass::Borrowed { .. } | ActivePass::Parked => None,
         }
     }
 
-    /// Records which `backdrop_blur` batch was just encoded into the renderer's shared pyramid.
-    pub(super) fn set_blur_batch(&mut self, batch: Option<u32>) {
-        if let ActivePass::Owned(owned) = self { owned.blur_batch = batch; }
+    /// Records which `backdrop_blur` snapshot key was just encoded into the shared pyramid.
+    pub(super) fn set_blur_snapshot(&mut self, snapshot: Option<backdrop_blur::BackdropSnapshotKey>) {
+        if let ActivePass::Owned(owned) = self { owned.blur_snapshot = snapshot; }
     }
 
     /// Marks whether every destination pixel already in the pass's target has `alpha == 1.0`.
@@ -312,7 +315,7 @@ impl<'a, 'p> ActivePass<'a, 'p> {
             }
             (bd_size, src_size, plan, path)
         };
-        let OpenPass { pass, encoder, view, scissor, timestamps, opaque, blur_batch: _ } = self.take()?;
+        let OpenPass { pass, encoder, view, scissor, timestamps, opaque, blur_snapshot: _ } = self.take()?;
         // The pass ends here: the encoder is free until it re-opens below.
         drop(pass);
         let src_tex = view.texture();
@@ -384,7 +387,7 @@ impl<'a, 'p> ActivePass<'a, 'p> {
                 None => next.set_scissor_rect(0, 0, vw, vh),
             }
         }
-        *self = ActivePass::Owned(OpenPass { pass: next, encoder, view, scissor, timestamps, opaque, blur_batch: None });
+        *self = ActivePass::Owned(OpenPass { pass: next, encoder, view, scissor, timestamps, opaque, blur_snapshot: None });
         Some(bd)
     }
 }
@@ -464,9 +467,11 @@ impl Renderer {
     /// The pooled backdrop of `format` sits at `origin` in the window and is `size` device
     /// pixels (`Renderer::backdrop_frame`): kept when it has that size, made again otherwise.
     pub(super) fn ensure_backdrop(&mut self, device: &wgpu::Device, format: wgpu::TextureFormat, origin: [u32; 2], size: [u32; 2]) {
+        let color = backdrop_blur::ColorTransferPolicy::from_format(format, self.srgb_blend, false);
         if let Some(b) = self.backdrops.iter_mut().find(|b| b.format == format)
             && [b.texture.width(), b.texture.height()] == size
         {
+            b.color = color;
             b.origin = origin;
             let _ = b.retention.step(BackdropRetentionEvent::Used);
             return;
@@ -498,6 +503,7 @@ impl Renderer {
         if let Some(blur) = &mut self.backdrop_blur { blur.bind_backdrop(device, format, &view); }
         let entry = Backdrop {
             format,
+            color,
             texture,
             view,
             origin,

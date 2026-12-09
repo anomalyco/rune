@@ -32,6 +32,7 @@ pub(crate) fn vulkan_shader_fingerprint() -> String {
         CLASSIC_BLAKE3,
         LAYER_BLUR,
         BACKDROP_BLUR,
+        BACKDROP_BLUR_DOWN,
         BACKDROP_COMPOSITE,
         SURFACE_ALPHA,
     ] {
