@@ -131,38 +131,16 @@ fn platform() -> Vec<String> {
 }
 
 #[cfg(any(target_os = "macos", target_os = "ios"))]
-#[allow(unsafe_code)]
 fn platform() -> Vec<String> {
-    use std::ffi::CStr;
-    use std::os::raw::c_char;
-
     use objc2::rc::autoreleasepool;
-    use objc2::runtime::AnyObject;
-    use objc2::{class, msg_send};
+    use objc2_foundation::NSLocale;
 
     autoreleasepool(|_| {
+        let langs = NSLocale::preferredLanguages();
         let mut out = Vec::new();
-        // SAFETY: `NSLocale.preferredLanguages` returns an autoreleased `NSArray<NSString *>`,
-        // and each element's UTF-8 string is copied into an owned Rust `String` inside this pool.
-        unsafe {
-            let langs: *mut AnyObject = msg_send![class!(NSLocale), preferredLanguages];
-            if langs.is_null() {
-                return out;
-            }
-            let count: usize = msg_send![langs, count];
-            for i in 0..count {
-                let item: *mut AnyObject = msg_send![langs, objectAtIndex: i];
-                if item.is_null() {
-                    continue;
-                }
-                let ptr: *const c_char = msg_send![item, UTF8String];
-                if ptr.is_null() {
-                    continue;
-                }
-                if let Ok(tag) = CStr::from_ptr(ptr).to_str() {
-                    push_tag(&mut out, tag);
-                }
-            }
+        for i in 0..langs.count() {
+            let tag = langs.objectAtIndex(i).to_string();
+            push_tag(&mut out, &tag);
         }
         out
     })

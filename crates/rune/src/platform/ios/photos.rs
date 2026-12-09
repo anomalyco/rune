@@ -18,7 +18,7 @@ use block2::{Block, RcBlock};
 use objc2::rc::{Retained, autoreleasepool};
 use objc2::runtime::{AnyObject, Bool, NSObject};
 use objc2::{DefinedClass, MainThreadMarker, MainThreadOnly, class, define_class, msg_send};
-use objc2_foundation::{NSArray, NSString, NSURL};
+use objc2_foundation::{NSArray, NSError, NSItemProvider, NSString, NSURL};
 
 use crate::file_dialog::{DialogAnswer, DialogOutcome, FileDialogError, FileHandle, PhotoFilter};
 use crate::platform::main_queue;
@@ -157,9 +157,9 @@ struct ScopeStop<'a> {
 impl Drop for ScopeStop<'_> {
     fn drop(&mut self) {
         if self.active {
-            // SAFETY: balanced 1:1 with `startAccessingSecurityScopedResource` returning `YES`.
+            // SAFETY: balanced 1:1 with `startAccessingSecurityScopedResource` returning `true`.
             unsafe {
-                let _: () = msg_send![self.url, stopAccessingSecurityScopedResource];
+                self.url.stopAccessingSecurityScopedResource();
             }
         }
     }
@@ -173,15 +173,16 @@ unsafe fn copy_provider_result(
     index: usize,
     suggested_name: Option<&str>,
     url: *mut NSURL,
-    error: *mut AnyObject,
+    error: *mut NSError,
 ) -> Result<FileHandle, String> {
-    if !error.is_null() {
-        // SAFETY: `error` is a non-null `NSError *` valid for this callback invocation.
-        let desc: Option<Retained<NSString>> = unsafe { msg_send![error, localizedDescription] };
-        let msg = desc
-            .map(|s| s.to_string())
-            .filter(|s| !s.is_empty())
-            .unwrap_or_else(|| "iOS failed to load the selected photo".into());
+    // SAFETY: `error` is null or a valid `NSError *` for this callback invocation.
+    if let Some(err) = unsafe { error.as_ref() } {
+        let desc = err.localizedDescription().to_string();
+        let msg = if desc.is_empty() {
+            "iOS failed to load the selected photo".into()
+        } else {
+            desc
+        };
         return Err(msg);
     }
     // SAFETY: `url` is null or a valid `NSURL *` for the duration of this completion callback.
@@ -191,12 +192,12 @@ unsafe fn copy_provider_result(
     if !url_ref.isFileURL() {
         return Err("iOS photo picker returned a non-file URL".into());
     }
-    // SAFETY: `startAccessingSecurityScopedResource` is safe on any file URL and returns `NO` when
-    // no security scope is required.
-    let active: Bool = unsafe { msg_send![url_ref, startAccessingSecurityScopedResource] };
+    // SAFETY: `startAccessingSecurityScopedResource` is safe on any file URL and returns `false`
+    // when no security scope is required; balanced by `ScopeStop::drop`.
+    let active = unsafe { url_ref.startAccessingSecurityScopedResource() };
     let _scope = ScopeStop {
         url: url_ref,
-        active: active.as_bool(),
+        active,
     };
     let Some(path_ns) = url_ref.path() else {
         return Err("iOS photo picker returned a URL with no filesystem path".into());
@@ -251,20 +252,17 @@ define_class!(
             let Some(cb) = self.ivars().state.borrow_mut().take() else {
                 return;
             };
-            let count: usize = if results.is_null() {
-                0
-            } else {
-                // SAFETY: `results` is a non-null `NSArray<PHPickerResult *> *` on the main thread.
-                unsafe { msg_send![results, count] }
-            };
-            if count == 0 {
+            // SAFETY: `results` is null or a live `NSArray<PHPickerResult *> *` on the main thread.
+            let results = unsafe { results.as_ref() }.and_then(|o| o.downcast_ref::<NSArray>());
+            let count = results.map_or(0, NSArray::count);
+            let Some(results) = results.filter(|_| count > 0) else {
                 deliver_now(&cb.slot, cb.id, Ok(DialogAnswer::Handles(None)));
                 return;
-            }
+            };
             let batch = PhotoBatch::new(cb.id, Arc::clone(&cb.slot), count);
             *cb.batch_slot.borrow_mut() = Some(Arc::clone(&batch));
-            // SAFETY: `results` is a non-null `NSArray<PHPickerResult *> *` of length `count` on
-            // the UIKit main thread.
+            // SAFETY: `results` is a live `NSArray<PHPickerResult *> *` of length `count` on the
+            // UIKit main thread.
             unsafe { start_loading_results(results, count, cb.filter, &batch) };
         }
 
@@ -313,7 +311,7 @@ fn deliver_now(slot: &Arc<WakeSlot>, id: u64, outcome: DialogOutcome) {
 /// Must be called on UIKit's main thread with a valid `NSArray<PHPickerResult *> *` of length
 /// `count`.
 unsafe fn start_loading_results(
-    results: *mut AnyObject,
+    results: &NSArray,
     count: usize,
     filter: PhotoFilter,
     batch: &Arc<PhotoBatch>,
@@ -322,50 +320,32 @@ unsafe fn start_loading_results(
     let ns_movie = NSString::from_str("public.movie");
     autoreleasepool(|_| {
         for idx in 0..count {
-            // SAFETY: `idx < count` on the live `NSArray<PHPickerResult *> *`.
-            let result: *mut AnyObject = unsafe { msg_send![results, objectAtIndex: idx] };
-            if result.is_null() {
-                batch.complete(idx, Err("iOS photo picker returned a null result".into()));
-                continue;
-            }
+            let result = results.objectAtIndex(idx);
             // SAFETY: `PHPickerResult.itemProvider` returns the asset's `NSItemProvider *`.
-            let provider: *mut AnyObject = unsafe { msg_send![result, itemProvider] };
-            if provider.is_null() {
+            let provider: Option<Retained<NSItemProvider>> =
+                unsafe { msg_send![&*result, itemProvider] };
+            let Some(provider) = provider else {
                 batch.complete(
                     idx,
                     Err("iOS photo picker result had no item provider".into()),
                 );
                 continue;
-            }
-            // SAFETY: standard `NSItemProvider` metadata queries on the main thread.
-            let (suggested, type_id) = unsafe {
-                let suggested: Option<Retained<NSString>> = msg_send![provider, suggestedName];
-                let has_image: Bool =
-                    msg_send![provider, hasItemConformingToTypeIdentifier: &*ns_image];
-                let has_movie: Bool =
-                    msg_send![provider, hasItemConformingToTypeIdentifier: &*ns_movie];
-                let reg: *mut AnyObject = msg_send![provider, registeredTypeIdentifiers];
-                let first_registered = if reg.is_null() {
-                    None
-                } else {
-                    let reg_count: usize = msg_send![reg, count];
-                    if reg_count == 0 {
-                        None
-                    } else {
-                        let first: *mut NSString = msg_send![reg, objectAtIndex: 0usize];
-                        first.as_ref().map(ToString::to_string)
-                    }
-                };
-                let type_id = preferred_photo_type_identifier(
-                    filter,
-                    has_image.as_bool(),
-                    has_movie.as_bool(),
-                    first_registered.as_deref(),
-                );
-                (suggested.map(|s| s.to_string()), type_id)
             };
+            let suggested = provider.suggestedName().map(|s| s.to_string());
+            let has_image = provider.hasItemConformingToTypeIdentifier(&ns_image);
+            let has_movie = provider.hasItemConformingToTypeIdentifier(&ns_movie);
+            let first_registered = provider
+                .registeredTypeIdentifiers()
+                .firstObject()
+                .map(|s| s.to_string());
+            let type_id = preferred_photo_type_identifier(
+                filter,
+                has_image,
+                has_movie,
+                first_registered.as_deref(),
+            );
             let batch_ref = Arc::clone(batch);
-            let completion = RcBlock::new(move |url: *mut NSURL, error: *mut AnyObject| {
+            let completion = RcBlock::new(move |url: *mut NSURL, error: *mut NSError| {
                 if batch_ref.is_cancelled() {
                     return;
                 }
@@ -380,14 +360,14 @@ unsafe fn start_loading_results(
                 batch_ref.complete(idx, loaded);
             });
             let ns_type = NSString::from_str(&type_id);
-            // SAFETY: Foundation copies `completion` and invokes it on a background queue with
-            // the temporary file representation (deleted once `completion` returns).
-            let _progress: *mut AnyObject = unsafe {
-                msg_send![
-                    provider,
-                    loadFileRepresentationForTypeIdentifier: &*ns_type,
-                    completionHandler: &*completion
-                ]
+            // SAFETY: `completion` captures only `Send` state (`Arc<PhotoBatch>`, `usize`,
+            // `Option<String>`); Foundation copies `completion` and invokes it on a background
+            // queue with the temporary file representation (deleted once `completion` returns).
+            let _progress = unsafe {
+                provider.loadFileRepresentationForTypeIdentifier_completionHandler(
+                    &ns_type,
+                    &completion,
+                )
             };
         }
     });

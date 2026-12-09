@@ -417,13 +417,13 @@ pub(crate) fn character_range_at_point(
 #[allow(unsafe_code)]
 mod uikit {
     use std::ffi::CStr;
-    use std::ptr;
     use std::sync::OnceLock;
 
     use objc2::rc::Retained;
     use objc2::runtime::{AnyClass, AnyObject, Bool, Sel};
     use objc2::{msg_send, sel};
     use objc2_core_foundation::{CGFloat, CGPoint, CGRect, CGSize};
+    use objc2_foundation::{NSArray, NSMutableArray};
 
     use super::SelectionRect;
     use crate::platform::ios::host::objc::rune_subclass;
@@ -492,9 +492,10 @@ mod uikit {
             return NS_WRITING_DIRECTION_LEFT_TO_RIGHT;
         }
         let cls = selection_rect_class();
-        let rtl = cls
-            .instance_variable(RTL_IVAR)
-            .is_some_and(|ivar| unsafe { *ivar.load::<u8>(&*this) != 0 });
+        let rtl = cls.instance_variable(RTL_IVAR).is_some_and(|ivar| {
+            // SAFETY: `this` is a live `RuneTextSelectionRect` with a `u8` `_runeRtl` ivar.
+            unsafe { *ivar.load::<u8>(&*this) != 0 }
+        });
         if rtl {
             NS_WRITING_DIRECTION_RIGHT_TO_LEFT
         } else {
@@ -507,9 +508,10 @@ mod uikit {
             return Bool::NO;
         }
         let cls = selection_rect_class();
-        let flag = cls
-            .instance_variable(START_IVAR)
-            .is_some_and(|ivar| unsafe { *ivar.load::<u8>(&*this) != 0 });
+        let flag = cls.instance_variable(START_IVAR).is_some_and(|ivar| {
+            // SAFETY: `this` is a live `RuneTextSelectionRect` with a `u8` `_runeContainsStart` ivar.
+            unsafe { *ivar.load::<u8>(&*this) != 0 }
+        });
         Bool::new(flag)
     }
 
@@ -518,9 +520,10 @@ mod uikit {
             return Bool::NO;
         }
         let cls = selection_rect_class();
-        let flag = cls
-            .instance_variable(END_IVAR)
-            .is_some_and(|ivar| unsafe { *ivar.load::<u8>(&*this) != 0 });
+        let flag = cls.instance_variable(END_IVAR).is_some_and(|ivar| {
+            // SAFETY: `this` is a live `RuneTextSelectionRect` with a `u8` `_runeContainsEnd` ivar.
+            unsafe { *ivar.load::<u8>(&*this) != 0 }
+        });
         Bool::new(flag)
     }
 
@@ -536,22 +539,15 @@ mod uikit {
         rects: &[SelectionRect],
     ) -> *mut AnyObject {
         if rects.is_empty() {
-            let Some(cls) = AnyClass::get(c"NSArray") else {
-                return ptr::null_mut();
-            };
-            return unsafe { msg_send![cls, array] };
+            let empty = NSArray::<AnyObject>::array();
+            return Retained::autorelease_return(Retained::into_super(Retained::into_super(empty)));
         }
-        let Some(arr_cls) = AnyClass::get(c"NSMutableArray") else {
-            return ptr::null_mut();
-        };
-        let alloc: *mut AnyObject = unsafe { msg_send![arr_cls, alloc] };
-        let raw_arr: *mut AnyObject = unsafe { msg_send![alloc, initWithCapacity: rects.len()] };
-        let Some(arr) = (unsafe { Retained::from_raw(raw_arr) }) else {
-            return ptr::null_mut();
-        };
+        let arr = NSMutableArray::<AnyObject>::arrayWithCapacity(rects.len());
         let cls = selection_rect_class();
         for sr in rects {
+            // SAFETY: `RuneTextSelectionRect` inherits `NSObject`'s `+new` returning a +1 instance.
             let raw: *mut AnyObject = unsafe { msg_send![cls, new] };
+            // SAFETY: `+new` returns null or a freshly allocated +1 retained object.
             let Some(obj) = (unsafe { Retained::from_raw(raw) }) else {
                 continue;
             };
@@ -567,20 +563,26 @@ mod uikit {
                 },
             };
             if let Some(ivar) = cls.instance_variable(RECT_IVAR) {
+                // SAFETY: `ptr` is the exclusively owned fresh `RuneTextSelectionRect` instance.
                 unsafe { *ivar.load_mut::<CGRect>(&mut *ptr) = cg };
             }
             if let Some(ivar) = cls.instance_variable(RTL_IVAR) {
+                // SAFETY: `ptr` is the exclusively owned fresh `RuneTextSelectionRect` instance.
                 unsafe { *ivar.load_mut::<u8>(&mut *ptr) = u8::from(sr.rtl) };
             }
             if let Some(ivar) = cls.instance_variable(START_IVAR) {
+                // SAFETY: `ptr` is the exclusively owned fresh `RuneTextSelectionRect` instance.
                 unsafe { *ivar.load_mut::<u8>(&mut *ptr) = u8::from(sr.contains_start) };
             }
             if let Some(ivar) = cls.instance_variable(END_IVAR) {
+                // SAFETY: `ptr` is the exclusively owned fresh `RuneTextSelectionRect` instance.
                 unsafe { *ivar.load_mut::<u8>(&mut *ptr) = u8::from(sr.contains_end) };
             }
-            let _: () = unsafe { msg_send![&*arr, addObject: &*obj] };
+            arr.addObject(&obj);
         }
-        Retained::autorelease_return(arr)
+        Retained::autorelease_return(Retained::into_super(Retained::into_super(
+            Retained::into_super(arr),
+        )))
     }
 }
 

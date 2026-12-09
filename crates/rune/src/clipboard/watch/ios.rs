@@ -5,17 +5,17 @@
 #![allow(unsafe_code)]
 
 use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::ptr::NonNull;
 
-use objc2::msg_send;
 use objc2::rc::Retained;
-use objc2::runtime::{AnyClass, AnyObject};
-use objc2_foundation::NSString;
+use objc2::runtime::ProtocolObject;
+use objc2_foundation::{NSNotification, NSNotificationCenter, NSObjectProtocol, NSString};
 
 use super::EmitFn;
 
 struct SendObservers {
-    center: Retained<AnyObject>,
-    tokens: Vec<Retained<AnyObject>>,
+    center: Retained<NSNotificationCenter>,
+    tokens: Vec<Retained<ProtocolObject<dyn NSObjectProtocol>>>,
 }
 
 // SAFETY: Foundation's `NSNotificationCenter` and opaque observer tokens returned by
@@ -30,21 +30,13 @@ pub(super) struct IosClipboardWatch {
 
 impl IosClipboardWatch {
     pub(super) fn start(emit: EmitFn) -> Option<(Self, Option<u64>)> {
-        let cls = AnyClass::get(c"NSNotificationCenter")?;
-        // SAFETY: `defaultCenter` is a Foundation singleton that lives for the process lifetime.
-        let center: Option<Retained<AnyObject>> = unsafe { msg_send![cls, defaultCenter] };
-        let center = center?;
-        let mut tokens = Vec::new();
+        let center = NSNotificationCenter::defaultCenter();
+        let mut tokens = Vec::with_capacity(2);
         for name in ["UIPasteboardChangedNotification", "UIPasteboardRemovedNotification"] {
             let emit = emit.clone();
-            if let Some(token) = add_observer(&center, name, move || {
+            tokens.push(add_observer(&center, name, move || {
                 emit(crate::clipboard::ios::revision());
-            }) {
-                tokens.push(token);
-            }
-        }
-        if tokens.is_empty() {
-            return None;
+            }));
         }
         let initial = crate::clipboard::ios::revision();
         Some((Self { observers: SendObservers { center, tokens } }, initial))
@@ -52,26 +44,21 @@ impl IosClipboardWatch {
 }
 
 fn add_observer(
-    center: &AnyObject,
+    center: &NSNotificationCenter,
     name: &str,
-    handler: impl Fn() + 'static,
-) -> Option<Retained<AnyObject>> {
-    let block = block2::RcBlock::new(move |_: *mut AnyObject| {
+    handler: impl Fn() + Send + Sync + 'static,
+) -> Retained<ProtocolObject<dyn NSObjectProtocol>> {
+    let block = block2::RcBlock::new(move |_: NonNull<NSNotification>| {
         if catch_unwind(AssertUnwindSafe(&handler)).is_err() {
             eprintln!("rune: iOS clipboard notification callback panicked");
         }
     });
     let ns_name = NSString::from_str(name);
-    // SAFETY: `center` is a live `NSNotificationCenter`; `addObserverForName:object:queue:usingBlock:`
-    // copies `block` and returns a retained opaque observer token removed in `Drop`.
+    // SAFETY: `center` is a live `NSNotificationCenter`, `block` captures only `Send + Sync`
+    // state (`EmitFn`), nil object/queue delivers notifications synchronously on the posting
+    // thread, and the returned opaque observer token is removed in `Drop`.
     unsafe {
-        msg_send![
-            center,
-            addObserverForName: &*ns_name,
-            object: std::ptr::null::<AnyObject>(),
-            queue: std::ptr::null::<AnyObject>(),
-            usingBlock: &*block
-        ]
+        center.addObserverForName_object_queue_usingBlock(Some(&*ns_name), None, None, &block)
     }
 }
 
@@ -81,7 +68,7 @@ impl Drop for IosClipboardWatch {
             // SAFETY: `token` was returned by `self.observers.center`'s
             // `addObserverForName:object:queue:usingBlock:`.
             unsafe {
-                let _: () = msg_send![&*self.observers.center, removeObserver: &*token];
+                self.observers.center.removeObserver((*token).as_ref());
             }
         }
     }

@@ -74,7 +74,7 @@ pub(super) fn should_auto_prewarm(
 #[allow(unsafe_code)]
 mod native {
     use std::cell::RefCell;
-    use std::ffi::{CStr, c_char, c_int, c_void};
+    use std::ffi::{c_char, c_int, c_void};
     use std::ptr;
     use std::sync::Mutex;
 
@@ -86,7 +86,7 @@ mod native {
         msg_send,
     };
     use objc2_core_foundation::{CGPoint, CGRect, CGSize};
-    use objc2_foundation::NSString;
+    use objc2_foundation::{NSBundle, NSDictionary, NSSet, NSString};
 
     use crate::app::App;
 
@@ -146,45 +146,21 @@ mod native {
     }
 
     fn has_scene_manifest() -> bool {
-        let Some(bundle_cls) = AnyClass::get(c"NSBundle") else {
-            return false;
-        };
-        // SAFETY: `NSBundle.mainBundle` and `objectForInfoDictionaryKey:` are valid main-thread
-        // Foundation queries returning an autoreleased object or nil.
-        unsafe {
-            let bundle: *mut AnyObject = msg_send![bundle_cls, mainBundle];
-            if bundle.is_null() {
-                return false;
-            }
-            let key = NSString::from_str("UIApplicationSceneManifest");
-            let val: *mut AnyObject = msg_send![bundle, objectForInfoDictionaryKey: &*key];
-            if val.is_null() {
-                return false;
-            }
-            AnyClass::get(c"NSDictionary").is_some_and(|dict_cls| {
-                let is_dict: Bool = msg_send![val, isKindOfClass: dict_cls];
-                is_dict.as_bool()
-            })
-        }
+        let key = NSString::from_str("UIApplicationSceneManifest");
+        NSBundle::mainBundle()
+            .objectForInfoDictionaryKey(&key)
+            .is_some_and(|val| val.downcast_ref::<NSDictionary>().is_some())
     }
 
-    /// Reads an `NSString *`'s UTF-8 contents within the current autorelease scope.
+    /// Copies an `NSString *`'s contents into a Rust `String`.
     ///
     /// # Safety
-    /// `ns_str` must be null or a live `NSString *` that stays alive while the slice is borrowed.
-    unsafe fn nsstring_to_str<'a>(ns_str: *mut AnyObject) -> Option<&'a str> {
-        if ns_str.is_null() {
-            return None;
-        }
-        // SAFETY: caller guarantees `ns_str` is a live `NSString *`; `UTF8String` returns a
-        // NUL-terminated UTF-8 buffer tied to the string / autorelease pool lifetime.
-        unsafe {
-            let utf8: *const c_char = msg_send![ns_str, UTF8String];
-            if utf8.is_null() {
-                return None;
-            }
-            CStr::from_ptr(utf8).to_str().ok()
-        }
+    /// `ns_str` must be null or a live `NSString *` valid for the call.
+    unsafe fn nsstring_to_string(ns_str: *mut AnyObject) -> Option<String> {
+        // SAFETY: caller guarantees `ns_str` is null or a live Objective-C object.
+        unsafe { ns_str.as_ref() }
+            .and_then(|obj| obj.downcast_ref::<NSString>())
+            .map(ToString::to_string)
     }
 
     #[derive(Default)]
@@ -239,8 +215,11 @@ mod native {
             ];
             if let Some(ref config) = config {
                 let delegate_cls: *const AnyClass = msg_send![&**config, delegateClass];
-                let role_str = nsstring_to_str(role);
-                if should_assign_default_scene_delegate(!delegate_cls.is_null(), role_str) {
+                let role_str = nsstring_to_string(role);
+                if should_assign_default_scene_delegate(
+                    !delegate_cls.is_null(),
+                    role_str.as_deref(),
+                ) {
                     let _: () = msg_send![&**config, setDelegateClass: RuneSceneDelegate::class()];
                 }
             }
@@ -466,10 +445,12 @@ mod native {
             ) {
                 // SAFETY: UIKit invokes `scene:willConnectToSession:options:` on the main thread.
                 unsafe {
-                    let is_window_scene = !scene.is_null()
-                        && AnyClass::get(c"UIWindowScene").is_some_and(|ws_cls| {
-                            let is_ws: Bool = msg_send![scene, isKindOfClass: ws_cls];
-                            is_ws.as_bool()
+                    let is_window_scene = scene
+                        .as_ref()
+                        .and_then(|obj| obj.downcast_ref::<NSObject>())
+                        .is_some_and(|obj| {
+                            AnyClass::get(c"UIWindowScene")
+                                .is_some_and(|ws_cls| obj.isKindOfClass(ws_cls))
                         });
                     let already_has_window = self.ivars().window.borrow().is_some();
                     let took_pending = if let Some(MainThreadApp(app)) =
@@ -504,14 +485,14 @@ mod native {
                         let _ = links::handle_url_contexts(contexts);
                         let activities: *mut AnyObject =
                             msg_send![connection_options, userActivities];
-                        if !activities.is_null() {
-                            let all: *mut AnyObject = msg_send![activities, allObjects];
-                            if !all.is_null() {
-                                let count: usize = msg_send![all, count];
-                                for idx in 0..count {
-                                    let act: *mut AnyObject = msg_send![all, objectAtIndex: idx];
-                                    let _ = links::handle_user_activity(act);
-                                }
+                        if let Some(activities) =
+                            activities.as_ref().and_then(|o| o.downcast_ref::<NSSet>())
+                        {
+                            let all = activities.allObjects();
+                            for idx in 0..all.count() {
+                                let act = all.objectAtIndex(idx);
+                                let _ =
+                                    links::handle_user_activity(Retained::as_ptr(&act).cast_mut());
                             }
                         }
                     }

@@ -6,7 +6,7 @@
 use objc2::rc::Retained;
 use objc2::runtime::{AnyClass, AnyObject, Bool, ClassBuilder, Sel};
 use objc2::{msg_send, sel};
-use objc2_foundation::NSString;
+use objc2_foundation::{NSMutableSet, NSSet, NSString};
 
 use super::keys::RawUiKey;
 use super::machine::Event;
@@ -51,9 +51,10 @@ pub(super) unsafe fn ensure_first_responder(view: *mut AnyObject) {
     if view.is_null() {
         return;
     }
-    // SAFETY: `isFirstResponder` and `becomeFirstResponder` are standard main-thread `UIResponder` methods.
+    // SAFETY: `isFirstResponder` is a standard main-thread `UIResponder` method on a live view.
     let is_first: Bool = unsafe { msg_send![&*view, isFirstResponder] };
     if !is_first.as_bool() {
+        // SAFETY: `becomeFirstResponder` is a standard main-thread `UIResponder` method on a live view.
         let _: Bool = unsafe { msg_send![&*view, becomeFirstResponder] };
     }
 }
@@ -90,42 +91,49 @@ unsafe fn forward_presses(
     }
     // Retain `this` across the entire press batch so a handler dropping the last external owner
     // cannot free `this` before subsequent presses or `super` forwarding run.
+    // SAFETY: caller guarantees `this` is a live `RuneView *` on UIKit's main thread.
     let Some(view) = (unsafe { retain_live_view(this) }) else {
         return;
     };
-    // SAFETY: `NSSet.allObjects` returns an `NSArray<UIPress *>` on the main thread.
-    let all: Option<Retained<AnyObject>> = unsafe { msg_send![presses, allObjects] };
-    let Some(all) = all else {
+    // SAFETY: UIKit delivers a live `NSSet<UIPress *> *` for this main-thread callback.
+    let Some(presses_set) = (unsafe { presses.as_ref() }).and_then(|o| o.downcast_ref::<NSSet>())
+    else {
         return;
     };
-    let count: usize = unsafe { msg_send![&*all, count] };
+    let all = presses_set.allObjects();
+    let count = all.count();
     let mut any_handled = false;
-    let mut unhandled_ptrs: Vec<*mut AnyObject> = Vec::new();
+    let mut unhandled: Vec<Retained<AnyObject>> = Vec::new();
     for idx in 0..count {
-        let press: *mut AnyObject = unsafe { msg_send![&*all, objectAtIndex: idx] };
-        if press.is_null() {
-            continue;
-        }
+        let press = all.objectAtIndex(idx);
         // `UIPress.key` (`UIKey *`) is non-nil for hardware keyboard presses on iOS 13.4+ and nil
         // for non-keyboard presses (remote D-pad/select/menu, game controller, hardware volume).
-        let key_obj: *mut AnyObject = unsafe { msg_send![press, key] };
+        // SAFETY: each element of UIKit's presses set is a live `UIPress` on the main thread.
+        let key_obj: *mut AnyObject = unsafe { msg_send![&*press, key] };
         let raw = if key_obj.is_null() {
-            let press_type: isize = unsafe { msg_send![press, type] };
+            // SAFETY: `UIPress.type` is a standard main-thread `NSInteger` property.
+            let press_type: isize = unsafe { msg_send![&*press, type] };
             let Some(fallback) = super::keys::raw_ui_key_from_press_type(press_type) else {
-                unhandled_ptrs.push(press);
+                unhandled.push(press);
                 continue;
             };
             fallback
         } else {
+            // SAFETY: `key_obj` is a live non-null `UIKey *` on the main thread (iOS 13.4+).
             let hid_usage: isize = unsafe { msg_send![key_obj, keyCode] };
+            // SAFETY: `UIKey.modifierFlags` is a standard main-thread `NSInteger` property.
             let modifier_flags: isize = unsafe { msg_send![key_obj, modifierFlags] };
+            // SAFETY: `UIKey.characters` returns a live `NSString *` on the main thread.
             let chars_ptr: *mut NSString = unsafe { msg_send![key_obj, characters] };
+            // SAFETY: `UIKey.charactersIgnoringModifiers` returns a live `NSString *`.
             let chars_unmod_ptr: *mut NSString =
                 unsafe { msg_send![key_obj, charactersIgnoringModifiers] };
             RawUiKey {
                 hid_usage,
                 modifier_flags,
+                // SAFETY: `chars_ptr` is null or a live `NSString *` valid during this callback.
                 characters: unsafe { read_ns_string(chars_ptr) },
+                // SAFETY: `chars_unmod_ptr` is null or a live `NSString *` valid during this callback.
                 characters_ignoring_modifiers: unsafe { read_ns_string(chars_unmod_ptr) },
             }
         };
@@ -134,32 +142,30 @@ unsafe fn forward_presses(
             PressKind::Changed => Event::KeyChanged(raw),
             PressKind::Ended | PressKind::Cancelled => Event::KeyUp(raw),
         };
+        // SAFETY: verified main thread with a strongly retained live `RuneView`.
         unsafe { step_view_retained(&view, ev) };
         any_handled = true;
     }
-    if unhandled_ptrs.is_empty() {
+    if unhandled.is_empty() {
         return;
     }
     let Some(superclass) = AnyClass::get(c"UIView") else {
         return;
     };
-    let forward_retained: Option<Retained<AnyObject>> = if any_handled {
-        AnyClass::get(c"NSMutableSet").and_then(|set_cls| {
-            let set: Option<Retained<AnyObject>> =
-                unsafe { msg_send![set_cls, setWithCapacity: unhandled_ptrs.len()] };
-            if let Some(ref s) = set {
-                for press in unhandled_ptrs {
-                    let _: () = unsafe { msg_send![&**s, addObject: press] };
-                }
-            }
-            set
-        })
+    let forward_retained: Option<Retained<NSMutableSet>> = if any_handled {
+        let set = NSMutableSet::<AnyObject>::setWithCapacity(unhandled.len());
+        for press in &unhandled {
+            set.addObject(&**press);
+        }
+        Some(set)
     } else {
         None
     };
     let forward_set: *mut AnyObject = forward_retained
         .as_ref()
-        .map_or(presses, |s| Retained::as_ptr(s) as *mut AnyObject);
+        .map_or(presses, |s| Retained::as_ptr(s).cast::<AnyObject>().cast_mut());
+    // SAFETY: `view` is a strongly retained `RuneView` subclassing `UIView`, and `forward_set`
+    // and `event` are live UIKit objects valid for this main-thread super forward.
     unsafe {
         match kind {
             PressKind::Began => {
