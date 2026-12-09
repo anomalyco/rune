@@ -143,7 +143,13 @@ impl Host {
             self.reset_frame_hold();
             #[cfg(target_os = "windows")]
             self.on_resize_sync_event(crate::window::win32::resize_sync::Event::Hide);
+            #[cfg(target_os = "windows")]
+            self.cancel_direct_manipulation();
             return;
+        }
+        #[cfg(target_os = "windows")]
+        if let Some(dm) = l.native.direct_manipulation.as_ref() {
+            dm.resize(size.width, size.height);
         }
         let origin_moved = sync_screen_origin_core(app.rt_mut(), &l.window);
         #[cfg(target_os = "windows")]

@@ -455,6 +455,9 @@ impl Host {
             if w.native.drop_target.is_none() {
                 w.native.drop_target = crate::platform::win32::drop_target::install(&w.window);
             }
+            if w.native.direct_manipulation.is_none() {
+                w.native.direct_manipulation = crate::platform::win32::direct_manipulation::install(&w.window);
+            }
             // Win+L wipes a secret left on the clipboard.
             crate::platform::win32::session_lock::install(&w.window);
         }

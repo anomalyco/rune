@@ -356,6 +356,65 @@ pub(crate) fn wheel_step(
     let _ = wheel_from_delta_with_cancel(rt, delta, phase, cancelled, scale, map_mods(mods));
 }
 
+/// Translates a phased, pixel-precise OS touchpad scroll delta (physical pixels) with an
+/// explicit `momentum` flag (Windows `IDirectManipulation` inertia) into runtime pinch-wheel,
+/// `WheelEvent`, or pointer-less phase begin/end notifications, scaled by `scale` and `rt.zoom()`.
+#[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn wheel_precise_step(
+    rt: &mut RuntimeCore,
+    dx_px: f64,
+    dy_px: f64,
+    phase: crate::GesturePhase,
+    momentum: bool,
+    cancelled: bool,
+    scale: f32,
+    mods: crate::Mods,
+) -> WheelOutcome {
+    if !scale.is_finite() || scale <= 0.0 || !dx_px.is_finite() || !dy_px.is_finite() {
+        return WheelOutcome::Ignored;
+    }
+    let dx = clean_zero((dx_px as f32) / scale);
+    let dy = clean_zero((dy_px as f32) / scale);
+    if !dx.is_finite() || !dy.is_finite() {
+        return WheelOutcome::Ignored;
+    }
+    match rt.pointer() {
+        Some((x, y)) if mods.ctrl && !momentum && rt.pinch_wheel(x, y, dy, None) => WheelOutcome::Pinched,
+        Some((x, y)) => {
+            let zoom = rt.zoom();
+            if !zoom.is_finite() || zoom <= 0.0 {
+                return WheelOutcome::Ignored;
+            }
+            let zdx = clean_zero(dx / zoom);
+            let zdy = clean_zero(dy / zoom);
+            if !zdx.is_finite() || !zdy.is_finite() {
+                return WheelOutcome::Ignored;
+            }
+            rt.wheel_event(
+                crate::WheelEvent::new(zdx, zdy)
+                    .at(x, y)
+                    .mods(mods)
+                    .phase(phase)
+                    .momentum(momentum)
+                    .cancelled(cancelled)
+                    .precise(true)
+                    .notch(false),
+            );
+            WheelOutcome::Scrolled
+        }
+        None if phase == crate::GesturePhase::Began => {
+            rt.wheel_began();
+            WheelOutcome::Scrolled
+        }
+        None if phase == crate::GesturePhase::Ended => {
+            if cancelled { rt.wheel_cancelled(); } else { rt.wheel_ended(); }
+            WheelOutcome::Scrolled
+        }
+        None => WheelOutcome::Ignored,
+    }
+}
+
 /// Translates a winit `PinchGesture` at the current pointer; returns true when delivered.
 #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
 pub(crate) fn magnify(rt: &mut RuntimeCore, delta: f64, phase: crate::GesturePhase, cancelled: bool) -> bool {

@@ -184,6 +184,8 @@ pub(in crate::window) struct Native {
     pub(in crate::window) resize_sync: crate::window::win32::resize_sync::DragResizeSync,
     /// Revokes the window's OLE drop target and prunes its registry entry when the window goes.
     pub(in crate::window) drop_target: Option<crate::platform::win32::drop_target::DropTarget>,
+    /// Per-window `IDirectManipulation` controller for Precision Touchpad scroll inertia and pinch.
+    pub(in crate::window) direct_manipulation: Option<crate::platform::win32::direct_manipulation::DirectManipulation>,
     /// Cached DWM system backdrop state for this live `HWND` (`platform::win32::backdrop`).
     pub(in crate::window) backdrop: crate::platform::win32::backdrop::BackdropTracker,
     /// Last observed maximized state, so maximize/unmaximize transitions re-apply an active DWM

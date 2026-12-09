@@ -79,6 +79,9 @@ pub(crate) mod win32_backdrop;
 #[path = "platform/win32/clicks.rs"]
 pub(crate) mod win32_clicks;
 #[cfg(all(test, not(target_os = "windows")))]
+#[path = "platform/win32/direct_manipulation.rs"]
+pub(crate) mod win32_direct_manipulation;
+#[cfg(all(test, not(target_os = "windows")))]
 #[path = "platform/win32/drop_target/session.rs"]
 pub(crate) mod win32_drop_target_session;
 #[cfg(all(test, not(target_os = "windows")))]
