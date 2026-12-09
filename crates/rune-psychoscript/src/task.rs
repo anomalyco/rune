@@ -277,81 +277,84 @@ impl Sched {
     }
 }
 
-/// Builds the host bridge object passed to `prelude.js`.
+/// Builds the single host-bridge dispatcher function passed to `prelude.js`.
+///
+/// Opcode mapping (matched by `prelude.js`):
+/// - `0`: `defer(fn) -> id`
+/// - `1`: `delay(seconds, fn) -> id`
+/// - `2`: `wait(seconds, resolve) -> id`
+/// - `3`: `cancel(id)`
+/// - `4`: `reportError(msg)`
+/// - `5`: `log(level, argsArray)`
 pub(crate) fn build_host_bridge(
     ctx: &mut HostCtx<'_>,
     log_fn: std::rc::Rc<dyn Fn(crate::LogLevel, String)>,
 ) -> Val {
-    let bridge = ctx.new_object(6);
-
-    let defer_fn = ctx.new_local_fn("defer", |ctx, args| {
-        let Some(f) = ctx.pin_fn(args.get(0)) else {
-            return Err(ctx.type_error("task.defer needs a function"));
-        };
-        let Some(id) = ctx.with_user_data_mut::<Sched, _>(|s| s.defer(f)) else {
-            ctx.unpin_fn(f);
-            return Ok(Val::num(0.0));
-        };
-        Ok(Val::num(id as f64))
-    });
-    let delay_fn = ctx.new_local_fn("delay", |ctx, args| {
-        let seconds = args.get(0).as_f64().unwrap_or(0.0);
-        let Some(f) = ctx.pin_fn(args.get(1)) else {
-            return Err(ctx.type_error("task.delay needs a function"));
-        };
-        let id = ctx
-            .with_user_data_mut::<Sched, _>(|s| s.delay(seconds, f, false))
-            .unwrap_or(0);
-        Ok(Val::num(id as f64))
-    });
-    let wait_fn = ctx.new_local_fn("wait", |ctx, args| {
-        let seconds = args.get(0).as_f64().unwrap_or(0.0);
-        let Some(resolve) = ctx.pin_fn(args.get(1)) else {
-            return Err(ctx.type_error("task.wait needs a resolver"));
-        };
-        let id = ctx
-            .with_user_data_mut::<Sched, _>(|s| s.delay(seconds, resolve, true))
-            .unwrap_or(0);
-        Ok(Val::num(id as f64))
-    });
-    let cancel_fn = ctx.new_local_fn("cancel", |ctx, args| {
-        let id = args.get(0).as_f64().unwrap_or(0.0) as u64;
-        if let Some(Some(handle)) = ctx.with_user_data_mut::<Sched, _>(|s| s.cancel(id)) {
-            ctx.unpin_fn(handle);
+    ctx.new_local_fn("__rune_host", move |ctx, args| {
+        match args.get(0).as_i32().unwrap_or(-1) {
+            0 => {
+                let Some(f) = ctx.pin_fn(args.get(1)) else {
+                    return Err(ctx.type_error("task.defer needs a function"));
+                };
+                let Some(id) = ctx.with_user_data_mut::<Sched, _>(|s| s.defer(f)) else {
+                    ctx.unpin_fn(f);
+                    return Ok(Val::num(0.0));
+                };
+                Ok(Val::num(id as f64))
+            }
+            1 => {
+                let seconds = args.get(1).as_f64().unwrap_or(0.0);
+                let Some(f) = ctx.pin_fn(args.get(2)) else {
+                    return Err(ctx.type_error("task.delay needs a function"));
+                };
+                let id = ctx
+                    .with_user_data_mut::<Sched, _>(|s| s.delay(seconds, f, false))
+                    .unwrap_or(0);
+                Ok(Val::num(id as f64))
+            }
+            2 => {
+                let seconds = args.get(1).as_f64().unwrap_or(0.0);
+                let Some(resolve) = ctx.pin_fn(args.get(2)) else {
+                    return Err(ctx.type_error("task.wait needs a resolver"));
+                };
+                let id = ctx
+                    .with_user_data_mut::<Sched, _>(|s| s.delay(seconds, resolve, true))
+                    .unwrap_or(0);
+                Ok(Val::num(id as f64))
+            }
+            3 => {
+                let id = args.get(1).as_f64().unwrap_or(0.0) as u64;
+                if let Some(Some(handle)) = ctx.with_user_data_mut::<Sched, _>(|s| s.cancel(id)) {
+                    ctx.unpin_fn(handle);
+                }
+                Ok(Val::UNDEFINED)
+            }
+            4 => {
+                let msg = ctx.format_val(args.get(1));
+                ctx.with_user_data_mut::<Sched, _>(|s| {
+                    s.errors.push(ScriptError::new(ErrorKind::Runtime, msg));
+                });
+                Ok(Val::UNDEFINED)
+            }
+            5 => {
+                let level = match args.get(1).as_i32().unwrap_or(0) {
+                    1 => crate::LogLevel::Warn,
+                    2 => crate::LogLevel::Error,
+                    _ => crate::LogLevel::Info,
+                };
+                let arr = args.get(2);
+                let len = ctx.array_len(arr).unwrap_or(0).min(10_000);
+                let mut parts = Vec::with_capacity(len.min(1024));
+                for i in 0..len {
+                    let v = ctx.array_get(arr, i).unwrap_or(Val::UNDEFINED);
+                    parts.push(ctx.format_val(v));
+                }
+                log_fn(level, parts.join(" "));
+                Ok(Val::UNDEFINED)
+            }
+            _ => Ok(Val::UNDEFINED),
         }
-        Ok(Val::UNDEFINED)
-    });
-    let report_err = ctx.new_local_fn("reportError", |ctx, args| {
-        let msg = ctx.format_val(args.get(0));
-        ctx.with_user_data_mut::<Sched, _>(|s| {
-            s.errors.push(ScriptError::new(ErrorKind::Runtime, msg));
-        });
-        Ok(Val::UNDEFINED)
-    });
-    let log = ctx.new_local_fn("log", move |ctx, args| {
-        let level = match args.get(0).as_i32().unwrap_or(0) {
-            1 => crate::LogLevel::Warn,
-            2 => crate::LogLevel::Error,
-            _ => crate::LogLevel::Info,
-        };
-        let arr = args.get(1);
-        let len = ctx.array_len(arr).unwrap_or(0).min(10_000);
-        let mut parts = Vec::with_capacity(len.min(1024));
-        for i in 0..len {
-            let v = ctx.array_get(arr, i).unwrap_or(Val::UNDEFINED);
-            parts.push(ctx.format_val(v));
-        }
-        log_fn(level, parts.join(" "));
-        Ok(Val::UNDEFINED)
-    });
-
-    ctx.obj_set_str(bridge, "defer", defer_fn);
-    ctx.obj_set_str(bridge, "delay", delay_fn);
-    ctx.obj_set_str(bridge, "wait", wait_fn);
-    ctx.obj_set_str(bridge, "cancel", cancel_fn);
-    ctx.obj_set_str(bridge, "reportError", report_err);
-    ctx.obj_set_str(bridge, "log", log);
-    bridge
+    })
 }
 
 /// Delivers completed host async Promises, due timers, deferred tasks, and JS microtask jobs,

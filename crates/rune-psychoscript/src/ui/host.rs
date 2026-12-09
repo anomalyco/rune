@@ -20,7 +20,7 @@ type KnownProps = dyn Fn(&str) -> bool;
 /// A node an app adds to `@rune/ui`: `ui.<name>(props?, children?)` or `ui.<name>(content, props?, children?)`.
 #[derive(Clone)]
 pub struct HostNode {
-    pub(crate) name: String,
+    pub(crate) name: Rc<str>,
     pub(crate) build: Rc<BuildNode>,
     known: Option<Rc<KnownProps>>,
 }
@@ -31,7 +31,7 @@ impl HostNode {
         build: impl Fn(&mut NodeArgs) -> Result<El, String> + 'static,
     ) -> Self {
         HostNode {
-            name: name.into(),
+            name: name.into().into(),
             build: Rc::new(build),
             known: None,
         }
@@ -365,13 +365,7 @@ impl NodeArgs {
     }
 }
 
-/// Registers every host node on the `@rune/ui` object.
-pub(crate) fn install_host_nodes(ctx: &mut HostCtx<'_>, ui: Val, nodes: &[HostNode]) {
-    for (index, node) in nodes.iter().enumerate() {
-        let fn_val = ctx.new_local_fn(&node.name, move |ctx, args| ui_host(ctx, args, index));
-        ctx.obj_set_str(ui, &node.name, fn_val);
-    }
-}
+
 
 #[derive(Clone, Copy)]
 enum ArgKind {
@@ -404,7 +398,11 @@ fn classify_arg(ctx: &HostCtx<'_>, v: Val) -> ArgKind {
     }
 }
 
-fn ui_host(ctx: &mut HostCtx<'_>, args: DirectArgs<'_>, index: usize) -> Result<Val, Val> {
+pub(crate) fn ui_host(
+    ctx: &mut HostCtx<'_>,
+    args: DirectArgs<'_>,
+    index: usize,
+) -> Result<Val, Val> {
     let lead = args.get(0).is_str();
     let content = lead.then(|| ctx.as_str(args.get(0)).unwrap_or_default());
     let first = usize::from(lead);
