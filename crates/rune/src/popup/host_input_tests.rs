@@ -43,11 +43,11 @@ fn key_ev(
 }
 
 fn key_down(id: PopupId, serial: u32, physical: PhysicalKeyCode, key: Key) -> BackendEvent {
-    key_down(id, serial, physical, key)
+    key_ev(id, serial, Some(physical), key, Mods::default(), true, false)
 }
 
 fn push_ev(shared: &Rc<RefCell<MockShared>>, ev: BackendEvent) {
-    push_ev(&shared, ev);
+    shared.borrow_mut().pending_events.push_back(ev);
 }
 
 fn push_click(
