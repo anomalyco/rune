@@ -166,6 +166,16 @@ impl<S: 'static> Runtime<S> {
     #[inline(always)]
     pub fn motion_elements(&self, out: &mut Vec<MotionElement>) { self.core().motion_elements(out); }
 
+    /// Completed motion events ([`MotionEvent::Completed`](crate::MotionEvent::Completed)) drained
+    /// since the last [`Self::take_motion_events`] call.
+    #[inline(always)]
+    pub fn motion_events(&self) -> &[rune_motion::MotionEvent] { self.core().motion_events() }
+
+    /// Takes and clears the completed motion events
+    /// ([`MotionEvent::Completed`](crate::MotionEvent::Completed)) drained since the last call.
+    #[inline(always)]
+    pub fn take_motion_events(&mut self) -> Vec<rune_motion::MotionEvent> { self.core_mut().take_motion_events() }
+
     #[inline(always)]
     pub fn element_path(&self, id: NodeId) -> Option<(&str, Option<&str>)> { self.core().element_path(id) }
 

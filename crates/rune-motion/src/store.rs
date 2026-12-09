@@ -410,6 +410,12 @@ impl AnimationStore {
         self.events.as_slice()
     }
 
+    /// Marks every event pushed so far (including post-tick removals in `Scene::frame`) as
+    /// reported for this frame so the next `tick` drains them without duplicating delivery.
+    pub(crate) fn seal_events(&mut self) {
+        self.events.end();
+    }
+
     /// The values presented at the last tick for a track, as raw lanes.
     pub fn values_of(&self, id: TrackId) -> Option<&[f32]> {
         self.contains(id).then(|| self.lane_values(id.index as usize))

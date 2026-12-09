@@ -313,6 +313,9 @@ impl RuntimeCore {
         for request in tx.take_cold(|cold| &mut cold.after_presented) {
             self.host.after_presented.enqueue(request);
         }
+        for request in tx.take_cold(|cold| &mut cold.anim_completions) {
+            self.motion.completions.register(request);
+        }
         for request in tx.take_cold(|cold| &mut cold.subtree_captures) {
             self.request_subtree_capture(request);
         }

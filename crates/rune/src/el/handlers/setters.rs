@@ -733,4 +733,22 @@ impl El {
         self.handlers.menu_bar_key = Some(Rc::new(move |s, key, tx| f(crate::el::downcast::<S>(s), key, tx)));
         self
     }
+
+    /// Runs `f` when an animation on this element started with
+    /// [`AnimExt::completion`](crate::AnimExt::completion) settles (`finished == true`) or is
+    /// interrupted, retargeted, or cancelled (`finished == false`).
+    ///
+    /// Receives `(&mut S, token, finished, &mut Tx)` on the UI thread in the frame's action queue;
+    /// state mutations commit and wake follow-up `poll` just like any other handler. Animations
+    /// without a completion token (`token == 0`) incur zero overhead, and unmounting this element
+    /// drops the handler cleanly.
+    pub fn on_anim_complete<S: 'static>(
+        mut self,
+        f: impl Fn(&mut S, u64, bool, &mut Tx) + 'static,
+    ) -> Self {
+        self.handlers.on_anim_complete = Some(Rc::new(move |s, token, finished, tx| {
+            f(crate::el::downcast::<S>(s), token, finished, tx);
+        }));
+        self
+    }
 }

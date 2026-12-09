@@ -83,6 +83,7 @@ impl RuntimeCore {
                     | Action::AtBottom(..)
                     | Action::ScrollSnap(..)
                     | Action::GrowthSettled(..)
+                    | Action::AnimComplete { .. }
                     | Action::FarFromBottom(..)
             ))
     }
@@ -188,6 +189,7 @@ impl RuntimeCore {
                         | Action::Visible(..) | Action::Intersection(..) | Action::VisibleRows(..)
                         | Action::AtBottom(..) | Action::ScrollSnap(..) | Action::FarFromBottom(..)
                         | Action::SelectionChange(..)
+                        | Action::AnimComplete { .. }
                 ) || (!q.input && matches!(q.action, Action::Hover(..)))
                 {
                     self.frame.queue.push_queued(q);
