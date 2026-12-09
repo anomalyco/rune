@@ -379,12 +379,7 @@ fn finalize_portal_content(
         ctx,
     } = extracted;
     let duplicates = crate::input::key_diagnostics::repair(&mut content);
-    if !duplicates.is_empty() {
-        match meas.key_warnings.as_mut() {
-            Some(warnings) => warnings.extend(duplicates.into_iter().map(|d| d.message)),
-            None => crate::input::key_diagnostics::warn_once(&duplicates),
-        }
-    }
+    meas.key_diagnostics.record_duplicates(duplicates);
     if fallback {
         ensure_out_of_flow(&mut content);
     }

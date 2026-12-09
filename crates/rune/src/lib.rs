@@ -691,7 +691,7 @@ pub use rune_motion::Vec2;
 pub use rune_motion::Velocity;
 pub use rune_spell as spell;
 pub use runtime::ClickError;
-pub use runtime::{Cx, DISPLAY_FEATURES_ENV, DisplayFeature, DisplayFeatureKind, DisplayFeatureOcclusion, DisplayFeatureOrientation, DisplayFeatureState, EdrHeadroom};
+pub use runtime::{Cx, DISPLAY_FEATURES_ENV, DisplayFeature, DisplayFeatureKind, DisplayFeatureOcclusion, DisplayFeatureOrientation, DisplayFeatureState, DuplicateKey, EdrHeadroom};
 pub use runtime::ElementInfo;
 pub use runtime::elements::inspect::{FlexAlign, FlexDirection, FlexInfo, FlexJustify, FlexWrap, FrameDamage, PresentedDamage};
 pub use runtime::{Env, FrameSnapshot, PaintCluster, PaintCommand, PaintTextRun, RoundedBox, SnapshotFrame, UnsupportedPaint};

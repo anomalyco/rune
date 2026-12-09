@@ -86,6 +86,7 @@ mod interaction;
 mod key_index;
 pub(crate) mod layout_read;
 mod layout_seed;
+pub use crate::input::key_diagnostics::DuplicateKey;
 pub use layout_seed::LayoutSeed;
 mod motion;
 mod node_index;

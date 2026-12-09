@@ -759,7 +759,7 @@ impl RuntimeCore {
             virtual_culled: &mut self.commit.virtual_culled,
             virtual_inputs: &mut self.commit.virtual_inputs,
             stats: &mut self.stats,
-            key_warnings: &mut self.commit.key_warnings,
+            key_diagnostics: &mut self.commit.key_diagnostics,
             portal_warnings: None,
             focused: self.kbd.focus.path(),
             state_unchanged: true,

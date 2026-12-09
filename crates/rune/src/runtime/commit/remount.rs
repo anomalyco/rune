@@ -28,7 +28,7 @@ fn build_indexed_row(
     path: &str,
     key: &str,
     i: usize,
-    key_warnings: &mut Option<Vec<String>>,
+    key_diagnostics: &mut crate::input::key_diagnostics::KeyDiagnostics,
 ) -> El {
     let tag = crate::memo::virtual_row_tag(path, key);
     let mut row = crate::memo::in_virtual_row(tag, || rows.build_row(state, i)).key(key.to_owned());
@@ -36,16 +36,14 @@ fn build_indexed_row(
         return row;
     }
     let duplicates = crate::input::key_diagnostics::repair_at(&mut row, &format!("{path}/{key}"));
-    match key_warnings.as_mut() {
-        Some(out) => out.extend(duplicates.into_iter().map(|d| d.message)),
-        None => crate::input::key_diagnostics::warn_once(&duplicates),
-    }
+    key_diagnostics.record_duplicates(duplicates);
     row
 }
 
 impl Measurement<'_> {
     pub(in crate::runtime) fn remount_virtuals(mut self, text: &mut TextSystem) -> RemountOutcome {
         self.virtual_culled.clear();
+        self.key_diagnostics.begin_commit();
 
         let mut ordered_virtuals: Vec<(usize, String)> = Vec::with_capacity(self.virtuals.len());
         let mut skipped_virtuals: Vec<String> = Vec::new();
@@ -220,7 +218,7 @@ impl Measurement<'_> {
                     self.path_ids,
                     self.node_index,
                     self.focused,
-                    self.key_warnings,
+                    self.key_diagnostics,
                     self.virtual_culled,
                     |path| eligible_items.contains(path),
                 );
@@ -373,7 +371,7 @@ impl Measurement<'_> {
                 Plan::List(plan) => {
                     let v = self.virtuals.get_mut(&plan.path).unwrap();
                     if let Some(i) = plan.focused {
-                        let row = build_indexed_row(&plan.rows, state, &plan.path, &v.keys[i], i, self.key_warnings);
+                        let row = build_indexed_row(&plan.rows, state, &plan.path, &v.keys[i], i, self.key_diagnostics);
                         measure::collect_virtual_inputs(&row, &plan.path, i, plan.inert, self.virtual_inputs);
                         if plan.pinned.contains(&i) {
                             let before = v.selection.pins.texts().len();
@@ -396,7 +394,7 @@ impl Measurement<'_> {
                         if Some(i) == plan.focused {
                             continue;
                         }
-                        let row = build_indexed_row(&plan.rows, state, &plan.path, &v.keys[i], i, self.key_warnings);
+                        let row = build_indexed_row(&plan.rows, state, &plan.path, &v.keys[i], i, self.key_diagnostics);
                         let before = v.selection.pins.texts().len();
                         selectable::virtual_selection::collect_row_into_pins(
                             &mut v.selection.pins,
@@ -420,7 +418,7 @@ impl Measurement<'_> {
                             v.check_append_row_key(&plan.path, row_i, self.commits, |i| (plan.rows.key)(state, i));
                             let p_before = crate::el::portal::portal_gen();
                             let t_before = crate::el::portal::overlay_target_gen();
-                            let mut row = build_indexed_row(&plan.rows, state, &plan.path, key, row_i, self.key_warnings);
+                            let mut row = build_indexed_row(&plan.rows, state, &plan.path, key, row_i, self.key_diagnostics);
                             if row.flags.has(crate::el::ElFlags::HAS_VIRTUAL)
                                 || ((crate::el::portal::portal_gen() != p_before
                                     || crate::el::portal::overlay_target_gen() != t_before)
@@ -443,7 +441,7 @@ impl Measurement<'_> {
                         if !plan.mounted_items.contains_key(key) {
                             let p_before = crate::el::portal::portal_gen();
                             let t_before = crate::el::portal::overlay_target_gen();
-                            let item = virtual_items::build_item_el(&*plan.source, &plan.path, key, self.key_warnings);
+                            let item = virtual_items::build_item_el(&*plan.source, &plan.path, key, self.key_diagnostics);
                             if item.flags.has(crate::el::ElFlags::HAS_VIRTUAL)
                                 || ((crate::el::portal::portal_gen() != p_before
                                     || crate::el::portal::overlay_target_gen() != t_before)

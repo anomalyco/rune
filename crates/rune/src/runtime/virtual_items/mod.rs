@@ -77,10 +77,11 @@ fn path_is_inside_item(focused_path: &str, item_path: &str) -> bool {
 fn dedupe_keys(
     raw: Vec<String>,
     path: &str,
-    key_warnings: &mut Option<Vec<String>>,
+    key_diagnostics: &mut crate::input::key_diagnostics::KeyDiagnostics,
 ) -> (Vec<String>, HashSet<String>) {
-    let mut keys = Vec::with_capacity(raw.len());
-    let mut set = HashSet::with_capacity_and_hasher(raw.len(), Default::default());
+    let sibling_count = raw.len();
+    let mut keys = Vec::with_capacity(sibling_count);
+    let mut set = HashSet::with_capacity_and_hasher(sibling_count, Default::default());
     let mut duplicates = Vec::new();
     for key in raw {
         if set.insert(key.clone()) {
@@ -89,15 +90,15 @@ fn dedupe_keys(
             let message = format!(
                 "duplicate virtual item key {key:?} under {path:?}; give items unique keys"
             );
-            duplicates.push(crate::input::key_diagnostics::Duplicate { key, message });
+            duplicates.push(crate::input::key_diagnostics::DuplicateKey {
+                key,
+                parent_path: path.to_owned(),
+                sibling_count,
+                message,
+            });
         }
     }
-    if !duplicates.is_empty() {
-        match key_warnings.as_mut() {
-            Some(out) => out.extend(duplicates.into_iter().map(|d| d.message)),
-            None => crate::input::key_diagnostics::warn_once(&duplicates),
-        }
-    }
+    key_diagnostics.record_duplicates(duplicates);
     (keys, set)
 }
 
@@ -105,7 +106,7 @@ pub(crate) fn build_item_el(
     source: &dyn crate::VirtualItems,
     path: &str,
     key: &str,
-    key_warnings: &mut Option<Vec<String>>,
+    key_diagnostics: &mut crate::input::key_diagnostics::KeyDiagnostics,
 ) -> El {
     let tag = crate::memo::virtual_row_tag(path, key);
     let mut item = crate::memo::in_virtual_row(tag, || source.build(key)).key(key.to_owned());
@@ -114,10 +115,7 @@ pub(crate) fn build_item_el(
         return item;
     }
     let duplicates = crate::input::key_diagnostics::repair_at(&mut item, &format!("{path}/{key}"));
-    match key_warnings.as_mut() {
-        Some(out) => out.extend(duplicates.into_iter().map(|d| d.message)),
-        None => crate::input::key_diagnostics::warn_once(&duplicates),
-    }
+    key_diagnostics.record_duplicates(duplicates);
     item
 }
 
@@ -190,13 +188,13 @@ impl ItemContainer {
         force_refresh: bool,
         force_all: bool,
         focused_path: Option<&str>,
-        key_warnings: &mut Option<Vec<String>>,
+        key_diagnostics: &mut crate::input::key_diagnostics::KeyDiagnostics,
         virtual_culled: &mut HashSet<String>,
     ) -> &StagedWindow {
         let ver = self.source.version();
         let need_keys = force_refresh || self.seen_version != Some(ver);
         let (desired_keys, desired_set, mut pending) = if need_keys {
-            let (keys, set) = dedupe_keys(self.source.keys(), path, key_warnings);
+            let (keys, set) = dedupe_keys(self.source.keys(), path, key_diagnostics);
             let mut entering: Vec<String> = keys
                 .iter()
                 .filter(|k| !self.mounted_set.contains(k.as_str()))
@@ -316,7 +314,7 @@ impl VirtualItemsState {
         source: Rc<dyn crate::VirtualItems>,
         force_all: bool,
         focused_path: Option<&str>,
-        key_warnings: &mut Option<Vec<String>>,
+        key_diagnostics: &mut crate::input::key_diagnostics::KeyDiagnostics,
         virtual_culled: &mut HashSet<String>,
     ) -> Vec<El> {
         let mut force_refresh = false;
@@ -334,11 +332,11 @@ impl VirtualItemsState {
             }
         };
         let source = entry.source.clone();
-        let staged = entry.stage_window(path, force_refresh, force_all, focused_path, key_warnings, virtual_culled);
+        let staged = entry.stage_window(path, force_refresh, force_all, focused_path, key_diagnostics, virtual_culled);
         staged
             .next_mounted
             .iter()
-            .map(|key| build_item_el(&*source, path, key, key_warnings))
+            .map(|key| build_item_el(&*source, path, key, key_diagnostics))
             .collect()
     }
 
@@ -358,7 +356,7 @@ impl VirtualItemsState {
         path_ids: &HashMap<crate::runtime::types::NodePath, rune_motion::NodeId>,
         node_index: &crate::runtime::NodeIndex,
         focused_path: Option<&str>,
-        key_warnings: &mut Option<Vec<String>>,
+        key_diagnostics: &mut crate::input::key_diagnostics::KeyDiagnostics,
         virtual_culled: &mut HashSet<String>,
         mut include: impl FnMut(&str) -> bool,
     ) -> Vec<ItemsPlan> {
@@ -392,7 +390,7 @@ impl VirtualItemsState {
             }
 
             let source = entry.source.clone();
-            let staged = entry.stage_window(path, false, false, focused_path, key_warnings, virtual_culled);
+            let staged = entry.stage_window(path, false, false, focused_path, key_diagnostics, virtual_culled);
             plans.push(ItemsPlan {
                 path: path.clone(),
                 old_idx,

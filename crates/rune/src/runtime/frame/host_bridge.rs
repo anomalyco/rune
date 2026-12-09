@@ -185,6 +185,26 @@ impl RuntimeCore {
         self.commit.key_warnings()
     }
 
+    #[inline]
+    pub(crate) fn duplicate_keys(&self) -> &[crate::input::key_diagnostics::DuplicateKey] {
+        self.commit.duplicate_keys()
+    }
+
+    #[inline]
+    pub(crate) fn take_duplicate_keys(&mut self) -> Vec<crate::input::key_diagnostics::DuplicateKey> {
+        self.commit.take_duplicate_keys()
+    }
+
+    #[inline]
+    pub(crate) fn set_strict_keys(&mut self, strict: bool) {
+        self.commit.set_strict_keys(Some(strict));
+    }
+
+    #[inline]
+    pub(crate) fn is_strict_keys(&self) -> bool {
+        self.commit.is_strict_keys()
+    }
+
     // --- Tree state accessors ---
 
     #[inline]
