@@ -496,6 +496,7 @@ struct LimitsKey {
     max_value_depth: Option<usize>,
     max_source_bytes: Option<usize>,
     slice_ms: Option<u64>,
+    max_steps: Option<u64>,
     clock_thread_cpu: bool,
 }
 
@@ -509,6 +510,7 @@ impl From<psychoscript::Limits> for LimitsKey {
             max_source_bytes,
             clock,
             slice_ms,
+            max_steps,
         } = l;
         LimitsKey {
             timeout_ms,
@@ -517,6 +519,7 @@ impl From<psychoscript::Limits> for LimitsKey {
             max_value_depth,
             max_source_bytes,
             slice_ms,
+            max_steps,
             clock_thread_cpu: clock == psychoscript::Clock::ThreadCpu,
         }
     }
@@ -741,5 +744,21 @@ impl Session {
         } else {
             cached
         }
+    }
+
+    /// Detailed breakdown of approximate heap and VM-table memory allocated by this session.
+    #[inline]
+    pub fn allocated_bytes(&self) -> psychoscript::AllocatedBytes {
+        self.inner.allocated_bytes()
+    }
+
+    /// Like [`Session::allocated_bytes`], deduplicating shared `Arc` allocations across sessions
+    /// via `seen_shared`.
+    #[inline]
+    pub fn allocated_bytes_dedup(
+        &self,
+        seen_shared: &mut std::collections::HashSet<usize>,
+    ) -> psychoscript::AllocatedBytes {
+        self.inner.allocated_bytes_dedup(seen_shared)
     }
 }

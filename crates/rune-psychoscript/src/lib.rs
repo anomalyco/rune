@@ -54,6 +54,8 @@ mod functions;
 #[cfg(feature = "runtime")]
 mod handle;
 #[cfg(feature = "runtime")]
+mod lifecycle;
+#[cfg(feature = "runtime")]
 mod options;
 #[cfg(feature = "runtime")]
 mod require;
@@ -113,6 +115,8 @@ pub use options::ScriptOptions;
 #[cfg(feature = "runtime")]
 pub use options::Shadows;
 pub use psychoscript;
+#[cfg(feature = "runtime")]
+pub use psychoscript::AllocatedBytes;
 #[cfg(feature = "runtime")]
 pub use script::LogLevel;
 #[cfg(feature = "runtime")]
