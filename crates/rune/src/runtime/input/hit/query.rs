@@ -527,7 +527,7 @@ impl RuntimeCore {
     /// widget gap belong to the widget (or its interactive descendants), never falling through to
     /// the enclosing text field's caret.
     #[inline]
-    pub(super) fn is_line_widget_child(&self, i: usize) -> bool {
+    pub(in crate::runtime) fn is_line_widget_child(&self, i: usize) -> bool {
         self.tree.nodes[i].parent().is_some_and(|p| {
             self.tree.nodes[p].text().is_some_and(|t| !t.cold.line_widgets.is_empty())
         })

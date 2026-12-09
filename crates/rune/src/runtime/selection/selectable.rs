@@ -649,10 +649,19 @@ impl RuntimeCore {
     pub(in crate::runtime) fn selection_drag(&mut self, x: f32, y: f32) {
         use virtual_selection::EndRef;
         let Some((selection, unit, armed)) = self.edit.selectable.phase.drag_selection() else { return };
-        if armed == Some(true)
-            && !self.pointer.press_held().is_some_and(|h| h.moved && h.hit != crate::runtime::capture::Hit::Cancelled)
-        {
-            return;
+        match armed {
+            Some(phase::Arm::HeldSlop)
+                if !self.pointer.press_held().is_some_and(|h| h.moved && h.hit != crate::runtime::capture::Hit::Cancelled) =>
+            {
+                return;
+            }
+            Some(phase::Arm::GroupSpace(ax, ay))
+                if self.pointer.press_held().is_some_and(|h| h.hit == crate::runtime::capture::Hit::Cancelled)
+                    || crate::runtime::press_run::within_drag_slop_of((ax, ay), (x, y), false, None) =>
+            {
+                return;
+            }
+            _ => {}
         }
         let (origin, armed_path) = (selection.origin, armed.is_some().then(|| selection.path.clone()));
         let h = match armed_path {
