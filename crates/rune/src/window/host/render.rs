@@ -417,7 +417,7 @@ pub(super) fn submit_and_present_window(
     encoded: &mut Option<Instant>,
     drawable: &mut Option<u64>,
     present_returned: &mut Option<Instant>,
-    info: &StepInfo,
+    #[cfg(target_os = "macos")] transactional: bool, info: &StepInfo,
 ) -> Instant {
     // macOS: the first frame of a window already on screen is taken as finished when it is
     // presented. The GPU takes 9,000 to 18,000 µs over it (an M4's, by the command buffer's own
@@ -658,7 +658,7 @@ pub(super) fn submit_and_present_window(
         l.native.video_layers.drawn(l.native.mode.handover(), |key| renderer.surface_drew_isolated(key));
         l.note_gpu_frame_presented();
         #[cfg(target_os = "macos")]
-        if let Some(shadow) = &l.native.shadow { shadow.presented(); }
+        if let Some(shadow) = &l.native.shadow { shadow.presented(transactional); }
         renderer.warm_effects(&gpu.device);
         #[cfg(target_os = "linux")] crate::render::flush_pipeline_cache_async(&gpu.device);
         submit_gpu_subtree_captures(host);

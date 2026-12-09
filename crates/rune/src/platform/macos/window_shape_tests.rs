@@ -1,4 +1,5 @@
-use super::Resample;
+use super::{Resample, ShadowState};
+use crate::frame::present_time::metal::Log;
 
 /// A window's drawables: presents number them, Metal reports them on screen later.
 #[derive(Default)]
@@ -129,4 +130,123 @@ fn a_show_keeps_waiting_for_the_frame_a_resize_asked_for() {
     assert_eq!(sim.resamples, 0, "the frame on screen predates the resize");
     sim.frame();
     assert_eq!(sim.resamples, 1);
+}
+
+#[test]
+fn zero_present_time_resamples_shadow_without_advancing_timed_on_screen() {
+    let _marks = crate::marks::test_scope();
+    let log = Log::untraced();
+    let now = crate::time::now();
+    let mut state = ShadowState::default();
+
+    state.redraw();
+    state.presented(1, false);
+    log.watch(state.watching());
+    assert!(!state.needs_wake(log.landed()), "async frame waits for its presented handler");
+    assert!(!state.turn(log.landed()), "not landed yet");
+
+    // macOS can report presentedTime == 0.0 for a displayed frame after an idle pause.
+    assert!(
+        log.record_presented_with(1, 0.0, || (now, 100.0)),
+        "zero presentedTime wakes shadow's watch"
+    );
+    assert_eq!(log.on_screen(), 0, "timing/launch on_screen still ignores presentedTime == 0.0");
+    assert_eq!(log.landed(), 1);
+    assert!(state.turn(log.landed()), "next turn resamples the shadow");
+    assert!(!state.watching());
+    assert!(!state.turn(log.landed()), "only once");
+}
+
+#[test]
+fn transactional_present_resamples_on_next_turn_without_presented_handler() {
+    let mut state = ShadowState::default();
+
+    // New window first frame / live resize / moving / native materials: presentsWithTransaction = YES.
+    state.redraw();
+    state.presented(1, true);
+    assert!(state.watching());
+    assert!(
+        state.needs_wake(0),
+        "must wake the next turn because Metal may never invoke addPresentedHandler"
+    );
+
+    // Next run loop turn: the previous turn's Core Animation transaction has committed.
+    assert!(state.turn(0), "resamples once after transaction commit without any presented handler");
+    assert!(!state.watching());
+    assert!(!state.turn(0), "does not repeat on idle turns");
+
+    // Ordinary transactional frames while idle (e.g. active native materials) never wake or resample.
+    for seq in 2..=10 {
+        state.presented(seq, true);
+        assert!(!state.watching());
+        assert!(!state.needs_wake(0));
+        assert!(!state.turn(0));
+    }
+}
+
+#[test]
+fn transactional_live_resize_coalesces_stale_frames_and_resamples_once_on_settle() {
+    let mut state = ShadowState::default();
+
+    // Multiple resizes within a turn coalesce cleanly without sampling stale intermediate frames.
+    for seq in 1..=5 {
+        state.redraw();
+        state.presented(seq, true);
+    }
+    // Another resize arrives before the turn ends: frame 5 is already stale.
+    state.redraw();
+    assert!(!state.needs_wake(0));
+    assert!(!state.turn(0), "must not resample a frame already superseded by a newer resize");
+
+    // Final resize frame presents and the user lets go with the window idle.
+    state.presented(6, true);
+    assert!(state.needs_wake(0));
+    assert!(state.turn(0), "settled frame resamples once");
+    assert!(!state.turn(0), "no further resamples while idle");
+}
+
+#[test]
+fn reveal_after_transactional_frames_resamples_without_presented_handler() {
+    let mut state = ShadowState::default();
+
+    // Hidden refresh presented transactionally while idle, then a turn commits it.
+    state.presented(1, true);
+    assert!(!state.turn(0));
+    state.shown();
+    assert!(state.needs_wake(0), "committed transactional frame already covers the reveal");
+    assert!(state.turn(0), "reveal resamples on the next turn");
+    state.hidden();
+
+    // Hidden refresh and reveal in the same turn: waits for this turn's transaction commit.
+    state.presented(2, true);
+    state.shown();
+    assert!(state.needs_wake(0));
+    assert!(state.turn(0), "same-turn transactional reveal resamples once the transaction commits");
+    assert!(!state.turn(0));
+}
+
+#[test]
+fn async_frame_after_transactional_frame_still_waits_for_presented_handler() {
+    let _marks = crate::marks::test_scope();
+    let log = Log::untraced();
+    let now = crate::time::now();
+    let mut state = ShadowState::default();
+
+    // Frame 1 commits transactionally.
+    state.redraw();
+    state.presented(1, true);
+    assert!(state.turn(log.landed()));
+
+    // Frame 2 is async (normal positive presentedTime path preserved).
+    state.redraw();
+    state.presented(2, false);
+    assert!(!state.needs_wake(log.landed()), "tx_committed == 1 must not satisfy async frame 2");
+    assert!(!state.turn(log.landed()), "async frame 2 must wait for Metal's presented handler");
+
+    log.watch(state.watching());
+    assert!(log.record_presented_with(2, 100.016, || (now, 100.0)));
+    assert_eq!(log.on_screen(), 2);
+    assert_eq!(log.landed(), 2);
+    assert!(state.turn(log.landed()), "resamples once frame 2 lands");
+    assert!(!state.turn(log.landed()));
 }
