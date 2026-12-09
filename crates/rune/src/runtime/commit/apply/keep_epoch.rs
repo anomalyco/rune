@@ -298,7 +298,7 @@ fn same_gestures(
     match (a, b) {
         (None, None) => true,
         (Some(x), Some(y)) => {
-            let crate::input::canvas_input::CanvasInput { wheel, magnify, rotate, smart_magnify, button, touch, buttons } = &**y;
+            let crate::input::canvas_input::CanvasInput { wheel, magnify, rotate, smart_magnify, button, touch, gesture_arena, buttons } = &**y;
             x.buttons == *buttons
                 && x.wheel.is_some() == wheel.is_some()
                 && x.magnify.is_some() == magnify.is_some()
@@ -306,6 +306,7 @@ fn same_gestures(
                 && x.smart_magnify.is_some() == smart_magnify.is_some()
                 && x.button.is_some() == button.is_some()
                 && x.touch.is_some() == touch.is_some()
+                && x.gesture_arena.is_some() == gesture_arena.is_some()
         }
         _ => false,
     }

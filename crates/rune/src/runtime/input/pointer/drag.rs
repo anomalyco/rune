@@ -5,6 +5,7 @@ use super::*;
 impl RuntimeCore {
     pub(crate) fn cancel_pointer(&mut self) {
         self.cancel_raw_touches();
+        self.cancel_gesture_arena();
         self.cancel_pointer_keep_raw_touches();
     }
 
@@ -166,6 +167,7 @@ impl RuntimeCore {
         self.sync_held_raw_touches();
         self.sync_held_edge_drag();
         self.sync_long_press();
+        self.sync_held_gesture_arena();
         let Some((path, button)) = self.pointer.press.held()
             .filter(|h| h.drag_handler.is_some())
             .map(|h| (h.path.clone(), h.button))

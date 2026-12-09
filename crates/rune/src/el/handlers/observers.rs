@@ -14,9 +14,9 @@ use crate::el::{
     AnyPressFn, AtBottomFn, DragEndFn, El, FarFromBottomBasis, KeyHandler, LanguagesFn,
     LayoutHandler, PointerEvent, ScrollSnapFn, SelectionChangeFn, Tx, VisibleRowsFn,
 };
-use crate::input::canvas_input::{ButtonFn, RotateFn, SmartMagnifyFn, TouchFn};
+use crate::input::canvas_input::{ButtonFn, GestureArenaFn, GestureArenaSpec, RotateFn, SmartMagnifyFn, TouchFn};
 use crate::states::{StateAccess, downcast};
-use crate::{DragOutcome, PointerButton, RotateEvent, SelectionChange, TouchEvent};
+use crate::{ArenaOutput, DragOutcome, GestureArena, PointerButton, RotateEvent, SelectionChange, TouchEvent};
 
 // ── Scroll & viewport observation handles ────────────────────────────────────────────────────
 
@@ -625,6 +625,19 @@ impl El {
         self
     }
 
+    /// [`El::on_gesture_arena`] accepting a pre-erased [`GestureArenaHandler`] without an extra
+    /// `Rc` allocation for the output callback.
+    #[inline]
+    pub fn on_gesture_arena_handler(
+        mut self,
+        setup: impl Fn(&mut GestureArena) + 'static,
+        handler: GestureArenaHandler,
+    ) -> Self {
+        self.handlers.gestures.get_or_insert_with(Default::default).gesture_arena =
+            Some(Box::new(GestureArenaSpec { setup: Rc::new(setup), handler: handler.0 }));
+        self
+    }
+
     /// Composable [`El::on_touch_handler`]: zero-allocation move when empty; otherwise runs the
     /// previous handler first, short-circuiting on `true` (retracting declined flags).
     pub fn chain_on_touch_handler(mut self, handler: TouchHandler) -> Self {
@@ -708,6 +721,51 @@ impl TouchHandler {
 impl fmt::Debug for TouchHandler {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("TouchHandler").finish_non_exhaustive()
+    }
+}
+
+/// Opaque, cheaply cloneable single-`Rc` handler with signature
+/// `(&mut S, ArenaOutput, &mut Tx)`.
+///
+/// Fits [`El::on_gesture_arena_handler`].
+#[derive(Clone)]
+pub struct GestureArenaHandler(pub(crate) GestureArenaFn);
+
+impl GestureArenaHandler {
+    /// Creates a `GestureArenaHandler` that downcasts the active state to `&mut S`.
+    #[inline]
+    pub fn new<S: 'static>(f: impl Fn(&mut S, ArenaOutput, &mut Tx) + 'static) -> Self {
+        Self(Rc::new(move |s, output, tx| f(downcast::<S>(s), output, tx)))
+    }
+
+    /// Creates a state-independent `GestureArenaHandler` that works in any app.
+    #[inline]
+    pub fn any(f: impl Fn(ArenaOutput, &mut Tx) + 'static) -> Self {
+        Self(Rc::new(move |_, output, tx| f(output, tx)))
+    }
+
+    /// Creates a `GestureArenaHandler` operating directly on [`StateAccess`].
+    #[inline]
+    pub fn from_erased(f: impl Fn(StateAccess<'_>, ArenaOutput, &mut Tx) + 'static) -> Self {
+        Self(Rc::new(move |s, output, tx| f(StateAccess::new(s), output, tx)))
+    }
+
+    /// Invokes this handler using an active [`StateAccess`] (for composing synthesized handlers).
+    #[inline]
+    pub fn call(&self, state: StateAccess<'_>, output: ArenaOutput, tx: &mut Tx) {
+        (self.0)(state.into_inner(), output, tx)
+    }
+
+    /// Returns `true` when `self` and `other` share the same underlying `Rc` allocation.
+    #[inline]
+    pub fn ptr_eq(&self, other: &Self) -> bool {
+        Rc::ptr_eq(&self.0, &other.0)
+    }
+}
+
+impl fmt::Debug for GestureArenaHandler {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("GestureArenaHandler").finish_non_exhaustive()
     }
 }
 
