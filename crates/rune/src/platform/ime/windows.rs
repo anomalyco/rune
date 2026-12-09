@@ -19,8 +19,9 @@ use std::ops::Range;
 
 use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
 use windows_sys::Win32::UI::Input::Ime::{
-    ATTR_TARGET_CONVERTED, ATTR_TARGET_NOTCONVERTED, GCS_COMPATTR, GCS_COMPCLAUSE, GCS_COMPSTR, IMR_CONFIRMRECONVERTSTRING,
-    IMR_DOCUMENTFEED, IMR_RECONVERTSTRING, ImmGetCompositionStringW, ImmGetContext, ImmReleaseContext, RECONVERTSTRING,
+    ATTR_TARGET_CONVERTED, ATTR_TARGET_NOTCONVERTED, GCS_COMPATTR, GCS_COMPCLAUSE, GCS_COMPSTR,
+    GCS_CURSORPOS, IMR_CONFIRMRECONVERTSTRING, IMR_DOCUMENTFEED, IMR_RECONVERTSTRING,
+    ImmGetCompositionStringW, ImmGetContext, ImmReleaseContext, RECONVERTSTRING,
 };
 use windows_sys::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass};
 use windows_sys::Win32::UI::WindowsAndMessaging::{WM_IME_COMPOSITION, WM_IME_REQUEST, WM_NCDESTROY};
@@ -28,6 +29,13 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{WM_IME_COMPOSITION, WM_IME_REQ
 use crate::edit::{Clause, ImeText};
 
 const SUBCLASS: usize = 0x5255_4e49; // "RUNI"
+
+const _: () = {
+    assert!(GCS_COMPSTR == super::WINDOWS_GCS_COMPSTR);
+    assert!(GCS_COMPATTR == super::WINDOWS_GCS_COMPATTR);
+    assert!(GCS_COMPCLAUSE == super::WINDOWS_GCS_COMPCLAUSE);
+    assert!(GCS_CURSORPOS == super::WINDOWS_GCS_CURSORPOS);
+};
 
 /// One window's published text and the findings waiting for the runtime.
 #[derive(Default)]
@@ -98,7 +106,7 @@ pub(crate) fn has_rtl_keyboard_layout() -> bool {
 
 unsafe extern "system" fn procedure(hwnd: HWND, message: u32, wparam: WPARAM, lparam: LPARAM, _: usize, _: usize) -> LRESULT {
     match message {
-        WM_IME_COMPOSITION if lparam as u32 & GCS_COMPSTR != 0 => {
+        WM_IME_COMPOSITION if super::windows_composition_has_preedit_update(lparam) => {
             // SAFETY: this window's own input context, released at once.
             let clauses = unsafe { read_clauses(hwnd) };
             WINDOWS.with_borrow_mut(|all| { if let Some(w) = all.get_mut(&(hwnd as usize)) { w.clauses = clauses; } });
