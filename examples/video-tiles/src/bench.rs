@@ -1,5 +1,5 @@
 //! No window/pixel readback. Import/encode/submit CPU and GPU render-pass timestamp duration.
-use rune::native_surface::{NativeSurface, SurfaceDraw, SurfaceFit, SurfaceRenderer, synthetic};
+use rune::native_surface::{ImageFilter, NativeSurface, SurfaceDraw, SurfaceFit, SurfacePlace, SurfaceRenderer, synthetic};
 use rune::render::{Gpu, OFFSCREEN_FORMAT};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -40,6 +40,8 @@ pub fn run() {
             .map(|(i, s)| SurfaceDraw {
                 surface: s.clone(),
                 fit: SurfaceFit::Fit,
+                place: SurfacePlace::CENTRED,
+                filter: ImageFilter::Linear,
                 before_instance: 0,
                 rect: [(i as u32 % columns * w) as f32, (i as u32 / columns * h) as f32, w as f32, h as f32],
                 radii: [0.0; 4],

@@ -121,6 +121,8 @@ struct Prepared {
     uniform_cache: std::sync::Mutex<frame::UniformCache>,
     imported: Arc<Imported>,
     surface: NativeSurface,
+    /// Sampling filter currently bound in `bind`.
+    filter: ImageFilter,
     /// Bind groups this draw made for other textures/filters, newest last: a decoder cycles a
     /// few, so a new picture in one it drew before binds with no allocation.
     binds: Vec<([wgpu::Texture; 2], ImageFilter, wgpu::BindGroup)>,

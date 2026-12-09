@@ -248,8 +248,8 @@ fn dissolve_adds_direct_primitives_and_native_surfaces_then_clamps_before_opacit
     let surface = NativeSurface::new();
     surface.push_bytes(ByteFrame { width: 1, height: 1, format: Format::Bgra, color: ColorInfo::default(),
         planes: [vec![255, 0, 0, 255], vec![]] }, 1).unwrap();
-    renderer.prepare_surfaces(&gpu.device, &gpu.queue, &[SurfaceDraw { surface, fit: SurfaceFit::Fill,
-        before_instance: 3, rect: bounds, radii: [0.0; 4], clip: NO_CLIP, fade: [0; 4], opacity: 1.0 }], (32, 16));
+    renderer.prepare_surfaces(&gpu.device, &gpu.queue, &[SurfaceDraw { fit: SurfaceFit::Fill,
+        before_instance: 3, ..SurfaceDraw::new(surface, bounds) }], (32, 16));
     let out = pixels(&gpu, &renderer, &target);
     // Red + blue saturates alpha to 1, then .5 opacity composites over green with source-over.
     near(&out[(8*32+16)*4..(8*32+17)*4], [128,128,128,255]);
@@ -471,8 +471,8 @@ fn isolated_layers_preserve_image_video_and_list_order() {
     let surface = NativeSurface::new();
     surface.push_bytes(ByteFrame { width: 2, height: 2, format: Format::Bgra, color: ColorInfo::default(),
         planes: [[255, 0, 0, 255].repeat(4), vec![]] }, 1).unwrap();
-    renderer.prepare_surfaces(&gpu.device, &gpu.queue, &[SurfaceDraw { surface, fit: SurfaceFit::Fill,
-        before_instance: 4, rect: [22.0, 6.0, 2.0, 2.0], radii: [0.0; 4], clip: NO_CLIP, fade: [0; 4], opacity: 1.0 }], (32, 16));
+    renderer.prepare_surfaces(&gpu.device, &gpu.queue, &[SurfaceDraw { fit: SurfaceFit::Fill,
+        before_instance: 4, ..SurfaceDraw::new(surface, [22.0, 6.0, 2.0, 2.0]) }], (32, 16));
     let format = wgpu::TextureFormat::Rgba8Unorm;
     renderer.add_format(&gpu.device, format);
     let target = Offscreen::with_format(&gpu.device, 32, 16, format);

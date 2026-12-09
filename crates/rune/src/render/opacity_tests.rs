@@ -207,6 +207,8 @@ fn every_kind_declares_opacity_fields_and_end_layer_preserves_non_colour_payload
         rect: [10.0, 12.0, 140.0, 70.0],
         radii: [8.0; 4],
         fit: crate::SurfaceFit::Fit,
+        place: crate::SurfacePlace::CENTRED,
+        filter: crate::ImageFilter::Linear,
         clip: NO_CLIP,
         fade: [0; 4],
         opacity: 0.8,

@@ -172,7 +172,7 @@ impl VideoLayers {
             }
             kept.push(key);
             let upright = frame.orient.upright(frame.size);
-            let image = place::image_rect(d.rect, upright, d.fit, d.surface.place());
+            let image = place::image_rect(d.rect, upright, d.fit, d.place);
             let here = Place { image, node: d.rect, radii: d.radii, clip: d.clip, fade: d.fade, opacity: d.opacity };
             let entry = match self.entries.iter().position(|e| e.key == key) {
                 Some(i) => &mut self.entries[i],
@@ -191,7 +191,7 @@ impl VideoLayers {
             };
             let status = crate::video::layer(&entry.video, ask);
             let isolated = isolated_now[draw_index] || entry.isolated;
-            let layerable = status.running && !status.refused && !isolated && d.opacity > 0.0 && d.surface.filter() == crate::ImageFilter::Linear;
+            let layerable = status.running && !status.refused && !isolated && d.opacity > 0.0 && d.filter == crate::ImageFilter::Linear;
             wanted |= layerable && still && enabled();
             let seen = Seen { still, ready: layerable && window_ready, showing: status.showing, size, at };
             let before = entry.phase;

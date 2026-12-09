@@ -69,7 +69,7 @@ fn a_stale_frame_draws_pinned_top_left_on_the_gpu() {
     let surface = NativeSurface::new();
     surface.push_bytes(frame, 1).unwrap();
     let mut d = super::gpu_tests::draw(&surface, [0.0, 0.0, 10.0, 6.0]);
-    d.surface = surface.placed(TOP_LEFT_1X);
+    d.place = TOP_LEFT_1X;
     d.fit = SurfaceFit::Fill;
     let out = super::gpu_tests::render(&gpu, &mut renderer, &[d.clone()], (10, 6));
     for y in 0..4 {
@@ -87,4 +87,51 @@ fn a_stale_frame_draws_pinned_top_left_on_the_gpu() {
             assert_eq!(super::gpu_tests::pixel(&out, 6, x, y), src[(y * 8 + x) as usize], "cropped texel ({x},{y})");
         }
     }
+}
+
+#[test]
+fn two_draws_of_same_surface_render_independent_place_fit_clip_and_opacity() {
+    let Some(gpu) = Gpu::headless_wgpu() else { return };
+    let mut renderer = SurfaceRenderer::new(&gpu.device, OFFSCREEN_FORMAT);
+    let (frame, src) = super::gpu_tests::bgra_ramp(4, 2);
+    let surface = NativeSurface::new();
+    surface.push_bytes(frame, 1).unwrap();
+
+    // Left draw: unscaled pinned to top-left inside a 6x4 box, clipped to right edge x < 3, opaque.
+    let left = SurfaceDraw {
+        fit: SurfaceFit::Fill,
+        place: TOP_LEFT_1X,
+        filter: ImageFilter::Nearest,
+        clip: [0.0, 0.0, 3.0, 4.0],
+        opacity: 1.0,
+        ..SurfaceDraw::new(surface.clone(), [0.0, 0.0, 6.0, 4.0])
+    };
+    // Right draw: same NativeSurface handle, unscaled pinned to bottom-right inside [6..12, 0..4],
+    // half opacity, unclipped.
+    let right = SurfaceDraw {
+        fit: SurfaceFit::Fit,
+        place: SurfacePlace::anchored(Align::End, Align::End).with_unscaled(true),
+        filter: ImageFilter::Linear,
+        opacity: 0.5,
+        ..SurfaceDraw::new(surface.clone(), [6.0, 0.0, 6.0, 4.0])
+    };
+    let out = super::gpu_tests::render(&gpu, &mut renderer, &[left, right], (12, 4));
+
+    // Left: texels (0..3, 0..2) exact; x=3 is clipped away; y=2 is empty spare space.
+    for y in 0..2 {
+        for x in 0..3 {
+            assert_eq!(super::gpu_tests::pixel(&out, 12, x, y), src[(y * 4 + x) as usize], "left ({x},{y})");
+        }
+        assert_eq!(super::gpu_tests::pixel(&out, 12, 3, y)[3], 0, "left clipped at (3,{y})");
+    }
+    assert_eq!(super::gpu_tests::pixel(&out, 12, 0, 2)[3], 0, "left spare row empty");
+
+    // Right: top-left spare area (6..8, 0..2) empty; bottom-right (8..12, 2..4) lit at ~half alpha.
+    assert_eq!(super::gpu_tests::pixel(&out, 12, 6, 0)[3], 0, "right spare top-left empty");
+    assert_eq!(super::gpu_tests::pixel(&out, 12, 8, 1)[3], 0, "right spare row above image empty");
+    let right_alpha = super::gpu_tests::pixel(&out, 12, 8, 2)[3];
+    assert!(
+        (120..=136).contains(&right_alpha),
+        "right draw must apply independent 0.5 opacity, got alpha {right_alpha}"
+    );
 }

@@ -273,8 +273,12 @@ impl Default for State {
     }
 }
 /// Clones share a single bounded slot; pushing never queues frames behind the decoder.
+///
+/// Pure retained frame handle: per-draw placement ([`SurfacePlace`]) and sampling filter
+/// ([`ImageFilter`]) live on [`SurfaceDraw`], so multiple draws share one handle independently
+/// without duplicating GPU frames.
 #[derive(Clone, Default)]
-pub struct NativeSurface(Arc<Mutex<State>>, place::SurfacePlace, ImageFilter);
+pub struct NativeSurface(Arc<Mutex<State>>);
 impl std::fmt::Debug for NativeSurface {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_tuple("NativeSurface").field(&self.key()).finish()
@@ -283,24 +287,6 @@ impl std::fmt::Debug for NativeSurface {
 impl NativeSurface {
     pub fn new() -> Self {
         Self::default()
-    }
-    /// A handle to the same frames that draws with `place`; the element sets it per draw.
-    #[doc(hidden)]
-    pub fn placed(&self, place: place::SurfacePlace) -> Self {
-        NativeSurface(self.0.clone(), place, self.2)
-    }
-    #[doc(hidden)]
-    pub fn place(&self) -> place::SurfacePlace {
-        self.1
-    }
-    /// A handle to the same frames that samples with `filter`; the element sets it per draw.
-    #[doc(hidden)]
-    pub fn filtered(&self, filter: ImageFilter) -> Self {
-        NativeSurface(self.0.clone(), self.1, filter)
-    }
-    #[doc(hidden)]
-    pub fn filter(&self) -> ImageFilter {
-        self.2
     }
     pub(crate) fn with_video(video: Arc<crate::video::Shared>) -> Self {
         let surface = Self::default();
@@ -592,11 +578,18 @@ pub fn release_removed_device() {
     }
 }
 
+/// Unclipped sentinel matching `rune_paint::NO_CLIP`.
+pub(super) const NO_CLIP: [f32; 4] = [-1e6, -1e6, 1e6, 1e6];
+
 /// A node's video draw in painter order. Geometry is already in device pixels.
 #[derive(Clone, Debug)]
 pub struct SurfaceDraw {
     pub surface: NativeSurface,
     pub fit: SurfaceFit,
+    /// Anchor and 1:1 unscaled placement inside `rect` ([`SurfacePlace::CENTRED`] by default).
+    pub place: SurfacePlace,
+    /// Sampling filter used when scaling the surface ([`ImageFilter::Linear`] by default).
+    pub filter: ImageFilter,
     pub before_instance: u32,
     pub rect: [f32; 4],
     pub radii: [f32; 4],
@@ -612,7 +605,7 @@ pub struct SurfaceDraw {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct SurfaceStamp {
     revision: u64,
-    place: place::SurfacePlace,
+    place: SurfacePlace,
     filter: ImageFilter,
     fit: SurfaceFit,
     before_instance: u32,
@@ -624,23 +617,47 @@ pub struct SurfaceStamp {
 }
 
 impl SurfaceDraw {
-    /// Sets how this draw samples the surface when scaled (`ImageFilter::Linear` by default).
-    pub fn with_image_filter(mut self, filter: ImageFilter) -> Self {
-        self.surface = self.surface.filtered(filter);
+    /// Creates a draw for `surface` covering `rect` (in device pixels) with default placement
+    /// ([`SurfaceFit::Fit`], [`SurfacePlace::CENTRED`]), [`ImageFilter::Linear`] sampling,
+    /// `before_instance: 0`, zero radii/fade, unclipped bounds, and full opacity (`1.0`).
+    pub const fn new(surface: NativeSurface, rect: [f32; 4]) -> Self {
+        Self {
+            surface,
+            fit: SurfaceFit::Fit,
+            place: SurfacePlace::CENTRED,
+            filter: ImageFilter::Linear,
+            before_instance: 0,
+            rect,
+            radii: [0.0; 4],
+            clip: NO_CLIP,
+            fade: [0; 4],
+            opacity: 1.0,
+        }
+    }
+
+    /// Sets anchor and 1:1 unscaled placement for this draw ([`SurfacePlace::CENTRED`] by default).
+    pub const fn with_place(mut self, place: SurfacePlace) -> Self {
+        self.place = place;
         self
     }
 
-    /// How this draw samples the surface when scaled (`ImageFilter::Linear` by default).
-    pub fn image_filter(&self) -> ImageFilter {
-        self.surface.filter()
+    /// Sets how this draw samples the surface when scaled ([`ImageFilter::Linear`] by default).
+    pub const fn with_image_filter(mut self, filter: ImageFilter) -> Self {
+        self.filter = filter;
+        self
+    }
+
+    /// How this draw samples the surface when scaled ([`ImageFilter::Linear`] by default).
+    pub const fn image_filter(&self) -> ImageFilter {
+        self.filter
     }
 
     #[doc(hidden)]
     pub fn stamp(&self) -> SurfaceStamp {
         SurfaceStamp {
             revision: self.surface.revision(),
-            place: self.surface.place(),
-            filter: self.surface.filter(),
+            place: self.place,
+            filter: self.filter,
             fit: self.fit,
             before_instance: self.before_instance,
             rect: self.rect.map(f32::to_bits),
@@ -893,6 +910,8 @@ mod tests {
         let base = SurfaceDraw {
             surface: a.clone(),
             fit: SurfaceFit::Fit,
+            place: SurfacePlace::CENTRED,
+            filter: ImageFilter::Linear,
             before_instance: 3,
             rect: [0.0, 0.0, 100.0, 50.0],
             radii: [0.0; 4],
@@ -907,16 +926,60 @@ mod tests {
         neg_zero.rect[0] = -0.0;
         assert_ne!(s0, neg_zero.stamp(), "stamp compares f32 fields bit-for-bit");
 
-        let mut placed = base.clone();
-        placed.surface = a.placed(place::SurfacePlace { anchor: [place::Align::Start; 2], unscaled: true });
-        assert_ne!(s0, placed.stamp(), "place change changes stamp");
+        let anchored = base.clone().with_place(SurfacePlace::anchored(place::Align::Start, place::Align::End));
+        assert_ne!(s0, anchored.stamp(), "anchor-only change changes stamp");
 
+        let unscaled = base.clone().with_place(SurfacePlace::CENTRED.with_unscaled(true));
+        assert_ne!(s0, unscaled.stamp(), "unscaled-only change changes stamp");
+        assert_ne!(anchored.stamp(), unscaled.stamp(), "distinct place values produce distinct stamps");
+
+        assert_eq!(base.filter, ImageFilter::Linear);
         assert_eq!(base.image_filter(), ImageFilter::Linear);
         let nearest = base.clone().with_image_filter(ImageFilter::Nearest);
+        assert_eq!(nearest.filter, ImageFilter::Nearest);
         assert_eq!(nearest.image_filter(), ImageFilter::Nearest);
-        assert_ne!(s0, nearest.stamp(), "filter change changes stamp");
+        assert_ne!(s0, nearest.stamp(), "filter-only change changes stamp");
+
+        // Cloning the handle out of a customized draw never inherits per-draw place or filter.
+        let fresh = SurfaceDraw::new(nearest.surface.clone(), [0.0, 0.0, 100.0, 50.0]);
+        assert_eq!(fresh.surface.key(), a.key());
+        assert_eq!(fresh.place, SurfacePlace::CENTRED);
+        assert_eq!(fresh.filter, ImageFilter::Linear);
+        assert_eq!(fresh.fit, SurfaceFit::Fit);
+        assert_eq!(fresh.clip, NO_CLIP);
+        assert_eq!(fresh.opacity, 1.0);
+
+        // Two draws sharing one NativeSurface keep independent per-draw state while tracking pushes.
+        let sibling_a = SurfaceDraw::new(a.clone(), [0.0, 0.0, 40.0, 20.0]);
+        let sibling_b = SurfaceDraw {
+            fit: SurfaceFit::Fill,
+            place: SurfacePlace::anchored(place::Align::End, place::Align::Start).with_unscaled(true),
+            filter: ImageFilter::Nearest,
+            clip: [4.0, 2.0, 36.0, 18.0],
+            opacity: 0.4,
+            ..SurfaceDraw::new(a.clone(), [40.0, 0.0, 40.0, 20.0])
+        };
+        assert_eq!(sibling_a.surface.key(), sibling_b.surface.key());
+        assert_ne!(sibling_a.stamp(), sibling_b.stamp());
+        let (sa0, sb0) = (sibling_a.stamp(), sibling_b.stamp());
 
         a.push_bytes(synthetic(16, 16, 1), 2).unwrap();
         assert_ne!(s0, base.stamp(), "push_bytes changes stamp");
+        assert_ne!(sa0, sibling_a.stamp(), "push_bytes invalidates first shared draw");
+        assert_ne!(sb0, sibling_b.stamp(), "push_bytes invalidates second shared draw");
+    }
+
+    #[cfg(target_pointer_width = "64")]
+    #[test]
+    fn native_surface_and_surface_draw_layout_sizes() {
+        use std::mem::{align_of, size_of};
+        assert_eq!(size_of::<NativeSurface>(), 8);
+        assert_eq!(align_of::<NativeSurface>(), 8);
+        assert_eq!(size_of::<Option<NativeSurface>>(), 8);
+        assert_eq!(align_of::<Option<NativeSurface>>(), 8);
+        assert_eq!(size_of::<SurfaceDraw>(), 88);
+        assert_eq!(align_of::<SurfaceDraw>(), 8);
+        assert_eq!(size_of::<SurfaceStamp>(), 88);
+        assert_eq!(align_of::<SurfaceStamp>(), 8);
     }
 }

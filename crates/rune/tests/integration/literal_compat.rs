@@ -12,7 +12,7 @@
 //! `Elevation::default()` + field-assignment + `with_input` contract is guarded in
 //! `crates/rune-kit/tests/integration/elevation_compat.rs`.
 
-use rune::native_surface::{ByteFrame, ColorInfo, Format, NativeSurface, SurfaceDraw, SurfaceFit};
+use rune::native_surface::{ByteFrame, ColorInfo, Format, ImageFilter, NativeSurface, SurfaceDraw, SurfaceFit, SurfacePlace};
 use rune::render::{Blend, LayerSpec};
 use rune::{Color, Family, OpticalSize, RunOptions, ScrollSpec, Span, TextStyle};
 
@@ -137,6 +137,8 @@ fn surface_draw_exhaustive_literal_compiles() {
     let draw = SurfaceDraw {
         surface: NativeSurface::default(),
         fit: SurfaceFit::Fit,
+        place: SurfacePlace::CENTRED,
+        filter: ImageFilter::Linear,
         before_instance: 3,
         rect: [0.0, 0.0, 64.0, 32.0],
         radii: [4.0; 4],
@@ -144,15 +146,26 @@ fn surface_draw_exhaustive_literal_compiles() {
         fade: [0; 4],
         opacity: 1.0,
     };
-    let SurfaceDraw { surface, fit, before_instance, rect, radii, clip, fade, opacity } = draw;
+    let SurfaceDraw { surface, fit, place, filter, before_instance, rect, radii, clip, fade, opacity } = draw;
     assert_eq!(surface.counts(), (0, 0));
     assert_eq!(fit, SurfaceFit::Fit);
+    assert_eq!(place, SurfacePlace::CENTRED);
+    assert_eq!(filter, ImageFilter::Linear);
     assert_eq!(before_instance, 3);
     assert_eq!(rect, [0.0, 0.0, 64.0, 32.0]);
     assert_eq!(radii, [4.0; 4]);
     assert_eq!(clip, [0.0, 0.0, 64.0, 32.0]);
     assert_eq!(fade, [0; 4]);
     assert_eq!(opacity, 1.0);
+    let defaults = SurfaceDraw::new(surface, [1.0, 2.0, 64.0, 32.0]);
+    assert_eq!(defaults.fit, SurfaceFit::Fit);
+    assert_eq!(defaults.place, SurfacePlace::CENTRED);
+    assert_eq!(defaults.filter, ImageFilter::Linear);
+    assert_eq!(defaults.before_instance, 0);
+    assert_eq!(defaults.radii, [0.0; 4]);
+    assert_eq!(defaults.clip, rune::render::NO_CLIP);
+    assert_eq!(defaults.fade, [0; 4]);
+    assert_eq!(defaults.opacity, 1.0);
 }
 
 #[test]

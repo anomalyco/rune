@@ -459,7 +459,7 @@ impl RuntimeCore {
                     *video_signature = crate::video::fold(*video_signature, pulled.generation, surface.key());
                 }
                 self.surfaces.push(crate::native_surface::SurfaceDraw {
-                    surface: surface.placed(n.vis.surface_place).filtered(n.vis.image_filter), fit: *fit, before_instance: self.instances.len() as u32,
+                    surface: surface.clone(), fit: *fit, place: n.vis.surface_place, filter: n.vis.image_filter, before_instance: self.instances.len() as u32,
                     rect: [r[0], r[1], w, h], radii, clip, fade: crate::render::pack_fade(fade, fade_origin, clip), opacity: o,
                 });
             }

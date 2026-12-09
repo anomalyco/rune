@@ -178,8 +178,8 @@ impl SurfaceRenderer {
             };
             let f = &imported.frame;
             let upright = f.orient.upright(f.size);
-            let image = super::super::place::image_rect(d.rect, upright, d.fit, d.surface.place());
-            let filter = d.surface.filter();
+            let image = super::super::place::image_rect(d.rect, upright, d.fit, d.place);
+            let filter = d.filter;
             let sampler = match filter {
                 ImageFilter::Linear => &self.sampler,
                 ImageFilter::Nearest => &self.sampler_nearest,
@@ -229,7 +229,7 @@ impl SurfaceRenderer {
                         &self.uniform_writes,
                     );
                 }
-                let prev_filter = p.surface.filter();
+                let prev_filter = p.filter;
                 let textures_changed = !Arc::ptr_eq(&p.imported, &imported) && p.imported.textures != imported.textures;
                 if prev_filter != filter || textures_changed {
                     let same_stream = p.imported.frame.size == imported.frame.size
@@ -257,6 +257,7 @@ impl SurfaceRenderer {
                 p.imported = imported;
                 p.before = d.before_instance;
                 p.surface = d.surface.clone();
+                p.filter = filter;
             } else {
                 let uniform = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
                     label: Some("video node"),
@@ -272,6 +273,7 @@ impl SurfaceRenderer {
                     uniform_cache: std::sync::Mutex::new(UniformCache::initialized(uniform_bytes, staging_lost)),
                     imported,
                     surface: d.surface.clone(),
+                    filter,
                     binds: Vec::new(),
                     punch: false,
                     isolated: std::sync::atomic::AtomicBool::new(false),

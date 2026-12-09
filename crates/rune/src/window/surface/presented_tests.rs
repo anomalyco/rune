@@ -499,3 +499,68 @@ fn presented_tracks_static_system_materials_and_detects_every_change() {
     Presented::record(&mut presented, &rt, &cfg, true);
     assert!(presented.as_ref().unwrap().materials.is_empty());
 }
+
+#[test]
+fn presented_same_detects_single_draw_place_or_filter_change_on_shared_surface() {
+    struct DualState {
+        shared: NativeSurface,
+        second_filter: crate::ImageFilter,
+        second_anchor: [Align; 2],
+        second_unscaled: bool,
+    }
+    fn view(s: &DualState, _: &mut Cx<DualState>) -> El {
+        col()
+            .size(200.0, 200.0)
+            .child(el().key("a").size(80.0, 60.0).native_surface(&s.shared, SurfaceFit::Fit))
+            .child(
+                el().key("b")
+                    .size(80.0, 60.0)
+                    .native_surface(&s.shared, SurfaceFit::Fit)
+                    .image_filter(s.second_filter)
+                    .surface_anchor(s.second_anchor[0], s.second_anchor[1])
+                    .surface_unscaled(s.second_unscaled),
+            )
+    }
+
+    let shared = NativeSurface::new();
+    shared.push_bytes(synthetic(16, 16, 7), 1).unwrap();
+    let state = DualState {
+        shared,
+        second_filter: crate::ImageFilter::Linear,
+        second_anchor: [Align::Center, Align::Center],
+        second_unscaled: false,
+    };
+    let mut rt = Runtime::new(state, view, (200.0, 200.0), Env::new(true, 1.0));
+    let cfg = config();
+    let mut presented = None;
+    rt.frame(0.0);
+    assert_eq!(rt.surfaces.len(), 2);
+    assert_eq!(rt.surfaces[0].surface.key(), rt.surfaces[1].surface.key());
+    Presented::record(&mut presented, &rt, &cfg, false);
+    assert!(presented.as_ref().unwrap().same(&rt, &cfg));
+
+    let assert_only_second_changes =
+        |rt: &mut Runtime<DualState>, presented: &mut Option<Presented>, label: &str, mutate: fn(&mut DualState)| {
+            rt.update(|s, tx| {
+                mutate(s);
+                tx.instant();
+            });
+            rt.frame(0.0);
+            assert!(!presented.as_ref().unwrap().same(rt, &cfg), "{label} must invalidate skip-unchanged stamp");
+            assert_eq!(rt.surfaces[0].place, crate::SurfacePlace::CENTRED, "{label} must not alter sibling place");
+            assert_eq!(rt.surfaces[0].filter, crate::ImageFilter::Linear, "{label} must not alter sibling filter");
+            Presented::record(presented, rt, &cfg, false);
+            rt.frame(0.0);
+            assert!(presented.as_ref().unwrap().same(rt, &cfg), "{label} must settle on next identical frame");
+        };
+
+    assert_only_second_changes(&mut rt, &mut presented, "second draw filter", |s| {
+        s.second_filter = crate::ImageFilter::Nearest;
+    });
+    assert_only_second_changes(&mut rt, &mut presented, "second draw anchor", |s| {
+        s.second_anchor = [Align::Start, Align::End];
+    });
+    assert_only_second_changes(&mut rt, &mut presented, "second draw unscaled", |s| {
+        s.second_unscaled = true;
+    });
+}
