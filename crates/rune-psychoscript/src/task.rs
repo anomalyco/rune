@@ -39,6 +39,9 @@ struct Parked {
     is_wait: bool,
 }
 
+/// Maximum number of active deferred callbacks run in a single [`drain_defers`] batch.
+const DEFER_BATCH_LIMIT: usize = 100_000;
+
 /// Per-VM scheduler stored inside `Session` user data.
 pub(crate) struct Sched {
     clock: f64,
@@ -51,6 +54,8 @@ pub(crate) struct Sched {
     prelude_async: Option<FnHandle>,
     next: u64,
     changed: bool,
+    #[cfg(test)]
+    defer_batch_limit: usize,
     pub(crate) errors: Vec<ScriptError>,
     pub(crate) shared: Arc<Shared>,
 }
@@ -68,9 +73,16 @@ impl Sched {
             prelude_async: None,
             next: 0,
             changed: false,
+            #[cfg(test)]
+            defer_batch_limit: DEFER_BATCH_LIMIT,
             errors: Vec::new(),
             shared,
         }
+    }
+
+    #[cfg(test)]
+    fn defer_batch_limit(&self) -> usize {
+        self.defer_batch_limit
     }
 
     pub(crate) fn set_prelude_async(&mut self, func: FnHandle) {
@@ -199,6 +211,36 @@ impl Sched {
         std::mem::take(&mut self.changed)
     }
 
+    /// Removes cancelled entries from `defers` while keeping active entries in FIFO order,
+    /// returning the cancelled roots for unpinning outside the scheduler borrow.
+    fn take_cancelled_defers(&mut self) -> Vec<psychoscript::Root> {
+        if self.defers.len() <= self.pending_defers.len() {
+            return Vec::new();
+        }
+        if self.pending_defers.is_empty() {
+            return self.take_all_defers();
+        }
+        let mut unpin =
+            Vec::with_capacity(self.defers.len().saturating_sub(self.pending_defers.len()));
+        let pending = &self.pending_defers;
+        self.defers.retain(|&(id, func)| {
+            if pending.contains(&id) {
+                true
+            } else {
+                unpin.push(func.root());
+                false
+            }
+        });
+        unpin
+    }
+
+    /// Removes every queued deferred entry (active and cancelled) and returns their roots for
+    /// unpinning outside the scheduler borrow.
+    fn take_all_defers(&mut self) -> Vec<psychoscript::Root> {
+        self.pending_defers.clear();
+        self.defers.drain(..).map(|(_, func)| func.root()).collect()
+    }
+
     pub(crate) fn wait_for(&self, deadline: Option<f64>) -> Option<f64> {
         deadline.map(|d| (d - self.now()).max(0.0))
     }
@@ -217,6 +259,21 @@ impl Sched {
     pub(crate) fn jobs_len(&self) -> usize {
         self.jobs.len()
     }
+
+    #[cfg(test)]
+    pub(crate) fn defers_len(&self) -> usize {
+        self.defers.len()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn pending_defers_len(&self) -> usize {
+        self.pending_defers.len()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_defer_batch_limit(&mut self, limit: usize) {
+        self.defer_batch_limit = limit;
+    }
 }
 
 /// Builds the host bridge object passed to `prelude.js`.
@@ -230,9 +287,10 @@ pub(crate) fn build_host_bridge(
         let Some(f) = ctx.pin_fn(args.get(0)) else {
             return Err(ctx.type_error("task.defer needs a function"));
         };
-        let id = ctx
-            .with_user_data_mut::<Sched, _>(|s| s.defer(f))
-            .unwrap_or(0);
+        let Some(id) = ctx.with_user_data_mut::<Sched, _>(|s| s.defer(f)) else {
+            ctx.unpin_fn(f);
+            return Ok(Val::num(0.0));
+        };
         Ok(Val::num(id as f64))
     });
     let delay_fn = ctx.new_local_fn("delay", |ctx, args| {
@@ -363,11 +421,51 @@ pub(crate) fn poll(session: &mut Session, now: f64) -> usize {
     resumed
 }
 
-/// Runs all queued deferred tasks (with a fresh slice per callback) and drains pending Promise microtasks.
+/// Removes all queued deferred tasks from [`Sched`] and releases their pinned roots.
+pub(crate) fn clear_defers(session: &mut Session) {
+    let roots = session
+        .with_user_data_mut::<Sched, _>(Sched::take_all_defers)
+        .unwrap_or_default();
+    session.unpin_roots(&roots);
+}
+
+/// Runs up to the batch limit of queued deferred tasks (with a fresh slice per callback) and
+/// drains pending Promise microtasks.
+///
+/// Active callbacks beyond the batch limit stay queued in FIFO order for subsequent polls so
+/// their pinned roots remain valid until executed or cleared on fatal error / teardown.
 pub(crate) fn drain_defers(session: &mut Session) -> usize {
+    #[cfg(test)]
+    let limit = session
+        .with_user_data::<Sched, _>(Sched::defer_batch_limit)
+        .unwrap_or(DEFER_BATCH_LIMIT);
+    #[cfg(not(test))]
+    let limit = DEFER_BATCH_LIMIT;
+    drain_defers_with_limit(session, limit)
+}
+
+fn drain_defers_with_limit(session: &mut Session, batch_limit: usize) -> usize {
     collect_unhandled_rejections(session);
+    if session.is_fatal() {
+        clear_defers(session);
+        return 0;
+    }
     let mut n = 0;
     loop {
+        if n >= batch_limit {
+            let cancelled = session.with_user_data_mut::<Sched, _>(|s| {
+                let cancelled = s.take_cancelled_defers();
+                if !s.defers.is_empty() {
+                    s.changed = true;
+                    s.errors.push(defer_batch_overflow_error(batch_limit));
+                }
+                cancelled
+            });
+            if let Some(roots) = cancelled {
+                session.unpin_roots(&roots);
+            }
+            break;
+        }
         let next = session.with_user_data_mut::<Sched, _>(|s| {
             s.defers
                 .pop_front()
@@ -376,31 +474,40 @@ pub(crate) fn drain_defers(session: &mut Session) -> usize {
         let Some(Some((func, active))) = next else {
             break;
         };
-        if !active || session.is_fatal() {
+        if !active {
             session.unpin_fn(func);
             continue;
         }
+        let mut unpinned = false;
         run_entry(session, |ctx| {
             let f = ctx.get_fn(func);
             let res = ctx.call_fn_val(f, Val::UNDEFINED, &[]);
             ctx.unpin_fn(func);
+            unpinned = true;
             res
         });
+        if !unpinned {
+            session.unpin_fn(func);
+        }
         n += 1;
-        if n >= 100_000 {
-            let err = ScriptError::new(
-                ErrorKind::Runtime,
-                "task.defer: more than 100,000 deferred tasks in one batch",
-            );
-            session.with_user_data_mut::<Sched, _>(|s| {
-                s.defers.clear();
-                s.pending_defers.clear();
-                s.errors.push(err);
-            });
+        if session.is_fatal() {
+            clear_defers(session);
             break;
         }
     }
     n
+}
+
+fn defer_batch_overflow_error(batch_limit: usize) -> ScriptError {
+    let message = if batch_limit == DEFER_BATCH_LIMIT {
+        "task.defer: more than 100,000 deferred tasks in one batch; remaining tasks deferred to next poll"
+            .to_owned()
+    } else {
+        format!(
+            "task.defer: more than {batch_limit} deferred tasks in one batch; remaining tasks deferred to next poll"
+        )
+    };
+    ScriptError::new(ErrorKind::Runtime, message)
 }
 
 fn run_entry(session: &mut Session, f: impl FnOnce(&mut HostCtx<'_>) -> Result<Val, Val>) {

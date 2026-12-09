@@ -1,9 +1,14 @@
-//! Scheduler timer ordering, cancellation, and stale timer heap compaction tests.
+//! Scheduler timer ordering, cancellation, stale timer heap compaction, and deferred-task batch
+//! limit tests.
+
+use std::cell::{Cell, RefCell};
+use std::rc::Rc;
+use std::time::Duration;
 
 use rune::{Cx, Env, Runtime};
 
 use crate::task::Sched;
-use crate::{Data, Script, Sources};
+use crate::{Data, LogLevel, Script, ScriptOptions, Sources, Val};
 
 fn heap_stats(script: &Script) -> (usize, usize) {
     script
@@ -555,5 +560,376 @@ module.exports = {
         heap_stats(&rt.state.script).1,
         0,
         "all timers must be unpinned"
+    );
+}
+
+struct DropCounter(Rc<Cell<usize>>);
+
+impl Drop for DropCounter {
+    fn drop(&mut self) {
+        self.0.set(self.0.get() + 1);
+    }
+}
+
+fn defer_stats(script: &Script) -> (usize, usize) {
+    script
+        .with_session(|s| {
+            s.with_user_data::<Sched, _>(|sched| (sched.defers_len(), sched.pending_defers_len()))
+                .expect("sched")
+        })
+        .expect("running vm")
+}
+
+fn set_defer_batch_limit(script: &Script, limit: usize) {
+    script
+        .with_session(|s| {
+            s.with_user_data_mut::<Sched, _>(|sched| sched.set_defer_batch_limit(limit))
+                .expect("sched");
+        })
+        .expect("running vm");
+}
+
+fn tracked_defer_options(ran: Rc<RefCell<Vec<i64>>>, dropped: Rc<Cell<usize>>) -> ScriptOptions {
+    ScriptOptions::new().setup(move |host| {
+        let ran_outer = ran.clone();
+        let dropped_outer = dropped.clone();
+        let ctx = host.ctx();
+        let make = ctx.new_local_fn("makeTracked", move |ctx, args| {
+            let tag = args.get(0).as_i64().unwrap_or(-1);
+            let guard = DropCounter(dropped_outer.clone());
+            let ran_inner = ran_outer.clone();
+            let cb = ctx.new_local_fn("deferredCb", move |_, _| {
+                let _keep = &guard;
+                ran_inner.borrow_mut().push(tag);
+                Ok(Val::UNDEFINED)
+            });
+            Ok(cb)
+        });
+        host.global("makeTracked", make);
+        Ok(())
+    })
+}
+
+fn overflow_log_count(script: &Script) -> usize {
+    script
+        .log()
+        .iter()
+        .filter(|l| l.level == LogLevel::Error && l.message.contains("deferred tasks in one batch"))
+        .count()
+}
+
+/// Queuing more active `task.defer` callbacks than the per-batch limit preserves the remaining
+/// rooted callbacks in FIFO order across subsequent ticks, immediately unpins cancelled entries,
+/// and leaves zero leaked roots once drained.
+#[test]
+fn deferred_batch_limit_preserves_roots_and_drains_across_ticks() {
+    let ran = Rc::new(RefCell::new(Vec::new()));
+    let dropped = Rc::new(Cell::new(0));
+    let src = r#"
+module.exports = {
+    start() {
+        const c1 = task.defer(makeTracked(-1));
+        task.cancel(c1);
+        for (let i = 0; i < 6; i += 1) {
+            task.defer(makeTracked(i));
+        }
+        const c2 = task.defer(makeTracked(-2));
+        task.cancel(c2);
+        for (let i = 6; i < 10; i += 1) {
+            task.defer(makeTracked(i));
+        }
+        const c3 = task.defer(makeTracked(-3));
+        task.cancel(c3);
+    },
+};
+"#;
+    let script = Script::with_options(
+        "defer_batch_ticks",
+        Sources::single(src),
+        tracked_defer_options(ran.clone(), dropped.clone()),
+    );
+    assert!(script.error().is_none(), "start: {:?}", script.error());
+    set_defer_batch_limit(&script, 4);
+
+    let mut rt = Runtime::new(
+        script,
+        |_: &Script, _: &mut Cx<Script>| rune::el(),
+        (100.0, 100.0),
+        Env::new(true, 1.0),
+    );
+    rt.poll = Some(|s, now, tx| s.poll(now, tx));
+    rt.frame(0.0);
+
+    // Batch 1 (inside `call`): runs 0..4, unpins all 3 cancelled entries, keeps 4..10 rooted.
+    rt.state.call("start", []).expect("start");
+    assert_eq!(ran.borrow().as_slice(), &[0, 1, 2, 3]);
+    assert_eq!(
+        defer_stats(&rt.state),
+        (6, 6),
+        "only the 6 remaining active callbacks should stay queued after sweeping cancelled entries"
+    );
+    rt.state.collect_garbage();
+    assert_eq!(
+        dropped.get(),
+        7,
+        "4 executed + 3 cancelled callbacks must be unpinned immediately; 6 active must stay alive"
+    );
+    assert_eq!(overflow_log_count(&rt.state), 1);
+
+    // Batch 2 (next frame poll): runs 4..8, keeps 8..10 rooted and arms an immediate wake.
+    rt.frame(0.016);
+    assert_eq!(ran.borrow().as_slice(), &[0, 1, 2, 3, 4, 5, 6, 7]);
+    assert_eq!(defer_stats(&rt.state), (2, 2));
+    assert!(
+        rt.wake_deadline().is_some(),
+        "remaining deferred callbacks must arm a follow-up wake"
+    );
+    rt.state.collect_garbage();
+    assert_eq!(
+        dropped.get(),
+        11,
+        "8 executed + 3 cancelled callbacks must be unpinned; 2 active must stay alive"
+    );
+    assert_eq!(overflow_log_count(&rt.state), 2);
+
+    // Batch 3 (final frame poll): runs 8..10, drains empty with no additional overflow diagnostic.
+    rt.frame(0.016);
+    assert_eq!(ran.borrow().as_slice(), &[0, 1, 2, 3, 4, 5, 6, 7, 8, 9]);
+    assert_eq!(defer_stats(&rt.state), (0, 0));
+    rt.state.collect_garbage();
+    assert_eq!(
+        dropped.get(),
+        13,
+        "all 10 executed + 3 cancelled callbacks must be reclaimed with zero leaked roots"
+    );
+    assert_eq!(overflow_log_count(&rt.state), 2);
+}
+
+/// Draining exactly `batch_limit` active callbacks (even alongside leading, interleaved, and
+/// trailing cancelled entries) reports no overflow and unpins every root.
+#[test]
+fn deferred_batch_exact_boundary_reports_no_overflow_and_unpins_cancelled() {
+    let ran = Rc::new(RefCell::new(Vec::new()));
+    let dropped = Rc::new(Cell::new(0));
+    let src = r#"
+module.exports = {
+    start() {
+        const c0 = task.defer(makeTracked(-1));
+        task.cancel(c0);
+        task.defer(makeTracked(0));
+        const c1 = task.defer(makeTracked(-2));
+        task.cancel(c1);
+        task.defer(makeTracked(1));
+        task.defer(makeTracked(2));
+        task.defer(makeTracked(3));
+        const c2 = task.defer(makeTracked(-3));
+        const c3 = task.defer(makeTracked(-4));
+        task.cancel(c2);
+        task.cancel(c3);
+    },
+};
+"#;
+    let script = Script::with_options(
+        "defer_batch_exact",
+        Sources::single(src),
+        tracked_defer_options(ran.clone(), dropped.clone()),
+    );
+    assert!(script.error().is_none(), "start: {:?}", script.error());
+    set_defer_batch_limit(&script, 4);
+
+    script.call("start", []).expect("start");
+    assert_eq!(ran.borrow().as_slice(), &[0, 1, 2, 3]);
+    assert_eq!(defer_stats(&script), (0, 0));
+    assert!(
+        script.log().is_empty(),
+        "exact boundary drain must not log an overflow error, got: {:?}",
+        script.log()
+    );
+    script.collect_garbage();
+    assert_eq!(
+        dropped.get(),
+        8,
+        "all 4 active + 4 cancelled callbacks must be unpinned and reclaimed"
+    );
+}
+
+/// Re-entrant `task.defer`, mid-batch `task.cancel`, and non-fatal JS throws preserve FIFO order
+/// across batch boundaries without leaking any callback roots.
+#[test]
+fn deferred_batch_limit_requeues_reentrant_defers_and_survives_throwing_callback() {
+    let ran = Rc::new(RefCell::new(Vec::new()));
+    let dropped = Rc::new(Cell::new(0));
+    let src = r#"
+let h3 = null;
+module.exports = {
+    start() {
+        const cb0 = makeTracked(0);
+        task.defer(() => {
+            cb0();
+            task.defer(makeTracked(10));
+        });
+        const cb1 = makeTracked(1);
+        task.defer(() => {
+            cb1();
+            throw new Error("non-fatal-defer");
+        });
+        const cb2 = makeTracked(2);
+        task.defer(() => {
+            cb2();
+            task.cancel(h3);
+        });
+        h3 = task.defer(makeTracked(3));
+        task.defer(makeTracked(4));
+    },
+};
+"#;
+    let script = Script::with_options(
+        "defer_batch_reentrant",
+        Sources::single(src),
+        tracked_defer_options(ran.clone(), dropped.clone()),
+    );
+    assert!(script.error().is_none(), "start: {:?}", script.error());
+    set_defer_batch_limit(&script, 3);
+
+    let mut rt = Runtime::new(
+        script,
+        |_: &Script, _: &mut Cx<Script>| rune::el(),
+        (100.0, 100.0),
+        Env::new(true, 1.0),
+    );
+    rt.poll = Some(|s, now, tx| s.poll(now, tx));
+    rt.frame(0.0);
+
+    rt.state.call("start", []).expect("start");
+    assert_eq!(ran.borrow().as_slice(), &[0, 1, 2]);
+    assert_eq!(defer_stats(&rt.state), (2, 2));
+    rt.state.collect_garbage();
+    assert_eq!(
+        dropped.get(),
+        4,
+        "executed 0, 1, 2 and cancelled 3 must be reclaimed before the next tick"
+    );
+    assert!(
+        rt.state
+            .log()
+            .iter()
+            .any(|l| l.message.contains("non-fatal-defer")),
+        "expected non-fatal throw in log: {:?}",
+        rt.state.log()
+    );
+    assert_eq!(overflow_log_count(&rt.state), 1);
+
+    rt.frame(0.016);
+    assert_eq!(ran.borrow().as_slice(), &[0, 1, 2, 4, 10]);
+    assert_eq!(defer_stats(&rt.state), (0, 0));
+    rt.state.collect_garbage();
+    assert_eq!(dropped.get(), 6, "all tracked callbacks must be reclaimed");
+    assert_eq!(overflow_log_count(&rt.state), 1);
+}
+
+/// Queued deferred callbacks retained past the batch limit are unpinned on VM disposal/shutdown
+/// (even before the underlying `Session` drops) and when a callback triggers a fatal VM error.
+#[test]
+fn deferred_callbacks_unpin_on_shutdown_and_fatal_error() {
+    // Shutdown / disposal clears pending deferred callbacks and any defer queued by abort listeners.
+    let ran_shutdown = Rc::new(RefCell::new(Vec::new()));
+    let dropped_shutdown = Rc::new(Cell::new(0));
+    let shutdown_src = r#"
+task.signal.addEventListener("abort", () => {
+    task.defer(makeTracked(99));
+});
+module.exports = {
+    start() {
+        for (let i = 0; i < 6; i += 1) {
+            task.defer(makeTracked(i));
+        }
+    },
+};
+"#;
+    let script = Script::with_options(
+        "defer_batch_shutdown",
+        Sources::single(shutdown_src),
+        tracked_defer_options(ran_shutdown.clone(), dropped_shutdown.clone()),
+    );
+    assert!(script.error().is_none(), "start: {:?}", script.error());
+    set_defer_batch_limit(&script, 2);
+    script.call("start", []).expect("start");
+    assert_eq!(ran_shutdown.borrow().as_slice(), &[0, 1]);
+    assert_eq!(defer_stats(&script), (4, 4));
+
+    let vm = script.inner.vm().expect("vm");
+    let dispose_errs = vm.abort_dispose("shutdown");
+    assert!(dispose_errs.is_empty(), "dispose errs: {dispose_errs:?}");
+    assert_eq!(
+        defer_stats(&script),
+        (0, 0),
+        "disposal must clear pending and abort-queued deferred callbacks"
+    );
+    vm.session.borrow_mut().collect_garbage();
+    assert_eq!(
+        dropped_shutdown.get(),
+        7,
+        "2 executed + 4 pending + 1 abort-queued callbacks must unpin before Session drop"
+    );
+    drop(vm);
+    drop(script);
+
+    // Fatal VM error on the batch-limit boundary drains and unpins all remaining entries without
+    // emitting a spurious batch-overflow diagnostic.
+    let ran_fatal = Rc::new(RefCell::new(Vec::new()));
+    let dropped_fatal = Rc::new(Cell::new(0));
+    let fatal_src = r#"
+module.exports = {
+    start() {
+        task.defer(makeTracked(0));
+        task.defer(makeTracked(1));
+        task.defer(() => {
+            const block = "x".repeat(32768);
+            const big = new Array(4096).fill(0);
+            const keep = [];
+            for (let i = 0; i < 2048; i += 1) {
+                keep.push(block + i, [...big]);
+            }
+        });
+        task.defer(makeTracked(2));
+        task.defer(makeTracked(3));
+        const cancelled = task.defer(makeTracked(4));
+        task.cancel(cancelled);
+    },
+};
+"#;
+    let fatal_opts = tracked_defer_options(ran_fatal.clone(), dropped_fatal.clone())
+        .memory_limit(8 << 20)
+        .time_limit(Duration::from_secs(5));
+    let fatal_script =
+        Script::with_options("defer_batch_fatal", Sources::single(fatal_src), fatal_opts);
+    assert!(
+        fatal_script.error().is_none(),
+        "start: {:?}",
+        fatal_script.error()
+    );
+    set_defer_batch_limit(&fatal_script, 3);
+    fatal_script.call("start", []).expect("start");
+    assert_eq!(
+        fatal_script.with_session(|s| s.is_fatal()),
+        Some(true),
+        "OOM callback must mark the session fatal"
+    );
+    assert_eq!(ran_fatal.borrow().as_slice(), &[0, 1]);
+    assert_eq!(
+        defer_stats(&fatal_script),
+        (0, 0),
+        "fatal error must clear and unpin all remaining deferred entries"
+    );
+    assert_eq!(
+        overflow_log_count(&fatal_script),
+        0,
+        "fatal error on the batch boundary must not log a spurious overflow"
+    );
+    fatal_script.collect_garbage();
+    assert_eq!(
+        dropped_fatal.get(),
+        5,
+        "2 executed + 2 remaining active + 1 cancelled callbacks must be reclaimed after fatal error"
     );
 }
