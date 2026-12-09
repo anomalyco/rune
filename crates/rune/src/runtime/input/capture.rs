@@ -435,6 +435,7 @@ impl PointerState {
         shrink_vec(&mut self.hover_gone, 8);
         shrink_vec(&mut self.link_hover_gone, 8);
         shrink_vec(&mut self.other_buttons_down, 8);
+        shrink_vec(&mut self.hover_hold.shared_hovered, 8);
     }
 
     // Single-caller constructor for `RuntimeCore::new`; inlined so it stays in its caller's

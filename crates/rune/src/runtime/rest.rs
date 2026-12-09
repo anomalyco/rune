@@ -313,6 +313,7 @@ impl types::TreeState {
         }
         self.key_index.rest();
         self.lists.rest();
+        self.report_gates.rest();
         self.sync_nodes_gauge();
     }
 }

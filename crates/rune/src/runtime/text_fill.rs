@@ -90,6 +90,7 @@ impl RuntimeCore {
         if let Some((built, moved)) = self.text.fill_paragraphs(&p, std::time::Duration::MAX, rows, 0.0) {
             self.tree.nodes[i].set_text_layout(Some(crate::text::TextLayout::Paragraphs(built)));
             self.tree.nodes[i].set_text_epoch(self.text.text_epoch());
+            self.tree.text_fill_gen = self.tree.text_fill_gen.wrapping_add(1);
             if moved { self.commit.dirty = true; }
         }
     }
@@ -121,6 +122,7 @@ impl RuntimeCore {
             n.set_text_layout(Some(crate::text::TextLayout::Paragraphs(built)));
             n.set_text_epoch(self.text.text_epoch());
             n.epoch = paint_keep::next_epoch();
+            self.tree.text_fill_gen = self.tree.text_fill_gen.wrapping_add(1);
             // A waiting height is exact; should one not be, the field lays out again.
             if moved {
                 #[cfg(debug_assertions)]

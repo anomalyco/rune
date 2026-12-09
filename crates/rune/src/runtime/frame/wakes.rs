@@ -89,7 +89,7 @@ impl RuntimeCore {
         let changed = self.host.window_focused != Some(focused);
         if changed {
             // Refocused, the pointer where it was hovers again; blurred, it waits for a move.
-            if focused && self.host.window_focused == Some(false) { self.pointer.hover_paused = false; }
+            if focused && self.host.window_focused == Some(false) { self.pointer.hover_paused = false; self.pointer.hover_dirty = true; }
             // A selection takes its active or inactive pair (`El::selection_style`): a focused
             // field's, or a selectable text's.
             if self.host.window_focused.is_some()

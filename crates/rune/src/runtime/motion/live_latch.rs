@@ -301,6 +301,7 @@ impl timer_wake::FrameState {
         let mut active = false;
         let mut mutated = false;
         let mut text_changed = false;
+        let mut inline_placed = false;
         let present_len = present_len.min(nodes.len());
         let exiting_any = !scene.exiting().is_empty();
         for &i in live {
@@ -448,6 +449,7 @@ impl timer_wake::FrameState {
                     i,
                     scale,
                 );
+                inline_placed = true;
             }
             let node = &mut nodes[i];
             let Some(cold) = node.cold.get_mut_if_some() else { continue };
@@ -652,6 +654,9 @@ impl timer_wake::FrameState {
         }
         if text_changed {
             self.live_text_gen = self.live_text_gen.wrapping_add(1);
+        }
+        if inline_placed {
+            self.live_layout_gen = self.live_layout_gen.wrapping_add(1);
         }
         self.last_latch_mutated = mutated || !self.live_text_reflows.is_empty();
         self.live.latch_end(active)

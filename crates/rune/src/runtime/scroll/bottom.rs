@@ -486,12 +486,22 @@ impl RuntimeCore {
                 let threshold = match basis {
                     crate::el::FarFromBottomBasis::Viewport => min.max(n.local.h),
                     crate::el::FarFromBottomBasis::Frame(k) => {
-                        // Under a frame, its height counts: the nearest ancestor with that key.
-                        let tall = self.tree.nodes.iter()
-                            .filter(|m| m.key.as_deref() == Some(k.as_ref()) && n.path.starts_with(m.path.as_str()) && n.path[m.path.len()..].starts_with('/'))
-                            .max_by_key(|m| m.path.len())
-                            .map(|m| m.local.h)
-                            .unwrap_or(n.local.h);
+                        // Under a frame, its height counts: the nearest logical ancestor with
+                        // that key, crossing relocated portal roots back to their logical owner.
+                        let mut tall = n.local.h;
+                        let mut cur = i;
+                        let mut limit = self.tree.nodes.len();
+                        while limit > 0 {
+                            limit -= 1;
+                            let next = commit::portal::portal_owner_index(&self.tree, cur)
+                                .or_else(|| self.tree.nodes[cur].parent());
+                            let Some(p) = next else { break };
+                            if self.tree.nodes[p].key.as_deref() == Some(k.as_ref()) {
+                                tall = self.tree.nodes[p].local.h;
+                                break;
+                            }
+                            cur = p;
+                        }
                         min.max(tall)
                     }
                     crate::el::FarFromBottomBasis::Fixed => min.max(0.0),
@@ -501,7 +511,7 @@ impl RuntimeCore {
                 let far = end - st.offset > f64::from(threshold);
                 if st.far_from_bottom != Some(far) {
                     st.far_from_bottom = Some(far);
-                    self.frame.queue.push(Action::FarFromBottom(n.path.to_string().clone(), far));
+                    self.frame.queue.push(Action::FarFromBottom(n.path.to_string(), far));
                 }
             }
         }

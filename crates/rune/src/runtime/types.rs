@@ -10,6 +10,7 @@ pub(crate) use flags::NodeFlags;
 pub(crate) use node_cold::{NodeCold, NodeRare};
 pub(crate) use node_pack::{NodePath, NodeText, ParentIdx};
 pub(crate) use tree_state::TreeState;
+pub(in crate::runtime) use tree_state::HitGeomMeta;
 
 /// A node's place under a growth stack's row. The row's height carries vertical motion there.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]

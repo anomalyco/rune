@@ -18,6 +18,8 @@ pub(in crate::runtime) struct HoverHold {
     pub(super) within: Within,
     /// Visible (`paint.seen`) plus active/special node indices reused across hover passes.
     pub(super) candidates: Vec<u32>,
+    /// Scratch for active `hover_group_shared` keys reused across hover passes (cleared on store).
+    pub(in crate::runtime) shared_hovered: Vec<Rc<str>>,
     /// Nodes whose hover or press track target is currently non-rest, kept so an element that
     /// scrolls offscreen still visits `update_interaction` to untint back to rest.
     pub(super) active_tracks: Vec<NodeId>,
@@ -26,6 +28,8 @@ pub(in crate::runtime) struct HoverHold {
     pub(super) active_alone: Option<NodeId>,
     /// `active_alone` candidate precomputed alongside `flips` during `refresh_hover_for_build`.
     pub(super) pending_alone: Option<NodeId>,
+    #[cfg(test)]
+    pub(in crate::runtime) interaction_passes: usize,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -153,6 +157,39 @@ fn hover_scale_anim(curves: Option<(Anim, Anim)>, active: bool) -> Anim {
 }
 
 impl RuntimeCore {
+    /// The innermost `hover_alone` element under the pointer.
+    pub(super) fn hovered_alone_in(&self, top: Option<usize>, candidates: &[u32]) -> Option<usize> {
+        if !self.tree.has_hover_alone { return None; }
+        self.pointer.pos?;
+        let (captured, prev_alone) = (self.hover_captured_path(), self.pointer.hover_hold.active_alone);
+        candidates.iter().map(|&idx| idx as usize)
+            .filter(|&i| {
+                let n = &self.tree.nodes[i];
+                n.vis.cold.get().is_some_and(|c| c.hover_alone)
+                    && !self.subtree_exiting(i)
+                    && self.allowed(i)
+                    && self.pointer_hovers(i, top)
+                    && self.capture_allows_within(i, captured, prev_alone == Some(n.id))
+            })
+            .max_by_key(|&i| self.tree.nodes[i].path.len())
+    }
+
+    /// Fills `out` with `hover_group_shared` keys under the pointer or holding keyboard focus.
+    pub(super) fn fill_shared_hovered(&self, top: Option<usize>, candidates: &[u32], out: &mut Vec<Rc<str>>) {
+        out.clear();
+        if !self.tree.has_hover_share { return; }
+        let captured = self.hover_captured_path();
+        for &idx in candidates {
+            let i = idx as usize;
+            let Some(vc) = self.tree.nodes[i].vis.cold.get() else { continue };
+            let Some(key) = vc.hover_share.as_ref() else { continue };
+            let ptr = self.pointer_hovers(i, top) && captured.is_none_or(|cap| holds(&self.tree.nodes[i].path, cap));
+            if !self.subtree_exiting(i) && self.allowed(i) && (ptr || (!vc.hover_pointer_only && self.keyboard_within(i))) {
+                out.push(key.clone());
+            }
+        }
+    }
+
     #[inline]
     fn hover_scale_enabled(&self, i: usize) -> bool {
         self.allowed(i) && !(self.tree.has_disabled && self.node_disabled(i))
