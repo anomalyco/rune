@@ -78,8 +78,12 @@ pub(crate) struct TreeState {
     /// (or overlapping hits/tooltips, scale, tree identity, or window-modal state) changed.
     #[cfg(any(target_os = "windows", test))]
     pub(crate) drag_hit_gen: u64,
-    /// Previous paint's `(scale_bits, flags)` snapshot used to detect non-slice hit/order changes.
-    pub(in crate::runtime) hit_geom_meta: (u32, u8),
+    /// Previous paint's hit/order/text-row metadata snapshot used by `update_hit_geom_gens`.
+    pub(in crate::runtime) hit_geom_meta: HitGeomMeta,
+    /// Bumped whenever `text_fill` updates a node's lazy `TextLayout` in place without a commit.
+    pub(in crate::runtime) text_fill_gen: u64,
+    /// Cached observer-input gates for `report_layout`, `report_drawn`, and `report_visible`.
+    pub(in crate::runtime) report_gates: super::super::layout_read::reports::ReportGates,
     /// The nodes each frame's scans visit (`node_lists.rs`).
     pub(in crate::runtime) lists: super::super::node_lists::KeptLists,
     /// Indices of mounted nodes carrying a passive revisioned shape builder (`El::shape_with_rev`).
@@ -89,6 +93,15 @@ pub(crate) struct TreeState {
     pub(in crate::runtime) input_indices: InputIndices,
     /// `rune.runtime.nodes` heap-breakdown lease (cold tail keeps hot fields inside `disp8`).
     nodes_gauge: procwatch::Lease,
+}
+
+/// Previous paint's hit/order/text-row metadata snapshot used by `update_hit_geom_gens`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(in crate::runtime) struct HitGeomMeta {
+    pub(in crate::runtime) scale_bits: u32,
+    pub(in crate::runtime) flags: u8,
+    pub(in crate::runtime) text_rows_stamp: u64,
+    pub(in crate::runtime) text_fill_gen: u64,
 }
 
 /// Compact ascending indices into `TreeState::nodes` collected once per commit/prune in
@@ -219,7 +232,9 @@ impl TreeState {
             hit_geom_gen: 0,
             #[cfg(any(target_os = "windows", test))]
             drag_hit_gen: 0,
-            hit_geom_meta: (0, 0),
+            hit_geom_meta: HitGeomMeta::default(),
+            text_fill_gen: 0,
+            report_gates: Default::default(),
             lists: Default::default(),
             versioned_shape_nodes: Vec::new(),
             input_indices: InputIndices::default(),

@@ -195,18 +195,64 @@ impl RuntimeCore {
         bounds
     }
 
+    #[inline]
+    fn visible_input_for(&self, i: usize, top: f32) -> layout_read::reports::VisibleInput {
+        let n = &self.tree.nodes[i];
+        let drawn = self.paint.drawn.get(i).map(|r| r.map(f32::to_bits));
+        let opacity = self.paint.inh_scratch.get(i).map_or(0.0, |h| h.opacity);
+        let opaque = opacity > 0.0 && self.tree.effective_layer_opacity(i) > 0.0;
+        let clip = self.screen_clip_of_parent(n.parent()).map(f32::to_bits);
+        let (root_drawn, inter_clip) = match n.handlers.get()
+            .and_then(|h| h.on_intersection.as_deref())
+            .and_then(|obs| obs.root.as_deref())
+        {
+            Some(selector) => match self.find_ancestor_named(n.parent(), selector) {
+                Some(root_idx) => (
+                    self.paint.drawn.get(root_idx).map(|r| r.map(f32::to_bits)),
+                    self.intermediate_clip_between(n.parent(), root_idx, top).map(|r| r.map(f32::to_bits)),
+                ),
+                None => (None, None),
+            },
+            None => (None, None),
+        };
+        layout_read::reports::VisibleInput { drawn, clip, opaque, root_drawn, inter_clip }
+    }
+
     /// Queues `on_visible` and `on_intersection` for elements whose visibility state or crossed
     /// threshold bucket changed since the last frame. True when it queued any.
     pub(super) fn report_visible(&mut self) -> bool {
         if !self.tree.has_drawn_layout() && self.commit.visible_fired_empty() { return false; }
         let observers = self.node_lists();
         if observers.on_visible.is_empty() && self.commit.visible_fired_empty() { return false; }
-        let (last, mut seen) = self.commit.take_visible_fired();
-        let mut queued = false;
         // A page draws a band that starts above the window and ends below it; what's on screen is
         // the window inside the band, not the band.
         let (top, view) = self.page_window();
         let s = self.env.scale;
+        let commit_gen = self.commit.commit_gen();
+        let nodes_gen = self.tree.nodes_gen();
+        let (top_bits, view_bits, vp_w_bits, scale_bits) =
+            (top.to_bits(), view.to_bits(), self.viewport.0.to_bits(), s.to_bits());
+        {
+            let gate = &self.tree.report_gates.visible;
+            if gate.active
+                && gate.commit_gen == commit_gen
+                && gate.nodes_gen == nodes_gen
+                && gate.page_top_bits == top_bits
+                && gate.page_view_bits == view_bits
+                && gate.vp_w_bits == vp_w_bits
+                && gate.scale_bits == scale_bits
+                && gate.entries.len() == observers.on_visible.len()
+                && observers.on_visible.iter().zip(&gate.entries).all(|(&i, &prev)| {
+                    self.visible_input_for(i, top) == prev
+                })
+            {
+                return false;
+            }
+        }
+        #[cfg(test)]
+        { self.tree.report_gates.visible_passes += 1; }
+        let (last, mut seen) = self.commit.take_visible_fired();
+        let mut queued = false;
         for &i in &observers.on_visible {
             let n = &self.tree.nodes[i];
             if self.subtree_exiting(i) { continue; }
@@ -269,6 +315,18 @@ impl RuntimeCore {
             }
         }
         self.commit.set_visible_fired(seen, last);
+        let mut entries = std::mem::take(&mut self.tree.report_gates.visible.entries);
+        entries.clear();
+        entries.extend(observers.on_visible.iter().map(|&i| self.visible_input_for(i, top)));
+        let gate = &mut self.tree.report_gates.visible;
+        gate.active = true;
+        gate.commit_gen = commit_gen;
+        gate.nodes_gen = nodes_gen;
+        gate.page_top_bits = top_bits;
+        gate.page_view_bits = view_bits;
+        gate.vp_w_bits = vp_w_bits;
+        gate.scale_bits = scale_bits;
+        gate.entries = entries;
         queued
     }
 }

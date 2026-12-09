@@ -3,6 +3,7 @@ use super::*;
 
 pub(in crate::runtime) mod drag_preview;
 mod finish;
+mod hit_geom;
 mod layers;
 pub(in crate::runtime) mod pose;
 mod primitives;

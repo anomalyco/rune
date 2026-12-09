@@ -31,7 +31,7 @@ use std::rc::Rc;
 use super::*;
 use super::key_index::{self, KeyIndex};
 
-mod reports;
+pub(in crate::runtime) mod reports;
 #[path = "selection/rects.rs"]
 mod selection_rects;
 pub(crate) use selection_rects::{

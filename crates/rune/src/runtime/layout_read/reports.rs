@@ -1,6 +1,91 @@
 //! Telling elements where layout and drawing put them: `El::on_layout`, `El::on_screen_layout`,
 //! `El::on_drawn_layout` and `El::drawn_rect_into`.
+use std::hash::{Hash, Hasher};
+
 use super::*;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct LayoutGate {
+    commit_gen: u64,
+    nodes_gen: u64,
+    live_layout_gen: u64,
+    scroll_hash: u64,
+    scale_bits: u32,
+    origin_bits: (u32, u32),
+    zoom_bits: u32,
+    viewport_bits: (u32, u32),
+    quiet: bool,
+}
+
+#[derive(Default)]
+struct DrawnGate {
+    active: bool,
+    commit_gen: u64,
+    nodes_gen: u64,
+    live_layout_gen: u64,
+    scale_bits: u32,
+    quiet: bool,
+    any_springing: bool,
+    rects: Vec<Option<[u32; 4]>>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(in crate::runtime) struct VisibleInput {
+    pub(in crate::runtime) drawn: Option<[u32; 4]>,
+    pub(in crate::runtime) clip: [u32; 4],
+    pub(in crate::runtime) opaque: bool,
+    pub(in crate::runtime) root_drawn: Option<[u32; 4]>,
+    pub(in crate::runtime) inter_clip: Option<[u32; 4]>,
+}
+
+#[derive(Default)]
+pub(in crate::runtime) struct VisibleGate {
+    pub(in crate::runtime) active: bool,
+    pub(in crate::runtime) commit_gen: u64,
+    pub(in crate::runtime) nodes_gen: u64,
+    pub(in crate::runtime) page_top_bits: u32,
+    pub(in crate::runtime) page_view_bits: u32,
+    pub(in crate::runtime) vp_w_bits: u32,
+    pub(in crate::runtime) scale_bits: u32,
+    pub(in crate::runtime) entries: Vec<VisibleInput>,
+}
+
+/// Cached per-frame observer stamps used to skip `report_layout`, `report_drawn`, and
+/// `report_visible` `HashMap` rebuilds on frames whose observer inputs did not change.
+#[derive(Default)]
+pub(in crate::runtime) struct ReportGates {
+    layout: Option<LayoutGate>,
+    screen: Option<LayoutGate>,
+    drawn: DrawnGate,
+    pub(in crate::runtime) visible: VisibleGate,
+    #[cfg(test)]
+    pub(in crate::runtime) layout_passes: usize,
+    #[cfg(test)]
+    pub(in crate::runtime) screen_layout_passes: usize,
+    #[cfg(test)]
+    pub(in crate::runtime) drawn_passes: usize,
+    #[cfg(test)]
+    pub(in crate::runtime) visible_passes: usize,
+}
+
+#[inline]
+fn scroll_offsets_hash(scrolls: &HashMap<NodeId, ScrollState>) -> u64 {
+    if scrolls.is_empty() {
+        return 0;
+    }
+    let mut sum = 0u64;
+    let mut xor = 0u64;
+    for (&id, st) in scrolls {
+        let mut h = rune_motion::Fx::default();
+        id.0.hash(&mut h);
+        st.offset.to_bits().hash(&mut h);
+        st.x.shift().to_bits().hash(&mut h);
+        let v = h.finish();
+        sum = sum.wrapping_add(v);
+        xor ^= v.rotate_left(17);
+    }
+    (scrolls.len() as u64).rotate_left(32) ^ sum ^ xor
+}
 
 impl RuntimeCore {
     /// Queues `on_layout` and `on_screen_layout` for elements whose laid-out rect changed (or
@@ -30,9 +115,32 @@ impl RuntimeCore {
         if !self.tree.has_drawn_layout() && self.commit.drawn_fired_empty() { return false; }
         let observers = self.node_lists();
         if observers.on_drawn_layout.is_empty() && self.commit.drawn_fired_empty() { return false; }
-        let mut queued = false;
+        let commit_gen = self.commit.commit_gen();
+        let nodes_gen = self.tree.nodes_gen();
+        let live_layout_gen = self.frame.live_layout_gen;
         let quiet = !self.layout_feedback_open();
         let scale = self.env.scale.to_bits();
+        {
+            let gate = &self.tree.report_gates.drawn;
+            if gate.active
+                && !gate.any_springing
+                && gate.commit_gen == commit_gen
+                && gate.nodes_gen == nodes_gen
+                && gate.live_layout_gen == live_layout_gen
+                && gate.scale_bits == scale
+                && gate.quiet == quiet
+                && gate.rects.len() == observers.on_drawn_layout.len()
+                && observers.on_drawn_layout.iter().zip(&gate.rects).all(|(&i, &prev)| {
+                    self.paint.drawn.get(i).map(|r| r.map(f32::to_bits)) == prev
+                })
+            {
+                return false;
+            }
+        }
+        #[cfg(test)]
+        { self.tree.report_gates.drawn_passes += 1; }
+        let mut queued = false;
+        let mut any_springing = false;
         let (last, mut fired) = self.commit.take_drawn_fired();
         for &i in &observers.on_drawn_layout {
             let n = &self.tree.nodes[i];
@@ -40,6 +148,7 @@ impl RuntimeCore {
             let Some(&drawn) = self.paint.drawn.get(i) else { continue };
             let id = n.id;
             if self.rect_springing(i) {
+                any_springing = true;
                 if let Some(old) = last.get(&id) { fired.insert(id, *old); }
                 continue;
             }
@@ -63,6 +172,18 @@ impl RuntimeCore {
             queued = true;
         }
         self.commit.set_drawn_fired(fired, last);
+        let gate = &mut self.tree.report_gates.drawn;
+        gate.active = true;
+        gate.commit_gen = commit_gen;
+        gate.nodes_gen = nodes_gen;
+        gate.live_layout_gen = live_layout_gen;
+        gate.scale_bits = scale;
+        gate.quiet = quiet;
+        gate.any_springing = any_springing;
+        gate.rects.clear();
+        gate.rects.extend(observers.on_drawn_layout.iter().map(|&i| {
+            self.paint.drawn.get(i).map(|r| r.map(f32::to_bits))
+        }));
         queued
     }
 
@@ -71,9 +192,11 @@ impl RuntimeCore {
     /// one this window binds changed, so the next frame shows what follows it.
     pub(in crate::runtime) fn write_drawn_rects(&mut self) -> bool {
         if !self.tree.has_drawn_layout() { return false; }
+        let lists = self.node_lists();
+        if lists.drawn_rect.is_empty() { return false; }
         let mut wrote = false;
-        for (i, n) in self.tree.nodes.iter().enumerate() {
-            let Some(live) = n.handlers.get().and_then(|h| h.drawn_rect.as_ref()) else { continue };
+        for &i in &lists.drawn_rect {
+            let Some(live) = self.tree.nodes[i].handlers.get().and_then(|h| h.drawn_rect.as_ref()) else { continue };
             if let Some(&drawn) = self.paint.drawn.get(i) && !self.subtree_exiting(i) { wrote |= live.set(drawn); }
         }
         wrote && self.live_pending()
@@ -101,10 +224,30 @@ impl RuntimeCore {
         let observers = self.node_lists();
         let observers = if screen { &observers.on_screen_layout } else { &observers.on_layout };
         if observers.is_empty() && self.commit.layout_fired_empty(screen) { return false; }
-        let (last, mut fired) = self.commit.take_layout_fired(screen);
-        // On screen, the view's points are the window's over its zoom.
         let ((ox, oy), k) = if screen { (self.host.window_origin(), self.host.zoom()) } else { ((0.0, 0.0), 1.0) };
         let scale = self.env.scale.to_bits();
+        let stamp = LayoutGate {
+            commit_gen: self.commit.commit_gen(),
+            nodes_gen: self.tree.nodes_gen(),
+            live_layout_gen: self.frame.live_layout_gen,
+            scroll_hash: scroll_offsets_hash(&self.scroll.scrolls),
+            scale_bits: scale,
+            origin_bits: (ox.to_bits(), oy.to_bits()),
+            zoom_bits: k.to_bits(),
+            viewport_bits: (self.viewport.0.to_bits(), self.viewport.1.to_bits()),
+            quiet,
+        };
+        let prev_gate = if screen { self.tree.report_gates.screen } else { self.tree.report_gates.layout };
+        if prev_gate == Some(stamp) {
+            return false;
+        }
+        #[cfg(test)]
+        if screen {
+            self.tree.report_gates.screen_layout_passes += 1;
+        } else {
+            self.tree.report_gates.layout_passes += 1;
+        }
+        let (last, mut fired) = self.commit.take_layout_fired(screen);
         let mut queued = false;
         for &i in observers {
             let n = &self.tree.nodes[i];
@@ -133,6 +276,15 @@ impl RuntimeCore {
             fired.insert(id, (r, scale));
         }
         self.commit.set_layout_fired(screen, fired, last);
+        if screen {
+            self.tree.report_gates.screen = Some(stamp);
+        } else {
+            self.tree.report_gates.layout = Some(stamp);
+        }
         queued
     }
 }
+
+#[cfg(test)]
+#[path = "fast_paths_tests.rs"]
+mod fast_paths_tests;
