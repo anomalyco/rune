@@ -496,9 +496,9 @@ mod tests {
         let custom_only = read(&pb, true).expect("all=true preserves offered_types for custom-only pasteboard");
         assert!(custom_only.is_empty());
         assert!(!custom_only.has_plain());
-        assert!(custom_only.text_forms().is_none());
         assert!(custom_only.offered_types().iter().any(|t| t == custom_uti));
         assert_eq!(custom_only.offered_types(), available_formats(&pb).as_slice());
+        assert!(custom_only.text_forms().is_none());
         assert_eq!(read_format(&pb, custom_uti).as_deref(), Some(b"payload".as_slice()));
 
         let undecoded_png = ClipboardOffer::new().mime(MIME_PNG, b"not-a-png".to_vec());

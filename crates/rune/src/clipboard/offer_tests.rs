@@ -629,8 +629,8 @@ fn from_read_forms_preserves_offered_types_when_no_builtin_form_decoded() {
     assert!(custom.is_empty());
     assert!(!custom.is_rich());
     assert!(!custom.has_plain());
-    assert!(custom.text_forms().is_none());
     assert_eq!(custom.offered_types(), &["image/webp", "application/x-custom"]);
+    assert!(custom.text_forms().is_none());
 
     let rejected = ClipboardContent::from_read_forms(ReadForms {
         html: Some(String::new()),
@@ -645,8 +645,8 @@ fn from_read_forms_preserves_offered_types_when_no_builtin_form_decoded() {
     assert!(rejected.image().is_none());
     assert!(rejected.is_empty());
     assert!(!rejected.has_plain());
-    assert!(rejected.text_forms().is_none());
     assert_eq!(rejected.offered_types(), &[MIME_PNG, MIME_HTML, "text/rtf"]);
+    assert!(rejected.text_forms().is_none());
 
     let empty_text = ClipboardContent::from_read_forms(ReadForms {
         text: Some(Zeroizing::new(String::new())),
@@ -656,8 +656,8 @@ fn from_read_forms_preserves_offered_types_when_no_builtin_form_decoded() {
     .expect("explicit empty plain text preserved");
     assert!(empty_text.is_empty());
     assert!(empty_text.has_plain(), "explicit empty text stays plain-pasteable");
-    assert!(empty_text.text_forms().is_some());
     assert_eq!(empty_text.offered_types(), &[MIME_TEXT_UTF8]);
+    assert!(empty_text.text_forms().is_some());
 }
 
 #[test]
@@ -672,8 +672,8 @@ fn assemble_offered_content_preserves_offered_types_for_custom_and_undecoded_for
     assert_eq!(queries, 0, "unrecognized MIME types are not eagerly fetched");
     assert!(custom.is_empty());
     assert!(!custom.has_plain());
-    assert!(custom.text_forms().is_none());
     assert_eq!(custom.offered_types(), &["image/webp", "application/x-diagram"]);
+    assert!(custom.text_forms().is_none());
     assert_eq!(assemble_offered_content(custom_types, false, |_, _| None), None);
 
     let bad_png = assemble_offered_content(vec![MIME_PNG.into()], true, |_, _| {
@@ -696,8 +696,8 @@ fn assemble_offered_content_preserves_offered_types_for_custom_and_undecoded_for
     assert_eq!(bad_utf8.text(), "");
     assert!(bad_utf8.is_empty());
     assert!(!bad_utf8.has_plain());
-    assert!(bad_utf8.text_forms().is_none());
     assert_eq!(bad_utf8.offered_types(), &[MIME_TEXT_UTF8]);
+    assert!(bad_utf8.text_forms().is_none());
     assert_eq!(
         assemble_offered_content(vec![MIME_TEXT_UTF8.into()], false, |_, _| Some(vec![0xff, 0xfe])),
         None

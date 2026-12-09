@@ -215,8 +215,8 @@ fn ios_assemble_content_validates_png_caps_rich_forms_and_tracks_offered_types()
     .expect("offered-types-only iOS pasteboard preserved");
     assert!(custom_only.is_empty());
     assert!(!custom_only.has_plain());
-    assert!(custom_only.text_forms().is_none());
     assert_eq!(custom_only.offered_types(), &["public.webp", "com.example.custom"]);
+    assert!(custom_only.text_forms().is_none());
 
     let bad_png = assemble_content(
         None,
