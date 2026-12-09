@@ -206,17 +206,34 @@ fn layer_colorspace_name(layer: &CAMetalLayer) -> Option<String> {
         .map(|name| name.to_string())
 }
 
-fn offscreen_surface() -> (Retained<CAMetalLayer>, wgpu::Surface<'static>, wgpu::Adapter, wgpu::Device) {
+fn attach_offscreen_layer(instance: &wgpu::Instance) -> (Retained<CAMetalLayer>, wgpu::Surface<'static>) {
     let layer = CAMetalLayer::new();
-    let instance = super::instance();
     let target = wgpu::SurfaceTargetUnsafe::CoreAnimationLayer(
         Retained::as_ptr(&layer).cast_mut().cast::<std::ffi::c_void>(),
     );
     // SAFETY: `layer` is returned alongside `surface` and callers drop `surface` first.
     let surface = unsafe { instance.create_surface_unsafe(target) }.expect("MetalSurface");
+    (layer, surface)
+}
+
+fn offscreen_surface_with_queue() -> (
+    wgpu::Instance,
+    Retained<CAMetalLayer>,
+    wgpu::Surface<'static>,
+    wgpu::Adapter,
+    wgpu::Device,
+    wgpu::Queue,
+) {
+    let instance = super::instance();
+    let (layer, surface) = attach_offscreen_layer(&instance);
     let adapter = pollster::block_on(instance.request_adapter(&Default::default())).expect("MetalAdapter");
-    let (device, _queue) =
+    let (device, queue) =
         pollster::block_on(adapter.request_device(&Default::default())).expect("MetalDevice");
+    (instance, layer, surface, adapter, device, queue)
+}
+
+fn offscreen_surface() -> (Retained<CAMetalLayer>, wgpu::Surface<'static>, wgpu::Adapter, wgpu::Device) {
+    let (_instance, layer, surface, adapter, device, _queue) = offscreen_surface_with_queue();
     (layer, surface, adapter, device)
 }
 
@@ -735,5 +752,223 @@ fn metal_surface_occluded_hosted_layer_respects_main_thread_gate() {
     assert!(!occluded(&layer), "window without occlusionState returns false");
 
     root.setDelegate(None);
+    drop(surface);
+}
+
+struct SignalOnDrop(super::Obj<dyn objc2_metal::MTLSharedEvent>);
+
+impl Drop for SignalOnDrop {
+    fn drop(&mut self) {
+        use objc2_metal::MTLSharedEvent;
+        self.0.setSignaledValue(1);
+    }
+}
+
+fn present_frame(
+    surface: &wgpu::Surface<'_>,
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    wait_gate: Option<&SignalOnDrop>,
+) {
+    let frame = match surface.get_current_texture() {
+        wgpu::CurrentSurfaceTexture::Success(f) | wgpu::CurrentSurfaceTexture::Suboptimal(f) => f,
+        other => panic!("expected drawable acquisition to succeed, got {other:?}"),
+    };
+    let view = frame.texture.create_view(&Default::default());
+    let mut enc = device.create_command_encoder(&Default::default());
+    if let Some(gate) = wait_gate {
+        let ev = ProtocolObject::<dyn objc2_metal::MTLEvent>::from_ref(&*gate.0);
+        assert!(super::wait_for_event(&mut enc, ev, 1));
+    }
+    {
+        let _pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: None,
+            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                view: &view,
+                depth_slice: None,
+                resolve_target: None,
+                ops: wgpu::Operations {
+                    load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                    store: wgpu::StoreOp::Store,
+                },
+            })],
+            ..Default::default()
+        });
+    }
+    queue.submit([enc.finish()]);
+    queue.present(frame);
+}
+
+/// `MetalSurface::configure` enables `allowsNextDrawableTimeout` on macOS so `nextDrawable()`
+/// never deadlocks indefinitely, and configures 3 drawables for triple buffering (`latency = 2`)
+/// and 2 drawables for double buffering (`latency = 1`).
+#[test]
+fn metal_surface_configure_enables_next_drawable_timeout_and_drawable_count() {
+    let (layer, surface, _adapter, device) = offscreen_surface();
+    let mut cfg = base_config(wgpu::TextureFormat::Bgra8Unorm, wgpu::SurfaceColorSpace::Auto);
+    cfg.desired_maximum_frame_latency = 2;
+    surface.configure(&device, &cfg);
+    assert_eq!(layer.maximumDrawableCount(), 3);
+    assert!(layer.allowsNextDrawableTimeout(), "macOS MetalSurface must allow nextDrawable timeout");
+
+    cfg.desired_maximum_frame_latency = 1;
+    surface.configure(&device, &cfg);
+    assert_eq!(layer.maximumDrawableCount(), 2);
+    assert!(layer.allowsNextDrawableTimeout(), "double-buffered MetalSurface must allow nextDrawable timeout");
+    drop(surface);
+}
+
+/// Non-transactional `get_current_texture()` returns `Timeout` immediately without blocking
+/// when the surface's in-flight frame budget is full, wakes off-thread once the in-flight GPU
+/// frame completes and retires, and recovers cleanly on the next acquire.
+#[test]
+fn metal_surface_nonblocking_pace_returns_timeout_wakes_and_recovers() {
+    use std::sync::{Arc, mpsc};
+    use std::time::Duration;
+    use objc2_metal::{MTLDevice, MTLSharedEvent};
+
+    let (_instance, _layer, surface, _adapter, device, queue) = offscreen_surface_with_queue();
+    let mut cfg = base_config(wgpu::TextureFormat::Bgra8Unorm, wgpu::SurfaceColorSpace::Auto);
+    cfg.desired_maximum_frame_latency = 1;
+    surface.configure(&device, &cfg);
+
+    let (wake_tx, wake_rx) = mpsc::channel();
+    assert!(super::set_frame_slot_wake(
+        &surface,
+        Some(Arc::new(move || {
+            if wake_tx.send(()).is_err() {}
+        })),
+    ));
+
+    let gate = SignalOnDrop(
+        super::raw_device(&device)
+            .expect("Metal device")
+            .newSharedEvent()
+            .expect("MTLSharedEvent"),
+    );
+    present_frame(&surface, &device, &queue, Some(&gate));
+
+    // Second non-transactional acquire must return `Timeout` promptly without blocking 1000 ms.
+    let (done_tx, done_rx) = mpsc::channel();
+    let timed_out = std::thread::scope(|s| {
+        let handle = s.spawn(|| {
+            let status = surface.get_current_texture();
+            let is_timeout = matches!(status, wgpu::CurrentSurfaceTexture::Timeout);
+            drop(status);
+            if done_tx.send(is_timeout).is_err() {}
+        });
+        let is_timeout = done_rx
+            .recv_timeout(Duration::from_millis(250))
+            .expect("non-blocking pace must return Timeout well before 1000 ms");
+        handle.join().expect("acquire thread");
+        is_timeout
+    });
+    assert!(timed_out, "contended non-transactional acquire must return Timeout");
+    assert!(wake_rx.try_recv().is_err(), "wake must not fire while frame is still parked on GPU");
+
+    // Releasing the parked GPU frame retires it off-thread and fires the wake callback.
+    gate.0.setSignaledValue(1);
+    wake_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("completion wake must fire once in-flight frame retires");
+
+    // Recovery succeeds immediately without requiring an explicit device poll.
+    present_frame(&surface, &device, &queue, None);
+    device.poll(wgpu::PollType::wait_indefinitely()).expect("poll to idle");
+    drop(surface);
+}
+
+/// Triple-buffered (`desired_maximum_frame_latency = 2`, 3 drawables) surfaces admit 2 in-flight
+/// frames before returning non-blocking `Timeout` on the 3rd, and contention on one surface
+/// does not block another surface sharing the same Metal device.
+#[test]
+fn metal_surface_triple_buffer_admits_two_in_flight_and_isolates_surfaces() {
+    use std::sync::{Arc, mpsc};
+    use std::time::Duration;
+    use objc2_metal::{MTLDevice, MTLSharedEvent};
+
+    let (instance, _layer_a, surface_a, _adapter, device, queue) = offscreen_surface_with_queue();
+    let (_layer_b, surface_b) = attach_offscreen_layer(&instance);
+    let mut cfg = base_config(wgpu::TextureFormat::Bgra8Unorm, wgpu::SurfaceColorSpace::Auto);
+    cfg.desired_maximum_frame_latency = 2;
+    surface_a.configure(&device, &cfg);
+    cfg.desired_maximum_frame_latency = 1;
+    surface_b.configure(&device, &cfg);
+
+    let (wake_tx, wake_rx) = mpsc::channel();
+    assert!(super::set_frame_slot_wake(
+        &surface_a,
+        Some(Arc::new(move || {
+            if wake_tx.send(()).is_err() {}
+        })),
+    ));
+
+    let gate = SignalOnDrop(
+        super::raw_device(&device)
+            .expect("Metal device")
+            .newSharedEvent()
+            .expect("MTLSharedEvent"),
+    );
+    // Frame 1 is parked on `gate`; Frame 2 is admitted under triple buffering and queued behind it.
+    present_frame(&surface_a, &device, &queue, Some(&gate));
+    present_frame(&surface_a, &device, &queue, None);
+
+    // Frame 3 hits the 2-in-flight cap and returns `Timeout` immediately.
+    let status = surface_a.get_current_texture();
+    assert!(matches!(status, wgpu::CurrentSurfaceTexture::Timeout), "3rd in-flight acquire must time out");
+    drop(status);
+
+    // A sibling surface on the same device with 0 in-flight frames still acquires immediately.
+    let sibling = surface_b.get_current_texture();
+    assert!(
+        matches!(sibling, wgpu::CurrentSurfaceTexture::Success(_) | wgpu::CurrentSurfaceTexture::Suboptimal(_)),
+        "sibling surface must not be stalled by surface_a contention: {sibling:?}"
+    );
+    drop(sibling);
+
+    gate.0.setSignaledValue(1);
+    wake_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("completion wake must fire for surface_a");
+    present_frame(&surface_a, &device, &queue, None);
+    device.poll(wgpu::PollType::wait_indefinitely()).expect("poll to idle");
+    drop(surface_b);
+    drop(surface_a);
+}
+
+/// Transactional (`presentsWithTransaction = YES`) frames preserve synchronous pacing and wait
+/// for an in-flight frame to retire instead of returning `Timeout`.
+#[test]
+fn metal_surface_transactional_acquire_waits_for_in_flight_frame() {
+    use std::time::Duration;
+    use objc2_metal::{MTLDevice, MTLSharedEvent};
+
+    let (_instance, layer, surface, _adapter, device, queue) = offscreen_surface_with_queue();
+    let mut cfg = base_config(wgpu::TextureFormat::Bgra8Unorm, wgpu::SurfaceColorSpace::Auto);
+    cfg.desired_maximum_frame_latency = 1;
+    surface.configure(&device, &cfg);
+
+    let gate = SignalOnDrop(
+        super::raw_device(&device)
+            .expect("Metal device")
+            .newSharedEvent()
+            .expect("MTLSharedEvent"),
+    );
+    present_frame(&surface, &device, &queue, Some(&gate));
+
+    // Switch to synchronous Core Animation transaction presentation (live resize / native
+    // materials / first frame / DotCycle handoff).
+    layer.setPresentsWithTransaction(true);
+    let gate_clone = gate.0.clone();
+    let signaler = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(40));
+        gate_clone.setSignaledValue(1);
+    });
+
+    present_frame(&surface, &device, &queue, None);
+    signaler.join().expect("signaler thread");
+
+    layer.setPresentsWithTransaction(false);
+    device.poll(wgpu::PollType::wait_indefinitely()).expect("poll to idle");
     drop(surface);
 }
