@@ -33,10 +33,20 @@ pub(crate) struct Tape {
     pub window: f64,
     pub max_bytes: usize,
     pub paused: bool,
+    /// When true, dynamic keys and paths are never stored in `names` at ingestion time.
+    pub privacy_safe: bool,
     pub viewport: (f32, f32),
     ids: HashMap<u64, u32>,
+    /// Parallel to `names`: originating runtime `NodeId.0` so `.runecap` unifies element IDs.
+    pub node_ids: Vec<u64>,
     pub names: Vec<String>,
+    /// Parallel to `names`: true when the name came from a static `El::trace_name`.
+    pub static_names: Vec<bool>,
     name_bytes: usize,
+    /// Total frames dropped from the ring by window age or byte-budget eviction.
+    pub evicted_frames: u64,
+    /// Dynamic names suppressed at ingestion while `privacy_safe` was enabled.
+    pub omitted_dynamic_names: u64,
     /// Per id: its state as last recorded, and the frame serial it was last seen in.
     last: Vec<Q>,
     seen: Vec<u32>,
@@ -55,8 +65,9 @@ pub(crate) struct Tape {
 impl Tape {
     pub(crate) fn new(window: f64, max_bytes: usize) -> Tape {
         Tape {
-            window, max_bytes, paused: false, viewport: (0.0, 0.0),
-            ids: HashMap::default(), names: Vec::new(), name_bytes: 0,
+            window, max_bytes, paused: false, privacy_safe: false, viewport: (0.0, 0.0),
+            ids: HashMap::default(), node_ids: Vec::new(), names: Vec::new(), static_names: Vec::new(), name_bytes: 0,
+            evicted_frames: 0, omitted_dynamic_names: 0,
             last: Vec::new(), seen: Vec::new(), present: Vec::new(), next_present: Vec::new(), serial: 0,
             open: None, frames: VecDeque::new(), words: VecDeque::new(), base: Vec::new(), compact_at: COMPACT_AT,
         }
@@ -70,20 +81,44 @@ impl Tape {
         self.next_present.clear();
     }
 
-    /// One element as this frame presents it. `name` runs only the first time `node` is seen.
+    /// One element as this frame presents it, distinguishing compile-time `static_name` tags
+    /// from dynamic runtime keys/paths. When `privacy_safe` is enabled (or `secure` is true),
+    /// `dynamic_name` is never invoked or stored.
     #[inline]
-    pub(crate) fn sample(&mut self, node: u64, q: Q, name: impl FnOnce() -> String) {
+    pub(crate) fn sample_tagged(
+        &mut self,
+        node: u64,
+        q: Q,
+        secure: bool,
+        static_name: Option<&'static str>,
+        dynamic_name: impl FnOnce() -> String,
+    ) {
         let id = match self.ids.get(&node) {
             Some(&id) => id,
-            None => self.intern(node, name()),
+            None => {
+                // Always keep secure nodes anonymous (neither dynamic keys nor static trace names).
+                if secure {
+                    self.omitted_dynamic_names = self.omitted_dynamic_names.saturating_add(1);
+                    self.intern(node, String::new(), false)
+                } else if let Some(s) = static_name {
+                    self.intern(node, s.to_owned(), true)
+                } else if self.privacy_safe {
+                    self.omitted_dynamic_names = self.omitted_dynamic_names.saturating_add(1);
+                    self.intern(node, String::new(), false)
+                } else {
+                    self.intern(node, dynamic_name(), false)
+                }
+            }
         };
         self.record_sample(id, q);
     }
 
-    fn intern(&mut self, node: u64, name: String) -> u32 {
+    fn intern(&mut self, node: u64, name: String, is_static: bool) -> u32 {
         let id = self.names.len() as u32;
         self.name_bytes += name.len();
+        self.node_ids.push(node);
         self.names.push(name);
+        self.static_names.push(is_static);
         self.ids.insert(node, id);
         self.last.push([i32::MIN; FIELDS]);
         self.seen.push(0);
@@ -160,7 +195,9 @@ impl Tape {
         }
         let kept = |i: &usize| keep[*i];
         let names = std::mem::take(&mut self.names);
+        self.node_ids = self.node_ids.iter().enumerate().filter(|(i, _)| kept(i)).map(|(_, &n)| n).collect();
         self.names = names.into_iter().enumerate().filter(|(i, _)| kept(i)).map(|(_, n)| n).collect();
+        self.static_names = self.static_names.iter().enumerate().filter(|(i, _)| kept(i)).map(|(_, &s)| s).collect();
         self.name_bytes = self.names.iter().map(String::len).sum();
         self.last = self.last.iter().enumerate().filter(|(i, _)| kept(i)).map(|(_, q)| *q).collect();
         self.seen = self.seen.iter().enumerate().filter(|(i, _)| kept(i)).map(|(_, s)| *s).collect();
@@ -179,7 +216,8 @@ impl Tape {
 
     fn evict(&mut self, now: f64) {
         while self.frames.len() > 1 && (self.frames[0].t < now - self.window || self.bytes() > self.max_bytes) {
-            let mark = self.frames.pop_front().expect("a frame");
+            let Some(mark) = self.frames.pop_front() else { break };
+            self.evicted_frames = self.evicted_frames.saturating_add(1);
             let mut k = 0;
             while k < mark.len as usize {
                 let head = self.words[k];
@@ -199,6 +237,8 @@ impl Tape {
     /// What the recording holds, roughly: deltas, frame marks, names and per-element state.
     pub(crate) fn bytes(&self) -> usize {
         self.words.len() * 4 + self.frames.len() * std::mem::size_of::<Mark>() + self.name_bytes
+            + self.node_ids.len() * std::mem::size_of::<u64>()
+            + self.static_names.len()
             + self.names.len() * (std::mem::size_of::<String>() + 2 * std::mem::size_of::<Q>() + 16)
     }
 

@@ -6,15 +6,20 @@ use rune_ref::{Frame, Scene, generate};
 struct Outputs<'a> {
     save: Option<&'a str>,
     blame: Option<(u32, u32)>,
+    inspect_pixel: Option<(u32, u32)>,
     diff: bool,
 }
 
 impl<'a> Outputs<'a> {
     fn parse(args: &'a [String]) -> Result<Self, Box<dyn std::error::Error>> {
         let blame = flag_value(args, "--blame").map(parse_blame).transpose()?;
+        let inspect_pixel = flag_value(args, "--inspect-pixel")
+            .map(parse_blame)
+            .transpose()?;
         Ok(Self {
             save: flag_value(args, "--save"),
             blame,
+            inspect_pixel,
             diff: has_flag(args, "--diff"),
         })
     }
@@ -24,17 +29,20 @@ impl<'a> Outputs<'a> {
     }
 
     fn validate_blame(&self, scene: &Scene) -> Result<(), Box<dyn std::error::Error>> {
-        if let Some((x, y)) = self.blame
-            && (x >= scene.width || y >= scene.height)
-        {
-            return Err("pixel outside viewport".into());
+        for pt in [self.blame, self.inspect_pixel].into_iter().flatten() {
+            if pt.0 >= scene.width || pt.1 >= scene.height {
+                return Err("pixel outside viewport".into());
+            }
         }
         Ok(())
     }
 }
 
 fn takes_value(arg: &str) -> bool {
-    matches!(arg, "--scene" | "--seed" | "--save" | "--blame")
+    matches!(
+        arg,
+        "--scene" | "--seed" | "--save" | "--blame" | "--inspect-pixel"
+    )
 }
 
 fn flag_value<'a>(args: &'a [String], flag: &str) -> Option<&'a str> {
@@ -77,6 +85,16 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             8,
         )
     };
+    if let Some((x, y)) = outputs.inspect_pixel
+        && outputs.save.is_none()
+        && outputs.blame.is_none()
+        && !outputs.diff
+    {
+        outputs.validate_blame(&scene)?;
+        let report = scene.blame_pixel(x, y);
+        println!("{}", serde_json::to_string_pretty(&report)?);
+        return Ok(());
+    }
     scene.validate()?;
     outputs.validate_blame(&scene)?;
     let mut frame = Frame::new(
@@ -94,6 +112,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             Some(p) => println!("node={} source={} kind={}", p.node, p.source, p.params[1]),
             None => println!("clear"),
         }
+    }
+    if let Some((x, y)) = outputs.inspect_pixel {
+        let report = scene.blame_pixel(x, y);
+        println!("{}", serde_json::to_string_pretty(&report)?);
     }
     if outputs.diff {
         #[cfg(not(feature = "gpu"))]
@@ -160,6 +182,12 @@ mod tests {
         let both = Outputs::parse(&both_args).unwrap();
         assert!(both.needs_provenance(false));
         assert!(both.needs_provenance(true));
+
+        let scoped_args = argv(&["--inspect-pixel", "4,5"]);
+        let scoped = Outputs::parse(&scoped_args).unwrap();
+        assert_eq!(scoped.inspect_pixel, Some((4, 5)));
+        assert!(!scoped.needs_provenance(false));
+        assert!(!scoped.needs_provenance(true));
     }
 
     #[test]

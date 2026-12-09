@@ -7,8 +7,11 @@ use std::time::Duration;
 use serde_json::{Map, Value, json};
 
 use super::{
-    DEFAULT_WAIT_TIMEOUT_S, MAX_CLOCK_ADVANCE_S, MAX_INPUT_EVENTS, MAX_WAIT_TIMEOUT_S,
-    PROTOCOL_NAME, PROTOCOL_VERSION,
+    DEFAULT_WAIT_TIMEOUT_S, MAX_ALLOW_KEYS, MAX_CLOCK_ADVANCE_S, MAX_INPUT_EVENTS,
+    MAX_WAIT_TIMEOUT_S, PROTOCOL_MIN_VERSION, PROTOCOL_NAME, PROTOCOL_VERSION, transport_name,
+};
+use crate::rewind::capture::{
+    DEFAULT_CAPTURE_MAX_BYTES, MAX_DECODE_BYTES, MIN_CAPTURE_MAX_BYTES,
 };
 use crate::runtime::RuntimeCore;
 use crate::tooling::{Ev, try_parse_script};
@@ -34,12 +37,80 @@ pub(crate) const ERR_TIMEOUT: i64 = -32004;
 pub(crate) const ERR_SHUTDOWN: i64 = -32005;
 #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
 pub(crate) const ERR_CLOCK: i64 = -32006;
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+pub(crate) const ERR_STALE_REVISION: i64 = -32007;
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+pub(crate) const ERR_ACTION_REJECTED: i64 = -32008;
 
-/// Supported v1 JSON-RPC method names, advertised by `hello`.
+/// Supported v2 JSON-RPC method names (strict superset of v1), advertised by `hello`.
 #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
 pub(crate) const SUPPORTED_METHODS: &[&str] = &[
-    "hello", "windows", "tree", "snap", "input", "wait", "clock",
+    "hello",
+    "windows",
+    "tree",
+    "tree.diff",
+    "action",
+    "capture.save",
+    "snap",
+    "input",
+    "wait",
+    "clock",
 ];
+
+/// Supported revision-fenced semantic actions for the `action` method.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum SemanticAction {
+    Click,
+    Focus,
+    Expand,
+    Collapse,
+    Increment,
+    Decrement,
+    ScrollIntoView,
+    ContextMenu,
+    Custom,
+}
+
+impl SemanticAction {
+    pub(crate) fn parse(s: &str) -> Option<Self> {
+        match s {
+            "click" => Some(Self::Click),
+            "focus" => Some(Self::Focus),
+            "expand" => Some(Self::Expand),
+            "collapse" => Some(Self::Collapse),
+            "increment" => Some(Self::Increment),
+            "decrement" => Some(Self::Decrement),
+            "scrollIntoView" => Some(Self::ScrollIntoView),
+            "contextMenu" => Some(Self::ContextMenu),
+            "custom" => Some(Self::Custom),
+            _ => None,
+        }
+    }
+
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    pub(crate) const fn as_str(self) -> &'static str {
+        match self {
+            Self::Click => "click",
+            Self::Focus => "focus",
+            Self::Expand => "expand",
+            Self::Collapse => "collapse",
+            Self::Increment => "increment",
+            Self::Decrement => "decrement",
+            Self::ScrollIntoView => "scrollIntoView",
+            Self::ContextMenu => "contextMenu",
+            Self::Custom => "custom",
+        }
+    }
+}
+
+/// Target selector for a revision-fenced `action` request.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum ActionTarget {
+    /// Capture-local semantic node ID returned by `tree.diff` at the same revision.
+    NodeId(u32),
+    /// Live element key or `/`-separated path suffix.
+    Key(String),
+}
 
 /// A validated incoming JSON-RPC 2.0 request.
 #[derive(Debug)]
@@ -123,6 +194,27 @@ pub(crate) enum Method {
     Windows,
     Tree {
         window: Option<String>,
+    },
+    TreeDiff {
+        window: Option<String>,
+        since_revision: Option<u64>,
+        allow_keys: Vec<String>,
+    },
+    Action {
+        window: Option<String>,
+        revision: u64,
+        target: ActionTarget,
+        action: SemanticAction,
+        custom_id: Option<String>,
+        await_frame: bool,
+        timeout: Duration,
+    },
+    CaptureSave {
+        window: Option<String>,
+        path: PathBuf,
+        max_bytes: usize,
+        allow_keys: Vec<String>,
+        build_id: Option<String>,
     },
     Snap {
         window: Option<String>,
@@ -245,6 +337,9 @@ pub(crate) fn parse_value(raw: Value) -> ParseOutcome {
         "hello" => Ok(Method::Hello),
         "windows" => Ok(Method::Windows),
         "tree" => parse_tree(params),
+        "tree.diff" => parse_tree_diff(params),
+        "action" => parse_action(params),
+        "capture.save" => parse_capture_save(params),
         "snap" => parse_snap(params),
         "input" => parse_input(params),
         "wait" => parse_wait(params),
@@ -297,6 +392,160 @@ fn parse_optional_bool(params: &Map<String, Value>, field: &str, default: bool) 
 fn parse_tree(mut params: Map<String, Value>) -> Result<Method, String> {
     let window = parse_optional_window(&mut params)?;
     Ok(Method::Tree { window })
+}
+
+fn parse_optional_allow_keys(params: &Map<String, Value>) -> Result<Vec<String>, String> {
+    let Some(val) = params.get("allowKeys") else {
+        return Ok(Vec::new());
+    };
+    if val.is_null() {
+        return Ok(Vec::new());
+    }
+    let Some(arr) = val.as_array() else {
+        return Err("\"allowKeys\" must be an array of non-empty strings".into());
+    };
+    if arr.len() > MAX_ALLOW_KEYS {
+        return Err(format!(
+            "\"allowKeys\" length {} exceeds limit of {MAX_ALLOW_KEYS}",
+            arr.len()
+        ));
+    }
+    let mut out = Vec::with_capacity(arr.len());
+    for item in arr {
+        let Some(s) = item.as_str().filter(|s| !s.is_empty() && !s.contains('\0')) else {
+            return Err("\"allowKeys\" entries must be non-empty strings without NUL bytes".into());
+        };
+        out.push(s.to_owned());
+    }
+    Ok(out)
+}
+
+fn parse_tree_diff(mut params: Map<String, Value>) -> Result<Method, String> {
+    let window = parse_optional_window(&mut params)?;
+    let since_revision = match params.get("sinceRevision") {
+        None | Some(Value::Null) => None,
+        Some(v) => Some(
+            v.as_u64()
+                .ok_or_else(|| "tree.diff \"sinceRevision\" must be a non-negative integer".to_owned())?,
+        ),
+    };
+    let allow_keys = parse_optional_allow_keys(&params)?;
+    Ok(Method::TreeDiff {
+        window,
+        since_revision,
+        allow_keys,
+    })
+}
+
+fn parse_action(mut params: Map<String, Value>) -> Result<Method, String> {
+    let window = parse_optional_window(&mut params)?;
+    let revision = params
+        .get("revision")
+        .and_then(Value::as_u64)
+        .ok_or_else(|| "action requires a non-negative integer \"revision\"".to_owned())?;
+    let await_frame = parse_optional_bool(&params, "awaitFrame", true)?;
+    let timeout = parse_optional_timeout(&params)?;
+
+    let node_id = match params.get("nodeId") {
+        None | Some(Value::Null) => None,
+        Some(v) => {
+            let raw = v
+                .as_u64()
+                .filter(|&n| n >= 1)
+                .and_then(|n| u32::try_from(n).ok())
+                .ok_or_else(|| "action \"nodeId\" must be a positive 32-bit integer".to_owned())?;
+            Some(raw)
+        }
+    };
+    let key = match params.get("key") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(s)) if !s.is_empty() => Some(s.clone()),
+        Some(_) => return Err("action \"key\" must be a non-empty string".into()),
+    };
+    let target = match (node_id, key) {
+        (Some(id), None) => ActionTarget::NodeId(id),
+        (None, Some(k)) => ActionTarget::Key(k),
+        (Some(_), Some(_)) => {
+            return Err("action accepts either \"nodeId\" or \"key\", not both".into());
+        }
+        (None, None) => {
+            return Err("action requires either \"nodeId\" or \"key\"".into());
+        }
+    };
+
+    let action_name = params
+        .get("action")
+        .and_then(Value::as_str)
+        .ok_or_else(|| "action requires a string \"action\"".to_owned())?;
+    let action = SemanticAction::parse(action_name).ok_or_else(|| {
+        format!(
+            "unknown action {action_name:?}; supported: click, focus, expand, collapse, increment, decrement, scrollIntoView, contextMenu, custom"
+        )
+    })?;
+    let custom_id = match params.get("customId") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(s)) if !s.is_empty() => Some(s.clone()),
+        Some(_) => return Err("action \"customId\" must be a non-empty string".into()),
+    };
+    if action == SemanticAction::Custom && custom_id.is_none() {
+        return Err("action \"custom\" requires a non-empty string \"customId\"".into());
+    }
+    Ok(Method::Action {
+        window,
+        revision,
+        target,
+        action,
+        custom_id,
+        await_frame,
+        timeout,
+    })
+}
+
+fn parse_capture_save(mut params: Map<String, Value>) -> Result<Method, String> {
+    let window = parse_optional_window(&mut params)?;
+    let path_str = params
+        .get("path")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| "capture.save requires a non-empty string \"path\"".to_owned())?;
+    if path_str.contains('\0') {
+        return Err("capture.save \"path\" must not contain NUL bytes".into());
+    }
+    let has_runecap_ext = std::path::Path::new(path_str)
+        .extension()
+        .and_then(std::ffi::OsStr::to_str)
+        .is_some_and(|e| e.eq_ignore_ascii_case("runecap"));
+    if !has_runecap_ext {
+        return Err("capture.save \"path\" must end with the .runecap extension".into());
+    }
+    let max_bytes = match params.get("maxBytes") {
+        None | Some(Value::Null) => DEFAULT_CAPTURE_MAX_BYTES,
+        Some(v) => {
+            let n = v
+                .as_u64()
+                .and_then(|n| usize::try_from(n).ok())
+                .filter(|&n| (MIN_CAPTURE_MAX_BYTES..=MAX_DECODE_BYTES).contains(&n))
+                .ok_or_else(|| {
+                    format!(
+                        "capture.save \"maxBytes\" must be an integer in {MIN_CAPTURE_MAX_BYTES}..={MAX_DECODE_BYTES}"
+                    )
+                })?;
+            n
+        }
+    };
+    let allow_keys = parse_optional_allow_keys(&params)?;
+    let build_id = match params.get("buildId") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(s)) if !s.is_empty() && !s.contains('\0') => Some(s.clone()),
+        Some(_) => return Err("capture.save \"buildId\" must be a non-empty string".into()),
+    };
+    Ok(Method::CaptureSave {
+        window,
+        path: PathBuf::from(path_str),
+        max_bytes,
+        allow_keys,
+        build_id,
+    })
 }
 
 fn parse_snap(mut params: Map<String, Value>) -> Result<Method, String> {
@@ -484,6 +733,8 @@ pub(crate) fn hello_result(
     json!({
         "protocol": PROTOCOL_NAME,
         "version": PROTOCOL_VERSION,
+        "minVersion": PROTOCOL_MIN_VERSION,
+        "transport": transport_name(),
         "methods": SUPPORTED_METHODS,
         "defaultWindow": default_window,
         "windows": windows,

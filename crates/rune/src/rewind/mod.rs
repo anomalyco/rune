@@ -33,7 +33,9 @@
 //! ```
 
 mod bundle;
+pub mod capture;
 mod clip;
+pub mod replay;
 mod scrub;
 mod tape;
 mod track;
@@ -69,6 +71,29 @@ impl Rewind {
     /// Keeps the last 60 seconds, within 24 MB.
     pub fn new() -> Self {
         Rewind { tape: Arc::new(Mutex::new(tape::Tape::new(60.0, 24 << 20))) }
+    }
+
+    /// Keeps the last 60 seconds within 24 MB, suppressing dynamic keys, paths, and secure
+    /// element names at ingestion time (only compile-time `El::trace_name` labels are stored).
+    pub fn new_privacy_safe() -> Self {
+        Self::new().privacy_safe(true)
+    }
+
+    /// When enabled, dynamic keys, paths, and secure element names are never stored in the ring.
+    pub fn privacy_safe(self, enabled: bool) -> Self {
+        self.lock().privacy_safe = enabled;
+        self
+    }
+
+    /// Whether ingestion-time dynamic-name suppression is enabled.
+    pub fn is_privacy_safe(&self) -> bool {
+        self.lock().privacy_safe
+    }
+
+    /// Copies out a non-pausing snapshot clip of what the recording currently holds.
+    pub(crate) fn snapshot_clip(&self) -> Clip {
+        let tape = self.lock();
+        Clip::from_tape(&tape)
     }
 
     /// Keep the last `seconds` (at least one frame is always kept).
