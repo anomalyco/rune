@@ -210,8 +210,8 @@ impl RuntimeCore {
         !self.pointer.hover_within.is_empty()
             || !self.pointer.hover_delays.is_empty()
             || (self.tree.has_hover_change
-                && self.hit.hits().iter().any(|(id, _)| {
-                    self.tree.node_index.get(id).is_some_and(|&i| self.tree.nodes[i].handlers.get().is_some_and(|h| h.on_hover_change.is_some()))
+                && self.any_live_hit_id(|id| {
+                    self.tree.node_index.get(&id).is_some_and(|&i| self.tree.nodes[i].handlers.get().is_some_and(|h| h.on_hover_change.is_some()))
                 }))
     }
 
@@ -223,7 +223,7 @@ impl RuntimeCore {
         let captured = self.hover_captured_path();
         let has = |inside: &[usize], path: &str| inside.iter().any(|&j| self.tree.nodes[j].path == path);
         if let Some(top) = top {
-            for &(id, _) in self.hit.hits() {
+            self.for_each_live_hit_id(|id| {
                 if let Some((i, n)) = self.tree.node_index.get(&id).map(|&i| (i, &self.tree.nodes[i]))
                     && self.allowed(i)
                     && n.handlers.get().is_some_and(|h| h.on_hover_change.is_some())
@@ -231,11 +231,11 @@ impl RuntimeCore {
                     && !has(&w.inside, &n.path)
                 {
                     let already = self.pointer.hover_within.iter().any(|p| p == &n.path);
-                    if !self.capture_allows_within(i, captured, already) { continue; }
+                    if !self.capture_allows_within(i, captured, already) { return; }
                     if !already { w.entering.push(i); }
                     w.inside.push(i);
                 }
-            }
+            });
         }
         // A held press stays inside what holds it until it releases, unless that element opted
         // into tracking bounds (`El::hover_tracks_bounds`) or is a pure `press_on_down` trigger.

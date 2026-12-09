@@ -345,6 +345,21 @@ impl CommittedScene {
                             }
                         }
                     }
+                    StructuralOp::UpdateBounds {
+                        id,
+                        local_bounds,
+                        clip_rect,
+                    } => {
+                        if let Some(&idx) = self.index_by_id.get(&id) {
+                            let (rep, clamped) =
+                                self.layers[idx].update_bounds(local_bounds, clip_rect);
+                            out.scroll_clamps =
+                                out.scroll_clamps.saturating_add(u64::from(clamped));
+                            if let Some(r) = rep {
+                                out.scroll_reports.push(r);
+                            }
+                        }
+                    }
                     StructuralOp::SetViewport {
                         viewport,
                         dpi_scale,
@@ -432,7 +447,7 @@ impl CommittedScene {
                     let (moved, edges, vel) =
                         scroll.start_momentum(velocity, decay, now_s, viewport);
                     out.scroll_clamps = out.scroll_clamps.saturating_add(u64::from(edges.is_any()));
-                    if moved {
+                    if moved || edges.is_any() {
                         out.scroll_reports.push(scroll.make_report(layer.id, vel));
                     }
                 }
@@ -440,9 +455,9 @@ impl CommittedScene {
             PropertyUpdate::StopScrollMomentum { .. } => {
                 if let Some(scroll) = &mut layer.scroll {
                     let sample = scroll.stop_momentum(now_s, viewport);
-                    if sample.clamped_edges.is_any() {
-                        out.scroll_clamps = out.scroll_clamps.saturating_add(1);
-                    }
+                    out.scroll_clamps = out
+                        .scroll_clamps
+                        .saturating_add(u64::from(sample.clamped_edges.is_any()));
                     if sample.moved || sample.clamped_edges.is_any() {
                         out.scroll_reports
                             .push(scroll.make_report(layer.id, Vec2::ZERO));
@@ -750,42 +765,29 @@ impl CommittedScene {
         if self.layers.capacity() > 64 {
             self.layers.shrink_to(16);
         }
-        if self.prev_visuals.capacity() > 64 {
-            self.prev_visuals.shrink_to(16);
-        }
-        if self.scratch_visuals.capacity() > 64 {
-            self.scratch_visuals.shrink_to(16);
+        for m in [&mut self.prev_visuals, &mut self.scratch_visuals] {
+            if m.capacity() > 64 {
+                m.shrink_to(16);
+            }
         }
         self.update_gauge();
     }
 
-    /// Marks the surface generation changed, requesting full damage on the next snapshot.
     pub(crate) fn set_surface_gen(&mut self, surface_gen: SurfaceGeneration) {
-        self.surface_gen = surface_gen;
-        self.full_damage_pending = true;
+        (self.surface_gen, self.full_damage_pending) = (surface_gen, true);
     }
-
-    /// Marks the device generation changed, requesting full damage on the next snapshot.
     pub(crate) fn set_device_gen(&mut self, device_gen: DeviceGeneration) {
-        self.device_gen = device_gen;
-        self.full_damage_pending = true;
+        (self.device_gen, self.full_damage_pending) = (device_gen, true);
     }
 
     /// Approximate Rust heap bytes owned by this committed scene.
     pub fn approx_heap_bytes(&self) -> usize {
-        let layers_bytes: usize = self
-            .layers
-            .iter()
-            .map(RetainedLayer::approx_heap_bytes)
-            .sum();
-        self.layers.capacity() * core::mem::size_of::<RetainedLayer>()
-            + layers_bytes
-            + self.index_by_id.capacity()
-                * (core::mem::size_of::<RetainedLayerId>() + core::mem::size_of::<usize>())
-            + (self.prev_visuals.capacity() + self.scratch_visuals.capacity())
-                * (core::mem::size_of::<RetainedLayerId>()
-                    + core::mem::size_of::<PrevLayerVisual>())
-            + self.targets.approx_heap_bytes()
+        super::layer::scene_heap_bytes(
+            &self.layers,
+            self.index_by_id.capacity(),
+            self.prev_visuals.capacity() + self.scratch_visuals.capacity(),
+            self.targets.approx_heap_bytes(),
+        )
     }
 
     fn update_gauge(&mut self) {

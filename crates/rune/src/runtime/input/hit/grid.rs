@@ -536,6 +536,7 @@ impl RuntimeCore {
     /// Walks `wheel_hits` matching `(x, y)` in reverse paint order, returning the first `Some(T)`.
     #[inline]
     pub(in crate::runtime) fn find_wheel_hit_at<T>(&self, x: f32, y: f32, mut f: impl FnMut(NodeId, [f32; 4]) -> Option<T>) -> Option<T> {
+        if self.paint.has_active_retained_layers() { return self.find_wheel_hit_with_presented(x, y, f); }
         let slice = &self.hit.wheel_hits;
         if !self.should_use_grid(slice.len(), x, y) {
             return slice.iter().rev().find_map(|&(id, r)| f(id, r));
@@ -564,6 +565,7 @@ impl RuntimeCore {
         y: f32,
         mut contains: impl FnMut(NodeId, [f32; 4], Option<usize>) -> bool,
     ) -> Option<(NodeId, usize, Option<usize>)> {
+        if self.paint.has_active_retained_layers() { return self.top_help_with_presented(x, y, contains); }
         let slice = &self.hit.help_hits;
         if !self.should_use_grid(slice.len(), x, y) {
             return slice.iter().rev()
@@ -688,6 +690,7 @@ impl RuntimeCore {
                 self.for_each_drop_hit_rev_at(x, y, |id, r| push(id, r));
             }
             (true, true) => {
+                if self.paint.has_active_retained_layers() { self.collect_hits_both_with_presented(x, y, resolve, out); return; }
                 let use_h = self.should_use_grid(self.hit.hits.len(), x, y);
                 let use_d = self.should_use_grid(self.hit.drop_hits.len(), x, y);
                 if use_h {

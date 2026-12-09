@@ -261,15 +261,32 @@ pub struct RetainedLayerContent {
     pub marks: Option<Arc<[u32]>>,
     /// Insertion index into the base (non-retained) instance stream matching painter z-order.
     pub z_slot: usize,
+    /// Number of `SurfaceDraw` entries emitted strictly before this retained layer opened so
+    /// videos with `before_instance == z_slot` remain behind this layer instead of inverting above it.
+    pub surface_slot: usize,
     /// Insertion index into the base (non-retained) `HitState::hits` list matching hit z-order.
     pub hit_slot: usize,
-    /// Index into `HitState::overlay_hits` when this layer closed (for higher-z overlay occlusion).
+    /// Insertion index into the base (non-retained) `HitState::wheel_hits` list.
+    pub wheel_slot: usize,
+    /// Insertion index into the base (non-retained) `HitState::help_hits` list.
+    pub help_slot: usize,
+    /// Index into base `HitState::overlay_hits` where this layer's `.hit()` rects belong.
     pub overlay_slot: usize,
-    /// Screen-space occluder rectangles (logical points) belonging to higher-z normal UI controls,
-    /// `.hit()` covers, popovers, portals, or overlays painted strictly above this retained layer.
+    /// Screen-space occluder rectangles (logical points, topmost-first) belonging to higher-z
+    /// normal UI controls, `.hit()` covers, popovers, portals, or overlays above this layer.
     pub overlay_occluders: Vec<PresentRect>,
+    /// Set when distinct higher-z occluders exceeded `MAX_OVERLAY_OCCLUDERS` (`512`); fails closed
+    /// (`is_occluded_at(_) == true`) so topmost popovers can never suffer click-through.
+    pub occluders_overflowed: bool,
     /// Interactive target bindings owned by this retained layer in back-to-front painter order.
     pub targets: Vec<RetainedTargetBinding>,
+    /// Content-local wheel hit rects drained from `HitState::wheel_hits` during capture.
+    pub wheel_targets: Vec<(NodeId, PresentRect)>,
+    /// Content-local help/tooltip hit rects drained from `HitState::help_hits` during capture.
+    pub help_targets: Vec<(NodeId, PresentRect, Option<usize>)>,
+    /// Content-local `.hit()` overlay rects drained from `HitState::overlay_hits` during capture
+    /// and re-spliced at their live presented coordinates so `hit_regions()` stays exact.
+    pub overlay_local_rects: Vec<PresentRect>,
     /// Bitmask of glyph atlas pages `[0..32)` sampled by `KIND_GLYPH` records in `instances`.
     pub glyph_pages_mask: u32,
     /// Content hash over scale, base bounds, base clip, and raw instance bytes.
@@ -277,10 +294,11 @@ pub struct RetainedLayerContent {
 }
 
 impl RetainedLayerContent {
-    /// Returns `true` when any higher-z normal UI / overlay occluder rect covers `point`.
+    /// Returns `true` when any higher-z normal UI / overlay occluder rect covers `point`, or
+    /// when higher-z occluders overflowed `MAX_OVERLAY_OCCLUDERS` (fail-closed against click-through).
     #[inline]
     pub fn is_occluded_at(&self, point: Vec2) -> bool {
-        self.overlay_occluders.iter().any(|r| r.contains(point))
+        self.occluders_overflowed || self.overlay_occluders.iter().any(|r| r.contains(point))
     }
 
     /// Approximate heap bytes owned by this retained layer entry (including its `Arc<[Instance]>`).
@@ -292,6 +310,10 @@ impl RetainedLayerContent {
                 .map_or(0, |m| m.len() * core::mem::size_of::<u32>())
             + self.overlay_occluders.capacity() * core::mem::size_of::<PresentRect>()
             + self.targets.capacity() * core::mem::size_of::<RetainedTargetBinding>()
+            + self.wheel_targets.capacity() * core::mem::size_of::<(NodeId, PresentRect)>()
+            + self.help_targets.capacity()
+                * core::mem::size_of::<(NodeId, PresentRect, Option<usize>)>()
+            + self.overlay_local_rects.capacity() * core::mem::size_of::<PresentRect>()
     }
 }
 

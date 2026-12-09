@@ -1,18 +1,20 @@
-//! Paint-time capture, automatic Phase 1 eligibility detection, higher-z `overlay_occluders`
-//! collection, and zero-rebuild presenter re-composition for [`crate::El::retained_layer`].
+//! Paint-time capture, automatic Phase 1 eligibility detection, off-screen/scrolled-off culling
+//! expansion, and zero-rebuild presenter re-composition for [`crate::El::retained_layer`].
 
 use std::sync::Arc;
 
 use rune_motion::Vec2;
-use rune_paint::Kind;
+use rune_paint::{Kind, NO_CLIP};
 
 use super::state::PaintState;
 use crate::present::{
-    CapturedLayer, LayerTraits, MAX_OVERLAY_OCCLUDERS, OpenRetainedCapture, PresentBridge,
-    PresentRect, RetainedLayerContent, RetainedTargetBinding, TargetId, glyph_pages_mask,
-    hash_retained_content, instances_bytes_eq, normalize_outer_clip,
+    CapturedLayer, LayerTraits, OpenRetainedCapture, PresentBridge, PresentRect,
+    RetainedLayerContent, RetainedTargetBinding, TargetId, glyph_pages_mask, hash_retained_content,
+    instances_bytes_eq,
 };
 use crate::runtime::RuntimeCore;
+
+mod fallback;
 
 /// Arguments passed from `RuntimeCore::build` when evaluating a node carrying `El::retained_layer`.
 #[derive(Clone, Copy)]
@@ -51,6 +53,16 @@ impl PaintState {
         self.present
             .as_deref()
             .is_some_and(|p| p.open_capture.is_some())
+    }
+
+    /// Expanded viewport cull rectangle in device pixels while capturing inside an open retained
+    /// layer so scrolled-off rows inside `PopulatedRange` and off-screen drawers are not culled.
+    #[inline]
+    pub(in crate::runtime::paint) fn retained_capture_cull_px(&self) -> Option<[f32; 4]> {
+        self.present
+            .as_deref()
+            .and_then(|p| p.open_capture.as_ref())
+            .map(|c| c.cull_rect_px)
     }
 
     /// Returns `true` when a retained capture drained instances inside an ancestor layer opened at
@@ -102,105 +114,41 @@ impl RuntimeCore {
 
     /// Lazily initializes `self.paint.present` on first opt-in retained layer or imperative call.
     pub(crate) fn ensure_present_bridge(&mut self, prefer_threaded: bool) -> &mut PresentBridge {
-        if self.paint.present.is_none() {
-            let vp = PresentRect::new(0.0, 0.0, self.viewport.0, self.viewport.1);
-            let virtual_clock = self.wall_start.is_none();
-            let epoch = self.wall_start.unwrap_or_else(crate::time::now);
-            self.paint.present = Some(Box::new(PresentBridge::new(
-                vp,
-                self.env.scale,
-                virtual_clock,
-                prefer_threaded,
-                epoch,
-            )));
-        }
-        self.paint.present.as_deref_mut().unwrap()
+        let vp = PresentRect::new(0.0, 0.0, self.viewport.0, self.viewport.1);
+        let scale = self.env.scale;
+        let virtual_clock = self.wall_start.is_none();
+        let wall_start = self.wall_start;
+        self.paint
+            .present
+            .get_or_insert_with(|| {
+                let epoch = wall_start.unwrap_or_else(crate::time::now);
+                Box::new(PresentBridge::new(
+                    vp,
+                    scale,
+                    virtual_clock,
+                    prefer_threaded,
+                    epoch,
+                ))
+            })
+            .as_mut()
     }
 
-    /// Restores the non-retained base instance stream before `PaintKeep::keep_swap()` runs.
+    /// Restores the non-retained base instance, mark, and overlay-hit streams before
+    /// `PaintKeep::keep_swap()` runs.
     #[inline]
     pub(in crate::runtime::paint) fn begin_retained_paint(&mut self) {
         if let Some(bridge) = self.paint.present.as_deref_mut() {
-            bridge.begin_paint(&mut self.instances, &mut self.marks);
+            bridge.begin_paint(
+                &mut self.instances,
+                &mut self.marks,
+                &mut self.hit.overlay_hits,
+            );
         }
-    }
-
-    /// Scans the subtree rooted at `root_idx` for static/runtime Phase 1 exclusion traits before
-    /// draining instances, so ineligible subtrees stay on the standard paint path cleanly.
-    fn detect_subtree_traits(&self, root_idx: usize, args: RetainedOpenArgs) -> LayerTraits {
-        let mut traits = LayerTraits::SUPPORTED_2D;
-        if args.blur > 0.0 {
-            traits = traits.union(LayerTraits::SUPPORTED_2D.with_backdrop_blur());
-        }
-        if args.has_rounded_clip || args.fade != [0.0; 4] {
-            traits = traits.union(LayerTraits::SUPPORTED_2D.with_non_rectangular_clip());
-        }
-        if args.is_turned {
-            traits = traits.union(LayerTraits::SUPPORTED_2D.with_projective_3d());
-        }
-        if args.in_cache || args.lifted {
-            traits = traits.union(LayerTraits::SUPPORTED_2D.with_sticky_overlap());
-        }
-        let app_ime = self.edit.app_ime_composing();
-        let n_nodes = self.tree.nodes.len();
-        for j in root_idx..n_nodes {
-            if j > root_idx && !self.is_descendant_of(j, root_idx) {
-                break;
-            }
-            let node = &self.tree.nodes[j];
-            if node.vis.surface.is_some() {
-                traits = traits.union(LayerTraits::SUPPORTED_2D.with_external_surface());
-            }
-            if node.vis.slant != 0.0 {
-                traits = traits.union(LayerTraits::SUPPORTED_2D.with_projective_3d());
-            }
-            if node.vis.clip_radius.is_some() {
-                traits = traits.union(LayerTraits::SUPPORTED_2D.with_non_rectangular_clip());
-            }
-            if j > root_idx && node.vis_flags.raise() {
-                traits = traits.union(LayerTraits::SUPPORTED_2D.with_sticky_overlap());
-            }
-            if node.ime_cursor() && app_ime {
-                traits = traits.union(LayerTraits::SUPPORTED_2D.with_composing_ime());
-            }
-            if let Some(vc) = node.vis.cold.get() {
-                if vc.backdrop_blur > 0.0 {
-                    traits = traits.union(LayerTraits::SUPPORTED_2D.with_backdrop_blur());
-                }
-                if vc.affine.is_some() {
-                    traits = traits.union(LayerTraits::SUPPORTED_2D.with_projective_3d());
-                }
-                if vc.mask.is_some() || vc.shader.is_some() {
-                    traits = traits.union(LayerTraits::SUPPORTED_2D.with_non_rectangular_clip());
-                }
-            }
-            if let Some(c) = node.cold.get() {
-                if c.native_view.is_some() {
-                    traits = traits.union(LayerTraits::SUPPORTED_2D.with_external_surface());
-                }
-                if c.material.is_some() {
-                    traits = traits.union(LayerTraits::SUPPORTED_2D.with_backdrop_blur());
-                }
-                if c.sticky.is_some()
-                    || (j > root_idx && (c.above.is_some() || c.retained_layer.is_some()))
-                    || node.is_portal_surface()
-                {
-                    traits = traits.union(LayerTraits::SUPPORTED_2D.with_sticky_overlap());
-                }
-                if c.input
-                    .as_deref()
-                    .is_some_and(|inp| inp.edit.preedit().is_some())
-                {
-                    traits = traits.union(LayerTraits::SUPPORTED_2D.with_composing_ime());
-                }
-            }
-        }
-        traits
     }
 
     #[inline]
-    fn is_descendant_of(&self, mut idx: usize, ancestor: usize) -> bool {
-        while let Some(p) = self.tree.nodes[idx].parent {
+    pub(super) fn is_descendant_of(&self, mut idx: usize, ancestor: usize) -> bool {
+        while let Some(p) = self.tree.nodes[idx].parent() {
             if p == ancestor {
                 return true;
             }
@@ -212,8 +160,40 @@ impl RuntimeCore {
         false
     }
 
-    /// Opens capture for node `args.node_index` if it carries `El::retained_layer` and is eligible.
-    pub(in crate::runtime::paint) fn maybe_open_retained_layer(&mut self, args: RetainedOpenArgs) {
+    /// Computes expanded device-pixel cull bounds covering either the scrollable `PopulatedRange`
+    /// around `base_bounds` or open `NO_CLIP` (so off-screen drawers capture cleanly).
+    fn compute_capture_cull_px(
+        spec: &crate::present::RetainedLayerSpec,
+        base_bounds: PresentRect,
+        scale: f32,
+    ) -> [f32; 4] {
+        let Some(sc) = spec.scroll else {
+            return NO_CLIP;
+        };
+        let ox = base_bounds.x - sc.initial_offset.x;
+        let oy = base_bounds.y - sc.initial_offset.y;
+        let margin = 64.0 * scale;
+        [
+            (ox + sc.populated.min_x) * scale - margin,
+            (oy + sc.populated.min_y) * scale - margin,
+            (ox + sc.populated.max_x.max(sc.populated.min_x + base_bounds.w)) * scale + margin,
+            (oy + sc.populated.max_y.max(sc.populated.min_y + base_bounds.h)) * scale + margin,
+        ]
+    }
+
+    /// Opens capture for node `args.node_index` when it carries `El::retained_layer`.
+    ///
+    /// Sets `clip` and `pinh_clip` to `NO_CLIP` so outer viewport/ancestor clipping never pollutes
+    /// inner node clips or drops scrolled-off rows / off-screen drawers at capture time.
+    /// Ineligible subtrees still open in `early_fallback` mode so closing applies live translation,
+    /// scroll offset, outer clip, and isolated opacity seamlessly.
+    pub(in crate::runtime::paint) fn maybe_open_retained_layer(
+        &mut self,
+        args: RetainedOpenArgs,
+        clip: &mut [f32; 4],
+        pinh_clip: &mut [f32; 4],
+        visible: &mut bool,
+    ) {
         if self.paint.is_snapshot() {
             return;
         }
@@ -229,31 +209,24 @@ impl RuntimeCore {
         if self.subtree_exiting(i) {
             return;
         }
-        // Nested retained layers inside an already-open retained capture fall back cleanly.
+        // Nested retained layers inside an already-open retained capture stay inside the outer
+        // subtree and emit a fallback advisory without double-opening.
         if self.paint.is_capturing_retained() {
-            let bridge = self.ensure_present_bridge(false);
             let traits = spec
                 .traits
                 .union(LayerTraits::SUPPORTED_2D.with_sticky_overlap());
             if let Some(reason) = traits.first_unsupported() {
+                let bridge = self.ensure_present_bridge(false);
+                let duplicate_id = bridge.has_captured_id(spec.id);
+                let pose = bridge.fallback_pose_for(&spec);
                 bridge.frame_captures.push(CapturedLayer::Fallback {
                     id: spec.id,
                     traits,
                     reason,
+                    pose,
+                    duplicate_id,
                 });
             }
-            return;
-        }
-        let detected = spec.traits.union(self.detect_subtree_traits(i, args));
-        if let Some(reason) = detected.first_unsupported() {
-            // Only allocate/touch the bridge when an already-live layer degrades or to record the
-            // explicit fallback diagnostic on the standard paint path.
-            let bridge = self.ensure_present_bridge(false);
-            bridge.frame_captures.push(CapturedLayer::Fallback {
-                id: spec.id,
-                traits: detected,
-                reason,
-            });
             return;
         }
 
@@ -282,15 +255,44 @@ impl RuntimeCore {
             outer_clip_px[2] / s,
             outer_clip_px[3] / s,
         );
+        let cull_rect_px = Self::compute_capture_cull_px(&spec, base_bounds, s);
+
+        let mut detected = spec.traits.union(self.detect_subtree_traits(i, args));
+        let duplicate_id = self
+            .paint
+            .present
+            .as_deref()
+            .is_some_and(|b| b.has_captured_id(spec.id));
+        if duplicate_id {
+            detected = detected.union(LayerTraits::SUPPORTED_2D.with_sticky_overlap());
+        }
+        let early_fallback = detected.first_unsupported();
+
+        // Open outer clip to NO_CLIP for capture (and re-clip strictly at composite or fallback).
+        *clip = NO_CLIP;
+        *pinh_clip = NO_CLIP;
+        if !*visible
+            && args.r_exact[2] >= cull_rect_px[0]
+            && args.r_exact[0] <= cull_rect_px[2]
+            && args.r_exact[3] >= cull_rect_px[1]
+            && args.r_exact[1] <= cull_rect_px[3]
+        {
+            *visible = true;
+            self.paint.seen[i] = true;
+        }
+
         let inst_start = self.instances.len();
         let surface_start = self.surfaces.len();
         let hit_start = self.hit.hits.len();
+        let wheel_start = self.hit.wheel_hits.len();
+        let help_start = self.hit.help_hits.len();
+        let drop_start = self.hit.drop_hits.len();
         let overlay_start = self.hit.overlay_hits.len();
         let shader_start = self.paint.element_shaders.len();
         let mask_start = self.paint.layer_masks.len();
         let material_start = self.paint.materials.len();
 
-        let prefer_threaded = spec.prefer_threaded;
+        let prefer_threaded = early_fallback.is_none() && spec.prefer_threaded;
         let bridge = self.ensure_present_bridge(prefer_threaded);
         bridge.open_capture = Some(OpenRetainedCapture {
             node_index: i,
@@ -300,6 +302,9 @@ impl RuntimeCore {
             inst_start,
             surface_start,
             hit_start,
+            wheel_start,
+            help_start,
+            drop_start,
             overlay_start,
             shader_start,
             mask_start,
@@ -307,9 +312,39 @@ impl RuntimeCore {
             base_bounds,
             base_clip,
             outer_clip_px,
+            cull_rect_px,
             dpi_scale: s,
             early_traits: detected,
+            early_fallback,
+            duplicate_id,
         });
+    }
+
+    /// Closes an enclosing ancestor `Kind::Layer` without folding when a retained child drained
+    /// inside it; returns `true` if handled (leaving `folded = false`).
+    #[inline]
+    pub(in crate::runtime::paint) fn close_retained_ancestor_layer(
+        &mut self,
+        start: usize,
+    ) -> bool {
+        if !self.paint.retained_drained_after(start) {
+            return false;
+        }
+        self.instances.push(crate::render::Instance::end_layer());
+        if let Some(&mark) = self.marks.get(start) {
+            self.marks.push(mark);
+        }
+        true
+    }
+
+    /// Returns `true` when the currently open retained capture is rooted at `node_index`.
+    #[inline]
+    pub(in crate::runtime::paint) fn retained_capture_is_node(&self, node_index: usize) -> bool {
+        self.paint
+            .present
+            .as_deref()
+            .and_then(|p| p.open_capture.as_ref())
+            .is_some_and(|c| c.node_index == node_index)
     }
 
     /// Returns `true` when closing layers to `to_parent` exits the currently open retained capture.
@@ -333,7 +368,7 @@ impl RuntimeCore {
             if p == cap.node_index {
                 return false;
             }
-            parent = self.tree.nodes[p].parent;
+            parent = self.tree.nodes[p].parent();
         }
         true
     }
@@ -359,13 +394,22 @@ impl RuntimeCore {
         else {
             return;
         };
-        let slice = &self.instances[cap.inst_start..];
         let mut traits = cap.early_traits;
+        if let Some(reason) = cap.early_fallback {
+            self.apply_retained_fallback(cap, traits, reason);
+            return;
+        }
+        let inst_start = cap.inst_start.min(self.instances.len());
+        let slice = &self.instances[inst_start..];
         if self.surfaces.len() > cap.surface_start {
             traits = traits.union(LayerTraits::SUPPORTED_2D.with_external_surface());
         }
         if self.paint.materials.len() > cap.material_start {
             traits = traits.union(LayerTraits::SUPPORTED_2D.with_backdrop_blur());
+        }
+        if self.hit.drop_hits.len() > cap.drop_start {
+            // Preserve exact native drop-target hit sequence ordering across portals/popovers.
+            traits = traits.union(LayerTraits::SUPPORTED_2D.with_sticky_overlap());
         }
         if self.paint.element_shaders.len() > cap.shader_start
             || self.paint.layer_masks.len() > cap.mask_start
@@ -377,6 +421,9 @@ impl RuntimeCore {
                 Some(Kind::BackdropBlur) => {
                     traits = traits.union(LayerTraits::SUPPORTED_2D.with_backdrop_blur());
                 }
+                Some(Kind::Effect) => {
+                    traits = traits.union(LayerTraits::SUPPORTED_2D.with_external_surface());
+                }
                 Some(Kind::Layer) if inst.is_affine_layer() || inst.border[1] != 0.0 => {
                     traits = traits.union(LayerTraits::SUPPORTED_2D.with_projective_3d());
                 }
@@ -385,29 +432,21 @@ impl RuntimeCore {
                 }
                 _ => {}
             }
-            if !matches!(inst.kind(), Some(Kind::LayerEnd)) && inst.fade[3] != 0 {
+            // Reject both soft-clip fades (`fade[0..3]`) and rounded clips (`fade[3]`).
+            if !matches!(inst.kind(), Some(Kind::LayerEnd)) && inst.fade != [0; 4] {
                 traits = traits.union(LayerTraits::SUPPORTED_2D.with_non_rectangular_clip());
             }
         }
         if let Some(reason) = traits.first_unsupported() {
-            // Keep instances and hits intact in the standard paint path (zero double-draw).
-            if let Some(bridge) = self.paint.present.as_deref_mut() {
-                bridge.frame_captures.push(CapturedLayer::Fallback {
-                    id: cap.spec.id,
-                    traits,
-                    reason,
-                });
-            }
+            self.apply_retained_fallback(cap, traits, reason);
             return;
         }
 
-        // Normalize outer ancestor clip edges to NO_CLIP before hashing and Arc sharing.
-        let mut drained: Vec<crate::render::Instance> =
-            self.instances.drain(cap.inst_start..).collect();
-        normalize_outer_clip(&mut drained, cap.outer_clip_px);
-
-        let drained_marks = if self.track_marks && self.marks.len() >= cap.inst_start {
-            Some(self.marks.drain(cap.inst_start..).collect::<Vec<u32>>())
+        // Outer ancestor clip entered as NO_CLIP, so every closed clip edge here is a real inner
+        // rectangular clip authored inside the subtree — keep all inner clips intact!
+        let drained: Vec<crate::render::Instance> = self.instances.drain(inst_start..).collect();
+        let drained_marks = if self.track_marks && self.marks.len() >= inst_start {
+            Some(self.marks.drain(inst_start..).collect::<Vec<u32>>())
         } else {
             None
         };
@@ -422,16 +461,43 @@ impl RuntimeCore {
         );
         let pages_mask = glyph_pages_mask(&drained);
 
-        // Drain retained subtree hits out of `self.hit.hits` so hit-testing reads exact
-        // `PresentedFrame` geometry in global painter z-order (never stale base layout rects).
+        let to_local_rect = |rect: [f32; 4]| {
+            PresentRect::from_edges(
+                rect[0] - cap.base_bounds.x + base_scroll_offset.x,
+                rect[1] - cap.base_bounds.y + base_scroll_offset.y,
+                rect[2] - cap.base_bounds.x + base_scroll_offset.x,
+                rect[3] - cap.base_bounds.y + base_scroll_offset.y,
+            )
+        };
+        let hit_start = cap.hit_start.min(self.hit.hits.len());
+        let wheel_start = cap.wheel_start.min(self.hit.wheel_hits.len());
+        let help_start = cap.help_start.min(self.hit.help_hits.len());
+        let overlay_start = cap.overlay_start.min(self.hit.overlay_hits.len());
         let raw_hits: Vec<(rune_motion::NodeId, [f32; 4])> =
-            self.hit.hits.drain(cap.hit_start..).collect();
-        if self.hit.overlay_hits.len() > cap.overlay_start {
-            self.hit.overlay_hits.truncate(cap.overlay_start);
-        }
+            self.hit.hits.drain(hit_start..).collect();
+        let wheel_targets: Vec<(rune_motion::NodeId, PresentRect)> = self
+            .hit
+            .wheel_hits
+            .drain(wheel_start..)
+            .map(|(id, r)| (id, to_local_rect(r)))
+            .collect();
+        let help_targets: Vec<(rune_motion::NodeId, PresentRect, Option<usize>)> = self
+            .hit
+            .help_hits
+            .drain(help_start..)
+            .map(|(id, r, _, link)| (id, to_local_rect(r), link))
+            .collect();
+        let overlay_local_rects: Vec<PresentRect> = self
+            .hit
+            .overlay_hits
+            .drain(overlay_start..)
+            .map(to_local_rect)
+            .collect();
         self.hit.invalidate_grids();
 
-        let bridge = self.paint.present.as_deref_mut().unwrap();
+        let Some(bridge) = self.paint.present.as_deref_mut() else {
+            return;
+        };
         let (key, instances, marks) = if let Some(prev) = bridge.prev_content(cap.spec.id)
             && prev.content_hash == content_hash
             && instances_bytes_eq(&prev.instances, &drained)
@@ -451,25 +517,21 @@ impl RuntimeCore {
         for (node_id, rect) in raw_hits {
             let target = TargetId(node_id.0);
             let generation = bridge.target_generation_for(target);
-            let local_rect = PresentRect::from_edges(
-                rect[0] - cap.base_bounds.x + base_scroll_offset.x,
-                rect[1] - cap.base_bounds.y + base_scroll_offset.y,
-                rect[2] - cap.base_bounds.x + base_scroll_offset.x,
-                rect[3] - cap.base_bounds.y + base_scroll_offset.y,
-            );
             targets.push(RetainedTargetBinding {
                 target,
                 generation,
                 node_id,
-                local_rect,
+                local_rect: to_local_rect(rect),
             });
         }
 
-        bridge.drained_z_slots.push(cap.inst_start);
+        if !instances.is_empty() {
+            bridge.drained_z_slots.push(inst_start);
+        }
         let layer_id = cap.spec.id;
         bridge.frame_captures.push(CapturedLayer::Eligible {
-            spec: cap.spec,
-            content: RetainedLayerContent {
+            spec: Box::new(cap.spec),
+            content: Box::new(RetainedLayerContent {
                 key,
                 layer_id,
                 root_node: cap.root_node,
@@ -479,78 +541,32 @@ impl RuntimeCore {
                 dpi_scale: cap.dpi_scale,
                 instances,
                 marks,
-                z_slot: cap.inst_start,
+                z_slot: inst_start,
+                surface_slot: cap.surface_start,
                 hit_slot: cap.hit_start,
+                wheel_slot: cap.wheel_start,
+                help_slot: cap.help_start,
                 overlay_slot: self.hit.overlay_hits.len(),
                 overlay_occluders: Vec::new(),
+                occluders_overflowed: false,
                 targets,
+                wheel_targets,
+                help_targets,
+                overlay_local_rects,
                 glyph_pages_mask: pages_mask,
                 content_hash,
-            },
+            }),
         });
     }
 
-    /// Populates `overlay_occluders` from higher-z normal UI hits & overlay rects, commits all
-    /// captured retained layers to the presenter, and composites the active `PresentedFrame` into
-    /// `self.instances`.
+    /// Populates `overlay_occluders` topmost-first (fail-closed past 512), commits all captured
+    /// retained layers to the presenter, and composites the active `PresentedFrame` into
+    /// `self.instances` and live `.hit()` `self.hit.overlay_hits`.
     pub(in crate::runtime::paint) fn finish_retained_paint(&mut self) {
         if self.paint.present.is_none() || self.paint.is_snapshot() {
             return;
         }
-        // Populate higher-z occluder rects on each captured eligible layer before moving captures.
-        let n_captures = self
-            .paint
-            .present
-            .as_deref()
-            .map_or(0, |p| p.frame_captures.len());
-        for idx in 0..n_captures {
-            let (hit_slot, overlay_slot) = {
-                let bridge = self.paint.present.as_deref().unwrap();
-                match &bridge.frame_captures[idx] {
-                    CapturedLayer::Eligible { content, .. } => {
-                        (content.hit_slot, content.overlay_slot)
-                    }
-                    CapturedLayer::Fallback { .. } => continue,
-                }
-            };
-            let mut occluders = Vec::new();
-            for &(id, rect) in self.hit.hits.get(hit_slot..).unwrap_or(&[]) {
-                if occluders.len() >= MAX_OVERLAY_OCCLUDERS {
-                    break;
-                }
-                let Some(&node_i) = self.tree.node_index.get(&id) else {
-                    continue;
-                };
-                if self.subtree_exiting(node_i)
-                    || !self.allowed(node_i)
-                    || self.tree.nodes[node_i].focus.hover_below
-                {
-                    continue;
-                }
-                let sr = self.hit_screen_rect(id, rect);
-                let pr = PresentRect::from_edges(sr[0], sr[1], sr[2], sr[3]);
-                if !pr.is_empty() && occluders.last() != Some(&pr) {
-                    occluders.push(pr);
-                }
-            }
-            for &ov in self.hit.overlay_hits.get(overlay_slot..).unwrap_or(&[]) {
-                if occluders.len() >= MAX_OVERLAY_OCCLUDERS {
-                    break;
-                }
-                let pr = PresentRect::from_edges(ov[0], ov[1], ov[2], ov[3]);
-                if !pr.is_empty() && !occluders.contains(&pr) {
-                    occluders.push(pr);
-                }
-            }
-            if let Some(CapturedLayer::Eligible { content, .. }) = self
-                .paint
-                .present
-                .as_deref_mut()
-                .and_then(|p| p.frame_captures.get_mut(idx))
-            {
-                content.overlay_occluders = occluders;
-            }
-        }
+        self.populate_overlay_occluders();
 
         let vp = PresentRect::new(0.0, 0.0, self.viewport.0, self.viewport.1);
         let scale = self.env.scale;
@@ -560,11 +576,14 @@ impl RuntimeCore {
             return;
         };
         let frame = bridge.commit_captures(vp, scale, now_s);
-        if let Some(frame) = frame {
+        if bridge.contents.is_empty() {
+            bridge.clear_base_stream();
+        } else if let Some(frame) = frame {
             bridge.save_base_and_composite(
                 &frame,
                 &mut self.instances,
                 &mut self.marks,
+                &mut self.hit.overlay_hits,
                 track_marks,
                 self.surfaces.iter().map(|s| s.before_instance),
                 self.paint.element_shaders.iter().map(|e| e.layer_instance),
@@ -580,9 +599,16 @@ impl RuntimeCore {
         self.paint.present = Some(bridge);
     }
 
+    #[inline]
+    fn has_post_composite_overlays(&self) -> bool {
+        !self.motion.flights().is_empty()
+            || !self.motion.flying.is_empty()
+            || crate::app_drag::peek_global().is_some()
+    }
+
     /// Advances presenter motion after `step_motion` without rebuilding `view()` or re-running
-    /// `build()` when `idle_paint` skipped the full paint pass. Returns `true` while active motion
-    /// remains so the frame loop keeps pacing until settled (0 wakeups once idle).
+    /// `build()` when `idle_paint` skipped the full paint pass (unless a text flight or in-app
+    /// drag preview must paint above the composed stream).
     pub(in crate::runtime) fn step_retained_present_after_motion(&mut self) -> bool {
         let Some(mut bridge) = self.paint.present.take() else {
             return false;
@@ -596,31 +622,42 @@ impl RuntimeCore {
             };
             if let Some(frame) = bridge.sample_or_latest(now_s)
                 && Some(frame.frame_id) != bridge.last_composited_frame_id()
-                && bridge.recomposite_from_base(
+            {
+                if self.has_post_composite_overlays() {
+                    self.paint.present = Some(bridge);
+                    let _ = self.build();
+                    return self
+                        .paint
+                        .present
+                        .as_deref()
+                        .is_some_and(PresentBridge::is_animating);
+                }
+                if bridge.recomposite_from_base(
                     &frame,
                     &mut self.instances,
                     &mut self.marks,
+                    &mut self.hit.overlay_hits,
                     self.track_marks,
-                )
-            {
-                apply_composite_shifts(
-                    &bridge,
-                    &mut self.surfaces,
-                    &mut self.paint.element_shaders,
-                    &mut self.paint.layer_masks,
-                );
-                self.paint.keep.cycles.bump_paint();
-                self.tree.hit_geom_gen = self.tree.hit_geom_gen.wrapping_add(1);
-                let pos = self.pointer.pos;
-                self.paint.present = Some(bridge);
-                if let Some((x, y)) = pos {
-                    let _ = self.refresh_hover_for_build(x, y);
+                ) {
+                    apply_composite_shifts(
+                        &bridge,
+                        &mut self.surfaces,
+                        &mut self.paint.element_shaders,
+                        &mut self.paint.layer_masks,
+                    );
+                    self.paint.keep.cycles.bump_paint();
+                    self.tree.hit_geom_gen = self.tree.hit_geom_gen.wrapping_add(1);
+                    let pos = self.pointer.pos;
+                    self.paint.present = Some(bridge);
+                    if let Some((x, y)) = pos {
+                        let _ = self.refresh_hover_for_build(x, y);
+                    }
+                    return self
+                        .paint
+                        .present
+                        .as_deref()
+                        .is_some_and(PresentBridge::is_animating);
                 }
-                return self
-                    .paint
-                    .present
-                    .as_deref()
-                    .is_some_and(PresentBridge::is_animating);
             }
         }
         let animating = bridge.is_animating();
@@ -632,6 +669,9 @@ impl RuntimeCore {
     /// host pulls a fresher background frame right before GPU upload.
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     pub(crate) fn sync_retained_present_for_upload(&mut self) -> bool {
+        if self.has_post_composite_overlays() {
+            return false;
+        }
         let Some(mut bridge) = self.paint.present.take() else {
             return false;
         };
@@ -647,6 +687,7 @@ impl RuntimeCore {
                 &frame,
                 &mut self.instances,
                 &mut self.marks,
+                &mut self.hit.overlay_hits,
                 self.track_marks,
             ) {
             apply_composite_shifts(
@@ -721,15 +762,20 @@ impl RuntimeCore {
 }
 
 /// Applies deterministic `z_slot` splice offsets from `bridge.base_*_offsets` so repeated
-/// presenter-only re-composites never double-add insertion shifts.
+/// presenter-only re-composites never double-add shifts and videos emitted immediately before a
+/// retained layer (`surface_idx < surface_slot`) stay behind it.
 fn apply_composite_shifts(
     bridge: &PresentBridge,
     surfaces: &mut [crate::native_surface::SurfaceDraw],
     shaders: &mut [crate::render::ElementShaderDraw],
     masks: &mut [crate::render::LayerMaskDraw],
 ) {
-    for (surface, &base) in surfaces.iter_mut().zip(&bridge.base_surface_offsets) {
-        surface.before_instance = bridge.shifts.offset_for(base);
+    for (idx, (surface, &base)) in surfaces
+        .iter_mut()
+        .zip(&bridge.base_surface_offsets)
+        .enumerate()
+    {
+        surface.before_instance = bridge.shifts.surface_offset_for(idx, base);
     }
     for (shader, &base) in shaders.iter_mut().zip(&bridge.base_shader_offsets) {
         shader.layer_instance = bridge.shifts.offset_for(base);

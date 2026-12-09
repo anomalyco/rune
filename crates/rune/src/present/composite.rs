@@ -1,7 +1,9 @@
 //! Pure composition of sampled [`PresentedFrame`] layers (`LayerSample` translation, rectangular
 //! clip, and isolated group opacity) with the non-retained base [`Instance`] stream.
 
-use rune_paint::{Blend, Instance, Kind, LayerSpec, NO_CLIP};
+#[cfg(test)]
+use rune_paint::NO_CLIP;
+use rune_paint::{Blend, ClipCurve, Instance, Kind, LayerSpec};
 
 use super::content::RetainedLayerContent;
 use super::frame::{LayerSample, PresentedFrame};
@@ -10,6 +12,7 @@ use super::types::{CompositingMode, sanitize_scale};
 
 /// Tolerance (device pixels) when recognizing an outer ancestor clip edge during capture so
 /// moving the layer later re-intersects cleanly against the live clip without chopping shifted edges.
+#[cfg(test)]
 const CLIP_MATCH_EPS_PX: f32 = 1e-2;
 
 /// Any clip edge at or past this magnitude is open (`NO_CLIP`), matching `rune-paint`.
@@ -18,10 +21,18 @@ const OPEN_EDGE_PX: f32 = 1e6;
 /// Summary of one [`composite_presented_instances`] pass, recording cumulative instance insertions
 /// per `z_slot` so deferred index-bearing draw records (`SurfaceDraw::before_instance`,
 /// `ElementShaderDraw::layer_instance`, `LayerMaskDraw::layer_instance`) remain exact.
+/// Single non-empty retained splice recorded during [`composite_presented_instances`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct CompositeShift {
+    pub(crate) z_slot: usize,
+    pub(crate) surface_slot: usize,
+    pub(crate) inserted: usize,
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct CompositeShifts {
-    /// Sorted `(base_z_slot, inserted_count)` entries for every non-empty retained splice.
-    pub(crate) entries: Vec<(usize, usize)>,
+    /// Sorted by `(z_slot, surface_slot)` for every non-empty retained splice.
+    pub(crate) entries: Vec<CompositeShift>,
 }
 
 impl CompositeShifts {
@@ -30,15 +41,32 @@ impl CompositeShifts {
         self.entries.clear();
     }
 
-    /// Returns total instances inserted strictly at or before `base_index`.
+    /// Shifts a base `Kind::Layer` instance index (`ElementShaderDraw` / `LayerMaskDraw`) by all
+    /// retained instances spliced at or before `base_index`.
     #[inline]
     pub(crate) fn offset_for(&self, base_index: u32) -> u32 {
         let base = base_index as usize;
         let mut add = 0usize;
-        for &(slot, count) in &self.entries {
-            if slot <= base {
-                add = add.saturating_add(count);
+        for entry in &self.entries {
+            if entry.z_slot <= base {
+                add = add.saturating_add(entry.inserted);
             } else {
+                break;
+            }
+        }
+        base.saturating_add(add).min(u32::MAX as usize) as u32
+    }
+
+    /// Shifts `surfaces[surface_idx].before_instance` without inverting a native surface emitted
+    /// immediately BEFORE a retained layer at the same `z_slot` (`surface_idx < surface_slot`).
+    #[inline]
+    pub(crate) fn surface_offset_for(&self, surface_idx: usize, base_before: u32) -> u32 {
+        let base = base_before as usize;
+        let mut add = 0usize;
+        for entry in &self.entries {
+            if entry.z_slot < base || (entry.z_slot == base && surface_idx >= entry.surface_slot) {
+                add = add.saturating_add(entry.inserted);
+            } else if entry.z_slot > base {
                 break;
             }
         }
@@ -49,6 +77,7 @@ impl CompositeShifts {
 /// Normalizes outer ancestor clip edges on captured instances to `NO_CLIP` so translating a
 /// retained layer never drags its old viewport/ancestor clip along with its children, while
 /// preserving tighter inner rectangular clips authored inside the subtree.
+#[cfg(test)]
 pub(crate) fn normalize_outer_clip(instances: &mut [Instance], outer_clip_px: [f32; 4]) {
     for inst in instances {
         if matches!(inst.kind(), Some(Kind::LayerEnd)) {
@@ -220,6 +249,7 @@ pub fn append_sampled_layer_instances(
                     blend: Blend::SourceOver,
                     blur: 0.0,
                     clip_radius: 0.0,
+                    clip_curve: ClipCurve::Circular,
                 },
             );
             let root_mark = src_marks.and_then(|m| m.first().copied()).unwrap_or(0);
@@ -240,13 +270,68 @@ pub fn append_sampled_layer_instances(
                 }
             }
             out.push(Instance::end_layer());
-            if let Some(marks) = out_marks.as_deref_mut() {
+            if let Some(marks) = out_marks {
                 marks.push(root_mark);
             }
         }
     }
 
     out.len() - start
+}
+
+/// Rebuilds `out_overlay_hits` by splicing each visible retained layer's `.hit()` rectangles at
+/// their live presented screen positions into `base_overlay_hits` at `content.overlay_slot`, so
+/// `Runtime::hit_regions()` (and `OverlayInput::Regions`) stays accurate with zero click-through.
+pub(crate) fn splice_presented_overlay_hits(
+    base_overlay_hits: &[[f32; 4]],
+    frame: &PresentedFrame,
+    contents: &[RetainedLayerContent],
+    out_overlay_hits: &mut Vec<[f32; 4]>,
+) {
+    out_overlay_hits.clear();
+    let has_any = contents.iter().any(|c| !c.overlay_local_rects.is_empty());
+    if !has_any || frame.layers.is_empty() {
+        out_overlay_hits.extend_from_slice(base_overlay_hits);
+        return;
+    }
+    let base_len = base_overlay_hits.len();
+    let mut plan: Vec<(usize, usize, usize)> = Vec::with_capacity(contents.len());
+    for (sample_idx, sample) in frame.layers.iter().enumerate() {
+        if let Some(content_idx) = contents.iter().position(|c| c.layer_id == sample.id) {
+            let content = &contents[content_idx];
+            if sample.is_visible() && !content.overlay_local_rects.is_empty() {
+                plan.push((content.overlay_slot.min(base_len), sample_idx, content_idx));
+            }
+        }
+    }
+    plan.sort_unstable_by_key(|&(slot, sample_idx, _)| (slot, sample_idx));
+
+    let mut cursor = 0usize;
+    for (slot, sample_idx, content_idx) in plan {
+        if slot > cursor {
+            out_overlay_hits.extend_from_slice(&base_overlay_hits[cursor..slot]);
+            cursor = slot;
+        }
+        let sample = &frame.layers[sample_idx];
+        let content = &contents[content_idx];
+        let Some(clip) = sample
+            .visible_bounds
+            .and_then(|v| v.intersect(frame.viewport))
+        else {
+            continue;
+        };
+        let origin_x = sample.screen_bounds.x - sample.snapped_scroll_offset.x;
+        let origin_y = sample.screen_bounds.y - sample.snapped_scroll_offset.y;
+        for local in &content.overlay_local_rects {
+            let world = PresentRect::new(origin_x + local.x, origin_y + local.y, local.w, local.h);
+            if let Some(clipped) = world.intersect(clip) {
+                out_overlay_hits.push(clipped.edges());
+            }
+        }
+    }
+    if cursor < base_len {
+        out_overlay_hits.extend_from_slice(&base_overlay_hits[cursor..base_len]);
+    }
 }
 
 /// Splices all live retained layers sampled in `frame` into `base_instances` at their exact
@@ -329,11 +414,16 @@ pub(crate) fn composite_presented_instances(
         );
         if inserted > 0 {
             if let Some(last) = shifts.entries.last_mut()
-                && last.0 == slot
+                && last.z_slot == slot
+                && last.surface_slot == content.surface_slot
             {
-                last.1 = last.1.saturating_add(inserted);
+                last.inserted = last.inserted.saturating_add(inserted);
             } else {
-                shifts.entries.push((slot, inserted));
+                shifts.entries.push(CompositeShift {
+                    z_slot: slot,
+                    surface_slot: content.surface_slot,
+                    inserted,
+                });
             }
         }
     }

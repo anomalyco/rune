@@ -54,6 +54,8 @@ mod types;
 mod worker;
 
 #[cfg(test)]
+mod blocker_regression_tests;
+#[cfg(test)]
 mod executor_tests;
 #[cfg(test)]
 mod hit_tests;
@@ -67,10 +69,11 @@ mod review_fixes_tests;
 mod scene_tests;
 
 pub(crate) use bridge::CapturedLayer;
+pub(crate) use bridge::FallbackPose;
 pub(crate) use bridge::OpenRetainedCapture;
 pub(crate) use bridge::PresentBridge;
 pub use composite::append_sampled_layer_instances;
-pub(crate) use composite::normalize_outer_clip;
+pub(crate) use composite::intersect_instance_clip;
 pub use composite::sample_translation_px;
 pub use content::LayerContentKey;
 pub(crate) use content::MAX_OVERLAY_OCCLUDERS;

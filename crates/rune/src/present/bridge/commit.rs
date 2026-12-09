@@ -7,7 +7,7 @@ use std::sync::atomic::Ordering;
 use rune_motion::Vec2;
 use rustc_hash::FxHashMap;
 
-use super::{CapturedLayer, CommittedLayerMeta, Executor, PresentBridge};
+use super::{CapturedLayer, CommittedLayerMeta, Executor, FallbackPose, PresentBridge};
 use crate::present::content::{RetainedLayerContent, RetainedLayerSpec, RetainedTargetBinding};
 use crate::present::feedback::{MAX_FEEDBACK_QUEUE, PresenterFeedback, push_feedback_bounded};
 use crate::present::frame::PresentedFrame;
@@ -20,9 +20,17 @@ use crate::present::patch::{
 #[cfg(not(target_arch = "wasm32"))]
 use crate::present::threaded::SubmitError;
 use crate::present::types::{
-    FallbackReason, HitRegion, LayerTraits, RetainedLayerDesc, RetainedLayerId, ScrollConfig,
-    TargetGeneration, TargetId, sanitize_scale,
+    FallbackReason, HitRegion, LayerTraits, RetainedLayerDesc, RetainedLayerId, TargetGeneration,
+    TargetId, sanitize_scale,
 };
+
+type FallbackEntry = (
+    RetainedLayerId,
+    LayerTraits,
+    FallbackReason,
+    FallbackPose,
+    bool,
+);
 
 impl PresentBridge {
     /// Commits the current paint pass's captured eligible & fallback layers into the presenter via
@@ -39,7 +47,10 @@ impl PresentBridge {
             CapturedLayer::Eligible { spec, .. } => spec.prefer_threaded,
             CapturedLayer::Fallback { .. } => false,
         });
-        if !captures.is_empty() {
+        let has_eligible = captures
+            .iter()
+            .any(|c| matches!(c, CapturedLayer::Eligible { .. }));
+        if has_eligible {
             self.ensure_executor_mode(want_threaded);
         }
 
@@ -48,24 +59,34 @@ impl PresentBridge {
         self.viewport = viewport;
         self.dpi_scale = scale;
 
-        // Swap old live contents into `prev_contents` for next-frame `Arc<[Instance]>` reuse.
         self.prev_contents.clear();
         for old in self.contents.drain(..) {
             self.prev_contents.insert(old.layer_id, old);
         }
 
         let mut eligible: Vec<(RetainedLayerSpec, RetainedLayerContent)> = Vec::new();
-        let mut fallbacks: Vec<(RetainedLayerId, LayerTraits, FallbackReason)> = Vec::new();
+        let mut fallbacks: Vec<FallbackEntry> = Vec::new();
+        let mut next_fallback_poses: FxHashMap<RetainedLayerId, FallbackPose> =
+            FxHashMap::default();
         for cap in captures {
             match cap {
-                CapturedLayer::Eligible { spec, content } => eligible.push((spec, content)),
-                CapturedLayer::Fallback { id, traits, reason } => {
-                    fallbacks.push((id, traits, reason));
+                CapturedLayer::Eligible { spec, content } => eligible.push((*spec, *content)),
+                CapturedLayer::Fallback {
+                    id,
+                    traits,
+                    reason,
+                    pose,
+                    duplicate_id,
+                } => {
+                    if !duplicate_id {
+                        next_fallback_poses.insert(id, pose);
+                    }
+                    fallbacks.push((id, traits, reason, pose, duplicate_id));
                 }
             }
         }
+        self.last_fallback_poses = next_fallback_poses;
 
-        // Preserve any prior `prev_contents` entry for fast lookup, updating `self.contents` & mask.
         let mut mask = 0u32;
         let mut next_order = Vec::with_capacity(eligible.len());
         for (_, content) in &eligible {
@@ -138,7 +159,7 @@ impl PresentBridge {
     fn commit_as_snapshot(
         &mut self,
         eligible: Vec<(RetainedLayerSpec, RetainedLayerContent)>,
-        fallbacks: Vec<(RetainedLayerId, LayerTraits, FallbackReason)>,
+        fallbacks: Vec<FallbackEntry>,
         viewport: PresentRect,
         dpi_scale: f32,
         now_s: f64,
@@ -178,8 +199,7 @@ impl PresentBridge {
                     opacity: spec.opacity,
                     force_isolated: spec.force_isolated,
                     pinned_for_composition: spec.pinned_for_composition,
-                    populated: spec.scroll.map(|s| s.populated),
-                    has_scroll: spec.scroll.is_some(),
+                    scroll: spec.scroll,
                     last_scroll_impulse_seq: spec.scroll_impulse.map(|(s, _)| s),
                     resource_fences: spec.resource_fences,
                     hit_regions,
@@ -188,7 +208,6 @@ impl PresentBridge {
             self.contents.push(content);
         }
 
-        // Record removed layers' generations so recycled IDs cannot alias stale events.
         let removed_ids: Vec<RetainedLayerId> = self
             .committed
             .keys()
@@ -206,7 +225,7 @@ impl PresentBridge {
         }
         self.committed = next_committed;
 
-        for (id, _traits, reason) in fallbacks {
+        for (id, _, reason, _, _) in fallbacks {
             push_feedback_bounded(
                 &mut self.local_feedback,
                 PresenterFeedback::LayerFallback(FallbackRejection { layer: id, reason }),
@@ -244,7 +263,7 @@ impl PresentBridge {
     fn commit_as_patch(
         &mut self,
         eligible: Vec<(RetainedLayerSpec, RetainedLayerContent)>,
-        fallbacks: Vec<(RetainedLayerId, LayerTraits, FallbackReason)>,
+        fallbacks: Vec<FallbackEntry>,
         viewport: PresentRect,
         dpi_scale: f32,
         viewport_changed: bool,
@@ -266,12 +285,11 @@ impl PresentBridge {
             ops_added = true;
         }
 
-        // Route any previously-retained layer that gained an excluded trait through
-        // `StructuralOp::Insert` carrying `traits` so the presenter removes the stale layer and
-        // emits `PresenterFeedback::LayerFallback` cleanly (no double-draw!).
+        // Non-duplicate fallback for a previously-retained layer routes through Insert with traits
+        // so the presenter removes the stale layer and emits LayerFallback (no double-draw).
         let mut handled_removed: Vec<RetainedLayerId> = Vec::new();
-        for (id, traits, reason) in fallbacks {
-            if let Some(old) = self.committed.remove(&id) {
+        for (id, traits, reason, _, duplicate_id) in fallbacks {
+            if !duplicate_id && let Some(old) = self.committed.remove(&id) {
                 for r in &old.hit_regions {
                     self.bump_target_generation(r.target);
                 }
@@ -293,7 +311,6 @@ impl PresentBridge {
             }
         }
 
-        // Remove retained layers that disappeared from the view.
         let live_ids: Vec<RetainedLayerId> = eligible.iter().map(|(s, _)| s.id).collect();
         let gone: Vec<RetainedLayerId> = self
             .committed
@@ -312,22 +329,17 @@ impl PresentBridge {
             ops_added = true;
         }
 
-        // Insert new layers or emit minimal property/content diffs for existing layers.
         for (idx, (spec, content)) in eligible.into_iter().enumerate() {
             let hit_regions = Self::build_hit_regions(&content.targets);
             let existing = self.committed.get(&spec.id).cloned();
+            // Only re-insert when brand new or scrollability flips; bounds, clip, and
+            // force_isolated update in place so live springs and scroll offset are preserved.
             let needs_reinsert = match &existing {
                 None => true,
-                Some(old) => {
-                    old.base_bounds != content.base_bounds
-                        || old.base_clip != content.base_clip
-                        || old.force_isolated != spec.force_isolated
-                        || old.has_scroll != spec.scroll.is_some()
-                }
+                Some(old) => old.scroll.is_some() != spec.scroll.is_some(),
             };
             if needs_reinsert {
-                let bump = existing.is_some();
-                let generation = self.layer_generation_for(spec.id, bump);
+                let generation = self.layer_generation_for(spec.id, existing.is_some());
                 let desc = Self::make_layer_desc(&spec, &content, generation, hit_regions.clone());
                 patch = patch.with_structural(StructuralOp::Insert {
                     layer: Box::new(desc),
@@ -340,7 +352,7 @@ impl PresentBridge {
                     patch = patch.with_property(PropertyUpdate::ScrollImpulse {
                         id: spec.id,
                         velocity,
-                        decay: None,
+                        decay: spec.scroll.map(|s| s.decay),
                     });
                 }
                 self.committed.insert(
@@ -355,8 +367,7 @@ impl PresentBridge {
                         opacity: spec.opacity,
                         force_isolated: spec.force_isolated,
                         pinned_for_composition: spec.pinned_for_composition,
-                        populated: spec.scroll.map(|s| s.populated),
-                        has_scroll: spec.scroll.is_some(),
+                        scroll: spec.scroll,
                         last_scroll_impulse_seq: spec.scroll_impulse.map(|(s, _)| s),
                         resource_fences: spec.resource_fences,
                         hit_regions,
@@ -364,6 +375,23 @@ impl PresentBridge {
                 );
                 ops_added = true;
             } else if let Some(mut meta) = existing {
+                if meta.base_bounds != content.base_bounds {
+                    patch = patch.with_structural(StructuralOp::UpdateBounds {
+                        id: spec.id,
+                        local_bounds: content.base_bounds,
+                        clip_rect: content.base_clip,
+                    });
+                    meta.base_bounds = content.base_bounds;
+                    meta.base_clip = content.base_clip;
+                    ops_added = true;
+                } else if meta.base_clip != content.base_clip {
+                    patch = patch.with_property(PropertyUpdate::SetClip {
+                        id: spec.id,
+                        clip_rect: content.base_clip,
+                    });
+                    meta.base_clip = content.base_clip;
+                    ops_added = true;
+                }
                 if meta.content_hash != content.content_hash || meta.content_key != content.key {
                     patch = patch.with_structural(StructuralOp::MarkContentDirty {
                         id: spec.id,
@@ -403,7 +431,9 @@ impl PresentBridge {
                     meta.translation = spec.translation;
                     ops_added = true;
                 }
-                if meta.opacity.to_bits() != spec.opacity.to_bits() {
+                if meta.opacity.to_bits() != spec.opacity.to_bits()
+                    || meta.force_isolated != spec.force_isolated
+                {
                     patch = patch.with_property(PropertyUpdate::SetOpacity {
                         id: spec.id,
                         target: spec.opacity,
@@ -411,6 +441,7 @@ impl PresentBridge {
                         force_isolated: Some(spec.force_isolated),
                     });
                     meta.opacity = spec.opacity;
+                    meta.force_isolated = spec.force_isolated;
                     ops_added = true;
                 }
                 if meta.pinned_for_composition != spec.pinned_for_composition {
@@ -421,16 +452,15 @@ impl PresentBridge {
                     meta.pinned_for_composition = spec.pinned_for_composition;
                     ops_added = true;
                 }
-                let next_pop = spec.scroll.map(|s| s.populated);
-                if let Some(pop) = next_pop
-                    && meta.populated != Some(pop)
-                {
-                    patch = patch.with_property(PropertyUpdate::SetPopulatedRange {
-                        id: spec.id,
-                        populated: pop,
-                    });
-                    meta.populated = Some(pop);
-                    ops_added = true;
+                if let Some(sc) = spec.scroll {
+                    if meta.scroll.map(|m| m.populated) != Some(sc.populated) {
+                        patch = patch.with_property(PropertyUpdate::SetPopulatedRange {
+                            id: spec.id,
+                            populated: sc.populated,
+                        });
+                        ops_added = true;
+                    }
+                    meta.scroll = Some(sc);
                 }
                 if let Some((seq, velocity)) = spec.scroll_impulse
                     && meta.last_scroll_impulse_seq != Some(seq)
@@ -439,7 +469,7 @@ impl PresentBridge {
                     patch = patch.with_property(PropertyUpdate::ScrollImpulse {
                         id: spec.id,
                         velocity,
-                        decay: None,
+                        decay: spec.scroll.map(|s| s.decay),
                     });
                     meta.last_scroll_impulse_seq = Some(seq);
                     ops_added = true;
@@ -449,7 +479,6 @@ impl PresentBridge {
             self.contents.push(content);
         }
 
-        // Preserve painter-order reorderings across existing retained layers.
         if self.committed_order != live_ids && live_ids.len() > 1 {
             for (new_index, &id) in live_ids.iter().enumerate() {
                 patch = patch.with_structural(StructuralOp::Reorder { id, new_index });
@@ -464,8 +493,13 @@ impl PresentBridge {
         self.scene_gen = self.scene_gen.next();
         match self.submit_patch_checked(patch, now_s) {
             Ok(frame) => frame.or_else(|| self.latest_frame()),
-            Err(()) => {
-                // Sequence gap or bounded channel overflow: recover via authoritative snapshot.
+            Err(disconnected) => {
+                #[cfg(not(target_arch = "wasm32"))]
+                if disconnected {
+                    self.fallback_to_inline_executor();
+                }
+                #[cfg(target_arch = "wasm32")]
+                let _ = disconnected;
                 self.needs_snapshot = true;
                 self.rebuild_snapshot_from_live(now_s)
             }
@@ -489,9 +523,8 @@ impl PresentBridge {
                 .with_force_isolated(meta.force_isolated)
                 .with_pinned_for_composition(meta.pinned_for_composition)
                 .with_hit_regions(meta.hit_regions.clone());
-                if let Some(pop) = meta.populated {
-                    desc =
-                        desc.with_scroll(ScrollConfig::vertical(pop, content.base_scroll_offset.y));
+                if let Some(sc) = meta.scroll {
+                    desc = desc.with_scroll(sc);
                 }
                 for &f in &meta.resource_fences {
                     desc = desc.with_resource_fence(f);
@@ -528,9 +561,14 @@ impl PresentBridge {
             Executor::Inline(p) => p.apply_snapshot(snap, now_s),
             #[cfg(not(target_arch = "wasm32"))]
             Executor::Threaded(t) => {
-                if t.submit_snapshot(snap, now_s).is_ok() {
-                    let _ = t.sync();
-                    t.latest_frame()
+                if t.submit_snapshot(snap.clone(), now_s).is_ok() && t.sync() {
+                    return t.latest_frame();
+                }
+                // Dead/disconnected worker thread: fall back cleanly to InlinePresenter so drained
+                // retained instances never disappear blank.
+                self.fallback_to_inline_executor();
+                if let Executor::Inline(p) = &mut self.executor {
+                    p.apply_snapshot(snap, now_s)
                 } else {
                     None
                 }
@@ -539,23 +577,41 @@ impl PresentBridge {
     }
 
     fn submit_patch_inner(&mut self, patch: ScenePatch, now_s: f64) -> Option<Arc<PresentedFrame>> {
-        self.submit_patch_checked(patch, now_s).ok().flatten()
+        match self.submit_patch_checked(patch, now_s) {
+            Ok(frame) => frame,
+            Err(disconnected) => {
+                #[cfg(not(target_arch = "wasm32"))]
+                if disconnected {
+                    self.fallback_to_inline_executor();
+                    return self.rebuild_snapshot_from_live(now_s);
+                }
+                #[cfg(target_arch = "wasm32")]
+                let _ = disconnected;
+                None
+            }
+        }
     }
 
+    /// Returns `Err(true)` when the native worker disconnected, `Err(false)` on sequence gap or
+    /// channel overflow requiring an authoritative snapshot.
     fn submit_patch_checked(
         &mut self,
         patch: ScenePatch,
         now_s: f64,
-    ) -> Result<Option<Arc<PresentedFrame>>, ()> {
+    ) -> Result<Option<Arc<PresentedFrame>>, bool> {
         match &mut self.executor {
-            Executor::Inline(p) => p.apply_patch(patch, now_s).map_err(|_| ()),
+            Executor::Inline(p) => p.apply_patch(patch, now_s).map_err(|_| false),
             #[cfg(not(target_arch = "wasm32"))]
             Executor::Threaded(t) => match t.submit_patch(patch, now_s) {
                 Ok(()) => {
-                    let _ = t.sync();
-                    Ok(t.latest_frame())
+                    if t.sync() {
+                        Ok(t.latest_frame())
+                    } else {
+                        Err(true)
+                    }
                 }
-                Err(SubmitError::ChannelFullNeedsSnapshot | SubmitError::Disconnected) => Err(()),
+                Err(SubmitError::ChannelFullNeedsSnapshot) => Err(false),
+                Err(SubmitError::Disconnected) => Err(true),
             },
         }
     }
@@ -591,8 +647,11 @@ impl PresentBridge {
             #[cfg(not(target_arch = "wasm32"))]
             Executor::Threaded(t) => match t.submit_patch(patch, now_s) {
                 Ok(()) => {
-                    let _ = t.sync();
-                    Ok(t.latest_frame())
+                    if t.sync() {
+                        Ok(t.latest_frame())
+                    } else {
+                        Err(PatchApplyError::Stopped)
+                    }
                 }
                 Err(SubmitError::ChannelFullNeedsSnapshot) => Err(PatchApplyError::NeedsSnapshot(
                     SnapshotReason::ChannelOverflow { expected_seq },

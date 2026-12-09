@@ -353,7 +353,7 @@ impl WindowFrame<'_> {
     fn prepare_macos_acquire(&mut self) -> bool {
         if let Some(l) = self.host.win.as_mut() {
             l.restore_hidden_drawable();
-            if !self.state.hidden && self.host.app.rt().has_pending_after_presented() {
+            if !self.state.hidden && (self.host.app.rt().has_pending_after_presented() || self.host.app.rt().wants_present_feedback()) {
                 l.ensure_after_presented_hook();
             }
         }

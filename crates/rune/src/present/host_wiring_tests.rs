@@ -64,8 +64,8 @@ fn struct_sizes_stay_pinned() {
     assert_eq!(core::mem::size_of::<El>(), 192, "El must remain 192 bytes");
     assert_eq!(
         core::mem::size_of::<crate::runtime::Node>(),
-        256,
-        "Node must remain 256 bytes"
+        192,
+        "Node must remain 192 bytes"
     );
 }
 
@@ -218,10 +218,17 @@ fn retained_layer_composites_translation_snapping_clip_and_isolated_group_opacit
         instances: Arc::from([sample_inst]),
         marks: None,
         z_slot: 1,
+        surface_slot: 0,
         hit_slot: 0,
+        wheel_slot: 0,
+        help_slot: 0,
         overlay_slot: 0,
         overlay_occluders: Vec::new(),
+        occluders_overflowed: false,
         targets: Vec::new(),
+        wheel_targets: Vec::new(),
+        help_targets: Vec::new(),
+        overlay_local_rects: Vec::new(),
         glyph_pages_mask: 0,
         content_hash: 1,
     };
@@ -515,10 +522,11 @@ fn unsupported_layer_traits_fall_back_gracefully_without_double_drawing() {
         )),
         "expected BackdropBlur fallback feedback, got {fb:?}"
     );
-    // Standard paint hit works at base x=50 (not stale translated x=190!).
-    click_at(&mut rt, 190.0, 50.0);
-    assert_eq!(rt.state.clicks, 0);
+    // Standard paint fallback preserves the layer's live translation (+150 -> x=170..270)
+    // without jumping back to base x=20..120!
     click_at(&mut rt, 50.0, 50.0);
+    assert_eq!(rt.state.clicks, 0);
+    click_at(&mut rt, 190.0, 50.0);
     assert_eq!(rt.state.clicks, 1);
 
     // clip_rounded -> NonRectangularClip fallback.
@@ -726,24 +734,25 @@ fn threaded_bridge_starts_lazily_and_tears_down_on_unmount_and_rest() {
     let _ = rt.frame(0.0);
     assert!(!rt.present_has_active_executor());
 
-    // Opting in spawns ThreadedPresenter lazily and moves real instances.
+    // Opting in spawns ThreadedPresenter lazily and moves real instances once entrance opacity lifts.
     rt.state.active = true;
     rt.invalidate();
-    let _ = rt.frame(0.0);
+    let _ = rt.frame(0.5);
     assert!(rt.present_has_active_executor());
     assert!(rt.present_is_threaded());
     assert!(
         rt.instances
             .iter()
-            .any(|i| (i.rect[0] - 80.0).abs() < 1e-3 && (i.rect[1] - 40.0).abs() < 1e-3)
+            .any(|i| (i.rect[0] - 80.0).abs() < 1e-3 && (i.rect[1] - 40.0).abs() < 1e-3),
+        "expected threaded card instance at (80, 40), got {:?}",
+        rt.instances.iter().map(|i| i.rect).collect::<Vec<_>>()
     );
 
     // Unmounting the last retained layer and resting joins the worker thread and frees the bridge.
     rt.state.active = false;
     rt.invalidate();
-    let _ = rt.frame(0.0);
-    let _ = rt.present_drain_feedback();
-    let _ = rt.present_drain_released_fences();
+    let _ = rt.frame(0.5);
+    let _ = rt.frame(0.5);
     rt.rest();
     assert!(!rt.present_has_active_executor());
     assert_eq!(rt.present_worker_wakeups(), 0);

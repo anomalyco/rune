@@ -271,14 +271,16 @@ impl PresentedFrameRing {
         false
     }
 
-    /// Upgrades a submitted frame to [`FrameStatus::Confirmed`] using actual scanout feedback.
+    /// Upgrades an unconfirmed submitted frame to [`FrameStatus::Confirmed`] using actual scanout
+    /// feedback. First confirmation wins so re-presenting an unchanged settled frame never
+    /// overwrites its original scanout timestamp or double-counts confirmed frames.
     pub fn confirm(&mut self, frame_id: FrameId, actual_present_s: f64) -> bool {
         if !actual_present_s.is_finite() {
             return false;
         }
         for slot in self.slots.iter_mut().rev() {
             if slot.frame.frame_id == frame_id {
-                if slot.is_discarded() {
+                if slot.status != FrameStatus::Submitted {
                     return false;
                 }
                 slot.status = FrameStatus::Confirmed;

@@ -54,7 +54,7 @@ impl RuntimeCore {
             return [x - t[0], y - t[1]];
         };
         let k = self.paint.drawn_scale.get(i).copied().unwrap_or(1.0).max(1e-4);
-        if self.paint.turn_scratch.is_empty() {
+        if self.paint.turn_scratch.is_empty() || self.turn_of(i).is_none() {
             let [ox, oy] = self.presented_origin_for(i, d[0], d[1]); return [(x - ox) / k, (y - oy) / k];
         }
         let (b, ux, uy) = self.unturned_box_and_point(i, x, y);

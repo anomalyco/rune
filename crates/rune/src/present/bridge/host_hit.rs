@@ -7,7 +7,7 @@ use rune_motion::{NodeId, Vec2};
 use rune_paint::Instance;
 
 use super::{Executor, MAX_PENDING_HOST_FRAMES, PendingHostFrame, PresentBridge, SelectedTargets};
-use crate::present::composite::composite_presented_instances;
+use crate::present::composite::{composite_presented_instances, splice_presented_overlay_hits};
 use crate::present::content::RetainedLayerContent;
 use crate::present::feedback::PresenterFeedback;
 use crate::present::frame::{FrameStatus, FrameTiming, PresentCadenceStats, PresentedFrame};
@@ -19,19 +19,22 @@ use crate::present::types::{FrameId, ResourceFence, RetainedLayerId};
 use crate::time::{Instant, now};
 
 impl PresentBridge {
-    /// Saves the non-retained base streams and composites `frame` into `instances` (+ `marks`).
+    /// Saves the non-retained base streams and composites `frame` into `instances` (+ `marks` +
+    /// live `.hit()` `overlay_hits`).
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn save_base_and_composite(
         &mut self,
         frame: &PresentedFrame,
         instances: &mut Vec<Instance>,
         marks: &mut Vec<u32>,
+        overlay_hits: &mut Vec<[f32; 4]>,
         track_marks: bool,
         surface_offsets: impl Iterator<Item = u32>,
         shader_offsets: impl Iterator<Item = u32>,
         mask_offsets: impl Iterator<Item = u32>,
     ) {
         core::mem::swap(&mut self.base_instances, instances);
+        core::mem::swap(&mut self.base_overlay_hits, overlay_hits);
         self.has_base_stream = true;
         if track_marks {
             let slot = self.base_marks.get_or_insert_with(Vec::new);
@@ -55,6 +58,7 @@ impl PresentBridge {
             track_marks.then_some(marks),
             &mut self.shifts,
         );
+        splice_presented_overlay_hits(&self.base_overlay_hits, frame, &self.contents, overlay_hits);
         self.last_composited_frame_id = Some(frame.frame_id);
         self.update_gauge();
     }
@@ -66,6 +70,7 @@ impl PresentBridge {
         frame: &PresentedFrame,
         instances: &mut Vec<Instance>,
         marks: &mut Vec<u32>,
+        overlay_hits: &mut Vec<[f32; 4]>,
         track_marks: bool,
     ) -> bool {
         if !self.has_base_stream {
@@ -80,6 +85,7 @@ impl PresentBridge {
             track_marks.then_some(marks),
             &mut self.shifts,
         );
+        splice_presented_overlay_hits(&self.base_overlay_hits, frame, &self.contents, overlay_hits);
         self.last_composited_frame_id = Some(frame.frame_id);
         true
     }
@@ -101,9 +107,15 @@ impl PresentBridge {
         let Some(present_frame_id) = self.last_composited_frame_id else {
             return;
         };
-        if let Some(target) = presents_at {
+        // Stamp predicted scanout deadline at most once per FrameId so re-presenting an unchanged
+        // settled frame does not push its display deadline forward to a future vsync.
+        if let Some(target) = presents_at
+            && self.last_target_stamped_frame_id != Some(present_frame_id)
+        {
             let target_s = self.secs_for_instant(target);
-            self.set_frame_target_present(present_frame_id, target_s);
+            if self.set_frame_target_present(present_frame_id, target_s) {
+                self.last_target_stamped_frame_id = Some(present_frame_id);
+            }
         }
         if frame_seq.is_none() && drawable_seq.is_none() {
             return;
@@ -197,7 +209,21 @@ impl PresentBridge {
                 self.retire_gpu_frame(entry.present_frame_id);
                 false
             }
-            crate::PresentedOutcome::Discarded => self.mark_discarded(entry.present_frame_id),
+            crate::PresentedOutcome::Discarded => {
+                // Only discard a FrameId when no sibling drawable for that same settled FrameId is
+                // still pending and it has not already been confirmed on screen.
+                let has_sibling_pending = self
+                    .pending_present
+                    .iter()
+                    .any(|p| p.present_frame_id == entry.present_frame_id);
+                let already_confirmed =
+                    self.frame_status(entry.present_frame_id) == Some(FrameStatus::Confirmed);
+                if has_sibling_pending || already_confirmed {
+                    false
+                } else {
+                    self.mark_discarded(entry.present_frame_id)
+                }
+            }
         }
     }
 
@@ -352,10 +378,12 @@ impl PresentBridge {
     /// Returns the `(dx, dy)` logical-point offset currently presented for `node_id` at
     /// `event_time_s`, if `node_id` belongs to a live retained layer.
     pub(crate) fn presented_node_offset(&self, node_id: NodeId, event_time_s: f64) -> Option<Vec2> {
-        let content = self
-            .contents
-            .iter()
-            .find(|c| c.root_node == node_id || c.targets.iter().any(|t| t.node_id == node_id))?;
+        let content = self.contents.iter().find(|c| {
+            c.root_node == node_id
+                || c.targets.iter().any(|t| t.node_id == node_id)
+                || c.wheel_targets.iter().any(|(nid, _)| *nid == node_id)
+                || c.help_targets.iter().any(|(nid, _, _)| *nid == node_id)
+        })?;
         let query = HitQuery::hover(Vec2::ZERO, event_time_s);
         let frame = self
             .select_frame_for_query(&query)
@@ -462,27 +490,37 @@ impl PresentBridge {
         if !self.has_base_stream && self.base_instances.capacity() > 256 {
             self.base_instances = Vec::new();
         }
+        if !self.has_base_stream && self.base_overlay_hits.capacity() > 64 {
+            self.base_overlay_hits = Vec::new();
+        }
+        if self.base_surface_offsets.is_empty() && self.base_surface_offsets.capacity() > 32 {
+            self.base_surface_offsets = Vec::new();
+        }
+        if self.base_shader_offsets.is_empty() && self.base_shader_offsets.capacity() > 32 {
+            self.base_shader_offsets = Vec::new();
+        }
+        if self.base_mask_offsets.is_empty() && self.base_mask_offsets.capacity() > 32 {
+            self.base_mask_offsets = Vec::new();
+        }
+        if self.last_fallback_poses.is_empty() && self.last_fallback_poses.capacity() > 16 {
+            self.last_fallback_poses.shrink_to(0);
+        }
+        // Tear down the background executor and release the bridge once all retained layers have
+        // unmounted, settled, and unpinned all fences — even if the app never polled feedback.
         if idle_rest
             && self.contents.is_empty()
-            && !self.manual_active
+            && self.last_fallback_poses.is_empty()
             && !self.is_animating()
             && !self.has_pending_confirmations()
-            && self.local_feedback.is_empty()
-            && self.pending_released_count() == 0
+            && self.active_fence_count() == 0
         {
+            self.manual_active = false;
+            self.local_feedback.clear();
             self.shutdown();
             return true;
         }
         self.update_gauge();
         false
-    }
-
-    fn pending_released_count(&self) -> usize {
-        match &self.executor {
-            Executor::Inline(p) => p.pending_released_fence_count(),
-            #[cfg(not(target_arch = "wasm32"))]
-            Executor::Threaded(t) => t.pending_released_fence_count(),
-        }
     }
 
     /// Shuts down the active executor, joining any native presenter thread cleanly.
@@ -496,7 +534,11 @@ impl PresentBridge {
         self.prev_contents.clear();
         self.base_instances = Vec::new();
         self.base_marks = None;
+        self.base_overlay_hits = Vec::new();
+        self.last_fallback_poses.clear();
         self.has_base_stream = false;
+        self.last_composited_frame_id = None;
+        self.last_target_stamped_frame_id = None;
         self.glyph_pages = 0;
         self.gauge.set(0);
     }

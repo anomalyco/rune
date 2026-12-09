@@ -697,7 +697,7 @@ impl RuntimeCore {
                     self.paint.close_cached_layer(&self.tree.nodes, &mut self.instances, &mut self.surfaces, &mut self.marks, self.track_marks, &mut self.text, self.commit.commit_gen(), ac, start, surface_start, glyph_count);
                     self.instances.len() < before
                 } else {
-                    self.paint.end_paint_layer(&self.tree.nodes, &mut self.instances, &mut self.surfaces, &mut self.marks, start, surface_start)
+                    !self.close_retained_ancestor_layer(start) && self.paint.end_paint_layer(&self.tree.nodes, &mut self.instances, &mut self.surfaces, &mut self.marks, start, surface_start)
                 };
                 // A scope folded into its one primitive took its marker out: what its subtree
                 // recorded after the marker moved down one.
@@ -724,6 +724,7 @@ impl RuntimeCore {
                 k.recs[p].keep &= closed.keep;
                 shift::fold_into_parent(&self.tree.nodes, &mut k.shift, closed, r, p);
             }
+            if self.retained_capture_is_node(r) { self.close_open_retained_capture(); }
             #[cfg(debug_assertions)]
             if self.paint.keep.verify.get(r).is_some_and(|&o| o != NONE) { self.keep_check(r); }
         }

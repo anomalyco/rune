@@ -7,6 +7,8 @@
 use std::collections::VecDeque;
 use std::sync::Arc;
 #[cfg(not(target_arch = "wasm32"))]
+use std::sync::Mutex;
+#[cfg(not(target_arch = "wasm32"))]
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
@@ -18,15 +20,15 @@ use super::composite::CompositeShifts;
 use super::content::{LayerContentKey, RetainedLayerContent, RetainedLayerSpec};
 use super::feedback::PresenterFeedback;
 use super::frame::PresenterConfig;
-use super::geom::{PopulatedRange, PresentRect};
+use super::geom::PresentRect;
 use super::inline::InlinePresenter;
 use super::registry::TargetRegistry;
 #[cfg(not(target_arch = "wasm32"))]
 use super::threaded::{ThreadedPacing, ThreadedPresenter};
 use super::types::{
-    DeviceGeneration, FallbackReason, FrameId, HitRegion, LayerTraits, ResourceFence,
-    RetainedLayerId, SceneGeneration, SurfaceGeneration, TargetGeneration, TargetId,
-    sanitize_scale,
+    CompositingMode, DeviceGeneration, FallbackReason, FrameId, HitRegion, LayerTraits,
+    ResourceFence, RetainedLayerId, SceneGeneration, ScrollConfig, SurfaceGeneration,
+    TargetGeneration, TargetId, sanitize_scale,
 };
 use crate::time::Instant;
 
@@ -62,8 +64,18 @@ enum Executor {
     Threaded(ThreadedPresenter),
 }
 
+/// Live presentation pose carried seamlessly onto the standard paint path whenever a retained
+/// layer falls back (preventing scroll jumps to top or flashing hidden `opacity == 0.0` layers).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct FallbackPose {
+    pub(crate) translation: Vec2,
+    pub(crate) opacity: f32,
+    pub(crate) scroll_delta: Vec2,
+    pub(crate) force_isolated: bool,
+}
+
 /// Snapshot of the last committed per-layer properties used to emit minimal incremental patches
-/// without restarting active springs on unrelated view rebuilds.
+/// without restarting active springs on unrelated view rebuilds or layout bounds changes.
 #[derive(Clone, Debug)]
 struct CommittedLayerMeta {
     generation: TargetGeneration,
@@ -75,14 +87,14 @@ struct CommittedLayerMeta {
     opacity: f32,
     force_isolated: bool,
     pinned_for_composition: bool,
-    populated: Option<PopulatedRange>,
-    has_scroll: bool,
+    scroll: Option<ScrollConfig>,
     last_scroll_impulse_seq: Option<u64>,
     resource_fences: Vec<ResourceFence>,
     hit_regions: Vec<HitRegion>,
 }
 
-/// Active per-frame paint capture opened when entering an eligible `El::retained_layer` node.
+/// Active per-frame paint capture opened when entering an `El::retained_layer` node (either
+/// eligible for retention or tracking a fallback subtree so live pose applies seamlessly).
 #[derive(Clone, Debug)]
 pub(crate) struct OpenRetainedCapture {
     pub(crate) node_index: usize,
@@ -92,6 +104,9 @@ pub(crate) struct OpenRetainedCapture {
     pub(crate) inst_start: usize,
     pub(crate) surface_start: usize,
     pub(crate) hit_start: usize,
+    pub(crate) wheel_start: usize,
+    pub(crate) help_start: usize,
+    pub(crate) drop_start: usize,
     pub(crate) overlay_start: usize,
     pub(crate) shader_start: usize,
     pub(crate) mask_start: usize,
@@ -99,8 +114,17 @@ pub(crate) struct OpenRetainedCapture {
     pub(crate) base_bounds: PresentRect,
     pub(crate) base_clip: PresentRect,
     pub(crate) outer_clip_px: [f32; 4],
+    /// Expanded device-pixel cull bounds used while capturing descendants so scrolled-off rows
+    /// inside `PopulatedRange` and off-screen drawers paint into `Arc<[Instance]>`.
+    pub(crate) cull_rect_px: [f32; 4],
     pub(crate) dpi_scale: f32,
     pub(crate) early_traits: LayerTraits,
+    /// When `Some`, early static detection already routed this subtree to standard paint; closing
+    /// applies the layer's live fallback translation, scroll offset, and isolated opacity.
+    pub(crate) early_fallback: Option<FallbackReason>,
+    /// True when this node duplicated an already-seen `RetainedLayerId` in the same frame so
+    /// committing it will NOT remove the first node's live retained entry.
+    pub(crate) duplicate_id: bool,
 }
 
 /// In-flight correlation between a host `FrameEncoded`/`FramePresented` submission and a
@@ -116,13 +140,16 @@ struct PendingHostFrame {
 #[derive(Clone, Debug)]
 pub(crate) enum CapturedLayer {
     Eligible {
-        spec: RetainedLayerSpec,
-        content: RetainedLayerContent,
+        spec: Box<RetainedLayerSpec>,
+        content: Box<RetainedLayerContent>,
     },
     Fallback {
         id: RetainedLayerId,
         traits: LayerTraits,
         reason: FallbackReason,
+        pose: FallbackPose,
+        /// Duplicate `RetainedLayerId` in the same frame: emit advisory without deleting the first.
+        duplicate_id: bool,
     },
 }
 
@@ -163,19 +190,24 @@ pub(crate) struct PresentBridge {
     needs_snapshot: bool,
     last_surface_swap_gen: Option<u64>,
     last_composited_frame_id: Option<FrameId>,
+    /// Last `FrameId` whose predicted scanout deadline was stamped by the host (stamp once per
+    /// `FrameId` so re-presenting an unchanged settled frame does not push its deadline forward).
+    last_target_stamped_frame_id: Option<FrameId>,
     built_this_frame: bool,
     has_base_stream: bool,
     /// Open capture stack slot (at most one: nested retained layers fall back cleanly).
     pub(crate) open_capture: Option<OpenRetainedCapture>,
     /// Per-build scratch of captured eligible + fallback layers.
     pub(crate) frame_captures: Vec<CapturedLayer>,
-    /// Lowest `inst_start` drained during the current `build()`, preventing enclosing ancestor
+    /// `inst_start` positions drained during the current `build()`, preventing enclosing ancestor
     /// opacity layers from folding empty before retained slices are spliced back in.
     pub(crate) drained_z_slots: Vec<usize>,
     /// Retained content entries backing the currently live eligible layers.
     pub(crate) contents: Vec<RetainedLayerContent>,
     /// Cached prior `Arc<[Instance]>` by layer id for zero-copy reuse on unchanged content.
     prev_contents: FxHashMap<RetainedLayerId, RetainedLayerContent>,
+    /// Preserved live poses for layers currently rendered on the multi-frame fallback path.
+    last_fallback_poses: FxHashMap<RetainedLayerId, FallbackPose>,
     /// Monotonic generation counters per retained layer id (survives remove + re-insert).
     layer_gens: FxHashMap<RetainedLayerId, TargetGeneration>,
     /// Monotonic generation counters per hit target id (survives remove + re-insert).
@@ -189,6 +221,9 @@ pub(crate) struct PresentBridge {
     pub(crate) base_instances: Vec<Instance>,
     /// Non-retained base mark words when `RuntimeCore::track_marks` is active.
     pub(crate) base_marks: Option<Vec<u32>>,
+    /// Non-retained base `HitState::overlay_hits` restored at `begin_paint` and spliced with live
+    /// retained `.hit()` rects so `Runtime::hit_regions()` stays accurate.
+    pub(crate) base_overlay_hits: Vec<[f32; 4]>,
     /// Base `SurfaceDraw::before_instance` offsets before retained splicing.
     pub(crate) base_surface_offsets: Vec<u32>,
     /// Base `ElementShaderDraw::layer_instance` offsets before retained splicing.
@@ -205,12 +240,16 @@ pub(crate) struct PresentBridge {
     glyph_pages: u32,
     /// Whether this bridge has been manually driven outside `El::retained_layer`.
     manual_active: bool,
-    /// Optional host waker attached once for native `ThreadedPresenter` background notifications.
+    /// Shared host waker slot read by `ThreadedPresenter`'s observer so attaching the host waker
+    /// updates in place without ever destroying or respawning the background thread.
     #[cfg(not(target_arch = "wasm32"))]
-    host_waker: Option<crate::runtime::Waker>,
+    host_waker: Arc<Mutex<Option<crate::runtime::Waker>>>,
     /// Coalescing flag preventing repeated worker wakes from flooding the host event loop.
     #[cfg(not(target_arch = "wasm32"))]
     wake_pending: Arc<AtomicBool>,
+    /// Counts native `ThreadedPresenter` spawns for regression tests.
+    #[cfg(all(test, not(target_arch = "wasm32")))]
+    threaded_spawn_count: u64,
     gauge: BridgeGauge,
 }
 
@@ -235,6 +274,8 @@ impl PresentBridge {
         let cfg = Self::build_config(refresh_hz, virtual_clock);
         let scale = sanitize_scale(dpi_scale);
         #[cfg(not(target_arch = "wasm32"))]
+        let host_waker = Arc::new(Mutex::new(None));
+        #[cfg(not(target_arch = "wasm32"))]
         let wake_pending = Arc::new(AtomicBool::new(false));
         let executor = Self::spawn_executor(
             cfg,
@@ -243,10 +284,12 @@ impl PresentBridge {
             prefer_threaded,
             epoch,
             #[cfg(not(target_arch = "wasm32"))]
-            None,
+            Arc::clone(&host_waker),
             #[cfg(not(target_arch = "wasm32"))]
             Arc::clone(&wake_pending),
         );
+        #[cfg(all(test, not(target_arch = "wasm32")))]
+        let threaded_spawn_count = u64::from(matches!(executor, Executor::Threaded(_)));
         Self {
             executor,
             epoch,
@@ -262,6 +305,7 @@ impl PresentBridge {
             needs_snapshot: true,
             last_surface_swap_gen: None,
             last_composited_frame_id: None,
+            last_target_stamped_frame_id: None,
             built_this_frame: false,
             has_base_stream: false,
             open_capture: None,
@@ -269,12 +313,14 @@ impl PresentBridge {
             drained_z_slots: Vec::new(),
             contents: Vec::new(),
             prev_contents: FxHashMap::default(),
+            last_fallback_poses: FxHashMap::default(),
             layer_gens: FxHashMap::default(),
             target_gens: FxHashMap::default(),
             committed: FxHashMap::default(),
             committed_order: Vec::new(),
             base_instances: Vec::new(),
             base_marks: None,
+            base_overlay_hits: Vec::new(),
             base_surface_offsets: Vec::new(),
             base_shader_offsets: Vec::new(),
             base_mask_offsets: Vec::new(),
@@ -284,9 +330,11 @@ impl PresentBridge {
             glyph_pages: 0,
             manual_active: false,
             #[cfg(not(target_arch = "wasm32"))]
-            host_waker: None,
+            host_waker,
             #[cfg(not(target_arch = "wasm32"))]
             wake_pending,
+            #[cfg(all(test, not(target_arch = "wasm32")))]
+            threaded_spawn_count,
             gauge: BridgeGauge::default(),
         }
     }
@@ -306,24 +354,28 @@ impl PresentBridge {
         dpi_scale: f32,
         prefer_threaded: bool,
         epoch: Instant,
-        #[cfg(not(target_arch = "wasm32"))] waker: Option<crate::runtime::Waker>,
+        #[cfg(not(target_arch = "wasm32"))] host_waker: Arc<Mutex<Option<crate::runtime::Waker>>>,
         #[cfg(not(target_arch = "wasm32"))] wake_pending: Arc<AtomicBool>,
     ) -> Executor {
         #[cfg(not(target_arch = "wasm32"))]
         if prefer_threaded {
-            let observer = waker.map(|w| -> super::threaded::FrameObserver {
-                Box::new(move |_frame| {
-                    if !wake_pending.swap(true, Ordering::AcqRel) {
-                        w();
-                    }
-                })
+            let observer: super::threaded::FrameObserver = Box::new(move |_frame| {
+                if wake_pending.load(Ordering::Acquire) {
+                    return;
+                }
+                let cb = host_waker.lock().unwrap_or_else(|e| e.into_inner()).clone();
+                if let Some(w) = cb
+                    && !wake_pending.swap(true, Ordering::AcqRel)
+                {
+                    w();
+                }
             });
             if let Ok(threaded) = ThreadedPresenter::spawn_with(
                 cfg,
                 viewport,
                 dpi_scale,
                 ThreadedPacing::DisplayClock { epoch },
-                observer,
+                Some(observer),
             ) {
                 return Executor::Threaded(threaded);
             }
@@ -340,6 +392,21 @@ impl PresentBridge {
     #[inline]
     pub(crate) fn epoch(&self) -> Instant {
         self.epoch
+    }
+
+    /// Number of times a native `ThreadedPresenter` worker thread was spawned (tests only).
+    #[cfg(all(test, not(target_arch = "wasm32")))]
+    #[inline]
+    pub(crate) fn threaded_spawn_count(&self) -> u64 {
+        self.threaded_spawn_count
+    }
+
+    /// Forces the native worker channel closed to test dead-worker inline recovery (tests only).
+    #[cfg(all(test, not(target_arch = "wasm32")))]
+    pub(crate) fn shutdown_worker_for_test(&mut self) {
+        if let Executor::Threaded(t) = &mut self.executor {
+            t.shutdown();
+        }
     }
 
     /// Converts a monotonic host [`Instant`] to seconds since [`Self::epoch`].
@@ -368,10 +435,68 @@ impl PresentBridge {
         }
     }
 
+    /// Number of currently pinned resource lifetime fences inside the executor.
+    #[inline]
+    pub(super) fn active_fence_count(&self) -> usize {
+        match &self.executor {
+            Executor::Inline(p) => p.active_fence_count(),
+            #[cfg(not(target_arch = "wasm32"))]
+            Executor::Threaded(t) => t.active_fence_count(),
+        }
+    }
+
     /// Returns `true` while any eligible retained layer is live (or manually driven).
     #[inline]
     pub(crate) fn has_active_layers(&self) -> bool {
         !self.contents.is_empty() || self.manual_active
+    }
+
+    /// Returns `true` when `id` was already captured (eligible or fallback) earlier in this build.
+    #[inline]
+    pub(crate) fn has_captured_id(&self, id: RetainedLayerId) -> bool {
+        self.frame_captures.iter().any(|c| match c {
+            CapturedLayer::Eligible { spec, .. } => spec.id == id,
+            CapturedLayer::Fallback { id: fid, .. } => *fid == id,
+        })
+    }
+
+    /// Computes the live pose to preserve when `spec.id` falls back to standard paint.
+    pub(crate) fn fallback_pose_for(&self, spec: &RetainedLayerSpec) -> FallbackPose {
+        let base_scroll = self
+            .contents
+            .iter()
+            .find(|c| c.layer_id == spec.id)
+            .or_else(|| self.prev_contents.get(&spec.id))
+            .map(|c| c.base_scroll_offset)
+            .unwrap_or_else(|| spec.scroll.map_or(Vec2::ZERO, |sc| sc.initial_offset));
+        if let Some(frame) = self.latest_frame()
+            && let Some(sample) = frame.layer(spec.id)
+        {
+            return FallbackPose {
+                translation: sample.snapped_translation,
+                opacity: sample.opacity,
+                scroll_delta: Vec2::new(
+                    sample.snapped_scroll_offset.x - base_scroll.x,
+                    sample.snapped_scroll_offset.y - base_scroll.y,
+                ),
+                force_isolated: spec.force_isolated
+                    || matches!(sample.compositing, CompositingMode::IsolatedGroup { .. }),
+            };
+        }
+        if let Some(prev) = self.last_fallback_poses.get(&spec.id).copied() {
+            return FallbackPose {
+                translation: spec.translation,
+                opacity: spec.opacity,
+                scroll_delta: prev.scroll_delta,
+                force_isolated: spec.force_isolated || spec.opacity < 1.0 - 1e-4,
+            };
+        }
+        FallbackPose {
+            translation: spec.translation,
+            opacity: spec.opacity,
+            scroll_delta: Vec2::ZERO,
+            force_isolated: spec.force_isolated || spec.opacity < 1.0 - 1e-4,
+        }
     }
 
     /// Returns `true` when any host drawable submission is still awaiting scanout confirmation.
@@ -427,8 +552,11 @@ impl PresentBridge {
     /// composited into `RuntimeCore::instances`.
     #[inline]
     pub(crate) fn has_uncomposited_frame(&self) -> bool {
-        self.latest_frame()
-            .is_some_and(|f| Some(f.frame_id) != self.last_composited_frame_id)
+        self.has_base_stream
+            && !self.contents.is_empty()
+            && self
+                .latest_frame()
+                .is_some_and(|f| Some(f.frame_id) != self.last_composited_frame_id)
     }
 
     /// Next required host wake deadline, or `None` when settled (zero idle wakeups).
@@ -442,23 +570,19 @@ impl PresentBridge {
                 }
                 self.epoch.checked_add(Duration::from_secs_f64(due_s))
             }
-            // ThreadedPresenter sleeps on its own Condvar and pushes a coalesced wake through
-            // `host_waker` only while motion is actively producing new frames.
             #[cfg(not(target_arch = "wasm32"))]
             Executor::Threaded(_) => None,
         }
     }
 
-    /// Binds the native window host's waker once so a `ThreadedPresenter` background frame wakes
-    /// the event loop (coalesced via `AtomicBool`).
+    /// Installs the native window host's waker in place inside the shared `Mutex` slot without
+    /// destroying or respawning an already-running `ThreadedPresenter`.
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn attach_host_waker(&mut self, waker: &crate::runtime::Waker) {
-        if self.host_waker.is_some() {
-            return;
-        }
-        self.host_waker = Some(Arc::clone(waker));
-        if matches!(self.executor, Executor::Threaded(_)) {
-            self.rebuild_executor(true);
+        let mut slot = self.host_waker.lock().unwrap_or_else(|e| e.into_inner());
+        if slot.is_none() {
+            *slot = Some(Arc::clone(waker));
+            self.wake_pending.store(false, Ordering::Release);
         }
     }
 
@@ -488,6 +612,7 @@ impl PresentBridge {
         self.surface_gen = self.surface_gen.next();
         self.needs_snapshot = true;
         self.pending_present.clear();
+        self.last_target_stamped_frame_id = None;
         match &mut self.executor {
             Executor::Inline(p) => p.notify_surface_changed(self.surface_gen),
             #[cfg(not(target_arch = "wasm32"))]
@@ -503,6 +628,7 @@ impl PresentBridge {
         self.device_gen = self.device_gen.next();
         self.needs_snapshot = true;
         self.pending_present.clear();
+        self.last_target_stamped_frame_id = None;
         match &mut self.executor {
             Executor::Inline(p) => p.notify_device_lost(self.device_gen),
             #[cfg(not(target_arch = "wasm32"))]
@@ -512,9 +638,14 @@ impl PresentBridge {
         }
     }
 
-    /// Restores the non-retained base instance stream before `PaintKeep::keep_swap()` so sibling
-    /// non-retained subtrees keep exact byte-identical `PaintRec` instance ranges across frames.
-    pub(crate) fn begin_paint(&mut self, instances: &mut Vec<Instance>, marks: &mut Vec<u32>) {
+    /// Restores the non-retained base instance, mark, and overlay-hit streams before
+    /// `PaintKeep::keep_swap()` so sibling non-retained subtrees keep exact byte-identical ranges.
+    pub(crate) fn begin_paint(
+        &mut self,
+        instances: &mut Vec<Instance>,
+        marks: &mut Vec<u32>,
+        overlay_hits: &mut Vec<[f32; 4]>,
+    ) {
         self.open_capture = None;
         self.frame_captures.clear();
         self.drained_z_slots.clear();
@@ -524,6 +655,7 @@ impl PresentBridge {
             if let Some(base_marks) = self.base_marks.as_mut() {
                 core::mem::swap(marks, base_marks);
             }
+            core::mem::swap(overlay_hits, &mut self.base_overlay_hits);
             self.has_base_stream = false;
         }
     }
@@ -532,6 +664,20 @@ impl PresentBridge {
     #[inline]
     pub(crate) fn take_built_this_frame(&mut self) -> bool {
         core::mem::take(&mut self.built_this_frame)
+    }
+
+    /// Clears saved base stream when no eligible retained layers remain in the frame.
+    #[inline]
+    pub(crate) fn clear_base_stream(&mut self) {
+        self.has_base_stream = false;
+        self.base_instances.clear();
+        self.base_marks = None;
+        self.base_overlay_hits.clear();
+        self.base_surface_offsets.clear();
+        self.base_shader_offsets.clear();
+        self.base_mask_offsets.clear();
+        self.shifts.clear();
+        self.last_composited_frame_id = None;
     }
 
     /// Looks up a previously captured `RetainedLayerContent` for zero-copy `Arc<[Instance]>` reuse.
@@ -553,7 +699,7 @@ impl PresentBridge {
         *self.target_gens.entry(id).or_insert(TargetGeneration(1))
     }
 
-    fn bump_target_generation(&mut self, id: TargetId) {
+    pub(super) fn bump_target_generation(&mut self, id: TargetId) {
         let entry = self.target_gens.entry(id).or_insert(TargetGeneration(1));
         *entry = entry.next();
         if entry.0 == 0 {
@@ -561,7 +707,11 @@ impl PresentBridge {
         }
     }
 
-    fn layer_generation_for(&mut self, id: RetainedLayerId, bump: bool) -> TargetGeneration {
+    pub(super) fn layer_generation_for(
+        &mut self,
+        id: RetainedLayerId,
+        bump: bool,
+    ) -> TargetGeneration {
         let entry = self.layer_gens.entry(id).or_insert(TargetGeneration(1));
         if bump {
             *entry = entry.next();
@@ -574,13 +724,20 @@ impl PresentBridge {
 
     /// Switches executor cleanly between `Inline` and native `Threaded` when `prefer_threaded`
     /// changes across committed layers.
-    fn ensure_executor_mode(&mut self, want_threaded: bool) {
+    pub(super) fn ensure_executor_mode(&mut self, want_threaded: bool) {
         #[cfg(not(target_arch = "wasm32"))]
         if want_threaded != self.is_threaded() {
             self.rebuild_executor(want_threaded);
         }
         #[cfg(target_arch = "wasm32")]
         let _ = want_threaded;
+    }
+
+    /// Degrades a dead/disconnected `ThreadedPresenter` worker back onto a fresh `InlinePresenter`
+    /// so drained retained layer instances never render blank.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(super) fn fallback_to_inline_executor(&mut self) {
+        self.rebuild_executor(false);
     }
 
     #[cfg(not(target_arch = "wasm32"))]
@@ -593,11 +750,16 @@ impl PresentBridge {
             self.dpi_scale,
             prefer_threaded,
             self.epoch,
-            self.host_waker.clone(),
+            Arc::clone(&self.host_waker),
             Arc::clone(&self.wake_pending),
         );
+        #[cfg(test)]
+        if matches!(self.executor, Executor::Threaded(_)) {
+            self.threaded_spawn_count = self.threaded_spawn_count.saturating_add(1);
+        }
         self.needs_snapshot = true;
         self.last_composited_frame_id = None;
+        self.last_target_stamped_frame_id = None;
         self.pending_present.clear();
     }
 }
