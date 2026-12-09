@@ -505,18 +505,21 @@ impl View {
     fn build_root(self: &Rc<Self>, st: &DiffState, key: String, s: &dyn Any) -> El {
         let wrap = st.wraps();
         let split_unwrapped = !wrap && st.mode() == DiffMode::Split;
-        let scroll_path = if self.scroll_bar.is_some() {
-            format!("{key}/scroll-scroll-area/scroll")
+        let rows_parent = if self.whole {
+            Cow::Borrowed(key.as_str())
+        } else if self.scroll_bar.is_some() {
+            Cow::Owned(format!("{key}/scroll-scroll-area/scroll"))
         } else {
-            format!("{key}/scroll")
+            Cow::Owned(format!("{key}/scroll"))
         };
-        if !wrap && let Some(r) = rune::memo::layout(&scroll_path) {
+        if !self.whole && !wrap && let Some(r) = rune::memo::layout(&rows_parent) {
             st.set_viewport(r);
         }
         st.set_line_height(self.look.line_h());
         st.set_header_height(self.header_height);
+        st.set_sticky_enabled(!self.whole && self.sticky_headers);
         st.set_text_scale(self.look.scale);
-        st.set_view_scope(&key, &scroll_path);
+        st.set_view_scope(&key, &rows_parent);
         st.set_has_annotation(self.bind.has_annotation());
         let count = st.rows.len();
         let root_key = key.clone();
@@ -572,10 +575,7 @@ impl View {
         if let Some(ck) = st.cursor_key() {
             root = root.active_descendant(ck);
         }
-        if !self.whole
-            && self.sticky_headers
-            && let Some(f) = st.sticky()
-        {
+        if let Some(f) = st.sticky() {
             root = root.child(self.file_header(s, st, f, true).key("sticky").absolute(0.0, 0.0).w_full());
         }
         root
@@ -589,10 +589,11 @@ impl View {
     /// pane's horizontal overflow so `scroll_xy` drives synchronized horizontal scrolling.
     fn content_width(&self, st: &DiffState) -> f32 {
         let l = &self.look;
+        let files = st.only().map_or(0..st.files().len(), |f| f..f.saturating_add(1).min(st.files().len()));
         if st.mode() == DiffMode::Split {
             let w = st.view_width();
             let half_w = ((w - 1.0) / 2.0).max(0.0);
-            let overflow = (0..st.files().len())
+            let overflow = files
                 .map(|f| {
                     let line_w = st.file_code_width(f, l.font);
                     if line_w <= 0.0 {
@@ -606,7 +607,7 @@ impl View {
                 .fold(0.0f32, f32::max);
             return w + overflow;
         }
-        (0..st.files().len())
+        files
             .map(|f| {
                 let line_w = st.file_code_width(f, l.font);
                 if line_w <= 0.0 {

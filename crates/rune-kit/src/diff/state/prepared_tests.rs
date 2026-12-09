@@ -422,3 +422,289 @@ fn inline_source_backed_editing_remains_intact_with_shared_rc_storage() {
     assert_eq!(st.editing(), None);
     assert_eq!(st.files()[0].text(Side::New), Some("one\nTWO\nthree\n"));
 }
+
+#[test]
+fn whole_mode_registers_rows_scope_and_blocks_keys_in_annotations() {
+    struct App {
+        diff: DiffState,
+        whole: bool,
+        last_took: Option<bool>,
+    }
+    fn view(s: &App, cx: &mut rune::Cx<App>) -> rune::El {
+        cx.web_focus();
+        let k = Kit::neutral(true);
+        let dv = DiffView::new(|a: &App| &a.diff, |a: &mut App| &mut a.diff)
+            .whole(s.whole)
+            .scroll_bar(true)
+            .annotation(|_, a| {
+                if a.id == "c1" {
+                    el().key("whole-note-btn").size(120.0, 24.0).focusable(true).tab_always(true)
+                } else {
+                    el()
+                }
+            })
+            .build(s, &k);
+        col()
+            .key("stop")
+            .w_full()
+            .h_full()
+            .focusable(true)
+            .on_key(|a: &mut App, ev: &rune::KeyEvent, tx: &mut rune::Tx| {
+                let took = a.diff.key(ev, tx);
+                a.last_took = Some(took);
+                took
+            })
+            .child(dv)
+    }
+
+    let mut diff = DiffState::new(vec![
+        FileDiff::from_texts("a.rs", "old a\n", "new a\n"),
+        FileDiff::from_texts("b.rs", "old b\n", "new b\n"),
+    ]);
+    let at = LineRef::new(Side::New, 1);
+    let sel = LineRange::line(0, at);
+    diff.set_annotations(vec![Annotation::new(0, at, "c1")]);
+    diff.set_selection(Some(sel));
+
+    let mut rt = Runtime::new(App { diff, whole: true, last_took: None }, view, (640.0, 360.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.state.diff.view_scope.borrow().root, "diff");
+    assert_eq!(rt.state.diff.view_scope.borrow().rows, "diff/rows");
+
+    rt.update(|_, tx| tx.focus("whole-note-btn", true));
+    for _ in 0..4 {
+        rt.frame(1.0 / 60.0);
+    }
+    for ev in [
+        rune::KeyEvent { key: rune::Key::Text("]".into()), mods: rune::Mods::default() },
+        rune::KeyEvent { key: rune::Key::Text("j".into()), mods: rune::Mods::default() },
+        rune::KeyEvent { key: rune::Key::Escape, mods: rune::Mods::default() },
+    ] {
+        rt.state.last_took = None;
+        rt.key(ev);
+        rt.frame(1.0 / 60.0);
+        assert_eq!(rt.state.last_took, Some(false), "whole(true) must detect annotation focus and ignore nav/Escape");
+    }
+    assert_eq!(rt.state.diff.visible_file(), 0);
+    assert_eq!(rt.state.diff.nav, None);
+    assert_eq!(rt.state.diff.selection(), Some(sel));
+
+    // Switching back to scrolled mode updates view_scope.rows to the scroll container's rows path.
+    rt.update(|s, _| s.whole = false);
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.state.diff.view_scope.borrow().rows, "diff/scroll-scroll-area/scroll/rows");
+}
+
+#[test]
+fn sticky_headers_disabled_suppresses_sticky_redraws_and_header_clearance() {
+    struct App {
+        diff: DiffState,
+        sticky: bool,
+        whole: bool,
+    }
+    let mut rt = Runtime::new(
+        App { diff: DiffState::new(two_hunk_patch()), sticky: false, whole: false },
+        |s: &App, _| {
+            let k = Kit::neutral(true);
+            col().w_full().h_full().child(
+                DiffView::new(|a: &App| &a.diff, |a: &mut App| &mut a.diff)
+                    .sticky_headers(s.sticky)
+                    .whole(s.whole)
+                    .build(s, &k),
+            )
+        },
+        (500.0, 260.0),
+        Env::new(true, 1.0),
+    );
+    rt.frame(0.0);
+    rt.frame(1.0 / 60.0);
+
+    // Attach full text so line 26 has plenty of lines above it when revealed.
+    let full = (1..=80)
+        .map(|i| {
+            if i == 26 {
+                "changed 26\n".into()
+            } else if i == 71 {
+                "changed 71\n".into()
+            } else {
+                format!("old {i}\n")
+            }
+        })
+        .collect::<String>();
+    rt.update(|s, tx| {
+        assert!(s.diff.attach_file_text(0, full));
+        s.diff.set_gaps_expanded(true);
+        s.diff.scroll_to_line(0, LineRef::new(Side::New, 26), tx);
+    });
+    for _ in 0..30 {
+        rt.frame(1.0 / 60.0);
+    }
+
+    assert_eq!(rt.state.diff.sticky(), None);
+    assert_eq!(rt.state.diff.sticky_file(), None);
+    assert!(rt.find("diff/sticky").is_none());
+    let find_el = |rt: &Runtime<App>, path: &str| {
+        rt.elements().into_iter().find(|e| (e.path == path || e.path.ends_with(&format!("/{path}"))) && !e.exiting)
+    };
+    let line_26 = find_el(&rt, "diff/scroll/rows/df0.n26").expect("line 26 mounted");
+    assert!(line_26.rect[1].abs() < 1.0, "sticky_headers(false) reveals target at top, got y={}", line_26.rect[1]);
+    let vis_start = rt.state.diff.visible_rows().start as u32;
+    assert!(vis_start > 0);
+    assert_eq!(rt.state.diff.row_below_header(), Some(vis_start));
+    // Visible-row updates never report sticky changes when sticky headers are off.
+    assert!(!rt.state.diff.set_visible_rows(0..10).1);
+    assert!(!rt.state.diff.set_visible_rows(10..20).1);
+
+    // Re-enabling sticky headers restores sticky(), header clearance, and sticky header element.
+    rt.update(|s, _| s.sticky = true);
+    rt.frame(1.0 / 60.0);
+    rt.update(|s, tx| s.diff.scroll_to_line(0, LineRef::new(Side::New, 26), tx));
+    for _ in 0..30 {
+        rt.frame(1.0 / 60.0);
+    }
+    assert_eq!(rt.state.diff.sticky(), Some(0));
+    assert_eq!(rt.state.diff.sticky_file(), Some(0));
+    assert!(rt.find("diff/sticky").is_some());
+    let line_26_sticky = find_el(&rt, "diff/scroll/rows/df0.n26").expect("line 26 mounted with sticky");
+    assert!(
+        line_26_sticky.rect[1] >= 44.0,
+        "sticky_headers(true) clears default 44 pt header, got y={}",
+        line_26_sticky.rect[1]
+    );
+    assert!(rt.state.diff.row_below_header().unwrap() > rt.state.diff.visible_rows().start as u32);
+
+    // whole(true) also disables sticky_enabled even when sticky_headers(true).
+    rt.update(|s, _| s.whole = true);
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.state.diff.sticky(), None);
+    assert_eq!(rt.state.diff.sticky_file(), None);
+}
+
+#[test]
+fn show_only_isolates_next_file_scroll_to_line_and_content_width() {
+    let narrow = FileDiff::from_texts("narrow.rs", "let x = 1;\n", "let x = 2;\n");
+    let wide_old = format!("let wide = \"{}\";\n{}", "a".repeat(240), numbered(40));
+    let wide_new = format!("let wide = \"{}\";\n{}", "b".repeat(240), numbered(40));
+    let wide = FileDiff::from_texts("wide.rs", &wide_old, &wide_new);
+
+    struct App {
+        diff: DiffState,
+        next_fwd: Option<bool>,
+        next_bwd: Option<bool>,
+    }
+    for mode in [DiffMode::Unified, DiffMode::Split] {
+        let mut diff = DiffState::new(vec![narrow.clone(), wide.clone()]);
+        diff.set_mode(mode);
+        diff.set_collapsed(1, true);
+        diff.show_only(Some(0));
+
+        let mut rt = Runtime::new(
+            App { diff, next_fwd: None, next_bwd: None },
+            |s: &App, _| {
+                let k = Kit::neutral(true);
+                col().w_full().h_full().child(DiffView::new(|a: &App| &a.diff, |a: &mut App| &mut a.diff).build(s, &k))
+            },
+            (480.0, 320.0),
+            Env::new(true, 1.0),
+        );
+        rt.frame(0.0);
+        rt.frame(1.0 / 60.0);
+
+        let find_el = |rt: &Runtime<App>, path: &str| {
+            rt.elements().into_iter().find(|e| (e.path == path || e.path.ends_with(&format!("/{path}"))) && !e.exiting)
+        };
+        // content_width ignores the hidden wide file when show_only(Some(0)) is active.
+        let rows_narrow = find_el(&rt, "diff/scroll/rows").expect("rows mounted");
+        assert!(
+            rows_narrow.rect[2] <= 481.0,
+            "mode={mode:?}: show_only(Some(0)) width should not include hidden wide file, got {}",
+            rows_narrow.rect[2]
+        );
+
+        // next_file returns false in both directions while show_only is active.
+        rt.update(|s, tx| {
+            s.next_fwd = Some(s.diff.next_file(true, tx));
+            s.next_bwd = Some(s.diff.next_file(false, tx));
+        });
+        assert_eq!(rt.state.next_fwd, Some(false));
+        assert_eq!(rt.state.next_bwd, Some(false));
+        assert_eq!(rt.state.diff.visible_file(), 0);
+
+        // scroll_to_line on a hidden file is a strict no-op (does not uncollapse, expand, or rebuild).
+        let rev_before = rt.state.diff.rev();
+        let rows_before = rt.state.diff.row_count();
+        rt.update(|s, tx| s.diff.scroll_to_line(1, LineRef::new(Side::New, 35), tx));
+        assert!(rt.state.diff.collapsed(1), "hidden file stays collapsed");
+        assert_eq!(rt.state.diff.rev(), rev_before);
+        assert_eq!(rt.state.diff.row_count(), rows_before);
+        assert_eq!(rt.state.diff.visible_file(), 0);
+        assert_eq!(rt.state.diff.nav, None);
+
+        // scroll_to_line on the active file still works.
+        rt.update(|s, tx| s.diff.scroll_to_line(0, LineRef::new(Side::New, 1), tx));
+        assert!(rt.state.diff.nav.is_some());
+
+        // Switching to show_only(Some(1)) measures the wide file and widens the rows container.
+        rt.update(|s, _| {
+            s.diff.set_collapsed(1, false);
+            s.diff.show_only(Some(1));
+        });
+        rt.frame(1.0 / 60.0);
+        rt.frame(1.0 / 60.0);
+        let rows_wide = find_el(&rt, "diff/scroll/rows").expect("wide rows mounted");
+        assert!(
+            rows_wide.rect[2] > rows_narrow.rect[2] + 150.0,
+            "mode={mode:?}: show_only(Some(1)) should measure active wide file, narrow={}, wide={}",
+            rows_narrow.rect[2],
+            rows_wide.rect[2]
+        );
+    }
+}
+
+#[test]
+fn adopt_prepared_reusing_merges_both_discarded_vectors_and_short_circuits_ptr_eq() {
+    // 1. State solely owns old files while prepared matches an external shared Rc:
+    //    BOTH discarded_prepared and discarded_old are merged and returned for off-UI drop.
+    let mut state = DiffState::new(vec![FileDiff::from_texts("old_only.rs", "a\n", "b\n")]);
+    let shared: SharedFileDiffs = Rc::new(vec![
+        FileDiff::from_texts("shared_a.rs", "1\n", "2\n"),
+        FileDiff::from_texts("shared_b.rs", "3\n", "4\n"),
+    ]);
+    let shared_ptr = Rc::as_ptr(&shared) as usize;
+    let prepared = PreparedDiff::new(vec![
+        FileDiff::from_texts("shared_a.rs", "1\n", "2\n"),
+        FileDiff::from_texts("shared_b.rs", "3\n", "4\n"),
+    ]);
+
+    let discarded =
+        state.adopt_prepared_reusing(prepared, Some(&shared)).expect("both discarded vectors returned together");
+    assert_eq!(state.files_ptr(), shared_ptr);
+    assert_eq!(Rc::strong_count(&shared), 2);
+    let paths: Vec<&str> = discarded.iter().map(FileDiff::path).collect();
+    assert_eq!(paths, vec!["shared_a.rs", "shared_b.rs", "old_only.rs"]);
+
+    // 2. When shared is Rc::ptr_eq to self.files and differs from prepared, the fallback skips
+    //    re-comparing self.files and installs prepared without dropping the shared Rc.
+    let same_rc = state.shared_files();
+    assert!(Rc::ptr_eq(&same_rc, &shared));
+    let fresh = PreparedDiff::new(vec![FileDiff::from_texts("fresh.rs", "x\n", "y\n")]);
+    assert!(state.adopt_prepared_reusing(fresh, Some(&same_rc)).is_none());
+    assert_eq!(state.files()[0].path(), "fresh.rs");
+    assert_ne!(state.files_ptr(), shared_ptr);
+
+    // 3. When shared differs from prepared and is NOT ptr_eq to self.files, self.files is still reused.
+    let fresh_ptr = state.files_ptr();
+    let dup_fresh = PreparedDiff::new(vec![FileDiff::from_texts("fresh.rs", "x\n", "y\n")]);
+    let dup = state.adopt_prepared_reusing(dup_fresh, Some(&shared)).expect("duplicate prepared returned");
+    assert_eq!(state.files_ptr(), fresh_ptr);
+    assert_eq!(dup.len(), 1);
+    assert_eq!(dup[0].path(), "fresh.rs");
+
+    // 4. Adopting an empty PreparedDiff returns sole-owned old files and installs empty shared storage.
+    let old_fresh =
+        state.adopt_prepared_reusing(PreparedDiff::new(Vec::new()), Some(&shared)).expect("sole old files returned");
+    assert_eq!(old_fresh.len(), 1);
+    assert_eq!(old_fresh[0].path(), "fresh.rs");
+    assert!(state.files().is_empty());
+}
