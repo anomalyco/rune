@@ -3,7 +3,7 @@
 use super::control::{Control, Shared};
 use super::phases::{Event, step};
 use super::MediaRequest;
-use super::source::MediaSource;
+use super::source::{MediaSource, MediaStream};
 use super::{BACKEND, HEADLESS, WakerSlot, backend, headless_clock, playback_enabled};
 use crate::lock::lock;
 use crate::native_surface::NativeSurface;
@@ -95,11 +95,39 @@ impl Player {
     pub fn url(url: impl Into<String>) -> Self {
         Self::new(MediaSource::Url(url.into()))
     }
+    /// A video from an in-memory byte stream ([MediaStream]), muted. The container plays from
+    /// its bytes directly, with no temporary file. See [`Player::audio_stream`] for sound.
+    ///
+    /// ```no_run
+    /// use rune_media::{MediaStream, Player};
+    /// use std::sync::Arc;
+    ///
+    /// let bytes: Arc<[u8]> = Arc::from(std::fs::read("clip.mp4").unwrap());
+    /// let clip = Player::stream(MediaStream::from_bytes(bytes, "video/mp4", "mp4"));
+    /// clip.play();
+    /// ```
+    pub fn stream(stream: impl Into<MediaStream>) -> Self {
+        Self::new(MediaSource::Stream(stream.into()))
+    }
     /// An audio clip (mp3, m4a/AAC, wav, aiff, flac; Ogg Vorbis, Ogg Opus and WebM Opus with
     /// the default `ogg-audio` feature) from a path or URL, unmuted. It plays without any
     /// element, draws nothing and pulls no frames.
     pub fn audio(source: impl Into<MediaSource>) -> Self {
         Self::create(source.into(), Kind::Audio, Vec::new())
+    }
+    /// An in-memory audio clip from a byte stream ([MediaStream]), unmuted, playing without an
+    /// element like [`Player::audio`] and with no temporary file.
+    ///
+    /// ```no_run
+    /// use rune_media::{MediaStream, Player};
+    /// use std::sync::Arc;
+    ///
+    /// let bytes: Arc<[u8]> = Arc::from(std::fs::read("sound.wav").unwrap());
+    /// let clip = Player::audio_stream(MediaStream::from_bytes(bytes, "audio/wav", "wav"));
+    /// clip.play();
+    /// ```
+    pub fn audio_stream(stream: impl Into<MediaStream>) -> Self {
+        Self::create(MediaSource::Stream(stream.into()), Kind::Audio, Vec::new())
     }
     /// A URL to open with request headers: `Player::request(url).header(name, value).audio()`
     /// (or `.video()`). See [`MediaRequest`](super::MediaRequest).

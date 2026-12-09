@@ -3,6 +3,7 @@
 
 #![allow(unsafe_code)]
 
+use super::stream::{self, StreamAsset, StreamHandle};
 use super::{Decoded, Native};
 use crate::native_surface::{ByteFrame, ColorInfo, Format, Orient};
 #[cfg(feature = "ogg-audio")]
@@ -28,6 +29,7 @@ use rune_image::ColorGamut;
 pub(in crate::video) fn extension(source: &MediaSource) -> Option<String> {
     let name = match source {
         MediaSource::File(path) => path.file_name()?.to_string_lossy().into_owned(),
+        MediaSource::Stream(stream) => return Some(stream.ext().to_owned()).filter(|ext| !ext.is_empty()),
         MediaSource::Url(url) => {
             let path = url.split(['?', '#']).next().unwrap_or_default();
             // The last segment of the path, never the host.
@@ -66,6 +68,9 @@ fn url(source: &MediaSource) -> Result<Retained<NSURL>, String> {
             let path = std::path::absolute(path).unwrap_or_else(|_| path.clone());
             Ok(NSURL::fileURLWithPath(&NSString::from_str(&path.to_string_lossy())))
         }
+        MediaSource::Stream(stream) => {
+            Err(format!("in-memory {} media is opened by its stream loader", stream.ext()))
+        }
         MediaSource::Url(url) => {
             let parsed = NSURL::URLWithString(&NSString::from_str(url)).ok_or_else(|| format!("invalid URL: {url}"))?;
             if parsed.isFileURL()
@@ -103,14 +108,17 @@ fn local_asset(url: &NSURL) -> Retained<AVURLAsset> {
     unsafe { AVURLAsset::URLAssetWithURL_options(url, Some(&options)) }
 }
 
-pub(super) fn asset(source: &MediaSource, headers: &[(String, String)]) -> Result<Retained<AVURLAsset>, String> {
+pub(super) fn asset(source: &MediaSource, headers: &[(String, String)]) -> Result<StreamAsset, String> {
+    if let MediaSource::Stream(stream) = source {
+        return stream::open(stream);
+    }
     let url = url(source)?;
     if matches!(source, MediaSource::File(_)) || url.isFileURL() {
-        return Ok(local_asset(&url));
+        return Ok(StreamAsset::plain(local_asset(&url)));
     }
     if headers.is_empty() {
         // SAFETY: `url` is a live `NSURL` and `URLAssetWithURL_options` accepts `None` for options.
-        return Ok(unsafe { AVURLAsset::URLAssetWithURL_options(&url, None) });
+        return Ok(StreamAsset::plain(unsafe { AVURLAsset::URLAssetWithURL_options(&url, None) }));
     }
     let names: Vec<_> = headers.iter().map(|(name, _)| NSString::from_str(name)).collect();
     let values: Vec<_> = headers.iter().map(|(_, value)| NSString::from_str(value)).collect();
@@ -120,14 +128,14 @@ pub(super) fn asset(source: &MediaSource, headers: &[(String, String)]) -> Resul
     let fields: &AnyObject = &fields;
     let options = NSDictionary::<NSString, AnyObject>::from_slices(&[&*key], &[fields]);
     // SAFETY: `url` is a live `NSURL` and `options` is a live `NSDictionary` of HTTP header fields.
-    Ok(unsafe { AVURLAsset::URLAssetWithURL_options(&url, Some(&options)) })
+    Ok(StreamAsset::plain(unsafe { AVURLAsset::URLAssetWithURL_options(&url, Some(&options)) }))
 }
 
 /// Opens a clip and reads its facts, blocking. Audio AVFoundation can't read plays from a WAV
 /// decoded from it: up front for a foreign extension, or when its own asset has no audio track
 /// and its bytes are Ogg or WebM.
-pub(super) fn open(source: &MediaSource, headers: &[(String, String)], kind: Kind, decoded: &Decoded) -> Result<(Retained<AVURLAsset>, Meta), String> {
-    let opened = |asset: Retained<AVURLAsset>| meta(&asset, kind).map(|meta| (asset, meta));
+pub(super) fn open(source: &MediaSource, headers: &[(String, String)], kind: Kind, decoded: &Decoded) -> Result<(StreamAsset, Meta), String> {
+    let opened = |asset: StreamAsset| meta(&asset, kind).map(|meta| (asset, meta));
     #[cfg(feature = "ogg-audio")]
     {
         let wav = |wav: &foreign::Wav| opened(asset(&MediaSource::File(wav.path().into()), &[])?);
@@ -166,13 +174,13 @@ pub(super) fn is_local(source: &MediaSource, decoded: &Decoded) -> bool {
     #[cfg(not(feature = "ogg-audio"))]
     let Decoded = decoded;
     match source {
-        MediaSource::File(_) => true,
+        MediaSource::File(_) | MediaSource::Stream(_) => true,
         MediaSource::Url(url) => url.len() >= 5 && url[..5].eq_ignore_ascii_case("file:"),
     }
 }
 
 /// The asset a player opens: the decoded WAV once there is one.
-pub(super) fn player_asset(source: &MediaSource, headers: &[(String, String)], decoded: &Decoded) -> Result<Retained<AVURLAsset>, String> {
+pub(super) fn player_asset(source: &MediaSource, headers: &[(String, String)], decoded: &Decoded) -> Result<StreamAsset, String> {
     #[cfg(feature = "ogg-audio")]
     if let Some(Ok(Some(wav))) = decoded.get() {
         return asset(&MediaSource::File(wav.path().into()), &[]);
@@ -202,8 +210,10 @@ fn decode_foreign(source: &MediaSource, headers: &[(String, String)], sniff: boo
 #[allow(deprecated)] // NSURLConnection's synchronous load is what a worker or headless run wants.
 fn fetch(source: &MediaSource, headers: &[(String, String)]) -> Result<Vec<u8>, String> {
     use objc2_foundation::{NSHTTPURLResponse, NSMutableURLRequest, NSURLConnection};
-    if let MediaSource::File(path) = source {
-        return std::fs::read(path).map_err(|e| format!("can't read {}: {e}", path.display()));
+    match source {
+        MediaSource::File(path) => return std::fs::read(path).map_err(|e| format!("can't read {}: {e}", path.display())),
+        MediaSource::Stream(stream) => return stream.read_to_end().map_err(|e| format!("can't read the media stream: {e}")),
+        MediaSource::Url(_) => {}
     }
     let request = NSMutableURLRequest::requestWithURL(&*url(source)?);
     for (name, value) in headers {
@@ -406,17 +416,19 @@ pub(super) fn bgra(image: &CGImage) -> Result<ByteFrame, String> {
 }
 
 pub(in crate::video) fn probe(native: &mut Native, source: &MediaSource, headers: &[(String, String)], kind: Kind) -> Result<Meta, String> {
-    let (asset, meta) = open(source, headers, kind, &native.decoded)?;
+    let (mut asset, meta) = open(source, headers, kind, &native.decoded)?;
     if kind == Kind::Video {
         native.generator = Some(generator(&asset, None));
+        native._stream = asset.take_handle();
     }
     Ok(meta)
 }
 
 pub(in crate::video) fn decode(native: &mut Native, source: &MediaSource, headers: &[(String, String)], at: f64) -> Result<(ByteFrame, f64), String> {
     if native.generator.is_none() {
-        let asset = asset(source, headers)?;
+        let mut asset = asset(source, headers)?;
         native.generator = Some(generator(&asset, None));
+        native._stream = asset.take_handle();
     }
     image(native.generator.as_ref().unwrap(), at)
 }
@@ -438,6 +450,8 @@ pub(in crate::video) struct ThumbnailDecoder {
     generator: Retained<AVAssetImageGenerator>,
     duration: f64,
     frame_duration: Option<f64>,
+    /// Keeps an in-memory stream's loader delegate alive for every decode of the batch.
+    _stream: Option<StreamHandle>,
 }
 
 /// Opens `source` once on the current worker thread for off-main-thread thumbnail extraction.
@@ -451,7 +465,7 @@ pub(in crate::video) fn open_thumbnails(
         return Err(err);
     }
     autoreleasepool(|_| {
-        let av_asset = asset(source, headers)?;
+        let mut av_asset = asset(source, headers)?;
         let info = meta(&av_asset, Kind::Video)?;
         // SAFETY: `av_asset` is a live `AVURLAsset` owned on this worker thread.
         let generator = unsafe { AVAssetImageGenerator::assetImageGeneratorWithAsset(&av_asset) };
@@ -476,7 +490,8 @@ pub(in crate::video) fn open_thumbnails(
                 generator.setMaximumSize(CGSize::new(max, max));
             }
         }
-        Ok(ThumbnailDecoder { generator, duration: info.duration, frame_duration: info.frame })
+        let stream = av_asset.take_handle();
+        Ok(ThumbnailDecoder { generator, duration: info.duration, frame_duration: info.frame, _stream: stream })
     })
 }
 

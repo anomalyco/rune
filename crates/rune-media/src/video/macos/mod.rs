@@ -8,6 +8,7 @@ mod pip_state;
 mod playback;
 mod port;
 mod probe;
+mod stream;
 
 #[cfg(test)]
 pub(super) use asset::extension;
@@ -51,6 +52,8 @@ const AUDIO_TICK: Duration = Duration::from_millis(50);
 pub(crate) struct Native {
     /// Headless decodes reuse one generator.
     pub(super) generator: Option<Retained<AVAssetImageGenerator>>,
+    /// Keeps an in-memory stream's loader delegate alive while its generator decodes.
+    pub(super) _stream: Option<stream::StreamHandle>,
     pub(super) player: Option<Player>,
     pub(super) posters: Arc<Mutex<Posters>>,
     pub(super) decoded: Decoded,
@@ -128,6 +131,8 @@ pub(super) struct Objects {
     pub(super) end_observer: Option<Retained<objc2::runtime::AnyObject>>,
     /// Set when `item` posts `AVPlayerItemDidPlayToEndTimeNotification`; cleared on seek/start.
     pub(super) ended: Arc<AtomicBool>,
+    /// Keeps an in-memory stream's loader delegate alive while the item can still load.
+    pub(super) _stream: Option<stream::StreamHandle>,
     pip: Option<pip::PipController>,
 }
 
