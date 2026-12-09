@@ -24,7 +24,9 @@ impl Layers {
                     return Some(backdrop_blur::LayerStep::Skip { end: l.end });
                 }
                 let grow = shader_consts::GROW_FLAT;
-                let raw = [rect[0] - grow, rect[1] - grow, rect[0] + rect[2] + grow, rect[1] + rect[3] + grow];
+                let rx = l.motion_blur_reach[0];
+                let ry = l.motion_blur_reach[1];
+                let raw = [rect[0] - grow - rx, rect[1] - grow - ry, rect[0] + rect[2] + grow + rx, rect[1] + rect[3] + grow + ry];
                 let turned = match l.turn {
                     Some(lt) => lt.forward_bounds(raw),
                     None => raw,
@@ -200,7 +202,9 @@ impl Renderer {
                 } else {
                     BlendMode::from(self.layer_blend(target))
                 };
-                if let Some(mask_idx) = l.mask {
+                if let Some(mb_idx) = l.motion_blur {
+                    self.draw_motion_blur_layer(pass, format, blend_mode, t, mb_idx);
+                } else if let Some(mask_idx) = l.mask {
                     self.draw_masked_layer(pass, format, blend_mode, t, mask_idx);
                 } else if matches!(l.turn, Some(LayerTransform::Affine(_) | LayerTransform::Perspective(_))) {
                     if let Some(pipeline) = self.layers.affine.as_ref().and_then(|a| a.get(format, blend_mode)) {
@@ -279,7 +283,7 @@ impl Renderer {
             if l.planned == Planned::Hidden || l.blend_mode.is_normal() {
                 continue;
             }
-            if l.mask.is_some() || matches!(l.turn, Some(LayerTransform::Affine(_) | LayerTransform::Perspective(_))) {
+            if l.mask.is_some() || l.motion_blur.is_some() || matches!(l.turn, Some(LayerTransform::Affine(_) | LayerTransform::Perspective(_))) {
                 continue;
             }
             if !modes.contains(&l.blend_mode) {

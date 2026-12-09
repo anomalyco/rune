@@ -338,6 +338,8 @@ pub struct VisualCold {
     pub(crate) affine: Option<Box<SubtreeTransform>>,
     /// Cold linear-gradient alpha mask over the subtree (`El::mask_linear`, `mask_fade_x`, `mask_fade_y`).
     pub(crate) mask: Option<Box<LinearMask>>,
+    /// Cold shutter motion-blur configuration (`El::motion_blur`, `live_motion_blur`).
+    pub(crate) motion_blur: Option<Box<crate::el::motion::MotionBlur>>,
     /// App-defined tag a compositor reads per instance (`Runtime::marks`); 0 inherits the parent's.
     pub mark: u32,
     /// `El::mirror_in_rtl`: its icon flips left to right in a right-to-left element.
@@ -448,6 +450,7 @@ impl Empty for VisualCold {
         slant: 0.0,
         affine: None,
         mask: None,
+        motion_blur: None,
         mark: 0,
         mirror_rtl: false,
         paint_order: 0,

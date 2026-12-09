@@ -239,6 +239,9 @@ impl RuntimeCore {
         let has_linear_mask = !skip_paint && paint_visible_alpha && w > 0.0 && h > 0.0
             && n.vis.cold.get().is_some_and(|vc| vc.mask.is_some());
         let has_blend_mode = !n.vis.blend_mode().is_normal() && visible && effective_opacity > 0.001;
+        let has_motion_blur = !skip_paint && paint_visible_alpha && w > 0.0 && h > 0.0 && !self.reduced_motion
+            && (n.vis.cold.get().is_some_and(|vc| vc.motion_blur.is_some())
+                || n.cold.get().is_some_and(|c| c.live.iter().any(|b| matches!(b.property, crate::live::Property::MotionBlur | crate::live::Property::MotionBlurAffine))));
         let has_continuous = continuous
             && (radii.iter().any(|&v| v > 0.0)
                 || own_round.is_some_and(|(_, cr)| cr.iter().any(|&v| v != 0.0)))
@@ -269,6 +272,9 @@ impl RuntimeCore {
             }
             if has_linear_mask {
                 rec.warn("mask_linear", key);
+            }
+            if has_motion_blur {
+                rec.warn("motion_blur", key);
             }
             if p.blur > 0.0 && visible && effective_opacity > 0.001 {
                 rec.warn("layer_blur", key);

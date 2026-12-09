@@ -470,6 +470,8 @@ impl Node {
                     && !matches!(
                         b.property,
                         crate::live::Property::Blur
+                            | crate::live::Property::MotionBlur
+                            | crate::live::Property::MotionBlurAffine
                             | crate::live::Property::Trim
                             | crate::live::Property::RangeValue
                             | crate::live::Property::IconProgress
