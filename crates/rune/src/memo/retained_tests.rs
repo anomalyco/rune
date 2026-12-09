@@ -562,7 +562,7 @@ fn mount_loop_view(s: &MountLoopState, _: &mut Cx<MountLoopState>) -> El {
     if s.mounted {
         root = root.child(
             s.region
-                .view("ephemeral", |_, _| {
+                .view("ephemeral", |_: &MountLoopState, _| {
                     el().key("leaf")
                         .size(100.0, 20.0)
                         .fill(Color::WHITE)

@@ -330,7 +330,7 @@ fn drop_of_replaced_and_discarded_values_runs_without_active_borrow() {
         }
     }
 
-    let sel = Selector::new();
+    let sel: Selector<ReenterOnDrop> = Selector::new();
     let hits = Rc::new(Cell::new(0usize));
 
     let s1 = sel.clone();
