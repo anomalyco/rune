@@ -12,6 +12,15 @@ pub(in crate::window) use keys::window_key_fallback;
 #[cfg(test)]
 pub(in crate::window) use keys::{is_windows_close_chord, resolve_window_key_fallback};
 mod pointer;
+#[cfg(test)]
+#[path = "ime_tests.rs"]
+mod ime_tests;
+
+/// Whether `handle_window_event` defers `note_input_now`, `timer_frame.no_longer_quiet`, and
+/// `loop_frame.touched` until the event's handler confirms a redraw is needed.
+pub(in crate::window) fn defers_input_wake(event: &WindowEvent) -> bool {
+    matches!(event, WindowEvent::CursorMoved { .. } | WindowEvent::Ime(_))
+}
 
 impl Host {
     pub(in crate::window) fn handle_window_event(&mut self, event_loop: &ActiveEventLoop, id: WindowId, event: WindowEvent) {
@@ -42,9 +51,10 @@ impl Host {
             }
             return;
         }
-        // Defer `CursorMoved` until `on_cursor_moved` knows whether the move requests a redraw so
-        // no-op mouse motion does not inflate `input_to_frame` or lift ambient frame caps.
-        if !matches!(event, WindowEvent::CursorMoved { .. }) && crate::input::time::current().is_some() {
+        // Defer `CursorMoved` and `Ime` until their handlers know whether the event requests a
+        // redraw so no-op motion or idle IME repeats do not inflate `input_to_frame` or lift
+        // ambient frame caps.
+        if !defers_input_wake(&event) && crate::input::time::current().is_some() {
             self.note_input_now();
         }
         self.a11y_window_event(&event);
@@ -56,7 +66,7 @@ impl Host {
             WindowEvent::Focused(true) | WindowEvent::Moved(_) | WindowEvent::Resized(_) | WindowEvent::ScaleFactorChanged { .. } => self.look_stale(),
             _ => {}
         }
-        if !matches!(event, WindowEvent::RedrawRequested | WindowEvent::CursorMoved { .. }) && let Some(w) = &mut self.win {
+        if !matches!(event, WindowEvent::RedrawRequested) && !defers_input_wake(&event) && let Some(w) = &mut self.win {
             w.timer_frame.no_longer_quiet();
             w.loop_frame.touched();
         }
@@ -246,7 +256,7 @@ impl Host {
             self.ime.reset_dead_key();
         }
         if outcome.redraw {
-            if matches!(event, WindowEvent::CursorMoved { .. }) && crate::input::time::current().is_some() {
+            if defers_input_wake(event) && crate::input::time::current().is_some() {
                 self.note_input_now();
             }
             if let Some(l) = self.win.as_mut() {

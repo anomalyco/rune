@@ -27,6 +27,20 @@ pub(in crate::window) fn resolve_window_key_fallback(
     None
 }
 
+/// Marks `timer_frame` non-quiet and `loop_frame` touched when `outcome.redraw` is true.
+/// Leaves both untouched on idle no-op IME repeats.
+pub(super) fn note_ime_pacing(
+    timer_frame: &mut crate::window::surface::TimerFrame,
+    loop_frame: &mut crate::window::surface::LoopFrame,
+    outcome: host_events::ImeOutcome,
+) -> bool {
+    if outcome.redraw {
+        timer_frame.no_longer_quiet();
+        loop_frame.touched();
+    }
+    outcome.redraw
+}
+
 /// Resolves the platform window-level keyboard fallback for `window` on the current OS.
 pub(in crate::window) fn window_key_fallback(
     logical: Option<&crate::KeyEvent>,
@@ -155,8 +169,9 @@ impl Host {
         );
         if pressed { crate::marks::input_arrived(true); }
         if pressed && let Some(text) = crate::platform::ime::take_direct_commit(&l.window) {
-            host_events::ime(app.rt_mut(), &l.window, &mut self.ime, winit::event::Ime::Commit(text));
-            if !self.dispatch_immediate_keyboard(event_loop) {
+            let has_on_ime = app.has_on_ime();
+            let outcome = host_events::ime(app.rt_mut(), has_on_ime, &l.window, &mut self.ime, winit::event::Ime::Commit(text));
+            if outcome.redraw && !self.dispatch_immediate_keyboard(event_loop) {
                 self.reset_frame_hold();
                 if let Some(l) = &self.win { l.request_redraw(); }
             }
@@ -200,7 +215,17 @@ impl Host {
         let Some(l) = self.win.as_mut() else { return };
         let app = &mut *self.app;
         let is_commit = matches!(ime, winit::event::Ime::Commit(_));
-        host_events::ime(app.rt_mut(), &l.window, &mut self.ime, ime);
+        let has_on_ime = app.has_on_ime();
+        let outcome = host_events::ime(app.rt_mut(), has_on_ime, &l.window, &mut self.ime, ime);
+        if !note_ime_pacing(&mut l.timer_frame, &mut l.loop_frame, outcome) {
+            if outcome.sync_area && !self.ime_waits && l.window.has_focus() {
+                host_events::sync_ime(&l.window, app.rt_mut(), &mut self.ime, true);
+            }
+            return;
+        }
+        if crate::input::time::current().is_some() {
+            self.note_input_now();
+        }
         if !(is_commit && self.dispatch_immediate_keyboard(event_loop)) {
             self.reset_frame_hold();
             if let Some(l) = &self.win { l.request_redraw(); }

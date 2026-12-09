@@ -379,7 +379,7 @@ impl RuntimeCore {
 
     /// Whether an IME composition is currently open in `App::on_ime` or the focused `text_input`
     /// after accounting for any IME actions already queued ahead of this event in the same turn.
-    fn has_active_or_queued_ime_composition(&self) -> bool {
+    pub(crate) fn has_active_or_queued_ime_composition(&self) -> bool {
         let mut active = self.edit.app_ime_composing()
             || self.focused_input().is_some_and(|i| i.edit.is_composing());
         for action in self.frame.queue.iter() {
