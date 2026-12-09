@@ -165,6 +165,15 @@ impl RetainedRegistry {
             .is_some_and(|hub| hub.current_generation() == generation)
     }
 
+    /// Whether `token` targets a live mount currently owned by this window.
+    #[inline]
+    pub(crate) fn owns_token(&self, token: &super::RegionToken) -> bool {
+        let Some(key) = token.key() else {
+            return false;
+        };
+        self.is_entry_live(key.id(), key.generation())
+    }
+
     /// Non-mutating check for whether any queued invalidation targets a currently live mount.
     #[inline]
     pub(crate) fn has_pending_live(&self) -> bool {

@@ -228,8 +228,14 @@ impl RuntimeCore {
         let retained_only = one.take_cold(|cold| &mut cold.retained_only);
         let local_only = std::mem::take(&mut one.local_only) || element_local;
         if ran && retained_only {
+            let tokens = one.cold().map_or(&[][..], |c| c.retained_invalidations.as_slice());
+            let all_owned_here = !tokens.is_empty()
+                && tokens.iter().all(|t| self.commit.retained.owns_token(t));
             merge(tx, one);
-            return ActionResult { ran: false, shared: !local_only, retained_only: true };
+            if all_owned_here {
+                return ActionResult { ran: false, shared: !local_only, retained_only: true };
+            }
+            return ActionResult { ran: true, shared: !local_only, retained_only: false };
         }
         if is_physical {
             merge(tx, one);

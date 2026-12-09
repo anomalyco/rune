@@ -301,8 +301,8 @@ pub(crate) struct RetainedSpec {
 /// Unique owner handle of an opt-in keyed retained reactive boundary (`Send + Sync`).
 ///
 /// Store one `RetainedRegion` on app state (for example `status_region: RetainedRegion`) and mount
-/// it inside `view()` via [`view`](Self::view), [`view_from`](Self::view_from),
-/// [`view_erased`](Self::view_erased), or [`El::retained`]. Dropping the `RetainedRegion`
+/// it inside `view()` via [`view`](Self::view), [`view_from`](Self::view_from), or
+/// [`El::retained`]. Dropping the `RetainedRegion`
 /// immediately disconnects its sink and executes any attached [`on_unmount`](Self::on_unmount)
 /// cleanups without waiting for the next commit.
 pub struct RetainedRegion {

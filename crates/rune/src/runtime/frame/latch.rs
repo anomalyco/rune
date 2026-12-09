@@ -165,7 +165,11 @@ impl RuntimeCore {
         self.latch_keymap(tx);
         self.latch_playground(app, tx);
         for prefix in tx.take_cold(|cold| &mut cold.evict_memos) { self.invalidate_memos_by_prefix(&prefix); }
-        for token in tx.take_cold(|cold| &mut cold.retained_invalidations) { let _ = token.invalidate(); }
+        for token in tx.take_cold(|cold| &mut cold.retained_invalidations) {
+            if token.invalidate() && !self.commit.retained.owns_token(&token) {
+                self.commit.dirty = true;
+            }
+        }
         let open_urls = tx.take_cold(|cold| &mut cold.open_urls);
         if !open_urls.is_empty() { self.open_urls(open_urls); }
         let open_paths = tx.take_cold(|cold| &mut cold.open_paths);

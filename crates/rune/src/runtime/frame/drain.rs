@@ -155,7 +155,9 @@ impl RuntimeCore {
                 }
                 self.latch_drop_finishes(tx);
                 for token in tx.take_cold(|cold| &mut cold.retained_invalidations) {
-                    let _ = token.invalidate();
+                    if token.invalidate() && !self.commit.retained.owns_token(&token) {
+                        self.commit.dirty = true;
+                    }
                 }
             }
             let retained_routed = routed && self.commit.retained.prune_and_has_live();

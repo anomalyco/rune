@@ -341,6 +341,22 @@ pub(crate) fn record_dep(dep: RecordedDep) {
     }
 }
 
+/// Appends already-recorded pull-validated selector dependencies into the active read frame
+/// when recording is active, preserving exact chronological order across nested scopes.
+#[doc(hidden)]
+#[inline]
+pub fn record_deps(deps: &[RecordedDep]) {
+    if RECORDING.get() > 0 && !deps.is_empty() {
+        READS
+            .try_with(|r| {
+                if let Some(frame) = r.borrow_mut().last_mut() {
+                    frame.deps.extend_from_slice(deps);
+                }
+            })
+            .ok();
+    }
+}
+
 impl<T> std::ops::Deref for Tracked<T> {
     type Target = T;
     #[inline]

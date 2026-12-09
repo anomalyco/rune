@@ -96,7 +96,33 @@ impl<S: 'static> Runtime<S> {
     /// if bounds, focus/IME, or environment changed). Returns whether the window became stale.
     #[inline(always)]
     pub fn update_retained(&mut self, f: impl FnOnce(&mut S, &mut Tx)) -> bool {
-        self.update_inner(|s, tx| { f(s, tx); false }, false).0
+        let mut ran_ok = false;
+        let mut local_only = false;
+        let stale = self
+            .update_inner(
+                |s, tx| {
+                    f(s, tx);
+                    local_only = tx.stays_local();
+                    ran_ok = true;
+                    false
+                },
+                false,
+            )
+            .0;
+        if ran_ok && !self.core().commit.retained.has_pending_live() {
+            self.with_scoped_driver(|core, app| {
+                core.commit.dirty = true;
+                if !local_only {
+                    app.notify_state_changed();
+                }
+                if !core.live_visible() {
+                    core.drop_images();
+                }
+            });
+            self.drain_headless_shared_windows();
+            return true;
+        }
+        stale
     }
 
     /// `update` for a change that may be no change: `f` returns whether it changed state the

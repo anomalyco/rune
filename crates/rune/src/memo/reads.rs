@@ -132,7 +132,13 @@ pub(super) fn note_reads(
         frame.states.extend_from_slice(states);
     }
     if !deps.is_empty() {
-        frame.deps.extend_from_slice(deps);
+        if crate::tracked::is_recording() {
+            // Append directly into the active `tracked` read frame so nested-region selector
+            // reads stay interleaved in exact chronological order with the parent's own reads.
+            crate::tracked::record_deps(deps);
+        } else {
+            frame.deps.extend_from_slice(deps);
+        }
     }
     for read in deferred {
         if !frame.deferred.iter().any(|r| r.same(read)) {

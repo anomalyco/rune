@@ -525,3 +525,162 @@ fn cleanup_cap_dual_window_guard_and_coalesced_root_update_diagnostics() {
     assert_eq!(rt2.retained_stats().mounted, 1);
     assert!(shared.generation() > gen1 && shared.generation() & 1 == 1);
 }
+
+#[test]
+fn nested_region_preserves_first_read_selector_order_across_misses_and_hits() {
+    use std::cell::{Cell, RefCell};
+    use std::rc::Rc;
+    use crate::{Selector, Tracked};
+
+    let items = Rc::new(Tracked::new(RefCell::new(vec![42u32])));
+    let idx = Rc::new(Tracked::new(Cell::new(0usize)));
+    let tail = Rc::new(Tracked::new(Cell::new(1u32)));
+
+    // Allocate `item` BEFORE `valid` so `item.id() < valid.id()`.
+    let it_ref = Rc::clone(&items);
+    let idx_item = Rc::clone(&idx);
+    let item = Selector::computed_named("nested-item", move || {
+        let i = idx_item.get();
+        it_ref.borrow()[i]
+    });
+
+    let it_len = Rc::clone(&items);
+    let idx_valid = Rc::clone(&idx);
+    let valid = Selector::computed_named("nested-valid", move || {
+        idx_valid.get() < it_len.borrow().len()
+    });
+    assert!(item.id() < valid.id());
+
+    let t_ref = Rc::clone(&tail);
+    let after = Selector::computed_named("nested-after", move || t_ref.get());
+
+    let run = |cache: super::MemoCache| {
+        let guard = super::derived_tests::scope(cache);
+        let built = region("outer-guard", || {
+            if *valid.read() {
+                let inner = region("inner-guarded", || el().w(*item.read() as f32));
+                el().child(inner).h(*after.read() as f32)
+            } else {
+                el().h(*after.read() as f32)
+            }
+        });
+        (guard.finish().0, built)
+    };
+
+    // Cold build: outer must record `[valid, item, after]`, never `[item, valid, after]`.
+    let (mut cache, _) = run(super::MemoCache::default());
+    assert_eq!(cache.builds, 2);
+    assert_eq!(item.evaluations(), 1);
+
+    // Mutate `after` so `outer` rebuilds while `inner` hits cache: `[valid, item, after]` order
+    // must still hold after a warm inner-region hit.
+    tail.set(2);
+    Tracked::touch(&tail);
+    let (next, _) = run(cache);
+    cache = next;
+    assert_eq!(cache.builds, 3, "outer rebuilds while inner stays cached");
+    assert_eq!(item.evaluations(), 1);
+
+    // Move index out of bounds: `outer` must validate `valid` BEFORE `item`, short-circuit when
+    // `valid` flips `true -> false`, and rebuild without evaluating `item` (no OOB panic!).
+    idx.set(1);
+    Tracked::touch(&idx);
+    let (next, _) = run(cache);
+    cache = next;
+    assert_eq!(cache.builds, 4);
+    assert_eq!(item.evaluations(), 1, "guarded inner selector must not run after guard turns false");
+
+    // Same ordering check through an intervening plain `memo`.
+    items.borrow_mut().push(84);
+    Tracked::touch(&items);
+    let run_with_memo = |cache: super::MemoCache| {
+        let guard = super::derived_tests::scope(cache);
+        let built = region("outer-memo-guard", || {
+            if *valid.read() {
+                let mid = memo("mid-wrap", 1u64, || {
+                    region("inner-under-memo", || el().w(*item.read() as f32))
+                });
+                el().child(mid)
+            } else {
+                el()
+            }
+        });
+        (guard.finish().0, built)
+    };
+    let (cache, _) = run_with_memo(cache);
+    assert_eq!(item.evaluations(), 2);
+    idx.set(2);
+    Tracked::touch(&idx);
+    let _ = run_with_memo(cache);
+    assert_eq!(item.evaluations(), 2, "guard must still precede inner selector under plain memo");
+}
+
+struct DualClickState {
+    count: u32,
+    region: Arc<RetainedRegion>,
+}
+
+fn dual_click_view(s: &DualClickState, _: &mut Cx<DualClickState>) -> El {
+    col().size(200.0, 60.0).child(
+        s.region
+            .view("shared-bar", |s: &DualClickState, _| {
+                el().key("shared-btn")
+                    .size(160.0, 32.0)
+                    .fill(Color::WHITE)
+                    .on_press_tx(|s: &mut DualClickState, tx: &mut crate::Tx| {
+                        s.count += 1;
+                        tx.instant();
+                        tx.retained_only(s.region.token());
+                    })
+                    .child(text(format!("n={}", s.count)).key("shared-count"))
+            })
+            .size(200.0, 40.0),
+    )
+}
+
+#[test]
+fn dual_window_retained_only_and_update_retained_redraw_second_window() {
+    let shared = Arc::new(RetainedRegion::new());
+    let mut rt1 = Runtime::new(
+        DualClickState { count: 0, region: Arc::clone(&shared) },
+        dual_click_view,
+        (200.0, 60.0),
+        Env::new(true, 1.0),
+    );
+    let mut rt2 = Runtime::new(
+        DualClickState { count: 0, region: Arc::clone(&shared) },
+        dual_click_view,
+        (200.0, 60.0),
+        Env::new(true, 1.0),
+    );
+    rt1.frame(0.0);
+    rt2.frame(0.0);
+    assert_eq!(rt1.retained_stats().mounted, 1);
+    assert_eq!(rt2.retained_stats().mounted, 0, "window 1 owns the single mount");
+
+    // Clicking a `retained_only` button in Window 2 must NOT drop Window 2's redraw.
+    rt2.click("shared-btn");
+    rt2.frame(1.0 / 60.0);
+    assert_eq!(
+        find_live(&rt2.elements(), "shared-count").and_then(|e| e.text.as_deref()),
+        Some("n=1"),
+        "window 2 must fall back to full rebuild and redraw after retained_only click"
+    );
+    // Window 1's sink was also invalidated by latching the token.
+    assert!(rt1.stale());
+    rt1.frame(1.0 / 60.0);
+
+    // Calling `update_retained` in Window 2 (which does not own `shared`) must also dirty and redraw Window 2.
+    let stale2 = rt2.update_retained(|s, tx| {
+        s.count = 5;
+        tx.instant();
+        let _ = s.region.invalidate();
+    });
+    assert!(stale2);
+    rt2.frame(1.0 / 60.0);
+    assert_eq!(
+        find_live(&rt2.elements(), "shared-count").and_then(|e| e.text.as_deref()),
+        Some("n=5"),
+        "window 2 must redraw after update_retained when region is owned by window 1"
+    );
+}
