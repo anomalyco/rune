@@ -425,7 +425,7 @@ fn uber_msl_with(wgsl_src: &str, bind_entries: &[wgpu::BindGroupLayoutEntry], at
                     texture += 1;
                 }
                 wgpu::BindingType::Sampler(_) => {
-                    target.sampler = Some(sampler);
+                    target.sampler = Some(msl::BindSamplerTarget::Resource(sampler));
                     sampler += 1;
                 }
                 _ => panic!("audit new uber binding type before precompiling"),

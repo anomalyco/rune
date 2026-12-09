@@ -287,6 +287,7 @@ pub(crate) struct AndroidSurface {
     /// any in-flight `queue.present(frame)` before `surface` or `gpu` drops.
     present: Option<crate::frame::present_worker::PresentWorker>,
     gpu: Arc<Gpu>,
+    is_vulkan: bool,
     surface: Option<AttachedSurface>,
     alpha: Option<crate::render::surface_alpha::AlphaSurface>,
     surface_srgb_blend: bool,
@@ -315,9 +316,11 @@ impl AndroidSurface {
         let (gpu, surface) = unsafe { android_gpu_and_surface(native_window, transparent) }?;
         let (attached, alpha, effective_transparent, size, scale) =
             Self::configure_surface(&gpu, surface, viewport, scale, srgb_blend, transparent)?;
+        let is_vulkan = gpu.adapter.get_info().backend == wgpu::Backend::Vulkan;
         let surface = Self {
             present: None,
             gpu,
+            is_vulkan,
             surface: Some(attached),
             alpha,
             surface_srgb_blend: srgb_blend,
@@ -376,17 +379,17 @@ impl AndroidSurface {
         Ok((AttachedSurface { surface, config }, alpha_surface, alpha.transparent, size, scale))
     }
 
-    /// Reattaches a fresh `ANativeWindow *` after [`Self::detach_surface`].
-    ///
-    /// # Safety
-    /// `native_window` must be a valid `ANativeWindow *` outliving the attached surface until
-    /// the next [`Self::detach_surface`] or drop.
     fn wait_present(&mut self) {
         if let Some(worker) = &mut self.present {
             worker.wait();
         }
     }
 
+    /// Reattaches a fresh `ANativeWindow *` after [`Self::detach_surface`].
+    ///
+    /// # Safety
+    /// `native_window` must be a valid `ANativeWindow *` outliving the attached surface until
+    /// the next [`Self::detach_surface`] or drop.
     pub(crate) unsafe fn attach_native_window(
         &mut self,
         native_window: *mut c_void,
@@ -596,7 +599,7 @@ impl AndroidSurface {
 
     fn submit_and_present(&mut self, renderer: &mut Renderer, prepared: PreparedPageFrame) -> Instant {
         let offload = can_offload_present(
-            self.gpu.adapter.get_info().backend,
+            if self.is_vulkan { wgpu::Backend::Vulkan } else { wgpu::Backend::Noop },
             renderer.submits_plainly(),
             self.gpu.is_lost(),
         );
@@ -629,7 +632,7 @@ impl AndroidSurface {
 #[cfg(target_os = "android")]
 impl Drop for AndroidSurface {
     fn drop(&mut self) {
-        self.wait_present();
+        self.present.take();
     }
 }
 
