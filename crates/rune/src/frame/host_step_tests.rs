@@ -613,27 +613,44 @@ fn post_step_hold_drops_drawable_and_skips_without_missing() {
 
 #[cfg(not(target_arch = "wasm32"))]
 #[test]
-fn should_poll_after_encoder_only_on_live_vulkan() {
-    assert!(should_poll_after_encoder(wgpu::Backend::Vulkan, false));
-    assert!(!should_poll_after_encoder(wgpu::Backend::Vulkan, true));
+fn encoder_poll_order_matches_backend_and_vendor() {
+    for vendor in [0x10de_u32, 0x1002, 0x8086, 0x1414, 0] {
+        assert_eq!(encoder_poll_order(wgpu::Backend::Vulkan, vendor, false), EncoderPoll::AfterCreate);
+        assert_eq!(encoder_poll_order(wgpu::Backend::Vulkan, vendor, true), EncoderPoll::Skip);
+    }
+    for vendor in [0x10de_u32, 0x1002, 0x1414, 0] {
+        assert_eq!(
+            encoder_poll_order(wgpu::Backend::Dx12, vendor, false),
+            EncoderPoll::BeforeCreate,
+            "non-Intel D3D12 vendor 0x{vendor:04x} must poll before encoder creation"
+        );
+        assert_eq!(encoder_poll_order(wgpu::Backend::Dx12, vendor, true), EncoderPoll::Skip);
+    }
+    assert_eq!(
+        encoder_poll_order(wgpu::Backend::Dx12, INTEL_VENDOR_ID, false),
+        EncoderPoll::Skip,
+        "Intel D3D12 must skip per-frame poll"
+    );
+    assert_eq!(encoder_poll_order(wgpu::Backend::Dx12, INTEL_VENDOR_ID, true), EncoderPoll::Skip);
+
     for backend in [
-        wgpu::Backend::Dx12,
         wgpu::Backend::Metal,
         wgpu::Backend::Gl,
         wgpu::Backend::BrowserWebGpu,
         wgpu::Backend::Noop,
     ] {
-        assert!(!should_poll_after_encoder(backend, false), "{backend:?} must skip post-encoder poll");
-        assert!(!should_poll_after_encoder(backend, true), "lost {backend:?} must skip post-encoder poll");
+        assert_eq!(encoder_poll_order(backend, 0x10de, false), EncoderPoll::Skip, "{backend:?} must skip poll");
+        assert_eq!(encoder_poll_order(backend, 0x10de, true), EncoderPoll::Skip, "lost {backend:?} must skip poll");
     }
 }
 
 #[cfg(not(target_arch = "wasm32"))]
 #[test]
-fn create_frame_encoder_polls_after_encoder_on_live_vulkan_and_skips_lost_or_other_backends() {
+fn create_frame_encoder_poll_ordering_and_skip_cases() {
     let events = RefCell::new(Vec::new());
     let encoder = create_frame_encoder_with(
         wgpu::Backend::Vulkan,
+        0x10de,
         false,
         || {
             events.borrow_mut().push("create");
@@ -646,11 +663,44 @@ fn create_frame_encoder_polls_after_encoder_on_live_vulkan_and_skips_lost_or_oth
         || events.borrow_mut().push("mark_lost"),
     );
     assert_eq!(encoder, 7);
-    assert_eq!(*events.borrow(), vec!["create", "poll"], "poll must run strictly after encoder creation");
+    assert_eq!(*events.borrow(), vec!["create", "poll"], "Vulkan poll must run strictly after encoder creation");
+
+    events.borrow_mut().clear();
+    let dx_enc = create_frame_encoder_with(
+        wgpu::Backend::Dx12,
+        0x10de,
+        false,
+        || {
+            events.borrow_mut().push("create");
+            9u32
+        },
+        || {
+            events.borrow_mut().push("poll");
+            Ok(wgpu::PollStatus::QueueEmpty)
+        },
+        || events.borrow_mut().push("mark_lost"),
+    );
+    assert_eq!(dx_enc, 9);
+    assert_eq!(*events.borrow(), vec!["poll", "create"], "non-Intel D3D12 poll must run before encoder creation");
+
+    events.borrow_mut().clear();
+    create_frame_encoder_with(
+        wgpu::Backend::Dx12,
+        0x10de,
+        false,
+        || events.borrow_mut().push("create"),
+        || {
+            events.borrow_mut().push("poll");
+            Err(rune_gpu::health::PollFailed::Lost)
+        },
+        || events.borrow_mut().push("mark_lost"),
+    );
+    assert_eq!(*events.borrow(), vec!["poll", "mark_lost", "create"]);
 
     events.borrow_mut().clear();
     create_frame_encoder_with(
         wgpu::Backend::Vulkan,
+        0x10de,
         false,
         || events.borrow_mut().push("create"),
         || {
@@ -661,24 +711,19 @@ fn create_frame_encoder_polls_after_encoder_on_live_vulkan_and_skips_lost_or_oth
     );
     assert_eq!(*events.borrow(), vec!["create", "poll", "mark_lost"]);
 
-    events.borrow_mut().clear();
-    create_frame_encoder_with(
-        wgpu::Backend::Vulkan,
-        true,
-        || events.borrow_mut().push("create"),
-        || {
-            events.borrow_mut().push("poll");
-            Ok(wgpu::PollStatus::QueueEmpty)
-        },
-        || events.borrow_mut().push("mark_lost"),
-    );
-    assert_eq!(*events.borrow(), vec!["create"], "lost Vulkan device must skip poll");
-
-    for backend in [wgpu::Backend::Dx12, wgpu::Backend::Metal, wgpu::Backend::Gl, wgpu::Backend::Noop] {
+    for (backend, vendor, lost) in [
+        (wgpu::Backend::Vulkan, 0x10de, true),
+        (wgpu::Backend::Dx12, 0x10de, true),
+        (wgpu::Backend::Dx12, INTEL_VENDOR_ID, false),
+        (wgpu::Backend::Metal, 0x106b, false),
+        (wgpu::Backend::Gl, 0x10de, false),
+        (wgpu::Backend::Noop, 0, false),
+    ] {
         events.borrow_mut().clear();
         create_frame_encoder_with(
             backend,
-            false,
+            vendor,
+            lost,
             || events.borrow_mut().push("create"),
             || {
                 events.borrow_mut().push("poll");
@@ -686,25 +731,28 @@ fn create_frame_encoder_polls_after_encoder_on_live_vulkan_and_skips_lost_or_oth
             },
             || events.borrow_mut().push("mark_lost"),
         );
-        assert_eq!(*events.borrow(), vec!["create"], "{backend:?} must skip poll");
+        assert_eq!(*events.borrow(), vec!["create"], "{backend:?} vendor=0x{vendor:04x} lost={lost} must skip poll");
     }
 }
 
 #[cfg(not(target_arch = "wasm32"))]
 #[test]
-fn create_frame_encoder_caches_backend_and_retires_finished_vulkan_work() {
+fn create_frame_encoder_caches_backend_and_retires_finished_work() {
     use std::sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
     };
 
     let Some(gpu) = Gpu::test_headless_or_noop() else { return };
-    assert_eq!(gpu.backend(), gpu.adapter.get_info().backend);
+    let info = gpu.adapter.get_info();
+    assert_eq!(gpu.backend(), info.backend);
+    assert_eq!(cached_adapter_vendor(&gpu), info.vendor);
+    assert_eq!(cached_adapter_vendor(&gpu), info.vendor);
 
     let enc = create_frame_encoder(&gpu);
     gpu.queue.submit([enc.finish()]);
 
-    if gpu.backend() == wgpu::Backend::Vulkan {
+    if encoder_poll_order(gpu.backend(), info.vendor, false) != EncoderPoll::Skip {
         let done = Arc::new(AtomicBool::new(false));
         let flag = Arc::clone(&done);
         gpu.queue.on_submitted_work_done(move || flag.store(true, Ordering::Release));
@@ -715,7 +763,11 @@ fn create_frame_encoder_caches_backend_and_retires_finished_vulkan_work() {
                 std::thread::sleep(Duration::from_millis(2));
             }
         }
-        assert!(done.load(Ordering::Acquire), "create_frame_encoder must retire finished Vulkan work via PollType::Poll");
+        assert!(
+            done.load(Ordering::Acquire),
+            "create_frame_encoder must retire finished {:?} work via PollType::Poll",
+            gpu.backend()
+        );
     }
 
     gpu.mark_lost();
