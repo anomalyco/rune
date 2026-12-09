@@ -32,6 +32,9 @@ use std::sync::Arc;
 use crate::el::Tx;
 use crate::tooling::{AppSpec, Args};
 
+mod active_trim;
+#[cfg(test)]
+mod active_trim_tests;
 mod config;
 pub(crate) mod dev_state;
 mod frame_sink;
@@ -124,6 +127,8 @@ pub struct App<S: 'static> {
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     pub(crate) keep_visible_during_quit_cleanup: bool,
     pub(crate) on_rest: Option<fn(&mut S, &mut Tx) -> bool>,
+    #[cfg_attr(any(target_arch = "wasm32", target_os = "ios", target_os = "android"), allow(dead_code))]
+    pub(crate) on_active_trim: Option<fn(&mut S, &mut Tx) -> bool>,
     #[cfg_attr(not(any(target_os = "ios", test)), allow(dead_code))]
     pub(crate) on_memory_warning: Option<fn(&mut S, &mut Tx) -> bool>,
     pub(crate) on_reopen: Option<fn(&mut S, bool, &mut Tx) -> bool>,
@@ -274,6 +279,7 @@ impl<S: 'static> App<S> {
             on_quit_cleanup: None,
             keep_visible_during_quit_cleanup: false,
             on_rest: None,
+            on_active_trim: None,
             on_memory_warning: None,
             on_reopen: None,
             on_power: None,

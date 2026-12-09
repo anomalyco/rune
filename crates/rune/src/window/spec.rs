@@ -349,6 +349,12 @@ impl<S: 'static> WindowSpec<S> {
         on_file_drag(f: impl Fn(&mut S, bool, &mut crate::Tx) + 'static);
         /// Runs when this window rests, like `App::on_rest`.
         on_rest(f: fn(&mut S, &mut crate::Tx) -> bool);
+        /// Runs periodically while this window draws continuously without resting, like
+        /// [`App::on_active_trim`].
+        on_active_trim(f: fn(&mut S, &mut crate::Tx) -> bool);
+        /// Removes any [`Self::on_active_trim`] callback registered on this window, like
+        /// [`App::clear_on_active_trim`].
+        clear_on_active_trim();
         /// This window's editor's input method events, like `App::on_ime`.
         on_ime(f: fn(&mut S, &crate::Ime, &mut crate::Tx) -> bool);
         /// In-window handler for text-field menus, like [`App::on_field_menu`].

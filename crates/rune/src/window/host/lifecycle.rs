@@ -767,7 +767,7 @@ impl Host {
     }
 
     fn trim_unused(&mut self) {
-        self.app.rt_mut().trim_unused();
+        if super::app::trim_unused_app(&mut *self.app) && let Some(w) = self.shown_win() { w.request_redraw(); }
         if let Some((gpu, renderer)) = &mut self.gpu {
             self.retire.trim_unused(gpu, renderer, self.app.rt_mut());
         } else {

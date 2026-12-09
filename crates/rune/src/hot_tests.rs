@@ -374,6 +374,7 @@ fn remaining_app_hooks_dispatch_through_patch_table_with_panic_fallback() {
         closes: u32,
         quits: u32,
         rests: u32,
+        active_trims: u32,
         reopens: Vec<bool>,
         power: Vec<crate::PowerEvent>,
         clipboard_changes: u32,
@@ -397,6 +398,7 @@ fn remaining_app_hooks_dispatch_through_patch_table_with_panic_fallback() {
         .on_close(|s, _| { panics_once(); s.closes += 1; })
         .on_quit(|s, _| { panics_once(); s.quits += 1; })
         .on_rest(|s, _| { panics_once(); s.rests += 1; true })
+        .on_active_trim(|s, _| { panics_once(); s.active_trims += 1; true })
         .on_reopen(|s, vis, _| { panics_once(); s.reopens.push(vis); true })
         .on_power(|s, ev, _| { panics_once(); s.power.push(ev); })
         .on_clipboard_change(|s, _| { panics_once(); s.clipboard_changes += 1; })
@@ -444,6 +446,10 @@ fn remaining_app_hooks_dispatch_through_patch_table_with_panic_fallback() {
     CALLS.set(0);
     win.run_on_rest();
     assert_eq!((win.rt.state.rests, CALLS.get()), (1, 2), "on_rest");
+
+    CALLS.set(0);
+    assert!(win.run_on_active_trim());
+    assert_eq!((win.rt.state.active_trims, CALLS.get()), (1, 2), "on_active_trim");
 
     CALLS.set(0);
     let handled = win.queue_on_reopen(true).expect("on_reopen queued");

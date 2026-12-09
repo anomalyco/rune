@@ -38,6 +38,8 @@ pub struct SharedWindowSpec<S: 'static> {
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     pub(crate) on_open_failed: Option<fn(&mut S, &str, &mut Tx)>,
     pub(crate) on_close: Option<fn(&mut S, &mut Tx)>,
+    #[cfg_attr(any(target_arch = "wasm32", target_os = "ios", target_os = "android"), allow(dead_code))]
+    pub(crate) on_active_trim: Option<fn(&mut S, &mut Tx) -> bool>,
     pub(crate) options: WindowOptions,
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     pub(crate) placement: crate::window::placement::AppPlacement<S>,
@@ -117,6 +119,7 @@ impl<S: 'static> SharedWindowSpec<S> {
             on_close_request: None,
             on_open_failed: None,
             on_close: None,
+            on_active_trim: None,
             options: WindowOptions::default(),
             placement: Default::default(),
             #[cfg(not(target_arch = "wasm32"))]
@@ -463,6 +466,24 @@ impl<S: 'static> SharedWindowSpec<S> {
     /// creation fails and the host finishes.
     pub fn on_close(mut self, f: fn(&mut S, &mut Tx)) -> Self {
         self.on_close = Some(f);
+        self
+    }
+
+    /// Runs periodically while this shared window draws continuously without resting, like
+    /// [`App::on_active_trim`](crate::App::on_active_trim).
+    ///
+    /// Defaults to unset (`None`) so secondary windows sharing `S` do not redundantly sweep
+    /// application-wide caches unless explicitly opted in; when multiple shared windows register
+    /// this hook, deduplicate shared-cache work inside the callback. Calling again replaces any
+    /// earlier hook; call [`Self::clear_on_active_trim`] to remove it.
+    pub fn on_active_trim(mut self, f: fn(&mut S, &mut Tx) -> bool) -> Self {
+        self.on_active_trim = Some(f);
+        self
+    }
+
+    /// Removes any [`Self::on_active_trim`] callback previously registered on this shared window.
+    pub fn clear_on_active_trim(mut self) -> Self {
+        self.on_active_trim = None;
         self
     }
 
