@@ -274,7 +274,7 @@ fn write_memory(exp: &CaptureExport, out: &mut impl Write) -> io::Result<()> {
         out.write_all(b" }")?;
     }
     out.write_all(
-        b",\n    \"cols\": [\"atMs\",\"rss\",\"footprint\",\"commit\",\"heapLive\",\"rssPeak\",\"footprintPeak\"],\n    \"rows\": [",
+        b",\n    \"cols\": [\"atMs\",\"rss\",\"footprint\",\"commit\",\"heapLive\",\"rssPeak\",\"footprintPeak\",\"anonRss\"],\n    \"rows\": [",
     )?;
     for (i, row) in exp.memory_rows.iter().enumerate() {
         out.write_all(if i == 0 { b"\n      [" } else { b",\n      [" })?;
@@ -285,6 +285,7 @@ fn write_memory(exp: &CaptureExport, out: &mut impl Write) -> io::Result<()> {
         out.write_all(b",")?; write_opt_i64(out, row.heap_live)?;
         out.write_all(b",")?; write_opt_u64(out, row.rss_peak)?;
         out.write_all(b",")?; write_opt_u64(out, row.footprint_peak)?;
+        out.write_all(b",")?; write_opt_u64(out, row.anon_rss)?;
         out.write_all(b"]")?;
     }
     if !exp.memory_rows.is_empty() { out.write_all(b"\n    ")?; }

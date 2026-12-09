@@ -101,6 +101,11 @@ pub(crate) struct MemoryRow {
     pub(crate) heap_live: Option<i64>,
     pub(crate) rss_peak: Option<u64>,
     pub(crate) footprint_peak: Option<u64>,
+    /// Populated from `procwatch::Usage::anonymous_resident`: Linux `RssAnon` bytes and Windows
+    /// `PrivateWorkingSetSize` bytes (when `PROCESS_MEMORY_COUNTERS_EX2` is available); `None`
+    /// (serialized as JSON `null`) where unavailable (macOS, Android, iOS, `wasm32`, and older
+    /// Windows builds).
+    pub(crate) anon_rss: Option<u64>,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -600,6 +605,7 @@ fn build_memory(
             heap_live: s.heap_live_bytes,
             rss_peak: s.usage.resident_peak,
             footprint_peak: s.usage.footprint_peak,
+            anon_rss: s.usage.anonymous_resident,
         });
     }
     let primary = if has_footprint { "footprint" } else { "rss" };
