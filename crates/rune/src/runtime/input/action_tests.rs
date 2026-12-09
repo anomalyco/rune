@@ -59,7 +59,7 @@ fn view(s: &Seen, _: &mut Cx<Seen>) -> El {
         .child(
             el().key("target")
                 .size(80.0, 80.0)
-                .on_press_tx(|s: &mut Seen, tx: &mut Tx| {
+                .on_press(|s: &mut Seen, tx: &mut Tx| {
                     s.presses += 1;
                     s.handler_waiting.push(tx.input_waiting());
                     s.handler_times.push(tx.input_time());

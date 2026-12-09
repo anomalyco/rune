@@ -88,7 +88,7 @@ pub(crate) fn overlay<S: 'static>(k: &Knobs, groups: &'static [Group], st: Style
                         lens(s).hover = None;
                     }
                 })
-                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                .on_press(move |s: &mut S, tx: &mut Tx| {
                     tx.instant();
                     let k = lens(s);
                     if let Some(h) = k.hover.clone() {
@@ -150,7 +150,7 @@ pub fn actions<S: 'static>(st: Style, items: &[Action<S>]) -> El {
                 .center_y()
                 .radius(8.0)
                 .hover(st.fill_hover)
-                .on_press_tx(move |s: &mut S, tx: &mut Tx| run(s, tx))
+                .on_press(move |s: &mut S, tx: &mut Tx| run(s, tx))
                 .child(row().key("cap").h(20.0).min_w(22.0).px(6.0).radius(5.0).fill(st.fill_selected).center().child(text(a.cap).font(VALUE).color(st.fg)))
                 .child(text(a.label).font(LABEL).color(st.fg2)),
         );
@@ -172,7 +172,7 @@ pub(crate) fn tool<S: 'static>(st: Style, key: &str, glyph: &'static Icon, label
     if !enabled {
         return b.opacity(0.3);
     }
-    b.hover(st.fill_hover).on_press_tx(move |s: &mut S, tx: &mut Tx| {
+    b.hover(st.fill_hover).on_press(move |s: &mut S, tx: &mut Tx| {
         tx.instant();
         f(lens(s), tx);
     })
@@ -243,7 +243,7 @@ fn panel<S: 'static>(k: &Knobs, groups: &'static [Group], st: Style, lens: fn(&m
             let ret = tx.focused().filter(|_| !tx.text_focused());
             lens(s).panel_key_with_focus(groups, ev, ret)
         })
-        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+        .on_press(move |s: &mut S, tx: &mut Tx| {
             tx.instant();
             lens(s).kbd = true;
         })

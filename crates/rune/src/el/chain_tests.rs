@@ -635,7 +635,7 @@ fn chained_handlers_reborrow_across_distinct_state_types() {
     }
 
     let node = el()
-        .on_press_tx(|a: &mut StateA, _| a.hits.push("press-a"))
+        .on_press(|a: &mut StateA, _: &mut Tx| a.hits.push("press-a"))
         .chain_on_press(|b: &mut StateB| b.hits.push("press-b"))
         .on_focus_change(|a: &mut StateA, f, _| {
             if f {

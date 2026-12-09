@@ -1,6 +1,6 @@
 use crate::input::host_events::{ButtonAction, MouseButtonInput, is_control_click, mouse_button_core};
 use crate::runtime::Runtime;
-use crate::{Cx, Drag, El, Env, Mods, Phase, PointerButton, TextEdit, TextStyle, col, el, memo, row, text_input};
+use crate::{Cx, Drag, El, Env, Mods, Phase, PointerButton, TextEdit, TextStyle, Tx, col, el, memo, row, text_input};
 
 fn send_button<S: 'static>(
     rt: &mut Runtime<S>,
@@ -56,7 +56,7 @@ fn control_click_presses_keeps_macos_ctrl_primary_click_and_drag_primary_with_ct
                     el().key("canvas")
                         .size(200.0, 160.0)
                         .control_click_presses()
-                        .on_press_tx(|s: &mut S, tx| s.canvas_press_mods.push(tx.mods()))
+                        .on_press(|s: &mut S, tx: &mut Tx| s.canvas_press_mods.push(tx.mods()))
                         .on_double_press(|s: &mut S| s.canvas_double += 1)
                         .on_secondary_press(|s: &mut S, _, _| s.canvas_secondary += 1)
                         .on_drag(|s: &mut S, d: &mut Drag, tx| {
@@ -193,7 +193,7 @@ fn control_click_presses_inherits_to_descendants_and_respects_overlapping_siblin
                     el().key("grip")
                         .absolute(20.0, 20.0)
                         .size(60.0, 60.0)
-                        .on_press_tx(|s: &mut S, tx| {
+                        .on_press(|s: &mut S, tx: &mut Tx| {
                             if tx.mods().ctrl { s.grip_press += 1; }
                         })
                         .on_secondary_press(|s: &mut S, _, _| s.grip_secondary += 1),

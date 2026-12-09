@@ -329,7 +329,7 @@ fn smooth_asymmetric_rest_tween_and_live_only() {
             .child(
                 el().key("btn")
                     .size(20.0, 20.0)
-                    .on_press_tx(|s: &mut S, tx| {
+                    .on_press(|s: &mut S, tx: &mut Tx| {
                         s.level.set(0.8);
                         tx.live_only();
                     }),

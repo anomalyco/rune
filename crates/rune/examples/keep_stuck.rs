@@ -21,7 +21,7 @@ fn group(s: &Chat) -> El {
     let label = if s.open { "Used 40 tools  ▾" } else { "Used 40 tools  ▸" };
     let mut header = row().key("hdr").w_full().h(28.0).px(10.0).items_center().fill(oklch(0.2, 0.01, 250.0))
         .child(text(label).font(TextStyle::new(13.0, 500.0)).color(Color::WHITE))
-        .on_press_tx(|s: &mut Chat, tx: &mut Tx| {
+        .on_press(|s: &mut Chat, tx: &mut Tx| {
             s.open = !s.open;
             tx.keep_on_screen("hdr");
         });

@@ -13,7 +13,7 @@ use std::cell::Cell;
 use std::ops::Range;
 use std::rc::Rc;
 
-use rune::{Cx, Drag, El, Env, Phase, Runtime, ScrollPos, col, el, text};
+use rune::{Cx, Drag, El, Env, Phase, Runtime, ScrollPos, Tx, col, el, text};
 
 use super::*;
 use crate::Kit;
@@ -383,7 +383,7 @@ impl SlotPressApp {
                 .on_press(move |s: &mut SlotPressApp| s.inline_clicks.push(btn_id.clone())),
         );
         SortableItem::new(id, id, content)
-            .on_press_tx(move |s: &mut SlotPressApp, _| s.presses.push(p.clone()))
+            .on_press(move |s: &mut SlotPressApp, _: &mut Tx| s.presses.push(p.clone()))
             .on_double_press(move |s: &mut SlotPressApp| s.double_presses.push(dp.clone()))
     }
 }

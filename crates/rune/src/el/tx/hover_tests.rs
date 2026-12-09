@@ -412,7 +412,7 @@ fn pointer_leave_cancel_pointer_touch_and_held_press_capture() {
                     .child(
                         el().key("btn").size(100.0, 40.0)
                             .press_scale(0.8)
-                            .on_press_tx(move |_: &mut S, tx| {
+                            .on_press(move |_: &mut S, tx: &mut Tx| {
                                 if cancel { tx.cancel_pointer(); }
                             }),
                     ),

@@ -62,7 +62,7 @@ fn view(s: &Chat, cx: &mut Cx<Chat>) -> El {
     let pane = if s.root_instant { pane.instant_changes() } else { pane };
     let pane = match s.banner { Some(h) => pane.child(el().key("banner").w_full().h(h)), None => pane };
     let root = pane.child(scroll.child(stack))
-        .child(el().key("jump").w_full().h(40.0).on_press_tx(|s: &mut Chat, tx| {
+        .child(el().key("jump").w_full().h(40.0).on_press(|s: &mut Chat, tx: &mut Tx| {
             if s.instant { tx.scroll_to_bottom_instant("stack") } else { tx.scroll_to_bottom("scroll") }
         }));
     // A dock under the list that grows and shrinks with no row coming in.

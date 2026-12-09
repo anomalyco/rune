@@ -1,5 +1,5 @@
 use super::*;
-use crate::{Env, Runtime, el};
+use crate::{Env, Runtime, Tx, el};
 
 const ALL_HAPTICS: [Haptic; 9] = [
     Haptic::Selection,
@@ -114,7 +114,7 @@ fn android_haptic_flush_delivers_each_request_once_in_fifo_order() {
         |_, _| {
             el().key("submit")
                 .size(40.0, 40.0)
-                .on_press_tx(|_: &mut (), tx| {
+                .on_press(|_: &mut (), tx: &mut Tx| {
                     tx.haptic(Haptic::Notify(HapticOutcome::Success));
                     tx.haptic(Haptic::Selection);
                     tx.haptic(Haptic::Selection); // coalesced within 30 ms cooldown

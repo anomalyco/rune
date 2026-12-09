@@ -505,7 +505,7 @@ fn modal_menu_resolve_field_menu_refocuses_and_runs_cut_copy_paste_select_all_an
                         .focusable(enabled)
                         .disabled(!enabled);
                     if enabled {
-                        row = row.on_press_tx(move |s: &mut ModalState, tx: &mut Tx| {
+                        row = row.on_press(move |s: &mut ModalState, tx: &mut Tx| {
                             if !keep_open {
                                 s.menu = None;
                             }
@@ -663,7 +663,7 @@ fn dismiss_repost_onto_second_field_does_not_clobber_new_field_menu() {
                         .focusable(enabled)
                         .disabled(!enabled);
                     if enabled {
-                        row = row.on_press_tx(move |s: &mut TwoFields, tx: &mut Tx| {
+                        row = row.on_press(move |s: &mut TwoFields, tx: &mut Tx| {
                             s.menu = None;
                             tx.resolve_field_menu(Some(&id));
                         });

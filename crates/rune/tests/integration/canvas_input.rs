@@ -1,7 +1,7 @@
 //! Canvas input: `on_wheel` ahead of scroll views, pinch, rotation and smart magnify in the
 //! handler's own points, the middle button pressing and dragging elements that opt in, and key
 //! releases.
-use rune::{Cx, El, Env, GesturePhase, Ime, Key, KeyEvent, MagnifyEvent, Mods, Phase, PointerButton, RotateEvent, Runtime, ScrollSpec, TextEdit, TextStyle, WheelEvent, col, el, text_input};
+use rune::{Cx, El, Env, GesturePhase, Ime, Key, KeyEvent, MagnifyEvent, Mods, Phase, PointerButton, RotateEvent, Runtime, ScrollSpec, TextEdit, TextStyle, Tx, WheelEvent, col, el, text_input};
 
 #[derive(Default)]
 struct S {
@@ -34,7 +34,7 @@ fn view(s: &S, _: &mut Cx<S>) -> El {
         .on_smart_magnify(|s: &mut S, x, y, _| { s.smart.push((x, y)); true })
         .pointer_buttons([PointerButton::Middle, PointerButton::Back, PointerButton::Forward])
         .on_drag(|s: &mut S, d, tx| s.drags.push((d.phase, tx.button(), d.dx, d.dy)))
-        .on_press_tx(|s: &mut S, tx| s.presses.push(tx.button()))
+        .on_press(|s: &mut S, tx: &mut Tx| s.presses.push(tx.button()))
         .child(el().key("shape").w(40.0).h(40.0).focusable(true)
             .on_key_up(|s: &mut S, e, _| { s.ups.push(("shape", e.key.clone(), e.mods)); false }))
         .child(text_input(&s.edit, TextStyle::new(14.0, 400.0)).single_line().key("field").w(100.0).h(32.0)

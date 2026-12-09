@@ -37,7 +37,7 @@ fn trigger_button(
     row().key(key).h(30.0).px(10.0).center().radius(radius::SM)
         .fill(t.control_track).hover(t.hover)
         .role("button").label(label).focusable(true)
-        .on_press_tx(move |s: &mut HapticsDemo, tx: &mut Tx| s.record(label, haptic, tx))
+        .on_press(move |s: &mut HapticsDemo, tx: &mut Tx| s.record(label, haptic, tx))
         .child(text(label).font(type_::LABEL).color(t.text))
 }
 
@@ -51,7 +51,7 @@ fn view(s: &HapticsDemo, cx: &mut Cx<HapticsDemo>) -> El {
             .fill(if active { accent } else { t.control_track })
             .hover(if active { accent } else { t.hover })
             .role("radio").label(*name).checked(active).focusable(true)
-            .on_press_tx(move |s: &mut HapticsDemo, tx: &mut Tx| {
+            .on_press(move |s: &mut HapticsDemo, tx: &mut Tx| {
                 if s.stop != i {
                     s.stop = i;
                     s.record("Selection", Haptic::Selection, tx);

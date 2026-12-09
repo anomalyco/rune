@@ -58,7 +58,7 @@ pub(crate) fn group_picker<S: 'static>(
         .radius(7.0)
         .fill(if open { st.fill_selected } else { st.inset })
         .hover(st.fill_hover)
-        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+        .on_press(move |s: &mut S, tx: &mut Tx| {
             tx.instant();
             let ret = tx.focused().filter(|_| !tx.text_focused());
             lens(s).step_menu(Event::ToggleGroups {
@@ -116,7 +116,7 @@ fn backdrop_el<S: 'static>(
     let b = if full_window { b.w_full().h_full() } else { b.w(16384.0).h(16384.0) };
     b.anchored_backdrop(anchor)
         .wheel_dismiss_below(true)
-        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+        .on_press(move |s: &mut S, tx: &mut Tx| {
             tx.instant();
             lens(s).close_menu();
         })
@@ -268,7 +268,7 @@ fn group_overlay<S: 'static>(
                         k.hover = None;
                     }
                 })
-                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                .on_press(move |s: &mut S, tx: &mut Tx| {
                     tx.instant();
                     if let Some(target) = lens(s).pick_hit(groups, hit) {
                         tx.scroll_into_view(target);
@@ -384,7 +384,7 @@ fn choice_overlay<S: 'static>(
                     k.hot_opt = None;
                 }
             })
-            .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+            .on_press(move |s: &mut S, tx: &mut Tx| {
                 tx.instant();
                 let k = lens(s);
                 k.change(&d, j as f32);

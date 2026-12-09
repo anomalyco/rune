@@ -203,7 +203,7 @@ pub(crate) fn ghost_button<S: 'static>(
         .press(theme.surface_press)
         .hover_motion(rune::tok::motion::INSTANT, rune::tok::motion::INSTANT_EXIT)
         .shrink_by(0.0)
-        .on_press_tx(move |s: &mut S, tx: &mut Tx| cb(s, action, tx))
+        .on_press(move |s: &mut S, tx: &mut Tx| cb(s, action, tx))
         .child(
             text(label)
                 .font(if active {
@@ -252,7 +252,7 @@ fn icon_button<S: 'static>(
             .hover(theme.surface_hover)
             .press(theme.surface_press)
             .hover_motion(rune::tok::motion::INSTANT, rune::tok::motion::INSTANT_EXIT)
-            .on_press_tx(move |s: &mut S, tx: &mut Tx| cb(s, action, tx));
+            .on_press(move |s: &mut S, tx: &mut Tx| cb(s, action, tx));
     }
     btn.child(glyph)
 }

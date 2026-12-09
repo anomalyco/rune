@@ -725,7 +725,7 @@ pub(super) fn focus_keyboard(s: &G, k: &Kit, _: &mut Vec<El>) -> El {
         .child(
             Button::new("Focus menu container")
                 .variant(ButtonVariant::Outline)
-                .on_press_tx(|_: &mut G, tx: &mut Tx| tx.focus("focus-menu", true))
+                .on_press(|_: &mut G, tx: &mut Tx| tx.focus("focus-menu", true))
                 .build(k)
                 .key("focus-menu-btn"),
         )

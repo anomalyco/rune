@@ -92,7 +92,7 @@ impl crate::Tx {
     /// # use rune::{Tx, el};
     /// # struct App { link_error: Option<String> }
     /// # let _ = el()
-    /// .on_press_tx(|_: &mut App, tx: &mut Tx| {
+    /// .on_press(|_: &mut App, tx: &mut Tx| {
     ///     let _ = tx.open_url_then("https://example.com/", |s: &mut App, result, _| {
     ///         s.link_error = result.err().map(|e| e.to_string());
     ///     });

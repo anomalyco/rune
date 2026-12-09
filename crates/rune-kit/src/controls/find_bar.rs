@@ -481,15 +481,15 @@ impl FindBar {
                 && let Some(step) = hooks.on_step
             {
                 let step_prev = step.clone();
-                prev = prev.on_press_handler(TxHandler::from_erased(move |s, tx| {
+                prev = prev.on_press(TxHandler::from_erased(move |s, tx| {
                     step_prev.call(s, false, tx);
                 }));
-                next = next.on_press_handler(TxHandler::from_erased(move |s, tx| {
+                next = next.on_press(TxHandler::from_erased(move |s, tx| {
                     step.call(s, true, tx);
                 }));
             }
             if let Some(close_cb) = &hooks.on_close {
-                close = close.on_press_handler(close_cb.clone());
+                close = close.on_press(close_cb.clone());
             }
         }
 

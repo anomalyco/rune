@@ -87,7 +87,7 @@ fn titlebar_button(
         .fill(if active { p.accent.alpha(0.18) } else { p.t.control_track })
         .hover(p.t.hover)
         .press(p.t.press)
-        .on_press_tx(action)
+        .on_press(action)
         .child(
             text(label)
                 .key("label")
@@ -147,7 +147,7 @@ pub(crate) fn sheet_button(
         .fill(if primary { p.accent } else { p.t.control_track })
         .hover(if primary { p.accent.alpha(0.88) } else { p.t.hover })
         .press(p.t.press)
-        .on_press_tx(action)
+        .on_press(action)
         .child(text(label).key("label").font(type_::LABEL).color(if primary { Color::WHITE } else { p.t.text }).a11y_hidden())
 }
 

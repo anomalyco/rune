@@ -273,7 +273,7 @@ pub(crate) fn view(s: &EmojiFamilyDemo, cx: &mut Cx<EmojiFamilyDemo>) -> El {
             .role("button")
             .label(label)
             .checked(active)
-            .on_press_tx(move |s: &mut EmojiFamilyDemo, tx: &mut Tx| {
+            .on_press(move |s: &mut EmojiFamilyDemo, tx: &mut Tx| {
                 if custom {
                     if !s.registered {
                         let _ = tx.add_font(demo_emoji_font());

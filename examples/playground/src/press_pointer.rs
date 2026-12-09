@@ -62,7 +62,7 @@ pub(crate) fn view(s: &PressPointerDemo, cx: &mut Cx<PressPointerDemo>) -> El {
                     row().key("header-action").h(26.0).px(10.0).center().radius(radius::SM)
                         .fill(t.control_track).hover_fill(t.hover)
                         .role("button").label("Header action").focusable(true)
-                        .on_press_tx(|s: &mut PressPointerDemo, tx: &mut Tx| {
+                        .on_press(|s: &mut PressPointerDemo, tx: &mut Tx| {
                             s.record(tx.press_point(), true);
                         })
                         .child(text("Action").font(type_::LABEL).color(t.text)),
@@ -72,7 +72,7 @@ pub(crate) fn view(s: &PressPointerDemo, cx: &mut Cx<PressPointerDemo>) -> El {
                         .fill(t.control_track).hover_fill(t.hover)
                         .cursor(Cursor::Crosshair)
                         .role("button").label("Explicit crosshair").focusable(true)
-                        .on_press_tx(|s: &mut PressPointerDemo, tx: &mut Tx| {
+                        .on_press(|s: &mut PressPointerDemo, tx: &mut Tx| {
                             s.record(tx.press_point(), true);
                         })
                         .child(text("Crosshair").font(type_::LABEL).color(t.text)),
@@ -104,7 +104,7 @@ pub(crate) fn view(s: &PressPointerDemo, cx: &mut Cx<PressPointerDemo>) -> El {
                 .hover_tracks_bounds()
                 .role("button").label("Press & drag outside bounds").focusable(true).press_on_return()
                 .on_hover_change(|s: &mut PressPointerDemo, inside, _| s.card_inside = inside)
-                .on_press_tx(|s: &mut PressPointerDemo, tx: &mut Tx| {
+                .on_press(|s: &mut PressPointerDemo, tx: &mut Tx| {
                     s.record(tx.press_point(), true);
                 })
                 .on_double_press(|s: &mut PressPointerDemo, tx: &mut Tx| {

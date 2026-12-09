@@ -146,7 +146,7 @@ impl Tx {
     /// # fn button() -> El {
     /// el()
     ///     .key("share")
-    ///     .on_press_tx(|_: &mut App, tx: &mut Tx| {
+    ///     .on_press(|_: &mut App, tx: &mut Tx| {
     ///         tx.share(Share::new().url("https://example.com/"), "share", |s: &mut App, result, _| {
     ///             s.shared_to = result.ok().flatten();
     ///         });

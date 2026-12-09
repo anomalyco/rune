@@ -14,7 +14,7 @@ impl LiveCore {
             .child(icon(&CHEVRON_LEFT, 16.0).color(t.text_secondary))
             .child(text("Back").font(type_::LABEL).color(t.text))
             .role("button").label("Back to the app")
-            .on_press_tx(|_: &mut Controls, tx: &mut Tx| tx.close_playground());
+            .on_press(|_: &mut Controls, tx: &mut Tx| tx.close_playground());
         // Back sits at the list's text inset; where the window's own controls take the corner,
         // it goes in the row under them.
         let band = if inset > 0.0 { BAND } else { 0.0 };
@@ -76,7 +76,7 @@ impl LiveCore {
             .child(text(name).font(type_::BODY).color(if on || i == self.selected { t.text } else { t.text_secondary }).truncate())
             .children(mark.into_iter().flatten())
             .role("button").label(name)
-            .on_press_tx(move |_: &mut Controls, tx: &mut Tx| tx.cold_mut().playground.push(Request::Select(i)))
+            .on_press(move |_: &mut Controls, tx: &mut Tx| tx.cold_mut().playground.push(Request::Select(i)))
     }
 
     /// A group's header, keyed by its first story and depth: a disclosure chevron, its name a
@@ -96,7 +96,7 @@ impl LiveCore {
             .child(spacer())
             .child(text(self.count_in(group).to_string()).key(Row::header_key(first, depth).replace("group", "count")).font(type_::LABEL).color(tertiary(t)).ml(6.0))
             .role("button").label(if folded { format!("Show {name}") } else { format!("Hide {name}") })
-            .on_press_tx(move |_: &mut Controls, tx: &mut Tx| {
+            .on_press(move |_: &mut Controls, tx: &mut Tx| {
                 tx.cold_mut().playground.push(Request::Header(group));
                 tx.cold_mut().playground.push(Request::Fold(group, None));
             });

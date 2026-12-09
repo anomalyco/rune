@@ -53,7 +53,7 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
         .child(text("Custom titlebar").color(ink))
         .child(el().grow(1.0))
         .child(button("full-screen", if full_screen { "Exit full screen" } else { "Full screen" })
-            .on_press_tx(move |_: &mut State, tx| tx.set_full_screen(!full_screen)))
+            .on_press(move |_: &mut State, tx: &mut Tx| tx.set_full_screen(!full_screen)))
         .child(button("language", if s.dutch { "NL" } else { "EN" }).on_press(|s: &mut State| {
             s.dutch = !s.dutch;
             apply_labels(s.dutch);

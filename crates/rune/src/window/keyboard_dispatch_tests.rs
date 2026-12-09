@@ -4,7 +4,7 @@ use super::{KeyboardDispatch, should_redraw_after_polled_keys, step_immediate_co
 use crate::frame::clock::FrameClock;
 use crate::input::host_events::{KeyInput, ime_core, keyboard_core};
 use crate::runtime::Runtime;
-use crate::{El, Env, Ime, Key, KeyEvent, Mods, PhysicalKeyCode, TextEdit, TextStyle, col, el, text_input};
+use crate::{El, Env, Ime, Key, KeyEvent, Mods, PhysicalKeyCode, TextEdit, TextStyle, Tx, col, el, text_input};
 
 fn step_rt<S: 'static>(
     policy: KeyboardDispatch,
@@ -161,7 +161,7 @@ fn immediate_dispatch_preserves_fifo_order_with_earlier_pointer_and_ime_events()
         col().size(300.0, 200.0).children([
             el().key("btn")
                 .size(120.0, 40.0)
-                .on_press_tx(|s: &mut S, tx| {
+                .on_press(|s: &mut S, tx: &mut Tx| {
                     s.events.push("click".into());
                     tx.focus("field", false);
                 }),

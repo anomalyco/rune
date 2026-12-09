@@ -80,7 +80,7 @@ fn view(s: &Chat, _: &mut Cx<Chat>) -> El {
     if !s.steer { return page; }
     page.child(col().key("composer").w_full().h(56.0).padding(16.0).fill(oklch(0.26, 0.01, 250.0))
         .child(text("steer-next").key("draft").font(TextStyle::new(13.0, 500.0)).color(Color::WHITE))
-        .on_press_tx(send))
+        .on_press(send))
 }
 
 fn main() {

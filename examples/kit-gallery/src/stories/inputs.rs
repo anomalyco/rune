@@ -335,7 +335,7 @@ pub(super) fn textarea_focus_caret(s: &G, k: &Kit, _: &mut Vec<El>) -> El {
                 .gap(8.0)
                 .child(
                     Button::new("Scroll to top")
-                        .on_press_tx(|_: &mut G, tx: &mut Tx| {
+                        .on_press(|_: &mut G, tx: &mut Tx| {
                             tx.blur();
                             tx.scroll_to_y("focus-caret-area/scroll", 0.0);
                         })
@@ -344,7 +344,7 @@ pub(super) fn textarea_focus_caret(s: &G, k: &Kit, _: &mut Vec<El>) -> El {
                 )
                 .child(
                     Button::new("Focus editor")
-                        .on_press_tx(|_: &mut G, tx: &mut Tx| {
+                        .on_press(|_: &mut G, tx: &mut Tx| {
                             tx.focus("focus-caret-area", true);
                         })
                         .build(k)

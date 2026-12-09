@@ -148,7 +148,7 @@ impl LiveCore {
             .hover(if slowed { selected(t, window_dark) } else { t.hover }).press(t.press)
             .child(text(current).key("playground-time-scale-label").font(type_::LABEL).color(if slowed { t.text } else { t.text_secondary }))
             .role("button").label("Animation speed").help(format!("Animation speed ({current})"))
-            .on_press_tx(move |_: &mut Controls, tx: &mut Tx| {
+            .on_press(move |_: &mut Controls, tx: &mut Tx| {
                 if !crate::popup_menu_supported() {
                     tx.cold_mut().playground.push(Request::TimeScale((scale + 1) % TIME_SCALES.len()));
                     return;

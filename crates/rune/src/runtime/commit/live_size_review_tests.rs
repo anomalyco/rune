@@ -262,7 +262,7 @@ fn tween_survives_unrelated_commit_and_smooth_spring_does_not_jump_or_warn() {
                     .h(20.0)
                     .live_width(s.spring_w.smooth(Spring::new(0.4, 0.0)))
                     .fill(PANEL)
-                    .on_press_tx(|st: &mut S, tx: &mut Tx| {
+                    .on_press(|st: &mut S, tx: &mut Tx| {
                         st.spring_w.set(300.0);
                         tx.live_only();
                     }),

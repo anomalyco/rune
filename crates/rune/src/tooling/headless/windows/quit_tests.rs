@@ -525,7 +525,7 @@ fn headless_multi_window_secondary_tx_quit_exits_before_duration() {
         frames: Arc<AtomicUsize>,
     }
     fn child_view(_: &Arc<Mutex<Vec<&'static str>>>, _: &mut Cx<Arc<Mutex<Vec<&'static str>>>>) -> El {
-        el().key("quit-btn").w_full().h_full().on_press_tx(|_: &mut Arc<Mutex<Vec<&'static str>>>, tx| tx.quit())
+        el().key("quit-btn").w_full().h_full().on_press(|_: &mut Arc<Mutex<Vec<&'static str>>>, tx: &mut Tx| tx.quit())
     }
     fn main_poll(s: &mut MainState, _: f64, _: &mut Tx) -> bool {
         s.frames.fetch_add(1, Ordering::Relaxed);
@@ -589,7 +589,7 @@ fn headless_on_quit_cleanup_holds_until_idle_and_exits_when_token_finishes() {
         el().key("quit-btn")
             .w_full()
             .h_full()
-            .on_press_tx(|_: &mut CleanupApp, tx| tx.quit())
+            .on_press(|_: &mut CleanupApp, tx: &mut Tx| tx.quit())
             .child(text(label).key("label"))
     }
     fn poll(s: &mut CleanupApp, _: f64, _: &mut Tx) -> bool {

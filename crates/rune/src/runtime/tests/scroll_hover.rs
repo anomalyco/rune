@@ -87,7 +87,7 @@ fn a_hover_a_glide_carried_out_of_view_lets_go_at_once() {
 /// Forty rows, each darkening while pressed and gliding twenty rows on when pressed.
 fn pressing(_: &(), _: &mut Cx<()>) -> El {
     let rows = col().key("rows").w_full().children((0..40).map(|k| crate::row().key(format!("r{k}")).w_full().h(20.0)
-        .press(Color::WHITE).press_scale(0.9).on_press_tx(|_: &mut (), tx: &mut Tx| tx.scroll_to("scroll", 0.0, 400.0))));
+        .press(Color::WHITE).press_scale(0.9).on_press(|_: &mut (), tx: &mut Tx| tx.scroll_to("scroll", 0.0, 400.0))));
     col().size(200.0, 200.0).child(col().key("scroll").size(200.0, 200.0).scroll(crate::ScrollSpec { stick_bottom: false }).child(rows))
 }
 

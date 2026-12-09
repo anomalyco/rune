@@ -298,7 +298,7 @@ pub(super) fn markdown_wrap_and_frames(_: &G, k: &Kit, _: &mut Vec<El>) -> El {
             let hdr = row().w_full().center_y().justify_between()
                 .child(text(format!("Diff #{} · {lines} lines", df.index + 1)).font(kit.ty.small_medium).color(kit.c.text_base))
                 .child(Button::new("Copy patch").variant(ButtonVariant::Ghost).control_size(ControlSize::Small)
-                    .on_press_tx(move |_: &mut G, tx: &mut Tx| tx.copy(&patch)).build(&kit).key(format!("copy-diff-{}", df.index)));
+                    .on_press(move |_: &mut G, tx: &mut Tx| tx.copy(&patch)).build(&kit).key(format!("copy-diff-{}", df.index)));
             col().key(format!("diff-{}", df.index)).w_full().gap(4.0).child(hdr).child(card)
         })
         .build(k);

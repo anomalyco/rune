@@ -148,7 +148,7 @@ fn headless_timer_split_preserves_visibility_layout_order_and_delays_input() {
                 el().key("btn")
                     .w(40.0)
                     .h(40.0)
-                    .on_press_tx(|s: &mut State, tx: &mut Tx| s.press_clock = Some(tx.clock())),
+                    .on_press(|s: &mut State, tx: &mut Tx| s.press_clock = Some(tx.clock())),
             )
             .child(el().key("spacer").w_full().h(s.top))
             .child(

@@ -38,7 +38,7 @@ fn fullscreen_viewer_touch_tap_toggles_controls_without_hover_move() {
                                 s.local_moves.push(p);
                                 s.controls_visible = true;
                             })
-                            .on_press_tx(|s: &mut Viewer, tx| {
+                            .on_press(|s: &mut Viewer, tx: &mut Tx| {
                                 s.presses.push((tx.touch_tap(), tx.press_point().map(|p| p.touch())));
                                 s.controls_visible = !s.controls_visible;
                             }),
@@ -243,7 +243,7 @@ fn double_press_sets_touch_tap_and_press_point_modality() {
         el().key("btn")
             .size(160.0, 80.0)
             .on_pointer_move_local(|s: &mut S, _, _| s.moves += 1)
-            .on_press_tx(|s: &mut S, tx| {
+            .on_press(|s: &mut S, tx: &mut Tx| {
                 s.events.push(("press", tx.touch_tap(), tx.press_point().map(|p| p.touch())));
             })
             .on_double_press(|s: &mut S, tx: &mut crate::Tx| {

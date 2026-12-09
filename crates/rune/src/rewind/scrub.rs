@@ -187,7 +187,7 @@ impl Scrub {
                 let scrub = lens(s);
                 scrub.picked = if scrub.picked == Some(id) { None } else { Some(id) };
             }),
-            send: &|e| e.on_press_tx(move |s: &mut S, tx: &mut Tx| if let Some(sent) = lens(s).sent() { on_send(s, sent, tx); }),
+            send: &|e| e.on_press(move |s: &mut S, tx: &mut Tx| if let Some(sent) = lens(s).sent() { on_send(s, sent, tx); }),
             note: &|e| e
                 .on_edit(move |s: &mut S| &mut lens(s).note)
                 .on_submit(move |s: &mut S, tx: &mut Tx| if let Some(sent) = lens(s).sent() { on_send(s, sent, tx); }),

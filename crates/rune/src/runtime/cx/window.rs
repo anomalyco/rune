@@ -291,13 +291,13 @@ impl<S> Cx<S> {
     /// shortcuts, the window manager, or [`Tx::set_full_screen`] / [`Tx::toggle_full_screen`].
     ///
     /// ```
-    /// # use rune::{Cx, El, row, text};
+    /// # use rune::{Cx, El, Tx, row, text};
     /// fn titlebar(_: &(), cx: &mut Cx<()>) -> El {
     ///     let full = cx.is_full_screen();
     ///     row()
     ///         .pl(cx.titlebar_inset())
     ///         .child(text(if full { "Exit full screen" } else { "Full screen" }))
-    ///         .on_press_tx(move |_: &mut (), tx| tx.set_full_screen(!full))
+    ///         .on_press(move |_: &mut (), tx: &mut Tx| tx.set_full_screen(!full))
     /// }
     /// ```
     #[inline(always)]

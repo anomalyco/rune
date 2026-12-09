@@ -134,7 +134,7 @@ pub(crate) fn presets<S: 'static>(cx: Ctx<'_, S>, g: &Group) -> El {
             .radius(6.0)
             .fill(if on { st.raised } else { Color::TRANSPARENT })
             .hover(st.fill_hover)
-            .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+            .on_press(move |s: &mut S, tx: &mut Tx| {
                 tx.instant();
                 lens(s).apply(&g1, &n1);
             })
@@ -162,7 +162,7 @@ pub(crate) fn presets<S: 'static>(cx: Ctx<'_, S>, g: &Group) -> El {
             .center()
             .radius(6.0)
             .hover(st.fill_hover)
-            .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+            .on_press(move |s: &mut S, tx: &mut Tx| {
                 tx.instant();
                 lens(s).save(&g);
             })
@@ -270,7 +270,7 @@ pub(crate) fn shape(d: &Knob, w: f32, dot: bool) -> Shape {
 fn choice<S: 'static>(cx: Ctx<'_, S>, id: Id, d: Knob, keyed: bool) -> El {
     let lens = cx.lens;
     // A click anywhere on the row, not only on an option, puts the keyboard on it for ←→.
-    hovers(choice_row(cx, id, d, keyed), lens, id, d).on_press_tx(move |s: &mut S, tx: &mut Tx| {
+    hovers(choice_row(cx, id, d, keyed), lens, id, d).on_press(move |s: &mut S, tx: &mut Tx| {
         tx.instant();
         touch(lens(s), id);
     })
@@ -312,7 +312,7 @@ fn choice_row<S: 'static>(cx: Ctx<'_, S>, id: Id, d: Knob, keyed: bool) -> El {
                             k.hot_opt = None;
                         }
                     })
-                    .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                    .on_press(move |s: &mut S, tx: &mut Tx| {
                         tx.instant();
                         let k = lens(s);
                         k.close_menu();
@@ -365,7 +365,7 @@ fn choice_row<S: 'static>(cx: Ctx<'_, S>, id: Id, d: Knob, keyed: bool) -> El {
                         k.hot_opt = None;
                     }
                 })
-                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                .on_press(move |s: &mut S, tx: &mut Tx| {
                     tx.instant();
                     let k = lens(s);
                     let cur = k.get(&d).round() as usize;

@@ -40,7 +40,7 @@ impl<S: 'static> ControlsBind for FrameHandlers<S> {
         match &self.zoom {
             Some(z) => {
                 let f = z.zoom_out.clone();
-                b.on_press_tx(move |s: &mut S, tx: &mut Tx| f(s, tx))
+                b.on_press(move |s: &mut S, tx: &mut Tx| f(s, tx))
             }
             None => b,
         }
@@ -50,7 +50,7 @@ impl<S: 'static> ControlsBind for FrameHandlers<S> {
         match &self.zoom {
             Some(z) => {
                 let f = z.zoom_in.clone();
-                b.on_press_tx(move |s: &mut S, tx: &mut Tx| f(s, tx))
+                b.on_press(move |s: &mut S, tx: &mut Tx| f(s, tx))
             }
             None => b,
         }
@@ -60,7 +60,7 @@ impl<S: 'static> ControlsBind for FrameHandlers<S> {
         match &self.zoom {
             Some(z) => {
                 let f = z.fit.clone();
-                b.on_press_tx(move |s: &mut S, tx: &mut Tx| f(s, tx))
+                b.on_press(move |s: &mut S, tx: &mut Tx| f(s, tx))
             }
             None => b,
         }
@@ -68,7 +68,7 @@ impl<S: 'static> ControlsBind for FrameHandlers<S> {
 
     fn close(&self, b: IconButton) -> IconButton {
         let close = self.close.clone();
-        b.on_press_tx(move |s: &mut S, tx: &mut Tx| {
+        b.on_press(move |s: &mut S, tx: &mut Tx| {
             if let Some(c) = &close {
                 c(s, tx);
             }

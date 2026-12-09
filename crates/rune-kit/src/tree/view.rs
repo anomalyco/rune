@@ -433,7 +433,7 @@ impl<S: 'static, T: 'static> TreeBind for TreeHandlers<S, T> {
             // A click selects the row (Shift extends and Cmd toggles, in a multi-select tree);
             // on a folder it also opens or closes it, as a file tree's does.
             let (pick, sel, toggle, get_mut) = (id.clone(), sel.clone(), toggle.clone(), get_mut.clone());
-            e = e.on_press_tx(move |s: &mut S, tx: &mut Tx| {
+            e = e.on_press(move |s: &mut S, tx: &mut Tx| {
                 let toggled = get_mut(s).meta.click_row(&pick, openable, tx.mods());
                 if let Some(f) = &sel { f(s, &pick, tx); }
                 if let (Some(f), Some(open)) = (&toggle, toggled) { f(s, &pick, open, tx); }

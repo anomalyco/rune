@@ -66,7 +66,7 @@ pub(crate) fn upload_view(u: &Upload, cx: &mut Cx<Upload>) -> El {
         .child(row().key("upload-toggle").h(28.0).px(14.0).center().radius(radius::SM).fill(t.control_track).hover(t.hover)
             .child(text(label).font(type_::LABEL).color(t.text))
             .role("button").label(label)
-            .on_press_tx(|u: &mut Upload, tx: &mut Tx| {
+            .on_press(|u: &mut Upload, tx: &mut Tx| {
                 if u.progress == 100 { u.progress = 0; }
                 u.running = !u.running;
                 tx.wake_after(Duration::ZERO);
@@ -193,7 +193,7 @@ pub(crate) fn runtime_font_view(s: &RuntimeFont, cx: &mut Cx<RuntimeFont>) -> El
                     row().key("register-font").h(28.0).px(12.0).center().radius(radius::SM).fill(t.control_track).hover(t.hover)
                         .child(text("Register font bytes").font(type_::LABEL).color(t.text))
                         .role("button").label("Register font bytes").focusable(true)
-                        .on_press_tx(|s: &mut RuntimeFont, tx: &mut Tx| {
+                        .on_press(|s: &mut RuntimeFont, tx: &mut Tx| {
                             s.families = tx.add_font(RUNTIME_FONT);
                             s.active = !s.families.is_empty();
                         }),
@@ -369,7 +369,7 @@ pub(crate) fn inspector_view(s: &ElementInspector, cx: &mut Cx<ElementInspector>
                         row().key("inspect-btn").h(28.0).px(12.0).center().radius(radius::SM).fill(t.control_track).hover(t.hover)
                             .role("button").label("Inspect frame").description("Reads presented ElementInfo list").focusable(true)
                             .child(text("Inspect frame").font(type_::LABEL).color(t.text))
-                            .on_press_tx(|_: &mut ElementInspector, tx: &mut Tx| {
+                            .on_press(|_: &mut ElementInspector, tx: &mut Tx| {
                                 tx.read_elements::<ElementInspector>(|s, elements, _| s.capture(elements));
                             }),
                     )
@@ -448,7 +448,7 @@ pub(crate) fn focus_card_view(s: &FocusCard, cx: &mut Cx<FocusCard>) -> El {
                 .child(
                     row().key("blur-btn").h(26.0).px(10.0).center().radius(radius::SM).fill(t.control_track).hover(t.hover)
                         .role("button").label("Blur").focusable(true)
-                        .on_press_tx(|_: &mut FocusCard, tx: &mut Tx| tx.blur())
+                        .on_press(|_: &mut FocusCard, tx: &mut Tx| tx.blur())
                         .child(text("Blur").font(type_::LABEL).color(t.text)),
                 )
                 .child(text(status).key("focus-status").font(type_::LABEL).color(t.text_secondary)),

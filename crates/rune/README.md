@@ -102,7 +102,7 @@ libraries are linked (clipboard then uses `wl-clipboard-rs` over Wayland data-co
   `row()`, `col()`, `el()`, and `text()`. Explicit `.key(..)` strings preserve retained identity
   across commits; scope app keys (or use `"parent/child"` paths) so they don't collide with
   component internals.
-- **Queued handlers:** `.on_press(|s: &mut S| ..)`, `.on_press_tx(|s, tx| ..)`, and
+- **Queued handlers:** `.on_press(|s: &mut S| ..)`, `.on_press(|s: &mut S, tx: &mut Tx| ..)`, and
   `.on_drag(|s, drag, tx| ..)` queue mutations between frames with `&mut S`, then re-run `view`
   and retarget spring tracks. Pointer hover and press states retarget tracks directly without
   re-running `view`.

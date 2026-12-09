@@ -282,7 +282,7 @@ fn in_frame_button_handler_captures_anchor_pre_commit_and_applies_callback_next_
     }
 
     fn view(s: &App, _: &mut Cx<App>) -> El {
-        let btn = el().key("btn").size(80.0, 24.0).on_press_tx(|s: &mut App, tx| {
+        let btn = el().key("btn").size(80.0, 24.0).on_press(|s: &mut App, tx: &mut Tx| {
             s.narrowed = true;
             let query = HighlightLayoutQuery::new("scroll", ["m-0", "m-1", "m-2"])
                 .previous_key("m-0");

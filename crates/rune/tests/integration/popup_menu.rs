@@ -45,7 +45,7 @@ fn view(s: &AppState, _: &mut Cx<AppState>) -> El {
         .child(
             el().key("theme").role("button").label("Theme").size(100.0, 28.0)
                 .child(text(format!("Theme: {}", s.theme)).key("theme-label"))
-                .on_press_tx(|s: &mut AppState, tx: &mut Tx| {
+                .on_press(|s: &mut AppState, tx: &mut Tx| {
                     let menu = PopupMenu::picker([("system", "System"), ("dark", "Dark")], &s.theme);
                     tx.popup_menu(menu, "theme", |s: &mut AppState, picked, _| {
                         if let Some(id) = picked { s.theme = id.into(); }

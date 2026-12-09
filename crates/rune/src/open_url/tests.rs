@@ -1,5 +1,5 @@
 use super::*;
-use crate::{Cx, Env, Runtime, el::{El, el}};
+use crate::{Cx, Env, Runtime, Tx, el::{El, el}};
 
 #[test]
 fn allows_web_and_mail_links_only() {
@@ -107,7 +107,7 @@ fn check_href_blocks_unsafe_schemes_and_allows_web_and_relative_links() {
 fn headless_runs_record_the_request_and_open_nothing() {
     fn view(seen: &Vec<&'static str>, _: &mut Cx<Vec<&'static str>>) -> El {
         let _ = seen;
-        el().key("btn").size(10.0, 10.0).on_press_tx(|seen: &mut Vec<&'static str>, tx| {
+        el().key("btn").size(10.0, 10.0).on_press(|seen: &mut Vec<&'static str>, tx: &mut Tx| {
             seen.push("handler");
             tx.open_url("https://example.com/clicked").unwrap();
         })

@@ -291,7 +291,7 @@ fn chip(
         .border(0.5, t.text.alpha(0.16))
         .hover(t.text.alpha(0.08))
         .items_center()
-        .on_press_tx(on_press)
+        .on_press(on_press)
         .child(text(label).color(t.text).nowrap())
 }
 

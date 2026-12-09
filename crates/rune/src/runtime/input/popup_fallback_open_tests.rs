@@ -209,7 +209,7 @@ fn deferred_modal_pick_closes_before_commit_and_sync_resolve_closes_request() {
                 .role("menu")
                 .absolute(10.0, 10.0)
                 .modal_tx(true, |_: &mut S, tx: &mut Tx| tx.resolve_popup_menu(None))
-                .child(el().key("modal-item").size(120.0, 28.0).focusable(true).on_press_tx(|_: &mut S, tx: &mut Tx| {
+                .child(el().key("modal-item").size(120.0, 28.0).focusable(true).on_press(|_: &mut S, tx: &mut Tx| {
                     tx.resolve_popup_menu(Some("ok"));
                 }));
             root = root.child(surface);

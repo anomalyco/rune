@@ -326,7 +326,7 @@ fn host_text_menus_precedence_long_press_blank_paste_and_cut_paste_flow() {
                     .size(300.0, 32.0),
             )
             .child(
-                el().key("btn").size(120.0, 32.0).on_press_tx(|_: &mut S, tx: &mut Tx| {
+                el().key("btn").size(120.0, 32.0).on_press(|_: &mut S, tx: &mut Tx| {
                     let m = PopupMenu::new().item(PopupItem::new("one", "One"));
                     tx.popup_menu(m, "btn", |s: &mut S, picked, _| {
                         s.app_picks.push(picked.map(str::to_owned));

@@ -145,7 +145,7 @@ impl<S: 'static> DiffBind for DiffHandlers<S> {
 
     fn bind_plus(&self, el: El, f: usize, at: LineRef) -> El {
         let (get, cb, filter) = (self.get_mut.clone(), self.on_comment.clone(), self.comment_filter.clone());
-        el.on_press_tx(move |s: &mut S, tx| {
+        el.on_press(move |s: &mut S, tx: &mut Tx| {
             if filter.as_ref().is_some_and(|allow| !allow(f, at)) {
                 return;
             }
@@ -165,7 +165,7 @@ impl<S: 'static> DiffBind for DiffHandlers<S> {
 
     fn bind_expand(&self, el: El, f: usize, gap: usize, how: Expand, shift_all: bool) -> El {
         let get = self.get_mut.clone();
-        el.on_press_tx(move |s: &mut S, tx: &mut Tx| {
+        el.on_press(move |s: &mut S, tx: &mut Tx| {
             let how = if shift_all && tx.mods().shift { Expand::All } else { how };
             get(s).expand(f, gap, how);
         })
@@ -173,12 +173,12 @@ impl<S: 'static> DiffBind for DiffHandlers<S> {
 
     fn bind_expand_both(&self, el: El, f: usize, gap: usize, first: bool, last: bool) -> El {
         let get = self.get_mut.clone();
-        el.on_press_tx(move |s: &mut S, _| expand_ends(get(s), f, gap, first, last))
+        el.on_press(move |s: &mut S| expand_ends(get(s), f, gap, first, last))
     }
 
     fn bind_toggle_file(&self, el: El, f: usize, sticky: bool) -> El {
         let (get, on_toggle) = (self.get_mut.clone(), self.on_file_toggle.clone());
-        el.on_press_tx(move |s: &mut S, tx| {
+        el.on_press(move |s: &mut S, tx: &mut Tx| {
             if let Some(expanded) = toggle_file(get(s), f, sticky, tx)
                 && let Some(cb) = &on_toggle
             {

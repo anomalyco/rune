@@ -64,7 +64,7 @@ fn section<S: 'static>(cx: Ctx<'_, S>, groups: &'static [Group], s: &Section) ->
                 .radius(7.0)
                 .fill(if on { st.fill_hover } else { st.bg })
                 .sticky_top(0.0)
-                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                .on_press(move |s: &mut S, tx: &mut Tx| {
                     let k = lens(s);
                     tx.motion(k.fold_spring());
                     k.set_folded(p, open);
@@ -119,7 +119,7 @@ fn group<S: 'static>(cx: Ctx<'_, S>, groups: &'static [Group], sub: &Sub, sticky
                 k.hover = None;
             }
         })
-        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+        .on_press(move |s: &mut S, tx: &mut Tx| {
             let k = lens(s);
             tx.motion(k.fold_spring());
             k.set_folded(name, open);
@@ -165,7 +165,7 @@ pub(crate) fn tabs<S: 'static>(st: Style, lens: fn(&mut S) -> &mut Knobs, plan: 
                 .role("tab")
                 .label(p)
                 .h(26.0)
-                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                .on_press(move |s: &mut S, tx: &mut Tx| {
                     tx.instant();
                     let k = lens(s);
                     k.tab = Some(p.to_owned());

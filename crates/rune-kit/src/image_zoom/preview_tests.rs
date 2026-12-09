@@ -1,4 +1,4 @@
-use rune::{Color, Cx, El, Env, Key, KeyEvent, Mods, Runtime, Transition, el, row, text};
+use rune::{Color, Cx, El, Env, Key, KeyEvent, Mods, Runtime, Transition, Tx, el, row, text};
 
 use super::{CLOSE_KEY, ImageZoom, KEY, Preview, PreviewFrame};
 use crate::Kit;
@@ -617,7 +617,7 @@ fn preview_controls_bar_and_flanks_expose_no_unnamed_buttons_and_block_backdrop_
                 )
                 .trailing(
                     crate::Button::new("Download")
-                        .on_press_tx(|s: &mut App, _| s.downloads += 1)
+                        .on_press(|s: &mut App, _: &mut Tx| s.downloads += 1)
                         .build(&k)
                         .key("download-btn"),
                 );

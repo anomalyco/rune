@@ -375,7 +375,7 @@ fn presented_damage_scaling_and_tx_readers() {
                     .size(100.0, 40.0)
                     .ml(5.0)
                     .mt(7.0)
-                    .on_press_tx(|_: &mut State, tx| {
+                    .on_press(|_: &mut State, tx: &mut Tx| {
                         tx.read_frame_damage(|s: &mut State, dmg, _| {
                             s.typed_damage = Some(dmg.clone());
                         });

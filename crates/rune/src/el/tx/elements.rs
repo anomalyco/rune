@@ -15,13 +15,13 @@ impl Tx {
     /// wait until the next frame.
     ///
     /// ```
-    /// use rune::{Color, Cx, El, Env, Runtime, el};
+    /// use rune::{Color, Cx, El, Env, Runtime, Tx, el};
     ///
     /// #[derive(Default)]
     /// struct State { bordered: usize }
     ///
     /// fn view(_: &State, _: &mut Cx<State>) -> El {
-    ///     el().key("card").size(80.0, 40.0).border(1.0, Color::WHITE).on_press_tx(|_: &mut State, tx| {
+    ///     el().key("card").size(80.0, 40.0).border(1.0, Color::WHITE).on_press(|_: &mut State, tx: &mut Tx| {
     ///         tx.read_elements(|s: &mut State, elements, _| {
     ///             s.bordered = elements.iter().filter(|e| e.border_color.is_some()).count();
     ///         });
@@ -62,13 +62,13 @@ impl Tx {
     /// snapshot. Queries made by `f` itself wait until the next frame.
     ///
     /// ```
-    /// use rune::{Cx, El, Env, Runtime, el};
+    /// use rune::{Cx, El, Env, Runtime, Tx, el};
     ///
     /// #[derive(Default)]
     /// struct State { last_commit: u64, rebuilt: usize }
     ///
     /// fn view(_: &State, _: &mut Cx<State>) -> El {
-    ///     el().key("card").size(80.0, 40.0).on_press_tx(|_: &mut State, tx| {
+    ///     el().key("card").size(80.0, 40.0).on_press(|_: &mut State, tx: &mut Tx| {
     ///         tx.read_frame_damage(|s: &mut State, dmg, _| {
     ///             s.last_commit = dmg.commit;
     ///             s.rebuilt = dmg.rebuilt.len();

@@ -633,7 +633,7 @@ impl Tx {
     /// # struct App { error: Option<String> }
     /// # impl App { fn import(&mut self, _: PathBuf) {} }
     /// # let _ = el()
-    /// .on_press_tx(|_: &mut App, tx: &mut Tx| {
+    /// .on_press(|_: &mut App, tx: &mut Tx| {
     ///     let options = FileDialogOptions { title: "Import".into(), ..Default::default() }.filter("Export", &["json"]);
     ///     tx.open_file(options, |s: &mut App, result, _| match result {
     ///         Ok(Some(path)) => s.import(path),
@@ -659,7 +659,7 @@ impl Tx {
     /// # struct App { error: Option<String> }
     /// # impl App { fn import_all(&mut self, _: Vec<PathBuf>) {} }
     /// # let _ = el()
-    /// .on_press_tx(|_: &mut App, tx: &mut Tx| {
+    /// .on_press(|_: &mut App, tx: &mut Tx| {
     ///     let options = FileDialogOptions { title: "Import".into(), ..Default::default() }.filter("CSV", &["csv"]);
     ///     tx.open_files(options, |s: &mut App, result, _| match result {
     ///         Ok(Some(paths)) => s.import_all(paths),

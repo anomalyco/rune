@@ -4,7 +4,7 @@
 //! (`slider`, `spinbutton`), and the canvas `aria-activedescendant` focus proxy.
 
 use rune::tok::{self, type_};
-use rune::{AppSpec, Cx, El, col, el, row, text};
+use rune::{AppSpec, Cx, El, Tx, col, el, row, text};
 use wasm_bindgen::prelude::*;
 
 #[wasm_bindgen(inline_js = "
@@ -85,7 +85,7 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
                 .radius(6.0)
                 .fill(t.control_off)
                 .child(text("Focus volume").font(type_::LABEL).color(t.text))
-                .on_press_tx(|_: &mut State, tx| tx.focus("volume", true)),
+                .on_press(|_: &mut State, tx: &mut Tx| tx.focus("volume", true)),
         );
 
     let menu = col()

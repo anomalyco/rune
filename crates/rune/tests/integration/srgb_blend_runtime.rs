@@ -4,7 +4,7 @@
 use rune::color::over;
 use rune::render::{Gpu, OFFSCREEN_FORMAT, OFFSCREEN_FORMAT_LINEAR, Offscreen, Renderer};
 use rune::text::TextSystem;
-use rune::{Color, Cx, El, Env, Runtime, el};
+use rune::{Color, Cx, El, Env, Runtime, Tx, el};
 
 const RED: Color = Color { r: 1.0, g: 0.0, b: 0.0, a: 1.0 };
 
@@ -112,7 +112,7 @@ fn a_headless_run_follows_a_live_switch() {
     let view = |_: &(), _: &mut Cx<()>| {
         el().size(40.0, 40.0).fill(RED)
             .child(el().size(40.0, 40.0).fill(Color::WHITE.alpha(0.5)))
-            .on_press_tx(|_: &mut (), tx| tx.set_srgb_blend(true))
+            .on_press(|_: &mut (), tx: &mut Tx| tx.set_srgb_blend(true))
     };
     App::new(AppSpec::new("srgb-live", (40.0, 40.0), || (), view)).srgb_blend(false).compositor(Watch)
         .args(["--snap", png.to_str().unwrap(), "--scale", "1", "--script", script.to_str().unwrap(), "--at", "0.5"].map(String::from))

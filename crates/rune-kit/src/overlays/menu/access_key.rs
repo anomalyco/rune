@@ -69,7 +69,7 @@ impl SelectEntry {
                 }
             }),
             press: Rc::new(|e: El, h: SelectFn| {
-                e.on_press_tx(move |s: &mut S, tx: &mut Tx| h(s as &mut AnyState, tx))
+                e.on_press(move |s: &mut S, tx: &mut Tx| h(s as &mut AnyState, tx))
             }),
             key: Rc::new(|e: El, h: KeyFn| {
                 e.chain_on_key(move |s: &mut S, ev: &KeyEvent, tx: &mut Tx| {

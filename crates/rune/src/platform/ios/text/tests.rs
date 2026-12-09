@@ -6,7 +6,7 @@ use crate::edit::{Ime, ImeText, TextEdit};
 use crate::runtime::{KeyboardEdit, KeyboardTarget};
 use crate::{
     App, AppSpec, Cx, El, Env, ImePurpose, InputMode, Key, KeyEvent, Runtime, TextStyle,
-    TouchPhase, col, el, text_input,
+    TouchPhase, Tx, col, el, text_input,
 };
 
 use super::doc::{DocKind, TextDoc, byte_to_utf16, utf16_len, utf16_to_byte_ceil, utf16_to_byte_floor};
@@ -340,7 +340,7 @@ fn two_field_view(s: &TwoFieldState, _cx: &mut Cx<TwoFieldState>) -> El {
         .key("btn")
         .focusable(true)
         .size(80.0, 32.0)
-        .on_press_tx(|st: &mut TwoFieldState, tx| {
+        .on_press(|st: &mut TwoFieldState, tx: &mut Tx| {
             if let Some(target) = st.focus_target {
                 tx.focus(target, false);
             } else {

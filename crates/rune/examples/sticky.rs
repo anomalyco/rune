@@ -107,7 +107,7 @@ fn view(s: &State, _: &mut Cx<State>) -> El {
             .stuck_shadow(divider)
             .stuck_shadow(drop)
             .on_drawn_layout(move |st: &mut State, r| st.stuck_px[i] = r[1])
-            .on_press_tx(move |st: &mut State, tx: &mut Tx| {
+            .on_press(move |st: &mut State, tx: &mut Tx| {
                 st.collapsed[i] = !st.collapsed[i];
                 tx.keep_on_screen(&keep_key);
             })

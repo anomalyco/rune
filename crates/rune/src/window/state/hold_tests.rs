@@ -307,7 +307,7 @@ fn immediate_pointer_hold_rearms_and_releases_on_non_holding_input() {
                     s.downs += 1;
                     tx.hold_frame(s.hold_down);
                 })
-                .on_press_tx(|s: &mut State, tx| {
+                .on_press(|s: &mut State, tx: &mut Tx| {
                     s.ups += 1;
                     tx.hold_frame(s.hold_up);
                 })

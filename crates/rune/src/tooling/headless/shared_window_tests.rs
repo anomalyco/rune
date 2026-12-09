@@ -337,7 +337,7 @@ fn shared_window_runtime_open_via_tx_close_and_reopen_in_headless() {
             el().key("insp-inc").size(80.0, 30.0).on_press(|s: &mut AppState| {
                 s.count += 10;
             }),
-            el().key("insp-close").size(80.0, 30.0).on_press_tx(|_: &mut AppState, tx: &mut Tx| {
+            el().key("insp-close").size(80.0, 30.0).on_press(|_: &mut AppState, tx: &mut Tx| {
                 tx.close_window();
             }),
         ])
@@ -346,7 +346,7 @@ fn shared_window_runtime_open_via_tx_close_and_reopen_in_headless() {
     fn main_view(s: &AppState, _: &mut Cx<AppState>) -> El {
         s.log.final_main_count.store(s.count, Ordering::Relaxed);
         col().w_full().h_full().fill(if s.count == 23 { GREEN } else { RED }).motion(Spring::NONE).children([
-            el().key("open-insp").size(80.0, 30.0).on_press_tx(|s: &mut AppState, tx: &mut Tx| {
+            el().key("open-insp").size(80.0, 30.0).on_press(|s: &mut AppState, tx: &mut Tx| {
                 s.log.insp_opens.fetch_add(1, Ordering::Relaxed);
                 let h = tx.open_shared_window(
                     SharedWindowSpec::new("inspector", "Detached Inspector", (120.0, 80.0), insp_view)
@@ -588,7 +588,7 @@ fn shared_window_key_in_single_shared_view_and_all_hooks() {
             el()
                 .key(format!("btn-{key}"))
                 .size(100.0, 40.0)
-                .on_press_tx(|s: &mut State, tx: &mut Tx| {
+                .on_press(|s: &mut State, tx: &mut Tx| {
                     s.presses.push(tx.window_key().map(str::to_owned));
                 }),
             el().key(format!("caret-{key}")).size(2.0, 18.0).ime_cursor(),
@@ -827,7 +827,7 @@ fn shared_window_headless_primary_and_runtime_opened_windows_see_distinct_window
     fn shared_panel_view(_s: &AppState, cx: &mut Cx<AppState>) -> El {
         let key = cx.window_key().unwrap_or("missing").to_owned();
         col().w_full().h_full().fill(BLUE).children([
-            el().key(format!("act-{key}")).size(100.0, 40.0).on_press_tx(|s: &mut AppState, tx: &mut Tx| {
+            el().key(format!("act-{key}")).size(100.0, 40.0).on_press(|s: &mut AppState, tx: &mut Tx| {
                 s.log.presses.lock().unwrap().push(tx.window_key().map(str::to_owned));
             }),
             el().key(format!("layout-{key}")).size(40.0, 20.0),
@@ -847,7 +847,7 @@ fn shared_window_headless_primary_and_runtime_opened_windows_see_distinct_window
         let main_key = cx.window_key().unwrap_or("missing").to_owned();
         col().w_full().h_full().fill(RED).children([
             el().key(format!("primary-{main_key}")).size(40.0, 20.0),
-            el().key("open-panels").size(100.0, 40.0).on_press_tx(|s: &mut AppState, tx: &mut Tx| {
+            el().key("open-panels").size(100.0, 40.0).on_press(|s: &mut AppState, tx: &mut Tx| {
                 s.log.presses.lock().unwrap().push(tx.window_key().map(str::to_owned));
                 for key in ["panel-a", "panel-b"] {
                     let h = tx.open_shared_window(

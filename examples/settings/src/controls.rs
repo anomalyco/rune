@@ -1,7 +1,7 @@
 //! The settings window's rows, switches, segmented controls and backdrop picker.
 
 use rune::tok::{self, motion, radius, space, type_};
-use rune::{Align, Color, ColorScheme, El, MenuItem, Spring, WindowBackdrop, col, el, row, text};
+use rune::{Align, Color, ColorScheme, El, MenuItem, Spring, Tx, WindowBackdrop, col, el, row, text};
 
 use crate::{Paint, Settings, apply_color_scheme, speed_of};
 
@@ -90,7 +90,7 @@ pub(crate) fn segmented(p: Paint, current: ColorScheme) -> El {
                 .center()
                 .radius(radius::SM)
                 .hover(if selected { Color::TRANSPARENT } else { p.t.hover })
-                .on_press_tx(move |s: &mut Settings, tx| {
+                .on_press(move |s: &mut Settings, tx: &mut Tx| {
                     apply_color_scheme(s, a, tx);
                 })
                 .child(
@@ -282,7 +282,7 @@ pub(crate) fn backdrop_row(p: Paint, requested: WindowBackdrop, active: WindowBa
                 .center()
                 .radius(radius::SM)
                 .hover(if selected { Color::TRANSPARENT } else { p.t.hover })
-                .on_press_tx(move |s: &mut Settings, tx| {
+                .on_press(move |s: &mut Settings, tx: &mut Tx| {
                     s.backdrop = b;
                     tx.set_window_backdrop(b);
                 })

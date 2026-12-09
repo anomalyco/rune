@@ -274,7 +274,7 @@ fn runtime_multiple_handlers_and_repeated_same_frame_announcements() {
                         .role("button")
                         .label("Go")
                         .size(100.0, 40.0)
-                        .on_press_tx(|s: &mut App, tx| {
+                        .on_press(|s: &mut App, tx: &mut Tx| {
                             s.poll_announce = true;
                             tx.request_poll();
                             tx.announce("Error one", LiveRegion::Assertive);

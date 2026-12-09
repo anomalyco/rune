@@ -29,7 +29,7 @@ fn unfocused_window_click_reports_activating_across_drag_and_press_handlers() {
                             _ => {}
                         }
                     })
-                    .on_press_tx(|c: &mut Canvas, tx| c.press.push(tx.press_activation())),
+                    .on_press(|c: &mut Canvas, tx: &mut Tx| c.press.push(tx.press_activation())),
             )
     }
 
@@ -76,7 +76,7 @@ fn platform_verdict_distinguishes_activating_click_from_alt_tab_and_unknown_linu
     }
     fn view(_: &State, _: &mut Cx<State>) -> El {
         col().size(200.0, 100.0).child(
-            el().key("btn").size(100.0, 50.0).on_press_tx(|s: &mut State, tx| s.seen.push(tx.press_activation())),
+            el().key("btn").size(100.0, 50.0).on_press(|s: &mut State, tx: &mut Tx| s.seen.push(tx.press_activation())),
         )
     }
 
@@ -145,7 +145,7 @@ fn queued_presses_before_one_frame_keep_their_own_activation_answers() {
                         };
                         s.log.push((tag, tx.press_activation()));
                     })
-                    .on_press_tx(|s: &mut State, tx| s.log.push(("press", tx.press_activation())))
+                    .on_press(|s: &mut State, tx: &mut Tx| s.log.push(("press", tx.press_activation())))
                     .on_double_press(|s: &mut State, tx: &mut crate::Tx| s.log.push(("double", tx.press_activation()))),
             )
     }
@@ -211,7 +211,7 @@ fn secondary_middle_extra_button_link_press_on_down_repeat_and_cancel_carry_acti
                 el().key("down_btn")
                     .size(120.0, 40.0)
                     .press_on_down()
-                    .on_press_tx(|s: &mut State, tx| s.events.push(("press_on_down", tx.press_activation()))),
+                    .on_press(|s: &mut State, tx: &mut Tx| s.events.push(("press_on_down", tx.press_activation()))),
             )
             .child(
                 text("Open docs")
@@ -335,7 +335,7 @@ fn non_mouse_handlers_see_none_and_touch_does_not_consume_just_focused() {
                     .focusable(true)
                     .on_focus_change(|s: &mut State, _, tx| s.non_mouse.push(("focus_change", tx.press_activation())))
                     .on_pointer_move_local(|s: &mut State, _, tx| s.non_mouse.push(("move", tx.press_activation())))
-                    .on_press_tx(|s: &mut State, tx| {
+                    .on_press(|s: &mut State, tx: &mut Tx| {
                         if tx.touch_tap() || tx.press_point().is_none() {
                             s.non_mouse.push(("non_mouse_press", tx.press_activation()));
                         } else {
@@ -409,7 +409,7 @@ fn nonactivating_overlay_reports_ordinary_without_window_focus() {
     }
     fn view(_: &State, _: &mut Cx<State>) -> El {
         col().size(120.0, 60.0).child(
-            el().key("pill").size(100.0, 40.0).on_press_tx(|s: &mut State, tx| s.seen.push(tx.press_activation())),
+            el().key("pill").size(100.0, 40.0).on_press(|s: &mut State, tx: &mut Tx| s.seen.push(tx.press_activation())),
         )
     }
 

@@ -2,7 +2,7 @@
 //! (`El::on_layout`), re-running only when it moves, and settling when a view reads
 //! something its own output resizes.
 use rune::runtime::ElementInfo;
-use rune::{Cx, El, Env, Runtime, ScrollSpec, col, el, row, text};
+use rune::{Cx, El, Env, Runtime, ScrollSpec, Tx, col, el, row, text};
 use std::cell::Cell;
 
 #[derive(Default)]
@@ -608,7 +608,7 @@ fn scale_view(_: &ScaleApp, _: &mut Cx<ScaleApp>) -> El {
             el().key("surface").size(100.0, 80.0)
                 .on_layout_tx(|s: &mut ScaleApp, r, tx| s.layout_tx.push((r, tx.scale())))
                 .on_drawn_layout_tx(|s: &mut ScaleApp, r, tx| s.drawn_tx.push((r, tx.scale())))
-                .on_press_tx(|s: &mut ScaleApp, tx| s.press_scales.push(tx.scale())),
+                .on_press(|s: &mut ScaleApp, tx: &mut Tx| s.press_scales.push(tx.scale())),
         )
         .child(
             el().key("inert-surface").size(50.0, 40.0).inert()

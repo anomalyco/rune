@@ -257,7 +257,7 @@ pub fn cta(bp: Bp, copied: bool) -> El {
     let cargo = cargo_line();
     let copy = row().key("copy").role("button").label(if copied { "Copied" } else { "Copy" }).focusable(true)
         .h(28.0).px(12.0).mr(8.0).radius(14.0).center_y().fill(surface2()).hover(Color::WHITE.alpha(0.04))
-        .on_press_tx(|s: &mut State, tx: &mut Tx| {
+        .on_press(|s: &mut State, tx: &mut Tx| {
             tx.copy(cargo_line());
             s.copied();
         })

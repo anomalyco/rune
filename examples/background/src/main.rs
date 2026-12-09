@@ -62,7 +62,7 @@ fn button(key: &'static str, label: &'static str, t: tok::Theme, f: impl Fn(&mut
         .radius(radius::MD)
         .fill(t.card)
         .border(1.0, t.card_border)
-        .on_press_tx(f)
+        .on_press(f)
         .child(text(label).font(type_::LABEL).color(t.text))
 }
 

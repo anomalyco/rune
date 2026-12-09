@@ -354,7 +354,7 @@ fn window_handle_close_focus_hide_open_and_tx_close_window_work() {
                     col().w_full().h_full().child(
                         el().key("done")
                             .size(100.0, 44.0)
-                            .on_press_tx(|_: &mut PageB, tx: &mut Tx| tx.close_window()),
+                            .on_press(|_: &mut PageB, tx: &mut Tx| tx.close_window()),
                     )
                 },
             ),

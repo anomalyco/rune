@@ -23,7 +23,7 @@ use std::cell::{Cell, RefCell};
 use std::rc::{Rc, Weak};
 
 use crate::bridge::{FnHandle, HostCtx, Key, Val};
-use rune::{Color, El};
+use rune::{Color, El, Tx};
 use rustc_hash::{FxHashMap, FxHashSet};
 
 use crate::handle::{PinGuard, Record};
@@ -386,7 +386,7 @@ fn scroll(el: El, cb: Rc<Callback>, key: Option<Rc<str>>) -> El {
 }
 
 fn reload<S: 'static>(el: El, script: Weak<Inner>) -> El {
-    el.on_press_tx(move |s: &mut S, tx| {
+    el.on_press(move |s: &mut S, tx: &mut Tx| {
         if let Some(script) = script.upgrade() {
             script.around_write(s, Some(tx), |tx| {
                 if let Some(tx) = tx {
@@ -398,7 +398,7 @@ fn reload<S: 'static>(el: El, script: Weak<Inner>) -> El {
 }
 
 fn copy<S: 'static>(el: El, text: Rc<str>) -> El {
-    el.on_press_tx(move |_s: &mut S, tx| {
+    el.on_press(move |_s: &mut S, tx: &mut Tx| {
         tx.copy(text.as_ref());
     })
 }

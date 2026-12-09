@@ -4,7 +4,7 @@
 use std::cell::Cell;
 
 use rune::text::TextSystem;
-use rune::{App, AppSpec, El, Env, Runtime, TextStyle, col, memo, row, text};
+use rune::{App, AppSpec, El, Env, Runtime, TextStyle, Tx, col, memo, row, text};
 
 const INTER: &[u8] = include_bytes!("../../assets/Inter-Regular.ttf");
 const PLEX: &[u8] = include_bytes!("../../../../themes/opencode/assets/fonts/IBMPlexMono-Regular.ttf");
@@ -152,7 +152,7 @@ fn inspector_view(_: &InspectorState, _: &mut rune::Cx<InspectorState>) -> El {
         row().w(90.0).child(text("Long label that fades cleanly").key("sample-fade").font(STYLE).truncate_fade()),
         row().child(text("iiiiiiiiii 0123456789\niiiiiiiiii 0123456789").key("by-line").font(STYLE).by_line()),
         row().key("inspect-btn").size(120.0, 28.0)
-            .on_press_tx(|_: &mut InspectorState, tx| {
+            .on_press(|_: &mut InspectorState, tx: &mut Tx| {
                 tx.read_elements::<InspectorState>(|s, elements, _| {
                     if let Some(e) = elements.iter().find(|e| e.key.as_deref() == Some("sample-trunc")) {
                         s.trunc_size = e.text_size;
