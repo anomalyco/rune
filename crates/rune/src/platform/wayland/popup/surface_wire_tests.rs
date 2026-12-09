@@ -1,0 +1,630 @@
+//! Mock-compositor wire tests for `popup_done`, mid-configure present failures, direct cascade
+//! destroy, `mark_display_dead`, and `wp_viewporter` / `wp_fractional_scale_v1` scaling.
+
+use std::os::unix::net::UnixStream;
+use std::ptr::NonNull;
+use std::sync::Arc;
+use std::time::Duration;
+
+use wayland_client::globals::registry_queue_init;
+use wayland_client::protocol::wl_compositor::WlCompositor;
+use wayland_client::{Connection, Proxy};
+use wayland_protocols::xdg::shell::client::xdg_wm_base::XdgWmBase;
+
+use super::super::positioner::PopupBufferLayout;
+use super::super::wire::{
+    RawOpenParams, WireGrabRequest, WirePopupEvent, WirePopupKey, commit_configured, destroy_popup,
+    drain_events, mark_display_dead, open_raw_with_surface, register_display_thread,
+    set_buffer_scale, shutdown,
+};
+use super::surface_mock::{
+    HostState, ServerCmd, TimelineEvent, WireOp, display_handle, sample_rt, spawn_compositor,
+    spy_factory, wait_for,
+};
+use crate::platform::wayland::wire_test_support::host_read_once;
+use crate::popup::{PopupFallbackReason, PopupId, PopupPlacement};
+
+#[test]
+#[allow(unsafe_code)]
+fn popup_done_present_failure_direct_cascade_and_mark_display_dead_ordering() -> std::io::Result<()>
+{
+    shutdown();
+    let (client, server) = UnixStream::pair()?;
+    let comp = spawn_compositor(server, false, false);
+    let host = Connection::from_socket(client).expect("socket");
+    let ptr = host.display().id().as_ptr() as usize;
+    register_display_thread(ptr);
+
+    let (globals, hq) = registry_queue_init::<HostState>(&host).expect("globals");
+    let qh = hq.handle();
+    let wl_comp = globals
+        .bind::<WlCompositor, _, _>(&qh, 1..=6, ())
+        .expect("compositor");
+    let wm_base = globals
+        .bind::<XdgWmBase, _, _>(&qh, 1..=5, ())
+        .expect("wm_base");
+    let parent_wl = wl_comp.create_surface(&qh, ());
+    let parent_xdg = wm_base.get_xdg_surface(&parent_wl, &qh, ());
+    let parent_ptr = NonNull::new(parent_xdg.id().as_ptr().cast()).expect("parent xdg ptr");
+    host.flush().ok();
+
+    let placement = PopupPlacement::at_point(10.0, 10.0, (160.0, 90.0));
+    let mut rt = sample_rt();
+
+    // 1. Mid-configure present error sends NO ack_configure or window geometry, then drops
+    //    PopupSurface strictly before proxy destroy.
+    let k1 = WirePopupKey {
+        host_id: 2,
+        popup_id: PopupId::from_raw(1),
+    };
+    // SAFETY: socket-pair Wayland Connection and parent xdg_surface are live on this owning thread; shutdown() runs before drop.
+    let _ = unsafe {
+        open_raw_with_surface(
+            display_handle(&host),
+            RawOpenParams {
+                key: k1,
+                parent_xdg_surface: Some(parent_ptr),
+                parent_geometry: None,
+                parent_popup: None,
+                placement: &placement,
+                scale_factor: 1.0,
+                grab: None,
+            },
+            spy_factory(
+                Arc::clone(&comp.timeline),
+                Some(PopupFallbackReason::SurfaceCreationFailed),
+            ),
+        )
+    }
+    .expect("open k1");
+    let ops1 = wait_for(&comp.op_rx, |op| matches!(op, WireOp::SurfaceCommit(_)));
+    let (xdg1, pop1) = ops1
+        .iter()
+        .find_map(|o| match *o {
+            WireOp::GetPopup {
+                xdg_surface, popup, ..
+            } => Some((xdg_surface, popup)),
+            _ => None,
+        })
+        .unwrap();
+    let wl1 = ops1
+        .iter()
+        .find_map(|o| match *o {
+            WireOp::SurfaceCommit(s) => Some(s),
+            _ => None,
+        })
+        .unwrap();
+    comp.cmd_tx
+        .send(ServerCmd::ConfigurePopup {
+            popup: pop1,
+            xdg_surface: xdg1,
+            x: 10,
+            y: 10,
+            w: 160,
+            h: 90,
+            serial: 5,
+        })
+        .ok();
+    for _ in 0..8 {
+        host_read_once(&host);
+        if !drain_events(ptr, 2).is_empty() {
+            break;
+        }
+    }
+    assert_eq!(
+        commit_configured(ptr, k1, 5, 160.0, 90.0, 1.0, rt.core_mut()),
+        Err(PopupFallbackReason::SurfaceCreationFailed)
+    );
+    destroy_popup(ptr, k1);
+    let d1 = wait_for(&comp.op_rx, |op| *op == WireOp::DestroyWlSurface(wl1));
+    assert!(!d1.iter().any(|op| matches!(
+        op,
+        WireOp::AckConfigure { .. } | WireOp::WindowGeometry { .. }
+    )));
+
+    // 2. popup_done marks wire phase Done (refusing further commits) and destroy drops surface first.
+    let k2 = WirePopupKey {
+        host_id: 2,
+        popup_id: PopupId::from_raw(2),
+    };
+    // SAFETY: socket-pair Wayland Connection and parent xdg_surface are live on this owning thread; shutdown() runs before drop.
+    let _ = unsafe {
+        open_raw_with_surface(
+            display_handle(&host),
+            RawOpenParams {
+                key: k2,
+                parent_xdg_surface: Some(parent_ptr),
+                parent_geometry: None,
+                parent_popup: None,
+                placement: &placement,
+                scale_factor: 1.0,
+                grab: Some(WireGrabRequest {
+                    seat: 3,
+                    serial: 20,
+                    required: true,
+                }),
+            },
+            spy_factory(Arc::clone(&comp.timeline), None),
+        )
+    }
+    .expect("open k2");
+    let ops2 = wait_for(&comp.op_rx, |op| matches!(op, WireOp::SurfaceCommit(_)));
+    let (xdg2, pop2) = ops2
+        .iter()
+        .find_map(|o| match *o {
+            WireOp::GetPopup {
+                xdg_surface, popup, ..
+            } => Some((xdg_surface, popup)),
+            _ => None,
+        })
+        .unwrap();
+    let wl2 = ops2
+        .iter()
+        .find_map(|o| match *o {
+            WireOp::SurfaceCommit(s) => Some(s),
+            _ => None,
+        })
+        .unwrap();
+    comp.cmd_tx.send(ServerCmd::PopupDone { popup: pop2 }).ok();
+    let mut saw_done = false;
+    for _ in 0..8 {
+        host_read_once(&host);
+        if drain_events(ptr, 2).contains(&WirePopupEvent::PopupDone { id: k2.popup_id }) {
+            saw_done = true;
+            break;
+        }
+    }
+    assert!(saw_done);
+    assert_eq!(
+        commit_configured(ptr, k2, 6, 160.0, 90.0, 1.0, rt.core_mut()),
+        Err(PopupFallbackReason::ParentPopupNotMapped)
+    );
+    destroy_popup(ptr, k2);
+    let _ = wait_for(&comp.op_rx, |op| *op == WireOp::DestroyWlSurface(wl2));
+    {
+        let tl = comp.timeline.lock().unwrap();
+        let td = tl
+            .iter()
+            .position(|e| {
+                *e == TimelineEvent::SurfaceTeardown {
+                    surface_id: wl2,
+                    display_dead: false,
+                }
+            })
+            .unwrap();
+        let dp = tl
+            .iter()
+            .position(|e| *e == TimelineEvent::Wire(WireOp::DestroyPopup(pop2)))
+            .unwrap();
+        let dx = tl
+            .iter()
+            .position(|e| *e == TimelineEvent::Wire(WireOp::DestroyXdgSurface(xdg2)))
+            .unwrap();
+        let dw = tl
+            .iter()
+            .position(|e| *e == TimelineEvent::Wire(WireOp::DestroyWlSurface(wl2)))
+            .unwrap();
+        assert!(td < dp && dp < dx && dx < dw);
+    }
+
+    // 3. Direct destroy_popup(root) destroys ungrabbed child before grabbed parent!
+    let kr = WirePopupKey {
+        host_id: 2,
+        popup_id: PopupId::from_raw(3),
+    };
+    // SAFETY: socket-pair Wayland Connection and parent xdg_surface are live on this owning thread; shutdown() runs before drop.
+    let _ = unsafe {
+        open_raw_with_surface(
+            display_handle(&host),
+            RawOpenParams {
+                key: kr,
+                parent_xdg_surface: Some(parent_ptr),
+                parent_geometry: None,
+                parent_popup: None,
+                placement: &placement,
+                scale_factor: 1.0,
+                grab: Some(WireGrabRequest {
+                    seat: 3,
+                    serial: 21,
+                    required: true,
+                }),
+            },
+            spy_factory(Arc::clone(&comp.timeline), None),
+        )
+    }
+    .expect("open kr");
+    let opsr = wait_for(&comp.op_rx, |op| matches!(op, WireOp::SurfaceCommit(_)));
+    let (xdgr, popr) = opsr
+        .iter()
+        .find_map(|o| match *o {
+            WireOp::GetPopup {
+                xdg_surface, popup, ..
+            } => Some((xdg_surface, popup)),
+            _ => None,
+        })
+        .unwrap();
+    let wlr = opsr
+        .iter()
+        .find_map(|o| match *o {
+            WireOp::SurfaceCommit(s) => Some(s),
+            _ => None,
+        })
+        .unwrap();
+    comp.cmd_tx
+        .send(ServerCmd::ConfigurePopup {
+            popup: popr,
+            xdg_surface: xdgr,
+            x: 0,
+            y: 0,
+            w: 160,
+            h: 90,
+            serial: 7,
+        })
+        .ok();
+    for _ in 0..8 {
+        host_read_once(&host);
+        if !drain_events(ptr, 2).is_empty() {
+            break;
+        }
+    }
+    commit_configured(ptr, kr, 7, 160.0, 90.0, 1.0, rt.core_mut()).expect("commit kr");
+    let _ = wait_for(
+        &comp.op_rx,
+        |op| matches!(op, WireOp::WindowGeometry { xdg_surface, .. } if *xdg_surface == xdgr),
+    );
+    let kc = WirePopupKey {
+        host_id: 2,
+        popup_id: PopupId::from_raw(4),
+    };
+    // SAFETY: socket-pair Wayland Connection and parent xdg_surface are live on this owning thread; shutdown() runs before drop.
+    let _ = unsafe {
+        open_raw_with_surface(
+            display_handle(&host),
+            RawOpenParams {
+                key: kc,
+                parent_xdg_surface: None,
+                parent_geometry: None,
+                parent_popup: Some(kr.popup_id),
+                placement: &placement,
+                scale_factor: 1.0,
+                grab: None,
+            },
+            spy_factory(Arc::clone(&comp.timeline), None),
+        )
+    }
+    .expect("open kc");
+    let opsc = wait_for(&comp.op_rx, |op| matches!(op, WireOp::SurfaceCommit(_)));
+    let wlc = opsc
+        .iter()
+        .find_map(|o| match *o {
+            WireOp::SurfaceCommit(s) => Some(s),
+            _ => None,
+        })
+        .unwrap();
+    destroy_popup(ptr, kr);
+    let _ = wait_for(&comp.op_rx, |op| *op == WireOp::DestroyWlSurface(wlr));
+    {
+        let tl = comp.timeline.lock().unwrap();
+        let tc = tl
+            .iter()
+            .position(|e| {
+                *e == TimelineEvent::SurfaceTeardown {
+                    surface_id: wlc,
+                    display_dead: false,
+                }
+            })
+            .unwrap();
+        let dwc = tl
+            .iter()
+            .position(|e| *e == TimelineEvent::Wire(WireOp::DestroyWlSurface(wlc)))
+            .unwrap();
+        let dpr = tl
+            .iter()
+            .position(|e| *e == TimelineEvent::Wire(WireOp::DestroyPopup(popr)))
+            .unwrap();
+        assert!(tc < dwc && dwc < dpr);
+    }
+
+    // 4. mark_display_dead immediately abandons surfaces (display_dead = true) in reverse order
+    //    with ZERO Wayland destroy requests sent on the wire.
+    let kd = WirePopupKey {
+        host_id: 2,
+        popup_id: PopupId::from_raw(5),
+    };
+    // SAFETY: socket-pair Wayland Connection and parent xdg_surface are live on this owning thread; shutdown() runs before drop.
+    let _ = unsafe {
+        open_raw_with_surface(
+            display_handle(&host),
+            RawOpenParams {
+                key: kd,
+                parent_xdg_surface: Some(parent_ptr),
+                parent_geometry: None,
+                parent_popup: None,
+                placement: &placement,
+                scale_factor: 1.0,
+                grab: None,
+            },
+            spy_factory(Arc::clone(&comp.timeline), None),
+        )
+    }
+    .expect("open kd");
+    let opsd = wait_for(&comp.op_rx, |op| matches!(op, WireOp::SurfaceCommit(_)));
+    let wld = opsd
+        .iter()
+        .find_map(|o| match *o {
+            WireOp::SurfaceCommit(s) => Some(s),
+            _ => None,
+        })
+        .unwrap();
+    mark_display_dead(ptr);
+    assert!(
+        comp.timeline
+            .lock()
+            .unwrap()
+            .contains(&TimelineEvent::SurfaceTeardown {
+                surface_id: wld,
+                display_dead: true
+            })
+    );
+    shutdown();
+    assert!(
+        comp.op_rx.recv_timeout(Duration::from_millis(60)).is_err(),
+        "no wire destroys after mark_display_dead"
+    );
+    assert!(
+        comp.violations.lock().unwrap().is_empty(),
+        "violations: {:?}",
+        *comp.violations.lock().unwrap()
+    );
+
+    drop(host);
+    comp.thread.join().ok();
+    Ok(())
+}
+
+#[test]
+#[allow(unsafe_code)]
+fn fractional_scale_rejected_without_viewporter_and_exact_with_viewporter() -> std::io::Result<()> {
+    // Without wp_viewporter: 1.5x open fails closed with zero get_popup/grab/commit.
+    shutdown();
+    let (c1, s1) = UnixStream::pair()?;
+    let comp1 = spawn_compositor(s1, false, false);
+    let h1 = Connection::from_socket(c1).expect("socket");
+    let p1 = h1.display().id().as_ptr() as usize;
+    register_display_thread(p1);
+    let (g1, q1) = registry_queue_init::<HostState>(&h1).expect("globals");
+    let wl1 = g1
+        .bind::<WlCompositor, _, _>(&q1.handle(), 1..=6, ())
+        .unwrap()
+        .create_surface(&q1.handle(), ());
+    let xdg1 = g1
+        .bind::<XdgWmBase, _, _>(&q1.handle(), 1..=5, ())
+        .unwrap()
+        .get_xdg_surface(&wl1, &q1.handle(), ());
+    let xdg1_ptr = NonNull::new(xdg1.id().as_ptr().cast()).unwrap();
+    h1.flush().ok();
+
+    let placement = PopupPlacement::at_point(0.0, 0.0, (180.0, 120.0));
+    let k_frac = WirePopupKey {
+        host_id: 3,
+        popup_id: PopupId::from_raw(1),
+    };
+    // SAFETY: socket-pair Wayland Connection and parent xdg_surface are live on this owning thread; shutdown() runs before drop.
+    let res = unsafe {
+        open_raw_with_surface(
+            display_handle(&h1),
+            RawOpenParams {
+                key: k_frac,
+                parent_xdg_surface: Some(xdg1_ptr),
+                parent_geometry: None,
+                parent_popup: None,
+                placement: &placement,
+                scale_factor: 1.5,
+                grab: Some(WireGrabRequest {
+                    seat: 3,
+                    serial: 1,
+                    required: true,
+                }),
+            },
+            spy_factory(Arc::clone(&comp1.timeline), None),
+        )
+    };
+    assert_eq!(res, Err(PopupFallbackReason::UnsupportedFractionalScale));
+    // Opening at 1.0x succeeds, then set_buffer_scale(1.5) fails closed.
+    // SAFETY: socket-pair Wayland Connection and parent xdg_surface are live on this owning thread; shutdown() runs before drop.
+    let _ = unsafe {
+        open_raw_with_surface(
+            display_handle(&h1),
+            RawOpenParams {
+                key: k_frac,
+                parent_xdg_surface: Some(xdg1_ptr),
+                parent_geometry: None,
+                parent_popup: None,
+                placement: &placement,
+                scale_factor: 1.0,
+                grab: None,
+            },
+            spy_factory(Arc::clone(&comp1.timeline), None),
+        )
+    }
+    .expect("1.0x ok");
+    assert_eq!(
+        set_buffer_scale(p1, k_frac, 1.5),
+        Err(PopupFallbackReason::UnsupportedFractionalScale)
+    );
+    shutdown();
+    let _ = wait_for(&comp1.op_rx, |op| matches!(op, WireOp::DestroyWmBase(_)));
+    drop(h1);
+    comp1.thread.join().ok();
+
+    // With wp_viewporter + wp_fractional_scale_manager_v1: set_buffer_scale(1) + set_destination,
+    // exact 120ths buffer size, legacy preferred_buffer_scale ignored, clean teardown order.
+    let (c2, s2) = UnixStream::pair()?;
+    let comp2 = spawn_compositor(s2, true, true);
+    let h2 = Connection::from_socket(c2).expect("socket");
+    let p2 = h2.display().id().as_ptr() as usize;
+    register_display_thread(p2);
+    let (g2, q2) = registry_queue_init::<HostState>(&h2).expect("globals");
+    let wl2 = g2
+        .bind::<WlCompositor, _, _>(&q2.handle(), 1..=6, ())
+        .unwrap()
+        .create_surface(&q2.handle(), ());
+    let xdg2 = g2
+        .bind::<XdgWmBase, _, _>(&q2.handle(), 1..=5, ())
+        .unwrap()
+        .get_xdg_surface(&wl2, &q2.handle(), ());
+    let xdg2_ptr = NonNull::new(xdg2.id().as_ptr().cast()).unwrap();
+    h2.flush().ok();
+
+    let k_vp = WirePopupKey {
+        host_id: 4,
+        popup_id: PopupId::from_raw(1),
+    };
+    // SAFETY: socket-pair Wayland Connection and parent xdg_surface are live on this owning thread; shutdown() runs before drop.
+    let _ = unsafe {
+        open_raw_with_surface(
+            display_handle(&h2),
+            RawOpenParams {
+                key: k_vp,
+                parent_xdg_surface: Some(xdg2_ptr),
+                parent_geometry: None,
+                parent_popup: None,
+                placement: &placement,
+                scale_factor: 1.5,
+                grab: None,
+            },
+            spy_factory(Arc::clone(&comp2.timeline), None),
+        )
+    }
+    .expect("1.5x with viewporter");
+    let ops = wait_for(&comp2.op_rx, |op| matches!(op, WireOp::SurfaceCommit(_)));
+    let (pxdg, ppop) = ops
+        .iter()
+        .find_map(|o| match *o {
+            WireOp::GetPopup {
+                xdg_surface, popup, ..
+            } => Some((xdg_surface, popup)),
+            _ => None,
+        })
+        .unwrap();
+    let psurf = ops
+        .iter()
+        .find_map(|o| match *o {
+            WireOp::SurfaceCommit(s) => Some(s),
+            _ => None,
+        })
+        .unwrap();
+    let vp_id = ops
+        .iter()
+        .find_map(|o| match *o {
+            WireOp::GetViewport { viewport, surface } if surface == psurf => Some(viewport),
+            _ => None,
+        })
+        .expect("wp_viewport");
+    let frac_id = ops
+        .iter()
+        .find_map(|o| match *o {
+            WireOp::GetFractionalScale { frac, surface } if surface == psurf => Some(frac),
+            _ => None,
+        })
+        .expect("wp_fractional_scale_v1");
+    assert!(ops.contains(&WireOp::SetBufferScale {
+        surface: psurf,
+        scale: 1
+    }));
+
+    // Legacy integer preferred_buffer_scale(2) is ignored; preferred_scale(150) => 1.25x is emitted.
+    comp2
+        .cmd_tx
+        .send(ServerCmd::PreferredBufferScale {
+            surface: psurf,
+            factor: 2,
+        })
+        .ok();
+    comp2
+        .cmd_tx
+        .send(ServerCmd::PreferredFractionalScale {
+            frac: frac_id,
+            scale_120: 150,
+        })
+        .ok();
+    comp2
+        .cmd_tx
+        .send(ServerCmd::ConfigurePopup {
+            popup: ppop,
+            xdg_surface: pxdg,
+            x: 0,
+            y: 0,
+            w: 180,
+            h: 120,
+            serial: 88,
+        })
+        .ok();
+    let mut evs = Vec::new();
+    for _ in 0..10 {
+        host_read_once(&h2);
+        evs.extend(drain_events(p2, 4));
+        if evs
+            .iter()
+            .any(|e| matches!(e, WirePopupEvent::Configured { serial: 88, .. }))
+        {
+            break;
+        }
+    }
+    assert!(!evs.contains(&WirePopupEvent::PreferredScale {
+        id: k_vp.popup_id,
+        scale_factor: 2.0
+    }));
+    assert!(evs.contains(&WirePopupEvent::PreferredScale {
+        id: k_vp.popup_id,
+        scale_factor: 1.25
+    }));
+
+    let mut rt = sample_rt();
+    commit_configured(p2, k_vp, 88, 180.0, 120.0, 1.25, rt.core_mut()).expect("commit fractional");
+    let dst_ops = wait_for(
+        &comp2.op_rx,
+        |op| matches!(op, WireOp::SetDestination { viewport, .. } if *viewport == vp_id),
+    );
+    assert!(dst_ops.contains(&WireOp::SetDestination {
+        viewport: vp_id,
+        w: 180,
+        h: 120
+    }));
+    assert!(comp2.timeline.lock().unwrap().iter().any(|e| matches!(
+        e,
+        TimelineEvent::SurfacePresented {
+            surface_id,
+            layout: PopupBufferLayout { logical_width: 180, logical_height: 120, buffer_width: 225, buffer_height: 150, buffer_scale: 1, viewport_destination: Some((180, 120)) },
+            instances,
+        } if *surface_id == psurf && *instances > 0
+    )));
+
+    shutdown();
+    let _ = wait_for(&comp2.op_rx, |op| matches!(op, WireOp::DestroyWmBase(_)));
+    let tl = comp2.timeline.lock().unwrap().clone();
+    let pos = |ev: TimelineEvent| {
+        tl.iter()
+            .position(|x| *x == ev)
+            .unwrap_or_else(|| panic!("missing {ev:?}"))
+    };
+    let td = pos(TimelineEvent::SurfaceTeardown {
+        surface_id: psurf,
+        display_dead: false,
+    });
+    let df = pos(TimelineEvent::Wire(WireOp::DestroyFractionalScale(frac_id)));
+    let dv = pos(TimelineEvent::Wire(WireOp::DestroyViewport(vp_id)));
+    let dp = pos(TimelineEvent::Wire(WireOp::DestroyPopup(ppop)));
+    let dx = pos(TimelineEvent::Wire(WireOp::DestroyXdgSurface(pxdg)));
+    let dw = pos(TimelineEvent::Wire(WireOp::DestroyWlSurface(psurf)));
+    assert!(td < df && df < dv && dv < dp && dp < dx && dx < dw);
+    assert!(
+        comp2.violations.lock().unwrap().is_empty(),
+        "violations: {:?}",
+        *comp2.violations.lock().unwrap()
+    );
+
+    drop(h2);
+    comp2.thread.join().ok();
+    Ok(())
+}

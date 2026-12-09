@@ -213,7 +213,9 @@ impl PopupPlacement {
         self.reactive
     }
 
-    /// Hints the parent surface window geometry size (`xdg_positioner.set_parent_size`, v3+).
+    /// Hints the parent surface **content-local** logical size (`xdg_positioner.set_parent_size`,
+    /// v3+). On Wayland under client-side decorations, the backend automatically adds the parent
+    /// window's CSD header and border insets so the compositor receives the full window-geometry size.
     pub const fn parent_size(mut self, width: f32, height: f32) -> Self {
         self.parent_size = Some((width, height));
         self

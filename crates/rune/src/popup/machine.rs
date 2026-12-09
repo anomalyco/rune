@@ -1,175 +1,24 @@
 //! Explicit per-popup lifecycle state machine and host serial freshness tracker.
 //!
 //! Each popup transitions strictly through:
-//! `Closed -> PendingConfigure -> Mapped <-> Repositioning -> Dismissing -> Dismissed`.
-//! No booleans or `Option` flags encode the phase outside [`PopupState`].
+//! `Closed -> PendingConfigure -> PendingCommit -> Mapped <-> Repositioning -> Dismissing -> Dismissed`.
+//! A popup never enters [`PopupState::Mapped`] until a rendered buffer has actually been committed
+//! via [`PopupEvent::FrameCommitted`]; no booleans or `Option` flags encode the phase outside
+//! [`PopupState`].
 
-use std::collections::VecDeque;
+mod serial;
+mod state;
+
+pub use serial::{SerialTracker, SerialValidation};
+pub use state::{CommitOrigin, DismissPhase, PopupState, RepositionPhase};
 
 use crate::machine::Effects;
 
 use super::placement::{PopupPlacement, sanitize_scale_factor};
-use super::types::{
-    PopupAnchorRect, PopupDismissReason, PopupInputKind, PopupParent, PopupSerial,
-};
-
-/// Upper bound on rejected serials remembered per host so the cache never grows unbounded.
-const MAX_REJECTED_SERIALS: usize = 16;
+use super::types::{PopupAnchorRect, PopupDismissReason, PopupParent, PopupSerial};
 
 /// Alias for effects returned by [`step`].
 pub type PopupEffects = Effects<PopupEffect>;
-
-/// Sub-phase of [`PopupState::Repositioning`] (replaces a boolean ack flag).
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub enum RepositionPhase {
-    /// Waiting for `xdg_popup.repositioned(token)` matching the latest request token.
-    AwaitingToken,
-    /// Received matching `xdg_popup.repositioned(token)`; waiting for its paired `configure`.
-    TokenAcked,
-}
-
-/// Sub-phase of [`PopupState::Dismissing`] (makes destroying a parent with live children
-/// unrepresentable).
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub enum DismissPhase {
-    /// Waiting for `remaining` (`>= 1`) direct child popups to finish destroying first.
-    AwaitingChildren { remaining: usize },
-    /// All child popups have destroyed and `DestroyNativePopup` has been emitted for this popup.
-    DestroyingNative,
-}
-
-/// Explicit lifecycle state of a single anchored popup.
-#[derive(Clone, Debug, Default, PartialEq)]
-pub enum PopupState {
-    /// No native popup surface has been created yet.
-    #[default]
-    Closed,
-    /// Native popup was requested (`get_popup` + initial empty `commit`) and awaits the first
-    /// compositor `configure` event.
-    PendingConfigure {
-        parent: PopupParent,
-        requested: PopupPlacement,
-        scale_factor: f32,
-        grab_attached: bool,
-        trigger_serial: Option<PopupSerial>,
-        return_focus_on_dismiss: bool,
-        keyboard_focus_held: bool,
-    },
-    /// Popup received and acknowledged a configure event and is mapped at `rect`.
-    Mapped {
-        parent: PopupParent,
-        rect: PopupAnchorRect,
-        scale_factor: f32,
-        configure_serial: u32,
-        grab_attached: bool,
-        return_focus_on_dismiss: bool,
-        keyboard_focus_held: bool,
-    },
-    /// Popup issued an `xdg_popup.reposition(positioner, token)` and awaits `repositioned(token)`
-    /// followed by `configure`.
-    Repositioning {
-        parent: PopupParent,
-        current_rect: PopupAnchorRect,
-        requested: PopupPlacement,
-        token: u32,
-        scale_factor: f32,
-        last_configure_serial: u32,
-        grab_attached: bool,
-        return_focus_on_dismiss: bool,
-        keyboard_focus_held: bool,
-        phase: RepositionPhase,
-    },
-    /// Dismissal started. On Wayland, a parent popup MUST wait for all descendant popups
-    /// to be destroyed before destroying itself (`not_the_topmost_popup`).
-    Dismissing {
-        parent: PopupParent,
-        reason: PopupDismissReason,
-        restore_parent_focus: bool,
-        phase: DismissPhase,
-    },
-    /// Terminal state after native destruction completed.
-    Dismissed {
-        reason: PopupDismissReason,
-    },
-}
-
-impl PopupState {
-    /// True while the popup is open (`PendingConfigure`, `Mapped`, or `Repositioning`).
-    pub const fn is_open(&self) -> bool {
-        matches!(
-            self,
-            Self::PendingConfigure { .. } | Self::Mapped { .. } | Self::Repositioning { .. }
-        )
-    }
-
-    /// True when the popup has been configured at least once and is not dismissing/dismissed.
-    pub const fn is_mapped(&self) -> bool {
-        matches!(self, Self::Mapped { .. } | Self::Repositioning { .. })
-    }
-
-    /// True while awaiting child teardown or native destruction.
-    pub const fn is_dismissing(&self) -> bool {
-        matches!(self, Self::Dismissing { .. })
-    }
-
-    /// True once the popup reached [`Self::Dismissed`].
-    pub const fn is_dismissed(&self) -> bool {
-        matches!(self, Self::Dismissed { .. })
-    }
-
-    /// Parent surface recorded for this popup while alive or dismissing.
-    pub const fn parent(&self) -> Option<PopupParent> {
-        match *self {
-            Self::PendingConfigure { parent, .. }
-            | Self::Mapped { parent, .. }
-            | Self::Repositioning { parent, .. }
-            | Self::Dismissing { parent, .. } => Some(parent),
-            Self::Closed | Self::Dismissed { .. } => None,
-        }
-    }
-
-    /// Latest configured rectangle in parent-surface logical points, if mapped.
-    pub const fn rect(&self) -> Option<PopupAnchorRect> {
-        match *self {
-            Self::Mapped { rect, .. } => Some(rect),
-            Self::Repositioning { current_rect, .. } => Some(current_rect),
-            Self::Closed
-            | Self::PendingConfigure { .. }
-            | Self::Dismissing { .. }
-            | Self::Dismissed { .. } => None,
-        }
-    }
-
-    /// Current logical-to-physical scale factor while open.
-    pub const fn scale_factor(&self) -> Option<f32> {
-        match *self {
-            Self::PendingConfigure { scale_factor, .. }
-            | Self::Mapped { scale_factor, .. }
-            | Self::Repositioning { scale_factor, .. } => Some(scale_factor),
-            Self::Closed | Self::Dismissing { .. } | Self::Dismissed { .. } => None,
-        }
-    }
-
-    /// True when this popup has an active explicit grab (`xdg_popup.grab`).
-    pub const fn grab_attached(&self) -> bool {
-        match *self {
-            Self::PendingConfigure { grab_attached, .. }
-            | Self::Mapped { grab_attached, .. }
-            | Self::Repositioning { grab_attached, .. } => grab_attached,
-            Self::Closed | Self::Dismissing { .. } | Self::Dismissed { .. } => false,
-        }
-    }
-
-    /// True while this popup's own surface currently holds keyboard focus.
-    pub const fn holds_keyboard_focus(&self) -> bool {
-        match *self {
-            Self::PendingConfigure { keyboard_focus_held, .. }
-            | Self::Mapped { keyboard_focus_held, .. }
-            | Self::Repositioning { keyboard_focus_held, .. } => keyboard_focus_held,
-            Self::Closed | Self::Dismissing { .. } | Self::Dismissed { .. } => false,
-        }
-    }
-}
 
 /// Inputs driving [`step`].
 #[derive(Clone, Debug, PartialEq)]
@@ -189,37 +38,34 @@ pub enum PopupEvent {
         serial: u32,
         scale_factor: Option<f32>,
     },
+    /// GPU surface acknowledged, rendered, and committed a buffer for `configure_serial`.
+    FrameCommitted { configure_serial: u32 },
+    /// GPU surface configuration, presentation, or fractional scaling failed; tear down cleanly.
+    SurfaceFailed { live_children: usize },
     /// Application requested a live reposition with opaque `token` (`xdg_popup.reposition`).
     RepositionRequested {
         placement: PopupPlacement,
         token: u32,
     },
     /// Compositor acknowledged a reposition via `xdg_popup.repositioned(token)`.
-    Repositioned {
-        token: u32,
-    },
+    Repositioned { token: u32 },
     /// Compositor does not support `xdg_popup.reposition`; revert `Repositioning` back to `Mapped`.
     RepositionRejected,
     /// Parent window or popup output changed HiDPI scale factor.
-    ScaleChanged {
-        scale_factor: f32,
-    },
+    ScaleChanged { scale_factor: f32 },
     /// Popup's native surface gained or lost keyboard focus.
-    KeyboardFocusChanged {
-        focused: bool,
-    },
+    KeyboardFocusChanged { focused: bool },
     /// Dismissal requested with the count of currently live direct child popups.
     DismissRequested {
         reason: PopupDismissReason,
         live_children: usize,
     },
     /// Compositor delivered `xdg_popup.popup_done`, with the count of live direct child popups.
-    CompositorPopupDone {
-        live_children: usize,
-    },
+    CompositorPopupDone { live_children: usize },
     /// One direct child popup completed native teardown.
     ChildDismissed,
-    /// Native popup destruction (`xdg_popup` -> `xdg_surface` -> `wl_surface`) completed.
+    /// Native popup destruction (GPU surface, then `xdg_popup` -> `xdg_surface` -> `wl_surface`)
+    /// completed.
     NativeDestroyed,
 }
 
@@ -230,21 +76,32 @@ pub enum PopupEffect {
     AckConfigure { serial: u32 },
     /// Update `xdg_surface.set_window_geometry(0, 0, width, height)` for the configured size.
     CommitWindowGeometry { width: f32, height: f32 },
+    /// Configure the popup's GPU surface to `(rect.size * scale_factor)`, render the retained `El`
+    /// subtree, and commit the buffer atomically with `ack_configure(configure_serial)`.
+    PresentFrame {
+        rect: PopupAnchorRect,
+        scale_factor: f32,
+        configure_serial: u32,
+    },
     /// Issue `xdg_popup.reposition(positioner, token)`.
-    SendReposition { placement: PopupPlacement, token: u32 },
-    /// Update `wl_surface.set_buffer_scale` after a scale change.
+    SendReposition {
+        placement: PopupPlacement,
+        token: u32,
+    },
+    /// Update `wl_surface.set_buffer_scale` (or validate `wp_viewport` scale) after a scale change.
     UpdateBufferScale { scale_factor: f32 },
     /// Cascade dismissal to all live child popups before destroying this popup.
     CascadeDismissChildren { reason: PopupDismissReason },
-    /// Destroy the native `xdg_popup`, `xdg_surface`, and `wl_surface` in protocol order.
+    /// Drop the popup's GPU surface strictly before destroying `xdg_popup`, `xdg_surface`, and
+    /// `wl_surface` in protocol order.
     DestroyNativePopup,
-    /// Notify observers that the popup mapped or reactively reconfigured.
+    /// Notify observers that the popup mapped or reactively reconfigured with a committed buffer.
     NotifyPlaced {
         rect: PopupAnchorRect,
         scale_factor: f32,
         configure_serial: u32,
     },
-    /// Notify observers that a reposition token completed its configure cycle.
+    /// Notify observers that a reposition token completed its configure and buffer-commit cycle.
     NotifyRepositioned {
         token: u32,
         rect: PopupAnchorRect,
@@ -253,10 +110,26 @@ pub enum PopupEffect {
     },
     /// Notify observers that the popup reached [`PopupState::Dismissed`].
     NotifyDismissed { reason: PopupDismissReason },
-    /// Mark a trigger serial rejected/stale after an immediate pre-configure `popup_done`.
+    /// Mark a trigger serial rejected/stale after an immediate pre-map `popup_done`.
     InvalidateSerial { serial: PopupSerial },
     /// Restore keyboard focus to the parent window after dismissal completes.
     RestoreParentKeyboardFocus,
+}
+
+fn configure_effects(rect: PopupAnchorRect, scale_factor: f32, serial: u32) -> PopupEffects {
+    let mut effects = Effects::two(
+        PopupEffect::AckConfigure { serial },
+        PopupEffect::CommitWindowGeometry {
+            width: rect.width(),
+            height: rect.height(),
+        },
+    );
+    effects.push(PopupEffect::PresentFrame {
+        rect,
+        scale_factor,
+        configure_serial: serial,
+    });
+    effects
 }
 
 /// Advances a single popup's [`PopupState`] on `event` and returns effects to execute.
@@ -285,7 +158,11 @@ pub fn step(state: &mut PopupState, event: PopupEvent) -> PopupEffects {
             Effects::none()
         }
 
-        PopupEvent::Configured { rect, serial, scale_factor } => {
+        PopupEvent::Configured {
+            rect,
+            serial,
+            scale_factor,
+        } => {
             if !rect.is_valid() {
                 return Effects::none();
             }
@@ -300,36 +177,63 @@ pub fn step(state: &mut PopupState, event: PopupEvent) -> PopupEffects {
                     parent,
                     scale_factor: cur_scale,
                     grab_attached,
+                    trigger_serial,
                     return_focus_on_dismiss,
                     keyboard_focus_held,
                     ..
                 } => {
                     let scale = scale_factor.map_or(cur_scale, sanitize_scale_factor);
-                    *state = PopupState::Mapped {
+                    *state = PopupState::PendingCommit {
                         parent,
                         rect: sanitized_rect,
                         scale_factor: scale,
                         configure_serial: serial,
                         grab_attached,
+                        trigger_serial,
                         return_focus_on_dismiss,
                         keyboard_focus_held,
+                        origin: CommitOrigin::InitialMap,
                     };
-                    let mut effects = Effects::two(
-                        PopupEffect::AckConfigure { serial },
-                        PopupEffect::CommitWindowGeometry {
-                            width: sanitized_rect.width(),
-                            height: sanitized_rect.height(),
+                    configure_effects(sanitized_rect, scale, serial)
+                }
+                PopupState::PendingCommit {
+                    parent,
+                    scale_factor: cur_scale,
+                    grab_attached,
+                    trigger_serial,
+                    return_focus_on_dismiss,
+                    keyboard_focus_held,
+                    origin,
+                    ..
+                } => {
+                    let scale = scale_factor.map_or(cur_scale, sanitize_scale_factor);
+                    let next_origin = match origin {
+                        CommitOrigin::RepositionReactiveAcked {
+                            token,
+                            previous_rect,
+                            ..
+                        } => CommitOrigin::Reposition {
+                            token,
+                            previous_rect,
                         },
-                    );
-                    effects.push(PopupEffect::NotifyPlaced {
+                        other => other,
+                    };
+                    *state = PopupState::PendingCommit {
+                        parent,
                         rect: sanitized_rect,
                         scale_factor: scale,
                         configure_serial: serial,
-                    });
-                    effects
+                        grab_attached,
+                        trigger_serial,
+                        return_focus_on_dismiss,
+                        keyboard_focus_held,
+                        origin: next_origin,
+                    };
+                    configure_effects(sanitized_rect, scale, serial)
                 }
                 PopupState::Mapped {
                     parent,
+                    rect: previous_rect,
                     scale_factor: cur_scale,
                     grab_attached,
                     return_focus_on_dismiss,
@@ -337,31 +241,23 @@ pub fn step(state: &mut PopupState, event: PopupEvent) -> PopupEffects {
                     ..
                 } => {
                     let scale = scale_factor.map_or(cur_scale, sanitize_scale_factor);
-                    *state = PopupState::Mapped {
+                    *state = PopupState::PendingCommit {
                         parent,
                         rect: sanitized_rect,
                         scale_factor: scale,
                         configure_serial: serial,
                         grab_attached,
+                        trigger_serial: None,
                         return_focus_on_dismiss,
                         keyboard_focus_held,
+                        origin: CommitOrigin::Reconfigure { previous_rect },
                     };
-                    let mut effects = Effects::two(
-                        PopupEffect::AckConfigure { serial },
-                        PopupEffect::CommitWindowGeometry {
-                            width: sanitized_rect.width(),
-                            height: sanitized_rect.height(),
-                        },
-                    );
-                    effects.push(PopupEffect::NotifyPlaced {
-                        rect: sanitized_rect,
-                        scale_factor: scale,
-                        configure_serial: serial,
-                    });
-                    effects
+                    configure_effects(sanitized_rect, scale, serial)
                 }
                 PopupState::Repositioning {
                     parent,
+                    current_rect: previous_rect,
+                    requested,
                     token,
                     scale_factor: cur_scale,
                     grab_attached,
@@ -371,64 +267,139 @@ pub fn step(state: &mut PopupState, event: PopupEvent) -> PopupEffects {
                     ..
                 } => {
                     let scale = scale_factor.map_or(cur_scale, sanitize_scale_factor);
-                    if phase == RepositionPhase::TokenAcked {
-                        *state = PopupState::Mapped {
-                            parent,
-                            rect: sanitized_rect,
-                            scale_factor: scale,
-                            configure_serial: serial,
-                            grab_attached,
-                            return_focus_on_dismiss,
-                            keyboard_focus_held,
-                        };
-                        let mut effects = Effects::two(
-                            PopupEffect::AckConfigure { serial },
-                            PopupEffect::CommitWindowGeometry {
-                                width: sanitized_rect.width(),
-                                height: sanitized_rect.height(),
-                            },
-                        );
-                        effects.push(PopupEffect::NotifyRepositioned {
+                    let origin = match phase {
+                        RepositionPhase::TokenAcked => CommitOrigin::Reposition {
                             token,
-                            rect: sanitized_rect,
-                            scale_factor: scale,
-                            configure_serial: serial,
-                        });
-                        effects
-                    } else {
-                        // A reactive configure arrived before `repositioned(token)`: stay in
-                        // `Repositioning` while updating the current rect and acking the serial.
-                        if let PopupState::Repositioning {
-                            current_rect,
-                            scale_factor: slot_scale,
-                            last_configure_serial,
-                            ..
-                        } = state
-                        {
-                            *current_rect = sanitized_rect;
-                            *slot_scale = scale;
-                            *last_configure_serial = serial;
-                        }
-                        let mut effects = Effects::two(
-                            PopupEffect::AckConfigure { serial },
-                            PopupEffect::CommitWindowGeometry {
-                                width: sanitized_rect.width(),
-                                height: sanitized_rect.height(),
-                            },
-                        );
-                        effects.push(PopupEffect::NotifyPlaced {
-                            rect: sanitized_rect,
-                            scale_factor: scale,
-                            configure_serial: serial,
-                        });
-                        effects
-                    }
+                            previous_rect,
+                        },
+                        RepositionPhase::AwaitingToken => CommitOrigin::RepositionReactive {
+                            token,
+                            requested,
+                            previous_rect,
+                        },
+                    };
+                    *state = PopupState::PendingCommit {
+                        parent,
+                        rect: sanitized_rect,
+                        scale_factor: scale,
+                        configure_serial: serial,
+                        grab_attached,
+                        trigger_serial: None,
+                        return_focus_on_dismiss,
+                        keyboard_focus_held,
+                        origin,
+                    };
+                    configure_effects(sanitized_rect, scale, serial)
                 }
-                PopupState::Closed | PopupState::Dismissing { .. } | PopupState::Dismissed { .. } => {
-                    Effects::none()
+                PopupState::Closed
+                | PopupState::Dismissing { .. }
+                | PopupState::Dismissed { .. } => Effects::none(),
+            }
+        }
+
+        PopupEvent::FrameCommitted { configure_serial } => {
+            let PopupState::PendingCommit {
+                parent,
+                rect,
+                scale_factor,
+                configure_serial: expected_serial,
+                grab_attached,
+                return_focus_on_dismiss,
+                keyboard_focus_held,
+                origin,
+                ..
+            } = state.clone()
+            else {
+                return Effects::none();
+            };
+            if configure_serial != expected_serial {
+                return Effects::none();
+            }
+            match origin {
+                CommitOrigin::InitialMap | CommitOrigin::Reconfigure { .. } => {
+                    *state = PopupState::Mapped {
+                        parent,
+                        rect,
+                        scale_factor,
+                        configure_serial,
+                        grab_attached,
+                        return_focus_on_dismiss,
+                        keyboard_focus_held,
+                    };
+                    Effects::one(PopupEffect::NotifyPlaced {
+                        rect,
+                        scale_factor,
+                        configure_serial,
+                    })
+                }
+                CommitOrigin::Reposition { token, .. } => {
+                    *state = PopupState::Mapped {
+                        parent,
+                        rect,
+                        scale_factor,
+                        configure_serial,
+                        grab_attached,
+                        return_focus_on_dismiss,
+                        keyboard_focus_held,
+                    };
+                    Effects::one(PopupEffect::NotifyRepositioned {
+                        token,
+                        rect,
+                        scale_factor,
+                        configure_serial,
+                    })
+                }
+                CommitOrigin::RepositionReactive {
+                    token, requested, ..
+                } => {
+                    *state = PopupState::Repositioning {
+                        parent,
+                        current_rect: rect,
+                        requested,
+                        token,
+                        scale_factor,
+                        last_configure_serial: configure_serial,
+                        grab_attached,
+                        return_focus_on_dismiss,
+                        keyboard_focus_held,
+                        phase: RepositionPhase::AwaitingToken,
+                    };
+                    Effects::one(PopupEffect::NotifyPlaced {
+                        rect,
+                        scale_factor,
+                        configure_serial,
+                    })
+                }
+                CommitOrigin::RepositionReactiveAcked {
+                    token, requested, ..
+                } => {
+                    *state = PopupState::Repositioning {
+                        parent,
+                        current_rect: rect,
+                        requested,
+                        token,
+                        scale_factor,
+                        last_configure_serial: configure_serial,
+                        grab_attached,
+                        return_focus_on_dismiss,
+                        keyboard_focus_held,
+                        phase: RepositionPhase::TokenAcked,
+                    };
+                    Effects::one(PopupEffect::NotifyPlaced {
+                        rect,
+                        scale_factor,
+                        configure_serial,
+                    })
                 }
             }
         }
+
+        PopupEvent::SurfaceFailed { live_children } => begin_dismiss(
+            state,
+            PopupDismissReason::SurfaceFailed,
+            live_children,
+            None,
+        ),
 
         PopupEvent::RepositionRequested { placement, token } => {
             if !placement.is_valid() {
@@ -485,16 +456,37 @@ pub fn step(state: &mut PopupState, event: PopupEvent) -> PopupEffects {
                 }
                 PopupState::Closed
                 | PopupState::PendingConfigure { .. }
+                | PopupState::PendingCommit { .. }
                 | PopupState::Dismissing { .. }
                 | PopupState::Dismissed { .. } => Effects::none(),
             }
         }
 
         PopupEvent::Repositioned { token } => {
-            if let PopupState::Repositioning { token: expected, phase, .. } = state
-                && *expected == token
-            {
-                *phase = RepositionPhase::TokenAcked;
+            match state {
+                PopupState::Repositioning {
+                    token: expected,
+                    phase,
+                    ..
+                } if *expected == token => {
+                    *phase = RepositionPhase::TokenAcked;
+                }
+                PopupState::PendingCommit { origin, .. } => {
+                    if let CommitOrigin::RepositionReactive {
+                        token: expected,
+                        requested,
+                        previous_rect,
+                    } = *origin
+                        && expected == token
+                    {
+                        *origin = CommitOrigin::RepositionReactiveAcked {
+                            token: expected,
+                            requested,
+                            previous_rect,
+                        };
+                    }
+                }
+                _ => {}
             }
             Effects::none()
         }
@@ -527,52 +519,91 @@ pub fn step(state: &mut PopupState, event: PopupEvent) -> PopupEffects {
         PopupEvent::ScaleChanged { scale_factor } => {
             let scale = sanitize_scale_factor(scale_factor);
             match state {
-                PopupState::PendingConfigure { scale_factor: cur, .. }
-                | PopupState::Mapped { scale_factor: cur, .. }
-                | PopupState::Repositioning { scale_factor: cur, .. } => {
+                PopupState::PendingConfigure {
+                    scale_factor: cur, ..
+                }
+                | PopupState::PendingCommit {
+                    scale_factor: cur, ..
+                }
+                | PopupState::Mapped {
+                    scale_factor: cur, ..
+                }
+                | PopupState::Repositioning {
+                    scale_factor: cur, ..
+                } => {
                     if (*cur - scale).abs() <= f32::EPSILON {
                         Effects::none()
                     } else {
                         *cur = scale;
-                        Effects::one(PopupEffect::UpdateBufferScale { scale_factor: scale })
+                        Effects::one(PopupEffect::UpdateBufferScale {
+                            scale_factor: scale,
+                        })
                     }
                 }
-                PopupState::Closed | PopupState::Dismissing { .. } | PopupState::Dismissed { .. } => {
-                    Effects::none()
-                }
+                PopupState::Closed
+                | PopupState::Dismissing { .. }
+                | PopupState::Dismissed { .. } => Effects::none(),
             }
         }
 
         PopupEvent::KeyboardFocusChanged { focused } => {
             match state {
-                PopupState::PendingConfigure { keyboard_focus_held, .. }
-                | PopupState::Mapped { keyboard_focus_held, .. }
-                | PopupState::Repositioning { keyboard_focus_held, .. } => {
+                PopupState::PendingConfigure {
+                    keyboard_focus_held,
+                    ..
+                }
+                | PopupState::PendingCommit {
+                    keyboard_focus_held,
+                    ..
+                }
+                | PopupState::Mapped {
+                    keyboard_focus_held,
+                    ..
+                }
+                | PopupState::Repositioning {
+                    keyboard_focus_held,
+                    ..
+                } => {
                     *keyboard_focus_held = focused;
                 }
-                PopupState::Closed | PopupState::Dismissing { .. } | PopupState::Dismissed { .. } => {}
+                PopupState::Closed
+                | PopupState::Dismissing { .. }
+                | PopupState::Dismissed { .. } => {}
             }
             Effects::none()
         }
 
-        PopupEvent::DismissRequested { reason, live_children } => {
-            begin_dismiss(state, reason, live_children, None)
-        }
+        PopupEvent::DismissRequested {
+            reason,
+            live_children,
+        } => begin_dismiss(state, reason, live_children, None),
 
         PopupEvent::CompositorPopupDone { live_children } => match state.clone() {
-            PopupState::PendingConfigure { grab_attached: true, trigger_serial, .. } => {
-                begin_dismiss(
-                    state,
-                    PopupDismissReason::GrabRejected,
-                    live_children,
-                    trigger_serial,
-                )
+            PopupState::PendingConfigure {
+                grab_attached: true,
+                trigger_serial,
+                ..
             }
+            | PopupState::PendingCommit {
+                grab_attached: true,
+                trigger_serial,
+                origin: CommitOrigin::InitialMap,
+                ..
+            } => begin_dismiss(
+                state,
+                PopupDismissReason::GrabRejected,
+                live_children,
+                trigger_serial,
+            ),
             PopupState::PendingConfigure { .. }
+            | PopupState::PendingCommit { .. }
             | PopupState::Mapped { .. }
-            | PopupState::Repositioning { .. } => {
-                begin_dismiss(state, PopupDismissReason::CompositorDone, live_children, None)
-            }
+            | PopupState::Repositioning { .. } => begin_dismiss(
+                state,
+                PopupDismissReason::CompositorDone,
+                live_children,
+                None,
+            ),
             PopupState::Closed | PopupState::Dismissing { .. } | PopupState::Dismissed { .. } => {
                 Effects::none()
             }
@@ -629,6 +660,13 @@ fn begin_dismiss(
             grab_attached,
             ..
         }
+        | PopupState::PendingCommit {
+            parent,
+            return_focus_on_dismiss,
+            keyboard_focus_held,
+            grab_attached,
+            ..
+        }
         | PopupState::Mapped {
             parent,
             return_focus_on_dismiss,
@@ -642,7 +680,12 @@ fn begin_dismiss(
             keyboard_focus_held,
             grab_attached,
             ..
-        } => (parent, return_focus_on_dismiss, keyboard_focus_held, grab_attached),
+        } => (
+            parent,
+            return_focus_on_dismiss,
+            keyboard_focus_held,
+            grab_attached,
+        ),
         PopupState::Closed | PopupState::Dismissing { .. } | PopupState::Dismissed { .. } => {
             return Effects::none();
         }
@@ -651,7 +694,9 @@ fn begin_dismiss(
     let restore_parent_focus =
         return_focus && (held_focus || grab_attached) && reason.should_restore_parent_focus();
     let phase = if live_children > 0 {
-        DismissPhase::AwaitingChildren { remaining: live_children }
+        DismissPhase::AwaitingChildren {
+            remaining: live_children,
+        }
     } else {
         DismissPhase::DestroyingNative
     };
@@ -674,100 +719,4 @@ fn begin_dismiss(
         effects.push(PopupEffect::DestroyNativePopup);
     }
     effects
-}
-
-/// Outcome of validating a [`PopupSerial`] against [`SerialTracker`].
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum SerialValidation {
-    /// Serial matches the active parent generation and has not been invalidated or rejected.
-    Valid,
-    /// Serial is from an older generation, a removed seat, or was rejected by the compositor.
-    Stale,
-}
-
-/// Bounded per-host input serial freshness tracker.
-///
-/// Tracks the parent window's monotonic focus generation, the latest observed serial, and a small
-/// bounded queue of compositor-rejected `(seat, serial)` pairs.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct SerialTracker {
-    generation: u64,
-    latest: Option<PopupSerial>,
-    rejected: VecDeque<(u32, u32)>,
-}
-
-impl SerialTracker {
-    /// Creates an empty serial tracker starting at generation `1`.
-    pub fn new() -> Self {
-        Self {
-            generation: 1,
-            latest: None,
-            rejected: VecDeque::new(),
-        }
-    }
-
-    /// Current parent focus/input generation.
-    pub const fn generation(&self) -> u64 {
-        self.generation
-    }
-
-    /// Records a newly captured input serial in the current generation and returns it.
-    pub fn record(&mut self, seat: u32, serial: u32, kind: PopupInputKind) -> PopupSerial {
-        if self.generation == 0 {
-            self.generation = 1;
-        }
-        // If a compositor wrapped a 32-bit serial and emitted it freshly, clear an old rejection.
-        self.rejected.retain(|&pair| pair != (seat, serial));
-        let entry = PopupSerial::new(seat, serial, self.generation, kind);
-        self.latest = Some(entry);
-        entry
-    }
-
-    /// Returns the latest non-rejected serial from the current generation, if any.
-    pub fn latest(&self) -> Option<PopupSerial> {
-        let entry = self.latest?;
-        (self.validate(entry) == SerialValidation::Valid).then_some(entry)
-    }
-
-    /// Validates whether `candidate` is still fresh for `xdg_popup.grab`.
-    pub fn validate(&self, candidate: PopupSerial) -> SerialValidation {
-        if self.generation == 0 || candidate.generation() != self.generation {
-            return SerialValidation::Stale;
-        }
-        if self.rejected.contains(&(candidate.seat(), candidate.serial())) {
-            return SerialValidation::Stale;
-        }
-        SerialValidation::Valid
-    }
-
-    /// Marks `(serial.seat(), serial.serial())` rejected after an immediate pre-configure
-    /// `popup_done` from the compositor.
-    pub fn reject(&mut self, serial: PopupSerial) {
-        let pair = (serial.seat(), serial.serial());
-        if !self.rejected.contains(&pair) {
-            if self.rejected.len() >= MAX_REJECTED_SERIALS {
-                let _ = self.rejected.pop_front();
-            }
-            self.rejected.push_back(pair);
-        }
-        if self.latest.is_some_and(|cur| (cur.seat(), cur.serial()) == pair) {
-            self.latest = None;
-        }
-    }
-
-    /// Invalidates all previously captured serials by advancing the focus generation (for example
-    /// on parent deactivation, surface destruction, or focus loss).
-    pub fn invalidate_all(&mut self) {
-        self.generation = self.generation.wrapping_add(1).max(1);
-        self.latest = None;
-    }
-
-    /// Fail-closed invalidation on `wl_seat` removal: clears any latest serial from `seat` and
-    /// advances the generation so caller-held serials referencing the removed seat are rejected.
-    pub fn invalidate_seat(&mut self, seat: u32) {
-        if self.latest.is_some_and(|cur| cur.seat() == seat) {
-            self.latest = None;
-        }
-        self.generation = self.generation.wrapping_add(1).max(1);
-    }
 }
