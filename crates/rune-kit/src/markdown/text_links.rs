@@ -830,8 +830,9 @@ pub(super) fn link_inline(
     if !has_replacement {
         let mut out = inl.clone();
         for item in applied {
-            out.links.push((item.old.start, item.old.end, item.target));
-            push_span(&mut out.spans, item.old.start, item.old.end, Style::Link);
+            if push_span(&mut out.spans, item.old.start, item.old.end, Style::Link) {
+                out.links.push((item.old.start, item.old.end, item.target));
+            }
         }
         sync_link_order(&mut out);
         return Some((out, Vec::new()));
@@ -872,8 +873,9 @@ pub(super) fn link_inline(
         if na < nb { links.push((na, nb, url.clone())); }
     }
     for (a, b, target) in added_links {
-        links.push((a, b, target));
-        push_span(&mut spans, a, b, Style::Link);
+        if push_span(&mut spans, a, b, Style::Link) {
+            links.push((a, b, target));
+        }
     }
     let mut out = Inline { text: new_text, spans, links };
     sync_link_order(&mut out);
@@ -922,8 +924,8 @@ fn sub_src(src: &Range<usize>, out: &Range<usize>, sub: &Range<usize>) -> Range<
     } else if src.len() == out.len() {
         src.start + (sub.start - out.start)..src.start + (sub.end - out.start)
     } else {
-        let s0 = src.start + ((sub.start - out.start) * src.len()) / out.len();
-        let s1 = src.start + ((sub.end - out.start) * src.len()).div_ceil(out.len());
+        let s0 = src.start + (((sub.start - out.start) as u64 * src.len() as u64) / out.len() as u64) as usize;
+        let s1 = src.start + (((sub.end - out.start) as u64 * src.len() as u64).div_ceil(out.len() as u64)) as usize;
         s0.clamp(src.start, src.end)..s1.clamp(src.start, src.end)
     }
 }

@@ -1,6 +1,6 @@
 //! Accurate heap-byte accounting for cached Markdown ASTs and source-to-rendered maps.
 //!
-//! Used by [`super::Cache`] so [`rune::cache::Budget`] tracks actual owned heap capacities
+//! Used by [`super::Cache`] so [`crate::budget::Budget`] tracks actual owned heap capacities
 //! (text, spans, links, code blocks, tables, nested lists/quotes, `SpanMap` entries, `Source`
 //! language strings, `PreBlock` metadata, chunk summaries, and the cached `Rc<str>` source key)
 //! instead of a coarse `2 * src.len()` multiple.
@@ -24,9 +24,35 @@ pub(super) fn inline_heap_bytes(inl: &Inline) -> usize {
         + inl.links.iter().map(|(_, _, u)| u.capacity()).sum::<usize>()
 }
 
+#[inline]
+fn table_heap_bytes(t: &super::super::Table) -> usize {
+    let mut total = t.align.capacity() * size_of::<Align>()
+        + t.head.capacity() * size_of::<Inline>()
+        + t.rows.capacity() * size_of::<Vec<Inline>>();
+    for c in &t.head {
+        total += inline_heap_bytes(c);
+    }
+    for row in &t.rows {
+        total += row.capacity() * size_of::<Inline>();
+        for c in row {
+            total += inline_heap_bytes(c);
+        }
+    }
+    total
+}
+
 /// Owned heap bytes beneath `root` (excluding `size_of::<Block>()` of `root` itself, which is
-/// counted by the enclosing `Vec<Block>` capacity). Iterative (`O(1)` call stack).
+/// counted by the enclosing `Vec<Block>` capacity). Leaf blocks return without allocating; nested
+/// containers walk iteratively (`O(1)` call stack).
 pub(super) fn block_heap_bytes(root: &Block) -> usize {
+    match root {
+        Block::Para(inl) | Block::Heading(_, inl) => return inline_heap_bytes(inl),
+        Block::Code(s) | Block::Diff(s) | Block::Mermaid(s) => return s.capacity(),
+        Block::Image { src, alt, title } => return src.capacity() + alt.capacity() + title.capacity(),
+        Block::Rule => return 0,
+        Block::Table(t) => return table_heap_bytes(t),
+        Block::Quote(_) | Block::List { .. } => {}
+    }
     let mut total = 0usize;
     let mut stack = vec![root];
     while let Some(b) = stack.pop() {
@@ -46,28 +72,39 @@ pub(super) fn block_heap_bytes(root: &Block) -> usize {
                     stack.extend(item.iter());
                 }
             }
-            Block::Table(t) => {
-                total += t.align.capacity() * size_of::<Align>()
-                    + t.head.capacity() * size_of::<Inline>()
-                    + t.rows.capacity() * size_of::<Vec<Inline>>();
-                for c in &t.head {
-                    total += inline_heap_bytes(c);
-                }
-                for row in &t.rows {
-                    total += row.capacity() * size_of::<Inline>();
-                    for c in row {
-                        total += inline_heap_bytes(c);
-                    }
-                }
-            }
+            Block::Table(t) => total += table_heap_bytes(t),
+        }
+    }
+    total
+}
+
+#[inline]
+fn table_map_heap_bytes(head: &[SpanMap], head_cap: usize, rows: &[Vec<SpanMap>], rows_cap: usize) -> usize {
+    let mut total = head_cap * size_of::<SpanMap>() + rows_cap * size_of::<Vec<SpanMap>>();
+    for s in head {
+        total += s.heap_bytes();
+    }
+    for row in rows {
+        total += row.capacity() * size_of::<SpanMap>();
+        for s in row {
+            total += s.heap_bytes();
         }
     }
     total
 }
 
 /// Owned heap bytes beneath `root` (excluding `size_of::<BlockMap>()` of `root` itself).
-/// Iterative (`O(1)` call stack).
+/// Leaf maps return without allocating; nested containers walk iteratively (`O(1)` call stack).
 pub(super) fn block_map_heap_bytes(root: &BlockMap) -> usize {
+    match root {
+        BlockMap::Inline(s)
+        | BlockMap::Code(s)
+        | BlockMap::Diff { map: s, .. }
+        | BlockMap::DeepTail { map: s, .. } => return s.heap_bytes(),
+        BlockMap::Table { head, rows } => return table_map_heap_bytes(head, head.capacity(), rows, rows.capacity()),
+        BlockMap::None => return 0,
+        BlockMap::Quote(_) | BlockMap::List(_) => {}
+    }
     let mut total = 0usize;
     let mut stack = vec![root];
     while let Some(m) = stack.pop() {
@@ -87,19 +124,7 @@ pub(super) fn block_map_heap_bytes(root: &BlockMap) -> usize {
                     stack.extend(item.iter());
                 }
             }
-            BlockMap::Table { head, rows } => {
-                total += head.capacity() * size_of::<SpanMap>()
-                    + rows.capacity() * size_of::<Vec<SpanMap>>();
-                for s in head {
-                    total += s.heap_bytes();
-                }
-                for row in rows {
-                    total += row.capacity() * size_of::<SpanMap>();
-                    for s in row {
-                        total += s.heap_bytes();
-                    }
-                }
-            }
+            BlockMap::Table { head, rows } => total += table_map_heap_bytes(head, head.capacity(), rows, rows.capacity()),
             BlockMap::None => {}
         }
     }
@@ -109,6 +134,12 @@ pub(super) fn block_map_heap_bytes(root: &BlockMap) -> usize {
 #[inline]
 pub(super) fn source_heap_bytes(src: &Source) -> usize {
     src.lang.as_ref().map_or(0, |s| RC_HEADER + s.len())
+}
+
+pub(super) fn doc_ast_bytes(blocks: &[Block], maps: &[BlockMap], sources: &[Source]) -> usize {
+    blocks.iter().map(block_heap_bytes).sum::<usize>()
+        + maps.iter().map(block_map_heap_bytes).sum::<usize>()
+        + sources.iter().map(source_heap_bytes).sum::<usize>()
 }
 
 /// Total owned heap bytes for a cached `(key, parsed)` entry, combining the incrementally

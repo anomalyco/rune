@@ -282,6 +282,14 @@ impl Renderer {
         d.clear_retained();
     }
 
+    /// Clears cached `arm_loop` culling units when visible rest drops the UI instance shadow.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(super) fn clear_damage_loop_units(&mut self) { self.damage.get_mut().unwrap_or_else(|e| e.into_inner()).loop_units = None; }
+
+    #[cfg(test)]
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(super) fn has_damage_loop_units(&self) -> bool { lock(&self.damage).loop_units.is_some() }
+
     #[cfg(all(test, not(target_arch = "wasm32")))]
     pub(crate) fn has_retained_damage(&self) -> bool {
         lock(&self.damage).retained.is_some()

@@ -157,12 +157,15 @@ pub struct Inline {
 
 const _: () = assert!(std::mem::size_of::<(u32, u32, Style)>() == 12);
 
-/// Pushes a styled byte range onto `spans`, skipping safely if either offset exceeds `u32::MAX`.
+/// Pushes a styled byte range onto `spans`, returning `false` without pushing if either offset
+/// exceeds `u32::MAX`.
 #[inline]
-pub(super) fn push_span(spans: &mut Vec<(u32, u32, Style)>, start: usize, end: usize, style: Style) {
-    if let (Ok(a), Ok(b)) = (u32::try_from(start), u32::try_from(end)) {
-        spans.push((a, b, style));
-    }
+pub(super) fn push_span(spans: &mut Vec<(u32, u32, Style)>, start: usize, end: usize, style: Style) -> bool {
+    let (Ok(a), Ok(b)) = (u32::try_from(start), u32::try_from(end)) else {
+        return false;
+    };
+    spans.push((a, b, style));
+    true
 }
 
 /// A block of the parsed document.

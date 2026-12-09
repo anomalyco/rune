@@ -50,7 +50,7 @@ fn a_steady_animating_frame_creates_no_buffers_and_skips_unchanged_globals() {
         assert_eq!(renderer.uploads.globals_writes, globals, "frame {frame} rewrote unchanged globals");
         assert_eq!((now.writes - stats.writes, now.bytes - stats.bytes), (1, (scene(frame).len() * size_of::<Instance>()) as u64),
             "frame {frame} writes only the changed block");
-        assert_eq!(renderer.uploads.ui_shadow.capacity(), 0, "non-UI prepare holds no Instance CPU shadow");
+        assert_eq!(renderer.uploads.shadow_capacity(), 0, "non-UI prepare holds no Instance CPU shadow");
         // Written in place where the backend can (`rune_staging::set_direct`), else staged.
         let staged = u64::from(now.direct == stats.direct);
         assert_eq!((now.flushes - stats.flushes, now.submits - stats.submits), (staged, 0), "recorded into the frame");
@@ -99,7 +99,7 @@ fn instances_are_written_in_the_spans_that_changed() {
     assert_eq!(pixel(&pixels, 60, 4), RED);
     instances.iter_mut().for_each(|i| i.rect[1] += 1.0);
     assert_eq!(frame(&instances).0, (1, instances.len() as u64), "everything moved: one merged span");
-    assert_eq!(renderer.uploads.ui_shadow.capacity(), 0, "non-UI prepare diffs via block hashes only");
+    assert_eq!(renderer.uploads.shadow_capacity(), 0, "non-UI prepare diffs via block hashes only");
 }
 
 /// The upload has no encoder to go into when the first draw is into a caller's pass, and a

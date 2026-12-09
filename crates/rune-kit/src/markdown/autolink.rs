@@ -33,8 +33,9 @@ pub(super) fn autolink_inline(inl: &mut Inline, image_ranges: &[(usize, usize)])
     }
     let had_links = !inl.links.is_empty();
     for (start, end, dest) in found {
-        inl.links.push((start, end, dest));
-        push_span(&mut inl.spans, start, end, Style::Link);
+        if push_span(&mut inl.spans, start, end, Style::Link) {
+            inl.links.push((start, end, dest));
+        }
     }
     if had_links {
         inl.links.sort_by_key(|l| (l.0, l.1));

@@ -57,9 +57,10 @@ fn block_batch_hash_tracks_only_batch_fields() {
     assert_ne!(hash_block_batch(&a), h0);
 }
 
-/// Visible idle rest (`give_back(false)`) drops `ui_shadow` (`0 B`) while keeping per-64-instance
-/// `block_hashes`, so waking uploads only the changed block(s) without rebatching; hidden rest
-/// (`give_back(true)`) releases both.
+/// Active UI frames keep `Baseline::Shadow` with zero block hashing; visible idle rest
+/// (`give_back(false)`) lazily hashes once, drops the shadow (`0 B`), and clears cached
+/// `loop_units` so waking uploads only the changed block(s) without rebatching or stale loop
+/// culling bounds; hidden rest (`give_back(true)`) releases everything.
 #[cfg(not(target_arch = "wasm32"))]
 #[test]
 fn give_back_visible_rest_drops_ui_shadow_and_wake_uploads_only_changed_blocks() {
@@ -70,17 +71,26 @@ fn give_back_visible_rest_drops_ui_shadow_and_wake_uploads_only_changed_blocks()
     let images = ImageAtlas::default();
     let mut instances: Vec<Instance> = (0..4 * BLOCK).map(|i| square((i % 16) as f32 * 4.0, (i / 16) as f32 * 4.0)).collect();
 
+    renderer.next_instances(1, None, &instances);
     renderer.prepare_ui(device, queue, &mut atlas, &instances, SIZE);
-    assert_eq!(renderer.uploads.ui_shadow.len(), 4 * BLOCK);
-    assert_eq!(renderer.uploads.block_hashes.len(), 4);
+    assert_eq!(renderer.uploads.shadow_len(), 4 * BLOCK);
+    assert_eq!(renderer.uploads.hash_block_capacity(), 0, "active UI frame computes zero block hashes");
     assert!(renderer.last_instances().is_some());
     let runs_after_init = renderer.uploads.batch_runs;
 
-    // Visible idle rest drops the 128 B/instance UI shadow while retaining 24 B/block hashes.
+    // Seed cached `loop_units` via `arm_loop` so visible rest must invalidate it alongside shadow drop.
+    instances[0].fill = [0.0, 1.0, 0.0, 1.0];
+    let _ = renderer.arm_loop(device, queue, 1, &instances, &[0], [0.0, 0.0, 0.0, 1.0], SIZE, OFFSCREEN_FORMAT, true);
+    assert!(renderer.has_damage_loop_units());
+    renderer.next_instances(1, Some(vec![0]), &instances);
+    renderer.prepare_ui(device, queue, &mut atlas, &instances, SIZE);
+
+    // Visible idle rest lazily hashes once, drops the 128 B/instance shadow, and clears `loop_units`.
     renderer.give_back(false, &mut atlas.resident_caches, &images);
-    assert_eq!(renderer.uploads.ui_shadow.capacity(), 0, "give_back(false) must drop ui_shadow");
+    assert_eq!(renderer.uploads.shadow_capacity(), 0, "give_back(false) must drop ui_shadow");
     assert!(renderer.last_instances().is_none(), "give_back(false) clears UI Damage baseline");
-    assert_eq!(renderer.uploads.block_hashes.len(), 4, "give_back(false) keeps compact block_hashes");
+    assert_eq!(renderer.uploads.hash_block_count(), 4, "give_back(false) keeps compact block digests");
+    assert!(!renderer.has_damage_loop_units(), "give_back(false) must clear cached loop_units");
 
     // Wake with 1 instance changed in block 2: uploads only block 2 (64 instances), zero rebatch.
     instances[2 * BLOCK + 7].rect[0] += 1.0;
@@ -90,11 +100,11 @@ fn give_back_visible_rest_drops_ui_shadow_and_wake_uploads_only_changed_blocks()
     assert_eq!(after.writes - before.writes, 1, "wake writes only the single changed block");
     assert_eq!(after.bytes - before.bytes, (BLOCK * size_of::<Instance>()) as u64, "wake skips the 3 unchanged blocks");
     assert_eq!(renderer.uploads.batch_runs, runs_after_init, "position-only wake change must not rebatch");
-    assert_eq!(renderer.uploads.ui_shadow.len(), 4 * BLOCK, "active UI frame restores shadow for subsequent Damage");
+    assert_eq!(renderer.uploads.shadow_len(), 4 * BLOCK, "active UI frame restores shadow for subsequent Damage");
+    assert_eq!(renderer.uploads.hash_block_capacity(), 0, "returning to Shadow drops block digests");
 
-    // Hidden rest drops both `ui_shadow` and `block_hashes`.
+    // Hidden rest drops both shadow and digests.
     renderer.give_back(true, &mut atlas.resident_caches, &images);
-    assert_eq!(renderer.uploads.ui_shadow.capacity(), 0);
-    assert_eq!(renderer.uploads.block_hashes.capacity(), 0);
-    assert_eq!(renderer.uploads.gpu_len, 0);
+    assert_eq!(renderer.uploads.shadow_capacity(), 0);
+    assert_eq!(renderer.uploads.hash_block_capacity(), 0);
 }

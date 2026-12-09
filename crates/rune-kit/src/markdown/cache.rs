@@ -23,7 +23,7 @@ pub(super) use ref_def::contains_ref_def;
 pub(super) static MARKDOWN_GAUGE: procwatch::Gauge = procwatch::Gauge::heap("rune.kit.markdown");
 
 /// Accurate heap bytes of parsed documents kept beyond those on screen (see [`Budget`]).
-const CACHE_BYTES: usize = 4 << 20;
+const CACHE_BYTES: usize = 6 << 20;
 /// Accurate heap bytes of streaming parsed documents kept beyond those on screen.
 const STREAM_BYTES: usize = 1 << 20;
 
@@ -71,8 +71,11 @@ fn last_newline_after(bytes: &[u8], base_len: usize, prev: Option<usize>) -> Opt
 }
 
 #[inline]
-fn rc_into_vec<T: Clone>(rc: Rc<Vec<T>>) -> Vec<T> {
-    Rc::try_unwrap(rc).unwrap_or_else(|r| (*r).clone())
+fn rc_into_vec<T: Clone>(rc: Rc<Vec<T>>) -> (Vec<T>, bool) {
+    match Rc::try_unwrap(rc) {
+        Ok(v) => (v, false),
+        Err(r) => ((*r).clone(), true),
+    }
 }
 
 #[inline]
@@ -350,18 +353,20 @@ fn extend_eof_deep_tail_owned(
         last_nl,
         ..
     } = base;
-    let mut new_blocks = rc_into_vec(blocks_rc);
-    let mut new_maps = rc_into_vec(maps_rc);
+    let (mut new_blocks, blocks_cloned) = rc_into_vec(blocks_rc);
+    let (mut new_maps, maps_cloned) = rc_into_vec(maps_rc);
     let delta = replace_eof_deep_tail(&mut new_blocks, &mut new_maps, nb, nm);
     debug_assert!(delta.is_some(), "can_extend_eof_deep_tail validated trailing DeepTail");
-    if let Some((old_b, new_b)) = delta {
+    if blocks_cloned || maps_cloned {
+        ast_bytes = bytes::doc_ast_bytes(&new_blocks, &new_maps, &sources);
+    } else if let Some((old_b, new_b)) = delta {
         ast_bytes = ast_bytes.saturating_sub(old_b) + new_b;
     }
     let last = new_blocks.len().saturating_sub(1);
     let updated_last = replace_eof_deep_tail_last_meta(&meta_rc, &new_blocks, &new_maps);
     let new_meta = match updated_last {
         Some(cur) => {
-            let mut m = rc_into_vec(meta_rc);
+            let (mut m, _) = rc_into_vec(meta_rc);
             if let Some(slot) = m.get_mut(last) {
                 meta_bytes = meta_bytes.saturating_sub(slot.heap_bytes()) + cur.heap_bytes();
                 *slot = cur;
@@ -612,9 +617,7 @@ fn parse_full(
     REPARSED_BLOCKS.with(|n| n.set(n.get() + blocks.len()));
     let meta: Vec<Rc<super::memo::PreBlock>> =
         blocks.iter().enumerate().map(|(i, b)| super::memo::precompute_block(b, maps.get(i))).collect();
-    let ast_bytes: usize = blocks.iter().map(bytes::block_heap_bytes).sum::<usize>()
-        + maps.iter().map(bytes::block_map_heap_bytes).sum::<usize>()
-        + sources.iter().map(bytes::source_heap_bytes).sum::<usize>();
+    let ast_bytes = bytes::doc_ast_bytes(&blocks, &maps, &sources);
     let meta_bytes: usize = meta.iter().map(|p| p.heap_bytes()).sum();
     let mut chunks = super::render::ChunkIndex::default();
     if streaming {
@@ -706,39 +709,43 @@ fn extend_owned(
         ..
     } = base;
 
-    let mut blocks = rc_into_vec(blocks_rc);
-    let dropped_blocks_bytes: usize = blocks[cut.blocks..].iter().map(bytes::block_heap_bytes).sum();
+    let (mut blocks, blocks_cloned) = rc_into_vec(blocks_rc);
+    let dropped_blocks_bytes: usize = if blocks_cloned { 0 } else { blocks[cut.blocks..].iter().map(bytes::block_heap_bytes).sum() };
     blocks.truncate(cut.blocks);
     blocks.extend(tail);
 
-    let mut meta = rc_into_vec(meta_rc);
+    let (mut meta, _) = rc_into_vec(meta_rc);
     let dropped_meta_bytes: usize = meta[cut.blocks..].iter().map(|p| p.heap_bytes()).sum();
     meta.truncate(cut.blocks);
     meta.extend(tail_meta);
     meta_bytes = meta_bytes.saturating_sub(dropped_meta_bytes) + added_meta_bytes;
 
-    let mut sources = rc_into_vec(sources_rc);
-    let dropped_sources_bytes: usize = sources[cut.sources..].iter().map(bytes::source_heap_bytes).sum();
+    let (mut sources, sources_cloned) = rc_into_vec(sources_rc);
+    let dropped_sources_bytes: usize = if sources_cloned { 0 } else { sources[cut.sources..].iter().map(bytes::source_heap_bytes).sum() };
     sources.truncate(cut.sources);
     sources.extend(tail_sources);
 
-    let mut tasks = rc_into_vec(tasks_rc);
+    let (mut tasks, _) = rc_into_vec(tasks_rc);
     tasks.truncate(cut.tasks);
     tasks.extend(tail_tasks);
 
-    let mut starts = rc_into_vec(starts_rc);
+    let (mut starts, _) = rc_into_vec(starts_rc);
     starts.truncate(cut.blocks);
     starts.extend(tail_starts);
 
-    let mut maps = rc_into_vec(maps_rc);
-    let dropped_maps_bytes: usize = maps[cut.blocks..].iter().map(bytes::block_map_heap_bytes).sum();
+    let (mut maps, maps_cloned) = rc_into_vec(maps_rc);
+    let dropped_maps_bytes: usize = if maps_cloned { 0 } else { maps[cut.blocks..].iter().map(bytes::block_map_heap_bytes).sum() };
     maps.truncate(cut.blocks);
     maps.extend(shifted_maps);
-    ast_bytes = ast_bytes
-        .saturating_sub(dropped_blocks_bytes + dropped_maps_bytes + dropped_sources_bytes)
-        + added_ast_bytes;
+    if blocks_cloned || sources_cloned || maps_cloned {
+        ast_bytes = bytes::doc_ast_bytes(&blocks, &maps, &sources);
+    } else {
+        ast_bytes = ast_bytes
+            .saturating_sub(dropped_blocks_bytes + dropped_maps_bytes + dropped_sources_bytes)
+            + added_ast_bytes;
+    }
 
-    let mut cuts = rc_into_vec(cuts_rc);
+    let (mut cuts, _) = rc_into_vec(cuts_rc);
     cuts.truncate(cut_idx);
     cuts.extend(tail_cuts.into_iter().map(|c| Cut {
         at: c.at,
@@ -890,8 +897,8 @@ mod tests {
             2 * rich.len(),
         );
 
-        // Verify CACHE_BYTES (4 MiB) and STREAM_BYTES (1 MiB) budgets are tightened and enforced.
-        assert_eq!(CACHE_BYTES, 4 << 20);
+        // Verify CACHE_BYTES (6 MiB) and STREAM_BYTES (1 MiB) budgets are tightened and enforced.
+        assert_eq!(CACHE_BYTES, 6 << 20);
         assert_eq!(STREAM_BYTES, 1 << 20);
         let mut evict_test = Cache::new(16 * 1024);
         for i in 0..8 {

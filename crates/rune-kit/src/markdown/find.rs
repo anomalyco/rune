@@ -717,12 +717,12 @@ fn map_segment(
         let a = if s0 <= src.start {
             out.start
         } else {
-            out.start + ((s0 - src.start) * out.len()) / src.len()
+            out.start + (((s0 - src.start) as u64 * out.len() as u64) / src.len() as u64) as usize
         };
         let b = if s1 >= src.end {
             out.end
         } else {
-            (out.start + ((s1 - src.start) * out.len()).div_ceil(src.len())).max(a + 1)
+            (out.start + (((s1 - src.start) as u64 * out.len() as u64).div_ceil(src.len() as u64)) as usize).max(a + 1)
         };
         (a, b)
     };

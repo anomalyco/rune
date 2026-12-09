@@ -231,8 +231,9 @@ impl Renderer<'_> {
         }
         if !found.is_empty() {
             for (a, b, url) in found {
-                push_span(&mut out.spans, a, b, Style::Link);
-                out.links.push((a, b, url));
+                if push_span(&mut out.spans, a, b, Style::Link) {
+                    out.links.push((a, b, url));
+                }
             }
             out.links.sort_by_key(|l| (l.0, l.1));
             let mut k = 0;

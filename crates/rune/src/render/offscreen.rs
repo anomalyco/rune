@@ -277,9 +277,9 @@ impl super::Renderer {
         self.set_fade_stops(rt.fade_stops());
         self.set_element_shaders(rt.element_shaders());
         self.set_layer_masks(rt.layer_masks());
+        let byte_source = self.srgb_blend && matches!(self.format, wgpu::TextureFormat::Bgra8Unorm | wgpu::TextureFormat::Rgba8Unorm);
         self.uploads.invalidate_ui_baseline();
-        self.prepare_ui(device, queue, &mut rt.text.atlas, &rt.instances, size);
-        self.uploads.invalidate_ui_baseline();
+        self.prepare_with_precision(device, queue, &mut rt.text.atlas, &rt.instances, size, byte_source);
         let mut encoder = device.create_command_encoder(&Default::default());
         self.draw(&mut encoder, &target.view, rt.clear_color());
         target.copy(&mut encoder);

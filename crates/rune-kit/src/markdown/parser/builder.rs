@@ -509,8 +509,9 @@ pub(super) fn close(b: &mut Builder) {
 /// Ends run `o` at the current end of the text.
 fn end_run(inl: &mut Inline, o: Open) {
     let end = inl.text.len();
-    if let Some(url) = o.url {
+    if push_span(&mut inl.spans, o.start, end, o.style)
+        && let Some(url) = o.url
+    {
         inl.links.push((o.start, end, url));
     }
-    push_span(&mut inl.spans, o.start, end, o.style);
 }
