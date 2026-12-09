@@ -470,7 +470,7 @@ impl Renderer {
             self.paint_layers(device, &staging);
             self.upload_layer_masks(device, &staging);
             self.upload_layer_motion_blurs(device, &staging);
-            self.commit_tiled_layers(device, &staging, tiled_plan, spare_cap);
+            self.commit_tiled_layers(device, &staging, instances, tiled_plan, spare_cap);
             self.layers.drop_tiled_for_monolithic(spare_cap);
             self.layers.trim_combined_retained();
         }
