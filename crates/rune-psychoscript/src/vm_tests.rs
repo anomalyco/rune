@@ -1559,7 +1559,9 @@ module.exports = {
     assert_eq!(st1.get("fired").as_i64(), Some(1));
 
     // Reloading VM 1 aborts VM 1's disposal signal without touching VM 2.
-    let _ = rt1.state.reload(Sources::single("module.exports = {};"));
+    rt1.state
+        .reload(Sources::single("module.exports = {};"))
+        .expect("vm1 reload");
     let st2_before = vm2.query("state", []).expect("vm2 state before poll");
     assert_eq!(st2_before.get("fired").as_i64(), Some(0));
     assert_eq!(st2_before.get("disposed"), &Data::Bool(false));
