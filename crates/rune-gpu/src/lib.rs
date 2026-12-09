@@ -33,6 +33,8 @@ pub mod pick;
 pub mod power;
 pub mod present_policy;
 #[cfg(any(test, all(target_vendor = "apple", feature = "metal-backend")))]
+mod query_check;
+#[cfg(any(test, all(target_vendor = "apple", feature = "metal-backend")))]
 mod shared_texture;
 pub mod springs;
 #[cfg(any(test, all(target_vendor = "apple", feature = "metal-backend")))]

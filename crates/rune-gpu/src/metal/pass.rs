@@ -12,17 +12,18 @@ use std::sync::atomic::Ordering;
 #[cfg(debug_assertions)]
 use objc2_foundation::NSString;
 use objc2_metal::{
-    MTLClearColor, MTLCommandEncoder, MTLCounterDontSample, MTLDepthClipMode, MTLIndexType, MTLLoadAction,
+    MTLClearColor, MTLCommandEncoder, MTLDepthClipMode, MTLIndexType, MTLLoadAction,
     MTLRenderCommandEncoder, MTLRenderPassDescriptor, MTLScissorRect, MTLStoreAction, MTLViewport,
 };
 use parking_lot::Mutex;
 use wgpu::custom::*;
 
 use crate::lazy_init::{Effect, Event, LoadKind, StoreKind, Subresource, SubresourceRange};
+use crate::query_check::OcclusionTracker;
 use super::encode::Rec;
 use super::layout::{Counts, GroupRaw};
 use super::pipeline::{PipelineRaw, RenderPipeline, vertex_slot};
-use super::query::{self, QuerySet};
+use super::query;
 use super::resource::{BufferRaw, MetalBuffer, MetalView, ViewRaw};
 use super::store::{SWAPS, Store};
 use super::submit::Keep;
@@ -161,6 +162,8 @@ pub(crate) struct MetalPass {
     vertex_clobbered: u8,
     /// `SWAPS` when buffers were last bound: a swap since may have moved a bound buffer.
     swaps: u64,
+    /// Per-pass occlusion query tracker, allocated only when `occlusion_query_set` is set.
+    occlusion: Option<Box<OcclusionTracker>>,
 }
 send_sync!(MetalPass);
 
@@ -206,20 +209,28 @@ fn note_vertex_slot_clobber(metal_slot: usize, vertex_clobbered: &mut u8) {
 
 impl MetalPass {
     fn invalid(rec: Arc<Mutex<Rec>>) -> Self {
-        Self::new(rec, None, Keep::default())
+        Self::new(rec, None, Keep::default(), None)
     }
 
-    fn new(rec: Arc<Mutex<Rec>>, raw: Option<Obj<dyn MTLRenderCommandEncoder>>, keep: Keep) -> Self {
+    fn new(
+        rec: Arc<Mutex<Rec>>,
+        raw: Option<Obj<dyn MTLRenderCommandEncoder>>,
+        keep: Keep,
+        occlusion: Option<Box<OcclusionTracker>>,
+    ) -> Self {
         MetalPass {
             rec, raw, keep, pipeline: None, groups: Default::default(), dirty: 0, sizes_dirty: false,
             sizes_scratch: SmallU32::default(), immediates: Vec::new(), immediates_dirty: false,
             index: None, index_invalid: false, vertex: Default::default(), vertex_mask: 0,
-            vertex_invalid: 0, vertex_clobbered: 0, swaps: SWAPS.load(Ordering::Relaxed),
+            vertex_invalid: 0, vertex_clobbered: 0, swaps: SWAPS.load(Ordering::Relaxed), occlusion,
         }
     }
 
     fn invalidate(&mut self) {
-        if let Some(raw) = self.raw.take() { raw.endEncoding(); }
+        if let Some(raw) = self.raw.take() {
+            let _active = query::disable_active_occlusion(&raw, self.occlusion.as_deref_mut());
+            raw.endEncoding();
+        }
         self.pipeline = None;
     }
 
@@ -230,28 +241,22 @@ impl MetalPass {
             super::unsupported_call!(shared, "more than {max_color_attachments} color attachments");
             return Self::invalid(rec);
         }
-        let valid_ts = desc.timestamp_writes.as_ref().is_none_or(|ts| ts.query_set.as_custom::<QuerySet>().expect("a Metal query set").raw.0.is_some());
         let valid_colors = desc.color_attachments.iter().flatten().all(|a| {
             view(a.view).raw.raw.is_some() && a.resolve_target.is_none_or(|r| view(r).raw.raw.is_some())
         });
         let valid_ds = desc.depth_stencil_attachment.as_ref().is_none_or(|ds| view(ds.view).raw.raw.is_some());
-        if !(valid_ts && valid_colors && valid_ds) { return Self::invalid(rec) }
+        if !(valid_colors && valid_ds) { return Self::invalid(rec) }
         let d = MTLRenderPassDescriptor::new();
         let mut keep = shared.keep_list();
         let mut drawable = false;
-        if let Some(ts) = &desc.timestamp_writes {
-            let set = ts.query_set.as_custom::<QuerySet>().expect("a Metal query set").raw.clone();
-            // SAFETY: attachment 0 exists on every descriptor; the indices are within the query set, as wgpu validated.
-            unsafe {
-                let attachment = d.sampleBufferAttachments().objectAtIndexedSubscript(0);
-                attachment.setSampleBuffer(set.0.as_deref());
-                attachment.setStartOfVertexSampleIndex(query::index(ts.beginning_of_pass_write_index));
-                attachment.setEndOfVertexSampleIndex(MTLCounterDontSample);
-                attachment.setStartOfFragmentSampleIndex(MTLCounterDontSample);
-                attachment.setEndOfFragmentSampleIndex(query::index(ts.end_of_pass_write_index));
-            }
-            keep.push(set);
+        if !query::attach_render_timestamps(&shared, &d, &mut keep, desc.timestamp_writes.as_ref()) {
+            shared.recycle(keep);
+            return Self::invalid(rec);
         }
+        let Ok(occlusion) = query::attach_render_occlusion(&shared, &d, &mut keep, desc.occlusion_query_set) else {
+            shared.recycle(keep);
+            return Self::invalid(rec);
+        };
         for (i, attachment) in desc.color_attachments.iter().enumerate() {
             let Some(attachment) = attachment else { continue };
             let target = view(attachment.view).raw.clone();
@@ -373,7 +378,7 @@ impl MetalPass {
         };
         #[cfg(debug_assertions)]
         raw.setLabel(Some(&NSString::from_str(desc.label.unwrap_or("rune metal render pass"))));
-        Self::new(rec, Some(raw), keep)
+        Self::new(rec, Some(raw), keep, occlusion)
     }
 
     fn bound_groups(&self) -> u32 {
@@ -573,8 +578,19 @@ pub(super) fn set_immediates(immediates: &mut Vec<u8>, dirty: &mut bool, offset:
 
 impl Drop for MetalPass {
     fn drop(&mut self) {
-        if let Some(raw) = &self.raw { raw.endEncoding(); }
+        let unclosed = self.raw.as_deref().and_then(|raw| {
+            let active = query::disable_active_occlusion(raw, self.occlusion.as_deref_mut());
+            raw.endEncoding();
+            active
+        });
         recycle_pass_keep(&self.rec, &mut self.keep);
+        if let Some(index) = unclosed && !std::thread::panicking() {
+            let shared = self.rec.lock().shared_arc();
+            shared.report(
+                wgpu::ErrorFilter::Validation,
+                format!("RenderPass ended with active occlusion query {index} (missing end_occlusion_query)"),
+            );
+        }
     }
 }
 
@@ -758,9 +774,15 @@ impl RenderPassInterface for MetalPass {
     fn insert_debug_marker(&mut self, _: &str) {}
     fn push_debug_group(&mut self, _: &str) {}
     fn pop_debug_group(&mut self) {}
-    fn write_timestamp(&mut self, _: &DispatchQuerySet, _: u32) { super::unsupported_call!(self.rec.lock().shared_arc(), "timestamps") }
-    fn begin_occlusion_query(&mut self, _: u32) { super::unsupported_call!(self.rec.lock().shared_arc(), "occlusion queries") }
-    fn end_occlusion_query(&mut self) { super::unsupported_call!(self.rec.lock().shared_arc(), "occlusion queries") }
+    fn write_timestamp(&mut self, set: &DispatchQuerySet, query_index: u32) {
+        query::encode_render_pass_timestamp(&self.rec, self.raw.as_deref(), &mut self.keep, set, query_index);
+    }
+    fn begin_occlusion_query(&mut self, query_index: u32) {
+        query::begin_occlusion(&self.rec, self.raw.as_deref(), self.occlusion.as_deref_mut(), query_index);
+    }
+    fn end_occlusion_query(&mut self) {
+        query::end_occlusion(&self.rec, self.raw.as_deref(), self.occlusion.as_deref_mut());
+    }
     fn begin_pipeline_statistics_query(&mut self, _: &DispatchQuerySet, _: u32) { super::unsupported_call!(self.rec.lock().shared_arc(), "query sets") }
     fn end_pipeline_statistics_query(&mut self) { super::unsupported_call!(self.rec.lock().shared_arc(), "query sets") }
     fn execute_bundles(&mut self, _: &mut dyn Iterator<Item = &DispatchRenderBundle>) { super::unsupported_call!(self.rec.lock().shared_arc(), "render bundles") }

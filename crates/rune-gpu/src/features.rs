@@ -26,7 +26,13 @@ pub(crate) const COMPRESSED_TEXTURE_USAGES: wgpu::TextureUsages = SAMPLE_AND_COP
 /// The wgpu features Rune's native Metal backend can offer when the underlying `MTLDevice`
 /// supports them: a compositor requesting others draws with wgpu unless the app or
 /// `RUNE_GPU_BACKEND` asked for this backend (`crate::backend::wgpu_for`).
+///
+/// `PIPELINE_STATISTICS_QUERY` is intentionally excluded (matching `wgpu-hal` 30.0.1): Metal's
+/// `MTLCommonCounterSetStatistic` is absent on most Apple Silicon GPUs and lacks native in-pass
+/// draw/dispatch delta-packed queries for `wgpu::PipelineStatisticsTypes`.
 pub(crate) const METAL_FEATURES: wgpu::Features = wgpu::Features::TIMESTAMP_QUERY
+    .union(wgpu::Features::TIMESTAMP_QUERY_INSIDE_ENCODERS)
+    .union(wgpu::Features::TIMESTAMP_QUERY_INSIDE_PASSES)
     .union(wgpu::Features::IMMEDIATES)
     .union(wgpu::Features::DEPTH32FLOAT_STENCIL8)
     .union(wgpu::Features::DEPTH_CLIP_CONTROL)
@@ -45,8 +51,23 @@ pub(crate) const METAL_FEATURES: wgpu::Features = wgpu::Features::TIMESTAMP_QUER
 /// Hardware and compiler capabilities probed from an `MTLDevice`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct MetalCapabilities {
-    /// Device supports stage-boundary counter sampling and exposes a `"timestamp"` counter set.
+    /// Device supports stage-boundary counter sampling (`AtStageBoundary`) and exposes a
+    /// `"timestamp"` counter set.
     pub(crate) timestamp_query: bool,
+    /// Device supports blit-boundary counter sampling (`AtBlitBoundary`) via
+    /// `-[MTLBlitCommandEncoder sampleCountersInBuffer:atSampleIndex:withBarrier:]`.
+    #[cfg_attr(not(all(target_vendor = "apple", feature = "metal-backend")), allow(dead_code))]
+    pub(crate) timestamp_at_blit_boundary: bool,
+    /// Device supports draw-boundary counter sampling (`AtDrawBoundary`) via
+    /// `-[MTLRenderCommandEncoder sampleCountersInBuffer:atSampleIndex:withBarrier:]`.
+    pub(crate) timestamp_at_draw_boundary: bool,
+    /// Device supports dispatch-boundary counter sampling (`AtDispatchBoundary`) via
+    /// `-[MTLComputeCommandEncoder sampleCountersInBuffer:atSampleIndex:withBarrier:]`.
+    pub(crate) timestamp_at_dispatch_boundary: bool,
+    /// Device exposes Metal's `"statistic"` counter set (`MTLCommonCounterSetStatistic`).
+    /// Probed honestly for diagnostics only; `PIPELINE_STATISTICS_QUERY` stays unadvertised.
+    #[allow(dead_code, reason = "probed for honest diagnostics; PIPELINE_STATISTICS_QUERY stays unadvertised on Metal")]
+    pub(crate) statistic_counter_set: bool,
     /// `supportsFamily(MTLGPUFamily::Apple1)` (Apple A7+ and all Apple Silicon GPUs).
     pub(crate) apple1: bool,
     /// `supportsFamily(MTLGPUFamily::Apple2)` (Apple A8+ and all Apple Silicon GPUs: ETC2/EAC and
@@ -150,11 +171,34 @@ pub(crate) const fn supports_texture_compression_astc_sliced_3d(caps: MetalCapab
     caps.apple3
 }
 
+/// Whether `caps` supports `CommandEncoder::write_timestamp` between passes
+/// (`TIMESTAMP_QUERY_INSIDE_ENCODERS`): uses `sampleCountersInBuffer:` when `AtBlitBoundary`
+/// is supported, or a stage-boundary `MTLBlitPassDescriptor` pass when only `AtStageBoundary`
+/// is supported (Apple Silicon).
+pub(crate) const fn supports_timestamp_query_inside_encoders(caps: MetalCapabilities) -> bool {
+    caps.timestamp_query
+}
+
+/// Whether `caps` supports `RenderPass::write_timestamp` and `ComputePass::write_timestamp`
+/// (`TIMESTAMP_QUERY_INSIDE_PASSES`): requires stage-boundary timestamps plus both draw-boundary
+/// and dispatch-boundary counter sampling (matching `wgpu-hal`'s `INSIDE_WGPU_PASSES`).
+pub(crate) const fn supports_timestamp_query_inside_passes(caps: MetalCapabilities) -> bool {
+    caps.timestamp_query && caps.timestamp_at_draw_boundary && caps.timestamp_at_dispatch_boundary
+}
+
 /// Computes the exact `wgpu::Features` advertised for a Metal adapter with `caps`.
 pub(crate) fn metal_features(caps: MetalCapabilities) -> wgpu::Features {
     let mut features = METAL_FEATURES;
     let bc = supports_texture_compression_bc(caps);
     features.set(wgpu::Features::TIMESTAMP_QUERY, caps.timestamp_query);
+    features.set(
+        wgpu::Features::TIMESTAMP_QUERY_INSIDE_ENCODERS,
+        supports_timestamp_query_inside_encoders(caps),
+    );
+    features.set(
+        wgpu::Features::TIMESTAMP_QUERY_INSIDE_PASSES,
+        supports_timestamp_query_inside_passes(caps),
+    );
     features.set(
         wgpu::Features::FLOAT32_FILTERABLE,
         supports_float32_filterable(caps),
