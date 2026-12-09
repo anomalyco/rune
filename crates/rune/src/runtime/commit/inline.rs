@@ -212,6 +212,40 @@ pub(in crate::runtime) fn measure_trailing_children(
     sizes
 }
 
+/// Like [`measure_trailing_children`], releasing preserved text layouts on re-measured leaves.
+pub(in crate::runtime) fn measure_trailing_children_mut(
+    taffy: &mut LayoutEngine,
+    nodes: &mut [Node],
+    text: &mut TextSystem,
+    scale: f32,
+) -> Vec<(usize, [f32; 2])> {
+    let mut parents = Vec::new();
+    for (i, n) in nodes.iter().enumerate() {
+        if n.text_spec().is_some_and(|t| t.cold.trailing_last_line.is_some()) {
+            parents.push(i);
+        }
+    }
+    if parents.is_empty() {
+        return Vec::new();
+    }
+    let mut sizes = vec![(0usize, [0.0f32; 2]); parents.len()];
+    for k in (0..parents.len()).rev() {
+        let parent_idx = parents[k];
+        let trailing = nodes[parent_idx].text_spec().unwrap().cold.trailing_last_line.unwrap();
+        let sz = if let Some((child_idx, _)) = nth_direct_child(nodes, parent_idx, trailing.child as usize) {
+            let room = Size { width: AvailableSpace::MaxContent, height: AvailableSpace::MaxContent };
+            let child_taffy = nodes[child_idx].taffy;
+            super::text_layout::compute_layout_with_trailing_mut(taffy, child_taffy, room, nodes, text, scale, &sizes[k + 1..]);
+            let l = taffy.box_layout(child_taffy);
+            [l.w.max(0.0), l.h.max(0.0)]
+        } else {
+            [0.0, 0.0]
+        };
+        sizes[k] = (parent_idx, sz);
+    }
+    sizes
+}
+
 /// Whether node `i` is an elided inline child of a text node (zeroed out by
 /// [`place_inline_children`] when `truncate` or `max_lines` cut its box). Paint, hit testing,
 /// AccessKit, and the web mirror skip the child and its entire subtree while hidden; widening
@@ -326,17 +360,19 @@ pub(in crate::runtime) fn place_inline_children(
         && let Some(&(child_idx, _)) = direct.get(tr.child as usize)
     {
         let container_w = (x1 - x0).max(0.0);
-        let mut l = taffy.box_layout(nodes[child_idx].taffy);
+        let child_taffy = nodes[child_idx].taffy;
+        let mut l = taffy.box_layout(child_taffy);
         if l.w > container_w + 0.5 && container_w > 0.0 {
             let room = Size {
                 width: AvailableSpace::Definite(container_w),
                 height: AvailableSpace::MaxContent,
             };
-            compute_layout(taffy, nodes[child_idx].taffy, room, nodes, text, scale);
-            l = taffy.box_layout(nodes[child_idx].taffy);
+            super::text_layout::compute_layout_mut(taffy, child_taffy, room, nodes, text, scale);
+            l = taffy.box_layout(child_taffy);
         }
         let cw = l.w.max(0.0);
         let ch = l.h.max(0.0);
+        let spec = nodes[parent_idx].text_spec().unwrap();
         let content = nodes[parent_idx].elided.is_none().then_some(spec.display_str(nodes[parent_idx].input.as_deref()));
         let tp = trailing_layout(&layout, spec, nodes[parent_idx].flow, content, tr.gap, cw, ch, Some(container_w), scale);
         let cy = if tp.on_last_line { oy + tp.y } else { y0 + tp.y };
@@ -354,7 +390,8 @@ pub(in crate::runtime) fn place_inline_children(
             width: AvailableSpace::Definite(w.max(0.0)),
             height: AvailableSpace::Definite(h.max(0.0)),
         };
-        compute_layout(taffy, nodes[child_idx].taffy, room, nodes, text, scale);
+        let child_taffy = nodes[child_idx].taffy;
+        super::text_layout::compute_layout_mut(taffy, child_taffy, room, nodes, text, scale);
     }
 
     // Write `local`, `target`, and `inset` for each child subtree (or zero if elided).
@@ -448,7 +485,8 @@ fn place_line_widgets(
             width: AvailableSpace::Definite(w.max(0.0)),
             height: AvailableSpace::Definite(h.max(0.0)),
         };
-        compute_layout(taffy, nodes[child_idx].taffy, room, nodes, text, scale);
+        let child_taffy = nodes[child_idx].taffy;
+        super::text_layout::compute_layout_mut(taffy, child_taffy, room, nodes, text, scale);
     }
 
     for (&(child_idx, sub_end), rect) in direct.iter().zip(&placed) {

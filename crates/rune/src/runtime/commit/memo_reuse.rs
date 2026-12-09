@@ -692,16 +692,14 @@ pub(in crate::runtime) fn restore_moved_nodes(
                 continue;
             }
             let n = &mut nodes[span.new_start + k];
-            n.parent_idx = stub.parent_idx;
-            n.target = stub.target;
-            n.local = stub.local;
-            n.inset = stub.inset;
+            let same_box = (n.local == MRect::ZERO && n.inset == [0.0; 4])
+                || (n.local.w == stub.local.w && n.local.h == stub.local.h && n.inset == stub.inset);
+            (n.parent_idx, n.target, n.local, n.inset) = (stub.parent_idx, stub.target, stub.local, stub.inset);
             n.set_scale_track(stub.scale_track());
             n.set_group_fade(stub.group_fade());
-            n.set_text_layout(None);
-            n.set_elided(None);
+            if n.is_secure() || !same_box { n.set_text_layout(None); n.set_elided(None); }
             n.clear_run_layout();
-            n.clear_tabular_layout();
+            if !n.text().is_some_and(|t| t.cold.live.is_some()) { n.clear_tabular_layout(); }
             std::mem::swap(&mut old_nodes[span.old_start + k], n);
         }
     }

@@ -64,9 +64,11 @@ impl Node {
     pub(in crate::runtime) fn take_moved(slot: &mut Self) -> Self {
         let stub = Self::moved_stub(slot);
         let mut n = std::mem::replace(slot, stub);
-        if !n.text().is_some_and(|t| t.cold.live.is_some()) {
+        if n.is_secure() {
             n.set_text_layout(None);
             n.set_elided(None);
+            n.clear_tabular_layout();
+        } else if !n.text().is_some_and(|t| t.cold.live.is_some()) {
             n.clear_tabular_layout();
         }
         n.clear_commit_marks();

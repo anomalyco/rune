@@ -226,6 +226,15 @@ impl TextSystem {
         self.shaped_epoch
     }
 
+    /// Synchronizes global language and script-fallback changes before layout checks
+    /// [`Self::text_epoch`], so commits that reuse every text node still observe updates made
+    /// through [`crate::set_language`] or [`crate::set_script_fonts`].
+    #[doc(hidden)]
+    pub fn sync_external_fonts(&mut self) {
+        self.follow_language();
+        self.follow_script_fonts();
+    }
+
     /// Drops every layout, run and measurement shaped so far, for new families or a new
     /// language. Glyphs stay in the atlas under their own font's key until they age out.
     pub(crate) fn drop_shaped(&mut self) {
