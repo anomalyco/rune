@@ -32,42 +32,51 @@ pub(super) fn parse_streaming_with(src: &str, dialect: Dialect) -> ParsedDoc {
 }
 
 /// [`parse_doc_with`] of `src` as a stream's current text, plus whether `pulldown-cmark`
-/// registered any link reference definition.
-pub(super) fn parse_streaming_with_refs(src: &str, dialect: Dialect) -> (ParsedDoc, bool) {
+/// registered any link reference definition and the starting byte offset in `src` when
+/// [`close_tail`] produced a streaming tail patch.
+pub(super) fn parse_streaming_with_refs(src: &str, dialect: Dialect) -> (ParsedDoc, bool, Option<usize>) {
     let (raw, tail, raw_has_ref_def) = parse_doc_tail(src, dialect);
     let end = held_table(src, tail, raw.0.last()).unwrap_or(src.len());
-    let patch = match tail {
-        Tail::Inline(start, scope) if start < end => close_tail(&src[start..end], start, scope),
-        _ => None,
+    let (patch, patch_start) = match tail {
+        Tail::Inline(start, scope) if start < end => {
+            let p = close_tail(&src[start..end], start, scope);
+            let at = p.is_some().then_some(start);
+            (p, at)
+        }
+        _ => (None, None),
     };
     let Some(Patch { cut, closers, markers, code }) = patch else {
         return if end == src.len() {
-            (raw, raw_has_ref_def)
+            (raw, raw_has_ref_def, None)
         } else {
-            let (doc, has_ref) = parse_doc_with_refs(&src[..end], dialect);
-            (doc, raw_has_ref_def || has_ref)
+            let (doc, has_ref, _) = parse_doc_with_refs(&src[..end], dialect);
+            (doc, raw_has_ref_def || has_ref, None)
         };
     };
     if !closers.is_empty() {
         let kept = src[..cut].trim_end();
         let view = format!("{kept}{closers}");
-        let (mut doc, has_ref) = parse_doc_with_refs(&view, dialect);
+        let (mut doc, has_ref, _) = parse_doc_with_refs(&view, dialect);
         let added = kept.len()..view.len();
         if !markers.iter().chain([&added]).any(|r| doc.5.iter().any(|m| shows(m, r))) {
             if code {
                 drop_closing_pad(&mut doc);
             }
-            return (doc, raw_has_ref_def || has_ref);
+            return (doc, raw_has_ref_def || has_ref, patch_start);
         }
     }
-    let (doc, has_ref) = parse_doc_with_refs(&src[..cut], dialect);
+    let (doc, has_ref, _) = parse_doc_with_refs(&src[..cut], dialect);
     if columns(&doc) >= columns(&raw) {
-        return (doc, raw_has_ref_def || has_ref);
+        return (doc, raw_has_ref_def || has_ref, patch_start);
     }
     // Leaving markers out of a header's last cell (`| a | *`) left that cell out too: keep it,
     // empty, so the table keeps its columns.
-    let (doc, pipe_has_ref) = parse_doc_with_refs(&format!("{}|", &src[..cut]), dialect);
-    if columns(&doc) >= columns(&raw) { (doc, raw_has_ref_def || pipe_has_ref) } else { (raw, raw_has_ref_def) }
+    let (doc, pipe_has_ref, _) = parse_doc_with_refs(&format!("{}|", &src[..cut]), dialect);
+    if columns(&doc) >= columns(&raw) {
+        (doc, raw_has_ref_def || pipe_has_ref, patch_start)
+    } else {
+        (raw, raw_has_ref_def, patch_start)
+    }
 }
 
 /// How many columns the last block has, if it's a table.

@@ -16,7 +16,7 @@ pub(super) const MAX_FLATTENED_TAIL_ITEMS: usize = 64;
 
 /// Maximum columns kept in a GFM table; cells past this column are dropped the way GFM drops a
 /// row's cells past its header's.
-pub(super) const MAX_TABLE_COLUMNS: usize = 128;
+pub(in crate::markdown) const MAX_TABLE_COLUMNS: usize = 128;
 
 /// Maximum nested flex containers on targets without `rune-taffy` stack continuation (`wasm32`,
 /// `ios` 1 MiB main thread, `android` 2 MiB `NativeActivity` thread, etc.). `770` preserves all

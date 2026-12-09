@@ -11,13 +11,13 @@ mod table;
 mod text;
 
 use builder::{
-    Builder, Container, Fence, InlineKind, ListSlot, MAX_ELEMENT_DEPTH, MAX_FLATTENED_TAIL_ITEMS, MAX_TABLE_COLUMNS, QuoteSlot, close, open,
+    Builder, Container, Fence, InlineKind, ListSlot, MAX_ELEMENT_DEPTH, MAX_FLATTENED_TAIL_ITEMS, QuoteSlot, close, open,
 };
 use map::{code_span_content_range, map_code_span};
 use table::pending_table;
 use text::{push_html_text, push_inline_html, push_plain_inline_text, should_break_before_code};
 
-pub(super) use builder::{build_deep_tail, line_indent_cols};
+pub(super) use builder::{MAX_TABLE_COLUMNS, build_deep_tail, line_indent_cols};
 pub(super) use map::{BlockMap, SpanMap};
 #[cfg(test)]
 pub(super) use map::SpanMapEntry;
@@ -117,10 +117,11 @@ pub(super) fn parse_doc_with(src: &str, dialect: Dialect) -> ParsedDoc {
     parse_doc_tail(src, dialect).0
 }
 
-/// [`parse_doc_with`], plus whether `pulldown-cmark` registered any link reference definition.
-pub(super) fn parse_doc_with_refs(src: &str, dialect: Dialect) -> (ParsedDoc, bool) {
+/// [`parse_doc_with`], plus whether `pulldown-cmark` registered any link reference definition
+/// and a `None` streaming patch offset (non-streaming parses never patch the tail).
+pub(super) fn parse_doc_with_refs(src: &str, dialect: Dialect) -> (ParsedDoc, bool, Option<usize>) {
     let (doc, _, has_ref_def) = parse_doc_tail(src, dialect);
-    (doc, has_ref_def)
+    (doc, has_ref_def, None)
 }
 
 enum SkipMode {

@@ -25,6 +25,18 @@ pub(super) fn inline_heap_bytes(inl: &Inline) -> usize {
 }
 
 #[inline]
+pub(super) fn table_rows_slice_heap_bytes(rows: &[Vec<Inline>]) -> usize {
+    let mut total = 0usize;
+    for row in rows {
+        total += row.capacity() * size_of::<Inline>();
+        for c in row {
+            total += inline_heap_bytes(c);
+        }
+    }
+    total
+}
+
+#[inline]
 fn table_heap_bytes(t: &super::super::Table) -> usize {
     let mut total = t.align.capacity() * size_of::<Align>()
         + t.head.capacity() * size_of::<Inline>()
@@ -32,13 +44,7 @@ fn table_heap_bytes(t: &super::super::Table) -> usize {
     for c in &t.head {
         total += inline_heap_bytes(c);
     }
-    for row in &t.rows {
-        total += row.capacity() * size_of::<Inline>();
-        for c in row {
-            total += inline_heap_bytes(c);
-        }
-    }
-    total
+    total + table_rows_slice_heap_bytes(&t.rows)
 }
 
 /// Owned heap bytes beneath `root` (excluding `size_of::<Block>()` of `root` itself, which is
@@ -79,11 +85,8 @@ pub(super) fn block_heap_bytes(root: &Block) -> usize {
 }
 
 #[inline]
-fn table_map_heap_bytes(head: &[SpanMap], head_cap: usize, rows: &[Vec<SpanMap>], rows_cap: usize) -> usize {
-    let mut total = head_cap * size_of::<SpanMap>() + rows_cap * size_of::<Vec<SpanMap>>();
-    for s in head {
-        total += s.heap_bytes();
-    }
+pub(super) fn table_map_rows_slice_heap_bytes(rows: &[Vec<SpanMap>]) -> usize {
+    let mut total = 0usize;
     for row in rows {
         total += row.capacity() * size_of::<SpanMap>();
         for s in row {
@@ -91,6 +94,15 @@ fn table_map_heap_bytes(head: &[SpanMap], head_cap: usize, rows: &[Vec<SpanMap>]
         }
     }
     total
+}
+
+#[inline]
+fn table_map_heap_bytes(head: &[SpanMap], head_cap: usize, rows: &[Vec<SpanMap>], rows_cap: usize) -> usize {
+    let mut total = head_cap * size_of::<SpanMap>() + rows_cap * size_of::<Vec<SpanMap>>();
+    for s in head {
+        total += s.heap_bytes();
+    }
+    total + table_map_rows_slice_heap_bytes(rows)
 }
 
 /// Owned heap bytes beneath `root` (excluding `size_of::<BlockMap>()` of `root` itself).

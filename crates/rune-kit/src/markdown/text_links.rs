@@ -728,7 +728,7 @@ fn transform_table(
         }
     }
     let new_table = Table { align: t.align.clone(), head: new_head, rows: new_rows, open: t.open };
-    let new_pre = memo::rebuild_table_meta(&new_table, new_head_pre, new_row_pres.into_boxed_slice());
+    let new_pre = memo::rebuild_table_meta(&new_table, new_head_pre, new_row_pres);
     let new_b = Block::Table(new_table);
     let block_edits = if any_edits {
         BlockEdits::Table { head: head_edits, rows: row_edits.into_boxed_slice() }
