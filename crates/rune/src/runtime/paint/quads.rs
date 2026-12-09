@@ -445,7 +445,6 @@ impl TextQuads {
     }
 
     /// Drops every cached quad entry and spare buffer, freeing their heap storage.
-    #[cfg(not(target_arch = "wasm32"))]
     pub(in crate::runtime) fn clear(&mut self) {
         self.entries = HashMap::default();
         self.spare = None;
