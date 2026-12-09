@@ -210,7 +210,7 @@ fn paste_purpose(rt: &crate::runtime::RuntimeCore, target: Option<String>) -> Pu
 
 fn paste_queued_purpose(
     rt: &crate::runtime::RuntimeCore,
-    req: crate::runtime::input::paste::PasteRequest,
+    req: crate::runtime::PasteRequest,
 ) -> Purpose {
     let forms = rt.paste_forms(req.target.as_deref());
     Purpose::PasteQueued { id: req.id, forms }

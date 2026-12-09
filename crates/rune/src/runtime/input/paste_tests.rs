@@ -1,7 +1,7 @@
 //! Unit tests for bounded FIFO paste queueing and keystroke ordering across async clipboard reads.
 
 use super::*;
-use crate::runtime::input::field_menu::EditAction;
+use crate::runtime::EditAction;
 use crate::{
     ClipboardContent, Cx, El, Env, Ime, Key, KeyEvent, Mods, PhysicalInput, PhysicalKeyCode,
     Runtime, TextEdit, TextStyle, col, text_input,
