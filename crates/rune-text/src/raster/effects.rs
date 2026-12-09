@@ -364,7 +364,7 @@ impl TextSystem {
         };
         if let Some(entry) = self.atlas.map.get(&key) {
             if let Some(a) = entry.mask() {
-                self.atlas.touch(a.page, a.w * a.h);
+                self.atlas.touch(u16::from(a.page), a.texels());
                 out.push(atlas_quad(a, fx, fy, ink, byte));
                 return Placed::Atlas(a, [subpx, subpy]);
             }
@@ -477,7 +477,7 @@ impl TextSystem {
         };
         if let Some(entry) = self.atlas.map.get(&key) {
             if let Some(a) = entry.mask() {
-                self.atlas.touch(a.page, a.w * a.h);
+                self.atlas.touch(u16::from(a.page), a.texels());
                 out.push(atlas_quad(a, fx, fy, ink, byte));
             }
             return Placed::Other;

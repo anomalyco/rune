@@ -17,10 +17,10 @@ fn slots(text: &mut TextSystem) -> Vec<Vec<u8>> {
         let short = ((size.0 as f32 - size.1) * 64.0).round() as u32;
         let key = super::super::IconKey { icon: IconCacheKey::Static(&ICON as *const Icon as usize), size: size.0 | (short << 24) | (u32::from(facing == Facing::Mirrored) << 31), stroke_scale: crate::icon::stroke_scale::DEFAULT_STROKE_SCALE_Q };
         let g = text.atlas.icons[&key].expect("placed");
-        let page = text.atlas.page_data(g.page as usize).expect("its page");
-        (0..g.h).flat_map(|row| {
-            let at = ((g.y + row) * ATLAS_SIZE + g.x) as usize;
-            page[at..at + g.w as usize].iter().copied()
+        let page = text.atlas.page_data(usize::from(g.page)).expect("its page");
+        (0..u32::from(g.h)).flat_map(|row| {
+            let at = ((u32::from(g.y) + row) * ATLAS_SIZE + u32::from(g.x)) as usize;
+            page[at..at + usize::from(g.w)].iter().copied()
         }).collect()
     }).collect()
 }
@@ -93,11 +93,11 @@ fn saved_icons_keep_distinct_stroke_scales_apart() {
         let (scale_q, _) = crate::icon::stroke_scale::quantize(scale);
         let key = super::super::IconKey { icon: IconCacheKey::Static(&STROKED as *const Icon as usize), size: 24, stroke_scale: scale_q };
         let g = text.atlas.icons[&key].expect("entry");
-        let page = text.atlas.page_data(g.page as usize).expect("page");
+        let page = text.atlas.page_data(usize::from(g.page)).expect("page");
         let _ = q;
-        (0..g.h).flat_map(|row| {
-            let at = ((g.y + row) * ATLAS_SIZE + g.x) as usize;
-            page[at..at + g.w as usize].iter().copied()
+        (0..u32::from(g.h)).flat_map(|row| {
+            let at = ((u32::from(g.y) + row) * ATLAS_SIZE + u32::from(g.x)) as usize;
+            page[at..at + usize::from(g.w)].iter().copied()
         }).collect()
     };
 
@@ -190,4 +190,78 @@ fn blank_entries_count_toward_snapshot_budget() {
     );
     let cache = decode(&encoded, Some(11)).expect("valid bounded cache");
     assert_eq!(cache.len(), BUDGET / ENTRY_BYTES);
+}
+
+/// Local `OfferedSlot` and per-`Masks` boot snapshots drop once startup settles (`Saving::Written`
+/// via `SavingEvent::Settle`, or idle `rest()` when no sink/stamp is active), preserve newer
+/// `offer()` snapshots via `Arc::ptr_eq`, and leave later windows rasterizing cleanly.
+#[test]
+fn offered_mask_cache_releases_after_settle_and_rest() {
+    let mut source = TextSystem::default();
+    let drawn = slots(&mut source);
+    let encoded = source.mask_snapshot(13).encode();
+    let decoded = decode(&encoded, Some(13)).expect("valid snapshot");
+    assert_eq!(decoded.len(), ASKS.len());
+
+    // Isolated local slot: zero shared-state interference with parallel tests.
+    let slot = OfferedSlot::new();
+    slot.set(decoded);
+    assert!(slot.is_present());
+
+    let mut win1 = Masks::default();
+    let mut win2 = Masks::default();
+    win1.offered = slot.get();
+    win2.offered = slot.get();
+    let weak = Arc::downgrade(win1.offered.as_ref().expect("win1 offered"));
+
+    // Soft trim and idle rest before win1's write finishes keep the slot warm for startup.
+    win1.trim_with(&slot, false, true);
+    win1.trim_with(&slot, true, true);
+    assert!(slot.is_present());
+    assert!(win1.offered.is_some());
+
+    // Once win1 finishes writing (done == true), trim_with routes through Saving::step(Settle),
+    // transitions Writing -> Written, drops win1.offered, and clears the matching slot.
+    win1.saving.writing(Arc::new(AtomicBool::new(true)), 1);
+    win1.trim_with(&slot, false, true);
+    assert!(matches!(win1.saving, Saving::Written { .. }));
+    assert!(win1.offered.is_none());
+    assert!(!slot.is_present());
+
+    // win2 drops its stale clone on rest() once the slot retired it, freeing the MaskCache.
+    win2.trim_with(&slot, true, true);
+    assert!(win2.offered.is_none());
+    assert!(weak.upgrade().is_none(), "last Arc<MaskCache> must drop after rest()");
+
+    // A later window opened post-boot starts cleanly with no offered snapshot and draws identically.
+    let mut late = TextSystem::default();
+    late.masks.offered = slot.get();
+    assert!(late.masks.offered.is_none());
+    assert_eq!(slots(&mut late), drawn);
+
+    // Arc::ptr_eq guard: a settled window never discards a newer offer() placed in the slot.
+    slot.set(decode(&encoded, Some(13)).expect("v1"));
+    let mut older = Masks::default();
+    older.offered = slot.get();
+    let older_weak = Arc::downgrade(older.offered.as_ref().expect("older offered"));
+    slot.set(decode(&encoded, Some(13)).expect("v2"));
+    let newer_arc = slot.get().expect("v2 present");
+    older.saving.writing(Arc::new(AtomicBool::new(true)), 1);
+    older.trim_with(&slot, false, true);
+    assert!(older.offered.is_none());
+    assert!(older_weak.upgrade().is_none(), "old snapshot dropped");
+    assert!(slot.holds_same(&newer_arc), "newer offer() must remain intact");
+    drop(newer_arc);
+
+    // Without a save sink / build stamp, soft trim keeps it, while idle rest releases the matching slot.
+    let mut ro = Masks::default();
+    ro.offered = slot.get();
+    let ro_weak = Arc::downgrade(ro.offered.as_ref().expect("ro offered"));
+    ro.trim_with(&slot, false, false);
+    assert!(slot.is_present());
+    assert!(ro.offered.is_some());
+    ro.trim_with(&slot, true, false);
+    assert!(ro.offered.is_none());
+    assert!(!slot.is_present());
+    assert!(ro_weak.upgrade().is_none());
 }

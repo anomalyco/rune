@@ -168,17 +168,75 @@ fn decode(bytes: &[u8], stamp: Option<u64>) -> Option<MaskCache> {
     Some(MaskCache { entries, data, color, _gauge: gauge })
 }
 
+/// Thread-safe slot holding the decoded boot-time mask snapshot until startup settles.
+struct OfferedSlot {
+    cache: Mutex<Option<Arc<MaskCache>>>,
+    /// Fast lock-free mirror of `cache.is_some()`, updated while holding `cache`.
+    present: AtomicBool,
+}
+
+impl OfferedSlot {
+    const fn new() -> Self {
+        Self { cache: Mutex::new(None), present: AtomicBool::new(false) }
+    }
+
+    fn set(&self, cache: MaskCache) {
+        let mut guard = self.cache.lock().unwrap_or_else(|e| e.into_inner());
+        if cache.is_empty() {
+            *guard = None;
+            self.present.store(false, Ordering::Release);
+        } else {
+            *guard = Some(Arc::new(cache));
+            self.present.store(true, Ordering::Release);
+        }
+    }
+
+    fn get(&self) -> Option<Arc<MaskCache>> {
+        if !self.present.load(Ordering::Acquire) {
+            return None;
+        }
+        self.cache.lock().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+
+    fn holds_same(&self, target: &Arc<MaskCache>) -> bool {
+        if !self.present.load(Ordering::Acquire) {
+            return false;
+        }
+        self.cache.lock().unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .is_some_and(|cur| Arc::ptr_eq(cur, target))
+    }
+
+    /// Clears the slot only if it still holds the exact `Arc<MaskCache>` snapshot `consumed`,
+    /// so a settled window can never discard a newer `offer()`.
+    fn clear_if_same(&self, consumed: &Arc<MaskCache>) {
+        if !self.present.load(Ordering::Acquire) {
+            return;
+        }
+        let mut guard = self.cache.lock().unwrap_or_else(|e| e.into_inner());
+        if guard.as_ref().is_some_and(|cur| Arc::ptr_eq(cur, consumed)) {
+            *guard = None;
+            self.present.store(false, Ordering::Release);
+        }
+    }
+
+    #[cfg(test)]
+    fn is_present(&self) -> bool {
+        self.present.load(Ordering::Acquire)
+    }
+}
+
 /// The masks offered for the text systems made from now on, and those already running.
-static OFFERED: Mutex<Option<Arc<MaskCache>>> = Mutex::new(None);
+static OFFERED: OfferedSlot = OfferedSlot::new();
 /// Where text systems hand the masks they save.
 static SINK: OnceLock<fn(Vec<u8>)> = OnceLock::new();
 
 /// Gives every text system the masks an earlier launch saved (`bytes` as [`save_with`]'s sink
 /// got them): decoded here, on the caller's thread. Call it as early as the bytes are read, on
-/// any thread; a text system takes it at its next frame, the first one included.
+/// any thread; a text system takes it at its next frame, the first one included, and releases it
+/// once startup saving settles.
 pub fn offer(bytes: &[u8]) {
-    let cache = MaskCache::decode(bytes);
-    *OFFERED.lock().unwrap_or_else(|e| e.into_inner()) = Some(Arc::new(cache));
+    OFFERED.set(MaskCache::decode(bytes));
 }
 
 /// Where text systems hand the masks to keep: `sink` gets the encoded bytes on a thread of the
@@ -230,6 +288,9 @@ pub(super) enum SavingEvent {
     /// A timer's poll on a window that draws nothing new: it writes when due, but never starts
     /// the settling (the first frame does).
     Poll { now: Instant, placed: u64 },
+    /// A rest or trim check: advances a completed background write (`Writing` -> `Written`)
+    /// without starting settling or scheduling a new write.
+    Settle { now: Instant },
 }
 
 #[derive(PartialEq, Eq)]
@@ -242,19 +303,33 @@ pub(super) enum SavingEffect {
 
 impl Saving {
     pub(super) fn step(&mut self, event: SavingEvent) -> Effects<SavingEffect> {
-        let (now, placed, frame) = match event {
-            SavingEvent::Frame { now, placed } => (now, placed, true),
-            SavingEvent::Poll { now, placed } => (now, placed, false),
-        };
-        match self {
-            Saving::Unstarted if frame => {
-                *self = Saving::Settling { since: now };
-                return Effects::one(SavingEffect::WakeIn(std::time::Duration::from_secs_f64(SETTLE)));
+        match event {
+            SavingEvent::Settle { now } => {
+                if let Saving::Writing { done, placed } = self
+                    && done.load(Ordering::Acquire)
+                {
+                    *self = Saving::Written { at: now, placed: *placed };
+                }
             }
-            Saving::Settling { since } if now.duration_since(*since).as_secs_f64() >= SETTLE => return Effects::one(SavingEffect::Write),
-            Saving::Writing { done, placed: p } if done.load(Ordering::Acquire) => *self = Saving::Written { at: now, placed: *p },
-            Saving::Written { at, placed: p } if *p != placed && now.duration_since(*at).as_secs_f64() >= BETWEEN => return Effects::one(SavingEffect::Write),
-            _ => {}
+            SavingEvent::Frame { now, placed } | SavingEvent::Poll { now, placed } => {
+                let frame = matches!(event, SavingEvent::Frame { .. });
+                match self {
+                    Saving::Unstarted if frame => {
+                        *self = Saving::Settling { since: now };
+                        return Effects::one(SavingEffect::WakeIn(std::time::Duration::from_secs_f64(SETTLE)));
+                    }
+                    Saving::Settling { since } if now.duration_since(*since).as_secs_f64() >= SETTLE => {
+                        return Effects::one(SavingEffect::Write);
+                    }
+                    Saving::Writing { done, placed: p } if done.load(Ordering::Acquire) => {
+                        *self = Saving::Written { at: now, placed: *p };
+                    }
+                    Saving::Written { at, placed: p } if *p != placed && now.duration_since(*at).as_secs_f64() >= BETWEEN => {
+                        return Effects::one(SavingEffect::Write);
+                    }
+                    _ => {}
+                }
+            }
         }
         Effects::none()
     }
@@ -275,6 +350,31 @@ pub(crate) struct Masks {
     /// Each icon the atlas was asked for (its `icons` key), by the key a write stores it under.
     icons: FxHashMap<super::IconKey, StableKey>,
     saving: Saving,
+}
+
+impl Masks {
+    /// Drops this text system's retained boot-time mask snapshot and clears `OFFERED` (only if
+    /// `Arc::ptr_eq` matches the snapshot this window consumed) once this window's own write has
+    /// settled—or on idle `rest()` when no save sink / build stamp is configured—and drops a stale
+    /// local clone once another settled window has retired that snapshot.
+    pub(crate) fn trim(&mut self, idle_rest: bool) {
+        self.trim_with(&OFFERED, idle_rest, SINK.get().is_some() && build_stamp().is_some());
+    }
+
+    fn trim_with(&mut self, slot: &OfferedSlot, idle_rest: bool, has_sink_and_stamp: bool) {
+        let _ = self.saving.step(SavingEvent::Settle { now: rune_core::time::now() });
+        let settled = matches!(self.saving, Saving::Written { .. })
+            || (idle_rest && !has_sink_and_stamp);
+        if settled {
+            if let Some(consumed) = self.offered.take() {
+                slot.clear_if_same(&consumed);
+            }
+        } else if let Some(cur) = &self.offered
+            && !slot.holds_same(cur)
+        {
+            self.offered = None;
+        }
+    }
 }
 
 #[cfg(test)]
@@ -350,8 +450,8 @@ impl TextSystem {
     /// write when it's due. Returns when the window should wake for the first write.
     #[doc(hidden)]
     pub fn mask_cache_frame(&mut self, frame: bool) -> Option<std::time::Duration> {
-        if self.masks.offered.is_none() {
-            self.masks.offered = OFFERED.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        if self.masks.offered.is_none() && !matches!(self.masks.saving, Saving::Written { .. }) {
+            self.masks.offered = OFFERED.get();
         }
         let &sink = SINK.get()?;
         let placed = self.atlas.rasterized + self.color_placed;
@@ -364,6 +464,11 @@ impl TextSystem {
                 SavingEffect::Write => write = true,
                 SavingEffect::WakeIn(after) => wake = Some(after),
             }
+        }
+        if matches!(self.masks.saving, Saving::Written { .. })
+            && let Some(consumed) = self.masks.offered.take()
+        {
+            OFFERED.clear_if_same(&consumed);
         }
         if !write { return wake; }
         let Some(stamp) = build_stamp() else { return wake };
@@ -389,12 +494,14 @@ impl TextSystem {
             match *residency {
                 Residency::Blank => items.push((*key, Item::Blank)),
                 Residency::Uploaded(g) => {
-                    let Some(bytes) = self.atlas.copy_mask_bytes(g.page as usize, g.x, g.y, g.w, g.h) else { continue };
-                    items.push((*key, Item::Bytes(Mask { w: g.w, h: g.h, left: g.left, top: g.top, lcd: g.lcd, color: false }, bytes)));
+                    let (x, y, w, h) = (u32::from(g.x), u32::from(g.y), u32::from(g.w), u32::from(g.h));
+                    let Some(bytes) = self.atlas.copy_mask_bytes(usize::from(g.page), x, y, w, h) else { continue };
+                    items.push((*key, Item::Bytes(Mask { w, h, left: i32::from(g.left), top: i32::from(g.top), lcd: g.lcd, color: false }, bytes)));
                 }
                 Residency::Pending(g, fill) | Residency::Filled(g, fill) => {
-                    items.push((*key, Item::Fill(Mask { w: g.w, h: g.h, left: g.left, top: g.top, lcd: g.lcd, color: false }, fills.len())));
-                    fills.push(QueuedFill { rect: [g.x, g.y, g.w, g.h], fill });
+                    let (x, y, w, h) = (u32::from(g.x), u32::from(g.y), u32::from(g.w), u32::from(g.h));
+                    items.push((*key, Item::Fill(Mask { w, h, left: i32::from(g.left), top: i32::from(g.top), lcd: g.lcd, color: false }, fills.len())));
+                    fills.push(QueuedFill { rect: [x, y, w, h], fill });
                 }
             }
         }
@@ -414,8 +521,8 @@ impl TextSystem {
                 icons.push((stable, Item::Blank));
                 continue;
             };
-            let px = g.w.saturating_sub(2);
-            let Some(bytes) = self.atlas.copy_mask_bytes(g.page as usize, g.x + 1, g.y + 1, px, px) else { continue };
+            let px = u32::from(g.w).saturating_sub(2);
+            let Some(bytes) = self.atlas.copy_mask_bytes(usize::from(g.page), u32::from(g.x) + 1, u32::from(g.y) + 1, px, px) else { continue };
             icons.push((stable, Item::Bytes(Mask { w: px, h: px, left: 0, top: 0, lcd: false, color: false }, bytes)));
         }
         let store = (!fills.is_empty()).then(|| outline::OutlineStore::from_texels(self.atlas.outlines.used_texels().to_vec()));

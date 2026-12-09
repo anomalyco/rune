@@ -138,8 +138,8 @@ pub(super) fn trim_slots<S: std::hash::BuildHasher>(
 
 pub(super) fn touch_entry_slots(atlas: &mut Atlas, slots: &[Option<(AtlasGlyph, u64)>; 2]) {
     for &(slot, epoch) in slots.iter().flatten() {
-        if atlas.page_gen(slot.page) == epoch {
-            atlas.touch(slot.page, slot.w * slot.h);
+        if atlas.page_gen(u16::from(slot.page)) == epoch {
+            atlas.touch(u16::from(slot.page), slot.texels());
         }
     }
 }
@@ -234,7 +234,7 @@ pub(super) fn slot_key(
 pub(super) fn make_quad(a: AtlasGlyph, origin: [f32; 2], px: u32) -> GlyphQuad {
     GlyphQuad {
         rect: [origin[0], origin[1], px as f32, px as f32],
-        uv: [(a.x + 1) as f32, (a.page as u32 * ATLAS_SIZE + a.y + 1) as f32],
+        uv: [(u32::from(a.x) + 1) as f32, (u32::from(a.page) * ATLAS_SIZE + u32::from(a.y) + 1) as f32],
         ink: 0,
         byte: 0,
         color: 0,

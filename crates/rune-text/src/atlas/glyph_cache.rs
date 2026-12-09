@@ -29,15 +29,25 @@ const COLOR: u8 = 3;
 const NO_MASK: AtlasGlyph = AtlasGlyph { page: 0, x: 0, y: 0, w: 0, h: 0, left: 0, top: 0, lcd: false };
 
 /// Packs a `ColorGlyph` into `Glyph::mask` without growing `size_of::<Glyph>()`.
+/// Returns `None` when dimensions or offsets exceed packed `u16`/`i16` bounds.
 #[inline]
-fn color_as_mask(c: ColorGlyph) -> AtlasGlyph {
-    AtlasGlyph { page: 0, x: c.index, y: 0, w: c.w, h: c.h, left: c.left, top: c.top, lcd: false }
+fn color_as_mask(c: ColorGlyph) -> Option<AtlasGlyph> {
+    let (w, h) = (u16::try_from(c.w).ok()?, u16::try_from(c.h).ok()?);
+    let (left, top) = (i16::try_from(c.left).ok()?, i16::try_from(c.top).ok()?);
+    Some(AtlasGlyph { x: c.index as u16, y: (c.index >> 16) as u16, w, h, left, top, page: 0, lcd: false })
 }
 
 /// Unpacks a `ColorGlyph` stored when `Glyph::state == COLOR`.
 #[inline]
 fn mask_as_color(m: AtlasGlyph) -> ColorGlyph {
-    ColorGlyph { index: m.x, used: true, left: m.left, top: m.top, w: m.w, h: m.h }
+    ColorGlyph {
+        index: u32::from(m.x) | (u32::from(m.y) << 16),
+        used: true,
+        left: i32::from(m.left),
+        top: i32::from(m.top),
+        w: u32::from(m.w),
+        h: u32::from(m.h),
+    }
 }
 
 #[derive(Default)]
@@ -90,13 +100,16 @@ struct Glyph {
     y: f32,
     /// Start byte of the cluster this glyph belongs to (its first byte for a ligature).
     byte: u32,
-    face: u32,
+    mask: AtlasGlyph,
+    face: u16,
     /// The x and y phases, and the ink's raster bucket, its mask was looked up at.
     sub: [u8; 2],
     bucket: u8,
     state: u8,
-    mask: AtlasGlyph,
 }
+
+#[cfg(target_pointer_width = "64")]
+const _: () = assert!(size_of::<Glyph>() <= 40);
 
 impl Entry {
     fn size(&self) -> usize {
@@ -116,9 +129,13 @@ impl Entry {
     }
 
     /// Records line `i`'s glyphs, as [`TextSystem::glyphs_in_band`] walks them.
-    fn flatten(&mut self, layout: &Layout<Ink>, i: usize, table: &mut Vec<u32>, coords: &mut Vec<i16>) {
-        let Some(line) = layout.get(i) else { return };
+    /// Returns `false` if the entry's run table would exceed `u16::MAX` faces (caller falls back
+    /// to direct emission for the remaining lines).
+    fn flatten(&mut self, layout: &Layout<Ink>, i: usize, table: &mut Vec<u32>, coords: &mut Vec<i16>) -> bool {
+        let Some(line) = layout.get(i) else { return true };
         let start = self.glyphs.len() as u32;
+        let faces_start = self.faces.len();
+        let coords_start = self.coords.len();
         super::glyph_emit::line_glyph_bytes(&line, table);
         let mut gi = 0usize;
         for item in line.items() {
@@ -127,21 +144,27 @@ impl Entry {
                 gi += glyph_run.glyphs().count();
                 continue;
             }
+            let Ok(face_idx) = u16::try_from(self.faces.len()) else {
+                self.glyphs.truncate(start as usize);
+                self.faces.truncate(faces_start);
+                self.coords.truncate(coords_start);
+                return false;
+            };
             let face = Face::of(&glyph_run, coords);
             let at = self.coords.len() as u32;
             self.coords.extend_from_slice(coords);
             self.faces.push((face, at, self.coords.len() as u32));
-            let face = (self.faces.len() - 1) as u32;
             let mut rel = glyph_run.offset();
             for g in glyph_run.glyphs() {
                 let byte = table.get(gi).copied().unwrap_or(0);
                 gi += 1;
-                self.glyphs.push(Glyph { id: g.id, rel, x: g.x, y: g.y, byte, face, sub: [0; 2], bucket: 0, state: UNKNOWN, mask: NO_MASK });
+                self.glyphs.push(Glyph { id: g.id, rel, x: g.x, y: g.y, byte, mask: NO_MASK, face: face_idx, sub: [0; 2], bucket: 0, state: UNKNOWN });
                 rel += g.advance;
             }
         }
         debug_assert_eq!(gi, table.len());
         self.lines[i] = (start, self.glyphs.len() as u32);
+        true
     }
 }
 
@@ -318,9 +341,13 @@ impl TextSystem {
         let mut table = std::mem::take(&mut self.cluster_scratch);
         let mut coords = std::mem::take(&mut self.coords_scratch);
         let mut cursor = 0usize;
+        let mut overflow_at = None;
         for i in start..end {
             if entry.lines[i].0 == UNFLAT {
-                entry.flatten(layout, i, &mut table, &mut coords);
+                if !entry.flatten(layout, i, &mut table, &mut coords) {
+                    overflow_at = Some(i);
+                    break;
+                }
                 cache.flattened += 1;
             }
             self.replay(entry, i, origin, k, bytes, &mut cursor, out);
@@ -330,6 +357,9 @@ impl TextSystem {
         cache.bytes = (cache.bytes + entry.size()).saturating_sub(before);
         cache.sync_gauge();
         self.glyph_cache = cache;
+        if let Some(from) = overflow_at {
+            self.glyphs_in_lines(layout, from..end, origin, k, bytes, out);
+        }
     }
 
     /// Line `i`'s quads from `entry`, positioned as [`Self::glyphs_in_band`] positions them.
@@ -377,7 +407,7 @@ impl TextSystem {
             let ([fx, fy], sub) = place(at, size, self.glide, quarters);
             let bucket = entry.inks.get(ink as usize).or(entry.inks.first()).copied().unwrap_or(0);
             if g.sub == sub && g.bucket == bucket && g.state == PLACED {
-                self.atlas.touch(g.mask.page, g.mask.w * g.mask.h);
+                self.atlas.touch(u16::from(g.mask.page), g.mask.texels());
                 out.push(atlas_quad(g.mask, fx, fy, ink, out_byte));
                 continue;
             }
@@ -389,7 +419,10 @@ impl TextSystem {
             (g.state, g.sub, g.bucket, g.mask) = match placed {
                 Placed::Atlas(mask, sub) => (PLACED, sub, bucket, mask),
                 Placed::Empty(sub) => (EMPTY, sub, bucket, NO_MASK),
-                Placed::Color(c) => (COLOR, [0; 2], 0, color_as_mask(c)),
+                Placed::Color(c) => match color_as_mask(c) {
+                    Some(mask) => (COLOR, [0; 2], 0, mask),
+                    None => (UNKNOWN, [0; 2], 0, NO_MASK),
+                },
                 Placed::Other => (UNKNOWN, [0; 2], 0, NO_MASK),
             };
         }
