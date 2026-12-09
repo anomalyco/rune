@@ -105,7 +105,7 @@ impl CommitState {
             && (live_rows.is_empty() || !live_rows.contains_key(&new_n.id))
             && (motion.flying.is_empty() || !motion.flying.iter().any(|f| f.0 == new_n.id))
             && (tree.aspect_snap.is_empty() || !tree.aspect_snap.contains(&new_n.id))
-            && new_n.text.as_ref().is_none_or(|t| t.reveal < 0.0 || motion.reveal_caught_up(new_n.id, t.content.len()))
+            && new_n.text.as_ref().is_none_or(|t| t.reveal < 0.0 || motion.reveal_caught_up(new_n.id, t.display_str(new_n.input.as_deref()).len()))
     }
 
     fn first_child_snaps_moved(&self, scene: &Scene, nodes: &[Node], i: usize) -> bool {

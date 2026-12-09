@@ -428,11 +428,11 @@ pub(super) fn text(spec: &TextSpec, d: &mut Decls) {
 }
 
 /// The text with its spans (weight, size, colour, code backgrounds, underlines) and its links.
-pub(super) fn text_html(spec: &TextSpec) -> String {
-    let content = spec.content_str();
+pub(super) fn text_html(spec: &TextSpec, input: Option<&crate::el::InputSpec>) -> String {
+    let content = spec.display_str(input);
     if content.is_empty() && spec.cold.source.is_some() {
         return spec
-            .extract_slice(0, 0, crate::el::Extract::EXPORT)
+            .extract_slice_for(content, 0, 0, crate::el::Extract::EXPORT)
             .map(|t| escape(&t))
             .unwrap_or_default();
     }
@@ -478,7 +478,7 @@ pub(super) fn text_html(spec: &TextSpec) -> String {
             open_nowrap = nowrap;
         }
         // What a reader of the page sees: no uncopied bytes, an image by its label.
-        let Some(text) = spec.extract_slice(a as u32, b as u32, crate::el::Extract::EXPORT) else { continue };
+        let Some(text) = spec.extract_slice_for(content, a as u32, b as u32, crate::el::Extract::EXPORT) else { continue };
         if text.is_empty() { continue; }
         let piece = escape(&text);
         let mut style = String::new();

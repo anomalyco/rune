@@ -90,6 +90,10 @@ impl TextFlags {
     pub(crate) const INKED: u16 = 1 << 6;
     /// See [`El::wrap_anywhere`](crate::El::wrap_anywhere).
     pub(crate) const WRAP_ANYWHERE: u16 = 1 << 7;
+    /// Drawn text lives directly in the sibling [`InputSpec::edit`](crate::el::InputSpec::edit)'s
+    /// `text` field rather than a duplicate `TextSpec::content` `String` (plain, non-secure,
+    /// un-transformed, non-composing `text_input` only).
+    pub(crate) const INPUT_PLAIN_CONTENT: u16 = 1 << 15;
 
     const ELIDE_SHIFT: u32 = 8;
     const ELIDE_MASK: u16 = 0b11 << Self::ELIDE_SHIFT;
@@ -498,11 +502,45 @@ impl TextSpec {
         self.cold.positioned.as_ref()
     }
 
+    /// Whether this text's drawn bytes live directly in the sibling [`crate::el::InputSpec::edit`].
+    #[inline(always)]
+    pub(crate) const fn is_input_plain_content(&self) -> bool { self.flags.has(TextFlags::INPUT_PLAIN_CONTENT) }
+
+    #[inline(always)]
+    pub(crate) fn set_input_plain_content(&mut self, on: bool) { self.flags.set(TextFlags::INPUT_PLAIN_CONTENT, on); }
+
     /// The text's content bytes: `positioned.text()` when backed by `PositionedText`, else
-    /// `self.content`.
+    /// `self.content`. Callers that may see a plain `text_input` must use [`Self::display_str`].
     #[inline(always)]
     pub(crate) fn content_str(&self) -> &str {
+        debug_assert!(!self.is_input_plain_content(), "INPUT_PLAIN_CONTENT TextSpec read without sibling InputSpec");
         self.cold.positioned.as_ref().map_or(self.content.as_str(), crate::text::PositionedText::text)
+    }
+
+    /// Drawn text slice: borrows `input.edit.text` directly when `INPUT_PLAIN_CONTENT` is set
+    /// (plain, non-secure, un-transformed, non-composing `text_input`), else [`Self::content_str`].
+    #[inline(always)]
+    pub(crate) fn display_str<'a>(&'a self, input: Option<&'a crate::el::InputSpec>) -> &'a str {
+        if self.is_input_plain_content() && let Some(inp) = input {
+            return inp.edit.text.as_str();
+        }
+        self.content_str()
+    }
+
+    /// Syncs a text field's display storage from `edit`: drops `self.content` and borrows
+    /// `edit.text` directly when `edit.is_direct_display()`, else stores owned `edit.display().0`
+    /// (always used for secure/revealed, transformed, and IME-composing fields).
+    pub(crate) fn sync_input_content(&mut self, edit: &crate::edit::TextEdit) {
+        if edit.is_direct_display() {
+            if !self.content.is_empty() || self.content.capacity() > 0 {
+                if self.redacted { wipe_string(&mut self.content); }
+                self.content = String::new();
+            }
+            self.set_input_plain_content(true);
+            self.clear_shape();
+        } else {
+            self.replace_content(edit.display().0);
+        }
     }
 
     #[inline(always)]
@@ -520,8 +558,18 @@ impl TextSpec {
 
     /// Borrowed read-only layout inputs for `rune-text`.
     pub(crate) fn as_text_input(&self, scale: f32, input: bool) -> crate::text::TextInput<'_> {
+        self.as_text_input_for(self.content_str(), scale, input)
+    }
+
+    /// Borrowed read-only layout inputs resolving plain input content against `input`.
+    pub(crate) fn as_text_input_with<'a>(&'a self, input: Option<&'a crate::el::InputSpec>, scale: f32) -> crate::text::TextInput<'a> {
+        self.as_text_input_for(self.display_str(input), scale, input.is_some())
+    }
+
+    /// Borrowed read-only layout inputs over an already-resolved `content` slice.
+    pub(crate) fn as_text_input_for<'a>(&'a self, content: &'a str, scale: f32, input: bool) -> crate::text::TextInput<'a> {
         crate::text::TextInput {
-            content: &self.content,
+            content,
             spans: &self.spans,
             blocks: &self.cold.blocks,
             code_block: self.cold.code_block_style.layout(),
@@ -538,13 +586,13 @@ impl TextSpec {
             hanging_indent: self.cold.hanging_indent,
             line_layouts: &self.cold.line_layouts,
             style: self.style,
-            shape_key: self.shape_key(scale),
+            shape_key: self.shape_key_for(content, scale),
             wrap_anywhere: self.wrap_anywhere(),
             pretty: self.pretty(),
             total_fit: self.total_fit(),
             redacted: self.redacted,
             by_line: self.by_line,
-            by_paragraph: self.by_paragraph(input),
+            by_paragraph: self.by_paragraph_for(content, input),
             dir: self.dir(),
         }
     }
@@ -557,14 +605,26 @@ impl TextSpec {
     /// Hashes what shaping depends on once, so measuring and laying the text out at each width
     /// this commit reuses it. Secure text keeps no content-derived key.
     pub(crate) fn key_shape(&mut self, scale: f32) {
-        let next = (!self.redacted).then(|| (scale.to_bits(), self.fresh_shape_key(scale)));
+        self.key_shape_with(None, scale);
+    }
+
+    /// Like [`Self::key_shape`], resolving plain input content against `input`.
+    pub(crate) fn key_shape_with(&mut self, input: Option<&crate::el::InputSpec>, scale: f32) {
+        let next = (!self.redacted).then(|| (scale.to_bits(), self.fresh_shape_key_for(self.display_str(input), scale)));
         self.set_shape(next);
     }
 
     /// The key [`Self::key_shape`] kept at `scale`.
+    #[cfg(test)]
+    #[allow(dead_code)]
     pub(crate) fn shape_key(&self, scale: f32) -> Option<u64> {
+        self.shape_key_for(self.content_str(), scale)
+    }
+
+    /// The key [`Self::key_shape_with`] kept at `scale`, checked against `content` in debug builds.
+    pub(crate) fn shape_key_for(&self, content: &str, scale: f32) -> Option<u64> {
         let (_, key) = self.shape().filter(|s| s.0 == scale.to_bits())?;
-        debug_assert_eq!(key, self.fresh_shape_key(scale), "a text changed after its shape key was taken");
+        debug_assert_eq!(key, self.fresh_shape_key_for(content, scale), "a text changed after its shape key was taken");
         Some(key)
     }
 
@@ -579,8 +639,15 @@ impl TextSpec {
     }
 
     /// [`crate::text::shape_key`] of this text in its direction.
+    #[cfg(test)]
+    #[allow(dead_code)]
     pub(crate) fn fresh_shape_key(&self, scale: f32) -> u64 {
-        let key = crate::text::shape_key(&self.content, &self.spans, self.style, scale, self.wrap_anywhere(), &self.cold.pills);
+        self.fresh_shape_key_for(self.content_str(), scale)
+    }
+
+    /// [`crate::text::shape_key`] of `content` with this text's style and attributes.
+    pub(crate) fn fresh_shape_key_for(&self, content: &str, scale: f32) -> u64 {
+        let key = crate::text::shape_key(content, &self.spans, self.style, scale, self.wrap_anywhere(), &self.cold.pills);
         let key = crate::text::mix_span_boxes(key, &self.cold.span_boxes);
         let key = crate::text::mix_inline_boxes(key, &self.cold.inline_boxes);
         let key = crate::text::mix_line_widgets(key, &self.cold.line_widgets);
@@ -590,17 +657,17 @@ impl TextSpec {
         let key = crate::text::mix_mono_tab_columns(key, self.cold.mono_tab_columns);
         let key = crate::text::mix_line_height_mode(key, self.cold.line_height_mode);
         let key = if self.total_fit() { key ^ 0x7475_7466_6974_0001 } else { key };
-        crate::text::byte_ordered(crate::text::directed(key, self.base()), self.dir() == TextDir::ByteOrder)
+        crate::text::byte_ordered(crate::text::directed(key, self.base_for(content)), self.dir() == TextDir::ByteOrder)
     }
 
-    /// The paragraph direction it lays out in as one layout.
-    pub(crate) fn base(&self) -> parley::BaseDirection {
+    /// The paragraph direction `content` lays out in as one layout.
+    pub(crate) fn base_for(&self, content: &str) -> parley::BaseDirection {
         match self.dir() {
             TextDir::Fixed(flow) => flow.base(),
             TextDir::ByteOrder => parley::BaseDirection::Ltr,
             TextDir::Auto => parley::BaseDirection::Auto,
             // A paragraph with no strong character reads the way the element does.
-            TextDir::Plaintext(flow) => match crate::Direction::of(&self.content) {
+            TextDir::Plaintext(flow) => match crate::Direction::of(content) {
                 Some(crate::Direction::Rtl) => parley::BaseDirection::Rtl,
                 Some(_) => parley::BaseDirection::Ltr,
                 None => flow.unwrap_or_default().base(),
@@ -608,24 +675,27 @@ impl TextSpec {
         }
     }
 
-    /// Whether it lays out one paragraph at a time ([`crate::text::ParagraphLayout`]), so an
-    /// edit shapes only the paragraphs it changed: a wrapped, uncut field's text of more than
-    /// one paragraph, or of any when each paragraph takes its own direction. Others stay one
-    /// layout (a static text splits into one text per paragraph instead).
+    /// Whether it lays out one paragraph at a time ([`crate::text::ParagraphLayout`]).
     pub(crate) fn by_paragraph(&self, input: bool) -> bool {
+        self.by_paragraph_for(self.content_str(), input)
+    }
+
+    /// Like [`Self::by_paragraph`], inspecting an already-resolved `content` slice.
+    pub(crate) fn by_paragraph_for(&self, content: &str, input: bool) -> bool {
         (input || self.by_line) && self.wrap && !self.redacted && !self.truncate && !self.truncate_fade
             && self.max_lines == 0 && self.cold.live.is_none() && self.cold.advance_in.is_none()
             && self.cold.inline_boxes.is_empty()
             && self.cold.trailing_last_line.is_none()
             && !self.cold.text_columns.is_active()
-            && (self.by_line || (input && (!self.cold.line_widgets.is_empty() || !self.cold.line_layouts.is_empty())) || matches!(self.dir(), TextDir::Plaintext(_)) || self.content.contains('\n') || (!self.cold.code_block_style.layout().is_default() && self.cold.blocks.contains(&crate::edit::Block::Code)))
+            && (self.by_line || (input && (!self.cold.line_widgets.is_empty() || !self.cold.line_layouts.is_empty())) || matches!(self.dir(), TextDir::Plaintext(_)) || content.contains('\n') || (!self.cold.code_block_style.layout().is_default() && self.cold.blocks.contains(&crate::edit::Block::Code)))
     }
 }
 
 impl std::fmt::Debug for TextSpec {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let shown = if self.redacted { "[redacted]" } else if self.is_input_plain_content() { "[input]" } else { self.content_str() };
         f.debug_struct("TextSpec")
-            .field("content", &if self.redacted { "[redacted]" } else { self.content_str() })
+            .field("content", &shown)
             .field("style", &self.style)
             .field("color", &self.color)
             .field("align", &self.align)

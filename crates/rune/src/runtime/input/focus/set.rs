@@ -164,7 +164,7 @@ impl RuntimeCore {
         if sync_all { self.kbd.synced_inputs_gen = self.kbd.synced_inputs_gen.wrapping_add(1); }
         let synced_gen = self.kbd.synced_inputs_gen;
         let synced_inputs = &mut self.kbd.synced_inputs;
-        let mut sync_one = |p: &str, input: &mut crate::el::InputSpec, focused: bool| -> bool {
+        let mut sync_one = |p: &str, input: &mut crate::el::InputSpec, text_spec: Option<&mut crate::cold::SharedBox<crate::el::TextSpec>>, focused: bool| -> bool {
             let endpoint = prev == Some(p) || next == Some(p);
             let desired = focus_machine::SyncedInputFlags::of(input, focused);
             let mut flags_need_sync = false;
@@ -189,7 +189,7 @@ impl RuntimeCore {
             if !do_sync {
                 return false;
             }
-            let Some(did) = sync_input_focus(input, app.states(), focused, select_now) else { return false; };
+            let Some(did) = sync_input_focus(input, text_spec, app.states(), focused, select_now) else { return false; };
             if input.access.is_some() {
                 if let Some((last, seen_gen)) = synced_inputs.get_mut(p) {
                     *last = desired;
@@ -211,7 +211,7 @@ impl RuntimeCore {
                 if moved && focused && input.reveal_caret_on_focus {
                     reveal_caret = true;
                 }
-                changed |= sync_one(n.path.as_str(), input, focused);
+                changed |= sync_one(n.path.as_str(), input, n.text.as_mut(), focused);
                 if input.edit.masking() == crate::edit::Masking::Shown {
                     saw_revealed = true;
                 }
@@ -225,7 +225,7 @@ impl RuntimeCore {
             if moved && focused && input.reveal_caret_on_focus {
                 reveal_caret = true;
             }
-            changed |= sync_one(p.as_str(), input, focused);
+            changed |= sync_one(p.as_str(), input, None, focused);
         }
         if sync_all && !synced_inputs.is_empty() {
             synced_inputs.retain(|_, (_, g)| *g == synced_gen);

@@ -150,7 +150,7 @@ fn input_needs_sync(input: &crate::el::InputSpec, focused: bool, sync_single_lin
 /// Pushes focus (and a secure flag) into an input's app-owned editor and mirrors it back.
 /// When `select_all` is true and no IME composition is active, selects the entire buffer.
 /// Returns `None` when a fallible edit lens declines (target `TextEdit` is gone).
-fn sync_input_focus(input: &mut crate::el::InputSpec, states: crate::states::States<'_>, focused: bool, select_all: bool) -> Option<bool> {
+fn sync_input_focus(input: &mut crate::el::InputSpec, text_spec: Option<&mut crate::cold::SharedBox<crate::el::TextSpec>>, states: crate::states::States<'_>, focused: bool, select_all: bool) -> Option<bool> {
     let Some(access) = &input.access else {
         input.edit.focused = focused;
         if select_all && !input.edit.is_composing() {
@@ -199,6 +199,14 @@ fn sync_input_focus(input: &mut crate::el::InputSpec, states: crate::states::Sta
     }
     input.model_flags = crate::el::InputModelFlags::of(edit);
     if edit.is_secure() {
+        if let Some(spec) = text_spec.filter(|t| t.is_input_plain_content()) {
+            // Detach the previously displayed string so the already-shaped layout stays valid
+            // until rebuild, mark redacted so drop zeroizes it, and never borrow from a secret.
+            spec.content = std::mem::take(&mut input.edit.text);
+            spec.set_input_plain_content(false);
+            spec.redacted = true;
+            spec.clear_shape();
+        }
         // Drop the previous copy whole so `TextEdit::drop` wipes its buffer instead of freeing
         // old bytes unwiped on growth or leaving them in spare capacity on shrink/clear.
         input.edit = edit.clone();
@@ -209,7 +217,20 @@ fn sync_input_focus(input: &mut crate::el::InputSpec, states: crate::states::Sta
         let kept = std::mem::take(&mut edit.text);
         input.edit = edit.clone();
         edit.text = kept;
-        text.clone_from(&edit.text);
+        if text != edit.text {
+            if let Some(spec) = text_spec.filter(|t| t.is_input_plain_content()) {
+                // Preserve the pre-sync bytes in `spec.content` so `text_layout` and `shape_key`
+                // remain aligned if the app mutated `edit.text` between commit and focus sync.
+                spec.content = std::mem::take(&mut text);
+                spec.set_input_plain_content(false);
+            }
+            text.clone_from(&edit.text);
+        } else if !input.edit.is_direct_display()
+            && let Some(spec) = text_spec.filter(|t| t.is_input_plain_content())
+        {
+            spec.content = text.clone();
+            spec.set_input_plain_content(false);
+        }
         input.edit.text = text;
     }
     Some(changed)

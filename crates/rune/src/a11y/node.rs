@@ -141,10 +141,10 @@ impl RuntimeCore {
                     ).hash(&mut h);
                 } else {
                     match long_key {
-                        Some(k) => (k, t.content.len()).hash(&mut h),
+                        Some(k) => (k, t.display_str(n.input.as_deref()).len()).hash(&mut h),
                         None => {
-                            t.content.hash(&mut h);
-                            if t.cold.source.is_some() { t.source_text().hash(&mut h); }
+                            t.display_str(n.input.as_deref()).hash(&mut h);
+                            if t.cold.source.is_some() { t.source_text_for(n.input.as_deref()).hash(&mut h); }
                         }
                     }
                 }

@@ -165,12 +165,13 @@ fn first_strong(el: &El) -> Option<Direction> {
     // A by-paragraph field reads as a `contenteditable` with `dir="auto"`: its text across its
     // lines, each mention pill (a `dir="auto"` span) skipped, and none while it's empty (its
     // placeholder is another element).
-    if let (Some(t), Some(_)) = (&el.text, el.cold.input.as_ref())
+    if let (Some(t), Some(inp)) = (&el.text, el.cold.input.as_deref())
         && matches!(t.dir(), TextDir::Plaintext(_))
     {
+        let content = t.display_str(Some(inp));
         let mut at = 0;
-        for p in t.cold.pills.iter().map(|p| (p.start as usize, p.end as usize)).chain([(t.content.len(), t.content.len())]) {
-            if let Some(d) = t.content.get(at..p.0).and_then(|s| first_strong_char(s, true)) {
+        for p in t.cold.pills.iter().map(|p| (p.start as usize, p.end as usize)).chain([(content.len(), content.len())]) {
+            if let Some(d) = content.get(at..p.0).and_then(|s| first_strong_char(s, true)) {
                 return Some(d);
             }
             at = at.max(p.1);
@@ -178,7 +179,7 @@ fn first_strong(el: &El) -> Option<Direction> {
         return None;
     }
     if let Some(t) = &el.text
-        && let Some(d) = Direction::of(&t.content)
+        && let Some(d) = Direction::of(t.display_str(el.cold.input.as_deref()))
     {
         return Some(d);
     }

@@ -210,6 +210,12 @@ fn own_el_heap_and_max_subtree(el: &El) -> (usize, usize) {
         if let Some(anchor) = &c.help_anchor {
             bytes = bytes.saturating_add(anchor.capacity());
         }
+        if let Some(inp) = c.input.as_deref() {
+            bytes = bytes
+                .saturating_add(std::mem::size_of_val(inp))
+                .saturating_add(inp.edit.text.capacity())
+                .saturating_add(inp.placeholder.capacity());
+        }
     }
     for child in &el.children {
         let (cb, cm) = own_el_heap_and_max_subtree(child);

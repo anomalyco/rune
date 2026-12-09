@@ -229,7 +229,7 @@ impl tracks::MotionState {
     ) {
         let Some((i, n)) = nodes.iter().enumerate().find(|(_, n)| crate::flight::selects(&source, &n.path, n.key.as_deref())) else { return };
         let (Some(spec), Some(laid), Some(r)) = (&n.text, &n.text_layout, paint.drawn.get(i)) else { return };
-        if spec.redacted || spec.content.is_empty() { return; }
+        if spec.redacted || spec.display_str(n.input.as_deref()).is_empty() { return; }
         let (rect, origin) = text_extent(n, spec, laid.view(), *r, scale);
         let clip = screen_clip_of(n.parent, &paint.inh_scratch, &paint.turn_scratch).map(|v| v / scale);
         let clip = [rect.x.max(clip[0]).max(0.0), rect.y.max(clip[1]).max(0.0),

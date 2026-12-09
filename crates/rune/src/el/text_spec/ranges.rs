@@ -146,6 +146,7 @@ impl TextSpec {
     pub(crate) fn replace_content(&mut self, content: String) {
         wipe_string(&mut self.content);
         self.content = content;
+        self.set_input_plain_content(false);
         self.clear_shape();
     }
 
@@ -175,13 +176,23 @@ impl TextSpec {
 
     /// The string as authored, before [`El::text_case`](crate::El::text_case).
     pub(crate) fn source_text(&self) -> &str {
-        self.cold.source.as_ref().map_or_else(|| self.content_str(), |s| &s.text)
+        self.source_text_for(None)
+    }
+
+    /// Like [`Self::source_text`], resolving plain input content against `input`.
+    pub(crate) fn source_text_for<'a>(&'a self, input: Option<&'a crate::el::InputSpec>) -> &'a str {
+        self.cold.source.as_ref().map_or_else(|| self.display_str(input), |s| &s.text)
     }
 
     /// The authored text of `content[start..end]`.
+    #[cfg(test)]
     pub(crate) fn source_slice(&self, start: u32, end: u32) -> Option<&str> {
+        self.source_slice_for(self.content_str(), start, end)
+    }
+
+    fn source_slice_for<'a>(&'a self, content: &'a str, start: u32, end: u32) -> Option<&'a str> {
         match &self.cold.source {
-            None => self.content_str().get(start as usize..end as usize),
+            None => content.get(start as usize..end as usize),
             Some(s) => {
                 let (a, b) = s.source_range(start, end)?;
                 s.text.get(a as usize..b as usize)
@@ -229,6 +240,11 @@ impl TextSpec {
     /// label or its bytes. Borrowed when nothing in the range is left out or replaced; `None`
     /// when a piece's ends aren't on character boundaries.
     pub(crate) fn extract_slice(&self, start: u32, end: u32, how: Extract) -> Option<std::borrow::Cow<'_, str>> {
+        self.extract_slice_for(self.content_str(), start, end, how)
+    }
+
+    /// Like [`Self::extract_slice`], operating on an already-resolved `content` slice.
+    pub(crate) fn extract_slice_for<'a>(&'a self, content: &'a str, start: u32, end: u32, how: Extract) -> Option<std::borrow::Cow<'a, str>> {
         let use_source_cuts = how.authored
             && self.cold.source.is_some()
             && ((how.drop_uncopied && !self.cold.source_uncopied.is_empty())
@@ -302,9 +318,9 @@ impl TextSpec {
             return Some(std::borrow::Cow::Owned(out));
         }
         let slice = |a: u32, b: u32| if how.authored {
-            self.source_slice(a, b)
+            self.source_slice_for(content, a, b)
         } else {
-            self.content_str().get(a as usize..b as usize)
+            content.get(a as usize..b as usize)
         };
         let within = |&(a, b, _): &(u32, u32, Option<&str>)| b > start && a < end;
         let mut a11y_reps: Vec<(u32, u32, Option<&str>)> = Vec::new();

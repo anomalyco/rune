@@ -28,7 +28,7 @@ pub(super) fn drawn(n: &Node, a: u32, b: u32) -> (u32, u32) {
 
 /// The byte length of node `n`'s drawn text.
 pub(super) fn layout_len(n: &Node, spec: &TextSpec) -> usize {
-    n.elided.map_or(spec.content.len(), |e| e.drawn_len(spec.content.len()))
+    let len = spec.display_str(n.input.as_deref()).len(); n.elided.map_or(len, |e| e.drawn_len(len))
 }
 
 /// What a pointer position `(x, y)` hits on a laid-out text flow: enough to decide which

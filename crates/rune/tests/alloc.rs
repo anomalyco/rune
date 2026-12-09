@@ -580,3 +580,51 @@ fn marquee_steady_frames_allocate_nothing() {
     }
     assert_eq!(allocs() - before, 0, "steady marquee presentation frames must allocate nothing");
 }
+
+#[test]
+fn plain_text_input_copies_backing_text_once_not_twice() {
+    use rune::{TextEdit, TextStyle, text_input};
+    let style = TextStyle::new(14.0, 400.0);
+    let empty = TextEdit::new("");
+    let large = TextEdit::new("x".repeat(65_536));
+    let mut concealed_large = TextEdit::new("x".repeat(65_536));
+    concealed_large.set_concealed(vec![0..8]);
+    let revealed_secret = TextEdit::new("s".repeat(65_536)).secure().revealed(true);
+
+    // Warm up style interning and thread-locals before counting allocations.
+    drop(text_input(&empty, style));
+    drop(text_input(&large, style));
+
+    let count_for = |edit: &TextEdit| -> usize {
+        let before = allocs();
+        let el = text_input(edit, style);
+        let delta = allocs() - before;
+        drop(el);
+        delta
+    };
+
+    let empty_allocs = count_for(&empty);
+    // Repeated rebuilds of an unchanged plain text_input must perform only 1 extra allocation
+    // for the cloned `TextEdit::text`, never a second full-text copy for `TextSpec::content`.
+    for _ in 0..4 {
+        let plain_allocs = count_for(&large);
+        assert_eq!(
+            plain_allocs - empty_allocs,
+            1,
+            "plain text_input must copy backing text once (edit.clone), not twice (got {plain_allocs} vs empty {empty_allocs})"
+        );
+    }
+
+    // Transformed and revealed-secure fields still allocate their own owned display string.
+    let revealed_allocs = count_for(&revealed_secret);
+    assert_eq!(
+        revealed_allocs - empty_allocs,
+        2,
+        "revealed secure text_input stays on the owned display path"
+    );
+    let concealed_allocs = count_for(&concealed_large);
+    assert!(
+        concealed_allocs >= empty_allocs + 2,
+        "concealed text_input allocates transformed display text (got {concealed_allocs} vs empty {empty_allocs})"
+    );
+}

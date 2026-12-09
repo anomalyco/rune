@@ -434,6 +434,16 @@ impl TextEdit {
         }
     }
 
+    /// Whether [`Self::display`] returns a verbatim copy of `self.text` (non-secure, no active
+    /// display transforms, and no active IME preedit).
+    ///
+    /// Always `false` for secure fields (including revealed ones) so secrets stay on the
+    /// separately audited owned display path.
+    #[inline]
+    pub fn is_direct_display(&self) -> bool {
+        !self.secure && !self.has_display_transforms() && self.preedit().is_none()
+    }
+
     /// The text to lay out: committed text with any concealed ranges omitted, replacement ranges
     /// substituted, and any preedit spliced in at the caret, plus the byte range of the preedit
     /// within it.
