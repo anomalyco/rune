@@ -49,7 +49,10 @@ fn dirty_texel_overlap(inst: &Instance, dirty: &DirtyAtlasRect) -> Option<Option
         return None;
     }
     let [u0, v0, uw, vh] = inst.uv;
-    if uw <= 0.0 || vh <= 0.0 || inst.rect[2] <= 0.0 || inst.rect[3] <= 0.0 {
+    if uw < 0.0 || vh < 0.0 {
+        return None;
+    }
+    if uw == 0.0 || vh == 0.0 || inst.rect[2] <= 0.0 || inst.rect[3] <= 0.0 {
         return Some(None);
     }
     let [dx, dy, dw, dh] = dirty.rect;
@@ -79,7 +82,7 @@ fn map_dirty_to_screen(
     overlap: [f32; 4],
     size: (u32, u32),
 ) -> Option<[u32; 4]> {
-    let wrapped = inst.params[3] > 1.5;
+    let wrapped = inst.params[3] >= 1.5;
     let full_slot = dirty.rect == dirty.slot;
     if wrapped || full_slot {
         return bounds(inst, size);
@@ -176,7 +179,7 @@ pub(super) fn merge_image_rects(
     seen: &mut Option<[u32; 4]>,
 ) -> (Area, &'static str) {
     if extra.is_empty() {
-        return (Area::Rects(existing), "");
+        return (Area::Rects(existing), "image rects");
     }
     let mut combined = existing;
     combined.extend(extra);
@@ -197,6 +200,6 @@ pub(super) fn merge_image_rects(
     if total as f32 > MOST * (u64::from(size.0) * u64::from(size.1)) as f32 {
         (Area::All, "most of it changed")
     } else {
-        (Area::Rects(rects), "")
+        (Area::Rects(rects), "image rects")
     }
 }

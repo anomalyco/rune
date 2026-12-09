@@ -255,17 +255,18 @@ impl Damage {
             (_, _, _, _, _, None) => (Area::All, "no previous frame"),
             (_, _, _, _, _, Some(last)) => {
                 let (now, why, mut seen) = classify_changed(last, instances, size, atlas, prev_rasterized, &mut self.scratch);
-                let (now, why) = if let Area::Rects(existing) = now && !dirty_images.is_empty() {
-                    match images::collect_image_damage(instances, dirty_images, size, &mut self.scratch.clip_stack) {
-                        images::ImageDamage::Whole => { seen = None; (Area::All, "image") }
-                        images::ImageDamage::None => (Area::Rects(existing), why),
-                        images::ImageDamage::Rects { rects, first_idx } => {
-                            first_dirty_image = Some(first_idx);
-                            images::merge_image_rects(existing, rects, size, &mut seen)
+                let (now, why) = match now {
+                    Area::Rects(existing) if !dirty_images.is_empty() => {
+                        match images::collect_image_damage(instances, dirty_images, size, &mut self.scratch.clip_stack) {
+                            images::ImageDamage::Whole => { seen = None; (Area::All, "image") }
+                            images::ImageDamage::None => (Area::Rects(existing), why),
+                            images::ImageDamage::Rects { rects, first_idx } => {
+                                first_dirty_image = Some(first_idx);
+                                images::merge_image_rects(existing, rects, size, &mut seen)
+                            }
                         }
                     }
-                } else {
-                    (now, why)
+                    other => (other, why),
                 };
                 self.seen = seen;
                 (now, why)

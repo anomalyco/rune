@@ -184,12 +184,6 @@ impl ImageAtlas {
             let Some(page) = self.pages.get_mut(slot.page) else { continue };
             let (sx, sy, sw, sh) = (slot.x, slot.y, slot.w, slot.h);
             let slot_rect = [sx, sy, sw, sh];
-            slot.generation = generation;
-            slot.last_frame = self.frame;
-            #[cfg(debug_assertions)]
-            {
-                self.copies += 1;
-            }
             if !page.data.is_empty() {
                 let Some(bytes) = data.slice(0, 0, sw, sh) else { continue };
                 if let Some(rects) = dirty_rects {
@@ -218,6 +212,12 @@ impl ImageAtlas {
                     level: 0, frame: 0, data: crate::shelf::PendingData::Frame(data),
                 });
                 page.mark_dirty_rows(sy, sy + sh);
+            }
+            slot.generation = generation;
+            slot.last_frame = self.frame;
+            #[cfg(debug_assertions)]
+            {
+                self.copies += 1;
             }
             updated.push((id, generation));
         }
