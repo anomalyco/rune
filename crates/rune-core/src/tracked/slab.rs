@@ -10,7 +10,7 @@
 use std::cell::RefCell;
 use std::cmp::Reverse;
 use std::collections::BinaryHeap;
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 
 /// High bit set in `VERSIONS` (and in dead recorded snapshots) once the owning `Tracked` drops.
@@ -61,6 +61,14 @@ struct SlotPool {
 
 /// Strictly monotonic, never-reused public cell id counter for `Tracked::id` / `TrackedToken::id`.
 static NEXT_ID: AtomicU32 = AtomicU32::new(0);
+
+/// Monotonic cross-thread counter bumped on every `Tracked` drop for selector epoch validation.
+static GLOBAL_DROP_EPOCH: AtomicU64 = AtomicU64::new(0);
+
+#[inline]
+pub(super) fn drop_epoch() -> u64 {
+    GLOBAL_DROP_EPOCH.load(Ordering::Acquire)
+}
 
 static SLOT_POOL: Mutex<SlotPool> = Mutex::new(SlotPool {
     next: 0,
@@ -258,6 +266,7 @@ pub(super) fn free_cell(key: CellKey) {
     if let Some(atomic) = get_slot_gen_atomic(key.slot) {
         atomic.store(dead_gen, Ordering::Release);
     }
+    GLOBAL_DROP_EPOCH.fetch_add(1, Ordering::Release);
     if !recycle {
         return;
     }

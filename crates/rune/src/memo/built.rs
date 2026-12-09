@@ -33,6 +33,8 @@ pub(crate) struct Shared {
     pub(crate) has_pixels: bool,
     /// Whether any descendant holds a `NativeSurface` / video stream handle (`El::native_surface` / `El::video`).
     pub(crate) has_surface: bool,
+    /// Whether any descendant mounts a [`RetainedRegion`](super::retained::RetainedRegion).
+    pub(crate) has_retained: bool,
 }
 
 impl El {
@@ -83,6 +85,7 @@ pub(crate) fn el_flatten_reusable(e: &El) -> bool {
     let indexed = c.virtual_rows.is_some();
     (c.virtual_estimate.is_none() || indexed)
         && c.virtual_items.is_none()
+        && c.retained.is_none()
         && (c.growth.is_none() || indexed)
         && c.aspect_fit <= 0.0
         && c.above.is_none()
@@ -168,6 +171,19 @@ fn el_has_surface(el: &El) -> bool {
         || el.cold.get().is_some_and(|c| c.portal.as_deref().is_some_and(|p| p.portals.iter().any(|e| el_has_surface(&e.content))))
         || el.memo_children().is_some_and(|m| m.has_surface)
         || el.children.iter().any(el_has_surface)
+}
+
+/// Whether `el` itself (excluding children) mounts a [`RetainedRegion`](super::retained::RetainedRegion).
+fn own_has_retained(el: &El) -> bool {
+    el.cold.get().is_some_and(|c| c.retained.is_some())
+}
+
+/// Whether `el` or anything under it mounts a [`RetainedRegion`](super::retained::RetainedRegion).
+fn el_has_retained(el: &El) -> bool {
+    own_has_retained(el)
+        || el.cold.get().is_some_and(|c| c.portal.as_deref().is_some_and(|p| p.portals.iter().any(|e| el_has_retained(&e.content))))
+        || el.memo_children().is_some_and(|m| m.has_retained)
+        || el.children.iter().any(el_has_retained)
 }
 
 /// Returns `(own_heap_bytes, max_nested_subtree_bytes)` for `el` and its non-memoized descendants.
@@ -290,6 +306,8 @@ pub(crate) struct Built {
     pub(crate) has_portal: bool,
     /// Whether the root or any descendant declares a non-empty [`El::overlay_target`] host.
     pub(crate) has_overlay_target: bool,
+    /// Whether the root or any descendant mounts a [`RetainedRegion`](super::retained::RetainedRegion).
+    pub(crate) has_retained: bool,
     /// Built by a [`region`](super::region): what it shows is what it read, so its virtual lists'
     /// rows can be kept with it while their reads hold.
     pub(crate) region: bool,
@@ -327,6 +345,7 @@ impl Built {
             let has_path_bind = children.iter().any(has_path_bind);
             let has_pixels = children.iter().any(el_has_pixels);
             let has_surface = children.iter().any(el_has_surface);
+            let has_retained = children.iter().any(el_has_retained);
             let (kids_bytes, kids_max_sub) = children.iter().fold((0usize, 0usize), |(sum, mx), c| {
                 let (cb, cm) = own_el_heap_and_max_subtree(c);
                 (sum.saturating_add(cb), mx.max(cm))
@@ -337,7 +356,7 @@ impl Built {
             (
                 Rc::new(Shared {
                     children, focused_input, duplicate_keys, has_virtual, has_portal, has_overlay_target, reusable,
-                    has_path_bind, has_pixels, has_surface,
+                    has_path_bind, has_pixels, has_surface, has_retained,
                 }),
                 own_bytes,
                 kids_max_sub,
@@ -352,6 +371,8 @@ impl Built {
             || el.cold.get().is_some_and(|c| c.portal.as_deref().is_some_and(|p| p.portals.iter().any(|e| el_has_pixels(&e.content))));
         let has_surface = shared.has_surface || own_has_surface(&el)
             || el.cold.get().is_some_and(|c| c.portal.as_deref().is_some_and(|p| p.portals.iter().any(|e| el_has_surface(&e.content))));
+        let has_retained = shared.has_retained || own_has_retained(&el)
+            || el.cold.get().is_some_and(|c| c.portal.as_deref().is_some_and(|p| p.portals.iter().any(|e| el_has_retained(&e.content))));
         let (root_bytes, root_max_sub) = own_el_heap_and_max_subtree(&el);
         let own_bytes = std::mem::size_of::<Built>()
             .saturating_add(root_bytes)
@@ -368,7 +389,7 @@ impl Built {
         (
             Rc::new(Built {
                 id, identity, reusable, has_path_bind, has_pixels, has_surface, has_portal,
-                has_overlay_target, region, own_bytes, max_subtree_bytes, root: el, children: shared,
+                has_overlay_target, has_retained, region, own_bytes, max_subtree_bytes, root: el, children: shared,
             }),
             key,
         )

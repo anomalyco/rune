@@ -218,20 +218,31 @@ impl RuntimeCore {
                 Err(payload) => {
                     drop(one);
                     self.handle_caught_panic(app, panic_recovery::PanicPhase::Handler, payload);
-                    return ActionResult { ran: true, shared: true };
+                    return ActionResult { ran: true, shared: true, retained_only: false };
                 }
             }
         } else {
             self.dispatch_action_inner(app, action, &mut one)
         };
         let live_only = std::mem::take(&mut one.live_only);
+        let retained_only = one.take_cold(|cold| &mut cold.retained_only);
         let local_only = std::mem::take(&mut one.local_only) || element_local;
+        if ran && retained_only {
+            let tokens = one.cold().map_or(&[][..], |c| c.retained_invalidations.as_slice());
+            let all_owned_here = !tokens.is_empty()
+                && tokens.iter().all(|t| self.commit.retained.owns_token(t));
+            merge(tx, one);
+            if all_owned_here {
+                return ActionResult { ran: false, shared: !local_only, retained_only: true };
+            }
+            return ActionResult { ran: true, shared: !local_only, retained_only: false };
+        }
         if is_physical {
             merge(tx, one);
             if ran && live_only {
-                return ActionResult { ran: self.skip_view("a key handler"), shared: false };
+                return ActionResult { ran: self.skip_view("a key handler"), shared: false, retained_only: false };
             }
-            return ActionResult { ran, shared: ran && !local_only };
+            return ActionResult { ran, shared: ran && !local_only, retained_only: false };
         }
         if live_only && live_label.is_some() {
             // A handler that asks for no commit cannot change another handler's animation.
@@ -242,9 +253,9 @@ impl RuntimeCore {
         }
         merge(tx, one);
         if ran && live_only && let Some(label) = live_label {
-            return ActionResult { ran: self.skip_view(label), shared: false };
+            return ActionResult { ran: self.skip_view(label), shared: false, retained_only: false };
         }
-        ActionResult { ran, shared: ran && !local_only }
+        ActionResult { ran, shared: ran && !local_only, retained_only: false }
     }
 
     fn dispatch_action_inner(&mut self, app: &mut dyn AppDriver, action: Action, one: &mut Tx) -> bool {

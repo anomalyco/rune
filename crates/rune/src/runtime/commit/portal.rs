@@ -347,6 +347,7 @@ fn ensure_out_of_flow(content: &mut El) {
 #[allow(clippy::too_many_arguments)]
 fn finalize_portal_content(
     meas: &mut Measurement<'_>,
+    cx: &mut cx::CxCore,
     extracted: ExtractedPortal,
     fallback: bool,
     target_escape_band: Option<EscapeBand>,
@@ -387,11 +388,16 @@ fn finalize_portal_content(
         owner_motion: ctx.motion,
         target_escape_band,
     });
+    let mut prefix: Option<String> = None;
+    if Measurement::may_have_retained_in(&content) {
+        let p = prefix.get_or_insert_with(|| portal_prefix(&owner_path, slot));
+        meas.expand_retained_subtree(&mut content, p, 0, cx);
+    }
     if content.flags.has(ElFlags::HAS_VIRTUAL) {
-        let prefix = portal_prefix(&owner_path, slot);
+        let p = prefix.get_or_insert_with(|| portal_prefix(&owner_path, slot));
         meas.window_tree(
             &mut content,
-            &prefix,
+            p,
             0,
             None,
             tx,
@@ -405,6 +411,9 @@ fn finalize_portal_content(
             keep_windows,
             false,
         );
+        if crate::memo::take_retained_seen() {
+            meas.expand_retained_subtree(&mut content, p, 0, cx);
+        }
     }
     content
 }
@@ -419,6 +428,7 @@ fn finalize_portal_content(
 pub(super) fn relocate_portals(
     meas: &mut Measurement<'_>,
     root: &mut El,
+    cx: &mut cx::CxCore,
     tx: &Tx,
     force_all: bool,
     bounds_xy: (f32, f32),
@@ -501,6 +511,7 @@ pub(super) fn relocate_portals(
             };
             let content = finalize_portal_content(
                 meas,
+                cx,
                 item,
                 fallback,
                 band,
@@ -560,6 +571,7 @@ pub(super) fn relocate_portals(
             }
             let content = finalize_portal_content(
                 meas,
+                cx,
                 item,
                 true,
                 None,

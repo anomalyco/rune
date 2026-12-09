@@ -57,7 +57,8 @@ impl RuntimeCore {
             self.latch_requests(app, &mut one);
             None
         };
-        stale |= self.frame.queue.len() > queued_before;
+        let retained_pending = self.commit.retained.has_pending_live();
+        stale |= self.frame.queue.len() > queued_before || retained_pending;
         if !changed && !self.needs_commit() && !one.frame_work() && self.frame.queue.len() == queued_before {
             let rechecks = one.take_cold(|cold| &mut cold.recheck_held_drag);
             stale |= self.arm_recheck_held_drags(rechecks);
@@ -72,7 +73,7 @@ impl RuntimeCore {
         self.cancel_timer_frame();
         merge(&mut self.frame.pending, one);
         self.commit.dirty |= changed;
-        if changed && !local_only {
+        if (changed || retained_pending) && !local_only {
             app.notify_state_changed();
         }
         if changed && !self.live_visible() {
@@ -164,6 +165,11 @@ impl RuntimeCore {
         self.latch_keymap(tx);
         self.latch_playground(app, tx);
         for prefix in tx.take_cold(|cold| &mut cold.evict_memos) { self.invalidate_memos_by_prefix(&prefix); }
+        for token in tx.take_cold(|cold| &mut cold.retained_invalidations) {
+            if token.invalidate() && !self.commit.retained.owns_token(&token) {
+                self.commit.dirty = true;
+            }
+        }
         let open_urls = tx.take_cold(|cold| &mut cold.open_urls);
         if !open_urls.is_empty() { self.open_urls(open_urls); }
         let open_paths = tx.take_cold(|cold| &mut cold.open_paths);

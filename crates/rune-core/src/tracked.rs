@@ -29,6 +29,7 @@
 //! differs (`region_warnings`). Versions belong to the UI thread that reads and writes them.
 
 use std::cell::{Cell, RefCell};
+use std::rc::Weak;
 
 mod slab;
 
@@ -37,13 +38,141 @@ use slab::{
     slot_generation, snapshot_version,
 };
 
+/// Pull-validated dependency node recorded in a [`Reads`] scope (implemented by [`Selector`](crate::Selector)).
+pub(crate) trait PullDep {
+    /// Pull-validates the dependency (updating dynamic edges even on equality cutoff) and returns
+    /// its current validated output revision, or `None` if cleared/uninitialized.
+    fn validated_rev(&self) -> Option<u64>;
+}
+
+/// Weak dependency edge to a pull-validated [`Selector`](crate::Selector) at a recorded `rev`.
+///
+/// Never keeps the upstream selector alive; once dropped, [`holds`](Self::holds) returns `false`.
+#[doc(hidden)]
+#[derive(Clone)]
+pub struct RecordedDep {
+    id: u64,
+    rev: u64,
+    dep: Weak<dyn PullDep>,
+}
+
+impl std::fmt::Debug for RecordedDep {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RecordedDep")
+            .field("id", &self.id)
+            .field("rev", &self.rev)
+            .field("alive", &(self.dep.strong_count() > 0))
+            .finish()
+    }
+}
+
+impl RecordedDep {
+    #[inline]
+    pub(crate) fn new(id: u64, rev: u64, dep: Weak<dyn PullDep>) -> Self {
+        Self { id, rev, dep }
+    }
+
+    /// Unique monotonic id of the upstream selector.
+    #[inline]
+    pub fn id(&self) -> u64 {
+        self.id
+    }
+
+    /// Output revision recorded when the upstream selector was read.
+    #[inline]
+    pub fn rev(&self) -> u64 {
+        self.rev
+    }
+
+    /// Pull-validates the upstream selector and checks whether its validated output revision still
+    /// matches the recorded one.
+    #[inline]
+    pub fn holds(&self) -> bool {
+        self.dep.upgrade().and_then(|d| d.validated_rev()) == Some(self.rev)
+    }
+}
+
+/// Deduplicates recorded selector dependencies while **preserving exact first-read order**,
+/// keeping the latest observed revision for repeated reads of the same selector.
+///
+/// Preserving first-read order is required for short-circuit conditional reads such as
+/// `if *valid.read() { *item.read() }`: sorting by id could validate `item` before `valid`.
+#[doc(hidden)]
+pub fn dedup_deps(deps: &mut Vec<RecordedDep>) {
+    if deps.len() < 2 {
+        return;
+    }
+    if deps.len() <= 16 {
+        let mut write = 0usize;
+        for read in 0..deps.len() {
+            let id = deps[read].id;
+            if let Some(prev) = deps[..write].iter().position(|d| d.id == id) {
+                if deps[read].rev > deps[prev].rev {
+                    deps[prev] = deps[read].clone();
+                }
+            } else {
+                if write != read {
+                    deps.swap(write, read);
+                }
+                write += 1;
+            }
+        }
+        deps.truncate(write);
+        return;
+    }
+    let mut seen: crate::HashMap<u64, usize> =
+        crate::HashMap::with_capacity_and_hasher(deps.len(), Default::default());
+    let mut out: Vec<RecordedDep> = Vec::with_capacity(deps.len());
+    for dep in deps.drain(..) {
+        if let Some(&idx) = seen.get(&dep.id) {
+            if dep.rev > out[idx].rev {
+                out[idx] = dep;
+            }
+        } else {
+            seen.insert(dep.id, out.len());
+            out.push(dep);
+        }
+    }
+    *deps = out;
+}
+
+/// Whether every recorded pull-validated selector dependency still holds at its recorded revision,
+/// evaluated strictly in first-read order and short-circuiting at the first mismatch.
+#[doc(hidden)]
+pub fn all_deps_hold(deps: &[RecordedDep]) -> bool {
+    deps.iter().all(RecordedDep::holds)
+}
+
+#[derive(Default)]
+struct ReadFrame {
+    keys: Vec<CellKey>,
+    deps: Vec<RecordedDep>,
+}
+
 thread_local! {
     /// Each slot's version on this thread, paged to avoid gap allocations; an unwritten live cell is at 0.
     static VERSIONS: RefCell<VersionTable> = const { RefCell::new(VersionTable::new()) };
+    /// Monotonic per-thread mutation epoch (starts at 1; bumped on every local write, drop, or selector invalidation).
+    static WRITE_EPOCH: Cell<u64> = const { Cell::new(1) };
     /// How many regions are building: reads are recorded only inside one.
     static RECORDING: Cell<u32> = const { Cell::new(0) };
-    /// The cells read by each building region, innermost last.
-    static READS: RefCell<Vec<Vec<CellKey>>> = const { RefCell::new(Vec::new()) };
+    /// The cells and pull-validated selectors read by each building region, innermost last.
+    static READS: RefCell<Vec<ReadFrame>> = const { RefCell::new(Vec::new()) };
+}
+
+/// Bumps this thread's reactive mutation epoch (`0` is reserved as "never verified").
+#[inline]
+pub(crate) fn bump_epoch() {
+    WRITE_EPOCH
+        .try_with(|e| e.set(e.get().wrapping_add(1).max(1)))
+        .ok();
+}
+
+/// Combined `(local_write_epoch, global_drop_epoch)` stamp for O(1) per-epoch selector validation memoization.
+#[inline]
+pub(crate) fn current_epoch() -> (u64, u64) {
+    let local = WRITE_EPOCH.try_with(Cell::get).unwrap_or(0);
+    (local, slab::drop_epoch())
 }
 
 /// A value whose reads and writes `region`s see. Use it like the value:
@@ -192,7 +321,36 @@ fn record_key(key: CellKey) {
         READS
             .try_with(|r| {
                 if let Some(frame) = r.borrow_mut().last_mut() {
-                    frame.push(key);
+                    frame.keys.push(key);
+                }
+            })
+            .ok();
+    }
+}
+
+#[inline]
+pub(crate) fn record_dep(dep: RecordedDep) {
+    if RECORDING.get() > 0 {
+        READS
+            .try_with(|r| {
+                if let Some(frame) = r.borrow_mut().last_mut() {
+                    frame.deps.push(dep);
+                }
+            })
+            .ok();
+    }
+}
+
+/// Appends already-recorded pull-validated selector dependencies into the active read frame
+/// when recording is active, preserving exact chronological order across nested scopes.
+#[doc(hidden)]
+#[inline]
+pub fn record_deps(deps: &[RecordedDep]) {
+    if RECORDING.get() > 0 && !deps.is_empty() {
+        READS
+            .try_with(|r| {
+                if let Some(frame) = r.borrow_mut().last_mut() {
+                    frame.deps.extend_from_slice(deps);
                 }
             })
             .ok();
@@ -311,6 +469,7 @@ impl<'de, T: serde::Deserialize<'de>> serde::Deserialize<'de> for Tracked<T> {
 }
 
 fn bump(key: CellKey) {
+    bump_epoch();
     // Skip once this thread's table is gone during TLS teardown: nothing can read versions after.
     VERSIONS
         .try_with(|v| {
@@ -327,6 +486,7 @@ fn bump(key: CellKey) {
 }
 
 fn mark_dropped(key: CellKey) {
+    bump_epoch();
     // Update an existing TLS entry without allocating a new page for cells never written on this
     // thread (`SLOT_GENS` already captures liveness across all threads). Skips cleanly once this
     // thread's table is gone during TLS teardown.
@@ -428,7 +588,7 @@ impl Drop for Paused {
 pub fn begin() {
     RECORDING.set(RECORDING.get() + 1);
     // Fails only during TLS teardown, when no region builds; `end` tolerates the missing frame.
-    READS.try_with(|r| r.borrow_mut().push(Vec::new())).ok();
+    READS.try_with(|r| r.borrow_mut().push(ReadFrame::default())).ok();
 }
 
 /// A memo that isn't a region starts building: reads inside it record nothing (until a region
@@ -443,21 +603,23 @@ pub fn resume(recording: u32) {
     RECORDING.set(recording);
 }
 
-fn end_keys() -> Vec<(CellKey, u64)> {
+fn end_frame() -> (Vec<(CellKey, u64)>, Vec<RecordedDep>) {
     RECORDING.set(RECORDING.get().saturating_sub(1));
-    let mut keys = READS
+    let mut frame = READS
         .try_with(|r| r.borrow_mut().pop())
         .ok()
         .flatten()
         .unwrap_or_default();
-    keys.sort_unstable();
-    keys.dedup();
-    VERSIONS
+    frame.keys.sort_unstable();
+    frame.keys.dedup();
+    dedup_deps(&mut frame.deps);
+    let keys = VERSIONS
         .try_with(|v| {
             let v = v.borrow();
-            keys.iter().map(|&key| (key, snapshot_version(&v, key))).collect()
+            frame.keys.iter().map(|&key| (key, snapshot_version(&v, key))).collect()
         })
-        .unwrap_or_else(|_| keys.into_iter().map(|key| (key, 0)).collect())
+        .unwrap_or_else(|_| frame.keys.into_iter().map(|key| (key, 0)).collect());
+    (keys, frame.deps)
 }
 
 /// The region that `begin` started finished: the cells it read, each once, keyed by packed
@@ -465,51 +627,82 @@ fn end_keys() -> Vec<(CellKey, u64)> {
 /// drop-and-reuse) never aliases a stale dependency.
 #[doc(hidden)]
 pub fn end_generational() -> Vec<(u64, u64)> {
-    end_keys().into_iter().map(|(key, ver)| (key.pack(), ver)).collect()
+    end_frame().0.into_iter().map(|(key, ver)| (key.pack(), ver)).collect()
 }
 
-/// The [`Tracked`] values a closure read, at the versions it read them ([`tracked_reads`]): for
-/// keeping a value derived from state outside a region (a poll's derived list, a cache in a
-/// handler) while the state it came from is unchanged.
+/// Like [`end_generational`], also returning deduplicated pull-validated
+/// [`Selector`](crate::Selector) dependencies recorded inside the frame.
+#[doc(hidden)]
+pub fn end_generational_with_deps() -> (Vec<(u64, u64)>, Vec<RecordedDep>) {
+    let (keys, deps) = end_frame();
+    (keys.into_iter().map(|(key, ver)| (key.pack(), ver)).collect(), deps)
+}
+
+/// The [`Tracked`] values and [`Selector`](crate::Selector) outputs a closure read, at the
+/// versions and output revisions it observed ([`tracked_reads`]): for keeping a value derived
+/// from state outside a region (a poll's derived list, a cache in a handler) while its inputs hold.
 #[derive(Clone, Debug, Default)]
-pub struct Reads(Vec<(CellKey, u64)>);
+pub struct Reads {
+    keys: Vec<(CellKey, u64)>,
+    deps: Vec<RecordedDep>,
+}
 
 impl Reads {
-    /// Whether any value read was written or dropped since.
+    /// Whether any raw [`Tracked`] key read was written or dropped since, without invoking
+    /// pull-validated [`Selector`](crate::Selector) closures.
+    #[inline]
+    pub(crate) fn keys_changed(&self) -> bool {
+        !self.keys.is_empty()
+            && VERSIONS
+                .try_with(|v| {
+                    let v = v.borrow();
+                    self.keys.iter().any(|&(key, version)| !entry_holds(&v, key, version))
+                })
+                .unwrap_or(false)
+    }
+
+    /// Whether this record includes any pull-validated [`Selector`](crate::Selector) dependencies.
+    #[inline]
+    pub(crate) fn has_deps(&self) -> bool {
+        !self.deps.is_empty()
+    }
+
+    /// Whether any value read was written or dropped since, or any pull-validated
+    /// [`Selector`](crate::Selector) dependency advanced its output revision.
     pub fn changed(&self) -> bool {
-        if self.0.is_empty() {
-            return false;
-        }
-        VERSIONS
-            .try_with(|v| {
-                let v = v.borrow();
-                self.0.iter().any(|&(key, version)| !entry_holds(&v, key, version))
-            })
-            .unwrap_or(false)
+        // Check pull-validated selector deps only after releasing `VERSIONS` borrow so selector
+        // recomputation can read or bump tracked state without colliding with TLS borrows.
+        self.keys_changed() || (!self.deps.is_empty() && !all_deps_hold(&self.deps))
     }
 
     /// Counts the values as read again, by a region building around a caller that reuses what
     /// it derived from them instead of reading them.
     pub fn read(&self) {
-        if RECORDING.get() > 0 {
+        if RECORDING.get() > 0 && (!self.keys.is_empty() || !self.deps.is_empty()) {
             // Fails only during TLS teardown, when no region is recording reads.
             READS
                 .try_with(|r| {
                     if let Some(frame) = r.borrow_mut().last_mut() {
-                        frame.extend(self.0.iter().map(|&(key, _)| key));
+                        frame.keys.extend(self.keys.iter().map(|&(key, _)| key));
+                        frame.deps.extend(self.deps.iter().cloned());
                     }
                 })
                 .ok();
         }
     }
+
+    #[inline]
+    pub(crate) fn len(&self) -> usize {
+        self.keys.len() + self.deps.len()
+    }
 }
 
-/// Runs `f`, recording which [`Tracked`] values it reads. A region building around the call
-/// reads them too.
+/// Runs `f`, recording which [`Tracked`] values and [`Selector`](crate::Selector) outputs it reads.
+/// A region building around the call reads them too.
 pub fn tracked_reads<R>(f: impl FnOnce() -> R) -> (R, Reads) {
     let scope = ReadScope::new();
     let out = f();
-    let reads = Reads(scope.finish_keys());
+    let reads = scope.finish_reads();
     reads.read();
     (out, reads)
 }
@@ -524,14 +717,20 @@ impl ReadScope {
         Self(true)
     }
 
-    fn finish_keys(mut self) -> Vec<(CellKey, u64)> {
+    pub(crate) fn finish_reads(mut self) -> Reads {
         self.0 = false;
-        end_keys()
+        let (keys, deps) = end_frame();
+        Reads { keys, deps }
     }
 
     pub fn finish_generational(mut self) -> Vec<(u64, u64)> {
         self.0 = false;
         end_generational()
+    }
+
+    pub fn finish_generational_with_deps(mut self) -> (Vec<(u64, u64)>, Vec<RecordedDep>) {
+        self.0 = false;
+        end_generational_with_deps()
     }
 }
 

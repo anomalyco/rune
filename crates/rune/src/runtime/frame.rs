@@ -53,7 +53,7 @@ impl RuntimeCore {
     /// The last committed frame is out of date: state changed (an update, poll or handler), or
     /// one asked for a scroll or text flight that waits for the next frame.
     pub(crate) fn needs_commit(&self) -> bool {
-        self.commit.dirty || self.frame.pending.frame_work() || self.patch_pending()
+        self.commit.dirty || self.frame.pending.frame_work() || self.patch_pending() || self.commit.retained.has_pending_live()
     }
 
     /// The last frame no longer shows the window: state, its size or queued input changed since.
@@ -438,6 +438,7 @@ impl RuntimeCore {
         if self.tree.has_pixel_aspect && self.pixel_aspect_changed() { self.commit.relayout = true; }
         let settling = self.commit.is_settling();
         let has_scroll_request = tx.scroll_asked() || self.edit.caret_follow;
+        let retained_dirty = self.commit.retained.prune_and_has_live();
         let shifted = !(self.commit.dirty || self.commit.relayout || settling) && self.virtual_window_changed();
         // When a scroll request is about to move viewports and nothing else needs a commit,
         // wait for the request so we remount once at the new offset instead of filling the old one.
@@ -445,7 +446,7 @@ impl RuntimeCore {
         if ran_shared {
             app.notify_state_changed();
         }
-        let besides = self.commit.dirty || self.commit.relayout || settling || (shifted && !defer_shift);
+        let besides = self.commit.dirty || self.commit.relayout || settling || retained_dirty || (shifted && !defer_shift);
         let other = ran || besides;
         self.count_layout_echo(ran_layout || read_moved, other);
         if other || ran_layout || read_moved {
@@ -480,7 +481,7 @@ impl RuntimeCore {
                 }
             }
             self.commit_for(app, &tx, why | flag(self.commit.dirty, CommitWhy::DIRTY) | flag(self.commit.relayout, CommitWhy::RELAYOUT) | flag(settling, CommitWhy::SETTLE)
-                | flag(shifted, CommitWhy::VIRTUAL) | flag(ran_layout, CommitWhy::LAYOUT) | flag(read_moved, CommitWhy::READ));
+                | flag(retained_dirty, CommitWhy::RETAINED) | flag(shifted, CommitWhy::VIRTUAL) | flag(ran_layout, CommitWhy::LAYOUT) | flag(read_moved, CommitWhy::READ));
             #[cfg(debug_assertions)]
             { let check = self.frame.take_live_check(); self.compare_live_check(check); }
             self.apply_keeps(app);

@@ -19,7 +19,7 @@ impl RuntimeCore {
     /// state (or latched a follow-up focus request), so `commit` can reflect it in the same frame.
     pub(in crate::runtime) fn apply(&mut self, app: &mut dyn AppDriver, measured: Measured, tx: &Tx) -> bool {
         let _apply_time = crate::frame::profile::Scope::new(crate::frame::profile::Phase::Apply);
-        let Measured { kind, layout: mut taffy, mut nodes, reduced_motion, time_scale, defaults, titlebar, caret_read, window_size_read, wm_state_read, primary_pointer_read, edr_headroom_read, app_drag_read, memo_flattened, memo_reused, taken_paths, above_fit_styles, .. } = measured;
+        let Measured { kind, layout: mut taffy, mut nodes, reduced_motion, time_scale, defaults, titlebar, caret_read, window_size_read, wm_state_read, primary_pointer_read, edr_headroom_read, app_drag_read, memo_flattened, memo_reused, taken_paths, above_fit_styles, retained_rebuilt, #[cfg(debug_assertions)] retained_snapshots, .. } = measured;
         let rebound_press = self.rebound_press_path(&nodes);
         self.commit.defaults = defaults;
         if crate::tooling::interaction::active() { self.interaction_reused(&memo_reused); }
@@ -94,7 +94,7 @@ impl RuntimeCore {
         match kind {
             relayout::CommitKind::Rebuild => self.stats.rebuilds += 1,
             relayout::CommitKind::Relayout => self.stats.relayouts += 1,
-            relayout::CommitKind::Remount => self.stats.remounts += 1,
+            relayout::CommitKind::Remount | relayout::CommitKind::Retained => self.stats.remounts += 1,
         }
         // Concealing is a security boundary: old geometry must not disclose the revealed
         // line count through a height spring, displaced siblings, or a lingering scroll glide.
@@ -755,6 +755,28 @@ impl RuntimeCore {
         self.commit.apply_scratch = scratch;
         self.tree.nodes = nodes;
         self.commit.memo.commit_flattened(&self.tree.nodes, present_len, memo_flattened, memo_reused, taken_paths);
+        if self.commit.retained.is_active() || kind == relayout::CommitKind::Retained {
+            let env_stamp = self.retained_env_stamp();
+            match kind {
+                relayout::CommitKind::Rebuild => {
+                    self.commit.retained.commit_staged(&self.tree.nodes[..present_len], self.frame.live.waker(), env_stamp);
+                }
+                relayout::CommitKind::Retained => {
+                    self.commit.retained.stats.splices = self.commit.retained.stats.splices.saturating_add(1);
+                    self.commit.retained.stats.regions_rebuilt = self.commit.retained.stats.regions_rebuilt.saturating_add(retained_rebuilt);
+                    self.commit.retained.commit_splice(
+                        &self.tree.nodes[..present_len],
+                        env_stamp,
+                        #[cfg(debug_assertions)]
+                        retained_snapshots,
+                    );
+                }
+                relayout::CommitKind::Relayout => {
+                    self.commit.retained.update_env_stamp(env_stamp);
+                }
+                relayout::CommitKind::Remount => {}
+            }
+        }
         skip_spans.clear();
         self.commit.memo.skip_scratch = skip_spans;
         self.find_app_root();
@@ -783,6 +805,10 @@ impl RuntimeCore {
         self.commit.clear_settle();
         // After the commit: a new height changes the insets, which the next frame's view reads.
         self.set_titlebar(titlebar);
+        if self.commit.retained.is_active() && matches!(kind, relayout::CommitKind::Rebuild | relayout::CommitKind::Relayout | relayout::CommitKind::Retained) {
+            let env_stamp = self.retained_env_stamp();
+            self.commit.retained.update_env_stamp(env_stamp);
+        }
         modal_cb || follows_cb || self.kbd.focus_request.is_some()
     }
 

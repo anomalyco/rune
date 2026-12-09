@@ -1,0 +1,369 @@
+//! Subtree eligibility checks, bounds comparisons, and input-preserving node moves for
+//! isolated [`RetainedRegion`](crate::RetainedRegion) splices.
+
+use std::ops::Range;
+
+use crate::el::ElFlags;
+use crate::memo::retained::{EnvStamp, RetainedFallbackReason};
+
+use super::*;
+
+/// Tolerance (in logical view points) for fixed-footprint layout equality checks.
+const BOUNDS_EPS: f32 = 1e-4;
+
+#[inline]
+fn close(a: f32, b: f32) -> bool {
+    a.is_finite() && b.is_finite() && (a - b).abs() <= BOUNDS_EPS
+}
+
+#[inline]
+pub(super) fn rect_close(a: MRect, b: MRect) -> bool {
+    close(a.x, b.x) && close(a.y, b.y) && close(a.w, b.w) && close(a.h, b.h)
+}
+
+#[inline]
+pub(super) fn arr_close(a: [f32; 4], b: [f32; 4]) -> bool {
+    close(a[0], b[0]) && close(a[1], b[1]) && close(a[2], b[2]) && close(a[3], b[3])
+}
+
+#[inline]
+pub(super) fn path_eq_or_under(path: &str, ancestor: &str) -> bool {
+    path == ancestor
+        || path
+            .strip_prefix(ancestor)
+            .is_some_and(|rest| rest.starts_with('/'))
+}
+
+pub(super) fn node_subtree_spliceable(n: &Node) -> bool {
+    n.input.is_none()
+        && !n.ime_cursor()
+        && !n.is_secure()
+        && !n.virtual_list()
+        && !n.virtual_items()
+        && !n.has_portal_state()
+        && n.handlers.get().is_none_or(|h| h.modal.is_none())
+        && n.cold.get().is_none_or(|c| {
+            c.scroll.is_none()
+                && c.growth.is_none()
+                && c.above.is_none()
+                && c.aspect_fit.is_none()
+                && c.matched.is_none()
+                && c.sticky.is_none()
+        })
+}
+
+pub(super) fn el_splice_blocker(el: &El) -> Option<RetainedFallbackReason> {
+    if let Some(c) = el.cold.get() {
+        if c.retained.is_some() {
+            return Some(RetainedFallbackReason::NestedRetained);
+        }
+        if c.input.is_some() {
+            return Some(RetainedFallbackReason::FocusOrIme);
+        }
+        if c.a11y.secure
+            || c.virtual_estimate.is_some()
+            || c.virtual_rows.is_some()
+            || c.virtual_items.is_some()
+            || c.scroll.is_some()
+            || c.growth.is_some()
+            || c.above.is_some()
+            || c.portal.is_some()
+            || c.aspect_fit > 0.0
+            || c.matched.is_some()
+            || c.sticky.is_some()
+        {
+            return Some(RetainedFallbackReason::UnsupportedSubtree);
+        }
+    }
+    if el.flags.has(ElFlags::IME_CURSOR) {
+        return Some(RetainedFallbackReason::FocusOrIme);
+    }
+    if el.flags.has(ElFlags::HAS_VIRTUAL)
+        || el.text.as_ref().is_some_and(|t| t.redacted)
+        || el.handlers.get().is_some_and(|h| h.modal.is_some())
+    {
+        return Some(RetainedFallbackReason::UnsupportedSubtree);
+    }
+    if let Some(shared) = el.memo_children() {
+        if shared.has_retained {
+            return Some(RetainedFallbackReason::NestedRetained);
+        }
+        if shared.focused_input {
+            return Some(RetainedFallbackReason::FocusOrIme);
+        }
+        if shared.has_virtual || shared.has_portal || shared.has_overlay_target {
+            return Some(RetainedFallbackReason::UnsupportedSubtree);
+        }
+        for child in &shared.children {
+            if let Some(reason) = el_splice_blocker(child) {
+                return Some(reason);
+            }
+        }
+    }
+    for child in &el.children {
+        if let Some(reason) = el_splice_blocker(child) {
+            return Some(reason);
+        }
+    }
+    None
+}
+
+pub(super) fn has_definite_size(style: &CompactStyle) -> bool {
+    use taffy::util::MaybeResolve;
+    let sz = style.size();
+    let is_len = |d: Dimension| !d.is_auto() && d.maybe_resolve(None, |_, _| 0.0).is_some();
+    is_len(sz.width) && is_len(sz.height)
+}
+
+pub(super) fn repair_child_keys(child: &mut El, parent_path: &str, key_warnings: &mut Option<Vec<String>>) {
+    if crate::input::key_diagnostics::clean(child) {
+        return;
+    }
+    let duplicates = crate::input::key_diagnostics::repair_at(child, parent_path);
+    match key_warnings.as_mut() {
+        Some(out) => out.extend(duplicates.into_iter().map(|d| d.message)),
+        None => crate::input::key_diagnostics::warn_once(&duplicates),
+    }
+}
+
+/// Moves `range` out of `old_nodes` into `nodes`, cloning only `input.is_some()` slots so
+/// `sync_requested_focus`, IME composition, and `apply` keep access to the prior commit's
+/// `old.input` (matching `memo_reuse::reuse_flattened_slice`).
+pub(super) fn move_slice_preserving_inputs(
+    old_nodes: &mut [Node],
+    range: Range<usize>,
+    nodes: &mut Vec<Node>,
+    old_to_new: &mut [u32],
+    taffy: &mut LayoutEngine,
+    reused: &mut Vec<memo_reuse::ReusedSpan>,
+) {
+    if range.is_empty() {
+        return;
+    }
+    let start = range.start;
+    let len = range.len();
+    let new_start = nodes.len();
+    let mut has_input = false;
+    for (k, old_idx) in range.enumerate() {
+        let new_idx = new_start + k;
+        old_to_new[old_idx] = new_idx as u32;
+        let slot = &mut old_nodes[old_idx];
+        taffy.reuse_slot(slot.taffy, new_idx as u32);
+        let old_parent = slot.parent;
+        let n = if slot.input.is_some() {
+            has_input = true;
+            let keep_paragraphs =
+                matches!(slot.text_layout, Some(crate::text::TextLayout::Paragraphs(_)));
+            let mut copy = slot.clone();
+            if !keep_paragraphs {
+                copy.text_layout = None;
+            }
+            copy.set_elided(None);
+            copy.clear_tabular_layout();
+            copy.epoch = crate::runtime::paint_keep::next_epoch();
+            copy.clear_commit_marks();
+            copy.set_scale_track(false);
+            copy.set_group_fade(false);
+            copy.set_virtual_mount(false);
+            copy.parent = old_parent.map(|p| old_to_new[p] as usize);
+            copy.target = [0.0; 4];
+            copy.local = MRect::ZERO;
+            copy.inset = [0.0; 4];
+            copy.clear_run_layout();
+            copy
+        } else {
+            let mut moved = Node::take_moved(slot);
+            moved.set_scale_track(false);
+            moved.set_group_fade(false);
+            moved.set_virtual_mount(false);
+            moved.parent = old_parent.map(|p| old_to_new[p] as usize);
+            moved.target = [0.0; 4];
+            moved.local = MRect::ZERO;
+            moved.inset = [0.0; 4];
+            moved
+        };
+        nodes.push(n);
+    }
+    reused.push(memo_reuse::ReusedSpan {
+        new_start,
+        old_start: start,
+        len,
+        same_path: true,
+        moved: !has_input,
+    });
+}
+
+
+impl RuntimeCore {
+    pub(in crate::runtime) fn retained_env_stamp(&self) -> EnvStamp {
+        let [leading, trailing, height, top] =
+            self.host.titlebar.insets.zoomed(self.host.zoom.k).bits();
+        let flags = u32::from(self.host.maximized)
+            | (u32::from(self.host.full_screen) << 1)
+            | (u32::from(self.pointer_locked()) << 2)
+            | (u32::from(self.host.window_backdrop.to_u8()) << 3)
+            | (u32::from(self.host.renderer_kind.to_u8()) << 6)
+            | (self.host.wm_state.bits() << 8)
+            | (u32::from(self.host.window_backdrop_supported) << 25)
+            | (u32::from(self.pointer_mode().to_u8()) << 26);
+        let chrome = [
+            (self.host.titlebar_inset / self.host.zoom.k).to_bits(),
+            leading,
+            trailing,
+            height,
+            top,
+            flags,
+        ];
+        let memo_env = crate::memo::env_hash(
+            self.env,
+            self.host.system_accent,
+            self.host.system_reduced_motion,
+            self.host.system_reduced_transparency,
+            self.host.system_increased_contrast,
+            self.host.languages_gen,
+            self.paint.srgb_blend(),
+            chrome,
+            Some(self.host.scroll_bars.state),
+        );
+        EnvStamp::new(
+            memo_env,
+            self.text.text_epoch(),
+            self.viewport,
+            self.cx_window_size(),
+            self.cx_viewport_metrics(),
+        )
+    }
+
+    /// Checks window-wide preconditions for taking `CommitKind::Retained`, returning the reason
+    /// when a full `Rebuild` is required instead.
+    pub(in crate::runtime) fn retained_global_blocker(&self, tx: &Tx) -> Option<RetainedFallbackReason> {
+        if self.commit.commits == 0 || self.tree.nodes.is_empty() {
+            return Some(RetainedFallbackReason::GlobalBlocked);
+        }
+        if tx.commit.lands()
+            || self.tree.has_playground
+            || self.patch_pending()
+            || self.frame.has_hot()
+            || self.checking_live_only()
+            || self.commit.panic.caught_in_frame()
+        {
+            return Some(RetainedFallbackReason::GlobalBlocked);
+        }
+        if self.host.content_sizing.fits_any() {
+            return Some(RetainedFallbackReason::ContentSizingWindow);
+        }
+        if self.kbd.focus_request.is_some() {
+            return Some(RetainedFallbackReason::FocusOrIme);
+        }
+        if self.commit.layout.live_count() != self.tree.nodes.len() {
+            return Some(RetainedFallbackReason::ExitingNodesActive);
+        }
+        if self.commit.reuse.read_moved {
+            return Some(RetainedFallbackReason::LayoutBoundsChanged);
+        }
+        if self.commit.reuse.scale != self.env.scale
+            || (self.commit.reuse.window_size_read
+                && self.commit.reuse.window_size != self.cx_window_size())
+            || self.commit.reuse.srgb != Some(self.paint.srgb_blend())
+            || self.a11y_view_changed()
+            || !self.commit.retained.env_matches(self.retained_env_stamp())
+        {
+            return Some(RetainedFallbackReason::EnvironmentChanged);
+        }
+        if !self.tree.aspect_snap.is_empty()
+            || !relayout::pixel_aspects_unchanged(&self.tree)
+            || !self.commit.reuse.above_fit_styles.is_empty()
+            || self.commit.retained.has_non_reusable_global
+            || self.commit.retained.has_redacted
+        {
+            return Some(RetainedFallbackReason::UnsupportedSubtree);
+        }
+        None
+    }
+
+    /// Explicitly checks every mounted [`RetainedRegion`](crate::RetainedRegion) in debug builds
+    /// by re-running each builder under [`crate::memo::Verification`] (paused tracked reads, zero
+    /// commits, zero mutation of `stats.rebuilds` or `RetainedStats`) and comparing against its
+    /// last committed element snapshot.
+    ///
+    /// Returns one human-readable warning per stale region; always empty in release builds.
+    pub(crate) fn verify_retained_regions(&mut self, app: &dyn ViewDriver) -> Vec<String> {
+        #[cfg(not(debug_assertions))]
+        {
+            let _ = app;
+            Vec::new()
+        }
+        #[cfg(debug_assertions)]
+        {
+            if self.commit.retained.mounted.is_empty() {
+                return Vec::new();
+            }
+            let entries: Vec<_> = self
+                .commit
+                .retained
+                .mounted
+                .values()
+                .filter(|e| {
+                    e.hub
+                        .upgrade()
+                        .is_some_and(|h| h.generation_matches(e.generation))
+                })
+                .map(|e| (e.path.clone(), e.provided.clone(), e.builder.clone(), e.snapshot.clone()))
+                .collect();
+            if entries.is_empty() {
+                return Vec::new();
+            }
+            let _blend = crate::theme::scope(self.paint.srgb_blend());
+            let _bars = crate::platform::scroll_bars::scope(
+                self.host.scroll_bars.state,
+                self.host.scroll_bars.runtime_id,
+            );
+            let _verify = crate::memo::Verification::enter();
+            let base_zoom = self.host.zoom.k;
+            let base_reduced = self.reduced_motion;
+            let base_time_scale = self.time_scale;
+            let base_defaults = self.commit.defaults.clone();
+            let base_titlebar = self.titlebar_set();
+            let cues = self.kbd.access_keys.show_cues();
+            let saved_unchanged = self.commit.state_unchanged;
+            let state = app.states_ref();
+            let (m, text) = self.measurement(app, false);
+            let mut warnings = Vec::new();
+            crate::text::lend(&mut *text, || {
+                for (path, provided, builder, prev_snap) in entries {
+                    let mut sub_cx = m.fresh_cx();
+                    sub_cx.zoom = base_zoom;
+                    sub_cx.reduced_motion = base_reduced;
+                    sub_cx.time_scale = base_time_scale;
+                    sub_cx.defaults = base_defaults.clone();
+                    sub_cx.titlebar = base_titlebar;
+                    sub_cx.provided = provided.clone();
+                    let (mut fresh, _) = crate::runtime::with_provided(provided.as_ref(), || {
+                        input::focus::access_keys::with_keyboard_cues(cues, || {
+                            builder(state, sub_cx)
+                        })
+                    });
+                    if !crate::input::key_diagnostics::clean(&fresh) {
+                        let _ = crate::input::key_diagnostics::repair_at(&mut fresh, &path);
+                    }
+                    let mut cur_snap = Vec::new();
+                    crate::memo::print_el(&fresh, "", &mut cur_snap);
+                    if let Some(i) = (0..prev_snap.len().max(cur_snap.len()))
+                        .find(|&i| prev_snap.get(i) != cur_snap.get(i))
+                    {
+                        warnings.push(format!(
+                            "rune: retained region {path:?} is stale at element {i}: committed {:?}, built {:?}. Call invalidate() after mutating state it reads.",
+                            prev_snap.get(i).map_or("(none)", String::as_str),
+                            cur_snap.get(i).map_or("(none)", String::as_str),
+                        ));
+                    }
+                }
+            });
+            drop(m);
+            self.commit.state_unchanged = saved_unchanged;
+            warnings.sort();
+            warnings
+        }
+    }
+}
+

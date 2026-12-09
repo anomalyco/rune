@@ -727,7 +727,7 @@ impl RuntimeCore {
                 settled = true;
                 break;
             }
-            self.discard_measured(measured);
+            self.discard_measured_for(measured, crate::memo::retained::RetainedFallbackReason::LayoutBoundsChanged);
             measured = self.measure(app, tx);
         }
         if !settled { self.layout_moved(Some(std::mem::take(&mut measured.layout_reads)), Some((&measured.nodes, &measured.selection)), true); }

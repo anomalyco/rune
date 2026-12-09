@@ -167,6 +167,7 @@ impl RuntimeCore {
             virtuals: &mut self.commit.virtuals,
             recent_virtuals: &mut self.commit.recent_virtuals,
             virtual_items: &mut self.commit.virtual_items,
+            retained: &mut self.commit.retained,
             virtual_culled: &mut self.commit.virtual_culled,
             virtual_inputs: &mut self.commit.virtual_inputs,
             stats: &mut self.stats,
@@ -194,10 +195,67 @@ impl Measurement<'_> {
         id
     }
 
-    /// Checks the view's keys and builds the virtual windows, index-built rows included.
+    /// Builds a fresh `CxCore` initialized from this measurement's window and system facts.
+    pub(super) fn fresh_cx(&self) -> cx::CxCore {
+        cx::CxCore {
+            env: self.env,
+            window_key: self.window_key.clone(),
+            a11y_active: self.a11y_active,
+            a11y_read: Default::default(),
+            titlebar_inset: self.titlebar_inset,
+            chrome: self.chrome,
+            maximized: self.maximized,
+            full_screen: self.full_screen,
+            keep_awake: self.keep_awake,
+            window_backdrop: self.window_backdrop,
+            window_backdrop_supported: self.window_backdrop_supported,
+            renderer_kind: self.renderer_kind,
+            caption_color: None,
+            titlebar: Default::default(),
+            system_accent: self.system_accent,
+            system_contrast: self.system_contrast,
+            system_increased_contrast: self.system_increased_contrast,
+            system_text_scale: self.system_text_scale,
+            system_reduced_transparency: self.system_reduced_transparency,
+            system_scroll_bars: self.system_scroll_bars,
+            system_languages: self.system_languages.clone(),
+            system_reduced_motion: self.system_reduced_motion,
+            pointer_locked: self.pointer_locked,
+            pointer_mode: self.pointer_mode,
+            reduced_motion: self.system_reduced_motion,
+            time_scale: self.time_scale,
+            zoom: 1.0,
+            defaults: Default::default(),
+            window_size: self.window_size,
+            viewport_metrics: self.viewport_metrics,
+            window_size_read: std::cell::Cell::new(false),
+            caret: self.caret.clone(),
+            caret_read: std::cell::Cell::new(false),
+            wm_state: self.wm_state,
+            wm_state_read: std::cell::Cell::new(false),
+            primary_pointer: self.primary_pointer,
+            primary_pointer_read: std::cell::Cell::new(false),
+            app_drag_pointer: self.app_drag_pointer,
+            app_drag_read: std::cell::Cell::new(0),
+            safe_area: self.safe_area,
+            keyboard_inset: self.keyboard_inset,
+            popup_fallback_open: self.popup_fallback_open.clone(),
+            keymap: self.keymap.clone(),
+            edr_headroom: self.edr_headroom.clone(),
+            edr_headroom_read: std::cell::Cell::new(false),
+            display_features: self.display_features.clone(),
+            layout: self.layout_seen.clone(),
+            layout_reads: Default::default(),
+            provided: None,
+        }
+    }
+
+    /// Checks the view's keys, expands retained regions, and builds the virtual windows,
+    /// index-built rows included.
     pub(in crate::runtime) fn build_tree(
         &mut self,
         mut root: El,
+        cx: &mut cx::CxCore,
         tx: &Tx,
         force_all: bool,
         keep_windows: bool,
@@ -210,12 +268,15 @@ impl Measurement<'_> {
             Some(warnings) => *warnings = duplicates.into_iter().map(|d| d.message).collect(),
             None => crate::input::key_diagnostics::warn_once(&duplicates),
         }
+        self.expand_retained(&mut root, cx);
         // Index-built rows build here, so memos inside them share the view's cache. A window that
         // fits its content lays its root out at its natural height, which nothing bounds.
         let bound_w = if self.content_sizing.fits_width() { f32::INFINITY } else { self.viewport.0 };
         let bound = if self.content_sizing.fits_height() { f32::INFINITY } else { self.viewport.1 };
         self.window_tree(&mut root, "", 0, None, tx, force_all, (bound_w, bound), false, false, false, None, false, keep_windows, false);
-        portal::relocate_portals(self, &mut root, tx, force_all, (bound_w, bound), keep_windows, portal_marks);
+        // Expand any retained regions constructed lazily inside virtual rows (`O(1)` no-op otherwise).
+        self.expand_retained(&mut root, cx);
+        portal::relocate_portals(self, &mut root, cx, tx, force_all, (bound_w, bound), keep_windows, portal_marks);
         root
     }
 
@@ -261,6 +322,7 @@ impl Measurement<'_> {
         self.virtual_inputs.clear();
         self.windowed.clear();
         self.virtual_items.clear_staged();
+        self.retained.clear_staged();
     }
 
     /// Builds the app's custom panic fallback view (falling back to Rune's built-in recovery
@@ -285,8 +347,9 @@ impl Measurement<'_> {
                     let marks = (crate::el::portal::portal_gen(), crate::el::portal::overlay_target_gen());
                     let (root, cx) = self.app.panic_fallback(report, cx, self.viewport)
                         .expect("has_panic_fallback guarantees Some");
-                    let (root, cx) = self.wrap_root_chrome(root, cx);
-                    (self.build_tree(root, tx, force_all, keep_windows, marks), cx)
+                    let (root, mut cx) = self.wrap_root_chrome(root, cx);
+                    let root = self.build_tree(root, &mut cx, tx, force_all, keep_windows, marks);
+                    (root, cx)
                 })
             }));
             if let Ok((root, cx)) = built {
@@ -298,15 +361,17 @@ impl Measurement<'_> {
             let memo = crate::memo::enter(fallback_emptied, self.env, self.system_accent, self.system_reduced_motion, self.system_reduced_transparency, self.system_increased_contrast, self.languages_gen, crate::theme::blends_srgb(), self.memo_chrome_bits(), self.window_size, self.viewport_metrics, cx.caret.clone(), cx.layout.clone());
             let (root, cx) = crate::text::lend(&mut *text, || {
                 let marks = (crate::el::portal::portal_gen(), crate::el::portal::overlay_target_gen());
-                let (root, cx) = self.wrap_root_chrome(panic_recovery::default_fallback_view(report, self.env), cx);
-                (self.build_tree(root, tx, force_all, keep_windows, marks), cx)
+                let (root, mut cx) = self.wrap_root_chrome(panic_recovery::default_fallback_view(report, self.env), cx);
+                let root = self.build_tree(root, &mut cx, tx, force_all, keep_windows, marks);
+                (root, cx)
             });
             return (root, cx, memo);
         }
         let (root, cx) = crate::text::lend(&mut *text, || {
             let marks = (crate::el::portal::portal_gen(), crate::el::portal::overlay_target_gen());
-            let (root, cx) = self.wrap_root_chrome(panic_recovery::default_fallback_view(report, self.env), cx);
-            (self.build_tree(root, tx, force_all, keep_windows, marks), cx)
+            let (root, mut cx) = self.wrap_root_chrome(panic_recovery::default_fallback_view(report, self.env), cx);
+            let root = self.build_tree(root, &mut cx, tx, force_all, keep_windows, marks);
+            (root, cx)
         });
         (root, cx, memo)
     }
@@ -382,64 +447,22 @@ impl Measurement<'_> {
             taken_paths,
             selection: Vec::new(),
             above_fit_styles,
+            retained_rebuilt: 0,
+            #[cfg(debug_assertions)]
+            retained_snapshots: Vec::new(),
         }
     }
 
     fn measure_view(&mut self, text: &mut TextSystem, tx: &Tx, force_all: bool) -> ViewMeasured {
         let scale = self.env.scale;
-        let fresh_cx = |this: &Self| cx::CxCore {
-            env: this.env,
-            window_key: this.window_key.clone(),
-            a11y_active: this.a11y_active,
-            a11y_read: Default::default(),
-            titlebar_inset: this.titlebar_inset,
-            chrome: this.chrome,
-            maximized: this.maximized,
-            full_screen: this.full_screen,
-            keep_awake: this.keep_awake,
-            window_backdrop: this.window_backdrop,
-            window_backdrop_supported: this.window_backdrop_supported,
-            renderer_kind: this.renderer_kind,
-            caption_color: None,
-            titlebar: Default::default(),
-            system_accent: this.system_accent,
-            system_contrast: this.system_contrast,
-            system_increased_contrast: this.system_increased_contrast,
-            system_text_scale: this.system_text_scale,
-            system_reduced_transparency: this.system_reduced_transparency,
-            system_scroll_bars: this.system_scroll_bars,
-            system_languages: this.system_languages.clone(),
-            system_reduced_motion: this.system_reduced_motion,
-            pointer_locked: this.pointer_locked,
-            pointer_mode: this.pointer_mode,
-            reduced_motion: this.system_reduced_motion,
-            time_scale: this.time_scale,
-            zoom: 1.0,
-            defaults: Default::default(),
-            window_size: this.window_size,
-            viewport_metrics: this.viewport_metrics,
-            window_size_read: std::cell::Cell::new(false),
-            caret: this.caret.clone(),
-            caret_read: std::cell::Cell::new(false),
-            wm_state: this.wm_state,
-            wm_state_read: std::cell::Cell::new(false),
-            primary_pointer: this.primary_pointer,
-            primary_pointer_read: std::cell::Cell::new(false),
-            app_drag_pointer: this.app_drag_pointer,
-            app_drag_read: std::cell::Cell::new(0),
-            safe_area: this.safe_area,
-            keyboard_inset: this.keyboard_inset,
-            popup_fallback_open: this.popup_fallback_open.clone(),
-            keymap: this.keymap.clone(),
-            edr_headroom: this.edr_headroom.clone(),
-            edr_headroom_read: std::cell::Cell::new(false),
-            display_features: this.display_features.clone(),
-            layout: this.layout_seen.clone(),
-            layout_reads: Default::default(),
-            provided: None,
-        };
+        let fresh_cx = |this: &Self| this.fresh_cx();
         let mut keep_windows = true;
         loop {
+            if self.committing {
+                // Drain queued retained invalidations before `view()` reads state so concurrent
+                // worker invalidations arriving mid-build survive for the next frame.
+                self.retained.clear_pending();
+            }
             let cx = fresh_cx(self);
             let recover = self.panic.enabled();
             let emptied = (cfg!(feature = "hot") || recover).then(|| self.memo.emptied());
@@ -457,8 +480,9 @@ impl Measurement<'_> {
                 let built = if recover {
                     match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| crate::text::lend(&mut *text, || {
                         let marks = (crate::el::portal::portal_gen(), crate::el::portal::overlay_target_gen());
-                        let (root, cx) = self.root_view(cx);
-                        (self.build_tree(root, tx, force_all, keep_windows, marks), cx)
+                        let (root, mut cx) = self.root_view(cx);
+                        let root = self.build_tree(root, &mut cx, tx, force_all, keep_windows, marks);
+                        (root, cx)
                     }))) {
                         Ok((root, cx)) => {
                             self.panic.note_healthy_build(self.clock);
@@ -475,16 +499,18 @@ impl Measurement<'_> {
                 } else {
                     let (root, cx) = crate::text::lend(&mut *text, || {
                         let marks = (crate::el::portal::portal_gen(), crate::el::portal::overlay_target_gen());
-                        let (root, cx) = self.root_view(cx);
-                        (self.build_tree(root, tx, force_all, keep_windows, marks), cx)
+                        let (root, mut cx) = self.root_view(cx);
+                        let root = self.build_tree(root, &mut cx, tx, force_all, keep_windows, marks);
+                        (root, cx)
                     });
                     (root, cx, memo)
                 };
                 #[cfg(feature = "hot")]
                 let built = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| crate::text::lend(&mut *text, || {
                     let marks = (crate::el::portal::portal_gen(), crate::el::portal::overlay_target_gen());
-                    let (root, cx) = self.root_view(cx);
-                    (self.build_tree(root, tx, force_all, keep_windows, marks), cx)
+                    let (root, mut cx) = self.root_view(cx);
+                    let root = self.build_tree(root, &mut cx, tx, force_all, keep_windows, marks);
+                    (root, cx)
                 }))) {
                     Ok((root, cx)) => {
                         if recover { self.panic.note_healthy_build(self.clock); }
@@ -503,8 +529,9 @@ impl Measurement<'_> {
                         if recover {
                             match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| crate::text::lend(&mut *text, || {
                                 let marks = (crate::el::portal::portal_gen(), crate::el::portal::overlay_target_gen());
-                                let (root, cx) = crate::hot::original_only(|| self.root_view(cx));
-                                (crate::hot::original_only(|| self.build_tree(root, tx, force_all, keep_windows, marks)), cx)
+                                let (root, mut cx) = crate::hot::original_only(|| self.root_view(cx));
+                                let root = crate::hot::original_only(|| self.build_tree(root, &mut cx, tx, force_all, keep_windows, marks));
+                                (root, cx)
                             }))) {
                                 Ok((root, cx)) => {
                                     self.panic.note_healthy_build(self.clock);
@@ -520,8 +547,9 @@ impl Measurement<'_> {
                             }
                         } else {
                             let marks = (crate::el::portal::portal_gen(), crate::el::portal::overlay_target_gen());
-                            let (root, cx) = crate::hot::original_only(|| self.root_view(cx));
-                            (crate::hot::original_only(|| self.build_tree(root, tx, force_all, keep_windows, marks)), cx, memo)
+                            let (root, mut cx) = crate::hot::original_only(|| self.root_view(cx));
+                            let root = crate::hot::original_only(|| self.build_tree(root, &mut cx, tx, force_all, keep_windows, marks));
+                            (root, cx, memo)
                         }
                     }
                 };

@@ -207,6 +207,23 @@ impl Tx {
         self.cold_mut().evict_memos.push(prefix.into());
     }
 
+    /// Queues an isolated invalidation of a [`RetainedRegion`](crate::RetainedRegion) in call
+    /// order. Rolls back automatically if this handler panics under panic recovery.
+    pub fn invalidate_region(&mut self, token: crate::memo::retained::RegionToken) {
+        self.cold_mut().retained_invalidations.push(token);
+    }
+
+    /// Marks that this handler mutated state read only by the targeted
+    /// [`RetainedRegion`](crate::RetainedRegion), skipping a full root `view()` rebuild unless
+    /// another handler, environment change, focus/IME constraint, or layout-bounds escape requires
+    /// fallback. Call alongside additional [`invalidate_region`](Self::invalidate_region) calls
+    /// when one handler updates multiple retained regions.
+    pub fn retained_only(&mut self, token: crate::memo::retained::RegionToken) {
+        let cold = self.cold_mut();
+        cold.retained_invalidations.push(token);
+        cold.retained_only = true;
+    }
+
     /// Whether this runtime has an attached motion or tooling trace.
     pub fn tracing(&self) -> bool { self.cold().is_some_and(|cold| cold.trace.is_some()) }
 
@@ -216,7 +233,7 @@ impl Tx {
         self.cold().is_some_and(|cold| {
             cold.scrolls()
                 || !cold.keep_on_screen.is_empty() || !cold.text_flights.is_empty() || !cold.launches.is_empty()
-                || !cold.pick_reads.is_empty() || !cold.highlight_reads.is_empty() || !cold.subtree_captures.is_empty() || !cold.haptics.is_empty() || !cold.frame_captures.is_empty() || !cold.after_presented.is_empty() || cold.select.is_some() || cold.field_menu_resolution.is_some() || cold.popup_menu_resolution.is_some() || !cold.drop_finishes.is_empty() || cold.recover_panic
+                || !cold.pick_reads.is_empty() || !cold.highlight_reads.is_empty() || !cold.subtree_captures.is_empty() || !cold.haptics.is_empty() || !cold.frame_captures.is_empty() || !cold.after_presented.is_empty() || cold.select.is_some() || cold.field_menu_resolution.is_some() || cold.popup_menu_resolution.is_some() || !cold.drop_finishes.is_empty() || cold.recover_panic || !cold.retained_invalidations.is_empty()
         })
     }
 

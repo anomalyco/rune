@@ -11,6 +11,9 @@ pub(in crate::runtime) struct ActionResult {
     /// Whether shared state `S` may have changed for peer windows/islands (false for
     /// `Tx::live_only`, `Tx::local_only`, `El::local_only`, and pure-local focus/hover/blur).
     pub(in crate::runtime) shared: bool,
+    /// Whether the handler called [`Tx::retained_only`](crate::Tx::retained_only), skipping a
+    /// full root `view()` commit while preserving input cause for retained-region transitions.
+    pub(in crate::runtime) retained_only: bool,
 }
 
 /// Whether node `i` in `nodes` (or its nearest ancestor setting `El::local_only`) is marked

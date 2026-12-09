@@ -452,6 +452,14 @@ impl Node {
         })
     }
 
+    /// Whether this node sets `El::aspect_fit` or a fitted anchored overlay (`anchored_fit`).
+    #[inline]
+    pub(crate) fn has_aspect_or_above_fit(&self) -> bool {
+        self.cold.get().is_some_and(|c| {
+            c.aspect_fit.is_some() || c.above.as_ref().is_some_and(|a| a.fit)
+        })
+    }
+
     /// Whether its text is a secret: marked secure, redacted, or a secure field.
     pub(crate) fn is_secure(&self) -> bool {
         self.cold.get().is_some_and(|c| c.a11y.secure)
