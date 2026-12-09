@@ -34,6 +34,7 @@ impl Host {
         self.logical_position = Some(position);
         self.reopen.clear_position();
         self.reopen.clear_size();
+        self.supersede_frame_move();
         self.frame_move = None;
 
         let (min, max) = self.options.size_limits(self.geometry.min_size);
@@ -112,6 +113,7 @@ impl Host {
         if !w.zoom() {
             return;
         }
+        self.supersede_frame_move();
         self.frame_move = None;
         #[cfg(target_os = "windows")]
         if let Some(w) = self.shown_win() {

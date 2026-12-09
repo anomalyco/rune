@@ -89,7 +89,9 @@ impl Member for Window {
                 WakeEvent::Position(_, p) => self.move_to(desktop.to_points(p)),
                 WakeEvent::LogicalPosition(_, (x, y)) => self.move_to((x as f32, y as f32)),
                 WakeEvent::OuterFrame(_, (x, y), size) => {
-                    self.frame_anim = None;
+                    if self.frame_anim.take().is_some_and(|a| a.notify) {
+                        self.app.rt_mut().push_frame_landed(crate::FrameLanded { frame: self.frame, superseded: true });
+                    }
                     self.app.rt_mut().host.window_frame = None;
                     let (w, h) = crate::window::frame::clamp_size(size, self.limits.0, self.limits.1);
                     self.resize([x as f32, y as f32, w, h]);
@@ -110,7 +112,7 @@ impl Member for Window {
 
                 WakeEvent::Frame(_, mut request) => {
                     let rt = self.app.rt_mut();
-                    request.spring = (request.animate && !rt.reduced_motion).then_some(crate::tok::motion::DEFAULT);
+                    request.spring = request.resolve_handle_spring(rt.reduced_motion);
                     rt.host.window_frame = Some(rt.host.window_frame.unwrap_or_default().merge(request));
                 }
                 WakeEvent::Opacity(_, r) => {

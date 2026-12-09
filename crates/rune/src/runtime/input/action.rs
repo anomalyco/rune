@@ -114,6 +114,8 @@ pub(in crate::runtime) enum Action {
     FrameCaptured(u64, Result<crate::frame::capture::CapturedData, crate::CaptureError>),
     /// A `Tx::after_presented` or `OverlayHandle::after_presented` callback's id and outcome.
     AfterPresented(u64, crate::PresentedOutcome),
+    /// A programmatic window frame request settled or was superseded mid-flight.
+    FrameLanded(crate::FrameLanded),
     /// A `Tx::capture_subtree` callback's id and the captured pixels or error.
     SubtreeCapture(u64, Result<crate::Pixels, String>),
     Focus(String, f32, f32),
@@ -608,6 +610,7 @@ impl RuntimeCore {
             }
             Action::FrameCaptured(id, result) => self.run_frame_capture(app, id, result, one),
             Action::AfterPresented(id, outcome) => self.run_after_presented(app, id, outcome, one),
+            Action::FrameLanded(landed) => { if !app.has_on_frame_landed() { return false; } app.on_frame_landed(landed, one); true }
             Action::Focus(path, x, y) => self.focus_input(app, path, x, y, one),
             Action::FieldMenu(path, at, local) => self.field_menu(app, path, at, local, one),
             Action::HandleDrag(x, y) => self.drag_field_handle_view(app, x, y),
@@ -717,6 +720,14 @@ impl RuntimeCore {
     /// offscreen, and web hosts).
     pub(crate) fn answer_after_presented(&mut self, id: u64, outcome: crate::PresentedOutcome) {
         self.frame.queue.push(Action::AfterPresented(id, outcome));
+    }
+
+    /// Queues an `on_frame_landed` delivery when a hook is installed; returns whether queued.
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    pub(crate) fn push_frame_landed(&mut self, landed: crate::FrameLanded) -> bool {
+        if !self.host.has_on_frame_landed { return false; }
+        self.frame.queue.push(Action::FrameLanded(landed));
+        true
     }
 
     pub(in crate::runtime) fn run_after_presented(

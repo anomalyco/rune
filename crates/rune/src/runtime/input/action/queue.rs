@@ -142,6 +142,7 @@ impl Action {
             | Action::UrlOpened(..)
             | Action::FrameCaptured(..)
             | Action::AfterPresented(..)
+            | Action::FrameLanded(_)
             | Action::SubtreeCapture(..) => false,
             Action::Physical(ev, _, _) => !matches!(ev, crate::PhysicalInput::FocusLost),
             Action::FocusControl(_)
@@ -352,6 +353,7 @@ pub(super) fn handler_name(action: &Action) -> &'static str {
         Action::UrlOpened(..) => "an `open_url_then` callback",
         Action::FrameCaptured(..) => "a `capture_frame` callback",
         Action::AfterPresented(..) => "an `after_presented` callback",
+        Action::FrameLanded(_) => "an `on_frame_landed` callback",
         Action::SubtreeCapture(..) => "a `capture_subtree` callback",
         Action::FieldMenu(..) => "a field menu",
         Action::HandleDrag(..) => "a selection handle drag",

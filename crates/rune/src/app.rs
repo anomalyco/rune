@@ -67,7 +67,7 @@ pub use web_island::{IslandHandle, WebIsland};
 #[cfg(target_arch = "wasm32")]
 pub(crate) use web_island::IslandControl;
 
-pub(crate) use config::{ambient_period_from_fps, normalize_wheel_line, RuntimeConfig};
+pub(crate) use config::{ambient_period_from_fps, normalize_wheel_line, OnFrameLanded, RuntimeConfig};
 #[cfg(any(debug_assertions, test))]
 pub(crate) use dev_state::DevState;
 pub(crate) use hooks::TurnScope;

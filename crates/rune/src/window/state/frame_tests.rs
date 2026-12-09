@@ -200,9 +200,9 @@ fn requested_sizes_stay_inside_the_window_limits() {
 
 #[test]
 fn later_sizes_win_and_centring_sticks() {
-    let a = FrameRequest { size: Some((1.0, 2.0)), animate: true, spring: None, center: true, resize_drag: None };
-    let b = FrameRequest { size: Some((3.0, 4.0)), animate: false, spring: None, center: false, resize_drag: None };
-    assert_eq!(a.merge(b), FrameRequest { size: Some((3.0, 4.0)), animate: false, spring: None, center: true, resize_drag: None });
+    let a = FrameRequest { origin: None, size: Some((1.0, 2.0)), animate: true, spring: None, center: true, resize_drag: None, automatic: false };
+    let b = FrameRequest { origin: None, size: Some((3.0, 4.0)), animate: false, spring: None, center: false, resize_drag: None, automatic: false };
+    assert_eq!(a.merge(b), FrameRequest { origin: None, size: Some((3.0, 4.0)), animate: false, spring: None, center: true, resize_drag: None, automatic: false });
     assert_eq!(b.merge(FrameRequest { center: true, ..Default::default() }), FrameRequest { center: true, ..b });
 }
 
@@ -321,4 +321,199 @@ fn clamp_size_with_aspect_scales_against_max_size_without_violating_min() {
     assert!(((w / h) - (9.0 / 19.5)).abs() < 1e-5);
     // Without aspect ratio, per-axis clamping is unchanged.
     assert_eq!(clamp_size_with_aspect((900.0, 1950.0), (200.0, 200.0), Some((1728.0, 1084.0)), None), (900.0, 1084.0));
+}
+
+#[test]
+fn sanitize_frame_accepts_negative_origins_and_rejects_invalid_inputs() {
+    assert_eq!(sanitize_frame([100.0, 200.0, 400.0, 300.0]), Some([100.0, 200.0, 400.0, 300.0]));
+    assert_eq!(sanitize_frame([-1920.5, -420.25, 800.0, 600.0]), Some([-1920.5, -420.25, 800.0, 600.0]));
+    for bad in [
+        [f32::NAN, 0.0, 400.0, 300.0],
+        [0.0, f32::INFINITY, 400.0, 300.0],
+        [0.0, 0.0, 0.0, 300.0],
+        [0.0, 0.0, 400.0, -10.0],
+        [0.0, 0.0, f32::NAN, 300.0],
+        [0.0, 0.0, 400.0, f32::NEG_INFINITY],
+    ] {
+        assert_eq!(sanitize_frame(bad), None, "expected {bad:?} to be rejected");
+    }
+}
+
+#[test]
+fn sanitize_spring_and_resolvers_handle_none_instant_and_reduced_motion() {
+    assert_eq!(sanitize_spring(Spring::NONE), None);
+    assert_eq!(sanitize_spring(Spring { duration: 0.0, bounce: 0.0 }), None);
+    assert_eq!(sanitize_spring(Spring { duration: -0.2, bounce: 0.0 }), None);
+    assert_eq!(sanitize_spring(Spring { duration: f32::NAN, bounce: 0.0 }), None);
+    assert_eq!(sanitize_spring(Spring { duration: 1e4, bounce: 0.0 }), None);
+    assert_eq!(sanitize_spring(Spring { duration: 0.4, bounce: 1.0 }), None);
+    assert_eq!(sanitize_spring(Spring { duration: 0.4, bounce: -1.0 }), None);
+    let custom = Spring::new(0.35, 0.15);
+    assert_eq!(sanitize_spring(custom), Some(custom));
+
+    let tx_req = FrameRequest { origin: Some((10.0, 20.0)), size: Some((300.0, 200.0)), animate: true, ..Default::default() };
+    assert_eq!(tx_req.resolve_tx_spring(false, false, None), Some(crate::tok::motion::DEFAULT));
+    assert_eq!(tx_req.resolve_tx_spring(false, false, Some(custom)), Some(custom));
+    assert_eq!(tx_req.resolve_tx_spring(false, false, Some(Spring::NONE)), None);
+    assert_eq!(tx_req.resolve_tx_spring(true, false, Some(custom)), None);
+    assert_eq!(tx_req.resolve_tx_spring(false, true, Some(custom)), None);
+
+    let handle_custom = FrameRequest { origin: Some((10.0, 20.0)), size: Some((300.0, 200.0)), animate: true, spring: Some(custom), ..Default::default() };
+    assert_eq!(handle_custom.resolve_handle_spring(false), Some(custom));
+    assert_eq!(handle_custom.resolve_handle_spring(true), None);
+
+    let handle_default = FrameRequest { size: Some((300.0, 200.0)), animate: true, ..Default::default() };
+    assert_eq!(handle_default.resolve_handle_spring(false), Some(crate::tok::motion::DEFAULT));
+    assert_eq!(handle_default.resolve_handle_spring(true), None);
+
+    let handle_jump = FrameRequest { origin: Some((10.0, 20.0)), size: Some((300.0, 200.0)), animate: false, ..Default::default() };
+    assert_eq!(handle_jump.resolve_handle_spring(false), None);
+}
+
+#[test]
+fn frame_request_merge_resolves_origin_center_and_automatic_flags() {
+    let centered = FrameRequest { size: Some((400.0, 300.0)), animate: true, center: true, ..Default::default() };
+    let placed = FrameRequest { origin: Some((700.0, 400.0)), size: Some((800.0, 600.0)), animate: true, ..Default::default() };
+    let after_place = centered.merge(placed);
+    assert_eq!(after_place.origin, Some((700.0, 400.0)));
+    assert_eq!(after_place.size, Some((800.0, 600.0)));
+    assert!(!after_place.center, "explicit origin clears earlier center");
+    assert!(after_place.notifies());
+
+    let recentered = after_place.merge(FrameRequest { center: true, ..Default::default() });
+    assert_eq!(recentered.origin, None, "later center clears earlier origin");
+    assert!(recentered.center);
+    assert_eq!(recentered.size, Some((800.0, 600.0)));
+    assert!(recentered.animate);
+
+    let resized = after_place.merge(FrameRequest { size: Some((500.0, 350.0)), animate: false, ..Default::default() });
+    assert_eq!(resized.origin, Some((700.0, 400.0)));
+    assert_eq!(resized.size, Some((500.0, 350.0)));
+    assert!(!resized.animate);
+
+    let auto_fit = FrameRequest { size: Some((400.0, 240.0)), animate: true, automatic: true, ..Default::default() };
+    assert!(auto_fit.has_frame_change());
+    assert!(!auto_fit.notifies(), "automatic fit_content_height does not notify on_frame_landed");
+    assert!(auto_fit.merge(placed).notifies(), "explicit request overrides automatic flag");
+    assert!(placed.merge(auto_fit).notifies(), "automatic fit in same commit keeps explicit notification");
+    assert!(!auto_fit.merge(auto_fit).notifies(), "two automatic fits stay silent");
+
+    let drag_only = FrameRequest { resize_drag: Some(crate::ResizeEdge::SouthEast), ..Default::default() };
+    assert!(!drag_only.has_frame_change());
+    assert!(!drag_only.notifies());
+    assert!(!drag_only.merge(auto_fit).notifies());
+}
+
+#[test]
+fn target_with_origin_clamps_to_usable_area_and_bypasses_resize_anchor() {
+    let current = [100.0, 100.0, 400.0, 300.0];
+    // Exact in-bounds move + resize bypasses BottomRight anchor.
+    assert_eq!(
+        target_with_origin(current, Some((700.0, 400.0)), Some((800.0, 600.0)), NO_MIN, false, SCREEN, ResizeAnchor::BottomRight, None),
+        [700.0, 400.0, 800.0, 600.0],
+    );
+    // Overflow right/bottom clamps inside SCREEN [0, 33, 1728, 1084] (bottom = 1117).
+    assert_eq!(
+        target_with_origin(current, Some((1500.0, 900.0)), Some((800.0, 600.0)), NO_MIN, false, SCREEN, ResizeAnchor::TopLeft, None),
+        [928.0, 517.0, 800.0, 600.0],
+    );
+    // Overflow left/top clamps strictly to usable area even when current started off-screen.
+    let offscreen = [-200.0, 10.0, 400.0, 300.0];
+    assert_eq!(
+        target_with_origin(offscreen, Some((-50.0, 0.0)), Some((400.0, 300.0)), NO_MIN, false, SCREEN, ResizeAnchor::TopLeft, None),
+        [0.0, 33.0, 400.0, 300.0],
+    );
+    // Negative-origin secondary display work area preserves negative coordinates.
+    let left_display = [-1920.0, 0.0, 1920.0, 1040.0];
+    assert_eq!(
+        target_with_origin(current, Some((-1200.0, 120.0)), Some((600.0, 400.0)), NO_MIN, false, left_display, ResizeAnchor::TopLeft, None),
+        [-1200.0, 120.0, 600.0, 400.0],
+    );
+    // Aspect ratio is respected when oversized explicit frame clamps to usable area.
+    let aspect = Some(AspectConstraint { ratio: (16.0, 9.0), chrome: (0.0, 0.0) });
+    let clamped = target_with_origin(current, Some((50.0, 50.0)), Some((2400.0, 1350.0)), (320.0, 180.0), false, SCREEN, ResizeAnchor::TopLeft, aspect);
+    assert_eq!(clamped, [0.0, 50.0, 1728.0, 972.0]);
+}
+
+#[test]
+fn combined_move_and_resize_spring_keeps_all_four_edges_within_half_point_and_retargets_smoothly() {
+    let spring = crate::tok::motion::DEFAULT;
+    let from = [100.0, 100.0, 400.0, 300.0];
+    let to = [700.0, 400.0, 800.0, 600.0];
+    let anim = FrameAnim::retarget(None, Some(spring), 0.0, from, to).with_meta(true, true);
+    assert!(anim.notify && anim.explicit_origin);
+    assert!(!anim.done(0.0));
+
+    for scale in [1.0f32, 2.0f32] {
+        let max_err = 0.5 / scale + 1e-4;
+        let mut landed_at = None;
+        for step in 0..480 {
+            let t = f64::from(step) / 120.0;
+            let (raw, _) = anim.sample(t);
+            let snapped = anim.snap_rect(raw, scale, ResizeAnchor::BottomRight);
+            // All four edges track the single shared analytical spring within 0.5 / scale pt.
+            assert!((snapped[0] - raw[0]).abs() <= max_err, "left err at t={t}, scale={scale}");
+            assert!((snapped[1] - raw[1]).abs() <= max_err, "top err at t={t}, scale={scale}");
+            assert!(((snapped[0] + snapped[2]) - (raw[0] + raw[2])).abs() <= max_err, "right err at t={t}, scale={scale}");
+            assert!(((snapped[1] + snapped[3]) - (raw[1] + raw[3])).abs() <= max_err, "bottom err at t={t}, scale={scale}");
+            if anim.done(t) {
+                assert_eq!(snapped, to, "final snapped frame matches request exactly");
+                landed_at = Some(t);
+                break;
+            }
+        }
+        assert!(landed_at.is_some(), "spring must settle within 2.5s at scale={scale}");
+    }
+
+    // Mid-flight retarget preserves position and non-zero velocity across all 4 components.
+    let (mid_pos, mid_vel) = anim.sample(0.08);
+    assert!(mid_vel.iter().all(|&v| v > 1.0), "all 4 components moving positively: {mid_vel:?}");
+    let retargeted = FrameAnim::retarget(Some(&anim), Some(spring), 0.08, [0.0; 4], [200.0, 150.0, 500.0, 350.0])
+        .with_meta(true, true);
+    let (start_pos, start_vel) = retargeted.sample(0.08);
+    for i in 0..4 {
+        assert!((start_pos[i] - mid_pos[i]).abs() < 1e-3, "component {i} position discontinuity");
+        assert!((start_vel[i] - mid_vel[i]).abs() < 1e-2, "component {i} velocity discontinuity");
+    }
+}
+
+#[test]
+fn pick_visible_area_selects_display_by_intersection_then_nearest_center() {
+    let primary = ([0.0, 0.0, 1920.0, 1080.0], [0.0, 32.0, 1920.0, 1000.0]);
+    let right = ([1920.0, 0.0, 2560.0, 1440.0], [1920.0, 32.0, 2560.0, 1360.0]);
+    let left = ([-1920.0, 0.0, 1920.0, 1080.0], [-1920.0, 0.0, 1920.0, 1040.0]);
+    let screens = [primary, right, left];
+
+    assert_eq!(pick_visible_area([2100.0, 200.0, 600.0, 400.0], &screens), Some(right.1));
+    assert_eq!(pick_visible_area([-1200.0, 100.0, 600.0, 400.0], &screens), Some(left.1));
+    // Straddling primary and right with majority on right chooses right.
+    assert_eq!(pick_visible_area([1800.0, 100.0, 600.0, 400.0], &screens), Some(right.1));
+    // Completely off-screen far to the right chooses right by nearest center distance.
+    assert_eq!(pick_visible_area([5000.0, 200.0, 400.0, 300.0], &screens), Some(right.1));
+    // Empty screen list returns None cleanly.
+    assert_eq!(pick_visible_area([100.0, 100.0, 400.0, 300.0], &[]), None);
+}
+
+#[test]
+fn content_and_outer_inset_conversion_round_trips_titled_and_borderless_rects() {
+    let content = [100.0, 100.0, 400.0, 300.0];
+    let mac_titled = [0.0, 28.0, 0.0, 0.0];
+    let outer_mac = outer_rect_from_insets(content, mac_titled);
+    assert_eq!(outer_mac, [100.0, 72.0, 400.0, 328.0]);
+    assert_eq!(content_rect_from_insets(outer_mac, mac_titled), content);
+
+    let win_framed = [8.0, 31.0, 8.0, 8.0];
+    let outer_win = outer_rect_from_insets([-500.0, -200.0, 640.0, 480.0], win_framed);
+    assert_eq!(outer_win, [-508.0, -231.0, 656.0, 519.0]);
+    assert_eq!(content_rect_from_insets(outer_win, win_framed), [-500.0, -200.0, 640.0, 480.0]);
+}
+
+#[test]
+fn frame_spring_api_preserves_el_and_tx_size_budgets() {
+    assert_eq!(std::mem::size_of::<crate::El>(), 192, "El must remain strictly 192 bytes");
+    assert!(
+        std::mem::size_of::<crate::Tx>() <= 400,
+        "Tx must remain <= 400 bytes, got {}",
+        std::mem::size_of::<crate::Tx>()
+    );
 }

@@ -78,9 +78,64 @@ pub(crate) fn backing_scale(window: &winit::window::Window) -> Option<f32> {
 
 /// The outer size of a window whose content is `content` points.
 pub(crate) fn outer_size(window: &winit::window::Window, (w, h): (f32, f32)) -> Option<(f32, f32)> {
+    let _mtm = MainThreadMarker::new()?;
     let ns = ns_window(window)?;
     let frame = ns.frameRectForContentRect(NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(f64::from(w), f64::from(h))));
     Some((frame.size.width as f32, frame.size.height as f32))
+}
+
+/// Converts a content rect `[x, y, w, h]` in top-down global points to its `NSWindow` outer
+/// frame rect in top-down global points via `frameRectForContentRect:`.
+pub(crate) fn outer_rect_for_content(window: &winit::window::Window, [x, y, w, h]: [f32; 4]) -> Option<[f32; 4]> {
+    let mtm = MainThreadMarker::new()?;
+    let ns = ns_window(window)?;
+    let primary = NSScreen::screens(mtm).iter().next()?.frame().size.height;
+    let content = NSRect::new(
+        NSPoint::new(f64::from(x), primary - f64::from(y) - f64::from(h)),
+        NSSize::new(f64::from(w), f64::from(h)),
+    );
+    let outer = ns.frameRectForContentRect(content);
+    Some([
+        outer.origin.x as f32,
+        (primary - outer.origin.y - outer.size.height) as f32,
+        outer.size.width as f32,
+        outer.size.height as f32,
+    ])
+}
+
+/// Converts an `NSWindow` outer frame rect `[x, y, w, h]` in top-down global points to its
+/// content rect in top-down global points via `contentRectForFrameRect:`.
+pub(crate) fn content_rect_for_outer(window: &winit::window::Window, [x, y, w, h]: [f32; 4]) -> Option<[f32; 4]> {
+    let mtm = MainThreadMarker::new()?;
+    let ns = ns_window(window)?;
+    let primary = NSScreen::screens(mtm).iter().next()?.frame().size.height;
+    let outer = NSRect::new(
+        NSPoint::new(f64::from(x), primary - f64::from(y) - f64::from(h)),
+        NSSize::new(f64::from(w), f64::from(h)),
+    );
+    let content = ns.contentRectForFrameRect(outer);
+    Some([
+        content.origin.x as f32,
+        (primary - content.origin.y - content.size.height) as f32,
+        content.size.width as f32,
+        content.size.height as f32,
+    ])
+}
+
+/// Usable work area (`NSScreen.visibleFrame`) in top-down global points for the screen best
+/// matching `rect` (largest intersection, else nearest center).
+pub(crate) fn visible_area_for_rect(rect: [f32; 4]) -> Option<[f32; 4]> {
+    let mtm = MainThreadMarker::new()?;
+    let screens = NSScreen::screens(mtm);
+    let primary = screens.iter().next()?.frame().size.height;
+    let flip = |r: NSRect| [
+        r.origin.x as f32,
+        (primary - r.origin.y - r.size.height) as f32,
+        r.size.width as f32,
+        r.size.height as f32,
+    ];
+    let rects: Vec<([f32; 4], [f32; 4])> = screens.iter().map(|s| (flip(s.frame()), flip(s.visibleFrame()))).collect();
+    crate::window::frame::pick_visible_area(rect, &rects)
 }
 
 /// The window's current outer frame size in AppKit logical points (`NSWindow.frame.size`),

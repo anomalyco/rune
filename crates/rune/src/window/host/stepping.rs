@@ -557,160 +557,36 @@ impl Host {
             self.options.physical_size = None;
             self.reopen.clear_size();
         }
+        if let Some((x, y)) = request.origin.filter(|_| !request.center) {
+            self.placement = None;
+            self.options.position = None;
+            self.centered = false;
+            self.logical_position = Some((f64::from(x), f64::from(y)));
+            self.reopen.clear_position();
+        }
         if let Some(edge) = request.resize_drag
             && self.win.as_ref().is_some_and(|w| w.drag_resize_window(edge))
         {
             self.app.rt_mut().cancel_pointer();
         }
-        if request.size.is_none() && !request.center {
+        if !request.has_frame_change() {
             return false;
         }
-        let Some(w) = &self.win else { return false };
-        #[cfg(target_os = "macos")]
-        {
-            use crate::window::frame::{AspectConstraint, FrameAnim, snap_anchored, target};
-            let Some((frame, visible, scale)) = crate::platform::macos::window_geometry(&w.window) else { return false };
-            // Resizing again mid-flight keeps the edge the first resize keeps.
-            let base = match &self.frame_move {
-                Some(FrameMove::Moving { anim, .. }) => anim.to,
-                _ => frame,
-            };
-            let outer = request.size.and_then(|size| crate::platform::macos::outer_size(&w.window, size));
-            let min_outer = crate::platform::macos::outer_size(&w.window, min).unwrap_or(min);
-            let chrome = match (request.size, outer) {
-                (Some((cw, ch)), Some((ow, oh))) => ((ow - cw).max(0.0), (oh - ch).max(0.0)),
-                _ => (0.0, 0.0),
-            };
-            let aspect = self.aspect_ratio.map(|ratio| AspectConstraint { ratio, chrome });
-            let to = snap_anchored(target(base, outer, min_outer, request.center, visible, self.resize_anchor, aspect), scale, self.resize_anchor);
-            if let (Some((cw, ch)), Some((ow, oh))) = (request.size, outer) {
-                self.geometry.size = ((to[2] - (ow - cw)).max(min.0), (to[3] - (oh - ch)).max(min.1));
+        if self.win.is_none() {
+            if request.notifies() {
+                let (ox, oy) = request
+                    .origin
+                    .filter(|_| !request.center)
+                    .unwrap_or_else(|| self.app.rt().host.window_origin());
+                let (w, h) = self.geometry.size;
+                self.push_frame_landed(
+                    crate::FrameLanded { frame: [ox, oy, w, h], superseded: false },
+                    false,
+                );
             }
-            // Centring alone carries on with a resize already moving.
-            let spring = request.spring
-                .or(match &self.frame_move {
-                    Some(FrameMove::Moving { anim, .. }) => anim.spring,
-                    _ => None,
-                }.filter(|_| request.size.is_none()));
-            if painting {
-                let previous = match &self.frame_move {
-                    Some(FrameMove::Moving { anim, .. }) => Some(anim),
-                    _ => None,
-                };
-                let anim = FrameAnim::retarget(previous, spring, start, frame, to);
-                self.frame_move = Some(FrameMove::animating(anim, [frame[0], frame[1]]));
-                false
-            } else {
-                self.frame_move = None;
-                crate::platform::macos::set_window_frame(&w.window, to);
-                self.sync_origin();
-                self.placement_watch.mark_dirty();
-                self.sync_surface_size()
-            }
+            return false;
         }
-        #[cfg(target_os = "windows")]
-        {
-            let _ = (start, painting);
-            let window = &w.window;
-            let requested = request.size;
-            if let Some(size) = requested {
-                self.frame_move = Some(FrameMove::jumped(size));
-            }
-            if let Some(plan) = crate::platform::win32::apply_window_frame(
-                window,
-                requested,
-                min,
-                request.center,
-                self.resize_anchor,
-                self.aspect_ratio,
-            ) {
-                if let Some(clamped) = plan.content_size {
-                    self.geometry.size = clamped;
-                    if plan.resized {
-                        self.frame_move = Some(FrameMove::jumped(clamped));
-                    }
-                }
-                if !plan.resized && requested.is_some() {
-                    self.frame_move = None;
-                }
-                if plan.moved {
-                    self.sync_origin();
-                    self.placement_watch.mark_dirty();
-                }
-            }
-            false
-        }
-        #[cfg(all(not(target_os = "macos"), not(target_os = "windows")))]
-        {
-            let _ = start;
-            let window = &w.window;
-            // Read before the resize request, which may apply at once.
-            let (monitor, position, outer, inner) = (
-                window.current_monitor(),
-                window.outer_position(),
-                window.outer_size(),
-                window.inner_size(),
-            );
-            let scale = window.scale_factor() as f32;
-            let border_w = outer.width.saturating_sub(inner.width) as f32;
-            let border_h = outer.height.saturating_sub(inner.height) as f32;
-            let visible = monitor.as_ref().map(|m| {
-                let fallback = ((m.position().x, m.position().y), (m.size().width, m.size().height));
-                #[cfg(x11)]
-                let ((vx, vy), (vw, vh)) = if self.wayland {
-                    fallback
-                } else {
-                    crate::platform::x11::wm_state::work_area(fallback.0, fallback.1).unwrap_or(fallback)
-                };
-                #[cfg(not(x11))]
-                let ((vx, vy), (vw, vh)) = fallback;
-                [vx as f32, vy as f32, vw as f32, vh as f32]
-            });
-            let min_outer = (min.0 * scale + border_w, min.1 * scale + border_h);
-            let outer_req = request.size.map(|(w, h)| (w * scale + border_w, h * scale + border_h));
-            let current = position.ok().map(|p| [p.x as f32, p.y as f32, outer.width as f32, outer.height as f32]);
-            let aspect = self.aspect_ratio.map(|ratio| crate::window::frame::AspectConstraint {
-                ratio,
-                chrome: (border_w, border_h),
-            });
-            let planned = match (self.wayland, current, visible) {
-                (false, Some(cur), Some(vis)) => Some((
-                    cur,
-                    crate::window::frame::target(cur, outer_req, min_outer, request.center, vis, self.resize_anchor, aspect),
-                )),
-                _ => None,
-            };
-            let clamped_size = request.size.map(|(w, h)| {
-                let Some((ow, oh)) = outer_req else { return (w, h) };
-                let (target_ow, target_oh) = if let Some((_, rect)) = planned {
-                    (rect[2], rect[3])
-                } else if let Some([_, _, vw, vh]) = visible {
-                    crate::window::frame::clamp_outer_to_visible((ow, oh), min_outer, (vw, vh), aspect)
-                } else {
-                    (ow, oh)
-                };
-                (((target_ow - border_w) / scale).max(min.0), ((target_oh - border_h) / scale).max(min.1))
-            });
-            if let Some(clamped) = clamped_size {
-                self.geometry.size = clamped;
-            }
-            let applied = if let Some(clamped) = clamped_size {
-                self.frame_move = Some(FrameMove::jumped(clamped));
-                chrome::request_inner_size(window, clamped)
-            } else {
-                None
-            };
-            if let Some(size) = applied { self.apply_immediate_resize(size, !painting); }
-            // Wayland windows can't see or set their position.
-            let Some((cur, [x, y, ..])) = planned else { return false };
-            let Some(w) = &self.win else { return false };
-            if [x, y] != [cur[0], cur[1]] {
-                w.window.set_outer_position(PhysicalPosition::new(x.round() as i32, y.round() as i32));
-                self.sync_origin();
-                self.placement_watch.mark_dirty();
-            }
-            false
-        }
+        self.apply_live_frame_request(request, min, start, painting)
     }
 
     /// Matches the surface and runtime viewport to the window's inner size after a synchronous
@@ -736,7 +612,6 @@ impl Host {
         self.step_opacity(now, true);
         #[cfg(target_os = "macos")]
         {
-            use crate::window::frame::snap_anchored;
             // The window server shows a move on the first frame after an idle spell before the
             // frame drawn for it, leaving a stale strip. A request taken then starts here and
             // moves from the next frame.
@@ -754,10 +629,14 @@ impl Host {
             if (frame[0] - x).abs() > 0.5 || (frame[1] - y).abs() > 0.5 {
                 anim.shift(frame[0] - x, frame[1] - y);
             }
-            let rect = snap_anchored(anim.sample(now).0, scale, self.resize_anchor);
+            let rect = anim.snap_rect(anim.sample(now).0, scale, self.resize_anchor);
             crate::platform::macos::set_window_frame(&w.window, rect);
             *origin = [rect[0], rect[1]];
-            if anim.done(now) { self.frame_move = None; }
+            let finished = anim.done(now).then_some((anim.notify, rect));
+            if finished.is_some() {
+                self.frame_move = None;
+                self.placement_watch.mark_dirty();
+            }
             let rt = self.app.rt_mut();
             sync_chrome_core(rt, w, self.chrome, self.titlebar);
             let size = w.window.inner_size();
@@ -766,6 +645,11 @@ impl Host {
             rt.step_viewport((size.width as f32 / scale, size.height as f32 / scale), scale);
             // In this frame's layout, not the next one when `Moved` arrives.
             sync_screen_origin_core(rt, &w.window);
+            if let Some((true, final_outer)) = finished {
+                let content = crate::platform::macos::content_rect_for_outer(&w.window, final_outer)
+                    .unwrap_or(final_outer);
+                rt.push_frame_landed(crate::FrameLanded { frame: content, superseded: false });
+            }
         }
     }
 
@@ -774,13 +658,28 @@ impl Host {
     pub(in crate::window) fn land_frame(&mut self) {
         let moving = FrameMove::take_moving(&mut self.frame_move);
         #[cfg(target_os = "macos")]
-        if let Some(w) = &mut self.win {
+        let landed = if let Some(w) = &mut self.win {
             w.present_with_transaction(false);
             w.set_live_resize(false);
-            if let Some(anim) = moving { crate::platform::macos::set_window_frame(&w.window, anim.to); }
-        }
+            if let Some(anim) = moving {
+                crate::platform::macos::set_window_frame(&w.window, anim.to);
+                anim.notify.then(|| {
+                    crate::platform::macos::content_rect_for_outer(&w.window, anim.to)
+                        .unwrap_or(anim.to)
+                })
+            } else {
+                None
+            }
+        } else {
+            None
+        };
         #[cfg(target_os = "macos")]
-        self.sync_origin();
+        {
+            if let Some(frame) = landed {
+                self.app.rt_mut().push_frame_landed(crate::FrameLanded { frame, superseded: false });
+            }
+            self.sync_origin();
+        }
         #[cfg(not(target_os = "macos"))]
         let _ = moving;
     }

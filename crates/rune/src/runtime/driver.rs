@@ -77,6 +77,8 @@ pub(crate) trait AppDriver: ViewDriver {
     fn on_visibility(&mut self, visible: bool, tx: &mut Tx);
     fn has_on_file_drag(&self) -> bool;
     fn on_file_drag(&mut self, active: bool, tx: &mut Tx);
+    fn has_on_frame_landed(&self) -> bool;
+    fn on_frame_landed(&mut self, landed: crate::FrameLanded, tx: &mut Tx);
     fn has_on_ime(&self) -> bool;
     fn on_ime(&mut self, ev: &Ime, tx: &mut Tx) -> bool;
     fn has_on_field_menu(&self) -> bool;
@@ -115,6 +117,7 @@ pub(crate) struct RuntimeHooks<S: 'static> {
     pub(crate) on_mods: Option<fn(&mut S, crate::Mods, &mut Tx)>,
     pub(crate) on_visibility: Option<fn(&mut S, bool, &mut Tx)>,
     pub(crate) on_file_drag: Option<OnFileDrag<S>>,
+    pub(crate) on_frame_landed: Option<crate::app::OnFrameLanded<S>>,
     pub(crate) on_ime: Option<fn(&mut S, &Ime, &mut Tx) -> bool>,
     pub(crate) on_field_menu: Option<fn(&mut S, crate::FieldMenuRequest, &mut Tx)>,
     pub(crate) on_popup_menu: Option<fn(&mut S, crate::PopupMenuRequest, &mut Tx)>,
@@ -142,6 +145,7 @@ impl<S: 'static> RuntimeHooks<S> {
             on_mods: None,
             on_visibility: None,
             on_file_drag: None,
+            on_frame_landed: None,
             on_ime: None,
             on_field_menu: None,
             on_popup_menu: None,
@@ -352,6 +356,16 @@ impl<S: 'static> AppDriver for AppRefMut<'_, S> {
     fn on_file_drag(&mut self, active: bool, tx: &mut Tx) {
         if let Some(f) = &self.hooks.on_file_drag {
             f(self.state, active, tx);
+        }
+    }
+
+    fn has_on_frame_landed(&self) -> bool {
+        self.hooks.on_frame_landed.is_some()
+    }
+
+    fn on_frame_landed(&mut self, landed: crate::FrameLanded, tx: &mut Tx) {
+        if let Some(f) = &self.hooks.on_frame_landed {
+            f(self.state, landed, tx);
         }
     }
 

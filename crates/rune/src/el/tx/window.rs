@@ -463,6 +463,38 @@ impl Tx {
         self.frame_request(crate::window::frame::FrameRequest { size: Some(size), ..Default::default() });
     }
 
+    /// Move and resize this window's content frame to `frame` (`[x, y, width, height]` in
+    /// top-down logical desktop points) on this change's spring (`Tx::motion`, else
+    /// `tok::motion::DEFAULT`). `Tx::instant`, `Spring::NONE`, and Reduce Motion jump.
+    ///
+    /// Negative `x`/`y` coordinates are valid for secondary displays left of or above the primary
+    /// display; non-finite coordinates and non-finite or non-positive sizes are ignored. Size and
+    /// position are clamped to the target display's usable work area without shrinking below the
+    /// window's minimum size (respecting any active aspect ratio). A request issued while another
+    /// frame move is in flight retargets the single four-component spring keeping its velocity,
+    /// firing [`App::on_frame_landed`](crate::App::on_frame_landed) /
+    /// [`WindowSpec::on_frame_landed`](crate::WindowSpec::on_frame_landed) with
+    /// `superseded: true` for the replaced request and `superseded: false` once the new target
+    /// lands. Multiple calls inside the same commit merge last-call-wins.
+    ///
+    /// - **macOS:** steps `NSWindow::setFrame:display:` each display frame on one spring.
+    /// - **Windows / X11:** applies atomically (`SetWindowPos` on Windows) and notifies once
+    ///   applied.
+    /// - **Wayland:** position is compositor-owned; applies the clamped size, ignores origin, and
+    ///   reports the applied frame.
+    /// - **`--desktop` / headless:** animates all four components on the virtual clock and fires
+    ///   `on_frame_landed` on the exact frame the spring settles.
+    /// - **Overlays / embedded layers:** ignored.
+    pub fn set_window_frame(&mut self, frame: [f32; 4]) {
+        let Some([x, y, w, h]) = crate::window::frame::sanitize_frame(frame) else { return };
+        self.frame_request(crate::window::frame::FrameRequest {
+            origin: Some((x, y)),
+            size: Some((w, h)),
+            animate: true,
+            ..Default::default()
+        });
+    }
+
     /// Centre the window on its screen as AppKit's `center` does: centred across, slightly
     /// above the middle. With [`Tx::resize_window`] in the same change it centres the new
     /// size, on the same spring; alone it jumps, or retargets a resize already moving.

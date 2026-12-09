@@ -520,12 +520,17 @@ impl<S: 'static> Runtime<S> {
                         }
                     }
                     WakeEvent::Zoom(_) => {}
-                    WakeEvent::Frame(_, req) => {
-                        if let Some(size) = req.size
-                            && let Some(host) = self.headless_host_mut()
-                        {
-                            let scale = host.windows[i].core.window_scale();
-                            host.windows[i].core.set_viewport(size, scale);
+                    WakeEvent::Frame(_, req) if req.has_frame_change() => {
+                        if let Some(host) = self.headless_host_mut() {
+                            let core = &mut host.windows[i].core;
+                            let scale = core.window_scale();
+                            if let Some((x, y)) = req.origin.filter(|_| !req.center) { core.set_window_origin((x, y)); }
+                            if let Some(size) = req.size { core.set_viewport(size, scale); }
+                            if req.notifies() {
+                                let ((ox, oy), (vw, vh)) = (core.host.window_origin(), core.window_viewport());
+                                core.push_frame_landed(crate::FrameLanded { frame: [ox, oy, vw, vh], superseded: false });
+                            }
+                            changed = true;
                         }
                     }
                     _ => {}

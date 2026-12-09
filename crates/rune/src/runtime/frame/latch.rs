@@ -349,7 +349,7 @@ impl RuntimeCore {
             self.host.haptics.push_at(haptics, now);
         }
         if let Some(mut request) = tx.take_cold(|cold| &mut cold.window_frame) {
-            request.spring = (request.animate && !tx.commit.snaps() && !self.reduced_motion).then(|| tx.motion.map_or(crate::tok::motion::DEFAULT, MotionSource::spring));
+            request.spring = request.resolve_tx_spring(tx.commit.snaps(), self.reduced_motion, tx.motion.map(MotionSource::spring));
             self.host.window_frame = Some(self.host.window_frame.unwrap_or_default().merge(request));
         }
         if let Some(opacity) = tx.take_cold(|cold| &mut cold.window_opacity) {
@@ -365,7 +365,7 @@ impl RuntimeCore {
     pub(crate) fn take_window_resize_drag(&mut self) -> Option<crate::ResizeEdge> {
         let req = self.host.window_frame.as_mut()?;
         let edge = req.resize_drag.take()?;
-        if req.size.is_none() && !req.center {
+        if !req.has_frame_change() {
             self.host.window_frame = None;
         }
         Some(edge)

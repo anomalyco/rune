@@ -313,6 +313,9 @@ impl<S: 'static> WindowSpec<S> {
         /// Called when a file drag enters (`true`) or leaves/drops on (`false`) this window, like
         /// [`App::on_file_drag`].
         on_file_drag(f: impl Fn(&mut S, bool, &mut crate::Tx) + 'static);
+        /// Called once when a programmatic frame request lands or is superseded, like
+        /// [`App::on_frame_landed`].
+        on_frame_landed(f: impl Fn(&mut S, crate::FrameLanded, &mut crate::Tx) + 'static);
         /// Runs when this window rests, like `App::on_rest`.
         on_rest(f: fn(&mut S, &mut crate::Tx) -> bool);
         /// Runs periodically while this window draws continuously without resting, like
