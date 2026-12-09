@@ -3,7 +3,7 @@ pub(super) mod completion;
 mod external_texture;
 #[cfg(test)]
 mod external_texture_tests;
-#[cfg(any(not(target_arch = "wasm32"), feature = "web-video"))]
+#[cfg(any(not(all(target_arch = "wasm32", target_os = "unknown")), feature = "web-video"))]
 mod frame;
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod frame_tests;
@@ -17,25 +17,25 @@ pub use importer::ImportedSurface;
 pub use importer::SurfaceImporter;
 
 use super::*;
-#[cfg(any(not(target_arch = "wasm32"), feature = "web-video"))]
+#[cfg(any(not(all(target_arch = "wasm32", target_os = "unknown")), feature = "web-video"))]
 use importer::Imported;
 use rune_core::Blend;
 
 /// The video pass's shader; on Windows its DX12 bytecode ships precompiled (`dxbc.rs`).
-#[cfg(any(not(target_arch = "wasm32"), feature = "web-video"))]
+#[cfg(any(not(all(target_arch = "wasm32", target_os = "unknown")), feature = "web-video"))]
 pub(super) const WGSL: &str = include_str!("video.wgsl");
 
-#[cfg(all(target_arch = "wasm32", not(feature = "web-video")))]
+#[cfg(all(target_arch = "wasm32", target_os = "unknown", not(feature = "web-video")))]
 #[doc(hidden)]
 pub struct Building(std::convert::Infallible);
 
 /// Standalone pipeline, also used by Rune's renderer. Uninhabited on `wasm32` when the
 /// `web-video` feature is disabled, so `Option<SurfaceRenderer>` is zero-sized and `video.wgsl`
 /// is omitted from size-constrained web builds.
-#[cfg(all(target_arch = "wasm32", not(feature = "web-video")))]
+#[cfg(all(target_arch = "wasm32", target_os = "unknown", not(feature = "web-video")))]
 pub struct SurfaceRenderer(std::convert::Infallible);
 
-#[cfg(all(target_arch = "wasm32", not(feature = "web-video")))]
+#[cfg(all(target_arch = "wasm32", target_os = "unknown", not(feature = "web-video")))]
 impl SurfaceRenderer {
     pub fn new(_: &wgpu::Device, _: wgpu::TextureFormat) -> Self {
         panic!("native surfaces are unsupported on web")
@@ -85,7 +85,7 @@ impl SurfaceRenderer {
     pub fn submit(&self, _: &wgpu::Queue, _: wgpu::CommandEncoder) -> wgpu::SubmissionIndex { match self.0 {} }
 }
 
-#[cfg(any(not(target_arch = "wasm32"), feature = "web-video"))]
+#[cfg(any(not(all(target_arch = "wasm32", target_os = "unknown")), feature = "web-video"))]
 fn blend_state(blend: Blend) -> wgpu::BlendState {
     match blend {
         Blend::SourceOver => wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING,
@@ -102,7 +102,7 @@ fn blend_state(blend: Blend) -> wgpu::BlendState {
 
 /// A renderer whose pipeline compiles on a thread of its own (`SurfaceRenderer::build`),
 /// or synchronously on `wasm32` where OS threads are unavailable.
-#[cfg(any(not(target_arch = "wasm32"), feature = "web-video"))]
+#[cfg(any(not(all(target_arch = "wasm32", target_os = "unknown")), feature = "web-video"))]
 #[doc(hidden)]
 pub struct Building {
     format: wgpu::TextureFormat,
@@ -117,7 +117,7 @@ pub struct Building {
     punch: std::sync::Mutex<Option<std::sync::mpsc::Receiver<wgpu::RenderPipeline>>>,
 }
 
-#[cfg(any(not(target_arch = "wasm32"), feature = "web-video"))]
+#[cfg(any(not(all(target_arch = "wasm32", target_os = "unknown")), feature = "web-video"))]
 struct Prepared {
     drawn: std::sync::atomic::AtomicBool,
     #[cfg(target_os = "macos")]
@@ -240,7 +240,7 @@ impl Drop for TimingSlot {
 
 /// Standalone pipeline, also used by Rune's renderer. A frame must be submitted through `submit`
 /// for timing notifications; texture lifetimes are safe even with ordinary wgpu submission.
-#[cfg(any(not(target_arch = "wasm32"), feature = "web-video"))]
+#[cfg(any(not(all(target_arch = "wasm32", target_os = "unknown")), feature = "web-video"))]
 pub struct SurfaceRenderer {
     /// The queue timestamp resolves go to, held here so their callbacks hold it weakly.
     #[cfg(not(target_arch = "wasm32"))]
@@ -293,7 +293,7 @@ impl Drop for SurfaceRenderer {
     }
 }
 
-#[cfg(any(not(target_arch = "wasm32"), feature = "web-video"))]
+#[cfg(any(not(all(target_arch = "wasm32", target_os = "unknown")), feature = "web-video"))]
 impl SurfaceRenderer {
 
     /// Creates a native surface renderer targeting `format`.
@@ -719,7 +719,7 @@ pub(super) fn descriptor(width: u32, height: u32, format: wgpu::TextureFormat) -
     }
 }
 
-#[cfg(any(not(target_arch = "wasm32"), feature = "web-video"))]
+#[cfg(any(not(all(target_arch = "wasm32", target_os = "unknown")), feature = "web-video"))]
 fn texture_entry(binding: u32) -> wgpu::BindGroupLayoutEntry {
     wgpu::BindGroupLayoutEntry {
         binding,

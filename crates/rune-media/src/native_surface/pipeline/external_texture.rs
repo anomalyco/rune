@@ -672,7 +672,7 @@ impl SurfaceImporter {
     }
 }
 
-#[cfg(all(target_arch = "wasm32", not(feature = "web-video")))]
+#[cfg(all(target_arch = "wasm32", target_os = "unknown", not(feature = "web-video")))]
 impl SurfaceRenderer {
     /// Uninhabited on `wasm32` without the `web-video` feature.
     pub fn surface_external_texture(
@@ -694,7 +694,7 @@ impl SurfaceRenderer {
     }
 }
 
-#[cfg(any(not(target_arch = "wasm32"), feature = "web-video"))]
+#[cfg(any(not(all(target_arch = "wasm32", target_os = "unknown")), feature = "web-video"))]
 impl SurfaceRenderer {
     /// Imports `surface`'s current frame through this renderer's shared per-device cache and
     /// wraps it as an [`ExternalSurface`] (`wgpu::ExternalTexture`) using default options

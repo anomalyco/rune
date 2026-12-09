@@ -11,7 +11,7 @@ pub(crate) fn frame_duration_secs(ms: f64) -> f64 {
 }
 
 /// Scans a GIF's block structure for cumulative frame end times without LZW decompression.
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
 pub(super) fn scan_gif_ends(bytes: &[u8]) -> Option<Vec<f64>> {
     if bytes.len() < 13 || !(bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a")) {
         return None;
@@ -73,7 +73,7 @@ pub(super) fn scan_gif_ends(bytes: &[u8]) -> Option<Vec<f64>> {
     Some(ends)
 }
 
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
 fn skip_gif_sub_blocks(bytes: &[u8], mut pos: usize) -> usize {
     loop {
         let Some(&len) = bytes.get(pos) else {
@@ -92,7 +92,7 @@ fn skip_gif_sub_blocks(bytes: &[u8], mut pos: usize) -> usize {
 
 /// Scans an animated WebP's RIFF `ANMF` chunks for cumulative frame end times without
 /// decoding VP8/VP8L bitstreams.
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
 pub(super) fn scan_webp_ends(bytes: &[u8]) -> Option<Vec<f64>> {
     if bytes.len() < 12 || &bytes[..4] != b"RIFF" || &bytes[8..12] != b"WEBP" {
         return None;
@@ -122,7 +122,7 @@ pub(super) fn scan_webp_ends(bytes: &[u8]) -> Option<Vec<f64>> {
 }
 
 /// Scans an APNG's `fcTL` chunks for cumulative frame end times without decompressing IDAT/fdAT.
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
 pub(super) fn scan_apng_ends(bytes: &[u8]) -> Option<Vec<f64>> {
     if !bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
         return None;

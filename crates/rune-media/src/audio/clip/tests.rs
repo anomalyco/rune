@@ -37,7 +37,7 @@ fn silent_clip_player_smoke() {
     assert_eq!(player.loop_count(), 0);
 }
 
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
 mod native {
     use super::super::{AudioClip, AudioClipPlayer, AudioLoopBounds};
     use crate::audio::{

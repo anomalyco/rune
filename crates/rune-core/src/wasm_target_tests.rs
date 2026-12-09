@@ -11,6 +11,10 @@ const BROWSER_TABLE: &str = r#"[target.'cfg(all(target_arch = "wasm32", target_o
 #[cfg(not(target_arch = "wasm32"))]
 const BARE_WASM_TABLE: &str = r#"[target.'cfg(target_arch = "wasm32")'.dependencies]"#;
 #[cfg(not(target_arch = "wasm32"))]
+const NON_BROWSER_TABLE: &str = r#"[target.'cfg(not(all(target_arch = "wasm32", target_os = "unknown")))'.dependencies]"#;
+#[cfg(not(target_arch = "wasm32"))]
+const BARE_NON_WASM_TABLE: &str = r#"[target.'cfg(not(target_arch = "wasm32"))'.dependencies]"#;
+#[cfg(not(target_arch = "wasm32"))]
 const VULKAN_TABLE: &str = r#"[target.'cfg(all(not(target_vendor = "apple"), not(target_arch = "wasm32"), not(target_os = "windows")))'.dependencies]"#;
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -20,6 +24,27 @@ fn read_crate_file(crate_name: &str, rel: &str) -> String {
         .join(crate_name)
         .join(rel);
     std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("read {}: {e}", path.display()))
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn assert_no_bare_wasm32_cfgs(crate_name: &str, files: &[&str]) {
+    for rel in files {
+        let src = read_crate_file(crate_name, rel);
+        for (idx, raw) in src.lines().enumerate() {
+            let line = raw.trim();
+            if line.starts_with("//") {
+                continue;
+            }
+            if !line.contains(r#"target_arch = "wasm32""#) {
+                continue;
+            }
+            assert!(
+                line.contains(r#"target_os = "unknown""#),
+                "crates/{crate_name}/{rel}:{} uses bare target_arch = \"wasm32\": {line}",
+                idx + 1,
+            );
+        }
+    }
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -56,7 +81,7 @@ fn foundation_manifests_gate_browser_deps_on_wasm32_unknown_os() {
 
     let kit = read_crate_file("rune-kit", "Cargo.toml");
     assert!(
-        kit.contains(r#"[target.'cfg(not(all(target_arch = "wasm32", target_os = "unknown")))'.dependencies]"#),
+        kit.contains(NON_BROWSER_TABLE),
         "crates/rune-kit/Cargo.toml must enable wasmi on non-browser wasm32 targets",
     );
 }
@@ -64,7 +89,7 @@ fn foundation_manifests_gate_browser_deps_on_wasm32_unknown_os() {
 #[cfg(not(target_arch = "wasm32"))]
 #[test]
 fn gpu_manifests_keep_vulkan_excluded_on_all_wasm32_targets() {
-    for name in ["rune-staging", "rune-gpu", "rune-fx", "rune-light"] {
+    for name in ["rune-staging", "rune-gpu", "rune-fx", "rune-light", "rune-media"] {
         let manifest = read_crate_file(name, "Cargo.toml");
         assert!(
             manifest.contains(VULKAN_TABLE),
@@ -109,4 +134,159 @@ fn core_production_cfgs_do_not_conflate_wasm32_with_browser() {
             );
         }
     }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn phase2_manifests_gate_browser_deps_on_wasm32_unknown_os() {
+    for name in ["rune-image", "rune-media", "rune-text", "rune-embed"] {
+        let manifest = read_crate_file(name, "Cargo.toml");
+        assert!(
+            !manifest.contains(BARE_WASM_TABLE),
+            "crates/{name}/Cargo.toml must not use bare {BARE_WASM_TABLE}; scope browser deps to target_os = \"unknown\"",
+        );
+        assert!(
+            manifest.contains(BROWSER_TABLE),
+            "crates/{name}/Cargo.toml must declare {BROWSER_TABLE}",
+        );
+    }
+
+    let image = read_crate_file("rune-image", "Cargo.toml");
+    assert!(
+        image.contains(NON_BROWSER_TABLE),
+        "crates/rune-image/Cargo.toml must enable Rust raster decoders on non-browser wasm32 targets",
+    );
+
+    let text = read_crate_file("rune-text", "Cargo.toml");
+    assert!(
+        text.contains(
+            r#"[target.'cfg(all(not(all(target_arch = "wasm32", target_os = "unknown")), not(target_os = "windows"), not(target_os = "macos")))'.dependencies]"#,
+        ),
+        "crates/rune-text/Cargo.toml must enable parley/complex-scripts on non-browser wasm32 targets",
+    );
+    assert!(
+        text.contains(BARE_NON_WASM_TABLE),
+        "crates/rune-text/Cargo.toml must keep fontique/system excluded across all wasm32 targets (including WASI)",
+    );
+
+    let psycho = read_crate_file("rune-psychoscript", "Cargo.toml");
+    assert!(
+        psycho.contains(BARE_NON_WASM_TABLE),
+        "crates/rune-psychoscript/Cargo.toml must keep notify excluded across all wasm32 targets",
+    );
+
+    for name in ["rune-paint", "rune-headless", "rune-notify"] {
+        let manifest = read_crate_file(name, "Cargo.toml");
+        assert!(
+            !manifest.contains(BARE_WASM_TABLE),
+            "crates/{name}/Cargo.toml must not declare bare {BARE_WASM_TABLE}",
+        );
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn phase2_browser_source_cfgs_do_not_conflate_wasm32_with_browser() {
+    assert_no_bare_wasm32_cfgs(
+        "rune-embed",
+        &["src/lib.rs", "src/events.rs", "src/host.rs"],
+    );
+
+    assert_no_bare_wasm32_cfgs(
+        "rune-image",
+        &[
+            "src/animated/mod.rs",
+            "src/animated/scan.rs",
+            "src/animated/web.rs",
+            "src/app_icon.rs",
+            "src/atlas.rs",
+            "src/atlas/upload.rs",
+            "src/avif/mod.rs",
+            "src/cache.rs",
+            "src/decode.rs",
+            "src/from_url.rs",
+            "src/header.rs",
+            "src/image.rs",
+            "src/jxl/mod.rs",
+            "src/limits.rs",
+            "src/mips.rs",
+            "src/pixels.rs",
+            "src/scaled.rs",
+            "src/shelf.rs",
+        ],
+    );
+
+    assert_no_bare_wasm32_cfgs(
+        "rune-media",
+        &[
+            "src/audio/clip/mod.rs",
+            "src/recorder/mod.rs",
+            "src/video/mod.rs",
+            "src/video/phases.rs",
+            "src/video/phases/model.rs",
+            "src/video/player.rs",
+            "src/video/web.rs",
+            "src/video/web/state.rs",
+        ],
+    );
+
+    // Native-surface browser `<video>` gates must target `target_os = "unknown"`, while
+    // single-threaded CompletionWorker / synchronous Building gates stay across all `wasm32`.
+    for rel in [
+        "src/native_surface/mod.rs",
+        "src/native_surface/hdr.rs",
+        "src/native_surface/pipeline.rs",
+        "src/native_surface/pipeline/external_texture.rs",
+        "src/native_surface/pipeline/imported.rs",
+        "src/native_surface/pipeline/importer.rs",
+    ] {
+        let src = read_crate_file("rune-media", rel);
+        for (idx, raw) in src.lines().enumerate() {
+            let line = raw.trim();
+            if line.starts_with("//") || !line.contains(r#"feature = "web-video""#) {
+                continue;
+            }
+            assert!(
+                line.contains(r#"target_os = "unknown""#),
+                "crates/rune-media/{rel}:{} must scope web-video cfg to target_os = \"unknown\": {line}",
+                idx + 1,
+            );
+        }
+    }
+
+    assert_no_bare_wasm32_cfgs(
+        "rune-text",
+        &[
+            "src/atlas/glyph_emit.rs",
+            "src/fonts.rs",
+            "src/fonts/collate.rs",
+            "src/fonts/default_fonts.rs",
+            "src/fonts/face_weights.rs",
+            "src/fonts/families.rs",
+            "src/fonts/full_faces.rs",
+            "src/icon/color.rs",
+            "src/layout/rich.rs",
+            "src/layout/shape_styles.rs",
+            "src/lib.rs",
+            "src/measure.rs",
+            "src/raster/bitmap.rs",
+            "src/raster/coretext_match.rs",
+            "src/raster/effects.rs",
+            "src/segmenter.rs",
+            "src/system/config.rs",
+            "src/system/fonts.rs",
+            "src/system/shared_fonts.rs",
+        ],
+    );
+
+    // `rune-psychoscript`: `Sources::from_dir` uses `std::fs`, which is available on WASI.
+    let sources = read_crate_file("rune-psychoscript", "src/sources.rs");
+    assert!(
+        sources.contains(
+            "#[cfg(not(all(target_arch = \"wasm32\", target_os = \"unknown\")))]\n    pub fn from_dir"
+        ) || sources.contains(
+            "#[cfg(not(all(target_arch = \"wasm32\", target_os = \"unknown\")))]\r\n    pub fn from_dir"
+        ),
+        "crates/rune-psychoscript/src/sources.rs must enable Sources::from_dir on non-browser wasm32 targets",
+    );
 }

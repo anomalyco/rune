@@ -189,7 +189,7 @@ pub(in crate::video) enum Event {
     /// is the frame's item time, for video.
     Follow { current: f64, stopped: bool, frame_time: Option<f64>, now: Instant },
     /// A browser media element reports its position after any in-flight DOM seek.
-    #[cfg(any(test, all(target_arch = "wasm32", feature = "web-video")))]
+    #[cfg(any(test, all(target_arch = "wasm32", target_os = "unknown", feature = "web-video")))]
     WebFollow { current: f64, ended: bool, now: Instant },
     /// The turn is over.
     Finish { now: Instant },

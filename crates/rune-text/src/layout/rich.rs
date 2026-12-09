@@ -453,7 +453,7 @@ impl TextSystem {
         align: Alignment,
     ) -> Rc<Layout<Ink>> {
         let keep = if spec.redacted { Keep::Secret } else { Keep::Owned };
-        let no_wrap = max_width.is_none() && !cfg!(target_arch = "wasm32");
+        let no_wrap = max_width.is_none() && !cfg!(all(target_arch = "wasm32", target_os = "unknown"));
         self.layout_input_mode(&TextInput { shape_key: None, ..*spec }, scale, max_width, align, keep, no_wrap, false, false)
     }
 

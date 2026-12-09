@@ -58,7 +58,7 @@ pub fn choose_emoji_family(family: Option<&str>) {
 /// The slot strings for `sans` and `mono`. Web has no system fonts to fall back on, so its
 /// slots end in the bundled faces.
 pub(crate) fn slots(sans: &str, mono: &str) -> (String, String) {
-    if cfg!(target_arch = "wasm32") {
+    if cfg!(all(target_arch = "wasm32", target_os = "unknown")) {
         (format!("{sans}, Inter"), format!("{mono}, IBM Plex Mono"))
     } else {
         (sans.to_owned(), mono.to_owned())

@@ -3,18 +3,18 @@
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, OnceLock, Weak};
-#[cfg(all(test, not(target_arch = "wasm32")))]
+#[cfg(all(test, not(all(target_arch = "wasm32", target_os = "unknown"))))]
 use std::sync::mpsc;
 
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
 use crate::decode::{INLINE_RGBA_PIXELS, Job, JobTarget, decode_later};
-#[cfg(target_arch = "wasm32")]
+#[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
 use crate::decode::{browser_decodes, decode_encoded_in_browser, wanted};
 use crate::decode::{hash_limits, icon_pixels, scaled_pixels};
 use crate::image::{Image, Input};
 use crate::pixels::Pixels;
 use crate::{DecodeFailure, ImageError, ImageId, ImageLimits, State, MAX_SIDE};
-#[cfg(target_arch = "wasm32")]
+#[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
 use crate::from_url;
 
 /// Why [`ImageCache::try_rgba_into`] rejected an RGBA buffer without modifying the target
@@ -62,7 +62,7 @@ const SWEEP_DIVISOR: usize = 8;
 pub(crate) struct CacheEntries {
     map: HashMap<ImageId, Weak<State>>,
     inserts_since_sweep: usize,
-    #[cfg(all(test, not(target_arch = "wasm32")))]
+    #[cfg(all(test, not(all(target_arch = "wasm32", target_os = "unknown"))))]
     sweeps: usize,
 }
 
@@ -71,7 +71,7 @@ impl CacheEntries {
         Self {
             map: HashMap::new(),
             inserts_since_sweep: 0,
-            #[cfg(all(test, not(target_arch = "wasm32")))]
+            #[cfg(all(test, not(all(target_arch = "wasm32", target_os = "unknown"))))]
             sweeps: 0,
         }
     }
@@ -80,17 +80,17 @@ impl CacheEntries {
         self.map.get(id)
     }
 
-    #[cfg(all(test, not(target_arch = "wasm32")))]
+    #[cfg(all(test, not(all(target_arch = "wasm32", target_os = "unknown"))))]
     pub(crate) fn len(&self) -> usize {
         self.map.len()
     }
 
-    #[cfg(all(test, not(target_arch = "wasm32")))]
+    #[cfg(all(test, not(all(target_arch = "wasm32", target_os = "unknown"))))]
     pub(crate) fn capacity(&self) -> usize {
         self.map.capacity()
     }
 
-    #[cfg(all(test, not(target_arch = "wasm32")))]
+    #[cfg(all(test, not(all(target_arch = "wasm32", target_os = "unknown"))))]
     pub(crate) fn sweeps(&self) -> usize {
         self.sweeps
     }
@@ -105,7 +105,7 @@ impl CacheEntries {
                 self.map.shrink_to(self.map.len().saturating_mul(2).max(MIN_SWEEP_INTERVAL));
             }
             self.inserts_since_sweep = 0;
-            #[cfg(all(test, not(target_arch = "wasm32")))]
+            #[cfg(all(test, not(all(target_arch = "wasm32", target_os = "unknown"))))]
             {
                 self.sweeps += 1;
             }
@@ -330,9 +330,9 @@ impl ImageCache {
         hash.update(path.as_os_str().as_encoded_bytes());
         hash.update(&[0]);
         hash.update(&px.to_le_bytes());
-        #[cfg(target_arch = "wasm32")]
+        #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
         let input = Input::Url(path.to_string_lossy().into_owned(), px);
-        #[cfg(not(target_arch = "wasm32"))]
+        #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
         let input = Input::File(path, px);
         self.request(*hash.finalize().as_bytes(), input)
     }
@@ -358,9 +358,9 @@ impl ImageCache {
         hash.update(path.as_os_str().as_encoded_bytes());
         hash.update(&[0]);
         hash.update(&max_px.to_le_bytes());
-        #[cfg(target_arch = "wasm32")]
+        #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
         let input = Input::UrlScaled(path.to_string_lossy().into_owned(), max_px, ImageLimits::new());
-        #[cfg(not(target_arch = "wasm32"))]
+        #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
         let input = Input::FileScaled(path, max_px, ImageLimits::new());
         self.request(*hash.finalize().as_bytes(), input)
     }
@@ -391,9 +391,9 @@ impl ImageCache {
         hash.update(&[0]);
         hash.update(&max_px.to_le_bytes());
         hash_limits(&mut hash, limits);
-        #[cfg(target_arch = "wasm32")]
+        #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
         let input = Input::UrlScaled(path.to_string_lossy().into_owned(), max_px, limits);
-        #[cfg(not(target_arch = "wasm32"))]
+        #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
         let input = Input::FileScaled(path, max_px, limits);
         self.request(*hash.finalize().as_bytes(), input)
     }
@@ -485,7 +485,7 @@ impl ImageCache {
             return Ok(());
         }
         let ticket = target.advance_ticket();
-        #[cfg(not(target_arch = "wasm32"))]
+        #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
         {
             let input = Input::Rgba(width, height, bytes);
             if u64::from(width) * u64::from(height) <= INLINE_RGBA_PIXELS {
@@ -504,7 +504,7 @@ impl ImageCache {
                 return Err(RgbaError::WorkerStopped);
             }
         }
-        #[cfg(target_arch = "wasm32")]
+        #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
         {
             let weak = target.downgrade();
             let wake = self.waker.clone();
@@ -522,7 +522,7 @@ impl ImageCache {
 
     /// Queues an `rgba_into` mip build behind a test gate so tests can force out-of-order
     /// completion deterministically without sleeps.
-    #[cfg(all(test, not(target_arch = "wasm32")))]
+    #[cfg(all(test, not(all(target_arch = "wasm32", target_os = "unknown"))))]
     pub(crate) fn rgba_into_gated(
         &self,
         target: &Pixels,
@@ -567,7 +567,7 @@ impl ImageCache {
         // microseconds, less than handing it to a decoder, and the view that asked for it draws it
         // in the same frame rather than a placeholder first. Decode and finish outside `entries`
         // so the cache lock is never held during mip generation, `Image::finish`, or waking.
-        #[cfg(not(target_arch = "wasm32"))]
+        #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
         if let Input::Rgba(w, h, _) = &input
             && u64::from(*w) * u64::from(*h) <= INLINE_RGBA_PIXELS
         {
@@ -587,20 +587,20 @@ impl ImageCache {
         }
         let url: Option<Arc<str>> = match &input {
             Input::Url(url, _) => Some(url.as_str().into()),
-            #[cfg(target_arch = "wasm32")]
+            #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
             Input::UrlScaled(url, _, _) => Some(url.as_str().into()),
-            #[cfg(not(target_arch = "wasm32"))]
+            #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
             Input::File(path, _) | Input::FileScaled(path, _, _) => Some(path.to_string_lossy().into()),
             _ => None,
         };
         let image = Image::new(Arc::new(State { id, pixels: Pixels::from_url(url, srcset), decoded: OnceLock::new() }));
         entries.insert(id, Arc::downgrade(image.state()));
         drop(entries);
-        #[cfg(not(target_arch = "wasm32"))]
+        #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
         if !decode_later(Job { target: JobTarget::Image(Arc::downgrade(image.state())), input, waker: self.waker.clone() }) {
             image.state().decoded.set(Err(DecodeFailure::from(ImageError("image worker stopped".into())))).ok();
         }
-        #[cfg(target_arch = "wasm32")]
+        #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
         {
             // The task holds the image weakly, so a request dropped before it runs (a view's
             // guess, replaced in the same frame once layout knows the size) fetches nothing,
@@ -661,6 +661,6 @@ impl ImageCache {
     }
 }
 
-#[cfg(all(test, not(target_arch = "wasm32")))]
+#[cfg(all(test, not(all(target_arch = "wasm32", target_os = "unknown"))))]
 #[path = "cache_tests.rs"]
 mod tests;

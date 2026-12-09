@@ -499,7 +499,7 @@ pub(super) enum TrackMode {
 }
 
 impl TrackMode {
-    #[cfg_attr(not(all(target_arch = "wasm32", feature = "web-video")), allow(dead_code))]
+    #[cfg_attr(not(all(target_arch = "wasm32", target_os = "unknown", feature = "web-video")), allow(dead_code))]
     pub(super) fn as_str(self) -> &'static str {
         match self {
             Self::Disabled => "disabled",

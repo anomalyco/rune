@@ -21,7 +21,7 @@ struct CachedImport {
     /// True while direct [`SurfaceImporter::import`] calls are keeping this entry alive.
     direct: bool,
     // Once handed to a compositor, its pixels must stay intact if the caller keeps the frame.
-    #[cfg(all(target_arch = "wasm32", feature = "web-video"))]
+    #[cfg(all(target_arch = "wasm32", target_os = "unknown", feature = "web-video"))]
     exported: bool,
     /// `frame_gen` when direct [`SurfaceImporter::import`] last touched this entry.
     last_direct_gen: u64,
@@ -220,7 +220,7 @@ impl SurfaceImporter {
             #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
             { entry.revision = revision; }
             entry.direct = true;
-            #[cfg(all(target_arch = "wasm32", feature = "web-video"))]
+            #[cfg(all(target_arch = "wasm32", target_os = "unknown", feature = "web-video"))]
             { entry.exported = true; }
             entry.last_direct_gen = current_gen;
             let imported = entry.imported.clone();
@@ -238,7 +238,7 @@ impl SurfaceImporter {
                     #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
                     revision,
                     direct: true,
-                    #[cfg(all(target_arch = "wasm32", feature = "web-video"))]
+                    #[cfg(all(target_arch = "wasm32", target_os = "unknown", feature = "web-video"))]
                     exported: true,
                     last_direct_gen: current_gen,
                 });
@@ -274,7 +274,7 @@ impl SurfaceImporter {
         }
     }
 
-    #[cfg(any(not(target_arch = "wasm32"), feature = "web-video"))]
+    #[cfg(any(not(all(target_arch = "wasm32", target_os = "unknown")), feature = "web-video"))]
     pub(super) fn prepare_retain(&mut self, draws: &[SurfaceDraw]) {
         let current_gen = *self.frame_gen.get_mut();
         self.last_prune_gen = current_gen;
@@ -290,7 +290,7 @@ impl SurfaceImporter {
         });
     }
 
-    #[cfg(any(not(target_arch = "wasm32"), feature = "web-video"))]
+    #[cfg(any(not(all(target_arch = "wasm32", target_os = "unknown")), feature = "web-video"))]
     pub(super) fn import_for_draw(&mut self, queue: &wgpu::Queue, surface: &NativeSurface, frame: Arc<Frame>) -> Result<Option<Arc<Imported>>, String> {
         let key = surface.key();
         if let Some(entry) = self.cache.get(&key) && Arc::ptr_eq(&entry.imported.frame, &frame) {
@@ -308,7 +308,7 @@ impl SurfaceImporter {
                     #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
                     revision: surface.revision(),
                     direct,
-                    #[cfg(all(target_arch = "wasm32", feature = "web-video"))]
+                    #[cfg(all(target_arch = "wasm32", target_os = "unknown", feature = "web-video"))]
                     exported: false,
                     last_direct_gen,
                 });
@@ -330,7 +330,7 @@ impl SurfaceImporter {
         }
     }
 
-    #[cfg(any(not(target_arch = "wasm32"), feature = "web-video"))]
+    #[cfg(any(not(all(target_arch = "wasm32", target_os = "unknown")), feature = "web-video"))]
     pub(super) fn remove_for_draw(&mut self, key: usize) {
         #[cfg(all(not(target_arch = "wasm32"), any(target_os = "macos", target_os = "linux", target_os = "windows", test)))]
         self.deferred.cancel(key);
@@ -482,7 +482,7 @@ impl SurfaceImporter {
         drop(old);
     }
 
-    #[cfg(any(not(target_arch = "wasm32"), feature = "web-video"))]
+    #[cfg(any(not(all(target_arch = "wasm32", target_os = "unknown")), feature = "web-video"))]
     fn retain_cached(&mut self, mut keep: impl FnMut(usize, &mut CachedImport) -> bool) {
         #[cfg(target_os = "macos")]
         let macos = &mut self.macos;
@@ -543,7 +543,7 @@ impl SurfaceImporter {
         frame: Arc<Frame>,
         batch: bool,
     ) -> Result<ImportResult, String> {
-        #[cfg(not(any(target_os = "windows", target_os = "linux", all(target_arch = "wasm32", feature = "web-video"))))]
+        #[cfg(not(any(target_os = "windows", target_os = "linux", all(target_arch = "wasm32", target_os = "unknown", feature = "web-video"))))]
         let _ = surface;
         #[cfg(not(any(target_os = "windows", target_os = "linux")))]
         let _ = batch;
@@ -561,7 +561,7 @@ impl SurfaceImporter {
             }
             Source::Bytes(b) => match b.format {
                 Format::Bgra => {
-                    #[cfg(all(target_arch = "wasm32", feature = "web-video"))]
+                    #[cfg(all(target_arch = "wasm32", target_os = "unknown", feature = "web-video"))]
                     let a = {
                         // WebGL2 lacks GL_BGRA in texSubImage2D; swizzle into Rgba8Unorm so
                         // placeholders and ByteFrames work identically on WebGPU and WebGL2.
@@ -571,7 +571,7 @@ impl SurfaceImporter {
                         }
                         upload(device, queue, b.width, b.height, wgpu::TextureFormat::Rgba8Unorm, &rgba)
                     };
-                    #[cfg(not(all(target_arch = "wasm32", feature = "web-video")))]
+                    #[cfg(not(all(target_arch = "wasm32", target_os = "unknown", feature = "web-video")))]
                     let a = upload(device, queue, b.width, b.height, wgpu::TextureFormat::Bgra8Unorm, &b.planes[0]);
                     ([a.clone(), a], false, None)
                 }
@@ -596,7 +596,7 @@ impl SurfaceImporter {
                     ([a, c], false, None)
                 }
             },
-            #[cfg(all(target_arch = "wasm32", feature = "web-video"))]
+            #[cfg(all(target_arch = "wasm32", target_os = "unknown", feature = "web-video"))]
             Source::WebVideo(wv) => {
                 let video = wv.video();
                 if video.ready_state() < 2 {

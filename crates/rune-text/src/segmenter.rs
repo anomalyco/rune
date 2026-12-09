@@ -5,7 +5,7 @@
 
 #[cfg(all(target_os = "macos", not(feature = "segmenter-dictionaries")))]
 mod macos;
-#[cfg(target_arch = "wasm32")]
+#[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
 mod web;
 #[cfg(all(target_os = "windows", not(feature = "segmenter-dictionaries")))]
 mod win32;
@@ -32,7 +32,7 @@ pub fn first_frame_presented() {
 }
 
 /// Installs the browser's `Intl.Segmenter` word segmenter into Parley.
-#[cfg(target_arch = "wasm32")]
+#[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
 #[doc(hidden)]
 pub fn install() {
     web::install();
@@ -52,12 +52,12 @@ pub fn words(text: &str) -> Vec<usize> {
     {
         macos::words(text)
     }
-    #[cfg(target_arch = "wasm32")]
+    #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
     {
         web::words(text)
     }
     #[cfg(not(any(
-        target_arch = "wasm32",
+        all(target_arch = "wasm32", target_os = "unknown"),
         all(any(target_os = "windows", target_os = "macos"), not(feature = "segmenter-dictionaries")),
     )))]
     {

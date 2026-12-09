@@ -37,7 +37,7 @@ mod props;
 mod store;
 mod types;
 mod view;
-#[cfg(all(target_arch = "wasm32", feature = "wasm"))]
+#[cfg(all(target_arch = "wasm32", target_os = "unknown", feature = "wasm"))]
 mod wasm;
 
 #[cfg(test)]
@@ -51,7 +51,7 @@ pub use host::EmbedOptions;
 pub use host::EmbedState;
 pub use host::build_app;
 pub use host::embed_spec;
-#[cfg(target_arch = "wasm32")]
+#[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
 pub use host::mount_canvas;
 #[cfg(feature = "json")]
 pub use json::dispatch_ndjson_line;
@@ -88,5 +88,5 @@ pub use types::TextAlign;
 pub use types::TreeOp;
 pub use types::TreeSpec;
 pub use view::embed_view;
-#[cfg(all(target_arch = "wasm32", feature = "wasm"))]
+#[cfg(all(target_arch = "wasm32", target_os = "unknown", feature = "wasm"))]
 pub use wasm::JsEmbedHost;

@@ -3,7 +3,7 @@
 #![allow(unsafe_code)]
 
 use super::{Image, ImageCache, ImageError, Input};
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
 use super::{DecodeFailure, Decoded};
 #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
 use crate::mips::mip_chain;
@@ -67,7 +67,7 @@ pub fn app_icon_rgba(path: &std::path::Path, px: u32) -> Result<(u32, u32, Vec<u
     { let _ = path; Err(ImageError("app_icon is unsupported on this platform".into())) }
 }
 
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
 pub(crate) fn app_icon_decoded(
     path: &std::path::Path,
     nominal_px: u32,

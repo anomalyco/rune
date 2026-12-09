@@ -239,7 +239,7 @@ impl ImageLimits {
     ///
     /// Returns `None` when the effective pixel budget is zero, because `0` disables the limit in
     /// `rav1d`; callers must reject the decode before opening `rav1d`.
-    #[cfg_attr(not(any(test, all(feature = "avif", not(target_arch = "wasm32")))), allow(dead_code))]
+    #[cfg_attr(not(any(test, all(feature = "avif", not(all(target_arch = "wasm32", target_os = "unknown"))))), allow(dead_code))]
     pub(crate) const fn rav1d_frame_size_limit(self) -> Option<u32> {
         let px = self.effective_max_pixels();
         if px == 0 {
@@ -269,7 +269,7 @@ impl ImageLimits {
 
     /// Returns whether source dimensions `w × h` fit within `max_source_side` and
     /// `max_source_pixels`. Used by codecs that stream rows or DCT-scale during decode.
-    #[cfg_attr(all(target_arch = "wasm32", not(feature = "png")), allow(dead_code))]
+    #[cfg_attr(all(target_arch = "wasm32", target_os = "unknown", not(feature = "png")), allow(dead_code))]
     pub(crate) const fn source_fits_dimensions(self, w: u32, h: u32) -> bool {
         if w == 0 || h == 0 || w > self.max_source_side() || h > self.max_source_side() {
             return false;
@@ -279,7 +279,7 @@ impl ImageLimits {
 
     /// Returns whether source dimensions `w × h` at `bytes_per_pixel` fit within
     /// `max_source_side`, `max_source_pixels`, and `max_source_alloc`.
-    #[cfg_attr(all(target_arch = "wasm32", not(feature = "png")), allow(dead_code))]
+    #[cfg_attr(all(target_arch = "wasm32", target_os = "unknown", not(feature = "png")), allow(dead_code))]
     pub(crate) const fn source_fits_alloc(self, w: u32, h: u32, bytes_per_pixel: u64) -> bool {
         if !self.source_fits_dimensions(w, h) {
             return false;
@@ -308,7 +308,7 @@ impl ImageLimits {
     /// Promotes source side and pixel limits for web header preflight on scaled loads, where the
     /// browser resizes during `createImageBitmap` without returning a full-size RGBA buffer to
     /// WASM. Output dimensions are still validated against `self.fits(nw, nh, 4)`.
-    #[cfg_attr(not(any(test, target_arch = "wasm32")), allow(dead_code))]
+    #[cfg_attr(not(any(test, all(target_arch = "wasm32", target_os = "unknown"))), allow(dead_code))]
     pub(crate) const fn for_web_scaled_preflight(self) -> Self {
         Self {
             max_side: self.max_source_side(),

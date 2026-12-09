@@ -33,7 +33,7 @@ blake3 = { workspace = true }
 resvg = { workspace = true, optional = true }
 rune-core = { workspace = true }
 
-[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+[target.'cfg(not(all(target_arch = "wasm32", target_os = "unknown")))'.dependencies]
 avif-parse = { version = "2.1", optional = true }
 libc = { workspace = true, optional = true }
 rav1d = { version = "1.1", default-features = false, features = ["bitdepth_8", "bitdepth_16"], optional = true }
@@ -55,7 +55,7 @@ png = { workspace = true }
 [target.'cfg(target_os = "windows")'.dependencies]
 windows-sys = { workspace = true, features = ["Win32_Foundation", "Win32_Graphics_Gdi", "Win32_UI_WindowsAndMessaging"] }
 
-[target.'cfg(target_arch = "wasm32")'.dependencies]
+[target.'cfg(all(target_arch = "wasm32", target_os = "unknown"))'.dependencies]
 js-sys = { workspace = true }
 # Optional on wasm32 (enabled by the default-on `png` feature); off, PNG and ICNS bytes decode
 # through the browser's `createImageBitmap` instead.
