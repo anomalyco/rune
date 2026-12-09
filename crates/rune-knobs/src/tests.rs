@@ -89,7 +89,6 @@ fn keep_marks_what_differs_and_revert_goes_back_undoably() {
 
 #[test]
 fn clamp_handles_inverted_bounds_nan_bounds_and_nan_values() {
-    // Valid continuous and stepped knobs preserve existing clamping and snapping.
     let mut k = Knobs::default();
     k.set(&A, -5.0);
     assert_eq!(k.get(&A), 0.0);
@@ -98,7 +97,6 @@ fn clamp_handles_inverted_bounds_nan_bounds_and_nan_values() {
     k.set(&B, 0.3);
     assert_eq!(k.get(&B), 0.5);
 
-    // Inverted bounds (min > max) treat the range as empty at min, with or without step.
     const INV: Knob = Knob::new("Inv", 10.0, 2.0, 5.0);
     const INV_STEP: Knob = Knob::new("InvStep", 10.0, 2.0, 5.0).step(1.0);
     const INV_GROUP: Group = Group::new("InvG", "g", &[INV, INV_STEP]);
@@ -111,7 +109,6 @@ fn clamp_handles_inverted_bounds_nan_bounds_and_nan_values() {
     k.random(&INV_GROUP);
     assert_eq!((k.get(&INV), k.get(&INV_STEP)), (10.0, 10.0));
 
-    // NaN values on valid ranges clamp to min without panicking or leaking NaN.
     k.set(&A, f32::NAN);
     assert_eq!(k.get(&A), 0.0);
     k.set(&B, f32::NAN);
@@ -119,7 +116,6 @@ fn clamp_handles_inverted_bounds_nan_bounds_and_nan_values() {
     const NAN_DEFAULT: Knob = Knob::new("NanDefault", 2.0, 8.0, f32::NAN);
     assert_eq!(k.get(&NAN_DEFAULT), 2.0);
 
-    // NaN in either or both bounds never panics.
     const NAN_MAX: Knob = Knob::new("NanMax", 3.0, f32::NAN, 5.0).step(0.5);
     const NAN_MIN: Knob = Knob::new("NanMin", f32::NAN, 7.0, 5.0).step(0.5);
     const BOTH_NAN: Knob = Knob::new("BothNan", f32::NAN, f32::NAN, 4.0);
@@ -134,7 +130,6 @@ fn clamp_handles_inverted_bounds_nan_bounds_and_nan_values() {
         assert!(k.get(knob).is_finite(), "{} must stay finite", knob.name);
     }
 
-    // Non-finite step or infinite bounds with a step do not panic or turn finite values into NaN.
     const INF_STEP: Knob = Knob::new("InfStep", 0.0, 10.0, 5.0).step(f32::INFINITY);
     const NAN_STEP: Knob = Knob::new("NanStep", 0.0, 10.0, 5.0).step(f32::NAN);
     const INF_BOUNDS: Knob = Knob::new("InfBounds", f32::NEG_INFINITY, f32::INFINITY, 5.0).step(1.0);
@@ -142,4 +137,63 @@ fn clamp_handles_inverted_bounds_nan_bounds_and_nan_values() {
     k.set(&NAN_STEP, 6.0);
     k.set(&INF_BOUNDS, 6.0);
     assert_eq!((k.get(&INF_STEP), k.get(&NAN_STEP), k.get(&INF_BOUNDS)), (6.0, 6.0, 6.0));
+}
+
+#[test]
+fn keybind_uses_ctrl_alt_cmd_k_on_mac_and_ctrl_alt_shift_k_elsewhere() {
+    use rune::{Key, KeyEvent, KeyPlatform, Mods};
+
+    let kb = keybind();
+    assert_eq!(kb.label_on(KeyPlatform::Mac), "⌃⌥⌘K");
+    assert_eq!(kb.label_on(KeyPlatform::Windows), "Ctrl+Alt+Shift+K");
+    assert_eq!(kb.label_on(KeyPlatform::Linux), "Ctrl+Alt+Shift+K");
+
+    let mac_chord = KeyEvent {
+        key: Key::Command('k'),
+        mods: Mods { ctrl: true, alt: true, logo: true, ..Mods::default() },
+    };
+    let old_cmd_shift_k = KeyEvent {
+        key: Key::Command('k'),
+        mods: Mods { shift: true, logo: true, ..Mods::default() },
+    };
+    let win_chord = KeyEvent {
+        key: Key::Command('k'),
+        mods: Mods { ctrl: true, alt: true, shift: true, ..Mods::default() },
+    };
+    let altgr_k = KeyEvent {
+        key: Key::Command('k'),
+        mods: Mods { ctrl: true, alt: true, ..Mods::default() },
+    };
+
+    assert!(kb.matches_on(&mac_chord, KeyPlatform::Mac));
+    assert!(!kb.matches_on(&old_cmd_shift_k, KeyPlatform::Mac));
+    assert!(!kb.matches_on(&altgr_k, KeyPlatform::Mac));
+    assert!(kb.matches_on(&win_chord, KeyPlatform::Windows));
+    assert!(kb.matches_on(&win_chord, KeyPlatform::Linux));
+    assert!(!kb.matches_on(&altgr_k, KeyPlatform::Windows));
+    assert!(!kb.matches_on(&altgr_k, KeyPlatform::Linux));
+
+    let mut k = Knobs::default();
+    assert!(!key(&mut k, &old_cmd_shift_k), "⌘⇧K no longer toggles knobs");
+    let here = if KeyPlatform::current() == KeyPlatform::Mac { mac_chord } else { win_chord };
+    assert!(key(&mut k, &here));
+    assert!(k.open);
+
+    const GS: &[Group] = &[G];
+    k.open_groups(GS);
+    assert!(k.menu_open());
+    let esc = KeyEvent { key: Key::Escape, mods: Mods::default() };
+    assert!(key(&mut k, &esc), "first Esc closes the open popover menu");
+    assert!(k.open && !k.menu_open());
+    assert!(key(&mut k, &esc), "second Esc closes the panel");
+    assert!(!k.open);
+}
+
+#[test]
+fn light_and_dark_styles_keep_hover_distinct_from_wells_and_cards() {
+    for st in [Style::dark(), Style::light()] {
+        assert_ne!(st.fill_hover, st.inset);
+        assert_ne!(st.fill_hover, st.fill);
+        assert_ne!(st.fill_selected, st.fill_hover);
+    }
 }

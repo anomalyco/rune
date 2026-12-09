@@ -2,20 +2,21 @@
 
 Live tuning values for Rune apps. A `Knob` is a named number (a slider, or a choice between
 labels) with a range and a default; knobs live in `Group`s, each tied to the key of the element
-it tunes. ⌘⇧K opens a panel that tunes them while the app runs:
+it tunes. ⌃⌥⌘K (`Ctrl+Alt+Shift+K` on Windows and Linux) opens a panel that tunes them while the
+app runs:
 
 - **Side panel** (`side`): slides in down the window's right edge and pushes the page over. Its
   groups list in one scroll as a folding tree of pages and their parts, with sticky headers and a
   dot on the parts on screen; typing filters. Its left edge drags to resize it.
-- **Floating panel** (`layer`): floats over the window with a tab per group.
+- **Floating panel** (`layer`): floats over the window with a searchable group and knob picker.
 - **Rows** (`inline`, `actions`): the same rows for an app's own layout, a storybook's column
-  say. Choices lay out as a segmented control, a grid when they don't fit, or a ‹ › stepper over
-  the whole list past ten options.
+  say. Compact choices lay out as a segmented control on one row; choices with more options or
+  wider labels open an out-of-flow dropdown menu with no layout shift.
 
 Each group has Random, Reset, Undo, Copy (`name = value` lines) and presets, declared in code or
-saved from the panel. Hovering a group's header outlines its part of the window, and the target
-button picks a part by pointing at it. With the panel focused, ↑/↓ pick a row, ←/→ fold, open or
-step it (⇧ for 10×), and Esc closes.
+saved from the panel. Hovering a group row or header outlines its part of the window, and the
+target button picks a part by pointing at it. With the panel focused, ↑/↓ pick a row, ←/→ fold,
+open or step it (⇧ for 10×), `/` filters groups and knobs, and Esc closes.
 
 The panel is a dev tool. Without the `panel` feature, `side` returns the page alone, `layer`
 draws nothing, `key` takes nothing and `Knobs::get` returns each knob's default, so a shipped
@@ -47,7 +48,7 @@ fn view(s: &State, _: &mut Cx<State>) -> El {
 }
 
 fn on_key(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
-    let taken = rune_knobs::key(&mut s.knobs, ev); // ⌘⇧K, and Esc while open
+    let taken = rune_knobs::key(&mut s.knobs, ev); // ⌃⌥⌘K, and Esc while open
     if taken { tx.motion(s.knobs.slide()) } // the page slides over with the panel
     taken
 }
@@ -68,9 +69,10 @@ Story::new("Cards/Card", Card::default, card_view)
 ```
 
 `inline` fills its parent's width (the column's 240 pt or more), and its rows lay out from the
-width they get: a slider's track grows with the column, and a choice sits beside its label or
-under it as the room allows. The floating panel keeps its own 300 pt. `Style::light()` is the
-light look. `examples/knobs` has this story (`-- --playground Knobs`).
+width they get: a slider's track grows with the column, and a choice renders as a segmented
+control when it fits beside its label or a compact dropdown trigger otherwise. The floating panel
+keeps its own 300 pt. `Style::light()` is the light look. `examples/knobs` has this story
+(`-- --playground Knobs`).
 
 `Playground::side(scene, view)` does the same for one of the app's scenes, against a scene's
 fresh copy of the app state.

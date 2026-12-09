@@ -1,13 +1,17 @@
-//! ⌘⇧K as a side panel down the window's right edge: it slides in on [`Knobs::slide`] and pushes the
-//! page over, its left edge drags to resize it, and its groups are listed in one scroll (see
+//! ⌃⌥⌘K as a side panel down the window's right edge: it slides in on [`Knobs::slide`] and pushes
+//! the page over, its left edge drags to resize it, and its groups are listed in one scroll (see
 //! [`crate::tree`] for what's listed and folded, [`crate::side_list`] for how). The group last
 //! used is the panel's: its name heads the panel, over its presets, and Random and Reset act
 //! on it. Under the list, a line says what the hovered or keyboard's knob does.
 
 use std::collections::BTreeSet;
 
-use rune::{Cursor, Drag, El, Phase, ScrollSpec, Spring, SpringPair, TextStyle, Transition, Tx, col, edit_access, el, row, spacer, text, text_input};
+use rune::{
+    Cursor, Curve, Drag, El, Phase, ScrollSpec, Spring, SpringPair, TextStyle, Transition, Tx, col,
+    edit_access, el, row, spacer, text, text_input,
+};
 
+use crate::menu::overlays;
 use crate::rows::{Ctx, LABEL, PAD, VALUE, presets};
 use crate::side_list::{list, tabs};
 use crate::tree::{Did, Node, Plan, plan};
@@ -68,11 +72,26 @@ pub fn side<S: 'static>(page: El, k: &Knobs, groups: &'static [Group], st: Style
             }
         })
         .on_double_press(move |s: &mut S| lens(s).width = 0.0);
-    let mut bx = el().key("knobs-side").w(if k.open { w } else { 0.0 }).h_full().clip_soft(0.0).motion(slide).children(panel);
+    let mut bx = el()
+        .key("knobs-side")
+        .w(if k.open { w } else { 0.0 })
+        .h_full()
+        .clip_soft(0.0)
+        .hover_motion_within(Curve::Instant, Curve::Instant)
+        .motion(slide)
+        .children(panel);
     if k.open {
         bx = bx.child(edge);
     }
-    row().key("knobs-frame").w_full().h_full().min_h(0.0).child(host).child(bx)
+    let menus = if k.open { overlays(k, groups, st, lens, true, true) } else { Vec::new() };
+    row()
+        .key("knobs-frame")
+        .w_full()
+        .h_full()
+        .min_h(0.0)
+        .child(host)
+        .child(bx)
+        .children(menus)
 }
 
 /// The groups whose part of the window shows now: their region is laid out and overlaps the
@@ -119,6 +138,16 @@ fn panel<S: 'static>(k: &Knobs, groups: &'static [Group], st: Style, lens: fn(&m
             let k = lens(s);
             if !k.open {
                 return false;
+            }
+            if k.menu_open() {
+                let out = k.menu_key(groups, ev);
+                if out.handled {
+                    tx.instant();
+                    if let Some(target) = out.scroll_to {
+                        tx.scroll_into_view(target);
+                    }
+                    return true;
+                }
             }
             let did = k.tree_key(groups, &keys, ev);
             took(k, did, groups, tx)

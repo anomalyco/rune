@@ -9,8 +9,9 @@ struct T {
 }
 const L: Knob = Knob::new("Left size", 0.0, 10.0, 5.0).label("Left column size");
 const C: Knob = Knob::choice("Style", &["One", "Two", "Three"], 0).hints(&["The first", "The second", ""]);
+const MANY_C: Knob = Knob::choice("Question glyph", &["Disc", "? disc", "? mark", "? square", "? ring", "Bang"], 1);
 const R: Knob = Knob::new("Right pad", 0.0, 40.0, 20.0);
-const GROUPS: &[Group] = &[Group::new("Left", "left", &[L, C]), Group::new("Right", "right", &[R])];
+const GROUPS: &[Group] = &[Group::new("Left", "left", &[L, C, MANY_C]), Group::new("Right", "right", &[R])];
 
 fn view(s: &T, _: &mut Cx<T>) -> El {
     let page = row().key("cols").w_full().h_full().child(col().key("left").w(300.0).h_full()).child(col().key("right").grow(1.0).h_full());
@@ -119,15 +120,27 @@ fn the_edge_drags_to_resize() {
 }
 
 #[test]
-fn choices_fit_the_width() {
+fn choices_choose_segmented_when_compact_and_dropdown_when_many_or_narrow() {
     const FEW: Knob = Knob::choice("Edge", &["Fade", "Line", "Tint"], 0);
+    const FOUR_WIDE: Knob = Knob::choice("Table surface", &["Flat", "Console v2", "Tonal tray", "Hairline"], 0);
     const SIX: Knob = Knob::choice("Question glyph", &["Disc", "? disc", "? mark", "? square", "? ring", "Bang"], 0);
     const MANY: Knob = Knob::choice("Theme picker style", &["a", "b", "c", "d", "e", "f", "g", "h", "i", "j", "k", "l"], 0);
-    assert_eq!(shape(&FEW, 316.0, false), Shape::Inline);
-    // Six options come out as two even rows of three, not four and two.
-    assert_eq!(shape(&SIX, 316.0, false), Shape::Grid { cols: 3 });
-    assert_eq!(shape(&SIX, 600.0, false), Shape::Inline);
-    assert!(matches!(shape(&MANY, 316.0, false), Shape::Long { .. }));
+    assert_eq!(shape(&FEW, 316.0, false), Shape::Segmented);
+    assert_eq!(shape(&FEW, 180.0, false), Shape::Dropdown);
+    assert_eq!(shape(&FOUR_WIDE, 280.0, false), Shape::Dropdown);
+    assert_eq!(shape(&SIX, 316.0, false), Shape::Dropdown);
+    assert_eq!(shape(&SIX, 600.0, false), Shape::Dropdown);
+    assert_eq!(shape(&MANY, 316.0, false), Shape::Dropdown);
+}
+
+#[test]
+fn side_panel_mounts_multi_choice_dropdown_above_clipped_drawer() {
+    let mut rt = open_left();
+    click(&mut rt, "knobs-choice-0-2");
+    assert!(rt.find("knobs-choice-menu").is_some());
+    click(&mut rt, "knobs-opt-4");
+    assert_eq!(rt.state.knobs.get(&MANY_C), 4.0);
+    assert!(rt.find("knobs-choice-menu").is_none());
 }
 
 #[test]
@@ -230,7 +243,6 @@ fn a_hovered_group_header_offers_random_and_reset() {
 #[test]
 fn clicking_a_choice_row_puts_the_arrows_on_its_options() {
     let mut rt = open_left();
-    // Put the keyboard elsewhere first, on the slider above.
     let r = rect(&rt, "knobs-sec-0/head");
     click(&mut rt, "knobs-sec-0/head");
     click(&mut rt, "knobs-sec-0/head");
@@ -279,8 +291,6 @@ fn closing_panel_keeps_its_full_width_while_side_box_slides_shut() {
         rt.frame(1.0 / 60.0);
         let (side_box, _) = rt.presented("knobs-side").expect("knobs-side");
         if let Some((panel, _)) = rt.presented("knobs-panel") {
-            // knobs-panel is absolute-positioned inside knobs-side: it keeps its full width
-            // while knobs-side clips and slides shut.
             assert!((panel[2] - crate::SIDE_W).abs() < 0.5, "f={f}: knobs-panel width changed to {}", panel[2]);
             if side_box[2] < crate::SIDE_W - 10.0 && side_box[2] > 10.0 {
                 saw_sliding = true;
