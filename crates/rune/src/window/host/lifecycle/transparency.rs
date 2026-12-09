@@ -511,7 +511,7 @@ impl Host {
         self.files = FileDrop::default();
         if let Some(w) = &mut self.win {
             w.apply_pointer_lock_core(self.app.rt_mut(), false);
-            w.apply_cursor_core(self.app.rt(), false);
+            w.reset_cursor_core(self.app.rt());
         }
         self.mods = ModifiersState::empty();
         if let Some(w) = &self.win {

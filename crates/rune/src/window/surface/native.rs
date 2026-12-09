@@ -26,6 +26,8 @@ pub(in crate::window) struct Native {
     /// Hosted `El::native_view` containers above the Metal layer.
     pub(in crate::window) native_views: crate::native_view::macos::NativeViews,
     pub(in crate::window) help: crate::platform::macos::help::NativeHelp,
+    /// Tracks whether a macOS cursor sync was deferred during `-[NSWindow inLiveResize]`.
+    pub(in crate::window) cursor_sync: crate::window::chrome::platform_sync::MacosCursorSync,
     /// Redraws on full screen changes.
     pub(in crate::window) full_screen: crate::window::chrome::mac::FullScreenWatch,
     /// Coalesced observer for screen-parameter and window-screen EDR headroom shifts.

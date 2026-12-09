@@ -133,8 +133,9 @@ pub(crate) fn resolve_ns_cursor(cursor: Cursor) -> Option<Retained<NSObject>> {
             M::OpenHand => msg_send![class, openHandCursor],
             M::ClosedHand => msg_send![class, closedHandCursor],
             M::NotAllowed => msg_send![class, operationNotAllowedCursor],
-            M::ResizeLeftRight => msg_send![class, resizeLeftRightCursor],
-            M::ResizeUpDown => msg_send![class, resizeUpDownCursor],
+            // Public from macOS 15; before that fall back to the legacy selectors winit uses.
+            M::ResizeLeftRight => named(class, &[objc2::sel!(columnResizeCursor), objc2::sel!(resizeLeftRightCursor)]),
+            M::ResizeUpDown => named(class, &[objc2::sel!(rowResizeCursor), objc2::sel!(resizeUpDownCursor)]),
             // Public from macOS 15; before that fall back to the legacy/private selectors winit uses.
             M::ResizeEw => frame_resize(class, FRAME_RESIZE_LEFT, &[objc2::sel!(resizeLeftRightCursor)]),
             M::ResizeNs => frame_resize(class, FRAME_RESIZE_TOP, &[objc2::sel!(resizeUpDownCursor)]),
@@ -219,7 +220,10 @@ unsafe fn named(class: &objc2::runtime::AnyClass, selectors: &[objc2::runtime::S
         // SAFETY: the caller's; `respondsToSelector:` guards the send.
         unsafe {
             let responds: bool = msg_send![class, respondsToSelector: sel];
-            if responds { return msg_send![class, performSelector: sel]; }
+            if responds {
+                let cursor: Option<Retained<NSObject>> = msg_send![class, performSelector: sel];
+                if cursor.is_some() { return cursor; }
+            }
         }
     }
     // SAFETY: as above.

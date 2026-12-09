@@ -81,6 +81,12 @@ impl OsCursor {
         (cfg!(target_os = "macos") && holds_image(self.applied)).then(|| now + REASSERT)
     }
 
+    /// Whether a macOS image cursor currently owns the pointer.
+    #[cfg(target_os = "macos")]
+    pub(crate) fn holds_image_cursor(&self) -> bool {
+        holds_image(self.applied)
+    }
+
     /// Sets the image cursor again, if one holds the pointer.
     pub(crate) fn reassert(&self) {
         #[cfg(target_os = "macos")]
@@ -124,7 +130,14 @@ mod clear {
             let source = CustomCursor::from_rgba(vec![0u8; 4], 1, 1, 0, 0).expect("a 1x1 cursor image is valid");
             event_loop.create_custom_cursor(source)
         }).clone());
-        for window in waiting.iter().filter_map(Weak::upgrade) { window.set_cursor(clear.clone()); }
+        for window in waiting.iter().filter_map(Weak::upgrade) {
+            #[cfg(target_os = "macos")]
+            if crate::platform::macos::in_live_resize(&window) {
+                PENDING.with(|p| p.borrow_mut().push(Arc::downgrade(&window)));
+                continue;
+            }
+            window.set_cursor(clear.clone());
+        }
     }
 }
 

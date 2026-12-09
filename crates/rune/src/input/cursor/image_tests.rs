@@ -211,6 +211,38 @@ fn the_windows_pictures_decode_with_their_hot_spots() {
 
 #[cfg(target_os = "macos")]
 #[test]
+fn macos_column_and_row_resize_cursors_resolve_distinct_nscursors() {
+    crate::testing::on_main();
+}
+
+/// `+[NSCursor arrowCursor]` returns `nil` on macOS until `NSApplication.sharedApplication` is
+/// initialized on the main thread; `on_main` runs this body there.
+#[cfg(target_os = "macos")]
+#[allow(unsafe_code)]
+fn macos_column_and_row_resize_cursors_resolve_distinct_nscursors_on_main(
+    mtm: objc2::MainThreadMarker,
+) {
+    use objc2::msg_send;
+    let _app = objc2_app_kit::NSApplication::sharedApplication(mtm);
+    let kinds = [Cursor::Default, Cursor::ResizeColumn, Cursor::ResizeRow];
+    let resolved: Vec<_> = kinds
+        .iter()
+        .map(|&cursor| {
+            (cursor, crate::platform::macos::cursor::resolve_ns_cursor(cursor)
+                .unwrap_or_else(|| panic!("{cursor:?} must resolve an NSCursor")))
+        })
+        .collect();
+    for (i, (a_kind, a)) in resolved.iter().enumerate() {
+        for (b_kind, b) in &resolved[i + 1..] {
+            // SAFETY: comparing retained NSCursor objects via NSObject's isEqual:.
+            let equal: bool = unsafe { msg_send![&**a, isEqual: &**b] };
+            assert!(!equal, "{a_kind:?} and {b_kind:?} must resolve to distinct NSCursors");
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+#[test]
 fn macos_wait_and_all_scroll_cursors_resolve_nscursors() {
     for cursor in [Cursor::Wait, Cursor::AllScroll] {
         assert!(
@@ -218,4 +250,9 @@ fn macos_wait_and_all_scroll_cursors_resolve_nscursors() {
             "{cursor:?} must resolve an NSCursor",
         );
     }
+}
+
+#[cfg(target_os = "macos")]
+crate::testing::register_main_thread_tests! {
+    macos_column_and_row_resize_cursors_resolve_distinct_nscursors => macos_column_and_row_resize_cursors_resolve_distinct_nscursors_on_main,
 }

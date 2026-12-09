@@ -262,6 +262,7 @@ mod live {
                 materials,
                 native_views,
                 help: Default::default(),
+                cursor_sync: Default::default(),
                 full_screen,
                 edr_observer: None,
                 fn_key,

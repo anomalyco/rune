@@ -13,9 +13,7 @@ pub(in crate::window) fn sync_platform_core(l: &mut Win, rt: &mut RuntimeCore, s
     #[cfg(target_os = "macos")]
     let in_live_resize = crate::platform::macos::in_live_resize(&l.window);
     #[cfg(target_os = "macos")]
-    if !should_skip_macos_cursor_sync(in_live_resize) {
-        l.apply_cursor_core(rt, focused);
-    }
+    l.apply_cursor_core_for_live_resize(rt, focused, in_live_resize);
     #[cfg(not(target_os = "macos"))]
     l.apply_cursor_core(rt, focused);
     #[cfg(target_os = "macos")]
@@ -84,16 +82,87 @@ pub(in crate::window) fn sync_platform_core(l: &mut Win, rt: &mut RuntimeCore, s
     if !ime_waits { host_events::sync_ime(&l.window, rt, ime, focused); }
 }
 
-/// Whether macOS AppKit cursor syncing should be skipped for this frame.
+/// Whether macOS AppKit cursor syncing should be skipped while live resize is active.
 ///
-/// During an active AppKit live window resize (`-[NSWindow inLiveResize]`), synchronous resize
-/// frames must not call `invalidateCursorRectsForView:` mid-drag or they can clobber AppKit's
+/// During an active AppKit live window resize (`-[NSWindow inLiveResize]`), cursor syncs from
+/// synchronous resize frames, `Host::shell_with_native_dialogs`, pointer moves, window-event
+/// hooks, focus transitions, and image-cursor reassert timers must not call
+/// `invalidateCursorRectsForView:` or `-[NSCursor set]` mid-drag, or they can clobber AppKit's
 /// active outer-edge resize cursor. Skipping leaves `OsCursor`'s last-applied state untouched so
-/// the next regular frame or pointer event after `windowDidEndLiveResize:` applies any pending
-/// cursor change cleanly.
+/// the post-resize flush (or next frame / pointer event) applies any pending cursor change cleanly.
 #[cfg(any(test, target_os = "macos"))]
 pub(super) const fn should_skip_macos_cursor_sync(in_live_resize: bool) -> bool {
     in_live_resize
+}
+
+/// Tracks whether a macOS cursor sync or image-cursor reassert was skipped while
+/// `-[NSWindow inLiveResize]` was active, so `Host::about_to_wait_in_turn` flushes the cursor
+/// once live resize ends even when the window is idle and the pointer has not moved.
+#[cfg(any(test, target_os = "macos"))]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(in crate::window) enum MacosCursorSync {
+    #[default]
+    Synced,
+    Deferred,
+}
+
+/// Outcome of evaluating [`MacosCursorSync`] against the current live-resize flag.
+#[cfg(any(test, target_os = "macos"))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum CursorSyncAction {
+    Apply,
+    Defer,
+}
+
+#[cfg(any(test, target_os = "macos"))]
+impl MacosCursorSync {
+    /// Whether at least one cursor sync or reassert was skipped during live resize and has not
+    /// yet been flushed after resize ended.
+    pub(super) const fn is_deferred(self) -> bool {
+        matches!(self, Self::Deferred)
+    }
+
+    /// Evaluates a cursor-sync request (`sync_platform_core`, `shell_with_native_dialogs`,
+    /// pointer move, window-event hook, or focus change).
+    pub(super) fn on_sync(&mut self, in_live_resize: bool) -> CursorSyncAction {
+        if should_skip_macos_cursor_sync(in_live_resize) {
+            *self = Self::Deferred;
+            CursorSyncAction::Defer
+        } else {
+            *self = Self::Synced;
+            CursorSyncAction::Apply
+        }
+    }
+
+    /// Evaluates a timer-driven image-cursor reassert. Never clears a pending `Deferred` state
+    /// on its own so a stale pre-resize image cursor is not reasserted before the full
+    /// post-resize cursor sync resolves `rt.cursor()`.
+    pub(super) fn on_reassert(&mut self, in_live_resize: bool) -> CursorSyncAction {
+        if should_skip_macos_cursor_sync(in_live_resize) {
+            *self = Self::Deferred;
+            CursorSyncAction::Defer
+        } else if self.is_deferred() {
+            CursorSyncAction::Defer
+        } else {
+            CursorSyncAction::Apply
+        }
+    }
+
+    /// Consumes a deferred sync once AppKit has exited live resize (called from
+    /// `Host::about_to_wait_in_turn`).
+    pub(super) fn on_post_resize_poll(&mut self, in_live_resize: bool) -> CursorSyncAction {
+        if self.is_deferred() && !should_skip_macos_cursor_sync(in_live_resize) {
+            *self = Self::Synced;
+            CursorSyncAction::Apply
+        } else {
+            CursorSyncAction::Defer
+        }
+    }
+
+    /// Clears any deferred state during unconditional teardown cursor reset.
+    pub(super) fn on_teardown_reset(&mut self) {
+        *self = Self::Synced;
+    }
 }
 
 /// Whether macOS AppKit tooltip rect syncing should be skipped for this frame.
@@ -119,7 +188,77 @@ pub(super) const fn should_skip_macos_help_sync(
 impl Win {
     /// The runtime's cursor while the pointer is in the window, the arrow once it leaves.
     /// `Hidden` needs focus, so it can't outlive the window being active.
+    ///
+    /// On macOS, defers while `-[NSWindow inLiveResize]` is active without advancing
+    /// `OsCursor`'s applied snapshot so callers outside `sync_platform_core` cannot call
+    /// `invalidateCursorRectsForView:` mid-resize.
     pub(in crate::window) fn apply_cursor_core(&mut self, rt: &RuntimeCore, focused: bool) {
+        #[cfg(target_os = "macos")]
+        {
+            let in_live_resize = crate::platform::macos::in_live_resize(&self.window);
+            self.apply_cursor_core_for_live_resize(rt, focused, in_live_resize);
+        }
+        #[cfg(not(target_os = "macos"))]
+        self.apply_cursor_core_unchecked(rt, focused);
+    }
+
+    #[cfg(target_os = "macos")]
+    fn apply_cursor_core_for_live_resize(
+        &mut self,
+        rt: &RuntimeCore,
+        focused: bool,
+        in_live_resize: bool,
+    ) {
+        if self.native.cursor_sync.on_sync(in_live_resize) == CursorSyncAction::Defer {
+            return;
+        }
+        self.apply_cursor_core_unchecked(rt, focused);
+    }
+
+    /// Flushes a macOS cursor sync deferred during live resize once `-[NSWindow inLiveResize]`
+    /// clears, even when the window is idle and receives no redraw or pointer motion.
+    #[cfg(target_os = "macos")]
+    pub(in crate::window) fn flush_deferred_cursor_core(
+        &mut self,
+        event_loop: &winit::event_loop::ActiveEventLoop,
+        rt: &RuntimeCore,
+    ) {
+        if !self.native.cursor_sync.is_deferred() {
+            return;
+        }
+        let in_live_resize = crate::platform::macos::in_live_resize(&self.window);
+        if self.native.cursor_sync.on_post_resize_poll(in_live_resize) == CursorSyncAction::Apply {
+            let focused = self.window.has_focus();
+            self.apply_cursor_core_unchecked(rt, focused);
+            crate::cursor::os::make_pending(event_loop);
+        }
+    }
+
+    /// Reasserts an active macOS image cursor on timer wake unless AppKit live resize is active
+    /// or a deferred post-resize cursor sync is still pending.
+    pub(in crate::window) fn reassert_cursor_core(&mut self) {
+        #[cfg(target_os = "macos")]
+        {
+            if !self.cursor.holds_image_cursor() {
+                return;
+            }
+            let in_live_resize = crate::platform::macos::in_live_resize(&self.window);
+            if self.native.cursor_sync.on_reassert(in_live_resize) == CursorSyncAction::Defer {
+                return;
+            }
+        }
+        self.cursor.reassert();
+    }
+
+    /// Unconditionally resets the window's cursor during window hide, close, recreation, or
+    /// terminal GPU loss (never deferred by macOS live-resize guarding).
+    pub(in crate::window) fn reset_cursor_core(&mut self, rt: &RuntimeCore) {
+        #[cfg(target_os = "macos")]
+        self.native.cursor_sync.on_teardown_reset();
+        self.apply_cursor_core_unchecked(rt, false);
+    }
+
+    fn apply_cursor_core_unchecked(&mut self, rt: &RuntimeCore, focused: bool) {
         let want = crate::window::pointer_lock::resolve_cursor(rt.cursor(), rt.hides_cursor(), focused);
         let grabbed = focused && (rt.pointer_locked() || rt.pointer_mode().grab != crate::PointerGrab::None);
         self.cursor.apply(&self.window, want, rt.pointer().is_some() || rt.pointer_hook_inside() || grabbed);
@@ -128,7 +267,10 @@ impl Win {
 
 #[cfg(test)]
 mod tests {
-    use super::{should_skip_macos_cursor_sync, should_skip_macos_help_sync};
+    use super::{
+        CursorSyncAction, MacosCursorSync, should_skip_macos_cursor_sync,
+        should_skip_macos_help_sync,
+    };
 
     #[test]
     fn macos_help_sync_skips_active_scroll_and_drags_but_runs_on_settle() {
@@ -283,5 +425,128 @@ mod tests {
                 "vendor/winit.patch must record `{needle}` so scripts/vendor-winit.sh preserves the fix",
             );
         }
+    }
+
+    #[test]
+    fn macos_cursor_sync_defers_during_live_resize_and_flushes_once_on_exit() {
+        let mut sync = MacosCursorSync::default();
+        assert!(!sync.is_deferred());
+        assert_eq!(sync.on_sync(false), CursorSyncAction::Apply);
+        assert!(!sync.is_deferred());
+        assert_eq!(sync.on_post_resize_poll(false), CursorSyncAction::Defer);
+
+        // Repeated calls during live resize (sync_platform_core, shell_with_native_dialogs,
+        // cursor move, window-event hook, focus transitions) all defer and latch Deferred.
+        for _ in 0..5 {
+            assert_eq!(sync.on_sync(true), CursorSyncAction::Defer);
+            assert!(sync.is_deferred());
+        }
+        // Polling before AppKit exits live resize stays deferred.
+        assert_eq!(sync.on_post_resize_poll(true), CursorSyncAction::Defer);
+        assert!(sync.is_deferred());
+
+        // Idle post-resize turn (no redraw or pointer motion) flushes exactly once.
+        assert_eq!(sync.on_post_resize_poll(false), CursorSyncAction::Apply);
+        assert!(!sync.is_deferred());
+        assert_eq!(sync.on_post_resize_poll(false), CursorSyncAction::Defer);
+
+        // If a regular frame or pointer event syncs first after live resize, the subsequent
+        // idle poll does not duplicate it.
+        assert_eq!(sync.on_sync(true), CursorSyncAction::Defer);
+        assert_eq!(sync.on_sync(false), CursorSyncAction::Apply);
+        assert!(!sync.is_deferred());
+        assert_eq!(sync.on_post_resize_poll(false), CursorSyncAction::Defer);
+    }
+
+    #[test]
+    fn macos_cursor_reassert_defers_during_live_resize_and_waits_for_full_post_resize_sync() {
+        let mut sync = MacosCursorSync::default();
+        assert_eq!(sync.on_reassert(false), CursorSyncAction::Apply);
+
+        // Timer reassert mid-resize must defer and mark Deferred without advancing state.
+        assert_eq!(sync.on_reassert(true), CursorSyncAction::Defer);
+        assert!(sync.is_deferred());
+
+        // Even once live resize ends, a timer wake firing before about_to_wait must not
+        // reassert a potentially stale pre-resize image cursor or clear Deferred.
+        assert_eq!(sync.on_reassert(false), CursorSyncAction::Defer);
+        assert!(sync.is_deferred());
+
+        // Full post-resize flush resolves the current cursor and returns to steady state.
+        assert_eq!(sync.on_post_resize_poll(false), CursorSyncAction::Apply);
+        assert!(!sync.is_deferred());
+        assert_eq!(sync.on_reassert(false), CursorSyncAction::Apply);
+    }
+
+    #[test]
+    fn macos_cursor_teardown_reset_clears_deferred_state() {
+        let mut sync = MacosCursorSync::default();
+        assert_eq!(sync.on_sync(true), CursorSyncAction::Defer);
+        assert!(sync.is_deferred());
+        sync.on_teardown_reset();
+        assert!(!sync.is_deferred());
+        assert_eq!(sync.on_post_resize_poll(false), CursorSyncAction::Defer);
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn macos_cursor_guard_covers_apply_cursor_core_and_preserves_teardown_paths() {
+        let manifest = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        let read = |rel: &str| {
+            std::fs::read_to_string(manifest.join(rel))
+                .unwrap_or_else(|e| panic!("read {rel}: {e}"))
+                .replace("\r\n", "\n")
+        };
+
+        let platform_sync = read("src/window/chrome/platform_sync.rs");
+        let apply_start = platform_sync
+            .find("pub(in crate::window) fn apply_cursor_core(")
+            .expect("find Win::apply_cursor_core");
+        let apply_end = platform_sync[apply_start..]
+            .find("fn apply_cursor_core_for_live_resize(")
+            .map_or(platform_sync.len(), |offset| apply_start + offset);
+        let apply_body = &platform_sync[apply_start..apply_end];
+        assert!(
+            apply_body.contains("crate::platform::macos::in_live_resize(&self.window)")
+                && apply_body.contains("self.apply_cursor_core_for_live_resize(rt, focused, in_live_resize);"),
+            "Win::apply_cursor_core must guard macOS live resize centrally so shell/pointer/hook/focus callers cannot bypass it",
+        );
+
+        let reset_start = platform_sync
+            .find("pub(in crate::window) fn reset_cursor_core(")
+            .expect("find Win::reset_cursor_core");
+        let reset_end = platform_sync[reset_start..]
+            .find("fn apply_cursor_core_unchecked(")
+            .map_or(platform_sync.len(), |offset| reset_start + offset);
+        let reset_body = &platform_sync[reset_start..reset_end];
+        assert!(
+            reset_body.contains("self.native.cursor_sync.on_teardown_reset();")
+                && reset_body.contains("self.apply_cursor_core_unchecked(rt, false);")
+                && !reset_body.contains("in_live_resize"),
+            "Win::reset_cursor_core must reset unconditionally during teardown",
+        );
+
+        let close = read("src/window/host/lifecycle/close.rs");
+        assert_eq!(close.matches("reset_cursor_core(").count(), 2, "close and hide paths must use reset_cursor_core");
+        assert!(!close.contains("apply_cursor_core("), "close.rs must not go through live-resize-deferred apply_cursor_core");
+
+        let transparency = read("src/window/host/lifecycle/transparency.rs");
+        assert!(transparency.contains("w.reset_cursor_core(self.app.rt());"));
+        assert!(!transparency.contains("apply_cursor_core("));
+
+        let gpu_loss = read("src/window/host/gpu_loss.rs");
+        assert!(gpu_loss.contains("w.reset_cursor_core(self.app.rt());"));
+        assert!(!gpu_loss.contains("apply_cursor_core("));
+
+        let any_host = read("src/window/host/any_host.rs");
+        assert!(any_host.contains("w.reassert_cursor_core();"));
+        assert!(any_host.contains("w.flush_deferred_cursor_core(event_loop, self.app.rt());"));
+
+        let os_cursor = read("src/input/cursor/os.rs");
+        assert!(os_cursor.contains("crate::platform::macos::in_live_resize(&window)"));
+
+        let macos_cursor = read("src/platform/macos/cursor.rs");
+        assert!(macos_cursor.contains("objc2::sel!(columnResizeCursor)"));
+        assert!(macos_cursor.contains("objc2::sel!(rowResizeCursor)"));
     }
 }

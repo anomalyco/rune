@@ -256,7 +256,7 @@ impl Host {
                 self.flush_wayland_external_links(None);
                 self.wayland_drop_closed();
             }
-            if !ends && let Some(w) = &mut self.win { w.apply_pointer_lock_core(self.app.rt_mut(), false); w.apply_cursor_core(self.app.rt(), false); w.hide(); }
+            if !ends && let Some(w) = &mut self.win { w.apply_pointer_lock_core(self.app.rt_mut(), false); w.reset_cursor_core(self.app.rt()); w.hide(); }
             crate::marks::mark("window.hidden");
             self.recover_wake.disconnect();
             self.finish_host();
@@ -476,7 +476,7 @@ impl Host {
         self.cancel_window_after_presented();
         self.app.rt_mut().cancel_pointer();
         self.files = FileDrop::default();
-        if let Some(w) = &mut self.win { w.apply_pointer_lock_core(self.app.rt_mut(), false); w.apply_cursor_core(self.app.rt(), false); }
+        if let Some(w) = &mut self.win { w.apply_pointer_lock_core(self.app.rt_mut(), false); w.reset_cursor_core(self.app.rt()); }
         self.mods = ModifiersState::empty();
         if let Some(w) = &self.win {
             w.hide();
