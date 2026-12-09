@@ -188,7 +188,7 @@ pub(super) fn note_painted(rt: &mut RuntimeCore, i: usize, info: ShiftNode) {
     }
     let has_text_fade = n.text.as_ref().is_some_and(|t| t.truncate_fade || t.cold.live.is_some());
     let inner_clip = n.vis.clip.is_some() || n.scroll.is_some() || has_round || n.elided.is_some()
-        || has_text_fade || n.text.as_ref().is_some_and(|t| t.truncate);
+        || has_text_fade || n.text.as_ref().is_some_and(|t| t.truncate) || n.input.as_ref().is_some_and(|i| i.single_line);
     let mut flags = 0u16;
     if info.visible { flags |= ANY_SEEN; }
     if shift_vis { flags |= SHIFT_VIS; }
