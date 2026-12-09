@@ -198,7 +198,7 @@ impl ErasedCombobox {
             let search_change = self.search_change.clone();
             let current = self.current.clone();
             let key = self.key.clone();
-            trigger = trigger.on_press_handler(TxHandler::from_erased(move |mut s, tx| {
+            trigger = trigger.on_press(TxHandler::from_erased(move |mut s, tx| {
                 let cleared = toggle_combobox(access(s.reborrow()), current.as_deref(), &key, tx);
                 if cleared && let Some(cb) = &search_change {
                     cb(s, "", tx);
@@ -294,7 +294,7 @@ impl ErasedCombobox {
                         .on_hover_handler(TxHandler::from_erased(move |s, _tx| {
                             on_combobox_option_hover(hover_access(s), &hover_options, &hover_choices, visible_idx);
                         }))
-                        .on_press_handler(TxHandler::from_erased(move |mut s, tx| {
+                        .on_press(TxHandler::from_erased(move |mut s, tx| {
                             choose_access(s.reborrow()).close();
                             if let Some(cb) = &choose {
                                 cb(s, &id, tx);

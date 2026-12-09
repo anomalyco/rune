@@ -437,7 +437,7 @@ impl Tree {
                             let on_select = on_select.clone();
                             let on_toggle = on_toggle.clone();
                             let focus_tree = tk_b.clone();
-                            item_el = item_el.on_press_handler(TxHandler::from_erased(
+                            item_el = item_el.on_press(TxHandler::from_erased(
                                 move |mut sa, tx| {
                                     let toggled = lens(sa.reborrow()).click_row(
                                         &id_owned,
@@ -479,7 +479,7 @@ impl Tree {
                     let on_select = on_select.clone();
                     let on_toggle = on_toggle.clone();
                     let focus_tree = tree_key.clone();
-                    item_el = item_el.on_press_handler(TxHandler::from_erased(move |mut sa, tx| {
+                    item_el = item_el.on_press(TxHandler::from_erased(move |mut sa, tx| {
                         let toggled = lens(sa.reborrow()).click_row(
                             &id_owned,
                             toggle_on_click && is_branch,

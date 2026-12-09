@@ -135,7 +135,7 @@ pub fn scrim_tx<S: 'static>(key: impl Into<String>, close: impl Fn(&mut S, &mut 
 pub fn scrim_handler(key: impl Into<String>, close: TxHandler) -> El {
     let secondary = close.clone();
     el().key(key).role("none").absolute(0.0, 0.0).w_full().h_full()
-        .on_press_handler(close)
+        .on_press(close)
         .on_secondary_press_local_handler(PointerHandler::from_erased(move |s, _, tx| {
             secondary.call(s, tx);
         }))

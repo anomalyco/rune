@@ -1,5 +1,5 @@
 //! State-independent `El::on_layout_any`, `El::on_visible_any`, `El::on_key_any`,
-//! `El::on_press_tx_any`, `El::on_wheel_any`, and `El::on_magnify_any` handlers:
+//! `El::on_press(TxHandler::any(...))`, `El::on_wheel_any`, and `El::on_magnify_any` handlers:
 //! mounting one non-generic component function across distinct app state types, plus layout/scale,
 //! visibility, key propagation, button/keyboard/touch press activation, wheel pass-through/bubbling
 //! and momentum, pinch/Ctrl+wheel/touch magnify, `Tx::took`, `Tx::live_only`, inert/disabled/modal
@@ -11,7 +11,7 @@ use std::time::Duration;
 use super::*;
 use crate::{
     Cx, El, Env, GesturePhase, Key, KeyEvent, Live, MagnifyEvent, Mods, PointerButton, ScrollSpec,
-    TextEdit, TextStyle, TouchPhase, WheelEvent, col, el, row, text, text_input,
+    TextEdit, TextStyle, TouchPhase, TxHandler, WheelEvent, col, el, row, text, text_input,
 };
 
 #[derive(Default)]
@@ -537,7 +537,7 @@ struct SurfaceLog {
 }
 
 /// One state-agnostic reusable component (no `<S>` parameter) exercising all three handlers:
-/// `on_press_tx_any`, `on_wheel_any`, and `on_magnify_any`.
+/// `on_press(TxHandler::any(...))`, `on_wheel_any`, and `on_magnify_any`.
 fn reusable_surface(log: &Rc<SurfaceLog>, zoom: &Live<f32>) -> El {
     let (l_press, l_wheel, l_mag, z_live) = (log.clone(), log.clone(), log.clone(), zoom.clone());
     col()
@@ -555,10 +555,10 @@ fn reusable_surface(log: &Rc<SurfaceLog>, zoom: &Live<f32>) -> El {
             true
         })
         .child(
-            el().key("close-btn").size(60.0, 32.0).label("Dismiss").on_press_tx_any(move |tx| {
+            el().key("close-btn").size(60.0, 32.0).label("Dismiss").on_press(TxHandler::any(move |tx| {
                 l_press.presses.borrow_mut().push((tx.button(), tx.press_point().is_some()));
                 tx.live_only();
-            }),
+            })),
         )
 }
 
@@ -627,19 +627,19 @@ fn on_press_tx_any_preserves_button_role_keyboard_touch_live_only_and_guards() {
                 .focusable(!s.disabled_btn)
                 .press_on_return()
                 .disabled(s.disabled_btn)
-                .on_press_tx_any(move |tx| {
+                .on_press(TxHandler::any(move |tx| {
                     l1.borrow_mut().push(("dismiss", tx.press_point().is_some()));
                     if live_only { tx.live_only(); }
-                });
+                }));
             if s.inert_btn { btn = btn.inert(); }
             col()
                 .size(240.0, 160.0)
                 .child(btn)
                 .child(
-                    el().key("custom-role").size(80.0, 32.0).role("tab").label("Tab").on_press_tx_any(move |tx| {
+                    el().key("custom-role").size(80.0, 32.0).role("tab").label("Tab").on_press(TxHandler::any(move |tx| {
                         l2.borrow_mut().push(("tab", tx.press_point().is_some()));
                         tx.live_only();
-                    }),
+                    })),
                 )
                 .children(s.modal_open.then(|| {
                     el().key("modal").absolute(0.0, 0.0).size(240.0, 160.0).modal(false, |_: &mut App| {})

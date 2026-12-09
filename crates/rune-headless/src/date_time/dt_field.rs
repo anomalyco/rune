@@ -566,7 +566,7 @@ impl DateTimeField {
                 })
             });
             if !picker_disabled && let Some(toggle) = toggle {
-                btn = btn.on_press_handler(toggle);
+                btn = btn.on_press(toggle);
             }
             box_el = box_el.child(btn);
         }

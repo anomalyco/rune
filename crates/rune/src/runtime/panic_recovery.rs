@@ -19,7 +19,7 @@ use std::fmt;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 
 use crate::color::{Color, oklch, oklcha};
-use crate::el::{El, Tx, col, el, row, text};
+use crate::el::{El, Tx, TxHandler, col, el, row, text};
 use crate::machine::Effects;
 use crate::tok::TextStyle;
 
@@ -340,7 +340,7 @@ pub(in crate::runtime) fn default_fallback_view(report: &PanicReport, env: Env) 
                                 .py(8.0)
                                 .radius(6.0)
                                 .fill(primary_bg)
-                                .on_press_tx_any(|tx| { tx.instant(); tx.recover_panic(); })
+                                .on_press(TxHandler::any(|tx| { tx.instant(); tx.recover_panic(); }))
                                 .child(
                                     text("Reload")
                                         .font(TextStyle::new(13.0, 600.0))
@@ -355,7 +355,7 @@ pub(in crate::runtime) fn default_fallback_view(report: &PanicReport, env: Env) 
                                 .radius(6.0)
                                 .fill(secondary_bg)
                                 .border(1.0, border)
-                                .on_press_tx_any(move |tx| tx.copy(copy_details.clone()))
+                                .on_press(TxHandler::any(move |tx| tx.copy(copy_details.clone())))
                                 .child(
                                     text("Copy details")
                                         .font(TextStyle::new(13.0, 500.0))

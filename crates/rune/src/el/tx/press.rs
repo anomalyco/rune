@@ -53,8 +53,8 @@ impl Tx {
     pub fn touch_tap(&self) -> bool { self.touch_tap }
 
     /// In [`El::on_press_tx`](crate::El::on_press_tx),
-    /// [`El::on_background_press_tx`](crate::El::on_background_press_tx),
-    /// [`El::on_double_press_tx`](crate::El::on_double_press_tx), and
+    /// [`El::on_background_press`](crate::El::on_background_press),
+    /// [`El::on_double_press`](crate::El::on_double_press), and
     /// [`El::on_middle_press`](crate::El::on_middle_press): where the pointer (mouse or touch)
     /// activated the element, in the element's own layout points (`x`, `y`, following scroll
     /// and transforms) and in window points (`window_x`, `window_y`). `None` for keyboard
@@ -87,7 +87,7 @@ impl Tx {
     /// [`El::on_any_press`](crate::El::on_any_press), [`El::on_button`](crate::El::on_button),
     /// [`El::press_on_down`](crate::El::press_on_down)), the drag's moves and repeats, and the
     /// release's handlers ([`El::on_press_tx`](crate::El::on_press_tx),
-    /// [`El::on_double_press_tx`](crate::El::on_double_press_tx),
+    /// [`El::on_double_press`](crate::El::on_double_press),
     /// [`El::on_middle_press`](crate::El::on_middle_press),
     /// [`El::on_secondary_press`](crate::El::on_secondary_press),
     /// [`El::on_link`](crate::El::on_link), [`El::on_link_secondary`](crate::El::on_link_secondary),

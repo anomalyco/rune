@@ -120,10 +120,10 @@ fn press_point_reports_local_and_window_coords_across_press_handlers_and_none_fo
                     .on_press_tx(|s: &mut State, tx| {
                         s.events.push(("press", tx.press_point(), tx.touch_tap(), tx.button()));
                     })
-                    .on_double_press_tx(|s: &mut State, tx| {
+                    .on_double_press(|s: &mut State, tx: &mut crate::Tx| {
                         s.events.push(("double", tx.press_point(), tx.touch_tap(), tx.button()));
                     })
-                    .on_middle_press(|s: &mut State, tx| {
+                    .on_middle_press(|s: &mut State, tx: &mut crate::Tx| {
                         s.events.push(("middle", tx.press_point(), tx.touch_tap(), tx.button()));
                     })
                     .on_hover_change(|s: &mut State, _, tx| {
@@ -132,7 +132,7 @@ fn press_point_reports_local_and_window_coords_across_press_handlers_and_none_fo
             )
             .child(
                 el().key("bg").size(120.0, 40.0)
-                    .on_background_press_tx(|s: &mut State, tx| {
+                    .on_background_press(|s: &mut State, tx: &mut crate::Tx| {
                         s.events.push(("bg", tx.press_point(), tx.touch_tap(), tx.button()));
                     }),
             )

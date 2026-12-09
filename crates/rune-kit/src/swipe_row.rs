@@ -478,7 +478,7 @@ fn build_tray<Id: Clone + PartialEq + 'static>(
             .disabled(action.disabled)
             .child(inner);
         if visible && action.is_enabled() {
-            btn = btn.on_press_handler(wrap_action_handler(action.handler.clone(), lens.clone(), id.clone()));
+            btn = btn.on_press(wrap_action_handler(action.handler.clone(), lens.clone(), id.clone()));
         }
         tray = tray.child(btn);
     }

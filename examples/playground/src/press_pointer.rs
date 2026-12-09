@@ -107,7 +107,7 @@ pub(crate) fn view(s: &PressPointerDemo, cx: &mut Cx<PressPointerDemo>) -> El {
                 .on_press_tx(|s: &mut PressPointerDemo, tx: &mut Tx| {
                     s.record(tx.press_point(), true);
                 })
-                .on_double_press_tx(|s: &mut PressPointerDemo, tx: &mut Tx| {
+                .on_double_press(|s: &mut PressPointerDemo, tx: &mut Tx| {
                     s.record(tx.press_point(), false);
                 })
                 .on_middle_press(|s: &mut PressPointerDemo, tx: &mut Tx| {

@@ -861,7 +861,7 @@ fn trap3_number_field_without_lens_mixed_listbox_states_and_press_chaining() {
         let tabs = Tabs::new("tc")
             .tab(
                 TabItem::new("a", "Alpha").trigger(
-                    el().size(50.0, 20.0).on_press_handler(TxHandler::from_erased(|sa, _| {
+                    el().size(50.0, 20.0).on_press(TxHandler::from_erased(|sa, _| {
                         sa.downcast::<App>().order.push("tab-item");
                     })),
                 ),
@@ -872,7 +872,7 @@ fn trap3_number_field_without_lens_mixed_listbox_states_and_press_chaining() {
         let lb = Listbox::new("lbc")
             .item(
                 ListboxItem::new("a", "Alpha").visual(
-                    el().size(50.0, 20.0).on_press_handler(TxHandler::from_erased(|sa, _| {
+                    el().size(50.0, 20.0).on_press(TxHandler::from_erased(|sa, _| {
                         sa.downcast::<App>().order.push("lb-item");
                     })),
                 ),

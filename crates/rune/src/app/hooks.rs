@@ -727,13 +727,13 @@ impl<S: 'static> App<S> {
     /// `panic = "unwind"`; under `panic = "abort"` this setting is a safe no-op.
     ///
     /// ```no_run
-    /// use rune::{App, AppSpec, col, el, text};
+    /// use rune::{App, AppSpec, TxHandler, col, el, text};
     ///
     /// App::new(AppSpec::new("Editor", (800.0, 600.0), || (), |_, _| el()))
     ///     .recover_panics_with(|_, report, _| {
     ///         col()
     ///             .child(text(report.details()))
-    ///             .child(el().on_press_tx_any(|tx| tx.recover_panic()).child(text("Reload")))
+    ///             .child(el().on_press(TxHandler::any(|tx| tx.recover_panic())).child(text("Reload")))
     ///     })
     ///     .run();
     /// ```

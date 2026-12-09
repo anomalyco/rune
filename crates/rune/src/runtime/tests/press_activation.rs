@@ -146,7 +146,7 @@ fn queued_presses_before_one_frame_keep_their_own_activation_answers() {
                         s.log.push((tag, tx.press_activation()));
                     })
                     .on_press_tx(|s: &mut State, tx| s.log.push(("press", tx.press_activation())))
-                    .on_double_press_tx(|s: &mut State, tx| s.log.push(("double", tx.press_activation()))),
+                    .on_double_press(|s: &mut State, tx: &mut crate::Tx| s.log.push(("double", tx.press_activation()))),
             )
     }
 
@@ -201,7 +201,7 @@ fn secondary_middle_extra_button_link_press_on_down_repeat_and_cancel_carry_acti
                 el().key("sec_mid")
                     .size(120.0, 40.0)
                     .on_secondary_press(|s: &mut State, _, tx| s.events.push(("secondary", tx.press_activation())))
-                    .on_middle_press(|s: &mut State, tx| s.events.push(("middle", tx.press_activation())))
+                    .on_middle_press(|s: &mut State, tx: &mut crate::Tx| s.events.push(("middle", tx.press_activation())))
                     .on_button(|s: &mut State, _, tx| {
                         s.events.push(("button", tx.press_activation()));
                         true

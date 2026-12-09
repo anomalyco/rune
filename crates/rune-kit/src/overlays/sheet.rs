@@ -424,7 +424,7 @@ impl<'a> Sheet<'a> {
                         .a11y_hidden(),
                 );
             if let Some(drag) = drag_handler.clone() { handle = handle.on_drag_handler(drag); }
-            if let Some(toggle) = toggle_handler { handle = handle.on_press_handler(toggle); }
+            if let Some(toggle) = toggle_handler { handle = handle.on_press(toggle); }
             if cfg.has_both_detents() {
                 if detent == SheetDetent::Medium && let Some(h) = expand_handler {
                     handle = handle.a11y_action_handler("expand", "Expand sheet", h);
@@ -474,7 +474,7 @@ impl<'a> Sheet<'a> {
                         .label(lbl)
                         .build(k)
                         .key("close")
-                        .on_press_handler(close),
+                        .on_press(close),
                 );
             }
             panel = panel.child(header);
@@ -599,7 +599,7 @@ impl<'a> Sheet<'a> {
                         .size(k.text_size(20.0), k.text_size(20.0))
                         .mt(-2.0)
                         .mr(-2.0)
-                        .on_press_handler(close),
+                        .on_press(close),
                 );
             }
             panel = panel.child(header);

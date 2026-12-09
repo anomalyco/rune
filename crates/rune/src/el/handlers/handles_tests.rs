@@ -152,9 +152,9 @@ fn single_rc_pointer_identity_across_clone_install_and_empty_chain() {
 
     // Direct `on_*_handler` installation reuses the exact inner `Rc` with zero double-wrapping.
     let node = el()
-        .on_press_handler(tx_h.clone())
-        .on_double_press_handler(tx_h.clone())
-        .on_middle_press_handler(tx_h.clone())
+        .on_press(tx_h.clone())
+        .on_double_press(tx_h.clone())
+        .on_middle_press(tx_h.clone())
         .on_hover_handler(tx_h.clone())
         .on_drag_start_handler(tx_h.clone())
         .on_escape_handler(tx_h.clone())
@@ -238,7 +238,7 @@ fn single_rc_pointer_identity_across_clone_install_and_empty_chain() {
 
     // Empty-slot `chain_on_*_handler` moves the exact `Rc` straight in with zero extra wrapping.
     let empty_chained = el()
-        .chain_on_press_handler(tx_h.clone())
+        .chain_on_press(tx_h.clone())
         .chain_on_focus_change_handler(bool_h.clone())
         .chain_on_focus_within_change_handler(bool_h.clone())
         .chain_on_layout_handler(layout_h.clone())
@@ -379,7 +379,7 @@ fn my_button(key: &str, label: &str, on_press: TxHandler) -> El {
         .label(label)
         .size(100.0, 36.0)
         .focusable(true)
-        .on_press_handler(on_press)
+        .on_press(on_press)
         .child(text(label))
 }
 
@@ -396,13 +396,13 @@ fn non_generic_button_works_across_two_state_types_and_activation_paths() {
 
     // Role promotes default `"group"` to `"button"`, while explicit roles and background press stay intact.
     assert_eq!(my_button("b", "Save", TxHandler::any(|_| {})).role_name(), "button");
-    assert_eq!(el().role("menuitem").on_press_handler(TxHandler::any(|_| {})).role_name(), "menuitem");
-    let bg = el().on_background_press_handler(TxHandler::any(|_| {}));
+    assert_eq!(el().role("menuitem").on_press(TxHandler::any(|_| {})).role_name(), "menuitem");
+    let bg = el().on_background_press(TxHandler::any(|_| {}));
     assert_eq!(bg.role_name(), "group");
     assert!(!bg.cold.focus.enabled);
 
     let mut in_place = el();
-    in_place.set_on_press_handler(TxHandler::any(|_| {}));
+    in_place.set_on_press(TxHandler::any(|_| {}));
     assert_eq!(in_place.role_name(), "button");
 
     fn view_a(_: &CounterA, _: &mut Cx<CounterA>) -> El {
@@ -695,25 +695,25 @@ fn handler_chaining_interoperates_with_typed_chain_and_merges_tx_flags() {
     }
 
     // Role promotion only on empty slot; chaining onto background press preserves `"group"`.
-    assert_eq!(el().chain_on_press_handler(TxHandler::any(|_| {})).role_name(), "button");
+    assert_eq!(el().chain_on_press(TxHandler::any(|_| {})).role_name(), "button");
     assert_eq!(
-        el().on_background_press_handler(TxHandler::any(|_| {}))
-            .chain_on_press_handler(TxHandler::any(|_| {}))
+        el().on_background_press(TxHandler::any(|_| {}))
+            .chain_on_press(TxHandler::any(|_| {}))
             .role_name(),
         "group"
     );
 
-    // Interop: typed `on_press_tx` -> erased `chain_on_press_handler` -> typed `chain_on_press_tx`.
+    // Interop: typed `on_press_tx` -> erased `chain_on_press` -> typed `chain_on_press`.
     let node = el()
         .on_press_tx(|s: &mut S, tx| {
             s.log.push("typed-1");
             tx.live_only();
         })
-        .chain_on_press_handler(TxHandler::new(|s: &mut S, tx| {
+        .chain_on_press(TxHandler::new(|s: &mut S, tx| {
             s.log.push("erased-2");
             tx.local_only();
         }))
-        .chain_on_press_tx(|s: &mut S, tx| {
+        .chain_on_press(|s: &mut S, tx: &mut Tx| {
             s.log.push("typed-3");
             tx.live_only();
         });
@@ -816,8 +816,8 @@ fn two_state_playground_dispatch_and_erased_reborrow_composition() {
     });
 
     let chained = el()
-        .on_press_handler(stage_press)
-        .chain_on_press_handler(controls_press);
+        .on_press(stage_press)
+        .chain_on_press(controls_press);
     let lens = EditLens::from_erased(|st| &mut st.downcast::<StageState>().edit);
 
     let mut app_controls = ControlsState::default();
@@ -918,8 +918,8 @@ fn tx_handler_try_new_matches_and_silently_skips_mismatched_state() {
 
     // Chained press handler: mismatched `try_new` skips, subsequent matching handler still runs.
     let chained = el()
-        .on_press_handler(TxHandler::try_new(|s: &mut Stage, _| s.hits += 99))
-        .chain_on_press_handler(TxHandler::try_new(|s: &mut Other, _| s.hits += 1));
+        .on_press(TxHandler::try_new(|s: &mut Stage, _| s.hits += 99))
+        .chain_on_press(TxHandler::try_new(|s: &mut Other, _| s.hits += 1));
     (chained.handlers.get().unwrap().on_press.as_ref().unwrap())(
         States::one(&mut other),
         &mut tx,

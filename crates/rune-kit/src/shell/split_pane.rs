@@ -10,7 +10,7 @@ use std::cell::{Cell, OnceCell, RefCell};
 use std::collections::HashMap;
 use std::rc::Rc;
 
-use rune::{Color, Cursor, Direction, Drag, El, Key, KeyEvent, Orientation, Phase, Transition, Tx, col, el, memo, row};
+use rune::{Color, Cursor, Direction, Drag, El, Key, KeyEvent, Orientation, Phase, Transition, Tx, TxHandler, col, el, memo, row};
 
 use crate::Kit;
 use crate::grip::Grip;
@@ -556,7 +556,7 @@ impl SplitPane {
         let f = Rc::new(f);
         self.bind_double = Some(Box::new(move |handle: El, mut anchor: El, tab_stop: bool| {
             let f_dbl = Rc::clone(&f);
-            let handle = handle.on_double_press_tx(move |s: &mut S, tx: &mut Tx| f_dbl(s, tx));
+            let handle = handle.on_double_press(move |s: &mut S, tx: &mut Tx| f_dbl(s, tx));
             if tab_stop {
                 anchor = anchor.on_key(move |s: &mut S, ev: &KeyEvent, tx: &mut Tx| {
                     if ev.mods.cmd || ev.mods.ctrl || ev.mods.alt || ev.mods.logo || ev.mods.shift { return false; }
@@ -662,7 +662,7 @@ impl SplitPane {
                     .role("none")
                     .fill(k.c.bg_base)
                     .hit()
-                    .on_press_tx_any(|tx| tx.live_only())
+                    .on_press(TxHandler::any(|tx| tx.live_only()))
                     .focusable(false),
                 &k.elevation.floating,
             );
@@ -675,7 +675,7 @@ impl SplitPane {
                 if let Some(bind_dismiss) = self.bind_dismiss {
                     (backdrop, second_slot) = bind_dismiss(backdrop, second_slot);
                 } else {
-                    backdrop = backdrop.on_press_tx_any(|tx| tx.live_only());
+                    backdrop = backdrop.on_press(TxHandler::any(|tx| tx.live_only()));
                 }
                 Some(backdrop)
             } else {

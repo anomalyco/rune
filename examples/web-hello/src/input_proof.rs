@@ -197,7 +197,7 @@ fn audit_view(s: &Audit, cx: &mut Cx<Audit>) -> El {
                             s.drags.push(format!(r#"{{"phase":"{phase}","cancelled":{}}}"#, d.cancelled()));
                         })
                         .on_secondary_press(|s: &mut Audit, _, _| s.secondary += 1)
-                        .on_middle_press(|s: &mut Audit, _| s.middle += 1)
+                        .on_middle_press(|s: &mut Audit| s.middle += 1)
                         .on_physical_input(|s: &mut Audit, ev, _| match ev {
                             PhysicalInput::Modifiers(m) => { s.physical_mods.push(mods_json(*m)); true }
                             PhysicalInput::FocusLost => { s.focus_lost += 1; true }

@@ -677,7 +677,7 @@ impl PickerWiring {
 
     fn bind_nav(&self, e: El, event: DatePickerEvent) -> El {
         let w = self.clone_wire();
-        e.on_press_handler(TxHandler::from_erased(move |s, tx| w.dispatch(s, tx, event)))
+        e.on_press(TxHandler::from_erased(move |s, tx| w.dispatch(s, tx, event)))
     }
 
     fn bind_day(&self, mut e: El, date: DateValue, day_disabled: bool) -> El {
@@ -694,7 +694,7 @@ impl PickerWiring {
         }));
         if !day_disabled {
             let w_press = self.clone_wire();
-            e = e.on_press_handler(TxHandler::from_erased(move |s, tx| w_press.dispatch(s, tx, DatePickerEvent::Select(date))));
+            e = e.on_press(TxHandler::from_erased(move |s, tx| w_press.dispatch(s, tx, DatePickerEvent::Select(date))));
         }
         e
     }

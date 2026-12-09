@@ -466,7 +466,7 @@ impl MarkdownSlots {
                 let cb_press = handler.clone();
                 let cb_key = handler.clone();
                 box_el = box_el
-                    .on_press_handler(TxHandler::from_erased(move |s, tx| {
+                    .on_press(TxHandler::from_erased(move |s, tx| {
                         cb_press(s, offset, next, tx);
                     }))
                     .on_key_handler(KeyHandler::from_erased(move |s, ev, tx| {

@@ -123,7 +123,7 @@ impl<S: 'static> TableBind for TableHandlers<S> {
                 let get_mut = get_mut.clone();
                 move |s: &mut S, d, _tx| get_mut(s).resize_drag(&c, d)
             })
-            .on_double_press_tx(move |s: &mut S, tx: &mut Tx| {
+            .on_double_press(move |s: &mut S, tx: &mut Tx| {
                 if let Some(f) = &on_fit {
                     f(s, &id, tx);
                 } else {
@@ -186,7 +186,7 @@ impl<S: 'static> TableBind for TableHandlers<S> {
             });
             if let Some(f) = open.clone() {
                 let (len, row_id) = (len.clone(), row_id.clone());
-                r = r.on_double_press_tx(move |s: &mut S, tx: &mut Tx| {
+                r = r.on_double_press(move |s: &mut S, tx: &mut Tx| {
                     if i < len(s) {
                         let id = row_id(s, i).into_owned();
                         f(s, &id, tx);

@@ -543,7 +543,7 @@ impl<'a, T: Clone + PartialEq + 'static> WheelPicker<'a, T> {
                     let val = item.value.clone();
                     let len = self.items.len();
                     let focus_key = key_prefix.clone();
-                    row_el = row_el.on_press_handler(TxHandler::from_erased(
+                    row_el = row_el.on_press(TxHandler::from_erased(
                         move |mut s: StateAccess<'_>, tx: &mut Tx| {
                             if let Some(fk) = &focus_key {
                                 tx.focus(fk.clone(), false);

@@ -492,7 +492,7 @@ impl<S: 'static> TabBind for TabHandlers<S> {
         }
         if let Some(f) = self.double.clone() {
             let id = ctx.id.to_owned();
-            slot = slot.on_double_press_tx(move |s: &mut S, tx: &mut Tx| f(s, &id, tx));
+            slot = slot.on_double_press(move |s: &mut S, tx: &mut Tx| f(s, &id, tx));
         }
         if ctx.drag_out {
             return if select_early && self.select.is_some() { slot.press_on_down() } else { slot };

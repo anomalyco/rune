@@ -590,7 +590,7 @@ pub(super) fn build_fold_controls(
             btn = btn
                 .cursor(Cursor::Pointer)
                 .hover_fill(k.c.hover)
-                .on_press_handler(TxHandler::from_erased(move |s, tx| cb(s, start_line, tx)));
+                .on_press(TxHandler::from_erased(move |s, tx| cb(s, start_line, tx)));
         }
         out.push(btn);
     }

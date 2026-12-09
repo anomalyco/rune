@@ -489,11 +489,11 @@ impl Acts {
     }
     /// Queues a state-independent press handler receiving [`Tx`].
     pub fn press_tx_any(&mut self, f: impl Fn(&mut Tx) + 'static) {
-        self.0.push(Box::new(move |e: El| e.on_press_tx_any(f)));
+        self.0.push(Box::new(move |e: El| e.on_press(TxHandler::any(f))));
     }
     /// Queues a pre-erased [`TxHandler`] press handler (dropped when disabled).
     pub fn press_handler(&mut self, handler: TxHandler) {
-        self.0.push(Box::new(move |e: El| e.on_press_handler(handler)));
+        self.0.push(Box::new(move |e: El| e.on_press(handler)));
     }
     /// Attaches all queued handlers to `e` when `enabled` is true; drops them when disabled.
     pub fn apply(self, mut e: El, enabled: bool) -> El {
