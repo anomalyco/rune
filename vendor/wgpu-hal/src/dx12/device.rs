@@ -630,6 +630,20 @@ impl super::Device {
         Ok(compiled_shader)
     }
 
+    /// Clears cached HLSL source strings and compiled `ID3DBlob`/`IDxcBlob` buffers retained by
+    /// `shader_cache`, releasing their heap allocations and COM references outside the mutex lock.
+    /// Already-compiled `ID3D12PipelineState` objects remain valid; subsequent uncached pipeline
+    /// compilations repopulate entries on demand. Returns the number of evicted entries.
+    pub fn clear_shader_cache(&self) -> usize {
+        let dropped = {
+            let mut shader_cache = self.shader_cache.lock();
+            core::mem::take(&mut shader_cache.entries)
+        };
+        let count = dropped.len();
+        drop(dropped);
+        count
+    }
+
     pub fn raw_device(&self) -> &Direct3D12::ID3D12Device {
         &self.raw
     }

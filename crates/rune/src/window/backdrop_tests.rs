@@ -525,6 +525,7 @@ fn translucent_blur_window_redraw_does_not_ghost_previous_text() {
         gpu.queue.submit([enc.finish()]);
         (target.read(&gpu.device), drawn)
     };
+    assert_eq!(render_partial(&mut partial_rt, &mut partial_renderer, &mut damage, true).1, Ok(crate::render::KeptDraw::Whole));
     let (_, d1) = render_partial(&mut partial_rt, &mut partial_renderer, &mut damage, true);
     assert_eq!(d1, Ok(crate::render::KeptDraw::Whole));
     partial_rt.update(|label, _| *label = "Second");

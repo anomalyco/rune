@@ -733,13 +733,15 @@ mod damage_tests {
             assert_eq!(host.tick(), Err("not armed"), "frame 1 draws whole ({usage:?})");
             assert!(!host.last_was_armed);
 
-            // Frame 2 arms disjoint caret and populates retained texture (Whole catch-up).
-            assert_eq!(host.toggle_caret(), Ok(KeptDraw::Whole), "frame 2 catches up retained ({usage:?})");
-            assert!(host.last_was_armed);
+            // Frame 2 primes without allocating retained texture; frame 3 allocates and catches up whole.
+            assert_eq!(host.toggle_caret(), Ok(KeptDraw::Whole), "frame 2 primes retained ({usage:?})");
+            assert!(host.last_was_armed && !host.renderer.has_retained_damage());
+            assert_eq!(host.toggle_caret(), Ok(KeptDraw::Whole), "frame 3 catches up retained ({usage:?})");
+            assert!(host.last_was_armed && host.renderer.has_retained_damage());
 
-            // Frame 3 & 4 redraw only the blinking caret beside the stationary backdrop blur.
-            assert_eq!(host.toggle_caret(), Ok(KeptDraw::Partial), "frame 3 draws partial ({usage:?})");
+            // Frame 4 & 5 redraw only the blinking caret beside the stationary backdrop blur.
             assert_eq!(host.toggle_caret(), Ok(KeptDraw::Partial), "frame 4 draws partial ({usage:?})");
+            assert_eq!(host.toggle_caret(), Ok(KeptDraw::Partial), "frame 5 draws partial ({usage:?})");
 
             // Moving the caret onto the blur triggers a hazard abort and resets Damage.
             host.rt.update(|s, tx| {
@@ -780,6 +782,7 @@ mod damage_tests {
 
         assert_eq!(host.tick(), Err("not armed"));
         assert_eq!(host.toggle_caret(), Ok(KeptDraw::Whole));
+        assert_eq!(host.toggle_caret(), Ok(KeptDraw::Whole));
         assert_eq!(host.toggle_caret(), Ok(KeptDraw::Partial));
 
         // Explicit reset (detach_surface / trim_memory / scale change / MetalCopySrc reconfigure).
@@ -794,9 +797,10 @@ mod damage_tests {
         assert_eq!(host.toggle_caret(), Ok(KeptDraw::Whole));
         assert_eq!(host.toggle_caret(), Ok(KeptDraw::Partial));
 
-        // Surface resize forces whole re-seed, then resumes partial.
+        // Surface resize drops stale retained texture, primes, catches up whole, then resumes partial.
         host.resize((280, 220));
         assert_eq!(host.toggle_caret(), Err("not armed"));
+        assert_eq!(host.toggle_caret(), Ok(KeptDraw::Whole));
         assert_eq!(host.toggle_caret(), Ok(KeptDraw::Whole));
         assert_eq!(host.toggle_caret(), Ok(KeptDraw::Partial));
 
@@ -853,6 +857,7 @@ mod damage_tests {
 
         assert_eq!(host.tick(), Err("not armed"));
         assert_eq!(host.toggle_caret(), Ok(KeptDraw::Whole));
+        assert_eq!(host.toggle_caret(), Ok(KeptDraw::Whole));
         assert_eq!(host.toggle_caret(), Ok(KeptDraw::Partial));
     }
 
@@ -901,27 +906,30 @@ mod damage_tests {
             };
 
             assert_eq!(draw(&mut renderer, &mut damage, &mut rt, true).1, Err("not armed"));
-            let (px_whole, d_whole) = draw(&mut renderer, &mut damage, &mut rt, false);
+            assert_eq!(draw(&mut renderer, &mut damage, &mut rt, false).1, Ok(KeptDraw::Whole));
+            assert!(!renderer.has_retained_damage());
+            let (px_whole, d_whole) = draw(&mut renderer, &mut damage, &mut rt, true);
             assert_eq!(d_whole, Ok(KeptDraw::Whole));
             assert_eq!(px_whole, fresh(rt.core_mut()));
             assert!(renderer.has_retained_damage());
 
-            let (px_on, d_on) = draw(&mut renderer, &mut damage, &mut rt, true);
-            assert_eq!(d_on, Ok(KeptDraw::Partial));
-            assert_eq!(px_on, fresh(rt.core_mut()));
-            assert_ne!(px_on, px_whole, "caret pixels must change across blink");
-
             let (px_off, d_off) = draw(&mut renderer, &mut damage, &mut rt, false);
             assert_eq!(d_off, Ok(KeptDraw::Partial));
             assert_eq!(px_off, fresh(rt.core_mut()));
+            assert_ne!(px_off, px_whole, "caret pixels must change across blink");
 
-            // Mirrors hidden Android page teardown (`release_hidden_damage`): drops retained texture and re-seeds cleanly.
+            let (px_on, d_on) = draw(&mut renderer, &mut damage, &mut rt, true);
+            assert_eq!(d_on, Ok(KeptDraw::Partial));
+            assert_eq!(px_on, fresh(rt.core_mut()));
+
+            // Mirrors hidden Android page teardown (`release_hidden_damage`): drops retained texture and re-primes cleanly.
             damage.reset();
             renderer.release_damage_retained();
             assert!(!renderer.has_retained_damage());
             assert_eq!(draw(&mut renderer, &mut damage, &mut rt, true).1, Err("not armed"));
             assert_eq!(draw(&mut renderer, &mut damage, &mut rt, false).1, Ok(KeptDraw::Whole));
-            assert_eq!(draw(&mut renderer, &mut damage, &mut rt, true).1, Ok(KeptDraw::Partial));
+            assert_eq!(draw(&mut renderer, &mut damage, &mut rt, true).1, Ok(KeptDraw::Whole));
+            assert_eq!(draw(&mut renderer, &mut damage, &mut rt, false).1, Ok(KeptDraw::Partial));
         }
     }
 
@@ -935,6 +943,7 @@ mod damage_tests {
                 CaretScene { caret_on: true, blur: false, overlap_blur: false },
             );
             assert_eq!(host.tick(), Err("not armed"));
+            assert_eq!(host.toggle_caret(), Ok(KeptDraw::Whole));
             assert_eq!(host.toggle_caret(), Ok(KeptDraw::Whole));
             assert_eq!(host.toggle_caret(), Ok(KeptDraw::Partial));
 

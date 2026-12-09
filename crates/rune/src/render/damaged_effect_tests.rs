@@ -129,8 +129,10 @@ fn kept_scene(gpu: &Gpu, scene: Scene) -> (Runtime<Scene>, Renderer, Paint) {
     let mut renderer = Renderer::new(&gpu.device, OFFSCREEN_FORMAT);
     let mut paint = Paint::new(&gpu.device);
     let whole = [[0, 0, SIZE.0, SIZE.1]];
+    let (_, prime) = frame(gpu, &mut renderer, &mut rt, &mut paint, Some(Arm { rects: &whole, compositor: true, unchanged: true }), true);
+    assert_eq!(prime, Ok(KeptDraw::Whole), "first armed frame primes without allocating");
     let (_, drawn) = frame(gpu, &mut renderer, &mut rt, &mut paint, Some(Arm { rects: &whole, compositor: true, unchanged: true }), true);
-    assert_eq!(drawn, Ok(KeptDraw::Whole), "the first frame brings the kept frame current");
+    assert_eq!(drawn, Ok(KeptDraw::Whole), "second armed frame allocates and brings the kept frame current");
     (rt, renderer, paint)
 }
 
@@ -314,7 +316,10 @@ fn arm_damage_culled_includes_intersecting_effect_and_skips_disjoint_effect() {
         (drawn, marks, runs)
     };
 
-    // Frame 1: catch up whole.
+    // Frame 1 primes directly, frame 2 allocates and catches up whole.
+    let (d0, marks0, _) = step(&[[0, 0, size.0, size.1]]);
+    assert_eq!(d0, Ok(KeptDraw::Whole));
+    assert_eq!(marks0, vec![1, 2]);
     let (d1, marks1, _) = step(&[[0, 0, size.0, size.1]]);
     assert_eq!(d1, Ok(KeptDraw::Whole));
     assert_eq!(marks1, vec![1, 2]);

@@ -62,9 +62,10 @@ fn transparent_window_with_active_backdrop_does_not_ghost_previous_text_under_da
     assert_eq!(rt.clear_color(), [0.0; 4]);
 
     let mut renderer = Renderer::new(&gpu.device, OFFSCREEN_FORMAT);
-    // Frame 1 draws "MicaAlt" over the transparent root, catching up the retained texture whole.
+    // Frame 0 primes direct; frame 1 allocates & catches up the retained transparent texture whole.
+    assert_eq!(render_with_damage(&gpu, &mut renderer, &mut rt, size, true).1, Ok(KeptDraw::Whole));
     let (frame1, drawn1) = render_with_damage(&gpu, &mut renderer, &mut rt, size, true);
-    assert_eq!(drawn1, Ok(KeptDraw::Whole), "first transparent damage frame catches up whole");
+    assert_eq!(drawn1, Ok(KeptDraw::Whole), "second transparent damage frame catches up whole");
     assert!(frame1.as_chunks::<4>().0.iter().any(|px| px[3] > 0), "frame 1 must draw visible glyphs");
 
     // Frame 2 replaces the text with shorter "Mica" over the transparent root: the non-blending
@@ -101,8 +102,9 @@ fn transparent_window_with_active_backdrop_does_not_ghost_previous_text_under_da
     opaque_rt.frame(0.0);
     assert_eq!(opaque_rt.clear_color()[3], 1.0);
     let mut opaque_renderer = Renderer::new(&gpu.device, OFFSCREEN_FORMAT);
+    assert_eq!(render_with_damage(&gpu, &mut opaque_renderer, &mut opaque_rt, size, true).1, Ok(KeptDraw::Whole));
     let (_, op1) = render_with_damage(&gpu, &mut opaque_renderer, &mut opaque_rt, size, true);
-    assert_eq!(op1, Ok(KeptDraw::Whole), "first kept frame draws whole and must present whole");
+    assert_eq!(op1, Ok(KeptDraw::Whole), "kept catch-up frame draws whole and must present whole");
     opaque_rt.update(|s, tx| {
         *s = "Mica".to_owned();
         tx.instant();
@@ -180,10 +182,8 @@ fn surface_to_empty_surface_catchup_requests_whole_present() {
         *s = empty;
         tx.instant();
     });
-    assert_eq!(step(&mut rt, [0, 0, 16, 16]), Ok(KeptDraw::Whole));
-
-    // Frame 3: kept frame is now current and synced with the last whole present, so partial
-    // redraw and partial present resume.
+    for _ in 0..2 { assert_eq!(step(&mut rt, [0, 0, 16, 16]), Ok(KeptDraw::Whole)); }
+    // Kept frame is now current and synced with the last whole present, so partial redraw resumes.
     assert_eq!(step(&mut rt, [0, 0, 16, 16]), Ok(KeptDraw::Partial));
 }
 
@@ -254,9 +254,10 @@ fn non_copy_dst_blit_fallback_and_copy_path_match_fresh_and_clip_to_damage_rect(
             rt.frame(0.0);
 
             let mut renderer = Renderer::new(&gpu.device, format);
-            // Frame 1: first armed frame catches up whole and copies or blits to target.
+            // Frame 0 primes direct; frame 1 allocates & catches up whole and copies or blits to target.
+            assert_eq!(render_target_with_usage(&gpu, &mut renderer, &mut rt, size, format, Some(&[[100, 16, 40, 40]]), copy_dst).1, Ok(KeptDraw::Whole));
             let (frame1, d1) = render_target_with_usage(&gpu, &mut renderer, &mut rt, size, format, Some(&[[100, 16, 40, 40]]), copy_dst);
-            assert_eq!(d1, Ok(KeptDraw::Whole), "first frame must catch up whole ({format:?}, copy_dst={copy_dst})");
+            assert_eq!(d1, Ok(KeptDraw::Whole), "catch-up frame must draw whole ({format:?}, copy_dst={copy_dst})");
 
             let mut fresh1_rt = Runtime::new(0u8, view, (size.0 as f32, size.1 as f32), Env::new(true, 1.0));
             fresh1_rt.core_mut().set_srgb_blend(srgb_blend);
@@ -330,16 +331,15 @@ fn format_switch_and_resize_invalidate_retained_damage_on_blit_path() {
     rt.frame(0.0);
     let mut renderer = Renderer::new(&gpu.device, OFFSCREEN_FORMAT);
 
-    // Frame 1 & 2 on Rgba8Unorm without COPY_DST: catch-up whole, then partial.
-    let (_, d1) = render_target_with_usage(&gpu, &mut renderer, &mut rt, size1, OFFSCREEN_FORMAT, Some(&[[10, 10, 52, 36]]), false);
-    assert_eq!(d1, Ok(KeptDraw::Whole));
-    let (_, d2) = render_target_with_usage(&gpu, &mut renderer, &mut rt, size1, OFFSCREEN_FORMAT, Some(&[[10, 10, 52, 36]]), false);
-    assert_eq!(d2, Ok(KeptDraw::Partial));
+    // Prime, catch-up whole, then partial on Rgba8Unorm without COPY_DST.
+    for _ in 0..2 { assert_eq!(render_target_with_usage(&gpu, &mut renderer, &mut rt, size1, OFFSCREEN_FORMAT, Some(&[[10, 10, 52, 36]]), false).1, Ok(KeptDraw::Whole)); }
+    assert_eq!(render_target_with_usage(&gpu, &mut renderer, &mut rt, size1, OFFSCREEN_FORMAT, Some(&[[10, 10, 52, 36]]), false).1, Ok(KeptDraw::Partial));
 
-    // Blend/format switch invalidates retained texture and blit pipeline -> must catch up whole.
+    // Blend/format switch invalidates retained texture and blit pipeline -> primes, catches up, resumes partial.
     renderer.set_format(&gpu.device, OFFSCREEN_FORMAT_LINEAR);
     rt.core_mut().set_srgb_blend(false);
     rt.frame(0.0);
+    assert_eq!(render_target_with_usage(&gpu, &mut renderer, &mut rt, size1, OFFSCREEN_FORMAT_LINEAR, Some(&[[10, 10, 52, 36]]), false).1, Ok(KeptDraw::Whole));
     let (after_fmt, d3) = render_target_with_usage(&gpu, &mut renderer, &mut rt, size1, OFFSCREEN_FORMAT_LINEAR, Some(&[[10, 10, 52, 36]]), false);
     assert_eq!(d3, Ok(KeptDraw::Whole), "format switch must invalidate retained damage texture");
     let (_, d4) = render_target_with_usage(&gpu, &mut renderer, &mut rt, size1, OFFSCREEN_FORMAT_LINEAR, Some(&[[10, 10, 52, 36]]), false);
@@ -360,6 +360,7 @@ fn format_switch_and_resize_invalidate_retained_damage_on_blit_path() {
         tx.instant();
     });
     rt.frame(0.0);
+    assert_eq!(render_target_with_usage(&gpu, &mut renderer, &mut rt, size2, OFFSCREEN_FORMAT_LINEAR, Some(&[[10, 10, 52, 36]]), false).1, Ok(KeptDraw::Whole));
     let (after_resize, d5) = render_target_with_usage(&gpu, &mut renderer, &mut rt, size2, OFFSCREEN_FORMAT_LINEAR, Some(&[[10, 10, 52, 36]]), false);
     assert_eq!(d5, Ok(KeptDraw::Whole), "resize must invalidate retained damage texture");
     let (_, d6) = render_target_with_usage(&gpu, &mut renderer, &mut rt, size2, OFFSCREEN_FORMAT_LINEAR, Some(&[[10, 10, 52, 36]]), false);
@@ -397,9 +398,10 @@ fn give_back_unseen_drops_retained_damage_texture_and_wakes_cleanly() {
     #[cfg(feature = "test-gpu-counters")]
     let base_textures = gpu.device.get_internal_counters().hal.textures.read();
 
-    // Two armed frames populate and reuse the retained full-window damage texture.
-    let (_, d1) = render_target_with_usage(&gpu, &mut renderer, &mut rt, size, OFFSCREEN_FORMAT, Some(&[[10, 10, 52, 36]]), true);
-    assert_eq!(d1, Ok(KeptDraw::Whole));
+    // First armed frame primes without allocating; second allocates & catches up; third is partial.
+    assert_eq!(render_target_with_usage(&gpu, &mut renderer, &mut rt, size, OFFSCREEN_FORMAT, Some(&[[10, 10, 52, 36]]), true).1, Ok(KeptDraw::Whole));
+    assert!(!renderer.has_retained_damage());
+    assert_eq!(render_target_with_usage(&gpu, &mut renderer, &mut rt, size, OFFSCREEN_FORMAT, Some(&[[10, 10, 52, 36]]), true).1, Ok(KeptDraw::Whole));
     let (before_hide, d2) = render_target_with_usage(&gpu, &mut renderer, &mut rt, size, OFFSCREEN_FORMAT, Some(&[[10, 10, 52, 36]]), true);
     assert_eq!(d2, Ok(KeptDraw::Partial));
     assert!(renderer.has_retained_damage());
@@ -423,10 +425,10 @@ fn give_back_unseen_drops_retained_damage_texture_and_wakes_cleanly() {
             assert!(!renderer.has_retained_damage(), "give_back({all}) drops retained damage texture");
             #[cfg(feature = "test-gpu-counters")]
             assert_eq!(gpu.device.get_internal_counters().hal.textures.read(), base_textures, "give_back({all}) frees HAL texture");
+            let (after_prime, d_prime) = render_target_with_usage(&gpu, &mut renderer, &mut rt, size, OFFSCREEN_FORMAT, Some(&[[10, 10, 52, 36]]), true);
+            assert_eq!((d_prime, after_prime == before_hide, renderer.has_retained_damage()), (Ok(KeptDraw::Whole), true, false));
             let (after_wake, d_wake) = render_target_with_usage(&gpu, &mut renderer, &mut rt, size, OFFSCREEN_FORMAT, Some(&[[10, 10, 52, 36]]), true);
-            assert_eq!(d_wake, Ok(KeptDraw::Whole), "first armed frame after give_back({all}) redraws whole");
-            assert_eq!(after_wake, before_hide, "wake catch-up after give_back({all}) matches pre-rest pixels");
-            assert!(renderer.has_retained_damage());
+            assert_eq!((d_wake, after_wake == before_hide, renderer.has_retained_damage()), (Ok(KeptDraw::Whole), true, true));
         } else {
             assert!(renderer.has_retained_damage(), "non-macOS visible idle rest keeps retained damage warm");
         }
@@ -469,8 +471,7 @@ fn a_poisoned_damage_lock_still_arms_draws_and_reports() {
     assert!(!renderer.damage.is_poisoned(), "and the lock is whole again");
     assert_eq!(renderer.damage_drawn(), Err("not armed"));
     let rects: &[[u32; 4]] = &[[10, 10, 52, 36]];
-    let (_, first) = render_target_with_usage(&gpu, &mut renderer, &mut rt, size, OFFSCREEN_FORMAT, Some(rects), true);
-    assert_eq!(first, Ok(KeptDraw::Whole));
+    for _ in 0..2 { assert_eq!(render_target_with_usage(&gpu, &mut renderer, &mut rt, size, OFFSCREEN_FORMAT, Some(rects), true).1, Ok(KeptDraw::Whole)); }
     let (partial, second) = render_target_with_usage(&gpu, &mut renderer, &mut rt, size, OFFSCREEN_FORMAT, Some(rects), true);
     assert_eq!(second, Ok(KeptDraw::Partial));
     assert!(renderer.has_retained_damage());
@@ -567,12 +568,13 @@ fn arm_loop_partial_redraw_presents_full_drawable_across_copy_and_blit_paths() {
         assert!(!used1);
         assert!(d1.is_err(), "first ordinary frame draws whole");
 
-        // Frame 2: loop-only step catches up the retained texture (KeptDraw::Whole).
-        rt.wall_start = Some(start - std::time::Duration::from_millis(250));
-        let p2 = rt.core_mut().loop_step(1.0 / 60.0).expect("frame 2 loop_step");
-        let (_, d2, used2) = draw_once(&mut renderer, &mut damage, &mut rt, Some(&p2), swap);
-        assert!(used2, "frame 2 uses arm_loop (copy_dst={copy_dst})");
-        assert_eq!(d2, Ok(KeptDraw::Whole), "first kept loop frame catches up whole");
+        // Frames 2..3: first loop-only step primes direct, second allocates & catches up retained (KeptDraw::Whole).
+        for ms in [125, 250] {
+            rt.wall_start = Some(start - std::time::Duration::from_millis(ms));
+            let p = rt.core_mut().loop_step(1.0 / 60.0).expect("loop_step");
+            let (_, d, used) = draw_once(&mut renderer, &mut damage, &mut rt, Some(&p), swap);
+            assert!(used && d == Ok(KeptDraw::Whole), "ms={ms} (copy_dst={copy_dst})");
+        }
 
         // Frame 3: steady loop-only step draws only the spinner rect into kept and copies/blits
         // the full image into a fresh drawable (KeptDraw::Partial).
@@ -630,17 +632,19 @@ fn arm_cycle_shares_arc_runs_and_clear_retained_resets_state() {
     let size = (80, 48);
     renderer.arm_cycle(&gpu.device, &gpu.queue, 7, &insts, &[0], clear, size, OFFSCREEN_FORMAT, false).expect("first arm_cycle");
     let first_runs = lock(&renderer.damage).runs.clone().expect("runs populated");
-    assert!(lock(&renderer.damage).blit.is_some(), "non-copy_dst prepares blit pipeline");
+    assert!(lock(&renderer.damage).blit.is_none(), "first priming arm_cycle defers blit pipeline");
+    lock(&renderer.damage).retained.step(RetainedEvent::FinishDraw);
 
     renderer.arm_cycle(&gpu.device, &gpu.queue, 7, &insts, &[0], clear, size, OFFSCREEN_FORMAT, false).expect("cached arm_cycle");
     let second_runs = lock(&renderer.damage).runs.clone().expect("runs populated on cache hit");
+    assert!(lock(&renderer.damage).blit.is_some(), "second consecutive arm_cycle prepares blit pipeline");
     assert!(std::sync::Arc::ptr_eq(&first_runs, &second_runs), "cached arm_cycle shares Arc<Vec<Vec<Range<u32>>>> without deep cloning");
 
     #[cfg(not(target_arch = "wasm32"))]
     {
         renderer.release_damage_retained();
         let d = lock(&renderer.damage);
-        assert!(d.retained.is_none() && d.armed.is_empty() && d.runs.is_none() && d.drawn.is_none());
+        assert!(matches!(d.retained, RetainedState::Cold) && d.armed.is_empty() && d.runs.is_none() && d.drawn.is_none());
         assert!(d.blit.is_some(), "release_damage_retained preserves blit pipeline");
     }
 
@@ -650,7 +654,7 @@ fn arm_cycle_shares_arc_runs_and_clear_retained_resets_state() {
 
     renderer.invalidate_damage();
     let d = lock(&renderer.damage);
-    assert!(d.retained.is_none() && d.blit.is_none() && d.armed.is_empty() && d.runs.is_none() && d.drawn.is_none());
+    assert!(matches!(d.retained, RetainedState::Cold) && d.blit.is_none() && d.armed.is_empty() && d.runs.is_none() && d.drawn.is_none());
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -725,7 +729,7 @@ fn changed_group_partial_redraw_updates_shadow_overflowing_child_nested_and_life
     };
 
     assert!(draw_step(&mut rt).1.is_err(), "first frame draws whole");
-    assert_eq!(draw_step(&mut rt).1, Ok(KeptDraw::Whole), "kept frame catches up");
+    for _ in 0..2 { assert_eq!(draw_step(&mut rt).1, Ok(KeptDraw::Whole), "prime & catch up"); }
 
     for next in 1..CASES.len() as u8 {
         let label = CASES[next as usize].label;
@@ -844,11 +848,13 @@ fn arm_loop_transparent_overlay_rotating_icon_matches_fresh_across_copy_and_blit
         assert!(!used1);
         assert!(d1.is_err(), "first ordinary overlay frame draws whole");
 
-        // Frame 2: loop-only step catches up the retained transparent texture whole.
+        // Frames 2..3: first loop step primes direct, second catches up the retained transparent texture whole.
+        let p2a = rt.core_mut().loop_step(0.05).expect("prime loop_step");
+        let (_, d2a, u2a) = draw_once(&mut renderer, &mut damage, &mut rt, Some(&p2a), swap);
+        assert!(u2a && d2a == Ok(KeptDraw::Whole));
         let p2 = rt.core_mut().loop_step(0.15).expect("frame 2 loop_step");
         let (px2, d2, used2) = draw_once(&mut renderer, &mut damage, &mut rt, Some(&p2), swap);
-        assert!(used2, "frame 2 uses arm_loop on transparent overlay (copy_dst={copy_dst})");
-        assert_eq!(d2, Ok(KeptDraw::Whole));
+        assert!(used2 && d2 == Ok(KeptDraw::Whole), "frame 2 (copy_dst={copy_dst})");
 
         // Frame 3 & 4: steady loop-only steps rotate further; non-blending transparent clear must
         // erase the previous angle's pixels inside the icon rect with zero ghosting.
@@ -940,14 +946,16 @@ fn arm_damage_culled_culls_unrelated_instances_layers_and_populates_pending_cach
     let right_rect = [[206, 12, 32, 32]];
     let left_rect = [[2, 40, 46, 30]];
 
-    // Frame 1: catch up the retained transparent texture whole and populate the initial cache.
-    renderer.prepare_ui(&gpu.device, &gpu.queue, &mut rt.text.atlas, &rt.instances, size);
-    renderer.arm_damage_culled(&gpu.device, &gpu.queue, &rt.instances, &[[0, 0, size.0, size.1]], [0.0; 4], size, OFFSCREEN_FORMAT, true);
-    let mut enc = gpu.device.create_command_encoder(&Default::default());
-    renderer.draw(&mut enc, &tex_view, [0.0; 4]);
-    assert_eq!(renderer.damage_drawn(), Ok(KeptDraw::Whole));
+    // Frames 1..2: prime direct then catch up the retained transparent texture whole and populate cache.
+    for _ in 0..2 {
+        renderer.prepare_ui(&gpu.device, &gpu.queue, &mut rt.text.atlas, &rt.instances, size);
+        renderer.arm_damage_culled(&gpu.device, &gpu.queue, &rt.instances, &[[0, 0, size.0, size.1]], [0.0; 4], size, OFFSCREEN_FORMAT, true);
+        let mut enc = gpu.device.create_command_encoder(&Default::default());
+        renderer.draw(&mut enc, &tex_view, [0.0; 4]);
+        assert_eq!(renderer.damage_drawn(), Ok(KeptDraw::Whole));
+        renderer.submit(&gpu.queue, enc);
+    }
     assert!(!renderer.layers.has_pending_cache_renders(), "whole catch-up populates cache renders");
-    renderer.submit(&gpu.queue, enc);
 
     // Frame 2: only right_rect changes; left instances and layers are culled out.
     rt.update(|s, tx| { s.right_lit = true; tx.instant(); });

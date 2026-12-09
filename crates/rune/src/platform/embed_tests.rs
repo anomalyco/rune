@@ -330,10 +330,11 @@ fn layer_host_partial_redraw_preserves_framebuffer_only_and_resets_on_lifecycle(
         host.core.damage.last_drawn()
     };
 
-    // Frame 1 whole, Frame 2 catch-up Whole, Frame 3 Partial — all with framebufferOnly = YES.
+    // Frame 1 whole, Frame 2 prime Whole, Frame 3 catch-up Whole, Frame 4 Partial — all with framebufferOnly = YES.
     assert!(host.frame().drew);
     assert_eq!(host.core.damage.last_drawn(), Some(Err("not armed")));
     assert!(fb_only(&layer1));
+    assert_eq!(toggle(&mut host), Some(Ok(KeptDraw::Whole)));
     assert_eq!(toggle(&mut host), Some(Ok(KeptDraw::Whole)));
     assert!(fb_only(&layer1));
     assert_eq!(toggle(&mut host), Some(Ok(KeptDraw::Partial)));
@@ -343,9 +344,10 @@ fn layer_host_partial_redraw_preserves_framebuffer_only_and_resets_on_lifecycle(
     host.resize((240.0, 240.0), 1.0);
     assert_eq!(toggle(&mut host), Some(Ok(KeptDraw::Partial)));
 
-    // Pixel-size resize resets damage cleanly.
+    // Pixel-size resize drops stale retained texture, primes, catches up, then resumes partial.
     host.resize((260.0, 240.0), 1.0);
     assert_eq!(toggle(&mut host), Some(Err("not armed")));
+    assert_eq!(toggle(&mut host), Some(Ok(KeptDraw::Whole)));
     assert_eq!(toggle(&mut host), Some(Ok(KeptDraw::Whole)));
     assert_eq!(toggle(&mut host), Some(Ok(KeptDraw::Partial)));
 
@@ -353,11 +355,12 @@ fn layer_host_partial_redraw_preserves_framebuffer_only_and_resets_on_lifecycle(
     host.resize((130.0, 120.0), 2.0);
     assert_eq!(toggle(&mut host), Some(Err("not armed")));
 
-    // Zero-size pause resets damage cleanly.
+    // Zero-size pause + new pixel size drops stale retained texture and re-primes cleanly.
     host.resize((0.0, 0.0), 2.0);
     assert!(!host.frame().drew);
     host.resize((240.0, 240.0), 1.0);
     assert_eq!(toggle(&mut host), Some(Err("not armed")));
+    assert_eq!(toggle(&mut host), Some(Ok(KeptDraw::Whole)));
     assert_eq!(toggle(&mut host), Some(Ok(KeptDraw::Whole)));
     assert_eq!(toggle(&mut host), Some(Ok(KeptDraw::Partial)));
 
@@ -378,6 +381,7 @@ fn layer_host_partial_redraw_preserves_framebuffer_only_and_resets_on_lifecycle(
         .expect("reattach CAMetalLayer");
     }
     assert_eq!(toggle(&mut host), Some(Err("not armed")));
+    assert_eq!(toggle(&mut host), Some(Ok(KeptDraw::Whole)));
     assert_eq!(toggle(&mut host), Some(Ok(KeptDraw::Whole)));
     assert_eq!(toggle(&mut host), Some(Ok(KeptDraw::Partial)));
     assert!(fb_only(&layer2));
