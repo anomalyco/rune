@@ -97,10 +97,10 @@ impl RuntimeCore {
         glyph_count: &mut usize,
     ) -> Option<usize> {
         let s = self.env.scale;
-        let link_fx = self.tree.nodes[i].text.is_some().then(|| self.link_fx(i));
+        let link_fx = self.tree.nodes[i].text().is_some().then(|| self.link_fx(i));
         let node_id = self.tree.nodes[i].id;
         let text_color = self.tree.nodes[i].vis.icon.as_ref().map(|(_, c)| *c)
-            .or_else(|| self.tree.nodes[i].text.as_ref().map(|sp| sp.color))
+            .or_else(|| self.tree.nodes[i].text().map(|sp| sp.color))
             .map(|c| self.color(node_id, P_TEXT, c));
         // A terminal's cell grid paints its rows itself (`grid.rs`).
         if let Some(g) = self.tree.nodes[i].vis.grid.as_deref() {
@@ -113,11 +113,11 @@ impl RuntimeCore {
         if let (Some((ic, _)), Some(tc)) = (self.tree.nodes[i].vis.icon.clone(), text_color) {
             self.paint_leaf_icon(i, &b, &ic, group, tc);
             None
-        } else if self.tree.nodes[i].text.as_deref().is_some_and(|t| t.positioned().is_some()) {
+        } else if self.tree.nodes[i].text_spec().is_some_and(|t| t.positioned().is_some()) {
             let text_start = self.instances.len();
             self.paint_positioned_text(i, &b, text_color, sel_ranges, mark_ranges);
             Some(text_start)
-        } else if self.tree.nodes[i].text.is_some() && self.tree.nodes[i].text_layout.is_some() {
+        } else if self.tree.nodes[i].text().is_some() && self.tree.nodes[i].text_layout().is_some() {
             let (Some(tc), Some(lfx)) = (text_color, link_fx) else { return None };
             self.paint_leaf_text(i, &b, group, tc, lfx, sel_ranges, mark_ranges, glyph_count)
         } else {

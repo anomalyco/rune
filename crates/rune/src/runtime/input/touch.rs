@@ -434,7 +434,7 @@ impl RuntimeCore {
                     break;
                 }
             }
-            at = self.tree.nodes[i].parent;
+            at = self.tree.nodes[i].parent();
         }
         targets
     }

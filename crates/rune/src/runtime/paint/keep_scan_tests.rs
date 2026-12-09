@@ -23,7 +23,7 @@ fn make(mark: bool) -> Runtime<State> {
     let mut rt = Runtime::new(State { mark: None }, view, (320.0, 320.0), Env::new(true, 2.0));
     rt.frame(0.0);
     if mark {
-        rt.state.mark = Some(rt.core().tree.nodes[idx(&rt, "t2")].path.clone());
+        rt.state.mark = Some(rt.core().tree.nodes[idx(&rt, "t2")].path.to_string());
         rt.invalidate();
         rt.frame(1.0 / 60.0);
     }

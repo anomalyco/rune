@@ -460,7 +460,7 @@ fn ancestor_chain_valid(
         if steps > m.nodes.len() {
             return None;
         }
-        let p = m.nodes[child].parent?;
+        let p = m.nodes[child].parent()?;
         let pn = m.nodes.get(p)?;
         if pn.is_moved_stub()
             || pn.virtual_items()
@@ -475,7 +475,7 @@ fn ancestor_chain_valid(
         }
         if pn.virtual_list() {
             let row_key = m.nodes[child].key.as_deref()?;
-            let pv = m.virtuals.get(&pn.path)?;
+            let pv = m.virtuals.get(pn.path.as_str())?;
             if !pv.shown.contains(row_key)
                 || !pv.index_of(row_key).is_some_and(|i| pv.is_mounted(i))
                 || !pv.selection.pins.source().and_then(|s| s.rebuild()).is_some_and(|r| r.is_tracked())

@@ -25,7 +25,7 @@ impl state::PaintState {
         let mut done = Vec::new();
         for (fi, f) in flights.iter_mut().enumerate() {
             let Some((i, n)) = nodes.iter().enumerate().find(|(_, n)| f.lands(&n.path, n.key.as_deref())) else { continue };
-            let (Some(spec), Some(layout)) = (&n.text, n.text_layout.as_ref().and_then(TextLayout::single)) else { done.push(fi); continue };
+            let (Some(spec), Some(layout)) = (&n.text(), n.text_layout().and_then(TextLayout::single)) else { done.push(fi); continue };
             // Both ends are measured by their laid-out text, so a destination box wider than its
             // text (a body stretched across a column) doesn't scale the flight.
             let (target, origin) = text_extent(n, spec, TextFlow::Single(layout), self.drawn[i], s);
@@ -39,7 +39,7 @@ impl state::PaintState {
             f.presented = MRect::new(edges[0], edges[1], edges[2] - edges[0], edges[3] - edges[1]);
             let p = f.progress(now, reduced);
             let (source_alpha, target_alpha) = f.alphas(target, now, reduced);
-            let actual_clip = screen_clip_of(n.parent, &self.inh_scratch, &self.turn_scratch).map(|v| v / s);
+            let actual_clip = screen_clip_of(n.parent(), &self.inh_scratch, &self.turn_scratch).map(|v| v / s);
             let actual_clip = [actual_clip[0].max(0.0), actual_clip[1].max(0.0), actual_clip[2].min(viewport[2]), actual_clip[3].min(viewport[3])];
             let current = f.presented;
             let zoom = current.w / f.source.w;
@@ -55,7 +55,7 @@ impl state::PaintState {
             f.clip = if reduced { actual_clip } else { clip };
             f.source_alpha = source_alpha;
             f.target_alpha = target_alpha;
-            let final_fade = n.parent.and_then(|p| self.inh_scratch.get(p)).map_or([0.0; 4], |h| self.inh_cold_of(h).fade.map(|v| v / s));
+            let final_fade = n.parent().and_then(|p| self.inh_scratch.get(p)).map_or([0.0; 4], |h| self.inh_cold_of(h).fade.map(|v| v / s));
             let fade = [0.0; 4];
             if self.is_snapshot() {
                 if source_alpha > 0.0 || target_alpha > 0.0 {

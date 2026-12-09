@@ -253,8 +253,8 @@ fn split_button_pattern_and_state_precedence() {
     let paints = rt.core().paints();
     let p_path = rt.core().tree.nodes[idx_of(&rt, "primary")].path.clone();
     let d_path = rt.core().tree.nodes[idx_of(&rt, "divider")].path.clone();
-    let pp = &paints[&(p_path, false)];
-    let dp = &paints[&(d_path, false)];
+    let pp = &paints[&(p_path.to_string(), false)];
+    let dp = &paints[&(d_path.to_string(), false)];
     assert!(approx4(pp.colors[C_FILL].premul(1.0), grp_f.premul(1.0), 1e-4));
     assert!(approx4(pp.colors[C_BORDER].premul(1.0), frame_c.premul(1.0), 1e-4));
     assert_eq!(pp.pointer[0], 1.0, "primary paint probe tracks group weight");
@@ -532,7 +532,7 @@ fn group_motion_midpoint_fade_gradients_and_cache_invalidation() {
     assert!(grad_rects.iter().any(|i| approx4(i.fill, solid_g.premul(1.0), 1e-4)), "replacement group_fill painted");
     assert!(grad_rects.iter().any(|i| approx4(i.border, solid_g.premul(1.0), 1e-4)), "replacement group_border painted");
     let g_path = rt.core().tree.nodes[idx_of(&rt, "grad")].path.clone();
-    assert_eq!(rt.core().paints()[&(g_path, false)].colors[C_GRADIENT].a, 0.0);
+    assert_eq!(rt.core().paints()[&(g_path.to_string(), false)].colors[C_GRADIENT].a, 0.0);
     assert_ne!(cache_sig(&rt), sig_rest, ".cache() invalidates on outer group hover / group_motion");
 
     // Settle fader to 1.0.

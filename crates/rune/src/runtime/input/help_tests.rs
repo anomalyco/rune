@@ -83,7 +83,7 @@ fn a_link_shows_its_own_help_under_its_glyphs() {
     for k in [1.0, 1.6] {
         let mut rt = Runtime::new(k, linked, (400.0, 300.0), Env::new(true, 2.0));
         rt.frame(0.0);
-        let i = rt.tree.nodes.iter().position(|n| n.text.is_some()).unwrap();
+        let i = rt.tree.nodes.iter().position(|n| n.text().is_some()).unwrap();
         let boxes = rt.link_boxes(i, rt.drawn_box(i));
         let b = boxes.iter().find(|(j, _)| *j == 1).unwrap().1;
         let a = boxes.iter().find(|(j, _)| *j == 0).unwrap().1;
@@ -172,10 +172,10 @@ fn link_tooltip_lays_out_only_hovered_link() {
     let mut rt = Runtime::new(Doc { body, links }, view, (320.0, 500.0), Env::new(true, 1.0));
     rt.frame(0.0);
 
-    let i = rt.tree.nodes.iter().position(|n| n.text.is_some()).expect("text node");
+    let i = rt.tree.nodes.iter().position(|n| n.text().is_some()).expect("text node");
     let drawn_boxes = rt.link_boxes(i, rt.drawn_box(i));
     let link_index = |rt: &Runtime<Doc>, id: &str| {
-        rt.tree.nodes[i].text.as_ref().unwrap().cold.links.iter().position(|l| l.id == id).unwrap()
+        rt.tree.nodes[i].text().unwrap().cold.links.iter().position(|l| l.id == id).unwrap()
     };
     let wrapped_k = link_index(&rt, "wrapped");
     let wrapped_boxes = drawn_boxes.iter().filter(|(j, _)| *j == wrapped_k).count();
@@ -280,13 +280,13 @@ fn link_help_hits_lay_out_only_links_with_help() {
     let plain_rect = rt.drawn_box(plain_i);
     let all_boxes = rt.link_boxes(doc_i, doc_rect);
 
-    let wrapped_k = rt.tree.nodes[doc_i].text.as_ref().unwrap().cold.links.iter()
+    let wrapped_k = rt.tree.nodes[doc_i].text().unwrap().cold.links.iter()
         .position(|l| l.id == "wrapped").unwrap();
     let wrapped_boxes: Vec<[f32; 4]> = all_boxes.iter().filter(|(j, _)| *j == wrapped_k).map(|(_, r)| *r).collect();
     assert!(wrapped_boxes.len() >= 2, "expected wrapped link to span at least 2 line boxes, got {}", wrapped_boxes.len());
 
     // Expected help hits computed from laying out every link and filtering to those with help.
-    let has_help: Vec<bool> = rt.tree.nodes[doc_i].text.as_ref().unwrap().cold.links.iter()
+    let has_help: Vec<bool> = rt.tree.nodes[doc_i].text().unwrap().cold.links.iter()
         .map(|l| l.help.is_some())
         .collect();
     let expected_for_clip = |clip: [f32; 4], seq: usize| -> Vec<(super::NodeId, [f32; 4], usize, Option<usize>)> {
@@ -727,7 +727,7 @@ fn an_inline_icon_shows_its_own_help_under_its_square() {
     for k in [1.0, 1.6] {
         let mut rt = Runtime::new(k, iconed, (400.0, 300.0), Env::new(true, 2.0));
         rt.frame(0.0);
-        let i = rt.tree.nodes.iter().position(|n| n.text.is_some()).unwrap();
+        let i = rt.tree.nodes.iter().position(|n| n.text().is_some()).unwrap();
         let boxes = rt.core().inline_icon_boxes(i, rt.drawn_box(i));
         assert_eq!(boxes.len(), 1, "zoom {k}: one icon with help: {boxes:?}");
         let (pill, b) = boxes[0];
@@ -748,7 +748,7 @@ fn an_inline_icon_shows_its_own_help_under_its_square() {
 fn an_inline_icons_help_is_its_own_over_its_elements() {
     let mut rt = Runtime::new(-1.0, iconed, (400.0, 300.0), Env::new(true, 2.0));
     rt.frame(0.0);
-    let i = rt.tree.nodes.iter().position(|n| n.text.is_some()).unwrap();
+    let i = rt.tree.nodes.iter().position(|n| n.text().is_some()).unwrap();
     let (b, e) = (rt.core().inline_icon_boxes(i, rt.drawn_box(i))[0].1, rt.drawn_box(i));
     let (text, _) = rest(&mut rt, (b[0] + b[2]) * 0.5, (b[1] + b[3]) * 0.5).expect("tip on the icon");
     assert_eq!(text, "From the terminal");

@@ -110,7 +110,7 @@ fn el_mono_tab_columns_measures_highlights_copies_and_exposes_raw_tabs_in_a11y()
 
     // Highlight byte offsets stay on authored bytes and shift geometrically with tab width.
     let x_pos = |k: &str| {
-        let layout = node_by_key(&rt, k).text_layout.as_ref().unwrap().single().unwrap();
+        let layout = node_by_key(&rt, k).text_layout().unwrap().single().unwrap();
         let boxes = crate::text::range_boxes(layout, x_byte, x_byte + 1, false);
         assert_eq!(boxes.len(), 1);
         boxes[0].0.x0 as f32
@@ -120,7 +120,7 @@ fn el_mono_tab_columns_measures_highlights_copies_and_exposes_raw_tabs_in_a11y()
 
     // Authored content and copy slice keep raw `\t` intact.
     for key in ["t1", "t2", "t4", "t8"] {
-        let spec = node_by_key(&rt, key).text.as_ref().unwrap();
+        let spec = node_by_key(&rt, key).text().unwrap();
         assert_eq!(spec.content, SRC);
         assert_eq!(spec.copy_slice(0, spec.content.len() as u32).as_deref(), Some(SRC));
         assert_eq!(spec.cold.highlights[0].start as usize, x_byte);
@@ -207,8 +207,8 @@ fn live_text_and_text_input_preserve_custom_mono_tab_columns() {
     // Tick live text; single-line live fast-path must not drop custom `mono_tab_columns`.
     rt.state.live.set("\tnext");
     rt.frame(0.016);
-    let live_layout = node_by_key(&rt, "live").text_layout.as_ref().unwrap().single().unwrap();
-    let ref_layout = node_by_key(&rt, "ref_live").text_layout.as_ref().unwrap().single().unwrap();
+    let live_layout = node_by_key(&rt, "live").text_layout().unwrap().single().unwrap();
+    let ref_layout = node_by_key(&rt, "ref_live").text_layout().unwrap().single().unwrap();
     assert!(
         (live_layout.full_width() - ref_layout.full_width()).abs() < 0.75,
         "live_text width {} != 2-space ref {}",
@@ -218,9 +218,9 @@ fn live_text_and_text_input_preserve_custom_mono_tab_columns() {
 
     // Multi-line `text_input` keeps raw `\t` and positions byte 1 at 2 spaces, not 4.
     let field_node = node_by_key(&rt, "field");
-    assert_eq!(field_node.text.as_ref().unwrap().display_str(field_node.input.as_deref()), "\tline1\n\tline2");
+    assert_eq!(field_node.text().unwrap().display_str(field_node.input.as_deref()), "\tline1\n\tline2");
     let field_x = field_node
-        .text_layout
+        .text_layout()
         .as_ref()
         .unwrap()
         .view()

@@ -51,7 +51,7 @@ fn has_stationary_clip_ancestor(nodes: &[Node], mut cur: Option<usize>) -> bool 
         if pn.vis.clip.is_some() && pn.vis.clip_axes.x() {
             return true;
         }
-        cur = pn.parent;
+        cur = pn.parent();
     }
     false
 }
@@ -71,7 +71,7 @@ fn has_anchored_overlay_targeting(
             if matches!(scene.phase(nodes[c].id), Some(rune_motion::Phase::Exiting { .. })) {
                 return true;
             }
-            cur = nodes[c].parent;
+            cur = nodes[c].parent();
         }
         false
     };
@@ -191,11 +191,11 @@ impl paint_state::PaintState {
         let n = &nodes[i];
         if !sideways(n.looping.as_deref()) || !motion.has_loop(n.id) { return false; }
         if Self::slide_pair(nodes, motion, i)
-            || n.parent.is_some_and(|p| p + 1 == i && Self::slide_pair(nodes, motion, p))
+            || n.parent().is_some_and(|p| p + 1 == i && Self::slide_pair(nodes, motion, p))
         {
             return false;
         }
-        has_stationary_clip_ancestor(nodes, n.parent)
+        has_stationary_clip_ancestor(nodes, n.parent())
     }
 
     /// Opens a translating marquee record right before node `i` paints its own primitives so
@@ -316,7 +316,7 @@ impl paint_state::PaintState {
             {
                 return Err("a marquee over clips or nested motion");
             }
-            if let Some(t) = m.text.as_deref()
+            if let Some(t) = m.text_spec()
                 && (t.selectable || t.truncate || t.truncate_fade || t.has_text_gradient() || t.has_glyph_effects()
                     || t.spans.iter().any(|sp| sp.bg.is_some() || sp.underline.is_some())
                     || t.cold.get().is_some_and(|tc| {

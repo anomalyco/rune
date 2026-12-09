@@ -169,7 +169,7 @@ fn web_context_and_web_ime_route_app_drawn_editor_without_breaking_text_input() 
     let mut mirror = Mirror::default();
 
     // Plain caret_browsing(true) text WITHOUT El::ime_cursor keeps the hidden proxy parked.
-    rt.set_focus(Some(doc_path.clone()), true);
+    rt.set_focus(Some(doc_path.to_string()), true);
     rt.frame(0.0);
     assert!(!rt.core().web_has_app_ime());
     assert!(!rt.core().web_has_editable_focus());
@@ -213,7 +213,7 @@ fn web_context_and_web_ime_route_app_drawn_editor_without_breaking_text_input() 
     // Tab still requests activate() while app_ime is active.
     assert!(rt.web_key(&json!({ "kind": "key", "key": "Tab", "code": "Tab" })));
     rt.frame(0.0);
-    rt.set_focus(Some(doc_path.clone()), true);
+    rt.set_focus(Some(doc_path.to_string()), true);
     rt.frame(0.0);
 
     // Mid-composition switch to built-in text_input finishes app composition in App::on_ime
@@ -221,7 +221,7 @@ fn web_context_and_web_ime_route_app_drawn_editor_without_breaking_text_input() 
     rt.state.log.clear();
     assert!(rt.web_ime(&json!({ "kind": "ime", "phase": "preedit", "text": "か", "start": 1, "end": 1 })));
     rt.frame(0.0);
-    rt.set_focus(Some(field_path.clone()), true);
+    rt.set_focus(Some(field_path.to_string()), true);
     rt.frame(0.0);
     assert!(rt.web_context(&mut mirror));
     assert_eq!(mirror.key, field_path);

@@ -276,7 +276,7 @@ fn set_scroll_offset_rejects_non_finite_and_clamps_negative_offsets() {
             .path
             .clone();
         for p in bad_points {
-            assert!(!core.run_a11y(&mut app, path.clone(), A11yAct::ScrollTo(p.x, p.y), &mut Tx::default()));
+            assert!(!core.run_a11y(&mut app, path.to_string(), A11yAct::ScrollTo(p.x, p.y), &mut Tx::default()));
         }
     }
 

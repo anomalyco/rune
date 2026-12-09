@@ -210,7 +210,7 @@ impl RuntimeCore {
     fn help_delays(&self, node: Option<usize>, link: Option<usize>, look: &super::HelpLook) -> Delays {
         let open = match decode_help(link) {
             HelpKind::Node => node.and_then(|i| self.tree.nodes.get(i)?.cold.get()?.help_delay),
-            HelpKind::Text(k) => node.and_then(|i| self.tree.nodes.get(i)?.text.as_deref()?.cold.helps.get(k)?.delay),
+            HelpKind::Text(k) => node.and_then(|i| self.tree.nodes.get(i)?.text_spec()?.cold.helps.get(k)?.delay),
             HelpKind::Link(_) | HelpKind::Icon(_) => None,
         };
         Delays { open: open.unwrap_or_else(|| look.delay.unwrap_or(self.help_delay)), skip: look.skip }
@@ -225,7 +225,7 @@ impl RuntimeCore {
         let has_slash = key.contains('/');
         let matches = |j: usize| self.live_node_matches(j, key, has_slash);
         let in_subtree = |j: &usize| {
-            std::iter::successors(self.tree.nodes[*j].parent, |&p| self.tree.nodes[p].parent)
+            std::iter::successors(self.tree.nodes[*j].parent(), |&p| self.tree.nodes[p].parent())
                 .any(|p| p == i)
         };
         (i + 1..self.tree.nodes.len())
@@ -256,7 +256,7 @@ impl RuntimeCore {
     /// Line boxes in window points `(x0, y0, x1, y1)` for every `TextHelp` range of node `i`.
     pub(crate) fn text_help_boxes(&self, i: usize, rect: [f32; 4]) -> Vec<(usize, [f32; 4])> {
         let n = &self.tree.nodes[i];
-        let Some(spec) = n.text.as_deref() else { return Vec::new() };
+        let Some(spec) = n.text_spec() else { return Vec::new() };
         if spec.cold.helps.is_empty() || n.is_secure() { return Vec::new(); }
         let z = self.paint.drawn_scale.get(i).copied().unwrap_or(1.0);
         self.span_boxes_indexed(n, rect, z, spec.cold.helps.iter().enumerate().map(|(k, h)| (k, h.start, h.end)))
@@ -266,7 +266,7 @@ impl RuntimeCore {
     pub(crate) fn text_help_boxes_for(&self, i: usize, k: usize, rect: [f32; 4]) -> Vec<(usize, [f32; 4])> {
         let n = &self.tree.nodes[i];
         if n.is_secure() { return Vec::new(); }
-        let Some(h) = n.text.as_deref().and_then(|spec| spec.cold.helps.get(k)) else { return Vec::new() };
+        let Some(h) = n.text_spec().and_then(|spec| spec.cold.helps.get(k)) else { return Vec::new() };
         let z = self.paint.drawn_scale.get(i).copied().unwrap_or(1.0);
         self.span_boxes_indexed(n, rect, z, std::iter::once((k, h.start, h.end)))
     }
@@ -307,9 +307,9 @@ impl RuntimeCore {
     /// The help text of node `i`, or of its link, inline icon, or `text_help` range `link`.
     pub(in crate::runtime) fn help_text(&self, i: usize, link: Option<usize>) -> Option<&str> {
         match decode_help(link) {
-            HelpKind::Text(k) => self.tree.nodes[i].text.as_ref()?.cold.helps.get(k).map(|h| h.text.as_str()),
-            HelpKind::Icon(k) => self.tree.nodes[i].text.as_ref()?.cold.pills.get(k)?.bare.as_deref()?.help.as_deref(),
-            HelpKind::Link(k) => self.tree.nodes[i].text.as_ref()?.cold.links.get(k)?.help.as_deref(),
+            HelpKind::Text(k) => self.tree.nodes[i].text()?.cold.helps.get(k).map(|h| h.text.as_str()),
+            HelpKind::Icon(k) => self.tree.nodes[i].text()?.cold.pills.get(k)?.bare.as_deref()?.help.as_deref(),
+            HelpKind::Link(k) => self.tree.nodes[i].text()?.cold.links.get(k)?.help.as_deref(),
             HelpKind::Node => self.node_help_text(i),
         }
     }
@@ -347,7 +347,7 @@ impl RuntimeCore {
         let h = *self.tree.node_index.get(&id)?;
         let over = self.top_hit_index_at(x, y);
         let covered = over.is_some_and(|(k, top)| {
-            k >= seq && self.tree.node_index.get(&top).is_some_and(|&t| !std::iter::successors(Some(t), |&p| self.tree.nodes[p].parent).any(|p| p == h))
+            k >= seq && self.tree.node_index.get(&top).is_some_and(|&t| !std::iter::successors(Some(t), |&p| self.tree.nodes[p].parent()).any(|p| p == h))
         });
         Some((h, link, self.allowed(h) && !covered))
     }
@@ -376,7 +376,7 @@ impl RuntimeCore {
 
     /// What the pointer is over for the tooltip, and the node of a help element it reaches.
     fn help_over(&self) -> (Over, Option<usize>) {
-        let target = |i: usize, link| Target { path: self.tree.nodes[i].path.clone(), link };
+        let target = |i: usize, link| Target { path: self.tree.nodes[i].path.to_string(), link };
         // A tooltip held open shows first (a Copy button's "Copied").
         // Noted as the frame's help hits were pushed (`HitState::help_held`): no walk, and no
         // lookup at all when nothing is held open, as almost always.
@@ -401,7 +401,7 @@ impl RuntimeCore {
         // its tooltip hidden.
         if !self.host.popups.is_empty() { return (self.pointer.help.state.target().cloned().map_or(Over::Away, Over::Covered), None); }
         let Some((x, y)) = self.pointer.pos.filter(|&(x, y)| self.in_viewport(x, y)) else { return (Over::Away, None) };
-        let target = |i: usize, link| Target { path: self.tree.nodes[i].path.clone(), link };
+        let target = |i: usize, link| Target { path: self.tree.nodes[i].path.to_string(), link };
         // While moving layout holds hover, the tooltip keeps its element, and nothing sliding
         // under the pointer starts a wait.
         if self.held_hover().is_some() {
@@ -425,7 +425,7 @@ impl RuntimeCore {
             let o = self.hit_screen_rect(id, o);
             if !parts.iter().any(|p| overlaps(*p, o)) { continue; }
             let Some(&t) = self.tree.node_index.get(&id) else { continue };
-            if std::iter::successors(Some(t), |&p| self.tree.nodes[p].parent).any(|p| p == h) { continue; }
+            if std::iter::successors(Some(t), |&p| self.tree.nodes[p].parent()).any(|p| p == h) { continue; }
             parts = parts.into_iter().flat_map(|p| subtract(p, o)).collect();
         }
         parts
@@ -495,7 +495,7 @@ impl RuntimeCore {
                 } else {
                     let explicit_side = match kind {
                         HelpKind::Node => self.tree.nodes[i].cold.get().and_then(|c| c.help_side),
-                        HelpKind::Text(k) => self.tree.nodes[i].text.as_deref().and_then(|t| t.cold.helps.get(k)?.side),
+                        HelpKind::Text(k) => self.tree.nodes[i].text_spec().and_then(|t| t.cold.helps.get(k)?.side),
                         HelpKind::Link(_) | HelpKind::Icon(_) => None,
                     };
                     let side = explicit_side

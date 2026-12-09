@@ -35,7 +35,7 @@ impl RuntimeCore {
                     over_c(self.color(n.id, P_PRESS_C, v.press()), prs_v);
                 }
             }
-            let inherited_group = n.parent.and_then(|p| self.paint.inh_scratch.get(p)).map_or(0.0, |h| h.group);
+            let inherited_group = n.parent().and_then(|p| self.paint.inh_scratch.get(p)).map_or(0.0, |h| h.group);
             let group_v = if v.group_fill.is_some() || v.group_border.is_some() {
                 group_paint_lit(&self.scene, self.kbd.focus.keyboard(), self.kbd.focus.path(), n, inherited_group)
             } else { 0.0 };
@@ -98,7 +98,7 @@ impl RuntimeCore {
                 for c in &mut colors { *c = c.brightness(eff_b); }
                 gradient_end = gradient_end.brightness(eff_b);
             }
-            let intent = std::iter::successors(Some(i), |&j| self.tree.nodes[j].parent).fold(0u16, |bits, j| bits | self.tree.nodes[j].vis.motion_intent.bits());
+            let intent = std::iter::successors(Some(i), |&j| self.tree.nodes[j].parent()).fold(0u16, |bits, j| bits | self.tree.nodes[j].vis.motion_intent.bits());
             let paint = Paint {
                 colors,
                 sizes,
@@ -112,7 +112,7 @@ impl RuntimeCore {
                 at_once: crate::motion_gate::check::paint::at_once(v.instant_motion, v.blur_motion.as_deref().map(|a| a.curve == rune_motion::Curve::Instant)),
                 pointer,
             };
-            out.entry((n.path.clone(), self.subtree_exiting(i))).or_insert(paint);
+            out.entry((n.path.to_string(), self.subtree_exiting(i))).or_insert(paint);
         }
         out
     }

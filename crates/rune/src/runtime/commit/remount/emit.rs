@@ -64,8 +64,8 @@ impl Node {
     pub(in crate::runtime) fn take_moved(slot: &mut Self) -> Self {
         let stub = Self::moved_stub(slot);
         let mut n = std::mem::replace(slot, stub);
-        if !n.text.as_ref().is_some_and(|t| t.cold.live.is_some()) {
-            n.text_layout = None;
+        if !n.text().is_some_and(|t| t.cold.live.is_some()) {
+            n.set_text_layout(None);
             n.set_elided(None);
             n.clear_tabular_layout();
         }
@@ -95,12 +95,12 @@ fn move_slice(
         old_to_new[old_idx] = new_idx as u32;
         let slot = &mut old_nodes[old_idx];
         taffy.reuse_slot(slot.taffy, new_idx as u32);
-        let old_parent = slot.parent;
+        let old_parent = slot.parent();
         let mut n = Node::take_moved(slot);
         n.set_scale_track(false);
         n.set_group_fade(false);
         n.set_virtual_mount(if k == 0 { root_virtual_mount.unwrap_or(false) } else { false });
-        n.parent = old_parent.map(|p| old_to_new[p] as usize);
+        n.set_parent(old_parent.map(|p| old_to_new[p] as usize));
         n.target = [0.0; 4];
         n.local = MRect::ZERO;
         n.inset = [0.0; 4];
@@ -120,7 +120,7 @@ pub(super) struct EmitCtx<'a> {
     pub(super) node_index: &'a NodeIndex,
     pub(super) committing: bool,
     pub(super) empty_committed: &'a HashMap<u64, memo_reuse::FlattenedMemo>,
-    pub(super) path_ids: &'a mut HashMap<String, NodeId>,
+    pub(super) path_ids: &'a mut HashMap<types::NodePath, NodeId>,
     pub(super) next_id: &'a mut u64,
     pub(super) foreground: Option<Color>,
     pub(super) scale: f32,
@@ -172,12 +172,12 @@ impl EmitCtx<'_> {
         let new_idx = self.nodes.len();
         self.old_to_new[old_idx] = new_idx as u32;
         let slot = &mut self.old_nodes[old_idx];
-        let old_parent = slot.parent;
+        let old_parent = slot.parent();
         let mut n = Node::take_moved(slot);
         n.set_scale_track(false);
         n.set_group_fade(false);
         n.set_virtual_mount(virtual_mount);
-        n.parent = old_parent.map(|p| self.old_to_new[p] as usize);
+        n.set_parent(old_parent.map(|p| self.old_to_new[p] as usize));
         n.target = [0.0; 4];
         n.local = MRect::ZERO;
         n.inset = [0.0; 4];
@@ -250,7 +250,7 @@ impl EmitCtx<'_> {
         if dirty {
             self.taffy.mark_dirty_and_ancestors(
                 expected_taffy,
-                std::iter::successors(self.nodes[new_idx].parent, |&p| self.nodes[p].parent).map(|p| self.nodes[p].taffy),
+                std::iter::successors(self.nodes[new_idx].parent(), |&p| self.nodes[p].parent()).map(|p| self.nodes[p].taffy),
             );
         }
         dirty
@@ -351,7 +351,7 @@ impl EmitCtx<'_> {
                 old_idx += 1;
             } else {
                 let mut sub_end = old_idx + 1;
-                while sub_end < range.end && self.old_nodes[sub_end].parent.is_some_and(|p| p >= old_idx) {
+                while sub_end < range.end && self.old_nodes[sub_end].parent().is_some_and(|p| p >= old_idx) {
                     sub_end += 1;
                 }
                 move_slice(self.old_nodes, old_idx..sub_end, &mut self.nodes, &mut self.old_to_new, &mut self.taffy, &mut self.reused, root_vm);

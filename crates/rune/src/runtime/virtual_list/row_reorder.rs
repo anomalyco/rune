@@ -76,14 +76,14 @@ impl RuntimeCore {
     pub(in crate::runtime) fn live_tail(&self, nodes: &[Node], i: usize, tx: &Tx, stack: &mut Stack) -> Option<std::ops::Range<usize>> {
         let node = &nodes[i];
         if !matches!(tx.commit, Commit::Animate | Commit::Unprompted) || node.instant_changes() || !tx.growth_asked().iter().any(|(key, _)| node.named(key)) { return None; }
-        let list = self.commit.virtuals.get(&node.path)?;
+        let list = self.commit.virtuals.get(node.path.as_str())?;
         let scroll = self.tree.id_of_path(&list.scroll_path)?;
         if list.nested || list.replaced_view() || list.drawn.is_empty() || !self.scroll.scrolls.get(&scroll)?.pinned() { return None; }
         // The list's own tail is the viewport's tail only if nothing extends below it.
         // A toolbar *after* the list may cover even its last overscanned rows.
-        let parent = node.parent?;
-        if nodes[parent].id != scroll || nodes[i + 1..].iter().take_while(|n| n.parent >= Some(parent))
-            .any(|n| n.parent == Some(parent) && n.target[3] > node.target[3]) { return None; }
+        let parent = node.parent()?;
+        if nodes[parent].id != scroll || nodes[i + 1..].iter().take_while(|n| n.parent() >= Some(parent))
+            .any(|n| n.parent() == Some(parent) && n.target[3] > node.target[3]) { return None; }
         let range = list.visible_range(0.0, true);
         if (stack.viewport_height - list.viewport).abs() >= 1.0 / 64.0
             && let Some((_, row, room)) = tx.tail_rooms_asked().iter().rev().find(|(key, _, _)| node.named(key))
@@ -96,7 +96,7 @@ impl RuntimeCore {
 
     /// How far node `i`, a growth row, jumped because its stack's rows changed order this commit.
     pub(in crate::runtime) fn reorder_jump(&self, nodes: &[Node], i: usize) -> f32 {
-        nodes[i].parent.and_then(|p| self.motion.stacks.get(&nodes[p].id)).map_or(0.0, |s| s.reorder.jump(nodes[i].id))
+        nodes[i].parent().and_then(|p| self.motion.stacks.get(&nodes[p].id)).map_or(0.0, |s| s.reorder.jump(nodes[i].id))
     }
 
     /// Starts row `id`'s offset `jump` points down from where it shows, so it stays where it was

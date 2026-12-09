@@ -20,7 +20,7 @@ impl tracks::MotionState {
                 }
                 let q = crate::rewind::quantize(paint.drawn[i], paint.inh_scratch[i].opacity);
                 tape.sample_tagged(n.id.0, q, secure, n.trace_name, || {
-                    n.key.clone().unwrap_or_else(|| n.path.clone())
+                    n.key.as_deref().unwrap_or(n.path.as_str()).to_owned()
                 });
             }
         }

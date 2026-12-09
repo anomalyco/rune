@@ -449,7 +449,7 @@ fn remaps_through_text_case_bidi_isolates_and_elision() {
 
     // 1. text_case
     let ci = node_by_key(&rt, "cased");
-    let cspec = rt.tree.nodes[ci].text.as_deref().unwrap();
+    let cspec = rt.tree.nodes[ci].text_spec().unwrap();
     assert_eq!(cspec.content, "i\u{307} target");
     assert_eq!(cspec.cold.helps[0].range(), 4..10);
     let cb = rt.core().text_help_boxes(ci, rt.drawn_box(ci))[0].1;
@@ -457,7 +457,7 @@ fn remaps_through_text_case_bidi_isolates_and_elision() {
 
     // 2. bidi isolate
     let ii = node_by_key(&rt, "iso");
-    let ispec = rt.tree.nodes[ii].text.as_deref().unwrap();
+    let ispec = rt.tree.nodes[ii].text_spec().unwrap();
     assert_eq!(ispec.cold.helps[0].range(), 14..17);
     let ib = rt.core().text_help_boxes(ii, rt.drawn_box(ii))[0].1;
     assert_eq!(rest(&mut rt, (ib[0] + ib[2]) * 0.5, (ib[1] + ib[3]) * 0.5).map(|(t, _)| t).as_deref(), Some("After isolate"));
@@ -518,7 +518,7 @@ fn secure_text_clears_text_help_and_invalid_inputs_stay_cold() {
         assert!(!rt.tree.has_text_help, "revealed={rev}: secure text must clear text_help");
         assert!(rt.help_regions().is_empty(), "revealed={rev}: secure text emits no native help regions");
         let i = node_by_key(&rt, "sec");
-        assert!(rt.tree.nodes[i].text.as_deref().unwrap().cold.helps.is_empty());
+        assert!(rt.tree.nodes[i].text_spec().unwrap().cold.helps.is_empty());
     }
 }
 

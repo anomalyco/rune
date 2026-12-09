@@ -116,7 +116,7 @@ impl tracks::MotionState {
             // on screen. They come from the last build, which a commit earlier in the same frame
             // (a glide's poll before the key that closes it) leaves in place, so look nodes up by id.
             let built = &*built_index.get_or_insert_with(|| tree.built_ids.iter().enumerate().map(|(k, &id)| (id, k)).collect());
-            let from_parent_inh = tree.nodes[from_i].parent
+            let from_parent_inh = tree.nodes[from_i].parent()
                 .and_then(|p| built.get(&tree.nodes[p].id).copied())
                 .and_then(|k| paint.inh_scratch.get(k))
                 .copied();
@@ -140,7 +140,7 @@ impl tracks::MotionState {
                     let cover = paint.inh_cold_of(&h).cover;
                     [h.dx - cover[0], h.dy - cover[1] + row]
                 });
-                let anc_off = super::super::paint::build::pose::ancestor_scene_offset(&tree.nodes, scene, tree.nodes[from_i].parent);
+                let anc_off = super::super::paint::build::pose::ancestor_scene_offset(&tree.nodes, scene, tree.nodes[from_i].parent());
                 let row_h = built.get(&from).and_then(|&k| paint.row_h.get(k)).copied().unwrap_or(-1.0);
                 let from_node = &tree.nodes[from_i];
                 let from_p = scene.presented(from);
@@ -187,8 +187,8 @@ impl tracks::MotionState {
                 let start = [h.start.x, h.start.y, h.start.w, h.start.h];
                 let from_rect = built.get(&h.from).and_then(|&k| paint.drawn.get(k).copied()).unwrap_or(start);
                 self.record_handover(tracks::RecordedHandover {
-                    from_path: tree.nodes[from_i].path.clone(),
-                    to_path: nodes[i].path.clone(),
+                    from_path: tree.nodes[from_i].path.to_string(),
+                    to_path: nodes[i].path.to_string(),
                     to_id: h.to,
                     from_rect,
                     start_rect: start,
@@ -206,7 +206,7 @@ impl tracks::MotionState {
             // Its content mounted with it and flies as part of what was seen, so none of it fades
             // in on its own (each fresh level under a present parent otherwise would).
             for j in i + 1..nodes.len() {
-                if !std::iter::successors(nodes[j].parent, |&p| nodes[p].parent).any(|p| p == i) { break; }
+                if !std::iter::successors(nodes[j].parent(), |&p| nodes[p].parent()).any(|p| p == i) { break; }
                 scene.enter_now(nodes[j].id);
             }
             self.flying.retain(|f| f.0 != to);
@@ -228,10 +228,10 @@ impl tracks::MotionState {
         target: String,
     ) {
         let Some((i, n)) = nodes.iter().enumerate().find(|(_, n)| crate::flight::selects(&source, &n.path, n.key.as_deref())) else { return };
-        let (Some(spec), Some(laid), Some(r)) = (&n.text, &n.text_layout, paint.drawn.get(i)) else { return };
+        let (Some(spec), Some(laid), Some(r)) = (&n.text(), &n.text_layout(), paint.drawn.get(i)) else { return };
         if spec.redacted || spec.display_str(n.input.as_deref()).is_empty() { return; }
         let (rect, origin) = text_extent(n, spec, laid.view(), *r, scale);
-        let clip = screen_clip_of(n.parent, &paint.inh_scratch, &paint.turn_scratch).map(|v| v / scale);
+        let clip = screen_clip_of(n.parent(), &paint.inh_scratch, &paint.turn_scratch).map(|v| v / scale);
         let clip = [rect.x.max(clip[0]).max(0.0), rect.y.max(clip[1]).max(0.0),
             (rect.x + rect.w).min(clip[2]).min(viewport.0), (rect.y + rect.h).min(clip[3]).min(viewport.1)];
         if rect.w <= 0.0 || clip[2] <= clip[0] || clip[3] <= clip[1] { return; }
@@ -289,17 +289,17 @@ impl tracks::MotionState {
             return;
         };
         let within = |mut j: usize| loop {
-            match nodes[j].parent {
+            match nodes[j].parent() {
                 Some(p) if p == i => break true,
                 Some(p) if p > i => j = p,
                 _ => break false,
             }
         };
         let found = (i..nodes.len()).take_while(|&j| j == i || within(j)).find_map(|j| {
-            let (Some(spec), Some(laid), Some(r)) = (&nodes[j].text, &nodes[j].text_layout, paint.drawn.get(j)) else { return None };
+            let (Some(spec), Some(laid), Some(r)) = (&nodes[j].text(), &nodes[j].text_layout(), paint.drawn.get(j)) else { return None };
             if r[2] <= 0.0 || r[3] <= 0.0 { return None; }
             let (_, origin) = text_extent(&nodes[j], spec, laid.view(), *r, scale);
-            let raw_clip = screen_clip_of(nodes[j].parent, &paint.inh_scratch, &paint.turn_scratch).map(|v| v / scale);
+            let raw_clip = screen_clip_of(nodes[j].parent(), &paint.inh_scratch, &paint.turn_scratch).map(|v| v / scale);
             let has_clip = raw_clip[0] > -1e4 || raw_clip[1] > -1e4 || raw_clip[2] < 1e4 || raw_clip[3] < 1e4;
             let from_clip = has_clip.then_some([
                 raw_clip[0].max(0.0),
@@ -328,7 +328,7 @@ impl tracks::MotionState {
             }
             return;
         };
-        self.launches.wait(if n.text.is_some() { n.id } else { src_id }, target, origin, from_clip, source_rect, gate, tracing);
+        self.launches.wait(if n.text().is_some() { n.id } else { src_id }, target, origin, from_clip, source_rect, gate, tracing);
     }
 
     /// `Tx::launch`, in the commit: each destination that just mounted starts with its first
@@ -368,7 +368,7 @@ impl tracks::MotionState {
                 continue;
             }
             let within = |mut j: usize| loop {
-                match nodes[j].parent {
+                match nodes[j].parent() {
                     Some(p) if p == i => break true,
                     Some(p) if p > i => j = p,
                     _ => break false,
@@ -377,7 +377,7 @@ impl tracks::MotionState {
             // Its first text, or its own top-left.
             let t = nodes[i].target;
             let rel = (i..nodes.len()).take_while(|&j| j == i || within(j)).find_map(|j| {
-                let (Some(spec), Some(laid)) = (&nodes[j].text, &nodes[j].text_layout) else { return None };
+                let (Some(spec), Some(laid)) = (&nodes[j].text(), &nodes[j].text_layout()) else { return None };
                 let r = nodes[j].target;
                 let (_, origin) = text_extent(&nodes[j], spec, laid.view(), [r[0], r[1], r[2] - r[0], r[3] - r[1]], scale);
                 Some([origin[0] - t[0], origin[1] - t[1]])
@@ -386,7 +386,7 @@ impl tracks::MotionState {
             // scale, its screen point maps back through it to where it is laid out. Both come
             // from the last build, which a commit earlier in the same frame leaves in place.
             let (mut shift, mut zoom) = ([0.0; 2], (1.0, [0.0; 2], [0.0; 2]));
-            if let Some(h) = std::iter::successors(nodes[i].parent, |&p| nodes[p].parent)
+            if let Some(h) = std::iter::successors(nodes[i].parent(), |&p| nodes[p].parent())
                 .find_map(|p| built.get(&nodes[p].id).copied())
                 .and_then(|k| paint.inh_scratch.get(k))
             {

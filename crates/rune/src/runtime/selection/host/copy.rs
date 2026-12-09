@@ -149,7 +149,7 @@ impl RuntimeCore {
         if v.is_mounted(r0) && v.is_mounted(r1) {
             let i0 = self.selection_live(&start_ep.full_path())?;
             let i1 = self.selection_live(&end_ep.full_path())?;
-            let inner = std::iter::successors(Some(i0), |&x| self.tree.nodes[x].parent)
+            let inner = std::iter::successors(Some(i0), |&x| self.tree.nodes[x].parent())
                 .take_while(|&x| x != list_node)
                 .any(|x| {
                     self.tree.nodes[x].handlers.selection_copy.is_some()
@@ -627,7 +627,7 @@ impl RuntimeCore {
                 if a >= b {
                     continue;
                 }
-                let Some(spec) = self.tree.nodes[j].text.as_ref() else { continue };
+                let Some(spec) = self.tree.nodes[j].text() else { continue };
                 let piece = self.selected_piece(j, a..b, base);
                 let beside = prev.is_some_and(|p| self.beside(p, j));
                 let capped = out.push(spec, a..b, piece.text(), beside, max_bytes);

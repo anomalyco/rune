@@ -735,7 +735,7 @@ pub(in crate::runtime) fn virtual_omitted_under_in(
             && v.scroll_path == vp_path
             && (path == n_path
                 || (path.len() > n_path.len()
-                    && path.starts_with(n_path)
+                    && path.starts_with(n_path.as_str())
                     && path.as_bytes()[n_path.len()] == b'/'))
         {
             extra += v.layout_extent_correction();
@@ -757,18 +757,18 @@ pub(in crate::runtime) fn virtual_layout_origin_between_in(
         return 0.0;
     }
     let mut total = 0.0;
-    let mut cur = nodes[node].parent.filter(|_| nodes[node].above.is_none());
+    let mut cur = nodes[node].parent().filter(|_| nodes[node].above.is_none());
     while let Some(p) = cur {
         if Some(p) == stop_at {
             break;
         }
         let pn = &nodes[p];
         if pn.virtual_list()
-            && let Some(v) = virtuals.get(&pn.path)
+            && let Some(v) = virtuals.get(pn.path.as_str())
         {
             total += v.layout_origin;
         }
-        cur = pn.parent.filter(|_| pn.above.is_none());
+        cur = pn.parent().filter(|_| pn.above.is_none());
     }
     total
 }
@@ -785,12 +785,12 @@ pub(in crate::runtime) fn scrolled_delta_f64(
 ) -> [f64; 2] {
     let (mut dx, mut dy) = (0.0_f64, 0.0_f64);
     let has_virtuals = !virtuals.is_empty();
-    let mut up = nodes[i].parent.filter(|_| nodes[i].above.is_none());
+    let mut up = nodes[i].parent().filter(|_| nodes[i].above.is_none());
     while let Some(p) = up {
         let pn = &nodes[p];
         if has_virtuals
             && pn.virtual_list()
-            && let Some(v) = virtuals.get(&pn.path)
+            && let Some(v) = virtuals.get(pn.path.as_str())
         {
             dy += v.layout_origin;
         }
@@ -798,7 +798,7 @@ pub(in crate::runtime) fn scrolled_delta_f64(
             dx -= st.x.shift();
             dy -= st.offset;
         }
-        up = pn.parent.filter(|_| pn.above.is_none());
+        up = pn.parent().filter(|_| pn.above.is_none());
     }
     [dx, dy]
 }
@@ -807,11 +807,11 @@ pub(in crate::runtime) fn scrolled_delta_f64(
 pub(in crate::runtime) fn mark_ancestors(nodes: &[Node], marked: &mut [bool]) {
     for i in 0..nodes.len() {
         if !marked[i] { continue; }
-        let mut p = nodes[i].parent;
+        let mut p = nodes[i].parent();
         while let Some(j) = p {
             if marked[j] { break; }
             marked[j] = true;
-            p = nodes[j].parent;
+            p = nodes[j].parent();
         }
     }
 }
@@ -928,7 +928,7 @@ impl RuntimeCore {
                     && let Some(&ri) = self.tree.node_index.get(id)
                     && self.tree.nodes[ri].handlers.on_growth_settled.is_some()
                 {
-                    self.frame.queue.push(Action::GrowthSettled(self.tree.nodes[ri].path.clone()));
+                    self.frame.queue.push(Action::GrowthSettled(self.tree.nodes[ri].path.to_string()));
                 }
                 g.was_moving = now_moving;
                 stack.grown += (g.h - h0).max(0.0);
@@ -965,7 +965,7 @@ impl RuntimeCore {
         let n = &self.tree.nodes[c];
         if n.virtual_list() && !self.commit.virtuals.is_empty() {
             self.commit.virtuals
-                .get(&n.path)
+                .get(n.path.as_str())
                 .filter(|v| !v.horizontal)
                 .map_or(0.0, crate::el::virtual_list::VirtualList::layout_extent_correction)
         } else {

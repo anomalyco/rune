@@ -34,12 +34,12 @@ fn node(rt: &Runtime<S>) -> &Node {
 /// The string node "t" draws, its cut, its line count and its height in points.
 fn drawn(rt: &Runtime<S>) -> (String, Option<Elision>, usize, f32) {
     let n = node(rt);
-    let content = &n.text.as_ref().unwrap().content;
+    let content = &n.text().unwrap().content;
     let shown = match n.elided {
         Some(e) => [&content[..e.head], "…", &content[e.tail..]].concat(),
         None => content.clone(),
     };
-    (shown, n.elided, n.text_layout.as_ref().and_then(crate::text::TextLayout::single).unwrap().len(), n.target[3] - n.target[1])
+    (shown, n.elided, n.text_layout().and_then(crate::text::TextLayout::single).unwrap().len(), n.target[3] - n.target[1])
 }
 
 #[test]
@@ -140,7 +140,7 @@ const TOKEN: &str = "line_clamp_measures_the_whole_identifier_before_it_decides_
 /// The drawn last line's width and the element's, in points.
 fn widths(rt: &Runtime<S>) -> (f32, f32) {
     let n = node(rt);
-    (last_line_width(n.text_layout.as_ref().and_then(crate::text::TextLayout::single).unwrap(), (n.text.as_ref().unwrap().max_lines as usize).max(1)) / 2.0, n.target[2] - n.target[0])
+    (last_line_width(n.text_layout().and_then(crate::text::TextLayout::single).unwrap(), (n.text().unwrap().max_lines as usize).max(1)) / 2.0, n.target[2] - n.target[0])
 }
 
 #[test]
@@ -178,7 +178,7 @@ fn a_wrapped_word_fills_the_last_line() {
     rt.frame(0.0);
     let n = rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some("t")).unwrap();
     let e = n.elided.expect("the token wraps past two lines at 200 pt");
-    let l = n.text_layout.as_ref().and_then(crate::text::TextLayout::single).unwrap();
+    let l = n.text_layout().and_then(crate::text::TextLayout::single).unwrap();
     assert_eq!(l.len(), 2, "wraps onto two lines before cutting");
     assert!(e.head > 40 && l.full_width() <= 400.5, "both lines fill the 200 pt box: head={}, width={}", e.head, l.full_width());
 }
@@ -195,7 +195,7 @@ fn a_text_field_ignores_the_clamp_and_truncation() {
     rt.frame(0.0);
     for key in ["t", "u"] {
         let n = rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some(key)).unwrap();
-        let t = n.text.as_ref().unwrap();
+        let t = n.text().unwrap();
         assert!(n.elided.is_none() && t.max_lines == 0 && !t.truncate, "{key}");
         let r = n.target;
         let (x, y) = (r[2] - 4.0, r[1] + 8.0);
@@ -256,12 +256,12 @@ fn max_lines_elide_middle_keeps_extension_measures_n_lines_and_is_order_independ
     rt.frame(0.0);
     let shown_of = |rt: &Runtime<f32>, key: &str| {
         let n = rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some(key)).unwrap();
-        let content = &n.text.as_ref().unwrap().content;
+        let content = &n.text().unwrap().content;
         let shown = match n.elided {
             Some(e) => [&content[..e.head], "…", &content[e.tail..]].concat(),
             None => content.clone(),
         };
-        let l = n.text_layout.as_ref().and_then(crate::text::TextLayout::single).unwrap();
+        let l = n.text_layout().and_then(crate::text::TextLayout::single).unwrap();
         let max_line_w = l.lines().map(|line| (line.metrics().advance - line.metrics().hanging_advance) / 2.0).fold(0.0f32, f32::max);
         (shown, n.elided, l.len(), n.target[3] - n.target[1], max_line_w)
     };
@@ -330,10 +330,10 @@ fn max_lines_elide_head_keeps_end_and_is_order_independent() {
     rt.frame(0.0);
     let info = |key: &str| {
         let n = rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some(key)).unwrap();
-        let content = &n.text.as_ref().unwrap().content;
+        let content = &n.text().unwrap().content;
         let e = n.elided.expect("overflowing path elides");
         let shown = [&content[..e.head], "…", &content[e.tail..]].concat();
-        let l = n.text_layout.as_ref().and_then(crate::text::TextLayout::single).unwrap();
+        let l = n.text_layout().and_then(crate::text::TextLayout::single).unwrap();
         let max_line_w = l.lines().map(|line| (line.metrics().advance - line.metrics().hanging_advance) / 2.0).fold(0.0f32, f32::max);
         (shown, e, l.len(), n.target[3] - n.target[1], max_line_w)
     };
@@ -418,7 +418,7 @@ fn max_lines_elide_middle_and_head_unicode_graphemes_and_rtl() {
         rt.frame(0.1);
         for (key, bounds) in [("m_mid", &mixed_bounds), ("m_head", &mixed_bounds), ("r_mid", &rtl_bounds), ("r_head", &rtl_bounds)] {
             let n = rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some(key)).unwrap();
-            let l = n.text_layout.as_ref().and_then(crate::text::TextLayout::single).unwrap();
+            let l = n.text_layout().and_then(crate::text::TextLayout::single).unwrap();
             assert!(l.len() <= 2, "{key} at {w}: {} lines", l.len());
             if let Some(e) = n.elided {
                 cuts += 1;
@@ -492,18 +492,18 @@ fn max_lines_elide_edges_empty_zero_narrow_huge_live_and_text_input() {
     }
     assert!(find(&rt, "empty").elided.is_none());
     assert!(find(&rt, "zero_lines").elided.is_none());
-    assert_eq!(find(&rt, "huge").text_layout.as_ref().and_then(crate::text::TextLayout::single).unwrap().len(), 2);
+    assert_eq!(find(&rt, "huge").text_layout().and_then(crate::text::TextLayout::single).unwrap().len(), 2);
     let huge_e = find(&rt, "huge").elided.expect("huge string elides");
     assert!(huge[huge_e.tail..].ends_with(".xlsx"));
 
     let wf = find(&rt, "wide_first");
-    assert_eq!(wf.text_layout.as_ref().and_then(crate::text::TextLayout::single).unwrap().len(), 2, "wide first word still fills 2 lines");
+    assert_eq!(wf.text_layout().and_then(crate::text::TextLayout::single).unwrap().len(), 2, "wide first word still fills 2 lines");
     assert!(wf.elided.is_some());
 
     // text_input ignores elide_middle / elide_head.
     for key in ["inp_mid", "inp_head"] {
         let n = find(&rt, key);
-        assert!(n.elided.is_none() && n.text.as_ref().unwrap().elide() == crate::el::Elide::End, "{key}");
+        assert!(n.elided.is_none() && n.text().unwrap().elide() == crate::el::Elide::End, "{key}");
     }
 
     // live_text with max_lines(2).elide_middle() elides without polluting elision cache.
@@ -512,7 +512,7 @@ fn max_lines_elide_edges_empty_zero_narrow_huge_live_and_text_input() {
     rt.frame(0.1);
     let live_n = find(&rt, "live_mid");
     let live_e = live_n.elided.expect("live_text max_lines(2).elide_middle() elides");
-    assert!(live_n.text.as_ref().unwrap().content[live_e.tail..].ends_with(".xlsx"));
+    assert!(live_n.text().unwrap().content[live_e.tail..].ends_with(".xlsx"));
     assert_eq!(rt.text.cached_elision_count(), cached_before, "live_text bypasses shared elision cache");
 
     // Zero-width elided text draws zero glyphs, narrow box clips glyphs.

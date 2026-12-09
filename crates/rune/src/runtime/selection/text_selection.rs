@@ -495,7 +495,7 @@ impl crate::runtime::RuntimeCore {
                 }
             }
         }
-        let inside = |w: usize, j: usize| std::iter::successors(Some(j), |&p| self.tree.nodes[p].parent).any(|p| p == w);
+        let inside = |w: usize, j: usize| std::iter::successors(Some(j), |&p| self.tree.nodes[p].parent()).any(|p| p == w);
         if self.edit.sel_heard.by_path.is_empty() && !watchers.iter().any(|&w| selected.iter().any(|&j| inside(w, j))) {
             return Vec::new();
         }
@@ -503,7 +503,7 @@ impl crate::runtime::RuntimeCore {
         let (sel, vsel) = if !selected.is_empty() { self.selection_state_snapshot(app) } else { (None, None) };
         let (mut out, mut heard) = (Vec::new(), crate::runtime::HashMap::default());
         for w in watchers {
-            let path = self.tree.nodes[w].path.clone();
+            let path = self.tree.nodes[w].path.to_string();
             let now = if !selected.iter().any(|&j| inside(w, j)) {
                 None
             } else if skip_eager_text && let Some(v) = vsel.clone() {
@@ -513,7 +513,7 @@ impl crate::runtime::RuntimeCore {
             } else {
                 vsel.clone().map(HeardSelection::Lazy)
             };
-            let before = self.edit.sel_heard.by_path.remove(&path).or_else(|| {
+            let before = self.edit.sel_heard.by_path.remove(path.as_str()).or_else(|| {
                 let k = self.edit.sel_heard.by_path.keys().find(|k| super::same_keyed_path(k, &path))?.clone();
                 self.edit.sel_heard.by_path.remove(&k)
             });
@@ -546,7 +546,7 @@ impl crate::runtime::RuntimeCore {
                     None => (None, None),
                 };
                 let change = SelectionChange { selection, lazy, was: before.is_some(), dragging: self.edit.selectable.phase.dragging() };
-                out.push(crate::runtime::Action::SelectionChange(path.clone(), change));
+                out.push(crate::runtime::Action::SelectionChange(path.to_string(), change));
             }
             if let Some(now) = now {
                 heard.insert(path, now);

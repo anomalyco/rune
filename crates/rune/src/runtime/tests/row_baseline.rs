@@ -28,8 +28,8 @@ fn rect_of<S: 'static>(rt: &Runtime<S>, key: &str) -> [f32; 4] {
 fn painted_first_baseline<S: 'static>(rt: &Runtime<S>, key: &str) -> f32 {
     let n = node_by_key(rt, key);
     let r = rect_of(rt, key);
-    let spec = n.text.as_deref().expect("text spec");
-    let flow = n.text_layout.as_ref().expect("text layout").view();
+    let spec = n.text_spec().expect("text spec");
+    let flow = n.text_layout().expect("text layout").view();
     let s = rt.env.scale;
     let th = crate::runtime::commit::text_layout::text_height(spec, flow, s) / s;
     let oy = crate::runtime::commit::text_layout::text_y(spec, r[1] + n.inset[1], r[1] + r[3] - n.inset[3], th);
@@ -50,7 +50,7 @@ fn tree_el<'a>(tree: &'a serde_json::Value, key: &str) -> &'a serde_json::Value 
 fn struct_sizes_unchanged() {
     assert_eq!(std::mem::size_of::<El>(), 192);
     assert!(std::mem::size_of::<Tx>() <= 400);
-    assert_eq!(std::mem::size_of::<Node>(), 256);
+    assert_eq!(std::mem::size_of::<Node>(), 192);
 }
 
 #[test]

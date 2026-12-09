@@ -75,7 +75,7 @@ pub(in crate::runtime) fn keep_y(drawn: &[[f32; 4]], drawn_scale: &[f32], i: usi
 
 /// The nearest vertical scroll viewport around node `i` of `nodes`.
 fn vertical_viewport(nodes: &[Node], i: usize) -> Option<usize> {
-    std::iter::successors(nodes[i].parent, |&p| nodes[p].parent)
+    std::iter::successors(nodes[i].parent(), |&p| nodes[p].parent())
         .find(|&p| nodes[p].scroll.is_some() && nodes[p].scroll_axes.y())
 }
 
@@ -98,7 +98,7 @@ pub(in crate::runtime) fn max_stuck([dx, dy]: [f32; 2]) -> f32 {
 /// matching Rune's `El::pin` / child-placement mirroring rule.
 #[inline]
 pub(in crate::runtime) fn resolve_horizontal_edge(nodes: &[Node], i: usize, edge: StickyEdge) -> StickyEdge {
-    let mirror = nodes[i].parent.is_some_and(|p| {
+    let mirror = nodes[i].parent().is_some_and(|p| {
         nodes[p].flow == crate::el::Flow::Rtl && nodes[i].pin() == crate::el::Pin::Flowing
     });
     if !mirror {
@@ -155,7 +155,7 @@ pub(in crate::runtime) fn anchored_target_inner(
     ];
     let [mut dx, mut dy] = target_shift(nodes, scrolls, virtuals, j);
     if depth < crate::runtime::anchor::MAX_ANCHOR_CHAIN
-        && let Some(anc) = std::iter::successors(Some(j), |&p| nodes[p].parent).find(|&p| nodes[p].above.is_some())
+        && let Some(anc) = std::iter::successors(Some(j), |&p| nodes[p].parent()).find(|&p| nodes[p].above.is_some())
         && let Some(a) = &nodes[anc].above
         && let Some(k) = super::anchor_index(nodes, anc, a)
     {
@@ -183,15 +183,15 @@ fn target_shift(
     j: usize,
 ) -> [f32; 2] {
     let mut total = [0.0; 2];
-    for a in std::iter::successors(Some(j), |&p| nodes[p].parent.filter(|_| nodes[p].above.is_none())) {
+    for a in std::iter::successors(Some(j), |&p| nodes[p].parent().filter(|_| nodes[p].above.is_none())) {
         let Some(st_spec) = nodes[a].sticky.as_ref() else { continue };
-        let Some(p) = nodes[a].parent else { continue };
+        let Some(p) = nodes[a].parent() else { continue };
         if let Some((raw_edge, inset)) = st_spec.horizontal()
-            && let Some(s) = std::iter::successors(Some(p), |&u| nodes[u].parent)
+            && let Some(s) = std::iter::successors(Some(p), |&u| nodes[u].parent())
                 .find(|&u| nodes[u].scroll.is_some() && nodes[u].scroll_axes.x())
         {
             let edge = resolve_horizontal_edge(nodes, a, raw_edge);
-            let ox: f32 = std::iter::successors(Some(p), |&u| nodes[u].parent)
+            let ox: f32 = std::iter::successors(Some(p), |&u| nodes[u].parent())
                 .take_while(|&u| u != s)
                 .chain(std::iter::once(s))
                 .filter_map(|u| scrolls.get(&nodes[u].id).map(|st| st.x.shift() as f32))
@@ -209,10 +209,10 @@ fn target_shift(
             total[0] += shift(edge, inset, [0.0, 0.0, left, right], frame);
         }
         if let Some((edge, inset, tail)) = st_spec.vertical()
-            && let Some(s) = std::iter::successors(Some(p), |&u| nodes[u].parent)
+            && let Some(s) = std::iter::successors(Some(p), |&u| nodes[u].parent())
                 .find(|&u| nodes[u].scroll.is_some() && nodes[u].scroll_axes.y())
         {
-            let oy: f64 = std::iter::successors(Some(p), |&u| nodes[u].parent)
+            let oy: f64 = std::iter::successors(Some(p), |&u| nodes[u].parent())
                 .take_while(|&u| u != s)
                 .chain(std::iter::once(s))
                 .filter_map(|u| scrolls.get(&nodes[u].id).map(|st| st.offset))
@@ -229,7 +229,7 @@ fn target_shift(
             } else if edge == StickyEdge::Top
                 && nodes[p].virtual_list()
                 && let Some(key) = nodes[a].key.as_deref()
-                && let Some(v) = virtuals.get(&nodes[p].path)
+                && let Some(v) = virtuals.get(nodes[p].path.as_str())
                 && let Some(row_idx) = v.index_of(key)
                 && let Some(sec_end) = v.section_end(row_idx)
             {
@@ -238,7 +238,7 @@ fn target_shift(
             } else {
                 let p_extra = if nodes[p].virtual_list() {
                     virtuals
-                        .get(&nodes[p].path)
+                        .get(nodes[p].path.as_str())
                         .filter(|v| !v.horizontal)
                         .map_or(0.0, crate::el::virtual_list::VirtualList::layout_extent_correction)
                 } else {
@@ -251,7 +251,7 @@ fn target_shift(
             };
             let origin = p_origin
                 + if nodes[p].virtual_list() {
-                    virtuals.get(&nodes[p].path).map_or(0.0, |v| v.layout_origin)
+                    virtuals.get(nodes[p].path.as_str()).map_or(0.0, |v| v.layout_origin)
                 } else {
                     0.0
                 };
@@ -269,9 +269,9 @@ impl requests::ScrollTables {
     /// only the height it actually lost, never height lost by its siblings or ancestors.
     pub(in crate::runtime) fn capture_fold_sections(&mut self, nodes: &[Node], row: usize, prev_remaining: f32, scene: &Scene) {
         let mut captured = HashSet::default();
-        for i in (row + 1..nodes.len()).take_while(|&i| nodes[i].parent.is_some_and(|p| p >= row)) {
+        for i in (row + 1..nodes.len()).take_while(|&i| nodes[i].parent().is_some_and(|p| p >= row)) {
             if nodes[i].sticky.as_ref().is_none_or(|s| !s.is_top()) { continue; }
-            let Some(p) = nodes[i].parent else { continue };
+            let Some(p) = nodes[i].parent() else { continue };
             if !captured.insert(nodes[p].id) { continue; }
             let key = (nodes[row].id, nodes[p].id);
             // An unchanged scene target can still have uncollapsed height in flight.
@@ -295,7 +295,7 @@ impl requests::ScrollTables {
     /// Node `i`, or the header holding it, if it's drawn stuck to the top of viewport `s`.
     pub(super) fn stuck_header(&self, nodes: &[Node], has_sticky: bool, i: usize, s: usize) -> Option<usize> {
         if !has_sticky || self.stuck.len() != nodes.len() { return None; }
-        std::iter::successors(Some(i), |&p| nodes[p].parent)
+        std::iter::successors(Some(i), |&p| nodes[p].parent())
             .take_while(|&p| p != s)
             .find(|&h| self.stuck[h][1] > 0.0 && self.sticky_y_of(nodes, h).is_some_and(|(edge, ..)| edge == StickyEdge::Top))
     }
@@ -329,12 +329,12 @@ impl RuntimeCore {
     /// parents already painted this frame and needs no scratch allocation.
     pub(in crate::runtime) fn sticky_fade(&self, i: usize, viewport: usize, slot: usize, paint: bool) -> (f32, f32) {
         if i == viewport {
-            let up = self.tree.nodes[i].parent.map_or(&InhCold::DEFAULT, |p| self.paint.inh_cold_of(&self.paint.inh_scratch[p]));
+            let up = self.tree.nodes[i].parent().map_or(&InhCold::DEFAULT, |p| self.paint.inh_cold_of(&self.paint.inh_scratch[p]));
             return if paint { (up.paint_fade[slot], up.paint_fade_origin[slot]) }
                 else { (up.fade[slot], up.fade_origin[slot]) };
         }
         let n = &self.tree.nodes[i];
-        let (width, origin) = self.sticky_fade(n.parent.unwrap(), viewport, slot, paint);
+        let (width, origin) = self.sticky_fade(n.parent().unwrap(), viewport, slot, paint);
         let mut widths = [0.0; 4];
         let mut origins = NO_CLIP;
         widths[slot] = width;
@@ -360,13 +360,13 @@ impl RuntimeCore {
     }
 
     pub(super) fn keep_virtual_row(&self, i: usize, s: usize) -> Option<(String, String, f32)> {
-        std::iter::successors(Some(i), |&p| self.tree.nodes[p].parent)
+        std::iter::successors(Some(i), |&p| self.tree.nodes[p].parent())
             .take_while(|&p| p != s)
             .find_map(|r| {
-                let c = self.tree.nodes[r].parent?;
-                self.commit.virtuals.get(&self.tree.nodes[c].path).is_some_and(|v| !v.horizontal).then(|| (
-                    self.tree.nodes[c].path.clone(),
-                    self.tree.nodes[r].key.clone().unwrap_or_default(),
+                let c = self.tree.nodes[r].parent()?;
+                self.commit.virtuals.get(self.tree.nodes[c].path.as_str()).is_some_and(|v| !v.horizontal).then(|| (
+                    self.tree.nodes[c].path.to_string(),
+                    self.tree.nodes[r].key.as_deref().unwrap_or_default().to_owned(),
                     self.tree.nodes[i].target[1] - self.tree.nodes[r].target[1],
                 ))
             })
@@ -374,7 +374,7 @@ impl RuntimeCore {
 
     pub(super) fn build_keep_candidate(&self, i: usize, s: usize) -> KeepCandidate {
         KeepCandidate {
-            path: self.tree.nodes[i].path.clone(),
+            path: self.tree.nodes[i].path.to_string(),
             was: keep_y(&self.paint.drawn, &self.paint.drawn_scale, i, s),
             virtual_row: self.keep_virtual_row(i, s),
         }
@@ -382,12 +382,12 @@ impl RuntimeCore {
 
     pub(super) fn build_keep(&self, i: usize, s: usize, fallbacks: Vec<KeepCandidate>) -> Keep {
         let hold = self.scroll.stuck_header(&self.tree.nodes, self.tree.has_sticky, i, s).map(|h| Hold {
-            path: self.tree.nodes[h].path.clone(),
+            path: self.tree.nodes[h].path.to_string(),
             inset: keep_y(&self.paint.drawn, &self.paint.drawn_scale, h, s),
         });
         Keep {
-            path: self.tree.nodes[i].path.clone(),
-            viewport: self.tree.nodes[s].path.clone(),
+            path: self.tree.nodes[i].path.to_string(),
+            viewport: self.tree.nodes[s].path.to_string(),
             was: keep_y(&self.paint.drawn, &self.paint.drawn_scale, i, s),
             virtual_row: self.keep_virtual_row(i, s),
             hold,
@@ -448,7 +448,7 @@ impl RuntimeCore {
         let n = &self.tree.nodes[i];
         let Some([lead, span]) = n.sticky.as_ref().and_then(|s| s.fade) else { return 1.0 };
         let next = (i + 1..self.tree.nodes.len())
-            .filter(|&j| self.tree.nodes[j].parent == n.parent)
+            .filter(|&j| self.tree.nodes[j].parent() == n.parent())
             .find(|&j| self.tree.nodes[j].sticky.as_deref().is_some_and(crate::el::Sticky::is_top));
         let Some(p) = next.and_then(|j| self.scene.presented(self.tree.nodes[j].id).map(|p| (j, p))) else { return 1.0 };
         let (j, p) = p;
@@ -461,15 +461,15 @@ impl RuntimeCore {
     /// drawn places this frame, and the viewport it sticks to.
     pub(in crate::runtime) fn sticky_frame_of(&self, i: usize, edge: StickyEdge) -> ([f32; 8], Option<usize>) {
         let n = &self.tree.nodes[i];
-        let mut frame = n.parent.map_or(UNBOUNDED, |pr| self.scroll.sticky_frame[pr]);
+        let mut frame = n.parent().map_or(UNBOUNDED, |pr| self.scroll.sticky_frame[pr]);
         let horizontal = edge.is_horizontal();
         // A sticky section header in a virtual list sticks across its section (up to the next
         // header or the list's end) rather than the list's currently mounted window box.
         if edge == StickyEdge::Top
-            && let Some(p) = n.parent
+            && let Some(p) = n.parent()
             && self.tree.nodes[p].virtual_list()
             && let Some(key) = n.key.as_deref()
-            && let Some(v) = self.commit.virtuals.get(&self.tree.nodes[p].path)
+            && let Some(v) = self.commit.virtuals.get(self.tree.nodes[p].path.as_str())
             && let Some(row_idx) = v.index_of(key)
             && let Some(sec_end) = v.section_end(row_idx)
         {
@@ -477,7 +477,7 @@ impl RuntimeCore {
             frame[2] = (base + (v.prefix(row_idx) - v.before_f64)) as f32;
             frame[3] = (base + (sec_end - v.before_f64)) as f32;
         }
-        let mut ancestor = n.parent;
+        let mut ancestor = n.parent();
         let mut viewport = None;
         let mut growth_parent = true;
         while let Some(a) = ancestor {
@@ -497,7 +497,7 @@ impl RuntimeCore {
                 if growth_parent {
                     if nd.growth.is_none()
                         && self.motion.grows.get(&nd.id).is_some_and(|g| g.shutting_fold())
-                        && let Some(p) = n.parent
+                        && let Some(p) = n.parent()
                     {
                         let lost = self.scroll.fold_sections.get(&(nd.id, self.tree.nodes[p].id)).copied().unwrap_or(0.0);
                         let remaining = (self.paint.row_h[a] - (nd.target[3] - nd.target[1])).max(0.0);
@@ -510,13 +510,13 @@ impl RuntimeCore {
                 frame[2] = frame[2].max(self.scroll.sticky_frame[a][2]);
                 frame[3] = frame[3].min(self.scroll.sticky_frame[a][3]);
             }
-            ancestor = nd.parent;
+            ancestor = nd.parent();
         }
         // A held header's parent may have shrunk in the commit while the growth row it's drawn
         // in folds: it stops at that row's drawn bottom, less what the row lays out below the
         // parent, so it rests where its parent ends once the row settles.
-        if !horizontal && self.scroll.hold_of(&n.path).is_some() && let Some(p) = n.parent {
-            let r = std::iter::successors(Some(p), |&a| self.tree.nodes[a].parent)
+        if !horizontal && self.scroll.hold_of(&n.path).is_some() && let Some(p) = n.parent() {
+            let r = std::iter::successors(Some(p), |&a| self.tree.nodes[a].parent())
                 .take_while(|&a| Some(a) != viewport)
                 .find(|&a| self.paint.row_h[a] >= 0.0)
                 .unwrap_or(p);
@@ -779,7 +779,7 @@ impl RuntimeCore {
         let Some(s) = self.tree.find_path(path, |_| true) else { return Some(0.0) };
         let view = self.paint.drawn[s];
         let row = self.resolve_reveal_target(scope, key, highlight).map(|(i, _, _)| i).filter(|&r| self.viewport_of(r) == Some(s));
-        let holder = row.and_then(|r| std::iter::successors(Some(r), |&p| self.tree.nodes[p].parent).take_while(|&p| p != s).find(|&p| self.scroll.stuck[p][1] != 0.0));
+        let holder = row.and_then(|r| std::iter::successors(Some(r), |&p| self.tree.nodes[p].parent()).take_while(|&p| p != s).find(|&p| self.scroll.stuck[p][1] != 0.0));
         if let (Some(r), Some(_)) = (row, holder) {
             let d = self.paint.drawn[r];
             if d[1] >= view[1] - 0.5 && d[1] + d[3] <= view[1] + view[3] + 0.5 { return None; }

@@ -34,7 +34,7 @@ fn has_text<S: 'static>(rt: &Runtime<S>, needle: &str) -> bool {
     rt.tree
         .nodes
         .iter()
-        .filter_map(|n| n.text.as_ref())
+        .filter_map(|n| n.text())
         .any(|t| t.content.contains(needle))
 }
 
@@ -186,7 +186,7 @@ fn nested_virtual_rows_shared_scroll_keeps_outer_inner_and_memos_until_invalidat
 
     // Scrolling the outer list far past the group row unmounts and prunes/parks the nested list.
     let scroll_path = rt.commit.virtuals[&inner_path].scroll_path.clone();
-    let scroll_id = rt.tree.path_ids[&scroll_path];
+    let scroll_id = rt.tree.path_ids[scroll_path.as_str()];
     rt.scroll.scrolls.get_mut(&scroll_id).unwrap().offset = 3200.0;
     rt.update(|s, _| *s.counter += 1);
     settle(&mut rt);
@@ -310,7 +310,7 @@ fn nested_virtual_rows_independent_and_scroll_xy_keep_and_invalidate_on_scroll()
     assert_eq!(rt.state.diff_builds.get(), 0, "scroll_xy nested diff list kept");
 
     // Horizontal scroll inside vertical `scroll_xy` diff list keeps all windows unchanged.
-    let diff_scroll_id = rt.tree.path_ids[&rt.commit.virtuals[&diff_path].scroll_path];
+    let diff_scroll_id = rt.tree.path_ids[rt.commit.virtuals[&diff_path].scroll_path.as_str()];
     rt.scroll.scrolls.get_mut(&diff_scroll_id).unwrap().x.offset = 180.0;
     rt.update(|s, _| *s.counter += 1);
     rt.frame(1.0 / 60.0);
@@ -321,7 +321,7 @@ fn nested_virtual_rows_independent_and_scroll_xy_keep_and_invalidate_on_scroll()
     // Scroll the independent inner log container and bump counter on the same frame so Rebuild
     // runs `keeps_windows` against the new inner scroll offset.
     let log_scroll_path = rt.commit.virtuals[&log_path].scroll_path.clone();
-    let log_scroll_id = rt.tree.path_ids[&log_scroll_path];
+    let log_scroll_id = rt.tree.path_ids[log_scroll_path.as_str()];
     rt.scroll.scrolls.get_mut(&log_scroll_id).unwrap().offset = 1200.0;
     rt.update(|s, _| *s.counter += 1);
     rt.frame(1.0 / 60.0);
@@ -424,7 +424,7 @@ fn keeps_list_window_keeps_nested_virtual_rows_when_sibling_list_scrolls() {
 
     let la_path = find_virtual_ending(&rt, "/la");
     let bi_path = find_virtual_ending(&rt, "/bi");
-    let sa_id = rt.tree.path_ids[&rt.commit.virtuals[&la_path].scroll_path];
+    let sa_id = rt.tree.path_ids[rt.commit.virtuals[&la_path].scroll_path.as_str()];
 
     // Warm-up Rebuild after settle's Remount overscan fills records `flattened_lists` for `la` and `lb`.
     rt.update(|s, _| *s.counter += 1);
@@ -447,7 +447,7 @@ fn keeps_list_window_keeps_nested_virtual_rows_when_sibling_list_scrolls() {
     settle(&mut rt);
     rt.update(|s, _| *s.counter += 1);
     rt.frame(1.0 / 60.0);
-    let sbi_id = rt.tree.path_ids[&rt.commit.virtuals[&bi_path].scroll_path];
+    let sbi_id = rt.tree.path_ids[rt.commit.virtuals[&bi_path].scroll_path.as_str()];
     rt.state.builds_a.set(0);
     rt.state.builds_b.set(0);
     rt.state.builds_b_inner.set(0);
@@ -719,7 +719,7 @@ fn deeply_nested_three_levels_keep_and_offscreen_focus_rebuilds_and_outer_sticky
     assert!(rt.find("deep-inp").is_some(), "deep-inp visible");
     rt.click("deep-inp");
     rt.frame(1.0 / 60.0);
-    let mid_scroll_id = rt.tree.path_ids[&rt.commit.virtuals[&mid_path].scroll_path];
+    let mid_scroll_id = rt.tree.path_ids[rt.commit.virtuals[&mid_path].scroll_path.as_str()];
     rt.scroll.scrolls.get_mut(&mid_scroll_id).unwrap().offset = 1800.0;
     settle(&mut rt);
     assert!(rt.find("deep-inp").is_none(), "deep-inp scrolled offscreen");

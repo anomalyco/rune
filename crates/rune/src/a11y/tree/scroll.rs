@@ -292,10 +292,10 @@ fn sync_sticky_text(
 fn walk_at(view: SemanticView<'_>, i: usize) -> Walk {
     let nodes = view.nodes();
     let mut ancs = Vec::new();
-    let mut cur = nodes[i].parent;
+    let mut cur = nodes[i].parent();
     while let Some(p) = cur {
         ancs.push(p);
-        cur = nodes[p].parent;
+        cur = nodes[p].parent();
     }
     let mut w = Walk { clip_y: [0.0, view.viewport().1], ..Walk::default() };
     for p in ancs.into_iter().rev() { enter(view, p, &mut w); }

@@ -311,7 +311,7 @@ impl RuntimeCore {
     /// single-line horizontal scroll rule as paint (`links::origin`).
     pub(in crate::runtime) fn input_text_point(&self, i: usize, x: f32, y: f32) -> Option<[f32; 2]> {
         let n = &self.tree.nodes[i];
-        let (inp, spec, laid) = (n.input.as_deref()?, n.text.as_deref()?, n.text_layout.as_ref()?);
+        let (inp, spec, laid) = (n.input.as_deref()?, n.text_spec()?, n.text_layout()?);
         let flow = laid.view();
         let s = self.env.scale;
         let valid = self.tree.built && self.paint.drawn.len() == self.tree.nodes.len();
@@ -330,7 +330,7 @@ impl RuntimeCore {
             return false;
         }
         let n = &self.tree.nodes[i];
-        let (Some(inp), Some(laid)) = (n.input.as_deref(), n.text_layout.as_ref()) else { return false };
+        let (Some(inp), Some(laid)) = (n.input.as_deref(), n.text_layout()) else { return false };
         let (Some([x0, y0]), Some([x1, y1])) = (self.input_text_point(i, from.0, from.1), self.input_text_point(i, to.0, to.1)) else { return false };
         let flow = laid.view();
         let s = self.env.scale;
@@ -343,7 +343,7 @@ impl RuntimeCore {
     /// `on_link` link or an `on_pill_press` pill chip when not dragging a selection).
     pub(in crate::runtime) fn input_pointer_cursor(&self, i: usize, x: f32, y: f32) -> bool {
         let Some(inp) = self.tree.nodes[i].input.as_deref() else { return false };
-        let input_link = self.tree.nodes[i].text.as_ref().is_some_and(|t| t.cold.on_link.is_some())
+        let input_link = self.tree.nodes[i].text().is_some_and(|t| t.cold.on_link.is_some())
             && (!self.edit.input_click.captured()
                 || self.pointer.press_held().is_some_and(|h| !h.moved && h.link.is_some()))
             && self.link_at(i, x, y).is_some();
@@ -396,10 +396,10 @@ impl RuntimeCore {
         } else {
             self.edit.input_click.presses.press(&path, now, (x, y), self.double_click_interval, touch).min(3) as u8
         };
-        self.edit.input_click.capture = Capture::Held { dragging: Some(path.clone()) };
+        self.edit.input_click.capture = Capture::Held { dragging: Some(path.to_string()) };
         self.edit.caret_blink.activity();
-        self.edit.input_click.steps.push_back((path.clone(), Step::Down { clicks, mods, direct, touch }));
-        self.frame.queue.push(Action::Focus(path, x, y));
+        self.edit.input_click.steps.push_back((path.to_string(), Step::Down { clicks, mods, direct, touch }));
+        self.frame.queue.push(Action::Focus(path.to_string(), x, y));
         clicks
     }
 
@@ -411,7 +411,7 @@ impl RuntimeCore {
         let path = jn.path.clone();
         let click_slop = jn.handlers.click_slop.filter(|_| !touch);
         let d = self.down_drag(ji, x, y, clicks, touch);
-        let mut held = capture::Held::new(path, d, crate::PointerButton::Primary, (x, y), down_at, second, None).on_link(link).activation(activation).velocity(self.start_drag_velocity(touch));
+        let mut held = capture::Held::new(path.to_string(), d, crate::PointerButton::Primary, (x, y), down_at, second, None).on_link(link).activation(activation).velocity(self.start_drag_velocity(touch));
         held.click_slop = click_slop;
         held.touch = touch;
         self.pointer.hold_press(held);
@@ -423,8 +423,8 @@ impl RuntimeCore {
     pub(in crate::runtime) fn place_caret(&mut self, ji: usize, x: f32, y: f32) {
         let path = self.tree.nodes[ji].path.clone();
         self.edit.input_click.presses.clear();
-        self.edit.input_click.steps.push_back((path.clone(), Step::Down { clicks: 1, mods: crate::Mods::default(), direct: false, touch: false }));
-        self.frame.queue.push(Action::Focus(path, x, y));
+        self.edit.input_click.steps.push_back((path.to_string(), Step::Down { clicks: 1, mods: crate::Mods::default(), direct: false, touch: false }));
+        self.frame.queue.push(Action::Focus(path.to_string(), x, y));
     }
 
     pub(in crate::runtime) fn input_drag(&mut self, x: f32, y: f32, drag_move: bool) {
@@ -450,14 +450,14 @@ impl RuntimeCore {
             (None, None)
         } else if let (Some(inp), Some(laid), Some([tx, ty])) = (
             n.input.as_deref(),
-            n.text_layout.as_ref(),
+            n.text_layout(),
             self.input_text_point(i, x, y),
         ) {
             let flow = laid.view();
             let s = self.env.scale;
             let h = hit(&inp.edit, flow, tx, ty, s, inp.single_line);
             let glyph = n
-                .text
+                .text()
                 .as_deref()
                 .and_then(|spec| input_glyph_offset(&inp.edit, spec.display_str(Some(inp)), flow, h, tx, ty, s));
             (Some(h.caret), glyph)
@@ -536,7 +536,7 @@ impl RuntimeCore {
         };
         let single = self.tree.nodes[i].input.as_ref().is_some_and(|inp| inp.single_line);
         let overrides = self.tree.nodes[i].input.as_deref().map(ViewEditOverrides::from_input).unwrap_or_default();
-        let layout = self.tree.nodes[i].text_layout.clone();
+        let layout = self.tree.nodes[i].text_layout().cloned();
         let point = self.input_text_point(i, x, y);
         let s = self.env.scale;
         match step {

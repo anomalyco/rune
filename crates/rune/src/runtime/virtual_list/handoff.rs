@@ -28,13 +28,13 @@ impl types::TreeState {
         let close = |x: f32, y: f32| (x - y).abs() < 1.0 / 64.0;
         if panel.target[1] <= b[1] || !close(a[3], b[1]) || !close(view.target[3], panel.target[1])
             || !close(panel.target[3], b[3]) || a[..3] != view.target[..3] { return None; }
-        let row = nodes.iter().find(|n| n.parent == Some(stack) && n.key.as_deref() == Some(row) && !n.virtual_mount() && !scene.contains(n.id))?;
-        let ancestors = |k| std::iter::successors(Some(k), |&j: &usize| nodes[j].parent);
+        let row = nodes.iter().find(|n| n.parent() == Some(stack) && n.key.as_deref() == Some(row) && !n.virtual_mount() && !scene.contains(n.id))?;
+        let ancestors = |k| std::iter::successors(Some(k), |&j: &usize| nodes[j].parent());
         let mut chain: HashSet<usize> = ancestors(viewport).collect();
         chain.extend(ancestors(r));
-        let end = r + 1 + nodes[r+1..].iter().take_while(|n| n.parent >= Some(r)).count();
+        let end = r + 1 + nodes[r+1..].iter().take_while(|n| n.parent() >= Some(r)).count();
         let frames = nodes.iter().enumerate().filter(|(k,n)| chain.contains(k) || (r..end).contains(k)
-            || (n.parent == panel.parent && old(n.id).is_some_and(|o| o.target == n.target)))
+            || (n.parent() == panel.parent() && old(n.id).is_some_and(|o| o.target == n.target)))
             .filter_map(|(_,n)| {
                 if n.has_live_rect() { return None; }
                 let was = scene.get(n.id, prop::FRAME)?;
@@ -43,7 +43,7 @@ impl types::TreeState {
             }).collect();
         // A kept row can lose its footer to the arriving row. Tie that height to the same
         // progress too: independent whole-row and fold springs land at different tolerances.
-        let rows = nodes.iter().filter(|n| n.parent == Some(stack) && (n.whole() || n.glide.is_some()) && !n.streaming() && n.id != row.id)
+        let rows = nodes.iter().filter(|n| n.parent() == Some(stack) && (n.whole() || n.glide.is_some()) && !n.streaming() && n.id != row.id)
             .filter_map(|n| { let from = grows.get(&n.id)?.h;
                 (from != n.local.h).then_some((n.id, from, n.local.h)) }).collect();
         Some(Handoff::Growing { row: row.id, viewport: view.id, frames, rows })

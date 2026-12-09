@@ -58,7 +58,7 @@ impl RuntimeCore {
             }
             let path = n.path.clone();
             self.frame.queue.retain(|a| !matches!(a, Action::DrawnLayout(p, ..) if *p == path));
-            self.frame.queue.push(Action::DrawnLayout(path, drawn, external));
+            self.frame.queue.push(Action::DrawnLayout(path.to_string(), drawn, external));
             fired.insert(id, (drawn, laid, scale));
             queued = true;
         }
@@ -120,10 +120,10 @@ impl RuntimeCore {
                 if screen {
                     // Several moves between frames (a window drag) deliver only the latest.
                     self.frame.queue.retain(|a| !matches!(a, Action::ScreenLayout(p, _) if *p == path));
-                    self.frame.queue.push(Action::ScreenLayout(path, r));
+                    self.frame.queue.push(Action::ScreenLayout(path.to_string(), r));
                 } else {
                     self.frame.queue.retain(|a| !matches!(a, Action::Layout(p, _) if *p == path));
-                    self.frame.queue.push(Action::Layout(path, r));
+                    self.frame.queue.push(Action::Layout(path.to_string(), r));
                 }
             } else if let Some(old) = old.filter(|_| !quiet) {
                 // Unchanged: keep the rect last reported, so drift below the threshold adds up.

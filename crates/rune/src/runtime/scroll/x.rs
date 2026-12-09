@@ -781,11 +781,11 @@ impl RuntimeCore {
         let mut skip_under: Option<usize> = None;
         for j in i + 1..self.tree.nodes.len() {
             let n = &self.tree.nodes[j];
-            if n.parent < Some(i) {
+            if n.parent() < Some(i) {
                 break;
             }
             if let Some(su) = skip_under {
-                if std::iter::successors(n.parent, |&p| self.tree.nodes[p].parent).any(|p| p == su) {
+                if std::iter::successors(n.parent(), |&p| self.tree.nodes[p].parent()).any(|p| p == su) {
                     continue;
                 }
                 skip_under = None;
@@ -794,7 +794,7 @@ impl RuntimeCore {
                 skip_under = Some(j);
                 continue;
             }
-            if let (Some(spec), Some(laid)) = (n.text.as_deref(), n.text_layout.as_ref())
+            if let (Some(spec), Some(laid)) = (n.text_spec(), n.text_layout())
                 && spec.cold.has_nowrap_line_layout()
             {
                 let inner_w = (n.target[2] - n.target[0] - n.inset[0] - n.inset[2]).max(0.0);
@@ -841,7 +841,7 @@ impl RuntimeCore {
             let geometry = self.resolve_reveal_target(scope, key, highlight)
                 .map(|(i, [x0, _, x1, _], _)| (i, x0, (x1 - x0).max(0.0)))
                 .and_then(|(i, target_x, target_w)| {
-                    let v = std::iter::successors(self.tree.nodes[i].parent, |&p| self.tree.nodes[p].parent)
+                    let v = std::iter::successors(self.tree.nodes[i].parent(), |&p| self.tree.nodes[p].parent())
                         .take_while(|&p| in_scope(&self.tree.nodes[p].path, scope))
                         .find(|&p| self.tree.nodes[p].scroll.is_some() && self.tree.nodes[p].scroll_axes.x())?;
                     let view = &self.tree.nodes[v];
@@ -854,7 +854,7 @@ impl RuntimeCore {
                 .or_else(|| {
                     let (list, index) = self.resolve_virtual_row(scope, key)?;
                     if !list.horizontal { return None; }
-                    let id = *self.tree.path_ids.get(&list.scroll_path)?;
+                    let id = *self.tree.path_ids.get(list.scroll_path.as_str())?;
                     let v = *self.tree.node_index.get(&id)?;
                     let left = f64::from(list.top) + f64::from(list.pad_left) + list.item_offset(index);
                     let width = f64::from(list.item_extent(index));

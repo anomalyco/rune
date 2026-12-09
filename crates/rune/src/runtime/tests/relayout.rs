@@ -43,12 +43,12 @@ fn node<'a, S>(rt: &'a Runtime<S>, key: &str) -> &'a Node {
 }
 
 fn content<S>(rt: &Runtime<S>, key: &str) -> String {
-    node(rt, key).text.as_ref().unwrap().content.clone()
+    node(rt, key).text().unwrap().content.clone()
 }
 
 /// Every node's path, layout rect and text line count.
 fn layout<S>(rt: &Runtime<S>) -> Vec<(String, [f32; 4], usize)> {
-    rt.tree.nodes.iter().map(|n| (n.path.clone(), n.target, n.text_layout.as_ref().and_then(crate::text::TextLayout::single).map_or(0, |l| l.len()))).collect()
+    rt.tree.nodes.iter().map(|n| (n.path.to_string(), n.target, n.text_layout().and_then(crate::text::TextLayout::single).map_or(0, |l| l.len()))).collect()
 }
 
 #[test]
@@ -62,7 +62,7 @@ fn a_resize_alone_lays_the_tree_out_again_without_the_view_as_a_full_commit_woul
         full.invalidate();
         assert_eq!(resize(&mut full, w, 2.0), 1);
         assert_eq!(layout(&rt), layout(&full), "at {w}");
-        if w == 300.0 { assert!(node(&rt, "t0").text_layout.as_ref().and_then(crate::text::TextLayout::single).unwrap().len() > 1, "the narrow window wrapped the text"); }
+        if w == 300.0 { assert!(node(&rt, "t0").text_layout().and_then(crate::text::TextLayout::single).unwrap().len() > 1, "the narrow window wrapped the text"); }
     }
 }
 
@@ -239,7 +239,7 @@ fn text_leaving_at_a_breakpoint_keeps_its_layout() {
     let wide = node(&rt, "wide").id;
     resize(&mut rt, 400.0, 2.0);
     assert!(rt.is_exiting(wide));
-    assert!(node(&rt, "wide").text_layout.is_some(), "the exiting text still has lines to draw");
+    assert!(node(&rt, "wide").text_layout().is_some(), "the exiting text still has lines to draw");
 }
 
 /// A view sized from `Cx::layout_size` runs when the resize changes the size it read, and
@@ -692,13 +692,13 @@ fn nested_virtual_rows_scroll_remounts_without_rebuilding_view_or_outer_row() {
 
     // Verify every mounted nested node's geometry matches a fresh rebuild at the same scroll offset.
     let scroll_path = rt.commit.virtuals[&inner_path].scroll_path.clone();
-    let scroll_id = rt.tree.path_ids[&scroll_path];
+    let scroll_id = rt.tree.path_ids[scroll_path.as_str()];
     let inner_nodes_remount: Vec<(String, [f32; 4])> = rt
         .tree
         .nodes
         .iter()
         .filter(|n| n.path.starts_with(&inner_path))
-        .map(|n| (n.path.clone(), n.target))
+        .map(|n| (n.path.to_string(), n.target))
         .collect();
     rt.invalidate();
     rt.frame(1.0 / 60.0);
@@ -707,7 +707,7 @@ fn nested_virtual_rows_scroll_remounts_without_rebuilding_view_or_outer_row() {
         .nodes
         .iter()
         .filter(|n| n.path.starts_with(&inner_path))
-        .map(|n| (n.path.clone(), n.target))
+        .map(|n| (n.path.to_string(), n.target))
         .collect();
     for (path, rect) in &inner_nodes_remount {
         assert_eq!(inner_nodes_fresh.get(path), Some(rect), "remounted geometry for {path} must match full rebuild");

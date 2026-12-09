@@ -177,7 +177,7 @@ fn el_line_height_modes_measure_layout_invalidate_and_cut() {
     );
 
     // TopAligned layout keeps distinct per-run glyph_run baselines.
-    let top_layout = node_by_key(&rt, "top").text_layout.as_ref().unwrap().single().unwrap();
+    let top_layout = node_by_key(&rt, "top").text_layout().unwrap().single().unwrap();
     let mut baselines = Vec::new();
     for line in top_layout.lines() {
         for item in line.items() {
@@ -257,12 +257,12 @@ fn live_text_keeps_paragraph_mode_and_rejects_span_mode_and_exports_css() {
     // Paragraph-level mode stays live across single-line ticks (must bypass plain fast-path).
     rt.state.live.set("next");
     rt.frame(0.016);
-    let live_l = node_by_key(&rt, "live_fm").text_layout.as_ref().unwrap().single().unwrap();
+    let live_l = node_by_key(&rt, "live_fm").text_layout().unwrap().single().unwrap();
     assert!(live_l.height() < 28.0, "live_text FontMetrics height={}", live_l.height());
 
     // Byte-indexed span_line_height_mode disables live_text and is ignored on text_input.
-    assert!(node_by_key(&rt, "live_span_rejected").text.as_ref().unwrap().cold.live.is_none());
-    assert!(node_by_key(&rt, "input").text.as_ref().unwrap().cold.span_styles.is_empty());
+    assert!(node_by_key(&rt, "live_span_rejected").text().unwrap().cold.live.is_none());
+    assert!(node_by_key(&rt, "input").text().unwrap().cold.span_styles.is_empty());
 
     // Web HTML/CSS export maps FontMetrics to `line-height: normal`.
     let nodes = rt.core().export_nodes();

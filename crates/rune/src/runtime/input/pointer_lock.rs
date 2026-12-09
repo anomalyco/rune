@@ -779,7 +779,7 @@ impl RuntimeCore {
             delta[1] += dy;
             return;
         }
-        self.frame.queue.push(Action::PointerLockMotion(path.clone(), [dx, dy]));
+        self.frame.queue.push(Action::PointerLockMotion(path.to_string(), [dx, dy]));
     }
 }
 

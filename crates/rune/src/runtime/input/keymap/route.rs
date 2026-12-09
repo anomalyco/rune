@@ -296,7 +296,7 @@ impl RuntimeCore {
                 let scope = PendingScope {
                     focus_gen: self.kbd.focus_gen,
                     focus_path: self.kbd.focus.owned(),
-                    layer_path: layer_scope.map(|l| self.tree.nodes[l].path.clone()),
+                    layer_path: layer_scope.map(|l| self.tree.nodes[l].path.to_string()),
                     modal_top: self.kbd.modal_focus.top().map(str::to_owned),
                     context: resolved,
                 };

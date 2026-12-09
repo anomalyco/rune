@@ -184,7 +184,7 @@ impl RuntimeCore {
             return None;
         }
         let n = &self.tree.nodes[i];
-        let (inp, spec, laid) = (n.input.as_deref()?, n.text.as_deref()?, n.text_layout.as_ref()?);
+        let (inp, spec, laid) = (n.input.as_deref()?, n.text_spec()?, n.text_layout()?);
         if !inp.edit.focused || inp.edit.preedit().is_some() {
             return None;
         }
@@ -314,7 +314,7 @@ impl RuntimeCore {
             return HandleAnchor::hidden();
         }
         let n = &self.tree.nodes[i];
-        let Some(spec) = n.text.as_deref() else {
+        let Some(spec) = n.text_spec() else {
             return HandleAnchor::hidden();
         };
         let valid = self.tree.built && self.paint.drawn.len() == self.tree.nodes.len();
@@ -336,7 +336,7 @@ impl RuntimeCore {
             let visible = Self::anchor_visible(x, top, bottom, clip);
             return HandleAnchor { x: x * zoom, top: top * zoom, bottom: bottom * zoom, visible };
         }
-        let Some(laid) = n.text_layout.as_ref() else {
+        let Some(laid) = n.text_layout() else {
             return HandleAnchor::hidden();
         };
         let flow = laid.view();
@@ -358,7 +358,7 @@ impl RuntimeCore {
 
     fn for_each_selectable_box(&self, i: usize, a: usize, b: usize, mut f: impl FnMut([f32; 4])) {
         let n = &self.tree.nodes[i];
-        let Some(spec) = n.text.as_deref() else { return };
+        let Some(spec) = n.text_spec() else { return };
         let valid = self.tree.built && self.paint.drawn.len() == self.tree.nodes.len();
         let rect = if valid { self.drawn_box(i) } else { n.target };
         let z = if valid { self.paint.drawn_scale.get(i).copied().unwrap_or(1.0).max(1e-4) } else { 1.0 };
@@ -373,7 +373,7 @@ impl RuntimeCore {
             });
             return;
         }
-        let Some(laid) = n.text_layout.as_ref() else { return };
+        let Some(laid) = n.text_layout() else { return };
         let flow = laid.view();
         let len = spec.display_str(n.input.as_deref()).len();
         let (a, b) = (a.min(len), b.min(len));
@@ -448,15 +448,15 @@ impl RuntimeCore {
             let path = self.tree.nodes[i].path.clone();
             match handle {
                 Handle::Caret if !read_only => {
-                    self.edit.handle_drag = HandleDrag::Field { path, handle: Handle::Caret, fixed: 0, pos };
+                    self.edit.handle_drag = HandleDrag::Field { path: path.to_string(), handle: Handle::Caret, fixed: 0, pos };
                     return true;
                 }
                 Handle::Start if a < b => {
-                    self.edit.handle_drag = HandleDrag::Field { path, handle: Handle::Start, fixed: b, pos };
+                    self.edit.handle_drag = HandleDrag::Field { path: path.to_string(), handle: Handle::Start, fixed: b, pos };
                     return true;
                 }
                 Handle::End if a < b => {
-                    self.edit.handle_drag = HandleDrag::Field { path, handle: Handle::End, fixed: a, pos };
+                    self.edit.handle_drag = HandleDrag::Field { path: path.to_string(), handle: Handle::End, fixed: a, pos };
                     return true;
                 }
                 _ => {}
@@ -576,7 +576,7 @@ impl RuntimeCore {
                 self.touch_handle_release();
                 return false;
             };
-            (inp.selection_change.clone(), access, inp.single_line, n.text_layout.clone())
+            (inp.selection_change.clone(), access, inp.single_line, n.text_layout().cloned())
         };
         let (Some(laid), Some([tx, ty])) = (layout, self.input_text_point(i, x, y)) else {
             return false;
@@ -706,7 +706,7 @@ impl RuntimeCore {
                     false
                 } else {
                     sel.focus = at;
-                    sel.far = Some(phase::Far::new(path, content));
+                    sel.far = Some(phase::Far::new(path.to_string(), content));
                     true
                 }
             } else {
@@ -744,7 +744,7 @@ impl RuntimeCore {
             && self.tree.nodes[i].input.as_deref().is_some_and(|inp| inp.access.is_some() && inp.edit.preedit().is_none())
         {
             let path = self.tree.nodes[i].path.clone();
-            let Some((menu, field)) = self.build_field_menu(app, i, path, (0.0, 0.0), None) else {
+            let Some((menu, field)) = self.build_field_menu(app, i, path.to_string(), (0.0, 0.0), None) else {
                 return false;
             };
             self.host.popups.push_back(crate::popup_menu::Request {

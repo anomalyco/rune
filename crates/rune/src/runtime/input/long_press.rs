@@ -131,7 +131,7 @@ impl LongPressState {
         let Some(path) = self.mouse_armed.as_ref().map(|a| a.path.as_str()) else { return };
         let Some(i) = tree.find_path(path, |_| true) else { return };
         let nodes = &tree.nodes;
-        if std::iter::successors(nodes[i].parent, |&p| nodes[p].parent).any(|p| nodes[p].id == scroll_id) {
+        if std::iter::successors(nodes[i].parent(), |&p| nodes[p].parent()).any(|p| nodes[p].id == scroll_id) {
             self.mouse_armed = None;
         }
     }
@@ -201,9 +201,9 @@ impl RuntimeCore {
                 && spec.has_handler()
                 && !self.node_disabled(i)
             {
-                return Some((n.path.clone(), spec.delay));
+                return Some((n.path.to_string(), spec.delay));
             }
-            at = n.parent;
+            at = n.parent();
         }
         None
     }
@@ -417,7 +417,7 @@ impl RuntimeCore {
         self.pointer.press.take_first();
 
         if let Some(ev) = point {
-            self.frame.queue.push_press(Action::LongPress(target_path.clone(), ev), activation);
+            self.frame.queue.push_press(Action::LongPress(target_path.to_string(), ev), activation);
         }
 
         if let Some(handler) = drag_handler {
@@ -449,7 +449,7 @@ impl RuntimeCore {
                 down_time,
             );
             self.pointer.long_press.active_drag = Some(ActiveLongPressDrag {
-                path: target_path.clone(),
+                path: target_path.to_string(),
                 origin: pos,
                 pos,
                 touch,
@@ -460,7 +460,7 @@ impl RuntimeCore {
                 handler,
             });
             self.pointer.hover_dirty = true;
-            self.frame.queue.push_press(Action::LongPressDrag(target_path, d), activation);
+            self.frame.queue.push_press(Action::LongPressDrag(target_path.to_string(), d), activation);
             return Some(true);
         }
 

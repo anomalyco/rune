@@ -361,8 +361,8 @@ impl RuntimeCore {
     fn picked(&self, i: usize, x: f32, y: f32) -> Picked {
         let rect = self.paint.drawn.get(i).copied().unwrap_or_else(|| self.target_rect_in_window(i));
         Picked {
-            path: self.tree.nodes[i].path.clone(),
-            key: self.tree.nodes[i].key.clone(),
+            path: self.tree.nodes[i].path.to_string(),
+            key: self.tree.nodes[i].key.as_deref().map(str::to_owned),
             rect,
             local: self.to_local(i, x, y),
             data: self.data_path(i),
@@ -376,7 +376,7 @@ impl RuntimeCore {
         while let Some(j) = at {
             let n = &self.tree.nodes[j];
             if let Some(c) = n.cold.get() { data.extend(c.data.iter().cloned()); }
-            at = n.parent;
+            at = n.parent();
         }
         data
     }
@@ -452,8 +452,8 @@ impl RuntimeCore {
     fn hovered_link_at(&self, i: usize, x: f32, y: f32) -> Option<(String, String)> {
         if self.node_disabled(i) { return None; }
         let k = self.link_at(i, x, y)?;
-        let id = self.tree.nodes[i].text.as_deref()?.cold.links.get(k)?.id.clone();
-        Some((self.tree.nodes[i].path.clone(), id))
+        let id = self.tree.nodes[i].text_spec()?.cold.links.get(k)?.id.clone();
+        Some((self.tree.nodes[i].path.to_string(), id))
     }
 
     fn push_hover_leaf(paths: &mut Vec<String>, path: &str) {
@@ -500,7 +500,7 @@ impl RuntimeCore {
         for j in found {
             self.push_hover_leaf_index(&mut leaves, j);
         }
-        paths.extend(leaves.into_iter().map(|j| self.tree.nodes[j].path.clone()));
+        paths.extend(leaves.into_iter().map(|j| self.tree.nodes[j].path.to_string()));
     }
 
     fn compute_hover_snapshot(&self, x: f32, y: f32) -> Option<crate::el::HoverSnapshot> {
@@ -519,20 +519,20 @@ impl RuntimeCore {
                 link = self.hovered_link_at(cap_i, x, y);
                 self.collect_keyed_descendants(cap_i, x, y, &mut paths);
                 if paths.is_empty() {
-                    paths.push(self.tree.nodes[cap_i].path.clone());
+                    paths.push(self.tree.nodes[cap_i].path.to_string());
                 }
-            } else if let Some(a) = std::iter::successors(self.tree.nodes[cap_i].parent, |&p| self.tree.nodes[p].parent)
+            } else if let Some(a) = std::iter::successors(self.tree.nodes[cap_i].parent(), |&p| self.tree.nodes[p].parent())
                 .find(|&a| self.node_visually_contains(a, x, y))
                 && crate::el::innermost_hover_key(&self.tree.nodes[a].path).is_some()
             {
-                paths.push(self.tree.nodes[a].path.clone());
+                paths.push(self.tree.nodes[a].path.to_string());
             }
         } else if let Some(t) = self.top_hover_hit(x, y) {
             hit = true;
             link = self.hovered_link_at(t, x, y);
             self.collect_keyed_descendants(t, x, y, &mut paths);
             if paths.is_empty() {
-                paths.push(self.tree.nodes[t].path.clone());
+                paths.push(self.tree.nodes[t].path.to_string());
             }
         } else {
             let order = self.paint.layer_paint_order();
@@ -544,7 +544,7 @@ impl RuntimeCore {
                     self.push_hover_leaf_index(&mut leaves, i);
                 }
             }
-            paths.extend(leaves.into_iter().map(|j| self.tree.nodes[j].path.clone()));
+            paths.extend(leaves.into_iter().map(|j| self.tree.nodes[j].path.to_string()));
         }
         if paths.is_empty() && link.is_none() { return None; }
         let key = link.as_ref().map(|(_, id)| id.clone())

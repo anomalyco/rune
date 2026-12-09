@@ -20,8 +20,8 @@ fn elements_and_nodes_stay_small() {
     #[cfg(target_pointer_width = "64")]
     {
         assert_eq!(el, 192, "El must stay 192 bytes");
-        assert_eq!(node, 256, "Node must stay packed at 256 bytes (4 cache lines)");
+        assert_eq!(node, 192, "Node must stay packed at 192 bytes (3 cache lines)");
         assert_eq!(std::mem::size_of::<crate::el::TextSpec>(), 112, "TextSpec must stay packed at 112 bytes");
     }
-    assert!(el <= 192 && node <= 256, "El is {el} bytes and Node {node}");
+    assert!(el <= 192 && node <= 192, "El is {el} bytes and Node {node}");
 }

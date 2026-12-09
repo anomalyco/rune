@@ -58,7 +58,7 @@ pub(crate) struct TreeState {
     pub(in crate::runtime) next_id: u64,
     /// The node index the app's view returned when the playground is attached.
     app_root: usize,
-    pub(in crate::runtime) path_ids: HashMap<String, NodeId>,
+    pub(in crate::runtime) path_ids: HashMap<NodePath, NodeId>,
     /// Pictures whose image changed shape since the last commit, which lays them out at once.
     pub(in crate::runtime) aspect_snap: Vec<NodeId>,
     /// `inh_scratch` and `row_dy` index `nodes`: no commit since the last build.
@@ -227,12 +227,32 @@ impl TreeState {
         }
     }
 
-    /// Retained heap bytes of the node arenas and id/path/key lookup tables (O(1), capacity-based).
-    #[inline]
+    /// Retained heap bytes of the node arenas, shared `Rc<str>` path strings (counted once across
+    /// `path_ids` and `nodes`), per-text boxes, and id/path/key lookup tables.
     pub(in crate::runtime) fn retained_bytes(&self) -> usize {
+        let rc_hdr = 2 * size_of::<usize>();
+        let path_bytes: usize = self
+            .path_ids
+            .keys()
+            .map(|p| rc_hdr + p.len())
+            .sum::<usize>()
+            + self
+                .nodes
+                .iter()
+                .filter(|n| !n.path.is_empty() && n.path.strong_count() == 1)
+                .map(|n| rc_hdr + n.path.len())
+                .sum::<usize>();
+        let text_box_bytes = self
+            .nodes
+            .iter()
+            .filter(|n| n.has_text())
+            .count()
+            * size_of::<NodeText>();
         (self.nodes.capacity() + self.spare_nodes.capacity()) * size_of::<Node>()
+            + path_bytes
+            + text_box_bytes
             + self.node_index.retained_bytes()
-            + self.path_ids.capacity() * size_of::<(String, NodeId)>()
+            + self.path_ids.capacity() * size_of::<(NodePath, NodeId)>()
             + self.key_index.retained_bytes()
     }
 
@@ -278,7 +298,7 @@ impl TreeState {
         let margin = |k: Option<&str>| k == Some("playground-margin");
         let wraps = |k: &str| k == "playground-closed" || margin(Some(k)) || crate::playground::is_stage(k);
         let nodes = &self.nodes;
-        self.app_root = nodes.iter().position(|n| !margin(n.key.as_deref()) && n.parent.is_some_and(|p| nodes[p].key.as_deref().is_some_and(wraps))).unwrap_or(view_root);
+        self.app_root = nodes.iter().position(|n| !margin(n.key.as_deref()) && n.parent().is_some_and(|p| nodes[p].key.as_deref().is_some_and(wraps))).unwrap_or(view_root);
     }
 
     /// The kept key index, when `nodes` are the current nodes as of `commit`.
@@ -359,19 +379,19 @@ impl TreeState {
     /// Whether node `i` is `ancestor` or a descendant of `ancestor`.
     #[inline]
     pub(crate) fn is_descendant(&self, i: usize, ancestor: usize) -> bool {
-        std::iter::successors(Some(i), |&p| self.nodes[p].parent).any(|p| p == ancestor)
+        std::iter::successors(Some(i), |&p| self.nodes[p].parent()).any(|p| p == ancestor)
     }
 
     /// Whether node `i` or an ancestor has a key `is` takes.
     #[inline]
     pub(in crate::runtime) fn under(&self, i: usize, is: impl Fn(&str) -> bool) -> bool {
-        std::iter::successors(Some(i), |&j| self.nodes[j].parent).any(|j| self.nodes[j].key.as_deref().is_some_and(&is))
+        std::iter::successors(Some(i), |&j| self.nodes[j].parent()).any(|j| self.nodes[j].key.as_deref().is_some_and(&is))
     }
 
     /// The path of the element keyed `key`.
     #[inline]
     pub(in crate::runtime) fn key_path(&self, key: &str) -> Option<String> {
-        self.nodes.iter().find(|n| n.key.as_deref() == Some(key)).map(|n| n.path.clone())
+        self.nodes.iter().find(|n| n.key.as_deref() == Some(key)).map(|n| n.path.to_string())
     }
 
     #[inline]
@@ -388,7 +408,7 @@ impl TreeState {
     /// Direct child of `parent` before `end` whose path equals `path`.
     #[inline]
     pub(in crate::runtime) fn direct_child_by_path(&self, parent: usize, end: usize, path: &str) -> Option<usize> {
-        (parent + 1..end).find(|&j| self.nodes[j].parent == Some(parent) && self.nodes[j].path == path)
+        (parent + 1..end).find(|&j| self.nodes[j].parent() == Some(parent) && self.nodes[j].path == path)
     }
 }
 

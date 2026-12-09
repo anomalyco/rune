@@ -283,7 +283,7 @@ impl RuntimeCore {
             key.rmatch_indices('/').find_map(|(at, _)| found(Some(&key[..at]), &key[at + 1..]))
         });
         if let Some((i, y)) = target {
-            let v = std::iter::successors(Some(i), |&p| self.tree.nodes[p].parent).find(|&p| self.tree.nodes[p].scroll.is_some() && self.tree.nodes[p].scroll_axes.y())?;
+            let v = std::iter::successors(Some(i), |&p| self.tree.nodes[p].parent()).find(|&p| self.tree.nodes[p].scroll.is_some() && self.tree.nodes[p].scroll_axes.y())?;
             let origin = self.virtual_layout_origin_between(i, v);
             let raw = (f64::from(y - self.tree.nodes[v].target[1]) + origin - at).max(0.0);
             let to = match mode {
@@ -298,7 +298,7 @@ impl RuntimeCore {
         // A row that isn't mounted stands where the estimates put it; the jump mounts it and
         // `scroll_to_offsets` places the row or `mark` once it has.
         let (list, index) = self.resolve_virtual_row(None, key)?;
-        let v = *self.tree.node_index.get(self.tree.path_ids.get(&list.scroll_path)?)?;
+        let v = *self.tree.node_index.get(self.tree.path_ids.get(list.scroll_path.as_str())?)?;
         let mid = match mode {
             ScrollKeyAnchor::CenterSnapped => list.item_extent_f64(index) * 0.5,
             _ => 0.0,
@@ -319,7 +319,7 @@ impl RuntimeCore {
                     .is_some_and(|st| st.max > 0.5 && st.offset > 0.5)
         };
         if let Some(focused) = self.focused_index()
-            && let Some(i) = std::iter::successors(Some(focused), |&p| self.tree.nodes[p].parent)
+            && let Some(i) = std::iter::successors(Some(focused), |&p| self.tree.nodes[p].parent())
                 .find(|&p| can_scroll_up(p))
         {
             return Some(i);
@@ -363,7 +363,7 @@ impl RuntimeCore {
         let i = self.tree.nodes.iter().enumerate()
             .position(|(i, n)| n.named(key) && !self.subtree_exiting(i))
             .or_else(|| self.highlight_target_in(&self.tree.nodes, None, key).map(|(i, _)| i))?;
-        std::iter::successors(Some(i), |&p| self.tree.nodes[p].parent).find(|&p| {
+        std::iter::successors(Some(i), |&p| self.tree.nodes[p].parent()).find(|&p| {
             let n = &self.tree.nodes[p];
             n.scroll.is_some() && ((x && n.scroll_axes.x()) || (y && n.scroll_axes.y()))
         })

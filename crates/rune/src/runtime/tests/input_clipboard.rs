@@ -107,21 +107,21 @@ fn single_line_input_scrolls_to_the_caret_instead_of_wrapping() {
     rt.frame(0.0);
     let n = rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some("search")).unwrap();
     let path = n.path.clone();
-    assert_eq!(n.text_layout.as_ref().and_then(crate::text::TextLayout::single).unwrap().lines().count(), 1);
-    let scroll = rt.edit.input_scroll[&path];
+    assert_eq!(n.text_layout().and_then(crate::text::TextLayout::single).unwrap().lines().count(), 1);
+    let scroll = rt.edit.input_scroll[path.as_str()];
     assert!(scroll > 100.0, "the end of the text is in view: {scroll}");
     let caret_x = rt.ime_area.unwrap()[0];
     assert!((0.0..=100.0).contains(&caret_x), "caret {caret_x} stays inside the field");
 
     // A click lands on the scrolled text, not on the hidden start.
-    rt.frame.queue.push(Action::Focus(path.clone(), 1.0, 12.0));
+    rt.frame.queue.push(Action::Focus(path.to_string(), 1.0, 12.0));
     rt.frame(0.0);
     assert!(rt.state.focus > 10, "clicked index {}", rt.state.focus);
 
     rt.frame.queue.push(Action::Blur);
     rt.frame(0.0);
     assert!(!rt.state.focused);
-    assert!(!rt.edit.input_scroll.contains_key(&path), "unfocused fields rest at their start");
+    assert!(!rt.edit.input_scroll.contains_key(path.as_str()), "unfocused fields rest at their start");
 }
 
 #[test]
@@ -219,11 +219,11 @@ fn grapheme_arrow_caret_hit_tests_roundtrip_after_single_line_scroll() {
         assert_eq!(rt.state.focus, offset, "arrow must cross the whole {grapheme:?}");
         let [x, y, _, height] = rt.ime_area.unwrap();
         assert!((0.0..=100.0).contains(&x), "caret must remain in the scrolled field");
-        rt.frame.queue.push(Action::Focus(path.clone(), x + 0.1, y + height * 0.5));
+        rt.frame.queue.push(Action::Focus(path.to_string(), x + 0.1, y + height * 0.5));
         rt.frame(0.0);
         assert_eq!(rt.state.focus, offset, "clicking the reported caret after {grapheme:?} must hit that boundary");
     }
-    assert!(rt.edit.input_scroll[&path] > 0.0, "the fixture must exercise scrolled caret geometry");
+    assert!(rt.edit.input_scroll[path.as_str()] > 0.0, "the fixture must exercise scrolled caret geometry");
 }
 
 #[test]
@@ -491,16 +491,16 @@ fn clipboard_requests_follow_handler_order_and_are_consumed_once() {
     rt.frame(0.0);
     let button = rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some("copy")).unwrap().path.clone();
     let input = rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some("input")).unwrap().path.clone();
-    rt.set_focus(Some(input), true);
+    rt.set_focus(Some(input.to_string()), true);
     let copy_key = KeyEvent { key: Key::Command('c'), mods: Mods { cmd: true, ..Mods::default() } };
-    rt.frame.queue.push(Action::Press(button.clone(), crate::PointerButton::Primary, false, None));
+    rt.frame.queue.push(Action::Press(button.to_string(), crate::PointerButton::Primary, false, None));
     rt.frame.queue.push(Action::Key { ev: copy_key.clone(), repeat: false, stage: false });
     rt.frame(1.0 / 120.0);
     assert_eq!(rt.copy_request.take().as_deref(), Some("héllo 👋"));
     rt.frame(1.0 / 120.0);
     assert!(rt.copy_request.is_none());
     rt.frame.queue.push(Action::Key { ev: copy_key, repeat: false, stage: false });
-    rt.frame.queue.push(Action::Press(button, crate::PointerButton::Primary, false, None));
+    rt.frame.queue.push(Action::Press(button.to_string(), crate::PointerButton::Primary, false, None));
     rt.frame(1.0 / 120.0);
     assert_eq!(rt.copy_request.take().as_deref(), Some("response"));
 }

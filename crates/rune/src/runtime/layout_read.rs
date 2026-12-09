@@ -499,7 +499,7 @@ impl types::TreeState {
     /// `El::origin` and `El::rotate`.
     pub(super) fn static_layout(&self, i: usize) -> [f32; 4] {
         let t = self.nodes[i].target;
-        let (k, turn) = std::iter::successors(Some(i), |&p| self.nodes[p].parent)
+        let (k, turn) = std::iter::successors(Some(i), |&p| self.nodes[p].parent())
             .fold((1.0_f32, 0.0_f32), |(k, a), p| {
                 let [ox, oy] = self.nodes[p].vis.origin.unwrap_or([0.5, 0.5]);
                 let af = self.nodes[p].vis.cold.get().and_then(|c| c.affine.as_deref()).map_or(0.0, |t| {
@@ -530,7 +530,7 @@ impl RuntimeCore {
         } else {
             [0.0, virtual_layout_origin_between_in(nodes, &self.commit.virtuals, i, None)]
         };
-        if let Some(anc) = std::iter::successors(Some(i), |&p| nodes[p].parent).find(|&p| nodes[p].above.is_some())
+        if let Some(anc) = std::iter::successors(Some(i), |&p| nodes[p].parent()).find(|&p| nodes[p].above.is_some())
             && let Some(a) = &nodes[anc].above
             && let Some(k) = anchor_index(nodes, anc, a)
         {

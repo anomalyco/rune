@@ -232,7 +232,7 @@ fn plain_text_input_borrows_edit_text_without_second_copy() {
 
     // Struct size guardrails.
     assert_eq!(std::mem::size_of::<El>(), 192);
-    assert_eq!(std::mem::size_of::<crate::runtime::Node>(), 256);
+    assert_eq!(std::mem::size_of::<crate::runtime::Node>(), 192);
     assert!(std::mem::size_of::<Tx>() <= 400);
     assert_eq!(std::mem::size_of::<TextSpec>(), 112);
     assert!(std::mem::size_of::<TextCold>() <= 96);
@@ -355,8 +355,8 @@ fn plain_text_input_borrows_edit_text_without_second_copy() {
         rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some("f")).unwrap()
     }
     let n0 = field_node(&rt);
-    assert!(n0.text.as_deref().unwrap().is_input_plain_content());
-    assert_eq!(n0.text.as_deref().unwrap().content.capacity(), 0);
+    assert!(n0.text_spec().unwrap().is_input_plain_content());
+    assert_eq!(n0.text_spec().unwrap().content.capacity(), 0);
     assert_eq!(
         rt.elements().into_iter().find(|e| e.key.as_deref() == Some("f")).unwrap().text.as_deref(),
         Some("initial\nsecond"),
@@ -379,8 +379,8 @@ fn plain_text_input_borrows_edit_text_without_second_copy() {
     });
     rt.frame(1.0 / 60.0);
     let n1 = field_node(&rt);
-    assert!(n1.text.as_deref().unwrap().is_input_plain_content());
-    assert_eq!(n1.text.as_deref().unwrap().content.capacity(), 0);
+    assert!(n1.text_spec().unwrap().is_input_plain_content());
+    assert_eq!(n1.text_spec().unwrap().content.capacity(), 0);
     assert_eq!(
         rt.elements().into_iter().find(|e| e.key.as_deref() == Some("f")).unwrap().text.as_deref(),
         Some("initial\nsecond updated"),
@@ -433,7 +433,7 @@ fn plain_text_input_handles_drag_preview_links_highlights_listitem_html_and_text
         );
         rt.frame(0.0);
         let node = rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some("rich-field")).unwrap();
-        assert!(node.text.as_deref().unwrap().is_input_plain_content());
+        assert!(node.text_spec().unwrap().is_input_plain_content());
         let elems = rt.elements();
         let link_el = elems.iter().find(|e| e.role == "link").expect("link element reported");
         assert_eq!(link_el.text.as_deref(), Some("docs"));
@@ -550,6 +550,6 @@ fn plain_text_input_handles_drag_preview_links_highlights_listitem_html_and_text
         rt.update(|s, _| s.editing = true);
         rt.frame(2.0 / 60.0);
         let cell = rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some("cell")).unwrap();
-        assert!(cell.text.as_deref().unwrap().is_input_plain_content());
+        assert!(cell.text_spec().unwrap().is_input_plain_content());
     }
 }

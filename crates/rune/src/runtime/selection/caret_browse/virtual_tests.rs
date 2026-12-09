@@ -76,7 +76,7 @@ fn scroll_y<S: 'static>(rt: &Runtime<S>, key: &str) -> f64 {
 
 fn vrange<S: 'static>(rt: &Runtime<S>, list_key: &str) -> std::ops::Range<usize> {
     let path = rt.core().tree.nodes.iter().find(|n| n.key.as_deref() == Some(list_key)).unwrap().path.clone();
-    rt.core().commit.virtuals[&path].range.clone()
+    rt.core().commit.virtuals[path.as_str()].range.clone()
 }
 
 struct BigDoc {

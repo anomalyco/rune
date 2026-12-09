@@ -7,8 +7,8 @@ use crate::{Direction, Env, Link, Span, TextCase, TextEdit, TextStyle};
 
 fn node_lines<'a, S: 'static>(rt: &'a Runtime<S>, key: &str) -> Vec<&'a str> {
     let n = rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some(key)).expect("node by key");
-    let spec = n.text.as_ref().expect("text spec");
-    let layout = n.text_layout.as_ref().expect("text layout").single().expect("single layout");
+    let spec = n.text().expect("text spec");
+    let layout = n.text_layout().expect("text layout").single().expect("single layout");
     layout.lines().map(|l| &spec.content[l.text_range()]).collect()
 }
 
@@ -107,7 +107,7 @@ fn el_no_wrap_range_moves_suffix_whole_and_keeps_copy_and_a11y_byte_identical() 
     // Copied text and authored content are byte-for-byte identical (zero U+00A0 NBSPs).
     for key in ["nowrap-parens", "nowrap-space"] {
         let node = rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some(key)).unwrap();
-        let spec = node.text.as_ref().unwrap();
+        let spec = node.text().unwrap();
         assert_eq!(spec.content, AUTH);
         let copied = spec.copy_slice(0, spec.content.len() as u32).unwrap();
         assert_eq!(copied, AUTH);
@@ -258,7 +258,7 @@ fn el_no_wrap_range_survives_max_lines_case_isolate_dir_by_paragraph_and_html_ex
     assert!(clamp_node.elided.is_some(), "clamped text should elide");
     let e = clamp_node.elided.unwrap();
     let drawn = format!("{}{}{}", &CLAMP_TXT[..e.head], "…", &CLAMP_TXT[e.tail..]);
-    let clamp_layout = clamp_node.text_layout.as_ref().unwrap().single().unwrap();
+    let clamp_layout = clamp_node.text_layout().unwrap().single().unwrap();
     let clamp_lines: Vec<&str> = clamp_layout.lines().map(|l| &drawn[l.text_range()]).collect();
     assert!(
         clamp_lines.iter().any(|l| l.contains("(Keep Whole)")),
@@ -278,8 +278,8 @@ fn el_no_wrap_range_survives_max_lines_case_isolate_dir_by_paragraph_and_html_ex
     // dir_by_paragraph carried the range to paragraph 0 and left paragraph 1 empty.
     let p0 = rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some("p0")).unwrap();
     let p1 = rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some("p1")).unwrap();
-    assert_eq!(p0.text.as_ref().unwrap().cold.no_wrap_ranges, vec![(bidi_r.start as u32, bidi_r.end as u32)]);
-    assert!(p1.text.as_ref().unwrap().cold.no_wrap_ranges.is_empty());
+    assert_eq!(p0.text().unwrap().cold.no_wrap_ranges, vec![(bidi_r.start as u32, bidi_r.end as u32)]);
+    assert!(p1.text().unwrap().cold.no_wrap_ranges.is_empty());
 
     // HTML export wraps the no-wrap range with `white-space:pre` nested cleanly inside `<a>`.
     let mut export_rt = Runtime::new(state, view, (400.0, 360.0), Env::default());

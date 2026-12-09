@@ -227,7 +227,7 @@ fn in_viewport(nodes: &[Node], i: usize, viewport: usize) -> bool {
         if nodes[p].above.is_some() {
             return false;
         }
-        cur = nodes[p].parent;
+        cur = nodes[p].parent();
     }
     false
 }
@@ -273,7 +273,7 @@ impl RuntimeCore {
         let nodes = &self.tree.nodes;
         let check_node = |i: usize| -> Option<HighlightAnchor> {
             let n = &nodes[i];
-            let spec = n.text.as_deref()?;
+            let spec = n.text_spec()?;
             if spec.cold.highlights.is_empty()
                 || n.is_secure()
                 || self.subtree_exiting(i)
@@ -416,7 +416,7 @@ impl RuntimeCore {
         let mut accum: Vec<Option<Accum>> = (0..query.keys.len()).map(|_| None).collect();
         let mut visit = |i: usize| {
             let n = &nodes[i];
-            let Some(spec) = n.text.as_deref() else { return };
+            let Some(spec) = n.text_spec() else { return };
             if spec.cold.highlights.is_empty()
                 || n.is_secure()
                 || self.subtree_exiting(i)

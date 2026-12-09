@@ -51,7 +51,7 @@ impl RuntimeCore {
         exit_parents: &mut HashSet<NodeId>,
     ) {
         let cid = nodes[c].id;
-        if self.commit.virtuals.get(&nodes[c].path).is_some_and(|v| !v.uses_growth_rows()) {
+        if self.commit.virtuals.get(nodes[c].path.as_str()).is_some_and(|v| !v.uses_growth_rows()) {
             self.motion.stacks.remove(&cid);
             return;
         }
@@ -64,32 +64,32 @@ impl RuntimeCore {
         // whose size springs too, the two springs carry them past their slots.
         // So does a reveal in this commit for rows new to the stack: rows inserted above an
         // anchored first row and revealed at once land whole instead of growing from zero.
-        let revealing = self.commit.virtuals.get(&nodes[c].path)
+        let revealing = self.commit.virtuals.get(nodes[c].path.as_str())
             .is_some_and(|v| self.scroll.requests.reveals().any(|r| r.viewport == v.scroll_path));
-        let revealed_now = self.commit.virtuals.get(&nodes[c].path).is_some_and(|v| {
+        let revealed_now = self.commit.virtuals.get(nodes[c].path.as_str()).is_some_and(|v| {
             tx.reveals_asked().iter().any(|r| {
                 in_scope(&v.scroll_path, r.scope.as_deref())
                     && nodes.iter().enumerate().find(|(_, n)| n.named(&r.key)
-                    && n.parent.is_none_or(|p| in_scope(&nodes[p].path, r.scope.as_deref())))
+                    && n.parent().is_none_or(|p| in_scope(&nodes[p].path, r.scope.as_deref())))
                     .is_some_and(|(i, _)| {
-                        std::iter::successors(nodes[i].parent, |&p| nodes[p].parent)
+                        std::iter::successors(nodes[i].parent(), |&p| nodes[p].parent())
                             .find(|&p| nodes[p].scroll.is_some() && nodes[p].scroll_axes.y())
                             .is_some_and(|p| nodes[p].path == v.scroll_path)
                     })
             })
         });
-        let reader = self.commit.virtuals.get(&nodes[c].path)
+        let reader = self.commit.virtuals.get(nodes[c].path.as_str())
             .filter(|v| !self.scroll.requests.keeps().any(|k| k.viewport == v.scroll_path))
-            .and_then(|v| self.tree.path_ids.get(&v.scroll_path))
+            .and_then(|v| self.tree.path_ids.get(v.scroll_path.as_str()))
             .and_then(|id| self.scroll.scrolls.get(id)).is_some_and(|s| !s.pinned());
         let reading = reader && !revealed_now;
-        let list = self.commit.virtuals.get(&nodes[c].path);
+        let list = self.commit.virtuals.get(nodes[c].path.as_str());
         let is_virtual = list.is_some();
         let mut pinned_id = None;
         scratch.rows.clear();
         for (j, node) in nodes.iter().enumerate().skip(c + 1) {
-            if node.parent.is_none_or(|p| p < c) { break; }
-            if node.parent != Some(c) { continue; }
+            if node.parent().is_none_or(|p| p < c) { break; }
+            if node.parent() != Some(c) { continue; }
             if is_virtual && !node.in_flow() {
                 pinned_id = Some(node.id);
                 continue;
@@ -186,7 +186,7 @@ impl RuntimeCore {
                 // Measure the final wrapped text before mutating the growth track. Targets
                 // retain full layout height; only the presented stack extent lags the fill.
                 let mut end = j + 1;
-                while end < nodes.len() && nodes[end].parent.is_some_and(|p| p >= j) { end += 1; }
+                while end < nodes.len() && nodes[end].parent().is_some_and(|p| p >= j) { end += 1; }
                 // The lag holds back the trailing line of the text that *ends* the row. An
                 // earlier paragraph's lag must not shorten a row that ends in an image, rule,
                 // diagram, table or code card: only the row's last visible layout element can
@@ -197,8 +197,8 @@ impl RuntimeCore {
                 });
                 if let Some(k) = last_visible
                     && (nodes[j].target[3] - nodes[k].target[3]).abs() <= 8.0
-                    && nodes[k].text.as_ref().is_some_and(|t| t.wrap && !t.wrap_anywhere() && t.reveal >= 0.0)
-                    && let Some(laid) = &nodes[k].text_layout
+                    && nodes[k].text().is_some_and(|t| t.wrap && !t.wrap_anywhere() && t.reveal >= 0.0)
+                    && let Some(laid) = &nodes[k].text_layout()
                 {
                     let n = &nodes[k];
                     let width = (n.target[2] - n.target[0] - n.inset[0] - n.inset[2]) * scale;
@@ -269,7 +269,7 @@ impl RuntimeCore {
         }
         if let Some(&last) = rows.last()
             && !self.scene.contains(nodes[last].id)
-            && let Some(s) = std::iter::successors(nodes[c].parent, |&p| nodes[p].parent)
+            && let Some(s) = std::iter::successors(nodes[c].parent(), |&p| nodes[p].parent())
                 .find(|&p| nodes[p].scroll.is_some() && nodes[p].scroll_axes.y())
         {
             self.scroll.requests.step(requests::Event::NewTail { viewport: &nodes[s].path, key: &nodes[last].path });
@@ -285,7 +285,7 @@ impl RuntimeCore {
         if first || self.reduced_motion || concealing || resized || reader || nodes[c].instant_changes() || tx.commit.lands() || (stack.order != order && live_rows.is_none()) { stack.seams.clear(); }
         // A row that only resizes in place keeps its siblings' order but still carries its
         // contents' exits and paint as it moves.
-        if let Some(range) = live_rows && let Some(v) = self.commit.virtuals.get(&nodes[c].path) && (stack.order != order || stack.moving || ink) {
+        if let Some(range) = live_rows && let Some(v) = self.commit.virtuals.get(nodes[c].path.as_str()) && (stack.order != order || stack.moving || ink) {
             self.join_live_rows(&mut stack, nodes, rows, v, &range);
             live_by_id.extend(rows.iter().enumerate().filter_map(|(k, &j)| {
                 let id = nodes[j].id;

@@ -11,7 +11,7 @@ pub(crate) const MAX_ANCHOR_CHAIN: usize = 32;
 fn in_subtree(nodes: &[Node], mut candidate: usize, root: usize) -> bool {
     loop {
         if candidate == root { return true; }
-        let Some(p) = nodes[candidate].parent else { return false };
+        let Some(p) = nodes[candidate].parent() else { return false };
         candidate = p;
     }
 }
@@ -72,7 +72,7 @@ pub(super) fn anchor_index_live_in(nodes: &[Node], index: Option<&KeyIndex>, ove
 /// Where a walk from node `i` goes next: the node it is anchored above (excluding full-window
 /// `El::anchored_backdrop` layers that do not track their anchor's rect), else its parent.
 pub(super) fn step_up(nodes: &[Node], i: usize) -> Option<usize> {
-    nodes[i].above.as_ref().filter(|a| !a.backdrop).and_then(|a| anchor_index(nodes, i, a)).or(nodes[i].parent)
+    nodes[i].above.as_ref().filter(|a| !a.backdrop).and_then(|a| anchor_index(nodes, i, a)).or(nodes[i].parent())
 }
 
 /// Walks upward from `start` via [`step_up`], stopping before any cycle.
@@ -140,7 +140,7 @@ fn has_ancestor_scale(nodes: &[Node], mut at: Option<usize>) -> bool {
         if (n.static_scale - 1.0).abs() > 1e-5 || n.above.is_some() {
             return true;
         }
-        at = n.parent;
+        at = n.parent();
     }
     false
 }
@@ -149,7 +149,7 @@ fn has_ancestor_scale(nodes: &[Node], mut at: Option<usize>) -> bool {
 /// fast path when unscaled.
 fn node_zoomed_rect(nodes: &[Node], scrolls: &HashMap<NodeId, ScrollState>, virtuals: &Virtuals, idx: usize, t: [f32; 4], vp: (f32, f32)) -> [f32; 4] {
     let own = nodes[idx].static_scale;
-    if (own - 1.0).abs() <= 1e-5 && !has_ancestor_scale(nodes, nodes[idx].parent) {
+    if (own - 1.0).abs() <= 1e-5 && !has_ancestor_scale(nodes, nodes[idx].parent()) {
         return t;
     }
     let mut r = zoomed_rect(nodes, scrolls, virtuals, idx, t, vp);
@@ -334,7 +334,7 @@ impl Measurement<'_> {
         let mut span_y = Vec::new();
         for i in 0..nodes.len() {
             let id = if nodes[i].id != NodeId(0) {
-                debug_assert_eq!(self.path_ids.get(&nodes[i].path).copied(), Some(nodes[i].id));
+                debug_assert_eq!(self.path_ids.get(nodes[i].path.as_str()).copied(), Some(nodes[i].id));
                 nodes[i].id
             } else {
                 self.node_id(&nodes[i].path)
@@ -343,14 +343,14 @@ impl Measurement<'_> {
             self.node_index.insert(id, i);
             let mut l = taffy.box_layout(nodes[i].taffy);
             // Right to left: laid out left to right, then mirrored inside the parent (`El::dir`).
-            if let Some(p) = nodes[i].parent.filter(|&p| nodes[p].flow == Flow::Rtl && nodes[i].pin() == Pin::Flowing) {
+            if let Some(p) = nodes[i].parent().filter(|&p| nodes[p].flow == Flow::Rtl && nodes[i].pin() == Pin::Flowing) {
                 l.x = nodes[p].local.w - l.x - l.w;
             }
             if nodes[i].flow == Flow::Rtl {
                 l.inset.swap(0, 2);
             }
             nodes[i].local = MRect::new(l.x, l.y, l.w, l.h);
-            let (px, py) = nodes[i].parent.map_or((0.0, 0.0), |p| (nodes[p].target[0], nodes[p].target[1]));
+            let (px, py) = nodes[i].parent().map_or((0.0, 0.0), |p| (nodes[p].target[0], nodes[p].target[1]));
             let mut x = px + l.x;
             let mut y = py + l.y;
             let mut resolved = true;
@@ -401,11 +401,11 @@ impl Measurement<'_> {
     }
 
     fn place_span_y(&self, nodes: &mut [Node], i: usize) {
-        let Some(parent) = nodes[i].parent else { return };
+        let Some(parent) = nodes[i].parent() else { return };
         let Some(key) = nodes[i].cold.get().and_then(|c| c.span_y_of.as_deref()) else { return };
         let mut found = None;
         let mut j = parent + 1;
-        while j < nodes.len() && nodes[j].parent.is_some_and(|p| p >= parent) {
+        while j < nodes.len() && nodes[j].parent().is_some_and(|p| p >= parent) {
             if j != i && !in_subtree(nodes, j, i) && nodes[j].key.as_deref() == Some(key) {
                 found = Some(j);
                 break;
@@ -423,7 +423,7 @@ impl Measurement<'_> {
         nodes[i].target[3] = y0 + h;
         if dy != 0.0 {
             let mut k = i + 1;
-            while k < nodes.len() && nodes[k].parent.is_some_and(|p| p >= i) {
+            while k < nodes.len() && nodes[k].parent().is_some_and(|p| p >= i) {
                 nodes[k].target[1] += dy;
                 nodes[k].target[3] += dy;
                 k += 1;
@@ -456,13 +456,13 @@ impl Measurement<'_> {
                     let za = zoomed_gap(&a, k);
                     (_, _, side, align) = anchor_position(&za, zt, (w * k, h * k), zb);
                 }
-                let (px, py) = nodes[i].parent.map_or((0.0, 0.0), |p| (nodes[p].target[0], nodes[p].target[1]));
+                let (px, py) = nodes[i].parent().map_or((0.0, 0.0), |p| (nodes[p].target[0], nodes[p].target[1]));
                 nodes[i].local.x = x - px;
                 nodes[i].local.y = y - py;
                 nodes[i].target = [x, y, x + w, y + h];
                 nodes[i].cold_mut().resolved_anchor = Some((side, align));
                 for c in i + 1..nodes.len() {
-                    let Some(p) = nodes[c].parent else { break };
+                    let Some(p) = nodes[c].parent() else { break };
                     if p < i { break; }
                     if nodes[c].above.is_some() { continue; }
                     let (cpx, cpy) = (nodes[p].target[0], nodes[p].target[1]);
@@ -528,7 +528,7 @@ impl Measurement<'_> {
             taffy.set_style_and_mark_ancestors(
                 n.taffy,
                 style,
-                std::iter::successors(n.parent, |&p| nodes[p].parent).map(|p| nodes[p].taffy),
+                std::iter::successors(n.parent(), |&p| nodes[p].parent()).map(|p| nodes[p].taffy),
             );
             changed = true;
         }
@@ -575,13 +575,13 @@ fn inherited_zoom_inner(nodes: &[Node], index: Option<&KeyIndex>, i: usize, own:
     }
     let Some(j) = anchor_index_in(nodes, index, i, a) else { return 1.0 };
     let mut k = 1.0;
-    let mut at = nodes[j].parent;
+    let mut at = nodes[j].parent();
     while let Some(p) = at {
         k *= own(&nodes[p]);
         if nodes[p].above.is_some() {
             return k * inherited_zoom_inner(nodes, index, p, own, depth + 1);
         }
-        at = nodes[p].parent;
+        at = nodes[p].parent();
     }
     k
 }
@@ -589,7 +589,7 @@ fn inherited_zoom_inner(nodes: &[Node], index: Option<&KeyIndex>, i: usize, own:
 /// `t`, node `j`'s layout rect, where its ancestors' `El::scale`s draw it at rest. An anchored
 /// ancestor zooms about its own top-left corner.
 fn zoomed_rect(nodes: &[Node], scrolls: &HashMap<NodeId, ScrollState>, virtuals: &Virtuals, j: usize, t: [f32; 4], vp: (f32, f32)) -> [f32; 4] {
-    let chain: Vec<usize> = std::iter::successors(nodes[j].parent, |&p| nodes[p].parent).collect();
+    let chain: Vec<usize> = std::iter::successors(nodes[j].parent(), |&p| nodes[p].parent()).collect();
     // A point `x` draws at `to + (x - from) * k`, as `Inh` composes scales down the tree.
     let (mut k, mut from, mut to) = (1.0f32, [0.0f32; 2], [0.0f32; 2]);
     for &p in chain.iter().rev() {
@@ -690,7 +690,7 @@ impl RuntimeCore {
             r
         };
         let bounds = self.anchored_bounds_drawn(i);
-        let motion = self.tree.nodes[j].parent.and_then(|jp| self.paint.inh_scratch.get(jp)).map_or(ScaleMotion::Still, |h| h.scale_motion);
+        let motion = self.tree.nodes[j].parent().and_then(|jp| self.paint.inh_scratch.get(jp)).map_or(ScaleMotion::Still, |h| h.scale_motion);
         self.anchored_inh_at(i, a, target, k, bounds, motion, p, pinh, pcold);
         (target, k, bounds)
     }

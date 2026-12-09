@@ -27,7 +27,7 @@ impl RuntimeCore {
         let &TextLeaf {
             i, s, srgb, o, color, tk, raster, scale_motion, x0, x1, rest_origin, still_origin, glide, clip, fade, ..
         } = leaf;
-        let (Some(spec), Some(laid)) = (&self.tree.nodes[i].text, &self.tree.nodes[i].text_layout) else { return };
+        let (Some(spec), Some(laid)) = (&self.tree.nodes[i].text(), &self.tree.nodes[i].text_layout()) else { return };
         let flow = laid.view();
         let blocks = spec.cold.blocks.iter().any(|&b| b != crate::edit::Block::Paragraph);
         let line_fills = !spec.cold.line_fills.is_empty();
@@ -52,7 +52,7 @@ impl RuntimeCore {
             i, s, srgb, now, o, color, tk, raster, scale_motion, resting_image, rest_origin: base_rest, glide, clip, fade, shown, shown_x, ..
         } = *leaf;
         let n = &self.tree.nodes[i];
-        let (Some(spec), Some(laid)) = (&n.text, &n.text_layout) else { return };
+        let (Some(spec), Some(laid)) = (&n.text(), &n.text_layout()) else { return };
         let flow = laid.view();
         // Decorations at `raster != 1.0` (inside a still zoomed ancestor) scale from `[0, 0]`
         // as before; at `raster == 1.0`, `still_origin` matches `Still && tk == 1.0` on landing.
@@ -333,7 +333,7 @@ impl RuntimeCore {
         self.paint.pill_images_scratch = pill_images;
         for idx in 0..self.paint.bare_all_scratch.len() {
             let (pill_idx, at, px) = self.paint.bare_all_scratch[idx];
-            let Some(pill) = self.tree.nodes[i].text.as_ref().and_then(|sp| sp.cold.pills.get(pill_idx)) else { continue };
+            let Some(pill) = self.tree.nodes[i].text().and_then(|sp| sp.cold.pills.get(pill_idx)) else { continue };
             let Some(b) = pill.bare.as_deref() else { continue };
             let mut at = [
                 base_rest[0] + (at[0] - base_d_origin[0]) * tk + glide[0],

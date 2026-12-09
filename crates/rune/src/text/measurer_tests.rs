@@ -372,11 +372,11 @@ fn custom_measurer_fallback_secure_masking_and_text_geometry_precedence() {
     assert_eq!(node_rect(&rt_c, "rich"), node_rect(&rt_n, "rich"));
     assert_eq!(node_rect(&rt_c, "bidi"), node_rect(&rt_n, "bidi"));
     assert!(matches!(
-        rt_c.tree.nodes.iter().find(|n| n.key.as_deref() == Some("rich")).unwrap().text_layout,
+        rt_c.tree.nodes.iter().find(|n| n.key.as_deref() == Some("rich")).unwrap().text_layout(),
         Some(TextLayout::Single(_))
     ));
     assert!(matches!(
-        rt_c.tree.nodes.iter().find(|n| n.key.as_deref() == Some("bidi")).unwrap().text_layout,
+        rt_c.tree.nodes.iter().find(|n| n.key.as_deref() == Some("bidi")).unwrap().text_layout(),
         Some(TextLayout::Single(_))
     ));
 

@@ -22,7 +22,7 @@ fn view(_: &(), _: &mut Cx<()>) -> El {
 
 fn at(nodes: &[Node], key: &str, parent: Option<&str>) -> usize {
     (0..nodes.len()).find(|&i| nodes[i].key.as_deref() == Some(key)
-        && parent.is_none_or(|p| nodes[i].parent.is_some_and(|q| nodes[q].key.as_deref() == Some(p)))).unwrap()
+        && parent.is_none_or(|p| nodes[i].parent().is_some_and(|q| nodes[q].key.as_deref() == Some(p)))).unwrap()
 }
 
 #[test]
@@ -42,7 +42,7 @@ fn indexed_anchor_lookups_find_what_scans_find() {
     let none = |_: usize| false;
     assert_eq!(find("early", &none), Some(at(nodes, "first", None)));
     let late = at(nodes, "late", None);
-    let trig = (0..nodes.len()).find(|&i| nodes[i].key.as_deref() == Some("trig") && nodes[i].parent != Some(late)).unwrap();
+    let trig = (0..nodes.len()).find(|&i| nodes[i].key.as_deref() == Some("trig") && nodes[i].parent() != Some(late)).unwrap();
     assert!(trig > late && nodes[late + 1].key.as_deref() == Some("trig"), "the overlay's own trig sits between it and the anchor");
     assert_eq!(find("late", &none), Some(trig), "a later anchor outside the overlay");
     let (d1, d2) = (at(nodes, "dup", Some("g1")), at(nodes, "dup", Some("g2")));

@@ -64,8 +64,8 @@ fn rich_code_block_padding_and_spacing_layout_and_background_geometry() {
     );
     def_rt.frame(0.0);
     let def_node = editor_node(&def_rt);
-    let def_spec = def_node.text.as_ref().unwrap();
-    let def_flow = def_node.text_layout.as_ref().unwrap().view();
+    let def_spec = def_node.text().unwrap();
+    let def_flow = def_node.text_layout().unwrap().view();
     let def_lines = def_flow.block_lines(def_spec.style.line_px());
     assert_eq!(def_lines.len(), 4);
     let def_top_gap = def_lines[1].top - def_lines[0].bottom;
@@ -86,8 +86,8 @@ fn rich_code_block_padding_and_spacing_layout_and_background_geometry() {
     );
     rt.frame(0.0);
     let node = editor_node(&rt);
-    let spec = node.text.as_ref().unwrap();
-    let flow = node.text_layout.as_ref().unwrap().view();
+    let spec = node.text().unwrap();
+    let flow = node.text_layout().unwrap().view();
     let lines = flow.block_lines(spec.style.line_px());
     assert_eq!(lines.len(), 4);
 
@@ -147,7 +147,7 @@ fn rich_code_block_line_numbers_gutter_glyphs_divider_and_colors() {
     rt.frame(0.0);
 
     let node = editor_node(&rt);
-    let flow = node.text_layout.as_ref().unwrap().view();
+    let flow = node.text_layout().unwrap().view();
     let geom = style.layout().line_geometry(14.0, 1.0, crate::text::code_digits_for_count(3));
     let div_x = geom.divider_x.expect("divider_x when line_numbers is true");
     assert!(geom.number_right_x > 12.0 && div_x > geom.number_right_x && geom.text_x > div_x);
@@ -246,8 +246,8 @@ fn rich_code_block_wrapped_lines_number_once_per_logical_line() {
     rt.frame(0.0);
 
     let node = editor_node(&rt);
-    let spec = node.text.as_ref().unwrap();
-    let flow = node.text_layout.as_ref().unwrap().view();
+    let spec = node.text().unwrap();
+    let flow = node.text_layout().unwrap().view();
     let blines = flow.block_lines(spec.style.line_px());
     assert!(
         blines.len() >= 3,
@@ -315,8 +315,8 @@ fn rich_code_block_hit_test_drag_selection_and_caret_alignment() {
     type ClickTargets = (Vec<(f32, f32, usize)>, f32, f32, ((f32, f32), (f32, f32)));
     let (char_targets, line2_y, code_bot_pad_y, beta_drag): ClickTargets = {
         let node = editor_node(&rt);
-        let spec = node.text.as_ref().unwrap();
-        let flow = node.text_layout.as_ref().unwrap().view();
+        let spec = node.text().unwrap();
+        let flow = node.text_layout().unwrap().view();
         let blines = flow.block_lines(spec.style.line_px());
         let mut targets = Vec::new();
         for (start, end) in [(line1_start, line1_start + "alpha beta".len()), (line2_start, line2_start + "gamma delta".len())] {
@@ -381,7 +381,7 @@ fn rich_code_block_hit_test_drag_selection_and_caret_alignment() {
     assert_eq!(rt.state.edit.selected(), "beta");
 
     let node = editor_node(&rt);
-    let flow = node.text_layout.as_ref().unwrap().view();
+    let flow = node.text_layout().unwrap().view();
     let (sa, sb) = rt.state.edit.range();
     let boxes = flow.range_boxes(sa, sb, false);
     assert_eq!(boxes.len(), 1);
@@ -405,7 +405,7 @@ fn rich_code_block_single_line_empty_and_multi_run_digit_scaling() {
     );
     single_rt.frame(0.0);
     let s_node = editor_node(&single_rt);
-    let s_flow = s_node.text_layout.as_ref().unwrap().view();
+    let s_flow = s_node.text_layout().unwrap().view();
     let s_lines = s_flow.block_lines(14.0 * 1.35);
     assert_eq!(s_lines.len(), 1);
     assert!((s_lines[0].top - 16.0).abs() < 0.5, "single-line code top = margin(6) + pad_y(10) = 16");
@@ -420,7 +420,7 @@ fn rich_code_block_single_line_empty_and_multi_run_digit_scaling() {
         Env::new(true, 1.0),
     );
     empty_rt.frame(0.0);
-    let e_flow = editor_node(&empty_rt).text_layout.as_ref().unwrap().view();
+    let e_flow = editor_node(&empty_rt).text_layout().unwrap().view();
     let e_bb = e_flow.caret(0, Affinity::Downstream, 1.5);
     assert_eq!(e_bb.x0 as f32, geom_2.text_x, "empty code block caret x aligns with gutter");
     assert!((e_bb.y0 as f32 - 16.0).abs() < 0.5, "empty code block caret y honours margin + pad_y");
@@ -441,7 +441,7 @@ fn rich_code_block_single_line_empty_and_multi_run_digit_scaling() {
         Env::new(true, 1.0),
     );
     multi_rt.frame(0.0);
-    let m_flow = editor_node(&multi_rt).text_layout.as_ref().unwrap().view();
+    let m_flow = editor_node(&multi_rt).text_layout().unwrap().view();
     let x_run1 = m_flow.caret(0, Affinity::Downstream, 1.5).x0 as f32;
     let x_run2 = m_flow.caret(second_run_byte, Affinity::Downstream, 1.5).x0 as f32;
     let geom_3 = style.layout().line_geometry(14.0, 1.0, 3);
@@ -468,7 +468,7 @@ fn rich_code_block_single_line_empty_and_multi_run_digit_scaling() {
         Env::new(true, 1.0),
     );
     chained_rt.frame(0.0);
-    let c_flow = editor_node(&chained_rt).text_layout.as_ref().unwrap().view();
+    let c_flow = editor_node(&chained_rt).text_layout().unwrap().view();
     assert_eq!(c_flow.caret(0, Affinity::Downstream, 1.5), s_flow.caret(0, Affinity::Downstream, 1.5));
     assert_eq!(c_flow.height(), s_flow.height());
 }

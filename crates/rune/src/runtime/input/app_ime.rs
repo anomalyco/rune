@@ -184,7 +184,7 @@ impl RuntimeCore {
                 && !is_elided_inline_child(&self.tree.nodes, i)
             {
                 return Some(KeyboardTarget::App {
-                    path: n.path.clone(),
+                    path: n.path.to_string(),
                     composition_gen: self.edit.composition_gen,
                 });
             }

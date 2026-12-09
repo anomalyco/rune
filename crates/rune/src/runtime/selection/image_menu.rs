@@ -428,7 +428,7 @@ impl RuntimeCore {
     /// Nearest allowed link enclosing node `i` (an `El::href` on `i` or an ancestor with a valid
     /// openable URL), for linked images: `(url, on_press)`.
     fn enclosing_href_link(&self, i: usize) -> Option<(String, Option<crate::el::PressFn>)> {
-        std::iter::successors(Some(i), |&j| self.tree.nodes[j].parent)
+        std::iter::successors(Some(i), |&j| self.tree.nodes[j].parent())
             .take_while(|&j| self.allowed(j) && !self.subtree_exiting(j))
             .find_map(|j| {
                 let n = &self.tree.nodes[j];

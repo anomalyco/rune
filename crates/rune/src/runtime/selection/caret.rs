@@ -286,8 +286,8 @@ impl RuntimeCore {
     pub(in crate::runtime) fn stack_row_dy(&self, nodes: &[Node], i: usize) -> f32 {
         let mut dy = 0.0;
         let applied = std::ptr::eq(nodes, self.tree.nodes.as_slice());
-        for r in std::iter::successors(Some(i), |&p| nodes[p].parent.filter(|_| nodes[p].above.is_none())) {
-            let Some(c) = nodes[r].parent.filter(|&c| nodes[c].growth.is_some()) else { continue };
+        for r in std::iter::successors(Some(i), |&p| nodes[p].parent().filter(|_| nodes[p].above.is_none())) {
+            let Some(c) = nodes[r].parent().filter(|&c| nodes[c].growth.is_some()) else { continue };
             let Some(stack) = self.motion.stacks.get(&nodes[c].id) else { continue };
             if applied && let Some(&top) = stack.tops.get(&nodes[r].id) {
                 let mut count = 0usize;
@@ -298,7 +298,7 @@ impl RuntimeCore {
                     .sum::<f32>() + stack.gap * count as f32;
                 dy += stack.pad_top + before_r - top;
             } else if stack.moving {
-                for j in (c + 1..r).filter(|&j| nodes[j].parent == Some(c)) {
+                for j in (c + 1..r).filter(|&j| nodes[j].parent() == Some(c)) {
                     if let Some(g) = self.motion.grows.get(&nodes[j].id) {
                         dy += g.h - nodes[j].local.h;
                     }
@@ -345,7 +345,7 @@ impl RuntimeCore {
             let width_pt = style.map_or(crate::CaretStyle::DEFAULT_WIDTH, |st| st.width);
             let half = crate::runtime::paint::helpers::caret_center_offset_px(style, width_pt);
             if let Some(g) = inp.geometry.as_deref() {
-                let spec = n.text.as_ref()?;
+                let spec = n.text()?;
                 let content = spec.display_str(Some(inp));
                 let [x, y, h] = crate::el::TextGeometryLine::caret(g, content, caret_index(&inp.edit, content))?;
                 let lx = if half > 0.0 { (x - half).max(0.0) } else { x };
@@ -359,7 +359,7 @@ impl RuntimeCore {
                 let t = sticky::anchored_target(nodes, &self.scroll.scrolls, &self.commit.virtuals, i, self.viewport);
                 return Some([t[0] + lx, t[1] + self.stack_row_dy(nodes, i) + y, width_pt, h]);
             }
-            let (spec, laid) = (n.text.as_ref()?, n.text_layout.as_ref()?);
+            let (spec, laid) = (n.text()?, n.text_layout()?);
             let [x, y] = self.field_text_origin(nodes, i, inp, spec, laid);
             let s = self.env.scale;
             let bb = laid.view().caret(caret_index(&inp.edit, spec.display_str(Some(inp))), inp.edit.affinity, width_pt * s);
@@ -399,7 +399,7 @@ impl RuntimeCore {
         let mut scrolled = false;
         for horizontal in [false, true] {
             let mut cur = Some(i);
-            while let Some(v) = cur.and_then(|p| self.tree.nodes[p].parent.filter(|_| self.tree.nodes[p].above.is_none())) {
+            while let Some(v) = cur.and_then(|p| self.tree.nodes[p].parent().filter(|_| self.tree.nodes[p].above.is_none())) {
                 cur = Some(v);
                 if !(self.tree.nodes[v].scroll.is_some() && self.tree.nodes[v].scroll_axes.has(horizontal)) {
                     continue;

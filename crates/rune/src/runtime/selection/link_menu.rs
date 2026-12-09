@@ -109,7 +109,7 @@ pub(crate) fn build_context_menu(target: ContextMenuTarget) -> Option<crate::Pop
 impl RuntimeCore {
     /// Whether node `i` or any allowed ancestor has an active `on_secondary_press` handler.
     pub(crate) fn ancestor_has_secondary_press(&self, i: usize) -> bool {
-        std::iter::successors(Some(i), |&idx| self.tree.nodes[idx].parent)
+        std::iter::successors(Some(i), |&idx| self.tree.nodes[idx].parent())
             .take_while(|&idx| self.allowed(idx))
             .any(|idx| {
                 let n = &self.tree.nodes[idx];
@@ -120,7 +120,7 @@ impl RuntimeCore {
     /// Link of node `i` under `(x, y)` eligible for Rune's default link menu (no explicit
     /// `on_link_secondary` on node `i`, and `link_address` resolves to a real address).
     pub(in crate::runtime) fn default_link_at(&self, i: usize, x: f32, y: f32) -> Option<usize> {
-        let spec = self.tree.nodes[i].text.as_deref()?;
+        let spec = self.tree.nodes[i].text_spec()?;
         if spec.cold.on_link_secondary.is_some() {
             return None;
         }
@@ -155,7 +155,7 @@ impl RuntimeCore {
     ) -> bool {
         let Some(i) = self.live(path) else { return false };
         if self.node_disabled(i) { return false; }
-        let Some((address, on_link, id)) = self.tree.nodes[i].text.as_deref().and_then(|spec| {
+        let Some((address, on_link, id)) = self.tree.nodes[i].text_spec().and_then(|spec| {
             let l = spec.cold.links.get(k)?;
             let address = link_address(spec, l)?;
             Some((address, spec.cold.on_link.clone(), l.id.clone()))
@@ -226,7 +226,7 @@ impl RuntimeCore {
         let Some(k) = self.edit.link_focus().filter(|&k| k < links::link_count(&self.tree.nodes[i])) else {
             return false;
         };
-        let has_addr = self.tree.nodes[i].text.as_deref()
+        let has_addr = self.tree.nodes[i].text_spec()
             .and_then(|spec| spec.cold.links.get(k).and_then(|l| link_address(spec, l)))
             .is_some();
         if !has_addr {

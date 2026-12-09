@@ -30,7 +30,7 @@ fn matches_definite_length(d: taffy::style::Dimension, actual: f32) -> bool {
 #[inline]
 pub(super) fn subtree_end(nodes: &[Node], root: usize) -> usize {
     let mut end = root + 1;
-    while end < nodes.len() && nodes[end].parent.is_some_and(|p| p >= root) {
+    while end < nodes.len() && nodes[end].parent().is_some_and(|p| p >= root) {
         end += 1;
     }
     end
@@ -39,7 +39,7 @@ pub(super) fn subtree_end(nodes: &[Node], root: usize) -> usize {
 #[inline]
 fn is_ancestor_or_eq(nodes: &[Node], anc: usize, mut node: usize) -> bool {
     while node > anc {
-        let Some(p) = nodes[node].parent else { return false };
+        let Some(p) = nodes[node].parent() else { return false };
         node = p;
     }
     node == anc
@@ -60,7 +60,7 @@ fn is_independent_ancestor(taffy: &LayoutEngine, nodes: &[Node], idx: usize) -> 
     if st.align_self() == Some(taffy::style::AlignSelf::BASELINE) {
         return false;
     }
-    if let Some(p) = n.parent
+    if let Some(p) = n.parent()
         && FlexboxContainerStyle::align_items(taffy.style(nodes[p].taffy)) == AlignItems::BASELINE
     {
         return false;
@@ -100,13 +100,13 @@ pub(super) fn find_reflow_subroot(
             None => idx,
             Some(mut cur) => {
                 while !is_ancestor_or_eq(nodes, cur, idx) {
-                    cur = nodes[cur].parent?;
+                    cur = nodes[cur].parent()?;
                 }
                 cur
             }
         });
     }
-    let mut cur = nodes[lca?].parent?;
+    let mut cur = nodes[lca?].parent()?;
     while cur > 0 {
         if is_independent_ancestor(taffy, nodes, cur) {
             if nodes.iter().any(|n| {
@@ -116,7 +116,7 @@ pub(super) fn find_reflow_subroot(
             }
             return Some((cur, subtree_end(nodes, cur)));
         }
-        cur = nodes[cur].parent?;
+        cur = nodes[cur].parent()?;
     }
     None
 }
@@ -128,7 +128,7 @@ pub(super) fn mark_dirty_up_to(
     leaf: usize,
     stop_at: usize,
 ) {
-    let mut cur = nodes[leaf].parent;
+    let mut cur = nodes[leaf].parent();
     taffy.mark_dirty_and_ancestors(
         nodes[leaf].taffy,
         std::iter::from_fn(|| {
@@ -137,7 +137,7 @@ pub(super) fn mark_dirty_up_to(
                 cur = None;
                 return None;
             }
-            cur = if p == stop_at { None } else { nodes[p].parent };
+            cur = if p == stop_at { None } else { nodes[p].parent() };
             Some(nodes[p].taffy)
         }),
     );
@@ -149,7 +149,7 @@ pub(super) fn place_subtree(taffy: &LayoutEngine, nodes: &mut [Node], start: usi
     for i in (start + 1)..end {
         let mut l = taffy.box_layout(nodes[i].taffy);
         if let Some(p) = nodes[i]
-            .parent
+            .parent()
             .filter(|&p| nodes[p].flow == Flow::Rtl && nodes[i].pin() == Pin::Flowing)
         {
             l.x = nodes[p].local.w - l.x - l.w;
@@ -159,7 +159,7 @@ pub(super) fn place_subtree(taffy: &LayoutEngine, nodes: &mut [Node], start: usi
         }
         nodes[i].local = MRect::new(l.x, l.y, l.w, l.h);
         let (px, py) = nodes[i]
-            .parent
+            .parent()
             .map_or((0.0, 0.0), |p| (nodes[p].target[0], nodes[p].target[1]));
         let x = px + l.x;
         let y = py + l.y;
@@ -189,21 +189,21 @@ pub(super) fn reflow_frame_anim(
     }
     let has_virtuals = !virtuals.is_empty();
     let parent_virtual = if has_virtuals {
-        n.parent.and_then(|p| virtuals.get(&nodes[p].path))
+        n.parent().and_then(|p| virtuals.get(nodes[p].path.as_str()))
     } else {
         None
     };
     let has_parent_virtual = parent_virtual.is_some();
     let parent_uses_growth =
         parent_virtual.is_none_or(crate::el::virtual_list::VirtualList::uses_growth_rows);
-    let is_virtual = has_virtuals && virtuals.contains_key(&n.path);
+    let is_virtual = has_virtuals && virtuals.contains_key(n.path.as_str());
     let row_like = n.in_row() == RowLayout::Snaps
-        || n.parent.is_some_and(|p| nodes[p].growth.is_some())
+        || n.parent().is_some_and(|p| nodes[p].growth.is_some())
         || has_parent_virtual;
-    let stack_row = (n.parent.is_some_and(|p| nodes[p].growth.is_some()) && parent_uses_growth)
+    let stack_row = (n.parent().is_some_and(|p| nodes[p].growth.is_some()) && parent_uses_growth)
         || (is_virtual
             && virtuals
-                .get(&n.path)
+                .get(n.path.as_str())
                 .is_none_or(crate::el::virtual_list::VirtualList::uses_growth_rows))
         || n.in_row() == RowLayout::Horizontal;
     let anim_l: rune_motion::Anim = n.motion.into();
@@ -255,8 +255,8 @@ pub(super) fn snap_reflow_chain(
         }
         let mut r = n.local;
         if !virtuals.is_empty()
-            && let Some(p) = n.parent
-            && let Some(v) = virtuals.get(&nodes[p].path)
+            && let Some(p) = n.parent()
+            && let Some(v) = virtuals.get(nodes[p].path.as_str())
             && v.uses_growth_rows()
         {
             r.y -= v.taffy_before();
@@ -264,19 +264,19 @@ pub(super) fn snap_reflow_chain(
         scene.land_frame(n.id, r);
     };
     land(scene, start);
-    let mut cur = nodes[start].parent;
+    let mut cur = nodes[start].parent();
     while let Some(anc) = cur {
         land(scene, anc);
         let end = subtree_end(nodes, anc);
         for j in (anc + 1)..end {
-            if nodes[j].parent == Some(anc) {
+            if nodes[j].parent() == Some(anc) {
                 land(scene, j);
             }
         }
         if anc == 0 || is_independent_ancestor(taffy, nodes, anc) {
             break;
         }
-        cur = nodes[anc].parent;
+        cur = nodes[anc].parent();
     }
 }
 /// Re-lays out a single text node during an in-place live-size or `live_text_reflow` pass when
@@ -293,10 +293,10 @@ pub(super) fn relayout_text_node(
     cur_epoch: u64,
     scale: f32,
 ) {
-    let Some(spec) = nodes[i].text.as_deref() else { return };
+    let Some(spec) = nodes[i].text_spec() else { return };
     let old_w = (old_local.w - old_inset[0] - old_inset[2]).max(0.0);
     let new_w = (nodes[i].local.w - nodes[i].inset[0] - nodes[i].inset[2]).max(0.0);
-    let prev_text_epoch = nodes[i].text_epoch;
+    let prev_text_epoch = nodes[i].text_epoch();
     let epoch_stale = prev_text_epoch != cur_epoch;
     let width_sensitive = spec.wrap || spec.truncate || spec.max_lines > 0;
     let seq_cols_h_changed = spec.wrap
@@ -309,7 +309,7 @@ pub(super) fn relayout_text_node(
     let needs_inline = !spec.cold.inline_boxes.is_empty()
         || spec.cold.trailing_last_line.is_some()
         || !spec.cold.line_widgets.is_empty();
-    if nodes[i].text_layout.is_some()
+    if nodes[i].text_layout().is_some()
         && !epoch_stale
         && !seq_cols_h_changed
         && (!width_sensitive || new_w == old_w)
@@ -334,26 +334,24 @@ pub(super) fn relayout_text_node(
         return;
     }
     let old_lid = nodes[i]
-        .text_layout
-        .as_ref()
+        .text_layout()
         .and_then(TextLayout::single)
         .and_then(|l| text.layout_id(l));
     let old_elided = nodes[i].elided.as_ref().map(|e| (e.head, e.tail));
     // Drop unique single layout before re-laying out so Parley can re-break in place.
-    if matches!(nodes[i].text_layout, Some(TextLayout::Single(_))) {
-        nodes[i].text_layout = None;
+    if matches!(nodes[i].text_layout(), Some(TextLayout::Single(_))) {
+        nodes[i].set_text_layout(None);
     }
     relayout::lay_out_text(text, &mut nodes[i], new_w, scale);
     let new_lid = nodes[i]
-        .text_layout
-        .as_ref()
+        .text_layout()
         .and_then(TextLayout::single)
         .and_then(|l| text.layout_id(l));
     let new_elided = nodes[i].elided.as_ref().map(|e| (e.head, e.tail));
     let unchanged = old_lid.is_some()
         && new_lid == old_lid
         && new_elided == old_elided
-        && nodes[i].text_epoch == prev_text_epoch;
+        && nodes[i].text_epoch() == prev_text_epoch;
     if !unchanged {
         nodes[i].epoch = crate::runtime::paint_keep::next_epoch();
     }
@@ -403,7 +401,7 @@ impl RuntimeCore {
         }
         for i in subroot..sub_end {
             let n = &all_nodes[i];
-            if n.text.as_ref().is_some_and(|t| t.redacted || (n.text_layout.is_some() && n.text_epoch != text_epoch)) {
+            if n.text().is_some_and(|t| t.redacted || (n.text_layout().is_some() && n.text_epoch() != text_epoch)) {
                 mark_dirty_up_to(&mut taffy, &all_nodes[..present_len], i, subroot);
             }
         }
@@ -415,7 +413,7 @@ impl RuntimeCore {
         };
         let has_trailing = all_nodes[subroot..sub_end]
             .iter()
-            .any(|n| n.text.as_ref().is_some_and(|t| t.cold.trailing_last_line.is_some()));
+            .any(|n| n.text().is_some_and(|t| t.cold.trailing_last_line.is_some()));
         let trailing_sizes = if has_trailing {
             inline::measure_trailing_children(&mut taffy, &mut all_nodes[..present_len], &mut self.text, scale)
         } else {
@@ -512,8 +510,8 @@ impl RuntimeCore {
                 }
                 let moved = all_nodes[i].local != prev[i - subroot].0
                     || (i + 1..sub_end)
-                        .take_while(|&j| all_nodes[j].parent.is_some_and(|p| p >= i))
-                        .any(|j| all_nodes[j].parent == Some(i) && all_nodes[j].local != prev[j - subroot].0);
+                        .take_while(|&j| all_nodes[j].parent().is_some_and(|p| p >= i))
+                        .any(|j| all_nodes[j].parent() == Some(i) && all_nodes[j].local != prev[j - subroot].0);
                 if moved && let Some(st) = self.scroll.scrolls.get_mut(&all_nodes[i].id) {
                     st.slack = scroll_bottom::Slack::landed(viewport);
                 }

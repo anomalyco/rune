@@ -86,7 +86,7 @@ impl RuntimeCore {
                     }
                 }
             }
-            at = n.parent;
+            at = n.parent();
         }
         candidates
     }
@@ -167,7 +167,7 @@ impl RuntimeCore {
                 let d = self.build_edge_drag(i, edge, Phase::Down, origin, pos, false, false, press_mods, [0.0; 2], down_time);
                 self.pointer.touch.active_edge = Some(ActiveEdge {
                     node: id,
-                    path: path.clone(),
+                    path: path.to_string(),
                     edge,
                     origin,
                     pos,
@@ -175,7 +175,7 @@ impl RuntimeCore {
                     vel,
                     handler,
                 });
-                self.frame.queue.push(Action::EdgeDrag(path, d));
+                self.frame.queue.push(Action::EdgeDrag(path.to_string(), d));
             }
             Phase::Move => {
                 let Some((path, press_mods)) = self.pointer.touch.active_edge.as_ref().map(|a| (a.path.clone(), a.last_drag.press_mods)) else { return };

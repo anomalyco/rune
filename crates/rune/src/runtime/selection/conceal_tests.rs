@@ -225,7 +225,7 @@ fn conceal_works_with_spans_and_ime_preedit() {
     let mut rt = Runtime::new(app, field_view, (320.0, 120.0), Env::new(true, 1.0));
     rt.frame(0.0);
     let node = rt.core().tree.nodes.iter().find(|n| n.key.as_deref() == Some("field")).unwrap();
-    assert_eq!(node.text.as_deref().unwrap().content, "bold日本 end");
+    assert_eq!(node.text_spec().unwrap().content, "bold日本 end");
     // Caret rect is computed without panic and sits inside the field.
     let el = rt.elements().into_iter().find(|e| e.key.as_deref() == Some("field")).unwrap();
     let caret = el.caret.expect("caret rect during IME preedit with conceal");

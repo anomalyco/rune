@@ -15,7 +15,7 @@ impl RuntimeCore {
     pub(crate) fn subtree_end(&self, root: usize) -> usize {
         let mut j = root + 1;
         while j < self.tree.nodes.len() {
-            if std::iter::successors(self.tree.nodes[j].parent, |&p| self.tree.nodes[p].parent).any(|p| p == root) {
+            if std::iter::successors(self.tree.nodes[j].parent(), |&p| self.tree.nodes[p].parent()).any(|p| p == root) {
                 j += 1;
             } else {
                 break;
@@ -35,13 +35,13 @@ impl RuntimeCore {
                 for done in open.drain(..) { ends[done] = i; }
                 continue;
             }
-            while open.last().is_some_and(|&a| Some(a) != n.parent) {
+            while open.last().is_some_and(|&a| Some(a) != n.parent()) {
                 let done = open.pop().unwrap();
                 ends[done] = i;
             }
             // A descendant of an exiting or unmounted node has no live parent on `open`; leave it
             // unopened so it cannot pull later nodes into a span.
-            if n.parent.is_none() || open.last() == n.parent.as_ref() {
+            if n.parent().is_none() || open.last() == n.parent().as_ref() {
                 open.push(i);
             }
         }
@@ -59,7 +59,7 @@ impl RuntimeCore {
         if self.host.page.is_none() { return Vec::new(); }
         let mut out = vec![false; self.tree.nodes.len()];
         for (i, n) in self.tree.nodes.iter().enumerate() {
-            let inherited = n.parent.is_none_or(|p| out[p]);
+            let inherited = n.parent().is_none_or(|p| out[p]);
             out[i] = inherited && !n.a11y.unselectable && !n.selection_off && !takes_pointer(n);
         }
         out
@@ -83,7 +83,7 @@ impl RuntimeCore {
                 None => self.allowed(j),
             };
             if !modal_ok || self.subtree_exiting(j) || n.vis.opacity <= 0.01
-                || (j > root && (n.a11y.hidden || n.handlers.on_press.is_some() || n.role == "button" || roles::web_control_role(n.role).is_some()))
+                || (j > root && (n.a11y.hidden || n.handlers.on_press.is_some() || n.role() == "button" || roles::web_control_role(n.role()).is_some()))
             {
                 j = if j > root { self.subtree_end(j).min(end) } else { j + 1 };
                 continue;
@@ -93,7 +93,7 @@ impl RuntimeCore {
                 j += 1;
                 continue;
             }
-            if let Some(spec) = n.text.as_deref().filter(|t| !t.redacted && n.input.is_none()) {
+            if let Some(spec) = n.text_spec().filter(|t| !t.redacted && n.input.is_none()) {
                 let s = clean_slice(spec, 0, spec.content_str().len());
                 if !s.trim().is_empty() { parts.push(s.trim().to_owned()); }
             }
@@ -171,7 +171,7 @@ impl RuntimeCore {
                 continue;
             }
             if n.inert || self.subtree_exiting(i) || n.vis.opacity <= 0.01 || n.a11y.hidden
-                || n.role == "list-marker"
+                || n.role() == "list-marker"
                 || crate::runtime::commit::inline::is_elided_inline_child(&self.tree.nodes, i)
             {
                 i = end;
@@ -227,7 +227,7 @@ impl RuntimeCore {
                 // Mirror editable comboboxes (`text_input(...).role("combobox")`) alongside
                 // non-editable comboboxes so `aria-autocomplete`, `aria-expanded`, `aria-haspopup`,
                 // and `aria-controls` stay readable both closed and while a popup is open.
-                if !in_control && !secure && n.role == "combobox" && rect[2] > 0.0 && rect[3] > 0.0 {
+                if !in_control && !secure && n.role() == "combobox" && rect[2] > 0.0 && rect[3] > 0.0 {
                     let (named, help_as_name) = self.mirror_name_with_help(i, None);
                     let label = named.unwrap_or_else(|| inp.placeholder.clone());
                     let value = self.mirror_value(i).map(str::to_owned).unwrap_or_else(|| inp.edit.display_plain());
@@ -267,7 +267,7 @@ impl RuntimeCore {
                         item.tag = Some(if aria.multiline { "textarea" } else { "input" });
                         item.secure = secure;
                     }
-                    item.role = Some(if !secure && n.role == "searchbox" { "searchbox" } else { "textbox" });
+                    item.role = Some(if !secure && n.role() == "searchbox" { "searchbox" } else { "textbox" });
                     item.description = self.mirror_description(i, (!label.is_empty()).then_some(label.as_str()), help_as_name);
                     item.text = label;
                     item.disabled = self.node_disabled(i);
@@ -277,7 +277,7 @@ impl RuntimeCore {
                     item.test_id = test_id;
                     push(&mut out, item);
                 }
-                if n.text.as_deref().is_some_and(|t| !t.cold.line_widgets.is_empty()) {
+                if n.text_spec().is_some_and(|t| !t.cold.line_widgets.is_empty()) {
                     i += 1;
                 } else {
                     i = end;
@@ -285,15 +285,15 @@ impl RuntimeCore {
                 last_flow_parent = None;
                 continue;
             }
-            let presentational = matches!(n.role, "none" | "presentation");
+            let presentational = matches!(n.role(), "none" | "presentation");
             let live = effective_live(n);
-            let live_role = roles::default_live(n.role).and_then(|_| roles::container_aria(n.role));
-            let text_aria = (n.text.is_some() && end == i + 1).then(|| roles::container_aria(n.role)).flatten();
+            let live_role = roles::default_live(n.role()).and_then(|_| roles::container_aria(n.role()));
+            let text_aria = (n.text().is_some() && end == i + 1).then(|| roles::container_aria(n.role())).flatten();
             let raw_href = n.a11y.more.as_ref().and_then(|m| m.href.as_deref());
             // A labelled `group` (a game's surface naming its keys, a set of controls), an
             // explicit `role("group")` with a role description, or a group carrying custom actions
             // is a div with `role="group"`.
-            let explicit_group_rd = n.role == "group" && n.a11y.explicit_group && self.a11y_role_description(i).is_some();
+            let explicit_group_rd = n.role() == "group" && n.a11y.explicit_group && self.a11y_role_description(i).is_some();
             let has_custom = n.handlers.get().is_some_and(|h| h.custom_a11y_actions.as_deref().is_some_and(|a| !a.is_empty()));
             // WAI-ARIA `role("none")` / `role("presentation")` suppresses only this element's own
             // role/wrapper while still walking its accessible descendants (matching native
@@ -303,8 +303,8 @@ impl RuntimeCore {
             let keep_live = presentational
                 && matches!(n.a11y.live, Some(crate::LiveRegion::Polite | crate::LiveRegion::Assertive));
             let keep_pres_group = presentational && (keep_focusable || has_custom);
-            let keep_pres_live_box = keep_live && n.text.is_none();
-            let keep_pres_live_text = keep_live && !keep_pres_group && n.text.is_some();
+            let keep_pres_live_box = keep_live && n.text().is_none();
+            let keep_pres_live_text = keep_live && !keep_pres_group && n.text().is_some();
             if presentational
                 && (in_control || (!keep_pres_group && !keep_pres_live_box && !keep_pres_live_text))
             {
@@ -321,14 +321,14 @@ impl RuntimeCore {
                 i += 1;
                 continue;
             }
-            let labelled_group = (n.role == "group" && (self.mirror_name(i).is_some() || explicit_group_rd || has_custom))
+            let labelled_group = (n.role() == "group" && (self.mirror_name(i).is_some() || explicit_group_rd || has_custom))
                 || keep_pres_group;
-            let live_group = (n.role == "group" && n.text.is_none() && n.handlers.on_press.is_none()
+            let live_group = (n.role() == "group" && n.text().is_none() && n.handlers.on_press.is_none()
                 && raw_href.is_none() && live.is_some())
                 || keep_pres_live_box;
-            let ordered_list = n.role == "list" && n.a11y.more.as_deref().is_some_and(|m| m.list_start.is_some());
-            let container_tag = (n.text.is_none() || (live_role.is_none() && text_aria.is_none()))
-                .then(|| if ordered_list { Some("ol") } else { roles::container_tag(n.role) })
+            let ordered_list = n.role() == "list" && n.a11y.more.as_deref().is_some_and(|m| m.list_start.is_some());
+            let container_tag = (n.text().is_none() || (live_role.is_none() && text_aria.is_none()))
+                .then(|| if ordered_list { Some("ol") } else { roles::container_tag(n.role()) })
                 .flatten()
                 .or((labelled_group || live_group).then_some("div"));
             let app_scroll = (!presentational || keep_pres_group || keep_pres_live_box)
@@ -337,7 +337,7 @@ impl RuntimeCore {
             if !in_control && (container_tag.is_some() || app_scroll) {
                 let mut item = A11yItem::new("group", &n.path, rect);
                 item.tag = Some(container_tag.unwrap_or("div"));
-                item.role = roles::container_aria(n.role).or(labelled_group.then_some("group"));
+                item.role = roles::container_aria(n.role()).or(labelled_group.then_some("group"));
                 item.live = live;
                 item.level = n.a11y.level;
                 item.expanded = n.a11y.expanded;
@@ -345,7 +345,7 @@ impl RuntimeCore {
                 item.busy = busy;
                 item.id = self.mirror_node_id(i);
                 let pres_text = keep_pres_group
-                    .then(|| n.text.as_deref().filter(|t| !t.redacted).map(|t| clean_slice(t, 0, t.content_str().len())))
+                    .then(|| n.text_spec().filter(|t| !t.redacted).map(|t| clean_slice(t, 0, t.content_str().len())))
                     .flatten();
                 let (named, help_as_name) = self.mirror_name_with_help(i, pres_text);
                 item.text = named.unwrap_or_default();
@@ -391,7 +391,7 @@ impl RuntimeCore {
                 last_flow_parent = None;
                 continue;
             }
-            if !in_control && matches!(n.role, "image" | "img") && let (Some(label), help_as_name) = self.mirror_name_with_help(i, None) {
+            if !in_control && matches!(n.role(), "image" | "img") && let (Some(label), help_as_name) = self.mirror_name_with_help(i, None) {
                 let mut item = A11yItem::new("image", &n.path, rect);
                 item.description = self.mirror_description(i, Some(&label), help_as_name);
                 item.text = label;
@@ -403,7 +403,7 @@ impl RuntimeCore {
                 last_flow_parent = None;
                 continue;
             }
-            if !in_control && n.role == "progressbar" {
+            if !in_control && n.role() == "progressbar" {
                 let (named, help_as_name) = self.mirror_name_with_help(i, None);
                 if named.is_some() || test_id.is_some() {
                     let label = named.unwrap_or_default();
@@ -424,7 +424,7 @@ impl RuntimeCore {
                     continue;
                 }
             }
-            let control_role = roles::web_control_role(n.role);
+            let control_role = roles::web_control_role(n.role());
             let delegated_control = control_role.is_some()
                 && !n.a11y.disabled
                 && self.a11y_role(i).is_some_and(roles::composite_item)
@@ -438,7 +438,7 @@ impl RuntimeCore {
                     || n.a11y.expanded.is_some());
             let button_like = raw_href.is_none()
                 && n.handlers.on_a11y_action.is_none()
-                && (n.role == "button" || range_or_combo || stateful_control || n.handlers.on_press.is_some() || delegated_control)
+                && (n.role() == "button" || range_or_combo || stateful_control || n.handlers.on_press.is_some() || delegated_control)
                 && !matches!(n.window_drag(), crate::el::WindowDrag::Drag | crate::el::WindowDrag::Resize(_));
             // Only collapse a pressable container into one button when it doesn't wrap an entire
             // multi-block section with independent buttons inside, unless it has an explicit
@@ -446,10 +446,10 @@ impl RuntimeCore {
             // controls mirror as siblings).
             let nested_press = (i + 1..end).any(|j| {
                 let nj = &self.tree.nodes[j];
-                !matches!(nj.role, "none" | "presentation")
+                !matches!(nj.role(), "none" | "presentation")
                     && (nj.handlers.on_press.is_some()
-                        || nj.role == "button"
-                        || roles::web_control_role(nj.role).is_some())
+                        || nj.role() == "button"
+                        || roles::web_control_role(nj.role()).is_some())
             });
             if !presentational && button_like && (!nested_press || control_role.is_some()) && rect[2] > 0.0 && rect[3] > 0.0 {
                 let desc = self.descendant_label_with_mask(i, end, modal_mask.as_ref());
@@ -480,7 +480,7 @@ impl RuntimeCore {
                         item.set = self.mirror_set_pos(i);
                     }
                     let checked = n.a11y.checked
-                        .or_else(|| (n.role == "radio").then_some(if n.focus.selected { crate::el::Checked::True } else { crate::el::Checked::False }));
+                        .or_else(|| (n.role() == "radio").then_some(if n.focus.selected { crate::el::Checked::True } else { crate::el::Checked::False }));
                     if let Some(c) = checked {
                         match checked_attr(item.role) {
                             Some(CheckedAttr::Pressed) => item.pressed = Some(checked_str(c)),
@@ -502,7 +502,7 @@ impl RuntimeCore {
                 }
             }
             let is_live_text = live_role.is_some() || live.is_some();
-            if !in_control && let Some(spec) = n.text.as_deref().filter(|t| !t.redacted && (is_live_text || (rect[2] > 0.0 && rect[3] > 0.0))) {
+            if !in_control && let Some(spec) = n.text_spec().filter(|t| !t.redacted && (is_live_text || (rect[2] > 0.0 && rect[3] > 0.0))) {
                 let positioned = spec.positioned();
                 let (mut text_rect, runs) = if let Some(pt) = positioned {
                     let z = self.paint.drawn_scale.get(i).copied().unwrap_or(1.0).max(1e-4);
@@ -517,18 +517,18 @@ impl RuntimeCore {
                 };
                 let selectable = spec.selectable || selects.get(i).copied().unwrap_or(false);
                 if !runs.is_empty() || is_live_text || test_id.is_some() {
-                    let is_heading = n.role == "heading";
+                    let is_heading = n.role() == "heading";
                     let text_disabled = self.node_disabled(i);
                     let item_aria = self.mirror_aria(i);
                     let plain_text = positioned.is_none() && !is_heading && !is_live_text && text_aria.is_none() && !busy && !text_disabled && item_aria.role_description.is_none() && item_aria.current.is_none() && test_id.is_none();
                     // Flowed word-by-word paragraphs (`pr_chips::flow`) put sibling words (or 1-word
                     // wrapper rows) inside one flex-wrap line row: merge consecutive inline text runs
                     // sharing that flow container so screen readers and Find-in-page see whole sentences.
-                    let flow_group = n.parent.and_then(|p| {
-                        if self.tree.nodes[p].key.as_deref().is_none() && self.tree.nodes[p].parent.is_some()
+                    let flow_group = n.parent().and_then(|p| {
+                        if self.tree.nodes[p].key.as_deref().is_none() && self.tree.nodes[p].parent().is_some()
                             && self.tree.nodes[i].key.as_deref().is_some_and(|k| k.starts_with("flow-"))
                         {
-                            self.tree.nodes[p].parent
+                            self.tree.nodes[p].parent()
                         } else if self.tree.nodes[i].key.as_deref().is_some_and(|k| k.starts_with("flow-")) {
                             Some(p)
                         } else {
@@ -552,7 +552,7 @@ impl RuntimeCore {
                         i += 1;
                         continue;
                     }
-                    if positioned.is_none() && spec.cold.align_y != Align::Start && let Some(laid) = n.text_layout.as_ref() {
+                    if positioned.is_none() && spec.cold.align_y != Align::Start && let Some(laid) = n.text_layout() {
                         let th = text_height(spec, laid.view(), self.env.scale) * zoom / self.env.scale;
                         let ty = text_y(spec, text_rect[1], text_rect[1] + text_rect[3], th);
                         text_rect[1] = round1(ty);
@@ -560,7 +560,7 @@ impl RuntimeCore {
                     }
                     let caret_browsable = self.caret_browsing_host_of(i).is_some();
                     if plain_text && !caret_browsable && flow_group.is_none()
-                        && let Some(prev) = inline.filter(|l| l.item + 1 == out.len() && l.parent == n.parent)
+                        && let Some(prev) = inline.filter(|l| l.item + 1 == out.len() && l.parent == n.parent())
                         && let Some(gap) = prev.gap(n.target, spec.style, spec.case(), selectable, node_flow)
                         && let Some(item) = out.last_mut().filter(|it| it.kind == "text" && it.role.is_none() && it.live.is_none() && !it.busy && it.aria.current.is_none() && it.test_id.is_none())
                     {
@@ -607,7 +607,7 @@ impl RuntimeCore {
                     push(&mut out, item);
                     last_flow_parent = if plain_text { flow_group } else { None };
                     inline = (plain_text && !caret_browsable && flow_group.is_none()).then(|| Inline {
-                        parent: n.parent,
+                        parent: n.parent(),
                         item: out.len() - 1,
                         right: n.target[2],
                         top: n.target[1],
@@ -620,7 +620,7 @@ impl RuntimeCore {
                     i += 1;
                     continue;
                 }
-            } else if !in_control && n.role == "heading" && let (Some(lbl), _) = self.mirror_name_with_help(i, None) {
+            } else if !in_control && n.role() == "heading" && let (Some(lbl), _) = self.mirror_name_with_help(i, None) {
                 let mut item = A11yItem::new("heading", &n.path, rect);
                 item.font_size = round1(16.0 * zoom);
                 item.level = Some(n.a11y.level.unwrap_or(2).clamp(1, 6));
@@ -703,7 +703,7 @@ impl RuntimeCore {
     /// Node `i`'s explicit value (`El::a11y_value`) for the web mirror and focus proxy, omitted
     /// for secure nodes (or descendants of secure containers) and empty values.
     pub(super) fn mirror_value(&self, i: usize) -> Option<&str> {
-        if std::iter::successors(Some(i), |&j| self.tree.nodes[j].parent).any(|j| self.tree.nodes[j].is_secure()) {
+        if std::iter::successors(Some(i), |&j| self.tree.nodes[j].parent()).any(|j| self.tree.nodes[j].is_secure()) {
             return None;
         }
         self.tree.nodes[i].a11y.more.as_ref().and_then(|m| m.value.as_deref()).filter(|s| !s.is_empty())
@@ -733,7 +733,7 @@ impl RuntimeCore {
     pub(super) fn mirror_set_pos(&self, i: usize) -> Option<(usize, Option<usize>)> {
         let n = &self.tree.nodes[i];
         let role = self.a11y_role(i)?;
-        let parent_role = std::iter::successors(n.parent, |&p| self.tree.nodes[p].parent)
+        let parent_role = std::iter::successors(n.parent(), |&p| self.tree.nodes[p].parent())
             .find_map(|p| self.a11y_role(p))
             .unwrap_or(accesskit::Role::Window);
         if !roles::ordered_set_item_in(role, parent_role) {
@@ -749,7 +749,7 @@ impl RuntimeCore {
 
     pub(super) fn mirror_aria(&self, i: usize) -> MirrorAria {
         let n = &self.tree.nodes[i];
-        let secure = std::iter::successors(Some(i), |&j| self.tree.nodes[j].parent)
+        let secure = std::iter::successors(Some(i), |&j| self.tree.nodes[j].parent())
             .any(|j| self.tree.nodes[j].is_secure());
         let mut aria = MirrorAria::default();
         if let Some(m) = n.a11y.more.as_deref() {
@@ -772,7 +772,7 @@ impl RuntimeCore {
             aria.column_count = m.column_count;
             aria.row_index = m.row_index;
             aria.column_index = m.column_index;
-            if n.role == "list" {
+            if n.role() == "list" {
                 aria.list_start = m.list_start.filter(|&s| s != 1);
             }
         }

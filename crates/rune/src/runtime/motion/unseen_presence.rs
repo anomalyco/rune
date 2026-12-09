@@ -70,7 +70,7 @@ impl RuntimeCore {
         let d = self.paint.drawn[i];
         let k = d[3] / h;
         if k.is_nan() || k <= 0.01 { return f32::INFINITY; }
-        let bottom = (self.screen_clip_of_parent(self.tree.nodes[i].parent)[3] / self.env.scale).min(self.viewport.1);
+        let bottom = (self.screen_clip_of_parent(self.tree.nodes[i].parent())[3] / self.env.scale).min(self.viewport.1);
         h + (bottom - d[1] - d[3]) / k
     }
 
@@ -114,8 +114,8 @@ impl RuntimeCore {
     /// like the rows new to the view instead of appearing whole.
     pub(in crate::runtime) fn reenter_unseen_row(&mut self, nodes: &[Node], i: usize, unseen: &HashSet<NodeId>) {
         if !unseen.contains(&nodes[i].id) { return; }
-        let Some(p) = nodes[i].parent else { return };
-        let Some(v) = self.commit.virtuals.get_mut(&nodes[p].path) else { return };
+        let Some(p) = nodes[i].parent() else { return };
+        let Some(v) = self.commit.virtuals.get_mut(nodes[p].path.as_str()) else { return };
         let Some(key) = nodes[i].key.as_deref() else { return };
         if !v.replaced_view() { return; }
         v.entering.insert(key.to_owned());
@@ -133,10 +133,10 @@ impl RuntimeCore {
         let mut land = Vec::new();
         for (path, v) in &mut self.commit.virtuals {
             for key in v.entering.drain() {
-                let Some(&id) = self.tree.path_ids.get(&node_path(path, Some(&key), 0)) else { continue };
+                let Some(&id) = self.tree.path_ids.get(node_path(path, Some(&key), 0).as_str()) else { continue };
                 let Some(&i) = self.tree.node_index.get(&id) else { continue };
                 let Some(&[x, y, rw, rh]) = self.paint.drawn.get(i) else { continue };
-                let clip = screen_clip_of(self.tree.nodes[i].parent, &self.paint.inh_scratch, &self.paint.turn_scratch);
+                let clip = screen_clip_of(self.tree.nodes[i].parent(), &self.paint.inh_scratch, &self.paint.turn_scratch);
                 let shows = (x + rw).min(clip[2] / s).min(w) > x.max(clip[0] / s).max(0.0)
                     && (y + rh).min(clip[3] / s).min(h) > y.max(clip[1] / s).max(0.0);
                 if !shows { land.push(id); }
@@ -189,8 +189,8 @@ impl RuntimeCore {
         for (i, n) in nodes.iter().enumerate() {
             // A hover group's hidden actions (`El::group_opacity`) rest at their rest level.
             let own = if n.looping.is_some() || n.live.iter().any(|b| b.property == crate::live::Property::Opacity) { 1.0 } else { n.vis.opacity * n.vis.group_opacity.map_or(1.0, |g| g[0].max(0.0)) };
-            alpha[i] = own * n.parent.filter(|&p| p < i).map_or(1.0, |p| alpha[p]);
-            let (clip, shift_min, shift_max) = match n.parent {
+            alpha[i] = own * n.parent().filter(|&p| p < i).map_or(1.0, |p| alpha[p]);
+            let (clip, shift_min, shift_max) = match n.parent() {
                 Some(p) if n.above.is_none() && p < i => inner[p],
                 Some(_) if n.above.is_none() => { after[i] = true; (window, [0.0; 2], [0.0; 2]) }
                 _ => (window, [0.0; 2], [0.0; 2]),
@@ -207,7 +207,7 @@ impl RuntimeCore {
             };
             let (virtual_origin, virtual_extra) = if n.virtual_list() && !self.commit.virtuals.is_empty() {
                 self.commit.virtuals
-                    .get(&n.path)
+                    .get(n.path.as_str())
                     .filter(|v| !v.horizontal)
                     .map_or((0.0, 0.0), |v| (v.layout_origin, v.layout_extent_correction()))
             } else {
@@ -239,7 +239,7 @@ impl RuntimeCore {
             };
             let (shift_min, shift_max) = match (self.scroll.scrolls.get(&n.id), n.scroll) {
                 (Some(st), Some(sp)) => {
-                    let children = || (i + 1..nodes.len()).take_while(|&j| nodes[j].parent >= Some(i)).filter(|&j| nodes[j].parent == Some(i));
+                    let children = || (i + 1..nodes.len()).take_while(|&j| nodes[j].parent() >= Some(i)).filter(|&j| nodes[j].parent() == Some(i));
                     let max_x = match (n.scroll_axes.x(), st.x.flow) {
                         (false, _) => 0.0_f64,
                         (true, Flow::Ltr) => children().fold(0.0_f64, |m, c| m.max(f64::from(nodes[c].target[2] - n.target[2]))),

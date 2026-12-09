@@ -269,9 +269,9 @@ impl RuntimeCore {
                     let confined = l.host.is_none()
                         || focused.is_some_and(|f| l.own.get(f).copied().unwrap_or(false));
                     let blocked_host = (!confined)
-                        .then(|| l.host.and_then(|h| nodes.get(h).map(|n| n.path.clone())))
+                        .then(|| l.host.and_then(|h| nodes.get(h).map(|n| n.path.to_string())))
                         .flatten();
-                    Some(PressModal { path, blocked_host, confined })
+                    Some(PressModal { path: path.to_string(), blocked_host, confined })
                 }).collect()
             }),
         );
@@ -288,7 +288,7 @@ impl RuntimeCore {
                 self.tree.nodes.get(l.index).is_some_and(|n| n.path == pm.path)
             });
             let in_subtree = |root: usize| {
-                std::iter::successors(Some(i), |&k| self.tree.nodes[k].parent).any(|k| k == root)
+                std::iter::successors(Some(i), |&k| self.tree.nodes[k].parent()).any(|k| k == root)
             };
             if pm.confined {
                 if let Some(l) = layer {
@@ -368,7 +368,7 @@ impl RuntimeCore {
                 };
                 if !allowed || layer_scope.is_some_and(|l| !self.node_inside_layer(i, l)) { break; }
                 if !chain.contains(&i) { chain.push(i); }
-                at = self.tree.nodes[i].parent;
+                at = self.tree.nodes[i].parent();
             }
         }
         if let Some(start) = focused {
@@ -376,7 +376,7 @@ impl RuntimeCore {
             while let Some(i) = at {
                 if !self.allowed(i) || layer_scope.is_some_and(|l| !self.node_inside_layer(i, l)) { break; }
                 if !chain.contains(&i) { chain.push(i); }
-                at = self.tree.nodes[i].parent;
+                at = self.tree.nodes[i].parent();
             }
         }
         // Nothing is focused, or focus rests on the open modal itself (where it lands on open):
@@ -401,7 +401,7 @@ impl RuntimeCore {
             let mut at = focused;
             while let Some(i) = at {
                 shared.push(i);
-                at = self.tree.nodes[i].parent;
+                at = self.tree.nodes[i].parent();
             }
             chain.sort_by_key(|i| shared.iter().position(|s| s == i).map_or(0, |p| p + 1));
         }

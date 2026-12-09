@@ -251,7 +251,7 @@ pub(crate) fn takes_pointer(n: &Node) -> bool {
         || h.gestures.as_ref().is_some_and(|g| g.takes_pointer_gestures())
         || n.input.is_some() || matches!(n.window_drag(), crate::el::WindowDrag::Drag | crate::el::WindowDrag::Resize(_))
         || n.a11y.more.as_ref().is_some_and(|m| m.href.is_some())
-        || roles::takes_pointer(n.role)
+        || roles::takes_pointer(n.role())
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -280,7 +280,7 @@ fn live_str(live: crate::LiveRegion) -> &'static str {
 }
 
 fn effective_live(n: &Node) -> Option<&'static str> {
-    n.a11y.live.or_else(|| roles::default_live(n.role)).map(live_str)
+    n.a11y.live.or_else(|| roles::default_live(n.role())).map(live_str)
 }
 
 fn finite_range(n: &Node) -> Option<[f64; 3]> {

@@ -54,12 +54,12 @@ pub(super) fn mark_focus_dirty(
             let mut cur = Some(f);
             while let Some(a) = cur {
                 moved_at[a] = true;
-                cur = tree.nodes[a].parent;
+                cur = tree.nodes[a].parent();
             }
             // `focus_ring_visible` walks up to the nearest `takes_focus` ancestor, so non-focusable
             // descendants with `focus_fill`, `focus_border`, or `focus_ring` also depend on `f`.
             for j in f + 1..n {
-                if tree.nodes[j].parent.is_none_or(|p| p < f) {
+                if tree.nodes[j].parent().is_none_or(|p| p < f) {
                     break;
                 }
                 if tree.nodes[j].focus.get().is_some_and(|fc| {
@@ -79,7 +79,7 @@ pub(super) fn mark_focus_dirty(
                 let mut cur = Some(a);
                 while let Some(p) = cur {
                     moved_at[p] = true;
-                    cur = tree.nodes[p].parent;
+                    cur = tree.nodes[p].parent();
                 }
                 break;
             }
@@ -205,7 +205,7 @@ pub(super) fn cached_inh_keys(
         inh_keys(p, pcold, is_default).1
     };
     let inh_base = if has_sticky {
-        let band = nodes[i].parent.map_or(
+        let band = nodes[i].parent().map_or(
             [f32::NEG_INFINITY, f32::INFINITY, f32::NEG_INFINITY, f32::INFINITY],
             |pr| {
                 let sf = sticky_frame[pr];
@@ -306,7 +306,7 @@ fn own_key_with(
     let dissolve = has_dissolve && rt.paint.dissolve_scratch.get(i).copied().unwrap_or(false);
     let additive_parent = has_dissolve
         && rt.tree.nodes[i]
-            .parent
+            .parent()
             .is_some_and(|p| rt.paint.dissolve_scratch.get(p).copied().unwrap_or(false));
     let modal = !has_modal || rt.modal_member(i);
     h.write_u8((dissolve as u8) | ((modal as u8) << 1) | ((additive_parent as u8) << 2));
@@ -412,7 +412,7 @@ pub(super) fn static_ok(n: &Node) -> bool {
             && vc.shader.is_none() && vc.mask.is_none()
             && vc.web_image.is_none()
     });
-    let text_cold_ok = n.text.as_ref().and_then(|t| t.cold.get()).is_none_or(|tc| {
+    let text_cold_ok = n.text().and_then(|t| t.cold.get()).is_none_or(|tc| {
         tc.links.is_empty()
             && tc.advance_in.is_none()
             && !tc.pills.iter().any(crate::text::PillChip::has_image)
@@ -597,10 +597,10 @@ impl RuntimeCore {
             }
             if extra != k.shift[i].bounds {
                 k.shift[i].bounds = extra;
-                let mut cur = self.tree.nodes[i].parent;
+                let mut cur = self.tree.nodes[i].parent();
                 while let Some(p) = cur {
                     k.shift[p].bounds = shift::union_bounds(k.shift[p].bounds, extra);
-                    cur = self.tree.nodes[p].parent;
+                    cur = self.tree.nodes[p].parent();
                 }
             }
         }
@@ -757,7 +757,7 @@ pub(in crate::runtime::paint) fn rest_paint_state(
     shrink_map(&mut ps.icon_anim_clocks, 16);
     shrink_map(&mut ps.last_anchor_targets, 16);
     ps.unresolved_anchor_warnings.retain(|(path, _)| {
-        tree.path_ids.get(path).is_some_and(|id| tree.node_index.contains_key(id))
+        tree.path_ids.get(path.as_str()).is_some_and(|id| tree.node_index.contains_key(id))
     });
     while ps.unresolved_anchor_warnings.len() > state::MAX_UNRESOLVED_ANCHOR_WARNINGS {
         let Some(victim) = ps.unresolved_anchor_warnings.iter().next().cloned() else { break };

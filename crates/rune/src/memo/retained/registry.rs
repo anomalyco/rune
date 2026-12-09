@@ -269,7 +269,7 @@ impl RetainedRegistry {
         let mut redacted = false;
         for n in present_nodes {
             non_reusable |= n.has_aspect_or_above_fit();
-            redacted |= n.text.as_ref().is_some_and(|t| t.redacted);
+            redacted |= n.text().is_some_and(|t| t.redacted);
             if non_reusable && redacted {
                 break;
             }

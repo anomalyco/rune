@@ -436,14 +436,14 @@ fn rest_shrinks_motion_and_paint_collections_and_prunes_dead_entries() {
 
     let live_id = rt.tree.nodes[0].id;
     let live_path = rt.tree.nodes[0].path.clone();
-    rt.motion.bloat_for_rest_test(live_id, live_path.clone(), dead_id);
+    rt.motion.bloat_for_rest_test(live_id, live_path.to_string(), dead_id);
     rt.paint.reserve_element_shaders_for_test(512);
     rt.paint.edge_top.reserve(512);
     rt.paint.edge_top.insert(live_id, 12.0);
     rt.paint.edge_top.insert(dead_id, 24.0);
     for k in 0..300 {
         rt.paint.unresolved_anchor_warnings.insert((format!("dead/overlay/{k}"), "missing".to_owned()));
-        rt.paint.unresolved_anchor_warnings.insert((live_path.clone(), format!("k-{k}")));
+        rt.paint.unresolved_anchor_warnings.insert((live_path.to_string(), format!("k-{k}")));
     }
     rt.rest();
 

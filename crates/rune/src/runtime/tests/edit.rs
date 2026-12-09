@@ -127,7 +127,7 @@ fn spans_on_text_input_hold_through_ime_and_undo() {
     // span on `edit.text` shifts automatically to 3..6 in the rendered TextSpec!
     rt.ime(Ime::Preedit("あ".into(), Some((0, 3)), Vec::new()));
     rt.frame(0.0);
-    let spec_spans = &rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some("ed")).unwrap().text.as_ref().unwrap().spans;
+    let spec_spans = &rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some("ed")).unwrap().text().unwrap().spans;
     assert_eq!(spec_spans.len(), 1);
     assert_eq!((spec_spans[0].start, spec_spans[0].end), (3, 6));
 
@@ -137,7 +137,7 @@ fn spans_on_text_input_hold_through_ime_and_undo() {
     rt.key(KeyEvent { key: Key::Command('z'), mods: Mods { cmd: true, ..Mods::default() } });
     rt.frame(0.0);
     assert_eq!(rt.state.edit.text, "let x = 1;");
-    let spec_spans = &rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some("ed")).unwrap().text.as_ref().unwrap().spans;
+    let spec_spans = &rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some("ed")).unwrap().text().unwrap().spans;
     assert_eq!(spec_spans.len(), 1);
     assert_eq!((spec_spans[0].start, spec_spans[0].end), (0, 3));
 }
@@ -219,7 +219,7 @@ fn plain_field_leaves_format_chords_to_the_app() {
     assert!(rt.state.f.marks().is_empty());
     // A field with no formatting lays out as plain text: no spans, blocks or soft breaks.
     let n = rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some("f")).unwrap();
-    let t = n.text.as_ref().unwrap();
+    let t = n.text().unwrap();
     assert!(t.spans.is_empty() && t.cold.blocks.is_empty() && t.cold.soft_breaks.is_empty() && t.cold.strikes.is_empty());
 }
 
@@ -389,7 +389,7 @@ fn strike_on_text_input_survives_spans_and_follows_preedit() {
     rt.frame(0.0);
 
     let strikes_of = |rt: &Runtime<App>, key: &str| {
-        rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some(key)).unwrap().text.as_ref().unwrap().cold.strikes.clone()
+        rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some(key)).unwrap().text().unwrap().cold.strikes.clone()
     };
     let strike_rects = |rt: &Runtime<App>| -> Vec<[f32; 4]> {
         rt.instances.iter()
@@ -472,7 +472,7 @@ fn text_input_paints_color_marks_and_keeps_links_and_selection_on_top() {
     rt.frame(0.0);
 
     let spans_of = |rt: &Runtime<App>, key: &str| {
-        rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some(key)).unwrap().text.as_ref().unwrap().spans.clone()
+        rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some(key)).unwrap().text().unwrap().spans.clone()
     };
 
     // Plain field is unaffected by Mark::Color support.
@@ -752,7 +752,7 @@ second line");
 
     let readout_text = |rt: &Runtime<SelState>| -> String {
         rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some("readout"))
-            .and_then(|n| n.text.as_deref())
+            .and_then(|n| n.text_spec())
             .map(|t| t.content.clone())
             .unwrap()
     };

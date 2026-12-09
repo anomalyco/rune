@@ -200,7 +200,7 @@ impl capture::PointerState {
 
     pub(super) fn drop_hover_key<'a>(&self, node: impl Fn(&str) -> Option<&'a Node>, accepted: bool) -> Option<String> {
         let ((path, _), _) = self.file_drag.hovered.as_ref().filter(|((_, a), _)| *a == accepted)?;
-        Some(node(path).and_then(|n| n.key.clone()).unwrap_or_else(|| path.clone()))
+        Some(node(path).and_then(|n| n.key.as_deref()).unwrap_or(path.as_str()).to_owned())
     }
 
     /// Holds file steps for this frame's build when the tree changed since its last build.
@@ -273,7 +273,7 @@ impl RuntimeCore {
             None
         } else {
             Some(self.drop_target_in_chain(&chain, None, &payload)
-                .map(|t| (self.tree.nodes[t.i].path.clone(), t.accepted())))
+                .map(|t| (self.tree.nodes[t.i].path.to_string(), t.accepted())))
         };
         let within_aimed = self.chain_within_hover_paths(&chain, &payload);
         let id = self.pointer.file_drag.over.as_ref().map(|o| o.id).unwrap_or_else(|| self.pointer.file_drag.alloc_id());
@@ -351,7 +351,7 @@ impl RuntimeCore {
         }
 
         let target = self.drop_target_in_chain(&chain, None, &payload)
-            .map(|t| (self.tree.nodes[t.i].path.clone(), t.accepted()));
+            .map(|t| (self.tree.nodes[t.i].path.to_string(), t.accepted()));
         let same = over.aimed.as_ref() == Some(&target) && within_same;
         let follows = same && (
             (at.is_some() && target.as_ref().is_some_and(|aim| self.drop_move_fn(aim).is_some()))
@@ -472,7 +472,7 @@ impl RuntimeCore {
             if self.allowed(i) && !self.subtree_exiting(i) {
                 chain.push(i);
             }
-            cur = self.tree.nodes[i].parent;
+            cur = self.tree.nodes[i].parent();
         }
         if root < self.tree.nodes.len()
             && self.allowed(root)
@@ -532,7 +532,7 @@ impl RuntimeCore {
         if !self.payload_observes_within(chain, payload) { return Vec::new(); }
         chain.iter().copied()
             .filter(|&i| self.tree.nodes[i].handlers.drop.as_ref().is_some_and(|d| d.on_hover_within.is_some()))
-            .map(|i| self.tree.nodes[i].path.clone())
+            .map(|i| self.tree.nodes[i].path.to_string())
             .collect()
     }
 
@@ -580,14 +580,14 @@ impl RuntimeCore {
         let mut ran = self.notify_file_drag_enter(app, id, payload, meta, tx);
         let chain = self.drop_hit_chain(at);
         let target_info = self.drop_target_in_chain(&chain, Some(app.states_ref()), payload);
-        let target = target_info.as_ref().map(|t| (self.tree.nodes[t.i].path.clone(), t.accepted()));
+        let target = target_info.as_ref().map(|t| (self.tree.nodes[t.i].path.to_string(), t.accepted()));
         let base_feedback = self.evaluate_target_feedback(app.states_ref(), target_info.as_ref(), id, payload.paths_slice(), at, meta);
         let observes_within = self.payload_observes_within(&chain, payload);
         let within: Vec<(String, DropHoverFn)> = if !observes_within {
             Vec::new()
         } else {
             chain.iter().copied()
-                .filter_map(|i| Some((self.tree.nodes[i].path.clone(), self.tree.nodes[i].handlers.drop.as_ref()?.on_hover_within.clone()?)))
+                .filter_map(|i| Some((self.tree.nodes[i].path.to_string(), self.tree.nodes[i].handlers.drop.as_ref()?.on_hover_within.clone()?)))
                 .collect()
         };
         let within_paths: Vec<String> = within.iter().map(|(p, _)| p.clone()).collect();
@@ -660,7 +660,7 @@ impl RuntimeCore {
         let move_op = reported_hover_op(&feedback, meta);
         if (moved || meta_changed) && observes_within && at.is_some() {
             let move_within: Vec<(String, DropMoveFn)> = chain.iter().copied()
-                .filter_map(|i| Some((self.tree.nodes[i].path.clone(), self.tree.nodes[i].handlers.drop.as_ref()?.on_move_within.clone()?)))
+                .filter_map(|i| Some((self.tree.nodes[i].path.to_string(), self.tree.nodes[i].handlers.drop.as_ref()?.on_move_within.clone()?)))
                 .collect();
             for (path, f) in move_within {
                 let Some(p) = self.drop_point(&path, at) else { continue };

@@ -105,17 +105,17 @@ impl CommitState {
             && (live_rows.is_empty() || !live_rows.contains_key(&new_n.id))
             && (motion.flying.is_empty() || !motion.flying.iter().any(|f| f.0 == new_n.id))
             && (tree.aspect_snap.is_empty() || !tree.aspect_snap.contains(&new_n.id))
-            && new_n.text.as_ref().is_none_or(|t| t.reveal < 0.0 || motion.reveal_caught_up(new_n.id, t.display_str(new_n.input.as_deref()).len()))
+            && new_n.text().is_none_or(|t| t.reveal < 0.0 || motion.reveal_caught_up(new_n.id, t.display_str(new_n.input.as_deref()).len()))
     }
 
     fn first_child_snaps_moved(&self, scene: &Scene, nodes: &[Node], i: usize) -> bool {
         let n = &nodes[i];
-        if n.in_row() != RowLayout::Snaps || i == 0 || n.parent != Some(i - 1) || n.has_live_rect() {
+        if n.in_row() != RowLayout::Snaps || i == 0 || n.parent() != Some(i - 1) || n.has_live_rect() {
             return false;
         }
         let mut sr = n.local;
         if !self.virtuals.is_empty()
-            && let Some(v) = self.virtuals.get(&nodes[i - 1].path)
+            && let Some(v) = self.virtuals.get(nodes[i - 1].path.as_str())
             && v.uses_growth_rows()
         {
             sr.y -= v.taffy_before();
@@ -148,25 +148,25 @@ impl CommitState {
             let (r_new, r_old) = (&nodes[span.new_start], &tree.nodes[span.old_start]);
             if !scene.contains(r_new.id) || matches!(scene.phase(r_new.id), Some(PresencePhase::Exiting { .. })) { continue; }
             let mut scene_rect = r_new.local;
-            if !self.virtuals.is_empty() && let Some(v) = r_new.parent.and_then(|p| self.virtuals.get(&nodes[p].path)) && v.uses_growth_rows() { scene_rect.y -= v.taffy_before(); }
+            if !self.virtuals.is_empty() && let Some(v) = r_new.parent().and_then(|p| self.virtuals.get(nodes[p].path.as_str())) && v.uses_growth_rows() { scene_rect.y -= v.taffy_before(); }
             let parent_top_clean = r_new.in_row() != RowLayout::Snaps
-                || r_new.parent.is_none_or(|p| {
+                || r_new.parent().is_none_or(|p| {
                     nodes.get(p + 1).is_none_or(|first_sib| {
                         first_sib.has_live_rect() || {
                             let mut sr = first_sib.local;
-                            if !self.virtuals.is_empty() && let Some(v) = self.virtuals.get(&nodes[p].path) && v.uses_growth_rows() { sr.y -= v.taffy_before(); }
+                            if !self.virtuals.is_empty() && let Some(v) = self.virtuals.get(nodes[p].path.as_str()) && v.uses_growth_rows() { sr.y -= v.taffy_before(); }
                             scene.get(first_sib.id, prop::FRAME) == Some(sr)
                         }
                     })
                 });
             let root_clean = Self::node_clean_for_apply(tree, scene, motion, live_rows, r_new, r_old, any_animating)
                 && parent_top_clean
-                && r_new.parent.map(|p| nodes[p].id) == r_old.parent.map(|p| tree.nodes[p].id)
-                && (self.virtuals.is_empty() || !self.virtuals.contains_key(&r_new.path))
+                && r_new.parent().map(|p| nodes[p].id) == r_old.parent().map(|p| tree.nodes[p].id)
+                && (self.virtuals.is_empty() || !self.virtuals.contains_key(r_new.path.as_str()))
                 && scene.is_resting_at(r_new.id, scene_rect)
                 && (motion.stacks.is_empty() || reorder_jump(span.new_start) == 0.0)
                 && (self.virtuals.is_empty()
-                    || !r_new.parent.and_then(|p| self.virtuals.get(&nodes[p].path)).is_some_and(crate::el::virtual_list::VirtualList::replaced_view));
+                    || !r_new.parent().and_then(|p| self.virtuals.get(nodes[p].path.as_str())).is_some_and(crate::el::virtual_list::VirtualList::replaced_view));
             // While any matched flight is active, avoid skipping ancestors of a flying node so
             // `slid[parent] -> slid[child]` propagation in `apply` stays intact.
             if has_flights {
@@ -214,7 +214,7 @@ pub(in crate::runtime) struct MemoFlattenCtx<'a> {
     pub(in crate::runtime) pending: Vec<PendingFlat>,
     pub(in crate::runtime) reused: Vec<ReusedSpan>,
     pub(in crate::runtime) taken_paths: Vec<(u32, u32)>,
-    pub(in crate::runtime) path_ids: &'a mut HashMap<String, NodeId>,
+    pub(in crate::runtime) path_ids: &'a mut HashMap<types::NodePath, NodeId>,
     pub(in crate::runtime) next_id: &'a mut u64,
     /// What text, icons and text fields without their own colour draw in (`Cx::foreground`).
     pub(in crate::runtime) foreground: Option<Color>,
@@ -359,7 +359,7 @@ fn reuse_flattened_slice(
                 n.set_scale_track(false);
                 n.set_group_fade(false);
                 n.set_virtual_mount(if k == 0 { el.flags.has(crate::el::ElFlags::VIRTUAL_MOUNT) } else { false });
-                n.parent = if k == 0 { parent } else { n.parent.map(|p| new_start + (p - flat.start)) };
+                n.set_parent(if k == 0 { parent } else { n.parent().map(|p| new_start + (p - flat.start)) });
                 n.target = [0.0; 4];
                 n.local = MRect::ZERO;
                 n.inset = [0.0; 4];
@@ -386,22 +386,25 @@ fn reuse_flattened_slice(
                 s.push_str(tail);
                 s
             };
-            if ctx.path_ids.get(&path).is_some_and(|id| taffy.is_used_this_commit(id.0)) {
+            if ctx.path_ids.get(path.as_str()).is_some_and(|id| taffy.is_used_this_commit(id.0)) {
                 return None;
             }
             rebased.push(path);
         }
+        let mut new_paths = Vec::with_capacity(flat.len);
         let mut new_ids = Vec::with_capacity(flat.len);
-        for path in &rebased {
-            let id = match ctx.path_ids.get(path.as_str()) {
-                Some(&id) => id,
+        for path in rebased {
+            let (shared, id) = match ctx.path_ids.get_key_value(path.as_str()) {
+                Some((existing, &id)) => (existing.clone(), id),
                 None => {
+                    let shared = types::NodePath::from(path);
                     let id = NodeId(*ctx.next_id);
                     *ctx.next_id += 1;
-                    ctx.path_ids.insert(path.clone(), id);
-                    id
+                    ctx.path_ids.insert(shared.clone(), id);
+                    (shared, id)
                 }
             };
+            new_paths.push(shared);
             new_ids.push(id);
         }
         taffy.rekey_and_reuse_batch(
@@ -411,7 +414,7 @@ fn reuse_flattened_slice(
                 .enumerate()
                 .map(|(k, (old, new_id))| (old.id.0, new_id.0, old.taffy, (new_start + k) as u32)),
         );
-        for (k, ((old, path), id)) in old_slice.iter().zip(rebased).zip(new_ids).enumerate() {
+        for (k, ((old, path), id)) in old_slice.iter().zip(new_paths).zip(new_ids).enumerate() {
             nodes.push(clone_reused_node(old, k, new_start, flat.start, parent, el, id, Some(path)));
         }
     }
@@ -440,10 +443,10 @@ fn clone_reused_node(
     parent: Option<usize>,
     el: &El,
     id: NodeId,
-    path: Option<String>,
+    path: Option<types::NodePath>,
 ) -> Node {
-    let keep_live = old.text.as_ref().is_some_and(|t| t.cold.live.is_some());
-    let keep_paragraphs = path.is_none() && matches!(old.text_layout, Some(crate::text::TextLayout::Paragraphs(_)));
+    let keep_live = old.text().is_some_and(|t| t.cold.live.is_some());
+    let keep_paragraphs = path.is_none() && matches!(old.text_layout(), Some(crate::text::TextLayout::Paragraphs(_)));
     let mut n = old.clone();
     n.id = id;
     if let Some(path) = path {
@@ -451,7 +454,7 @@ fn clone_reused_node(
     }
     if !keep_live {
         if !keep_paragraphs {
-            n.text_layout = None;
+            n.set_text_layout(None);
         }
         n.set_elided(None);
         n.clear_tabular_layout();
@@ -463,7 +466,7 @@ fn clone_reused_node(
     n.set_scale_track(false);
     n.set_group_fade(false);
     n.set_virtual_mount(if k == 0 { el.flags.has(crate::el::ElFlags::VIRTUAL_MOUNT) } else { false });
-    n.parent = if k == 0 { parent } else { old.parent.map(|p| new_start + (p - flat_start)) };
+    n.set_parent(if k == 0 { parent } else { old.parent().map(|p| new_start + (p - flat_start)) });
     n.target = [0.0; 4];
     n.local = MRect::ZERO;
     n.inset = [0.0; 4];
@@ -530,13 +533,13 @@ pub(in crate::runtime) fn restore_moved_nodes(
                 continue;
             }
             let n = &mut nodes[span.new_start + k];
-            n.parent = stub.parent;
+            n.parent_idx = stub.parent_idx;
             n.target = stub.target;
             n.local = stub.local;
             n.inset = stub.inset;
             n.set_scale_track(stub.scale_track());
             n.set_group_fade(stub.group_fade());
-            n.text_layout = None;
+            n.set_text_layout(None);
             n.set_elided(None);
             n.clear_run_layout();
             n.clear_tabular_layout();

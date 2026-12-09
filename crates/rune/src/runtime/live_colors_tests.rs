@@ -44,7 +44,7 @@ fn runtime(smooth: bool) -> Runtime<State> {
 
 fn paint(rt: &Runtime<State>, key: &str) -> crate::motion_gate::check::paint::Paint {
     let n = rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some(key)).unwrap();
-    rt.paints().remove(&(n.path.clone(), false)).unwrap()
+    rt.paints().remove(&(n.path.to_string(), false)).unwrap()
 }
 
 const RED: Color = Color { r: 1.0, g: 0.0, b: 0.0, a: 1.0 };

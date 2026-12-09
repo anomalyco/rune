@@ -489,7 +489,7 @@ fn on_any_press_is_passive_tracks_has_any_press_flag_and_supports_live_only() {
     assert_eq!(rt.cursor(), Cursor::Pointer, "element underneath still receives hover and press_cursor");
 
     let node = rt.core().node("root/passive-cover").unwrap();
-    assert_ne!(node.role, "button");
+    assert_ne!(node.role(), "button");
     assert!(!crate::runtime::web_a11y::takes_pointer(node));
 
     // Clicking empty space fires live_only observer without rebuilding view.

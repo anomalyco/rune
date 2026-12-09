@@ -30,7 +30,7 @@ fn font_name_of(font: &parley::FontData) -> String {
 
 fn single_layout<'a, S: 'static>(rt: &'a Runtime<S>, key: &str) -> &'a parley::Layout<crate::text::Ink> {
     let n = rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some(key)).expect("node by key");
-    n.text_layout.as_ref().expect("text layout").single().expect("single layout")
+    n.text_layout().expect("text layout").single().expect("single layout")
 }
 
 fn families_in(layout: &parley::Layout<crate::text::Ink>, range: Range<usize>) -> Vec<String> {
@@ -174,14 +174,14 @@ fn span_styles_survive_text_case_isolate_truncate_and_by_line() {
 
     // Isolate inserts 3-byte LRI before `world`, shifting `world` from 6..11 to 9..14.
     let iso_node = rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some("isolated")).unwrap();
-    let iso_content = &iso_node.text.as_ref().unwrap().content;
+    let iso_content = &iso_node.text().unwrap().content;
     let world_s = iso_content.find("world").unwrap();
-    let iso_layout = iso_node.text_layout.as_ref().unwrap().single().unwrap();
+    let iso_layout = iso_node.text_layout().unwrap().single().unwrap();
     assert_eq!(families_in(iso_layout, world_s..world_s + 5), vec!["IBM Plex Mono"]);
 
     // Multi-line `by_line` preserves span_family on line 0 and `zero` on line 1.
     let lines_node = rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some("lines")).unwrap();
-    let crate::text::TextLayout::Paragraphs(paras) = lines_node.text_layout.as_ref().unwrap() else {
+    let crate::text::TextLayout::Paragraphs(paras) = lines_node.text_layout().unwrap() else {
         panic!("expected Paragraphs layout for by_line");
     };
     assert_eq!(paras.paragraphs.len(), 2);
@@ -324,7 +324,7 @@ fn span_baseline_offset_remaps_through_case_isolate_elision_by_line_and_secure()
 
     // 1. Subscript + superscript in one element, preserving UTF-8 copy text.
     let chem_node = rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some("chem")).unwrap();
-    let chem_spec = chem_node.text.as_ref().unwrap();
+    let chem_spec = chem_node.text().unwrap();
     assert_eq!(
         chem_spec.extract_slice(0, chem_spec.content.len() as u32, crate::el::Extract::COPY).as_deref(),
         Some("H2O x2"),
@@ -351,7 +351,7 @@ fn span_baseline_offset_remaps_through_case_isolate_elision_by_line_and_secure()
 
     // 5. Multi-line `by_line` preserves both shifts.
     let lines_node = rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some("lines")).unwrap();
-    let crate::text::TextLayout::Paragraphs(paras) = lines_node.text_layout.as_ref().unwrap() else {
+    let crate::text::TextLayout::Paragraphs(paras) = lines_node.text_layout().unwrap() else {
         panic!("expected Paragraphs layout");
     };
     let l0 = glyph_baselines(&paras.paragraphs[0].layout);
@@ -361,7 +361,7 @@ fn span_baseline_offset_remaps_through_case_isolate_elision_by_line_and_secure()
 
     // 6. Masked `secure` label clears `span_styles` on conceal.
     let sec_node = rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some("sec")).unwrap();
-    assert!(sec_node.text.as_ref().unwrap().cold.span_styles.is_empty());
+    assert!(sec_node.text().unwrap().cold.span_styles.is_empty());
 
     // 7. Incompatible with `live_text` (byte-indexed override disables live_text).
     let mut rt_live = Runtime::new(
@@ -372,7 +372,7 @@ fn span_baseline_offset_remaps_through_case_isolate_elision_by_line_and_secure()
     );
     rt_live.frame(0.0);
     let l_node = rt_live.tree.nodes.iter().find(|n| n.key.as_deref() == Some("l")).unwrap();
-    assert!(l_node.text.as_ref().unwrap().cold.live.is_none());
+    assert!(l_node.text().unwrap().cold.live.is_none());
 }
 
 #[test]

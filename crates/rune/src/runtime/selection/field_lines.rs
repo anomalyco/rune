@@ -49,7 +49,7 @@ impl RuntimeCore {
         let i = self.live_named(None, key)?;
         let n = &self.tree.nodes[i];
         if n.is_secure() { return None; }
-        let (inp, spec, laid) = (n.input.as_deref()?, n.text.as_deref()?, n.text_layout.as_ref()?);
+        let (inp, spec, laid) = (n.input.as_deref()?, n.text_spec()?, n.text_layout()?);
         let e = &inp.edit;
         // The drawn text's own map: concealed ranges, replacement pills and any IME preedit sit
         // between the model bytes the caller passes and the visual lines the layout holds.
@@ -124,13 +124,13 @@ impl RuntimeCore {
         if self.subtree_exiting(i) || self.subtree_unmounted(i) {
             return None;
         }
-        if std::iter::successors(Some(i), |&p| self.tree.nodes[p].parent)
+        if std::iter::successors(Some(i), |&p| self.tree.nodes[p].parent())
             .any(|k| self.tree.nodes[k].is_secure())
         {
             return None;
         }
         let n = &self.tree.nodes[i];
-        let (inp, spec) = (n.input.as_deref()?, n.text.as_deref()?);
+        let (inp, spec) = (n.input.as_deref()?, n.text_spec()?);
         if live.is_some_and(crate::edit::TextEdit::is_secure) {
             return None;
         }
@@ -139,11 +139,11 @@ impl RuntimeCore {
             let (line, total) = crate::el::TextGeometryLine::visual_line(g, spec.display_str(Some(inp)), caret, affinity)?;
             crate::el::InputVisualSource::Computed(line, total)
         } else {
-            crate::el::InputVisualSource::Layout(n.text_layout.clone()?)
+            crate::el::InputVisualSource::Layout(n.text_layout().cloned()?)
         };
         Some(crate::el::InputVisualSnapshot {
-            path: n.path.clone(),
-            key: n.key.clone(),
+            path: n.path.to_string(),
+            key: n.key.as_deref().map(str::to_owned),
             source,
             caret,
             affinity,
@@ -304,7 +304,7 @@ impl RuntimeCore {
         if n.is_secure() {
             return None;
         }
-        let (inp, spec) = (n.input.as_deref()?, n.text.as_deref()?);
+        let (inp, spec) = (n.input.as_deref()?, n.text_spec()?);
         if !inp.edit.focused || inp.edit.is_secure() {
             return None;
         }
@@ -321,7 +321,7 @@ impl RuntimeCore {
             let runs = crate::a11y::text::runs::geometry_lines(g, content, [rect[0], rect[1]], z);
             return Some(runs.into_iter().map(|r| field_line_from_run(r, zoom)).collect());
         }
-        let laid = n.text_layout.as_ref()?;
+        let laid = n.text_layout()?;
         let flow = laid.view();
         let s = self.env.scale;
         let [mut ox, oy] = links::origin(n, spec, flow, rect, s, z);

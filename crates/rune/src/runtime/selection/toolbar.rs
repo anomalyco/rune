@@ -30,7 +30,7 @@ impl El {
 impl RuntimeCore {
     /// What a press on node `i` leaves as it is, from it and its ancestors.
     fn on_press_keeps(&self, i: usize) -> OnPress {
-        std::iter::successors(Some(i), |&p| self.tree.nodes[p].parent)
+        std::iter::successors(Some(i), |&p| self.tree.nodes[p].parent())
             .take_while(|&p| self.allowed(p))
             .map(|p| self.tree.nodes[p].focus.preserve_on_press)
             .fold(OnPress::default(), |a, b| OnPress { focus: a.focus || b.focus, selection: a.selection || b.selection })
@@ -51,7 +51,7 @@ impl RuntimeCore {
     /// from the nearest [`El::trailing_space_on_double_click`] on `i` or its ancestors (`true`
     /// when unset).
     pub(in crate::runtime) fn trailing_space_on_double_click_for(&self, i: usize) -> bool {
-        std::iter::successors(Some(i), |&p| self.tree.nodes[p].parent)
+        std::iter::successors(Some(i), |&p| self.tree.nodes[p].parent())
             .find_map(|p| self.tree.nodes[p].cold.trailing_space_on_double_click)
             .unwrap_or(true)
     }
@@ -64,10 +64,10 @@ impl RuntimeCore {
         let nodes = &self.tree.nodes;
         for li in (0..nodes.len()).rev() {
             let n = &nodes[li];
-            let is_item = n.role == "listitem"
-                || (n.role == "checkbox"
+            let is_item = n.role() == "listitem"
+                || (n.role() == "checkbox"
                     && !n.has_primary_handler()
-                    && n.parent.is_some_and(|p| nodes[p].role == "list"));
+                    && n.parent().is_some_and(|p| nodes[p].role() == "list"));
             if !is_item || !self.allowed(li) || self.subtree_exiting(li) {
                 continue;
             }
@@ -78,8 +78,8 @@ impl RuntimeCore {
             }
             let marker = li + 1;
             if marker >= nodes.len()
-                || nodes[marker].parent != Some(li)
-                || !(nodes[marker].a11y.hidden || nodes[marker].role == "list-marker")
+                || nodes[marker].parent() != Some(li)
+                || !(nodes[marker].a11y.hidden || nodes[marker].role() == "list-marker")
             {
                 continue;
             }
@@ -122,13 +122,13 @@ impl RuntimeCore {
         match holder {
             // Keep the anchor; the focus follows the pointer from here.
             Some(h) if clicks == 1 && self.edit.selectable.shift => {
-                self.select_step(phase::Event::Extend { focus: at, far: (h != i_end).then(|| phase::Far::new(path, content)) });
+                self.select_step(phase::Event::Extend { focus: at, far: (h != i_end).then(|| phase::Far::new(path.to_string(), content)) });
             }
             // A first press on an inline link or an element with `El::click_slop` stays armed
             // until pointer motion crosses its drag slop, so trembling clicks still activate while
             // drags start text selection from the original press point.
             _ if clicks == 1 && (on_link || wait_slop) => {
-                self.select_step(phase::Event::Arm { path, content, at, wait_slop: true });
+                self.select_step(phase::Event::Arm { path: path.to_string(), content, at, wait_slop: true });
             }
             _ => {
                 let unit = match clicks { 1 => Unit::Char, 2 => Unit::Word, _ => Unit::Paragraph };
@@ -138,7 +138,7 @@ impl RuntimeCore {
                 } else {
                     origin
                 };
-                self.select_step(phase::Event::Press { path, content, unit, origin });
+                self.select_step(phase::Event::Press { path: path.to_string(), content, unit, origin });
             }
         }
     }
@@ -158,11 +158,11 @@ impl RuntimeCore {
             Some(h) if clicks == 1 && self.edit.selectable.shift => {
                 self.select_step(phase::Event::Extend {
                     focus: 0,
-                    far: (h != i_end).then(|| phase::Far::new(path, content)),
+                    far: (h != i_end).then(|| phase::Far::new(path.to_string(), content)),
                 });
             }
             _ if clicks == 1 => {
-                self.select_step(phase::Event::Arm { path, content, at: 0, wait_slop: false });
+                self.select_step(phase::Event::Arm { path: path.to_string(), content, at: 0, wait_slop: false });
             }
             _ => {
                 let unit = if clicks == 2 { Unit::Word } else { Unit::Paragraph };
@@ -172,7 +172,7 @@ impl RuntimeCore {
                 } else {
                     origin
                 };
-                self.select_step(phase::Event::Press { path, content, unit, origin });
+                self.select_step(phase::Event::Press { path: path.to_string(), content, unit, origin });
             }
         }
     }

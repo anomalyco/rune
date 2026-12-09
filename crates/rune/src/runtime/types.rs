@@ -2,9 +2,11 @@
 use super::*;
 
 mod flags;
+mod node_pack;
 mod tree_state;
 
 pub(crate) use flags::NodeFlags;
+pub(crate) use node_pack::{NodePath, NodeText, ParentIdx};
 pub(crate) use tree_state::TreeState;
 
 /// A node's place under a growth stack's row. The row's height carries vertical motion there.
@@ -37,9 +39,11 @@ pub(in crate::runtime) struct LivePlaceholder {
 }
 
 /// Rarely set per-node metadata, motion overrides, accessibility, live bindings and container
-/// specs, kept behind `Cold<NodeCold>` so `Node` fits in 256 bytes (four cache lines).
+/// specs, kept behind `Cold<NodeCold>` so `Node` fits in 192 bytes (three cache lines).
 #[derive(Clone)]
 pub(crate) struct NodeCold {
+    /// Non-canonical role name read when `Node::role_tag == RoleTag::CUSTOM`.
+    pub(super) custom_role: Option<&'static str>,
     /// Where `text_layout` cut the text for `El::truncate` and its kin.
     pub(crate) elided: Option<Elision>,
     pub(crate) input: Option<Box<InputSpec>>,
@@ -130,6 +134,7 @@ pub(crate) struct NodeCold {
 
 impl crate::cold::Empty for NodeCold {
     const EMPTY: &'static Self = &NodeCold {
+        custom_role: None,
         elided: None,
         input: None,
         focus: crate::cold::Cold::NONE,
@@ -190,12 +195,10 @@ impl crate::cold::Empty for NodeCold {
 #[derive(Clone)]
 pub(crate) struct Node {
     pub id: NodeId,
-    pub path: String,
-    pub key: Option<String>,
-    pub role: &'static str,
-    pub parent: Option<usize>,
-    pub text: Option<crate::cold::SharedBox<TextSpec>>,
-    pub text_layout: Option<crate::text::TextLayout>,
+    pub path: NodePath,
+    pub key: Option<Box<str>>,
+    /// Boxed text spec, shaped layout and text epoch (allocated only on text nodes).
+    pub(super) text_node: Option<Box<NodeText>>,
     pub(crate) handlers: crate::cold::Cold<crate::el::Handlers>,
     pub(super) cold: crate::cold::Cold<NodeCold>,
     pub vis: Visual,
@@ -203,9 +206,6 @@ pub(crate) struct Node {
     /// anchor). Kept inline (not in `vis` or `cold`) because shells often set
     /// `hover_motion_within` on the root view, so every descendant inherits the shared `Rc`.
     pub(super) hover_within: Option<Rc<(Anim, Anim)>>,
-    /// The [`crate::text::TextSystem::text_epoch`] that built `text_layout` (and `tabular_layout`).
-    /// Retained layouts from an older epoch are re-shaped on relayout/reuse and repaint in `PaintKeep`.
-    pub(super) text_epoch: u64,
     /// Layout target in root space: x0, y0, x1, y1 in points.
     pub target: [f32; 4],
     /// Layout target in parent space.
@@ -220,6 +220,10 @@ pub(crate) struct Node {
     pub(super) epoch: u32,
     /// Bit-packed booleans and tiny enums (`NodeFlags`).
     pub(super) flags: NodeFlags,
+    /// Compact 4-byte optional parent index into `TreeState::nodes`.
+    pub(super) parent_idx: ParentIdx,
+    /// Compact 1-byte accessible role tag (`RoleTag::CUSTOM` reads `NodeCold::custom_role`).
+    pub(super) role_tag: crate::el::RoleTag,
     pub(crate) vis_flags: crate::el::VisualFlags,
     /// Inside an `El::inert` subtree (this element or an ancestor).
     pub(crate) inert: bool,
@@ -230,10 +234,12 @@ pub(crate) struct Node {
     pub(crate) flow: crate::el::Flow,
 }
 
-// Keep `Node` pinned at four 64-byte cache lines on 64-bit (zero padding bytes) since every
-// window holds two ping-pong `Vec<Node>` buffers (`nodes` and `spare_nodes`).
+// Keep `Node` packed within three 64-byte cache lines on 64-bit since every window holds two
+// ping-pong `Vec<Node>` buffers (`nodes` and `spare_nodes`).
 #[cfg(target_pointer_width = "64")]
-const _: () = assert!(std::mem::size_of::<Node>() == 256);
+const _: () = assert!(std::mem::size_of::<Node>() <= 192);
+#[cfg(target_pointer_width = "64")]
+const _: () = assert!(std::mem::size_of::<Node>() == 192);
 
 impl std::ops::Deref for Node {
     type Target = NodeCold;
@@ -402,17 +408,13 @@ impl Node {
     pub(super) fn moved_stub(old: &Self) -> Self {
         Node {
             id: old.id,
-            path: String::new(),
+            path: NodePath::empty(),
             key: None,
-            role: "group",
-            parent: old.parent,
-            text: None,
-            text_layout: None,
+            text_node: None,
             handlers: Default::default(),
             cold: Default::default(),
             vis: Visual::default(),
             hover_within: None,
-            text_epoch: 0,
             target: old.target,
             local: old.local,
             inset: old.inset,
@@ -420,6 +422,8 @@ impl Node {
             taffy: old.taffy,
             epoch: 0,
             flags: NodeFlags::moved_stub(old.flags),
+            parent_idx: old.parent_idx,
+            role_tag: crate::el::RoleTag::GROUP,
             vis_flags: crate::el::VisualFlags::default(),
             inert: false,
             selection_off: old.selection_off,
@@ -448,10 +452,7 @@ impl Node {
         self.epoch
     }
 
-    #[inline]
-    pub(crate) fn text_epoch(&self) -> u64 {
-        self.text_epoch
-    }
+
 
     #[inline]
     pub(crate) fn has_live_range(&self) -> bool {
@@ -493,7 +494,7 @@ impl Node {
     /// Whether its text is a secret: marked secure, redacted, or a secure field.
     pub(crate) fn is_secure(&self) -> bool {
         self.cold.get().is_some_and(|c| c.a11y.secure)
-            || self.text.as_ref().is_some_and(|t| t.redacted)
+            || self.text().is_some_and(|t| t.redacted)
             || self.input.as_ref().is_some_and(|i| i.edit.is_secure())
     }
     /// Whether a press, hover or drag can go to this node itself.

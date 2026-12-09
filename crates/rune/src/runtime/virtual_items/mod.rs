@@ -355,7 +355,7 @@ impl VirtualItemsState {
     pub(in crate::runtime) fn plan_remounts(
         &mut self,
         nodes: &[Node],
-        path_ids: &HashMap<String, rune_motion::NodeId>,
+        path_ids: &HashMap<crate::runtime::types::NodePath, rune_motion::NodeId>,
         node_index: &crate::runtime::NodeIndex,
         focused_path: Option<&str>,
         key_warnings: &mut Option<Vec<String>>,
@@ -367,26 +367,26 @@ impl VirtualItemsState {
             if !include(path) {
                 continue;
             }
-            let container_id = path_ids[path];
+            let container_id = path_ids[path.as_str()];
             let old_idx = node_index[&container_id];
             let mut subtree_end = old_idx + 1;
             while subtree_end < nodes.len()
-                && nodes[subtree_end].parent.is_some_and(|p| p >= old_idx)
+                && nodes[subtree_end].parent().is_some_and(|p| p >= old_idx)
             {
                 subtree_end += 1;
             }
             let mut mounted_items = HashMap::default();
             let mut cur = old_idx + 1;
             while cur < subtree_end {
-                debug_assert_eq!(nodes[cur].parent, Some(old_idx));
+                debug_assert_eq!(nodes[cur].parent(), Some(old_idx));
                 let mut item_end = cur + 1;
                 while item_end < subtree_end
-                    && nodes[item_end].parent.is_some_and(|p| p >= cur)
+                    && nodes[item_end].parent().is_some_and(|p| p >= cur)
                 {
                     item_end += 1;
                 }
                 if let Some(k) = &nodes[cur].key {
-                    mounted_items.insert(k.clone(), (cur, item_end));
+                    mounted_items.insert(k.to_string(), (cur, item_end));
                 }
                 cur = item_end;
             }
@@ -441,9 +441,9 @@ impl VirtualItemsState {
             };
             if let Some(mut i) = focused_idx {
                 let mut found = None;
-                while let Some(p) = nodes[i].parent {
+                while let Some(p) = nodes[i].parent() {
                     if nodes[p].path == *path {
-                        found = nodes[i].key.clone();
+                        found = nodes[i].key.as_deref().map(str::to_owned);
                         break;
                     }
                     i = p;

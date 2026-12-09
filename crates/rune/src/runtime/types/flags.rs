@@ -1,7 +1,7 @@
 //! Bit-packed boolean and small-enum flags on [`super::Node`].
 //!
-//! Packs 22 single-byte fields into one `u32` (28 of 32 bits used) so `Node` stays at 256 bytes
-//! (four 64-byte cache lines, zero padding bytes) without extra heap indirection.
+//! Packs 22 single-byte fields into one `u32` (30 of 32 bits used) so `Node` stays packed in
+//! 192 bytes (three 64-byte cache lines) without extra heap indirection.
 
 use super::RowLayout;
 use crate::el::{Pin, WindowDrag};

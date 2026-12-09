@@ -39,7 +39,7 @@ impl capture::PointerState {
         let shown = self.hover_delays.forget(&n.path);
         let heard = if n.handlers.hover_delay == [0.0; 2] { inside } else { shown };
         let Some(f) = n.handlers.on_hover_change.clone().filter(|_| heard) else { return false };
-        self.push_hover_gone(n.path.clone(), f);
+        self.push_hover_gone(n.path.to_string(), f);
         true
     }
 
@@ -154,7 +154,7 @@ impl RuntimeCore {
     fn apply_hover_hit(&mut self, mut top: Option<usize>, held: bool) {
         if held { top = self.pointer.hover_hit.as_deref().and_then(|p| self.hover_live(p)); }
         if top.map(|i| self.tree.nodes[i].path.as_str()) == self.pointer.hover_hit.as_deref() { return; }
-        self.pointer.hover_hit = top.map(|i| self.tree.nodes[i].path.clone());
+        self.pointer.hover_hit = top.map(|i| self.tree.nodes[i].path.to_string());
     }
 
     /// Queue `on_hover_change` for elements the pointer entered or left.
@@ -184,16 +184,16 @@ impl RuntimeCore {
         // What's hovered stays; one that left the tree or turned inert lets go now.
         if held { hovered = self.pointer.hovered.as_deref().and_then(|p| self.hover_live(p)); }
         if hovered.map(|i| self.tree.nodes[i].path.as_str()) == self.pointer.hovered.as_deref() { return; }
-        self.pointer.hovered = hovered.map(|i| self.tree.nodes[i].path.clone());
+        self.pointer.hovered = hovered.map(|i| self.tree.nodes[i].path.to_string());
         self.pointer.hover_dirty = true;
         if let Some(i) = hovered && self.tree.nodes[i].handlers.get().is_some_and(|h| h.on_hover.is_some()) {
-            self.frame.queue.push(Action::Hover(self.tree.nodes[i].path.clone()));
+            self.frame.queue.push(Action::Hover(self.tree.nodes[i].path.to_string()));
         }
         // A row never takes focus from a text field (a search field above its results).
         let row = hovered.and_then(|i| self.highlight_row(i)).filter(|_| self.focused_input().is_none());
         match row {
             Some(i) if self.kbd.focus.path() != Some(&self.tree.nodes[i].path) || !self.kbd.focus.hovered() =>
-                self.frame.queue.push(Action::HoverFocus(Some(self.tree.nodes[i].path.clone()))),
+                self.frame.queue.push(Action::HoverFocus(Some(self.tree.nodes[i].path.to_string()))),
             None if self.kbd.focus.hovered() => self.frame.queue.push(Action::HoverFocus(None)),
             _ => {}
         }
@@ -224,7 +224,7 @@ impl RuntimeCore {
                     && self.node_holds(i, top)
                     && !has(&w.inside, &n.path)
                 {
-                    let already = self.pointer.hover_within.contains(&n.path);
+                    let already = self.pointer.hover_within.iter().any(|p| p == &n.path);
                     if !self.capture_allows_within(i, captured, already) { continue; }
                     if !already { w.entering.push(i); }
                     w.inside.push(i);
@@ -254,7 +254,7 @@ impl RuntimeCore {
         }
         // Held, the pointer stays inside what it was until that leaves the tree or turns inert.
         let inside: Vec<String> = if held { self.pointer.hover_within.iter().filter(|p| self.hover_live(p).is_some()).cloned().collect() }
-            else { inside.iter().map(|&i| self.tree.nodes[i].path.clone()).collect() };
+            else { inside.iter().map(|&i| self.tree.nodes[i].path.to_string()).collect() };
         // An element on its way out keeps its delays: only a shown hover hears its leave.
         let delayed = |this: &Self, path: &str| this.tree.find_path(path, |_| true).map(|i| this.tree.nodes[i].handlers.hover_delay).filter(|d| *d != [0.0; 2]);
         for path in &self.pointer.hover_within {
@@ -287,7 +287,7 @@ impl RuntimeCore {
         let mut add_chain = |mut cur: Option<usize>| {
             while let Some(k) = cur {
                 if k < n_nodes && !paint_seen[k] { out.push(k as u32); }
-                cur = self.tree.nodes.get(k).and_then(|n| n.parent);
+                cur = self.tree.nodes.get(k).and_then(|n| n.parent());
             }
         };
         add_chain(top);
@@ -391,7 +391,7 @@ impl RuntimeCore {
                 if self.node_disabled(i) { return None; }
                 let n = &self.tree.nodes[i];
                 if n.id != cur.node_id { return None; }
-                let cold = n.text.as_deref()?.cold.get()?;
+                let cold = n.text_spec()?.cold.get()?;
                 let handler = cold.on_link_hover.clone()?;
                 let link = cold.links.get(cur.link_index)?;
                 (link.id == cur.link_id).then_some((i, cur.link_index, link.id.clone(), handler, None))
@@ -401,11 +401,11 @@ impl RuntimeCore {
                 let path = self.pointer.hovered.as_deref()?;
                 let i = self.live_index(path)?;
                 if !self.allowed(i) || self.node_disabled(i) { return None; }
-                let cold = self.tree.nodes[i].text.as_deref()?.cold.get()?;
+                let cold = self.tree.nodes[i].text_spec()?.cold.get()?;
                 let handler = cold.on_link_hover.clone()?;
                 if cold.links.is_empty() { return None; }
                 let k = self.link_at(i, x, y).filter(|&k| self.capture_allows_link(path, k))?;
-                let id = self.tree.nodes[i].text.as_deref()?.cold.links.get(k)?.id.clone();
+                let id = self.tree.nodes[i].text_spec()?.cold.links.get(k)?.id.clone();
                 Some((i, k, id, handler, Some((x, y))))
             })
         };
@@ -437,15 +437,15 @@ impl RuntimeCore {
         if let Some((i, k, id, handler, at)) = next {
             let (new_path, new_node_id) = (self.tree.nodes[i].path.clone(), self.tree.nodes[i].id);
             let rect = self.link_drawn_rect(i, k, at);
-            self.frame.queue.push(Action::LinkHover(new_path.clone(), Some(id.clone()), rect, pressing));
-            self.pointer.link_hover = Some(Box::new(capture::HoveredLink { path: new_path, node_id: new_node_id, link_index: k, link_id: id, handler }));
+            self.frame.queue.push(Action::LinkHover(new_path.to_string(), Some(id.clone()), rect, pressing));
+            self.pointer.link_hover = Some(Box::new(capture::HoveredLink { path: new_path.to_string(), node_id: new_node_id, link_index: k, link_id: id, handler }));
         }
     }
 
     pub(in crate::runtime) fn hover_pruned(&mut self, n: &Node) {
         if self.pointer.prune_hover(n) {
             let queued = self.frame.queue.len();
-            self.frame.queue.push(Action::HoverChange(n.path.clone(), false));
+            self.frame.queue.push(Action::HoverChange(n.path.to_string(), false));
             self.frame.queue.observe_since(queued);
         }
         if let Some(old) = self.pointer.prune_link_hover(n) {
@@ -503,7 +503,7 @@ impl RuntimeCore {
                 return true;
             }
             child = Some(k);
-            at = self.tree.nodes[k].parent;
+            at = self.tree.nodes[k].parent();
         }
         false
     }
@@ -613,7 +613,7 @@ impl RuntimeCore {
     }
 
     fn group_above(&self, i: usize) -> Option<usize> {
-        std::iter::successors(self.tree.nodes[i].parent, |&p| self.tree.nodes[p].parent).find(|&p| {
+        std::iter::successors(self.tree.nodes[i].parent(), |&p| self.tree.nodes[p].parent()).find(|&p| {
             let g = &self.tree.nodes[p];
             g.vis.tracks_hover_paint() || g.vis_flags.hover_group()
         })

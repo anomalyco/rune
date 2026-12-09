@@ -151,7 +151,7 @@ impl RuntimeCore {
                 WheelCall::Declined => {
                     visited.push(path.clone());
                     self.scroll.set_wheel_owner(gesture, WheelOwner::default());
-                    let parent = self.live_index(&path).and_then(|i| self.tree.nodes[i].parent);
+                    let parent = self.live_index(&path).and_then(|i| self.tree.nodes[i].parent());
                     let rest = self.gesture_chain_from(parent, |g| g.wheel.is_some());
                     self.dispatch_wheel_chain(app, gesture, rest, ev, phased, tx, &mut commit, &mut visited)
                 }

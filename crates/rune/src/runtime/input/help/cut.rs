@@ -18,7 +18,7 @@ impl RuntimeCore {
         let nodes = &self.tree.nodes;
         let slot_path = nodes[i].path.as_str();
         let in_subtree = |root: usize, j: usize| {
-            std::iter::successors(nodes[j].parent, |&p| nodes[p].parent).any(|p| p == root)
+            std::iter::successors(nodes[j].parent(), |&p| nodes[p].parent()).any(|p| p == root)
         };
         let Some(root) = (i + 1..nodes.len())
             .take_while(|&j| in_subtree(i, j))
@@ -40,7 +40,7 @@ impl RuntimeCore {
             if j != root && !in_subtree(root, j) {
                 break;
             }
-            if nodes[j].text.is_none() || self.subtree_exiting(j) || self.subtree_unmounted(j) {
+            if nodes[j].text().is_none() || self.subtree_exiting(j) || self.subtree_unmounted(j) {
                 continue;
             }
             let opacity = self.paint.inh_scratch.get(j).map_or(1.0, |h| h.opacity);

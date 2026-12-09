@@ -70,7 +70,7 @@ fn memo_holding_live_text_reuses_nodes_copies_static_siblings_and_avoids_double_
         let val = node_by_key(&rt, &format!("val_{i}"));
         assert_eq!((val.id, val.epoch), val_epochs[i], "unchanged live val_{i} must keep its node id and paint epoch");
         assert_eq!(
-            val.text.as_ref().unwrap().content,
+            val.text().unwrap().content,
             format!("{:6.2} bar", 10.0 + i as f64),
             "latched LiveText must not revert to build-time placeholder",
         );
@@ -105,7 +105,7 @@ fn memo_holding_live_text_reuses_nodes_copies_static_siblings_and_avoids_double_
         let tag = node_by_key(&rt, &format!("tag_{i}"));
         assert_eq!((tag.id, tag.epoch), expected_tag, "static tag_{i} must stay reused when LiveText ticks");
         let val = node_by_key(&rt, &format!("val_{i}"));
-        assert_eq!(val.text.as_ref().unwrap().content, format!("{:6.2} bar", 210.0 + i as f64));
+        assert_eq!(val.text().unwrap().content, format!("{:6.2} bar", 210.0 + i as f64));
     }
     assert!(
         !rt.core().commit.memo.flattened.is_empty(),
@@ -168,7 +168,7 @@ fn memo_holding_wrapped_truncated_clamped_live_text_reuses_and_relayouts_on_widt
         rt.core().tree.nodes.iter().find(|n| n.key.as_deref() == Some(k)).unwrap()
     }
     let lines_of = |rt: &Runtime<State>, k: &str| {
-        find(rt, k).text_layout.as_ref().and_then(crate::text::TextLayout::single).unwrap().len()
+        find(rt, k).text_layout().and_then(crate::text::TextLayout::single).unwrap().len()
     };
     assert!(lines_of(&rt, "wrapped") > 1);
     assert!(find(&rt, "trunc").elided.is_some());
@@ -193,7 +193,7 @@ fn memo_holding_wrapped_truncated_clamped_live_text_reuses_and_relayouts_on_widt
     rt.update(|s, _| { s.prefix = true; s.tick += 1; });
     rt.frame(dt);
     assert_eq!(rt.stats.shaped, 0, "rebased same-width memo reuse must not reshape LiveText");
-    assert_eq!(find(&rt, "wrapped").text.as_ref().unwrap().content, w_long);
+    assert_eq!(find(&rt, "wrapped").text().unwrap().content, w_long);
     assert!(find(&rt, "trunc").elided.is_some());
 
     // Widening the parent container during a commit must re-lay out wrapped/truncated/clamped LiveText
@@ -209,7 +209,7 @@ fn memo_holding_wrapped_truncated_clamped_live_text_reuses_and_relayouts_on_widt
     // Subsequent LiveText update after rebase + resize still lands on that very frame.
     rt.state.trunc.set("updated after rebase");
     rt.frame(dt);
-    assert_eq!(find(&rt, "trunc").text.as_ref().unwrap().content, "updated after rebase");
+    assert_eq!(find(&rt, "trunc").text().unwrap().content, "updated after rebase");
 }
 
 #[test]
@@ -294,7 +294,7 @@ fn memo_live_text_keeps_reserved_width_across_window_resize_and_memo_reuse() {
     rt.frame(dt);
 
     assert_eq!(find(&rt, "label").local.w, label_w0, "live update must keep reserved label width");
-    assert_eq!(find(&rt, "label").text.as_ref().unwrap().content, "A much longer live label");
+    assert_eq!(find(&rt, "label").text().unwrap().content, "A much longer live label");
     assert_eq!(find(&rt, "elapsed").local.w, elapsed_w0, "live update must keep reserved elapsed width");
     assert_eq!(find(&rt, "status").local.w, status_w0, "live update must keep reserved status width");
     assert!(find(&rt, "status").elided.is_some(), "longer live status must elide inside reserved width");
@@ -309,14 +309,14 @@ fn memo_live_text_keeps_reserved_width_across_window_resize_and_memo_reuse() {
     rt.set_viewport((530.0, 400.0), 1.0);
     rt.frame(dt);
     assert_eq!(find(&rt, "label").local.w, label_w0, "viewport resize must keep memoized LiveText reserved width");
-    assert_eq!(find(&rt, "label").text.as_ref().unwrap().content, "A much longer live label");
+    assert_eq!(find(&rt, "label").text().unwrap().content, "A much longer live label");
     assert_eq!(find(&rt, "zoom").local.w, zoom_w0, "viewport resize must not shrink LiveText to shorter live value");
     assert_eq!(find(&rt, "after_zoom").local.x, after_zoom_x0, "siblings after LiveText must not shift on resize");
     assert_eq!(find(&rt, "elapsed").local.w, elapsed_w0, "viewport resize must keep non-memoized LiveText reserved width");
     assert_eq!(find(&rt, "status").local.w, status_w0, "viewport resize must keep truncated LiveText reserved width");
     assert!(find(&rt, "status").elided.is_some(), "truncated LiveText must stay elided after resize");
     assert_eq!(find(&rt, "cased").local.w, cased_w0, "viewport resize must keep cased LiveText reserved width");
-    assert_eq!(find(&rt, "cased").text.as_ref().unwrap().content, "A MUCH LONGER CASED STRING");
+    assert_eq!(find(&rt, "cased").text().unwrap().content, "A MUCH LONGER CASED STRING");
     assert_eq!(rt.core().text.cached_layout_count(), layouts_before, "resize with LiveText must not grow shared layout cache");
 
     // Narrow viewport below reserved truncated width, then widen back: status must clamp while narrow
@@ -366,7 +366,7 @@ fn memo_live_text_keeps_reserved_width_across_window_resize_and_memo_reuse() {
     );
     fresh_2x.frame(0.0);
     assert_eq!(find(&rt, "label").local.w, find(&fresh_2x, "label").local.w, "scale change must keep placeholder width at 2x");
-    assert_eq!(find(&rt, "label").text.as_ref().unwrap().content, "A much longer live label");
+    assert_eq!(find(&rt, "label").text().unwrap().content, "A much longer live label");
 }
 
 #[test]

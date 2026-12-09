@@ -485,5 +485,5 @@ fn memo_reuse_replace_inline_composition_and_noop_guards() {
     rt.commit.dirty = true;
     rt.frame(1.0 / 60.0);
     let ts_node = rt.core().tree.nodes.iter().find(|n| n.key.as_deref() == Some("memo-ts")).unwrap();
-    assert_eq!(ts_node.text.as_deref().unwrap().content, "12:55");
+    assert_eq!(ts_node.text_spec().unwrap().content, "12:55");
 }

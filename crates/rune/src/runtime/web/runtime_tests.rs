@@ -11,9 +11,9 @@ fn utf16_replacement_preserves_callbacks_and_rejects_stale_context() {
     let mut rt = Runtime::new((crate::TextEdit::new("a🦀c"), 0), view, (300.0, 100.0), Env::default());
     rt.frame(0.0);
     let key = rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some("input")).unwrap().path.clone();
-    rt.set_focus(Some(key.clone()), true);
+    rt.set_focus(Some(key.to_string()), true);
     let mut mirror = Mirror::default();
-    let event = json!({"kind":"edit", "key":key, "base":0, "expected":"a🦀c",
+    let event = json!({"kind":"edit", "key":key.as_str(), "base":0, "expected":"a🦀c",
         "start":1, "end":3, "text":"é", "anchor":2, "focus":2});
     rt.web_edit(&event, &mut mirror);
     rt.frame(0.0);
@@ -81,9 +81,9 @@ fn recomposition_replaces_its_range_without_changing_committed_text() {
     let mut rt = Runtime::new(crate::TextEdit::new("🦀 hello "), view, (300.0, 100.0), Env::default());
     rt.frame(0.0);
     let key = rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some("input")).unwrap().path.clone();
-    rt.set_focus(Some(key.clone()), true);
+    rt.set_focus(Some(key.to_string()), true);
     let mut mirror = Mirror::default();
-    let mut event = json!({"kind":"preedit", "key":key, "base":5, "expected":"hello ",
+    let mut event = json!({"kind":"preedit", "key":key.as_str(), "base":5, "expected":"hello ",
         "start":0, "end":6, "text":"hello", "anchor":5, "focus":5});
     rt.web_edit(&event, &mut mirror);
     assert_eq!(rt.state.text, "🦀 hello ");
@@ -112,9 +112,9 @@ fn replacement_offsets_are_local_utf16_and_cannot_escape_the_snapshot() {
     let mut rt = Runtime::new(crate::TextEdit::new("é🦀 tail"), view, (300.0, 100.0), Env::default());
     rt.frame(0.0);
     let key = rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some("input")).unwrap().path.clone();
-    rt.set_focus(Some(key.clone()), true);
+    rt.set_focus(Some(key.to_string()), true);
     let mut mirror = Mirror::default();
-    let mut event = json!({"kind":"edit", "key":key, "base":2, "expected":"🦀 ",
+    let mut event = json!({"kind":"edit", "key":key.as_str(), "base":2, "expected":"🦀 ",
         "start":1, "end":2, "text":"x", "anchor":1, "focus":1});
     rt.web_edit(&event, &mut mirror);
     assert_eq!(rt.state.text, "é🦀 tail", "mid-surrogate offsets rejected");
@@ -213,7 +213,7 @@ fn web_key_delivers_unmodified_function_key_to_focused_input() {
     rt.on_key = Some(|s, ev, _| { s.fallback.push(ev.key.clone()); true });
     rt.frame(0.0);
     let key = rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some("input")).unwrap().path.clone();
-    rt.set_focus(Some(key), true);
+    rt.set_focus(Some(key.to_string()), true);
     rt.frame(0.0);
 
     rt.web_key(&json!({"kind":"key", "key":"F8", "code":"F8", "shift":false, "ctrl":false, "alt":false, "meta":false, "repeat":false}));
@@ -322,7 +322,7 @@ fn clearing_text_in_on_input_change_resyncs_mirror_after_each_dom_edit() {
     let mut rt = Runtime::new(S::default(), view, (300.0, 100.0), Env::default());
     rt.frame(0.0);
     let key = rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some("input")).unwrap().path.clone();
-    rt.set_focus(Some(key.clone()), true);
+    rt.set_focus(Some(key.to_string()), true);
     rt.frame(0.0);
 
     let mut mirror = Mirror::default();
@@ -333,7 +333,7 @@ fn clearing_text_in_on_input_change_resyncs_mirror_after_each_dom_edit() {
     // Two consecutive edits where on_input_change clears the field: fast-path web_edit_context
     // must resync the hidden DOM textarea back to empty after each edit.
     for ch in ["l", "s"] {
-        let event = json!({"kind":"edit", "key":key, "base":0, "expected":"",
+        let event = json!({"kind":"edit", "key":key.as_str(), "base":0, "expected":"",
             "start":0, "end":0, "text":ch, "anchor":1, "focus":1});
         rt.web_edit(&event, &mut mirror);
         assert_eq!(rt.web_edit_context(&mut mirror), Some(true), "mirror must resync after clearing '{ch}'");
@@ -347,7 +347,7 @@ fn clearing_text_in_on_input_change_resyncs_mirror_after_each_dom_edit() {
     // Full-frame fallback path (web_edit_context returns None when tx has a frame-bound effect):
     // web_context after frame() must still resync the DOM textarea back to empty.
     rt.state.copy = true;
-    let event = json!({"kind":"edit", "key":key, "base":0, "expected":"",
+    let event = json!({"kind":"edit", "key":key.as_str(), "base":0, "expected":"",
         "start":0, "end":0, "text":"x", "anchor":1, "focus":1});
     rt.web_edit(&event, &mut mirror);
     assert_eq!(rt.web_edit_context(&mut mirror), None);
@@ -359,7 +359,7 @@ fn clearing_text_in_on_input_change_resyncs_mirror_after_each_dom_edit() {
     // Clearing and blurring in on_input_change must still resync mirror to empty key.
     rt.state.copy = false;
     rt.state.blur = true;
-    let event = json!({"kind":"edit", "key":key, "base":0, "expected":"",
+    let event = json!({"kind":"edit", "key":key.as_str(), "base":0, "expected":"",
         "start":0, "end":0, "text":"q", "anchor":1, "focus":1});
     rt.web_edit(&event, &mut mirror);
     assert_eq!(rt.web_edit_context(&mut mirror), None);
@@ -390,7 +390,7 @@ fn web_secure_replace_replaces_typed_text_clears_and_leaks_nothing() {
     rt.frame(0.0);
     let pw_path = rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some("pw")).unwrap().path.clone();
     let plain_path = rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some("plain")).unwrap().path.clone();
-    rt.set_focus(Some(pw_path.clone()), true);
+    rt.set_focus(Some(pw_path.to_string()), true);
     rt.frame(0.0);
 
     // Type 8 characters incrementally.
@@ -449,7 +449,7 @@ fn web_secure_replace_replaces_typed_text_clears_and_leaks_nothing() {
     rt.frame(0.0);
     assert_eq!(rt.state.pw.text, "kept-secret");
 
-    rt.set_focus(Some(plain_path.clone()), true);
+    rt.set_focus(Some(plain_path.to_string()), true);
     rt.frame(0.0);
     rt.web_secure_replace(&plain_path, "ignored".into());
     rt.web_secure_replace(&pw_path, "ignored".into());
@@ -488,7 +488,7 @@ fn web_field_blur_clears_matching_focused_input_fires_on_focus_change_and_ignore
     let a_path = rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some("a")).unwrap().path.clone();
     let b_path = rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some("b")).unwrap().path.clone();
 
-    rt.set_focus(Some(a_path.clone()), true);
+    rt.set_focus(Some(a_path.to_string()), true);
     rt.frame(0.0);
     assert!(rt.state.a.focused);
     let mut mirror = Mirror::default();
@@ -567,7 +567,7 @@ fn input_mode_and_autofill_sync_to_web_mirror_with_unchanged_defaults() {
     let mut mirror = Mirror::default();
 
     // Default plain field: InputMode::Text, autofill None, single_line false, peer None.
-    rt.set_focus(Some(path_of(&rt, "plain")), true);
+    rt.set_focus(Some(path_of(&rt, "plain").to_string()), true);
     rt.frame(0.0);
     assert!(rt.web_context(&mut mirror));
     assert_eq!(mirror.input_mode, crate::InputMode::Text);
@@ -577,7 +577,7 @@ fn input_mode_and_autofill_sync_to_web_mirror_with_unchanged_defaults() {
     assert!(!rt.web_context(&mut mirror), "unchanged semantics must not resync");
 
     // Email single-line field.
-    rt.set_focus(Some(path_of(&rt, "email")), true);
+    rt.set_focus(Some(path_of(&rt, "email").to_string()), true);
     rt.frame(0.0);
     assert!(rt.web_context(&mut mirror));
     assert_eq!(mirror.input_mode, crate::InputMode::Email);
@@ -586,7 +586,7 @@ fn input_mode_and_autofill_sync_to_web_mirror_with_unchanged_defaults() {
     assert_eq!(mirror.peer, None, "pin with OneTimeCode must not pair as password peer");
 
     // Search single-line field.
-    rt.set_focus(Some(path_of(&rt, "search")), true);
+    rt.set_focus(Some(path_of(&rt, "search").to_string()), true);
     rt.frame(0.0);
     assert!(rt.web_context(&mut mirror));
     assert_eq!(mirror.input_mode, crate::InputMode::Search);
@@ -594,7 +594,7 @@ fn input_mode_and_autofill_sync_to_web_mirror_with_unchanged_defaults() {
     assert!(mirror.single_line);
 
     // Secure numeric OTP field.
-    rt.set_focus(Some(path_of(&rt, "pin")), true);
+    rt.set_focus(Some(path_of(&rt, "pin").to_string()), true);
     rt.frame(0.0);
     assert!(rt.web_context(&mut mirror));
     assert!(mirror.secure);
@@ -682,13 +682,13 @@ fn credential_peer_pairs_within_form_and_web_autofill_updates_unfocused_sibling(
     let mut mirror = Mirror::default();
 
     // Focusing email inside login-form pairs with login-form's password (not other-form's).
-    rt.set_focus(Some(email_path.clone()), true);
+    rt.set_focus(Some(email_path.to_string()), true);
     rt.frame(0.0);
     assert!(rt.web_context(&mut mirror));
     assert_eq!(
         mirror.peer,
         Some(CredentialPeer {
-            key: pw_path.clone(),
+            key: pw_path.to_string(),
             secure: true,
             autofill: "current-password",
             html_type: "password",
@@ -711,13 +711,13 @@ fn credential_peer_pairs_within_form_and_web_autofill_updates_unfocused_sibling(
     assert_eq!(rt.state.pw.text.as_str(), "s3cr3t-pass!");
 
     // Focusing password pairs back with login-form's email/username field and accepts unfocused email fill.
-    rt.set_focus(Some(pw_path.clone()), true);
+    rt.set_focus(Some(pw_path.to_string()), true);
     rt.frame(0.0);
     assert!(rt.web_context(&mut mirror));
     assert_eq!(
         mirror.peer,
         Some(CredentialPeer {
-            key: email_path.clone(),
+            key: email_path.to_string(),
             secure: false,
             autofill: "username",
             html_type: "email",
@@ -765,7 +765,7 @@ fn web_key_delivers_space_and_printable_keys_to_focused_controls_after_text_focu
 
     // While an editable text input has focus, plain printable web_key events stay ignored
     // (ordinary typing arrives via web_edit) and Enter does not force activate().
-    rt.set_focus(Some(input_path), true);
+    rt.set_focus(Some(input_path.to_string()), true);
     rt.frame(0.0);
     assert!(!rt.web_key(&json!({"kind":"key", "key":"a", "code":"KeyA"})));
     assert!(!rt.web_key(&json!({"kind":"key", "key":"Enter", "code":"Enter"})));
@@ -776,7 +776,7 @@ fn web_key_delivers_space_and_printable_keys_to_focused_controls_after_text_focu
     // Focus moves from the text input to the button: Space activates the button and returns
     // true so the web host reclaims DOM focus off any stray editing proxy.
     rt.state.keys.clear();
-    rt.set_focus(Some(btn_path), true);
+    rt.set_focus(Some(btn_path.to_string()), true);
     rt.frame(0.0);
     assert!(rt.web_key(&json!({"kind":"key", "key":" ", "code":"Space"})));
     rt.frame(0.0);
@@ -823,7 +823,7 @@ fn web_key_reports_consumed_for_editing_and_app_handled_chords_but_not_unhandled
     });
     rt.frame(0.0);
     let input_path = rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some("input")).unwrap().path.clone();
-    rt.set_focus(Some(input_path), true);
+    rt.set_focus(Some(input_path.to_string()), true);
     rt.frame(0.0);
 
     // Match the host platform's primary shortcut modifier (Cmd/meta on macOS, Ctrl elsewhere)

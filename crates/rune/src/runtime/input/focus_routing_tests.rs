@@ -35,7 +35,7 @@ fn menu_runtime(state: Menu) -> Runtime<Menu> {
 }
 fn highlighted(rt: &Runtime<Menu>) -> Option<String> {
     (0..rt.tree.nodes.len()).find(|&i| rt.tree.nodes[i].focus.highlight.is_some() && rt.highlight_visible(i))
-        .and_then(|i| rt.tree.nodes[i].key.clone())
+        .and_then(|i| rt.tree.nodes[i].key.as_deref().map(str::to_owned))
 }
 
 #[test]
@@ -589,7 +589,7 @@ fn page_keys_move_a_scrolling_listbox_highlight_by_what_it_shows() {
     }
     let mut rt = Runtime::new((), view, (200.0, 300.0), Env::new(true, 1.0));
     rt.frame(0.0);
-    rt.set_focus(Some(rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some("item0")).unwrap().path.clone()), true);
+    rt.set_focus(Some(rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some("item0")).unwrap().path.to_string()), true);
     rt.frame(0.0);
     let shown = |rt: &Runtime<()>, key: &str| {
         let e = rt.elements().into_iter().find(|e| e.key.as_deref() == Some(key)).unwrap();

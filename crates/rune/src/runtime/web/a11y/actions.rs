@@ -55,7 +55,7 @@ impl RuntimeCore {
             Some("a11y_link") => {
                 let Some(k) = event["link"].as_u64().and_then(|n| usize::try_from(n).ok()) else { return false };
                 let Some(i) = self.live(path) else { return false };
-                if self.node_disabled(i) || !self.allowed(i) || self.tree.nodes[i].text.as_ref().is_none_or(|t| k >= t.cold.links.len()) { return false; }
+                if self.node_disabled(i) || !self.allowed(i) || self.tree.nodes[i].text().is_none_or(|t| k >= t.cold.links.len()) { return false; }
                 self.frame.queue.push(Action::Link(path.to_owned(), k, crate::PointerButton::Primary));
                 true
             }

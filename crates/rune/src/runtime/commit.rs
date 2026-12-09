@@ -665,7 +665,7 @@ pub(super) struct Measurement<'a> {
     pub(super) spare_nodes: &'a mut Vec<Node>,
     pub(super) layout: &'a mut LayoutEngine,
     pub(super) node_index: &'a mut NodeIndex,
-    pub(super) path_ids: &'a mut HashMap<String, NodeId>,
+    pub(super) path_ids: &'a mut HashMap<types::NodePath, NodeId>,
     pub(super) memo: &'a mut crate::memo::MemoCache,
     pub(super) next_id: &'a mut u64,
     pub(super) scrolls: &'a mut HashMap<NodeId, ScrollState>,
@@ -761,7 +761,7 @@ impl RuntimeCore {
             self.release_stick_bottoms(&cold.scroll_releases);
         }
         for r in self.scroll.requests.reveals() {
-            if r.at_end && let Some(&id) = self.tree.path_ids.get(&r.viewport)
+            if r.at_end && let Some(&id) = self.tree.path_ids.get(r.viewport.as_str())
                 && let Some(scroll) = self.scroll.scrolls.get_mut(&id)
             {
                 scroll.pin();

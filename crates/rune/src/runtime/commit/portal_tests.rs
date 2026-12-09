@@ -249,7 +249,7 @@ fn clipped_scrollable_trigger_inside_modal_portals_above_scrim_and_tracks_scroll
 
     let host_idx = node_index_by_key(&rt, "popover-host").unwrap();
     let pop_idx = node_index_by_key(&rt, "pop").unwrap();
-    assert_eq!(rt.core().tree.nodes[pop_idx].parent, Some(host_idx));
+    assert_eq!(rt.core().tree.nodes[pop_idx].parent(), Some(host_idx));
     assert!(paint_pos(&rt, "pop") > paint_pos(&rt, "modal-scrim"));
     assert!(paint_pos(&rt, "pop") > paint_pos(&rt, "outer-modal"));
     assert_eq!(pop.path, format!("{}/#p/pop", elem(&rt, "row-1").path));

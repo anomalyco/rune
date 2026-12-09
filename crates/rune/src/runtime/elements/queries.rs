@@ -65,7 +65,7 @@ impl RuntimeCore {
         let has_slash = key.contains('/');
         (0..self.tree.nodes.len()).find(|&i| {
             self.live_node_matches(i, key, has_slash)
-                && self.tree.nodes[i].parent.is_none_or(|p| in_scope(&self.tree.nodes[p].path, scope))
+                && self.tree.nodes[i].parent().is_none_or(|p| in_scope(&self.tree.nodes[p].path, scope))
         })
     }
 
@@ -106,7 +106,7 @@ impl RuntimeCore {
             return Ok((r[0] + r[2] * 0.5, r[1] + r[3] * 0.5));
         }
         let edges = [r[0], r[1], r[0] + r[2], r[1] + r[3]];
-        let clip = self.tree.nodes[i].parent.and_then(|p| self.paint.inh_scratch.get(p)).map_or(NO_CLIP, |h| h.clip).map(|v| v / self.env.scale);
+        let clip = self.tree.nodes[i].parent().and_then(|p| self.paint.inh_scratch.get(p)).map_or(NO_CLIP, |h| h.clip).map(|v| v / self.env.scale);
         let window = [0.0, 0.0, self.viewport.0, self.viewport.1];
         let shown = intersect(intersect(edges, clip), window);
         // An element with no width or height of its own (an anchor) is shown when its line is.
@@ -139,7 +139,7 @@ impl RuntimeCore {
         let inline = (0..self.tree.nodes.len())
             .filter(|&i| !self.subtree_exiting(i) && !self.subtree_unmounted(i))
             .find_map(|i| {
-                let k = self.tree.nodes[i].text.as_ref()?.cold.links.iter().position(|l| l.id == key)?;
+                let k = self.tree.nodes[i].text()?.cold.links.iter().position(|l| l.id == key)?;
                 let (_, b) = self.link_boxes_for(i, k, self.drawn_box(i)).into_iter().next()?;
                 Some((i, b))
             })
@@ -155,7 +155,7 @@ impl RuntimeCore {
             return Err(ClickError::ZeroSize { key: key.to_owned(), rect: r });
         }
         let edges = [r[0], r[1], r[0] + r[2], r[1] + r[3]];
-        let clip = self.screen_clip_of_parent(self.tree.nodes[i].parent).map(|v| v / self.env.scale);
+        let clip = self.screen_clip_of_parent(self.tree.nodes[i].parent()).map(|v| v / self.env.scale);
         let window = [0.0, 0.0, self.viewport.0, self.viewport.1];
         let within = intersect(clip, window);
         let shown = intersect(edges, within);
@@ -208,7 +208,7 @@ impl RuntimeCore {
         let path = self.kbd.focus.path()?;
         let i = self.tree.find_path(path, |i| !self.subtree_exiting(i) && self.scene.presented(self.tree.nodes[i].id).is_some())?;
         let n = &self.tree.nodes[i];
-        if let Some(spec) = n.text.as_ref().filter(|t| !t.cold.links.is_empty()) {
+        if let Some(spec) = n.text().filter(|t| !t.cold.links.is_empty()) {
             let k = self.edit.link_focus()?;
             let link = spec.cold.links.get(k)?;
             return (!self.link_boxes_for(i, k, self.drawn_box(i)).is_empty())
@@ -229,7 +229,7 @@ impl RuntimeCore {
         let n = &self.tree.nodes[i];
         if n.is_secure() { return None; }
         if let Some(inp) = n.input.as_deref() {
-            let laid = n.text_layout.as_ref()?;
+            let laid = n.text_layout()?;
             let [tx, ty] = self.input_text_point(i, x, y)?;
             return Some(input_click::hit(&inp.edit, laid.view(), tx, ty, self.env.scale, inp.single_line).caret);
         }
@@ -251,7 +251,7 @@ impl RuntimeCore {
         let i = self.live_named(None, key)?;
         let n = &self.tree.nodes[i];
         if !n.virtual_list() { return None; }
-        let v = self.commit.virtuals.get(&n.path)?;
+        let v = self.commit.virtuals.get(n.path.as_str())?;
         let scroll_offset = self.tree.id_of_path(&v.scroll_path)
             .and_then(|id| self.scroll.scrolls.get(&id))
             .map_or(0.0, |s| if v.horizontal { s.x.offset } else { s.offset });

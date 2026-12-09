@@ -458,7 +458,7 @@ fn measured_scroll_max(nodes: &[Node], si: usize, list_path: &str, omitted: f64)
             let extra = if omitted != 0.0
                 && (list_path == n.path
                     || (list_path.len() > n.path.len()
-                        && list_path.starts_with(&n.path)
+                        && list_path.starts_with(n.path.as_str())
                         && list_path.as_bytes()[n.path.len()] == b'/'))
             {
                 omitted
@@ -560,7 +560,7 @@ fn target_in_viewport(
         under
             && element_path::in_scope(&n.path, scope)
             && (path_matches_selector(&n.path, key)
-                || n.text
+                || n.text()
                     .as_ref()
                     .is_some_and(|t| t.cold.highlights.iter().any(|h| h.key.as_deref() == Some(key))))
     })

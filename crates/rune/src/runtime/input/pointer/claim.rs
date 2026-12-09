@@ -155,7 +155,7 @@ impl RuntimeCore {
             return ClaimCandidates::default();
         }
         let mut candidates = ClaimCandidates::default();
-        let mut p = n.parent;
+        let mut p = n.parent();
         while let Some(a) = p {
             if !self.subtree_exiting(a)
                 && !self.subtree_unmounted(a)
@@ -175,7 +175,7 @@ impl RuntimeCore {
                     break;
                 }
             }
-            p = self.tree.nodes[a].parent;
+            p = self.tree.nodes[a].parent();
         }
         candidates
     }
@@ -207,7 +207,7 @@ impl RuntimeCore {
         {
             return None;
         }
-        let mut p = n.parent;
+        let mut p = n.parent();
         while let Some(a) = p {
             if !self.subtree_exiting(a)
                 && !self.subtree_unmounted(a)
@@ -220,7 +220,7 @@ impl RuntimeCore {
                     .is_some_and(|si| si != a && self.node_holds(a, si));
                 return (!inner_scroll_wins).then_some(self.tree.nodes[a].id);
             }
-            p = self.tree.nodes[a].parent;
+            p = self.tree.nodes[a].parent();
         }
         None
     }
@@ -271,7 +271,7 @@ impl RuntimeCore {
         let path = self.tree.nodes[ai].path.clone();
         let down = Drag { press_mods, time: down_time, ..self.down_drag(ai, at.0, at.1, 1, touch) };
         let Some(held) = self.pointer.press.held_mut() else { return false };
-        held.path = path.clone();
+        held.path = path.to_string();
         held.drag = down;
         held.hit = capture::Hit::down(false);
         held.moved = true;
@@ -282,7 +282,7 @@ impl RuntimeCore {
         held.claim = DragClaim::Settled;
         self.pointer.hover_dirty = true;
         self.pointer.end_press_repeat();
-        self.frame.queue.push_press(Action::Drag(path, down, crate::PointerButton::Primary), activation);
+        self.frame.queue.push_press(Action::Drag(path.to_string(), down, crate::PointerButton::Primary), activation);
         true
     }
 }

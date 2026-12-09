@@ -392,7 +392,7 @@ impl Measurement<'_> {
             let anchor_offset = (!pinned && !v.passed()).then_some(offset);
             let slides = !tx.commit.snaps() && !tx.commit.lands() && !tx.relayout && !self.reduced_motion;
             let skip_anchor_on_reorder = anchor_offset.is_some() && keys.len() == v.keys.len()
-                && (slides || list.is_some_and(|list| self.nodes.iter().any(|n| n.vis.offset != [0.0; 2] && n.parent == Some(list))));
+                && (slides || list.is_some_and(|list| self.nodes.iter().any(|n| n.vis.offset != [0.0; 2] && n.parent() == Some(list))));
             // Deduplicate and index in one pass so unique lists pay no extra duplicate set.
             let (anchor, renamed) = v.set_keys_deduping(keys, self.commits, anchor_offset, skip_anchor_on_reorder);
             if !renamed.is_empty() {
@@ -703,7 +703,7 @@ impl Measurement<'_> {
 
 /// The first of `nodes` at `path` that `keep` takes, as a scan finds it, but through `path_ids`
 /// and `index` when they name a node at `path`: once `place` has run they index `nodes`.
-fn node_at(path_ids: &HashMap<String, NodeId>, index: &NodeIndex, nodes: &[Node], path: &str, keep: impl Fn(&Node) -> bool) -> Option<usize> {
+fn node_at(path_ids: &HashMap<types::NodePath, NodeId>, index: &NodeIndex, nodes: &[Node], path: &str, keep: impl Fn(&Node) -> bool) -> Option<usize> {
     let scan = || nodes.iter().position(|n| n.path == path && keep(n));
     let found = path_ids.get(path).and_then(|id| index.get(id)).copied()
         .filter(|&i| nodes.get(i).is_some_and(|n| n.path == path && keep(n)))
@@ -716,9 +716,9 @@ fn node_at(path_ids: &HashMap<String, NodeId>, index: &NodeIndex, nodes: &[Node]
 /// The direct children of `nodes[p]`, in order, found inside its subtree: the nodes after it
 /// whose parent is it or comes after it. A measured tree is in tree order, exits not yet added.
 fn children(nodes: &[Node], p: usize) -> impl Iterator<Item = usize> + '_ {
-    let found = (p + 1..nodes.len()).take_while(move |&j| nodes[j].parent >= Some(p)).filter(move |&j| nodes[j].parent == Some(p));
+    let found = (p + 1..nodes.len()).take_while(move |&j| nodes[j].parent() >= Some(p)).filter(move |&j| nodes[j].parent() == Some(p));
     #[cfg(test)]
-    assert!(found.clone().eq((0..nodes.len()).filter(|&j| nodes[j].parent == Some(p))), "node {p}'s children lie outside its subtree");
+    assert!(found.clone().eq((0..nodes.len()).filter(|&j| nodes[j].parent() == Some(p))), "node {p}'s children lie outside its subtree");
     found
 }
 

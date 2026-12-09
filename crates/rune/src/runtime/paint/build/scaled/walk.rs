@@ -54,7 +54,7 @@ impl RuntimeCore {
         for (pos, &i) in order.iter().enumerate() {
             let is_sub_root = subtree_root == Some(i);
             let node_id = self.tree.nodes[i].id;
-            let node_parent = self.tree.nodes[i].parent;
+            let node_parent = self.tree.nodes[i].parent();
             let is_flight = flying && self.motion.flying.iter().any(|f| f.0 == node_id);
             let flight_in_place = is_flight
                 && self.tree.nodes[i].vis.flight_in_place
@@ -104,7 +104,7 @@ impl RuntimeCore {
             if !is_sub_root && parent_cold != 0 {
                 let first_fade = self.paint.inh_cold_of(&pinh).first_fade;
                 if first_fade < 1.0 {
-                    if n.parent.is_some_and(|pr| pr + 1 == i) {
+                    if n.parent().is_some_and(|pr| pr + 1 == i) {
                         pinh.opacity *= first_fade;
                         pinh.paint_opacity *= first_fade;
                     }
@@ -115,7 +115,7 @@ impl RuntimeCore {
             }
             if !is_sub_root
                 && let Some(span) = n.sticky.as_ref().and_then(|st| st.reveal)
-                && let Some(pr) = n.parent
+                && let Some(pr) = n.parent()
             {
                 let held = if self.tree.has_sticky {
                     self.scroll.stuck.get(pr).map_or(0.0, |&st| sticky::max_stuck(st))
@@ -232,7 +232,7 @@ impl RuntimeCore {
             let dissolve = self.tree.has_dissolve && self.paint.dissolve_scratch.get(i).copied().unwrap_or(false);
             let additive_parent = self.tree.has_dissolve
                 && !is_sub_root
-                && n.parent.is_some_and(|pr| self.paint.dissolve_scratch.get(pr).copied().unwrap_or(false));
+                && n.parent().is_some_and(|pr| self.paint.dissolve_scratch.get(pr).copied().unwrap_or(false));
             let paint_own = own * n.vis.layer_opacity;
             let row_h = self.paint.row_h.get(i).copied().unwrap_or(-1.0);
             let size_frac = pose::size_frac(&self.scene, n);
@@ -246,7 +246,7 @@ impl RuntimeCore {
                     || additive_parent
                     || (paint_own > 0.001
                         && paint_own < 1.0
-                        && (next.is_some_and(|j| self.tree.nodes[j].parent == Some(i))
+                        && (next.is_some_and(|j| self.tree.nodes[j].parent() == Some(i))
                             || n.vis.resolve_shape(shape_size, s, self.paint.passive_shape_mode).is_some_and(|sh| sh.overlaps())
                             || (n.vis.layer_opacity < 1.0 && own_paints(n) >= 2))));
             let (mut clip, mut fade) = (pinh.paint_clip, pcold.paint_fade);
@@ -289,7 +289,7 @@ impl RuntimeCore {
                 (pcold.anchor, pcold.anchor_to)
             };
             let blur = pcold.blur + p.blur * sc;
-            let text_bleed = n.text.as_deref().map_or(0.0, TextSpec::paint_bleed_pt);
+            let text_bleed = n.text_spec().map_or(0.0, TextSpec::paint_bleed_pt);
             let filter_margin = blur * s * 3.0 + (n.vis.effect.map_or(0.0, |e| e.bleed) + text_bleed) * sc * s;
 
             let mut raw_edges = p.rect.edges();

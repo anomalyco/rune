@@ -341,7 +341,7 @@ impl RuntimeCore {
             return crate::el::Cursor::Default;
         };
         if self.explicit_cursor(i).is_none()
-            && (self.tree.nodes[i].input.is_some() || self.tree.nodes[i].role == "textbox")
+            && (self.tree.nodes[i].input.is_some() || self.tree.nodes[i].role() == "textbox")
             && !self.disabled_textbox(i)
         {
             return if self.input_pointer_cursor(i, x, y) { crate::el::Cursor::Pointer } else { crate::el::Cursor::Text };
@@ -351,7 +351,7 @@ impl RuntimeCore {
             && self.link_at(i, x, y).is_some()
         {
             // The hand, unless the text names another shape for its links (`El::link_cursor`).
-            return self.tree.nodes[i].text.as_ref().and_then(|t| t.cold.link_cursor).unwrap_or(crate::el::Cursor::Pointer);
+            return self.tree.nodes[i].text().and_then(|t| t.cold.link_cursor).unwrap_or(crate::el::Cursor::Pointer);
         }
         if self.explicit_cursor(i).is_none()
             && let Some(edge) = self.bare_resize_edge(i)
@@ -390,7 +390,7 @@ impl RuntimeCore {
                     return pc;
                 }
             }
-            let Some(parent) = self.tree.nodes[i].parent else { return crate::el::Cursor::Default };
+            let Some(parent) = self.tree.nodes[i].parent() else { return crate::el::Cursor::Default };
             i = parent;
         }
     }
@@ -401,7 +401,7 @@ impl RuntimeCore {
     pub(in crate::runtime) fn is_handlerless_explicit_cursor(n: &Node) -> bool {
         let Some(h) = n.handlers.get() else { return false };
         if h.cursor.is_none()
-            || n.text
+            || n.text()
                 .as_ref()
                 .is_some_and(|t| t.flags.has(crate::el::TextFlags::SELECTABLE_CURSOR))
         {
@@ -410,7 +410,7 @@ impl RuntimeCore {
         // Non-selectable linked text only pushes its link glyph boxes into `hit.hits`, leaving
         // the plain text around those links without a full-box hit rect.
         let link_only_hits = n.input.is_none()
-            && n.text
+            && n.text()
                 .as_ref()
                 .is_some_and(|t| !t.selectable && t.cold.get().is_some_and(|c| !c.links.is_empty()));
         if link_only_hits {
@@ -419,7 +419,7 @@ impl RuntimeCore {
         !(n.vis_flags.hit()
             || h.takes_hit()
             || n.input.is_some()
-            || n.role == "textbox"
+            || n.role() == "textbox"
             || n.window_drag() != crate::el::WindowDrag::None
             || n.focus.get().is_some_and(|f| f.enabled)
             || n.vis.cold.get().is_some_and(|c| c.image_menu.is_some()))
@@ -431,12 +431,12 @@ impl RuntimeCore {
     pub(in crate::runtime) fn explicit_cursor(&self, i: usize) -> Option<crate::el::Cursor> {
         let n = &self.tree.nodes[i];
         let Some(c) = n.handlers.cursor else {
-            let auto = n.text
+            let auto = n.text()
                 .as_ref()
                 .is_some_and(|t| t.flags.has(crate::el::TextFlags::SELECTABLE_CURSOR));
             return (auto && self.is_selectable(i)).then_some(crate::el::Cursor::Text);
         };
-        if n.text.as_ref().is_some_and(|t| t.flags.has(crate::el::TextFlags::SELECTABLE_CURSOR))
+        if n.text().is_some_and(|t| t.flags.has(crate::el::TextFlags::SELECTABLE_CURSOR))
             && !self.is_selectable(i)
         {
             return None;
@@ -456,7 +456,7 @@ impl RuntimeCore {
     #[inline]
     pub(in crate::runtime) fn is_control(&self, i: usize) -> bool {
         let n = &self.tree.nodes[i];
-        CONTROL_ROLES.contains(&n.role)
+        CONTROL_ROLES.contains(&n.role())
             || n.input.is_some()
             || n.handlers.get().is_some_and(|h| {
                 h.on_press.is_some()
@@ -477,7 +477,7 @@ impl RuntimeCore {
     /// Whether node `i` or an ancestor opted out via [`El::no_disabled_cursor`].
     #[inline]
     pub(in crate::runtime) fn disabled_cursor_suppressed(&self, i: usize) -> bool {
-        std::iter::successors(Some(i), |&p| self.tree.nodes[p].parent)
+        std::iter::successors(Some(i), |&p| self.tree.nodes[p].parent())
             .any(|k| self.tree.nodes[k].handlers.no_disabled_cursor)
     }
 
@@ -485,7 +485,7 @@ impl RuntimeCore {
     /// (skipping non-control layout wrappers between them, never reading non-disabled ancestors).
     #[inline]
     pub(in crate::runtime) fn disabled_control_explicit_cursor(&self, i: usize) -> Option<crate::el::Cursor> {
-        std::iter::successors(Some(i), |&p| self.tree.nodes[p].parent)
+        std::iter::successors(Some(i), |&p| self.tree.nodes[p].parent())
             .filter(|&p| p == i || self.is_disabled_control(p))
             .find_map(|p| self.explicit_cursor(p))
     }
@@ -495,7 +495,7 @@ impl RuntimeCore {
     pub(in crate::runtime) fn disabled_textbox(&self, i: usize) -> bool {
         if self.node_disabled(i) { return true; }
         let n = &self.tree.nodes[i];
-        if n.input.is_some() || n.role != "textbox" { return false; }
+        if n.input.is_some() || n.role() != "textbox" { return false; }
         let mut any = false;
         for j in (i + 1)..self.tree.nodes.len() {
             if !self.node_holds(i, j) { break; }

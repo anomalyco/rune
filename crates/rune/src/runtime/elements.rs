@@ -219,11 +219,11 @@ impl types::TreeState {
     pub(crate) fn blank_leaves(&self) -> HashSet<&str> {
         let mut parents = vec![false; self.nodes.len()];
         for n in &self.nodes {
-            if let Some(p) = n.parent { parents[p] = true; }
+            if let Some(p) = n.parent() { parents[p] = true; }
         }
         self.nodes.iter().enumerate().filter(|&(i, n)| {
             let v = &n.vis;
-            !parents[i] && n.text.is_none() && n.input.is_none() && !n.focus.enabled && n.material.is_none() && n.native_view.is_none()
+            !parents[i] && n.text().is_none() && n.input.is_none() && !n.focus.enabled && n.material.is_none() && n.native_view.is_none()
                 && v.fill.a == 0.0 && (v.border_width() == 0.0 || v.border().a == 0.0 && v.border_bottom.is_none_or(|c| c.a == 0.0) && n.focus.border.is_none_or(|c| c.a == 0.0))
                 && v.shadows.is_empty() && v.surface.is_none() && v.icon.is_none() && v.gradient.is_none() && v.radial.is_none()
                 && v.outline.is_none() && !v.has_shape() && v.grid.is_none() && v.pixels.is_none() && v.web_image.is_none() && v.effect.is_none()
@@ -234,7 +234,7 @@ impl types::TreeState {
     /// Video elements' playback state by element path, for `--tree`.
     pub(crate) fn videos(&self) -> HashMap<String, crate::video::Snapshot> {
         self.nodes.iter()
-            .filter_map(|n| Some((n.path.clone(), n.vis.surface.as_ref()?.0.video()?.snapshot())))
+            .filter_map(|n| Some((n.path.to_string(), n.vis.surface.as_ref()?.0.video()?.snapshot())))
             .collect()
     }
 
@@ -248,7 +248,7 @@ impl types::TreeState {
     /// Effective static layer opacity ([`El::layer_opacity`]) for node `i`: its own value
     /// multiplied by every ancestor's, clamped to `0.0..=1.0`.
     pub(crate) fn effective_layer_opacity(&self, i: usize) -> f32 {
-        std::iter::successors(Some(i), |&j| self.nodes[j].parent)
+        std::iter::successors(Some(i), |&j| self.nodes[j].parent())
             .map(|j| self.nodes[j].vis.layer_opacity)
             .product::<f32>()
             .clamp(0.0, 1.0)
@@ -261,13 +261,13 @@ impl RuntimeCore {
     pub(crate) fn touched_tracks(&self) -> Vec<(String, &'static str, bool)> {
         let store = self.scene.store();
         let mut out: Vec<_> = store.touched_tracks().map(|(track, node, p)| {
-            let path = self.tree.node_by_id(node).map_or_else(|| format!("node:{}", node.0), |n| n.path.clone());
+            let path = self.tree.node_by_id(node).map_or_else(|| format!("node:{}", node.0), |n| n.path.to_string());
             (path, prop_name(p.0), store.is_active(track))
         }).collect();
         // A growth row's feathered edge (`GrowTrack::mask`) paints as it eases out, after its height
         // has landed: it is a track of its own here.
         out.extend(self.motion.grows.iter().filter(|(_, g)| g.mask > 0.01).filter_map(|(&id, _)| {
-            self.tree.node_by_id(id).map(|n| (n.path.clone(), "mask", true))
+            self.tree.node_by_id(id).map(|n| (n.path.to_string(), "mask", true))
         }));
         out.sort();
         out.dedup();
@@ -328,7 +328,7 @@ impl RuntimeCore {
                 other => other.y() as f32,
             };
             out.push(crate::motion_gate::check::ScrollSample {
-                path: n.path.clone(),
+                path: n.path.to_string(),
                 offset_y,
                 max_y: st.max as f32,
                 pinned: st.pinned(),
@@ -373,7 +373,7 @@ impl RuntimeCore {
                 });
                 let s = self.env.scale;
                 let clip = if self.motion.launches().flying(n.id) {
-                    let dest_top = n.parent
+                    let dest_top = n.parent()
                         .and_then(|p| self.paint.inh_scratch.get(p))
                         .map_or(n.target[1], |h| {
                             let c = self.paint.inh_cold_of(h);
@@ -382,8 +382,8 @@ impl RuntimeCore {
                             ato[1] + (n.target[1] + dy - a[1]) * k
                         });
                     let mut clip = self.motion.launches().slot_clip(&self.scene, n.id, rect[1], dest_top, s).unwrap_or(NO_CLIP);
-                    let parent_clip_top = self.screen_clip_of_parent(n.parent)[1];
-                    let parent_paint_top = n.parent
+                    let parent_clip_top = self.screen_clip_of_parent(n.parent())[1];
+                    let parent_paint_top = n.parent()
                         .and_then(|p| self.paint.inh_scratch.get(p))
                         .map_or(parent_clip_top, |h| h.paint_clip[1].max(parent_clip_top));
                     if self.motion.launches().source_top(n.id).is_some_and(|st| st * s >= parent_paint_top - 1.0) {
@@ -391,7 +391,7 @@ impl RuntimeCore {
                     }
                     clip
                 } else {
-                    flight.map_or_else(|| self.screen_clip_of_parent(n.parent), |f| f.clip.map(|v| v * s))
+                    flight.map_or_else(|| self.screen_clip_of_parent(n.parent()), |f| f.clip.map(|v| v * s))
                 };
                 let (x0, y0) = (rect[0].max(clip[0] / s), rect[1].max(clip[1] / s));
                 let (x1, y1) = ((rect[0] + rect[2]).min(clip[2] / s), (rect[1] + rect[3]).min(clip[3] / s));
@@ -407,9 +407,9 @@ impl RuntimeCore {
                 }
                 // A group_opacity swap under an instant hover group is a deliberate cut (Beta's
                 // status/close swap), for it and what it contains: opacity and transition intent.
-                let up = |from: Option<usize>| std::iter::successors(from, |&pi| self.tree.nodes[pi].parent);
+                let up = |from: Option<usize>| std::iter::successors(from, |&pi| self.tree.nodes[pi].parent());
                 if let Some(gi) = up(Some(i)).find(|&j| self.tree.nodes[j].vis.group_opacity.is_some()) {
-                    let group = up(self.tree.nodes[gi].parent)
+                    let group = up(self.tree.nodes[gi].parent())
                         .map(|pi| &self.tree.nodes[pi])
                         .find(|g| g.vis.tracks_hover_paint() || g.vis_flags.hover_group());
                     if group.and_then(|g| g.hover_motion()).is_some_and(|(e, x)| [e, x].iter().any(|a| matches!(a.curve, rune_motion::Curve::Instant))) {
@@ -443,7 +443,7 @@ impl RuntimeCore {
                     // A launch, and what it carries, leaves under the offsets it launched against
                     // and takes on the scroll's only as it lands.
                     let id = self.tree.nodes[j].id;
-                    let parent = self.tree.nodes[j].parent;
+                    let parent = self.tree.nodes[j].parent();
                     let fix = self.motion.launches().carried(&self.scene, id);
                     if fix != [0.0; 2] {
                         let k = parent.and_then(|p| self.paint.inh_scratch.get(p)).map_or(1.0, |h| self.paint.inh_cold_of(h).still.0);
@@ -471,13 +471,13 @@ impl RuntimeCore {
                 }
                 let secure = n.is_secure();
                 let text_size = (!secure).then(|| {
-                    let spec = n.text.as_deref()?;
+                    let spec = n.text_spec()?;
                     if let (Some(r), Some((_, at))) = (&n.run_layout, &spec.cold.advance_in)
                         && let Some(w) = r.advance(*at, s)
                     {
                         return Some([w, crate::text::spec_height(&r.layout, spec.style, s, spec.exact_lines) / s]);
                     }
-                    let laid = n.text_layout.as_ref()?;
+                    let laid = n.text_layout()?;
                     let l = laid.view();
                     // Parley shapes an empty string as a synthetic space to hold line metrics;
                     // without inline boxes, an empty text node has zero laid-out width.
@@ -493,7 +493,7 @@ impl RuntimeCore {
                     && i < self.commit.memo.present_len
                     && self.commit.layout.mounted_node_index(n.id.0).is_some()
                 {
-                    let parent_node = n.parent.and_then(|pi| self.tree.nodes.get(pi));
+                    let parent_node = n.parent().and_then(|pi| self.tree.nodes.get(pi));
                     inspect::margin_and_flex(self.commit.layout.style(n.taffy), n, parent_node, self.viewport.0)
                 } else {
                     ([0.0; 4], None)
@@ -511,15 +511,15 @@ impl RuntimeCore {
                     inert: !self.allowed(i) || exiting,
                     exiting,
                     flying: self.motion.launches().flying(n.id),
-                    path: n.path.clone(),
-                    key: n.key.clone(),
+                    path: n.path.to_string(),
+                    key: n.key.as_deref().map(str::to_owned),
                     test_id: n.a11y.more.as_deref().and_then(|m| m.test_id.as_deref()).filter(|s| !s.is_empty()).map(str::to_owned),
-                    role: n.role,
+                    role: n.role(),
                     label: n.label.as_deref().map(str::to_owned),
-                    text: match &n.text {
+                    text: match &n.text() {
                         Some(t) => (!secure).then(|| t.source_text_for(n.input.as_deref()).to_owned()),
                         // A text built from several (a rolling label's glyphs) reads as its label.
-                        None => (!secure).then(|| n.label.as_deref().map(str::to_owned)).flatten().filter(|_| n.role == "text"),
+                        None => (!secure).then(|| n.label.as_deref().map(str::to_owned)).flatten().filter(|_| n.role() == "text"),
                     },
                     rect,
                     target: [n.target[0], n.target[1], n.target[2] - n.target[0], n.target[3] - n.target[1]],
@@ -533,12 +533,11 @@ impl RuntimeCore {
                     border_color: (n.vis.border_width() > 0.0).then(|| self.color(n.id, P_BORDER, n.vis.border())),
                     text_color: paint_tracks::text_color(n)
                         .map(|c| paint_tracks::group_tint(n, self.color(n.id, P_TEXT, c), group_lit(&self.scene, n, self.paint.inh_scratch.get(i).map_or(0.0, |h| h.group)))),
-                    text_style: n.text.as_deref().map(|spec| {
+                    text_style: n.text_spec().map(|spec| {
                         let family = if secure {
                             self.text.resolved_family(spec.style.family)
                         } else {
-                            n.text_layout
-                                .as_ref()
+                            n.text_layout()
                                 .and_then(crate::text::resolved_family_of)
                                 .or_else(|| self.text.resolved_family(spec.style.family))
                         };
@@ -556,8 +555,8 @@ impl RuntimeCore {
                     layout: layout_info.1,
                     memo: inspect::innermost_memo(&self.tree.nodes, i),
                     text_size,
-                    wrap: n.text.as_ref().is_some_and(|t| t.wrap),
-                    truncate: n.text.as_ref().is_some_and(|t| t.truncate || t.truncate_fade || t.max_lines > 0),
+                    wrap: n.text().is_some_and(|t| t.wrap),
+                    truncate: n.text().is_some_and(|t| t.truncate || t.truncate_fade || t.max_lines > 0),
                     text_cut: !secure && n.text_cut(s),
                     clips: n.scroll.is_some() || n.vis.clip.is_some() || n.vis.clip_radius.is_some() || !p.mask.is_none(),
                     scroll_axes: [n.scroll.is_some() && n.scroll_axes.x(), n.scroll.is_some() && n.scroll_axes.y()],
@@ -566,7 +565,7 @@ impl RuntimeCore {
                         else { self.scene.get(n.id, P_HOVER).unwrap_or(0.0) },
                     press: self.scene.get(n.id, P_PRESS).unwrap_or(0.0),
                     moving,
-                    parent: n.parent,
+                    parent: n.parent(),
                     visible,
                     revealing,
                     in_growing_row,
@@ -578,7 +577,7 @@ impl RuntimeCore {
                     drag_out: n.handlers.drag_out.is_some(),
                     help: self.node_help_text(i).map(|h| crate::el::help_words(h).into_owned()),
                     description: n.a11y.more.as_deref().and_then(|m| m.description.as_deref()).filter(|d| !d.is_empty()).map(str::to_owned),
-                    selected: n.text.as_ref().filter(|t| t.selectable && !secure).and_then(|t| {
+                    selected: n.text().filter(|t| t.selectable && !secure).and_then(|t| {
                         let (a, b) = selectable::range_in(&sel_ranges, i)?;
                         t.copy_slice(a as u32, b as u32)
                     }),
@@ -589,8 +588,8 @@ impl RuntimeCore {
                     stuck: sticky::scalar_stuck(self.scroll.stuck.get(i).copied().unwrap_or([0.0; 2])),
                     stuck_xy: self.scroll.stuck.get(i).copied().unwrap_or([0.0; 2]),
                     material_fallback: self.paint.material_fallback(n.id),
-                    virtual_extent: self.commit.virtuals.contains_key(&n.path) && n.vis.fill.a == 0.0
-                        && n.vis.border_width() == 0.0 && n.vis.shadows.is_empty() && n.text.is_none() && n.vis.icon.is_none(),
+                    virtual_extent: self.commit.virtuals.contains_key(n.path.as_str()) && n.vis.fill.a == 0.0
+                        && n.vis.border_width() == 0.0 && n.vis.shadows.is_empty() && n.text().is_none() && n.vis.icon.is_none(),
                 })
             })
             .collect();
@@ -725,7 +724,7 @@ impl RuntimeCore {
         self.tree.nodes.iter().enumerate().filter_map(|(i, n)| {
             self.scene.presented(n.id)?;
             let shadows = self.presented_shadows_at(i);
-            (!shadows.is_empty()).then(|| (n.path.clone(), shadows))
+            (!shadows.is_empty()).then(|| (n.path.to_string(), shadows))
         }).collect()
     }
 
@@ -740,15 +739,15 @@ impl RuntimeCore {
                 .then(|| self.commit.layout.first_baseline(n.taffy))
                 .flatten()
                 .or_else(|| {
-                    let spec = n.text.as_deref()?;
-                    let flow = n.text_layout.as_ref()?.view();
+                    let spec = n.text_spec()?;
+                    let flow = n.text_layout()?.view();
                     let base_px = flow.first_baseline()?;
                     let th = commit::text_layout::text_height(spec, flow, s) / s;
                     let oy = commit::text_layout::text_y(spec, n.inset[1], n.local.h - n.inset[3], th);
                     let b = oy + base_px / s;
                     b.is_finite().then_some(b)
                 })?;
-            Some((n.path.clone(), local_b))
+            Some((n.path.to_string(), local_b))
         }).collect()
     }
 

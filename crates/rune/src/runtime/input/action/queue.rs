@@ -25,7 +25,7 @@ pub(in crate::runtime) fn nodes_local_only(nodes: &[Node], i: usize) -> bool {
     if nodes[i].input.as_ref().is_some_and(|inp| inp.local_only) {
         return true;
     }
-    std::iter::successors(nodes[i].parent, |&p| nodes[p].parent)
+    std::iter::successors(nodes[i].parent(), |&p| nodes[p].parent())
         .find_map(|k| nodes[k].handlers.get().and_then(|h| h.local_only))
         .unwrap_or(false)
 }

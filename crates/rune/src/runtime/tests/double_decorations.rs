@@ -223,7 +223,7 @@ fn text_input_double_decorations_shift_across_ime_and_clear_when_secure() {
 
     let ranges_of = |rt: &Runtime<App>| {
         let cold = &rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some("field")).unwrap()
-            .text.as_ref().unwrap().cold;
+            .text().unwrap().cold;
         (cold.double_underlines.clone(), cold.double_strikes.clone())
     };
     assert_eq!(ranges_of(&rt), (vec![(2, 8, Some(DU_C))], vec![(8, 11, Some(DS_C))]));

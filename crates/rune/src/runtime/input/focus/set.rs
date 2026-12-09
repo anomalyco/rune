@@ -9,7 +9,7 @@ impl RuntimeCore {
         let Some(i) = self.live(path) else { return false };
         self.tree.nodes[i].input.is_none()
             && !self.commit.virtual_inputs.contains_key(path)
-            && std::iter::successors(Some(i), |&j| self.tree.nodes[j].parent).any(|j| self.tree.nodes[j].handlers.get().is_some_and(|h| h.modal.is_some()) && self.is_menu_modal(j))
+            && std::iter::successors(Some(i), |&j| self.tree.nodes[j].parent()).any(|j| self.tree.nodes[j].handlers.get().is_some_and(|h| h.modal.is_some()) && self.is_menu_modal(j))
     }
 
     /// Wrapping counter incremented whenever keyboard focus moves to a different element path.
@@ -96,7 +96,7 @@ impl RuntimeCore {
                     self.kbd.native_view_focus.on_clicked_in(view);
                     if !already {
                         self.kbd.native_view_focus.set_syncing_from_platform(true);
-                        let (_moved, _cb_dirty) = self.set_focus_notifying(app, Some(path), false);
+                        let (_moved, _cb_dirty) = self.set_focus_notifying(app, Some(path.to_string()), false);
                         self.kbd.native_view_focus.set_syncing_from_platform(false);
                         changed = true;
                     }
@@ -318,7 +318,7 @@ impl RuntimeCore {
                 if moved && focused && input.reveal_caret_on_focus {
                     reveal_caret = true;
                 }
-                changed |= sync_one(n.path.as_str(), input, n.text.as_mut(), focused);
+                changed |= sync_one(n.path.as_str(), input, n.text_node.as_deref_mut().map(|t| &mut t.spec), focused);
                 if input.edit.masking() == crate::edit::Masking::Shown {
                     saw_revealed = true;
                 }
@@ -365,7 +365,7 @@ impl RuntimeCore {
             }
         }
         if let Some((mark, at)) = self.focused_index().and_then(|f| landmark_of(&self.tree.nodes, f).map(|m| (m, f))) {
-            let (mark, at) = (self.tree.nodes[mark].path.clone(), self.tree.nodes[at].path.clone());
+            let (mark, at) = (self.tree.nodes[mark].path.to_string(), self.tree.nodes[at].path.to_string());
             self.kbd.focus.remember_scope(mark, at);
         }
         self.reconcile_native_view_focus(moved, keep_entry);
@@ -457,12 +457,12 @@ impl RuntimeCore {
         };
         // Each surviving container, nearest first, with its descendants' span in the old tree.
         let mut scopes = Vec::new();
-        let mut scope = self.tree.nodes[at].parent;
+        let mut scope = self.tree.nodes[at].parent();
         while let Some(s) = scope {
             if at_new(s).is_some() {
                 scopes.push((s, (s + 1..self.tree.nodes.len()).find(|&j| !within(j, s)).unwrap_or(self.tree.nodes.len())));
             }
-            scope = self.tree.nodes[s].parent;
+            scope = self.tree.nodes[s].parent();
         }
         // The container itself counts after its children, when it takes focus (a list row whose
         // comment box closed under it).
@@ -473,7 +473,7 @@ impl RuntimeCore {
         let item = |i: usize| survivor(i).filter(|&j| home.is_some() && self.group_in(nodes, j) == home);
         let tab = |i: usize| survivor(i).filter(|&j| self.tab_stop_in(nodes, j));
         let lost_tab_stop = self.tree.nodes[at].focus.order >= 0 && self.focus_group(at).is_none();
-        rescue(lost_tab_stop, at, &scopes, &item, &tab, &survivor).map(|j| nodes[j].path.clone())
+        rescue(lost_tab_stop, at, &scopes, &item, &tab, &survivor).map(|j| nodes[j].path.to_string())
     }
 
     /// [`Self::focus_fallback`] when the old tree holds the part that had focus only as a moved
@@ -501,14 +501,14 @@ impl RuntimeCore {
             let home = self.roving_home_in(nodes, at);
             let item = |m: usize| (can(m) && home.is_some() && self.group_in(nodes, m) == home).then_some(m);
             let tab = |m: usize| (can(m) && self.tab_stop_in(nodes, m)).then_some(m);
-            return rescue(self.tab_stop_in(nodes, at), at, &scopes, &item, &tab, &any).map(|m| nodes[m].path.clone());
+            return rescue(self.tab_stop_in(nodes, at), at, &scopes, &item, &tab, &any).map(|m| nodes[m].path.to_string());
         }
         let mut p = gone;
         while let Some(k) = p.rfind('/') {
             p = &p[..k];
             let Some(j) = nodes.iter().position(|n| n.path == p) else { continue };
             let inside = |m: usize| nodes[m].path.len() > p.len() && nodes[m].path.starts_with(p) && nodes[m].path.as_bytes()[p.len()] == b'/';
-            return std::iter::once(j).chain((j + 1..nodes.len()).take_while(|&m| inside(m))).find(|&m| can(m)).map(|m| nodes[m].path.clone());
+            return std::iter::once(j).chain((j + 1..nodes.len()).take_while(|&m| inside(m))).find(|&m| can(m)).map(|m| nodes[m].path.to_string());
         }
         None
     }

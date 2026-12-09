@@ -66,7 +66,7 @@ fn reference_input_pill_at(core: &RuntimeCore, i: usize, x: f32, y: f32) -> Opti
     if pills.is_empty() { return None; }
     let (rect, ux, uy) = core.unturned_box_and_point(i, x, y);
     let z = core.paint.drawn_scale.get(i).copied().unwrap_or(1.0);
-    let scroll_x = if input.single_line { core.edit.input_scroll.get(&n.path).copied().unwrap_or(0.0) * z } else { 0.0 };
+    let scroll_x = if input.single_line { core.edit.input_scroll.get(n.path.as_str()).copied().unwrap_or(0.0) * z } else { 0.0 };
     core.span_boxes(n, rect, z, pills.iter().map(|&(s, e, _)| (s, e)))
         .into_iter()
         .find(|(_, r)| contains([r[0] - scroll_x, r[1], r[2] - scroll_x, r[3]], ux, uy))
@@ -78,7 +78,7 @@ fn all_pill_boxes(core: &RuntimeCore, i: usize) -> Vec<(usize, [f32; 4])> {
     let input = n.input.as_deref().unwrap();
     let pills = input.edit.display_pills();
     let z = core.paint.drawn_scale.get(i).copied().unwrap_or(1.0);
-    let scroll_x = if input.single_line { core.edit.input_scroll.get(&n.path).copied().unwrap_or(0.0) * z } else { 0.0 };
+    let scroll_x = if input.single_line { core.edit.input_scroll.get(n.path.as_str()).copied().unwrap_or(0.0) * z } else { 0.0 };
     core.span_boxes(n, core.drawn_box(i), z, pills.iter().map(|&(s, e, _)| (s, e)))
         .into_iter()
         .map(|(k, r)| (k, [r[0] - scroll_x, r[1], r[2] - scroll_x, r[3]]))
@@ -177,7 +177,7 @@ fn input_pill_at_single_line_scrolled_matches_full_scan_with_bounded_queries() {
     // Scroll horizontally so pill 20 sits near the left edge of the 180pt field.
     let scroll_x = unscrolled.iter().find(|(k, _)| *k == 20).unwrap().1[0] - 12.0;
     assert!(scroll_x > 100.0, "expected large horizontal scroll, got {scroll_x}");
-    rt.edit.input_scroll.insert(path, scroll_x);
+    rt.edit.input_scroll.insert(path.to_string(), scroll_x);
 
     let scrolled = all_pill_boxes(rt.core(), i);
     let r20 = scrolled.iter().find(|(k, _)| *k == 20).unwrap().1;
@@ -502,7 +502,7 @@ fn on_pill_press_works_on_scrolled_single_line_and_empty_pills() {
     let path = rt.tree.nodes[si].path.clone();
     let unscrolled = all_pill_boxes(rt.core(), si);
     let scroll_x = unscrolled.iter().find(|(k, _)| *k == 20).unwrap().1[0] - 12.0;
-    rt.edit.input_scroll.insert(path, scroll_x);
+    rt.edit.input_scroll.insert(path.to_string(), scroll_x);
     let r20 = all_pill_boxes(rt.core(), si).into_iter().find(|(k, _)| *k == 20).unwrap().1;
     let (mx, my) = ((r20[0] + r20[2]) * 0.5, (r20[1] + r20[3]) * 0.5);
 

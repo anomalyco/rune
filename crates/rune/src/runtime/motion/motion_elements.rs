@@ -107,8 +107,8 @@ impl RuntimeCore {
             if intent(node) || self.motion.landing_holds.holds(node.id) { pass |= MotionElement::LIVE; }
             if self.scroll.scrolls.get(&node.id).is_some_and(ScrollState::moving) { pass |= MotionElement::SCROLLING; }
             if self.motion.grows.get(&node.id).is_some_and(|g| g.moving()) { pass |= MotionElement::GROWING; }
-            let parent = node.parent.map(|p| down[p].0).filter(|&p| p != u32::MAX);
-            let exiting = self.is_exiting(node.id) || node.parent.is_some_and(|p| down[p].2);
+            let parent = node.parent().map(|p| down[p].0).filter(|&p| p != u32::MAX);
+            let exiting = self.is_exiting(node.id) || node.parent().is_some_and(|p| down[p].2);
             down.push((parent.unwrap_or(u32::MAX), pass, exiting));
             if exiting { flags |= MotionElement::EXITING; }
             let Some(p) = self.scene.presented(node.id) else { continue };
@@ -123,23 +123,23 @@ impl RuntimeCore {
             });
             // O(1): the parent's clip and turn were worked out when the frame drew.
             let clip = if self.motion.launches.flying(node.id) { NO_CLIP } else {
-                flight.map_or_else(|| self.screen_clip_of_parent(node.parent), |f| f.clip.map(|v| v * s))
+                flight.map_or_else(|| self.screen_clip_of_parent(node.parent()), |f| f.clip.map(|v| v * s))
             };
             let (x0, y0) = (rect[0].max(clip[0] / s), rect[1].max(clip[1] / s));
             let (x1, y1) = ((rect[0] + rect[2]).min(clip[2] / s), (rect[1] + rect[3]).min(clip[3] / s));
-            let secure = node.a11y.secure || node.text.as_ref().is_some_and(|t| t.redacted)
+            let secure = node.a11y.secure || node.text().is_some_and(|t| t.redacted)
                 || node.input.as_ref().is_some_and(|i| i.edit.is_secure());
-            let text = match &node.text {
+            let text = match &node.text() {
                 Some(t) => t.source_text_for(node.input.as_deref()),
-                None if node.role == "text" => node.label.as_deref().unwrap_or(""),
+                None if node.role() == "text" => node.label.as_deref().unwrap_or(""),
                 None => "",
             };
             let text_hash = if secure { 0 } else { text_hash(text) };
-            if node.role == "text" { flags |= MotionElement::TEXT; }
+            if node.role() == "text" { flags |= MotionElement::TEXT; }
             if node.vis.fill.a > 0.01 || text_hash != 0 { flags |= MotionElement::PAINTS; }
             let v = &node.vis;
-            if v.fill.a == 0.0 && v.border_width() == 0.0 && v.shadows.is_empty() && node.text.is_none() && v.icon.is_none()
-                && !self.commit.virtuals.is_empty() && self.commit.virtuals.contains_key(&node.path)
+            if v.fill.a == 0.0 && v.border_width() == 0.0 && v.shadows.is_empty() && node.text().is_none() && v.icon.is_none()
+                && !self.commit.virtuals.is_empty() && self.commit.virtuals.contains_key(node.path.as_str())
             {
                 flags |= MotionElement::VIRTUAL;
             }

@@ -67,13 +67,13 @@ impl RuntimeCore {
             .filter(|n| !self.is_exiting(n.id))
             .map(|n| {
                 let live = super::paint_tracks::live_colors(n);
-                let mut text = n.text.clone();
+                let mut text = n.text().cloned();
                 if live.text && let Some(t) = &mut text { t.color = Color::TRANSPARENT; }
-                let input_text = n.text.as_deref()
+                let input_text = n.text_spec()
                     .filter(|t| t.is_input_plain_content() && !t.redacted)
                     .and_then(|_| n.input.as_deref().map(|i| i.edit.text.clone()));
                 NodePrint {
-                    path: n.path.clone(),
+                    path: n.path.to_string(),
                     target: n.target,
                     fill: (!live.fill).then_some(n.vis.fill),
                     border: (if live.border { Color::TRANSPARENT } else { n.vis.border() }, n.vis.border_width()),

@@ -120,7 +120,7 @@ fn virtual_rows_scroll_remount_falls_back_when_portal_leaves_or_enters() {
 
     let host = live_index_by_key(&rt, "pop-host").unwrap();
     let r0 = live_index_by_key(&rt, "row0-pop").expect("row 0 portal should mount initially");
-    assert_eq!(rt.core().tree.nodes[r0].parent, Some(host));
+    assert_eq!(rt.core().tree.nodes[r0].parent(), Some(host));
     assert!(live_index_by_key(&rt, "row25-pop").is_none());
 
     // Scroll-only commit (no state change): leaving row 0 and entering row 25 must fall back from
@@ -136,7 +136,7 @@ fn virtual_rows_scroll_remount_falls_back_when_portal_leaves_or_enters() {
         "scrolled-out row's portal must not remain orphaned after scroll remount"
     );
     let r25 = live_index_by_key(&rt, "row25-pop").expect("entering row 25 portal must relocate");
-    assert_eq!(rt.core().tree.nodes[r25].parent, Some(host_after));
+    assert_eq!(rt.core().tree.nodes[r25].parent(), Some(host_after));
 
     // Scroll back to top: row 25 unmounts and row 0 re-mounts into pop-host.
     rt.update_if(|_, tx| {
@@ -147,7 +147,7 @@ fn virtual_rows_scroll_remount_falls_back_when_portal_leaves_or_enters() {
     assert!(live_index_by_key(&rt, "row25-pop").is_none());
     let r0_back = live_index_by_key(&rt, "row0-pop").expect("row 0 portal should return");
     assert_eq!(
-        rt.core().tree.nodes[r0_back].parent,
+        rt.core().tree.nodes[r0_back].parent(),
         live_index_by_key(&rt, "pop-host")
     );
 }
@@ -200,7 +200,7 @@ fn region_virtual_rows_with_portal_survives_unrelated_commit() {
     settle(&mut rt);
     let pop_before = live_index_by_key(&rt, "reg-pop").expect("initial portal missing");
     assert_eq!(
-        rt.core().tree.nodes[pop_before].parent,
+        rt.core().tree.nodes[pop_before].parent(),
         live_index_by_key(&rt, "pop-host")
     );
 
@@ -210,7 +210,7 @@ fn region_virtual_rows_with_portal_survives_unrelated_commit() {
     settle(&mut rt);
     let pop_after = live_index_by_key(&rt, "reg-pop").expect("region virtual_rows dropped portal");
     assert_eq!(
-        rt.core().tree.nodes[pop_after].parent,
+        rt.core().tree.nodes[pop_after].parent(),
         live_index_by_key(&rt, "pop-host")
     );
 }

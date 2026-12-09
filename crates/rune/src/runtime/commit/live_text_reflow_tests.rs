@@ -48,7 +48,7 @@ fn settle<S: 'static>(rt: &mut Runtime<S>, max_frames: usize) -> usize {
 #[test]
 fn size_invariants_hold() {
     assert_eq!(std::mem::size_of::<El>(), 192, "El must remain 192 bytes");
-    assert_eq!(std::mem::size_of::<Node>(), 256, "Node must remain 256 bytes");
+    assert_eq!(std::mem::size_of::<Node>(), 192, "Node must remain 192 bytes");
     assert_eq!(std::mem::size_of::<TextSpec>(), 112, "TextSpec must remain 112 bytes");
     assert!(std::mem::size_of::<TextCold>() <= 96, "TextCold must remain <= 96 bytes");
 }
@@ -133,7 +133,7 @@ fn same_width_and_fixed_size_reflow_updates_stay_on_zero_layout_fast_path() {
         assert_eq!(rt.stats.commits, commits0);
         assert_eq!(rt.stats.layout_nodes, 0, "equal-width tick {tick} must skip Taffy");
         assert_eq!(rt.core().frame.live_layout_gen, layout_gen0);
-        assert_eq!(find_node(&rt, "clock").text.as_ref().unwrap().content, tick);
+        assert_eq!(find_node(&rt, "clock").text().unwrap().content, tick);
     }
 
     // Explicit definite `size(w, h)` outside a baseline row also skips Taffy.
@@ -510,11 +510,11 @@ fn live_text_reflow_supports_text_case_and_live_only_and_degrades_on_conflicts()
     rt.check_live_only(true);
     rt.frame(0.0);
     let w0 = rect_of(&rt, "pill")[2];
-    assert_eq!(find_node(&rt, "cased").text.as_ref().unwrap().content, "OK");
-    assert_eq!(find_node(&rt, "rich").text.as_ref().unwrap().content, "rich");
-    assert!(find_node(&rt, "rich").text.as_ref().unwrap().cold.live.is_none());
-    assert!(!find_node(&rt, "rich").text.as_ref().unwrap().cold.live_reflow);
-    assert!(find_node(&rt, "secret").text.as_ref().unwrap().cold.live.is_none());
+    assert_eq!(find_node(&rt, "cased").text().unwrap().content, "OK");
+    assert_eq!(find_node(&rt, "rich").text().unwrap().content, "rich");
+    assert!(find_node(&rt, "rich").text().unwrap().cold.live.is_none());
+    assert!(!find_node(&rt, "rich").text().unwrap().cold.live_reflow);
+    assert!(find_node(&rt, "secret").text().unwrap().cold.live.is_none());
 
     // Update inside a `Tx::live_only` callback without triggering a debug stale-view warning.
     rt.update(|s, tx: &mut Tx| {
@@ -522,7 +522,7 @@ fn live_text_reflow_supports_text_case_and_live_only_and_degrades_on_conflicts()
         tx.live_only();
     });
     rt.frame(DT);
-    assert_eq!(find_node(&rt, "cased").text.as_ref().unwrap().content, "WIDE STATUS");
+    assert_eq!(find_node(&rt, "cased").text().unwrap().content, "WIDE STATUS");
     assert!(rect_of(&rt, "pill")[2] > w0 + 20.0);
     #[cfg(debug_assertions)]
     assert!(

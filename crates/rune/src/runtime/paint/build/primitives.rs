@@ -490,13 +490,13 @@ impl RuntimeCore {
                 self.instances.push(ring);
             } else {
                 if let Some(rune_motion::LoopKind::OpacityCycle(curve)) = n.looping.as_ref().map(|l| l.kind)
-                    && !self.reduced_motion && n.a11y.hidden && !next.is_some_and(|j| self.tree.nodes[j].parent == Some(i))
+                    && !self.reduced_motion && n.a11y.hidden && !next.is_some_and(|j| self.tree.nodes[j].parent() == Some(i))
                     && !isolate && !in_cache && !skip_paint && loop_vis && base_opacity > 0.0
                     && self.paint.keep.cycles.open.is_none() && !self.paint.keep.cycles.has_open_cycle()
                     && pinh.paint_opacity > 0.0 && loop_value.is_some_and(|v| v > 0.0) && n.vis.layer_opacity == 1.0
                     && n.vis.paint_alpha == 1.0 && bw == 0.0 && raw_border_a == 0.0 && overlay == [0.0; 4]
                     && !n.vis.tracks_hover_paint() && !n.vis.tracks_press() && group_fill.is_none() && group_border.is_none()
-                    && self.instances.len() == primitive_start && n.text.is_none() && n.vis.icon.is_none()
+                    && self.instances.len() == primitive_start && n.text().is_none() && n.vis.icon.is_none()
                     && n.vis.grid.is_none() && n.vis.outline.is_none() && n.input.is_none()
                     && !n.vis.has_shape() && n.vis.pixels.is_none() && n.vis.web_image.is_none() && n.vis.effect.is_none()
                     && n.vis.backdrop_blur == 0.0 && n.material.is_none() && n.native_view.is_none()
@@ -585,7 +585,7 @@ impl RuntimeCore {
         let has_web_image = n.vis.cold.get().is_some_and(|c| c.web_image.is_some());
         let has_native_view = n.cold.get().is_some_and(|c| c.native_view.is_some());
         let web_border_inset = if border_a > 0.0005 || dashed.is_some() { padding } else { [0.0; 4] };
-        let rot_has_children = next.is_some_and(|j| self.tree.nodes[j].parent == Some(i));
+        let rot_has_children = next.is_some_and(|j| self.tree.nodes[j].parent() == Some(i));
         let rot_in_layer = !rot_has_children && (isolate || in_cache || skip_paint || turned);
         let rot_eligible = !rot_has_children
             && !rot_in_layer
@@ -645,7 +645,7 @@ impl RuntimeCore {
                 None => contain_shift,
             }
         };
-        let has_leaf = n.text.is_some() || n.vis.icon.is_some() || n.vis.cold.get().is_some_and(|c| c.shape.is_some() || c.shape_builder.is_some());
+        let has_leaf = n.text().is_some() || n.vis.icon.is_some() || n.vis.cold.get().is_some_and(|c| c.shape.is_some() || c.shape_builder.is_some());
         let still_exact = (moving_to_one && cover.is_none() && has_leaf).then(|| {
             let (_, sa, sat) = pcold.still;
             if (sc - 1.0).abs() <= 1e-5 && pcold.anchor == sa && pcold.anchor_to == sat && own_off_will_snap.is_none() {
@@ -687,7 +687,7 @@ impl RuntimeCore {
                 sx
             }
         });
-        let still_r = still_exact.filter(|_| n.text.is_some()).map(|still_exact| {
+        let still_r = still_exact.filter(|_| n.text().is_some()).map(|still_exact| {
             let still_snapped = if unscaled && snap_rest.is_some() && still_exact == r_exact {
                 r
             } else if snaps && !snap_disabled {

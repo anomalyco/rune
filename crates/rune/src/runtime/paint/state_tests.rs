@@ -26,7 +26,7 @@ fn reference_order(
         .collect();
     ranks.sort_unstable();
     for &(_, i) in ranks.iter().rev() {
-        let parent = tree.nodes[i].parent.map_or(0, |p| p + 1);
+        let parent = tree.nodes[i].parent().map_or(0, |p| p + 1);
         next[i] = first[parent];
         first[parent] = i;
     }

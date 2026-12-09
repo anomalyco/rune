@@ -577,5 +577,5 @@ fn stop_state_reuses_rc_and_preserves_type_sizes_and_scroll_spec_copy() {
     assert!(copy.stick_bottom);
     assert_eq!(std::mem::size_of::<El>(), 192);
     assert!(std::mem::size_of::<Tx>() <= 400);
-    assert_eq!(std::mem::size_of::<Node>(), 256);
+    assert_eq!(std::mem::size_of::<Node>(), 192);
 }

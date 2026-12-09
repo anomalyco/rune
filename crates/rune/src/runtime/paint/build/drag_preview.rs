@@ -94,17 +94,17 @@ fn resolve_preview_dim(d: Dimension, source_dim: f32) -> (Dimension, bool) {
 
 /// Clones only the visual, layout, and text state of `old` for a standalone preview subtree.
 fn clone_visual_node(old: &Node, id: NodeId, parent: Option<usize>, local: MRect, target: [f32; 4]) -> Node {
-    let mut text = old.text.clone();
+    let mut text_node = old.text_node.clone();
     let mut cold = old.cold.clone();
     if let Some(c) = cold.get_mut_if_some() {
         // Materialize direct-borrowed input text before dropping `c.input` so standalone preview
         // nodes stay self-contained (zero extra allocation by moving the cloned `edit.text`).
         if let Some(mut inp) = c.input.take()
-            && text.as_deref().is_some_and(TextSpec::is_input_plain_content)
-            && let Some(t) = text.as_mut()
+            && text_node.as_deref().is_some_and(|tn| tn.spec.is_input_plain_content())
+            && let Some(tn) = text_node.as_deref_mut()
         {
-            t.content = std::mem::take(&mut inp.edit.text);
-            t.set_input_plain_content(false);
+            tn.spec.content = std::mem::take(&mut inp.edit.text);
+            tn.spec.set_input_plain_content(false);
         }
         c.focus = Default::default();
         c.time_scale = 1.0;
@@ -119,12 +119,13 @@ fn clone_visual_node(old: &Node, id: NodeId, parent: Option<usize>, local: MRect
     node_flags.set_pin(old.pin());
     node_flags.set(types::NodeFlags::IN_FLOW, old.in_flow());
     Node {
-        id, path: old.path.clone(), key: old.key.clone(), role: "group", parent,
-        text, text_layout: old.text_layout.clone(),
+        id, path: old.path.clone(), key: old.key.clone(),
+        text_node,
         handlers: Default::default(), cold,
-        vis: old.vis.clone(), hover_within: None, text_epoch: old.text_epoch,
+        vis: old.vis.clone(), hover_within: None,
         target, local, inset: old.inset, motion: Spring::NONE, taffy: old.taffy, epoch: old.epoch,
-        flags: node_flags, vis_flags: old.vis_flags, inert: true, selection_off: true,
+        flags: node_flags, parent_idx: types::ParentIdx::from_option(parent), role_tag: crate::el::RoleTag::GROUP,
+        vis_flags: old.vis_flags, inert: true, selection_off: true,
         flow: old.flow,
     }
 }
@@ -145,7 +146,7 @@ fn populate_preview_scene(
         let opacity = if i == 0 && let Some(ov) = root_opacity_override { ov } else { live_presented.map_or(n.vis.opacity, |p| p.opacity) };
         let radii = live_presented.map_or_else(|| n.vis.radii(), |p| p.radius.0);
         let mut spec = NodeSpec::new(n.local).opacity(opacity).radius(Corners(radii)).transition(Transition::none());
-        if let Some(p) = n.parent { spec = spec.parent(nodes[p].id); }
+        if let Some(p) = n.parent() { spec = spec.parent(nodes[p].id); }
         scene.insert(n.id, spec, Mount::Initial);
 
         if n.vis.offset != [0.0; 2] && live_scene.is_none() {
@@ -257,12 +258,12 @@ impl RuntimeCore {
             node_index.insert(nodes[i].id, i);
             let mut l = taffy.box_layout(nodes[i].taffy);
             if i == 0 { l.x = 0.0; l.y = 0.0; }
-            if let Some(p) = nodes[i].parent.filter(|&p| nodes[p].flow == crate::el::Flow::Rtl && nodes[i].pin() == crate::el::Pin::Flowing) {
+            if let Some(p) = nodes[i].parent().filter(|&p| nodes[p].flow == crate::el::Flow::Rtl && nodes[i].pin() == crate::el::Pin::Flowing) {
                 l.x = nodes[p].local.w - l.x - l.w;
             }
             if nodes[i].flow == crate::el::Flow::Rtl { l.inset.swap(0, 2); }
             nodes[i].local = MRect::new(l.x, l.y, l.w, l.h);
-            let (px, py) = nodes[i].parent.map_or((0.0, 0.0), |p| (nodes[p].target[0], nodes[p].target[1]));
+            let (px, py) = nodes[i].parent().map_or((0.0, 0.0), |p| (nodes[p].target[0], nodes[p].target[1]));
             let (x, y) = (px + l.x, py + l.y);
             nodes[i].target = [x, y, x + l.w, y + l.h];
             nodes[i].inset = l.inset;
@@ -270,10 +271,10 @@ impl RuntimeCore {
             nodes[i].selection_off = true;
         }
         for i in 0..nodes.len() {
-            if nodes[i].text.is_none() { continue; }
+            if nodes[i].text().is_none() { continue; }
             let w = (nodes[i].local.w - nodes[i].inset[0] - nodes[i].inset[2]).max(0.0);
             relayout::lay_out_text(&mut self.text, &mut nodes[i], w, scale);
-            if nodes[i].text.as_ref().is_some_and(|t| {
+            if nodes[i].text().is_some_and(|t| {
                 !t.cold.inline_boxes.is_empty() || t.cold.trailing_last_line.is_some() || !t.cold.line_widgets.is_empty()
             }) {
                 inline::place_inline_children(&mut taffy, &mut self.text, &mut nodes, i, scale);
@@ -326,7 +327,7 @@ impl RuntimeCore {
 
         for (new_idx, &old_idx) in live_order.iter().enumerate() {
             let old = &self.tree.nodes[old_idx];
-            let new_parent = if new_idx == 0 { None } else { old.parent.and_then(|p| old_to_new.get(&p).copied()) };
+            let new_parent = if new_idx == 0 { None } else { old.parent().and_then(|p| old_to_new.get(&p).copied()) };
             let rect = self.source_drag_rect(old_idx).unwrap_or([
                 old.target[0], old.target[1],
                 (old.target[2] - old.target[0]).max(0.0), (old.target[3] - old.target[1]).max(0.0),
@@ -421,7 +422,7 @@ impl RuntimeCore {
         // Cross-window Retina <-> non-Retina drags: re-shape preview text at this window's scale.
         if (prepared.scale - s).abs() > 1e-4 {
             for n in &mut prepared.nodes {
-                if n.text.is_some() {
+                if n.text().is_some() {
                     let w = (n.local.w - n.inset[0] - n.inset[2]).max(0.0);
                     relayout::lay_out_text(&mut self.text, n, w, s);
                 }
@@ -505,7 +506,7 @@ impl RuntimeCore {
         let (mut layers, mut active_cache): (Vec<(usize, usize, usize)>, Option<ActiveCache>) = (Vec::new(), None);
 
         for i in 0..n_nodes {
-            let (is_root, node_id, node_parent) = (i == 0, self.tree.nodes[i].id, self.tree.nodes[i].parent);
+            let (is_root, node_id, node_parent) = (i == 0, self.tree.nodes[i].id, self.tree.nodes[i].parent());
             if !is_root { self.close_layers(Some(node_parent), &mut layers, &mut active_cache, &mut glyph_count); }
             let Some(p) = self.scene.presented(node_id) else { continue };
             let mut pinh = if is_root {
@@ -532,7 +533,7 @@ impl RuntimeCore {
             let mut isolate = effective_opacity > 0.001
                 && (p.blur > 0.0
                     || (paint_own > 0.001 && paint_own < 1.0
-                        && (next.is_some_and(|j| self.tree.nodes[j].parent == Some(i))
+                        && (next.is_some_and(|j| self.tree.nodes[j].parent() == Some(i))
                             || n.vis.resolve_shape(shape_size, s, self.paint.passive_shape_mode).is_some_and(|sh| sh.overlaps())
                             || (n.vis.layer_opacity < 1.0 && own_paints(n) >= 2))));
             let (mut clip, mut fade, mut fade_origin, mut rounded) =
@@ -553,7 +554,7 @@ impl RuntimeCore {
             ];
             let (anchor, anchor_to) = if (own_sc - 1.0).abs() > 1e-5 { (centre, centre_to) } else { (pcold.anchor, pcold.anchor_to) };
             let blur = pcold.blur + p.blur * sc;
-            let text_bleed = n.text.as_deref().map_or(0.0, TextSpec::paint_bleed_pt);
+            let text_bleed = n.text_spec().map_or(0.0, TextSpec::paint_bleed_pt);
             let shadow_margin = n.vis.shadows.iter().enumerate().fold(0.0f32, |acc, (k, sh)| {
                 if sh.inset { acc } else {
                     let at = self.shadow_at(n.id, k, sh);

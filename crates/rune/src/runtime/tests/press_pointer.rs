@@ -254,7 +254,7 @@ fn press_point_reports_local_and_window_coords_across_press_handlers_and_none_fo
 
     // 9. Accessibility Invoke -> None.
     let btn_path = rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some("btn")).unwrap().path.clone();
-    rt.core_mut().queue_a11y_press(btn_path);
+    rt.core_mut().queue_a11y_press(btn_path.to_string());
     rt.frame(0.0);
     assert_eq!(rt.state.events.pop(), Some(("press", None, false, crate::PointerButton::Primary)));
 }

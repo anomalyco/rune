@@ -108,7 +108,7 @@ impl RuntimeCore {
             if stop_at == Some(p) {
                 break;
             }
-            parent = self.tree.nodes[p].parent;
+            parent = self.tree.nodes[p].parent();
         }
         if let Some(rec) = self.paint.fast.snapshot.as_deref_mut() {
             for &p in chain.iter().rev() {
@@ -153,7 +153,7 @@ impl RuntimeCore {
                 while let Some(&scope) = rec.scopes.last() {
                     let mut parent = node_parent;
                     while parent.is_some_and(|p| p != scope.ancestor) {
-                        parent = nodes[parent.unwrap()].parent;
+                        parent = nodes[parent.unwrap()].parent();
                     }
                     if parent == Some(scope.ancestor) {
                         break;

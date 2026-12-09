@@ -243,12 +243,12 @@ fn check_section_collapse(shape: CollapseShape) {
         let key = if matches!(shape, CollapseShape::VirtualSections) { "section-row-0" } else { "first-header" };
         let header = els.iter().find(|e| e.key.as_deref() == Some(key)).unwrap();
         let i = rt.core().node_index(&header.path).unwrap();
-        let p = rt.tree.nodes[i].parent.unwrap();
+        let p = rt.tree.nodes[i].parent().unwrap();
         let outer = els.iter().find(|e| e.key.as_deref() == Some("outer-row")).unwrap();
         let a = rt.core().node_index(&outer.path).unwrap();
         if rt.motion.grows[&rt.tree.nodes[a].id].shutting_fold() { closing_frames += 1; }
         let section_bottom = if matches!(shape, CollapseShape::VirtualSections) {
-            let v = &rt.commit.virtuals[&rt.tree.nodes[p].path];
+            let v = &rt.commit.virtuals[rt.tree.nodes[p].path.as_str()];
             (f64::from(rt.scroll.sticky_frame[p][2]) - 2.0 * f64::from(v.before) + v.section_end(0).unwrap()) as f32
         } else {
             rt.scroll.sticky_frame[p][3]
@@ -349,7 +349,7 @@ fn nested_thought_sticky_retarget_partial_reopen_does_not_keep_stale_section_shr
         let els = rt.elements();
         let header = els.iter().find(|e| e.key.as_deref() == Some("first-header")).unwrap();
         let i = rt.core().node_index(&header.path).unwrap();
-        let p = rt.tree.nodes[i].parent.unwrap();
+        let p = rt.tree.nodes[i].parent().unwrap();
         let outer = els.iter().find(|e| e.key.as_deref() == Some("outer-row")).unwrap();
         let a = rt.core().node_index(&outer.path).unwrap();
         saw_closing |= rt.motion.grows[&rt.tree.nodes[a].id].shutting_fold();

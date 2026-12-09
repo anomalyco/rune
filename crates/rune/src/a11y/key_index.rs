@@ -149,7 +149,7 @@ impl<'a> Relations<'a> {
     pub(super) fn keyed(&self, view: SemanticView<'_>, i: usize, key: &str) -> Option<usize> {
         let index = self.get_index(view);
         let nodes = view.nodes();
-        let mut scope = nodes[i].parent;
+        let mut scope = nodes[i].parent();
         let mut skip: Option<(usize, usize)> = None;
         while let Some(s) = scope {
             let end = index.ends[s];
@@ -157,7 +157,7 @@ impl<'a> Relations<'a> {
                 return Some(j);
             }
             skip = Some((s + 1, end));
-            scope = nodes[s].parent;
+            scope = nodes[s].parent();
         }
         None
     }
@@ -192,7 +192,7 @@ impl<'a> Relations<'a> {
                 return Some(j);
             }
             skip = Some((s + 1, end));
-            scope = nodes[s].parent;
+            scope = nodes[s].parent();
         }
         index.live_named(view, key).filter(|&j| j != i && self.in_tree(view, j))
     }
@@ -235,14 +235,14 @@ impl KeyIndex {
         let mut by_key: FxHashMap<u64, Vec<usize>> = FxHashMap::default();
         for (i, n) in nodes.iter().enumerate() {
             let is_exit = has_exiting
-                && (view.is_exiting(n.id) || n.parent.is_some_and(|p| exiting[p]));
+                && (view.is_exiting(n.id) || n.parent().is_some_and(|p| exiting[p]));
             if is_exit {
                 exiting[i] = true;
             }
-            if !view.scene_contains(n.id) || n.parent.is_some_and(|p| unmounted[p]) {
+            if !view.scene_contains(n.id) || n.parent().is_some_and(|p| unmounted[p]) {
                 unmounted[i] = true;
             }
-            while open.last().is_some_and(|&a| Some(a) != n.parent) {
+            while open.last().is_some_and(|&a| Some(a) != n.parent()) {
                 if let Some(done) = open.pop() {
                     ends[done] = i;
                 }
@@ -250,7 +250,7 @@ impl KeyIndex {
             // Trailing nodes whose `parent` was already closed (exiting subtrees appended after
             // `present_len`) drain `open` above so `ends[]` stops at the tail boundary; leaving
             // them unopened prevents stretching live sibling spans.
-            if n.parent.is_none() || open.last() == n.parent.as_ref() {
+            if n.parent().is_none() || open.last() == n.parent().as_ref() {
                 open.push(i);
             }
             if !is_exit && let Some(key) = n.key.as_deref() {
@@ -275,7 +275,7 @@ impl KeyIndex {
         let mut exiting = if has_exiting { vec![false; nodes.len()] } else { Vec::new() };
         let mut by_path: FxHashMap<u64, Vec<usize>> = FxHashMap::with_capacity_and_hasher(nodes.len(), Default::default());
         for (i, n) in nodes.iter().enumerate() {
-            if has_exiting && (view.is_exiting(n.id) || n.parent.is_some_and(|p| exiting[p])) {
+            if has_exiting && (view.is_exiting(n.id) || n.parent().is_some_and(|p| exiting[p])) {
                 exiting[i] = true;
                 continue;
             }

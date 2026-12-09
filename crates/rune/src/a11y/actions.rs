@@ -226,21 +226,21 @@ pub(crate) fn action_fenced(
     );
     let focusable = view.can_focus(i);
     match (request.action, link) {
-        (Ak::Click, Some(k)) if enabled => host.queue_a11y_link(path, k, queued_fence),
+        (Ak::Click, Some(k)) if enabled => host.queue_a11y_link(path.to_string(), k, queued_fence),
         (Ak::ShowContextMenu, Some(k)) if enabled => {
             let Some((_, r)) = view.link_boxes_for(i, k, view.drawn_box(i)).into_iter().next() else {
                 return Err(SemanticActionRejection::Unsupported);
             };
             let ev = view.pointer_event(i, r[0], r[3]).with_mouse();
-            host.queue_a11y_link_secondary(path, k, ev, queued_fence);
+            host.queue_a11y_link_secondary(path.to_string(), k, ev, queued_fence);
         }
-        (Ak::Focus, Some(k)) if focusable => host.queue_a11y(path, A11yAct::Focus(Some(k)), queued_fence),
-        (Ak::Click, None) if pressable => host.queue_a11y_press(path, queued_fence),
-        (Ak::Click, None) if input => host.queue_a11y(path, A11yAct::Focus(None), queued_fence),
-        (Ak::Focus, None) if focusable => host.queue_a11y(path, A11yAct::Focus(None), queued_fence),
+        (Ak::Focus, Some(k)) if focusable => host.queue_a11y(path.to_string(), A11yAct::Focus(Some(k)), queued_fence),
+        (Ak::Click, None) if pressable => host.queue_a11y_press(path.to_string(), queued_fence),
+        (Ak::Click, None) if input => host.queue_a11y(path.to_string(), A11yAct::Focus(None), queued_fence),
+        (Ak::Focus, None) if focusable => host.queue_a11y(path.to_string(), A11yAct::Focus(None), queued_fence),
         (Ak::Expand | Ak::Collapse, None) if pressable && expanded.is_some() => {
             if expanded == Some(request.action == Ak::Collapse) {
-                host.queue_a11y_press(path, queued_fence);
+                host.queue_a11y_press(path.to_string(), queued_fence);
             } else {
                 return Err(SemanticActionRejection::Unsupported);
             }
@@ -248,7 +248,7 @@ pub(crate) fn action_fenced(
         (Ak::ShowContextMenu, None) if secondary => {
             let r = view.drawn_box(i);
             let ev = view.pointer_event(i, r[0], r[3]).with_mouse();
-            host.queue_a11y_secondary_press(path, ev, queued_fence);
+            host.queue_a11y_secondary_press(path.to_string(), ev, queued_fence);
         }
         (Ak::CustomAction, None) if enabled => {
             let Some(ActionData::CustomAction(target_id)) = request.data else {
@@ -262,16 +262,16 @@ pub(crate) fn action_fenced(
                 return Err(SemanticActionRejection::Unsupported);
             };
             let action_id = actions[pos].id.clone();
-            host.queue_a11y(path, A11yAct::CustomAction(action_id), queued_fence);
+            host.queue_a11y(path.to_string(), A11yAct::CustomAction(action_id), queued_fence);
         }
         (Ak::CustomAction, _) => return Err(SemanticActionRejection::Unsupported),
-        (Ak::Increment, None) if steps => host.queue_a11y(path, A11yAct::Step(1), queued_fence),
-        (Ak::Decrement, None) if steps => host.queue_a11y(path, A11yAct::Step(-1), queued_fence),
+        (Ak::Increment, None) if steps => host.queue_a11y(path.to_string(), A11yAct::Step(1), queued_fence),
+        (Ak::Decrement, None) if steps => host.queue_a11y(path.to_string(), A11yAct::Step(-1), queued_fence),
         (Ak::SetValue, None) if editable && matches!(request.data, Some(ActionData::Value(_))) => {
             let Some(ActionData::Value(v)) = &request.data else {
                 return Err(SemanticActionRejection::Unsupported);
             };
-            host.queue_a11y(path, A11yAct::SetValue(zeroize::Zeroizing::new(v.to_string())), queued_fence);
+            host.queue_a11y(path.to_string(), A11yAct::SetValue(zeroize::Zeroizing::new(v.to_string())), queued_fence);
         }
         // A range control with `on_set_value` takes the target value directly, clamped to its range.
         (Ak::SetValue, None) if sets_value => {
@@ -288,7 +288,7 @@ pub(crate) fn action_fenced(
                 }
                 None => target,
             };
-            host.queue_a11y(path, A11yAct::SetNumericValue(clamped), queued_fence);
+            host.queue_a11y(path.to_string(), A11yAct::SetNumericValue(clamped), queued_fence);
         }
         // A slider with only `on_step` and a stated step takes a number as that many steps from
         // its last built value; any earlier queued steps on the same element are replaced so
@@ -307,10 +307,10 @@ pub(crate) fn action_fenced(
             if delta == 0 {
                 return if had_steps { Ok(()) } else { Err(SemanticActionRejection::Unsupported) };
             }
-            host.queue_a11y(path, A11yAct::Step(delta), queued_fence);
+            host.queue_a11y(path.to_string(), A11yAct::Step(delta), queued_fence);
         }
         (Ak::ReplaceSelectedText, None) if editable => match &request.data {
-            Some(ActionData::Value(v)) => host.queue_a11y(path, A11yAct::Replace(zeroize::Zeroizing::new(v.to_string())), queued_fence),
+            Some(ActionData::Value(v)) => host.queue_a11y(path.to_string(), A11yAct::Replace(zeroize::Zeroizing::new(v.to_string())), queued_fence),
             _ => return Err(SemanticActionRejection::Unsupported),
         },
         (Ak::SetValue | Ak::ReplaceSelectedText, None) if has_access && read_only => {
@@ -333,7 +333,7 @@ pub(crate) fn action_fenced(
                     let at = |b: usize| input.edit.display_index(input.edit.text.floor_char_boundary(b.min(input.edit.text.len())));
                     (at(sel.anchor.character_index), at(sel.focus.character_index))
                 };
-                host.queue_a11y(path, A11yAct::Select(a, b), queued_fence);
+                host.queue_a11y(path.to_string(), A11yAct::Select(a, b), queued_fence);
                 return Ok(());
             }
             let Some((_, lines)) = text::node_lines(view, i) else {
@@ -347,7 +347,7 @@ pub(crate) fn action_fenced(
             let (Some(a), Some(b)) = (byte(sel.anchor), byte(sel.focus)) else {
                 return Err(SemanticActionRejection::Unsupported);
             };
-            host.queue_a11y(path, A11yAct::Select(a, b), queued_fence);
+            host.queue_a11y(path.to_string(), A11yAct::Select(a, b), queued_fence);
         }
         (Ak::SetTextSelection, None) if enabled && !n.is_secure() && view.is_caret_browsing_node(n) => {
             let Some(ActionData::SetTextSelection(sel)) = &request.data else {
@@ -360,14 +360,14 @@ pub(crate) fn action_fenced(
                 if !view.caret_browsing_contains(i, ti) { return None; }
                 let (_, lines) = text::node_lines(view, ti)?;
                 let byte = text::byte_at(&lines, line as usize - 1, p.character_index)?;
-                Some((nodes[ti].path.clone(), byte))
+                Some((nodes[ti].path.to_string(), byte))
             };
             let (Some((anchor_path, anchor)), Some((focus_path, focus))) = (resolve(sel.anchor), resolve(sel.focus)) else {
                 return Err(SemanticActionRejection::Unsupported);
             };
-            host.queue_a11y(path, A11yAct::SelectText { anchor_path, anchor, focus_path, focus }, queued_fence);
+            host.queue_a11y(path.to_string(), A11yAct::SelectText { anchor_path, anchor, focus_path, focus }, queued_fence);
         }
-        (Ak::ScrollIntoView, _) => host.queue_a11y(path, A11yAct::ScrollIntoView, queued_fence),
+        (Ak::ScrollIntoView, _) => host.queue_a11y(path.to_string(), A11yAct::ScrollIntoView, queued_fence),
         (Ak::ScrollUp | Ak::ScrollDown | Ak::ScrollLeft | Ak::ScrollRight, None) if scrolls => {
             let pages = !matches!(request.data, Some(ActionData::ScrollUnit(ScrollUnit::Item)));
             let (x, y) = match request.action {
@@ -379,11 +379,11 @@ pub(crate) fn action_fenced(
             // Only an axis that can actually scroll takes the action.
             let can_scroll = scroll_axes.is_some_and(|(ymax, xmax)| if y != 0 { ymax > 0.0 } else { xmax > 0.0 });
             if !can_scroll { return Err(SemanticActionRejection::Unsupported); }
-            host.queue_a11y(path, A11yAct::Scroll { x, y, pages }, queued_fence);
+            host.queue_a11y(path.to_string(), A11yAct::Scroll { x, y, pages }, queued_fence);
         }
         (Ak::SetScrollOffset, None) if scrolls => match request.data {
             Some(ActionData::SetScrollOffset(p)) if p.x.is_finite() && p.y.is_finite() => {
-                host.queue_a11y(path, A11yAct::ScrollTo(clamp_scroll_offset(p.x), clamp_scroll_offset(p.y)), queued_fence)
+                host.queue_a11y(path.to_string(), A11yAct::ScrollTo(clamp_scroll_offset(p.x), clamp_scroll_offset(p.y)), queued_fence)
             }
             _ => return Err(SemanticActionRejection::Unsupported),
         },
@@ -402,7 +402,7 @@ pub(crate) fn action_fenced(
 /// Nearest live, enabled, allowed strict ancestor of `i` with `El::on_a11y_action`.
 pub(crate) fn action_ancestor(view: SemanticView<'_>, i: usize) -> Option<usize> {
     let nodes = view.nodes();
-    std::iter::successors(nodes[i].parent, |&j| nodes[j].parent)
+    std::iter::successors(nodes[i].parent(), |&j| nodes[j].parent())
         .take_while(|&j| view.allowed(j) && !view.subtree_exiting(j))
         .find(|&j| {
             let n = &nodes[j];
@@ -446,8 +446,8 @@ fn queue_delegate_to(
         return false;
     }
     let path = n.path.clone();
-    let target_key = n.key.clone().unwrap_or_else(|| path.clone());
-    host.queue_a11y(path, A11yAct::Delegate { target_key, action, proxy }, fence);
+    let target_key = n.key.as_deref().unwrap_or(path.as_str()).to_owned();
+    host.queue_a11y(path.to_string(), A11yAct::Delegate { target_key, action, proxy }, fence);
     true
 }
 
@@ -556,7 +556,7 @@ pub(crate) fn run(
                 if let Some(id) = proxy
                     && (nodes[i].id != id || !explicit_a11y_allowed(view, i, action))
                 { return false; }
-                std::iter::successors(nodes[i].parent, |&j| nodes[j].parent)
+                std::iter::successors(nodes[i].parent(), |&j| nodes[j].parent())
                     .take_while(|&j| view.allowed(j) && !view.subtree_exiting(j))
                     .filter_map(|j| {
                         let n = &nodes[j];

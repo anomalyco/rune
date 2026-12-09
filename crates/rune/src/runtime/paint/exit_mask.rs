@@ -93,7 +93,7 @@ impl RuntimeCore {
             if exiting[i] {
                 continue;
             }
-            if let Some(p) = self.tree.nodes[i].parent {
+            if let Some(p) = self.tree.nodes[i].parent() {
                 exiting[i] = if p < i {
                     exiting[p]
                 } else {
@@ -104,7 +104,7 @@ impl RuntimeCore {
                             any = true;
                             break;
                         }
-                        cur = self.tree.nodes[k].parent;
+                        cur = self.tree.nodes[k].parent();
                     }
                     any
                 };
@@ -132,7 +132,7 @@ impl RuntimeCore {
             if self.is_exiting(self.tree.nodes[i].id) {
                 return true;
             }
-            let Some(parent) = self.tree.nodes[i].parent else {
+            let Some(parent) = self.tree.nodes[i].parent() else {
                 return false;
             };
             i = parent;

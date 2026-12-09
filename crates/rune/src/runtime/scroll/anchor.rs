@@ -68,7 +68,7 @@ impl RuntimeCore {
     /// whose top lies above the viewport top, while leaving whole-row virtual lists to
     /// `VirtualList`'s own anchor path.
     fn anchor_candidates(&self, s: usize) -> Vec<usize> {
-        if self.commit.virtuals.contains_key(&self.tree.nodes[s].path) {
+        if self.commit.virtuals.contains_key(self.tree.nodes[s].path.as_str()) {
             return Vec::new();
         }
         let top = self.paint.drawn[s][1];
@@ -91,16 +91,16 @@ impl RuntimeCore {
         out: &mut Vec<usize>,
     ) -> bool {
         let mut j = parent + 1;
-        while j < self.tree.nodes.len() && self.tree.nodes[j].parent.is_some_and(|p| p >= parent) {
+        while j < self.tree.nodes.len() && self.tree.nodes[j].parent().is_some_and(|p| p >= parent) {
             let child = j;
             j += 1;
-            while j < self.tree.nodes.len() && self.tree.nodes[j].parent.is_some_and(|p| p >= child) {
+            while j < self.tree.nodes.len() && self.tree.nodes[j].parent().is_some_and(|p| p >= child) {
                 j += 1;
             }
-            if self.tree.nodes[child].parent != Some(parent) { continue; }
+            if self.tree.nodes[child].parent() != Some(parent) { continue; }
             if !self.anchor_candidate_ok(child, top, bottom) { continue; }
 
-            let is_virtual = self.commit.virtuals.contains_key(&self.tree.nodes[child].path);
+            let is_virtual = self.commit.virtuals.contains_key(self.tree.nodes[child].path.as_str());
             let inner_scroller = self.tree.nodes[child].scroll.is_some() && self.tree.nodes[child].scroll_axes.y();
             let has_children = depth_left > 0 && !inner_scroller && child + 1 < j;
             let starts_above = self.paint.drawn[child][1] < top - 0.5;

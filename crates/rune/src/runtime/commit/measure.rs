@@ -191,7 +191,7 @@ impl Measurement<'_> {
         if let Some(&id) = self.path_ids.get(path) { return id; }
         let id = NodeId(*self.next_id);
         *self.next_id += 1;
-        self.path_ids.insert(path.to_owned(), id);
+        self.path_ids.insert(types::NodePath::from(path), id);
         id
     }
 
@@ -647,7 +647,7 @@ impl Measurement<'_> {
             // quietly, as `populate_virtual_children` marks a list's rows.
             for (path, quiet) in self.kept_lists.drain(..) {
                 let Some(list) = nodes.iter().position(|n| n.path == path) else { continue };
-                for (n, quiet) in nodes[list + 1..].iter_mut().take_while(|n| n.parent >= Some(list)).filter(|n| n.parent == Some(list)).zip(quiet) {
+                for (n, quiet) in nodes[list + 1..].iter_mut().take_while(|n| n.parent() >= Some(list)).filter(|n| n.parent() == Some(list)).zip(quiet) {
                     n.set_virtual_mount(quiet);
                 }
             }
@@ -676,9 +676,9 @@ impl RuntimeCore {
                 let mut limit = self.tree.nodes.len();
                 while limit > 0 {
                     limit -= 1;
-                    let Some(p) = self.tree.nodes[i].parent else { break };
+                    let Some(p) = self.tree.nodes[i].parent() else { break };
                     if self.tree.nodes[p].path == *path {
-                        v.focused_row = self.tree.nodes[i].key.clone();
+                        v.focused_row = self.tree.nodes[i].key.as_deref().map(str::to_owned);
                         break;
                     }
                     if let Some(oi) = portal::portal_owner_index(&self.tree, i) {

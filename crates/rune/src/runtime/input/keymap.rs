@@ -387,7 +387,7 @@ impl RuntimeCore {
                 .filter(|&i| self.allowed(i) && !self.subtree_exiting(i))
         };
         let Some(start) = start else { return Vec::new() };
-        std::iter::successors(Some(start), |&j| self.tree.nodes[j].parent)
+        std::iter::successors(Some(start), |&j| self.tree.nodes[j].parent())
             .take_while(|&j| {
                 self.allowed(j)
                     && !self.subtree_exiting(j)
@@ -421,7 +421,7 @@ impl RuntimeCore {
         PendingScope {
             focus_gen: self.kbd.focus_gen,
             focus_path: self.kbd.focus.owned(),
-            layer_path: layer_scope.map(|l| self.tree.nodes[l].path.clone()),
+            layer_path: layer_scope.map(|l| self.tree.nodes[l].path.to_string()),
             modal_top: self.kbd.modal_focus.top().map(str::to_owned),
             context,
         }

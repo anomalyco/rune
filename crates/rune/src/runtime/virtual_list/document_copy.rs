@@ -38,7 +38,7 @@ fn relative_path(path: &str, base: Option<&str>) -> String {
 impl TreeState {
     /// Nearest `virtual_document_copy` provider on `list_node` or an ancestor wrapping it.
     pub(in crate::runtime::selection) fn virtual_document_copy_provider(&self, list_node: usize) -> Option<(usize, VirtualDocumentCopy)> {
-        let p = std::iter::successors(Some(list_node), |&p| self.nodes[p].parent)
+        let p = std::iter::successors(Some(list_node), |&p| self.nodes[p].parent())
             .find(|&p| self.nodes[p].handlers.virtual_document_copy.is_some())?;
         Some((p, self.nodes[p].handlers.virtual_document_copy.clone()?))
     }
@@ -73,7 +73,7 @@ impl RuntimeCore {
             let va = self.virtual_end_of(h, a)?;
             let list_node = self.selection_live(&va.list_path)?;
             let inner_selection_copy = matches!(h, EndRef::Mounted(i)
-                if std::iter::successors(Some(i), |&p| self.tree.nodes[p].parent)
+                if std::iter::successors(Some(i), |&p| self.tree.nodes[p].parent())
                     .take_while(|&p| p != list_node)
                     .any(|p| self.tree.nodes[p].handlers.selection_copy.is_some()));
             let start = VirtualDocumentEndpoint {
@@ -117,7 +117,7 @@ impl RuntimeCore {
         }
         let list_node = self.selection_live(&va.list_path)?;
         let inner_selection_copy = matches!((first_end, last_end), (EndRef::Mounted(i0), EndRef::Mounted(i1))
-            if std::iter::successors(Some(i0), |&p| self.tree.nodes[p].parent)
+            if std::iter::successors(Some(i0), |&p| self.tree.nodes[p].parent())
                 .take_while(|&p| p != list_node)
                 .any(|p| self.tree.nodes[p].handlers.selection_copy.is_some() && self.tree.is_descendant(i1, p)));
         let start = VirtualDocumentEndpoint {
@@ -168,7 +168,7 @@ impl RuntimeCore {
                 EndRef::Mounted(i) => {
                     let Some(g) = self.selection_live(g_path) else { return false };
                     let mut row_node = i;
-                    while let Some(p) = self.tree.nodes[row_node].parent {
+                    while let Some(p) = self.tree.nodes[row_node].parent() {
                         if p == list_node {
                             break;
                         }

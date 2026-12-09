@@ -365,9 +365,9 @@ impl RuntimeCore {
         if self.commit.commits > 0 {
             for n in &self.tree.nodes[..present_len] {
                 if n.rebuilt() {
-                    rebuilt.push(n.path.clone());
+                    rebuilt.push(n.path.to_string());
                     if n.repainted() {
-                        repainted.push(n.path.clone());
+                        repainted.push(n.path.to_string());
                     }
                 }
             }

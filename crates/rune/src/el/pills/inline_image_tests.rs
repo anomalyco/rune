@@ -232,7 +232,7 @@ fn inline_image_a11y_label_substitutes_text_runs_name_from_content_and_fingerpri
 
     // 4. Web a11y mirror clean_slice also substitutes the inline image label.
     let sel_tree_node = rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some("selectable")).unwrap();
-    let spec = sel_tree_node.text.as_deref().unwrap();
+    let spec = sel_tree_node.text_spec().unwrap();
     assert_eq!(crate::runtime::web_a11y::clean_slice(spec, 0, spec.content.len()), "solve α² + β² now");
 
     // 5. Selection & copy still keep the replaced bytes (U+FFFC), not the a11y label.
@@ -522,7 +522,7 @@ fn truncate_and_max_lines_1_preserve_inline_image_before_cut_and_fit_width() {
         let e = n.elided.expect("narrow row must elide");
         assert!(e.head >= 8, "clamp={clamp}: inline image 3..8 sits before the cut (head={})", e.head);
         assert_eq!(e.tail, BODY.len());
-        let layout = n.text_layout.as_ref().and_then(crate::text::TextLayout::single).unwrap();
+        let layout = n.text_layout().and_then(crate::text::TextLayout::single).unwrap();
         assert_eq!(layout.len(), 1, "clamp={clamp}: single line");
         assert!(layout.full_width() <= 120.0 * 2.0 + 0.5, "clamp={clamp}: line fits max_w: {}", layout.full_width());
         let hidden = layout.lines().flat_map(|l| l.runs()).any(|r| r.text_range() == (3..8) && crate::text::is_hidden_size(r.font_size()));
@@ -543,7 +543,7 @@ fn truncate_and_max_lines_1_preserve_inline_image_before_cut_and_fit_width() {
         let n_wide = rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some("t")).unwrap();
         let e_wide = n_wide.elided.expect("wider inline image still elides");
         assert!(e_wide.head >= 8 && e_wide.head < e.head, "clamp={clamp}: wider image must leave fewer chars ({} < {})", e_wide.head, e.head);
-        let layout_wide = n_wide.text_layout.as_ref().and_then(crate::text::TextLayout::single).unwrap();
+        let layout_wide = n_wide.text_layout().and_then(crate::text::TextLayout::single).unwrap();
         assert!(layout_wide.full_width() <= 120.0 * 2.0 + 0.5, "clamp={clamp}: wider image line must not overflow: {}", layout_wide.full_width());
         let wide_quads: Vec<[f32; 4]> = rt
             .instances
@@ -660,7 +660,7 @@ fn max_lines_2_keeps_inline_images_on_visible_lines_and_drops_later_ones() {
     let n = rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some("t")).unwrap();
     let e = n.elided.expect("3-line text with max_lines(2) must elide");
     assert!(e.head >= b0 + 3 && e.head <= c0, "head={} keeps $a$ ({a0}) and $b$ ({b0}) and drops $c$ ({c0})", e.head);
-    let layout = n.text_layout.as_ref().and_then(crate::text::TextLayout::single).unwrap();
+    let layout = n.text_layout().and_then(crate::text::TextLayout::single).unwrap();
     assert_eq!(layout.len(), 2, "clamped to 2 lines");
     let last_line = layout.lines().nth(1).unwrap();
     let last_m = last_line.metrics();
@@ -782,7 +782,7 @@ fn middle_and_head_truncation_remap_pill_indices_chips_icons_and_span_boxes() {
     // Chip pill before cut draws its chip rect and fits strictly.
     let pill_node = rt_rich.tree.nodes.iter().find(|n| n.key.as_deref() == Some("pill")).unwrap();
     assert!(pill_node.elided.is_some_and(|e| e.head >= 8));
-    let pill_layout = pill_node.text_layout.as_ref().and_then(crate::text::TextLayout::single).unwrap();
+    let pill_layout = pill_node.text_layout().and_then(crate::text::TextLayout::single).unwrap();
     assert!(pill_layout.full_width() <= 150.0 * 2.0 + 0.5);
     assert!(pill_layout.inline_boxes().count() >= 2, "chip pill lead/trail boxes present in elided layout");
 
@@ -799,7 +799,7 @@ fn middle_and_head_truncation_remap_pill_indices_chips_icons_and_span_boxes() {
     // Padded SpanBox keeps its spacer boxes in elided layout and fits strictly.
     let sbox_node = rt_rich.tree.nodes.iter().find(|n| n.key.as_deref() == Some("sbox")).unwrap();
     assert!(sbox_node.elided.is_some());
-    let sbox_layout = sbox_node.text_layout.as_ref().and_then(crate::text::TextLayout::single).unwrap();
+    let sbox_layout = sbox_node.text_layout().and_then(crate::text::TextLayout::single).unwrap();
     assert!(sbox_layout.full_width() <= 150.0 * 2.0 + 0.5);
     assert!(sbox_layout.inline_boxes().count() >= 2, "padded SpanBox spacer boxes present in elided layout");
 }

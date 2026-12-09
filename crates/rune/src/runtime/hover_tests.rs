@@ -983,7 +983,7 @@ fn hover_change_and_hover_focus_suppress_reveal_selected_scroll() {
     assert!(rt.find("r80").is_none(), "HoverChange(_, true) must suppress reveal_selected auto-scroll");
 
     let r1_path = rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some("r1")).unwrap().path.clone();
-    rt.frame.queue.push(Action::HoverFocus(Some(r1_path)));
+    rt.frame.queue.push(Action::HoverFocus(Some(r1_path.to_string())));
     rt.update(|s, _| s.selected = Some(85));
     settle(&mut rt);
     assert!(rt.find("r85").is_none(), "HoverFocus(Some(_)) must suppress reveal_selected auto-scroll");

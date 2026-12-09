@@ -27,7 +27,7 @@ fn fold_leading_top_header(nodes: &[Node], j: usize, end: usize) -> Option<(usiz
         nodes[i].in_flow() && nodes[i].sticky.as_ref().is_some_and(|st| st.is_top())
     })?;
     let row_content_bottom = nodes[j].target[3] - nodes[j].inset[3] - 0.5;
-    let valid_chain = std::iter::successors(nodes[h].parent, |&p| nodes[p].parent)
+    let valid_chain = std::iter::successors(nodes[h].parent(), |&p| nodes[p].parent())
         .take_while(|&p| p > j)
         .all(|p| {
             nodes[p].in_flow()
@@ -42,7 +42,7 @@ fn fold_leading_top_header(nodes: &[Node], j: usize, end: usize) -> Option<(usiz
         return None;
     }
     let is_ancestor = |k: usize| {
-        std::iter::successors(nodes[h].parent, |&p| nodes[p].parent)
+        std::iter::successors(nodes[h].parent(), |&p| nodes[p].parent())
             .take_while(|&p| p > j)
             .any(|p| p == k)
     };
@@ -65,7 +65,7 @@ impl RuntimeCore {
         let within = |path: &str| path.starts_with(row.as_str()) && path.as_bytes().get(row.len()) == Some(&b'/');
         let hold = self.scroll.requests.keeps().filter_map(|k| k.hold.as_ref()).find(|h| within(&h.path))?;
         let mut end = j + 1;
-        while end < nodes.len() && nodes[end].parent.is_some_and(|p| p >= j) { end += 1; }
+        while end < nodes.len() && nodes[end].parent().is_some_and(|p| p >= j) { end += 1; }
         let header = (j + 1..end).find(|&i| nodes[i].path == hold.path)?;
         if to > nodes[header].target[3] - nodes[j].target[1] + 0.5 { return None; }
         let header_id = nodes[header].id;
@@ -77,7 +77,7 @@ impl RuntimeCore {
     /// The scroll viewport around growth stack `c` of the commit's `nodes` steps `cut` points
     /// back, as the folds in it dropped that much above what shows.
     pub(in crate::runtime) fn scroll_by_cut(&mut self, nodes: &[Node], c: usize, cut: f32) {
-        let Some(s) = std::iter::successors(nodes[c].parent, |&p| nodes[p].parent)
+        let Some(s) = std::iter::successors(nodes[c].parent(), |&p| nodes[p].parent())
             .find(|&p| nodes[p].scroll.is_some() && nodes[p].scroll_axes.y()) else { return };
         let Some(st) = self.scroll.scrolls.get_mut(&nodes[s].id) else { return };
         let cut = f64::from(cut);
@@ -98,7 +98,7 @@ impl RuntimeCore {
     /// instead each header comes down the share of the fold's travel the end can't take, so the
     /// bottom slides `slack` points over the whole shut, on the same spring.
     pub(in crate::runtime) fn give_way(&mut self, nodes: &[Node], c: usize, held: &[(NodeId, f32)]) {
-        let Some(s) = std::iter::successors(nodes[c].parent, |&p| nodes[p].parent)
+        let Some(s) = std::iter::successors(nodes[c].parent(), |&p| nodes[p].parent())
             .find(|&p| nodes[p].scroll.is_some() && nodes[p].scroll_axes.y()) else { return };
         let Some(st) = self.scroll.scrolls.get(&nodes[s].id) else { return };
         // How far the content's end sits below the viewport's bottom once the cuts land.
@@ -139,11 +139,11 @@ impl RuntimeCore {
     /// use `stack_h` for `c`, `stack_extent` for already-applied outer/sibling stacks, and
     /// `target[3]` otherwise, compared against `nodes[s].target[3]`.
     pub(in crate::runtime) fn viewport_spare(&self, nodes: &[Node], c: usize, stack_h: f32) -> f32 {
-        let Some(s) = std::iter::successors(nodes[c].parent, |&p| nodes[p].parent)
+        let Some(s) = std::iter::successors(nodes[c].parent(), |&p| nodes[p].parent())
             .find(|&p| nodes[p].scroll.is_some() && nodes[p].scroll_axes.y()) else { return 0.0 };
         let content_bottom = (s + 1..nodes.len())
-            .take_while(|&k| nodes[k].parent >= Some(s))
-            .filter(|&k| nodes[k].parent == Some(s) && nodes[k].in_flow() && !self.is_exiting(nodes[k].id))
+            .take_while(|&k| nodes[k].parent() >= Some(s))
+            .filter(|&k| nodes[k].parent() == Some(s) && nodes[k].in_flow() && !self.is_exiting(nodes[k].id))
             .map(|k| {
                 if k == c {
                     nodes[c].target[1] + stack_h
@@ -168,13 +168,13 @@ impl RuntimeCore {
     /// room remaining below the viewport's presented content; returns how much of `spare` this
     /// fold consumes.
     pub(in crate::runtime) fn ride_from_end(&mut self, nodes: &[Node], c: usize, j: usize, giving: bool, lifted: bool, spare: f32) -> f32 {
-        let Some(s) = std::iter::successors(nodes[c].parent, |&p| nodes[p].parent)
+        let Some(s) = std::iter::successors(nodes[c].parent(), |&p| nodes[p].parent())
             .find(|&p| nodes[p].scroll.is_some() && nodes[p].scroll_axes.y()) else { return 0.0 };
         let viewport = &nodes[s].path;
         let pinned = self.scroll.scrolls.get(&nodes[s].id).is_some_and(|st| st.pinned());
         if !pinned && !giving { return 0.0; }
         let mut end = j + 1;
-        while end < nodes.len() && nodes[end].parent.is_some_and(|p| p >= j) { end += 1; }
+        while end < nodes.len() && nodes[end].parent().is_some_and(|p| p >= j) { end += 1; }
         let held_above = !giving && !lifted && self.scroll.requests.keeps().any(|k| {
             k.viewport == *viewport
                 && (nodes.iter().position(|n| n.path == k.path).is_some_and(|i| i < end)
@@ -202,8 +202,8 @@ impl RuntimeCore {
         {
             let was = sticky::keep_y(&self.paint.drawn, &self.paint.drawn_scale, i, v);
             self.scroll.requests.step(requests::Event::Arrive(requests::Request::FoldAnchor(sticky::Keep {
-                path: below.path.clone(),
-                viewport: viewport.clone(),
+                path: below.path.to_string(),
+                viewport: viewport.to_string(),
                 was,
                 virtual_row: None,
                 hold: None,
@@ -239,7 +239,7 @@ impl RuntimeCore {
         // frames. Only a single growth owner can land an offscreen remainder atomically
         // with the viewport offset; nested folds must traverse their full spring instead.
         let nested = nodes[j + 1..end].iter().any(|n| n.growth.is_some())
-            || std::iter::successors(nodes[c].parent, |&p| nodes[p].parent)
+            || std::iter::successors(nodes[c].parent(), |&p| nodes[p].parent())
                 .take_while(|&p| p != s).any(|p| nodes[p].growth.is_some());
         let sweep = if already_lifted || nested { f32::INFINITY } else { hdr_shown.max(max_end_sweep(nodes[s].target[3] - nodes[s].target[1])) };
         let consumed = if already_lifted { 0.0 } else { (g.target - g.h).max(0.0).min(spare) };
@@ -249,7 +249,7 @@ impl RuntimeCore {
             && !self.motion.fold_headers.contains_key(&nodes[j].id)
             && let Some((h, _)) = leading_hdr
         {
-            self.motion.insert_fold_header(nodes[j].id, nodes[h].path.clone());
+            self.motion.insert_fold_header(nodes[j].id, nodes[h].path.to_string());
         }
         consumed
     }

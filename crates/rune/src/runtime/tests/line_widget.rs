@@ -260,7 +260,7 @@ fn line_widget_up_down_arrow_navigation_crosses_gap_cleanly() {
     assert_eq!(rt.state.edit.anchor, 3);
     assert_eq!(rt.state.edit.focus, on_l1);
     let field_node = rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some("field")).unwrap();
-    let flow = field_node.text_layout.as_ref().unwrap().view();
+    let flow = field_node.text_layout().unwrap().view();
     let sel_boxes = flow.range_boxes(3, on_l1, false);
     assert_eq!(sel_boxes.len(), 2, "selection across gap spans 2 text lines");
     assert!(sel_boxes[0].0.y1 <= 21.0, "line 0 selection stops before gap: {:?}", sel_boxes[0].0);

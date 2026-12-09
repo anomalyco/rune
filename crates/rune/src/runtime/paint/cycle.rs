@@ -195,7 +195,7 @@ fn node_takes_input(m: &Node) -> bool {
     m.handlers.get().is_some() || m.focus.get().is_some() || m.vis_flags.hit()
         || m.input.is_some() || m.help.is_some() || m.sticky.is_some() || m.scroll.is_some()
         || m.vis.tracks_hover_paint() || m.vis.tracks_hover_scale() || m.vis.tracks_press()
-        || m.text.as_deref().is_some_and(|t| t.selectable || !t.cold.links.is_empty() || !t.cold.helps.is_empty())
+        || m.text_spec().is_some_and(|t| t.selectable || !t.cold.links.is_empty() || !t.cold.helps.is_empty())
 }
 
 #[inline]
@@ -736,7 +736,7 @@ impl RuntimeCore {
             || !n.vis.shadows.is_empty() || n.vis.outline.is_some()
             || n.vis.has_shape() || n.vis.grid.is_some()
             || node_takes_input(n) || node_blocks_cycle(n)
-            || n.text.as_deref().is_some_and(|t| t.positioned().is_some())
+            || n.text_spec().is_some_and(|t| t.positioned().is_some())
         {
             return;
         }

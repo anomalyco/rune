@@ -110,10 +110,10 @@ impl tracks::MotionState {
     /// growth row (drawn less new), takes that slide: with the row's growth where it opens
     /// toward them. How far it still has to slide from where it was drawn.
     pub(in crate::runtime) fn slide_with_row(&mut self, nodes: &[Node], parent: usize, id: NodeId, dy: f32) -> f32 {
-        let Some(row) = std::iter::successors(Some(parent), |&p| nodes[p].parent)
-            .find(|&r| nodes[r].parent.is_some_and(|c| nodes[c].growth.is_some()))
+        let Some(row) = std::iter::successors(Some(parent), |&p| nodes[p].parent())
+            .find(|&r| nodes[r].parent().is_some_and(|c| nodes[c].growth.is_some()))
         else { return dy };
-        let Some(c) = nodes[row].parent else { return dy };
+        let Some(c) = nodes[row].parent() else { return dy };
         let (Some(stack), Some(g)) = (self.stacks.get_mut(&nodes[c].id), self.grows.get(&nodes[row].id)) else { return dy };
         stack.slides.follow(id, nodes[row].id, g, dy)
     }
