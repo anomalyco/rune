@@ -79,6 +79,12 @@ impl Occlusion {
         self.occluded_by.is_empty()
     }
 
+    /// Returns `true` when the cached occlusion map matches the current uploaded instances.
+    #[inline]
+    pub(super) fn is_valid(&self) -> bool {
+        self.valid
+    }
+
     /// Drops the current occlusion map while retaining allocated capacities for reuse.
     #[inline]
     pub(super) fn invalidate(&mut self) {
@@ -341,6 +347,27 @@ impl Occlusion {
             self.occluded_by.clear();
         }
     }
+}
+
+/// Returns `true` when replacing `old` with `new` at the same index in a same-length instance
+/// slice is guaranteed to leave [`Occlusion::rebuild`] bit-for-bit identical, allowing a valid
+/// occlusion map to be reused without rescanning all `N` instances.
+#[inline]
+pub(super) fn preserves_occlusion(old: &Instance, new: &Instance) -> bool {
+    let old_kind = old.kind();
+    if old_kind != new.kind() {
+        return false;
+    }
+    let Some(kind) = old_kind else {
+        return true;
+    };
+    if matches!(kind, Kind::Layer | Kind::LayerEnd | Kind::Effect | Kind::BackdropBlur) {
+        return false;
+    }
+    if candidate_bounds(old) != candidate_bounds(new) {
+        return false;
+    }
+    kind != Kind::Rect || occluder_opaque_box(old) == occluder_opaque_box(new)
 }
 
 /// Returns the conservative inscribed axis-aligned opaque box `[x0, y0, x1, y1]` (window device
