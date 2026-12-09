@@ -3,7 +3,8 @@
 
 use super::super::machine::{PopupEffect, PopupEffects, PopupEvent, PopupState};
 use super::super::types::{
-    MAX_POPUP_DEPTH, PopupAnchorRect, PopupFallbackReason, PopupId, PopupNotification, PopupParent,
+    MAX_POPUP_DEPTH, PopupAnchorRect, PopupDismissReason, PopupFallbackReason, PopupId,
+    PopupNotification, PopupParent,
 };
 use super::content::PopupContent;
 use super::{PopupHost, PresentOutcome, SubtreeFocus};
@@ -36,8 +37,7 @@ impl PopupHost {
                     let scale = self
                         .entries
                         .get(&id)
-                        .and_then(|e| e.state.scale_factor())
-                        .unwrap_or(self.scale_factor);
+                        .map_or(self.scale_factor, |e| e.effective_scale(self.scale_factor));
                     if let Err(reason) = self.backend.as_mut().reposition(
                         self.parent.as_ref(),
                         id,
@@ -138,7 +138,11 @@ impl PopupHost {
             let serial = pending_ack.unwrap_or(present_serial);
             let (width, height) = pending_geom.unwrap_or((rect.width(), rect.height()));
             let commit_rect = PopupAnchorRect::new(rect.x(), rect.y(), width, height);
-            match self.commit_configured_surface(id, serial, commit_rect, scale_factor) {
+            let auth_scale = self
+                .entries
+                .get(&id)
+                .map_or(scale_factor, |e| e.effective_scale(scale_factor));
+            match self.commit_configured_surface(id, serial, commit_rect, auth_scale) {
                 Ok(PresentOutcome::Presented) => {
                     self.step_popup(
                         id,
@@ -285,7 +289,7 @@ impl PopupHost {
                         id,
                         serial: configure_serial,
                         rect,
-                        scale: scale_factor,
+                        scale: entry.effective_scale(scale_factor),
                     });
                 }
                 if !entry.state.is_mapped() {
@@ -295,7 +299,7 @@ impl PopupHost {
                     return None;
                 }
                 let rect = entry.state.rect()?;
-                let scale = entry.state.scale_factor().unwrap_or(self.scale_factor);
+                let scale = entry.effective_scale(self.scale_factor);
                 Some(PendingWork::Repaint { id, rect, scale })
             })
             .collect();
@@ -355,6 +359,82 @@ impl PopupHost {
             }
         }
         None
+    }
+
+    /// Handles a pointer button press observed outside all popup surfaces.
+    pub fn handle_outside_click(&mut self) {
+        let ids: Vec<PopupId> = self.order.iter().copied().rev().collect();
+        for id in ids {
+            if self
+                .entries
+                .get(&id)
+                .is_some_and(|e| e.state.is_open() && e.dismiss_on_outside_click)
+            {
+                self.dismiss(id, PopupDismissReason::OutsideClick);
+            }
+        }
+    }
+
+    /// Handles a pointer button press at root parent-window content-local coordinates `(x, y)`.
+    pub fn handle_parent_pointer_press(&mut self, x: f32, y: f32) {
+        let hit = self.order.iter().copied().rev().find(|&id| {
+            self.root_relative_rect(id)
+                .is_some_and(|r| r.contains(x, y))
+        });
+        match hit {
+            Some(ancestor) => self.dismiss_descendants(ancestor, PopupDismissReason::OutsideClick),
+            None => self.handle_outside_click(),
+        }
+    }
+
+    /// Handles an Escape key press, dismissing the topmost open popup that opts into Escape
+    /// dismissal. Returns `true` when a popup consumed Escape.
+    pub fn handle_escape(&mut self) -> bool {
+        let target = self.order.iter().copied().rev().find(|id| {
+            self.entries
+                .get(id)
+                .is_some_and(|e| e.state.is_open() && e.dismiss_on_escape)
+        });
+        if let Some(id) = target {
+            self.dismiss(id, PopupDismissReason::Escape);
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Notifies the host that its parent window gained or lost OS focus.
+    pub fn handle_parent_focus_changed(&mut self, focused: bool) {
+        if focused {
+            self.pending_parent_focus_restore = false;
+            return;
+        }
+        let _ = self.drain_backend_events();
+        if self.owns_keyboard_focus() {
+            return;
+        }
+        self.serials.invalidate_all();
+        let ids: Vec<PopupId> = self.order.iter().copied().rev().collect();
+        for id in ids {
+            if self
+                .entries
+                .get(&id)
+                .is_some_and(|e| e.state.is_open() && e.dismiss_on_parent_deactivate)
+            {
+                self.dismiss(id, PopupDismissReason::ParentDeactivated);
+            }
+        }
+    }
+
+    /// Notifies the host that its parent window closed or was hidden; invalidates all serials
+    /// (preserving `last_observed_wire_serial` so pre-close serials cannot resurrect), dismisses
+    /// every popup (dropping GPU surfaces strictly before Wayland proxy teardown), and
+    /// immediately releases any held parent `SerialGuard`.
+    pub fn handle_parent_closed(&mut self) {
+        self.serials.invalidate_all();
+        self.pending_parent_focus_restore = false;
+        self.dismiss_all(PopupDismissReason::ParentClosed);
+        self.backend.as_mut().release_serial_guard();
     }
 
     fn finish_native_destroy(&mut self, id: PopupId) {

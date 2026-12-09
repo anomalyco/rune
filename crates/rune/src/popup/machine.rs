@@ -454,9 +454,45 @@ pub fn step(state: &mut PopupState, event: PopupEvent) -> PopupEffects {
                     };
                     Effects::one(PopupEffect::SendReposition { placement, token })
                 }
+                PopupState::PendingCommit {
+                    parent,
+                    rect,
+                    scale_factor,
+                    configure_serial,
+                    grab_attached,
+                    trigger_serial,
+                    return_focus_on_dismiss,
+                    keyboard_focus_held,
+                    origin,
+                } => {
+                    let previous_rect = match origin {
+                        CommitOrigin::InitialMap => return Effects::none(),
+                        CommitOrigin::Reconfigure { previous_rect }
+                        | CommitOrigin::Reposition { previous_rect, .. }
+                        | CommitOrigin::RepositionReactive { previous_rect, .. }
+                        | CommitOrigin::RepositionReactiveAcked { previous_rect, .. } => {
+                            previous_rect
+                        }
+                    };
+                    *state = PopupState::PendingCommit {
+                        parent,
+                        rect,
+                        scale_factor,
+                        configure_serial,
+                        grab_attached,
+                        trigger_serial,
+                        return_focus_on_dismiss,
+                        keyboard_focus_held,
+                        origin: CommitOrigin::RepositionReactive {
+                            token,
+                            requested: placement,
+                            previous_rect,
+                        },
+                    };
+                    Effects::one(PopupEffect::SendReposition { placement, token })
+                }
                 PopupState::Closed
                 | PopupState::PendingConfigure { .. }
-                | PopupState::PendingCommit { .. }
                 | PopupState::Dismissing { .. }
                 | PopupState::Dismissed { .. } => Effects::none(),
             }
@@ -492,26 +528,38 @@ pub fn step(state: &mut PopupState, event: PopupEvent) -> PopupEffects {
         }
 
         PopupEvent::RepositionRejected => {
-            if let PopupState::Repositioning {
-                parent,
-                current_rect,
-                scale_factor,
-                last_configure_serial,
-                grab_attached,
-                return_focus_on_dismiss,
-                keyboard_focus_held,
-                ..
-            } = state.clone()
-            {
-                *state = PopupState::Mapped {
+            match state.clone() {
+                PopupState::Repositioning {
                     parent,
-                    rect: current_rect,
+                    current_rect,
                     scale_factor,
-                    configure_serial: last_configure_serial,
+                    last_configure_serial,
                     grab_attached,
                     return_focus_on_dismiss,
                     keyboard_focus_held,
-                };
+                    ..
+                } => {
+                    *state = PopupState::Mapped {
+                        parent,
+                        rect: current_rect,
+                        scale_factor,
+                        configure_serial: last_configure_serial,
+                        grab_attached,
+                        return_focus_on_dismiss,
+                        keyboard_focus_held,
+                    };
+                }
+                PopupState::PendingCommit {
+                    origin:
+                        CommitOrigin::RepositionReactive { previous_rect, .. }
+                        | CommitOrigin::RepositionReactiveAcked { previous_rect, .. },
+                    ..
+                } => {
+                    if let PopupState::PendingCommit { origin, .. } = state {
+                        *origin = CommitOrigin::Reconfigure { previous_rect };
+                    }
+                }
+                _ => {}
             }
             Effects::none()
         }

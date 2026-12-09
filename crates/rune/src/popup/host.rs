@@ -56,6 +56,19 @@ enum SubtreeFocus {
     RestoreParentOnDismiss,
 }
 
+/// Authoritative HiDPI scale source for a single popup so retained layout/paint scale always
+/// matches the Wayland buffer scale.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+enum ScaleAuthority {
+    /// Follows parent window `PopupHost::set_scale_factor` and legacy integer
+    /// `wl_surface.preferred_buffer_scale`.
+    #[default]
+    Parent,
+    /// `wp_fractional_scale_v1.preferred_scale` reported an authoritative scale for this popup;
+    /// parent `set_scale_factor` and legacy integer hints do not override it.
+    ProtocolFractional(f32),
+}
+
 struct PopupEntry {
     state: PopupState,
     parent: PopupParent,
@@ -66,7 +79,17 @@ struct PopupEntry {
     dismiss_on_parent_deactivate: bool,
     return_focus_on_dismiss: bool,
     subtree_focus: SubtreeFocus,
+    scale_authority: ScaleAuthority,
     content: Option<Box<PopupContent>>,
+}
+
+impl PopupEntry {
+    fn effective_scale(&self, fallback: f32) -> f32 {
+        match self.scale_authority {
+            ScaleAuthority::ProtocolFractional(scale) => scale,
+            ScaleAuthority::Parent => self.state.scale_factor().unwrap_or(fallback),
+        }
+    }
 }
 
 fn is_notification_evictable_first(n: &PopupNotification) -> bool {
@@ -228,6 +251,13 @@ impl PopupHost {
         self.scale_factor = sanitized;
         let ids = self.order.clone();
         for id in ids {
+            if self
+                .entries
+                .get(&id)
+                .is_some_and(|e| matches!(e.scale_authority, ScaleAuthority::ProtocolFractional(_)))
+            {
+                continue;
+            }
             self.step_popup(
                 id,
                 PopupEvent::ScaleChanged {
@@ -390,6 +420,7 @@ impl PopupHost {
                 dismiss_on_parent_deactivate: spec.dismisses_on_parent_deactivate(),
                 return_focus_on_dismiss: spec.restores_parent_focus(),
                 subtree_focus: SubtreeFocus::None,
+                scale_authority: ScaleAuthority::Parent,
                 content: None,
             },
         );
@@ -464,7 +495,7 @@ impl PopupHost {
         };
         let token = self.next_reposition_token;
         self.next_reposition_token = self.next_reposition_token.wrapping_add(1).max(1);
-        let scale = entry.state.scale_factor().unwrap_or(self.scale_factor);
+        let scale = entry.effective_scale(self.scale_factor);
         let effects =
             self.step_state_only(id, PopupEvent::RepositionRequested { placement, token });
         for effect in effects {
@@ -528,85 +559,13 @@ impl PopupHost {
         }
     }
 
-    /// Handles a pointer button press observed outside all popup surfaces.
-    pub fn handle_outside_click(&mut self) {
-        let ids: Vec<PopupId> = self.order.iter().copied().rev().collect();
-        for id in ids {
-            if self
-                .entries
-                .get(&id)
-                .is_some_and(|e| e.state.is_open() && e.dismiss_on_outside_click)
-            {
-                self.dismiss(id, PopupDismissReason::OutsideClick);
-            }
-        }
-    }
-
-    /// Handles a pointer button press at root parent-window content-local coordinates `(x, y)`.
-    pub fn handle_parent_pointer_press(&mut self, x: f32, y: f32) {
-        let hit = self.order.iter().copied().rev().find(|&id| {
-            self.root_relative_rect(id)
-                .is_some_and(|r| r.contains(x, y))
-        });
-        match hit {
-            Some(ancestor) => self.dismiss_descendants(ancestor, PopupDismissReason::OutsideClick),
-            None => self.handle_outside_click(),
-        }
-    }
-
-    /// Handles an Escape key press, dismissing the topmost open popup that opts into Escape
-    /// dismissal. Returns `true` when a popup consumed Escape.
-    pub fn handle_escape(&mut self) -> bool {
-        let target = self.order.iter().copied().rev().find(|id| {
-            self.entries
-                .get(id)
-                .is_some_and(|e| e.state.is_open() && e.dismiss_on_escape)
-        });
-        if let Some(id) = target {
-            self.dismiss(id, PopupDismissReason::Escape);
-            true
-        } else {
-            false
-        }
-    }
-
-    /// Notifies the host that its parent window gained or lost OS focus.
-    pub fn handle_parent_focus_changed(&mut self, focused: bool) {
-        if focused {
-            self.pending_parent_focus_restore = false;
-            return;
-        }
-        let _ = self.drain_backend_events();
-        if self.owns_keyboard_focus() {
-            return;
-        }
-        self.serials.invalidate_all();
-        let ids: Vec<PopupId> = self.order.iter().copied().rev().collect();
-        for id in ids {
-            if self
-                .entries
-                .get(&id)
-                .is_some_and(|e| e.state.is_open() && e.dismiss_on_parent_deactivate)
-            {
-                self.dismiss(id, PopupDismissReason::ParentDeactivated);
-            }
-        }
-    }
-
-    /// Notifies the host that its parent window closed or was hidden; invalidates all serials
-    /// (preserving `last_observed_wire_serial` so pre-close serials cannot resurrect), dismisses
-    /// every popup (dropping GPU surfaces strictly before Wayland proxy teardown), and
-    /// immediately releases any held parent `SerialGuard`.
-    pub fn handle_parent_closed(&mut self) {
-        self.serials.invalidate_all();
-        self.pending_parent_focus_restore = false;
-        self.dismiss_all(PopupDismissReason::ParentClosed);
-        self.backend.as_mut().release_serial_guard();
-    }
-
     /// Drains non-blocking backend events on the UI thread, advances each popup's state machine,
-    /// runs resulting protocol and surface-commit effects, presents any mapped popup whose
-    /// retained content was marked dirty, and returns all accumulated [`PopupNotification`]s.
+    /// runs resulting protocol and surface-commit effects, presents any deferred configure or
+    /// dirty mapped popup, and returns all accumulated [`PopupNotification`]s.
+    ///
+    /// Commits deferred by `wl_surface.frame` wake automatically on `wl_callback.done`; if a
+    /// swapchain acquire miss defers before a frame callback is armed,
+    /// [`Self::has_pending_frames`] remains `true` so the host loop can schedule a retry turn.
     pub fn poll_events(&mut self) -> Vec<PopupNotification> {
         let deferred = self.drain_backend_events();
         self.flush_dirty_popups(&deferred);
@@ -640,9 +599,27 @@ impl PopupHost {
                     deferred.retain(|&d| d != id);
                 }
                 BackendEvent::PreferredScale { id, scale_factor } => {
+                    if self.entries.get(&id).is_some_and(|e| {
+                        matches!(e.scale_authority, ScaleAuthority::ProtocolFractional(_))
+                    }) {
+                        continue;
+                    }
                     self.step_popup_tracking(
                         id,
                         PopupEvent::ScaleChanged { scale_factor },
+                        &mut deferred,
+                    );
+                }
+                BackendEvent::PreferredFractionalScale { id, scale_factor } => {
+                    let sanitized = sanitize_scale_factor(scale_factor);
+                    if let Some(entry) = self.entries.get_mut(&id) {
+                        entry.scale_authority = ScaleAuthority::ProtocolFractional(sanitized);
+                    }
+                    self.step_popup_tracking(
+                        id,
+                        PopupEvent::ScaleChanged {
+                            scale_factor: sanitized,
+                        },
                         &mut deferred,
                     );
                 }

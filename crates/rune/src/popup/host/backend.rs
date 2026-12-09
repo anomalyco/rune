@@ -9,13 +9,30 @@ use super::super::placement::PopupPlacement;
 use super::super::types::{PopupAnchorRect, PopupFallbackReason, PopupId, PopupInputKind};
 
 /// Explicit result of attempting to render and present a popup GPU frame.
+///
+/// `wl_surface.frame`-gated deferrals wake automatically when `wl_callback.done` arrives
+/// (`BackendEvent::FrameReady`). Acquire-miss deferrals (`Timeout` / `Occluded` before any frame
+/// callback is requested) remain pending (`PopupHost::has_pending_frames() == true`) so the host
+/// poll loop retries them on the next turn or timer wake without spinning while idle.
+#[cfg_attr(
+    not(any(
+        test,
+        all(
+            unix,
+            not(target_os = "macos"),
+            not(target_os = "ios"),
+            not(target_os = "android")
+        )
+    )),
+    allow(dead_code)
+)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum PresentOutcome {
     /// Frame was rendered, submitted, and presented (committing any paired `ack_configure`).
     Presented,
     /// Presentation was transiently deferred (awaiting `wl_surface.frame`, or swapchain reported
-    /// `Timeout`, `Occluded`, `Validation`, or transient `Outdated`/`Lost` on a live GPU).
-    /// Keep the popup dirty / `PendingCommit` and retry on the next frame callback or poll.
+    /// `Timeout`, `Occluded`, or post-reconfigure `Outdated`/`Lost` on a live GPU). Keep the
+    /// popup dirty / `PendingCommit` and retry on the next frame callback or poll.
     Deferred,
 }
 
@@ -50,6 +67,10 @@ pub(crate) enum BackendEvent {
         id: PopupId,
     },
     PreferredScale {
+        id: PopupId,
+        scale_factor: f32,
+    },
+    PreferredFractionalScale {
         id: PopupId,
         scale_factor: f32,
     },
@@ -441,6 +462,9 @@ impl PopupBackend for WaylandBackend {
                 WirePopupEvent::FrameReady { id } => BackendEvent::FrameReady { id },
                 WirePopupEvent::PreferredScale { id, scale_factor } => {
                     BackendEvent::PreferredScale { id, scale_factor }
+                }
+                WirePopupEvent::PreferredFractionalScale { id, scale_factor } => {
+                    BackendEvent::PreferredFractionalScale { id, scale_factor }
                 }
                 WirePopupEvent::KeyboardFocus { id, focused } => {
                     BackendEvent::KeyboardFocus { id, focused }

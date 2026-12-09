@@ -92,7 +92,14 @@ pub(crate) enum WirePopupEvent {
     FrameReady {
         id: PopupId,
     },
+    /// Legacy integer `wl_surface.preferred_buffer_scale` hint (ignored when
+    /// `wp_fractional_scale_v1` is active on the surface).
     PreferredScale {
+        id: PopupId,
+        scale_factor: f32,
+    },
+    /// Authoritative per-surface scale reported by `wp_fractional_scale_v1.preferred_scale`.
+    PreferredFractionalScale {
         id: PopupId,
         scale_factor: f32,
     },
@@ -125,6 +132,7 @@ impl WirePopupEvent {
         matches!(
             self,
             Self::PreferredScale { .. }
+                | Self::PreferredFractionalScale { .. }
                 | Self::FrameReady { .. }
                 | Self::PointerButton { .. }
                 | Self::KeyboardFocus { .. }
@@ -521,6 +529,7 @@ pub(super) fn request_frame_callback(
 pub(super) fn cancel_frame_callback(
     key: WirePopupKey,
     cb_id: u64,
+    display_dead: bool,
     backend: &Backend,
     frame_state: &mut frame_callback::State,
     frame_callbacks: &mut HashMap<WirePopupKey, (u64, WlCallback)>,
@@ -531,7 +540,11 @@ pub(super) fn cancel_frame_callback(
         .is_some_and(|(id, _)| *id == cb_id)
         && let Some((_, cb)) = frame_callbacks.remove(&key)
     {
-        backend.destroy_object(&cb.id()).ok();
+        if display_dead {
+            std::mem::forget(cb);
+        } else {
+            backend.destroy_object(&cb.id()).ok();
+        }
     }
 }
 

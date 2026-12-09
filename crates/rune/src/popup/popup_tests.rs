@@ -72,6 +72,8 @@ struct MockShared {
     last_families: Option<(String, String)>,
     last_system_dark: Option<bool>,
     last_srgb_blend: Option<bool>,
+    last_env_scale: Option<f32>,
+    last_instances: usize,
     last_first_rect: Option<[f32; 4]>,
     drop_grab_on_open: bool,
     reposition_error: Option<PopupFallbackReason>,
@@ -168,6 +170,8 @@ impl PopupBackend for MockBackend {
             s.last_families = Some((sans.to_owned(), mono.to_owned()));
             s.last_system_dark = Some(r.env.system_dark);
             s.last_srgb_blend = Some(r.srgb_blend());
+            s.last_env_scale = Some(r.env.scale);
+            s.last_instances = r.instances.len();
             s.last_first_rect = r.instances.first().map(|i| i.rect);
             r.instances.len()
         } else {
@@ -202,6 +206,8 @@ impl PopupBackend for MockBackend {
             s.last_families = Some((sans.to_owned(), mono.to_owned()));
             s.last_system_dark = Some(r.env.system_dark);
             s.last_srgb_blend = Some(r.srgb_blend());
+            s.last_env_scale = Some(r.env.scale);
+            s.last_instances = r.instances.len();
             s.last_first_rect = r.instances.first().map(|i| i.rect);
             r.instances.len()
         } else {

@@ -410,7 +410,7 @@ impl Dispatch<WpFractionalScaleV1, WirePopupKey> for QueueState {
                 let factor = (f64::from(scale) / f64::from(FRACTIONAL_SCALE_DENOMINATOR)) as f32;
                 state.push_event(
                     key.host_id,
-                    WirePopupEvent::PreferredScale {
+                    WirePopupEvent::PreferredFractionalScale {
                         id: key.popup_id,
                         scale_factor: factor,
                     },

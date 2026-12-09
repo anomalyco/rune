@@ -575,9 +575,9 @@ fn fractional_scale_rejected_without_viewporter_and_exact_with_viewporter() -> s
         id: k_vp.popup_id,
         scale_factor: 2.0
     }));
-    assert!(evs.contains(&WirePopupEvent::PreferredScale {
+    assert!(evs.contains(&WirePopupEvent::PreferredFractionalScale {
         id: k_vp.popup_id,
-        scale_factor: 1.25
+        scale_factor: 1.25,
     }));
 
     let mut rt = sample_rt();

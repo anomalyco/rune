@@ -571,7 +571,11 @@ impl DisplayPopups {
             Ok(PresentOutcome::Deferred) => Ok(PresentOutcome::Deferred),
             Err(reason) => {
                 if let Some(cb_id) = requested_cb {
-                    cancel_frame_callback(key, cb_id, &backend, frame_state, frame_callbacks);
+                    let dead = foreign_connection_is_dead(&self.conn);
+                    if dead {
+                        self.dead = true;
+                    }
+                    cancel_frame_callback(key, cb_id, dead, &backend, frame_state, frame_callbacks);
                 }
                 Err(reason)
             }
@@ -742,8 +746,6 @@ impl DisplayPopups {
         (watch, wakers)
     }
 
-    /// Marks the foreign display connection dead and immediately abandons every live popup's GPU
-    /// surface in reverse creation order without touching `libwayland-client`.
     /// Destroys or abandons all live popups in reverse `creation_order` (dropping every
     /// `gpu_surface` strictly before any pending frame callback or Wayland role/surface proxy).
     fn drain_all_popups(&mut self, dead: bool) {
@@ -768,6 +770,8 @@ impl DisplayPopups {
         }
     }
 
+    /// Marks the foreign display connection dead and immediately abandons every live popup's GPU
+    /// surface in reverse creation order without touching `libwayland-client`.
     pub(super) fn mark_dead(&mut self) -> Option<DisplayQueueWatch> {
         self.dead = true;
         self.state.tearing_down = true;

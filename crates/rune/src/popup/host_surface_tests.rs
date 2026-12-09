@@ -437,14 +437,35 @@ fn host_static_el_relayouts_after_srgb_blend_and_syncs_system_dark() {
     assert_eq!(shared.borrow().last_system_dark, Some(true));
     assert_eq!(shared.borrow().last_first_rect.map(|r| r[2]), Some(180.0));
 
-    // Toggle both srgb_blend and system_dark on a mounted static El: both propagate immediately,
-    // static tree is preserved (not wiped), and subsequent resize MUST still relayout!
+    // Toggle srgb_blend and system_dark (forces view rebuild in Runtime): cloned static El must
+    // stay non-empty and propagate both flags immediately.
     host.set_srgb_blend(false);
     host.set_system_dark(false);
     let _ = host.poll_events();
     assert_eq!(shared.borrow().last_srgb_blend, Some(false));
     assert_eq!(shared.borrow().last_system_dark, Some(false));
+    assert!(
+        shared.borrow().last_instances > 0,
+        "static El must not go blank on srgb_blend rebuild"
+    );
+    assert_eq!(
+        shared.borrow().last_first_rect.map(|r| (r[2], r[3])),
+        Some((180.0, 120.0))
+    );
 
+    // Change scale factor (also forces a full view rebuild): static El stays non-empty at 2.0x.
+    host.set_scale_factor(2.0);
+    assert_eq!(shared.borrow().last_env_scale, Some(2.0));
+    assert!(
+        shared.borrow().last_instances > 0,
+        "static El must not go blank on scale rebuild"
+    );
+    assert_eq!(
+        shared.borrow().last_first_rect.map(|r| (r[2], r[3])),
+        Some((360.0, 240.0))
+    );
+
+    // Resize after both srgb_blend and scale rebuilds still relays out to 260x140 @ 2.0x = 520x280.
     map_popup(
         &mut host,
         &shared,
@@ -452,10 +473,11 @@ fn host_static_el_relayouts_after_srgb_blend_and_syncs_system_dark() {
         PopupAnchorRect::new(0.0, 0.0, 260.0, 140.0),
         2,
     );
+    assert!(shared.borrow().last_instances > 0);
     assert_eq!(
         shared.borrow().last_first_rect.map(|r| (r[2], r[3])),
-        Some((260.0, 140.0)),
-        "static El must relayout on resize after set_srgb_blend / set_system_dark"
+        Some((520.0, 280.0)),
+        "static El must relayout on resize after srgb_blend and scale rebuilds"
     );
 }
 
@@ -544,4 +566,183 @@ fn host_transient_deferred_misses_retry_on_frame_ready_without_dismissing() {
         .filter(|o| matches!(o, MockOp::PresentFrame { id, .. } if *id == root.id()))
         .count();
     assert_eq!(after_present, before_present + 1);
+}
+
+#[test]
+fn host_fractional_scale_authority_keeps_layout_and_buffer_scale_matched() {
+    let (mut host, shared) = host_with_mock();
+    let seen_scale = Rc::new(Cell::new(0.0_f32));
+    let seen_cb = Rc::clone(&seen_scale);
+    let h = host
+        .open_with(&PopupSpec::new(sample_placement()), move |rect, scale| {
+            seen_cb.set(scale);
+            el().size(rect.width(), rect.height()).fill(Color::WHITE)
+        })
+        .into_handle()
+        .expect("open_with");
+
+    shared
+        .borrow_mut()
+        .pending_events
+        .push_back(BackendEvent::PreferredFractionalScale {
+            id: h.id(),
+            scale_factor: 1.25,
+        });
+    shared
+        .borrow_mut()
+        .pending_events
+        .push_back(BackendEvent::Configured {
+            id: h.id(),
+            serial: 1,
+            rect: PopupAnchorRect::new(0.0, 0.0, 180.0, 120.0),
+        });
+    let _ = host.poll_events();
+    assert_eq!(seen_scale.get(), 1.25);
+    assert_eq!(shared.borrow().last_env_scale, Some(1.25));
+    assert_eq!(
+        shared.borrow().last_first_rect.map(|r| (r[2], r[3])),
+        Some((225.0, 150.0))
+    );
+
+    // Parent integer set_scale_factor(2.0) and legacy PreferredScale(3.0) MUST NOT override an
+    // active wp_fractional_scale_v1 scale (neither layout scale nor buffer scale changes).
+    shared.borrow_mut().ops.clear();
+    host.set_scale_factor(2.0);
+    assert_eq!(
+        host.scale_factor(),
+        2.0,
+        "host default scale updates for future popups"
+    );
+    shared
+        .borrow_mut()
+        .pending_events
+        .push_back(BackendEvent::PreferredScale {
+            id: h.id(),
+            scale_factor: 3.0,
+        });
+    assert!(host.request_redraw(h.id()));
+    let _ = host.poll_events();
+    assert!(
+        !shared
+            .borrow()
+            .ops
+            .iter()
+            .any(|op| matches!(op, MockOp::SetBufferScale { .. }))
+    );
+    assert_eq!(seen_scale.get(), 1.25);
+    assert_eq!(shared.borrow().last_env_scale, Some(1.25));
+    assert_eq!(
+        shared.borrow().last_first_rect.map(|r| (r[2], r[3])),
+        Some((225.0, 150.0))
+    );
+    assert!(shared.borrow().ops.iter().any(|op| matches!(
+        op,
+        MockOp::PresentFrame { id, scale, .. } if *id == h.id() && (*scale - 1.25).abs() < 1e-5
+    )));
+
+    // A newer wp_fractional_scale_v1 update (1.5x) updates BOTH layout and buffer scale together.
+    shared
+        .borrow_mut()
+        .pending_events
+        .push_back(BackendEvent::PreferredFractionalScale {
+            id: h.id(),
+            scale_factor: 1.5,
+        });
+    let _ = host.poll_events();
+    assert_eq!(seen_scale.get(), 1.5);
+    assert_eq!(shared.borrow().last_env_scale, Some(1.5));
+    assert_eq!(
+        shared.borrow().last_first_rect.map(|r| (r[2], r[3])),
+        Some((270.0, 180.0))
+    );
+}
+
+#[test]
+fn host_reposition_during_mapped_pending_commit_emits_send_reposition_and_completes() {
+    let (mut host, shared) = host_with_mock();
+    let r1 = PopupAnchorRect::new(10.0, 20.0, 180.0, 120.0);
+    let h = host
+        .open(&PopupSpec::new(sample_placement()))
+        .into_handle()
+        .expect("open");
+    map_popup(&mut host, &shared, h.id(), r1, 1);
+
+    // Defer a reactive reconfigure so the already-mapped popup rests in PendingCommit(Reconfigure).
+    shared.borrow_mut().defer_commit = true;
+    let r2 = PopupAnchorRect::new(12.0, 22.0, 190.0, 120.0);
+    shared
+        .borrow_mut()
+        .pending_events
+        .push_back(BackendEvent::Configured {
+            id: h.id(),
+            serial: 2,
+            rect: r2,
+        });
+    let _ = host.poll_events();
+    assert!(host.has_pending_frames());
+    assert!(matches!(
+        host.state(h.id()),
+        Some(PopupState::PendingCommit {
+            origin: CommitOrigin::Reconfigure { .. },
+            ..
+        })
+    ));
+
+    // Rejected reposition during mapped PendingCommit reverts cleanly back to Reconfigure.
+    shared.borrow_mut().reposition_error = Some(PopupFallbackReason::RepositionUnsupported);
+    let moved = PopupPlacement::at_point(40.0, 50.0, (200.0, 100.0));
+    assert_eq!(
+        host.reposition(h.id(), moved),
+        Err(PopupFallbackReason::RepositionUnsupported)
+    );
+    assert!(matches!(
+        host.state(h.id()),
+        Some(PopupState::PendingCommit {
+            origin: CommitOrigin::Reconfigure { .. },
+            ..
+        })
+    ));
+    shared.borrow_mut().reposition_error = None;
+
+    // Valid reposition during mapped PendingCommit MUST emit MockOp::Reposition (SendReposition)
+    // and complete token once FrameReady + Repositioned + Configured commit!
+    let token = host
+        .reposition(h.id(), moved)
+        .expect("reposition during PendingCommit");
+    assert!(shared.borrow().ops.iter().any(|op| matches!(
+        op,
+        MockOp::Reposition { id, token: t, .. } if *id == h.id() && *t == token
+    )));
+    shared.borrow_mut().defer_commit = false;
+    shared
+        .borrow_mut()
+        .pending_events
+        .push_back(BackendEvent::FrameReady { id: h.id() });
+    let _ = host.poll_events();
+    assert!(matches!(
+        host.state(h.id()),
+        Some(PopupState::Repositioning { token: t, phase: RepositionPhase::AwaitingToken, .. }) if *t == token
+    ));
+    let r3 = PopupAnchorRect::new(40.0, 50.0, 200.0, 100.0);
+    shared
+        .borrow_mut()
+        .pending_events
+        .push_back(BackendEvent::Repositioned { id: h.id(), token });
+    shared
+        .borrow_mut()
+        .pending_events
+        .push_back(BackendEvent::Configured {
+            id: h.id(),
+            serial: 3,
+            rect: r3,
+        });
+    let notes = host.poll_events();
+    assert!(notes.contains(&PopupNotification::Repositioned {
+        id: h.id(),
+        token,
+        rect: r3,
+        scale_factor: 1.0,
+        configure_serial: 3,
+    }));
+    assert!(!host.has_pending_frames());
 }

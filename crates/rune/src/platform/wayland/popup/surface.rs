@@ -265,17 +265,22 @@ impl PopupSurface {
                         Ok(AcquireDrawable::Ready(tex))
                     }
                     _ if self.gpu.is_lost() => Err(PopupFallbackReason::SurfaceCreationFailed),
+                    wgpu::CurrentSurfaceTexture::Validation => {
+                        Err(PopupFallbackReason::SurfaceCreationFailed)
+                    }
                     wgpu::CurrentSurfaceTexture::Timeout
                     | wgpu::CurrentSurfaceTexture::Occluded
                     | wgpu::CurrentSurfaceTexture::Outdated
-                    | wgpu::CurrentSurfaceTexture::Lost
-                    | wgpu::CurrentSurfaceTexture::Validation => Ok(AcquireDrawable::Deferred),
+                    | wgpu::CurrentSurfaceTexture::Lost => Ok(AcquireDrawable::Deferred),
                 }
             }
             _ if self.gpu.is_lost() => Err(PopupFallbackReason::SurfaceCreationFailed),
-            wgpu::CurrentSurfaceTexture::Timeout
-            | wgpu::CurrentSurfaceTexture::Occluded
-            | wgpu::CurrentSurfaceTexture::Validation => Ok(AcquireDrawable::Deferred),
+            wgpu::CurrentSurfaceTexture::Validation => {
+                Err(PopupFallbackReason::SurfaceCreationFailed)
+            }
+            wgpu::CurrentSurfaceTexture::Timeout | wgpu::CurrentSurfaceTexture::Occluded => {
+                Ok(AcquireDrawable::Deferred)
+            }
         }
     }
 

@@ -20,18 +20,9 @@ pub(super) enum ContentDirty {
     Dirty,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum StaticMount {
-    Unmounted,
-    Mounted,
-}
-
 enum ContentSource {
     Empty,
-    Static {
-        pending: RefCell<Option<El>>,
-        mounted: RefCell<StaticMount>,
-    },
+    Static(El),
     Builder(RefCell<PopupBuilder>),
 }
 
@@ -44,14 +35,9 @@ struct PopupViewState {
 fn render_popup_view(state: &PopupViewState, _: &mut Cx<PopupViewState>) -> El {
     match &state.source {
         ContentSource::Empty => el().w_full().h_full(),
-        ContentSource::Static { pending, mounted } => {
-            if let Some(tree) = pending.borrow_mut().take() {
-                *mounted.borrow_mut() = StaticMount::Mounted;
-                tree
-            } else {
-                el().w_full().h_full()
-            }
-        }
+        // Clone the retained `El` so forced rebuilds on scale or `srgb_blend` changes never
+        // replace static popup content with an empty element.
+        ContentSource::Static(tree) => tree.clone(),
         ContentSource::Builder(builder) => (builder.borrow_mut())(state.rect, state.scale_factor),
     }
 }
@@ -110,10 +96,7 @@ impl PopupContent {
 
     pub(super) fn set_static(&mut self, tree: El) {
         self.rt.update(move |s, _| {
-            s.source = ContentSource::Static {
-                pending: RefCell::new(Some(tree)),
-                mounted: RefCell::new(StaticMount::Unmounted),
-            };
+            s.source = ContentSource::Static(tree);
         });
         self.dirty = ContentDirty::Dirty;
     }
@@ -123,14 +106,6 @@ impl PopupContent {
             s.source = ContentSource::Builder(RefCell::new(builder));
         });
         self.dirty = ContentDirty::Dirty;
-    }
-
-    fn is_mounted_static(&self) -> bool {
-        matches!(
-            &self.rt.state.source,
-            ContentSource::Static { pending, mounted }
-                if pending.borrow().is_none() && *mounted.borrow() == StaticMount::Mounted
-        )
     }
 
     pub(super) fn mark_dirty(&mut self) {
@@ -146,26 +121,16 @@ impl PopupContent {
         self.dirty = ContentDirty::Dirty;
     }
 
-    /// Immediately updates `env.system_dark` on the popup's retained runtime (preserving a
-    /// mounted one-shot static `El` without tripping `commit.dirty`) and marks it dirty.
+    /// Immediately updates `env.system_dark` on the popup's retained runtime and marks it dirty.
     pub(super) fn sync_system_dark(&mut self, dark: bool) {
-        let mounted_static = self.is_mounted_static();
         self.rt.set_system_dark(dark);
-        if mounted_static {
-            self.rt.core_mut().commit.dirty = false;
-        }
         self.last_dark = dark;
         self.dirty = ContentDirty::Dirty;
     }
 
-    /// Immediately updates `srgb_blend` on the popup's retained runtime (preserving a mounted
-    /// one-shot static `El` without leaving `commit.dirty` stuck `true`) and marks it dirty.
+    /// Immediately updates `srgb_blend` on the popup's retained runtime and marks it dirty.
     pub(super) fn sync_srgb_blend(&mut self, enabled: bool) {
-        let mounted_static = self.is_mounted_static();
         self.rt.set_srgb_blend(enabled);
-        if mounted_static {
-            self.rt.core_mut().commit.dirty = false;
-        }
         self.last_srgb = enabled;
         self.dirty = ContentDirty::Dirty;
     }
@@ -190,21 +155,12 @@ impl PopupContent {
         let dark_changed = self.last_dark != system_dark;
         let srgb_changed = self.last_srgb != srgb_blend;
 
-        let is_mounted_static = self.is_mounted_static();
-        let is_builder = matches!(self.rt.state.source, ContentSource::Builder(_));
-
         if srgb_changed {
             self.rt.set_srgb_blend(srgb_blend);
-            if is_mounted_static {
-                self.rt.core_mut().commit.dirty = false;
-            }
             self.last_srgb = srgb_blend;
         }
         if dark_changed {
             self.rt.set_system_dark(system_dark);
-            if is_mounted_static {
-                self.rt.core_mut().commit.dirty = false;
-            }
             self.last_dark = system_dark;
         }
 
@@ -212,24 +168,13 @@ impl PopupContent {
 
         let needs_frame =
             self.is_dirty() || rect_changed || scale_changed || dark_changed || srgb_changed;
-        if is_builder && needs_frame {
-            self.rt.update(move |s, _| {
-                s.rect = rect;
-                s.scale_factor = scale;
-            });
-            let _ = self.rt.frame(0.0);
-        } else if is_mounted_static {
-            // A one-shot static `El` has already been moved into the retained tree. Clear any
-            // `commit.dirty` bit set by `set_srgb_blend`, `set_system_dark`, or renderer
-            // format rebuilds so `frame(0.0)` never re-runs `render_popup_view` (which would
-            // overwrite it with an empty element) while still running relayout and repaint.
-            self.rt.core_mut().commit.dirty = false;
-            if (rect_changed || scale_changed || srgb_changed || dark_changed || self.is_dirty())
-                && !self.rt.needs_commit()
-            {
-                let _ = self.rt.frame(0.0);
+        if needs_frame {
+            if matches!(self.rt.state.source, ContentSource::Builder(_)) {
+                self.rt.update(move |s, _| {
+                    s.rect = rect;
+                    s.scale_factor = scale;
+                });
             }
-        } else if needs_frame {
             let _ = self.rt.frame(0.0);
         }
 
@@ -310,7 +255,7 @@ impl PopupHost {
         let Some(entry) = self.entries.get_mut(&id).filter(|e| e.state.is_open()) else {
             return false;
         };
-        let scale = entry.state.scale_factor().unwrap_or(default_scale);
+        let scale = entry.effective_scale(default_scale);
         let size = entry
             .state
             .rect()
@@ -336,7 +281,7 @@ impl PopupHost {
         let Some(entry) = self.entries.get_mut(&id).filter(|e| e.state.is_open()) else {
             return false;
         };
-        let scale = entry.state.scale_factor().unwrap_or(default_scale);
+        let scale = entry.effective_scale(default_scale);
         let size = entry
             .state
             .rect()
@@ -368,7 +313,7 @@ impl PopupHost {
         let Some((rect, scale)) = self.entries.get(&id).and_then(|e| {
             e.state.is_mapped().then(|| {
                 let rect = e.state.rect()?;
-                Some((rect, e.state.scale_factor().unwrap_or(self.scale_factor)))
+                Some((rect, e.effective_scale(self.scale_factor)))
             })?
         }) else {
             return Err(PopupFallbackReason::ParentPopupNotMapped);
@@ -380,5 +325,20 @@ impl PopupHost {
                 Err(reason)
             }
         }
+    }
+
+    /// True when at least one popup has an uncommitted configure or dirty retained content
+    /// awaiting presentation (for example after a transient `Timeout` / `Occluded` acquire miss
+    /// before a `wl_surface.frame` callback was armed, so callers can schedule a short retry).
+    pub fn has_pending_frames(&self) -> bool {
+        self.order.iter().any(|id| {
+            self.entries.get(id).is_some_and(|e| {
+                matches!(
+                    e.state,
+                    super::super::machine::PopupState::PendingCommit { .. }
+                ) || (e.state.is_mapped()
+                    && e.content.as_deref().is_some_and(PopupContent::is_dirty))
+            })
+        })
     }
 }
