@@ -84,12 +84,13 @@ impl Uploads {
         self.staging.get_or_insert_with(|| Staging::new(device, queue)).clone()
     }
 
-    /// Syncs `rune.render.uploads` for `instances` + `lists` retained CPU shadow capacities.
+    /// Syncs `rune.render.uploads` for `instances`, `lists`, and `promoted` retained CPU scratch
+    /// capacities (`atlas_rect` is excluded).
     #[inline]
     fn sync_gauge(&mut self) {
         if procwatch::gauges_enabled() {
-            let bytes = (self.instances.capacity() + self.lists.capacity()) * std::mem::size_of::<Instance>();
-            self.gauge.set(bytes);
+            let cap = self.instances.capacity() + self.lists.capacity() + self.promoted.capacity();
+            self.gauge.set(cap * std::mem::size_of::<Instance>());
         }
     }
 
@@ -702,7 +703,7 @@ impl Renderer {
         }
         self.uploads.held_paint = next.map(|n| n.0);
         let (held, scratch) = (&mut self.uploads.instances, &mut self.uploads.promoted);
-        let prev_cap = held.capacity();
+        let (prev_inst_cap, prev_promoted_cap) = (held.capacity(), scratch.capacity());
         let shared = instances.len().min(held.len());
         let mut rebatch = instances.len() != held.len();
         let mut changed = rebatch;
@@ -723,7 +724,7 @@ impl Renderer {
         if let Some(span) = open { rebatch |= Self::write_span(self.instances.buffer(), held, scratch, staging, instances, span); }
         self.uploads.batched &= !rebatch;
         if changed { self.uploads.occlusion.invalidate(); }
-        if self.uploads.instances.capacity() != prev_cap { self.uploads.sync_gauge(); }
+        if self.uploads.instances.capacity() != prev_inst_cap || self.uploads.promoted.capacity() != prev_promoted_cap { self.uploads.sync_gauge(); }
         matched_ui
     }
 
@@ -735,6 +736,7 @@ impl Renderer {
     /// batches.
     fn write_patched(&mut self, staging: &Staging, instances: &[Instance], patched: &[u32]) {
         let (held, scratch) = (&mut self.uploads.instances, &mut self.uploads.promoted);
+        let prev_promoted_cap = scratch.capacity();
         debug_assert!(held.iter().zip(instances).enumerate().all(|(n, (h, i))| patched.binary_search(&(n as u32)).is_ok() || same(std::slice::from_ref(h), std::slice::from_ref(i))),
             "a loop-only frame changed an instance that isn't one of its slots");
         let mut rebatch = false;
@@ -757,6 +759,7 @@ impl Renderer {
         }
         self.uploads.batched &= !rebatch;
         if changed { self.uploads.occlusion.invalidate(); }
+        if self.uploads.promoted.capacity() != prev_promoted_cap { self.uploads.sync_gauge(); }
     }
 
     /// The last `prepare_ui` frame's instances, shared with `Damage` to avoid a duplicate copy.

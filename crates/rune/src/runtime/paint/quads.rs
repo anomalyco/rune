@@ -244,9 +244,6 @@ fn translation_delta(
     Some([dx, dy])
 }
 
-/// Each still text piece's quads as it last drew them, keyed by `(NodeId, piece_index)` so a
-/// changing text drops its superseded quads immediately instead of holding every recent value
-/// until the 64-frame sweep. Bounded in entries and heap bytes with least-recently-used eviction.
 static TEXT_QUADS_GAUGE: procwatch::Gauge = procwatch::Gauge::heap("rune.runtime.text_quads");
 
 #[inline]
@@ -256,6 +253,9 @@ fn spare_bytes(spare: &Option<SpareBufs>) -> usize {
     })
 }
 
+/// Each still text piece's quads as it last drew them, keyed by `(NodeId, piece_index)` so a
+/// changing text drops its superseded quads immediately instead of holding every recent value
+/// until the 64-frame sweep. Bounded in entries and heap bytes with least-recently-used eviction.
 pub(in crate::runtime) struct TextQuads {
     entries: HashMap<Slot, Entry>,
     spare: Option<SpareBufs>,
@@ -282,8 +282,9 @@ impl TextQuads {
         }
     }
 
-    /// Exact O(1) retained heap bytes: live entry payloads and table slots (`self.bytes`),
-    /// unused bucket slack in `entries`, and the recycled `spare` buffer pair.
+    /// Approximate O(1) retained heap bytes: live entry payloads and table slots (`self.bytes`),
+    /// unused slot capacity in `entries` (excluding hashbrown bucket/control overhead), and the
+    /// recycled `spare` buffer pair.
     #[inline]
     fn retained_bytes(&self) -> usize {
         let slack = self.entries.capacity().saturating_sub(self.entries.len()) * size_of::<(Slot, Entry)>();

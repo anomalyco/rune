@@ -34,8 +34,8 @@ fn slice_identity(data: &'static [u8]) -> (usize, usize) {
     (data.as_ptr() as usize, data.len())
 }
 
-/// Coordinates collection-wide mutations across every `TextSystem` sharing one default
-/// `fontique::Collection`.
+/// Coordinates collection-wide mutations across every `TextSystem` sharing one
+/// `fontique::Collection` (either the default store or a cached custom `&'static [u8]` font set).
 #[derive(Default)]
 pub(crate) struct SharedCollectionState {
     /// Count of runtime-added faces (`full_faces::ARRIVED`) already swapped into the shared
@@ -60,8 +60,10 @@ pub(crate) struct SharedFontParts {
     pub(crate) state: Arc<SharedCollectionState>,
 }
 
-/// Process-wide template holding the default bundled faces (`DEFAULT_FONTS`) in a shared
-/// `fontique::Collection` and `SourceCache` alongside shared alias and loaded-file tracking.
+/// Process-wide template holding default bundled faces (`DEFAULT_FONTS`) or a cached custom
+/// `&'static [u8]` font set in a shared `fontique::Collection` and `SourceCache` alongside shared
+/// alias and loaded-file tracking. Callers passing custom fonts should prefer `static` slices
+/// over `const` items so `(ptr, len)` cache keys remain address-stable across call sites.
 pub(crate) struct SharedDefaultFonts {
     collection: Collection,
     source_cache: SourceCache,
