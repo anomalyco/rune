@@ -15,8 +15,12 @@ use super::{INSTANCE_WORDS, Instance, Kind, RunKind, image_fast, occlude};
 /// Outcome of diffing `instances` against a live `Baseline::Shadow` or `write_patched_slots`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(super) struct DiffOutcome {
-    /// Whether `Renderer::batch` must rerun (`kind`, atlas page, LCD flag, or length changed).
+    /// Whether `Renderer::batch` must rerun (`kind`, atlas page, `RunKind`, or length changed).
     pub(super) rebatch: bool,
+    /// Whether layer scope structure may have changed (length changed, no valid scope cache, or
+    /// any slot transitioned into/out of `Kind::Layer`, `Kind::LayerEnd`, `Kind::Effect`, or
+    /// `Kind::BackdropBlur`), requiring a full layer scan instead of scanning cached `top_scopes`.
+    pub(super) layer_structure_changed: bool,
     /// Whether `Occlusion` must be invalidated and rebuilt.
     pub(super) invalidate_occlusion: bool,
     /// Whether any changed instance overlapped a cached top-level layer scope or touched a
@@ -28,8 +32,26 @@ impl DiffOutcome {
     /// Conservative outcome for non-shadow paths (`Baseline::Empty` / `Baseline::Hashes`).
     #[inline]
     pub(super) const fn full(invalidate_occlusion: bool, rebatch: bool) -> Self {
-        Self { rebatch, invalidate_occlusion, layers_touched: true }
+        Self { rebatch, layer_structure_changed: true, invalidate_occlusion, layers_touched: true }
     }
+}
+
+/// Whether `kind` participates in layer scope or compositor-effect boundaries.
+#[inline]
+const fn is_layer_structural_kind(kind: Option<Kind>) -> bool {
+    matches!(kind, Some(Kind::Layer | Kind::LayerEnd | Kind::Effect | Kind::BackdropBlur))
+}
+
+/// Whether replacing `old` with `new` alters layer scope or effect/blur boundaries.
+///
+/// Same-kind classification changes (such as a `Kind::Rect` crossing `LARGE_IMAGE_MIN_AREA`
+/// between `RunKind::Rect` and `RunKind::RectLarge`, or `Kind::Image` / `Kind::Glyph` fast-path
+/// and LCD mode changes) still trigger draw-span rebatching without invalidating cached layer
+/// scopes.
+#[inline]
+pub(super) const fn changes_layer_structure(old: &Instance, new: &Instance) -> bool {
+    old.params[1].to_bits() != new.params[1].to_bits()
+        && (is_layer_structural_kind(old.kind()) || is_layer_structural_kind(new.kind()))
 }
 
 /// Returns `true` when `idx` falls inside any sorted, disjoint inclusive `(begin, end)` scope.
@@ -166,6 +188,7 @@ pub(super) fn diff_with_shadow(
     let same_len = instances.len() == held.len();
     let mut outcome = DiffOutcome {
         rebatch: !same_len,
+        layer_structure_changed: !same_len || layer_scopes.is_none(),
         invalidate_occlusion: !same_len || !occ_valid,
         layers_touched: !same_len || layer_scopes.is_none(),
     };
@@ -255,6 +278,7 @@ pub(super) fn write_patched_slots(
     );
     let mut outcome = DiffOutcome {
         rebatch: false,
+        layer_structure_changed: layer_scopes.is_none(),
         invalidate_occlusion: !occ_valid,
         layers_touched: layer_scopes.is_none(),
     };
@@ -267,6 +291,9 @@ pub(super) fn write_patched_slots(
         k += 1;
         if end > instances.len() || same(&instances[start..end], &held[start..end]) { continue; }
         for (offset, (h, i)) in held[start..end].iter().zip(&instances[start..end]).enumerate() {
+            if !outcome.layer_structure_changed && changes_layer_structure(h, i) {
+                outcome.layer_structure_changed = true;
+            }
             if !outcome.rebatch && (
                 h.params[1] != i.params[1]
                     || (i.kind() == Some(Kind::Image) && h.params[0] != i.params[0])
@@ -276,7 +303,7 @@ pub(super) fn write_patched_slots(
                 outcome.rebatch = true;
             }
             if outcome.invalidate_occlusion && outcome.layers_touched {
-                if outcome.rebatch { break; }
+                if outcome.rebatch && outcome.layer_structure_changed { break; }
                 continue;
             }
             if same(std::slice::from_ref(h), std::slice::from_ref(i)) {
@@ -339,6 +366,9 @@ fn write_shadow_span(
 ) {
     let params = |i: &Instance| bytemuck::cast::<[f32; 4], u128>(i.params);
     for (offset, (h, i)) in held[span.clone()].iter().zip(&instances[span.clone()]).enumerate() {
+        if !outcome.layer_structure_changed && changes_layer_structure(h, i) {
+            outcome.layer_structure_changed = true;
+        }
         if !outcome.rebatch
             && (params(h) != params(i)
                 || (matches!(i.kind(), Some(Kind::Rect | Kind::Image | Kind::Glyph)) && RunKind::of(h) != RunKind::of(i)))
@@ -346,7 +376,7 @@ fn write_shadow_span(
             outcome.rebatch = true;
         }
         if outcome.invalidate_occlusion && outcome.layers_touched {
-            if outcome.rebatch { break; }
+            if outcome.rebatch && outcome.layer_structure_changed { break; }
             continue;
         }
         if same(std::slice::from_ref(h), std::slice::from_ref(i)) {

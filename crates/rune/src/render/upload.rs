@@ -847,7 +847,7 @@ impl Renderer {
             self.uploads.batched &= !diff.rebatch;
             if diff.invalidate_occlusion { self.uploads.occlusion.invalidate(); }
             if self.uploads.promoted.capacity() != prev_promoted_cap { self.uploads.sync_gauge(); }
-            return (true, diff.layers_touched, was_batched && !diff.rebatch && layer_scopes.is_some());
+            return (true, diff.layers_touched, was_batched && !diff.layer_structure_changed && layer_scopes.is_some());
         }
         let next_paint = next.map(|n| n.0);
         let prev_bytes = (self.uploads.baseline.heap_bytes(), self.uploads.promoted.capacity());
@@ -891,7 +891,7 @@ impl Renderer {
         if diff.invalidate_occlusion { self.uploads.occlusion.invalidate(); }
         let now_bytes = (self.uploads.baseline.heap_bytes(), self.uploads.promoted.capacity());
         if now_bytes != prev_bytes { self.uploads.sync_gauge(); }
-        (matched_ui, diff.layers_touched, same_shadow_len && was_batched && !diff.rebatch && layer_scopes.is_some())
+        (matched_ui, diff.layers_touched, same_shadow_len && was_batched && !diff.layer_structure_changed && layer_scopes.is_some())
     }
 
     /// The last `prepare_ui` frame's instances, shared with `Damage` to avoid a duplicate copy.

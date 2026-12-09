@@ -1,0 +1,1 @@
+- **Render (`rune`):** Separated draw-span rebatching (`DiffOutcome::rebatch`) from layer scope invalidation (`DiffOutcome::layer_structure_changed`) so same-kind `RunKind` transitions (such as a `Kind::Rect` crossing `LARGE_IMAGE_MIN_AREA` to `RunKind::RectLarge`) still rerun draw batching while preserving scoped layer scanning (Fixes #5015).
