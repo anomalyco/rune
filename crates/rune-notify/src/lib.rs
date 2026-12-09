@@ -44,6 +44,8 @@ mod linux_format;
 mod mac;
 #[cfg(target_os = "windows")]
 mod windows;
+#[cfg(any(target_os = "windows", test))]
+mod windows_format;
 
 /// One notification to post, built with `Notification::new(id, title)`.
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -194,10 +196,12 @@ impl Identity {
 /// Gives this process the app's identity. Call it first thing in `main`, before any window
 /// opens, so the taskbar groups the windows under it.
 ///
-/// Windows: sets the process's `AppUserModelID` and registers the name and icon for it under
-/// `HKEY_CURRENT_USER\Software\Classes\AppUserModelId\<id>`, the identity an app without a
+/// Windows: sets the process's `AppUserModelID` and registers the name and optional icon for it
+/// under `HKEY_CURRENT_USER\Software\Classes\AppUserModelId\<id>`, the identity an app without a
 /// package or Start-menu shortcut posts toasts with, and the activation scheme, if any, under
-/// `HKEY_CURRENT_USER\Software\Classes\<scheme>`. Linux writes nothing: notifications carry the
+/// `HKEY_CURRENT_USER\Software\Classes\<scheme>`. When `Identity::icon` is omitted, any existing
+/// `IconUri` value on the key (for example written by an installer) is preserved. Linux writes
+/// nothing: notifications carry the
 /// name, and the id as their desktop entry (`<id>.desktop`, where the server finds the app's
 /// icon). macOS reads the identity from the bundle, so this does nothing there, nor elsewhere.
 pub fn register(identity: &Identity) -> Result<(), String> {
@@ -378,9 +382,10 @@ pub fn available() -> bool {
 ///   when `available()`, reporting `NotDetermined`, `Denied`, `Allowed`, or `Provisional`;
 ///   reports `Unavailable` outside a `.app` bundle.
 /// - **Windows:** reads `ToastNotifier::Setting()` for the registered `AppUserModelID`,
-///   reporting `Allowed` when enabled, `Denied` when disabled (for the app, for the user, by
-///   group policy, or by manifest), or `Unavailable` before `register`/`adopt` or if the query
-///   fails.
+///   reporting `Allowed` when enabled (or when `Setting()` returns `ERROR_NOT_FOUND` for a newly
+///   registered `AppUserModelID` with no per-app settings entry yet), `Denied` when disabled (for
+///   the app, for the user, by group policy, or by manifest), or `Unavailable` before
+///   `register`/`adopt` or if the query fails for another reason.
 /// - **Linux:** reports `Allowed` when a notification backend answers on the session bus and
 ///   `Unavailable` otherwise. When the backend has not been probed yet, the probe runs on a
 ///   background thread so the calling thread does not block.
