@@ -135,7 +135,7 @@ fn windows_transparent_attributes_disable_redirection_bitmap() {
     assert!(overlay.transparent);
     assert!(format!("{overlay:?}").contains("no_redirection_bitmap: true"), "{overlay:?}");
 
-    let launcher = WindowOptions::launcher_panel().options.attributes("launcher", (300.0, 100.0), None, false);
+    let launcher = WindowOptions::launcher_panel().attributes("launcher", (300.0, 100.0), None, false);
     assert!(launcher.transparent);
     assert!(format!("{launcher:?}").contains("no_redirection_bitmap: true"), "{launcher:?}");
 }
