@@ -624,6 +624,8 @@ impl Renderer {
             return false;
         }
         let (kept_texture, kept_view, blit_bind) = (kept.texture.clone(), kept.view.clone(), kept.blit_bind.clone());
+        let cached_blur_epoch = if partial { kept.hazards.pyramid_epoch } else { None };
+        let blur_epoch_before = (!partial).then(|| self.backdrop_blur_pyramid_epoch());
         // Behind until it's drawn: a frame that panics drawing leaves the next to draw whole.
         d.retained.step(RetainedEvent::BeginDraw);
         #[cfg(not(target_arch = "wasm32"))]
@@ -660,6 +662,7 @@ impl Renderer {
             let spoil = looped && super::pixel_check::spoiled();
             #[cfg(not(all(not(target_arch = "wasm32"), feature = "frame-profile")))]
             let spoil = false;
+            let opaque = clear[3] == 1.0 && !(slots && self.effects.iter().any(|(_, i)| i.kind() != Some(Kind::BackdropBlur)));
             for (n, &rect) in rects.iter().enumerate().filter(|_| !spoil) {
                 let [x, y, w, h] = rect;
                 pass.set_scissor_rect(x, y, w, h);
@@ -672,7 +675,9 @@ impl Renderer {
                     pass.set_vertex_buffer(0, quads.expect("checked").slice(..));
                     pass.draw(0..4, n as u32..n as u32 + 1);
                 }
-                let mut active = ActivePass::borrowed_within(&mut pass, rect);
+                let mut active = ActivePass::borrowed_within(&mut pass, rect)
+                    .with_opaque(opaque)
+                    .with_cached_blur_epoch(cached_blur_epoch);
                 active.set_scissor(None, size);
                 match runs.as_deref().and_then(|r| r.get(n)) {
                     // Only what reaches the rectangle (`arm_cycle`): none of the rest draws there.
@@ -721,6 +726,13 @@ impl Renderer {
         }
         let mut d = lock(&self.damage);
         d.retained.step(RetainedEvent::FinishDraw);
+        if let Some(before) = blur_epoch_before
+            && let Some((k, true)) = d.retained.as_allocated_mut()
+        {
+            let after = self.backdrop_blur_pyramid_epoch();
+            k.hazards.pyramid_epoch = if after != before { after } else { None };
+            k.hazards.pyramid_dirty_from = usize::MAX;
+        }
         d.scratch.stash_runs(runs);
         #[cfg(not(target_arch = "wasm32"))]
         if pixel.is_some() { d.pixel = pixel; }
