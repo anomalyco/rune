@@ -462,18 +462,18 @@ fn gamut_conversion_matrix(src: ColorGamut, dst: ExternalTextureColorSpace) -> [
     match dst {
         ExternalTextureColorSpace::SourceEncoded => IDENTITY_GAMUT,
         ExternalTextureColorSpace::LinearSrgb | ExternalTextureColorSpace::Srgb => match src {
-            ColorGamut::Srgb => IDENTITY_GAMUT,
             ColorGamut::DisplayP3 => basis_mat3(rune_core::color::linear_p3_to_srgb),
             ColorGamut::Bt2020 => basis_mat3(rune_core::color::linear_bt2020_to_srgb),
+            _ => IDENTITY_GAMUT,
         },
         ExternalTextureColorSpace::LinearDisplayP3 | ExternalTextureColorSpace::DisplayP3 => {
             match src {
                 ColorGamut::DisplayP3 => IDENTITY_GAMUT,
-                ColorGamut::Srgb => basis_mat3(rune_core::color::linear_srgb_to_p3),
                 ColorGamut::Bt2020 => mul_mat3(
                     basis_mat3(rune_core::color::linear_srgb_to_p3),
                     basis_mat3(rune_core::color::linear_bt2020_to_srgb),
                 ),
+                _ => basis_mat3(rune_core::color::linear_srgb_to_p3),
             }
         }
     }
