@@ -138,7 +138,7 @@ impl DiffState {
 
     pub(crate) fn cursor_row(&self) -> Option<usize> {
         let c = self.cursor?;
-        self.row_of.get(&(c.file as u32, c.at.side, c.at.line)).map(|&r| r as usize)
+        self.row_of_line(c.file, c.at.side, c.at.line)
     }
 
     /// Which side holds the active cursor on virtual row `r`, if any.
@@ -148,11 +148,10 @@ impl DiffState {
     }
 
     pub(super) fn cursor_valid(&self, c: DiffLine) -> bool {
-        if !self.row_of.contains_key(&(c.file as u32, c.at.side, c.at.line)) {
+        if self.row_of_line(c.file, c.at.side, c.at.line).is_none() {
             return false;
         }
-        !(self.mode == DiffMode::Split
-            && self.single_column(c.file).is_some_and(|sole| c.at.side != sole))
+        !(self.mode == DiffMode::Split && self.single_column(c.file).is_some_and(|sole| c.at.side != sole))
     }
 
     pub(super) fn prune_cursor(&mut self) {
@@ -254,16 +253,18 @@ impl DiffState {
 
     fn move_cursor_edge(&mut self, first: bool, extend: bool, tx: &mut Tx) -> DiffAction {
         let prev = self.cursor;
-        let target = if first {
-            self.first_line_row(0)
-        } else {
-            self.last_line_row(self.rows.len().saturating_sub(1))
-        };
+        let target = if first { self.first_line_row(0) } else { self.last_line_row(self.rows.len().saturating_sub(1)) };
         let Some(r) = target else { return DiffAction::Ignored };
         self.apply_cursor_move(r, prev, extend, tx)
     }
 
-    fn apply_cursor_move(&mut self, target_row: usize, prev: Option<DiffLine>, extend: bool, tx: &mut Tx) -> DiffAction {
+    fn apply_cursor_move(
+        &mut self,
+        target_row: usize,
+        prev: Option<DiffLine>,
+        extend: bool,
+        tx: &mut Tx,
+    ) -> DiffAction {
         let Some(next) = self.row_cursor_line(target_row, self.cursor_side) else {
             return DiffAction::Ignored;
         };

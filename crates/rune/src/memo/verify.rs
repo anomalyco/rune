@@ -1,0 +1,263 @@
+//! Opt-in debug stale-reuse verification for [`memo`](super::memo).
+//!
+//! When enabled (via `RUNE_VERIFY_MEMO=1` / `RUNE_VERIFY_MEMO=panic`, its `RUNE_MEMO_AUDIT`
+//! alias, [`Runtime::verify_memos`](crate::Runtime::verify_memos), or [`set_verify_mode`]), a
+//! memo cache hit re-runs the memo's closure inside an isolated [`Verification`] probe and
+//! structurally compares the freshly built [`El`] tree against the reused cached tree (ignoring
+//! non-semantic closure pointer identity). Any mismatch is reported with the memo id, element
+//! path, and differing property, and panics in strict mode.
+//!
+//! Compiles to zero overhead in release builds (`cfg(not(debug_assertions))`) and performs zero
+//! extra closure evaluations when disabled in debug builds.
+
+#[cfg(debug_assertions)]
+mod diff;
+
+#[cfg(debug_assertions)]
+use std::cell::{Cell, RefCell};
+#[cfg(debug_assertions)]
+use std::sync::OnceLock;
+
+#[cfg(debug_assertions)]
+use crate::El;
+
+#[cfg(debug_assertions)]
+use super::region::Verification;
+#[cfg(debug_assertions)]
+use super::{Built, SCOPES};
+
+/// How debug builds verify [`memo`](super::memo) cache hits for stale reuse.
+///
+/// Off by default unless `RUNE_VERIFY_MEMO` (or `RUNE_MEMO_AUDIT`) is set (`1`/`warn` for
+/// warnings, `panic`/`strict` to panic on mismatch, or an integer `N` / `warn:N` / `panic:N` /
+/// `strict:N` to sample every `N`th hit). Always a no-op in release builds.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum MemoVerifyMode {
+    /// Do not re-run memo closures on cache hits (default, zero extra work).
+    #[default]
+    Off,
+    /// Re-run and compare every `every`-th hit (`1` = every hit), log a warning to stderr, and
+    /// record the diagnostic.
+    Warn {
+        /// Sample cadence in hits (`0` is treated as `1`).
+        every: u32,
+    },
+    /// Like [`Self::Warn`], and panic immediately on the first stale reuse detected.
+    Strict {
+        /// Sample cadence in hits (`0` is treated as `1`).
+        every: u32,
+    },
+}
+
+impl MemoVerifyMode {
+    /// Disabled (default).
+    pub const OFF: Self = Self::Off;
+    /// Verify every memo hit and report stale reuse as a warning.
+    pub const WARN: Self = Self::Warn { every: 1 };
+    /// Verify every memo hit and panic on the first stale reuse.
+    pub const STRICT: Self = Self::Strict { every: 1 };
+
+    /// Verify every `n`-th memo hit and report stale reuse as a warning (`0` clamps to `1`).
+    #[inline]
+    pub const fn warn_every(n: u32) -> Self {
+        Self::Warn { every: if n == 0 { 1 } else { n } }
+    }
+
+    /// Verify every `n`-th memo hit and panic on the first stale reuse (`0` clamps to `1`).
+    #[inline]
+    pub const fn strict_every(n: u32) -> Self {
+        Self::Strict { every: if n == 0 { 1 } else { n } }
+    }
+
+    #[cfg(debug_assertions)]
+    #[inline]
+    pub(super) const fn sample_every(self) -> Option<(u32, bool)> {
+        match self {
+            Self::Off => None,
+            Self::Warn { every } => Some((if every == 0 { 1 } else { every }, false)),
+            Self::Strict { every } => Some((if every == 0 { 1 } else { every }, true)),
+        }
+    }
+}
+
+#[cfg(debug_assertions)]
+thread_local! {
+    static VERIFY_OVERRIDE: Cell<Option<MemoVerifyMode>> = const { Cell::new(None) };
+    static STALE_WARNINGS: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
+}
+
+/// Overrides this thread's debug [`memo`](super::memo) stale-reuse verification mode.
+///
+/// Takes precedence over `RUNE_VERIFY_MEMO` / `RUNE_MEMO_AUDIT`. Per-runtime settings configured
+/// via [`Runtime::verify_memos`](crate::Runtime::verify_memos) take precedence over this setting.
+/// Call [`clear_verify_mode`] to restore environment-variable resolution. No-op in release builds.
+pub fn set_verify_mode(mode: MemoVerifyMode) {
+    #[cfg(debug_assertions)]
+    VERIFY_OVERRIDE.set(Some(mode));
+    #[cfg(not(debug_assertions))]
+    let _ = mode;
+}
+
+/// Clears any thread-local override set by [`set_verify_mode`], falling back to
+/// `RUNE_VERIFY_MEMO` / `RUNE_MEMO_AUDIT` (or [`MemoVerifyMode::Off`]). No-op in release builds.
+pub fn clear_verify_mode() {
+    #[cfg(debug_assertions)]
+    VERIFY_OVERRIDE.set(None);
+}
+
+/// The active thread-level debug [`memo`](super::memo) verification mode (from [`set_verify_mode`]
+/// or `RUNE_VERIFY_MEMO`). Always [`MemoVerifyMode::Off`] in release builds.
+pub fn verify_mode() -> MemoVerifyMode {
+    #[cfg(debug_assertions)]
+    {
+        VERIFY_OVERRIDE.get().unwrap_or_else(env_mode)
+    }
+    #[cfg(not(debug_assertions))]
+    {
+        MemoVerifyMode::Off
+    }
+}
+
+/// Stale-[`memo`](super::memo) diagnostics recorded on this thread in debug builds; always empty
+/// in release builds.
+pub fn stale_memo_reuses() -> Vec<String> {
+    #[cfg(debug_assertions)]
+    {
+        STALE_WARNINGS.with_borrow(Clone::clone)
+    }
+    #[cfg(not(debug_assertions))]
+    {
+        Vec::new()
+    }
+}
+
+/// Clears stale-[`memo`](super::memo) diagnostics recorded on this thread. No-op in release builds.
+pub fn clear_stale_memo_reuses() {
+    #[cfg(debug_assertions)]
+    STALE_WARNINGS.with_borrow_mut(Vec::clear);
+}
+
+#[cfg(debug_assertions)]
+pub(super) fn parse_env_mode(raw: &str) -> MemoVerifyMode {
+    let v = raw.trim();
+    if v.is_empty()
+        || v.eq_ignore_ascii_case("0")
+        || v.eq_ignore_ascii_case("off")
+        || v.eq_ignore_ascii_case("false")
+    {
+        return MemoVerifyMode::Off;
+    }
+    if v.eq_ignore_ascii_case("1")
+        || v.eq_ignore_ascii_case("warn")
+        || v.eq_ignore_ascii_case("true")
+        || v.eq_ignore_ascii_case("yes")
+    {
+        return MemoVerifyMode::WARN;
+    }
+    if v.eq_ignore_ascii_case("panic") || v.eq_ignore_ascii_case("strict") {
+        return MemoVerifyMode::STRICT;
+    }
+    if let Some((prefix, rest)) = v.split_once(':') {
+        let prefix = prefix.trim();
+        let rest = rest.trim();
+        if let Ok(n) = rest.parse::<u32>() {
+            if prefix.eq_ignore_ascii_case("panic") || prefix.eq_ignore_ascii_case("strict") {
+                return if n == 0 { MemoVerifyMode::Off } else { MemoVerifyMode::strict_every(n) };
+            }
+            if prefix.eq_ignore_ascii_case("warn") {
+                return if n == 0 { MemoVerifyMode::Off } else { MemoVerifyMode::warn_every(n) };
+            }
+        }
+    }
+    if let Ok(n) = v.parse::<u32>() {
+        return if n == 0 { MemoVerifyMode::Off } else { MemoVerifyMode::warn_every(n) };
+    }
+    MemoVerifyMode::WARN
+}
+
+#[cfg(debug_assertions)]
+fn env_mode() -> MemoVerifyMode {
+    static MODE: OnceLock<MemoVerifyMode> = OnceLock::new();
+    *MODE.get_or_init(|| {
+        let raw = crate::env::var("RUNE_VERIFY_MEMO")
+            .or_else(|| crate::env::var("RUNE_MEMO_AUDIT"));
+        raw.as_deref().map_or(MemoVerifyMode::Off, parse_env_mode)
+    })
+}
+
+/// Decides whether the current memo cache hit should run a verification probe, advancing the
+/// cache's sample counter when verification is enabled. Returns `Some(strict)` when the hit
+/// should be verified, or `None` to skip immediately with zero extra work.
+#[cfg(debug_assertions)]
+#[inline]
+pub(super) fn should_verify_hit() -> Option<bool> {
+    SCOPES.with_borrow_mut(|scopes| {
+        let s = scopes.last_mut().filter(|s| !s.verifying)?;
+        let mode = s.cache.verify_mode.unwrap_or_else(verify_mode);
+        let (every, strict) = mode.sample_every()?;
+        let hit = s.cache.verify_hits;
+        s.cache.verify_hits = hit.wrapping_add(1);
+        (hit % u64::from(every) == 0).then_some(strict)
+    })
+}
+
+/// Evaluates `build` in an isolated verification probe and compares the rebuilt tree against
+/// `reused`, reporting any semantic mismatch.
+#[cfg(debug_assertions)]
+#[cold]
+#[inline(never)]
+pub(super) fn verify_memo_hit(
+    reused: &El,
+    built: &Built,
+    key: String,
+    strict: bool,
+    build: &mut dyn FnMut() -> El,
+) {
+    let fresh = {
+        let _verify = Verification::enter();
+        build().key(key.clone())
+    };
+    let memo_id = built
+        .identity
+        .as_ref()
+        .map_or(key.as_str(), |(id, _)| id.as_ref());
+    if let Some(d) = diff::diff_el(reused, &fresh) {
+        record_stale_reuse(memo_id, &d, strict);
+    }
+}
+
+#[cfg(debug_assertions)]
+fn record_stale_reuse(memo_id: &str, diff: &diff::MemoDiff, strict: bool) {
+    let head = format!("rune: stale memo {memo_id:?} reused at {} ({}", diff.path, diff.kind);
+    let detail = match &diff.detail {
+        Some(d) => format!("{}: {d}", diff.kind),
+        None => diff.kind.to_owned(),
+    };
+    let message = format!(
+        "rune: stale memo {memo_id:?} reused at {} ({detail}): version matched while rebuilt \
+         subtree differed. Include every input the closure reads in version \
+         (set RUNE_VERIFY_MEMO=panic to panic).",
+        diff.path,
+    );
+    let mut is_new_for_scope = true;
+    SCOPES.with_borrow_mut(|scopes| {
+        if let Some(s) = scopes.last_mut() {
+            if s.cache.stale_reuses.iter().any(|w| w.starts_with(&head)) {
+                is_new_for_scope = false;
+            } else {
+                s.cache.stale_reuses.push(message.clone());
+            }
+        }
+    });
+    STALE_WARNINGS.with_borrow_mut(|w| {
+        if !w.iter().any(|existing| existing.starts_with(&head)) {
+            w.push(message.clone());
+        }
+    });
+    if is_new_for_scope || strict {
+        eprintln!("{message}");
+    }
+    if strict {
+        panic!("{message}");
+    }
+}

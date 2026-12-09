@@ -74,7 +74,6 @@ impl GradientGlyphCache {
     }
 
     /// Drops every cached shaded glyph image and scratch buffer, freeing their heap storage.
-    #[cfg(not(target_arch = "wasm32"))]
     pub(in crate::runtime) fn clear(&mut self) {
         self.entries = HashMap::default();
         self.bytes = 0;

@@ -253,6 +253,13 @@ impl TabularCache {
         self.gauge.set(0);
     }
 
+    /// Drops every cached tabular-digit template and frees its map storage.
+    pub(crate) fn release(&mut self) {
+        self.entries = Default::default();
+        self.bytes = 0;
+        self.gauge.set(0);
+    }
+
     pub(crate) fn len(&self) -> usize {
         self.entries.len()
     }

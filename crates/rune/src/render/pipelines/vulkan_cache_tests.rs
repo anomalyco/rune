@@ -469,3 +469,51 @@ fn sync_cache_payload_removes_stale_file_when_blob_exceeds_max_cache_bytes() {
     assert!(!path.exists(), "stale cache file must be removed when payload exceeds MAX_CACHE_BYTES");
     assert!(coord.should_write(&h1), "cleared last_hash allows fresh write after oversize reset");
 }
+
+#[test]
+fn save_coordinator_shutdown_joins_worker_and_blocks_followup_flushes() {
+    use std::sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+        mpsc,
+    };
+
+    struct ExitMark(Arc<AtomicBool>);
+    impl Drop for ExitMark {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::Release);
+        }
+    }
+
+    let coord = Arc::new(SaveCoordinator::new(None));
+    coord.mark_dirty();
+    let first_gen = coord.try_begin_spawn().expect("starts save spawn");
+    let (started_tx, started_rx) = mpsc::channel();
+    let exited = Arc::new(AtomicBool::new(false));
+    let exited_w = Arc::clone(&exited);
+    let coord_w = Arc::clone(&coord);
+
+    let handle = std::thread::spawn(move || {
+        let _mark = ExitMark(exited_w);
+        started_tx.send(()).ok();
+        while !coord_w.is_shutdown() {
+            std::thread::yield_now();
+        }
+        // Even if another dirty mark arrived before shutdown, finish_step must stop immediately.
+        assert!(coord_w.finish_step(first_gen, None).is_none());
+    });
+    coord.finish_spawn(Some(handle));
+    started_rx.recv().expect("save worker running");
+
+    // Mark dirty again while worker is in flight, latch non-blocking shutdown (as device-lost
+    // eviction does), then join on guard teardown.
+    coord.mark_dirty();
+    coord.mark_shutdown();
+    assert!(coord.is_shutdown());
+    coord.shutdown_and_join();
+
+    assert!(exited.load(Ordering::Acquire), "shutdown_and_join must join save worker before returning");
+    assert!(coord.is_shutdown());
+    assert!(!coord.has_pending(), "shutdown coordinator must not report pending flushes");
+    assert!(coord.try_begin_spawn().is_none(), "shutdown coordinator must reject new flushes");
+}

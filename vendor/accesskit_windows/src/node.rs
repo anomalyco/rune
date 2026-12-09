@@ -848,7 +848,9 @@ fn enqueue_property_change(
     IExpandCollapseProvider,
     IWindowProvider,
     IGridItemProvider,
-    IGridProvider
+    IGridProvider,
+    ITableItemProvider,
+    ITableProvider
 )]
 pub(crate) struct PlatformNode {
     pub(crate) context: Weak<Context>,
@@ -1402,11 +1404,20 @@ properties! {
 }
 
 // Rune (vendor/accesskit_windows.patch): a table cell's place and span (UIA GridItem: Row, Column,
-// RowSpan, ColumnSpan, ContainingGrid) and its table's size (UIA Grid: RowCount, ColumnCount,
-// GetItem), from ARIA's row and column index, span and count, which Narrator reads with a merged
-// cell ("spans 2 rows").
+// RowSpan, ColumnSpan, ContainingGrid), its table's size (UIA Grid: RowCount, ColumnCount,
+// GetItem), and column/row header associations (UIA Table: GetRowHeaders, GetColumnHeaders,
+// RowOrColumnMajor; UIA TableItem: GetRowHeaderItems, GetColumnHeaderItems), from ARIA's row and
+// column index, span, count and header roles.
+fn is_table_role(role: Role) -> bool {
+    matches!(role, Role::Table | Role::Grid | Role::TreeGrid)
+}
+
+fn is_cell_role(role: Role) -> bool {
+    matches!(role, Role::Cell | Role::GridCell | Role::ColumnHeader | Role::RowHeader)
+}
+
 fn is_table_cell(node: &NodeRef) -> bool {
-    matches!(node.role(), Role::Cell | Role::GridCell | Role::ColumnHeader | Role::RowHeader) && cell_row(node).is_some() && node.data().column_index().is_some()
+    is_cell_role(node.role()) && cell_row(node).is_some() && node.data().column_index().is_some()
 }
 
 /// A cell's row index, else its row's: ARIA's `aria-rowindex` on a row applies to its cells.
@@ -1415,7 +1426,7 @@ fn cell_row(node: &NodeRef) -> Option<usize> {
 }
 
 fn is_table(node: &NodeRef) -> bool {
-    matches!(node.role(), Role::Table | Role::Grid | Role::TreeGrid) && node.data().row_count().is_some() && node.data().column_count().is_some()
+    is_table_role(node.role()) && node.data().row_count().is_some() && node.data().column_count().is_some()
 }
 
 /// The table a cell belongs to: its nearest table, grid or tree grid, when that one has its row
@@ -1423,7 +1434,7 @@ fn is_table(node: &NodeRef) -> bool {
 fn containing_grid<'a>(node: &NodeRef<'a>) -> Option<NodeRef<'a>> {
     let mut up = node.filtered_parent(&filter);
     while let Some(p) = up {
-        if matches!(p.role(), Role::Table | Role::Grid | Role::TreeGrid) {
+        if is_table_role(p.role()) {
             return is_table(&p).then_some(p);
         }
         up = p.filtered_parent(&filter);
@@ -1446,6 +1457,125 @@ fn grid_item<'a>(node: &NodeRef<'a>, row: usize, column: usize) -> Option<NodeRe
         }
     }
     None
+}
+
+fn ranges_overlap(a_start: usize, a_span: usize, b_start: usize, b_span: usize) -> bool {
+    let a0 = a_start as u128;
+    let a1 = a0 + a_span.max(1) as u128;
+    let b0 = b_start as u128;
+    let b1 = b0 + b_span.max(1) as u128;
+    a0 < b1 && b0 < a1
+}
+
+/// Collects all headers of `header_role` belonging to `node`'s table in tree order, without
+/// descending into nested tables or inside cells.
+fn collect_table_headers<'a>(node: &NodeRef<'a>, header_role: Role, out: &mut Vec<NodeRef<'a>>) {
+    for child in node.filtered_children(&filter) {
+        let role = child.role();
+        if role == header_role {
+            out.push(child);
+        } else if !is_cell_role(role) && !is_table_role(role) {
+            collect_table_headers(&child, header_role, out);
+        }
+    }
+}
+
+fn table_headers<'a>(node: &NodeRef<'a>, header_role: Role) -> Vec<NodeRef<'a>> {
+    if !is_table(node) {
+        return Vec::new();
+    }
+    let mut headers = Vec::new();
+    collect_table_headers(node, header_role, &mut headers);
+    headers
+}
+
+fn cell_column_headers<'a>(cell: &NodeRef<'a>) -> Vec<NodeRef<'a>> {
+    if !is_table_cell(cell) {
+        return Vec::new();
+    }
+    let Some(grid) = containing_grid(cell) else {
+        return Vec::new();
+    };
+    let cell_data = cell.data();
+    let Some(cell_col) = cell_data.column_index() else {
+        return Vec::new();
+    };
+    let cell_col_span = cell_data.column_span().unwrap_or(1).max(1);
+    let cell_r = cell_row(cell);
+    let cell_id = cell.id();
+    let is_col_header = cell.role() == Role::ColumnHeader;
+
+    let mut headers = Vec::new();
+    collect_table_headers(&grid, Role::ColumnHeader, &mut headers);
+    headers.retain(|header| {
+        if header.id() == cell_id {
+            return false;
+        }
+        if is_col_header && cell_row(header).zip(cell_r).is_some_and(|(hr, cr)| hr >= cr) {
+            return false;
+        }
+        let Some(hdr_col) = header.data().column_index() else {
+            return false;
+        };
+        let hdr_col_span = header.data().column_span().unwrap_or(1).max(1);
+        ranges_overlap(cell_col, cell_col_span, hdr_col, hdr_col_span)
+    });
+    headers
+}
+
+fn cell_row_headers<'a>(cell: &NodeRef<'a>) -> Vec<NodeRef<'a>> {
+    if !is_table_cell(cell) {
+        return Vec::new();
+    }
+    let Some(grid) = containing_grid(cell) else {
+        return Vec::new();
+    };
+    let Some(cell_r) = cell_row(cell) else {
+        return Vec::new();
+    };
+    let cell_row_span = cell.data().row_span().unwrap_or(1).max(1);
+    let cell_col = cell.data().column_index();
+    let cell_id = cell.id();
+    let is_row_header = cell.role() == Role::RowHeader;
+
+    let mut headers = Vec::new();
+    collect_table_headers(&grid, Role::RowHeader, &mut headers);
+    headers.retain(|header| {
+        if header.id() == cell_id {
+            return false;
+        }
+        if is_row_header && header.data().column_index().zip(cell_col).is_some_and(|(hc, cc)| hc >= cc) {
+            return false;
+        }
+        let Some(hdr_row) = cell_row(header) else {
+            return false;
+        };
+        let hdr_row_span = header.data().row_span().unwrap_or(1).max(1);
+        ranges_overlap(cell_r, cell_row_span, hdr_row, hdr_row_span)
+    });
+    headers
+}
+
+fn providers_safe_array(
+    context: &Arc<Context>,
+    ids: impl IntoIterator<Item = FullNodeId>,
+) -> *mut SAFEARRAY {
+    let items: Vec<IUnknown> = ids
+        .into_iter()
+        .map(|id| {
+            context
+                .get_or_create_platform_node(id)
+                .into_interface::<IRawElementProviderSimple>()
+        })
+        .filter_map(|item| item.cast::<IUnknown>().ok())
+        .collect();
+    safe_array_from_com_slice(&items)
+}
+
+impl From<RowOrColumnMajor> for Variant {
+    fn from(value: RowOrColumnMajor) -> Self {
+        Self::from(value.0)
+    }
 }
 
 fn as_i32(n: usize) -> i32 {
@@ -1484,9 +1614,53 @@ impl NodeWrapper<'_> {
     fn grid_column_count(&self) -> i32 {
         as_i32(self.node.data().column_count().unwrap_or(0))
     }
+
+    fn is_table_item_pattern_supported(&self) -> bool {
+        self.is_grid_item_pattern_supported()
+    }
+
+    fn is_table_pattern_supported(&self) -> bool {
+        self.is_grid_pattern_supported()
+    }
+
+    fn table_row_or_column_major(&self) -> RowOrColumnMajor {
+        RowOrColumnMajor_RowMajor
+    }
 }
 
 patterns! {
+    (UIA_TableItemPatternId, ITableItemProvider, ITableItemProvider_Impl, is_table_item_pattern_supported, (), (
+        fn GetRowHeaderItems(&self) -> Result<*mut SAFEARRAY> {
+            self.resolve_with_context(|node, context| {
+                let headers = cell_row_headers(&node);
+                Ok(providers_safe_array(context, headers.into_iter().map(|n| n.id())))
+            })
+        },
+
+        fn GetColumnHeaderItems(&self) -> Result<*mut SAFEARRAY> {
+            self.resolve_with_context(|node, context| {
+                let headers = cell_column_headers(&node);
+                Ok(providers_safe_array(context, headers.into_iter().map(|n| n.id())))
+            })
+        }
+    )),
+    (UIA_TablePatternId, ITableProvider, ITableProvider_Impl, is_table_pattern_supported, (
+        (UIA_TableRowOrColumnMajorPropertyId, RowOrColumnMajor, table_row_or_column_major, RowOrColumnMajor)
+    ), (
+        fn GetRowHeaders(&self) -> Result<*mut SAFEARRAY> {
+            self.resolve_with_context(|node, context| {
+                let headers = table_headers(&node, Role::RowHeader);
+                Ok(providers_safe_array(context, headers.into_iter().map(|n| n.id())))
+            })
+        },
+
+        fn GetColumnHeaders(&self) -> Result<*mut SAFEARRAY> {
+            self.resolve_with_context(|node, context| {
+                let headers = table_headers(&node, Role::ColumnHeader);
+                Ok(providers_safe_array(context, headers.into_iter().map(|n| n.id())))
+            })
+        }
+    )),
     (UIA_GridItemPatternId, IGridItemProvider, IGridItemProvider_Impl, is_grid_item_pattern_supported, (
         (UIA_GridItemRowPropertyId, Row, grid_row, i32),
         (UIA_GridItemColumnPropertyId, Column, grid_column, i32),
@@ -1862,4 +2036,507 @@ fn item_size_of_set_overrides_container_without_leaking_onto_containers() {
     assert_eq!(size_of("treegrid"), None, "treegrid container must not report its own children count");
     assert_eq!(size_of("row"), Some(5), "levelled treegrid row reads its own size");
     assert_eq!(size_of("group"), None, "group container must not report its own children count");
+}
+
+#[cfg(test)]
+mod table_tests {
+    use super::*;
+    use accesskit::{Node, TreeInfo, TreeUpdate};
+    use crate::{context::ActionHandlerNoMut, window_handle::WindowHandle};
+    use windows::Win32::System::Ole::{
+        SafeArrayDestroy, SafeArrayGetElement, SafeArrayGetLBound, SafeArrayGetUBound,
+    };
+
+    struct DummyActionHandler;
+
+    impl ActionHandlerNoMut for DummyActionHandler {
+        fn do_action(&self, _request: ActionRequest) {}
+    }
+
+    fn make_context(nodes: Vec<(NodeId, Node)>) -> Arc<Context> {
+        let update = TreeUpdate {
+            nodes,
+            tree: Some(TreeInfo::new(NodeId(0))),
+            tree_id: TreeId::ROOT,
+            focus: NodeId(0),
+        };
+        let tree = Tree::new(update, false);
+        Context::new(
+            WindowHandle(HWND::default()),
+            tree,
+            Arc::new(DummyActionHandler),
+            false,
+        )
+    }
+
+    fn find_id(context: &Arc<Context>, key: &str) -> FullNodeId {
+        fn find<'a>(node: NodeRef<'a>, key: &str) -> Option<FullNodeId> {
+            if node.author_id() == Some(key) {
+                return Some(node.id());
+            }
+            node.children().find_map(|c| find(c, key))
+        }
+        let tree = context.read_tree();
+        find(tree.state().root(), key).unwrap_or_else(|| panic!("missing node {key}"))
+    }
+
+    fn provider_for(context: &Arc<Context>, key: &str) -> IRawElementProviderSimple {
+        let id = find_id(context, key);
+        context.get_or_create_platform_node(id).into_interface()
+    }
+
+    fn unpack_provider_ids(sa: *mut SAFEARRAY) -> Vec<String> {
+        assert!(!sa.is_null(), "SAFEARRAY pointer must not be null");
+        let mut ids = Vec::new();
+        // SAFETY: `sa` is a 1D VT_UNKNOWN SAFEARRAY returned by `safe_array_from_com_slice`.
+        let result = unsafe {
+            let lbound = SafeArrayGetLBound(sa, 1);
+            let ubound = SafeArrayGetUBound(sa, 1);
+            let items_res = lbound.and_then(|lb| {
+                ubound.and_then(|ub| {
+                    for i in lb..=ub {
+                        let mut raw: *mut core::ffi::c_void = std::ptr::null_mut();
+                        SafeArrayGetElement(sa, &i, (&mut raw as *mut *mut core::ffi::c_void).cast())?;
+                        assert!(!raw.is_null(), "SAFEARRAY element {i} must not be null");
+                        // SafeArrayGetElement AddRefs the VT_UNKNOWN pointer; IUnknown::from_raw adopts it.
+                        let unk = IUnknown::from_raw(raw);
+                        let simple: IRawElementProviderSimple = unk.cast()?;
+                        let val = simple.GetPropertyValue(UIA_AutomationIdPropertyId)?;
+                        assert_eq!(val.vt(), VT_BSTR);
+                        let bstr: &BSTR = &*val.Anonymous.Anonymous.Anonymous.bstrVal;
+                        ids.push(bstr.to_string());
+                    }
+                    Ok(())
+                })
+            });
+            let destroy_res = SafeArrayDestroy(sa);
+            items_res.and(destroy_res)
+        };
+        result.expect("unpack provider SAFEARRAY");
+        ids
+    }
+
+    fn cell_node(
+        role: Role,
+        key: &str,
+        row: Option<usize>,
+        col: usize,
+        row_span: Option<usize>,
+        col_span: Option<usize>,
+    ) -> Node {
+        let mut n = Node::new(role);
+        n.set_author_id(key);
+        if let Some(r) = row {
+            n.set_row_index(r);
+        }
+        n.set_column_index(col);
+        if let Some(rs) = row_span {
+            n.set_row_span(rs);
+        }
+        if let Some(cs) = col_span {
+            n.set_column_span(cs);
+        }
+        n
+    }
+
+    #[test]
+    fn regular_table_exposes_table_and_table_item_patterns_and_headers() {
+        let mut root = Node::new(Role::Window);
+        root.set_children(vec![NodeId(1)]);
+
+        let mut table = Node::new(Role::Table);
+        table.set_author_id("table");
+        table.set_row_count(3);
+        table.set_column_count(3);
+        table.set_children(vec![NodeId(2), NodeId(3)]);
+
+        let mut thead = Node::new(Role::RowGroup);
+        thead.set_children(vec![NodeId(4)]);
+        let mut tbody = Node::new(Role::RowGroup);
+        tbody.set_children(vec![NodeId(5), NodeId(6)]);
+
+        // Row indices set on Role::Row to verify `cell_row` inheritance for headers and cells.
+        let mut row0 = Node::new(Role::Row);
+        row0.set_row_index(0);
+        row0.set_children(vec![NodeId(10), NodeId(11), NodeId(12)]);
+
+        let mut row1 = Node::new(Role::Row);
+        row1.set_row_index(1);
+        row1.set_children(vec![NodeId(13), NodeId(14), NodeId(15)]);
+
+        let mut row2 = Node::new(Role::Row);
+        row2.set_row_index(2);
+        row2.set_children(vec![NodeId(16), NodeId(17), NodeId(18)]);
+
+        let context = make_context(vec![
+            (NodeId(0), root),
+            (NodeId(1), table),
+            (NodeId(2), thead),
+            (NodeId(3), tbody),
+            (NodeId(4), row0),
+            (NodeId(5), row1),
+            (NodeId(6), row2),
+            (NodeId(10), cell_node(Role::ColumnHeader, "ch_item", None, 0, None, None)),
+            (NodeId(11), cell_node(Role::ColumnHeader, "ch_qty", None, 1, None, None)),
+            (NodeId(12), cell_node(Role::ColumnHeader, "ch_price", None, 2, None, None)),
+            (NodeId(13), cell_node(Role::RowHeader, "rh_apples", None, 0, None, None)),
+            (NodeId(14), cell_node(Role::Cell, "c_apples_qty", None, 1, None, None)),
+            (NodeId(15), cell_node(Role::Cell, "c_apples_price", None, 2, None, None)),
+            (NodeId(16), cell_node(Role::RowHeader, "rh_bananas", None, 0, None, None)),
+            (NodeId(17), cell_node(Role::Cell, "c_bananas_qty", None, 1, None, None)),
+            (NodeId(18), cell_node(Role::Cell, "c_bananas_price", None, 2, None, None)),
+        ]);
+
+        let table_el = provider_for(&context, "table");
+        let table_pat: ITableProvider = unsafe { table_el.GetPatternProvider(UIA_TablePatternId) }
+            .expect("table must expose UIA_TablePatternId")
+            .cast()
+            .expect("cast to ITableProvider");
+        assert_eq!(
+            unsafe { table_el.GetPatternProvider(UIA_TableItemPatternId) },
+            Err(Error::empty()),
+            "table container must not expose UIA_TableItemPatternId"
+        );
+        assert_eq!(
+            unsafe { table_pat.RowOrColumnMajor() }.unwrap(),
+            RowOrColumnMajor_RowMajor
+        );
+        assert_eq!(
+            unpack_provider_ids(unsafe { table_pat.GetColumnHeaders() }.unwrap()),
+            vec!["ch_item", "ch_qty", "ch_price"]
+        );
+        assert_eq!(
+            unpack_provider_ids(unsafe { table_pat.GetRowHeaders() }.unwrap()),
+            vec!["rh_apples", "rh_bananas"]
+        );
+
+        let cell_el = provider_for(&context, "c_apples_qty");
+        assert_eq!(
+            unsafe { cell_el.GetPatternProvider(UIA_TablePatternId) },
+            Err(Error::empty()),
+            "cell must not expose UIA_TablePatternId"
+        );
+        let cell_pat: ITableItemProvider = unsafe { cell_el.GetPatternProvider(UIA_TableItemPatternId) }
+            .expect("cell must expose UIA_TableItemPatternId")
+            .cast()
+            .expect("cast to ITableItemProvider");
+        assert_eq!(
+            unpack_provider_ids(unsafe { cell_pat.GetColumnHeaderItems() }.unwrap()),
+            vec!["ch_qty"]
+        );
+        assert_eq!(
+            unpack_provider_ids(unsafe { cell_pat.GetRowHeaderItems() }.unwrap()),
+            vec!["rh_apples"]
+        );
+
+        let cell2_pat: ITableItemProvider =
+            unsafe { provider_for(&context, "c_bananas_price").GetPatternProvider(UIA_TableItemPatternId) }
+                .unwrap()
+                .cast()
+                .unwrap();
+        assert_eq!(
+            unpack_provider_ids(unsafe { cell2_pat.GetColumnHeaderItems() }.unwrap()),
+            vec!["ch_price"]
+        );
+        assert_eq!(
+            unpack_provider_ids(unsafe { cell2_pat.GetRowHeaderItems() }.unwrap()),
+            vec!["rh_bananas"]
+        );
+
+        // Header cells themselves exclude self; row headers still report their column header.
+        let ch_pat: ITableItemProvider =
+            unsafe { provider_for(&context, "ch_qty").GetPatternProvider(UIA_TableItemPatternId) }
+                .unwrap()
+                .cast()
+                .unwrap();
+        assert!(unpack_provider_ids(unsafe { ch_pat.GetColumnHeaderItems() }.unwrap()).is_empty());
+        assert!(unpack_provider_ids(unsafe { ch_pat.GetRowHeaderItems() }.unwrap()).is_empty());
+
+        let rh_pat: ITableItemProvider =
+            unsafe { provider_for(&context, "rh_apples").GetPatternProvider(UIA_TableItemPatternId) }
+                .unwrap()
+                .cast()
+                .unwrap();
+        assert_eq!(
+            unpack_provider_ids(unsafe { rh_pat.GetColumnHeaderItems() }.unwrap()),
+            vec!["ch_item"]
+        );
+        assert!(unpack_provider_ids(unsafe { rh_pat.GetRowHeaderItems() }.unwrap()).is_empty());
+    }
+
+    #[test]
+    fn spanning_headers_and_spanning_cells_match_overlapping_ranges() {
+        let mut root = Node::new(Role::Window);
+        root.set_children(vec![NodeId(1)]);
+
+        let mut grid = Node::new(Role::Grid);
+        grid.set_author_id("grid");
+        grid.set_row_count(4);
+        grid.set_column_count(3);
+        grid.set_children(vec![NodeId(2), NodeId(3), NodeId(4), NodeId(5)]);
+
+        let mut r0 = Node::new(Role::Row);
+        r0.set_children(vec![NodeId(10), NodeId(11)]);
+        let mut r1 = Node::new(Role::Row);
+        r1.set_children(vec![NodeId(12), NodeId(13)]);
+        let mut r2 = Node::new(Role::Row);
+        r2.set_children(vec![NodeId(14), NodeId(15), NodeId(16)]);
+        let mut r3 = Node::new(Role::Row);
+        r3.set_children(vec![NodeId(17)]);
+
+        let context = make_context(vec![
+            (NodeId(0), root),
+            (NodeId(1), grid),
+            (NodeId(2), r0),
+            (NodeId(3), r1),
+            (NodeId(4), r2),
+            (NodeId(5), r3),
+            (NodeId(10), cell_node(Role::ColumnHeader, "ch_metric", Some(0), 0, Some(2), None)),
+            (NodeId(11), cell_node(Role::ColumnHeader, "ch_q1", Some(0), 1, None, Some(2))),
+            (NodeId(12), cell_node(Role::ColumnHeader, "ch_jan", Some(1), 1, None, None)),
+            (NodeId(13), cell_node(Role::ColumnHeader, "ch_feb", Some(1), 2, None, None)),
+            (NodeId(14), cell_node(Role::RowHeader, "rh_sales", Some(2), 0, Some(2), None)),
+            (NodeId(15), cell_node(Role::GridCell, "c_jan", Some(2), 1, None, None)),
+            (NodeId(16), cell_node(Role::GridCell, "c_feb", Some(2), 2, None, None)),
+            (NodeId(17), cell_node(Role::GridCell, "c_total", Some(3), 1, None, Some(2))),
+        ]);
+
+        let grid_pat: ITableProvider =
+            unsafe { provider_for(&context, "grid").GetPatternProvider(UIA_TablePatternId) }
+                .unwrap()
+                .cast()
+                .unwrap();
+        assert_eq!(
+            unpack_provider_ids(unsafe { grid_pat.GetColumnHeaders() }.unwrap()),
+            vec!["ch_metric", "ch_q1", "ch_jan", "ch_feb"]
+        );
+        assert_eq!(
+            unpack_provider_ids(unsafe { grid_pat.GetRowHeaders() }.unwrap()),
+            vec!["rh_sales"]
+        );
+
+        let c_jan: ITableItemProvider =
+            unsafe { provider_for(&context, "c_jan").GetPatternProvider(UIA_TableItemPatternId) }
+                .unwrap()
+                .cast()
+                .unwrap();
+        assert_eq!(
+            unpack_provider_ids(unsafe { c_jan.GetColumnHeaderItems() }.unwrap()),
+            vec!["ch_q1", "ch_jan"]
+        );
+        assert_eq!(
+            unpack_provider_ids(unsafe { c_jan.GetRowHeaderItems() }.unwrap()),
+            vec!["rh_sales"]
+        );
+
+        let c_feb: ITableItemProvider =
+            unsafe { provider_for(&context, "c_feb").GetPatternProvider(UIA_TableItemPatternId) }
+                .unwrap()
+                .cast()
+                .unwrap();
+        assert_eq!(
+            unpack_provider_ids(unsafe { c_feb.GetColumnHeaderItems() }.unwrap()),
+            vec!["ch_q1", "ch_feb"]
+        );
+        assert_eq!(
+            unpack_provider_ids(unsafe { c_feb.GetRowHeaderItems() }.unwrap()),
+            vec!["rh_sales"]
+        );
+
+        let c_total: ITableItemProvider =
+            unsafe { provider_for(&context, "c_total").GetPatternProvider(UIA_TableItemPatternId) }
+                .unwrap()
+                .cast()
+                .unwrap();
+        assert_eq!(
+            unpack_provider_ids(unsafe { c_total.GetColumnHeaderItems() }.unwrap()),
+            vec!["ch_q1", "ch_jan", "ch_feb"]
+        );
+        assert_eq!(
+            unpack_provider_ids(unsafe { c_total.GetRowHeaderItems() }.unwrap()),
+            vec!["rh_sales"]
+        );
+
+        // Sub-header reports its spanning parent group header; group header reports neither self nor sub-headers.
+        let ch_jan: ITableItemProvider =
+            unsafe { provider_for(&context, "ch_jan").GetPatternProvider(UIA_TableItemPatternId) }
+                .unwrap()
+                .cast()
+                .unwrap();
+        assert_eq!(
+            unpack_provider_ids(unsafe { ch_jan.GetColumnHeaderItems() }.unwrap()),
+            vec!["ch_q1"]
+        );
+
+        let ch_q1: ITableItemProvider =
+            unsafe { provider_for(&context, "ch_q1").GetPatternProvider(UIA_TableItemPatternId) }
+                .unwrap()
+                .cast()
+                .unwrap();
+        assert!(unpack_provider_ids(unsafe { ch_q1.GetColumnHeaderItems() }.unwrap()).is_empty());
+    }
+
+    #[test]
+    fn treegrid_nested_table_and_non_table_nodes() {
+        let mut root = Node::new(Role::Window);
+        root.set_children(vec![NodeId(1), NodeId(20), NodeId(30), NodeId(31)]);
+
+        // Outer TreeGrid containing a nested Table inside one of its cells.
+        let mut outer = Node::new(Role::TreeGrid);
+        outer.set_author_id("outer_treegrid");
+        outer.set_row_count(2);
+        outer.set_column_count(2);
+        outer.set_children(vec![NodeId(2), NodeId(3)]);
+
+        let mut outer_r0 = Node::new(Role::Row);
+        outer_r0.set_children(vec![NodeId(4)]);
+        let mut outer_r1 = Node::new(Role::Row);
+        outer_r1.set_children(vec![NodeId(5), NodeId(6)]);
+
+        let mut outer_cell = cell_node(Role::Cell, "outer_cell", Some(1), 1, None, None);
+        outer_cell.set_children(vec![NodeId(10)]);
+
+        let mut inner = Node::new(Role::Table);
+        inner.set_author_id("inner_table");
+        inner.set_row_count(2);
+        inner.set_column_count(2);
+        inner.set_children(vec![NodeId(11), NodeId(12)]);
+
+        let mut inner_r0 = Node::new(Role::Row);
+        inner_r0.set_children(vec![NodeId(13)]);
+        let mut inner_r1 = Node::new(Role::Row);
+        inner_r1.set_children(vec![NodeId(14), NodeId(15)]);
+
+        // Table without row/column counts must not expose Table or TableItem patterns.
+        let mut uncounted_table = Node::new(Role::Table);
+        uncounted_table.set_author_id("uncounted_table");
+        uncounted_table.set_children(vec![NodeId(21)]);
+
+        let mut button = Node::new(Role::Button);
+        button.set_author_id("btn");
+
+        let context = make_context(vec![
+            (NodeId(0), root),
+            (NodeId(1), outer),
+            (NodeId(2), outer_r0),
+            (NodeId(3), outer_r1),
+            (NodeId(4), cell_node(Role::ColumnHeader, "outer_ch", Some(0), 1, None, None)),
+            (NodeId(5), cell_node(Role::RowHeader, "outer_rh", Some(1), 0, None, None)),
+            (NodeId(6), outer_cell),
+            (NodeId(10), inner),
+            (NodeId(11), inner_r0),
+            (NodeId(12), inner_r1),
+            (NodeId(13), cell_node(Role::ColumnHeader, "inner_ch", Some(0), 1, None, None)),
+            (NodeId(14), cell_node(Role::RowHeader, "inner_rh", Some(1), 0, None, None)),
+            (NodeId(15), cell_node(Role::Cell, "inner_cell", Some(1), 1, None, None)),
+            (NodeId(20), uncounted_table),
+            (NodeId(21), cell_node(Role::Cell, "uncounted_cell", Some(0), 0, None, None)),
+            (NodeId(30), button),
+            (NodeId(31), cell_node(Role::Cell, "orphan_cell", Some(0), 0, None, None)),
+        ]);
+
+        let outer_pat: ITableProvider =
+            unsafe { provider_for(&context, "outer_treegrid").GetPatternProvider(UIA_TablePatternId) }
+                .unwrap()
+                .cast()
+                .unwrap();
+        assert_eq!(
+            unpack_provider_ids(unsafe { outer_pat.GetColumnHeaders() }.unwrap()),
+            vec!["outer_ch"]
+        );
+        assert_eq!(
+            unpack_provider_ids(unsafe { outer_pat.GetRowHeaders() }.unwrap()),
+            vec!["outer_rh"]
+        );
+
+        let inner_pat: ITableProvider =
+            unsafe { provider_for(&context, "inner_table").GetPatternProvider(UIA_TablePatternId) }
+                .unwrap()
+                .cast()
+                .unwrap();
+        assert_eq!(
+            unpack_provider_ids(unsafe { inner_pat.GetColumnHeaders() }.unwrap()),
+            vec!["inner_ch"]
+        );
+        assert_eq!(
+            unpack_provider_ids(unsafe { inner_pat.GetRowHeaders() }.unwrap()),
+            vec!["inner_rh"]
+        );
+
+        let inner_cell_pat: ITableItemProvider =
+            unsafe { provider_for(&context, "inner_cell").GetPatternProvider(UIA_TableItemPatternId) }
+                .unwrap()
+                .cast()
+                .unwrap();
+        assert_eq!(
+            unpack_provider_ids(unsafe { inner_cell_pat.GetColumnHeaderItems() }.unwrap()),
+            vec!["inner_ch"]
+        );
+        assert_eq!(
+            unpack_provider_ids(unsafe { inner_cell_pat.GetRowHeaderItems() }.unwrap()),
+            vec!["inner_rh"]
+        );
+
+        for key in ["uncounted_table", "uncounted_cell", "btn", "orphan_cell"] {
+            let el = provider_for(&context, key);
+            assert_eq!(
+                unsafe { el.GetPatternProvider(UIA_TablePatternId) },
+                Err(Error::empty()),
+                "{key} must not expose UIA_TablePatternId"
+            );
+            assert_eq!(
+                unsafe { el.GetPatternProvider(UIA_TableItemPatternId) },
+                Err(Error::empty()),
+                "{key} must not expose UIA_TableItemPatternId"
+            );
+        }
+    }
+
+    #[test]
+    fn disconnected_context_returns_element_not_available() {
+        let mut root = Node::new(Role::Window);
+        root.set_children(vec![NodeId(1)]);
+
+        let mut table = Node::new(Role::Table);
+        table.set_author_id("t");
+        table.set_row_count(1);
+        table.set_column_count(1);
+        table.set_children(vec![NodeId(2)]);
+
+        let context = make_context(vec![
+            (NodeId(0), root),
+            (NodeId(1), table),
+            (NodeId(2), cell_node(Role::Cell, "c", Some(0), 0, None, None)),
+        ]);
+
+        let table_pat: ITableProvider =
+            unsafe { provider_for(&context, "t").GetPatternProvider(UIA_TablePatternId) }
+                .unwrap()
+                .cast()
+                .unwrap();
+        let cell_pat: ITableItemProvider =
+            unsafe { provider_for(&context, "c").GetPatternProvider(UIA_TableItemPatternId) }
+                .unwrap()
+                .cast()
+                .unwrap();
+
+        context.mark_disconnected();
+
+        assert_eq!(unsafe { table_pat.RowOrColumnMajor() }, Err(element_not_available()));
+        assert_eq!(unsafe { table_pat.GetColumnHeaders() }, Err(element_not_available()));
+        assert_eq!(unsafe { table_pat.GetRowHeaders() }, Err(element_not_available()));
+        assert_eq!(unsafe { cell_pat.GetColumnHeaderItems() }, Err(element_not_available()));
+        assert_eq!(unsafe { cell_pat.GetRowHeaderItems() }, Err(element_not_available()));
+    }
+
+    #[test]
+    fn ranges_overlap_handles_edge_spans_without_overflow() {
+        assert!(ranges_overlap(1, 1, 1, 1));
+        assert!(!ranges_overlap(1, 1, 0, 1));
+        assert!(!ranges_overlap(1, 1, 2, 1));
+        assert!(ranges_overlap(1, 2, 2, 2));
+        assert!(!ranges_overlap(1, 2, 3, 2));
+        assert!(ranges_overlap(usize::MAX, 2, usize::MAX, 1));
+        assert!(ranges_overlap(0, 0, 0, 1));
+    }
 }

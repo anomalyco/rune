@@ -697,7 +697,7 @@ fn nv12_applies_all_eight_orient_transforms() {
     }
 }
 
-#[cfg(not(any(target_os = "macos", target_os = "windows")))]
+#[cfg(not(any(all(target_os = "macos", feature = "macos-media"), target_os = "windows")))]
 #[test]
 fn unsupported_platform_settles_immediately_with_error_and_no_blank_image() {
     let wakes = Arc::new(AtomicUsize::new(0));
@@ -718,12 +718,12 @@ fn unsupported_platform_settles_immediately_with_error_and_no_blank_image() {
     strip.wait();
 }
 
-#[cfg(any(target_os = "macos", target_os = "windows"))]
+#[cfg(any(all(target_os = "macos", feature = "macos-media"), target_os = "windows"))]
 fn fixture_path(name: &str) -> std::path::PathBuf {
     std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../rune/tests/fixtures").join(name)
 }
 
-#[cfg(any(target_os = "macos", target_os = "windows"))]
+#[cfg(any(all(target_os = "macos", feature = "macos-media"), target_os = "windows"))]
 #[test]
 fn real_mp4_rgbw_exact_downscale_keyframe_and_clamping() {
     let path = fixture_path("rgbw.mp4");
@@ -809,7 +809,7 @@ fn real_mp4_rgbw_exact_downscale_keyframe_and_clamping() {
     assert!(c1[0] > 200 && c1[1] > 200 && c1[2] > 200, "clamped 10.0 -> white: {c1:?}");
 }
 
-#[cfg(any(target_os = "macos", target_os = "windows"))]
+#[cfg(any(all(target_os = "macos", feature = "macos-media"), target_os = "windows"))]
 #[test]
 fn real_mp4_quadrants_rot90_decodes_upright_with_four_distinct_quadrants() {
     let path = fixture_path("quadrants-rot90.mp4");
@@ -840,7 +840,7 @@ fn real_mp4_quadrants_rot90_decodes_upright_with_four_distinct_quadrants() {
     }
 }
 
-#[cfg(any(target_os = "macos", target_os = "windows"))]
+#[cfg(any(all(target_os = "macos", feature = "macos-media"), target_os = "windows"))]
 #[test]
 fn real_audio_only_missing_and_headers_fail_cleanly_without_blank_images() {
     for name in ["silence.m4a", "silence.wav"] {

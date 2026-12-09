@@ -37,7 +37,8 @@
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Condvar, Mutex};
+use std::thread::JoinHandle;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -451,28 +452,30 @@ struct SaveState {
     dirty_gen: u64,
     flushed_gen: u64,
     in_flight: bool,
+    spawning: bool,
+    shutdown: bool,
     last_hash: Option<[u8; 32]>,
+    worker: Option<JoinHandle<()>>,
 }
 
 /// Single-flight dirty-generation coordinator for asynchronous pipeline cache saves.
 ///
 /// Guarantees at most one background write thread runs per device at a time, coalesces rapid
-/// consecutive pipeline compiles, skips disk writes when `get_data()` returns the exact same
-/// BLAKE3 hash that was loaded or last persisted, and recovers cleanly if a save thread panics
-/// or fails to spawn.
+/// compiles, skips unchanged writes, recovers on panic/spawn failure, and joins any active
+/// worker on [`Self::shutdown_and_join`] so no thread touches Vulkan after `Gpu` drops.
 pub(crate) struct SaveCoordinator {
     state: Mutex<SaveState>,
+    spawn_done: Condvar,
 }
 
 impl SaveCoordinator {
     pub(crate) fn new(initial_hash: Option<[u8; 32]>) -> Self {
         Self {
             state: Mutex::new(SaveState {
-                dirty_gen: 0,
-                flushed_gen: 0,
-                in_flight: false,
-                last_hash: initial_hash,
+                dirty_gen: 0, flushed_gen: 0, in_flight: false, spawning: false,
+                shutdown: false, last_hash: initial_hash, worker: None,
             }),
+            spawn_done: Condvar::new(),
         }
     }
 
@@ -485,23 +488,64 @@ impl SaveCoordinator {
     /// Returns `true` when unsaved pipeline compilations are waiting and no save is in flight.
     pub(crate) fn has_pending(&self) -> bool {
         let s = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        !s.in_flight && s.dirty_gen != s.flushed_gen
+        !s.shutdown && !s.in_flight && s.dirty_gen != s.flushed_gen
     }
 
-    /// Claims the single in-flight save slot if dirty work is pending.
-    pub(crate) fn try_begin_flush(&self) -> Option<u64> {
+    #[cfg(test)]
+    pub(crate) fn try_begin_flush(&self) -> Option<u64> { self.begin_inner(false) }
+
+    /// Claims the single in-flight save slot and marks a thread spawn in progress.
+    pub(crate) fn try_begin_spawn(&self) -> Option<u64> { self.begin_inner(true) }
+
+    fn begin_inner(&self, spawning: bool) -> Option<u64> {
         let mut s = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        if s.in_flight || s.dirty_gen == s.flushed_gen {
-            return None;
-        }
+        if s.shutdown || s.in_flight || s.dirty_gen == s.flushed_gen { return None; }
         s.in_flight = true;
+        s.spawning = spawning;
         Some(s.dirty_gen)
+    }
+
+    /// Publishes the spawned save worker handle (or clears `in_flight` on spawn failure) and
+    /// reaps any previously finished handle outside the mutex.
+    pub(crate) fn finish_spawn(&self, worker: Option<JoinHandle<()>>) {
+        let prev = {
+            let mut s = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            s.spawning = false;
+            let prev = match worker {
+                Some(h) => s.worker.replace(h),
+                None => { s.in_flight = false; None }
+            };
+            self.spawn_done.notify_all();
+            prev
+        };
+        if let Some(h) = prev { h.join().ok(); }
+    }
+
+    /// Returns `true` once shutdown has been requested (device evicted or dropping).
+    pub(crate) fn is_shutdown(&self) -> bool {
+        self.state.lock().unwrap_or_else(|e| e.into_inner()).shutdown
+    }
+
+    /// Non-blocking shutdown latch (safe inside `set_device_lost_callback`).
+    pub(crate) fn mark_shutdown(&self) {
+        self.state.lock().unwrap_or_else(|e| e.into_inner()).shutdown = true;
+    }
+
+    /// Latches shutdown, waits for any in-progress spawn to publish its handle, and joins the
+    /// active save worker outside the mutex so no thread touches Vulkan past teardown.
+    pub(crate) fn shutdown_and_join(&self) {
+        let worker = {
+            let mut s = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            s.shutdown = true;
+            while s.spawning { s = self.spawn_done.wait(s).unwrap_or_else(|e| e.into_inner()); }
+            s.worker.take()
+        };
+        if let Some(h) = worker { h.join().ok(); }
     }
 
     /// Returns `true` when `payload_hash` differs from the last loaded or saved payload hash.
     pub(crate) fn should_write(&self, payload_hash: &[u8; 32]) -> bool {
-        let s = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        s.last_hash != Some(*payload_hash)
+        self.state.lock().unwrap_or_else(|e| e.into_inner()).last_hash != Some(*payload_hash)
     }
 
     /// Clears the recorded on-disk hash (e.g. after deleting an oversized cache file).
@@ -510,29 +554,17 @@ impl SaveCoordinator {
     }
 
     /// Records completion of `attempted_gen` and returns a newer generation if another compile
-    /// arrived while saving, keeping `in_flight` held; otherwise releases `in_flight`.
-    pub(crate) fn finish_step(
-        &self,
-        attempted_gen: u64,
-        persisted_hash: Option<[u8; 32]>,
-    ) -> Option<u64> {
+    /// arrived while saving (unless shutting down); otherwise releases `in_flight`.
+    pub(crate) fn finish_step(&self, attempted_gen: u64, persisted_hash: Option<[u8; 32]>) -> Option<u64> {
         let mut s = self.state.lock().unwrap_or_else(|e| e.into_inner());
         s.flushed_gen = attempted_gen;
-        if let Some(hash) = persisted_hash {
-            s.last_hash = Some(hash);
-        }
-        if s.dirty_gen != s.flushed_gen {
-            Some(s.dirty_gen)
-        } else {
-            s.in_flight = false;
-            None
-        }
+        if let Some(hash) = persisted_hash { s.last_hash = Some(hash); }
+        if !s.shutdown && s.dirty_gen != s.flushed_gen { Some(s.dirty_gen) } else { s.in_flight = false; None }
     }
 
-    /// Releases `in_flight` without advancing `flushed_gen` (thread spawn failure or panic).
+    /// Releases `in_flight` without advancing `flushed_gen` (thread spawn failure, panic, or shutdown).
     pub(crate) fn abort_flush(&self) {
-        let mut s = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        s.in_flight = false;
+        self.state.lock().unwrap_or_else(|e| e.into_inner()).in_flight = false;
     }
 }
 
@@ -651,25 +683,17 @@ mod runtime {
 
     impl Drop for FlushGuard {
         fn drop(&mut self) {
-            if self.armed {
-                self.coordinator.abort_flush();
-            }
+            if self.armed { self.coordinator.abort_flush(); }
         }
     }
 
     impl DeviceDiskCache {
         /// Opens or initializes the Vulkan `wgpu::PipelineCache` for `(adapter, device)`.
-        ///
-        /// Returns `None` on non-Vulkan backends (e.g. GLES, noop) or when
-        /// `Features::PIPELINE_CACHE` is not enabled on `device`.
+        /// Returns `None` on non-Vulkan backends or when `Features::PIPELINE_CACHE` is absent.
         pub(crate) fn open(adapter: &wgpu::Adapter, device: &wgpu::Device) -> Option<Self> {
-            if !disk_cache_enabled() {
-                return None;
-            }
+            if !disk_cache_enabled() { return None; }
             let info = adapter.get_info();
-            if info.backend != wgpu::Backend::Vulkan
-                || !device.features().contains(wgpu::Features::PIPELINE_CACHE)
-            {
+            if info.backend != wgpu::Backend::Vulkan || !device.features().contains(wgpu::Features::PIPELINE_CACHE) {
                 return None;
             }
             let (api_version, driver_version, pipeline_cache_uuid) = vulkan_device_props(adapter);
@@ -725,6 +749,8 @@ mod runtime {
             self.coordinator.has_pending()
         }
 
+        pub(crate) fn coordinator(&self) -> Arc<SaveCoordinator> { Arc::clone(&self.coordinator) }
+
         /// Returns the lightweight `(key, coordinator)` handle so callers can spawn the async
         /// save worker after releasing the device-cache mutex.
         pub(crate) fn save_handle(&self) -> ([u8; 32], Arc<SaveCoordinator>) {
@@ -732,50 +758,35 @@ mod runtime {
         }
 
         /// Spawns a single background save worker when new pipelines were compiled and a valid
-        /// cache directory is resolved. `snapshot` retrieves a fresh
-        /// `wgpu::PipelineCache::get_data()` blob via a weak device-cache reference so no strong
-        /// GPU handles are held across file I/O.
+        /// cache directory is resolved. `snapshot` retrieves a fresh `PipelineCache::get_data()`
+        /// blob via a weak device-cache reference so no strong GPU handles are held across I/O.
         pub(crate) fn flush_async(
             key: [u8; 32],
             coordinator: Arc<SaveCoordinator>,
             snapshot: impl Fn() -> Option<Vec<u8>> + Send + 'static,
         ) {
-            if !coordinator.has_pending() || !disk_cache_enabled() {
-                return;
-            }
-            let Some(dir) = platform_cache_dir() else {
-                return;
-            };
-            let Some(first_gen) = coordinator.try_begin_flush() else {
-                return;
-            };
+            if !coordinator.has_pending() || !disk_cache_enabled() { return; }
+            let Some(dir) = platform_cache_dir() else { return; };
+            let Some(first_gen) = coordinator.try_begin_spawn() else { return; };
             let policy = platform_prune_policy();
             let thread_coord = Arc::clone(&coordinator);
-            let spawn = std::thread::Builder::new()
-                .name("rune-vk-cache-save".into())
-                .spawn(move || {
-                    let coordinator = thread_coord;
-                    let mut guard = FlushGuard {
-                        coordinator: Arc::clone(&coordinator),
-                        armed: true,
+            let spawn = std::thread::Builder::new().name("rune-vk-cache-save".into()).spawn(move || {
+                let coordinator = thread_coord;
+                let mut guard = FlushGuard { coordinator: Arc::clone(&coordinator), armed: true };
+                let mut current = Some(first_gen);
+                while let Some(gen_id) = current {
+                    if coordinator.is_shutdown() { return; }
+                    let Some(bytes) = snapshot() else {
+                        current = coordinator.finish_step(gen_id, None);
+                        continue;
                     };
-                    let mut current = Some(first_gen);
-                    while let Some(gen_id) = current {
-                        let Some(bytes) = snapshot() else {
-                            // Advance flushed_gen so a live driver returning `None` from
-                            // `get_data()` does not respawn a save thread on every present;
-                            // evicted caches have no further dirty marks and exit immediately.
-                            current = coordinator.finish_step(gen_id, None);
-                            continue;
-                        };
-                        let persisted = sync_cache_payload(&dir, &key, &bytes, policy, &coordinator);
-                        current = coordinator.finish_step(gen_id, persisted);
-                    }
-                    guard.armed = false;
-                });
-            if spawn.is_err() {
-                coordinator.abort_flush();
-            }
+                    if coordinator.is_shutdown() { return; }
+                    let persisted = sync_cache_payload(&dir, &key, &bytes, policy, &coordinator);
+                    current = coordinator.finish_step(gen_id, persisted);
+                }
+                guard.armed = false;
+            });
+            coordinator.finish_spawn(spawn.ok());
         }
     }
 }

@@ -8,7 +8,7 @@ use std::ffi::c_void;
 use std::ptr::{self, NonNull};
 use std::rc::{Rc, Weak};
 
-use objc2::rc::Retained;
+use objc2::rc::{Retained, Weak as ObjcWeak};
 use objc2::runtime::AnyObject;
 use objc2::{ClassType, DefinedClass, MainThreadMarker, msg_send, sel};
 use objc2_app_kit::{NSResponder, NSView, NSWindow};
@@ -58,9 +58,13 @@ impl Backend {
         // SAFETY: `mtm` proves we are on the AppKit main thread; `initWithFrame:` is `NSView`'s
         // designated initializer immediately following `set_ivars`.
         let (clip, before, container, after) = unsafe {
+            let container: Retained<ContainerView> =
+                msg_send![super(mtm.alloc::<ContainerView>().set_ivars(())), initWithFrame: zero];
+            let container_view = Retained::into_super(Retained::clone(&container));
             let clip: Retained<ClipView> = msg_send![
                 super(mtm.alloc::<ClipView>().set_ivars(ClipIvars {
                     hit_enabled: Rc::clone(&hit_enabled),
+                    container: ObjcWeak::from_retained(&container_view),
                 })),
                 initWithFrame: zero
             ];
@@ -73,8 +77,6 @@ impl Backend {
                 })),
                 initWithFrame: zero
             ];
-            let container: Retained<ContainerView> =
-                msg_send![super(mtm.alloc::<ContainerView>().set_ivars(())), initWithFrame: zero];
             let after: Retained<TabStopView> = msg_send![
                 super(mtm.alloc::<TabStopView>().set_ivars(TabStopIvars {
                     view_id: id,

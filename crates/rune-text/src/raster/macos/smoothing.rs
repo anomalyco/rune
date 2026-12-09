@@ -203,6 +203,13 @@ impl Smoothing {
         }
     }
 
+    /// Frees per-ink luminance buckets and cached per-face autohint metrics while preserving
+    /// the resolved smoothing pipeline (`TextSystem::release_hidden`).
+    pub(crate) fn release(&mut self) {
+        self.inks = Vec::new();
+        self.metrics = HashMap::new();
+    }
+
     /// The dilation radius of a glyph in `ink` at `ppem` device px (0 without the dilation
     /// stage). The radius, not the bucket, keys the atlas: buckets that reach the cap share
     /// masks.

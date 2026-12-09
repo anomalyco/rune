@@ -1,0 +1,1 @@
+- perf(markdown): add zero-copy verified-append streaming identity (`StreamSourceKey`, `MarkdownSource`, `AppendableSource`, `Markdown::for_stream`/`render_str`) to eliminate quadratic prefix scans and source copies on long streaming replies.

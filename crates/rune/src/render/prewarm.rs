@@ -10,7 +10,13 @@ use std::time::Duration;
 /// app turns that off, so the window renders with the pipeline compiled here.
 const FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Bgra8Unorm;
 
-struct Prewarmed(Gpu, WarmRenderer);
+/// Declared with `renderer` before `gpu` so `WarmRenderer` (`effect_warm`, `pinned_building`)
+/// cancels and joins background workers strictly before `Gpu` (`DevicePipelineGuard`,
+/// `wgpu::Device`) tears down.
+pub(super) struct Prewarmed {
+    pub(super) renderer: WarmRenderer,
+    pub(super) gpu: Gpu,
+}
 
 #[derive(Default)]
 enum State {
@@ -66,7 +72,7 @@ impl Slot {
                 if super::metallib::metallib_enabled() {
                     assert_eq!(super::metallib::thread_loads(), loads_before + 1, "prewarm_gpu loads the precompiled metallib");
                 }
-                Some(Prewarmed(gpu, renderer))
+                Some(Prewarmed { renderer, gpu })
             })
         });
         *state = match thread {
@@ -86,7 +92,7 @@ impl Slot {
     pub(super) fn take(&self) -> Option<(Gpu, Renderer)> {
         let state = std::mem::replace(&mut *self.state.lock().unwrap_or_else(|e| e.into_inner()), State::Done);
         let State::Running(thread) = state else { return None };
-        thread.join().ok().flatten().map(|Prewarmed(gpu, renderer)| (gpu, Renderer::from_warm(renderer)))
+        thread.join().ok().flatten().map(|Prewarmed { renderer, gpu }| (gpu, Renderer::from_warm(renderer)))
     }
 
     /// Starts a new thread if one is working; that one drops its result when it finishes.

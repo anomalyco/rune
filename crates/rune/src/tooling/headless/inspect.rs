@@ -38,6 +38,7 @@ pub(super) struct WindowInspectState {
     pub(super) presented_frame: u64,
     pub(super) presented_counter: Arc<AtomicU64>,
     pub(super) redraw: bool,
+    pub(super) woken: bool,
     pub(super) compositor_animating: bool,
 }
 
@@ -65,6 +66,7 @@ impl HostedWindow {
             && !rt.has_pending_after_presented()
             && !self.inspect.host.has_pending_virtual_dt()
             && !self.inspect.redraw
+            && !self.inspect.woken
             && !self.pending()
             && !self.app.overlay_fading()
     }
@@ -183,10 +185,21 @@ pub(super) fn run(
         let mut rendered_any = false;
         let mut ran_ready = false;
         for i in 0..pool.windows.len() {
-            if pool.windows[i].finished() || !pool.windows[i].visible() {
+            if pool.windows[i].finished() {
+                continue;
+            }
+            if !pool.windows[i].visible() {
+                if std::mem::take(&mut pool.windows[i].inspect.woken) {
+                    poll_hidden_window(&mut pool.windows[i], &mut clocks[i], now);
+                    rendered_any = true;
+                    if pool.windows[i].app.rt_mut().take_user_close_request() && !pool.quitting() {
+                        pool.windows[i].close_requested();
+                    }
+                }
                 continue;
             }
             if window_should_render_now(&pool.windows[i], &clocks[i], next_ticks[i], now) {
+                pool.windows[i].inspect.woken = false;
                 render_window(
                     &gpu,
                     &mut initial_renderer,
@@ -233,7 +246,7 @@ pub(super) fn run(
         if run_deadline.is_some_and(|d| post_now >= d) {
             break;
         }
-        if pool.windows.iter().any(window_needs_immediate_render) {
+        if pool.windows.iter().any(window_needs_immediate_work) {
             continue;
         }
 
@@ -290,6 +303,7 @@ fn render_initial_frames(
         }
         let now = crate::time::now();
         let now_t = now.saturating_duration_since(wall_start).as_secs_f64();
+        pool.windows[i].inspect.woken = false;
         render_window(
             gpu,
             initial_renderer,
@@ -362,6 +376,19 @@ fn max_run_secs(args: &Args) -> Option<f64> {
     }
 }
 
+fn poll_hidden_window(win: &mut HostedWindow, clock: &mut FrameClock, now: Instant) {
+    if !win.inspect.host.virtual_clock_enabled() {
+        let gap = now.saturating_duration_since(clock.last()).as_secs_f64();
+        if gap > 0.0 {
+            win.app.rt_mut().clock += gap;
+        }
+        clock.hold(now);
+    }
+    win.app.with_driver(&mut |rt, app| {
+        rt.hidden_wake(app);
+    });
+}
+
 fn window_needs_immediate_render(win: &HostedWindow) -> bool {
     if win.finished() || !win.visible() {
         return false;
@@ -369,10 +396,21 @@ fn window_needs_immediate_render(win: &HostedWindow) -> bool {
     let rt = win.app.rt();
     win.inspect.presented_frame == 0
         || win.inspect.redraw
+        || win.inspect.woken
         || win.inspect.host.has_pending_virtual_dt()
         || rt.has_pending_input()
         || rt.has_pending_frame_captures()
         || rt.stale()
+}
+
+fn window_needs_immediate_work(win: &HostedWindow) -> bool {
+    if win.finished() {
+        return false;
+    }
+    if !win.visible() {
+        return win.inspect.woken;
+    }
+    window_needs_immediate_render(win)
 }
 
 fn window_wants_paced_ticks(win: &HostedWindow) -> bool {

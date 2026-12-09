@@ -978,3 +978,180 @@ fn copied_subtree_rebases_root_up_so_parent_reuses_on_next_commit() {
     assert_eq!(st2.nodes_skipped, 12, "all 12 wrapper nodes must be skipped: {st2:?}");
     assert_eq!(st2.nodes_visited, 2, "only root and outside should be visited: {st2:?}");
 }
+
+#[test]
+fn scoped_focus_only_with_unrelated_input_help_cut_and_live_geometry() {
+    struct S {
+        ro: TextEdit,
+        search: TextEdit,
+        offset: LiveValue<[f32; 2]>,
+        zoom: LiveValue<f32>,
+    }
+    fn view(s: &S, _: &mut Cx<S>) -> El {
+        let mut root = col().key("root").size(360.0, 560.0);
+        for i in 0..6 {
+            root = root.child(memo(format!("sc-bg-{i}"), 1u64, move || make_card(i, "steady")));
+        }
+        root.child(row().key("btn-a").role("button").label("A").focusable(true).size(60.0, 20.0))
+            .child(row().key("btn-b").role("button").label("B").focusable(true).size(60.0, 20.0))
+            .child(row().key("btn-c").role("button").label("C").focusable(true).size(60.0, 20.0))
+            .child(
+                text_input(&s.ro, tok::type_::BODY)
+                    .key("ro-field")
+                    .label("Read only")
+                    .select_all_on_focus(true)
+                    .size(200.0, 24.0),
+            )
+            .child(
+                text_input(&s.search, tok::type_::BODY)
+                    .key("search")
+                    .label("Search")
+                    .on_edit(|s: &mut S| &mut s.search)
+                    .size(200.0, 24.0),
+            )
+            .child(
+                row()
+                    .key("tab-card")
+                    .role("tab")
+                    .label("Tab")
+                    .focusable(true)
+                    .hover_group_pointer()
+                    .size(120.0, 44.0)
+                    .help_when_descendant_truncated("title", "Full tab tooltip", None)
+                    .child(
+                        col()
+                            .key("title")
+                            .size(40.0, 40.0)
+                            .child(
+                                text("Ok")
+                                    .key("rest-lbl")
+                                    .truncate()
+                                    .size(40.0, 18.0)
+                                    .group_opacity(1.0, 0.0)
+                                    .group_focus_within("tab-card"),
+                            )
+                            .child(
+                                text("A very long truncated title string that overflows 40pt")
+                                    .key("foc-lbl")
+                                    .truncate()
+                                    .size(40.0, 18.0)
+                                    .group_opacity(0.0, 1.0)
+                                    .group_focus_within("tab-card"),
+                            ),
+                    ),
+            )
+            .child(
+                row()
+                    .key("mover")
+                    .role("button")
+                    .label("Mover")
+                    .size(80.0, 20.0)
+                    .live_offset(&s.offset),
+            )
+            .child(
+                el().key("zoomer")
+                    .size(120.0, 40.0)
+                    .origin(0.0, 0.0)
+                    .live_scale(&s.zoom)
+                    .child(row().key("zoom-btn").role("button").label("Zoomed").size(60.0, 20.0)),
+            )
+    }
+
+    let offset = LiveValue::new([0.0_f32, 0.0]);
+    let zoom = LiveValue::new(1.0_f32);
+    let mut rt = Runtime::new(
+        S {
+            ro: TextEdit::new("hello"),
+            search: TextEdit::new(""),
+            offset: offset.clone(),
+            zoom: zoom.clone(),
+        },
+        view,
+        (360.0, 560.0),
+        Env::new(true, 1.0),
+    );
+    rt.frame(0.0);
+    let (mut link, mut mirror) = activate_mirror(&mut rt);
+    let commits = rt.stats.commits;
+
+    // 1. Focus moves between ordinary buttons take O(1) focus_only even with unrelated inputs,
+    //    help_when_descendant_truncated, live_offset, and live_scale present in the window.
+    for (key, ctx) in [("btn-a", "focus btn-a"), ("btn-b", "focus btn-b"), ("btn-c", "focus btn-c")] {
+        focus_no_commit(&mut rt, key, false);
+        let upd = step_and_assert(&mut rt, &mut link, &mut mirror, ctx);
+        assert_eq!(rt.stats.commits, commits);
+        let st = rt.core().a11y_last_walk_stats();
+        assert!(st.focus_only, "{ctx}: expected focus_only fast path: {st:?}");
+        assert_eq!(st.nodes_visited, 0);
+        assert_eq!(st.content_hashed, 0);
+        assert!(upd.nodes.is_empty());
+        assert_eq!(upd.focus, mirror.by_key(key).unwrap().0);
+    }
+
+    // 2. Entering and leaving a read-only input bypasses focus_only so input focus state updates.
+    focus_no_commit(&mut rt, "ro-field", false);
+    step_and_assert(&mut rt, &mut link, &mut mirror, "enter read-only input");
+    assert_eq!(rt.stats.commits, commits);
+    let st_in = rt.core().a11y_last_walk_stats();
+    assert!(!st_in.focus_only, "entering input must bypass focus_only: {st_in:?}");
+    assert!(st_in.subtrees_skipped >= 6);
+
+    focus_no_commit(&mut rt, "btn-a", false);
+    step_and_assert(&mut rt, &mut link, &mut mirror, "leave read-only input");
+    assert_eq!(rt.stats.commits, commits);
+    let st_out = rt.core().a11y_last_walk_stats();
+    assert!(!st_out.focus_only, "leaving input must bypass focus_only: {st_out:?}");
+    assert!(st_out.subtrees_skipped >= 6);
+
+    // 3. Ordinary button moves resume focus_only immediately after blurring the input.
+    focus_no_commit(&mut rt, "btn-b", false);
+    let upd_b = step_and_assert(&mut rt, &mut link, &mut mirror, "resume focus_only after input blur");
+    assert!(rt.core().a11y_last_walk_stats().focus_only);
+    assert!(upd_b.nodes.is_empty());
+
+    // 4. Focusing and blurring the help_cut_target tab flips its tooltip and bypasses focus_only.
+    focus_no_commit(&mut rt, "tab-card", true);
+    step_and_assert(&mut rt, &mut link, &mut mirror, "focus help_cut_target tab");
+    assert!(!rt.core().a11y_last_walk_stats().focus_only);
+    assert_eq!(mirror.by_key("tab-card").unwrap().1.description(), Some("Full tab tooltip"));
+
+    focus_no_commit(&mut rt, "btn-a", false);
+    step_and_assert(&mut rt, &mut link, &mut mirror, "blur help_cut_target tab");
+    assert!(!rt.core().a11y_last_walk_stats().focus_only);
+    assert_eq!(mirror.by_key("tab-card").unwrap().1.description(), None);
+
+    // 5. Mutating live_offset or live_scale alongside a focus move bypasses focus_only and updates
+    //    bounds; once steady again, subsequent button focus moves resume focus_only.
+    let before_mover = mirror.by_key("mover").unwrap().1.bounds().expect("mover bounds");
+    offset.set([24.0, 8.0]);
+    focus_no_commit(&mut rt, "btn-b", false);
+    step_and_assert(&mut rt, &mut link, &mut mirror, "live_offset change + focus move");
+    assert!(!rt.core().a11y_last_walk_stats().focus_only);
+    let after_mover = mirror.by_key("mover").unwrap().1.bounds().expect("moved mover bounds");
+    assert!((after_mover.x0 - (before_mover.x0 + 24.0)).abs() < 1e-6);
+    assert!((after_mover.y0 - (before_mover.y0 + 8.0)).abs() < 1e-6);
+
+    focus_no_commit(&mut rt, "btn-c", false);
+    step_and_assert(&mut rt, &mut link, &mut mirror, "steady live_offset resumes focus_only");
+    assert!(rt.core().a11y_last_walk_stats().focus_only);
+
+    let before_zoom = mirror.by_key("zoom-btn").unwrap().1.bounds().expect("zoom-btn bounds");
+    zoom.set(1.5);
+    focus_no_commit(&mut rt, "btn-a", false);
+    step_and_assert(&mut rt, &mut link, &mut mirror, "live_scale change + focus move");
+    assert!(!rt.core().a11y_last_walk_stats().focus_only);
+    let after_zoom = mirror.by_key("zoom-btn").unwrap().1.bounds().expect("zoomed zoom-btn bounds");
+    assert!(((after_zoom.x1 - after_zoom.x0) - (before_zoom.x1 - before_zoom.x0) * 1.5).abs() < 1e-3);
+
+    focus_no_commit(&mut rt, "btn-b", false);
+    step_and_assert(&mut rt, &mut link, &mut mirror, "steady live_scale resumes focus_only");
+    assert!(rt.core().a11y_last_walk_stats().focus_only);
+
+    // 6. Multi-hop focus through a select_all_on_focus read-only input between updates still
+    //    bypasses focus_only via the input digest so AccessKit selection stays in parity.
+    focus_no_commit(&mut rt, "ro-field", true);
+    focus_no_commit(&mut rt, "btn-c", false);
+    step_and_assert(&mut rt, &mut link, &mut mirror, "multi-hop through read-only input");
+    assert!(!rt.core().a11y_last_walk_stats().focus_only);
+    assert_eq!(rt.stats.commits, commits);
+}
