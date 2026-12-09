@@ -20,6 +20,8 @@ mod menubar;
 #[cfg(test)]
 mod menubar_tests;
 #[cfg(test)]
+mod press_tests;
+#[cfg(test)]
 mod tests;
 
 pub use item::MenuItem;
@@ -51,6 +53,7 @@ type AnyState = dyn Any + 'static;
 type SetOpen = Rc<dyn Fn(&mut AnyState, bool)>;
 type HoverFn = Rc<dyn Fn(&mut AnyState, bool, &mut Tx)>;
 type KeyFn = Rc<dyn Fn(&mut AnyState, &KeyEvent, &mut Tx) -> bool>;
+type PressFn = Rc<dyn Fn(&mut AnyState, &mut Tx)>;
 type Bind<F> = Rc<dyn Fn(El, F) -> El>;
 /// Closers of every controlled submenu open in a menu, its nested submenus' included.
 type Closers = Rc<[SetOpen]>;
@@ -62,6 +65,19 @@ fn close_submenus(closers: &[SetOpen], s: &mut AnyState) {
     for close in closers {
         close(&mut *s, false);
     }
+}
+
+/// Closes every open controlled sibling submenu whose entry index differs from `keep`.
+/// Returns whether at least one sibling closer ran.
+fn close_other_submenus(closers: &[(usize, SetOpen)], keep: usize, s: &mut AnyState) -> bool {
+    let mut changed = false;
+    for (i, close) in closers {
+        if *i != keep {
+            close(&mut *s, false);
+            changed = true;
+        }
+    }
+    changed
 }
 
 /// Collects the closers of `entries`' open controlled submenus and of submenus open inside them.
@@ -79,13 +95,14 @@ fn open_submenus(entries: &[MenuEntry], out: &mut Vec<SetOpen>) {
 }
 
 /// A submenu's open callback ([`MenuItem::on_submenu`]) with the app's state type erased, and
-/// binders that attach state-typed hover and key handlers, so a menu can wire its rows without
-/// being generic over the app.
+/// binders that attach state-typed hover, key and press handlers, so a menu can wire its rows
+/// without being generic over the app.
 #[derive(Clone)]
 struct SubToggle {
     set: SetOpen,
     hover: Bind<HoverFn>,
     key: Bind<KeyFn>,
+    press: Bind<PressFn>,
 }
 
 impl SubToggle {
@@ -98,6 +115,7 @@ impl SubToggle {
             }),
             hover: Rc::new(|e: El, h: HoverFn| e.on_hover_change(move |s: &mut S, inside: bool, tx: &mut Tx| h(s as &mut AnyState, inside, tx))),
             key: Rc::new(|e: El, h: KeyFn| e.chain_on_key(move |s: &mut S, ev: &KeyEvent, tx: &mut Tx| h(s as &mut AnyState, ev, tx))),
+            press: Rc::new(|e: El, h: PressFn| e.on_press_tx(move |s: &mut S, tx: &mut Tx| h(s as &mut AnyState, tx))),
         }
     }
 }

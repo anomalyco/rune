@@ -12,7 +12,7 @@ use super::access_key::{
 };
 use super::{
     AnyState, Bind, Closers, KeyFn, Menu, MenuEntry, MenuStyle, RowHover, SUBMENU_HOVER_DELAY,
-    SubToggle, close_submenus, plain, submenu_arrows,
+    SubToggle, close_other_submenus, close_submenus, plain, submenu_arrows,
 };
 use crate::{Kit, State, headless};
 
@@ -152,7 +152,11 @@ impl MenuItem {
     /// opens and Right closes, as the row's chevron points. The keys don't change when the
     /// submenu flips to the other side for lack of room. Resting the pointer on the row opens
     /// it, and resting on another row of the same menu (disabled rows included) closes it, after
-    /// a short delay.
+    /// a short delay. Unless [`Self::on_select`] is also attached, clicking or tapping the row
+    /// opens the submenu immediately without waiting for the hover delay (closing any open
+    /// sibling submenu and leaving focus on the row, and keeping it open when already open),
+    /// assistive `Click` (`AXPress`) and `Expand` open it immediately with focus on its first
+    /// item, and assistive `Collapse` closes it and returns focus to the row.
     ///
     /// The menu also closes its open submenus through `f` when it is dismissed
     /// ([`Menu::on_close`]: Escape, a press outside) and when an item other than a checkbox or
@@ -410,14 +414,19 @@ impl MenuItem {
         }
         let sub_open = self.sub.as_ref().is_some_and(|s| s.1);
         let toggle = self.sub.as_ref().and(self.sub_toggle.clone()).filter(|_| !disabled);
+        let siblings = toggle.as_ref().and_then(|_| row_hover.as_ref().map(|h| (h.index, h.close.clone())));
         if let Some(t) = &toggle {
             let set = t.set.clone();
             let sub_menu = format!("{key}-sub-menu");
+            let siblings = siblings.clone();
             e = (t.key)(
                 e,
                 Rc::new(move |s: &mut AnyState, ev: &KeyEvent, tx: &mut Tx| {
                     if !plain(ev) || !(ev.key == submenu_arrows(tx).0 || ev.key == Key::Enter || ev.key == Key::Text(" ".into())) {
                         return false;
+                    }
+                    if let Some((index, closers)) = &siblings {
+                        close_other_submenus(closers, *index, s);
                     }
                     if !sub_open {
                         set(s, true);
@@ -442,13 +451,7 @@ impl MenuItem {
                         tx.live_only();
                         return;
                     }
-                    let mut changed = false;
-                    for (i, close) in closers.iter() {
-                        if *i != index {
-                            close(&mut *s, false);
-                            changed = true;
-                        }
-                    }
+                    let mut changed = close_other_submenus(&closers, index, s);
                     if let Some(open) = &own {
                         open(&mut *s, true);
                         changed = true;
@@ -511,6 +514,43 @@ impl MenuItem {
                     }
                     for call in calls.iter() {
                         call(s, tx);
+                    }
+                }),
+            );
+        } else if let Some(t) = toggle {
+            let SubToggle { set, press, .. } = t;
+            let row_key = key;
+            let sub_menu = format!("{row_key}-sub-menu");
+            e = press(
+                e,
+                Rc::new(move |s: &mut AnyState, tx: &mut Tx| {
+                    if tx.press_point().is_some() {
+                        // Pointer click or touch tap: open immediately without moving focus off
+                        // the row; pressing an already-open submenu row keeps it open.
+                        let mut changed = match &siblings {
+                            Some((index, closers)) => close_other_submenus(closers, *index, s),
+                            None => false,
+                        };
+                        if !sub_open {
+                            set(s, true);
+                            changed = true;
+                        }
+                        if !changed {
+                            tx.live_only();
+                        }
+                    } else if sub_open {
+                        // Assistive Collapse (or re-activating an open submenu row from assistive
+                        // technology): close and return focus to the row.
+                        set(s, false);
+                        tx.focus(row_key.clone(), true);
+                    } else {
+                        // Assistive Click (`AXPress`) / Expand (or non-pointer activation
+                        // fallback): open immediately and move focus to the submenu's first item.
+                        if let Some((index, closers)) = &siblings {
+                            close_other_submenus(closers, *index, s);
+                        }
+                        set(s, true);
+                        tx.focus_when_shown(sub_menu.clone(), true);
                     }
                 }),
             );
