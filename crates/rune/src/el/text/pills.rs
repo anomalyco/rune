@@ -395,7 +395,7 @@ impl El {
         let mut text_decorations = Vec::with_capacity(inp.decoration_lines.len());
         for &d in &inp.decoration_lines {
             for (ds, de) in inp.edit.map_range_to_display(d.start as usize, d.end as usize) {
-                text_decorations.push(crate::text::TextDecoration { start: ds, end: de, ..d });
+                text_decorations.push(d.with_range(ds as usize..de as usize));
             }
         }
         let pill_fg = t.cold.pill_colors.and_then(|(_, fg)| fg);

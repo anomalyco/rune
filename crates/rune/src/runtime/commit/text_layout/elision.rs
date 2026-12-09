@@ -115,7 +115,7 @@ impl Elision {
     ) -> Vec<crate::text::TextDecoration> {
         decos.iter().filter_map(|&d| {
             let (start, end) = self.mark(d.start as usize, d.end as usize, false);
-            (start < end).then_some(crate::text::TextDecoration { start: start as u32, end: end as u32, ..d })
+            (start < end).then_some(d.with_range(start..end))
         }).collect()
     }
 

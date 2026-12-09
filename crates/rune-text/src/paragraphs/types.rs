@@ -290,7 +290,7 @@ impl<'a> Piece<'a> {
         if self.whole || decorations.is_empty() { return Cow::Borrowed(decorations); }
         Cow::Owned(decorations.iter().filter_map(|&d| {
             let (a, b) = self.clip(d.start as usize, d.end as usize)?;
-            Some(TextDecoration { start: a as u32, end: b as u32, ..d })
+            Some(d.with_range(a..b))
         }).collect())
     }
 
