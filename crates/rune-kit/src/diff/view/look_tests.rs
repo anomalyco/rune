@@ -74,8 +74,27 @@ fn diff_look_defaults_keep_distinct_icon_and_fg_and_overrides_bump_version() {
         assert_eq!(custom_look.del.bar, custom_del);
         assert_eq!(custom_look.del.count, custom_del);
         assert_eq!(custom_look.del.line, tint(k.c.bg_base, custom_del, if dark { 0.13 } else { 0.1 }));
-        assert_eq!(custom_look.syntax.color(crate::syntax::Syntax::Inserted), custom_add);
-        assert_eq!(custom_look.syntax.color(crate::syntax::Syntax::Deleted), custom_del);
+        // SyntaxTheme::from_kit holds every token to the kit's WCAG contrast floor across
+        // text_surfaces() (#4589), darkening bright overrides on light surfaces while leaving
+        // already-legible overrides verbatim.
+        let surfaces = custom.text_surfaces();
+        let floor = custom.text_floor();
+        assert_eq!(
+            custom_look.syntax.color(crate::syntax::Syntax::Inserted),
+            crate::legible_on_all(custom_add, &surfaces, floor),
+        );
+        assert_eq!(
+            custom_look.syntax.color(crate::syntax::Syntax::Deleted),
+            crate::legible_on_all(custom_del, &surfaces, floor),
+        );
+        assert_ne!(
+            custom_look.syntax.color(crate::syntax::Syntax::Inserted),
+            base.syntax.color(crate::syntax::Syntax::Inserted),
+        );
+        assert_ne!(
+            custom_look.syntax.color(crate::syntax::Syntax::Deleted),
+            base.syntax.color(crate::syntax::Syntax::Deleted),
+        );
         assert_ne!(custom_look.version, base.version);
     }
 }

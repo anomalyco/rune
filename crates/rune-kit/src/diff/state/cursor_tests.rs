@@ -60,11 +60,12 @@ fn a11y_has_state(node: &Value, state: &str) -> bool {
 }
 
 fn has_fill_color<S: 'static>(rt: &Runtime<S>, c: Color) -> bool {
+    let want = if rt.srgb_blend() { c.premul_srgb(1.0) } else { c.premul(1.0) };
     rt.instances.iter().any(|inst| {
-        (inst.fill[0] - c.r).abs() < 1e-3
-            && (inst.fill[1] - c.g).abs() < 1e-3
-            && (inst.fill[2] - c.b).abs() < 1e-3
-            && (inst.fill[3] - c.a).abs() < 1e-3
+        (inst.fill[0] - want[0]).abs() < 1e-3
+            && (inst.fill[1] - want[1]).abs() < 1e-3
+            && (inst.fill[2] - want[2]).abs() < 1e-3
+            && (inst.fill[3] - want[3]).abs() < 1e-3
     })
 }
 
@@ -396,6 +397,7 @@ fn enter_comments_on_cursor_or_selection_and_respects_comment_filter() {
     rt.state.filter_side = Some(Side::New);
     rt.state.diff.set_selection(None);
     rt.state.diff.set_cursor(Some(DiffLine { file: 0, at: LineRef::new(Side::Old, 2) }));
+    rt.invalidate();
     rt.frame(1.0 / 60.0);
     let before = rt.state.comments.len();
     rt.key(key(Key::Enter));
@@ -405,6 +407,7 @@ fn enter_comments_on_cursor_or_selection_and_respects_comment_filter() {
     // Filter to Old side only in unified mode: context line (cursor at New(1)) falls back to Old(1).
     rt.state.filter_side = Some(Side::Old);
     rt.state.diff.set_cursor(Some(DiffLine { file: 0, at: LineRef::new(Side::New, 1) }));
+    rt.invalidate();
     rt.frame(1.0 / 60.0);
     rt.key(key(Key::Enter));
     settle(&mut rt);
@@ -412,6 +415,7 @@ fn enter_comments_on_cursor_or_selection_and_respects_comment_filter() {
 
     // Without on_comment installed, Enter does not fire anything.
     rt.state.with_comment = false;
+    rt.invalidate();
     rt.frame(1.0 / 60.0);
     let before_off = rt.state.comments.len();
     rt.key(key(Key::Enter));
@@ -432,19 +436,23 @@ fn split_mode_preserves_preferred_side_and_switches_with_left_right() {
 
     // Starts on New side of context row 1.
     rt.key(key(Key::Down));
+    rt.frame(1.0 / 60.0);
     assert_eq!(rt.state.diff.cursor(), Some(DiffLine { file: 0, at: LineRef::new(Side::New, 1) }));
     assert_eq!(rt.state.diff.cursor_key().as_deref(), Some("df0.c1/new"));
 
     // Down -> Pair row stays on preferred New(2).
     rt.key(key(Key::Down));
+    rt.frame(1.0 / 60.0);
     assert_eq!(rt.state.diff.cursor(), Some(DiffLine { file: 0, at: LineRef::new(Side::New, 2) }));
 
     // Down -> removed-only row temporarily falls back to Old(3).
     rt.key(key(Key::Down));
+    rt.frame(1.0 / 60.0);
     assert_eq!(rt.state.diff.cursor(), Some(DiffLine { file: 0, at: LineRef::new(Side::Old, 3) }));
 
     // Down -> context row returns to preferred New(3)!
     rt.key(key(Key::Down));
+    rt.frame(1.0 / 60.0);
     assert_eq!(rt.state.diff.cursor(), Some(DiffLine { file: 0, at: LineRef::new(Side::New, 3) }));
 
     // Left switches to Old(4) on that context row; New-only filter blocks Enter on Old half in split mode!
@@ -513,7 +521,7 @@ fn accesskit_active_descendant_selected_state_and_visual_hover_tint() {
     assert_eq!(find_el(&rt, "df0.c1/gutter/plus").opacity, 0.0);
 
     // Cursor row paints with the hover tint blended over the row's fill color.
-    let expected = crate::over(custom_hover, custom_selected);
+    let expected = rune::theme::with_blend(rt.srgb_blend(), || crate::over(custom_hover, custom_selected));
     assert!(has_fill_color(&rt, expected), "expected hover-tinted selected fill {expected:?}");
 
     // Annotated row uses `df0.n2/line` so active_descendant still resolves to the listitem node.
@@ -666,12 +674,16 @@ fn chrome_toggle_annotation_input_pointer_sync_and_state_lifecycle() {
     wrap_rt.key(key(Key::Tab));
     wrap_rt.frame(1.0 / 60.0);
     wrap_rt.key(KeyEvent { key: Key::Down, mods: Mods { cmd: true, ..Mods::default() } });
+    wrap_rt.frame(1.0 / 60.0);
     assert_eq!(wrap_rt.state.last, Some(false), "Cmd+Down ignored");
     wrap_rt.key(key(Key::Down));
+    wrap_rt.frame(1.0 / 60.0);
     assert_eq!(wrap_rt.state.last, Some(true));
     wrap_rt.key(key(Key::Enter));
+    wrap_rt.frame(1.0 / 60.0);
     assert_eq!(wrap_rt.state.last, Some(false), "DiffState::key leaves Enter unhandled without callback");
     wrap_rt.state.use_handle_key = true;
     wrap_rt.key(key(Key::Enter));
+    wrap_rt.frame(1.0 / 60.0);
     assert_eq!(wrap_rt.state.action, Some(DiffAction::Comment(LineRange::line(0, LineRef::new(Side::New, 1)))));
 }
