@@ -12,7 +12,10 @@ impl DiffState {
 
     /// Scroll `file`'s header to the top.
     pub fn scroll_to_file(&mut self, file: usize, tx: &mut Tx) {
-        let Some(&r) = self.file_rows.get(file) else { return };
+        if self.only.is_some_and(|o| o != file) {
+            return;
+        }
+        let Some(&r) = self.file_rows.get(file).filter(|&&r| (r as usize) < self.rows.len()) else { return };
         self.reveal_at_top(r, tx);
         self.visible = file;
         self.nav = Some(r);
@@ -24,7 +27,7 @@ impl DiffState {
         if self.collapsed(file) {
             self.set_collapsed(file, false);
         }
-        if !self.row_of.contains_key(&(file as u32, at.side, at.line)) {
+        if self.row_of_line(file, at.side, at.line).is_none() {
             let gap = self.gaps.get(file).and_then(|g| {
                 g.iter().position(|g| {
                     let first = if at.side == Side::Old { g.old } else { g.new };
@@ -35,7 +38,7 @@ impl DiffState {
                 self.expand(file, gap, Expand::All);
             }
         }
-        let Some(&r) = self.row_of.get(&(file as u32, at.side, at.line)) else { return };
+        let Some(r) = self.row_of_line(file, at.side, at.line).map(|r| r as u32) else { return };
         self.reveal_below_header(r, tx);
         self.visible = file;
         self.nav = Some(r);
@@ -127,9 +130,9 @@ impl DiffState {
 
     fn focus_in_annotation(&self, tx: &Tx, rows_prefix: &str) -> bool {
         let mut selector = String::new();
-        for key in self.by_line.keys() {
-            let Some(&row) = self.row_of.get(key) else { continue };
-            let Some(row_key) = self.keys.get(row as usize) else { continue };
+        for &(file, side, line) in self.by_line.keys() {
+            let Some(row) = self.row_of_line(file as usize, side, line) else { continue };
+            let Some(row_key) = self.keys.get(row) else { continue };
             selector.clear();
             selector.push_str(rows_prefix);
             selector.push('/');
@@ -154,7 +157,7 @@ impl DiffState {
 
     /// Explicit file header band height from the view, or `None` to use `HEADER_H * text_scale`.
     pub(crate) fn set_header_height(&self, h: Option<f32>) {
-        self.header_h.set(h.and_then(|v| v.is_finite().then(|| if v > 0.0 { v } else { 0.0 })));
+        self.header_h.set(h.and_then(|v| v.is_finite().then_some(if v > 0.0 { v } else { 0.0 })));
     }
 
     pub(crate) fn set_text_scale(&self, s: f32) {
@@ -168,10 +171,7 @@ impl DiffState {
             scope.root.push_str(root);
         }
         let want_rows_len = scroll_path.len() + "/rows".len();
-        if scope.rows.len() != want_rows_len
-            || !scope.rows.starts_with(scroll_path)
-            || !scope.rows.ends_with("/rows")
-        {
+        if scope.rows.len() != want_rows_len || !scope.rows.starts_with(scroll_path) || !scope.rows.ends_with("/rows") {
             scope.rows.clear();
             scope.rows.reserve(want_rows_len);
             scope.rows.push_str(scroll_path);
@@ -226,6 +226,9 @@ impl DiffState {
             return None;
         }
         let f = self.visible;
+        if self.only.is_some_and(|o| o != f) {
+            return None;
+        }
         let header = *self.file_rows.get(f)? as usize;
         (self.visible_rows.start > header).then_some(f)
     }
