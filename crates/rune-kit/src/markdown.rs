@@ -88,6 +88,7 @@ mod memo;
 mod parser;
 mod plain;
 mod render;
+mod shortcuts;
 mod stream;
 mod style;
 mod table;

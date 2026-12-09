@@ -103,6 +103,8 @@ pub struct G {
     pub search: TextEdit,
     /// Whether the explorer sidebar is open.
     pub sidebar_open: bool,
+    /// Live tuning knobs (`⌘⇧K`).
+    pub knobs: rune_knobs::Knobs,
 }
 
 impl G {
@@ -200,6 +202,7 @@ fn init() -> G {
         appearance: explorer::Appearance::System,
         search: TextEdit::new(""),
         sidebar_open: true,
+        knobs: rune_knobs::Knobs::default(),
     }
 }
 
@@ -382,7 +385,42 @@ fn view(s: &G, cx: &mut Cx<G>) -> El {
                 .child(body)
         }
     };
+    if s.knobs.open {
+        let kst = if dark { rune_knobs::Style::dark() } else { rune_knobs::Style::light() };
+        overlays.push(rune_knobs::layer(&s.knobs, stories::KNOB_GROUPS, kst, |s: &mut G| &mut s.knobs));
+    }
     rune_kit::root(frame, overlays)
+}
+
+fn on_key(s: &mut G, ev: &rune::KeyEvent, _tx: &mut rune::Tx) -> bool {
+    rune_knobs::key(&mut s.knobs, ev)
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn cli_font_overrides() -> (&'static [&'static [u8]], (&'static str, &'static str)) {
+    static OVERRIDES: std::sync::OnceLock<(&'static [&'static [u8]], (&'static str, &'static str))> =
+        std::sync::OnceLock::new();
+    *OVERRIDES.get_or_init(|| {
+        let args = rune::extra_args();
+        let mut extra: Vec<&'static [u8]> = rune_theme_opencode::FONTS.to_vec();
+        let mut mono: &'static str = rune_theme_opencode::FAMILIES.1;
+        let mut i = 0;
+        while i < args.len() {
+            if args[i] == "--font" && let Some(path) = args.get(i + 1) {
+                let bytes = std::fs::read(path).unwrap_or_else(|e| panic!("read --font {path}: {e}"));
+                extra.push(Box::leak(bytes.into_boxed_slice()));
+                i += 2;
+                continue;
+            }
+            if args[i] == "--mono" && let Some(fam) = args.get(i + 1) {
+                mono = Box::leak(fam.clone().into_boxed_str());
+                i += 2;
+                continue;
+            }
+            i += 1;
+        }
+        (Box::leak(extra.into_boxed_slice()), (rune_theme_opencode::FAMILIES.0, mono))
+    })
 }
 
 pub fn build_app() -> rune::App<G> {
@@ -400,8 +438,15 @@ pub fn build_app() -> rune::App<G> {
             }
             false
         }),
+        #[cfg(not(target_arch = "wasm32"))]
+        fonts: cli_font_overrides().0,
+        #[cfg(target_arch = "wasm32")]
         fonts: rune_theme_opencode::FONTS,
+        #[cfg(not(target_arch = "wasm32"))]
+        families: cli_font_overrides().1,
+        #[cfg(target_arch = "wasm32")]
         families: rune_theme_opencode::FAMILIES,
+        on_key: Some(on_key),
         ..AppSpec::new("Rune Components", (1120.0, 720.0), init, view)
     })
     .on_field_menu(|s: &mut G, req, _| {

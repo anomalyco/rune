@@ -371,6 +371,11 @@ impl TextSystem {
         } else {
             Vec::new()
         };
+        let keyboard_families = if routes.iter().any(|(_, r)| *r == Route::Keyboard) {
+            self.keyboard_family_names()
+        } else {
+            Vec::new()
+        };
         // Code never takes ligatures (`->` stays two characters); later features override earlier.
         let off = [b"liga", b"clig", b"calt", b"dlig"].map(|tag| parley::FontFeature::new(parley::setting::Tag::new(tag), 0));
         let has_resolved = !flat_styles.is_empty() || !script_runs.is_empty() || self.script_fallbacks.contains_key(b"Zmth");
@@ -390,8 +395,8 @@ impl TextSystem {
         // Routed clusters try their preferred font(s) first, then the run's own stack (mono spans
         // included). For `Route::Emoji`, any colour emoji family explicitly selected by the app
         // precedes the system emoji fallback so monochrome text fonts still cannot steal emoji.
-        // Each of the four {math, emoji} × {sans, mono} stacks is built at most once.
-        let mut stacks: [Option<Vec<FontFamilyName<'_>>>; 4] = Default::default();
+        // Each of the six {math, emoji, keyboard} × {sans, mono} stacks is built at most once.
+        let mut stacks: [Option<Vec<FontFamilyName<'_>>>; 6] = Default::default();
         let mut routed = Vec::new();
         for (range, route) in routes {
             let mono_span = mono_spans.overlaps(range.clone());
@@ -438,6 +443,15 @@ impl TextSystem {
                             )
                             .chain(base.iter().cloned())
                             .collect()
+                    });
+                    routed.push((range, stack));
+                }
+                Route::Keyboard => {
+                    if keyboard_families.is_empty() { continue; }
+                    let stack = 4 + mono_span as usize;
+                    stacks[stack].get_or_insert_with(|| {
+                        let base = if mono_span { mono } else { sans };
+                        keyboard_families.iter().map(|n| FontFamilyName::named(n.as_str())).chain(base.iter().cloned()).collect()
                     });
                     routed.push((range, stack));
                 }

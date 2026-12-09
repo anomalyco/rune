@@ -165,6 +165,13 @@ impl MarkdownStyle {
         self.inline_code_pad = pad;
         self
     }
+    /// Whether closed, unlinked inline code spans that name only a keyboard shortcut
+    /// (`` `⌘⇧K` ``, `` `⌥⌘K` ``, `` `⌘⏎` ``, `` `Esc` ``, `` `Ctrl+Shift+P` ``) render as
+    /// inline keycap chips while keeping their authored text on copy (`true` by default).
+    pub fn shortcut_keycaps(mut self, on: bool) -> Self {
+        self.shortcut_keycaps = on;
+        self
+    }
     pub fn strong_weight(mut self, w: f32) -> Self {
         self.strong_weight = w;
         self

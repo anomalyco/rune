@@ -38,8 +38,9 @@ use display::{a11y_aria_properties, accordion_basic, accordion_multiple, accordi
 use inputs::{field_direct_child, field_invalid, field_text_input, field_textarea, number_field_scrub, select_disabled, select_grouped, select_invalid, select_playground, select_states, select_step_closed, select_with_field, text_input_appearances, text_input_controlled, text_input_copy, text_input_hooks, text_input_playground, text_input_read_only, text_input_states, text_input_with_field, textarea_code_keys, textarea_composer, textarea_controlled, textarea_focus_caret, textarea_playground, textarea_states, textarea_with_field};
 use markdown::{
     markdown_basic, markdown_code, markdown_diagrams, markdown_lenient, markdown_mermaid_charts, markdown_mermaid_data, markdown_mermaid_flows, markdown_mermaid_git, markdown_mermaid_hover, markdown_mermaid_large, markdown_mermaid_maps, markdown_mermaid_plan, markdown_mermaid_plan_zoomed, markdown_mermaid_shapes, markdown_mermaid_streaming, markdown_mermaid_systems, markdown_stream_tail, markdown_streaming, markdown_styled, markdown_table_styles,
-    markdown_walkthrough, markdown_wrap_and_frames,
+    markdown_shortcuts, markdown_walkthrough, markdown_wrap_and_frames,
 };
+pub use markdown::{SHORTCUT_KNOB_GROUPS as KNOB_GROUPS, SHORTCUT_SPANS};
 use field_menu::{menu_field_menu_fallback, menu_submenu_small_window};
 use popup_menu::menu_popup_menu_fallback;
 pub(crate) use text_stories::{focus_caret_sample, NOWRAP_CODE};
@@ -52,6 +53,8 @@ macro_rules! stories {
         pub const STORIES: &[(&str, Story)] = &[$(($id, $f),)*];
         pub const SCENES: &[(&str, fn(&mut G))] = &[$(($id, |s: &mut G| {
             s.story = $id;
+            s.knobs.set(&SHORTCUT_SPANS, 0.0);
+            s.knobs.open = false;
             s.combo = ComboboxState::default();
             s.combo_animated = ComboboxState::default();
             s.combo_localized = ComboboxState::default();
@@ -365,6 +368,7 @@ stories! {
     "rune-markdown--styled" => markdown_styled,
     "rune-markdown--wrap-and-frames" => markdown_wrap_and_frames,
     "rune-markdown--hard-breaks" => hard_breaks::markdown_hard_breaks,
+    "rune-markdown--shortcuts" => markdown_shortcuts,
     "rune-text--selectable-help" => text_stories::text_selectable_help,
     "rune-text--truncate-middle" => text_stories::text_truncate_middle,
     "rune-text--max-lines-elide" => text_stories::text_max_lines_elide,

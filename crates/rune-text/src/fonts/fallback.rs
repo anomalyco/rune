@@ -15,6 +15,10 @@ pub(crate) enum Route {
     /// A grapheme that draws as an emoji (`is_emoji`: `U+FE0F`, or emoji by default) (`❤️`, `☀️`, `✔️`): the colour
     /// emoji font first, so a text font with a plain `❤` doesn't take it.
     Emoji,
+    /// Keyboard modifier and key-symbol glyphs (`⌘`, `⇧`, `⌥`, `⌃`, `⏎`, `⌫`, `⎋`, `⇥`, `⇪`,
+    /// arrows): the platform's UI symbol face and proportional sans stack first, so code fonts with
+    /// narrow off-baseline symbol glyphs match prose and keycaps.
+    Keyboard,
 }
 
 // Math alphanumerics and other symbol blocks. Loaded only when a text has a character in
@@ -109,6 +113,19 @@ pub(crate) fn is_math_alphanumeric(ch: char) -> bool {
         | 0x212F..=0x2131 | 0x2133..=0x2134 | 0x2145..=0x2149)
 }
 
+/// Keyboard modifier and key-symbol glyphs (`⌘ ⇧ ⌥ ⌃ ⏎ ↩ ↵ ⌫ ⌦ ⎋ ⇥ ⇤ ⇪ ← → ↑ ↓ ↖ ↘ ⇞ ⇟ ⌤ ⌧ ⏏`).
+pub(crate) fn is_keyboard_symbol(ch: char) -> bool {
+    matches!(
+        ch,
+        '⌘' | '⇧' | '⌥' | '⌃'
+            | '⏎' | '↩' | '↵'
+            | '⌫' | '⌦' | '⎋'
+            | '⇥' | '⇤' | '⇪'
+            | '←' | '→' | '↑' | '↓' | '↖' | '↘'
+            | '⇞' | '⇟' | '⌤' | '⌧' | '⏏'
+    )
+}
+
 /// Whether `ch` is an emoji or other pictograph (`Extended_Pictographic`), as ZWJ sequences
 /// join.
 pub fn is_pictographic(ch: char) -> bool {
@@ -145,6 +162,8 @@ pub(crate) fn routes(text: &str) -> Vec<(Range<usize>, Route)> {
         for (j, ch) in g.char_indices() {
             if is_math_alphanumeric(ch) {
                 push(i + j..i + j + ch.len_utf8(), Route::Math);
+            } else if is_keyboard_symbol(ch) {
+                push(i + j..i + j + ch.len_utf8(), Route::Keyboard);
             }
         }
     }

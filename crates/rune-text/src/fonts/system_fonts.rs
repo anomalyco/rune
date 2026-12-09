@@ -33,6 +33,9 @@ mod dispatch;
 #[cfg(all(unix, not(target_vendor = "apple"), not(target_os = "android")))]
 mod fontconfig;
 mod installed;
+mod keyboard;
+#[cfg(test)]
+mod keyboard_tests;
 mod loaded_files;
 mod switch;
 mod warm;
@@ -395,6 +398,8 @@ pub(crate) struct Fallbacks {
     windows_fast: windows_fast_path::WindowsFastPathState,
     /// Cached colour-table check (`COLR`, `CBDT` or `sbix`) per registered `FamilyId`.
     color_families: HashMap<FamilyId, bool>,
+    /// Cached fixed-pitch check (`post.isFixedPitch` / `OS/2` PANOSE) per registered `FamilyId`.
+    monospace_families: HashMap<FamilyId, bool>,
     /// Off-thread fallback loading state (live windows only; disabled in headless/test runs).
     async_load: async_load::AsyncFallbacks,
 }
@@ -412,6 +417,7 @@ impl Fallbacks {
 
     pub(crate) fn clear_color_family_cache(&mut self) {
         self.color_families.clear();
+        self.monospace_families.clear();
     }
 }
 
