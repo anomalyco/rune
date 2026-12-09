@@ -187,6 +187,13 @@ pub(crate) fn macos_window_refresh_hz(window: &winit::window::Window) -> Option<
     pick_macos_refresh_hz(None, monitor_mhz)
 }
 
+/// Resolves automatic macOS frame latency only when `window` reports a known refresh rate,
+/// returning `None` on transient screen disconnects so live surfaces keep their current latency.
+#[cfg(target_os = "macos")]
+pub(crate) fn window_frame_latency_if_known(window: &winit::window::Window) -> Option<u32> {
+    macos_window_refresh_hz(window).map(|hz| frame_latency_for_refresh(None, Some(hz)))
+}
+
 /// Resolves `requested` against `window`'s current display refresh rate on macOS; avoids display
 /// queries when `requested` is explicit or on non-macOS platforms.
 #[cfg(not(target_arch = "wasm32"))]

@@ -129,6 +129,8 @@ impl Host {
                     #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
                     let was_shown = self.life.shown();
                     self.life.show();
+                    #[cfg(target_os = "macos")]
+                    self.sync_display_frame_latency();
                     #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
                     if !was_shown {
                         self.note_wayland_flash_shown();

@@ -391,10 +391,33 @@ impl WindowFrame<'_> {
 
 #[cfg(target_os = "macos")]
 impl Host {
+    /// Reconciles `desired_maximum_frame_latency` against the current macOS display without
+    /// calling `configure`, returning `Some(next)` when the caller must configure the surface
+    /// (unless an upcoming `resize_surface` already does). Skips hidden, shrunk (`1×1`),
+    /// minimized, zero-sized, or unconfigured surfaces so hidden drawables are never expanded.
+    pub(in crate::window) fn stage_display_frame_latency(&mut self) -> Option<u32> {
+        if self.frame_latency.is_some() || !self.life.shown() { return None; }
+        let l = self.win.as_mut()?;
+        if !l.surface_ok
+            || l.surface.is_none()
+            || self.gpu.is_none()
+            || l.minimized()
+            || l.native.hidden_drawable == crate::window::surface::HiddenDrawable::Shrunk
+            || l.config.width == 0
+            || l.config.height == 0
+        {
+            return None;
+        }
+        let target = crate::window::window_frame_latency_if_known(&l.window)?;
+        let next = l.native.launch_drawables.sync_target(target, l.config.desired_maximum_frame_latency)?;
+        l.config.desired_maximum_frame_latency = next;
+        Some(next)
+    }
+
     pub(in crate::window) fn apply_frame_latency(&mut self, latency: u32) {
         let Some(l) = self.win.as_mut() else { return };
         l.config.desired_maximum_frame_latency = latency;
-        if !l.surface_ok { return; }
+        if !l.surface_ok || l.native.hidden_drawable == crate::window::surface::HiddenDrawable::Shrunk || l.config.width == 0 || l.config.height == 0 { return; }
         let (Some(surface), Some((gpu, _))) = (l.surface.as_ref(), self.gpu.as_ref()) else { return };
         match configure(surface, gpu, &l.config) {
             Ok(()) => {
@@ -410,21 +433,12 @@ impl Host {
 
     /// Updates `desired_maximum_frame_latency` when an auto-latency window moves between
     /// standard (`<= 65 Hz`, 2 drawables) and high-refresh (`> 65 Hz`, 3 drawables) displays.
-    /// No-ops when an explicit `.frame_latency(...)` is set, when no display refresh rate is
-    /// reported (transient screen disconnect/sleep), or when the resolved latency is unchanged.
+    /// No-ops while hidden/shrunk/minimized/zero-sized, when an explicit `.frame_latency(...)` is
+    /// set, when no display refresh rate is reported, or when the resolved latency is unchanged.
     pub(in crate::window) fn sync_display_frame_latency(&mut self) {
-        if self.frame_latency.is_some() { return; }
-        let Some(l) = self.win.as_mut() else { return };
-        if l.surface.is_none() || self.gpu.is_none() { return; }
-        let Some(refresh_hz) = crate::window::surface::macos_window_refresh_hz(&l.window) else { return };
-        let target = crate::window::surface::frame_latency_for_refresh(None, Some(refresh_hz));
-        let Some(next) = l.native.launch_drawables.sync_target(
-            target,
-            l.config.desired_maximum_frame_latency,
-        ) else {
-            return;
-        };
-        self.apply_frame_latency(next);
+        if let Some(next) = self.stage_display_frame_latency() {
+            self.apply_frame_latency(next);
+        }
     }
 }
 

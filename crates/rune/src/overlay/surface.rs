@@ -612,6 +612,12 @@ impl OverlayCore {
         {
             (live.config.width, live.config.height) = overlay_rescale_size(self.at.size, scale, max_dim);
         }
+        #[cfg(target_os = "macos")]
+        if self.frame_latency.is_none()
+            && let Some(latency) = live.backing.window().and_then(|w| crate::window::window_frame_latency_if_known(w))
+        {
+            live.config.desired_maximum_frame_latency = latency;
+        }
         live.settle();
         // DX12 `configure` calls `ResizeBuffers` on the same swap chain, preserving its waitable
         // semaphore and count; on failure `surface_refused` -> `release` resets the slot.

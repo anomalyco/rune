@@ -172,6 +172,7 @@ impl Host {
         {
             w.native.present = present;
             w.native.prime.stop();
+            w.native.launch_drawables = crate::window::surface::LaunchDrawables::Steady;
             w.reset_launch_display();
             w.reset_present_drain();
             w.native.copy_src.reset();

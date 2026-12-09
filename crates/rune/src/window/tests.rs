@@ -278,7 +278,7 @@ fn a_requested_frame_latency_only_lowers_the_default() {
     for hz in [65.01, 75.0, 90.0, 120.0, 144.0, 240.0] {
         assert_eq!(effective_frame_latency(None, true, 2, Some(hz)), 2, "macOS {hz} Hz keeps 3 drawables");
     }
-    for unknown in [None, Some(0.0), Some(-60.0), Some(f64::NAN), Some(f64::INFINITY)] {
+    for unknown in [None, Some(0.0), Some(-60.0), Some(f64::NAN), Some(f64::INFINITY), Some(f64::NEG_INFINITY)] {
         assert_eq!(effective_frame_latency(None, true, 2, unknown), 2, "macOS {unknown:?} falls back to 3 drawables");
     }
 
