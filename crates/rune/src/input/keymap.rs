@@ -1,16 +1,24 @@
-//! Core keymap engine: focus-scoped [`KeyContext`] predicates, multi-keystroke
-//! [`KeySequence`] chords, [`KeyBinding`] priority rules, and typed/string [`Action`] IDs.
+//! Core keymap engine: focus-scoped [`KeyContext`] predicates, multi-keystroke [`KeySequence`]
+//! chords, comma-separated alternative [`KeyBindings`], explicit [`ChordMachine`] pending-sequence
+//! state, continuation hints, exact/prefix conflict detection, [`KeyBinding`] priority rules, and
+//! typed/string [`Action`] IDs.
 
 use std::fmt;
-use std::str::FromStr;
 use std::time::Duration;
 
-use crate::{Chord, KeyEvent, KeyModifierState, KeyPlatform, PhysicalKeyCode};
+use crate::{Chord, Key, KeyEvent, KeyModifierState, KeyPlatform, PhysicalKeyCode};
 
-pub(crate) mod machine;
+mod analysis;
+mod bindings;
+pub mod machine;
 mod predicate;
+mod sequence;
 
+pub use analysis::{ChordContinuation, KeyConflict, KeyConflictKind};
+pub use bindings::{KeyBindings, fold_ctrl_char, fold_ctrl_char_on, types_character};
+pub use machine::{BufferedKey, ChordEffect, ChordEvent, ChordMachine, ChordState, PendingScope};
 pub use predicate::{KeyContext, KeyPredicate};
+pub use sequence::KeySequence;
 
 /// Default timeout before an incomplete multi-keystroke chord sequence expires and replays
 /// buffered keys (1.0 s on the runtime clock).
@@ -28,13 +36,17 @@ pub trait Action: 'static {
     const ID: &'static str;
 }
 
-/// Error returned when parsing a [`KeySequence`] or [`KeyPredicate`].
+/// Error returned when parsing a [`KeySequence`], [`KeyBindings`], or [`KeyPredicate`].
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct KeymapError(String);
 
 impl KeymapError {
     pub(crate) fn sequence(input: &str, detail: &str) -> Self {
         Self(format!("invalid key sequence {input:?}: {detail}"))
+    }
+
+    pub(crate) fn alternatives(input: &str, detail: &str) -> Self {
+        Self(format!("invalid key bindings {input:?}: {detail}"))
     }
 
     pub(crate) fn predicate(input: &str, detail: &str) -> Self {
@@ -49,141 +61,6 @@ impl fmt::Display for KeymapError {
 }
 
 impl std::error::Error for KeymapError {}
-
-/// A non-empty ordered sequence of one or more [`Chord`] strokes (e.g. `"mod+k mod+s"`,
-/// `"ctrl+k, ctrl+s"`, or `"g c c"`).
-///
-/// Both whitespace-separated (`"cmd+k cmd+s"`, `"ctrl+x ctrl+f"`) and comma-separated
-/// (`"ctrl+k, ctrl+s"`) forms are accepted by [`KeySequence::parse`]. Use the named key
-/// `comma` inside a chord (`"mod+comma mod+s"`) when binding the comma key itself.
-/// `Display` writes the canonical space-separated form using each chord's canonical spelling.
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
-pub struct KeySequence {
-    chords: Vec<Chord>,
-}
-
-impl KeySequence {
-    /// Parses a sequence literal, panicking if invalid. Use [`Self::parse`] or [`str::parse`] for
-    /// user-supplied input.
-    #[track_caller]
-    pub fn new(spec: &str) -> Self {
-        Self::parse(spec).unwrap_or_else(|e| panic!("{e}"))
-    }
-
-    /// Parses a sequence string into one or more [`Chord`] strokes.
-    pub fn parse(spec: &str) -> Result<Self, KeymapError> {
-        spec.parse()
-    }
-
-    /// Constructs a single-stroke sequence.
-    pub fn single(chord: Chord) -> Self {
-        Self { chords: vec![chord] }
-    }
-
-    /// Constructs a sequence from an explicit list of chords; returns an error if empty.
-    pub fn from_chords(chords: impl Into<Vec<Chord>>) -> Result<Self, KeymapError> {
-        let chords = chords.into();
-        if chords.is_empty() {
-            return Err(KeymapError::sequence("", "sequence must contain at least one chord"));
-        }
-        Ok(Self { chords })
-    }
-
-    /// The ordered chords in this sequence.
-    #[inline]
-    pub fn chords(&self) -> &[Chord] {
-        &self.chords
-    }
-
-    /// Number of keystrokes in this sequence (always `>= 1`).
-    #[inline]
-    pub fn len(&self) -> usize {
-        self.chords.len()
-    }
-
-    /// Always `false` for a valid [`KeySequence`].
-    #[inline]
-    pub fn is_empty(&self) -> bool {
-        self.chords.is_empty()
-    }
-
-    /// Human-readable platform label for the current platform (e.g. `"⌘K ⌘S"` or `"Ctrl+K Ctrl+S"`).
-    pub fn label(&self) -> String {
-        self.label_on(KeyPlatform::current())
-    }
-
-    /// Human-readable platform label on `platform`.
-    pub fn label_on(&self, platform: KeyPlatform) -> String {
-        self.chords.iter().map(|c| c.label_on(platform)).collect::<Vec<_>>().join(" ")
-    }
-
-    /// Whether two sequences represent the exact same keystrokes on `platform`.
-    pub fn same_keys(&self, other: &Self, platform: KeyPlatform) -> bool {
-        self.chords.len() == other.chords.len()
-            && self.chords.iter().zip(&other.chords).all(|(a, b)| a.same_keys(b, platform))
-    }
-}
-
-impl From<Chord> for KeySequence {
-    fn from(chord: Chord) -> Self {
-        Self::single(chord)
-    }
-}
-
-impl fmt::Display for KeySequence {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        for (i, chord) in self.chords.iter().enumerate() {
-            if i > 0 {
-                f.write_str(" ")?;
-            }
-            write!(f, "{chord}")?;
-        }
-        Ok(())
-    }
-}
-
-impl FromStr for KeySequence {
-    type Err = KeymapError;
-
-    fn from_str(input: &str) -> Result<Self, Self::Err> {
-        let trimmed = input.trim();
-        if trimmed.is_empty() {
-            return Err(KeymapError::sequence(input, "empty sequence"));
-        }
-        let tokens: Vec<String> = if trimmed.contains(',') {
-            trimmed.split(',').map(|part| part.trim().to_owned()).collect()
-        } else {
-            let mut merged: Vec<String> = Vec::new();
-            for raw in trimmed.split_whitespace() {
-                let join = merged.last().is_some_and(|prev| {
-                    (prev.ends_with('+') && !prev.ends_with("++") && prev != "+")
-                        || (raw == "+" && !prev.ends_with("++"))
-                        || (raw.starts_with('+') && raw.len() > 1)
-                });
-                if join {
-                    if let Some(prev) = merged.last_mut() {
-                        prev.push_str(raw);
-                    }
-                } else {
-                    merged.push(raw.to_owned());
-                }
-            }
-            merged
-        };
-        if tokens.is_empty() {
-            return Err(KeymapError::sequence(input, "empty sequence"));
-        }
-        let mut chords = Vec::with_capacity(tokens.len());
-        for tok in &tokens {
-            if tok.is_empty() {
-                return Err(KeymapError::sequence(input, "empty stroke"));
-            }
-            let chord = Chord::parse(tok).map_err(|e| KeymapError::sequence(input, &e.to_string()))?;
-            chords.push(chord);
-        }
-        Ok(Self { chords })
-    }
-}
 
 /// One entry in a [`Keymap`]: maps a [`KeySequence`] to a string command ID (or explicit unbind),
 /// optionally guarded by a [`KeyPredicate`], target [`KeyPlatform`], and explicit `priority`.
@@ -300,8 +177,8 @@ fn precedence_of(binding: &KeyBinding, index: usize, root_to_leaf: &[&KeyContext
 }
 
 /// Borrowed view of one keystroke for layout-aware chord matching against a [`Keymap`].
-#[derive(Clone, Copy)]
-pub(crate) struct StrokeRef<'a> {
+#[derive(Clone, Copy, Debug)]
+pub struct StrokeRef<'a> {
     pub ev: &'a KeyEvent,
     pub key_base: Option<char>,
     pub physical_key: Option<PhysicalKeyCode>,
@@ -309,10 +186,56 @@ pub(crate) struct StrokeRef<'a> {
 }
 
 impl<'a> StrokeRef<'a> {
+    /// Creates a [`StrokeRef`] from a bare [`KeyEvent`] with no layout base key, physical key, or
+    /// extended modifier flags.
     #[inline]
-    pub(crate) fn matches(&self, chord: &Chord, platform: KeyPlatform) -> bool {
-        chord.matches_with(
+    pub fn from_event(ev: &'a KeyEvent) -> Self {
+        Self {
+            ev,
+            key_base: None,
+            physical_key: None,
+            key_modifier_state: KeyModifierState::default(),
+        }
+    }
+
+    /// Creates a [`StrokeRef`] from `ev` and the active layout/modifier metadata on
+    /// [`Tx`](crate::Tx).
+    #[inline]
+    pub fn from_tx(ev: &'a KeyEvent, tx: &crate::Tx) -> Self {
+        Self {
+            ev,
+            key_base: tx.key_base(),
+            physical_key: tx.physical_key(),
+            key_modifier_state: tx.key_modifier_state(),
+        }
+    }
+
+    /// Returns whether this stroke matches `chord` on `platform`, folding ASCII C0 control
+    /// characters (`U+0001..=U+001A` with Control held -> `'a'..='z'`) without allocating.
+    ///
+    /// Shifted comma (`Shift+,` arriving as `'<'`) is handled directly by `Chord`'s layout and
+    /// US-unshifted matching without rewriting `'<'` into `','`, so `mod+shift+comma` matches
+    /// without falsely matching plain `mod+comma`.
+    #[inline]
+    pub fn matches(&self, chord: &Chord, platform: KeyPlatform) -> bool {
+        if chord.matches_with(
             self.ev,
+            self.key_base,
+            self.physical_key,
+            Some(self.key_modifier_state),
+            platform,
+        ) {
+            return true;
+        }
+        let Some(letter) = fold_ctrl_char_on(self.ev, platform) else {
+            return false;
+        };
+        let folded = KeyEvent {
+            key: Key::Command(letter),
+            mods: self.ev.mods,
+        };
+        chord.matches_with(
+            &folded,
             self.key_base,
             self.physical_key,
             Some(self.key_modifier_state),
@@ -322,7 +245,8 @@ impl<'a> StrokeRef<'a> {
 }
 
 /// Result of matching a slice of strokes against a [`Keymap`] in a resolved context.
-pub(crate) struct StrokeMatch {
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct StrokeMatch {
     /// Matching exact-length candidates sorted highest-precedence first. `None` denotes an
     /// explicit unbind, which stops dispatch before lower-precedence candidates.
     pub exact: Vec<Option<String>>,
@@ -370,15 +294,35 @@ impl Keymap {
     /// Appends an unconditional binding. Panics if `sequence` fails to parse.
     #[track_caller]
     pub fn bind(mut self, sequence: &str, action: impl Into<String>) -> Self {
-        self.bindings.push(KeyBinding::new(KeySequence::new(sequence), action));
+        self.bindings
+            .push(KeyBinding::new(KeySequence::new(sequence), action));
         self
     }
 
     /// Appends a context-guarded binding. Panics if `sequence` or `when` fails to parse.
     #[track_caller]
     pub fn bind_when(mut self, sequence: &str, when: &str, action: impl Into<String>) -> Self {
-        self.bindings.push(KeyBinding::new(KeySequence::new(sequence), action).when(KeyPredicate::new(when)));
+        self.bindings.push(
+            KeyBinding::new(KeySequence::new(sequence), action).when(KeyPredicate::new(when)),
+        );
         self
+    }
+
+    /// Appends unconditional bindings parsed via [`KeyBindings::parse_alternatives`] (comma
+    /// separates alternatives, whitespace separates chord strokes; `"none"` / `""` adds nothing).
+    /// Panics if `spec` fails to parse.
+    #[track_caller]
+    pub fn bind_alternatives(mut self, spec: &str, action: impl Into<String>) -> Self {
+        self.push_alternatives(KeyBindings::new(spec), action);
+        self
+    }
+
+    /// Appends context-guarded bindings parsed via [`KeyBindings::parse_alternatives`]. Panics if
+    /// `spec` or `when` fails to parse.
+    #[track_caller]
+    pub fn bind_alternatives_when(self, spec: &str, when: &str, action: impl Into<String>) -> Self {
+        self.try_bind_alternatives_when(spec, when, action)
+            .unwrap_or_else(|e| panic!("{e}"))
     }
 
     /// Appends an unconditional binding for typed action `A`. Panics if `sequence` is invalid.
@@ -394,8 +338,13 @@ impl Keymap {
     }
 
     /// Fallible version of [`Self::bind`] for user-editable configuration files.
-    pub fn try_bind(mut self, sequence: &str, action: impl Into<String>) -> Result<Self, KeymapError> {
-        self.bindings.push(KeyBinding::new(KeySequence::parse(sequence)?, action));
+    pub fn try_bind(
+        mut self,
+        sequence: &str,
+        action: impl Into<String>,
+    ) -> Result<Self, KeymapError> {
+        self.bindings
+            .push(KeyBinding::new(KeySequence::parse(sequence)?, action));
         Ok(self)
     }
 
@@ -406,27 +355,90 @@ impl Keymap {
         when: &str,
         action: impl Into<String>,
     ) -> Result<Self, KeymapError> {
-        self.bindings.push(KeyBinding::new(KeySequence::parse(sequence)?, action).when(KeyPredicate::parse(when)?));
+        self.bindings.push(
+            KeyBinding::new(KeySequence::parse(sequence)?, action).when(KeyPredicate::parse(when)?),
+        );
+        Ok(self)
+    }
+
+    /// Fallible version of [`Self::bind_alternatives`] for saved shortcut settings.
+    pub fn try_bind_alternatives(
+        mut self,
+        spec: &str,
+        action: impl Into<String>,
+    ) -> Result<Self, KeymapError> {
+        let parsed = KeyBindings::parse_alternatives(spec)?;
+        self.push_alternatives(parsed, action);
+        Ok(self)
+    }
+
+    /// Fallible version of [`Self::bind_alternatives_when`] for saved shortcut settings.
+    pub fn try_bind_alternatives_when(
+        mut self,
+        spec: &str,
+        when: &str,
+        action: impl Into<String>,
+    ) -> Result<Self, KeymapError> {
+        let parsed = KeyBindings::parse_alternatives(spec)?;
+        let predicate = KeyPredicate::parse(when)?;
+        if parsed.is_empty() {
+            return Ok(self);
+        }
+        let action = action.into();
+        for seq in parsed {
+            self.bindings
+                .push(KeyBinding::new(seq, action.clone()).when(predicate.clone()));
+        }
         Ok(self)
     }
 
     /// Appends an unconditional unbind entry suppressing lower-precedence bindings for `sequence`.
     #[track_caller]
     pub fn unbind(mut self, sequence: &str) -> Self {
-        self.bindings.push(KeyBinding::unbind(KeySequence::new(sequence)));
+        self.bindings
+            .push(KeyBinding::unbind(KeySequence::new(sequence)));
         self
     }
 
     /// Appends a context-guarded unbind entry for `sequence`.
     #[track_caller]
     pub fn unbind_when(mut self, sequence: &str, when: &str) -> Self {
-        self.bindings.push(KeyBinding::unbind(KeySequence::new(sequence)).when(KeyPredicate::new(when)));
+        self.bindings
+            .push(KeyBinding::unbind(KeySequence::new(sequence)).when(KeyPredicate::new(when)));
         self
     }
 
     /// Appends a pre-built [`KeyBinding`] in place.
     pub fn push(&mut self, binding: KeyBinding) -> &mut Self {
         self.bindings.push(binding);
+        self
+    }
+
+    /// Appends all alternative sequences in `bindings` for `action` in order.
+    pub fn push_alternatives(
+        &mut self,
+        bindings: KeyBindings,
+        action: impl Into<String>,
+    ) -> &mut Self {
+        if bindings.is_empty() {
+            return self;
+        }
+        let action = action.into();
+        for seq in bindings {
+            self.bindings.push(KeyBinding::new(seq, action.clone()));
+        }
+        self
+    }
+
+    /// Replaces all existing bindings targeting `action` with `bindings` in place (reclaiming
+    /// replaced entries without leaking memory). Passing an empty [`KeyBindings`] removes every
+    /// entry targeting `action`.
+    pub fn replace_action_bindings(&mut self, action: &str, bindings: KeyBindings) -> &mut Self {
+        self.bindings
+            .retain(|b| b.action.as_deref() != Some(action));
+        for seq in bindings {
+            self.bindings.push(KeyBinding::new(seq, action.to_owned()));
+        }
         self
     }
 
@@ -505,8 +517,13 @@ impl Keymap {
     }
 
     /// All bindings in this keymap targeting `action`, in registration order.
-    pub fn bindings_for_action<'a>(&'a self, action: &'a str) -> impl Iterator<Item = &'a KeyBinding> {
-        self.bindings.iter().filter(move |b| b.action.as_deref() == Some(action))
+    pub fn bindings_for_action<'a>(
+        &'a self,
+        action: &'a str,
+    ) -> impl Iterator<Item = &'a KeyBinding> {
+        self.bindings
+            .iter()
+            .filter(move |b| b.action.as_deref() == Some(action))
     }
 
     /// Returns the human-readable shortcut label of the highest-precedence active binding for
@@ -527,7 +544,9 @@ impl Keymap {
             .bindings
             .iter()
             .enumerate()
-            .filter(|(_, b)| b.active_on(platform) && b.when.as_ref().is_none_or(|p| p.matches(resolved)))
+            .filter(|(_, b)| {
+                b.active_on(platform) && b.when.as_ref().is_none_or(|p| p.matches(resolved))
+            })
             .map(|(idx, b)| (precedence_of(b, idx, root_to_leaf), b))
             .collect();
         active.sort_by(|a, b| b.0.cmp(&a.0));
@@ -549,15 +568,33 @@ impl Keymap {
     }
 
     /// Matches `strokes` against all active bindings under `resolved` / `root_to_leaf`.
-    pub(crate) fn match_strokes(
+    ///
+    /// Does not allocate when `strokes` is empty or no binding matches.
+    pub fn match_strokes(
         &self,
         strokes: &[StrokeRef<'_>],
         resolved: &KeyContext,
         root_to_leaf: &[&KeyContext],
     ) -> StrokeMatch {
+        self.match_strokes_filtered(strokes, resolved, root_to_leaf, |_| false)
+    }
+
+    /// Like [`Self::match_strokes`], but when matching an initial stroke (`strokes.len() == 1`),
+    /// skips any binding whose first chord satisfies `suppress_first`.
+    ///
+    /// Pass `|chord| text_focused && types_character(chord)` so bare typing keys are never eaten
+    /// while a text field holds keyboard focus, while continuation strokes inside an already
+    /// pending chord (`strokes.len() > 1`, such as `c` in `ctrl+k c`) still match normally.
+    pub fn match_strokes_filtered(
+        &self,
+        strokes: &[StrokeRef<'_>],
+        resolved: &KeyContext,
+        root_to_leaf: &[&KeyContext],
+        suppress_first: impl Fn(Chord) -> bool,
+    ) -> StrokeMatch {
         let n = strokes.len();
         if n == 0 || self.bindings.is_empty() {
-            return StrokeMatch { exact: Vec::new(), has_longer_prefix: false, last_chord: None };
+            return StrokeMatch::default();
         }
         let platform = self.effective_platform();
         let mut exact: Vec<(Precedence, Option<String>, Chord)> = Vec::new();
@@ -566,11 +603,18 @@ impl Keymap {
             if !binding.active_on(platform) || binding.sequence.len() < n {
                 continue;
             }
+            let chords = binding.sequence.chords();
+            if n == 1 && suppress_first(chords[0]) {
+                continue;
+            }
             if !binding.when.as_ref().is_none_or(|p| p.matches(resolved)) {
                 continue;
             }
-            let chords = binding.sequence.chords();
-            if !strokes.iter().zip(chords.iter()).all(|(s, c)| s.matches(c, platform)) {
+            if !strokes
+                .iter()
+                .zip(chords.iter())
+                .all(|(s, c)| s.matches(c, platform))
+            {
                 continue;
             }
             let prec = precedence_of(binding, idx, root_to_leaf);
@@ -602,10 +646,17 @@ impl Keymap {
         let has_longer_prefix = prefix_chord.is_some();
         let last_chord = prefix_chord.or_else(|| exact.first().map(|(_, _, c)| *c));
         let exact = exact.into_iter().map(|(_, action, _)| action).collect();
-        StrokeMatch { exact, has_longer_prefix, last_chord }
+        StrokeMatch {
+            exact,
+            has_longer_prefix,
+            last_chord,
+        }
     }
 }
 
 #[cfg(test)]
 #[path = "keymap_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+mod parity_tests;
