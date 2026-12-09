@@ -115,8 +115,9 @@ pub(crate) fn call<X: 'static>(view: fn(&X, &mut Cx<X>) -> El, state: &X, cx: &m
 }
 
 /// `view` as the playground keeps it: called through the hot-patch table in a hot build when
-/// it's a fn or a closure that captures nothing, as [`call`] does. A closure that captures
-/// runs as built: subsecond would take a pointer-sized one's captures for code.
+/// it's a fn or a zero-sized closure with no drop glue, as [`call`] does. A closure that captures
+/// (or needs drop) runs as built: subsecond would take a pointer-sized one's captures for code,
+/// and duplicating a `Drop` ZST would double-drop it on unwind.
 pub(super) fn view<X: 'static>(view: impl Fn(&X, &mut Cx<X>) -> El + 'static) -> View<X> {
     Box::new(move |x, cx| hot_view(&view, x, cx))
 }
@@ -126,12 +127,16 @@ fn hot_view<X: 'static, F: Fn(&X, &mut Cx<X>) -> El + 'static>(view: &F, state: 
     #[cfg(feature = "hot")]
     if !crate::hot::originals_only() {
         if let Some(f) = (view as &dyn Any).downcast_ref::<fn(&X, &mut Cx<X>) -> El>() { return call(*f, state, cx); }
-        if size_of::<F>() == 0 {
-            // SAFETY: a zero-sized `F` has no bytes to copy; the copy is forgotten, not dropped.
-            let mut hot = subsecond::HotFn::current(unsafe { std::ptr::read(view) });
-            let root = hot.call((state, cx));
-            std::mem::forget(hot);
-            return root;
+        if size_of::<F>() == 0 && !std::mem::needs_drop::<F>() {
+            // SAFETY: `view` is a valid, aligned shared reference to an initialized zero-sized `F`
+            // with `!std::mem::needs_drop::<F>()`, so `ptr::read` reads zero bytes without
+            // aliasing memory or duplicating a `Drop` obligation. The copy is passed directly to
+            // the infallible `const fn` `HotFn::current` and immediately wrapped in `ManuallyDrop`
+            // before `hot.call(...)`, so the temporary copy is never dropped on normal return or
+            // during stack unwind even if `HotFn` itself later acquires drop state.
+            let copy = unsafe { std::ptr::read(view) };
+            let mut hot = std::mem::ManuallyDrop::new(subsecond::HotFn::current(copy));
+            return hot.call((state, cx));
         }
     }
     view(state, cx)
