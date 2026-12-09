@@ -481,31 +481,32 @@ fn text_input_no_wrap_ranges_map_across_conceal_replacements_pills_secure_and_im
 
     // Pills + IME preedit remap cleanly in a live Runtime without panicking.
     struct App {
+        style: TextStyle,
         edit: TextEdit,
         pill_edit: TextEdit,
         range: std::ops::Range<usize>,
     }
-    let mut pill_edit = TextEdit::new("- @alice https://example.com/a/long/path/without/spaces").rich();
-    pill_edit.replace_with_pill(2..8, "user:alice", "@alice");
-
-    let view = |s: &App, _: &mut Cx<App>| {
+    fn view(s: &App, _: &mut Cx<App>) -> El {
         col().w(200.0).gap(8.0)
             .child(
-                text_input(&s.edit, style)
+                text_input(&s.edit, s.style)
                     .key("ime")
                     .w(200.0)
                     .no_wrap_range(s.range.clone()),
             )
             .child(
-                text_input(&s.pill_edit, style)
+                text_input(&s.pill_edit, s.style)
                     .key("pill")
                     .w(160.0)
                     .wrap_anywhere()
                     .no_wrap_range(0..8),
             )
-    };
+    }
+    let mut pill_edit = TextEdit::new("- @alice https://example.com/a/long/path/without/spaces").rich();
+    pill_edit.replace_with_pill(2..8, "user:alice", "@alice");
+
     let mut rt = Runtime::new(
-        App { edit: TextEdit::new("hello world"), pill_edit, range: 2..8 },
+        App { style, edit: TextEdit::new("hello world"), pill_edit, range: 2..8 },
         view,
         (240.0, 200.0),
         Env::new(true, 1.0),
