@@ -211,11 +211,12 @@ fn target_shift(
             && let Some(s) = std::iter::successors(Some(p), |&u| nodes[u].parent)
                 .find(|&u| nodes[u].scroll.is_some() && nodes[u].scroll_axes.y())
         {
-            let oy: f32 = std::iter::successors(Some(p), |&u| nodes[u].parent)
+            let oy: f64 = std::iter::successors(Some(p), |&u| nodes[u].parent)
                 .take_while(|&u| u != s)
                 .chain(std::iter::once(s))
-                .filter_map(|u| scrolls.get(&nodes[u].id).map(|st| st.offset as f32))
+                .filter_map(|u| scrolls.get(&nodes[u].id).map(|st| st.offset))
                 .sum();
+            let oy_f32 = oy as f32;
             let st_y = nodes[s].target[1];
             let band_h = nodes[s].target[3] - st_y;
             let (box_top, box_bottom) = if p == s {
@@ -227,13 +228,13 @@ fn target_shift(
                 && let Some(row_idx) = v.index_of(key)
                 && let Some(sec_end) = v.section_end(row_idx)
             {
-                let list_origin = nodes[p].target[1] - st_y - oy + (nodes[p].inset[1] - v.before);
-                (list_origin + v.prefix(row_idx), list_origin + sec_end)
+                let list_origin = f64::from(nodes[p].target[1] - st_y) - oy + (f64::from(nodes[p].inset[1]) - f64::from(v.before));
+                ((list_origin + v.prefix(row_idx)) as f32, (list_origin + sec_end) as f32)
             } else {
-                (nodes[p].target[1] - st_y - oy + nodes[p].inset[1], nodes[p].target[3] - st_y - oy - nodes[p].inset[3])
+                (nodes[p].target[1] - st_y - oy_f32 + nodes[p].inset[1], nodes[p].target[3] - st_y - oy_f32 - nodes[p].inset[3])
             };
-            let top = nodes[a].target[1] - st_y - oy;
-            let bottom = nodes[a].target[3] - st_y - oy;
+            let top = nodes[a].target[1] - st_y - oy_f32;
+            let bottom = nodes[a].target[3] - st_y - oy_f32;
             let frame = [0.0, band_h, box_top, box_bottom, f32::NEG_INFINITY, f32::INFINITY, f32::NEG_INFINITY, f32::INFINITY];
             total[1] += shift(edge, if tail { inset - (bottom - top) } else { inset }, [top, bottom, 0.0, 0.0], frame);
         }
@@ -318,7 +319,7 @@ impl RuntimeCore {
         origins[slot] = origin;
         let r = self.paint.drawn[i].map(|v| v * self.env.scale);
         let r = [r[0], r[1], r[0] + r[2], r[1] + r[3]];
-        if let Some(clip) = n.vis.clip {
+        if let Some(clip) = n.vis.clip && self.clip_fade_active(i) {
             inherit_fade(&mut widths, &mut origins, r, clip.map(|v| (v * self.paint.inh_scratch[i].scale * self.env.scale).clamp(-65504.0, 65504.0)));
         }
         if self.paint.row_mask[i] >= 0.0 {
@@ -449,9 +450,9 @@ impl RuntimeCore {
             && let Some(row_idx) = v.index_of(key)
             && let Some(sec_end) = v.section_end(row_idx)
         {
-            let list_origin = self.scroll.sticky_frame[p][2] - 2.0 * v.before;
-            frame[2] = list_origin + v.prefix(row_idx);
-            frame[3] = list_origin + sec_end;
+            let list_origin = f64::from(self.scroll.sticky_frame[p][2]) - 2.0 * f64::from(v.before);
+            frame[2] = (list_origin + v.prefix(row_idx)) as f32;
+            frame[3] = (list_origin + sec_end) as f32;
         }
         let mut ancestor = n.parent;
         let mut viewport = None;
@@ -595,7 +596,7 @@ impl RuntimeCore {
             let v = self.commit.virtuals.get(v_path)?;
             if v.horizontal { return None; }
             let idx = v.index_of(row_key)?;
-            Some(f64::from(v.top + v.pad_top + v.item_offset(idx) + *in_row))
+            Some(f64::from(v.top) + f64::from(v.pad_top) + v.item_offset(idx) + f64::from(*in_row))
         };
         if let Some(laid) = lookup(&k.virtual_row) {
             return Some(laid);

@@ -89,6 +89,7 @@ pub(super) struct HostInit {
     pub(super) aspect_ratio: Option<(f32, f32)>,
     pub(super) frame_latency: Option<u32>,
     pub(super) wide_color: bool,
+    pub(super) wide_color_blend: crate::WideColorBlend,
     pub(super) vsync: bool,
     pub(super) native_handle: WindowHandle,
     pub(super) hooks: crate::window::geometry::WindowHooks,
@@ -186,6 +187,7 @@ impl Host {
         let aspect_ratio = app.aspect_ratio;
         let frame_latency = app.frame_latency;
         let wide_color = app.wide_color;
+        let wide_color_blend = app.wide_color_blend;
         let vsync = app.vsync;
         let gpu_loss_policy = app.gpu_loss_policy;
         let gpu_loss_latch = app.gpu_loss_latch.take();
@@ -312,6 +314,7 @@ impl Host {
             aspect_ratio,
             frame_latency,
             wide_color,
+            wide_color_blend,
             vsync,
             native_handle,
             hooks,
@@ -381,6 +384,7 @@ impl Host {
             aspect_ratio,
             frame_latency,
             wide_color,
+            wide_color_blend,
             vsync,
             native_handle,
             hooks,
@@ -547,6 +551,7 @@ impl Host {
             aspect_ratio,
             frame_latency,
             wide_color,
+            wide_color_blend,
             vsync,
             applied_theme: None,
             native_handle,

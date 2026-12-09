@@ -141,10 +141,10 @@ impl RuntimeCore {
                     ).hash(&mut h);
                 } else {
                     match long_key {
-                        Some(k) => (k, t.content.len()).hash(&mut h),
+                        Some(k) => (k, t.display_str(n.input.as_deref()).len()).hash(&mut h),
                         None => {
-                            t.content.hash(&mut h);
-                            if t.cold.source.is_some() { t.source_text().hash(&mut h); }
+                            t.display_str(n.input.as_deref()).hash(&mut h);
+                            if t.cold.source.is_some() { t.source_text_for(n.input.as_deref()).hash(&mut h); }
                         }
                     }
                 }
@@ -184,7 +184,7 @@ impl RuntimeCore {
             if !secure {
                 if long_key.is_none() || e.preedit().is_some() {
                     if long_field {
-                        // During IME composition on a long field, `t.content` is the display string and
+                        // During IME composition on a long field, `t.display_str` owns the spliced text and
                         // `long_key` already hashed it; only hash `e.text.len()` + preedit metadata.
                         e.text.len().hash(&mut h);
                     } else {

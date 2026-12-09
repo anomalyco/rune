@@ -101,7 +101,7 @@ pub(super) struct OpenCycle {
     icon_start: usize,
     surface_start: usize,
     material_start: usize,
-    shader_start: usize,
+    shader_start: usize, mask_start: usize,
     rect: [f32; 4],
     disqualified: Option<&'static str>,
 }
@@ -202,7 +202,7 @@ fn node_takes_input(m: &Node) -> bool {
 fn node_blocks_cycle(m: &Node) -> bool {
     m.vis_flags.cache() || m.vis.effect.is_some() || m.vis.backdrop_blur > 0.0
         || m.material.is_some() || m.native_view.is_some() || m.vis.surface.is_some() || m.vis.web_image.is_some()
-        || m.vis.cold.get().is_some_and(|c| c.shader.is_some())
+        || m.vis.cold.get().is_some_and(|c| c.shader.is_some() || c.mask.is_some())
 }
 
 impl SavedInst {
@@ -531,6 +531,11 @@ impl paint_state::PaintState {
         let is_cycle = self.keep.cycles.open_cycle.as_ref().is_some_and(|oc| oc.layer_start == start);
         let is_track = !is_cycle && self.keep.cycles.open_track.as_ref().is_some_and(|ot| ot.layer_start == start);
         let primitives = before - start - 1;
+        if primitives == 0 && surfaces.len() == surface_start && instances[start].params[3] == crate::render::LAYER_MASK_PARAM {
+            instances.pop(); if marks.len() > start { marks.pop(); }
+            if self.layer_masks.last().is_some_and(|m| m.layer_instance as usize == start) { self.layer_masks.pop(); }
+            return true;
+        }
         let lone_unscaled = ((is_cycle || is_track) && primitives == 1).then(|| instances[start + 1]);
         crate::render::end_layer(instances, surfaces, marks, start, surface_start);
         let folded = instances.len() < before;
@@ -567,7 +572,7 @@ impl paint_state::PaintState {
         }
         if surfaces_len != oc.surface_start
             || self.materials.len() != oc.material_start
-            || self.element_shaders.len() != oc.shader_start
+            || self.element_shaders.len() != oc.shader_start || self.layer_masks.len() != oc.mask_start
         {
             self.keep.cycles.note_missed("a cycle in a layer");
             return;
@@ -703,7 +708,7 @@ impl RuntimeCore {
             icon_start: self.paint.keep.cycles.icons.len(),
             surface_start: self.surfaces.len(),
             material_start: self.paint.materials.len(),
-            shader_start: self.paint.element_shaders.len(),
+            shader_start: self.paint.element_shaders.len(), mask_start: self.paint.layer_masks.len(),
             rect: info.rect,
             disqualified: None,
         });

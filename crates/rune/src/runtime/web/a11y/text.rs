@@ -7,12 +7,17 @@ use super::{A11yItem, A11yRun, round1};
 /// `text-transform` supplies the visual casing), without `El::uncopied` bytes, and with replaced
 /// inline images spoken by their `InlineImage::label`.
 pub(crate) fn clean_slice(spec: &crate::el::TextSpec, a: usize, b: usize) -> String {
-    let end = b.min(spec.content_str().len());
+    clean_slice_for(spec, None, a, b)
+}
+
+pub(super) fn clean_slice_for(spec: &crate::el::TextSpec, input: Option<&crate::el::InputSpec>, a: usize, b: usize) -> String {
+    let content = spec.display_str(input);
+    let end = b.min(content.len());
     let start = a.min(end);
     if end <= start {
         return String::new();
     }
-    spec.extract_slice(start as u32, end as u32, crate::el::Extract::SPOKEN)
+    spec.extract_slice_for(content, start as u32, end as u32, crate::el::Extract::SPOKEN)
         .map(std::borrow::Cow::into_owned)
         .unwrap_or_default()
 }

@@ -4394,6 +4394,7 @@ dependencies = [
  "rune-image",
  "rune-media",
  "rune-motion",
+ "rune-paint",
  "rune-spell",
  "rune-staging",
  "rune-taffy",
@@ -4693,6 +4694,16 @@ dependencies = [
  "windows-core",
  "windows-registry",
  "zbus",
+]
+
+[[package]]
+name = "rune-paint"
+version = "0.0.1"
+dependencies = [
+ "bytemuck",
+ "half",
+ "rune-core",
+ "rune-motion",
 ]
 
 [[package]]

@@ -718,7 +718,8 @@ impl IslandManager {
                     r.full_redraw = true;
                     slot.window.request_redraw();
                 }
-                if side.subtree_readbacks.poll(Some(&side.gpu.device), side.gpu.is_lost(), r.app.rt_mut()) {
+                let completed = side.subtree_readbacks.poll(Some(&side.gpu.device), side.gpu.is_lost());
+                if r.app.rt_mut().resolve_subtree_captures(completed) {
                     r.full_redraw = true;
                     slot.window.request_redraw();
                 }

@@ -18,7 +18,7 @@ use crate::window::file_drop::FileDrop;
 use crate::window::keys::map_key_event;
 use crate::window::state::MinimizeEvent;
 use crate::window::surface::{
-    BackoffEvent, SurfaceParams, alpha_pass, configure_surface, drawable_size, is_wide_color_config, max_surface_dim,
+    BackoffEvent, SurfaceParams, alpha_pass, configure_surface, drawable_size, effective_srgb_blend_for_config, max_surface_dim,
 };
 
 /// The wake hook a window registers on its terminal latch: publishes the first failure reason
@@ -400,6 +400,7 @@ impl Host {
             srgb_blend,
             frame_callback_paced: self.wayland,
             wide_color: self.wide_color,
+            wide_color_blend: self.wide_color_blend,
             vsync: self.vsync,
             frame_latency: crate::window::frame_latency(self.frame_latency),
             prewarm_effects: self.prewarm_effects,
@@ -441,18 +442,17 @@ impl Host {
             drop(surface);
             return false;
         }
-        let wide_active = is_wide_color_config(&config);
-        if wide_active {
-            self.app.rt_mut().set_srgb_blend(false);
-            if let Some((_, renderer)) = self.gpu.as_mut() {
-                renderer.set_srgb_blend(false);
-            }
+        let effective_srgb_blend = effective_srgb_blend_for_config(&config, srgb_blend);
+        if effective_srgb_blend != srgb_blend {
+            self.app.rt_mut().set_srgb_blend(effective_srgb_blend);
         }
-        let effective_srgb_blend = if wide_active { false } else { srgb_blend };
+        if let Some((_, renderer)) = self.gpu.as_mut() {
+            renderer.set_srgb_blend(effective_srgb_blend);
+        }
         let target_format = crate::window::blend_target(config.format, effective_srgb_blend);
         let alpha = self.gpu.as_ref().and_then(|(gpu, _)| alpha_pass(gpu, transparent, &config, target_format));
         #[cfg(target_os = "macos")]
-        crate::platform::macos::pin_contents(&surface, self.macos_window.color_space, wide_active, self.resize_anchor);
+        crate::platform::macos::pin_contents(&surface, self.macos_window.color_space, crate::window::wide_color_space_of(&config), self.resize_anchor);
         #[cfg(target_os = "macos")]
         let present = self.win.as_ref()
             .and_then(|w| w.native.present_log.clone())

@@ -33,6 +33,8 @@ pub(crate) struct PaintState {
     pub(super) shader_clocks_active: bool,
     /// Custom `El::shader` passes emitted for this frame's `instances`.
     pub(super) element_shaders: Vec<crate::render::ElementShaderDraw>,
+    /// Linear-gradient alpha masks emitted for this frame's `instances`.
+    pub(super) layer_masks: Vec<crate::render::LayerMaskDraw>,
     /// A drawn animated SVG icon is advancing right now: keep drawing frames.
     pub(super) animated_icons: bool,
     /// A painted animated SVG icon is active (moving or waiting on a flat hold), even while the
@@ -186,6 +188,7 @@ impl PaintState {
             videos_active: false,
             shader_clocks_active: false,
             element_shaders: Vec::new(),
+            layer_masks: Vec::new(),
             animated_icons: false,
             animated_icons_shown: false,
             node_animated_icon: false,
@@ -414,6 +417,8 @@ impl PaintState {
     pub(crate) fn element_shaders(&self) -> &[crate::render::ElementShaderDraw] {
         &self.element_shaders
     }
+    #[inline]
+    pub(crate) fn layer_masks(&self) -> &[crate::render::LayerMaskDraw] { &self.layer_masks }
 
     /// Whether the last painted frame emitted any `El::effect` slot or non-zero `El::mark`.
     #[cfg(target_os = "windows")]

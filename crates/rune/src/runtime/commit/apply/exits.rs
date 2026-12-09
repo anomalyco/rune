@@ -618,7 +618,7 @@ pub(super) fn retire_removed_nodes(
             let mut layout = text.layout_for_spec(&spec.as_text_input(scale, false), scale, wrap, line_alignment(spec));
             let mut elided = None;
             if spec.truncate && layout.full_width() > w * scale + 0.5
-                && let Some((cut, e)) = truncated(text, spec, scale, w * scale)
+                && let Some((cut, e)) = truncated(text, spec, spec.content_str(), scale, w * scale)
             {
                 (layout, elided) = (cut, Some(e));
             }

@@ -29,6 +29,8 @@ impl VirtualList {
         self.range = 0..0;
         self.before = 0.0;
         self.after = 0.0;
+        self.before_f64 = 0.0;
+        self.after_f64 = 0.0;
         self.grid_measured_width = None;
         self.set_pos = None;
         self.eager_set_items = None;

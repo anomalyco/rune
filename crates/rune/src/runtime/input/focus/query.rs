@@ -388,13 +388,23 @@ impl RuntimeCore {
     }
 
     /// The focused element that draws the default ring, if any (see `El::no_focus_ring`).
-    pub(in crate::runtime) fn default_ring_owner(&self) -> Option<usize> {
+    pub(crate) fn default_ring_owner(&self) -> Option<usize> {
         if !self.kbd.focus.keyboard() { return None; }
         let i = self.focused_index()?;
         let n = &self.tree.nodes[i];
         // A focused link shows its focus with its own hover look.
         // A modal that holds focus itself (`Cx::web_focus`) shows none, as a web dialog doesn't.
-        if n.input.is_some() || n.focus.highlight.is_some() || self.edit.link_focused(n) || !self.can_focus(i) { return None; }
+        // A hosted native view that holds platform first responder draws its own native ring.
+        if n.input.is_some()
+            || n.focus.highlight.is_some()
+            || self.edit.link_focused(n)
+            || !self.can_focus(i)
+            || n.native_view
+                .as_ref()
+                .is_some_and(|nv| self.kbd.native_view_focus.suppresses_default_ring(nv.id()))
+        {
+            return None;
+        }
         if self.focus_group(i).is_some_and(|g| LIST_ROLES.contains(&self.tree.nodes[g].role) || VERTICAL_ROLES.contains(&self.tree.nodes[g].role)) {
             return None;
         }
@@ -464,7 +474,22 @@ impl RuntimeCore {
     }
 
     pub(in crate::runtime) fn tab_order(&self) -> Vec<usize> {
-        let all: Vec<_> = (0..self.tree.nodes.len()).filter(|&i| self.tree.nodes[i].focus.order >= 0 && self.can_focus(i)).collect();
+        let mut all: Vec<_> = (0..self.tree.nodes.len()).filter(|&i| self.tree.nodes[i].focus.order >= 0 && self.can_focus(i)).collect();
+        if all.iter().any(|&i| self.tree.nodes[i].native_view.is_some()) {
+            let mut keep = Vec::with_capacity(all.len());
+            for (pos, &i) in all.iter().enumerate() {
+                if let Some(nv) = self.tree.nodes[i].native_view.as_ref() {
+                    let id = nv.id();
+                    if all[pos + 1..].iter().any(|&j| {
+                        self.tree.nodes[j].native_view.as_ref().is_some_and(|o| o.id() == id)
+                    }) {
+                        continue;
+                    }
+                }
+                keep.push(i);
+            }
+            all = keep;
+        }
         // When focus sits on a `tab_index(-1)` member of a roving `focus_group` that still has at
         // least one non-negative Tab stop (for example after arrow-key roving or
         // `Cx::tab_into_view`), substitute that focused member as the group's single Tab stop so

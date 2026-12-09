@@ -3,16 +3,16 @@
 use super::*;
 
 fn set_matrix(buffer: &PixelBuffer, value: Option<&CFString>) {
-    // SAFETY: `buffer.0` is a uniquely owned `CVPixelBuffer` and `kCVImageBufferYCbCrMatrixKey`
+    // SAFETY: `buffer.buffer` is a uniquely owned `CVPixelBuffer` and `kCVImageBufferYCbCrMatrixKey`
     // is an immutable static `CFString` constant.
     unsafe {
         match value {
-            Some(v) => buffer.0.set_attachment(
+            Some(v) => buffer.buffer.set_attachment(
                 kCVImageBufferYCbCrMatrixKey,
                 v.as_ref(),
                 CVAttachmentMode::ShouldPropagate,
             ),
-            None => buffer.0.remove_attachment(kCVImageBufferYCbCrMatrixKey),
+            None => buffer.buffer.remove_attachment(kCVImageBufferYCbCrMatrixKey),
         }
     }
 }
@@ -74,16 +74,16 @@ fn ycbcr_matrix_5_and_6_map_to_bt601_and_other_codes_are_rejected() {
 }
 
 fn set_primaries(buffer: &PixelBuffer, value: Option<&CFString>) {
-    // SAFETY: `buffer.0` is a uniquely owned `CVPixelBuffer` and `kCVImageBufferColorPrimariesKey`
+    // SAFETY: `buffer.buffer` is a uniquely owned `CVPixelBuffer` and `kCVImageBufferColorPrimariesKey`
     // is an immutable static `CFString` constant.
     unsafe {
         match value {
-            Some(v) => buffer.0.set_attachment(
+            Some(v) => buffer.buffer.set_attachment(
                 kCVImageBufferColorPrimariesKey,
                 v.as_ref(),
                 CVAttachmentMode::ShouldPropagate,
             ),
-            None => buffer.0.remove_attachment(kCVImageBufferColorPrimariesKey),
+            None => buffer.buffer.remove_attachment(kCVImageBufferColorPrimariesKey),
         }
     }
 }
@@ -151,16 +151,16 @@ fn color_primaries_map_to_gamut_and_reject_unsupported_hdr() {
 }
 
 fn set_transfer(buffer: &PixelBuffer, value: Option<&CFString>) {
-    // SAFETY: `buffer.0` is a uniquely owned `CVPixelBuffer` and `kCVImageBufferTransferFunctionKey`
+    // SAFETY: `buffer.buffer` is a uniquely owned `CVPixelBuffer` and `kCVImageBufferTransferFunctionKey`
     // is an immutable static `CFString` constant.
     unsafe {
         match value {
-            Some(v) => buffer.0.set_attachment(
+            Some(v) => buffer.buffer.set_attachment(
                 kCVImageBufferTransferFunctionKey,
                 v.as_ref(),
                 CVAttachmentMode::ShouldPropagate,
             ),
-            None => buffer.0.remove_attachment(kCVImageBufferTransferFunctionKey),
+            None => buffer.buffer.remove_attachment(kCVImageBufferTransferFunctionKey),
         }
     }
 }
@@ -241,9 +241,19 @@ fn rgba16float_64rgbahalf_info_and_transfer_defaults() {
         set_transfer(&pb, Some(kCVImageBufferTransferFunction_ITU_R_709_2));
         assert_eq!(pb.info().unwrap().2.transfer, Transfer::Bt709);
 
-        // PQ and HLG remain rejected (tracked separately in #4627).
-        for hdr in [kCVImageBufferTransferFunction_SMPTE_ST_2084_PQ, kCVImageBufferTransferFunction_ITU_R_2100_HLG] {
-            set_transfer(&pb, Some(hdr));
+        // PQ and HLG (both named CoreVideo constants and H.273 #16/#18 code strings) map cleanly.
+        set_transfer(&pb, Some(kCVImageBufferTransferFunction_SMPTE_ST_2084_PQ));
+        assert_eq!(pb.info().unwrap().2.transfer, Transfer::Pq);
+        set_transfer(&pb, Some(kCVImageBufferTransferFunction_ITU_R_2100_HLG));
+        assert_eq!(pb.info().unwrap().2.transfer, Transfer::Hlg);
+        for (code, expected) in [("TransferFunction#16", Transfer::Pq), ("TransferFunction#18", Transfer::Hlg)] {
+            let tag = CFString::from_str(code);
+            set_transfer(&pb, Some(&tag));
+            assert_eq!(pb.info().unwrap().2.transfer, expected, "{code}");
+        }
+        // Unsupported transfer functions stay rejected.
+        for bad in [kCVImageBufferTransferFunction_SMPTE_240M_1995, kCVImageBufferTransferFunction_SMPTE_ST_428_1] {
+            set_transfer(&pb, Some(bad));
             let err = pb.info().unwrap_err();
             assert!(err.contains("unsupported transfer function"), "unexpected error: {err}");
         }
@@ -376,10 +386,10 @@ fn assert_64rgbahalf_metal_import_roundtrip(gpu: super::super::gpu_tests::Gpu) {
     gpu.device.poll(wgpu::PollType::wait_indefinitely()).expect("poll");
     assert_eq!(importer.live_planes(), 0, "CVMetalTexture ownership leaked");
 
-    // In-range linear 64RGBAHalf [0.5, 0.25, 0.75, 1.0] renders through SurfaceRenderer without
-    // applying an SDR decode curve (unclamped HDR shader support in video.wgsl is tracked in #4627).
-    let sdr_linear = [0x3800u16, 0x3400, 0x3a00, 0x3c00];
-    let raw_render = create_raw_iosurface_pixel_buffer(8, 8, kCVPixelFormatType_64RGBAHalf, Some(sdr_linear));
+    // Extended-range linear 64RGBAHalf [4.0, -0.5, 0.75, 1.0] renders unclamped through
+    // SurfaceRenderer onto Rgba16Float without applying an SDR decode curve or clamping to [0, 1].
+    let hdr_linear = [0x4400u16, 0xb800, 0x3a00, 0x3c00];
+    let raw_render = create_raw_iosurface_pixel_buffer(8, 8, kCVPixelFormatType_64RGBAHalf, Some(hdr_linear));
     // SAFETY: `raw_render` writes are finished and immutable while drawn.
     let render_pb = unsafe { PixelBuffer::from_raw(CFRetained::as_ptr(&raw_render).as_ptr().cast()) }.unwrap();
     surface.push(render_pb, 44).unwrap();
@@ -387,10 +397,10 @@ fn assert_64rgbahalf_metal_import_roundtrip(gpu: super::super::gpu_tests::Gpu) {
     let draw = super::super::gpu_tests::draw(&surface, [0.0, 0.0, 8.0, 8.0]);
     let bytes = super::super::transfer_tests::render_into(&gpu, &mut renderer, &[draw], (8, 8), wgpu::TextureFormat::Rgba16Float);
     let rendered = super::super::transfer_tests::pixel_f16(&bytes, 8, 4, 4);
-    let want_lin = [0.5f32, 0.25, 0.75, 1.0];
+    let want_lin = [4.0f32, -0.5, 0.75, 1.0];
     for c in 0..4 {
         assert!(
-            (rendered[c] - want_lin[c]).abs() < 1e-2,
+            (rendered[c] - want_lin[c]).abs() < 2e-2,
             "SurfaceRenderer linear channel {c} mismatch: got {rendered:?}, want {want_lin:?}"
         );
     }
@@ -482,12 +492,13 @@ fn p010_x420_xf20_info_and_bt2020_metadata_roundtrip() {
                 ColorInfo { matrix: Matrix::Bt2020, transfer: Transfer::Bt709, gamut: ColorGamut::Bt2020 }
             );
 
-            // PQ and HLG remain rejected (tracked in #4627).
-            for hdr in [kCVImageBufferTransferFunction_SMPTE_ST_2084_PQ, kCVImageBufferTransferFunction_ITU_R_2100_HLG] {
-                set_transfer(&pb, Some(hdr));
-                let err = pb.info().unwrap_err();
-                assert!(err.contains("unsupported transfer function"), "unexpected error: {err}");
-            }
+            // PQ and HLG map to Transfer::Pq and Transfer::Hlg on 10-bit P010 buffers.
+            set_transfer(&pb, Some(kCVImageBufferTransferFunction_SMPTE_ST_2084_PQ));
+            assert_eq!(pb.info().unwrap().2.transfer, Transfer::Pq);
+            set_transfer(&pb, Some(kCVImageBufferTransferFunction_ITU_R_2100_HLG));
+            assert_eq!(pb.info().unwrap().2.transfer, Transfer::Hlg);
+            set_transfer(&pb, Some(kCVImageBufferTransferFunction_SMPTE_ST_428_1));
+            assert!(pb.info().unwrap_err().contains("unsupported transfer function"));
             set_transfer(&pb, Some(kCVImageBufferTransferFunction_ITU_R_709_2));
         }
 
@@ -626,4 +637,171 @@ fn p010_x420_xf20_metal_import_roundtrip_wgpu() {
 fn p010_x420_xf20_metal_import_roundtrip_native_metal() {
     let Some(gpu) = super::super::gpu_tests::Gpu::try_new(rune_gpu::metal::instance()) else { return };
     assert_p010_metal_import_roundtrip(&gpu.device, &gpu.queue);
+}
+
+#[test]
+fn pq_hlg_and_hdr10_metadata_roundtrip_on_cvpixelbuffer() {
+    let raw = create_raw_p010_pixel_buffer(8, 8, kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange, 573, 512, 512);
+    // SAFETY: `raw` writes are finished and the buffer stays immutable during read.
+    let pb = unsafe { PixelBuffer::from_raw(CFRetained::as_ptr(&raw).as_ptr().cast()) }.unwrap();
+    assert_eq!(pb.hdr_peak_nits(), None);
+
+    // PixelBuffer::from_bytes round-trips Transfer::Pq and Transfer::Hlg.
+    for transfer in [Transfer::Pq, Transfer::Hlg] {
+        let color = ColorInfo { matrix: Matrix::Bt2020, transfer, gamut: ColorGamut::Bt2020 };
+        let round = PixelBuffer::from_bytes(&ByteFrame {
+            width: 8,
+            height: 6,
+            format: Format::P010Video,
+            color,
+            planes: [vec![0u8; 8 * 6 * 2], vec![0u8; 8 * 6]],
+        })
+        .unwrap();
+        assert_eq!(round.info().unwrap().2, color);
+    }
+
+    // Mastering display luminance (4000 cd/m² in 0.0001 cd/m² units) is read when MaxCLL is absent/zero.
+    let mut mdcv = [0u8; 24];
+    mdcv[16..20].copy_from_slice(&(4000u32 * 10_000).to_be_bytes());
+    let mdcv_data = CFData::from_bytes(&mdcv);
+    let zero_clli = CFData::from_bytes(&[0, 0, 2, 0]);
+    let clli_2500 = CFData::from_bytes(&[0x09, 0xc4, 0x01, 0x90]); // MaxCLL = 2500, MaxFALL = 400
+    // SAFETY: `pb.buffer` is uniquely owned in this test and CoreVideo attachment keys are static constants.
+    unsafe {
+        set_transfer(&pb, Some(kCVImageBufferTransferFunction_SMPTE_ST_2084_PQ));
+        pb.buffer.set_attachment(
+            kCVImageBufferMasteringDisplayColorVolumeKey,
+            mdcv_data.as_ref(),
+            CVAttachmentMode::ShouldPropagate,
+        );
+        assert_eq!(pb.hdr_peak_nits(), Some(4000.0));
+        pb.buffer.set_attachment(
+            kCVImageBufferContentLightLevelInfoKey,
+            zero_clli.as_ref(),
+            CVAttachmentMode::ShouldPropagate,
+        );
+        assert_eq!(pb.hdr_peak_nits(), Some(4000.0));
+        pb.buffer.set_attachment(
+            kCVImageBufferContentLightLevelInfoKey,
+            clli_2500.as_ref(),
+            CVAttachmentMode::ShouldPropagate,
+        );
+        assert_eq!(pb.hdr_peak_nits(), Some(2500.0));
+    }
+
+    let surface = NativeSurface::new();
+    surface.push(pb, 99).unwrap();
+    let latest = surface.latest().unwrap();
+    assert_eq!(latest.color.transfer, Transfer::Pq);
+    assert_eq!(latest.hdr_peak_nits, Some(2500.0));
+}
+
+fn assert_macos_p010_pq_hlg_render_roundtrip(device: &wgpu::Device, queue: &wgpu::Queue) {
+    let mut f16 = SurfaceRenderer::new(device, wgpu::TextureFormat::Rgba16Float);
+    let surface = NativeSurface::new();
+    let mut id = 200u64;
+
+    // 4000-nit mastering display metadata attached to live x420 CVPixelBuffers.
+    let mut mdcv = [0u8; 24];
+    mdcv[16..20].copy_from_slice(&(4000u32 * 10_000).to_be_bytes());
+    let mdcv_data = CFData::from_bytes(&mdcv);
+
+    let make_pq_pb = |nits: f32| {
+        let code10 = (64.0 + pq_inv_eotf(nits / PQ_PEAK_NITS) * 876.0).round() as u16;
+        let raw = create_raw_p010_pixel_buffer(
+            8,
+            8,
+            kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange,
+            code10,
+            512,
+            512,
+        );
+        // SAFETY: `raw` is uniquely owned before handoff and CoreVideo attachment keys/values are static constants.
+        unsafe {
+            raw.set_attachment(kCVImageBufferYCbCrMatrixKey, kCVImageBufferYCbCrMatrix_ITU_R_2020.as_ref(), CVAttachmentMode::ShouldPropagate);
+            raw.set_attachment(kCVImageBufferColorPrimariesKey, kCVImageBufferColorPrimaries_ITU_R_2020.as_ref(), CVAttachmentMode::ShouldPropagate);
+            raw.set_attachment(kCVImageBufferTransferFunctionKey, kCVImageBufferTransferFunction_SMPTE_ST_2084_PQ.as_ref(), CVAttachmentMode::ShouldPropagate);
+            raw.set_attachment(kCVImageBufferMasteringDisplayColorVolumeKey, mdcv_data.as_ref(), CVAttachmentMode::ShouldPropagate);
+            PixelBuffer::from_raw(CFRetained::as_ptr(&raw).as_ptr().cast()).unwrap()
+        }
+    };
+
+    // Headroom 16.0: 100 -> ~0.49, 203 -> ~1.0, 1000 -> ~4.93, 4000 -> <= 16.0, strictly monotonic.
+    f16.set_edr_headroom(16.0);
+    let mut vals16 = Vec::new();
+    for nits in [100.0f32, 203.0, 1000.0, 4000.0] {
+        surface.push(make_pq_pb(nits), id).unwrap();
+        id += 1;
+        let px = super::super::transfer_tests::render_into_on(
+            device,
+            queue,
+            &mut f16,
+            &[super::super::gpu_tests::draw(&surface, [0.0, 0.0, 8.0, 8.0])],
+            (8, 8),
+            wgpu::TextureFormat::Rgba16Float,
+        );
+        vals16.push(super::super::transfer_tests::pixel_f16(&px, 8, 4, 4)[0]);
+    }
+    assert!((vals16[0] - 0.492).abs() < 0.02, "100 nit @ 16x: {vals16:?}");
+    assert!((vals16[1] - 1.0).abs() < 0.02, "203 nit @ 16x: {vals16:?}");
+    assert!((vals16[2] - 4.93).abs() < 0.06, "1000 nit @ 16x: {vals16:?}");
+    assert!(vals16[3] > vals16[2] && vals16[3] <= 16.05, "4000 nit @ 16x: {vals16:?}");
+
+    // Headroom 1.0: all PQ patches <= 1.0 and strictly monotonic.
+    f16.set_edr_headroom(1.0);
+    let mut vals1 = Vec::new();
+    for nits in [100.0f32, 203.0, 1000.0, 4000.0] {
+        surface.push(make_pq_pb(nits), id).unwrap();
+        id += 1;
+        let px = super::super::transfer_tests::render_into_on(
+            device,
+            queue,
+            &mut f16,
+            &[super::super::gpu_tests::draw(&surface, [0.0, 0.0, 8.0, 8.0])],
+            (8, 8),
+            wgpu::TextureFormat::Rgba16Float,
+        );
+        let v = super::super::transfer_tests::pixel_f16(&px, 8, 4, 4)[0];
+        assert!(v <= 1.01, "{nits} nit @ 1x exceeded 1.0: {v}");
+        vals1.push(v);
+    }
+    assert!(vals1.windows(2).all(|w| w[1] > w[0]), "not monotonic @ 1x: {vals1:?}");
+
+    // HLG 75% (code10 = 64 + 0.75 * 876 = 721) renders at ~1.0; 100% (940) renders > 4.9 at headroom 16.0.
+    f16.set_edr_headroom(16.0);
+    for (code10, want) in [(721u16, 1.0f32), (940, super::super::hdr::HLG_PEAK_SCALE)] {
+        let raw = create_raw_p010_pixel_buffer(8, 8, kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange, code10, 512, 512);
+        // SAFETY: `raw` is uniquely owned before handoff and CoreVideo attachment keys/values are static constants.
+        let pb = unsafe {
+            raw.set_attachment(kCVImageBufferYCbCrMatrixKey, kCVImageBufferYCbCrMatrix_ITU_R_2020.as_ref(), CVAttachmentMode::ShouldPropagate);
+            raw.set_attachment(kCVImageBufferColorPrimariesKey, kCVImageBufferColorPrimaries_ITU_R_2020.as_ref(), CVAttachmentMode::ShouldPropagate);
+            raw.set_attachment(kCVImageBufferTransferFunctionKey, kCVImageBufferTransferFunction_ITU_R_2100_HLG.as_ref(), CVAttachmentMode::ShouldPropagate);
+            PixelBuffer::from_raw(CFRetained::as_ptr(&raw).as_ptr().cast()).unwrap()
+        };
+        surface.push(pb, id).unwrap();
+        id += 1;
+        let px = super::super::transfer_tests::render_into_on(
+            device,
+            queue,
+            &mut f16,
+            &[super::super::gpu_tests::draw(&surface, [0.0, 0.0, 8.0, 8.0])],
+            (8, 8),
+            wgpu::TextureFormat::Rgba16Float,
+        );
+        let got = super::super::transfer_tests::pixel_f16(&px, 8, 4, 4)[0];
+        assert!((got - want).abs() < 0.04, "HLG code={code10}: got {got}, want {want}");
+    }
+}
+
+#[test]
+fn p010_pq_hlg_cvpixelbuffer_render_roundtrip_wgpu() {
+    let Some((device, queue)) = super::super::importer_tests::headless_wgpu_with_16bit_norm() else { return };
+    assert_macos_p010_pq_hlg_render_roundtrip(&device, &queue);
+}
+
+#[cfg(all(target_vendor = "apple", feature = "metal-backend"))]
+#[test]
+fn p010_pq_hlg_cvpixelbuffer_render_roundtrip_native_metal() {
+    let Some(gpu) = super::super::gpu_tests::Gpu::try_new(rune_gpu::metal::instance()) else { return };
+    assert_macos_p010_pq_hlg_render_roundtrip(&gpu.device, &gpu.queue);
 }

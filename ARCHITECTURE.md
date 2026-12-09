@@ -34,6 +34,7 @@ rune-core ─────────┼─────────────�
   │  rune-text ◄───┘ (also depends on rune-motion)
   │     │
   ├──► rune-edit (depends on rune-core, rune-text)
+  ├──► rune-paint (depends on rune-core, rune-motion)
   ├──► rune-spell (depends on rune-core)
   └──► rune-media (depends on rune-core, rune-gpu, rune-image, rune-staging)
                    │
@@ -42,6 +43,7 @@ rune-core ─────────┼─────────────�
 ```
 
 - `crates/rune-core`: foundation primitives with no GPU or windowing dependencies—colours, design tokens, themes, vector shapes, state machines (`machine`), clocks, off-UI tasks (`task`), tracked reads, growth curves, live values (`Live`), latest-wins requests (`Latest`), launch marks, app directories, and preferences.
+- `crates/rune-paint`: resolved 128-byte device-pixel `Instance` ABI, WGSL-derived `shader_consts`, `LayerSpec`, packing helpers, geometry bounds, and point-translation tables with no GPU, runtime, or windowing dependencies.
 - `crates/rune-gpu`: GPU adapter selection, backend dispatch, device error logging, analytic GPU springs (`springs.rs`), and Rune's native Apple Metal backend (`metal-backend`).
 - `crates/rune-image`: content-addressed image decoding, linear-light mip generation, shelf pixel atlas, optional SVG/AVIF/JXL codecs, and OS app icon rasterization.
 - `crates/rune-spell`: platform spellchecking (Windows `ISpellChecker`, macOS `NSSpellChecker`, Linux and web Hunspell).
@@ -78,7 +80,7 @@ In a native app, `crates/rune/src/window/event_loop.rs` owns the `winit` event l
 1. **Clock and catch-up**: `frame_step` updates the logical/wall clock and steps any already-running motion forward by `catch_up` (`catch_up_motion`) so handlers and commits retarget from the pose at the frame's timestamp rather than dumping idle time onto new animations.
 2. **Wakes, timers, `poll`, and queued input**: due wake deadlines, hover delays, press repeat, edge scroll, autoscroll, touch holds, and spellcheck ticks fire; then the app's `poll` callback runs, followed by queued input and pointer/keyboard/IME/drop actions (`run_action`). If a routed key, IME, or file-drop event arrives after state changed, an intermediate commit runs first so focus and hit targets reflect the new tree.
 3. **Commit (`Measurement` boundary into `apply`)**: if app state, layout reads, viewport size, or virtual-list windows changed, `RuntimeCore::measure` (`crates/rune/src/runtime/commit/measure.rs`) constructs a `Measurement` capability struct that runs the view, flattens `El` nodes into the retained node array (`commit/flatten.rs`), shapes and measures text (`commit/text_layout.rs`), runs Taffy layout at the target state, and finishes into a `Measured` value. `RuntimeCore::apply` (`crates/rune/src/runtime/commit/apply.rs`) accepts only `Measured` (never raw `El` trees) and reconciles `rune_motion::Scene`, growth stacks, streaming reveals, scroll viewports, live bindings, and exiting nodes.
-4. **Motion and paint (`step_motion` → `build`)**: `RuntimeCore::step_motion` (`crates/rune/src/runtime/frame/motion.rs`) advances `rune_motion::Scene`, growth stacks (`step_growth`), scroll momentum (`step_scroll`), reveals, and text flights, then runs `self.build()` (`crates/rune/src/runtime/paint/build/`) to emit the flat `Vec<Instance>` stream and hit-test lists. Every `Instance` is a 128-byte `#[repr(C)]` `Pod` record in device pixels (`crates/rune/src/render/instance.rs`).
+4. **Motion and paint (`step_motion` → `build`)**: `RuntimeCore::step_motion` (`crates/rune/src/runtime/frame/motion.rs`) advances `rune_motion::Scene`, growth stacks (`step_growth`), scroll momentum (`step_scroll`), reveals, and text flights, then runs `self.build()` (`crates/rune/src/runtime/paint/build/`) to emit the flat `Vec<Instance>` stream and hit-test lists. Every `Instance` is a 128-byte `#[repr(C)]` `Pod` record in device pixels (`crates/rune-paint`, re-exported by `crates/rune/src/render/instance.rs`).
 5. **GPU render and present**: `crates/rune/src/render/` uploads dirty glyph-atlas pages, image-atlas regions, and instance/uniform buffers via `rune-staging`, encodes any isolated layers, backdrop blurs, native video surfaces, or custom `Compositor` passes, submits the command buffer, and presents to the swap chain (or reads back pixels in headless mode).
 
 ## State ownership
@@ -134,7 +136,7 @@ Every host drives a `Runtime<S>` (or multiple runtimes) through the same commit/
 
 ### Shaders and uber-quad variants
 
-Most UI elements draw through one instanced uber-quad pipeline consuming 128-byte `Instance` records (`crates/rune/src/render/instance.rs`): rounded rects, borders, analytic Gaussian outer/inset shadows, vertical/angled/radial gradients, dashed borders, vector segments and triangles, RGBA images, glyph-atlas or outline text, and layer composites.
+Most UI elements draw through one instanced uber-quad pipeline consuming 128-byte `Instance` records (`crates/rune-paint`, re-exported by `crates/rune/src/render/instance.rs`): rounded rects, borders, analytic Gaussian outer/inset shadows, vertical/angled/radial gradients, dashed borders, vector segments and triangles, RGBA images, glyph-atlas or outline text, and layer composites.
 
 `crates/rune/src/render/variant.rs` manages uber-shader selection as an explicit state machine (`Uber`, plus `Lcd`):
 

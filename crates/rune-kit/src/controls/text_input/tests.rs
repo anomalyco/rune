@@ -747,3 +747,63 @@ fn kit_text_controls_on_edit_opt_edits_some_and_drops_none() {
     assert!(!rt.state.snap.focused);
     assert_eq!(rt.state.steps, 0);
 }
+
+#[test]
+fn an_empty_text_area_grows_to_hold_its_wrapped_placeholder_at_every_text_scale() {
+    const HINT: &str = "Describe what changed, why it changed, and how a reviewer can check it";
+    struct Form {
+        scale: f32,
+        filled: bool,
+        hint: &'static str,
+    }
+    fn form(s: &Form, _: &mut Cx<Form>) -> El {
+        let k = Kit::neutral(true).with_text_scale(s.scale);
+        let edit = TextEdit::new(if s.filled { HINT } else { "" });
+        col()
+            .items_start()
+            .child(TextArea::new(&edit).placeholder(s.hint).width(Some(200.0)).build(&k).key("area"))
+            .child(rune::el().key("below").size(200.0, 20.0))
+    }
+    let measure = |scale: f32, filled: bool, hint: &'static str| {
+        let mut rt = Runtime::new(Form { scale, filled, hint }, form, (400.0, 2000.0), Env::new(true, 1.0));
+        rt.frame(0.0);
+        (find(&rt, "area").rect, find(&rt, "below").rect)
+    };
+
+    for scale in [1.0, 1.6, 2.5] {
+        let (area, below) = measure(scale, false, HINT);
+        let (filled, _) = measure(scale, true, HINT);
+        assert_eq!(area[3], filled[3], "scale {scale}: empty area must match same words typed");
+        assert!(below[1] >= area[1] + area[3], "scale {scale}: row below overlapped area: {area:?} vs {below:?}");
+    }
+    let (short_25, _) = measure(2.5, false, "Notes");
+    let (long_25, _) = measure(2.5, false, HINT);
+    assert!(long_25[3] > short_25[3], "at text scale 2.5 wrapped placeholder ({}) should outgrow minimum ({})", long_25[3], short_25[3]);
+}
+
+#[test]
+fn an_empty_text_area_measures_again_when_its_placeholder_changes() {
+    const HINT: &str = "Describe what changed, why it changed, and how a reviewer can check it";
+    struct Form {
+        hint: &'static str,
+    }
+    fn form(s: &Form, _: &mut Cx<Form>) -> El {
+        let k = Kit::neutral(true).with_text_scale(2.5);
+        let edit = TextEdit::new("");
+        col()
+            .items_start()
+            .child(TextArea::new(&edit).placeholder(s.hint).width(Some(200.0)).build(&k).key("area"))
+    }
+    let mut rt = Runtime::new(Form { hint: "Notes" }, form, (400.0, 2000.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+    let short = find(&rt, "area").rect[3];
+    rt.update(|s, _| s.hint = HINT);
+    rt.frame(1.0 / 60.0);
+    rt.settle_all();
+    let long = find(&rt, "area").rect[3];
+    assert!(long > short, "a longer placeholder left the area at {short}");
+    rt.update(|s, _| s.hint = "Notes");
+    rt.frame(2.0 / 60.0);
+    rt.settle_all();
+    assert_eq!(find(&rt, "area").rect[3], short);
+}

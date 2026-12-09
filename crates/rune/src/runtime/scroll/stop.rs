@@ -197,7 +197,7 @@ impl RuntimeCore {
                     };
                     if let Some(idx) = row_idx {
                         let list_top = f64::from((n.target[1] - vp_top).max(0.0));
-                        return Some(list_top + f64::from(v.pad_top) + f64::from(v.item_offset(idx)));
+                        return Some(list_top + f64::from(v.pad_top) + v.item_offset(idx));
                     }
                 }
                 if n.scroll.is_some() && n.scroll_axes.y() {

@@ -486,6 +486,7 @@ fn render_and_maybe_readback(
             src_texture,
             true,
             surf.format,
+            renderer.srgb_blend(),
             (wp, hp),
             scale,
             captures,

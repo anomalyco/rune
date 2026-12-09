@@ -104,7 +104,7 @@ impl paint_state::PaintState {
         // Matched flights paint last (see `update_layer_paint_order`).
         ((flying || tree.has_sticky || tree.has_raise || tree.has_paint_order || !self.lifted_anchors.is_empty()) && !self.layer_paint_order.is_empty()) || self.layer_paint_order.windows(2).any(|pair| {
             let n = &tree.nodes[pair[0]];
-            tree.nodes[pair[1]].parent == Some(pair[0]) && ((tree.has_dissolve && self.dissolve_scratch[pair[0]]) || n.vis_flags.cache() || n.vis.clip_radius.is_some() || n.vis.group_opacity.is_some() || n.vis.cold.get().is_some_and(|vc| vc.shader.is_some() || vc.affine.is_some()) || n.group_fade() || n.collapsing()
+            tree.nodes[pair[1]].parent == Some(pair[0]) && ((tree.has_dissolve && self.dissolve_scratch[pair[0]]) || n.vis_flags.cache() || n.vis.clip_radius.is_some() || n.vis.group_opacity.is_some() || n.vis.cold.get().is_some_and(|vc| vc.shader.is_some() || vc.affine.is_some() || vc.mask.is_some()) || n.group_fade() || n.collapsing()
                 || n.vis.layer_opacity < 1.0 || fades(n.looping.as_deref().copied())
                 || scene.presented(n.id).is_some_and(|p| (p.opacity > 0.0 && p.opacity < 1.0) || p.blur > 0.0 || p.transform.rotate.abs() > 1e-6))
         })
@@ -474,6 +474,32 @@ impl RuntimeCore {
                 self.instances.push(marker);
                 *clip = NO_CLIP; *fade = [0.0; 4]; *fade_origin = NO_CLIP; *rounded = None;
             }
+        }
+        // `El::mask_linear` / `mask_fade_x` / `mask_fade_y`: isolated layer whose composite multiplies
+        // premultiplied RGBA by the evaluated gradient alpha over this element's laid-out box.
+        if !skip_paint && paint_visible_alpha && w > 0.0 && h > 0.0
+            && let Some(mask) = n.vis.cold.get().and_then(|vc| vc.mask.as_deref())
+        {
+            let start_idx = self.instances.len();
+            if let Some(alpha) = mask.uniform_alpha() {
+                let mut marker = Instance::begin_layer([r[0], r[1], w, h], *clip,
+                    crate::render::LayerSpec { opacity: alpha, ..Default::default() });
+                marker.fade = crate::render::pack_fade(*fade, *fade_origin, *clip);
+                if let Some((_, radii)) = *rounded { marker.round_clip_corners(radii); }
+                layers.push((i, start_idx, self.surfaces.len()));
+                self.instances.push(marker);
+            } else {
+                let draw = crate::render::LayerMaskDraw::new(start_idx as u32, [r[0], r[1], w, h], mask.angle, &mask.stops);
+                let mut marker = Instance::begin_layer([r[0], r[1], w, h], *clip, Default::default());
+                marker.fade = crate::render::pack_fade(*fade, *fade_origin, *clip);
+                if let Some((_, radii)) = *rounded { marker.round_clip_corners(radii); }
+                marker.params[3] = crate::render::LAYER_MASK_PARAM;
+                marker.uv = crate::render::pack_u64_f32(draw.state_hash);
+                layers.push((i, start_idx, self.surfaces.len()));
+                self.instances.push(marker);
+                self.paint.layer_masks.push(draw);
+            }
+            *clip = NO_CLIP; *fade = [0.0; 4]; *fade_origin = NO_CLIP; *rounded = None;
         }
         // Live/truncated text adds a glyph-only rectangle below when it overflows. Consume the
         // inherited rounded mask first so the text clip cannot move its corner centres, unless

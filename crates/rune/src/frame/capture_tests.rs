@@ -361,6 +361,7 @@ fn headless_gpu_offscreen_and_async_spawn_native_capture_real_rendered_pixels() 
             target.texture(),
             true,
             OFFSCREEN_FORMAT,
+            true,
             (80, 40),
             1.0,
             captures,
@@ -405,6 +406,7 @@ fn headless_gpu_offscreen_and_async_spawn_native_capture_real_rendered_pixels() 
         target.texture(),
         false,
         OFFSCREEN_FORMAT,
+        true,
         (80, 40),
         1.0,
         vec![PendingCapture { id: 77, rect: None, kind: CaptureKind::Srgb8 }],
@@ -849,4 +851,32 @@ fn headless_gpu_rgba16float_linear_capture_preserves_p3_quad_and_p3_png() {
         assert!((0.0..=1.0).contains(&ch), "SDR linear channel out of [0, 1]: {sdr_px:?}");
     }
     assert!((sdr_px.r - want.r).abs() < 0.01 && (sdr_px.g - want.g).abs() < 0.01 && (sdr_px.b - want.b).abs() < 0.01);
+}
+
+#[test]
+fn decode_rgba16float_srgb_blend_avoids_double_gamma_and_decodes_extended_p3() {
+    let pack = |px: [f32; 4]| -> [u8; 8] {
+        let mut out = [0u8; 8];
+        for (i, v) in px.into_iter().enumerate() {
+            out[i * 2..i * 2 + 2].copy_from_slice(&half::f16::from_f32(v).to_le_bytes());
+        }
+        out
+    };
+    let p3_red = crate::Color::p3(1.0, 0.0, 0.0);
+    let mut buf = Vec::new();
+    // Pixel 0: straight sRGB 0.5 at alpha 0.5 -> premul [0.25, 0.25, 0.25, 0.5].
+    buf.extend_from_slice(&pack([0.25, 0.25, 0.25, 0.5]));
+    // Pixel 1: opaque extended-sRGB Display P3 red (R > 1, G < 0, B < 0).
+    buf.extend_from_slice(&pack(p3_red.premul_srgb(1.0)));
+
+    let srgb8 = decode_region_to_straight_rgba_with(&buf, 16, [0, 0, 2, 1], wgpu::TextureFormat::Rgba16Float, true).unwrap();
+    assert_eq!(&srgb8[0..4], &[128, 128, 128, 128], "no double-gamma on gamma Rgba16Float");
+    assert_eq!(&srgb8[4..8], &[255, 0, 0, 255], "out-of-gamut P3 red clamps cleanly to sRGB8");
+
+    let lin = decode_region_to_straight_linear_with(&buf, 16, [0, 0, 2, 1], wgpu::TextureFormat::Rgba16Float, true).unwrap();
+    let want_mid = crate::color::srgb_decode(0.5);
+    assert!((lin[0][0] - want_mid).abs() < 0.002 && (lin[0][3] - 0.5).abs() < 0.002, "{:?}", lin[0]);
+    assert!((lin[1][0] - p3_red.r).abs() < 0.005, "R: {:?}", lin[1]);
+    assert!((lin[1][1] - p3_red.g).abs() < 0.005, "G: {:?}", lin[1]);
+    assert!((lin[1][2] - p3_red.b).abs() < 0.005, "B: {:?}", lin[1]);
 }

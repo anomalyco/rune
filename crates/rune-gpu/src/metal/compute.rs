@@ -49,8 +49,23 @@ pub(super) fn create(shared: &Arc<Shared>, desc: &wgpu::ComputePipelineDescripto
     let label = desc.label.unwrap_or("compute pipeline");
     // A layout derived from the shaders can fail like the pipeline: both go to the error scope.
     let layout = match desc.layout {
-        Some(layout) => Ok(layout.as_custom::<PipelineLayout>().expect("a Metal pipeline layout").raw.clone()),
-        None => derive::layout(&[Use { module: desc.module, entry: desc.entry_point, kind: naga::ShaderStage::Compute }]),
+        Some(layout) => match layout.as_custom::<PipelineLayout>() {
+            Some(pl) if pl.raw.invalid => {
+                return ComputePipeline {
+                    shared: shared.clone(),
+                    raw: Arc::new(ComputeRaw {
+                        state: None,
+                        layout: PipelineLayout::empty(),
+                        sized: Vec::new(),
+                        workgroup_memory: Box::default(),
+                        workgroup: MTLSize { width: 1, height: 1, depth: 1 },
+                    }),
+                };
+            }
+            Some(pl) => Ok(pl.raw.clone()),
+            None => Err("pipeline layout does not belong to Rune's Metal backend".into()),
+        },
+        None => derive::layout(&[Use { module: desc.module, entry: desc.entry_point, kind: naga::ShaderStage::Compute }], shared.device_features),
     };
     let layout_err = layout.is_err();
     let stage = Stage { module: desc.module, entry: desc.entry_point, constants: desc.compilation_options.constants,

@@ -1,6 +1,8 @@
 struct Uniforms {
     viewport: vec4<f32>, node: vec4<f32>, image: vec4<f32>, radii: vec4<f32>,
     clip: vec4<f32>, fade: vec4<u32>, color: vec4<f32>, sampling: vec4<f32>, orient: vec4<f32>,
+    // [content_edr, target_edr, src_max_pq, dst_max_pq] for PQ/HLG BT.2390 EETF tone mapping.
+    hdr: vec4<f32>,
 };
 @group(0) @binding(0) var<uniform> u: Uniforms;
 @group(0) @binding(1) var plane0: texture_2d<f32>;
@@ -13,6 +15,10 @@ struct Out { @builtin(position) pos: vec4<f32> };
     let local = p - u.viewport.zw;
     return Out(vec4<f32>(local.x / u.viewport.x * 2.0 - 1.0, 1.0 - local.y / u.viewport.y * 2.0, 0.0, 1.0));
 }
+fn safe_pow(x: f32, e: f32) -> f32 {
+    if x <= 0.0 { return 0.0; }
+    return pow(x, e);
+}
 fn srgb_decode(x: vec3<f32>) -> vec3<f32> {
     return select(pow((x + 0.055) / 1.055, vec3<f32>(2.4)), x / 12.92, x <= vec3<f32>(0.04045));
 }
@@ -23,6 +29,89 @@ fn srgb_encode(x: vec3<f32>) -> vec3<f32> {
     let v = clamp(x, vec3<f32>(0.0), vec3<f32>(1.0));
     return select(1.055 * pow(max(v, vec3<f32>(0.0031308)), vec3<f32>(1.0 / 2.4)) - 0.055, v * 12.92, v <= vec3<f32>(0.0031308));
 }
+// SMPTE ST 2084 (PQ) / ITU-R BT.2100 Table 4 constants.
+const PQ_M1: f32 = 0.1593017578125;
+const PQ_M2: f32 = 78.84375;
+const PQ_C1: f32 = 0.8359375;
+const PQ_C2: f32 = 18.8515625;
+const PQ_C3: f32 = 18.6875;
+// ITU-R BT.2408 diffuse white reference: 1.0 == 203 cd/m², PQ peak == 10000 cd/m².
+const PQ_PEAK_OVER_SDR: f32 = 10000.0 / 203.0;
+const SDR_OVER_PQ_PEAK: f32 = 203.0 / 10000.0;
+// ITU-R BT.2100 Table 5 HLG constants; scale maps 75% HLG (1000 cd/m² OOTF, γ = 1.2) to 1.0.
+const HLG_A: f32 = 0.17883277;
+const HLG_B: f32 = 0.28466892;
+const HLG_C: f32 = 0.55991073;
+const HLG_PEAK_SCALE: f32 = 4.922419;
+
+fn pq_eotf_scalar(e: f32) -> f32 {
+    if e <= 0.0 { return 0.0; }
+    if e >= 1.0 { return 1.0; }
+    let p = safe_pow(e, 1.0 / PQ_M2);
+    let num = max(p - PQ_C1, 0.0);
+    let den = max(PQ_C2 - PQ_C3 * p, 1e-30);
+    return safe_pow(num / den, 1.0 / PQ_M1);
+}
+fn pq_eotf_edr(v: vec3<f32>) -> vec3<f32> {
+    let e = clamp(v, vec3<f32>(0.0), vec3<f32>(1.0));
+    let p = pow(max(e, vec3<f32>(1e-30)), vec3<f32>(1.0 / PQ_M2));
+    let num = max(p - PQ_C1, vec3<f32>(0.0));
+    let den = max(PQ_C2 - PQ_C3 * p, vec3<f32>(1e-30));
+    let y = select(pow(max(num / den, vec3<f32>(1e-30)), vec3<f32>(1.0 / PQ_M1)), vec3<f32>(0.0), num <= vec3<f32>(0.0));
+    return select(select(y, vec3<f32>(1.0), e >= vec3<f32>(1.0)), vec3<f32>(0.0), e <= vec3<f32>(0.0)) * PQ_PEAK_OVER_SDR;
+}
+fn pq_inv_eotf_scalar(y: f32) -> f32 {
+    if y <= 0.0 { return 0.0; }
+    if y >= 1.0 { return 1.0; }
+    let ym = safe_pow(y, PQ_M1);
+    return safe_pow((PQ_C1 + PQ_C2 * ym) / (1.0 + PQ_C3 * ym), PQ_M2);
+}
+fn hlg_eotf_edr(v: vec3<f32>, color_flags: u32) -> vec3<f32> {
+    let x = clamp(v, vec3<f32>(0.0), vec3<f32>(1.0));
+    let lo = (x * x) * (1.0 / 3.0);
+    let hi = (exp((x - HLG_C) / HLG_A) + HLG_B) * (1.0 / 12.0);
+    let scene = select(hi, lo, x <= vec3<f32>(0.5));
+    var w = vec3<f32>(0.2126, 0.7152, 0.0722);
+    if (color_flags & 8u) != 0u {
+        w = vec3<f32>(0.2627, 0.6780, 0.0593);
+    } else if (color_flags & 2u) != 0u {
+        w = vec3<f32>(0.22897456, 0.69173852, 0.07928691);
+    }
+    let ys = dot(w, scene);
+    if ys <= 0.0 { return vec3<f32>(0.0); }
+    return scene * (safe_pow(ys, 0.2) * HLG_PEAK_SCALE);
+}
+// ITU-R BT.2390-10 §5.4.1 Hermite spline EETF on max(r, g, b) in source linear gamut.
+fn tone_map_bt2390(rgb: vec3<f32>) -> vec3<f32> {
+    let c = max(rgb, vec3<f32>(0.0));
+    let peak = max(c.r, max(c.g, c.b));
+    if peak <= 0.0 { return vec3<f32>(0.0); }
+    let content_edr = u.hdr.x;
+    let target_edr = u.hdr.y;
+    var mapped: f32;
+    if content_edr <= target_edr {
+        mapped = min(peak, target_edr);
+    } else {
+        let src_max_pq = u.hdr.z;
+        let dst_max_pq = u.hdr.w;
+        if src_max_pq <= 0.0 { return vec3<f32>(0.0); }
+        let e_pq = pq_inv_eotf_scalar(min(peak * SDR_OVER_PQ_PEAK, 1.0));
+        let e_norm = min(e_pq / src_max_pq, 1.0);
+        let max_lum = dst_max_pq / src_max_pq;
+        let ks = max(1.5 * max_lum - 0.5, 0.0);
+        var e2 = e_norm;
+        if e_norm > ks && ks < 1.0 {
+            let t = (e_norm - ks) / (1.0 - ks);
+            let t2 = t * t;
+            let t3 = t2 * t;
+            e2 = (2.0 * t3 - 3.0 * t2 + 1.0) * ks
+                + (t3 - 2.0 * t2 + t) * (1.0 - ks)
+                + (-2.0 * t3 + 3.0 * t2) * max_lum;
+        }
+        mapped = min(pq_eotf_scalar(e2 * src_max_pq) * PQ_PEAK_OVER_SDR, target_edr);
+    }
+    return c * (mapped / peak);
+}
 // CSS Color 4 linear Display P3 -> extended linear sRGB (D65; shared blue primary).
 fn p3_to_srgb_linear(c: vec3<f32>) -> vec3<f32> {
     return vec3<f32>(
@@ -31,40 +120,78 @@ fn p3_to_srgb_linear(c: vec3<f32>) -> vec3<f32> {
         -0.019637555 * c.r - 0.07863605 * c.g + 1.0982736 * c.b,
     );
 }
-fn linear(v: vec3<f32>, display_p3: bool) -> vec3<f32> {
-    let x = clamp(v, vec3<f32>(0.0), vec3<f32>(1.0));
-    if u.color.z > 2.5 {
-        var lin = bt709_decode(x);
-        if display_p3 { lin = p3_to_srgb_linear(lin); }
-        return srgb_encode(lin);
-    }
-    if u.color.z > 1.5 {
-        if !display_p3 { return x; }
-        return srgb_encode(p3_to_srgb_linear(srgb_decode(x)));
+// ITU-R BT.2020 / CSS Color 4 linear Rec. 2020 -> extended linear sRGB (D65 white point).
+fn bt2020_to_srgb_linear(c: vec3<f32>) -> vec3<f32> {
+    return vec3<f32>(
+        1.660491 * c.r - 0.5876411 * c.g - 0.07284986 * c.b,
+        -0.12455048 * c.r + 1.1328999 * c.g - 0.008349422 * c.b,
+        -0.018150764 * c.r - 0.1005789 * c.g + 1.1187297 * c.b,
+    );
+}
+fn apply_gamut(c: vec3<f32>, color_flags: u32) -> vec3<f32> {
+    if (color_flags & 8u) != 0u { return bt2020_to_srgb_linear(c); }
+    if (color_flags & 2u) != 0u { return p3_to_srgb_linear(c); }
+    return c;
+}
+fn linear(v: vec3<f32>, color_flags: u32) -> vec3<f32> {
+    let mode = u32(max(u.color.z, 0.0) + 0.5);
+    if mode == 2u && (color_flags & 10u) == 0u {
+        return clamp(v, vec3<f32>(0.0), vec3<f32>(1.0));
     }
     var lin: vec3<f32>;
-    if u.color.z < 0.5 {
-        lin = srgb_decode(x);
+    if mode == 4u || mode == 5u {
+        // Transfer::Linear: keep negative wide-gamut and > 1.0 EDR channels unclamped on linear targets.
+        lin = v;
     } else {
-        lin = bt709_decode(x);
+        let x = clamp(v, vec3<f32>(0.0), vec3<f32>(1.0));
+        if mode == 6u || mode == 7u {
+            lin = tone_map_bt2390(pq_eotf_edr(x));
+        } else if mode == 8u || mode == 9u {
+            lin = tone_map_bt2390(hlg_eotf_edr(x, color_flags));
+        } else if mode == 0u || mode == 2u {
+            lin = srgb_decode(x);
+        } else {
+            lin = bt709_decode(x);
+        }
     }
-    if display_p3 { lin = p3_to_srgb_linear(lin); }
+    lin = apply_gamut(lin, color_flags);
+    if mode == 2u || mode == 3u || mode == 5u || mode == 7u || mode == 9u {
+        return srgb_encode(lin);
+    }
     return lin;
 }
 fn convert(a: vec4<f32>, uv: vec2<f32>) -> vec4<f32> {
     let color_flags = u32(max(u.color.y, 0.0) + 0.5);
-    let bt709_matrix = (color_flags & 1u) != 0u;
-    let display_p3 = (color_flags & 2u) != 0u;
-    if u.color.x < 0.5 { return vec4<f32>(linear(a.rgb, display_p3) * a.a, a.a); }
+    let fmt = u32(max(u.color.x, 0.0) + 0.5);
+    if fmt == 0u { return vec4<f32>(linear(a.rgb, color_flags) * a.a, a.a); }
     var y = a.r;
-    var c = uv - vec2<f32>(128.0 / 255.0);
-    if u.color.x < 1.5 { y = (y - 16.0 / 255.0) * (255.0 / 219.0); c *= 255.0 / 224.0; }
+    var c: vec2<f32>;
+    if fmt == 1u {
+        // 8-bit NV12 video range (Y: 16..235, CbCr: 128 ± 112).
+        y = (y - 16.0 / 255.0) * (255.0 / 219.0);
+        c = (uv - vec2<f32>(128.0 / 255.0)) * (255.0 / 224.0);
+    } else if fmt == 2u {
+        // 8-bit NV12 full range (Y: 0..255, CbCr: 128 ± 127.5).
+        c = uv - vec2<f32>(128.0 / 255.0);
+    } else if fmt == 3u {
+        // 10-bit left-aligned P010 video range on /65535 unorm samples (64..940 << 6, 512 ± 448 << 6).
+        y = (y - 4096.0 / 65535.0) * (65535.0 / 56064.0);
+        c = (uv - vec2<f32>(32768.0 / 65535.0)) * (65535.0 / 57344.0);
+    } else {
+        // 10-bit left-aligned P010 full range on /65535 unorm samples (1023 << 6 = 65472).
+        y = y * (65535.0 / 65472.0);
+        c = (uv - vec2<f32>(32768.0 / 65535.0)) * (65535.0 / 65472.0);
+    }
     var kr = 0.299; var kb = 0.114;
-    if bt709_matrix { kr = 0.2126; kb = 0.0722; }
+    if (color_flags & 4u) != 0u {
+        kr = 0.2627; kb = 0.0593;
+    } else if (color_flags & 1u) != 0u {
+        kr = 0.2126; kb = 0.0722;
+    }
     let r = y + 2.0 * (1.0 - kr) * c.y;
     let b = y + 2.0 * (1.0 - kb) * c.x;
     let g = (y - kr * r - kb * b) / (1.0 - kr - kb);
-    return vec4<f32>(linear(vec3<f32>(r,g,b), display_p3), 1.0);
+    return vec4<f32>(linear(vec3<f32>(r, g, b), color_flags), 1.0);
 }
 fn sample_linear(uv: vec2<f32>) -> vec4<f32> {
     return convert(textureSampleLevel(plane0, filtering, uv, 0.0), textureSampleLevel(plane1, filtering, uv, 0.0).rg);

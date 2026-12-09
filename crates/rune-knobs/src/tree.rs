@@ -280,6 +280,31 @@ impl Knobs {
                     self.set_folded(p, !folded);
                     Did::Fold
                 }
+                Some(Node::Knob(g, i)) if !ev.mods.shift && !groups[g].knobs[i].labels.is_empty() => {
+                    let d = groups[g].knobs[i];
+                    let cur = self.get(&d).round() as usize;
+                    self.cursor = i;
+                    self.step_menu(crate::menu::Event::ToggleChoice {
+                        group: groups[g].name,
+                        knob: d.name,
+                        current: cur,
+                    });
+                    Did::Now
+                }
+                _ => Did::Not,
+            },
+            Key::Text(t) if t == " " && !ev.mods.shift => match self.at.filter(|_| here.is_some()) {
+                Some(Node::Knob(g, i)) if !groups[g].knobs[i].labels.is_empty() => {
+                    let d = groups[g].knobs[i];
+                    let cur = self.get(&d).round() as usize;
+                    self.cursor = i;
+                    self.step_menu(crate::menu::Event::ToggleChoice {
+                        group: groups[g].name,
+                        knob: d.name,
+                        current: cur,
+                    });
+                    Did::Now
+                }
                 _ => Did::Not,
             },
             Key::Backspace if !self.query.is_empty() => {

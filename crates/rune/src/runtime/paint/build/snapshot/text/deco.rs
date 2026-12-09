@@ -175,7 +175,8 @@ impl RuntimeCore {
         let base_d_origin = if tk == 1.0 { base_rest } else { [0.0, 0.0] };
         let reveal = if spec.cold.advance_in.is_none() { self.motion.reveal_fade(n.id) } else { None };
         let node_time = if reveal.is_some() { self.scene.store().node_time(n.id) } else { 0.0 };
-        let drawn_len = n.elided.map_or(spec.content.len(), |e| e.drawn_len(spec.content.len()));
+        let clen = spec.display_str(n.input.as_deref()).len();
+        let drawn_len = n.elided.map_or(clen, |e| e.drawn_len(clen));
         self.paint.deco_scratch.clear();
         self.paint.pill_icons_scratch.clear();
         self.paint.pill_images_scratch.clear();

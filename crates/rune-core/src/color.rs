@@ -63,13 +63,19 @@ pub fn oklcha_wide(l: f32, c: f32, h: f32, a: f32) -> Color {
     Color::from_oklab_unclamped([l, c * co, c * s, a])
 }
 
-/// Sign-preserving sRGB transfer decode (CSS Color 4 extended sRGB / Display P3).
-fn extended_srgb_decode(c: f32) -> f32 {
+/// Sign-preserving IEC 61966-2-1 extended sRGB transfer decode (CSS Color 4 extended sRGB / Display P3).
+///
+/// Identical to [`srgb_decode`] for non-negative inputs; mirrors around zero for negative inputs
+/// so out-of-sRGB-gamut channels (such as Display P3) round-trip cleanly.
+pub fn extended_srgb_decode(c: f32) -> f32 {
     if c < 0.0 { -srgb_decode(-c) } else { srgb_decode(c) }
 }
 
-/// Sign-preserving sRGB transfer encode (CSS Color 4 extended sRGB / Display P3).
-fn extended_srgb_encode(c: f32) -> f32 {
+/// Sign-preserving IEC 61966-2-1 extended sRGB transfer encode (CSS Color 4 extended sRGB / Display P3).
+///
+/// Identical to [`srgb_encode`] for non-negative inputs; mirrors around zero for negative inputs
+/// so out-of-sRGB-gamut channels (such as Display P3) encode accurately on `ExtendedSrgb` surfaces.
+pub fn extended_srgb_encode(c: f32) -> f32 {
     if c < 0.0 { -srgb_encode(-c) } else { srgb_encode(c) }
 }
 
@@ -400,9 +406,18 @@ impl Color {
     }
 
     /// Premultiplied sRGB-encoded RGBA, for gamma-space (`srgb_blend`) targets.
+    ///
+    /// Uses [`extended_srgb_encode`] so negative out-of-sRGB-gamut channels (such as [`Self::p3`]
+    /// on extended-sRGB `Rgba16Float` surfaces) mirror symmetrically around zero while staying
+    /// bit-for-bit identical to `srgb_encode` for all non-negative channels.
     pub fn premul_srgb(self, opacity: f32) -> [f32; 4] {
         let a = self.a * opacity;
-        [srgb_encode(self.r) * a, srgb_encode(self.g) * a, srgb_encode(self.b) * a, a]
+        [
+            extended_srgb_encode(self.r) * a,
+            extended_srgb_encode(self.g) * a,
+            extended_srgb_encode(self.b) * a,
+            a,
+        ]
     }
 
     /// Scale sRGB channels by `factor` (clamped to `[0.0, 1.0]`), preserving alpha, matching CSS

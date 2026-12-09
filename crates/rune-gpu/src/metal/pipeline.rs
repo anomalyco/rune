@@ -209,11 +209,31 @@ pub(super) fn create(shared: &Arc<Shared>, desc: &wgpu::RenderPipelineDescriptor
     let label = desc.label.unwrap_or("pipeline");
     // A layout derived from the shaders can fail like the pipeline: both go to the error scope.
     let layout = match desc.layout {
-        Some(layout) => Ok(layout.as_custom::<PipelineLayout>().expect("a Metal pipeline layout").raw.clone()),
+        Some(layout) => match layout.as_custom::<PipelineLayout>() {
+            Some(pl) if pl.raw.invalid => {
+                return RenderPipeline {
+                    shared: shared.clone(),
+                    raw: Arc::new(PipelineRaw {
+                        state: None,
+                        depth_stencil: None,
+                        layout: PipelineLayout::empty(),
+                        primitive: topology(desc.primitive.topology).1,
+                        cull: MTLCullMode::None,
+                        winding: MTLWinding::CounterClockwise,
+                        fill: MTLTriangleFillMode::Fill,
+                        depth_clip: MTLDepthClipMode::Clip,
+                        sized: [Vec::new(), Vec::new()],
+                        _live: None,
+                    }),
+                };
+            }
+            Some(pl) => Ok(pl.raw.clone()),
+            None => Err("pipeline layout does not belong to Rune's Metal backend".into()),
+        },
         None => {
             let vertex = Use { module: desc.vertex.module, entry: desc.vertex.entry_point, kind: naga::ShaderStage::Vertex };
             let fragment = desc.fragment.as_ref().map(|f| Use { module: f.module, entry: f.entry_point, kind: naga::ShaderStage::Fragment });
-            derive::layout(&[Some(vertex), fragment].into_iter().flatten().collect::<Vec<_>>())
+            derive::layout(&[Some(vertex), fragment].into_iter().flatten().collect::<Vec<_>>(), shared.device_features)
         }
     };
     let (class, primitive) = topology(desc.primitive.topology);

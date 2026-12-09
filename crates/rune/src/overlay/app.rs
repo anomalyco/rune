@@ -446,7 +446,7 @@ fn build_parts<T: 'static>(
     }
     let ConfiguredOverlay {
         spec, options, on_key, on_created, on_availability, poll, compositor, setup, mut runtime, font_smoothing,
-        wheel_glide, wheel_curve, wheel_line, trackpad_momentum, in_window_popup_menus, macos_level, macos_color_space, window_backdrop, frame_latency, wide_color, vsync, keyboard_dispatch, pointer_dispatch,
+        wheel_glide, wheel_curve, wheel_line, trackpad_momentum, in_window_popup_menus, macos_level, macos_color_space, window_backdrop, frame_latency, wide_color, wide_color_blend, vsync, keyboard_dispatch, pointer_dispatch,
         on_materials, animate_reveal, release_after, renderer, sizing, min_size, max_size,
         outside_namespace, outside_all_outputs, outside_layer, outside_hole_frame, on_outside_press, wayland_layer, wayland_surface,
     } = configured;
@@ -503,6 +503,7 @@ fn build_parts<T: 'static>(
     );
     core.frame_latency = frame_latency;
     core.wide_color = wide_color;
+    core.wide_color_blend = wide_color_blend;
     core.vsync = vsync;
     core.keyboard_dispatch = keyboard_dispatch;
     core.pointer_dispatch = pointer_dispatch;

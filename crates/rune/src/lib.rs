@@ -162,6 +162,9 @@ pub use edit::Modifier;
 pub use edit::Mods;
 pub use edit::ParagraphInfo;
 pub use edit::RichStyle;
+pub use edit::SecretInput;
+pub use edit::SecretString;
+pub use edit::SecretVisibility;
 pub use edit::TextEdit;
 pub use el::{
     A11yActionHandler, AcceptsDragHandler, AcceptsPayloadHandler, ActionHandler, AnyPressHandler, BoolHandler, ButtonHandler, DragEndHandler, DragHandler, DragPayloadHandler, DragPreviewHandler, DropFileHandlesHandler,
@@ -251,6 +254,9 @@ pub use el::positioned_text;
 pub use el::rich;
 pub use el::row;
 pub use el::rule;
+pub use el::secret_edit_access;
+pub use el::secret_edit_access_opt;
+pub use el::secret_input;
 pub use el::spacer;
 pub use el::text;
 pub use el::text_input;
@@ -738,7 +744,7 @@ pub use window::CpuFirst;
 pub use window::KeyboardDispatch;
 pub use window::PointerDispatch;
 pub use window::ResizeSync;
-pub use window::WindowBackdrop;
+pub use window::{WideColorBlend, WindowBackdrop};
 pub use window::WindowHandle;
 pub use window::display_queue::DisplayQueueWatch;
 pub use window::display_queue::watch_display_queue;

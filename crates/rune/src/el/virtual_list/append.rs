@@ -12,9 +12,9 @@ impl VirtualList {
         path: &str,
         count: usize,
         commit: u64,
-        offset: Option<f32>,
+        offset: Option<f64>,
         mut key_at: impl FnMut(usize) -> std::borrow::Cow<'a, str>,
-    ) -> Option<Option<(String, f32)>> {
+    ) -> Option<Option<(String, f64)>> {
         if self.keys.is_empty() || count <= self.keys.len() {
             return None;
         }
@@ -72,13 +72,14 @@ impl VirtualList {
         &mut self,
         new: Vec<String>,
         commit: u64,
-        offset: Option<f32>,
-    ) -> Option<Option<(String, f32)>> {
+        offset: Option<f64>,
+    ) -> Option<Option<(String, f64)>> {
+        let vp = f64::from(self.viewport);
         if new.is_empty() {
             return Some(
                 offset
                     .and_then(|o| self.first_visible(o, |_| true))
-                    .filter(|(_, top)| offset.is_some_and(|o| *top < o + self.viewport)),
+                    .filter(|(_, top)| offset.is_some_and(|o| *top < o + vp)),
             );
         }
         if new.len() == 1 {
@@ -95,7 +96,7 @@ impl VirtualList {
         }
         let anchor = offset
             .and_then(|o| self.first_visible(o, |_| true))
-            .filter(|(_, top)| offset.is_some_and(|o| *top < o + self.viewport));
+            .filter(|(_, top)| offset.is_some_and(|o| *top < o + vp));
         let held = offset.is_none_or(|o| anchor.is_some() || self.any_visible_in_viewport(o, |_| true));
         let prev_len = self.keys.len();
         let prev_rows = self.row_heights.len();
@@ -124,8 +125,9 @@ impl VirtualList {
             let mut sums = self.sums.borrow_mut();
             sums.reserve(added_rows);
             let mut y = sums.last().copied().unwrap_or(0.0);
+            let step = f64::from(self.estimate) + f64::from(self.gap);
             for _ in 0..added_rows {
-                y += self.estimate + self.gap;
+                y += step;
                 sums.push(y);
             }
         } else {
@@ -183,17 +185,22 @@ impl VirtualList {
     /// The list's own scroll offset, and whether its window is pinned to its end, for its
     /// viewport scrolled to `scroll` (`pinned`: the viewport holds its end). A nested list
     /// is never pinned itself: it stands where the viewport's end leaves it.
-    pub fn at(&self, scroll: f32, pinned: bool) -> (f32, bool) {
+    pub fn at(&self, scroll: f64, pinned: bool) -> (f64, bool) {
+        let top = f64::from(self.top);
         if !self.nested {
-            return ((scroll - self.top).max(0.0), pinned);
+            return ((scroll - top).max(0.0), pinned);
         }
-        let offset = if pinned { self.extent() + self.tail - self.viewport } else { scroll - self.top };
+        let offset = if pinned {
+            self.extent() + f64::from(self.tail) - f64::from(self.viewport)
+        } else {
+            scroll - top
+        };
         (offset.max(0.0), false)
     }
 
     /// [`VirtualList::at`], noting whether a nested list lies wholly above the viewport's top
     /// and so anchors nothing (`select`, `hold` and the commits that anchor the reader).
-    pub fn locate(&mut self, scroll: f32, pinned: bool) -> (f32, bool) {
+    pub fn locate(&mut self, scroll: f64, pinned: bool) -> (f64, bool) {
         let at = self.at(scroll, pinned);
         self.passed = self.nested && at.0 >= self.extent();
         at
@@ -203,6 +210,32 @@ impl VirtualList {
     /// ([`VirtualList::locate`]).
     pub fn passed(&self) -> bool {
         self.passed
+    }
+
+    /// Row `row`'s `(start, end)` bounds (including `pad_start`, excluding trailing gap) relative
+    /// to `viewport_origin` in list coordinates, subtracting the origin in `f64` before casting to
+    /// local `f32` paint/layout coordinates so sub-pixel and `1 pt` spans stay distinct past 2^24.
+    #[inline]
+    pub(crate) fn row_local_span(&self, row: usize, viewport_origin: f64) -> (f32, f32) {
+        let pad = f64::from(self.pad_start());
+        let start = (pad + self.prefix(row) - viewport_origin) as f32;
+        let end = (pad + self.row_end(row.saturating_add(1)) - viewport_origin) as f32;
+        (start, end)
+    }
+
+    /// Exact `f64` rounding residual lost when projecting `pad_start + before_f64` and
+    /// `pad_end + after_f64` to `f32` layout padding once cumulative offsets reach 2^24 pt
+    /// (`0.0` below 2^24 pt).
+    #[inline]
+    pub(crate) fn padding_rounding_residual(&self) -> f64 {
+        const F32_INT_LIMIT: f64 = 16_777_216.0;
+        let start_f64 = f64::from(self.pad_start()) + self.before_f64;
+        let end_f64 = f64::from(self.pad_end()) + self.after_f64;
+        if start_f64 < F32_INT_LIMIT && end_f64 < F32_INT_LIMIT {
+            return 0.0;
+        }
+        (start_f64 - f64::from(self.pad_start() + self.before))
+            + (end_f64 - f64::from(self.pad_end() + self.after))
     }
 
     /// First anchor-eligible visible item's raw key and viewport-relative offset
@@ -221,22 +254,22 @@ impl VirtualList {
         if !(limit > list_offset) {
             return None;
         }
-        let pad = self.pad_start();
-        let sums = self.sums();
-        let rows = self.row_count();
-        let first_row = sums[1..].partition_point(|&s| f64::from(pad + (s - self.gap)) <= list_offset);
-        let cols = self.grid_cols.max(1);
-        for r in (first_row..rows).take_while(|&r| f64::from(pad + sums[r]) < limit) {
-            let lo = r * cols;
-            let hi = (lo + cols).min(self.keys.len());
-            if let Some(i) = (lo..hi).find(|&i| !self.is_row_no_anchor(i)) {
-                let row_start = pad + sums[r];
-                let rel = (top + f64::from(row_start) - scroll_offset) as f32;
-                if rel < self.viewport {
-                    return Some((self.keys[i].clone(), rel));
-                }
-            }
-        }
-        None
+        let (pad, gap) = (f64::from(self.pad_start()), f64::from(self.gap));
+        let found = {
+            let sums = self.sums();
+            let rows = self.row_count();
+            let first_row = sums[1..].partition_point(|&s| pad + (s - gap) <= list_offset);
+            let cols = self.grid_cols.max(1);
+            (first_row..rows)
+                .take_while(|&r| pad + sums[r] < limit)
+                .find_map(|r| {
+                    let lo = r * cols;
+                    let hi = (lo + cols).min(self.keys.len());
+                    (lo..hi).find(|&i| !self.is_row_no_anchor(i)).map(|i| (r, i))
+                })
+        };
+        let (r, i) = found?;
+        let (rel, _) = self.row_local_span(r, scroll_offset - top);
+        (rel < self.viewport).then(|| (self.keys[i].clone(), rel))
     }
 }

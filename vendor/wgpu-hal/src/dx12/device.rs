@@ -135,8 +135,11 @@ impl super::Device {
         let capacity_views = limits.max_non_sampler_bindings as u64;
 
         let drain = Arc::new(super::DrainTracker::new(&adapter, &raw));
+        // SAFETY: querying static adapter description on a live DXGI adapter.
+        let vendor_id = unsafe { adapter.GetDesc1() }.map_or(0, |desc| desc.VendorId);
         let shared = super::DeviceShared {
             adapter,
+            vendor_id,
             zero_buffer,
             cmd_signatures: super::LazyCommandSignatures {
                 mesh: features
@@ -998,11 +1001,12 @@ impl crate::Device for super::Device {
             temp_rtv_handles: Vec::new(),
             intermediate_copy_bufs: Vec::new(),
             null_rtv_handle: self.null_rtv_handle,
-            list: None,
-            list2: None,
+            encoding: super::command::EncodingState::Idle,
+            deferred_open: None,
             free_lists: Vec::new(),
+            free_barrier_batches: Vec::new(),
             allocator_label: desc.label.map(ToOwned::to_owned),
-            allocator_trim: super::command::AllocatorTrimState::default(),
+            allocator_trim: super::command::AllocatorTrimState::for_vendor(self.shared.vendor_id),
             current_submission: super::command::SubmissionStats::default(),
             pass: super::PassState::new(),
             temp: super::Temp::default(),

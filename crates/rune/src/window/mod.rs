@@ -150,12 +150,15 @@ pub(crate) use state::hold as frame_hold;
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) use state::{FrameHoldEffect, FrameHoldEvent, FrameHoldState, HoldFacts, Rest, RestEffect, RestEvent};
 pub(crate) use state::{Life, Minimize, MinimizeEvent, Sight};
+pub use surface::WideColorBlend;
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) use surface::{
     Backoff, BackoffEffect, BackoffEvent, ConfigureError, HiddenPace, acquire_checked, blend_target, configure,
-    frame_latency, is_wide_color_config, reblend_core, poll_timer_deadline_core, surface_generation,
-    timer_deadline_core, timer_wants_frame_core,
+    effective_srgb_blend_for_config, frame_latency, is_wide_color_config, reblend_core, poll_timer_deadline_core,
+    surface_generation, timer_deadline_core, timer_wants_frame_core,
 };
+#[cfg(target_os = "macos")]
+pub(crate) use surface::wide_color_space_of;
 #[cfg(not(target_arch = "wasm32"))]
 #[cfg_attr(any(target_os = "macos", target_os = "ios", target_os = "android"), allow(unused_imports))]
 pub(crate) use surface::{pacing_for_present_mode, poll_pace};
@@ -163,8 +166,10 @@ pub(crate) use surface::{pacing_for_present_mode, poll_pace};
 pub(crate) use surface::frame_cap;
 #[cfg(target_os = "android")]
 pub(crate) use surface::surface_config;
-#[cfg(any(target_vendor = "apple", target_os = "android", desktop_embed))]
+#[cfg(all(test, target_os = "macos"))]
 pub(crate) use surface::surface_config_with;
+#[cfg(any(target_vendor = "apple", target_os = "android", desktop_embed))]
+pub(crate) use surface::surface_config_with_blend;
 pub(crate) use surface::{Missed, Presented, TIMER_FRAME, rebuild_renderer_core};
 #[cfg_attr(not(any(test, target_os = "windows", target_os = "linux", target_arch = "wasm32")), allow(unused_imports))]
 pub(crate) use surface::cpu_takes_atlases_back;

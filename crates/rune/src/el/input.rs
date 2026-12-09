@@ -357,14 +357,15 @@ pub fn text_input(edit: &TextEdit, style: TextStyle) -> El {
     let mut edit = edit.clone();
     edit.set_single_line(false);
     edit.sync_invariants();
-    let (content, _) = edit.display();
-    let mut e = text(content).font(style);
+    let direct = edit.is_direct_display();
+    let mut e = text(if direct { String::new() } else { edit.display().0 }).font(style);
     e.role = RoleTag::TEXTBOX;
     e.cold_mut().a11y.secure = edit.is_secure();
     if let Some(t) = &mut e.text {
         t.wrap = true;
         t.set_wrap_anywhere(edit.is_secure());
         t.redacted = edit.is_secure();
+        t.set_input_plain_content(direct);
         if edit.is_byte_order() {
             t.set_dir(TextDir::ByteOrder);
         }
@@ -543,7 +544,7 @@ impl El {
             input.edit.set_revealed(revealed);
             input.revealed_override = Some(revealed);
             if let Some(text) = &mut self.text {
-                text.replace_content(input.edit.display().0);
+                text.sync_input_content(&input.edit);
             }
             self.sync_input_pills();
             self.sync_input_rich();

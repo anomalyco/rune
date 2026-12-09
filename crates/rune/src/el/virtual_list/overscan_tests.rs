@@ -105,7 +105,7 @@ fn zero_overscan_with_gap_never_oscillates_or_reports_uncovered() {
 
     // Probe offsets landing inside rows, on boundaries, and squarely inside gaps.
     for step in 0..80 {
-        let offset = 1000.0 + step as f32 * 1.5;
+        let offset = 1000.0 + step as f64 * 1.5;
         v.select(offset, false, None);
         assert!(!v.needs_window(offset, false), "must not re-trigger at offset {offset}");
         assert!(!v.viewport_uncovered(offset, false), "must not report uncovered at offset {offset}");
@@ -173,8 +173,8 @@ fn viewport_uncovered_handles_pinned_gaps_padding_and_empty_ranges() {
     vf.set_keys((0..20).map(|i| format!("r{i}")).collect(), 0, None);
     vf.set_overscan(clamp_virtual_overscan(0.0, 0.0));
     for i in 1..10 {
-        let edge = vf.pad_top + vf.row_end(i);
-        for offset in [f32::from_bits(edge.to_bits() - 1), edge, f32::from_bits(edge.to_bits() + 1)] {
+        let edge = f64::from(vf.pad_top) + vf.row_end(i);
+        for offset in [f64::from_bits(edge.to_bits() - 1), edge, f64::from_bits(edge.to_bits() + 1)] {
             vf.select(offset, false, None);
             assert!(!vf.viewport_uncovered(offset, false), "ULP boundary at row {i}, offset {offset}");
             assert!(!vf.needs_window(offset, false), "needs_window ULP boundary at row {i}, offset {offset}");

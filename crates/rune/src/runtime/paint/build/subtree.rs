@@ -2,22 +2,12 @@
 //! a translated, standalone `Instance` stream at `(0, 0)` without disturbing the live frame.
 
 use super::*;
+use crate::render::SubtreeCapture;
 
 /// Maximum width or height (device pixels) of a single isolated subtree capture.
 pub(crate) const MAX_CAPTURE_DIM: u32 = 16_384;
 /// Maximum raw RGBA byte budget (256 MiB, e.g. 8K) of a single isolated subtree capture.
 pub(crate) const MAX_CAPTURE_BYTES: u64 = 256 * 1024 * 1024;
-
-/// Isolated paint stream for a single keyed element subtree, translated so its top-left sits at
-/// `(0, 0)` in a `size` (device pixels) transparent target.
-pub(crate) struct SubtreeCapture {
-    pub(crate) instances: Vec<Instance>,
-    pub(crate) size: (u32, u32),
-    pub(crate) srgb_blend: bool,
-    pub(crate) fade_stops: [f32; 2],
-    pub(crate) font_smoothing: crate::text::FontSmoothing,
-    pub(crate) has_surfaces: bool,
-}
 
 /// Marks every node in `nodes` belonging to the subtree rooted at `root_idx` (including `root_idx`
 /// itself) in O(N) time, regardless of whether exiting children sit after their parent.
@@ -98,6 +88,29 @@ pub(super) fn isolated_root_inh(core: &RuntimeCore, root_idx: usize) -> (Inh, In
     (pinh, pcold)
 }
 
+/// Translates isolated `El::shader` and `El::mask_linear` records by `(dx, dy)` device pixels
+/// and refreshes each opening `Kind::Layer` marker's packed `state_hash` in `uv`.
+pub(super) fn translate_layer_draws(
+    instances: &mut [crate::render::Instance],
+    element_shaders: &mut [crate::render::ElementShaderDraw],
+    layer_masks: &mut [crate::render::LayerMaskDraw],
+    dx: f32,
+    dy: f32,
+) {
+    for shader in element_shaders {
+        shader.translate(dx, dy);
+        if let Some(inst) = instances.get_mut(shader.layer_instance as usize) {
+            inst.uv = crate::render::pack_u64_f32(shader.state_hash);
+        }
+    }
+    for mask in layer_masks {
+        mask.translate(dx, dy);
+        if let Some(inst) = instances.get_mut(mask.layer_instance as usize) {
+            inst.uv = crate::render::pack_u64_f32(mask.state_hash);
+        }
+    }
+}
+
 impl RuntimeCore {
     /// Extracts an isolated, origin-translated `SubtreeCapture` for the live mounted element
     /// matching `key` without disturbing the live frame's instances, hit regions, caches, or
@@ -124,18 +137,25 @@ impl RuntimeCore {
         let saved_track_marks = std::mem::replace(&mut self.track_marks, false);
         let saved_nodes: Vec<_> = order.iter().map(|&idx| (idx, self.paint.inh_scratch[idx], self.paint.drawn[idx], self.paint.drawn_scale[idx], self.paint.seen[idx])).collect();
 
-        // Every emissive output and per-node scratch vector is restored when the guard drops at the
-        // end of this statement. The captured instances are swapped out of the live frame below, so
-        // their element shaders, compositor markers, shader-clock wake and icon aprons come back
-        // with the live frame's own.
+        // Restore all live-frame emissive outputs and per-node scratch on guard drop, splitting off
+        // the isolated walk's shader and mask records into `SubtreeCapture` before truncation.
         let off_mode = if self.paint.passive_shape_mode == crate::el::PassiveShapeMode::Hold {
             crate::el::PassiveShapeMode::Hold
         } else {
             crate::el::PassiveShapeMode::Peek
         };
-        let result = RuntimeCore::with_passive_shape_mode_in(self, |rt| rt, off_mode, |rt| {
-            rt.carry_paint(false).paint_isolated_subtree(key, root_idx, &order, root_pinh, root_pcold)
-        });
+        let (result, mut element_shaders, mut layer_masks) =
+            RuntimeCore::with_passive_shape_mode_in(self, |rt| rt, off_mode, |rt| {
+                let (shader_base, mask_base) = (rt.paint.element_shaders.len(), rt.paint.layer_masks.len());
+                let mut carry = rt.carry_paint(false);
+                let res = carry.paint_isolated_subtree(key, root_idx, &order, root_pinh, root_pcold);
+                let (shaders, masks) = if res.is_ok() {
+                    (carry.paint.element_shaders.split_off(shader_base), carry.paint.layer_masks.split_off(mask_base))
+                } else {
+                    (Vec::new(), Vec::new())
+                };
+                (res, shaders, masks)
+            });
 
         let captured_instances = std::mem::replace(&mut self.instances, saved_instances);
         let has_surfaces = !self.surfaces.is_empty();
@@ -148,8 +168,11 @@ impl RuntimeCore {
 
         let (origin_px, size) = result?;
         let mut instances = captured_instances;
-        for inst in &mut instances {
-            inst.translate(-origin_px[0], -origin_px[1]);
+        if origin_px != [0.0, 0.0] {
+            for inst in &mut instances {
+                inst.translate(-origin_px[0], -origin_px[1]);
+            }
+            translate_layer_draws(&mut instances, &mut element_shaders, &mut layer_masks, -origin_px[0], -origin_px[1]);
         }
 
         Ok(SubtreeCapture {
@@ -159,6 +182,8 @@ impl RuntimeCore {
             fade_stops: self.fade_stops(),
             font_smoothing: self.text.font_smoothing(),
             has_surfaces,
+            element_shaders,
+            layer_masks,
         })
     }
 

@@ -219,7 +219,7 @@ impl RuntimeCore {
         };
         let can_select_all = !inp.edit.text.is_empty();
         if a == b {
-            let byte = caret_index(&inp.edit, &spec.content);
+            let byte = caret_index(&inp.edit, spec.display_str(Some(inp)));
             let start = anchor_at(byte, inp.edit.affinity);
             let content_rect = if start.visible {
                 [start.x, start.top, start.x, start.bottom]
@@ -342,7 +342,7 @@ impl RuntimeCore {
         let flow = laid.view();
         let s = self.env.scale;
         let [ox, oy] = links::origin(n, spec, flow, rect, s, z);
-        let clamped = byte.min(spec.content.len());
+        let clamped = byte.min(spec.display_str(n.input.as_deref()).len());
         let drawn_byte = n.elided.map_or(clamped, |e| e.range(clamped, clamped).0);
         let bb = flow.caret(drawn_byte, affinity, 0.0);
         let x = ox + (bb.x0 as f32 / s) * z;
@@ -375,7 +375,7 @@ impl RuntimeCore {
         }
         let Some(laid) = n.text_layout.as_ref() else { return };
         let flow = laid.view();
-        let len = spec.content.len();
+        let len = spec.display_str(n.input.as_deref()).len();
         let (a, b) = (a.min(len), b.min(len));
         if a >= b { return; }
         let (a, b) = n.elided.map_or((a, b), |e| e.range(a, b));

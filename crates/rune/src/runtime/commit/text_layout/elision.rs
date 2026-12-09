@@ -233,11 +233,11 @@ fn spec_middle_options(spec: &TextSpec) -> Option<&crate::text::MiddleTruncate> 
         .flatten()
 }
 
-fn spec_elide_keys(spec: &TextSpec, scale: f32, mode: u8, param: usize, max_w: f32, align: parley::Alignment) -> Option<(u64, u64)> {
+fn spec_elide_keys(spec: &TextSpec, content: &str, scale: f32, mode: u8, param: usize, max_w: f32, align: parley::Alignment) -> Option<(u64, u64)> {
     if spec.redacted || spec.cold.live.is_some() {
         return None;
     }
-    let shape = spec.shape_key(scale).unwrap_or_else(|| spec.fresh_shape_key(scale));
+    let shape = spec.shape_key_for(content, scale).unwrap_or_else(|| spec.fresh_shape_key_for(content, scale));
     let blocks = spec.cold.blocks.iter().any(|&b| b != crate::edit::Block::Paragraph).then_some(spec.cold.blocks.as_slice());
     let mut key = crate::text::elide_key(shape, mode, param, max_w, align, blocks);
     if spec.cold.text_indent != 0.0 {
@@ -274,9 +274,9 @@ struct CutScratch {
 }
 
 impl CutScratch {
-    fn new(spec: &TextSpec, ellipsis_len: usize) -> Self {
+    fn new(spec: &TextSpec, content_len: usize, ellipsis_len: usize) -> Self {
         Self {
-            text: if spec.redacted { String::new() } else { String::with_capacity(spec.content.len() + ellipsis_len) },
+            text: if spec.redacted { String::new() } else { String::with_capacity(content_len + ellipsis_len) },
             spans: Vec::new(),
             pills: Vec::new(),
             span_boxes: Vec::new(),
@@ -298,7 +298,7 @@ impl CutScratch {
         max_w: Option<f32>,
         align: parley::Alignment,
     ) -> Rc<Layout<Ink>> {
-        let content = spec.content.as_str();
+        let content = input.content;
         e.spans_into(&spec.spans, &mut self.spans);
         if spec.redacted {
             let s = zeroize::Zeroizing::new([&content[..e.head], ellipsis, &content[e.tail..]].concat());
@@ -398,24 +398,23 @@ where
 /// fixed tail) in a non-zero box, the first grapheme is clipped rather than replaced by an
 /// ellipsis (CSS Overflow 3 / Blink), returning `None` for a single-grapheme string so the caller
 /// keeps and clips it as-is.
-pub(in crate::runtime) fn truncated(text: &mut TextSystem, spec: &TextSpec, scale: f32, max_w: f32) -> Option<(Rc<Layout<Ink>>, Elision)> {
+pub(in crate::runtime) fn truncated(text: &mut TextSystem, spec: &TextSpec, content: &str, scale: f32, max_w: f32) -> Option<(Rc<Layout<Ink>>, Elision)> {
     let mt = spec_middle_options(spec);
     let ellipsis = mt.map_or(Elision::ELLIPSIS, crate::text::MiddleTruncate::ellipsis_str);
     let ellipsis_len = ellipsis.len();
     let tail_graphemes = mt.and_then(|m| m.tail_graphemes);
-    let keys = spec_elide_keys(spec, scale, 0, spec.elide() as usize, max_w, parley::Alignment::Start);
+    let keys = spec_elide_keys(spec, content, scale, 0, spec.elide() as usize, max_w, parley::Alignment::Start);
     if let Some((_, key)) = keys
         && let Some(hit) = text.get_elision(key)
     {
         return Some((hit.layout, Elision::new(hit.head, hit.tail, ellipsis_len)));
     }
-    let content = spec.content.as_str();
     let pills = spec.cold.pills.as_slice();
     let bounds = cut_bounds(content, 0, content.len(), pills);
     let n = bounds.len() - 1;
     let blank = |g: usize| !has_pill_overlap(pills, bounds[g], bounds[g + 1]) && content[bounds[g]..bounds[g + 1]].chars().all(char::is_whitespace);
-    let mut scratch = CutScratch::new(spec, ellipsis_len);
-    let input = spec.as_text_input(scale, false);
+    let mut scratch = CutScratch::new(spec, content.len(), ellipsis_len);
+    let input = spec.as_text_input_for(content, scale, false);
     let mut make = |text: &mut TextSystem, e: Elision| scratch.layout(text, spec, &input, e, ellipsis, scale, None, parley::Alignment::Start);
     let (layout, e) = if spec.elide() == crate::el::Elide::End || tail_graphemes == Some(0) {
         end_truncated(text, content, &bounds, &blank, ellipsis_len, max_w, &mut make)?
@@ -569,7 +568,7 @@ where
 /// graphemes as fit within `max_w`, a word that wraps or overflows included. None when `full`
 /// (the uncut layout) already fits. Whitespace and line breaks beside the ellipsis are dropped
 /// (except an explicit tail preserved by `El::elide_middle_with`).
-pub(in crate::runtime) fn clamped(text: &mut TextSystem, spec: &TextSpec, scale: f32, max_w: f32, full: &Layout<Ink>) -> Option<(Rc<Layout<Ink>>, Elision)> {
+pub(in crate::runtime) fn clamped(text: &mut TextSystem, spec: &TextSpec, content: &str, scale: f32, max_w: f32, full: &Layout<Ink>) -> Option<(Rc<Layout<Ink>>, Elision)> {
     let lines = spec.max_lines as usize;
     let mt = spec_middle_options(spec);
     let ellipsis = mt.map_or(Elision::ELLIPSIS, crate::text::MiddleTruncate::ellipsis_str);
@@ -586,16 +585,15 @@ pub(in crate::runtime) fn clamped(text: &mut TextSystem, spec: &TextSpec, scale:
         return None;
     }
     let align = line_alignment(spec);
-    let keys = spec_elide_keys(spec, scale, 1 + spec.elide() as u8, lines, max_w, align);
+    let keys = spec_elide_keys(spec, content, scale, 1 + spec.elide() as u8, lines, max_w, align);
     if let Some((_, key)) = keys
         && let Some(hit) = text.get_elision(key)
     {
         return Some((hit.layout, Elision::new(hit.head, hit.tail, ellipsis_len)));
     }
-    let content = spec.content.as_str();
     let pills = spec.cold.pills.as_slice();
-    let mut scratch = CutScratch::new(spec, ellipsis_len);
-    let input = spec.as_text_input(scale, false);
+    let mut scratch = CutScratch::new(spec, content.len(), ellipsis_len);
+    let input = spec.as_text_input_for(content, scale, false);
     let mut make = |text: &mut TextSystem, e: Elision| scratch.layout(text, spec, &input, e, ellipsis, scale, Some(max_w), align);
     let (layout, e) = if end_mode {
         clamp_end(text, content, pills, full, lines, max_w, ellipsis_len, &mut make)?

@@ -95,10 +95,10 @@ fn list_path<S>(rt: &Runtime<S>) -> String {
 }
 
 /// The list's offset within its viewport, and whether the viewport is pinned to its end.
-fn offset<S>(rt: &Runtime<S>, path: &str) -> (f32, bool) {
+fn offset<S>(rt: &Runtime<S>, path: &str) -> (f64, bool) {
     let v = &rt.commit.virtuals[path];
     let s = rt.tree.path_ids.get(&v.scroll_path).and_then(|id| rt.scroll.scrolls.get(id));
-    s.map_or((0.0, false), |s| ((s.offset as f32 - v.top).max(0.0), s.pinned()))
+    s.map_or((0.0, false), |s| ((s.offset - f64::from(v.top)).max(0.0), s.pinned()))
 }
 
 #[test]

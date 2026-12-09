@@ -1,13 +1,17 @@
-//! ⌘⇧K as a side panel down the window's right edge: it slides in on [`Knobs::slide`] and pushes the
-//! page over, its left edge drags to resize it, and its groups are listed in one scroll (see
+//! ⌃⌥⌘K as a side panel down the window's right edge: it slides in on [`Knobs::slide`] and pushes
+//! the page over, its left edge drags to resize it, and its groups are listed in one scroll (see
 //! [`crate::tree`] for what's listed and folded, [`crate::side_list`] for how). The group last
 //! used is the panel's: its name heads the panel, over its presets, and Random and Reset act
 //! on it. Under the list, a line says what the hovered or keyboard's knob does.
 
 use std::collections::BTreeSet;
 
-use rune::{Cursor, Drag, El, Phase, ScrollSpec, Spring, SpringPair, TextStyle, Transition, Tx, col, edit_access, el, row, spacer, text, text_input};
+use rune::{
+    Cursor, Curve, Drag, El, Phase, ScrollSpec, Spring, SpringPair, TextStyle, Transition, Tx, col,
+    edit_access, el, row, spacer, text, text_input,
+};
 
+use crate::menu::{Host, overlays};
 use crate::rows::{Ctx, LABEL, PAD, VALUE, presets};
 use crate::side_list::{list, tabs};
 use crate::tree::{Did, Node, Plan, plan};
@@ -42,9 +46,14 @@ pub fn side<S: 'static>(page: El, k: &Knobs, groups: &'static [Group], st: Style
     // Shut, the panel isn't built: it was a few hundred elements every commit of every app.
     // Its removal holds it through the slide out.
     let slide = k.slide();
-    let panel = k.open.then(|| {
+    let open_plan = k.open.then(|| plan(k, groups, seen(k, groups)));
+    let menus = match &open_plan {
+        Some(p) => overlays(k, groups, st, lens, Host::Side(p)),
+        None => Vec::new(),
+    };
+    let panel = open_plan.map(|plan| {
         let out = Transition::identity().springs(SpringPair::new(slide, Spring::new(slide.duration * 1.4, 0.0)));
-        panel(k, groups, st, lens, w).transition(out)
+        panel(k, groups, st, lens, w, plan).transition(out)
     });
     let edge = el()
         .key("knobs-edge")
@@ -68,11 +77,25 @@ pub fn side<S: 'static>(page: El, k: &Knobs, groups: &'static [Group], st: Style
             }
         })
         .on_double_press(move |s: &mut S| lens(s).width = 0.0);
-    let mut bx = el().key("knobs-side").w(if k.open { w } else { 0.0 }).h_full().clip_soft(0.0).motion(slide).children(panel);
+    let mut bx = el()
+        .key("knobs-side")
+        .w(if k.open { w } else { 0.0 })
+        .h_full()
+        .clip_soft(0.0)
+        .hover_motion_within(Curve::Instant, Curve::Instant)
+        .motion(slide)
+        .children(panel);
     if k.open {
         bx = bx.child(edge);
     }
-    row().key("knobs-frame").w_full().h_full().min_h(0.0).child(host).child(bx)
+    row()
+        .key("knobs-frame")
+        .w_full()
+        .h_full()
+        .min_h(0.0)
+        .child(host)
+        .child(bx)
+        .children(menus)
 }
 
 /// The groups whose part of the window shows now: their region is laid out and overlaps the
@@ -87,14 +110,13 @@ fn seen(k: &Knobs, groups: &[Group]) -> BTreeSet<usize> {
     (0..groups.len()).filter(|&g| !groups[g].region.is_empty() && rune::memo::window_layout_with(groups[g].region, overlaps) == Some(true)).collect()
 }
 
-fn panel<S: 'static>(k: &Knobs, groups: &'static [Group], st: Style, lens: fn(&mut S) -> &mut Knobs, w: f32) -> El {
+fn panel<S: 'static>(k: &Knobs, groups: &'static [Group], st: Style, lens: fn(&mut S) -> &mut Knobs, w: f32, plan: Plan) -> El {
     let g = k.current(groups);
     let title = match g {
         Some(g) => g.name,
         None => "Pick a part",
     };
     let cx = Ctx { k, st, lens, w: w - 2.0 * INSET };
-    let plan = plan(k, groups, seen(k, groups));
     let mut top = col().key("knobs-top").w_full().px(INSET).pt(INSET).pb(8.0).gap(PAD).child(head(k, groups, st, lens, g, title, true).pl(PAD));
     top = match g {
         Some(g) => top.child(presets(cx, &g)),
@@ -119,6 +141,10 @@ fn panel<S: 'static>(k: &Knobs, groups: &'static [Group], st: Style, lens: fn(&m
             let k = lens(s);
             if !k.open {
                 return false;
+            }
+            k.prune_menu(groups, false, Some(&keys));
+            if k.menu_open() {
+                return k.handle_menu_key(groups, ev, tx);
             }
             let did = k.tree_key(groups, &keys, ev);
             took(k, did, groups, tx)

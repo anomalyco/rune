@@ -39,10 +39,10 @@ impl types::TreeState {
         &self,
         scrolls: &HashMap<NodeId, ScrollState>,
         v: &crate::el::virtual_list::VirtualList,
-    ) -> (f32, bool) {
+    ) -> (f64, bool) {
         self.id_of_path(&v.scroll_path).and_then(|id| scrolls.get(&id))
             .map_or((0.0, false), |s| {
-                if v.horizontal { v.at(s.x.offset as f32, false) } else { v.at(s.offset as f32, s.pinned()) }
+                if v.horizontal { v.at(s.x.offset, false) } else { v.at(s.offset, s.pinned()) }
             })
     }
 }

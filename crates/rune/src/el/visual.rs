@@ -6,7 +6,7 @@ use rune_motion::{Anim, Transition};
 
 use crate::cold::{Cold, Empty};
 use crate::color::Color;
-use crate::el::{Outline, RadialGradient, Shadow};
+use crate::el::{LinearMask, Outline, RadialGradient, Shadow};
 use crate::shape::Shape;
 use crate::text::Icon;
 
@@ -107,6 +107,9 @@ pub struct VisualCold {
     /// `El::clip_in_scroll`: clamps this element's rounded clip mask along the scrolling axes of
     /// its nearest scroll viewport ancestor.
     pub(crate) clip_in_scroll: bool,
+    /// `El::clip_fade_while_moving`: applies `clip`'s soft fade ramps only while a descendant in
+    /// this element's subtree animates `prop::OFFSET` or `prop::PRESENCE`.
+    pub(crate) clip_fade_while_moving: bool,
     /// Round holes through this element and its subtree (`El::cutout_circle`,
     /// `El::cutout_circles`): centre x and y from the element's top-left, and the radii clear
     /// within and whole from, in points.
@@ -268,6 +271,8 @@ pub struct VisualCold {
     pub(crate) slant: f32,
     /// Cold 2D affine subtree transform (`El::scale_xy`, `El::skew_xy`, `El::transform_matrix`).
     pub(crate) affine: Option<Box<SubtreeTransform>>,
+    /// Cold linear-gradient alpha mask over the subtree (`El::mask_linear`, `mask_fade_x`, `mask_fade_y`).
+    pub(crate) mask: Option<Box<LinearMask>>,
     /// App-defined tag a compositor reads per instance (`Runtime::marks`); 0 inherits the parent's.
     pub mark: u32,
     /// `El::mirror_in_rtl`: its icon flips left to right in a right-to-left element.
@@ -294,6 +299,7 @@ impl Empty for VisualCold {
         clip_radius: None,
         clip_corners: None,
         clip_in_scroll: false,
+        clip_fade_while_moving: false,
         cutouts: Vec::new(),
         icon: None,
         icon_inked: false,
@@ -369,6 +375,7 @@ impl Empty for VisualCold {
         rotate: 0.0,
         slant: 0.0,
         affine: None,
+        mask: None,
         mark: 0,
         mirror_rtl: false,
         paint_order: 0,

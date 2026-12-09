@@ -17,10 +17,22 @@ pub fn toolbar_height(k: &Kit) -> f32 {
 }
 /// Padding at the band's ends.
 const PAD: f32 = 12.0;
+const GAP: f32 = 8.0;
+const LEADING_MIN: f32 = 96.0;
+const TRAILING_FADE: f32 = 16.0;
+const RING_ROOM: f32 = 4.0;
+/// High shrink weight paired with `1.0` on the trailing slot: leading yields first down to
+/// `LEADING_MIN`, and once it freezes the trailing slot's unit factor keeps the unfrozen shrink
+/// sum at `1.0` so Flexbox absorbs the entire remaining overflow without running off the band.
+const LEADING_SHRINK: f32 = 16_384.0;
 
 /// A toolbar: `Toolbar::new().leading(..).title("..").trailing(..).build(&kit)`. The band is a
 /// window drag region (buttons in it keep their presses) and its centre slot sits in the
 /// middle of the band whatever the sides hold.
+///
+/// When the sides don't fit, a long leading title truncates down to 96 points (scaled by
+/// [`Kit::text_scale`]) and keeps that much; past it the trailing slot gives way: items in it
+/// that shrink do, and the rest clip at the leading slot's end under a linear fade.
 pub struct Toolbar {
     leading: Vec<El>,
     center: Option<El>,
@@ -71,7 +83,7 @@ impl Toolbar {
         let c = &k.c;
         let pl = self.pad.unwrap_or(PAD);
         let mut band =
-            row().key("toolbar").role("toolbar").w_full().h(toolbar_height(k)).pl(pl).pr(PAD).gap(8.0).center_y().window_drag();
+            row().key("toolbar").role("toolbar").w_full().h(toolbar_height(k)).pl(pl).pr(PAD).gap(GAP).center_y().window_drag();
         if let Some(t) = &self.title {
             band = band.label(t.clone());
         }
@@ -87,12 +99,38 @@ impl Toolbar {
                 row().key("center").pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0)).center().px(96.0).child(center),
             );
         }
+        let leading_min = if self.leading.is_empty() { 0.0 } else { k.text_size(LEADING_MIN) };
+        let trailing = if self.trailing.is_empty() {
+            row().key("trailing").gap(4.0).center_y()
+        } else {
+            let fade = k.text_size(TRAILING_FADE).max(2.0 * GAP);
+            row()
+                .key("trailing")
+                .gap(4.0)
+                .center_y()
+                .justify_end()
+                .self_stretch()
+                .shrink()
+                .min_w(0.0)
+                .pl(fade)
+                .ml(-2.0 * GAP)
+                .pr(RING_ROOM)
+                .mr(-RING_ROOM)
+                .clip_fade_linear(fade, 0.0, 0.0, 0.0)
+                .children(self.trailing)
+        };
         band = band
-            // The leading slot gives way first, so a long title truncates instead of pushing the
-            // trailing controls off the band.
-            .child(row().key("leading").gap(4.0).center_y().shrink().min_w(0.0).children(self.leading))
+            .child(
+                row()
+                    .key("leading")
+                    .gap(4.0)
+                    .center_y()
+                    .shrink_by(LEADING_SHRINK)
+                    .min_w(leading_min)
+                    .children(self.leading),
+            )
             .child(row().key("spacer").grow(1.0).a11y_hidden())
-            .child(row().key("trailing").gap(4.0).center_y().children(self.trailing));
+            .child(trailing);
         if let Some(m) = self.material {
             band = band.system_material(m).fill(c.bg_base);
         }
@@ -105,3 +143,7 @@ impl Default for Toolbar {
         Self::new()
     }
 }
+
+#[cfg(test)]
+#[path = "toolbar_tests.rs"]
+mod tests;

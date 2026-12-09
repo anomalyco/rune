@@ -18,9 +18,13 @@ use std::sync::{Arc, mpsc};
 use crate::Tx;
 use crate::runtime::Waker;
 
-pub(crate) use decode::{
-    bytes_per_pixel, crop_rect, decode_region_to_straight_linear, decode_region_to_straight_rgba,
-};
+pub(crate) use decode::{bytes_per_pixel, crop_rect};
+#[cfg(not(test))]
+use decode::{decode_region_to_straight_linear_with, decode_region_to_straight_rgba_with};
+#[cfg(test)]
+pub(crate) use decode::{decode_region_to_straight_linear_with, decode_region_to_straight_rgba_with};
+#[cfg(test)]
+use decode::{decode_region_to_straight_linear, decode_region_to_straight_rgba};
 
 /// Pixels read back from a rendered frame ([`Tx::capture_frame`], [`Tx::capture_frame_rect`]).
 #[derive(Clone, Debug, PartialEq)]
@@ -453,11 +457,12 @@ fn decode_region_for_kind(
     row_bytes: usize,
     region: [u32; 4],
     format: wgpu::TextureFormat,
+    srgb_blend: bool,
     scale: f32,
     kind: CaptureKind,
 ) -> Result<CapturedData, CaptureError> {
     match kind {
-        CaptureKind::Srgb8 => decode_region_to_straight_rgba(src, row_bytes, region, format).map(|rgba| {
+        CaptureKind::Srgb8 => decode_region_to_straight_rgba_with(src, row_bytes, region, format, srgb_blend).map(|rgba| {
             CapturedData::Srgb8(FramePixels {
                 width: region[2],
                 height: region[3],
@@ -466,7 +471,7 @@ fn decode_region_for_kind(
             })
         }),
         CaptureKind::LinearF32 => {
-            decode_region_to_straight_linear(src, row_bytes, region, format).map(|rgba| {
+            decode_region_to_straight_linear_with(src, row_bytes, region, format, srgb_blend).map(|rgba| {
                 CapturedData::LinearF32(LinearFramePixels {
                     width: region[2],
                     height: region[3],
@@ -493,7 +498,7 @@ pub(crate) fn capture_cpu_buffer(
 ) {
     for req in requests {
         let res = crop_rect(req.rect, scale, size).and_then(|region| {
-            decode_region_for_kind(bgra, stride, region, wgpu::TextureFormat::Bgra8Unorm, scale, req.kind)
+            decode_region_for_kind(bgra, stride, region, wgpu::TextureFormat::Bgra8Unorm, true, scale, req.kind)
         });
         emit(req.id, res);
     }
@@ -511,6 +516,7 @@ pub(crate) struct CaptureItem {
 pub(crate) struct GpuCaptureBatch {
     pub(crate) readback: rune_staging::Readback,
     pub(crate) format: wgpu::TextureFormat,
+    pub(crate) srgb_blend: bool,
     pub(crate) scale: f32,
     pub(crate) items: Vec<CaptureItem>,
 }
@@ -525,6 +531,7 @@ pub(crate) fn encode_gpu_captures(
     texture: &wgpu::Texture,
     can_copy: bool,
     format: wgpu::TextureFormat,
+    srgb_blend: bool,
     size: (u32, u32),
     scale: f32,
     requests: Vec<PendingCapture>,
@@ -575,7 +582,7 @@ pub(crate) fn encode_gpu_captures(
         .into_iter()
         .map(|(id, kind, [x, y, w, h])| CaptureItem { id, rel_rect: [x - bx0, y - by0, w, h], kind })
         .collect();
-    Some(GpuCaptureBatch { readback, format, scale, items })
+    Some(GpuCaptureBatch { readback, format, srgb_blend, scale, items })
 }
 
 impl GpuCaptureBatch {
@@ -602,6 +609,7 @@ impl GpuCaptureBatch {
                     padded_row,
                     item.rel_rect,
                     self.format,
+                    self.srgb_blend,
                     self.scale,
                     item.kind,
                 );

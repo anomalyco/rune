@@ -37,7 +37,7 @@ struct Entry {
     old_offset: f64,
     old_max: f64,
     proportion: f64,
-    predicted_anchor_delta: f32,
+    predicted_anchor_delta: f64,
     anchor_shifted: f64,
     last_measured_max: Option<f64>,
     phase: Phase,
@@ -89,13 +89,13 @@ pub(super) fn finish_measured(
                 }
             }
             let off = scrolls.get(&scroll_id).map_or(0.0, |st| {
-                if v.horizontal { st.x.offset as f32 } else { st.offset as f32 }
+                if v.horizontal { st.x.offset } else { st.offset }
             });
             let (off, pinned) = v.locate(off, held);
             v.viewport_uncovered(off, pinned)
         }
         AfterLayout::Applied => {
-            let off = scrolls.get(&scroll_id).map_or(0.0, |st| st.offset as f32);
+            let off = scrolls.get(&scroll_id).map_or(0.0, |st| st.offset);
             let (off, pinned) = v.locate(off, false);
             v.viewport_uncovered(off, pinned) || (!forced && v.needs_window(off, pinned))
         }
@@ -164,7 +164,7 @@ impl ResizeProportions {
         input: PredictInput<'_>,
         v: &mut VirtualList,
         scrolls: &mut HashMap<NodeId, ScrollState>,
-    ) -> Option<f32> {
+    ) -> Option<f64> {
         if self.entries.is_empty() || !input.committing || input.hold_windows {
             return None;
         }
@@ -253,12 +253,12 @@ impl ResizeProportions {
             } else {
                 0.0
             };
-            (f64::from(v.extent()) + old_extra - f64::from(v.viewport)).max(0.0)
+            (v.extent() + old_extra - f64::from(v.viewport)).max(0.0)
         };
         let target = scaled_offset(entry.old_max, entry.proportion, predicted_max);
         let st = scrolls.get_mut(&input.scroll_id)?;
         st.offset = target;
-        Some(target as f32)
+        Some(target)
     }
 
     /// After layout solves a pass inside `Measurement::measure_virtuals`: verifies the viewport's
@@ -323,7 +323,7 @@ impl ResizeProportions {
         if !resized {
             if entry.phase == Phase::Predicted {
                 if let Some(st) = scrolls.get_mut(&scroll.id) {
-                    st.offset = (entry.old_offset + f64::from(entry.predicted_anchor_delta)).max(0.0);
+                    st.offset = (entry.old_offset + entry.predicted_anchor_delta).max(0.0);
                 }
                 entry.phase = Phase::Disproved;
                 return AfterLayout::Retry;

@@ -295,6 +295,7 @@ impl OverlayCore {
             srgb_blend,
             frame_callback_paced,
             wide_color: self.wide_color,
+            wide_color_blend: self.wide_color_blend,
             vsync: self.vsync,
             frame_latency: crate::window::frame_latency(self.frame_latency),
             prewarm_effects: self.prewarm_effects,
@@ -483,12 +484,12 @@ impl OverlayCore {
         }
         let info = gpu.adapter.get_info();
         *crate::sync::lock_unpoisoned(&self.shared.surface) = Some(format!("{:?} on {} ({:?}), {:?}, {:?}", info.backend, info.name, info.device_type, config.alpha_mode, config.format));
-        let wide_active = crate::window::is_wide_color_config(&config);
-        if wide_active {
-            rt.set_srgb_blend(false);
+        let effective_srgb = crate::window::effective_srgb_blend_for_config(&config, srgb_blend);
+        if effective_srgb != rt.srgb_blend() {
+            rt.set_srgb_blend(effective_srgb);
         }
         #[cfg(target_os = "macos")]
-        crate::platform::macos::pin_contents_top_left(&surface, self.macos_color_space, wide_active);
+        crate::platform::macos::pin_contents_top_left(&surface, self.macos_color_space, crate::window::wide_color_space_of(&config));
         let target_format = crate::window::blend_target(config.format, rt.srgb_blend());
         crate::window::rebuild_renderer_core(&gpu.device, &mut renderer, target_format, rt);
         self.renderer = Some(renderer);

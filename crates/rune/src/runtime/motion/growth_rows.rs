@@ -173,7 +173,10 @@ impl RuntimeCore {
         self.place_joined_rows();
         if !self.motion.fold_headers.is_empty() {
             let lifted: Vec<NodeId> = self.paint.row_lifts().iter().map(|&(ri, _)| self.tree.nodes[ri].id).collect();
-            self.motion.fold_headers.retain(|id, _| lifted.contains(id));
+            self.motion.fold_headers.retain(|id, _| {
+                self.tree.node_index.contains_key(id)
+                    && (lifted.contains(id) || self.motion.grows.get(id).is_some_and(GrowTrack::has_lift))
+            });
         }
     }
 

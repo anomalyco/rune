@@ -119,14 +119,16 @@ pub(super) struct OuterKeepMeta<'a> {
 /// leaves every `VirtualList` untouched before `window_tree` expands and re-windows it.
 pub(super) struct NestedSnapshot {
     path: String,
-    raw_offset: f32,
+    raw_offset: f64,
     held: bool,
     range: std::ops::Range<usize>,
     before: f32,
     after: f32,
+    before_f64: f64,
+    after_f64: f64,
     pinned_header: Option<usize>,
-    anchor: Option<(String, f32)>,
-    anchor_offset: Option<f32>,
+    anchor: Option<(String, f64)>,
+    anchor_offset: Option<f64>,
 }
 
 impl NestedSnapshot {
@@ -134,6 +136,8 @@ impl NestedSnapshot {
         v.range = self.range;
         v.before = self.before;
         v.after = self.after;
+        v.before_f64 = self.before_f64;
+        v.after_f64 = self.after_f64;
         v.pinned_header = self.pinned_header;
         v.anchor = self.anchor;
         v.anchor_offset = self.anchor_offset;
@@ -270,6 +274,8 @@ pub(super) fn verify_nested_lists(
             range: v.range.clone(),
             before: v.before,
             after: v.after,
+            before_f64: v.before_f64,
+            after_f64: v.after_f64,
             pinned_header: v.pinned_header,
             anchor: v.anchor.take(),
             anchor_offset: v.anchor_offset,
@@ -299,7 +305,7 @@ fn precheck_nested(
     outer: &OuterKeepMeta<'_>,
     env: crate::el::virtual_list::VirtualParkEnv,
     tx: &super::Tx,
-) -> Option<(f32, bool)> {
+) -> Option<(f64, bool)> {
     if m.windowed.contains_key(inner_path) {
         return None;
     }
@@ -415,9 +421,9 @@ fn precheck_nested(
         && scroll_spec.stick_bottom
         && (tx.commit.pins_bottom() || (!kept_req && old_scroll.map_or(true, |s| s.pinned())));
     let raw_offset = if v.horizontal {
-        old_scroll.map_or(0.0, |s| s.x.offset as f32)
+        old_scroll.map_or(0.0, |s| s.x.offset)
     } else {
-        old_scroll.map_or(0.0, |s| s.offset as f32)
+        old_scroll.map_or(0.0, |s| s.offset)
     };
     if !raw_offset.is_finite() {
         return None;

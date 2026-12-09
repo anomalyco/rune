@@ -166,6 +166,7 @@ const fn needs_gpu_bit(reason: NeedsGpu) -> u16 {
         NeedsGpu::SlugText => 1 << 2,
         NeedsGpu::LayerBlur => 1 << 3,
         NeedsGpu::ElementShader => 1 << 10,
+        NeedsGpu::LayerMask => 1 << 11,
         NeedsGpu::TurnedLayer => 1 << 4,
         NeedsGpu::BackdropBlur => 1 << 5,
         NeedsGpu::Effect => 1 << 6,

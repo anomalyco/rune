@@ -93,12 +93,25 @@ fn checked_region_layout(
 
 /// Extracts `region` (`[x, y, w, h]` in pixels, relative to `src`) from a premultiplied frame
 /// buffer with stride `row_bytes` and pixel `format`, converting to tightly packed straight sRGB
-/// RGBA8.
+/// RGBA8 (assuming linear light for `Rgba16Float`).
+#[cfg(test)]
 pub(crate) fn decode_region_to_straight_rgba(
     src: &[u8],
     row_bytes: usize,
     region: [u32; 4],
     format: wgpu::TextureFormat,
+) -> Result<Vec<u8>, CaptureError> {
+    decode_region_to_straight_rgba_with(src, row_bytes, region, format, false)
+}
+
+/// Like `decode_region_to_straight_rgba`, interpreting `Rgba16Float` channels as gamma-encoded
+/// extended sRGB (`srgb_blend == true`) instead of linear extended sRGB (`srgb_blend == false`).
+pub(crate) fn decode_region_to_straight_rgba_with(
+    src: &[u8],
+    row_bytes: usize,
+    region: [u32; 4],
+    format: wgpu::TextureFormat,
+    srgb_blend: bool,
 ) -> Result<Vec<u8>, CaptureError> {
     let (pixel_count, src_row_span, x_off) = checked_region_layout(region, format)?;
     let [_, ry, _, rh] = region;
@@ -132,8 +145,13 @@ pub(crate) fn decode_region_to_straight_rgba(
                         out.extend_from_slice(&[0, 0, 0, 0]);
                     } else {
                         let to_u8 = |v: f32| {
-                            let linear = (v / a).clamp(0.0, 1.0);
-                            (crate::color::srgb_encode(linear) * 255.0).round().clamp(0.0, 255.0) as u8
+                            let straight = (v / a).clamp(0.0, 1.0);
+                            let encoded = if srgb_blend {
+                                straight
+                            } else {
+                                crate::color::srgb_encode(straight)
+                            };
+                            (encoded * 255.0).round().clamp(0.0, 255.0) as u8
                         };
                         out.extend_from_slice(&[to_u8(r), to_u8(g), to_u8(b), (a * 255.0).round() as u8]);
                     }
@@ -173,11 +191,25 @@ pub(crate) fn decode_region_to_straight_rgba(
 ///
 /// For SDR 8-bit and `Rgb10a2Unorm` formats, straight sRGB channels are decoded directly to linear
 /// `f32` in `[0.0, 1.0]` without intermediate 8-bit quantization.
+#[cfg(test)]
 pub(crate) fn decode_region_to_straight_linear(
     src: &[u8],
     row_bytes: usize,
     region: [u32; 4],
     format: wgpu::TextureFormat,
+) -> Result<Vec<[f32; 4]>, CaptureError> {
+    decode_region_to_straight_linear_with(src, row_bytes, region, format, false)
+}
+
+/// Like `decode_region_to_straight_linear`, decoding `Rgba16Float` pixels via sign-preserving
+/// [`crate::color::extended_srgb_decode`] when `srgb_blend == true` (gamma-encoded `ExtendedSrgb`
+/// surface) instead of treating them as already linear (`srgb_blend == false`).
+pub(crate) fn decode_region_to_straight_linear_with(
+    src: &[u8],
+    row_bytes: usize,
+    region: [u32; 4],
+    format: wgpu::TextureFormat,
+    srgb_blend: bool,
 ) -> Result<Vec<[f32; 4]>, CaptureError> {
     let (pixel_count, src_row_span, x_off) = checked_region_layout(region, format)?;
     let [_, ry, _, rh] = region;
@@ -235,10 +267,16 @@ pub(crate) fn decode_region_to_straight_linear(
                     let a = crate::render::f16_bits_to_f32(u16::from_le_bytes([px[6], px[7]]));
                     if a <= 0.0 || !a.is_finite() {
                         out.push([0.0; 4]);
-                    } else if a == 1.0 {
-                        out.push([r, g, b, 1.0]);
                     } else {
-                        out.push([r / a, g / a, b / a, a]);
+                        let decode = |v: f32| {
+                            let straight = if a == 1.0 { v } else { v / a };
+                            if srgb_blend {
+                                crate::color::extended_srgb_decode(straight)
+                            } else {
+                                straight
+                            }
+                        };
+                        out.push([decode(r), decode(g), decode(b), a]);
                     }
                 }
             }

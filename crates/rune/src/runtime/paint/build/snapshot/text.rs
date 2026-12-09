@@ -80,8 +80,7 @@ fn clamp_utf8_range(s: &str, start: usize, end: usize) -> std::ops::Range<usize>
     a..b
 }
 
-fn build_piece_display(spec: &TextSpec, elided: Option<Elision>, piece: &crate::text::Piece<'_>) -> Arc<str> {
-    let content = spec.content.as_str();
+fn build_piece_display(spec: &TextSpec, content: &str, elided: Option<Elision>, piece: &crate::text::Piece<'_>) -> Arc<str> {
     if piece.is_whole() {
         if let Some(e) = elided {
             let ellipsis = if e.ellipsis_len == 0 {
@@ -354,7 +353,7 @@ impl RuntimeCore {
                     &mut self.edit.input_scroll,
                     &n.path,
                     inp,
-                    &spec.content,
+                    spec.display_str(Some(inp)),
                     flow,
                     s,
                     (x1 - x0) / tk.max(1e-4),
@@ -555,7 +554,7 @@ impl RuntimeCore {
                         let spans_here = piece.spans(&spec.spans);
                         let drawn_spans = elided.map(|e| e.spans(&spans_here));
                         let spans = drawn_spans.as_deref().unwrap_or(&spans_here);
-                        let display = build_piece_display(spec, elided, &piece);
+                        let display = build_piece_display(spec, spec.display_str(n.input.as_deref()), elided, &piece);
                         emit_layout_runs(
                             rec,
                             piece.layout,

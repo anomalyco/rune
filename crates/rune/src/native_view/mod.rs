@@ -27,6 +27,7 @@
 //!   [`NativeView::in_window`] returns `false`, while layout, clipping, and
 //!   [`Runtime::native_views`] remain identical so apps compile without `#[cfg]` clutter.
 
+pub(crate) mod focus;
 #[cfg(target_os = "ios")]
 pub(crate) mod ios;
 #[cfg(target_os = "macos")]
@@ -35,6 +36,8 @@ mod paint;
 #[cfg(not(any(target_os = "macos", target_os = "ios")))]
 mod stub;
 
+#[cfg(test)]
+mod focus_tests;
 #[cfg(all(test, target_os = "macos"))]
 mod macos_tests;
 #[cfg(test)]
@@ -42,10 +45,13 @@ mod tests;
 
 #[cfg(test)]
 use std::cell::Cell;
+use std::cell::RefCell;
 use std::fmt;
 use std::hash::{Hash, Hasher};
 use std::rc::{Rc, Weak};
 use std::sync::atomic::{AtomicU64, Ordering};
+
+use self::focus::{FocusDir, FocusInbox, PlatformFocusEvent};
 
 use rune_motion::NodeId;
 use winit::raw_window_handle::{HandleError, HasWindowHandle, WindowHandle};
@@ -80,6 +86,7 @@ impl NativeViewId {
 pub(crate) struct NativeViewInner {
     pub(crate) id: NativeViewId,
     pub(crate) backend: Backend,
+    pub(crate) inbox: RefCell<Option<Weak<FocusInbox>>>,
     #[cfg(test)]
     test_occupied: Cell<bool>,
 }
@@ -124,10 +131,12 @@ impl NativeView {
     /// Off the main thread or on platforms without native view hosting yet, returns an unbacked
     /// slot whose [`HasWindowHandle::window_handle`] returns `Err(HandleError::Unavailable)`.
     pub fn new() -> Self {
+        let id = NativeViewId::next();
         Self {
             inner: Rc::new(NativeViewInner {
-                id: NativeViewId::next(),
-                backend: Backend::new(),
+                id,
+                backend: Backend::new(id),
+                inbox: RefCell::new(None),
                 #[cfg(test)]
                 test_occupied: Cell::new(false),
             }),
@@ -171,6 +180,29 @@ impl NativeView {
     #[inline]
     pub fn has_subviews(&self) -> bool {
         self.inner.backend.has_subviews()
+    }
+
+    /// Reports that the user tabbed past the end (`backward: false`) or before the start
+    /// (`backward: true`) of this hosted platform view, asking Rune to advance focus to the next
+    /// or previous element in its Tab order and reclaim platform first responder.
+    ///
+    /// Standard macOS key-view loops (`NSTextField`, `WKWebView`, custom `NSView`s) and
+    /// unused iOS hardware-keyboard Tab presses report exit automatically; call this from custom
+    /// delegates or platform views that consume Tab themselves.
+    pub fn tabbed_out(&self, backward: bool) {
+        let inbox = self.inner.inbox.borrow().as_ref().and_then(Weak::upgrade);
+        if let Some(inbox) = inbox {
+            inbox.push(PlatformFocusEvent::TabbedOut {
+                view: self.inner.id,
+                dir: FocusDir::from_back(backward),
+            });
+        }
+    }
+
+    /// Attaches this slot to the active window's focus event inbox.
+    #[cfg(test)]
+    pub(crate) fn set_inbox(&self, inbox: Option<Weak<FocusInbox>>) {
+        *self.inner.inbox.borrow_mut() = inbox;
     }
 
     /// Whether this slot participates in Rune's Tab order (occupied by at least one subview).
@@ -367,6 +399,12 @@ impl crate::El {
     /// rounded to this element's corner radius, faded to its effective opacity, stacked above
     /// Rune's GPU content in paint order, hidden while unmounted or behind an active
     /// [`El::modal`](Self::modal), and made non-hit-testable inside [`El::inert`](Self::inert).
+    ///
+    /// Occupied hosts participate in Rune's Tab order: entering via `Tab`, `Shift+Tab`, or
+    /// programmatic focus hands platform first responder to the hosted subview tree after the
+    /// frame (first key view forward, last key view backward on macOS; `becomeFirstResponder`
+    /// on iOS), leaving restores first responder to Rune's view, and tabbing past the hosted
+    /// view's first/last key view advances back into Rune's Tab order.
     ///
     /// On targets without native view hosting yet (Windows, Linux, Android, web) and in headless
     /// runs, the element lays out normally, draws its own fill and border, and reports its

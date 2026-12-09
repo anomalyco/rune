@@ -22,7 +22,8 @@ impl OverlayCore {
         let sub = if !self.subtree_readbacks.is_empty() {
             let device = self.gpu.as_deref().map(|g| &g.device);
             let lost = self.gpu.as_deref().is_none_or(|g| g.is_lost());
-            self.subtree_readbacks.poll(device, lost, app.rt_mut())
+            let completed = self.subtree_readbacks.poll(device, lost);
+            app.rt_mut().resolve_subtree_captures(completed)
         } else {
             false
         };

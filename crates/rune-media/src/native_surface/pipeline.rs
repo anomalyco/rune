@@ -43,6 +43,8 @@ impl SurfaceRenderer {
     }
     pub fn set_srgb_blend(&mut self, _: bool) { match self.0 {} }
     pub fn srgb_blend(&self) -> bool { match self.0 {} }
+    pub fn set_edr_headroom(&mut self, _: f32) { match self.0 {} }
+    pub fn edr_headroom(&self) -> f32 { match self.0 {} }
     #[doc(hidden)]
     pub fn set_staging(&mut self, _: rune_staging::Staging) { match self.0 {} }
     #[doc(hidden)]
@@ -260,6 +262,10 @@ pub struct SurfaceRenderer {
     #[cfg(not(target_arch = "wasm32"))]
     punch_building: Option<std::sync::mpsc::Receiver<wgpu::RenderPipeline>>,
     srgb_blend: bool,
+    /// Current Extended Dynamic Range headroom multiplier (`>= 1.0`, default `1.0`).
+    /// Applied on floating-point linear targets when tone-mapping `Transfer::Pq` and
+    /// `Transfer::Hlg`; non-float and `srgb_blend` targets always tone-map to `1.0`.
+    edr_headroom: f32,
     /// The owning `Renderer`'s uploads, when it has one; queue writes otherwise.
     staging: Option<rune_staging::Staging>,
     #[cfg(test)]
@@ -417,6 +423,7 @@ impl SurfaceRenderer {
             #[cfg(not(target_arch = "wasm32"))]
             punch_building: None,
             srgb_blend: matches!(format, wgpu::TextureFormat::Bgra8Unorm | wgpu::TextureFormat::Rgba8Unorm),
+            edr_headroom: 1.0,
             staging: None,
             #[cfg(test)]
             uniform_writes: std::sync::atomic::AtomicUsize::new(0),
@@ -470,6 +477,21 @@ impl SurfaceRenderer {
     /// output in linear light for `*Srgb` or floating-point targets.
     pub fn srgb_blend(&self) -> bool {
         self.srgb_blend
+    }
+
+    /// Sets the target display's current Extended Dynamic Range (EDR) headroom multiplier
+    /// (`1.0` = SDR reference white at `203 cd/m²`; e.g. `16.0` on an Apple XDR display).
+    ///
+    /// Non-finite or `< 1.0` values clamp to `1.0`. Effective only on floating-point linear
+    /// targets (`Rgba16Float`, `Rgba32Float` with `srgb_blend() == false`); SDR targets
+    /// always tone-map PQ and HLG frames to `1.0`.
+    pub fn set_edr_headroom(&mut self, headroom: f32) {
+        self.edr_headroom = hdr::sanitize_headroom(headroom);
+    }
+
+    /// The configured Extended Dynamic Range (EDR) headroom multiplier (`>= 1.0`, default `1.0`).
+    pub fn edr_headroom(&self) -> f32 {
+        self.edr_headroom
     }
 
     #[doc(hidden)]
