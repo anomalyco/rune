@@ -8,7 +8,7 @@ use std::{fmt, hash::{Hash, Hasher}, str::FromStr};
 use super::key_table::{char_named, chord_key_from_key, chord_key_named, modifier_named, parse_function_key};
 pub use crate::edit::KeyPlatform;
 use crate::edit::{ALT, CTRL, HYPER, PRIMARY, SHIFT, SUPER, fold, held};
-use crate::{Key, KeyEvent, MediaKey, PhysicalKeyCode};
+use crate::{Key, KeyEvent, MediaKey, Mods, PhysicalKeyCode};
 
 /// One modifier as a chord names it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -200,7 +200,9 @@ impl Chord {
         let want = fold(self.mods, platform);
         let held = held(ev.mods, platform) | if ext.hyper() { HYPER } else { 0 };
         let ChordKey::Char(c) = self.key() else { return want == held && chord_key_from_key(&ev.key) == Some(self.key) };
-        let Some(typed) = typed(&ev.key) else { return false };
+        let Some(typed) = typed(&ev.key).map(|ch| fold_ctrl_char_on(ch, ev.mods, held, platform)) else {
+            return false;
+        };
         let base = base.map(lower);
         // Past the typed character, the key's own: its unmodified character when the layout
         // gives one, else the US key that types it shifted, and past a non-Latin character
@@ -354,7 +356,37 @@ impl fmt::Display for Keybind {
 fn parse_list(spec: &str) -> Result<Vec<Chord>, ChordError> {
     let spec = spec.trim();
     if spec.is_empty() || spec.eq_ignore_ascii_case("none") { return Ok(Vec::new()); }
-    spec.split(',').map(str::parse).collect()
+    split_separator_commas(spec).map(str::parse).collect()
+}
+
+/// Splits a comma-separated chord list while keeping a literal `,` immediately after a
+/// modifier `+` inside that chord (`"ctrl+,"`, `"ctrl+,, ctrl+."`). Commas after a trailing
+/// literal plus (`"mod++, mod+-"`, `"mod + +, mod+-"`) or bare plus (`"+, -"`) stay separators.
+fn split_separator_commas(spec: &str) -> impl Iterator<Item = &str> {
+    let mut start = 0;
+    let mut done = false;
+    let mut commas = spec.match_indices(',');
+    std::iter::from_fn(move || {
+        if done {
+            return None;
+        }
+        for (idx, _) in commas.by_ref() {
+            if !ends_with_modifier_plus(&spec[start..idx]) {
+                let part = &spec[start..idx];
+                start = idx + 1;
+                return Some(part);
+            }
+        }
+        done = true;
+        Some(&spec[start..])
+    })
+}
+
+fn ends_with_modifier_plus(prefix: &str) -> bool {
+    prefix.trim().strip_suffix('+').is_some_and(|rest| {
+        let rest = rest.trim_end();
+        !rest.is_empty() && !rest.ends_with('+')
+    })
 }
 
 fn key_named(name: &str) -> Option<ChordKey> {
@@ -374,6 +406,21 @@ fn typed(key: &Key) -> Option<char> {
             match (chars.next(), chars.next()) { (Some(c), None) => Some(lower(c)), _ => None }
         }
         _ => None,
+    }
+}
+
+/// Folds an ASCII C0 control character (`U+0001..=U+001A`) back to `'a'..='z'` when Control is
+/// held on `platform` (`mods.ctrl` on macOS, not `⌘` alone).
+fn fold_ctrl_char_on(c: char, mods: Mods, held_bits: u8, platform: KeyPlatform) -> char {
+    let ctrl_held = if platform == KeyPlatform::Mac {
+        mods.ctrl
+    } else {
+        held_bits & PRIMARY != 0
+    };
+    if ctrl_held && matches!(c, '\u{01}'..='\u{1a}') {
+        char::from(c as u8 + 0x60)
+    } else {
+        c
     }
 }
 
