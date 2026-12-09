@@ -3,7 +3,7 @@
 #![allow(unsafe_code)]
 
 use super::*;
-use objc2_core_foundation::{CFBoolean, CFDictionary, CFRetained, CFString, CFType};
+use objc2_core_foundation::{CFBoolean, CFData, CFDictionary, CFRetained, CFString, CFType};
 use objc2_core_video::*;
 use objc2_metal::{MTLPixelFormat, MTLTextureType};
 use std::ptr::{NonNull, null_mut};
@@ -67,6 +67,8 @@ impl PixelBuffer {
                     Transfer::Srgb => kCVImageBufferTransferFunction_sRGB,
                     Transfer::Bt709 => kCVImageBufferTransferFunction_ITU_R_709_2,
                     Transfer::Linear => kCVImageBufferTransferFunction_Linear,
+                    Transfer::Pq => kCVImageBufferTransferFunction_SMPTE_ST_2084_PQ,
+                    Transfer::Hlg => kCVImageBufferTransferFunction_ITU_R_2100_HLG,
                 }
                 .as_ref(),
                 CVAttachmentMode::ShouldPropagate,
@@ -163,7 +165,23 @@ impl PixelBuffer {
             }
             // SAFETY: `kCVImageBufferTransferFunction_Linear` is an immutable static `CFString` constant.
             Some(v) if unsafe { cf_equal(&v, kCVImageBufferTransferFunction_Linear) } => Transfer::Linear,
-            _ => return Err("unsupported transfer function; use sRGB, BT.709, BT.2020 or Linear (HDR is not supported)".into()),
+            // SMPTE ST 2084 (PQ) / H.273 transfer code 16.
+            // SAFETY: `kCVImageBufferTransferFunction_SMPTE_ST_2084_PQ` is an immutable static `CFString` constant.
+            Some(v)
+                if unsafe { cf_equal(&v, kCVImageBufferTransferFunction_SMPTE_ST_2084_PQ) }
+                    || cf_equal(&v, &CFString::from_str("TransferFunction#16")) =>
+            {
+                Transfer::Pq
+            }
+            // ARIB STD-B67 / ITU-R BT.2100 (HLG) / H.273 transfer code 18.
+            // SAFETY: `kCVImageBufferTransferFunction_ITU_R_2100_HLG` is an immutable static `CFString` constant.
+            Some(v)
+                if unsafe { cf_equal(&v, kCVImageBufferTransferFunction_ITU_R_2100_HLG) }
+                    || cf_equal(&v, &CFString::from_str("TransferFunction#18")) =>
+            {
+                Transfer::Hlg
+            }
+            _ => return Err("unsupported transfer function; use sRGB, BT.709, BT.2020, Linear, PQ or HLG".into()),
         };
         // SAFETY: `b` is a live `CVPixelBuffer` and `kCVImageBufferColorPrimariesKey` is a static `CFString` constant.
         let primaries = unsafe { b.attachment(kCVImageBufferColorPrimariesKey, null_mut()) };
@@ -191,6 +209,26 @@ impl PixelBuffer {
             }
         };
         Ok((size, format, ColorInfo { matrix, transfer, gamut }))
+    }
+    /// Reads declared HDR content peak luminance in `cd/m²` (nits) from CoreVideo HDR10
+    /// attachments: non-zero `MaxCLL` (`kCVImageBufferContentLightLevelInfoKey`) takes priority,
+    /// falling back to `max_display_mastering_luminance`
+    /// (`kCVImageBufferMasteringDisplayColorVolumeKey`). Returns `None` when absent or zero.
+    pub fn hdr_peak_nits(&self) -> Option<f32> {
+        let b = &self.0;
+        // SAFETY: `b` is a live `CVPixelBuffer` and `kCVImageBufferContentLightLevelInfoKey` is an
+        // immutable static `CFString` constant.
+        let max_cll = unsafe { b.attachment(kCVImageBufferContentLightLevelInfoKey, null_mut()) }
+            .and_then(|v| v.downcast_ref::<CFData>().map(CFData::to_vec))
+            .and_then(|bytes| hdr::parse_content_light_level_info(&bytes));
+        if max_cll.is_some() {
+            return max_cll;
+        }
+        // SAFETY: `b` is a live `CVPixelBuffer` and
+        // `kCVImageBufferMasteringDisplayColorVolumeKey` is an immutable static `CFString` constant.
+        unsafe { b.attachment(kCVImageBufferMasteringDisplayColorVolumeKey, null_mut()) }
+            .and_then(|v| v.downcast_ref::<CFData>().map(CFData::to_vec))
+            .and_then(|bytes| hdr::parse_mastering_display_max_nits(&bytes))
     }
     /// Test source only: create a Metal-compatible IOSurface and fill it before publishing.
     /// The production decoder path never locks, reads or copies pixel memory.

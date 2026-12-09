@@ -6,7 +6,6 @@ const SOURCES: &[&str] = &[
     "033c147546d751f6db9efa814f4c755c",
     "0f428f512e416e4a4635c3405c300523",
     "1ca7550ddbdfdffbf9906a5497ba9bb8",
-    "1cacbc5c4931d32259998c5be91c3d97",
     "28105ce189feea981f44387d5f37f75b",
     "3056bcace89aac552633ef37549cb88b",
     "32a995b3e6e09242421779e186479b8d",
@@ -30,18 +29,19 @@ const SOURCES: &[&str] = &[
     "a79f2aa3613217c54a561ec695126f24",
     "aa3c4f0be11b22d24ba3cd91ff70168e",
     "afa2cb21fbeb22211f81abe6523a7f26",
+    "cdadb7ee11beaf8d528826c68683cd00",
 ];
 /// A precompiled pipeline: its key, its function, the storage bindings whose sizes it reads,
 /// its workgroup size and its `var<workgroup>` memory sizes.
 type Function = (&'static str, &'static str, &'static [(u32, u32)], [u32; 3], &'static [u32]);
 
 const FUNCTIONS: &[Function] = &[
-    ("k013a95b4da26dbd90dfc59ee6d9d4c39", "mb8ef6e081b0b872df0cd8bffb76e42e3::vs", &[], [0, 0, 0], &[]),
     ("k022d3e6b4cff43a1427fea9ebd80ebf3", "md8bc982697b4c7a8e316859593700bed::vs_springs", &[(1, 0), (1, 1)], [0, 0, 0], &[]),
     ("k025b540ae43a2acd6fa1488c5567b72a", "md0bd1ee451e14d50292a0a2b98c1a9d9::vs", &[], [0, 0, 0], &[]),
     ("k07f131688c612589d194ba06c8beeacd", "m4ced6d6b6bde858eac56513dc2e2e62c::fluence", &[], [8, 8, 1], &[]),
     ("k0fcf7174f13798a4d3492b031e462c23", "mb2dcb0ef7debf1207caa561d97708171::vs", &[(0, 1)], [0, 0, 0], &[]),
     ("k12d7677c548173cde8a2ce84f9f2280e", "md982bc745116f52d24df44ece504814e::curl", &[], [8, 8, 1], &[]),
+    ("k17536cf51aa0d533d5dfbf7afff187b6", "m79d72409df3857030631ce1e07e9b463::fs", &[], [0, 0, 0], &[]),
     ("k19bf1e63beb3f4f1c3deb8ab464f62dc", "m1c49d4de7a80392049d92d8d1c9aab4a::divergence", &[], [8, 8, 1], &[]),
     ("k19eecf554a2242758fd18e54fe714e89", "m5788ca8c3daa91555200451dce562c8b::fs_down", &[], [0, 0, 0], &[]),
     ("k2331a4afeea2bd23754af83f48fb6cd7", "m8b542e16754591c146308a98ff2fb81e::vs", &[], [0, 0, 0], &[]),
@@ -55,6 +55,7 @@ const FUNCTIONS: &[Function] = &[
     ("k53774531bd07ef50ee307df32875c340", "mb2dcb0ef7debf1207caa561d97708171::vs", &[(0, 1)], [0, 0, 0], &[]),
     ("k542fcc644d87abb728cf1f9b0fa9769b", "m1b9118fbcc053cc5353f59b8fd002af4::fs", &[], [0, 0, 0], &[]),
     ("k55bca257e148237663116e8c7588a981", "m2f79583aa42edf341732be9460dc524b::vs", &[(0, 1)], [0, 0, 0], &[]),
+    ("k561305f5026f2541448edba5a5b143c2", "ma685a4b7e89b1d8fdfa2598f63e398cb::vs", &[], [0, 0, 0], &[]),
     ("k5661af20083f241af955a9c8cfd3cf78", "mc8c513d6b9a2725070d2232b81c4e4a5::fs", &[(0, 1), (0, 2)], [0, 0, 0], &[]),
     ("k58f088fc1666f65ad695c2fc2fcd8e31", "m0c12b17c0ef7856a6e8bd21fe63f233e::fs", &[], [0, 0, 0], &[]),
     ("k5e6e8dcb47106fbd8b4f3bb072feea5c", "m4027ee0c049da1a7163b23456115da96::fs", &[(0, 1), (0, 2)], [0, 0, 0], &[]),
@@ -66,7 +67,6 @@ const FUNCTIONS: &[Function] = &[
     ("k7183834a5f71887774b34ebd84a074bf", "mbd2888768af3152a3840d57bdaf657c3::fs", &[], [0, 0, 0], &[]),
     ("k71dd5a684421fa0dbf245084e7fed4bb", "me1d26108d8757b36e792629e68a49995::fs", &[], [0, 0, 0], &[]),
     ("k73c97ece9718b05f0396478609308d19", "mbd2888768af3152a3840d57bdaf657c3::fs", &[], [0, 0, 0], &[]),
-    ("k76a26dde22159a25b24115ea8fae5ce6", "mff898d6746bceeb4b51440a42aca009b::fs", &[], [0, 0, 0], &[]),
     ("k7794c2c9c13c17dcabd8855b0785d01f", "md8294b2df2cc43d750eaef890def63c9::forces", &[], [8, 8, 1], &[]),
     ("k79af123e3310f0ebb0859d43f38f3c2e", "m631371ca9617048d69dd807e6be73a40::fs", &[(0, 1), (0, 2)], [0, 0, 0], &[]),
     ("k8970d689825efbc0d40dfc3dbd802a5d", "m12d3ca2db41e52a52a9134a477af09e5::fs", &[(0, 1), (0, 2)], [0, 0, 0], &[]),

@@ -16,6 +16,9 @@ mod dmabuf_format_tests;
 #[cfg(test)]
 #[path = "tests.rs"]
 mod gpu_tests;
+mod hdr;
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod hdr_tests;
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod importer_tests;
 #[cfg(target_os = "linux")]
@@ -33,6 +36,10 @@ mod pipeline;
 mod transfer_tests;
 #[cfg(target_os = "windows")]
 pub mod windows;
+pub use hdr::{
+    DEFAULT_HDR_PEAK_NITS, PQ_PEAK_NITS, SDR_REFERENCE_WHITE_NITS, hlg_to_linear_edr_rgb, pq_eotf,
+    pq_inv_eotf, tone_map_bt2390,
+};
 pub use pipeline::ImportedSurface;
 pub use pipeline::SurfaceImporter;
 pub use pipeline::SurfaceRenderer;
@@ -68,6 +75,13 @@ pub enum Transfer {
     Srgb,
     Bt709,
     Linear,
+    /// SMPTE ST 2084 / ITU-R BT.2100 Perceptual Quantizer (H.273 code 16).
+    /// Decodes to display-referred linear EDR normalized so `1.0 == 203 cd/m²` (BT.2408).
+    Pq,
+    /// ARIB STD-B67 / ITU-R BT.2100 Hybrid Log-Gamma (H.273 code 18).
+    /// Decodes via the BT.2100 inverse OETF and 1000 `cd/m²` nominal OOTF (`γ = 1.2`),
+    /// normalized so 75% HLG equals `1.0`.
+    Hlg,
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Format {
@@ -167,6 +181,8 @@ pub struct Frame {
     pub size: [u32; 2],
     pub format: Format,
     pub color: ColorInfo,
+    /// Optional declared HDR content peak luminance in `cd/m²` (MaxCLL or mastering display).
+    pub(crate) hdr_peak_nits: Option<f32>,
     pub orient: Orient,
 }
 
@@ -365,9 +381,23 @@ impl NativeSurface {
         self.0.lock().unwrap_or_else(|e| e.into_inner()).mirrored
     }
     pub fn push_bytes(&self, frame: ByteFrame, frame_id: u64) -> Result<(), String> {
-        self.push_bytes_oriented(frame, frame_id, Orient::UP)
+        self.push_bytes_oriented_with_peak(frame, frame_id, Orient::UP, None)
+    }
+    /// Like [`Self::push_bytes`], attaching an explicit HDR content peak luminance in `cd/m²`
+    /// (nits) for BT.2390 tone mapping of `Transfer::Pq` and `Transfer::Hlg` frames.
+    pub fn push_bytes_with_peak_nits(&self, frame: ByteFrame, frame_id: u64, peak_nits: f32) -> Result<(), String> {
+        self.push_bytes_oriented_with_peak(frame, frame_id, Orient::UP, Some(hdr::sanitize_peak_nits(peak_nits)))
     }
     pub(crate) fn push_bytes_oriented(&self, frame: ByteFrame, frame_id: u64, orient: Orient) -> Result<(), String> {
+        self.push_bytes_oriented_with_peak(frame, frame_id, orient, None)
+    }
+    fn push_bytes_oriented_with_peak(
+        &self,
+        frame: ByteFrame,
+        frame_id: u64,
+        orient: Orient,
+        hdr_peak_nits: Option<f32>,
+    ) -> Result<(), String> {
         let [w, h] = [frame.width, frame.height];
         if w == 0 || h == 0 || w > 16384 || h > 16384 {
             return Err("video size must be 1..16384".into());
@@ -384,6 +414,7 @@ impl NativeSurface {
             size: [w, h],
             format: frame.format,
             color: frame.color,
+            hdr_peak_nits,
             orient,
             source: Source::Bytes(frame),
         });
@@ -396,7 +427,10 @@ impl NativeSurface {
     #[cfg(target_os = "macos")]
     pub(crate) fn push_oriented(&self, buffer: macos::PixelBuffer, frame_id: u64, orient: Orient) -> Result<(), String> {
         let (size, format, color) = buffer.info()?;
-        self.replace(Frame { id: frame_id, source: Source::PixelBuffer(buffer), size, format, color, orient });
+        let hdr_peak_nits = matches!(color.transfer, Transfer::Pq | Transfer::Hlg)
+            .then(|| buffer.hdr_peak_nits())
+            .flatten();
+        self.replace(Frame { id: frame_id, source: Source::PixelBuffer(buffer), size, format, color, hdr_peak_nits, orient });
         Ok(())
     }
     /// Shows the frame in a D3D shared texture (`windows::SharedTexture`), read on Rune's D3D12
@@ -413,6 +447,7 @@ impl NativeSurface {
             format: Format::Bgra,
             color: ColorInfo::default(),
             orient: Orient::UP,
+            hdr_peak_nits: None,
             source: Source::Shared(texture),
         });
         Ok(())
@@ -433,6 +468,7 @@ impl NativeSurface {
             format,
             color,
             orient: Orient::UP,
+            hdr_peak_nits: None,
             source: Source::Dmabuf(frame),
         });
         Ok(())
@@ -442,7 +478,7 @@ impl NativeSurface {
     #[cfg(target_os = "windows")]
     pub(crate) fn push_decoded(&self, planes: Arc<windows::DecodedPlanes>, value: u64, frame_id: u64, format: Format, color: ColorInfo, orient: Orient) {
         let size = planes.size;
-        self.replace(Frame { id: frame_id, size, format, color, orient, source: Source::Decoded(planes, value) });
+        self.replace(Frame { id: frame_id, size, format, color, hdr_peak_nits: None, orient, source: Source::Decoded(planes, value) });
     }
     /// Shows the current decoded frame of a browser `<video>` element (`video::web`), copied into
     /// a pooled `Rgba8Unorm` GPU texture when imported.
@@ -458,6 +494,7 @@ impl NativeSurface {
             format: Format::Bgra,
             color: ColorInfo::default(),
             orient: Orient::UP,
+            hdr_peak_nits: None,
             source: Source::WebVideo(WebVideoFrame(video)),
         }))
     }
@@ -634,7 +671,7 @@ fn ycbcr_to_linear_srgb(y: f32, u: f32, v: f32, color: ColorInfo) -> [f32; 3] {
     let r = y + 2.0 * (1.0 - kr) * v;
     let b = y + 2.0 * (1.0 - kb) * u;
     let g = (y - kr * r - kb * b) / (1.0 - kr - kb);
-    let lin = [r, g, b].map(|x| linear(x.clamp(0.0, 1.0), color.transfer));
+    let lin = hdr::decode_rgb_linear([r, g, b], color.transfer, color.gamut);
     gamut_to_linear_srgb(lin, color.gamut)
 }
 
@@ -673,6 +710,8 @@ pub fn linear(x: f32, transfer: Transfer) -> f32 {
             }
         }
         Transfer::Linear => x,
+        Transfer::Pq => hdr::pq_to_linear_edr(x),
+        Transfer::Hlg => hdr::hlg_to_linear_edr_scalar(x),
     }
 }
 
