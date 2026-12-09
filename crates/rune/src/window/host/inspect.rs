@@ -20,7 +20,7 @@ use crate::tooling::inspect_socket::semantic::{ActionDispatchError, dispatch_sem
 use crate::tooling::inspect_socket::transport::{
     CaptureWriteJob, IncomingRequest, InspectServer, ReplyHandle, SnapWriteJob,
 };
-use crate::tooling::{Ev, Kind, script_input, script_point, tree_json_core};
+use crate::tooling::{Ev, InspectDismiss, dispatch_inspect_events, tree_json_core};
 use crate::window::AnyHost;
 use crate::window::surface::Win;
 
@@ -444,6 +444,11 @@ impl InspectBridge {
                         }
                     }
                     Err(msg) => {
+                        if host.app.rt().stale()
+                            && let Some(w) = &host.win
+                        {
+                            w.request_redraw();
+                        }
                         reply.send_err(
                             ERR_INPUT,
                             msg,
@@ -694,50 +699,32 @@ impl Host {
     }
 
     /// Injects parsed script events directly into Rune's own input dispatch without requiring OS
-    /// focus, reusing [`script_point`] and [`script_input`].
+    /// focus, delegating to [`dispatch_inspect_events`] and dismissing any native file dialog or
+    /// pop-up menu presenter resolved synthetically.
     fn dispatch_inspect_input(&mut self, events: &[Ev]) -> Result<usize, String> {
-        let mut dispatched = 0usize;
-        for (idx, ev) in events.iter().enumerate() {
-            if matches!(ev.kind, Kind::Mark(_) | Kind::AwaitKey { .. }) {
-                continue;
-            }
-            if let Kind::SelectWindow(target) = &ev.kind {
-                if target != self.native_handle.key() {
-                    return Err(format!(
-                        "event {idx}: cross-window switch to {target:?} is not supported inside one input call; set params.window"
-                    ));
-                }
-                continue;
-            }
-            if ev.kind.is_down() {
-                self.inspect.drag_target = None;
-            }
-            let at = script_point(
-                self.app.rt(),
-                ev,
-                self.inspect.last_down,
-                &mut self.inspect.drag_target,
-            )
-            .map_err(|why| format!("event {idx}: {why}"))?;
-            let mut handled = false;
-            self.app.with_driver(&mut |rt, driver| {
-                handled = script_input(rt, driver, &ev.kind, at);
-            });
-            if !handled {
-                return Err(format!(
-                    "event {idx}: live inspect socket does not support input event {:?}",
-                    ev.kind
-                ));
-            }
-            if ev.kind.is_down() {
-                self.inspect.last_down = at;
-            }
-            if ev.kind.is_up() {
-                self.inspect.drag_target = None;
-            }
-            dispatched += 1;
-        }
-        Ok(dispatched)
+        let key = self.native_handle.key();
+        let file_dialog = &mut self.file_dialog;
+        let popup = &mut self.popup;
+        let menus = &self.menus;
+        let last_down = &mut self.inspect.last_down;
+        let drag_target = &mut self.inspect.drag_target;
+        let mut out = Ok(0);
+        self.app.with_driver(&mut |rt, driver| {
+            out = dispatch_inspect_events(
+                rt,
+                driver,
+                events,
+                key,
+                last_down,
+                drag_target,
+                |selector| menus.fire(selector),
+                |dismiss| match dismiss {
+                    InspectDismiss::FileDialog => file_dialog.dismiss(),
+                    InspectDismiss::PopupMenu => popup.dismiss(),
+                },
+            );
+        });
+        out
     }
 
     /// Enqueues a staged sRGB8 frame readback whose PNG encoding and disk write run off the UI

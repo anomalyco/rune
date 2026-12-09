@@ -98,6 +98,12 @@ impl Presenter {
         rt.cancel_file_dialogs(app);
     }
 
+    /// Dismisses any in-flight native file dialog future (and macOS sheet) after the runtime's
+    /// pending dialog has already been resolved synthetically (for example via `--inspect-socket`).
+    pub(crate) fn dismiss(&mut self) {
+        self.stop();
+    }
+
     fn stop(&mut self) {
         self.showing = None;
         #[cfg(all(feature = "native-file-dialog", target_os = "macos"))]

@@ -741,6 +741,12 @@ impl Presenter {
         rt.cancel_popups(app);
     }
 
+    /// Stops any active native menu tracking session after the runtime's pending pop-up has
+    /// already been resolved synthetically (for example via `--inspect-socket`).
+    pub(crate) fn dismiss(&mut self) {
+        self.stop();
+    }
+
     fn stop(&mut self) {
         let Some(session) = self.session.take() else { return };
         if let Some(menu) = session.cancel() { host::stop(menu); }
