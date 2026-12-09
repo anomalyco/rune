@@ -1,4 +1,5 @@
 use crate::glass::{Glass, GlassLight, GlassU};
+use crate::resolve::{FRAME_FLAG_ALPHA_PREMUL, FRAME_FLAG_ENCODE_SRGB, FRAME_FLAG_RESOLVE_LINEAR, SHOULDER_KNEE};
 use crate::{Cascade, FLAG_EMISSIVE, FLAG_GI_HINT, FLAG_OCCLUDER, FLAG_RAISED, FLAG_UNLIT, FrameU, Light, Prim};
 
 #[test]
@@ -113,8 +114,29 @@ fn wgsl_uniform_storage_and_flags_match_rust() {
         "field.wgsl batch streaming requires workgroup size == MAX_LOCAL so local_ids cannot overflow"
     );
 
+    let check_f32_const = |label: &str, module: &Module, name: &str, expected: f32| {
+        let (_, c) = module
+            .constants
+            .iter()
+            .find(|(_, c)| c.name.as_deref() == Some(name))
+            .unwrap_or_else(|| panic!("{label}: WGSL const {name} not found"));
+        match module.global_expressions[c.init] {
+            Expression::Literal(Literal::F32(val)) => {
+                assert_eq!(val.to_bits(), expected.to_bits(), "{label} const {name}");
+            }
+            Expression::Literal(Literal::AbstractFloat(val)) => {
+                assert_eq!((val as f32).to_bits(), expected.to_bits(), "{label} const {name}");
+            }
+            ref other => panic!("{label}: const {name} is {other:?}, expected f32 literal"),
+        }
+    };
+
     let comp_src = format!("{}\n{}", crate::gpu::COMMON, include_str!("shaders/composite.wgsl"));
-    let _ = parse("common+composite.wgsl", &comp_src);
+    let (comp_mod, _) = parse("common+composite.wgsl", &comp_src);
+    check_u32_const("composite.wgsl", &comp_mod, "F_ENCODE_SRGB", FRAME_FLAG_ENCODE_SRGB);
+    check_u32_const("composite.wgsl", &comp_mod, "F_RESOLVE_LINEAR", FRAME_FLAG_RESOLVE_LINEAR);
+    check_u32_const("composite.wgsl", &comp_mod, "F_ALPHA_PREMUL", FRAME_FLAG_ALPHA_PREMUL);
+    check_f32_const("composite.wgsl", &comp_mod, "SHOULDER_KNEE", SHOULDER_KNEE);
 
     let gi_src = format!("{}\n{}", crate::gpu::COMMON, crate::gpu::gi_section("cascades"));
     let (gi_mod, gi_layout) = parse("common+gi(cascades).wgsl", &gi_src);

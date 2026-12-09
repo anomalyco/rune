@@ -30,11 +30,14 @@
 //!   [`PopupPlacement`], [`PopupAnchorRect`]) without adding fields to existing window or overlay
 //!   descriptor structs (`LayerSpec`, `WindowSpec`, `WindowOptions`, `OverlaySpec`).
 
+mod actions;
 mod host;
 mod machine;
 mod placement;
+mod retry;
 mod types;
 
+pub use actions::{MAX_ACTIONS_PER_HOST, PopupAction, PopupActionSender, PopupContext};
 pub use host::PopupHost;
 #[cfg(all(
     unix,
@@ -44,10 +47,13 @@ pub use host::PopupHost;
 ))]
 pub(crate) use host::PresentOutcome;
 pub use machine::{
-    CommitOrigin, DismissPhase, PopupEffect, PopupEffects, PopupEvent, PopupState, RepositionPhase,
-    SerialTracker, SerialValidation, step,
+    CommitOrigin, DismissPhase, PopupEffect, PopupEffects, PopupEvent, PopupState,
+    PriorCommitOrigin, PriorReposition, RepositionPhase, SerialTracker, SerialValidation, step,
 };
 pub use placement::{PopupPlacement, ResolvedPopupPlacement, sanitize_scale_factor};
+pub use retry::{
+    FrameRetryState, INITIAL_FRAME_RETRY_SECS, MAX_FRAME_RETRY_ATTEMPTS, MAX_FRAME_RETRY_SECS,
+};
 pub use types::{
     MAX_NOTIFICATIONS_PER_HOST, MAX_POPUP_DEPTH, MAX_POPUPS_PER_HOST, PopupAnchorEdge,
     PopupAnchorRect, PopupConstraintAdjustment, PopupDismissReason, PopupFallbackReason,

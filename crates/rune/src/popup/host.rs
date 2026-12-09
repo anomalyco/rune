@@ -12,6 +12,10 @@ use crate::WindowHandle;
 mod backend;
 mod content;
 mod effects;
+mod input;
+mod runtime;
+#[cfg(not(test))]
+use backend::BackendOpenRequest;
 use backend::HostBackend;
 pub(crate) use backend::PresentOutcome;
 #[cfg(not(all(
@@ -28,16 +32,17 @@ use backend::UnsupportedBackend;
     not(target_os = "android")
 ))]
 use backend::WaylandBackend;
-#[cfg(not(test))]
-use backend::{BackendEvent, BackendOpenRequest};
 #[cfg(test)]
 pub(crate) use backend::{BackendEvent, BackendOpenRequest, PopupBackend};
 use content::PopupContent;
+use input::HostPointerFocus;
 
+use super::actions::PopupActionQueue;
 use super::machine::{
     PopupEffect, PopupEffects, PopupEvent, PopupState, SerialTracker, SerialValidation, step,
 };
 use super::placement::{PopupPlacement, sanitize_scale_factor};
+use super::retry::FrameRetryState;
 use super::types::{
     MAX_NOTIFICATIONS_PER_HOST, MAX_POPUP_DEPTH, MAX_POPUPS_PER_HOST, PopupAnchorRect,
     PopupDismissReason, PopupFallbackReason, PopupGrabPolicy, PopupHandle, PopupId, PopupInputKind,
@@ -69,6 +74,27 @@ enum ScaleAuthority {
     ProtocolFractional(f32),
 }
 
+/// Explicit wait state explaining why a popup's latest frame attempt returned deferred.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) enum PendingFrameWait {
+    #[default]
+    None,
+    /// Deferred by a transient swapchain acquire miss with no `wl_surface.frame` callback armed;
+    /// needs a timer retry via `PopupHost::next_retry_deadline`.
+    AcquireRetry,
+    /// Deferred because a `wl_surface.frame` callback is in flight; wakes automatically on
+    /// `wl_callback.done` (`BackendEvent::FrameReady`).
+    AwaitingFrameCallback,
+}
+
+impl PendingFrameWait {
+    pub(super) fn on_new_work(&mut self) {
+        if *self == Self::AcquireRetry {
+            *self = Self::None;
+        }
+    }
+}
+
 struct PopupEntry {
     state: PopupState,
     parent: PopupParent,
@@ -80,6 +106,7 @@ struct PopupEntry {
     return_focus_on_dismiss: bool,
     subtree_focus: SubtreeFocus,
     scale_authority: ScaleAuthority,
+    frame_wait: PendingFrameWait,
     content: Option<Box<PopupContent>>,
 }
 
@@ -119,6 +146,9 @@ pub struct PopupHost {
     entries: HashMap<PopupId, PopupEntry>,
     order: Vec<PopupId>,
     notifications: VecDeque<PopupNotification>,
+    actions: Option<PopupActionQueue>,
+    pointer_focus: HostPointerFocus,
+    retry: FrameRetryState,
     pending_parent_focus_restore: bool,
     backend: HostBackend,
     _not_send_sync: PhantomData<*const ()>,
@@ -187,6 +217,9 @@ impl PopupHost {
             entries: HashMap::new(),
             order: Vec::new(),
             notifications: VecDeque::new(),
+            actions: None,
+            pointer_focus: HostPointerFocus::Outside,
+            retry: FrameRetryState::Idle,
             pending_parent_focus_restore: false,
             backend,
             _not_send_sync: PhantomData,
@@ -421,6 +454,7 @@ impl PopupHost {
                 return_focus_on_dismiss: spec.restores_parent_focus(),
                 subtree_focus: SubtreeFocus::None,
                 scale_authority: ScaleAuthority::Parent,
+                frame_wait: PendingFrameWait::None,
                 content: None,
             },
         );
@@ -569,108 +603,10 @@ impl PopupHost {
     pub fn poll_events(&mut self) -> Vec<PopupNotification> {
         let deferred = self.drain_backend_events();
         self.flush_dirty_popups(&deferred);
-        self.notifications.drain(..).collect()
-    }
-
-    fn drain_backend_events(&mut self) -> Vec<PopupId> {
-        let mut deferred = Vec::new();
-        let events = self.backend.as_mut().drain_events();
-        for ev in events {
-            match ev {
-                BackendEvent::Configured { id, serial, rect } => {
-                    self.step_popup_tracking(
-                        id,
-                        PopupEvent::Configured {
-                            rect,
-                            serial,
-                            scale_factor: None,
-                        },
-                        &mut deferred,
-                    );
-                }
-                BackendEvent::Repositioned { id, token } => {
-                    self.step_popup(id, PopupEvent::Repositioned { token });
-                }
-                BackendEvent::PopupDone { id } => {
-                    let live_children = self.direct_live_children(id).len();
-                    self.step_popup(id, PopupEvent::CompositorPopupDone { live_children });
-                }
-                BackendEvent::FrameReady { id } => {
-                    deferred.retain(|&d| d != id);
-                }
-                BackendEvent::PreferredScale { id, scale_factor } => {
-                    if self.entries.get(&id).is_some_and(|e| {
-                        matches!(e.scale_authority, ScaleAuthority::ProtocolFractional(_))
-                    }) {
-                        continue;
-                    }
-                    self.step_popup_tracking(
-                        id,
-                        PopupEvent::ScaleChanged { scale_factor },
-                        &mut deferred,
-                    );
-                }
-                BackendEvent::PreferredFractionalScale { id, scale_factor } => {
-                    let sanitized = sanitize_scale_factor(scale_factor);
-                    if let Some(entry) = self.entries.get_mut(&id) {
-                        entry.scale_authority = ScaleAuthority::ProtocolFractional(sanitized);
-                    }
-                    self.step_popup_tracking(
-                        id,
-                        PopupEvent::ScaleChanged {
-                            scale_factor: sanitized,
-                        },
-                        &mut deferred,
-                    );
-                }
-                BackendEvent::KeyboardFocus { id, focused } => {
-                    if self.entries.contains_key(&id) {
-                        self.step_popup(id, PopupEvent::KeyboardFocusChanged { focused });
-                        self.push_notification(PopupNotification::KeyboardFocusChanged {
-                            id,
-                            focused,
-                        });
-                    }
-                }
-                BackendEvent::EscapePressed { id } => {
-                    if self
-                        .entries
-                        .get(&id)
-                        .is_some_and(|e| e.state.is_open() && e.dismiss_on_escape)
-                    {
-                        self.dismiss(id, PopupDismissReason::Escape);
-                    }
-                }
-                BackendEvent::PointerButton {
-                    id,
-                    seat,
-                    serial,
-                    pressed,
-                    x,
-                    y,
-                } => {
-                    if pressed {
-                        let _ = self.serials.record(seat, serial, PopupInputKind::Pointer);
-                    }
-                    self.push_notification(PopupNotification::PointerButtonOnPopup {
-                        id,
-                        seat,
-                        serial,
-                        pressed,
-                        x,
-                        y,
-                    });
-                }
-                BackendEvent::SeatRemoved { seat } => {
-                    self.serials.invalidate_seat(seat);
-                }
-                BackendEvent::DisplayLost => {
-                    self.serials.invalidate_all();
-                    self.dismiss_all(PopupDismissReason::HostShutdown);
-                }
-            }
+        if !self.has_retryable_frames() {
+            self.reset_frame_retry();
         }
-        deferred
+        self.notifications.drain(..).collect()
     }
 
     /// Returns and clears buffered notifications without draining the platform queue.

@@ -75,6 +75,14 @@ impl KeyIndex {
         (self.built == Some(NodesId::of(nodes, commit))).then_some(self)
     }
 
+    #[inline]
+    pub(in crate::runtime) fn retained_bytes(&self) -> usize {
+        self.keys.capacity() * size_of::<(u64, u32)>()
+            + self.next_key.capacity() * size_of::<u32>()
+            + self.marks.capacity() * size_of::<(u64, u32)>()
+            + self.mark_chain.capacity() * size_of::<(u32, u32)>()
+    }
+
     pub(super) fn rest(&mut self) {
         self.built = None;
         self.seen = None;

@@ -387,4 +387,39 @@ impl RuntimeCore {
             rec.warn("brightness", key);
         }
     }
+
+    /// Applies a 5×4 sRGB colour-matrix filter to commands emitted by node `i`.
+    pub(in crate::runtime::paint::build) fn snapshot_apply_color_matrix(
+        &mut self,
+        i: usize,
+        matrix: crate::color_matrix::ColorMatrix,
+    ) {
+        let key = self.tree.nodes[i].key.as_deref();
+        let Some(rec) = self.paint.fast.snapshot.as_deref_mut() else { return };
+        let start = rec.node_cmd_start.min(rec.commands.len());
+        let mut untinted_media = false;
+        for cmd in &mut rec.commands[start..] {
+            match cmd {
+                PaintCommand::Fill { color, .. }
+                | PaintCommand::Border { color, .. }
+                | PaintCommand::Outline { color, .. }
+                | PaintCommand::Caret { color, .. } => *color = matrix.apply(*color),
+                PaintCommand::Text(run) => run.color = matrix.apply(run.color),
+                PaintCommand::Icon { tint, .. } | PaintCommand::Image { tint, .. } => {
+                    if let Some(t) = tint {
+                        *t = matrix.apply(*t);
+                    } else {
+                        untinted_media = true;
+                    }
+                }
+                PaintCommand::PushTransform(_)
+                | PaintCommand::PushClip(_)
+                | PaintCommand::PushOpacityGroup(_)
+                | PaintCommand::Pop => {}
+            }
+        }
+        if untinted_media {
+            rec.warn("color_matrix", key);
+        }
+    }
 }

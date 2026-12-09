@@ -74,7 +74,7 @@ pub(crate) struct PaintState {
     /// Last scale observation per node that has a scale or had one. See [`ScaleMotion`].
     pub(super) static_scales: HashMap<NodeId, ScaleSettle>,
     /// What the last paint painted, for subtrees that would paint it again (`paint_keep`).
-    pub(super) keep: paint_keep::PaintKeep,
+    pub(in crate::runtime) keep: paint_keep::PaintKeep,
     /// The composed turns `Inh::turn` points into, rebuilt each paint.
     pub(in crate::runtime) turn_scratch: Vec<Turn>,
     /// For nodes inside a turned layer: `(unturned_rect_pt, unturned_clip_px)`. Empty unless a
@@ -164,6 +164,7 @@ pub(crate) struct PaintState {
     pub(super) icon_aprons: Vec<[u32; 3]>,
     /// Retained state for in-place `El::shape_with_rev` splicing and quiet idle-paint skipping.
     pub(in crate::runtime) fast: super::content::shape_patch::PaintFastState,
+    pub(in crate::runtime) paint_gauge: procwatch::Lease,
     /// Still texts that copied their quads, for tests.
     #[cfg(test)]
     pub(super) quads_copied: u64,
@@ -176,6 +177,7 @@ impl PaintState {
     // codegen unit instead of shifting partitioning and dropping inlining in the paint walk.
     #[inline]
     pub(in crate::runtime) fn new() -> Self {
+        static PAINT_GAUGE: procwatch::Gauge = procwatch::Gauge::heap("rune.runtime.paint");
         Self {
             inh_scratch: Vec::new(),
             inh_cold: Vec::new(),
@@ -258,6 +260,7 @@ impl PaintState {
             paint_rank: None,
             icon_aprons: Vec::new(),
             fast: super::content::shape_patch::PaintFastState::default(),
+            paint_gauge: procwatch::Lease::empty(&PAINT_GAUGE),
             #[cfg(test)]
             quads_copied: 0,
         }
@@ -267,8 +270,6 @@ impl PaintState {
     pub(in crate::runtime) fn rest(&mut self, live_nodes: usize, live_inst: usize, idle_rest: bool, tree: &types::TreeState) {
         paint_keep::rest_paint_state(self, live_nodes, live_inst, idle_rest, tree);
     }
-
-
 
     #[cfg(test)]
     pub(in crate::runtime) fn reserve_element_shaders_for_test(&mut self, additional: usize) {
@@ -787,8 +788,6 @@ impl PaintState {
     pub(crate) fn materials(&self) -> &[crate::system_material::MaterialDraw] {
         &self.materials
     }
-
-
 
     #[cfg(any(test, all(target_os = "windows", feature = "windows-system-material")))]
     #[inline]
