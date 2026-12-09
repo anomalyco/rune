@@ -66,8 +66,16 @@ mod unix_tests;
 #[cfg(test)]
 mod virtual_set_pos_tests;
 
-#[cfg(all(feature = "accessibility", target_os = "macos"))]
+#[cfg(any(all(feature = "accessibility", target_os = "macos"), test))]
 mod macos;
+
+/// Installs the macOS `NSApplication` hooks for `AXManualAccessibility` and
+/// `AXEnhancedUserInterface` once per process so assistive and window-management clients
+/// can activate Rune's accessibility tree before querying any window's `NSView`.
+#[cfg(all(feature = "accessibility", target_os = "macos"))]
+pub(crate) fn install_macos_app_accessibility() {
+    macos::install_app_accessibility();
+}
 #[cfg(all(feature = "accessibility", target_os = "linux"))]
 mod unix;
 #[cfg(all(feature = "accessibility", target_os = "windows"))]
@@ -285,7 +293,7 @@ impl Inbox {
         };
     }
 
-    #[cfg_attr(not(all(feature = "accessibility", any(target_os = "linux", target_os = "ios"))), allow(dead_code))]
+    #[cfg_attr(not(any(all(feature = "accessibility", any(target_os = "linux", target_os = "ios", target_os = "macos")), test)), allow(dead_code))]
     fn deactivate(&mut self) {
         self.asked = Asked::Deactivate;
         self.actions.clear();
@@ -308,7 +316,7 @@ impl Inbox {
 
 /// What a client asked of the runtime's tree in this turn.
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
-#[cfg_attr(not(all(feature = "accessibility", any(target_os = "linux", target_os = "ios"))), allow(dead_code))]
+#[cfg_attr(not(any(all(feature = "accessibility", any(target_os = "linux", target_os = "ios", target_os = "macos")), test)), allow(dead_code))]
 enum Asked {
     #[default]
     Nothing,
@@ -625,6 +633,11 @@ impl Adapter {
         let queued = self.link.receive(rt, name);
         if !rt.a11y_active() {
             self.throttle.reset();
+            #[cfg(all(feature = "accessibility", target_os = "macos"))]
+            self.inner.deactivate();
+        } else {
+            #[cfg(all(feature = "accessibility", target_os = "macos"))]
+            self.inner.ensure_active();
         }
         queued
     }
