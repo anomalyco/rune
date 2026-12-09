@@ -256,6 +256,7 @@ impl TextSystem {
             color_replays: 0,
             color_icons: ColorIcons::default(),
             animated_icons: AnimatedIcons::default(),
+            dynamic_icons: DynamicIconCache::default(),
             shaped: 0,
             rebroken: 0,
             cluster_scratch: Vec::new(),

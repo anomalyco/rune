@@ -69,7 +69,7 @@ const FINITE_HOLD_SVG: &str = r#"<svg viewBox="0 0 24 24">
 fn nested_and_sibling_opacity_layers_render_consistently_across_sizes_and_times() {
     let plan = compile_anim(NESTED_OPACITY_SVG, 24.0);
     let mut anim = AnimatedIcons::default();
-    let ptr = 0x1001usize;
+    let ptr = IconCacheKey::Static(0x1001usize);
     assert!(anim.insert_plan(ptr, plan.clone()));
     let mut atlas = Atlas::new();
 
@@ -115,7 +115,7 @@ fn opacity_layer_pool_reuses_inner_buffers_without_dropping() {
 fn mid_wait_redraw_reuses_slot_and_wake_advances_pixel_identically() {
     let plan = compile_anim(FAST_SPINNER_SVG, 24.0);
     let mut anim = AnimatedIcons::default();
-    let ptr = 0x1002usize;
+    let ptr = IconCacheKey::Static(0x1002usize);
     assert!(anim.insert_plan(ptr, plan.clone()));
     let mut atlas = Atlas::new();
 
@@ -157,7 +157,7 @@ fn probed_next_frame_reuses_cached_coverage_with_fewer_rasterizations() {
     //     - Subsequent 1/30 s ticks: 1 rasterization per tick (not 2!).
     let fast = compile_anim(FAST_SPINNER_SVG, 24.0);
     let mut anim = AnimatedIcons::default();
-    let ptr = 0x2001usize;
+    let ptr = IconCacheKey::Static(0x2001usize);
     assert!(anim.insert_plan(ptr, fast.clone()));
     let mut atlas = Atlas::new();
 
@@ -197,7 +197,7 @@ fn probed_next_frame_reuses_cached_coverage_with_fewer_rasterizations() {
     //     rasterizations than current+probes) and yields pixel-identical coverage.
     let slow = compile_anim(SLOW_OPACITY_SVG, 24.0);
     let mut anim_slow = AnimatedIcons::default();
-    let sptr = 0x2002usize;
+    let sptr = IconCacheKey::Static(0x2002usize);
     assert!(anim_slow.insert_plan(sptr, slow.clone()));
     let mut atlas_slow = Atlas::new();
 
@@ -239,7 +239,7 @@ fn probed_next_frame_reuses_cached_coverage_with_fewer_rasterizations() {
 fn mirrored_time_jump_and_in_place_updates_preserve_exact_pixels() {
     let plan = compile_anim(FAST_SPINNER_SVG, 24.0);
     let mut anim = AnimatedIcons::default();
-    let ptr = 0x1003usize;
+    let ptr = IconCacheKey::Static(0x1003usize);
     assert!(anim.insert_plan(ptr, plan.clone()));
     let mut atlas = Atlas::new();
 
@@ -272,7 +272,7 @@ fn mirrored_time_jump_and_in_place_updates_preserve_exact_pixels() {
 fn finite_hold_and_finish_states_are_preserved() {
     let plan = compile_anim(FINITE_HOLD_SVG, 24.0);
     let mut anim = AnimatedIcons::default();
-    let ptr = 0x1004usize;
+    let ptr = IconCacheKey::Static(0x1004usize);
     assert!(anim.insert_plan(ptr, plan.clone()));
     let mut atlas = Atlas::new();
 
@@ -310,9 +310,9 @@ fn plans_and_slots_enforce_dual_entry_and_byte_caps() {
     let small_plan = compile_anim(FAST_SPINNER_SVG, 24.0);
     let mut anim = AnimatedIcons::default();
     for i in 0..MAX_CACHED_PLANS {
-        assert!(anim.insert_plan(0x10_000 + i, small_plan.clone()), "plan {i} should fit");
+        assert!(anim.insert_plan(IconCacheKey::Static(0x10_000 + i), small_plan.clone()), "plan {i} should fit");
     }
-    assert!(!anim.insert_plan(0x99_999, small_plan.clone()), "entry beyond MAX_CACHED_PLANS must be rejected");
+    assert!(!anim.insert_plan(IconCacheKey::Static(0x99_999), small_plan.clone()), "entry beyond MAX_CACHED_PLANS must be rejected");
     assert_eq!(anim.plans.len(), MAX_CACHED_PLANS);
     assert!(anim.plan_bytes <= PLAN_BYTES_BUDGET);
 
@@ -337,7 +337,7 @@ fn plans_and_slots_enforce_dual_entry_and_byte_caps() {
     let mut anim_heavy = AnimatedIcons::default();
     let mut accepted = 0usize;
     for i in 0..MAX_CACHED_PLANS {
-        if anim_heavy.insert_plan(0x20_000 + i, heavy_plan.clone()) {
+        if anim_heavy.insert_plan(IconCacheKey::Static(0x20_000 + i), heavy_plan.clone()) {
             accepted += 1;
         } else {
             break;
@@ -349,7 +349,7 @@ fn plans_and_slots_enforce_dual_entry_and_byte_caps() {
     // 3. Slots entry cap (MAX_SLOTS) with tiny icons (each 8x8 = 64 B, far below COVERAGE_BUDGET).
     let finite_plan = compile_anim(FINITE_HOLD_SVG, 24.0);
     let mut anim_slots = AnimatedIcons::default();
-    let ptr = 0x30_000usize;
+    let ptr = IconCacheKey::Static(0x30_000usize);
     assert!(anim_slots.insert_plan(ptr, finite_plan));
     let mut atlas = Atlas::new();
     // Without begin_frame, all slots are live in the same frame: beyond MAX_SLOTS returns None.
@@ -379,7 +379,7 @@ fn plans_and_slots_enforce_dual_entry_and_byte_caps() {
     // 4. Slots decoded-byte cap (COVERAGE_BUDGET) triggers well before MAX_SLOTS on large icons.
     let large_plan = compile_anim(SLOW_OPACITY_SVG, 24.0);
     let mut anim_bytes = AnimatedIcons::default();
-    let lptr = 0x40_000usize;
+    let lptr = IconCacheKey::Static(0x40_000usize);
     assert!(anim_bytes.insert_plan(lptr, large_plan));
     let mut atlas_large = Atlas::new();
     let px = 256u32; // 64 KiB per coverage buffer -> at most 32 buffers in 2 MiB budget.
@@ -402,7 +402,7 @@ fn custom_capped_rates_pace_waiting_until_at_configured_hz() {
         let rate = AnimRate::from_fps(hz);
         let step = 1.0 / f64::from(hz);
         let mut anim = AnimatedIcons::default();
-        let ptr = 0x5001usize;
+        let ptr = IconCacheKey::Static(0x5001usize);
         assert!(anim.insert_plan(ptr, fast.clone()));
         let mut atlas = Atlas::new();
 
@@ -444,7 +444,7 @@ fn display_rate_returns_moving_with_one_raster_per_tick_and_skips_unchanged_cove
     // 1. Fast spinner at DISPLAY_RATE: returns Moving on every tick with exactly 1 raster (zero probes).
     let fast = compile_anim(FAST_SPINNER_SVG, 24.0);
     let mut anim = AnimatedIcons::default();
-    let ptr = 0x5101usize;
+    let ptr = IconCacheKey::Static(0x5101usize);
     assert!(anim.insert_plan(ptr, fast.clone()));
     let mut atlas = Atlas::new();
 
@@ -481,7 +481,7 @@ fn display_rate_returns_moving_with_one_raster_per_tick_and_skips_unchanged_cove
     //    return changed == false, keep UV unchanged, and leave atlas.dirty untouched.
     let slow = compile_anim(SLOW_OPACITY_SVG, 24.0);
     let mut anim_slow = AnimatedIcons::default();
-    let sptr = 0x5102usize;
+    let sptr = IconCacheKey::Static(0x5102usize);
     assert!(anim_slow.insert_plan(sptr, slow));
     let mut atlas_slow = Atlas::new();
 
@@ -520,7 +520,7 @@ fn display_rate_preserves_flat_holds_finish_and_coexists_with_capped_rate_on_sam
     // 1. Flat hold [0, 0.2s] -> active Moving [0.2, 0.4s] -> Finished (>= 0.4s) under DISPLAY_RATE.
     let hold = compile_anim(FINITE_HOLD_SVG, 24.0);
     let mut anim = AnimatedIcons::default();
-    let ptr = 0x5201usize;
+    let ptr = IconCacheKey::Static(0x5201usize);
     assert!(anim.insert_plan(ptr, hold));
     let mut atlas = Atlas::new();
 
@@ -546,7 +546,7 @@ fn display_rate_preserves_flat_holds_finish_and_coexists_with_capped_rate_on_sam
 
     // 2. Two instances of the same indefinite icon at 30 Hz and DISPLAY_RATE must not alias slots.
     let fast = compile_anim(FAST_SPINNER_SVG, 24.0);
-    let fptr = 0x5202usize;
+    let fptr = IconCacheKey::Static(0x5202usize);
     assert!(anim.insert_plan(fptr, fast));
     let q_30 = anim
         .frame_quad(&mut atlas, fptr, (24, 24.0), [0.0, 0.0], Facing::Upright, 1.0, AnimRate::ICON_DEFAULT, 0.0, 0.0, 10)
@@ -570,7 +570,7 @@ fn controlled_playback_play_pause_reverse_loops_seek_reduced_motion_and_rate_com
     assert_ne!(cov_start, cov_mid, "ramp coverage must change over time");
 
     let mut anim = AnimatedIcons::default();
-    let ptr = 0x6100usize;
+    let ptr = IconCacheKey::Static(0x6100usize);
     assert!(anim.insert_plan(ptr, plan));
     assert_eq!(anim.clip_info(ptr), Some((0.5, true)));
     let mut atlas = Atlas::new();

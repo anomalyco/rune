@@ -490,7 +490,7 @@ fn icon_and_pixels_image_bypass_atlases() {
         .iter()
         .filter_map(|c| match c {
             PaintCommand::Icon { rect, name, svg, view_box, tint, rotation } => {
-                Some((*rect, *name, *svg, *view_box, *tint, *rotation))
+                Some((*rect, name.as_ref(), svg.as_ref(), *view_box, *tint, *rotation))
             }
             _ => None,
         })

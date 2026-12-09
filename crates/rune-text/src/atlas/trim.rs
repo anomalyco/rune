@@ -1,6 +1,7 @@
 //! Rest-time and periodic soft shrinking of glyph atlas CPU shadow buffers and lookup tables.
 
 use super::{ATLAS_CPU_START_ROWS, ATLAS_SIZE, Atlas, union_rows};
+use crate::IconCacheKey;
 
 pub(crate) static ATLAS_GAUGE: procwatch::Gauge = procwatch::Gauge::heap("rune.text.atlas");
 
@@ -97,5 +98,14 @@ impl Atlas {
         }
         self.sync_gauge();
         self.outlines.trim_unused();
+    }
+
+    pub(crate) fn evict_dynamic_icon(&mut self, id: u64) {
+        self.icons.retain(|k, _| k.icon != IconCacheKey::Dynamic(id));
+    }
+
+    #[cfg(test)]
+    pub(crate) fn has_icon_key(&self, key: IconCacheKey) -> bool {
+        self.icons.keys().any(|k| k.icon == key)
     }
 }

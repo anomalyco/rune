@@ -99,7 +99,7 @@ impl RuntimeCore {
         let s = self.env.scale;
         let link_fx = self.tree.nodes[i].text.is_some().then(|| self.link_fx(i));
         let node_id = self.tree.nodes[i].id;
-        let text_color = self.tree.nodes[i].vis.icon.map(|(_, c)| c)
+        let text_color = self.tree.nodes[i].vis.icon.as_ref().map(|(_, c)| *c)
             .or_else(|| self.tree.nodes[i].text.as_ref().map(|sp| sp.color))
             .map(|c| self.color(node_id, P_TEXT, c));
         // A terminal's cell grid paints its rows itself (`grid.rs`).
@@ -110,8 +110,8 @@ impl RuntimeCore {
         self.fill_visible_by_line(i, b.r, b.exact_off, b.sc, b.cover, b.scale_motion, b.rest, b.moving_to_one, b.gliding, b.shown);
         let group = group_lit(&self.scene, &self.tree.nodes[i], b.group);
         self.paint_box_shape_and_pixels(i, &b);
-        if let (Some((ic, _)), Some(tc)) = (self.tree.nodes[i].vis.icon, text_color) {
-            self.paint_leaf_icon(i, &b, ic, group, tc);
+        if let (Some((ic, _)), Some(tc)) = (self.tree.nodes[i].vis.icon.clone(), text_color) {
+            self.paint_leaf_icon(i, &b, &ic, group, tc);
             None
         } else if self.tree.nodes[i].text.as_deref().is_some_and(|t| t.positioned().is_some()) {
             let text_start = self.instances.len();

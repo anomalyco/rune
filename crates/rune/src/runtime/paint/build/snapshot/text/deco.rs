@@ -374,8 +374,8 @@ impl RuntimeCore {
             if let Some(rec) = self.paint.fast.snapshot.as_deref_mut() {
                 rec.push(PaintCommand::Icon {
                     rect: xywh_pt([at[0], at[1], drawn, drawn], inv_s),
-                    name: pi.icon.name,
-                    svg: pi.icon.body,
+                    name: std::borrow::Cow::Borrowed(pi.icon.name),
+                    svg: std::borrow::Cow::Borrowed(pi.icon.body),
                     view_box: icon_view_box(pi.icon),
                     tint,
                     rotation: 0.0,
@@ -448,8 +448,8 @@ impl RuntimeCore {
             if let Some(rec) = self.paint.fast.snapshot.as_deref_mut() {
                 rec.push(PaintCommand::Icon {
                     rect: xywh_pt([at[0], at[1], drawn[0], drawn[0]], inv_s),
-                    name: icon.name,
-                    svg: icon.body,
+                    name: std::borrow::Cow::Borrowed(icon.name),
+                    svg: std::borrow::Cow::Borrowed(icon.body),
                     view_box: icon_view_box(icon),
                     tint,
                     rotation: 0.0,

@@ -74,6 +74,12 @@ pub use place::SurfacePlace;
 #[doc(hidden)]
 pub use readback::CopyPixels;
 pub use readback::FrameRgba;
+pub use svg::sanitize::SanitizedSvg;
+pub use svg::sanitize::SvgDiagnostic;
+pub use svg::sanitize::SvgDiagnosticKind;
+pub use svg::sanitize::SvgLimits;
+pub use svg::sanitize::admit_icon_svg;
+pub use svg::sanitize::sanitize_svg;
 #[doc(hidden)]
 pub use svg::svg_rgba;
 pub use svg::svg_rgba_cover;

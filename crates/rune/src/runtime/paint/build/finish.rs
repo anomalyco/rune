@@ -501,7 +501,23 @@ impl RuntimeCore {
             self.edit.caret_blink.deactivate();
         }
         if !self.paint.icon_anim_clocks.is_empty() {
-            self.paint.icon_anim_clocks.retain(|(id, _, _), _| self.tree.node_index.contains_key(id));
+            let tree = &self.tree;
+            self.paint.icon_anim_clocks.retain(|&(id, scope_id, icon_key), _| {
+                let Some(&idx) = tree.node_index.get(&id) else { return false };
+                let n = &tree.nodes[idx];
+                if scope_id == id.0 {
+                    return n.vis.icon.as_ref().is_some_and(|(ic, _)| ic.cache_key() == icon_key);
+                }
+                // Paragraph-split (`ISOLATE`) and middle-elided chip pills paint with shifted byte
+                // offsets in `scope_id`, so retain live pill clocks by `(id, icon_key)`.
+                n.text.as_ref().is_some_and(|t| {
+                    t.cold.pills.iter().any(|p| {
+                        p.icon.is_some_and(|ic| {
+                            crate::text::IconCacheKey::Static(ic as *const crate::text::Icon as usize) == icon_key
+                        })
+                    })
+                })
+            });
         }
         if !self.paint.last_anchor_targets.is_empty() {
             self.paint.last_anchor_targets.retain(|id, _| self.tree.node_index.contains_key(id));

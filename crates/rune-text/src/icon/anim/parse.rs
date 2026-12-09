@@ -3,7 +3,7 @@
 //! Enforces hard caps BEFORE allocating on every untrusted input dimension (body length, nesting
 //! depth, element count, shape count, opacity-layer count, animation track count, path bytes &
 //! commands, polyline points, keyframes, transform ops, clock ranges, and coordinate bounds).
-//! Shared cap numbers match OpenCode Desktop's SVG sanitizer (`opencode-plugin-runtime::svg`).
+//! Shared cap numbers are sourced directly from `rune_image::SvgLimits`.
 
 use zeno::{Cap, Fill, Join, Transform};
 
@@ -18,30 +18,30 @@ pub(super) use scan::rotate_transform;
 use scan::{Tok, XmlScanner, find_attr, parse_bounded_numbers, parse_dim, parse_finite, parse_opacity_opt, parse_transform_bounded};
 use track::parse_track;
 
-/// Shared defence-in-depth caps (matching `opencode-plugin-runtime::svg`).
-pub const MAX_SVG_BYTES: usize = 32 * 1024;
-pub const MAX_DEPTH: usize = 16;
-pub const MAX_ELEMENTS: usize = 128;
-pub const MAX_SHAPES: usize = 64;
-pub const MAX_LAYERS: usize = 8;
-pub const MAX_ANIMATIONS: usize = 16;
-pub const MAX_PATH_BYTES: usize = 16 * 1024;
-pub const MAX_PATH_COMMANDS: usize = 1024;
-pub const MAX_POINTS_NUMBERS: usize = 1024;
-pub const MAX_KEYFRAMES: usize = 64;
-pub const MAX_TRANSFORM_OPS: usize = 8;
-pub const MIN_VIEW_DIM: f32 = 1.0;
-pub const MAX_VIEW_DIM: f32 = 4096.0;
-pub const MIN_DUR_SECS: f32 = 0.016;
-pub const MAX_CLOCK_SECS: f32 = 3600.0;
-pub const MAX_REPEAT_COUNT: f32 = 10_000.0;
-pub const MAX_COORD: f32 = 4096.0;
-pub const MAX_STROKE_WIDTH: f32 = 256.0;
-pub const MAX_SCALE: f32 = 64.0;
-pub const MAX_SKEW_DEG: f32 = 85.0;
-pub const MIN_SPLINE_Y: f32 = -4.0;
-pub const MAX_SPLINE_Y: f32 = 5.0;
-const MAX_ATTRS_PER_TAG: usize = 32;
+/// Shared defence-in-depth caps sourced directly from `rune_image::SvgLimits`.
+pub const MAX_SVG_BYTES: usize = rune_image::SvgLimits::MAX_SVG_BYTES;
+pub const MAX_DEPTH: usize = rune_image::SvgLimits::MAX_DEPTH;
+pub const MAX_ELEMENTS: usize = rune_image::SvgLimits::MAX_ELEMENTS;
+pub const MAX_SHAPES: usize = rune_image::SvgLimits::MAX_SHAPES;
+pub const MAX_LAYERS: usize = rune_image::SvgLimits::MAX_LAYERS;
+pub const MAX_ANIMATIONS: usize = rune_image::SvgLimits::MAX_ANIMATIONS;
+pub const MAX_PATH_BYTES: usize = rune_image::SvgLimits::MAX_PATH_BYTES;
+pub const MAX_PATH_COMMANDS: usize = rune_image::SvgLimits::MAX_PATH_COMMANDS;
+pub const MAX_POINTS_NUMBERS: usize = rune_image::SvgLimits::MAX_POINTS_NUMBERS;
+pub const MAX_KEYFRAMES: usize = rune_image::SvgLimits::MAX_KEYFRAMES;
+pub const MAX_TRANSFORM_OPS: usize = rune_image::SvgLimits::MAX_TRANSFORM_OPS;
+pub const MIN_VIEW_DIM: f32 = rune_image::SvgLimits::MIN_VIEW_DIM;
+pub const MAX_VIEW_DIM: f32 = rune_image::SvgLimits::MAX_VIEW_DIM;
+pub const MIN_DUR_SECS: f32 = rune_image::SvgLimits::MIN_DUR_SECS;
+pub const MAX_CLOCK_SECS: f32 = rune_image::SvgLimits::MAX_CLOCK_SECS;
+pub const MAX_REPEAT_COUNT: f32 = rune_image::SvgLimits::MAX_REPEAT_COUNT;
+pub const MAX_COORD: f32 = rune_image::SvgLimits::MAX_COORD;
+pub const MAX_STROKE_WIDTH: f32 = rune_image::SvgLimits::MAX_STROKE_WIDTH;
+pub const MAX_SCALE: f32 = rune_image::SvgLimits::MAX_SCALE;
+pub const MAX_SKEW_DEG: f32 = rune_image::SvgLimits::MAX_SKEW_DEG;
+pub const MIN_SPLINE_Y: f32 = rune_image::SvgLimits::MIN_SPLINE_Y;
+pub const MAX_SPLINE_Y: f32 = rune_image::SvgLimits::MAX_SPLINE_Y;
+const MAX_ATTRS_PER_TAG: usize = rune_image::SvgLimits::MAX_ATTRS_PER_TAG;
 
 const NON_RENDERING: [&str; 15] = [
     "defs", "clipPath", "mask", "symbol", "linearGradient", "radialGradient", "pattern", "marker",

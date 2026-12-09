@@ -23,6 +23,7 @@ mod group_opacity;
 mod hold_layout;
 mod hover_scale;
 mod icon_anim_fps;
+mod icon_dynamic;
 mod icon_playback;
 mod icon_stroke_scale;
 mod id_pruning;

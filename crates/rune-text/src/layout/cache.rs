@@ -421,6 +421,7 @@ impl TextSystem {
         self.family_stacks.clear();
         self.color_icons.trim();
         self.animated_icons.trim(keep_held);
+        self.dynamic_icons.trim();
         self.glyph_cache.drop_orphans();
         crate::measure::rest();
     }
