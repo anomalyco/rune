@@ -1,12 +1,20 @@
 #![forbid(unsafe_code)]
 
-//! Deterministic static HTML/CSS extraction, script-tag stripping, and per-viewport diff stats.
+//! Deterministic static HTML/CSS extraction and per-viewport diff stats.
+//!
+//! Shared across `rune` and `rune-cli` via `#[path]`: must remain free of `crate::` imports
+//! (use only `std` and `super::`).
 
 use std::collections::BTreeMap;
 
-use super::manifest::ViewportDiffStats;
+use super::manifest::{MAX_SAMPLE_CHANGES, ViewportDiffStats};
+use super::sanitize::{
+    find_closing_tag_end_ci, find_closing_tag_span_ci, find_tag_end, sanitize_html_fragment,
+    starts_with_tag_ci,
+};
 
-const MAX_SAMPLE_CHANGES: usize = 12;
+pub use super::sanitize::strip_script_tags;
+
 const MAX_SAMPLE_CHARS: usize = 160;
 
 /// Borrowed inputs for [`compute_viewport_diff`].
@@ -53,39 +61,10 @@ pub fn count_html_elements(html: &str) -> usize {
     count
 }
 
-/// Strips `<script ...>...</script>` blocks (case-insensitive) from exported HTML fragments so
-/// static snapshot frames remain pure markup even when read from arbitrary capture directories.
-pub fn strip_script_tags(html: &str) -> String {
-    let bytes = html.as_bytes();
-    let mut out = String::with_capacity(html.len());
-    let mut cursor = 0;
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == b'<' && starts_with_tag_ci(bytes, i + 1, b"script") {
-            out.push_str(&html[cursor..i]);
-            let search_from = find_tag_end(bytes, i + 1).map_or(bytes.len(), |end| end + 1);
-            if let Some(close_end) = find_closing_tag_end_ci(bytes, search_from, b"script") {
-                cursor = close_end;
-                i = close_end;
-            } else {
-                // Unclosed `<script>` consumes the remainder defensively.
-                cursor = bytes.len();
-                break;
-            }
-        } else {
-            i += 1;
-        }
-    }
-    if cursor < html.len() {
-        out.push_str(&html[cursor..]);
-    }
-    out
-}
-
 /// Splits a standalone exported HTML page (such as `rune --html` output) into `(body_html, css)`.
 ///
 /// Extracts all `<style ...>...</style>` blocks into `css`, isolates `<body>...</body>` when
-/// present, and strips `<script>` blocks from the resulting markup.
+/// present, and sanitizes the resulting body fragment to a fixed point.
 pub fn split_exported_html(raw_html: &str) -> (String, String) {
     let cleaned = strip_script_tags(raw_html);
     let bytes = cleaned.as_bytes();
@@ -128,7 +107,7 @@ pub fn split_exported_html(raw_html: &str) -> (String, String) {
 
     let body =
         extract_body_inner(&without_styles).unwrap_or_else(|| without_styles.trim().to_owned());
-    (strip_script_tags(&body), css)
+    (sanitize_html_fragment(&body), css)
 }
 
 /// Extracts trimmed, entity-decoded visible text runs from an HTML fragment.
@@ -385,50 +364,6 @@ fn extract_body_inner(html: &str) -> Option<String> {
             let end = find_closing_tag_span_ci(bytes, start, b"body")
                 .map_or(bytes.len(), |(close_start, _)| close_start);
             return Some(html[start..end].trim().to_owned());
-        }
-        i += 1;
-    }
-    None
-}
-
-fn starts_with_tag_ci(bytes: &[u8], start: usize, tag: &[u8]) -> bool {
-    let Some(slice) = bytes.get(start..start + tag.len()) else {
-        return false;
-    };
-    if !slice.eq_ignore_ascii_case(tag) {
-        return false;
-    }
-    match bytes.get(start + tag.len()) {
-        None => true,
-        Some(&b) => b.is_ascii_whitespace() || matches!(b, b'>' | b'/'),
-    }
-}
-
-fn find_tag_end(bytes: &[u8], mut i: usize) -> Option<usize> {
-    let mut quote: Option<u8> = None;
-    while i < bytes.len() {
-        let b = bytes[i];
-        match quote {
-            Some(q) if b == q => quote = None,
-            Some(_) => {}
-            None if b == b'"' || b == b'\'' => quote = Some(b),
-            None if b == b'>' => return Some(i),
-            None => {}
-        }
-        i += 1;
-    }
-    None
-}
-
-fn find_closing_tag_end_ci(bytes: &[u8], start: usize, tag: &[u8]) -> Option<usize> {
-    find_closing_tag_span_ci(bytes, start, tag).map(|(_, end)| end)
-}
-
-fn find_closing_tag_span_ci(bytes: &[u8], mut i: usize, tag: &[u8]) -> Option<(usize, usize)> {
-    while i + 2 + tag.len() <= bytes.len() {
-        if bytes[i] == b'<' && bytes[i + 1] == b'/' && starts_with_tag_ci(bytes, i + 2, tag) {
-            let end = find_tag_end(bytes, i + 2 + tag.len())?;
-            return Some((i, end + 1));
         }
         i += 1;
     }

@@ -6,7 +6,7 @@
 //! emits one isolated static frame per viewport width (preserving wide-only elements and
 //! supporting more than six widths without changing single-sheet `@media` folding), stores all
 //! assets content-addressed by `blake3` digest under `assets/`, renders a comparison page usable
-//! with JavaScript disabled, and optionally attaches a standalone story WASM artifact loaded
+//! with JavaScript disabled, and optionally attaches a standalone story WASM artifact tree loaded
 //! strictly on explicit reviewer activation.
 //!
 //! Zero runtime overhead in normal apps: none of these types live inside `App`, `Runtime`, or the
@@ -16,9 +16,13 @@ pub mod assets;
 pub mod bundle;
 pub mod codec;
 pub mod diff;
+pub mod fs_safe;
 pub mod manifest;
 pub mod mode;
 pub mod render;
+pub mod sanitize;
+pub mod script_summary;
+pub mod validate;
 
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -31,13 +35,17 @@ pub use diff::{
     ViewportDiffInput, compute_viewport_diff, count_html_elements, extract_visible_text_tokens,
     split_exported_html, strip_script_tags,
 };
+pub use fs_safe::ByteBudget;
 pub use manifest::{
     ActionStep, AssetRole, BundleDiffSummary, CapabilitiesSpec, FORMAT_ID, GitMetadata,
-    HandoffMeasurement, HashedAsset, InteractiveSpec, JSPI_MIN_BROWSERS, MAX_ACTIONS, MAX_ASSETS,
-    MAX_MANIFEST_BYTES, MAX_SINGLE_ASSET_BYTES, MAX_TOTAL_BUNDLE_BYTES, MAX_VIEWPORTS,
-    PreviewManifest, PreviewTheme, RECOMMENDED_INTERACTIVE_WARN_BYTES, SCHEMA_VERSION,
-    ScenarioMetadata, SecurityPolicy, ViewportAssets, ViewportDiffStats, content_hash,
-    hashed_asset_rel_path, is_safe_relative_asset_path, is_valid_blake3_hex, sanitize_slug,
+    HandoffMeasurement, HashedAsset, InteractiveSpec, JSPI_MIN_BROWSERS, MAX_ACTIONS,
+    MAX_ASSET_DEPTH, MAX_ASSET_PATH_BYTES, MAX_ASSETS, MAX_MANIFEST_BYTES, MAX_NOTES,
+    MAX_RECOMMENDED_HEADERS, MAX_SAMPLE_CHANGES, MAX_SINGLE_ASSET_BYTES, MAX_TOTAL_BUNDLE_BYTES,
+    MAX_VIEWPORTS, PreviewManifest, PreviewTheme, RECOMMENDED_INTERACTIVE_WARN_BYTES,
+    SCHEMA_VERSION, ScenarioMetadata, SecurityPolicy, ViewportAssets, ViewportDiffStats,
+    canonical_security_policy, content_hash, hashed_asset_rel_path, is_safe_path_segment,
+    is_safe_relative_asset_path, is_safe_relative_subpath, is_valid_blake3_hex,
+    is_windows_reserved_device_name, sanitize_slug,
 };
 pub use mode::{
     BrowserCapabilities, FallbackReason, PreviewEffect, PreviewEvent, PreviewMode,
@@ -47,6 +55,12 @@ pub use render::{
     build_security_policy, escape_html, format_bytes, render_chrome_css, render_index_html,
     render_interactive_loader_js, render_snapshot_frame_html,
 };
+pub use sanitize::{escape_style_text, sanitize_html_fragment, validate_svg_still};
+
+/// Base stylesheet matching `tooling::html`'s `DEFAULT_TEMPLATE` so direct `capture_app` exports
+/// render identically to `--html` CLI exports.
+const DEFAULT_CAPTURE_BASE_CSS: &str =
+    ":root{--rune-sans:system-ui,sans-serif;--rune-mono:ui-monospace,monospace}body{margin:0}\n";
 
 /// Options describing a deterministic story preview capture.
 #[derive(Debug, Clone, PartialEq)]
@@ -103,6 +117,8 @@ pub struct CapturedViewport {
     pub html: String,
     pub css: String,
     pub node_count: usize,
+    pub omitted_input_nodes: usize,
+    pub omitted_secure_nodes: usize,
 }
 
 /// Set of captured viewports for one side (`head` or `baseline`) of a story comparison.
@@ -113,9 +129,12 @@ pub struct CapturedSide {
 
 /// Captures a settled `App<S>` across `widths` without creating a GPU device.
 ///
-/// Calls the static HTML exporter independently for each width (`page(&[(w, nodes)])`) so
-/// wide-only elements stay in the exported tree and bundles can capture up to [`MAX_VIEWPORTS`]
-/// widths cleanly without relying on 6-width single-sheet `@media` folding.
+/// Scopes headless runtime state to the calling thread via `HeadlessScopeGuard` (restored on
+/// return or unwind). Calls the static HTML exporter independently for each width
+/// (`page(&[(w, nodes)])`) so wide-only elements stay in the exported tree and bundles can
+/// capture up to [`MAX_VIEWPORTS`] widths cleanly without relying on 6-width single-sheet
+/// `@media` folding. Prepends the same `:root` font custom properties and `body{margin:0}` reset
+/// as `--html` CLI exports, and counts visible input/secure subtrees skipped by static export.
 pub fn capture_app<S: 'static>(
     app: crate::app::App<S>,
     scene: Option<&str>,
@@ -148,9 +167,9 @@ pub fn capture_app<S: 'static>(
         return Err("viewport height must be greater than 0".to_owned());
     }
 
+    let _scope = super::HeadlessScopeGuard::enter();
     let (fit_height, document) = (app.fit_content_height, app.web_document);
     let dark = theme == PreviewTheme::Dark;
-    crate::credentials::note_headless_runtime();
     let (spec, state, _shared, mut runtime) = app.try_into_parts(scene)?;
     runtime.respect_user_font_smoothing = false;
     let mut rt = super::runtime_for_configured(
@@ -172,15 +191,19 @@ pub fn capture_app<S: 'static>(
     for width_px in normalized {
         core.set_viewport((width_px as f32, height as f32), scale);
         super::html::settle_core(core, &mut driver);
+        let (omitted_input_nodes, omitted_secure_nodes) = core.export_omitted_counts();
         let nodes = core.export_nodes();
         let node_count = nodes.len();
-        let (html, css) = crate::runtime::web_export::page(&[(width_px as f32, nodes)]);
+        let (html, raw_css) = crate::runtime::web_export::page(&[(width_px as f32, nodes)]);
+        let css = format!("{DEFAULT_CAPTURE_BASE_CSS}{raw_css}");
         viewports.push(CapturedViewport {
             width_px,
             height_px: height,
             html,
             css,
             node_count,
+            omitted_input_nodes,
+            omitted_secure_nodes,
         });
     }
     Ok(CapturedSide { viewports })
@@ -225,8 +248,8 @@ pub fn build_story_bundle(
                 baseline_css,
                 baseline_nodes,
                 baseline_still: None,
-                omitted_input_nodes: 0,
-                omitted_secure_nodes: 0,
+                omitted_input_nodes: h.omitted_input_nodes,
+                omitted_secure_nodes: h.omitted_secure_nodes,
             }
         })
         .collect();
@@ -276,6 +299,6 @@ pub fn export_story_bundle<S: 'static>(
     Ok(bundle)
 }
 
-#[cfg(test)]
+#[cfg(all(test, not(target_arch = "wasm32")))]
 #[path = "preview_tests.rs"]
 mod tests;

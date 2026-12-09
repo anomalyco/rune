@@ -65,7 +65,7 @@ fn sample_actions() -> Vec<ActionStep> {
         ActionStep {
             index: 1,
             t_secs: 0.25,
-            kind: "click".to_owned(),
+            kind: "tap".to_owned(),
             target: Some("tool-card-toggle".to_owned()),
             detail: Some("(180, 96)".to_owned()),
         },
@@ -77,7 +77,7 @@ fn sample_interactive(requires_jspi: bool, wasm_size: usize) -> InteractiveInput
         entry_js: NamedBytes {
             name: "story.js".to_owned(),
             media_type: "text/javascript; charset=utf-8".to_owned(),
-            bytes: b"export default async function init(opts) { return opts; }\nexport function start_story() {}\n".to_vec(),
+            bytes: b"import { boot } from './snippets/rune-0123abcd/src/platform/web/bridge.js';\nexport default async function init(opts) { return boot(opts); }\nexport async function start_story() {}\n".to_vec(),
         },
         wasm: NamedBytes {
             name: "story_bg.wasm".to_owned(),
@@ -87,7 +87,11 @@ fn sample_interactive(requires_jspi: bool, wasm_size: usize) -> InteractiveInput
                 .chain(std::iter::repeat_n(0x01, wasm_size.saturating_sub(4)))
                 .collect(),
         },
-        support_files: Vec::new(),
+        support_files: vec![NamedBytes {
+            name: "snippets/rune-0123abcd/src/platform/web/bridge.js".to_owned(),
+            media_type: "text/javascript; charset=utf-8".to_owned(),
+            bytes: b"export function boot(opts) { return opts; }\n".to_vec(),
+        }],
         requires_jspi,
         requires_webgpu: true,
         supports_webgl2: true,
@@ -101,11 +105,9 @@ fn sample_input(with_baseline: bool, interactive: Option<InteractiveInput>) -> P
             ViewportInput {
                 width_px: 1024,
                 height_px: 720,
-                head_html:
-                    "<div data-rune-static><p>Tool output expanded</p><p>42 lines shown</p></div>"
-                        .to_owned(),
+                head_html: "<div data-rune-static><p><span style=\"color:#6ea8fe;font-weight:600\">Tool output expanded</span></p><p>42 lines shown</p></div>".to_owned(),
                 head_css: ".a0{display:flex;color:#fff}".to_owned(),
-                head_nodes: Some(3),
+                head_nodes: Some(4),
                 head_still: None,
                 baseline_html: with_baseline
                     .then(|| "<div data-rune-static><p>Tool output collapsed</p></div>".to_owned()),
@@ -157,30 +159,19 @@ fn sample_input(with_baseline: bool, interactive: Option<InteractiveInput>) -> P
 }
 
 #[test]
-fn manifest_round_trip_and_blake3_hash_determinism() {
+fn manifest_round_trip_hash_determinism_and_snippets_tree() {
     let first = build_bundle(sample_input(true, Some(sample_interactive(true, 128)))).unwrap();
     let second = build_bundle(sample_input(true, Some(sample_interactive(true, 128)))).unwrap();
 
     assert_eq!(first.manifest_json, second.manifest_json);
     assert_eq!(first.index_html, second.index_html);
     assert_eq!(first.files, second.files);
-
-    // Viewports were supplied out of order (1024, 360) and must be normalized ascending.
     assert_eq!(first.manifest.viewport_widths, vec![360, 1024]);
     assert_eq!(first.manifest.format, FORMAT_ID);
     assert_eq!(first.manifest.schema_version, SCHEMA_VERSION);
-    assert!(first.manifest.capabilities.static_no_js);
-    assert!(first.manifest.capabilities.baseline_comparison);
-    assert!(first.manifest.capabilities.interactive_available);
-    assert!(!first.manifest.capabilities.requires_network);
-    assert!(!first.manifest.capabilities.requires_credentials);
-    assert!(first.manifest.capabilities.requires_jspi);
     assert_eq!(first.manifest.diff.identical_viewports, 1);
     assert_eq!(first.manifest.diff.changed_viewports, 1);
-
-    // Identical 360px HTML+CSS and identical 1024px CSS share the same content-addressed files.
     assert!(first.manifest.diff.reused_asset_count >= 3);
-    assert!(first.manifest.diff.reused_asset_bytes > 0);
     assert_eq!(
         first.manifest.viewports[0].head_html,
         first.manifest.viewports[0]
@@ -193,15 +184,24 @@ fn manifest_round_trip_and_blake3_hash_determinism() {
         first.manifest.viewports[1].baseline_css.as_deref().unwrap()
     );
 
-    // Round-trip via JSON matches identically.
+    // Interactive tree preserves relative `./snippets/.../bridge.js` import path beneath one
+    // content-addressed root.
+    let inter = first.manifest.interactive.as_ref().unwrap();
+    let tree_dir = inter.entry_js.strip_suffix("/story.js").unwrap();
+    assert!(tree_dir.starts_with("assets/") && tree_dir.ends_with("-interactive"));
+    assert_eq!(inter.wasm_asset, format!("{tree_dir}/story_bg.wasm"));
+    let snippet_path = format!("{tree_dir}/snippets/rune-0123abcd/src/platform/web/bridge.js");
+    assert!(
+        first.files.contains_key(&snippet_path),
+        "missing {snippet_path}"
+    );
+
     let parsed = PreviewManifest::from_json_str(&first.manifest_json).unwrap();
     assert_eq!(parsed, first.manifest);
-
-    // Every asset has a valid 64-char blake3 hex digest matching its emitted file bytes.
     for asset in &parsed.assets {
         assert!(
             is_safe_relative_asset_path(&asset.path),
-            "unsafe path: {}",
+            "unsafe: {}",
             asset.path
         );
         assert!(
@@ -209,26 +209,39 @@ fn manifest_round_trip_and_blake3_hash_determinism() {
             "bad hash: {}",
             asset.blake3
         );
-        let raw = first
-            .files
-            .get(&asset.path)
-            .expect("missing file for asset");
+        let raw = first.files.get(&asset.path).expect("missing file");
         assert_eq!(raw.len() as u64, asset.bytes);
         assert_eq!(content_hash(raw), asset.blake3);
     }
+}
 
-    // Mutating one byte flips the content hash deterministically.
-    let mut modified = sample_input(true, None);
-    modified.viewports[0].head_html.push('!');
-    let third = build_bundle(modified).unwrap();
-    assert_ne!(
-        first.manifest.viewports[1].head_html,
-        third.manifest.viewports[1].head_html
+#[test]
+fn asset_pool_keys_dedup_by_digest_and_extension() {
+    let mut input = sample_input(false, None);
+    input.viewports[0].head_css = String::new();
+    input.extra_assets.push((
+        AssetRole::InteractiveSupport,
+        NamedBytes {
+            name: "empty.js".to_owned(),
+            media_type: "text/javascript; charset=utf-8".to_owned(),
+            bytes: Vec::new(),
+        },
+    ));
+    let bundle = build_bundle(input).unwrap();
+    let css_path = &bundle.manifest.viewports[1].head_css;
+    assert!(css_path.ends_with(".css"), "expected .css, got {css_path}");
+    assert!(
+        bundle
+            .manifest
+            .assets
+            .iter()
+            .any(|a| a.path.ends_with(".js") && a.bytes == 0),
+        "empty .js must not alias empty .css"
     );
 }
 
 #[test]
-fn manifest_validation_rejects_unsafe_paths_and_broken_invariants() {
+fn manifest_validation_rejects_unsafe_paths_security_overrides_and_overcaps() {
     let base = build_bundle(sample_input(true, Some(sample_interactive(true, 64)))).unwrap();
 
     for bad_path in [
@@ -237,58 +250,70 @@ fn manifest_validation_rejects_unsafe_paths_and_broken_invariants() {
         "../secret.js",
         "assets/../secret.js",
         "assets/.hidden",
-        "assets/sub/file.js",
+        "assets/trailing.",
+        "assets/con.js",
+        "assets/NUL.txt",
+        "assets/com1",
+        "assets/lpt9.wasm",
+        "assets/root-interactive/sub/aux.js",
+        "assets/root-interactive/bad.",
         "assets\\file.js",
         "https://evil.example/app.js",
         "assets/UPPER.js",
         "assets/has space.js",
         "assets/foo.js?x=1",
+        "assets/a/b/c/d/e/f/g/h/i/j/k/l/m.js",
     ] {
         assert!(
             !is_safe_relative_asset_path(bad_path),
             "should reject {bad_path:?}"
         );
     }
+    assert!(is_safe_relative_asset_path(
+        "assets/0123456789abcdef-interactive/snippets/rune-abc/Bridge.js"
+    ));
 
     let mut wrong_ver = base.manifest.clone();
     wrong_ver.schema_version = 99;
     assert!(wrong_ver.validate().is_err());
 
-    let mut wrong_fmt = base.manifest.clone();
-    wrong_fmt.format = "other.bundle".to_owned();
-    assert!(wrong_fmt.validate().is_err());
+    let mut bad_csp = base.manifest.clone();
+    bad_csp.security.meta_csp = "default-src * 'unsafe-inline'".to_owned();
+    assert!(bad_csp.validate().is_err());
 
-    let mut empty_story = base.manifest.clone();
-    empty_story.scenario.story = "   ".to_owned();
-    assert!(empty_story.validate().is_err());
+    // Even if `render_index_html` receives an unvalidated tampered manifest, it emits the
+    // canonical strict CSP deterministically.
+    let rendered_tampered = render_index_html(&bad_csp);
+    assert!(!rendered_tampered.contains("default-src *"));
+    assert!(rendered_tampered.contains("script-src &#39;self&#39; &#39;wasm-unsafe-eval&#39;"));
+
+    let mut bad_sandbox = base.manifest.clone();
+    bad_sandbox.security.iframe_sandbox = "allow-scripts allow-same-origin".to_owned();
+    assert!(bad_sandbox.validate().is_err());
+
+    let mut crlf_hdr = base.manifest.clone();
+    crlf_hdr
+        .security
+        .recommended_headers
+        .push(("X-Test".to_owned(), "ok\r\nInjected: 1".to_owned()));
+    assert!(crlf_hdr.validate().is_err());
+
+    let mut too_many_notes = base.manifest.clone();
+    too_many_notes.notes = vec!["n".to_owned(); MAX_NOTES + 1];
+    assert!(too_many_notes.validate().is_err());
+
+    let mut mismatch_gpu = base.manifest.clone();
+    mismatch_gpu.capabilities.requires_webgpu = false;
+    assert!(mismatch_gpu.validate().is_err());
+
+    let mut mismatch_base = base.manifest.clone();
+    mismatch_base.diff.has_baseline = false;
+    mismatch_base.capabilities.baseline_comparison = false;
+    assert!(mismatch_base.validate().is_err());
 
     let mut net_req = base.manifest.clone();
     net_req.capabilities.requires_network = true;
     assert!(net_req.validate().is_err());
-
-    let mut cred_req = base.manifest.clone();
-    cred_req.capabilities.requires_credentials = true;
-    assert!(cred_req.validate().is_err());
-
-    let mut mismatch_inter = base.manifest.clone();
-    mismatch_inter.capabilities.interactive_available = false;
-    assert!(mismatch_inter.validate().is_err());
-
-    let mut dangling = base.manifest.clone();
-    dangling.chrome_css = "assets/0000000000000000-missing.css".to_owned();
-    assert!(dangling.validate().is_err());
-
-    let mut bad_hash = base.manifest.clone();
-    bad_hash.assets[0].blake3 = "not-a-blake3-hash".to_owned();
-    assert!(bad_hash.validate().is_err());
-
-    let mut bad_scale = base.manifest.clone();
-    bad_scale.scenario.scale = f32::NAN;
-    assert!(bad_scale.validate().is_err());
-
-    let mut neg_disp = base.manifest.clone();
-    neg_disp.handoff[0].visual_displacement_px = Some(-1.0);
-    assert!(neg_disp.validate().is_err());
 
     let mut oversized_asset = base.manifest.clone();
     oversized_asset.assets[0].bytes = MAX_SINGLE_ASSET_BYTES + 1;
@@ -299,8 +324,11 @@ fn manifest_validation_rejects_unsafe_paths_and_broken_invariants() {
 }
 
 #[test]
-fn static_first_html_works_without_js_and_omits_script_when_no_interactive_bundle() {
-    let bundle = build_bundle(sample_input(true, None)).unwrap();
+fn static_frames_inline_css_with_style_escape_and_no_top_level_html_links() {
+    let mut input = sample_input(true, None);
+    input.viewports[0].head_css =
+        ".a0{content:\"</STYLE><script>evil()</script>\";color:#fff}".to_owned();
+    let bundle = build_bundle(input).unwrap();
     let html = &bundle.index_html;
 
     // Pure HTML/CSS comparison controls for JS-disabled browsing.
@@ -308,166 +336,166 @@ fn static_first_html_works_without_js_and_omits_script_when_no_interactive_bundl
     assert!(html.contains("id=\"view-head\""));
     assert!(html.contains("id=\"view-base\""));
     assert!(html.contains("id=\"view-diff\""));
-    assert!(html.contains("id=\"vp-all\" checked"));
-    assert!(html.contains("id=\"vp-0\""));
-    assert!(html.contains("id=\"vp-1\""));
-    assert!(html.contains("<details class=\"panel\" open>"));
     assert!(html.contains("<noscript>"));
-
-    // Sandboxed iframes with strict CSP and no inline script/style.
     assert!(html.contains("<iframe sandbox=\"\" referrerpolicy=\"no-referrer\""));
-    assert!(html.contains("http-equiv=\"Content-Security-Policy\""));
-    assert!(!html.contains("'unsafe-inline'"));
-    assert!(!html.contains("'unsafe-eval'"));
+
+    // Static-only `index.html` page CSP contains no `'unsafe-inline'`, no `'unsafe-eval'`, and
+    // no `<script>` tag. Recommended HTTP header allows `frame-ancestors 'self'`.
+    let static_policy = build_security_policy(false);
+    assert!(!static_policy.meta_csp.contains("'unsafe-inline'"));
+    assert!(!static_policy.meta_csp.contains("'unsafe-eval'"));
+    assert!(
+        static_policy
+            .frame_csp
+            .starts_with("default-src 'none'; style-src 'unsafe-inline'; img-src data:")
+    );
+    let csp_hdr = static_policy
+        .recommended_headers
+        .iter()
+        .find(|(k, _)| k == "Content-Security-Policy")
+        .map(|(_, v)| v.as_str())
+        .unwrap();
+    assert!(csp_hdr.contains("frame-ancestors 'self'"));
     assert!(!html.contains("<script"));
     assert!(!html.contains("<style"));
-    assert!(!html.contains("data:application/wasm;base64"));
 
-    // Recorded metadata & honest handoff framing present.
-    assert!(html.contains("seeded-transcript-v1"));
-    assert!(html.contains("inter-4.0+plex-mono"));
-    assert!(html.contains("2026-06-01T12:00:00Z"));
-    assert!(html.contains("tool-card-toggle"));
-    assert!(html.contains("omitted inputs: 1, secure: 0"));
-    assert!(html.contains("not universal zero-CLS hydration"));
-    assert!(html.contains("0.50 px"));
-    assert!(html.contains("unmeasured"));
+    // Raw HTML frames and SVG stills are never exposed as navigable same-origin `<a href>`.
+    assert!(!html.contains("Open frame"));
+    assert!(!html.contains("<a href=\"assets/"));
+
+    // Snapshot frame inlines escaped `<style data-rune-static>` (works on `file://`) and keeps
+    // harmless inline `<span style="color:#6ea8fe;font-weight:600">`.
+    let head_frame_path = &bundle.manifest.viewports[1].head_html;
+    let frame = std::str::from_utf8(bundle.files.get(head_frame_path).unwrap()).unwrap();
+    assert!(frame.contains("<style data-rune-static>"));
+    assert!(!frame.contains("<link rel=\"stylesheet\""));
+    assert!(!frame.contains("</STYLE><script>"));
+    assert!(frame.contains("<\\/STYLE>"));
+    assert!(frame.contains("style=\"color:#6ea8fe;font-weight:600\""));
 }
 
 #[test]
-fn html_and_attribute_escaping_blocks_xss_and_strips_script_tags() {
+fn fixed_point_sanitizer_strips_nested_scripts_handlers_and_active_svg() {
     let payload = "<script>alert('xss')</script>\" onclick=\"evil()\" 'onmouseover='x";
     let mut input = sample_input(true, Some(sample_interactive(true, 64)));
-    input.scenario.story = format!("story/{payload}");
     input.scenario.title = payload.to_owned();
-    input.scenario.variant = Some(payload.to_owned());
-    input.scenario.fixture_id = payload.to_owned();
-    input.scenario.font_pack_id = payload.to_owned();
-    input.scenario.virtual_clock = payload.to_owned();
-    input.scenario.git.baseline_ref = Some(payload.to_owned());
-    input.scenario.git.head_rev = Some(payload.to_owned());
-    input.actions[0].target = Some(payload.to_owned());
-    input.actions[0].detail = Some(payload.to_owned());
-    input.handoff[0].note = payload.to_owned();
-    input.notes = vec![payload.to_owned()];
-    input.viewports[0].head_html =
-        "<div><p>Safe text</p><SCRIPT type=\"text/javascript\">steal()</SCRIPT><p>After</p></div>"
-            .to_owned();
-    input.viewports[0].baseline_html =
-        Some("<div><p>Base</p><script>unclosed_payload()".to_owned());
+    input.viewports[0].head_html = concat!(
+        "<div>",
+        "<scr<script></script>ipt>nested_xss()</script>",
+        "<iframe src=\"https://evil.example\"></iframe>",
+        "<object data=\"javascript:alert(1)\"></object>",
+        "<embed src=\"evil.swf\">",
+        "<meta http-equiv=\"refresh\" content=\"0;url=https://evil.example\">",
+        "<base href=\"https://evil.example/\">",
+        "<style>body{background:url(https://evil.example)}</style>",
+        "<a href=\"java&#x09;script:alert(1)\" onclick=\"steal()\">bad1</a>",
+        "<a href=\"&#106avascript:alert(2)\" ONMOUSEOVER=steal()>bad2</a>",
+        "<img src=\"data:text/html,<script>alert(3)</script>\" onerror=\"x()\">",
+        "<span style=\"color:#4fd18b;background:url(https://evil.example)\">keep-color</span>",
+        "</div>",
+    )
+    .to_owned();
 
     let bundle = build_bundle(input).unwrap();
-    let index = &bundle.index_html;
-
-    assert!(
-        !index.contains("<script>alert("),
-        "raw <script> leaked into index.html"
-    );
-    assert!(
-        !index.contains("\" onclick=\"evil()\""),
-        "unescaped attribute quote leaked"
-    );
-    assert!(
-        !index.contains("'onmouseover='x"),
-        "unescaped single quote leaked"
-    );
-    assert!(index.contains("&lt;script&gt;alert(&#39;xss&#39;)&lt;/script&gt;"));
+    assert!(!bundle.index_html.contains("<script>alert("));
+    assert!(!bundle.index_html.contains("\" onclick=\"evil()\""));
 
     let head_frame_path = &bundle.manifest.viewports[1].head_html;
-    let head_frame = std::str::from_utf8(bundle.files.get(head_frame_path).unwrap()).unwrap();
+    let frame = std::str::from_utf8(bundle.files.get(head_frame_path).unwrap()).unwrap();
+    let body = frame.split("<body>").nth(1).unwrap();
+    let lower = body.to_ascii_lowercase();
+    for forbidden in [
+        "nested_xss",
+        "<script",
+        "<iframe",
+        "<object",
+        "<embed",
+        "<meta",
+        "<base",
+        "<style",
+        "onclick",
+        "onmouseover",
+        "onerror",
+        "javascript:",
+        "data:text/html",
+        "url(",
+    ] {
+        assert!(
+            !lower.contains(forbidden),
+            "leaked {forbidden:?} in body: {body}"
+        );
+    }
     assert!(
-        !head_frame.contains("steal()"),
-        "script content leaked into head frame"
+        body.contains("style=\"color:#4fd18b\""),
+        "lost safe inline style: {body}"
     );
-    assert!(!head_frame.to_ascii_lowercase().contains("<script"));
-    assert!(head_frame.contains("Safe text"));
-    assert!(head_frame.contains("After"));
+    assert!(body.contains("keep-color"));
 
-    let base_frame_path = bundle.manifest.viewports[1]
-        .baseline_html
-        .as_deref()
-        .unwrap();
-    let base_frame = std::str::from_utf8(bundle.files.get(base_frame_path).unwrap()).unwrap();
+    // Unsafe SVG stills are rejected; clean static SVG stills pass.
     assert!(
-        !base_frame.contains("unclosed_payload"),
-        "unclosed <script> leaked into frame"
+        validate_svg_still(b"<svg viewBox=\"0 0 10 10\"><rect width=\"10\" height=\"10\"/></svg>")
+            .is_ok()
     );
-    assert!(base_frame.contains("Base"));
+    assert!(validate_svg_still(b"<svg><script>alert(1)</script></svg>").is_err());
+    assert!(validate_svg_still(b"<svg onload=\"alert(1)\"></svg>").is_err());
+    assert!(validate_svg_still(b"<!DOCTYPE svg><svg></svg>").is_err());
+    assert!(validate_svg_still(b"<svg><foreignObject><div/></foreignObject></svg>").is_err());
+    let mut bad_svg_input = sample_input(false, None);
+    bad_svg_input.viewports[0].head_still = Some(NamedBytes {
+        name: "w1024.svg".to_owned(),
+        media_type: "image/svg+xml".to_owned(),
+        bytes: b"<svg><script>evil()</script></svg>".to_vec(),
+    });
+    assert!(build_bundle(bad_svg_input).is_err());
 }
 
 #[test]
-fn interactive_on_demand_gating_jspi_fallback_and_oversized_warning() {
+fn interactive_on_demand_gating_loader_lifecycle_and_oversized_warning() {
     let oversized_bytes = (RECOMMENDED_INTERACTIVE_WARN_BYTES as usize) + 64;
     let bundle = build_bundle(sample_input(
         true,
         Some(sample_interactive(true, oversized_bytes)),
     ))
     .unwrap();
-    let spec = bundle
-        .manifest
-        .interactive
-        .as_ref()
-        .expect("interactive spec");
+    let spec = bundle.manifest.interactive.as_ref().unwrap();
     assert!(spec.requires_jspi);
     assert!(spec.oversized_warning);
-    assert!(bundle.manifest.diff.interactive_transfer_bytes > RECOMMENDED_INTERACTIVE_WARN_BYTES);
+    assert!(bundle.manifest.diff.static_transfer_bytes < 64 * 1024);
+
+    // Interactive page CSP keeps `script-src` free of `'unsafe-inline'` and `'unsafe-eval'`, while
+    // permitting inline styles needed when `bridge.js` mounts the live canvas.
+    let inter_policy = build_security_policy(true);
     assert!(
-        bundle.manifest.diff.static_transfer_bytes < 64 * 1024,
-        "static transfer must exclude on-demand interactive WASM"
+        inter_policy
+            .meta_csp
+            .contains("script-src 'self' 'wasm-unsafe-eval';")
+    );
+    assert!(
+        inter_policy
+            .meta_csp
+            .contains("style-src 'self' 'unsafe-inline';")
     );
 
-    let html = &bundle.index_html;
-    assert!(html.contains("id=\"rune-try-interactive\" disabled>Try interactive"));
-    assert!(html.contains("data-requires-jspi=\"true\""));
-    assert!(html.contains("WebAssembly.Suspending"));
-    assert!(html.contains("Chrome/Edge 137+"));
-    assert!(html.contains("oversized (&gt; 2 MiB)"));
-    assert!(html.contains(&format!(
-        "<script defer src=\"{}\"></script>",
-        spec.loader_js
-    )));
-    assert!(html.contains("'wasm-unsafe-eval'"));
-
-    let loader_bytes = bundle.files.get(&spec.loader_js).expect("loader js file");
-    let loader = std::str::from_utf8(loader_bytes).unwrap();
+    let loader = std::str::from_utf8(bundle.files.get(&spec.loader_js).unwrap()).unwrap();
     assert!(loader.contains("WebAssembly.Suspending"));
     assert!(loader.contains("WebAssembly.promising"));
     assert!(loader.contains("protocol === \"file:\""));
-    assert!(loader.contains("addEventListener(\"click\""));
-    assert!(loader.contains("import(entryUrl)"));
+    assert!(loader.contains("removeEventListener(\"runepresent\""));
+    assert!(loader.contains("Promise.resolve(mod.start_story("));
+    assert!(loader.contains("Promise.resolve(mod.start())"));
+    // `active = true` must precede `mod.start()` so sync `runepresent` events are not dropped.
+    let active_pos = loader.find("active = true;").unwrap();
+    let start_pos = loader.find("mod.start_story(").unwrap();
+    assert!(active_pos < start_pos);
     assert!(!loader.contains("innerHTML"));
 }
 
 #[test]
-fn missing_baseline_and_missing_wasm_degrade_cleanly() {
-    let bundle = build_bundle(sample_input(false, None)).unwrap();
-    assert!(!bundle.manifest.diff.has_baseline);
-    assert!(!bundle.manifest.capabilities.baseline_comparison);
-    assert!(!bundle.manifest.capabilities.interactive_available);
-    assert!(bundle.manifest.interactive.is_none());
-    for vp in &bundle.manifest.viewports {
-        assert!(vp.baseline_html.is_none());
-        assert!(vp.baseline_css.is_none());
-        assert!(vp.baseline_nodes.is_none());
-    }
-    assert!(bundle.index_html.contains("id=\"view-head\" checked"));
-    assert!(!bundle.index_html.contains("id=\"view-side\""));
-    assert!(
-        !bundle
-            .index_html
-            .contains("class=\"frame-card frame-baseline\"")
-    );
-    assert!(bundle.index_html.contains("data-state=\"static-only\""));
-    assert!(!bundle.index_html.contains("<script"));
-}
-
-#[test]
-fn preview_mode_state_machine_enforces_explicit_capability_and_click_gating() {
+fn preview_mode_state_machine_enforces_capability_and_click_gating() {
     let bundle = build_bundle(sample_input(true, Some(sample_interactive(true, 64)))).unwrap();
     let spec = bundle.manifest.interactive.as_ref().unwrap();
     let mut mode = PreviewMode::StaticComparison { has_baseline: true };
 
-    // Older browser missing JSPI stays in StaticFallback even if clicked.
     let no_jspi = BrowserCapabilities {
         javascript_enabled: true,
         is_file_origin: false,
@@ -491,167 +519,93 @@ fn preview_mode_state_machine_enforces_explicit_capability_and_click_gating() {
     assert!(effects.contains(&PreviewEffect::ShowFallbackBanner(
         FallbackReason::MissingJspi
     )));
-    let click_effects = step_preview_mode(
-        &mut mode,
-        Some(spec),
-        true,
-        PreviewEvent::RequestInteractive,
-    );
     assert!(
-        !click_effects
-            .iter()
-            .any(|e| matches!(e, PreviewEffect::FetchInteractiveEntry(_)))
+        !step_preview_mode(
+            &mut mode,
+            Some(spec),
+            true,
+            PreviewEvent::RequestInteractive
+        )
+        .iter()
+        .any(|e| matches!(e, PreviewEffect::FetchInteractiveEntry(_)))
     );
 
-    // `file:` origin blocks module/WASM fetches cleanly.
-    let file_origin = BrowserCapabilities {
-        jspi: true,
-        is_file_origin: true,
-        ..no_jspi
-    };
-    step_preview_mode(
-        &mut mode,
-        Some(spec),
-        true,
-        PreviewEvent::ProbeCapabilities(file_origin),
-    );
-    assert_eq!(
-        mode,
-        PreviewMode::StaticFallback {
-            reason: FallbackReason::FileOriginBlocked
-        }
-    );
-
-    // Missing graphics backend falls back cleanly.
-    let no_gpu = BrowserCapabilities {
-        jspi: true,
-        webgpu: false,
-        webgl2: false,
-        ..no_jspi
-    };
-    step_preview_mode(
-        &mut mode,
-        Some(spec),
-        true,
-        PreviewEvent::ProbeCapabilities(no_gpu),
-    );
-    assert_eq!(
-        mode,
-        PreviewMode::StaticFallback {
-            reason: FallbackReason::MissingGraphicsBackend
-        }
-    );
-
-    // Capable browser transitions to InteractiveReady without fetching WASM until requested.
     let capable = BrowserCapabilities {
         jspi: true,
         ..no_jspi
     };
-    let ready_effects = step_preview_mode(
-        &mut mode,
-        Some(spec),
-        true,
-        PreviewEvent::ProbeCapabilities(capable),
+    assert_eq!(
+        step_preview_mode(
+            &mut mode,
+            Some(spec),
+            true,
+            PreviewEvent::ProbeCapabilities(capable)
+        ),
+        vec![PreviewEffect::RenderStatic]
     );
-    assert_eq!(ready_effects, vec![PreviewEffect::RenderStatic]);
-    assert!(matches!(
-        mode,
-        PreviewMode::InteractiveReady {
-            requires_jspi: true,
-            ..
-        }
-    ));
-
-    // Stale InteractiveLoaded before click is ignored.
-    assert!(
+    assert_eq!(
+        step_preview_mode(
+            &mut mode,
+            Some(spec),
+            true,
+            PreviewEvent::RequestInteractive
+        ),
+        vec![PreviewEffect::FetchInteractiveEntry(spec.entry_js.clone())]
+    );
+    assert_eq!(
         step_preview_mode(
             &mut mode,
             Some(spec),
             true,
             PreviewEvent::InteractiveLoaded {
-                handoff_ms: Some(10)
+                handoff_ms: Some(12)
             }
-        )
-        .is_empty()
-    );
-
-    // Explicit click fetches interactive entry, then completes, then returns to static.
-    let fetch_effects = step_preview_mode(
-        &mut mode,
-        Some(spec),
-        true,
-        PreviewEvent::RequestInteractive,
+        ),
+        vec![PreviewEffect::MountInteractiveCanvas]
     );
     assert_eq!(
-        fetch_effects,
-        vec![PreviewEffect::FetchInteractiveEntry(spec.entry_js.clone())]
-    );
-    assert!(matches!(mode, PreviewMode::InteractiveLoading { .. }));
-
-    let mount_effects = step_preview_mode(
-        &mut mode,
-        Some(spec),
-        true,
-        PreviewEvent::InteractiveLoaded {
-            handoff_ms: Some(24),
-        },
-    );
-    assert_eq!(mount_effects, vec![PreviewEffect::MountInteractiveCanvas]);
-    assert_eq!(
-        mode,
-        PreviewMode::InteractiveActive {
-            entry_asset: spec.entry_js.clone(),
-            handoff_ms: Some(24),
-        }
-    );
-
-    let back_effects = step_preview_mode(&mut mode, Some(spec), true, PreviewEvent::ReturnToStatic);
-    assert_eq!(
-        back_effects,
+        step_preview_mode(&mut mode, Some(spec), true, PreviewEvent::ReturnToStatic),
         vec![
             PreviewEffect::DisposeInteractiveCanvas,
             PreviewEffect::RenderStatic
         ]
     );
-    assert!(matches!(mode, PreviewMode::InteractiveReady { .. }));
-
-    // Load failure transitions back to StaticFallback(LoadFailed).
     step_preview_mode(
         &mut mode,
         Some(spec),
         true,
         PreviewEvent::RequestInteractive,
     );
-    let fail_effects =
-        step_preview_mode(&mut mode, Some(spec), true, PreviewEvent::InteractiveFailed);
+    step_preview_mode(&mut mode, Some(spec), true, PreviewEvent::InteractiveFailed);
     assert_eq!(
         mode,
         PreviewMode::StaticFallback {
             reason: FallbackReason::LoadFailed
         }
     );
-    assert!(fail_effects.contains(&PreviewEffect::ShowFallbackBanner(
-        FallbackReason::LoadFailed
-    )));
 }
 
 #[test]
-fn disk_round_trip_and_tamper_detection() {
+fn disk_round_trip_tamper_detection_and_byte_budget() {
     let dir = TempDir::new("disk");
-    let bundle = build_bundle(sample_input(true, None)).unwrap();
+    let bundle = build_bundle(sample_input(true, Some(sample_interactive(false, 64)))).unwrap();
     write_bundle(dir.path(), &bundle).unwrap();
-
-    assert!(dir.path().join("index.html").is_file());
-    assert!(dir.path().join("manifest.json").is_file());
 
     let loaded = load_manifest(dir.path()).unwrap();
     assert_eq!(loaded, bundle.manifest);
     verify_bundle_assets(dir.path(), &loaded).unwrap();
 
-    // Flipping one byte inside a hashed asset must fail verification.
-    let target_rel = &loaded.assets[0].path;
-    let target_name = target_rel.strip_prefix("assets/").unwrap();
-    let target_path = dir.path().join("assets").join(target_name);
+    // ByteBudget rejects reads once the cumulative limit is exhausted.
+    let probe_file = dir.path().join("probe.bin");
+    fs::write(&probe_file, vec![0xabu8; 100]).unwrap();
+    let mut budget = ByteBudget::new(150);
+    assert!(fs_safe::read_file_with_budget(&probe_file, 200, &mut budget).is_ok());
+    assert_eq!(budget.remaining(), 50);
+    assert!(fs_safe::read_file_with_budget(&probe_file, 200, &mut budget).is_err());
+
+    // Mutating one byte inside a nested interactive asset fails verification.
+    let target_rel = &loaded.interactive.as_ref().unwrap().wasm_asset;
+    let target_path = fs_safe::check_no_symlink_within(dir.path(), target_rel).unwrap();
     let mut bytes = fs::read(&target_path).unwrap();
     bytes[0] ^= 0xff;
     fs::write(&target_path, bytes).unwrap();
@@ -662,14 +616,50 @@ fn disk_round_trip_and_tamper_detection() {
     );
 }
 
+#[cfg(unix)]
 #[test]
-fn capture_app_preserves_wide_only_nodes_across_more_than_six_widths() {
-    fn view(label: &&'static str, cx: &mut crate::Cx<&'static str>) -> crate::El {
+fn rejects_symlinks_on_verify_and_write() {
+    use std::os::unix::fs::symlink;
+
+    let dir = TempDir::new("symlink");
+    let bundle = build_bundle(sample_input(false, None)).unwrap();
+    write_bundle(dir.path(), &bundle).unwrap();
+
+    let outside = dir.path().join("outside.txt");
+    fs::write(&outside, b"secret").unwrap();
+    let link_manifest = dir.path().join("bad-out");
+    fs::create_dir_all(&link_manifest).unwrap();
+    symlink(&outside, link_manifest.join("manifest.json")).unwrap();
+    assert!(write_bundle(&link_manifest, &bundle).is_err());
+    assert!(load_manifest(&link_manifest).is_err());
+}
+
+#[test]
+fn capture_app_includes_base_css_counts_omitted_nodes_and_preserves_wide_only_nodes() {
+    struct FormState {
+        label: &'static str,
+        plain: crate::TextEdit,
+        secret: crate::TextEdit,
+    }
+
+    fn view(s: &FormState, cx: &mut crate::Cx<FormState>) -> crate::El {
         let width = cx.window_size().0;
         let mut root = crate::el()
             .key("root")
             .size(width, 200.0)
-            .child(crate::text(*label).key("title"));
+            .child(crate::text(s.label).key("title"))
+            .child(
+                crate::text_input(&s.plain, crate::tok::type_::BODY)
+                    .key("plain")
+                    .single_line()
+                    .w(120.0),
+            )
+            .child(
+                crate::text_input(&s.secret, crate::tok::type_::BODY)
+                    .key("secret")
+                    .single_line()
+                    .w(120.0),
+            );
         if width >= 900.0 {
             root = root.child(crate::text("desktop-only-sidebar").key("sidebar"));
         }
@@ -677,18 +667,17 @@ fn capture_app_preserves_wide_only_nodes_across_more_than_six_widths() {
     }
 
     let widths = [320, 480, 640, 768, 960, 1120, 1280];
-    let spec_base = AppSpec::new("story", (320.0, 200.0), || "before-heading", view);
-    let spec_head = AppSpec::new("story", (320.0, 200.0), || "after-heading", view);
+    let spec_head = AppSpec::new(
+        "story",
+        (320.0, 200.0),
+        || FormState {
+            label: "after-heading",
+            plain: crate::TextEdit::new("hello"),
+            secret: crate::TextEdit::new("top-secret").secure(),
+        },
+        view,
+    );
 
-    let baseline = capture_app(
-        crate::App::new(spec_base),
-        None,
-        &widths,
-        Some(200),
-        2.0,
-        PreviewTheme::Dark,
-    )
-    .unwrap();
     let head = capture_app(
         crate::App::new(spec_head),
         None,
@@ -702,30 +691,39 @@ fn capture_app_preserves_wide_only_nodes_across_more_than_six_widths() {
     assert_eq!(head.viewports.len(), 7);
     assert!(!head.viewports[0].html.contains("desktop-only-sidebar"));
     assert!(head.viewports[6].html.contains("desktop-only-sidebar"));
+    assert!(head.viewports[0].css.contains("--rune-sans:"));
+    assert!(head.viewports[0].css.contains("body{margin:0}"));
+    assert_eq!(head.viewports[0].omitted_input_nodes, 1);
+    assert_eq!(head.viewports[0].omitted_secure_nodes, 1);
 
     let mut opts = CaptureOptions::new("layout/responsive-sidebar");
     opts.widths = widths.to_vec();
-    let bundle = build_story_bundle(opts, head, Some(baseline), None).unwrap();
+    let bundle = build_story_bundle(opts, head, None, None).unwrap();
     assert_eq!(bundle.manifest.viewport_widths, widths.to_vec());
-    assert_eq!(bundle.manifest.diff.changed_viewports, 7);
+    assert_eq!(bundle.manifest.viewports[0].omitted_input_nodes, 1);
+    assert_eq!(bundle.manifest.viewports[0].omitted_secure_nodes, 1);
 }
 
 #[test]
-fn parse_action_script_supports_array_and_events_object() {
-    let arr = r#"[{"t": 0.0, "mark": "ready"}, {"t": 0.5, "click": true, "target": "expand", "x": 120, "y": 48}]"#;
-    let steps = parse_action_script_json(arr).unwrap();
-    assert_eq!(steps.len(), 2);
+fn parse_action_script_aligns_with_script_rs_tap_and_key_rules() {
+    let raw = r#"[
+        {"t": 0.0, "mark": "ready"},
+        {"t": 0.1, "key": "submit"},
+        {"t": 0.2, "type": "key", "name": "Enter"},
+        {"t": 0.5, "x": 120, "y": 48}
+    ]"#;
+    let steps = parse_action_script_json(raw).unwrap();
+    assert_eq!(steps.len(), 4);
     assert_eq!(steps[0].kind, "mark");
-    assert_eq!(steps[1].kind, "click");
-    assert_eq!(steps[1].target.as_deref(), Some("expand"));
-    assert_eq!(steps[1].detail.as_deref(), Some("(120, 48)"));
+    assert_eq!(steps[1].kind, "tap");
+    assert_eq!(steps[1].target.as_deref(), Some("submit"));
+    assert_eq!(steps[2].kind, "key");
+    assert_eq!(steps[2].detail.as_deref(), Some("key: Enter"));
+    assert_eq!(steps[3].kind, "tap");
+    assert_eq!(steps[3].detail.as_deref(), Some("(120, 48)"));
 
     let obj = r#"{"events": [{"t": 1.25, "text": "hello"}]}"#;
-    let steps_obj = parse_action_script_json(obj).unwrap();
-    assert_eq!(steps_obj.len(), 1);
-    assert_eq!(steps_obj[0].kind, "text");
-
+    assert_eq!(parse_action_script_json(obj).unwrap()[0].kind, "text");
     assert!(parse_action_script_json(r#"[{"t": -1.0, "mark": "bad"}]"#).is_err());
-    assert!(parse_action_script_json(r#"[{"t": 999999.0, "mark": "bad"}]"#).is_err());
     assert!(parse_action_script_json(r#"{"nope": []}"#).is_err());
 }

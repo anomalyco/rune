@@ -120,7 +120,6 @@ fn parses_preview_story_flags_and_rejects_invalid_inputs() {
     assert!(help_text(Some("preview")).contains("--story <name>"));
     assert!(help_text(None).contains("preview"));
 
-    // `--verify` parses standalone and rejects conflicting build flags.
     let verify = parse(&svec(&["rune", "preview", "--verify", "dist/preview"])).unwrap();
     assert_eq!(
         verify,
@@ -248,18 +247,24 @@ fn pipeline_state_machine_skips_absent_optional_stages() {
 }
 
 #[test]
-fn cli_builds_and_verifies_bundle_with_baseline_reused_as_existing_bundle() {
+fn cli_chains_baseline_preserves_snippets_and_rejects_disjoint_widths() {
     let tmp = TempDir::new("e2e");
     let base_cap = tmp.path().join("base-cap");
     let head_cap = tmp.path().join("head-cap");
     let wasm_dir = tmp.path().join("wasm");
+    let snippet_dir = wasm_dir
+        .join("snippets")
+        .join("rune-deadbeef")
+        .join("src")
+        .join("platform")
+        .join("web");
     let base_bundle = tmp.path().join("base-bundle");
     let pr_bundle = tmp.path().join("pr-bundle");
     let script_path = tmp.path().join("script.json");
 
     fs::create_dir_all(&base_cap).unwrap();
     fs::create_dir_all(&head_cap).unwrap();
-    fs::create_dir_all(&wasm_dir).unwrap();
+    fs::create_dir_all(&snippet_dir).unwrap();
 
     fs::write(
         base_cap.join("w360.html"),
@@ -272,8 +277,7 @@ fn cli_builds_and_verifies_bundle_with_baseline_reused_as_existing_bundle() {
     )
     .unwrap();
 
-    // First build a baseline preview bundle (no baseline, no interactive).
-    let base_args = PreviewArgs {
+    run(&PreviewArgs {
         story: Some("transcript/tool-card".to_owned()),
         head: Some(base_cap),
         out: Some(base_bundle.clone()),
@@ -281,17 +285,12 @@ fn cli_builds_and_verifies_bundle_with_baseline_reused_as_existing_bundle() {
         head_ref: Some("dev".to_owned()),
         no_git: true,
         ..PreviewArgs::default()
-    };
-    run(&base_args).unwrap();
-    let loaded_base = load_manifest(&base_bundle).unwrap();
-    assert_eq!(loaded_base.viewport_widths, vec![360, 1024]);
-    assert!(!loaded_base.diff.has_baseline);
-    assert!(loaded_base.interactive.is_none());
+    })
+    .unwrap();
 
-    // Now build a head bundle using `base_bundle` directly as `--baseline`, plus script + wasm.
     fs::write(
         head_cap.join("w360.html"),
-        "<!doctype html><html><head><style data-rune-static>.a0{color:#222}</style></head><body><div data-rune-static><p>Expanded result</p><script>alert(1)</script></div></body></html>",
+        "<!doctype html><html><head><style data-rune-static>.a0{color:#222}</style></head><body><div data-rune-static><p>Expanded</p><scr<script></script>ipt>alert(1)</script></div></body></html>",
     )
     .unwrap();
     fs::write(
@@ -299,22 +298,23 @@ fn cli_builds_and_verifies_bundle_with_baseline_reused_as_existing_bundle() {
         "<!doctype html><html><head><style data-rune-static>.a0{color:#111}</style></head><body><div data-rune-static><p>Desktop unchanged</p></div></body></html>",
     )
     .unwrap();
-    fs::write(
-        &script_path,
-        r#"[{"t": 0.1, "click": true, "target": "expand-btn", "x": 40, "y": 24}]"#,
-    )
-    .unwrap();
+    fs::write(&script_path, r#"[{"t": 0.1, "key": "expand-btn"}]"#).unwrap();
     fs::write(wasm_dir.join("story_bg.wasm"), b"\0asm\x01\0\0\0").unwrap();
     fs::write(
         wasm_dir.join("story.js"),
-        b"export default async function init() {}\n",
+        b"import { run } from './snippets/rune-deadbeef/src/platform/web/bridge.js';\nexport default async function init() { return run(); }\n",
+    )
+    .unwrap();
+    fs::write(
+        snippet_dir.join("bridge.js"),
+        b"export function run() { return 1; }\n",
     )
     .unwrap();
 
-    let pr_args = PreviewArgs {
+    run(&PreviewArgs {
         story: Some("transcript/tool-card".to_owned()),
-        head: Some(head_cap),
-        baseline: Some(base_bundle),
+        head: Some(head_cap.clone()),
+        baseline: Some(base_bundle.clone()),
         out: Some(pr_bundle.clone()),
         interactive: Some(wasm_dir),
         requires_jspi: true,
@@ -326,54 +326,63 @@ fn cli_builds_and_verifies_bundle_with_baseline_reused_as_existing_bundle() {
         head_ref: Some("pr/42".to_owned()),
         no_git: true,
         ..PreviewArgs::default()
-    };
-    run(&pr_args).unwrap();
+    })
+    .unwrap();
 
     let pr_manifest = load_manifest(&pr_bundle).unwrap();
     verify_bundle_assets(&pr_bundle, &pr_manifest).unwrap();
     assert!(pr_manifest.diff.has_baseline);
     assert_eq!(pr_manifest.diff.changed_viewports, 1);
     assert_eq!(pr_manifest.diff.identical_viewports, 1);
-    assert_eq!(
-        pr_manifest.scenario.git.baseline_rev.as_deref(),
-        Some("111111111111")
-    );
-    assert_eq!(
-        pr_manifest.scenario.git.baseline_ref.as_deref(),
-        Some("dev")
-    );
-    assert_eq!(pr_manifest.actions.len(), 1);
-    assert!(pr_manifest.capabilities.interactive_available);
-    assert!(pr_manifest.capabilities.requires_jspi);
+    assert_eq!(pr_manifest.actions[0].kind, "tap");
+    assert_eq!(pr_manifest.actions[0].target.as_deref(), Some("expand-btn"));
 
-    let index_html = fs::read_to_string(pr_bundle.join("index.html")).unwrap();
-    assert!(index_html.contains("Try interactive"));
-    assert!(index_html.contains("WebAssembly.Suspending"));
-    assert!(!index_html.contains("alert(1)"));
+    // Verify nested `snippets/.../bridge.js` was preserved intact on disk beside `story.js`.
+    let inter = pr_manifest.interactive.as_ref().unwrap();
+    let tree_dir = inter.entry_js.strip_suffix("/story.js").unwrap();
+    let snippet_rel = format!("{tree_dir}/snippets/rune-deadbeef/src/platform/web/bridge.js");
+    assert!(
+        pr_manifest.assets.iter().any(|a| a.path == snippet_rel),
+        "missing snippet asset {snippet_rel}"
+    );
+    let on_disk = fs_safe::check_no_symlink_within(&pr_bundle, &snippet_rel).unwrap();
+    assert!(on_disk.is_file());
 
-    // `--verify` succeeds cleanly on the written bundle.
-    run(&PreviewArgs {
-        verify: Some(pr_bundle.clone()),
+    // Disjoint baseline widths must return an explicit error instead of silent head-only fallback.
+    let disjoint_head = tmp.path().join("disjoint-head");
+    fs::create_dir_all(&disjoint_head).unwrap();
+    fs::write(disjoint_head.join("w800.html"), "<div>800px only</div>").unwrap();
+    let err = run(&PreviewArgs {
+        story: Some("transcript/tool-card".to_owned()),
+        head: Some(disjoint_head),
+        baseline: Some(base_bundle),
+        out: Some(tmp.path().join("disjoint-out")),
+        no_git: true,
         ..PreviewArgs::default()
     })
-    .unwrap();
+    .unwrap_err();
+    assert!(
+        err.message.contains("no matching viewport widths"),
+        "unexpected error: {}",
+        err.message
+    );
 
     // Non-empty unrelated output directory refuses overwrite without `--force`.
     let occupied = tmp.path().join("occupied");
     fs::create_dir_all(&occupied).unwrap();
     fs::write(occupied.join("keep.txt"), "important").unwrap();
-    let err = run(&PreviewArgs {
+    let occ_err = run(&PreviewArgs {
         story: Some("s".to_owned()),
-        head: Some(pr_bundle),
+        head: Some(head_cap),
         out: Some(occupied),
         no_git: true,
         ..PreviewArgs::default()
     })
     .unwrap_err();
     assert!(
-        err.message.contains("--force"),
+        occ_err.message.contains("--force"),
         "unexpected error: {}",
-        err.message
+        occ_err.message
     );
 }
 

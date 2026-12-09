@@ -13,6 +13,8 @@ mod cli_args;
 pub mod codec;
 #[path = "../../rune/src/tooling/preview/diff.rs"]
 pub mod diff;
+#[path = "../../rune/src/tooling/preview/fs_safe.rs"]
+pub mod fs_safe;
 mod io;
 #[path = "../../rune/src/tooling/preview/manifest.rs"]
 pub mod manifest;
@@ -20,6 +22,12 @@ pub mod manifest;
 pub mod mode;
 #[path = "../../rune/src/tooling/preview/render.rs"]
 pub mod render;
+#[path = "../../rune/src/tooling/preview/sanitize.rs"]
+pub mod sanitize;
+#[path = "../../rune/src/tooling/preview/script_summary.rs"]
+pub mod script_summary;
+#[path = "../../rune/src/tooling/preview/validate.rs"]
+pub mod validate;
 
 use std::path::{Path, PathBuf};
 
@@ -35,6 +43,7 @@ pub use bundle::{
 };
 pub(crate) use cli_args::{PREVIEW_HELP, parse_preview};
 pub use diff::split_exported_html;
+pub use fs_safe::ByteBudget;
 pub use io::build_html_export_flags;
 use io::{
     LoadedSide, acquire_head, ensure_safe_out_dir, load_interactive_dir, load_side_from_dir,
@@ -42,8 +51,8 @@ use io::{
 };
 pub use manifest::{
     ActionStep, AssetRole, FORMAT_ID, GitMetadata, HandoffMeasurement, MAX_ASSETS,
-    MAX_MANIFEST_BYTES, MAX_SINGLE_ASSET_BYTES, MAX_VIEWPORTS, PreviewManifest, PreviewTheme,
-    ScenarioMetadata, is_safe_relative_asset_path, sanitize_slug,
+    MAX_MANIFEST_BYTES, MAX_SINGLE_ASSET_BYTES, MAX_TOTAL_BUNDLE_BYTES, MAX_VIEWPORTS,
+    PreviewManifest, PreviewTheme, ScenarioMetadata, is_safe_relative_asset_path, sanitize_slug,
 };
 pub use mode::{
     BrowserCapabilities, FallbackReason, PreviewEffect, PreviewEvent, PreviewMode,
@@ -208,6 +217,7 @@ pub fn run(args: &PreviewArgs) -> Result<(), CliError> {
     let validated = validate_inputs(&story, args)?;
     let mut effect = step_pipeline(&mut stage, plan, PipelineEvent::InputValidated);
 
+    let mut read_budget = ByteBudget::new(MAX_TOTAL_BUNDLE_BYTES);
     let mut head_side: Option<LoadedSide> = None;
     let mut base_side: Option<LoadedSide> = None;
     let mut actions: Vec<ActionStep> = Vec::new();
@@ -216,7 +226,7 @@ pub fn run(args: &PreviewArgs) -> Result<(), CliError> {
 
     while let Some(next) = effect {
         effect = match next {
-            PipelineEffect::AcquireHead => match acquire_head(&validated, args) {
+            PipelineEffect::AcquireHead => match acquire_head(&validated, args, &mut read_budget) {
                 Ok(loaded) => {
                     head_side = Some(loaded);
                     step_pipeline(&mut stage, plan, PipelineEvent::HeadAcquired)
@@ -233,7 +243,13 @@ pub fn run(args: &PreviewArgs) -> Result<(), CliError> {
                     .as_ref()
                     .map(|s| s.viewports.keys().copied().collect::<Vec<_>>())
                     .unwrap_or_else(|| validated.widths.clone());
-                match load_side_from_dir(base_dir, &widths, validated.height_px, "baseline") {
+                match load_side_from_dir(
+                    base_dir,
+                    &widths,
+                    validated.height_px,
+                    "baseline",
+                    &mut read_budget,
+                ) {
                     Ok(loaded) => {
                         base_side = Some(loaded);
                         step_pipeline(&mut stage, plan, PipelineEvent::BaselineAcquired)
@@ -266,6 +282,7 @@ pub fn run(args: &PreviewArgs) -> Result<(), CliError> {
                     args.requires_jspi,
                     !args.no_webgpu,
                     args.webgl2,
+                    &mut read_budget,
                 ) {
                     Ok(loaded) => {
                         interactive = Some(loaded);
@@ -510,6 +527,25 @@ fn assemble_bundle(
         .clone()
         .or_else(|| baseline.as_ref().and_then(|b| b.inherited_ref.clone()));
     let head_ref = args.head_ref.clone().or(head.inherited_ref);
+    let mut notes = Vec::new();
+    if head.live_html_capture && !actions.is_empty() {
+        notes.push(
+            "Action script attached as declared metadata only; live `--html` capture exports the settled initial scene without executing `--script` steps.".to_owned(),
+        );
+    }
+    if head.live_html_capture {
+        notes.push(
+            "Fixture ID, font pack ID, seed, and virtual clock are recorded as declared scenario metadata; `--html` does not override app fonts, RNG seed, or clock automatically.".to_owned(),
+        );
+    }
+    if let Some(base) = baseline.as_ref()
+        && !base.missing_widths.is_empty()
+    {
+        notes.push(format!(
+            "Baseline preview bundle omitted requested viewport width(s) {:?}; those widths are shown head-only.",
+            base.missing_widths
+        ));
+    }
 
     let mut base_map = baseline.map(|b| b.viewports).unwrap_or_default();
     let mut viewports = Vec::with_capacity(head.viewports.len());
@@ -570,7 +606,7 @@ fn assemble_bundle(
         handoff,
         extra_assets: Vec::new(),
         interactive,
-        notes: Vec::new(),
+        notes,
     };
     build_bundle(input).map_err(CliError::new)
 }

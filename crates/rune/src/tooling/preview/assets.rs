@@ -2,6 +2,9 @@
 
 //! External content-addressed stylesheet and on-demand interactive loader script for
 //! static-first story preview bundles.
+//!
+//! Shared across `rune` and `rune-cli` via `#[path]`: must remain free of `crate::` imports
+//! (use only `std` and `super::`).
 
 use std::fmt::Write;
 
@@ -117,17 +120,30 @@ td.num,th.num{{text-align:right;font-family:var(--mono);white-space:nowrap}}\n\
 /// Renders the deterministic, zero-dependency loader script referenced only when an optional
 /// standalone interactive story WASM bundle is attached.
 ///
-/// The script never fetches WASM automatically on page load. It probes `file:` origin safety,
-/// `WebAssembly`, optional JSPI (`WebAssembly.Suspending` and `WebAssembly.promising`), and
-/// WebGPU/WebGL2 availability, and imports the story module strictly when the reviewer clicks
-/// `"Try interactive"`.
+/// The script never fetches WASM automatically on page load. It validates nested relative asset
+/// paths under `assets/`, probes `file:` origin safety, `WebAssembly`, optional JSPI
+/// (`WebAssembly.Suspending` and `WebAssembly.promising`), and WebGPU/WebGL2 availability, and
+/// imports the story module strictly when the reviewer clicks `"Try interactive"`.
 pub fn render_interactive_loader_js() -> String {
     r#"(function () {
   "use strict";
-  var SAFE_ASSET = /^assets\/[a-z0-9][a-z0-9._-]{0,127}$/;
+  var SAFE_ASSET = /^assets\/[a-z0-9][a-z0-9._-]*(?:\/[A-Za-z0-9][A-Za-z0-9._-]*){0,11}$/;
 
   function isSafeAsset(path) {
-    return typeof path === "string" && SAFE_ASSET.test(path) && path.indexOf("..") === -1;
+    if (typeof path !== "string" || path.length > 256 || !SAFE_ASSET.test(path)) {
+      return false;
+    }
+    if (path.indexOf("..") !== -1 || path.indexOf("\\") !== -1) {
+      return false;
+    }
+    var parts = path.slice("assets/".length).split("/");
+    for (var i = 0; i < parts.length; i++) {
+      var seg = parts[i];
+      if (!seg || seg.length > 128 || seg.charAt(0) === "." || seg.charAt(seg.length - 1) === ".") {
+        return false;
+      }
+    }
+    return true;
   }
 
   function setStatus(root, statusEl, state, message) {
@@ -222,36 +238,52 @@ pub fn render_interactive_loader_js() -> String {
 
     var active = false;
     var loading = false;
+    var attempt = 0;
+    var presentHandler = null;
 
-    function restoreStatic(message) {
+    function detachPresentListener() {
+      if (stage && presentHandler) {
+        stage.removeEventListener("runepresent", presentHandler);
+        presentHandler = null;
+      }
+    }
+
+    function restoreStatic(state, message) {
+      attempt += 1;
       active = false;
       loading = false;
+      detachPresentListener();
       if (stage) {
         stage.hidden = true;
         stage.replaceChildren();
       }
       if (backBtn) backBtn.hidden = true;
       if (tryBtn) tryBtn.disabled = false;
-      setStatus(root, statusEl, "ready", message);
+      setStatus(root, statusEl, state, message);
     }
 
     if (backBtn) {
       backBtn.addEventListener("click", function () {
-        restoreStatic("Returned to static comparison view.");
+        restoreStatic("ready", "Returned to static comparison view.");
       });
     }
 
     if (tryBtn) {
       tryBtn.addEventListener("click", function () {
         if (active || loading) return;
+        attempt += 1;
+        var myAttempt = attempt;
         loading = true;
+        var sawPresent = false;
         tryBtn.disabled = true;
+        if (backBtn) backBtn.hidden = false;
         setStatus(root, statusEl, "loading", "Loading standalone interactive story artifact on demand...");
 
         var startedAt = typeof performance === "object" && performance.now ? performance.now() : 0;
         var entryUrl = new URL("./" + cfg.entry, document.baseURI).href;
         var wasmUrl = new URL("./" + cfg.wasm, document.baseURI).href;
 
+        detachPresentListener();
         if (stage) {
           stage.replaceChildren();
           var canvas = document.createElement("canvas");
@@ -259,40 +291,48 @@ pub fn render_interactive_loader_js() -> String {
           canvas.setAttribute("aria-label", "Interactive preview canvas for " + cfg.story);
           stage.appendChild(canvas);
           stage.hidden = false;
-          stage.addEventListener("runepresent", function onPresent() {
-            stage.removeEventListener("runepresent", onPresent);
-            if (!active) return;
+          presentHandler = function () {
+            if (myAttempt !== attempt || !active) return;
+            sawPresent = true;
+            detachPresentListener();
             var elapsed = startedAt ? Math.round(performance.now() - startedAt) : 0;
-            setStatus(root, statusEl, "active", "Interactive story presented (" + elapsed + " ms).");
-          });
+            setStatus(root, statusEl, "active", "Interactive story presented (" + elapsed + " ms). Click Back to static to restore the comparison.");
+          };
+          stage.addEventListener("runepresent", presentHandler);
         }
 
         import(entryUrl)
           .then(function (mod) {
-            if (!loading) return null;
+            if (myAttempt !== attempt) return null;
             if (mod && typeof mod.default === "function") {
-              return mod.default({ module_or_path: wasmUrl }).then(function () { return mod; });
+              return Promise.resolve(mod.default({ module_or_path: wasmUrl })).then(function () { return mod; });
             }
             return mod;
           })
           .then(function (mod) {
-            if (!loading) return;
-            if (mod && typeof mod.start_story === "function") {
-              mod.start_story({ story: cfg.story, seed: cfg.seed, clock: cfg.clock, mountId: mountId });
-            } else if (mod && typeof mod.start === "function") {
-              mod.start();
-            }
-            loading = false;
+            if (myAttempt !== attempt) return null;
+            // Mark active before invoking start so a synchronous `runepresent` event is preserved.
             active = true;
-            if (backBtn) backBtn.hidden = false;
-            var elapsed = startedAt ? Math.round(performance.now() - startedAt) : 0;
-            setStatus(root, statusEl, "active", "Interactive story active (initialized in " + elapsed + " ms). Click Back to static to restore the comparison.");
+            if (mod && typeof mod.start_story === "function") {
+              return Promise.resolve(mod.start_story({ story: cfg.story, seed: cfg.seed, clock: cfg.clock, mountId: mountId }));
+            }
+            if (mod && typeof mod.start === "function") {
+              return Promise.resolve(mod.start());
+            }
+            return undefined;
+          })
+          .then(function () {
+            if (myAttempt !== attempt) return;
+            loading = false;
+            if (!sawPresent) {
+              var elapsed = startedAt ? Math.round(performance.now() - startedAt) : 0;
+              setStatus(root, statusEl, "active", "Interactive story active (initialized in " + elapsed + " ms). Click Back to static to restore the comparison.");
+            }
           })
           .catch(function (err) {
-            if (!loading && !active) return;
+            if (myAttempt !== attempt) return;
             var reason = err && err.message ? String(err.message) : String(err);
-            restoreStatic("Interactive story failed to load (" + reason + "). Static before/after comparison remains active.");
-            root.setAttribute("data-state", "load-failed");
+            restoreStatic("load-failed", "Interactive story failed to load (" + reason + "). Static before/after comparison remains active.");
           });
       });
     }

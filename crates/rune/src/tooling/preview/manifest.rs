@@ -1,9 +1,10 @@
 #![forbid(unsafe_code)]
 
-//! Versioned manifest schema, bounds validation, and content-addressed hashing for
-//! fixture-backed static-first story preview bundles.
-
-use std::collections::BTreeSet;
+//! Versioned manifest schema, bounds validation, canonical security policy, and content-addressed
+//! hashing for fixture-backed static-first story preview bundles.
+//!
+//! Shared across `rune` and `rune-cli` via `#[path]`: must remain free of `crate::` imports
+//! (use only `std`, `blake3`, and `super::`).
 
 /// Current preview bundle manifest schema version.
 pub const SCHEMA_VERSION: u32 = 1;
@@ -28,6 +29,15 @@ pub const MAX_ASSETS: usize = 256;
 /// Maximum scripted action trace entries recorded in one preview bundle.
 pub const MAX_ACTIONS: usize = 512;
 
+/// Maximum sample text diff lines kept per viewport.
+pub const MAX_SAMPLE_CHANGES: usize = 12;
+
+/// Maximum informational notes attached to a manifest.
+pub const MAX_NOTES: usize = 64;
+
+/// Maximum recommended HTTP header entries recorded in `security.recommended_headers`.
+pub const MAX_RECOMMENDED_HEADERS: usize = 32;
+
 /// Maximum byte size accepted for any single bundled asset (64 MiB).
 pub const MAX_SINGLE_ASSET_BYTES: u64 = 64 * 1024 * 1024;
 
@@ -37,8 +47,14 @@ pub const MAX_TOTAL_BUNDLE_BYTES: u64 = 128 * 1024 * 1024;
 /// Maximum byte length allowed for individual metadata string fields.
 pub const MAX_TEXT_FIELD_BYTES: usize = 4096;
 
-/// Maximum asset filename length after the `assets/` prefix.
+/// Maximum byte length allowed for any single path segment under `assets/`.
 pub const MAX_ASSET_FILENAME_BYTES: usize = 128;
+
+/// Maximum total byte length allowed for any relative asset path (`assets/...`).
+pub const MAX_ASSET_PATH_BYTES: usize = 256;
+
+/// Maximum path segment depth beneath `assets/` (supports `wasm-bindgen` `snippets/` trees).
+pub const MAX_ASSET_DEPTH: usize = 12;
 
 /// Soft warning threshold for on-demand interactive payload size (2 MiB).
 ///
@@ -82,7 +98,7 @@ pub fn sanitize_slug(raw: &str) -> String {
     while out.ends_with('-') {
         out.pop();
     }
-    if out.is_empty() {
+    if out.is_empty() || is_windows_reserved_device_name(&out) {
         "item".to_owned()
     } else {
         out
@@ -104,8 +120,95 @@ pub fn sanitize_ext(raw: &str) -> String {
     out
 }
 
-/// Builds a content-addressed relative path under `assets/` from a `blake3` digest, slug, and ext.
+/// Returns `true` if `seg`'s stem before the first `.` is a reserved Windows device name
+/// (`con`, `prn`, `aux`, `nul`, `com1`..=`com9`, `lpt1`..=`lpt9`).
+pub fn is_windows_reserved_device_name(seg: &str) -> bool {
+    let stem = seg.split('.').next().unwrap_or(seg);
+    let lower = stem.to_ascii_lowercase();
+    matches!(
+        lower.as_str(),
+        "con"
+            | "prn"
+            | "aux"
+            | "nul"
+            | "com1"
+            | "com2"
+            | "com3"
+            | "com4"
+            | "com5"
+            | "com6"
+            | "com7"
+            | "com8"
+            | "com9"
+            | "lpt1"
+            | "lpt2"
+            | "lpt3"
+            | "lpt4"
+            | "lpt5"
+            | "lpt6"
+            | "lpt7"
+            | "lpt8"
+            | "lpt9"
+    )
+}
+
+/// Validates a single relative path segment (rejects `.`, `..`, leading/trailing `.`, Windows
+/// reserved device names, separators, whitespace, and non-ASCII/special characters).
+pub fn is_safe_path_segment(seg: &str, allow_upper: bool) -> bool {
+    if seg.is_empty() || seg.len() > MAX_ASSET_FILENAME_BYTES {
+        return false;
+    }
+    if seg.starts_with('.') || seg.ends_with('.') || seg.contains("..") {
+        return false;
+    }
+    if is_windows_reserved_device_name(seg) {
+        return false;
+    }
+    seg.bytes().all(|b| {
+        b.is_ascii_lowercase()
+            || (allow_upper && b.is_ascii_uppercase())
+            || b.is_ascii_digit()
+            || matches!(b, b'-' | b'_' | b'.')
+    })
+}
+
+/// Validates a normalized POSIX relative subpath (such as `snippets/rune-abc/bridge.js`)
+/// beneath a content-addressed directory under `assets/`.
+pub fn is_safe_relative_subpath(rel: &str, max_segments: usize) -> bool {
+    if rel.is_empty()
+        || rel.len() > MAX_ASSET_PATH_BYTES
+        || rel.starts_with('/')
+        || rel.ends_with('/')
+        || rel.contains('\\')
+        || rel.contains("//")
+    {
+        return false;
+    }
+    let mut count = 0usize;
+    for seg in rel.split('/') {
+        count += 1;
+        if count > max_segments || !is_safe_path_segment(seg, true) {
+            return false;
+        }
+    }
+    count > 0
+}
+
+/// Builds a content-addressed flat relative path under `assets/` from a `blake3` digest, slug,
+/// and extension.
 pub fn hashed_asset_rel_path(digest: &str, slug: &str, ext: &str) -> String {
+    let prefix = hex_prefix(digest);
+    let clean_slug = sanitize_slug(slug);
+    let clean_ext = sanitize_ext(ext);
+    if clean_ext.is_empty() {
+        format!("assets/{prefix}-{clean_slug}")
+    } else {
+        format!("assets/{prefix}-{clean_slug}.{clean_ext}")
+    }
+}
+
+/// Extracts a bounded lowercase hex prefix of length [`HASH_PREFIX_LEN`] from `digest`.
+pub fn hex_prefix(digest: &str) -> String {
     let mut prefix = String::with_capacity(HASH_PREFIX_LEN);
     for ch in digest.chars() {
         if prefix.len() >= HASH_PREFIX_LEN {
@@ -118,31 +221,93 @@ pub fn hashed_asset_rel_path(digest: &str, slug: &str, ext: &str) -> String {
     while prefix.len() < HASH_PREFIX_LEN {
         prefix.push('0');
     }
-    let clean_slug = sanitize_slug(slug);
-    let clean_ext = sanitize_ext(ext);
-    if clean_ext.is_empty() {
-        format!("assets/{prefix}-{clean_slug}")
-    } else {
-        format!("assets/{prefix}-{clean_slug}.{clean_ext}")
-    }
+    prefix
 }
 
-/// Validates that `path` is a flat, safe relative asset reference (`assets/<safe-filename>`).
+/// Validates that `path` is a safe relative asset reference under `assets/`.
 ///
-/// Rejects path traversal (`..`), nested slashes, backslashes, URL schemes, Windows drive letters,
-/// leading dots, whitespace, control characters, and query/fragment delimiters.
+/// Supports flat lowercase hashed files (`assets/<hash>-<slug>.<ext>`) and bounded nested
+/// content-addressed trees (`assets/<hash>-interactive/snippets/.../*.js`). Rejects path
+/// traversal (`..`), backslashes, URL schemes, Windows drive letters, leading/trailing dots,
+/// Windows reserved device names, whitespace, control characters, and excessive depth.
 pub fn is_safe_relative_asset_path(path: &str) -> bool {
-    let Some(name) = path.strip_prefix("assets/") else {
+    let Some(rest) = path.strip_prefix("assets/") else {
         return false;
     };
-    if name.is_empty() || name.len() > MAX_ASSET_FILENAME_BYTES {
+    if rest.is_empty()
+        || path.len() > MAX_ASSET_PATH_BYTES
+        || rest.starts_with('/')
+        || rest.ends_with('/')
+        || rest.contains('\\')
+        || rest.contains("//")
+    {
         return false;
     }
-    if name.starts_with('.') || name.contains("..") {
+    let segments: Vec<&str> = rest.split('/').collect();
+    if segments.is_empty() || segments.len() > MAX_ASSET_DEPTH {
         return false;
     }
-    name.bytes()
-        .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'-' | b'_' | b'.'))
+    if !is_safe_path_segment(segments[0], false) {
+        return false;
+    }
+    segments[1..]
+        .iter()
+        .all(|seg| is_safe_path_segment(seg, true))
+}
+
+/// Builds the canonical CSP, iframe sandbox, referrer policy, and recommended HTTP isolation
+/// headers for a preview bundle.
+///
+/// Snapshot frames inline their stylesheet under `style-src 'unsafe-inline'` so sandboxed
+/// opaque iframes render reliably on both `file://` and HTTP(S) and preserve rich-text/syntax
+/// `<span style="...">` highlights while keeping scripts completely disabled (`default-src 'none'`
+/// + `sandbox=""`). Recommended HTTP headers use `frame-ancestors 'self'` so same-origin
+/// embedded sandboxed snapshot frames are permitted to load.
+pub fn canonical_security_policy(has_interactive: bool) -> SecurityPolicy {
+    let frame_csp =
+        "default-src 'none'; style-src 'unsafe-inline'; img-src data:; base-uri 'none'; form-action 'none'"
+            .to_owned();
+    let meta_csp = if has_interactive {
+        "default-src 'none'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self' 'unsafe-inline'; img-src 'self' blob: data:; font-src 'self'; frame-src 'self'; connect-src 'self'; base-uri 'none'; form-action 'none'"
+            .to_owned()
+    } else {
+        "default-src 'none'; style-src 'self'; img-src 'self'; font-src 'self'; frame-src 'self'; base-uri 'none'; form-action 'none'"
+            .to_owned()
+    };
+    let header_csp = format!("{meta_csp}; frame-ancestors 'self'");
+    let recommended_headers = vec![
+        ("Content-Security-Policy".to_owned(), header_csp),
+        ("Referrer-Policy".to_owned(), "no-referrer".to_owned()),
+        ("X-Content-Type-Options".to_owned(), "nosniff".to_owned()),
+        (
+            "Cross-Origin-Opener-Policy".to_owned(),
+            "same-origin".to_owned(),
+        ),
+        (
+            "Cross-Origin-Resource-Policy".to_owned(),
+            "same-origin".to_owned(),
+        ),
+        (
+            "Permissions-Policy".to_owned(),
+            "camera=(), microphone=(), geolocation=()".to_owned(),
+        ),
+        (
+            "Cache-Control (assets/*)".to_owned(),
+            "public, max-age=31536000, immutable".to_owned(),
+        ),
+        (
+            "Cache-Control (index.html, manifest.json)".to_owned(),
+            "no-cache".to_owned(),
+        ),
+    ];
+    SecurityPolicy {
+        meta_csp,
+        frame_csp,
+        iframe_sandbox: String::new(),
+        referrer_policy: "no-referrer".to_owned(),
+        recommended_headers,
+        origin_isolation_note: "Host shared PR preview bundles on a dedicated sandbox origin separate from application cookies, storage, and API credentials. Static snapshots render exclusively inside opaque sandboxed iframes (sandbox=\"\") with scripts and external network requests blocked. Recommended headers use frame-ancestors 'self' so embedded snapshot frames load cleanly (index.html itself may use frame-ancestors 'none' when per-path headers are supported).".to_owned(),
+    }
 }
 
 /// Color theme recorded for a deterministic story capture.
@@ -250,7 +415,7 @@ pub struct GitMetadata {
     pub head_ref: Option<String>,
 }
 
-/// Deterministic scenario identity shared across baseline and head captures.
+/// Deterministic scenario identity declared for baseline and head captures.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ScenarioMetadata {
     pub story: String,
@@ -266,7 +431,7 @@ pub struct ScenarioMetadata {
     pub git: GitMetadata,
 }
 
-/// One step in the recorded scripted action sequence applied identically to baseline and head.
+/// One step in a declared scripted action sequence attached to the bundle.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ActionStep {
     pub index: usize,
@@ -329,9 +494,6 @@ pub struct BundleDiffSummary {
 }
 
 /// Optional measured visual handoff metrics scoped to one `(story, viewport, font_pack)` tuple.
-///
-/// Static HTML export performs a visual handoff when an interactive canvas mounts; it is not
-/// universal zero-CLS hydration. Unmeasured slots stay `None` rather than asserting zero shift.
 #[derive(Debug, Clone, PartialEq)]
 pub struct HandoffMeasurement {
     pub viewport_width_px: u32,
@@ -399,257 +561,4 @@ pub struct PreviewManifest {
     pub chrome_css: String,
     pub assets: Vec<HashedAsset>,
     pub notes: Vec<String>,
-}
-
-impl PreviewManifest {
-    /// Validates structural invariants, size bounds, digest formatting, and path safety.
-    pub fn validate(&self) -> Result<(), String> {
-        if self.format != FORMAT_ID {
-            return Err(format!(
-                "unsupported preview manifest format {:?}; expected {:?}",
-                self.format, FORMAT_ID
-            ));
-        }
-        if self.schema_version != SCHEMA_VERSION {
-            return Err(format!(
-                "unsupported preview manifest schema_version {}; expected {}",
-                self.schema_version, SCHEMA_VERSION
-            ));
-        }
-        check_non_empty_text("scenario.story", &self.scenario.story)?;
-        check_non_empty_text("scenario.title", &self.scenario.title)?;
-        check_opt_text("scenario.variant", self.scenario.variant.as_deref())?;
-        check_non_empty_text("scenario.fixture_id", &self.scenario.fixture_id)?;
-        check_non_empty_text("scenario.font_pack_id", &self.scenario.font_pack_id)?;
-        check_non_empty_text("scenario.virtual_clock", &self.scenario.virtual_clock)?;
-        check_opt_text(
-            "scenario.git.baseline_rev",
-            self.scenario.git.baseline_rev.as_deref(),
-        )?;
-        check_opt_text(
-            "scenario.git.head_rev",
-            self.scenario.git.head_rev.as_deref(),
-        )?;
-        check_opt_text(
-            "scenario.git.baseline_ref",
-            self.scenario.git.baseline_ref.as_deref(),
-        )?;
-        check_opt_text(
-            "scenario.git.head_ref",
-            self.scenario.git.head_ref.as_deref(),
-        )?;
-        if !(self.scenario.scale.is_finite()
-            && self.scenario.scale > 0.0
-            && self.scenario.scale <= 16.0)
-        {
-            return Err(format!(
-                "scenario.scale must be finite and in (0, 16]; got {}",
-                self.scenario.scale
-            ));
-        }
-        if self.scenario.height_px == 0 {
-            return Err("scenario.height_px must be greater than 0".to_owned());
-        }
-        if self.viewports.is_empty() || self.viewports.len() > MAX_VIEWPORTS {
-            return Err(format!(
-                "viewports length {} must be in 1..={MAX_VIEWPORTS}",
-                self.viewports.len()
-            ));
-        }
-        if self.viewport_widths.len() != self.viewports.len() {
-            return Err("viewport_widths length must match viewports length".to_owned());
-        }
-        if self.actions.len() > MAX_ACTIONS {
-            return Err(format!(
-                "actions length {} exceeds maximum {MAX_ACTIONS}",
-                self.actions.len()
-            ));
-        }
-        for action in &self.actions {
-            if !(action.t_secs.is_finite() && (0.0..=86_400.0).contains(&action.t_secs)) {
-                return Err(format!(
-                    "action {} has out-of-range timestamp {}",
-                    action.index, action.t_secs
-                ));
-            }
-            check_non_empty_text("action.kind", &action.kind)?;
-            check_opt_text("action.target", action.target.as_deref())?;
-            check_opt_text("action.detail", action.detail.as_deref())?;
-        }
-        if self.assets.len() > MAX_ASSETS {
-            return Err(format!(
-                "assets length {} exceeds maximum {MAX_ASSETS}",
-                self.assets.len()
-            ));
-        }
-        let mut asset_paths = BTreeSet::new();
-        let mut total_bytes: u64 = 0;
-        for asset in &self.assets {
-            if !is_safe_relative_asset_path(&asset.path) {
-                return Err(format!("unsafe relative asset path {:?}", asset.path));
-            }
-            if !asset_paths.insert(asset.path.as_str()) {
-                return Err(format!("duplicate asset path {:?}", asset.path));
-            }
-            if !is_valid_blake3_hex(&asset.blake3) {
-                return Err(format!(
-                    "asset {:?} has invalid blake3 digest {:?}",
-                    asset.path, asset.blake3
-                ));
-            }
-            if asset.bytes > MAX_SINGLE_ASSET_BYTES {
-                return Err(format!(
-                    "asset {:?} size {} exceeds single-asset limit {MAX_SINGLE_ASSET_BYTES}",
-                    asset.path, asset.bytes
-                ));
-            }
-            total_bytes = total_bytes
-                .checked_add(asset.bytes)
-                .ok_or_else(|| "total asset byte count overflowed u64".to_owned())?;
-            if total_bytes > MAX_TOTAL_BUNDLE_BYTES {
-                return Err(format!(
-                    "total bundle asset size {total_bytes} exceeds limit {MAX_TOTAL_BUNDLE_BYTES}"
-                ));
-            }
-            check_non_empty_text("asset.media_type", &asset.media_type)?;
-        }
-
-        require_asset(&asset_paths, "chrome_css", &self.chrome_css)?;
-        let mut prev_w = 0u32;
-        for (idx, vp) in self.viewports.iter().enumerate() {
-            if vp.width_px == 0 || vp.height_px == 0 {
-                return Err(format!(
-                    "viewport {idx} must have non-zero width and height"
-                ));
-            }
-            if vp.width_px <= prev_w {
-                return Err(format!(
-                    "viewports must be strictly ascending and unique; saw {} after {prev_w}",
-                    vp.width_px
-                ));
-            }
-            if self.viewport_widths[idx] != vp.width_px {
-                return Err(format!(
-                    "viewport_widths[{idx}] ({}) does not match viewports[{idx}].width_px ({})",
-                    self.viewport_widths[idx], vp.width_px
-                ));
-            }
-            prev_w = vp.width_px;
-            require_asset(&asset_paths, "viewport.head_html", &vp.head_html)?;
-            require_asset(&asset_paths, "viewport.head_css", &vp.head_css)?;
-            if let Some(p) = vp.head_still.as_deref() {
-                require_asset(&asset_paths, "viewport.head_still", p)?;
-            }
-            if let Some(p) = vp.baseline_html.as_deref() {
-                require_asset(&asset_paths, "viewport.baseline_html", p)?;
-            }
-            if let Some(p) = vp.baseline_css.as_deref() {
-                require_asset(&asset_paths, "viewport.baseline_css", p)?;
-            }
-            if let Some(p) = vp.baseline_still.as_deref() {
-                require_asset(&asset_paths, "viewport.baseline_still", p)?;
-            }
-        }
-
-        for m in &self.handoff {
-            if m.viewport_width_px == 0 {
-                return Err("handoff measurement viewport_width_px must be > 0".to_owned());
-            }
-            check_non_empty_text("handoff.font_pack_id", &m.font_pack_id)?;
-            check_bounded_text("handoff.note", &m.note)?;
-            check_opt_non_neg_finite("handoff.visual_displacement_px", m.visual_displacement_px)?;
-            check_opt_non_neg_finite("handoff.browser_cls", m.browser_cls)?;
-            check_opt_non_neg_finite("handoff.first_present_ms", m.first_present_ms)?;
-        }
-
-        if self.capabilities.requires_network {
-            return Err("preview bundles must not require network access".to_owned());
-        }
-        if self.capabilities.requires_credentials {
-            return Err("preview bundles must not require live credentials".to_owned());
-        }
-        if self.capabilities.baseline_comparison != self.diff.has_baseline {
-            return Err("capabilities.baseline_comparison must match diff.has_baseline".to_owned());
-        }
-        if self.capabilities.interactive_available != self.interactive.is_some() {
-            return Err(
-                "capabilities.interactive_available must match presence of interactive spec"
-                    .to_owned(),
-            );
-        }
-        if let Some(spec) = &self.interactive {
-            require_asset(&asset_paths, "interactive.entry_js", &spec.entry_js)?;
-            require_asset(&asset_paths, "interactive.wasm_asset", &spec.wasm_asset)?;
-            require_asset(&asset_paths, "interactive.loader_js", &spec.loader_js)?;
-            if spec.total_bytes > MAX_TOTAL_BUNDLE_BYTES {
-                return Err(format!(
-                    "interactive.total_bytes {} exceeds limit {MAX_TOTAL_BUNDLE_BYTES}",
-                    spec.total_bytes
-                ));
-            }
-            if spec.requires_jspi != self.capabilities.requires_jspi {
-                return Err(
-                    "capabilities.requires_jspi must match interactive.requires_jspi".to_owned(),
-                );
-            }
-            check_non_empty_text("interactive.mount_id", &spec.mount_id)?;
-            if !spec
-                .mount_id
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
-            {
-                return Err(format!("unsafe interactive.mount_id {:?}", spec.mount_id));
-            }
-        }
-        for note in &self.notes {
-            check_bounded_text("notes[]", note)?;
-        }
-        Ok(())
-    }
-}
-
-fn require_asset(known: &BTreeSet<&str>, field: &str, path: &str) -> Result<(), String> {
-    if !is_safe_relative_asset_path(path) {
-        return Err(format!("{field} has unsafe relative asset path {path:?}"));
-    }
-    if !known.contains(path) {
-        return Err(format!("{field} references missing asset {path:?}"));
-    }
-    Ok(())
-}
-
-fn check_non_empty_text(field: &str, value: &str) -> Result<(), String> {
-    if value.trim().is_empty() {
-        return Err(format!("{field} must not be empty"));
-    }
-    check_bounded_text(field, value)
-}
-
-fn check_bounded_text(field: &str, value: &str) -> Result<(), String> {
-    if value.len() > MAX_TEXT_FIELD_BYTES {
-        return Err(format!(
-            "{field} length {} exceeds limit {MAX_TEXT_FIELD_BYTES}",
-            value.len()
-        ));
-    }
-    if value.contains('\0') {
-        return Err(format!("{field} must not contain NUL bytes"));
-    }
-    Ok(())
-}
-
-fn check_opt_text(field: &str, value: Option<&str>) -> Result<(), String> {
-    if let Some(v) = value {
-        check_bounded_text(field, v)?;
-    }
-    Ok(())
-}
-
-fn check_opt_non_neg_finite(field: &str, value: Option<f64>) -> Result<(), String> {
-    if let Some(v) = value
-        && !(v.is_finite() && v >= 0.0)
-    {
-        return Err(format!("{field} must be finite and >= 0; got {v}"));
-    }
-    Ok(())
 }

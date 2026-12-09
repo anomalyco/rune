@@ -4,7 +4,10 @@
 //! `rune preview`.
 
 use std::collections::BTreeMap;
-use std::fs;
+use std::collections::hash_map::RandomState;
+use std::fs::{self, DirBuilder};
+use std::hash::BuildHasher;
+use std::io;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -16,13 +19,18 @@ use super::bundle::{
     InteractiveInput, NamedBytes, load_manifest, parse_action_script_json, verify_bundle_assets,
 };
 use super::diff::split_exported_html;
+use super::fs_safe::{
+    ByteBudget, check_no_symlink_dir, check_no_symlink_within, is_symlink_or_reparse,
+    read_file_with_budget, read_string_bounded, read_string_with_budget,
+};
 use super::manifest::{
-    ActionStep, FORMAT_ID, MAX_ASSETS, MAX_MANIFEST_BYTES, MAX_SINGLE_ASSET_BYTES, MAX_VIEWPORTS,
-    PreviewTheme, is_safe_relative_asset_path,
+    ActionStep, FORMAT_ID, MAX_ASSET_DEPTH, MAX_ASSETS, MAX_MANIFEST_BYTES, MAX_SINGLE_ASSET_BYTES,
+    MAX_VIEWPORTS, PreviewTheme, is_safe_path_segment, is_safe_relative_asset_path,
 };
 use super::{DEFAULT_WIDTH_PX, ValidatedInputs};
 
 static TEMP_CAPTURE_SEQ: AtomicU64 = AtomicU64::new(0);
+const MAX_TEMP_DIR_ATTEMPTS: u32 = 32;
 
 pub(super) struct LoadedViewport {
     pub(super) height_px: u32,
@@ -38,11 +46,14 @@ pub(super) struct LoadedSide {
     pub(super) viewports: BTreeMap<u32, LoadedViewport>,
     pub(super) inherited_rev: Option<String>,
     pub(super) inherited_ref: Option<String>,
+    pub(super) missing_widths: Vec<u32>,
+    pub(super) live_html_capture: bool,
 }
 
 pub(super) fn acquire_head(
     validated: &ValidatedInputs,
     args: &PreviewArgs,
+    budget: &mut ByteBudget,
 ) -> Result<LoadedSide, CliError> {
     if let Some(head_dir) = args.head.as_deref() {
         let widths = if validated.explicit_widths {
@@ -50,7 +61,7 @@ pub(super) fn acquire_head(
         } else {
             discover_widths_in_dir(head_dir)?
         };
-        return load_side_from_dir(head_dir, &widths, validated.height_px, "head");
+        return load_side_from_dir(head_dir, &widths, validated.height_px, "head", budget);
     }
 
     let widths = if validated.explicit_widths {
@@ -61,7 +72,9 @@ pub(super) fn acquire_head(
     let scene_name = args.scene.as_deref().unwrap_or(&validated.story);
 
     if let Some(app_bin) = args.app_bin.as_deref() {
-        return capture_with_app_bin(app_bin, scene_name, &widths, validated);
+        let mut side = capture_with_app_bin(app_bin, scene_name, &widths, validated, budget)?;
+        side.live_html_capture = true;
+        return Ok(side);
     }
 
     let has_cargo_opts = args.manifest_path.is_some()
@@ -69,7 +82,9 @@ pub(super) fn acquire_head(
         || args.bin.is_some()
         || !args.features.is_empty();
     if has_cargo_opts {
-        return capture_with_cargo(args, scene_name, &widths, validated);
+        let mut side = capture_with_cargo(args, scene_name, &widths, validated, budget)?;
+        side.live_html_capture = true;
+        return Ok(side);
     }
 
     Err(CliError::usage(
@@ -80,13 +95,43 @@ pub(super) fn acquire_head(
 struct TempCaptureDir(PathBuf);
 
 impl TempCaptureDir {
+    /// Creates an unpredictable private temporary directory atomically (`create_dir`, mode
+    /// `0o700` on Unix) so a pre-created symlink or directory cannot be hijacked.
     fn new() -> Result<Self, CliError> {
-        let seq = TEMP_CAPTURE_SEQ.fetch_add(1, Ordering::Relaxed);
-        let dir =
-            std::env::temp_dir().join(format!("rune-preview-cap-{}-{seq}", std::process::id()));
-        fs::create_dir_all(&dir)
-            .map_err(|e| CliError::new(format!("failed to create temp capture dir: {e}")))?;
-        Ok(Self(dir))
+        let base = std::env::temp_dir();
+        let pid = std::process::id();
+        for attempt in 0..MAX_TEMP_DIR_ATTEMPTS {
+            let seq = TEMP_CAPTURE_SEQ.fetch_add(1, Ordering::Relaxed);
+            let mut hasher = blake3::Hasher::new();
+            hasher.update(&pid.to_le_bytes());
+            hasher.update(&seq.to_le_bytes());
+            hasher.update(&attempt.to_le_bytes());
+            hasher.update(&RandomState::new().hash_one(seq).to_le_bytes());
+            hasher.update(&RandomState::new().hash_one(attempt).to_le_bytes());
+            let hex = hasher.finalize().to_hex();
+            let suffix = &hex.as_str()[..16];
+            let dir = base.join(format!("rune-preview-cap-{pid}-{suffix}"));
+
+            let mut builder = DirBuilder::new();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::DirBuilderExt;
+                builder.mode(0o700);
+            }
+            match builder.create(&dir) {
+                Ok(()) => return Ok(Self(dir)),
+                Err(err) if err.kind() == io::ErrorKind::AlreadyExists => continue,
+                Err(err) => {
+                    return Err(CliError::new(format!(
+                        "failed to create temp capture dir {}: {err}",
+                        dir.display()
+                    )));
+                }
+            }
+        }
+        Err(CliError::new(
+            "failed to allocate a unique temporary capture directory after repeated collisions",
+        ))
     }
 
     fn path(&self) -> &Path {
@@ -105,6 +150,7 @@ fn capture_with_app_bin(
     scene: &str,
     widths: &[u32],
     validated: &ValidatedInputs,
+    budget: &mut ByteBudget,
 ) -> Result<LoadedSide, CliError> {
     let tmp = TempCaptureDir::new()?;
     for &w in widths {
@@ -129,7 +175,7 @@ fn capture_with_app_bin(
             )));
         }
     }
-    load_side_from_dir(tmp.path(), widths, validated.height_px, "head")
+    load_side_from_dir(tmp.path(), widths, validated.height_px, "head", budget)
 }
 
 fn capture_with_cargo(
@@ -137,6 +183,7 @@ fn capture_with_cargo(
     scene: &str,
     widths: &[u32],
     validated: &ValidatedInputs,
+    budget: &mut ByteBudget,
 ) -> Result<LoadedSide, CliError> {
     let tmp = TempCaptureDir::new()?;
     for &w in widths {
@@ -174,7 +221,7 @@ fn capture_with_cargo(
             )));
         }
     }
-    load_side_from_dir(tmp.path(), widths, validated.height_px, "head")
+    load_side_from_dir(tmp.path(), widths, validated.height_px, "head", budget)
 }
 
 /// Builds the per-width `--html` flags passed to a Rune app binary.
@@ -201,6 +248,7 @@ pub fn build_html_export_flags(
 }
 
 fn discover_widths_in_dir(dir: &Path) -> Result<Vec<u32>, CliError> {
+    check_no_symlink_dir(dir).map_err(CliError::new)?;
     if is_existing_preview_bundle(dir) {
         let manifest = load_manifest(dir).map_err(CliError::new)?;
         return Ok(manifest.viewport_widths);
@@ -212,6 +260,13 @@ fn discover_widths_in_dir(dir: &Path) -> Result<Vec<u32>, CliError> {
         let entry = entry.map_err(|e| {
             CliError::new(format!("failed to read entry in {}: {e}", dir.display()))
         })?;
+        let path = entry.path();
+        let Ok(meta) = fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if is_symlink_or_reparse(&meta) || !meta.file_type().is_file() {
+            continue;
+        }
         let name = entry.file_name();
         let Some(name_str) = name.to_str() else {
             continue;
@@ -242,17 +297,14 @@ fn discover_widths_in_dir(dir: &Path) -> Result<Vec<u32>, CliError> {
 }
 
 fn is_existing_preview_bundle(dir: &Path) -> bool {
-    let manifest_path = dir.join("manifest.json");
-    let Ok(meta) = fs::symlink_metadata(&manifest_path) else {
+    if check_no_symlink_dir(dir).is_err() {
+        return false;
+    }
+    let Ok(manifest_path) = check_no_symlink_within(dir, "manifest.json") else {
         return false;
     };
-    if meta.file_type().is_symlink() || !meta.file_type().is_file() {
-        return false;
-    }
-    if meta.len() > u64::try_from(MAX_MANIFEST_BYTES).unwrap_or(u64::MAX) {
-        return false;
-    }
-    fs::read_to_string(&manifest_path)
+    let limit = u64::try_from(MAX_MANIFEST_BYTES).unwrap_or(u64::MAX);
+    read_string_bounded(&manifest_path, limit)
         .ok()
         .is_some_and(|raw| raw.contains(FORMAT_ID))
 }
@@ -262,45 +314,52 @@ pub(super) fn load_side_from_dir(
     widths: &[u32],
     default_height: u32,
     label: &str,
+    budget: &mut ByteBudget,
 ) -> Result<LoadedSide, CliError> {
-    let meta = fs::symlink_metadata(dir)
-        .map_err(|e| CliError::new(format!("{label} directory {}: {e}", dir.display())))?;
-    if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
-        return Err(CliError::new(format!(
-            "{label} path {} must be a real directory (symlinks are rejected)",
-            dir.display()
-        )));
-    }
+    check_no_symlink_dir(dir)
+        .map_err(|e| CliError::new(format!("{label} directory invalid: {e}")))?;
 
     if is_existing_preview_bundle(dir) {
-        return load_side_from_existing_bundle(dir, widths);
+        return load_side_from_existing_bundle(dir, widths, label, budget);
     }
 
     let mut viewports = BTreeMap::new();
     for &w in widths {
         let per_width_html = find_regular_file(dir, &[&format!("w{w}.html"), &format!("{w}.html")]);
         let (html, css) = if let Some(path) = per_width_html {
-            let raw = read_bounded_string(&path, MAX_SINGLE_ASSET_BYTES)?;
+            let raw = read_string_with_budget(&path, MAX_SINGLE_ASSET_BYTES, budget)
+                .map_err(CliError::new)?;
             let (body, inline_css) = split_exported_html(&raw);
             let sidecar_css = find_regular_file(dir, &[&format!("w{w}.css"), &format!("{w}.css")])
-                .map(|p| read_bounded_string(&p, MAX_SINGLE_ASSET_BYTES))
+                .map(|p| {
+                    read_string_with_budget(&p, MAX_SINGLE_ASSET_BYTES, budget)
+                        .map_err(CliError::new)
+                })
                 .transpose()?
                 .unwrap_or_default();
             (body, join_css(&inline_css, &sidecar_css))
         } else if let Some(body_path) = find_regular_file(dir, &["body.html"]) {
-            let body = read_bounded_string(&body_path, MAX_SINGLE_ASSET_BYTES)?;
+            let body = read_string_with_budget(&body_path, MAX_SINGLE_ASSET_BYTES, budget)
+                .map_err(CliError::new)?;
             let css = find_regular_file(dir, &["page.css", "style.css"])
-                .map(|p| read_bounded_string(&p, MAX_SINGLE_ASSET_BYTES))
+                .map(|p| {
+                    read_string_with_budget(&p, MAX_SINGLE_ASSET_BYTES, budget)
+                        .map_err(CliError::new)
+                })
                 .transpose()?
                 .unwrap_or_default();
             (body, css)
         } else if let Some(page_path) =
             find_regular_file(dir, &["index.html", "page.html", "story.html"])
         {
-            let raw = read_bounded_string(&page_path, MAX_SINGLE_ASSET_BYTES)?;
+            let raw = read_string_with_budget(&page_path, MAX_SINGLE_ASSET_BYTES, budget)
+                .map_err(CliError::new)?;
             let (body, inline_css) = split_exported_html(&raw);
             let sidecar_css = find_regular_file(dir, &["page.css", "style.css"])
-                .map(|p| read_bounded_string(&p, MAX_SINGLE_ASSET_BYTES))
+                .map(|p| {
+                    read_string_with_budget(&p, MAX_SINGLE_ASSET_BYTES, budget)
+                        .map_err(CliError::new)
+                })
                 .transpose()?
                 .unwrap_or_default();
             (body, join_css(&inline_css, &sidecar_css))
@@ -311,7 +370,7 @@ pub(super) fn load_side_from_dir(
             )));
         };
 
-        let still = load_optional_still(dir, w)?;
+        let still = load_optional_still(dir, w, budget)?;
         viewports.insert(
             w,
             LoadedViewport {
@@ -330,10 +389,17 @@ pub(super) fn load_side_from_dir(
         viewports,
         inherited_rev: None,
         inherited_ref: None,
+        missing_widths: Vec::new(),
+        live_html_capture: false,
     })
 }
 
-fn load_side_from_existing_bundle(dir: &Path, widths: &[u32]) -> Result<LoadedSide, CliError> {
+fn load_side_from_existing_bundle(
+    dir: &Path,
+    widths: &[u32],
+    label: &str,
+    budget: &mut ByteBudget,
+) -> Result<LoadedSide, CliError> {
     let manifest = load_manifest(dir).map_err(CliError::new)?;
     verify_bundle_assets(dir, &manifest).map_err(CliError::new)?;
     let mut by_width: BTreeMap<u32, LoadedViewport> = BTreeMap::new();
@@ -343,14 +409,19 @@ fn load_side_from_existing_bundle(dir: &Path, widths: &[u32]) -> Result<LoadedSi
         }
         let html_path = resolve_safe_bundle_asset(dir, &vp.head_html)?;
         let css_path = resolve_safe_bundle_asset(dir, &vp.head_css)?;
-        let raw_html = read_bounded_string(&html_path, MAX_SINGLE_ASSET_BYTES)?;
-        let (body, inline_css) = split_exported_html(&raw_html);
-        let css = read_bounded_string(&css_path, MAX_SINGLE_ASSET_BYTES)?;
+        let raw_html = read_string_with_budget(&html_path, MAX_SINGLE_ASSET_BYTES, budget)
+            .map_err(CliError::new)?;
+        // Snapshot frames inline their stylesheet for `file://` support; read the canonical
+        // standalone stylesheet from `vp.head_css` so chaining bundles never duplicates CSS.
+        let (body, _inlined_css) = split_exported_html(&raw_html);
+        let css = read_string_with_budget(&css_path, MAX_SINGLE_ASSET_BYTES, budget)
+            .map_err(CliError::new)?;
         let still = match vp.head_still.as_deref() {
             Some(rel) => {
                 let p = resolve_safe_bundle_asset(dir, rel)?;
-                let bytes = read_bounded_bytes(&p, MAX_SINGLE_ASSET_BYTES)?;
-                let name = rel.strip_prefix("assets/").unwrap_or(rel).to_owned();
+                let bytes = read_file_with_budget(&p, MAX_SINGLE_ASSET_BYTES, budget)
+                    .map_err(CliError::new)?;
+                let name = rel.rsplit('/').next().unwrap_or(rel).to_owned();
                 let media_type = media_type_for_path(&p).to_owned();
                 Some(NamedBytes {
                     name,
@@ -365,7 +436,7 @@ fn load_side_from_existing_bundle(dir: &Path, widths: &[u32]) -> Result<LoadedSi
             LoadedViewport {
                 height_px: vp.height_px,
                 html: body,
-                css: join_css(&inline_css, &css),
+                css,
                 nodes: Some(vp.head_nodes),
                 still,
                 omitted_input_nodes: vp.omitted_input_nodes,
@@ -373,10 +444,25 @@ fn load_side_from_existing_bundle(dir: &Path, widths: &[u32]) -> Result<LoadedSi
             },
         );
     }
+    if by_width.is_empty() {
+        return Err(CliError::new(format!(
+            "{label} preview bundle {} has no matching viewport widths (requested {:?}, bundle provides {:?})",
+            dir.display(),
+            widths,
+            manifest.viewport_widths
+        )));
+    }
+    let missing_widths: Vec<u32> = widths
+        .iter()
+        .copied()
+        .filter(|w| !by_width.contains_key(w))
+        .collect();
     Ok(LoadedSide {
         viewports: by_width,
         inherited_rev: manifest.scenario.git.head_rev,
         inherited_ref: manifest.scenario.git.head_ref,
+        missing_widths,
+        live_html_capture: false,
     })
 }
 
@@ -384,13 +470,14 @@ fn resolve_safe_bundle_asset(bundle_dir: &Path, rel: &str) -> Result<PathBuf, Cl
     if !is_safe_relative_asset_path(rel) {
         return Err(CliError::new(format!("unsafe bundle asset path {rel:?}")));
     }
-    let name = rel
-        .strip_prefix("assets/")
-        .ok_or_else(|| CliError::new(format!("asset path missing assets/ prefix: {rel:?}")))?;
-    Ok(bundle_dir.join("assets").join(name))
+    check_no_symlink_within(bundle_dir, rel).map_err(CliError::new)
 }
 
-fn load_optional_still(dir: &Path, width_px: u32) -> Result<Option<NamedBytes>, CliError> {
+fn load_optional_still(
+    dir: &Path,
+    width_px: u32,
+    budget: &mut ByteBudget,
+) -> Result<Option<NamedBytes>, CliError> {
     let candidates = [
         format!("w{width_px}.png"),
         format!("{width_px}.png"),
@@ -402,7 +489,8 @@ fn load_optional_still(dir: &Path, width_px: u32) -> Result<Option<NamedBytes>, 
     for name in &candidates {
         let p = dir.join(name);
         if is_regular_non_symlink(&p) {
-            let bytes = read_bounded_bytes(&p, MAX_SINGLE_ASSET_BYTES)?;
+            let bytes =
+                read_file_with_budget(&p, MAX_SINGLE_ASSET_BYTES, budget).map_err(CliError::new)?;
             return Ok(Some(NamedBytes {
                 name: name.clone(),
                 media_type: media_type_for_path(&p).to_owned(),
@@ -414,73 +502,39 @@ fn load_optional_still(dir: &Path, width_px: u32) -> Result<Option<NamedBytes>, 
 }
 
 pub(super) fn read_action_script(path: &Path) -> Result<Vec<ActionStep>, CliError> {
-    let raw = read_bounded_string(path, u64::try_from(MAX_MANIFEST_BYTES).unwrap_or(u64::MAX))?;
+    let limit = u64::try_from(MAX_MANIFEST_BYTES).unwrap_or(u64::MAX);
+    let raw = read_string_bounded(path, limit).map_err(CliError::new)?;
     parse_action_script_json(&raw).map_err(CliError::new)
 }
 
+/// Recursively loads a standalone `wasm-bindgen` web build directory, rejecting symlinks and
+/// junctions at every depth, validating every path segment (including trailing dots and Windows
+/// reserved device names), preserving nested relative paths such as
+/// `snippets/<hash>/src/platform/web/bridge.js`, and enforcing the running [`ByteBudget`].
 pub(super) fn load_interactive_dir(
     dir: &Path,
     requires_jspi: bool,
     requires_webgpu: bool,
     supports_webgl2: bool,
+    budget: &mut ByteBudget,
 ) -> Result<InteractiveInput, CliError> {
-    let meta = fs::symlink_metadata(dir)
-        .map_err(|e| CliError::new(format!("interactive directory {}: {e}", dir.display())))?;
-    if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
-        return Err(CliError::new(format!(
-            "interactive path {} must be a real directory (symlinks are rejected)",
-            dir.display()
-        )));
-    }
-    let entries = fs::read_dir(dir)
-        .map_err(|e| CliError::new(format!("failed to read {}: {e}", dir.display())))?;
+    check_no_symlink_dir(dir)
+        .map_err(|e| CliError::new(format!("interactive directory invalid: {e}")))?;
+
+    let max_depth = MAX_ASSET_DEPTH.saturating_sub(1);
     let mut files: Vec<(String, PathBuf)> = Vec::new();
-    for entry in entries {
-        let entry = entry.map_err(|e| {
-            CliError::new(format!("failed to read entry in {}: {e}", dir.display()))
-        })?;
-        let path = entry.path();
-        let entry_meta = fs::symlink_metadata(&path)
-            .map_err(|e| CliError::new(format!("failed to stat {}: {e}", path.display())))?;
-        if entry_meta.file_type().is_symlink() {
-            return Err(CliError::new(format!(
-                "refusing to bundle symlink inside interactive dir: {}",
-                path.display()
-            )));
-        }
-        if !entry_meta.file_type().is_file() {
-            continue;
-        }
-        let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
-            continue;
-        };
-        if name.starts_with('.')
-            || name.ends_with(".map")
-            || name.ends_with(".d.ts")
-            || name == "index.html"
-            || name == "manifest.json"
-        {
-            continue;
-        }
-        files.push((name, path));
-        if files.len() > MAX_ASSETS {
-            return Err(CliError::new(format!(
-                "interactive directory {} exceeds maximum {MAX_ASSETS} files",
-                dir.display()
-            )));
-        }
-    }
+    collect_interactive_files(dir, "", 1, max_depth, &mut files)?;
     files.sort_by(|a, b| a.0.cmp(&b.0));
 
     let wasm_candidates: Vec<(String, PathBuf)> = files
         .iter()
-        .filter(|(n, _)| n.ends_with(".wasm"))
+        .filter(|(rel, _)| !rel.contains('/') && rel.ends_with(".wasm"))
         .cloned()
         .collect();
-    let (wasm_name, wasm_path) = match wasm_candidates.as_slice() {
+    let (wasm_rel, wasm_path) = match wasm_candidates.as_slice() {
         [] => {
             return Err(CliError::new(format!(
-                "interactive directory {} contains no .wasm file",
+                "interactive directory {} contains no top-level .wasm file",
                 dir.display()
             )));
         }
@@ -497,49 +551,52 @@ pub(super) fn load_interactive_dir(
             })?,
     };
 
-    let stem_base = wasm_name
+    let stem_base = wasm_rel
         .strip_suffix("_bg.wasm")
-        .or_else(|| wasm_name.strip_suffix(".wasm"))
+        .or_else(|| wasm_rel.strip_suffix(".wasm"))
         .unwrap_or("story");
     let preferred_js = format!("{stem_base}.js");
-    let js_candidates: Vec<(String, PathBuf)> = files
+    let top_js: Vec<(String, PathBuf)> = files
         .iter()
-        .filter(|(n, _)| n.ends_with(".js") || n.ends_with(".mjs"))
+        .filter(|(rel, _)| !rel.contains('/') && (rel.ends_with(".js") || rel.ends_with(".mjs")))
         .cloned()
         .collect();
-    let (js_name, js_path) = js_candidates
+    let (js_rel, js_path) = top_js
         .iter()
         .find(|(n, _)| *n == preferred_js)
-        .or_else(|| js_candidates.iter().find(|(n, _)| n == "index.js"))
-        .or_else(|| (js_candidates.len() == 1).then(|| &js_candidates[0]))
+        .or_else(|| top_js.iter().find(|(n, _)| n == "index.js"))
+        .or_else(|| (top_js.len() == 1).then(|| &top_js[0]))
         .cloned()
         .ok_or_else(|| {
             CliError::new(format!(
-                "interactive directory {} is missing matching JS entry module (expected {preferred_js})",
+                "interactive directory {} is missing matching top-level JS entry module (expected {preferred_js})",
                 dir.display()
             ))
         })?;
 
     let wasm = NamedBytes {
-        name: wasm_name.clone(),
+        name: wasm_rel.clone(),
         media_type: "application/wasm".to_owned(),
-        bytes: read_bounded_bytes(&wasm_path, MAX_SINGLE_ASSET_BYTES)?,
+        bytes: read_file_with_budget(&wasm_path, MAX_SINGLE_ASSET_BYTES, budget)
+            .map_err(CliError::new)?,
     };
     let entry_js = NamedBytes {
-        name: js_name.clone(),
+        name: js_rel.clone(),
         media_type: "text/javascript; charset=utf-8".to_owned(),
-        bytes: read_bounded_bytes(&js_path, MAX_SINGLE_ASSET_BYTES)?,
+        bytes: read_file_with_budget(&js_path, MAX_SINGLE_ASSET_BYTES, budget)
+            .map_err(CliError::new)?,
     };
 
     let mut support_files = Vec::new();
-    for (name, path) in files {
-        if name == wasm_name || name == js_name {
+    for (rel, path) in files {
+        if rel == wasm_rel || rel == js_rel {
             continue;
         }
         let media_type = media_type_for_path(&path).to_owned();
-        let bytes = read_bounded_bytes(&path, MAX_SINGLE_ASSET_BYTES)?;
+        let bytes =
+            read_file_with_budget(&path, MAX_SINGLE_ASSET_BYTES, budget).map_err(CliError::new)?;
         support_files.push(NamedBytes {
-            name,
+            name: rel,
             media_type,
             bytes,
         });
@@ -555,17 +612,98 @@ pub(super) fn load_interactive_dir(
     })
 }
 
-pub(super) fn ensure_safe_out_dir(out_dir: &Path, force: bool) -> Result<(), CliError> {
-    if !out_dir.exists() {
-        return Ok(());
-    }
-    let meta = fs::symlink_metadata(out_dir)
-        .map_err(|e| CliError::new(format!("output path {}: {e}", out_dir.display())))?;
-    if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
+fn collect_interactive_files(
+    dir: &Path,
+    rel_prefix: &str,
+    depth: usize,
+    max_depth: usize,
+    out: &mut Vec<(String, PathBuf)>,
+) -> Result<(), CliError> {
+    if depth > max_depth {
         return Err(CliError::new(format!(
-            "output path {} must be a directory (refusing to overwrite file or symlink)",
-            out_dir.display()
+            "interactive directory nesting exceeds maximum depth {max_depth} at {}",
+            dir.display()
         )));
+    }
+    let entries = fs::read_dir(dir)
+        .map_err(|e| CliError::new(format!("failed to read {}: {e}", dir.display())))?;
+    let mut children: Vec<(String, PathBuf)> = Vec::new();
+    for entry in entries {
+        let entry = entry.map_err(|e| {
+            CliError::new(format!("failed to read entry in {}: {e}", dir.display()))
+        })?;
+        let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
+            return Err(CliError::new(format!(
+                "non-UTF-8 entry name inside interactive dir: {}",
+                entry.path().display()
+            )));
+        };
+        children.push((name, entry.path()));
+    }
+    children.sort_by(|a, b| a.0.cmp(&b.0));
+
+    for (name, path) in children {
+        if name.starts_with('.') {
+            continue;
+        }
+        let meta = fs::symlink_metadata(&path)
+            .map_err(|e| CliError::new(format!("failed to stat {}: {e}", path.display())))?;
+        if is_symlink_or_reparse(&meta) {
+            return Err(CliError::new(format!(
+                "refusing to bundle symlink or junction inside interactive dir: {}",
+                path.display()
+            )));
+        }
+        let is_top = rel_prefix.is_empty();
+        if meta.file_type().is_file()
+            && (name.ends_with(".map")
+                || name.ends_with(".d.ts")
+                || (is_top && (name == "index.html" || name == "manifest.json")))
+        {
+            continue;
+        }
+        if !is_safe_path_segment(&name, true) {
+            return Err(CliError::new(format!(
+                "unsafe path segment {name:?} inside interactive dir {}",
+                path.display()
+            )));
+        }
+        let rel = if is_top {
+            name
+        } else {
+            format!("{rel_prefix}/{name}")
+        };
+        if meta.file_type().is_dir() {
+            collect_interactive_files(&path, &rel, depth + 1, max_depth, out)?;
+        } else if meta.file_type().is_file() {
+            out.push((rel, path));
+            if out.len() > MAX_ASSETS {
+                return Err(CliError::new(format!(
+                    "interactive directory exceeds maximum {MAX_ASSETS} files"
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
+pub(super) fn ensure_safe_out_dir(out_dir: &Path, force: bool) -> Result<(), CliError> {
+    match fs::symlink_metadata(out_dir) {
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(err) => {
+            return Err(CliError::new(format!(
+                "output path {}: {err}",
+                out_dir.display()
+            )));
+        }
+        Ok(meta) => {
+            if is_symlink_or_reparse(&meta) || !meta.file_type().is_dir() {
+                return Err(CliError::new(format!(
+                    "output path {} must be a real directory (refusing to overwrite file, symlink, or junction)",
+                    out_dir.display()
+                )));
+            }
+        }
     }
     let mut entries = fs::read_dir(out_dir)
         .map_err(|e| CliError::new(format!("failed to read {}: {e}", out_dir.display())))?;
@@ -589,32 +727,7 @@ fn find_regular_file(dir: &Path, names: &[&str]) -> Option<PathBuf> {
 fn is_regular_non_symlink(path: &Path) -> bool {
     fs::symlink_metadata(path)
         .ok()
-        .is_some_and(|m| !m.file_type().is_symlink() && m.file_type().is_file())
-}
-
-fn read_bounded_bytes(path: &Path, limit: u64) -> Result<Vec<u8>, CliError> {
-    let meta = fs::symlink_metadata(path)
-        .map_err(|e| CliError::new(format!("failed to stat {}: {e}", path.display())))?;
-    if meta.file_type().is_symlink() || !meta.file_type().is_file() {
-        return Err(CliError::new(format!(
-            "{} must be a regular file (symlinks are rejected)",
-            path.display()
-        )));
-    }
-    if meta.len() > limit {
-        return Err(CliError::new(format!(
-            "{} size {} bytes exceeds limit {limit}",
-            path.display(),
-            meta.len()
-        )));
-    }
-    fs::read(path).map_err(|e| CliError::new(format!("failed to read {}: {e}", path.display())))
-}
-
-fn read_bounded_string(path: &Path, limit: u64) -> Result<String, CliError> {
-    let bytes = read_bounded_bytes(path, limit)?;
-    String::from_utf8(bytes)
-        .map_err(|e| CliError::new(format!("{} is not valid UTF-8: {e}", path.display())))
+        .is_some_and(|m| !is_symlink_or_reparse(&m) && m.file_type().is_file())
 }
 
 fn join_css(a: &str, b: &str) -> String {
