@@ -777,3 +777,115 @@ fn pixels_wrap_extend_repeat_mirror_match_gpu_byte_for_byte() {
     assert_eq!(d.over_two, 0, "wrapped image CPU/GPU drift: {d:?}");
     assert!(d.max <= 1, "wrapped image CPU/GPU max diff > 1: {d:?}");
 }
+
+#[test]
+fn premultiplied_and_tinted_bilinear_fractional_rects_match_gpu_without_atlas_bleed() {
+    use crate::render::instance::shader_consts as sc;
+    use crate::render::KIND_IMAGE;
+
+    let (w, h) = (96u32, 64u32);
+    let clear = [0.05, 0.07, 0.11, 1.0];
+    let Some(gpu) = Gpu::test_headless() else { return };
+
+    // 8x8 premultiplied decoded image (ImageCache mip path -> IMAGE_FLAG_PREMULTIPLIED) with
+    // both opaque and translucent texels, plus a straight-alpha mask for IMAGE_FLAG_TINT.
+    let mut raw = Vec::with_capacity(8 * 8 * 4);
+    for y in 0..8u8 {
+        for x in 0..8u8 {
+            let a = if x < 4 { 255 } else { 160 };
+            raw.extend_from_slice(&[x * 32, y * 32, 220u8.saturating_sub(x * 20), a]);
+        }
+    }
+    let cache = crate::ImageCache::new(std::sync::Arc::new(|| {}));
+    let decoded = cache.rgba(8, 8, raw.clone());
+    decoded.wait().expect("decodes premultiplied image");
+    let mask = crate::pixels::Pixels::new();
+    mask.set(8, 8, raw);
+
+    // Place bright magenta neighbours on both sides of the slots in the same shelf row to catch
+    // any atlas-neighbour bleed from hardware linear sampling without gutters.
+    let guard_l = crate::pixels::Pixels::new();
+    guard_l.set(8, 8, [255, 0, 255, 255].repeat(64));
+    let guard_m = crate::pixels::Pixels::new();
+    guard_m.set(8, 8, [255, 0, 255, 255].repeat(64));
+    let guard_r = crate::pixels::Pixels::new();
+    guard_r.set(8, 8, [255, 0, 255, 255].repeat(64));
+
+    let mut images = ImageAtlas::default();
+    let _g0 = images.place(&guard_l, [8.0, 8.0]).expect("places left guard");
+    let p_pm = images.place(decoded.pixels(), [8.0, 8.0]).expect("places premul");
+    let _g1 = images.place(&guard_m, [8.0, 8.0]).expect("places middle guard");
+    let p_mask = images.place(&mask, [8.0, 8.0]).expect("places mask");
+    let _g2 = images.place(&guard_r, [8.0, 8.0]).expect("places right guard");
+    assert!(p_pm.premultiplied, "ImageCache mip must set premultiplied");
+
+    let tint = crate::color::Color { r: 0.2, g: 0.75, b: 0.95, a: 0.9 }.premul_srgb(1.0);
+    let instances = [
+        // Fractional origin and extent (mirroring 188.33 pt @ 3x waterfall tile geometry):
+        // hits hardware single-tap textureSampleLevel without integer alignment.
+        Instance {
+            rect: [4.25, 4.75, 23.75, 23.5],
+            radii: [3.0; 4],
+            fill: [0.0, 0.0, 0.0, 1.0],
+            border: [0.0; 4],
+            params: [p_pm.page as f32, KIND_IMAGE, sc::IMAGE_FLAG_PREMULTIPLIED as f32, 1.0],
+            uv: p_pm.rect.map(|v| v as f32),
+            clip: NO_CLIP,
+            fade: [0; 4],
+        },
+        // Tinted straight-alpha mask at fractional origin/extent: hits hardware textureSampleLevel
+        // and skips image_encode entirely.
+        Instance {
+            rect: [34.5, 6.25, 24.25, 22.75],
+            radii: [0.0; 4],
+            fill: tint,
+            border: [0.0; 4],
+            params: [p_mask.page as f32, KIND_IMAGE, sc::IMAGE_FLAG_TINT as f32, 1.0],
+            uv: p_mask.rect.map(|v| v as f32),
+            clip: NO_CLIP,
+            fade: [0; 4],
+        },
+        // Premultiplied Extend wrap mode: hits hardware textureSampleLevel clamped to slot edges.
+        Instance {
+            rect: [64.0, 6.0, 26.0, 26.0],
+            radii: [0.0; 4],
+            fill: [0.0, 0.0, 0.0, 1.0],
+            border: [68.25, 10.5, 16.0, 16.0],
+            params: [p_pm.page as f32, KIND_IMAGE, sc::IMAGE_FLAG_PREMULTIPLIED as f32, sc::IMAGE_WRAP_EXTEND as f32],
+            uv: p_pm.rect.map(|v| v as f32),
+            clip: NO_CLIP,
+            fade: [0; 4],
+        },
+    ];
+
+    let mut atlas = Atlas::new();
+    let scene = Scene::new(&instances, &atlas, &images, (w, h), clear).srgb_blend(true);
+    let mut cpu_px = vec![0u8; (w * h * 4) as usize];
+    paint(&scene, &mut Target::new(&mut cpu_px, w, h), 1).expect("CPU paints fractional premul/tint");
+
+    let format = wgpu::TextureFormat::Bgra8Unorm;
+    let mut renderer = Renderer::new(&gpu.device, format);
+    renderer.set_srgb_blend(true);
+    renderer.upload_images(&gpu.device, &gpu.queue, &mut images);
+    renderer.prepare_ui(&gpu.device, &gpu.queue, &mut atlas, &instances, (w, h));
+    let target = Offscreen::with_format(&gpu.device, w, h, format);
+    let mut enc = gpu.device.create_command_encoder(&Default::default());
+    renderer.draw(&mut enc, &target.view, clear);
+    target.copy(&mut enc);
+    renderer.submit(&gpu.queue, enc);
+    let gpu_px = target.read(&gpu.device);
+
+    // Zero magenta atlas bleed anywhere in GPU output.
+    for y in 0..h {
+        for x in 0..w {
+            let at = ((y * w + x) * 4) as usize;
+            let (b, g, r) = (gpu_px[at], gpu_px[at + 1], gpu_px[at + 2]);
+            assert!(!(r > 200 && g < 30 && b > 200), "magenta atlas bleed on GPU at ({x},{y}): rgb=({r},{g},{b})");
+        }
+    }
+
+    // Hardware TMUs quantize sub-texel bilinear weights to 8-bit fixed point (1/256), so allow <= 2.
+    let d = drift(Pixels::bgra(&cpu_px, w, h, w as usize * 4), Pixels::bgra(&gpu_px, w, h, w as usize * 4));
+    assert_eq!(d.over_two, 0, "fractional premul/tint CPU/GPU drift: {d:?}");
+    assert!(d.max <= 2, "fractional premul/tint CPU/GPU max diff > 2: {d:?}");
+}

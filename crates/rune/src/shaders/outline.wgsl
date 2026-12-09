@@ -2,7 +2,7 @@
 // draw from their outlines (`text::Outline`, `radii.w > 0`) as well as from the atlas.
 
 // Glyph outlines (text/outline.rs): banded records of xy-monotone quadratics in font units.
-@group(0) @binding(4) var outlines: texture_2d<u32>;
+@group(0) @binding(5) var outlines: texture_2d<u32>;
 
 // Glyph coverage from outlines: Windfoil's closed-form box filter (DesLauriers 2026; the
 // integrals are texel-org/windfoil-algorithm's, Apache-2.0) over a record's pieces, each moved

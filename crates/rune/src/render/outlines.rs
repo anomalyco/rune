@@ -82,20 +82,20 @@ impl Renderer {
     /// Every bind group again, for a new shader or outline texture.
     pub(super) fn rebind_all(&mut self, device: &wgpu::Device) {
         let outlines = self.uber.outlines();
-        self.bind_group = Self::bind_group(device, &self.bind_layout, &self.globals, outlines, &self.atlas, &self.stand_in, None);
+        self.bind_group = Self::bind_group(device, &self.bind_layout, &self.globals, outlines, &self.atlas, &self.stand_in, &self.image_sampler, None);
         for page in 0..self.atlas_pages.len() {
             let texture = &self.atlas_pages[page].0;
-            let bind = Self::bind_group(device, &self.bind_layout, &self.globals, outlines, texture, texture, None);
+            let bind = Self::bind_group(device, &self.bind_layout, &self.globals, outlines, texture, texture, &self.image_sampler, None);
             self.atlas_pages[page].1 = bind;
         }
         for page in 0..self.images.len() {
             let Some((texture, _)) = &self.images[page] else { continue };
-            let bind = Self::bind_group(device, &self.bind_layout, &self.globals, outlines, &self.atlas, texture, None);
+            let bind = Self::bind_group(device, &self.bind_layout, &self.globals, outlines, &self.atlas, texture, &self.image_sampler, None);
             if let Some(slot) = &mut self.images[page] { slot.1 = bind; }
         }
         self.rebind_layers(device);
         if let variant::Uber::Windfoil { outlines, fill, .. } = &mut self.uber {
-            fill.rebind(device, fill::FillBindings { layout: &self.bind_layout, globals: &self.globals, outlines, stand_in: &self.stand_in });
+            fill.rebind(device, fill::FillBindings { layout: &self.bind_layout, globals: &self.globals, outlines, stand_in: &self.stand_in, image_sampler: &self.image_sampler });
         }
     }
 }

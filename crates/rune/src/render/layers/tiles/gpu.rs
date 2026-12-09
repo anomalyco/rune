@@ -466,7 +466,7 @@ impl Renderer {
                     let parent_proj = parent.map(|p| &self.layers.targets[p].as_ref().unwrap().projection);
                     let tex = &self.layers.tiled.active[active_idx].tiles[tile_idx].target.texture;
                     Self::bind_group(
-                        device, &self.bind_layout, &self.globals, self.uber.outlines(), &self.atlas, tex, parent_proj,
+                        device, &self.bind_layout, &self.globals, self.uber.outlines(), &self.atlas, tex, &self.image_sampler, parent_proj,
                     )
                 };
                 let t = &mut self.layers.tiled.active[active_idx].tiles[tile_idx].target;

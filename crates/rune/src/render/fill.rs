@@ -23,6 +23,7 @@ pub(super) struct FillBindings<'a> {
     pub globals: &'a wgpu::Buffer,
     pub outlines: &'a wgpu::Texture,
     pub stand_in: &'a wgpu::Texture,
+    pub image_sampler: &'a wgpu::Sampler,
 }
 
 impl FillPass {
@@ -76,7 +77,7 @@ impl FillPass {
     }
 
     fn bind(device: &wgpu::Device, b: &FillBindings<'_>, projection: &wgpu::Buffer) -> wgpu::BindGroup {
-        Renderer::bind_group(device, b.layout, b.globals, Some(b.outlines), b.stand_in, b.stand_in, Some(projection))
+        Renderer::bind_group(device, b.layout, b.globals, Some(b.outlines), b.stand_in, b.stand_in, b.image_sampler, Some(projection))
     }
 
     /// Binds a new outline texture.

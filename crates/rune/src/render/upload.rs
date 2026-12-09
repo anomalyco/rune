@@ -379,7 +379,7 @@ impl Renderer {
             if recreated {
                 dropped_or_replaced |= self.images[index].is_some();
                 let texture = Self::image_texture(device, width, height);
-                let bind = Self::bind_group(device, &self.bind_layout, &self.globals, self.uber.outlines(), &self.atlas, &texture, None);
+                let bind = Self::bind_group(device, &self.bind_layout, &self.globals, self.uber.outlines(), &self.atlas, &texture, &self.image_sampler, None);
                 self.images[index] = Some((texture, bind));
                 self.layers.bump_image_version(index);
             }
@@ -599,14 +599,14 @@ impl Renderer {
             let mut created = false;
             if index >= self.atlas_pages.len() {
                 let texture = Self::atlas_texture(device, filled, needed);
-                let bind = Self::bind_group(device, &self.bind_layout, &self.globals, self.uber.outlines(), &texture, &texture, None);
+                let bind = Self::bind_group(device, &self.bind_layout, &self.globals, self.uber.outlines(), &texture, &texture, &self.image_sampler, None);
                 self.atlas_pages.push((texture, bind));
                 self.layers.push_glyph_version();
                 atlas_changed = true;
                 created = true;
             } else if needed > self.atlas_pages[index].0.height() {
                 let texture = Self::atlas_texture(device, filled, needed);
-                let bind = Self::bind_group(device, &self.bind_layout, &self.globals, self.uber.outlines(), &texture, &texture, None);
+                let bind = Self::bind_group(device, &self.bind_layout, &self.globals, self.uber.outlines(), &texture, &texture, &self.image_sampler, None);
                 self.atlas_pages[index] = (texture, bind);
                 self.layers.bump_glyph_version(index);
                 atlas_changed = true;

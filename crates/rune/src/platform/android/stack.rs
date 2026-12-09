@@ -717,13 +717,17 @@ impl PageStack {
     }
 
     #[cfg(target_os = "android")]
-    pub(crate) fn draw_top(&mut self, surface: &mut AndroidSurface) -> Option<(EmbedFrame, Vec<Haptic>, PickStep, PresenceStep, (EditorSnapshot, WindowSync))> {
+    pub(crate) fn draw_top(
+        &mut self,
+        surface: &mut AndroidSurface,
+        target: Option<crate::time::Instant>,
+    ) -> Option<(EmbedFrame, Vec<Haptic>, PickStep, PresenceStep, (EditorSnapshot, WindowSync))> {
         let _ = self.pump();
         let top_slot = *self.visible_stack.last()?;
         let env = self.env.clone();
         let wake = self.waker.clone();
         let (result, haptics, pick_step, presence_step) = match self.slots.get_mut(top_slot).and_then(Option::as_mut) {
-            Some(page) => (page.draw(surface, env, &wake), page.take_haptics(), page.take_file_pick(), page.take_user_presence()),
+            Some(page) => (page.draw(surface, env, &wake, target), page.take_haptics(), page.take_file_pick(), page.take_user_presence()),
             None => return None,
         };
         if let PickStep::Start(ref req) = pick_step {

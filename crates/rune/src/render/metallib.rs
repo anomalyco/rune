@@ -63,22 +63,29 @@ pub(super) fn uber_wgsl_hash(wgsl: &str) -> blake3::Hash {
     blake3::hash(wgsl.as_bytes())
 }
 
-pub(super) const fn uber_bind_entries() -> [wgpu::BindGroupLayoutEntry; 4] {
+pub(super) const fn uber_bind_entries() -> [wgpu::BindGroupLayoutEntry; 5] {
     let uniform = wgpu::BindingType::Buffer {
         ty: wgpu::BufferBindingType::Uniform,
         has_dynamic_offset: false,
         min_binding_size: None,
     };
-    let texture = wgpu::BindingType::Texture {
+    let atlas = wgpu::BindingType::Texture {
         sample_type: wgpu::TextureSampleType::Float { filterable: false },
         view_dimension: wgpu::TextureViewDimension::D2,
         multisampled: false,
     };
+    let images = wgpu::BindingType::Texture {
+        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+        view_dimension: wgpu::TextureViewDimension::D2,
+        multisampled: false,
+    };
+    let sampler = wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering);
     [
         wgpu::BindGroupLayoutEntry { binding: 0, visibility: wgpu::ShaderStages::VERTEX_FRAGMENT, ty: uniform, count: None },
-        wgpu::BindGroupLayoutEntry { binding: 1, visibility: wgpu::ShaderStages::FRAGMENT, ty: texture, count: None },
-        wgpu::BindGroupLayoutEntry { binding: 2, visibility: wgpu::ShaderStages::FRAGMENT, ty: texture, count: None },
+        wgpu::BindGroupLayoutEntry { binding: 1, visibility: wgpu::ShaderStages::FRAGMENT, ty: atlas, count: None },
+        wgpu::BindGroupLayoutEntry { binding: 2, visibility: wgpu::ShaderStages::FRAGMENT, ty: images, count: None },
         wgpu::BindGroupLayoutEntry { binding: 3, visibility: wgpu::ShaderStages::VERTEX_FRAGMENT, ty: uniform, count: None },
+        wgpu::BindGroupLayoutEntry { binding: 4, visibility: wgpu::ShaderStages::FRAGMENT, ty: sampler, count: None },
     ]
 }
 
@@ -152,6 +159,11 @@ const fn descriptor_hash(entries: &[wgpu::BindGroupLayoutEntry], vertex: &wgpu::
                     wgpu::TextureSampleType::Uint => 4,
                 })
                 .word(view_dimension as u64).word(multisampled as u64),
+            wgpu::BindingType::Sampler(ty) => h.word(3).word(match ty {
+                wgpu::SamplerBindingType::Filtering => 0,
+                wgpu::SamplerBindingType::NonFiltering => 1,
+                wgpu::SamplerBindingType::Comparison => 2,
+            }),
             _ => panic!("audit a new uber binding type before precompiling a shader for it"),
         };
         i += 1;
@@ -396,7 +408,7 @@ fn uber_msl_with(wgsl_src: &str, bind_entries: &[wgpu::BindGroupLayoutEntry], at
         let layout = uber_pipeline_layout(&groups);
         assert_eq!(layout.immediate_size, 0, "audit Metal immediate-data mapping before precompiling");
         let mut result = msl::EntryPointResources::default();
-        let (mut buffer, mut texture) = (0, 0);
+        let (mut buffer, mut texture, mut sampler) = (0, 0, 0);
         let mut entries = bind_entries.to_vec();
         entries.sort_by_key(|entry| entry.binding);
         for entry in entries {
@@ -411,6 +423,10 @@ fn uber_msl_with(wgsl_src: &str, bind_entries: &[wgpu::BindGroupLayoutEntry], at
                 wgpu::BindingType::Texture { .. } => {
                     target.texture = Some(texture);
                     texture += 1;
+                }
+                wgpu::BindingType::Sampler(_) => {
+                    target.sampler = Some(msl::BindSamplerTarget::Resource(sampler));
+                    sampler += 1;
                 }
                 _ => panic!("audit new uber binding type before precompiling"),
             }

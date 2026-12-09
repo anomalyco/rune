@@ -97,14 +97,14 @@ pub(super) enum Lcd {
 }
 
 /// Classic's bindings and the outline store's.
-pub(crate) const fn windfoil_bind_entries() -> [wgpu::BindGroupLayoutEntry; 5] {
-    let [a, b, c, d] = metallib::uber_bind_entries();
+pub(crate) const fn windfoil_bind_entries() -> [wgpu::BindGroupLayoutEntry; 6] {
+    let [a, b, c, d, e] = metallib::uber_bind_entries();
     let outlines = wgpu::BindingType::Texture {
         sample_type: wgpu::TextureSampleType::Uint,
         view_dimension: wgpu::TextureViewDimension::D2,
         multisampled: false,
     };
-    [a, b, c, d, wgpu::BindGroupLayoutEntry { binding: 4, visibility: wgpu::ShaderStages::FRAGMENT, ty: outlines, count: None }]
+    [a, b, c, d, e, wgpu::BindGroupLayoutEntry { binding: 5, visibility: wgpu::ShaderStages::FRAGMENT, ty: outlines, count: None }]
 }
 
 /// Windfoil's pipeline ABI, as `metallib::uber_abi_hash` hashes Classic's.
@@ -191,6 +191,7 @@ pub(super) struct BuildContext<'a> {
     pub vertex_entry: &'static str,
     pub globals: &'a wgpu::Buffer,
     pub stand_in: &'a wgpu::Texture,
+    pub image_sampler: &'a wgpu::Sampler,
 }
 
 /// A built Windfoil: its layouts, shader and frame pipeline.
@@ -355,6 +356,7 @@ impl Renderer {
                                     globals: cx.globals,
                                     outlines: &outlines,
                                     stand_in: cx.stand_in,
+                                    image_sampler: cx.image_sampler,
                                 });
                                 let event = Event::Built { source: cached.source, outlines, fill };
                                 built = Some(Built {
@@ -373,7 +375,7 @@ impl Renderer {
                     }
 
                     let fill_pass = |layout: &wgpu::PipelineLayout, bind_layout: &wgpu::BindGroupLayout, shader: &dxbc::Shaders| {
-                        fill::FillPass::new(device, layout, shader, fill::FillBindings { layout: bind_layout, globals: cx.globals, outlines: &outlines, stand_in: cx.stand_in })
+                        fill::FillPass::new(device, layout, shader, fill::FillBindings { layout: bind_layout, globals: cx.globals, outlines: &outlines, stand_in: cx.stand_in, image_sampler: cx.image_sampler })
                     };
                     // The fill pass's pipeline is made while the uber pipeline is (`beside`).
                     let made = std::sync::Mutex::new(None);
@@ -418,7 +420,7 @@ impl Renderer {
     /// Steps this renderer's shader machine on `event`, taking any Windfoil pipeline it builds;
     /// whether it took one (the caller then makes its atlas pages ones the GPU can fill).
     pub(super) fn select(&mut self, device: &wgpu::Device, event: Event) -> bool {
-        let cx = BuildContext { format: self.format, vertex_entry: self.vertex_entry, globals: &self.globals, stand_in: &self.stand_in };
+        let cx = BuildContext { format: self.format, vertex_entry: self.vertex_entry, globals: &self.globals, stand_in: &self.stand_in, image_sampler: &self.image_sampler };
         if let Some(built) = Self::run(device, &cx, &mut self.uber, event) {
             self.adopt(device, built);
             self.rebind_all(device);

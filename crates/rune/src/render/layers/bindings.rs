@@ -357,16 +357,18 @@ impl Layers {
 
 /// Binds `t` to the frame's atlas and outline texture, and to `generation`: its base bind group
 /// here, its composite and needed image/glyph pages at the next `refresh_layer_bindings`.
+#[allow(clippy::too_many_arguments)]
 pub(super) fn rebind_target(
     device: &wgpu::Device,
     layout: &wgpu::BindGroupLayout,
     globals: &wgpu::Buffer,
     outlines: Option<&wgpu::Texture>,
     atlas: &wgpu::Texture,
+    image_sampler: &wgpu::Sampler,
     t: &mut Target,
     generation: u64,
 ) {
-    t.base = Renderer::bind_group(device, layout, globals, outlines, atlas, atlas, Some(&t.projection));
+    t.base = Renderer::bind_group(device, layout, globals, outlines, atlas, atlas, image_sampler, Some(&t.projection));
     // No target's identity is 0, so the composite is made again.
     t.composite_parent = Some(0);
     // Page bind groups carry `outlines` (and `atlas` for images), so drop them and rebuild only
@@ -384,9 +386,9 @@ impl Renderer {
     pub(in crate::render) fn rebind_layers(&mut self, device: &wgpu::Device) {
         self.layers.bindings += 1;
         let generation = self.layers.bindings;
-        let (layout, globals, outlines, atlas) = (&self.bind_layout, &self.globals, self.uber.outlines(), &self.atlas);
+        let (layout, globals, outlines, atlas, sampler) = (&self.bind_layout, &self.globals, self.uber.outlines(), &self.atlas, &self.image_sampler);
         for t in self.layers.targets.iter_mut().flatten().chain(&mut self.layers.retained).chain(self.layers.tiled.all_targets_mut()) {
-            rebind_target(device, layout, globals, outlines, atlas, t, generation);
+            rebind_target(device, layout, globals, outlines, atlas, sampler, t, generation);
             #[cfg(test)]
             { self.layers.binds += 1; }
         }
@@ -397,7 +399,7 @@ impl Renderer {
     pub(super) fn rebind_if_stale(&mut self, device: &wgpu::Device, t: &mut Target) {
         let generation = self.layers.bindings;
         if t.binding == generation { return; }
-        rebind_target(device, &self.bind_layout, &self.globals, self.uber.outlines(), &self.atlas, t, generation);
+        rebind_target(device, &self.bind_layout, &self.globals, self.uber.outlines(), &self.atlas, &self.image_sampler, t, generation);
         #[cfg(test)]
         { self.layers.binds += 1; }
     }
@@ -429,7 +431,7 @@ impl Renderer {
                     t.images.resize_with(page + 1, || None);
                 }
                 t.images[page] = Some(Self::bind_group(
-                    device, &self.bind_layout, &self.globals, outlines, &self.atlas, texture, Some(&t.projection),
+                    device, &self.bind_layout, &self.globals, outlines, &self.atlas, texture, &self.image_sampler, Some(&t.projection),
                 ));
                 t.bound_images.push((page, ver));
                 #[cfg(test)]
@@ -445,7 +447,7 @@ impl Renderer {
                     t.glyphs.resize_with(page + 1, || None);
                 }
                 t.glyphs[page] = Some(Self::bind_group(
-                    device, &self.bind_layout, &self.globals, outlines, texture, texture, Some(&t.projection),
+                    device, &self.bind_layout, &self.globals, outlines, texture, texture, &self.image_sampler, Some(&t.projection),
                 ));
                 t.bound_glyphs.push((page, ver));
                 #[cfg(test)]
