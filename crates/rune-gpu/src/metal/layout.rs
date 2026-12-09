@@ -110,6 +110,8 @@ pub(crate) struct GroupRaw {
     /// Deduplicated indirect textures and pinned buffers referenced through Tier 2 argument
     /// buffers, retained here and declared via `useResource:` on render/compute encoders.
     pub(super) indirect_resources: Vec<super::arg_buffer::ResourceUse>,
+    /// Deduplicated TLAS resources bound by this group with their unioned shader-stage visibility.
+    pub(super) tlas_uses: Vec<(wgpu::ShaderStages, Arc<super::ray_query::TlasRaw>)>,
     /// Samplers referenced via `gpuResourceID()` inside Tier 2 argument buffers (not `MTLResource`,
     /// so not passed to `useResource:`, but retained until GPU execution completes).
     #[allow(dead_code, reason = "held to keep samplers referenced via gpuResourceID alive")]
@@ -130,6 +132,8 @@ pub(super) struct StageBinds {
     pub(super) buffers: Vec<BufferBind>,
     /// Immutable Tier 2 binding-array argument buffers at relative stage buffer slots.
     pub(super) arg_buffers: Vec<(u8, Obj<dyn MTLBuffer>)>,
+    /// Bound top-level acceleration structures at relative stage buffer slots.
+    pub(super) acceleration_structures: Vec<(u8, Arc<super::ray_query::TlasRaw>)>,
     pub(super) textures: Vec<(u8, Obj<dyn MTLTexture>)>,
     pub(super) samplers: Vec<(u8, Obj<dyn MTLSamplerState>)>,
 }
@@ -198,6 +202,13 @@ fn try_target(entry: &wgpu::BindGroupLayoutEntry, counts: &mut Counts) -> Result
             counts.textures = next_textures;
             counts.buffers = next_buffers;
         }
+        wgpu::BindingType::AccelerationStructure { .. } => {
+            let Some(next) = counts.buffers.checked_add(1) else {
+                return Err("stage buffer binding slots exceed maximum (255)".into());
+            };
+            target.buffer = Some(counts.buffers);
+            counts.buffers = next;
+        }
         ref other => return Err(super::unsupported_message(format_args!("binding {other:?}"))),
     }
     Ok(target)
@@ -237,7 +248,9 @@ impl BindGroupLayout {
         let mut entries = desc.entries.to_vec();
         entries.sort_by_key(|e| e.binding);
         for entry in &entries {
-            if let Err(msg) = crate::external_texture::validate_bind_group_layout_entry(device_features, entry, label) {
+            if let Err(msg) = crate::external_texture::validate_bind_group_layout_entry(device_features, entry, label)
+                .and_then(|()| crate::ray_query::validate_bind_group_layout_entry(device_features, entry, label))
+            {
                 shared.report(wgpu::ErrorFilter::Validation, msg);
                 return Self::invalid();
             }
@@ -303,6 +316,13 @@ impl PipelineLayout {
                 shared.binding_array_limits,
                 label,
             )
+            .and_then(|()| {
+                crate::ray_query::validate_pipeline_layout_as_counts(
+                    groups.iter().flatten().map(|l| l.entries.as_ref()),
+                    shared.ray_query_limits,
+                    label,
+                )
+            })
         {
             shared.report(wgpu::ErrorFilter::Validation, msg);
             return Self::invalid();
@@ -516,7 +536,7 @@ impl BindGroup {
                 let binds = &mut group.stages[s];
                 match resource {
                     wgpu::BindingResource::Buffer(b) => {
-                        let Some(at) = slot.buffer else {
+                        let (wgpu::BindingType::Buffer { .. }, Some(at)) = (&entry.ty, slot.buffer) else {
                             shared.report(
                                 wgpu::ErrorFilter::Validation,
                                 format!("{label}: binding {} layout type {:?} does not accept Buffer", entry.binding, entry.ty),
@@ -585,6 +605,38 @@ impl BindGroup {
                             continue;
                         };
                         binds.samplers.push((at, raw.clone()));
+                    }
+                    wgpu::BindingResource::AccelerationStructure(tlas) => {
+                        let (wgpu::BindingType::AccelerationStructure { .. }, Some(at)) = (&entry.ty, slot.buffer) else {
+                            shared.report(
+                                wgpu::ErrorFilter::Validation,
+                                format!("{label}: binding {} layout type {:?} does not accept AccelerationStructure", entry.binding, entry.ty),
+                            );
+                            group.invalid = true;
+                            return BindGroup { raw: Arc::new(group) };
+                        };
+                        let Some(mt) = tlas.as_custom::<super::ray_query::MetalTlas>() else {
+                            shared.report(
+                                wgpu::ErrorFilter::Validation,
+                                format!("{label}: binding {} TLAS does not belong to Rune's Metal backend", entry.binding),
+                            );
+                            group.invalid = true;
+                            return BindGroup { raw: Arc::new(group) };
+                        };
+                        if mt.raw.device_id != device_id || !mt.raw.is_valid() {
+                            shared.report(
+                                wgpu::ErrorFilter::Validation,
+                                format!("{label}: binding {} TLAS is invalid or belongs to another device", entry.binding),
+                            );
+                            group.invalid = true;
+                            return BindGroup { raw: Arc::new(group) };
+                        }
+                        binds.acceleration_structures.push((at, mt.raw.clone()));
+                        if let Some((vis, _)) = group.tlas_uses.iter_mut().find(|(_, existing)| Arc::ptr_eq(existing, &mt.raw)) {
+                            *vis |= entry.visibility;
+                        } else {
+                            group.tlas_uses.push((entry.visibility, mt.raw.clone()));
+                        }
                     }
                     wgpu::BindingResource::ExternalTexture(_) => {
                         shared.report(

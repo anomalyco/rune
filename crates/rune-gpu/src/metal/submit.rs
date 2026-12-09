@@ -9,8 +9,9 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 #[cfg(debug_assertions)]
 use objc2_foundation::NSString;
 use objc2_metal::{
-    MTLBlitCommandEncoder, MTLBlitPassDescriptor, MTLCommandBuffer, MTLCommandBufferStatus, MTLCommandEncoder, MTLCommandQueue, MTLComputeCommandEncoder,
-    MTLComputePassDescriptor, MTLDrawable, MTLEvent, MTLRenderCommandEncoder, MTLRenderPassDescriptor, MTLSharedEvent,
+    MTLAccelerationStructureCommandEncoder, MTLBlitCommandEncoder, MTLBlitPassDescriptor, MTLCommandBuffer, MTLCommandBufferStatus, MTLCommandEncoder,
+    MTLCommandQueue, MTLComputeCommandEncoder, MTLComputePassDescriptor, MTLDrawable, MTLEvent, MTLRenderCommandEncoder, MTLRenderPassDescriptor,
+    MTLSharedEvent,
 };
 use objc2_quartz_core::CAMetalDrawable;
 use objc2::rc::autoreleasepool;
@@ -90,6 +91,7 @@ const SPARE_KEEPS: usize = 8;
 pub(super) enum Callback {
     Map(BufferMapCallback),
     Done(BoxSubmittedWorkDoneCallback),
+    BlasCompact(Arc<super::ray_query::BlasRaw>, u64, BlasCompactCallback),
     /// The device's loss, heard before the callbacks of what failed.
     Lost(BoxDeviceLostCallback, wgpu::DeviceLostReason, String),
 }
@@ -226,6 +228,12 @@ impl Shared {
         #[cfg(test)]
         if self.take_fault(super::device::fault::COMPUTE_ENCODER) { return None }
         autoreleasepool(|_| cb.computeCommandEncoderWithDescriptor(d))
+    }
+
+    pub(super) fn accel_encoder(&self, cb: &ProtocolObject<dyn MTLCommandBuffer>) -> Option<Obj<dyn MTLAccelerationStructureCommandEncoder>> {
+        #[cfg(test)]
+        if self.take_fault(super::device::fault::ACCEL_ENCODER) { return None }
+        autoreleasepool(|_| cb.accelerationStructureCommandEncoder())
     }
 
     /// An empty keep list, reusing one a retired command buffer emptied.
@@ -377,6 +385,51 @@ impl Shared {
         if dispatch { self.dispatch(); }
     }
 
+    /// Queues a BLAS compaction-size readback callback once submitted GPU work finishes.
+    pub(super) fn after_blas_compact(
+        &self,
+        blas: Arc<super::ray_query::BlasRaw>,
+        generation: u64,
+        callback: BlasCompactCallback,
+    ) {
+        self.after(Callback::BlasCompact(blas, generation, callback));
+    }
+
+    /// Commits a standalone acceleration-structure command buffer (for `Queue::compact_blas`),
+    /// strictly ordered after prior clears, uploads, and held work.
+    pub(super) fn submit_accel_command(
+        &self,
+        encode: impl FnOnce(&ProtocolObject<dyn MTLAccelerationStructureCommandEncoder>),
+        keep: impl IntoIterator<Item = Arc<dyn Any + Send + Sync>>,
+    ) -> bool {
+        let mut st = self.lock();
+        self.flush_held(&mut st);
+        self.commit_clears(&mut st);
+        self.commit_uploads(&mut st);
+        let Some(cb) = self.command_buffer() else {
+            let lost = self.record_lost(&mut st, wgpu::DeviceLostReason::Unknown, "Metal could not create a command buffer".to_owned());
+            drop(st);
+            if lost { self.dispatch(); }
+            return false;
+        };
+        let Some(as_enc) = self.accel_encoder(&cb) else {
+            let lost = self.record_lost(&mut st, wgpu::DeviceLostReason::Unknown, "Metal could not create an acceleration structure command encoder".to_owned());
+            drop(st);
+            if lost { self.dispatch(); }
+            return false;
+        };
+        #[cfg(debug_assertions)]
+        cb.setLabel(Some(&NSString::from_str("rune metal compact blas")));
+        encode(&as_enc);
+        as_enc.endEncoding();
+        let mut k = st.spare.pop().unwrap_or_else(|| Keep::with_capacity(4));
+        k.extend(keep);
+        st.last += 1;
+        let value = st.last;
+        self.commit_pending(&mut st, value, cb, k, None);
+        true
+    }
+
     /// `callback` once the work submitted so far finished; at once (in order) on a lost device.
     fn after(&self, callback: Callback) {
         let lost = {
@@ -469,6 +522,7 @@ impl Shared {
             match callback {
                 Callback::Map(f) => f(if lost { Err(wgpu::BufferAsyncError) } else { Ok(()) }),
                 Callback::Done(f) => f(),
+                Callback::BlasCompact(blas, generation, f) => super::ray_query::finish_prepare_compact(&blas, generation, lost, f),
                 Callback::Lost(f, reason, message) => f(reason, message),
             }
         }
@@ -729,7 +783,7 @@ impl QueueInterface for MetalQueue {
     }
     fn get_timestamp_period(&self) -> f32 { self.0.timestamp_period }
     fn on_submitted_work_done(&self, callback: BoxSubmittedWorkDoneCallback) { self.0.after(Callback::Done(callback)) }
-    fn compact_blas(&self, _: &DispatchBlas) -> (Option<u64>, DispatchBlas) { super::unsupported!("ray tracing") }
+    fn compact_blas(&self, blas: &DispatchBlas) -> (Option<u64>, DispatchBlas) { super::ray_query::compact_blas(&self.0, blas) }
     fn present(&self, detail: &DispatchSurfaceOutputDetail) {
         let Some(output) = detail.as_custom::<MetalOutput>() else { return };
         let Some(drawable) = &output.drawable else { return };

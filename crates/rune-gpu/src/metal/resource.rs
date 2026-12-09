@@ -191,6 +191,15 @@ impl BufferRaw {
         offset.checked_add(len as u64).is_some_and(|end| end <= self.size)
     }
 
+    /// Reads a native-endian `u32` at `offset` from shared storage after GPU completion.
+    pub(super) fn read_u32(&self, offset: u64) -> u32 {
+        assert!(self.fits(offset, 4), "a read past the end of a buffer");
+        let mut bytes = [0u8; 4];
+        // SAFETY: 4 bytes at `offset` are in bounds of storage that lives as long as `raw`.
+        unsafe { std::ptr::copy_nonoverlapping(self.contents.as_ptr().add(offset as usize), bytes.as_mut_ptr(), 4) };
+        u32::from_ne_bytes(bytes)
+    }
+
     /// Writes `data` at `offset` from the CPU, which the GPU must not be reading then.
     pub(super) fn write(&self, offset: u64, data: &[u8]) {
         assert!(self.fits(offset, data.len()), "a write past the end of a buffer");
