@@ -4,7 +4,8 @@
 use rune::Color;
 
 use super::kit::{Kit, TextRole};
-use super::legible::{legible_on_all, worst_contrast};
+use super::legible::{legible_on_all, opaque_over, worst_contrast};
+use super::palette::{contrast, tint};
 
 /// Fraction muted and faint text/icons move toward their base ink.
 const INK_MIX: f32 = 0.5;
@@ -15,6 +16,12 @@ const BORDER_MIX: f32 = 1.0 / 3.0;
 const DEFAULT_FLOORS: (f32, f32) = (4.5, 3.0);
 /// Elevated contrast floors `(body, faint)` used on [`Kit::increased_contrast`] kits.
 const INCREASED_FLOORS: (f32, f32) = (7.0, 4.5);
+/// Multiplier applied to diff change-tint weights under [`Kit::increased_contrast`] so tinted
+/// rows and word highlights read more distinctly while leaving room for `7.0:1` foreground text.
+const INCREASED_TINT_SCALE: f32 = 1.6;
+/// Safety headroom above [`Kit::text_floor`] when capping change tints so
+/// [`legible`](crate::legible) (which targets `1.01 * floor`) always clears the floor.
+const TINT_FLOOR_HEADROOM: f32 = 1.02;
 
 /// A text colour on a [`Kit`] that reads under its contrast floor on one of the evaluated
 /// surfaces, returned by [`Kit::text_short_of_floor`] and [`Kit::text_short_of_floor_on`].
@@ -210,6 +217,49 @@ impl Kit {
 
     pub(crate) fn text_floor(&self) -> f32 {
         self.text_floors().0
+    }
+
+    /// Tints `base` `amount` of the way toward `hue` in OKLab as an opaque fill (compositing
+    /// translucent inputs over `bg_base` so tinted rows never depend on the window's blend mode).
+    ///
+    /// Under [`Self::increased_contrast`], draws the tint further toward `hue` (`1.6×`, clamped
+    /// to `[0, 1]`). Whenever pulling toward `hue` would leave black/white text unable to reach
+    /// [`Self::text_floor`] (`4.5:1` normal, `7.0:1` under Increase Contrast), caps the mix
+    /// weight at the highest value where foreground text still clears the floor cleanly.
+    pub(crate) fn change_tint(&self, base: Color, hue: Color, amount: f32) -> Color {
+        let base_bg = Color { a: 1.0, ..self.c.bg_base };
+        let base = opaque_over(base, base_bg);
+        let hue = opaque_over(hue, base);
+        let amount = if amount.is_finite() { amount.clamp(0.0, 1.0) } else { 0.0 };
+        let target = if self.is_increased_contrast() {
+            (amount * INCREASED_TINT_SCALE).clamp(0.0, 1.0)
+        } else {
+            amount
+        };
+        let needed = self.text_floor() * TINT_FLOOR_HEADROOM;
+        let pole = if contrast(Color::WHITE, base) >= contrast(Color::BLACK, base) {
+            Color::WHITE
+        } else {
+            Color::BLACK
+        };
+        let full = tint(base, hue, target);
+        if contrast(pole, full) >= needed {
+            return full;
+        }
+        let base_c = contrast(pole, base);
+        if base_c < needed {
+            return if contrast(pole, full) >= base_c { full } else { base };
+        }
+        let (mut lo, mut hi) = (0.0_f32, target);
+        for _ in 0..24 {
+            let mid = (lo + hi) * 0.5;
+            if contrast(pole, tint(base, hue, mid)) >= needed {
+                lo = mid;
+            } else {
+                hi = mid;
+            }
+        }
+        tint(base, hue, lo)
     }
 
     /// Whether this kit was derived with [`Kit::increased_contrast`].

@@ -219,3 +219,46 @@ fn increased_contrast_lifts_meta_role_and_leaves_other_roles_unchanged() {
         assert_eq!(custom_more.roles.error, Some(error));
     }
 }
+
+#[test]
+fn change_tint_stays_opaque_and_caps_increased_contrast_tints_for_seven_to_one() {
+    for dark in [false, true] {
+        let base = Kit::neutral(dark);
+        let more = base.increased_contrast();
+        let hue = base.role_color(crate::TextRole::Added);
+        let bg = base.c.bg_base;
+
+        let normal_line = base.change_tint(bg, hue, if dark { 0.13 } else { 0.1 });
+        let hc_line = more.change_tint(bg, hue, if dark { 0.13 } else { 0.1 });
+        let hc_word = more.change_tint(bg, hue, if dark { 0.32 } else { 0.27 });
+
+        assert_eq!(normal_line.a, 1.0);
+        assert_eq!(hc_line.a, 1.0);
+        assert_eq!(hc_word.a, 1.0);
+
+        let dist = |a: Color, b: Color| {
+            let (a, b) = (a.to_oklab(), b.to_oklab());
+            ((a[0] - b[0]).powi(2) + (a[1] - b[1]).powi(2) + (a[2] - b[2]).powi(2)).sqrt()
+        };
+        assert!(dist(hc_line, bg) > dist(normal_line, bg), "HC line tint pulls further toward hue (dark={dark})");
+
+        let pole = if dark { Color::WHITE } else { Color::BLACK };
+        assert!(contrast_ratio(pole, hc_line) >= 7.0, "HC line tint clears 7:1 (dark={dark})");
+        assert!(contrast_ratio(pole, hc_word) >= 7.0, "HC word tint clears 7:1 (dark={dark})");
+
+        // Translucent base still produces an opaque tint.
+        let translucent = bg.alpha(0.5);
+        assert_eq!(base.change_tint(translucent, hue, 0.15).a, 1.0);
+    }
+
+    // Bright neon hue on dark background must cap rather than push the word tint past 7:1.
+    let dark_hc = Kit::neutral(true).increased_contrast();
+    let neon = hex("#25ff18").unwrap();
+    let neon_word = dark_hc.change_tint(dark_hc.c.bg_base, neon, 0.32);
+    assert_eq!(neon_word.a, 1.0);
+    assert!(
+        contrast_ratio(Color::WHITE, neon_word) >= 7.0,
+        "bright neon word tint under HC must stay >= 7:1 for white text, got {}",
+        contrast_ratio(Color::WHITE, neon_word),
+    );
+}
