@@ -296,7 +296,7 @@ fn rebased_placed_scrolled_anchored_overlay_and_input_caret_follow_stay_viewport
         tip.rect[1]
     );
 
-    let caret = rt.edit.caret_rect().expect("focused input caret rect");
+    let caret = elem(&rt, "field").caret.expect("focused input caret rect");
     assert!(
         caret[1] >= 25.0 && caret[1] <= 59.0,
         "caret rect y={} must remain inside viewport-local r10001 [27, 59]",
