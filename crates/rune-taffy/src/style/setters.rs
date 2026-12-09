@@ -2,6 +2,30 @@
 
 use super::*;
 
+type TemplateTrack = GridTemplateComponent<<Style as CoreStyle>::CustomIdent>;
+
+fn build_grid_tracks(tracks: &[(f32, f32)]) -> Vec<TemplateTrack> {
+    tracks
+        .iter()
+        .map(|&(min, share)| {
+            let min = if min.is_finite() { min.max(0.0) } else { 0.0 };
+            if share.is_finite() && share > 0.0 {
+                minmax(length(min), fr(share))
+            } else {
+                length(min)
+            }
+        })
+        .collect()
+}
+
+fn build_auto_tracks(count: RepetitionCount, min_size: f32) -> Vec<TemplateTrack> {
+    if min_size.is_finite() && min_size > 0.0 {
+        vec![repeat(count, vec![minmax(length(min_size), fr(1.0))])]
+    } else {
+        vec![fr(1.0)]
+    }
+}
+
 impl CompactStyle {
     #[inline(always)]
     fn set_dim_slot(&mut self, idx: usize, raw: CompactLength, cold_set: impl FnOnce(&mut Style)) {
@@ -246,6 +270,15 @@ impl CompactStyle {
         self.modify_cold(|s| s.aspect_ratio = ratio);
     }
 
+    /// Sets CSS `contain` flags (e.g. `Contain::LAYOUT`, `Contain::PAINT`, `Contain::CONTENT`).
+    #[inline(always)]
+    pub fn set_contain(&mut self, contain: Contain) {
+        if self.extra.is_none() && contain == Contain::NONE {
+            return;
+        }
+        self.modify_cold(|s| s.contain = contain);
+    }
+
     #[inline(always)]
     pub fn set_equal_columns(&mut self, n: usize) {
         self.modify_cold(|s| {
@@ -254,19 +287,31 @@ impl CompactStyle {
         });
     }
 
+    #[inline(always)]
+    pub fn set_equal_rows(&mut self, n: usize) {
+        self.modify_cold(|s| {
+            s.display = Display::Grid;
+            s.grid_template_rows = vec![fr(1.0); n.max(1)];
+        });
+    }
+
     /// A grid of these columns, each `(min, share)`: `minmax(min, share fr)`, or exactly `min`
-    /// with no share. Rows are automatic.
+    /// with no share. Existing row tracks are preserved (or remain automatic).
     #[inline(always)]
     pub fn set_grid_columns(&mut self, tracks: &[(f32, f32)]) {
         self.modify_cold(|s| {
             s.display = Display::Grid;
-            s.grid_template_columns = tracks
-                .iter()
-                .map(|&(min, share)| {
-                    let min = if min.is_finite() { min.max(0.0) } else { 0.0 };
-                    if share.is_finite() && share > 0.0 { minmax(length(min), fr(share)) } else { length(min) }
-                })
-                .collect();
+            s.grid_template_columns = build_grid_tracks(tracks);
+        });
+    }
+
+    /// A grid of these rows, each `(min, share)`: `minmax(min, share fr)`, or exactly `min`
+    /// with no share. Existing column tracks are preserved (or remain automatic).
+    #[inline(always)]
+    pub fn set_grid_rows(&mut self, tracks: &[(f32, f32)]) {
+        self.modify_cold(|s| {
+            s.display = Display::Grid;
+            s.grid_template_rows = build_grid_tracks(tracks);
         });
     }
 
@@ -285,11 +330,7 @@ impl CompactStyle {
     fn set_auto_columns(&mut self, count: RepetitionCount, min_width: f32) {
         self.modify_cold(|s| {
             s.display = Display::Grid;
-            s.grid_template_columns = if min_width.is_finite() && min_width > 0.0 {
-                vec![repeat(count, vec![minmax(length(min_width), fr(1.0))])]
-            } else {
-                vec![fr(1.0)]
-            };
+            s.grid_template_columns = build_auto_tracks(count, min_width);
         });
     }
 
@@ -301,6 +342,24 @@ impl CompactStyle {
     #[inline(always)]
     pub fn set_auto_fill_columns(&mut self, min_width: f32) {
         self.set_auto_columns(RepetitionCount::AutoFill, min_width);
+    }
+
+    #[inline(always)]
+    fn set_auto_rows(&mut self, count: RepetitionCount, min_height: f32) {
+        self.modify_cold(|s| {
+            s.display = Display::Grid;
+            s.grid_template_rows = build_auto_tracks(count, min_height);
+        });
+    }
+
+    #[inline(always)]
+    pub fn set_auto_fit_rows(&mut self, min_height: f32) {
+        self.set_auto_rows(RepetitionCount::AutoFit, min_height);
+    }
+
+    #[inline(always)]
+    pub fn set_auto_fill_rows(&mut self, min_height: f32) {
+        self.set_auto_rows(RepetitionCount::AutoFill, min_height);
     }
 
     #[inline(always)]

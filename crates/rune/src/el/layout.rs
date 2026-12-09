@@ -210,8 +210,8 @@ impl El {
     }
 }
 
-/// One column of an [`El::grid_columns`] grid: as wide as its `share` of the width (CSS `fr`),
-/// never narrower than `min` points; with no share, exactly `min`.
+/// One track of an [`El::grid_columns`] or [`El::grid_rows`] grid: given its `share` of the
+/// axis (CSS `fr`), never smaller than `min` points; with no share, exactly `min`.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct GridTrack {
     pub min: f32,
@@ -219,11 +219,11 @@ pub struct GridTrack {
 }
 
 impl GridTrack {
-    /// At least `min` points, and `share` of the width.
+    /// At least `min` points, and `share` of the axis.
     pub const fn new(min: f32, share: f32) -> Self {
         GridTrack { min, share }
     }
-    /// Exactly `width` points.
+    /// Exactly `width` points along the track's axis.
     pub const fn fixed(width: f32) -> Self {
         GridTrack { min: width, share: 0.0 }
     }

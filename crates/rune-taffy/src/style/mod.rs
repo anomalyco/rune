@@ -11,7 +11,7 @@ use taffy::style::{
     AlignContent, AlignContentKeyword, AlignItems, AlignItemsKeyword, AlignSelf, AlignmentSafety, BlockContainerStyle,
     BlockItemStyle, BoxGenerationMode, BoxSizing, CompactLength, Contain, CoreStyle, Dimension, Direction, Display,
     FlexDirection, FlexWrap, FlexboxContainerStyle, FlexboxItemStyle, GridAutoFlow, GridContainerStyle, GridItemStyle,
-    GridPlacement, JustifyContent, LengthPercentage, LengthPercentageAuto, OofItemStyle, Overflow, Position,
+    GridPlacement, GridTemplateComponent, JustifyContent, LengthPercentage, LengthPercentageAuto, OofItemStyle, Overflow, Position,
     RepetitionCount, Style, TextAlign,
 };
 use taffy::style_helpers::{TaffyAuto, TaffyZero, fr, length, line, minmax, repeat, span};
@@ -539,6 +539,11 @@ impl CompactStyle {
     #[inline(always)]
     pub fn aspect_ratio(&self) -> Option<f32> {
         CoreStyle::aspect_ratio(self)
+    }
+
+    #[inline(always)]
+    pub fn contain(&self) -> Contain {
+        CoreStyle::contain(self)
     }
 
     #[inline(always)]
