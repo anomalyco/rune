@@ -1,0 +1,69 @@
+[package]
+name = "rune-transfer"
+version = "0.0.1"
+edition.workspace = true
+license.workspace = true
+description = "Cross-platform clipboard, drag-and-drop payload codecs, and bounded OS byte transport for Rune."
+
+[features]
+default = ["png", "x11"]
+# Web (`wasm32`): enable Rust PNG decoding/encoding codecs (`image/png`, `png`). Off, `wasm32`
+# encodes `ClipboardImage::from_rgba` / `DragImage::from_rgba` with the stored-block PNG writer
+# and omits `image` and `png`. No effect on native targets, which always link the Rust codecs.
+png = ["rune-image/png", "dep:image", "dep:png"]
+# Linux and the BSDs: X11 clipboard (`x11rb` and `arboard`). Off, the clipboard and primary
+# selection fallback go through Wayland (`ext_data_control_v1` / `zwlr_data_control_v1` /
+# `wl-clipboard-rs`) without linking any X library. No effect on other platforms.
+x11 = ["dep:x11rb", "dep:arboard"]
+
+[dependencies]
+rune-core = { workspace = true }
+rune-edit = { workspace = true }
+rune-image = { workspace = true }
+rustc-hash = { workspace = true }
+serde_json = { workspace = true }
+zeroize = { workspace = true }
+
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+image = { workspace = true, features = ["png"] }
+png = { workspace = true }
+
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+image = { workspace = true, features = ["png"], optional = true }
+png = { workspace = true, optional = true }
+wasm-bindgen = { workspace = true }
+wasm-bindgen-futures = { workspace = true }
+js-sys = { workspace = true }
+
+[target.'cfg(unix)'.dependencies]
+libc = { workspace = true }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+arboard = { version = "3.6", default-features = false }
+block2 = { workspace = true }
+objc2 = { workspace = true }
+objc2-core-foundation = { workspace = true, features = ["std", "CFCGTypes", "CFString", "objc2"] }
+objc2-foundation = { workspace = true, features = ["std", "NSArray", "NSAttributedString", "NSData", "NSDictionary", "NSEnumerator", "NSError", "NSGeometry", "NSObject", "NSOperation", "NSRange", "NSString", "NSURL", "NSValue", "block2", "objc2-core-foundation"] }
+objc2-app-kit = { workspace = true, features = ["std", "bitflags", "block2", "objc2-core-foundation", "NSApplication", "NSAttributedString", "NSBitmapImageRep", "NSDragging", "NSDraggingItem", "NSDraggingSession", "NSEvent", "NSFilePromiseProvider", "NSGraphicsContext", "NSImage", "NSImageRep", "NSPasteboard", "NSPasteboardItem", "NSResponder", "NSView", "NSWindow"] }
+
+[target.'cfg(target_os = "ios")'.dependencies]
+block2 = { workspace = true }
+objc2 = { workspace = true }
+objc2-foundation = { workspace = true, features = ["std", "block2", "NSArray", "NSData", "NSDate", "NSDictionary", "NSEnumerator", "NSNotification", "NSObject", "NSOperation", "NSString", "NSURL", "NSValue"] }
+
+[target.'cfg(target_os = "windows")'.dependencies]
+arboard = { version = "3.6", default-features = false, features = ["image-data"] }
+windows = { workspace = true, features = ["Win32_Foundation", "Win32_Graphics_Gdi", "Win32_System_Com", "Win32_System_Com_StructuredStorage", "Win32_System_Ole", "Win32_System_SystemServices", "Win32_UI_Shell", "Win32_UI_Shell_Common"] }
+windows-core = { workspace = true }
+windows-sys = { workspace = true, features = ["Win32_Foundation", "Win32_Graphics_Gdi", "Win32_Storage_FileSystem", "Win32_System_DataExchange", "Win32_System_LibraryLoader", "Win32_System_Memory", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging"] }
+
+[target.'cfg(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android"))))'.dependencies]
+arboard = { version = "3.6", default-features = false, features = ["wayland-data-control", "image-data"], optional = true }
+wayland-client = "0.31"
+wayland-protocols = { version = "0.32", features = ["client", "staging", "unstable"] }
+wayland-protocols-wlr = { version = "0.3", features = ["client"] }
+wl-clipboard-rs = "0.9"
+x11rb = { version = "0.13", optional = true, features = ["xfixes", "allow-unsafe-code", "dl-libxcb"] }
+
+[lints]
+workspace = true

@@ -42,6 +42,7 @@ fn format_drop_effect(op: Option<DragOperation>) -> &'static str {
         Some(DragOperation::Move) => "move",
         Some(DragOperation::Link) => "link",
         Some(DragOperation::Ask) => "copy",
+        Some(_) => "copy",
         None => "none",
     }
 }

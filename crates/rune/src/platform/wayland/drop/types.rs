@@ -80,6 +80,7 @@ pub(crate) fn wayland_bit_from_operation(op: DragOperation) -> u32 {
         DragOperation::Move => DND_ACTION_MOVE,
         DragOperation::Ask => DND_ACTION_ASK,
         DragOperation::Link => DND_ACTION_NONE,
+        _ => DND_ACTION_NONE,
     }
 }
 

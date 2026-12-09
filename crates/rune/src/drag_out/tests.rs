@@ -1,139 +1,9 @@
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use super::*;
-
-#[test]
-fn threshold_is_straight_line_travel_beyond_the_platform_distance() {
-    let t = DRAG_THRESHOLD;
-    assert!(!past_threshold((10.0, 10.0), (10.0, 10.0), t));
-    assert!(!past_threshold((10.0, 10.0), (10.0 + t, 10.0), t), "exactly the threshold doesn't start");
-    assert!(past_threshold((10.0, 10.0), (10.0 + t + 0.1, 10.0), t));
-    let d = t * 0.75;
-    assert!(past_threshold((0.0, 0.0), (d, d), t), "diagonal travel counts its length");
-}
-
-#[test]
-fn a_drag_item_collects_files_image_and_text() {
-    let item = DragItem::new().file("/a.png").file("/b.txt").text("hello").png(vec![1, 2, 3]);
-    assert_eq!(item.paths(), [PathBuf::from("/a.png"), PathBuf::from("/b.txt")]);
-    assert_eq!(item.plain_text(), Some("hello"));
-    assert_eq!(item.png_data(), Some(&[1u8, 2, 3][..]));
-    assert!(!item.allows_move() && item.drag_image().is_none() && !item.is_empty());
-    assert!(DragItem::new().is_empty());
-    assert!(DragItem::new().allow_move().allows_move());
-}
-
-#[test]
-fn a_drag_offers_copy_unless_told_otherwise() {
-    let item = DragItem::new();
-    assert!(
-        item.offers(DragOperation::Copy)
-            && !item.offers(DragOperation::Move)
-            && !item.offers(DragOperation::Link)
-            && !item.offers(DragOperation::Ask)
-    );
-    let item = DragItem::new().allow_move();
-    assert!(item.offers(DragOperation::Copy) && item.offers(DragOperation::Move));
-    let item = DragItem::new().operation(DragOperation::Move);
-    assert!(!item.offers(DragOperation::Copy) && item.offers(DragOperation::Move) && item.allows_move());
-    let item = DragItem::new().operation(DragOperation::Link).allow(DragOperation::Copy);
-    assert!(item.offers(DragOperation::Copy) && item.offers(DragOperation::Link) && !item.offers(DragOperation::Move));
-    let item = DragItem::new().allow_move().allow(DragOperation::Ask);
-    assert!(item.offers(DragOperation::Ask));
-    assert_eq!(item.operations(), DragOperations::COPY | DragOperations::MOVE | DragOperations::ASK);
-    let ask_only = DragItem::new().operation(DragOperation::Ask);
-    assert_eq!(ask_only.operations(), DragOperations::ASK);
-    assert!(ask_only.offers(DragOperation::Ask) && !ask_only.offers(DragOperation::Copy));
-}
-
-#[test]
-fn drag_operations_ask_bitmask_and_resolve_behave_cleanly() {
-    assert!(!DragOperations::ASK.is_empty());
-    assert!(DragOperations::ASK.contains(DragOperation::Ask));
-    assert!(!DragOperations::ALL.contains(DragOperation::Ask));
-    assert_eq!(DragOperations::from(DragOperation::Ask), DragOperations::ASK);
-    assert_eq!(
-        (DragOperations::COPY | DragOperations::ASK).intersection(DragOperations::ASK),
-        DragOperations::ASK,
-    );
-    assert_eq!(DragOperations::ASK.resolve(crate::Mods::default()), Some(DragOperation::Ask));
-    assert_eq!(
-        (DragOperations::COPY | DragOperations::ASK).resolve(crate::Mods::default()),
-        Some(DragOperation::Copy),
-    );
-    assert_eq!(
-        (DragOperations::MOVE | DragOperations::ASK).resolve(crate::Mods { shift: true, ..crate::Mods::default() }),
-        Some(DragOperation::Move),
-    );
-}
-
-#[test]
-fn drag_image_frames_start_over_the_element_or_under_the_pointer() {
-    let rect = [20.0, 40.0, 200.0, 32.0];
-    let press = (50.0, 60.0);
-    let image = DragImage::rgba(1, 1, &[0; 4]).unwrap();
-    assert_eq!(image.frame(rect, press, (64.0, 64.0)), [18.0, 28.0, 64.0, 64.0], "a supplied picture is centred under the press");
-    assert_eq!(image.clone().size(10.0, 20.0).frame(rect, press, (64.0, 64.0)), [45.0, 50.0, 10.0, 20.0]);
-    assert_eq!(image.clone().over_element().frame(rect, press, (64.0, 64.0)), rect, "over_element fills the element's bounds");
-    assert_eq!(image.clone().size(10.0, 12.0).over_element().frame(rect, press, (64.0, 64.0)), [20.0, 40.0, 10.0, 12.0], "an explicit size wins");
-    assert_eq!(image.over_element().frame([5.0, 5.0, 0.0, 0.0], press, (1.0, 1.0)), [5.0, 5.0, 1.0, 1.0], "never an empty frame");
-}
-
-#[test]
-fn the_snapshot_frame_is_its_pixel_aligned_crop() {
-    let mut image = DragImage::rgba(41, 21, &[0; 41 * 21 * 4]).unwrap().size(20.5, 10.5);
-    image.placement = Placement::At(10.0, 5.0);
-    assert_eq!(image.frame([10.2, 5.3, 20.0, 10.0], (0.0, 0.0), (41.0, 21.0)), [10.0, 5.0, 20.5, 10.5]);
-}
-
+use crate::color::{Color, srgb_encode};
 #[cfg(not(target_arch = "wasm32"))]
-#[test]
-fn align_snapshot_to_bounds_shifts_only_after_handoff() {
-    let rect = [10.0, 10.0, 80.0, 40.0];
-    let mut normal = DragImage::rgba(4, 4, &[255; 64]).unwrap().size(80.0, 40.0);
-    normal.placement = Placement::At(10.0, 10.0);
-    normal.align_snapshot_to_bounds(rect, rect, (25.0, 25.0));
-    assert_eq!(normal.placement, Placement::At(10.0, 10.0), "normal drag keeps pixel-aligned At");
-
-    let mut handed = DragImage::rgba(4, 4, &[255; 64]).unwrap().size(80.0, 40.0);
-    handed.placement = Placement::At(10.0, 10.0);
-    let handoff_bounds = [225.0, 35.0, 80.0, 40.0];
-    handed.align_snapshot_to_bounds(rect, handoff_bounds, (240.0, 50.0));
-    assert_eq!(handed.placement, Placement::Element, "handoff moves snapshot to shifted bounds");
-    assert_eq!(handed.frame(handoff_bounds, (240.0, 50.0), (80.0, 40.0)), handoff_bounds);
-}
-
-#[test]
-fn an_opaque_backing_fills_transparent_pixels_and_keeps_opaque_ones() {
-    let image = DragImage::rgba(3, 1, &[255, 0, 0, 255, 0, 0, 0, 0, 255, 255, 255, 128]).unwrap().size(3.0, 1.0).over_element();
-    let flat = image.over(Color { r: 0.0, g: 0.0, b: 1.0, a: 1.0 }).unwrap();
-    assert_eq!((flat.points(), flat.placement), (Some((3.0, 1.0)), Placement::Element), "size and placement survive");
-    let rgba = image::load_from_memory(flat.png_data()).unwrap().to_rgba8();
-    assert_eq!(rgba.get_pixel(0, 0).0, [255, 0, 0, 255]);
-    assert_eq!(rgba.get_pixel(1, 0).0, [0, 0, 255, 255]);
-    let half = rgba.get_pixel(2, 0).0;
-    assert_eq!(half[3], 255);
-    assert!(half[0] == half[1] && half[0] > 150 && half[2] == 255, "half white over blue, mixed in linear light: {half:?}");
-}
-
-#[test]
-fn the_picture_is_the_items_image_else_the_snapshot_over_the_backing() {
-    let snap = DragImage::rgba(1, 1, &[0, 0, 0, 0]).unwrap();
-    let own = DragImage::rgba(1, 1, &[1, 2, 3, 255]).unwrap();
-    assert_eq!(picture(&DragItem::new(), Some(snap.clone())), Some(snap.clone()));
-    assert_eq!(picture(&DragItem::new().image(own.clone()), Some(snap.clone())), Some(own));
-    assert_eq!(picture(&DragItem::new(), None), None);
-    let flat = picture(&DragItem::new().opaque(Color::WHITE), Some(snap)).unwrap();
-    assert_eq!(image::load_from_memory(flat.png_data()).unwrap().to_rgba8().get_pixel(0, 0).0, [255, 255, 255, 255]);
-}
-
-#[test]
-fn rgba_encodes_png_and_rejects_a_wrong_length() {
-    let item = DragItem::new().rgba(1, 1, &[255, 0, 0, 255]);
-    let png = item.png_data().unwrap();
-    assert_eq!(&png[1..4], b"PNG");
-    assert!(DragItem::new().rgba(2, 2, &[0; 4]).png_data().is_none());
-    assert!(DragImage::rgba(0, 0, &[]).is_none());
-    assert_eq!(DragImage::rgba(1, 1, &[0; 4]).unwrap().size(8.0, 8.0).points(), Some((8.0, 8.0)));
-}
+use super::snapshot::{crop, to_straight_rgba};
 
 #[test]
 fn snapshot_crop_clamps_to_the_frame_in_device_pixels() {
@@ -191,115 +61,6 @@ fn readback_unpremultiplies_and_swaps_bgra() {
 }
 
 #[test]
-fn custom_data_preserves_order_and_replaces_in_place() {
-    let item = DragItem::new()
-        .data("text/uri-list", "sftp://host/a.txt\r\n")
-        .data("x-special/gnome-copied-files", "copy\nsftp://host/a.txt")
-        .data("application/x-kde-cutselection", b"0".as_slice())
-        .data("application/x-app-drag-id", b"id-1".as_slice())
-        .data("x-special/gnome-copied-files", "cut\nsftp://host/a.txt");
-
-    assert!(!item.is_empty());
-    let entries: Vec<(&str, &[u8])> = item.custom_data().collect();
-    assert_eq!(item.custom_data().len(), 4);
-    assert_eq!(entries, [
-        ("text/uri-list", b"sftp://host/a.txt\r\n".as_slice()),
-        ("x-special/gnome-copied-files", b"cut\nsftp://host/a.txt".as_slice()),
-        ("application/x-kde-cutselection", b"0".as_slice()),
-        ("application/x-app-drag-id", b"id-1".as_slice()),
-    ]);
-    assert_eq!(item.data_for("x-special/gnome-copied-files"), Some(b"cut\nsftp://host/a.txt".as_slice()));
-    assert_eq!(item.data_for("text/plain"), None);
-
-    // An empty byte payload is still a valid custom entry and makes the item non-empty.
-    let marker = DragItem::new().data("application/x-marker", b"".as_slice());
-    assert!(!marker.is_empty());
-    assert_eq!(marker.data_for("application/x-marker"), Some(b"".as_slice()));
-}
-
-#[test]
-fn custom_data_validates_mime_strings() {
-    let max_ok = "a".repeat(255);
-    let too_long = "a".repeat(256);
-    let item = DragItem::new()
-        .data("", b"x".as_slice())
-        .data(" text/plain", b"x".as_slice())
-        .data("text/plain ", b"x".as_slice())
-        .data("text/plain\0", b"x".as_slice())
-        .data("text/plain\n", b"x".as_slice())
-        .data("text/plain\r", b"x".as_slice())
-        .data("text/plain\t", b"x".as_slice())
-        .data("text/plain\x1f", b"x".as_slice())
-        .data("text/plain\x7f", b"x".as_slice())
-        .data("text/caf\u{00e9}", b"x".as_slice())
-        .data(too_long, b"x".as_slice());
-    assert!(item.is_empty(), "all invalid MIME entries must be ignored");
-    assert_eq!(item.custom_data().len(), 0);
-
-    let ok = DragItem::new()
-        .data(&max_ok, b"ok".as_slice())
-        .data("text/plain; charset=utf-8", b"hello".as_slice());
-    assert_eq!(ok.custom_data().len(), 2);
-    assert_eq!(ok.data_for(&max_ok), Some(b"ok".as_slice()));
-    assert_eq!(ok.data_for("text/plain; charset=utf-8"), Some(b"hello".as_slice()));
-}
-
-#[test]
-fn custom_data_enforces_entry_and_byte_bounds() {
-    let mut item = DragItem::new();
-    for i in 0..MAX_CUSTOM_DATA_ENTRIES {
-        item = item.data(format!("application/x-entry-{i}"), [i as u8]);
-    }
-    assert_eq!(item.custom_data().len(), MAX_CUSTOM_DATA_ENTRIES);
-    // The 65th distinct entry is ignored, while replacing an existing entry still works.
-    item = item.data("application/x-overflow", b"nope".as_slice());
-    assert_eq!(item.custom_data().len(), MAX_CUSTOM_DATA_ENTRIES);
-    assert_eq!(item.data_for("application/x-overflow"), None);
-    item = item.data("application/x-entry-0", b"updated".as_slice());
-    assert_eq!(item.data_for("application/x-entry-0"), Some(b"updated".as_slice()));
-
-    // Total byte bound: 32 MiB fits, +1 byte is rejected, in-place replacement subtracts old size.
-    let half = MAX_CUSTOM_DATA_BYTES / 2;
-    let sized = DragItem::new()
-        .data("application/x-a", vec![1u8; half])
-        .data("application/x-b", vec![2u8; MAX_CUSTOM_DATA_BYTES - half]);
-    assert_eq!(sized.custom_data().len(), 2);
-    let rejected_new = sized.clone().data("application/x-c", b"x".as_slice());
-    assert_eq!(rejected_new.data_for("application/x-c"), None);
-    // Replacing `a` with an oversized payload leaves `a` untouched.
-    let rejected_replace = sized.clone().data("application/x-a", vec![9u8; half + 1]);
-    assert_eq!(rejected_replace.data_for("application/x-a").map(<[u8]>::len), Some(half));
-    assert_eq!(rejected_replace.data_for("application/x-a").unwrap()[0], 1);
-    // Replacing `a` with a payload of the same size fits because the old `a` size is subtracted.
-    let replaced = sized.data("application/x-a", vec![7u8; half]);
-    assert_eq!(replaced.data_for("application/x-a").unwrap()[0], 7);
-    assert_eq!(replaced.custom_data().len(), 2);
-}
-
-#[test]
-fn drag_image_hotspot_places_frame_and_survives_backing() {
-    let rect = [20.0, 40.0, 200.0, 32.0];
-    let press = (50.0, 60.0);
-    let image = DragImage::rgba(4, 4, &[255, 0, 0, 128].repeat(16)).unwrap();
-    assert_eq!(image.hotspot_point(), None);
-    assert_eq!(image.clone().over_element().hotspot_point(), None);
-
-    let hot = image.clone().size(48.0, 48.0).hotspot(12.0, 18.0);
-    assert_eq!(hot.hotspot_point(), Some((12.0, 18.0)));
-    assert_eq!(hot.frame(rect, press, (64.0, 64.0)), [38.0, 42.0, 48.0, 48.0]);
-
-    let natural_hot = image.clone().hotspot(5.0, 10.0);
-    assert_eq!(natural_hot.frame(rect, press, (64.0, 32.0)), [45.0, 50.0, 64.0, 32.0]);
-
-    let sanitized = image.clone().hotspot(f32::NAN, f32::INFINITY);
-    assert_eq!(sanitized.hotspot_point(), Some((0.0, 0.0)));
-
-    let flat = hot.over(Color::WHITE).unwrap();
-    assert_eq!(flat.hotspot_point(), Some((12.0, 18.0)));
-    assert_eq!(flat.frame(rect, press, (64.0, 64.0)), [38.0, 42.0, 48.0, 48.0]);
-}
-
-#[test]
 fn snapshot_unpremultiplies_correctly_on_srgb_and_unorm_targets() {
     use crate::render::{Gpu, Instance, KIND_RECT, NO_CLIP, Renderer};
     let Some(gpu) = Gpu::test_headless() else { return };
@@ -337,63 +98,6 @@ fn snapshot_unpremultiplies_correctly_on_srgb_and_unorm_targets() {
         }
         assert!(px[3].abs_diff(expected_a) <= 1, "{format:?}: alpha got {}, expected {expected_a}", px[3]);
     }
-}
-
-#[test]
-fn encode_png_stored_roundtrips_small_and_multiblock_rgba_images() {
-    assert!(encode_png_stored(0, 1, &[]).is_none());
-    assert!(encode_png_stored(1, 0, &[]).is_none());
-    assert!(encode_png_stored(2, 2, &[0; 12]).is_none());
-
-    // Small image covering transparent, semi-transparent, and opaque pixels.
-    let small: Vec<u8> = vec![
-        255, 0, 0, 0,
-        0, 255, 0, 128,
-        0, 0, 255, 255,
-        12, 34, 56, 200,
-        90, 120, 150, 255,
-        200, 100, 50, 1,
-    ];
-    let bytes = encode_png_stored(3, 2, &small).expect("encode 3x2 stored PNG");
-    let decoded = crate::image::png_rgba8(&bytes).expect("decode 3x2 stored PNG");
-    assert_eq!(decoded.dimensions(), (3, 2));
-    assert_eq!(decoded.into_raw(), small);
-
-    // Multi-block deflate stream: 200x100 RGBA8 = 80,100 filtered bytes (> 65,535 stored block limit).
-    let (w, h) = (200u32, 100u32);
-    let mut big = Vec::with_capacity((w * h * 4) as usize);
-    for y in 0..h {
-        for x in 0..w {
-            big.extend_from_slice(&[
-                ((x * 7 + y * 3) & 0xff) as u8,
-                ((x * 11 + y * 5) & 0xff) as u8,
-                ((x ^ y) & 0xff) as u8,
-                if (x + y) % 5 == 0 { 128 } else { 255 },
-            ]);
-        }
-    }
-    let big_png = encode_png_stored(w, h, &big).expect("encode 200x100 stored PNG");
-    let decoder = png::Decoder::new(std::io::Cursor::new(&big_png));
-    let info = decoder.read_info().expect("read multi-block stored PNG header");
-    assert_eq!(info.info().srgb, Some(png::SrgbRenderingIntent::Perceptual));
-    let decoded = crate::image::png_rgba8(&big_png).expect("decode multi-block stored PNG");
-    assert_eq!(decoded.dimensions(), (w, h));
-    assert_eq!(decoded.into_raw(), big);
-}
-
-#[test]
-fn on_image_gets_the_items_own_picture_else_the_snapshot() {
-    use std::sync::Mutex;
-    let seen: Arc<Mutex<Vec<Vec<u8>>>> = Arc::default();
-    let sink = seen.clone();
-    let item = DragItem::new().text("row").on_image(move |image| sink.lock().unwrap().push(image.png_data().to_vec()));
-    item.image_shown(Some(&DragImage::png(vec![2])));
-    item.image_shown(None);
-    item.clone().image(DragImage::png(vec![1])).image_shown(Some(&DragImage::png(vec![2])));
-    assert_eq!(*seen.lock().unwrap(), [vec![2], vec![1]], "the snapshot, nothing without one, then the item's own picture");
-    DragItem::new().image_shown(Some(&DragImage::png(vec![3])));
-    assert_eq!(seen.lock().unwrap().len(), 2, "an item without on_image hands nothing on");
-    assert_eq!(item.clone(), item, "items holding the same callback compare equal");
 }
 
 #[test]
@@ -446,52 +150,83 @@ fn prepare_image_delivers_snapshot_or_custom_image_to_on_image_cross_platform() 
     assert_eq!(decoded.dimensions(), (8, 8));
 }
 
-#[cfg(target_os = "macos")]
-fn start_nowhere() -> DragOutStart {
-    DragOutStart { path: "row".into(), item: DragItem::new().text("hi"), rect: [0.0; 4], bounds: [0.0; 4], press: (0.0, 0.0) }
-}
-
-#[cfg(target_os = "macos")]
 #[test]
-fn drag_out_begin_that_cannot_start_reports_cancelled_once() {
-    use std::{cell::RefCell, rc::Rc};
-    let log: Rc<RefCell<Vec<DragOutcome>>> = Rc::default();
-    let sink = log.clone();
-    // Off the main thread, or with no content view on it, the session can't start.
-    macos::begin_in(|| None, start_nowhere(), None, Box::new(move |o| sink.borrow_mut().push(o)));
-    assert_eq!(*log.borrow(), [DragOutcome::Cancelled]);
-}
+fn wayland_and_x11_offer_promised_files_lazily_without_invoking_writers() {
+    use crate::platform::wayland::drag_source::mime::{MIME_URI_LIST, offers_from_item};
+    use crate::platform::x11::drag_source::protocol::{
+        TARGET_XDS, parse_xds_destination, x11_offers_from_item,
+    };
 
-#[cfg(target_os = "macos")]
-#[test]
-fn drag_out_begin_early_return_contains_a_panicking_end_callback() {
-    // `begin` runs inside winit's `mouseDragged:`; an unwind out of it aborts the app.
-    let unwound = std::panic::catch_unwind(|| {
-        macos::begin_in(|| None, start_nowhere(), None, Box::new(|_| panic!("boom")));
+    let calls = Arc::new(AtomicUsize::new(0));
+    let calls_c = Arc::clone(&calls);
+    let single = DragItem::new().promise_bytes("../invoice.pdf", move || {
+        calls_c.fetch_add(1, Ordering::SeqCst);
+        Ok(b"%PDF".to_vec())
     });
-    assert!(unwound.is_ok(), "the end callback's panic is caught inside begin");
-}
 
-#[cfg(not(target_arch = "wasm32"))]
-#[test]
-fn supported_overlay_reflects_desktop_platforms_and_backing_capabilities() {
-    let expected = cfg!(any(
-        target_os = "macos",
-        target_os = "windows",
-        all(unix, not(target_os = "ios"), not(target_os = "android")),
-    ));
-    assert_eq!(supported_overlay(), expected);
+    // Wayland offers text/uri-list lazily; writer stays uncalled until resolve().
+    let wl = offers_from_item(&single);
+    assert_eq!(wl.len(), 1);
+    assert_eq!(wl[0].mime, MIME_URI_LIST);
+    assert!(wl[0].lazy.is_some());
+    assert_eq!(calls.load(Ordering::SeqCst), 0);
 
-    // XWayland overlays and Wayland toplevel fallbacks always keep drag_out disabled.
-    assert!(!supported_overlay_backing(false, true, false));
-    assert!(!supported_overlay_backing(false, false, true));
+    // X11 offers XdndDirectSave0 ahead of lazy text/uri-list for a single promised file.
+    let x11_single = x11_offers_from_item(&single);
+    let mimes: Vec<&str> = x11_single.iter().map(|o| o.mime.as_str()).collect();
+    assert_eq!(mimes, [TARGET_XDS, MIME_URI_LIST]);
+    assert_eq!(calls.load(Ordering::SeqCst), 0);
 
-    // Wayland layer-shell overlays support drag_out on desktop Unix (and macOS/Windows ignore the flag).
-    assert_eq!(supported_overlay_backing(true, false, false), expected);
+    // Resolving the Wayland lazy offer invokes the writer once and produces a valid file:// URI.
+    let resolved = wl[0].to_payload().resolve().expect("uri-list bytes");
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    let resolved_again = wl[0].to_payload().resolve().expect("cached uri-list bytes");
+    assert_eq!(resolved, resolved_again);
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    let parsed = crate::clipboard::uri_list::parse(&resolved);
+    assert_eq!(parsed.len(), 1);
+    assert_eq!(parsed[0].file_name().unwrap(), "invoice.pdf");
+    assert_eq!(std::fs::read(&parsed[0]).unwrap(), b"%PDF");
+    if let Some(parent) = parsed[0].parent() {
+        std::fs::remove_dir_all(parent).ok();
+    }
 
-    // Window-backed X11 overlays require the x11 feature on desktop Unix.
-    let expected_window = cfg!(any(target_os = "macos", target_os = "windows"))
-        || (cfg!(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))
-            && cfg!(x11));
-    assert_eq!(supported_overlay_backing(false, false, false), expected_window);
+    // Multi-file promise drags omit XDS and offer lazy text/uri-list only.
+    let multi = DragItem::new()
+        .promise_bytes("a.txt", || Ok(b"a".to_vec()))
+        .promise_bytes("b.txt", || Ok(b"b".to_vec()));
+    let x11_multi_offers = x11_offers_from_item(&multi);
+    let x11_multi: Vec<&str> = x11_multi_offers.iter().map(|o| o.mime.as_str()).collect();
+    assert_eq!(x11_multi, [MIME_URI_LIST]);
+
+    // Explicit custom text/uri-list takes precedence over the built-in lazy offer.
+    let overridden = DragItem::new()
+        .data(MIME_URI_LIST, "sftp://host/file.pdf\r\n")
+        .promise_bytes("file.pdf", || Ok(b"x".to_vec()));
+    let wl_over = offers_from_item(&overridden);
+    assert_eq!(wl_over.len(), 1);
+    assert!(wl_over[0].lazy.is_none());
+    assert_eq!(wl_over[0].bytes.as_ref(), b"sftp://host/file.pdf\r\n");
+
+    // XDS destination URI validation.
+    assert_eq!(
+        parse_xds_destination(b"file:///tmp/out%20file.pdf"),
+        Some(PathBuf::from("/tmp/out file.pdf")),
+    );
+    assert_eq!(
+        parse_xds_destination(b"file://localhost/tmp/report.pdf\r\n"),
+        Some(PathBuf::from("/tmp/report.pdf")),
+    );
+    for bad in [
+        b"".as_slice(),
+        b"file:///tmp/dir/",
+        b"file://other-host/tmp/report.pdf",
+        b"file:///tmp/../etc/passwd",
+        b"https://example.com/report.pdf",
+        b"file:///tmp/a.pdf\nfile:///tmp/b.pdf",
+        b"file:///tmp/a.pdf?query=1",
+        b"file:///tmp/a\0b.pdf",
+    ] {
+        assert_eq!(parse_xds_destination(bad), None, "expected None for {:?}", String::from_utf8_lossy(bad));
+    }
 }
