@@ -15,7 +15,8 @@ mod tests;
 /// element shader (distinct from `0.0` plain layers and `1.0` `El::cache` layers).
 pub(crate) const LAYER_SHADER_PARAM: f32 = 2.0;
 
-/// Maximum number of compiled element-shader pipelines retained in the per-renderer LRU cache.
+/// Maximum number of compiled element-shader pipelines retained in the per-device and
+/// per-renderer LRU caches.
 pub(crate) const MAX_SHADER_PIPELINES: usize = 64;
 
 /// WGSL prelude prepended before every caller-supplied element fragment shader.
@@ -266,6 +267,7 @@ enum CompileState {
     Checking {
         pipeline: wgpu::RenderPipeline,
         answer: super::shader_check::Answer,
+        device_cache: Option<super::pipelines::cache::WeakCache>,
     },
 }
 
@@ -287,59 +289,34 @@ pub(super) struct Cache {
 
 impl Cache {
     pub(super) fn new(device: &wgpu::Device, format: wgpu::TextureFormat) -> Self {
-        let bind_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: Some("element shader inputs"),
-            entries: &[
-                wgpu::BindGroupLayoutEntry {
-                    binding: 0,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
-                    ty: wgpu::BindingType::Texture {
-                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
-                        view_dimension: wgpu::TextureViewDimension::D2,
-                        multisampled: false,
-                    },
-                    count: None,
-                },
-                wgpu::BindGroupLayoutEntry {
-                    binding: 1,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
-                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
-                    count: None,
-                },
-                wgpu::BindGroupLayoutEntry {
-                    binding: 2,
-                    visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
-                    ty: wgpu::BindingType::Buffer {
-                        ty: wgpu::BufferBindingType::Uniform,
-                        has_dynamic_offset: false,
-                        min_binding_size: NonZeroU64::new(size_of::<UniformBlock>() as u64),
-                    },
-                    count: None,
-                },
-            ],
-        });
-        let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-            label: Some("element shader"),
-            bind_group_layouts: &[Some(&bind_layout)],
-            immediate_size: 0,
-        });
-        let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
-            label: Some("element shader sampler"),
-            mag_filter: wgpu::FilterMode::Linear,
-            min_filter: wgpu::FilterMode::Linear,
-            address_mode_u: wgpu::AddressMode::ClampToEdge,
-            address_mode_v: wgpu::AddressMode::ClampToEdge,
-            address_mode_w: wgpu::AddressMode::ClampToEdge,
-            ..Default::default()
-        });
+        let device_cache = super::pipelines::cache::for_device(device);
+        let base = device_cache
+            .as_ref()
+            .and_then(|c| c.get_element_shader_base())
+            .unwrap_or_else(|| {
+                let base = build_base(device);
+                if let Some(c) = &device_cache {
+                    c.put_element_shader_base(base.clone());
+                }
+                base
+            });
         Self {
             format,
-            bind_layout,
-            pipeline_layout,
-            sampler,
+            bind_layout: base.bind_layout,
+            pipeline_layout: base.pipeline_layout,
+            sampler: base.sampler,
             entries: Vec::new(),
             stamp: 0,
         }
+    }
+
+    fn insert_local(&mut self, hash: u64, stamp: u64, state: CompileState) {
+        if self.entries.len() >= MAX_SHADER_PIPELINES
+            && let Some((oldest, _)) = self.entries.iter().enumerate().min_by_key(|(_, e)| e.last_used)
+        {
+            self.entries.swap_remove(oldest);
+        }
+        self.entries.push(CacheEntry { hash, last_used: stamp, state });
     }
 
     /// Compiles or retrieves the cached pipeline for `spec`. Returns `Some(content_hash)` when
@@ -361,12 +338,21 @@ impl Cache {
             return matches!(entry.state, CompileState::Working(_)).then_some(hash);
         }
 
-        if self.entries.len() >= MAX_SHADER_PIPELINES
-            && let Some((oldest, _)) = self.entries.iter().enumerate().min_by_key(|(_, e)| e.last_used)
+        let device_cache = super::pipelines::cache::for_device(device);
+        let key = super::pipelines::cache::ElementShaderPipelineKey {
+            content_hash: hash,
+            format: self.format,
+        };
+        if let Some(pipeline) = device_cache
+            .as_ref()
+            .and_then(|c| c.get_element_shader_pipeline(key))
         {
-            self.entries.swap_remove(oldest);
+            self.insert_local(hash, stamp, CompileState::Working(pipeline));
+            return Some(hash);
         }
 
+        #[cfg(target_arch = "wasm32")]
+        let weak_cache = device_cache.as_ref().map(super::pipelines::cache::CacheHandle::downgrade);
         let state = compile_pipeline(
             device,
             &self.pipeline_layout,
@@ -374,9 +360,18 @@ impl Cache {
             spec,
             #[cfg(target_arch = "wasm32")]
             wake,
+            #[cfg(target_arch = "wasm32")]
+            weak_cache,
         );
-        let ok = matches!(state, CompileState::Working(_));
-        self.entries.push(CacheEntry { hash, last_used: stamp, state });
+        let ok = if let CompileState::Working(ref pipeline) = state {
+            if let Some(c) = &device_cache {
+                c.put_element_shader_pipeline(key, pipeline.clone());
+            }
+            true
+        } else {
+            false
+        };
+        self.insert_local(hash, stamp, state);
         ok.then_some(hash)
     }
 
@@ -396,7 +391,16 @@ impl Cache {
                     settled = true;
                     let prev = std::mem::replace(&mut entry.state, CompileState::Broken);
                     match (prev, error) {
-                        (CompileState::Checking { pipeline, .. }, None) => {
+                        (CompileState::Checking { pipeline, device_cache, .. }, None) => {
+                            if let Some(cache) = device_cache.and_then(|w| w.upgrade()) {
+                                cache.put_element_shader_pipeline(
+                                    super::pipelines::cache::ElementShaderPipelineKey {
+                                        content_hash: entry.hash,
+                                        format: self.format,
+                                    },
+                                    pipeline.clone(),
+                                );
+                            }
                             entry.state = CompileState::Working(pipeline);
                         }
                         (_, Some(why)) => {
@@ -524,6 +528,14 @@ impl Cache {
             .iter()
             .any(|e| e.hash == hash && matches!(e.state, CompileState::Broken))
     }
+
+    #[cfg(test)]
+    pub(super) fn pipeline(&self, hash: u64) -> Option<&wgpu::RenderPipeline> {
+        self.entries.iter().find_map(|e| match &e.state {
+            CompileState::Working(p) if e.hash == hash => Some(p),
+            _ => None,
+        })
+    }
 }
 
 /// Per-target input texture and uniform buffer for an active element shader pass.
@@ -572,6 +584,55 @@ impl Scratch {
         staging.write_buffer(&self.uniforms, 0, bytemuck::bytes_of(&block));
         self.last_key = Some(key);
     }
+}
+
+fn build_base(device: &wgpu::Device) -> super::pipelines::cache::ElementShaderBase {
+    let bind_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+        label: Some("element shader inputs"),
+        entries: &[
+            wgpu::BindGroupLayoutEntry {
+                binding: 0,
+                visibility: wgpu::ShaderStages::FRAGMENT,
+                ty: wgpu::BindingType::Texture {
+                    sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                    view_dimension: wgpu::TextureViewDimension::D2,
+                    multisampled: false,
+                },
+                count: None,
+            },
+            wgpu::BindGroupLayoutEntry {
+                binding: 1,
+                visibility: wgpu::ShaderStages::FRAGMENT,
+                ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                count: None,
+            },
+            wgpu::BindGroupLayoutEntry {
+                binding: 2,
+                visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
+                ty: wgpu::BindingType::Buffer {
+                    ty: wgpu::BufferBindingType::Uniform,
+                    has_dynamic_offset: false,
+                    min_binding_size: NonZeroU64::new(size_of::<UniformBlock>() as u64),
+                },
+                count: None,
+            },
+        ],
+    });
+    let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+        label: Some("element shader"),
+        bind_group_layouts: &[Some(&bind_layout)],
+        immediate_size: 0,
+    });
+    let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+        label: Some("element shader sampler"),
+        mag_filter: wgpu::FilterMode::Linear,
+        min_filter: wgpu::FilterMode::Linear,
+        address_mode_u: wgpu::AddressMode::ClampToEdge,
+        address_mode_v: wgpu::AddressMode::ClampToEdge,
+        address_mode_w: wgpu::AddressMode::ClampToEdge,
+        ..Default::default()
+    });
+    super::pipelines::cache::ElementShaderBase { bind_layout, pipeline_layout, sampler }
 }
 
 fn build_pipeline(
@@ -624,13 +685,16 @@ fn compile_pipeline(
     format: wgpu::TextureFormat,
     spec: &ShaderSpec,
     #[cfg(target_arch = "wasm32")] wake: &super::shader_check::WakeSlot,
+    #[cfg(target_arch = "wasm32")] device_cache: Option<super::pipelines::cache::WeakCache>,
 ) -> CompileState {
     #[cfg(target_arch = "wasm32")]
     if let Some(scopes) = crate::platform::web::health::Scopes::push(device) {
         let pipeline = build_pipeline(device, pipeline_layout, format, spec);
         let answer = super::shader_check::pop_scope_answer(scopes, wake);
-        return CompileState::Checking { pipeline, answer };
+        return CompileState::Checking { pipeline, answer, device_cache };
     }
+    #[cfg(target_arch = "wasm32")]
+    drop(device_cache);
     let (pipeline, errors) = rune_gpu::health::with_error_scopes(device, || {
         build_pipeline(device, pipeline_layout, format, spec)
     });

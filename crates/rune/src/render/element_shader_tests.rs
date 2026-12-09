@@ -549,3 +549,246 @@ fn fs_main(in: RuneShaderIn) -> @location(0) vec4<f32> {
         "frame 2 shifted neighbor outside child dirty rect must update to green",
     );
 }
+
+#[cfg(feature = "test-gpu-counters")]
+fn hal_counters(device: &wgpu::Device) -> (isize, isize) {
+    let c = device.get_internal_counters().hal;
+    (c.shader_modules.read(), c.render_pipelines.read())
+}
+
+#[test]
+fn gpu_two_renderers_share_element_shader_pipeline_and_base_on_same_device() {
+    use crate::render::pipelines::cache as pipeline_cache;
+
+    let Some(gpu) = Gpu::test_headless() else { return };
+    let device_cache = pipeline_cache::for_device(&gpu.device).expect("registered device cache");
+
+    let mut r1 = Renderer::new(&gpu.device, OFFSCREEN_FORMAT);
+    let mut r2 = Renderer::new(&gpu.device, OFFSCREEN_FORMAT);
+    r1.wait_pinned();
+    r2.wait_pinned();
+
+    let t1 = Offscreen::new(&gpu.device, 64, 64);
+    let t2 = Offscreen::new(&gpu.device, 64, 64);
+
+    let make_rt = |src: String| {
+        let mut rt = Runtime::new(
+            src,
+            |src: &String, _: &mut Cx<String>| {
+                el().size(64.0, 64.0).padding(8.0).child(
+                    el().size(32.0, 32.0)
+                        .fill(srgb_color(0.2, 0.4, 0.8))
+                        .shader(ElementShader::new(src.as_str())),
+                )
+            },
+            (64.0, 64.0),
+            Env::new(true, 1.0),
+        );
+        rt.transparent = true;
+        rt.frame(0.0);
+        rt
+    };
+
+    // First renderer compiles the custom shader once and populates the per-device cache.
+    let mut rt1 = make_rt(INVERT_WGSL.to_string());
+    r1.render_runtime_to_offscreen(&gpu.device, &gpu.queue, &t1, &mut rt1);
+    assert_rgba_near(
+        pixel_at(&t1.read(&gpu.device), 64, 24, 24),
+        [204, 153, 51, 255],
+        3,
+        "first renderer inverted interior",
+    );
+    assert!(device_cache.get_element_shader_base().is_some(), "shared base layouts cached");
+    assert_eq!(device_cache.element_shader_pipeline_count(), 1);
+
+    // Pre-warm r2's non-shader layer isolation pipeline so counters isolate the El::shader pass.
+    let mut rt_plain = Runtime::new(
+        (),
+        |_, _| el().size(64.0, 64.0).padding(8.0).child(el().size(32.0, 32.0).fill(Color::WHITE).opacity(0.5)),
+        (64.0, 64.0),
+        Env::new(true, 1.0),
+    );
+    rt_plain.transparent = true;
+    rt_plain.frame(0.0);
+    r2.render_runtime_to_offscreen(&gpu.device, &gpu.queue, &t2, &mut rt_plain);
+
+    #[cfg(feature = "test-gpu-counters")]
+    let before = hal_counters(&gpu.device);
+
+    // Second renderer on the same device uses a freshly allocated ShaderSpec with identical WGSL
+    // and must hit the shared per-device cache with zero shader compilation.
+    let mut rt2 = make_rt(INVERT_WGSL.to_string());
+    r2.render_runtime_to_offscreen(&gpu.device, &gpu.queue, &t2, &mut rt2);
+
+    #[cfg(feature = "test-gpu-counters")]
+    assert_eq!(
+        hal_counters(&gpu.device),
+        before,
+        "second Renderer on the same Gpu must compile zero extra shader modules or pipelines for an already-cached El::shader",
+    );
+
+    assert_rgba_near(
+        pixel_at(&t2.read(&gpu.device), 64, 24, 24),
+        [204, 153, 51, 255],
+        3,
+        "second renderer inverted interior",
+    );
+    let hash = ShaderSpec::new(INVERT_WGSL).content_hash();
+    let c1 = r1.layers.element_shaders.as_ref().expect("r1 element shader cache");
+    let c2 = r2.layers.element_shaders.as_ref().expect("r2 element shader cache");
+    assert_eq!(c1.pipeline(hash), c2.pipeline(hash), "both renderers share one compiled pipeline");
+    assert!(c1.pipeline(hash).is_some());
+    assert_eq!(c1.bind_layout, c2.bind_layout, "renderers share bind group layout");
+    assert_eq!(c1.pipeline_layout, c2.pipeline_layout, "renderers share pipeline layout");
+    assert_eq!(c1.sampler, c2.sampler, "renderers share sampler");
+    assert_eq!(device_cache.element_shader_pipeline_count(), 1);
+}
+
+#[test]
+fn gpu_shared_element_shader_cache_keys_by_format_and_entry_point() {
+    use crate::render::pipelines::cache as pipeline_cache;
+
+    const MULTI_ENTRY_WGSL: &str = r#"
+@fragment
+fn fs_main(in: RuneShaderIn) -> @location(0) vec4<f32> {
+    return rune_sample(in.uv);
+}
+
+@fragment
+fn fs_alt(in: RuneShaderIn) -> @location(0) vec4<f32> {
+    let c = rune_sample(in.uv);
+    return vec4<f32>(c.bgr, c.a);
+}
+"#;
+
+    let Some(gpu) = Gpu::test_headless() else { return };
+    let device_cache = pipeline_cache::for_device(&gpu.device).expect("registered device cache");
+
+    let spec_main = ShaderSpec::new(MULTI_ENTRY_WGSL);
+    let spec_alt = ShaderSpec::with_entry_point(MULTI_ENTRY_WGSL, "fs_alt");
+    assert_ne!(spec_main.content_hash(), spec_alt.content_hash());
+
+    let mut c_srgb = Cache::new(&gpu.device, OFFSCREEN_FORMAT);
+    let mut c_linear = Cache::new(&gpu.device, crate::render::OFFSCREEN_FORMAT_LINEAR);
+
+    assert!(c_srgb.prepare_pipeline(&gpu.device, &spec_main).is_some());
+    assert!(c_linear.prepare_pipeline(&gpu.device, &spec_main).is_some());
+    assert!(c_srgb.prepare_pipeline(&gpu.device, &spec_alt).is_some());
+
+    let p_srgb_main = c_srgb.pipeline(spec_main.content_hash()).cloned().expect("srgb main");
+    let p_linear_main = c_linear.pipeline(spec_main.content_hash()).cloned().expect("linear main");
+    let p_srgb_alt = c_srgb.pipeline(spec_alt.content_hash()).cloned().expect("srgb alt");
+
+    assert_ne!(p_srgb_main, p_linear_main, "distinct target formats must never alias pipelines");
+    assert_ne!(p_srgb_main, p_srgb_alt, "distinct entry points must never alias pipelines");
+    assert_ne!(p_linear_main, p_srgb_alt);
+    assert_eq!(device_cache.element_shader_pipeline_count(), 3);
+
+    #[cfg(feature = "test-gpu-counters")]
+    let before = hal_counters(&gpu.device);
+    let mut c_linear_2 = Cache::new(&gpu.device, crate::render::OFFSCREEN_FORMAT_LINEAR);
+    assert!(c_linear_2.prepare_pipeline(&gpu.device, &spec_main).is_some());
+    #[cfg(feature = "test-gpu-counters")]
+    assert_eq!(hal_counters(&gpu.device), before, "matching (content_hash, format) must hit cache");
+    assert_eq!(
+        c_linear_2.pipeline(spec_main.content_hash()),
+        Some(&p_linear_main),
+        "second cache for the linear format must reuse the linear pipeline, not the srgb one",
+    );
+}
+
+#[test]
+fn gpu_shared_element_shader_cache_lru_bound_without_cache_and_eviction() {
+    use crate::render::pipelines::cache as pipeline_cache;
+    use pipeline_cache::ElementShaderPipelineKey;
+
+    let Some(gpu) = Gpu::test_headless() else { return };
+    let format = wgpu::TextureFormat::Rgba8Unorm;
+    let device_cache = pipeline_cache::for_device(&gpu.device).expect("registered device cache");
+    let invert = ShaderSpec::new(INVERT_WGSL);
+    let key_of = |spec: &ShaderSpec| ElementShaderPipelineKey {
+        content_hash: spec.content_hash(),
+        format,
+    };
+
+    // Bypassed scopes must neither read from nor populate the shared device cache.
+    let bypassed = pipeline_cache::without_cache(|| {
+        let mut c = Cache::new(&gpu.device, format);
+        assert!(c.prepare_pipeline(&gpu.device, &invert).is_some());
+        c.pipeline(invert.content_hash()).cloned().expect("bypassed pipeline")
+    });
+    assert_eq!(device_cache.element_shader_pipeline_count(), 0);
+    assert!(device_cache.get_element_shader_base().is_none());
+
+    // Real cache compiles outside bypass and populates the shared device cache.
+    let mut c1 = Cache::new(&gpu.device, format);
+    assert!(c1.prepare_pipeline(&gpu.device, &invert).is_some());
+    let real_p = c1.pipeline(invert.content_hash()).cloned().expect("real pipeline");
+    assert_ne!(real_p, bypassed, "real cache must not adopt a bypassed pipeline");
+    assert_eq!(device_cache.element_shader_pipeline_count(), 1);
+    assert!(device_cache.get_element_shader_base().is_some());
+
+    // Broken shaders stay local to the renderer cache and never pollute the shared device cache.
+    let bad = ShaderSpec::new("this is not valid wgsl !!!");
+    assert!(c1.prepare_pipeline(&gpu.device, &bad).is_none());
+    assert!(c1.is_broken(bad.content_hash()));
+    assert_eq!(device_cache.element_shader_pipeline_count(), 1);
+
+    // Fill the remaining shared capacity, refresh `invert` via a second Cache so entry 1 becomes
+    // LRU, then insert one more shader and verify `invert` survives while entry 1 is evicted.
+    let make_spec = |i: usize| {
+        ShaderSpec::new(format!(
+            "@fragment fn fs_main(in: RuneShaderIn) -> @location(0) vec4<f32> {{ let k = {i}.0 * 0.001; return rune_sample(in.uv) * (1.0 - k); }}"
+        ))
+    };
+    let cold = make_spec(1);
+    assert!(c1.prepare_pipeline(&gpu.device, &cold).is_some());
+    for i in 2..MAX_SHADER_PIPELINES {
+        let spec = make_spec(i);
+        assert!(c1.prepare_pipeline(&gpu.device, &spec).is_some());
+    }
+    assert_eq!(device_cache.element_shader_pipeline_count(), MAX_SHADER_PIPELINES);
+
+    let mut c2 = Cache::new(&gpu.device, format);
+    assert!(c2.prepare_pipeline(&gpu.device, &invert).is_some());
+    assert_eq!(c2.pipeline(invert.content_hash()), Some(&real_p));
+
+    let extra = make_spec(MAX_SHADER_PIPELINES);
+    assert!(c1.prepare_pipeline(&gpu.device, &extra).is_some());
+    assert_eq!(device_cache.element_shader_pipeline_count(), MAX_SHADER_PIPELINES);
+    assert!(
+        device_cache.get_element_shader_pipeline(key_of(&invert)).is_some(),
+        "recently accessed shader must survive LRU eviction",
+    );
+    assert!(
+        device_cache.get_element_shader_pipeline(key_of(&cold)).is_none(),
+        "least recently used shader must be evicted once capacity is exceeded",
+    );
+    assert!(device_cache.get_element_shader_pipeline(key_of(&extra)).is_some());
+
+    // Device loss immediately evicts all shared element-shader handles and rejects new inserts.
+    gpu.mark_lost();
+    assert!(pipeline_cache::for_device(&gpu.device).is_none());
+    assert_eq!(device_cache.element_shader_pipeline_count(), 0);
+    assert!(device_cache.get_element_shader_base().is_none());
+    assert_eq!(device_cache.total_entries(), 0);
+    device_cache.put_element_shader_pipeline(key_of(&invert), real_p);
+    assert_eq!(
+        device_cache.element_shader_pipeline_count(),
+        0,
+        "evicted cache must reject post-eviction element-shader inserts",
+    );
+    drop((c1, c2, device_cache, gpu));
+
+    // Dropping the last Gpu for a device releases the cache and all element-shader pipelines.
+    let Some(gpu2) = Gpu::test_headless() else { return };
+    let mut c3 = Cache::new(&gpu2.device, format);
+    assert!(c3.prepare_pipeline(&gpu2.device, &invert).is_some());
+    let weak = pipeline_cache::CacheHandle::downgrade(
+        &pipeline_cache::for_device(&gpu2.device).expect("registered device cache"),
+    );
+    assert_eq!(weak.upgrade().expect("live cache").element_shader_pipeline_count(), 1);
+    drop(c3);
+    drop(gpu2);
+    assert!(weak.upgrade().is_none(), "dropping Gpu must release its DevicePipelineCache");
+}

@@ -3,8 +3,8 @@ use std::sync::Arc;
 use bytemuck::Zeroable;
 
 use super::{
-    BoundedList, DeviceId, MAX_PIPELINES_PER_FAMILY, UberKey, for_device, is_registered,
-    windfoil_precompiled, without_cache,
+    BoundedList, BoundedLru, DeviceId, MAX_PIPELINES_PER_FAMILY, UberKey, for_device,
+    is_registered, windfoil_precompiled, without_cache,
 };
 use crate::render::{
     Blend, Gpu, Instance, KIND_BACKDROP_BLUR, KIND_RECT, LayerSpec, NO_CLIP, OFFSCREEN_FORMAT,
@@ -48,6 +48,37 @@ fn bounded_list_evicts_oldest_entries_at_capacity() {
     for kept in 4..(MAX_PIPELINES_PER_FAMILY + 4) {
         assert_eq!(list.get(&kept), Some(kept * 10));
     }
+}
+
+#[test]
+fn bounded_lru_refreshes_recency_and_evicts_least_recently_used() {
+    let mut lru = BoundedLru::<usize, usize, 3>::default();
+    assert_eq!(lru.insert(0, 0), None);
+    assert_eq!(lru.insert(1, 10), None);
+    assert_eq!(lru.insert(2, 20), None);
+    assert_eq!(lru.len(), 3);
+
+    // Accessing key 0 makes it MRU, so key 1 becomes the LRU victim.
+    assert_eq!(lru.get(&0), Some(0));
+    assert_eq!(lru.insert(3, 30), Some(10));
+    assert_eq!(lru.len(), 3);
+    assert_eq!(lru.get(&1), None, "least recently used key 1 must be evicted");
+    assert_eq!(lru.get(&0), Some(0));
+    assert_eq!(lru.get(&2), Some(20));
+    assert_eq!(lru.get(&3), Some(30));
+
+    // Overwriting an existing key returns its previous value and promotes it to MRU.
+    assert_eq!(lru.insert(0, 100), Some(0));
+    assert_eq!(lru.insert(4, 40), Some(20));
+    assert_eq!(lru.get(&2), None, "key 2 should be evicted after key 0 was refreshed");
+    assert_eq!(lru.get(&0), Some(100));
+    assert_eq!(lru.get(&3), Some(30));
+    assert_eq!(lru.get(&4), Some(40));
+
+    // Zero-capacity LRU rejects inserts cleanly without panicking.
+    let mut empty = BoundedLru::<usize, usize, 0>::default();
+    assert_eq!(empty.insert(7, 70), Some(70));
+    assert_eq!(empty.len(), 0);
 }
 
 #[test]

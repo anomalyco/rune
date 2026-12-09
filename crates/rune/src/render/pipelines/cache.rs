@@ -28,7 +28,7 @@ use std::{
     rc::{Rc, Weak},
 };
 
-use super::super::{Blend, dxbc, layer_blur, variant};
+use super::super::{Blend, dxbc, element_shader::MAX_SHADER_PIPELINES, layer_blur, variant};
 
 /// Upper bound on format-keyed pipeline entries retained per built-in pipeline family on a single
 /// device. Real apps use 1-4 surface/layer formats; this bounds cache growth if exotic formats
@@ -286,6 +286,66 @@ pub(crate) struct SurfaceAlphaBase {
     pub shaders: Option<dxbc::Shaders>,
 }
 
+/// Key for a cached custom `El::shader` `RenderPipeline` (`ShaderSpec::content_hash`, target
+/// `TextureFormat`).
+///
+/// All other pipeline descriptor fields (`ElementShaderBase` layouts, `rune_vs_main` vertex entry,
+/// default primitive/multisample state, `blend: None`, `ColorWrites::ALL`, `depth_stencil: None`)
+/// are invariant across custom element shaders; the fragment entry point is hashed into
+/// `content_hash`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) struct ElementShaderPipelineKey {
+    pub content_hash: u64,
+    pub format: wgpu::TextureFormat,
+}
+
+/// Immutable bind-group layout, pipeline layout, and sampler for custom `El::shader` passes.
+#[derive(Clone)]
+pub(crate) struct ElementShaderBase {
+    pub bind_layout: wgpu::BindGroupLayout,
+    pub pipeline_layout: wgpu::PipelineLayout,
+    pub sampler: wgpu::Sampler,
+}
+
+/// Bounded LRU key-value list (front = least recently used, back = most recently used) with zero
+/// heap allocation until first insert.
+struct BoundedLru<K, V, const CAP: usize> {
+    entries: Vec<(K, V)>,
+}
+
+impl<K, V, const CAP: usize> Default for BoundedLru<K, V, CAP> {
+    fn default() -> Self { Self { entries: Vec::new() } }
+}
+
+impl<K: PartialEq, V: Clone, const CAP: usize> BoundedLru<K, V, CAP> {
+    fn get(&mut self, key: &K) -> Option<V> {
+        let pos = self.entries.iter().position(|(k, _)| k == key)?;
+        if pos + 1 < self.entries.len() {
+            self.entries[pos..].rotate_left(1);
+        }
+        Some(self.entries.last()?.1.clone())
+    }
+
+    fn insert(&mut self, key: K, value: V) -> Option<V> {
+        if CAP == 0 {
+            return Some(value);
+        }
+        if let Some(pos) = self.entries.iter().position(|(k, _)| *k == key) {
+            let old = std::mem::replace(&mut self.entries[pos].1, value);
+            if pos + 1 < self.entries.len() {
+                self.entries[pos..].rotate_left(1);
+            }
+            return Some(old);
+        }
+        let evicted = (self.entries.len() >= CAP).then(|| self.entries.remove(0).1);
+        self.entries.push((key, value));
+        evicted
+    }
+
+    #[cfg(test)]
+    fn len(&self) -> usize { self.entries.len() }
+}
+
 /// Bounded FIFO key-value list with zero heap allocation until first insert.
 struct BoundedList<K, V> {
     entries: Vec<(K, V)>,
@@ -338,6 +398,8 @@ struct Store {
     damage_clear: BoundedList<wgpu::TextureFormat, wgpu::RenderPipeline>,
     surface_alpha_base: BoundedList<bool, SurfaceAlphaBase>,
     surface_alpha: BoundedList<(wgpu::TextureFormat, bool), wgpu::RenderPipeline>,
+    element_shader_base: Option<ElementShaderBase>,
+    element_shader_pipelines: BoundedLru<ElementShaderPipelineKey, wgpu::RenderPipeline, MAX_SHADER_PIPELINES>,
     #[cfg(any(target_os = "android", target_os = "linux"))]
     disk_cache: Option<super::vulkan_cache::DeviceDiskCache>,
 }
@@ -402,7 +464,7 @@ macro_rules! cached_pipelines {
                     $(#[$one_meta])*
                     let n = n + usize::from(self.$single.is_some());
                 )*
-                n
+                n + self.element_shader_pipelines.len()
             }
         }
     };
@@ -433,6 +495,7 @@ cached_pipelines! {
     backdrop_blit_base: get_backdrop_blit_base / put_backdrop_blit_base -> BackdropBlitBase;
     damage_blit_base: get_damage_blit_base / put_damage_blit_base -> DamageBlitBase;
     damage_clear_base: get_damage_clear_base / put_damage_clear_base -> DamageClearBase;
+    element_shader_base: get_element_shader_base / put_element_shader_base -> ElementShaderBase;
 }
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) type CacheHandle = Arc<DevicePipelineCache>;
@@ -554,6 +617,29 @@ impl DevicePipelineCache {
         drop(dropped);
     }
 
+    /// Retrieves a validated custom `El::shader` pipeline from the per-device LRU cache,
+    /// refreshing its recency.
+    pub(crate) fn get_element_shader_pipeline(
+        &self,
+        key: ElementShaderPipelineKey,
+    ) -> Option<wgpu::RenderPipeline> {
+        self.write(|s| s.element_shader_pipelines.get(&key)).flatten()
+    }
+
+    /// Inserts a validated custom `El::shader` pipeline into the per-device LRU cache, dropping
+    /// any displaced, evicted, or post-eviction handle outside `store`'s lock.
+    pub(crate) fn put_element_shader_pipeline(
+        &self,
+        key: ElementShaderPipelineKey,
+        value: wgpu::RenderPipeline,
+    ) {
+        let mut value = Some(value);
+        let displaced = self.write(|s| {
+            s.element_shader_pipelines.insert(key, value.take().expect("value taken once"))
+        });
+        drop((displaced, value));
+    }
+
     /// Refills the cached uber shader on an existing `CachedUber` entry, dropping any displaced
     /// or uninserted handle outside `store`'s lock.
     pub(crate) fn set_uber_shader(&self, key: UberKey, shader: dxbc::Shaders) {
@@ -618,6 +704,14 @@ impl DevicePipelineCache {
         { self.store.lock().unwrap_or_else(|e| e.into_inner()).uber_pipelines.len() }
         #[cfg(target_arch = "wasm32")]
         { self.store.borrow().uber_pipelines.len() }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn element_shader_pipeline_count(&self) -> usize {
+        #[cfg(not(target_arch = "wasm32"))]
+        { self.store.lock().unwrap_or_else(|e| e.into_inner()).element_shader_pipelines.len() }
+        #[cfg(target_arch = "wasm32")]
+        { self.store.borrow().element_shader_pipelines.len() }
     }
 }
 
