@@ -1,0 +1,1 @@
+- `rune-kit`: make Markdown streaming reference-definition pre-screening, newline tracking, and cache-key hashing `O(delta)` per append via a zero-allocation resumable `ScanState` (handling inline code spans, non-definition log lines, and `DeepTail` streaming) plus incremental `DefaultHasher` prefix extension (Refs #4900).
