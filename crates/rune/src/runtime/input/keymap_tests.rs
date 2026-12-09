@@ -118,7 +118,7 @@ fn single_two_and_three_stroke_chords_and_comma_syntax() {
 
     let km = Keymap::new()
         .bind_action_when::<SaveDoc>("ctrl+s", "Editor")
-        .bind_when("Ctrl+K, Ctrl+S", "Editor", "editor.save_all")
+        .bind_when("Ctrl+K Ctrl+S", "Editor", "editor.save_all")
         .bind_action_when::<CommentLine>("g c c", "Editor")
         .chord_timeout(Duration::from_millis(500));
 
@@ -131,7 +131,7 @@ fn single_two_and_three_stroke_chords_and_comma_syntax() {
     assert_eq!(rt.state.fired, vec!["save"]);
     assert!(rt.pending_key_sequence().is_none());
 
-    // 2-stroke chord (comma syntax).
+    // 2-stroke chord (case-insensitive space syntax).
     rt.key(ctrl('k'));
     rt.frame(0.0);
     assert_eq!(rt.state.fired, vec!["save"]);

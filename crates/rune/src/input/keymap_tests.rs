@@ -53,10 +53,11 @@ fn empty_scope() -> PendingScope {
 #[test]
 fn key_sequence_parses_space_comma_plus_and_three_strokes() {
     let space = KeySequence::parse("ctrl+k ctrl+s").unwrap();
-    let comma = KeySequence::parse("Ctrl+K, Ctrl+S").unwrap();
+    let mixed_case = KeySequence::parse("Ctrl+K Ctrl+S").unwrap();
     let spaced_plus = KeySequence::parse("ctrl + k ctrl + s").unwrap();
-    assert_eq!(space, comma);
+    assert_eq!(space, mixed_case);
     assert_eq!(space, spaced_plus);
+    assert!(KeySequence::parse("Ctrl+K, Ctrl+S").is_err());
     assert_eq!(space.len(), 2);
     assert!(!space.is_empty());
     assert_eq!(space.to_string(), "ctrl+k ctrl+s");
@@ -67,8 +68,9 @@ fn key_sequence_parses_space_comma_plus_and_three_strokes() {
     assert_eq!(three.len(), 3);
     assert_eq!(three.to_string(), "g c c");
 
-    let three_comma = KeySequence::parse("ctrl+k, ctrl+w, ctrl+s").unwrap();
-    assert_eq!(three_comma.len(), 3);
+    let three_ctrl = KeySequence::parse("ctrl+k ctrl+w ctrl+s").unwrap();
+    assert_eq!(three_ctrl.len(), 3);
+    assert!(KeySequence::parse("ctrl+k, ctrl+w, ctrl+s").is_err());
 
     let plus = KeySequence::parse("mod++ s").unwrap();
     assert_eq!(plus.len(), 2);
