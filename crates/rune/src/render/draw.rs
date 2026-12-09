@@ -116,6 +116,7 @@ impl Renderer {
         }
         self.set_fade_stops(scaled.fade_stops);
         self.set_element_shaders(&scaled.element_shaders);
+        self.set_layer_masks(&scaled.layer_masks);
         self.prepare(device, queue, atlas, &scaled.instances, scaled.size);
         if scaled.grayscale_text {
             self.lcd_frame = false;
@@ -148,6 +149,7 @@ impl Renderer {
         let prev_srgb = self.srgb_blend;
         let prev_fade_stops = self.fade_stops;
         let prev_shaders = std::mem::take(&mut self.layers.pending_shaders);
+        let prev_masks = std::mem::take(&mut self.layers.pending_masks);
         let prev_springs = self.springs.take();
         let prev_spring_instances = self.spring_instances;
         let prev_lcd = self.lcd_frame;
@@ -155,6 +157,7 @@ impl Renderer {
         self.set_srgb_blend(scaled.srgb_blend);
         self.set_fade_stops(scaled.fade_stops);
         self.set_element_shaders(&scaled.element_shaders);
+        self.set_layer_masks(&scaled.layer_masks);
         self.uploads.forget_instances();
         self.upload_images(device, queue, images);
         if !scaled.surfaces.is_empty() || self.surfaces.is_some() {
@@ -175,6 +178,7 @@ impl Renderer {
         self.set_srgb_blend(prev_srgb);
         self.set_fade_stops(prev_fade_stops);
         self.layers.pending_shaders = prev_shaders;
+        self.layers.pending_masks = prev_masks;
         self.springs = prev_springs;
         self.spring_instances = prev_spring_instances;
         self.lcd_frame = prev_lcd;

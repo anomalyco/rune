@@ -27,6 +27,7 @@ pub(crate) struct PaintCarry<'a> {
     web_images_len: usize,
     native_views_len: usize,
     element_shaders_len: usize,
+    layer_masks_len: usize,
     shader_clocks_active: bool,
     icon_aprons_len: usize,
     scale_frame: Option<AnotherFrame>,
@@ -87,6 +88,7 @@ impl Drop for PaintCarry<'_> {
         // and no offscreen icon or scale settle keeps a wake or an apron.
         if !self.keep_live_instances {
             paint.element_shaders.truncate(self.element_shaders_len);
+            paint.layer_masks.truncate(self.layer_masks_len);
             paint.shader_clocks_active = self.shader_clocks_active;
             paint.icon_aprons.truncate(self.icon_aprons_len);
             paint.scale_frame = self.scale_frame;
@@ -129,6 +131,7 @@ impl RuntimeCore {
             web_images_len: self.paint.web_images.len(),
             native_views_len: self.paint.native_views.len(),
             element_shaders_len: self.paint.element_shaders.len(),
+            layer_masks_len: self.paint.layer_masks.len(),
             shader_clocks_active: self.paint.shader_clocks_active,
             icon_aprons_len: self.paint.icon_aprons.len(),
             scale_frame: self.paint.scale_frame,

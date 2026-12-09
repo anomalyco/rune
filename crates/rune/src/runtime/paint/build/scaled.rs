@@ -61,6 +61,8 @@ pub struct ScaledPaint {
     pub grayscale_text: bool,
     /// Element shader draws attached to `El::shader` layers inside [`Self::instances`].
     pub(crate) element_shaders: Vec<crate::render::ElementShaderDraw>,
+    /// Linear-gradient alpha masks attached to `El::mask_linear` layers inside [`Self::instances`].
+    pub(crate) layer_masks: Vec<crate::render::LayerMaskDraw>,
 }
 
 impl ScaledPaint {
@@ -293,6 +295,7 @@ impl RuntimeCore {
                 fade_stops: self.fade_stops(),
                 grayscale_text: true,
                 element_shaders: self.paint.element_shaders.clone(),
+                layer_masks: self.paint.layer_masks.clone(),
             });
         }
 
@@ -312,6 +315,7 @@ impl RuntimeCore {
                 fade_stops: self.fade_stops(),
                 grayscale_text: true,
                 element_shaders: Vec::new(),
+                layer_masks: Vec::new(),
             });
         }
 
@@ -358,12 +362,14 @@ impl RuntimeCore {
         };
 
         let mut guard = ScaledGuard::enter(self, order);
-        let (walk_res, element_shaders) = RuntimeCore::with_passive_shape_mode_in(&mut *guard, |rt| rt, off_mode, |rt| {
+        let (walk_res, element_shaders, mut layer_masks) = RuntimeCore::with_passive_shape_mode_in(&mut *guard, |rt| rt, off_mode, |rt| {
             let shader_base = rt.paint.element_shaders.len();
+            let mask_base = rt.paint.layer_masks.len();
             let mut carry = rt.carry_paint(false);
             let res = carry.paint_scaled_nodes(order, scale, ratio, scope);
             let shaders = carry.paint.element_shaders[shader_base..].to_vec();
-            (res, shaders)
+            let masks = carry.paint.layer_masks[mask_base..].to_vec();
+            (res, shaders, masks)
         });
         let (mut instances, marks, mut surfaces) = guard.take_outputs();
         drop(guard);
@@ -381,6 +387,12 @@ impl RuntimeCore {
                 if surf.clip[2].is_finite() { surf.clip[2] -= origin_px[0]; }
                 if surf.clip[3].is_finite() { surf.clip[3] -= origin_px[1]; }
             }
+            for mask in &mut layer_masks {
+                mask.translate(-origin_px[0], -origin_px[1]);
+                if let Some(inst) = instances.get_mut(mask.layer_instance as usize) {
+                    inst.uv = crate::render::pack_u64_f32(mask.state_hash);
+                }
+            }
         }
 
         Ok(ScaledPaint {
@@ -393,6 +405,7 @@ impl RuntimeCore {
             fade_stops,
             grayscale_text: true,
             element_shaders,
+            layer_masks,
         })
     }
 

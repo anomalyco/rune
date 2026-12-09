@@ -287,6 +287,7 @@ impl<'a> Scene<'a> {
             let why = match i.kind() {
                 Some(Kind::Layer) if i.params[2] != 0.0 => NeedsGpu::LayerBlur,
                 Some(Kind::Layer) if i.params[3] == super::LAYER_SHADER_PARAM => NeedsGpu::ElementShader,
+                Some(Kind::Layer) if i.params[3] == super::LAYER_MASK_PARAM => NeedsGpu::LayerMask,
                 // A general affine or non-quarter turn needs the GPU's resampling.
                 Some(Kind::Layer) if i.is_affine_layer() || (i.border[1] != 0.0 && bin::quarter(i).is_none()) => NeedsGpu::TurnedLayer,
                 Some(Kind::Layer) => { depth += 1; return None; }
@@ -349,6 +350,8 @@ pub enum NeedsGpu {
     LayerBlur,
     /// A layer shaded with a custom WGSL fragment shader (`El::shader`).
     ElementShader,
+    /// A layer masked by a linear alpha gradient (`El::mask_linear`).
+    LayerMask,
     /// A layer turned as a whole (`Instance::turned`) by anything but a multiple of 90°, or a
     /// turned layer that is cached or plus-lighter.
     TurnedLayer,
@@ -374,6 +377,7 @@ impl NeedsGpu {
             Self::SlugText => "SlugText",
             Self::LayerBlur => "LayerBlur",
             Self::ElementShader => "ElementShader",
+            Self::LayerMask => "LayerMask",
             Self::TurnedLayer => "TurnedLayer",
             Self::BackdropBlur => "BackdropBlur",
             Self::Effect => "Effect",
@@ -408,6 +412,7 @@ impl NeedsGpu {
                 | Self::NativeSurface
                 | Self::LayerBlur
                 | Self::ElementShader
+                | Self::LayerMask
                 | Self::TurnedLayer
                 | Self::BackdropBlur
                 | Self::Effect

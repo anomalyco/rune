@@ -140,7 +140,7 @@ pub use tx::{PressActivation, ScrollGlide, Shell, Tx, WakeKey};
 pub use tx::{FocusKind, FocusRequest, KeyedWakeKind, KeyedWakeRequest, Requested, RevealRequest};
 pub(crate) use visual::{PaintContain, PassiveShapeMode, ShapeBuilder, SubtreeTransform, VisualFlags};
 pub use visual::{Visual, VisualCold};
-pub(crate) use visuals::{GradientGeometry, RadialGradient, ScreenUnitOverride};
+pub(crate) use visuals::{GradientGeometry, LinearMask, MAX_GRADIENT_STOPS, RadialGradient, ScreenUnitOverride};
 pub use visuals::{Outline, RadialRadius, ScaleMode, ScreenScale, Shadow};
 
 /// Transparent glyph-less text layer backed by app-placed character boxes

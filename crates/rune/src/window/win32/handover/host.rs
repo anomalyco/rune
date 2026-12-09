@@ -300,6 +300,7 @@ impl Host {
             let rt = self.app.rt_mut();
             renderer.set_fade_stops(rt.fade_stops());
             renderer.set_element_shaders(rt.element_shaders());
+            renderer.set_layer_masks(rt.layer_masks());
             renderer.prepare_ui(&gpu.device, &gpu.queue, &mut rt.text.atlas, &rt.instances, size);
             renderer.draw(&mut enc, &view, rt.clear_color());
         }

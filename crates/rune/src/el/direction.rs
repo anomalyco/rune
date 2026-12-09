@@ -202,6 +202,7 @@ pub(crate) fn mirror_visual(vis: &mut Visual) {
     let Some(cold) = vis.cold.get() else { return };
     let turns = cold.mirror_rtl && (cold.rotate != 0.0 || cold.icon_turn != 0.0);
     let flips = turns || cold.border_sides.is_some() || cold.clip.is_some() || cold.clip_corners.is_some()
+        || cold.mask.is_some()
         || cold.radial.as_ref().is_some_and(|r| matches!(r.geometry, GradientGeometry::Linear { .. }));
     if !flips {
         return;
@@ -217,6 +218,9 @@ pub(crate) fn mirror_visual(vis: &mut Visual) {
     {
         // CSS angles run clockwise from up: a left-to-right ramp runs right to left.
         *angle = -*angle;
+    }
+    if let Some(mask) = &mut cold.mask && mask.angle != 0.0 {
+        mask.angle = -mask.angle;
     }
     if let Some([t, r, b, l]) = cold.border_sides {
         cold.border_sides = Some([t, l, b, r]);

@@ -142,7 +142,7 @@ pub(super) fn note_painted(rt: &mut RuntimeCore, i: usize, info: ShiftNode) {
         && !n.collapsing()
         && n.vis.clip.is_none_or(|f| f == [0.0; 4])
         && !(info.hover_owner && info.effective_opacity <= 0.001)
-        && n.vis.cold.get().is_none_or(|c| c.paint_contain.is_none())
+        && n.vis.cold.get().is_none_or(|c| c.paint_contain.is_none() && c.mask.is_none())
         && !(n.virtual_list() && rt.paint.row_dy[i] != 0.0)
         && { let c = rt.paint.inh_cold_of(&rt.paint.inh_scratch[i]); c.scroll_dy_err == 0.0 && c.scroll_rigid_err == 0.0 && c.snap_phase_err == 0.0 };
 

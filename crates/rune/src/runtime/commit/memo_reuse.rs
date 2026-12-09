@@ -4,7 +4,8 @@
 use super::*;
 
 mod same;
-pub(in crate::runtime) use same::{same_root_el, same_visual};
+pub(in crate::runtime) use same::same_root_el;
+pub(crate) use same::same_visual;
 
 #[derive(Clone, Copy, PartialEq)]
 pub(crate) struct InheritedFlatten {
