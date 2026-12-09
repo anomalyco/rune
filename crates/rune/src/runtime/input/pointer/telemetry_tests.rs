@@ -1,6 +1,8 @@
 use std::cell::Cell;
+use std::f32::consts::{FRAC_PI_3, FRAC_PI_4};
 use std::mem::size_of;
 use std::rc::Rc;
+use std::time::Duration;
 
 use crate::el::PointerTelemetry;
 use crate::{
@@ -314,5 +316,242 @@ fn winit_force_conversion_sanitizes_normalized_and_calibrated() {
             altitude_angle: None,
         })),
         None
+    );
+}
+
+#[test]
+fn stationary_stylus_telemetry_updates_deliver_during_active_long_press_drag() {
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    struct Sample {
+        phase: Phase,
+        dx: f32,
+        dy: f32,
+        kind: PointerKind,
+        id: u64,
+        metrics: Option<PointerMetrics>,
+        touch: bool,
+    }
+    #[derive(Default)]
+    struct S {
+        long_press: Vec<PointerEvent>,
+        drags: Vec<Sample>,
+    }
+    fn view(_: &S, _: &mut Cx<S>) -> El {
+        el().key("pad")
+            .size(120.0, 120.0)
+            .long_press_delay(Duration::from_millis(250))
+            .on_long_press(|s: &mut S, ev: PointerEvent, _| s.long_press.push(ev))
+            .on_long_press_drag(|s: &mut S, d: &mut Drag, _| {
+                s.drags.push(Sample {
+                    phase: d.phase,
+                    dx: d.dx,
+                    dy: d.dy,
+                    kind: d.pointer_kind(),
+                    id: d.pointer_id(),
+                    metrics: d.metrics(),
+                    touch: d.touch(),
+                });
+            })
+    }
+
+    let mut rt = Runtime::new(S::default(), view, (120.0, 120.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+
+    let m0 = PointerMetrics::new()
+        .with_pressure(0.25)
+        .with_tilt(10.0, -5.0)
+        .with_twist(15.0)
+        .with_contact_size(2.0, 2.0);
+    let m1 = m0.with_pressure(0.8);
+    let (alt_tx, alt_ty) = crate::el::altitude_azimuth_to_tilt(FRAC_PI_3, FRAC_PI_4);
+    let m2 = m1.with_tilt(alt_tx, alt_ty);
+    let m3 = m2.with_twist(120.0);
+    let m4 = m3.with_contact_size(4.5, 3.0).with_tangential_pressure(0.35).with_barrel(true);
+    let m_up = m4.with_pressure(0.0);
+
+    // 1. Stylus hold fires on_long_press and Phase::Down carrying initial pen telemetry.
+    rt.pointer_down_with(50.0, 50.0, PointerKind::Pen, 7, Some(m0));
+    rt.frame(0.25);
+    assert_eq!(rt.state.long_press.len(), 1);
+    assert_eq!(
+        (
+            rt.state.long_press[0].pointer_kind(),
+            rt.state.long_press[0].pointer_id(),
+            rt.state.long_press[0].metrics(),
+            rt.state.long_press[0].touch(),
+        ),
+        (PointerKind::Pen, 7, Some(m0), false)
+    );
+    assert_eq!(rt.state.drags.len(), 1);
+    assert_eq!(
+        rt.state.drags[0],
+        Sample { phase: Phase::Down, dx: 0.0, dy: 0.0, kind: PointerKind::Pen, id: 7, metrics: Some(m0), touch: false }
+    );
+
+    // 2. Identical stationary pen moves right after Phase::Down stay deduplicated.
+    let dup_down = rt.with_scoped_driver(|core, app| {
+        core.with_pointer_telemetry(PointerTelemetry::pen(7, Some(m0)), |rt| {
+            rt.observe_pointer(app, 50.0, 50.0)
+        })
+    });
+    assert!(!dup_down, "identical stationary pen sample after Down must stay quiet");
+    rt.pointer_move_with(50.0, 50.0, PointerKind::Pen, 7, Some(m0));
+    rt.frame(0.0);
+    assert_eq!(rt.state.drags.len(), 1, "direct duplicate pen move must not emit Move");
+
+    // 3. Stationary pressure ramp wakes observe_pointer and delivers Phase::Move; duplicate stays quiet.
+    let pressure_changed = rt.with_scoped_driver(|core, app| {
+        core.with_pointer_telemetry(PointerTelemetry::pen(7, Some(m1)), |rt| {
+            rt.observe_pointer(app, 50.0, 50.0)
+        })
+    });
+    assert!(pressure_changed, "stationary pressure ramp must wake observe_pointer");
+    let dup_pressure = rt.with_scoped_driver(|core, app| {
+        core.with_pointer_telemetry(PointerTelemetry::pen(7, Some(m1)), |rt| {
+            rt.observe_pointer(app, 50.0, 50.0)
+        })
+    });
+    assert!(!dup_pressure, "identical stationary pressure sample must stay quiet");
+
+    // 4. Stationary altitude/azimuth-derived tilt change wakes observe_pointer.
+    let tilt_changed = rt.with_scoped_driver(|core, app| {
+        core.with_pointer_telemetry(PointerTelemetry::pen(7, Some(m2)), |rt| {
+            rt.observe_pointer(app, 50.0, 50.0)
+        })
+    });
+    assert!(tilt_changed, "stationary tilt change must wake observe_pointer");
+
+    // 5. Stationary barrel twist change via direct pointer_move_with delivers; duplicate is deduplicated.
+    rt.pointer_move_with(50.0, 50.0, PointerKind::Pen, 7, Some(m3));
+    rt.pointer_move_with(50.0, 50.0, PointerKind::Pen, 7, Some(m3));
+
+    // 6. Stationary contact size / tangential pressure / barrel change delivers.
+    let contact_changed = rt.with_scoped_driver(|core, app| {
+        core.with_pointer_telemetry(PointerTelemetry::pen(7, Some(m4)), |rt| {
+            rt.observe_pointer(app, 50.0, 50.0)
+        })
+    });
+    assert!(contact_changed, "stationary contact/barrel update must wake observe_pointer");
+
+    // 7. Stray unrelated stylus ID at the same point does not emit a spurious Move for pen 7.
+    let stray = PointerMetrics::new().with_pressure(0.99);
+    rt.pointer_move_with(50.0, 50.0, PointerKind::Pen, 99, Some(stray));
+
+    // 8. Release preserves release metrics on Phase::Up.
+    rt.pointer_up_with(50.0, 50.0, PointerKind::Pen, 7, Some(m_up));
+    rt.frame(0.0);
+
+    assert_eq!(
+        rt.state.drags,
+        vec![
+            Sample { phase: Phase::Down, dx: 0.0, dy: 0.0, kind: PointerKind::Pen, id: 7, metrics: Some(m0), touch: false },
+            Sample { phase: Phase::Move, dx: 0.0, dy: 0.0, kind: PointerKind::Pen, id: 7, metrics: Some(m1), touch: false },
+            Sample { phase: Phase::Move, dx: 0.0, dy: 0.0, kind: PointerKind::Pen, id: 7, metrics: Some(m2), touch: false },
+            Sample { phase: Phase::Move, dx: 0.0, dy: 0.0, kind: PointerKind::Pen, id: 7, metrics: Some(m3), touch: false },
+            Sample { phase: Phase::Move, dx: 0.0, dy: 0.0, kind: PointerKind::Pen, id: 7, metrics: Some(m4), touch: false },
+            Sample { phase: Phase::Up, dx: 0.0, dy: 0.0, kind: PointerKind::Pen, id: 7, metrics: Some(m_up), touch: false },
+        ]
+    );
+}
+
+#[test]
+fn stationary_mouse_and_touch_long_press_drag_deduplicate_and_preserve_escape_telemetry() {
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    struct Sample {
+        phase: Phase,
+        dx: f32,
+        dy: f32,
+        kind: PointerKind,
+        id: u64,
+        metrics: Option<PointerMetrics>,
+        touch: bool,
+        cancelled: bool,
+        escaped: bool,
+    }
+    #[derive(Default)]
+    struct S {
+        drags: Vec<Sample>,
+    }
+    fn view(_: &S, _: &mut Cx<S>) -> El {
+        el().key("pad")
+            .size(120.0, 120.0)
+            .long_press_delay(Duration::from_millis(250))
+            .on_long_press_drag(|s: &mut S, d: &mut Drag, _| {
+                s.drags.push(Sample {
+                    phase: d.phase,
+                    dx: d.dx,
+                    dy: d.dy,
+                    kind: d.pointer_kind(),
+                    id: d.pointer_id(),
+                    metrics: d.metrics(),
+                    touch: d.touch(),
+                    cancelled: d.cancelled(),
+                    escaped: d.escaped(),
+                });
+            })
+    }
+
+    let mut rt = Runtime::new(S::default(), view, (120.0, 120.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+
+    // 1. Stationary mouse moves remain deduplicated while actual movement still delivers.
+    rt.pointer_down(40.0, 40.0);
+    rt.frame(0.25);
+    assert!(!rt.observe_pointer(40.0, 40.0), "stationary mouse observe_pointer stays quiet");
+    rt.pointer_move(40.0, 40.0);
+    rt.frame(0.0);
+    assert_eq!(rt.state.drags.len(), 1, "stationary mouse pointer_move must not emit Move");
+    rt.pointer_move(60.0, 45.0);
+    rt.pointer_move(60.0, 45.0);
+    rt.pointer_up(60.0, 45.0);
+    rt.frame(0.0);
+    assert_eq!(
+        rt.state.drags,
+        vec![
+            Sample { phase: Phase::Down, dx: 0.0, dy: 0.0, kind: PointerKind::Mouse, id: 0, metrics: None, touch: false, cancelled: false, escaped: false },
+            Sample { phase: Phase::Move, dx: 20.0, dy: 5.0, kind: PointerKind::Mouse, id: 0, metrics: None, touch: false, cancelled: false, escaped: false },
+            Sample { phase: Phase::Up, dx: 20.0, dy: 5.0, kind: PointerKind::Mouse, id: 0, metrics: None, touch: false, cancelled: false, escaped: false },
+        ]
+    );
+
+    // 2. Escape cancellation during stationary stylus drag preserves latest pen telemetry.
+    rt.state.drags.clear();
+    let m_start = PointerMetrics::new().with_pressure(0.3).with_tilt(5.0, 5.0);
+    let m_peak = PointerMetrics::new().with_pressure(0.9).with_tilt(20.0, -12.0).with_twist(60.0);
+    rt.pointer_down_with(40.0, 40.0, PointerKind::Pen, 12, Some(m_start));
+    rt.frame(0.25);
+    rt.pointer_move_with(40.0, 40.0, PointerKind::Pen, 12, Some(m_peak));
+    rt.key(KeyEvent::from(Key::Escape));
+    rt.frame(0.0);
+    rt.pointer_up_with(40.0, 40.0, PointerKind::Pen, 12, Some(m_peak));
+    rt.frame(0.0);
+    assert_eq!(
+        rt.state.drags,
+        vec![
+            Sample { phase: Phase::Down, dx: 0.0, dy: 0.0, kind: PointerKind::Pen, id: 12, metrics: Some(m_start), touch: false, cancelled: false, escaped: false },
+            Sample { phase: Phase::Move, dx: 0.0, dy: 0.0, kind: PointerKind::Pen, id: 12, metrics: Some(m_peak), touch: false, cancelled: false, escaped: false },
+            Sample { phase: Phase::Up, dx: 0.0, dy: 0.0, kind: PointerKind::Pen, id: 12, metrics: Some(m_peak), touch: false, cancelled: true, escaped: true },
+        ]
+    );
+
+    // 3. Touch stationary pressure/contact-size change delivers while identical touch moves deduplicate.
+    rt.state.drags.clear();
+    let t0 = PointerMetrics::new().with_pressure(0.4).with_contact_size(11.0, 10.0);
+    let t1 = PointerMetrics::new().with_pressure(0.85).with_contact_size(15.0, 14.0);
+    let t2 = PointerMetrics::new().with_pressure(0.1).with_contact_size(8.0, 8.0);
+    rt.touch_with_metrics(31, TouchPhase::Started, 40.0, 40.0, 1.0, Some(t0));
+    rt.frame(0.25);
+    rt.touch_with_metrics(31, TouchPhase::Moved, 40.0, 40.0, 1.30, Some(t0));
+    rt.touch_with_metrics(31, TouchPhase::Moved, 40.0, 40.0, 1.32, Some(t1));
+    rt.touch_with_metrics(31, TouchPhase::Moved, 40.0, 40.0, 1.34, Some(t1));
+    rt.touch_with_metrics(31, TouchPhase::Ended, 40.0, 40.0, 1.36, Some(t2));
+    rt.frame(0.0);
+    assert_eq!(
+        rt.state.drags,
+        vec![
+            Sample { phase: Phase::Down, dx: 0.0, dy: 0.0, kind: PointerKind::Touch, id: 31, metrics: Some(t0), touch: true, cancelled: false, escaped: false },
+            Sample { phase: Phase::Move, dx: 0.0, dy: 0.0, kind: PointerKind::Touch, id: 31, metrics: Some(t1), touch: true, cancelled: false, escaped: false },
+            Sample { phase: Phase::Up, dx: 0.0, dy: 0.0, kind: PointerKind::Touch, id: 31, metrics: Some(t2), touch: true, cancelled: false, escaped: false },
+        ]
     );
 }
