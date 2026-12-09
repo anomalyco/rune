@@ -376,8 +376,9 @@ pub struct Renderer {
     surfaces_building: Option<crate::native_surface::Building>,
     pipeline: wgpu::RenderPipeline,
     format: wgpu::TextureFormat,
-    /// Retained while compiling during startup/format bursts; cleared at rest (`give_back`)
-    /// and recreated lazily on demand if an uncached `TextureFormat` needs a new pipeline.
+    /// Retained while compiling during startup/format bursts; cleared when a window rests
+    /// (`give_back`) or parks (`clear_for_park`) and recreated lazily on demand if an uncached
+    /// pipeline (new `TextureFormat` or blend/effect variant) needs to be compiled.
     shader: Option<dxbc::Shaders>,
     layout: wgpu::PipelineLayout,
     vertex_entry: &'static str,

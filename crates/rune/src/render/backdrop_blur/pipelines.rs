@@ -59,8 +59,10 @@ pub(in crate::render) struct WarmedBackdropBlur {
     pub(super) level_layout: wgpu::BindGroupLayout,
     pub(super) result_layout: wgpu::BindGroupLayout,
     composite_layout: wgpu::PipelineLayout,
-    /// The composite's stages: precompiled (`composite_precompiled`) or from WGSL; cleared at rest
-    /// and recreated lazily only when an uncached target format misses `DevicePipelineCache`.
+    /// The composite's stages: precompiled (`composite_precompiled`) or from WGSL; cleared after
+    /// warmup or when a window rests (`give_back` releases device-cached shader modules while
+    /// keeping compiled `RenderPipeline`s warm) and recreated lazily only when an uncached
+    /// pipeline misses `DevicePipelineCache`.
     composite: Option<crate::render::dxbc::Shaders>,
     #[cfg(target_os = "windows")]
     composite_precompiled: bool,
@@ -192,7 +194,7 @@ impl WarmedBackdropBlur {
     }
 
     #[cfg(not(target_arch = "wasm32"))]
-    pub(super) fn drop_shader_module(&mut self) {
+    pub(in crate::render) fn drop_shader_module(&mut self) {
         self.composite = None;
     }
 
@@ -203,15 +205,23 @@ impl WarmedBackdropBlur {
         precompiled_flag: bool,
     ) {
         if self.composite.is_some() { return; }
-        if let Some(base) = device_cache.and_then(|c| c.get_backdrop_composite_base(self.uber_key, precompiled_flag))
-            && let Some(shaders) = base.composite
+        let cached_base = device_cache.and_then(|c| c.get_backdrop_composite_base(self.uber_key, precompiled_flag));
+        if let Some(base) = &cached_base
+            && let Some(shaders) = base.composite.clone()
         {
             self.composite = Some(shaders);
             #[cfg(target_os = "windows")]
             { self.composite_precompiled = base.composite_precompiled; }
             return;
         }
-        let (shaders, precompiled) = make_composite_shaders(device);
+        #[cfg(target_os = "windows")]
+        let (shaders, precompiled) = if self.composite_precompiled && cached_base.as_ref().is_none_or(|b| b.composite_precompiled) {
+            make_composite_shaders(device)
+        } else {
+            (composite_from_wgsl(device, &composite_wgsl()), false)
+        };
+        #[cfg(not(target_os = "windows"))]
+        let (shaders, precompiled) = (composite_from_wgsl(device, &composite_wgsl()), false);
         if let Some(c) = device_cache {
             c.put_backdrop_composite_base(
                 self.uber_key,

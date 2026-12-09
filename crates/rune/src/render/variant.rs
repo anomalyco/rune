@@ -326,7 +326,13 @@ impl Renderer {
                             None => super::shader_check::checked_sync(device, || {
                                 Self::build_uber_pipeline_lazy(device, uber_key, &cached.layout, &mut shader, cx.format, cx.vertex_entry, Blend::SourceOver)
                             })
-                            .inspect(|p| c.put_uber_pipeline(pipe_key, p.clone()))
+                            .map(|(p, rebuilt)| {
+                                if rebuilt && let Some(s) = &shader {
+                                    c.set_uber_shader(uber_key, s.clone());
+                                }
+                                c.put_uber_pipeline(pipe_key, p.clone());
+                                p
+                            })
                             .map_err(String::from),
                         };
                         let next = match uber_pipe {

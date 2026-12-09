@@ -240,6 +240,7 @@ pub(crate) struct BackdropBlurBase {
 pub(crate) struct BackdropCompositeBase {
     pub composite_layout: wgpu::PipelineLayout,
     pub composite: Option<dxbc::Shaders>,
+    #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
     pub composite_precompiled: bool,
 }
 
@@ -299,15 +300,13 @@ impl<K: PartialEq, V: Clone> BoundedList<K, V> {
         self.entries.iter().find(|(k, _)| k == key).map(|(_, v)| v.clone())
     }
 
-    fn insert(&mut self, key: K, value: V) {
+    fn insert(&mut self, key: K, value: V) -> Option<V> {
         if let Some(slot) = self.entries.iter_mut().find(|(k, _)| *k == key) {
-            slot.1 = value;
-            return;
+            return Some(std::mem::replace(&mut slot.1, value));
         }
-        if self.entries.len() >= MAX_PIPELINES_PER_FAMILY {
-            self.entries.remove(0);
-        }
+        let evicted = (self.entries.len() >= MAX_PIPELINES_PER_FAMILY).then(|| self.entries.remove(0).1);
         self.entries.push((key, value));
+        evicted
     }
 
     #[cfg(test)]
@@ -369,7 +368,8 @@ macro_rules! cached_pipelines {
                 }
                 $(#[$list_meta])*
                 pub(crate) fn $put(&self, $($arg: $ty),*, value: $value) {
-                    self.write(|s| s.$field.insert(($($arg),*), value));
+                    let displaced = self.write(|s| s.$field.insert(($($arg),*), value));
+                    drop(displaced);
                 }
             )*
             $(
@@ -379,7 +379,8 @@ macro_rules! cached_pipelines {
                 }
                 $(#[$one_meta])*
                 pub(crate) fn $sput(&self, value: $svalue) {
-                    self.write(|s| s.$single = Some(value));
+                    let displaced = self.write(|s| s.$single.replace(value));
+                    drop(displaced);
                 }
             )*
         }
@@ -553,16 +554,20 @@ impl DevicePipelineCache {
         drop(dropped);
     }
 
-    /// Refills the cached uber shader on an existing `CachedUber` entry, dropping any old handle outside the lock.
+    /// Refills the cached uber shader on an existing `CachedUber` entry, dropping any displaced
+    /// or uninserted handle outside `store`'s lock.
     pub(crate) fn set_uber_shader(&self, key: UberKey, shader: dxbc::Shaders) {
-        let mut prev = None;
-        self.write(|s| if let Some((_, u)) = s.ubers.entries.iter_mut().find(|(k, _)| *k == key) { prev = u.shader.replace(shader); });
-        drop(prev);
+        let mut shader = Some(shader);
+        let displaced = self.write(|s| {
+            let (_, u) = s.ubers.entries.iter_mut().find(|(k, _)| *k == key)?;
+            u.shader.replace(shader.take()?)
+        });
+        drop((displaced, shader));
     }
 
     /// Releases retained `wgpu::ShaderModule` handles while keeping compiled `RenderPipeline`s and layouts.
     /// Drops happen outside `store`'s lock so wgpu drop paths cannot invert lock order.
-    #[cfg(any(test, not(target_arch = "wasm32")))]
+    #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn drop_shader_modules(&self) {
         let mut dropped = Vec::new();
         self.write(|s| {
@@ -574,7 +579,6 @@ impl DevicePipelineCache {
             if let Some(b) = &mut s.backdrop_blit_base && let Some(m) = b.module.take() { dropped.push(m); }
             if let Some(b) = &mut s.damage_blit_base && let Some(m) = b.module.take() { dropped.push(m); }
             if let Some(b) = &mut s.damage_clear_base && let Some(m) = b.module.take() { dropped.push(m); }
-            #[cfg(not(target_arch = "wasm32"))]
             if let Some(m) = s.csd_corners_shader.take() { dropped.push(m); }
         });
         drop(dropped);
@@ -590,14 +594,14 @@ impl DevicePipelineCache {
         Some(f(&guard))
     }
 
-    fn write(&self, f: impl FnOnce(&mut Store)) {
-        if self.is_evicted() { return; }
+    fn write<R>(&self, f: impl FnOnce(&mut Store) -> R) -> Option<R> {
+        if self.is_evicted() { return None; }
         #[cfg(not(target_arch = "wasm32"))]
         let mut guard = self.store.lock().unwrap_or_else(|e| e.into_inner());
         #[cfg(target_arch = "wasm32")]
         let mut guard = self.store.borrow_mut();
-        if self.is_evicted() { return; }
-        f(&mut guard);
+        if self.is_evicted() { return None; }
+        Some(f(&mut guard))
     }
 
     #[cfg(test)]
@@ -658,7 +662,8 @@ impl DevicePipelineGuard {
             let fresh = CacheHandle::new(DevicePipelineCache::new(Some(id)));
             #[cfg(any(target_os = "android", target_os = "linux"))]
             if let Some(dc) = disk_cache.take() {
-                fresh.write(|s| s.disk_cache = Some(dc));
+                let prev = fresh.write(|s| s.disk_cache.replace(dc));
+                drop(prev);
             }
             reg.push((id, CacheHandle::downgrade(&fresh)));
             fresh

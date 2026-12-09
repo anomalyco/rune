@@ -589,7 +589,8 @@ impl Renderer {
     }
 
     /// Drops retained `wgpu::ShaderModule` handles on this renderer and its device pipeline cache
-    /// while keeping compiled `RenderPipeline`s and layouts cached for reuse.
+    /// (so one window resting releases device-cached shader modules while keeping all compiled
+    /// `RenderPipeline`s and layouts warm; any uncached pipeline recreates its module lazily).
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn drop_shader_modules(&mut self) {
         self.shader = None;

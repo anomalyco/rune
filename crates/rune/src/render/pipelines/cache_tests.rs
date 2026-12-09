@@ -475,7 +475,6 @@ fn deferred_windfoil_fallback_leaves_cache_clean_and_marks_unavailable() {
 fn drop_shader_modules_clears_modules_keeps_pipelines_and_rebuilds_lazily() {
     let Some(gpu) = Gpu::test_headless() else { return };
     let mut r1 = Renderer::new(&gpu.device, OFFSCREEN_FORMAT);
-    r1.wait_pinned();
     let mut atlas = crate::text::TextSystem::default().atlas;
     let target = Offscreen::new(&gpu.device, 32, 32);
     let rects = [rect([2.0, 2.0, 12.0, 12.0], [1.0, 0.5, 0.2, 1.0])];
@@ -486,6 +485,7 @@ fn drop_shader_modules_clears_modules_keeps_pipelines_and_rebuilds_lazily() {
         r1.draw(&mut enc, &target.view, [0.0; 4]);
         r1.submit(&gpu.queue, enc);
     }
+    r1.wait_pinned();
     let precompiled = super::pass_precompiled();
     let _alpha1 = AlphaSurface::new(&gpu.device, OFFSCREEN_FORMAT, (8, 8));
     let _csd1 = CsdCorners::new(&gpu.device, OFFSCREEN_FORMAT);
