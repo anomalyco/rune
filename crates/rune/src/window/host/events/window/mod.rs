@@ -138,10 +138,19 @@ impl Host {
         if matches!(event, WindowEvent::Moved(_) | WindowEvent::ScaleFactorChanged { .. }) { self.sync_origin(); }
         if self.drops_promoted_touch(&event) { return; }
         if self.dispatch_window_event_hook(event_loop, &event) { return; }
-        if matches!(event, WindowEvent::MouseInput { state: ElementState::Pressed, .. })
-            && let Some(l) = &self.win
-        {
-            host_events::reset_dead_keys_on_pointer_press(&l.window, &mut self.ime, self.app.rt().has_focus());
+        if matches!(event, WindowEvent::MouseInput { state: ElementState::Pressed, .. }) {
+            #[cfg(target_os = "macos")]
+            {
+                let _ = self.drain_native_view_focus();
+                if let Some(l) = &self.win
+                    && l.native.native_views.has_hosted_first_responder()
+                {
+                    l.native.native_views.schedule_reclaim_on_rune_press();
+                }
+            }
+            if let Some(l) = &self.win {
+                host_events::reset_dead_keys_on_pointer_press(&l.window, &mut self.ime, self.app.rt().has_focus());
+            }
         }
         match event {
             WindowEvent::Moved(_) => self.on_moved(event_loop),

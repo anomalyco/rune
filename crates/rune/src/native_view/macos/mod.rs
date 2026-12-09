@@ -3,7 +3,8 @@
 //! Each [`NativeView`](super::NativeView) owns a pair of flipped `NSView`s on the main thread:
 //! - an outer `RuneNativeViewClip` view positioned at the visible clipped rectangle, which clips
 //!   its child (`clipsToBounds` + `layer.masksToBounds`), applies opacity and `hidden`, and
-//!   suppresses `hitTest:` / accessibility when `El::inert` is active;
+//!   suppresses `hitTest:` / accessibility when `El::inert` is active, flanked by two zero-size,
+//!   hit-test- and accessibility-transparent `RuneNativeViewTabStop` key-view sentinels;
 //! - an inner `RuneNativeViewContainer` view exposed to the app via `HasWindowHandle`
 //!   (`AppKitWindowHandle`), positioned at `(rect.x - clip.x, rect.y - clip.y, rect.w, rect.h)`
 //!   so scroll/ancestor clipping never resizes the hosted child view, applying corner radius and
@@ -11,236 +12,41 @@
 //!
 //! Per-window [`NativeViews`] mounts active clip wrappers inside a transparent, flipped
 //! `RuneNativeViewHost` above the `CAMetalLayer` (`zPosition = 2.0`, above `system_material`'s
-//! `1.0`) and synchronizes all geometry, clip, alpha, hidden, and z-order updates inside the same
-//! `CATransaction` as the Metal drawable, sharing [`PresentFlag`] with `system_material::macos`.
+//! `1.0`), synchronizes all geometry, clip, alpha, hidden, and z-order updates inside the same
+//! `CATransaction` as the Metal drawable, and coordinates deferred AppKit first-responder
+//! handoff and KVO click-in sync.
 
 #![allow(unsafe_code)]
 
+mod backend;
+mod focus;
 mod views;
+mod watch;
 
-use std::cell::Cell;
-use std::ffi::c_void;
-use std::ptr::{self, NonNull};
+use std::cell::{Cell, RefCell};
+use std::ptr;
 use std::rc::{Rc, Weak};
 
 use objc2::rc::Retained;
 use objc2::runtime::{AnyObject, Bool};
-use objc2::{DefinedClass, MainThreadMarker, msg_send, sel};
+use objc2::{MainThreadMarker, msg_send};
 use objc2_core_foundation::CGRect;
-use winit::raw_window_handle::{AppKitWindowHandle, HandleError, RawWindowHandle, WindowHandle};
 
 use crate::system_material::{PresentFlag, STATIC_SETTLE_FRAMES, material_sync_flag};
 
+use super::focus::{FocusInbox, PlatformFocusEvent, ResponderCommand};
 use super::{
     AppliedState, NativeViewDraw, NativeViewId, NativeViewInner, dedup_last_indices,
     shown_matches_draws,
 };
-use self::views::{
-    AUTORESIZE_WIDTH_HEIGHT, ClipIvars, ClipView, ContainerView, HostView, Transaction, cg_rect,
-    resize_subviews_to_bounds,
-};
+pub(crate) use self::backend::Backend;
+use self::views::{AUTORESIZE_WIDTH_HEIGHT, HostIvars, HostView, Transaction};
+use self::watch::{DispatchState, FirstResponderWatch};
 
 /// `NSWindowOrderingMode::NSWindowAbove`.
 const NS_WINDOW_ABOVE: isize = 1;
 /// Above `system_material::macos`'s `CAMetalLayer` (`zPosition = 1.0`).
 const HOST_Z_POSITION: f64 = 2.0;
-
-#[link(name = "QuartzCore", kind = "framework")]
-unsafe extern "C" {
-    static kCACornerCurveContinuous: &'static AnyObject;
-    static kCACornerCurveCircular: &'static AnyObject;
-}
-
-pub(crate) struct Backend {
-    alive: Cell<bool>,
-    clip: Option<Retained<ClipView>>,
-    container: Option<Retained<ContainerView>>,
-}
-
-impl Backend {
-    pub(crate) fn new() -> Self {
-        let Some(mtm) = MainThreadMarker::new() else {
-            return Self { alive: Cell::new(false), clip: None, container: None };
-        };
-        let zero = cg_rect([0.0; 4]);
-        // SAFETY: `mtm` proves we are on the AppKit main thread; `initWithFrame:` is `NSView`'s
-        // designated initializer immediately following `set_ivars`.
-        let (clip, container) = unsafe {
-            let clip: Retained<ClipView> = msg_send![
-                super(mtm.alloc::<ClipView>().set_ivars(ClipIvars { hit_enabled: Cell::new(true) })),
-                initWithFrame: zero
-            ];
-            let _: () = msg_send![&*clip, setWantsLayer: true];
-            let _: () = msg_send![&*clip, setHidden: true];
-            let has_clips: bool = msg_send![&*clip, respondsToSelector: sel!(setClipsToBounds:)];
-            if has_clips {
-                let _: () = msg_send![&*clip, setClipsToBounds: true];
-            }
-            let clip_layer: *mut AnyObject = msg_send![&*clip, layer];
-            if let Some(layer) = clip_layer.as_ref() {
-                let _: () = msg_send![layer, setMasksToBounds: true];
-            }
-
-            let container: Retained<ContainerView> =
-                msg_send![super(mtm.alloc::<ContainerView>().set_ivars(())), initWithFrame: zero];
-            let _: () = msg_send![&*container, setWantsLayer: true];
-            let _: () = msg_send![&*clip, addSubview: &*container];
-            (clip, container)
-        };
-        Self { alive: Cell::new(true), clip: Some(clip), container: Some(container) }
-    }
-
-    #[inline]
-    pub(crate) fn is_backed(&self) -> bool {
-        MainThreadMarker::new().is_some() && self.alive.get() && self.container.is_some()
-    }
-
-    pub(crate) fn in_window(&self) -> bool {
-        if !self.is_backed() {
-            return false;
-        }
-        let Some(container) = self.container.as_ref() else {
-            return false;
-        };
-        // SAFETY: main-thread `-[NSView window]` query on a live retained container.
-        let win: *mut AnyObject = unsafe { msg_send![&**container, window] };
-        !win.is_null()
-    }
-
-    pub(crate) fn has_subviews(&self) -> bool {
-        if !self.is_backed() {
-            return false;
-        }
-        let Some(container) = self.container.as_ref() else {
-            return false;
-        };
-        // SAFETY: main-thread `-[NSView subviews]` count query on a live retained container.
-        unsafe {
-            let subviews: *mut AnyObject = msg_send![&**container, subviews];
-            let Some(subviews) = subviews.as_ref() else {
-                return false;
-            };
-            let count: usize = msg_send![subviews, count];
-            count > 0
-        }
-    }
-
-    pub(crate) fn window_handle(&self) -> Result<WindowHandle<'_>, HandleError> {
-        if !self.is_backed() {
-            return Err(HandleError::Unavailable);
-        }
-        let Some(container) = self.container.as_ref() else {
-            return Err(HandleError::Unavailable);
-        };
-        let ptr = NonNull::new(Retained::as_ptr(container).cast::<c_void>().cast_mut())
-            .ok_or(HandleError::Unavailable)?;
-        let raw = RawWindowHandle::AppKit(AppKitWindowHandle::new(ptr));
-        // SAFETY: `self` owns a live retained `ContainerView` (`NSView`) on the main thread; the
-        // returned `WindowHandle` borrows `&self`, and `alive` is cleared before teardown.
-        Ok(unsafe { WindowHandle::borrow_raw(raw) })
-    }
-
-    fn apply_state(&self, prev: Option<AppliedState>, next: AppliedState) {
-        let (Some(clip), Some(container)) = (self.clip.as_ref(), self.container.as_ref()) else {
-            return;
-        };
-        clip.ivars().hit_enabled.set(next.hit_enabled);
-        // SAFETY: AppKit `NSView` and `CALayer` setters on the main thread.
-        unsafe {
-            if prev.is_none() {
-                let _: () = msg_send![&**clip, setHidden: false];
-            }
-            if prev.is_none_or(|p| p.alpha != next.alpha) {
-                let _: () = msg_send![&**clip, setAlphaValue: next.alpha];
-            }
-            let clip_changed = prev.is_none_or(|p| p.clip_frame != next.clip_frame);
-            if clip_changed {
-                let _: () = msg_send![&**clip, setFrame: cg_rect(next.clip_frame)];
-            }
-            let inner_changed = prev.is_none_or(|p| p.inner_frame != next.inner_frame);
-            if inner_changed {
-                let _: () = msg_send![&**container, setFrame: cg_rect(next.inner_frame)];
-                resize_subviews_to_bounds(container);
-            }
-            let corner_changed =
-                prev.is_none_or(|p| p.radius != next.radius || p.continuous != next.continuous);
-            if corner_changed {
-                let layer: *mut AnyObject = msg_send![&**container, layer];
-                if let Some(layer) = layer.as_ref() {
-                    let _: () = msg_send![layer, setCornerRadius: next.radius];
-                    let curve: &AnyObject = if next.continuous {
-                        kCACornerCurveContinuous
-                    } else {
-                        kCACornerCurveCircular
-                    };
-                    let _: () = msg_send![layer, setCornerCurve: curve];
-                    let _: () = msg_send![layer, setMasksToBounds: next.radius > 0.0];
-                }
-            }
-            if clip_changed || inner_changed {
-                let _: () = msg_send![&**clip, layoutSubtreeIfNeeded];
-            }
-        }
-    }
-
-    fn hide_if_in_host(&self, host: &HostView) {
-        let Some(clip) = self.clip.as_ref() else {
-            return;
-        };
-        if !self.is_in_host(host) {
-            return;
-        }
-        // SAFETY: main-thread `-[NSView setHidden:]` on our live wrapper still inside `host`.
-        unsafe {
-            let _: () = msg_send![&**clip, setHidden: true];
-        }
-    }
-
-    fn detach_if_in_host(&self, host: &HostView) {
-        let Some(clip) = self.clip.as_ref() else {
-            return;
-        };
-        if !self.is_in_host(host) {
-            return;
-        }
-        // SAFETY: main-thread removal of our live wrapper from `host`.
-        unsafe {
-            let _: () = msg_send![&**clip, removeFromSuperview];
-        }
-    }
-
-    fn is_in_host(&self, host: &HostView) -> bool {
-        let Some(clip) = self.clip.as_ref() else {
-            return false;
-        };
-        // SAFETY: main-thread pointer identity check against `-[NSView superview]`.
-        let sup: *mut AnyObject = unsafe { msg_send![&**clip, superview] };
-        let host_ptr = (host as *const HostView).cast::<AnyObject>().cast_mut();
-        sup == host_ptr
-    }
-
-    #[cfg(test)]
-    pub(super) fn clip_ptr(&self) -> Option<*mut AnyObject> {
-        self.clip.as_ref().map(|c| Retained::as_ptr(c).cast::<AnyObject>().cast_mut())
-    }
-}
-
-impl Drop for Backend {
-    fn drop(&mut self) {
-        self.alive.set(false);
-        if MainThreadMarker::new().is_some()
-            && let Some(clip) = self.clip.as_ref()
-        {
-            // SAFETY: main-thread teardown detaches `clip` (and its child `container`) when the
-            // last `NativeView` clone drops.
-            unsafe {
-                let _: () = msg_send![&**clip, removeFromSuperview];
-            }
-        }
-        self.container = None;
-        self.clip = None;
-    }
-}
 
 struct Tracked {
     id: NativeViewId,
@@ -258,10 +64,15 @@ pub(crate) struct NativeViews {
     static_frames: u8,
     tracked: Vec<Tracked>,
     shown: Vec<AppliedState>,
+    inbox: Rc<FocusInbox>,
+    dispatch: Rc<DispatchState>,
+    watch: Rc<RefCell<Option<FirstResponderWatch>>>,
 }
 
 impl NativeViews {
     pub(crate) fn new(flag: Rc<Cell<PresentFlag>>) -> Self {
+        let inbox = Rc::new(FocusInbox::default());
+        let dispatch = DispatchState::new(Rc::clone(&inbox));
         Self {
             active: false,
             view: None,
@@ -271,7 +82,65 @@ impl NativeViews {
             static_frames: 0,
             tracked: Vec::new(),
             shown: Vec::new(),
+            inbox,
+            dispatch,
+            watch: Rc::new(RefCell::new(None)),
         }
+    }
+
+    /// Installs the event-loop wake callback triggered when a hosted native view reports a focus
+    /// transition (`Entered`, `Refused`, `ClickedIn`, or `TabbedOut`).
+    pub(crate) fn set_wake(&self, wake: Rc<dyn Fn()>) {
+        self.inbox.set_wake(Some(wake));
+    }
+
+    /// Schedules a deferred AppKit first-responder command onto the main dispatch queue so
+    /// synchronous responder callbacks never re-enter an active frame or `CATransaction`.
+    pub(crate) fn schedule_focus(&self, cmd: ResponderCommand) {
+        self.dispatch.schedule(cmd);
+    }
+
+    /// Drains all inbound focus events emitted by hosted native views in this window.
+    pub(crate) fn take_focus_events(&self) -> Vec<PlatformFocusEvent> {
+        self.inbox.take_all()
+    }
+
+    /// Whether `window.firstResponder` currently sits inside any hosted native view in this
+    /// window (used when a pointer press lands directly on winit's content view).
+    pub(crate) fn has_hosted_first_responder(&self) -> bool {
+        self.dispatch.has_hosted_first_responder()
+    }
+
+    /// Schedules restoring first responder to winit's content view after a click lands outside
+    /// every hosted native view, unless a newer `Enter` command is already queued.
+    pub(crate) fn schedule_reclaim_on_rune_press(&self) {
+        self.dispatch.schedule_reclaim_if_idle(None);
+    }
+
+    fn ensure_responder_watch(&self) {
+        let Some(parent) = self.view.as_ref() else {
+            return;
+        };
+        // SAFETY: main-thread `-[NSView window]` read on retained content view.
+        let win_ptr: *mut AnyObject = unsafe { msg_send![&**parent, window] };
+        let Some(window) = (unsafe { Retained::retain(win_ptr) }) else {
+            *self.watch.borrow_mut() = None;
+            return;
+        };
+        let mut slot = self.watch.borrow_mut();
+        if slot.as_ref().is_some_and(|w| w.watches_ptr(Retained::as_ptr(&window))) {
+            return;
+        }
+        *slot = FirstResponderWatch::attach(&window, &self.dispatch);
+    }
+
+    fn sync_dispatch_slots(&self) {
+        let slots = self
+            .tracked
+            .iter()
+            .map(|t| (t.id, t.weak.clone()))
+            .collect();
+        self.dispatch.set_slots(slots);
     }
 
     fn update_flag(&self, f: impl FnOnce(&mut PresentFlag) -> Option<bool>) -> Option<bool> {
@@ -447,10 +316,11 @@ impl NativeViews {
     /// Detaches every tracked view still owned by this window's host (without destroying live
     /// [`NativeView`](super::NativeView) slots) and removes the host view.
     pub(crate) fn detach_all(&mut self) {
+        *self.watch.borrow_mut() = None;
         if let Some(host) = self.host.take() {
             for entry in self.tracked.drain(..) {
                 if let Some(inner) = entry.weak.upgrade() {
-                    inner.backend.detach_if_in_host(&host);
+                    let _had = inner.backend.detach_if_in_host(&host);
                 }
             }
             if MainThreadMarker::new().is_some() {
@@ -462,6 +332,7 @@ impl NativeViews {
         } else {
             self.tracked.clear();
         }
+        self.dispatch.clear();
         self.shown.clear();
         self.view = None;
         self.metal = None;
@@ -476,8 +347,12 @@ impl NativeViews {
             // SAFETY: main-thread `NSView` allocation & insertion above winit's subviews.
             unsafe {
                 let bounds: CGRect = msg_send![&*parent, bounds];
-                let host: Retained<HostView> =
-                    msg_send![super(mtm.alloc::<HostView>().set_ivars(())), initWithFrame: bounds];
+                let host: Retained<HostView> = msg_send![
+                    super(mtm.alloc::<HostView>().set_ivars(HostIvars {
+                        watch: Rc::downgrade(&self.watch),
+                    })),
+                    initWithFrame: bounds
+                ];
                 let _: () = msg_send![&*host, setAutoresizingMask: AUTORESIZE_WIDTH_HEIGHT];
                 let _: () = msg_send![&*host, setWantsLayer: true];
                 let _: () = msg_send![
@@ -498,20 +373,31 @@ impl NativeViews {
                 let _: () = msg_send![layer, setZPosition: HOST_Z_POSITION];
             }
         }
+        // SAFETY: retains our live `HostView` as `AnyObject` for deferred responder dispatch.
+        let host_obj =
+            unsafe { Retained::retain(Retained::as_ptr(&host).cast::<AnyObject>().cast_mut()) };
+        self.dispatch.set_views(Some(parent), host_obj);
+        self.ensure_responder_watch();
         Some(host)
     }
 
     fn sync_draws(&mut self, draws: &[NativeViewDraw], scale: f32) {
         self.tracked.retain(|t| t.weak.strong_count() > 0);
+        let mut needs_reclaim = false;
         if draws.is_empty() {
             if let Some(host) = self.host.as_deref() {
                 for entry in &mut self.tracked {
                     if entry.applied.take().is_some()
                         && let Some(inner) = entry.weak.upgrade()
+                        && inner.backend.hide_if_in_host(host)
                     {
-                        inner.backend.hide_if_in_host(host);
+                        needs_reclaim = true;
                     }
                 }
+            }
+            self.sync_dispatch_slots();
+            if needs_reclaim {
+                self.dispatch.schedule_reclaim_if_idle(None);
             }
             self.shown.clear();
             return;
@@ -552,7 +438,18 @@ impl NativeViews {
                 });
                 None
             };
+            let went_inert =
+                prev.is_some_and(|p| p.hit_enabled) && !state.hit_enabled && inner.backend.holds_first_responder();
+            let weak_inbox = Rc::downgrade(&self.inbox);
+            *inner.inbox.borrow_mut() = Some(weak_inbox.clone());
+            inner.backend.set_inbox(weak_inbox);
             inner.backend.apply_state(prev, state);
+            if !was_in_host {
+                inner.backend.relink_key_views();
+            }
+            if went_inert {
+                needs_reclaim = true;
+            }
             visible_clips.push(Retained::as_ptr(clip).cast::<AnyObject>().cast_mut());
             seen_ids.push(draw.view_id);
             next_shown.push(state);
@@ -564,8 +461,9 @@ impl NativeViews {
             if !seen_ids.contains(&entry.id)
                 && entry.applied.take().is_some()
                 && let Some(inner) = entry.weak.upgrade()
+                && inner.backend.hide_if_in_host(&host)
             {
-                inner.backend.hide_if_in_host(&host);
+                needs_reclaim = true;
             }
         }
 
@@ -587,7 +485,16 @@ impl NativeViews {
             }
         }
 
+        self.sync_dispatch_slots();
+        if needs_reclaim {
+            self.dispatch.schedule_reclaim_if_idle(None);
+        }
         self.shown = next_shown;
+    }
+
+    #[cfg(test)]
+    pub(super) fn flush_pending_focus(&self) {
+        self.dispatch.flush();
     }
 
     #[cfg(test)]

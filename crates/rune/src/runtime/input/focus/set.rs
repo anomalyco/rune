@@ -17,6 +17,113 @@ impl RuntimeCore {
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     pub(crate) fn focus_gen(&self) -> u64 { self.kbd.focus_gen }
 
+    /// The occupied, non-inert, non-disabled, non-modal-blocked `NativeViewId` on the currently
+    /// focused node, if any.
+    fn focused_native_view_id(&self) -> Option<crate::NativeViewId> {
+        let i = self.focused_index()?;
+        let n = &self.tree.nodes[i];
+        if n.inert || n.focus.disabled || n.focus.opt_out {
+            return None;
+        }
+        // During `sync_requested_focus` `tree.nodes` is temporarily swapped before
+        // `refresh_modal_index`; only consult `modal_scope` when its generation matches.
+        if let Some(scope) = self.kbd.modal_scope.as_ref()
+            && scope.nodes_gen == self.tree.nodes_gen()
+            && !scope.members.get(i).copied().unwrap_or(false)
+        {
+            return None;
+        }
+        let nv = n.native_view.as_ref()?;
+        nv.takes_tab_focus().then(|| nv.id())
+    }
+
+    fn find_live_native_view_node(&self, view: crate::NativeViewId) -> Option<usize> {
+        (0..self.tree.nodes.len()).rev().find(|&i| {
+            self.can_focus(i)
+                && self.tree.nodes[i]
+                    .native_view
+                    .as_ref()
+                    .is_some_and(|nv| nv.id() == view && nv.takes_tab_focus())
+        })
+    }
+
+    fn reconcile_native_view_focus(&mut self, moved: bool, keep_entry: bool) {
+        let focused_view = self.focused_native_view_id();
+        self.kbd.native_view_focus.reconcile(focused_view, moved, keep_entry);
+    }
+
+    /// Takes the latest deferred platform first-responder command for hosted `El::native_view`
+    /// containers (`Enter` or `Reclaim`).
+    #[cfg_attr(not(any(target_os = "macos", target_os = "ios", test)), allow(dead_code))]
+    #[inline]
+    pub(crate) fn take_native_view_focus_command(
+        &mut self,
+    ) -> Option<crate::native_view::focus::ResponderCommand> {
+        self.kbd.native_view_focus.take_command()
+    }
+
+    /// Applies inbound platform focus notifications from hosted `El::native_view` containers.
+    /// Returns `true` when focus or focus-ring visibility changed and a repaint is needed.
+    #[cfg_attr(not(any(target_os = "macos", target_os = "ios", test)), allow(dead_code))]
+    pub(crate) fn apply_native_view_focus_events(
+        &mut self,
+        app: &mut dyn AppDriver,
+        events: Vec<crate::native_view::focus::PlatformFocusEvent>,
+    ) -> bool {
+        use crate::native_view::focus::PlatformFocusEvent;
+        let mut changed = false;
+        for ev in events {
+            match ev {
+                PlatformFocusEvent::Entered { view, seq } => {
+                    if self.kbd.native_view_focus.on_entered(view, seq) && self.kbd.focus.keyboard() {
+                        changed = true;
+                    }
+                }
+                PlatformFocusEvent::Refused { view, seq } => {
+                    if self.kbd.native_view_focus.on_refused(view, seq) && self.kbd.focus.keyboard() {
+                        changed = true;
+                    }
+                }
+                PlatformFocusEvent::ClickedIn { view } => {
+                    let Some(idx) = self.find_live_native_view_node(view) else {
+                        // Host is behind an active modal, inert, disabled, or unmounted: take
+                        // platform first responder back so focus cannot escape Rune's isolation.
+                        self.kbd.native_view_focus.request_reclaim(Some(view));
+                        continue;
+                    };
+                    let path = self.tree.nodes[idx].path.clone();
+                    let already = self.kbd.focus.is(&path) && !self.kbd.focus.keyboard();
+                    self.kbd.native_view_focus.on_clicked_in(view);
+                    if !already {
+                        self.kbd.native_view_focus.set_syncing_from_platform(true);
+                        let (_moved, _cb_dirty) = self.set_focus_notifying(app, Some(path), false);
+                        self.kbd.native_view_focus.set_syncing_from_platform(false);
+                        changed = true;
+                    }
+                }
+                PlatformFocusEvent::TabbedOut { view, dir } => {
+                    let focused_view = self.focused_native_view_id();
+                    let ios_tap_in = cfg!(target_os = "ios")
+                        && self.find_live_native_view_node(view).is_some();
+                    if !self.kbd.native_view_focus.accepts_tab_out(view, focused_view)
+                        && !ios_tap_in
+                    {
+                        // Stale/duplicate exit: rescue first responder off the sentinel without
+                        // double-advancing Rune focus.
+                        if self.kbd.native_view_focus.owner()
+                            == crate::native_view::focus::KeyboardOwner::Rune
+                        {
+                            self.kbd.native_view_focus.request_reclaim(Some(view));
+                        }
+                        continue;
+                    }
+                    changed |= self.step_native_view_tab_out(app, view, dir);
+                }
+            }
+        }
+        changed
+    }
+
     pub(crate) fn set_focus(&mut self, app: &mut dyn AppDriver, path: Option<String>, keyboard: bool) -> bool {
         let (changed, cb_changed) = self.set_focus_notifying(app, path, keyboard);
         changed || cb_changed
@@ -261,6 +368,7 @@ impl RuntimeCore {
             let (mark, at) = (self.tree.nodes[mark].path.clone(), self.tree.nodes[at].path.clone());
             self.kbd.focus.remember_scope(mark, at);
         }
+        self.reconcile_native_view_focus(moved, keep_entry);
         self.sync_side_focus(app);
         if moved {
             self.cancel_pending_caret();

@@ -444,7 +444,12 @@ impl Host {
         #[cfg(target_os = "macos")]
         let materials = crate::system_material::macos::Materials::new();
         #[cfg(target_os = "macos")]
-        let native_views = crate::native_view::macos::NativeViews::new(materials.present_flag());
+        let native_views = {
+            let nv = crate::native_view::macos::NativeViews::new(materials.present_flag());
+            let handle = self.native_handle.clone();
+            nv.set_wake(std::rc::Rc::new(move || handle.send(WakeEvent::App)));
+            nv
+        };
         #[cfg(target_os = "macos")]
         let native = Native {
             // A window whose first frame is drawn here, at once (`prime`), gets its display link

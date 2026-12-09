@@ -98,6 +98,8 @@ pub(super) trait IosApp {
     fn drain_background_remote_notifications(&mut self);
     fn take_haptics(&mut self) -> Vec<Haptic>;
     fn native_view_draws(&self) -> (&[crate::NativeViewDraw], f32);
+    fn take_native_view_focus_command(&mut self) -> Option<crate::native_view::focus::ResponderCommand>;
+    fn apply_native_view_focus_events(&mut self, events: Vec<crate::native_view::focus::PlatformFocusEvent>) -> bool;
     #[cfg(feature = "accessibility")]
     fn runtime_core_mut(&mut self) -> Option<(&mut RuntimeCore, &str)>;
     #[cfg(feature = "accessibility")]
@@ -642,6 +644,18 @@ impl<S: 'static> IosApp for BoxedApp<S> {
 
     fn native_view_draws(&self) -> (&[crate::NativeViewDraw], f32) {
         self.host.as_ref().map_or((&[], 1.0), |h| crate::native_view::present_draws(h.runtime().core()))
+    }
+
+    fn take_native_view_focus_command(&mut self) -> Option<crate::native_view::focus::ResponderCommand> {
+        self.host.as_mut()?.runtime_mut().core_mut().take_native_view_focus_command()
+    }
+
+    fn apply_native_view_focus_events(&mut self, events: Vec<crate::native_view::focus::PlatformFocusEvent>) -> bool {
+        let Some(host) = self.host.as_mut() else {
+            return false;
+        };
+        let (core, mut app) = host.runtime_mut().split_mut();
+        core.apply_native_view_focus_events(&mut app, events)
     }
 
     #[cfg(feature = "accessibility")]
