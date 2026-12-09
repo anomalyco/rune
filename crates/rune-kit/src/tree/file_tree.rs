@@ -143,9 +143,11 @@ impl FileTree {
     }
 }
 
-/// Compares names as people sort them, in the interface's language: its alphabet, case aside,
-/// and runs of digits by value (`file2` before `file10`), by the OS's collator
-/// ([`rune::text::compare_names`]). Ties fall back to the exact text so the order is total.
+/// Compares names as people sort them, in the interface's language (`rune::text::set_language`):
+/// its alphabet, case aside, and runs of digits by value (`file2` before `file10`), delegating
+/// to [`rune::text::compare_names`] (the platform/browser collator when available, or a
+/// locale-tailored Latin natural fallback when no system collator or non-POSIX locale data is
+/// present). Ties fall back to the exact text so the order is total.
 pub fn natural_cmp(a: &str, b: &str) -> Ordering {
     rune::text::compare_names(a, b)
 }

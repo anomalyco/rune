@@ -1,15 +1,36 @@
 //! Name order as a person reads it, in the interface's language (`set_language`): the language's
-//! alphabet (German ä beside a, Swedish ä after z), case and width aside, and runs of digits by
-//! their value, so `file2` comes before `file10`. The OS's collator does it with its own data:
-//! Windows' `CompareStringEx` (`SORT_DIGITSASNUMBERS`), macOS's
-//! `CFStringCompareWithOptionsAndLocale` (`kCFCompareNumerically`, as Finder sorts). Elsewhere
-//! (Linux, the web) a natural order by case-folded characters and digit runs stands in. No
-//! collation data of Rune's own.
+//! alphabet (German ä beside a, Swedish ä after z, Turkish ç/ğ/ı/İ/ö/ş/ü in place), case and width
+//! aside, and runs of digits by their value, so `file2` comes before `file10`. Platform collators
+//! supply full CLDR/OS collation with no bundled tables:
+//! - Windows: `CompareStringEx` (`SORT_DIGITSASNUMBERS`).
+//! - macOS / iOS: `CFStringCompareWithOptionsAndLocale` (`kCFCompareNumerically`, as Finder sorts).
+//! - Web (`wasm32`): browser `Intl.Collator` (`numeric: true`, `sensitivity: "accent"`).
+//! - Linux / Unix: runtime-loaded system `libicui18n` (`ucol_strcollUTF8`), else thread-local
+//!   POSIX `newlocale`/`strcoll_l` when a non-`C`/`POSIX` UTF-8 locale is installed.
+//! - Fallback (minimal `C`/`POSIX` containers, static musl, Android, runtimes without
+//!   `Intl.Collator`): a zero-allocation two-pass Unicode Latin natural collator with language
+//!   tailorings (`collate/fallback.rs`).
 
 use std::cmp::Ordering;
 
-/// `a` against `b` as names sort for a person in the interface's language. Names the collator
-/// calls equal fall back to code points, so the order is total and stable.
+#[cfg(any(test, not(any(target_os = "macos", target_os = "ios"))))]
+mod fallback;
+#[cfg(any(test, not(any(target_os = "macos", target_os = "ios"))))]
+mod latin;
+#[cfg(all(unix, not(target_vendor = "apple"), not(target_os = "android")))]
+mod unix;
+#[cfg(target_arch = "wasm32")]
+mod web;
+#[cfg(test)]
+mod tests;
+
+/// `a` against `b` as names sort for a person in the interface's language (`set_language`).
+///
+/// Uses the platform collator on Windows, macOS/iOS, web (`Intl.Collator`), and Linux/Unix
+/// (system `libicui18n` or installed POSIX `strcoll_l` locale), falling back to a locale-tailored
+/// Latin natural order when no platform collator or non-POSIX locale data is available (for
+/// example minimal `C`/`POSIX` containers, static musl, or Android). Names the collator calls
+/// equal fall back to code points, so the order is total and stable.
 pub fn compare_names(a: &str, b: &str) -> Ordering {
     collate(a, b).then_with(|| a.cmp(b))
 }
@@ -53,7 +74,7 @@ fn collate(a: &str, b: &str) -> Ordering {
             1 => Ordering::Less,
             2 => Ordering::Equal,
             3 => Ordering::Greater,
-            _ => natural(a, b),
+            _ => fallback::compare(a, b, super::language::chosen_tag().as_deref()),
         }
     })
 }
@@ -82,39 +103,35 @@ fn collate(a: &str, b: &str) -> Ordering {
     })
 }
 
-#[cfg(not(any(windows, target_os = "macos", target_os = "ios")))]
+#[cfg(all(unix, not(target_vendor = "apple"), not(target_os = "android")))]
 fn collate(a: &str, b: &str) -> Ordering {
-    natural(a, b)
+    unix::collate(a, b)
 }
 
-/// Characters case-folded, and each run of ASCII digits by its value (leading zeros aside).
-#[cfg(not(any(target_os = "macos", target_os = "ios")))]
-fn natural(a: &str, b: &str) -> Ordering {
-    let (mut x, mut y) = (a.chars().peekable(), b.chars().peekable());
-    loop {
-        match (x.peek().copied(), y.peek().copied()) {
-            (None, None) => return Ordering::Equal,
-            (None, Some(_)) => return Ordering::Less,
-            (Some(_), None) => return Ordering::Greater,
-            (Some(c), Some(d)) if c.is_ascii_digit() && d.is_ascii_digit() => {
-                let run = |it: &mut std::iter::Peekable<std::str::Chars<'_>>| {
-                    let mut s = String::new();
-                    while let Some(c) = it.peek().copied().filter(char::is_ascii_digit) {
-                        s.push(c);
-                        it.next();
-                    }
-                    s.trim_start_matches('0').to_owned()
-                };
-                let (m, n) = (run(&mut x), run(&mut y));
-                let by_value = m.len().cmp(&n.len()).then_with(|| m.cmp(&n));
-                if by_value != Ordering::Equal { return by_value; }
-            }
-            (Some(c), Some(d)) => {
-                let by_char = c.to_lowercase().cmp(d.to_lowercase());
-                if by_char != Ordering::Equal { return by_char; }
-                x.next();
-                y.next();
-            }
-        }
+#[cfg(target_arch = "wasm32")]
+fn collate(a: &str, b: &str) -> Ordering {
+    web::collate(a, b)
+}
+
+#[cfg(not(any(
+    windows,
+    target_os = "macos",
+    target_os = "ios",
+    target_arch = "wasm32",
+    all(unix, not(target_vendor = "apple"), not(target_os = "android")),
+)))]
+fn collate(a: &str, b: &str) -> Ordering {
+    use std::cell::RefCell;
+
+    thread_local! {
+        static TAG: RefCell<(u64, Option<String>)> = const { RefCell::new((u64::MAX, None)) };
     }
+    TAG.with_borrow_mut(|(epoch, tag)| {
+        let now = super::language::epoch();
+        if *epoch != now {
+            *epoch = now;
+            *tag = super::language::chosen_tag();
+        }
+        fallback::compare(a, b, tag.as_deref())
+    })
 }

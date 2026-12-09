@@ -41,6 +41,13 @@ fn natural_order_counts_digits_and_ignores_case() {
     assert_eq!(v, ["a", "B", "file1", "File2", "file10"]);
 }
 
+#[test]
+fn natural_order_places_accented_latin_before_z() {
+    let mut v = vec!["zebra", "école", "café", "file10", "file2"];
+    v.sort_by(|a, b| natural_cmp(a, b));
+    assert_eq!(v, ["café", "école", "file2", "file10", "zebra"]);
+}
+
 // on_menu & scroll_bar ---------------------------------------------------------------------
 
 use rune::{Cx, Direction, El, Env, Key, KeyEvent, Mods, PointerPress, Runtime, ScrollBars, col, row};
