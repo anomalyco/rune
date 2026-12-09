@@ -9,7 +9,8 @@ use std::ptr;
 use objc2::rc::Retained;
 use objc2::runtime::AnyObject;
 use objc2::{ClassType, msg_send, sel};
-use objc2_app_kit::NSView;
+use objc2_app_kit::{NSResponder, NSView, NSWindow};
+use objc2_foundation::NSObjectProtocol;
 
 use super::super::focus::FocusDir;
 use super::views::TAB_STOP_CLASS_NAME;
@@ -57,57 +58,29 @@ pub(super) fn is_tab_stop(obj: &AnyObject) -> bool {
 }
 
 /// Returns a retained snapshot of `view`'s direct subviews.
-///
-/// # Safety
-/// Caller guarantees AppKit main thread and a live `NSView` (`AnyObject`).
-unsafe fn direct_subviews(view: &AnyObject) -> Vec<Retained<AnyObject>> {
-    // SAFETY: main-thread `-[NSView subviews]` read and per-element retain.
-    unsafe {
-        let subs: *mut AnyObject = msg_send![view, subviews];
-        let Some(subs) = subs.as_ref() else {
-            return Vec::new();
-        };
-        let count: usize = msg_send![subs, count];
-        let mut out = Vec::with_capacity(count);
-        for i in 0..count {
-            let child: *mut AnyObject = msg_send![subs, objectAtIndex: i];
-            if let Some(ret) = Retained::retain(child) {
-                out.push(ret);
-            }
-        }
-        out
-    }
+fn direct_subviews(view: &NSView) -> Vec<Retained<NSView>> {
+    let subs = view.subviews();
+    (0..subs.count()).map(|i| subs.objectAtIndex(i)).collect()
 }
 
 /// Depth-first traversal of visible descendants of `root`, stopping recursion at matching views
 /// so `NSTextField` field editors and `WKWebView` private subviews remain untouched.
-///
-/// # Safety
-/// Caller guarantees AppKit main thread and live `NSView` pointers.
-unsafe fn collect_descendants(
-    root: &AnyObject,
-    predicate: &dyn Fn(&AnyObject) -> bool,
-    out: &mut Vec<Retained<AnyObject>>,
+fn collect_descendants(
+    root: &NSView,
+    predicate: &dyn Fn(&NSView) -> bool,
+    out: &mut Vec<Retained<NSView>>,
 ) {
-    // SAFETY: caller guarantees main thread and live `NSView`.
-    let children = unsafe { direct_subviews(root) };
-    for child in children {
+    for child in direct_subviews(root) {
         if out.len() >= MAX_KEY_VIEW_CHAIN {
             return;
         }
-        if is_tab_stop(&child) {
-            continue;
-        }
-        // SAFETY: main-thread `-[NSView isHidden]` read on retained subview.
-        let hidden: bool = unsafe { msg_send![&*child, isHidden] };
-        if hidden {
+        if is_tab_stop(&child) || child.isHidden() {
             continue;
         }
         if predicate(&child) {
             out.push(child);
         } else {
-            // SAFETY: caller guarantees main thread; `child` is retained.
-            unsafe { collect_descendants(&child, predicate, out) };
+            collect_descendants(&child, predicate, out);
         }
     }
 }
@@ -116,72 +89,40 @@ unsafe fn collect_descendants(
 /// first (respecting macOS Full Keyboard Access and skipping `NSTextField` field editors /
 /// `WKWebView` internals), falling back to `acceptsFirstResponder == YES` only when no
 /// `canBecomeKeyView` descendant exists.
-///
-/// # Safety
-/// Caller guarantees AppKit main thread and a live `NSView` (`container`).
-unsafe fn collect_key_candidates(container: &AnyObject) -> Vec<Retained<AnyObject>> {
+fn collect_key_candidates(container: &NSView) -> Vec<Retained<NSView>> {
     let mut out = Vec::new();
-    // SAFETY: caller guarantees main thread and live `NSView` tree.
-    unsafe {
-        collect_descendants(
-            container,
-            &|v| {
-                // SAFETY: `v` is a retained live `NSView` queried on the AppKit main thread.
-                unsafe { msg_send![v, canBecomeKeyView] }
-            },
-            &mut out,
-        );
-    }
+    collect_descendants(container, &NSView::canBecomeKeyView, &mut out);
     if !out.is_empty() {
         return out;
     }
-    // SAFETY: caller guarantees main thread and live `NSView` tree.
-    unsafe {
-        collect_descendants(
-            container,
-            &|v| {
-                // SAFETY: `v` is a retained live `NSView` queried on the AppKit main thread.
-                unsafe { msg_send![v, acceptsFirstResponder] }
-            },
-            &mut out,
-        );
-    }
+    collect_descendants(container, &|v| v.acceptsFirstResponder(), &mut out);
     out
 }
 
 /// Reorders `candidates` to honor any explicit in-container `nextKeyView` chain the application
 /// configured, preserving DFS order for unlinked candidates and breaking cycles cleanly.
-///
-/// # Safety
-/// Caller guarantees AppKit main thread and live `NSView` objects.
-unsafe fn order_by_existing_chain(
-    container: &AnyObject,
-    candidates: Vec<Retained<AnyObject>>,
-) -> Vec<Retained<AnyObject>> {
+fn order_by_existing_chain(
+    container: &NSView,
+    candidates: Vec<Retained<NSView>>,
+) -> Vec<Retained<NSView>> {
     if candidates.len() <= 1 {
         return candidates;
     }
-    let ptrs: Vec<*const AnyObject> = candidates.iter().map(Retained::as_ptr).collect();
+    let ptrs: Vec<*const NSView> = candidates.iter().map(Retained::as_ptr).collect();
     let mut has_pred = vec![false; candidates.len()];
     let mut next_idx: Vec<Option<usize>> = vec![None; candidates.len()];
     let mut any_link = false;
 
     for (i, cand) in candidates.iter().enumerate() {
-        // SAFETY: main-thread `-[NSView nextKeyView]` and `isDescendantOf:` queries.
-        let nxt: *mut AnyObject = unsafe { msg_send![&**cand, nextKeyView] };
-        // SAFETY: `nxt` is null or a live `NSView *` on the main thread.
-        let Some(nxt_ref) = (unsafe { nxt.as_ref() }) else {
+        // SAFETY: `cand` is a live retained `NSView` on the main thread; AppKit keeps active
+        // key-view targets valid (or clears them on dealloc).
+        let Some(nxt) = (unsafe { cand.nextKeyView() }) else {
             continue;
         };
-        if is_tab_stop(nxt_ref) {
+        if is_tab_stop(&nxt) || !nxt.isDescendantOf(container) {
             continue;
         }
-        // SAFETY: main-thread `-[NSView isDescendantOf:]` query on live views.
-        let inside: bool = unsafe { msg_send![nxt_ref, isDescendantOf: container] };
-        if !inside {
-            continue;
-        }
-        if let Some(j) = ptrs.iter().position(|&p| ptr::eq(p, ptr::from_ref(nxt_ref)))
+        if let Some(j) = ptrs.iter().position(|&p| ptr::eq(p, Retained::as_ptr(&nxt)))
             && j != i
         {
             next_idx[i] = Some(j);
@@ -220,132 +161,96 @@ unsafe fn order_by_existing_chain(
 /// Links `before -> first -> ... -> last -> after` around the focusable views inside `container`.
 /// Leaves `after.nextKeyView = nil` so AppKit stops on the sentinel instead of wandering to
 /// unrelated window chrome or wrapping behind Rune's back.
-///
-/// # Safety
-/// Caller guarantees AppKit main thread and live `NSView` pointers.
-pub(super) unsafe fn link_key_views(before: &AnyObject, container: &AnyObject, after: &AnyObject) {
-    // SAFETY: caller guarantees main thread and live `NSView` references.
-    let candidates = unsafe { collect_key_candidates(container) };
-    // SAFETY: caller guarantees main thread and live `NSView` references.
-    let ordered = unsafe { order_by_existing_chain(container, candidates) };
-    let nil: *const AnyObject = ptr::null();
+pub(super) fn link_key_views(before: &NSView, container: &NSView, after: &NSView) {
+    let candidates = collect_key_candidates(container);
+    let ordered = order_by_existing_chain(container, candidates);
     if ordered.is_empty() {
         // SAFETY: clearing stale `nextKeyView` links on owned sentinels on the main thread.
         unsafe {
-            let _: () = msg_send![before, setNextKeyView: nil];
-            let _: () = msg_send![after, setNextKeyView: nil];
+            before.setNextKeyView(None);
+            after.setNextKeyView(None);
         }
         return;
     }
-    // SAFETY: wiring `nextKeyView` across live `NSView`s in the same `ClipView` subtree.
+    // SAFETY: wiring `nextKeyView` across live `NSView`s in the same `ClipView` subtree;
+    // AppKit retains every mounted subview and `Backend` owns both sentinel views.
     unsafe {
-        let _: () = msg_send![before, setNextKeyView: &*ordered[0]];
+        before.setNextKeyView(Some(&*ordered[0]));
         for pair in ordered.windows(2) {
-            let cur_next: *mut AnyObject = msg_send![&*pair[0], nextKeyView];
-            if !ptr::eq(cur_next.cast_const(), Retained::as_ptr(&pair[1])) {
-                let _: () = msg_send![&*pair[0], setNextKeyView: &*pair[1]];
+            let cur_next = pair[0].nextKeyView();
+            if cur_next.as_deref().is_none_or(|n| !ptr::eq(n, &*pair[1])) {
+                pair[0].setNextKeyView(Some(&*pair[1]));
             }
         }
         let last = &ordered[ordered.len() - 1];
-        let _: () = msg_send![&**last, setNextKeyView: after];
-        let _: () = msg_send![after, setNextKeyView: nil];
+        last.setNextKeyView(Some(after));
+        after.setNextKeyView(None);
     }
 }
 
 /// Finds `container`'s sibling `before`/`after` sentinel views inside its `ClipView` superview
 /// and refreshes the key-view loop (invoked from `ContainerView::didAddSubview:`).
-///
-/// # Safety
-/// Caller guarantees AppKit main thread and live `container`.
-pub(super) unsafe fn link_key_views_for_container(container: &NSView) {
-    let cont_obj = (container as *const NSView).cast::<AnyObject>();
-    // SAFETY: main-thread `-[NSView superview]` read on live container.
-    let sup: *mut AnyObject = unsafe { msg_send![cont_obj, superview] };
-    // SAFETY: `sup` is null or a live `ClipView *` on the main thread.
-    let Some(sup) = (unsafe { sup.as_ref() }) else {
+pub(super) fn link_key_views_for_container(container: &NSView) {
+    // SAFETY: `container` is a live `NSView` on the main thread; its `ClipView` superview
+    // (when attached) is kept alive by `Backend` across this call.
+    let Some(sup) = (unsafe { container.superview() }) else {
         return;
     };
-    // SAFETY: main-thread read of `sup`'s direct subviews (`[before, container, after]`).
-    let subs = unsafe { direct_subviews(sup) };
+    let subs = direct_subviews(&sup);
     let mut stops = subs.into_iter().filter(|s| is_tab_stop(s));
     let (Some(before), Some(after)) = (stops.next(), stops.next()) else {
         return;
     };
-    // SAFETY: `before`, `cont_obj`, and `after` are live `NSView`s on the main thread.
-    unsafe { link_key_views(&before, &*cont_obj, &after) };
+    link_key_views(&before, container, &after);
 }
 
 /// Shared responder ancestry helper handling direct `NSView` descendants and `NSTextField` field
 /// editors (`NSTextView` whose `delegate` resides inside `root`).
-///
-/// # Safety
-/// Caller guarantees AppKit main thread and live ObjC objects (when non-null).
-unsafe fn is_responder_in(
-    responder: *mut AnyObject,
-    root: &AnyObject,
+fn is_responder_in(
+    responder: Option<&NSResponder>,
+    root: &NSView,
     include_root_and_stops: bool,
 ) -> bool {
-    // SAFETY: `responder` is null or a live `NSResponder *` on the main thread.
-    let Some(resp) = (unsafe { responder.as_ref() }) else {
+    let Some(resp) = responder else {
         return false;
     };
-    if ptr::eq(ptr::from_ref(resp), ptr::from_ref(root)) {
+    if ptr::eq(resp, root.as_super()) {
         return include_root_and_stops;
     }
     if !include_root_and_stops && is_tab_stop(resp) {
         return false;
     }
-    let ns_view_cls = NSView::class();
-    // SAFETY: standard main-thread `NSObject` / `NSView` class and ancestry queries.
-    unsafe {
-        let is_view: bool = msg_send![resp, isKindOfClass: ns_view_cls];
-        if !is_view {
-            return false;
-        }
-        let desc: bool = msg_send![resp, isDescendantOf: root];
-        if desc {
-            return true;
-        }
-        let has_delegate: bool = msg_send![resp, respondsToSelector: sel!(delegate)];
-        if has_delegate {
-            let del: *mut AnyObject = msg_send![resp, delegate];
-            if let Some(del) = del.as_ref() {
-                let del_is_view: bool = msg_send![del, isKindOfClass: ns_view_cls];
-                if del_is_view
-                    && (include_root_and_stops || !ptr::eq(ptr::from_ref(del), ptr::from_ref(root)))
-                {
-                    let del_desc: bool = msg_send![del, isDescendantOf: root];
-                    return del_desc;
-                }
-            }
-        }
-        false
+    let Some(resp_view) = resp.downcast_ref::<NSView>() else {
+        return false;
+    };
+    if resp_view.isDescendantOf(root) {
+        return true;
     }
+    if resp_view.respondsToSelector(sel!(delegate)) {
+        // SAFETY: `resp_view` responded to `delegate` on the main thread (e.g. an `NSTextField`
+        // field editor `NSTextView`); retaining the returned object keeps it live for the check.
+        let del: Option<Retained<AnyObject>> = unsafe { msg_send![resp_view, delegate] };
+        if let Some(del_view) = del.as_deref().and_then(|d| d.downcast_ref::<NSView>())
+            && (include_root_and_stops || !ptr::eq(del_view, root))
+        {
+            return del_view.isDescendantOf(root);
+        }
+    }
+    false
 }
 
 /// Whether `responder` is an app-owned descendant of `container` (excluding `container` itself
 /// and sentinel views), including an `NSTextField` field editor (`NSTextView`).
-///
-/// # Safety
-/// Caller guarantees AppKit main thread and live ObjC objects (when non-null).
-pub(super) unsafe fn is_responder_inside_container(
-    responder: *mut AnyObject,
-    container: &AnyObject,
+pub(super) fn is_responder_inside_container(
+    responder: Option<&NSResponder>,
+    container: &NSView,
 ) -> bool {
-    // SAFETY: forwarded to `is_responder_in`.
-    unsafe { is_responder_in(responder, container, false) }
+    is_responder_in(responder, container, false)
 }
 
 /// Whether `responder` equals or is a descendant of `root` (including sentinels and field editors).
-///
-/// # Safety
-/// Caller guarantees AppKit main thread and live ObjC objects (when non-null).
-pub(super) unsafe fn is_responder_inside_view(
-    responder: *mut AnyObject,
-    root: &AnyObject,
-) -> bool {
-    // SAFETY: forwarded to `is_responder_in`.
-    unsafe { is_responder_in(responder, root, true) }
+pub(super) fn is_responder_inside_view(responder: Option<&NSResponder>, root: &NSView) -> bool {
+    is_responder_in(responder, root, true)
 }
 
 /// Transfers first responder into `container` starting from its first (`Forward`) or last
@@ -353,91 +258,76 @@ pub(super) unsafe fn is_responder_inside_view(
 /// `selectKeyViewPrecedingView:` first so `NSWindow.keyViewSelectionDirection` is set for
 /// `WKWebView`, falling back to `makeFirstResponder:` if AppKit skipped over candidates (e.g.
 /// `acceptsFirstResponder`-only views). If no descendant accepts, restores `winit_view`.
-///
-/// # Safety
-/// Caller guarantees AppKit main thread and live `NSWindow` / `NSView` references.
-pub(super) unsafe fn enter_container(
-    window: &AnyObject,
-    winit_view: &AnyObject,
-    clip: &AnyObject,
-    before: &AnyObject,
-    container: &AnyObject,
-    after: &AnyObject,
+pub(super) fn enter_container(
+    window: &NSWindow,
+    winit_view: &NSView,
+    clip: &NSView,
+    before: &NSView,
+    container: &NSView,
+    after: &NSView,
     dir: FocusDir,
 ) -> bool {
-    // SAFETY: main-thread visibility query on live `ClipView`.
-    let hidden: bool = unsafe { msg_send![clip, isHidden] };
-    if hidden {
+    if clip.isHidden() {
         return false;
     }
-    // SAFETY: caller guarantees main thread and live views.
-    unsafe { link_key_views(before, container, after) };
+    link_key_views(before, container, after);
 
     let _guard = Guard::enter(&ENTERING);
-    // SAFETY: `selectKeyViewFollowingView:` / `selectKeyViewPrecedingView:` set AppKit's key-view
+    // `selectKeyViewFollowingView:` / `selectKeyViewPrecedingView:` set AppKit's key-view
     // selection direction (`NSSelectingNext` / `NSSelectingPrevious`) so `WKWebView` focuses its
     // first or last focusable DOM element.
-    unsafe {
-        if dir.is_backward() {
-            let _: () = msg_send![window, selectKeyViewPrecedingView: after];
-        } else {
-            let _: () = msg_send![window, selectKeyViewFollowingView: before];
-        }
-        let resp: *mut AnyObject = msg_send![window, firstResponder];
-        if is_responder_inside_container(resp, container) {
+    if dir.is_backward() {
+        window.selectKeyViewPrecedingView(after);
+    } else {
+        window.selectKeyViewFollowingView(before);
+    }
+    if is_responder_inside_container(window.firstResponder().as_deref(), container) {
+        return true;
+    }
+    // Fallback: try `makeFirstResponder:` directly on the first/last candidate.
+    let candidates = order_by_existing_chain(container, collect_key_candidates(container));
+    let indices: Box<dyn Iterator<Item = usize>> = if dir.is_backward() {
+        Box::new((0..candidates.len()).rev())
+    } else {
+        Box::new(0..candidates.len())
+    };
+    for idx in indices {
+        if window.makeFirstResponder(Some(candidates[idx].as_super()))
+            && is_responder_inside_container(window.firstResponder().as_deref(), container)
+        {
             return true;
-        }
-        // Fallback: try `makeFirstResponder:` directly on the first/last candidate.
-        let candidates = order_by_existing_chain(container, collect_key_candidates(container));
-        let indices: Box<dyn Iterator<Item = usize>> = if dir.is_backward() {
-            Box::new((0..candidates.len()).rev())
-        } else {
-            Box::new(0..candidates.len())
-        };
-        for idx in indices {
-            let ok: bool = msg_send![window, makeFirstResponder: &*candidates[idx]];
-            if ok {
-                let after_resp: *mut AnyObject = msg_send![window, firstResponder];
-                if is_responder_inside_container(after_resp, container) {
-                    return true;
-                }
-            }
         }
     }
     drop(_guard);
-    // SAFETY: nothing inside `container` accepted focus; restore Rune's content view if focus
-    // landed on a sentinel inside `clip`.
-    let _restored = unsafe { reclaim_to_content_view(window, winit_view, Some(clip)) };
+    // Nothing inside `container` accepted focus; restore Rune's content view if focus landed on a
+    // sentinel inside `clip`.
+    let _restored = reclaim_to_content_view(window, winit_view, Some(clip));
     false
 }
 
 /// Restores `winit_view` as `window.firstResponder` when `firstResponder` is currently inside
 /// `scope` (or any view when `scope` is `None`), or when AppKit reset `firstResponder` to `window`
 /// itself / `nil` after hiding or detaching a focused native view.
-///
-/// # Safety
-/// Caller guarantees AppKit main thread and live `NSWindow` / `NSView` references.
-pub(super) unsafe fn reclaim_to_content_view(
-    window: &AnyObject,
-    winit_view: &AnyObject,
-    scope: Option<&AnyObject>,
+pub(super) fn reclaim_to_content_view(
+    window: &NSWindow,
+    winit_view: &NSView,
+    scope: Option<&NSView>,
 ) -> bool {
     let _guard = Guard::enter(&RECLAIMING);
-    // SAFETY: main-thread `firstResponder` inspection and `makeFirstResponder:` restoration.
-    unsafe {
-        let resp: *mut AnyObject = msg_send![window, firstResponder];
-        if ptr::eq(resp.cast_const(), ptr::from_ref(winit_view)) {
-            return true;
-        }
-        let should_reclaim = resp.is_null()
-            || ptr::eq(resp.cast_const(), ptr::from_ref(window))
-            || match scope {
-                Some(root) => is_responder_inside_view(resp, root),
-                None => true,
-            };
-        if !should_reclaim {
-            return false;
-        }
-        msg_send![window, makeFirstResponder: winit_view]
+    let resp = window.firstResponder();
+    if resp.as_deref().is_some_and(|r| ptr::eq(r, winit_view.as_super())) {
+        return true;
     }
+    let should_reclaim = match resp.as_deref() {
+        None => true,
+        Some(r) if ptr::eq(r, window.as_super()) => true,
+        Some(r) => match scope {
+            Some(root) => is_responder_inside_view(Some(r), root),
+            None => true,
+        },
+    };
+    if !should_reclaim {
+        return false;
+    }
+    window.makeFirstResponder(Some(winit_view.as_super()))
 }
