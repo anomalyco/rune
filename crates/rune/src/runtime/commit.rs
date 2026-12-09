@@ -734,7 +734,7 @@ impl RuntimeCore {
         // Settle layout reads first so a field that mounts once a rect is known is in `nodes`.
         measured = self.settle_layout_reads(app, measured, tx);
         for _ in 0..4 {
-            if !self.sync_requested_focus(app, &mut measured.nodes, measured.defaults.no_focus_rescue) { break; }
+            if !self.sync_requested_focus(app, &mut measured.nodes, &measured.memo_reused, measured.defaults.no_focus_rescue) { break; }
             self.discard_measured_for(measured, crate::memo::retained::RetainedFallbackReason::FocusOrIme);
             measured = self.measure(app, tx);
             measured = self.settle_layout_reads(app, measured, tx);
@@ -760,7 +760,7 @@ impl RuntimeCore {
             let mut next_measured = self.measure_commit(app, &follow_tx);
             next_measured = self.settle_layout_reads(app, next_measured, &follow_tx);
             for _ in 0..4 {
-                if !self.sync_requested_focus(app, &mut next_measured.nodes, next_measured.defaults.no_focus_rescue) { break; }
+                if !self.sync_requested_focus(app, &mut next_measured.nodes, &next_measured.memo_reused, next_measured.defaults.no_focus_rescue) { break; }
                 self.discard_measured_for(next_measured, crate::memo::retained::RetainedFallbackReason::FocusOrIme);
                 next_measured = self.measure(app, &follow_tx);
                 next_measured = self.settle_layout_reads(app, next_measured, &follow_tx);
