@@ -19,6 +19,7 @@ pub(in crate::runtime) struct InteractionStamp {
     pub(in crate::runtime) hover_captured_hash: Option<u64>,
     pub(in crate::runtime) tint_hash: Option<u64>,
     pub(in crate::runtime) hover_hash: u64,
+    pub(in crate::runtime) hover_paused: bool,
     pub(in crate::runtime) hold_held: bool,
     pub(in crate::runtime) hold_released: bool,
     pub(in crate::runtime) focus_keyboard: bool,
@@ -65,6 +66,7 @@ impl crate::runtime::RuntimeCore {
             hover_captured_hash: hash_opt(self.hover_captured_path()),
             tint_hash: hash_opt(self.pointer.tint_path()),
             hover_hash: hh.finish(),
+            hover_paused: self.pointer.hover_paused,
             hold_held: self.pointer.hover_hold.held(),
             hold_released: self.pointer.hover_hold.released(),
             focus_keyboard,
@@ -81,7 +83,7 @@ impl crate::runtime::RuntimeCore {
         let Some(prev) = self.pointer.last_interaction else { return true };
         let now = self.interaction_stamp();
         if prev == now {
-            return (now.hold_held || now.hold_released) && !self.layout_moving();
+            return now.hold_held && !self.layout_moving();
         }
         if now.pos.is_none() && !now.focus_keyboard && !self.pointer.captured() && self.pointer.active_tracks_empty() {
             let prev_ignoring_geom = InteractionStamp { hit_geom_gen: now.hit_geom_gen, ..prev };
@@ -93,7 +95,7 @@ impl crate::runtime::RuntimeCore {
     /// True when `finish_paint_frame` must run `refresh_hover_for_build` / `update_interaction`
     /// even though `update_hit_geom_gens` saw unchanged hit/hover geometry on the same built tree.
     pub(in crate::runtime) fn needs_build_interaction(&self) -> bool {
-        if self.pointer.hover_dirty || !self.pointer.hover_delays.is_empty() {
+        if self.pointer.hover_dirty || self.pointer.hover_delays.waiting() {
             return true;
         }
         let Some(prev) = self.pointer.last_interaction else { return true };

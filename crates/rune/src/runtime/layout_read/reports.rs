@@ -68,6 +68,14 @@ pub(in crate::runtime) struct ReportGates {
     pub(in crate::runtime) visible_passes: usize,
 }
 
+impl ReportGates {
+    /// Trims oversized observer-input scratch buffers at rest without discarding active entries.
+    pub(in crate::runtime) fn rest(&mut self) {
+        crate::runtime::rest::shrink_vec(&mut self.drawn.rects, 32);
+        crate::runtime::rest::shrink_vec(&mut self.visible.entries, 32);
+    }
+}
+
 #[inline]
 fn scroll_offsets_hash(scrolls: &HashMap<NodeId, ScrollState>) -> u64 {
     if scrolls.is_empty() {
@@ -92,8 +100,9 @@ impl RuntimeCore {
     /// that were just laid out).
     pub(in crate::runtime) fn report_layout(&mut self) {
         let quiet = !self.layout_feedback_open();
-        self.report_rects(quiet, false);
-        self.report_rects(quiet, true);
+        let mut scroll_hash = None;
+        self.report_rects(quiet, false, &mut scroll_hash);
+        self.report_rects(quiet, true, &mut scroll_hash);
     }
 
     /// The host's window content moved to `origin`, its top-left in global screen points.
@@ -103,7 +112,8 @@ impl RuntimeCore {
     pub(crate) fn set_window_origin(&mut self, origin: (f32, f32)) -> bool {
         if !self.host.set_window_origin(origin) { return false; }
         self.commit.step_feedback(FeedbackEvent::Reopened);
-        self.report_rects(false, true)
+        let mut scroll_hash = None;
+        self.report_rects(false, true, &mut scroll_hash)
     }
 
     /// Queues `on_drawn_layout` for elements whose drawn rect moved or whose display scale
@@ -220,17 +230,18 @@ impl RuntimeCore {
 
     /// Queues `on_layout`, or `on_screen_layout` when `screen`, for rects that moved (or, for
     /// `on_layout`, whose display scale changed); true when it queued any.
-    fn report_rects(&mut self, quiet: bool, screen: bool) -> bool {
+    fn report_rects(&mut self, quiet: bool, screen: bool, scroll_hash: &mut Option<u64>) -> bool {
         let observers = self.node_lists();
         let observers = if screen { &observers.on_screen_layout } else { &observers.on_layout };
         if observers.is_empty() && self.commit.layout_fired_empty(screen) { return false; }
         let ((ox, oy), k) = if screen { (self.host.window_origin(), self.host.zoom()) } else { ((0.0, 0.0), 1.0) };
         let scale = self.env.scale.to_bits();
+        let scroll_hash = *scroll_hash.get_or_insert_with(|| scroll_offsets_hash(&self.scroll.scrolls));
         let stamp = LayoutGate {
             commit_gen: self.commit.commit_gen(),
             nodes_gen: self.tree.nodes_gen(),
             live_layout_gen: self.frame.live_layout_gen,
-            scroll_hash: scroll_offsets_hash(&self.scroll.scrolls),
+            scroll_hash,
             scale_bits: scale,
             origin_bits: (ox.to_bits(), oy.to_bits()),
             zoom_bits: k.to_bits(),

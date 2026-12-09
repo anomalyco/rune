@@ -140,8 +140,7 @@ impl RuntimeCore {
         None
     }
 
-    fn window_clip_of_parent(&self, parent: Option<usize>, scale: f32, page_top: f32) -> Option<[f32; 4]> {
-        let raw = self.screen_clip_of_parent(parent);
+    fn window_clip_from_raw(raw: [f32; 4], scale: f32, page_top: f32) -> Option<[f32; 4]> {
         if raw == NO_CLIP {
             return None;
         }
@@ -232,45 +231,60 @@ impl RuntimeCore {
         let nodes_gen = self.tree.nodes_gen();
         let (top_bits, view_bits, vp_w_bits, scale_bits) =
             (top.to_bits(), view.to_bits(), self.viewport.0.to_bits(), s.to_bits());
-        {
+        let mut entries = std::mem::take(&mut self.tree.report_gates.visible.entries);
+        let header_same = {
             let gate = &self.tree.report_gates.visible;
-            if gate.active
+            gate.active
                 && gate.commit_gen == commit_gen
                 && gate.nodes_gen == nodes_gen
                 && gate.page_top_bits == top_bits
                 && gate.page_view_bits == view_bits
                 && gate.vp_w_bits == vp_w_bits
                 && gate.scale_bits == scale_bits
-                && gate.entries.len() == observers.on_visible.len()
-                && observers.on_visible.iter().zip(&gate.entries).all(|(&i, &prev)| {
-                    self.visible_input_for(i, top) == prev
-                })
-            {
-                return false;
+                && entries.len() == observers.on_visible.len()
+        };
+        let mut same = header_same;
+        if header_same {
+            for (k, &i) in observers.on_visible.iter().enumerate() {
+                let input = self.visible_input_for(i, top);
+                if entries[k] != input {
+                    entries[k] = input;
+                    same = false;
+                    for (slot, &j) in entries[k + 1..].iter_mut().zip(&observers.on_visible[k + 1..]) {
+                        *slot = self.visible_input_for(j, top);
+                    }
+                    break;
+                }
             }
+        } else {
+            entries.clear();
+            entries.extend(observers.on_visible.iter().map(|&i| self.visible_input_for(i, top)));
+        }
+        if same {
+            self.tree.report_gates.visible.entries = entries;
+            return false;
         }
         #[cfg(test)]
         { self.tree.report_gates.visible_passes += 1; }
         let (last, mut seen) = self.commit.take_visible_fired();
         let mut queued = false;
-        for &i in &observers.on_visible {
+        for (&i, &inp) in observers.on_visible.iter().zip(&entries) {
             let n = &self.tree.nodes[i];
             if self.subtree_exiting(i) { continue; }
-            let Some(&drawn) = self.paint.drawn.get(i) else { continue };
+            let Some(drawn) = inp.drawn.map(|r| r.map(f32::from_bits)) else { continue };
             let Some(h) = n.handlers.get() else { continue };
             let has_vis = h.on_visible.is_some();
             let has_int = h.on_intersection.is_some();
             if !has_vis && !has_int { continue; }
-            let opacity = self.paint.inh_scratch.get(i).map_or(0.0, |h| h.opacity);
-            let opaque = opacity > 0.0 && self.tree.effective_layer_opacity(i) > 0.0;
+            let opaque = inp.opaque;
+            let raw_clip = inp.clip.map(f32::from_bits);
             let target = [drawn[0], drawn[1] - top, drawn[2], drawn[3]];
             let prev = last.get(&n.id).copied().unwrap_or_default();
             let mut next = VisibleState::default();
             let mut queue_vis = None;
             if has_vis {
                 let on = opaque && {
-                    let raw = self.screen_clip_of_parent(n.parent());
-                    let clip = [raw[0] / s, raw[1] / s - top, raw[2] / s, raw[3] / s - top];
+                    let clip = [raw_clip[0] / s, raw_clip[1] / s - top, raw_clip[2] / s, raw_clip[3] / s - top];
                     on_screen_clipped(target, clip, (self.viewport.0, view))
                 };
                 next.visible = on;
@@ -281,16 +295,16 @@ impl RuntimeCore {
             let mut queue_int = None;
             if let Some(obs) = h.on_intersection.as_deref() {
                 let (root, clip) = match obs.root.as_deref() {
-                    Some(selector) => match self.find_ancestor_named(n.parent(), selector) {
-                        Some(root_idx) => (
-                            self.paint.drawn.get(root_idx).map(|&r| [r[0], r[1] - top, r[2], r[3]]),
-                            self.intermediate_clip_between(n.parent(), root_idx, top),
-                        ),
-                        None => (None, None),
-                    },
+                    Some(_) => (
+                        inp.root_drawn.map(|r| {
+                            let r = r.map(f32::from_bits);
+                            [r[0], r[1] - top, r[2], r[3]]
+                        }),
+                        inp.inter_clip.map(|r| r.map(f32::from_bits)),
+                    ),
                     None => (
                         Some([0.0, 0.0, self.viewport.0, view]),
-                        self.window_clip_of_parent(n.parent(), s, top),
+                        Self::window_clip_from_raw(raw_clip, s, top),
                     ),
                 };
                 let entry = compute_intersection(target, root, obs.root_margin, clip, opaque);
@@ -315,9 +329,6 @@ impl RuntimeCore {
             }
         }
         self.commit.set_visible_fired(seen, last);
-        let mut entries = std::mem::take(&mut self.tree.report_gates.visible.entries);
-        entries.clear();
-        entries.extend(observers.on_visible.iter().map(|&i| self.visible_input_for(i, top)));
         let gate = &mut self.tree.report_gates.visible;
         gate.active = true;
         gate.commit_gen = commit_gen;

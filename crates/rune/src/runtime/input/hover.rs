@@ -548,8 +548,6 @@ impl RuntimeCore {
         }
     }
 
-
-
     #[cfg(test)]
     fn hovered_alone(&self) -> Option<usize> {
         let top = self.pointer.pos.and_then(|(x, y)| self.top_hover_hit(x, y));
@@ -561,8 +559,6 @@ impl RuntimeCore {
     fn keyboard_within(&self, i: usize) -> bool {
         self.kbd.focus.keyboard() && self.focus_within(i)
     }
-
-
 
     #[cfg(test)]
     fn shared_hovered(&self) -> Vec<Rc<str>> {
@@ -669,6 +665,8 @@ impl RuntimeCore {
     /// Retargets the hover, press and press-scale tracks. `held` is the hold `refresh_hover`
     /// just decided; without it (a commit's pass) this decides it.
     pub(in crate::runtime) fn update_interaction(&mut self, held: Option<bool>) -> bool {
+        let from_build = held.is_some();
+        let was_held = self.pointer.hover_hold.held();
         let flips_ready = std::mem::replace(&mut self.pointer.hover_hold.flips_ready, false);
         if !self.tree.built_matches() {
             self.pointer.hover_hold.flips.clear();
@@ -784,7 +782,10 @@ impl RuntimeCore {
         self.pointer.hover_hold.flips = flips;
         self.pointer.hover_hold.candidates = candidates;
         self.pointer.hover_hold.set_held(held);
-        self.pointer.hover_dirty = false;
+        // When pre-paint `update_interaction(None)` ends an expired scroll hold, keep
+        // `hover_dirty` set so `finish_paint_frame` still runs `refresh_hover_for_build`
+        // to emit hovered / hover_within / link transitions.
+        self.pointer.hover_dirty = !from_build && was_held && !held;
         self.pointer.last_interaction = Some(self.interaction_stamp());
         changed
     }

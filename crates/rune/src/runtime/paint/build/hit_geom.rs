@@ -33,6 +33,7 @@ impl RuntimeCore {
             let node = &self.tree.nodes[i];
             if (node.key.is_some() && !node.focus.hover_below)
                 || (check_interaction && node_tracks_interaction(node))
+                || node.vis.cold.get().is_some_and(|c| c.slant != 0.0)
             {
                 if !self.node_hit_geom_same(prev, i, any_turned) {
                     return true;
@@ -69,6 +70,7 @@ impl RuntimeCore {
                     let node = &self.tree.nodes[j];
                     let check_own = layer.own.get(j).copied().unwrap_or(false)
                         && (node.above.is_some()
+                            || node.is_portal_surface()
                             || node.handlers.get().is_some_and(crate::el::Handlers::takes_hit)
                             || node.focus.get().is_some_and(|f| f.enabled));
                     let check_host = layer.host_nodes.as_ref().is_some_and(|hn| hn.get(j).copied().unwrap_or(false));
@@ -100,7 +102,12 @@ impl RuntimeCore {
             })
         };
         if hits_same && help_same {
-            return hit_has_turn || (any_turned && help_has_turn(&self.hit.help_hits));
+            let slant_moved = self.hit.hits.iter().any(|&(id, _)| {
+                let Some(&i) = self.tree.node_index.get(&id) else { return true };
+                self.tree.nodes[i].vis.cold.get().is_some_and(|c| c.slant != 0.0)
+                    && !same_f32_4(self.paint.drawn[i], prev.drawn[i])
+            });
+            return hit_has_turn || slant_moved || (any_turned && help_has_turn(&self.hit.help_hits));
         }
         let mut bounds = [f32::INFINITY, f32::INFINITY, f32::NEG_INFINITY, f32::NEG_INFINITY];
         let mut has_drag = false;

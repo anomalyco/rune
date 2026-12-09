@@ -1,6 +1,9 @@
 use std::rc::Rc;
 
-use crate::{Color, Cx, El, Env, IntersectionSpec, Live, Runtime, ScrollSpec, Transition, col, el, row, text};
+use crate::{
+    Color, Cx, El, Env, IntersectionSpec, Live, OverlayTarget, Runtime, ScrollSpec, Transition,
+    col, el, row, text,
+};
 use crate::runtime::motion::props::P_HOVER;
 
 #[test]
@@ -8,6 +11,7 @@ fn interaction_stamp_skips_static_animation_and_updates_on_move_or_unkeyed_hover
     struct S {
         spinner_angle: Live<f32>,
         unkeyed_offset: Live<[f32; 2]>,
+        slanted_offset: Live<[f32; 2]>,
         hovers: Vec<bool>,
     }
 
@@ -29,23 +33,42 @@ fn interaction_stamp_skips_static_animation_and_updates_on_move_or_unkeyed_hover
             .fill(Color::WHITE)
             .hover(Color::BLACK)
             .live_offset(&s.unkeyed_offset);
+        // Unkeyed slanted hit target behind a narrow clip: sliding it can keep its clipped hit
+        // rect identical while its slanted edges move across the pointer.
+        let slanted_host = el()
+            .absolute(10.0, 120.0)
+            .size(20.0, 24.0)
+            .clip_rounded(0.0)
+            .child(
+                el().absolute(-20.0, 0.0)
+                    .size(80.0, 24.0)
+                    .slant(0.35)
+                    .live_offset(&s.slanted_offset)
+                    .on_hover_change(|_: &mut S, _, _| {}),
+            );
         let spinner = el()
             .absolute(10.0, 80.0)
             .size(20.0, 20.0)
             .fill(Color::WHITE)
             .live_rotation(&s.spinner_angle);
-        col().size(240.0, 160.0).child(btn).child(unkeyed).child(spinner)
+        col().size(240.0, 160.0).child(btn).child(unkeyed).child(slanted_host).child(spinner)
     }
 
     let state = S {
         spinner_angle: Live::new(0.0),
         unkeyed_offset: Live::new([0.0, 0.0]),
+        slanted_offset: Live::new([0.0, 0.0]),
         hovers: Vec::new(),
     };
     let mut rt = Runtime::new(state, view, (240.0, 160.0), Env::new(true, 1.0));
     rt.frame(0.0);
 
-    // Pointer outside window: static spinner animations run zero interaction passes.
+    // Warm `last_interaction`, then leave the window so steady pointer-away spinner frames run 0 passes.
+    rt.pointer_move(30.0, 20.0);
+    rt.frame(1.0 / 60.0);
+    rt.pointer_leave();
+    rt.frame(1.0 / 60.0);
+    assert!(rt.core().pointer.last_interaction.is_some(), "last_interaction warmed before leave");
     let passes_away0 = rt.core().pointer.hover_hold().interaction_passes;
     rt.state.spinner_angle.set(0.5);
     rt.frame(1.0 / 60.0);
@@ -54,6 +77,7 @@ fn interaction_stamp_skips_static_animation_and_updates_on_move_or_unkeyed_hover
     assert_eq!(rt.core().pointer.hover_hold().interaction_passes, passes_away0, "pointer away skips update_interaction");
 
     // Hover button and warm hover_snapshot (as polled apps do via transaction()).
+    rt.state.hovers.clear();
     rt.pointer_move(30.0, 20.0);
     rt.frame(1.0 / 60.0);
     rt.frame(1.0 / 60.0);
@@ -70,6 +94,13 @@ fn interaction_stamp_skips_static_animation_and_updates_on_move_or_unkeyed_hover
     assert!(rt.core().tree.build_gen > build0, "paint ran");
     assert_eq!(rt.core().tree.hit_geom_gen, geom0, "spinner rotation kept hit_geom_gen");
     assert_eq!(rt.core().pointer.hover_hold().interaction_passes, passes0, "static animation skipped update_interaction");
+
+    // Sliding a slanted hit target behind a narrow clip bumps hit_geom_gen even if clipped hit rect matches.
+    let geom_before_slant = rt.core().tree.hit_geom_gen;
+    rt.state.slanted_offset.set([6.0, 0.0]);
+    rt.frame(1.0 / 60.0);
+    assert_ne!(rt.core().tree.hit_geom_gen, geom_before_slant, "slanted hit target motion bumps hit_geom_gen");
+    let _ = rt.core().hover_snapshot();
 
     // Pointer move + non-geometry build runs update_interaction ONCE (pre-build), not twice.
     rt.pointer_move(35.0, 20.0);
@@ -94,12 +125,22 @@ fn interaction_stamp_skips_static_animation_and_updates_on_move_or_unkeyed_hover
     rt.frame(1.0 / 60.0);
     assert_ne!(rt.core().tree.hit_geom_gen, geom_before_slide, "unkeyed hover node motion bumps hit_geom_gen");
     assert_eq!(rt.core().scene.store().target(unkeyed_id, P_HOVER), Some(1.0), "unkeyed hover node lit immediately");
+
+    // Window blur -> refocus clears `hover_paused` and marks `hover_dirty` so delayed hover re-arms.
+    rt.pointer_move(30.0, 20.0);
+    rt.frame(1.0 / 60.0);
+    rt.window_focus(false);
+    rt.frame(1.0 / 60.0);
+    rt.window_focus(true);
+    assert!(!rt.core().pointer.hover_paused);
+    assert!(rt.core().pointer.hover_dirty, "refocus marks hover_dirty when clearing hover_paused");
 }
 
 #[test]
 fn steady_text_rows_keep_hit_and_drag_gens_flat_and_bump_hit_gen_on_change() {
     struct S {
         spinner_opacity: Live<f32>,
+        body: String,
     }
 
     fn view(s: &S, _: &mut Cx<S>) -> El {
@@ -109,7 +150,7 @@ fn steady_text_rows_keep_hit_and_drag_gens_flat_and_bump_hit_gen_on_change() {
             .window_drag();
         let target = el()
             .key("target")
-            .size(120.0, 40.0)
+            .size(120.0, 32.0)
             .fill(Color::WHITE)
             .on_press(|_: &mut S| {});
         let spinner = el()
@@ -117,56 +158,66 @@ fn steady_text_rows_keep_hit_and_drag_gens_flat_and_bump_hit_gen_on_change() {
             .size(16.0, 16.0)
             .fill(Color::WHITE)
             .live_opacity(&s.spinner_opacity);
-        col().size(280.0, 200.0).child(bar).child(target).child(spinner)
+        let doc = col()
+            .key("doc-scroll")
+            .size(280.0, 100.0)
+            .scroll(ScrollSpec { stick_bottom: false })
+            .child(
+                text(s.body.as_str())
+                    .key("doc")
+                    .w(260.0)
+                    .wrap()
+                    .by_line(),
+            );
+        col().size(280.0, 200.0).child(bar).child(target).child(spinner).child(doc)
     }
 
+    // 220 plain ASCII lines (> LAZY_MIN) inside a 100 pt scroller keep off-screen lines deferred,
+    // genuinely populating `paint.text_rows` across steady animation frames.
+    let body = (0..220)
+        .map(|i| format!("line {i:03} plain ascii content"))
+        .collect::<Vec<_>>()
+        .join("\n");
     let mut rt = Runtime::new(
-        S { spinner_opacity: Live::new(0.5) },
+        S { spinner_opacity: Live::new(0.5), body },
         view,
         (280.0, 200.0),
         Env::new(true, 1.0),
     );
     rt.frame(0.0);
-    rt.pointer_move(20.0, 50.0);
-    rt.frame(0.0);
+    // Let initial visible + margin fill settle while off-screen lines stay deferred.
+    for _ in 0..8 {
+        rt.frame(1.0 / 60.0);
+    }
+    assert!(!rt.core().paint.text_rows.is_empty(), "lazy by_line block keeps paint.text_rows non-empty");
 
-    // Seed a steady lazy `text_rows` entry (modeling a read-only `by_line` block with off-screen
-    // waiting paragraphs whose visible row range stays identical across animation frames).
-    let target_id = rt.core().tree.nodes.iter().find(|n| n.named("target")).unwrap().id;
-    rt.core_mut().paint.text_rows.insert(target_id, (0.0, 200.0));
-    rt.state.spinner_opacity.set(0.6);
+    rt.pointer_move(20.0, 48.0);
     rt.frame(1.0 / 60.0);
-
     let snap0 = rt.core().hover_snapshot().expect("hovering target");
     assert_eq!(snap0.key.as_deref(), Some("target"));
     let recomputes0 = rt.core().pointer.hover_cache.borrow().recomputes;
     let hit0 = rt.core().tree.hit_geom_gen;
     let drag0 = rt.core().tree.drag_hit_gen;
+    let fill0 = rt.core().tree.text_fill_gen;
 
-    // Non-geometry repaint with unchanged `text_rows`: both gens stay flat and hover_snapshot hits cache.
+    // Non-geometry repaint with real non-empty steady `text_rows`: both gens stay flat and hover_snapshot hits cache.
     rt.state.spinner_opacity.set(0.85);
     rt.frame(1.0 / 60.0);
+    assert!(!rt.core().paint.text_rows.is_empty(), "paint.text_rows stayed non-empty on steady frame");
     assert_eq!(rt.core().tree.hit_geom_gen, hit0, "steady text_rows must not bump hit_geom_gen");
     assert_eq!(rt.core().tree.drag_hit_gen, drag0, "steady text_rows must not bump drag_hit_gen");
     let snap1 = rt.core().hover_snapshot().expect("cached hover snapshot");
     assert_eq!(rt.core().pointer.hover_cache.borrow().recomputes, recomputes0, "hover_snapshot stayed cached");
     assert!(Rc::ptr_eq(&snap0, &snap1));
 
-    // Changing a text_rows visible range bumps hit_geom_gen immediately while drag_hit_gen stays flat.
-    rt.core_mut().paint.text_rows.insert(target_id, (40.0, 240.0));
-    rt.state.spinner_opacity.set(0.75);
+    // Scrolling deep into the unshaped waiting lines changes `text_rows` and runs a real lazy fill,
+    // advancing `text_fill_gen` and `hit_geom_gen` while leaving titlebar `drag_hit_gen` steady.
+    let doc_scroll_id = rt.core().tree.nodes.iter().find(|n| n.named("doc-scroll")).unwrap().id;
+    rt.core_mut().scroll.scrolls.get_mut(&doc_scroll_id).unwrap().offset = 1200.0;
     rt.frame(1.0 / 60.0);
-    assert_ne!(rt.core().tree.hit_geom_gen, hit0, "changed text_rows range bumps hit_geom_gen");
-    assert_eq!(rt.core().tree.drag_hit_gen, drag0, "text_rows range change does not poison drag_hit_gen");
-
-    // In-place lazy paragraph fill (`text_fill_gen` bump) also bumps hit_geom_gen without poisoning drag_hit_gen.
-    let _ = rt.core().hover_snapshot();
-    let hit1 = rt.core().tree.hit_geom_gen;
-    rt.core_mut().tree.text_fill_gen = rt.core().tree.text_fill_gen.wrapping_add(1);
-    rt.state.spinner_opacity.set(0.65);
-    rt.frame(1.0 / 60.0);
-    assert_ne!(rt.core().tree.hit_geom_gen, hit1, "text_fill_gen bump invalidates hit_geom_gen");
-    assert_eq!(rt.core().tree.drag_hit_gen, drag0, "text_fill_gen bump does not poison drag_hit_gen");
+    assert!(rt.core().tree.text_fill_gen > fill0, "scrolling into deferred lines ran a real lazy fill");
+    assert_ne!(rt.core().tree.hit_geom_gen, hit0, "changed text_rows / fill bumps hit_geom_gen");
+    assert_eq!(rt.core().tree.drag_hit_gen, drag0, "doc scroll / lazy fill does not poison drag_hit_gen");
 }
 
 #[test]
@@ -237,11 +288,14 @@ fn node_lists_tracks_drawn_rect_observers_and_updates_in_o_k() {
 
 #[test]
 fn far_from_bottom_frame_walk_picks_nearest_ancestor_and_ignores_siblings() {
+    const OVERLAY: OverlayTarget = OverlayTarget::new("far-overlay");
+
     #[derive(Default)]
     struct S {
         nested_far: Vec<bool>,
         missing_far: Vec<bool>,
         self_far: Vec<bool>,
+        portal_far: Vec<bool>,
     }
 
     fn scroll_content() -> El {
@@ -250,8 +304,7 @@ fn far_from_bottom_frame_walk_picks_nearest_ancestor_and_ignores_siblings() {
 
     fn view(_: &S, _: &mut Cx<S>) -> El {
         // Outer "pane" (h=600) wraps inner "pane" (h=250) and sibling "pane2" (h=900).
-        // The scroll viewport inside inner "pane" has h=150 and min=100:
-        // nearest ancestor "pane" gives threshold = max(100, 250) = 250 (NOT outer 600, NOT sibling 900).
+        // Nearest ancestor "pane" gives threshold = max(100, 250) = 250.
         let nested = col()
             .key("pane")
             .size(100.0, 600.0)
@@ -283,21 +336,44 @@ fn far_from_bottom_frame_walk_picks_nearest_ancestor_and_ignores_siblings() {
             .scroll(ScrollSpec { stick_bottom: true })
             .on_far_from_bottom_under(100.0, "self-frame", |s: &mut S, far| s.self_far.push(far))
             .child(scroll_content());
-        row().size(320.0, 600.0).child(nested).child(missing).child(self_frame)
+        // Portaled scroller relocated into root OVERLAY whose logical owner sits inside
+        // "portal-pane" (h=260): walk crosses portal boundary back to "portal-pane" (threshold 260).
+        let portal_scroller = col()
+            .key("s-portal")
+            .size(100.0, 150.0)
+            .scroll(ScrollSpec { stick_bottom: true })
+            .on_far_from_bottom_under(100.0, "portal-pane", |s: &mut S, far| s.portal_far.push(far))
+            .child(scroll_content());
+        let portal_pane = col()
+            .key("portal-pane")
+            .size(100.0, 260.0)
+            .child(el().key("portal-host-owner").size(20.0, 20.0).portal(OVERLAY, portal_scroller));
+        let host = el()
+            .key("overlay-host")
+            .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
+            .overlay_target(OVERLAY);
+        row()
+            .size(420.0, 600.0)
+            .child(nested)
+            .child(missing)
+            .child(self_frame)
+            .child(portal_pane)
+            .child(host)
     }
 
-    let mut rt = Runtime::new(S::default(), view, (320.0, 600.0), Env::new(true, 1.0));
+    let mut rt = Runtime::new(S::default(), view, (420.0, 600.0), Env::new(true, 1.0));
     rt.frame(0.0);
     rt.frame(1.0 / 60.0);
     assert_eq!(rt.state.nested_far, vec![false]);
     assert_eq!(rt.state.missing_far, vec![false]);
     assert_eq!(rt.state.self_far, vec![false]);
+    assert_eq!(rt.state.portal_far, vec![false]);
 
     // Scroll each viewport up by 200 pt from its bottom:
-    // - s-nested: threshold 250 (inner "pane") -> 200 <= 250 -> still NOT far!
-    // - s-missing: threshold 150 (own viewport) -> 200 > 150 -> FAR!
-    // - self-frame: threshold 150 (own viewport) -> 200 > 150 -> FAR!
-    for key in ["s-nested", "s-missing", "self-frame"] {
+    // - s-nested: threshold 250 (inner "pane") -> still NOT far
+    // - s-portal: threshold 260 (logical owner's "portal-pane") -> still NOT far
+    // - s-missing / self-frame: threshold 150 -> FAR
+    for key in ["s-nested", "s-missing", "self-frame", "s-portal"] {
         let id = rt.core().tree.nodes.iter().find(|n| n.named(key)).unwrap().id;
         let st = rt.core_mut().scroll.scrolls.get_mut(&id).unwrap();
         st.unpin();
@@ -306,18 +382,20 @@ fn far_from_bottom_frame_walk_picks_nearest_ancestor_and_ignores_siblings() {
     rt.frame(1.0 / 60.0);
     rt.frame(1.0 / 60.0);
     assert_eq!(rt.state.nested_far, vec![false], "200 pt is within inner pane height 250");
+    assert_eq!(rt.state.portal_far, vec![false], "200 pt is within portaled logical pane height 260");
     assert_eq!(rt.state.missing_far, vec![false, true], "200 pt exceeds fallback viewport height 150");
     assert_eq!(rt.state.self_far, vec![false, true], "200 pt exceeds self viewport height 150");
 
-    // Scroll s-nested up by 300 pt (> 250 inner pane, < 600 outer pane) -> MUST become far now.
-    let nested_id = rt.core().tree.nodes.iter().find(|n| n.named("s-nested")).unwrap().id;
-    {
-        let st = rt.core_mut().scroll.scrolls.get_mut(&nested_id).unwrap();
+    // Scroll s-nested and s-portal up by 300 pt (> 250 and > 260) -> both become far.
+    for key in ["s-nested", "s-portal"] {
+        let id = rt.core().tree.nodes.iter().find(|n| n.named(key)).unwrap().id;
+        let st = rt.core_mut().scroll.scrolls.get_mut(&id).unwrap();
         st.offset = (st.max - 300.0).max(0.0);
     }
     rt.frame(1.0 / 60.0);
     rt.frame(1.0 / 60.0);
-    assert_eq!(rt.state.nested_far, vec![false, true], "300 pt exceeds inner pane height 250 (not outer 600)");
+    assert_eq!(rt.state.nested_far, vec![false, true], "300 pt exceeds inner pane height 250");
+    assert_eq!(rt.state.portal_far, vec![false, true], "300 pt exceeds portaled logical pane height 260");
 }
 
 #[test]
