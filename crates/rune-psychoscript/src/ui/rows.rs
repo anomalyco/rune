@@ -9,7 +9,9 @@ use rune::{El, GrowthSpec, col};
 use rustc_hash::FxHashMap;
 
 use super::props::{self, Atom, Props, Value};
-use super::view::{mix, mix_salt, prefixed_id, version_hash};
+use super::view::{
+    MAX_LIST_VERSION_ITEMS, mix, mix_salt, prefixed_id, version_hash, version_hash_budget,
+};
 use super::{Callback, Event, top, wrap_handle};
 use crate::script::Inner;
 
@@ -65,10 +67,22 @@ pub(crate) fn ui_virtual_list(ctx: &mut HostCtx<'_>, args: DirectArgs<'_>) -> Re
                     Ok(h) => version = Some(h),
                     Err(e) => err = Some(e),
                 },
-                Some(Atom::ScrollY) if val.as_bool().is_some() => own = val.as_bool().unwrap(),
-                Some(Atom::Key) if val.is_str() => key = ctx.as_str(val),
-                Some(Atom::Key) if val.as_f64().is_some() => {
-                    key = val.as_f64().map(props::format_num);
+                Some(Atom::ScrollY) => match val.as_bool() {
+                    Some(b) => own = b,
+                    None => {
+                        if let Err(e) = p.decode_val(&mut list, ctx, Atom::ScrollY, val, &env, false) {
+                            err = Some(e);
+                        }
+                    }
+                },
+                Some(Atom::Key) => {
+                    if let Some(s) = ctx.as_str(val) {
+                        key = Some(s);
+                    } else if let Some(n) = val.as_f64() {
+                        key = Some(props::format_num(n));
+                    } else if let Err(e) = p.decode_val(&mut list, ctx, Atom::Key, val, &env, false) {
+                        err = Some(e);
+                    }
                 }
                 Some(Atom::OnPress) => {
                     if let Err(e) = super::unknown_prop(&env, Some("virtualList"), "onPress") {
@@ -251,10 +265,15 @@ fn read_versions(ctx: &HostCtx<'_>, arr: Val, count: usize) -> Result<Vec<u64>, 
     }
     let len = raw_len.min(count);
     let mut out = Vec::with_capacity(len.min(1024));
+    let mut total_budget = MAX_LIST_VERSION_ITEMS;
     for i in 0..len {
-        let item = ctx.array_get(arr, i).unwrap_or(Val::UNDEFINED);
-        let h =
-            version_hash(ctx, item).map_err(|e| format!("ui.virtualList rowVersions[{i}]: {e}"))?;
+        let mark = ctx.slot_mark();
+        let res = (|| {
+            let item = ctx.try_array_get(arr, i).map_err(|e| ctx.format_val(e))?;
+            version_hash_budget(ctx, item, &mut total_budget)
+        })();
+        ctx.truncate_slots(mark);
+        let h = res.map_err(|e| format!("ui.virtualList rowVersions[{i}]: {e}"))?;
         out.push(h);
     }
     Ok(out)
@@ -280,11 +299,21 @@ fn cached_row_key(
             let mut map = cache.borrow_mut();
             for (offset, key) in batch.into_iter().enumerate() {
                 let idx = start + offset;
-                let rc: Rc<str> = Rc::from(key);
-                if idx == i {
-                    target = Some(Rc::clone(&rc));
+                let is_target = idx == i;
+                let can_cache = map.len() < KEY_CACHE_CAP;
+                if !is_target && !can_cache {
+                    if target.is_some() {
+                        break;
+                    }
+                    continue;
                 }
-                if map.len() < KEY_CACHE_CAP {
+                let rc: Rc<str> = Rc::from(key);
+                if is_target {
+                    if can_cache {
+                        map.insert(idx, Rc::clone(&rc));
+                    }
+                    target = Some(rc);
+                } else {
                     map.insert(idx, rc);
                 }
             }

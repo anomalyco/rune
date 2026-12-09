@@ -7,11 +7,12 @@ use std::rc::Rc;
 use rune::{Color, Cx, Env as RuneEnv, Runtime};
 
 use super::{
-    MAX_VERSION_DEPTH, MAX_VERSION_ITEMS, prefixed_id, prefixed_val_id, version_hash,
+    MAX_LIST_VERSION_ITEMS, MAX_VERSION_DEPTH, MAX_VERSION_ITEMS, VersionHasher,
+    canonical_f64_bits, prefixed_id, prefixed_val_id, version_hash, version_hash_budget,
     write_prefixed_val_id,
 };
 use crate::bridge::Val;
-use crate::ui::{COLOR_CACHE_CAP, ColorCache};
+use crate::ui::{COLOR_CACHE_CAP, ColorCache, MAX_COLOR_KEY_BYTES};
 use crate::{Data, HostNode, JsFn, LogLevel, Script, ScriptOptions, Sources};
 
 fn export(script: &Script, name: &str) -> JsFn {
@@ -114,17 +115,15 @@ fn version_hash_bounds_and_unsupported_values() {
     let err = hash_expr(&script, &too_deep).expect_err("depth overflow");
     assert!(err.contains("depth"), "unexpected error: {err}");
 
-    // Cyclic arrays (built via host push, bypassing JS Array.push's cycle guard) stop at max depth.
-    let err = script
+    // PsychoScript's runtime enforces acyclic arrays on host push as well as JS Array.push.
+    let len_after_self_push = script
         .with_ctx(|ctx| {
             let a = ctx.new_array(1);
             ctx.array_push(a, a);
-            version_hash(ctx, a)
+            ctx.array_len(a)
         })
         .expect("with_ctx");
-    if let Err(err) = err {
-        assert!(err.contains("depth"), "unexpected error: {err}");
-    }
+    assert_eq!(len_after_self_push, Some(0));
 
     // Shared-reference DAGs (shallow depth, exponential element fan-out) hit the element budget.
     let dag = "(() => { const a = new Array(20).fill(1); const b = new Array(20).fill(a); return new Array(12).fill(b); })()";
@@ -409,16 +408,238 @@ module.exports = {
     assert_eq!(cache.borrow().key_addr("bg"), Some(addr_bg));
     assert_eq!(warns.borrow().len(), 1, "unknown colour still warned only once");
 
-    // Direct ColorCache cap, cross-render freshness, and trim bounds check.
+    // Direct ColorCache cap, key-length cap, cross-render freshness, prune, and trim check.
     let mut bounded = ColorCache::default();
+    let huge_key = "k".repeat(MAX_COLOR_KEY_BYTES + 1);
+    bounded.insert(&huge_key, 1, Color::WHITE);
+    assert_eq!(bounded.len(), 0);
+    assert_eq!(bounded.get(&huge_key, 1), None);
+
     for i in 0..(COLOR_CACHE_CAP + 32) {
         bounded.insert(&format!("#{i:06x}"), 1, Color::WHITE);
     }
     assert_eq!(bounded.len(), COLOR_CACHE_CAP);
     assert_eq!(bounded.get("#000000", 1), Some(Color::WHITE));
     assert_eq!(bounded.get("#000000", 2), None);
+    // Next render prunes stale render-1 entries once and retains new entries.
     bounded.insert("keep", 2, Color::BLACK);
+    assert_eq!(bounded.len(), 1);
     bounded.trim();
     assert_eq!(bounded.len(), 1);
     assert!(bounded.key_addr("keep").is_some());
+}
+
+#[test]
+fn version_hash_zero_collisions_on_small_int_tuples() {
+    let script = Script::new("version_collisions", Sources::single("module.exports = {};"));
+    assert!(script.error().is_none(), "start: {:?}", script.error());
+
+    let h = |expr: &str| hash_expr(&script, expr).unwrap_or_else(|e| panic!("{expr}: {e}"));
+
+    // Known FxHasher 2.x colliding pairs must all stay distinct.
+    assert_ne!(h("[0, 2]"), h("[2, 0]"));
+    assert_ne!(h("[1, 0]"), h("[6, 6]"));
+    assert_ne!(h("[0, 1]"), h("[12, 3]"));
+    assert_ne!(h("[1, 2]"), h("[-1, -2]"));
+
+    let hash_num_tuple = |nums: &[f64]| -> u64 {
+        let mut hasher = VersionHasher::new();
+        hasher.write_tag(4);
+        hasher.write_u64(nums.len() as u64);
+        for &n in nums {
+            hasher.write_tag(2);
+            hasher.write_u64(canonical_f64_bits(n));
+        }
+        hasher.write_tag(0xFE);
+        hasher.finish()
+    };
+
+    // Confirm Rust helper matches live JS `version_hash` bit-for-bit across tuple arities.
+    for (expr, vals) in [
+        ("[0, 2]", &[0.0, 2.0][..]),
+        ("[2, 0]", &[2.0, 0.0][..]),
+        ("[1, 0]", &[1.0, 0.0][..]),
+        ("[6, 6]", &[6.0, 6.0][..]),
+        ("[0, 1]", &[0.0, 1.0][..]),
+        ("[12, 3]", &[12.0, 3.0][..]),
+        ("[1, 2]", &[1.0, 2.0][..]),
+        ("[-1, -2]", &[-1.0, -2.0][..]),
+        ("[3, 7, 15]", &[3.0, 7.0, 15.0][..]),
+        ("[0, 2, 5, 7]", &[0.0, 2.0, 5.0, 7.0][..]),
+    ] {
+        assert_eq!(h(expr), hash_num_tuple(vals), "hash mismatch for {expr}");
+    }
+
+    // All [a, b] for a, b in 0..=127 (16,384 distinct).
+    let mut seen = rustc_hash::FxHashSet::with_capacity_and_hasher(16_384, Default::default());
+    for a in 0..=127 {
+        for b in 0..=127 {
+            let v = hash_num_tuple(&[f64::from(a), f64::from(b)]);
+            assert!(seen.insert(v), "2-tuple collision at [{a}, {b}]");
+        }
+    }
+    assert_eq!(seen.len(), 16_384);
+
+    // All [a, b, c] for a, b, c in 0..=15 (4,096 distinct).
+    seen.clear();
+    for a in 0..=15 {
+        for b in 0..=15 {
+            for c in 0..=15 {
+                let v = hash_num_tuple(&[f64::from(a), f64::from(b), f64::from(c)]);
+                assert!(seen.insert(v), "3-tuple collision at [{a}, {b}, {c}]");
+            }
+        }
+    }
+    assert_eq!(seen.len(), 4_096);
+
+    // All [a, b, c, d] for a, b, c, d in 0..=7 (4,096 distinct).
+    seen.clear();
+    for a in 0..=7 {
+        for b in 0..=7 {
+            for c in 0..=7 {
+                for d in 0..=7 {
+                    let v = hash_num_tuple(&[
+                        f64::from(a),
+                        f64::from(b),
+                        f64::from(c),
+                        f64::from(d),
+                    ]);
+                    assert!(seen.insert(v), "4-tuple collision at [{a}, {b}, {c}, {d}]");
+                }
+            }
+        }
+    }
+    assert_eq!(seen.len(), 4_096);
+}
+
+#[test]
+fn version_hash_shared_list_budget_strings_and_getter_errors() {
+    // 1. Direct shared budget: repeated 4,096-element arrays trip MAX_LIST_VERSION_ITEMS.
+    let script = Script::new("shared_budget", Sources::single("module.exports = {};"));
+    assert!(script.error().is_none(), "start: {:?}", script.error());
+
+    let err = script
+        .with_ctx(|ctx| {
+            let row = eval_js(ctx, "new Array(4096).fill(1)");
+            let mark_before = ctx.slot_mark();
+            let mut total = MAX_LIST_VERSION_ITEMS;
+            let rows_per_cap = MAX_LIST_VERSION_ITEMS / MAX_VERSION_ITEMS;
+            for _ in 0..rows_per_cap {
+                version_hash_budget(ctx, row, &mut total)?;
+            }
+            assert_eq!(total, 0);
+            // Temporary slots created during nested array reads are reclaimed after each call.
+            assert_eq!(ctx.slot_mark(), mark_before);
+            version_hash_budget(ctx, row, &mut total)
+        })
+        .expect("with_ctx")
+        .expect_err("expected aggregate budget exhaustion");
+    assert!(err.contains("aggregate budget"), "unexpected error: {err}");
+
+    // 2. Long strings charge 1 + len / 256 units against per-key and shared budgets.
+    let too_long = format!(r#""x".repeat({})"#, MAX_VERSION_ITEMS * 256);
+    let err = hash_expr(&script, &too_long).expect_err("oversized string key");
+    assert!(err.contains("budget"), "unexpected error: {err}");
+
+    let err = script
+        .with_ctx(|ctx| {
+            // 1024-byte string costs 1 + 4 = 5 units.
+            let s = eval_js(ctx, r#""a".repeat(1024)"#);
+            let mut total = 12usize;
+            version_hash_budget(ctx, s, &mut total)?;
+            assert_eq!(total, 7);
+            version_hash_budget(ctx, s, &mut total)?;
+            assert_eq!(total, 2);
+            version_hash_budget(ctx, s, &mut total)
+        })
+        .expect("with_ctx")
+        .expect_err("expected string chunk aggregate budget exhaustion");
+    assert!(err.contains("aggregate budget"), "unexpected error: {err}");
+
+    // 3. Inherited throwing getter on a sparse array propagates instead of hashing as undefined.
+    let getter_script = Script::new("getter_err", Sources::single("module.exports = {};"));
+    assert!(getter_script.error().is_none(), "start: {:?}", getter_script.error());
+    let throwing = r#"(() => {
+        Object.defineProperty(Object.prototype, 0, {
+            configurable: true,
+            get() { throw new Error("getter-boom"); },
+        });
+        return new Array(1);
+    })()"#;
+    let err = hash_expr(&getter_script, throwing).expect_err("throwing inherited getter");
+    assert!(err.contains("getter-boom"), "unexpected error: {err}");
+
+    // 4. End-to-end ui.virtualList rowVersions trips shared aggregate budget immediately.
+    let logged = Rc::new(RefCell::new(Vec::<String>::new()));
+    let sink = logged.clone();
+    let opts = ScriptOptions::new().on_log(move |lvl, msg| {
+        if lvl == LogLevel::Error {
+            sink.borrow_mut().push(msg.to_owned());
+        }
+    });
+    let vl_src = r#"
+const ui = require("@rune/ui");
+const big = new Array(4096).fill(1);
+const versions = new Array(260).fill(big);
+module.exports = {
+    render() {
+        return ui.virtualList({
+            key: "vl-budget",
+            w: 200,
+            h: 200,
+            count: 260,
+            estimatedRowHeight: 20,
+            rowVersions: versions,
+            renderRow() { return ui.box({ w: 200, h: 20 }); },
+        });
+    },
+};
+"#;
+    let vl_script = Script::with_options("vl_budget", Sources::single(vl_src), opts);
+    assert!(vl_script.error().is_none(), "start: {:?}", vl_script.error());
+    let mut rt = Runtime::new(
+        vl_script,
+        |s: &Script, cx: &mut Cx<Script>| s.view(cx),
+        (200.0, 200.0),
+        RuneEnv::new(true, 1.0),
+    );
+    rt.frame(0.0);
+    assert!(
+        logged.borrow().iter().any(|m| m.contains("aggregate budget")),
+        "expected aggregate budget error from ui.virtualList, got {:?}",
+        logged.borrow()
+    );
+
+    // 5. End-to-end ui.each trips shared aggregate budget across items.
+    logged.borrow_mut().clear();
+    let sink = logged.clone();
+    let opts = ScriptOptions::new().on_log(move |lvl, msg| {
+        if lvl == LogLevel::Error {
+            sink.borrow_mut().push(msg.to_owned());
+        }
+    });
+    let each_src = r#"
+const ui = require("@rune/ui");
+const big = new Array(4096).fill(1);
+const items = new Array(260).fill(0).map((_, i) => ({ id: i, v: big }));
+module.exports = {
+    render() {
+        return ui.col({}, ui.each(items, "id", "v", () => ui.box({})));
+    },
+};
+"#;
+    let each_script = Script::with_options("each_budget", Sources::single(each_src), opts);
+    assert!(each_script.error().is_none(), "start: {:?}", each_script.error());
+    let mut rt = Runtime::new(
+        each_script,
+        |s: &Script, cx: &mut Cx<Script>| s.view(cx),
+        (200.0, 200.0),
+        RuneEnv::new(true, 1.0),
+    );
+    rt.frame(0.0);
+    assert!(
+        logged.borrow().iter().any(|m| m.contains("aggregate budget")),
+        "expected aggregate budget error from ui.each, got {:?}",
+        logged.borrow()
+    );
 }

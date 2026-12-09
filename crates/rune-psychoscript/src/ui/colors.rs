@@ -5,6 +5,8 @@ use rustc_hash::FxHashMap;
 
 /// Upper bound on cached colour entries per VM so dynamic `#rrggbb` strings stay bounded.
 pub(crate) const COLOR_CACHE_CAP: usize = 512;
+/// Maximum byte length of a colour token/hex string retained in [`ColorCache`].
+pub(crate) const MAX_COLOR_KEY_BYTES: usize = 128;
 
 /// Generation-stamped O(1) colour lookup cache reused across renders on a VM so active token
 /// `Box<str>` keys are reused in place while preserving dynamic [`super::Palette`] semantics.
@@ -12,11 +14,15 @@ pub(crate) const COLOR_CACHE_CAP: usize = 512;
 pub(crate) struct ColorCache {
     entries: FxHashMap<Box<str>, (u64, Color)>,
     last_render: u64,
+    pruned_render: u64,
 }
 
 impl ColorCache {
     #[inline]
     pub(crate) fn get(&self, name: &str, render: u64) -> Option<Color> {
+        if name.len() > MAX_COLOR_KEY_BYTES {
+            return None;
+        }
         self.entries
             .get(name)
             .and_then(|&(r, c)| (r == render).then_some(c))
@@ -24,12 +30,18 @@ impl ColorCache {
 
     pub(crate) fn insert(&mut self, name: &str, render: u64, color: Color) {
         self.last_render = render;
+        if name.len() > MAX_COLOR_KEY_BYTES {
+            return;
+        }
         if let Some(slot) = self.entries.get_mut(name) {
             *slot = (render, color);
             return;
         }
         if self.entries.len() >= COLOR_CACHE_CAP {
-            self.entries.retain(|_, (r, _)| *r == render);
+            if self.pruned_render != render {
+                self.pruned_render = render;
+                self.entries.retain(|_, (r, _)| *r == render);
+            }
             if self.entries.len() >= COLOR_CACHE_CAP {
                 return;
             }

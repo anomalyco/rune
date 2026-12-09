@@ -12,8 +12,12 @@ use super::{top, wrap_handle};
 
 /// Maximum nesting depth for array memo version keys (also stops cyclic JS arrays).
 const MAX_VERSION_DEPTH: usize = 8;
-/// Maximum total elements visited across one memo version key (guards sparse or DAG arrays).
+/// Maximum total units (elements + string chunks) visited across one memo version key.
 const MAX_VERSION_ITEMS: usize = 4096;
+/// Maximum total units visited across all items in one `ui.each` or `ui.virtualList` `rowVersions`.
+pub(crate) const MAX_LIST_VERSION_ITEMS: usize = 1_048_576;
+/// String bytes per extra budget unit (`1 + len / 256` total units per string).
+const VERSION_STR_CHUNK_BYTES: usize = 256;
 
 /// `view.Memo(key, version, build)`: caches the rendered subtree by `(key, version)`.
 pub(crate) fn view_memo(ctx: &mut HostCtx<'_>, args: DirectArgs<'_>) -> Result<Val, Val> {
@@ -119,9 +123,10 @@ pub(crate) fn ui_each(ctx: &mut HostCtx<'_>, args: DirectArgs<'_>) -> Result<Val
     let each_prefix = format!("{prefix}{surface}:each:{each_seq}:");
     let mut id_buf = String::with_capacity(each_prefix.len() + 32);
     let mut handles: Vec<u64> = Vec::with_capacity(len.min(1024));
+    let mut total_budget = MAX_LIST_VERSION_ITEMS;
 
     for i in 0..len {
-        let item = ctx.array_get(items, i).unwrap_or(Val::UNDEFINED);
+        let item = ctx.try_array_get(items, i)?;
         let key_val =
             eval_picker(ctx, item, i, key_by, key_field.as_deref()).map_err(|m| ctx.error(&m))?;
         write_prefixed_val_id(&mut id_buf, ctx, key_val, &each_prefix, event_tag).map_err(
@@ -133,7 +138,7 @@ pub(crate) fn ui_each(ctx: &mut HostCtx<'_>, args: DirectArgs<'_>) -> Result<Val
         )?;
         let ver_val =
             eval_picker(ctx, item, i, ver_by, ver_field.as_deref()).map_err(|m| ctx.error(&m))?;
-        let version = version_hash(ctx, ver_val)
+        let version = version_hash_budget(ctx, ver_val, &mut total_budget)
             .map_err(|e| ctx.error(&format!("ui.each: item {i}: {e}")))?;
 
         let mut failed: Option<String> = None;
@@ -203,6 +208,90 @@ fn build_el(
     }
 }
 
+/// Fixed-width 64-bit nonlinear mixer (identical on native and `wasm32`).
+///
+/// Uses the bijective SplitMix64 finalizer at every step so ordered tuples of IEEE-754 floats
+/// (where small integers differ only in high bits) avalanche across all 64 bits.
+struct VersionHasher {
+    state: u64,
+}
+
+impl VersionHasher {
+    #[inline]
+    const fn new() -> Self {
+        Self {
+            state: 0x243F_6A88_85A3_08D3,
+        }
+    }
+
+    #[inline]
+    const fn mix64(mut x: u64) -> u64 {
+        x = (x ^ (x >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        x = (x ^ (x >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        x ^ (x >> 31)
+    }
+
+    #[inline]
+    fn write_u64(&mut self, word: u64) {
+        let next = self
+            .state
+            .wrapping_add(0x9E37_79B9_7F4A_7C15)
+            ^ Self::mix64(word.wrapping_add(0x517C_C1B7_2722_0A95));
+        self.state = Self::mix64(next);
+    }
+
+    #[inline]
+    fn write_tag(&mut self, tag: u8) {
+        self.write_u64(u64::from(tag));
+    }
+
+    #[inline]
+    fn write_bytes(&mut self, bytes: &[u8]) {
+        self.write_u64(bytes.len() as u64);
+        let mut chunks = bytes.chunks_exact(8);
+        for chunk in &mut chunks {
+            let mut buf = [0u8; 8];
+            buf.copy_from_slice(chunk);
+            self.write_u64(u64::from_le_bytes(buf));
+        }
+        let rem = chunks.remainder();
+        if !rem.is_empty() {
+            let mut buf = [0u8; 8];
+            buf[..rem.len()].copy_from_slice(rem);
+            self.write_u64(u64::from_le_bytes(buf));
+        }
+    }
+
+    #[inline]
+    const fn finish(self) -> u64 {
+        Self::mix64(self.state)
+    }
+}
+
+struct VersionBudget<'a> {
+    item: usize,
+    total: &'a mut usize,
+}
+
+impl VersionBudget<'_> {
+    #[inline]
+    fn spend(&mut self, cost: usize) -> Result<(), String> {
+        if cost > self.item {
+            return Err(format!(
+                "a memo version exceeds max per-key budget ({MAX_VERSION_ITEMS})"
+            ));
+        }
+        if cost > *self.total {
+            return Err(format!(
+                "memo versions exceed max aggregate budget ({MAX_LIST_VERSION_ITEMS})"
+            ));
+        }
+        self.item -= cost;
+        *self.total -= cost;
+        Ok(())
+    }
+}
+
 /// Canonical IEEE-754 bit pattern so `-0.0` hashes identically to `+0.0` (matching JS `===`)
 /// and any `NaN` payload hashes consistently across frames.
 #[inline]
@@ -217,14 +306,38 @@ fn canonical_f64_bits(n: f64) -> u64 {
 }
 
 /// Hashes a memo version value: null/undefined, boolean, number, string, or nested JS arrays
-/// thereof (up to [`MAX_VERSION_DEPTH`] nesting levels and [`MAX_VERSION_ITEMS`] total elements).
+/// thereof (up to [`MAX_VERSION_DEPTH`] nesting levels and [`MAX_VERSION_ITEMS`] total units).
 ///
-/// Every value kind uses a distinct domain-separation tag and length prefix for strings and
-/// arrays so `[1, 23] != [12, 3]`, `"12" != 12`, `[1, "a"] != "1:a"`, and `["ab", "c"] != ["a", "bc"]`.
+/// Uses a fixed-width 64-bit SplitMix64 mixer with per-kind domain tags and length prefixes so
+/// `[1, 23] != [12, 3]`, `[0, 2] != [2, 0]`, `"12" != 12`, `[1, "a"] != "1:a"`, and
+/// `["ab", "c"] != ["a", "bc"]` on both native and `wasm32`.
 pub(crate) fn version_hash(ctx: &HostCtx<'_>, v: Val) -> Result<u64, String> {
-    let mut h = rustc_hash::FxHasher::default();
-    let mut budget = MAX_VERSION_ITEMS;
-    hash_version(ctx, v, 0, &mut budget, &mut h)?;
+    let mut total = MAX_VERSION_ITEMS;
+    version_hash_budget(ctx, v, &mut total)
+}
+
+/// Like [`version_hash`], charging visited elements and long strings (`1 + len / 256` units)
+/// against a shared cross-item `total_budget` (while still enforcing [`MAX_VERSION_ITEMS`] per
+/// key and [`MAX_VERSION_DEPTH`] nesting) and rolling back temporary `HostCtx` value slots.
+pub(crate) fn version_hash_budget(
+    ctx: &HostCtx<'_>,
+    v: Val,
+    total_budget: &mut usize,
+) -> Result<u64, String> {
+    let mut h = VersionHasher::new();
+    let mut budgets = VersionBudget {
+        item: MAX_VERSION_ITEMS,
+        total: total_budget,
+    };
+    let mark = ctx.slot_mark();
+    let res = (|| {
+        if !ctx.is_array(v) {
+            budgets.spend(1)?;
+        }
+        hash_version(ctx, v, 0, &mut budgets, &mut h)
+    })();
+    ctx.truncate_slots(mark);
+    res?;
     Ok(h.finish())
 }
 
@@ -232,8 +345,8 @@ fn hash_version(
     ctx: &HostCtx<'_>,
     v: Val,
     depth: usize,
-    budget: &mut usize,
-    h: &mut rustc_hash::FxHasher,
+    budgets: &mut VersionBudget<'_>,
+    h: &mut VersionHasher,
 ) -> Result<(), String> {
     if ctx.is_array(v) {
         if depth >= MAX_VERSION_DEPTH {
@@ -242,36 +355,46 @@ fn hash_version(
             ));
         }
         let len = ctx.array_len(v).unwrap_or(0);
-        if len > *budget {
-            return Err(format!(
-                "a memo version array exceeds max element budget ({MAX_VERSION_ITEMS})"
-            ));
+        if len == 0 {
+            if depth == 0 {
+                budgets.spend(1)?;
+            }
+        } else {
+            budgets.spend(len)?;
         }
-        *budget -= len;
-        (4u8, len).hash(h);
+        h.write_tag(4);
+        h.write_u64(len as u64);
         for i in 0..len {
-            let item = ctx.array_get(v, i).unwrap_or(Val::UNDEFINED);
-            hash_version(ctx, item, depth + 1, budget, h)?;
+            let item = ctx.try_array_get(v, i).map_err(|e| ctx.format_val(e))?;
+            hash_version(ctx, item, depth + 1, budgets, h)?;
         }
-        0xFEu8.hash(h);
+        h.write_tag(0xFE);
         return Ok(());
     }
     props::with_value(ctx, v, |val| match val {
         Value::Nil => {
-            0u8.hash(h);
+            h.write_tag(0);
             Ok(())
         }
         Value::Bool(b) => {
-            (1u8, b).hash(h);
+            h.write_tag(1);
+            h.write_u64(u64::from(b));
             Ok(())
         }
         Value::Num(n) => {
-            (2u8, canonical_f64_bits(n)).hash(h);
+            h.write_tag(2);
+            h.write_u64(canonical_f64_bits(n));
             Ok(())
         }
         Value::Str(s) => {
-            (3u8, s.len()).hash(h);
-            h.write(s.as_bytes());
+            // Base unit (1) was already reserved by the caller or parent array; charge extra
+            // chunks for long strings (`1 + len / 256` total).
+            let extra = s.len() / VERSION_STR_CHUNK_BYTES;
+            if extra > 0 {
+                budgets.spend(extra)?;
+            }
+            h.write_tag(3);
+            h.write_bytes(s.as_bytes());
             Ok(())
         }
         other => Err(format!(

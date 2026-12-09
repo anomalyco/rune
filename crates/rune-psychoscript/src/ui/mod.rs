@@ -9,7 +9,7 @@ pub(crate) mod effects;
 
 pub(crate) use colors::ColorCache;
 #[cfg(test)]
-pub(crate) use colors::COLOR_CACHE_CAP;
+pub(crate) use colors::{COLOR_CACHE_CAP, MAX_COLOR_KEY_BYTES};
 pub(crate) mod host;
 pub(crate) mod motion;
 pub(crate) mod nodes;
