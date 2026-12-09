@@ -2,40 +2,100 @@
 
 use rune_ref::{Frame, Scene, generate};
 
+#[cfg_attr(test, derive(Debug, PartialEq, Eq))]
+struct Outputs<'a> {
+    save: Option<&'a str>,
+    blame: Option<(u32, u32)>,
+    diff: bool,
+}
+
+impl<'a> Outputs<'a> {
+    fn parse(args: &'a [String]) -> Result<Self, Box<dyn std::error::Error>> {
+        let blame = flag_value(args, "--blame").map(parse_blame).transpose()?;
+        Ok(Self {
+            save: flag_value(args, "--save"),
+            blame,
+            diff: has_flag(args, "--diff"),
+        })
+    }
+
+    fn needs_provenance(&self, gpu_enabled: bool) -> bool {
+        self.blame.is_some() || (gpu_enabled && self.diff)
+    }
+
+    fn validate_blame(&self, scene: &Scene) -> Result<(), Box<dyn std::error::Error>> {
+        if let Some((x, y)) = self.blame
+            && (x >= scene.width || y >= scene.height)
+        {
+            return Err("pixel outside viewport".into());
+        }
+        Ok(())
+    }
+}
+
+fn takes_value(arg: &str) -> bool {
+    matches!(arg, "--scene" | "--seed" | "--save" | "--blame")
+}
+
+fn flag_value<'a>(args: &'a [String], flag: &str) -> Option<&'a str> {
+    let mut i = 0;
+    while i < args.len() {
+        let arg = args[i].as_str();
+        if arg == flag {
+            return args.get(i + 1).map(String::as_str);
+        }
+        i += if takes_value(arg) { 2 } else { 1 };
+    }
+    None
+}
+
+fn has_flag(args: &[String], flag: &str) -> bool {
+    let mut i = 0;
+    while i < args.len() {
+        let arg = args[i].as_str();
+        if arg == flag {
+            return true;
+        }
+        i += if takes_value(arg) { 2 } else { 1 };
+    }
+    false
+}
+
+fn parse_blame(xy: &str) -> Result<(u32, u32), Box<dyn std::error::Error>> {
+    let (x, y) = xy.split_once(',').ok_or("--blame expects x,y")?;
+    Ok((x.parse()?, y.parse()?))
+}
+
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let args: Vec<String> = std::env::args().skip(1).collect();
-    let value = |flag: &str| {
-        args.iter()
-            .position(|s| s == flag)
-            .and_then(|n| args.get(n + 1))
-    };
-    let scene: Scene = if let Some(path) = value("--scene") {
+    let outputs = Outputs::parse(&args)?;
+    let scene: Scene = if let Some(path) = flag_value(&args, "--scene") {
         serde_json::from_slice(&std::fs::read(path)?)?
     } else {
         generate::seeded(
-            value("--seed").map(|s| s.parse()).transpose()?.unwrap_or(0),
+            flag_value(&args, "--seed").map(str::parse).transpose()?.unwrap_or(0),
             8,
         )
     };
     scene.validate()?;
-    let mut frame = Frame::new(scene.width, scene.height, true);
+    outputs.validate_blame(&scene)?;
+    let mut frame = Frame::new(
+        scene.width,
+        scene.height,
+        outputs.needs_provenance(cfg!(feature = "gpu")),
+    );
     frame.render(&scene);
     println!("blake3={}", frame.hash());
-    if let Some(path) = value("--save") {
+    if let Some(path) = outputs.save {
         std::fs::write(path, serde_json::to_vec_pretty(&scene)?)?;
     }
-    if let Some(xy) = value("--blame") {
-        let (x, y) = xy.split_once(',').ok_or("--blame expects x,y")?;
-        let (x, y): (u32, u32) = (x.parse()?, y.parse()?);
-        if x >= scene.width || y >= scene.height {
-            return Err("pixel outside viewport".into());
-        }
+    if let Some((x, y)) = outputs.blame {
         match frame.blame(&scene, x, y) {
             Some(p) => println!("node={} source={} kind={}", p.node, p.source, p.params[1]),
             None => println!("clear"),
         }
     }
-    if args.iter().any(|a| a == "--diff") {
+    if outputs.diff {
         #[cfg(not(feature = "gpu"))]
         return Err("--diff requires --features gpu".into());
         #[cfg(feature = "gpu")]
@@ -51,4 +111,70 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn argv(items: &[&str]) -> Vec<String> {
+        items.iter().map(|s| (*s).to_string()).collect()
+    }
+
+    #[test]
+    fn hash_only_and_save_outputs_skip_provenance() {
+        for case in [
+            &[][..],
+            &["--seed", "7"],
+            &["--scene", "in.json"],
+            &["--scene", "in.json", "--save", "out.json"],
+            &["--save", "--diff"],
+            &["--scene", "--blame"],
+        ] {
+            let args = argv(case);
+            let outputs = Outputs::parse(&args).unwrap();
+            assert!(!outputs.needs_provenance(false), "case {case:?}");
+            assert!(!outputs.needs_provenance(true), "case {case:?}");
+        }
+        let args = argv(&["--save", "--diff"]);
+        let outputs = Outputs::parse(&args).unwrap();
+        assert_eq!(outputs.save, Some("--diff"));
+        assert!(!outputs.diff);
+    }
+
+    #[test]
+    fn blame_and_gpu_diff_enable_provenance() {
+        let blame_args = argv(&["--seed", "3", "--blame", "12,17"]);
+        let blame = Outputs::parse(&blame_args).unwrap();
+        assert_eq!(blame.blame, Some((12, 17)));
+        assert!(blame.needs_provenance(false));
+        assert!(blame.needs_provenance(true));
+
+        let diff_args = argv(&["--scene", "in.json", "--diff"]);
+        let diff = Outputs::parse(&diff_args).unwrap();
+        assert!(diff.diff);
+        assert!(!diff.needs_provenance(false));
+        assert!(diff.needs_provenance(true));
+
+        let both_args = argv(&["--blame", "0,0", "--diff"]);
+        let both = Outputs::parse(&both_args).unwrap();
+        assert!(both.needs_provenance(false));
+        assert!(both.needs_provenance(true));
+    }
+
+    #[test]
+    fn blame_validation_rejects_malformed_and_out_of_bounds_pixels() {
+        let bad = argv(&["--blame", "12"]);
+        assert!(Outputs::parse(&bad).is_err());
+        let non_num = argv(&["--blame", "x,3"]);
+        assert!(Outputs::parse(&non_num).is_err());
+
+        let scene = generate::seeded(0, 1);
+        let oob_args = argv(&["--blame", "64,0"]);
+        let oob = Outputs::parse(&oob_args).unwrap();
+        assert!(oob.validate_blame(&scene).is_err());
+        let ok_args = argv(&["--blame", "63,63"]);
+        let ok = Outputs::parse(&ok_args).unwrap();
+        assert!(ok.validate_blame(&scene).is_ok());
+    }
 }
