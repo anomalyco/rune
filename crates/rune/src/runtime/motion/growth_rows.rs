@@ -2,6 +2,25 @@
 //! mask, per node index, from its stack's tracks.
 use super::*;
 
+/// Split-borrow variant of [`RuntimeCore::virtual_growth_origin`] for callers holding `&mut rt.paint`.
+#[inline]
+pub(in crate::runtime) fn virtual_growth_origin_in(
+    nodes: &[Node],
+    motion: &MotionState,
+    virtuals: &HashMap<String, crate::el::virtual_list::VirtualList>,
+    i: usize,
+) -> f64 {
+    let n = &nodes[i];
+    if n.virtual_list() && n.growth.is_some() && motion.stacks.contains_key(&n.id) {
+        virtuals
+            .get(&n.path)
+            .filter(|v| v.uses_growth_rows())
+            .map_or(0.0, |v| v.before_f64)
+    } else {
+        0.0
+    }
+}
+
 impl RuntimeCore {
     /// Top inset (in row `i`'s layout points) where a lifted fold row's top clip starts:
     /// at its held header's top when `fold_headers` names one inside row `i`, else `0.0`.
@@ -23,15 +42,7 @@ impl RuntimeCore {
     /// (rebased against the viewport's wide `f64` scroll offset in `scroll_pose`).
     #[inline]
     pub(in crate::runtime) fn virtual_growth_origin(&self, i: usize) -> f64 {
-        let n = &self.tree.nodes[i];
-        if n.virtual_list() && n.growth.is_some() && self.motion.stacks.contains_key(&n.id) {
-            self.commit.virtuals
-                .get(&n.path)
-                .filter(|v| v.uses_growth_rows())
-                .map_or(0.0, |v| v.before_f64)
-        } else {
-            0.0
-        }
+        virtual_growth_origin_in(&self.tree.nodes, &self.motion, &self.commit.virtuals, i)
     }
 
     /// Exact `f64` rounding residual lost by `scene_rect.y = local.y - v.taffy_before()` in `f32`

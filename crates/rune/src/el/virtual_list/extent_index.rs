@@ -144,7 +144,6 @@ impl RowExtentIndex {
     pub(crate) fn is_empty(&self) -> bool { matches!(self.root, Root::Empty) }
 
     /// Number of rows currently inheriting [`Self::default_extent`] (`O(1)`).
-    #[cfg(test)]
     #[inline]
     pub(crate) fn default_count(&self) -> usize { self.summary().default_count }
 
