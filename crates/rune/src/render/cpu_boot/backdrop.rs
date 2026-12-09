@@ -17,10 +17,11 @@ use crate::render::instance::shader_consts;
 /// The composite's pixels: the rect inside its clip, by whole pixels (the GPU's scissor).
 pub(super) fn bounds(i: &Instance, viewport: (u32, u32)) -> [i32; 4] {
     let (r, c) = (i.rect, i.clip);
-    let x0 = r[0].max(c[0]).floor().clamp(0.0, viewport.0 as f32);
-    let y0 = r[1].max(c[1]).floor().clamp(0.0, viewport.1 as f32);
-    let x1 = (r[0] + r[2]).min(c[2]).ceil().clamp(0.0, viewport.0 as f32);
-    let y1 = (r[1] + r[3]).min(c[3]).ceil().clamp(0.0, viewport.1 as f32);
+    let (rx0, ry0) = (r[0].max(c[0]).max(0.0), r[1].max(c[1]).max(0.0));
+    let (rx1, ry1) = ((r[0] + r[2]).min(c[2]).min(viewport.0 as f32), (r[1] + r[3]).min(c[3]).min(viewport.1 as f32));
+    if !(rx1 > rx0 && ry1 > ry0) { return [0; 4]; }
+    let (x0, y0) = (rx0.floor().clamp(0.0, viewport.0 as f32), ry0.floor().clamp(0.0, viewport.1 as f32));
+    let (x1, y1) = (rx1.ceil().clamp(0.0, viewport.0 as f32), ry1.ceil().clamp(0.0, viewport.1 as f32));
     if x1 <= x0 || y1 <= y0 { return [0; 4]; }
     [x0 as i32, y0 as i32, x1 as i32, y1 as i32]
 }

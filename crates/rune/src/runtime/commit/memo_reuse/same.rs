@@ -378,6 +378,7 @@ fn same_handlers(
         on_at_bottom,
         on_scroll_snap,
         on_growth_settled,
+        on_anim_complete,
         on_far_from_bottom,
         on_visible_rows,
         on_layout,
@@ -473,6 +474,7 @@ fn same_handlers(
         && opt_rc_eq(&a.on_at_bottom, on_at_bottom)
         && opt_rc_eq(&a.on_scroll_snap, on_scroll_snap)
         && opt_rc_eq(&a.on_growth_settled, on_growth_settled)
+        && opt_rc_eq(&a.on_anim_complete, on_anim_complete)
         && match (&a.on_far_from_bottom, on_far_from_bottom) {
             (None, None) => true,
             (Some((da, ba, fa)), Some((db, bb, fb))) => da == db && ba == bb && Rc::ptr_eq(fa, fb),

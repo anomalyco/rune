@@ -122,23 +122,28 @@ impl Scene {
         let t = self.nodes[i].tracks[prop::FRAME.id.0 as usize].unwrap().index_usize();
         let mut cur = self.store.lane_targets_4(t);
         let e = frame.edges();
+        let token = if anim.y.token != 0 { anim.y.token } else { anim.x.token };
         if let Some((lead, trail)) = anim.lead {
+            let lead_anim = Anim { token: 0, ..lead };
+            let trail_anim = Anim { token: 0, ..trail };
             for axis in 0..2 {
                 let (a, b) = (axis, axis + 2);
-                let (sa, sb) = if e[a] + e[b] > cur[a] + cur[b] { (trail, lead) } else { (lead, trail) };
+                let (sa, sb) = if e[a] + e[b] > cur[a] + cur[b] { (trail_anim, lead_anim) } else { (lead_anim, trail_anim) };
                 let mut tg = cur;
                 tg[a] = e[a];
                 self.store.animate_raw(t, &tg, sa, None);
                 cur[a] = e[a];
                 let mut tg = cur;
                 tg[b] = e[b];
+                let sb = if axis == 1 { Anim { token, ..sb } } else { sb };
                 self.store.animate_raw(t, &tg, sb, None);
                 cur[b] = e[b];
             }
         } else {
             // X edges on the X curve, Y edges on the Y curve; unchanged lanes are skipped.
-            self.store.animate_raw(t, &[e[0], cur[1], e[2], cur[3]], anim.x, None);
-            self.store.animate_raw(t, &e, anim.y, None);
+            // Pass the completion token once on the final axis so a 4-lane frame never self-cancels.
+            self.store.animate_raw(t, &[e[0], cur[1], e[2], cur[3]], Anim { token: 0, ..anim.x }, None);
+            self.store.animate_raw(t, &e, Anim { token, ..anim.y }, None);
         }
         self.mark_dirty(i);
     }

@@ -392,7 +392,10 @@ pub(crate) fn sync_ime(window: &Window, rt: &mut RuntimeCore, ime_state: &mut Im
         }
     }
     crate::platform::ime::sync(window, if ime_allowed { rt.ime_text() } else { None });
-    if let Some(a) = cursor_area {
+    if !ime_allowed {
+        crate::platform::ime::sync_cursor_area(window, None);
+    } else if let Some(a) = cursor_area {
+        crate::platform::ime::sync_cursor_area(window, Some((a, window.scale_factor())));
         window.set_ime_cursor_area(
             LogicalPosition::new(a[0] as f64, a[1] as f64),
             LogicalSize::new(a[2] as f64, a[3] as f64),

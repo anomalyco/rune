@@ -889,3 +889,48 @@ fn premultiplied_and_tinted_bilinear_fractional_rects_match_gpu_without_atlas_bl
     assert_eq!(d.over_two, 0, "fractional premul/tint CPU/GPU drift: {d:?}");
     assert!(d.max <= 2, "fractional premul/tint CPU/GPU max diff > 2: {d:?}");
 }
+
+#[test]
+fn clip_alpha_rejects_empty_and_inverted_fractional_clips() {
+    use crate::render::{KIND_RECT, pack_fade};
+
+    let make = |clip: [f32; 4], soft: bool, rounded: bool| {
+        let mut inst = Instance {
+            rect: [0.0, 0.0, 64.0, 64.0],
+            radii: [0.0; 4],
+            fill: [1.0, 0.0, 0.0, 1.0],
+            border: [0.0; 4],
+            params: [0.0, KIND_RECT, 0.0, 1.0],
+            uv: [0.0; 4],
+            clip,
+            fade: [0; 4],
+        };
+        if soft {
+            inst.fade = pack_fade([4.0; 4], clip, clip);
+        }
+        if rounded {
+            inst.round_clip_corners([6.0; 4]);
+        }
+        Clip::of(&inst)
+    };
+
+    for clip in [
+        [10.4, 20.4, 10.4, 20.4],
+        [10.4, 20.6, 10.4, 50.0],
+        [10.6, 20.4, 10.4, 50.0],
+    ] {
+        for (soft, rounded) in [(false, false), (true, false), (false, true)] {
+            let c = make(clip, soft, rounded);
+            for p in [[10.4, 20.4], [10.5, 20.5], [10.5, 30.5]] {
+                assert_eq!(
+                    c.alpha(p),
+                    0.0,
+                    "empty/inverted clip {clip:?} (soft={soft}, rounded={rounded}) must have 0 alpha at {p:?}"
+                );
+            }
+        }
+    }
+
+    let sub = make([10.4, 20.4, 10.6, 20.6], false, false);
+    assert!(sub.alpha([10.5, 20.5]) > 0.0, "non-empty subpixel clip must retain positive coverage");
+}

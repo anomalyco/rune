@@ -631,3 +631,126 @@ fn vendored_accesskit_macos_exposes_table_header_ax_attributes_and_patch_preserv
         );
     }
 }
+
+#[test]
+fn vendored_accesskit_macos_posts_text_selection_changed_user_info_and_patch_preserves_it() {
+    for snippet in [
+        "TextSelectionChanged {",
+        "AX_TEXT_STATE_CHANGE_TYPE_KEY: &str = \"AXTextStateChangeType\"",
+        "AX_TEXT_SELECTION_DIRECTION_KEY: &str = \"AXTextSelectionDirection\"",
+        "AX_TEXT_SELECTION_GRANULARITY_KEY: &str = \"AXTextSelectionGranularity\"",
+        "AX_TEXT_STATE_SYNC_KEY: &str = \"AXTextStateSync\"",
+        "AX_TEXT_SELECTION_CHANGED_FOCUS_KEY: &str = \"AXTextSelectionChangedFocus\"",
+        "AX_TEXT_CHANGE_ELEMENT_KEY: &str = \"AXTextChangeElement\"",
+        "AX_TEXT_EDIT_TYPE_KEY: &str = \"AXTextEditType\"",
+        "fn build_text_selection_user_info(",
+        "fn derive_text_selection_change(",
+        "NSAccessibilityPostNotificationWithUserInfo(",
+        "NSAccessibilitySelectedTextChangedNotification",
+    ] {
+        assert!(
+            MACOS_EVENT_RS.contains(snippet),
+            "vendor/accesskit_macos/src/event.rs must include {snippet}"
+        );
+        assert!(
+            MACOS_PATCH.contains(&format!("+{snippet}")) || MACOS_PATCH.contains(snippet),
+            "vendor/accesskit_macos.patch must preserve {snippet}"
+        );
+    }
+
+    // Bare QueuedEvent::Generic must no longer be used for AXSelectedTextChanged.
+    let bare_generic = "QueuedEvent::Generic {\n                node_id,\n                notification: unsafe { NSAccessibilitySelectedTextChangedNotification }";
+    assert!(
+        !MACOS_EVENT_RS.replace("\r\n", "\n").contains(bare_generic),
+        "AXSelectedTextChanged must dispatch via QueuedEvent::TextSelectionChanged with userInfo"
+    );
+}
+
+#[test]
+fn text_input_selection_navigation_and_edits_emit_accesskit_transitions_for_macos_userinfo() {
+    use accesskit::{ActionData, ActionRequest, TextPosition, TextSelection, TreeId};
+
+    use crate::{TextEdit, text_input};
+
+    struct Editor {
+        edit: TextEdit,
+    }
+
+    fn view(s: &Editor, _: &mut Cx<Editor>) -> El {
+        col().size(360.0, 120.0).child(
+            text_input(&s.edit, crate::tok::type_::BODY)
+                .key("editor")
+                .w(320.0)
+                .on_edit(|s: &mut Editor| &mut s.edit),
+        )
+    }
+
+    let mut edit = TextEdit::new("hello world");
+    edit.focused = true;
+    edit.set_selection(0, 0);
+    let mut rt = Runtime::new(Editor { edit }, view, (360.0, 120.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+
+    let tree = rt.accessibility_tree();
+    let (input_id, input_node) = tree
+        .nodes
+        .iter()
+        .find(|(_, n)| n.author_id() == Some("editor"))
+        .expect("editor node");
+    let (run_id, run_node) = tree
+        .nodes
+        .iter()
+        .find(|(_, n)| n.role() == Role::TextRun)
+        .expect("TextRun child");
+    assert_eq!(run_node.value(), Some("hello world"));
+    assert!(
+        run_node.word_starts().contains(&6),
+        "TextRun must publish word_starts for macOS word granularity: {:?}",
+        run_node.word_starts()
+    );
+    let initial_sel = input_node.text_selection().expect("initial selection");
+    assert_eq!((initial_sel.anchor.character_index, initial_sel.focus.character_index), (0, 0));
+
+    // Extend selection across "hello" (0..5) via SetTextSelection.
+    let extend = ActionRequest {
+        action: Ak::SetTextSelection,
+        target_tree: TreeId::ROOT,
+        target_node: *input_id,
+        data: Some(ActionData::SetTextSelection(TextSelection {
+            anchor: TextPosition { node: *run_id, character_index: 0 },
+            focus: TextPosition { node: *run_id, character_index: 5 },
+        })),
+    };
+    assert!(rt.a11y_action(&extend));
+    rt.frame(0.0);
+    let tree = rt.accessibility_tree();
+    let (_, input_node) = tree
+        .nodes
+        .iter()
+        .find(|(_, n)| n.author_id() == Some("editor"))
+        .expect("editor node after extend");
+    let extended_sel = input_node.text_selection().expect("extended selection");
+    assert_eq!((extended_sel.anchor.character_index, extended_sel.focus.character_index), (0, 5));
+
+    // Replace selected text "hello" with "hi" -> value + selection transition for AXTextEditType.
+    assert!(rt.accessibility_action(
+        "editor",
+        Ak::ReplaceSelectedText,
+        Some(ActionData::Value("hi".into())),
+    ));
+    rt.frame(0.0);
+    let tree = rt.accessibility_tree();
+    let (_, input_node) = tree
+        .nodes
+        .iter()
+        .find(|(_, n)| n.author_id() == Some("editor"))
+        .expect("editor node after edit");
+    let (_, run_node) = tree
+        .nodes
+        .iter()
+        .find(|(_, n)| n.role() == Role::TextRun)
+        .expect("TextRun after edit");
+    assert_eq!(run_node.value(), Some("hi world"));
+    let edited_sel = input_node.text_selection().expect("selection after edit");
+    assert_eq!((edited_sel.anchor.character_index, edited_sel.focus.character_index), (2, 2));
+}

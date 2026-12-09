@@ -225,6 +225,7 @@ fn plan_layers_inner(
             };
             let opacity = i.fill[3].clamp(0.0, 1.0);
             let hidden = opacity == 0.0
+                || !(i.clip[2] > i.clip[0] && i.clip[3] > i.clip[1])
                 || i.layer_transform().is_some_and(crate::render::LayerTransform::is_singular)
                 || parent.is_some_and(|p| plans[p].show == Show::Hidden);
             let cache = i.params[3] == 1.0;
@@ -243,11 +244,12 @@ fn plan_layers_inner(
                 };
                 let shown = [outer[0].max(i.clip[0]), outer[1].max(i.clip[1]), outer[2].min(i.clip[2]), outer[3].min(i.clip[3])];
                 match turn {
-                    _ if shown[2] <= shown[0] || shown[3] <= shown[1] => [0.0; 4],
+                    _ if !(shown[2] > shown[0] && shown[3] > shown[1]) => [0.0; 4],
                     Some((cs, pivot)) => turn_rect(shown, [cs[0], -cs[1]], pivot),
                     None => shown,
                 }
             } else { NO_CLIP };
+            let hidden = hidden || (free && !(frame[2] > frame[0] && frame[3] > frame[1]));
             let show = if hidden { Show::Hidden } else if flat && turn.is_none() { Show::Flat } else { Show::Render };
             let cache_key = cache.then(|| (unpack_u64_f32(i.radii), unpack_u64_f32(i.uv)));
             let plan_id = plans.len() as u32;
@@ -263,28 +265,41 @@ fn plan_layers_inner(
             let e = o.edges;
             if let Some((cs, pivot)) = o.turn {
                 let f = o.frame;
-                let t = [e[0].max(f[0]).floor(), e[1].max(f[1]).floor(), e[2].min(f[2]).ceil(), e[3].min(f[3]).ceil()];
+                let raw_t = [e[0].max(f[0]), e[1].max(f[1]), e[2].min(f[2]), e[3].min(f[3])];
                 let l = &mut plans[o.at];
                 l.end = index as u32;
-                if t[2] <= t[0] || t[3] <= t[1] { l.show = Show::Hidden; continue; }
+                if !(raw_t[2] > raw_t[0] && raw_t[3] > raw_t[1]) { l.show = Show::Hidden; continue; }
+                let t = [raw_t[0].floor(), raw_t[1].floor(), raw_t[2].ceil(), raw_t[3].ceil()];
                 let turned = turn_rect(t, cs, pivot);
                 let c = [o.clip[0].max(o.limit[0]), o.clip[1].max(o.limit[1]), o.clip[2].min(o.limit[2]), o.clip[3].min(o.limit[3])];
-                let shown = [turned[0].max(c[0]).max(0.0).floor(), turned[1].max(c[1]).max(0.0).floor(),
-                    turned[2].min(c[2]).min(viewport.0 as f32).ceil(), turned[3].min(c[3]).min(viewport.1 as f32).ceil()];
-                if shown[2] <= shown[0] || shown[3] <= shown[1] { l.show = Show::Hidden; }
+                let raw_s = [turned[0].max(c[0]).max(0.0), turned[1].max(c[1]).max(0.0),
+                    turned[2].min(c[2]).min(viewport.0 as f32), turned[3].min(c[3]).min(viewport.1 as f32)];
+                if !(c[2] > c[0] && c[3] > c[1] && raw_s[2] > raw_s[0] && raw_s[3] > raw_s[1]) {
+                    l.show = Show::Hidden; continue;
+                }
+                let shown = [raw_s[0].floor(), raw_s[1].floor(), raw_s[2].ceil(), raw_s[3].ceil()];
                 l.bounds = [shown[0] as i32, shown[1] as i32, shown[2] as i32, shown[3] as i32];
                 l.turn = Some(Turn { cs, pivot, target: [t[0] as i32, t[1] as i32, t[2] as i32, t[3] as i32] });
                 if let Some(p) = open.last_mut().filter(|p| !p.cache) { union(&mut p.edges, turned[0], turned[1], turned[2], turned[3]); }
                 continue;
             }
-            let vis = if o.free {
+            let raw_vis = if plans[o.at].show == Show::Hidden {
+                [0.0; 4]
+            } else if o.free {
                 let f = o.frame;
-                [e[0].max(f[0]).floor(), e[1].max(f[1]).floor(), e[2].min(f[2]).ceil(), e[3].min(f[3]).ceil()]
+                if f[2] > f[0] && f[3] > f[1] { [e[0].max(f[0]), e[1].max(f[1]), e[2].min(f[2]), e[3].min(f[3])] } else { [0.0; 4] }
             } else {
-                [(e[0]).max(o.clip[0].max(o.limit[0])).max(0.0).floor(), e[1].max(o.clip[1].max(o.limit[1])).max(0.0).floor(),
-                    e[2].min(o.clip[2].min(o.limit[2])).min(viewport.0 as f32).ceil(), e[3].min(o.clip[3].min(o.limit[3])).min(viewport.1 as f32).ceil()]
+                let c = [o.clip[0].max(o.limit[0]), o.clip[1].max(o.limit[1]), o.clip[2].min(o.limit[2]), o.clip[3].min(o.limit[3])];
+                if c[2] > c[0] && c[3] > c[1] {
+                    [e[0].max(c[0]).max(0.0), e[1].max(c[1]).max(0.0), e[2].min(c[2]).min(viewport.0 as f32), e[3].min(c[3]).min(viewport.1 as f32)]
+                } else { [0.0; 4] }
             };
-            let edges = if o.cache { [e[0].floor(), e[1].floor(), e[2].ceil(), e[3].ceil()] } else { vis };
+            let vis = if raw_vis[2] > raw_vis[0] && raw_vis[3] > raw_vis[1] {
+                [raw_vis[0].floor(), raw_vis[1].floor(), raw_vis[2].ceil(), raw_vis[3].ceil()]
+            } else { [0.0; 4] };
+            let edges = if o.cache {
+                if e[2] > e[0] && e[3] > e[1] { [e[0].floor(), e[1].floor(), e[2].ceil(), e[3].ceil()] } else { [0.0; 4] }
+            } else { vis };
             let l = &mut plans[o.at];
             l.end = index as u32;
             // A cached scope's target holds all of it; the window shows the part inside it.
@@ -302,7 +317,7 @@ fn plan_layers_inner(
                 l.edges = l.bounds;
             }
             if edges[2] <= edges[0] || edges[3] <= edges[1] || (o.cache && (vis[2] <= vis[0] || vis[3] <= vis[1])) { l.show = Show::Hidden; }
-            if let Some(p) = open.last_mut().filter(|p| !p.cache) { union(&mut p.edges, edges[0], edges[1], edges[2], edges[3]); }
+            if l.show != Show::Hidden && let Some(p) = open.last_mut().filter(|p| !p.cache) { union(&mut p.edges, edges[0], edges[1], edges[2], edges[3]); }
         }
         _ => if let Some(o) = open.last_mut() {
             if o.cache { continue; }
@@ -421,13 +436,18 @@ impl Bins {
                             let scissor = if i.clip == NO_CLIP {
                                 inside.unwrap_or([0, 0, w as i32, h as i32])
                             } else {
-                                let s = [
-                                    i.clip[0].floor().clamp(0.0, w as f32) as i32,
-                                    i.clip[1].floor().clamp(0.0, h as f32) as i32,
-                                    i.clip[2].ceil().clamp(0.0, w as f32) as i32,
-                                    i.clip[3].ceil().clamp(0.0, h as f32) as i32,
-                                ];
-                                let s = if s[2] > s[0] && s[3] > s[1] { s } else { [0; 4] };
+                                let (cx0, cy0) = (i.clip[0].max(0.0), i.clip[1].max(0.0));
+                                let (cx1, cy1) = (i.clip[2].min(w as f32), i.clip[3].min(h as f32));
+                                let s = if cx1 > cx0 && cy1 > cy0 {
+                                    [
+                                        cx0.floor().clamp(0.0, w as f32) as i32,
+                                        cy0.floor().clamp(0.0, h as f32) as i32,
+                                        cx1.ceil().clamp(0.0, w as f32) as i32,
+                                        cy1.ceil().clamp(0.0, h as f32) as i32,
+                                    ]
+                                } else {
+                                    [0; 4]
+                                };
                                 inside.map_or(s, |o| cut(s, o))
                             };
                             scratch.stack.push((scissor, within_val));
@@ -700,6 +720,7 @@ pub(super) fn intersect(a: (f32, f32), b: (f32, f32)) -> (f32, f32) {
 /// Where on row `y` the clip is whole (`clip_alpha` is 1).
 pub(super) fn clip_span(clip: &Clip, y: f32) -> (f32, f32) {
     let c = clip.rect;
+    if !(c[2] > c[0] && c[3] > c[1]) { return EMPTY; }
     let inset = clip.inset();
     if y < c[1] + inset[1] || y > c[3] - inset[3] { return EMPTY; }
     let edges = (c[0] + inset[0], c[2] - inset[2]);

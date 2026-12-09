@@ -759,9 +759,12 @@ impl Renderer {
         let (Some((_, composite)), Some(pyramid)) = (blur.warmed.composites.iter().find(|(f, _)| *f == format), &blur.pyramid) else { return };
         let (origin, size) = self.target_frame(target);
         let (r, c) = (instance.rect, instance.clip);
+        let (rx0, ry0) = (r[0].max(c[0]), r[1].max(c[1]));
+        let (rx1, ry1) = ((r[0] + r[2]).min(c[2]), (r[1] + r[3]).min(c[3]));
+        if !(rx1 > rx0 && ry1 > ry0) { return; }
         let edge = |v: f32, o: f32, max: u32| (v - o).clamp(0.0, max as f32) as u32;
-        let (mut x0, mut y0) = (edge(r[0].max(c[0]).floor(), origin[0], size[0]), edge(r[1].max(c[1]).floor(), origin[1], size[1]));
-        let (mut x1, mut y1) = (edge((r[0] + r[2]).min(c[2]).ceil(), origin[0], size[0]), edge((r[1] + r[3]).min(c[3]).ceil(), origin[1], size[1]));
+        let (mut x0, mut y0) = (edge(rx0.floor(), origin[0], size[0]), edge(ry0.floor(), origin[1], size[1]));
+        let (mut x1, mut y1) = (edge(rx1.ceil(), origin[0], size[0]), edge(ry1.ceil(), origin[1], size[1]));
         if x1 <= x0 || y1 <= y0 { return; }
         let scope = pass.scissor();
         for [sx, sy, sw, sh] in [scope, pass.bound()].into_iter().flatten() {

@@ -140,6 +140,8 @@ impl RuntimeCore {
             }
         }
         land_group_fades(&mut self.scene, &mut self.tree.nodes, &self.tree.node_index);
+        let completions_queued = self.drain_motion_completions();
+        animating |= completions_queued;
         let mut gate_flipped = self.motion.release_settled_gates(&self.scene);
         let (pruned, prune_flipped) = self.motion.prune_landed_flights(&self.scene, self.tracing());
         gate_flipped |= prune_flipped;
@@ -199,7 +201,7 @@ impl RuntimeCore {
         if self.caret_blink_eligible() {
             self.edit.caret_blink.tick_if_due(self.clock, self.host.system_caret_blink);
         }
-        let motion_clean = manual == 0.0 && !out_animating && !exited && !gate_flipped && !pruned
+        let motion_clean = manual == 0.0 && !out_animating && !exited && !completions_queued && !gate_flipped && !pruned
             && waits.is_none() && !growth_anim && !scroll_anim && !snap_anim && !snap_moved && hold_wake.is_none()
             && !reveals && !told_scroll && !filled_text;
         if self.try_skip_idle_build(motion_clean) {

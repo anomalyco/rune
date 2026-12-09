@@ -630,3 +630,35 @@ fn form_window_with_rounded_pane_scroll_cards_and_labels_opens_zero_layers() {
         assert_eq!(layer_count(&rt), 0, "scale={scale}: form window should open zero KIND_LAYER scopes");
     }
 }
+
+#[test]
+fn empty_fractional_clip_emits_no_layers_or_rects_for_isolated_turned_or_cached_children() {
+    fn view(_: &(), _: &mut Cx<()>) -> El {
+        let red = Color { r: 1.0, g: 0.0, b: 0.0, a: 1.0 };
+        el().size(120.0, 120.0)
+            .child(
+                el().absolute(10.4, 20.4)
+                    .size(0.0, 0.0)
+                    .clip_soft(0.0)
+                    .child(el().size(40.0, 40.0).fill(red))
+                    .child(el().size(40.0, 40.0).opacity(0.5).fill(red))
+                    .child(el().size(40.0, 40.0).clip_rounded(8.0).fill(red))
+                    .child(el().size(40.0, 40.0).rotate(0.4).fill(red))
+                    .child(el().size(40.0, 40.0).cache().fill(red)),
+            )
+            .child(
+                el().absolute(10.4, 20.4)
+                    .size(0.0, 0.0)
+                    .clip_rounded(8.0)
+                    .child(el().size(40.0, 40.0).fill(red)),
+            )
+    }
+
+    for scale in [1.0, 1.5] {
+        let mut rt = Runtime::new((), view, (120.0, 120.0), Env::new(true, scale));
+        rt.frame(0.0);
+        assert_eq!(layer_count(&rt), 0, "scale={scale}: empty fractional clip must emit zero KIND_LAYER scopes");
+        let rect_count = rt.instances.iter().filter(|i| i.params[1] == KIND_RECT).count();
+        assert_eq!(rect_count, 0, "scale={scale}: empty fractional clip must emit zero KIND_RECT instances");
+    }
+}
