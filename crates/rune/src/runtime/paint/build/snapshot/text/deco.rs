@@ -270,7 +270,8 @@ impl RuntimeCore {
             let double_strikes = piece.double_strikes(&spec.cold.double_strikes);
             let double_underlines = piece.double_underlines(&spec.cold.double_underlines);
             let overlines = piece.overlines(&spec.cold.overlines);
-            if !strikes.is_empty() || !double_strikes.is_empty() || !double_underlines.is_empty() || !overlines.is_empty() {
+            let styled_decos = piece.text_decorations(&spec.cold.text_decorations);
+            if !strikes.is_empty() || !double_strikes.is_empty() || !double_underlines.is_empty() || !overlines.is_empty() || !styled_decos.is_empty() {
                 let spans_here = piece.spans(&spec.spans);
                 let drawn_spans = n.elided.map(|e| e.spans(&spans_here));
                 let spans = drawn_spans.as_deref().unwrap_or(&spans_here);
@@ -293,6 +294,18 @@ impl RuntimeCore {
                     let drawn = n.elided.map(|e| e.overlines(&overlines));
                     self.text.overline_decorations_in_lines(piece.layout, lines.clone(), spans, drawn.as_deref().unwrap_or(&overlines), color, s, d_origin, &mut self.paint.deco_scratch);
                     roles.resize(self.paint.deco_scratch.len(), "overline");
+                }
+                if !styled_decos.is_empty() {
+                    let drawn = n.elided.map(|e| e.text_decorations(&styled_decos));
+                    for d in drawn.as_deref().unwrap_or(&styled_decos) {
+                        self.text.styled_decorations_in_lines(piece.layout, lines.clone(), spans, std::slice::from_ref(d), color, s, d_origin, &mut self.paint.deco_scratch);
+                        let role = match d.decoration_line() {
+                            crate::text::DecorationLine::Underline => "underline",
+                            crate::text::DecorationLine::Strikethrough => "strikethrough",
+                            crate::text::DecorationLine::Overline => "overline",
+                        };
+                        roles.resize(self.paint.deco_scratch.len(), role);
+                    }
                 }
             }
             if !piece.is_whole() {

@@ -108,6 +108,17 @@ impl Elision {
         self.strikes(overlines)
     }
 
+    /// Styled `text_decorations` moved onto the drawn string.
+    pub(in crate::runtime) fn text_decorations(
+        self,
+        decos: &[crate::text::TextDecoration],
+    ) -> Vec<crate::text::TextDecoration> {
+        decos.iter().filter_map(|&d| {
+            let (start, end) = self.mark(d.start as usize, d.end as usize, false);
+            (start < end).then_some(crate::text::TextDecoration { start: start as u32, end: end as u32, ..d })
+        }).collect()
+    }
+
     /// `span_boxes` moved onto the drawn string.
     pub(in crate::runtime) fn span_boxes(self, boxes: &[crate::text::SpanBoxRun]) -> Vec<crate::text::SpanBoxRun> {
         let mut out = Vec::with_capacity(boxes.len());

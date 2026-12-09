@@ -285,6 +285,15 @@ impl<'a> Piece<'a> {
         self.strikes(overlines)
     }
 
+    /// Styled [`TextDecoration`] ranges over its words, on its shaped text.
+    pub fn text_decorations<'s>(&self, decorations: &'s [TextDecoration]) -> Cow<'s, [TextDecoration]> {
+        if self.whole || decorations.is_empty() { return Cow::Borrowed(decorations); }
+        Cow::Owned(decorations.iter().filter_map(|&d| {
+            let (a, b) = self.clip(d.start as usize, d.end as usize)?;
+            Some(TextDecoration { start: a as u32, end: b as u32, ..d })
+        }).collect())
+    }
+
     /// [`SpanBoxRun`]s meeting its words, clipped to its paragraph on its shaped text.
     pub fn span_boxes<'s>(&self, span_boxes: &'s [SpanBoxRun]) -> Cow<'s, [SpanBoxRun]> {
         if self.whole || span_boxes.is_empty() { return Cow::Borrowed(span_boxes); }

@@ -101,7 +101,7 @@ fn same_text_rare(a: &crate::cold::Cold<crate::el::TextRare>, b: &crate::cold::C
         positioned, links, helps, on_link, on_link_secondary, on_link_hover, advance_in,
         caret, caret_style, selection_style, uncopied, rings,
         hanging_indent, line_layouts, middle_truncate, strikes, double_strikes,
-        double_underlines, overlines, span_boxes, no_wrap_ranges, case_ranges, concealed, replacements,
+        double_underlines, overlines, text_decorations, span_boxes, no_wrap_ranges, case_ranges, concealed, replacements,
         source_uncopied, a11y_replacements, source_a11y_replacements,
         span_styles, font_features, line_height_mode, text_columns, inline_boxes, inline_anchors, trailing_last_line, line_widgets,
         highlights, line_fills, blocks, soft_breaks, pills, isolates, pill_colors, rich_style,
@@ -136,6 +136,7 @@ fn same_text_rare(a: &crate::cold::Cold<crate::el::TextRare>, b: &crate::cold::C
         && a.double_strikes == *double_strikes
         && a.double_underlines == *double_underlines
         && a.overlines == *overlines
+        && a.text_decorations == *text_decorations
         && a.span_boxes == *span_boxes
         && a.no_wrap_ranges == *no_wrap_ranges
         && a.case_ranges == *case_ranges

@@ -213,9 +213,13 @@ pub const KIND_IMAGE: f32 = Kind::Image.as_f32();
 /// rasterized as ordinary quads. Keep scopes intact when partitioning compositor lists.
 pub const KIND_LAYER: f32 = Kind::Layer.as_f32();
 pub const KIND_LAYER_END: f32 = Kind::LayerEnd.as_f32();
-/// A dashed border ring (`El::border_dash`), `params.x` wide inside the rounded rect, drawn
-/// alone (the fill is its own instance, showing through the gaps). Its colour runs from `fill`
-/// at the top to `border` at the bottom; `uv.xyz` = dash, gap, phase in device pixels.
+/// A dashed border ring (`El::border_dash`, `uv.w == 0.0`) or an analytic 1-quad text
+/// decoration line (`El::text_decoration` / spellcheck, `uv.w > 0.5`).
+/// - Dashed border (`uv.w <= 0.5`): `params.x` wide inside the rounded rect; colour runs from
+///   `fill` (top) to `border` (bottom); `uv.xyz` = dash, gap, phase in device pixels.
+/// - Text decoration (`uv.w > 0.5`): premultiplied `fill`, stroke thickness `params.x`,
+///   `uv` = `[period, aux, phase, mode]` in device pixels (`1.0` dotted, `2.0` dashed with
+///   `aux` = dash length, `3.0` wavy with `aux` = peak amplitude).
 pub const KIND_DASHED: f32 = Kind::Dashed.as_f32();
 /// A radial (`uv.z > 0`: `uv` = `[cx, cy, rx, ry]` in rect-local device pixels), conic
 /// (`uv.z < 0`: `uv` = `[cx, cy, -1.0, from_angle]` in rect-local device pixels and radians) or

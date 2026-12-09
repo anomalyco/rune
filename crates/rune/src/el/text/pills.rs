@@ -339,6 +339,7 @@ impl El {
             && inp.decoration_double_strikes.is_empty()
             && inp.decoration_double_underlines.is_empty()
             && inp.decoration_overlines.is_empty()
+            && inp.decoration_lines.is_empty()
             && inp.line_fills.is_empty()
             && inp.line_widgets.is_empty()
             && inp.line_layouts.is_empty()
@@ -349,6 +350,7 @@ impl El {
             t.cold.double_strikes.clear();
             t.cold.double_underlines.clear();
             t.cold.overlines.clear();
+            t.cold.text_decorations.clear();
             t.cold.line_fills.clear();
             t.cold.line_widgets.clear();
             t.cold.line_layouts.clear();
@@ -390,6 +392,12 @@ impl El {
                 overlines.push((ds, de, color));
             }
         }
+        let mut text_decorations = Vec::with_capacity(inp.decoration_lines.len());
+        for &d in &inp.decoration_lines {
+            for (ds, de) in inp.edit.map_range_to_display(d.start as usize, d.end as usize) {
+                text_decorations.push(crate::text::TextDecoration { start: ds, end: de, ..d });
+            }
+        }
         let pill_fg = t.cold.pill_colors.and_then(|(_, fg)| fg);
         base_spans.extend(t.cold.pills.iter().filter(|p| p.bare.is_none()).filter_map(|p| {
             Some(Span { start: p.start, end: p.end, color: Some(p.fg.or(pill_fg)?), ..Span::default() })
@@ -417,6 +425,7 @@ impl El {
         t.cold.double_strikes = double_strikes;
         t.cold.double_underlines = double_underlines;
         t.cold.overlines = overlines;
+        t.cold.text_decorations = text_decorations;
         let mut line_widgets = Vec::with_capacity(inp.line_widgets.len());
         if !inp.line_widgets.is_empty() && !inp.edit.is_secure() && !inp.single_line {
             let content = t.display_str(Some(inp));

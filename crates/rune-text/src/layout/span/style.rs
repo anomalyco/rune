@@ -12,10 +12,10 @@ use rune_core::tok::Family;
 /// Finite logical-point value stored as canonical IEEE-754 bits (`-0.0` normalized to `0.0`) so
 /// [`SpanStyle`] remains `Eq + Hash` while formatting as a readable `f32`.
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
-struct FinitePt(u32);
+pub(super) struct FinitePt(u32);
 
 impl FinitePt {
-    fn new(v: f32) -> Option<Self> {
+    pub(super) fn new(v: f32) -> Option<Self> {
         if !v.is_finite() {
             return None;
         }
@@ -23,7 +23,7 @@ impl FinitePt {
         Some(Self(canonical.to_bits()))
     }
 
-    fn get(self) -> f32 {
+    pub(super) fn get(self) -> f32 {
         f32::from_bits(self.0)
     }
 }

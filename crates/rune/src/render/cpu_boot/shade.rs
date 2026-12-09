@@ -450,6 +450,46 @@ fn dash_cov(s: f32, total: f32, d: [f32; 3]) -> f32 {
     clamp01(dash * 0.5 - m.abs() + 0.5)
 }
 
+/// `deco_line_cov`: 1-quad analytic SDF coverage for dotted/dashed/wavy text decorations.
+fn deco_line_cov(local: [f32; 2], size: [f32; 2], thickness: f32, uv: [f32; 4]) -> f32 {
+    if thickness <= 0.0 || size[0] <= 0.0 || size[1] <= 0.0 { return 0.0; }
+    let hx = clamp01(size[0].min(local[0] + 0.5) - 0.0_f32.max(local[0] - 0.5));
+    if hx <= 0.0 { return 0.0; }
+    let (period, y_mid, hw) = (uv[0].max(1.0), local[1] - size[1] * 0.5, thickness * 0.5);
+    let (r, weight) = (hw.max(0.5), thickness.min(1.0));
+    if uv[3] < 1.5 {
+        let u = local[0] + uv[2];
+        let dx = u - ((u / period).floor() + 0.5) * period;
+        return clamp01(0.5 - ((dx * dx + y_mid * y_mid).sqrt() - r)) * weight * hx;
+    }
+    if uv[3] < 2.5 {
+        let dash = uv[1].clamp(0.0, period);
+        let hy = clamp01(hw.min(y_mid + 0.5) - (-hw).max(y_mid - 0.5));
+        if dash >= period { return hx * hy; }
+        let a = local[0] + uv[2] - dash * 0.5;
+        let m = a - period * (a / period + 0.5).floor();
+        let dh = dash * 0.5;
+        return clamp01(dh.min(m + 0.5) - (-dh).max(m - 0.5)) * hx * hy;
+    }
+    let (amp, half_p, quarter_p, k) = (uv[1].max(0.0), period * 0.5, period * 0.25, 6.2831853 / period);
+    let x = local[0] + uv[2];
+    let (mut u, mut y) = (x - period * (x / period).floor(), y_mid);
+    if u >= half_p { u -= half_p; y = -y; }
+    if u > quarter_p { u = half_p - u; }
+    let hm = quarter_p * 0.5;
+    let (mut t, mut best) = (0.0_f32, u * u + y * y);
+    for (cand, sy) in [(hm, amp * 0.70710678), (quarter_p, amp), (-hm, -amp * 0.70710678)] {
+        let d2 = (cand - u) * (cand - u) + (sy - y) * (sy - y);
+        if d2 < best { best = d2; t = cand; }
+    }
+    for _ in 0..2 {
+        let (f, fp) = (amp * (k * t).sin() - y, amp * k * (k * t).cos());
+        t = (t - ((t - u) + f * fp) / (1.0 + fp * fp)).clamp(-quarter_p, quarter_p);
+    }
+    let dist = ((t - u) * (t - u) + (amp * (k * t).sin() - y).powi(2)).sqrt();
+    clamp01(0.5 - (dist - r)) * weight * hx
+}
+
 /// `border_over`.
 #[allow(clippy::too_many_arguments)]
 fn border_over(fill: [f32; 4], edge: [f32; 4], d: f32, inner_d: f32, soft: f32, bw: f32, opacity: f32, shrink: bool) -> [f32; 4] {
@@ -550,6 +590,10 @@ pub(super) fn boxes(i: &Instance, kind: Kind, p: [f32; 2]) -> [f32; 4] {
         }
         Kind::Segment => scale4(i.fill, segment(p, [i.radii[0], i.radii[1]], [i.radii[2], i.radii[3]], i.params[0], i.params[2] > shader_consts::FLAG_ON_THRESHOLD)),
         Kind::Triangle => scale4(i.fill, triangle(p, [i.radii[0], i.radii[1]], [i.radii[2], i.radii[3]], [i.uv[0], i.uv[1]], (i.params[0] + 0.5) as u32)),
+        Kind::Dashed if i.uv[3] > 0.5 => {
+            let local = [p[0] - i.rect[0], p[1] - i.rect[1]];
+            scale4(i.fill, deco_line_cov(local, [i.rect[2], i.rect[3]], i.params[0], i.uv))
+        }
         Kind::Dashed => {
             let d = sd_rounded(q, half, i.radii);
             let bw = i.params[0];

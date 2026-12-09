@@ -171,6 +171,7 @@ impl RuntimeCore {
             let double_strikes = piece.double_strikes(&spec.cold.double_strikes);
             let double_underlines = piece.double_underlines(&spec.cold.double_underlines);
             let overlines = piece.overlines(&spec.cold.overlines);
+            let styled_decos = piece.text_decorations(&spec.cold.text_decorations);
             let from = self.paint.deco_scratch.len();
             // Run link hover/focus/press updates before range line decorations so a hovered link
             // only recolors resting `Span::underline` rects and never one half of a double line.
@@ -179,6 +180,7 @@ impl RuntimeCore {
                 || !double_strikes.is_empty()
                 || !double_underlines.is_empty()
                 || !overlines.is_empty()
+                || !styled_decos.is_empty()
             {
                 let spans_here = piece.spans(&spec.spans);
                 let drawn_spans = n.elided.map(|e| e.spans(&spans_here));
@@ -198,6 +200,10 @@ impl RuntimeCore {
                 if !overlines.is_empty() {
                     let drawn = n.elided.map(|e| e.overlines(&overlines));
                     self.text.overline_decorations_in_lines(piece.layout, lines.clone(), spans, drawn.as_deref().unwrap_or(&overlines), color, s, d_origin, &mut self.paint.deco_scratch);
+                }
+                if !styled_decos.is_empty() {
+                    let drawn = n.elided.map(|e| e.text_decorations(&styled_decos));
+                    self.text.styled_decorations_in_lines(piece.layout, lines.clone(), spans, drawn.as_deref().unwrap_or(&styled_decos), color, s, d_origin, &mut self.paint.deco_scratch);
                 }
             }
             if !piece.is_whole() {
@@ -224,6 +230,12 @@ impl RuntimeCore {
                 d.radius *= tk;
                 if let Some(corners) = &mut d.corners { *corners = corners.map(|r| r * tk); }
                 if let Some((_, rw)) = &mut d.ring { *rw *= tk; }
+                if let Some(pat) = &mut d.pattern {
+                    pat.thickness *= tk;
+                    pat.period *= tk;
+                    pat.aux *= tk;
+                    pat.phase *= tk;
+                }
             }
         }
         if glide != [0.0; 2] {
@@ -239,6 +251,10 @@ impl RuntimeCore {
                 1.0
             };
             let c = premul(d.color, o * alpha, srgb);
+            if let Some(pat) = d.pattern {
+                self.instances.push(deco_line_inst(d.rect, c, pat, clip, fade));
+                continue;
+            }
             let mut inst = rect_inst(d.rect, c, d.radius, clip, fade);
             if let Some(corners) = d.corners {
                 let half = d.rect[2].min(d.rect[3]) * 0.5;

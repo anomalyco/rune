@@ -1,0 +1,221 @@
+//! Emission of styled paint-only [`TextDecoration`] lines (solid, double, dotted, dashed, wavy)
+//! with optional thickness and vertical offset across underline, strikethrough, and overline.
+
+use super::{Deco, DecoPattern, Decoration, PaintedDeco, StrikeSpanIndex, double_stroke_and_gap};
+use parley::{Layout, PositionedLayoutItem};
+use rune_core::color::Color;
+
+use crate::{
+    DecorationLine, DecorationStyle, Ink, Span, TextDecoration, TextSystem, is_hidden_size,
+    range_boxes,
+};
+
+#[derive(Clone, Copy)]
+struct RunMetrics {
+    baseline: f32,
+    ascent: f32,
+    underline_offset: f32,
+    underline_size: f32,
+    strike_offset: f32,
+    strike_size: f32,
+}
+
+fn best_run_metrics(line: &parley::Line<'_, Ink>, a: usize, b: usize, bx0: f32, bx1: f32) -> Option<RunMetrics> {
+    let mut best: Option<(f32, RunMetrics)> = None;
+    for item in line.items() {
+        let PositionedLayoutItem::GlyphRun(gr) = item else { continue };
+        let run = gr.run();
+        if is_hidden_size(run.font_size()) {
+            continue;
+        }
+        let r = run.text_range();
+        if r.end <= a || b <= r.start {
+            continue;
+        }
+        let overlap = (gr.offset() + gr.advance()).min(bx1) - gr.offset().max(bx0);
+        if best.is_none_or(|(prev, _)| overlap > prev) {
+            let fm = run.font_metrics();
+            best = Some((
+                overlap,
+                RunMetrics {
+                    baseline: gr.baseline(),
+                    ascent: fm.ascent,
+                    underline_offset: fm.underline_offset,
+                    underline_size: fm.underline_size,
+                    strike_offset: fm.strikethrough_offset,
+                    strike_size: fm.strikethrough_size,
+                },
+            ));
+        }
+    }
+    best.map(|(_, m)| m)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn emit_styled_box(
+    deco: &TextDecoration,
+    rm: RunMetrics,
+    x0: f32,
+    w: f32,
+    color: Color,
+    scale: f32,
+    origin_y: f32,
+    out: &mut Vec<PaintedDeco>,
+) {
+    let style = deco.decoration_style();
+    let custom_h = deco.decoration_thickness().map(|pt| (pt * scale).max(0.5));
+    let extra_off = deco.decoration_offset().unwrap_or(0.0) * scale;
+    let line = deco.decoration_line();
+
+    let raw_size = match line {
+        DecorationLine::Underline | DecorationLine::Overline => rm.underline_size,
+        DecorationLine::Strikethrough => rm.strike_size,
+    };
+
+    let (h, gap) = match (style, custom_h) {
+        (DecorationStyle::Double, Some(ch)) => (ch, ch.max(scale.round()).max(1.0)),
+        (DecorationStyle::Double, None) => double_stroke_and_gap(raw_size, scale),
+        (_, Some(ch)) => (ch, 0.0),
+        (_, None) => {
+            let base = if raw_size > 0.0 { raw_size } else { scale };
+            (base.max(scale).round().max(1.0), 0.0)
+        }
+    };
+
+    let (quad_h, pattern) = match style {
+        DecorationStyle::Solid => (h, None),
+        DecorationStyle::Double => (2.0 * h + gap, None),
+        DecorationStyle::Dotted => {
+            let period = (h * 2.0).max(2.0);
+            let phase = (period - h) * 0.5;
+            (h, Some(DecoPattern { mode: DecoPattern::DOTTED, thickness: h, period, aux: 0.0, phase }))
+        }
+        DecorationStyle::Dashed => {
+            let dash = (h * 3.0).max(2.0);
+            let dash_gap = (h * 2.0).max(1.5);
+            let period = dash + dash_gap;
+            (h, Some(DecoPattern { mode: DecoPattern::DASHED, thickness: h, period, aux: dash, phase: 0.0 }))
+        }
+        DecorationStyle::Wavy => {
+            let amp = h.max(scale);
+            let period = (amp * 6.0).max(4.0);
+            let qh = 2.0 * amp + h;
+            (qh, Some(DecoPattern { mode: DecoPattern::WAVY, thickness: h, period, aux: amp, phase: 0.0 }))
+        }
+    };
+
+    let y = match line {
+        DecorationLine::Underline => {
+            let off = if rm.underline_offset < 0.0 { rm.underline_offset.min(-1.0) } else { -2.0 * scale };
+            (origin_y + rm.baseline - off + extra_off).round()
+        }
+        DecorationLine::Strikethrough => {
+            let raw_off = if rm.strike_offset != 0.0 { rm.strike_offset } else { rm.ascent * 0.32 };
+            let default_size = if rm.strike_size > 0.0 { rm.strike_size } else { scale };
+            if style != DecorationStyle::Double && style != DecorationStyle::Wavy && custom_h.is_none() {
+                (origin_y + rm.baseline - raw_off + extra_off).round()
+            } else {
+                let mid_y = origin_y + rm.baseline - raw_off + default_size * 0.5 + extra_off;
+                (mid_y - quad_h * 0.5).round()
+            }
+        }
+        DecorationLine::Overline => {
+            let lift = (quad_h - h).max(0.0);
+            (origin_y + rm.baseline - rm.ascent - lift + extra_off).round()
+        }
+    };
+
+    if let Some(pat) = pattern {
+        out.push(PaintedDeco::with_pattern(Deco { rect: [x0, y, w, quad_h], color, radius: 0.0 }, pat));
+    } else {
+        out.push(PaintedDeco::new(Deco { rect: [x0, y, w, h], color, radius: 0.0 }, None, 0));
+        if style == DecorationStyle::Double {
+            out.push(PaintedDeco::new(Deco { rect: [x0, y + h + gap, w, h], color, radius: 0.0 }, None, 0));
+        }
+    }
+}
+
+impl TextSystem {
+    /// Emits painted geometry for styled [`TextDecoration`] ranges in device px.
+    #[allow(clippy::too_many_arguments)]
+    #[doc(hidden)]
+    pub fn styled_decorations(
+        &self,
+        layout: &Layout<Ink>,
+        spans: &[Span],
+        decorations: &[TextDecoration],
+        default_color: Color,
+        scale: f32,
+        origin: [f32; 2],
+        out: &mut Vec<PaintedDeco>,
+    ) {
+        self.styled_decorations_in_lines(layout, 0..layout.len(), spans, decorations, default_color, scale, origin, out);
+    }
+
+    /// Like [`Self::styled_decorations`], restricted to visual lines inside `lines`.
+    #[allow(clippy::too_many_arguments)]
+    #[doc(hidden)]
+    pub fn styled_decorations_in_lines(
+        &self,
+        layout: &Layout<Ink>,
+        lines: std::ops::Range<usize>,
+        spans: &[Span],
+        decorations: &[TextDecoration],
+        default_color: Color,
+        scale: f32,
+        origin: [f32; 2],
+        out: &mut Vec<PaintedDeco>,
+    ) {
+        if decorations.is_empty() || lines.is_empty() {
+            return;
+        }
+        let mut span_index: Option<StrikeSpanIndex> = None;
+        let multi = decorations.len() > 1;
+        for deco in decorations {
+            let (a, b) = (deco.start as usize, deco.end as usize);
+            if a >= b {
+                continue;
+            }
+            let color = deco
+                .decoration_color()
+                .or_else(|| {
+                    if multi && spans.len() > 1 {
+                        span_index.get_or_insert_with(|| StrikeSpanIndex::new(spans)).color_for(a, b)
+                    } else {
+                        spans
+                            .iter()
+                            .find(|sp| (sp.start as usize) <= a && b <= (sp.end as usize) && sp.color.is_some())
+                            .and_then(|sp| sp.color)
+                    }
+                })
+                .unwrap_or(default_color);
+            if color.a <= 0.0 {
+                continue;
+            }
+            for (bb, line_idx) in range_boxes(layout, a, b, false) {
+                if !lines.contains(&line_idx) {
+                    continue;
+                }
+                let w = (bb.x1 - bb.x0) as f32;
+                if w <= 0.0 {
+                    continue;
+                }
+                let Some(line) = layout.get(line_idx) else { continue };
+                let m = line.metrics();
+                let rm = best_run_metrics(&line, a, b, bb.x0 as f32, bb.x1 as f32).unwrap_or(RunMetrics {
+                    baseline: m.baseline,
+                    ascent: m.line_height * 0.8,
+                    underline_offset: -2.0 * scale,
+                    underline_size: 0.0,
+                    strike_offset: m.line_height * 0.25,
+                    strike_size: 0.0,
+                });
+                emit_styled_box(deco, rm, origin[0] + bb.x0 as f32, w, color, scale, origin[1], out);
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+#[path = "styled_tests.rs"]
+mod tests;

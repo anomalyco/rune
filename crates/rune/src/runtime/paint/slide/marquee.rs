@@ -325,6 +325,7 @@ impl paint_state::PaintState {
                             || !tc.pills.is_empty() || !tc.inline_boxes.is_empty() || tc.text_gradient.is_some()
                             || !tc.strikes.is_empty() || !tc.double_strikes.is_empty()
                             || !tc.double_underlines.is_empty() || !tc.overlines.is_empty()
+                            || !tc.text_decorations.is_empty()
                             || !tc.span_boxes.is_empty() || !tc.rings.is_empty() || !tc.line_fills.is_empty()
                             || tc.blocks.iter().any(|&b| b != crate::edit::Block::Paragraph)
                     }))

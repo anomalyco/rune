@@ -137,6 +137,7 @@ fn paragraph(t: &TextSpec, k: usize, (a, b): (usize, usize), last: bool, e: &mut
             rare.double_strikes = src_rare.double_strikes.iter().filter_map(|&(s, e, c)| clip(s, e).map(|(s, e)| (s, e, c))).collect();
             rare.double_underlines = src_rare.double_underlines.iter().filter_map(|&(s, e, c)| clip(s, e).map(|(s, e)| (s, e, c))).collect();
             rare.overlines = src_rare.overlines.iter().filter_map(|&(s, e, c)| clip(s, e).map(|(s, e)| (s, e, c))).collect();
+            rare.text_decorations = src_rare.text_decorations.iter().filter_map(|&d| clip(d.start, d.end).map(|(start, end)| crate::text::TextDecoration { start, end, ..d })).collect();
             rare.no_wrap_ranges = src_rare.no_wrap_ranges.iter().filter_map(|&(s, e)| clip(s, e)).collect();
             rare.case_ranges = src_rare.case_ranges.iter().filter_map(|&(s, e, c)| clip(s, e).map(|(s, e)| (s, e, c))).collect();
             rare.concealed = src_rare.concealed.iter().filter_map(|&(s, e)| clip(s, e)).collect();

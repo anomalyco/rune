@@ -174,6 +174,8 @@ pub use layout::cursor::space_ahead;
 pub use layout::cursor::visual_step;
 pub use layout::decorations::Deco;
 #[doc(hidden)]
+pub use layout::decorations::DecoPattern;
+#[doc(hidden)]
 pub use layout::decorations::PaintedDeco;
 pub use layout::decorations::SPAN_RADIUS;
 #[doc(hidden)]
@@ -267,6 +269,9 @@ pub use layout::span::SpanBox;
 pub use layout::span::SpanBoxRun;
 pub use layout::span::SpanFamily;
 pub use layout::span::SpanStyle;
+pub use layout::span::DecorationLine;
+pub use layout::span::DecorationStyle;
+pub use layout::span::TextDecoration;
 pub use layout::span::TextHighlight;
 #[doc(hidden)]
 pub use layout::span::flatten_spans;

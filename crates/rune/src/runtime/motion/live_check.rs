@@ -231,7 +231,7 @@ impl NodePrint {
             return Some(Difference { path: self.path.clone(), what: "text", values: Some((snippet_str(a, ca), snippet_str(b, cb))) });
         }
         type TextPart = (&'static str, fn(&TextSpec) -> u64, Option<fn(&TextSpec) -> String>);
-        let parts: [TextPart; 33] = [
+        let parts: [TextPart; 34] = [
             ("text colour", |t| key(|h| rgba(t.color).hash(h)), Some(|t| colour(t.color))),
             ("text style", |t| key(|h| bits(&[t.style.size, t.style.weight]).hash(h)), Some(|t| format!("{:.1}pt weight {}", t.style.size, t.style.weight))),
             ("text indent", |t| u64::from(if t.cold.text_indent == 0.0 { 0 } else { t.cold.text_indent.to_bits() }), Some(|t| format!("{:.1}pt", t.cold.text_indent))),
@@ -260,6 +260,7 @@ impl NodePrint {
             ("double strikes", |t| key(|h| t.cold.double_strikes.hash(h)), None),
             ("double underlines", |t| key(|h| t.cold.double_underlines.hash(h)), None),
             ("overlines", |t| key(|h| t.cold.overlines.hash(h)), None),
+            ("text decorations", |t| key(|h| t.cold.text_decorations.hash(h)), None),
             ("span boxes", |t| key(|h| for b in &t.cold.span_boxes {
                 (
                     b.start,
