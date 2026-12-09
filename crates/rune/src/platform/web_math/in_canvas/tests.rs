@@ -5,7 +5,7 @@ use crate::app::CloseResponse;
 use crate::el::Cursor;
 use crate::overlay::{Availability, OverlaySpec};
 use crate::render::cpu_boot::{CpuPainter, Scene, Target};
-use crate::render::{Instance, KIND_RECT, KIND_SEGMENT, KIND_SHADOW, NO_CLIP};
+use crate::render::{ClipCurve, Instance, KIND_RECT, KIND_SEGMENT, KIND_SHADOW, NO_CLIP};
 use crate::{
     Align, AnyWindowSpec, App, AppSpec, Color, KeyPolicy, Mods, OverlayInput, OverlayLevel,
     OverlayOptions, OverlayPlacement, PointerButton, ResizeAnchor, ResizeEdge, ScreenEdge,
@@ -42,7 +42,7 @@ fn test_manager(size: (f32, f32), scale: f32) -> (InCanvasManager, Arc<AtomicUsi
 }
 
 fn plain_spec(key: &str, size: (f32, f32)) -> WindowSpec<()> {
-    WindowSpec::new(key, AppSpec::new("Test", size, || (), |_, _| el().size(size.0, size.1).fill(Color::WHITE)))
+    WindowSpec::new(key, AppSpec::new("Test", size, || (), |_, _| el().w_full().h_full().fill(Color::WHITE)))
 }
 
 #[test]
@@ -164,7 +164,7 @@ fn build_window_instances_translates_clips_and_preserves_layer_end_and_rounded_c
     };
     let mut rounded = rect;
     rounded.clip = [5.0, 5.0, 40.0, 40.0];
-    rounded.round_clip(4.0);
+    rounded.round_clip(4.0, ClipCurve::Circular);
     let layer_end = Instance::end_layer();
 
     let style = ChromeStyle {
@@ -400,9 +400,7 @@ fn overlay_placement_input_regions_keys_and_outside_press() {
         hidden: usize,
     }
     let mut spec = OverlaySpec::new("capsule", (200.0, 60.0), |_: &OvState, _| {
-        let mut root = el().size(200.0, 60.0);
-        root.child(el().size(50.0, 60.0).hit());
-        root
+        el().size(200.0, 60.0).child(el().size(50.0, 60.0).hit())
     })
     .edge(ScreenEdge::Bottom)
     .margin(20.0)

@@ -468,8 +468,9 @@ impl FrameHost for WebFrameHost<'_> {
                 RenderPrep::Ready(PreparedWeb::HandingOver { gpu, flipping })
             }
             (Draw::Gpu(side), WebDrawable::Gpu(frame)) => {
-                if self.r.in_canvas.manager.needs_composite_redraw() { side.damage.reset(); }
-                let prepared = gpu::prepare_gpu_frame(side, self.r.app.rt_mut(), frame, false, self.tick && !self.r.in_canvas.manager.needs_composite_redraw(), self.r.app.compositor_draws_own());
+                let (dirty, compositor_draws_own) = (self.r.in_canvas.manager.needs_composite_redraw(), self.r.app.compositor_draws_own());
+                if dirty { side.damage.reset(); }
+                let prepared = gpu::prepare_gpu_frame(side, self.r.app.rt_mut(), frame, false, self.tick && !dirty, compositor_draws_own);
                 RenderPrep::Ready(PreparedWeb::Gpu(prepared))
             }
             _ => RenderPrep::Abort,

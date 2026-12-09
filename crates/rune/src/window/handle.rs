@@ -210,15 +210,15 @@ impl WindowHandle {
         }
         #[cfg(target_arch = "wasm32")]
         {
-            let cb = {
+            let (send, slot) = {
                 let mut route = crate::sync::lock_unpoisoned(&self.native.route);
                 match &mut *route {
-                    Route::Callback { send, slot } => Some((Arc::clone(send), *slot)),
-                    Route::Unbound { queued } => { queued.push(Box::new(request)); None }
-                    Route::Closed => None,
+                    Route::Callback { send, slot } => (Arc::clone(send), *slot),
+                    Route::Unbound { queued } => { queued.push(Box::new(request)); return; }
+                    Route::Closed => return,
                 }
             };
-            if let Some((send, slot)) = cb { send(request(slot)); }
+            send(request(slot));
         }
     }
 
@@ -327,7 +327,7 @@ impl WindowHandle {
     /// on the UI thread.
     pub fn placement(&self) -> Option<crate::windows::WindowPlacement> {
         let Ok(window) = self.window() else {
-            return crate::sync::lock_unpoisoned(&self.native.non_winit_placement).as_ref().map(|(p, _)| p.clone());
+            return crate::sync::lock_unpoisoned(&self.native.non_winit_placement).as_ref().map(|(p, _)| *p);
         };
         #[cfg(target_os = "macos")]
         let panel = crate::platform::macos::is_panel(&window);

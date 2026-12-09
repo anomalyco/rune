@@ -15,7 +15,9 @@ pub(crate) mod overlay;
 mod slot;
 pub(crate) mod window;
 
+#[cfg_attr(not(target_arch = "wasm32"), allow(unused_imports))]
 pub(crate) use host::InCanvasManager;
+#[cfg_attr(not(target_arch = "wasm32"), allow(unused_imports))]
 pub(crate) use overlay::{PendingWebOverlay, WebOverlayBuilder, WebOverlayDefaults};
 pub(crate) use window::PendingInCanvasWindow;
 

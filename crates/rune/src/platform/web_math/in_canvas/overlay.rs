@@ -281,7 +281,7 @@ impl<T: 'static> InCanvasOverlay for TypedInCanvasOverlay<T> {
         self.shared.core.availability.store(1, Ordering::Release);
         *crate::sync::lock_unpoisoned(&self.shared.core.wake) = Some(wake.clone());
         self.rt.set_live_waker(live_wake);
-        self.rt.core_mut().set_system_dark(env.dark);
+        self.rt.core_mut().set_system_dark(env.system_dark);
         self.rt.set_live_visible(false);
         let _ = self.sync_rect(canvas, pointer, env.scale);
         if let Some(setup) = self.setup.take() {

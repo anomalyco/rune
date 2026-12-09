@@ -7,7 +7,7 @@ use crate::el::Tx;
 use crate::runtime::{AppDriver, Runtime, RuntimeCore};
 use crate::tooling::{AppSpec, runtime_for_configured};
 use crate::window::WindowHandle;
-use crate::windows::{WindowOptions, WindowPlacement, WindowSpec};
+use crate::windows::{WindowPlacement, WindowSpec};
 use crate::{ColorScheme, Env, ResizeAnchor, Waker};
 
 use super::{
@@ -404,6 +404,6 @@ impl<S: 'static> InCanvasWindow for TypedInCanvasWindow<S> {
 /// Validates and extracts a `WindowOptions` minimum/maximum pair for unit tests.
 #[cfg(test)]
 #[allow(dead_code)]
-pub(crate) fn _options_is_borderless(options: &WindowOptions) -> bool {
+pub(crate) fn _options_is_borderless(options: &crate::windows::WindowOptions) -> bool {
     options.borderless
 }

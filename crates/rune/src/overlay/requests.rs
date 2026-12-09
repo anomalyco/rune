@@ -26,7 +26,7 @@ pub(super) type TokenReply = Box<dyn FnOnce(Option<String>) + Send>;
 /// whether the overlay is still open to receive them. Once `Closed` (when the overlay closes,
 /// terminates, or drops, or on a disconnected web handle), late callers receive `f` back to drop
 /// or answer outside the mutex.
-pub(super) enum Queue<F> {
+pub(crate) enum Queue<F> {
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     Open(Vec<F>),
     Closed,
