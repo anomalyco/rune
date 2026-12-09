@@ -281,6 +281,9 @@ impl Panel {
                 let kind: usize = msg_send![event, type];
                 let window: *mut NSWindow = msg_send![event, window];
                 if (kind == 1 || kind == 2) && window == (&*panel as *const NSPanel).cast_mut().cast() {
+                    if kind == 1 && event.as_ref().is_some_and(crate::popup_menu::will_suppress_left_mouse_down) {
+                        return event;
+                    }
                     let point: NSPoint = msg_send![event, locationInWindow];
                     let frame = panel.frame();
                     let (x, y) = (point.x as f32, (frame.size.height - point.y) as f32);

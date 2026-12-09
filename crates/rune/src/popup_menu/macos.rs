@@ -6,11 +6,11 @@
 
 #![allow(unsafe_code)]
 
-use std::{cell::RefCell, rc::Rc, sync::Arc};
+use std::{cell::{Cell, RefCell}, ptr::NonNull, rc::Rc, sync::Arc};
 use objc2::{DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send, sel, rc::Retained,
     runtime::{AnyClass, AnyObject}};
-use objc2_app_kit::{NSMenu, NSMenuItem};
-use objc2_foundation::{NSObject, NSPoint, NSString};
+use objc2_app_kit::{NSApplication, NSEvent, NSEventMask, NSEventType, NSMenu, NSMenuItem, NSView};
+use objc2_foundation::{NSObject, NSPoint, NSProcessInfo, NSString};
 use winit::window::Window;
 
 use super::{PopupEntry, PopupMenu, Session, Show};
@@ -18,16 +18,319 @@ use crate::runtime::Waker;
 
 pub(super) const SUPPORTED: bool = true;
 
-/// The menu while it tracks, to cancel it.
-pub(super) type Tracking = Retained<NSMenu>;
+#[link(name = "Foundation", kind = "framework")]
+unsafe extern "C" {
+    // SAFETY: `NSDefaultRunLoopMode` is an immutable, non-null global `NSString * const`
+    // exported by Foundation (toll-free bridged to `kCFRunLoopDefaultMode`).
+    static NSDefaultRunLoopMode: &'static NSString;
+}
+
+/// The menu while it tracks, paired with its window number so cancellation clears any pending
+/// repost suppression for that window.
+pub(super) struct Tracking {
+    menu: Retained<NSMenu>,
+    window_number: isize,
+}
 
 /// Stops the menu's tracking.
-pub(super) fn stop(menu: Tracking) {
-    menu.cancelTrackingWithoutAnimation();
+pub(super) fn stop(tracking: Tracking) {
+    clear_pending_for_window(tracking.window_number);
+    tracking.menu.cancelTrackingWithoutAnimation();
 }
 
 /// winit's run-loop observers keep running while a menu tracks, so nothing asks for turns.
 pub(super) fn start(_turn: Waker) {}
+
+/// An element anchor rectangle projected into `NSWindow` bottom-left point coordinates.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct AnchorBounds {
+    min_x: f64,
+    min_y: f64,
+    max_x: f64,
+    max_y: f64,
+    /// True when the originating `NSView` is flipped (`top` is `max_y`, `bottom` is `min_y`).
+    y_flipped: bool,
+}
+
+impl AnchorBounds {
+    fn from_corners(top_left: NSPoint, bottom_right: NSPoint, y_flipped: bool) -> Option<Self> {
+        let coords = [top_left.x, top_left.y, bottom_right.x, bottom_right.y];
+        if !coords.into_iter().all(f64::is_finite) {
+            return None;
+        }
+        let (min_x, max_x) = (top_left.x.min(bottom_right.x), top_left.x.max(bottom_right.x));
+        let (min_y, max_y) = (top_left.y.min(bottom_right.y), top_left.y.max(bottom_right.y));
+        if max_x <= min_x || max_y <= min_y {
+            return None;
+        }
+        Some(Self { min_x, min_y, max_x, max_y, y_flipped })
+    }
+
+    fn from_view_rect(view: &NSView, rect: [f32; 4]) -> Option<Self> {
+        let [x, y, w, h] = rect;
+        if ![x, y, w, h].into_iter().all(f32::is_finite) || w <= 0.0 || h <= 0.0 {
+            return None;
+        }
+        let p0 = view.convertPoint_toView(NSPoint::new(f64::from(x), f64::from(y)), None);
+        let p1 = view.convertPoint_toView(NSPoint::new(f64::from(x + w), f64::from(y + h)), None);
+        Self::from_corners(p0, p1, view.isFlipped())
+    }
+
+    /// Half-open hit test matching Rune's view-space `[x, x + w) x [y, y + h)`.
+    fn contains(self, x: f64, y: f64) -> bool {
+        if !x.is_finite() || !y.is_finite() {
+            return false;
+        }
+        let in_x = x >= self.min_x && x < self.max_x;
+        let in_y = if self.y_flipped {
+            y > self.min_y && y <= self.max_y
+        } else {
+            y >= self.min_y && y < self.max_y
+        };
+        in_x && in_y
+    }
+}
+
+/// Identity of a `LeftMouseDown` event captured before or after modal menu tracking.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct MouseEventStamp {
+    window_number: isize,
+    event_number: isize,
+    timestamp: f64,
+}
+
+/// Snapshot of an AppKit `NSEventType::LeftMouseDown` event for anchor-repost matching.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct LeftMouseDownInfo {
+    window_number: isize,
+    x: f64,
+    y: f64,
+    timestamp: f64,
+    event_number: isize,
+}
+
+impl LeftMouseDownInfo {
+    fn from_event(event: &NSEvent) -> Option<Self> {
+        if event.r#type() != NSEventType::LeftMouseDown {
+            return None;
+        }
+        let loc = event.locationInWindow();
+        Some(Self {
+            window_number: event.windowNumber(),
+            x: loc.x,
+            y: loc.y,
+            timestamp: event.timestamp(),
+            event_number: event.eventNumber(),
+        })
+    }
+
+    fn stamp(self) -> MouseEventStamp {
+        MouseEventStamp {
+            window_number: self.window_number,
+            event_number: self.event_number,
+            timestamp: self.timestamp,
+        }
+    }
+}
+
+/// One-shot suppression record for an element-anchored `NSMenu` dismissed without a pick.
+/// AppKit reposts the closing `leftMouseDown` to the underlying view with its original timestamp
+/// (and event number); matching those swallows only the repost over the anchor without a heuristic
+/// timer lockout and delivers clicks outside the anchor normally.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct DismissedAnchor {
+    window_number: isize,
+    bounds: AnchorBounds,
+    /// `NSProcessInfo.processInfo.systemUptime` read immediately when `popUpMenuPositioningItem`
+    /// returned. The reposted closing click was stamped at or before this instant; any fresh click
+    /// made after dismissal (such as after Escape) is stamped strictly after it.
+    dismiss_uptime: f64,
+    /// Non-zero `NSEvent.eventNumber` of `NSApp.currentEvent` on return when it is a distinct
+    /// `LeftMouseDown` on the same window (not the click that opened the menu).
+    closing_event_number: Option<isize>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RepostDecision {
+    /// No pending dismissal exists; pass the event through untouched.
+    Idle,
+    /// Event is the dismissed menu's reposted anchor click; swallow it and disarm.
+    Suppress,
+    /// Event belongs to another control, another window, or a fresh click; pass through and disarm.
+    PassAndDisarm,
+}
+
+impl DismissedAnchor {
+    fn new(
+        window_number: isize,
+        bounds: AnchorBounds,
+        dismiss_uptime: f64,
+        open_event: Option<MouseEventStamp>,
+        current_on_close: Option<MouseEventStamp>,
+    ) -> Self {
+        let closing_event_number = current_on_close
+            .filter(|ev| ev.window_number == window_number && Some(*ev) != open_event)
+            .map(|ev| ev.event_number)
+            .filter(|&n| n != 0);
+        Self { window_number, bounds, dismiss_uptime, closing_event_number }
+    }
+
+    fn matches(self, event: LeftMouseDownInfo) -> bool {
+        if event.window_number != self.window_number || !self.bounds.contains(event.x, event.y) {
+            return false;
+        }
+        let exact_event = self.closing_event_number.is_some_and(|n| event.event_number == n);
+        let prior_timestamp = event.timestamp.is_finite()
+            && event.timestamp > 0.0
+            && self.dismiss_uptime.is_finite()
+            && event.timestamp <= self.dismiss_uptime;
+        exact_event || prior_timestamp
+    }
+}
+
+fn peek_decision(slot: Option<DismissedAnchor>, event: LeftMouseDownInfo) -> RepostDecision {
+    match slot {
+        None => RepostDecision::Idle,
+        Some(dismissed) if dismissed.matches(event) => RepostDecision::Suppress,
+        Some(_) => RepostDecision::PassAndDisarm,
+    }
+}
+
+fn step_decision(slot: &mut Option<DismissedAnchor>, event: LeftMouseDownInfo) -> RepostDecision {
+    let decision = peek_decision(*slot, event);
+    if decision != RepostDecision::Idle {
+        *slot = None;
+    }
+    decision
+}
+
+thread_local! {
+    static PENDING_DISMISS: Cell<Option<DismissedAnchor>> = const { Cell::new(None) };
+    static MONITOR: RefCell<Option<Retained<AnyObject>>> = const { RefCell::new(None) };
+}
+
+fn current_left_mouse_down(mtm: MainThreadMarker) -> Option<MouseEventStamp> {
+    let event = NSApplication::sharedApplication(mtm).currentEvent()?;
+    LeftMouseDownInfo::from_event(&event).map(LeftMouseDownInfo::stamp)
+}
+
+/// Read-only check used by macOS overlay mouse monitors so they never record a phantom press for a
+/// reposted `leftMouseDown` that our popup dismiss monitor is about to swallow.
+pub(crate) fn will_suppress_left_mouse_down(event: &NSEvent) -> bool {
+    if MONITOR.with(|m| m.borrow().is_none()) {
+        return false;
+    }
+    let Some(info) = LeftMouseDownInfo::from_event(event) else { return false };
+    PENDING_DISMISS.with(|slot| peek_decision(slot.get(), info) == RepostDecision::Suppress)
+}
+
+fn on_local_left_mouse_down(event: &NSEvent) -> bool {
+    let Some(info) = LeftMouseDownInfo::from_event(event) else { return false };
+    let decision = PENDING_DISMISS.with(|slot| {
+        let mut current = slot.get();
+        let decision = step_decision(&mut current, info);
+        slot.set(current);
+        decision
+    });
+    if decision != RepostDecision::Idle {
+        schedule_unwatch();
+    }
+    decision == RepostDecision::Suppress
+}
+
+fn clear_pending_dismiss() {
+    if PENDING_DISMISS.with(|slot| slot.replace(None).is_some()) {
+        schedule_unwatch();
+    }
+}
+
+fn clear_pending_for_window(window_number: isize) {
+    let cleared = PENDING_DISMISS.with(|slot| {
+        if slot.get().is_some_and(|d| d.window_number == window_number) {
+            slot.set(None);
+            true
+        } else {
+            false
+        }
+    });
+    if cleared {
+        schedule_unwatch();
+    }
+}
+
+fn schedule_unwatch() {
+    if MONITOR.with(|m| m.borrow().is_none()) {
+        return;
+    }
+    crate::platform::macos::run_later("pop-up menu dismiss monitor", unwatch_if_idle);
+}
+
+fn unwatch_if_idle() {
+    if PENDING_DISMISS.with(Cell::get).is_some() {
+        return;
+    }
+    if let Some(token) = MONITOR.with(|m| m.borrow_mut().take()) {
+        // SAFETY: `token` came from `addLocalMonitorForEventsMatchingMask_handler` on the main
+        // thread and is removed once here after the monitor callback has returned.
+        unsafe { NSEvent::removeMonitor(&token) };
+    }
+}
+
+fn arm_dismiss_monitor(dismissed: DismissedAnchor) {
+    let installed = MONITOR.with(|m| {
+        if m.borrow().is_some() {
+            return true;
+        }
+        let handler = block2::RcBlock::new(|event: NonNull<NSEvent>| -> *mut NSEvent {
+            let raw = event.as_ptr();
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                // SAFETY: AppKit passes a live `NSEvent` pointer to the local monitor on main.
+                let ev = unsafe { event.as_ref() };
+                if on_local_left_mouse_down(ev) { std::ptr::null_mut() } else { raw }
+            }))
+            .unwrap_or_else(|_| {
+                eprintln!("rune: pop-up menu dismiss monitor panicked");
+                raw
+            })
+        });
+        // SAFETY: Main thread; `handler` returns either the incoming `NSEvent` pointer or null,
+        // and AppKit retains the block until `unwatch_if_idle` calls `NSEvent::removeMonitor`.
+        let token = unsafe {
+            NSEvent::addLocalMonitorForEventsMatchingMask_handler(NSEventMask::LeftMouseDown, &handler)
+        };
+        let ok = token.is_some();
+        *m.borrow_mut() = token;
+        ok
+    });
+    PENDING_DISMISS.with(|slot| slot.set(installed.then_some(dismissed)));
+}
+
+/// Drops an already-queued reposted `leftMouseDown` over `dismissed`'s anchor before
+/// `[NSApp sendEvent:]` runs, or arms a one-shot local monitor when no `leftMouseDown` is queued
+/// yet so a deferred repost is still swallowed while clicks elsewhere pass through untouched.
+fn suppress_or_arm_repost(mtm: MainThreadMarker, dismissed: DismissedAnchor) {
+    let app = NSApplication::sharedApplication(mtm);
+    // SAFETY: `NSDefaultRunLoopMode` is an immutable Foundation global `NSString` constant.
+    let mode = unsafe { NSDefaultRunLoopMode };
+    if let Some(queued) = app.nextEventMatchingMask_untilDate_inMode_dequeue(
+        NSEventMask::LeftMouseDown,
+        None,
+        mode,
+        false,
+    ) {
+        if LeftMouseDownInfo::from_event(&queued).is_some_and(|info| dismissed.matches(info)) {
+            drop(app.nextEventMatchingMask_untilDate_inMode_dequeue(
+                NSEventMask::LeftMouseDown,
+                None,
+                mode,
+                true,
+            ));
+        }
+        clear_pending_dismiss();
+        return;
+    }
+    arm_dismiss_monitor(dismissed);
+}
 
 /// Every item's id, by tag, and the one picked.
 struct Picks { ids: Vec<String>, picked: RefCell<Option<String>> }
@@ -42,9 +345,15 @@ define_class!(
     impl Target {
         #[unsafe(method(runePopupPick:))]
         fn pick(&self, sender: &NSMenuItem) {
-            let tag = sender.tag();
-            if let Some(id) = usize::try_from(tag).ok().and_then(|i| self.ivars().ids.get(i)) {
-                *self.ivars().picked.borrow_mut() = Some(id.clone());
+            if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let tag = sender.tag();
+                if let Some(id) = usize::try_from(tag).ok().and_then(|i| self.ivars().ids.get(i)) {
+                    *self.ivars().picked.borrow_mut() = Some(id.clone());
+                }
+            }))
+            .is_err()
+            {
+                eprintln!("rune: pop-up menu target panicked");
             }
         }
     }
@@ -74,11 +383,18 @@ pub(super) fn show(window: &Arc<Window>, show: Show, _dark: bool, session: Rc<Se
         (true, None) => show.at.0 as f64 - owned.menu.size().width,
     };
     let at = NSPoint::new(x, show.at.1 as f64);
+    let anchor_element = show.element;
     crate::platform::macos::run_later("pop-up menu", move || {
-        run_menu(owned, &session, wake, |menu, positioned, target| {
+        let Some(mtm) = MainThreadMarker::new() else { return };
+        let dismissed = run_menu(owned, &session, wake, |menu, positioned, target| {
             // A close or hide in the same turn as the request, after the host handed it over.
-            if !view.window().is_some_and(|w| w.isVisible()) { return None; }
-            session.tracking(Some(menu.clone()));
+            let Some(win) = view.window().filter(|w| w.isVisible()) else {
+                return MenuOutcome { picked: None, dismissed: None };
+            };
+            let window_number = win.windowNumber();
+            clear_pending_dismiss();
+            let open_event = current_left_mouse_down(mtm);
+            session.tracking(Some(Tracking { menu: menu.clone(), window_number }));
             // winit's view is flipped, so `at` is in window points from the top-left, the
             // coordinates Rune lays out in; AppKit maps them through the view to the screen at
             // its backing scale.
@@ -86,8 +402,30 @@ pub(super) fn show(window: &Arc<Window>, show: Show, _dark: bool, session: Rc<Se
             session.tracking(None);
             let picked = target.ivars().picked.borrow_mut().take();
             if chose && picked.is_none() { eprintln!("rune: pop-up menu reported a pick without its action"); }
-            picked
+            let dismissed = if !chose
+                && picked.is_none()
+                && let Some(element) = anchor_element
+                && let Some(win) = view.window().filter(|w| w.isVisible())
+                && win.windowNumber() > 0
+                && let Some(bounds) = AnchorBounds::from_view_rect(&view, element)
+            {
+                let dismiss_uptime = NSProcessInfo::processInfo().systemUptime();
+                let current_on_close = current_left_mouse_down(mtm);
+                Some(DismissedAnchor::new(
+                    win.windowNumber(),
+                    bounds,
+                    dismiss_uptime,
+                    open_event,
+                    current_on_close,
+                ))
+            } else {
+                None
+            };
+            MenuOutcome { picked, dismissed }
         });
+        if let Some(dismissed) = dismissed {
+            suppress_or_arm_repost(mtm, dismissed);
+        }
     });
     true
 }
@@ -109,16 +447,26 @@ impl Drop for OwnedMenu {
     }
 }
 
+struct MenuOutcome {
+    picked: Option<String>,
+    dismissed: Option<DismissedAnchor>,
+}
+
 fn run_menu(
     owned: OwnedMenu,
     session: &Session,
     wake: Option<Waker>,
-    open: impl FnOnce(&Retained<NSMenu>, Option<&NSMenuItem>, &Target) -> Option<String>,
-) {
-    if !session.begin() { return; }
-    let picked = open(&owned.menu, owned.positioned.as_deref(), &owned.target);
+    open: impl FnOnce(&Retained<NSMenu>, Option<&NSMenuItem>, &Target) -> MenuOutcome,
+) -> Option<DismissedAnchor> {
+    if !session.begin() { return None; }
+    let outcome = open(&owned.menu, owned.positioned.as_deref(), &owned.target);
     drop(owned);
-    if session.resolve(picked, None) && let Some(wake) = wake { wake(); }
+    if session.resolve(outcome.picked, None) {
+        if let Some(wake) = wake { wake(); }
+        outcome.dismissed
+    } else {
+        None
+    }
 }
 
 fn collect_ids(menu: &PopupMenu, ids: &mut Vec<String>) {

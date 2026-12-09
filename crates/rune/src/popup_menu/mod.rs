@@ -36,6 +36,8 @@ pub use style::PopupMenuStyle;
 mod macos;
 #[cfg(target_os = "macos")]
 use macos as host;
+#[cfg(target_os = "macos")]
+pub(crate) use macos::will_suppress_left_mouse_down;
 #[cfg(target_os = "windows")]
 mod win32;
 #[cfg(target_os = "windows")]
