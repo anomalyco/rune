@@ -1,0 +1,418 @@
+//! Per-window mounted-region registry, environment stamp, and heap gauge accounting.
+
+use std::rc::Rc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Weak};
+
+use crate::runtime::{HashMap, Node, ScopeNode, ViewportMetrics};
+
+use super::hub::{IngressQueue, RegionHub};
+use super::{RetainedBuilderFn, RetainedFallbackReason, RetainedStats};
+
+static NEXT_WINDOW_ID: AtomicU64 = AtomicU64::new(1);
+
+fn shrink_map<K: Eq + std::hash::Hash, V>(m: &mut HashMap<K, V>, floor: usize) {
+    let cap = (m.len().saturating_mul(2)).max(floor);
+    if m.capacity() > cap {
+        m.shrink_to(cap);
+    }
+}
+
+/// Snapshot of window environment values that must hold across an isolated splice.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct EnvStamp {
+    pub(crate) memo_env: u64,
+    pub(crate) text_epoch: u64,
+    pub(crate) viewport: [u32; 2],
+    pub(crate) window_size: [u32; 2],
+    pub(crate) visible_viewport: [u32; 4],
+    pub(crate) unoccluded_viewport: [u32; 2],
+    pub(crate) keyboard_resizes: bool,
+}
+
+impl EnvStamp {
+    pub(crate) fn new(
+        memo_env: u64,
+        text_epoch: u64,
+        viewport: (f32, f32),
+        window_size: (f32, f32),
+        metrics: ViewportMetrics,
+    ) -> Self {
+        Self {
+            memo_env,
+            text_epoch,
+            viewport: [viewport.0.to_bits(), viewport.1.to_bits()],
+            window_size: [window_size.0.to_bits(), window_size.1.to_bits()],
+            visible_viewport: metrics.visible.map(f32::to_bits),
+            unoccluded_viewport: [metrics.unoccluded.0.to_bits(), metrics.unoccluded.1.to_bits()],
+            keyboard_resizes: metrics.keyboard_resizes,
+        }
+    }
+}
+
+pub(crate) struct StagedRegion {
+    pub(crate) id: u64,
+    pub(crate) path: String,
+    pub(crate) hub: Weak<RegionHub>,
+    pub(crate) provided: Option<Rc<ScopeNode>>,
+    pub(crate) builder: RetainedBuilderFn,
+    pub(crate) duplicate_in_pass: bool,
+    pub(crate) had_static_children: bool,
+    pub(crate) had_on_path: bool,
+    #[cfg(debug_assertions)]
+    pub(crate) snapshot: Vec<String>,
+}
+
+pub(crate) struct MountedRegion {
+    pub(crate) id: u64,
+    pub(crate) path: String,
+    pub(crate) generation: u64,
+    pub(crate) hub: Weak<RegionHub>,
+    pub(crate) provided: Option<Rc<ScopeNode>>,
+    pub(crate) builder: RetainedBuilderFn,
+    pub(crate) duplicate_in_pass: bool,
+    pub(crate) had_static_children: bool,
+    pub(crate) had_on_path: bool,
+    #[cfg(debug_assertions)]
+    pub(crate) snapshot: Vec<String>,
+}
+
+static RETAINED_GAUGE: procwatch::Gauge = procwatch::Gauge::heap("rune.runtime.retained");
+
+/// Per-window registry of mounted [`RetainedRegion`]s, owned inside `CommitState`.
+pub(crate) struct RetainedRegistry {
+    window_id: u64,
+    ingress: Arc<IngressQueue>,
+    pub(crate) mounted: HashMap<u64, MountedRegion>,
+    pub(crate) path_to_id: HashMap<String, u64>,
+    staged: Vec<StagedRegion>,
+    env_stamp: Option<EnvStamp>,
+    pub(crate) has_aspect_fit: bool,
+    pub(crate) has_redacted: bool,
+    pub(crate) stats: RetainedStats,
+    gauge: procwatch::Lease,
+    #[cfg(test)]
+    pub(crate) last_splice_order: Vec<u64>,
+}
+
+impl Default for RetainedRegistry {
+    fn default() -> Self {
+        Self {
+            window_id: NEXT_WINDOW_ID.fetch_add(1, Ordering::Relaxed),
+            ingress: Arc::new(IngressQueue::default()),
+            mounted: HashMap::default(),
+            path_to_id: HashMap::default(),
+            staged: Vec::new(),
+            env_stamp: None,
+            has_aspect_fit: false,
+            has_redacted: false,
+            stats: RetainedStats::default(),
+            gauge: procwatch::Lease::empty(&RETAINED_GAUGE),
+            #[cfg(test)]
+            last_splice_order: Vec::new(),
+        }
+    }
+}
+
+impl Drop for RetainedRegistry {
+    fn drop(&mut self) {
+        let hubs: Vec<Arc<RegionHub>> = self
+            .mounted
+            .drain()
+            .filter_map(|(_, entry)| entry.hub.upgrade())
+            .collect();
+        self.path_to_id.clear();
+        self.staged.clear();
+        self.ingress.clear();
+        self.gauge.set(0);
+        for hub in hubs {
+            hub.disconnect(Some(self.window_id));
+        }
+    }
+}
+
+impl RetainedRegistry {
+    #[inline]
+    pub(crate) fn is_active(&self) -> bool {
+        !self.mounted.is_empty() || !self.staged.is_empty()
+    }
+
+    #[inline]
+    pub(crate) fn clear_staged(&mut self) {
+        self.staged.clear();
+    }
+
+    pub(crate) fn stage(&mut self, staged: StagedRegion) {
+        if let Some(existing) = self.staged.iter_mut().find(|s| s.id == staged.id) {
+            existing.duplicate_in_pass = true;
+            return;
+        }
+        self.staged.push(staged);
+    }
+
+    #[inline]
+    fn is_entry_live(&self, id: u64, generation: u64) -> bool {
+        let Some(entry) = self.mounted.get(&id) else {
+            return false;
+        };
+        if entry.generation != generation {
+            return false;
+        }
+        entry
+            .hub
+            .upgrade()
+            .is_some_and(|hub| hub.current_generation() == generation)
+    }
+
+    /// Non-mutating check for whether any queued invalidation targets a currently live mount.
+    #[inline]
+    pub(crate) fn has_pending_live(&self) -> bool {
+        if self.mounted.is_empty() {
+            return false;
+        }
+        self.ingress.has_live(|id, gen_id| self.is_entry_live(id, gen_id))
+    }
+
+    /// Drops stale/unmounted entries from the ingress queue (updating `stale_dropped`) and returns
+    /// whether at least one live mount still awaits splicing.
+    pub(crate) fn prune_and_has_live(&mut self) -> bool {
+        let (has_live, dropped) = {
+            let mounted = &self.mounted;
+            self.ingress.prune_and_has_live(|id, gen_id| {
+                mounted.get(&id).is_some_and(|entry| {
+                    entry.generation == gen_id
+                        && entry
+                            .hub
+                            .upgrade()
+                            .is_some_and(|hub| hub.current_generation() == gen_id)
+                })
+            })
+        };
+        if dropped > 0 {
+            self.stats.stale_dropped = self.stats.stale_dropped.saturating_add(dropped);
+        }
+        has_live
+    }
+
+    /// Drains queued invalidations in deterministic first-seen ingress order, discarding stale
+    /// generations and counting them in `stale_dropped`.
+    pub(crate) fn drain_live_order(&mut self) -> Vec<u64> {
+        let raw = self.ingress.drain_ordered();
+        let mut out = Vec::with_capacity(raw.len());
+        for entry in raw {
+            if self.is_entry_live(entry.id, entry.generation) {
+                out.push(entry.id);
+            } else {
+                self.stats.stale_dropped = self.stats.stale_dropped.saturating_add(1);
+            }
+        }
+        out
+    }
+
+    pub(crate) fn clear_pending(&mut self) {
+        self.ingress.clear();
+    }
+
+    #[inline]
+    pub(crate) fn env_matches(&self, stamp: EnvStamp) -> bool {
+        self.env_stamp == Some(stamp)
+    }
+
+    pub(crate) fn update_env_stamp(&mut self, stamp: EnvStamp) {
+        self.env_stamp = Some(stamp);
+    }
+
+    #[inline]
+    pub(crate) fn note_fallback(&mut self, reason: RetainedFallbackReason) {
+        self.stats.fallbacks = self.stats.fallbacks.saturating_add(1);
+        self.stats.last_fallback = Some(reason);
+    }
+
+    pub(crate) fn refresh_waker(&self, wake: &Arc<crate::live::Wake>) {
+        for entry in self.mounted.values() {
+            if let Some(hub) = entry.hub.upgrade() {
+                hub.refresh_waker(self.window_id, wake);
+            }
+        }
+    }
+
+    fn cache_global_node_flags(&mut self, present_nodes: &[Node]) {
+        if self.mounted.is_empty() {
+            self.has_aspect_fit = false;
+            self.has_redacted = false;
+            return;
+        }
+        let mut aspect = false;
+        let mut redacted = false;
+        for n in present_nodes {
+            aspect |= n.cold.get().is_some_and(|c| c.aspect_fit.is_some());
+            redacted |= n.text.as_ref().is_some_and(|t| t.redacted);
+            if aspect && redacted {
+                break;
+            }
+        }
+        self.has_aspect_fit = aspect;
+        self.has_redacted = redacted;
+    }
+
+    /// Commits regions staged during a full `Rebuild`, immediately disconnecting any logically
+    /// unmounted regions while leaving their visual exit nodes in `Scene`.
+    pub(crate) fn commit_staged(
+        &mut self,
+        present_nodes: &[Node],
+        wake: &Arc<crate::live::Wake>,
+        env_stamp: EnvStamp,
+    ) {
+        let staged = std::mem::take(&mut self.staged);
+        let mut prev = std::mem::take(&mut self.mounted);
+        self.path_to_id.clear();
+
+        if !staged.is_empty() {
+            self.mounted.reserve(staged.len());
+            self.path_to_id.reserve(staged.len());
+        }
+
+        for item in staged {
+            let Some(hub) = item.hub.upgrade() else {
+                continue;
+            };
+            let prev_entry = prev.remove(&item.id);
+            let same_path = prev_entry
+                .as_ref()
+                .is_some_and(|old| old.path == item.path);
+            let generation = hub.mount(self.window_id, same_path, &self.ingress, wake);
+            self.path_to_id.insert(item.path.clone(), item.id);
+            self.mounted.insert(
+                item.id,
+                MountedRegion {
+                    id: item.id,
+                    path: item.path,
+                    generation,
+                    hub: item.hub,
+                    provided: item.provided,
+                    builder: item.builder,
+                    duplicate_in_pass: item.duplicate_in_pass,
+                    had_static_children: item.had_static_children,
+                    had_on_path: item.had_on_path,
+                    #[cfg(debug_assertions)]
+                    snapshot: item.snapshot,
+                },
+            );
+        }
+
+        // Disconnect every region that left the live tree immediately on logical unmount.
+        for (_, gone) in prev.drain() {
+            self.ingress.purge(gone.id);
+            if let Some(hub) = gone.hub.upgrade() {
+                hub.disconnect(Some(self.window_id));
+            }
+        }
+
+        // A full rebuild already rebuilt every mounted region against the latest `&S`.
+        self.ingress.clear();
+        self.env_stamp = Some(env_stamp);
+        self.cache_global_node_flags(present_nodes);
+        self.sync_gauge();
+    }
+
+    /// Updates snapshots and global flags after an isolated `CommitKind::Retained` splice without
+    /// altering any mounted region's generation or subscriptions.
+    pub(crate) fn commit_splice(
+        &mut self,
+        present_nodes: &[Node],
+        env_stamp: EnvStamp,
+        #[cfg(debug_assertions)] updated_snapshots: Vec<(u64, Vec<String>)>,
+    ) {
+        #[cfg(debug_assertions)]
+        for (id, snap) in updated_snapshots {
+            if let Some(entry) = self.mounted.get_mut(&id) {
+                entry.snapshot = snap;
+            }
+        }
+        self.env_stamp = Some(env_stamp);
+        self.cache_global_node_flags(present_nodes);
+        self.sync_gauge();
+    }
+
+    /// Snapshot of per-window retained-region statistics including live mount/subscription counts.
+    pub(crate) fn snapshot_stats(&self) -> RetainedStats {
+        let mut mounted = 0usize;
+        let mut live_subscriptions = 0usize;
+        for entry in self.mounted.values() {
+            if let Some(hub) = entry.hub.upgrade()
+                && hub.current_generation() == entry.generation
+            {
+                mounted += 1;
+                live_subscriptions = live_subscriptions.saturating_add(hub.live_subscriptions());
+            }
+        }
+        RetainedStats {
+            mounted,
+            live_subscriptions,
+            ..self.stats
+        }
+    }
+
+    pub(crate) fn trim_unused(&mut self) {
+        let _ = self.prune_and_has_live();
+        self.mounted.retain(|_, entry| {
+            entry
+                .hub
+                .upgrade()
+                .is_some_and(|hub| hub.current_generation() == entry.generation)
+        });
+        self.path_to_id.retain(|_, id| self.mounted.contains_key(id));
+        self.sync_gauge();
+    }
+
+    pub(crate) fn rest(&mut self) {
+        self.trim_unused();
+        self.ingress.rest();
+        shrink_map(&mut self.mounted, 16);
+        shrink_map(&mut self.path_to_id, 16);
+        let staged_cap = (self.staged.len().saturating_mul(2)).max(8);
+        if self.staged.capacity() > staged_cap {
+            self.staged.shrink_to(staged_cap);
+        }
+        self.sync_gauge();
+    }
+
+    fn sync_gauge(&mut self) {
+        if !procwatch::gauges_enabled() {
+            return;
+        }
+        let mut bytes = self.ingress.approx_bytes();
+        bytes = bytes
+            .saturating_add(
+                self.mounted
+                    .capacity()
+                    .saturating_mul(std::mem::size_of::<(u64, MountedRegion)>()),
+            )
+            .saturating_add(
+                self.path_to_id
+                    .capacity()
+                    .saturating_mul(std::mem::size_of::<(String, u64)>()),
+            )
+            .saturating_add(
+                self.staged
+                    .capacity()
+                    .saturating_mul(std::mem::size_of::<StagedRegion>()),
+            );
+        for entry in self.mounted.values() {
+            bytes = bytes.saturating_add(entry.path.capacity());
+            #[cfg(debug_assertions)]
+            {
+                bytes = bytes.saturating_add(
+                    entry
+                        .snapshot
+                        .capacity()
+                        .saturating_mul(std::mem::size_of::<String>()),
+                );
+                for line in &entry.snapshot {
+                    bytes = bytes.saturating_add(line.capacity());
+                }
+            }
+        }
+        self.gauge.set(bytes);
+    }
+}

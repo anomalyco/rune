@@ -580,6 +580,9 @@ impl Measurement<'_> {
             taken_paths: Vec::new(),
             selection: Vec::new(),
             above_fit_styles,
+            retained_rebuilt: 0,
+            #[cfg(debug_assertions)]
+            retained_snapshots: Vec::new(),
         })
     }
 }

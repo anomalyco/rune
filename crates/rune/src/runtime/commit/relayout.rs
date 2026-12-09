@@ -105,12 +105,23 @@ pub(in crate::runtime) enum CommitKind {
     Relayout,
     /// Only virtual windows moved: keep mounted subtrees and build the rows that enter.
     Remount,
+    /// Only fixed-footprint `RetainedRegion` subtrees were invalidated: splice them without calling `view`.
+    Retained,
 }
 
 impl RuntimeCore {
     /// Which way this commit measures, together with the blocking virtual list (if a scroll-only
     /// commit fell back to `Rebuild` because a wanted list was ineligible for remounting).
     fn commit_kind_with_blocker(&self, tx: &Tx) -> (CommitKind, Option<(String, commit::remount::eligibility::RemountBlocker)>) {
+        if self.commit.retained.has_pending_live() {
+            if self.commit.state_unchanged
+                && !self.commit.relayout
+                && self.retained_global_blocker(tx).is_none()
+            {
+                return (CommitKind::Retained, None);
+            }
+            return (CommitKind::Rebuild, None);
+        }
         let unchanged = self.commit.state_unchanged && !tx.commit.lands() && !self.commit.reuse.read_moved
             && self.commit.reuse.scale == self.env.scale
             && !(self.commit.reuse.window_size_read && self.commit.reuse.window_size != self.cx_window_size())
@@ -195,6 +206,42 @@ impl RuntimeCore {
                     self.measure(app, tx)
                 }
             };
+        }
+        if kind == CommitKind::Retained {
+            let _blend = crate::theme::scope(self.paint.srgb_blend());
+            let _bars = crate::platform::scroll_bars::scope(self.host.scroll_bars.state, self.host.scroll_bars.runtime_id);
+            let _companion = self.host.companion.scope(self.commit.commits.saturating_add(1));
+            let reads = self.commit.layout_seen.reads.clone();
+            let caret_read = self.edit.caret_watch;
+            let window_size_read = self.commit.reuse.window_size_read;
+            let edr_headroom_read = self.host.edr_headroom_read;
+            let selection = self.selection_by_path();
+            let (mut m, text) = self.measurement(app, true);
+            m.layout_reads = reads;
+            m.caret_read = caret_read;
+            m.window_size_read = window_size_read;
+            m.edr_headroom_read = edr_headroom_read;
+            return match m.splice_retained(text, tx) {
+                commit::retained::SpliceOutcome::Measured(measured) => Measured { selection, ..measured },
+                commit::retained::SpliceOutcome::Fallback => {
+                    self.commit.set_state_unchanged(false);
+                    self.refresh_layout_seen();
+                    self.measure(app, tx)
+                }
+            };
+        }
+        if self.commit.retained.has_pending_live() {
+            if self.commit.watch.cause & CommitWhy::RETAINED != 0 {
+                let reason = if self.commit.relayout {
+                    crate::memo::retained::RetainedFallbackReason::EnvironmentChanged
+                } else {
+                    self.retained_global_blocker(tx)
+                        .unwrap_or(crate::memo::retained::RetainedFallbackReason::GlobalBlocked)
+                };
+                self.commit.retained.note_fallback(reason);
+            }
+            self.commit.retained.clear_pending();
+            self.commit.set_state_unchanged(false);
         }
         // A full view rebuild resets any stalled virtual_items fill so fresh app state can fill.
         self.commit.virtual_items.reset_fill();
@@ -309,6 +356,9 @@ impl Measurement<'_> {
             taken_paths: Vec::new(),
             selection: Vec::new(),
             above_fit_styles,
+            retained_rebuilt: 0,
+            #[cfg(debug_assertions)]
+            retained_snapshots: Vec::new(),
         })
     }
 
@@ -526,7 +576,7 @@ impl Measurement<'_> {
 
 /// Whether every picture sizing a side from its pixels still has the ratio its Taffy style or
 /// measure key was built with, so a viewport resize can relayout without flattening again.
-fn pixel_aspects_unchanged(tree: &types::TreeState) -> bool {
+pub(super) fn pixel_aspects_unchanged(tree: &types::TreeState) -> bool {
     if !tree.aspect_snap.is_empty() {
         return false;
     }

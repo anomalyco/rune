@@ -114,11 +114,25 @@ pub(super) fn replay_cx(cx: &[Read], replayed: &mut Replayed) {
     }
 }
 
-/// Appends `cx` and `states` reads to the innermost building memo/region frame, if any.
-pub(super) fn note_reads(frames: &mut [Reads], cx: &[Read], states: &[(u64, u64)], deferred: &[super::deferred::Deferred]) {
+/// Deduplicates recorded pull-validated selector deps, keeping the latest revision per `(id, key)`.
+pub(super) fn dedup_deps(deps: &mut Vec<crate::tracked::RecordedDep>) {
+    crate::tracked::dedup_deps(deps);
+}
+
+/// Appends `cx`, `states`, `deps`, and `deferred` reads to the innermost building memo/region frame, if any.
+pub(super) fn note_reads(
+    frames: &mut [Reads],
+    cx: &[Read],
+    states: &[(u64, u64)],
+    deps: &[crate::tracked::RecordedDep],
+    deferred: &[super::deferred::Deferred],
+) {
     let Some(frame) = frames.last_mut() else { return };
     if !states.is_empty() {
         frame.states.extend_from_slice(states);
+    }
+    if !deps.is_empty() {
+        frame.deps.extend_from_slice(deps);
     }
     for read in deferred {
         if !frame.deferred.iter().any(|r| r.same(read)) {
@@ -138,6 +152,7 @@ pub(crate) struct Replayed {
     pub(crate) caret: bool,
     pub(crate) window_size: bool,
     pub(crate) edr_headroom: bool,
+    pub(crate) retained_seen: bool,
     pub(crate) layout: crate::runtime::layout_read::LayoutReads,
 }
 
@@ -282,7 +297,7 @@ pub fn anchor_placement(key: &str) -> Option<(crate::Side, crate::Align)> {
         if s.verifying { return placement; }
         note_read(&mut s.replayed.layout, &anchor_key(key), None);
         if !s.reads.is_empty() {
-            note_reads(&mut s.reads, &[Read::AnchorPlacement(key.to_owned(), placement)], &[], &[]);
+            note_reads(&mut s.reads, &[Read::AnchorPlacement(key.to_owned(), placement)], &[], &[], &[]);
         }
         placement
     })
@@ -300,7 +315,7 @@ fn read_outside_cx(key: &str, read: impl FnOnce(Option<[f32; 4]>) -> Read) -> Op
         let same = match &made { Read::LayoutWith(_, same, _) => Some(same.clone()), _ => None };
         note_read(&mut s.replayed.layout, key, same);
         if !s.reads.is_empty() {
-            note_reads(&mut s.reads, &[made], &[], &[]);
+            note_reads(&mut s.reads, &[made], &[], &[], &[]);
         }
         Some(rect)
     })
@@ -311,36 +326,62 @@ fn record(read: impl FnOnce() -> Read) {
         if let Some(s) = scopes.last_mut().filter(|s| !s.verifying)
             && !s.reads.is_empty()
         {
-            note_reads(&mut s.reads, &[read()], &[], &[]);
+            note_reads(&mut s.reads, &[read()], &[], &[], &[]);
         }
     });
 }
 
-/// What a build read, as a region's reads: its [`Tracked`](crate::Tracked) values, layout rects
-/// and caret, and those of the memos it built or reused.
+/// What a build read, as a region's reads: its [`Tracked`](crate::Tracked) values, pull-validated
+/// [`Selector`](crate::Selector) outputs, layout rects and caret, and those of the memos it built
+/// or reused.
 #[derive(Default, Clone)]
 pub(crate) struct Reads {
     pub(super) cx: Vec<Read>,
     pub(super) states: Vec<(u64, u64)>,
+    pub(super) deps: Vec<crate::tracked::RecordedDep>,
     pub(super) deferred: Vec<super::deferred::Deferred>,
 }
 
 impl std::fmt::Debug for Reads {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "Reads({})", self.cx.len() + self.states.len())
+        write!(f, "Reads({})", self.cx.len() + self.states.len() + self.deps.len())
     }
 }
 
 impl Reads {
-    /// Whether everything read still reads the same.
+    /// Whether everything read still reads the same. Pull-validated selector dependencies run
+    /// after releasing the `SCOPES` borrow so selector closures can never trigger `BorrowMutError`.
     pub(crate) fn hold(&self) -> bool {
-        SCOPES.with_borrow(|scopes| self.holds(scopes.last().map(|s| &s.seen)))
+        let (sync_ok, deps) = SCOPES.with_borrow(|scopes| {
+            if !self.holds_sync(scopes.last().map(|s| &s.seen)) {
+                return (false, Vec::new());
+            }
+            if !self.has_deps() {
+                return (true, Vec::new());
+            }
+            let mut deps = Vec::new();
+            self.collect_deps(&mut deps);
+            (true, deps)
+        });
+        sync_ok && (deps.is_empty() || crate::tracked::all_deps_hold(&deps))
     }
 
-    pub(super) fn holds(&self, seen: Option<&Seen>) -> bool {
+    pub(super) fn has_deps(&self) -> bool {
+        !self.deps.is_empty() || self.deferred.iter().any(super::deferred::Deferred::has_deps)
+    }
+
+    pub(super) fn collect_deps(&self, out: &mut Vec<crate::tracked::RecordedDep>) {
+        out.extend_from_slice(&self.deps);
+        for deferred in &self.deferred {
+            deferred.collect_deps(out);
+        }
+    }
+
+    /// Checks raw `Tracked` and `Cx` reads without invoking any pull-validated selector closures.
+    pub(super) fn holds_sync(&self, seen: Option<&Seen>) -> bool {
         crate::tracked::all_hold_generational(&self.states)
             && seen.is_none_or(|s| self.cx.iter().all(|r| s.holds(r)))
-            && self.deferred.iter().all(|r| r.holds(seen))
+            && self.deferred.iter().all(|r| r.holds_sync(seen))
     }
 
     pub(super) fn replay_cx(&self, replayed: &mut Replayed) {
@@ -354,7 +395,7 @@ impl Reads {
         SCOPES.with_borrow_mut(|scopes| {
             let Some(s) = scopes.last_mut().filter(|s| !s.verifying) else { return };
             self.replay_cx(&mut s.replayed);
-            note_reads(&mut s.reads, &self.cx, &self.states, &self.deferred);
+            note_reads(&mut s.reads, &self.cx, &self.states, &self.deps, &self.deferred);
         });
     }
 }
@@ -363,11 +404,17 @@ fn begin_recording() -> bool {
     SCOPES.with_borrow_mut(|scopes| scopes.last_mut().filter(|s| !s.verifying).map(|s| s.reads.push(Reads::default())).is_some())
 }
 
-fn end_recording(framed: bool, states: Vec<(u64, u64)>) -> Reads {
+fn end_recording(
+    framed: bool,
+    states: Vec<(u64, u64)>,
+    deps: Vec<crate::tracked::RecordedDep>,
+) -> Reads {
     let mut reads = SCOPES.with_borrow_mut(|scopes| scopes.last_mut().filter(|_| framed).and_then(|s| s.reads.pop())).unwrap_or_default();
     reads.states.extend(states);
     dedup_states(&mut reads.states);
-    SCOPES.with_borrow_mut(|scopes| if let Some(s) = scopes.last_mut().filter(|s| !s.verifying) { note_reads(&mut s.reads, &reads.cx, &reads.states, &reads.deferred) });
+    reads.deps.extend(deps);
+    dedup_deps(&mut reads.deps);
+    SCOPES.with_borrow_mut(|scopes| if let Some(s) = scopes.last_mut().filter(|s| !s.verifying) { note_reads(&mut s.reads, &reads.cx, &reads.states, &reads.deps, &reads.deferred) });
     reads
 }
 
@@ -383,16 +430,22 @@ pub(crate) fn recording_with<R>(tracked: bool, f: impl FnOnce() -> R) -> (R, Rea
     let tracked_scope = tracked.then(crate::tracked::ReadScope::new);
     let paused = (!tracked).then(crate::tracked::Paused::new);
     let out = f();
-    let states = tracked_scope.map(|s| s.finish_generational()).unwrap_or_default();
+    let (states, deps) = tracked_scope
+        .map(crate::tracked::ReadScope::finish_generational_with_deps)
+        .unwrap_or_default();
     drop(paused);
-    (out, scope.finish(states))
+    (out, scope.finish(states, deps))
 }
 
 struct Recording(bool);
 
 impl Recording {
-    fn finish(mut self, states: Vec<(u64, u64)>) -> Reads {
-        end_recording(std::mem::take(&mut self.0), states)
+    fn finish(
+        mut self,
+        states: Vec<(u64, u64)>,
+        deps: Vec<crate::tracked::RecordedDep>,
+    ) -> Reads {
+        end_recording(std::mem::take(&mut self.0), states, deps)
     }
 }
 

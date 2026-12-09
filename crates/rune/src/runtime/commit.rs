@@ -69,6 +69,7 @@ mod prune_tests;
 pub(super) mod live_size;
 pub(super) mod relayout;
 pub(super) mod remount;
+pub(super) mod retained;
 pub(super) mod text_layout;
 pub(super) mod watch;
 pub(super) mod why;
@@ -188,6 +189,7 @@ pub(crate) struct CommitState {
     pub(crate) virtuals: HashMap<String, crate::el::virtual_list::VirtualList>,
     pub(crate) recent_virtuals: parked_virtuals::RecentVirtuals,
     pub(crate) virtual_items: virtual_items::VirtualItemsState,
+    pub(in crate::runtime) retained: crate::memo::retained::RetainedRegistry,
     virtual_culled: HashSet<String>,
     /// Fresh view accessors for focused text fields omitted by virtualization.
     pub(in crate::runtime) virtual_inputs: HashMap<String, Box<InputSpec>>,
@@ -249,6 +251,7 @@ impl CommitState {
             defaults: Default::default(),
             virtuals: HashMap::default(), recent_virtuals: Default::default(),
             virtual_items: virtual_items::VirtualItemsState::default(),
+            retained: crate::memo::retained::RetainedRegistry::default(),
             virtual_culled: HashSet::default(),
             virtual_inputs: HashMap::default(),
             virtual_fill: virtual_fill::Fill::default(),
@@ -353,12 +356,14 @@ impl CommitState {
     #[cfg(not(target_arch = "wasm32"))]
     pub(in crate::runtime) fn trim_unused(&mut self) {
         self.memo.trim_unused();
+        self.retained.trim_unused();
         self.shrink_tables();
         self.sync_layout_gauge();
     }
 
     pub(in crate::runtime) fn rest(&mut self) {
         self.memo.rest();
+        self.retained.rest();
         self.recent_virtuals.clear();
         self.shrink_tables();
         self.sync_layout_gauge();
@@ -591,6 +596,10 @@ impl CommitState {
         self.memo.taken_paths_scratch = measured.taken_paths;
         self.recent_virtuals.rollback_probes(&mut self.virtuals);
         self.virtual_items.clear_staged();
+        self.retained.clear_staged();
+        if measured.kind == relayout::CommitKind::Retained {
+            self.retained.note_fallback(crate::memo::retained::RetainedFallbackReason::LayoutBoundsChanged);
+        }
         self.layout = measured.layout;
     }
 }
@@ -665,6 +674,7 @@ pub(super) struct Measurement<'a> {
     pub(super) virtuals: &'a mut HashMap<String, crate::el::virtual_list::VirtualList>,
     pub(super) recent_virtuals: &'a mut parked_virtuals::RecentVirtuals,
     pub(super) virtual_items: &'a mut virtual_items::VirtualItemsState,
+    pub(super) retained: &'a mut crate::memo::retained::RetainedRegistry,
     pub(super) virtual_culled: &'a mut HashSet<String>,
     pub(super) virtual_inputs: &'a mut HashMap<String, Box<InputSpec>>,
     pub(super) stats: &'a mut FrameStats,
@@ -727,6 +737,10 @@ pub(super) struct Measured {
     /// Authored styles of `anchored_fit` overlays whose max-size `fit_anchored` clamped in this
     /// pass, so a later `Relayout` restores them before re-fitting at the new viewport.
     pub(super) above_fit_styles: Vec<(usize, CompactStyle)>,
+    /// Dirty [`RetainedRegion`](crate::RetainedRegion) builders executed when `kind == CommitKind::Retained`.
+    pub(super) retained_rebuilt: u64,
+    #[cfg(debug_assertions)]
+    pub(super) retained_snapshots: Vec<(u64, Vec<String>)>,
 }
 
 impl RuntimeCore {
@@ -829,8 +843,15 @@ impl RuntimeCore {
     /// commit pass re-measures.
     #[inline]
     pub(super) fn discard_measured(&mut self, measured: Measured) {
+        let was_retained = measured.kind == relayout::CommitKind::Retained;
         self.tree.nodes_changed();
         self.commit.discard_measured(&mut self.tree.nodes, &mut self.tree.spare_nodes, measured);
+        if was_retained {
+            self.tree.node_index.rebuild(self.tree.nodes.len());
+            for (i, n) in self.tree.nodes.iter().enumerate() {
+                self.tree.node_index.insert(n.id, i);
+            }
+        }
     }
 }
 

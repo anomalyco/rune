@@ -674,6 +674,7 @@ impl RuntimeCore {
             virtuals: &mut self.commit.virtuals,
             recent_virtuals: &mut self.commit.recent_virtuals,
             virtual_items: &mut self.commit.virtual_items,
+            retained: &mut self.commit.retained,
             virtual_culled: &mut self.commit.virtual_culled,
             virtual_inputs: &mut self.commit.virtual_inputs,
             stats: &mut self.stats,

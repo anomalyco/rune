@@ -309,6 +309,11 @@ pub struct Cx<S> {
 }
 
 impl<S> Cx<S> {
+    #[inline(always)]
+    pub(crate) fn from_core(core: CxCore) -> Self {
+        Self { core, _s: PhantomData }
+    }
+
     /// A copy of this context for a sub-view over another state type, or a scratch run of
     /// the same view: environment, settings and the reads made so far. Pass it back with
     /// [`Self::absorb`] to keep what the sub-view did, or drop it to discard that, as a host

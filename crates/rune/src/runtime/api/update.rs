@@ -88,6 +88,17 @@ impl<S: 'static> Runtime<S> {
         self.update_inner(|s, tx| { f(s, tx); true }, false);
     }
 
+    /// Runs `f` against app state without marking the root `view()` dirty.
+    ///
+    /// Call [`RetainedRegion::invalidate`](crate::RetainedRegion::invalidate) or
+    /// [`Tx::invalidate_region`](crate::Tx::invalidate_region) inside `f` so the next frame
+    /// splices only the targeted retained region(s) (or automatically falls back to a full rebuild
+    /// if bounds, focus/IME, or environment changed). Returns whether the window became stale.
+    #[inline(always)]
+    pub fn update_retained(&mut self, f: impl FnOnce(&mut S, &mut Tx)) -> bool {
+        self.update_inner(|s, tx| { f(s, tx); false }, false).0
+    }
+
     /// `update` for a change that may be no change: `f` returns whether it changed state the
     /// view reads, as `poll` does. Returns whether the last frame went out of date.
     #[inline(always)]
