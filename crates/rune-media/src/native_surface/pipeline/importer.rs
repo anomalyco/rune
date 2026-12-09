@@ -324,7 +324,7 @@ impl SurfaceImporter {
                 );
                 surface.set_error(None);
                 #[cfg(not(target_arch = "wasm32"))]
-                if self.flush_macos() { self.wake_completion(completion); }
+                if self.flush_platform() { self.wake_completion(completion); }
                 self.record_pending(&imported);
                 Ok(Some(ImportedSurface { imported, mirrored, revision }))
             }
@@ -430,7 +430,7 @@ impl SurfaceImporter {
                 wake = true;
             }
         }
-        wake |= self.flush_macos();
+        wake |= self.flush_platform();
         if wake {
             self.wake_completion(completion);
         }
@@ -548,10 +548,12 @@ impl SurfaceImporter {
     }
 
     #[cfg(not(target_arch = "wasm32"))]
-    fn flush_macos(&mut self) -> bool {
+    fn flush_platform(&mut self) -> bool {
         #[cfg(target_os = "macos")]
         { self.macos.as_mut().is_some_and(macos::Importer::flush) }
-        #[cfg(not(target_os = "macos"))]
+        #[cfg(target_os = "windows")]
+        { self.windows.as_mut().is_some_and(windows::Importer::take_needs_poll) }
+        #[cfg(not(any(target_os = "macos", target_os = "windows")))]
         { false }
     }
 

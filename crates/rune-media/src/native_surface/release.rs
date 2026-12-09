@@ -1,6 +1,8 @@
 //! One-shot release notification invoked once the last handle (host or GPU) drops.
 
-use std::sync::{Arc, Mutex, Weak};
+#[cfg(any(target_os = "macos", test))]
+use std::sync::Weak;
+use std::sync::{Arc, Mutex};
 
 type Callback = Box<dyn FnOnce() + Send>;
 
@@ -31,8 +33,10 @@ impl Drop for ReleaseGuard {
 
 /// Weak observer for checking whether a [`ReleaseGuard`] is still held (for example by an
 /// in-flight GPU command buffer) without extending its lifetime.
+#[cfg(any(target_os = "macos", test))]
 pub(crate) struct ReleaseProbe(Weak<ReleaseGuard>);
 
+#[cfg(any(target_os = "macos", test))]
 impl ReleaseProbe {
     pub(crate) fn new(guard: &Arc<ReleaseGuard>) -> Self {
         Self(Arc::downgrade(guard))
@@ -43,17 +47,24 @@ impl ReleaseProbe {
     }
 }
 
-/// Installs `f` in `slot`, replacing any prior guard. When the prior guard is uniquely owned
-/// (chained `.on_release(a).on_release(b)`), its callback is disarmed and dropped outside any
-/// lock without running; when another clone still shares it, that clone retains the prior guard.
-pub(crate) fn replace(slot: &mut Option<Arc<ReleaseGuard>>, f: impl FnOnce() + Send + 'static) {
-    let prev = slot.replace(Arc::new(ReleaseGuard::new(f)));
-    let disarmed = prev.and_then(|arc| match Arc::try_unwrap(arc) {
+/// Disarms and drops `arc`'s callback outside any lock without invoking it when `arc` is the
+/// sole owner; otherwise drops this reference so remaining clones keep the callback armed.
+pub(crate) fn disarm_if_unique(arc: Arc<ReleaseGuard>) {
+    let disarmed = match Arc::try_unwrap(arc) {
         Ok(mut guard) => guard.disarm(),
         Err(shared) => {
             drop(shared);
             None
         }
-    });
+    };
     drop(disarmed);
+}
+
+/// Installs `f` in `slot`, replacing any prior guard. When the prior guard is uniquely owned
+/// (chained `.on_release(a).on_release(b)`), its callback is disarmed and dropped outside any
+/// lock without running; when another clone still shares it, that clone retains the prior guard.
+pub(crate) fn replace(slot: &mut Option<Arc<ReleaseGuard>>, f: impl FnOnce() + Send + 'static) {
+    if let Some(prev) = slot.replace(Arc::new(ReleaseGuard::new(f))) {
+        disarm_if_unique(prev);
+    }
 }

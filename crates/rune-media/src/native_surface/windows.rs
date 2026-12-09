@@ -31,11 +31,23 @@ const COPY_SLOTS: usize = 3;
 
 /// A frame in a named D3D shared texture, BGRA8 (`DXGI_FORMAT_B8G8R8A8_UNORM`), complete before
 /// it is pushed. Build one with [`named`](Self::named).
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct SharedTexture {
     name: String,
     size: [u32; 2],
     release: Option<(String, u64)>,
+    on_release: Option<Arc<Mutex<Option<Arc<release::ReleaseGuard>>>>>,
+}
+
+impl std::fmt::Debug for SharedTexture {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SharedTexture")
+            .field("name", &self.name)
+            .field("size", &self.size)
+            .field("release", &self.release)
+            .field("has_on_release", &self.has_release())
+            .finish()
+    }
 }
 
 impl SharedTexture {
@@ -48,7 +60,7 @@ impl SharedTexture {
     /// // surface.push_shared(frame, 42)?;
     /// ```
     pub fn named(name: impl Into<String>, width: u32, height: u32) -> Self {
-        Self { name: name.into(), size: [width, height], release: None }
+        Self { name: name.into(), size: [width, height], release: None, on_release: None }
     }
 
     /// Signal the fence shared under `name` (`ID3D11Fence` or `ID3D12Fence`, made with a shared
@@ -57,6 +69,41 @@ impl SharedTexture {
     pub fn release_fence(mut self, name: impl Into<String>, value: u64) -> Self {
         self.release = Some((name.into(), value));
         self
+    }
+
+    /// Runs `f` once after Rune's D3D12 copy of this shared texture has finished executing on the
+    /// GPU — or immediately when the frame is dropped, fails validation, fails to import, is
+    /// cleared, or is superseded before ever being drawn.
+    ///
+    /// Replaces any callback previously attached to this handle: when no other clone shares the
+    /// prior callback, it is disarmed and dropped outside internal locks without running. Can be
+    /// combined with [`release_fence`](Self::release_fence). Any panic inside `f` is caught so it
+    /// cannot unwind across a GPU completion callback or destructor.
+    pub fn on_release(mut self, f: impl FnOnce() + Send + 'static) -> Self {
+        self.set_release_guard(Arc::new(release::ReleaseGuard::new(f)));
+        self
+    }
+
+    pub(super) fn set_release_guard(&mut self, guard: Arc<release::ReleaseGuard>) {
+        let prev = self.on_release.replace(Arc::new(Mutex::new(Some(guard))));
+        let disarmed = prev.and_then(|slot| match Arc::try_unwrap(slot) {
+            Ok(mutex) => mutex.into_inner().unwrap_or_else(std::sync::PoisonError::into_inner),
+            Err(shared) => {
+                drop(shared);
+                None
+            }
+        });
+        if let Some(prev_guard) = disarmed {
+            release::disarm_if_unique(prev_guard);
+        }
+    }
+
+    fn has_release(&self) -> bool {
+        self.on_release.as_ref().is_some_and(|slot| crate::lock::lock(slot).is_some())
+    }
+
+    fn take_release(&self) -> Option<Arc<release::ReleaseGuard>> {
+        self.on_release.as_ref().and_then(|slot| crate::lock::lock(slot).take())
     }
 
     pub(crate) fn size(&self) -> [u32; 2] {
@@ -204,6 +251,9 @@ pub(crate) struct Importer {
     /// Signaled fences evicted since the last submission; attached to `pending_copy` when one is
     /// submitted so fence retirement does not force an extra empty `queue.submit`.
     pending_retire: Vec<RetainedFence>,
+    /// One-shot producer release callbacks for copies recorded in `pending_copy`, retired from
+    /// `on_submitted_work_done` strictly after the copy submission completes.
+    pending_releases: Vec<Arc<release::ReleaseGuard>>,
     /// Release-fence signals to issue on the raw D3D12 queue strictly after `pending_copy` submits.
     pending_signals: Vec<PendingSignal>,
     /// Set when a retirement submission or resize drop happened during `import` so the caller
@@ -219,6 +269,7 @@ impl Drop for Importer {
     fn drop(&mut self) {
         self.pending_copy = None;
         self.pending_signals.clear();
+        self.pending_releases.clear();
         let mut retired = std::mem::take(&mut self.pending_retire);
         let fences = std::mem::take(&mut self.fences);
         retired.extend(
@@ -247,6 +298,7 @@ impl Importer {
             planes: Vec::new(),
             pending_copy: None,
             pending_retire: Vec::new(),
+            pending_releases: Vec::new(),
             pending_signals: Vec::new(),
             needs_poll: false,
             #[cfg(test)]
@@ -317,6 +369,7 @@ impl Importer {
     ) -> Result<([wgpu::Texture; 2], Option<Arc<()>>), String> {
         self.queue = Some(queue.clone());
         let import_gen = self.next_import_gen(surface);
+        let release = frame.take_release();
         let fence = match &frame.release {
             Some((name, value)) => Some((self.fence(surface, name)?, name.clone(), *value)),
             None => {
@@ -326,6 +379,11 @@ impl Importer {
             }
         };
         let copied = self.encode_copy(surface, import_gen, frame);
+        if copied.is_ok()
+            && let Some(guard) = release
+        {
+            self.pending_releases.push(guard);
+        }
         if let Some((fence, name, value)) = fence {
             // Ordered after the copy's submission (or at once on flush if copy failed), so the
             // producer never waits on a frame Rune gave up on.
@@ -340,6 +398,11 @@ impl Importer {
     pub fn forget_gone(&mut self, is_live_shared: impl FnMut(usize) -> bool) -> bool {
         let (wake, _) = self.finish_batch(None, is_live_shared);
         wake
+    }
+
+    /// Returns and clears whether a submitted copy or fence retirement needs completion polling.
+    pub(crate) fn take_needs_poll(&mut self) -> bool {
+        std::mem::take(&mut self.needs_poll)
     }
 
     /// Prunes gone surfaces, submits any batched shared-texture copies together with retired
@@ -381,15 +444,20 @@ impl Importer {
         let queue = queue.or(self.queue.as_ref());
         let encoder = self.pending_copy.take();
         let retired = std::mem::take(&mut self.pending_retire);
+        let releases = std::mem::take(&mut self.pending_releases);
         let signals = std::mem::take(&mut self.pending_signals);
 
         let mut submitted_retire = false;
         if let Some(encoder) = encoder {
-            if !retired.is_empty() {
-                // Every fence in `retired` was signaled in an earlier submission, so attaching
-                // its drop to this copy submission retires it strictly after those signals with
-                // no extra empty submission.
-                encoder.on_submitted_work_done(move || drop(retired));
+            if !retired.is_empty() || !releases.is_empty() {
+                // Every fence in `retired` was signaled in an earlier submission, and every guard
+                // in `releases` belongs to a copy recorded in `encoder`, so attaching their drops
+                // to this copy submission retires them strictly after execution with no extra empty
+                // submission.
+                encoder.on_submitted_work_done(move || {
+                    drop(retired);
+                    drop(releases);
+                });
                 submitted_retire = true;
             }
             if let Some(queue) = queue {
@@ -399,11 +467,14 @@ impl Importer {
                     self.submits += 1;
                 }
             }
-        } else if !retired.is_empty() {
-            submitted_retire = retire_fences_on(&self.device, queue, retired);
-            #[cfg(test)]
-            if submitted_retire {
-                self.submits += 1;
+        } else {
+            drop(releases);
+            if !retired.is_empty() {
+                submitted_retire = retire_fences_on(&self.device, queue, retired);
+                #[cfg(test)]
+                if submitted_retire {
+                    self.submits += 1;
+                }
             }
         }
         if submitted_retire {
