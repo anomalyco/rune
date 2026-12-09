@@ -203,6 +203,7 @@ impl El {
 
     /// An outer drop shadow offset by `(0, y)` with CSS `blur` radius (`blur = 2σ`; pass
     /// `2.0 * r` to match `CALayer.shadowRadius`). Springs like [`Self::box_shadow`].
+    /// Unfilled boxes (`alpha == 0`) glow across their full rect; see [`Self::shadow_outside`].
     pub fn shadow(mut self, y: f32, blur: f32, color: Color) -> Self {
         self.vis.cold_mut().shadows.push(Shadow { y, blur, color, ..Shadow::default() });
         self
@@ -213,8 +214,20 @@ impl El {
     /// shadows spring: a change to one's offset, blur or spread moves on the element's layout
     /// spring and its colour on the colour spring, so a pressed card's shadow tightens as it
     /// sinks. Under Reduce Motion, and in an instant transaction, the geometry lands at once.
+    /// Translucent fills leave the interior clear; unfilled boxes keep the full rect for glows
+    /// unless [`Self::shadow_outside`] is set.
     pub fn box_shadow(mut self, s: Shadow) -> Self {
         self.vis.cold_mut().shadows.push(s);
+        self
+    }
+
+    /// Clip outer shadows ([`Self::shadow`], [`Self::box_shadow`], [`Self::stuck_shadow`]) to
+    /// outside the border box even when unfilled (`alpha == 0`), matching CSS `box-shadow` (inset
+    /// shadows are unaffected; translucent and dimmed fills already leave the interior clear).
+    /// Honours [`Self::continuous_corners`] with a single clamped corner radius; slanted boxes
+    /// ([`Self::slant`]) do not cut an interior hole.
+    pub fn shadow_outside(mut self) -> Self {
+        self.vis.cold_mut().shadow_outside = true;
         self
     }
 

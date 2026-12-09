@@ -142,6 +142,8 @@ pub struct VisualCold {
     /// Points into the dash pattern where it starts (`El::border_dash_phase`).
     pub border_dash_phase: f32,
     pub shadows: Vec<Shadow>,
+    /// Outer shadows leave this element's interior clear even with no fill (`El::shadow_outside`).
+    pub(crate) shadow_outside: bool,
     pub blur_motion: Option<Box<Anim>>,
     /// Soft clip of children to this rect: fade widths left, top, right, bottom. A negative
     /// width ramps linearly (`El::clip_fade_linear`).
@@ -342,6 +344,7 @@ impl Empty for VisualCold {
         border_dash: None,
         border_dash_phase: 0.0,
         shadows: Vec::new(),
+        shadow_outside: false,
         blur_motion: None,
         clip: None,
         clip_axes: ClipAxes::Both,
