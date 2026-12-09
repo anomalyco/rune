@@ -10,7 +10,7 @@
 use bytemuck::Zeroable;
 use rune_staging::Staging;
 
-use super::{INSTANCE_WORDS, Instance, Kind, image_fast, occlude};
+use super::{INSTANCE_WORDS, Instance, Kind, RunKind, image_fast, occlude};
 
 /// Outcome of diffing `instances` against a live `Baseline::Shadow` or `write_patched_slots`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -108,13 +108,13 @@ pub(super) fn hash_block_batch(block: &[Instance]) -> u64 {
     let mut h = (block.len() as u64).wrapping_mul(K0) ^ 0x517C_C1B7_2722_0A95;
     for inst in block {
         let kind_bits = inst.params[1].to_bits();
-        let (page_bits, lcd_bit) = match inst.kind() {
-            Some(Kind::Image) => (inst.params[0].to_bits(), 0u32),
+        let (page_bits, mode_bits) = match inst.kind() {
+            Some(Kind::Image) => (inst.params[0].to_bits(), RunKind::of(inst) as u32),
             Some(Kind::Glyph) => (inst.params[2].to_bits(), u32::from(inst.is_lcd_glyph())),
             _ => (0u32, 0u32),
         };
         let packed = u64::from(kind_bits) | (u64::from(page_bits) << 32);
-        h = mix64(h ^ packed.wrapping_mul(K1) ^ u64::from(lcd_bit).wrapping_mul(K2), K0).rotate_left(19);
+        h = mix64(h ^ packed.wrapping_mul(K1) ^ u64::from(mode_bits).wrapping_mul(K2), K0).rotate_left(19);
     }
     mix64(h, K2)
 }
@@ -268,7 +268,7 @@ pub(super) fn write_patched_slots(
         for (offset, (h, i)) in held[start..end].iter().zip(&instances[start..end]).enumerate() {
             if !outcome.rebatch && (
                 h.params[1] != i.params[1]
-                    || (i.kind() == Some(Kind::Image) && h.params[0] != i.params[0])
+                    || (i.kind() == Some(Kind::Image) && (h.params[0] != i.params[0] || RunKind::of(h) != RunKind::of(i)))
                     || (i.kind() == Some(Kind::Glyph) && (h.params[2] != i.params[2] || h.is_lcd_glyph() != i.is_lcd_glyph()))
             ) {
                 outcome.rebatch = true;
@@ -337,7 +337,11 @@ fn write_shadow_span(
 ) {
     let params = |i: &Instance| bytemuck::cast::<[f32; 4], u128>(i.params);
     for (offset, (h, i)) in held[span.clone()].iter().zip(&instances[span.clone()]).enumerate() {
-        if !outcome.rebatch && (params(h) != params(i) || h.is_lcd_glyph() != i.is_lcd_glyph()) {
+        if !outcome.rebatch
+            && (params(h) != params(i)
+                || h.is_lcd_glyph() != i.is_lcd_glyph()
+                || (i.kind() == Some(Kind::Image) && RunKind::of(h) != RunKind::of(i)))
+        {
             outcome.rebatch = true;
         }
         if outcome.invalidate_occlusion && outcome.layers_touched {

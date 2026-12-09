@@ -320,7 +320,7 @@ struct Store {
     fill_pipelines: BoundedList<UberKey, wgpu::RenderPipeline>,
     lcd_shaders: BoundedList<bool, dxbc::Shaders>,
     lcd_pipelines: BoundedList<LcdPipelineKey, wgpu::RenderPipeline>,
-    #[cfg(target_os = "windows")]
+    #[cfg(any(target_os = "windows", target_os = "android", target_os = "linux"))]
     pinned: BoundedList<(wgpu::TextureFormat, bool), Vec<Option<wgpu::RenderPipeline>>>,
     layer_blur: BoundedList<(wgpu::TextureFormat, bool), layer_blur::Pipeline>,
     backdrop_blur_base: BoundedList<(wgpu::TextureFormat, bool), BackdropBlurBase>,
@@ -414,7 +414,7 @@ cached_pipelines! {
     fill_pipelines: get_fill_pipeline / put_fill_pipeline (key: UberKey) -> wgpu::RenderPipeline;
     lcd_shaders: get_lcd_shader / put_lcd_shader (precompiled: bool) -> dxbc::Shaders;
     lcd_pipelines: get_lcd_pipeline / put_lcd_pipeline (key: LcdPipelineKey) -> wgpu::RenderPipeline;
-    #[cfg(target_os = "windows")]
+    #[cfg(any(target_os = "windows", target_os = "android", target_os = "linux"))]
     pinned: get_pinned / put_pinned (format: wgpu::TextureFormat, precompiled: bool) -> Vec<Option<wgpu::RenderPipeline>>;
     layer_blur: get_layer_blur / put_layer_blur (format: wgpu::TextureFormat, precompiled: bool) -> layer_blur::Pipeline;
     backdrop_blur_base: get_backdrop_blur_base / put_backdrop_blur_base (format: wgpu::TextureFormat, precompiled: bool) -> BackdropBlurBase;

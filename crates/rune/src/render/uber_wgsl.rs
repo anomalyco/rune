@@ -30,6 +30,7 @@ pub(crate) fn vulkan_shader_fingerprint() -> String {
     for part in [
         WINDFOIL_BLAKE3,
         CLASSIC_BLAKE3,
+        IMAGE_FAST,
         LAYER_BLUR,
         BACKDROP_BLUR,
         BACKDROP_COMPOSITE,

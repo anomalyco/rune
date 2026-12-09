@@ -42,6 +42,7 @@ fn main() {
     let backdrop_blur_wgsl = read("src/shaders/backdrop_blur.wgsl");
     let backdrop_composite_wgsl = read("src/shaders/backdrop_composite.wgsl");
     let surface_alpha_wgsl = read("src/shaders/surface_alpha.wgsl");
+    let image_fast_wgsl = read("src/shaders/image_fast.wgsl");
 
     let classic = format!("{clip_wgsl}\n{shader_wgsl}");
     assert!(classic.matches(GLYPH_BRANCH).count() == 1,
@@ -106,6 +107,7 @@ fn main() {
     let backdrop_blur_embed = embed(&backdrop_blur_wgsl);
     let backdrop_composite_embed = embed(&backdrop_composite_wgsl);
     let surface_alpha_embed = embed(&surface_alpha_wgsl);
+    let image_fast_embed = embed(&image_fast_wgsl);
     let glyph_branch = if is_wasm { wgsl_minify::minify(GLYPH_BRANCH) } else { GLYPH_BRANCH.to_owned() };
     let outline_branch = if is_wasm { wgsl_minify::minify(OUTLINE_BRANCH) } else { OUTLINE_BRANCH.to_owned() };
     assert!(shader_embed.matches(&glyph_branch).count() == 1,
@@ -122,6 +124,7 @@ fn main() {
     write("backdrop_blur.wgsl", &backdrop_blur_embed);
     write("backdrop_composite.wgsl", &backdrop_composite_embed);
     write("surface_alpha.wgsl", &surface_alpha_embed);
+    write("image_fast.wgsl", &image_fast_embed);
     write("uber_wgsl.rs", &format!(
         "/// Shared clip helpers (`clip.wgsl`), embedded once.\n\
          pub(crate) const CLIP: &str = include_str!(concat!(env!(\"OUT_DIR\"), \"/clip.wgsl\"));\n\
@@ -137,6 +140,9 @@ fn main() {
          pub(crate) const BACKDROP_COMPOSITE: &str = include_str!(concat!(env!(\"OUT_DIR\"), \"/backdrop_composite.wgsl\"));\n\
          /// Surface alpha shader (`surface_alpha.wgsl`), embedded once.\n\
          pub(crate) const SURFACE_ALPHA: &str = include_str!(concat!(env!(\"OUT_DIR\"), \"/surface_alpha.wgsl\"));\n\
+         /// Specialized fast-path `Kind::Image` shader (`image_fast.wgsl`), embedded on Vulkan and test targets.\n\
+         #[cfg(any(target_os = \"android\", target_os = \"linux\", test))]\n\
+         pub(crate) const IMAGE_FAST: &str = include_str!(concat!(env!(\"OUT_DIR\"), \"/image_fast.wgsl\"));\n\
          /// Anchor inside [`SHADER`] replaced by [`OUTLINE_BRANCH`] when assembling Windfoil.\n\
          pub(crate) const GLYPH_BRANCH: &str = {glyph_branch:?};\n\
          pub(crate) const OUTLINE_BRANCH: &str = {outline_branch:?};\n\
