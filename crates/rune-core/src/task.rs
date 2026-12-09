@@ -43,7 +43,7 @@ pub fn idle() {
     }
 }
 
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
 pub(crate) fn has_idle() -> bool {
     TIDY.get().is_some()
 }
@@ -51,7 +51,7 @@ pub(crate) fn has_idle() -> bool {
 /// Per-thread idle-tidy schedule (`pool` and [`serve`]): explicit two-state machine so a thread
 /// never arms a timer before work or without a hook, never purges after every close burst, and
 /// still tidies on exit when work ran since its last tidy.
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
 #[derive(Clone, Copy)]
 pub(crate) enum Tidy {
     /// No work ran since the last tidy; `last` is when this thread last ran the hook.
@@ -61,7 +61,7 @@ pub(crate) enum Tidy {
     Pending { last: Option<crate::time::Instant>, due: crate::time::Instant },
 }
 
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
 impl Tidy {
     pub(crate) const fn new() -> Self {
         Self::Idle { last: None }
@@ -121,9 +121,9 @@ impl Tidy {
     }
 }
 
-#[cfg(target_arch = "wasm32")]
+#[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
 mod web;
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
 mod pool;
 
 mod queue;
@@ -133,15 +133,15 @@ pub use queue::{Queue, queue};
 /// (`App::task_pool_keep_threads`). Ignored on the web.
 #[doc(hidden)]
 pub fn set_keep_threads(keep: usize) {
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
     pool::set_keep(keep);
-    #[cfg(target_arch = "wasm32")]
+    #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
     let _ = keep;
 }
 
 /// Current idle-thread floor of the shared native task pool.
 #[doc(hidden)]
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
 pub fn keep_threads() -> usize {
     pool::keep()
 }
@@ -150,11 +150,11 @@ pub fn keep_threads() -> usize {
 /// thread description while it runs, or a task after the current event on the web. Fails only when
 /// the system has no thread left to give.
 pub fn spawn(name: impl Into<String>, work: impl FnOnce() + Send + 'static) -> std::io::Result<()> {
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
     {
         pool::run(name.into(), Box::new(work))
     }
-    #[cfg(target_arch = "wasm32")]
+    #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
     {
         let _ = name;
         web::queue(Box::new(work));
@@ -165,11 +165,11 @@ pub fn spawn(name: impl Into<String>, work: impl FnOnce() + Send + 'static) -> s
 /// [`spawn`] after `delay`: scheduled on one shared lazy timer thread natively (so pending
 /// timers do not park pool worker threads), or a timer on the web.
 pub fn spawn_after(name: impl Into<String>, delay: Duration, work: impl FnOnce() + Send + 'static) -> std::io::Result<()> {
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
     {
         pool::run_after(name.into(), delay, Box::new(work))
     }
-    #[cfg(target_arch = "wasm32")]
+    #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
     {
         let _ = name;
         web::queue_after(delay, Box::new(work));
@@ -185,7 +185,7 @@ pub fn serve<T: Send + 'static>(
     rx: Receiver<T>,
     mut each: impl FnMut(T) -> ControlFlow<()> + Send + 'static,
 ) -> std::io::Result<()> {
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
     {
         std::thread::Builder::new().name(name.into()).spawn(move || {
             use std::sync::mpsc::RecvTimeoutError;
@@ -213,7 +213,7 @@ pub fn serve<T: Send + 'static>(
             }
         }).map(drop)
     }
-    #[cfg(target_arch = "wasm32")]
+    #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
     {
         let _ = name;
         web::serve(Box::new(move || {
@@ -237,9 +237,9 @@ pub fn serve<T: Send + 'static>(
 /// Sleeps `wait`: the thread natively; on the web, the task's fiber (the page carries on), or
 /// not at all outside task work, where a page can't wait.
 pub fn sleep(wait: Duration) {
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
     std::thread::sleep(wait);
-    #[cfg(target_arch = "wasm32")]
+    #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
     web::sleep(wait);
 }
 
@@ -248,7 +248,7 @@ pub fn sleep(wait: Duration) {
 /// one — or when the `jspi` feature is disabled or `target_feature = "atomics"` is set — this is
 /// a no-op and task work stays on 8 ms timer slices with [`can_wait`] returning `false` and
 /// [`wait`] returning `None`.
-#[cfg(target_arch = "wasm32")]
+#[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
 pub fn start_runners() {
     web::start_runners();
 }
@@ -257,20 +257,20 @@ pub fn start_runners() {
 /// until it settles. `None` where nothing can wait (no runners, or not in task work): the caller
 /// does it the blocking way. Ask [`can_wait`] before starting what the promise stands for (a
 /// request), so code that can't wait doesn't start it and then do it again the blocking way.
-#[cfg(target_arch = "wasm32")]
+#[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
 pub fn wait(promise: &js_sys::Promise) -> Option<Result<wasm_bindgen::JsValue, wasm_bindgen::JsValue>> {
     web::wait(promise)
 }
 
 /// Runs what's waiting: the platform layer calls this after each batch of events on the web.
 #[doc(hidden)]
-#[cfg(target_arch = "wasm32")]
+#[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
 pub fn pump() {
     web::pump();
 }
 
 /// Whether [`wait`] can suspend here: task work on a fiber.
-#[cfg(target_arch = "wasm32")]
+#[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
 pub fn can_wait() -> bool {
     web::can_wait()
 }

@@ -13,7 +13,7 @@ serde_json = { workspace = true }
 unicode-segmentation = { workspace = true }
 zeroize = { workspace = true }
 
-[target.'cfg(target_arch = "wasm32")'.dependencies]
+[target.'cfg(all(target_arch = "wasm32", target_os = "unknown"))'.dependencies]
 js-sys = { workspace = true }
 
 [dev-dependencies]

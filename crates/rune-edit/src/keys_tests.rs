@@ -116,7 +116,7 @@ const EXPECTED_WASM: [[bool; 3]; 32] = [
 
 #[test]
 fn primary_alone_matches_truth_table_for_all_modifier_combinations_and_platforms() {
-    let table = if cfg!(target_arch = "wasm32") {
+    let table = if cfg!(all(target_arch = "wasm32", target_os = "unknown")) {
         &EXPECTED_WASM
     } else if cfg!(any(target_os = "macos", target_os = "ios")) {
         &EXPECTED_MACOS

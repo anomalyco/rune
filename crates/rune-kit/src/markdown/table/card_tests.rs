@@ -331,7 +331,7 @@ fn header_seam_matches_laid_out_boundary_across_emoji_bidi_link_icons_and_scales
     }
 }
 
-#[cfg(all(feature = "math", not(target_arch = "wasm32")))]
+#[cfg(all(feature = "math", not(all(target_arch = "wasm32", target_os = "unknown"))))]
 #[test]
 fn header_seam_matches_laid_out_boundary_before_and_after_resolved_math() {
     let k = crate::Kit::neutral(true);

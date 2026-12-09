@@ -18,12 +18,12 @@ use rune::{Color, Direction, El, Pixels, Waker, col, el};
 
 mod cache;
 mod raster;
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
 mod sandbox;
-#[cfg(target_arch = "wasm32")]
+#[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
 mod web_worker;
 mod wire;
-#[cfg(any(target_arch = "wasm32", test))]
+#[cfg(any(all(target_arch = "wasm32", target_os = "unknown"), test))]
 mod worker_machine;
 
 #[cfg(test)]
@@ -33,9 +33,9 @@ mod inline_tests;
 
 use cache::{CacheEntry, MathCache, Rows, Waiting};
 
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
 use sandbox::MAX_INPUT_BYTES;
-#[cfg(target_arch = "wasm32")]
+#[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
 use web_worker::MAX_INPUT_BYTES;
 
 /// Sources a full worker queue refused, sent as it drains (each at most 16 KiB of TeX).
@@ -273,9 +273,9 @@ fn pump_waiting() {
 }
 
 fn send(key: MathKey, em_pt: f32, ink: Color, scale: f32) -> bool {
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
     return sandbox::enqueue(key, em_pt, ink, scale);
-    #[cfg(target_arch = "wasm32")]
+    #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
     return web_worker::enqueue(key, em_pt, ink, scale);
 }
 
@@ -444,7 +444,7 @@ pub(crate) fn view(
 }
 
 /// Synchronously populates [`poll_inline`]'s cache entry for deterministic unit tests.
-#[cfg(all(test, not(target_arch = "wasm32")))]
+#[cfg(all(test, not(all(target_arch = "wasm32", target_os = "unknown"))))]
 pub(crate) fn warm_inline_for_test(raw: &str, body_pt: f32, ink: Color, scale: f32) {
     let Some(tex) = inline_tex(raw) else { return };
     let key = MathKey::new(tex.trim(), body_pt, ink, scale);
@@ -455,7 +455,7 @@ pub(crate) fn warm_inline_for_test(raw: &str, body_pt: f32, ink: Color, scale: f
 }
 
 /// Synchronous host-sandbox helper for external proof/fuzz harnesses (never called from the UI).
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
 #[doc(hidden)]
 pub fn eval_wire_for_proof(source: &str) -> Option<Vec<u8>> {
     thread_local! {
