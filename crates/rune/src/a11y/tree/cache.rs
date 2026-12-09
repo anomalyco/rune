@@ -230,7 +230,10 @@ pub(super) struct WalkCache {
     prev_caret_sel_hash: u64,
     prev_modal_active: bool,
     prev_has_exiting: bool,
-    has_focus_only_blocker: bool,
+    prev_focused: Option<usize>,
+    input_watch: Vec<(usize, u64)>,
+    help_cut_watch: Vec<(usize, Option<usize>)>,
+    live_geom_watch: Vec<(usize, u32, u32, u64)>,
     old: Vec<u32>,
     end: Vec<u32>,
     own_clean: Vec<bool>,
@@ -256,7 +259,18 @@ pub(super) struct WalkCache {
 #[inline] fn clear_cap<T>(v: &mut Vec<T>, max_cap: usize) { v.clear(); cap_vec(v, max_cap); }
 
 impl WalkCache {
-    #[inline] pub(super) fn allows_focus_only(&self) -> bool { !self.has_focus_only_blocker }
+    pub(super) fn allows_focus_only(&self, view: SemanticView<'_>) -> bool {
+        let nodes = view.nodes();
+        let is_input = |i| nodes.get(i).is_some_and(|n| n.input.is_some());
+        if self.prev_focused.is_some_and(is_input) || view.focused_index().is_some_and(is_input) {
+            return false;
+        }
+        self.input_watch.iter().all(|&(i, prev)| nodes.get(i).is_some_and(|n| input_focus_hash(view, n) == prev))
+            && self.help_cut_watch.iter().all(|&(i, prev_len)| view.node_help_text(i).map(str::len) == prev_len)
+            && self.live_geom_watch.iter().all(|&(i, s0, s1, prev)| live_geom_hash(view, i, s0, s1) == prev)
+    }
+
+    #[inline] pub(super) fn note_focus_only(&mut self, focused: Option<usize>) { self.prev_focused = focused; }
     #[inline] pub(super) fn matches_nodes_gen(&self, nodes_gen: u64) -> bool { !self.prev.nodes.is_empty() && self.prev_nodes_gen == nodes_gen }
 
     pub(super) fn as_view(&self) -> WalkView<'_> {
@@ -280,6 +294,9 @@ impl WalkCache {
         wb(&self.prev)
             + wb(&self.next)
             + vb(&self.long_fields, self.long_fields.capacity())
+            + vb(&self.input_watch, self.input_watch.capacity())
+            + vb(&self.help_cut_watch, self.help_cut_watch.capacity())
+            + vb(&self.live_geom_watch, self.live_geom_watch.capacity())
             + vb(&self.old, self.old.capacity())
             + vb(&self.end, self.end.capacity())
             + vb(&self.own_clean, self.own_clean.capacity())
@@ -307,6 +324,9 @@ impl WalkCache {
         self.prev.shrink(false, n_cap, s_cap);
         self.next.shrink(true, n_cap, s_cap);
         shrink_vec(&mut self.long_fields, 16);
+        shrink_vec(&mut self.input_watch, 16);
+        shrink_vec(&mut self.help_cut_watch, 16);
+        shrink_vec(&mut self.live_geom_watch, 16);
         for v in [&mut self.old, &mut self.end] { clear_cap(v, n_cap); }
         for v in [&mut self.own_clean, &mut self.content_clean, &mut self.walk_clean, &mut self.tail_anc] { clear_cap(v, n_cap); }
         for v in [&mut self.geom_hashes, &mut self.content, &mut self.own_content] { clear_cap(v, n_cap); }
@@ -328,6 +348,9 @@ impl WalkCache {
         self.node_flags.clear(); self.node_flags.reserve(n);
         self.open.clear();
         self.by_id.clear();
+        self.input_watch.clear();
+        self.help_cut_watch.clear();
+        self.live_geom_watch.clear();
     }
 
     /// Reuses a clean cached subtree rooted at `o` into `self.next` starting at `i`, remapping
@@ -439,6 +462,42 @@ impl WalkCache {
             root = self.end[root] as usize;
         }
     }
+}
+
+#[inline]
+fn input_focus_hash(view: SemanticView<'_>, n: &Node) -> u64 {
+    let Some(input) = n.input.as_deref() else { return 0 };
+    let e = &input.edit;
+    let mut h = FxHasher::default();
+    (
+        e.focused,
+        e.anchor,
+        e.focus,
+        e.affinity == parley::Affinity::Upstream,
+        e.text.len(),
+        e.preedit().map(|p| (p.0.len(), p.1)),
+        view.input_scroll(&n.path).map(f32::to_bits),
+    ).hash(&mut h);
+    h.finish()
+}
+
+#[inline]
+fn sample_node_geom(view: SemanticView<'_>, i: usize, h: &mut FxHasher) {
+    let Some(n) = view.nodes().get(i) else { return };
+    ([n.local.w.to_bits(), n.local.h.to_bits()], n.inset.map(f32::to_bits)).hash(h);
+    if let Some(d) = view.drawn().get(i) {
+        d.map(f32::to_bits).hash(h);
+    }
+    view.drawn_scale().get(i).copied().map(f32::to_bits).hash(h);
+}
+
+#[inline]
+fn live_geom_hash(view: SemanticView<'_>, i: usize, s0: u32, s1: u32) -> u64 {
+    let mut h = FxHasher::default();
+    sample_node_geom(view, i, &mut h);
+    if s0 != NONE { sample_node_geom(view, s0 as usize, &mut h); }
+    if s1 != NONE { sample_node_geom(view, s1 as usize, &mut h); }
+    h.finish()
 }
 
 #[inline]
@@ -563,7 +622,7 @@ pub(super) fn walk_cached(
 
     // Step 1: Match `old[i]`, compute contiguous subtree `end[i]`, scalar `geom_hash[i]`, and node flags.
     cache.reset_scan_scratch(n_nodes);
-    let (mut cursor, mut has_focus_blocker, mut has_any_exiting, mut has_non_contiguous) = (0usize, false, false, false);
+    let (mut cursor, mut has_any_exiting, mut has_non_contiguous) = (0usize, false, false);
     for (i, n) in nodes.iter().enumerate() {
         let parent = n.parent();
         while let Some(&r) = cache.open.last() && parent.is_none_or(|p| r > p) {
@@ -584,7 +643,9 @@ pub(super) fn walk_cached(
         cache.open.push(i);
         let is_input = n.input.is_some();
         let has_help_cut_target = n.has_help_cut_target();
-        has_focus_blocker |= is_input || has_help_cut_target || n.has_live_geometry();
+        if is_input { cache.input_watch.push((i, input_focus_hash(view, n))); }
+        if has_help_cut_target { cache.help_cut_watch.push((i, view.node_help_text(i).map(str::len))); }
+        if n.has_live_geometry() { cache.live_geom_watch.push((i, NONE, NONE, 0)); }
         let is_exiting = view.is_exiting(n.id);
         has_any_exiting |= is_exiting;
 
@@ -779,7 +840,15 @@ pub(super) fn walk_cached(
     cache.prev_caret_sel_hash = caret_sel_hash;
     cache.prev_modal_active = modal_active;
     cache.prev_has_exiting = has_any_exiting;
-    cache.has_focus_only_blocker = has_focus_blocker;
+    cache.prev_focused = focused;
+    for &mut (i, ref mut s0, ref mut s1, ref mut hash) in &mut cache.live_geom_watch {
+        let slots = &cache.prev.slots[cache.prev.nodes[i].slots.range()];
+        let first = slots.iter().filter_map(|s| s.element).find(|&e| e != i);
+        let last = first.and_then(|f| slots.iter().rev().filter_map(|s| s.element).find(|&e| e != i && e != f));
+        *s0 = first.map_or(NONE, |e| e as u32);
+        *s1 = last.map_or(NONE, |e| e as u32);
+        *hash = live_geom_hash(view, i, *s0, *s1);
+    }
 
     A11yWalkOutcome { #[cfg(test)] stats }
 }
