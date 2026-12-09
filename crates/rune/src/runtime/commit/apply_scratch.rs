@@ -91,6 +91,18 @@ impl CommitState {
     pub(in crate::runtime) fn prev_summary_return_to(&self) -> &[usize] {
         &self.apply_scratch.prev_summary.flags.return_to
     }
+
+    #[cfg(test)]
+    #[inline]
+    pub(crate) fn has_revealed(&self) -> bool {
+        self.apply_scratch.has_revealed
+    }
+
+    #[cfg(test)]
+    #[inline]
+    pub(crate) fn set_has_revealed(&mut self, revealed: bool) {
+        self.apply_scratch.has_revealed = revealed;
+    }
 }
 
 impl ApplyScratch {

@@ -766,13 +766,13 @@ fn focus_entry_preserves_input_enter_leave_revealed_password_and_request_focus()
     rt.frame(0.0);
     assert_eq!(rt.core().tree.input_indices.inputs.len(), 3);
     let inp_a_path = rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some("inp-a")).unwrap().path.to_string();
-    rt.core_mut().commit.apply_scratch.has_revealed = false;
+    rt.core_mut().commit.set_has_revealed(false);
     let (_, rev_visits) = count_focus_input_visits(|| {
         rt.set_focus(Some(inp_a_path), true);
     });
     assert_eq!(rev_visits, 3, "Settle must visit only the 3 indexed input nodes");
     assert!(
-        rt.core().commit.apply_scratch.has_revealed,
+        rt.core().commit.has_revealed(),
         "non-endpoint Masking::Shown password field must still trigger commit.note_revealed()",
     );
 }
