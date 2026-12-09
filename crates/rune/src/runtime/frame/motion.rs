@@ -21,7 +21,7 @@ impl RuntimeCore {
     pub(crate) fn fp_loops(&self) -> Vec<String> {
         self.tree.nodes.iter().enumerate()
             .filter(|(i, n)| n.looping.is_some() && self.paint.was_seen(*i, false) && self.motion.has_loop(n.id))
-            .map(|(_, n)| n.path.clone()).collect()
+            .map(|(_, n)| n.path.to_string()).collect()
     }
 
     /// Whether a drawn node's loop runs (a spinner or animated SVG icon): what a window shows

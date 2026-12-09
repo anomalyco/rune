@@ -1,0 +1,1 @@
+- **Runtime (`rune`):** Fixed `--features frame-profile` compilation in `RuntimeCore::fp_loops` by converting `NodePath` to `String`. (Fixes #4984)
