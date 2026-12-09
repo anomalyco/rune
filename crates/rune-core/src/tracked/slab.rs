@@ -353,25 +353,30 @@ pub(super) fn snapshot_version(key: CellKey) -> u64 {
         return u64::MAX;
     };
     let reader = current_thread_tag();
-    let owner = meta.owner_tag.load(Ordering::Acquire);
-    if owner != 0 && (reader == 0 || owner != reader) {
+    let owner = meta.owner_tag.load(Ordering::SeqCst);
+    if owner != 0 && reader != 0 && owner == reader {
+        let g1 = meta.generation.load(Ordering::Acquire);
+        let raw = meta.version.load(Ordering::Acquire);
+        let g2 = meta.generation.load(Ordering::Acquire);
+        if g1 == key.generation && g2 == key.generation && raw & DEAD == 0 {
+            return raw;
+        }
+        return read_token_version(key) | DEAD;
+    }
+    if owner != 0 {
         // First cross-thread read of this generation: clear `owner_tag` to `0` with `SeqCst`
         // before snapshotting `(generation, version)` so any subsequent or concurrent write/drop
         // on the creator thread observes `0` and bumps `GLOBAL_EPOCH`.
         meta.owner_tag
             .compare_exchange(owner, 0, Ordering::SeqCst, Ordering::SeqCst)
             .ok();
-        let g1 = meta.generation.load(Ordering::SeqCst);
-        let raw = meta.version.load(Ordering::SeqCst);
-        let g2 = meta.generation.load(Ordering::SeqCst);
-        if g1 == key.generation && g2 == key.generation && raw & DEAD == 0 {
-            return raw;
-        }
-        return read_token_version(key) | DEAD;
     }
-    let g1 = meta.generation.load(Ordering::Acquire);
-    let raw = meta.version.load(Ordering::Acquire);
-    let g2 = meta.generation.load(Ordering::Acquire);
+    // Keep `SeqCst` loads on both first-promotion and already-shared (`owner == 0`) reads so a
+    // third thread observing `owner == 0` stays ordered in `S` after the creator's `SeqCst`
+    // version/owner_tag handshake under the Rust/C++20 weak memory model.
+    let g1 = meta.generation.load(Ordering::SeqCst);
+    let raw = meta.version.load(Ordering::SeqCst);
+    let g2 = meta.generation.load(Ordering::SeqCst);
     if g1 == key.generation && g2 == key.generation && raw & DEAD == 0 {
         return raw;
     }
