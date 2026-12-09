@@ -8,9 +8,10 @@ use super::super::plan::{Disposition, Layer, Planned, bucket_of, is_scissor_clip
 use super::super::{Layers, MAX_RETAINED_TARGETS, Target};
 use crate::render::{BatchBind, Blend, Instance, LayerSpec, NO_CLIP, Renderer};
 use super::{
-    ActiveTile, ActiveTiledLayer, ResidentTileEntry, RetainedTile, RetainedTileInfo,
-    TileAdmission, TileGrid, TileKey, TilePlacement, TiledCandidate, TiledFramePlan,
-    evaluate_tile_admission, pack_tile_coord,
+    ActiveTile, ActiveTiledLayer, MAX_VISIBLE_TILES_PER_LAYER, ResidentTileEntry, RetainedTile,
+    RetainedTileInfo, TileAdmission, TileGrid, TileKey, TilePlacement, TiledCandidate,
+    TiledFramePlan, evaluate_tile_admission, has_visible_in_range, pack_tile_coord, push_run_index,
+    visit_dirty_tile_instances,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -301,6 +302,7 @@ impl Renderer {
         &mut self,
         device: &wgpu::Device,
         staging: &rune_staging::Staging,
+        instances: &[Instance],
         tiled_plan: TiledFramePlan,
         spare_cap: u64,
     ) {
@@ -375,7 +377,7 @@ impl Renderer {
                     t.last_used = stamp;
                     total_hit_bytes = total_hit_bytes.saturating_add(Self::target_bytes(&t));
                     total_hit_count += 1;
-                    tiles.push(ActiveTile { key, rect: tp.rect, needs_render: false, target: t });
+                    tiles.push(ActiveTile { key, rect: tp.rect, needs_render: false, visible_runs: Vec::new(), target: t });
                 } else if cand.has_contents {
                     total_missing_bytes = total_missing_bytes
                         .saturating_add(u64::from(tp.bucket[0]) * u64::from(tp.bucket[1]) * bpp);
@@ -419,9 +421,49 @@ impl Renderer {
                 t.last_used = stamp;
                 t.content_size = [tp.rect[2], tp.rect[3]];
                 staging.write_buffer(&t.projection, 0, bytemuck::cast_slice(&tp.rect));
-                cur.tiles.push(ActiveTile { key, rect: tp.rect, needs_render: true, target: t });
+                cur.tiles.push(ActiveTile { key, rect: tp.rect, needs_render: true, visible_runs: Vec::new(), target: t });
             }
             cur.tiles.sort_unstable_by_key(|t| pack_tile_coord(t.key.col, t.key.row));
+            if !cur.missing.is_empty() {
+                #[cfg(test)]
+                let skip_cull = self.layers.tiled.disable_spatial_cull;
+                #[cfg(not(test))]
+                let skip_cull = false;
+                if skip_cull {
+                    let l = self.layers.plan[idx];
+                    let full = l.begin.saturating_add(1)..l.end.min(instances.len() as u32);
+                    if !full.is_empty() {
+                        for tile in &mut cur.tiles {
+                            if tile.needs_render {
+                                tile.visible_runs.push(full.clone());
+                            }
+                        }
+                    }
+                } else {
+                    let mut dirty_coords = [(0u32, 0u32); MAX_VISIBLE_TILES_PER_LAYER];
+                    let mut dirty_slots = [0usize; MAX_VISIBLE_TILES_PER_LAYER];
+                    let mut dirty_len = 0usize;
+                    for (slot, tile) in cur.tiles.iter().enumerate() {
+                        if tile.needs_render && dirty_len < MAX_VISIBLE_TILES_PER_LAYER {
+                            dirty_coords[dirty_len] = (tile.key.col, tile.key.row);
+                            dirty_slots[dirty_len] = slot;
+                            dirty_len += 1;
+                        }
+                    }
+                    if dirty_len > 0 {
+                        visit_dirty_tile_instances(
+                            instances,
+                            &self.layers.plan,
+                            idx,
+                            &grid,
+                            &dirty_coords[..dirty_len],
+                            |dirty_idx, inst_idx| {
+                                push_run_index(&mut cur.tiles[dirty_slots[dirty_idx]].visible_runs, inst_idx);
+                            },
+                        );
+                    }
+                }
+            }
             let l = self.layers.plan[idx];
             for tile in &cur.tiles {
                 let mut quad = Instance::begin_layer(
@@ -477,7 +519,7 @@ impl Renderer {
     }
 
     /// Draws an instance range inside a single tiled cache target, preserving inline hardware
-    /// scissor clips relative to `tile_origin`/`tile_size`.
+    /// scissor clips relative to `tile_origin`/`tile_size` and submitting only `visible_runs`.
     #[allow(clippy::too_many_arguments)]
     pub(in crate::render::layers) fn draw_tile_range(
         &self,
@@ -486,17 +528,25 @@ impl Renderer {
         range: Range<u32>,
         layer_index: usize,
         target: &Target,
+        visible_runs: &[Range<u32>],
         tile_origin: [f32; 2],
         tile_size: [u32; 2],
         outer_scissor: Option<[u32; 4]>,
     ) {
+        if !has_visible_in_range(visible_runs, &range) {
+            return;
+        }
         let mut cursor = range.start;
-        for l in &self.layers.plan {
-            if l.begin < cursor || l.begin >= range.end {
+        let plan_start = self.layers.plan.partition_point(|l| l.begin < range.start);
+        for l in &self.layers.plan[plan_start..] {
+            if l.begin >= range.end {
+                break;
+            }
+            if l.begin < cursor {
                 continue;
             }
-            self.draw_tile_instances(pass, format, cursor..l.begin, layer_index, target, range.end);
-            if l.planned == Planned::Inline {
+            self.draw_tile_instances(pass, format, cursor..l.begin, layer_index, target, visible_runs, range.end);
+            if l.planned == Planned::Inline && has_visible_in_range(visible_runs, &(l.begin + 1..l.end)) {
                 if l.clip != NO_CLIP {
                     let cx0 = l.clip[0].max(tile_origin[0]);
                     let cy0 = l.clip[1].max(tile_origin[1]);
@@ -516,7 +566,10 @@ impl Renderer {
                         if x1 > x0 && y1 > y0 {
                             let next = [x0, y0, x1 - x0, y1 - y0];
                             pass.set_scissor_rect(next[0], next[1], next[2], next[3]);
-                            self.draw_tile_range(pass, format, l.begin + 1..l.end, layer_index, target, tile_origin, tile_size, Some(next));
+                            self.draw_tile_range(
+                                pass, format, l.begin + 1..l.end, layer_index, target, visible_runs,
+                                tile_origin, tile_size, Some(next),
+                            );
                             match outer_scissor {
                                 Some([ox, oy, ow, oh]) => pass.set_scissor_rect(ox, oy, ow, oh),
                                 None => pass.set_scissor_rect(0, 0, tile_size[0], tile_size[1]),
@@ -524,14 +577,18 @@ impl Renderer {
                         }
                     }
                 } else {
-                    self.draw_tile_range(pass, format, l.begin + 1..l.end, layer_index, target, tile_origin, tile_size, outer_scissor);
+                    self.draw_tile_range(
+                        pass, format, l.begin + 1..l.end, layer_index, target, visible_runs,
+                        tile_origin, tile_size, outer_scissor,
+                    );
                 }
             }
             cursor = l.end + 1;
         }
-        self.draw_tile_instances(pass, format, cursor..range.end, layer_index, target, range.end);
+        self.draw_tile_instances(pass, format, cursor..range.end, layer_index, target, visible_runs, range.end);
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn draw_tile_instances(
         &self,
         pass: &mut wgpu::RenderPass<'_>,
@@ -539,9 +596,14 @@ impl Renderer {
         range: Range<u32>,
         layer_index: usize,
         target: &Target,
+        visible_runs: &[Range<u32>],
         cull_end: u32,
     ) {
-        if range.is_empty() {
+        if range.is_empty() || visible_runs.is_empty() {
+            return;
+        }
+        let run_start = visible_runs.partition_point(|r| r.end <= range.start);
+        if visible_runs.get(run_start).is_none_or(|r| r.start >= range.end) {
             return;
         }
         let cull_active = !self.uploads.occlusion.is_empty();
@@ -549,32 +611,56 @@ impl Renderer {
         let mut pipeline_bound = false;
         let mut bound_group: Option<BatchBind> = None;
         let mut vertex_bound = false;
-        let start = self.image_batches.partition_point(|(batch, _)| batch.end <= range.start);
-        for (batch, bind_kind) in self.image_batches[start..].iter().take_while(|(batch, _)| batch.start < range.end) {
-            let span = batch.start.max(range.start)..batch.end.min(range.end);
-            let mut draw_vis = |vis: Range<u32>| {
-                if !pipeline_bound {
-                    pass.set_pipeline(pipeline);
-                    pipeline_bound = true;
+        let first_start = visible_runs[run_start].start.max(range.start);
+        let mut batch_idx = self.image_batches.partition_point(|(batch, _)| batch.end <= first_start);
+        for raw_run in &visible_runs[run_start..] {
+            if raw_run.start >= range.end {
+                break;
+            }
+            let run = raw_run.start.max(range.start)..raw_run.end.min(range.end);
+            if self.image_batches.get(batch_idx).is_some_and(|(batch, _)| batch.end <= run.start) {
+                batch_idx += self.image_batches[batch_idx..].partition_point(|(batch, _)| batch.end <= run.start);
+            }
+            while batch_idx < self.image_batches.len() {
+                let (batch, bind_kind) = &self.image_batches[batch_idx];
+                if batch.start >= run.end {
+                    break;
                 }
-                if !vertex_bound {
-                    pass.set_vertex_buffer(0, self.instances.slice(..));
-                    vertex_bound = true;
+                let span = batch.start.max(run.start)..batch.end.min(run.end);
+                let mut draw_vis = |vis: Range<u32>| {
+                    if !pipeline_bound {
+                        pass.set_pipeline(pipeline);
+                        pipeline_bound = true;
+                    }
+                    if !vertex_bound {
+                        pass.set_vertex_buffer(0, self.instances.slice(..));
+                        vertex_bound = true;
+                    }
+                    if bound_group != Some(*bind_kind) {
+                        let bind = match *bind_kind {
+                            BatchBind::Image(page) => target.images.get(page).and_then(Option::as_ref).unwrap_or(&target.base),
+                            BatchBind::Glyph(page) => target.glyphs.get(page).and_then(Option::as_ref).unwrap_or(&target.base),
+                        };
+                        pass.set_bind_group(0, bind, &[]);
+                        bound_group = Some(*bind_kind);
+                    }
+                    #[cfg(test)]
+                    self.layers.tiled.drawn_instances.fetch_add(
+                        u64::from(vis.end - vis.start),
+                        std::sync::atomic::Ordering::Relaxed,
+                    );
+                    pass.draw(0..4, vis);
+                };
+                if cull_active {
+                    self.uploads.occlusion.for_each_visible(span, cull_end, draw_vis);
+                } else {
+                    draw_vis(span);
                 }
-                if bound_group != Some(*bind_kind) {
-                    let bind = match *bind_kind {
-                        BatchBind::Image(page) => target.images.get(page).and_then(Option::as_ref).unwrap_or(&target.base),
-                        BatchBind::Glyph(page) => target.glyphs.get(page).and_then(Option::as_ref).unwrap_or(&target.base),
-                    };
-                    pass.set_bind_group(0, bind, &[]);
-                    bound_group = Some(*bind_kind);
+                if batch.end <= run.end {
+                    batch_idx += 1;
+                } else {
+                    break;
                 }
-                pass.draw(0..4, vis);
-            };
-            if cull_active {
-                self.uploads.occlusion.for_each_visible(span, cull_end, draw_vis);
-            } else {
-                draw_vis(span);
             }
         }
     }

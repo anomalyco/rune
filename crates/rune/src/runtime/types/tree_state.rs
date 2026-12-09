@@ -116,6 +116,8 @@ pub(crate) struct InputIndices {
     pub(in crate::runtime) key_layers: Vec<usize>,
     /// Non-backdrop anchored overlays (`above.is_some_and(|a| !a.backdrop)`).
     pub(in crate::runtime) above_overlays: Vec<usize>,
+    /// Nodes carrying `El::span_y_of`.
+    pub(in crate::runtime) span_y_nodes: Vec<usize>,
     /// Nodes carrying an `InputSpec` (`n.input.is_some()`).
     pub(in crate::runtime) inputs: Vec<usize>,
     /// Nodes with `focus.default && handlers.on_press.is_some()`.
@@ -132,6 +134,8 @@ pub(crate) struct InputIndices {
     pub(crate) portal_roots: Vec<usize>,
     /// Whether any node registers `El::on_pointer_move`.
     pub(in crate::runtime) has_pointer_move: bool,
+    /// Whether any `anchored_backdrop` node carries an `El::anchored_in` boundary or `fit` flag.
+    pub(in crate::runtime) has_backdrop_boundary: bool,
     /// True when every node satisfies `parent.is_none_or(|p| p < idx)` (descendants have `j > i`).
     pub(in crate::runtime) preorder: bool,
 }
@@ -141,6 +145,7 @@ impl InputIndices {
         self.stamp = None;
         self.key_layers.clear();
         self.above_overlays.clear();
+        self.span_y_nodes.clear();
         self.inputs.clear();
         self.default_buttons.clear();
         self.escape_nodes.clear();
@@ -149,6 +154,7 @@ impl InputIndices {
         self.modal_nodes.clear();
         self.portal_roots.clear();
         self.has_pointer_move = false;
+        self.has_backdrop_boundary = false;
         self.preorder = true;
     }
 
@@ -171,6 +177,7 @@ impl InputIndices {
         use crate::runtime::rest::shrink_vec;
         shrink_vec(&mut self.key_layers, 16);
         shrink_vec(&mut self.above_overlays, 16);
+        shrink_vec(&mut self.span_y_nodes, 16);
         shrink_vec(&mut self.inputs, 16);
         shrink_vec(&mut self.default_buttons, 16);
         shrink_vec(&mut self.escape_nodes, 16);

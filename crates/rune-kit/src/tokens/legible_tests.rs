@@ -444,3 +444,18 @@ fn legible_text_on_empty_slice_is_noop() {
     assert_eq!(held.c.text_base, k.c.text_base);
     assert!(k.text_short_of_floor_on(&[]).is_empty());
 }
+
+#[test]
+fn legible_preserves_oklab_hue_when_lifting_saturated_colours_near_white() {
+    // Saturated blue lifted to 7.0:1 over a tinted dark surface exits the sRGB cube along a
+    // straight OKLab path to white; constant-hue chroma reduction keeps OKLab hue aligned.
+    let blue = rune::oklch(0.822, 0.1, 255.0);
+    let surface = hex("#564557").unwrap();
+    for held in [legible(blue, surface, 7.0), legible_on_all(blue, &[surface], 7.0)] {
+        assert!(contrast(held, surface) >= 7.0, "contrast {} < 7.0", contrast(held, surface));
+        let [_, a, b, _] = held.to_oklab();
+        assert!(a.hypot(b) >= 0.01, "expected chromatic lifted blue");
+        let drift_deg = angle_diff(hue_angle(blue), hue_angle(held)).to_degrees();
+        assert!(drift_deg < 0.1, "hue drifted by {drift_deg:.3} deg");
+    }
+}

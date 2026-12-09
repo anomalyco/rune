@@ -137,6 +137,8 @@ impl Renderer {
 
     pub(in crate::render) fn encode_layers_timed(&self, encoder: &mut wgpu::CommandEncoder, timestamps: Option<&wgpu::RenderPassTimestampWrites<'_>>, hook: &mut EffectBackdropHook<'_>) {
         self.layers.cache_render_pending.store(false, std::sync::atomic::Ordering::Relaxed);
+        #[cfg(test)]
+        self.layers.tiled.drawn_instances.store(0, std::sync::atomic::Ordering::Relaxed);
         self.flush_uploads(encoder);
         let mut first = true;
         for (index, l) in self.layers.plan.iter().enumerate().rev() {
@@ -161,6 +163,7 @@ impl Renderer {
                     pass.set_viewport(0.0, 0.0, tile.rect[2], tile.rect[3], 0.0, 1.0);
                     self.draw_tile_range(
                         &mut pass, self.layer_format(), l.begin + 1..l.end, index, &tile.target,
+                        &tile.visible_runs,
                         [tile.rect[0], tile.rect[1]], [tile.rect[2] as u32, tile.rect[3] as u32], None,
                     );
                 }

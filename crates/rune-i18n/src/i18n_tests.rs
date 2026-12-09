@@ -526,3 +526,278 @@ fn i18n_signed_and_decimal_plurals_select_and_format_across_locales() {
     assert_eq!(i18n.plural_format_decimal(temp, &d1_0, &[]), "ar-one:1.0");
     assert_eq!(i18n.plural_format_decimal(temp, &d1_5, &[]), "ar-other:1.5");
 }
+
+#[test]
+fn bcp47_parent_chain_resolves_multi_step_and_regional_fallbacks() {
+    // Keys (sorted): 0 = base, 1 = hk, 2 = parent, 3 = script
+    static KEYS: [&str; 4] = ["base", "hk", "parent", "script"];
+    static LOCALES: [LocaleInfo; 8] = [
+        LocaleInfo::new("en", "en", "English", false),
+        LocaleInfo::new("zh", "zh", "中文", false),
+        LocaleInfo::new("zh_hant", "ZH_hant", "繁體中文", false),
+        LocaleInfo::new("zh_hant_hk", "zh-Hant-HK", "繁體中文（香港）", false),
+        LocaleInfo::new("fr", "fr", "Français", false),
+        LocaleInfo::new("fr_ca", "fr-CA", "Français (Canada)", false),
+        LocaleInfo::new("pt", "pt", "Português", false),
+        LocaleInfo::new("pt_br", "pt-BR", "Português (Brasil)", false),
+    ];
+
+    static EN_TEXT: &str = "en-baseen-hken-parenten-script";
+    static EN_SPANS: [[u8; 8]; 4] = [span(0, 7), span(7, 5), span(12, 9), span(21, 9)];
+
+    // zh translates parent + script + hk (misses base -> en)
+    static ZH_TEXT: &str = "zh-hkzh-parentzh-script";
+    static ZH_SPANS: [[u8; 8]; 4] = [MISSING, span(0, 5), span(5, 9), span(14, 9)];
+
+    // zh-Hant overrides script + hk (inherits parent from zh, base from en)
+    static ZHT_TEXT: &str = "zht-hkzht-script";
+    static ZHT_SPANS: [[u8; 8]; 4] = [MISSING, span(0, 6), MISSING, span(6, 10)];
+
+    // zh-Hant-HK overrides hk only (inherits script from zh-Hant, parent from zh, base from en)
+    static ZHT_HK_TEXT: &str = "hk-only";
+    static ZHT_HK_SPANS: [[u8; 8]; 4] = [MISSING, span(0, 7), MISSING, MISSING];
+
+    // fr translates parent + hk (misses base -> en)
+    static FR_TEXT: &str = "fr-hkfr-parent";
+    static FR_SPANS: [[u8; 8]; 4] = [MISSING, span(0, 5), span(5, 9), MISSING];
+
+    // fr-CA overrides hk only (inherits parent from fr, base from en)
+    static FR_CA_TEXT: &str = "fr-ca-hk";
+    static FR_CA_SPANS: [[u8; 8]; 4] = [MISSING, span(0, 8), MISSING, MISSING];
+
+    // pt translates parent (misses base -> en)
+    static PT_TEXT: &str = "pt-parent";
+    static PT_SPANS: [[u8; 8]; 4] = [MISSING, MISSING, span(0, 9), MISSING];
+
+    // pt-BR overrides hk only (inherits parent from pt, base from en)
+    static PT_BR_TEXT: &str = "pt-br-hk";
+    static PT_BR_SPANS: [[u8; 8]; 4] = [MISSING, span(0, 8), MISSING, MISSING];
+
+    static MESSAGES: [Messages; 8] = [
+        Messages::new(EN_TEXT, EN_SPANS.as_flattened()),
+        Messages::new(ZH_TEXT, ZH_SPANS.as_flattened()),
+        Messages::new(ZHT_TEXT, ZHT_SPANS.as_flattened()),
+        Messages::new(ZHT_HK_TEXT, ZHT_HK_SPANS.as_flattened()),
+        Messages::new(FR_TEXT, FR_SPANS.as_flattened()),
+        Messages::new(FR_CA_TEXT, FR_CA_SPANS.as_flattened()),
+        Messages::new(PT_TEXT, PT_SPANS.as_flattened()),
+        Messages::new(PT_BR_TEXT, PT_BR_SPANS.as_flattened()),
+    ];
+    static CATALOG: Catalog = Catalog::new(&KEYS, &[], &[], &LOCALES, &MESSAGES);
+
+    let base = Key::named(&KEYS, "base");
+    let hk = Key::named(&KEYS, "hk");
+    let parent = Key::named(&KEYS, "parent");
+    let script = Key::named(&KEYS, "script");
+    let i18n = I18n::new(&CATALOG);
+
+    // 4-step chain: zh-Hant-HK -> zh-Hant -> zh -> en
+    assert!(i18n.set_locale(3));
+    assert_eq!(i18n.text(hk), "hk-only");
+    assert_eq!(i18n.text(script), "zht-script");
+    assert_eq!(i18n.text(parent), "zh-parent");
+    assert_eq!(i18n.text(base), "en-base");
+
+    // fr-CA -> fr -> en
+    assert!(i18n.set_locale(5));
+    assert_eq!(i18n.text(hk), "fr-ca-hk");
+    assert_eq!(i18n.text(parent), "fr-parent");
+    assert_eq!(i18n.text(base), "en-base");
+
+    // pt-BR -> pt -> en
+    assert!(i18n.set_locale(7));
+    assert_eq!(i18n.text(hk), "pt-br-hk");
+    assert_eq!(i18n.text(parent), "pt-parent");
+    assert_eq!(i18n.text(base), "en-base");
+
+    // Out-of-bounds locale index falls back cleanly to source 0.
+    assert_eq!(i18n.text_in(99, base), "en-base");
+}
+
+#[test]
+fn bcp47_parent_chain_plurals_preserve_local_other_before_parent_category() {
+    // Keys (sorted): 0 = files.many, 1 = files.one, 2 = files.other
+    static KEYS: [&str; 3] = ["files.many", "files.one", "files.other"];
+    static PLURALS: [&str; 1] = ["files"];
+    // [Zero, One, Two, Few, Many, Other]
+    static FORMS: [[u32; 6]; 1] = [[u32::MAX, 1, u32::MAX, u32::MAX, 0, 2]];
+    static LOCALES: [LocaleInfo; 6] = [
+        LocaleInfo::new("en", "en", "English", false),
+        LocaleInfo::new("fr", "fr", "Français", false),
+        LocaleInfo::new("fr_ca_other", "fr-CA", "Français (Canada, other only)", false),
+        LocaleInfo::new("fr_ca_many", "fr-CA", "Français (Canada, many only)", false),
+        LocaleInfo::new("fr_ca_empty", "fr-CA", "Français (Canada, empty)", false),
+        LocaleInfo::new("pt_br_empty", "pt-BR", "Português (Brasil, no pt parent)", false),
+    ];
+
+    static EN_TEXT: &str = "1 file{{count}} files";
+    static EN_SPANS: [[u8; 8]; 3] = [MISSING, span(0, 6), span(6, 15)];
+
+    // fr defines one + many + other
+    static FR_TEXT: &str = "fr-manyfr-onefr-other";
+    static FR_SPANS: [[u8; 8]; 3] = [span(0, 7), span(7, 6), span(13, 8)];
+
+    // fr_ca_other defines ONLY other (omits one and many): (fr-CA, Other) must beat (fr, One)/(fr, Many)
+    static FR_CA_OTHER_TEXT: &str = "fr-ca-other";
+    static FR_CA_OTHER_SPANS: [[u8; 8]; 3] = [MISSING, MISSING, span(0, 11)];
+
+    // fr_ca_many defines ONLY many (omits one and other): Many -> fr-CA; One -> fr-one; Few -> fr-other
+    static FR_CA_MANY_TEXT: &str = "fr-ca-many";
+    static FR_CA_MANY_SPANS: [[u8; 8]; 3] = [span(0, 10), MISSING, MISSING];
+
+    static EMPTY_SPANS: [[u8; 8]; 3] = [MISSING, MISSING, MISSING];
+
+    static MESSAGES: [Messages; 6] = [
+        Messages::new(EN_TEXT, EN_SPANS.as_flattened()),
+        Messages::new(FR_TEXT, FR_SPANS.as_flattened()),
+        Messages::new(FR_CA_OTHER_TEXT, FR_CA_OTHER_SPANS.as_flattened()),
+        Messages::new(FR_CA_MANY_TEXT, FR_CA_MANY_SPANS.as_flattened()),
+        Messages::new("", EMPTY_SPANS.as_flattened()),
+        Messages::new("", EMPTY_SPANS.as_flattened()),
+    ];
+    static CATALOG: Catalog = Catalog::new(&KEYS, &PLURALS, &FORMS, &LOCALES, &MESSAGES);
+    let files = PluralKey::named(&PLURALS, "files");
+    let i18n = I18n::new(&CATALOG);
+
+    // fr_ca_other: (fr-CA, Other) beats (fr, One) and (fr, Many)
+    assert!(i18n.set_locale(2));
+    assert_eq!(i18n.plural_form(files, PluralCategory::One), "fr-ca-other");
+    assert_eq!(i18n.plural_form(files, PluralCategory::Many), "fr-ca-other");
+    assert_eq!(i18n.plural_form(files, PluralCategory::Other), "fr-ca-other");
+
+    // fr_ca_many: Many -> fr-CA; One -> fr-one; Few/Other -> fr-other
+    assert!(i18n.set_locale(3));
+    assert_eq!(i18n.plural_form(files, PluralCategory::Many), "fr-ca-many");
+    assert_eq!(i18n.plural_form(files, PluralCategory::One), "fr-one");
+    assert_eq!(i18n.plural_form(files, PluralCategory::Few), "fr-other");
+    assert_eq!(i18n.plural_form(files, PluralCategory::Other), "fr-other");
+
+    // fr_ca_empty: inherits every form from fr before en
+    assert!(i18n.set_locale(4));
+    assert_eq!(i18n.plural_form(files, PluralCategory::One), "fr-one");
+    assert_eq!(i18n.plural_form(files, PluralCategory::Many), "fr-many");
+    assert_eq!(i18n.plural_form(files, PluralCategory::Few), "fr-other");
+    assert_eq!(i18n.plural(files, 1), "fr-one");
+    assert_eq!(i18n.plural(files, 1_000_000), "fr-many");
+    assert_eq!(i18n.plural(files, 5), "fr-other");
+
+    // pt_br_empty (no pt parent in catalog): falls back to en
+    assert!(i18n.set_locale(5));
+    assert_eq!(i18n.plural_form(files, PluralCategory::One), "1 file");
+    assert_eq!(i18n.plural_form(files, PluralCategory::Other), "{{count}} files");
+}
+
+#[test]
+fn rtl_load_json_inherits_rtl_parent_without_isolation_and_isolates_ltr_fallback() {
+    // Keys (sorted):
+    // 0 = docs.one, 1 = docs.other, 2 = farewell, 3 = files.one, 4 = files.other, 5 = greeting, 6 = local
+    static KEYS: [&str; 7] = [
+        "docs.one",
+        "docs.other",
+        "farewell",
+        "files.one",
+        "files.other",
+        "greeting",
+        "local",
+    ];
+    static PLURALS: [&str; 2] = ["docs", "files"];
+    // [Zero, One, Two, Few, Many, Other]
+    static FORMS: [[u32; 6]; 2] = [
+        [u32::MAX, 0, u32::MAX, u32::MAX, u32::MAX, 1],
+        [u32::MAX, 3, u32::MAX, u32::MAX, u32::MAX, 4],
+    ];
+    static LOCALES: [LocaleInfo; 6] = [
+        LocaleInfo::new("en", "en", "English", false),
+        LocaleInfo::new("ar", "ar", "العربية", true),
+        LocaleInfo::new("ar_eg", "ar-EG", "العربية (مصر)", true),
+        LocaleInfo::new("pa", "pa", "ਪੰਜਾਬੀ", false),
+        LocaleInfo::new("pa_arab", "pa-Arab", "پنجابی", true),
+        LocaleInfo::new("pa_arab_pk", "pa-Arab-PK", "پنجابی (پاکستان)", true),
+    ];
+
+    static EN_TEXT: &str = "1 doc{{count}} docsGoodbye1 file{{count}} filesHelloLocal";
+    static EN_SPANS: [[u8; 8]; 7] = [
+        span(0, 5),   // docs.one = "1 doc"
+        span(5, 14),  // docs.other = "{{count}} docs"
+        span(19, 7),  // farewell = "Goodbye"
+        span(26, 6),  // files.one = "1 file"
+        span(32, 15), // files.other = "{{count}} files"
+        span(47, 5),  // greeting = "Hello"
+        span(52, 5),  // local = "Local"
+    ];
+    static MESSAGES: [Messages; 6] = [
+        Messages::new(EN_TEXT, EN_SPANS.as_flattened()),
+        Messages::later(),
+        Messages::later(),
+        Messages::later(),
+        Messages::later(),
+        Messages::later(),
+    ];
+    static CATALOG: Catalog = Catalog::new(&KEYS, &PLURALS, &FORMS, &LOCALES, &MESSAGES);
+
+    // ar defines greeting, files.other (omits files.one), docs.one (omits docs.other), omits farewell
+    CATALOG
+        .load_json(1, r#"{"greeting": "مرحبا", "files.other": "ملفات", "docs.one": "مستند واحد"}"#)
+        .expect("load ar");
+    // ar-EG overrides local only; inherits greeting/files/docs from ar and farewell from en
+    CATALOG.load_json(2, r#"{"local": "محلي"}"#).expect("load ar-EG");
+
+    // Mixed-direction chain: pa (LTR) defines greeting, pa-Arab (RTL) defines local only,
+    // pa-Arab-PK (RTL) defines nothing.
+    CATALOG.load_json(3, r#"{"greeting": "pa-hello", "files.other": "pa-files"}"#).expect("load pa");
+    CATALOG.load_json(4, r#"{"local": "pa-arab-local"}"#).expect("load pa-Arab");
+    CATALOG.load_json(5, r#"{}"#).expect("load pa-Arab-PK");
+
+    let greeting = Key::named(&KEYS, "greeting");
+    let farewell = Key::named(&KEYS, "farewell");
+    let local = Key::named(&KEYS, "local");
+    let files = PluralKey::named(&PLURALS, "files");
+    let docs = PluralKey::named(&PLURALS, "docs");
+    let i18n = I18n::new(&CATALOG);
+
+    // ar-EG (RTL -> RTL parent ar): NO spurious LRI/PDI wrapping for ar-provided keys!
+    assert!(i18n.set_locale(2));
+    assert_eq!(i18n.text(local), "محلي");
+    assert_eq!(i18n.text(greeting), "مرحبا");
+    // Missing from both ar-EG and ar -> falls back to LTR source en WITH LRI/PDI wrapping.
+    assert_eq!(i18n.text(farewell), "\u{2066}Goodbye\u{2069}");
+    // Plurals: ar defines files.other (omits files.one) -> ar-EG inherits "ملفات" cleanly.
+    assert_eq!(i18n.plural_form(files, PluralCategory::One), "ملفات");
+    assert_eq!(i18n.plural_form(files, PluralCategory::Other), "ملفات");
+    // Plurals: ar defines docs.one (omits docs.other) -> One inherits "مستند واحد", Other isolates en.
+    assert_eq!(i18n.plural_form(docs, PluralCategory::One), "مستند واحد");
+    assert_eq!(i18n.plural_form(docs, PluralCategory::Other), "\u{2066}{{count}} docs\u{2069}");
+    assert_eq!(i18n.plural_form(docs, PluralCategory::Few), "\u{2066}{{count}} docs\u{2069}");
+
+    // Mixed-direction chain: pa-Arab-PK (RTL) -> pa-Arab (RTL) -> pa (LTR) -> en (LTR)
+    assert!(i18n.set_locale(5));
+    // Inherited from RTL parent pa-Arab: NO LRI/PDI
+    assert_eq!(i18n.text(local), "pa-arab-local");
+    // Inherited from LTR parent pa: LRI/PDI around pa's text (NOT en's!)
+    assert_eq!(i18n.text(greeting), "\u{2066}pa-hello\u{2069}");
+    assert_eq!(i18n.plural_form(files, PluralCategory::One), "\u{2066}pa-files\u{2069}");
+    assert_eq!(i18n.plural_form(files, PluralCategory::Other), "\u{2066}pa-files\u{2069}");
+    // Missing from pa-Arab-PK, pa-Arab, and pa -> isolates LTR source en
+    assert_eq!(i18n.text(farewell), "\u{2066}Goodbye\u{2069}");
+}
+
+#[test]
+fn rtl_source_locale_never_injects_ltr_isolation_into_rtl_child() {
+    static KEYS: [&str; 2] = ["greeting", "local"];
+    static LOCALES: [LocaleInfo; 2] = [
+        LocaleInfo::new("ar", "ar", "العربية", true),
+        LocaleInfo::new("ar_eg", "ar-EG", "العربية (مصر)", true),
+    ];
+    static AR_TEXT: &str = "مرحباأساسي";
+    static AR_SPANS: [[u8; 8]; 2] = [span(0, "مرحبا".len() as u32), span("مرحبا".len() as u32, "أساسي".len() as u32)];
+    static MESSAGES: [Messages; 2] = [Messages::new(AR_TEXT, AR_SPANS.as_flattened()), Messages::later()];
+    static CATALOG: Catalog = Catalog::new(&KEYS, &[], &[], &LOCALES, &MESSAGES);
+
+    CATALOG.load_json(1, r#"{"local": "مصري"}"#).expect("load ar-EG");
+    let greeting = Key::named(&KEYS, "greeting");
+    let local = Key::named(&KEYS, "local");
+    let i18n = I18n::new(&CATALOG);
+    assert!(i18n.set_locale(1));
+    assert_eq!(i18n.text(local), "مصري");
+    assert_eq!(i18n.text(greeting), "مرحبا");
+}

@@ -557,29 +557,6 @@ impl Atlas {
         self.sync_gauge();
     }
 
-    /// Frees every glyph and icon mask page, placement map, fill queue and outline record,
-    /// leaving one empty page with a fresh generation. Keeps outline config and smoothing flags.
-    pub(crate) fn release_masks(&mut self) {
-        self.data = Vec::new();
-        self.dirty = None;
-        self.dirty_rect = None;
-        self.resident_caches = HashMap::new();
-        self.resident_cache_tiles = HashMap::new();
-        self.pages = Vec::new();
-        self.clock += 1;
-        self.resets += 1;
-        self.shelf.reset(self.clock);
-        self.backing = AtlasBacking::Cpu;
-        self.sparse.clear_and_free();
-        self.page0_gen = self.alloc_page_gen();
-        self.map = GlyphMap::default();
-        self.outline_fills = false;
-        self.fills = Vec::new();
-        self.icons = HashMap::new();
-        self.sync_gauge();
-        self.outlines.release();
-    }
-
     pub(super) fn page_gen(&self, page: u16) -> u64 {
         if page == 0 {
             self.page0_gen

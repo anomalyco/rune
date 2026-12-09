@@ -374,14 +374,15 @@ fn compute_intersection_math_and_threshold_buckets() {
     let inset = compute_intersection([140.0, 120.0, 150.0, 50.0], root, [-20.0, -10.0, -30.0, -40.0], None, true);
     assert_eq!((inset.root_rect, inset.is_intersecting, inset.intersection_ratio), ([140.0, 120.0, 150.0, 50.0], true, 1.0));
 
-    // Collapsing negative margin, missing root, opacity == 0, zero-sized target/root.
+    // Collapsing negative margin, missing root, opacity == 0, zero-area sentinel, zero-sized root.
     let collapsed = compute_intersection([120.0, 120.0, 40.0, 40.0], root, [-60.0, 0.0, -60.0, 0.0], None, true);
     assert_eq!((collapsed.is_intersecting, collapsed.intersection_ratio, collapsed.root_rect), (false, 0.0, [0.0; 4]));
     let missing = compute_intersection([120.0, 120.0, 40.0, 40.0], None, [0.0; 4], None, true);
     assert_eq!((missing.is_intersecting, missing.root_rect), (false, [0.0; 4]));
     let hidden = compute_intersection([120.0, 120.0, 40.0, 40.0], root, [0.0; 4], None, false);
     assert_eq!((hidden.is_intersecting, hidden.intersection_ratio, hidden.intersection_rect, hidden.root_rect), (false, 0.0, [0.0; 4], [100.0, 100.0, 200.0, 100.0]));
-    assert!(!compute_intersection([120.0, 120.0, 0.0, 40.0], root, [0.0; 4], None, true).is_intersecting);
+    let v_sentinel = compute_intersection([120.0, 120.0, 0.0, 40.0], root, [0.0; 4], None, true);
+    assert_eq!((v_sentinel.is_intersecting, v_sentinel.intersection_ratio, v_sentinel.intersection_rect), (true, 1.0, [120.0, 120.0, 0.0, 40.0]));
     assert!(!compute_intersection([120.0, 120.0, 40.0, 40.0], Some([0.0, 0.0, 200.0, 0.0]), [20.0; 4], None, true).is_intersecting);
 
     // Target taller than root reports true fraction of target area.
@@ -767,4 +768,158 @@ fn on_intersection_any_live_only_skips_view_rebuild() {
     rt.frame(1.0 / 60.0);
     assert_eq!(ratio.get(), 1.0);
     assert_eq!(rt.state.builds.get(), after_first, "live_only intersection must not rebuild view");
+}
+
+#[test]
+fn compute_intersection_zero_area_sentinels_and_invalid_inputs() {
+    let root = Some([100.0, 100.0, 200.0, 100.0]); // x: 100..300, y: 100..200
+
+    // Horizontal line sentinel (h == 0): inside, top/bottom edges, partial X overlap.
+    let h_in = compute_intersection([100.0, 150.0, 200.0, 0.0], root, [0.0; 4], None, true);
+    assert_eq!((h_in.is_intersecting, h_in.intersection_ratio, h_in.intersection_rect), (true, 1.0, [100.0, 150.0, 200.0, 0.0]));
+    let h_top = compute_intersection([100.0, 100.0, 200.0, 0.0], root, [0.0; 4], None, true);
+    assert_eq!((h_top.is_intersecting, h_top.intersection_ratio, h_top.intersection_rect), (true, 1.0, [100.0, 100.0, 200.0, 0.0]));
+    let h_bot = compute_intersection([100.0, 200.0, 200.0, 0.0], root, [0.0; 4], None, true);
+    assert_eq!((h_bot.is_intersecting, h_bot.intersection_ratio, h_bot.intersection_rect), (true, 1.0, [100.0, 200.0, 200.0, 0.0]));
+    let h_part = compute_intersection([50.0, 150.0, 100.0, 0.0], root, [0.0; 4], None, true);
+    assert_eq!((h_part.is_intersecting, h_part.intersection_ratio, h_part.intersection_rect), (true, 1.0, [100.0, 150.0, 50.0, 0.0]));
+    // Outside vertically or edge-touching on its positive X extent -> non-intersecting.
+    assert!(!compute_intersection([100.0, 99.0, 200.0, 0.0], root, [0.0; 4], None, true).is_intersecting);
+    assert!(!compute_intersection([100.0, 201.0, 200.0, 0.0], root, [0.0; 4], None, true).is_intersecting);
+    assert!(!compute_intersection([0.0, 150.0, 100.0, 0.0], root, [0.0; 4], None, true).is_intersecting);
+
+    // Vertical line sentinel (w == 0): left/right edges inside, outside horizontally, edge-touching on positive Y.
+    let v_edge = compute_intersection([300.0, 120.0, 0.0, 40.0], root, [0.0; 4], None, true);
+    assert_eq!((v_edge.is_intersecting, v_edge.intersection_ratio, v_edge.intersection_rect), (true, 1.0, [300.0, 120.0, 0.0, 40.0]));
+    assert!(!compute_intersection([99.0, 120.0, 0.0, 40.0], root, [0.0; 4], None, true).is_intersecting);
+    assert!(!compute_intersection([301.0, 120.0, 0.0, 40.0], root, [0.0; 4], None, true).is_intersecting);
+    assert!(!compute_intersection([120.0, 200.0, 0.0, 40.0], root, [0.0; 4], None, true).is_intersecting);
+
+    // 0x0 point sentinel: inside, on corner, outside.
+    let pt = compute_intersection([150.0, 150.0, 0.0, 0.0], root, [0.0; 4], None, true);
+    assert_eq!((pt.is_intersecting, pt.intersection_ratio, pt.intersection_rect), (true, 1.0, [150.0, 150.0, 0.0, 0.0]));
+    let pt_corner = compute_intersection([100.0, 200.0, 0.0, 0.0], root, [0.0; 4], None, true);
+    assert_eq!((pt_corner.is_intersecting, pt_corner.intersection_ratio, pt_corner.intersection_rect), (true, 1.0, [100.0, 200.0, 0.0, 0.0]));
+    assert!(!compute_intersection([301.0, 150.0, 0.0, 0.0], root, [0.0; 4], None, true).is_intersecting);
+
+    // Clipping, collapsed clip, opacity == 0, zero-sized root, negative/NaN/infinite targets stay rejected.
+    assert!(!compute_intersection([100.0, 150.0, 200.0, 0.0], root, [0.0; 4], Some([100.0, 100.0, 300.0, 140.0]), true).is_intersecting);
+    assert!(!compute_intersection([100.0, 150.0, 200.0, 0.0], root, [0.0; 4], Some([100.0, 150.0, 300.0, 150.0]), true).is_intersecting);
+    assert!(!compute_intersection([100.0, 150.0, 200.0, 0.0], root, [0.0; 4], Some([f32::NAN, 100.0, 300.0, 200.0]), true).is_intersecting);
+    assert!(!compute_intersection([100.0, 150.0, 200.0, 0.0], root, [0.0; 4], None, false).is_intersecting);
+    assert!(!compute_intersection([150.0, 150.0, 0.0, 0.0], Some([100.0, 100.0, 200.0, 0.0]), [0.0; 4], None, true).is_intersecting);
+    for bad in [
+        [120.0, 120.0, -1.0, 40.0],
+        [120.0, 120.0, 40.0, -0.5],
+        [120.0, 120.0, f32::NAN, 40.0],
+        [120.0, 120.0, 40.0, f32::NAN],
+        [f32::NAN, 120.0, 0.0, 0.0],
+        [120.0, f32::INFINITY, 0.0, 0.0],
+        [120.0, 120.0, f32::INFINITY, 0.0],
+        [120.0, 120.0, 0.0, f32::NEG_INFINITY],
+    ] {
+        let out = compute_intersection(bad, root, [0.0; 4], None, true);
+        assert_eq!((out.is_intersecting, out.intersection_ratio), (false, 0.0), "bad target {bad:?}");
+    }
+}
+
+#[test]
+fn intersection_zero_area_sentinels_scroll_clip_and_hidden() {
+    #[derive(Default)]
+    struct State {
+        opacity: f32,
+        show_anchor: bool,
+        end_log: Vec<crate::IntersectionEntry>,
+        pt_log: Vec<crate::IntersectionEntry>,
+        vert_log: Vec<crate::IntersectionEntry>,
+        clipped_log: Vec<crate::IntersectionEntry>,
+        hidden_log: Vec<(bool, f32)>,
+        anchored_log: Vec<(bool, f32)>,
+    }
+
+    fn view(s: &State, _: &mut Cx<State>) -> El {
+        let v_spec = crate::IntersectionSpec::new().root("v_scroll");
+        let h_spec = crate::IntersectionSpec::new().root("h_scroll");
+        let mut root = crate::col().size(400.0, 400.0).instant_changes()
+            // Infinite-scroll bottom h(0) sentinel + 0x0 point sentinel at the end of v_scroll.
+            .child(
+                crate::col().key("v_scroll").size(200.0, 120.0).scroll(crate::ScrollSpec { stick_bottom: false })
+                    .child(crate::el().size(200.0, 200.0))
+                    .child(crate::el().key("end_sentinel").w_full().h(0.0)
+                        .on_intersection(v_spec.clone(), |st: &mut State, e, _| st.end_log.push(e)))
+                    .child(crate::el().key("pt_sentinel").size(0.0, 0.0)
+                        .on_intersection(v_spec, |st: &mut State, e, _| st.pt_log.push(e))),
+            )
+            // Horizontal scroller with vertical w(0).h_full() sentinel.
+            .child(
+                crate::row().key("h_scroll").size(200.0, 120.0).scroll_x()
+                    .child(crate::el().size(240.0, 120.0))
+                    .child(crate::el().key("vert_sentinel").w(0.0).h_full()
+                        .on_intersection(h_spec, |st: &mut State, e, _| st.vert_log.push(e)))
+                    .child(crate::el().size(240.0, 120.0)),
+            )
+            // Zero-area sentinel clipped outside an ancestor clipper stays silent.
+            .child(
+                crate::el().key("clipper").size(200.0, 40.0).clip_soft(0.0).child(
+                    crate::el().key("outside_clip").w_full().h(0.0).absolute(0.0, 80.0)
+                        .on_intersection(crate::IntersectionSpec::new(), |st: &mut State, e, _| st.clipped_log.push(e)),
+                ),
+            )
+            // Zero-area sentinel gated by effective opacity.
+            .child(
+                crate::el().key("hidden_sentinel").w_full().h(0.0).opacity(s.opacity)
+                    .on_intersection(crate::IntersectionSpec::new(), |st: &mut State, e, _| {
+                        st.hidden_log.push((e.is_intersecting, e.intersection_ratio));
+                    }),
+            );
+        if s.show_anchor {
+            root = root.child(crate::el().key("anchor_target").size(60.0, 20.0));
+        }
+        root.child(
+            crate::el().key("anchored_sentinel").size(0.0, 0.0).above("anchor_target", 4.0)
+                .on_intersection(crate::IntersectionSpec::new(), |st: &mut State, e, _| {
+                    st.anchored_log.push((e.is_intersecting, e.intersection_ratio));
+                }),
+        )
+    }
+
+    let mut rt = Runtime::new(State { show_anchor: true, ..State::default() }, view, (400.0, 400.0), Env::new(true, 1.0));
+    let tick = |rt: &mut Runtime<State>| { rt.frame(1.0 / 60.0); rt.frame(1.0 / 60.0); };
+    rt.frame(0.0);
+    rt.frame(1.0 / 60.0);
+
+    assert!(rt.state.end_log.is_empty() && rt.state.pt_log.is_empty(), "sentinels start below scrollport");
+    assert!(rt.state.vert_log.is_empty() && rt.state.clipped_log.is_empty() && rt.state.hidden_log.is_empty());
+    assert_eq!(rt.state.anchored_log, [(true, 1.0)], "resolved anchored 0x0 sentinel intersects");
+
+    // Vertical infinite-scroll bottom sentinel: 1pt short stays silent, exact max scroll (80pt) fires.
+    rt.update(|_, tx| tx.scroll_to_y("v_scroll", 79.0)); tick(&mut rt);
+    assert!(rt.state.end_log.is_empty() && rt.state.pt_log.is_empty());
+
+    rt.update(|_, tx| tx.scroll_to_y("v_scroll", 80.0)); tick(&mut rt);
+    assert_eq!(rt.state.end_log.len(), 1);
+    assert_eq!((rt.state.end_log[0].is_intersecting, rt.state.end_log[0].intersection_ratio, rt.state.end_log[0].intersection_rect), (true, 1.0, [0.0, 120.0, 200.0, 0.0]));
+    assert_eq!(rt.state.pt_log.len(), 1);
+    assert_eq!((rt.state.pt_log[0].is_intersecting, rt.state.pt_log[0].intersection_ratio, rt.state.pt_log[0].intersection_rect), (true, 1.0, [0.0, 120.0, 0.0, 0.0]));
+
+    rt.update(|_, tx| tx.scroll_to_y("v_scroll", 40.0)); tick(&mut rt);
+    assert_eq!((rt.state.end_log.len(), rt.state.end_log[1].is_intersecting, rt.state.end_log[1].intersection_ratio), (2, false, 0.0));
+    assert_eq!((rt.state.pt_log.len(), rt.state.pt_log[1].is_intersecting, rt.state.pt_log[1].intersection_ratio), (2, false, 0.0));
+
+    // Horizontal vertical-line sentinel scrolled into view, across viewport, and out left edge.
+    rt.update(|_, tx| tx.scroll_to_x("h_scroll", 40.0)); tick(&mut rt);
+    assert_eq!((rt.state.vert_log.len(), rt.state.vert_log[0].is_intersecting, rt.state.vert_log[0].intersection_ratio, rt.state.vert_log[0].intersection_rect), (1, true, 1.0, [200.0, 120.0, 0.0, 120.0]));
+    rt.update(|_, tx| tx.scroll_to_x("h_scroll", 140.0)); tick(&mut rt);
+    assert_eq!(rt.state.vert_log.len(), 1, "staying inside horizontal scrollport must not duplicate");
+    rt.update(|_, tx| tx.scroll_to_x("h_scroll", 250.0)); tick(&mut rt);
+    assert_eq!((rt.state.vert_log.len(), rt.state.vert_log[1].is_intersecting, rt.state.vert_log[1].intersection_ratio), (2, false, 0.0));
+
+    // Revealing/hiding opacity-gated sentinel and suppressing anchor-hidden 0x0 sentinel.
+    rt.update(|st, _| st.opacity = 1.0); tick(&mut rt);
+    rt.update(|st, _| st.opacity = 0.0); tick(&mut rt);
+    assert_eq!(rt.state.hidden_log, [(true, 1.0), (false, 0.0)]);
+
+    rt.update(|st, _| st.show_anchor = false); tick(&mut rt);
+    assert_eq!(rt.state.anchored_log, [(true, 1.0), (false, 0.0)]);
+    assert!(rt.state.clipped_log.is_empty());
 }
