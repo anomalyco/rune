@@ -13,6 +13,9 @@ mod dmabuf_barrier_tests;
 mod dmabuf_format;
 #[cfg(test)]
 mod dmabuf_format_tests;
+mod gpu_frame;
+#[cfg(test)]
+mod gpu_frame_tests;
 #[cfg(test)]
 #[path = "tests.rs"]
 mod gpu_tests;
@@ -34,7 +37,6 @@ pub mod macos;
 #[cfg(target_os = "windows")]
 mod dxbc;
 mod pipeline;
-#[cfg(any(target_os = "macos", test))]
 mod release;
 #[cfg(test)]
 mod release_tests;
@@ -42,6 +44,7 @@ mod release_tests;
 mod transfer_tests;
 #[cfg(target_os = "windows")]
 pub mod windows;
+pub use gpu_frame::{GpuFrame, GpuFrameContract, GpuFrameHandle};
 pub use hdr::{
     DEFAULT_HDR_PEAK_NITS, PQ_PEAK_NITS, SDR_REFERENCE_WHITE_NITS, hlg_to_linear_edr_rgb, pq_eotf,
     pq_inv_eotf, tone_map_bt2390,
