@@ -435,11 +435,24 @@ fn fs(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
 @group(0) @binding(0) var src: texture_2d<f32>;
 @group(0) @binding(1) var ssamp: sampler;
 
+struct DownV {
+    @builtin(position) pos: vec4<f32>,
+    @location(0) uv: vec2<f32>,
+};
+
+@vertex
+fn vs_down(@builtin(vertex_index) vi: u32) -> DownV {
+    let p = vec2<f32>(f32((vi << 1u) & 2u), f32(vi & 2u));
+    var o: DownV;
+    o.pos = vec4<f32>(p * 2.0 - 1.0, 0.0, 1.0);
+    o.uv = vec2<f32>(p.x, 1.0 - p.y);
+    return o;
+}
+
 @fragment
-fn fs_down(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
-    let sz = vec2<f32>(textureDimensions(src, 0));
-    let uv = pos.xy * 2.0 / sz;
-    let t = 1.0 / sz;
+fn fs_down(in: DownV) -> @location(0) vec4<f32> {
+    let t = 1.0 / vec2<f32>(textureDimensions(src, 0));
+    let uv = in.uv;
     let a = textureSampleLevel(src, ssamp, uv + t * vec2<f32>(-2.0, -2.0), 0.0).rgb;
     let b = textureSampleLevel(src, ssamp, uv + t * vec2<f32>(0.0, -2.0), 0.0).rgb;
     let c = textureSampleLevel(src, ssamp, uv + t * vec2<f32>(2.0, -2.0), 0.0).rgb;
