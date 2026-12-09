@@ -34,6 +34,7 @@ mod multi_caret;
 mod pills;
 mod replace;
 mod rules;
+mod secret;
 mod secure;
 mod typing;
 
@@ -111,6 +112,9 @@ pub use replace::next_char;
 pub use replace::prev_backspace;
 #[doc(hidden)]
 pub use replace::prev_char;
+pub use secret::SecretInput;
+pub use secret::SecretString;
+pub use secret::SecretVisibility;
 #[doc(hidden)]
 pub use secure::MULTILINE_SECURE_MASK;
 #[doc(hidden)]

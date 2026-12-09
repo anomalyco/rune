@@ -38,6 +38,10 @@
 //! two commits drew, and others up to a memory budget), so rebuilding a view highlights nothing.
 
 mod paths;
+#[cfg(feature = "syntax")]
+mod session;
+#[cfg(all(test, feature = "syntax"))]
+mod session_tests;
 mod theme;
 
 use std::any::TypeId;
@@ -57,6 +61,14 @@ use rune_highlights::{Lang, Stream, Token};
 use crate::budget::Budget;
 
 pub use paths::lang_for_path;
+#[cfg(feature = "syntax")]
+pub use rune_highlights::{
+    EditError, EditReport, HighlightSession, LEXER_DIGEST, LineBytePos, LineChange, LineEnding,
+    LineStatus, LineTokens, SessionConfig, SessionEdit, SessionPhase, SessionStamp, StepBudget,
+    StepResult, Utf16Pos,
+};
+#[cfg(feature = "syntax")]
+pub use session::{LineHighlights, SyntaxSession, SyntaxSessionPool};
 pub use theme::SyntaxTheme;
 
 /// A kind of token in code, each with its own colour in a [`SyntaxTheme`].
