@@ -568,6 +568,8 @@ impl OverlayCore {
             hidden_drawable: crate::window::HiddenDrawable::Full,
             #[cfg(all(target_os = "windows", feature = "windows-system-material"))]
             materials: crate::system_material::windows::Materials::new(),
+            #[cfg(target_os = "windows")]
+            native_views: crate::native_view::windows::NativeViews::default(),
             #[cfg(all(target_os = "windows", feature = "windows-system-material"))]
             handover,
             // A new swap chain holds none of ours, and its waitable object is its own.

@@ -160,7 +160,7 @@ impl Host {
         if self.drops_promoted_touch(&event) { return; }
         if self.dispatch_window_event_hook(event_loop, &event) { return; }
         if matches!(event, WindowEvent::MouseInput { state: ElementState::Pressed, .. }) {
-            #[cfg(target_os = "macos")]
+            #[cfg(any(target_os = "macos", target_os = "windows"))]
             {
                 let _ = self.drain_native_view_focus();
                 if let Some(l) = &self.win

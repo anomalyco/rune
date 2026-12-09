@@ -71,7 +71,7 @@ impl Host {
             WakeEvent::App(_) => {
                 self.app_woken.clear();
                 super::super::render::poll_subtree_captures(self);
-                #[cfg(target_os = "macos")]
+                #[cfg(any(target_os = "macos", target_os = "windows"))]
                 if self.drain_native_view_focus() {
                     self.reset_frame_hold();
                     if let Some(w) = self.win.as_mut() {
@@ -196,9 +196,9 @@ impl Host {
     }
 
     /// Drains inbound focus events (`Entered`, `Refused`, `ClickedIn`, `TabbedOut`) emitted by
-    /// hosted macOS `El::native_view` containers, applies them to `RuntimeCore`, and immediately
+    /// hosted `El::native_view` containers, applies them to `RuntimeCore`, and immediately
     /// schedules any resulting deferred `Enter` / `Reclaim` responder command.
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
     pub(super) fn drain_native_view_focus(&mut self) -> bool {
         let events = self
             .win

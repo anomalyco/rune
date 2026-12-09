@@ -1,0 +1,317 @@
+//! Pure-Rust physical-pixel layout, clipping, rounded-region clamping, visibility transitions,
+//! and Win32 Z-order planning for hosted Windows (`HWND`) [`NativeView`](super::super::NativeView)
+//! containers.
+//!
+//! Kept platform-independent so every calculation and state transition runs under deterministic
+//! unit tests on all targets.
+
+#![cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
+
+use super::super::focus::FocusDir;
+use super::super::{NativeViewDraw, NativeViewId, dedup_last_indices};
+
+/// Safe coordinate clamp in physical pixels (`±1,000,000 px`), well above any virtual desktop
+/// while preventing `f32 -> i32` saturation or subtraction overflow in Win32 `RECT` arithmetic.
+const MAX_COORD_PX: f32 = 1_000_000.0;
+
+/// Integer physical-pixel rectangle `(x, y, w, h)` in Win32 client coordinates.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct PhysicalRect {
+    pub(crate) x: i32,
+    pub(crate) y: i32,
+    pub(crate) w: i32,
+    pub(crate) h: i32,
+}
+
+impl PhysicalRect {
+    #[inline]
+    pub(crate) const fn new(x: i32, y: i32, w: i32, h: i32) -> Self {
+        Self { x, y, w, h }
+    }
+
+    /// Whether either dimension collapsed to zero or negative pixels.
+    #[inline]
+    pub(crate) const fn is_empty(self) -> bool {
+        self.w <= 0 || self.h <= 0
+    }
+}
+
+/// Parameters for Win32 `CreateRoundRectRgn(0, 0, right, bottom, ellipse, ellipse)`.
+///
+/// GDI's `CreateRoundRectRgn` excludes its bottom and right border pixels, so `right` and `bottom`
+/// carry `width + 1` and `height + 1` (saturating), and `ellipse` is the clamped corner diameter
+/// (`2 * radius`) in physical pixels.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct RoundRegionSpec {
+    pub(crate) right: i32,
+    pub(crate) bottom: i32,
+    pub(crate) ellipse: i32,
+}
+
+#[inline]
+fn sanitize_px(v: f32) -> f32 {
+    if v.is_finite() { v.clamp(-MAX_COORD_PX, MAX_COORD_PX) } else { 0.0 }
+}
+
+#[inline]
+fn edge_rounded_rect(r: [f32; 4]) -> PhysicalRect {
+    let left_f = sanitize_px(r[0]);
+    let top_f = sanitize_px(r[1]);
+    let w_f = sanitize_px(r[2]).max(0.0);
+    let h_f = sanitize_px(r[3]).max(0.0);
+    let left = left_f.round() as i32;
+    let top = top_f.round() as i32;
+    let right = sanitize_px(left_f + w_f).round() as i32;
+    let bottom = sanitize_px(top_f + h_f).round() as i32;
+    PhysicalRect::new(
+        left,
+        top,
+        right.saturating_sub(left).max(0),
+        bottom.saturating_sub(top).max(0),
+    )
+}
+
+/// Splits a draw's physical-pixel full `rect` and optional visible `clip` into:
+/// - `clip_rect`: outer clipping `HWND` frame in parent client physical pixels;
+/// - `inner_rect`: inner container `HWND` frame relative to `clip_rect`, preserving the full
+///   unclipped width/height so scrolled child `HWND`s are clipped rather than resized.
+#[inline]
+pub(crate) fn clip_and_inner_physical(
+    rect: [f32; 4],
+    clip: Option<[f32; 4]>,
+) -> (PhysicalRect, PhysicalRect) {
+    let full = edge_rounded_rect(rect);
+    match clip {
+        Some(c) => {
+            let clip_px = edge_rounded_rect(c);
+            let inner = PhysicalRect::new(
+                full.x.saturating_sub(clip_px.x),
+                full.y.saturating_sub(clip_px.y),
+                full.w,
+                full.h,
+            );
+            (clip_px, inner)
+        }
+        None => (full, PhysicalRect::new(0, 0, full.w, full.h)),
+    }
+}
+
+/// Computes clamped `CreateRoundRectRgn` parameters for a container of size `(width, height)` and
+/// corner radius `radius_px` in physical pixels, or `None` when the container should remain
+/// rectangular (no region).
+#[inline]
+pub(crate) fn round_region_spec(
+    width: i32,
+    height: i32,
+    radius_px: f32,
+) -> Option<RoundRegionSpec> {
+    if width <= 0 || height <= 0 || !radius_px.is_finite() || radius_px <= 0.0 {
+        return None;
+    }
+    let short_side = width.min(height);
+    let max_radius = 0.5 * (short_side as f32);
+    let clamped_radius = radius_px.clamp(0.0, max_radius);
+    let ellipse = (clamped_radius * 2.0).round().clamp(0.0, short_side as f32) as i32;
+    if ellipse <= 0 {
+        return None;
+    }
+    Some(RoundRegionSpec {
+        right: width.saturating_add(1),
+        bottom: height.saturating_add(1),
+        ellipse,
+    })
+}
+
+/// Last-applied Win32 physical-pixel properties for one visible hosted native view slot.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct WinAppliedState {
+    pub(crate) view_id: NativeViewId,
+    pub(crate) clip_rect: PhysicalRect,
+    pub(crate) inner_rect: PhysicalRect,
+    pub(crate) region: Option<RoundRegionSpec>,
+    pub(crate) hit_enabled: bool,
+}
+
+impl WinAppliedState {
+    /// Converts a physical-pixel [`NativeViewDraw`] into its Win32 target state, returning `None`
+    /// if rounding collapses either the clip or inner rectangle to zero area.
+    #[inline]
+    pub(crate) fn from_draw(draw: &NativeViewDraw) -> Option<Self> {
+        let (clip_rect, inner_rect) = clip_and_inner_physical(draw.rect, draw.clip);
+        if clip_rect.is_empty() || inner_rect.is_empty() {
+            return None;
+        }
+        let region = round_region_spec(inner_rect.w, inner_rect.h, draw.radius);
+        Some(Self {
+            view_id: draw.view_id,
+            clip_rect,
+            inner_rect,
+            region,
+            hit_enabled: !draw.inert,
+        })
+    }
+}
+
+/// Property-level change flags between a slot's previous and next [`WinAppliedState`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct SlotDiff {
+    pub(crate) newly_shown: bool,
+    pub(crate) clip_changed: bool,
+    pub(crate) inner_changed: bool,
+    pub(crate) region_changed: bool,
+    pub(crate) hit_changed: bool,
+    pub(crate) went_inert: bool,
+}
+
+impl SlotDiff {
+    /// Computes which Win32 properties changed between `prev` (`None` when hidden/unattached) and
+    /// `next`.
+    #[inline]
+    pub(crate) fn compute(prev: Option<WinAppliedState>, next: WinAppliedState) -> Self {
+        match prev {
+            None => Self {
+                newly_shown: true,
+                clip_changed: true,
+                inner_changed: true,
+                region_changed: true,
+                hit_changed: true,
+                went_inert: false,
+            },
+            Some(p) => Self {
+                newly_shown: false,
+                clip_changed: p.clip_rect != next.clip_rect,
+                inner_changed: p.inner_rect != next.inner_rect,
+                region_changed: p.region != next.region,
+                hit_changed: p.hit_enabled != next.hit_enabled,
+                went_inert: p.hit_enabled && !next.hit_enabled,
+            },
+        }
+    }
+}
+
+/// Whether `shown` (currently visible Win32 slots in painter's order) exactly matches `draws`
+/// after deduplication and zero-area culling.
+pub(crate) fn shown_matches_win_draws(
+    shown: &[WinAppliedState],
+    draws: &[NativeViewDraw],
+) -> bool {
+    let winners = dedup_last_indices(draws);
+    let mut iter = winners.into_iter().filter_map(|idx| WinAppliedState::from_draw(&draws[idx]));
+    for expected in shown {
+        match iter.next() {
+            Some(actual) if actual == *expected => {}
+            _ => return false,
+        }
+    }
+    iter.next().is_none()
+}
+
+/// Logical visibility/property transition computed by [`plan_visibility_step`].
+#[cfg_attr(not(test), allow(dead_code))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum SlotTransition {
+    Show(WinAppliedState),
+    Update { prev: WinAppliedState, next: WinAppliedState, diff: SlotDiff },
+    Hide(NativeViewId),
+}
+
+/// Computes the next visible slot list and ordered transitions (`Show` / `Update` / `Hide`) for a
+/// frame's deduplicated draws. Used directly by unit tests to verify unmount, modal cover, and
+/// `El::inert` transitions deterministically across all platforms.
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) fn plan_visibility_step(
+    prev_visible: &[WinAppliedState],
+    draws: &[NativeViewDraw],
+) -> (Vec<WinAppliedState>, Vec<SlotTransition>) {
+    let winners = dedup_last_indices(draws);
+    let mut next_visible = Vec::with_capacity(winners.len());
+    let mut transitions = Vec::with_capacity(winners.len() + prev_visible.len());
+
+    for idx in winners {
+        let Some(next) = WinAppliedState::from_draw(&draws[idx]) else {
+            continue;
+        };
+        if let Some(prev) = prev_visible.iter().copied().find(|p| p.view_id == next.view_id) {
+            let diff = SlotDiff::compute(Some(prev), next);
+            if diff.clip_changed || diff.inner_changed || diff.region_changed || diff.hit_changed {
+                transitions.push(SlotTransition::Update { prev, next, diff });
+            }
+        } else {
+            transitions.push(SlotTransition::Show(next));
+        }
+        next_visible.push(next);
+    }
+
+    for prev in prev_visible {
+        if !next_visible.iter().any(|n| n.view_id == prev.view_id) {
+            transitions.push(SlotTransition::Hide(prev.view_id));
+        }
+    }
+
+    (next_visible, transitions)
+}
+
+/// Whether `win32_top_to_bottom` (the parent's child `HWND` list from `GW_CHILD` via `GW_HWNDNEXT`,
+/// frontmost first) already places `painter_bottom_to_top` in reverse order (frontmost draw first).
+///
+/// Unrelated sibling `HWND`s in `win32_top_to_bottom` are ignored.
+pub(crate) fn z_order_matches(
+    win32_top_to_bottom: &[usize],
+    painter_bottom_to_top: &[usize],
+) -> bool {
+    let mut wanted = painter_bottom_to_top.iter().rev().peekable();
+    for &hwnd in win32_top_to_bottom {
+        let Some(&&target) = wanted.peek() else {
+            return true;
+        };
+        if hwnd == target {
+            wanted.next();
+        }
+    }
+    wanted.peek().is_none()
+}
+
+/// Returns `(hwnd, insert_after)` pairs in Win32 top-to-bottom order so `DeferWindowPos` /
+/// `SetWindowPos` stacks `painter_bottom_to_top` with the last painted view on top (`None` =
+/// `HWND_TOP`) and each earlier painted view directly behind the one after it.
+pub(crate) fn z_order_steps(painter_bottom_to_top: &[usize]) -> Vec<(usize, Option<usize>)> {
+    let mut steps = Vec::with_capacity(painter_bottom_to_top.len());
+    let mut above: Option<usize> = None;
+    for &hwnd in painter_bottom_to_top.iter().rev() {
+        steps.push((hwnd, above));
+        above = Some(hwnd);
+    }
+    steps
+}
+
+/// Computes the updated `GWL_EXSTYLE` value when toggling `WS_EX_TRANSPARENT` for `El::inert`,
+/// returning `None` if the bit already matches `hit_enabled`.
+#[inline]
+pub(crate) const fn inert_ex_style(
+    current_ex_style: u32,
+    hit_enabled: bool,
+    ws_ex_transparent: u32,
+) -> Option<u32> {
+    let next = if hit_enabled {
+        current_ex_style & !ws_ex_transparent
+    } else {
+        current_ex_style | ws_ex_transparent
+    };
+    if next == current_ex_style { None } else { Some(next) }
+}
+
+/// Classifies a `WM_KEYDOWN` virtual key + modifier state inside a hosted container into a
+/// `TabbedOut` direction (plain `Tab` or `Shift+Tab`, ignoring `Ctrl`/`Alt` combinations).
+#[inline]
+pub(crate) const fn classify_tab_key(
+    vk: u16,
+    shift: bool,
+    ctrl: bool,
+    alt: bool,
+    vk_tab: u16,
+) -> Option<FocusDir> {
+    if vk != vk_tab || ctrl || alt {
+        return None;
+    }
+    Some(FocusDir::from_back(shift))
+}

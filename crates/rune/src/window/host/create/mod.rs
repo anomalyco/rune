@@ -492,7 +492,13 @@ impl Host {
                 gpu.adapter.get_info().vendor,
                 config.alpha_mode,
             ));
-            Native { cloak, frame, mode, a11y_start, last_maximized, video_layers, ..Default::default() }
+            let native_views = {
+                let nv = crate::native_view::windows::NativeViews::default();
+                let handle = self.native_handle.clone();
+                nv.set_wake(std::rc::Rc::new(move || handle.send(WakeEvent::App)));
+                nv
+            };
+            Native { cloak, frame, mode, a11y_start, last_maximized, video_layers, native_views, ..Default::default() }
         };
         #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
         let native = Native {

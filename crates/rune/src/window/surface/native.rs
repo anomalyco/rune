@@ -179,6 +179,8 @@ pub(in crate::window) struct Native {
     /// `mode` so `DesktopWindowTarget` closes before `Handover` drops.
     #[cfg(feature = "windows-system-material")]
     pub(in crate::window) materials: crate::system_material::windows::Materials,
+    /// Hosted `El::native_view` child `HWND` containers above the window's surface.
+    pub(in crate::window) native_views: crate::native_view::windows::NativeViews,
     /// Playing clips shown on their own layer under the UI (`video_layer`). Declared before
     /// `mode` so child `IDCompositionVisual` handles drop before `Handover` drops.
     pub(in crate::window) video_layers: crate::window::win32::video_layer::VideoLayers,
