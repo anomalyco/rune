@@ -9,6 +9,8 @@
 
 mod buffer;
 pub(crate) mod clip;
+#[cfg(any(target_os = "macos", target_os = "ios", test))]
+pub(crate) mod coreaudio;
 pub(crate) mod input;
 #[cfg(target_os = "linux")]
 mod linux;
@@ -937,6 +939,8 @@ impl AudioOutput {
 
 #[cfg(test)]
 mod buffer_tests;
+#[cfg(test)]
+mod coreaudio_tests;
 #[cfg(test)]
 mod machine_tests;
 #[cfg(test)]
