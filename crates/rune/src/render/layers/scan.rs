@@ -185,8 +185,9 @@ impl Renderer {
             let parent = self.layers.stack.last().copied();
             let parent_cached_hit = parent.is_some_and(|p| self.layers.plan[p].cached_hit);
             let opacity = i.fill[3].clamp(0.0, 1.0);
+            let empty_clip = !(i.clip[2] > i.clip[0] && i.clip[3] > i.clip[1]);
             let planned = match parent.map(|p| self.layers.plan[p].planned) {
-                _ if opacity == 0.0 => Planned::Hidden,
+                _ if opacity == 0.0 || empty_clip => Planned::Hidden,
                 Some(Planned::Hidden) => Planned::Hidden,
                 Some(Planned::Covered) => Planned::Covered,
                 _ if parent_cached_hit => Planned::Covered,
@@ -196,13 +197,17 @@ impl Renderer {
             // Keep the actual clip separate so rounded corners never move.
             let limit = parent.map_or(NO_CLIP, |p| {
                 let p = &self.layers.plan[p];
+                let eff = [
+                    p.clip[0].max(p.limit[0]),
+                    p.clip[1].max(p.limit[1]),
+                    p.clip[2].min(p.limit[2]),
+                    p.clip[3].min(p.limit[3]),
+                ];
+                if !(eff[2] > eff[0] && eff[3] > eff[1]) {
+                    return [0.0; 4];
+                }
                 let grow = (3.0 * p.blur).ceil() + p.motion_blur_reach[0].max(p.motion_blur_reach[1]).ceil();
-                [
-                    p.clip[0].max(p.limit[0]) - grow,
-                    p.clip[1].max(p.limit[1]) - grow,
-                    p.clip[2].min(p.limit[2]) + grow,
-                    p.clip[3].min(p.limit[3]) + grow,
-                ]
+                [eff[0] - grow, eff[1] - grow, eff[2] + grow, eff[3] + grow]
             });
             let blur = layer_blur::sigma(i.params[2]);
             let cache = (i.params[3] == 1.0).then(|| (unpack_u64_f32(i.radii), unpack_u64_f32(i.uv)));
@@ -237,12 +242,20 @@ impl Renderer {
                     outer[2].min(i.clip[2]),
                     outer[3].min(i.clip[3]),
                 ];
-                match turn {
-                    Some(lt) if shown[2] > shown[0] && shown[3] > shown[1] => lt.inverse_bounds(shown).unwrap_or([0.0; 4]),
-                    _ => shown,
+                if !(shown[2] > shown[0] && shown[3] > shown[1]) {
+                    [0.0; 4]
+                } else if let Some(lt) = turn {
+                    lt.inverse_bounds(shown).unwrap_or([0.0; 4])
+                } else {
+                    shown
                 }
             } else {
                 [0.0; 4]
+            };
+            let planned = if free && !(frame[2] > frame[0] && frame[3] > frame[1]) {
+                Planned::Hidden
+            } else {
+                planned
             };
             let limit = if parent_free { NO_CLIP } else { limit };
             self.layers.stack.push(self.layers.plan.len());
@@ -288,33 +301,62 @@ impl Renderer {
             // Retain off-viewport sources that can contribute through this or an ancestor's
             // filter. Clipping to the destination viewport before filtering loses those taps.
             let e = l.edges;
-            let vis = if l.free {
-                [
-                    (e[0] - grow).max(l.frame[0] - grow - rx).floor(),
-                    (e[1] - grow).max(l.frame[1] - grow - ry).floor(),
-                    (e[2] + grow).min(l.frame[2] + grow + rx).ceil(),
-                    (e[3] + grow).min(l.frame[3] + grow + ry).ceil(),
-                ]
+            let raw_vis = if l.planned == Planned::Hidden {
+                [0.0; 4]
+            } else if l.free {
+                if !(l.frame[2] > l.frame[0] && l.frame[3] > l.frame[1]) {
+                    [0.0; 4]
+                } else {
+                    [
+                        (e[0] - grow).max(l.frame[0] - grow - rx),
+                        (e[1] - grow).max(l.frame[1] - grow - ry),
+                        (e[2] + grow).min(l.frame[2] + grow + rx),
+                        (e[3] + grow).min(l.frame[3] + grow + ry),
+                    ]
+                }
             } else {
-                [
-                    (e[0] - grow).max(l.clip[0].max(l.limit[0]) - grow - rx).max(-l.support).floor(),
-                    (e[1] - grow).max(l.clip[1].max(l.limit[1]) - grow - ry).max(-l.support).floor(),
-                    (e[2] + grow).min(l.clip[2].min(l.limit[2]) + grow + rx).min(viewport.0 as f32 + l.support).ceil(),
-                    (e[3] + grow).min(l.clip[3].min(l.limit[3]) + grow + ry).min(viewport.1 as f32 + l.support).ceil(),
-                ]
+                let c = [
+                    l.clip[0].max(l.limit[0]),
+                    l.clip[1].max(l.limit[1]),
+                    l.clip[2].min(l.limit[2]),
+                    l.clip[3].min(l.limit[3]),
+                ];
+                if !(c[2] > c[0] && c[3] > c[1]) {
+                    [0.0; 4]
+                } else {
+                    [
+                        (e[0] - grow).max(c[0] - grow - rx).max(-l.support),
+                        (e[1] - grow).max(c[1] - grow - ry).max(-l.support),
+                        (e[2] + grow).min(c[2] + grow + rx).min(viewport.0 as f32 + l.support),
+                        (e[3] + grow).min(c[3] + grow + ry).min(viewport.1 as f32 + l.support),
+                    ]
+                }
+            };
+            let vis = if raw_vis[2] > raw_vis[0] && raw_vis[3] > raw_vis[1] {
+                [raw_vis[0].floor(), raw_vis[1].floor(), raw_vis[2].ceil(), raw_vis[3].ceil()]
+            } else {
+                [0.0; 4]
             };
             l.vis = vis;
+            if vis[2] <= vis[0] || vis[3] <= vis[1] {
+                l.planned = Planned::Hidden;
+            }
             if l.cache.is_some() {
-                if vis[2] <= vis[0] || vis[3] <= vis[1] {
-                    l.planned = Planned::Hidden;
-                }
-                l.edges = [e[0].floor(), e[1].floor(), e[2].ceil(), e[3].ceil()];
+                l.edges = if e[2] > e[0] && e[3] > e[1] {
+                    [e[0].floor(), e[1].floor(), e[2].ceil(), e[3].ceil()]
+                } else {
+                    [0.0; 4]
+                };
             } else {
                 l.edges = vis;
             }
-            let mut edges = match l.turn {
-                Some(lt) if l.edges[2] > l.edges[0] && l.edges[3] > l.edges[1] => lt.forward_bounds(l.edges),
-                _ => l.edges,
+            let mut edges = if l.planned == Planned::Hidden {
+                [0.0; 4]
+            } else {
+                match l.turn {
+                    Some(lt) if l.edges[2] > l.edges[0] && l.edges[3] > l.edges[1] => lt.forward_bounds(l.edges),
+                    _ => l.edges,
+                }
             };
             if edges[2] > edges[0] && edges[3] > edges[1] && (rx > 0.0 || ry > 0.0) {
                 edges = [edges[0] - rx, edges[1] - ry, edges[2] + rx, edges[3] + ry];
@@ -519,3 +561,7 @@ impl Renderer {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "scan_tests.rs"]
+mod tests;

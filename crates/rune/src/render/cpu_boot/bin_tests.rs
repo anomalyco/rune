@@ -213,3 +213,88 @@ fn parallel_binning_and_damage_hashes_match_sequential_on_large_non_aligned_scen
     assert_eq!(each_par, each_seq, "parallel instance hashes must match sequential");
     assert_eq!(out_par, out_seq, "parallel tile hashes must match sequential");
 }
+
+#[test]
+fn empty_and_inverted_fractional_clips_hide_layers_and_paint_zero_pixels() {
+    use crate::render::pack_u64_f32;
+
+    let size = (64u32, 64u32);
+    let box_r = [0.0, 0.0, 64.0, 64.0];
+    let body = quad(box_r, RED);
+    let empty_clips = [
+        [10.4, 20.4, 10.4, 20.4],
+        [10.4, 20.6, 10.4, 50.0],
+        [10.6, 20.4, 10.4, 50.0],
+    ];
+
+    let mut instances = Vec::new();
+    for clip in empty_clips {
+        let clipped_quad = Instance { clip, ..body };
+        assert_eq!(
+            clipped_quad.pixel_bounds(size.0 as i32, size.1 as i32),
+            [0; 4],
+            "empty/inverted fractional clip {clip:?} must yield empty pixel_bounds"
+        );
+        instances.push(clipped_quad);
+
+        let mut rounded = Instance::begin_layer(box_r, clip, LayerSpec::default());
+        rounded.round_clip_corners([6.0; 4]);
+        let mut cached = Instance::begin_layer(box_r, clip, LayerSpec::default());
+        cached.params[3] = 1.0;
+        cached.radii = pack_u64_f32(77);
+        cached.uv = pack_u64_f32(3);
+
+        let layer_cases = [
+            // Opacity layer
+            Instance::begin_layer(box_r, clip, LayerSpec { opacity: 0.5, ..LayerSpec::default() }),
+            body,
+            Instance::end_layer(),
+            // Rounded clip layer
+            rounded,
+            body,
+            Instance::end_layer(),
+            // Quarter-turned layer
+            Instance::begin_layer(box_r, clip, LayerSpec::default()).turned(std::f32::consts::FRAC_PI_2, [32.0, 32.0]),
+            body,
+            Instance::end_layer(),
+            // Cached layer
+            cached,
+            body,
+            Instance::end_layer(),
+            // Inline flat layer
+            Instance::begin_layer(box_r, clip, LayerSpec::default()),
+            body,
+            Instance::end_layer(),
+        ];
+        let (plans, _) = plan_layers(&layer_cases, size);
+        for plan in &plans {
+            assert_eq!(plan.show, Show::Hidden, "clip {clip:?} must plan Show::Hidden: {plan:?}");
+            assert_eq!(plan.bounds, [0; 4], "clip {clip:?} must have empty bounds: {plan:?}");
+            assert_eq!(plan.vis, [0; 4], "clip {clip:?} must have empty vis: {plan:?}");
+        }
+        instances.extend(layer_cases);
+    }
+
+    let (atlas, images) = (Atlas::new(), ImageAtlas::default());
+    let scene = Scene::new(&instances, &atlas, &images, size, [0.0; 4]).srgb_blend(true);
+    let mut out = vec![0u8; (size.0 * size.1 * 4) as usize];
+    paint(&scene, &mut Target::new(&mut out, size.0, size.1), 1).expect("cpu paints empty clip scene");
+    assert!(
+        out.iter().all(|&b| b == 0),
+        "empty/inverted fractional clips must emit zero non-zero pixels on cpu_boot"
+    );
+
+    // Non-empty subpixel clip still produces positive pixel bounds and red coverage at (10, 20).
+    let sub_quad = Instance { clip: [10.4, 20.4, 10.6, 20.6], ..body };
+    let b = sub_quad.pixel_bounds(size.0 as i32, size.1 as i32);
+    assert!(b[2] > b[0] && b[3] > b[1], "non-empty subpixel clip must have non-empty bounds: {b:?}");
+    let sub_scene = Scene::new(std::slice::from_ref(&sub_quad), &atlas, &images, size, [0.0; 4]).srgb_blend(true);
+    out.fill(0);
+    paint(&sub_scene, &mut Target::new(&mut out, size.0, size.1), 1).expect("cpu paints subpixel clip");
+    let at = ((20 * size.0 + 10) * 4) as usize;
+    assert!(
+        out[at + 2] > 0 && out[at + 3] > 0,
+        "non-empty subpixel clip must render red coverage at (10, 20), got BGRA={:?}",
+        &out[at..at + 4]
+    );
+}

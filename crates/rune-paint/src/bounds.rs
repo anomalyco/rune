@@ -541,6 +541,9 @@ impl Instance {
         // `ceil(a).min(ceil(b)) == ceil(a.min(b))` for all floats (including NaN), and when
         // `x0 >= c[0]` or `c[0] <= 0.5` the clip floor cannot exceed `ceil(x0 - 0.5).max(0.0)`.
         let c = self.clip;
+        if !(c[2] > c[0] && c[3] > c[1]) {
+            return [0; 4];
+        }
         let x0_ceil = (x0 - 0.5).ceil();
         let y0_ceil = (y0 - 0.5).ceil();
         let px0 = if x0 >= c[0] || c[0] <= 0.5 { x0_ceil } else { x0_ceil.max((c[0] - 0.5).floor()) }.max(0.0);
