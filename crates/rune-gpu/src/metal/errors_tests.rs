@@ -675,7 +675,7 @@ fn validation_and_unsupported_sites_honor_error_scopes() {
     draw(&device, &queue, &tex, |pass| pass.set_vertex_buffer(8, vb.slice(..)));
     assert!(pollster::block_on(s.pop()).is_some_and(|e| e.to_string().contains("vertex buffer slot 8")));
 
-    // 6a. derive::layout unsupported binding type (texture_external) reports Validation (not Internal).
+    // 6a. derive::layout with texture_external without Features::EXTERNAL_TEXTURE reports Validation (not Internal).
     let ext_mod = device.create_shader_module(wgpu::ShaderModuleDescriptor {
         label: Some("ext"),
         source: wgpu::ShaderSource::Wgsl(
