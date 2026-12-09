@@ -615,6 +615,7 @@ impl Host {
             frame_hold: Default::default(),
             rest: Rest::default(),
             retire: Default::default(),
+            gpu_dropped: false,
             mods: ModifiersState::empty(),
             control_click: false,
             files: FileDrop::default(),

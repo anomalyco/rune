@@ -134,6 +134,9 @@ pub(super) struct Windows {
     pub(super) hosts: Vec<Option<Box<dyn AnyHost>>>,
     // Weak pool preserves release_gpu_when_closed when the last GPU owner closes.
     pub(super) gpu: Rc<RefCell<Weak<Gpu>>>,
+    /// Deferred non-blocking retirements handed off by closed windows whose last GPU submission
+    /// was still in flight when their `Host` dropped.
+    pub(super) retired_gpus: retire::RetireSet,
     /// True once any loop-keeping host has created a native window.
     pub(super) any_shown: bool,
     /// First startup window creation error when no loop-keeping host stays alive or ever showed.
@@ -398,6 +401,18 @@ impl Windows {
         } else {
             Vec::new()
         };
+        if !no_main && !exiting {
+            for host in self.hosts.iter_mut().flatten() {
+                if host.finished() {
+                    host.cancel_menus();
+                    if let Some(window_host) = host.as_inspect_host() {
+                        window_host.release_gpu_for_drop(|gpu| {
+                            self.retired_gpus.retire_now(&gpu, crate::time::now());
+                        });
+                    }
+                }
+            }
+        }
         let should_exit = app_events::cleanup_hosts(&mut self.hosts, &mut self.on_display_close, !exiting && ok, exiting, fast_exit, crate::quit::send);
         self.focus_order.retain(|slot| {
             self.hosts

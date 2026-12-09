@@ -2,7 +2,11 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
-use super::{INITIAL_RETRY, MAX_RETRY, Retire, RetireEffect, RetireEvent};
+use super::{
+    INITIAL_RETRY, MAX_RETRY, Retire, RetireEffect, RetireEvent, RetireSet, dedup_shared_arcs,
+    drain_host_gpus_for_drop, should_poll_dropped_gpu,
+};
+use crate::render::loss_latch::{GpuLossLatch, GpuLossPolicy, TerminalLoss};
 use crate::render::{Gpu, OFFSCREEN_FORMAT, Renderer};
 use crate::runtime::{Env, Runtime};
 use crate::{Cx, El};
@@ -277,6 +281,305 @@ fn give_back_all_returns_while_gpu_work_is_in_flight_and_retires_it_on_later_tur
         assert!(!busy.async_window, "give_back(all) must not wait for in-flight work");
         eprintln!(
             "note: software adapter ({}) could not keep queued work in flight; skipping give-back overlap assertion",
+            busy.gpu.adapter.get_info().name,
+        );
+    }
+}
+
+#[test]
+fn should_poll_dropped_gpu_only_for_live_shared_devices() {
+    assert!(should_poll_dropped_gpu(2, false));
+    assert!(should_poll_dropped_gpu(3, false));
+    assert!(!should_poll_dropped_gpu(1, false), "sole owner destroys device on drop");
+    assert!(!should_poll_dropped_gpu(0, false));
+    assert!(!should_poll_dropped_gpu(2, true), "lost shared device must not be polled");
+    assert!(!should_poll_dropped_gpu(1, true));
+}
+
+#[test]
+fn dedup_shared_arcs_drops_duplicates_before_checking_external_owners() {
+    // 1. Sole-owned Arc duplicated across internal slots must not look externally shared.
+    let sole = Arc::new((1u32, false));
+    let out: Vec<_> = dedup_shared_arcs([Some(Arc::clone(&sole)), Some(sole), None], |x| x.1).collect();
+    assert!(out.is_empty(), "internal duplicate must not trigger shared poll");
+
+    // 2. Externally shared Arc in all three slots yields exactly one entry.
+    let shared = Arc::new((2u32, false));
+    let out: Vec<_> = dedup_shared_arcs(
+        [Some(Arc::clone(&shared)), Some(Arc::clone(&shared)), Some(Arc::clone(&shared))],
+        |x| x.1,
+    )
+    .collect();
+    assert_eq!(out.len(), 1);
+    assert!(Arc::ptr_eq(&out[0], &shared));
+
+    // 3. Externally shared lost Arc is skipped.
+    let lost = Arc::new((3u32, true));
+    let out: Vec<_> = dedup_shared_arcs([Some(Arc::clone(&lost)), None, None], |x| x.1).collect();
+    assert!(out.is_empty(), "lost shared device must be skipped");
+
+    // 4. Two distinct externally shared live Arcs both appear once, in order.
+    let first = Arc::new((4u32, false));
+    let second = Arc::new((5u32, false));
+    let out: Vec<_> = dedup_shared_arcs(
+        [Some(Arc::clone(&first)), Some(Arc::clone(&second)), Some(Arc::clone(&first))],
+        |x| x.1,
+    )
+    .collect();
+    assert_eq!(out.len(), 2);
+    assert!(Arc::ptr_eq(&out[0], &first));
+    assert!(Arc::ptr_eq(&out[1], &second));
+}
+
+#[test]
+fn retire_set_tracks_earliest_deadline_and_ignores_completed_or_dropped_entries() {
+    let start = crate::time::now();
+    let mut set: RetireSet<u32> = RetireSet::default();
+    assert!(set.is_empty());
+    assert_eq!(set.deadline(), None);
+
+    let dev_a = Arc::new(1u32);
+    let dev_b = Arc::new(2u32);
+    let done_a = Arc::new(AtomicBool::new(false));
+    let done_b = Arc::new(AtomicBool::new(false));
+
+    let mut r_a = Retire::default();
+    r_a.step(RetireEvent::Busy { gpu: Arc::downgrade(&dev_a), done: Arc::clone(&done_a), now: start });
+    let mut r_b = Retire::default();
+    r_b.step(RetireEvent::Busy {
+        gpu: Arc::downgrade(&dev_b),
+        done: Arc::clone(&done_b),
+        now: start + Duration::from_millis(5),
+    });
+    set.entries.push(r_b);
+    set.entries.push(r_a);
+    assert!(!set.is_empty());
+    assert_eq!(set.deadline(), Some(start + INITIAL_RETRY));
+
+    // External completion of dev_a immediately advances deadline to dev_b without polling.
+    done_a.store(true, Ordering::Release);
+    assert_eq!(set.deadline(), Some(start + Duration::from_millis(5) + INITIAL_RETRY));
+
+    // Dropping the last strong Arc for dev_b clears the deadline immediately (never pins device).
+    drop(dev_b);
+    assert_eq!(set.deadline(), None);
+
+    set.prune_inactive();
+    assert!(set.is_empty(), "prune_inactive must reap completed and dropped entries");
+
+    let mut r_c = Retire::default();
+    r_c.step(RetireEvent::Busy {
+        gpu: Arc::downgrade(&dev_a),
+        done: Arc::new(AtomicBool::new(false)),
+        now: start,
+    });
+    set.entries.push(r_c);
+    assert!(set.deadline().is_some());
+    set.clear();
+    assert!(set.is_empty());
+    assert_eq!(set.deadline(), None);
+}
+
+#[test]
+fn drain_host_gpus_for_drop_polls_shared_device_and_preserves_sibling_terminal_latch() {
+    if !Gpu::test_adapter_available() {
+        return;
+    }
+    let gpu = Arc::new(
+        Gpu::try_for_display(Gpu::wgpu_instance(), wgpu::Features::empty())
+            .expect("display wgpu device"),
+    );
+    let renderer = Renderer::new(&gpu.device, OFFSCREEN_FORMAT);
+    // Flush any mapped_at_creation uploads from Renderer::new so the queue is idle.
+    gpu.queue.submit(std::iter::empty());
+    rune_gpu::health::poll(&gpu.device, wgpu::PollType::wait_indefinitely()).ok();
+
+    let shared_latch = GpuLossLatch::new();
+    let closing_tl = TerminalLoss::new(GpuLossPolicy::Terminal, Some(Arc::clone(&shared_latch)));
+    let sibling_tl = TerminalLoss::new(GpuLossPolicy::Terminal, None);
+    closing_tl.attach_gpu(&gpu);
+    sibling_tl.attach_gpu(&gpu);
+
+    let polled = Arc::new(AtomicBool::new(false));
+    let flag = Arc::clone(&polled);
+    gpu.queue.on_submitted_work_done(move || flag.store(true, Ordering::Release));
+    assert!(!polled.load(Ordering::Acquire), "callback waits for a device poll");
+
+    let mut gpu_dropped = false;
+    let mut initial_gpu = None;
+    let mut parked_gpu = None;
+    let mut active_gpu = Some((Arc::clone(&gpu), renderer));
+    let mut retire = Retire::default();
+    let mut retired_set = RetireSet::default();
+    let mut shared_calls = 0usize;
+
+    // Simulates Windows::cleanup draining a permanently closed secondary window before Drop.
+    drain_host_gpus_for_drop(
+        &mut gpu_dropped,
+        &mut initial_gpu,
+        &mut parked_gpu,
+        &mut active_gpu,
+        &mut retire,
+        &closing_tl,
+        |shared| {
+            shared_calls += 1;
+            retired_set.retire_now(&shared, crate::time::now());
+        },
+    );
+    assert_eq!(shared_calls, 1);
+    assert!(active_gpu.is_none());
+    assert!(gpu_dropped);
+    assert_eq!(Arc::strong_count(&gpu), 1, "drain must release the closed window's Arc<Gpu>");
+    assert!(polled.load(Ordering::Acquire), "closing drain must poll shared device once");
+    assert!(retired_set.is_empty(), "drained queue leaves no pending retry timer");
+
+    // Second call simulates Drop for Host immediately afterwards: must be a strict no-op (no
+    // double poll and must NOT call latch.detach() on a sibling's shared terminal latch).
+    drain_host_gpus_for_drop(
+        &mut gpu_dropped,
+        &mut initial_gpu,
+        &mut parked_gpu,
+        &mut active_gpu,
+        &mut retire,
+        &closing_tl,
+        |_| shared_calls += 1,
+    );
+    assert_eq!(shared_calls, 1, "subsequent Drop must not re-poll");
+
+    // Shared latch must remain Armed (not Detached by the second drain) and the sibling window's
+    // terminal latch must still detect an unexpected device destroy without re-attaching.
+    assert!(
+        shared_latch.record_device_lost(true, "unexpected shared destroy"),
+        "idempotent second drain must not detach a shared terminal latch",
+    );
+    gpu.device.destroy();
+    rune_gpu::health::poll(&gpu.device, wgpu::PollType::Poll).ok();
+    assert!(sibling_tl.is_failed(), "closing one shared window must keep sibling latch armed");
+}
+
+#[test]
+fn drain_host_gpus_for_drop_skips_lost_and_sole_owner_gpu_with_pending_retire() {
+    if !Gpu::test_adapter_available() {
+        return;
+    }
+
+    // 1. Lost shared device is never passed to on_shared.
+    let lost_gpu = Arc::new(
+        Gpu::try_for_display(Gpu::wgpu_instance(), wgpu::Features::empty())
+            .expect("lost display wgpu device"),
+    );
+    let lost_renderer = Renderer::new(&lost_gpu.device, OFFSCREEN_FORMAT);
+    lost_gpu.device.destroy();
+    rune_gpu::health::poll(&lost_gpu.device, wgpu::PollType::Poll).ok();
+    assert!(lost_gpu.is_lost());
+    let mut gpu_dropped = false;
+    let mut initial = None;
+    let mut parked = None;
+    let mut active = Some((Arc::clone(&lost_gpu), lost_renderer));
+    let mut retire = Retire::default();
+    let tl = TerminalLoss::new(GpuLossPolicy::Recover, None);
+    let mut polls = 0usize;
+    drain_host_gpus_for_drop(
+        &mut gpu_dropped,
+        &mut initial,
+        &mut parked,
+        &mut active,
+        &mut retire,
+        &tl,
+        |_| polls += 1,
+    );
+    assert_eq!(polls, 0, "lost shared GPU must never be polled on close/drop");
+
+    // 2. Sole-owner Terminal GPU with a pending Retire::Pending pointing at the *same* GPU:
+    //    prepare_clean_gpu_drop must run before upgrading the weak ref so is_last == true and
+    //    dropping the sole Arc<Gpu> does not falsely latch Destroyed.
+    let sole_gpu = Arc::new(
+        Gpu::try_for_display(Gpu::wgpu_instance(), wgpu::Features::empty())
+            .expect("sole display wgpu device"),
+    );
+    let sole_renderer = Renderer::new(&sole_gpu.device, OFFSCREEN_FORMAT);
+    let sole_tl = TerminalLoss::new(GpuLossPolicy::Terminal, None);
+    sole_tl.attach_gpu(&sole_gpu);
+    let mut sole_retire = Retire::default();
+    sole_retire.step(RetireEvent::Busy {
+        gpu: Arc::downgrade(&sole_gpu),
+        done: Arc::new(AtomicBool::new(false)),
+        now: crate::time::now(),
+    });
+    let mut gpu_dropped = false;
+    let mut initial = None;
+    let mut parked = None;
+    let mut active = Some((sole_gpu, sole_renderer));
+    let mut sole_polls = 0usize;
+    drain_host_gpus_for_drop(
+        &mut gpu_dropped,
+        &mut initial,
+        &mut parked,
+        &mut active,
+        &mut sole_retire,
+        &sole_tl,
+        |_| sole_polls += 1,
+    );
+    assert_eq!(sole_polls, 0, "sole-owner GPU drops directly without polling");
+    assert!(!sole_tl.is_failed(), "pending weak retire must not inflate is_last on clean drop");
+}
+
+#[test]
+fn drain_host_gpus_for_drop_defers_in_flight_work_on_busy_shared_gpu_via_retire_set() {
+    let Some(mut busy) = BusyGpu::try_new() else { return };
+    let tl = TerminalLoss::new(GpuLossPolicy::Recover, None);
+    let mut overlapped = false;
+    for &planned in busy.attempts() {
+        busy.drain();
+        let renderer = Renderer::new(&busy.gpu.device, OFFSCREEN_FORMAT);
+        let mut gpu_dropped = false;
+        let mut initial = None;
+        let mut parked = None;
+        let mut active = Some((Arc::clone(&busy.gpu), renderer));
+        let mut retire = Retire::default();
+        let mut retired_set = RetireSet::default();
+
+        let started = crate::time::now();
+        let (chunks, done) = busy.submit_busy(planned);
+        drain_host_gpus_for_drop(
+            &mut gpu_dropped,
+            &mut initial,
+            &mut parked,
+            &mut active,
+            &mut retire,
+            &tl,
+            |shared| retired_set.retire_now(&shared, crate::time::now()),
+        );
+        assert!(!busy.gpu.is_lost());
+        assert_eq!(Arc::strong_count(&busy.gpu), 1, "RetireSet must not pin shared Arc<Gpu>");
+        if !done.load(Ordering::Acquire) {
+            assert!(
+                retired_set.deadline().is_some(),
+                "closed window with in-flight work must schedule deferred loop retry",
+            );
+            let wait = crate::time::now();
+            while let Some(due) = retired_set.deadline() {
+                assert!(wait.elapsed() < Duration::from_secs(5), "closed-window retirement stalled");
+                std::thread::sleep(Duration::from_millis(2));
+                retired_set.poll_due(due);
+            }
+            assert!(done.load(Ordering::Acquire), "in-flight closed-window submission retired");
+            assert!(retired_set.is_empty(), "RetireSet clears once submission retires");
+            overlapped = true;
+            break;
+        }
+        if !busy.async_window {
+            busy.drain();
+            assert_eq!(retired_set.deadline(), None);
+            assert!(retired_set.is_empty());
+            break;
+        }
+        busy.per_chunk = busy.per_chunk.min(started.elapsed() / chunks.max(1));
+    }
+    if !overlapped {
+        assert!(!busy.async_window, "closed-window drain must not block on busy shared GPU");
+        eprintln!(
+            "note: software adapter ({}) could not keep queued work in flight; skipping closed-window overlap assertion",
             busy.gpu.adapter.get_info().name,
         );
     }

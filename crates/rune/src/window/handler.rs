@@ -60,6 +60,9 @@ impl ApplicationHandler<WakeEvent> for Windows {
             let _handling = crate::quit::handling();
             this.poll_quit_cleanup(event_loop);
             for host in this.hosts.iter_mut().flatten() { host.new_events(event_loop, cause); }
+            if !event_loop.exiting() && !this.retired_gpus.is_empty() {
+                this.retired_gpus.poll_due(crate::time::now());
+            }
             // Before resumed there are no hosts to clean up.
             if this.factory.is_none() { this.cleanup(event_loop); }
         });
@@ -407,6 +410,9 @@ impl ApplicationHandler<WakeEvent> for Windows {
                 inspect.poll_waits(&mut this.hosts, now);
             }
             for host in this.hosts.iter_mut().flatten() { host.turn_ends(event_loop, now); }
+            if !event_loop.exiting() && !this.retired_gpus.is_empty() {
+                this.retired_gpus.poll_due(now);
+            }
             if !event_loop.exiting() && this.hosts.iter().flatten().any(|host| host.has_pending_focus_window()) {
                 this.cleanup(event_loop);
             }
@@ -445,6 +451,7 @@ impl ApplicationHandler<WakeEvent> for Windows {
                 .iter()
                 .flatten()
                 .filter_map(|host| host.wake_deadline())
+                .chain((!event_loop.exiting()).then(|| this.retired_gpus.deadline()).flatten())
                 .chain(this.quit_cleanup.deadline())
                 .chain(this.inspect.as_ref().and_then(|i| i.next_deadline()))
                 .min();
@@ -464,6 +471,7 @@ impl ApplicationHandler<WakeEvent> for Windows {
         }
         let _handling = crate::quit::handling();
         self.reset_wayland_flash_wait();
+        self.retired_gpus.clear();
         self.quit_cleanup.on_exiting();
         crate::marks::mark("loop.exiting");
         #[cfg(not(target_arch = "wasm32"))]
