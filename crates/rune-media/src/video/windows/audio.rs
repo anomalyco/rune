@@ -10,6 +10,7 @@
 use super::super::pcm::decode_f32_samples;
 use super::machine::Anchor;
 use super::mf::Sound;
+use crate::audio::wasapi::{RenderBufferGuard, WasapiSampleFormat, write_wasapi_f32_buffer};
 use crate::lock::lock;
 use rune_core::time::Instant;
 use std::collections::VecDeque;
@@ -269,6 +270,7 @@ impl Drop for OwnedEvent {
 struct Stream {
     client: IAudioClient,
     render: IAudioRenderClient,
+    format: WasapiSampleFormat,
     frames: u32,
     latency: Duration,
     /// The device's position counter and its ticks per second, when available.
@@ -314,21 +316,30 @@ impl Drift {
 
 impl Stream {
     fn new(sound: Sound) -> Result<Self, String> {
-        // SAFETY: COM calls on this thread's objects; the format describes interleaved float.
+        if sound.rate == 0 {
+            return Err("invalid audio sample rate".into());
+        }
+        let sample_format = WasapiSampleFormat::ieee_float(sound.channels)
+            .map_err(|_| "invalid audio channel count".to_string())?;
+        let avg_bytes_per_sec = sound
+            .rate
+            .checked_mul(u32::from(sample_format.block_align))
+            .ok_or_else(|| "audio byte rate overflow".to_string())?;
+        let format = WAVEFORMATEX {
+            wFormatTag: sample_format.format_tag,
+            nChannels: sample_format.channels,
+            nSamplesPerSec: sound.rate,
+            nAvgBytesPerSec: avg_bytes_per_sec,
+            nBlockAlign: sample_format.block_align,
+            wBitsPerSample: sample_format.bits_per_sample,
+            cbSize: 0,
+        };
+        // SAFETY: COM calls on this thread's objects; `format` describes validated interleaved
+        // 32-bit IEEE float PCM.
         unsafe {
             let devices: IMMDeviceEnumerator = CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL).map_err(|e| e.message())?;
             let device = devices.GetDefaultAudioEndpoint(eRender, eConsole).map_err(|_| "no sound output device".to_string())?;
             let client: IAudioClient = device.Activate(CLSCTX_ALL, None).map_err(|e| e.message())?;
-            let block = 4 * sound.channels;
-            let format = WAVEFORMATEX {
-                wFormatTag: 3, // WAVE_FORMAT_IEEE_FLOAT
-                nChannels: sound.channels,
-                nSamplesPerSec: sound.rate,
-                nAvgBytesPerSec: sound.rate * u32::from(block),
-                nBlockAlign: block,
-                wBitsPerSample: 32,
-                cbSize: 0,
-            };
             let flags = AUDCLNT_STREAMFLAGS_EVENTCALLBACK | AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM | AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY;
             client.Initialize(AUDCLNT_SHAREMODE_SHARED, flags, BUFFER.as_nanos() as i64 / 100, 0, &format, None).map_err(|e| e.message())?;
             let event = OwnedEvent(CreateEventW(None, false, false, None).map_err(|e| e.message())?);
@@ -340,7 +351,7 @@ impl Stream {
                 .GetService::<IAudioClock>()
                 .ok()
                 .and_then(|c| c.GetFrequency().ok().filter(|f| *f > 0).map(|f| (c, f)));
-            Ok(Self { client, render, event, frames, latency, position })
+            Ok(Self { client, render, format: sample_format, event, frames, latency, position })
         }
     }
 
@@ -366,6 +377,7 @@ impl Stream {
         let mut written = 0u64;
         let mut since: Option<Instant> = None;
         let mut drift = Drift::default();
+        let mut scratch: Vec<f32> = Vec::new();
         loop {
             if !started {
                 // Stopped: sleep until the clock runs, not on the device's period.
@@ -398,39 +410,53 @@ impl Stream {
             if started && !woke {
                 continue;
             }
-            // SAFETY: buffer calls on this stream; the device buffer holds `free` frames.
-            let (alive, off) = unsafe {
-                let padding = self.client.GetCurrentPadding().unwrap_or(self.frames);
-                let free = self.frames.saturating_sub(padding);
-                if free == 0 {
-                    continue;
+            // SAFETY: `self.client` is an initialized WASAPI client owned by this thread.
+            let padding = unsafe { self.client.GetCurrentPadding() }.unwrap_or(self.frames);
+            let free = self.frames.saturating_sub(padding);
+            let Ok(layout) = self.format.f32_buffer_layout(free as usize) else {
+                continue;
+            };
+            scratch.resize(layout.samples, 0.0);
+            // SAFETY: `self.render` is owned by this thread and `free` is within `self.frames`.
+            let data = unsafe { self.render.GetBuffer(free) };
+            let Ok(data) = data else { continue };
+            let buf_guard = RenderBufferGuard::new(&self.render);
+            if data.is_null() {
+                drop(buf_guard);
+                continue;
+            }
+            let (alive, off) = {
+                let mut guard = lock(feed);
+                if guard.stream != stream {
+                    (false, None)
+                } else {
+                    let heard = self.heard(rune_core::time::now(), written, padding, rate, started, drift.bias);
+                    let off = fill(&mut guard, &mut scratch, channels, rate, anchor.position(heard));
+                    (true, off)
                 }
-                let Ok(data) = self.render.GetBuffer(free) else { continue };
-                let out = std::slice::from_raw_parts_mut(data.cast::<f32>(), free as usize * channels);
-                let (alive, off) = {
-                    let mut guard = lock(feed);
-                    if guard.stream != stream {
-                        out.fill(0.0);
-                        (false, None)
-                    } else {
-                        let heard = self.heard(rune_core::time::now(), written, padding, rate, started, drift.bias);
-                        let off = fill(&mut guard, out, channels, rate, anchor.position(heard));
-                        (true, off)
-                    }
-                };
-                if self.render.ReleaseBuffer(free, 0).is_ok() {
-                    written += u64::from(free);
-                }
-                if alive && !started {
-                    started = self.client.Start().is_ok();
-                    if started {
-                        since = Some(rune_core::time::now());
-                    }
-                }
-                (alive, off)
             };
             if !alive {
+                drop(buf_guard);
                 break;
+            }
+            // SAFETY: `GetBuffer(free)` succeeded for `self.format`, so non-null `data` points to
+            // `free * self.format.block_align` writable bytes valid until `buf_guard` releases it,
+            // disjoint from our thread-local initialized `scratch`. Never forms `&mut [f32]` over
+            // uninitialized or potentially unaligned WASAPI memory.
+            let write_res = unsafe { write_wasapi_f32_buffer(data, free as usize, self.format, &scratch) };
+            if write_res.is_err() {
+                drop(buf_guard);
+                continue;
+            }
+            if buf_guard.release(free, 0).is_ok() {
+                written += u64::from(free);
+            }
+            if !started {
+                // SAFETY: Starts playback on this thread's initialized WASAPI client.
+                started = unsafe { self.client.Start() }.is_ok();
+                if started {
+                    since = Some(rune_core::time::now());
+                }
             }
             let since_start = since.map(|t| rune_core::time::now().saturating_duration_since(t));
             if let Some(nudge) = drift.observe(off, since_start) {

@@ -162,3 +162,34 @@ fn drift_smooths_before_nudging_and_learns_start_bias_during_settle_only() {
     assert!(later.is_some_and(|n| n > NUDGE));
     assert_eq!(drift.bias, settled_bias);
 }
+
+#[test]
+fn fill_writes_through_wasapi_helper_into_unaligned_uninit_buffer() {
+    let stereo = Sound { channels: 2, rate: 1000 };
+    let queue = Queue::new(stereo);
+    queue.set_gain(0.5);
+    queue.push_pcm(0.0, vec![1.0, -2.0, 4.0, -6.0, 8.0, -10.0], 0.0);
+
+    let format = WasapiSampleFormat::ieee_float(stereo.channels).unwrap();
+    let frames = 3usize;
+    let layout = format.f32_buffer_layout(frames).unwrap();
+    let mut scratch = vec![0.0_f32; layout.samples];
+    fill(&mut queue.feed.lock().unwrap(), &mut scratch, usize::from(stereo.channels), f64::from(stereo.rate), 0.0);
+
+    let mut backing = [std::mem::MaybeUninit::<u8>::uninit(); 32];
+    let offset = 1usize;
+    // SAFETY: `offset + layout.byte_len <= backing.len()` and `backing` is exclusively owned.
+    let dst = unsafe { backing.as_mut_ptr().cast::<u8>().add(offset) };
+    // SAFETY: `dst` is valid for `layout.byte_len` writable bytes disjoint from `scratch`.
+    let written = unsafe { write_wasapi_f32_buffer(dst, frames, format, &scratch) }.unwrap();
+    assert_eq!(written, layout.byte_len);
+
+    let bytes: Vec<u8> = backing[offset..offset + written]
+        .iter()
+        .map(|b| {
+            // SAFETY: `write_wasapi_f32_buffer` initialized all `written` bytes at `offset`.
+            unsafe { b.assume_init() }
+        })
+        .collect();
+    assert_eq!(decode_f32_samples(&bytes), [0.5, -1.0, 2.0, -3.0, 4.0, -5.0]);
+}
