@@ -261,18 +261,18 @@ fn icon_button<S: 'static>(
 /// cleanly without SVG/resvg. Rotating by `±FRAC_PI_2` with [`El::mirror_in_rtl`] gives crisp
 /// left/right chevrons that automatically mirror under `Flow::Rtl`.
 fn chevron_shape(size: f32, color: Color) -> Shape {
-    let m = size * 0.25;
-    let c = size * 0.5;
-    let pts = vec![[m, size - m], [c, m + 0.5], [size - m, size - m]];
-    Shape::new().stroke_with(pts, false, 1.25, LineCap::Round, color)
+    // 7×3 span inside a 16×16 box (~99° obtuse angle, centered at (8, 8)).
+    let s = size / 16.0;
+    let pts = vec![[4.5 * s, 9.5 * s], [8.0 * s, 6.5 * s], [11.5 * s, 9.5 * s]];
+    Shape::new().stroke_with(pts, false, 1.0, LineCap::Round, color)
 }
 
 fn close_shape(size: f32, color: Color) -> Shape {
     let m = size * 0.27;
     let hi = size - m;
     Shape::new()
-        .line([m, m], [hi, hi], 1.25, LineCap::Round, color)
-        .line([hi, m], [m, hi], 1.25, LineCap::Round, color)
+        .line([m, m], [hi, hi], 1.0, LineCap::Round, color)
+        .line([hi, m], [m, hi], 1.0, LineCap::Round, color)
 }
 
 fn download_shape(size: f32, color: Color) -> Shape {

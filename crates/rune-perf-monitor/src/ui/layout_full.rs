@@ -71,8 +71,9 @@ pub(crate) fn render_bottom_full<S: 'static>(ctx: &PanelViewCtx<'_, S>) -> El {
     let card_h = bottom_full_height(ctx.avail_height);
     let inner_h = card_h - 20.0;
     let alloc_h = 14.0f32;
-    let unstacked_plot_h = (inner_h - 93.0).max(34.0);
-    let stacked_plot_h = (inner_h - 116.0).max(34.0);
+    // Fixed siblings + gaps + tray pads with inline alloc label: 61 + alloc_h = 75 (unstacked), + 23 = 98 (stacked).
+    let unstacked_plot_h = (inner_h - 75.0).max(34.0);
+    let stacked_plot_h = (inner_h - 98.0).max(34.0);
     let spark_h = (inner_h - 89.0).max(40.0);
     let full_reserve = BOTTOM_CTL_RIGHT + BOTTOM_CTL_PAIR_W - 14.0;
     let show_mem = card_w >= 720.0;
@@ -245,7 +246,8 @@ pub(crate) fn render_right_full<S: 'static>(ctx: &PanelViewCtx<'_, S>) -> El {
         inner_h
     };
     let alloc_h = 15.0f32;
-    let plot_h = (frame_h - 117.0).max(34.0);
+    // Fixed siblings + gaps + tray pads (stacked, inline alloc label): 61 + 15 + 23 = 99.
+    let plot_h = (frame_h - 99.0).max(34.0);
     let ring_size: f32 = if inner_w >= 300.0 {
         84.0
     } else if inner_w >= 230.0 {

@@ -662,12 +662,15 @@ fn headless_runtime_polish_radius_rtl_chevron_close_hint_tooltips_and_heap_row()
         Some("Hide performance monitor")
     );
 
-    // BottomFull & RightFull keep "Heap live" rendered alongside 3 custom PerfByteGauge rows.
+    // BottomFull & RightFull keep "Heap live" rendered alongside 3 custom PerfByteGauge rows,
+    // reclaim the 18 pt allocation-footer reserve into the histogram tray, and restore the
+    // leading "Cache" label + right-aligned text_chrome hit rates in Stages.
     for layout in [PerfLayout::BottomFull, PerfLayout::RightFull] {
         rt.state.panel.set_layout(layout);
         rt.invalidate();
         rt.frame(1.0 / 60.0);
-        let texts: Vec<String> = rt.elements().into_iter().filter_map(|e| e.text).collect();
+        let elems = rt.elements();
+        let texts: Vec<String> = elems.iter().filter_map(|e| e.text.clone()).collect();
         assert!(
             texts.iter().any(|t| t == "Heap live"),
             "missing Heap live row in {layout:?}: {texts:?}"
@@ -676,6 +679,45 @@ fn headless_runtime_polish_radius_rtl_chevron_close_hint_tooltips_and_heap_row()
             texts.iter().any(|t| t == "host.cache_a"),
             "missing custom gauge row in {layout:?}"
         );
+        if layout == PerfLayout::BottomFull {
+            // inner_h = 204, unstacked plot_h = 204 - 75 = 129, tray_h = 135 (exact fit).
+            let tray = elem_by_key(&elems, "bf-hist-tray");
+            assert!(
+                (tray.target[3] - 135.0).abs() < 0.5,
+                "expected reclaimed bf-hist-tray height 135, got {}",
+                tray.target[3]
+            );
+        } else {
+            // RightFull shows inline cache footer with leading "Cache" and right-aligned values.
+            assert!(texts.iter().any(|t| t == "Cache"), "missing Cache footer label");
+            let cache_row = elem_by_key(&elems, "rf-caches");
+            let app_item = elem_by_key(&elems, "rf-ca");
+            let row_right = cache_row.target[0] + cache_row.target[2];
+            let app_right = app_item.target[0] + app_item.target[2];
+            assert!(
+                (row_right - app_right).abs() < 1.5,
+                "expected right-aligned cache footer (row_right={row_right}, app_right={app_right})"
+            );
+            let rf_cm_idx = elems
+                .iter()
+                .position(|e| e.key.as_deref() == Some("rf-cm"))
+                .expect("rf-cm");
+            let val_el = elems
+                .iter()
+                .filter(|e| e.parent == Some(rf_cm_idx))
+                .nth(1)
+                .expect("rf-cm value text");
+            assert_eq!(val_el.text_color, Some(PerfTheme::dark().text_chrome));
+            assert!((val_el.text_style.as_ref().unwrap().size - 11.0).abs() < 1e-3);
+            assert!((val_el.text_style.as_ref().unwrap().weight - 500.0).abs() < 1e-3);
+            // inner_h = 652, frame_h = floor(652 * 0.37) = 241, plot_h = 241 - 99 = 142, tray_h = 148.
+            let tray = elem_by_key(&elems, "rf-hist-tray");
+            assert!(
+                (tray.target[3] - 148.0).abs() < 0.5,
+                "expected reclaimed rf-hist-tray height 148, got {}",
+                tray.target[3]
+            );
+        }
         #[cfg(target_os = "windows")]
         for win_label in ["RSS", "Shared WS", "Commit", "Heap live"] {
             assert!(

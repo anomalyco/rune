@@ -366,7 +366,7 @@ pub(crate) fn render_memory_section<S: 'static>(
         gauges_digest,
         *theme,
     );
-    let body = rune::memo(format!("{key_prefix}-mem-body"), mem_body_ver, || {
+    let body = rune::memo(format!("{key_prefix}-mbody"), mem_body_ver, || {
         let mut sec = col()
             .key(format!("{key_prefix}-mbody"))
             .w_full()

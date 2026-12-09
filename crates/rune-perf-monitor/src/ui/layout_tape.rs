@@ -238,7 +238,7 @@ pub(crate) fn render_bottom_tape<S: 'static>(ctx: &PanelViewCtx<'_, S>) -> El {
             f32_canon_bits(ceil),
             *theme,
         );
-        let tray = rune::memo("bt-tray-memo", tray_ver, || {
+        let tray = rune::memo("bt-tray", tray_ver, || {
             let opts = ChartOpts {
                 ceil_ms: Some(ceil),
                 ..ChartOpts::default()
@@ -360,7 +360,7 @@ pub(crate) fn render_right_tape<S: 'static>(ctx: &PanelViewCtx<'_, S>) -> El {
         track_w as i32,
         *theme,
     );
-    let tray = rune::memo("rt-tray-memo", tray_ver, || {
+    let tray = rune::memo("rt-tray", tray_ver, || {
         let tape_opts = ChartOpts {
             ceil_ms: Some(ceil),
             ..ChartOpts::default()
@@ -458,7 +458,7 @@ pub(crate) fn render_right_tape<S: 'static>(ctx: &PanelViewCtx<'_, S>) -> El {
         }
         if show_mini_spark {
             let spark_ver = (ctx.pub_rev, p.revision, p.status, track_w as i32, *theme);
-            let mini_tray = rune::memo("rt-mem-tray-memo", spark_ver, || {
+            let mini_tray = rune::memo("rt-mem-tray", spark_ver, || {
                 chart_tray(
                     "rt-mem-tray",
                     theme,
