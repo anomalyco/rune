@@ -39,7 +39,7 @@ fn rgba_at(bgra: &[u8], w: u32, x: u32, y: u32) -> [u8; 4] {
 fn enable_strict_keep<S: 'static>(_rt: &mut Runtime<S>) {
     #[cfg(debug_assertions)]
     {
-        _enable_strict_keep(&mut rt);
+        _rt.core_mut().paint.keep.strict_check = true;
     }
 }
 

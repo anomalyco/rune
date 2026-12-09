@@ -504,7 +504,7 @@ impl ColorMatrix {
             return;
         }
         let inv = 1.0 / 255.0;
-        for px in pixels.chunks_exact_mut(4) {
+        for px in pixels.as_chunks_mut::<4>().0 {
             let out = self.apply_srgb([
                 px[0] as f32 * inv,
                 px[1] as f32 * inv,
@@ -525,7 +525,7 @@ impl ColorMatrix {
             return;
         }
         let inv = 1.0 / 255.0;
-        for px in pixels.chunks_exact_mut(4) {
+        for px in pixels.as_chunks_mut::<4>().0 {
             let out = self.apply_premul(
                 [
                     px[2] as f32 * inv,
