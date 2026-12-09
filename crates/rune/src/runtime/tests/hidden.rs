@@ -476,3 +476,97 @@ fn hidden_modal_does_not_trap_focus_or_block_clicks() {
     assert_eq!(rt.try_click("bg"), Ok(()));
     assert_eq!(rt.state.bg_clicks, 1);
 }
+
+#[test]
+fn hidden_clears_selection_and_suppresses_spurious_far_from_bottom_and_reveal() {
+    struct State {
+        hidden: bool,
+        far_reports: Vec<bool>,
+    }
+    fn view(s: &State, _: &mut Cx<State>) -> El {
+        let font = crate::TextStyle::new(14.0, 400.0);
+        let mut rows = col().w(200.0);
+        for i in 0..15 {
+            rows = rows.child(el().key(format!("r{i}")).size(200.0, 40.0));
+        }
+        col().key("root").size(240.0, 320.0).child(
+            col()
+                .key("panel")
+                .size(240.0, 320.0)
+                .hidden(s.hidden)
+                .child(
+                    col()
+                        .key("rows")
+                        .selection_group(true)
+                        .child(text("Selectable text").key("txt").font(font).w(200.0).selectable(true)),
+                )
+                .child(
+                    col()
+                        .key("vp")
+                        .size(200.0, 200.0)
+                        .scroll(ScrollSpec { stick_bottom: false })
+                        .on_far_from_bottom(40.0, |s: &mut State, far| s.far_reports.push(far))
+                        .child(rows),
+                ),
+        )
+    }
+
+    let txt_idx = |rt: &Runtime<State>| {
+        rt.tree.nodes.iter().position(|n| n.key.as_deref() == Some("txt")).expect("text node")
+    };
+
+    let mut rt = Runtime::new(
+        State { hidden: false, far_reports: Vec::new() },
+        view,
+        (240.0, 320.0),
+        Env::new(true, 1.0),
+    );
+    rt.frame(0.0);
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.state.far_reports, vec![true], "initial top offset is far from bottom");
+
+    // Scroll close enough to bottom that `max - offset` (100) <= viewport (200) -> far = false,
+    // while still > `min` (40) so a zeroed hidden viewport height would spuriously flip far = true.
+    rt.update(|_, tx| tx.scroll_to_instant("vp", 0.0, 300.0));
+    rt.frame(0.0);
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.state.far_reports, vec![true, false]);
+    assert!((scroll_state(&rt, "vp").max - 400.0).abs() < 1e-3);
+
+    // Select text inside the subtree before hiding.
+    rt.update(|_, tx| tx.select_all_text("rows"));
+    rt.frame(0.0);
+    assert_eq!(rt.selected_text().as_deref(), Some("Selectable text"));
+    assert!(!rt.is_text_hidden(txt_idx(&rt)));
+
+    // Hide the subtree: active selection clears, is_text_hidden reports true,
+    // on_far_from_bottom does not fire spuriously, and scroll_into_view does not zero scroll.max.
+    rt.update(|s, _| s.hidden = true);
+    rt.frame(0.0);
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.selected_text(), None, "hiding a subtree must clear active selection");
+    assert!(rt.is_text_hidden(txt_idx(&rt)), "hidden text must report is_text_hidden");
+    assert_eq!(
+        rt.state.far_reports,
+        vec![true, false],
+        "hiding viewport must not fire spurious on_far_from_bottom(true)"
+    );
+    rt.update(|_, tx| tx.scroll_into_view("r0"));
+    rt.frame(0.0);
+    assert!(
+        (scroll_state(&rt, "vp").max - 400.0).abs() < 1e-3,
+        "scroll_into_view on hidden viewport must not overwrite scroll.max"
+    );
+    assert!(
+        (scroll_state(&rt, "vp").offset - 300.0).abs() < 1e-3,
+        "scroll_into_view on hidden viewport must not move saved offset"
+    );
+
+    // Un-hiding restores layout cleanly without spurious far_from_bottom transitions.
+    rt.update(|s, _| s.hidden = false);
+    rt.frame(0.0);
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.state.far_reports, vec![true, false]);
+    assert!((scroll_state(&rt, "vp").offset - 300.0).abs() < 1e-3);
+    assert!((scroll_state(&rt, "vp").max - 400.0).abs() < 1e-3);
+}

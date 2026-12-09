@@ -278,6 +278,7 @@ impl RuntimeCore {
         let margin = self.node(&path).map_or(0.0, |n| f64::from(n.scroll_edges.margin));
         let Some(&id) = self.tree.path_ids.get(path.as_str()) else { return (false, None) };
         let Some(&s_idx) = self.tree.node_index.get(&id) else { return (false, None) };
+        if self.tree.nodes[s_idx].hidden { return (false, None); }
         // Intersect the scroll viewport's vertical span with `visual_viewport_y` / `keyboard_inset`
         // so soft keyboards and shifted visual viewports do not obscure revealed targets.
         let [_, sy] = scrolled_delta_f64(&self.tree.nodes, &self.scroll.scrolls, &self.commit.virtuals, s_idx);

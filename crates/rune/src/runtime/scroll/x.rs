@@ -861,6 +861,7 @@ impl RuntimeCore {
                     Some((v, left, width, f64::from(list.viewport)))
                 });
             let Some((v, left, width, viewport)) = geometry else { return };
+            if self.tree.nodes[v].hidden { return; }
             let (margin, id) = (f64::from(self.tree.nodes[v].scroll_edges.margin), self.tree.nodes[v].id);
             let max = self.scroll_overflow_x(v).max(0.0);
             let Some(st) = self.scroll.scrolls.get_mut(&id) else { return };

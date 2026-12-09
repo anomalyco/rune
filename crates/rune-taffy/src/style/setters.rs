@@ -516,6 +516,8 @@ impl CompactStyle {
             Some(b) => *b,
             None => self.to_style(),
         };
+        let restore = (s.display == Display::None)
+            .then(|| if has_grid_container_fields(&s) { Display::Grid } else { Display::Flex });
         let outer = Style {
             display: if s.display == Display::None { Display::None } else { Display::Flex },
             flex_direction: FlexDirection::Column,
@@ -536,8 +538,8 @@ impl CompactStyle {
             grid_column: s.grid_column,
             ..Style::DEFAULT
         };
-        if s.display == Display::None {
-            s.display = if has_grid_container_fields(&s) { Display::Grid } else { Display::Flex };
+        if let Some(d) = restore {
+            s.display = d;
         }
         s.position = Position::Relative;
         s.inset = Rect {
