@@ -434,3 +434,45 @@ fn log_tracks_up_to_64_dirty_spans_before_falling_back_to_full_copy() {
     queue.submit([enc3.finish()]);
     assert_eq!(read(&device, &out), model);
 }
+
+/// Idle buffer spares stay warm across short gaps and are released back to Metal after
+/// `SPARE_IDLE_TICKS` idle submits/polls without a storage swap.
+#[test]
+fn idle_spares_trim_after_cooldown_and_reclaim_metal_buffers() {
+    use wgpu::BufferUsages as B;
+    let (device, queue) = gpu();
+    let source = buffer(&device, 4096, B::COPY_SRC | B::COPY_DST);
+    let out = buffer(&device, 4096, B::COPY_DST | B::MAP_READ);
+    let initial = vec![0xABu8; 4096];
+    assert!(write_in_place(&source, 0, &initial));
+
+    // Hold `current` in an encoder so a write allocates one spare.
+    let mut enc = device.create_command_encoder(&Default::default());
+    enc.copy_buffer_to_buffer(&source, 0, &out, 0, 4096);
+    let cb = enc.finish();
+    let updated = vec![0xCDu8; 4096];
+    assert!(write_in_place(&source, 0, &updated));
+    assert_eq!(swaps(&source).0, 1, "one spare retained after swap");
+
+    // Submitting + waiting once keeps the spare warm (cooldown not reached yet).
+    let idx = queue.submit([cb]);
+    device.poll(wgpu::PollType::Wait { submission_index: Some(idx), timeout: None }).unwrap();
+    assert_eq!(swaps(&source).0, 1, "spare stays warm during active frames");
+
+    #[cfg(feature = "test-gpu-counters")]
+    let live_with_spare = live(&device);
+
+    // Drive idle polls through the cooldown threshold so the idle spare is released.
+    for _ in 0..super::store::SPARE_IDLE_TICKS {
+        device.poll(wgpu::PollType::Poll).unwrap();
+    }
+    assert_eq!(swaps(&source).0, 0, "idle spare must be trimmed after cooldown");
+    #[cfg(feature = "test-gpu-counters")]
+    assert_eq!(live(&device), live_with_spare - 1, "trimmed spare released its Metal buffer");
+
+    // Subsequent writes and copies still land intact.
+    let mut enc2 = device.create_command_encoder(&Default::default());
+    enc2.copy_buffer_to_buffer(&source, 0, &out, 0, 4096);
+    queue.submit([enc2.finish()]);
+    assert_eq!(read(&device, &out), updated);
+}

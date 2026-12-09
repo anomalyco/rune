@@ -6,13 +6,14 @@ use super::*;
 use crate::text::QueuedFill;
 
 /// The fill pass's pipeline and what it draws with: the outline store, stand-ins for the atlas
-/// and images (a page can't be read while it's drawn into), and a page-sized projection.
+/// and images (a page can't be read while it's drawn into), and one projection uniform + bind
+/// group per page height so encoding avoids `copy_buffer_to_buffer` blits.
 pub(super) struct FillPass {
     pipeline: wgpu::RenderPipeline,
-    projection: wgpu::Buffer,
-    /// `projection` for each page height, copied in before each page's pass.
-    projections: wgpu::Buffer,
-    bind: wgpu::BindGroup,
+    /// One 16-byte projection uniform per page height (`ATLAS_START_ROWS` doubling up to `ATLAS_SIZE`).
+    projections: Vec<wgpu::Buffer>,
+    /// Bind group paired with each entry in `projections`.
+    binds: Vec<wgpu::BindGroup>,
     instances: rune_staging::GrowBuffer,
 }
 
@@ -40,21 +41,25 @@ impl FillPass {
     }
 
     pub(super) fn from_pipeline(device: &wgpu::Device, pipeline: wgpu::RenderPipeline, bindings: FillBindings<'_>) -> FillPass {
-        let projection = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("atlas fill projection"), size: 16, usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false,
-        });
-        // One projection per page height a page can have (`ATLAS_START_ROWS` doubling up to
-        // `ATLAS_SIZE`): each pass copies its page's into `projection` first.
-        let heights: Vec<f32> = std::iter::successors(Some(ATLAS_START_ROWS), |h| (*h < ATLAS_SIZE).then_some(h * 2)).map(|h| h as f32).collect();
-        let projections = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("atlas fill projections"), size: 16 * heights.len() as u64, usage: wgpu::BufferUsages::COPY_SRC, mapped_at_creation: true,
-        });
-        if let Ok(mut range) = projections.slice(..).get_mapped_range_mut() {
-            let all: Vec<f32> = heights.iter().flat_map(|h| [0.0, 0.0, ATLAS_SIZE as f32, *h]).collect();
-            range.copy_from_slice(bytemuck::cast_slice(&all));
-        }
-        projections.unmap();
-        let bind = Self::bind(device, &bindings, &projection);
+        // One projection uniform + bind group per page height a page can have (`ATLAS_START_ROWS`
+        // doubling up to `ATLAS_SIZE`): selecting by height avoids `copy_buffer_to_buffer` blits.
+        let projections: Vec<wgpu::Buffer> = std::iter::successors(Some(ATLAS_START_ROWS), |h| (*h < ATLAS_SIZE).then_some(h * 2))
+            .map(|h| {
+                let buf = device.create_buffer(&wgpu::BufferDescriptor {
+                    label: Some("atlas fill projection"),
+                    size: 16,
+                    usage: wgpu::BufferUsages::UNIFORM,
+                    mapped_at_creation: true,
+                });
+                if let Ok(mut range) = buf.slice(..).get_mapped_range_mut() {
+                    let vals = [0.0f32, 0.0, ATLAS_SIZE as f32, h as f32];
+                    range.copy_from_slice(bytemuck::cast_slice(&vals));
+                }
+                buf.unmap();
+                buf
+            })
+            .collect();
+        let binds = projections.iter().map(|p| Self::bind(device, &bindings, p)).collect();
         let instances = rune_staging::GrowBuffer::new(
             device,
             "instances",
@@ -63,7 +68,7 @@ impl FillPass {
             64,
             0,
         );
-        FillPass { pipeline, projection, projections, bind, instances }
+        FillPass { pipeline, projections, binds, instances }
     }
 
     pub(super) fn pipeline(&self) -> &wgpu::RenderPipeline {
@@ -76,7 +81,7 @@ impl FillPass {
 
     /// Binds a new outline texture.
     pub(super) fn rebind(&mut self, device: &wgpu::Device, bindings: FillBindings<'_>) {
-        self.bind = Self::bind(device, &bindings, &self.projection);
+        self.binds = self.projections.iter().map(|p| Self::bind(device, &bindings, p)).collect();
     }
 
     /// Writes the instances of `pages`' fills through `staging`, for [`FillPass::encode`]: the
@@ -98,8 +103,8 @@ impl FillPass {
     /// Records the fills `stage` wrote into `encoder`: one pass a page, each drawing into it.
     fn encode(&self, encoder: &mut wgpu::CommandEncoder, pages: &[(&wgpu::Texture, std::ops::Range<u32>)]) {
         for (texture, range) in pages {
-            let at = u64::from((texture.height() / ATLAS_START_ROWS).max(1).ilog2()) * 16;
-            encoder.copy_buffer_to_buffer(&self.projections, at, &self.projection, 0, 16);
+            let slot = ((texture.height() / ATLAS_START_ROWS).max(1).ilog2() as usize)
+                .min(self.binds.len().saturating_sub(1));
             let view = texture.create_view(&Default::default());
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("atlas fill"),
@@ -115,7 +120,7 @@ impl FillPass {
                 multiview_mask: None,
             });
             pass.set_pipeline(&self.pipeline);
-            pass.set_bind_group(0, &self.bind, &[]);
+            pass.set_bind_group(0, &self.binds[slot], &[]);
             pass.set_vertex_buffer(0, self.instances.slice(..));
             pass.draw(0..4, range.clone());
         }

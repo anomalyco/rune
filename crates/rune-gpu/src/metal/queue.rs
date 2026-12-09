@@ -1,0 +1,201 @@
+//! Queue operations: buffer/texture writes, command-buffer submission, and drawable presentation.
+
+use std::sync::Arc;
+use std::sync::atomic::Ordering;
+
+#[cfg(debug_assertions)]
+use objc2_foundation::NSString;
+use objc2_metal::{MTLBlitCommandEncoder, MTLCommandBuffer, MTLDrawable};
+use objc2::runtime::ProtocolObject;
+use wgpu::custom::*;
+
+use crate::lazy_init::{Event, SubresourceRange};
+use super::encode::{MetalCommandBuffer, TextureCopy, buffer_to_texture, is_full_mip, place, replace_texture};
+use super::resource::{BufferRaw, MetalBuffer, MetalTexture};
+use super::submit::{Callback, Held, Keep};
+use super::surface::MetalOutput;
+use super::write_check::{BufferSide, Span, check_write, check_write_buffer};
+use super::Shared;
+
+#[derive(Debug)]
+pub(crate) struct MetalQueue(pub(super) Arc<Shared>);
+
+impl QueueInterface for MetalQueue {
+    #[allow(unsafe_code)]
+    fn write_buffer(&self, buffer: &DispatchBuffer, offset: wgpu::BufferAddress, data: &[u8]) {
+        let metal = buffer.as_custom::<MetalBuffer>().expect("a Metal buffer");
+        let store = &metal.store;
+        if !store.is_valid() { return }
+        if let Err(err) = check_write_buffer(BufferSide { size: store.size(), usage: metal.usage }, offset, data.len() as u64) {
+            self.0.report(
+                wgpu::ErrorFilter::Validation,
+                format!("Queue::write_buffer: invalid write ({err:?}), which wgpu reports as a validation error"),
+            );
+            return;
+        }
+        if data.is_empty() { return }
+        // Written now if nothing recorded uses the storage (even for a pinned buffer), or into a
+        // spare if only submitted work does: an encoder recorded earlier and submitted later must
+        // read these bytes too. Staged, it pins the storage, since a later swap would copy the
+        // rest without this write. An encoder counts in `recording` before it reads any storage,
+        // which it does under the store's lock, the one `may_swap` is asked under.
+        if store.pinned() {
+            if store.write_idle(&self.0, offset, data) { return }
+        } else {
+            let idle = || self.0.recording.load(Ordering::Acquire) == 0;
+            if store.write_ahead(&self.0, offset, data, idle) { return }
+        }
+        let Some(staging) = BufferRaw::with_bytes(&self.0, data, Some("rune metal write_buffer")) else {
+            self.0.report(
+                wgpu::ErrorFilter::OutOfMemory,
+                format!("Queue::write_buffer: Metal could not allocate {}-byte staging buffer", data.len()),
+            );
+            return;
+        };
+        let Some(target) = store.gpu_write() else { return };
+        let staging = Arc::new(staging);
+        self.0.upload(|blit| {
+            // SAFETY: both ranges are in bounds, checked by `check_write_buffer` above.
+            unsafe { blit.copyFromBuffer_sourceOffset_toBuffer_destinationOffset_size(&staging.raw, 0, &target.raw, offset as usize, data.len()) }
+        }, [staging.clone() as _, target.clone() as _], None);
+    }
+    fn create_staging_buffer(&self, _: wgpu::BufferSize) -> Option<DispatchQueueWriteBuffer> { None }
+    fn validate_write_buffer(&self, _: &DispatchBuffer, _: wgpu::BufferAddress, _: wgpu::BufferSize) -> Option<()> { Some(()) }
+    fn write_staging_buffer(&self, _: &DispatchBuffer, _: wgpu::BufferAddress, _: &DispatchQueueWriteBuffer) {
+        super::unsupported!("Queue::write_buffer_with")
+    }
+    fn write_texture(&self, dst: wgpu::TexelCopyTextureInfo<'_>, data: &[u8], layout: wgpu::TexelCopyBufferLayout, size: wgpu::Extent3d) {
+        let texture = dst.texture.as_custom::<MetalTexture>().expect("a Metal texture").raw.clone();
+        if !texture.is_valid() { return }
+        let span = match check_write(place(&dst, &texture), size, layout, data.len()) {
+            Ok(Some(span)) => span,
+            Ok(None) => return,
+            Err(err) => {
+                self.0.report(
+                    wgpu::ErrorFilter::Validation,
+                    format!("Queue::write_texture: invalid write ({err:?}), which wgpu reports as a validation error"),
+                );
+                return;
+            }
+        };
+        if dst.aspect == wgpu::TextureAspect::All
+            && self.0.recording.load(Ordering::Acquire) == 0
+            && texture.wait_idle(&self.0)
+        {
+            replace_texture(&texture, dst.mip_level, dst.origin, data, span, size);
+            return;
+        }
+        let data = &data[span.bytes()];
+        let mut span = span.rebased();
+        let packed_buf;
+        let data = if texture.format.is_compressed() {
+            let block = texture.format.block_copy_size(None).unwrap_or(1) as usize;
+            let (bw, bh) = texture.format.block_dimensions();
+            if size.height.div_ceil(bh) == 1 && size.depth_or_array_layers == 1 {
+                let row_bytes = size.width.div_ceil(bw) as usize * block;
+                span = Span::packed(data.len(), row_bytes, row_bytes);
+                data
+            } else if let Some((packed, row_bytes, image_bytes)) =
+                crate::features::pack_block_rows(data, texture.format, size, span.row(), span.image())
+            {
+                span = Span::packed(packed.len(), row_bytes, image_bytes);
+                packed_buf = packed;
+                packed_buf.as_slice()
+            } else {
+                data
+            }
+        } else {
+            data
+        };
+        if let Some(lazy) = &texture.lazy_init && lazy.has_uninit() {
+            let range = SubresourceRange {
+                base_mip: dst.mip_level,
+                mips: 1,
+                base_layer: dst.origin.z,
+                layers: size.depth_or_array_layers,
+            };
+            let event = if is_full_mip(&texture, dst.mip_level, dst.origin, size) {
+                Event::WriteFull(range)
+            } else {
+                Event::WritePartial(range)
+            };
+            self.0.clear_effects(&texture, lazy.step(event));
+        }
+        let Some(staging) = BufferRaw::with_bytes(&self.0, data, Some("rune metal write_texture")) else {
+            self.0.report(
+                wgpu::ErrorFilter::OutOfMemory,
+                format!("Queue::write_texture: Metal could not allocate {}-byte staging buffer", data.len()),
+            );
+            return;
+        };
+        let staging = Arc::new(staging);
+        let uses = texture.uses.clone();
+        self.0.upload(
+            |blit| buffer_to_texture(blit, &staging.raw, span, TextureCopy { texture: &texture, aspect: dst.aspect, mip: dst.mip_level, origin: dst.origin }, size),
+            [staging.clone() as _, texture.clone() as _],
+            uses.as_ref(),
+        );
+    }
+    fn submit(&self, command_buffers: &mut dyn Iterator<Item = DispatchCommandBuffer>) -> u64 {
+        let last = {
+            let mut st = self.0.lock();
+            self.0.flush_held(&mut st);
+            self.0.commit_clears(&mut st);
+            self.0.commit_uploads(&mut st);
+            for buffer in command_buffers {
+                let Some(recorded) = buffer.as_custom::<MetalCommandBuffer>().and_then(MetalCommandBuffer::take) else { continue };
+                self.0.flush_held(&mut st);
+                let drawable = recorded.drawable;
+                let (cb, keep) = recorded.close();
+                st.last += 1;
+                let value = st.last;
+                if drawable {
+                    st.held = Some(Held { cb, value, keep });
+                } else {
+                    self.0.commit_pending(&mut st, value, cb, keep, None);
+                }
+            }
+            st.last
+        };
+        self.0.retire();
+        self.0.tick_spares();
+        last
+    }
+    fn get_timestamp_period(&self) -> f32 { self.0.timestamp_period }
+    fn on_submitted_work_done(&self, callback: BoxSubmittedWorkDoneCallback) { self.0.after(Callback::Done(callback)) }
+    fn compact_blas(&self, blas: &DispatchBlas) -> (Option<u64>, DispatchBlas) { super::ray_query::compact_blas(&self.0, blas) }
+    fn present(&self, detail: &DispatchSurfaceOutputDetail) {
+        let Some(output) = detail.as_custom::<MetalOutput>() else { return };
+        let Some(drawable) = &output.drawable else { return };
+        let mtl_drawable = ProtocolObject::<dyn MTLDrawable>::from_ref(&**drawable);
+        let wait_cb = {
+            let mut st = self.0.lock();
+            let Held { cb, value, keep } = match st.held.take() {
+                Some(held) => held,
+                None => {
+                    let Some(cb) = self.0.command_buffer() else {
+                        let lost = self.0.record_lost(&mut st, wgpu::DeviceLostReason::Unknown, "Metal could not create a command buffer".to_owned());
+                        drop(st);
+                        if lost { self.0.dispatch(); }
+                        return;
+                    };
+                    #[cfg(debug_assertions)]
+                    cb.setLabel(Some(&NSString::from_str("rune metal present")));
+                    st.last += 1;
+                    Held { cb, value: st.last, keep: Keep::default() }
+                }
+            };
+            if !output.transaction {
+                cb.presentDrawable(mtl_drawable);
+            }
+            let wait_cb = output.transaction.then(|| cb.clone());
+            self.0.commit_pending(&mut st, value, cb, keep, Some(drawable.clone()));
+            st.frames.push_back(value);
+            wait_cb
+        };
+        if let Some(cb) = wait_cb {
+            cb.waitUntilScheduled();
+            mtl_drawable.present();
+        }
+    }
+}

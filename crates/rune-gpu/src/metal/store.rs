@@ -19,6 +19,8 @@ use super::resource::BufferRaw;
 const SPARES: usize = 2;
 /// Written ranges remembered, to bring a spare up to date by copying only what it misses.
 const LOG: usize = 64;
+/// Consecutive submits or device polls without a swap before idle spares are released back to Metal.
+pub(super) const SPARE_IDLE_TICKS: u32 = 8;
 
 /// Swaps made in the process. A pass that sees it change rebinds its buffers' current storage.
 pub(super) static SWAPS: AtomicU64 = AtomicU64::new(0);
@@ -43,6 +45,10 @@ struct Slots {
     log: VecDeque<(u64, Range<u64>)>,
     /// Earlier storage, and how many writes it holds.
     spares: VecDeque<(Arc<BufferRaw>, u64)>,
+    /// Consecutive queue submits or device polls since the last storage swap.
+    idle_ticks: u32,
+    /// Whether this store is currently registered in `Shared::spare_stores`.
+    registered: bool,
     swaps: u64,
     /// Bytes swaps copied forward, for tests.
     #[cfg(test)]
@@ -76,7 +82,8 @@ impl Store {
     pub(super) fn new(raw: BufferRaw) -> Self {
         let size = raw.size;
         let slots = Slots {
-            current: Some(Arc::new(raw)), writes: 0, log: VecDeque::new(), spares: VecDeque::new(), swaps: 0,
+            current: Some(Arc::new(raw)), writes: 0, log: VecDeque::new(), spares: VecDeque::new(),
+            idle_ticks: 0, registered: false, swaps: 0,
             #[cfg(test)]
             copied: 0,
         };
@@ -86,7 +93,8 @@ impl Store {
     /// An invalid store for a buffer whose Metal allocation returned `nil`.
     pub(super) fn invalid(size: u64) -> Self {
         let slots = Slots {
-            current: None, writes: 0, log: VecDeque::new(), spares: VecDeque::new(), swaps: 0,
+            current: None, writes: 0, log: VecDeque::new(), spares: VecDeque::new(),
+            idle_ticks: 0, registered: false, swaps: 0,
             #[cfg(test)]
             copied: 0,
         };
@@ -130,7 +138,7 @@ impl Store {
     /// keep reading the old bytes. False if the buffer is invalid, pinned, spare allocation
     /// returns `nil`, or `may_swap`, asked under the store's lock, says the old storage must take
     /// the write too, so it must be staged.
-    pub(super) fn write_ahead(&self, shared: &Shared, offset: u64, data: &[u8], may_swap: impl FnOnce() -> bool) -> bool {
+    pub(super) fn write_ahead(self: &Arc<Self>, shared: &Shared, offset: u64, data: &[u8], may_swap: impl FnOnce() -> bool) -> bool {
         assert!(offset.checked_add(data.len() as u64).is_some_and(|end| end <= self.size), "a write past the end of a buffer");
         if self.pinned() { return false }
         if self.write_idle(shared, offset, data) { return true }
@@ -163,10 +171,53 @@ impl Store {
         let Some(old) = slots.current.replace(next) else { unreachable!("checked above") };
         slots.spares.push_back((old, held));
         if slots.spares.len() > SPARES { slots.spares.pop_front(); }
+        slots.idle_ticks = 0;
+        let register = !slots.registered;
+        if register { slots.registered = true; }
         slots.write(offset, data);
         slots.swaps += 1;
+        drop(slots);
         SWAPS.fetch_add(1, Ordering::Relaxed);
+        if register { shared.register_spare_store(self); }
         true
+    }
+
+    /// Advances the idle cooldown for this store's spares, releasing idle allocations
+    /// (`Arc::strong_count == 1`) once `SPARE_IDLE_TICKS` consecutive submits/polls pass without
+    /// a swap. Returns `true` while spares remain and this store should stay tracked.
+    pub(super) fn tick_idle_spares(&self) -> bool {
+        let mut dropped = Vec::new();
+        let keep_registered = {
+            let mut slots = self.slots.lock();
+            if slots.spares.is_empty() {
+                slots.idle_ticks = 0;
+                slots.registered = false;
+                return false;
+            }
+            slots.idle_ticks = slots.idle_ticks.saturating_add(1);
+            if slots.idle_ticks >= SPARE_IDLE_TICKS {
+                let mut i = 0;
+                while i < slots.spares.len() {
+                    if idle(&slots.spares[i].0) {
+                        if let Some((raw, _)) = slots.spares.remove(i) {
+                            dropped.push(raw);
+                        }
+                    } else {
+                        i += 1;
+                    }
+                }
+            }
+            if slots.spares.is_empty() {
+                slots.idle_ticks = 0;
+                slots.registered = false;
+                false
+            } else {
+                true
+            }
+        };
+        // Drop Metal buffer allocations outside the store lock.
+        drop(dropped);
+        keep_registered
     }
 
     /// Spares held and swaps made, for tests.
@@ -179,4 +230,39 @@ impl Store {
     /// Bytes swaps copied forward, for tests.
     #[cfg(test)]
     pub(super) fn copied(&self) -> u64 { self.slots.lock().copied }
+}
+
+impl Shared {
+    pub(super) fn register_spare_store(&self, store: &Arc<Store>) {
+        let mut stores = self.spare_stores.lock();
+        stores.push(Arc::downgrade(store));
+        self.has_spares.store(true, Ordering::Release);
+    }
+
+    /// Advances idle cooldowns on tracked buffer stores and drops idle spares once unused past
+    /// `SPARE_IDLE_TICKS`. Fast-paths with one atomic load when no store holds spares.
+    pub(super) fn tick_spares(&self) {
+        if !self.has_spares.load(Ordering::Acquire) {
+            return;
+        }
+        let batch = {
+            let mut stores = self.spare_stores.lock();
+            if stores.is_empty() {
+                self.has_spares.store(false, Ordering::Release);
+                return;
+            }
+            std::mem::take(&mut *stores)
+        };
+        let mut keep = Vec::new();
+        for weak in batch {
+            if let Some(store) = weak.upgrade()
+                && store.tick_idle_spares()
+            {
+                keep.push(weak);
+            }
+        }
+        let mut stores = self.spare_stores.lock();
+        stores.extend(keep);
+        self.has_spares.store(!stores.is_empty(), Ordering::Release);
+    }
 }

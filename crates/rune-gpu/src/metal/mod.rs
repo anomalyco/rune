@@ -99,6 +99,7 @@ mod pipeline;
 mod query;
 #[cfg(all(test, target_os = "macos"))]
 mod query_tests;
+mod queue;
 mod ray_query;
 #[cfg(all(test, target_os = "macos"))]
 mod ray_query_tests;
@@ -247,7 +248,7 @@ pub fn instance() -> wgpu::Instance {
 
 /// Whether `queue` is this backend's.
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
-pub(crate) fn owns(queue: &wgpu::Queue) -> bool { queue.as_custom::<submit::MetalQueue>().is_some() }
+pub(crate) fn owns(queue: &wgpu::Queue) -> bool { queue.as_custom::<queue::MetalQueue>().is_some() }
 
 /// Staging's in-place writer: a Metal buffer the GPU only reads takes writes into its storage.
 fn write_in_place(buffer: &wgpu::Buffer, offset: u64, data: &[u8]) -> bool {
@@ -257,12 +258,14 @@ fn write_in_place(buffer: &wgpu::Buffer, offset: u64, data: &[u8]) -> bool {
     b.store.write_ahead(&b.shared, offset, data, || true)
 }
 
-/// Staging's in-place texture rectangle writer: an idle Apple Silicon shared texture takes an
-/// arbitrary sub-rectangle via `replaceRegion`, falling back to staged blits while in flight.
+/// Staging's in-place texture rectangle writer: an Apple Silicon shared texture takes an
+/// arbitrary sub-rectangle via `replaceRegion`, waiting for committed in-flight GPU work
+/// referencing it instead of falling back to a blit encoder, and falling back only while an
+/// unsubmitted encoder or queued upload still references it.
 fn write_texture_rect_in_place(texture: &wgpu::Texture, x: u32, y: u32, width: u32, height: u32, data: &[u8]) -> bool {
     let Some(tex) = texture.as_custom::<resource::MetalTexture>() else { return false };
     let Some(shared) = &tex.shared else { return false };
-    if !tex.raw.is_idle(shared) { return false }
+    if !tex.raw.wait_idle(shared) { return false }
     encode::replace_texture_rect(&tex.raw, x, y, width, height, data)
 }
 
