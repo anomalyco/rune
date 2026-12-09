@@ -11,6 +11,7 @@ const H: u32 = 96;
 fn frames(device: &wgpu::Device, queue: &wgpu::Queue) -> Vec<Vec<u16>> {
     let fmt = wgpu::TextureFormat::Rgba16Float;
     let mut fx = FxRenderer::new(device, fmt, FxOptions { dither: false });
+    fx.set_fire_sim_sync_warmup(true);
     fx.set_fire_sim(device, true);
     let target = device.create_texture(&wgpu::TextureDescriptor {
         label: None,

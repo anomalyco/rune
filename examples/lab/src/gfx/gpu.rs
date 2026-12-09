@@ -216,7 +216,7 @@ pub(super) struct Res {
 }
 
 impl Res {
-    pub(super) fn new(device: &wgpu::Device, queue: &wgpu::Queue, device_key: DeviceKey, size: (u32, u32), format: wgpu::TextureFormat, ui: &mut rune::render::Renderer) -> Res {
+    pub(super) fn new(device: &wgpu::Device, queue: &wgpu::Queue, device_key: DeviceKey, size: (u32, u32), format: wgpu::TextureFormat, ui: &mut rune::render::Renderer, prev_fx: Option<FxRenderer>) -> Res {
         use wgpu::TextureUsages as U;
         ui.add_format(device, HDR);
         let rt = U::RENDER_ATTACHMENT | U::TEXTURE_BINDING;
@@ -253,11 +253,12 @@ impl Res {
             format,
             pyramid: MaskPyramid::new(device, size.0, size.1),
             light: None,
-            fx: {
+            fx: prev_fx.unwrap_or_else(|| {
                 let mut fx = FxRenderer::new(device, HDR, FxOptions { dither: false });
+                fx.set_fire_sim_sync_warmup(rune::is_headless());
                 fx.set_fire_sim(device, true);
                 fx
-            },
+            }),
             timer: Timer::new(device, queue),
             scene,
             backdrop,

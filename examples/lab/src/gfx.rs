@@ -144,8 +144,8 @@ impl Compositor<Lab> for LabGfx {
         let device_key = f.device_key();
         let rebuilt = self.res.as_ref().is_none_or(|r| r.device_key != device_key || r.size != f.size || r.format != f.format);
         if rebuilt {
-            self.res = None;
-            self.res = Some(Res::new(f.device, f.queue, device_key, f.size, f.format, f.ui));
+            let prev_fx = self.res.take().filter(|r| r.device_key == device_key).map(|r| r.fx);
+            self.res = Some(Res::new(f.device, f.queue, device_key, f.size, f.format, f.ui, prev_fx));
         }
         self.view_pending = false;
         f.device.poll(wgpu::PollType::Poll).ok();

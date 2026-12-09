@@ -26,6 +26,11 @@ const MIN_CELL_PT: f64 = 1.0;
 const SOFT_MAX_CELL_PT: f64 = 3.0;
 const MIN_GRID_AXIS: u32 = 8;
 const MAX_GRID_AXIS: u32 = 512;
+/// Maximum cell-size coarsening ratio allowed when reusing an existing grid across domain resizes
+/// (e.g. animated flame height). Beyond this, a fresh grid at the ideal resolution is allocated.
+const MAX_REUSE_CELL_RATIO: f64 = 1.75;
+/// Maximum allocated-to-desired cell count ratio allowed when reusing a grid after shrinking.
+const MAX_REUSE_AREA_RATIO: u64 = 3;
 const SLOTS: usize = 80;
 const SLOT: usize = 256;
 
@@ -58,11 +63,15 @@ const _: () = {
     assert!(std::mem::offset_of!(SimUniform, fire2) == 80);
 };
 
-/// Which fire a grid serves: grids are matched by (seed, style, size) and serve one fire per frame.
+/// Which fire a grid serves: grids are matched by `(seed, style)` and serve one fire per frame.
+/// Domain resizes within tolerance reuse the grid by scaling `cell` instead of resetting warmup.
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct Claim {
-    key: (u32, u32, u32, u32),
-    /// Where the fire's domain was when it last claimed the grid (pt).
+    key: (u32, u32),
+    /// Allocated texture dimensions `[nx, ny]` of this grid.
+    n: [u32; 2],
+    /// Reference point (pt) where the fire last claimed the grid (bottom-center of `domain`, so
+    /// animating flame height keeps distance at 0).
     origin: [f32; 2],
     /// The frame it last claimed the grid.
     used: u64,
@@ -76,19 +85,67 @@ impl Claim {
     }
 }
 
-/// The grid a fire with `key` at `origin` takes this frame: an unclaimed one with the same key,
-/// the nearest to where it was, so identical fires each keep their own state. None: make one.
-fn pick(claims: impl Iterator<Item = Claim>, key: (u32, u32, u32, u32), origin: [f32; 2], frame: u64) -> Option<usize> {
+#[inline]
+fn safe_dim(v: f32) -> f64 {
+    if v.is_finite() { f64::from(v).max(1.0) } else { 1.0 }
+}
+
+/// Cell size (pt) that covers `domain` using an existing grid of resolution `cand_n`, or `None`
+/// when reusing `cand_n` would stretch cells past `MAX_REUSE_CELL_RATIO` or keep more than
+/// `MAX_REUSE_AREA_RATIO`× as many cells as `desired_n`.
+fn reuse_cell(domain: Rect, cand_n: [u32; 2], desired_n: [u32; 2], desired_cell: f32) -> Option<f32> {
+    if cand_n == desired_n {
+        return Some(desired_cell);
+    }
+    let w = safe_dim(domain.w);
+    let h = safe_dim(domain.h);
+    let needed = (w / f64::from(cand_n[0])).max(h / f64::from(cand_n[1]));
+    let cell = needed.max(MIN_CELL_PT);
+    let desired = f64::from(desired_cell);
+    if !cell.is_finite() || !desired.is_finite() || cell > desired * MAX_REUSE_CELL_RATIO {
+        return None;
+    }
+    let cand_cells = u64::from(cand_n[0]) * u64::from(cand_n[1]);
+    let desired_cells = u64::from(desired_n[0]) * u64::from(desired_n[1]);
+    if cand_cells > desired_cells.saturating_mul(MAX_REUSE_AREA_RATIO) {
+        return None;
+    }
+    let cell_f32 = cell as f32;
+    (cell_f32.is_finite() && cell_f32 > 0.0).then_some(cell_f32)
+}
+
+/// The grid a fire with `key` at `origin` takes this frame: an unclaimed compatible grid with the
+/// same `(seed, style)`, preferring nearest origin, then exact dimension match, then recency.
+/// Returns `(index, cell)` or `None` to allocate a new grid at `desired_n`.
+fn pick(
+    claims: impl Iterator<Item = Claim>,
+    key: (u32, u32),
+    origin: [f32; 2],
+    domain: Rect,
+    desired_n: [u32; 2],
+    desired_cell: f32,
+    frame: u64,
+) -> Option<(usize, f32)> {
     let dist = |c: &Claim| (c.origin[0] - origin[0]).powi(2) + (c.origin[1] - origin[1]).powi(2);
-    claims.enumerate().filter(|(_, c)| c.key == key && c.used != frame).min_by(|a, b| dist(&a.1).total_cmp(&dist(&b.1))).map(|(i, _)| i)
+    claims
+        .enumerate()
+        .filter(|(_, c)| c.key == key && c.used != frame)
+        .filter_map(|(i, c)| reuse_cell(domain, c.n, desired_n, desired_cell).map(|cell| (i, c, cell)))
+        .min_by(|a, b| {
+            dist(&a.1)
+                .total_cmp(&dist(&b.1))
+                .then_with(|| (a.1.n != desired_n).cmp(&(b.1.n != desired_n)))
+                .then_with(|| frame.saturating_sub(a.1.used).cmp(&frame.saturating_sub(b.1.used)))
+        })
+        .map(|(i, _, cell)| (i, cell))
 }
 
 /// Choose cell size (pt) and grid resolution `[nx, ny]` covering `domain`.
 /// Preserves the 16k-cell target with `cell` in `[1, 3]` pt for typical domains, raising `cell`
 /// above 3 pt only when needed to enforce `MAX_GRID_AXIS` and `MAX_CELLS`.
 fn grid_layout(domain: Rect) -> ([u32; 2], f32) {
-    let w = if domain.w.is_finite() { f64::from(domain.w).max(1.0) } else { 1.0 };
-    let h = if domain.h.is_finite() { f64::from(domain.h).max(1.0) } else { 1.0 };
+    let w = safe_dim(domain.w);
+    let h = safe_dim(domain.h);
     let area = w * h;
     let soft = (area / TARGET_CELLS).sqrt().clamp(MIN_CELL_PT, SOFT_MAX_CELL_PT);
     let area_floor = (area / f64::from(MAX_CELLS)).sqrt();
@@ -159,11 +216,18 @@ fn step_time(anchor: f32, tail_steps: usize, k: usize) -> f32 {
 /// Steps to run for a grid at `clock` to reach `target`, honoring `warmup_budget` per frame.
 /// New grids and backwards time jumps reset and warm up for `WARMUP_STEPS` (72 fixed 1/60 s steps =
 /// 1.2 s), emitting at most `warmup_budget` steps per frame (`6` by default, `72` when synchronous
-/// warmup is enabled). Frozen (`reduced_motion`) grids finish warming up to their initial anchor
-/// time and then stop. Once settled (`warmup_remaining == 0`), hitches run at most `MAX_STEPS` and
-/// skip the rest.
+/// warmup is enabled). Frozen (`reduced_motion`) grids report `is_animating() == false` so
+/// event-driven hosts stop ticking after frame 1 and should not animate a rising warmup ramp: they
+/// always settle in a single pass using the full `WARMUP_STEPS` budget and then stop. Non-finite
+/// `target` values fall back to the last finite clock time (or `0.0`) to prevent poisoning. Once
+/// settled (`warmup_remaining == 0`), hitches run at most `MAX_STEPS` and skip the rest.
 fn schedule(clock: SimClock, target: f32, frozen: bool, warmup_budget: usize) -> Scheduled {
-    let budget = warmup_budget.clamp(1, WARMUP_STEPS);
+    let target = if target.is_finite() {
+        target
+    } else {
+        clock.target.filter(|v| v.is_finite()).or_else(|| clock.t.filter(|v| v.is_finite())).unwrap_or(0.0)
+    };
+    let budget = if frozen { WARMUP_STEPS } else { warmup_budget.clamp(1, WARMUP_STEPS) };
     match (clock.t, clock.target) {
         (Some(t), _) if frozen && clock.warmup_remaining == 0 => Scheduled {
             steps: 0,
@@ -174,7 +238,7 @@ fn schedule(clock: SimClock, target: f32, frozen: bool, warmup_budget: usize) ->
         },
         (Some(t), tgt) if frozen => {
             let tail_steps = clock.warmup_remaining;
-            let anchor = tgt.unwrap_or(t + tail_steps as f32 * DT);
+            let anchor = tgt.filter(|v| v.is_finite()).unwrap_or(t + tail_steps as f32 * DT);
             let steps = tail_steps.min(budget);
             let rem = tail_steps - steps;
             let t_end = anchor - rem as f32 * DT;
@@ -379,21 +443,20 @@ impl Sims {
     /// Returns the grid index (see `final_view`) and the grid's extent in pt (whole cells, so a
     /// little larger than `domain`).
     pub fn plan(&mut self, device: &wgpu::Device, layer: &FxLayer, p: &FireParams, domain: Rect, frozen: bool) -> (usize, [f32; 2]) {
-        let (n, cell) = grid_layout(domain);
-        let style = p.style as u32;
-        let key = (layer.seed, style, n[0], n[1]);
-        let origin = [domain.x, domain.y];
-        let claim = Claim { key, origin, used: self.frame };
-        let idx = match pick(self.grids.iter().map(|g| g.claim), key, origin, self.frame) {
-            Some(i) => i,
+        let (desired_n, desired_cell) = grid_layout(domain);
+        let key = (layer.seed, p.style as u32);
+        let origin = [domain.x + domain.w * 0.5, domain.y + domain.h];
+        let (idx, n, cell) = match pick(self.grids.iter().map(|g| g.claim), key, origin, domain, desired_n, desired_cell, self.frame) {
+            Some((i, cell)) => (i, self.grids[i].n, cell),
             None => {
-                self.grids.push(self.grid(device, n, claim));
-                self.grids.len() - 1
+                let claim = Claim { key, n: desired_n, origin, used: self.frame };
+                self.grids.push(self.grid(device, desired_n, claim));
+                (self.grids.len() - 1, desired_n, desired_cell)
             }
         };
         let warmup_budget = self.warmup_budget();
         let g = &mut self.grids[idx];
-        g.claim = claim;
+        g.claim = Claim { key, n, origin, used: self.frame };
         let sched = schedule(g.clock, layer.time, frozen, warmup_budget);
         let s = layer.shape;
         let r = s.rect;
@@ -567,13 +630,17 @@ mod tests {
     use super::*;
 
     /// `Sims::plan`'s bookkeeping without the GPU.
-    fn claim(grids: &mut Vec<Claim>, key: (u32, u32, u32, u32), origin: [f32; 2], frame: u64) -> usize {
-        let i = pick(grids.iter().copied(), key, origin, frame).unwrap_or_else(|| {
-            grids.push(Claim { key, origin, used: frame });
-            grids.len() - 1
-        });
-        grids[i] = Claim { key, origin, used: frame };
-        i
+    fn claim_domain(grids: &mut Vec<Claim>, key: (u32, u32), origin: [f32; 2], domain: Rect, frame: u64) -> (usize, f32) {
+        let (desired_n, desired_cell) = grid_layout(domain);
+        let (i, n, cell) = match pick(grids.iter().copied(), key, origin, domain, desired_n, desired_cell, frame) {
+            Some((i, cell)) => (i, grids[i].n, cell),
+            None => {
+                grids.push(Claim { key, n: desired_n, origin, used: frame });
+                (grids.len() - 1, desired_n, desired_cell)
+            }
+        };
+        grids[i] = Claim { key, n, origin, used: frame };
+        (i, cell)
     }
 
     const DISPATCHES_PER_STEP: usize = 5 + JACOBI;
@@ -584,25 +651,63 @@ mod tests {
 
     #[test]
     fn identical_fires_get_their_own_grids_and_free_them_after_grace() {
-        let key = (1, 0, 40, 30);
+        let key = (1, 0);
+        let dom = Rect::new(0.0, 0.0, 40.0, 30.0);
         let mut grids = Vec::new();
-        let (a, b) = (claim(&mut grids, key, [0.0, 0.0], 1), claim(&mut grids, key, [300.0, 0.0], 1));
+        let (a, _) = claim_domain(&mut grids, key, [0.0, 0.0], dom, 1);
+        let (b, _) = claim_domain(&mut grids, key, [300.0, 0.0], dom, 1);
         assert_ne!(a, b, "same seed and size, two grids");
         // Next frame, listed the other way round and moved a little: each keeps its grid.
-        assert_eq!(claim(&mut grids, key, [302.0, 1.0], 2), b);
-        assert_eq!(claim(&mut grids, key, [1.0, 0.0], 2), a);
+        assert_eq!(claim_domain(&mut grids, key, [302.0, 1.0], dom, 2).0, b);
+        assert_eq!(claim_domain(&mut grids, key, [1.0, 0.0], dom, 2).0, a);
         assert_eq!(grids.len(), 2);
         // The second fire vanishes after frame 2: retained across the grace window, then dropped.
         for f in 3..=(2 + GRID_GRACE_FRAMES) {
-            assert_eq!(claim(&mut grids, key, [1.0, 0.0], f), a);
+            assert_eq!(claim_domain(&mut grids, key, [1.0, 0.0], dom, f).0, a);
             grids.retain(|c| c.alive(f + 1));
             assert_eq!(grids.len(), 2, "grid b retained during grace frame {f}");
         }
         let expiry_frame = 2 + 1 + GRID_GRACE_FRAMES + 1;
-        claim(&mut grids, key, [1.0, 0.0], expiry_frame - 1);
+        claim_domain(&mut grids, key, [1.0, 0.0], dom, expiry_frame - 1);
         grids.retain(|c| c.alive(expiry_frame));
         assert_eq!(grids.len(), 1);
         assert_eq!(grids[0].origin, [1.0, 0.0]);
+    }
+
+    #[test]
+    fn animated_domain_height_reuses_grid_and_completes_warmup() {
+        let key = (7, 0);
+        let mut grids: Vec<Claim> = Vec::new();
+        let mut clocks: Vec<SimClock> = Vec::new();
+        let w = 509.5_f32;
+        let base_y = 254.0_f32;
+        // Mirrors an animated blaze sweeping height 64 -> 134 pt over 30 frames at 60 Hz.
+        for f in 0..30u64 {
+            let blaze = f as f32 / 29.0;
+            let height = 64.0 + 70.0 * blaze;
+            let h = (height * 2.6 + 16.0).max(182.4);
+            let dom = Rect::new(0.0, base_y - h, w, h);
+            let origin = [dom.x + dom.w * 0.5, dom.y + dom.h];
+            let (idx, cell) = claim_domain(&mut grids, key, origin, dom, f + 1);
+            if idx == clocks.len() {
+                clocks.push(SimClock::default());
+            }
+            let n = grids[idx].n;
+            assert!(f64::from(n[0]) * f64::from(cell) >= f64::from(w) * 0.999_99);
+            assert!(f64::from(n[1]) * f64::from(cell) >= f64::from(h) * 0.999_99);
+            let s = schedule(clocks[idx], (f + 1) as f32 * DT, false, WARMUP_STEPS_PER_FRAME);
+            assert_eq!(s.start.is_reset(), f == 0, "frame {f} must not reset warmup");
+            clocks[idx] = s.next;
+        }
+        assert_eq!(grids.len(), 1, "animated flame height must reuse one grid");
+        assert_eq!(clocks[0].warmup_remaining, 0, "warmup must finish during animated resize");
+        // Drastic shrink or growth outside tolerance allocates a new grid instead of stretching/wasting.
+        let big = Rect::new(0.0, 0.0, 1440.0, 360.0);
+        let small = Rect::new(0.0, 0.0, 64.0, 64.0);
+        let (bn, bc) = grid_layout(big);
+        let (sn, sc) = grid_layout(small);
+        assert!(reuse_cell(small, bn, sn, sc).is_none(), "drastic shrink must reallocate");
+        assert!(reuse_cell(big, sn, bn, bc).is_none(), "drastic growth must reallocate");
     }
 
     #[test]
@@ -678,28 +783,61 @@ mod tests {
     }
 
     #[test]
-    fn frozen_grid_amortizes_to_initial_anchor_then_freezes() {
+    fn frozen_grid_settles_synchronously_in_one_frame_then_freezes() {
         let t0_anchor = 2.5_f32;
-        let sync = schedule(SimClock::default(), t0_anchor, true, WARMUP_STEPS);
-        let sync_times: Vec<u32> = (0..sync.steps).map(|k| step_time(sync.anchor, sync.tail_steps, k).to_bits()).collect();
-
-        let mut clock = SimClock::default();
-        let mut amort_times = Vec::new();
-        for f in 0..WARMUP_STEPS.div_ceil(WARMUP_STEPS_PER_FRAME) {
-            // Advancing layer.time while frozen must not drag the settled pose away from frame 0.
-            let s = schedule(clock, t0_anchor + f as f32 * 0.25, true, WARMUP_STEPS_PER_FRAME);
-            assert_eq!(s.steps, WARMUP_STEPS_PER_FRAME);
-            assert_eq!(s.start.is_reset(), f == 0);
-            for k in 0..s.steps {
-                amort_times.push(step_time(s.anchor, s.tail_steps, k).to_bits());
-            }
-            clock = s.next;
-        }
-        assert_eq!(clock, settled(t0_anchor));
-        assert_eq!(amort_times, sync_times);
-        let after = schedule(clock, 99.0, true, WARMUP_STEPS_PER_FRAME);
+        // Even with the default amortized budget (6), reduced_motion settles all 72 steps on frame 1.
+        let f1 = schedule(SimClock::default(), t0_anchor, true, WARMUP_STEPS_PER_FRAME);
+        assert!(f1.start.is_reset());
+        assert_eq!(f1.steps, WARMUP_STEPS);
+        assert_eq!(f1.next, settled(t0_anchor));
+        let after = schedule(f1.next, 99.0, true, WARMUP_STEPS_PER_FRAME);
         assert_eq!(after.steps, 0);
         assert_eq!(after.next, settled(t0_anchor));
+
+        // Toggling reduced_motion on mid-warmup finishes remaining steps in one pass without reset.
+        let live = schedule(SimClock::default(), t0_anchor, false, WARMUP_STEPS_PER_FRAME);
+        assert_eq!(live.steps, WARMUP_STEPS_PER_FRAME);
+        let finish = schedule(live.next, t0_anchor + 1.0, true, WARMUP_STEPS_PER_FRAME);
+        assert!(!finish.start.is_reset());
+        assert_eq!(finish.steps, WARMUP_STEPS - WARMUP_STEPS_PER_FRAME);
+        assert_eq!(finish.next, settled(t0_anchor));
+    }
+
+    #[test]
+    fn non_finite_layer_time_is_sanitized_for_active_and_frozen_grids() {
+        for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            // New active grid falls back to 0.0 and stays finite & bounded.
+            let a_new = schedule(SimClock::default(), bad, false, WARMUP_STEPS_PER_FRAME);
+            assert!(a_new.start.is_reset());
+            assert_eq!(a_new.steps, WARMUP_STEPS_PER_FRAME);
+            assert_eq!(a_new.next.target, Some(0.0));
+            assert!(a_new.next.t.is_some_and(f32::is_finite));
+            for k in 0..a_new.steps {
+                assert!(step_time(a_new.anchor, a_new.tail_steps, k).is_finite());
+            }
+
+            // New frozen grid falls back to 0.0 instead of permanently poisoning SimClock.
+            let f_new = schedule(SimClock::default(), bad, true, WARMUP_STEPS_PER_FRAME);
+            assert!(f_new.start.is_reset());
+            assert_eq!(f_new.steps, WARMUP_STEPS);
+            assert_eq!(f_new.next, settled(0.0));
+
+            // Mid-warmup active grid preserves its prior target without spurious reset.
+            let mid = schedule(SimClock::default(), 3.0, false, WARMUP_STEPS_PER_FRAME).next;
+            let a_mid = schedule(mid, bad, false, WARMUP_STEPS_PER_FRAME);
+            assert!(!a_mid.start.is_reset());
+            assert_eq!(a_mid.steps, WARMUP_STEPS_PER_FRAME);
+            assert_eq!(a_mid.next.target, Some(3.0));
+            assert_eq!(a_mid.next.warmup_remaining, WARMUP_STEPS - 2 * WARMUP_STEPS_PER_FRAME);
+
+            // Settled active & frozen grids emit 0 steps and retain their finite timestamp.
+            let s_act = schedule(settled(2.0), bad, false, WARMUP_STEPS_PER_FRAME);
+            assert_eq!(s_act.steps, 0);
+            assert_eq!(s_act.next, settled(2.0));
+            let s_frz = schedule(settled(2.0), bad, true, WARMUP_STEPS_PER_FRAME);
+            assert_eq!(s_frz.steps, 0);
+            assert_eq!(s_frz.next, settled(2.0));
+        }
     }
 
     #[test]

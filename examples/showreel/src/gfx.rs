@@ -180,6 +180,7 @@ impl Compositor<State> for Gfx {
             self.fx = None;
             let cache = f.pipeline_cache();
             let mut fx = FxRenderer::with_pipeline_cache(device, f.format, FxOptions { dither: true }, cache.as_ref());
+            fx.set_fire_sim_sync_warmup(rune::is_headless());
             fx.set_fire_sim(device, true);
             self.fx = Some(FxCache { device_key, format: f.format, fx, compiled_pipelines: 0 });
         }
