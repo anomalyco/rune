@@ -16,7 +16,7 @@ use wayland_protocols::xdg::shell::client::xdg_surface::{self, XdgSurface};
 use wayland_protocols::xdg::shell::client::xdg_toplevel::{self, XdgToplevel};
 use wayland_protocols::xdg::shell::client::xdg_wm_base::{self, XdgWmBase};
 
-use super::{RawParent, attach_raw, shutdown};
+use super::{RawParent, attach_raw, has_controller, is_display_dead, mark_display_dead, shutdown};
 use crate::platform::wayland::wire_test_support::{push_str, push_u32, send_done, send_msg, u32_at};
 use crate::window::spec::TransientOutcome;
 
@@ -364,5 +364,125 @@ fn in_process_toplevel_parent_works_even_without_xdg_importer() -> std::io::Resu
     shutdown();
     drop((child_tl, child_xdg, child_surf, parent_tl, parent_xdg, parent_surf, wm_base, compositor, globals, host_queue, host));
     thread.join().unwrap();
+    Ok(())
+}
+
+#[test]
+fn mark_display_dead_skips_wire_destroys_disarms_attach_and_shutdown_clears_for_reentry() -> std::io::Result<()> {
+    shutdown();
+    let (client, server) = UnixStream::pair()?;
+    let MockCompositor { log, op_rx, thread } = spawn_mock_compositor(server, true, true, None);
+
+    let host = Connection::from_socket(client).expect("socket connection");
+    let (globals, host_queue) = registry_queue_init::<HostState>(&host).expect("host globals");
+    let qh = host_queue.handle();
+    let compositor = globals.bind::<WlCompositor, _, _>(&qh, 1..=6, ()).expect("compositor");
+    let wm_base = globals.bind::<XdgWmBase, _, _>(&qh, 1..=5, ()).expect("wm_base");
+    let parent_surf = compositor.create_surface(&qh, ());
+    let parent_xdg = wm_base.get_xdg_surface(&parent_surf, &qh, ());
+    let parent_tl = parent_xdg.get_toplevel(&qh, ());
+    let surf = compositor.create_surface(&qh, ());
+    let xdg_surf = wm_base.get_xdg_surface(&surf, &qh, ());
+    let toplevel = xdg_surf.get_toplevel(&qh, ());
+    host_queue.flush().expect("flush");
+
+    let display = display_handle(&host);
+    let display_ptr = host.display().id().as_ptr() as usize;
+    let win = window_handle(&surf);
+    let tl = Some(toplevel_ptr(&toplevel));
+
+    let (guard, outcome) = attach_raw(display, win, tl, RawParent::Foreign("portal-handle-dead"), true);
+    assert_eq!(outcome, TransientOutcome::Applied);
+    assert!(guard.is_some());
+    let _ = wait_for(&op_rx, |op| matches!(op, WireOp::SetModal(_)));
+    assert!(has_controller(display_ptr));
+    assert!(!is_display_dead(display_ptr));
+
+    mark_display_dead(display_ptr);
+    assert!(is_display_dead(display_ptr));
+
+    let (dead_foreign_guard, dead_foreign_outcome) =
+        attach_raw(display, win, tl, RawParent::Foreign("after-dead"), true);
+    assert!(dead_foreign_guard.is_none());
+    assert_eq!(dead_foreign_outcome, TransientOutcome::Unsupported);
+
+    let (dead_tl_guard, dead_tl_outcome) =
+        attach_raw(display, win, tl, RawParent::Toplevel(toplevel_ptr(&parent_tl)), true);
+    assert!(dead_tl_guard.is_none());
+    assert_eq!(dead_tl_outcome, TransientOutcome::Unsupported);
+
+    // Clear controllers before dropping the surviving TransientGuard (matches post-run_app exit).
+    shutdown();
+    assert!(!has_controller(display_ptr));
+    assert!(!is_display_dead(display_ptr));
+    drop(guard);
+
+    host.roundtrip().expect("roundtrip after dead teardown");
+    {
+        let g = log.lock().unwrap();
+        assert!(!g.ops.iter().any(|op| matches!(
+            op,
+            WireOp::DestroyDialog(_)
+                | WireOp::DestroyImported(_)
+                | WireOp::DestroyImporter(_)
+                | WireOp::DestroyWmDialog(_)
+                | WireOp::ToplevelSetParent { .. }
+        )));
+        assert!(!g.ops.iter().any(|op| matches!(op, WireOp::Import { handle, .. } if handle == "after-dead")));
+    }
+
+    // Re-entering on the same display pointer after shutdown allocates a fresh live controller.
+    let (re_guard, re_outcome) = attach_raw(display, win, tl, RawParent::Foreign("reentry-handle"), false);
+    assert_eq!(re_outcome, TransientOutcome::Applied);
+    assert!(re_guard.is_some());
+    assert!(has_controller(display_ptr));
+    assert!(!is_display_dead(display_ptr));
+    assert_eq!(log.lock().unwrap().importer_binds, 2);
+
+    drop(re_guard);
+    shutdown();
+    let new_importer_id = log.lock().unwrap().importer_id;
+    let _ = wait_for(&op_rx, |op| *op == WireOp::DestroyImporter(new_importer_id));
+
+    drop((toplevel, xdg_surf, surf, parent_tl, parent_xdg, parent_surf, wm_base, compositor, globals, host_queue, host));
+    thread.join().unwrap();
+    Ok(())
+}
+
+#[test]
+fn mark_display_dead_survives_host_disconnect_before_shutdown_and_guard_drop() -> std::io::Result<()> {
+    shutdown();
+    let (client, server) = UnixStream::pair()?;
+    let MockCompositor { op_rx, thread, .. } = spawn_mock_compositor(server, true, true, None);
+
+    let host = Connection::from_socket(client).expect("socket connection");
+    let (globals, host_queue) = registry_queue_init::<HostState>(&host).expect("host globals");
+    let qh = host_queue.handle();
+    let compositor = globals.bind::<WlCompositor, _, _>(&qh, 1..=6, ()).expect("compositor");
+    let wm_base = globals.bind::<XdgWmBase, _, _>(&qh, 1..=5, ()).expect("wm_base");
+    let surf = compositor.create_surface(&qh, ());
+    let xdg_surf = wm_base.get_xdg_surface(&surf, &qh, ());
+    let toplevel = xdg_surf.get_toplevel(&qh, ());
+    host_queue.flush().expect("flush");
+
+    let display = display_handle(&host);
+    let display_ptr = host.display().id().as_ptr() as usize;
+    let win = window_handle(&surf);
+    let tl = Some(toplevel_ptr(&toplevel));
+
+    let (guard, outcome) = attach_raw(display, win, tl, RawParent::Foreign("portal-disconnect"), true);
+    assert_eq!(outcome, TransientOutcome::Applied);
+    assert!(guard.is_some());
+    let _ = wait_for(&op_rx, |op| matches!(op, WireOp::SetModal(_)));
+    assert!(host.backend().last_error().is_none());
+
+    // Simulate clean wl_display_disconnect (last_error() stays None) before shutdown/guard drop.
+    mark_display_dead(display_ptr);
+    drop((toplevel, xdg_surf, surf, wm_base, compositor, globals, host_queue, host));
+    thread.join().unwrap();
+
+    shutdown();
+    assert!(!has_controller(display_ptr));
+    drop(guard);
     Ok(())
 }

@@ -160,10 +160,12 @@ pub(crate) fn exit_action(
 
 #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
 fn mark_wayland_display_dead(ptr: usize) {
-    crate::platform::layer_shell::SharedGlobals::mark_display_dead(ptr);
-    crate::platform::wayland::drop::mark_display_dead(ptr);
-    crate::platform::wayland::popup::wire::mark_display_dead(ptr);
-    crate::platform::wayland::serial::wire::mark_display_dead(ptr);
+    crate::platform::wayland::teardown::mark_display_dead(ptr);
+    if std::thread::panicking() {
+        crate::platform::wayland::transient::shutdown();
+        #[cfg(all(any(test, feature = "native-file-dialog"), target_os = "linux"))]
+        crate::platform::wayland::foreign::wire::shutdown();
+    }
 }
 
 /// Runs `on_drop` once with `display_ptr` on scope exit (normal return or panic unwind).
@@ -381,14 +383,9 @@ fn run_configured(factory: Factory, args: Args, config: LaunchConfig) -> Result<
     let warm_shutdown = crate::render::shutdown_prewarm();
     #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
     {
-        crate::platform::wayland::primary_selection::wire::shutdown();
-        crate::platform::wayland::drop::shutdown();
+        crate::platform::wayland::teardown::shutdown_globals();
         #[cfg(x11)]
         crate::platform::x11::drag_source::shutdown();
-        crate::platform::wayland::backdrop::shutdown();
-        crate::platform::wayland::presentation::shutdown();
-        crate::platform::wayland::popup::wire::shutdown();
-        crate::platform::wayland::serial::wire::shutdown();
     }
     crate::app::service::shutdown();
     crate::clipboard::shutdown(); // Also cover an event-loop error before `exiting`.
