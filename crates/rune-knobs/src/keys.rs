@@ -13,6 +13,12 @@ const TOGGLE_OTHER: rune::Chord = rune::Chord::new(rune::ChordKey::Char('k'))
     .with(rune::ChordMod::Primary)
     .with(rune::ChordMod::Alt)
     .with(rune::ChordMod::Shift);
+const PREV_GROUP: rune::Chord = rune::Chord::new(rune::ChordKey::Char('['))
+    .with(rune::ChordMod::Ctrl)
+    .with(rune::ChordMod::Alt);
+const NEXT_GROUP: rune::Chord = rune::Chord::new(rune::ChordKey::Char(']'))
+    .with(rune::ChordMod::Ctrl)
+    .with(rune::ChordMod::Alt);
 
 /// Default keybind that toggles the knobs panel: `⌃⌥⌘K` on macOS (`ctrl+alt+mod+k`),
 /// `Ctrl+Alt+Shift+K` on Windows and Linux.
@@ -22,6 +28,18 @@ pub fn keybind() -> rune::Keybind {
         .on_chords(rune::KeyPlatform::Linux, &[TOGGLE_OTHER])
 }
 
+/// Default keybind that steps to the previous group while the panel is open: `⌃⌥[` on macOS,
+/// `Ctrl+Alt+[` on Windows and Linux.
+pub fn prev_group_keybind() -> rune::Keybind {
+    rune::Keybind::from(PREV_GROUP)
+}
+
+/// Default keybind that steps to the next group while the panel is open: `⌃⌥]` on macOS,
+/// `Ctrl+Alt+]` on Windows and Linux.
+pub fn next_group_keybind() -> rune::Keybind {
+    rune::Keybind::from(NEXT_GROUP)
+}
+
 fn is_toggle(ev: &KeyEvent) -> bool {
     match rune::KeyPlatform::current() {
         rune::KeyPlatform::Mac => TOGGLE_MAC.matches(ev),
@@ -29,8 +47,40 @@ fn is_toggle(ev: &KeyEvent) -> bool {
     }
 }
 
+fn group_step_chord(ev: &KeyEvent, tx: Option<&rune::Tx>) -> Option<bool> {
+    let (prev, next) = match tx {
+        Some(tx) => (PREV_GROUP.matches_tx(ev, tx), NEXT_GROUP.matches_tx(ev, tx)),
+        None => (PREV_GROUP.matches(ev), NEXT_GROUP.matches(ev)),
+    };
+    if prev {
+        return Some(true);
+    }
+    if next {
+        return Some(false);
+    }
+    // Without `Tx`, macOS may deliver Option smart quotes or Ctrl ASCII bytes for `⌃⌥[` / `⌃⌥]`.
+    if tx.is_none()
+        && rune::KeyPlatform::current() == rune::KeyPlatform::Mac
+        && ev.mods.ctrl
+        && ev.mods.alt
+        && !ev.mods.cmd
+        && !ev.mods.shift
+        && let Key::Text(t) = &ev.key
+    {
+        return match t.as_str() {
+            "\u{201c}" | "\u{1b}" => Some(true),
+            "\u{2018}" | "\u{1d}" => Some(false),
+            _ => None,
+        };
+    }
+    None
+}
+
 /// ⌃⌥⌘K (`Ctrl+Alt+Shift+K` on Windows and Linux) toggles the layer, and Esc closes an open
 /// popover menu or the layer. Returns true when it took the key.
+///
+/// Use [`key_groups`] instead if you also want `⌃⌥[` / `⌃⌥]` (`Ctrl+Alt+[` / `Ctrl+Alt+]`) to
+/// switch groups while the panel is open regardless of which element has focus.
 pub fn key(k: &mut Knobs, ev: &KeyEvent) -> bool {
     if !cfg!(feature = "panel") {
         return false;
@@ -49,6 +99,25 @@ pub fn key(k: &mut Knobs, ev: &KeyEvent) -> bool {
             k.close();
         }
         return true;
+    }
+    false
+}
+
+/// Like [`key`], and while the panel is open also handles `⌃⌥[` / `⌃⌥]` (`Ctrl+Alt+[` /
+/// `Ctrl+Alt+]` on Windows and Linux) to cycle through `groups` without stealing plain typing or
+/// window/tab shortcuts.
+pub fn key_groups(k: &mut Knobs, groups: &[Group], ev: &KeyEvent) -> bool {
+    if !cfg!(feature = "panel") {
+        return false;
+    }
+    if key(k, ev) {
+        return true;
+    }
+    if k.open
+        && groups.len() > 1
+        && let Some(back) = group_step_chord(ev, None)
+    {
+        return k.step_group(groups, back);
     }
     false
 }
@@ -78,7 +147,7 @@ pub fn side_key<S: 'static>(
             return false;
         }
         let ret = tx.focused().filter(|_| !tx.text_focused());
-        let taken = k.panel_key_with_focus(groups, ev, ret);
+        let taken = k.panel_key_with_focus(groups, ev, ret, Some(tx));
         if taken {
             tx.instant();
         }
@@ -87,6 +156,39 @@ pub fn side_key<S: 'static>(
 }
 
 impl Knobs {
+    /// Steps to the previous (`back == true`) or next (`back == false`) group in `groups`,
+    /// wrapping around. Exits region-picking mode and closes any open menu.
+    pub fn step_group(&mut self, groups: &[Group], back: bool) -> bool {
+        if groups.is_empty() {
+            return false;
+        }
+        if groups.len() == 1 {
+            if self.picking || self.group.as_deref() != Some(groups[0].name) {
+                self.pick(groups[0].name);
+                return true;
+            }
+            return false;
+        }
+        let cur = self
+            .group
+            .as_deref()
+            .and_then(|name| groups.iter().position(|x| x.name == name))
+            .unwrap_or(0) as i32;
+        let next = (cur + if back { -1 } else { 1 }).rem_euclid(groups.len() as i32) as usize;
+        self.pick(groups[next].name);
+        true
+    }
+
+    /// Switches to the previous group in `groups`, wrapping to the last.
+    pub fn prev_group(&mut self, groups: &[Group]) -> bool {
+        self.step_group(groups, true)
+    }
+
+    /// Switches to the next group in `groups`, wrapping to the first.
+    pub fn next_group(&mut self, groups: &[Group]) -> bool {
+        self.step_group(groups, false)
+    }
+
     /// Opens the searchable group picker on the current group when `groups` has more than one
     /// group.
     pub fn open_groups(&mut self, groups: &[Group]) {
@@ -154,7 +256,7 @@ impl Knobs {
     /// choice knob, `/` opens the searchable group picker, Tab, ⇧Tab, `[` and `]` switch groups,
     /// and Esc closes an open popover menu or the panel. True if taken.
     pub fn panel_key(&mut self, groups: &[Group], ev: &KeyEvent) -> bool {
-        self.panel_key_with_focus(groups, ev, None)
+        self.panel_key_with_focus(groups, ev, None, None)
     }
 
     pub(crate) fn panel_key_with_focus(
@@ -162,14 +264,21 @@ impl Knobs {
         groups: &[Group],
         ev: &KeyEvent,
         focused: Option<&str>,
+        tx: Option<&rune::Tx>,
     ) -> bool {
         self.prune_menu(groups, groups.len() > 1, None);
-        if self.menu_open() {
-            return self.menu_key(groups, ev).handled;
-        }
         // Focus left the filter field without the panel hearing of it.
         if self.filtering && !self.edit.focused {
             self.filtering = false;
+        }
+        if groups.len() > 1
+            && !self.filtering
+            && let Some(back) = group_step_chord(ev, tx)
+        {
+            return self.step_group(groups, back);
+        }
+        if self.menu_open() {
+            return self.menu_key(groups, ev).handled;
         }
         if ev.mods.cmd || ev.mods.alt || ev.mods.ctrl || self.filtering {
             return false;
@@ -235,9 +344,7 @@ impl Knobs {
                     Key::Text(t) if t == "]" => false,
                     _ => return false,
                 };
-                let i = groups.iter().position(|x| x.name == g.name).unwrap_or(0) as i32;
-                let next = (i + if back { -1 } else { 1 }).rem_euclid(groups.len() as i32) as usize;
-                self.pick(groups[next].name);
+                self.step_group(groups, back);
             }
             _ => return false,
         }

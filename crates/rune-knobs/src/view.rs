@@ -2,11 +2,11 @@
 //! monochrome look (flat slider fills with a hairline handle, label left and readout right on one
 //! row, rows sharing one card, a searchable group picker, and a preset tray).
 
-use rune::{Curve, El, Icon, ScrollSpec, TextStyle, Tx, col, el, icon, row, spacer, text};
+use rune::{Cursor, Curve, Drag, El, Icon, Phase, ScrollSpec, TextStyle, Tx, col, el, icon, row, spacer, text};
 
 use crate::menu::{Host, group_picker, overlays};
 use crate::rows::{Ctx, LABEL, PAD, ROW, TITLE, VALUE, card, presets};
-use crate::{Action, Group, Knobs, Style, icons};
+use crate::{Action, Group, Knobs, PanelDrag, Style, icons};
 
 const W: f32 = 300.0;
 const CARD_W: f32 = W - 2.0 * PAD;
@@ -14,8 +14,108 @@ const CARD_W: f32 = W - 2.0 * PAD;
 /// playground's side column.
 const INLINE_CARD_W: f32 = 220.0;
 const BODY_MAX_H: f32 = 520.0;
+/// Inset from the window edges for the floating panel's default top-right dock and drag clamp.
+const MARGIN: f32 = 12.0;
+/// Header row content height (matches the header tool button height).
+const HEAD_H: f32 = 22.0;
+/// Bottom padding extending the floating header's grab zone toward the group bar / body.
+const HEAD_PAD_BOTTOM: f32 = 4.0;
+/// Total height of the floating panel's draggable header strip.
+const HEADER_STRIP_H: f32 = PAD + HEAD_H + HEAD_PAD_BOTTOM;
 
 const TAG: TextStyle = TextStyle::new(11.0, 550.0).lh(14.0);
+
+type Bounds = ((f32, f32), (f32, f32));
+
+/// Events driving the floating panel's [`PanelDrag`] state machine.
+pub(crate) enum PanelDragEvent {
+    Down { clamped: [f32; 2] },
+    Move { dx: f32, dy: f32, bounds: Option<Bounds> },
+    Up { cancelled: bool },
+}
+
+fn sanitize_offset(offset: [f32; 2]) -> [f32; 2] {
+    [
+        if offset[0].is_finite() { offset[0] } else { 0.0 },
+        if offset[1].is_finite() { offset[1] } else { 0.0 },
+    ]
+}
+
+/// Clamps the floating panel's `[dx, dy]` shift from its default top-right dock position
+/// `(layer_w - MARGIN - panel_w, MARGIN)` so the panel stays inside `MARGIN` when it fits, and
+/// keeps the draggable header reachable when the window shrinks below the panel's size.
+pub(crate) fn clamp_panel_offset(offset: [f32; 2], layer: (f32, f32), panel: (f32, f32)) -> [f32; 2] {
+    let [dx, dy] = sanitize_offset(offset);
+    let (lw, lh) = (
+        if layer.0.is_finite() { layer.0.max(0.0) } else { 0.0 },
+        if layer.1.is_finite() { layer.1.max(0.0) } else { 0.0 },
+    );
+    let (pw, ph) = (
+        if panel.0.is_finite() { panel.0.max(0.0) } else { 0.0 },
+        if panel.1.is_finite() { panel.1.max(0.0) } else { 0.0 },
+    );
+    if lw <= 0.0 || lh <= 0.0 || pw <= 0.0 || ph <= 0.0 {
+        return [dx, dy];
+    }
+    let default_x = lw - MARGIN - pw;
+    let x = if lw >= pw + 2.0 * MARGIN {
+        (default_x + dx).clamp(MARGIN, default_x)
+    } else {
+        (lw - pw).max(0.0) * 0.5
+    };
+    let default_y = MARGIN;
+    let y = if lh >= ph + 2.0 * MARGIN {
+        (default_y + dy).clamp(MARGIN, lh - MARGIN - ph)
+    } else {
+        (lh - HEADER_STRIP_H).clamp(0.0, MARGIN)
+    };
+    [x - default_x, y - default_y]
+}
+
+impl Knobs {
+    pub(crate) fn is_dragging_panel(&self) -> bool {
+        matches!(self.panel_drag, PanelDrag::Dragging { .. })
+    }
+
+    /// Transitions [`PanelDrag`]; returns `true` when visible state changed.
+    pub(crate) fn step_panel_drag(&mut self, event: PanelDragEvent) -> bool {
+        match event {
+            PanelDragEvent::Down { clamped } => {
+                let anchor = sanitize_offset(clamped);
+                let before = sanitize_offset(self.panel_offset);
+                self.close_menu();
+                self.kbd = true;
+                self.panel_drag = PanelDrag::Dragging { anchor, before };
+                true
+            }
+            PanelDragEvent::Move { dx, dy, bounds } => {
+                let PanelDrag::Dragging { anchor, .. } = self.panel_drag else {
+                    return false;
+                };
+                let raw = sanitize_offset([anchor[0] + dx, anchor[1] + dy]);
+                let next = match bounds {
+                    Some((layer, panel)) => clamp_panel_offset(raw, layer, panel),
+                    None => raw,
+                };
+                if next == self.panel_offset {
+                    return false;
+                }
+                self.panel_offset = next;
+                true
+            }
+            PanelDragEvent::Up { cancelled } => {
+                let PanelDrag::Dragging { before, .. } = self.panel_drag else {
+                    return false;
+                };
+                if cancelled {
+                    self.panel_offset = before;
+                }
+                self.panel_drag = PanelDrag::Idle;
+                true
+            }
+        }
+    }
+}
 
 /// The smallest region under the point.
 fn region_at(rects: &[(&'static str, [f32; 4])], x: f32, y: f32) -> Option<&'static str> {
@@ -29,20 +129,28 @@ fn region_at(rects: &[(&'static str, [f32; 4])], x: f32, y: f32) -> Option<&'sta
 /// The whole layer, to add over the app's root (it draws nothing while closed). `lens` finds
 /// the app's `Knobs` in its state. Region rects are read in window points, so put it where
 /// its top-left is the window's and nothing scales it.
+///
+/// The floating panel anchors to the top-right corner by default (`12 pt` margin) and can be
+/// dragged anywhere inside the window by its header strip; double-clicking the header resets it
+/// back to the default corner. Placing it via layout insets (`pin`) keeps hit-testing and
+/// `anchored_fit` dropdown sizing aligned with the panel's live position on every frame.
 pub fn layer<S: 'static>(k: &Knobs, groups: &'static [Group], st: Style, lens: fn(&mut S) -> &mut Knobs) -> El {
     let l = overlay(k, groups, st, lens, "knobs-layer").hover_motion_within(Curve::Instant, Curve::Instant);
     if !k.open {
         return l;
     }
+    let layer_size = rune::memo::window_layout_with("knobs-layer", |r| (r[2], r[3]));
+    let panel_size = rune::memo::window_layout_with("knobs-panel", |r| (r[2], r[3]));
+    let bounds = layer_size.zip(panel_size);
+    let clamped = match bounds {
+        Some((ls, ps)) => clamp_panel_offset(k.panel_offset, ls, ps),
+        None => sanitize_offset(k.panel_offset),
+    };
+    let top = MARGIN + clamped[1];
+    let right = MARGIN - clamped[0];
     l.child(
-        row()
-            .key("knobs-dock")
-            .absolute(0.0, 0.0)
-            .w_full()
-            .pt(12.0)
-            .pr(12.0)
-            .child(spacer())
-            .child(panel(k, groups, st, lens, None)),
+        floating_panel(k, groups, st, lens, clamped, bounds)
+            .pin(None, Some(top), Some(right), None),
     )
     .children(overlays(k, groups, st, lens, Host::Layer))
 }
@@ -117,8 +225,26 @@ pub(crate) fn overlay<S: 'static>(k: &Knobs, groups: &'static [Group], st: Style
 /// its parent's width, and its rows lay out from the width they get (a slider's track grows with
 /// it), so a 240 pt column and a 300 pt one both read.
 pub fn inline<S: 'static>(k: &Knobs, groups: &'static [Group], st: Style, lens: fn(&mut S) -> &mut Knobs, active: bool) -> El {
-    panel(k, groups, st, lens, Some(active))
-        .hover_motion_within(Curve::Instant, Curve::Instant)
+    let g = k.current(groups);
+    let title = panel_title(groups);
+    let p = col()
+        .key("knobs-panel")
+        .w_full()
+        .padding(PAD)
+        .radius(12.0)
+        .fill(st.bg)
+        .border_gradient(0.5, st.rim, st.border)
+        .child(head(k, groups, st, lens, g, title, false).pl(2.0));
+    let p = if groups.len() > 1 {
+        p.child(group_picker(k, groups, st, lens, true, false).mt(8.0))
+    } else {
+        p
+    };
+    let p = match g {
+        Some(g) => inline_body(p, k, groups, &g, st, lens, active),
+        None => p,
+    };
+    p.hover_motion_within(Curve::Instant, Curve::Instant)
         .children(overlays(k, groups, st, lens, Host::Inline))
 }
 
@@ -164,13 +290,15 @@ pub(crate) fn tool<S: 'static>(st: Style, key: &str, glyph: &'static Icon, label
         .role("button")
         .label(label)
         .help(label)
-        .w(22.0)
-        .h(22.0)
+        .w(HEAD_H)
+        .h(HEAD_H)
         .radius(6.0)
         .center()
         .child(icon(glyph, 14.0).color(st.fg2));
     if !enabled {
-        return b.opacity(0.3);
+        // `.hit()` prevents hovers/presses on a disabled header tool from falling through to the
+        // floating panel's sibling drag handle behind it.
+        return b.opacity(0.3).hit();
     }
     b.hover(st.fill_hover).on_press(move |s: &mut S, tx: &mut Tx| {
         tx.instant();
@@ -178,10 +306,20 @@ pub(crate) fn tool<S: 'static>(st: Style, key: &str, glyph: &'static Icon, label
     })
 }
 
-/// The panel's title and its tools: pick a part (with `pick`), Random and Reset for `g`, Undo,
-/// Copy values.
-pub(crate) fn head<S: 'static>(k: &Knobs, groups: &'static [Group], st: Style, lens: fn(&mut S) -> &mut Knobs, g: Option<Group>, title: &str, pick: bool) -> El {
-    let mut head = row().key("knobs-head").w_full().h(22.0).gap(2.0).center_y().child(text(title.to_owned()).font(TITLE).color(st.fg).truncate_fade().shrink()).child(spacer());
+#[allow(clippy::too_many_arguments)]
+fn with_head_items<S: 'static>(
+    mut head: El,
+    k: &Knobs,
+    groups: &'static [Group],
+    st: Style,
+    lens: fn(&mut S) -> &mut Knobs,
+    g: Option<Group>,
+    title: &str,
+    pick: bool,
+) -> El {
+    head = head
+        .child(text(title.to_owned()).font(TITLE).color(st.fg).truncate_fade().shrink())
+        .child(spacer());
     if pick {
         head = head.child(tool(st, "knobs-repick", &icons::TARGET, "Pick a part", true, lens, |k, _| k.pick_region()));
     }
@@ -192,7 +330,8 @@ pub(crate) fn head<S: 'static>(k: &Knobs, groups: &'static [Group], st: Style, l
     }
     head.child(tool(st, "knobs-undo", &icons::UNDO, "Undo", k.can_undo(), lens, |k, _| {
         k.undo();
-    })).child(tool(st, "knobs-copy", &icons::COPY, "Copy values", true, lens, move |k, tx| {
+    }))
+    .child(tool(st, "knobs-copy", &icons::COPY, "Copy values", true, lens, move |k, tx| {
         let all: Vec<Group> = match k.current(groups) {
             Some(g) => vec![g],
             None => groups.to_vec(),
@@ -201,31 +340,118 @@ pub(crate) fn head<S: 'static>(k: &Knobs, groups: &'static [Group], st: Style, l
     }))
 }
 
-/// `inline` is `Some(active)` for [`inline`].
-fn panel<S: 'static>(k: &Knobs, groups: &'static [Group], st: Style, lens: fn(&mut S) -> &mut Knobs, inline: Option<bool>) -> El {
-    let g = k.current(groups);
-    let title = match groups {
+/// The panel's title and its tools: pick a part (with `pick`), Random and Reset for `g`, Undo,
+/// Copy values.
+pub(crate) fn head<S: 'static>(k: &Knobs, groups: &'static [Group], st: Style, lens: fn(&mut S) -> &mut Knobs, g: Option<Group>, title: &str, pick: bool) -> El {
+    let base = row().key("knobs-head").w_full().h(HEAD_H).gap(2.0).center_y();
+    with_head_items(base, k, groups, st, lens, g, title, pick)
+}
+
+fn panel_title(groups: &[Group]) -> &'static str {
+    match groups {
         [one] => one.name,
         _ => "Knobs",
-    };
-    let head = head(k, groups, st, lens, g, title, inline.is_none());
-
-    let p = col().key("knobs-panel");
-    let p = if inline.is_some() { p.w_full() } else { p.w(W) };
-    let p = p.padding(PAD).radius(12.0).fill(st.bg).border_gradient(0.5, st.rim, st.border);
-    if let Some(active) = inline {
-        let p = p.child(head.pl(2.0));
-        let p = if groups.len() > 1 {
-            p.child(group_picker(k, groups, st, lens, true).mt(8.0))
-        } else {
-            p
-        };
-        return match g {
-            Some(g) => body(true, p, k, groups, &g, st, lens, active),
-            None => p,
-        };
     }
-    let p = p
+}
+
+#[allow(clippy::too_many_arguments)]
+fn floating_head<S: 'static>(
+    k: &Knobs,
+    groups: &'static [Group],
+    st: Style,
+    lens: fn(&mut S) -> &mut Knobs,
+    g: Option<Group>,
+    title: &str,
+    clamped: [f32; 2],
+    bounds: Option<Bounds>,
+) -> El {
+    // Full-header sibling behind title and tool buttons: title text and empty header space drag
+    // the panel with `Grab`/`Grabbing`, while tool buttons (including disabled ones with `.hit()`)
+    // sit above it and keep their own cursor, tooltip, and click behavior.
+    let cursor = if k.is_dragging_panel() { Cursor::Grabbing } else { Cursor::Grab };
+    let handle = el()
+        .key("knobs-head-drag")
+        .role("none")
+        .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
+        .a11y_hidden()
+        .focusable(false)
+        .cursor(cursor)
+        .help("Drag to move; double-click to reset position")
+        .on_drag(move |s: &mut S, d: &mut Drag, tx: &mut Tx| {
+            let k = lens(s);
+            let event = match d.phase {
+                Phase::Down => PanelDragEvent::Down { clamped },
+                Phase::Move => PanelDragEvent::Move { dx: d.dx, dy: d.dy, bounds },
+                Phase::Up => PanelDragEvent::Up { cancelled: d.cancelled() },
+            };
+            if k.step_panel_drag(event) {
+                tx.instant();
+            } else {
+                tx.live_only();
+            }
+        })
+        .on_double_press(move |s: &mut S, tx: &mut Tx| {
+            let k = lens(s);
+            if k.panel_offset != [0.0, 0.0] {
+                tx.motion(k.slide());
+                k.reset_panel_offset();
+            } else {
+                tx.live_only();
+            }
+        });
+    let base = row()
+        .key("knobs-head")
+        .w_full()
+        .h(HEADER_STRIP_H)
+        .pt(PAD)
+        .pb(HEAD_PAD_BOTTOM)
+        .pl(PAD + 2.0)
+        .pr(PAD)
+        .gap(2.0)
+        .center_y()
+        .child(handle);
+    with_head_items(base, k, groups, st, lens, g, title, true)
+}
+
+fn floating_panel<S: 'static>(
+    k: &Knobs,
+    groups: &'static [Group],
+    st: Style,
+    lens: fn(&mut S) -> &mut Knobs,
+    clamped: [f32; 2],
+    bounds: Option<Bounds>,
+) -> El {
+    let g = k.current(groups);
+    let title = panel_title(groups);
+    let head = floating_head(k, groups, st, lens, g, title, clamped, bounds);
+
+    let mut content = col().w_full().px(PAD).pt(8.0 - HEAD_PAD_BOTTOM);
+    if groups.len() > 1 {
+        content = content.child(group_picker(k, groups, st, lens, false, true));
+    }
+    let content = match g {
+        Some(g) => {
+            let gap_top = if groups.len() > 1 { 8.0 } else { 0.0 };
+            body_floating(content, k, groups, &g, st, lens, k.kbd, gap_top)
+        }
+        None => content.child(
+            text("Click a part of the window to tune it.")
+                .key("knobs-hint")
+                .font(LABEL)
+                .color(st.fg3)
+                .px(PAD)
+                .mt(if groups.len() > 1 { 12.0 } else { 4.0 })
+                .mb(4.0),
+        ),
+    };
+
+    col()
+        .key("knobs-panel")
+        .w(W)
+        .pb(PAD)
+        .radius(12.0)
+        .fill(st.bg)
+        .border_gradient(0.5, st.rim, st.border)
         .shadow(8.0, 24.0, st.shadow)
         .shadow(1.0, 3.0, st.shadow)
         .on_hover_change(move |s: &mut S, inside, tx: &mut Tx| {
@@ -241,45 +467,52 @@ fn panel<S: 'static>(k: &Knobs, groups: &'static [Group], st: Style, lens: fn(&m
         .on_key(move |s: &mut S, ev, tx: &mut Tx| {
             tx.instant();
             let ret = tx.focused().filter(|_| !tx.text_focused());
-            lens(s).panel_key_with_focus(groups, ev, ret)
+            lens(s).panel_key_with_focus(groups, ev, ret, Some(tx))
         })
         .on_press(move |s: &mut S, tx: &mut Tx| {
             tx.instant();
             lens(s).kbd = true;
         })
-        .child(head.pl(2.0));
-    let p = if groups.len() > 1 {
-        p.child(group_picker(k, groups, st, lens, false).mt(8.0))
-    } else {
-        p
-    };
-    let Some(g) = g else {
-        return p.child(text("Click a part of the window to tune it.").key("knobs-hint").font(LABEL).color(st.fg3).px(PAD).mt(12.0).mb(4.0));
-    };
-    body(false, p, k, groups, &g, st, lens, k.kbd)
+        .child(head)
+        .child(content)
 }
 
-/// The presets and the knobs' card, under the panel's head; `active` marks the keyboard's knob.
 #[allow(clippy::too_many_arguments)]
-fn body<S: 'static>(inline: bool, p: El, k: &Knobs, groups: &[Group], g: &Group, st: Style, lens: fn(&mut S) -> &mut Knobs, active: bool) -> El {
-    let cx = Ctx { k, st, lens, w: if inline { INLINE_CARD_W } else { CARD_W } };
+fn body_floating<S: 'static>(
+    p: El,
+    k: &Knobs,
+    groups: &[Group],
+    g: &Group,
+    st: Style,
+    lens: fn(&mut S) -> &mut Knobs,
+    active: bool,
+    mt: f32,
+) -> El {
+    let cx = Ctx { k, st, lens, w: CARD_W };
     let gi = groups.iter().position(|x| x.name == g.name).unwrap_or(0);
     let all: Vec<usize> = (0..g.knobs.len()).collect();
     let mark = (active && !all.is_empty()).then(|| k.cursor.min(all.len() - 1));
-    if inline {
-        return p.child(presets(cx, g).mt(8.0)).child(card(cx, g, gi, &all, mark).mt(8.0));
-    }
     p.child(
         col()
             .key("knobs-body")
             .w_full()
             .max_h(BODY_MAX_H)
-            .mt(8.0)
+            .mt(mt)
             .gap(8.0)
             .scroll(ScrollSpec { stick_bottom: false })
             .child(presets(cx, g))
             .child(card(cx, g, gi, &all, mark)),
     )
+}
+
+/// The presets and the knobs' card, under the inline panel's head; `active` marks the keyboard's
+/// knob.
+fn inline_body<S: 'static>(p: El, k: &Knobs, groups: &[Group], g: &Group, st: Style, lens: fn(&mut S) -> &mut Knobs, active: bool) -> El {
+    let cx = Ctx { k, st, lens, w: INLINE_CARD_W };
+    let gi = groups.iter().position(|x| x.name == g.name).unwrap_or(0);
+    let all: Vec<usize> = (0..g.knobs.len()).collect();
+    let mark = (active && !all.is_empty()).then(|| k.cursor.min(all.len() - 1));
+    p.child(presets(cx, g).mt(8.0)).child(card(cx, g, gi, &all, mark).mt(8.0))
 }
 
 #[cfg(test)]

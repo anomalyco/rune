@@ -590,3 +590,356 @@ mod inline_width {
         assert_eq!(p[2], 300.0);
     }
 }
+
+mod drag_and_group_switch {
+    use super::*;
+    use rune::{Cursor, Key, KeyEvent, KeyPlatform, Mods};
+
+    const CHOICES: Knob = Knob::choice(
+        "Surface",
+        &["Flat", "Soft", "Tonal", "Hairline", "Minimal", "Card"],
+        1,
+    );
+    const DRAG_GROUPS: &[Group] = &[
+        Group::new("Left", "left", &[L, CHOICES]),
+        Group::new("Inner", "inner", &[I]),
+        Group::new("Right", "right", &[R]),
+    ];
+
+    fn drag_view(s: &T, _: &mut Cx<T>) -> El {
+        el().key("root")
+            .w_full()
+            .h_full()
+            .child(
+                row()
+                    .key("cols")
+                    .w_full()
+                    .h_full()
+                    .child(col().key("left").w(400.0).h_full().child(el().key("inner").w(200.0).h(200.0)))
+                    .child(col().key("right").grow(1.0).h_full()),
+            )
+            .child(layer(&s.knobs, DRAG_GROUPS, Style::dark(), |s: &mut T| &mut s.knobs))
+    }
+
+    fn key_rect(rt: &Runtime<T>, key: &str) -> [f32; 4] {
+        rt.elements()
+            .into_iter()
+            .find(|e| e.key.as_deref() == Some(key))
+            .unwrap_or_else(|| panic!("no {key}"))
+            .rect
+    }
+
+    fn head_grab_point(rt: &Runtime<T>) -> (f32, f32) {
+        let head = key_rect(rt, "knobs-head");
+        // Over the title / empty area on the left side of the header, clear of the tool buttons.
+        (head[0] + 24.0, head[1] + head[3] * 0.5)
+    }
+
+    fn group_chord(ch: char) -> KeyEvent {
+        let mods = Mods {
+            alt: true,
+            ctrl: true,
+            cmd: KeyPlatform::current() != KeyPlatform::Mac,
+            ..Default::default()
+        };
+        KeyEvent { key: Key::Text(ch.to_string()), mods }
+    }
+
+    #[test]
+    fn clamp_panel_offset_keeps_panel_in_margins_and_header_reachable() {
+        let layer = (1000.0, 700.0);
+        let panel = (300.0, 200.0);
+        assert_eq!(clamp_panel_offset([0.0, 0.0], layer, panel), [0.0, 0.0]);
+        assert_eq!(clamp_panel_offset([-200.0, 150.0], layer, panel), [-200.0, 150.0]);
+        // Left edge clamps to x = MARGIN (default_x = 1000 - 12 - 300 = 688, min_dx = 12 - 688 = -676).
+        assert_eq!(clamp_panel_offset([-9999.0, 0.0], layer, panel), [-676.0, 0.0]);
+        // Right and top edges clamp to default top-right dock (0, 0).
+        assert_eq!(clamp_panel_offset([500.0, -500.0], layer, panel), [0.0, 0.0]);
+        // Bottom edge clamps to y = 700 - 12 - 200 = 488 (max_dy = 476).
+        assert_eq!(clamp_panel_offset([0.0, 9999.0], layer, panel), [0.0, 476.0]);
+        // Non-finite values sanitize to 0.
+        assert_eq!(clamp_panel_offset([f32::NAN, f32::INFINITY], layer, panel), [0.0, 0.0]);
+
+        // Slightly narrower than panel + 2*MARGIN centers horizontally (310 -> x = 5, default_x = -2).
+        let narrow = clamp_panel_offset([-80.0, 0.0], (310.0, 700.0), panel);
+        assert!((narrow[0] - 7.0).abs() < 1e-3, "{narrow:?}");
+
+        // Ultra-narrow window pins left edge to x = 0 so title/drag strip stays reachable (default_x = -112).
+        let tiny_w = clamp_panel_offset([-80.0, 0.0], (200.0, 700.0), panel);
+        assert!((tiny_w[0] - 112.0).abs() < 1e-3, "{tiny_w:?}");
+
+        // Short window taller than header keeps header at y = MARGIN (dy = 0).
+        let short = clamp_panel_offset([0.0, 300.0], (1000.0, 150.0), panel);
+        assert_eq!(short, [0.0, 0.0]);
+
+        // Ultra-short window pins header to y = 0 (dy = -MARGIN).
+        let tiny_h = clamp_panel_offset([0.0, 300.0], (1000.0, 24.0), panel);
+        assert_eq!(tiny_h, [0.0, -MARGIN]);
+    }
+
+    #[test]
+    fn header_drag_moves_panel_updates_cursor_and_keeps_hit_targets_and_menus_aligned() {
+        let mut s = T { knobs: Knobs::default() };
+        s.knobs.show();
+        let mut rt = Runtime::new(s, drag_view, (1000.0, 700.0), Env::new(true, 1.0));
+        settle(&mut rt);
+
+        let before = key_rect(&rt, "knobs-panel");
+        assert!((before[0] - (1000.0 - MARGIN - W)).abs() < 0.5, "{before:?}");
+        assert!((before[1] - MARGIN).abs() < 0.5, "{before:?}");
+
+        let (gx, gy) = head_grab_point(&rt);
+        rt.pointer_move(gx, gy);
+        rt.frame(1.0 / 60.0);
+        assert_eq!(rt.cursor(), Cursor::Grab);
+
+        // Press switches to Grabbing; dragging moves the panel 1:1.
+        rt.pointer_down(gx, gy);
+        rt.frame(1.0 / 60.0);
+        assert_eq!(rt.cursor(), Cursor::Grabbing);
+        rt.pointer_move(gx - 380.0, gy + 240.0);
+        settle(&mut rt);
+        assert_eq!(rt.cursor(), Cursor::Grabbing);
+        rt.pointer_up(gx - 380.0, gy + 240.0);
+        settle(&mut rt);
+        assert_eq!(rt.cursor(), Cursor::Grab);
+
+        let after = key_rect(&rt, "knobs-panel");
+        assert!((after[0] - (before[0] - 380.0)).abs() < 0.5, "x: {after:?} vs {before:?}");
+        assert!((after[1] - (before[1] + 240.0)).abs() < 0.5, "y: {after:?} vs {before:?}");
+        assert_eq!(rt.state.knobs.panel_offset(), [-380.0, 240.0]);
+
+        // Slider inside the moved panel hit-tests at its new position.
+        let slider = key_rect(&rt, "knobs-knob-0");
+        assert!(slider[0] >= after[0] && slider[0] < before[0]);
+        let sy = slider[1] + slider[3] * 0.5;
+        let sx = slider[0] + slider[2] * 0.8;
+        rt.pointer_down(sx, sy);
+        rt.pointer_up(sx, sy);
+        settle(&mut rt);
+        assert!(rt.state.knobs.get(&L) > 7.5, "slider hit at new rect: {}", rt.state.knobs.get(&L));
+
+        // Choice dropdown anchors at the panel's new position and selects an option cleanly.
+        let trigger = key_rect(&rt, "knobs-choice-0-1");
+        click(&mut rt, "knobs-choice-0-1");
+        let choice_menu = key_rect(&rt, "knobs-choice-menu");
+        assert!(
+            ((choice_menu[0] + choice_menu[2]) - (trigger[0] + trigger[2])).abs() <= 2.0,
+            "choice menu aligns to moved trigger: menu={choice_menu:?} trigger={trigger:?}"
+        );
+        assert!(
+            choice_menu[0] < before[0],
+            "choice menu moved with panel instead of staying at top-right: {choice_menu:?}"
+        );
+        click(&mut rt, "knobs-opt-4");
+        assert_eq!(rt.state.knobs.get(&CHOICES), 4.0);
+        assert!(rt.find("knobs-choice-menu").is_none());
+
+        // Group picker anchors at the moved trigger and switches groups cleanly.
+        let picker = key_rect(&rt, "knobs-group");
+        click(&mut rt, "knobs-group");
+        let group_menu = key_rect(&rt, "knobs-group-menu");
+        assert!(
+            (group_menu[0] - picker[0]).abs() <= 2.0,
+            "group menu aligns to moved picker: menu={group_menu:?} picker={picker:?}"
+        );
+        click(&mut rt, "knobs-group-hit-1");
+        assert_eq!(rt.state.knobs.group.as_deref(), Some("Inner"));
+
+        // Offset persists across close + reopen within the session.
+        rt.state.knobs.close();
+        settle(&mut rt);
+        rt.state.knobs.show();
+        settle(&mut rt);
+        let reopened = key_rect(&rt, "knobs-panel");
+        assert!((reopened[0] - after[0]).abs() < 0.5, "{reopened:?} vs {after:?}");
+        assert!((reopened[1] - after[1]).abs() < 0.5, "{reopened:?} vs {after:?}");
+    }
+
+    #[test]
+    fn header_controls_never_start_drag_and_drag_start_closes_open_menu() {
+        let mut s = T { knobs: Knobs::default() };
+        s.knobs.show();
+        let mut rt = Runtime::new(s, drag_view, (1000.0, 700.0), Env::new(true, 1.0));
+        settle(&mut rt);
+
+        let before = key_rect(&rt, "knobs-panel");
+
+        // Disabled tool button (knobs-undo) neither shows Grab nor starts dragging.
+        let (ux, uy) = rt.find("knobs-undo").unwrap();
+        rt.pointer_move(ux, uy);
+        rt.frame(1.0 / 60.0);
+        assert_ne!(rt.cursor(), Cursor::Grab, "disabled undo must not show Grab");
+        rt.pointer_down(ux, uy);
+        rt.pointer_move(ux - 100.0, uy + 80.0);
+        rt.pointer_up(ux - 100.0, uy + 80.0);
+        settle(&mut rt);
+        assert_eq!(rt.state.knobs.panel_offset(), [0.0, 0.0]);
+        assert_eq!(key_rect(&rt, "knobs-panel"), before);
+
+        // Enabled tool button (knobs-random) neither shows Grab nor drags, and still runs its click.
+        let (rx, ry) = rt.find("knobs-random").unwrap();
+        rt.pointer_move(rx, ry);
+        rt.frame(1.0 / 60.0);
+        assert_ne!(rt.cursor(), Cursor::Grab, "enabled random must not show Grab");
+        click(&mut rt, "knobs-random");
+        assert!(rt.state.knobs.can_undo());
+        assert_eq!(rt.state.knobs.panel_offset(), [0.0, 0.0]);
+
+        // Starting a drag while a menu is open closes the menu so nothing floats detached.
+        rt.state.knobs.open_groups(DRAG_GROUPS);
+        assert!(rt.state.knobs.menu_open());
+        rt.state.knobs.step_panel_drag(PanelDragEvent::Down { clamped: [0.0, 0.0] });
+        assert!(!rt.state.knobs.menu_open());
+        rt.state.knobs.step_panel_drag(PanelDragEvent::Move {
+            dx: -120.0,
+            dy: 60.0,
+            bounds: Some(((1000.0, 700.0), (300.0, 200.0))),
+        });
+        assert_eq!(rt.state.knobs.panel_offset(), [-120.0, 60.0]);
+        // Cancelling a drag restores the pre-drag offset.
+        rt.state.knobs.step_panel_drag(PanelDragEvent::Up { cancelled: true });
+        assert_eq!(rt.state.knobs.panel_offset(), [0.0, 0.0]);
+        assert!(!rt.state.knobs.is_dragging_panel());
+    }
+
+    #[test]
+    fn shrinking_window_clamps_panel_and_drag_starts_without_jump() {
+        let mut s = T { knobs: Knobs::default() };
+        s.knobs.show();
+        let mut rt = Runtime::new(s, drag_view, (1000.0, 700.0), Env::new(true, 1.0));
+        settle(&mut rt);
+
+        let (gx, gy) = head_grab_point(&rt);
+        rt.pointer_down(gx, gy);
+        rt.pointer_move(gx - 500.0, gy + 360.0);
+        rt.pointer_up(gx - 500.0, gy + 360.0);
+        settle(&mut rt);
+
+        // Shrink window smaller than the dragged offset: panel clamps inside 12 pt margins.
+        rt.set_viewport((460.0, 340.0), 1.0);
+        settle(&mut rt);
+        let shrunk = key_rect(&rt, "knobs-panel");
+        assert!(shrunk[0] >= MARGIN - 0.5, "clamped left: {shrunk:?}");
+        assert!(shrunk[0] + shrunk[2] <= 460.0 - MARGIN + 0.5, "clamped right: {shrunk:?}");
+        assert!(shrunk[1] >= MARGIN - 0.5, "clamped top: {shrunk:?}");
+        assert!(shrunk[1] + shrunk[3] <= 340.0 - MARGIN + 0.5, "clamped bottom: {shrunk:?}");
+
+        // Dragging right by 40 pt from the clamped left edge moves right immediately (zero dead-zone).
+        let (sgx, sgy) = head_grab_point(&rt);
+        rt.pointer_down(sgx, sgy);
+        rt.pointer_move(sgx + 40.0, sgy);
+        rt.pointer_up(sgx + 40.0, sgy);
+        settle(&mut rt);
+        let nudged = key_rect(&rt, "knobs-panel");
+        assert!((nudged[0] - (shrunk[0] + 40.0)).abs() < 0.5, "{nudged:?} vs {shrunk:?}");
+
+        // Ultra-narrow window pins left edge to 0 so header stays reachable.
+        rt.set_viewport((220.0, 340.0), 1.0);
+        settle(&mut rt);
+        let tiny = key_rect(&rt, "knobs-panel");
+        assert!(tiny[0].abs() < 0.5, "header left stays at 0 in tiny window: {tiny:?}");
+    }
+
+    #[test]
+    fn double_click_header_resets_to_top_right_respecting_reduce_motion() {
+        for reduced_motion in [false, true] {
+            let mut s = T { knobs: Knobs::default() };
+            s.knobs.show();
+            let mut rt = Runtime::new(s, drag_view, (1000.0, 700.0), Env::new(true, 1.0));
+            rt.set_system_reduced_motion(reduced_motion);
+            settle(&mut rt);
+            let home = key_rect(&rt, "knobs-panel");
+
+            let (gx, gy) = head_grab_point(&rt);
+            rt.pointer_down(gx, gy);
+            rt.pointer_move(gx - 260.0, gy + 180.0);
+            rt.pointer_up(gx - 260.0, gy + 180.0);
+            settle(&mut rt);
+            assert_eq!(rt.state.knobs.panel_offset(), [-260.0, 180.0]);
+
+            // Double-click inside the header grab area.
+            let (hx, hy) = head_grab_point(&rt);
+            rt.pointer_down(hx, hy);
+            rt.pointer_up(hx, hy);
+            rt.frame(0.05);
+            rt.pointer_down(hx, hy);
+            rt.pointer_up(hx, hy);
+            rt.frame(1.0 / 60.0);
+            assert_eq!(rt.state.knobs.panel_offset(), [0.0, 0.0], "reduced={reduced_motion}");
+
+            if reduced_motion {
+                let snapped = key_rect(&rt, "knobs-panel");
+                assert!((snapped[0] - home[0]).abs() < 0.5, "instant snap x: {snapped:?} vs {home:?}");
+                assert!((snapped[1] - home[1]).abs() < 0.5, "instant snap y: {snapped:?} vs {home:?}");
+            } else {
+                rt.settle_all();
+                rt.frame(1.0 / 60.0);
+                let landed = key_rect(&rt, "knobs-panel");
+                assert!((landed[0] - home[0]).abs() < 0.5, "settled x: {landed:?} vs {home:?}");
+                assert!((landed[1] - home[1]).abs() < 0.5, "settled y: {landed:?} vs {home:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn inline_panel_has_no_drag_handle_or_floating_steppers() {
+        fn inline_only(s: &T, _: &mut Cx<T>) -> El {
+            col().w(300.0).child(inline(&s.knobs, DRAG_GROUPS, Style::dark(), |s: &mut T| &mut s.knobs, false))
+        }
+        let mut rt = Runtime::new(T { knobs: Knobs::default() }, inline_only, (400.0, 500.0), Env::new(true, 1.0));
+        settle(&mut rt);
+        assert!(rt.find("knobs-head-drag").is_none());
+        assert!(rt.find("knobs-group-prev").is_none());
+        assert!(rt.find("knobs-group-next").is_none());
+    }
+
+    #[test]
+    fn group_steppers_and_key_groups_shortcut_cycle_and_wrap_without_stealing_typing() {
+        let mut s = T { knobs: Knobs::default() };
+        s.knobs.show();
+        let mut rt = Runtime::new(s, drag_view, (1000.0, 700.0), Env::new(true, 1.0));
+        settle(&mut rt);
+
+        let panel = key_rect(&rt, "knobs-panel");
+        let next_r = key_rect(&rt, "knobs-group-next");
+        assert!(next_r[0] + next_r[2] <= panel[0] + panel[2] + 0.01, "{next_r:?} vs {panel:?}");
+
+        // Next stepper cycles forward and wraps around.
+        click(&mut rt, "knobs-group-next");
+        assert_eq!(rt.state.knobs.group.as_deref(), Some("Inner"));
+        click(&mut rt, "knobs-group-next");
+        assert_eq!(rt.state.knobs.group.as_deref(), Some("Right"));
+        click(&mut rt, "knobs-group-next");
+        assert_eq!(rt.state.knobs.group.as_deref(), Some("Left"));
+
+        // Prev stepper wraps backwards from first to last.
+        click(&mut rt, "knobs-group-prev");
+        assert_eq!(rt.state.knobs.group.as_deref(), Some("Right"));
+
+        // Focused panel also accepts `⌃⌥[` / `⌃⌥]` (`Ctrl+Alt+[` / `Ctrl+Alt+]`).
+        click(&mut rt, "knobs-head");
+        rt.key(group_chord(']'));
+        settle(&mut rt);
+        assert_eq!(rt.state.knobs.group.as_deref(), Some("Left"));
+        rt.key(group_chord('['));
+        settle(&mut rt);
+        assert_eq!(rt.state.knobs.group.as_deref(), Some("Right"));
+
+        // `key_groups` works globally while open, and ignores plain typing and Cmd+Shift+[/].
+        let mut k = Knobs::default();
+        assert!(!crate::key_groups(&mut k, DRAG_GROUPS, &group_chord(']')), "ignored while closed");
+        k.show();
+        assert!(crate::key_groups(&mut k, DRAG_GROUPS, &group_chord(']')));
+        assert_eq!(k.group.as_deref(), Some("Inner"));
+        assert!(crate::key_groups(&mut k, DRAG_GROUPS, &group_chord('[')));
+        assert_eq!(k.group.as_deref(), Some("Left"));
+        let plain_bracket = KeyEvent { key: Key::Text("]".into()), mods: Mods::default() };
+        assert!(!crate::key_groups(&mut k, DRAG_GROUPS, &plain_bracket), "never steals plain typing");
+        let cmd_shift = Mods { cmd: true, shift: true, ..Default::default() };
+        assert!(
+            !crate::key_groups(&mut k, DRAG_GROUPS, &KeyEvent { key: Key::Text("]".into()), mods: cmd_shift }),
+            "never steals tab switching"
+        );
+    }
+}
