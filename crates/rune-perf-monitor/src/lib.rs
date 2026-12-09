@@ -17,6 +17,8 @@ mod process;
 mod spans;
 mod stages;
 mod stats_window;
+#[cfg(feature = "ui")]
+pub mod ui;
 
 pub use activity::Activity;
 pub use config::ConfigError;

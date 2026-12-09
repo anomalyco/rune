@@ -156,6 +156,10 @@ pub(crate) mod native {
             }
         }
 
+        pub(super) fn subscribers(&self) -> usize {
+            self.state.lock().unwrap_or_else(|e| e.into_inner()).subscribers
+        }
+
         pub(super) fn latest(&self) -> Option<MemorySample> {
             self.state.lock().unwrap_or_else(|e| e.into_inner()).latest
         }
@@ -223,15 +227,27 @@ pub(crate) mod native {
 #[cfg(target_arch = "wasm32")]
 mod web {
     use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
 
     use super::MemorySample;
 
     #[derive(Default)]
-    pub(super) struct Inner;
+    pub(super) struct Inner {
+        subscribers: AtomicUsize,
+    }
 
     impl Inner {
-        pub(super) fn subscribe(&self) {}
-        pub(super) fn unsubscribe(&self) {}
+        pub(super) fn subscribe(&self) {
+            self.subscribers.fetch_add(1, Ordering::Relaxed);
+        }
+        pub(super) fn unsubscribe(&self) {
+            let _ = self.subscribers.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| {
+                Some(n.saturating_sub(1))
+            });
+        }
+        pub(super) fn subscribers(&self) -> usize {
+            self.subscribers.load(Ordering::Relaxed)
+        }
         pub(super) fn request(self: &Arc<Self>) {}
         pub(super) fn latest(&self) -> Option<MemorySample> {
             None
@@ -263,6 +279,13 @@ impl ProcessSampler {
     pub fn subscribe(&self) -> SamplingLease {
         self.inner.subscribe();
         SamplingLease { inner: Arc::clone(&self.inner) }
+    }
+
+    /// Returns the number of currently active [`SamplingLease`] handles subscribed to this sampler.
+    ///
+    /// Returns `0` when every performance panel is hidden, frozen, or closed.
+    pub fn active_leases(&self) -> usize {
+        self.inner.subscribers()
     }
 
     /// Returns the most recently acquired [`MemorySample`] (cheap copy, never blocks on OS I/O).

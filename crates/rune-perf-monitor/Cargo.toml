@@ -6,10 +6,21 @@ license.workspace = true
 publish = false
 description = "Opt-in live performance monitor adapter composing rune host signals, rune-perf::live reducers, and procwatch counters"
 
+[features]
+# Opt-in native Rust GPU performance monitor UI (`rune_perf_monitor::ui::PerfPanel`).
+ui = []
+
 [dependencies]
 procwatch = { workspace = true, features = ["release-gauges"] }
 rune = { workspace = true, default-features = false }
 rune-perf = { workspace = true }
+
+[dev-dependencies]
+rune = { workspace = true, default-features = true }
+
+[[example]]
+name = "perf_panel"
+required-features = ["ui"]
 
 [lints]
 workspace = true
