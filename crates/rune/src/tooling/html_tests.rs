@@ -259,3 +259,61 @@ fn html_playground_rejects_unknown_targets_and_unavailable_playground() {
 
     std::fs::remove_dir_all(&dir).unwrap();
 }
+
+#[test]
+fn html_exports_more_than_six_widths_sorted_and_deduplicated() {
+    let dir = std::env::temp_dir().join(format!("rune-html-many-widths-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let out = dir.join("many.html");
+
+    let spec = AppSpec::new("widths", (320.0, 120.0), || (), |_, cx| {
+        let w = cx.window_size().0;
+        crate::el()
+            .key("root")
+            .w_full()
+            .h_full()
+            .child(crate::el().key("box").w(w * 0.5).h(20.0))
+    });
+    crate::App::new(spec)
+        .args(
+            [
+                "--html",
+                out.to_str().unwrap(),
+                "--html-widths",
+                "1920,600,320,1440,400,1280,480,600,768,960,1600,1280",
+            ]
+            .map(String::from),
+        )
+        .try_run()
+        .unwrap();
+
+    let html = std::fs::read_to_string(&out).expect("--html must write output");
+    assert!(!html.contains("@media (min-width:320px)"), "narrowest width is base, not media: {html}");
+    assert!(html.contains("width:160px"), "base width style missing: {html}");
+
+    let expected_media = [
+        (400, 200),
+        (480, 240),
+        (600, 300),
+        (768, 384),
+        (960, 480),
+        (1280, 640),
+        (1440, 720),
+        (1600, 800),
+        (1920, 960),
+    ];
+    let mut prev = 0usize;
+    for (viewport, box_w) in expected_media {
+        let query = format!("@media (min-width:{viewport}px){{");
+        assert_eq!(html.matches(&query).count(), 1, "expected single {query} in {html}");
+        let pos = html.find(&query).expect("media query present");
+        assert!(pos > prev, "{query} out of sorted order in {html}");
+        prev = pos;
+        let rest = &html[pos..];
+        let end = rest.find("}}").expect("media block closes");
+        let decl = format!("width:{box_w}px");
+        assert!(rest[..end].contains(&decl), "missing {decl} inside {query}: {}", &rest[..end]);
+    }
+
+    std::fs::remove_dir_all(&dir).unwrap();
+}

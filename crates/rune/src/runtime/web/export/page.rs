@@ -31,11 +31,24 @@ fn initial(prop: &str) -> &'static str {
 
 const RANGE_PREFIX: [char; 6] = ['a', 'b', 'c', 'd', 'e', 'f'];
 
+/// Generates a unique, valid CSS class name for `rule` within breakpoint index `range`.
+///
+/// Breakpoints `0..6` keep single-letter prefixes `a`..`f` (`a0`, `b0`, ...). Breakpoint `6` and
+/// later use `r<base36(range)>_<base36(rule)>` (`r6_0`, `r7_0`, ...), which is disjoint from
+/// `a`..`f` and the reserved text class `t`, unambiguous for any `(range, rule)` pair, and
+/// preserves creation order under length-then-lexicographic sorting within a breakpoint.
+fn class_name(range: usize, rule: usize) -> String {
+    let suffix = base36(rule);
+    match RANGE_PREFIX.get(range) {
+        Some(&prefix) => format!("{prefix}{suffix}"),
+        None => format!("r{}_{suffix}", base36(range)),
+    }
+}
+
 /// `widths`: the scene at each `(min-width, nodes)`, narrowest first. Returns the body (the
 /// first width's tree) and the stylesheet.
 pub(crate) fn page(widths: &[(f32, Vec<ExportNode>)]) -> (String, String) {
     let Some((_, primary)) = widths.first() else { return (String::new(), String::new()) };
-    let widths = &widths[..widths.len().min(RANGE_PREFIX.len())];
     let by_path: Vec<HashMap<&str, &ExportNode>> =
         widths.iter().map(|(_, nodes)| nodes.iter().map(|n| (n.path.as_str(), n)).collect()).collect();
     // Per range: declaration text to class name.
@@ -63,7 +76,7 @@ pub(crate) fn page(widths: &[(f32, Vec<ExportNode>)]) -> (String, String) {
             // Only the base width writes a rule that sets nothing.
             if last.as_deref() != Some(&text) && !(k == 0 && text.is_empty()) {
                 let next = classes[k].len();
-                let name = classes[k].entry(text.clone()).or_insert_with(|| format!("{}{}", RANGE_PREFIX[k], base36(next))).clone();
+                let name = classes[k].entry(text.clone()).or_insert_with(|| class_name(k, next)).clone();
                 mine.push(name);
             }
             last = Some(text);
@@ -120,3 +133,7 @@ fn base36(mut n: usize) -> String {
     out.reverse();
     String::from_utf8(out).unwrap()
 }
+
+#[cfg(test)]
+#[path = "page_tests.rs"]
+mod tests;
