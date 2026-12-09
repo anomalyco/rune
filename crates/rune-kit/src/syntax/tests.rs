@@ -412,12 +412,15 @@ fn lexers_interleave_concurrent_streams_and_bound_cache_and_rest() {
         if l.streams.len() > 1 {
             assert!(l.stream_bytes() <= STREAM_CACHE_BYTES, "stream bytes {}", l.stream_bytes());
         }
-        let expected_lease: usize = l.streams.iter().map(CachedStream::extra_bytes).sum::<usize>()
-            + l.last.iter().map(|(_, s)| s.capacity()).sum::<usize>();
-        assert_eq!(l.gauge.bytes(), expected_lease, "Lexers.gauge must not double-count SyntaxSession");
+        if procwatch::gauges_enabled() {
+            let expected_lease: usize = l.whole.heap_bytes()
+                + l.streams.iter().map(CachedStream::extra_bytes).sum::<usize>()
+                + l.last.iter().map(|(_, s)| s.capacity()).sum::<usize>();
+            assert_eq!(l.gauge.bytes(), expected_lease, "Lexers.gauge must not double-count SyntaxSession");
+        }
     });
 
-    // 3. rest() drops streams not used in the active commit and clears `last`.
+    // 3. rest() drops streams not used in the active commit, clears `last`, and releases `whole`.
     let mut rt = rune::Runtime::new((), |_: &(), _: &mut rune::Cx<()>| rune::el(), (10.0, 10.0), rune::Env::default());
     rt.invalidate();
     rt.frame(0.01);
@@ -429,6 +432,7 @@ fn lexers_interleave_concurrent_streams_and_bound_cache_and_rest() {
     LEXERS.with_borrow(|l| {
         assert_eq!(l.streams.len(), 1, "active commit's stream survives rest");
         assert!(l.last.is_empty(), "last is cleared at rest");
+        assert_eq!(l.whole.heap_bytes(), 0, "whole linear memory is released at rest");
     });
     // Advance commit without touching the stream -> next rest() drops it.
     rt.invalidate();
@@ -436,6 +440,71 @@ fn lexers_interleave_concurrent_streams_and_bound_cache_and_rest() {
     LEXERS.with_borrow_mut(Lexers::rest);
     LEXERS.with_borrow(|l| {
         assert!(l.streams.is_empty(), "stale stream is dropped at rest");
-        assert_eq!(l.gauge.bytes(), 0, "empty Lexers reports zero wrapper bytes");
+        assert_eq!(l.whole.heap_bytes(), 0, "whole stays released at rest");
+        if procwatch::gauges_enabled() {
+            assert_eq!(l.gauge.bytes(), 0, "empty Lexers reports zero leased bytes");
+        }
+    });
+}
+
+#[cfg(feature = "syntax")]
+#[test]
+fn lexers_rest_releases_whole_highlighter_memory_and_updates_gauge() {
+    reset_lexers_and_count();
+    LEXERS.with_borrow(|l| {
+        assert_eq!(l.whole.heap_bytes(), 0, "fresh Lexers starts with zero whole memory");
+        if procwatch::gauges_enabled() {
+            assert_eq!(l.gauge.bytes(), 0);
+        }
+    });
+
+    // Highlight a ~100 KiB one-shot snippet (within MAX_SOURCE) that grows Wasm linear memory
+    // well above the 3-page (192 KiB) module baseline without promoting into a streaming session.
+    let line = "let value = compute(alpha, beta) + 1; // comment\n";
+    let big = line.repeat((100 * 1024) / line.len());
+    assert!(big.len() < MAX_SOURCE);
+    let before = uncached(Some("rust"), &big);
+    assert!(!before.is_empty());
+
+    let peak_whole = LEXERS.with_borrow(|l| {
+        assert!(l.streams.is_empty(), "single call stays on one-shot whole path");
+        let whole = l.whole.heap_bytes();
+        assert!(whole > 3 * 65536, "expected whole linear memory > 192 KiB baseline, got {whole}");
+        assert!(whole <= 2 << 20, "expected whole linear memory <= 2 MiB keep ceiling, got {whole}");
+        if procwatch::gauges_enabled() {
+            let last_bytes: usize = l.last.iter().map(|(_, s)| s.capacity()).sum();
+            assert_eq!(l.gauge.bytes(), whole + last_bytes, "SYNTAX_GAUGE lease tracks whole + last");
+            assert!(SYNTAX_GAUGE.get() >= l.gauge.bytes() as i64);
+        }
+        whole
+    });
+
+    // rest() drops whole's grown linear memory back to zero and syncs the heap gauge.
+    LEXERS.with_borrow_mut(Lexers::rest);
+    LEXERS.with_borrow(|l| {
+        assert_eq!(l.whole.heap_bytes(), 0, "rest() must release whole linear memory");
+        assert!(l.last.is_empty());
+        if procwatch::gauges_enabled() {
+            assert_eq!(l.gauge.bytes(), 0, "rest() must drop Lexers lease to zero");
+        }
+    });
+
+    // Subsequent small highlight allocates only minimal baseline memory and matches reference.
+    let small = "fn ok() -> bool { true }\n";
+    assert_eq!(uncached(Some("rust"), small), reference_builtin(Some("rust"), small));
+    LEXERS.with_borrow(|l| {
+        let small_whole = l.whole.heap_bytes();
+        assert!(small_whole > 0 && small_whole < peak_whole, "expected {small_whole} < {peak_whole}");
+    });
+
+    // Re-highlighting the large snippet produces identical tokens and re-leases the gauge.
+    let after = uncached(Some("rust"), &big);
+    assert_eq!(after, before);
+    LEXERS.with_borrow(|l| {
+        assert!(l.whole.heap_bytes() > 0);
+        if procwatch::gauges_enabled() {
+            let last_bytes: usize = l.last.iter().map(|(_, s)| s.capacity()).sum();
+            assert_eq!(l.gauge.bytes(), l.whole.heap_bytes() + last_bytes);
+        }
     });
 }
