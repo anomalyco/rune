@@ -302,6 +302,9 @@ pub(super) fn render_aaa(shape: &Shape<'_>, pen: Option<&Pen>, fill: Fill, ctm: 
     // accurate quads when dashing because `tiny_skia_path::Path::dash` ignores conic weights.
     let keep_conics = pen.is_none_or(|p| p.dash.is_none());
     let Some(user) = skia_path(shape, 0.25 / res, keep_conics) else { return };
+    if pen.is_some_and(|p| !stroke_bounds_in_range(user.bounds(), ts, p, res, px)) {
+        return;
+    }
     let shape = match pen {
         Some(p) => {
             let stroke = tiny_skia_path::Stroke {
@@ -353,17 +356,7 @@ pub(super) fn render_aaa(shape: &Shape<'_>, pen: Option<&Pen>, fill: Fill, ctm: 
     // ends up on the device doesn't change how its floats round.
     let (fx, fy) = (ctm.x - ctm.x.floor(), ctm.y - ctm.y.floor());
     let frac = tiny_skia_path::Transform::from_row(ctm.xx, ctm.xy, ctm.yx, ctm.yy, fx, fy);
-    let b = outline.bounds();
-    let corners = [(b.left(), b.top()), (b.right(), b.top()), (b.left(), b.bottom()), (b.right(), b.bottom())].map(|(x, y)| {
-        let mut p = [tiny_skia_path::Point::from_xy(x, y)];
-        frac.map_points(&mut p);
-        p[0]
-    });
-    let (l, t) = corners.iter().fold((f32::MAX, f32::MAX), |(l, t), p| (l.min(p.x), t.min(p.y)));
-    let (r, btm) = corners.iter().fold((f32::MIN, f32::MIN), |(r, b), p| (r.max(p.x), b.max(p.y)));
-    if !(l.is_finite() && t.is_finite() && r.is_finite() && btm.is_finite()) {
-        return;
-    }
+    let Some((l, t, r, btm)) = map_rect_bounds(outline.bounds(), frac) else { return };
     let (cx0, cy0) = (ctm.x.floor(), ctm.y.floor());
     let limit = px as f32 + 2.0;
     if cx0 + r < -2.0 || cx0 + l > limit || cy0 + btm < -2.0 || cy0 + t > limit {
@@ -393,6 +386,56 @@ pub(super) fn render_aaa(shape: &Shape<'_>, pen: Option<&Pen>, fill: Fill, ctm: 
             }
         }
     }
+}
+
+/// Maps `b`'s four corners through `ts`, returning `None` if any transformed coordinate is non-finite.
+fn map_rect_bounds(b: tiny_skia_path::Rect, ts: tiny_skia_path::Transform) -> Option<(f32, f32, f32, f32)> {
+    let mut corners = [
+        tiny_skia_path::Point::from_xy(b.left(), b.top()),
+        tiny_skia_path::Point::from_xy(b.right(), b.top()),
+        tiny_skia_path::Point::from_xy(b.left(), b.bottom()),
+        tiny_skia_path::Point::from_xy(b.right(), b.bottom()),
+    ];
+    ts.map_points(&mut corners);
+    if corners.iter().any(|p| !p.x.is_finite() || !p.y.is_finite()) {
+        return None;
+    }
+    let (l, t) = corners.iter().fold((f32::MAX, f32::MAX), |(l, t), p| (l.min(p.x), t.min(p.y)));
+    let (r, btm) = corners.iter().fold((f32::MIN, f32::MIN), |(r, b), p| (r.max(p.x), b.max(p.y)));
+    Some((l, t, r, btm))
+}
+
+/// Rejects stroked paths whose device-space control-point box is non-finite, vastly larger than
+/// any icon raster mask (`MAX_STROKE_DEV_SPAN`), or outside the `px × px` canvas even after
+/// outsetting for stroke width, caps, and miter joins. Runs before `dash::apply_dash` and
+/// `Path::stroke` so hostile off-canvas or extreme-coordinate curves cannot stall rasterization.
+fn stroke_bounds_in_range(
+    b: tiny_skia_path::Rect,
+    ts: tiny_skia_path::Transform,
+    pen: &Pen,
+    res: f32,
+    px: u32,
+) -> bool {
+    const MAX_STROKE_DEV_SPAN: f32 = 65_536.0;
+    let Some((l, t, r, btm)) = map_rect_bounds(b, ts) else {
+        return false;
+    };
+    let (span_w, span_h) = (r - l, btm - t);
+    if !(span_w.is_finite() && span_h.is_finite())
+        || span_w > MAX_STROKE_DEV_SPAN
+        || span_h > MAX_STROKE_DEV_SPAN
+    {
+        return false;
+    }
+    let margin = if pen.join == Join::Miter && !pen.miter_limit.is_finite() {
+        f32::INFINITY
+    } else {
+        let miter = if pen.join == Join::Miter { pen.miter_limit.max(1.0) } else { 1.0 };
+        pen.width.max(0.0) * 0.5 * miter.max(std::f32::consts::SQRT_2) * res + 2.0
+    };
+    let limit = px as f32 + 2.0;
+    !margin.is_finite()
+        || (r + margin >= -2.0 && l - margin <= limit && btm + margin >= -2.0 && t - margin <= limit)
 }
 
 /// `path`'s elements.
