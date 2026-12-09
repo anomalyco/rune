@@ -62,6 +62,7 @@ impl HostedWindow {
         self.app.cancel_file_dialogs();
         self.app.cancel_shares();
         self.app.cancel_user_presence();
+        self.app.cancel_frame_captures(crate::CaptureError::WindowClosed);
         self.app.rt_mut().shell_request = None;
         let _ = self.app.rt_mut().take_user_close_request();
         if !self.life.finished() {
@@ -89,7 +90,7 @@ impl WindowPool {
 
     /// Virtual-time deadline (`seconds`) of an active `on_quit_cleanup` wait, if any.
     #[cfg(not(target_arch = "wasm32"))]
-    pub(super) fn cleanup_deadline(&self) -> Option<f64> {
+    pub(in crate::tooling::headless) fn cleanup_deadline(&self) -> Option<f64> {
         match self.quit {
             PoolQuit::WaitingCleanup { deadline, .. } => Some(deadline),
             PoolQuit::Running | PoolQuit::Exited => None,

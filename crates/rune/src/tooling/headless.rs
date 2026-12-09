@@ -18,6 +18,7 @@ mod chrome;
 #[path = "headless/frame.rs"]
 mod frame;
 #[path = "headless/gpu_sink.rs"] mod gpu_sink;
+#[cfg(not(target_arch = "wasm32"))] #[path = "headless/inspect.rs"] mod inspect;
 #[cfg(not(target_arch = "wasm32"))] #[path = "headless/overlay.rs"] mod overlay;
 #[path = "headless/plan.rs"] mod plan;
 #[path = "headless/shared.rs"]
@@ -72,6 +73,17 @@ impl HeadlessWake {
         }
         let Ok((mut guard, _)) = cvar.wait_timeout(notified, dur) else { return false };
         std::mem::replace(&mut *guard, false)
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(super) fn wait_indefinitely(&self) {
+        let (lock, cvar) = &*self.0;
+        let Ok(mut notified) = lock.lock() else { return };
+        while !*notified {
+            let Ok(guard) = cvar.wait(notified) else { return };
+            notified = guard;
+        }
+        *notified = false;
     }
 }
 
@@ -258,6 +270,17 @@ fn run_headless_pool(
     fallback_size: (f32, f32),
     build_initial: impl FnOnce(&Args, f32, bool, HeadlessWake) -> Result<Vec<HostedWindow>, StartError>,
 ) -> Result<(), StartError> {
+    if args.headless_inspect_socket() {
+        #[cfg(not(target_arch = "wasm32"))]
+        return inspect::run(args, scale, build_initial);
+        #[cfg(target_arch = "wasm32")]
+        {
+            let _ = (scale, fallback_size, build_initial);
+            return Err(StartError::Headless(
+                super::inspect_socket::UNSUPPORTED_PLATFORM_ERROR.into(),
+            ));
+        }
+    }
     let launched = wait_for_profiler();
     #[cfg(all(windows, feature = "frame-profile"))]
     let _ = crate::frame::host_clock::cycles_per_ns();
