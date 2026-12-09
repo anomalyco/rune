@@ -483,8 +483,14 @@ fn run_summary() {
             })),
         ) {
             let t0 = presenter.now_s();
-            let _ = presenter.submit_snapshot(build_initial_snapshot(viewport, dpi_scale), t0);
-            let _ = presenter.submit_patch(build_motion_patch(), presenter.now_s());
+            if let Err(err) =
+                presenter.submit_snapshot(build_initial_snapshot(viewport, dpi_scale), t0)
+            {
+                eprintln!("threaded snapshot failed: {err:?}");
+            }
+            if let Err(err) = presenter.submit_patch(build_motion_patch(), presenter.now_s()) {
+                eprintln!("threaded patch failed: {err:?}");
+            }
             let _ = presenter.sync();
             let before = emitted.load(Ordering::Relaxed);
             std::thread::sleep(Duration::from_millis(50));

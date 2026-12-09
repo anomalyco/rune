@@ -57,7 +57,7 @@ impl BridgeGauge {
 
 /// Active presenter executor selected lazily on first retained layer (explicit state machine).
 enum Executor {
-    Inline(InlinePresenter),
+    Inline(Box<InlinePresenter>),
     #[cfg(not(target_arch = "wasm32"))]
     Threaded(ThreadedPresenter),
 }
@@ -330,7 +330,9 @@ impl PresentBridge {
         }
         #[cfg(target_arch = "wasm32")]
         let _ = (prefer_threaded, epoch);
-        Executor::Inline(InlinePresenter::with_cpu_timing(cfg, viewport, dpi_scale))
+        Executor::Inline(Box::new(InlinePresenter::with_cpu_timing(
+            cfg, viewport, dpi_scale,
+        )))
     }
 
     /// Monotonic epoch used to convert host [`Instant`]s to presenter seconds.
@@ -490,7 +492,7 @@ impl PresentBridge {
             Executor::Inline(p) => p.notify_surface_changed(self.surface_gen),
             #[cfg(not(target_arch = "wasm32"))]
             Executor::Threaded(t) => {
-                let _ = t.notify_surface_changed(self.surface_gen);
+                t.notify_surface_changed(self.surface_gen).ok();
             }
         }
     }
@@ -505,7 +507,7 @@ impl PresentBridge {
             Executor::Inline(p) => p.notify_device_lost(self.device_gen),
             #[cfg(not(target_arch = "wasm32"))]
             Executor::Threaded(t) => {
-                let _ = t.notify_device_lost(self.device_gen);
+                t.notify_device_lost(self.device_gen).ok();
             }
         }
     }

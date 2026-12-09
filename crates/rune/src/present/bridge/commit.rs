@@ -528,9 +528,12 @@ impl PresentBridge {
             Executor::Inline(p) => p.apply_snapshot(snap, now_s),
             #[cfg(not(target_arch = "wasm32"))]
             Executor::Threaded(t) => {
-                let _ = t.submit_snapshot(snap, now_s);
-                let _ = t.sync();
-                t.latest_frame()
+                if t.submit_snapshot(snap, now_s).is_ok() {
+                    let _ = t.sync();
+                    t.latest_frame()
+                } else {
+                    None
+                }
             }
         }
     }

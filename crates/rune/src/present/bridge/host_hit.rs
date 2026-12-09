@@ -165,7 +165,9 @@ impl PresentBridge {
         else {
             return false;
         };
-        let entry = self.pending_present.remove(pos).unwrap();
+        let Some(entry) = self.pending_present.remove(pos) else {
+            return false;
+        };
         self.record_frame_presented(entry.present_frame_id, presented)
     }
 
@@ -182,7 +184,9 @@ impl PresentBridge {
         else {
             return false;
         };
-        let entry = self.pending_present.remove(pos).unwrap();
+        let Some(entry) = self.pending_present.remove(pos) else {
+            return false;
+        };
         match outcome {
             crate::PresentedOutcome::Presented(Some(actual)) => {
                 let actual_s = self.secs_for_instant(actual);
@@ -244,7 +248,7 @@ impl PresentBridge {
             Executor::Inline(p) => p.retire_gpu_frame(frame_id),
             #[cfg(not(target_arch = "wasm32"))]
             Executor::Threaded(t) => {
-                let _ = t.retire_gpu_frame(frame_id);
+                t.retire_gpu_frame(frame_id).ok();
             }
         }
     }
