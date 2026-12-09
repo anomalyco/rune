@@ -49,6 +49,7 @@ fn text_decoration_builder_is_copy_hash_and_sanitizes_floats() {
 }
 
 #[test]
+#[allow(clippy::reversed_empty_ranges)]
 fn styled_decorations_emit_single_quad_patterns_double_pairs_and_custom_metrics() {
     let mut ts = TextSystem::default();
     let style = TextStyle::new(14.0, 400.0).lh(22.0);

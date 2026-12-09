@@ -49,6 +49,7 @@ fn size_invariants_preserved_for_styled_decorations() {
 }
 
 #[test]
+#[allow(clippy::reversed_empty_ranges)]
 fn dotted_dashed_and_wavy_emit_one_quad_and_render_distinct_cpu_pixels() {
     fn view(_: &(), _: &mut Cx<()>) -> El {
         col().padding(12.0).gap(12.0)

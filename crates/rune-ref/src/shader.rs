@@ -267,7 +267,7 @@ fn deco_line_cov(local: [f32; 2], size: [f32; 2], thickness: f32, uv: [f32; 4]) 
     let amp = uv[1].max(0.0);
     let half_p = period * 0.5;
     let quarter_p = period * 0.25;
-    let k = 6.2831853 / period;
+    let k = std::f32::consts::TAU / period;
     let x = local[0] + uv[2];
     let mut u = x - period * floorf(x / period);
     let mut y = y_mid;
@@ -276,7 +276,8 @@ fn deco_line_cov(local: [f32; 2], size: [f32; 2], thickness: f32, uv: [f32; 4]) 
     let hm = quarter_p * 0.5;
     let mut t = 0.0_f32;
     let mut best = u * u + y * y;
-    for (cand, sy) in [(hm, amp * 0.70710678), (quarter_p, amp), (-hm, -amp * 0.70710678)] {
+    let d45 = amp * std::f32::consts::FRAC_1_SQRT_2;
+    for (cand, sy) in [(hm, d45), (quarter_p, amp), (-hm, -d45)] {
         let dy = sy - y;
         let d2 = (cand - u) * (cand - u) + dy * dy;
         if d2 < best { best = d2; t = cand; }
