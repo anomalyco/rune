@@ -531,3 +531,175 @@ fn live_text_reflow_supports_text_case_and_live_only_and_degrades_on_conflicts()
         rt.live_only_warnings()
     );
 }
+
+#[test]
+fn exiting_live_text_and_reflow_nodes_survive_layout_store_compaction() {
+    struct S {
+        show: bool,
+        plain: LiveText,
+        reflow: LiveText,
+        wrapped: LiveText,
+    }
+    fn view(s: &S, _: &mut Cx<S>) -> El {
+        let mut root = col().w_full().h_full();
+        if s.show {
+            let fade = crate::Transition::opacity().springs(rune_motion::SpringPair {
+                enter: Spring::new(0.6, 0.0),
+                exit: Spring::new(0.6, 0.0),
+            });
+            root = root
+                .children((0..400).map(|i| el().key(format!("f{i}")).size(4.0, 1.0)))
+                .child(
+                    text("Idle")
+                        .key("plain")
+                        .font(TextStyle::new(13.0, 400.0))
+                        .color(INK)
+                        .live_text(&s.plain)
+                        .transition(fade),
+                )
+                .child(
+                    text("Idle")
+                        .key("reflow")
+                        .font(TextStyle::new(13.0, 400.0))
+                        .color(INK)
+                        .live_text_reflow(&s.reflow)
+                        .transition(fade),
+                )
+                .child(
+                    text("Idle")
+                        .key("wrapped")
+                        .w(100.0)
+                        .wrap()
+                        .font(TextStyle::new(13.0, 400.0))
+                        .color(INK)
+                        .live_text_reflow(&s.wrapped)
+                        .transition(fade),
+                );
+        }
+        root
+    }
+
+    let plain = LiveText::new("Idle");
+    let reflow = LiveText::new("Idle");
+    let wrapped = LiveText::new("Idle");
+    let mut rt = Runtime::new(
+        S { show: true, plain: plain.clone(), reflow: reflow.clone(), wrapped: wrapped.clone() },
+        view,
+        (400.0, 600.0),
+        Env::new(true, 1.0),
+    );
+    rt.check_live_only(true);
+    rt.frame(0.0);
+    rt.frame(DT);
+
+    // Drop 400+ nodes in one animated commit so LayoutStore compacts while the 3 labels exit.
+    rt.update(|s, tx: &mut Tx| {
+        s.show = false;
+        tx.animated();
+    });
+    rt.frame(DT);
+
+    let present_len = rt.core().commit.memo.present_len;
+    assert_eq!(present_len, 1, "only root remains mounted after removing all children");
+    if rt.core().commit.layout.supports_subtree_layout() {
+        assert!(
+            rt.core().commit.layout.storage_stats().slot_capacity < 400,
+            "LayoutStore must compact below the retired nodes' old SlotIds"
+        );
+    }
+    for key in ["plain", "reflow", "wrapped"] {
+        let idx = rt
+            .core()
+            .tree
+            .nodes
+            .iter()
+            .position(|n| n.key.as_deref() == Some(key))
+            .unwrap_or_else(|| panic!("expected exiting node {key:?}"));
+        assert!(idx >= present_len, "{key} must sit in the retired exiting tail");
+        let n = &rt.core().tree.nodes[idx];
+        assert!(rt.core().is_exiting(n.id));
+        assert!(rt.core().commit.layout.mounted_style(n.id.0, n.taffy).is_none());
+    }
+
+    // Mutate all three exiting LiveText sources (including live_only check) without panicking.
+    assert!(plain.set("Busy"));
+    assert!(reflow.set("Busy longer"));
+    assert!(wrapped.set_instant("Wrapped update during exit"));
+    rt.frame(DT);
+
+    rt.update(|s, tx: &mut Tx| {
+        assert!(s.reflow.set_instant("Still fading"));
+        tx.live_only();
+    });
+    rt.frame(DT);
+
+    for (key, expected) in [
+        ("plain", "Busy"),
+        ("reflow", "Still fading"),
+        ("wrapped", "Wrapped update during exit"),
+    ] {
+        let n = find_node(&rt, key);
+        assert_eq!(n.text().unwrap().content, expected);
+        assert!(n.text_layout().is_some(), "exiting {key} must retain a laid-out text buffer");
+    }
+
+    settle(&mut rt, 240);
+    for key in ["plain", "reflow", "wrapped"] {
+        assert!(
+            !rt.core().tree.nodes.iter().any(|n| n.key.as_deref() == Some(key)),
+            "exiting {key} must prune once its fade finishes"
+        );
+    }
+}
+
+#[test]
+fn exiting_inline_box_live_text_survives_layout_store_compaction() {
+    struct S {
+        show: bool,
+        status: LiveText,
+    }
+    fn view(s: &S, _: &mut Cx<S>) -> El {
+        let mut root = col().w_full().h_full();
+        if s.show {
+            let fade = crate::Transition::opacity().springs(rune_motion::SpringPair {
+                enter: Spring::new(0.6, 0.0),
+                exit: Spring::new(0.6, 0.0),
+            });
+            root = root
+                .children((0..400).map(|i| el().key(format!("f{i}")).size(4.0, 1.0)))
+                .child(
+                    text("Idle ")
+                        .key("inline_lbl")
+                        .font(TextStyle::new(13.0, 400.0))
+                        .color(INK)
+                        .inline(4, crate::InlineBox::new(14.0, 14.0), el().key("chip").fill(BADGE))
+                        .live_text(&s.status)
+                        .transition(fade),
+                );
+        }
+        root
+    }
+
+    let status = LiveText::new("Idle ");
+    let mut rt = Runtime::new(
+        S { show: true, status: status.clone() },
+        view,
+        (400.0, 600.0),
+        Env::new(true, 1.0),
+    );
+    rt.frame(0.0);
+    rt.frame(DT);
+
+    rt.update(|s, tx: &mut Tx| {
+        s.show = false;
+        tx.animated();
+    });
+    rt.frame(DT);
+
+    assert!(status.set("Done now"));
+    rt.frame(DT);
+    assert_eq!(find_node(&rt, "inline_lbl").text().unwrap().content, "Done now");
+
+    settle(&mut rt, 240);
+    assert!(!rt.core().tree.nodes.iter().any(|n| n.key.as_deref() == Some("inline_lbl")));
+}

@@ -281,10 +281,13 @@ impl timer_wake::FrameState {
     }
 
     /// Latches live text and bindings on nodes `live` (`NodeLists::live`) of `nodes`.
+    /// Only `nodes[..present_len]` are mounted in `taffy`; retired exiting nodes at
+    /// `i >= present_len` keep updating their text in place without touching `taffy`.
     #[allow(clippy::too_many_arguments)]
     pub(in crate::runtime) fn latch_live(
         &mut self,
         nodes: &mut [Node],
+        present_len: usize,
         live: &[usize],
         scene: &mut Scene,
         text: &mut TextSystem,
@@ -298,13 +301,31 @@ impl timer_wake::FrameState {
         let mut active = false;
         let mut mutated = false;
         let mut text_changed = false;
+        let present_len = present_len.min(nodes.len());
         let exiting_any = !scene.exiting().is_empty();
         for &i in live {
+            if i >= nodes.len() {
+                continue;
+            }
+            let is_present = i < present_len;
             let mut layout_text_in_place = false;
             let mut deferred_reflow = false;
             let mut node_text_changed = false;
             let mut has_inline_boxes = false;
-            let is_fixed_box = fixed_taffy_box(taffy, nodes, i);
+            let (can_reflow, is_fixed_box) = {
+                let node = &nodes[i];
+                let dirty_reflow = is_present
+                    && node.text_node.as_deref().is_some_and(|tn| {
+                        tn.spec.cold.live_reflow
+                            && tn.spec.cold.live.as_ref().is_some_and(|live| {
+                                live.is_dirty(node.cold.get().and_then(|c| c.rare.get()).and_then(|r| r.live_text_seen))
+                            })
+                    })
+                    && scene.contains(node.id)
+                    && !(exiting_any && matches!(scene.phase(node.id), Some(PresencePhase::Exiting { .. })))
+                    && taffy.mounted_node_index(node.id.0) == Some(i);
+                (dirty_reflow, dirty_reflow && fixed_taffy_box(taffy, &nodes[..present_len], i))
+            };
             {
                 let node = &mut nodes[i];
                 if let Some(tn) = node.text_node.as_deref_mut()
@@ -316,9 +337,6 @@ impl timer_wake::FrameState {
                     let rare = &mut *cold.rare;
                     let seen = &mut rare.live_text_seen;
                     if let Some((live_text, instant)) = live.read_mode(seen) {
-                        let can_reflow = spec.cold.live_reflow
-                            && scene.contains(node.id)
-                            && !(exiting_any && matches!(scene.phase(node.id), Some(PresencePhase::Exiting { .. })));
                         if spec.source_text() != &*live_text {
                             if !spec.cold.live_reflow && rare.live_placeholder.is_none() {
                                 let (single_line_size, single_line_baseline) = (!spec.wrap && cold.elided.is_none())
@@ -416,8 +434,20 @@ impl timer_wake::FrameState {
                     super::super::commit::relayout::lay_out_live_text_in_place(text, node, scale);
                 }
             }
-            if node_text_changed && has_inline_boxes && !deferred_reflow {
-                super::super::commit::inline::place_inline_children_live(taffy, text, nodes, scene, i, scale);
+            if node_text_changed
+                && has_inline_boxes
+                && !deferred_reflow
+                && is_present
+                && taffy.mounted_node_index(nodes[i].id.0) == Some(i)
+            {
+                super::super::commit::inline::place_inline_children_live(
+                    taffy,
+                    text,
+                    &mut nodes[..present_len],
+                    scene,
+                    i,
+                    scale,
+                );
             }
             let node = &mut nodes[i];
             let Some(cold) = node.cold.get_mut_if_some() else { continue };
@@ -647,7 +677,8 @@ fn single_line_metrics(
 /// so changing its text cannot alter Taffy geometry or sibling positions.
 #[inline]
 fn fixed_taffy_box(taffy: &LayoutEngine, nodes: &[Node], i: usize) -> bool {
-    let st = taffy.style(nodes[i].taffy);
+    let Some(node) = nodes.get(i) else { return false };
+    let Some(st) = taffy.mounted_style(node.id.0, node.taffy) else { return false };
     let sz = st.size();
     if !super::super::commit::live_size::is_fixed_length(sz.width)
         || !super::super::commit::live_size::is_fixed_length(sz.height)
@@ -656,9 +687,14 @@ fn fixed_taffy_box(taffy: &LayoutEngine, nodes: &[Node], i: usize) -> bool {
     {
         return false;
     }
-    nodes[i]
-        .parent()
-        .is_none_or(|p| taffy::style::FlexboxContainerStyle::align_items(taffy.style(nodes[p].taffy)) != taffy::style::AlignItems::BASELINE)
+    node.parent().is_none_or(|p| {
+        nodes
+            .get(p)
+            .and_then(|pn| taffy.mounted_style(pn.id.0, pn.taffy))
+            .is_some_and(|pst| {
+                taffy::style::FlexboxContainerStyle::align_items(pst) != taffy::style::AlignItems::BASELINE
+            })
+    })
 }
 
 impl RuntimeCore {
@@ -734,7 +770,8 @@ impl RuntimeCore {
     #[inline]
     pub(in crate::runtime) fn latch_live(&mut self, pending: bool) -> bool {
         let lists = self.node_lists();
-        self.frame.latch_live(&mut self.tree.nodes, &lists.live, &mut self.scene, &mut self.text, &mut self.commit.layout, self.env.scale, self.clock, pending)
+        let present_len = self.commit.memo.present_len.min(self.tree.nodes.len());
+        self.frame.latch_live(&mut self.tree.nodes, present_len, &lists.live, &mut self.scene, &mut self.text, &mut self.commit.layout, self.env.scale, self.clock, pending)
     }
 }
 
