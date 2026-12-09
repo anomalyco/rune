@@ -3,7 +3,6 @@
 //! the app would show them. Each window renders into its own texture with its own state; one
 //! pass composites them in z-order.
 
-
 use std::sync::Arc;
 
 use serde_json::json;
@@ -16,14 +15,14 @@ use crate::tooling::{Args, Ev, Kind, Pos, Shot, StartError, Timeline, Trace};
 
 mod composite;
 pub(crate) mod displays;
-#[cfg(test)]
-mod fit_anchor_tests;
+#[cfg(test)] mod fit_anchor_tests;
+#[cfg(not(target_arch = "wasm32"))] mod overlay;
 mod shared;
-#[cfg(test)]
-mod tests;
+#[cfg(test)] mod tests;
 mod window;
 
 use composite::{Composite, DOWN, KEY_SHADOW, SHADOW, Slot, Target, Uniform, pixels};
+#[cfg(not(target_arch = "wasm32"))] pub(crate) use overlay::DesktopOverlay;
 pub(crate) use window::{Changes, Member, Window};
 
 /// Bound on rounds of windows asking things of each other within one frame.
@@ -127,7 +126,7 @@ impl Desk {
         self.z.retain(|&j| j != i);
         self.z.push(i);
         let members = &self.members;
-        self.z.sort_by_key(|&j| members[j].on_top());
+        self.z.sort_by_key(|&j| members[j].z_rank());
     }
 
     /// The window that gets the keyboard when no window asks for it: the topmost visible one
@@ -138,12 +137,13 @@ impl Desk {
 
     /// Whether window `i` can have the keyboard: it shows and takes clicks.
     fn can_key(&self, i: usize) -> bool {
-        self.members[i].visible() && !self.members[i].click_through()
+        self.members[i].can_key()
     }
 
     fn apply(&mut self, i: usize, changes: Changes) {
         if changes.front && self.members[i].visible() { self.front(i); }
         if changes.keys && self.can_key(i) { self.focus(Some(i), true); }
+        if changes.release_keys && self.focus.key() == Some(i) { self.focus(None, self.focus.active()); }
     }
 
     /// A hidden window lets go of the pointer, and a hidden key window hands the keyboard to
@@ -160,7 +160,7 @@ impl Desk {
     /// `--window KEY`.
     fn has_pending_opens(&self) -> bool {
         crate::windows::has_opened()
-            || self.members.iter().any(|m| !m.finished() && m.has_pending_shared_windows())
+            || self.members.iter().any(|m| !m.finished() && (m.has_pending_shared_windows() || m.has_pending_overlays()))
     }
 
     fn drain_opened(
@@ -174,11 +174,10 @@ impl Desk {
         while self.has_pending_opens() {
             let mut raw = crate::windows::take_opened();
             for m in &mut self.members {
-                if !m.finished() && m.has_pending_shared_windows() {
-                    raw.extend(m.take_pending_shared_windows());
-                }
+                if !m.finished() && m.has_pending_shared_windows() { raw.extend(m.take_pending_shared_windows()); }
+                if !m.finished() && m.has_pending_overlays() { raw.extend(m.take_pending_overlays()); }
             }
-            let specs = crate::windows::flatten(raw);
+            let specs = crate::windows::flatten_with_overlays(raw);
             if specs.is_empty() { break; }
             for spec in specs {
                 if spec.key().is_empty() {
@@ -203,7 +202,7 @@ impl Desk {
                 self.opened_on_frame.push(opened_on_frame);
                 self.z.push(idx);
                 let members = &self.members;
-                self.z.sort_by_key(|&j| members[j].on_top());
+                self.z.sort_by_key(|&j| members[j].z_rank());
                 if is_target { *selected = Some(idx); }
                 if visible {
                     self.front(idx);
@@ -277,7 +276,7 @@ impl Desk {
             let m = &self.members[i];
             let (ox, oy) = self.origin_pt(i);
             let f = m.frame();
-            m.visible() && !m.click_through() && m.opacity() > 0.0 && x >= ox && y >= oy && x < ox + f[2] && y < oy + f[3]
+            m.visible() && m.opacity() > 0.0 && x >= ox && y >= oy && x < ox + f[2] && y < oy + f[3] && m.hit_local((x - ox, y - oy))
         })
     }
 
@@ -313,7 +312,7 @@ impl Desk {
             self.pointer = target.map_or(Pointer::Out, Pointer::Pressed);
             match target {
                 // A click brings its window to the front with the keyboard, activating the app.
-                Some(i) => { self.front(i); self.focus(Some(i), true); }
+                Some(i) => { self.front(i); if self.can_key(i) { self.focus(Some(i), true); } }
                 // A click on the backdrop activates another app.
                 None => self.set_active(false),
             }
@@ -416,7 +415,7 @@ pub(crate) fn run(windows: Vec<AnyWindowSpec>, mut selected: Option<usize>, args
         pointer: Pointer::Out, files: Files::None, origin: (primary[0], primary[1]), scale, script_prefs: Default::default(),
     };
     let members = &desk.members;
-    desk.z.sort_by_key(|&i| members[i].on_top());
+    desk.z.sort_by_key(|&i| members[i].z_rank());
     let initial = if args.window.is_some() && let Some(sel) = selected && desk.can_key(sel) {
         desk.front(sel);
         Some(sel)

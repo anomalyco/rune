@@ -138,6 +138,7 @@ impl HostedWindow {
             app_options: spec.options,
             keep_running: spec.keep_running,
             on_top,
+            #[cfg(not(target_arch = "wasm32"))] overlay_defaults: None,
             initial_gpu: None,
             frame_sink: None,
             gpu_frame_sink: None,

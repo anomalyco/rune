@@ -58,6 +58,18 @@ impl AnyWindowSpec {
     #[cfg_attr(not(any(feature = "tooling", debug_assertions)), allow(dead_code))]
     pub(crate) fn is_shared(&self) -> bool { self.0.is_shared() }
 
+    /// Whether this entry hosts a native overlay (`App::overlay` or `AppHandle::overlay`) in a
+    /// headless run.
+    #[cfg_attr(not(any(feature = "tooling", debug_assertions)), allow(dead_code))]
+    pub(crate) fn is_overlay(&self) -> bool { self.0.is_overlay() }
+
+    /// Wraps a native [`OverlayHost`](crate::overlay::OverlayHost) for headless hosting.
+    #[cfg(not(target_arch = "wasm32"))]
+#[cfg_attr(not(any(feature = "tooling", debug_assertions)), allow(dead_code))]
+    pub(crate) fn overlay(host: crate::overlay::OverlayHost) -> Self {
+        Self(Box::new(ErasedOverlay(host)))
+    }
+
     /// A window `App::window` added: it closes by hiding and never keeps the loop running alone.
     pub(crate) fn secondary<T: 'static>(mut spec: WindowSpec<T>, handle: crate::WindowHandle) -> Self {
         spec.app.keep_running = true;
@@ -154,8 +166,11 @@ trait ErasedWindow {
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     fn reject(self: Box<Self>, reason: String);
     fn is_shared(&self) -> bool { false }
+    fn is_overlay(&self) -> bool { false }
     fn into_shared_any(self: Box<Self>) -> Result<Box<dyn std::any::Any>, Box<dyn ErasedWindow>>;
     fn take_windows(&mut self) -> Vec<AnyWindowSpec>;
+    #[cfg_attr(not(any(feature = "tooling", debug_assertions)), allow(dead_code))]
+    fn take_overlays(&mut self) -> Vec<AnyWindowSpec> { Vec::new() }
     fn try_resolve_args(&mut self, inherited: crate::tooling::Args) -> Result<crate::tooling::Args, crate::tooling::StartError>;
     fn headless(self: Box<Self>, args: crate::tooling::Args, scale: f32) -> Result<(), crate::tooling::StartError>;
     fn into_headless(
@@ -209,6 +224,27 @@ impl<S: 'static> ErasedWindow for Erased<S> {
     }
     fn into_shared_any(self: Box<Self>) -> Result<Box<dyn std::any::Any>, Box<dyn ErasedWindow>> { Err(self) }
     fn take_windows(&mut self) -> Vec<AnyWindowSpec> { std::mem::take(&mut self.spec.app.windows) }
+    #[cfg_attr(not(any(feature = "tooling", debug_assertions)), allow(dead_code))]
+    fn take_overlays(&mut self) -> Vec<AnyWindowSpec> {
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let mut out: Vec<AnyWindowSpec> = std::mem::take(&mut self.spec.app.overlays)
+                .into_iter()
+                .map(|ov| AnyWindowSpec::overlay(ov.into_overlay_host()))
+                .collect();
+            if self.spec.app.shared.core.has_overlays() {
+                let defaults = crate::overlay::headless::overlay_defaults_from_app(&self.spec.app);
+                for build in self.spec.app.shared.core.take_overlays() {
+                    if let Some(pending) = build(&defaults) {
+                        out.push(AnyWindowSpec::overlay(pending.into_overlay_host()));
+                    }
+                }
+            }
+            out
+        }
+        #[cfg(target_arch = "wasm32")]
+        Vec::new()
+    }
     fn try_resolve_args(&mut self, inherited: crate::tooling::Args) -> Result<crate::tooling::Args, crate::tooling::StartError> {
         self.spec.app.try_resolve_args(inherited)
     }
@@ -364,6 +400,51 @@ fn secondary_args(secondary: bool, key: &str, mut inherited: crate::tooling::Arg
     inherited
 }
 
+#[cfg(not(target_arch = "wasm32"))]
+#[cfg_attr(not(any(feature = "tooling", debug_assertions)), allow(dead_code))]
+struct ErasedOverlay(crate::overlay::OverlayHost);
+
+#[cfg(not(target_arch = "wasm32"))]
+#[cfg_attr(not(any(feature = "tooling", debug_assertions)), allow(dead_code))]
+impl ErasedWindow for ErasedOverlay {
+    fn key(&self) -> &str { self.0.name() }
+    fn reject(self: Box<Self>, reason: String) { self.0.reject_headless(reason); }
+    fn is_overlay(&self) -> bool { true }
+    fn into_shared_any(self: Box<Self>) -> Result<Box<dyn std::any::Any>, Box<dyn ErasedWindow>> { Err(self) }
+    fn take_windows(&mut self) -> Vec<AnyWindowSpec> { Vec::new() }
+    fn try_resolve_args(&mut self, inherited: crate::tooling::Args) -> Result<crate::tooling::Args, crate::tooling::StartError> {
+        Ok(inherited)
+    }
+    fn headless(self: Box<Self>, args: crate::tooling::Args, scale: f32) -> Result<(), crate::tooling::StartError> {
+        crate::tooling::headless_overlay_standalone(self.0, args, scale)
+    }
+    fn into_headless(
+        self: Box<Self>,
+        args: &crate::tooling::Args,
+        selected: bool,
+        apply_scene: bool,
+        scale: f32,
+        dark: bool,
+        wake: crate::tooling::HeadlessWake,
+    ) -> Result<crate::tooling::HostedWindow, crate::tooling::StartError> {
+        crate::tooling::HostedWindow::from_overlay(self.0, args, selected, apply_scene, scale, dark, wake)
+    }
+    fn desktop(self: Box<Self>, args: &crate::tooling::Args, selected: bool, scale: f32) -> Result<Box<dyn crate::desktop::Member>, crate::tooling::StartError> {
+        Ok(Box::new(crate::desktop::DesktopOverlay::try_new(self.0, args, selected, scale)?))
+    }
+    #[cfg(all(debug_assertions, not(target_arch = "wasm32"), not(target_os = "android")))]
+    fn has_dev_state(&self) -> bool { false }
+    fn start(self: Box<Self>, _inherited: crate::tooling::Args, _cx: crate::window::Start<'_>) -> Option<Box<dyn crate::window::AnyHost>> {
+        None
+    }
+    #[cfg(any(target_os = "android", test))]
+    fn wants_mobile_prewarm(&self, _env_cpu_first: Option<&str>) -> bool { false }
+    #[cfg(any(target_os = "android", test))]
+    fn into_android_page(self: Box<Self>) -> crate::platform::android::stack::PageEntry {
+        unreachable!("overlays are never turned into Android stack pages")
+    }
+}
+
 /// Each window followed by those its app added with `App::window`, depth first.
 pub(crate) fn flatten(windows: impl IntoIterator<Item = AnyWindowSpec>) -> Vec<AnyWindowSpec> {
     let mut out = Vec::new();
@@ -372,6 +453,19 @@ pub(crate) fn flatten(windows: impl IntoIterator<Item = AnyWindowSpec>) -> Vec<A
         out.push(window);
         out.extend(flatten(children));
     }
+    out
+}
+
+/// Like [`flatten`], then appends every window's registered and queued overlays after all windows
+/// (for headless `--list-windows`, `--window`, scripting, and `--desktop`).
+#[cfg_attr(not(any(feature = "tooling", debug_assertions)), allow(dead_code))]
+pub(crate) fn flatten_with_overlays(windows: impl IntoIterator<Item = AnyWindowSpec>) -> Vec<AnyWindowSpec> {
+    let mut out = flatten(windows);
+    let mut overlays = Vec::new();
+    for window in &mut out {
+        overlays.extend(window.0.take_overlays());
+    }
+    out.extend(overlays);
     out
 }
 

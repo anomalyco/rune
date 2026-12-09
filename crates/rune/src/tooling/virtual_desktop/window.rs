@@ -27,9 +27,11 @@ const RADIUS: f32 = 10.0;
 #[derive(Default)]
 pub(crate) struct Changes {
     /// Shown or ordered in front: it goes to the top.
-    pub(super) front: bool,
+    pub(crate) front: bool,
     /// It takes the keyboard.
-    pub(super) keys: bool,
+    pub(crate) keys: bool,
+    /// Releases keyboard focus when this member currently holds it.
+    pub(crate) release_keys: bool,
 }
 
 /// One window of a `--desktop` run, whatever its state type.
@@ -44,7 +46,10 @@ pub(crate) trait Member {
     fn run_on_ready(&mut self) -> bool { false }
     fn click_through(&self) -> bool;
     fn opacity(&self) -> f32 { 1.0 }
+    fn hit_local(&self, _local: (f32, f32)) -> bool { !self.click_through() }
+    fn can_key(&self) -> bool { self.visible() && !self.click_through() }
     fn on_top(&self) -> bool;
+    fn z_rank(&self) -> u8 { u8::from(self.on_top()) }
     /// Corner radius in points.
     fn radius(&self) -> f32;
     fn shadow(&self) -> bool;
@@ -62,6 +67,8 @@ pub(crate) trait Member {
     fn pending(&self) -> bool;
     fn has_pending_shared_windows(&self) -> bool { false }
     fn take_pending_shared_windows(&mut self) -> Vec<crate::AnyWindowSpec> { Vec::new() }
+    fn has_pending_overlays(&self) -> bool { false }
+    fn take_pending_overlays(&mut self) -> Vec<crate::AnyWindowSpec> { Vec::new() }
     /// Its last frame no longer shows its state, size or input.
     fn stale(&self) -> bool;
     fn advance(&mut self, dt: f64);
@@ -249,6 +256,7 @@ fn inherited_window_args(args: &Args, selected: bool) -> Args {
 pub(super) struct WindowInit {
     pub(super) key: String,
     pub(super) shared_core: Arc<SharedCore>,
+    #[cfg(not(target_arch = "wasm32"))] pub(super) overlay_defaults: Option<crate::overlay::OverlayDefaults>,
     pub(super) shortcuts_core: Arc<crate::shortcuts::HubCore>,
     pub(super) shortcuts: crate::shortcuts::Guard,
     pub(super) menus: crate::native_menu::MenuGuard,
@@ -282,6 +290,7 @@ pub(crate) struct Window {
     key: String,
     app: Box<dyn DesktopApp>,
     shared_core: Arc<SharedCore>,
+    #[cfg(not(target_arch = "wasm32"))] overlay_defaults: Option<crate::overlay::OverlayDefaults>,
     shortcuts_core: Arc<crate::shortcuts::HubCore>,
     shortcuts: crate::shortcuts::Guard,
     menus: crate::native_menu::MenuGuard,
@@ -346,6 +355,7 @@ impl Window {
         let (chrome, titlebar) = (app.chrome, app.titlebar);
         let (playground, attach_playground) = (app.playground.take(), app.attach_playground);
         let shared_defaults = SharedWindowDefaults::from_app(&app);
+        #[cfg(not(target_arch = "wasm32"))] let overlay_defaults = Some(crate::overlay::headless::overlay_defaults_from_app(&app));
         let shared_state = app.shared_state.take();
         crate::credentials::note_headless_runtime();
         let (spec, state, shared, mut runtime) = app
@@ -378,6 +388,7 @@ impl Window {
         Ok(Self::from_app(typed, WindowInit {
             key,
             shared_core,
+            #[cfg(not(target_arch = "wasm32"))] overlay_defaults,
             shortcuts_core,
             shortcuts,
             menus,
@@ -408,7 +419,7 @@ impl Window {
 
     pub(super) fn from_app(mut app: Box<dyn DesktopApp>, init: WindowInit) -> Self {
         let WindowInit {
-            key, shared_core, shortcuts_core, shortcuts, menus, handle, options, native,
+            key, shared_core, #[cfg(not(target_arch = "wasm32"))] overlay_defaults, shortcuts_core, shortcuts, menus, handle, options, native,
             chrome, titlebar, fit_height, centered, color_scheme, resize_anchor, aspect_ratio, keep_awake, min_size, initial_gpu, frame_sink, on_ready, on_frame_encoded, on_frame_observation, fps, scroll_bars,
             key_warnings, open, keep_running, main, size,
         } = init;
@@ -437,6 +448,7 @@ impl Window {
             key,
             app,
             shared_core,
+            #[cfg(not(target_arch = "wasm32"))] overlay_defaults,
             shortcuts_core,
             shortcuts,
             menus,

@@ -6,7 +6,7 @@ use super::{frame::HeadlessLoop, windows::{HostedWindow, WindowPool}};
 
 pub(super) fn window_idle(window: &HostedWindow) -> bool {
     let rt = window.app.rt();
-    window.idle && !rt.has_pending_wakes() && !rt.stale() && !window.pending()
+    window.idle && !rt.has_pending_wakes() && !rt.stale() && !window.pending() && !window.app.overlay_fading()
 }
 
 #[derive(Default)]
