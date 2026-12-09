@@ -352,7 +352,10 @@ pub(crate) fn build_host_bridge(
                 log_fn(level, parts.join(" "));
                 Ok(Val::UNDEFINED)
             }
-            _ => Ok(Val::UNDEFINED),
+            _ => {
+                debug_assert!(false, "unknown __rune_host op");
+                Ok(Val::UNDEFINED)
+            }
         }
     })
 }

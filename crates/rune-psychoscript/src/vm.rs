@@ -293,10 +293,10 @@ impl Base {
                     let ssf = ctx.get_fn(script_sig_fn);
                     ctx.obj_set_str(signal_mod, "new", ssf);
 
-                    let (view, orig_ui_handle, host_node_resolver) = if ui_enabled {
+                    let (view, orig_ui_pin, orig_ui_id, host_node_state) = if ui_enabled {
                         let ui_mod = ctx.new_object(18 + nodes.len());
                         install_builtins(ctx, ui_mod);
-                        let resolver = install_host_nodes(ctx, ui_mod, install_lazy_val, &nodes)?;
+                        let lazy_state = install_host_nodes(ctx, ui_mod, install_lazy_val, &nodes)?;
 
                         let view_obj = ctx.new_object(4);
                         let memo_fn = ctx.new_static_fn("Memo", view_memo);
@@ -307,17 +307,24 @@ impl Base {
                         ctx.obj_set_str(view_obj, "reducedMotion", Val::bool(false));
 
                         let ui_handle = ctx.pin_val(ui_mod);
+                        let ui_identity_pin = ctx.pin_val(ui_mod);
+                        let ui_id = ctx.obj_id(ui_mod);
                         {
                             let mut m = modules.borrow_mut();
                             m.insert("@rune/signal".to_owned(), ctx.pin_val(signal_mod));
                             m.insert("@rune/ui".to_owned(), ui_handle);
                         }
-                        (Some(ctx.pin_val(view_obj)), Some(ui_handle), resolver)
+                        (
+                            Some(ctx.pin_val(view_obj)),
+                            Some(ui_identity_pin),
+                            ui_id,
+                            lazy_state,
+                        )
                     } else {
                         modules
                             .borrow_mut()
                             .insert("@rune/signal".to_owned(), ctx.pin_val(signal_mod));
-                        (None, None, Val::NULL)
+                        (None, None, None, Val::NULL)
                     };
 
                     let mut touched_ui = false;
@@ -341,18 +348,29 @@ impl Base {
                     ctx.unpin_fn(sig_fn);
                     ctx.unpin_fn(script_sig_fn);
                     ctx.unpin_val(dispose_signal);
-                    setup_res?;
+                    if let Err(err) = setup_res {
+                        if let Some(pin) = orig_ui_pin {
+                            ctx.unpin_val(pin);
+                        }
+                        return Err(err.into());
+                    }
 
-                    if ui_enabled && let Some(active_ui) = modules.borrow().get("@rune/ui").copied()
-                    {
-                        let ui_live = ctx.get_val(active_ui);
-                        let same_ui = orig_ui_handle.is_some_and(|orig| orig.root() == active_ui.root());
-                        let resolver_arg = if same_ui { host_node_resolver } else { Val::NULL };
+                    let active_ui_live = ui_enabled
+                        .then(|| modules.borrow().get("@rune/ui").copied())
+                        .flatten()
+                        .map(|h| ctx.get_val(h));
+                    let same_ui = active_ui_live
+                        .is_some_and(|v| orig_ui_id.is_some() && orig_ui_id == ctx.obj_id(v));
+                    if let Some(pin) = orig_ui_pin {
+                        ctx.unpin_val(pin);
+                    }
+                    if let Some(ui_live) = active_ui_live {
+                        let state_arg = if same_ui { host_node_state } else { Val::NULL };
                         let jsx_pair = ctx
                             .call_fn_val(
                                 make_jsx_val,
                                 Val::UNDEFINED,
-                                &[ui_live, resolver_arg, Val::bool(touched_ui)],
+                                &[ui_live, state_arg, Val::bool(touched_ui)],
                             )
                             .map_err(|e| ScriptError::new(ErrorKind::Runtime, ctx.format_val(e)))?;
                         let jsx_fn = ctx.obj_get_str(jsx_pair, "h").unwrap_or(Val::UNDEFINED);

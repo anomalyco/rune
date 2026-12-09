@@ -365,8 +365,6 @@ impl NodeArgs {
     }
 }
 
-
-
 #[derive(Clone, Copy)]
 enum ArgKind {
     Props(Val),

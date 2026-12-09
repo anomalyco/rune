@@ -251,7 +251,7 @@ return {
         throw new TypeErrorCtor("AbortSignal.timeout requires a non-negative finite number of milliseconds");
       }
       const pair = createAbortPair();
-      // Schedule directly on host.delay (in seconds) rather than setTimeout so large timeouts
+      // Schedule directly on the host delay op (in seconds) rather than setTimeout so large timeouts
       // (> 2^31-1 ms) are not clamped to 0 ms.
       host(1, n / 1000, function() {
         pair.trigger(makeNamedError("TimeoutError", "The operation timed out."));
@@ -629,32 +629,84 @@ return {
 
   const JSX_BUILTINS = ["row", "col", "box", "spacer", "text", "rich", "virtualList"];
 
+  function isReservedJsxTag(k) {
+    return k === "h" || k === "Fragment" || k === "each" || k === "hex";
+  }
+
   function installLazyHostNodes(ui, names, materialize) {
-    const desc = { configurable: true, enumerable: true, get: undefined };
-    const cache = function(name, idx) {
-      const fn = materialize(idx);
-      defineProp(ui, name, {
-        value: fn,
-        writable: true,
-        enumerable: true,
-        configurable: true,
-      });
+    const desc = createObj(null);
+    desc.configurable = true;
+    desc.enumerable = true;
+    const cachedByIdx = [];
+    const lazyGetByIdx = [];
+
+    function defineData(target, name, v) {
+      const d = createObj(null);
+      d.value = v;
+      d.writable = true;
+      d.enumerable = true;
+      d.configurable = true;
+      defineProp(target, name, d);
+    }
+
+    function getOrMaterialize(idx) {
+      let fn = cachedByIdx[idx];
+      if (fn === undefined) {
+        fn = materialize(idx);
+        cachedByIdx[idx] = fn;
+      }
       return fn;
-    };
+    }
+
+    function read(name, idx, getter) {
+      const fn = getOrMaterialize(idx);
+      const cur = getOwnPropDesc(ui, name);
+      if (cur && cur.get === getter && cur.configurable) {
+        try {
+          defineData(ui, name, fn);
+        } catch (_) {}
+      }
+      return fn;
+    }
+
     for (let i = 0; i < names.length; i++) {
       const name = names[i];
       const idx = i;
-      desc.get = function() { return cache(name, idx); };
+      const getter = function() {
+        return read(name, idx, getter);
+      };
+      const setter = function(v) {
+        defineData(this, name, v);
+      };
+      lazyGetByIdx[idx] = getter;
+      desc.get = getter;
+      desc.set = setter;
       defineProp(ui, name, desc);
     }
+
+    return {
+      resolve(tag) {
+        const idx = materialize(tag);
+        if (typeof idx !== "number") return undefined;
+        return getOrMaterialize(idx);
+      },
+      isOwnLazyGetter(name, fn) {
+        const idx = materialize(name);
+        return typeof idx === "number" && lazyGetByIdx[idx] === fn;
+      },
+    };
   }
 
-  function makeJsx(ui, resolveHostNode, touchedUi) {
+  function makeJsx(ui, lazyState, touchedUi) {
     // Snapshot own data-property UI constructors on `@rune/ui` into a null-prototype map so JSX
     // dispatch is immune to prototype pollution or later tampering of the module object.
     // When host setup did not touch `@rune/ui`, snapshot only the 7 built-ins (staying below
     // the property-index map threshold) without scanning or triggering lazy host-node getters;
-    // custom host nodes resolve on first JSX tag use via `resolveHostNode`.
+    // custom host nodes resolve on first JSX tag use via `resolveHostNode` (sharing the same
+    // materialized function cache as `ui[name]`, while `lazyState` and `lazyGetByIdx` are
+    // dropped once `makeJsx` returns).
+    const resolveHostNode = lazyState ? lazyState.resolve : null;
+    const isOwnLazyGetter = lazyState ? lazyState.isOwnLazyGetter : null;
     const registry = createObj(null);
     let allowedLazy = null;
     if (!touchedUi && resolveHostNode) {
@@ -675,14 +727,14 @@ return {
       const uiKeys = objKeys(ui);
       for (let i = 0; i < uiKeys.length; i++) {
         const k = uiKeys[i];
-        if (k === "h" || k === "Fragment" || k === "each" || k === "hex") continue;
+        if (isReservedJsxTag(k)) continue;
         const desc = getOwnPropDesc(ui, k);
         if (desc && "value" in desc) {
           if (typeof desc.value === "function") {
             registry[k] = desc.value;
           }
         } else if (desc && desc.get) {
-          if (resolveHostNode) {
+          if (isOwnLazyGetter && isOwnLazyGetter(k, desc.get)) {
             if (!allowedLazy) allowedLazy = createObj(null);
             allowedLazy[k] = true;
           } else {
@@ -733,7 +785,12 @@ return {
       }
       if (typeof tag === "string") {
         let ctor = registry[tag];
-        if (ctor === undefined && resolveHostNode && (!touchedUi || (allowedLazy && allowedLazy[tag]))) {
+        if (
+          ctor === undefined &&
+          resolveHostNode &&
+          !isReservedJsxTag(tag) &&
+          (!touchedUi || (allowedLazy && allowedLazy[tag]))
+        ) {
           const resolved = resolveHostNode(tag);
           if (typeof resolved === "function") {
             registry[tag] = resolved;
