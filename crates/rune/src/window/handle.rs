@@ -266,6 +266,10 @@ impl WindowHandle {
     pub(crate) fn native_window(&self) -> Option<Arc<Window>> {
         self.window().ok()
     }
+    #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
+    pub(crate) fn wake_app(&self) {
+        self.send(WakeEvent::App);
+    }
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn set_transient_outcome(&self, outcome: Option<crate::TransientOutcome>) {
         self.native.transient_outcome.store(crate::TransientOutcome::to_raw(outcome), Ordering::Release);

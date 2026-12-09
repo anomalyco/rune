@@ -715,6 +715,18 @@ impl WindowState {
             .unwrap_or(self.size)
     }
 
+    /// Rune: logical `(x, y, width, height)` matching `xdg_surface.set_window_geometry`.
+    #[inline]
+    pub fn wayland_window_geometry(&self) -> (i32, i32, u32, u32) {
+        if let Some(frame) = self.frame.as_ref() {
+            let (x, y) = frame.location();
+            let (width, height) = frame.add_borders(self.size.width, self.size.height);
+            (x, y, width, height)
+        } else {
+            (0, 0, self.size.width, self.size.height)
+        }
+    }
+
     /// Register pointer on the top-level.
     pub fn pointer_entered(&mut self, added: Weak<ThemedPointer<WinitPointerData>>) {
         self.pointers.push(added);

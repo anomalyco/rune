@@ -162,6 +162,7 @@ pub(crate) fn exit_action(
 fn mark_wayland_display_dead(ptr: usize) {
     crate::platform::layer_shell::SharedGlobals::mark_display_dead(ptr);
     crate::platform::wayland::drop::mark_display_dead(ptr);
+    crate::platform::wayland::popup::wire::mark_display_dead(ptr);
     crate::platform::wayland::serial::wire::mark_display_dead(ptr);
 }
 
@@ -359,6 +360,10 @@ fn run_configured(factory: Factory, args: Args, config: LaunchConfig) -> Result<
     // `event_loop` and disconnects `wl_display`) foreign-display handles are marked dead *before*
     // `windows` drops.
     #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
+    if let Some(ptr) = wayland_display_ptr {
+        crate::platform::wayland::popup::wire::register_display_thread(ptr);
+    }
+    #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
     let dead_display_guard = DisplayCloseGuard::new(wayland_display_ptr, mark_wayland_display_dead);
     crate::marks::mark("loop.run");
     let result = event_loop.run_app(&mut windows);
@@ -382,6 +387,7 @@ fn run_configured(factory: Factory, args: Args, config: LaunchConfig) -> Result<
         crate::platform::x11::drag_source::shutdown();
         crate::platform::wayland::backdrop::shutdown();
         crate::platform::wayland::presentation::shutdown();
+        crate::platform::wayland::popup::wire::shutdown();
         crate::platform::wayland::serial::wire::shutdown();
     }
     crate::app::service::shutdown();

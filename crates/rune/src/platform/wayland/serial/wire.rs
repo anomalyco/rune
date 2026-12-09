@@ -177,6 +177,21 @@ pub(crate) fn latest_press(display_ptr: usize, surface: SurfaceId) -> Option<Cap
 }
 
 /// Dispatches already-read events sitting in the private serial queue (non-blocking
+/// `dispatch_pending`) and returns the latest press/down serial (pointer button press, touch-down,
+/// or keyboard key press) strictly scoped to `surface`, for `xdg_popup.grab`.
+pub(crate) fn latest_popup_grab(display_ptr: usize, surface: SurfaceId) -> Option<CapturedSerial> {
+    LISTENERS
+        .try_with(|map| {
+            let mut map = map.borrow_mut();
+            let listener = map.get_mut(&display_ptr)?;
+            listener.drain_pending();
+            listener.state.tracker.latest_popup_grab_for_surface(surface)
+        })
+        .ok()
+        .flatten()
+}
+
+/// Dispatches already-read events sitting in the private serial queue (non-blocking
 /// `dispatch_pending`) and returns the latest pointer, keyboard, or touch serial.
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 pub(crate) fn latest_input(display_ptr: usize) -> Option<CapturedSerial> {

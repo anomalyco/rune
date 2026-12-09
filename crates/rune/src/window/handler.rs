@@ -484,6 +484,7 @@ impl ApplicationHandler<WakeEvent> for Windows {
                 let ptr = wl.display.as_ptr() as usize;
                 crate::platform::layer_shell::SharedGlobals::mark_display_dead(ptr);
                 crate::platform::wayland::drop::mark_display_dead(ptr);
+                crate::platform::wayland::popup::wire::mark_display_dead(ptr);
                 crate::platform::wayland::serial::wire::mark_display_dead(ptr);
             }
             self.session_lock.mark_display_dead();
