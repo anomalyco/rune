@@ -242,6 +242,7 @@ impl Host {
                 aspect_ratio,
                 frame_latency: None,
                 wide_color: false,
+                wide_color_blend: crate::WideColorBlend::Linear,
                 vsync,
                 native_handle,
                 hooks,

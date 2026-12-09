@@ -407,6 +407,7 @@ impl FrameHost for DesktopFrame<'_> {
                 self.slot.texture(),
                 true,
                 format,
+                self.window.app.rt().srgb_blend(),
                 self.px,
                 scale,
                 captures,

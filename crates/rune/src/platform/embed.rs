@@ -144,6 +144,7 @@ struct LayerHostCore {
     clock: FrameClock,
     suspended: bool,
     wide_color: bool,
+    wide_color_blend: crate::WideColorBlend,
     surface_health: EmbedSurfaceHealth,
     #[cfg(target_os = "ios")]
     last_system_text_scale: f32,
@@ -156,28 +157,17 @@ impl LayerHostCore {
         viewport: (f32, f32),
         scale: f32,
         wide_color: bool,
+        wide_color_blend: crate::WideColorBlend,
     ) -> Result<(Self, (f32, f32), f32, Instant), String> {
         let vp = embed_frame::sanitize_embed_viewport(viewport, scale, gpu.device.limits().max_texture_dimension_2d);
         let ((px_w, px_h), scale) = (vp.px, vp.scale);
-        // Rune's default blend; `configure_runtime` follows a runtime that asked for linear
-        // (and locks linear blending when an opt-in wide-color surface is active).
         let requested_srgb_blend = true;
-        let (config, _) = crate::window::surface_config_with(
-            &surface,
-            &gpu.adapter,
-            (px_w, px_h),
-            requested_srgb_blend,
-            false,
-            wide_color,
-            true,
+        let (config, _) = crate::window::surface_config_with_blend(
+            &surface, &gpu.adapter, (px_w, px_h), requested_srgb_blend, false, wide_color, wide_color_blend, true,
         )
         .ok_or_else(|| "embedded native surface has no supported wgpu surface configuration".to_owned())?;
         crate::window::configure(&surface, &gpu, &config)?;
-        let srgb_blend = if crate::window::is_wide_color_config(&config) {
-            false
-        } else {
-            requested_srgb_blend
-        };
+        let srgb_blend = crate::window::effective_srgb_blend_for_config(&config, requested_srgb_blend);
         let target_format = crate::window::blend_target(config.format, srgb_blend);
         #[cfg(target_os = "android")]
         let mut renderer = match crate::platform::android::prewarm::take_renderer(&gpu, target_format) {
@@ -197,6 +187,7 @@ impl LayerHostCore {
             clock: FrameClock::new(now),
             suspended: vp.suspended,
             wide_color,
+            wide_color_blend,
             surface_health: EmbedSurfaceHealth::default(),
             #[cfg(target_os = "ios")]
             last_system_text_scale: crate::platform::text_scale::DEFAULT,
@@ -220,6 +211,7 @@ impl LayerHostCore {
         viewport: (f32, f32),
         scale: f32,
         wide_color: bool,
+        wide_color_blend: crate::WideColorBlend,
     ) -> Result<(Self, (f32, f32), f32, Instant), String> {
         if layer.is_null() {
             return Err("null CAMetalLayer pointer".into());
@@ -231,7 +223,7 @@ impl LayerHostCore {
                 .create_surface_unsafe(wgpu::SurfaceTargetUnsafe::CoreAnimationLayer(layer))
                 .map_err(|e| format!("create_surface_unsafe: {e}"))?
         };
-        Self::from_gpu_and_surface(gpu, surface, viewport, scale, wide_color)
+        Self::from_gpu_and_surface(gpu, surface, viewport, scale, wide_color, wide_color_blend)
     }
 
     #[cfg(target_os = "android")]
@@ -242,7 +234,7 @@ impl LayerHostCore {
     ) -> Result<(Self, (f32, f32), f32, Instant), String> {
         // SAFETY: caller guarantees `native_window` is a valid `ANativeWindow*` outliving this surface until detached.
         let (gpu, surface) = unsafe { android_gpu_and_surface(native_window, false) }?;
-        Self::from_gpu_and_surface(gpu, surface, viewport, scale, false)
+        Self::from_gpu_and_surface(gpu, surface, viewport, scale, false, crate::WideColorBlend::Linear)
     }
 
     /// Readies `rt` for this host. Its blend mode is the runtime's own (sRGB unless the app asked
@@ -254,7 +246,10 @@ impl LayerHostCore {
         rt.wall_start = Some(now);
         rt.frame.set_record_events(false);
         let Some(attached) = &self.surface else { return };
-        if crate::window::is_wide_color_config(&attached.config) {
+        if crate::window::is_wide_color_config(&attached.config)
+            && (self.wide_color_blend == crate::WideColorBlend::Linear
+                || attached.config.color_space == wgpu::SurfaceColorSpace::ExtendedSrgbLinear)
+        {
             rt.set_srgb_blend(false);
         }
         if rt.srgb_blend() == self.renderer.srgb_blend() {
@@ -278,23 +273,13 @@ impl LayerHostCore {
         let vp = embed_frame::sanitize_embed_viewport(viewport, scale, self.gpu.device.limits().max_texture_dimension_2d);
         let ((px_w, px_h), scale) = (vp.px, vp.scale);
         let srgb_blend = rt.srgb_blend();
-        let (config, _) = crate::window::surface_config_with(
-            &surface,
-            &self.gpu.adapter,
-            (px_w, px_h),
-            srgb_blend,
-            false,
-            self.wide_color,
-            true,
+        let (config, _) = crate::window::surface_config_with_blend(
+            &surface, &self.gpu.adapter, (px_w, px_h), srgb_blend, false, self.wide_color, self.wide_color_blend, true,
         )
         .ok_or_else(|| unsupported_msg.to_owned())?;
         crate::window::configure(&surface, &self.gpu, &config)?;
-        let effective_srgb_blend = if crate::window::is_wide_color_config(&config) {
-            rt.set_srgb_blend(false);
-            false
-        } else {
-            srgb_blend
-        };
+        let effective_srgb_blend = crate::window::effective_srgb_blend_for_config(&config, srgb_blend);
+        if effective_srgb_blend != srgb_blend { rt.set_srgb_blend(effective_srgb_blend); }
         let target_format = crate::window::blend_target(config.format, effective_srgb_blend);
         crate::window::rebuild_renderer_core(&self.gpu.device, &mut self.renderer, target_format, rt);
         self.surface = Some(AttachedSurface { surface, config, #[cfg(target_vendor = "apple")] copy_src: Default::default() });
@@ -392,6 +377,7 @@ impl LayerHostCore {
         let Some(attached) = &mut self.surface else { return false };
         let mut alpha = None;
         let ok = crate::window::reblend_core(&attached.surface, &self.gpu, &mut attached.config, &mut self.renderer, &mut alpha, rt, None);
+        if ok && crate::window::is_wide_color_config(&attached.config) { self.wide_color_blend = if rt.srgb_blend() { crate::WideColorBlend::Srgb } else { crate::WideColorBlend::Linear }; }
         if ok { self.damage.reset(); }
         ok
     }
@@ -479,7 +465,7 @@ impl<S: 'static> LayerHost<S> {
         // SAFETY: caller upholds `from_core_animation_layer_configured_with`'s safety contract.
         unsafe {
             Self::from_core_animation_layer_configured_with(
-                layer, spec, state, viewport, scale, dark, wake, config, false,
+                layer, spec, state, viewport, scale, dark, wake, config, false, crate::WideColorBlend::Linear,
             )
         }
     }
@@ -496,10 +482,11 @@ impl<S: 'static> LayerHost<S> {
         wake: Waker,
         config: Option<crate::app::RuntimeConfig<S>>,
         wide_color: bool,
+        wide_color_blend: crate::WideColorBlend,
     ) -> Result<Self, String> {
         // SAFETY: caller guarantees `layer` is a valid `CAMetalLayer` pointer until detached.
         let (mut core, size, scale, now) =
-            unsafe { LayerHostCore::from_core_animation_layer_with(layer, viewport, scale, wide_color) }?;
+            unsafe { LayerHostCore::from_core_animation_layer_with(layer, viewport, scale, wide_color, wide_color_blend) }?;
         let host_wake = wake.clone();
         #[cfg(target_os = "ios")]
         let text_scale_wake = wake.clone();

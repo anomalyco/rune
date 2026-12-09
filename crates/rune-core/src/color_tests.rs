@@ -484,3 +484,33 @@ fn linear_bt2020_to_srgb_preserves_white_black_and_extended_primaries() {
         assert!((half_red[c] - red[c] * 0.5).abs() < 1e-6);
     }
 }
+
+#[test]
+fn extended_srgb_encode_and_decode_preserve_negative_and_wide_gamut_channels() {
+    // Non-negative values match `srgb_encode` / `srgb_decode` bit-for-bit.
+    for v in [0.0_f32, -0.0, 0.001, 0.003_130_8, 0.040_45, 0.25, 0.5, 1.0, 1.224_940_2, 2.0] {
+        assert_eq!(extended_srgb_encode(v).to_bits(), srgb_encode(v).to_bits(), "encode {v}");
+        assert_eq!(extended_srgb_decode(v).to_bits(), srgb_decode(v).to_bits(), "decode {v}");
+    }
+    // Negative channels mirror symmetrically around zero (IEC 61966-2-1 extended sRGB) and round-trip.
+    for v in [-0.001_f32, -0.019_637_555, -0.042_056_955, -0.25, -0.5, -1.0] {
+        let enc = extended_srgb_encode(v);
+        assert_eq!(enc, -srgb_encode(-v), "odd symmetry encode {v}");
+        assert!((extended_srgb_decode(enc) - v).abs() < 1e-6, "round-trip {v} -> {enc}");
+    }
+    // `Color::premul_srgb` encodes Display P3 primaries without distorting negative channels
+    // (old non-sign-preserving `srgb_encode(-0.04206)` produced `-0.543` instead of `-0.227`).
+    let p3_red = Color::p3(1.0, 0.0, 0.0);
+    let encoded = p3_red.premul_srgb(1.0);
+    assert!(encoded[0] > 1.09 && encoded[0] < 1.10, "P3 red R: {:?}", encoded);
+    assert!(encoded[1] < -0.22 && encoded[1] > -0.24, "P3 red G (sign-preserving): {:?}", encoded);
+    assert!(encoded[2] < -0.14 && encoded[2] > -0.16, "P3 red B (sign-preserving): {:?}", encoded);
+    let round_trip = Color {
+        r: extended_srgb_decode(encoded[0]),
+        g: extended_srgb_decode(encoded[1]),
+        b: extended_srgb_decode(encoded[2]),
+        a: encoded[3],
+    }
+    .to_p3();
+    assert!((round_trip[0] - 1.0).abs() < 1e-5 && round_trip[1].abs() < 1e-5 && round_trip[2].abs() < 1e-5);
+}

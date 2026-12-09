@@ -444,6 +444,15 @@ fn overlay_wide_color_defaults_false_and_retains_opt_in() {
         .wide_color(false);
     let (toggled_overlay, _) = Overlay::new(toggled, (), &app);
     assert!(!toggled_overlay.core.wide_color);
+    assert_eq!(toggled_overlay.core.wide_color_blend, crate::WideColorBlend::Linear);
+
+    let srgb_cfg = OverlaySpec::new("wide-srgb", app.size, view)
+        .options(Default::default())
+        .wide_color(true)
+        .wide_color_blend(crate::WideColorBlend::Srgb);
+    assert_eq!(srgb_cfg.wide_color_blend, crate::WideColorBlend::Srgb);
+    let (srgb_overlay, _) = Overlay::new(srgb_cfg, (), &app);
+    assert_eq!(srgb_overlay.core.wide_color_blend, crate::WideColorBlend::Srgb);
 }
 
 #[test]

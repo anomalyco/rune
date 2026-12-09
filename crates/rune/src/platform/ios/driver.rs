@@ -122,6 +122,7 @@ pub(super) struct BoxedApp<S: 'static> {
     shared: Arc<Shared<S>>,
     color_scheme: ColorScheme,
     wide_color: bool,
+    wide_color_blend: crate::WideColorBlend,
     compositor: Option<Box<dyn Compositor<S>>>,
     on_window: Option<crate::app::OnWindow>,
     on_window_released: Option<crate::app::OnWindow>,
@@ -157,6 +158,7 @@ impl<S: 'static> BoxedApp<S> {
         let remote_notifications = RemoteNotificationHost::from_app(&mut app);
         let color_scheme = app.color_scheme;
         let wide_color = app.wide_color;
+        let wide_color_blend = app.wide_color_blend;
         let compositor = app.compositor.take();
         let on_window = app.on_window.take();
         let on_window_released = app.on_window_released.take();
@@ -179,6 +181,7 @@ impl<S: 'static> BoxedApp<S> {
             shared,
             color_scheme,
             wide_color,
+            wide_color_blend,
             compositor,
             on_window,
             on_window_released,
@@ -298,6 +301,7 @@ impl<S: 'static> IosApp for BoxedApp<S> {
                 wake,
                 Some(pending.runtime_config),
                 self.wide_color,
+                self.wide_color_blend,
             )
         }?
         .with_system_clipboard();

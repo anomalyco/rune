@@ -6,7 +6,7 @@ use super::*;
 use crate::WindowBackdrop;
 use crate::window::host::create::set_window_alpha;
 use crate::window::surface::{
-    alpha_pass, configure_checked, is_wide_color_config, surface_config_with,
+    alpha_pass, configure_checked, effective_srgb_blend_for_config, surface_config_with_blend,
 };
 
 /// Native desktop platform family deciding how a live window switches surface transparency.
@@ -348,6 +348,7 @@ impl Host {
         let was_transparent = self.options.transparent;
         let srgb_blend = self.app.rt().srgb_blend();
         let wide_color = self.wide_color;
+        let wide_color_blend = self.wide_color_blend;
         let vsync = self.vsync;
         let wayland = self.wayland;
         let key = self.native_handle.key().to_owned();
@@ -363,13 +364,14 @@ impl Host {
 
         let mut next_config = w.config.clone();
         if next_config.width > 0 && next_config.height > 0 {
-            let Some((_, translucent)) = surface_config_with(
+            let Some((_, translucent)) = surface_config_with_blend(
                 surface,
                 &gpu.adapter,
                 (next_config.width, next_config.height),
                 srgb_blend,
                 wayland,
                 wide_color,
+                wide_color_blend,
                 vsync,
             ) else {
                 return;
@@ -398,7 +400,7 @@ impl Host {
             w.config.alpha_mode = next_config.alpha_mode;
         }
 
-        let effective_srgb = if is_wide_color_config(&w.config) { false } else { srgb_blend };
+        let effective_srgb = effective_srgb_blend_for_config(&w.config, srgb_blend);
         let target_format = crate::window::blend_target(w.config.format, effective_srgb);
         w.alpha = alpha_pass(gpu, transparent, &w.config, target_format);
         w.damage.reset();
