@@ -181,7 +181,7 @@ pub(super) fn read_with<B: KeychainOps>(ops: &B, service: &str) -> Result<Option
     Ok(Some(Credential::new(account, secret)))
 }
 
-pub(super) fn delete_with<B: KeychainOps>(ops: &B, service: &str) -> Result<(), CredentialError> {
+pub(super) fn delete_with<B: KeychainOps>(ops: &B, service: &str) -> Result<bool, CredentialError> {
     let c = ops.constants();
     let service = make_string(ops, service)?;
     let mut pairs = vec![(c.k_class, c.k_class_generic_password), (c.k_attr_service, service.ptr)];
@@ -191,9 +191,9 @@ pub(super) fn delete_with<B: KeychainOps>(ops: &B, service: &str) -> Result<(), 
     let query = make_dictionary(ops, &pairs)?;
     let code = ops.sec_item_delete(query.ptr);
     if code == ERR_SEC_ITEM_NOT_FOUND {
-        return Ok(());
+        return Ok(false);
     }
-    status("SecItemDelete", code)
+    status("SecItemDelete", code).map(|()| true)
 }
 
 #[cfg(target_vendor = "apple")]
@@ -403,7 +403,7 @@ mod native {
         read_with(&RealKeychain, service)
     }
 
-    pub(in super::super) fn delete(service: &str) -> Result<(), CredentialError> {
+    pub(in super::super) fn delete(service: &str) -> Result<bool, CredentialError> {
         delete_with(&RealKeychain, service)
     }
 }

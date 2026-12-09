@@ -14,9 +14,9 @@ fn memory_store_writes_reads_replaces_and_deletes() {
     let found = store.read("com.example.api").unwrap().unwrap();
     assert_eq!((found.account(), found.secret()), ("you", &b"second"[..]));
 
-    store.delete("com.example.api").unwrap();
+    assert_eq!(store.delete("com.example.api"), Ok(true));
     assert_eq!(store.read("com.example.api"), Ok(None));
-    store.delete("com.example.api").unwrap();
+    assert_eq!(store.delete("com.example.api"), Ok(false));
 }
 
 #[test]
@@ -238,18 +238,19 @@ mod windows_live_tests {
         assert_eq!(windows::write(&target, &over_user, b"no"), Err(CredentialError::Invalid));
         assert_eq!(windows::read(&target).unwrap().unwrap().account(), max_user);
 
-        // Delete and read after delete; deleting again is ok.
-        windows::delete(&target).unwrap();
+        // Delete returns true once and false when already absent.
+        assert_eq!(windows::delete(&target), Ok(true));
         assert_eq!(windows::read(&target), Ok(None));
-        windows::delete(&target).unwrap();
+        assert_eq!(windows::delete(&target), Ok(false));
 
         // TargetName at exact limit (32,766 UTF-16 units + NUL = 32,767) and one past it (32,767 units).
         let prefix = cleanup.target("maxt");
         let max_target = cleanup.register(format!("{prefix}{}", "t".repeat(32766 - prefix.len())));
         windows::write(&max_target, "a", b"ok").unwrap();
         assert_eq!(windows::read(&max_target).unwrap().unwrap().secret(), b"ok");
-        windows::delete(&max_target).unwrap();
+        assert_eq!(windows::delete(&max_target), Ok(true));
         assert_eq!(windows::read(&max_target), Ok(None));
+        assert_eq!(windows::delete(&max_target), Ok(false));
 
         let over_target = format!("{prefix}{}", "t".repeat(32767 - prefix.len()));
         assert_eq!(windows::write(&over_target, "a", b"no"), Err(CredentialError::Invalid));
@@ -570,8 +571,9 @@ mod apple_seam_tests {
         assert_eq!(fake.state.borrow().items.len(), 2);
 
         // delete_with must pass kSecMatchLimitAll on macOS and clear BOTH duplicates in one call.
-        delete_with(&fake, "svc").unwrap();
+        assert_eq!(delete_with(&fake, "svc"), Ok(true));
         assert!(fake.state.borrow().items.is_empty());
+        assert_eq!(delete_with(&fake, "svc"), Ok(false));
 
         // Subsequent write and read succeed.
         write_with(&fake, "svc", "c", b"three").unwrap();
@@ -585,8 +587,9 @@ mod apple_seam_tests {
         fake.state.borrow_mut().items.push(("svc".into(), "a".into(), b"one".to_vec()));
         fake.state.borrow_mut().items.push(("svc".into(), "b".into(), b"two".to_vec()));
 
-        delete_with(&fake, "svc").unwrap();
+        assert_eq!(delete_with(&fake, "svc"), Ok(true));
         assert!(fake.state.borrow().items.is_empty());
+        assert_eq!(delete_with(&fake, "svc"), Ok(false));
     }
 
     #[test]
@@ -612,7 +615,8 @@ mod apple_seam_tests {
 
         let fake = FakeKeychain::new(true);
         assert_eq!(read_with(&fake, "missing"), Ok(None));
-        assert_eq!(delete_with(&fake, "missing"), Ok(()));
+        assert_eq!(delete_with(&fake, "missing"), Ok(false));
+        assert_eq!(fake.state.borrow().sec_calls, 2);
     }
 }
 
@@ -624,7 +628,8 @@ mod secret_service_seam_tests {
     use std::task::{Context, Poll, Waker};
 
     use super::super::secret_service::{
-        SCHEMA, SecretOps, SecretPayload, delete_all_with, read_with, write_with,
+        DeleteItemOutcome, SCHEMA, SecretOps, SecretPayload, delete_all_with, read_with,
+        write_with,
     };
     use super::CredentialError;
 
@@ -799,9 +804,12 @@ mod secret_service_seam_tests {
             Ok(SecretPayload::new(it.secret.clone()))
         }
 
-        async fn delete_item(&self, item: &str) -> Result<String, CredentialError> {
-            self.0.borrow_mut().items.remove(item);
-            Ok("/".into())
+        async fn delete_item(&self, item: &str) -> Result<DeleteItemOutcome, CredentialError> {
+            Ok(if self.0.borrow_mut().items.remove(item).is_some() {
+                DeleteItemOutcome::Deleted("/".into())
+            } else {
+                DeleteItemOutcome::Missing
+            })
         }
 
         async fn prompt_unit(&self, _prompt: &str) -> Result<(), CredentialError> {
@@ -918,8 +926,9 @@ mod secret_service_seam_tests {
         // read unlocks all and returns the newer item.
         let found = block_on_ready(read_with(&ops, "svc")).unwrap().unwrap();
         assert_eq!(found.secret(), b"new");
-        // delete removes every item across collections.
-        block_on_ready(delete_all_with(&ops, "svc")).unwrap();
+        // delete removes every item across collections, returning true then false.
+        assert_eq!(block_on_ready(delete_all_with(&ops, "svc")), Ok(true));
         assert!(ops.0.borrow().items.is_empty());
+        assert_eq!(block_on_ready(delete_all_with(&ops, "svc")), Ok(false));
     }
 }

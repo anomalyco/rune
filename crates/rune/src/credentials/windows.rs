@@ -136,16 +136,21 @@ pub(super) fn read(service: &str) -> Result<Option<Credential>, CredentialError>
     Ok(Some(Credential::new(account, secret)))
 }
 
-pub(super) fn delete(service: &str) -> Result<(), CredentialError> {
+pub(super) fn delete_result_from_error(code: u32) -> Result<bool, CredentialError> {
+    if code == ERROR_NOT_FOUND {
+        Ok(false)
+    } else {
+        Err(error_from_code("CredDeleteW", code))
+    }
+}
+
+pub(super) fn delete(service: &str) -> Result<bool, CredentialError> {
     let target = encode_wide(service, CRED_MAX_GENERIC_TARGET_NAME_LENGTH as usize)?;
     // SAFETY: `target` is NUL-terminated.
     if unsafe { CredDeleteW(target.as_ptr(), CRED_TYPE_GENERIC, 0) } == 0 {
         // SAFETY: reads this thread's last error code immediately after the failing Win32 call.
         let code = unsafe { GetLastError() };
-        if code == ERROR_NOT_FOUND {
-            return Ok(());
-        }
-        return Err(error_from_code("CredDeleteW", code));
+        return delete_result_from_error(code);
     }
-    Ok(())
+    Ok(true)
 }
