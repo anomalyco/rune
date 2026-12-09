@@ -134,7 +134,7 @@ pub(in crate::window) enum ResumeAction {
     /// Open (create) the native window at launch.
     Open,
     /// Defer native window creation until the first `open()` or `show()` (`App::windowless`,
-    /// or `WindowOptions { visible: false }` on Wayland, where there is no hidden toplevel).
+    /// or `WindowOptions::default().visible(false)` on Wayland, where there is no hidden toplevel).
     Defer,
 }
 
@@ -143,7 +143,7 @@ pub(in crate::window) enum ResumeAction {
 /// Wayland has no hidden toplevel (`winit`'s Wayland `set_visible` is a no-op, so
 /// `create_window` immediately creates an `xdg_toplevel` that compositors and docks list).
 /// Matching the Wayland hide/close path ("unmap by destroying, recreate on open"),
-/// `WindowOptions { visible: false }` defers creation on Wayland until the first `open()` or
+/// `WindowOptions::default().visible(false)` defers creation on Wayland until the first `open()` or
 /// `show()`, while X11, macOS, and Windows continue creating `visible: false` windows hidden at
 /// launch.
 pub(in crate::window) const fn resume_action(

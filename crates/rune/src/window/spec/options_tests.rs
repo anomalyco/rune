@@ -520,4 +520,46 @@ fn window_spec_from_app_unpacked_options_respect_later_overrides_and_direct_lite
     assert!(literal.options.extra.is_none());
     assert!(literal.app.macos_window.launcher);
     assert!(literal.app.windows_window.tool_window);
+
+    // Chaining .macos_window(...) (or .windows_window/.resize_edges/.transient_for/.modal/.map_app)
+    // after a WindowSpec literal flushes pending extra first so the later builder wins.
+    let mut overridden = crate::WindowSpec {
+        key: "override".into(),
+        app: crate::App::new(make_spec()),
+        options: WindowOptions::launcher_panel()
+            .windows(|w| w.tool_window(true))
+            .resize_edges(crate::ResizeEdges::Never),
+        on_created: None,
+    }
+    .macos_window(MacWindowOptions::default().shadow(false));
+    assert!(overridden.options.extra.is_none());
+    overridden.options.apply_pending_extra(
+        &mut overridden.app.macos_window,
+        &mut overridden.app.windows_window,
+        &mut overridden.app.resize_edges,
+        &mut overridden.app.transient,
+    );
+    assert!(!overridden.app.macos_window.launcher);
+    assert_eq!(overridden.app.macos_window.shadow, Some(false));
+    assert!(overridden.app.windows_window.tool_window);
+    assert_eq!(overridden.app.resize_edges, crate::ResizeEdges::Never);
+
+    // apply_pending_extra with only modal(true) leaves app's prior macos_window / windows_window intact.
+    let mut modal_only = crate::WindowSpec {
+        key: "modal".into(),
+        app: crate::App::new(make_spec())
+            .macos_window(MacWindowOptions::default().shadow(false))
+            .windows_window(WindowsWindowOptions::default().no_activate(true)),
+        options: WindowOptions::default().modal(true),
+        on_created: None,
+    };
+    modal_only.options.apply_pending_extra(
+        &mut modal_only.app.macos_window,
+        &mut modal_only.app.windows_window,
+        &mut modal_only.app.resize_edges,
+        &mut modal_only.app.transient,
+    );
+    assert_eq!(modal_only.app.macos_window.shadow, Some(false));
+    assert!(modal_only.app.windows_window.no_activate);
+    assert!(modal_only.app.transient.is_modal());
 }

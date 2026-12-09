@@ -169,7 +169,7 @@ impl<S> Cx<S> {
     ///   non-fullscreen mode during full screen and across the asynchronous frame-restore
     ///   transition after leaving full screen. When absent, reports
     ///   [`DecorationMode::Client`](crate::DecorationMode::Client) only if the app requested no
-    ///   native frame (`WindowOptions { borderless: true, .. }`), an EWMH WM is managing the
+    ///   native frame (`WindowOptions::default().borderless(true)`), an EWMH WM is managing the
     ///   window, and the WM did not reparent it into a frame (Mutter omits `_NET_FRAME_EXTENTS`
     ///   on frameless windows); otherwise
     ///   [`DecorationMode::Unknown`](crate::DecorationMode::Unknown). Never infers `Server` from

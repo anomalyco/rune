@@ -8,8 +8,8 @@ pub(crate) const DEFAULT_MIN_SIZE: (f32, f32) = (420.0, 400.0);
 
 #[derive(Clone, Debug, Default)]
 pub(crate) struct WindowOptionsExtra {
-    pub(crate) native: MacWindowOptions,
-    pub(crate) windows: WindowsWindowOptions,
+    pub(crate) native: Option<MacWindowOptions>,
+    pub(crate) windows: Option<WindowsWindowOptions>,
     pub(crate) resize_edges: Option<super::ResizeEdges>,
     pub(crate) transient: super::TransientSpec,
 }
@@ -101,8 +101,8 @@ impl WindowOptions {
     /// Amends AppKit settings in place, preserving preset or prior `.macos(...)` calls. Ignored elsewhere.
     pub fn macos(mut self, amend: impl FnOnce(MacWindowOptions) -> MacWindowOptions) -> Self {
         let extra = self.extra_mut();
-        let native = std::mem::take(&mut extra.native);
-        extra.native = amend(native);
+        let native = extra.native.take().unwrap_or_default();
+        extra.native = Some(amend(native));
         self
     }
     /// Amends Win32 settings in place, preserving preset or prior `.windows(...)` calls. Ignored elsewhere.
@@ -118,8 +118,8 @@ impl WindowOptions {
     /// ```
     pub fn windows(mut self, amend: impl FnOnce(WindowsWindowOptions) -> WindowsWindowOptions) -> Self {
         let extra = self.extra_mut();
-        let windows = std::mem::take(&mut extra.windows);
-        extra.windows = amend(windows);
+        let windows = extra.windows.take().unwrap_or_default();
+        extra.windows = Some(amend(windows));
         self
     }
     /// One transparent, borderless, topmost, click-through overlay covering this display.
@@ -135,22 +135,20 @@ impl WindowOptions {
         mut self, target: &mut WindowOptions, mac: &mut MacWindowOptions,
         win: &mut WindowsWindowOptions, edges: &mut super::ResizeEdges, tr: &mut super::TransientSpec,
     ) {
-        if !self.apply_pending_extra(mac, win, edges, tr) {
-            *mac = MacWindowOptions::default();
-            *win = WindowsWindowOptions::default();
-        }
+        *mac = MacWindowOptions::default();
+        *win = WindowsWindowOptions::default();
+        self.apply_pending_extra(mac, win, edges, tr);
         *target = self;
     }
     pub(crate) fn apply_pending_extra(
         &mut self, mac: &mut MacWindowOptions, win: &mut WindowsWindowOptions,
         edges: &mut super::ResizeEdges, tr: &mut super::TransientSpec,
-    ) -> bool {
-        let Some(extra) = self.extra.take() else { return false };
-        *mac = extra.native;
-        *win = extra.windows;
+    ) {
+        let Some(extra) = self.extra.take() else { return };
+        if let Some(n) = extra.native { *mac = n; }
+        if let Some(w) = extra.windows { *win = w; }
         if let Some(e) = extra.resize_edges { *edges = e; }
         tr.merge_from(extra.transient);
-        true
     }
 
     /// The window's minimum and maximum content sizes, with `AppSpec::min_size` as the
@@ -797,10 +795,10 @@ pub use windows::WindowsWindowOptions;
 #[cfg(test)]
 impl WindowOptions {
     pub(crate) fn macos_options(&self) -> MacWindowOptions {
-        self.extra.as_ref().map(|e| e.native.clone()).unwrap_or_default()
+        self.extra.as_ref().and_then(|e| e.native.clone()).unwrap_or_default()
     }
     pub(crate) fn windows_options(&self) -> WindowsWindowOptions {
-        self.extra.as_ref().map(|e| e.windows.clone()).unwrap_or_default()
+        self.extra.as_ref().and_then(|e| e.windows.clone()).unwrap_or_default()
     }
     pub(crate) fn resize_edges_override(&self) -> Option<super::ResizeEdges> {
         self.extra.as_ref().and_then(|e| e.resize_edges)
