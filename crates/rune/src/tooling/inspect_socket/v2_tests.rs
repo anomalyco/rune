@@ -148,11 +148,8 @@ fn semantic_diff_and_stale_revision_action_rejection() {
                 .on_press(|st: &mut State| st.clicks += 1),
         );
         if s.show_extra {
-            root = root.child(
-                crate::text("PRIVATE_TEXT_MUST_NOT_APPEAR")
-                    .key("secret-dynamic-key")
-                    .trace_name("extra"),
-            );
+            root =
+                root.child(crate::text("PRIVATE_TEXT_MUST_NOT_APPEAR").key("secret-dynamic-key"));
         }
         root
     }
@@ -256,6 +253,14 @@ fn semantic_diff_and_stale_revision_action_rejection() {
     rt.update(|s, _| s.show_extra = true);
     rt.frame(1.0 / 60.0);
     tracker.observe(rt.core(), &allow_policy);
+    let allowed_deltas = tracker.recent_deltas_for_policy(&allow_policy);
+    assert!(
+        allowed_deltas.iter().any(|d| d
+            .added
+            .iter()
+            .any(|n| n.static_name.as_deref() == Some("secret-dynamic-key"))),
+        "allowlisted delta must capture allowlisted key before strict stripping"
+    );
     let strict_deltas = tracker.recent_deltas_for_policy(&PrivacyPolicy::Strict);
     for d in &strict_deltas {
         for n in &d.added {

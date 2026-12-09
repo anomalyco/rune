@@ -628,6 +628,7 @@ fn accept_loop(
     wake: crate::runtime::Waker,
 ) {
     let mut next_pipe = Some(first_pipe);
+    let mut connect_err_backoff_ms = 0u32;
     let is_stopping = || stopped.load(Ordering::Acquire) || stop_event.is_set();
 
     while !is_stopping() {
@@ -668,10 +669,17 @@ fn accept_loop(
         );
         if !connected {
             // Transient per-client connect failure (e.g. ERROR_BROKEN_PIPE when a probe disconnected
-            // mid-handshake): drop only this instance and keep accepting until explicitly stopped.
+            // mid-handshake): drop this instance and back off briefly (1..=50 ms) to avoid spinning.
             drop(listening);
+            connect_err_backoff_ms = if connect_err_backoff_ms == 0 {
+                1
+            } else {
+                connect_err_backoff_ms.saturating_mul(2).min(50)
+            };
+            wait_backoff(&slot_freed, &stop_event, connect_err_backoff_ms);
             continue;
         }
+        connect_err_backoff_ms = 0;
 
         let pipe = Arc::new(ConnectedPipe(listening.into_raw()));
         let prev = active_clients.fetch_add(1, Ordering::AcqRel);

@@ -22,7 +22,8 @@ use super::protocol::{ActionTarget, SemanticAction};
 
 /// Maximum number of retained semantic snapshots per window for `tree.diff`.
 pub(crate) const MAX_HISTORY_SNAPSHOTS: usize = 32;
-/// Combined approximate byte ceiling for retained snapshots, deltas, allowlists, and ID map (2 MiB).
+/// Combined approximate byte ceiling for retained snapshots, deltas, and their allowlists (2 MiB).
+/// `CaptureIdTable` is bounded separately by `MAX_ID_TABLE_ENTRIES` (65,536) plus pruning on eviction.
 pub(crate) const MAX_HISTORY_BYTES: usize = 2 * 1024 * 1024;
 /// Maximum retained incremental deltas for `capture.save`.
 pub(crate) const MAX_RETAINED_DELTAS: usize = 32;

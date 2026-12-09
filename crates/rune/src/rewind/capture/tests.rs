@@ -439,7 +439,7 @@ fn unified_capture_ids_strict_window_label_flag_crosscheck_and_idle_gap_filterin
     recorder.record_frame_interval_at(2, 2400.0);
 
     rt.update(|s, tx| {
-        s.y = 4.0;
+        s.y = 3.0;
         tx.instant();
     });
     rt.frame(1.0 / 60.0);
