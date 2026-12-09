@@ -519,3 +519,225 @@ fn gather_bounds_and_merge_min_waste_prebin_1000_disjoint_rects_with_full_covera
         assert!(col_rects.iter().any(|o| rect_contains(o, r)), "missed collinear rect after cap {r:?}");
     }
 }
+
+/// Reference O(rects * units) culling implementation matching the pre-optimization contract
+/// (using `i64` for the 1 px pad so extreme `i32` bounds can be verified without overflow).
+fn naive_cull_runs(
+    instances: &[Instance],
+    units: &[(std::ops::Range<u32>, [i32; 4])],
+    rects: &[[i32; 4]],
+    always: &[u32],
+) -> (Runs, bool) {
+    let holds = |u: &std::ops::Range<u32>| {
+        always.get(always.partition_point(|&a| a < u.start)).is_some_and(|&a| a < u.end)
+    };
+    let mut runs = Vec::with_capacity(rects.len());
+    for r in rects {
+        let mut rect_runs: Vec<std::ops::Range<u32>> = Vec::new();
+        let mut gap_barrier = false;
+        for (unit, b) in units {
+            let reaches = !rect_empty(b)
+                && i64::from(b[0]) - 1 < i64::from(r[2])
+                && i64::from(r[0]) < i64::from(b[2]) + 1
+                && i64::from(b[1]) - 1 < i64::from(r[3])
+                && i64::from(r[1]) < i64::from(b[3]) + 1;
+            if !reaches && !holds(unit) {
+                if matches!(instances[unit.start as usize].kind(), Some(Kind::Layer | Kind::BackdropBlur | Kind::Effect)) {
+                    gap_barrier = true;
+                }
+                continue;
+            }
+            match rect_runs.last_mut() {
+                Some(run) if !gap_barrier && unit.start - run.end <= 16 => run.end = unit.end,
+                _ => rect_runs.push(unit.clone()),
+            }
+            gap_barrier = false;
+        }
+        runs.push(rect_runs);
+    }
+    let has_layer = units.iter().any(|(u, _)| {
+        instances[u.start as usize].kind() == Some(Kind::Layer)
+            && runs.iter().flatten().any(|r| r.start <= u.start && u.end <= r.end)
+    });
+    (runs, has_layer)
+}
+
+fn effect_inst(rect: [f32; 4], clip: [f32; 4], bleed: f32) -> Instance {
+    Instance {
+        rect,
+        radii: [0.0; 4],
+        fill: [0.0; 4],
+        border: [0.0; 4],
+        params: [0.0, crate::render::KIND_EFFECT, bleed, 1.0],
+        uv: [0.0; 4],
+        clip,
+        fade: [0; 4],
+    }
+}
+
+fn blur_inst(rect: [f32; 4], clip: [f32; 4], sigma: f32) -> Instance {
+    Instance {
+        rect,
+        radii: [0.0; 4],
+        fill: [0.0; 4],
+        border: [0.0; 4],
+        params: [sigma, crate::render::KIND_BACKDROP_BLUR, 0.0, 1.0],
+        uv: [0.0; 4],
+        clip,
+        fade: [0; 4],
+    }
+}
+
+#[test]
+fn cull_runs_into_matches_naive_across_rect_counts_barriers_and_union_gaps() {
+    let size = (1280, 720);
+    // Construct a scene exercising: plain rects outside union AABB, plain rects & barriers inside
+    // union AABB but strictly between disjoint dirty rects, barriers hitting one rect and missing
+    // another, nested clipped/turned layers, backdrop blurs, effects, empty-bounds rects, and
+    // exact gap-bridge boundaries (15, 16, 17).
+    let mut insts = vec![
+        rect_inst([0.0, 0.0, 12.0, 12.0]),       // strictly outside union of mid/right rects
+        rect_inst([100.0, 100.0, 20.0, 20.0]),   // hits r0
+        rect_inst([300.0, 100.0, 20.0, 20.0]),   // inside union [100..600], between disjoint r0 & r1
+        Instance::begin_layer([310.0, 100.0, 20.0, 20.0], [305.0, 95.0, 340.0, 130.0], LayerSpec { opacity: 0.6, ..Default::default() }),
+        rect_inst([310.0, 100.0, 20.0, 20.0]),
+        Instance::end_layer(),                   // layer barrier strictly between r0 & r1
+        rect_inst([104.0, 104.0, 10.0, 10.0]),   // hits r0 again (must NOT bridge across layer)
+        blur_inst([500.0, 100.0, 20.0, 20.0], NO_CLIP, 8.0), // hits r1, barrier for r0
+        rect_inst([106.0, 106.0, 8.0, 8.0]),     // hits r0 (must NOT bridge across blur)
+        effect_inst([10.0, 650.0, 20.0, 20.0], NO_CLIP, 4.0), // strictly outside union, barrier for both
+        rect_inst([108.0, 108.0, 6.0, 6.0]),     // hits r0 (must NOT bridge across outside-union effect)
+        rect_inst([504.0, 104.0, 10.0, 10.0]),   // hits r1 (must NOT bridge across outside-union effect)
+        rect_inst([0.0, 0.0, 0.0, 0.0]),         // empty bounds
+    ];
+    // Exact gap-bridge boundaries (15, 16 merge; 17 splits) with plain rects outside union.
+    for gap in [15usize, 16, 17] {
+        insts.push(rect_inst([100.0, 100.0, 16.0, 16.0]));
+        for _ in 0..gap {
+            insts.push(rect_inst([1200.0, 680.0, 8.0, 8.0]));
+        }
+        insts.push(rect_inst([100.0, 100.0, 16.0, 16.0]));
+    }
+    // Nested balanced layer with turned composite.
+    insts.push(Instance::begin_layer([500.0, 100.0, 30.0, 30.0], NO_CLIP, LayerSpec { opacity: 0.8, ..Default::default() }).turned(0.35, [515.0, 115.0]));
+    insts.push(Instance::begin_layer([505.0, 105.0, 10.0, 10.0], NO_CLIP, LayerSpec { blur: 3.0, ..Default::default() }));
+    insts.push(rect_inst([505.0, 105.0, 10.0, 10.0]));
+    insts.push(Instance::end_layer());
+    insts.push(Instance::end_layer());
+
+    let u = units(&insts, size).expect("balanced units");
+    let rect_cases: &[&[[i32; 4]]] = &[
+        &[],
+        &[[100, 100, 120, 120]],
+        &[[100, 100, 120, 120], [500, 100, 520, 120]],
+        &[[100, 100, 120, 120], [120, 100, 140, 120], [121, 100, 140, 120]], // 1-px touch boundary
+        &[[100, 100, 100, 120], [520, 100, 500, 120]],                      // empty & inverted rects
+        &[
+            [10, 10, 20, 20],
+            [100, 100, 120, 120],
+            [200, 100, 220, 120],
+            [300, 100, 320, 120],
+            [400, 100, 420, 120],
+            [500, 100, 520, 120],
+            [600, 100, 620, 120],
+            [700, 100, 720, 120],
+        ], // MAX_RECTS (8)
+        &[
+            [10, 10, 20, 20],
+            [100, 100, 120, 120],
+            [200, 100, 220, 120],
+            [300, 100, 320, 120],
+            [400, 100, 420, 120],
+            [500, 100, 520, 120],
+            [600, 100, 620, 120],
+            [700, 100, 720, 120],
+            [505, 105, 515, 115],
+        ], // > MAX_RECTS (9 -> multi-chunk + single tail)
+    ];
+    let last_layer_inner = (insts.len() - 3) as u32;
+    let always_cases: &[&[u32]] = &[
+        &[],
+        &[0],
+        &[4],                       // inside skipped layer unit (must set has_layer when rects non-empty)
+        &[4, 4, 12, last_layer_inner, 9999], // duplicates, empty-bounds slot, nested layer slot, past-end slot
+    ];
+
+    let mut runs = Runs::new();
+    let mut spare = Runs::new();
+    for (ri, &rects) in rect_cases.iter().enumerate() {
+        for (ai, &always) in always_cases.iter().enumerate() {
+            let (exp_runs, exp_layers) = naive_cull_runs(&insts, &u, rects, always);
+            let got_layers = cull_runs_into(&insts, &u, rects, always, &mut runs, &mut spare);
+            assert_eq!(got_layers, exp_layers, "case r={ri} a={ai}: layers mismatch");
+            assert_eq!(runs, exp_runs, "case r={ri} a={ai}: runs mismatch");
+            assert!(spare.len() <= MAX_RECTS);
+        }
+    }
+
+    // Extreme signed i32 bounds never overflow rect_reaches.
+    let extreme_insts = [rect_inst([0.0, 0.0, 1.0, 1.0]), rect_inst([0.0, 0.0, 1.0, 1.0])];
+    let extreme_units = vec![
+        (0u32..1u32, [i32::MIN, i32::MIN, i32::MIN + 10, i32::MIN + 10]),
+        (1u32..2u32, [i32::MAX - 10, i32::MAX - 10, i32::MAX, i32::MAX]),
+    ];
+    let extreme_rects = [[i32::MIN + 10, i32::MIN + 10, i32::MIN + 20, i32::MIN + 20], [i32::MAX, i32::MAX, i32::MAX, i32::MAX]];
+    let (exp_runs, exp_layers) = naive_cull_runs(&extreme_insts, &extreme_units, &extreme_rects, &[]);
+    let got_layers = cull_runs_into(&extreme_insts, &extreme_units, &extreme_rects, &[], &mut runs, &mut spare);
+    assert_eq!(got_layers, exp_layers);
+    assert_eq!(runs, exp_runs);
+}
+
+#[test]
+fn cull_runs_into_deterministic_fuzz_matches_naive_bit_for_bit() {
+    let size = (1024u32, 768u32);
+    let mut seed = 0xd1b5_4a32_d192_ed03u64;
+    let mut next = || {
+        seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        seed >> 32
+    };
+    let mut runs = Runs::new();
+    let mut spare = Runs::new();
+    for case in 0..48usize {
+        let target = (next() % 220 + 1) as usize;
+        let mut insts = Vec::with_capacity(target + 4);
+        while insts.len() < target {
+            let x = (next() % 1000) as f32;
+            let y = (next() % 740) as f32;
+            let w = (next() % 64) as f32;
+            let h = (next() % 48) as f32;
+            let clip = if next() % 5 == 0 { [x + 2.0, y + 2.0, x + w.max(4.0), y + h.max(4.0)] } else { NO_CLIP };
+            match next() % 16 {
+                0 => {
+                    insts.push(Instance::begin_layer([x, y, w, h], clip, LayerSpec { opacity: 0.75, ..Default::default() }));
+                    insts.push(rect_inst([x + 4.0, y + 2.0, w + 10.0, h + 6.0]));
+                    insts.push(Instance::end_layer());
+                }
+                1 => insts.push(blur_inst([x, y, w, h], clip, 6.0)),
+                2 => insts.push(effect_inst([x, y, w, h], clip, (next() % 6) as f32)),
+                _ => {
+                    let mut r = rect_inst([x, y, w, h]);
+                    r.clip = clip;
+                    insts.push(r);
+                }
+            }
+        }
+        let u = units(&insts, size).expect("balanced fuzz units");
+        let rect_count = (case % 11) as usize; // exercises 0, 1, 2..=8, 9, 10
+        let rects: Vec<[i32; 4]> = (0..rect_count)
+            .map(|_| {
+                let x = (next() % 980) as i32;
+                let y = (next() % 720) as i32;
+                let w = (next() % 90) as i32;
+                let h = (next() % 70) as i32;
+                [x, y, x + w, y + h]
+            })
+            .collect();
+        let always_count = (next() % 6) as usize;
+        let mut always: Vec<u32> = (0..always_count).map(|_| (next() as usize % insts.len()) as u32).collect();
+        always.sort_unstable();
+        let (exp_runs, exp_layers) = naive_cull_runs(&insts, &u, &rects, &always);
+        let got_layers = cull_runs_into(&insts, &u, &rects, &always, &mut runs, &mut spare);
+        assert_eq!(got_layers, exp_layers, "fuzz case {case}: layers mismatch");
+        assert_eq!(runs, exp_runs, "fuzz case {case}: runs mismatch");
+    }
+}

@@ -616,6 +616,12 @@ impl state::PaintState {
         bits
     }
 
+    /// Whether the next paint has been forced fresh via `PaintKeep::off_once`.
+    #[inline]
+    pub(in crate::runtime) fn keep_off_once(&self) -> bool {
+        self.keep.off_once
+    }
+
     /// Advances `PaintKeep::frame` without clearing `drawn_rect_wrote`, preserving
     /// `layout_settle_pending()` across same-frame Hold -> Live fallback repaints.
     #[inline]

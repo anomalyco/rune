@@ -142,7 +142,10 @@ impl RuntimeCore {
                 if !shows { land.push(id); }
             }
         }
-        for id in land { self.scene.enter_now(id); }
+        if !land.is_empty() {
+            self.paint.fast.last_build_landed_entrance = true;
+            for id in land { self.scene.enter_now(id); }
+        }
     }
 
     /// Per node of the new tree `nodes`: neither it nor anything under it drew in the last

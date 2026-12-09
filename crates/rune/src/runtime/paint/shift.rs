@@ -144,7 +144,13 @@ pub(super) fn note_painted(rt: &mut RuntimeCore, i: usize, info: ShiftNode) {
         && !(info.hover_owner && info.effective_opacity <= 0.001)
         && n.vis.cold.get().is_none_or(|c| c.paint_contain.is_none() && c.mask.is_none())
         && !(n.virtual_list() && (rt.paint.row_dy[i] != 0.0 || rt.virtual_growth_origin(i) != 0.0))
-        && { let c = rt.paint.inh_cold_of(&rt.paint.inh_scratch[i]); c.scroll_dy_err == 0.0 && c.scroll_rigid_err == 0.0 && c.snap_phase_err == 0.0 };
+        && {
+            let c = rt.paint.inh_cold_of(&rt.paint.inh_scratch[i]);
+            c.scroll_dy_err == 0.0
+                && c.scroll_rigid_err == 0.0
+                && c.snap_phase_err == 0.0
+                && !(c.growth_bottom.is_some() && n.vis.cold.get().is_some_and(|v| v.growth_card.is_some()))
+        };
 
     let snapped_whole = info.r.iter().all(|v| v.fract() == 0.0);
     let mut shift_vis = common_ok
