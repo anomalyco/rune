@@ -4,8 +4,8 @@
 
 use std::future::ready;
 use std::pin::Pin;
-use std::sync::{Arc, OnceLock};
-use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU16, AtomicUsize, Ordering};
+use std::sync::{Arc, OnceLock, Weak};
+use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU16, AtomicU64, AtomicUsize, Ordering};
 #[cfg(test)]
 use std::sync::atomic::AtomicU32;
 
@@ -23,7 +23,8 @@ use super::encode::{MetalEncoder, Zeros, zero_shared_texture, zero_texture};
 use super::layout::{BindGroup, BindGroupLayout, PipelineLayout};
 use super::resource::{Live, MetalBuffer, MetalSampler, MetalTexture};
 use super::shader::ShaderModule;
-use super::submit::{Callback, MetalQueue, State};
+use super::queue::MetalQueue;
+use super::submit::{Callback, State};
 use super::{Obj, info, send_sync};
 
 /// One-shot fault-injection flags for unit-testing nullable Metal returns without exhausting memory.
@@ -98,6 +99,12 @@ pub(crate) struct Shared {
     /// Encoders that made a command buffer not yet submitted or dropped. While none has, every
     /// recorded command that reads a buffer's storage was submitted.
     pub(super) recording: AtomicUsize,
+    /// `MTLBlitCommandEncoder` instances created on this device.
+    pub(super) blit_encoders: AtomicU64,
+    /// Fast path flag indicating `spare_stores` tracks buffer stores with idle spares to trim.
+    pub(super) has_spares: AtomicBool,
+    /// Buffer stores holding spare allocations, trimmed after an idle cooldown.
+    pub(super) spare_stores: Mutex<Vec<Weak<super::store::Store>>>,
     /// What new textures are zeroed from, made with the first.
     pub(super) zeros: OnceLock<Zeros>,
     /// Tiny scratch buffer touched by stage-boundary blit timestamp passes on Apple Silicon.
@@ -587,6 +594,9 @@ pub(super) fn new(
         textures: Arc::default(),
         render_pipelines: Arc::default(),
         recording: AtomicUsize::new(0),
+        blit_encoders: AtomicU64::new(0),
+        has_spares: AtomicBool::new(false),
+        spare_stores: Mutex::new(Vec::new()),
         zeros: OnceLock::new(),
         timestamp_scratch: OnceLock::new(),
         default_external_texture_params: OnceLock::new(),

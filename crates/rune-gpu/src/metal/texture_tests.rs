@@ -416,6 +416,7 @@ fn inflight_shared_texture_stress_loop_never_writes_in_place_while_gpu_reads() {
         [((i * 37 + 13) & 255) as u8, ((i * 73 + 59) & 255) as u8, (255 - ((i * 19) & 255)) as u8, 255]
     };
 
+    let blits_before = shared_of(&device).blit_encoders();
     for i in 0..FRAMES {
         let rows = fill_rgba(128, 128, color_for(i));
         staging.write_texture_rows(&tex, 0, &rows);
@@ -429,6 +430,16 @@ fn inflight_shared_texture_stress_loop_never_writes_in_place_while_gpu_reads() {
         queue.submit([enc.finish()]);
     }
 
+    assert_eq!(
+        shared_of(&device).blit_encoders(),
+        blits_before,
+        "committed in-flight shared texture uploads must wait and replaceRegion with zero blit encoders",
+    );
+    let stats = staging.stats();
+    assert_eq!(stats.writes, u64::from(FRAMES));
+    assert_eq!(stats.direct, u64::from(FRAMES), "every committed in-flight write went direct via replaceRegion");
+    assert_eq!(stats.chunks, 0, "no staging chunks allocated for Apple Silicon shared texture uploads");
+
     let pixels = read_texture(&device, &queue, &target);
     for i in 0..FRAMES {
         let x = (i % COLS) * TILE + TILE / 2;
@@ -438,14 +449,6 @@ fn inflight_shared_texture_stress_loop_never_writes_in_place_while_gpu_reads() {
         let want = color_for(i);
         assert_eq!(got, want, "frame {i}: expected {want:?}, got {got:?} (CPU/GPU race!)");
     }
-
-    let stats = staging.stats();
-    assert_eq!(stats.writes, u64::from(FRAMES));
-    assert!(
-        stats.direct < u64::from(FRAMES),
-        "stress loop should exercise the busy-texture blit fallback (direct={} of {FRAMES})",
-        stats.direct,
-    );
 }
 
 fn make_layered_texture(

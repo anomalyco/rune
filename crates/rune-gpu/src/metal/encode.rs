@@ -39,6 +39,8 @@ pub(super) struct Rec {
     pub(super) keep: Keep,
     /// Whether a pass drew into a drawable, so the buffer waits for its present.
     pub(super) drawable: bool,
+    /// Whether this encoder encoded an external `MTLEvent` wait (`encodeWaitForEvent`).
+    pub(super) has_external_wait: bool,
     /// Events set once the buffer's work finished (`super::signal_event_on_finish`).
     signals: Vec<(Obj<dyn MTLEvent>, u64)>,
     /// Deduplicated BLAS allocations referenced indirectly by TLAS builds/passes on macOS 15+.
@@ -95,6 +97,7 @@ pub(super) struct Recorded {
     pub(super) cb: Obj<dyn MTLCommandBuffer>,
     pub(super) keep: Keep,
     pub(super) drawable: bool,
+    pub(super) has_external_wait: bool,
     pub(super) shared: Arc<Shared>,
 }
 
@@ -113,6 +116,7 @@ impl Rec {
         }
         self.keep.clear();
         self.drawable = false;
+        self.has_external_wait = false;
         self.signals.clear();
         self.rt_dependencies.clear();
         let mut st = self.shared.state.lock();
@@ -212,6 +216,7 @@ impl MetalEncoder {
                 open: Open::Empty,
                 keep,
                 drawable: false,
+                has_external_wait: false,
                 signals: Vec::new(),
                 rt_dependencies: Vec::new(),
                 dispatch_lost: false,
@@ -241,6 +246,7 @@ impl MetalEncoder {
         self.with_rec(|rec| {
             let Some(cb) = rec.pass_buffer() else { return };
             cb.encodeWaitForEvent_value(&event, value);
+            rec.has_external_wait = true;
             rec.keep([Arc::new(KeptEvent(event)) as _]);
         });
     }
@@ -693,7 +699,7 @@ impl CommandEncoderInterface for MetalEncoder {
                     cb.encodeSignalEvent_value(&event, value);
                     rec.keep([Arc::new(KeptEvent(event)) as _]);
                 }
-                Recorded { cb, keep: std::mem::take(&mut rec.keep), drawable: rec.drawable, shared: rec.shared.clone() }
+                Recorded { cb, keep: std::mem::take(&mut rec.keep), drawable: rec.drawable, has_external_wait: rec.has_external_wait, shared: rec.shared.clone() }
             })
         });
         DispatchCommandBuffer::custom(MetalCommandBuffer(Mutex::new(recorded)))

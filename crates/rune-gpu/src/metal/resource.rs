@@ -343,14 +343,15 @@ impl TextureRaw {
 
     pub(super) fn is_lazy(&self) -> bool { self.lazy_init.is_some() }
 
-    /// Whether this texture uses shared storage with CPU writes and has no active encoder or
-    /// in-flight GPU reference; reaps completed command buffers once if needed, running no
-    /// callbacks (the writer asking may hold a lock one takes).
-    pub(super) fn is_idle(&self, shared: &Shared) -> bool {
+    /// Waits for committed GPU work referencing this shared texture to complete so CPU
+    /// `replaceRegion` can update it in place without a `MTLBlitCommandEncoder` fallback.
+    ///
+    /// Returns `false` immediately when this is not a `COPY_DST` shared texture or when an
+    /// unsubmitted encoder, finished command buffer, or queued upload still references it.
+    /// Never runs user callbacks, since callers may hold locks a callback acquires.
+    pub(super) fn wait_idle(&self, shared: &Shared) -> bool {
         let Some(uses) = &self.uses else { return false };
-        if uses.load(Ordering::Acquire) == 0 { return true }
-        shared.reap();
-        uses.load(Ordering::Acquire) == 0
+        shared.wait_texture_idle(uses)
     }
 
     fn view_dimension(&self) -> wgpu::TextureViewDimension {
