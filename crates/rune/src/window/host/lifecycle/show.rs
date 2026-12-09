@@ -67,11 +67,16 @@ impl Host {
     /// The window shown, or not, so far: the shown one, and nothing while it's hidden.
     pub(in crate::window) fn shown_win(&self) -> Option<&Win> { self.win.as_ref().filter(|_| self.life.shown()) }
 
-    /// Marks the currently shown window non-quiet and touched, then requests a redraw.
+    /// Marks the currently shown window active (clearing `idle` and any cached resting snapshot),
+    /// non-quiet and touched, drops any active frame hold, and requests a redraw.
     pub(super) fn request_active_redraw(&mut self) {
-        if self.life.shown()
-            && let Some(w) = self.win.as_mut()
-        {
+        if !self.life.shown() || self.win.is_none() {
+            return;
+        }
+        self.reset_frame_hold();
+        self.idle = false;
+        if let Some(w) = self.win.as_mut() {
+            crate::window::Presented::invalidate(&mut w.presented);
             w.timer_frame.no_longer_quiet();
             w.loop_frame.touched();
             w.request_redraw();

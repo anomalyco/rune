@@ -444,7 +444,7 @@ fn remaining_app_hooks_dispatch_through_patch_table_with_panic_fallback() {
     assert_eq!((win.rt.state.quits, CALLS.get()), (1, 2), "on_quit");
 
     CALLS.set(0);
-    win.run_on_rest();
+    assert!(win.run_on_rest());
     assert_eq!((win.rt.state.rests, CALLS.get()), (1, 2), "on_rest");
 
     CALLS.set(0);

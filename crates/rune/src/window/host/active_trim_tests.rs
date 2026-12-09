@@ -8,7 +8,7 @@ use std::sync::{
 };
 use std::time::Duration;
 
-use super::app::{TypedWindowApp, WindowApp, trim_unused_app};
+use super::app::{TypedWindowApp, WindowApp, give_back_app, trim_unused_app};
 use crate::runtime::{SharedState, Waker};
 use crate::window::state::rest::{
     PRESSED_AFTER, REST_AFTER, Rest, RestEffect, RestEvent, SUSTAINED_TRIM_AFTER, step,
@@ -23,7 +23,7 @@ fn noop_waker() -> Waker {
 }
 
 /// Mirrors `Host::rest_step`'s runtime/app dispatch (without GPU/OS handles) and records whether
-/// `trim_unused_app` requested a redraw.
+/// `trim_unused_app` or `give_back_app` requested a redraw.
 fn dispatch_rest(rest: &mut Rest, event: RestEvent, app: &mut dyn WindowApp) -> usize {
     let mut redraws = 0;
     for effect in step(rest, event) {
@@ -34,13 +34,14 @@ fn dispatch_rest(rest: &mut Rest, event: RestEvent, app: &mut dyn WindowApp) -> 
                 }
             }
             RestEffect::GiveBackUnused => {
-                app.rt_mut().rest();
-                app.run_on_rest();
+                if give_back_app(app, false, false) {
+                    redraws += 1;
+                }
             }
             RestEffect::GiveBackAll => {
-                app.rt_mut().drop_images();
-                app.rt_mut().rest();
-                app.run_on_rest();
+                if give_back_app(app, true, false) {
+                    redraws += 1;
+                }
             }
         }
     }
