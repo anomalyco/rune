@@ -10,7 +10,9 @@ mod encode;
 pub(crate) mod mask;
 mod plan;
 mod rest;
+mod tiles;
 use bindings::PageBindings;
+pub(crate) use tiles::{can_tile_cache_bounds, tiled_cache_resident};
 pub(super) use plan::is_scissor_clip;
 #[cfg(any(target_os = "windows", test))]
 pub(crate) use plan::isolated_surfaces;
@@ -119,6 +121,7 @@ pub(super) struct Layers {
     planner: Planner,
     pub targets: Vec<Option<Target>>,
     retained: Vec<Target>,
+    pub(super) tiled: tiles::TiledLayers,
     /// Targets no layer drew into this frame (a menu closed, a layer's place in the plan moved),
     /// kept for the next layer of their size: opening a menu or a popover again makes no texture.
     spare: Vec<Target>,
@@ -162,7 +165,7 @@ pub(super) struct Layers {
 impl Layers {
     #[inline]
     pub(super) fn has_targets(&self) -> bool {
-        !self.retained.is_empty() || self.targets.iter().any(Option::is_some)
+        !self.retained.is_empty() || self.targets.iter().any(Option::is_some) || self.tiled.has_targets()
     }
 
     #[inline]
@@ -179,9 +182,9 @@ impl Layers {
     /// targets keep a fresh stamp and receive their full grace if hidden later.
     #[inline]
     pub(super) fn tick_retained_age(&mut self) {
-        if !self.retained.is_empty() {
+        if !self.retained.is_empty() || !self.tiled.retained.is_empty() {
             self.frame_stamp += 1;
-            for t in self.targets.iter_mut().flatten() {
+            for t in self.targets.iter_mut().flatten().chain(self.tiled.active_targets_mut()) {
                 t.last_used = self.frame_stamp;
             }
         }
@@ -193,7 +196,7 @@ impl Layers {
     /// bounds cover (`Renderer::redraws_in_place`).
     pub(super) fn in_place(&self) -> bool {
         self.plan.iter().enumerate().all(|(i, l)| match self.planner.dispositions.get(i) {
-            Some(Disposition::Inline | Disposition::Skip) | None => true,
+            Some(Disposition::Inline | Disposition::Skip | Disposition::Tiled { .. }) | None => true,
             Some(Disposition::Render { .. } | Disposition::Cached { .. }) => {
                 l.turn.is_none() && !l.free && l.blur == 0.0 && l.shader.is_none() && l.mask.is_none()
             }
@@ -210,7 +213,7 @@ impl Layers {
     /// alike, so a test can pin it against the peak dev held.
     #[cfg(test)]
     fn watch_peak(&mut self) {
-        let bytes: u64 = self.targets.iter().flatten().chain(&self.retained).chain(&self.spare)
+        let bytes: u64 = self.targets.iter().flatten().chain(&self.retained).chain(&self.spare).chain(self.tiled.all_targets())
             .map(Renderer::target_bytes).sum();
         self.peak = self.peak.max(bytes);
     }
@@ -232,6 +235,7 @@ impl Default for Layers {
             planner: Planner::default(),
             targets: Vec::new(),
             retained: Vec::new(),
+            tiled: tiles::TiledLayers::default(),
             spare: Vec::new(),
             stack: Vec::new(),
             pipelines: Vec::new(), affine: None, mask: None,
@@ -348,6 +352,7 @@ impl Renderer {
                 self.layers.retained.push(slot.take().unwrap());
             }
         }
+        self.layers.tiled.park_active_to_retained();
         self.layers.plan.clear();
         self.layers.stack.clear();
         if !self.layers.pending_shaders.is_sorted_by_key(|s| s.layer_instance) { self.layers.pending_shaders.sort_by_key(|s| s.layer_instance); }
@@ -469,7 +474,7 @@ impl Renderer {
             }
         }
         self.layers.targets.resize_with(self.layers.plan.len(), || None);
-        if !self.layers.plan.is_empty() || !self.layers.retained.is_empty() {
+        if !self.layers.plan.is_empty() || !self.layers.retained.is_empty() || !self.layers.tiled.retained.is_empty() {
             self.layers.frame_stamp += 1;
         }
         let max_dim = self.max_texture_dim.min(MAX_CACHE_DIM);
@@ -478,17 +483,28 @@ impl Renderer {
             // drops, exactly as dev trimmed the pool. Nothing here reads a target's size.
             self.layers.trim_retained(0);
         } else {
+            let tiled_plan = self.plan_tiled_layers(isolate, max_dim, bpp);
+            let mono_budget = self.layers.cache_budget.saturating_sub(tiled_plan.reserved_bytes);
+            for cand in &tiled_plan.accepted {
+                self.layers.plan[cand.layer_index].planned = Planned::Hidden;
+            }
             // One disposition per layer, and every change to the target pools it needs, decided on
             // the pools as they are: `commit` then carries the moves out and `paint_layers` draws them.
             let layers = &mut self.layers;
             let pools = Pools { slots: &layers.targets, retained: &layers.retained, spare: &layers.spare, bpp };
-            layers.planner.decide(&layers.plan, &pools, layers.cache_budget, isolate, max_dim, self.max_texture_dim);
+            layers.planner.decide(&layers.plan, &pools, mono_budget, isolate, max_dim, self.max_texture_dim);
             self.commit(device);
             self.paint_layers(device, &staging);
             self.upload_layer_masks(device, &staging);
+            self.commit_tiled_layers(device, &staging, tiled_plan, spare_cap);
+            self.layers.drop_tiled_for_monolithic(spare_cap);
+            self.layers.trim_combined_retained();
         }
         for t in &mut self.layers.retained {
             t.clear_page_bindings();
+        }
+        for rt in &mut self.layers.tiled.retained {
+            rt.target.clear_page_bindings();
         }
         // A frame whose layers fell gives back what a burst grew the plan's scratch to; a frame
         // that keeps its layers, or stays empty, leaves it alone.
@@ -496,6 +512,7 @@ impl Renderer {
             let layers = &mut self.layers;
             layers.planner.settle(layers.plan.len(), layers.retained.len(), layers.spare.len());
             layers.page_bindings.settle(layers.plan.len());
+            layers.tiled.shrink_scratch(layers.plan.len());
         }
         // Rebind child composites to their nearest materialized parent (opaque scopes flatten).
         for index in 0..self.layers.plan.len() {
@@ -510,8 +527,11 @@ impl Renderer {
             t.composite = composite;
             t.composite_parent = parent_identity;
         }
+        if !self.layers.tiled.active.is_empty() {
+            self.rebind_tiled_composites(device);
+        }
         let layer_fmt = self.layer_format();
-        if self.layers.targets.iter().any(Option::is_some) {
+        if self.layers.targets.iter().any(Option::is_some) || !self.layers.tiled.active.is_empty() {
             self.add_layer_target_format(device, layer_fmt);
             self.add_layer_format(device, self.format);
             for index in 0..self.extra.len() { self.add_layer_format(device, self.extra[index].0); }
@@ -522,7 +542,7 @@ impl Renderer {
         debug_assert!(self.layers.planner.dispositions.iter().zip(&self.layers.targets)
             .all(|(d, t)| t.is_some() == matches!(d, Disposition::Render { .. } | Disposition::Cached { .. })),
             "only Render and Cached layers hold a target");
-        let pending_cache = self.layers.plan.iter().enumerate().any(|(i, _)| {
+        let pending_cache = self.layers.tiled.has_pending_renders() || self.layers.plan.iter().enumerate().any(|(i, _)| {
             matches!(self.layers.planner.dispositions.get(i), Some(Disposition::Render { cache: Some(_), .. }))
                 && self.layers.targets.get(i).is_some_and(Option::is_some)
         });
@@ -606,7 +626,7 @@ impl Renderer {
         for index in 0..self.layers.plan.len() {
             let l = self.layers.plan[index];
             match self.layers.planner.dispositions[index] {
-                Disposition::Skip | Disposition::Inline => {}
+                Disposition::Skip | Disposition::Inline | Disposition::Tiled { .. } => {}
                 Disposition::Cached { rect, cache } => {
                     let t = self.layers.targets[index].as_mut().expect("a claimed cache has its target");
                     t.cache = cache;

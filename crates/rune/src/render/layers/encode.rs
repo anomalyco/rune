@@ -14,8 +14,13 @@ impl Layers {
         match disposition {
             Disposition::Skip => Some(backdrop_blur::LayerStep::Skip { end: l.end }),
             Disposition::Inline => Some(backdrop_blur::LayerStep::Inline),
-            Disposition::Render { rect, .. } | Disposition::Cached { rect, .. } => {
-                if self.targets.get(index).and_then(Option::as_ref).is_none() {
+            Disposition::Render { rect, .. } | Disposition::Cached { rect, .. } | Disposition::Tiled { rect } => {
+                let has_backing = if matches!(disposition, Disposition::Tiled { .. }) {
+                    self.tiled.get(index).is_some_and(|al| !al.tiles.is_empty())
+                } else {
+                    self.targets.get(index).and_then(Option::as_ref).is_some()
+                };
+                if !has_backing {
                     return Some(backdrop_blur::LayerStep::Skip { end: l.end });
                 }
                 let grow = shader_consts::GROW_FLAT;
@@ -81,7 +86,7 @@ impl Renderer {
             let l = self.layers.plan[index];
             let disposition = self.layers.planner.dispositions.get(index).copied().unwrap_or(Disposition::Skip);
             match disposition {
-                Disposition::Skip | Disposition::Cached { .. } => return None,
+                Disposition::Skip | Disposition::Cached { .. } | Disposition::Tiled { .. } => return None,
                 Disposition::Render { .. } => {
                     if self.layers.targets[index].is_some() {
                         return Some((Some(index), clip));
@@ -127,6 +132,31 @@ impl Renderer {
         let mut first = true;
         for (index, l) in self.layers.plan.iter().enumerate().rev() {
             let disposition = self.layers.planner.dispositions.get(index).copied().unwrap_or(Disposition::Skip);
+            if matches!(disposition, Disposition::Tiled { .. }) {
+                let Some(al) = self.layers.tiled.get(index) else { continue };
+                for tile in &al.tiles {
+                    if !tile.needs_render { continue; }
+                    let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                        label: Some("tiled cache"),
+                        color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                            view: &tile.target.view, depth_slice: None, resolve_target: None,
+                            ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT), store: wgpu::StoreOp::Store },
+                        })], depth_stencil_attachment: None,
+                        timestamp_writes: if first { timestamps.map(|t| wgpu::RenderPassTimestampWrites {
+                            query_set: t.query_set, beginning_of_pass_write_index: t.beginning_of_pass_write_index,
+                            end_of_pass_write_index: None,
+                        }) } else { None },
+                        occlusion_query_set: None, multiview_mask: None,
+                    });
+                    first = false;
+                    pass.set_viewport(0.0, 0.0, tile.rect[2], tile.rect[3], 0.0, 1.0);
+                    self.draw_tile_range(
+                        &mut pass, self.layer_format(), l.begin + 1..l.end, index, &tile.target,
+                        [tile.rect[0], tile.rect[1]], [tile.rect[2] as u32, tile.rect[3] as u32], None,
+                    );
+                }
+                continue;
+            }
             if !matches!(disposition, Disposition::Render { .. }) { continue; }
             let Some(target) = &self.layers.targets[index] else { continue };
             let rect = disposition.rect();
@@ -183,6 +213,20 @@ impl Renderer {
                     pass.set_pipeline(pipeline);
                     pass.set_bind_group(0, &t.composite, &[]);
                     pass.set_vertex_buffer(0, t.quad.slice(..));
+                    pass.draw(0..4, 0..1);
+                }
+            } else if let (Disposition::Tiled { .. }, Some(al)) = (disposition, self.layers.tiled.get(index))
+                && !al.tiles.is_empty()
+            {
+                let pipeline = if self.layer_blend(target) == Blend::PlusLighter {
+                    &self.layers.additive.as_ref().expect("prepared dissolve").1
+                } else {
+                    &self.layers.pipelines.iter().find(|(f, _)| *f == format).expect("Renderer::add_format first").1
+                };
+                pass.set_pipeline(pipeline);
+                for tile in &al.tiles {
+                    pass.set_bind_group(0, &tile.target.composite, &[]);
+                    pass.set_vertex_buffer(0, tile.target.quad.slice(..));
                     pass.draw(0..4, 0..1);
                 }
             } else if disposition == Disposition::Inline {

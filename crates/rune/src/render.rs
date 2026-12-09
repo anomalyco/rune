@@ -152,7 +152,7 @@ pub(crate) use instance::word;
 pub(crate) use subtree_readback::SubtreeCapture;
 pub(crate) use element_shader::{ElementShaderDraw, LAYER_SHADER_PARAM};
 pub(crate) use layers::mask::{LAYER_MASK_PARAM, LayerMaskDraw};
-pub(crate) use layers::MAX_CACHE_DIM;
+pub(crate) use layers::{MAX_CACHE_DIM, can_tile_cache_bounds, tiled_cache_resident};
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) use warmup::park_gpu;
 #[cfg(not(target_arch = "wasm32"))]

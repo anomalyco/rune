@@ -14,13 +14,7 @@ const RETAINED_TRIM_GRACE_FRAMES: u64 = 4;
 impl Layers {
     /// Kept textures get the budget left after this frame's visible caches (and at most `MAX_RETAINED_TARGETS`).
     pub(super) fn trim_retained(&mut self, active_bytes: u64) {
-        let available = self.cache_budget.saturating_sub(active_bytes);
-        let mut bytes: u64 = self.retained.iter().map(Renderer::target_bytes).sum();
-        while bytes > available || self.retained.len() > MAX_RETAINED_TARGETS {
-            let oldest = self.retained.iter().enumerate().min_by_key(|(_, t)| t.last_used).unwrap().0;
-            let evicted = self.retained.swap_remove(oldest);
-            bytes -= Renderer::target_bytes(&evicted);
-        }
+        self.trim_retained_with_count(active_bytes, 0);
     }
 
     /// Transforms local-space `[x0, y0, x1, y1]` edges through `start` and every active isolated
@@ -89,7 +83,7 @@ impl Layers {
             }
             let l = &self.plan[k];
             let disp = self.planner.dispositions.get(k).copied()?;
-            if matches!(disp, Disposition::Render { .. } | Disposition::Cached { .. }) {
+            if matches!(disp, Disposition::Render { .. } | Disposition::Cached { .. } | Disposition::Tiled { .. }) {
                 let rect = disp.rect();
                 if !rect.iter().all(|v| v.is_finite())
                     || !l.clip.iter().all(|v| v.is_finite())
@@ -106,7 +100,7 @@ impl Layers {
                 };
                 let words = [
                     1,
-                    u32::from(matches!(disp, Disposition::Cached { .. })),
+                    u32::from(matches!(disp, Disposition::Cached { .. } | Disposition::Tiled { .. })),
                     f32_bits(rect[0]), f32_bits(rect[1]), f32_bits(rect[2]), f32_bits(rect[3]),
                     f32_bits(l.clip[0]), f32_bits(l.clip[1]), f32_bits(l.clip[2]), f32_bits(l.clip[3]),
                     f32_bits(l.opacity),
@@ -157,7 +151,7 @@ impl Layers {
         for (i, l) in self.plan.iter().enumerate() {
             let disp = match self.planner.dispositions.get(i).copied() {
                 Some(d @ (Disposition::Render { .. } | Disposition::Cached { .. })) => d,
-                Some(Disposition::Inline | Disposition::Skip) | None => continue,
+                Some(Disposition::Inline | Disposition::Skip | Disposition::Tiled { .. }) | None => continue,
             };
             if l.shader.is_some() || l.mask.is_some() {
                 self.hazards.has_shader = true;
@@ -227,7 +221,7 @@ impl Layers {
                         content_size: [f32_bits(t.content_size[0]), f32_bits(t.content_size[1])],
                     }
                 }
-                Disposition::Inline | Disposition::Skip => continue,
+                Disposition::Inline | Disposition::Skip | Disposition::Tiled { .. } => continue,
             };
             self.hazards.scopes.push((l.begin, l.end));
             self.hazards.entries.push(LayerHazard {
@@ -276,6 +270,7 @@ impl Layers {
         self.plan.clear();
         self.targets.clear();
         self.retained.clear();
+        self.tiled.clear();
         self.spare.clear();
         self.hazards.clear();
         self.cache_render_pending.store(false, std::sync::atomic::Ordering::Relaxed);
@@ -321,6 +316,7 @@ impl Renderer {
         if targets {
             self.layers.targets.clear();
             self.layers.retained.clear();
+            self.layers.tiled.clear();
             self.layers.spare.clear();
         }
     }
@@ -333,6 +329,8 @@ impl Renderer {
         for t in self.layers.targets.iter_mut().flatten().chain(&mut self.layers.retained) {
             t.cache = None;
         }
+        let bpp = u64::from(self.layer_format().block_copy_size(None).unwrap());
+        self.layers.clear_tiled_cache_tags(spare_bytes_for_bpp(bpp));
     }
 
     /// Drops the layer blur's pipelines and every target's blur scratch (`breaker`).
@@ -348,6 +346,7 @@ impl Renderer {
         self.layers.planner.dispositions.clear();
         self.layers.targets.clear();
         self.layers.retained.clear();
+        self.layers.tiled.clear();
         self.layers.spare.clear();
         self.layers.hazards.clear();
         self.layers.pipelines.clear();
@@ -385,8 +384,8 @@ impl Renderer {
         let l = &self.layers;
         let out = [
             pool("layer-live", &mut l.targets.iter().flatten().filter(|t| t.cache.is_none()).map(Self::target_bytes)),
-            pool("layer-cache-live", &mut l.targets.iter().flatten().filter(|t| t.cache.is_some()).map(Self::target_bytes)),
-            pool("layer-retained", &mut l.retained.iter().map(Self::target_bytes)),
+            pool("layer-cache-live", &mut l.targets.iter().flatten().filter(|t| t.cache.is_some()).chain(l.tiled.active.iter().flat_map(|al| al.tiles.iter().map(|t| &t.target))).map(Self::target_bytes)),
+            pool("layer-retained", &mut l.retained.iter().chain(l.tiled.retained.iter().map(|rt| &rt.target)).map(Self::target_bytes)),
             pool("layer-spare", &mut l.spare.iter().map(Self::target_bytes)),
             pool("backdrops", &mut self.backdrops.iter().map(|b| texture_bytes(&b.texture))),
             pool("glyph-atlas", &mut std::iter::once(&self.atlas).chain(self.atlas_pages.iter().map(|p| &p.0)).map(texture_bytes)),
@@ -554,6 +553,9 @@ impl Renderer {
         for t in self.layers.retained.drain(..) {
             if let Some((node, _)) = t.cache { resident.remove(&node); }
         }
+        for rt in self.layers.tiled.retained.drain(..) {
+            resident.remove(&rt.key.node);
+        }
         self.layers.trim_spare(0);
         if all || cfg!(target_os = "macos") {
             self.release_damage_retained();
@@ -617,6 +619,11 @@ impl Renderer {
             if !keep && let Some((node, _)) = t.cache { resident.remove(&node); }
             keep
         });
+        self.layers.tiled.retained.retain(|rt| {
+            let keep = stamp.saturating_sub(rt.target.last_used) < RETAINED_TRIM_GRACE_FRAMES;
+            if !keep { resident.remove(&rt.key.node); }
+            keep
+        });
         for t in self.layers.retained.iter_mut().chain(&mut self.layers.spare) {
             t.blur = None;
             t.shader = None;
@@ -663,6 +670,17 @@ impl Renderer {
                 out.insert(node, sig);
             }
         }
+        for al in &self.layers.tiled.active {
+            if al.complete {
+                out.insert(al.node, al.sig);
+            }
+        }
+        for rt in &self.layers.tiled.retained {
+            let incomplete = self.layers.tiled.active.iter().any(|al| al.node == rt.key.node && !al.complete);
+            if !incomplete {
+                out.entry(rt.key.node).or_insert(rt.key.sig);
+            }
+        }
     }
 
     pub fn layer_stats(&self) -> LayerStats {
@@ -680,6 +698,17 @@ impl Renderer {
         for t in &self.layers.retained {
             stats.targets += 1;
             stats.bytes += Self::target_bytes(t);
+        }
+        for al in &self.layers.tiled.active {
+            for tile in &al.tiles {
+                stats.targets += 1;
+                stats.bytes += Self::target_bytes(&tile.target);
+                stats.extra_passes += usize::from(tile.needs_render);
+            }
+        }
+        for rt in &self.layers.tiled.retained {
+            stats.targets += 1;
+            stats.bytes += Self::target_bytes(&rt.target);
         }
         stats
     }
