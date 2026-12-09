@@ -57,14 +57,15 @@ fn fs(i: Out) -> DualOut {
 /// what most of a frame's fragments draw.
 pub(crate) const PINNED: [u32; 3] = [Kind::Rect.as_u32(), Kind::Shadow.as_u32(), Kind::Glyph.as_u32()];
 
-/// Runtime pinned pipeline slots stored in `Renderer::pinned`:
-/// `0` = Rect, `1` = Shadow, `2` = Glyph, `3` = Image (general), `4` = Image (fast path).
-pub(super) const PINNED_SLOTS: usize = 5;
+/// Runtime pinned pipeline slots: 0=Rect, 1=Shadow, 2=Glyph (Windfoil), 3=Image,
+/// 4=ImageFast, 5=GlyphAtlas (outline-free Classic glyph fast path on Vulkan).
+pub(super) const PINNED_SLOTS: usize = 6;
 pub(super) const PINNED_SLOT_RECT: usize = 0;
 pub(super) const PINNED_SLOT_SHADOW: usize = 1;
 pub(super) const PINNED_SLOT_GLYPH: usize = 2;
 pub(super) const PINNED_SLOT_IMAGE: usize = 3;
 pub(super) const PINNED_SLOT_IMAGE_FAST: usize = 4;
+pub(super) const PINNED_SLOT_GLYPH_ATLAS: usize = 5;
 
 /// Specialized fast-path `Kind::Image` WGSL (`src/shaders/image_fast.wgsl`).
 #[cfg(any(target_os = "android", target_os = "linux", test))]
@@ -80,11 +81,18 @@ pub(super) const fn should_build_vulkan_pinned(backend: wgpu::Backend, device_ty
 /// shader.wgsl's marker for the kind a fragment draws: -1, every kind.
 const PINNED_OFF: &str = shader_consts::PINNED_KIND_OFF_DECL;
 
-/// Windfoil's WGSL with its fragment entry pinned to `kind` (shader.wgsl `fragment_kind`): the
-/// compiler drops every other kind's code. The vertex stage is unchanged.
+/// Windfoil's WGSL pinned to `kind` (shader.wgsl `fragment_kind`). Vertex stage is unchanged.
 pub(crate) fn pinned_wgsl(kind: u32) -> Option<String> {
     let windfoil = windfoil_wgsl();
     (windfoil.matches(PINNED_OFF).count() == 1).then(|| windfoil.replacen(PINNED_OFF, &format!("const PINNED_KIND: f32 = {kind}.0;"), 1))
+}
+
+/// Classic's WGSL (without `outline.wgsl` or binding 5) pinned to `kind`, for outline-free Vulkan
+/// atlas glyphs and non-glyph pinned pipelines.
+#[cfg(any(target_os = "android", target_os = "linux", test))]
+pub(crate) fn pinned_classic_wgsl(kind: u32) -> Option<String> {
+    let classic = super::uber_wgsl::classic();
+    (classic.matches(PINNED_OFF).count() == 1).then(|| classic.replacen(PINNED_OFF, &format!("const PINNED_KIND: f32 = {kind}.0;"), 1))
 }
 
 /// outline.wgsl's switch for subpixel outline glyphs, off but in the subpixel variant.
@@ -296,10 +304,7 @@ impl Renderer {
     }
 
     /// Marks Windfoil permanently unavailable on a Classic renderer after an external link check
-    /// (such as WebGL2 deferred `KHR_parallel_shader_compile` polling) rejected the Windfoil
-    /// shader. Leaves the renderer in [`Uber::Unavailable`] (`Support::Unavailable`) so
-    /// `attach_text` and `prepare` stay Classic without retrying Windfoil or adopting a cached
-    /// Windfoil pipeline when `atlas.outlines.has_records()` becomes true.
+    /// rejected it, leaving the renderer in [`Uber::Unavailable`] (`Support::Unavailable`).
     #[cfg(any(target_arch = "wasm32", test))]
     #[cfg_attr(all(target_arch = "wasm32", not(feature = "webgl")), allow(dead_code))]
     pub(crate) fn mark_windfoil_unavailable(&mut self) {
@@ -621,12 +626,8 @@ impl Renderer {
         Ok(())
     }
 
-    /// Starts making the frame pass's pipelines pinned to one kind each (`PINNED`) from the shipped bytecode, on a
-    /// thread of their own, for Windows renderers drawing Windfoil from its precompiled shader: on a cold driver cache
-    /// (the first launch after an install or a driver update) the driver takes about 150 ms for the three, which no
-    /// frame should wait for. The general shader draws every kind until they arrive (`take_pinned`), the same picture.
-    /// Anywhere else, or when the bytecode doesn't match, none: every kind draws with the one shader, as before.
-    /// Never from WGSL, which takes FXC tens of seconds each.
+    /// Spawns background compilation of per-kind pinned pipelines (shipped DXBC on Windows;
+    /// `wgpu::PipelineCache`-backed WGSL on hardware Vulkan). General shader draws until ready.
     #[allow(unsafe_code)]
     pub(super) fn start_pinned(&mut self, device: &wgpu::Device) {
         self.pinned = None;
@@ -779,17 +780,18 @@ fn make_pinned(device: &wgpu::Device, layout: &wgpu::PipelineLayout, format: wgp
     if pinned.iter().any(Option::is_some) { pinned } else { Vec::new() }
 }
 
-/// Builds the Vulkan pinned pipelines (`Rect`, `Shadow`, `Glyph`, `Image`, `image_fast.wgsl`)
-/// on a background thread using `wgpu::PipelineCache`.
+/// Builds Vulkan pinned pipelines (`Rect`, `Shadow`, Windfoil `Glyph`, `Image`, `image_fast`,
+/// outline-free `GlyphAtlas`) on a background thread using `wgpu::PipelineCache`.
 #[cfg(any(target_os = "android", target_os = "linux"))]
 fn make_pinned_vulkan(device: &wgpu::Device, layout: &wgpu::PipelineLayout, format: wgpu::TextureFormat) -> Vec<Option<wgpu::RenderPipeline>> {
     let slot = |wgsl: &str, label: &str| compile(device, wgsl, |s| Renderer::pipeline_with(device, layout, s, format, "vs", label, super::blend_state(Blend::SourceOver))).ok().map(|(_, p)| p);
     let pinned = vec![
-        pinned_wgsl(Kind::Rect.as_u32()).and_then(|w| slot(&w, "uber pinned rect")),
-        pinned_wgsl(Kind::Shadow.as_u32()).and_then(|w| slot(&w, "uber pinned shadow")),
+        pinned_classic_wgsl(Kind::Rect.as_u32()).and_then(|w| slot(&w, "uber pinned rect")),
+        pinned_classic_wgsl(Kind::Shadow.as_u32()).and_then(|w| slot(&w, "uber pinned shadow")),
         pinned_wgsl(Kind::Glyph.as_u32()).and_then(|w| slot(&w, "uber pinned glyph")),
-        pinned_wgsl(Kind::Image.as_u32()).and_then(|w| slot(&w, "uber pinned image")),
+        pinned_classic_wgsl(Kind::Image.as_u32()).and_then(|w| slot(&w, "uber pinned image")),
         slot(image_fast_wgsl(), "uber pinned image fast"),
+        pinned_classic_wgsl(Kind::Glyph.as_u32()).and_then(|w| slot(&w, "uber pinned glyph atlas")),
     ];
     if pinned.iter().any(Option::is_some) { pinned } else { Vec::new() }
 }

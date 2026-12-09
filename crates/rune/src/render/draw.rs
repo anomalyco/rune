@@ -314,6 +314,7 @@ impl Renderer {
                         (Some(p), RunPipeline::PinnedRect) => p.get(variant::PINNED_SLOT_RECT).and_then(Option::as_ref).unwrap_or(&self.pipeline),
                         (Some(p), RunPipeline::PinnedShadow) => p.get(variant::PINNED_SLOT_SHADOW).and_then(Option::as_ref).unwrap_or(&self.pipeline),
                         (Some(p), RunPipeline::PinnedGlyph) => p.get(variant::PINNED_SLOT_GLYPH).and_then(Option::as_ref).unwrap_or(&self.pipeline),
+                        (Some(p), RunPipeline::PinnedGlyphAtlas) => p.get(variant::PINNED_SLOT_GLYPH_ATLAS).and_then(Option::as_ref).unwrap_or(&self.pipeline),
                         (Some(p), RunPipeline::PinnedImage) => p.get(variant::PINNED_SLOT_IMAGE).and_then(Option::as_ref).unwrap_or(&self.pipeline),
                         (Some(p), RunPipeline::PinnedImageFast) => p.get(variant::PINNED_SLOT_IMAGE_FAST).and_then(Option::as_ref).unwrap_or(&self.pipeline),
                         (Some(_), RunPipeline::General) => &self.pipeline,
@@ -425,48 +426,48 @@ impl Renderer {
     }
 }
 
-/// Most runs a non-image span is split into (`few_pipeline_runs`), and fewest instances a run
-/// has on average.
+/// Most runs a non-Vulkan span is split into (`few_pipeline_runs`), and fewest instances per run.
 pub(super) const MAX_RUNS: usize = 64;
 pub(super) const MIN_RUN: usize = 8;
-/// Upper bound on runs when a span contains large pinned-image tiles (e.g. a photo waterfall with
-/// per-tile card backgrounds and overlay pills/labels), and the run budget per large tile.
-pub(super) const MAX_IMAGE_SPAN_RUNS: usize = 192;
-pub(super) const IMAGE_RUN_BUDGET: usize = 6;
-/// Minimum device-pixel area (`64 × 64 px`) for a `Kind::Image` instance to qualify as a
-/// fill-rate-heavy tile (excludes tiny inline emoji/icons interleaved with text).
+/// Upper bound on runs for Vulkan tile/overlay spans, run budget per large tile, and minimum
+/// average instances per run for Vulkan atlas-glyph overlay spans without large tile backgrounds.
+pub(super) const MAX_IMAGE_SPAN_RUNS: usize = 256;
+pub(super) const IMAGE_RUN_BUDGET: usize = 10;
+pub(super) const MIN_VULKAN_RUN: usize = 2;
+/// Minimum device-pixel area (`64 × 64 px`) for a `Kind::Image` or `Kind::Rect` instance to
+/// qualify as a fill-rate-heavy tile (excludes tiny inline emoji/icons and small overlay chips).
 pub(super) const LARGE_IMAGE_MIN_AREA: f32 = 4096.0;
 const MAX_FAST_IMAGE_UV: f32 = 1_048_576.0;
 
-/// Per-instance pipeline-selection key recorded during batching (`Renderer::batch`).
-///
-/// One byte per instance, matching the prior `Option<Kind>` footprint.
+/// Per-instance pipeline-selection key recorded during batching (`Renderer::batch`), 1 B/instance.
 #[repr(u8)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum RunKind {
-    /// `Kind::Rect` (`variant::PINNED_SLOT_RECT`).
+    /// Small (`< LARGE_IMAGE_MIN_AREA`) `Kind::Rect` (`variant::PINNED_SLOT_RECT`).
     Rect,
+    /// Large (`>= LARGE_IMAGE_MIN_AREA`) `Kind::Rect` (card/tile fills).
+    RectLarge,
     /// `Kind::Shadow` (`variant::PINNED_SLOT_SHADOW`).
     Shadow,
-    /// `Kind::Glyph` leaving `lcd_cov.w == 0.0` (grayscale/filtered/rotated atlas masks and
-    /// non-RGB outline glyphs): safe on the single-source pinned glyph pipeline in an LCD frame.
-    GrayGlyph,
+    /// Atlas-backed non-LCD `Kind::Glyph` (`radii[3] <= 0.0`, grayscale/filtered/rotated):
+    /// routes to outline-free `PINNED_SLOT_GLYPH_ATLAS` when built, else `PINNED_SLOT_GLYPH`.
+    AtlasGlyph,
+    /// Non-RGB outline `Kind::Glyph` (`radii[3] > 0.0`): routes to Windfoil `PINNED_SLOT_GLYPH`.
+    OutlineGlyph,
     /// `Kind::Glyph` writing `lcd_cov` (`lcd_mask` or `OUTLINE_MODE_RGB` outline): requires the
-    /// dual-source LCD pipeline when `lcd_frame` is active; uses pinned glyph otherwise.
+    /// dual-source LCD pipeline when `lcd_frame` is active; uses Windfoil `PINNED_SLOT_GLYPH` otherwise.
     LcdGlyph,
     /// Small (`< LARGE_IMAGE_MIN_AREA`) `Kind::Image` eligible for `image_fast.wgsl`.
     FastImage,
     /// Large (`>= LARGE_IMAGE_MIN_AREA`) `Kind::Image` eligible for `image_fast.wgsl`.
     FastImageLarge,
-    /// Small general `Kind::Image` (Display P3, continuous corners, nearest, straight-alpha, wrap,
-    /// or soft clip fade): routes to `PINNED_SLOT_IMAGE` when built.
+    /// Small general `Kind::Image`: routes to `PINNED_SLOT_IMAGE` when built.
     Image,
     /// Large (`>= LARGE_IMAGE_MIN_AREA`) general `Kind::Image`.
     ImageLarge,
     /// Any other known non-glyph `Kind` (never writes `lcd_cov`): uses single-source `self.pipeline`.
     Other,
-    /// Unrecognised / non-integer `params[1]`: conservatively routes to the pass's fallback pipeline
-    /// because `shader.wgsl`'s final `else` branch handles unrecognised kinds.
+    /// Unrecognised / non-integer `params[1]`: conservatively routes to the pass's fallback pipeline.
     Unknown,
 }
 
@@ -477,6 +478,7 @@ pub(super) enum RunPipeline {
     PinnedRect,
     PinnedShadow,
     PinnedGlyph,
+    PinnedGlyphAtlas,
     PinnedImage,
     PinnedImageFast,
     General,
@@ -547,33 +549,34 @@ pub(super) fn is_fast_image(inst: &Instance) -> bool {
 }
 
 #[inline]
-fn is_large_image(inst: &Instance) -> bool {
+fn is_large_tile(inst: &Instance) -> bool {
     let (w, h) = (inst.rect[2], inst.rect[3]);
     w.is_finite() && h.is_finite() && w > 0.0 && h > 0.0 && w * h >= LARGE_IMAGE_MIN_AREA
 }
 
 impl RunKind {
     /// Classifies an instance for pinned vs dual-source pipeline dispatch.
-    ///
-    /// Every `Kind` variant is matched explicitly with no wildcard arm so adding a new primitive
-    /// kind requires stating whether it can write `lcd_cov`.
+    /// Every `Kind` variant is matched explicitly with no wildcard arm.
     #[inline]
     pub(super) fn of(instance: &Instance) -> Self {
         match instance.kind() {
-            Some(Kind::Rect) => Self::Rect,
+            Some(Kind::Rect) => if is_large_tile(instance) { Self::RectLarge } else { Self::Rect },
             Some(Kind::Shadow) => Self::Shadow,
             Some(Kind::Glyph) => {
-                if instance.is_lcd_glyph() { Self::LcdGlyph } else { Self::GrayGlyph }
-            }
-            Some(Kind::Image) => {
-                let large = is_large_image(instance);
-                match (is_fast_image(instance), large) {
-                    (true, true) => Self::FastImageLarge,
-                    (true, false) => Self::FastImage,
-                    (false, true) => Self::ImageLarge,
-                    (false, false) => Self::Image,
+                if instance.is_lcd_glyph() {
+                    Self::LcdGlyph
+                } else if instance.radii[3] > 0.0 {
+                    Self::OutlineGlyph
+                } else {
+                    Self::AtlasGlyph
                 }
             }
+            Some(Kind::Image) => match (is_fast_image(instance), is_large_tile(instance)) {
+                (true, true) => Self::FastImageLarge,
+                (true, false) => Self::FastImage,
+                (false, true) => Self::ImageLarge,
+                (false, false) => Self::Image,
+            },
             Some(
                 Kind::Inset
                 | Kind::Gradient
@@ -594,46 +597,45 @@ impl RunKind {
     #[inline]
     pub(super) const fn pipeline(self, pinned: [bool; variant::PINNED_SLOTS], lcd_pass: bool) -> RunPipeline {
         match self {
-            Self::Rect => if pinned[variant::PINNED_SLOT_RECT] { RunPipeline::PinnedRect } else { RunPipeline::General },
+            Self::Rect | Self::RectLarge => if pinned[variant::PINNED_SLOT_RECT] { RunPipeline::PinnedRect } else { RunPipeline::General },
             Self::Shadow => if pinned[variant::PINNED_SLOT_SHADOW] { RunPipeline::PinnedShadow } else { RunPipeline::General },
-            Self::GrayGlyph => if pinned[variant::PINNED_SLOT_GLYPH] { RunPipeline::PinnedGlyph } else { RunPipeline::General },
-            Self::LcdGlyph => {
-                if lcd_pass {
-                    RunPipeline::Lcd
-                } else if pinned[variant::PINNED_SLOT_GLYPH] {
-                    RunPipeline::PinnedGlyph
-                } else {
-                    RunPipeline::General
-                }
-            }
-            Self::FastImage | Self::FastImageLarge => {
-                if pinned[variant::PINNED_SLOT_IMAGE_FAST] {
-                    RunPipeline::PinnedImageFast
-                } else if pinned[variant::PINNED_SLOT_IMAGE] {
-                    RunPipeline::PinnedImage
-                } else {
-                    RunPipeline::General
-                }
-            }
-            Self::Image | Self::ImageLarge => {
-                if pinned[variant::PINNED_SLOT_IMAGE] {
-                    RunPipeline::PinnedImage
-                } else {
-                    RunPipeline::General
-                }
-            }
+            Self::AtlasGlyph => if pinned[variant::PINNED_SLOT_GLYPH_ATLAS] {
+                RunPipeline::PinnedGlyphAtlas
+            } else if pinned[variant::PINNED_SLOT_GLYPH] {
+                RunPipeline::PinnedGlyph
+            } else {
+                RunPipeline::General
+            },
+            Self::OutlineGlyph => if pinned[variant::PINNED_SLOT_GLYPH] { RunPipeline::PinnedGlyph } else { RunPipeline::General },
+            Self::LcdGlyph => if lcd_pass {
+                RunPipeline::Lcd
+            } else if pinned[variant::PINNED_SLOT_GLYPH] {
+                RunPipeline::PinnedGlyph
+            } else {
+                RunPipeline::General
+            },
+            Self::FastImage | Self::FastImageLarge => if pinned[variant::PINNED_SLOT_IMAGE_FAST] {
+                RunPipeline::PinnedImageFast
+            } else if pinned[variant::PINNED_SLOT_IMAGE] {
+                RunPipeline::PinnedImage
+            } else {
+                RunPipeline::General
+            },
+            Self::Image | Self::ImageLarge => if pinned[variant::PINNED_SLOT_IMAGE] { RunPipeline::PinnedImage } else { RunPipeline::General },
             Self::Other => RunPipeline::General,
             Self::Unknown => fallback_pipeline(lcd_pass),
         }
     }
 
-    /// Whether this instance is a large (`>= LARGE_IMAGE_MIN_AREA`) image that actually resolves
-    /// to a specialized pinned image pipeline under `pinned`.
+    /// Whether this instance is a large (`>= LARGE_IMAGE_MIN_AREA`) tile resolving to a
+    /// specialized pinned pipeline under `pinned` (including large tile rects when Vulkan's
+    /// outline-free atlas-glyph pipeline is active).
     #[inline]
-    const fn is_large_pinned_image(self, pinned: [bool; variant::PINNED_SLOTS]) -> bool {
+    const fn is_large_pinned_tile(self, pinned: [bool; variant::PINNED_SLOTS], count_rects: bool) -> bool {
         match self {
             Self::FastImageLarge => pinned[variant::PINNED_SLOT_IMAGE_FAST] || pinned[variant::PINNED_SLOT_IMAGE],
             Self::ImageLarge => pinned[variant::PINNED_SLOT_IMAGE],
+            Self::RectLarge => count_rects && pinned[variant::PINNED_SLOT_RECT],
             _ => false,
         }
     }
@@ -661,9 +663,10 @@ fn pinned_mask(pinned: &[Option<wgpu::RenderPipeline>]) -> [bool; variant::PINNE
 }
 
 /// Whether `span` splits into few enough pipeline runs to draw them with the pinned pipelines:
-/// one run, at most `MAX_RUNS` of `MIN_RUN` instances on average, or (when the span contains
-/// large pinned-image tiles) up to `MAX_IMAGE_SPAN_RUNS` bounded by `IMAGE_RUN_BUDGET` runs
-/// per large tile plus the baseline `len / MIN_RUN` budget.
+/// one run, `<= MAX_RUNS` of `MIN_RUN` instances on average on DX12, or on Vulkan (with pinned
+/// image / outline-free atlas-glyph pipelines) up to `MAX_IMAGE_SPAN_RUNS` bounded by
+/// `IMAGE_RUN_BUDGET` runs per large tile plus `len / MIN_RUN` (or `MIN_VULKAN_RUN` instances/run
+/// for overlay-only chip spans without large tile fills).
 fn few_pipeline_runs(
     kinds: &[RunKind],
     span: std::ops::Range<u32>,
@@ -673,18 +676,24 @@ fn few_pipeline_runs(
     let len = span.len();
     let start = (span.start as usize).min(kinds.len());
     let end = (span.end as usize).min(kinds.len());
-    let large_images = if pinned[variant::PINNED_SLOT_IMAGE] || pinned[variant::PINNED_SLOT_IMAGE_FAST] {
-        kinds[start..end].iter().filter(|k| k.is_large_pinned_image(pinned)).count()
+    let has_image_pinned = pinned[variant::PINNED_SLOT_IMAGE] || pinned[variant::PINNED_SLOT_IMAGE_FAST];
+    let has_atlas_glyph = pinned[variant::PINNED_SLOT_GLYPH_ATLAS];
+    let large_tiles = if has_image_pinned || has_atlas_glyph {
+        kinds[start..end].iter().filter(|k| k.is_large_pinned_tile(pinned, has_atlas_glyph)).count()
     } else {
         0
     };
-    if large_images == 0 {
-        let runs = pipeline_runs(kinds, span, pinned, lcd_pass).take(MAX_RUNS + 1).count();
-        return runs <= 1 || (runs <= MAX_RUNS && runs * MIN_RUN <= len);
+    if large_tiles > 0 {
+        let runs = pipeline_runs(kinds, span, pinned, lcd_pass).take(MAX_IMAGE_SPAN_RUNS + 1).count();
+        let budget = large_tiles.saturating_mul(IMAGE_RUN_BUDGET).saturating_add(len / MIN_RUN);
+        return runs <= 1 || (runs <= MAX_IMAGE_SPAN_RUNS && runs <= budget);
     }
-    let runs = pipeline_runs(kinds, span, pinned, lcd_pass).take(MAX_IMAGE_SPAN_RUNS + 1).count();
-    let budget = large_images.saturating_mul(IMAGE_RUN_BUDGET).saturating_add(len / MIN_RUN);
-    runs <= 1 || (runs <= MAX_IMAGE_SPAN_RUNS && runs <= budget)
+    if has_atlas_glyph {
+        let runs = pipeline_runs(kinds, span, pinned, lcd_pass).take(MAX_IMAGE_SPAN_RUNS + 1).count();
+        return runs <= 1 || (runs <= MAX_IMAGE_SPAN_RUNS && runs * MIN_VULKAN_RUN <= len);
+    }
+    let runs = pipeline_runs(kinds, span, pinned, lcd_pass).take(MAX_RUNS + 1).count();
+    runs <= 1 || (runs <= MAX_RUNS && runs * MIN_RUN <= len)
 }
 
 /// Splits `span` into contiguous runs that resolve to the same [`RunPipeline`], preserving exact

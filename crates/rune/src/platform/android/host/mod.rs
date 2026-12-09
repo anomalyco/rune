@@ -67,6 +67,7 @@ pub(super) struct ViewBridge {
     pub(super) open_document_fd: jmethodID,
     pub(super) update_selection_ui: jmethodID,
     pub(super) set_surface_translucent: jmethodID,
+    pub(super) target_refresh_hz: jmethodID,
 }
 
 // SAFETY: JNI global references and `jmethodID`s are process-wide and safe to pass across threads
@@ -82,6 +83,7 @@ pub(super) struct Host {
     pub(super) stack: PageStack,
     pub(super) has_initial: bool,
     surface: Option<AndroidSurface>,
+    perf_hint: super::perf_hint::AndroidPerfHint,
     surface_translucent: bool,
     native_window: *mut ndk_sys::ANativeWindow,
     bridge: Arc<Mutex<Option<ViewBridge>>>,
@@ -105,6 +107,7 @@ impl Host {
             stack,
             has_initial: false,
             surface: None,
+            perf_hint: super::perf_hint::AndroidPerfHint::default(),
             surface_translucent: false,
             native_window: ptr::null_mut(),
             bridge,
@@ -159,6 +162,7 @@ impl Host {
     }
 
     fn take_bridge_for_shutdown(&mut self, env: *mut JNIEnv) -> Option<ViewBridge> {
+        self.perf_hint.on_suspend();
         if let Some(surface) = &mut self.surface {
             surface.detach_surface();
         }
@@ -181,6 +185,7 @@ impl Host {
 
 impl Drop for Host {
     fn drop(&mut self) {
+        self.perf_hint.on_suspend();
         if let Some(surface) = &mut self.surface { surface.detach_surface(); }
         self.stack.shutdown();
         self.surface = None;

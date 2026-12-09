@@ -259,6 +259,15 @@ pub(super) unsafe fn call_void_0(env: *mut JNIEnv, obj: jobject, method: jmethod
     }
 }
 
+pub(super) unsafe fn call_float_0(env: *mut JNIEnv, obj: jobject, method: jmethodID) -> Option<f32> {
+    // SAFETY: `env`, `obj`, and `method` are valid JNI handles for a `()F` method.
+    unsafe {
+        let call = (**env).CallFloatMethodA?;
+        let val = call(env, obj, method, ptr::null());
+        if jni_clear_exception(env) { None } else { Some(val) }
+    }
+}
+
 pub(super) unsafe fn call_void_long(env: *mut JNIEnv, obj: jobject, method: jmethodID, value: jlong) {
     let arg = jvalue { j: value };
     // SAFETY: `env`, `obj`, and `method` are valid JNI handles for a `(J)V` method.

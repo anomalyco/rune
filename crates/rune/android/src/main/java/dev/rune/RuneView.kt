@@ -866,6 +866,9 @@ open class RuneView(
         return null
     }
 
+    /** Called by Rust (UI thread) to align ADPF target work duration with the active display refresh rate. */
+    fun targetRefreshHz(): Float = maxDisplayRefreshHz()
+
     private fun maxDisplayRefreshHz(): Float {
         val d = activeDisplay() ?: return 0f
         val fallback = d.refreshRate

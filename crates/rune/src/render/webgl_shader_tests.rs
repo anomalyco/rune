@@ -138,6 +138,8 @@ fn shipped_shaders_translate_to_valid_webgl2_glsl_es_300() {
     for kind in [variant::PINNED[0], variant::PINNED[1], variant::PINNED[2], super::Kind::Image.as_u32()] {
         let src = variant::pinned_wgsl(kind).expect("pinned_wgsl");
         cases.push((format!("uber_pinned_k{kind}"), src, Vec::new()));
+        let csrc = variant::pinned_classic_wgsl(kind).expect("pinned_classic_wgsl");
+        cases.push((format!("uber_pinned_classic_k{kind}"), csrc, Vec::new()));
     }
     cases.push(("image_fast.wgsl".into(), variant::image_fast_wgsl().into(), Vec::new()));
     for (i, &(mode, additive)) in layer_blur::MODES.iter().enumerate() {
