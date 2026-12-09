@@ -450,6 +450,8 @@ pub(crate) struct DevicePipelineCache {
     owners: AtomicUsize,
     evicted: AtomicBool,
     store: Mutex<Store>,
+    #[cfg(any(target_os = "android", target_os = "linux"))]
+    save_coordinator: std::sync::OnceLock<Arc<super::vulkan_cache::SaveCoordinator>>,
 }
 
 #[cfg(target_arch = "wasm32")]
@@ -485,20 +487,15 @@ impl DevicePipelineCache {
         #[cfg(not(target_arch = "wasm32"))]
         {
             Self {
-                id,
-                owners: AtomicUsize::new(1),
-                evicted: AtomicBool::new(id.is_none()),
+                id, owners: AtomicUsize::new(1), evicted: AtomicBool::new(id.is_none()),
                 store: Mutex::new(Store::default()),
+                #[cfg(any(target_os = "android", target_os = "linux"))]
+                save_coordinator: std::sync::OnceLock::new(),
             }
         }
         #[cfg(target_arch = "wasm32")]
         {
-            Self {
-                id,
-                owners: Cell::new(1),
-                evicted: Cell::new(id.is_none()),
-                store: RefCell::new(Store::default()),
-            }
+            Self { id, owners: Cell::new(1), evicted: Cell::new(id.is_none()), store: RefCell::new(Store::default()) }
         }
     }
 
@@ -532,6 +529,8 @@ impl DevicePipelineCache {
     pub(crate) fn evict(&self) {
         #[cfg(not(target_arch = "wasm32"))]
         self.evicted.store(true, Ordering::Release);
+        #[cfg(any(target_os = "android", target_os = "linux"))]
+        if let Some(coord) = self.save_coordinator.get() { coord.mark_shutdown(); }
         #[cfg(target_arch = "wasm32")]
         self.evicted.set(true);
 
@@ -662,8 +661,8 @@ impl DevicePipelineGuard {
             let fresh = CacheHandle::new(DevicePipelineCache::new(Some(id)));
             #[cfg(any(target_os = "android", target_os = "linux"))]
             if let Some(dc) = disk_cache.take() {
-                let prev = fresh.write(|s| s.disk_cache.replace(dc));
-                drop(prev);
+                fresh.save_coordinator.set(dc.coordinator()).ok();
+                drop(fresh.write(|s| s.disk_cache.replace(dc)));
             }
             reg.push((id, CacheHandle::downgrade(&fresh)));
             fresh
@@ -674,24 +673,20 @@ impl DevicePipelineGuard {
     }
 
     #[cfg(not(target_arch = "wasm32"))]
-    pub(crate) fn downgrade(&self) -> WeakCache {
-        CacheHandle::downgrade(&self.cache)
-    }
+    pub(crate) fn downgrade(&self) -> WeakCache { CacheHandle::downgrade(&self.cache) }
 
     #[cfg(target_arch = "wasm32")]
-    pub(crate) fn id(&self) -> Option<DeviceId> {
-        self.cache.id
-    }
+    pub(crate) fn id(&self) -> Option<DeviceId> { self.cache.id }
 
-    pub(crate) fn evict(&self) {
-        self.cache.evict();
-    }
+    pub(crate) fn evict(&self) { self.cache.evict(); }
 }
 
 impl Drop for DevicePipelineGuard {
     fn drop(&mut self) {
         if self.cache.release_owner() {
             self.cache.evict();
+            #[cfg(any(target_os = "android", target_os = "linux"))]
+            if let Some(coord) = self.cache.save_coordinator.get() { coord.shutdown_and_join(); }
         }
     }
 }
