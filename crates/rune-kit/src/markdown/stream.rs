@@ -394,6 +394,30 @@ fn shows(map: &BlockMap, r: &Range<usize>) -> bool {
 }
 
 impl super::Markdown {
+    /// Controls streaming visual motion when [`Self::streaming`] is enabled (`true` by default).
+    ///
+    /// Setting `false` keeps structural streaming behaviour—holding open undrawable Mermaid
+    /// fences as placeholders, incremental open-tail parsing and syntax highlighting, open-table
+    /// column settling, and chunked block memoisation—while disabling streaming motion
+    /// (`growth_card` clamping, diagram fade/glide transitions, animated open-table column
+    /// springs, implicit text reveal tracking, and streaming block enter/layout transitions).
+    /// Order-independent with [`Self::streaming`]; explicit [`Self::reveal`] and
+    /// [`Self::reveal_lines`] still apply if set.
+    ///
+    /// ```
+    /// # use rune_kit::{Kit, Markdown};
+    /// # let kit = Kit::neutral(true);
+    /// let _view = Markdown::new("Hello **world").streaming(true).streaming_motion(false).build(&kit);
+    /// ```
+    pub fn streaming_motion(mut self, on: bool) -> Self {
+        self.streaming_motion = on;
+        self
+    }
+
+    pub(in crate::markdown) fn has_streaming_motion(&self) -> bool {
+        self.streaming && self.streaming_motion
+    }
+
     /// Streaming word reveal in seconds (see [`rune::El::reveal`]); 0 shows words at once.
     pub fn reveal(mut self, word_fade: f32) -> Self {
         self.reveal = word_fade.max(0.0);

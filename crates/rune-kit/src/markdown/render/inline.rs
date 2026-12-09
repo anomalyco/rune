@@ -388,7 +388,7 @@ impl Renderer<'_> {
     pub(in crate::markdown) fn with_reveal(&self, e: El) -> El {
         let e = if self.reveal >= 0.0 {
             e.reveal(self.reveal)
-        } else if self.streaming {
+        } else if self.has_streaming_motion() {
             e.reveal(0.0)
         } else {
             return e;
