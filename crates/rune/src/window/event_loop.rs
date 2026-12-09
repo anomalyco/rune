@@ -360,6 +360,9 @@ fn run_configured(factory: Factory, args: Args, config: LaunchConfig) -> Result<
     // `event_loop` and disconnects `wl_display`) foreign-display handles are marked dead *before*
     // `windows` drops.
     #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
+    if let Some(ptr) = wayland_display_ptr {
+        crate::platform::wayland::popup::wire::register_display_thread(ptr);
+    }
     let dead_display_guard = DisplayCloseGuard::new(wayland_display_ptr, mark_wayland_display_dead);
     crate::marks::mark("loop.run");
     let result = event_loop.run_app(&mut windows);

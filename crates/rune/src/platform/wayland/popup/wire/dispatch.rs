@@ -1,6 +1,7 @@
 //! Wayland event-queue state and `Dispatch` implementations for `platform/wayland/popup/wire`.
 
 use std::collections::{HashMap, VecDeque};
+use std::rc::Rc;
 
 use wayland_client::globals::GlobalListContents;
 use wayland_client::protocol::wl_compositor::WlCompositor;
@@ -15,13 +16,14 @@ use wayland_protocols::xdg::shell::client::xdg_positioner::XdgPositioner;
 use wayland_protocols::xdg::shell::client::xdg_surface::{self, XdgSurface};
 use wayland_protocols::xdg::shell::client::xdg_wm_base::{self, XdgWmBase};
 
+use super::super::positioner::ParentGeometry;
 use crate::popup::PopupId;
 
 /// Linux evdev keycode for Escape (`KEY_ESC` in `linux/input-event-codes.h`).
 const EVDEV_KEY_ESC: u32 = 1;
 
 /// Upper bound on queued wire events per host instance to keep memory strictly bounded.
-const MAX_PENDING_EVENTS_PER_HOST: usize = 256;
+pub(super) const MAX_PENDING_EVENTS_PER_HOST: usize = 256;
 
 /// Unique key identifying a popup across multiple `PopupHost` instances on one `wl_display`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -53,7 +55,9 @@ pub(crate) enum WirePopupEvent {
     Configured {
         id: PopupId,
         serial: u32,
+        /// Content-local logical X relative to the immediate parent surface (CSD offset applied).
         x: i32,
+        /// Content-local logical Y relative to the immediate parent surface (CSD offset applied).
         y: i32,
         width: i32,
         height: i32,
@@ -90,6 +94,21 @@ pub(crate) enum WirePopupEvent {
     DisplayLost,
 }
 
+impl WirePopupEvent {
+    /// True for lower-priority/coalescable events that may be evicted before critical lifecycle
+    /// signals (`PopupDone`, `DisplayLost`, `SeatRemoved`, `EscapePressed`, `Repositioned`) when
+    /// a host's mailbox hits [`MAX_PENDING_EVENTS_PER_HOST`].
+    const fn is_evictable_first(self) -> bool {
+        matches!(
+            self,
+            Self::PreferredScale { .. }
+                | Self::PointerButton { .. }
+                | Self::KeyboardFocus { .. }
+                | Self::Configured { .. }
+        )
+    }
+}
+
 pub(super) struct SeatEntry {
     pub(super) seat: WlSeat,
     has_pointer: bool,
@@ -99,8 +118,13 @@ pub(super) struct SeatEntry {
 }
 
 pub(super) struct StagedConfigure {
+    pub(super) parent_popup: Option<PopupId>,
+    pub(super) parent_geometry: Option<ParentGeometry>,
     pub(super) requested_width: i32,
     pub(super) requested_height: i32,
+    pub(super) configured: bool,
+    pub(super) configured_width: i32,
+    pub(super) configured_height: i32,
     pub(super) x: i32,
     pub(super) y: i32,
     pub(super) width: i32,
@@ -123,6 +147,8 @@ pub(super) struct QueueState {
     keyboard_focus: HashMap<u32, WirePopupKey>,
     pub(super) events_by_host: HashMap<u64, VecDeque<WirePopupEvent>>,
     pub(super) active_hosts: HashMap<u64, usize>,
+    pub(super) wakers_by_host: HashMap<u64, Rc<dyn Fn()>>,
+    dirty_hosts: Vec<u64>,
     input_attached: bool,
     pub(super) needs_flush: bool,
     pub(super) tearing_down: bool,
@@ -138,18 +164,44 @@ impl QueueState {
             keyboard_focus: HashMap::new(),
             events_by_host: HashMap::new(),
             active_hosts: HashMap::new(),
+            wakers_by_host: HashMap::new(),
+            dirty_hosts: Vec::new(),
             input_attached: false,
             needs_flush: false,
             tearing_down: false,
         }
     }
 
-    fn push_event(&mut self, host_id: u64, event: WirePopupEvent) {
+    pub(super) fn push_event(&mut self, host_id: u64, event: WirePopupEvent) {
         let queue = self.events_by_host.entry(host_id).or_default();
         if queue.len() >= MAX_PENDING_EVENTS_PER_HOST {
-            let _ = queue.pop_front();
+            // Preserve critical lifecycle signals (PopupDone, DisplayLost, SeatRemoved,
+            // EscapePressed, Repositioned) ahead of coalescable traffic.
+            if let Some(idx) = queue.iter().position(|e| e.is_evictable_first()) {
+                let _ = queue.remove(idx);
+            } else if event.is_evictable_first() {
+                return;
+            } else {
+                let _ = queue.pop_front();
+            }
         }
         queue.push_back(event);
+        if !self.dirty_hosts.contains(&host_id) {
+            self.dirty_hosts.push(host_id);
+        }
+    }
+
+    /// Collects and clears wakers for hosts that received new events since the last drain.
+    /// Callers MUST invoke the returned wakers after releasing any `RefCell` borrow on the display
+    /// controller map.
+    pub(super) fn take_wakers_to_fire(&mut self) -> Vec<Rc<dyn Fn()>> {
+        let mut out = Vec::new();
+        for host_id in self.dirty_hosts.drain(..) {
+            if let Some(waker) = self.wakers_by_host.get(&host_id) {
+                out.push(Rc::clone(waker));
+            }
+        }
+        out
     }
 
     pub(super) fn broadcast_event(&mut self, event: WirePopupEvent) {
@@ -159,7 +211,13 @@ impl QueueState {
         }
     }
 
-    pub(super) fn bind_seat(&mut self, registry: &WlRegistry, qh: &QueueHandle<Self>, name: u32, version: u32) {
+    pub(super) fn bind_seat(
+        &mut self,
+        registry: &WlRegistry,
+        qh: &QueueHandle<Self>,
+        name: u32,
+        version: u32,
+    ) {
         if self.tearing_down || self.seats.contains_key(&name) {
             return;
         }
@@ -177,7 +235,12 @@ impl QueueState {
         self.needs_flush = true;
     }
 
-    pub(super) fn sync_seat_input(&mut self, conn: &Connection, qh: &QueueHandle<Self>, want_attached: bool) {
+    pub(super) fn sync_seat_input(
+        &mut self,
+        conn: &Connection,
+        qh: &QueueHandle<Self>,
+        want_attached: bool,
+    ) {
         self.input_attached = want_attached && !self.tearing_down;
         let backend = conn.backend();
         for (&seat_name, entry) in &mut self.seats {
@@ -375,8 +438,14 @@ impl Dispatch<XdgSurface, WirePopupKey> for QueueState {
                 } else {
                     staged.requested_height.max(1)
                 };
+                let (cx, cy) = staged
+                    .parent_geometry
+                    .map_or((staged.x, staged.y), |g| g.configure_to_content(staged.x, staged.y));
                 staged.has_popup_configure = false;
-                (staged.x, staged.y, w, h)
+                staged.configured = true;
+                staged.configured_width = w;
+                staged.configured_height = h;
+                (cx, cy, w, h)
             } else {
                 (0, 0, 1, 1)
             };
@@ -562,7 +631,11 @@ impl Dispatch<WlKeyboard, u32> for QueueState {
                     );
                 }
             }
-            wl_keyboard::Event::Key { key, state: WEnum::Value(wl_keyboard::KeyState::Pressed), .. } => {
+            wl_keyboard::Event::Key {
+                key,
+                state: WEnum::Value(wl_keyboard::KeyState::Pressed),
+                ..
+            } => {
                 if key == EVDEV_KEY_ESC
                     && let Some(&focused) = state.keyboard_focus.get(&seat)
                 {

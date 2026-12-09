@@ -1,13 +1,15 @@
 //! Per-parent-window [`PopupHost`] coordinating anchored popup chains on a single UI thread.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::fmt;
 use std::marker::PhantomData;
+use std::rc::Rc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::WindowHandle;
 
 mod backend;
+mod effects;
 #[cfg(test)]
 pub(crate) use backend::{BackendEvent, BackendOpenRequest, PopupBackend};
 #[cfg(not(test))]
@@ -19,18 +21,26 @@ use backend::UnsupportedBackend;
 use backend::WaylandBackend;
 
 use super::machine::{
-    PopupEffect, PopupEvent, PopupState, SerialTracker, SerialValidation, step,
+    PopupEffect, PopupEffects, PopupEvent, PopupState, SerialTracker, SerialValidation, step,
 };
 use super::placement::{PopupPlacement, sanitize_scale_factor};
 use super::types::{
-    MAX_POPUP_DEPTH, MAX_POPUPS_PER_HOST, PopupAnchorRect, PopupDismissReason,
-    PopupFallbackReason, PopupGrabPolicy, PopupHandle, PopupId, PopupInputKind,
+    MAX_NOTIFICATIONS_PER_HOST, MAX_POPUP_DEPTH, MAX_POPUPS_PER_HOST, PopupAnchorRect,
+    PopupDismissReason, PopupFallbackReason, PopupGrabPolicy, PopupHandle, PopupId, PopupInputKind,
     PopupNotification, PopupOutcome, PopupParent, PopupSerial, PopupSpec,
 };
 
 /// Monotonic id generator so multiple `PopupHost` instances on one `wl_display` never share event
 /// mailboxes.
 static NEXT_HOST_ID: AtomicU64 = AtomicU64::new(1);
+
+/// Explicit focus-restoration state bubbled up from dismissed child popups (no raw boolean flag).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum SubtreeFocus {
+    #[default]
+    None,
+    RestoreParentOnDismiss,
+}
 
 struct PopupEntry {
     state: PopupState,
@@ -40,14 +50,23 @@ struct PopupEntry {
     dismiss_on_escape: bool,
     dismiss_on_parent_deactivate: bool,
     return_focus_on_dismiss: bool,
-    held_focus_in_subtree: bool,
+    subtree_focus: SubtreeFocus,
+}
+
+fn is_notification_evictable_first(n: &PopupNotification) -> bool {
+    matches!(
+        n,
+        PopupNotification::PointerButtonOnPopup { .. }
+            | PopupNotification::KeyboardFocusChanged { .. }
+            | PopupNotification::Placed { .. }
+    )
 }
 
 /// UI-thread owner of out-of-window anchored popups for a single parent window.
 ///
 /// Enforces the single-dispatcher invariant (`!Send`, `!Sync`): every open, reposition, event drain,
 /// and dismissal runs synchronously on the main event-loop thread, keeping one source of focus,
-/// scale, and IME per parent window.
+/// scale, and IME per parent window. Raw OS surface handles never escape `PopupHost`.
 pub struct PopupHost {
     parent: Option<WindowHandle>,
     scale_factor: f32,
@@ -57,7 +76,7 @@ pub struct PopupHost {
     last_observed_wire_serial: Option<(u32, u32, PopupInputKind)>,
     entries: HashMap<PopupId, PopupEntry>,
     order: Vec<PopupId>,
-    notifications: Vec<PopupNotification>,
+    notifications: VecDeque<PopupNotification>,
     pending_parent_focus_restore: bool,
     backend: HostBackend,
     _not_send_sync: PhantomData<*const ()>,
@@ -90,7 +109,8 @@ impl PopupHost {
         Self::from_backend(backend)
     }
 
-    /// Creates a [`PopupHost`] bound to `parent` and attaches input-serial tracking where available.
+    /// Creates a [`PopupHost`] bound to `parent`. Serial capture stays lazy until a grabbing popup
+    /// queries a serial, so binding never performs a blocking compositor roundtrip.
     pub fn for_window(parent: WindowHandle) -> Self {
         let mut host = Self::new();
         host.bind_window(parent);
@@ -112,7 +132,7 @@ impl PopupHost {
             last_observed_wire_serial: None,
             entries: HashMap::new(),
             order: Vec::new(),
-            notifications: Vec::new(),
+            notifications: VecDeque::new(),
             pending_parent_focus_restore: false,
             backend,
             _not_send_sync: PhantomData,
@@ -120,22 +140,40 @@ impl PopupHost {
     }
 
     /// Binds (or rebinds) this host to a parent [`WindowHandle`], dismissing any popups belonging
-    /// to an earlier parent surface and invalidating stale input serials.
+    /// to an earlier parent surface and invalidating stale input serials without clearing the
+    /// last-observed wire serial baseline (preventing pre-bind serial resurrection).
     pub fn bind_window(&mut self, parent: WindowHandle) {
         if self.has_live_popups() {
             self.dismiss_all(PopupDismissReason::ParentClosed);
         }
         self.serials.invalidate_all();
-        self.last_observed_wire_serial = None;
         self.backend.as_mut().attach_parent(&parent);
+        // Snapshot any already-buffered serial on the new window as baseline without roundtripping.
+        if let Some(baseline) = self.backend.as_ref().peek_input_serial(Some(&parent)) {
+            self.last_observed_wire_serial = Some(baseline);
+        }
         self.parent = Some(parent);
+    }
+
+    /// Installs a custom UI-thread wake callback invoked whenever new backend popup events arrive
+    /// during `ControlFlow::Wait`. When unset, the bound [`WindowHandle`] wakes its app directly.
+    pub fn set_waker(&mut self, waker: impl Fn() + 'static) {
+        self.backend
+            .as_mut()
+            .set_waker(self.parent.as_ref(), Some(Rc::new(waker)));
+    }
+
+    /// Clears a custom wake callback, restoring the default bound-window wake hook.
+    pub fn clear_waker(&mut self) {
+        self.backend.as_mut().set_waker(self.parent.as_ref(), None);
     }
 
     /// Returns the bound parent [`WindowHandle`], if any.
     pub fn parent_window(&self) -> Option<&WindowHandle> { self.parent.as_ref() }
 
-    /// True when the bound parent window currently supports native anchored popups (Wayland
-    /// `xdg_popup` on Linux/BSD in Phase 1; `false` on macOS, Windows, X11, iOS, Android, and web).
+    /// True when the bound parent window can open a rendered native popup surface right now.
+    /// Returns `false` in Phase 1 until GPU popup surface attachment lands (and on non-Wayland
+    /// platforms until each OS backend lands).
     pub fn is_native_supported(&self) -> bool {
         self.backend.as_ref().is_supported(self.parent.as_ref())
     }
@@ -154,7 +192,7 @@ impl PopupHost {
         }
     }
 
-    /// Records a trigger input serial in the current parent focus generation and returns it.
+    /// Records a trigger **press/down** input serial in the current parent focus generation.
     pub fn record_input_serial(
         &mut self,
         seat: u32,
@@ -164,7 +202,7 @@ impl PopupHost {
         self.serials.record(seat, serial, kind)
     }
 
-    /// Returns the host's latest valid (non-stale, non-rejected) input serial.
+    /// Returns the host's latest valid (non-stale, non-rejected) press input serial.
     pub fn latest_serial(&mut self) -> Option<PopupSerial> {
         self.refresh_wire_serial();
         self.serials.latest()
@@ -189,6 +227,27 @@ impl PopupHost {
         }
     }
 
+    fn topmost_grabbed(&self) -> Option<PopupId> {
+        self.order.iter().copied().rev().find(|id| {
+            self.entries
+                .get(id)
+                .is_some_and(|e| e.state.is_open() && e.state.grab_attached())
+        })
+    }
+
+    fn push_notification(&mut self, note: PopupNotification) {
+        if self.notifications.len() >= MAX_NOTIFICATIONS_PER_HOST {
+            if let Some(idx) = self.notifications.iter().position(is_notification_evictable_first) {
+                let _ = self.notifications.remove(idx);
+            } else if is_notification_evictable_first(&note) {
+                return;
+            } else {
+                let _ = self.notifications.pop_front();
+            }
+        }
+        self.notifications.push_back(note);
+    }
+
     /// Opens an anchored popup described by `spec`, returning either [`PopupOutcome::Native`] or
     /// an explicit typed [`PopupOutcome::FallbackInWindow`].
     pub fn open(&mut self, spec: &PopupSpec) -> PopupOutcome {
@@ -202,7 +261,8 @@ impl PopupHost {
         let (parent_popup, depth, parent_grabbed) = match spec.get_parent() {
             PopupParent::RootWindow => (None, 0, true),
             PopupParent::Popup(parent_id) => {
-                let Some(entry) = self.entries.get(&parent_id).filter(|e| e.state.is_open()) else {
+                // Nested popups require a configured/mapped parent surface (never PendingConfigure).
+                let Some(entry) = self.entries.get(&parent_id).filter(|e| e.state.is_mapped()) else {
                     return PopupOutcome::FallbackInWindow(PopupFallbackReason::ParentPopupNotMapped);
                 };
                 let next_depth = entry.depth + 1;
@@ -213,7 +273,6 @@ impl PopupHost {
             }
         };
 
-        // Resolve grab policy & serial freshness before touching the platform backend.
         let (grab_serial, grab_pair) = match self.resolve_grab(spec, parent_grabbed) {
             Ok(resolved) => resolved,
             Err(reason) => return PopupOutcome::FallbackInWindow(reason),
@@ -238,7 +297,6 @@ impl PopupHost {
         };
 
         if spec.grab_policy() == PopupGrabPolicy::RequireGrab && !grab_attached {
-            // Backend did not have the requested seat bound anymore; clean up and fall back.
             self.backend.as_mut().destroy(id);
             return PopupOutcome::FallbackInWindow(PopupFallbackReason::StaleSerial);
         }
@@ -266,7 +324,7 @@ impl PopupHost {
                 dismiss_on_escape: spec.dismisses_on_escape(),
                 dismiss_on_parent_deactivate: spec.dismisses_on_parent_deactivate(),
                 return_focus_on_dismiss: spec.restores_parent_focus(),
-                held_focus_in_subtree: false,
+                subtree_focus: SubtreeFocus::None,
             },
         );
         self.order.push(id);
@@ -284,10 +342,15 @@ impl PopupHost {
         spec: &PopupSpec,
         parent_grabbed: bool,
     ) -> Result<(Option<PopupSerial>, Option<(u32, u32)>), PopupFallbackReason> {
+        let topmost = self.topmost_grabbed();
+        let stack_allows_grab = match topmost {
+            None => true,
+            Some(top) => spec.get_parent() == PopupParent::Popup(top),
+        };
         match spec.grab_policy() {
             PopupGrabPolicy::None => Ok((None, None)),
             PopupGrabPolicy::PreferGrab => {
-                if !parent_grabbed {
+                if !parent_grabbed || !stack_allows_grab {
                     return Ok((None, None));
                 }
                 let candidate = match spec.get_trigger_serial() {
@@ -300,6 +363,9 @@ impl PopupHost {
             PopupGrabPolicy::RequireGrab => {
                 if !parent_grabbed {
                     return Err(PopupFallbackReason::ParentNotGrabbed);
+                }
+                if !stack_allows_grab {
+                    return Err(PopupFallbackReason::GrabNotTopmost);
                 }
                 match spec.get_trigger_serial() {
                     Some(explicit) => match self.serials.validate(explicit) {
@@ -327,26 +393,29 @@ impl PopupHost {
         if !placement.is_valid() {
             return Err(PopupFallbackReason::InvalidPlacement);
         }
-        let Some(entry) = self.entries.get(&id) else {
+        let Some(entry) = self.entries.get(&id).filter(|e| e.state.is_mapped()) else {
             return Err(PopupFallbackReason::ParentPopupNotMapped);
         };
-        if !entry.state.is_mapped() {
-            return Err(PopupFallbackReason::ParentPopupNotMapped);
-        }
         let token = self.next_reposition_token;
         self.next_reposition_token = self.next_reposition_token.wrapping_add(1).max(1);
         let scale = entry.state.scale_factor().unwrap_or(self.scale_factor);
         let effects = self.step_state_only(id, PopupEvent::RepositionRequested { placement, token });
         for effect in effects {
-            if let PopupEffect::SendReposition { placement, token } = effect
-                && let Err(reason) = self.backend.as_mut().reposition(id, &placement, scale, token)
-            {
-                let _ = self.step_state_only(id, PopupEvent::RepositionRejected);
-                if reason == PopupFallbackReason::RepositionUnsupported {
-                    self.notifications
-                        .push(PopupNotification::RepositionUnsupported { id });
+            if let PopupEffect::SendReposition { placement, token } = effect {
+                let res = self.backend.as_mut().reposition(
+                    self.parent.as_ref(),
+                    id,
+                    &placement,
+                    scale,
+                    token,
+                );
+                if let Err(reason) = res {
+                    let _ = self.step_state_only(id, PopupEvent::RepositionRejected);
+                    if reason == PopupFallbackReason::RepositionUnsupported {
+                        self.push_notification(PopupNotification::RepositionUnsupported { id });
+                    }
+                    return Err(reason);
                 }
-                return Err(reason);
             }
         }
         Ok(token)
@@ -354,10 +423,7 @@ impl PopupHost {
 
     /// Dismisses `id` and every nested descendant popup in strict topmost-first destruction order.
     pub fn dismiss(&mut self, id: PopupId, reason: PopupDismissReason) {
-        let Some(entry) = self.entries.get(&id) else {
-            return;
-        };
-        if !entry.state.is_open() {
+        if !self.entries.get(&id).is_some_and(|e| e.state.is_open()) {
             return;
         }
         let live_children = self.direct_live_children(id).len();
@@ -366,8 +432,7 @@ impl PopupHost {
 
     /// Dismisses all nested descendants of `ancestor` topmost-first while keeping `ancestor` open.
     pub fn dismiss_descendants(&mut self, ancestor: PopupId, reason: PopupDismissReason) {
-        let children = self.direct_live_children_reverse(ancestor);
-        for child in children {
+        for child in self.direct_live_children_reverse(ancestor) {
             self.dismiss(child, reason);
         }
     }
@@ -404,21 +469,20 @@ impl PopupHost {
         }
     }
 
-    /// Handles a pointer button press at parent-surface logical coordinates `(x, y)`.
+    /// Handles a pointer button press at root parent-window content-local coordinates `(x, y)`.
     ///
-    /// If the click lands inside an open ancestor popup, only its nested descendants are dismissed
-    /// so clicking back into a parent menu keeps that parent menu open.
+    /// Nested popup rectangles are accumulated across their ancestor popup chain so parent-relative
+    /// `xdg_popup.configure` offsets hit-test accurately. Clicking inside an open ancestor popup
+    /// dismisses only its nested descendants.
     pub fn handle_parent_pointer_press(&mut self, x: f32, y: f32) {
-        let hit = self.order.iter().copied().rev().find(|id| {
-            self.entries
-                .get(id)
-                .and_then(|e| e.state.rect())
-                .is_some_and(|rect| rect.contains(x, y))
-        });
+        let hit = self
+            .order
+            .iter()
+            .copied()
+            .rev()
+            .find(|&id| self.root_relative_rect(id).is_some_and(|r| r.contains(x, y)));
         match hit {
-            Some(ancestor) => {
-                self.dismiss_descendants(ancestor, PopupDismissReason::OutsideClick);
-            }
+            Some(ancestor) => self.dismiss_descendants(ancestor, PopupDismissReason::OutsideClick),
             None => self.handle_outside_click(),
         }
     }
@@ -441,43 +505,36 @@ impl PopupHost {
 
     /// Notifies the host that its parent window gained or lost OS focus.
     ///
-    /// Guards against false deactivation on Wayland when the compositor moves `wl_keyboard` focus
-    /// from the parent toplevel onto one of this host's own live `xdg_popup` surfaces.
+    /// Drains already-read backend events first (non-blocking) so a queued `wl_keyboard.enter` on
+    /// our own popup prevents a false `ParentDeactivated` dismissal. Inspects all open popups
+    /// (including nested children even when their root opted out of deactivation dismissal).
     pub fn handle_parent_focus_changed(&mut self, focused: bool) {
         if focused {
             self.pending_parent_focus_restore = false;
             return;
         }
-        // Drain already-read backend events first (non-blocking) so a queued `wl_keyboard.enter`
-        // on our own popup surface prevents a false `ParentDeactivated` dismissal.
         self.drain_backend_events();
         if self.owns_keyboard_focus() {
             return;
         }
         self.serials.invalidate_all();
-        let roots: Vec<PopupId> = self
-            .order
-            .iter()
-            .copied()
-            .rev()
-            .filter(|id| {
-                self.entries.get(id).is_some_and(|e| {
-                    e.parent == PopupParent::RootWindow
-                        && e.state.is_open()
-                        && e.dismiss_on_parent_deactivate
-                })
-            })
-            .collect();
-        for root in roots {
-            self.dismiss(root, PopupDismissReason::ParentDeactivated);
+        let ids: Vec<PopupId> = self.order.iter().copied().rev().collect();
+        for id in ids {
+            if self
+                .entries
+                .get(&id)
+                .is_some_and(|e| e.state.is_open() && e.dismiss_on_parent_deactivate)
+            {
+                self.dismiss(id, PopupDismissReason::ParentDeactivated);
+            }
         }
     }
 
-    /// Notifies the host that its parent window closed or was hidden; invalidates all serials and
+    /// Notifies the host that its parent window closed or was hidden; invalidates all serials
+    /// (preserving `last_observed_wire_serial` so pre-close serials cannot resurrect) and
     /// dismisses every popup without requesting focus return to the closed parent.
     pub fn handle_parent_closed(&mut self) {
         self.serials.invalidate_all();
-        self.last_observed_wire_serial = None;
         self.pending_parent_focus_restore = false;
         self.dismiss_all(PopupDismissReason::ParentClosed);
     }
@@ -486,7 +543,7 @@ impl PopupHost {
     /// runs resulting protocol effects, and returns all accumulated [`PopupNotification`]s.
     pub fn poll_events(&mut self) -> Vec<PopupNotification> {
         self.drain_backend_events();
-        std::mem::take(&mut self.notifications)
+        self.notifications.drain(..).collect()
     }
 
     fn drain_backend_events(&mut self) {
@@ -512,8 +569,10 @@ impl PopupHost {
                 BackendEvent::KeyboardFocus { id, focused } => {
                     if self.entries.contains_key(&id) {
                         self.step_popup(id, PopupEvent::KeyboardFocusChanged { focused });
-                        self.notifications
-                            .push(PopupNotification::KeyboardFocusChanged { id, focused });
+                        self.push_notification(PopupNotification::KeyboardFocusChanged {
+                            id,
+                            focused,
+                        });
                     }
                 }
                 BackendEvent::EscapePressed { id } => {
@@ -526,10 +585,11 @@ impl PopupHost {
                     }
                 }
                 BackendEvent::PointerButton { id, seat, serial, pressed, x, y } => {
-                    // Clicking on a parent popup refreshes the host's input serial (enabling
-                    // nested grabbing submenus) and dismisses deeper submenus if requested.
-                    let _ = self.serials.record(seat, serial, PopupInputKind::Pointer);
-                    self.notifications.push(PopupNotification::PointerButtonOnPopup {
+                    // Only press serials are valid for `xdg_popup.grab` (releases are rejected).
+                    if pressed {
+                        let _ = self.serials.record(seat, serial, PopupInputKind::Pointer);
+                    }
+                    self.push_notification(PopupNotification::PointerButtonOnPopup {
                         id,
                         seat,
                         serial,
@@ -549,15 +609,42 @@ impl PopupHost {
         }
     }
 
-    /// Returns and clears any buffered notifications without draining the platform socket queue.
-    pub fn take_notifications(&mut self) -> Vec<PopupNotification> { std::mem::take(&mut self.notifications) }
+    /// Returns and clears buffered notifications without draining the platform queue.
+    pub fn take_notifications(&mut self) -> Vec<PopupNotification> {
+        self.notifications.drain(..).collect()
+    }
 
-    /// Inspects the current [`PopupState`] of `id` (returns `None` after cleanup of dismissed ids).
+    /// Inspects the current [`PopupState`] of `id` (returns `None` once dismissed and cleaned up).
     pub fn state(&self, id: PopupId) -> Option<&PopupState> { self.entries.get(&id).map(|e| &e.state) }
 
-    /// Latest configured rectangle in parent-surface logical points for `id`.
+    /// Latest configured rectangle in immediate-parent content-local logical points for `id`.
     pub fn configured_rect(&self, id: PopupId) -> Option<PopupAnchorRect> {
         self.entries.get(&id).and_then(|e| e.state.rect())
+    }
+
+    /// Latest configured rectangle translated into root parent-window content-local logical points
+    /// by accumulating ancestor popup `(x, y)` configure offsets.
+    pub fn root_relative_rect(&self, id: PopupId) -> Option<PopupAnchorRect> {
+        let leaf = self.entries.get(&id)?;
+        let leaf_rect = leaf.state.rect()?;
+        let mut ox = leaf_rect.x();
+        let mut oy = leaf_rect.y();
+        let mut cursor = leaf.parent;
+        for _ in 0..=MAX_POPUP_DEPTH {
+            match cursor {
+                PopupParent::RootWindow => {
+                    return Some(PopupAnchorRect::new(ox, oy, leaf_rect.width(), leaf_rect.height()));
+                }
+                PopupParent::Popup(parent_id) => {
+                    let parent = self.entries.get(&parent_id)?;
+                    let prect = parent.state.rect()?;
+                    ox += prect.x();
+                    oy += prect.y();
+                    cursor = parent.parent;
+                }
+            }
+        }
+        None
     }
 
     /// Open popup ids in creation order (roots first, topmost child last).
@@ -578,11 +665,9 @@ impl PopupHost {
 
     /// True when at least one popup surface managed by this host currently holds keyboard focus.
     pub fn owns_keyboard_focus(&self) -> bool {
-        self.order.iter().any(|id| {
-            self.entries
-                .get(id)
-                .is_some_and(|e| e.state.holds_keyboard_focus())
-        })
+        self.order
+            .iter()
+            .any(|id| self.entries.get(id).is_some_and(|e| e.state.holds_keyboard_focus()))
     }
 
     /// True when at least one popup is still open or dismissing.
@@ -592,26 +677,6 @@ impl PopupHost {
     /// parent window.
     pub fn take_parent_focus_restore(&mut self) -> bool {
         std::mem::replace(&mut self.pending_parent_focus_restore, false)
-    }
-
-    /// Scoped borrow of the native Wayland `RawWindowHandle` for an open popup's `wl_surface`.
-    ///
-    /// The handle's lifetime never escapes `f`, preventing callers from holding dangling pointers
-    /// across popup dismissal or host teardown.
-    #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
-    pub fn with_raw_surface_handle<R>(
-        &self,
-        id: PopupId,
-        f: impl FnOnce(crate::raw_window_handle::RawWindowHandle) -> R,
-    ) -> Option<R> {
-        if !self.entries.get(&id).is_some_and(|e| e.state.is_open()) {
-            return None;
-        }
-        match &self.backend {
-            HostBackend::Wayland(wl) => wl.with_raw_surface(id, f),
-            #[cfg(test)]
-            HostBackend::Mock(_) => None,
-        }
     }
 
     fn direct_live_children(&self, parent_id: PopupId) -> Vec<PopupId> {
@@ -632,9 +697,9 @@ impl PopupHost {
         children
     }
 
-    fn step_state_only(&mut self, id: PopupId, event: PopupEvent) -> super::machine::PopupEffects {
+    fn step_state_only(&mut self, id: PopupId, event: PopupEvent) -> PopupEffects {
         let Some(entry) = self.entries.get_mut(&id) else {
-            return super::machine::PopupEffects::none();
+            return PopupEffects::none();
         };
         step(&mut entry.state, event)
     }
@@ -644,136 +709,11 @@ impl PopupHost {
         self.apply_effects(id, effects);
     }
 
-    fn apply_effects(&mut self, id: PopupId, effects: super::machine::PopupEffects) {
-        let mut pending_ack: Option<u32> = None;
-        let mut pending_geom: Option<(f32, f32)> = None;
-
-        for effect in effects {
-            match effect {
-                PopupEffect::AckConfigure { serial } => {
-                    pending_ack = Some(serial);
-                }
-                PopupEffect::CommitWindowGeometry { width, height } => {
-                    pending_geom = Some((width, height));
-                }
-                PopupEffect::SendReposition { placement, token } => {
-                    let scale = self
-                        .entries
-                        .get(&id)
-                        .and_then(|e| e.state.scale_factor())
-                        .unwrap_or(self.scale_factor);
-                    if let Err(reason) = self.backend.as_mut().reposition(id, &placement, scale, token) {
-                        let _ = self.step_state_only(id, PopupEvent::RepositionRejected);
-                        if reason == PopupFallbackReason::RepositionUnsupported {
-                            self.notifications
-                                .push(PopupNotification::RepositionUnsupported { id });
-                        }
-                    }
-                }
-                PopupEffect::UpdateBufferScale { scale_factor } => {
-                    self.backend.as_mut().set_buffer_scale(id, scale_factor);
-                }
-                PopupEffect::CascadeDismissChildren { reason } => {
-                    // Destroy deepest / most-recently-created children first (topmost-first rule).
-                    let children = self.direct_live_children_reverse(id);
-                    for child in children {
-                        if self.entries.get(&child).is_some_and(|e| e.state.is_open()) {
-                            let child_kids = self.direct_live_children(child).len();
-                            self.step_popup(
-                                child,
-                                PopupEvent::DismissRequested { reason, live_children: child_kids },
-                            );
-                        }
-                    }
-                }
-                PopupEffect::DestroyNativePopup => {
-                    self.backend.as_mut().destroy(id);
-                    let parent_and_focus = self.entries.get(&id).map(|e| {
-                        let child_wanted_focus = match e.state {
-                            PopupState::Dismissing { restore_parent_focus, .. } => {
-                                restore_parent_focus || e.held_focus_in_subtree
-                            }
-                            _ => e.held_focus_in_subtree,
-                        };
-                        (e.parent, child_wanted_focus)
-                    });
-                    let finish_effects = self.step_state_only(id, PopupEvent::NativeDestroyed);
-                    self.order.retain(|live| *live != id);
-                    let entry_info = self.entries.remove(&id);
-                    let mut restored = false;
-                    for done_effect in finish_effects {
-                        match done_effect {
-                            PopupEffect::NotifyDismissed { reason } => {
-                                self.notifications
-                                    .push(PopupNotification::Dismissed { id, reason });
-                            }
-                            PopupEffect::RestoreParentKeyboardFocus => {
-                                restored = true;
-                            }
-                            _ => {}
-                        }
-                    }
-                    // If a nested child held keyboard focus under an ungrabbed root popup, bubble
-                    // that focus restoration intent up to the dismissing root popup.
-                    if let Some((PopupParent::Popup(parent_id), true)) = parent_and_focus
-                        && let Some(parent_entry) = self.entries.get_mut(&parent_id)
-                        && parent_entry.return_focus_on_dismiss
-                    {
-                        parent_entry.held_focus_in_subtree = true;
-                    }
-                    if !restored
-                        && let Some(entry) = entry_info
-                        && entry.parent == PopupParent::RootWindow
-                        && entry.held_focus_in_subtree
-                        && entry.return_focus_on_dismiss
-                        && matches!(
-                            entry.state,
-                            PopupState::Dismissed { reason } if reason.should_restore_parent_focus()
-                        )
-                    {
-                        restored = true;
-                    }
-                    if restored && !self.owns_keyboard_focus() {
-                        self.pending_parent_focus_restore = true;
-                        self.notifications.push(PopupNotification::RestoreParentFocus);
-                    }
-                    if let Some((PopupParent::Popup(parent_id), _)) = parent_and_focus {
-                        self.step_popup(parent_id, PopupEvent::ChildDismissed);
-                    }
-                }
-                PopupEffect::NotifyPlaced { rect, scale_factor, configure_serial } => {
-                    self.notifications.push(PopupNotification::Placed { id, rect, scale_factor, configure_serial });
-                }
-                PopupEffect::NotifyRepositioned { token, rect, scale_factor, configure_serial } => {
-                    self.notifications.push(PopupNotification::Repositioned { id, token, rect, scale_factor, configure_serial });
-                }
-                PopupEffect::NotifyDismissed { reason } => {
-                    self.notifications.push(PopupNotification::Dismissed { id, reason });
-                }
-                PopupEffect::InvalidateSerial { serial } => {
-                    self.serials.reject(serial);
-                    self.notifications.push(PopupNotification::SerialInvalidated { serial });
-                }
-                PopupEffect::RestoreParentKeyboardFocus => {
-                    if !self.owns_keyboard_focus() {
-                        self.pending_parent_focus_restore = true;
-                        self.notifications.push(PopupNotification::RestoreParentFocus);
-                    }
-                }
-            }
-        }
-
-        if let Some(serial) = pending_ack {
-            let (w, h) = pending_geom.unwrap_or((1.0, 1.0));
-            self.backend.as_mut().ack_configure(id, serial, w, h);
-        }
-    }
 }
 
 impl Drop for PopupHost {
     fn drop(&mut self) {
         self.dismiss_all(PopupDismissReason::HostShutdown);
-        // Safety net in case any entry remained in `Dismissing` during drop.
         for id in self.order.drain(..).rev() {
             self.backend.as_mut().destroy(id);
         }

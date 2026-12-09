@@ -19,6 +19,25 @@ const MAX_REJECTED_SERIALS: usize = 16;
 /// Alias for effects returned by [`step`].
 pub type PopupEffects = Effects<PopupEffect>;
 
+/// Sub-phase of [`PopupState::Repositioning`] (replaces a boolean ack flag).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum RepositionPhase {
+    /// Waiting for `xdg_popup.repositioned(token)` matching the latest request token.
+    AwaitingToken,
+    /// Received matching `xdg_popup.repositioned(token)`; waiting for its paired `configure`.
+    TokenAcked,
+}
+
+/// Sub-phase of [`PopupState::Dismissing`] (makes destroying a parent with live children
+/// unrepresentable).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum DismissPhase {
+    /// Waiting for `remaining` (`>= 1`) direct child popups to finish destroying first.
+    AwaitingChildren { remaining: usize },
+    /// All child popups have destroyed and `DestroyNativePopup` has been emitted for this popup.
+    DestroyingNative,
+}
+
 /// Explicit lifecycle state of a single anchored popup.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub enum PopupState {
@@ -58,16 +77,15 @@ pub enum PopupState {
         grab_attached: bool,
         return_focus_on_dismiss: bool,
         keyboard_focus_held: bool,
-        repositioned_acked: bool,
+        phase: RepositionPhase,
     },
     /// Dismissal started. On Wayland, a parent popup MUST wait for all descendant popups
-    /// (`awaiting_children`) to be destroyed before destroying itself (`not_the_topmost_popup`).
+    /// to be destroyed before destroying itself (`not_the_topmost_popup`).
     Dismissing {
         parent: PopupParent,
         reason: PopupDismissReason,
         restore_parent_focus: bool,
-        awaiting_children: usize,
-        native_destroy_sent: bool,
+        phase: DismissPhase,
     },
     /// Terminal state after native destruction completed.
     Dismissed {
@@ -349,11 +367,11 @@ pub fn step(state: &mut PopupState, event: PopupEvent) -> PopupEffects {
                     grab_attached,
                     return_focus_on_dismiss,
                     keyboard_focus_held,
-                    repositioned_acked,
+                    phase,
                     ..
                 } => {
                     let scale = scale_factor.map_or(cur_scale, sanitize_scale_factor);
-                    if repositioned_acked {
+                    if phase == RepositionPhase::TokenAcked {
                         *state = PopupState::Mapped {
                             parent,
                             rect: sanitized_rect,
@@ -436,7 +454,7 @@ pub fn step(state: &mut PopupState, event: PopupEvent) -> PopupEffects {
                         grab_attached,
                         return_focus_on_dismiss,
                         keyboard_focus_held,
-                        repositioned_acked: false,
+                        phase: RepositionPhase::AwaitingToken,
                     };
                     Effects::one(PopupEffect::SendReposition { placement, token })
                 }
@@ -461,7 +479,7 @@ pub fn step(state: &mut PopupState, event: PopupEvent) -> PopupEffects {
                         grab_attached,
                         return_focus_on_dismiss,
                         keyboard_focus_held,
-                        repositioned_acked: false,
+                        phase: RepositionPhase::AwaitingToken,
                     };
                     Effects::one(PopupEffect::SendReposition { placement, token })
                 }
@@ -473,14 +491,10 @@ pub fn step(state: &mut PopupState, event: PopupEvent) -> PopupEffects {
         }
 
         PopupEvent::Repositioned { token } => {
-            if let PopupState::Repositioning {
-                token: expected,
-                repositioned_acked,
-                ..
-            } = state
+            if let PopupState::Repositioning { token: expected, phase, .. } = state
                 && *expected == token
             {
-                *repositioned_acked = true;
+                *phase = RepositionPhase::TokenAcked;
             }
             Effects::none()
         }
@@ -565,17 +579,15 @@ pub fn step(state: &mut PopupState, event: PopupEvent) -> PopupEffects {
         },
 
         PopupEvent::ChildDismissed => {
-            if let PopupState::Dismissing {
-                awaiting_children,
-                native_destroy_sent,
-                ..
-            } = state
+            if let PopupState::Dismissing { phase, .. } = state
+                && let DismissPhase::AwaitingChildren { remaining } = *phase
             {
-                *awaiting_children = awaiting_children.saturating_sub(1);
-                if *awaiting_children == 0 && !*native_destroy_sent {
-                    *native_destroy_sent = true;
+                let next = remaining.saturating_sub(1);
+                if next == 0 {
+                    *phase = DismissPhase::DestroyingNative;
                     return Effects::one(PopupEffect::DestroyNativePopup);
                 }
+                *phase = DismissPhase::AwaitingChildren { remaining: next };
             }
             Effects::none()
         }
@@ -585,8 +597,7 @@ pub fn step(state: &mut PopupState, event: PopupEvent) -> PopupEffects {
                 parent,
                 reason,
                 restore_parent_focus,
-                awaiting_children: 0,
-                ..
+                phase: DismissPhase::DestroyingNative,
             } = *state
             else {
                 return Effects::none();
@@ -639,13 +650,16 @@ fn begin_dismiss(
 
     let restore_parent_focus =
         return_focus && (held_focus || grab_attached) && reason.should_restore_parent_focus();
-    let native_destroy_sent = live_children == 0;
+    let phase = if live_children > 0 {
+        DismissPhase::AwaitingChildren { remaining: live_children }
+    } else {
+        DismissPhase::DestroyingNative
+    };
     *state = PopupState::Dismissing {
         parent,
         reason,
         restore_parent_focus,
-        awaiting_children: live_children,
-        native_destroy_sent,
+        phase,
     };
 
     let mut effects = Effects::none();

@@ -11,6 +11,9 @@ pub const MAX_POPUP_DEPTH: usize = 16;
 /// Maximum number of live popups tracked simultaneously by a single [`PopupHost`](super::PopupHost).
 pub const MAX_POPUPS_PER_HOST: usize = 32;
 
+/// Maximum buffered [`PopupNotification`] entries held by a single [`PopupHost`](super::PopupHost).
+pub const MAX_NOTIFICATIONS_PER_HOST: usize = 256;
+
 /// Unique opaque identifier for a popup opened through a [`PopupHost`](super::PopupHost).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct PopupId(u64);
@@ -64,37 +67,21 @@ impl PopupAnchorRect {
         [self.x, self.y, self.width, self.height]
     }
 
-    pub const fn x(self) -> f32 {
-        self.x
-    }
+    pub const fn x(self) -> f32 { self.x }
 
-    pub const fn y(self) -> f32 {
-        self.y
-    }
+    pub const fn y(self) -> f32 { self.y }
 
-    pub const fn width(self) -> f32 {
-        self.width
-    }
+    pub const fn width(self) -> f32 { self.width }
 
-    pub const fn height(self) -> f32 {
-        self.height
-    }
+    pub const fn height(self) -> f32 { self.height }
 
-    pub fn right(self) -> f32 {
-        self.x + self.width
-    }
+    pub fn right(self) -> f32 { self.x + self.width }
 
-    pub fn bottom(self) -> f32 {
-        self.y + self.height
-    }
+    pub fn bottom(self) -> f32 { self.y + self.height }
 
-    pub fn center_x(self) -> f32 {
-        self.x + self.width * 0.5
-    }
+    pub fn center_x(self) -> f32 { self.x + self.width * 0.5 }
 
-    pub fn center_y(self) -> f32 {
-        self.y + self.height * 0.5
-    }
+    pub fn center_y(self) -> f32 { self.y + self.height * 0.5 }
 
     /// True when all coordinates are finite and neither `width` nor `height` is negative.
     pub fn is_valid(self) -> bool {
@@ -591,6 +578,14 @@ pub enum PopupFallbackReason {
     PopupLimitExceeded,
     /// The compositor's `xdg_wm_base` is older than version 3 and lacks `xdg_popup.reposition`.
     RepositionUnsupported,
+    /// A live Wayland backend exists, but Phase 1 has not yet attached a GPU popup surface
+    /// renderer; Rune refuses to map an invisible unbuffered popup or hold an invisible seat grab.
+    NoSurfaceRenderer,
+    /// Opening a grabbing popup would violate Wayland's single display-wide topmost grab stack
+    /// (`xdg_wm_base::error::not_the_topmost_popup`); dismiss down to the target parent first.
+    GrabNotTopmost,
+    /// Called from a thread other than the UI thread owning the native display connection.
+    OffUiThread,
     /// The native display connection failed or rejected creating the popup surface.
     BackendError,
 }
@@ -610,6 +605,9 @@ impl fmt::Display for PopupFallbackReason {
             Self::NestingLimitExceeded => "popup nesting depth limit exceeded",
             Self::PopupLimitExceeded => "maximum live popup count for this host exceeded",
             Self::RepositionUnsupported => "compositor does not support xdg_popup.reposition (xdg_shell v3+)",
+            Self::NoSurfaceRenderer => "native popup GPU surface renderer is not yet attached",
+            Self::GrabNotTopmost => "another grabbing popup is topmost on this display",
+            Self::OffUiThread => "native popup operation called off the UI display thread",
             Self::BackendError => "native popup backend failed or lost its display connection",
         };
         f.write_str(msg)
@@ -719,13 +717,9 @@ impl PopupHandle {
         Self { id, parent, grab_attached, scale_factor }
     }
 
-    pub const fn id(&self) -> PopupId {
-        self.id
-    }
+    pub const fn id(&self) -> PopupId { self.id }
 
-    pub const fn parent(&self) -> PopupParent {
-        self.parent
-    }
+    pub const fn parent(&self) -> PopupParent { self.parent }
 
     /// True when an explicit seat grab (`xdg_popup.grab`) was attached before initial commit.
     pub const fn grab_attached(&self) -> bool {

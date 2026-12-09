@@ -60,6 +60,7 @@ struct SeatSerials {
     keyboard_focus: Option<SurfaceId>,
     pointer_press: Option<PressEntry>,
     last_touch_press: Option<PressEntry>,
+    keyboard_press: Option<PressEntry>,
     /// Latest input serial of any kind (pointer press/release, keyboard press/release, touch down).
     last_input: Option<InputEntry>,
 }
@@ -137,6 +138,37 @@ impl SerialState {
             }
         }
         exact.or(fallback).map(|(_, cap)| cap)
+    }
+
+    /// Returns the most recent press/down serial (pointer button press, touch-down, or keyboard
+    /// key press) strictly matching `surface`, for `xdg_popup.grab` (never button/key releases
+    /// and never serials from another surface).
+    #[cfg_attr(not(any(test, all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))), allow(dead_code))]
+    pub(crate) fn latest_popup_grab_for_surface(&self, surface: SurfaceId) -> Option<CapturedSerial> {
+        let mut best: Option<(u64, CapturedSerial)> = None;
+        let consider = |slot: &mut Option<(u64, CapturedSerial)>, order: u64, cap: CapturedSerial| {
+            if slot.is_none_or(|(b, _)| order > b) {
+                *slot = Some((order, cap));
+            }
+        };
+        for (&seat, info) in &self.seats {
+            if let Some(p) = info.pointer_press
+                && p.surface == Some(surface)
+            {
+                consider(&mut best, p.order, CapturedSerial { seat, serial: p.serial, kind: InputKind::Pointer });
+            }
+            if let Some(t) = info.last_touch_press
+                && t.surface == Some(surface)
+            {
+                consider(&mut best, t.order, CapturedSerial { seat, serial: t.serial, kind: InputKind::Touch });
+            }
+            if let Some(k) = info.keyboard_press
+                && k.surface == Some(surface)
+            {
+                consider(&mut best, k.order, CapturedSerial { seat, serial: k.serial, kind: InputKind::Keyboard });
+            }
+        }
+        best.map(|(_, cap)| cap)
     }
 
     /// Returns the most recent input serial across all seats (pointer press/release, keyboard
@@ -240,6 +272,7 @@ pub(crate) fn step(state: &mut SerialState, event: SerialEvent) -> Vec<SerialEff
             } else if !keyboard && info.has_keyboard {
                 info.has_keyboard = false;
                 info.keyboard_focus = None;
+                info.keyboard_press = None;
                 if info.last_input.is_some_and(|e| e.kind == InputKind::Keyboard) {
                     info.last_input = None;
                 }
@@ -303,6 +336,9 @@ pub(crate) fn step(state: &mut SerialState, event: SerialEvent) -> Vec<SerialEff
                 if info.keyboard_focus == Some(surface) {
                     info.keyboard_focus = None;
                 }
+                if info.keyboard_press.is_some_and(|k| k.surface == Some(surface) || k.surface.is_none()) {
+                    info.keyboard_press = None;
+                }
                 if info.last_input.is_some_and(|e| {
                     e.kind == InputKind::Keyboard && (e.surface == Some(surface) || e.surface.is_none())
                 }) {
@@ -310,7 +346,7 @@ pub(crate) fn step(state: &mut SerialState, event: SerialEvent) -> Vec<SerialEff
                 }
             }
         }
-        SerialEvent::KeyboardKey { seat, serial, pressed: _ } => {
+        SerialEvent::KeyboardKey { seat, serial, pressed } => {
             let order = state.bump_order();
             let info = state.seats.entry(seat).or_default();
             info.last_input = Some(InputEntry {
@@ -319,11 +355,21 @@ pub(crate) fn step(state: &mut SerialState, event: SerialEvent) -> Vec<SerialEff
                 kind: InputKind::Keyboard,
                 order,
             });
+            if pressed {
+                info.keyboard_press = Some(PressEntry {
+                    surface: info.keyboard_focus,
+                    serial,
+                    order,
+                });
+            }
         }
         SerialEvent::WindowFocusLost { surface } => {
             for info in state.seats.values_mut() {
                 if info.keyboard_focus == Some(surface) {
                     info.keyboard_focus = None;
+                }
+                if info.keyboard_press.is_some_and(|k| k.surface == Some(surface) || k.surface.is_none()) {
+                    info.keyboard_press = None;
                 }
                 if info.last_input.is_some_and(|e| {
                     e.kind == InputKind::Keyboard && (e.surface == Some(surface) || e.surface.is_none())
@@ -345,6 +391,9 @@ pub(crate) fn step(state: &mut SerialState, event: SerialEvent) -> Vec<SerialEff
                 }
                 if info.last_touch_press.is_some_and(|t| t.surface == Some(surface)) {
                     info.last_touch_press = None;
+                }
+                if info.keyboard_press.is_some_and(|k| k.surface == Some(surface)) {
+                    info.keyboard_press = None;
                 }
                 if info.last_input.is_some_and(|e| e.surface == Some(surface)) {
                     info.last_input = None;

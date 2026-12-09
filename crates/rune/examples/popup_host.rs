@@ -1,15 +1,15 @@
 //! Opt-in demo for `rune::popup::PopupHost` (out-of-window anchored popups, #1369 Phase 1).
 //!
-//! On Wayland, binds `PopupHost` to the app's `WindowHandle` and opens an `xdg_popup` (plus an
-//! optional nested child `xdg_popup`) anchored below the trigger button. On macOS, Windows, X11,
-//! and other targets without a Phase 1 native backend, `PopupHost::open` returns an explicit
-//! `PopupOutcome::FallbackInWindow(reason)` and the view renders the popup clipped inside the
-//! window using `PopupPlacement::resolve_in_bounds`.
+//! Demonstrates binding `PopupHost` to a `WindowHandle`, registering a UI-thread wake callback,
+//! draining `PopupHost::poll_events()` from `AppSpec::poll`, forwarding parent focus and close
+//! transitions, and degrading cleanly to `PopupPlacement::resolve_in_bounds` whenever
+//! `PopupHost::open` returns `PopupOutcome::FallbackInWindow(reason)` (all platforms in Phase 1,
+//! including Wayland `NoSurfaceRenderer` until Phase 1b attaches a GPU popup surface).
 
 use rune::*;
 
-const WINDOW_W: f32 = 420.0;
-const WINDOW_H: f32 = 260.0;
+const WINDOW_W: f32 = 460.0;
+const WINDOW_H: f32 = 280.0;
 
 struct State {
     host: PopupHost,
@@ -18,6 +18,7 @@ struct State {
     in_window_fallback: Option<PopupAnchorRect>,
     flipped: bool,
     status: String,
+    focus_restores: u32,
 }
 
 impl Default for State {
@@ -29,13 +30,14 @@ impl Default for State {
             in_window_fallback: None,
             flipped: false,
             status: "Closed".into(),
+            focus_restores: 0,
         }
     }
 }
 
 impl State {
     fn current_placement(&self) -> PopupPlacement {
-        let anchor = PopupAnchorRect::new(24.0, 56.0, 160.0, 32.0);
+        let anchor = PopupAnchorRect::new(24.0, 64.0, 160.0, 32.0);
         if self.flipped {
             PopupPlacement::above(anchor, (200.0, 110.0), 6.0)
                 .parent_size(WINDOW_W, WINDOW_H)
@@ -118,6 +120,62 @@ impl State {
     }
 }
 
+fn poll_state(s: &mut State, _: f64, _: &mut Tx) -> bool {
+    let notes = s.host.poll_events();
+    if notes.is_empty() {
+        return false;
+    }
+    let mut changed = false;
+    for note in notes {
+        match note {
+            PopupNotification::Placed { id, rect, scale_factor, .. } => {
+                s.status = format!(
+                    "Placed {id} at ({:.0}, {:.0}) {:.0}x{:.0} @{scale_factor:.2}x",
+                    rect.x(),
+                    rect.y(),
+                    rect.width(),
+                    rect.height(),
+                );
+                changed = true;
+            }
+            PopupNotification::Repositioned { id, token, rect, .. } => {
+                s.status = format!(
+                    "Repositioned {id} (token {token}) -> ({:.0}, {:.0})",
+                    rect.x(),
+                    rect.y(),
+                );
+                changed = true;
+            }
+            PopupNotification::RepositionUnsupported { id } => {
+                s.status = format!("Reposition unsupported for {id}");
+                changed = true;
+            }
+            PopupNotification::Dismissed { id, reason } => {
+                if s.nested.is_some_and(|h| h.id() == id) {
+                    s.nested = None;
+                }
+                if s.root.is_some_and(|h| h.id() == id) {
+                    s.root = None;
+                    s.nested = None;
+                }
+                s.status = format!("Dismissed {id}: {reason:?}");
+                changed = true;
+            }
+            PopupNotification::RestoreParentFocus => {
+                let _ = s.host.take_parent_focus_restore();
+                s.focus_restores = s.focus_restores.saturating_add(1);
+                changed = true;
+            }
+            PopupNotification::SerialInvalidated { serial } => {
+                s.status = format!("Grab serial {} invalidated", serial.serial());
+                changed = true;
+            }
+            _ => {}
+        }
+    }
+    changed
+}
+
 fn button(label: &'static str, on_click: impl Fn(&mut State) + 'static) -> El {
     el().padding(8.0)
         .radius(6.0)
@@ -132,8 +190,9 @@ fn view(s: &State, _: &mut Cx<State>) -> El {
             .padding(24.0)
             .gap(12.0)
             .child(text(format!(
-                "PopupHost native supported: {}",
-                s.host.is_native_supported()
+                "PopupHost native ready: {}  ·  focus restores: {}",
+                s.host.is_native_supported(),
+                s.focus_restores,
             )))
             .child(
                 row()
@@ -158,16 +217,21 @@ fn view(s: &State, _: &mut Cx<State>) -> El {
 }
 
 fn main() {
-    let app = App::new(AppSpec::new(
-        "Rune PopupHost demo",
-        (WINDOW_W, WINDOW_H),
-        State::default,
-        view,
-    ));
+    let spec = AppSpec {
+        poll: Some(poll_state),
+        ..AppSpec::new("Rune PopupHost demo", (WINDOW_W, WINDOW_H), State::default, view)
+    };
+    let app = App::new(spec);
     let handle = app.handle();
     app.on_window(move |window| {
         let win = window.clone();
-        handle.update(move |s: &mut State, _| s.host.bind_window(win));
+        let wake_handle = handle.clone();
+        handle.update(move |s: &mut State, _| {
+            s.host.bind_window(win);
+            s.host.set_waker(move || wake_handle.wake());
+        });
     })
+    .on_focus(|s, focused, _| s.host.handle_parent_focus_changed(focused))
+    .on_close(|s, _| s.host.handle_parent_closed())
     .run();
 }

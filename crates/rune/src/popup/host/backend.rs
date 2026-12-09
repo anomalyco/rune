@@ -1,4 +1,6 @@
-//! Platform backend trait and implementations for [`PopupHost`](super::PopupHost).
+//! Platform backend trait and implementations for [`super::PopupHost`].
+
+use std::rc::Rc;
 
 use crate::WindowHandle;
 
@@ -73,7 +75,14 @@ pub(crate) struct BackendOpenRequest<'a> {
 pub(crate) trait PopupBackend {
     fn is_supported(&self, parent: Option<&WindowHandle>) -> bool;
     fn attach_parent(&mut self, parent: &WindowHandle);
-    fn latest_input_serial(&mut self, parent: Option<&WindowHandle>) -> Option<(u32, u32, PopupInputKind)>;
+    fn set_waker(&mut self, parent: Option<&WindowHandle>, waker: Option<Rc<dyn Fn()>>);
+    /// Non-allocating peek of the currently tracked press serial (must not trigger a roundtrip).
+    fn peek_input_serial(&self, parent: Option<&WindowHandle>) -> Option<(u32, u32, PopupInputKind)>;
+    /// Lazily ensures serial capture is active for `parent` and returns the latest press serial.
+    fn latest_input_serial(
+        &mut self,
+        parent: Option<&WindowHandle>,
+    ) -> Option<(u32, u32, PopupInputKind)>;
     fn open(
         &mut self,
         parent: Option<&WindowHandle>,
@@ -82,6 +91,7 @@ pub(crate) trait PopupBackend {
     fn ack_configure(&mut self, id: PopupId, serial: u32, width: f32, height: f32);
     fn reposition(
         &mut self,
+        parent: Option<&WindowHandle>,
         id: PopupId,
         placement: &PopupPlacement,
         scale_factor: f32,
@@ -97,13 +107,25 @@ pub(crate) trait PopupBackend {
 pub(super) struct WaylandBackend {
     host_id: u64,
     display_ptr: Option<usize>,
+    serial_surface: Option<(usize, u32)>,
     serial_guard: Option<crate::platform::wayland::serial::wire::SerialGuard>,
+    custom_waker: Option<Rc<dyn Fn()>>,
+    /// Phase 1 does not attach a GPU buffer to `xdg_popup` surfaces yet; flipped to `true` in
+    /// Phase 1b once Rune owns a popup surface renderer dropped strictly before `DestroyNativePopup`.
+    surface_renderer_ready: bool,
 }
 
 #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
 impl WaylandBackend {
     pub(super) fn new(host_id: u64) -> Self {
-        Self { host_id, display_ptr: None, serial_guard: None }
+        Self {
+            host_id,
+            display_ptr: None,
+            serial_surface: None,
+            serial_guard: None,
+            custom_waker: None,
+            surface_renderer_ready: false,
+        }
     }
 
     fn key(&self, id: PopupId) -> crate::platform::wayland::popup::wire::WirePopupKey {
@@ -113,42 +135,92 @@ impl WaylandBackend {
         }
     }
 
-    pub(super) fn with_raw_surface<R>(
-        &self,
-        id: PopupId,
-        f: impl FnOnce(crate::raw_window_handle::RawWindowHandle) -> R,
-    ) -> Option<R> {
-        let display_ptr = self.display_ptr?;
-        crate::platform::wayland::popup::wire::with_raw_surface(display_ptr, self.key(id), f)
+    fn effective_waker(&self, parent: Option<&WindowHandle>) -> Option<Rc<dyn Fn()>> {
+        if let Some(w) = &self.custom_waker {
+            return Some(Rc::clone(w));
+        }
+        let handle = parent?.clone();
+        Some(Rc::new(move || handle.wake_app()))
+    }
+
+    fn ensure_serial_guard(&mut self, window: &winit::window::Window) {
+        let Some(ids) = crate::platform::wayland::popup::wire::window_wayland_ids(window) else {
+            self.serial_guard = None;
+            self.serial_surface = None;
+            return;
+        };
+        if self.serial_surface == Some(ids) && self.serial_guard.is_some() {
+            return;
+        }
+        self.serial_guard = None;
+        self.serial_surface = None;
+        if let Some(guard) = crate::platform::wayland::popup::wire::attach_serial_guard(window) {
+            self.serial_guard = Some(guard);
+            self.serial_surface = Some(ids);
+        }
     }
 }
 
 #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
 impl PopupBackend for WaylandBackend {
     fn is_supported(&self, parent: Option<&WindowHandle>) -> bool {
-        let Some(handle) = parent else {
+        if !self.surface_renderer_ready {
+            return false;
+        }
+        let Some(window) = parent.and_then(WindowHandle::native_window) else {
             return false;
         };
-        let Some(window) = handle.native_window() else {
-            return false;
-        };
-        crate::platform::wayland::popup::wire::window_is_wayland(&window)
+        crate::platform::wayland::popup::wire::check_wayland_window(&window).is_ok()
     }
 
     fn attach_parent(&mut self, parent: &WindowHandle) {
-        if self.serial_guard.is_none()
-            && let Some(window) = parent.native_window()
+        // Always release any prior window's serial guard on rebind; attach lazily only when a
+        // grabbing popup is opened so idle windows never pay a blocking `wl_seat` roundtrip.
+        self.serial_guard = None;
+        self.serial_surface = None;
+        let next_display = parent
+            .native_window()
+            .and_then(|w| crate::platform::wayland::popup::wire::window_wayland_ids(&w))
+            .map(|(ptr, _)| ptr);
+        if let Some(old_ptr) = self.display_ptr
+            && Some(old_ptr) != next_display
         {
-            self.serial_guard = crate::platform::wayland::popup::wire::attach_serial_guard(&window);
+            crate::platform::wayland::popup::wire::forget_host(old_ptr, self.host_id);
+            self.display_ptr = None;
+        }
+        if let Some(ptr) = next_display {
+            self.display_ptr = Some(ptr);
+            let waker = self.effective_waker(Some(parent));
+            crate::platform::wayland::popup::wire::set_host_waker(ptr, self.host_id, waker);
         }
     }
 
-    fn latest_input_serial(&mut self, parent: Option<&WindowHandle>) -> Option<(u32, u32, PopupInputKind)> {
-        let window = parent?.native_window()?;
-        if self.serial_guard.is_none() {
-            self.serial_guard = crate::platform::wayland::popup::wire::attach_serial_guard(&window);
+    fn set_waker(&mut self, parent: Option<&WindowHandle>, waker: Option<Rc<dyn Fn()>>) {
+        self.custom_waker = waker;
+        if let Some(ptr) = self.display_ptr {
+            let effective = self.effective_waker(parent);
+            crate::platform::wayland::popup::wire::set_host_waker(ptr, self.host_id, effective);
         }
-        crate::platform::wayland::popup::wire::latest_window_serial(&window)
+    }
+
+    fn peek_input_serial(&self, parent: Option<&WindowHandle>) -> Option<(u32, u32, PopupInputKind)> {
+        if !crate::platform::wayland::popup::wire::has_serial_listeners() {
+            return None;
+        }
+        let window = parent?.native_window()?;
+        crate::platform::wayland::popup::wire::latest_window_press_serial(&window)
+    }
+
+    fn latest_input_serial(
+        &mut self,
+        parent: Option<&WindowHandle>,
+    ) -> Option<(u32, u32, PopupInputKind)> {
+        let window = parent?.native_window()?;
+        if crate::platform::wayland::popup::wire::check_wayland_window(&window).is_err() {
+            return None;
+        }
+        self.ensure_serial_guard(&window);
+        crate::platform::wayland::popup::wire::latest_window_press_serial(&window)
     }
 
     fn open(
@@ -160,9 +232,17 @@ impl PopupBackend for WaylandBackend {
         let window = handle
             .native_window()
             .ok_or(PopupFallbackReason::ParentNotAvailable)?;
-        if self.serial_guard.is_none() {
-            self.serial_guard = crate::platform::wayland::popup::wire::attach_serial_guard(&window);
+        let display_ptr = crate::platform::wayland::popup::wire::check_wayland_window(&window)?;
+        // Never map an invisible unbuffered `xdg_popup` or take an invisible seat grab before
+        // Phase 1b owns a committed GPU surface that drops strictly before `DestroyNativePopup`.
+        if !self.surface_renderer_ready {
+            return Err(PopupFallbackReason::NoSurfaceRenderer);
         }
+        if req.grab.is_some() {
+            self.ensure_serial_guard(&window);
+        }
+        let waker = self.effective_waker(Some(handle));
+        crate::platform::wayland::popup::wire::set_host_waker(display_ptr, self.host_id, waker);
         let grab = req.grab.map(|(seat, serial)| {
             crate::platform::wayland::popup::wire::WireGrabRequest {
                 seat,
@@ -184,19 +264,36 @@ impl PopupBackend for WaylandBackend {
 
     fn ack_configure(&mut self, id: PopupId, serial: u32, width: f32, height: f32) {
         if let Some(ptr) = self.display_ptr {
-            crate::platform::wayland::popup::wire::ack_configure(ptr, self.key(id), serial, width, height);
+            crate::platform::wayland::popup::wire::ack_configure(
+                ptr,
+                self.key(id),
+                serial,
+                width,
+                height,
+            );
         }
     }
 
     fn reposition(
         &mut self,
+        parent: Option<&WindowHandle>,
         id: PopupId,
         placement: &PopupPlacement,
         scale_factor: f32,
         token: u32,
     ) -> Result<(), PopupFallbackReason> {
         let ptr = self.display_ptr.ok_or(PopupFallbackReason::BackendError)?;
-        crate::platform::wayland::popup::wire::reposition(ptr, self.key(id), placement, scale_factor, token)
+        let geom = parent
+            .and_then(WindowHandle::native_window)
+            .and_then(|w| crate::platform::wayland::popup::wire::parent_window_geometry(&w));
+        crate::platform::wayland::popup::wire::reposition(
+            ptr,
+            self.key(id),
+            placement,
+            scale_factor,
+            token,
+            geom,
+        )
     }
 
     fn set_buffer_scale(&mut self, id: PopupId, scale_factor: f32) {
@@ -251,6 +348,8 @@ impl PopupBackend for WaylandBackend {
             crate::platform::wayland::popup::wire::forget_host(ptr, self.host_id);
         }
         self.serial_guard = None;
+        self.serial_surface = None;
+        self.custom_waker = None;
     }
 }
 
@@ -259,16 +358,18 @@ pub(super) struct UnsupportedBackend;
 
 #[cfg(not(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android"))))]
 impl PopupBackend for UnsupportedBackend {
-    fn is_supported(&self, _: Option<&WindowHandle>) -> bool {
-        false
-    }
-
+    fn is_supported(&self, _: Option<&WindowHandle>) -> bool { false }
     fn attach_parent(&mut self, _: &WindowHandle) {}
-
-    fn latest_input_serial(&mut self, _: Option<&WindowHandle>) -> Option<(u32, u32, PopupInputKind)> {
+    fn set_waker(&mut self, _: Option<&WindowHandle>, _: Option<Rc<dyn Fn()>>) {}
+    fn peek_input_serial(&self, _: Option<&WindowHandle>) -> Option<(u32, u32, PopupInputKind)> {
         None
     }
-
+    fn latest_input_serial(
+        &mut self,
+        _: Option<&WindowHandle>,
+    ) -> Option<(u32, u32, PopupInputKind)> {
+        None
+    }
     fn open(
         &mut self,
         _: Option<&WindowHandle>,
@@ -276,11 +377,10 @@ impl PopupBackend for UnsupportedBackend {
     ) -> Result<bool, PopupFallbackReason> {
         Err(PopupFallbackReason::UnsupportedPlatform)
     }
-
     fn ack_configure(&mut self, _: PopupId, _: u32, _: f32, _: f32) {}
-
     fn reposition(
         &mut self,
+        _: Option<&WindowHandle>,
         _: PopupId,
         _: &PopupPlacement,
         _: f32,
@@ -288,15 +388,9 @@ impl PopupBackend for UnsupportedBackend {
     ) -> Result<(), PopupFallbackReason> {
         Err(PopupFallbackReason::UnsupportedPlatform)
     }
-
     fn set_buffer_scale(&mut self, _: PopupId, _: f32) {}
-
     fn destroy(&mut self, _: PopupId) {}
-
-    fn drain_events(&mut self) -> Vec<BackendEvent> {
-        Vec::new()
-    }
-
+    fn drain_events(&mut self) -> Vec<BackendEvent> { Vec::new() }
     fn shutdown(&mut self) {}
 }
 

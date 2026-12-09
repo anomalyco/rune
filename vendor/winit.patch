@@ -8841,10 +8841,10 @@ index c5a1a50f5..3a4b82229 100644
 +    }
  }
 diff --git a/src/platform/wayland.rs b/src/platform/wayland.rs
-index 9f57af5d8..f90e36b9c 100644
+index 9f57af5d8..c7627f0ee 100644
 --- a/src/platform/wayland.rs
 +++ b/src/platform/wayland.rs
-@@ -104,6 +104,12 @@ pub trait WindowExtWayland {
+@@ -104,6 +104,20 @@ pub trait WindowExtWayland {
      /// Returns `xdg_toplevel` of the window or [`None`] if the window is X11 window.
      fn xdg_toplevel(&self) -> Option<NonNull<c_void>>;
  
@@ -8854,10 +8854,18 @@ index 9f57af5d8..f90e36b9c 100644
 +    /// directly to this window's `xdg_surface` on the shared `wl_display`.
 +    fn xdg_surface(&self) -> Option<NonNull<c_void>>;
 +
++    /// Rune: logical `(x, y, width, height)` matching winit's `xdg_surface.set_window_geometry`
++    /// call for this window, or [`None`] on X11.
++    ///
++    /// Under client-side decorations (such as `sctk-adwaita`), `(x, y)` is the frame's negative
++    /// origin relative to the inner content `wl_surface` (for example `(0, -35)`). Needed to
++    /// convert content-local anchor rects into window-geometry coordinates for `xdg_positioner`.
++    fn wayland_window_geometry(&self) -> Option<(i32, i32, u32, u32)>;
++
      /// Rune: the radius, in logical points, of the arc the window's content takes at its bottom
      /// corners. A client-side frame (`sctk-adwaita`) draws a one-point border around the window
      /// and rounds its corners while it floats, so the content's own square corners would show
-@@ -141,6 +147,17 @@ impl WindowExtWayland for Window {
+@@ -141,6 +155,28 @@ impl WindowExtWayland for Window {
          }
      }
  
@@ -8872,11 +8880,22 @@ index 9f57af5d8..f90e36b9c 100644
 +        }
 +    }
 +
++    #[inline]
++    fn wayland_window_geometry(&self) -> Option<(i32, i32, u32, u32)> {
++        #[allow(clippy::single_match)]
++        match &self.window {
++            #[cfg(x11_platform)]
++            crate::platform_impl::Window::X(_) => None,
++            #[cfg(wayland_platform)]
++            crate::platform_impl::Window::Wayland(window) => Some(window.wayland_window_geometry()),
++        }
++    }
++
      #[inline]
      fn content_corner_radius(&self) -> f32 {
          #[allow(clippy::single_match)]
 diff --git a/src/platform_impl/linux/wayland/window/mod.rs b/src/platform_impl/linux/wayland/window/mod.rs
-index df92b4aa6..1fb5f48c2 100644
+index df92b4aa6..656d12ec5 100644
 --- a/src/platform_impl/linux/wayland/window/mod.rs
 +++ b/src/platform_impl/linux/wayland/window/mod.rs
 @@ -12,6 +12,7 @@ use sctk::reexports::client::{Proxy, QueueHandle};
@@ -8898,3 +8917,39 @@ index df92b4aa6..1fb5f48c2 100644
  }
  
  impl Window {
+@@ -447,6 +452,12 @@ impl Window {
+         self.window_state.lock().unwrap().wayland_wm_state()
+     }
+ 
++    /// Rune: see `WindowExtWayland::wayland_window_geometry`.
++    #[inline]
++    pub fn wayland_window_geometry(&self) -> (i32, i32, u32, u32) {
++        self.window_state.lock().unwrap().wayland_window_geometry()
++    }
++
+     #[inline]
+     pub fn set_window_level(&self, _level: WindowLevel) {}
+ 
+diff --git a/src/platform_impl/linux/wayland/window/state.rs b/src/platform_impl/linux/wayland/window/state.rs
+index a5c5060bd..34c66c759 100644
+--- a/src/platform_impl/linux/wayland/window/state.rs
++++ b/src/platform_impl/linux/wayland/window/state.rs
+@@ -715,6 +715,18 @@ impl WindowState {
+             .unwrap_or(self.size)
+     }
+ 
++    /// Rune: logical `(x, y, width, height)` matching `xdg_surface.set_window_geometry`.
++    #[inline]
++    pub fn wayland_window_geometry(&self) -> (i32, i32, u32, u32) {
++        if let Some(frame) = self.frame.as_ref() {
++            let (x, y) = frame.location();
++            let (width, height) = frame.add_borders(self.size.width, self.size.height);
++            (x, y, width, height)
++        } else {
++            (0, 0, self.size.width, self.size.height)
++        }
++    }
++
+     /// Register pointer on the top-level.
+     pub fn pointer_entered(&mut self, added: Weak<ThemedPointer<WinitPointerData>>) {
+         self.pointers.push(added);

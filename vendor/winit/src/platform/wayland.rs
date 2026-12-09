@@ -110,6 +110,14 @@ pub trait WindowExtWayland {
     /// directly to this window's `xdg_surface` on the shared `wl_display`.
     fn xdg_surface(&self) -> Option<NonNull<c_void>>;
 
+    /// Rune: logical `(x, y, width, height)` matching winit's `xdg_surface.set_window_geometry`
+    /// call for this window, or [`None`] on X11.
+    ///
+    /// Under client-side decorations (such as `sctk-adwaita`), `(x, y)` is the frame's negative
+    /// origin relative to the inner content `wl_surface` (for example `(0, -35)`). Needed to
+    /// convert content-local anchor rects into window-geometry coordinates for `xdg_positioner`.
+    fn wayland_window_geometry(&self) -> Option<(i32, i32, u32, u32)>;
+
     /// Rune: the radius, in logical points, of the arc the window's content takes at its bottom
     /// corners. A client-side frame (`sctk-adwaita`) draws a one-point border around the window
     /// and rounds its corners while it floats, so the content's own square corners would show
@@ -155,6 +163,17 @@ impl WindowExtWayland for Window {
             crate::platform_impl::Window::X(_) => None,
             #[cfg(wayland_platform)]
             crate::platform_impl::Window::Wayland(window) => window.xdg_surface(),
+        }
+    }
+
+    #[inline]
+    fn wayland_window_geometry(&self) -> Option<(i32, i32, u32, u32)> {
+        #[allow(clippy::single_match)]
+        match &self.window {
+            #[cfg(x11_platform)]
+            crate::platform_impl::Window::X(_) => None,
+            #[cfg(wayland_platform)]
+            crate::platform_impl::Window::Wayland(window) => Some(window.wayland_window_geometry()),
         }
     }
 

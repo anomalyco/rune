@@ -275,7 +275,9 @@ impl PopupPlacement {
     /// `xdg_positioner` precedence: **1) Flip, 2) Slide, 3) Resize**.
     ///
     /// Used directly for in-window fallback placement on non-Wayland platforms and for offline
-    /// geometry verification across mixed HiDPI scale factors.
+    /// geometry verification across mixed HiDPI scale factors. Note that on Wayland, fractional
+    /// scales require `wp_viewport.set_destination` paired with `wl_surface.set_buffer_scale(1)`
+    /// once GPU presentation lands so physical buffers never violate integer scale multiples.
     pub fn resolve_in_bounds(
         &self,
         usable_area: PopupAnchorRect,

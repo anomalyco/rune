@@ -452,6 +452,12 @@ impl Window {
         self.window_state.lock().unwrap().wayland_wm_state()
     }
 
+    /// Rune: see `WindowExtWayland::wayland_window_geometry`.
+    #[inline]
+    pub fn wayland_window_geometry(&self) -> (i32, i32, u32, u32) {
+        self.window_state.lock().unwrap().wayland_window_geometry()
+    }
+
     #[inline]
     pub fn set_window_level(&self, _level: WindowLevel) {}
 
