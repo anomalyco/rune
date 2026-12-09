@@ -172,7 +172,7 @@ pub struct TextEdit {
     allowed_blocks: Option<u16>,
     /// Whether a user has edited the value since `replace_text`.
     edited_tag: EditedTag,
-    pub(super) content_rev: EditRevision,
+    content_rev: EditRevision,
     /// The column a run of Up and Down keeps.
     column: Column,
     /// Which side of `focus` the caret is drawn on where two runs of different direction meet:

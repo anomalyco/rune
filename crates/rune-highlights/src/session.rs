@@ -553,19 +553,19 @@ impl HighlightSession {
 
 }
 
-pub(super) fn mem_slice(mem: &[u8], start: usize, len: usize) -> Option<&[u8]> {
+fn mem_slice(mem: &[u8], start: usize, len: usize) -> Option<&[u8]> {
     let end = start.checked_add(len)?;
     mem.get(start..end)
 }
 
-pub(super) fn mem_slice_mut(mem: &mut [u8], start: usize, len: usize) -> Option<&mut [u8]> {
+fn mem_slice_mut(mem: &mut [u8], start: usize, len: usize) -> Option<&mut [u8]> {
     let end = start.checked_add(len)?;
     mem.get_mut(start..end)
 }
 
 /// Returns `true` when linear-memory capacity exceeds ~2x the estimated fresh footprint for
 /// `(byte_len, line_count)` (and the anti-ping-pong floor recorded on the last fresh build).
-pub(super) fn should_compact(
+fn should_compact(
     cap: usize,
     byte_len: usize,
     line_count: usize,
@@ -587,7 +587,7 @@ pub(super) fn should_compact(
     cap > hysteresis.max(effective_floor)
 }
 
-pub(super) fn init_engine(lang: Lang, src: &str) -> Engine {
+fn init_engine(lang: Lang, src: &str) -> Engine {
     if lang == Lang::PLAIN {
         return Engine::Plain(PlainDoc::new(src));
     }

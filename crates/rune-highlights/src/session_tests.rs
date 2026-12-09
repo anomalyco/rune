@@ -491,7 +491,8 @@ fn plain_evict_reset_set_lang_and_all_80_languages_parity() {
 
 #[test]
 fn apply_byte_edit_coalesces_newly_formed_crlf_across_live_plain_and_fresh() {
-    let cases: &[(&str, Range<usize>, &str, &str, usize, &[LineEnding])] = &[
+    type CrlfCase<'a> = (&'a str, Range<usize>, &'a str, &'a str, usize, &'a [LineEnding]);
+    let cases: &[CrlfCase<'_>] = &[
         ("a\rb", 2..2, "\n", "a\r\nb", 2, &[LineEnding::Crlf, LineEnding::None]),
         ("a\nb", 1..1, "\r", "a\r\nb", 2, &[LineEnding::Crlf, LineEnding::None]),
         ("a\rX\nb", 2..3, "", "a\r\nb", 2, &[LineEnding::Crlf, LineEnding::None]),
