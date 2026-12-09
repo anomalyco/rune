@@ -6,7 +6,7 @@ use super::super::cache::{
 };
 use super::super::{
     Case, Kit, Rendered, TextLink, find, find_with, find_with_transform, parse, parse_cached_with,
-    parse_cached_with_transform, parse_streaming_with, parse_with,
+    parse_cached_with_transform, parse_with,
 };
 use super::*;
 
@@ -221,7 +221,7 @@ fn streaming_append_reuses_settled_prefix_blocks_and_transforms_only_tail() {
 
     let final_doc = last_doc.unwrap();
     let (expected_blocks, expected_sources, expected_tasks, _, expected_starts, expected_maps) =
-        parse_slice(&full, 0, dialect, parse_streaming_with, Some(&transform), false).unwrap().0;
+        parse_slice(&full, 0, dialect, super::super::stream::parse_streaming_with_refs, Some(&transform), false).unwrap().0;
     assert_eq!(*final_doc.0, expected_blocks);
     assert_eq!(*final_doc.1, expected_sources);
     assert_eq!(*final_doc.2, expected_tasks);

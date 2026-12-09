@@ -215,30 +215,43 @@ fn apply_edits(raw: &str, mut edits: Vec<InputEdit>) -> Transformed {
 
 /// Parses `raw` (a slice starting at byte `base_raw` in the full raw document) with optional
 /// `transform`, returning every source offset (`maps`, `tasks`, `starts`, `cuts`) already in full
-/// raw-document byte coordinates plus whether the transformed text contains a potential reference
-/// link definition (`]:`).
+/// raw-document byte coordinates plus whether `pulldown-cmark` registered any link reference
+/// definition.
 ///
-/// When `bail_on_ref_def` is `true` and the transform introduces `]:`, returns `None` without
-/// invoking `parse` so the caller can fall back to a whole-document parse.
+/// When `bail_on_ref_def` is `true`, returns `None` before invoking `parse` if `transform`
+/// introduces a candidate link reference definition, or after `parse` if `pulldown-cmark`
+/// registers one, so the caller falls back cleanly to a whole-document parse.
 pub(super) fn parse_slice(
     raw: &str,
     base_raw: usize,
     dialect: Dialect,
-    parse: fn(&str, Dialect) -> ParsedDoc,
+    parse: fn(&str, Dialect) -> (ParsedDoc, bool),
     transform: Option<&InputTransform>,
     bail_on_ref_def: bool,
 ) -> Option<(ParsedDoc, bool)> {
     let Some(transform) = transform else {
-        return Some((shift_doc(parse(raw, dialect), base_raw), false));
+        let (doc, has_ref_def) = parse(raw, dialect);
+        if bail_on_ref_def && has_ref_def {
+            return None;
+        }
+        return Some((shift_doc(doc, base_raw), has_ref_def));
     };
     match transform.apply(raw) {
-        Transformed::Identity => Some((shift_doc(parse(raw, dialect), base_raw), false)),
-        Transformed::Edited { text, edits } => {
-            let has_ref_def = contains_ref_def(text.as_bytes());
+        Transformed::Identity => {
+            let (doc, has_ref_def) = parse(raw, dialect);
             if bail_on_ref_def && has_ref_def {
                 return None;
             }
-            let doc = parse(&text, dialect);
+            Some((shift_doc(doc, base_raw), has_ref_def))
+        }
+        Transformed::Edited { text, edits } => {
+            if bail_on_ref_def && contains_ref_def(text.as_bytes()) {
+                return None;
+            }
+            let (doc, has_ref_def) = parse(&text, dialect);
+            if bail_on_ref_def && has_ref_def {
+                return None;
+            }
             Some((remap_parsed_doc(doc, raw, text.len(), &edits, base_raw), has_ref_def))
         }
     }

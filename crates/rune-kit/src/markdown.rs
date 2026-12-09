@@ -126,6 +126,7 @@ use parser::parse_doc;
 use render::{Renderer, hash_of, rendered_keys, source_copy};
 #[cfg(test)]
 use render::test_renderer;
+#[cfg(test)]
 use stream::parse_streaming_with;
 
 /// An inline style run.

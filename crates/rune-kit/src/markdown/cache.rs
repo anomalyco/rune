@@ -4,6 +4,10 @@ use std::collections::VecDeque;
 
 use super::*;
 
+mod ref_def;
+
+pub(super) use ref_def::contains_ref_def;
+
 pub(super) static MARKDOWN_GAUGE: procwatch::Gauge = procwatch::Gauge::heap("rune.kit.markdown");
 
 /// Estimated bytes of parsed documents kept beyond those on screen (see [`budget`]).
@@ -31,17 +35,12 @@ pub(super) struct Parsed {
     pub(super) chunks: Chunks,
     /// Cached sum of `PreBlock::heap_bytes()` across `meta`, updated incrementally on extension.
     pub(super) meta_bytes: usize,
-    /// Whether the parsed source contains `]:` (potential reference link definition).
+    /// Whether `pulldown-cmark` registered any link reference definition for the parsed source.
     pub(super) has_ref_def: bool,
     /// When `src` ended inside an active [`BlockMap::DeepTail`] at EOF, holds
     /// `(cut_start, min_indent_cols)` so streamed tokens that continue that deep tail update only
     /// the trailing `DeepTail` block without re-parsing the whole prefix.
     pub(super) eof_deep_tail: Option<(usize, usize)>,
-}
-
-#[inline]
-pub(super) fn contains_ref_def(bytes: &[u8]) -> bool {
-    bytes.windows(2).any(|w| w == b"]:")
 }
 
 #[inline]
@@ -405,7 +404,7 @@ pub(super) fn doc_cached_with_transform(
     dialect: Dialect,
     transform: Option<&InputTransform>,
 ) -> (Doc, Meta) {
-    let (doc, meta, _) = cached_in(&CACHE, src, parse_doc_with, false, dialect, transform);
+    let (doc, meta, _) = cached_in(&CACHE, src, super::parser::parse_doc_with_refs, false, dialect, transform);
     (doc, meta)
 }
 
@@ -431,7 +430,7 @@ pub(super) fn stream_cached_with_transform(
     dialect: Dialect,
     transform: Option<&InputTransform>,
 ) -> (Doc, Meta, Chunks) {
-    cached_in(&STREAMS, src, parse_streaming_with, true, dialect, transform)
+    cached_in(&STREAMS, src, super::stream::parse_streaming_with_refs, true, dialect, transform)
 }
 
 enum ExtendPlan {
@@ -457,7 +456,7 @@ fn plan_extend(base: &Parsed, base_len: usize, src: &str, allow_deep_tail: bool)
 fn cached_in(
     tls: &'static std::thread::LocalKey<RefCell<Cache>>,
     src: &str,
-    parse: fn(&str, Dialect) -> ParsedDoc,
+    parse: fn(&str, Dialect) -> (ParsedDoc, bool),
     streaming: bool,
     dialect: Dialect,
     transform: Option<&InputTransform>,
@@ -544,16 +543,16 @@ fn cached_in(
 
 fn parse_full(
     src: &str,
-    parse: fn(&str, Dialect) -> ParsedDoc,
+    parse: fn(&str, Dialect) -> (ParsedDoc, bool),
     streaming: bool,
     dialect: Dialect,
     transform: Option<&InputTransform>,
 ) -> Parsed {
     #[cfg(test)]
     PARSES.with(|p| p.set((p.get().0 + 1, p.get().1)));
-    let ((blocks, sources, tasks, cuts, starts, maps), transformed_ref_def) =
+    let ((blocks, sources, tasks, cuts, starts, maps), has_ref_def) =
         super::transform::parse_slice(src, 0, dialect, parse, transform, false)
-            .unwrap_or_else(|| (parse(src, dialect), false));
+            .unwrap_or_else(|| parse(src, dialect));
     #[cfg(test)]
     REPARSED_BLOCKS.with(|n| n.set(n.get() + blocks.len()));
     let meta: Vec<Rc<super::memo::PreBlock>> =
@@ -564,7 +563,6 @@ fn parse_full(
         chunks.sync(0, &blocks, &meta, &sources, &tasks, &maps);
     }
     let eof_deep_tail = if transform.is_none() { detect_eof_deep_tail(src, &blocks, &maps) } else { None };
-    let has_ref_def = transformed_ref_def || contains_ref_def(src.as_bytes());
     Parsed {
         doc: (Rc::new(blocks), Rc::new(sources), Rc::new(tasks), Rc::new(starts), Rc::new(maps)),
         cuts: Rc::new(cuts),
@@ -578,29 +576,35 @@ fn parse_full(
 
 /// Finds the last top-level block boundary on a finished line at or before `base_len`. A reference
 /// definition (`[x]: url`) can change links anywhere, so a source that may hold one parses whole;
-/// checking only the newly appended bytes (plus 1 overlap byte for a split `]` / `:`) avoids
-/// rescanning the settled prefix.
+/// scanning from `cut.at` preserves top-level fence/container state and catches definitions split
+/// across chunk boundaries without rescanning the settled prefix.
 fn find_extend_cut(base: &Parsed, base_len: usize, src: &str) -> Option<(usize, Cut)> {
-    if base.has_ref_def || contains_ref_def(&src.as_bytes()[base_len.saturating_sub(1)..]) {
+    if base.has_ref_def {
         return None;
     }
     let i = base.cuts.iter().rposition(|c| c.at <= base_len && src[c.at..base_len].contains('\n'))?;
     let cut = base.cuts[i];
-    (cut.at > 0 && cut.blocks < base.doc.0.len()).then_some((i, cut))
+    if cut.at == 0 || cut.blocks >= base.doc.0.len() {
+        return None;
+    }
+    if contains_ref_def(&src.as_bytes()[cut.at..]) {
+        return None;
+    }
+    Some((i, cut))
 }
 
 /// Extends `base` in place (when uniquely owned) from `cut`, reusing every settled top-level
 /// block, map, precomputed digest, and chunk summary before `cut.blocks`.
 ///
-/// Returns `None` if `transform` synthesizes a `]:` reference definition inside the tail so the
-/// caller falls back cleanly to a whole-document parse.
+/// Returns `None` if `transform` synthesizes a reference definition candidate or `pulldown-cmark`
+/// registers one inside the tail so the caller falls back cleanly to a whole-document parse.
 #[allow(clippy::too_many_arguments)]
 fn extend_owned(
     base: Parsed,
     cut_idx: usize,
     cut: Cut,
     src: &str,
-    parse: fn(&str, Dialect) -> ParsedDoc,
+    parse: fn(&str, Dialect) -> (ParsedDoc, bool),
     streaming: bool,
     dialect: Dialect,
     transform: Option<&InputTransform>,
