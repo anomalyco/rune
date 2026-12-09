@@ -8840,3 +8840,61 @@ index c5a1a50f5..3a4b82229 100644
 +        assert_eq!(scroll_wheel_phase(NSEventPhase::Ended, NSEventPhase::Cancelled), TouchPhase::Ended);
 +    }
  }
+diff --git a/src/platform/wayland.rs b/src/platform/wayland.rs
+index 9f57af5d8..f90e36b9c 100644
+--- a/src/platform/wayland.rs
++++ b/src/platform/wayland.rs
+@@ -104,6 +104,12 @@ pub trait WindowExtWayland {
+     /// Returns `xdg_toplevel` of the window or [`None`] if the window is X11 window.
+     fn xdg_toplevel(&self) -> Option<NonNull<c_void>>;
+ 
++    /// Rune: returns `xdg_surface` of the window or [`None`] if the window is an X11 window.
++    ///
++    /// Required by Wayland `xdg_surface.get_popup` so anchored `xdg_popup` surfaces can parent
++    /// directly to this window's `xdg_surface` on the shared `wl_display`.
++    fn xdg_surface(&self) -> Option<NonNull<c_void>>;
++
+     /// Rune: the radius, in logical points, of the arc the window's content takes at its bottom
+     /// corners. A client-side frame (`sctk-adwaita`) draws a one-point border around the window
+     /// and rounds its corners while it floats, so the content's own square corners would show
+@@ -141,6 +147,17 @@ impl WindowExtWayland for Window {
+         }
+     }
+ 
++    #[inline]
++    fn xdg_surface(&self) -> Option<NonNull<c_void>> {
++        #[allow(clippy::single_match)]
++        match &self.window {
++            #[cfg(x11_platform)]
++            crate::platform_impl::Window::X(_) => None,
++            #[cfg(wayland_platform)]
++            crate::platform_impl::Window::Wayland(window) => window.xdg_surface(),
++        }
++    }
++
+     #[inline]
+     fn content_corner_radius(&self) -> f32 {
+         #[allow(clippy::single_match)]
+diff --git a/src/platform_impl/linux/wayland/window/mod.rs b/src/platform_impl/linux/wayland/window/mod.rs
+index df92b4aa6..1fb5f48c2 100644
+--- a/src/platform_impl/linux/wayland/window/mod.rs
++++ b/src/platform_impl/linux/wayland/window/mod.rs
+@@ -12,6 +12,7 @@ use sctk::reexports::client::{Proxy, QueueHandle};
+ use sctk::compositor::{CompositorState, Region, SurfaceData};
+ use sctk::reexports::protocols::xdg::activation::v1::client::xdg_activation_v1::XdgActivationV1;
+ use sctk::shell::xdg::window::{Window as SctkWindow, WindowDecorations};
++use sctk::shell::xdg::XdgSurface;
+ use sctk::shell::WaylandSurface;
+ 
+ use tracing::warn;
+@@ -238,6 +239,10 @@ impl Window {
+     pub(crate) fn xdg_toplevel(&self) -> Option<NonNull<c_void>> {
+         NonNull::new(self.window.xdg_toplevel().id().as_ptr().cast())
+     }
++
++    pub(crate) fn xdg_surface(&self) -> Option<NonNull<c_void>> {
++        NonNull::new(self.window.xdg_surface().id().as_ptr().cast())
++    }
+ }
+ 
+ impl Window {

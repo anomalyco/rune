@@ -15,6 +15,7 @@ pub(crate) mod output;
 pub(crate) mod pipe;
 pub(crate) mod pipe_write;
 pub(crate) mod pointer;
+pub(crate) mod popup;
 pub(crate) mod presentation;
 pub(crate) mod primary_selection;
 pub(crate) mod serial;

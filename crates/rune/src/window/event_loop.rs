@@ -162,6 +162,7 @@ pub(crate) fn exit_action(
 fn mark_wayland_display_dead(ptr: usize) {
     crate::platform::layer_shell::SharedGlobals::mark_display_dead(ptr);
     crate::platform::wayland::drop::mark_display_dead(ptr);
+    crate::platform::wayland::popup::wire::mark_display_dead(ptr);
     crate::platform::wayland::serial::wire::mark_display_dead(ptr);
 }
 
@@ -382,6 +383,7 @@ fn run_configured(factory: Factory, args: Args, config: LaunchConfig) -> Result<
         crate::platform::x11::drag_source::shutdown();
         crate::platform::wayland::backdrop::shutdown();
         crate::platform::wayland::presentation::shutdown();
+        crate::platform::wayland::popup::wire::shutdown();
         crate::platform::wayland::serial::wire::shutdown();
     }
     crate::app::service::shutdown();

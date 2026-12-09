@@ -39,6 +39,7 @@ pub(crate) fn shutdown_globals() {
     crate::platform::wayland::drop::shutdown();
     crate::platform::wayland::backdrop::shutdown();
     crate::platform::wayland::presentation::shutdown();
+    crate::platform::wayland::popup::wire::shutdown();
     crate::platform::wayland::serial::wire::shutdown();
     crate::platform::wayland::transient::shutdown();
 }

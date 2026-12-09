@@ -1,0 +1,334 @@
+//! Platform backend trait and implementations for [`PopupHost`](super::PopupHost).
+
+use crate::WindowHandle;
+
+use super::super::placement::PopupPlacement;
+use super::super::types::{PopupAnchorRect, PopupFallbackReason, PopupId, PopupInputKind};
+
+/// Internal backend events surfaced from platform queues to [`super::PopupHost::poll_events`].
+#[cfg_attr(
+    not(any(
+        test,
+        all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android"))
+    )),
+    allow(dead_code)
+)]
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) enum BackendEvent {
+    Configured {
+        id: PopupId,
+        serial: u32,
+        rect: PopupAnchorRect,
+    },
+    Repositioned {
+        id: PopupId,
+        token: u32,
+    },
+    PopupDone {
+        id: PopupId,
+    },
+    PreferredScale {
+        id: PopupId,
+        scale_factor: f32,
+    },
+    KeyboardFocus {
+        id: PopupId,
+        focused: bool,
+    },
+    EscapePressed {
+        id: PopupId,
+    },
+    PointerButton {
+        id: PopupId,
+        seat: u32,
+        serial: u32,
+        pressed: bool,
+        x: f32,
+        y: f32,
+    },
+    SeatRemoved {
+        seat: u32,
+    },
+    DisplayLost,
+}
+
+/// Request handed to a [`PopupBackend`] when opening a popup.
+#[cfg_attr(
+    not(any(
+        test,
+        all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android"))
+    )),
+    allow(dead_code)
+)]
+pub(crate) struct BackendOpenRequest<'a> {
+    pub id: PopupId,
+    pub parent_popup: Option<PopupId>,
+    pub placement: &'a PopupPlacement,
+    pub scale_factor: f32,
+    pub grab: Option<(u32, u32)>,
+    pub grab_required: bool,
+}
+
+/// Host-side platform abstraction for native anchored popup surfaces.
+pub(crate) trait PopupBackend {
+    fn is_supported(&self, parent: Option<&WindowHandle>) -> bool;
+    fn attach_parent(&mut self, parent: &WindowHandle);
+    fn latest_input_serial(&mut self, parent: Option<&WindowHandle>) -> Option<(u32, u32, PopupInputKind)>;
+    fn open(
+        &mut self,
+        parent: Option<&WindowHandle>,
+        req: BackendOpenRequest<'_>,
+    ) -> Result<bool, PopupFallbackReason>;
+    fn ack_configure(&mut self, id: PopupId, serial: u32, width: f32, height: f32);
+    fn reposition(
+        &mut self,
+        id: PopupId,
+        placement: &PopupPlacement,
+        scale_factor: f32,
+        token: u32,
+    ) -> Result<(), PopupFallbackReason>;
+    fn set_buffer_scale(&mut self, id: PopupId, scale_factor: f32);
+    fn destroy(&mut self, id: PopupId);
+    fn drain_events(&mut self) -> Vec<BackendEvent>;
+    fn shutdown(&mut self);
+}
+
+#[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
+pub(super) struct WaylandBackend {
+    host_id: u64,
+    display_ptr: Option<usize>,
+    serial_guard: Option<crate::platform::wayland::serial::wire::SerialGuard>,
+}
+
+#[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
+impl WaylandBackend {
+    pub(super) fn new(host_id: u64) -> Self {
+        Self { host_id, display_ptr: None, serial_guard: None }
+    }
+
+    fn key(&self, id: PopupId) -> crate::platform::wayland::popup::wire::WirePopupKey {
+        crate::platform::wayland::popup::wire::WirePopupKey {
+            host_id: self.host_id,
+            popup_id: id,
+        }
+    }
+
+    pub(super) fn with_raw_surface<R>(
+        &self,
+        id: PopupId,
+        f: impl FnOnce(crate::raw_window_handle::RawWindowHandle) -> R,
+    ) -> Option<R> {
+        let display_ptr = self.display_ptr?;
+        crate::platform::wayland::popup::wire::with_raw_surface(display_ptr, self.key(id), f)
+    }
+}
+
+#[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
+impl PopupBackend for WaylandBackend {
+    fn is_supported(&self, parent: Option<&WindowHandle>) -> bool {
+        let Some(handle) = parent else {
+            return false;
+        };
+        let Some(window) = handle.native_window() else {
+            return false;
+        };
+        crate::platform::wayland::popup::wire::window_is_wayland(&window)
+    }
+
+    fn attach_parent(&mut self, parent: &WindowHandle) {
+        if self.serial_guard.is_none()
+            && let Some(window) = parent.native_window()
+        {
+            self.serial_guard = crate::platform::wayland::popup::wire::attach_serial_guard(&window);
+        }
+    }
+
+    fn latest_input_serial(&mut self, parent: Option<&WindowHandle>) -> Option<(u32, u32, PopupInputKind)> {
+        let window = parent?.native_window()?;
+        if self.serial_guard.is_none() {
+            self.serial_guard = crate::platform::wayland::popup::wire::attach_serial_guard(&window);
+        }
+        crate::platform::wayland::popup::wire::latest_window_serial(&window)
+    }
+
+    fn open(
+        &mut self,
+        parent: Option<&WindowHandle>,
+        req: BackendOpenRequest<'_>,
+    ) -> Result<bool, PopupFallbackReason> {
+        let handle = parent.ok_or(PopupFallbackReason::ParentNotAvailable)?;
+        let window = handle
+            .native_window()
+            .ok_or(PopupFallbackReason::ParentNotAvailable)?;
+        if self.serial_guard.is_none() {
+            self.serial_guard = crate::platform::wayland::popup::wire::attach_serial_guard(&window);
+        }
+        let grab = req.grab.map(|(seat, serial)| {
+            crate::platform::wayland::popup::wire::WireGrabRequest {
+                seat,
+                serial,
+                required: req.grab_required,
+            }
+        });
+        let opened = crate::platform::wayland::popup::wire::open_for_window(
+            self.key(req.id),
+            &window,
+            req.parent_popup,
+            req.placement,
+            req.scale_factor,
+            grab,
+        )?;
+        self.display_ptr = Some(opened.display_ptr);
+        Ok(opened.grab_attached)
+    }
+
+    fn ack_configure(&mut self, id: PopupId, serial: u32, width: f32, height: f32) {
+        if let Some(ptr) = self.display_ptr {
+            crate::platform::wayland::popup::wire::ack_configure(ptr, self.key(id), serial, width, height);
+        }
+    }
+
+    fn reposition(
+        &mut self,
+        id: PopupId,
+        placement: &PopupPlacement,
+        scale_factor: f32,
+        token: u32,
+    ) -> Result<(), PopupFallbackReason> {
+        let ptr = self.display_ptr.ok_or(PopupFallbackReason::BackendError)?;
+        crate::platform::wayland::popup::wire::reposition(ptr, self.key(id), placement, scale_factor, token)
+    }
+
+    fn set_buffer_scale(&mut self, id: PopupId, scale_factor: f32) {
+        if let Some(ptr) = self.display_ptr {
+            crate::platform::wayland::popup::wire::set_buffer_scale(ptr, self.key(id), scale_factor);
+        }
+    }
+
+    fn destroy(&mut self, id: PopupId) {
+        if let Some(ptr) = self.display_ptr {
+            crate::platform::wayland::popup::wire::destroy_popup(ptr, self.key(id));
+        }
+    }
+
+    fn drain_events(&mut self) -> Vec<BackendEvent> {
+        let Some(ptr) = self.display_ptr else {
+            return Vec::new();
+        };
+        use crate::platform::wayland::popup::wire::WirePopupEvent;
+        crate::platform::wayland::popup::wire::drain_events(ptr, self.host_id)
+            .into_iter()
+            .map(|ev| match ev {
+                WirePopupEvent::Configured { id, serial, x, y, width, height } => {
+                    BackendEvent::Configured {
+                        id,
+                        serial,
+                        rect: PopupAnchorRect::new(x as f32, y as f32, width as f32, height as f32),
+                    }
+                }
+                WirePopupEvent::Repositioned { id, token } => {
+                    BackendEvent::Repositioned { id, token }
+                }
+                WirePopupEvent::PopupDone { id } => BackendEvent::PopupDone { id },
+                WirePopupEvent::PreferredScale { id, scale_factor } => {
+                    BackendEvent::PreferredScale { id, scale_factor }
+                }
+                WirePopupEvent::KeyboardFocus { id, focused } => {
+                    BackendEvent::KeyboardFocus { id, focused }
+                }
+                WirePopupEvent::EscapePressed { id } => BackendEvent::EscapePressed { id },
+                WirePopupEvent::PointerButton { id, seat, serial, pressed, x, y } => {
+                    BackendEvent::PointerButton { id, seat, serial, pressed, x, y }
+                }
+                WirePopupEvent::SeatRemoved { seat } => BackendEvent::SeatRemoved { seat },
+                WirePopupEvent::DisplayLost => BackendEvent::DisplayLost,
+            })
+            .collect()
+    }
+
+    fn shutdown(&mut self) {
+        if let Some(ptr) = self.display_ptr.take() {
+            crate::platform::wayland::popup::wire::forget_host(ptr, self.host_id);
+        }
+        self.serial_guard = None;
+    }
+}
+
+#[cfg(not(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android"))))]
+pub(super) struct UnsupportedBackend;
+
+#[cfg(not(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android"))))]
+impl PopupBackend for UnsupportedBackend {
+    fn is_supported(&self, _: Option<&WindowHandle>) -> bool {
+        false
+    }
+
+    fn attach_parent(&mut self, _: &WindowHandle) {}
+
+    fn latest_input_serial(&mut self, _: Option<&WindowHandle>) -> Option<(u32, u32, PopupInputKind)> {
+        None
+    }
+
+    fn open(
+        &mut self,
+        _: Option<&WindowHandle>,
+        _: BackendOpenRequest<'_>,
+    ) -> Result<bool, PopupFallbackReason> {
+        Err(PopupFallbackReason::UnsupportedPlatform)
+    }
+
+    fn ack_configure(&mut self, _: PopupId, _: u32, _: f32, _: f32) {}
+
+    fn reposition(
+        &mut self,
+        _: PopupId,
+        _: &PopupPlacement,
+        _: f32,
+        _: u32,
+    ) -> Result<(), PopupFallbackReason> {
+        Err(PopupFallbackReason::UnsupportedPlatform)
+    }
+
+    fn set_buffer_scale(&mut self, _: PopupId, _: f32) {}
+
+    fn destroy(&mut self, _: PopupId) {}
+
+    fn drain_events(&mut self) -> Vec<BackendEvent> {
+        Vec::new()
+    }
+
+    fn shutdown(&mut self) {}
+}
+
+pub(super) enum HostBackend {
+    #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
+    Wayland(WaylandBackend),
+    #[cfg(not(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android"))))]
+    Unsupported(UnsupportedBackend),
+    #[cfg(test)]
+    Mock(Box<dyn PopupBackend>),
+}
+
+impl HostBackend {
+    pub(super) fn as_ref(&self) -> &dyn PopupBackend {
+        match self {
+            #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
+            Self::Wayland(b) => b,
+            #[cfg(not(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android"))))]
+            Self::Unsupported(b) => b,
+            #[cfg(test)]
+            Self::Mock(b) => &**b,
+        }
+    }
+
+    pub(super) fn as_mut(&mut self) -> &mut dyn PopupBackend {
+        match self {
+            #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
+            Self::Wayland(b) => b,
+            #[cfg(not(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android"))))]
+            Self::Unsupported(b) => b,
+            #[cfg(test)]
+            Self::Mock(b) => &mut **b,
+        }
+    }
+}
