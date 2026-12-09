@@ -133,11 +133,10 @@ enum Dst {
     Rect { texture: wgpu::Texture, x: u32, y: u32, width: u32, height: u32, bytes_per_row: u32 },
 }
 
-struct Pending {
-    src: wgpu::Buffer,
-    offset: u64,
-    size: u64,
-    dst: Dst,
+enum Pending {
+    Write { src: wgpu::Buffer, offset: u64, size: u64, dst: Dst },
+    /// GPU-to-GPU copy of `width × height` texels at origin `(0, 0)` from `src` to `dst`.
+    CopyTexture { src: wgpu::Texture, dst: wgpu::Texture, width: u32, height: u32 },
 }
 
 struct Inner {
@@ -233,7 +232,7 @@ impl Staging {
         if cfg!(target_arch = "wasm32") { return s.queue.write_buffer(buffer, offset, data); }
         let size = data.len() as u64;
         let (src, at) = s.stage(size, wgpu::MAP_ALIGNMENT, self, |view| view.slice(..data.len()).copy_from_slice(data));
-        s.pending.push(Pending { src, offset: at, size, dst: Dst::Buffer(buffer.clone(), offset) });
+        s.pending.push(Pending::Write { src, offset: at, size, dst: Dst::Buffer(buffer.clone(), offset) });
     }
 
     /// Stages a write of full-width rows of `texture` from row `y`. `rows` holds them tightly
@@ -303,12 +302,35 @@ impl Staging {
                 view.slice(start..start + line.len()).copy_from_slice(line);
             }
         });
-        s.pending.push(Pending {
+        s.pending.push(Pending::Write {
             src,
             offset: at,
             size,
             dst: Dst::Rect { texture: texture.clone(), x, y, width, height, bytes_per_row: padded as u32 },
         });
+    }
+
+    /// Stages a GPU-to-GPU copy of rows `0..rows` from `src` into `dst`, ordered strictly after
+    /// earlier staged writes to `src` and strictly before later writes to `dst`.
+    pub fn copy_texture_rows(&self, src: &wgpu::Texture, dst: &wgpu::Texture, rows: u32) {
+        let width = src.width().min(dst.width());
+        let height = rows.min(src.height()).min(dst.height());
+        if width == 0 || height == 0 { return; }
+        let mut s = self.lock();
+        if cfg!(target_arch = "wasm32") {
+            let mut encoder = s.device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("rune staging copy_texture_rows"),
+            });
+            encoder.copy_texture_to_texture(
+                src.as_image_copy(),
+                dst.as_image_copy(),
+                wgpu::Extent3d { width, height, depth_or_array_layers: 1 },
+            );
+            s.queue.submit([encoder.finish()]);
+            return;
+        }
+        s.pending.push(Pending::CopyTexture { src: src.clone(), dst: dst.clone(), width, height });
+        self.busy.store(true, Ordering::Release);
     }
 
     /// Records the pending writes into `encoder` here, ahead of what is recorded after them.
@@ -318,6 +340,7 @@ impl Staging {
         if !busy && !self.oversized_active.load(Ordering::Acquire) { return; }
         let mut s = self.lock();
         if s.pending.is_empty() && s.active.is_empty() {
+            self.busy.store(false, Ordering::Release);
             s.step_oversized(self, oversized::Event::Flush { had_oversized: false });
             return;
         }
@@ -333,7 +356,13 @@ impl Staging {
         if !self.busy() { return; }
         let mut s = self.lock();
         if s.pending.is_empty() { return; }
+        let copy_only = s.active.is_empty();
         s.copy(encoder);
+        if copy_only {
+            let mut guard = LostGuard { ran: false, lost: self.lost.clone() };
+            encoder.on_submitted_work_done(move || guard.complete());
+            self.busy.store(false, Ordering::Release);
+        }
         s.stats.flushes += 1;
     }
 
@@ -401,7 +430,11 @@ impl Staging {
 
 impl Inner {
     fn has_pending_texture(&self, texture: &wgpu::Texture) -> bool {
-        self.pending.iter().any(|p| matches!(&p.dst, Dst::Rect { texture: t, .. } if t == texture))
+        self.pending.iter().any(|p| match p {
+            Pending::Write { dst: Dst::Rect { texture: t, .. }, .. } => t == texture,
+            Pending::CopyTexture { src, dst, .. } => src == texture || dst == texture,
+            Pending::Write { dst: Dst::Buffer(..), .. } => false,
+        })
     }
 
     fn oversized_bytes(&self) -> u64 {
@@ -571,7 +604,12 @@ impl Inner {
     }
 
     fn encode(&mut self, encoder: &mut wgpu::CommandEncoder, staging: &Staging) {
+        let had_pending = !self.pending.is_empty();
         self.copy(encoder);
+        if had_pending && self.active.is_empty() {
+            let mut guard = LostGuard { ran: false, lost: staging.lost.clone() };
+            encoder.on_submitted_work_done(move || guard.complete());
+        }
         let mut had_oversized = false;
         for mut chunk in self.active.drain(..) {
             let size = chunk.buffer.size();
@@ -612,14 +650,25 @@ impl Inner {
     /// Records the pending copies; their chunks stay mapped and active.
     fn copy(&mut self, encoder: &mut wgpu::CommandEncoder) {
         for p in self.pending.drain(..) {
-            match p.dst {
-                Dst::Buffer(buffer, offset) => encoder.copy_buffer_to_buffer(&p.src, p.offset, &buffer, offset, p.size),
-                Dst::Rect { texture, x, y, width, height, bytes_per_row } => encoder.copy_buffer_to_texture(
-                    wgpu::TexelCopyBufferInfo { buffer: &p.src, layout: wgpu::TexelCopyBufferLayout {
-                        offset: p.offset, bytes_per_row: Some(bytes_per_row), rows_per_image: None } },
-                    wgpu::TexelCopyTextureInfo { texture: &texture, mip_level: 0, origin: wgpu::Origin3d { x, y, z: 0 }, aspect: wgpu::TextureAspect::All },
-                    wgpu::Extent3d { width, height, depth_or_array_layers: 1 },
-                ),
+            match p {
+                Pending::Write { src, offset, size, dst: Dst::Buffer(buffer, dst_offset) } => {
+                    encoder.copy_buffer_to_buffer(&src, offset, &buffer, dst_offset, size);
+                }
+                Pending::Write { src, offset, dst: Dst::Rect { texture, x, y, width, height, bytes_per_row }, .. } => {
+                    encoder.copy_buffer_to_texture(
+                        wgpu::TexelCopyBufferInfo { buffer: &src, layout: wgpu::TexelCopyBufferLayout {
+                            offset, bytes_per_row: Some(bytes_per_row), rows_per_image: None } },
+                        wgpu::TexelCopyTextureInfo { texture: &texture, mip_level: 0, origin: wgpu::Origin3d { x, y, z: 0 }, aspect: wgpu::TextureAspect::All },
+                        wgpu::Extent3d { width, height, depth_or_array_layers: 1 },
+                    );
+                }
+                Pending::CopyTexture { src, dst, width, height } => {
+                    encoder.copy_texture_to_texture(
+                        src.as_image_copy(),
+                        dst.as_image_copy(),
+                        wgpu::Extent3d { width, height, depth_or_array_layers: 1 },
+                    );
+                }
             }
         }
         self.pending_bytes = 0;

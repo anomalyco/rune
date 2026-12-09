@@ -33,7 +33,7 @@ pub use fill::{fill_shared, share_rows};
 pub use lanes::{F4, Lanes, Portable};
 pub(crate) use store::{Found, Glyph, Key};
 #[doc(hidden)]
-pub use store::{OutlineStore, Support, WIDTH};
+pub use store::{OutlineBacking, OutlineStore, Support, WIDTH};
 
 use skrifa::raw::TableProvider;
 use skrifa::MetadataProvider;
@@ -85,6 +85,20 @@ impl Hinting {
             Hinting::TrueType(ppem) => u64::from(ppem.to_bits()),
             Hinting::Auto(ppem) => 1 << 32 | u64::from(ppem.to_bits()),
             Hinting::Vertical(ppem) => 2 << 32 | u64::from(ppem.to_bits()),
+        }
+    }
+
+    /// Reconstructs the [`Hinting`] value previously encoded by [`Self::key`].
+    pub(crate) fn from_key(bits: u64) -> Self {
+        if bits == 0 {
+            return Hinting::None;
+        }
+        let ppem = f32::from_bits(bits as u32);
+        match bits >> 32 {
+            0 => Hinting::TrueType(ppem),
+            1 => Hinting::Auto(ppem),
+            2 => Hinting::Vertical(ppem),
+            _ => Hinting::None,
         }
     }
 }

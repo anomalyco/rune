@@ -301,3 +301,260 @@ fn drain_dirty_rects_uploads_exact_sub_row_and_multi_row_deltas() {
     let (y0, bytes) = partial.take_dirty().expect("partial take_dirty");
     assert_eq!((y0, bytes.len()), (0, 50 * 16));
 }
+
+#[test]
+fn gpu_backing_retains_only_pending_tail_and_drops_gauge_to_zero_after_drain() {
+    let mut cpu = OutlineStore::default();
+    let mut gpu = OutlineStore::default();
+    let mut vram = vec![[0u32; 4]; WIDTH as usize * 4];
+    fn apply(vram: &mut [[u32; 4]], x: u32, y: u32, w: u32, h: u32, bytes: &[u8]) {
+        let src: &[[u32; 4]] = bytemuck::cast_slice(bytes);
+        assert_eq!(src.len(), (w * h) as usize);
+        for row in 0..h as usize {
+            let dst = (y as usize + row) * WIDTH as usize + x as usize;
+            vram[dst..dst + w as usize].copy_from_slice(&src[row * w as usize..(row + 1) * w as usize]);
+        }
+    }
+
+    // Frame 1: initial upload in Cpu mode, then transition to Gpu drops CPU shadow & gauge to 0 B.
+    let g1_cpu = match cpu.glyph(key(1), || Some(built_dummy(11))) { Found::Outline(g) => g, _ => panic!() };
+    let g1_gpu = match gpu.glyph(key(1), || Some(built_dummy(11))) { Found::Outline(g) => g, _ => panic!() };
+    assert_eq!(g1_cpu.record, g1_gpu.record);
+    assert!(gpu.cpu_texel_bytes() > 0);
+    assert!(gpu.gauge.bytes() > 0);
+
+    gpu.drain_dirty_rects(|x, y, w, h, b| apply(&mut vram, x, y, w, h, b));
+    assert!(!gpu.set_backing(OutlineBacking::Gpu));
+    assert_eq!(gpu.backing(), OutlineBacking::Gpu);
+    assert_eq!(gpu.cpu_texel_bytes(), 0, "GPU backing drops retained CPU texels to 0 B");
+    assert_eq!(gpu.gauge.bytes(), 0, "rune.text.outline gauge drops to 0 B steady-state");
+    assert!(!gpu.has_full_cpu_texels());
+    assert_eq!(gpu.gpu_uploaded_texels(), cpu.used_len());
+    assert!(gpu.used_texels().is_empty());
+    assert_eq!(&vram[..cpu.used_len()], cpu.used_texels());
+
+    // Frame 2: incremental appends in Gpu mode keep only the small pending delta, preserve
+    // monotonic offsets, upload exact sub-row rects, and drop back to 0 B after drain.
+    let g2_cpu = match cpu.glyph(key(2), || Some(built_dummy(22))) { Found::Outline(g) => g, _ => panic!() };
+    let g2_gpu = match gpu.glyph(key(2), || Some(built_dummy(22))) { Found::Outline(g) => g, _ => panic!() };
+    let h_cpu = cpu.hint([1.5; 11]);
+    let h_gpu = gpu.hint([1.5; 11]);
+    assert_eq!(g2_cpu.record, g2_gpu.record);
+    assert_eq!(h_cpu, h_gpu);
+    assert!(gpu.cpu_texel_bytes() > 0 && gpu.cpu_texel_bytes() < WIDTH as usize * 16);
+    assert_eq!(gpu.gauge.bytes(), gpu.cpu_texel_bytes());
+
+    let mut rects = Vec::new();
+    gpu.drain_dirty_rects(|x, y, w, h, b| {
+        rects.push((x, y, w, h, b.len()));
+        apply(&mut vram, x, y, w, h, b);
+    });
+    assert_eq!(rects, vec![(5, 0, 7, 1, 7 * 16)]);
+    assert_eq!(gpu.cpu_texel_bytes(), 0);
+    assert_eq!(gpu.gauge.bytes(), 0);
+    assert_eq!(&vram[..cpu.used_len()], cpu.used_texels());
+
+    // Cached lookup for already-uploaded glyph hits without allocating CPU texels.
+    let mut calls = 0usize;
+    let Found::Outline(cached) = gpu.glyph(key(1), || { calls += 1; Some(built_dummy(99)) }) else { panic!() };
+    assert_eq!(calls, 0);
+    assert_eq!(cached.record, g1_gpu.record);
+    assert_eq!(gpu.cpu_texel_bytes(), 0);
+    assert_eq!(gpu.gauge.bytes(), 0);
+}
+
+#[test]
+fn gpu_backing_growth_copy_rows_and_delta_upload_match_cpu_reference_bit_for_bit() {
+    let mut cpu = OutlineStore::default();
+    let mut gpu = OutlineStore::default();
+    let mut tex_rows = 2u32;
+    let mut vram = vec![[0u32; 4]; WIDTH as usize * tex_rows as usize];
+
+    fn apply(vram: &mut [[u32; 4]], x: u32, y: u32, w: u32, h: u32, bytes: &[u8]) {
+        let src: &[[u32; 4]] = bytemuck::cast_slice(bytes);
+        assert_eq!(src.len(), (w * h) as usize);
+        for row in 0..h as usize {
+            let dst = (y as usize + row) * WIDTH as usize + x as usize;
+            vram[dst..dst + w as usize].copy_from_slice(&src[row * w as usize..(row + 1) * w as usize]);
+        }
+    }
+
+    // Fill 1.5 rows (1536 texels), upload, switch to Gpu mode (dropping CPU prefix).
+    let first = Built {
+        texels: (0..1536usize).map(|i| [i as u32, 0, 0xA5, i as u32 ^ 0x5A]).collect(),
+        bbox: [0.0; 4],
+        upem: 1000.0,
+    };
+    assert!(matches!(cpu.glyph(key(10), || Some(Built { texels: first.texels.clone(), ..first })), Found::Outline(_)));
+    assert!(matches!(gpu.glyph(key(10), || Some(first)), Found::Outline(_)));
+    gpu.drain_dirty_rects(|x, y, w, h, b| apply(&mut vram, x, y, w, h, b));
+    gpu.set_backing(OutlineBacking::Gpu);
+    assert_eq!(gpu.gpu_uploaded_rows(), 2);
+    assert_eq!(gpu.cpu_texel_bytes(), 0);
+
+    // Push 2.5 more rows (crossing row 1 mid-row -> rows 2, 3 -> row 4), forcing texture growth
+    // from 2 rows -> 8 rows via GPU-to-GPU copy of `0..gpu_uploaded_rows()` + delta upload.
+    let second = Built {
+        texels: (0..2560usize).map(|i| [10_000 + i as u32, 0, 0x3C, i as u32]).collect(),
+        bbox: [0.0; 4],
+        upem: 1000.0,
+    };
+    let g2_cpu = match cpu.glyph(key(11), || Some(Built { texels: second.texels.clone(), ..second })) {
+        Found::Outline(g) => g,
+        _ => panic!(),
+    };
+    let g2_gpu = match gpu.glyph(key(11), || Some(second)) {
+        Found::Outline(g) => g,
+        _ => panic!(),
+    };
+    assert_eq!(g2_cpu.record, g2_gpu.record);
+    assert!(gpu.rows() > tex_rows);
+
+    // Simulate Renderer::upload_outlines growth path: allocate taller texture, GPU-copy old rows,
+    // then drain only the pending delta rects.
+    let new_rows = gpu.rows().next_power_of_two();
+    let mut grown = vec![[0u32; 4]; WIDTH as usize * new_rows as usize];
+    let copy_rows = gpu.gpu_uploaded_rows().min(tex_rows);
+    let copy_len = copy_rows as usize * WIDTH as usize;
+    grown[..copy_len].copy_from_slice(&vram[..copy_len]);
+    vram = grown;
+    tex_rows = new_rows;
+    assert_eq!(tex_rows, 8);
+
+    let mut rects = Vec::new();
+    gpu.drain_dirty_rects(|x, y, w, h, b| {
+        rects.push((x, y, w, h));
+        apply(&mut vram, x, y, w, h, b);
+    });
+    assert_eq!(rects.len(), 3, "partial row 1 + full rows 2..3 + partial row 4: {rects:?}");
+    assert_eq!(gpu.cpu_texel_bytes(), 0);
+    assert_eq!(gpu.gauge.bytes(), 0);
+    assert_eq!(&vram[..cpu.used_len()], cpu.used_texels(), "GPU copy + delta matches full CPU shadow bit-for-bit");
+}
+
+#[test]
+fn gpu_backing_invalidate_and_cpu_fallback_reset_cleanly_and_reextract() {
+    let mut store = OutlineStore::default();
+    // Switching to Gpu while dirty texels are still pending preserves them until drained.
+    let Found::Outline(g0) = store.glyph(key(1), || Some(built_dummy(5))) else { panic!() };
+    assert!(!store.set_backing(OutlineBacking::Gpu));
+    assert!(store.has_records());
+    // Before first drain (`texel_base == 0`), invalidate & set_backing(Cpu) do NOT discard pending records.
+    assert!(!store.invalidate());
+    assert!(store.has_records());
+    assert!(!store.set_backing(OutlineBacking::Cpu));
+    assert_eq!(store.backing(), OutlineBacking::Cpu);
+    assert_eq!(store.texel(g0.record)[0], g0.record + 1);
+
+    // Now upload & switch to Gpu so CPU prefix is dropped (`texel_base > 0`).
+    store.drain_dirty_rects(|_, _, _, _, _| {});
+    assert!(!store.set_backing(OutlineBacking::Gpu));
+    assert_eq!(store.cpu_texel_bytes(), 0);
+    assert!(store.gpu_uploaded_texels() > 0);
+    let gen_before = store.generation();
+
+    // Device loss / lost staging: invalidate() resets store cleanly and returns true.
+    assert!(store.invalidate(), "Gpu invalidate with dropped prefix must reset and return true");
+    assert!(!store.has_records());
+    assert_eq!(store.used_len(), 0);
+    assert_eq!(store.gpu_uploaded_texels(), 0);
+    assert_eq!(store.cpu_texel_bytes(), 0);
+    assert_eq!(store.gauge.bytes(), 0);
+    assert!(store.generation() > gen_before);
+    assert_eq!(store.backing(), OutlineBacking::Gpu);
+
+    // Re-extracting after device loss starts cleanly at record 1 with valid pending texels.
+    let Found::Outline(rebuilt) = store.glyph(key(1), || Some(built_dummy(7))) else { panic!() };
+    assert_eq!(rebuilt.record, 1);
+    assert!(store.has_cpu_record(rebuilt.record, 0));
+    store.drain_dirty_rects(|_, _, _, _, _| {});
+    assert_eq!(store.cpu_texel_bytes(), 0);
+    assert_eq!(store.gauge.bytes(), 0);
+
+    // CPU fallback (Gpu -> Cpu after drop) resets cleanly, returns true, and restores full Cpu mode.
+    let gen_before_fallback = store.generation();
+    assert!(store.set_backing(OutlineBacking::Cpu), "Gpu -> Cpu with dropped prefix must reset and return true");
+    assert_eq!(store.backing(), OutlineBacking::Cpu);
+    assert!(!store.has_records());
+    assert!(store.has_full_cpu_texels());
+    assert!(store.generation() > gen_before_fallback);
+    let Found::Outline(cpu_again) = store.glyph(key(1), || Some(built_dummy(9))) else { panic!() };
+    assert_eq!(cpu_again.record, 1);
+    assert!(store.has_cpu_record(cpu_again.record, 0));
+    assert_eq!(store.used_texels().len(), 5);
+}
+
+#[test]
+fn gpu_backing_reextracts_on_demand_for_copy_glyph_mask_and_mask_cache() {
+    use crate::{FontSmoothing, TextStyle, TextSystem};
+
+    // Build two identical Windfoil TextSystems with Drawn support: keep one in Cpu mode as ground
+    // truth, and drop CPU outline texels in the other (`OutlineBacking::Gpu`).
+    let mut cpu_ts = TextSystem::default();
+    let mut gpu_ts = TextSystem::default();
+    for ts in [&mut cpu_ts, &mut gpu_ts] {
+        ts.set_font_smoothing(FontSmoothing::WindfoilChromium);
+        ts.atlas.outlines.set_support(Support::Drawn);
+    }
+    let style = TextStyle::new(16.0, 400.0);
+    let layout_cpu = cpu_ts.layout_rich("Gradient & Cache 42", &[], style, 1.0, None);
+    let layout_gpu = gpu_ts.layout_rich("Gradient & Cache 42", &[], style, 1.0, None);
+    let mut quads_cpu = Vec::new();
+    let mut quads_gpu = Vec::new();
+    cpu_ts.glyphs_for_layout(&layout_cpu, 1.0, [0.0, 0.0], true, &mut quads_cpu);
+    gpu_ts.glyphs_for_layout(&layout_gpu, 1.0, [0.0, 0.0], true, &mut quads_gpu);
+    assert!(!quads_gpu.is_empty());
+    assert!(gpu_ts.atlas.outlines.has_records());
+
+    // Simulate GPU upload + CPU shadow drop on `gpu_ts`.
+    gpu_ts.atlas.outlines.drain_dirty_rects(|_, _, _, _, _| {});
+    gpu_ts.atlas.outlines.set_backing(OutlineBacking::Gpu);
+    assert_eq!(gpu_ts.atlas.outlines.cpu_texel_bytes(), 0);
+    assert_eq!(gpu_ts.atlas.outlines.gauge.bytes(), 0);
+
+    // 1. `TextSystem::copy_glyph_mask` (gradient text path) matches CPU ground truth byte-for-byte.
+    let mut mask_cpu = Vec::new();
+    let mut mask_gpu = Vec::new();
+    let mut compared = 0usize;
+    for (qc, qg) in quads_cpu.iter().zip(&quads_gpu) {
+        let dc = cpu_ts.copy_glyph_mask(qc, &mut mask_cpu);
+        let dg = gpu_ts.copy_glyph_mask(qg, &mut mask_gpu);
+        assert_eq!(dg, dc, "copy_glyph_mask dimensions must match in Gpu outline mode");
+        if dc.is_some() {
+            assert_eq!(mask_gpu, mask_cpu, "copy_glyph_mask bytes must match CPU reference");
+            assert!(mask_gpu.iter().any(|&b| b > 0), "re-extracted mask must not be blank");
+            compared += 1;
+        }
+    }
+    assert!(compared > 0, "expected at least one non-empty Windfoil glyph mask");
+    // On-demand re-extraction must leave the store's steady-state CPU texels at 0 B.
+    assert_eq!(gpu_ts.atlas.outlines.cpu_texel_bytes(), 0);
+
+    // 2. `Atlas::invalidate_outlines` in Gpu mode forgets stale GPU-filled masks cleanly.
+    assert!(gpu_ts.atlas.has_pending_fills());
+    gpu_ts.atlas.invalidate_outlines();
+    assert!(!gpu_ts.atlas.outlines.has_records());
+    assert!(!gpu_ts.atlas.has_pending_fills());
+}
+#[test]
+fn from_texels_preserves_unuploaded_data_on_gpu_switch_and_take_dirty_keeps_gpu_pending() {
+    // 1. Fresh `from_texels` followed immediately by `set_backing(Gpu)` must preserve all texels
+    // until `drain_dirty_rects` actually consumes them.
+    let mut store = OutlineStore::from_texels(vec![[0, 0, 0, 0], [1, 2, 3, 4], [5, 6, 7, 8]]);
+    assert!(!store.set_backing(OutlineBacking::Gpu));
+    assert!(store.has_full_cpu_texels());
+    let mut uploaded = Vec::new();
+    store.drain_dirty_rects(|x, y, w, h, b| uploaded.push((x, y, w, h, b.len())));
+    assert_eq!(uploaded, vec![(0, 0, 3, 1, 3 * 16)]);
+    assert_eq!(store.cpu_texel_bytes(), 0);
+    assert_eq!(store.gpu_uploaded_texels(), 3);
+
+    // 2. `take_dirty()` in Gpu mode after drop (`texel_base > 0`) must return None WITHOUT wiping
+    // pending `dirty_texels` needed by `drain_dirty_rects`.
+    let Found::Outline(_) = store.glyph(key(77), || Some(built_dummy(77))) else { panic!() };
+    assert!(store.take_dirty().is_none());
+    uploaded.clear();
+    store.drain_dirty_rects(|x, y, w, h, b| uploaded.push((x, y, w, h, b.len())));
+    assert_eq!(uploaded, vec![(3, 0, 4, 1, 4 * 16)]);
+    assert_eq!(store.cpu_texel_bytes(), 0);
+}

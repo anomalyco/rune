@@ -256,7 +256,7 @@ impl tracks::MotionState {
         // Colour glyphs live in the image atlas, which may move them before the flight ends.
         let glyphs = paint.glyph_scratch.iter().filter(|q| q.color == 0 && q.rect[1] < clip[3] * scale && q.rect[1] + q.rect[3] > clip[1] * scale)
             .map(|q| glyph(q, premul(color, 1.0, srgb), clip.map(|v| v * scale), [0.0; 4])).collect();
-        self.flights.push(TextFlight::new(source, target, rect, clip, glyphs, scale, t));
+        self.flights.push(TextFlight::new(source, target, rect, clip, glyphs, scale, t).with_outline_generation(text.atlas.outlines.generation()));
     }
 
     /// `Tx::launch`, before the commit: where the source's text starts on screen (on the source

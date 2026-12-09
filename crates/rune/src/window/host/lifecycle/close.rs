@@ -589,7 +589,7 @@ impl Host {
             rt.set_wayland_blur_materials(false);
             rt.set_backdrop_opaque_fallback(false);
         }
-        rt.text.atlas.invalidate();
+        rt.invalidate_text_atlas();
         rt.drop_images();
     }
 

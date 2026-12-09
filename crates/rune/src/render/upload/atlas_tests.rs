@@ -447,6 +447,10 @@ fn gpu_prepare_drops_flat_cpu_page_shadows_and_survives_invalidate() {
     renderer.prepare(device, queue, &mut text.atlas, &[], SIZE);
     assert_eq!(text.atlas.backing(), crate::text::AtlasBacking::Gpu);
     assert!(text.atlas.data.is_empty() && text.atlas.data.capacity() == 0, "flat CPU shadow dropped");
+    if !cfg!(target_vendor = "apple") {
+        assert_eq!(text.atlas.outlines.backing(), crate::text::OutlineBacking::Gpu);
+        assert_eq!(text.atlas.outlines.cpu_texel_bytes(), 0, "outline CPU texel shadow dropped after upload");
+    }
 
     // Incremental icon upload in GPU mode allocates zero flat page bytes.
     text.begin_frame();
@@ -459,9 +463,14 @@ fn gpu_prepare_drops_flat_cpu_page_shadows_and_survives_invalidate() {
         assert_page_matches(device, queue, &renderer.atlas, &text.atlas, 0, "incremental GPU-backed upload");
     }
 
-    // Fresh renderer + invalidate() recovers every live icon with 0 flat CPU shadow bytes.
+    // Fresh renderer + invalidate() resets GPU-dropped outlines cleanly and recovers every live
+    // icon with 0 flat CPU shadow bytes.
     drop(renderer);
     text.atlas.invalidate();
+    if !cfg!(target_vendor = "apple") {
+        assert!(!text.atlas.outlines.has_records(), "GPU-backed outline store resets cleanly on invalidate");
+        outlined(&mut text.atlas);
+    }
     let mut recovered = Renderer::new(device, OFFSCREEN_FORMAT);
     recovered.prepare(device, queue, &mut text.atlas, &[], SIZE);
     recovered.submit_uploads();

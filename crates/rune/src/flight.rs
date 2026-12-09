@@ -60,6 +60,7 @@ pub(crate) struct TextFlight {
     pub clip: [f32; 4],
     pub source_alpha: f32,
     pub target_alpha: f32,
+    pub outline_generation: u64,
 }
 
 impl TextFlight {
@@ -68,7 +69,13 @@ impl TextFlight {
         progress.animate_to(1.0, GROWTH, now);
         Self { source_key, target_key, source, source_clip, glyphs, scale,
             destination: source, progress, born: now, presented: source,
-            clip: source_clip, source_alpha: 1.0, target_alpha: 0.0 }
+            clip: source_clip, source_alpha: 1.0, target_alpha: 0.0, outline_generation: 0 }
+    }
+
+    /// Tags this flight with the `OutlineStore::generation()` active when its glyphs were captured.
+    pub fn with_outline_generation(mut self, outline_generation: u64) -> Self {
+        self.outline_generation = outline_generation;
+        self
     }
 
     pub fn progress(&self, now: f64, reduced: bool) -> f32 {

@@ -230,7 +230,7 @@ impl PopupSurface {
         let target_format = crate::window::blend_target(config.format, effective_srgb);
         crate::window::rebuild_renderer_core(&self.gpu.device, &mut renderer, target_format, rt);
         if !reused_renderer {
-            rt.text.atlas.invalidate();
+            rt.invalidate_text_atlas();
             rt.images.invalidate();
         }
         let alpha = crate::window::alpha_pass(&self.gpu, true, &config, target_format);

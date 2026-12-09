@@ -56,7 +56,7 @@ impl Host {
         drop(old_gpu);
         {
             let rt = self.app.rt_mut();
-            rt.text.atlas.invalidate();
+            rt.invalidate_text_atlas();
             rt.images.invalidate();
         }
         let features = self.app.compositor_features();

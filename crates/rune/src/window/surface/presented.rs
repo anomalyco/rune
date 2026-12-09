@@ -29,6 +29,7 @@ pub(crate) struct Presented {
     composed: bool,
     atlas_rasterized: u64,
     atlas_resets: u64,
+    outlines_gen: u64,
 }
 
 impl Presented {
@@ -84,11 +85,11 @@ impl Presented {
     pub(crate) fn record_core(this: &mut Option<Self>, rt: &RuntimeCore, config: &wgpu::SurfaceConfiguration, composed: bool) {
         let (clear, size, srgb, scale, window_scale, transparent) =
             (rt.clear_color(), (config.width, config.height), rt.srgb_blend(), rt.env.scale, rt.window_scale(), rt.transparent);
-        let (atlas_rasterized, atlas_resets) = (rt.text.atlas.rasterized(), rt.text.atlas.resets());
+        let (atlas_rasterized, atlas_resets, outlines_gen) = (rt.text.atlas.rasterized(), rt.text.atlas.resets(), rt.text.atlas.outlines.generation());
         let p = this.get_or_insert_with(|| Self {
             valid: true, instances: Vec::new(), surfaces: Vec::new(), materials: Vec::new(), native_views: Vec::new(),
             clear, size, format: config.format, srgb, scale, window_scale, transparent, composed,
-            atlas_rasterized, atlas_resets,
+            atlas_rasterized, atlas_resets, outlines_gen,
         });
         p.valid = true;
         p.surfaces.clear();
@@ -102,8 +103,8 @@ impl Presented {
             p.materials.extend_from_slice(rt.system_materials());
             p.native_views.extend(rt.native_views().iter().map(crate::native_view::NativeViewDraw::stamp));
         }
-        (p.clear, p.size, p.format, p.srgb, p.scale, p.window_scale, p.transparent, p.composed, p.atlas_rasterized, p.atlas_resets) =
-            (clear, size, config.format, srgb, scale, window_scale, transparent, composed, atlas_rasterized, atlas_resets);
+        (p.clear, p.size, p.format, p.srgb, p.scale, p.window_scale, p.transparent, p.composed, p.atlas_rasterized, p.atlas_resets, p.outlines_gen) =
+            (clear, size, config.format, srgb, scale, window_scale, transparent, composed, atlas_rasterized, atlas_resets, outlines_gen);
     }
 
     /// Whether a timer frame `rt` built before taking a drawable can go without one: nothing
@@ -143,7 +144,7 @@ impl Presented {
             && self.native_views.iter().zip(rt.native_views()).all(|(shown, draw)| *shown == draw.stamp())
             && self.surfaces.len() == rt.surfaces.len()
             && self.surfaces.iter().zip(&rt.surfaces).all(|(shown, draw)| *shown == draw.stamp())
-            && self.atlas_rasterized == atlas.rasterized() && self.atlas_resets == atlas.resets()
+            && self.atlas_rasterized == atlas.rasterized() && self.atlas_resets == atlas.resets() && self.outlines_gen == atlas.outlines.generation()
             && atlas.dirty.is_none() && atlas.pages.iter().all(|p| p.dirty.is_none()) && !atlas.has_pending_fills()
             && rt.images.pages.iter().all(|p| p.dirty.is_none())
             && bytemuck::cast_slice::<_, u8>(&self.instances) == bytemuck::cast_slice::<_, u8>(&rt.instances)

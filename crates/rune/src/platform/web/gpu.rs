@@ -220,7 +220,7 @@ pub(super) fn gpu_side(
     renderer.attach_text(&mut rt.text.atlas);
     // Re-upload every placed glyph row and outline record on a fresh renderer (for example after
     // a WebGL2 context restore, where a previous renderer had already cleared `atlas.dirty`).
-    rt.text.atlas.invalidate();
+    rt.invalidate_text_atlas();
     let side = GpuSide {
         gpu,
         surface,

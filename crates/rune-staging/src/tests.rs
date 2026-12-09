@@ -691,12 +691,110 @@ fn write_texture_rect_aligns_buffer_offsets_to_512_bytes() {
     {
         let s = st.lock();
         assert_eq!(s.pending.len(), 3);
-        assert_eq!(s.pending[0].offset, 0);
-        assert_eq!(s.pending[1].offset, 512);
-        assert_eq!(s.pending[2].offset, 1024);
+        let offset_of = |p: &Pending| match p {
+            Pending::Write { offset, .. } => *offset,
+            Pending::CopyTexture { .. } => panic!("expected Write"),
+        };
+        assert_eq!(offset_of(&s.pending[0]), 0);
+        assert_eq!(offset_of(&s.pending[1]), 512);
+        assert_eq!(offset_of(&s.pending[2]), 1024);
         for p in &s.pending {
-            assert_eq!(p.offset % TEX_OFFSET_ALIGN, 0);
+            assert_eq!(offset_of(p) % TEX_OFFSET_ALIGN, 0);
         }
     }
     flush_and_wait(&device, &queue, &st);
+}
+
+#[test]
+fn copy_texture_rows_preserves_fifo_order_between_staged_writes() {
+    let Some((device, queue)) = gpu() else { return };
+    let make_copyable = |h: u32| {
+        device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("copyable staging texture"),
+            size: wgpu::Extent3d { width: 64, height: h, depth_or_array_layers: 1 },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba8Unorm,
+            usage: wgpu::TextureUsages::COPY_DST | wgpu::TextureUsages::COPY_SRC,
+            view_formats: &[],
+        })
+    };
+    let old = make_copyable(2);
+    let grown = make_copyable(4);
+    let st = Staging::new(&device, &queue);
+    let row0 = vec![0xAAu8; 64 * 4];
+    let row1 = vec![0xBBu8; 64 * 4];
+    let row2 = vec![0xCCu8; 64 * 4];
+    st.write_texture_rect(&old, 0, 0, 64, 1, &row0);
+    st.write_texture_rect(&old, 0, 1, 64, 1, &row1);
+    st.copy_texture_rows(&old, &grown, 2);
+    st.write_texture_rect(&grown, 0, 2, 64, 1, &row2);
+    {
+        let s = st.lock();
+        assert!(s.has_pending_texture(&old));
+        assert!(s.has_pending_texture(&grown));
+    }
+    flush_and_wait(&device, &queue, &st);
+
+    let readback = device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("copy_texture_rows readback"),
+        size: 64 * 4 * 4,
+        usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+        mapped_at_creation: false,
+    });
+    let mut enc = device.create_command_encoder(&Default::default());
+    enc.copy_texture_to_buffer(
+        grown.as_image_copy(),
+        wgpu::TexelCopyBufferInfo {
+            buffer: &readback,
+            layout: wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(256), rows_per_image: None },
+        },
+        wgpu::Extent3d { width: 64, height: 4, depth_or_array_layers: 1 },
+    );
+    queue.submit([enc.finish()]);
+    let slice = readback.slice(..);
+    slice.map_async(wgpu::MapMode::Read, |_| {});
+    device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
+    let got = slice.get_mapped_range().expect("mapped readback");
+    assert_eq!(&got[0..256], &row0[..]);
+    assert_eq!(&got[256..512], &row1[..]);
+    assert_eq!(&got[512..768], &row2[..]);
+    assert_eq!(&got[768..1024], &[0u8; 256]);
+}
+
+#[test]
+fn copy_only_record_clears_busy_and_tracks_dropped_encoder_loss() {
+    let Some((device, queue)) = gpu() else { return };
+    let make_copyable = |h: u32| {
+        device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("copy-only staging test"),
+            size: wgpu::Extent3d { width: 64, height: h, depth_or_array_layers: 1 },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba8Unorm,
+            usage: wgpu::TextureUsages::COPY_DST | wgpu::TextureUsages::COPY_SRC,
+            view_formats: &[],
+        })
+    };
+    let old = make_copyable(2);
+    let grown = make_copyable(4);
+    let st = Staging::new(&device, &queue);
+    st.copy_texture_rows(&old, &grown, 2);
+    assert!(st.busy());
+
+    let before_lost = st.lost();
+    {
+        let mut enc = device.create_command_encoder(&Default::default());
+        st.record(&mut enc);
+        assert!(!st.busy(), "copy-only record must clear busy once pending is drained");
+        // Drop encoder without submitting: LostGuard must increment `lost()`.
+    }
+    assert_eq!(st.lost(), before_lost + 1, "dropped unsubmitted copy-only record must increment lost()");
+
+    // Verify flush() with empty pending & active clears a stale busy flag safely.
+    let mut enc = device.create_command_encoder(&Default::default());
+    st.flush(&mut enc);
+    assert!(!st.busy());
 }

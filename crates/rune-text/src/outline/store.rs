@@ -12,6 +12,10 @@ use super::diagram::{
     ResolvedAnalyticPath, check_compiled_budget, compile_diagram_path_with_scale,
 };
 
+mod backing;
+pub use backing::OutlineBacking;
+use backing::push_texels;
+
 #[cfg(test)]
 #[path = "store_tests.rs"]
 mod store_tests;
@@ -79,9 +83,14 @@ pub(crate) enum Found {
 
 #[doc(hidden)]
 pub struct OutlineStore {
-    /// Whole rows of texels; `used` of them hold records. Texel 0 stays unused, so record 0
-    /// means none.
+    /// Backing mode (`Cpu` retains the full texel shadow; `Gpu` retains only the pending tail).
+    backing: OutlineBacking,
+    /// Whole rows of texels in `Cpu` mode, or only the pending tail starting at `texel_base` in
+    /// `Gpu` mode. Texel 0 stays unused, so record 0 means none.
     texels: Vec<[u32; 4]>,
+    /// Logical texel index corresponding to `texels[0]` (always `0` in `Cpu` mode or before the
+    /// first GPU upload drain; equals the uploaded prefix length once `Gpu` mode drops CPU texels).
+    texel_base: usize,
     used: usize,
     glyphs: HashMap<Key, Option<Glyph>, std::hash::BuildHasherDefault<rune_motion::Fx>>,
     /// Number of `None` entries currently cached in `glyphs`.
@@ -116,7 +125,9 @@ impl OutlineStore {
     /// An unallocated placeholder store, for [`crate::TextSystem::empty`].
     pub(crate) fn empty() -> Self {
         OutlineStore {
+            backing: OutlineBacking::Cpu,
             texels: Vec::new(),
+            texel_base: 0,
             used: 0,
             glyphs: Default::default(),
             empty_glyphs: 0,
@@ -175,11 +186,19 @@ impl OutlineStore {
 
     /// The record of a CoreGraphics hint transform (`HintTransform::values`), or 0 without room.
     pub(crate) fn hint(&mut self, values: [f64; 11]) -> u32 {
-        let bits = values.map(|v| (v as f32).to_bits());
+        self.push_hint_bits(values.map(|v| (v as f32).to_bits()))
+    }
+
+    /// Pushes raw f32-bit hint transform values, deduplicated by bit pattern, or 0 without room.
+    pub(crate) fn push_hint_bits(&mut self, bits: [u32; 11]) -> u32 {
         if let Some(&at) = self.hints.get(&bits) {
             return at;
         }
-        let texels = [[bits[0], bits[1], bits[2], bits[3]], [bits[4], bits[5], bits[6], bits[7]], [bits[8], bits[9], bits[10], 0]];
+        let texels = [
+            [bits[0], bits[1], bits[2], bits[3]],
+            [bits[4], bits[5], bits[6], bits[7]],
+            [bits[8], bits[9], bits[10], 0],
+        ];
         let Some(at) = self.push(&texels, false) else { return 0 };
         self.hints.insert(bits, at);
         at
@@ -188,7 +207,9 @@ impl OutlineStore {
     /// Appends `texels`, moving a glyph record's offsets (`relative`) to where it lands.
     fn push(&mut self, texels: &[[u32; 4]], relative: bool) -> Option<u32> {
         let record = push_texels(
+            self.backing,
             &mut self.texels,
+            &mut self.texel_base,
             &mut self.used,
             &mut self.dirty_texels,
             &mut self.gauge,
@@ -318,7 +339,9 @@ impl OutlineStore {
                 return DiagramPathResolution::Fallback(PathFallbackReason::OutlineStoreCapacity);
             }
             let Some(record) = push_texels(
+                self.backing,
                 &mut self.texels,
+                &mut self.texel_base,
                 &mut self.used,
                 &mut self.dirty_texels,
                 &mut self.gauge,
@@ -363,7 +386,9 @@ impl OutlineStore {
             return DiagramPathResolution::Fallback(PathFallbackReason::OutlineStoreCapacity);
         }
         let Some(record) = push_texels(
+            self.backing,
             &mut self.texels,
+            &mut self.texel_base,
             &mut self.used,
             &mut self.dirty_texels,
             &mut self.gauge,
@@ -380,6 +405,30 @@ impl OutlineStore {
         DiagramPathResolution::Analytic(ResolvedAnalyticPath { record, bbox, scale, stats })
     }
 
+    /// Looks up the glyph key that owns `record` (for rare on-demand CPU re-extraction).
+    pub(crate) fn glyph_key_for_record(&self, record: u32) -> Option<Key> {
+        self.glyphs.iter().find_map(|(&k, v)| v.filter(|g| g.record == record).map(|_| k))
+    }
+
+    /// Collects `(record -> Key)` mappings for every record in `wanted` in one pass over `glyphs`.
+    pub(crate) fn collect_keys_for_records(
+        &self,
+        wanted: &rune_core::HashSet<u32>,
+    ) -> rune_core::HashMap<u32, Key> {
+        let mut out = rune_core::HashMap::with_capacity_and_hasher(wanted.len(), Default::default());
+        for (&k, v) in &self.glyphs {
+            if let Some(g) = v && wanted.contains(&g.record) {
+                out.insert(g.record, k);
+            }
+        }
+        out
+    }
+
+    /// Looks up the raw f32-bit hint transform values for `record`.
+    pub(crate) fn hint_bits_for_record(&self, record: u32) -> Option<[u32; 11]> {
+        self.hints.iter().find_map(|(&bits, &at)| (at == record).then_some(bits))
+    }
+
     /// Starts again when a record didn't fit last frame, unless glyphs drawn earlier must stay
     /// (`pinned`); whether it did. Records are valid until then.
     pub(crate) fn begin_frame(&mut self, pinned: bool) -> bool {
@@ -387,9 +436,17 @@ impl OutlineStore {
             return false;
         }
         self.full = false;
-        self.used = usize::from(!self.texels.is_empty());
-        self.texels.truncate((self.max_rows * WIDTH) as usize);
-        self.clamp_dirty_to_rows();
+        if self.backing == OutlineBacking::Gpu {
+            self.texels = Vec::new();
+            self.texel_base = 0;
+            self.used = 0;
+            self.dirty_texels = None;
+            self.sync_gauge();
+        } else {
+            self.used = usize::from(!self.texels.is_empty());
+            self.texels.truncate((self.max_rows * WIDTH) as usize);
+            self.clamp_dirty_to_rows();
+        }
         self.glyphs.clear();
         self.empty_glyphs = 0;
         self.hints.clear();
@@ -400,8 +457,9 @@ impl OutlineStore {
     }
 
     fn clamp_dirty_to_rows(&mut self) {
-        let max_len = self.texels.len();
+        let max_len = self.texel_base.saturating_add(self.texels.len());
         self.dirty_texels = self.dirty_texels.and_then(|(start, end)| {
+            let start = start.max(self.texel_base);
             let end = end.min(max_len);
             (end > start).then_some((start, end))
         });
@@ -411,20 +469,31 @@ impl OutlineStore {
     /// without discarding any live outline record or pending dirty texel.
     pub(crate) fn trim_unused(&mut self) {
         self.clamp_dirty_to_rows();
-        let dirty_end = self.dirty_texels.map_or(0, |(_, end)| end);
-        if self.used <= 1 && dirty_end == 0 {
-            if self.texels.capacity() > 0 {
-                self.texels = Vec::new();
-                self.used = 0;
+        if self.backing == OutlineBacking::Gpu {
+            if self.dirty_texels.is_none() {
+                if self.texels.capacity() > 0 {
+                    self.texels = Vec::new();
+                    self.texel_base = self.used;
+                }
+            } else if self.texels.capacity() > self.texels.len().saturating_add(WIDTH as usize) {
+                self.texels.shrink_to_fit();
             }
         } else {
-            let used_rows = (self.used.max(dirty_end) as u32).div_ceil(WIDTH);
-            let target_len = used_rows as usize * WIDTH as usize;
-            if self.texels.len() > target_len {
-                self.texels.truncate(target_len);
-            }
-            if self.texels.capacity() > target_len.saturating_add(OUTLINE_GROW_ROWS * WIDTH as usize) {
-                self.texels.shrink_to(target_len);
+            let dirty_end = self.dirty_texels.map_or(0, |(_, end)| end);
+            if self.used <= 1 && dirty_end == 0 {
+                if self.texels.capacity() > 0 {
+                    self.texels = Vec::new();
+                    self.used = 0;
+                }
+            } else {
+                let used_rows = (self.used.max(dirty_end) as u32).div_ceil(WIDTH);
+                let target_len = used_rows as usize * WIDTH as usize;
+                if self.texels.len() > target_len {
+                    self.texels.truncate(target_len);
+                }
+                if self.texels.capacity() > target_len.saturating_add(OUTLINE_GROW_ROWS * WIDTH as usize) {
+                    self.texels.shrink_to(target_len);
+                }
             }
         }
         let glyphs_cap = self.glyphs.len().saturating_mul(2).max(64);
@@ -442,7 +511,9 @@ impl OutlineStore {
     /// Releases every outline record and frees its backing storage, keeping the renderer's
     /// [`Support`] and row limit.
     pub(crate) fn release(&mut self) {
+        self.backing = OutlineBacking::Cpu;
         self.texels = Vec::new();
+        self.texel_base = 0;
         self.used = 0;
         self.glyphs = Default::default();
         self.empty_glyphs = 0;
@@ -455,22 +526,35 @@ impl OutlineStore {
         self.sync_gauge();
     }
 
-    /// The texels records fill so far (texel 0 included), as a recording keeps them.
+    /// The texels records fill so far (texel 0 included), when retained on CPU (`&[]` once
+    /// [`OutlineBacking::Gpu`] has dropped the uploaded prefix).
     #[doc(hidden)]
-    pub fn used_texels(&self) -> &[[u32; 4]] { &self.texels[..self.used] }
+    pub fn used_texels(&self) -> &[[u32; 4]] {
+        if self.texel_base == 0 { &self.texels[..self.used.min(self.texels.len())] } else { &[] }
+    }
 
     /// A store holding `texels` (a recording's `used_texels`) and nothing else.
     #[doc(hidden)]
     pub fn from_texels(texels: Vec<[u32; 4]>) -> OutlineStore {
-        let mut store = OutlineStore { used: texels.len(), texels, ..OutlineStore::default() };
+        let len = texels.len();
+        let mut store = OutlineStore {
+            used: len,
+            dirty_texels: (len > 0).then_some((0, len)),
+            texels,
+            ..OutlineStore::default()
+        };
         store.sync_gauge();
         store
     }
 
-    /// Texel `i`, zero past the end.
+    /// Texel `i`, zero past the end or when dropped in [`OutlineBacking::Gpu`].
     #[doc(hidden)]
     pub fn texel(&self, i: u32) -> [u32; 4] {
-        self.texels.get(i as usize).copied().unwrap_or_default()
+        (i as usize)
+            .checked_sub(self.texel_base)
+            .and_then(|rel| self.texels.get(rel))
+            .copied()
+            .unwrap_or_default()
     }
 
     /// Whether any glyph has been drawn from its outline.
@@ -496,7 +580,10 @@ impl OutlineStore {
 
     /// Rows the texture needs (rounding up any partial last row from `from_texels`).
     #[doc(hidden)]
-    pub fn rows(&self) -> u32 { (self.texels.len() as u32).div_ceil(WIDTH) }
+    pub fn rows(&self) -> u32 {
+        let total = self.used.max(self.texel_base.saturating_add(self.texels.len()));
+        (total as u32).div_ceil(WIDTH)
+    }
 
     /// Discards pending dirty tracking without uploading (used when rows exceed a device limit).
     #[doc(hidden)]
@@ -504,104 +591,4 @@ impl OutlineStore {
         self.dirty_texels = None;
     }
 
-    /// Drains the exact changed texel range since the last upload as 1–3 tightly packed texture
-    /// rectangles `(x, y, width, height, bytes)` in `WIDTH`-wide texture coordinates.
-    #[doc(hidden)]
-    pub fn drain_dirty_rects(&mut self, mut upload: impl FnMut(u32, u32, u32, u32, &[u8])) {
-        let Some((start, raw_end)) = self.dirty_texels.take() else { return };
-        let end = raw_end.min(self.texels.len());
-        if end <= start {
-            return;
-        }
-        let w = WIDTH as usize;
-        let mut cur = start;
-        let col = cur % w;
-        if col != 0 {
-            let take = (w - col).min(end - cur);
-            let y = (cur / w) as u32;
-            upload(col as u32, y, take as u32, 1, bytemuck::cast_slice(&self.texels[cur..cur + take]));
-            cur += take;
-        }
-        let full_rows = (end - cur) / w;
-        if full_rows > 0 {
-            let y = (cur / w) as u32;
-            let count = full_rows * w;
-            upload(0, y, WIDTH, full_rows as u32, bytemuck::cast_slice(&self.texels[cur..cur + count]));
-            cur += count;
-        }
-        if cur < end {
-            let y = (cur / w) as u32;
-            let rem = end - cur;
-            upload(0, y, rem as u32, 1, bytemuck::cast_slice(&self.texels[cur..end]));
-        }
-    }
-
-    /// The changed rows and their texels, as bytes, since the last call.
-    #[doc(hidden)]
-    pub fn take_dirty(&mut self) -> Option<(u32, &[u8])> {
-        let (start, raw_end) = self.dirty_texels.take()?;
-        let end = raw_end.min(self.texels.len());
-        if end <= start { return None; }
-        let y0 = (start / WIDTH as usize) as u32;
-        let y1 = (end as u32).div_ceil(WIDTH).min(self.rows());
-        if y1 <= y0 { return None; }
-        let start_idx = (y0 * WIDTH) as usize;
-        let end_idx = ((y1 * WIDTH) as usize).min(self.texels.len());
-        if end_idx <= start_idx { return None; }
-        Some((y0, bytemuck::cast_slice(&self.texels[start_idx..end_idx])))
-    }
-
-    /// Marks every used texel for upload (a new texture or lost staging).
-    #[doc(hidden)]
-    pub fn invalidate(&mut self) {
-        let end = self.used.min(self.texels.len());
-        self.dirty_texels = (end > 0).then_some((0, end));
-    }
-}
-
-#[allow(clippy::too_many_arguments)]
-fn push_texels(
-    buf: &mut Vec<[u32; 4]>,
-    used: &mut usize,
-    dirty: &mut Option<(usize, usize)>,
-    gauge: &mut procwatch::Lease,
-    max_rows: u32,
-    texels: &[[u32; 4]],
-    relative: bool,
-    reserve: usize,
-) -> Option<u32> {
-    let at = (*used).max(1);
-    let end = at.checked_add(texels.len())?;
-    let limit = (max_rows as usize).saturating_mul(WIDTH as usize);
-    if end.checked_add(reserve)? > limit {
-        return None;
-    }
-    if end > buf.len() {
-        let new_len = end.next_multiple_of(WIDTH as usize);
-        if new_len > buf.capacity() {
-            let extra = (new_len / 4).clamp(
-                OUTLINE_GROW_ROWS * WIDTH as usize,
-                OUTLINE_MAX_GROW_ROWS * WIDTH as usize,
-            );
-            let target_cap = new_len
-                .saturating_add(extra)
-                .next_multiple_of(WIDTH as usize)
-                .min(limit)
-                .max(new_len);
-            buf.reserve_exact(target_cap.saturating_sub(buf.len()));
-        }
-        buf.resize(new_len, [0; 4]);
-        gauge.set(buf.capacity().saturating_mul(std::mem::size_of::<[u32; 4]>()));
-    }
-    buf[at..end].copy_from_slice(texels);
-    if relative {
-        let bands = texels[0][1] as usize;
-        for t in &mut buf[at..at + 1 + bands] {
-            t[0] += at as u32;
-        }
-    }
-    *used = end;
-    let d = dirty.get_or_insert((at, end));
-    *d = (d.0.min(at), d.1.max(end));
-    Some(at as u32)
 }

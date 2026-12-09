@@ -446,7 +446,7 @@ impl Host {
         let new_gpu_ptr = self.gpu.as_ref().map(|(gpu, _)| std::sync::Arc::as_ptr(gpu) as usize);
         if old_gpu_ptr.is_some() && new_gpu_ptr != old_gpu_ptr {
             let rt = self.app.rt_mut();
-            rt.text.atlas.invalidate();
+            rt.invalidate_text_atlas();
             rt.images.invalidate();
         }
 
