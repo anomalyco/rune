@@ -193,7 +193,13 @@ impl Host {
         let native = {
             let mode = SurfaceMode::Cpu { cpu: Cpu { buffer, painter, shown: Shown::Nothing, show: Some(focus), last_frame: CpuLastFrame::None, needs_gpu_logged: false }, job: GpuJob::Waiting { tries: 0, retry_at: None } };
             let aspect_ratio = self.aspect_ratio.and_then(|r| crate::platform::win32::AspectRatio::install(&window, r));
-            Native { cloak, frame, aspect_ratio, mode, a11y_start, ..Default::default() }
+            let native_views = {
+                let nv = crate::native_view::windows::NativeViews::default();
+                let handle = self.native_handle.clone();
+                nv.set_wake(std::rc::Rc::new(move || handle.send(WakeEvent::App)));
+                nv
+            };
+            Native { cloak, frame, aspect_ratio, mode, a11y_start, native_views, ..Default::default() }
         };
         self.win = Some(Win {
             a11y,
@@ -568,6 +574,10 @@ impl FrameHost for CpuWindowFrame<'_> {
                 }
                 Shown::Waiting | Shown::Nothing => Shown::Waiting,
             };
+        }
+        if let Some(hwnd) = crate::platform::win32::hwnd(&l.window) {
+            let (nv_draws, _) = crate::native_view::present_draws(self.host.app.rt());
+            l.native.native_views.sync(hwnd, nv_draws);
         }
         if let Some(focus) = cpu.show.take() {
             // The window shows with its first frame, before the frame's hooks run

@@ -279,6 +279,9 @@ struct Live {
     /// Opt-in Windows 11 `El::system_material` visuals behind the swap chain.
     #[cfg(all(target_os = "windows", feature = "windows-system-material"))]
     materials: crate::system_material::windows::Materials,
+    /// Hosted `El::native_view` child `HWND` containers above the overlay's surface.
+    #[cfg(target_os = "windows")]
+    native_views: crate::native_view::windows::NativeViews,
     /// Whether the swap chain can take the next frame, and the wait when it can't
     /// (`window::slot`). Before the surface so an outstanding wait goes first.
     #[cfg(target_os = "windows")]

@@ -545,6 +545,11 @@ pub(super) fn submit_and_present_window(
     }
     #[cfg(not(any(target_os = "windows", all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))))]
     let _ = drawable;
+    #[cfg(target_os = "windows")]
+    if let Some(hwnd) = crate::platform::win32::hwnd(&l.window) {
+        let (nv_draws, _) = crate::native_view::present_draws(host.app.rt());
+        l.native.native_views.sync(hwnd, nv_draws);
+    }
     #[cfg(all(target_os = "windows", feature = "windows-system-material"))]
     let materials_ok = {
         let rt = host.app.rt();
