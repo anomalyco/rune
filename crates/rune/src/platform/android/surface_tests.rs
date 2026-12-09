@@ -484,3 +484,23 @@ fn android_backend_instance_cache_isolates_vulkan_and_gl_instances() {
     assert_eq!(gl_first, gl_second, "repeat GL lookup must reuse cached instance");
     assert_eq!(next_id, 2);
 }
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn android_choreographer_pacing_prefers_mailbox_without_tearing_fallback() {
+    use super::ANDROID_FRAME_CALLBACK_PACED;
+    use wgpu::PresentMode::{AutoVsync, Fifo, FifoRelaxed, Immediate, Mailbox};
+
+    assert!(ANDROID_FRAME_CALLBACK_PACED, "RuneView drives every frame from Choreographer");
+    assert_eq!(crate::window::present_mode(&[Mailbox, Fifo], ANDROID_FRAME_CALLBACK_PACED), Mailbox);
+    assert_eq!(crate::window::present_mode(&[Fifo, Mailbox], ANDROID_FRAME_CALLBACK_PACED), Mailbox);
+    assert_eq!(
+        crate::window::present_mode(&[Immediate, Mailbox, Fifo, FifoRelaxed], ANDROID_FRAME_CALLBACK_PACED),
+        Mailbox,
+    );
+    // Without Mailbox (e.g. GLES or FIFO-only Vulkan drivers), never pick Immediate or FifoRelaxed.
+    assert_eq!(crate::window::present_mode(&[Fifo], ANDROID_FRAME_CALLBACK_PACED), AutoVsync);
+    assert_eq!(crate::window::present_mode(&[Fifo, Immediate], ANDROID_FRAME_CALLBACK_PACED), AutoVsync);
+    assert_eq!(crate::window::present_mode(&[FifoRelaxed, Fifo], ANDROID_FRAME_CALLBACK_PACED), AutoVsync);
+    assert_eq!(crate::window::present_mode(&[], ANDROID_FRAME_CALLBACK_PACED), AutoVsync);
+}

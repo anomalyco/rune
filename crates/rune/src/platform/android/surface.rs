@@ -162,6 +162,12 @@ pub(super) fn apply_resize_config(
     Ok(())
 }
 
+/// Android `RuneView` paces every commit on `Choreographer.FrameCallback`, so prefer
+/// `PresentMode::Mailbox` when advertised by the Vulkan swapchain (falling back to
+/// `AutoVsync` otherwise) instead of stacking a redundant FIFO barrier on top of Choreographer.
+#[cfg_attr(not(any(target_os = "android", test)), allow(dead_code))]
+pub(super) const ANDROID_FRAME_CALLBACK_PACED: bool = true;
+
 /// The swapchain composite alpha mode and resulting runtime transparency for an Android surface.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct SurfaceAlpha {
@@ -298,9 +304,14 @@ impl AndroidSurface {
         let max_dim = gpu.device.limits().max_texture_dimension_2d.max(1);
         let px_w = ((viewport.0.max(1.0) * scale).round() as u32).clamp(1, max_dim);
         let px_h = ((viewport.1.max(1.0) * scale).round() as u32).clamp(1, max_dim);
-        let (mut config, translucent) =
-            crate::window::surface_config(&surface, &gpu.adapter, (px_w, px_h), srgb_blend, false)
-                .ok_or_else(|| "Android ANativeWindow has no supported wgpu surface configuration".to_owned())?;
+        let (mut config, translucent) = crate::window::surface_config(
+            &surface,
+            &gpu.adapter,
+            (px_w, px_h),
+            srgb_blend,
+            ANDROID_FRAME_CALLBACK_PACED,
+        )
+        .ok_or_else(|| "Android ANativeWindow has no supported wgpu surface configuration".to_owned())?;
         let alpha = select_surface_alpha(
             config.alpha_mode,
             translucent,
@@ -364,7 +375,7 @@ impl AndroidSurface {
             &self.gpu.adapter,
             (attached.config.width, attached.config.height),
             srgb_blend,
-            false,
+            ANDROID_FRAME_CALLBACK_PACED,
         ) else {
             return self.effective_transparent;
         };

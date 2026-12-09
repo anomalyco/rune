@@ -13,7 +13,9 @@ use rune_staging::Staging;
 
 use super::*;
 
+mod image_fast;
 mod occlude;
+pub(crate) use image_fast::is_unit_aligned_image;
 
 /// Upload state: the staging, and what the instance and globals buffers hold.
 pub(super) struct Uploads {
@@ -48,6 +50,8 @@ pub(super) struct Uploads {
     atlas_rect: Vec<u8>,
     /// Concatenated instance scratch for [`Renderer::prepare_lists`].
     lists: Vec<Instance>,
+    /// Reused span scratch when promoting 1:1 `Kind::Image` instances on GPU upload.
+    promoted: Vec<Instance>,
     /// Conservative front-to-back opaque-occluder map for skipping hidden draw subranges.
     pub(super) occlusion: occlude::Occlusion,
     #[cfg(test)]
@@ -58,7 +62,7 @@ pub(super) struct Uploads {
 
 impl Default for Uploads {
     fn default() -> Uploads {
-        Uploads { staging: None, frame_writes: None, instances: Vec::new(), ui_instances_valid: false, batched: false, has_layers: false, viewport: AtomicU64::new(u64::MAX), srgb: None, lost: (0, 0), next: None, held_paint: None, patched: false, atlas_rect: Vec::new(), lists: Vec::new(), occlusion: occlude::Occlusion::default(),
+        Uploads { staging: None, frame_writes: None, instances: Vec::new(), ui_instances_valid: false, batched: false, has_layers: false, viewport: AtomicU64::new(u64::MAX), srgb: None, lost: (0, 0), next: None, held_paint: None, patched: false, atlas_rect: Vec::new(), lists: Vec::new(), promoted: Vec::new(), occlusion: occlude::Occlusion::default(),
             #[cfg(test)] globals_writes: 0, #[cfg(test)] batch_runs: 0 }
     }
 }
@@ -83,6 +87,7 @@ impl Uploads {
     pub(super) fn give_back_rect(&mut self) {
         self.atlas_rect = Vec::new();
         self.lists = Vec::new();
+        self.promoted = Vec::new();
         self.occlusion.give_back();
     }
     /// Shrinks excess instance-shadow capacity and releases empty `lists` scratch at visible rest (`give_back(false)`).
@@ -91,6 +96,7 @@ impl Uploads {
         let target = self.instances.len().max(256);
         if self.instances.capacity() > target.saturating_mul(2) { self.instances.shrink_to(target); }
         if self.lists.is_empty() { self.lists = Vec::new(); }
+        if self.promoted.is_empty() { self.promoted = Vec::new(); }
     }
     #[cfg(not(target_arch = "wasm32"))]
     pub(super) fn give_back_instances(&mut self) { self.forget_instances(); self.instances = Vec::new(); }
@@ -681,7 +687,7 @@ impl Renderer {
             return true;
         }
         self.uploads.held_paint = next.map(|n| n.0);
-        let held = &mut self.uploads.instances;
+        let (held, scratch) = (&mut self.uploads.instances, &mut self.uploads.promoted);
         let shared = instances.len().min(held.len());
         let mut rebatch = instances.len() != held.len();
         let mut changed = rebatch;
@@ -696,10 +702,10 @@ impl Renderer {
             };
             let last = (first..end).rfind(differs).map_or(end, |i| i + 1);
             changed = true;
-            rebatch |= Self::join(self.instances.buffer(), held, staging, instances, &mut open, first..last);
+            rebatch |= Self::join(self.instances.buffer(), held, scratch, staging, instances, &mut open, first..last);
         }
-        if instances.len() > shared { changed = true; rebatch |= Self::join(self.instances.buffer(), held, staging, instances, &mut open, shared..instances.len()); }
-        if let Some(span) = open { rebatch |= Self::write_span(self.instances.buffer(), held, staging, instances, span); }
+        if instances.len() > shared { changed = true; rebatch |= Self::join(self.instances.buffer(), held, scratch, staging, instances, &mut open, shared..instances.len()); }
+        if let Some(span) = open { rebatch |= Self::write_span(self.instances.buffer(), held, scratch, staging, instances, span); }
         self.uploads.batched &= !rebatch;
         if changed { self.uploads.occlusion.invalidate(); }
         matched_ui
@@ -712,7 +718,7 @@ impl Renderer {
     /// change there can move one, so patching a rotating glyph's angle (`params[0]`) keeps existing
     /// batches.
     fn write_patched(&mut self, staging: &Staging, instances: &[Instance], patched: &[u32]) {
-        let held = &mut self.uploads.instances;
+        let (held, scratch) = (&mut self.uploads.instances, &mut self.uploads.promoted);
         debug_assert!(held.iter().zip(instances).enumerate().all(|(n, (h, i))| patched.binary_search(&(n as u32)).is_ok() || same(std::slice::from_ref(h), std::slice::from_ref(i))),
             "a loop-only frame changed an instance that isn't one of its slots");
         let mut rebatch = false;
@@ -731,8 +737,7 @@ impl Renderer {
                     || (i.kind() == Some(Kind::Glyph) && (h.params[2] != i.params[2] || h.is_lcd_glyph() != i.is_lcd_glyph()))
             });
             held[start..end].copy_from_slice(&instances[start..end]);
-            let offset = (start * std::mem::size_of::<Instance>()) as u64;
-            staging.write_buffer(self.instances.buffer(), offset, bytemuck::cast_slice(&instances[start..end]));
+            image_fast::write_promoted(self.instances.buffer(), staging, scratch, start, &instances[start..end]);
         }
         self.uploads.batched &= !rebatch;
         if changed { self.uploads.occlusion.invalidate(); }
@@ -753,21 +758,20 @@ impl Renderer {
 
     /// Adds `span` to the open span if it is less than a block past it, or writes the open span
     /// and opens `span`. True if it wrote a span whose `params` changed.
-    fn join(buffer: &wgpu::Buffer, held: &mut [Instance], staging: &Staging, instances: &[Instance],
+    fn join(buffer: &wgpu::Buffer, held: &mut [Instance], scratch: &mut Vec<Instance>, staging: &Staging, instances: &[Instance],
         open: &mut Option<std::ops::Range<usize>>, span: std::ops::Range<usize>) -> bool {
         match open {
             Some(o) if span.start <= o.end + BLOCK => { o.end = span.end; false }
-            _ => open.replace(span).is_some_and(|o| Self::write_span(buffer, held, staging, instances, o)),
+            _ => open.replace(span).is_some_and(|o| Self::write_span(buffer, held, scratch, staging, instances, o)),
         }
     }
 
     /// Writes `span`, and says whether any instance's `params` or glyph LCD mode changed.
-    fn write_span(buffer: &wgpu::Buffer, held: &mut [Instance], staging: &Staging, instances: &[Instance], span: std::ops::Range<usize>) -> bool {
+    fn write_span(buffer: &wgpu::Buffer, held: &mut [Instance], scratch: &mut Vec<Instance>, staging: &Staging, instances: &[Instance], span: std::ops::Range<usize>) -> bool {
         let params = |i: &Instance| bytemuck::cast::<[f32; 4], u128>(i.params);
         let rebatch = held[span.clone()].iter().zip(&instances[span.clone()]).any(|(h, i)| params(h) != params(i) || h.is_lcd_glyph() != i.is_lcd_glyph());
         held[span.clone()].copy_from_slice(&instances[span.clone()]);
-        let offset = (span.start * std::mem::size_of::<Instance>()) as u64;
-        staging.write_buffer(buffer, offset, bytemuck::cast_slice(&instances[span]));
+        image_fast::write_promoted(buffer, staging, scratch, span.start, &instances[span]);
         rebatch
     }
 
@@ -785,6 +789,8 @@ impl Renderer {
 
 #[cfg(test)]
 mod atlas_tests;
+#[cfg(test)]
+mod image_fast_tests;
 #[cfg(test)]
 mod occlude_tests;
 #[cfg(test)]
