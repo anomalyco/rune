@@ -364,7 +364,8 @@ pub fn text_input(edit: &TextEdit, style: TextStyle) -> El {
     if let Some(t) = &mut e.text {
         t.wrap = true;
         t.set_wrap_anywhere(edit.is_secure());
-        t.redacted = edit.is_secure(); t.set_input_plain_content(direct);
+        t.redacted = edit.is_secure();
+        t.set_input_plain_content(direct);
         if edit.is_byte_order() {
             t.set_dir(TextDir::ByteOrder);
         }

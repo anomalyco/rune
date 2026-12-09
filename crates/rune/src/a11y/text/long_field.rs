@@ -237,7 +237,7 @@ impl RuntimeCore {
             return Vec::new();
         };
         if n.elided.is_some() { return Vec::new(); }
-        // `spec.content` is already the laid-out display string (including any IME preedit), so no
+        // `spec.display_str` is already the laid-out display string (borrowing `edit.text` when plain), so no
         // copy of a multi-megabyte buffer is ever made here.
         let content = spec.display_str(Some(input));
         let layout = tl.view();

@@ -616,7 +616,6 @@ impl TextSpec {
 
     /// The key [`Self::key_shape`] kept at `scale`.
     #[cfg(test)]
-    #[allow(dead_code)]
     pub(crate) fn shape_key(&self, scale: f32) -> Option<u64> {
         self.shape_key_for(self.content_str(), scale)
     }
@@ -636,13 +635,6 @@ impl TextSpec {
     /// Whether its justified lines break total-fit ([`El::justify_total_fit`](crate::El::justify_total_fit)).
     pub(crate) fn total_fit(&self) -> bool {
         self.justify && self.wrap && self.flags.has(TextFlags::TOTAL_FIT)
-    }
-
-    /// [`crate::text::shape_key`] of this text in its direction.
-    #[cfg(test)]
-    #[allow(dead_code)]
-    pub(crate) fn fresh_shape_key(&self, scale: f32) -> u64 {
-        self.fresh_shape_key_for(self.content_str(), scale)
     }
 
     /// [`crate::text::shape_key`] of `content` with this text's style and attributes.

@@ -407,3 +407,149 @@ fn plain_text_input_borrows_edit_text_without_second_copy() {
     rt.frame(1.0 / 60.0);
     assert!(rt.elements().iter().any(|e| e.key.as_deref() == Some("f")));
 }
+
+#[test]
+fn plain_text_input_handles_drag_preview_links_highlights_listitem_html_and_text_marks() {
+    use crate::{Cx, El, Env, Link, Runtime, TextEdit, TextHighlight, TextMark, TextStyle, col, el, text_input};
+
+    // 1. Plain text_input with .link() and .text_highlight() works cleanly in rt.elements().
+    {
+        struct LinkApp {
+            edit: TextEdit,
+        }
+        fn link_view(s: &LinkApp, _: &mut Cx<LinkApp>) -> El {
+            let style = TextStyle::new(14.0, 400.0);
+            text_input(&s.edit, style)
+                .key("rich-field")
+                .size(260.0, 40.0)
+                .link(Link::new(5..9, "https://example.com/docs"))
+                .text_highlight(TextHighlight::new(10..14, Color::WHITE).key("hl"))
+        }
+        let mut rt = Runtime::new(
+            LinkApp { edit: TextEdit::new("read docs here") },
+            link_view,
+            (300.0, 100.0),
+            Env::new(true, 1.0),
+        );
+        rt.frame(0.0);
+        let node = rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some("rich-field")).unwrap();
+        assert!(node.text.as_deref().unwrap().is_input_plain_content());
+        let elems = rt.elements();
+        let link_el = elems.iter().find(|e| e.role == "link").expect("link element reported");
+        assert_eq!(link_el.text.as_deref(), Some("docs"));
+        let mark_el = elems.iter().find(|e| e.key.as_deref() == Some("hl")).expect("highlight element reported");
+        assert_eq!(mark_el.text.as_deref(), Some("here"));
+    }
+
+    // 2. Default drag preview drops c.input after materializing INPUT_PLAIN_CONTENT text.
+    {
+        struct DragResetGuard;
+        impl Drop for DragResetGuard {
+            fn drop(&mut self) {
+                crate::app_drag::reset_global_for_test();
+            }
+        }
+        crate::app_drag::reset_global_for_test();
+        let _guard = DragResetGuard;
+
+        struct DragApp {
+            edit: TextEdit,
+        }
+        fn drag_view(s: &DragApp, _: &mut Cx<DragApp>) -> El {
+            let field = text_input(&s.edit, TextStyle::new(14.0, 400.0))
+                .key("drag-field")
+                .size(120.0, 28.0)
+                .text_highlight(TextHighlight::new(0..4, Color::WHITE));
+            let row = el()
+                .key("drag-row")
+                .absolute(10.0, 10.0)
+                .size(220.0, 60.0)
+                .drag_payload(99u32)
+                .drag_threshold(4.0)
+                .child(field);
+            col().w_full().h_full().child(row)
+        }
+        let mut rt = Runtime::new(
+            DragApp { edit: TextEdit::new("drag text") },
+            drag_view,
+            (320.0, 200.0),
+            Env::new(true, 1.0),
+        );
+        rt.frame(0.0);
+        rt.frame(0.5 / 60.0);
+        // Start pointer drag on the row outside the 120x28 child text_input hit box.
+        rt.pointer_down(190.0, 40.0);
+        rt.pointer_move(250.0, 120.0);
+        rt.frame(1.0 / 60.0);
+        assert!(rt.is_app_dragging());
+        assert!(rt.app_drag_preview_rect().is_some(), "drag preview painted without INPUT_PLAIN_CONTENT panic");
+        rt.pointer_up(250.0, 120.0);
+        rt.frame(2.0 / 60.0);
+        assert!(!rt.is_app_dragging());
+    }
+
+    // 3. HTML copy inside a role("listitem") whose first child is a plain text_input (even "1.").
+    {
+        struct ListApp {
+            edit: TextEdit,
+        }
+        fn list_view(s: &ListApp, _: &mut Cx<ListApp>) -> El {
+            col().role("list").size(300.0, 100.0).child(
+                col()
+                    .role("listitem")
+                    .size(280.0, 80.0)
+                    .child(text_input(&s.edit, TextStyle::new(14.0, 400.0)).key("item-input").size(80.0, 24.0))
+                    .child(text("copyable body").key("item-body").selectable(true).size(200.0, 24.0)),
+            )
+        }
+        let mut rt = Runtime::new(
+            ListApp { edit: TextEdit::new("1.") },
+            list_view,
+            (300.0, 120.0),
+            Env::new(true, 1.0),
+        );
+        rt.frame(0.0);
+        let body_rect = rt.elements().into_iter().find(|e| e.key.as_deref() == Some("item-body")).unwrap().rect;
+        let y = body_rect[1] + body_rect[3] * 0.5;
+        rt.pointer_down(body_rect[0] + 0.1, y);
+        rt.pointer_move(body_rect[0] + body_rect[2] - 0.1, y);
+        rt.pointer_up(body_rect[0] + body_rect[2] - 0.1, y);
+        rt.frame(1.0 / 60.0);
+        let html = rt.core().copy_html().expect("selected text yields HTML");
+        assert!(html.contains("copyable body"), "unexpected html: {html}");
+        assert!(html.contains("<ul>") && !html.contains("<ol>"), "plain text_input child must not count as numeric list marker: {html}");
+    }
+
+    // 4. Click-to-edit swapping a TextMark-ed selectable text for a plain text_input at the same path.
+    {
+        struct SwapApp {
+            editing: bool,
+            edit: TextEdit,
+            mark_path: Option<String>,
+        }
+        fn swap_view(s: &SwapApp, cx: &mut Cx<SwapApp>) -> El {
+            if let Some(p) = &s.mark_path {
+                cx.mark_texts([TextMark::new(p.clone(), 0..5, "hello")]);
+            }
+            if s.editing {
+                text_input(&s.edit, TextStyle::new(14.0, 400.0)).key("cell").size(200.0, 24.0)
+            } else {
+                text("hello world").key("cell").selectable(true).size(200.0, 24.0)
+            }
+        }
+        let mut rt = Runtime::new(
+            SwapApp { editing: false, edit: TextEdit::new("hello world"), mark_path: None },
+            swap_view,
+            (260.0, 80.0),
+            Env::new(true, 1.0),
+        );
+        rt.frame(0.0);
+        let path = rt.elements().into_iter().find(|e| e.key.as_deref() == Some("cell")).unwrap().path;
+        rt.update(|s, _| s.mark_path = Some(path));
+        rt.frame(1.0 / 60.0);
+        rt.update(|s, _| s.editing = true);
+        rt.frame(2.0 / 60.0);
+        let cell = rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some("cell")).unwrap();
+        assert!(cell.text.as_deref().unwrap().is_input_plain_content());
+    }
+}

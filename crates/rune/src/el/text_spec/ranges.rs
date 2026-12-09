@@ -201,10 +201,11 @@ impl TextSpec {
     }
 
     /// Like [`Self::source_slice`], without expanding `start == 0` across leading concealed bytes
-    /// or `end >= content.len()` across trailing concealed bytes (for link and highlight labels).
-    pub(crate) fn inner_source_slice(&self, start: u32, end: u32) -> Option<&str> {
+    /// or `end >= content.len()` across trailing concealed bytes (for link and highlight labels),
+    /// resolving plain input content against `input`.
+    pub(crate) fn inner_source_slice_with<'a>(&'a self, input: Option<&'a crate::el::InputSpec>, start: u32, end: u32) -> Option<&'a str> {
         match &self.cold.source {
-            None => self.content_str().get(start as usize..end as usize),
+            None => self.display_str(input).get(start as usize..end as usize),
             Some(s) => {
                 let (a, b) = s.inner_source_range(start, end)?;
                 s.text.get(a as usize..b as usize)

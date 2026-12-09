@@ -184,7 +184,7 @@ impl RuntimeCore {
             if !secure {
                 if long_key.is_none() || e.preedit().is_some() {
                     if long_field {
-                        // During IME composition on a long field, `t.content` is the display string and
+                        // During IME composition on a long field, `t.display_str` owns the spliced text and
                         // `long_key` already hashed it; only hash `e.text.len()` + preedit metadata.
                         e.text.len().hash(&mut h);
                     } else {
