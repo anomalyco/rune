@@ -6,7 +6,7 @@ use rune::{
     spacer, text, text_input,
 };
 
-use super::{Event, Hit, Menu, group_hits};
+use super::{Event, Hit, Menu, choice_anchor_key, group_hits};
 use crate::{
     Group, Knobs, Style, icons,
     rows::{CHIP, LABEL, PAD, VALUE},
@@ -20,12 +20,21 @@ const CHOICE_MENU_MIN_W: f32 = 168.0;
 const CHOICE_MENU_MAX_W: f32 = 264.0;
 const CHOICE_MENU_MAX_H: f32 = 260.0;
 
+/// Which panel surface hosts the out-of-flow menu overlays.
+#[derive(Clone, Copy)]
+pub(crate) enum Host<'a> {
+    Layer,
+    Inline,
+    Side(&'a crate::tree::Plan),
+}
+
 /// Compact group picker bar at the top of the panel, replacing the horizontal tab row.
 pub(crate) fn group_picker<S: 'static>(
     k: &Knobs,
     groups: &'static [Group],
     st: Style,
     lens: fn(&mut S) -> &mut Knobs,
+    preserve_focus: bool,
 ) -> El {
     let cur = k.current(groups);
     let open = k.groups_open();
@@ -39,6 +48,7 @@ pub(crate) fn group_picker<S: 'static>(
         .role("button")
         .label(format!("Group: {label_text}"))
         .expanded(open)
+        .preserve_focus_on_press(preserve_focus)
         .w_full()
         .h(28.0)
         .pl(PAD)
@@ -50,7 +60,12 @@ pub(crate) fn group_picker<S: 'static>(
         .hover(st.fill_hover)
         .on_press_tx(move |s: &mut S, tx: &mut Tx| {
             tx.instant();
-            lens(s).step_menu(Event::ToggleGroups { groups, current: cur_name });
+            let ret = tx.focused().filter(|_| !tx.text_focused());
+            lens(s).step_menu(Event::ToggleGroups {
+                groups,
+                current: cur_name,
+                return_to: ret,
+            });
         })
         .child(
             text(label_text)
@@ -71,19 +86,22 @@ pub(crate) fn overlays<S: 'static>(
     groups: &'static [Group],
     st: Style,
     lens: fn(&mut S) -> &mut Knobs,
-    full_window: bool,
-    allow_any_group: bool,
+    host: Host<'_>,
 ) -> Vec<El> {
+    let full_window = !matches!(host, Host::Inline);
     match &k.menu {
         Menu::Closed => Vec::new(),
-        Menu::Groups { edit, cursor } => {
-            group_overlay(k, groups, st, lens, edit, *cursor, full_window)
-        }
-        Menu::Choice { group, knob, anchor, cursor } => {
-            if !allow_any_group && k.current(groups).map(|g| g.name) != Some(group.as_str()) {
+        Menu::Groups { edit, cursor, return_to } => {
+            if matches!(host, Host::Side(_)) || groups.len() <= 1 {
                 return Vec::new();
             }
-            choice_overlay(k, groups, st, lens, group, knob, anchor, *cursor, full_window)
+            group_overlay(k, groups, st, lens, edit, *cursor, return_to, full_window)
+        }
+        Menu::Choice { group, knob, cursor } => {
+            if k.current(groups).map(|g| g.name) != Some(group.as_str()) {
+                return Vec::new();
+            }
+            choice_overlay(k, groups, st, lens, group, knob, *cursor, host, full_window)
         }
     }
 }
@@ -97,6 +115,7 @@ fn backdrop_el<S: 'static>(
     let b = el().key(key).role("none");
     let b = if full_window { b.w_full().h_full() } else { b.w(16384.0).h(16384.0) };
     b.anchored_backdrop(anchor)
+        .wheel_dismiss_below(true)
         .on_press_tx(move |s: &mut S, tx: &mut Tx| {
             tx.instant();
             lens(s).close_menu();
@@ -107,6 +126,7 @@ fn backdrop_el<S: 'static>(
         })
 }
 
+#[allow(clippy::too_many_arguments)]
 fn group_overlay<S: 'static>(
     k: &Knobs,
     groups: &'static [Group],
@@ -114,6 +134,7 @@ fn group_overlay<S: 'static>(
     lens: fn(&mut S) -> &mut Knobs,
     edit: &rune::TextEdit,
     cursor: usize,
+    return_to: &str,
     full_window: bool,
 ) -> Vec<El> {
     let hits = group_hits(groups, &edit.text);
@@ -132,16 +153,7 @@ fn group_overlay<S: 'static>(
         .grow(1.0)
         .min_w(0.0)
         .on_edit(edit_access(move |s: &mut S| lens(s).group_edit_mut()))
-        .on_input_key(move |s: &mut S, ev, tx: &mut Tx| {
-            let out = lens(s).menu_key(groups, ev);
-            if out.handled {
-                tx.instant();
-                if let Some(target) = out.scroll_to {
-                    tx.scroll_into_view(target);
-                }
-            }
-            out.handled
-        })
+        .on_input_key(move |s: &mut S, ev, tx: &mut Tx| lens(s).handle_menu_key(groups, ev, tx))
         .on_input_change(move |s: &mut S, tx: &mut Tx| {
             tx.instant();
             lens(s).step_menu(Event::QueryEdited { groups });
@@ -154,7 +166,7 @@ fn group_overlay<S: 'static>(
         .px(8.0)
         .gap(6.0)
         .center_y()
-        .focus_return("knobs-panel")
+        .focus_return(return_to)
         .child(icon(&icons::SEARCH, 13.0).color(st.fg3))
         .child(field)
         .child(text(hits.len().to_string()).font(VALUE).color(st.fg3));
@@ -268,6 +280,7 @@ fn group_overlay<S: 'static>(
 
     let menu = col()
         .key("knobs-group-menu")
+        .preserve_focus_on_press(true)
         .w(GROUP_MENU_W)
         .max_h(GROUP_MENU_MAX_H)
         .radius(10.0)
@@ -279,20 +292,7 @@ fn group_overlay<S: 'static>(
         .hover_motion_within(Curve::Instant, Curve::Instant)
         .anchored_fit("knobs-group", Side::Bottom, Align::Start, 4.0)
         .anchored_round()
-        .key_layer(move |s: &mut S, ev, tx: &mut Tx| {
-            let out = lens(s).menu_key(groups, ev);
-            if out.handled {
-                tx.instant();
-                if let Some(target) = out.scroll_to {
-                    tx.scroll_into_view(target);
-                }
-            }
-            out.handled
-        })
-        .on_escape(move |s: &mut S, tx: &mut Tx| {
-            tx.instant();
-            lens(s).close_menu();
-        })
+        .key_layer(move |s: &mut S, ev, tx: &mut Tx| lens(s).handle_menu_key(groups, ev, tx))
         .on_hover_change(move |s: &mut S, inside, tx: &mut Tx| {
             if !inside {
                 tx.instant();
@@ -314,8 +314,8 @@ fn choice_overlay<S: 'static>(
     lens: fn(&mut S) -> &mut Knobs,
     group: &str,
     knob: &str,
-    anchor: &str,
     cursor: usize,
+    host: Host<'_>,
     full_window: bool,
 ) -> Vec<El> {
     let found = groups
@@ -326,12 +326,18 @@ fn choice_overlay<S: 'static>(
             g.knobs
                 .iter()
                 .enumerate()
-                .find(|(_, d)| d.name == knob)
+                .find(|(_, d)| !d.labels.is_empty() && d.name == knob)
                 .map(|(ki, d)| (gi, g.name, ki, *d))
         });
     let Some((gi, gname, ki, d)) = found else {
         return Vec::new();
     };
+    if let Host::Side(plan) = host
+        && !crate::tree::rows(plan).contains(&crate::tree::Node::Knob(gi, ki))
+    {
+        return Vec::new();
+    }
+    let anchor = choice_anchor_key(gi, ki);
     let at = k.get(&d).round() as usize;
     let settled = k
         .settled
@@ -340,7 +346,7 @@ fn choice_overlay<S: 'static>(
         .map(|v| d.clamp(*v).round() as usize);
     let cur = cursor.min(d.labels.len().saturating_sub(1));
 
-    let backdrop = backdrop_el("knobs-choice-backdrop", anchor, full_window, lens);
+    let backdrop = backdrop_el("knobs-choice-backdrop", &anchor, full_window, lens);
 
     let mut list = col()
         .key("knobs-choice-list")
@@ -414,6 +420,7 @@ fn choice_overlay<S: 'static>(
 
     let menu = col()
         .key("knobs-choice-menu")
+        .preserve_focus_on_press(true)
         .min_w(CHOICE_MENU_MIN_W)
         .max_w(CHOICE_MENU_MAX_W)
         .max_h(CHOICE_MENU_MAX_H)
@@ -424,22 +431,9 @@ fn choice_overlay<S: 'static>(
         .shadow(1.0, 3.0, st.shadow)
         .clip_rounded(10.0)
         .hover_motion_within(Curve::Instant, Curve::Instant)
-        .anchored_fit(anchor, Side::Bottom, Align::End, 4.0)
+        .anchored_fit(&anchor, Side::Bottom, Align::End, 4.0)
         .anchored_round()
-        .key_layer(move |s: &mut S, ev, tx: &mut Tx| {
-            let out = lens(s).menu_key(groups, ev);
-            if out.handled {
-                tx.instant();
-                if let Some(target) = out.scroll_to {
-                    tx.scroll_into_view(target);
-                }
-            }
-            out.handled
-        })
-        .on_escape(move |s: &mut S, tx: &mut Tx| {
-            tx.instant();
-            lens(s).close_menu();
-        })
+        .key_layer(move |s: &mut S, ev, tx: &mut Tx| lens(s).handle_menu_key(groups, ev, tx))
         .child(list);
 
     vec![backdrop, menu]

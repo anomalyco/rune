@@ -179,7 +179,10 @@ fn keybind_uses_ctrl_alt_cmd_k_on_mac_and_ctrl_alt_shift_k_elsewhere() {
     assert!(key(&mut k, &here));
     assert!(k.open);
 
-    const GS: &[Group] = &[G];
+    const G2: Group = Group::new("G2", "g2", &[A]);
+    const GS: &[Group] = &[G, G2];
+    k.open_groups(&[G]);
+    assert!(!k.menu_open(), "single-group panels do not open a group picker");
     k.open_groups(GS);
     assert!(k.menu_open());
     let esc = KeyEvent { key: Key::Escape, mods: Mods::default() };
@@ -187,6 +190,57 @@ fn keybind_uses_ctrl_alt_cmd_k_on_mac_and_ctrl_alt_shift_k_elsewhere() {
     assert!(k.open && !k.menu_open());
     assert!(key(&mut k, &esc), "second Esc closes the panel");
     assert!(!k.open);
+}
+
+#[test]
+fn menu_key_guards_ime_composition_and_prunes_unmounted_menus() {
+    use rune::{Ime, Key, KeyEvent, Mods};
+
+    const D2: Knob = Knob::new("Pad", 0.0, 20.0, 4.0).step(1.0);
+    const G2: Group = Group::new("Second", "g2", &[D2]);
+    const GS: &[Group] = &[G, G2];
+
+    let plain = |key| KeyEvent { key, mods: Mods::default() };
+    let mut k = Knobs::default();
+    k.show();
+    k.open_groups(GS);
+    assert!(k.groups_open());
+
+    // Active IME composition owns Up, Down, Enter and Escape.
+    k.group_edit_mut().ime(&Ime::Preedit("se".into(), Some((0, 2)), Vec::new()));
+    assert!(k.group_edit_mut().is_composing());
+    for key in [Key::Down, Key::Up, Key::Enter, Key::Escape] {
+        assert!(!k.menu_key(GS, &plain(key.clone())).handled, "{key:?} must pass through during IME composition");
+    }
+    assert!(k.groups_open());
+    assert_eq!(k.group, None);
+
+    // Once composition commits, menu navigation and Enter work again.
+    k.group_edit_mut().ime(&Ime::Commit("second".into()));
+    assert!(!k.group_edit_mut().is_composing());
+    k.step_menu(menu::Event::QueryEdited { groups: GS });
+    assert!(k.menu_key(GS, &plain(Key::Enter)).handled);
+    assert!(!k.menu_open());
+    assert_eq!(k.group.as_deref(), Some("Second"));
+
+    // Filtering and query updates close any open menu.
+    assert!(k.open_choice(GS, "C"));
+    assert!(k.choice_open("G", "C"));
+    k.set_query("pad");
+    assert!(!k.menu_open());
+
+    assert!(k.open_choice(GS, "C"));
+    k.filter("pad");
+    assert!(!k.menu_open());
+    k.stop_filter();
+    k.set_query("");
+
+    // If the active group no longer matches Menu::Choice, keys are not trapped in a stale menu.
+    assert!(k.open_choice(GS, "C"));
+    k.group = Some("Second".into());
+    assert!(k.panel_key(GS, &plain(Key::Right)));
+    assert!(!k.menu_open());
+    assert_eq!(k.get(&D2), 5.0);
 }
 
 #[test]

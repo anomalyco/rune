@@ -95,8 +95,9 @@ pub(crate) fn card<S: 'static>(mut cx: Ctx<'_, S>, g: &Group, gi: usize, show: &
     for (n, &i) in show.iter().enumerate() {
         let d = &g.knobs[i];
         let id = Id { group: g.name, g: gi, i };
-        let mut r = if d.labels.is_empty() { slider(cx, id, *d) } else { choice(cx, id, *d) };
-        if mark == Some(i) {
+        let keyed = mark == Some(i);
+        let mut r = if d.labels.is_empty() { slider(cx, id, *d) } else { choice(cx, id, *d, keyed) };
+        if keyed {
             r = r.fill(cx.st.fill_hover);
         }
         if n > 0 {
@@ -266,27 +267,28 @@ pub(crate) fn shape(d: &Knob, w: f32, dot: bool) -> Shape {
     Shape::Dropdown
 }
 
-fn choice<S: 'static>(cx: Ctx<'_, S>, id: Id, d: Knob) -> El {
+fn choice<S: 'static>(cx: Ctx<'_, S>, id: Id, d: Knob, keyed: bool) -> El {
     let lens = cx.lens;
     // A click anywhere on the row, not only on an option, puts the keyboard on it for ←→.
-    hovers(choice_row(cx, id, d), lens, id, d).on_press_tx(move |s: &mut S, tx: &mut Tx| {
+    hovers(choice_row(cx, id, d, keyed), lens, id, d).on_press_tx(move |s: &mut S, tx: &mut Tx| {
         tx.instant();
         touch(lens(s), id);
     })
 }
 
-fn choice_row<S: 'static>(cx: Ctx<'_, S>, id: Id, d: Knob) -> El {
+fn choice_row<S: 'static>(cx: Ctx<'_, S>, id: Id, d: Knob, keyed: bool) -> El {
     let i = id.i;
     let (k, st, lens, w) = (cx.k, cx.st, cx.lens, cx.w);
     let at = k.get(&d).round() as usize;
     let settled = k.settled.as_ref().and_then(|m| m.get(d.name)).map(|v| d.clamp(*v).round() as usize);
     let shape = shape(&d, w, settled.is_some());
-    let keyed = k.kbd && (k.at() == Some(crate::tree::Node::Knob(id.g, id.i)) || (k.group.as_deref() == Some(id.group) && k.cursor == id.i));
+    let open = k.choice_open(id.group, d.name);
     let title = text(d.title()).font(LABEL).color(st.fg2).truncate_fade().shrink().min_w(0.0);
 
     match shape {
         Shape::Segmented => {
-            let mut seg = row().key("seg").h(26.0).padding(WELL).gap(OPT_GAP).radius(7.0).fill(st.inset);
+            let seg_key = if open { choice_anchor_key(id.g, id.i) } else { "seg".to_owned() };
+            let mut seg = row().key(seg_key).h(26.0).padding(WELL).gap(OPT_GAP).radius(7.0).fill(st.inset);
             for (j, &label) in d.labels.iter().enumerate() {
                 let on = j == at;
                 let opt = row()
@@ -336,8 +338,6 @@ fn choice_row<S: 'static>(cx: Ctx<'_, S>, id: Id, d: Knob) -> El {
         }
         Shape::Dropdown => {
             let anchor = choice_anchor_key(id.g, id.i);
-            let anchor_press = anchor.clone();
-            let open = k.choice_open(id.group, d.name);
             let current_label = d.labels.get(at).copied().unwrap_or("");
             let changed = (k.get(&d) - d.default).abs() > 1e-4;
             let max_trigger_w = ((w - 2.0 * PAD - 48.0).max(88.0)).min(w * 0.64);
@@ -373,7 +373,6 @@ fn choice_row<S: 'static>(cx: Ctx<'_, S>, id: Id, d: Knob) -> El {
                     k.step_menu(MenuEvent::ToggleChoice {
                         group: id.group,
                         knob: d.name,
-                        anchor: anchor_press.clone(),
                         current: cur,
                     });
                 })

@@ -55,17 +55,30 @@ pub fn key(k: &mut Knobs, ev: &KeyEvent) -> bool {
 
 /// [`Knobs::panel_key`] as the keys of a playground story's side column, for
 /// `rune::Story::side_keys` beside [`crate::inline`]: ↑ ↓ pick a knob, ← → step it (⇧ for 10×),
-/// `[` and `]` switch groups. It leaves Esc and Tab to the playground unless a knobs dropdown is
-/// open.
+/// Enter or Space opens a choice knob's dropdown, and `[` and `]` switch groups. It leaves Esc,
+/// Tab and 1–9 to the playground unless a knobs dropdown is open.
 pub fn side_key<S: 'static>(
     groups: &'static [Group],
     lens: fn(&mut S) -> &mut Knobs,
 ) -> impl Fn(&mut S, &KeyEvent, &mut rune::Tx) -> bool + 'static {
     move |s, ev, tx| {
-        if !lens(s).menu_open() && matches!(ev.key, Key::Escape | Key::Tab) {
+        let k = lens(s);
+        k.prune_menu(groups, groups.len() > 1, None);
+        if k.menu_open() {
+            return k.handle_menu_key(groups, ev, tx);
+        }
+        if matches!(ev.key, Key::Escape | Key::Tab) {
             return false;
         }
-        let taken = lens(s).panel_key(groups, ev);
+        if !ev.mods.cmd
+            && !ev.mods.alt
+            && !ev.mods.ctrl
+            && matches!(&ev.key, Key::Text(t) if t.len() == 1 && matches!(t.as_bytes()[0], b'1'..=b'9'))
+        {
+            return false;
+        }
+        let ret = tx.focused().filter(|_| !tx.text_focused());
+        let taken = k.panel_key_with_focus(groups, ev, ret);
         if taken {
             tx.instant();
         }
@@ -74,46 +87,83 @@ pub fn side_key<S: 'static>(
 }
 
 impl Knobs {
-    /// Opens the searchable group picker on the current group.
+    /// Opens the searchable group picker on the current group when `groups` has more than one
+    /// group.
     pub fn open_groups(&mut self, groups: &[Group]) {
-        self.menu = menu::Menu::Closed;
-        let current = self.current(groups).map(|g| g.name);
-        self.step_menu(menu::Event::ToggleGroups { groups, current });
+        self.open_groups_from(groups, None);
     }
 
-    /// Opens the searchable group picker filtered by `query`.
+    pub(crate) fn open_groups_from(&mut self, groups: &[Group], return_to: Option<&str>) {
+        if groups.len() <= 1 {
+            self.close_menu();
+            return;
+        }
+        let prev_return = match &self.menu {
+            menu::Menu::Groups { return_to, .. } => Some(return_to.clone()),
+            _ => None,
+        };
+        self.menu = menu::Menu::Closed;
+        let current = self.current(groups).map(|g| g.name);
+        self.step_menu(menu::Event::ToggleGroups {
+            groups,
+            current,
+            return_to: return_to.or(prev_return.as_deref()),
+        });
+    }
+
+    /// Opens the searchable group picker filtered by `query` when `groups` has more than one
+    /// group.
     pub fn filter_groups(&mut self, groups: &[Group], query: &str) {
-        self.step_menu(menu::Event::OpenGroupsWith { groups, query });
+        if groups.len() <= 1 {
+            self.close_menu();
+            return;
+        }
+        self.step_menu(menu::Event::OpenGroupsWith { groups, query, return_to: None });
     }
 
     /// Opens the multi-choice dropdown menu for `knob` (by key or display title), switching to
     /// its group when needed. Returns `true` if `knob` is a choice in `groups`.
     pub fn open_choice(&mut self, groups: &[Group], knob: &str) -> bool {
-        let found = groups.iter().enumerate().find_map(|(gi, g)| {
+        let found = groups.iter().find_map(|g| {
             g.knobs
                 .iter()
-                .enumerate()
-                .find(|(_, d)| !d.labels.is_empty() && (d.name == knob || d.title() == knob))
-                .map(|(ki, d)| (gi, g.name, ki, *d))
+                .find(|d| !d.labels.is_empty() && (d.name == knob || d.title() == knob))
+                .map(|d| (*g, *d))
         });
-        let Some((gi, gname, ki, d)) = found else {
+        let Some((g, d)) = found else {
             return false;
         };
-        self.pick(gname);
+        if !g.under.is_empty() {
+            self.set_folded(g.under, false);
+        }
+        if self.tab.is_some() {
+            self.tab = Some(g.page().to_owned());
+        }
+        self.pick(g.name);
         let cur = self.get(&d).round() as usize;
         self.step_menu(menu::Event::ToggleChoice {
-            group: gname,
+            group: g.name,
             knob: d.name,
-            anchor: menu::choice_anchor_key(gi, ki),
             current: cur,
         });
         true
     }
 
     /// Keys for the panel while it has focus: ↑/↓ pick a knob, ←/→ step it (⇧ for 10×; a choice
-    /// moves one option), `/` opens the searchable group picker, Tab, ⇧Tab, `[` and `]` switch
-    /// groups, and Esc closes an open popover menu or the panel. True if taken.
+    /// moves one option), Enter or Space opens a choice knob's dropdown, 1–9 pick an option of a
+    /// choice knob, `/` opens the searchable group picker, Tab, ⇧Tab, `[` and `]` switch groups,
+    /// and Esc closes an open popover menu or the panel. True if taken.
     pub fn panel_key(&mut self, groups: &[Group], ev: &KeyEvent) -> bool {
+        self.panel_key_with_focus(groups, ev, None)
+    }
+
+    pub(crate) fn panel_key_with_focus(
+        &mut self,
+        groups: &[Group],
+        ev: &KeyEvent,
+        focused: Option<&str>,
+    ) -> bool {
+        self.prune_menu(groups, groups.len() > 1, None);
         if self.menu_open() {
             return self.menu_key(groups, ev).handled;
         }
@@ -129,7 +179,7 @@ impl Knobs {
             return true;
         }
         if matches!(&ev.key, Key::Text(t) if t == "/") && groups.len() > 1 {
-            self.open_groups(groups);
+            self.open_groups_from(groups, focused);
             return true;
         }
         let Some(g) = self.current(groups).or(groups.first().copied()) else {
@@ -143,6 +193,40 @@ impl Knobs {
             }
             Key::Left | Key::Right if n > 0 => {
                 self.step(&g.knobs[self.cursor.min(n - 1)], ev.key == Key::Right, ev.mods.shift);
+            }
+            Key::Enter if !ev.mods.shift && n > 0 => {
+                let d = g.knobs[self.cursor.min(n - 1)];
+                if d.labels.is_empty() {
+                    return false;
+                }
+                let cur = self.get(&d).round() as usize;
+                self.step_menu(menu::Event::ToggleChoice {
+                    group: g.name,
+                    knob: d.name,
+                    current: cur,
+                });
+            }
+            Key::Text(t) if t == " " && !ev.mods.shift && n > 0 => {
+                let d = g.knobs[self.cursor.min(n - 1)];
+                if d.labels.is_empty() {
+                    return false;
+                }
+                let cur = self.get(&d).round() as usize;
+                self.step_menu(menu::Event::ToggleChoice {
+                    group: g.name,
+                    knob: d.name,
+                    current: cur,
+                });
+            }
+            Key::Text(t) if t.len() == 1 && matches!(t.as_bytes()[0], b'1'..=b'9') && n > 0 => {
+                let d = &g.knobs[self.cursor.min(n - 1)];
+                if d.labels.is_empty() {
+                    return false;
+                }
+                let pick = (t.as_bytes()[0] - b'1') as usize;
+                if pick < d.labels.len() {
+                    self.change(d, pick as f32);
+                }
             }
             Key::Tab | Key::Text(_) => {
                 let back = match &ev.key {

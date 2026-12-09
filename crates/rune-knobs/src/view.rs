@@ -4,7 +4,7 @@
 
 use rune::{Curve, El, Icon, ScrollSpec, TextStyle, Tx, col, el, icon, row, spacer, text};
 
-use crate::menu::{group_picker, overlays};
+use crate::menu::{Host, group_picker, overlays};
 use crate::rows::{Ctx, LABEL, PAD, ROW, TITLE, VALUE, card, presets};
 use crate::{Action, Group, Knobs, Style, icons};
 
@@ -44,7 +44,7 @@ pub fn layer<S: 'static>(k: &Knobs, groups: &'static [Group], st: Style, lens: f
             .child(spacer())
             .child(panel(k, groups, st, lens, None)),
     )
-    .children(overlays(k, groups, st, lens, true, false))
+    .children(overlays(k, groups, st, lens, Host::Layer))
 }
 
 /// Region picking and the outline around a group's region, over the element keyed `key`
@@ -119,7 +119,7 @@ pub(crate) fn overlay<S: 'static>(k: &Knobs, groups: &'static [Group], st: Style
 pub fn inline<S: 'static>(k: &Knobs, groups: &'static [Group], st: Style, lens: fn(&mut S) -> &mut Knobs, active: bool) -> El {
     panel(k, groups, st, lens, Some(active))
         .hover_motion_within(Curve::Instant, Curve::Instant)
-        .children(overlays(k, groups, st, lens, false, false))
+        .children(overlays(k, groups, st, lens, Host::Inline))
 }
 
 /// A card of buttons that each do one thing, with the key that does it on a cap: a story's
@@ -204,8 +204,8 @@ pub(crate) fn head<S: 'static>(k: &Knobs, groups: &'static [Group], st: Style, l
 /// `inline` is `Some(active)` for [`inline`].
 fn panel<S: 'static>(k: &Knobs, groups: &'static [Group], st: Style, lens: fn(&mut S) -> &mut Knobs, inline: Option<bool>) -> El {
     let g = k.current(groups);
-    let title = match (inline, groups) {
-        (Some(_), [one]) => one.name,
+    let title = match groups {
+        [one] => one.name,
         _ => "Knobs",
     };
     let head = head(k, groups, st, lens, g, title, inline.is_none());
@@ -216,7 +216,7 @@ fn panel<S: 'static>(k: &Knobs, groups: &'static [Group], st: Style, lens: fn(&m
     if let Some(active) = inline {
         let p = p.child(head.pl(2.0));
         let p = if groups.len() > 1 {
-            p.child(group_picker(k, groups, st, lens).mt(8.0))
+            p.child(group_picker(k, groups, st, lens, true).mt(8.0))
         } else {
             p
         };
@@ -236,17 +236,23 @@ fn panel<S: 'static>(k: &Knobs, groups: &'static [Group], st: Style, lens: fn(&m
             }
         })
         .focusable(true)
+        .focus_on_press()
         .no_focus_ring()
         .on_key(move |s: &mut S, ev, tx: &mut Tx| {
             tx.instant();
-            lens(s).panel_key(groups, ev)
+            let ret = tx.focused().filter(|_| !tx.text_focused());
+            lens(s).panel_key_with_focus(groups, ev, ret)
         })
         .on_press_tx(move |s: &mut S, tx: &mut Tx| {
             tx.instant();
             lens(s).kbd = true;
         })
-        .child(head.pl(2.0))
-        .child(group_picker(k, groups, st, lens).mt(8.0));
+        .child(head.pl(2.0));
+    let p = if groups.len() > 1 {
+        p.child(group_picker(k, groups, st, lens, false).mt(8.0))
+    } else {
+        p
+    };
     let Some(g) = g else {
         return p.child(text("Click a part of the window to tune it.").key("knobs-hint").font(LABEL).color(st.fg3).px(PAD).mt(12.0).mb(4.0));
     };

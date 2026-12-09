@@ -10,7 +10,7 @@ use crate::{Group, Knobs};
 #[cfg(feature = "panel")]
 mod view;
 #[cfg(feature = "panel")]
-pub(crate) use view::{group_picker, overlays};
+pub(crate) use view::{Host, group_picker, overlays};
 
 /// Exclusive popover menu state inside [`Knobs`]. Each open variant carries only the data valid
 /// while that menu is open.
@@ -22,12 +22,12 @@ pub(crate) enum Menu {
     Groups {
         edit: Box<rune::TextEdit>,
         cursor: usize,
+        return_to: String,
     },
-    /// Multi-choice option menu for one knob, anchored to `anchor`, with highlight on `cursor`.
+    /// Multi-choice option menu for one knob, with highlight on `cursor`.
     Choice {
         group: String,
         knob: String,
-        anchor: String,
         cursor: usize,
     },
 }
@@ -49,11 +49,25 @@ impl Hit {
 
 /// Events driving [`Menu`].
 pub(crate) enum Event<'a> {
-    ToggleGroups { groups: &'a [Group], current: Option<&'a str> },
-    OpenGroupsWith { groups: &'a [Group], query: &'a str },
-    ToggleChoice { group: &'a str, knob: &'a str, anchor: String, current: usize },
+    ToggleGroups {
+        groups: &'a [Group],
+        current: Option<&'a str>,
+        return_to: Option<&'a str>,
+    },
+    OpenGroupsWith {
+        groups: &'a [Group],
+        query: &'a str,
+        return_to: Option<&'a str>,
+    },
+    ToggleChoice {
+        group: &'a str,
+        knob: &'a str,
+        current: usize,
+    },
     Hover(usize),
-    QueryEdited { groups: &'a [Group] },
+    QueryEdited {
+        groups: &'a [Group],
+    },
     Close,
 }
 
@@ -75,30 +89,26 @@ pub(crate) fn group_hits(groups: &[Group], query: &str) -> Vec<Hit> {
         return (0..groups.len()).map(Hit::Group).collect();
     }
     let mut out = Vec::new();
-    let mut group_matched = vec![false; groups.len()];
+    let mut knobs = Vec::new();
     for (gi, g) in groups.iter().enumerate() {
         let ghay = format!("{} {}", g.under, g.name).to_lowercase();
-        if words.iter().all(|w| ghay.contains(w.as_str())) {
-            group_matched[gi] = true;
+        let g_hit = words.iter().all(|w| ghay.contains(w.as_str()));
+        if g_hit {
             out.push(Hit::Group(gi));
         }
-    }
-    for (gi, g) in groups.iter().enumerate() {
-        let ghay = format!("{} {}", g.under, g.name).to_lowercase();
         for (ki, d) in g.knobs.iter().enumerate() {
             let khay = format!("{} {} {}", d.title(), d.name, d.describe()).to_lowercase();
-            let full = format!("{ghay} {khay}");
-            if !words.iter().all(|w| full.contains(w.as_str())) {
-                continue;
-            }
-            let knob_specific = !group_matched[gi]
-                || words.iter().all(|w| khay.contains(w.as_str()))
-                || words.iter().any(|w| khay.contains(w.as_str()) && !ghay.contains(w.as_str()));
-            if knob_specific {
-                out.push(Hit::Knob(gi, ki));
+            let k_hit = if g_hit {
+                words.iter().all(|w| khay.contains(w.as_str()))
+            } else {
+                words.iter().all(|w| ghay.contains(w.as_str()) || khay.contains(w.as_str()))
+            };
+            if k_hit {
+                knobs.push(Hit::Knob(gi, ki));
             }
         }
     }
+    out.extend(knobs);
     out
 }
 
@@ -106,15 +116,27 @@ pub(crate) fn choice_anchor_key(gi: usize, ki: usize) -> String {
     format!("knobs-choice-{gi}-{ki}")
 }
 
+fn resolve_return(prev: &Menu, focused: Option<&str>) -> String {
+    if let Some(key) = focused.filter(|k| !k.is_empty() && !k.starts_with('#') && *k != "knobs-group-input") {
+        return key.to_owned();
+    }
+    if let Menu::Groups { return_to, .. } = prev {
+        return return_to.clone();
+    }
+    "knobs-panel".to_owned()
+}
+
 impl Knobs {
     pub(crate) fn step_menu(&mut self, event: Event<'_>) {
         match event {
-            Event::ToggleGroups { groups, current } => {
-                if matches!(self.menu, Menu::Groups { .. }) {
+            Event::ToggleGroups { groups, current, return_to } => {
+                if groups.len() <= 1 || matches!(self.menu, Menu::Groups { .. }) {
                     self.menu = Menu::Closed;
                     self.hover = None;
+                    self.hot_opt = None;
                     return;
                 }
+                let return_to = resolve_return(&self.menu, return_to);
                 let cursor = current
                     .and_then(|name| groups.iter().position(|g| g.name == name))
                     .unwrap_or(0);
@@ -123,9 +145,14 @@ impl Knobs {
                 self.picking = false;
                 self.hover = None;
                 self.hot_opt = None;
-                self.menu = Menu::Groups { edit: Box::new(edit), cursor };
+                self.menu = Menu::Groups { edit: Box::new(edit), cursor, return_to };
             }
-            Event::OpenGroupsWith { groups, query } => {
+            Event::OpenGroupsWith { groups, query, return_to } => {
+                if groups.len() <= 1 {
+                    self.close_menu();
+                    return;
+                }
+                let return_to = resolve_return(&self.menu, return_to);
                 let mut edit = rune::TextEdit::new(query);
                 edit.focused = true;
                 edit.set_selection(edit.text.len(), edit.text.len());
@@ -137,9 +164,9 @@ impl Knobs {
                 } else {
                     hits.first().and_then(|h| groups.get(h.group_index())).map(|g| g.name.to_owned())
                 };
-                self.menu = Menu::Groups { edit: Box::new(edit), cursor: 0 };
+                self.menu = Menu::Groups { edit: Box::new(edit), cursor: 0, return_to };
             }
-            Event::ToggleChoice { group, knob, anchor, current } => {
+            Event::ToggleChoice { group, knob, current } => {
                 let same = matches!(
                     &self.menu,
                     Menu::Choice { group: g, knob: k, .. } if g == group && k == knob
@@ -149,12 +176,15 @@ impl Knobs {
                     self.menu = Menu::Closed;
                     self.hot_opt = None;
                 } else {
+                    self.picking = false;
+                    if self.group.as_deref() != Some(group) {
+                        self.group = Some(group.to_owned());
+                    }
                     self.hot = Some(knob.to_owned());
                     self.hot_opt = Some((knob.to_owned(), current));
                     self.menu = Menu::Choice {
                         group: group.to_owned(),
                         knob: knob.to_owned(),
-                        anchor,
                         cursor: current,
                     };
                 }
@@ -164,7 +194,7 @@ impl Knobs {
                 Menu::Closed => {}
             },
             Event::QueryEdited { groups } => {
-                if let Menu::Groups { edit, cursor } = &mut self.menu {
+                if let Menu::Groups { edit, cursor, .. } = &mut self.menu {
                     *cursor = 0;
                     let q = edit.text.trim();
                     self.hover = if q.is_empty() {
@@ -201,6 +231,41 @@ impl Knobs {
         matches!(&self.menu, Menu::Choice { group: g, knob: k, .. } if g == group && k == knob)
     }
 
+    /// Closes an open menu whose trigger is not mounted in the current host or group selection.
+    pub(crate) fn prune_menu(
+        &mut self,
+        groups: &[Group],
+        allow_groups: bool,
+        plan: Option<&crate::tree::Plan>,
+    ) {
+        let keep = match &self.menu {
+            Menu::Closed => true,
+            Menu::Groups { .. } => allow_groups && groups.len() > 1,
+            Menu::Choice { group, knob, .. } => {
+                self.current(groups).map(|g| g.name) == Some(group.as_str())
+                    && groups
+                        .iter()
+                        .enumerate()
+                        .find(|(_, g)| g.name == group)
+                        .and_then(|(gi, g)| {
+                            g.knobs
+                                .iter()
+                                .enumerate()
+                                .find(|(_, d)| !d.labels.is_empty() && d.name == knob)
+                                .map(|(ki, _)| (gi, ki))
+                        })
+                        .is_some_and(|(gi, ki)| {
+                            plan.is_none_or(|p| {
+                                crate::tree::rows(p).contains(&crate::tree::Node::Knob(gi, ki))
+                            })
+                        })
+            }
+        };
+        if !keep {
+            self.close_menu();
+        }
+    }
+
     pub(crate) fn pick_hit(&mut self, groups: &[Group], hit: Hit) -> Option<String> {
         match hit {
             Hit::Group(gi) => {
@@ -231,6 +296,24 @@ impl Knobs {
         }
     }
 
+    /// Runs [`Self::menu_key`] and applies its `Tx` effects (`tx.instant()` and
+    /// `tx.scroll_into_view(...)`).
+    pub(crate) fn handle_menu_key(
+        &mut self,
+        groups: &[Group],
+        ev: &KeyEvent,
+        tx: &mut rune::Tx,
+    ) -> bool {
+        let out = self.menu_key(groups, ev);
+        if out.handled {
+            tx.instant();
+            if let Some(target) = out.scroll_to {
+                tx.scroll_into_view(target);
+            }
+        }
+        out.handled
+    }
+
     /// Handles keys while a popover menu is open. Returns `handled = false` when closed or when a
     /// typing key belongs to the group picker's search input.
     pub(crate) fn menu_key(&mut self, groups: &[Group], ev: &KeyEvent) -> Outcome {
@@ -239,7 +322,14 @@ impl Knobs {
         }
         match &self.menu {
             Menu::Closed => Outcome::default(),
-            Menu::Groups { edit, cursor } => {
+            Menu::Groups { edit, cursor, .. } => {
+                if edit.is_composing() {
+                    return Outcome::default();
+                }
+                if groups.len() <= 1 {
+                    self.close_menu();
+                    return Outcome::default();
+                }
                 let hits = group_hits(groups, &edit.text);
                 let cur = *cursor;
                 match &ev.key {
@@ -274,14 +364,18 @@ impl Knobs {
                     _ => Outcome::default(),
                 }
             }
-            Menu::Choice { group, knob, cursor, .. } => {
+            Menu::Choice { group, knob, cursor } => {
+                if self.current(groups).map(|g| g.name) != Some(group.as_str()) {
+                    self.close_menu();
+                    return Outcome::default();
+                }
                 let found = groups
                     .iter()
                     .find(|g| g.name == group)
-                    .and_then(|g| g.knobs.iter().find(|d| d.name == knob).copied());
+                    .and_then(|g| g.knobs.iter().find(|d| !d.labels.is_empty() && d.name == knob).copied());
                 let Some(d) = found else {
                     self.close_menu();
-                    return Outcome { handled: true, scroll_to: None };
+                    return Outcome::default();
                 };
                 let n = d.labels.len();
                 let cur = (*cursor).min(n.saturating_sub(1));

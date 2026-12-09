@@ -144,6 +144,64 @@ fn side_panel_mounts_multi_choice_dropdown_above_clipped_drawer() {
 }
 
 #[test]
+fn side_choice_menu_opens_from_keyboard_and_blocks_tree_keys_while_open() {
+    let mut rt = open_left();
+    click(&mut rt, "knobs-sec-0/head");
+    click(&mut rt, "knobs-sec-0/head");
+    assert_eq!(rt.state.knobs.at, Some(Node::Group(0)));
+    assert!(
+        !rt.elements().iter().any(|e| e.key.as_deref() == Some("digit")),
+        "group header must not draw 1–9 badges on its first choice knob",
+    );
+
+    // Move to the segmented choice (knob 1): 1–9 badges appear; then move to the dropdown choice (knob 2).
+    press(&mut rt, rune::Key::Down);
+    press(&mut rt, rune::Key::Down);
+    assert_eq!(rt.state.knobs.at, Some(Node::Knob(0, 1)));
+    assert!(rt.elements().iter().any(|e| e.key.as_deref() == Some("digit")));
+
+    press(&mut rt, rune::Key::Down);
+    assert_eq!(rt.state.knobs.at, Some(Node::Knob(0, 2)));
+
+    // Enter opens Menu::Choice in the side panel.
+    press(&mut rt, rune::Key::Enter);
+    assert!(rt.find("knobs-choice-menu").is_some());
+    assert!(rt.state.knobs.menu_open());
+
+    // Unhandled keys must not leak into tree_key behind the open dropdown.
+    for key in [
+        rune::Key::Text("/".into()),
+        rune::Key::Left,
+        rune::Key::Right,
+        rune::Key::Tab,
+        rune::Key::Backspace,
+        rune::Key::Text("[".into()),
+        rune::Key::Text("]".into()),
+    ] {
+        press(&mut rt, key);
+    }
+    assert!(rt.find("knobs-choice-menu").is_some());
+    assert!(!rt.state.knobs.filtering, "/ must not start filtering while dropdown is open");
+    assert_eq!(rt.state.knobs.at, Some(Node::Knob(0, 2)), "Tab must not jump headers while dropdown is open");
+    assert_eq!(rt.state.knobs.get(&MANY_C), 1.0, "←/→ must not step knob behind open dropdown");
+
+    // Down + Enter selects the highlighted option and closes the dropdown.
+    press(&mut rt, rune::Key::Down);
+    press(&mut rt, rune::Key::Enter);
+    assert_eq!(rt.state.knobs.get(&MANY_C), 2.0);
+    assert!(rt.find("knobs-choice-menu").is_none());
+
+    // Side never mounts Menu::Groups and prunes it on key input instead of trapping keys.
+    rt.state.knobs.open_groups(GROUPS);
+    rt.invalidate();
+    settle(&mut rt);
+    assert!(rt.find("knobs-group-menu").is_none());
+    press(&mut rt, rune::Key::Text("/".into()));
+    assert!(!rt.state.knobs.groups_open());
+    assert!(rt.state.knobs.filtering);
+}
+
+#[test]
 fn folding_rolls_the_rows_up_on_the_fold_spring() {
     let mut s = T { knobs: Knobs::default() };
     s.knobs.show();

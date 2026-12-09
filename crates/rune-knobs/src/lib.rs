@@ -54,9 +54,11 @@ mod tree;
 #[cfg(feature = "panel")]
 mod view;
 
+pub use keys::key;
+pub use keys::keybind;
+pub use keys::side_key;
 #[cfg(feature = "panel")]
 pub use side::side;
-pub use keys::{key, keybind, side_key};
 pub use style::Style;
 #[cfg(feature = "panel")]
 pub use view::actions;
@@ -407,6 +409,7 @@ impl Knobs {
     }
     /// Sets the filter's text, in the field and in `query`.
     pub fn set_query(&mut self, q: &str) {
+        self.close_menu();
         self.query = q.to_owned();
         self.sync_edit();
     }
@@ -423,6 +426,7 @@ impl Knobs {
         self.start_filter();
     }
     pub(crate) fn start_filter(&mut self) {
+        self.close_menu();
         self.sync_edit();
         self.filtering = true;
         self.edit.focused = true;

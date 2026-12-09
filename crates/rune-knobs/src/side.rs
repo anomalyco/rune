@@ -11,7 +11,7 @@ use rune::{
     edit_access, el, row, spacer, text, text_input,
 };
 
-use crate::menu::overlays;
+use crate::menu::{Host, overlays};
 use crate::rows::{Ctx, LABEL, PAD, VALUE, presets};
 use crate::side_list::{list, tabs};
 use crate::tree::{Did, Node, Plan, plan};
@@ -46,9 +46,14 @@ pub fn side<S: 'static>(page: El, k: &Knobs, groups: &'static [Group], st: Style
     // Shut, the panel isn't built: it was a few hundred elements every commit of every app.
     // Its removal holds it through the slide out.
     let slide = k.slide();
-    let panel = k.open.then(|| {
+    let open_plan = k.open.then(|| plan(k, groups, seen(k, groups)));
+    let menus = match &open_plan {
+        Some(p) => overlays(k, groups, st, lens, Host::Side(p)),
+        None => Vec::new(),
+    };
+    let panel = open_plan.map(|plan| {
         let out = Transition::identity().springs(SpringPair::new(slide, Spring::new(slide.duration * 1.4, 0.0)));
-        panel(k, groups, st, lens, w).transition(out)
+        panel(k, groups, st, lens, w, plan).transition(out)
     });
     let edge = el()
         .key("knobs-edge")
@@ -83,7 +88,6 @@ pub fn side<S: 'static>(page: El, k: &Knobs, groups: &'static [Group], st: Style
     if k.open {
         bx = bx.child(edge);
     }
-    let menus = if k.open { overlays(k, groups, st, lens, true, true) } else { Vec::new() };
     row()
         .key("knobs-frame")
         .w_full()
@@ -106,14 +110,13 @@ fn seen(k: &Knobs, groups: &[Group]) -> BTreeSet<usize> {
     (0..groups.len()).filter(|&g| !groups[g].region.is_empty() && rune::memo::window_layout_with(groups[g].region, overlaps) == Some(true)).collect()
 }
 
-fn panel<S: 'static>(k: &Knobs, groups: &'static [Group], st: Style, lens: fn(&mut S) -> &mut Knobs, w: f32) -> El {
+fn panel<S: 'static>(k: &Knobs, groups: &'static [Group], st: Style, lens: fn(&mut S) -> &mut Knobs, w: f32, plan: Plan) -> El {
     let g = k.current(groups);
     let title = match g {
         Some(g) => g.name,
         None => "Pick a part",
     };
     let cx = Ctx { k, st, lens, w: w - 2.0 * INSET };
-    let plan = plan(k, groups, seen(k, groups));
     let mut top = col().key("knobs-top").w_full().px(INSET).pt(INSET).pb(8.0).gap(PAD).child(head(k, groups, st, lens, g, title, true).pl(PAD));
     top = match g {
         Some(g) => top.child(presets(cx, &g)),
@@ -139,15 +142,9 @@ fn panel<S: 'static>(k: &Knobs, groups: &'static [Group], st: Style, lens: fn(&m
             if !k.open {
                 return false;
             }
+            k.prune_menu(groups, false, Some(&keys));
             if k.menu_open() {
-                let out = k.menu_key(groups, ev);
-                if out.handled {
-                    tx.instant();
-                    if let Some(target) = out.scroll_to {
-                        tx.scroll_into_view(target);
-                    }
-                    return true;
-                }
+                return k.handle_menu_key(groups, ev, tx);
             }
             let did = k.tree_key(groups, &keys, ev);
             took(k, did, groups, tx)
