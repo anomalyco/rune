@@ -179,7 +179,7 @@ impl Client {
     /// it was asked for and built.
     pub(super) fn flush_primary(&self, rt: &mut crate::runtime::RuntimeCore) {
         use crate::platform::wayland::primary_selection::wire;
-        let primary = &mut rt.edit.primary;
+        let primary = rt.primary_selection_mut();
         if std::mem::take(&mut primary.claim) {
             primary.source = None;
             match wire::try_claim() {
@@ -199,7 +199,7 @@ impl Client {
                 None => {}
             }
         }
-        if let Some(target) = rt.edit.primary.paste.take() {
+        if let Some(target) = primary.paste.take() {
             let reply_tx = self.sender.clone();
             let wake_reply = self.wake.clone();
             let deliver = Box::new(move |target: String, text: String, wake_needed: bool| {

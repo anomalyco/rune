@@ -367,7 +367,7 @@ pub(super) fn quiet_step(app: &mut dyn OverlayApp, clock: &mut FrameClock, prese
 /// runs on every frame drawn) waits. An overlay without a compositor draws nothing then.
 pub(super) fn rests(app: &dyn OverlayApp, runtime_idle: bool, dirty: bool) -> bool {
     let rt = app.rt();
-    runtime_idle && !dirty && !app.has_poll() && !rt.tree.has_playground && rt.wake_deadline().is_none() && rt.rests()
+    runtime_idle && !dirty && !app.has_poll() && !rt.has_playground() && rt.wake_deadline().is_none() && rt.rests()
 }
 
 /// `step` for a runtime that `rests`: its clocks (`clock`, `t`) move to the frame as a step

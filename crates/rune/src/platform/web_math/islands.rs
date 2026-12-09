@@ -136,7 +136,7 @@ impl<S: 'static> SharedIslandRuntime<S> {
     ) -> Self {
         let text = TextSystem::for_window(defaults.fonts, defaults.families);
         let mut rt = Runtime::with_text((), |_, _| crate::el(), viewport, env, text);
-        rt.motion.enable_motion_needs_cause();
+        rt.core_mut().enable_motion_needs_cause();
         rt.set_live_waker(live_wake);
         let (mut core, _, _, _, _) = rt.into_parts();
         core.set_window_key(Some(&island.canvas_id));

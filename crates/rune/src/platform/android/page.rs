@@ -269,7 +269,7 @@ impl<S: 'static> AndroidPage for TypedPage<S> {
             || rt.core().frame.compositor_redraw_requested();
         let mut consumed = false;
         rt.with_driver(&mut |core, app| {
-            if core.commit.commits == 0 {
+            if core.commit_generation() == 0 {
                 core.frame(app, 0.0);
             }
             consumed = super::machine::dispatch_back_escape_core(core, app);
@@ -638,7 +638,7 @@ impl<S: 'static> AndroidPage for TypedPage<S> {
         };
         let mut tapped = false;
         rt.with_driver(&mut |core, app| {
-            if core.commit.commits == 0 {
+            if core.commit_generation() == 0 {
                 core.frame(app, 0.0);
             }
             if let Some((x, y)) = core.find(element_key) {
@@ -657,7 +657,7 @@ impl<S: 'static> AndroidPage for TypedPage<S> {
         if let Some(rt) = &mut self.rt {
             let mut ev = Some(ev);
             rt.with_driver(&mut |core, app| {
-                if core.commit.commits == 0 {
+                if core.commit_generation() == 0 {
                     core.frame(app, 0.0);
                 }
                 if let Some(ev) = ev.take() {

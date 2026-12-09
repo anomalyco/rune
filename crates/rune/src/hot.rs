@@ -414,7 +414,7 @@ fn headless_core(
             let pixels = target.read(&gpu.device);
             let pixels_ns = crate::time::system_now().duration_since(UNIX_EPOCH).unwrap_or_default().as_nanos();
             let mut tree = tree_json_core(core, core.clock);
-            tree["hot"] = json!({"generation": generation, "pid": std::process::id(), "state": state_addr, "request": command["id"], "pixels_ns": pixels_ns, "scrolls": core.hot_scrolls(), "motion": core.tree.hot_motion(&core.scene)});
+            tree["hot"] = json!({"generation": generation, "pid": std::process::id(), "state": state_addr, "request": command["id"], "pixels_ns": pixels_ns, "scrolls": core.hot_scrolls(), "motion": core.hot_motion()});
             crate::tooling::apply_tree_hook(&mut tree);
             match publish_snapshot(png, &pixels, &tree, (w, h)) {
                 Ok(()) => {

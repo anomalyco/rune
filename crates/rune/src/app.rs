@@ -35,7 +35,7 @@ use crate::tooling::{AppSpec, Args};
 mod active_trim;
 #[cfg(test)]
 mod active_trim_tests;
-mod config;
+pub(crate) mod config;
 pub(crate) mod dev_state;
 mod frame_sink;
 mod handle;

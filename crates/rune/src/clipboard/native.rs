@@ -8,13 +8,14 @@ impl Client {
         send_request(Request::Read { purpose, reply: self.sender.clone(), wake: self.wake.clone() });
     }
     pub(crate) fn flush_core(&self, rt: &mut crate::runtime::RuntimeCore) {
-        if rt.edit.has_clipboard() { return flush_memory(rt); }
+        if rt.has_memory_clipboard() { return flush_memory(rt); }
         #[cfg(test)]
         if let Some(m) = &self.memory { return flush_to_memory(rt, m); }
         #[cfg(target_os = "linux")]
         self.flush_primary(rt);
+        let pending = rt.take_clipboard_requests();
         // Nothing to clear before the first write.
-        if std::mem::take(&mut rt.edit.clear_secret_request) && let Some(slot) = WORKER.get() {
+        if pending.clear_secret && let Some(slot) = WORKER.get() {
             slot.send_if_running(Request::Clear(None));
         }
         if let Some(mut copy) = rt.copy_request.take() {
@@ -35,20 +36,20 @@ impl Client {
                 global_slot().send_write(copy, Some(Notify { changed: self.changed.clone(), wake: self.wake.clone() }), revision());
             }
         }
-        if let Some(target) = rt.edit.paste_request.take() { self.read_for(Purpose::paste(rt, target)); }
-        for id in std::mem::take(&mut rt.edit.read_requests) { self.read_for(Purpose::Read(id)); }
-        for id in std::mem::take(&mut rt.edit.format_list_requests) {
+        if let Some(target) = pending.paste { self.read_for(Purpose::paste(rt, target)); }
+        for id in pending.reads { self.read_for(Purpose::Read(id)); }
+        for id in pending.format_lists {
             send_request(Request::Formats { id, reply: self.sender.clone(), wake: self.wake.clone() });
         }
-        for (id, mime) in std::mem::take(&mut rt.edit.format_read_requests) {
+        for (id, mime) in pending.format_reads {
             send_request(Request::ReadFormat { id, mime, reply: self.sender.clone(), wake: self.wake.clone() });
         }
         #[cfg(target_os = "linux")]
         {
-            for id in std::mem::take(&mut rt.edit.primary_read_requests) {
+            for id in pending.primary_reads {
                 send_request(Request::ReadPrimary { id, reply: self.sender.clone(), wake: self.wake.clone() });
             }
-            for (id, mime) in std::mem::take(&mut rt.edit.primary_format_read_requests) {
+            for (id, mime) in pending.primary_format_reads {
                 if !is_valid_mime(&mime) {
                     if self.sender.send(Reply::FormatData { id, data: None }).is_ok() { (self.wake)(); }
                 } else {
@@ -58,10 +59,10 @@ impl Client {
         }
         #[cfg(not(target_os = "linux"))]
         {
-            for id in std::mem::take(&mut rt.edit.primary_read_requests) {
+            for id in pending.primary_reads {
                 if self.sender.send(Reply::PrimaryText { id, text: None }).is_ok() { (self.wake)(); }
             }
-            for (id, _mime) in std::mem::take(&mut rt.edit.primary_format_read_requests) {
+            for (id, _mime) in pending.primary_format_reads {
                 if self.sender.send(Reply::FormatData { id, data: None }).is_ok() { (self.wake)(); }
             }
         }

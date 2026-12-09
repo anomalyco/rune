@@ -202,7 +202,7 @@ impl<S: 'static> Runtime<S> {
     pub fn set_system_reduced_transparency(&mut self, reduced: bool) { self.core_mut().set_system_reduced_transparency(reduced); }
 
     #[inline(always)]
-    pub fn system_reduced_transparency(&self) -> bool { self.core().host.system_reduced_transparency() }
+    pub fn system_reduced_transparency(&self) -> bool { self.core().system_reduced_transparency() }
 
     /// Sets the host reduced-motion preference, marking the view dirty when it changes.
     ///
@@ -217,7 +217,7 @@ impl<S: 'static> Runtime<S> {
     /// default). Contrast with [`Self::reduced_motion`], which returns the effective committed
     /// value after any per-commit [`Cx::reduced_motion`](crate::Cx::reduced_motion) override.
     #[inline(always)]
-    pub fn system_reduced_motion(&self) -> bool { self.core().host.system_reduced_motion() }
+    pub fn system_reduced_motion(&self) -> bool { self.core().system_reduced_motion() }
 
     /// Effective reduced-motion flag from the last commit (`false` by default).
     ///

@@ -320,7 +320,7 @@ pub(crate) fn runtime_for_configured<S: 'static>(
     let mut rt = Runtime::boxed(state, spec.view, size, env, text);
     rt.poll = spec.poll;
     rt.on_key = spec.on_key;
-    rt.motion.enable_motion_needs_cause();
+    rt.core_mut().enable_motion_needs_cause();
     rt.host.window_title.start(spec.title);
     // The capture presets (`RUNE_CONTRAST`, `RUNE_INCREASE_CONTRAST`,
     // `RUNE_REDUCE_TRANSPARENCY`, `RUNE_TEXT_SCALE`), never the machine's own settings, so a

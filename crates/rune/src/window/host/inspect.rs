@@ -125,7 +125,7 @@ impl InspectBridge {
                         "window": item.window,
                         "action": action,
                         "revision": revision,
-                        "newRevision": host.app.rt().commit.commits,
+                        "newRevision": host.app.rt().commit_generation(),
                         "dispatched": true,
                         "presented": true,
                     })),
@@ -197,7 +197,7 @@ impl InspectBridge {
                 };
                 let frame = host.presented_frame();
                 let idle = host.is_inspect_idle();
-                let revision = host.app.rt().commit.commits;
+                let revision = host.app.rt().commit_generation();
                 host.inspect.semantic.observe(host.app.rt(), &PrivacyPolicy::Strict);
                 let tree = tree_json_core(host.app.rt(), host.app.rt().clock);
                 reply.send_ok(json!({
@@ -335,7 +335,7 @@ impl InspectBridge {
                     return;
                 };
                 let frame = host.presented_frame();
-                let revision = host.app.rt().commit.commits;
+                let revision = host.app.rt().commit_generation();
                 let totals = host.meter.totals();
                 let surface = ObservedSurfaceCounts {
                     redraws: totals.redraws,
@@ -361,7 +361,7 @@ impl InspectBridge {
                     window_label,
                     extra_unsupported: Vec::new(),
                 };
-                let clip = host.app.rt().motion.rewind().map(crate::rewind::Rewind::snapshot_clip);
+                let clip = host.app.rt().rewind().map(crate::rewind::Rewind::snapshot_clip);
                 // Prepare raw in-memory observations on the UI thread; JSON encoding, BLAKE3
                 // hashing, byte-budget trimming, and disk I/O all run off the UI thread on `writer`.
                 let capture = prepare_runecap_core(
@@ -599,7 +599,7 @@ fn summarize_windows(
         out.push(json!({
             "key": key,
             "frame": frame,
-            "revision": h.app.rt().commit.commits,
+            "revision": h.app.rt().commit_generation(),
             "idle": idle,
             "shown": shown,
             "clockMode": h.inspect.virtual_clock.mode_str(),

@@ -295,7 +295,7 @@ impl<S: 'static> crate::Runtime<S> {
     /// let draw = rt.system_materials()[0];
     /// assert_eq!(draw.points(rt.window_scale()), ([0.0, 0.0, 100.0, 40.0], 20.0));
     /// ```
-    pub fn system_materials(&self) -> &[MaterialDraw] { self.core().paint.materials() }
+    pub fn system_materials(&self) -> &[MaterialDraw] { self.core().system_materials() }
 }
 
 /// The native material draws and window backing scale to hand to the platform material host.
@@ -303,7 +303,7 @@ impl<S: 'static> crate::Runtime<S> {
 /// sit in window points, so this uses `window_scale()` rather than `env.scale` (`window_scale * zoom`).
 #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
 pub(crate) fn present_draws(rt: &crate::runtime::RuntimeCore) -> (&[MaterialDraw], f32) {
-    (rt.paint.materials(), rt.window_scale())
+    (rt.system_materials(), rt.window_scale())
 }
 
 /// Non-opaque material draws for Windows 11 Acrylic visuals (excludes elements whose resolved

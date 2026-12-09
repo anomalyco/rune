@@ -100,13 +100,10 @@ pub(crate) fn step(state: &mut Minimize, event: MinimizeEvent) -> Effects<Minimi
     }
 }
 
-impl crate::runtime::RuntimeCore {
-    /// Steps the minimize the app asked for, saying whether this shell carries it out now. The
-    /// one effect is a minimize, run once the window is as the turn leaves it.
-    pub(crate) fn minimize_step(&mut self, event: MinimizeEvent) -> bool {
-        let mut state = self.host.minimize;
-        let effects = step(&mut state, event);
-        self.host.minimize = state;
+impl Minimize {
+    /// Steps the minimize state machine, returning whether this shell carries it out now.
+    pub(crate) fn apply(&mut self, event: MinimizeEvent) -> bool {
+        let effects = step(self, event);
         #[cfg(not(target_arch = "wasm32"))]
         { effects.into_iter().any(|effect| effect == MinimizeEffect::Minimize) }
         #[cfg(target_arch = "wasm32")]

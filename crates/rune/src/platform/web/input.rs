@@ -262,11 +262,7 @@ impl Running {
             // A horizontal viewport Rune scrolled (a wheel or a key on desktop) moves the mirror's
             // container to match; one the browser scrolled already says where it is.
             let handle = &self.input.handle;
-            let mut nodes = rt.tree.nodes.iter();
-            let next: Vec<_> = rt.page_scroll_x().into_iter().map(|(path, x)| {
-                let rtl = nodes.find(|n| n.path == path).is_some_and(|n| n.flow == crate::el::Flow::Rtl);
-                (path, x, rtl)
-            }).collect();
+            let next = rt.page_scroll_x();
             for (path, x, rtl) in &next {
                 let known = self.input.scroll_x.iter().find(|(p, _, _)| p == path).map(|(_, x, rtl)| (*x, *rtl));
                 if known.is_none_or(|(kx, krtl)| (kx - x).abs() > 0.5 || krtl != *rtl) {

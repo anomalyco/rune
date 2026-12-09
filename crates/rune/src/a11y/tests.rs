@@ -574,18 +574,18 @@ fn rtl_a11y_scroll_left_and_right_step_in_visual_direction() {
     let mut rt = Runtime::new((), view, (200.0, 60.0), Env::new(true, 1.0));
     rt.frame(0.0);
     let id = rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some("rtl_x")).unwrap().id;
-    assert_eq!(rt.scroll.scrolls[&id].x.offset, 0.0);
+    assert_eq!(rt.core().semantic_view().scroll_state(id).unwrap().x.offset, 0.0);
 
     // In RTL, content overflows to the left: ScrollLeft reveals it (offset increases).
     assert!(rt.accessibility_action("rtl_x", accesskit::Action::ScrollLeft, Some(accesskit::ActionData::ScrollUnit(accesskit::ScrollUnit::Item))));
     rt.frame(0.0);
-    let after_left = rt.scroll.scrolls[&id].x.offset;
+    let after_left = rt.core().semantic_view().scroll_state(id).unwrap().x.offset;
     assert!(after_left > 20.0, "RTL ScrollLeft must increase offset toward left content, got {after_left}");
 
     // ScrollRight returns toward the right start edge (offset decreases).
     assert!(rt.accessibility_action("rtl_x", accesskit::Action::ScrollRight, Some(accesskit::ActionData::ScrollUnit(accesskit::ScrollUnit::Item))));
     rt.frame(0.0);
-    assert!(rt.scroll.scrolls[&id].x.offset < after_left - 20.0, "RTL ScrollRight must decrease offset: {after_left} -> {}", rt.scroll.scrolls[&id].x.offset);
+    assert!(rt.core().semantic_view().scroll_state(id).unwrap().x.offset < after_left - 20.0, "RTL ScrollRight must decrease offset: {after_left} -> {}", rt.core().semantic_view().scroll_state(id).unwrap().x.offset);
 }
 
 #[test]

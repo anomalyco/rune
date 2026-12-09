@@ -834,7 +834,7 @@ fn visible_rows_runaway_handler_stops_under_cap_and_quiet_feedback() {
                 }))
     }
     let mut rt = Runtime::new(S { version: 0, calls: 0 }, view, (200.0, 200.0), Env::new(false, 1.0));
-    rt.motion.enable_motion_needs_cause();
+    rt.core_mut().enable_motion_needs_cause();
     assert!(rt.frame(0.0), "still open after 2 follow-up passes, so frame 2 delivers the queued report");
     assert_eq!(rt.stats.commits, 3, "per-frame cap bounds follow-up commits to PASSES (2)");
     assert_eq!(rt.state.calls, 2);

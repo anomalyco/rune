@@ -39,7 +39,7 @@ pub(in crate::overlay) fn post_step_check(overlay: &mut OverlayFrame<'_>, _info:
         if let Some(live) = overlay.core.surface.live_mut() {
             let Backing::Window(window) = &live.backing;
             let (nv_draws, nv_scale) = crate::native_view::present_draws(overlay.app.rt());
-            let mat_re = live.materials.update(overlay.app.rt().transparent, !overlay.app.rt().paint.materials().is_empty(), window, &live.surface);
+            let mat_re = live.materials.update(overlay.app.rt().transparent, !overlay.app.rt().system_materials().is_empty(), window, &live.surface);
             let nv_re = live.native_views.update_draws(nv_draws, nv_scale, window, &live.surface);
             if mat_re | nv_re {
                 return PostStepCheck::Reacquire(ReacquireReason::NativeMaterials);

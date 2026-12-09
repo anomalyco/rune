@@ -35,13 +35,13 @@ impl RuntimeCore {
         h.finish()
     }
 
-    /// The page's horizontal scroll viewports: their paths and how far each is scrolled right.
+    /// The page's horizontal scroll viewports: `(path, offset, rtl)` in tree order.
     /// The browser's mirror holds the containers, so the DOM keeps an offset Rune scrolls too.
-    pub(crate) fn page_scroll_x(&self) -> Vec<(String, f32)> {
+    pub(crate) fn page_scroll_x(&self) -> Vec<(String, f32, bool)> {
         if self.host.page.is_none() { return Vec::new(); }
         self.tree.nodes.iter()
             .filter(|n| n.scroll_axes == crate::el::ScrollAxes::X)
-            .filter_map(|n| self.scroll.scrolls.get(&n.id).map(|st| (n.path.clone(), st.x.offset as f32)))
+            .filter_map(|n| self.scroll.scrolls.get(&n.id).map(|st| (n.path.clone(), st.x.offset as f32, n.flow == crate::el::Flow::Rtl)))
             .collect()
     }
 

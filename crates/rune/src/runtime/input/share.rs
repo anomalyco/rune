@@ -1,9 +1,89 @@
 use super::*;
 
+#[inline]
+fn enqueue_share(queue: &mut ActionQueue, f: crate::share::DoneFn, result: crate::ShareResult) {
+    queue.push(Action::Shared(f, result));
+}
+
 impl RuntimeCore {
-    /// Queues a [`Tx::share`] callback with what the system share sheet answered.
-    pub(crate) fn share_done(&mut self, f: crate::share::DoneFn, result: crate::ShareResult) {
-        self.frame.queue.push(Action::Shared(f, result));
+    pub(crate) fn request_share(&mut self, request: crate::share::Request) {
+        let queue = &mut self.frame.queue;
+        self.host.sharing.request(request, self.host.native_overlay, |f, result| {
+            enqueue_share(queue, f, result);
+        });
+    }
+
+    #[inline]
+    pub(crate) fn share_requested(&self) -> bool {
+        self.host.sharing.is_requested()
+    }
+
+    /// Whether a host has queued a share answer that hasn't been drained into `frame.queue` yet.
+    #[inline]
+    pub(crate) fn has_share_answers(&self) -> bool {
+        self.host.sharing.has_answers()
+    }
+
+    /// The share for the host to show, marked shown, with its answer's way back.
+    #[cfg(any(test, target_os = "ios", target_os = "macos", target_arch = "wasm32"))]
+    pub(crate) fn take_share(&mut self, wake: Waker) -> Option<crate::share::Shown> {
+        let anchor = match self.host.sharing.requested_anchor()? {
+            crate::popup_menu::PopupAnchor::Key(key) => self.anchor_rect(key),
+            &crate::popup_menu::PopupAnchor::Point(x, y) => Some([x, y, 0.0, 0.0]),
+        };
+        let anchor = anchor.map(|r| self.host.to_window(r));
+        let queue = &mut self.frame.queue;
+        self.host.sharing.take(wake, anchor, |f, result| {
+            enqueue_share(queue, f, result);
+        })
+    }
+
+    /// Answers a share this host can't show.
+    pub(crate) fn refuse_share(&mut self, why: &str) {
+        let queue = &mut self.frame.queue;
+        self.host.sharing.refuse(why, |f, result| {
+            enqueue_share(queue, f, result);
+        });
+    }
+
+    /// Closes the native pickers showing this runtime's shares, which it answers itself.
+    #[cfg(target_os = "macos")]
+    #[inline]
+    pub(crate) fn forget_native_shares(&self) {
+        self.host.sharing.forget_native();
+    }
+
+    pub(crate) fn dismiss_share(&mut self) {
+        let queue = &mut self.frame.queue;
+        self.host.sharing.dismiss(|f, result| {
+            enqueue_share(queue, f, result);
+        });
+    }
+
+    #[inline]
+    pub(crate) fn drop_shares(&mut self) {
+        self.host.sharing.drop_all();
+    }
+
+    /// Queues what the hosts' sheets answered since the last frame. Returns `true` when at least
+    /// one active share answer was enqueued.
+    pub(crate) fn take_share_answers(&mut self) -> bool {
+        let queue = &mut self.frame.queue;
+        self.host.sharing.take_answers(|f, result| {
+            enqueue_share(queue, f, result);
+        })
+    }
+
+    #[inline]
+    pub(crate) fn share_json(&self) -> Option<serde_json::Value> {
+        self.host.sharing.to_json()
+    }
+
+    pub(crate) fn resolve_share(&mut self, result: crate::ShareResult) -> Result<(), crate::ShareError> {
+        let queue = &mut self.frame.queue;
+        self.host.sharing.resolve(result, |f, r| {
+            enqueue_share(queue, f, r);
+        })
     }
 
     /// Answers the open or waiting share with `Ok(None)`, and runs any queued share callbacks now

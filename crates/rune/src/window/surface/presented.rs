@@ -99,8 +99,8 @@ impl Presented {
         } else {
             p.instances.clone_from(&rt.instances);
             p.surfaces.extend(rt.surfaces.iter().map(crate::native_surface::SurfaceDraw::stamp));
-            p.materials.extend_from_slice(rt.paint.materials());
-            p.native_views.extend(rt.paint.native_views().iter().map(crate::native_view::NativeViewDraw::stamp));
+            p.materials.extend_from_slice(rt.system_materials());
+            p.native_views.extend(rt.native_views().iter().map(crate::native_view::NativeViewDraw::stamp));
         }
         (p.clear, p.size, p.format, p.srgb, p.scale, p.window_scale, p.transparent, p.composed, p.atlas_rasterized, p.atlas_resets) =
             (clear, size, config.format, srgb, scale, window_scale, transparent, composed, atlas_rasterized, atlas_resets);
@@ -138,9 +138,9 @@ impl Presented {
         let atlas = &rt.text.atlas;
         self.valid && !self.composed && self.size == (config.width, config.height) && self.format == config.format && self.srgb == rt.srgb_blend()
             && self.scale == rt.env.scale && self.window_scale == rt.window_scale() && self.clear == rt.clear_color() && self.transparent == rt.transparent
-            && self.materials.as_slice() == rt.paint.materials()
-            && self.native_views.len() == rt.paint.native_views().len()
-            && self.native_views.iter().zip(rt.paint.native_views()).all(|(shown, draw)| *shown == draw.stamp())
+            && self.materials.as_slice() == rt.system_materials()
+            && self.native_views.len() == rt.native_views().len()
+            && self.native_views.iter().zip(rt.native_views()).all(|(shown, draw)| *shown == draw.stamp())
             && self.surfaces.len() == rt.surfaces.len()
             && self.surfaces.iter().zip(&rt.surfaces).all(|(shown, draw)| *shown == draw.stamp())
             && self.atlas_rasterized == atlas.rasterized() && self.atlas_resets == atlas.resets()

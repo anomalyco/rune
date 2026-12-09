@@ -397,7 +397,7 @@ fn uncovering_a_window_preserves_scrolled_up_stick_bottom_position() {
     }
     let scroll_y = |rt: &Runtime<usize>| -> f64 {
         let id = rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some("scroll")).unwrap().id;
-        rt.scroll.scrolls[&id].offset
+        rt.core().semantic_view().scroll_state(id).unwrap().offset
     };
     assert_eq!(rt.scroll_at_bottom("scroll"), Some(false));
     let before_offset = scroll_y(&rt);

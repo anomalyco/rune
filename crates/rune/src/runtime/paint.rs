@@ -15,6 +15,7 @@ pub(super) mod grid;
 pub(super) mod helpers;
 pub(super) mod inh;
 pub(super) mod keep;
+pub(super) mod native_view;
 pub(super) mod pixel_snap;
 pub(super) mod quads;
 pub(super) mod raster_check;

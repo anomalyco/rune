@@ -94,7 +94,7 @@ impl<S: 'static> Runtime<S> {
     pub fn element_path(&self, id: NodeId) -> Option<(&str, Option<&str>)> { self.core().element_path(id) }
 
     #[inline(always)]
-    pub fn rewind(&self) -> Option<&crate::rewind::Rewind> { self.core().motion.rewind() }
+    pub fn rewind(&self) -> Option<&crate::rewind::Rewind> { self.core().rewind() }
 
     #[inline(always)]
     pub(crate) fn poll_hidden(&mut self) -> bool {

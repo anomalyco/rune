@@ -151,7 +151,7 @@ impl SemanticTracker {
     /// entry caps and the combined byte ceiling. Replaces same-revision tail entries in place so
     /// focus or live-geometry updates at the same commit count are never masked.
     pub(crate) fn observe(&mut self, rt: &RuntimeCore, policy: &PrivacyPolicy) -> SemanticSnapshot {
-        let rev = rt.commit.commits;
+        let rev = rt.commit_generation();
         let (snap, id_map, _unmarked, _secure) = snapshot_semantic_core(rt, &mut self.ids, policy);
         self.current_map_revision = Some(rev);
         self.local_to_node = id_map;
@@ -382,7 +382,7 @@ pub(crate) fn dispatch_semantic_action(
     action: SemanticAction,
     custom_id: Option<&str>,
 ) -> Result<(), ActionDispatchError> {
-    let current = rt.commit.commits;
+    let current = rt.commit_generation();
     if let Err((req, cur)) = check_revision_fence(requested_revision, current) {
         return Err(ActionDispatchError::StaleRevision {
             requested: req,
@@ -400,7 +400,7 @@ pub(crate) fn dispatch_semantic_action(
                     "capture nodeId {cid} is not present at revision {current}; query `tree` or `tree.diff` first"
                 )));
             };
-            let Some(idx) = rt.tree.index_of_id(nid) else {
+            let Some(idx) = rt.semantic_view().index_of_id(nid) else {
                 return Err(ActionDispatchError::Rejected(format!(
                     "capture nodeId {cid} is no longer mounted at revision {current}"
                 )));
@@ -417,7 +417,8 @@ pub(crate) fn dispatch_semantic_action(
         }
     };
 
-    let nid = rt.tree.nodes[node_idx].id;
+    let view = rt.semantic_view();
+    let nid = view.nodes()[node_idx].id;
     let (ak_action, data) = match action {
         SemanticAction::Click => (Ak::Click, None),
         SemanticAction::Focus => (Ak::Focus, None),
@@ -433,7 +434,7 @@ pub(crate) fn dispatch_semantic_action(
                     "custom action requires a non-empty \"customId\"".into(),
                 ));
             };
-            let actions = rt.tree.nodes[node_idx]
+            let actions = view.nodes()[node_idx]
                 .handlers
                 .get()
                 .and_then(|h| h.custom_a11y_actions.as_deref())

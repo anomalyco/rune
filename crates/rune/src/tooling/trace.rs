@@ -255,7 +255,7 @@ impl Trace {
         // window rebases. Record the actual row surfaces, not that bookkeeping rectangle.
         let all = self.all;
         let traced = |e: &crate::runtime::ElementInfo| (all || e.key.is_some() || e.trace_name.is_some()) && !e.virtual_extent;
-        let blank = rt.tree.blank_leaves();
+        let blank = rt.blank_leaves();
         for e in els.iter().filter(|e| traced(e)) {
             let id = self.id(&e.path);
             let name = e.trace_name.unwrap_or(&e.path);
@@ -374,7 +374,7 @@ impl Trace {
         // A fresh destination ends a trajectory, even when it came from streamed data rather
         // than a key. Keep this separate from input: it never excuses a jump or lost velocity.
         let mut goals = Vec::new();
-        for (path, goal) in rt.tree.trace_goals() {
+        for (path, goal) in rt.trace_goals() {
             let Some(&id) = self.ids.get(path) else { continue };
             let q = goal.map(|v| (f64::from(v) * 10000.0).round() as i64);
             if let Some(old) = self.goals.insert(id, q) {
@@ -396,7 +396,7 @@ impl Trace {
             "cpu_ms": cpu_ms, "scene_edges": edges, "position_error_px": position_error,
             "retarget_lanes": retarget.lanes, "velocity_error_pt_s": retarget.max_velocity_error,
             "animating": rt.animating,
-            "why": crate::runtime::AnimSource::names(if rt.animating { rt.motion.anim_sources() } else { 0 }),
+            "why": crate::runtime::AnimSource::names(if rt.animating { rt.anim_sources() } else { 0 }),
         });
         // What the motion store spent this frame on, by traced element id (or path when untraced).
         let touched = rt.touched_tracks();
@@ -422,13 +422,13 @@ impl Trace {
         if !handovers.is_empty() {
             line["handover"] = handovers.into();
         }
-        if let Some(kind) = rt.commit.take_commit_kind() {
+        if let Some(kind) = rt.take_commit_kind() {
             line["commit"] = kind.into();
         }
         if rt.reduced_motion {
             line["reduced_motion"] = true.into();
         }
-        let launch_evs = rt.motion.take_launch_trace_events();
+        let launch_evs = rt.take_launch_trace_events();
         if !launch_evs.is_empty() {
             line["launches"] = launch_evs
                 .into_iter()
@@ -451,7 +451,7 @@ impl Trace {
         if !cuts.is_empty() {
             line["ai"] = cuts.into();
         }
-        if let Some(channels) = rt.frame.trace_channels() {
+        if let Some(channels) = rt.trace_channels() {
             for (&name, &(kind, value)) in channels { self.channels.sample(name, kind, value); }
         }
         let mut line = line.to_string();
@@ -507,7 +507,7 @@ fn shadow_json(s: &crate::el::Shadow) -> Value {
 }
 
 pub(crate) fn tree_json_core(rt: &crate::runtime::RuntimeCore, real_t: f64) -> Value {
-    let videos = rt.tree.videos();
+    let videos = rt.videos();
     let shadows = rt.presented_shadows_by_path();
     let baselines = rt.presented_baselines_by_path();
     // The pointer's shape (`Runtime::cursor`) and the element it is read from.
@@ -584,7 +584,7 @@ pub(crate) fn tree_json_core(rt: &crate::runtime::RuntimeCore, real_t: f64) -> V
             if e.busy {
                 v["busy"] = true.into();
             }
-            let secure = rt.tree.element_is_secure(&e.path);
+            let secure = rt.element_is_secure(&e.path);
             if secure {
                 v["secure"] = true.into();
             }
@@ -660,17 +660,17 @@ pub(crate) fn tree_json_core(rt: &crate::runtime::RuntimeCore, real_t: f64) -> V
         "time_scale": rt.time_scale,
         "animating": rt.animating,
         "elements": els,
-        "warnings": rt.commit.key_warnings().unwrap_or_default(),
+        "warnings": rt.key_warnings().unwrap_or_default(),
     });
-    if rt.host.system_reduced_motion()
-        || rt.host.system_reduced_transparency()
+    if rt.system_reduced_motion()
+        || rt.system_reduced_transparency()
         || rt.system_increased_contrast()
     {
         let mut prefer = serde_json::Map::new();
-        if rt.host.system_reduced_motion() {
+        if rt.system_reduced_motion() {
             prefer.insert("reduce_motion".into(), true.into());
         }
-        if rt.host.system_reduced_transparency() {
+        if rt.system_reduced_transparency() {
             prefer.insert("reduce_transparency".into(), true.into());
         }
         if rt.system_increased_contrast() {
@@ -691,7 +691,7 @@ pub(crate) fn tree_json_core(rt: &crate::runtime::RuntimeCore, real_t: f64) -> V
     if let Some((text, cursor)) = rt.focused_preedit() {
         tree["preedit"] = json!({ "text": text, "cursor": cursor.map(|(a, b)| [a, b]) });
     }
-    if let Some(title) = rt.host.window_title.current() { tree["title"] = title.into(); }
+    if let Some(title) = rt.semantic_view().window_title() { tree["title"] = title.into(); }
     if let Some((text, rect)) = rt.help_tooltip() { tree["tooltip"] = json!({ "text": text, "rect": rect.map(r2) }); }
     // Where the pointer is and the shape the shell shows for it: `"default`" over an element
     // that sets none (and inherits none) and outside the window.

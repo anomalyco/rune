@@ -118,7 +118,7 @@ impl HostedWindow {
             typed.rt_mut().set_viewport((size.0, height), scale);
         }
         if args.tree.is_some() {
-            typed.rt_mut().commit.enable_key_warnings();
+            typed.rt_mut().enable_key_warnings();
         }
         let visible = spec.options.visible;
         typed.set_live_visible(visible);

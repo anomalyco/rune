@@ -482,7 +482,7 @@ fn overlay_wheel_line_and_glide_apply_to_notches_while_touchpad_points_stay_exac
     }
     let offset = |overlay: &Overlay<()>| {
         let id = overlay.rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some("list")).unwrap().id;
-        overlay.rt.scroll.scrolls[&id].offset
+        overlay.rt.core().semantic_view().scroll_state(id).unwrap().offset
     };
     let app = AppSpec::new("ov-wheel", (200.0, 200.0), || (), view);
 

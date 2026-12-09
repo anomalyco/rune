@@ -15,17 +15,17 @@ fn node_by_key<'a, S: 'static>(rt: &'a Runtime<S>, key: &str) -> Option<&'a crat
 
 fn scroll_offset<S: 'static>(rt: &Runtime<S>, key: &str) -> f64 {
     let n = node_by_key(rt, key).expect("scroll viewport");
-    rt.scroll.scrolls.get(&n.id).map_or(0.0, |s| s.offset)
+    rt.core().semantic_view().scroll_state(n.id).map_or(0.0, |s| s.offset)
 }
 
 fn scroll_max<S: 'static>(rt: &Runtime<S>, key: &str) -> f64 {
     let n = node_by_key(rt, key).expect("scroll viewport");
-    rt.scroll.scrolls.get(&n.id).map_or(0.0, |s| s.max)
+    rt.core().semantic_view().scroll_state(n.id).map_or(0.0, |s| s.max)
 }
 
 fn scroll_x_max<S: 'static>(rt: &Runtime<S>, key: &str) -> f64 {
     let n = node_by_key(rt, key).expect("scroll viewport");
-    rt.scroll.scrolls.get(&n.id).map_or(0.0, |s| s.x.max)
+    rt.core().semantic_view().scroll_state(n.id).map_or(0.0, |s| s.x.max)
 }
 
 fn expected_prefix(heights: &[f32], gap: f32, end: usize) -> f32 {

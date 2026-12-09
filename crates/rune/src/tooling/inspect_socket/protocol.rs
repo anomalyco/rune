@@ -179,7 +179,7 @@ impl WaitCondition {
 /// Checks whether any non-exiting, non-secure element displays or is labelled with `needle`.
 fn runtime_contains_text(rt: &RuntimeCore, needle: &str) -> bool {
     rt.elements().iter().any(|el| {
-        if el.exiting || rt.tree.element_is_secure(&el.path) {
+        if el.exiting || rt.element_is_secure(&el.path) {
             return false;
         }
         el.text.as_deref().is_some_and(|t| t.contains(needle))

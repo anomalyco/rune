@@ -5,7 +5,7 @@ use super::*;
 #[allow(dead_code)]
 impl<S: 'static> Runtime<S> {
     #[inline(always)]
-    pub fn element_is_secure(&self, path: &str) -> bool { self.core().tree.element_is_secure(path) }
+    pub fn element_is_secure(&self, path: &str) -> bool { self.core().element_is_secure(path) }
 
     #[inline(always)]
     pub fn elements(&self) -> Vec<ElementInfo> { self.core().elements() }

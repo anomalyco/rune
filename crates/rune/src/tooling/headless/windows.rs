@@ -228,7 +228,7 @@ impl HostedWindow {
             typed.rt_mut().set_viewport((size.0, height), scale);
         }
         if args.tree.is_some() {
-            typed.rt_mut().commit.enable_key_warnings();
+            typed.rt_mut().enable_key_warnings();
         }
         let has_comp = typed.has_compositor();
         typed.rt_mut().track_marks = has_comp;

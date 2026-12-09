@@ -5,6 +5,12 @@ use super::*;
 use crate::web_image::{WebImageClip, WebImageDraw};
 
 impl RuntimeCore {
+    /// Visible `El::web_image` / `El::web_image_fit` elements from the last built frame.
+    #[inline]
+    pub(crate) fn web_images(&self) -> &[WebImageDraw] {
+        self.paint.web_images()
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub(super) fn record_web_image(
         &mut self,

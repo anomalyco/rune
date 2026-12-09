@@ -16,7 +16,7 @@ fn scroll_offset<S: 'static>(rt: &Runtime<S>, key: &str) -> (f64, f64) {
         .find(|n| n.key.as_deref() == Some(key))
         .unwrap_or_else(|| panic!("missing scroll viewport {key}"))
         .id;
-    let st = &rt.scroll.scrolls[&id];
+    let st = rt.core().semantic_view().scroll_state(id).unwrap();
     (st.offset, st.x.offset)
 }
 

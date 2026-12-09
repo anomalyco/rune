@@ -54,7 +54,7 @@ impl<S: 'static> Runtime<S> {
 
     #[cfg(target_arch = "wasm32")]
     #[inline(always)]
-    pub(crate) fn page_scroll_x(&self) -> Vec<(String, f32)> { self.core().page_scroll_x() }
+    pub(crate) fn page_scroll_x(&self) -> Vec<(String, f32, bool)> { self.core().page_scroll_x() }
 
     #[cfg(any(test, target_arch = "wasm32"))]
     #[inline(always)]

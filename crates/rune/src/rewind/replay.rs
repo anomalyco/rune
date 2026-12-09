@@ -531,7 +531,7 @@ pub fn run_fixture_replay<F: ReplayFixture>(
     rt.frame(0.0);
 
     let mut ids = CaptureIdTable::default();
-    let mut final_revision = rt.core().commit.commits;
+    let mut final_revision = rt.core().commit_generation();
 
     for (idx, ((step, &dt), expected)) in plan
         .steps

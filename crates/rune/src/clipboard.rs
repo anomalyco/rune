@@ -248,7 +248,7 @@ impl Client {
     #[cfg(test)]
     pub(crate) fn read_core(&self, rt: &crate::runtime::RuntimeCore) {
         let purpose = Purpose::paste(rt, rt.paste_target());
-        let mem = rt.edit.clipboard();
+        let mem = rt.memory_clipboard();
         #[cfg(test)]
         let mem = mem.or(self.memory.as_ref());
         if let Some(m) = mem {
@@ -262,7 +262,7 @@ impl Client {
         for reply in self.replies.try_iter() { deliver(rt, reply); received = true; }
         // The primary selection's text is wanted: the next frame builds it (`serve_primary`).
         #[cfg(target_os = "linux")]
-        { received |= rt.edit.primary.wanted; }
+        { received |= rt.primary_selection_wanted(); }
         received
     }
 }
@@ -281,12 +281,13 @@ fn deliver(rt: &mut crate::runtime::RuntimeCore, reply: Reply) {
 /// Applies a runtime's clipboard requests to its memory clipboard, if it has one. Runs after
 /// every frame, so headless runtimes write too.
 pub(crate) fn flush_memory(rt: &mut crate::runtime::RuntimeCore) {
-    let Some(m) = rt.edit.clipboard().cloned() else { return };
+    let Some(m) = rt.memory_clipboard().cloned() else { return };
     flush_to_memory(rt, &m);
 }
 
 fn flush_to_memory(rt: &mut crate::runtime::RuntimeCore, m: &MemoryClipboard) {
-    if std::mem::take(&mut rt.edit.clear_secret_request) { m.handle(Request::Clear(None)); }
+    let pending = rt.take_clipboard_requests();
+    if pending.clear_secret { m.handle(Request::Clear(None)); }
     if let Some(mut copy) = rt.copy_request.take() {
         copy.bind(Route::Memory(m.clone()));
         let copy_rx = copy.copy_image_id().map(|id| {
@@ -299,28 +300,23 @@ fn flush_to_memory(rt: &mut crate::runtime::RuntimeCore, m: &MemoryClipboard) {
             for reply in rx.try_iter() { deliver(rt, reply); }
         }
     }
-    let paste = rt.edit.paste_request.take().map(|target| Purpose::paste(rt, target));
-    let reads = paste.into_iter().chain(std::mem::take(&mut rt.edit.read_requests).into_iter().map(Purpose::Read));
+    let paste = pending.paste.map(|target| Purpose::paste(rt, target));
+    let reads = paste.into_iter().chain(pending.reads.into_iter().map(Purpose::Read));
     for purpose in reads.collect::<Vec<_>>() {
         if let Some(reply) = m.answer(purpose) { deliver(rt, reply); }
     }
-    for id in std::mem::take(&mut rt.edit.format_list_requests) {
+    for id in pending.format_lists {
         deliver(rt, Reply::Formats { id, formats: m.available_formats() });
     }
-    for (id, mime) in std::mem::take(&mut rt.edit.format_read_requests) {
+    for (id, mime) in pending.format_reads {
         deliver(rt, Reply::FormatData { id, data: m.read_format(&mime) });
     }
-    for id in std::mem::take(&mut rt.edit.primary_read_requests) {
+    for id in pending.primary_reads {
         deliver(rt, Reply::PrimaryText { id, text: m.primary_text() });
     }
-    for (id, mime) in std::mem::take(&mut rt.edit.primary_format_read_requests) {
+    for (id, mime) in pending.primary_format_reads {
         deliver(rt, Reply::FormatData { id, data: m.read_primary_format(&mime) });
     }
-}
-
-impl crate::runtime::RuntimeCore {
-    #[inline]
-    pub(crate) fn use_clipboard(&mut self, clipboard: &MemoryClipboard) { self.edit.set_clipboard(clipboard.clone()); }
 }
 
 /// The OS clipboard's current change counter, when the platform exposes one without reading

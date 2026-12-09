@@ -424,7 +424,7 @@ impl Window {
             rt.host.keep_awake = keep_awake;
             if let Some(h) = &handle { h.seed_keep_awake(keep_awake); }
             rt.track_marks = has_comp;
-            if key_warnings { rt.commit.enable_key_warnings(); }
+            if key_warnings { rt.enable_key_warnings(); }
         }
         let mut reports = FrameReports::with_observability(on_frame_encoded, false, on_frame_observation, Some(&key));
         reports.set_refresh(Some(fps));

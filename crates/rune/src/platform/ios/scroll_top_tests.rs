@@ -25,9 +25,8 @@ fn scroll_y<S: 'static>(rt: &Runtime<S>, key: &str) -> f64 {
         .position(|n| n.named(key))
         .unwrap_or_else(|| panic!("no scroll node named {key}"));
     let id = core.tree.nodes[i].id;
-    core.scroll
-        .scrolls
-        .get(&id)
+    core.semantic_view()
+        .scroll_state(id)
         .unwrap_or_else(|| panic!("no scroll state for {key}"))
         .offset
 }

@@ -421,7 +421,7 @@ impl Host {
         let shown = self.shown_win().is_some();
         let stale_before = self.app.rt().needs_commit();
         #[cfg(target_os = "linux")]
-        if self.app.rt().edit.primary.wanted {
+        if self.app.rt().primary_selection_wanted() {
             self.app.driver(|rt, app| rt.serve_primary(app));
         }
         let clipboard = self.clipboard.receive_core(self.app.rt_mut());
