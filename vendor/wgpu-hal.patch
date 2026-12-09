@@ -6119,7 +6119,7 @@ index e227590..f764e30 100644
 +    }
 +}
 diff --git a/src/vulkan/adapter.rs b/src/vulkan/adapter.rs
-index 196daf4..ee43c33 100644
+index 196daf4..2d3eefd 100644
 --- a/src/vulkan/adapter.rs
 +++ b/src/vulkan/adapter.rs
 @@ -1331,6 +1331,11 @@ impl PhysicalDeviceProperties {
@@ -6202,7 +6202,21 @@ index 196daf4..ee43c33 100644
              features,
              workarounds: self.workarounds,
              render_passes: Mutex::new(Default::default()),
-@@ -3549,3 +3585,134 @@ fn query_cooperative_matrix_properties(
+@@ -2931,6 +2967,13 @@ impl super::Adapter {
+                 self.private_caps.maximum_samplers,
+             )),
+             memory_allocations_counter: Default::default(),
++            dedicated_host_buffers: core::sync::atomic::AtomicU32::new(0),
++            dedicated_host_buffer_cap: super::device::dedicated_host_buffer_cap(
++                self.phd_capabilities
++                    .properties
++                    .limits
++                    .max_memory_allocation_count,
++            ),
+ 
+             texture_identity_factory: super::ResourceIdentityFactory::new(),
+             texture_view_identity_factory: super::ResourceIdentityFactory::new(),
+@@ -3549,3 +3592,134 @@ fn query_cooperative_matrix_properties(
      );
      result
  }
@@ -7328,33 +7342,159 @@ index 3ea853e..c962022 100644
 +    }
 +}
 diff --git a/src/vulkan/device.rs b/src/vulkan/device.rs
-index 948f77a..60ae24d 100644
+index 948f77a..94cbbb5 100644
 --- a/src/vulkan/device.rs
 +++ b/src/vulkan/device.rs
-@@ -1029,6 +1029,13 @@ impl crate::Device for super::Device {
+@@ -1029,32 +1029,85 @@ impl crate::Device for super::Device {
                  .max(self.shared.private_caps.scratch_buffer_alignment as u64);
          }
  
-+        let allocation_scheme = host_buffer_allocation_scheme(
-+            raw,
-+            location,
-+            requirements.size,
-+            self.shared.private_caps.dedicated_allocation,
-+        );
-+
-         let allocation = self
-             .mem_allocator
-             .lock()
-@@ -1040,7 +1047,7 @@ impl crate::Device for super::Device {
-                 },
+-        let allocation = self
+-            .mem_allocator
+-            .lock()
+-            .allocate(&gpu_allocator::vulkan::AllocationCreateDesc {
+-                name,
+-                requirements: vk::MemoryRequirements {
+-                    memory_type_bits: requirements.memory_type_bits & self.valid_ash_memory_types,
+-                    ..requirements
+-                },
++        let alloc_requirements = vk::MemoryRequirements {
++            memory_type_bits: requirements.memory_type_bits & self.valid_ash_memory_types,
++            ..requirements
++        };
++        let wants_dedicated = matches!(
++            host_buffer_allocation_scheme(
++                raw,
                  location,
-                 linear: true, // Buffers are always linear
+-                linear: true, // Buffers are always linear
 -                allocation_scheme: gpu_allocator::vulkan::AllocationScheme::GpuAllocatorManaged,
-+                allocation_scheme,
-             })
-             .inspect_err(|_| {
-                 unsafe { self.shared.raw.destroy_buffer(raw, None) };
-@@ -1394,6 +1401,8 @@ impl crate::Device for super::Device {
+-            })
+-            .inspect_err(|_| {
+-                unsafe { self.shared.raw.destroy_buffer(raw, None) };
+-            })?;
++                requirements.size,
++                self.shared.private_caps.dedicated_allocation,
++            ),
++            gpu_allocator::vulkan::AllocationScheme::DedicatedBuffer(_)
++        );
++        let mut reserved_dedicated_slot = wants_dedicated
++            && try_reserve_dedicated_host_slot(
++                &self.shared.dedicated_host_buffers,
++                self.shared.dedicated_host_buffer_cap,
++            );
+ 
+-        unsafe {
++        let allocation = {
++            let mut allocator = self.mem_allocator.lock();
++            if reserved_dedicated_slot {
++                match allocator.allocate(&gpu_allocator::vulkan::AllocationCreateDesc {
++                    name,
++                    requirements: alloc_requirements,
++                    location,
++                    linear: true, // Buffers are always linear
++                    allocation_scheme: gpu_allocator::vulkan::AllocationScheme::DedicatedBuffer(
++                        raw,
++                    ),
++                }) {
++                    Ok(allocation) => allocation,
++                    Err(_) => {
++                        release_dedicated_host_slot(&self.shared.dedicated_host_buffers);
++                        reserved_dedicated_slot = false;
++                        allocator
++                            .allocate(&gpu_allocator::vulkan::AllocationCreateDesc {
++                                name,
++                                requirements: alloc_requirements,
++                                location,
++                                linear: true, // Buffers are always linear
++                                allocation_scheme:
++                                    gpu_allocator::vulkan::AllocationScheme::GpuAllocatorManaged,
++                            })
++                            .inspect_err(|_| {
++                                unsafe { self.shared.raw.destroy_buffer(raw, None) };
++                            })?
++                    }
++                }
++            } else {
++                allocator
++                    .allocate(&gpu_allocator::vulkan::AllocationCreateDesc {
++                        name,
++                        requirements: alloc_requirements,
++                        location,
++                        linear: true, // Buffers are always linear
++                        allocation_scheme:
++                            gpu_allocator::vulkan::AllocationScheme::GpuAllocatorManaged,
++                    })
++                    .inspect_err(|_| {
++                        unsafe { self.shared.raw.destroy_buffer(raw, None) };
++                    })?
++            }
++        };
++
++        if let Err(err) = unsafe {
+             self.shared
+                 .raw
+                 .bind_buffer_memory(raw, allocation.memory(), allocation.offset())
+-        }
+-        .map_err(super::map_host_device_oom_and_ioca_err)
+-        .inspect_err(|_| {
++        } {
+             unsafe { self.shared.raw.destroy_buffer(raw, None) };
+-        })?;
++            if let Err(free_err) = self.mem_allocator.lock().free(allocation) {
++                log::warn!("Failed to free buffer allocation after bind failure: {free_err}");
++            }
++            if reserved_dedicated_slot {
++                release_dedicated_host_slot(&self.shared.dedicated_host_buffers);
++            }
++            return Err(super::map_host_device_oom_and_ioca_err(err));
++        }
+ 
+         if let Some(label) = desc.label {
+             unsafe { self.shared.set_object_name(raw, label) };
+@@ -1066,7 +1119,10 @@ impl crate::Device for super::Device {
+         Ok(super::Buffer {
+             raw,
+             ownership: super::BufferOwnership::Managed(Mutex::new(
+-                super::BufferMemoryBacking::Managed(allocation),
++                super::BufferMemoryBacking::Managed {
++                    allocation,
++                    dedicated_host: reserved_dedicated_slot,
++                },
+             )),
+         })
+     }
+@@ -1077,11 +1133,17 @@ impl crate::Device for super::Device {
+                 let allocation = allocation.into_inner();
+                 self.counters.buffer_memory.sub(allocation.size() as isize);
+                 match allocation {
+-                    super::BufferMemoryBacking::Managed(allocation) => {
++                    super::BufferMemoryBacking::Managed {
++                        allocation,
++                        dedicated_host,
++                    } => {
+                         let result = self.mem_allocator.lock().free(allocation);
+                         if let Err(err) = result {
+                             log::warn!("Failed to free buffer allocation: {err}");
+                         }
++                        if dedicated_host {
++                            release_dedicated_host_slot(&self.shared.dedicated_host_buffers);
++                        }
+                     }
+                     super::BufferMemoryBacking::VulkanMemory { memory, .. } => unsafe {
+                         self.shared.raw.free_memory(memory, None);
+@@ -1113,7 +1175,10 @@ impl crate::Device for super::Device {
+             crate::hal_usage_error("tried to map external buffer")
+         };
+         let mut allocation = allocation.lock();
+-        let super::BufferMemoryBacking::Managed(ref mut allocation) = *allocation else {
++        let super::BufferMemoryBacking::Managed {
++            ref mut allocation, ..
++        } = *allocation
++        else {
+             crate::hal_usage_error("tried to map externally created buffer")
+         };
+         let is_coherent = allocation
+@@ -1394,6 +1459,8 @@ impl crate::Device for super::Device {
              temp: super::Temp::default(),
              free: Vec::new(),
              discarded: Vec::new(),
@@ -7363,7 +7503,7 @@ index 948f77a..60ae24d 100644
              rpass_debug_marker_active: false,
              end_of_pass_timer_query: None,
              framebuffers: Default::default(),
-@@ -3110,7 +3119,125 @@ impl super::DeviceShared {
+@@ -3110,7 +3177,214 @@ impl super::DeviceShared {
      }
  }
  
@@ -7378,6 +7518,55 @@ index 948f77a..60ae24d 100644
 +/// while `>= 256 KiB` staging and readback burst buffers immediately
 +/// `vkUnmapMemory` + `vkFreeMemory` on drop.
 +const DEDICATED_HOST_BUFFER_THRESHOLD: u64 = 256 * 1024;
++
++/// Rune: upper bound on simultaneous dedicated host-visible buffers (`4096 / 8 = 512`
++/// on minimum-spec Vulkan devices), keeping live `vkAllocateMemory` objects and host
++/// mappings well below `maxMemoryAllocationCount` and Linux `vm.max_map_count`.
++pub(super) const MAX_DEDICATED_HOST_BUFFERS: u32 = 512;
++
++/// Rune: computes the per-device cap on concurrent dedicated host-visible buffers.
++pub(super) fn dedicated_host_buffer_cap(max_memory_allocation_count: u32) -> u32 {
++    (max_memory_allocation_count / 8).min(MAX_DEDICATED_HOST_BUFFERS)
++}
++
++/// Rune: atomically reserves one dedicated host-buffer slot if below `cap`.
++fn try_reserve_dedicated_host_slot(
++    counter: &core::sync::atomic::AtomicU32,
++    cap: u32,
++) -> bool {
++    use core::sync::atomic::Ordering;
++    let mut current = counter.load(Ordering::Relaxed);
++    loop {
++        if current >= cap {
++            return false;
++        }
++        match counter.compare_exchange_weak(
++            current,
++            current + 1,
++            Ordering::Relaxed,
++            Ordering::Relaxed,
++        ) {
++            Ok(_) => return true,
++            Err(observed) => current = observed,
++        }
++    }
++}
++
++/// Rune: releases one previously reserved dedicated host-buffer slot without underflow.
++fn release_dedicated_host_slot(counter: &core::sync::atomic::AtomicU32) {
++    use core::sync::atomic::Ordering;
++    let mut current = counter.load(Ordering::Relaxed);
++    loop {
++        let Some(next) = current.checked_sub(1) else {
++            debug_assert!(false, "dedicated_host_buffers counter underflow");
++            return;
++        };
++        match counter.compare_exchange_weak(current, next, Ordering::Relaxed, Ordering::Relaxed) {
++            Ok(_) => return,
++            Err(observed) => current = observed,
++        }
++    }
++}
 +
 +/// Rune: chooses the `gpu-allocator` allocation scheme for a Vulkan buffer.
 +///
@@ -7487,6 +7676,46 @@ index 948f77a..60ae24d 100644
 +                AllocationScheme::GpuAllocatorManaged
 +            );
 +        }
++    }
++
++    #[test]
++    fn dedicated_host_buffer_slot_cap_reserves_up_to_cap_and_releases() {
++        use super::{
++            dedicated_host_buffer_cap, release_dedicated_host_slot,
++            try_reserve_dedicated_host_slot, MAX_DEDICATED_HOST_BUFFERS,
++        };
++        use core::sync::atomic::{AtomicU32, Ordering};
++
++        assert_eq!(dedicated_host_buffer_cap(0), 0);
++        assert_eq!(dedicated_host_buffer_cap(64), 8);
++        assert_eq!(dedicated_host_buffer_cap(4096), MAX_DEDICATED_HOST_BUFFERS);
++        assert_eq!(
++            dedicated_host_buffer_cap(u32::MAX),
++            MAX_DEDICATED_HOST_BUFFERS
++        );
++
++        let zero = AtomicU32::new(0);
++        assert!(!try_reserve_dedicated_host_slot(&zero, 0));
++        assert_eq!(zero.load(Ordering::Relaxed), 0);
++
++        let counter = AtomicU32::new(0);
++        let cap = 3;
++        for expected in 1..=cap {
++            assert!(try_reserve_dedicated_host_slot(&counter, cap));
++            assert_eq!(counter.load(Ordering::Relaxed), expected);
++        }
++        assert!(!try_reserve_dedicated_host_slot(&counter, cap));
++        assert_eq!(counter.load(Ordering::Relaxed), cap);
++
++        release_dedicated_host_slot(&counter);
++        assert_eq!(counter.load(Ordering::Relaxed), cap - 1);
++        assert!(try_reserve_dedicated_host_slot(&counter, cap));
++        assert!(!try_reserve_dedicated_host_slot(&counter, cap));
++
++        for _ in 0..cap {
++            release_dedicated_host_slot(&counter);
++        }
++        assert_eq!(counter.load(Ordering::Relaxed), 0);
 +    }
 +}
 diff --git a/src/vulkan/instance.rs b/src/vulkan/instance.rs
@@ -7853,7 +8082,7 @@ index 1775875..0ca614f 100644
 +    }
 +}
 diff --git a/src/vulkan/mod.rs b/src/vulkan/mod.rs
-index 51e7414..6aeb913 100644
+index 51e7414..e968efe 100644
 --- a/src/vulkan/mod.rs
 +++ b/src/vulkan/mod.rs
 @@ -167,6 +167,13 @@ pub struct InstanceShared {
@@ -7931,7 +8160,54 @@ index 51e7414..6aeb913 100644
  }
  
  bitflags::bitflags!(
-@@ -1072,6 +1112,13 @@ pub struct CommandEncoder {
+@@ -520,6 +560,10 @@ struct DeviceShared {
+     render_passes: Mutex<FastHashMap<RenderPassKey, vk::RenderPass>>,
+     sampler_cache: Mutex<sampler::SamplerCache>,
+     memory_allocations_counter: InternalCounter,
++    /// Rune: live host-visible buffers holding a dedicated allocation slot, capped at
++    /// `dedicated_host_buffer_cap` to stay well below `maxMemoryAllocationCount`.
++    dedicated_host_buffers: core::sync::atomic::AtomicU32,
++    dedicated_host_buffer_cap: u32,
+ 
+     /// Because we have cached framebuffers which are not deleted from until
+     /// the device is destroyed, if the implementation of vulkan re-uses handles
+@@ -685,7 +729,11 @@ impl Drop for Queue {
+ }
+ #[derive(Debug)]
+ enum BufferMemoryBacking {
+-    Managed(gpu_allocator::vulkan::Allocation),
++    Managed {
++        allocation: gpu_allocator::vulkan::Allocation,
++        /// Rune: true when this buffer reserved a slot in `DeviceShared::dedicated_host_buffers`.
++        dedicated_host: bool,
++    },
+     VulkanMemory {
+         memory: vk::DeviceMemory,
+         offset: u64,
+@@ -695,19 +743,19 @@ enum BufferMemoryBacking {
+ impl BufferMemoryBacking {
+     fn memory(&self) -> vk::DeviceMemory {
+         match self {
+-            Self::Managed(m) => unsafe { m.memory() },
++            Self::Managed { allocation, .. } => unsafe { allocation.memory() },
+             Self::VulkanMemory { memory, .. } => *memory,
+         }
+     }
+     fn offset(&self) -> u64 {
+         match self {
+-            Self::Managed(m) => m.offset(),
++            Self::Managed { allocation, .. } => allocation.offset(),
+             Self::VulkanMemory { offset, .. } => *offset,
+         }
+     }
+     fn size(&self) -> u64 {
+         match self {
+-            Self::Managed(m) => m.size(),
++            Self::Managed { allocation, .. } => allocation.size(),
+             Self::VulkanMemory { size, .. } => *size,
+         }
+     }
+@@ -1072,6 +1120,13 @@ pub struct CommandEncoder {
      /// These could be in any Vulkan state except "pending".
      discarded: Vec<vk::CommandBuffer>,
  

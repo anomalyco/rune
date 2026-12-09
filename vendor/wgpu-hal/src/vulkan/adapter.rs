@@ -2967,6 +2967,13 @@ impl super::Adapter {
                 self.private_caps.maximum_samplers,
             )),
             memory_allocations_counter: Default::default(),
+            dedicated_host_buffers: core::sync::atomic::AtomicU32::new(0),
+            dedicated_host_buffer_cap: super::device::dedicated_host_buffer_cap(
+                self.phd_capabilities
+                    .properties
+                    .limits
+                    .max_memory_allocation_count,
+            ),
 
             texture_identity_factory: super::ResourceIdentityFactory::new(),
             texture_view_identity_factory: super::ResourceIdentityFactory::new(),

@@ -560,6 +560,10 @@ struct DeviceShared {
     render_passes: Mutex<FastHashMap<RenderPassKey, vk::RenderPass>>,
     sampler_cache: Mutex<sampler::SamplerCache>,
     memory_allocations_counter: InternalCounter,
+    /// Rune: live host-visible buffers holding a dedicated allocation slot, capped at
+    /// `dedicated_host_buffer_cap` to stay well below `maxMemoryAllocationCount`.
+    dedicated_host_buffers: core::sync::atomic::AtomicU32,
+    dedicated_host_buffer_cap: u32,
 
     /// Because we have cached framebuffers which are not deleted from until
     /// the device is destroyed, if the implementation of vulkan re-uses handles
@@ -725,7 +729,11 @@ impl Drop for Queue {
 }
 #[derive(Debug)]
 enum BufferMemoryBacking {
-    Managed(gpu_allocator::vulkan::Allocation),
+    Managed {
+        allocation: gpu_allocator::vulkan::Allocation,
+        /// Rune: true when this buffer reserved a slot in `DeviceShared::dedicated_host_buffers`.
+        dedicated_host: bool,
+    },
     VulkanMemory {
         memory: vk::DeviceMemory,
         offset: u64,
@@ -735,19 +743,19 @@ enum BufferMemoryBacking {
 impl BufferMemoryBacking {
     fn memory(&self) -> vk::DeviceMemory {
         match self {
-            Self::Managed(m) => unsafe { m.memory() },
+            Self::Managed { allocation, .. } => unsafe { allocation.memory() },
             Self::VulkanMemory { memory, .. } => *memory,
         }
     }
     fn offset(&self) -> u64 {
         match self {
-            Self::Managed(m) => m.offset(),
+            Self::Managed { allocation, .. } => allocation.offset(),
             Self::VulkanMemory { offset, .. } => *offset,
         }
     }
     fn size(&self) -> u64 {
         match self {
-            Self::Managed(m) => m.size(),
+            Self::Managed { allocation, .. } => allocation.size(),
             Self::VulkanMemory { size, .. } => *size,
         }
     }
