@@ -1,322 +1,56 @@
-//! [`Selector`]: canonical pull-validated computed output with equality early cutoff, dynamic
+//! [`Selector`]: canonical cached computed output with optional equality early cutoff, dynamic
 //! dependency edge refresh, per-epoch diamond validation memoization, cycle detection, and weak
 //! explicit invalidation.
 //!
-//! For ad-hoc, call-site-supplied closures without early cutoff, use [`Derived`](crate::Derived).
-//! A `Selector` always owns a repeatable `Fn() -> T` computation and maintains a **validated
-//! output revision** ([`Selector::revision`]) distinct from its upstream [`Tracked`](crate::Tracked)
-//! and `Selector` dependencies:
+//! `Selector<T>` serves both reactive computed-value contracts with one type:
 //!
-//! - Enclosing [`tracked_reads`](crate::tracked_reads) scopes, outer `Selector`s, `Derived`
-//!   caches, and `rune::region`s record only a weak dependency on `(selector_id, output_rev)`.
-//! - Upstream dependencies validate in exact **first-read order** (short-circuiting at the first
-//!   changed edge so conditional guards like `if *valid.read() { *item.read() }` stay safe).
-//! - When recomputation yields a value equal to the previously cached one, the selector **refreshes
-//!   its dynamic dependency edges** (dropping obsolete branches and attaching newly read inputs),
-//!   reuses the existing `Rc<T>` allocation, and leaves `output_rev` unchanged so downstream
-//!   consumers skip recomputation (early cutoff).
-//! - Each validated selector caches the reactive mutation epoch at which its inputs were verified,
-//!   preventing exponential re-walks on deep layered diamond graphs.
-//! - No `RefCell` borrow is ever held across upstream validation, `compute`, `eq`, or `Drop` of
-//!   replaced/discarded values. Direct, mutual, and dynamic-branch cycles unwind with a clear
-//!   cycle chain diagnostic and restore the prior cached entry and `dirty` latch.
+//! - **Owned repeatable selectors** ([`Selector::computed`], [`Selector::computed_named`],
+//!   [`Selector::computed_with_eq`], [`Selector::computed_always`]): own a repeatable `Fn() -> T`
+//!   closure and evaluate via [`Selector::read`] / [`Selector::revalidate`]. Downstream observers
+//!   pull-validate on demand and cut off outer rebuilds whenever output compares equal while still
+//!   refreshing switched dynamic dependency edges.
+//! - **Ad-hoc / call-site selectors** ([`Selector::new`], [`Default`]): `const`-constructible with
+//!   zero cold heap allocation, evaluated with a borrowed `FnOnce() -> T` closure and optional
+//!   hashed key via [`Selector::get`], [`Selector::get_or_compute`], [`Selector::get_eq`],
+//!   [`Selector::get_or_compute_eq`], [`Selector::get_with_eq`], and
+//!   [`Selector::get_or_compute_with_eq`]. Enclosing recording scopes record a weak dependency on
+//!   `(selector_id, output_rev)`: if revalidated to an equal output (under the same key) before
+//!   the observer checks, the observer cuts off; otherwise an un-revalidated input change reports
+//!   conservatively dirty so the observer rebuilds and never pins stale.
+//!
+//! ```
+//! use rune_core::{Selector, Tracked};
+//!
+//! let cache = Selector::new();
+//! let mut names = Tracked::new(vec!["Ada", "Grace"]);
+//! let first = cache.get(|| names.join(", "));
+//! let same = cache.get(|| panic!("unchanged inputs"));
+//! assert!(std::rc::Rc::ptr_eq(&first, &same));
+//! names.push("Linus");
+//! assert_eq!(&*cache.get(|| names.join(", ")), "Ada, Grace, Linus");
+//! let sep = " / ";
+//! let joined = cache.get_or_compute(sep, || names.join(sep));
+//! assert_eq!(&*joined, "Ada / Grace / Linus");
+//! ```
 
-use std::cell::{Cell, RefCell};
+use std::cell::OnceCell;
 use std::fmt;
+use std::hash::{Hash, Hasher};
 use std::rc::{Rc, Weak};
-use std::sync::atomic::{AtomicU64, Ordering};
 
-use crate::tracked::{
-    Paused, PullDep, ReadScope, Reads, RecordedDep, bump_epoch, current_epoch, is_recording,
-    record_dep,
+use crate::tracked::{RecordedDep, bump_epoch, current_epoch, is_recording, record_dep};
+
+mod inner;
+
+use inner::{
+    ActiveGuard, EvalState, InvalidateTarget, SelectorInner, Source, format_node, panic_cycle,
 };
 
-static NEXT_SELECTOR_ID: AtomicU64 = AtomicU64::new(1);
-
-thread_local! {
-    /// Active evaluation/validation stack on this thread, for rich cycle diagnostics.
-    static ACTIVE_STACK: RefCell<Vec<(u64, Option<Rc<str>>)>> = const { RefCell::new(Vec::new()) };
-}
-
-fn push_active(id: u64, label: Option<Rc<str>>) {
-    ACTIVE_STACK
-        .try_with(|s| s.borrow_mut().push((id, label)))
-        .ok();
-}
-
-fn pop_active(id: u64) {
-    ACTIVE_STACK
-        .try_with(|s| {
-            let mut stack = s.borrow_mut();
-            if stack.last().is_some_and(|&(top, _)| top == id) {
-                stack.pop();
-            } else if let Some(pos) = stack.iter().rposition(|&(entry, _)| entry == id) {
-                stack.remove(pos);
-            }
-        })
-        .ok();
-}
-
-fn format_node(id: u64, label: Option<&str>) -> String {
-    match label {
-        Some(name) => format!("{name} (#{id})"),
-        None => format!("#{id}"),
-    }
-}
-
-#[cold]
-#[inline(never)]
-fn panic_cycle(id: u64, label: Option<&str>) -> ! {
-    let current = format_node(id, label);
-    let chain = ACTIVE_STACK
-        .try_with(|s| {
-            let stack = s.borrow();
-            let start = stack.iter().position(|&(entry, _)| entry == id).unwrap_or(0);
-            let mut parts: Vec<String> = stack[start..]
-                .iter()
-                .map(|(entry_id, entry_label)| format_node(*entry_id, entry_label.as_deref()))
-                .collect();
-            parts.push(current.clone());
-            parts.join(" -> ")
-        })
-        .unwrap_or_else(|_| format!("{current} -> {current}"));
-    panic!("Selector cycle detected: {chain}");
-}
-
-struct Entry<T> {
-    reads: Reads,
-    value: Rc<T>,
-}
-
-/// Explicit evaluation state machine for a [`Selector`].
-///
-/// The `RefCell` holding `EvalState` is borrowed only for constant-time swaps; user closures,
-/// upstream validation, equality checks, and value drops always run unborrowed.
-enum EvalState<T> {
-    Empty,
-    Active,
-    Valid(Entry<T>),
-}
-
-struct ComputedSource<T> {
-    compute: Box<dyn Fn() -> T>,
-    eq: fn(&T, &T) -> bool,
-}
-
-struct SelectorInner<T> {
-    id: u64,
-    label: Option<Rc<str>>,
-    dirty: Cell<bool>,
-    /// Reactive mutation epoch `(local_write_epoch, global_drop_epoch)` when `Valid` was last proven clean.
-    verified_epoch: Cell<(u64, u64)>,
-    output_rev: Cell<u64>,
-    evaluations: Cell<u64>,
-    validations: Cell<u64>,
-    cutoffs: Cell<u64>,
-    source: ComputedSource<T>,
-    state: RefCell<EvalState<T>>,
-}
-
-impl<T> Drop for SelectorInner<T> {
-    fn drop(&mut self) {
-        // Ensure any downstream selector that cached `verified_epoch` re-checks dropped weak edges.
-        bump_epoch();
-    }
-}
-
-/// Restores `prev` and `was_dirty` and pops `ACTIVE_STACK` if validation, compute, or `eq` unwinds.
-struct ActiveGuard<'a, T> {
-    inner: &'a SelectorInner<T>,
-    prev: Option<Entry<T>>,
-    was_dirty: bool,
-    committed: bool,
-}
-
-impl<'a, T> ActiveGuard<'a, T> {
-    fn enter(inner: &'a SelectorInner<T>) -> Self {
-        let prev = {
-            let mut slot = inner.state.borrow_mut();
-            match std::mem::replace(&mut *slot, EvalState::Active) {
-                EvalState::Empty => None,
-                EvalState::Valid(entry) => Some(entry),
-                EvalState::Active => {
-                    drop(slot);
-                    panic_cycle(inner.id, inner.label.as_deref());
-                }
-            }
-        };
-        let was_dirty = inner.dirty.get();
-        push_active(inner.id, inner.label.clone());
-        Self { inner, prev, was_dirty, committed: false }
-    }
-
-    fn finish(mut self, next: EvalState<T>) -> Option<Entry<T>> {
-        self.committed = true;
-        {
-            let mut slot = self.inner.state.borrow_mut();
-            *slot = next;
-        }
-        let prev = self.prev.take();
-        drop(self);
-        prev
-    }
-
-    fn restore(mut self) {
-        self.committed = true;
-        let next = match self.prev.take() {
-            Some(entry) => EvalState::Valid(entry),
-            None => EvalState::Empty,
-        };
-        {
-            let mut slot = self.inner.state.borrow_mut();
-            *slot = next;
-        }
-        drop(self);
-    }
-}
-
-impl<T> Drop for ActiveGuard<'_, T> {
-    fn drop(&mut self) {
-        pop_active(self.inner.id);
-        if !self.committed {
-            if self.was_dirty {
-                self.inner.dirty.set(true);
-            }
-            let next = match self.prev.take() {
-                Some(entry) => EvalState::Valid(entry),
-                None => EvalState::Empty,
-            };
-            if let Ok(mut slot) = self.inner.state.try_borrow_mut() {
-                *slot = next;
-            }
-        }
-    }
-}
-
-impl<T> SelectorInner<T> {
-    #[inline]
-    fn stamp_verified(&self, epoch_at_start: (u64, u64)) {
-        if !self.dirty.get() && epoch_at_start.0 != 0 && current_epoch() == epoch_at_start {
-            self.verified_epoch.set(epoch_at_start);
-        } else {
-            self.verified_epoch.set((0, 0));
-        }
-    }
-
-    fn recompute_with_guard(&self, mut guard: ActiveGuard<'_, T>) -> (Rc<T>, bool) {
-        // Clear `dirty` before running `compute` so an explicit invalidation requested during
-        // computation stays set for the next pull instead of being wiped out.
-        self.dirty.set(false);
-        let epoch_at_start = current_epoch();
-        let scope = ReadScope::new();
-        let value = (self.source.compute)();
-        let reads = scope.finish_reads();
-        self.evaluations.set(self.evaluations.get().wrapping_add(1));
-
-        let same = guard.prev.as_ref().is_some_and(|prev| {
-            let _paused = Paused::new();
-            (self.source.eq)(&prev.value, &value)
-        });
-
-        if same && let Some(mut prev) = guard.prev.take() {
-            // Always replace dynamic dependency edges even on equality cutoff so switched
-            // conditional branches drop obsolete inputs and attach newly read inputs.
-            prev.reads = reads;
-            let kept = Rc::clone(&prev.value);
-            self.cutoffs.set(self.cutoffs.get().wrapping_add(1));
-            self.stamp_verified(epoch_at_start);
-            drop(guard.finish(EvalState::Valid(prev)));
-            drop(value);
-            return (kept, false);
-        }
-
-        let out = Rc::new(value);
-        let Some(next_rev) = self.output_rev.get().checked_add(1) else {
-            panic!("Selector output revision counter exhausted");
-        };
-        self.output_rev.set(next_rev);
-        self.stamp_verified(epoch_at_start);
-        let old = guard.finish(EvalState::Valid(Entry {
-            reads,
-            value: Rc::clone(&out),
-        }));
-        drop(old);
-        (out, true)
-    }
-
-    fn eval(&self) -> (Rc<T>, bool) {
-        let now = current_epoch();
-        if !self.dirty.get() && now.0 != 0 && self.verified_epoch.get() == now {
-            let slot = self.state.borrow();
-            match &*slot {
-                EvalState::Valid(entry) => return (Rc::clone(&entry.value), false),
-                EvalState::Active => {
-                    drop(slot);
-                    panic_cycle(self.id, self.label.as_deref());
-                }
-                EvalState::Empty => {}
-            }
-        }
-        let mut guard = ActiveGuard::enter(self);
-        if !self.dirty.get() && let Some(entry) = guard.prev.as_ref() {
-            self.validations.set(self.validations.get().wrapping_add(1));
-            if !entry.reads.changed() {
-                self.stamp_verified(now);
-                let Some(entry) = guard.prev.take() else {
-                    unreachable!("checked Some above");
-                };
-                let value = Rc::clone(&entry.value);
-                drop(guard.finish(EvalState::Valid(entry)));
-                return (value, false);
-            }
-        }
-        self.recompute_with_guard(guard)
-    }
-}
-
-impl<T: 'static> PullDep for SelectorInner<T> {
-    fn validated_rev(&self) -> Option<u64> {
-        let now = current_epoch();
-        if !self.dirty.get() && now.0 != 0 && self.verified_epoch.get() == now {
-            let slot = self.state.borrow();
-            return match &*slot {
-                EvalState::Valid(_) => Some(self.output_rev.get()),
-                EvalState::Empty => None,
-                EvalState::Active => {
-                    drop(slot);
-                    panic_cycle(self.id, self.label.as_deref());
-                }
-            };
-        }
-        let guard = ActiveGuard::enter(self);
-        let Some(entry) = guard.prev.as_ref() else {
-            guard.restore();
-            return None;
-        };
-        if !self.dirty.get() {
-            self.validations.set(self.validations.get().wrapping_add(1));
-            if !entry.reads.changed() {
-                self.stamp_verified(now);
-                let rev = self.output_rev.get();
-                guard.restore();
-                return Some(rev);
-            }
-        }
-        drop(self.recompute_with_guard(guard));
-        Some(self.output_rev.get())
-    }
-}
-
-trait InvalidateTarget {
-    fn invalidate_target(&self);
-}
-
-impl<T> InvalidateTarget for SelectorInner<T> {
-    fn invalidate_target(&self) {
-        self.dirty.set(true);
-        self.verified_epoch.set((0, 0));
-        bump_epoch();
-    }
+#[inline]
+fn hash_key(key: impl Hash) -> u64 {
+    let mut hasher = rustc_hash::FxHasher::default();
+    key.hash(&mut hasher);
+    hasher.finish()
 }
 
 /// Weak, type-erased invalidation handle for a [`Selector`].
@@ -366,25 +100,63 @@ impl fmt::Debug for SelectorInvalidator {
     }
 }
 
-/// Pull-validated computed output with equality early cutoff and dynamic dependency refresh.
+/// Cached, reactive computed output supporting both owned pull-validated selectors
+/// ([`Selector::computed`]) and `const`-constructible ad-hoc keyed caches ([`Selector::new`]).
 ///
-/// Confined to the UI thread (`!Send + !Sync`), just like [`Derived`](crate::Derived) and
-/// [`Tracked`](crate::Tracked) versions. Cloning a `Selector` shares the same underlying cell;
-/// use [`Selector::invalidator`] for a non-owning weak invalidation handle.
+/// Confined to the UI thread (`!Send + !Sync`), just like [`Tracked`](crate::Tracked) versions.
+/// Cloning a `Selector` shares the same underlying cell; use [`Selector::invalidator`] for a
+/// non-owning weak invalidation handle.
 pub struct Selector<T> {
-    inner: Rc<SelectorInner<T>>,
+    inner: OnceCell<Rc<SelectorInner<T>>>,
+}
+
+#[cfg(target_pointer_width = "64")]
+const _: () = assert!(std::mem::size_of::<Selector<u8>>() == std::mem::size_of::<usize>());
+
+impl<T> Selector<T> {
+    /// An empty ad-hoc cache. No computation or heap allocation happens until first use.
+    pub const fn new() -> Self {
+        Self {
+            inner: OnceCell::new(),
+        }
+    }
+
+    #[inline]
+    fn ensure_inner(&self) -> &Rc<SelectorInner<T>> {
+        self.inner
+            .get_or_init(|| SelectorInner::new(None, Source::AdHoc))
+    }
+}
+
+impl<T> Default for Selector<T> {
+    #[inline]
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl<T> Clone for Selector<T> {
     #[inline]
     fn clone(&self) -> Self {
-        Self { inner: Rc::clone(&self.inner) }
+        Self {
+            inner: OnceCell::from(Rc::clone(self.ensure_inner())),
+        }
     }
 }
 
 impl<T> fmt::Debug for Selector<T> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let state = match self.inner.state.try_borrow() {
+        let Some(inner) = self.inner.get() else {
+            return f
+                .debug_struct("Selector")
+                .field("id", &0u64)
+                .field("label", &None::<&str>)
+                .field("revision", &0u64)
+                .field("dirty", &false)
+                .field("state", &"empty")
+                .finish();
+        };
+        let state = match inner.state.try_borrow() {
             Ok(slot) => match &*slot {
                 EvalState::Empty => "empty",
                 EvalState::Active => "active",
@@ -393,31 +165,19 @@ impl<T> fmt::Debug for Selector<T> {
             Err(_) => "busy",
         };
         f.debug_struct("Selector")
-            .field("id", &self.inner.id)
-            .field("label", &self.inner.label)
-            .field("revision", &self.inner.output_rev.get())
-            .field("dirty", &self.inner.dirty.get())
+            .field("id", &inner.id)
+            .field("label", &inner.label)
+            .field("revision", &inner.output_rev.get())
+            .field("dirty", &inner.dirty.get())
             .field("state", &state)
             .finish()
     }
 }
 
 impl<T: 'static> Selector<T> {
-    fn with_parts(label: Option<Rc<str>>, source: ComputedSource<T>) -> Self {
-        let id = NEXT_SELECTOR_ID.fetch_add(1, Ordering::Relaxed);
+    fn with_parts(label: Option<Rc<str>>, source: Source<T>) -> Self {
         Self {
-            inner: Rc::new(SelectorInner {
-                id,
-                label,
-                dirty: Cell::new(false),
-                verified_epoch: Cell::new((0, 0)),
-                output_rev: Cell::new(0),
-                evaluations: Cell::new(0),
-                validations: Cell::new(0),
-                cutoffs: Cell::new(0),
-                source,
-                state: RefCell::new(EvalState::Empty),
-            }),
+            inner: OnceCell::from(SelectorInner::new(label, source)),
         }
     }
 
@@ -428,9 +188,9 @@ impl<T: 'static> Selector<T> {
     {
         Self::with_parts(
             None,
-            ComputedSource {
+            Source::Computed {
                 compute: Box::new(compute),
-                eq: PartialEq::eq,
+                eq: Some(PartialEq::eq),
             },
         )
     }
@@ -442,9 +202,9 @@ impl<T: 'static> Selector<T> {
     {
         Self::with_parts(
             Some(label.into()),
-            ComputedSource {
+            Source::Computed {
                 compute: Box::new(compute),
-                eq: PartialEq::eq,
+                eq: Some(PartialEq::eq),
             },
         )
     }
@@ -453,9 +213,21 @@ impl<T: 'static> Selector<T> {
     pub fn computed_with_eq(compute: impl Fn() -> T + 'static, eq: fn(&T, &T) -> bool) -> Self {
         Self::with_parts(
             None,
-            ComputedSource {
+            Source::Computed {
                 compute: Box::new(compute),
-                eq,
+                eq: Some(eq),
+            },
+        )
+    }
+
+    /// Creates a pull-validated selector with no equality check (always advances [`revision`](Self::revision)
+    /// when recomputed). Works for types that do not implement `PartialEq`.
+    pub fn computed_always(compute: impl Fn() -> T + 'static) -> Self {
+        Self::with_parts(
+            None,
+            Source::Computed {
+                compute: Box::new(compute),
+                eq: None,
             },
         )
     }
@@ -463,50 +235,57 @@ impl<T: 'static> Selector<T> {
     /// Returns `true` when `a` and `b` share the same underlying selector cell.
     #[inline]
     pub fn ptr_eq(a: &Self, b: &Self) -> bool {
-        Rc::ptr_eq(&a.inner, &b.inner)
+        match (a.inner.get(), b.inner.get()) {
+            (Some(a), Some(b)) => Rc::ptr_eq(a, b),
+            (None, None) => std::ptr::eq(a, b),
+            _ => false,
+        }
     }
 
     /// Unique, strictly monotonic selector identifier.
     #[inline]
     pub fn id(&self) -> u64 {
-        self.inner.id
+        self.ensure_inner().id
     }
 
     /// Optional diagnostic label supplied to [`computed_named`](Self::computed_named).
     #[inline]
     pub fn label(&self) -> Option<&str> {
-        self.inner.label.as_deref()
+        self.inner.get().and_then(|inner| inner.label.as_deref())
     }
 
     /// Validated output revision: `0` before the first evaluation, `1` after the first, and
-    /// incremented only when recomputation produces a different value (or [`clear`](Self::clear)
-    /// evicts a cached value).
+    /// incremented whenever recomputation produces a different value, switches an ad-hoc key, or
+    /// [`clear`](Self::clear) evicts a cached value.
     #[inline]
     pub fn revision(&self) -> u64 {
-        self.inner.output_rev.get()
+        self.inner.get().map_or(0, |inner| inner.output_rev.get())
     }
 
     /// Number of times `compute` has executed for this selector.
     #[inline]
     pub fn evaluations(&self) -> u64 {
-        self.inner.evaluations.get()
+        self.inner.get().map_or(0, |inner| inner.evaluations.get())
     }
 
     /// Number of full dependency-list validation walks executed (excluding O(1) epoch hits).
     #[inline]
     pub fn validations(&self) -> u64 {
-        self.inner.validations.get()
+        self.inner.get().map_or(0, |inner| inner.validations.get())
     }
 
     /// Number of recomputations that matched the previous value and cut off revision propagation.
     #[inline]
     pub fn cutoffs(&self) -> u64 {
-        self.inner.cutoffs.get()
+        self.inner.get().map_or(0, |inner| inner.cutoffs.get())
     }
 
     /// Number of currently tracked upstream dependencies (`Tracked` cells plus nested `Selector`s).
     pub fn dep_count(&self) -> usize {
-        match self.inner.state.try_borrow() {
+        let Some(inner) = self.inner.get() else {
+            return 0;
+        };
+        match inner.state.try_borrow() {
             Ok(slot) => match &*slot {
                 EvalState::Valid(entry) => entry.reads.len(),
                 EvalState::Empty | EvalState::Active => 0,
@@ -517,7 +296,8 @@ impl<T: 'static> Selector<T> {
 
     /// Returns the last cached output without recording a dependency or recomputing.
     pub fn peek(&self) -> Option<Rc<T>> {
-        match self.inner.state.try_borrow() {
+        let inner = self.inner.get()?;
+        match inner.state.try_borrow() {
             Ok(slot) => match &*slot {
                 EvalState::Valid(entry) => Some(Rc::clone(&entry.value)),
                 EvalState::Empty | EvalState::Active => None,
@@ -528,20 +308,23 @@ impl<T: 'static> Selector<T> {
 
     /// Returns a weak, type-erased invalidation handle that does not keep this selector alive.
     pub fn invalidator(&self) -> SelectorInvalidator {
-        let weak: Weak<SelectorInner<T>> = Rc::downgrade(&self.inner);
+        let inner = self.ensure_inner();
+        let weak: Weak<SelectorInner<T>> = Rc::downgrade(inner);
         SelectorInvalidator {
-            id: self.inner.id,
+            id: inner.id,
             target: weak,
         }
     }
 
     /// Explicitly marks this selector's dependencies dirty without dropping the cached value.
     ///
-    /// The next pull recomputes; if the new value equals the cached one, dynamic dependency edges
-    /// still refresh and [`revision`](Self::revision) stays unchanged (early cutoff).
+    /// The next pull recomputes; if the new value equals the cached one (under the same key),
+    /// dynamic dependency edges still refresh and [`revision`](Self::revision) stays unchanged.
     #[inline]
     pub fn invalidate(&self) {
-        self.inner.invalidate_target();
+        if let Some(inner) = self.inner.get() {
+            inner.invalidate_target();
+        }
     }
 
     /// Drops any cached output and dependency edges, marks the selector dirty, and increments
@@ -549,8 +332,11 @@ impl<T: 'static> Selector<T> {
     ///
     /// Panics if called re-entrantly while this selector is evaluating.
     pub fn clear(&self) {
+        let Some(inner) = self.inner.get() else {
+            return;
+        };
         let old = {
-            let mut slot = self.inner.state.borrow_mut();
+            let mut slot = inner.state.borrow_mut();
             match std::mem::replace(&mut *slot, EvalState::Empty) {
                 EvalState::Empty => None,
                 EvalState::Valid(entry) => Some(entry),
@@ -559,19 +345,16 @@ impl<T: 'static> Selector<T> {
                     drop(slot);
                     panic!(
                         "Selector {} cannot be cleared while evaluating",
-                        format_node(self.inner.id, self.inner.label.as_deref())
+                        format_node(inner.id, inner.label.as_deref())
                     );
                 }
             }
         };
-        self.inner.dirty.set(true);
-        self.inner.verified_epoch.set((0, 0));
+        inner.dirty.set(true);
+        inner.verified_epoch.set((0, 0));
         bump_epoch();
         if let Some(entry) = old {
-            let Some(next_rev) = self.inner.output_rev.get().checked_add(1) else {
-                panic!("Selector output revision counter exhausted");
-            };
-            self.inner.output_rev.set(next_rev);
+            inner.advance_output_rev();
             drop(entry);
         }
     }
@@ -582,29 +365,32 @@ impl<T: 'static> Selector<T> {
     /// Pull-validates upstream selectors in first-read order as needed without invoking this
     /// selector's own compute function. Panics with a cycle diagnostic if called recursively.
     pub fn is_dirty(&self) -> bool {
+        let Some(inner) = self.inner.get() else {
+            return true;
+        };
         let now = current_epoch();
-        if !self.inner.dirty.get() && now.0 != 0 && self.inner.verified_epoch.get() == now {
-            let slot = self.inner.state.borrow();
+        if !inner.dirty.get() && now.0 != 0 && inner.verified_epoch.get() == now {
+            let slot = inner.state.borrow();
             return match &*slot {
                 EvalState::Valid(_) => false,
                 EvalState::Empty => true,
                 EvalState::Active => {
                     drop(slot);
-                    panic_cycle(self.inner.id, self.inner.label.as_deref());
+                    panic_cycle(inner.id, inner.label.as_deref());
                 }
             };
         }
-        let guard = ActiveGuard::enter(&self.inner);
-        let dirty = self.inner.dirty.get()
+        let guard = ActiveGuard::enter(inner);
+        let dirty = inner.dirty.get()
             || match guard.prev.as_ref() {
                 None => true,
                 Some(entry) => {
-                    self.inner
+                    inner
                         .validations
-                        .set(self.inner.validations.get().wrapping_add(1));
+                        .set(inner.validations.get().wrapping_add(1));
                     let changed = entry.reads.changed();
                     if !changed {
-                        self.inner.stamp_verified(now);
+                        inner.stamp_verified(now, &entry.reads);
                     }
                     changed
                 }
@@ -614,25 +400,102 @@ impl<T: 'static> Selector<T> {
     }
 
     #[inline]
-    fn record_output(&self) {
+    fn record_output(inner: &Rc<SelectorInner<T>>) {
         if is_recording() {
-            let weak: Weak<SelectorInner<T>> = Rc::downgrade(&self.inner);
-            record_dep(RecordedDep::new(self.inner.id, self.inner.output_rev.get(), weak));
+            let weak: Weak<SelectorInner<T>> = Rc::downgrade(inner);
+            record_dep(RecordedDep::new(inner.id, inner.output_rev.get(), weak));
         }
     }
 
-    /// Pull-validates and returns this selector's output, recording its validated output revision
-    /// when evaluated inside a recording scope.
+    /// Pull-validates and returns this owned selector's output, recording its validated output
+    /// revision when evaluated inside a recording scope.
+    ///
+    /// Panics if constructed with [`Selector::new`] / [`Default`]; use [`get`](Self::get) or
+    /// [`get_or_compute`](Self::get_or_compute) on ad-hoc selectors.
     pub fn read(&self) -> Rc<T> {
-        let (out, _) = self.inner.eval();
-        self.record_output();
+        let Some(inner) = self.inner.get() else {
+            panic!(
+                "Selector::read requires Selector::computed*; use get / get_or_compute on Selector::new()"
+            );
+        };
+        let (out, _) = inner.eval_computed();
+        Self::record_output(inner);
         out
     }
 
-    /// Pull-validates this selector without recording a read in any enclosing scope. Returns
+    /// Pull-validates this owned selector without recording a read in any enclosing scope. Returns
     /// `true` iff [`revision`](Self::revision) advanced.
+    ///
+    /// Panics if constructed with [`Selector::new`] / [`Default`].
     pub fn revalidate(&self) -> bool {
-        self.inner.eval().1
+        let Some(inner) = self.inner.get() else {
+            panic!(
+                "Selector::revalidate requires Selector::computed*; use get / get_or_compute on Selector::new()"
+            );
+        };
+        inner.eval_computed().1
+    }
+
+    fn eval_adhoc(
+        &self,
+        key: impl Hash,
+        compute: impl FnOnce() -> T,
+        eq: Option<fn(&T, &T) -> bool>,
+    ) -> Rc<T> {
+        let inner = self.ensure_inner();
+        assert!(
+            matches!(inner.source, Source::AdHoc),
+            "Selector::get* requires Selector::new(); use read() on Selector::computed*"
+        );
+        let (out, _) = inner.eval_with(hash_key(key), compute, eq);
+        Self::record_output(inner);
+        out
+    }
+
+    /// Reuse the cached ad-hoc value while every tracked input still holds (no `PartialEq`
+    /// required; every recomputation allocates a new `Rc<T>` and advances [`revision`](Self::revision)).
+    pub fn get(&self, compute: impl FnOnce() -> T) -> Rc<T> {
+        self.eval_adhoc((), compute, None)
+    }
+
+    /// Reuse the cached ad-hoc value while `key` and every tracked input still hold (no `PartialEq`
+    /// required). The closure may borrow local data at the call site.
+    pub fn get_or_compute(&self, key: impl Hash, compute: impl FnOnce() -> T) -> Rc<T> {
+        self.eval_adhoc(key, compute, None)
+    }
+
+    /// Like [`get`](Self::get), reusing the existing `Rc<T>` and keeping [`revision`](Self::revision)
+    /// unchanged when recomputed to a `PartialEq`-equal value.
+    pub fn get_eq(&self, compute: impl FnOnce() -> T) -> Rc<T>
+    where
+        T: PartialEq,
+    {
+        self.eval_adhoc((), compute, Some(PartialEq::eq))
+    }
+
+    /// Like [`get_or_compute`](Self::get_or_compute), reusing the existing `Rc<T>` when recomputed
+    /// to a `PartialEq`-equal value. Preserves [`revision`](Self::revision) when `key` is unchanged
+    /// and advances it when `key` switches so observers of the old key never pin stale.
+    pub fn get_or_compute_eq(&self, key: impl Hash, compute: impl FnOnce() -> T) -> Rc<T>
+    where
+        T: PartialEq,
+    {
+        self.eval_adhoc(key, compute, Some(PartialEq::eq))
+    }
+
+    /// Like [`get_eq`](Self::get_eq), using a custom equality predicate `eq` (works without `PartialEq`).
+    pub fn get_with_eq(&self, compute: impl FnOnce() -> T, eq: fn(&T, &T) -> bool) -> Rc<T> {
+        self.eval_adhoc((), compute, Some(eq))
+    }
+
+    /// Like [`get_or_compute_eq`](Self::get_or_compute_eq), using a custom equality predicate `eq`.
+    pub fn get_or_compute_with_eq(
+        &self,
+        key: impl Hash,
+        compute: impl FnOnce() -> T,
+        eq: fn(&T, &T) -> bool,
+    ) -> Rc<T> {
+        self.eval_adhoc(key, compute, Some(eq))
     }
 }
 

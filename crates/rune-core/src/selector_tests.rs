@@ -2,7 +2,7 @@ use std::cell::{Cell, RefCell};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::rc::Rc;
 
-use crate::{Derived, Selector, Tracked, tracked_reads};
+use crate::{Selector, Tracked, tracked_reads};
 
 fn panic_text(payload: Box<dyn std::any::Any + Send>) -> String {
     if let Some(s) = payload.downcast_ref::<&str>() {
@@ -23,9 +23,8 @@ fn computed_selector_early_cutoff_and_dynamic_edge_refresh_on_equal_branch() {
     let f = Rc::clone(&flag);
     let l = Rc::clone(&left);
     let r = Rc::clone(&right);
-    let branch = Selector::computed_named("branch", move || {
-        if f.get() { l.get() } else { r.get() }
-    });
+    let branch =
+        Selector::computed_named("branch", move || if f.get() { l.get() } else { r.get() });
 
     let b = branch.clone();
     let downstream = Selector::computed_named("downstream", move || *b.read() * 10);
@@ -42,29 +41,60 @@ fn computed_selector_early_cutoff_and_dynamic_edge_refresh_on_equal_branch() {
     // propagation while still swapping dynamic dependency edges from `{flag, left}` to `{flag, right}`.
     flag.set(false);
     Tracked::touch(&flag);
-    assert!(!outer_reads.changed(), "equal branch switch must cut off outer tracked_reads");
+    assert!(
+        !outer_reads.changed(),
+        "equal branch switch must cut off outer tracked_reads"
+    );
     let second = downstream.read();
-    assert!(Rc::ptr_eq(&first, &second), "downstream keeps its original Rc allocation");
-    assert_eq!(branch.evaluations(), 2, "branch recomputed once to validate");
+    assert!(
+        Rc::ptr_eq(&first, &second),
+        "downstream keeps its original Rc allocation"
+    );
+    assert_eq!(
+        branch.evaluations(),
+        2,
+        "branch recomputed once to validate"
+    );
     assert_eq!(branch.cutoffs(), 1, "equal output recorded an early cutoff");
-    assert_eq!(branch.revision(), 1, "validated output revision stays unchanged on equality");
+    assert_eq!(
+        branch.revision(),
+        1,
+        "validated output revision stays unchanged on equality"
+    );
     assert_eq!(branch.dep_count(), 2);
-    assert_eq!(downstream.evaluations(), 1, "downstream never re-ran on equal cutoff");
+    assert_eq!(
+        downstream.evaluations(),
+        1,
+        "downstream never re-ran on equal cutoff"
+    );
     assert_eq!(downstream.revision(), 1);
 
     // Mutate the dropped `left` branch: MUST NOT dirty or re-evaluate `branch`.
     left.set(999);
     Tracked::touch(&left);
-    assert!(!branch.is_dirty(), "dropped branch edge must not remain subscribed after equal cutoff");
+    assert!(
+        !branch.is_dirty(),
+        "dropped branch edge must not remain subscribed after equal cutoff"
+    );
     assert!(!outer_reads.changed());
     assert_eq!(*downstream.read(), 100);
-    assert_eq!(branch.evaluations(), 2, "mutating obsolete branch must not re-evaluate selector");
+    assert_eq!(
+        branch.evaluations(),
+        2,
+        "mutating obsolete branch must not re-evaluate selector"
+    );
 
     // Mutate the newly active `right` branch: MUST invalidate `branch` and propagate downstream.
     right.set(25);
     Tracked::touch(&right);
-    assert!(branch.is_dirty(), "newly active branch edge must be tracked after equal cutoff");
-    assert!(outer_reads.changed(), "changing active branch to unequal value invalidates downstream");
+    assert!(
+        branch.is_dirty(),
+        "newly active branch edge must be tracked after equal cutoff"
+    );
+    assert!(
+        outer_reads.changed(),
+        "changing active branch to unequal value invalidates downstream"
+    );
     assert_eq!(*downstream.read(), 250);
     assert_eq!(branch.evaluations(), 3);
     assert_eq!(branch.revision(), 2);
@@ -93,9 +123,13 @@ fn first_read_order_preserves_short_circuit_guard_even_when_guarded_id_is_lower(
 
     let v = valid.clone();
     let it = item.clone();
-    let safe_read = Selector::computed_named("safe", move || {
-        if *v.read() { Some(*it.read()) } else { None }
-    });
+    let safe_read =
+        Selector::computed_named(
+            "safe",
+            move || {
+                if *v.read() { Some(*it.read()) } else { None }
+            },
+        );
 
     assert_eq!(*safe_read.read(), Some(100));
 
@@ -104,7 +138,11 @@ fn first_read_order_preserves_short_circuit_guard_even_when_guarded_id_is_lower(
     idx.set(1);
     Tracked::touch(&idx);
     assert_eq!(*safe_read.read(), None);
-    assert_eq!(item.evaluations(), 1, "guarded selector must not evaluate after guard turns false");
+    assert_eq!(
+        item.evaluations(),
+        1,
+        "guarded selector must not evaluate after guard turns false"
+    );
 
     // Re-entering bounds evaluates `item` again cleanly.
     items.borrow_mut().push(200);
@@ -137,29 +175,44 @@ fn deep_layered_diamond_validates_in_linear_not_exponential_work() {
     let leaf = Selector::computed(move || (*fl.read()).wrapping_add(*fr.read()));
 
     let v0 = *leaf.read();
-    // 2 -> 3 keeps `source / 2 == 1` (early cutoff at root): every node validates at most ONCE.
+    // 2 -> 3 keeps `source / 2 == 1` (early cutoff at root): every node validates at most ONCE
+    // per mutation epoch (accounting for any cross-thread Tracked drops during parallel tests).
+    let base: Vec<u64> = all.iter().map(Selector::validations).collect();
+    let drops_before = crate::tracked::current_mutation_epoch().1;
     source.set(3);
     Tracked::touch(&source);
     assert_eq!(*leaf.read(), v0);
+    let drop_bumps = crate::tracked::current_mutation_epoch()
+        .1
+        .saturating_sub(drops_before);
     assert_eq!(root.evaluations(), 2);
     assert_eq!(root.cutoffs(), 1);
-    for node in &all {
+    for (node, prev) in all.iter().zip(&base) {
+        let delta = node.validations() - prev;
         assert!(
-            node.validations() <= 1,
-            "expected O(1) validation per node per epoch, got {}",
-            node.validations()
+            delta <= 1 + drop_bumps,
+            "expected O(1) validation per node per epoch, got {delta} (drop_bumps={drop_bumps})"
         );
     }
 
     // 3 -> 4 propagates across all 24 layers: each node still validates/evaluates once per epoch.
+    let base2: Vec<u64> = all.iter().map(Selector::validations).collect();
+    let drops_before2 = crate::tracked::current_mutation_epoch().1;
     source.set(4);
     Tracked::touch(&source);
     let v1 = *leaf.read();
+    let drop_bumps2 = crate::tracked::current_mutation_epoch()
+        .1
+        .saturating_sub(drops_before2);
     assert_ne!(v1, v0);
     assert_eq!(root.evaluations(), 3);
-    for node in &all[1..] {
+    for (node, prev) in all[1..].iter().zip(&base2[1..]) {
         assert_eq!(node.evaluations(), 2, "each diamond node recomputes once");
-        assert!(node.validations() <= 2, "no exponential validation blowup");
+        let delta = node.validations() - prev;
+        assert!(
+            delta <= 1 + drop_bumps2,
+            "no exponential validation blowup: got {delta} (drop_bumps={drop_bumps2})"
+        );
     }
 }
 
@@ -179,7 +232,10 @@ fn explicit_invalidation_revalidate_clear_and_weak_invalidator_lifecycle() {
     // Explicit invalidation forces recomputation, yet still cuts off when output is unchanged.
     assert!(inv.invalidate());
     assert!(sel.is_dirty());
-    assert!(!sel.revalidate(), "equal output after explicit invalidate cuts off");
+    assert!(
+        !sel.revalidate(),
+        "equal output after explicit invalidate cuts off"
+    );
     assert!(!reads.changed());
     assert_eq!(sel.evaluations(), 2);
     assert_eq!(sel.revision(), 1);
@@ -251,9 +307,16 @@ fn direct_mutual_and_dynamic_cycles_panic_with_clear_diagnostic_and_recover() {
         assert!(msg.contains("dyn_a") && msg.contains("dyn_b"), "got: {msg}");
         *after
     });
-    assert_eq!(*dyn_b.peek().unwrap(), 11, "previous valid entry restored after unwind");
+    assert_eq!(
+        *dyn_b.peek().unwrap(),
+        11,
+        "previous valid entry restored after unwind"
+    );
     *after = 5;
-    assert!(reads.changed(), "enclosing read recorder survives cycle unwind");
+    assert!(
+        reads.changed(),
+        "enclosing read recorder survives cycle unwind"
+    );
 
     cycle_on.set(false);
     Tracked::touch(&cycle_on);
@@ -277,22 +340,37 @@ fn panic_in_compute_or_eq_preserves_dirty_flag_and_previous_entry() {
     let mode = Rc::new(Cell::new(0u8));
     let m = Rc::clone(&mode);
     let sel = Selector::computed(move || match m.get() {
-        0 => FlakyEq { val: 1, panic_eq: false },
+        0 => FlakyEq {
+            val: 1,
+            panic_eq: false,
+        },
         1 => panic!("compute boom"),
-        2 => FlakyEq { val: 2, panic_eq: true },
-        _ => FlakyEq { val: 2, panic_eq: false },
+        2 => FlakyEq {
+            val: 2,
+            panic_eq: true,
+        },
+        _ => FlakyEq {
+            val: 2,
+            panic_eq: false,
+        },
     });
 
     let first = sel.read();
     mode.set(1);
     sel.invalidate();
     assert!(catch_unwind(AssertUnwindSafe(|| sel.read())).is_err());
-    assert!(sel.is_dirty(), "dirty flag must be restored when compute unwinds");
+    assert!(
+        sel.is_dirty(),
+        "dirty flag must be restored when compute unwinds"
+    );
     assert!(Rc::ptr_eq(&first, &sel.peek().unwrap()));
 
     mode.set(2);
     assert!(catch_unwind(AssertUnwindSafe(|| sel.read())).is_err());
-    assert!(sel.is_dirty(), "dirty flag must be restored when eq unwinds");
+    assert!(
+        sel.is_dirty(),
+        "dirty flag must be restored when eq unwinds"
+    );
     assert_eq!(sel.peek().unwrap().val, 1);
 
     mode.set(3);
@@ -389,7 +467,11 @@ fn eq_comparison_pauses_tracked_reads_and_custom_eq_works() {
     trigger.set(1);
     Tracked::touch(&trigger);
     let (_, outer_reads) = tracked_reads(|| sel.read());
-    assert_eq!(sel.dep_count(), 1, "side Tracked read inside PartialEq must not attach");
+    assert_eq!(
+        sel.dep_count(),
+        1,
+        "side Tracked read inside PartialEq must not attach"
+    );
     side.set(99);
     Tracked::touch(&side);
     assert!(!sel.is_dirty());
@@ -410,28 +492,306 @@ fn eq_comparison_pauses_tracked_reads_and_custom_eq_works() {
 }
 
 #[test]
-fn derived_reading_selector_avoids_refcell_collision_and_detects_reentry() {
-    let derived = Rc::new(Derived::<u32>::new());
+fn adhoc_selector_reading_computed_detects_cycle_and_recovers() {
+    let adhoc = Rc::new(Selector::<u32>::new());
     let flag = Rc::new(Tracked::new(Cell::new(false)));
-    let d_ref = Rc::clone(&derived);
+    let a_ref = Rc::clone(&adhoc);
     let f_ref = Rc::clone(&flag);
-    let sel = Selector::computed_named("reenter-derived", move || {
+    let sel = Selector::computed_named("reenter-adhoc", move || {
         if f_ref.get() {
-            *d_ref.get(|| 0) + 1
+            *a_ref.get(|| 0) + 1
         } else {
             10
         }
     });
 
-    assert_eq!(*derived.get(|| *sel.read() * 2), 20);
+    assert_eq!(*adhoc.get(|| *sel.read() * 2), 20);
     flag.set(true);
     Tracked::touch(&flag);
-    let err = catch_unwind(AssertUnwindSafe(|| derived.get(|| *sel.read() * 2))).unwrap_err();
+    let err = catch_unwind(AssertUnwindSafe(|| adhoc.get(|| *sel.read() * 2))).unwrap_err();
     let msg = panic_text(err);
-    assert!(msg.contains("Derived re-entered while computing"), "got: {msg}");
+    assert!(msg.contains("Selector cycle detected"), "got: {msg}");
+    assert!(msg.contains("reenter-adhoc"), "got: {msg}");
 
     // Recovers cleanly once recursion flag clears.
     flag.set(false);
     Tracked::touch(&flag);
-    assert_eq!(*derived.get(|| *sel.read() * 2), 20);
+    assert_eq!(*adhoc.get(|| *sel.read() * 2), 20);
+}
+
+#[test]
+fn const_cold_construction_size_clone_and_inspection() {
+    const EMPTY: Selector<u32> = Selector::new();
+    thread_local! {
+        static TLS_CACHE: Selector<String> = const { Selector::new() };
+    }
+    #[cfg(target_pointer_width = "64")]
+    assert_eq!(
+        std::mem::size_of::<Selector<[u8; 4096]>>(),
+        std::mem::size_of::<usize>()
+    );
+
+    let a = EMPTY;
+    let b = Selector::<u32>::default();
+    assert!(Selector::ptr_eq(&a, &a));
+    assert!(!Selector::ptr_eq(&a, &b));
+    assert_eq!(a.label(), None);
+    assert_eq!(a.revision(), 0);
+    assert_eq!(a.evaluations(), 0);
+    assert_eq!(a.validations(), 0);
+    assert_eq!(a.cutoffs(), 0);
+    assert_eq!(a.dep_count(), 0);
+    assert!(a.peek().is_none());
+    assert!(a.is_dirty());
+    a.invalidate();
+    a.clear();
+    assert!(format!("{a:?}").contains("empty"));
+
+    // Cloning a cold ad-hoc selector binds both clones to the same underlying cell.
+    let shared = a.clone();
+    assert!(Selector::ptr_eq(&a, &shared));
+    assert_eq!(*a.get(|| 42), 42);
+    assert_eq!(
+        *shared.get(|| panic!("clone must share populated entry")),
+        42
+    );
+
+    TLS_CACHE.with(|c| {
+        assert_eq!(&*c.get(|| String::from("ok")), "ok");
+    });
+}
+
+#[test]
+fn non_partial_eq_modes_and_borrowed_closures() {
+    struct Opaque(u32); // deliberately does NOT implement PartialEq
+
+    let source = Rc::new(Tracked::new(Cell::new(1u32)));
+    let s = Rc::clone(&source);
+    let owned = Selector::computed_always(move || Opaque(s.get() * 10));
+    let v1 = owned.read();
+    assert_eq!(v1.0, 10);
+    assert_eq!(owned.revision(), 1);
+    assert!(Rc::ptr_eq(&v1, &owned.read()));
+
+    // Always-changed comparator advances revision even when numeric payload happens to match.
+    source.set(1);
+    Tracked::touch(&source);
+    let v2 = owned.read();
+    assert_eq!(v2.0, 10);
+    assert!(!Rc::ptr_eq(&v1, &v2));
+    assert_eq!(owned.revision(), 2);
+    assert_eq!(owned.cutoffs(), 0);
+
+    // Borrowed non-'static closure with non-PartialEq output and custom comparator.
+    let mut local_bias = 5u32;
+    let adhoc = Selector::<Opaque>::new();
+    let r1 = adhoc.get_or_compute(local_bias, || Opaque(source.get() + local_bias));
+    assert_eq!(r1.0, 6);
+    let r1_hit = adhoc.get_or_compute(local_bias, || panic!("same key and tracked input"));
+    assert!(Rc::ptr_eq(&r1, &r1_hit));
+
+    local_bias = 6;
+    let r2 = adhoc.get_or_compute(local_bias, || Opaque(source.get() + local_bias));
+    assert_eq!(r2.0, 7);
+
+    // Custom equality on non-PartialEq `Opaque` cuts off when same key produces equal payload.
+    let by_mod = Selector::<Opaque>::new();
+    let m1 = by_mod.get_with_eq(|| Opaque(source.get()), |a, b| a.0 % 2 == b.0 % 2);
+    assert_eq!(by_mod.revision(), 1);
+    source.set(3);
+    Tracked::touch(&source);
+    let m2 = by_mod.get_with_eq(|| Opaque(source.get()), |a, b| a.0 % 2 == b.0 % 2);
+    assert!(Rc::ptr_eq(&m1, &m2));
+    assert_eq!(by_mod.revision(), 1);
+    assert_eq!(by_mod.cutoffs(), 1);
+
+    let mk = by_mod.get_or_compute_with_eq("k", || Opaque(5), |a, b| a.0 % 2 == b.0 % 2);
+    assert!(Rc::ptr_eq(&m1, &mk));
+    assert_eq!(
+        by_mod.revision(),
+        2,
+        "key switch advances revision even when Rc is reused"
+    );
+}
+
+#[test]
+fn adhoc_key_switch_equal_value_never_pins_old_key_observer_stale() {
+    let mut left = Tracked::new(2u32);
+    let other = Tracked::new(4u32);
+    let cache = Selector::<bool>::new();
+
+    let (first, old_key_reads) = tracked_reads(|| cache.get_or_compute_eq("k1", || *left % 2 == 0));
+    assert!(*first);
+    assert_eq!(cache.revision(), 1);
+
+    // Switching key to "k2" returns equal `true` and reuses `Rc<bool>`, yet MUST bump revision so
+    // `old_key_reads` (recorded under "k1") is not fooled by "k2"'s unrelated dependency set.
+    let switched = cache.get_or_compute_eq("k2", || *other % 2 == 0);
+    assert!(Rc::ptr_eq(&first, &switched));
+    assert_eq!(cache.revision(), 2);
+    assert_eq!(
+        cache.cutoffs(),
+        0,
+        "key switch does not count as revision cutoff"
+    );
+    assert!(
+        old_key_reads.changed(),
+        "observer recorded under k1 must invalidate on switch to k2"
+    );
+
+    *left = 3;
+    assert!(old_key_reads.changed());
+}
+
+#[test]
+fn adhoc_pre_revalidated_equal_output_cuts_off_outer_observer() {
+    let mut input = Tracked::new(2u32);
+    let parity = Selector::<bool>::new();
+
+    let (first, outer) = tracked_reads(|| parity.get_eq(|| *input % 2 == 0));
+    assert!(*first);
+    assert_eq!(parity.revision(), 1);
+
+    // Mutate to another even number and revalidate ahead of observer: revision stays 1 -> cutoff!
+    *input = 4;
+    let revalidated = parity.get_eq(|| *input % 2 == 0);
+    assert!(Rc::ptr_eq(&first, &revalidated));
+    assert_eq!(parity.revision(), 1);
+    assert_eq!(parity.cutoffs(), 1);
+    assert!(
+        !outer.changed(),
+        "pre-revalidated equal ad-hoc output cuts off outer scope"
+    );
+
+    // Mutate without revalidating ahead of observer: conservatively dirty!
+    *input = 6;
+    assert!(
+        outer.changed(),
+        "un-revalidated ad-hoc selector must report conservatively dirty"
+    );
+
+    // Upstream owned selector equal cutoff also avoids recomputing downstream ad-hoc selector.
+    let raw = Rc::new(Tracked::new(Cell::new(10u32)));
+    let r = Rc::clone(&raw);
+    let bucket = Selector::computed(move || r.get() / 10);
+    let formatted = Selector::<String>::new();
+    let (_, reads) = tracked_reads(|| formatted.get(|| format!("b={}", *bucket.read())));
+    assert_eq!(formatted.evaluations(), 1);
+    raw.set(19);
+    Tracked::touch(&raw);
+    assert!(
+        !reads.changed(),
+        "upstream computed cutoff keeps downstream ad-hoc selector clean"
+    );
+    assert_eq!(formatted.evaluations(), 1);
+}
+
+#[test]
+fn computed_eq_panic_restores_state_before_dropping_candidate() {
+    struct PanicOnEq {
+        val: u32,
+        panic_eq: bool,
+        on_drop: Option<Box<dyn FnOnce()>>,
+    }
+    impl PartialEq for PanicOnEq {
+        fn eq(&self, other: &Self) -> bool {
+            if self.panic_eq || other.panic_eq {
+                panic!("eq boom");
+            }
+            self.val == other.val
+        }
+    }
+    impl Drop for PanicOnEq {
+        fn drop(&mut self) {
+            if let Some(f) = self.on_drop.take() {
+                f();
+            }
+        }
+    }
+
+    let step = Rc::new(Tracked::new(Cell::new(0u32)));
+    let holder: Rc<RefCell<Option<Selector<PanicOnEq>>>> = Rc::new(RefCell::new(None));
+    let drop_saw_old = Rc::new(Cell::new(false));
+
+    let s = Rc::clone(&step);
+    let h = Rc::clone(&holder);
+    let flag = Rc::clone(&drop_saw_old);
+    let sel = Selector::computed(move || {
+        if s.get() == 0 {
+            PanicOnEq {
+                val: 7,
+                panic_eq: false,
+                on_drop: None,
+            }
+        } else {
+            let h = Rc::clone(&h);
+            let flag = Rc::clone(&flag);
+            PanicOnEq {
+                val: 7,
+                panic_eq: true,
+                on_drop: Some(Box::new(move || {
+                    let borrowed = h.borrow();
+                    let s = borrowed.as_ref().expect("selector stored");
+                    let prev = s.peek().expect("old entry restored before candidate drop");
+                    assert_eq!(prev.val, 7);
+                    flag.set(true);
+                })),
+            }
+        }
+    });
+    *holder.borrow_mut() = Some(sel.clone());
+
+    let initial = sel.read();
+    assert_eq!(initial.val, 7);
+    step.set(1);
+    Tracked::touch(&step);
+    assert!(catch_unwind(AssertUnwindSafe(|| sel.read())).is_err());
+    assert!(
+        drop_saw_old.get(),
+        "candidate Drop saw restored state with no cycle double-panic"
+    );
+    assert_eq!(sel.peek().expect("old entry still intact").val, 7);
+    *holder.borrow_mut() = None;
+}
+
+#[test]
+fn dead_tracked_token_does_not_stamp_verified_epoch() {
+    let cell = Tracked::new(1u32);
+    let dead_tok = Tracked::token(&cell);
+    drop(cell);
+
+    let counter = Rc::new(Cell::new(0u32));
+    let c = Rc::clone(&counter);
+    let child = Selector::computed(move || {
+        dead_tok.record();
+        let next = c.get() + 1;
+        c.set(next);
+        next
+    });
+    let ch = child.clone();
+    let parent = Selector::computed(move || *ch.read() * 10);
+
+    // Without mutating any other Tracked cell between reads, a selector observing an already-dead
+    // token (and any parent observing it) must not freeze on the same mutation epoch.
+    assert_eq!(*child.read(), 1);
+    assert_eq!(*child.read(), 2);
+    assert_eq!(child.evaluations(), 2);
+    assert_eq!(*parent.read(), 30);
+    // Re-reading `parent` pulls `child` during validation (4) and again during recompute (5).
+    assert_eq!(*parent.read(), 50);
+    assert_eq!(child.evaluations(), 5);
+}
+
+#[test]
+fn mode_mismatch_panics_cleanly() {
+    let adhoc = Selector::<u32>::new();
+    assert!(catch_unwind(AssertUnwindSafe(|| adhoc.read())).is_err());
+    assert!(catch_unwind(AssertUnwindSafe(|| adhoc.revalidate())).is_err());
+    let _ = adhoc.get(|| 1);
+    assert!(catch_unwind(AssertUnwindSafe(|| adhoc.read())).is_err());
+    assert!(catch_unwind(AssertUnwindSafe(|| adhoc.revalidate())).is_err());
+
+    let owned = Selector::computed(|| 1u32);
+    assert!(catch_unwind(AssertUnwindSafe(|| owned.get(|| 2))).is_err());
+    assert!(catch_unwind(AssertUnwindSafe(|| owned.get_or_compute("k", || 2))).is_err());
 }

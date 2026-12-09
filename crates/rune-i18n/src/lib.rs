@@ -12,7 +12,7 @@
 //!   `const` and a typo fails the build.
 //! - **[`I18n`]** holds the current locale in an atomic with automatic [`rune_core::Tracked`]
 //!   invalidation: [`I18n::text`] reads a slice of the locale's blob (recording a reactive read
-//!   inside `region`, `Derived`, or `tracked_reads` scopes) and falls back to the first (source)
+//!   inside `region`, `Selector`, or `tracked_reads` scopes) and falls back to the first (source)
 //!   locale; [`I18n::set_locale`] switches every later lookup and invalidates dependent scopes.
 //! - **Templates** use `{{name}}` placeholders ([`render`], [`parts`]); plurals pick the key for the
 //!   CLDR category of an unsigned (`u64`), signed (`i64`), or [`Decimal`] count (`base.one`,

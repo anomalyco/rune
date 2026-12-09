@@ -2,7 +2,7 @@ use std::cell::Cell;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::rc::Rc;
 
-use crate::{Derived, Tracked, el, region, region_with, tracked_reads};
+use crate::{Selector, Tracked, el, region, region_with, tracked_reads};
 use super::*;
 
 pub(super) fn scope(cache: MemoCache) -> Guard {
@@ -12,7 +12,7 @@ pub(super) fn scope(cache: MemoCache) -> Guard {
 
 #[test]
 fn derived_cold_warm_key_and_selective_invalidation_outside_view() {
-    let cache = Derived::new();
+    let cache = Selector::new();
     let mut used = Tracked::new(3);
     let mut unused = Tracked::new(10);
     let calls = Cell::new(0);
@@ -32,8 +32,8 @@ fn derived_cold_warm_key_and_selective_invalidation_outside_view() {
 
 #[test]
 fn derived_nested_cold_and_warm_reads_reach_region_with() {
-    let inner = Derived::new();
-    let outer = Derived::new();
+    let inner = Selector::new();
+    let outer = Selector::new();
     let mut input = Tracked::new(3);
     let mut cache = MemoCache::default();
     for (key, expected_builds) in [(0, 1), (1, 2), (1, 2)] {
@@ -57,8 +57,8 @@ fn derived_nested_cold_and_warm_reads_reach_region_with() {
 
 #[test]
 fn derived_inner_warm_hit_reaches_new_outer_recording() {
-    let inner = Derived::new();
-    let outer = Derived::new();
+    let inner = Selector::new();
+    let outer = Selector::new();
     let mut input = Tracked::new(1);
     inner.get(|| *input);
     assert_eq!(*outer.get(|| *inner.get(|| panic!("inner warm")) + 1), 2);
@@ -68,7 +68,7 @@ fn derived_inner_warm_hit_reaches_new_outer_recording() {
 
 #[test]
 fn derived_panics_restore_enclosing_recorder_and_keep_old_entry() {
-    let cache = Derived::new();
+    let cache = Selector::new();
     let mut input = Tracked::new(1);
     let mut after = Tracked::new(2);
     let mut failed = Tracked::new(3);
@@ -92,8 +92,8 @@ fn derived_panics_restore_enclosing_recorder_and_keep_old_entry() {
 
 #[test]
 fn derived_empty_caches_are_independent_and_dependencies_are_replaced() {
-    let a = Derived::default();
-    let b = Derived::default();
+    let a = Selector::default();
+    let b = Selector::default();
     let mut left = Tracked::new(1);
     let mut right = Tracked::new(2);
     let choose_left = Tracked::new(Cell::new(true));
@@ -112,7 +112,7 @@ fn derived_empty_caches_are_independent_and_dependencies_are_replaced() {
 
 #[test]
 fn derived_replays_into_plain_region_after_poll_warmup() {
-    let derived = Derived::new();
+    let derived = Selector::new();
     let mut input = Tracked::new(12);
     derived.get(|| *input);
     let guard = scope(MemoCache::default());
@@ -126,8 +126,8 @@ fn derived_replays_into_plain_region_after_poll_warmup() {
 
 #[test]
 fn derived_direct_and_mutual_reentry_unwind_and_restore_recording() {
-    let a = Derived::<u32>::new();
-    let b = Derived::<u32>::new();
+    let a = Selector::<u32>::new();
+    let b = Selector::<u32>::new();
     let mut input = Tracked::new(4);
     let (_, reads) = tracked_reads(|| {
         let panic = catch_unwind(AssertUnwindSafe(|| a.get(|| *a.get(|| 0))));
@@ -154,7 +154,7 @@ fn derived_replacement_drops_old_value_after_releasing_borrow() {
             if let Some(f) = self.0.take() { f(); }
         }
     }
-    let cache = Rc::new(Derived::new());
+    let cache = Rc::new(Selector::new());
     let weak = Rc::downgrade(&cache);
     let dropped = Rc::new(Cell::new(false));
     let flag = dropped.clone();
@@ -168,7 +168,7 @@ fn derived_replacement_drops_old_value_after_releasing_borrow() {
 }
 #[test]
 fn derived_get_eq_inside_region_reuses_rc_and_never_pins_stale() {
-    let parity = Derived::new();
+    let parity = Selector::new();
     let mut input = Tracked::new(2u32);
     let mut cache = MemoCache::default();
     let mut first_rc: Option<Rc<bool>> = None;
@@ -182,8 +182,8 @@ fn derived_get_eq_inside_region_reuses_rc_and_never_pins_stale() {
     cache = guard.finish().0;
     assert_eq!(cache.builds, 1);
 
-    // Same parity: outer region still rebuilds because upstream reads are forwarded soundly,
-    // while `Derived::get_eq` reuses the original `Rc<bool>` allocation.
+    // Same parity: outer region still rebuilds when `parity` was not revalidated ahead of the
+    // region (conservatively dirty), while `Selector::get_eq` reuses the original `Rc<bool>`.
     *input = 4;
     let mut reused = false;
     let guard = scope(cache);

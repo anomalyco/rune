@@ -1,4 +1,4 @@
-use crate::{Cx, Derived, Env, GrowthSpec, Runtime, ScrollSpec, Tracked, col, el, region, region_with};
+use crate::{Cx, Env, GrowthSpec, Runtime, ScrollSpec, Selector, Tracked, col, el, region, region_with};
 use super::*;
 use super::derived_tests::scope;
 
@@ -63,7 +63,7 @@ struct State {
     value: Tracked<f32>,
     other: Tracked<u32>,
     late: Tracked<f32>,
-    derived: Derived<f32>,
+    derived: Selector<f32>,
     builds: std::cell::Cell<usize>,
 }
 

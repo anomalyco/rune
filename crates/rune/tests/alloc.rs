@@ -527,21 +527,46 @@ fn image_cache_rgba_into_wakes_runtime_and_downscales_with_mips() {
 }
 
 #[test]
-fn derived_warm_hits_allocate_nothing() {
+fn selector_warm_hits_allocate_nothing() {
     let input = rune::Tracked::new(7u64);
-    let cache = rune::Derived::new();
+    let mut unrelated = rune::Tracked::new(0u64);
+    // Prime the TLS version-table page for `unrelated` so its first write is not counted below.
+    *unrelated = 1;
+    let cache = rune::Selector::new();
     let first = cache.get(|| *input * 2);
     let before = allocs();
     for _ in 0..1_000 {
         let hit = cache.get(|| panic!("warm hit recomputed"));
         assert!(std::rc::Rc::ptr_eq(&first, &hit));
     }
-    assert_eq!(allocs() - before, 0, "cache hit outside a recording scope");
+    assert_eq!(allocs() - before, 0, "same-epoch ad-hoc selector hit outside a recording scope");
+
+    // Unrelated writes bump mutation epoch: inline validation allocates 0 (not even ACTIVE_STACK).
+    let before = allocs();
+    for i in 2..=101 {
+        *unrelated = i;
+        let hit = cache.get(|| panic!("unrelated write recomputed"));
+        assert!(std::rc::Rc::ptr_eq(&first, &hit));
+    }
+    assert_eq!(allocs() - before, 0, "new-epoch ad-hoc selector hit allocates nothing");
+
+    // Ad-hoc selector reading an upstream owned Selector allocates 0 even across epoch bumps.
+    let src = std::rc::Rc::new(rune::Tracked::new(std::cell::Cell::new(10u64)));
+    let s = std::rc::Rc::clone(&src);
+    let owned = rune::Selector::computed(move || s.get() / 2);
+    let chained = rune::Selector::new();
+    let c0 = chained.get(|| *owned.read() + 1);
+    let before = allocs();
+    for i in 102..=201 {
+        *unrelated = i;
+        let hit = chained.get(|| panic!("chained warm hit recomputed"));
+        assert!(std::rc::Rc::ptr_eq(&c0, &hit));
+    }
+    assert_eq!(allocs() - before, 0, "chained ad-hoc -> computed hit allocates nothing");
 
     rune::tracked_reads(|| {
-        // Reserve the enclosing recorder's storage with real reads, then count only hits.
-        // Replaying has the same recorder cost as reading Tracked directly.
-        let _ = *input;
+        // Warm enclosing recorder's selector dep storage once, then count only warm hits.
+        let _ = cache.get(|| panic!("warm hit priming recorder"));
         let before = allocs();
         let hit = cache.get(|| panic!("warm hit in a parent recorder"));
         assert!(std::rc::Rc::ptr_eq(&first, &hit));
@@ -549,6 +574,310 @@ fn derived_warm_hits_allocate_nothing() {
     });
 }
 
+#[test]
+fn memo_with_selector_deps_cache_hits_allocate_nothing() {
+    struct State {
+        src: std::rc::Rc<rune::Tracked<std::cell::Cell<u32>>>,
+        unrelated: rune::Tracked<u32>,
+        sel: rune::Selector<u32>,
+        many_triggers: Vec<std::rc::Rc<rune::Tracked<std::cell::Cell<u32>>>>,
+        many_sels: Vec<rune::Selector<u32>>,
+        inner_builds: Cell<usize>,
+        memo_allocs: Cell<usize>,
+    }
+
+    fn view(s: &State, _: &mut Cx<State>) -> El {
+        // Measure `rune::memo` directly (excluding unrelated Runtime::frame commit bookkeeping).
+        // Empty `String::new()` allocates 0 bytes on call; inner `region` sits beneath an unkeyed
+        // wrapper so `memo` does not emit a replaced-key debug warning.
+        let before = allocs();
+        let out = rune::memo(String::new(), 0u64, || {
+            rune::el().child(rune::region("inner", || {
+                s.inner_builds.set(s.inner_builds.get() + 1);
+                let mut total = *s.sel.read();
+                for extra in &s.many_sels {
+                    total += *extra.read();
+                }
+                rune::el().size(total as f32, 16.0)
+            }))
+        });
+        s.memo_allocs.set(s.memo_allocs.get() + (allocs() - before));
+        out
+    }
+
+    // 1. Single selector (<= INLINE_DEP_CAP = 8): 0 heap allocs on same-epoch, unrelated-epoch,
+    //    AND equal-cutoff pull validation.
+    let src = std::rc::Rc::new(rune::Tracked::new(std::cell::Cell::new(10u32)));
+    let sr = std::rc::Rc::clone(&src);
+    let sel = rune::Selector::computed(move || sr.get() / 2);
+    let mut unrelated = rune::Tracked::new(0u32);
+    *unrelated = 1;
+    let state = State {
+        src: std::rc::Rc::clone(&src),
+        unrelated,
+        sel,
+        many_triggers: Vec::new(),
+        many_sels: Vec::new(),
+        inner_builds: Cell::new(0),
+        memo_allocs: Cell::new(0),
+    };
+    let mut rt = Runtime::new(state, view, (200.0, 200.0), Env::default());
+    rt.frame(0.0);
+    // Prime first hit so one-time `nested_scratch` growth and `RUNE_REGION_MISS` env probe settle.
+    rt.invalidate();
+    rt.frame(0.0);
+    assert_eq!(rt.state.inner_builds.get(), 1);
+
+    // Same-epoch hits: 0 allocations inside `rune::memo`.
+    rt.state.memo_allocs.set(0);
+    for _ in 0..20 {
+        rt.invalidate();
+        rt.frame(0.0);
+    }
+    assert_eq!(rt.state.memo_allocs.get(), 0, "same-epoch memo+selector hits must allocate 0");
+    assert_eq!(rt.state.inner_builds.get(), 1);
+
+    // Unrelated Tracked writes (new epoch every frame): inline validation allocates 0.
+    rt.state.memo_allocs.set(0);
+    for i in 2..=21 {
+        rt.update(|s, _| *s.unrelated = i);
+        rt.frame(0.0);
+    }
+    assert_eq!(rt.state.memo_allocs.get(), 0, "unrelated-write memo+selector hits must allocate 0");
+    assert_eq!(rt.state.inner_builds.get(), 1);
+
+    // Measure standalone selector recompute allocations once so we can verify memo's DepScratch
+    // adds literally 0 heap allocations on top of the selector's own recompute.
+    let one_sel_rt = {
+        let t = std::rc::Rc::new(rune::Tracked::new(std::cell::Cell::new(0u32)));
+        let tc = std::rc::Rc::clone(&t);
+        let s = rune::Selector::computed(move || tc.get() / 2);
+        let _ = s.read();
+        t.set(1);
+        rune::Tracked::touch(&t);
+        let _ = s.revalidate();
+        (t, s)
+    };
+    let b_reval = allocs();
+    one_sel_rt.0.set(0);
+    rune::Tracked::touch(&one_sel_rt.0);
+    assert!(!one_sel_rt.1.revalidate());
+    let single_recompute_allocs = allocs() - b_reval;
+
+    // Equal-cutoff pull validation (<= 8 deps, inline stack buffer): 0 extra heap allocations.
+    rt.state.memo_allocs.set(0);
+    for i in 0..20 {
+        rt.update(|s, _| {
+            s.src.set(10 + (i % 2)); // 10/2 == 11/2 == 5 (early cutoff)
+            rune::Tracked::touch(&s.src);
+        });
+        rt.frame(0.0);
+    }
+    assert_eq!(rt.state.inner_builds.get(), 1, "equal cutoff skips nested region rebuild");
+    assert_eq!(
+        rt.state.memo_allocs.get(),
+        single_recompute_allocs * 20,
+        "inline DepScratch must add 0 heap allocations on top of selector recompute"
+    );
+
+    // Unequal output DOES invalidate enclosing memo and rebuilds inner region.
+    rt.update(|s, _| {
+        s.src.set(20); // 20/2 = 10 != 5
+        rune::Tracked::touch(&s.src);
+    });
+    rt.frame(0.0);
+    assert_eq!(rt.state.inner_builds.get(), 2, "unequal selector output must rebuild enclosing memo");
+
+    // 2. 13 selectors (> INLINE_DEP_CAP = 8): same-epoch and unrelated-write hits validate inline
+    //    with 0 allocations, and pooled overflow equal-cutoff reuses the pooled Vec with 0 growth.
+    let many_triggers: Vec<_> =
+        (0..12).map(|i| std::rc::Rc::new(rune::Tracked::new(std::cell::Cell::new(i * 2u32)))).collect();
+    let many_sels: Vec<_> = many_triggers
+        .iter()
+        .map(|t| {
+            let t = std::rc::Rc::clone(t);
+            rune::Selector::computed(move || t.get() / 2)
+        })
+        .collect();
+    let src2 = std::rc::Rc::new(rune::Tracked::new(std::cell::Cell::new(10u32)));
+    let sr2 = std::rc::Rc::clone(&src2);
+    let sel2 = rune::Selector::computed(move || sr2.get() / 2);
+    let mut unrelated2 = rune::Tracked::new(0u32);
+    *unrelated2 = 1;
+    let mut rt_many = Runtime::new(
+        State {
+            src: src2,
+            unrelated: unrelated2,
+            sel: sel2,
+            many_triggers,
+            many_sels,
+            inner_builds: Cell::new(0),
+            memo_allocs: Cell::new(0),
+        },
+        view,
+        (200.0, 200.0),
+        Env::default(),
+    );
+    rt_many.frame(0.0);
+    // Prime first hit on rt_many's fresh MemoCache so its `nested_scratch` settles once.
+    rt_many.invalidate();
+    rt_many.frame(0.0);
+    assert_eq!(rt_many.state.inner_builds.get(), 1);
+
+    rt_many.state.memo_allocs.set(0);
+    for i in 2..=21 {
+        rt_many.update(|s, _| *s.unrelated = i);
+        rt_many.frame(0.0);
+    }
+    assert_eq!(rt_many.state.memo_allocs.get(), 0, "13-selector unrelated-write hits must allocate 0");
+    assert_eq!(rt_many.state.inner_builds.get(), 1);
+
+    // Warm pooled 13-slot DepScratch once.
+    rt_many.update(|s, _| {
+        s.many_triggers[0].set(1);
+        rune::Tracked::touch(&s.many_triggers[0]);
+    });
+    rt_many.frame(0.0);
+    assert_eq!(rt_many.state.inner_builds.get(), 1);
+
+    rt_many.state.memo_allocs.set(0);
+    for i in 0..20 {
+        rt_many.update(|s, _| {
+            s.many_triggers[0].set(i % 2);
+            rune::Tracked::touch(&s.many_triggers[0]);
+        });
+        rt_many.frame(0.0);
+    }
+    assert_eq!(rt_many.state.inner_builds.get(), 1);
+    assert_eq!(
+        rt_many.state.memo_allocs.get(),
+        single_recompute_allocs * 20,
+        "pooled overflow DepScratch must add 0 heap allocations on top of selector recompute"
+    );
+}
+#[test]
+fn memo_selector_cutoff_guard_reentry_panic_and_adhoc_parity() {
+    use std::cell::RefCell;
+    use std::panic::{AssertUnwindSafe, catch_unwind};
+    use std::rc::Rc;
+
+    struct State {
+        _items: Rc<rune::Tracked<RefCell<Vec<u32>>>>,
+        idx: Rc<rune::Tracked<Cell<usize>>>,
+        item: rune::Selector<u32>,
+        valid: rune::Selector<bool>,
+        parity_in: rune::Tracked<u32>,
+        parity: rune::Selector<bool>,
+        reenter_tick: Rc<rune::Tracked<Cell<u32>>>,
+        reenter_sel: rune::Selector<u32>,
+        builds: Cell<usize>,
+    }
+
+    fn view(s: &State, _: &mut Cx<State>) -> El {
+        rune::memo("e2e-outer", 0u64, || {
+            rune::el().child(rune::region("e2e-inner", || {
+                s.builds.set(s.builds.get() + 1);
+                let v = if *s.valid.read() { *s.item.read() } else { 0 };
+                let even = *s.parity.get_eq(|| (*s.parity_in).is_multiple_of(2));
+                let r = *s.reenter_sel.read();
+                rune::el().size((v + r + u32::from(even)) as f32, 16.0)
+            }))
+        })
+    }
+
+    let items = Rc::new(rune::Tracked::new(RefCell::new(vec![42u32])));
+    let idx = Rc::new(rune::Tracked::new(Cell::new(0usize)));
+    let (it_item, idx_item) = (Rc::clone(&items), Rc::clone(&idx));
+    let item = rune::Selector::computed_named("e2e-item", move || it_item.borrow()[idx_item.get()]);
+    let (it_valid, idx_valid) = (Rc::clone(&items), Rc::clone(&idx));
+    let valid = rune::Selector::computed_named("e2e-valid", move || idx_valid.get() < it_valid.borrow().len());
+    assert!(item.id() < valid.id());
+
+    let reenter_tick = Rc::new(rune::Tracked::new(Cell::new(0u32)));
+    let rt_tick = Rc::clone(&reenter_tick);
+    let reenter_sel = rune::Selector::computed_named("e2e-reenter", move || {
+        let _ = rune::memo::layout("probe");
+        rt_tick.get() / 2
+    });
+
+    let mut rt = Runtime::new(
+        State {
+            _items: items,
+            idx,
+            item,
+            valid,
+            parity_in: rune::Tracked::new(2),
+            parity: rune::Selector::new(),
+            reenter_tick,
+            reenter_sel,
+            builds: Cell::new(0),
+        },
+        view,
+        (200.0, 200.0),
+        Env::default(),
+    );
+    rt.frame(0.0);
+    assert_eq!(rt.state.builds.get(), 1);
+    assert_eq!(rt.state.item.evaluations(), 1);
+
+    // Re-entrant `memo::layout` during equal-cutoff validation causes zero RefCell collision.
+    rt.update(|s, _| {
+        s.reenter_tick.set(1);
+        rune::Tracked::touch(&s.reenter_tick);
+    });
+    rt.frame(0.0);
+    assert_eq!(rt.state.builds.get(), 1);
+
+    // Pre-revalidated ad-hoc equal output cuts off the enclosing memo.
+    rt.update(|s, _| {
+        *s.parity_in = 4;
+        let _ = s.parity.get_eq(|| (*s.parity_in).is_multiple_of(2));
+    });
+    rt.frame(0.0);
+    assert_eq!(rt.state.builds.get(), 1);
+
+    // Un-revalidated ad-hoc input mutation conservatively rebuilds.
+    rt.update(|s, _| *s.parity_in = 6);
+    rt.frame(0.0);
+    assert_eq!(rt.state.builds.get(), 2);
+
+    // Moving index out of bounds validates `valid` before lower-id `item` (no OOB panic).
+    rt.update(|s, _| {
+        s.idx.set(1);
+        rune::Tracked::touch(&s.idx);
+    });
+    rt.frame(0.0);
+    assert_eq!(rt.state.builds.get(), 3);
+    assert_eq!(rt.state.item.evaluations(), 1);
+
+    // Panic inside selector during frame validation unwinds without poisoning SCOPES.
+    let boom = Rc::new(rune::Tracked::new(Cell::new(false)));
+    let b = Rc::clone(&boom);
+    let flaky = rune::Selector::computed_named("e2e-flaky", move || {
+        if b.get() { panic!("boom during memo validation"); }
+        7u32
+    });
+    let mut rt_flaky = Runtime::new(
+        (boom, flaky),
+        |st: &(Rc<rune::Tracked<Cell<bool>>>, rune::Selector<u32>), _| {
+            rune::memo("flaky-m", 0u64, || rune::el().child(rune::region("flaky-r", || rune::el().size(*st.1.read() as f32, 10.0))))
+        },
+        (100.0, 100.0),
+        Env::default(),
+    );
+    rt_flaky.frame(0.0);
+    rt_flaky.update(|st, _| {
+        st.0.set(true);
+        rune::Tracked::touch(&st.0);
+    });
+    assert!(catch_unwind(AssertUnwindSafe(|| rt_flaky.frame(0.0))).is_err());
+    rt_flaky.update(|st, _| {
+        st.0.set(false);
+        rune::Tracked::touch(&st.0);
+    });
+    rt_flaky.frame(0.0);
+    assert_eq!(*rt_flaky.state.1.peek().expect("recovered"), 7);
+}
 #[test]
 fn marquee_steady_frames_allocate_nothing() {
     use rune::{Color, Easing, LoopSpec, el, row};
