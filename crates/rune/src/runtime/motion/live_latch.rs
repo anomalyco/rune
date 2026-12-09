@@ -289,6 +289,7 @@ impl timer_wake::FrameState {
         nodes: &mut [Node],
         present_len: usize,
         live: &[usize],
+        frozen_texts: &crate::runtime::selectable::freeze::FrozenMap,
         scene: &mut Scene,
         text: &mut TextSystem,
         taffy: &mut LayoutEngine,
@@ -329,9 +330,15 @@ impl timer_wake::FrameState {
             };
             {
                 let node = &mut nodes[i];
-                if let Some(tn) = node.text_node.as_deref_mut()
+                let live_dirty = node.text_node.as_deref().is_some_and(|tn| {
+                    tn.spec.cold.live.as_ref().is_some_and(|live| {
+                        live.is_dirty(node.cold.get().and_then(|c| c.rare.get()).and_then(|r| r.live_text_seen))
+                    })
+                });
+                if live_dirty
+                    && !crate::runtime::selectable::freeze::suppress_frozen_live_node(frozen_texts, node)
+                    && let Some(tn) = node.text_node.as_deref_mut()
                     && let Some(live) = tn.spec.cold.live.clone()
-                    && live.is_dirty(node.cold.get().and_then(|c| c.rare.get()).and_then(|r| r.live_text_seen))
                 {
                     let spec = &mut tn.spec;
                     let cold = &mut *node.cold;
@@ -776,7 +783,7 @@ impl RuntimeCore {
     pub(in crate::runtime) fn latch_live(&mut self, pending: bool) -> bool {
         let lists = self.node_lists();
         let present_len = self.commit.memo.present_len.min(self.tree.nodes.len());
-        self.frame.latch_live(&mut self.tree.nodes, present_len, &lists.live, &mut self.scene, &mut self.text, &mut self.commit.layout, self.env.scale, self.clock, pending)
+        self.frame.latch_live(&mut self.tree.nodes, present_len, &lists.live, &self.edit.selectable.frozen_texts, &mut self.scene, &mut self.text, &mut self.commit.layout, self.env.scale, self.clock, pending)
     }
 }
 

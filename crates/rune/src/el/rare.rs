@@ -202,6 +202,10 @@ pub(crate) struct ElCold {
     /// trailing spaces or tabs on Windows, `Some(true)` restores the platform rule under an
     /// ancestor's `false`; `None` inherits.
     pub(crate) trailing_space_on_double_click: Option<bool>,
+    /// `El::freeze_while_selected`: `Some(true)` pins selectable read-only text in this subtree
+    /// to a snapshot while armed, dragging, or holding a non-empty selection; `Some(false)` opts
+    /// a descendant back out; `None` inherits.
+    pub(crate) freeze_while_selected: Option<bool>,
     #[cfg(debug_assertions)]
     pub(crate) scroll_source: Option<&'static std::panic::Location<'static>>,
     #[cfg(debug_assertions)]
@@ -291,6 +295,7 @@ impl Empty for ElCold {
         data: Vec::new(),
         selection_enabled: None,
         trailing_space_on_double_click: None,
+        freeze_while_selected: None,
         #[cfg(debug_assertions)]
         scroll_source: None,
         #[cfg(debug_assertions)]

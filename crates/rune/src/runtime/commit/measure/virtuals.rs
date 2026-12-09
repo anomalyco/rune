@@ -87,12 +87,12 @@ impl Measurement<'_> {
     /// `bounds_xy` is the most `el` can be `(wide, tall)` before layout; `scroll`
     /// is the scroll viewport `el` is the content of.
     #[allow(clippy::too_many_arguments)]
-    pub(in crate::runtime::commit) fn window_tree(&mut self, el: &mut El, parent: &str, index: usize, scroll: Option<ScrollCtx<'_>>, tx: &Tx, force_all: bool, bounds_xy: (f32, f32), inert: bool, disabled: bool, selection_off: bool, group: Option<&str>, parent_sx: bool, keep_windows: bool, in_region: bool) {
-        self.window_tree_inner(el, parent, index, scroll, tx, force_all, bounds_xy, inert, disabled, selection_off, group, parent_sx, keep_windows, in_region, crate::el::Flow::Ltr);
+    pub(in crate::runtime::commit) fn window_tree(&mut self, el: &mut El, parent: &str, index: usize, scroll: Option<ScrollCtx<'_>>, tx: &Tx, force_all: bool, bounds_xy: (f32, f32), inert: bool, disabled: bool, selection_off: bool, freeze_while_selected: bool, in_secure: bool, group: Option<&str>, parent_sx: bool, keep_windows: bool, in_region: bool) {
+        self.window_tree_inner(el, parent, index, scroll, tx, force_all, bounds_xy, inert, disabled, selection_off, freeze_while_selected, in_secure, group, parent_sx, keep_windows, in_region, crate::el::Flow::Ltr);
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn window_tree_inner(&mut self, el: &mut El, parent: &str, index: usize, scroll: Option<ScrollCtx<'_>>, tx: &Tx, force_all: bool, bounds_xy: (f32, f32), inert: bool, disabled: bool, selection_off: bool, group: Option<&str>, parent_sx: bool, keep_windows: bool, in_region: bool, parent_flow: crate::el::Flow) {
+    fn window_tree_inner(&mut self, el: &mut El, parent: &str, index: usize, scroll: Option<ScrollCtx<'_>>, tx: &Tx, force_all: bool, bounds_xy: (f32, f32), inert: bool, disabled: bool, selection_off: bool, freeze_while_selected: bool, in_secure: bool, group: Option<&str>, parent_sx: bool, keep_windows: bool, in_region: bool, parent_flow: crate::el::Flow) {
         if !el.flags.has(ElFlags::HAS_VIRTUAL) {
             return;
         }
@@ -119,6 +119,8 @@ impl Measurement<'_> {
         // to it as `inert` for focus: `collect_virtual_inputs` must clear the request it holds.
         let disabled = disabled || el.cold.focus.disabled;
         let selection_off = crate::el::selection_off(el.cold.selection_enabled, selection_off);
+        let in_secure = in_secure || el.cold.a11y.secure;
+        let freeze_while_selected = !in_secure && crate::el::freeze_selected(el.cold.freeze_while_selected, freeze_while_selected);
         let bound_w = crate::el::virtual_list::width_bound(&el.style, bounds_xy.0);
         let bound = crate::el::virtual_list::height_bound(&el.style, bounds_xy.1);
         let is_virtual = el.cold.virtual_estimate.is_some();
@@ -151,7 +153,7 @@ impl Measurement<'_> {
                 el.style.set_pad_top(w.pad_start);
                 el.style.set_pad_bottom(w.pad_end);
             }
-            self.populate_virtual_children(el, &path, source, inert, disabled, selection_off, group);
+            self.populate_virtual_children(el, &path, source, inert, disabled, selection_off, freeze_while_selected, in_secure, group);
             if let Some(id) = record_list_id {
                 el.cold_mut().virtual_flat = crate::el::VirtualFlat::Record(id);
             }
@@ -195,7 +197,7 @@ impl Measurement<'_> {
                 ..sc
             });
             let cb = (bounds_x.of(child), bounds.of(child));
-            self.window_tree_inner(child, &path, i, child_scroll, tx, force_all, cb, inert, disabled, selection_off, child_group, child_sx, keep_windows, in_region, flow);
+            self.window_tree_inner(child, &path, i, child_scroll, tx, force_all, cb, inert, disabled, selection_off, freeze_while_selected, in_secure, child_group, child_sx, keep_windows, in_region, flow);
         }
     }
 
@@ -584,6 +586,7 @@ impl Measurement<'_> {
         true
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(in crate::runtime) fn populate_virtual_children(
         &mut self,
         el: &mut El,
@@ -592,12 +595,15 @@ impl Measurement<'_> {
         inert: bool,
         disabled: bool,
         selection_off: bool,
+        freeze_while_selected: bool,
+        in_secure: bool,
         group: Option<&str>,
     ) {
         let state = self.app.states_ref();
+        let frozen_texts = self.frozen_texts;
         let v = self.virtuals.get_mut(path).unwrap();
         let list_group = if el.flags.has(ElFlags::SELECTION_GROUP) { Some(path.to_owned()) } else { group.map(str::to_owned) };
-        v.selection.scope = selectable::virtual_selection::Scope { group_path: list_group.clone(), inert, selection_off };
+        v.selection.scope = selectable::virtual_selection::Scope { group_path: list_group.clone(), inert, selection_off, freeze_while_selected, in_secure };
         // Refill the kept rows' texts in place, so the vectors' allocations carry over and a
         // builder that panics partway leaves what it already collected.
         v.selection.pins.clear_texts();
@@ -649,17 +655,25 @@ impl Measurement<'_> {
                     let row = build(i);
                     collect_virtual_inputs(&row, path, i, inert || disabled, self.virtual_inputs);
                     if pinned.contains(&i) {
+                        let before = v.selection.pins.texts().len();
                         selectable::virtual_selection::collect_row_into_pins(
                             &mut v.selection.pins, &row, path, &v.keys[i], i, list_group.as_deref(), inert, selection_off,
                         );
+                        if let Some(fm) = frozen_texts && let Some((texts, _)) = v.selection.pins.text_buffers() {
+                            selectable::freeze::apply_frozen_offscreen(&row, path, &v.keys[i], freeze_while_selected, in_secure, fm, &mut texts[before..]);
+                        }
                     }
                 }
                 for i in pinned {
                     if Some(i) == focused { continue; }
                     let row = build(i);
+                    let before = v.selection.pins.texts().len();
                     selectable::virtual_selection::collect_row_into_pins(
                         &mut v.selection.pins, &row, path, &v.keys[i], i, list_group.as_deref(), inert, selection_off,
                     );
+                    if let Some(fm) = frozen_texts && let Some((texts, _)) = v.selection.pins.text_buffers() {
+                        selectable::freeze::apply_frozen_offscreen(&row, path, &v.keys[i], freeze_while_selected, in_secure, fm, &mut texts[before..]);
+                    }
                 }
                 el.children = v.mounted_indices().zip(quiet).map(|(i, quiet)| {
                     let mut row = build(i);
@@ -708,9 +722,13 @@ impl Measurement<'_> {
                 if !v.is_mounted(i) {
                     collect_virtual_inputs(&child, path, i, inert || disabled, self.virtual_inputs);
                     if pinned.contains(&i) {
+                        let before = v.selection.pins.texts().len();
                         selectable::virtual_selection::collect_row_into_pins(
                             &mut v.selection.pins, &child, path, &v.keys[i], i, list_group.as_deref(), inert, selection_off,
                         );
+                        if let Some(fm) = frozen_texts && let Some((texts, _)) = v.selection.pins.text_buffers() {
+                            selectable::freeze::apply_frozen_offscreen(&child, path, &v.keys[i], freeze_while_selected, in_secure, fm, &mut texts[before..]);
+                        }
                     }
                     v.selection.stored.insert(i, child);
                     return None;

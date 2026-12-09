@@ -488,6 +488,7 @@ impl RuntimeCore {
                 let node = &self.tree.nodes[i];
                 if let Some(lt) = node.text().and_then(|t| t.cold.live.as_ref())
                     && lt.is_dirty(node.cold.get().and_then(|c| c.live_text_seen))
+                    && !crate::runtime::selectable::freeze::has_frozen_live_node(&self.edit.selectable.frozen_texts, node)
                 {
                     return Err("a live value");
                 }

@@ -204,13 +204,8 @@ fn prepare_text(
             t.conceal();
         }
     }
-    if let Some(pt) = text.as_deref().and_then(TextSpec::positioned) {
-        let secure_measure = text.as_ref().is_some_and(|t| t.redacted);
-        let vb = pt.view_box_size().map_or(0u64, |[w, h]| {
-            u64::from(w.to_bits()).wrapping_mul(0x517c_c1b7_2722_0a95) ^ u64::from(h.to_bits()).rotate_left(17)
-        });
-        let key = pt.id().wrapping_mul(0x9e37_79b9_7f4a_7c15) ^ vb ^ 0x706f_7369_7469_6f6e;
-        return (Some(if secure_measure { 0 } else { key }), secure_measure);
+    if text.as_deref().and_then(TextSpec::positioned).is_some() {
+        return text_measure_key(text.as_deref(), input, scale);
     }
     if input.is_none()
         && text.as_ref().is_some_and(|t| !t.cold.isolates.is_empty() || !t.cold.pills.is_empty())
@@ -229,7 +224,23 @@ fn prepare_text(
     {
         t.key_shape_with(input, scale);
     }
-    let measure = text.as_ref().map(|t| t.shape().map_or(0, |s| s.1) ^ u64::from(t.wrap) ^ (u64::from(t.truncate || t.truncate_fade) << 1)
+    text_measure_key(text.as_deref(), input, scale)
+}
+
+fn text_measure_key(
+    text: Option<&TextSpec>,
+    input: Option<&InputSpec>,
+    scale: f32,
+) -> (Option<u64>, bool) {
+    if let Some(pt) = text.and_then(TextSpec::positioned) {
+        let secure_measure = text.is_some_and(|t| t.redacted);
+        let vb = pt.view_box_size().map_or(0u64, |[w, h]| {
+            u64::from(w.to_bits()).wrapping_mul(0x517c_c1b7_2722_0a95) ^ u64::from(h.to_bits()).rotate_left(17)
+        });
+        let key = pt.id().wrapping_mul(0x9e37_79b9_7f4a_7c15) ^ vb ^ 0x706f_7369_7469_6f6e;
+        return (Some(if secure_measure { 0 } else { key }), secure_measure);
+    }
+    let measure = text.map(|t| t.shape().map_or(0, |s| s.1) ^ u64::from(t.wrap) ^ (u64::from(t.truncate || t.truncate_fade) << 1)
         ^ ((t.max_lines as u64) << 2)
         ^ (u64::from(input.is_some_and(|i| i.edit.is_revealed()) || t.cold.secure_revealed) << 3)
         ^ (u64::from(t.wrap_anywhere()) << 4) ^ (u64::from(t.greedy()) << 5) ^ (u64::from(t.by_line) << 6)
@@ -243,7 +254,7 @@ fn prepare_text(
         ^ crate::text::mix_line_layouts(0, &t.cold.line_layouts)
         ^ super::text_layout::placeholder_measure_key(input, t, scale).rotate_left(29));
     // Secure leaves remeasure without retaining a content-derived dictionary oracle.
-    let secure_measure = text.as_ref().is_some_and(|t| t.redacted);
+    let secure_measure = text.is_some_and(|t| t.redacted);
     let measure = if secure_measure { Some(0) } else { measure };
     (measure, secure_measure)
 }
@@ -421,12 +432,45 @@ fn flatten_node<E: FlattenEl>(mut el: E, at: Place, t: &mut FlattenTarget<'_, '_
         el_ref.cold.selection_enabled,
         portal_meta.is_some_and(|m| m.owner_selection_off) || parent.is_some_and(|p| t.nodes[p].selection_off),
     );
+    let in_secure = el_ref.cold.a11y.secure
+        || portal_meta.is_some_and(|m| m.owner_in_secure)
+        || parent.is_some_and(|p| t.nodes[p].in_secure());
+    let freeze_while_selected = !in_secure
+        && crate::el::freeze_selected(
+            el_ref.cold.freeze_while_selected,
+            portal_meta.is_some_and(|m| m.owner_freeze_while_selected) || parent.is_some_and(|p| t.nodes[p].freeze_while_selected()),
+        );
     let mirror = dir_effect == crate::el::DirEffect::Mirror;
+    let frozen_before = t.memo_ctx.frozen_applied;
+    let mut frozen_live_state: Option<(Option<Box<types::LivePlaceholder>>, Option<u128>)> = None;
     let (mut s, mut input) = el.new_scratch();
     if let Some(sx) = parent_sx { apply_scroll_x_child(el.style_mut(&mut s), sx); }
     let (measure, secure_measure) = {
         let text = el.text_mut(&mut s);
-        if text.is_some() { prepare_text(text, input.as_deref(), scale, directed.then_some(flow)) } else { (None, false) }
+        if text.is_some() {
+            let mut m = prepare_text(text, input.as_deref(), scale, directed.then_some(flow));
+            if let Some(frozen_map) = t.memo_ctx.frozen_texts
+                && let Some(live_state) = crate::runtime::selectable::freeze::apply_frozen_in_flatten(
+                    frozen_map,
+                    path.as_str(),
+                    freeze_while_selected,
+                    in_secure,
+                    selection_off,
+                    inert,
+                    input.is_some(),
+                    t.memo_ctx.committing,
+                    scale,
+                    text,
+                )
+            {
+                t.memo_ctx.frozen_applied += 1;
+                frozen_live_state = Some(live_state);
+                m = text_measure_key(text.as_deref(), None, scale);
+            }
+            m
+        } else {
+            (None, false)
+        }
     };
     if t.memo_ctx.foreground.is_some() {
         let (text_m, vis_m) = el.text_and_vis_mut(&mut s);
@@ -597,6 +641,8 @@ fn flatten_node<E: FlattenEl>(mut el: E, at: Place, t: &mut FlattenTarget<'_, '_
     node_flags.set(types::NodeFlags::IN_FLOW, in_flow);
     node_flags.set(types::NodeFlags::REBUILT, true);
     node_flags.set(types::NodeFlags::REPAINTED, true);
+    node_flags.set(types::NodeFlags::FREEZE_WHILE_SELECTED, freeze_while_selected);
+    node_flags.set(types::NodeFlags::IN_SECURE, in_secure);
     t.nodes.push(Node {
         id, path, key,
         text_node: text.map(|spec| Box::new(types::NodeText::new(spec))),
@@ -606,6 +652,13 @@ fn flatten_node<E: FlattenEl>(mut el: E, at: Place, t: &mut FlattenTarget<'_, '_
         flags: node_flags, parent_idx: types::ParentIdx::from_option(parent), role_tag,
         vis_flags, inert, selection_off, flow,
     });
+    if let Some((live_placeholder, live_text_seen)) = frozen_live_state
+        && (live_placeholder.is_some() || live_text_seen.is_some())
+    {
+        let rare = t.nodes[me].cold_mut().rare_mut();
+        rare.live_placeholder = live_placeholder;
+        rare.live_text_seen = live_text_seen;
+    }
     if t.nodes[me].focus.caret_browsing
         && !t.nodes[me].focus.opt_out
         && !selection_off
@@ -637,7 +690,7 @@ fn flatten_node<E: FlattenEl>(mut el: E, at: Place, t: &mut FlattenTarget<'_, '_
     t.nodes[me].taffy = slot;
     let needs_row_check = record_list.is_some() || record_built.as_ref().is_some_and(|(_, expanded, ..)| *expanded);
     let rows_reusable = !needs_row_check || memo_reuse::nodes_reusable(&t.nodes[me..]);
-    if rows_reusable {
+    if rows_reusable && t.memo_ctx.frozen_applied == frozen_before {
         if let Some((built_id, _, inherited, hover_within)) = record_built {
             t.memo_ctx.pending.push(memo_reuse::PendingFlat {
                 built_id, is_list: false, start: me, len: t.nodes.len() - me, inherited, hover_within,

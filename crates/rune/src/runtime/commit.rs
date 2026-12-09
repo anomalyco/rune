@@ -707,6 +707,7 @@ pub(super) struct Measurement<'a> {
     pub(super) layout_reads: layout_read::LayoutReads,
     pub(super) released_layouts: &'a mut Vec<Option<(NodeId, crate::text::LayoutId)>>,
     pub(super) panic: &'a mut panic_recovery::PanicRecovery,
+    pub(super) frozen_texts: Option<&'a selectable::freeze::FrozenMap>,
     pub(super) keyboard_cues: bool, pub(super) clock: f64, pub(super) live_clock: &'a Arc<()>,
 }
 
@@ -738,6 +739,7 @@ impl RuntimeCore {
         self.note_drawn_rows();
         self.capture_resize_proportions(tx);
         self.commit.apply_scratch.released_layouts.clear();
+        self.edit.selectable.unfroze_dirty = false;
         self.prepare_keymap_cx();
         let mut measured = self.measure_commit(app, tx);
         // A new zoom lays the view out again at the scale and size it gives, in this commit.
@@ -762,9 +764,15 @@ impl RuntimeCore {
         }
         self.finish_resize_proportions();
         let mut focus_follow_up = self.apply(app, measured, tx) | self.sync_keymap_after_commit();
+        let mut pruned = false;
         for _ in 0..2 {
-            if !focus_follow_up { break; }
+            if !focus_follow_up {
+                self.prune_text_selection();
+                pruned = true;
+                if !self.take_unfroze_dirty() { break; }
+            }
             let follow_tx = Tx { commit: Commit::Instant, ..Tx::default() };
+            self.edit.selectable.unfroze_dirty = false;
             self.prepare_keymap_cx();
             let mut next_measured = self.measure_commit(app, &follow_tx);
             next_measured = self.settle_layout_reads(app, next_measured, &follow_tx);
@@ -776,6 +784,7 @@ impl RuntimeCore {
                 if self.kbd.focus_request.is_none() { break; }
             }
             focus_follow_up = self.apply(app, next_measured, &follow_tx) | self.sync_keymap_after_commit();
+            pruned = false;
         }
         self.resolve_caret_follow();
         self.scene.keep_flights(false);
@@ -784,7 +793,7 @@ impl RuntimeCore {
         self.track_focused_rows();
         #[cfg(debug_assertions)]
         if COMMITS.get() % 16 == 1 { self.a11y_warn_nameless(); }
-        self.prune_text_selection();
+        if !pruned { self.prune_text_selection(); }
         self.flush_pending_panic_hook(app);
         budget.end(self.commit.watch.cause);
     }

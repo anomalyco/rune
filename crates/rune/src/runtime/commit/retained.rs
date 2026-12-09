@@ -546,6 +546,8 @@ impl Measurement<'_> {
                     live_clock: Some((self.live_clock, self.clock)),
                     lands: false,
                     missed_virtual_memo: false,
+                    frozen_texts: self.frozen_texts,
+                    frozen_applied: 0,
                 };
                 let (kid_slot, kid_dirty) = if let Some(child_el) = plan.child.take() {
                     flatten::flatten_with_buf(

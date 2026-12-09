@@ -22,6 +22,8 @@ pub(super) struct ListPlan {
     pub(super) list_group: Option<String>,
     pub(super) inert: bool,
     pub(super) selection_off: bool,
+    pub(super) freeze_while_selected: bool,
+    pub(super) in_secure: bool,
     pub(super) quiet: Vec<bool>,
     pub(super) built_rows: Vec<(usize, usize, El)>,
     #[allow(clippy::type_complexity)]
@@ -125,6 +127,7 @@ pub(super) struct EmitCtx<'a> {
     pub(super) path_ids: &'a mut HashMap<types::NodePath, NodeId>,
     pub(super) next_id: &'a mut u64,
     pub(super) foreground: Option<Color>,
+    pub(super) frozen_texts: Option<&'a selectable::freeze::FrozenMap>,
     pub(super) scale: f32,
     pub(super) virtuals: &'a HashMap<String, crate::el::virtual_list::VirtualList>,
     pub(super) on_spine: &'a [bool],
@@ -222,6 +225,8 @@ impl EmitCtx<'_> {
             live_clock: None,
             lands: false,
             missed_virtual_memo: false,
+            frozen_texts: self.frozen_texts,
+            frozen_applied: 0,
         };
         let res = flatten::flatten_with_buf(
             el,

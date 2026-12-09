@@ -127,7 +127,8 @@ impl RuntimeCore {
                 continue;
             }
             let n = &mut self.tree.nodes[i];
-            if let Some(tn) = n.text_node.as_deref_mut()
+            if !crate::runtime::selectable::freeze::has_frozen_live_node(&self.edit.selectable.frozen_texts, n)
+                && let Some(tn) = n.text_node.as_deref_mut()
                 && tn.spec.cold.live_reflow
                 && let Some(live) = tn.spec.cold.live.clone()
                 && live.is_dirty(n.cold.get().and_then(|c| c.rare.get()).and_then(|r| r.live_text_seen))
@@ -768,6 +769,7 @@ impl RuntimeCore {
             kept_lists: Vec::new(),
             released_layouts: &mut self.commit.apply_scratch.released_layouts,
             panic: &mut self.commit.panic,
+            frozen_texts: None,
         }
     }
 }

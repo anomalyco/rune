@@ -245,6 +245,10 @@ pub(crate) struct PortalMeta {
     pub(crate) owner_inert: bool,
     /// Inherited `El::selection_enabled(false)` state at the logical owner call site.
     pub(crate) owner_selection_off: bool,
+    /// Inherited `El::freeze_while_selected(true)` state at the logical owner call site.
+    pub(crate) owner_freeze_while_selected: bool,
+    /// Inherited `El::secure()` state at the logical owner call site.
+    pub(crate) owner_in_secure: bool,
     /// Inherited layout direction at the logical owner call site.
     pub(crate) owner_flow: Flow,
     /// Whether an explicit `El::dir` was active at the logical owner call site.
