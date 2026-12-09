@@ -148,33 +148,33 @@ fn wrapped_and_growth_wrapped_virtual_list_does_not_rebase() {
     const ROWS: usize = 500;
     const ROW_H: f32 = 400.0;
 
-    for with_growth in [false, true] {
-        let view = move |_: &(), _: &mut Cx<()>| {
-            let list = col()
-                .key("rows")
-                .w_full()
-                .growth(GrowthSpec::default())
-                .instant_changes()
-                .virtual_overscan(0.0, 0.0)
-                .virtual_rows_version(1u32)
-                .virtual_rows(
-                    ROWS,
-                    ROW_H,
-                    |_: &(), i| format!("r{i}").into(),
-                    |_: &(), _| el().w_full().h(ROW_H),
-                );
-            let mut wrap = col().key("wrap").w_full().pb(24.0).fill(Color::WHITE);
-            if with_growth {
-                wrap = wrap.growth(GrowthSpec::default());
-            }
-            col()
-                .key("scroll")
-                .size(240.0, 200.0)
-                .scroll(ScrollSpec::default())
-                .child(wrap.child(list))
-        };
+    fn view(&with_growth: &bool, _: &mut Cx<bool>) -> El {
+        let list = col()
+            .key("rows")
+            .w_full()
+            .growth(GrowthSpec::default())
+            .instant_changes()
+            .virtual_overscan(0.0, 0.0)
+            .virtual_rows_version(1u32)
+            .virtual_rows(
+                ROWS,
+                ROW_H,
+                |_: &bool, i| format!("r{i}").into(),
+                |_: &bool, _| el().w_full().h(ROW_H),
+            );
+        let mut wrap = col().key("wrap").w_full().pb(24.0).fill(Color::WHITE);
+        if with_growth {
+            wrap = wrap.growth(GrowthSpec::default());
+        }
+        col()
+            .key("scroll")
+            .size(240.0, 200.0)
+            .scroll(ScrollSpec::default())
+            .child(wrap.child(list))
+    }
 
-        let mut rt = Runtime::new((), view, (240.0, 200.0), Env::new(true, 1.0));
+    for with_growth in [false, true] {
+        let mut rt = Runtime::new(with_growth, view, (240.0, 200.0), Env::new(true, 1.0));
         settle(&mut rt);
 
         let v = vlist(&rt, "rows");
@@ -679,7 +679,7 @@ fn rebased_accesskit_tree_keeps_distinct_one_pt_bounds_and_wide_transform_past_3
 
     let update = rt.core().accessibility_tree();
     let find_label = |lbl: &str| {
-        update
+        &update
             .nodes
             .iter()
             .find(|(_, n)| n.label() == Some(lbl))
