@@ -13,6 +13,7 @@ pub mod glob;
 pub mod guard;
 pub mod new;
 pub mod pins;
+pub mod preview;
 pub mod watch;
 
 use std::fmt;
@@ -106,5 +107,6 @@ pub fn run(argv: &[String]) -> Result<(), CliError> {
         args::Command::Dev(opts) => dev::run(&opts),
         args::Command::Check(opts) => pins::run_check(&opts),
         args::Command::Doctor(opts) => doctor::run(&opts),
+        args::Command::Preview(opts) => preview::run(&opts),
     }
 }
