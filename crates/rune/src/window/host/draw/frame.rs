@@ -175,7 +175,7 @@ impl FrameHost for WindowFrame<'_> {
             compositor_animating: self.host.app.compositor_animating(),
             native_blocking,
         }
-        .allowed() && !self.host.app.rt().has_active_retained_layers();
+        .allowed() && !self.host.app.rt().has_busy_retained_layers();
         // Only a timer woke the resting window: build the frame first, and take no drawable
         // when it draws what's on screen.
         let quiet = l.timer_frame.take_quiet() && !hidden && !live_resize && Presented::is_valid(&l.presented)
