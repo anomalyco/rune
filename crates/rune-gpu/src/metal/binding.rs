@@ -155,7 +155,7 @@ pub(super) fn bind_group_raw(
             }
         }
     }
-    keep.push(Arc::clone(group));
+    keep.push(Arc::clone(group) as Arc<dyn std::any::Any + Send + Sync>);
     for uses in &group.texture_uses {
         keep.use_texture(uses);
     }

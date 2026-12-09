@@ -225,7 +225,7 @@ fn indirect_feature_advertisement_matches_wgpu_metal() {
     );
     assert!(ours.features().contains(F::INDIRECT_FIRST_INSTANCE));
     assert!(!ours.features().contains(F::MULTI_DRAW_INDIRECT_COUNT));
-    assert!(ours.downlevel_capabilities().flags.contains(wgpu::DownlevelFlags::INDIRECT_EXECUTION));
+    assert!(ours.get_downlevel_capabilities().flags.contains(wgpu::DownlevelFlags::INDIRECT_EXECUTION));
 }
 
 #[test]
