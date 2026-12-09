@@ -4,7 +4,7 @@
 use crate::input::host_events::{WheelInput, WheelOutcome, line_delta_is_notch, wheel_core};
 use crate::platform::layer_shell_machine::pointer as ls_pointer;
 use crate::runtime::wheel_delta;
-use crate::{Cx, El, Env, GesturePhase, Mods, Runtime, col, el};
+use crate::{Cx, El, Env, GesturePhase, Mods, Runtime, ScrollSpec, col, el};
 use winit::event::MouseScrollDelta;
 
 fn value120_to_lines(value120: i32) -> f32 {
@@ -20,7 +20,7 @@ fn value120_to_lines(value120: i32) -> f32 {
 fn scroll_rt() -> Runtime<()> {
     fn view(_: &(), _: &mut Cx<()>) -> El {
         col().size(300.0, 300.0).child(
-            col().key("list").size(300.0, 300.0).scroll_y().children((0..40).map(|_| {
+            col().key("list").size(300.0, 300.0).scroll(ScrollSpec::default()).children((0..40).map(|_| {
                 el().size(300.0, 40.0)
             })),
         )
