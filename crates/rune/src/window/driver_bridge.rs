@@ -59,6 +59,10 @@ pub(crate) trait DriverBridge {
         self.driver(|_, app| app.has_pointer_map())
     }
 
+    fn has_on_ime(&mut self) -> bool {
+        self.driver(|_, app| app.has_on_ime())
+    }
+
     fn map_window_point(&mut self, x: f32, y: f32) -> Option<(f32, f32)> {
         self.driver(|rt, app| rt.map_window_point(app, x, y))
     }

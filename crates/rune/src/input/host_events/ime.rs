@@ -31,12 +31,35 @@ enum ImeAllowed {
     Enabled { sent: Option<([f32; 4], f32)> },
 }
 
+/// Last input-method availability state reported by the host platform (`Ime::Enabled` /
+/// `Ime::Disabled`), used to suppress steady repeated notifications while idle.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+enum PlatformIme {
+    #[default]
+    Disabled,
+    Enabled,
+}
+
+/// Host action needed after translating one platform `Ime` event.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+pub(crate) struct ImeOutcome {
+    /// Whether the event changed active composition state or queued work that needs a redraw.
+    pub(crate) redraw: bool,
+    /// Whether a platform `Ime::Enabled` transition invalidated the cached cursor area while IME
+    /// is enabled on the window, so the host can resend `set_ime_cursor_area` immediately without
+    /// requesting a redraw (for example after a late Wayland `zwp_text_input_v3::enter`).
+    pub(crate) sync_area: bool,
+}
+
 /// Host-side IME sync state (avoiding redundant Wayland `zwp_text_input_v3` commits) and
 /// pending dead-key tracking for one window or overlay.
 #[derive(Clone, Copy, Debug, PartialEq)]
 #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
 pub(crate) struct ImeSync {
     allowed: ImeAllowed,
+    platform: PlatformIme,
     /// Last IME purpose published to the host window, or `None` when unknown after `clear()`.
     purpose: Option<crate::ImePurpose>,
     dead_key: dead_key::State,
@@ -46,7 +69,7 @@ pub(crate) struct ImeSync {
 
 impl Default for ImeSync {
     fn default() -> Self {
-        Self { allowed: ImeAllowed::Disabled, purpose: Some(crate::ImePurpose::Normal), dead_key: Default::default(), focus_gen: None, composing: false }
+        Self { allowed: ImeAllowed::Disabled, platform: PlatformIme::Disabled, purpose: Some(crate::ImePurpose::Normal), dead_key: Default::default(), focus_gen: None, composing: false }
     }
 }
 
@@ -67,7 +90,7 @@ impl ImeSync {
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     pub(crate) fn clear(&mut self) {
         let purpose = (self.purpose == Some(crate::ImePurpose::Normal)).then_some(crate::ImePurpose::Normal);
-        *self = Self { allowed: ImeAllowed::Disabled, purpose, dead_key: Default::default(), focus_gen: self.focus_gen, composing: false };
+        *self = Self { allowed: ImeAllowed::Disabled, platform: PlatformIme::Disabled, purpose, dead_key: Default::default(), focus_gen: self.focus_gen, composing: false };
     }
 
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
@@ -153,18 +176,88 @@ pub(crate) fn should_take_select(ime: &WIme) -> bool {
     matches!(ime, WIme::Preedit(s, _) | WIme::Commit(s) if !s.is_empty())
 }
 
-/// Translates a winit `Ime` event (plus any native reconversion range and clauses) into the
-/// runtime.
+/// Routes a host-neutral IME event into `rt`, returning whether the host must wake/redraw or
+/// resend its cursor area.
+///
+/// Drops idle no-op repeats without queueing `Action::Ime` or requesting a redraw:
+/// - empty `Ime::Preedit("", _)` and empty `Ime::Commit("")` while no composition is active or
+///   queued (such as Wayland `zwp_text_input_v3::done` acknowledgements while idle), and
+/// - steady repeated `Ime::Enabled` / `Ime::Disabled` notifications that neither flip the tracked
+///   platform IME state nor close an open composition.
 #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
-pub(crate) fn ime(rt: &mut RuntimeCore, window: &Window, ime_state: &mut ImeSync, ime: WIme) {
-    ime_state.reset_dead_key();
+pub(crate) fn ime_event_core(
+    rt: &mut RuntimeCore,
+    has_on_ime: bool,
+    ime_state: &mut ImeSync,
+    select: Option<Range<usize>>,
+    event: Ime,
+) -> ImeOutcome {
+    let composing = ime_state.composing || rt.has_active_or_queued_ime_composition();
+    match &event {
+        Ime::Preedit(s, ..) | Ime::Commit(s) if s.is_empty() && select.is_none() => {
+            if !composing {
+                ime_state.composing = false;
+                return ImeOutcome::default();
+            }
+            ime_state.reset_dead_key();
+            ime_state.note_ime(&event);
+            ime_core(rt, None, event);
+            ImeOutcome { redraw: true, sync_area: false }
+        }
+        Ime::Preedit(..) | Ime::Commit(_) | Ime::Select(_) => {
+            ime_state.reset_dead_key();
+            ime_state.platform = PlatformIme::Enabled;
+            ime_state.note_ime(&event);
+            ime_core(rt, select, event);
+            ImeOutcome { redraw: true, sync_area: false }
+        }
+        Ime::Enabled => {
+            let changed = ime_state.platform != PlatformIme::Enabled;
+            ime_state.platform = PlatformIme::Enabled;
+            if !changed {
+                return ImeOutcome::default();
+            }
+            ime_state.reset_dead_key();
+            ime_state.invalidate_area();
+            if has_on_ime {
+                ime_core(rt, None, event);
+                ImeOutcome { redraw: true, sync_area: false }
+            } else {
+                ImeOutcome { redraw: false, sync_area: ime_state.is_enabled() }
+            }
+        }
+        Ime::Disabled => {
+            let changed = ime_state.platform != PlatformIme::Disabled;
+            ime_state.platform = PlatformIme::Disabled;
+            if changed {
+                ime_state.reset_dead_key();
+                ime_state.invalidate_area();
+            }
+            if composing || (changed && has_on_ime) {
+                ime_state.reset_dead_key();
+                ime_state.note_ime(&event);
+                ime_core(rt, None, event);
+                ImeOutcome { redraw: true, sync_area: false }
+            } else {
+                ime_state.composing = false;
+                ImeOutcome::default()
+            }
+        }
+    }
+}
+
+/// Translates a winit `Ime` event (plus any native reconversion range and clauses) into the
+/// runtime, returning whether the host must wake/redraw or resend its cursor area.
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+pub(crate) fn ime(
+    rt: &mut RuntimeCore,
+    has_on_ime: bool,
+    window: &Window,
+    ime_state: &mut ImeSync,
+    ime: WIme,
+) -> ImeOutcome {
     #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
-    if matches!(ime, WIme::Preedit(..) | WIme::Commit(_)) {
-        window.reset_dead_keys();
-    }
-    if matches!(ime, WIme::Enabled | WIme::Disabled) {
-        ime_state.invalidate_area();
-    }
+    let is_text_event = matches!(ime, WIme::Preedit(..) | WIme::Commit(_));
     let select = should_take_select(&ime).then(|| crate::platform::ime::take_select(window)).flatten();
     let event = match ime {
         WIme::Preedit(s, cur) => {
@@ -175,8 +268,12 @@ pub(crate) fn ime(rt: &mut RuntimeCore, window: &Window, ime_state: &mut ImeSync
         WIme::Enabled => Ime::Enabled,
         WIme::Disabled => Ime::Disabled,
     };
-    ime_state.note_ime(&event);
-    ime_core(rt, select, event);
+    let outcome = ime_event_core(rt, has_on_ime, ime_state, select, event);
+    #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
+    if outcome.redraw && is_text_event {
+        window.reset_dead_keys();
+    }
+    outcome
 }
 
 /// Returns the current IME cursor area converted to window points.
