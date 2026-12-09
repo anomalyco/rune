@@ -69,7 +69,8 @@ pub struct ScrollPos {
 ///
 /// Defaults to observing against the outer window viewport (`root: None`), zero margin
 /// (`root_margin: [0.0; 4]`), and a single threshold (`thresholds: vec![0.0]`, firing as soon as
-/// any positive area intersects and again when it leaves).
+/// the element intersects and again when it leaves, including zero-area sentinels such as
+/// `el().w_full().h(0.0)`).
 ///
 /// ```
 /// use rune::{El, IntersectionEntry, IntersectionSpec, ScrollSpec, Tx, col, el};
@@ -81,7 +82,7 @@ pub struct ScrollPos {
 ///
 /// let _sentinel: El = col().key("feed").child(
 ///     col().key("scroller").scroll(ScrollSpec::default()).child(
-///         el().h(1.0).on_intersection_any(spec, |entry: IntersectionEntry, tx: &mut Tx| {
+///         el().w_full().h(0.0).on_intersection_any(spec, |entry: IntersectionEntry, tx: &mut Tx| {
 ///             if entry.is_intersecting && entry.intersection_ratio >= 0.5 {
 ///                 tx.live_only();
 ///             }
@@ -178,12 +179,13 @@ impl IntersectionSpec {
 #[non_exhaustive]
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct IntersectionEntry {
-    /// Whether the element currently overlaps the effective root (and any clipping ancestors
-    /// inside that root) with positive area and non-zero effective opacity.
+    /// Whether the element currently intersects the effective root (and any clipping ancestors
+    /// inside that root) with non-zero effective opacity. Zero-area sentinels (`w == 0.0` or
+    /// `h == 0.0`) intersect when their line or point lies within the clipped root rect.
     pub is_intersecting: bool,
     /// Visible fraction of the target element's area in `0.0..=1.0`.
-    /// Always `0.0` when clipped out, non-intersecting, zero-sized, or when effective opacity is
-    /// `<= 0.0`.
+    /// Reports `1.0` for an intersecting zero-area sentinel (`w == 0.0` or `h == 0.0`), and
+    /// `0.0` when clipped out, non-intersecting, or when effective opacity is `<= 0.0`.
     pub intersection_ratio: f32,
     /// Visible intersection rect `[x, y, w, h]` in window points, or `[0.0; 4]` when not
     /// intersecting.

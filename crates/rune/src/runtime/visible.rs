@@ -47,6 +47,11 @@ pub(crate) fn on_screen_clipped(rect: [f32; 4], clip: [f32; 4], view: (f32, f32)
 /// `root_margin` (`[top, right, bottom, left]`, positive expands outward, negative shrinks
 /// inward), clipped by optional ancestor bounds `clip` (`[x0, y0, x1, y1]`), and gated by
 /// `opaque` (effective opacity > 0).
+///
+/// Finite non-negative zero-area targets (`w == 0.0 || h == 0.0`) follow W3C IntersectionObserver
+/// §2.2.3: when their line or point lies within the non-empty clipped root rect (strict overlap on
+/// any positive-extent axis, inclusive bounds on any zero-extent axis), they report
+/// `is_intersecting = true` and `intersection_ratio = 1.0`.
 pub(crate) fn compute_intersection(
     target: [f32; 4],
     root: Option<[f32; 4]>,
@@ -54,7 +59,12 @@ pub(crate) fn compute_intersection(
     clip: Option<[f32; 4]>,
     opaque: bool,
 ) -> crate::IntersectionEntry {
-    let target_rect = [target[0], target[1], target[2].max(0.0), target[3].max(0.0)];
+    let target_rect = [
+        target[0],
+        target[1],
+        if target[2] > 0.0 { target[2] } else { 0.0 },
+        if target[3] > 0.0 { target[3] } else { 0.0 },
+    ];
     let empty = |root_rect: [f32; 4]| crate::IntersectionEntry {
         is_intersecting: false,
         intersection_ratio: 0.0,
@@ -77,24 +87,36 @@ pub(crate) fn compute_intersection(
         return empty([0.0; 4]);
     }
     let root_rect = [rx0, ry0, rw, rh];
-    let (tw, th) = (target_rect[2], target_rect[3]);
-    if !opaque || !(tw > 0.0 && th > 0.0) {
+    let valid_target =
+        target.iter().all(|v| v.is_finite()) && target[2] >= 0.0 && target[3] >= 0.0;
+    if !opaque || !valid_target {
         return empty(root_rect);
     }
+    let (tw, th) = (target_rect[2], target_rect[3]);
     let [bx0, by0, bx1, by1] = match clip {
-        Some([cx0, cy0, cx1, cy1]) => [rx0.max(cx0), ry0.max(cy0), rx1.min(cx1), ry1.min(cy1)],
+        Some([cx0, cy0, cx1, cy1]) => {
+            if cx0.is_nan() || cy0.is_nan() || cx1.is_nan() || cy1.is_nan() {
+                return empty(root_rect);
+            }
+            [rx0.max(cx0), ry0.max(cy0), rx1.min(cx1), ry1.min(cy1)]
+        }
         None => [rx0, ry0, rx1, ry1],
     };
+    if !(bx1 > bx0 && by1 > by0) {
+        return empty(root_rect);
+    }
     let ix0 = target_rect[0].max(bx0);
     let iy0 = target_rect[1].max(by0);
     let ix1 = (target_rect[0] + tw).min(bx1);
     let iy1 = (target_rect[1] + th).min(by1);
     let iw = ix1 - ix0;
     let ih = iy1 - iy0;
-    if !(iw > 0.0 && ih > 0.0) {
+    let x_ok = if tw > 0.0 { iw > 0.0 } else { iw >= 0.0 };
+    let y_ok = if th > 0.0 { ih > 0.0 } else { ih >= 0.0 };
+    if !(x_ok && y_ok) {
         return empty(root_rect);
     }
-    let ratio = if iw >= tw && ih >= th {
+    let ratio = if tw == 0.0 || th == 0.0 || (iw >= tw && ih >= th) {
         1.0
     } else {
         ((f64::from(iw) * f64::from(ih)) / (f64::from(tw) * f64::from(th))).clamp(0.0, 1.0) as f32
@@ -198,8 +220,10 @@ impl RuntimeCore {
     fn visible_input_for(&self, i: usize, top: f32) -> layout_read::reports::VisibleInput {
         let n = &self.tree.nodes[i];
         let drawn = self.paint.drawn.get(i).map(|r| r.map(f32::to_bits));
-        let opacity = self.paint.inh_scratch.get(i).map_or(0.0, |h| h.opacity);
-        let opaque = opacity > 0.0 && self.tree.effective_layer_opacity(i) > 0.0;
+        let presented = self.scene.presented(n.id).is_some();
+        let opaque = presented
+            && self.paint.inh_scratch.get(i).is_some_and(|h| !h.anchor_hidden() && h.opacity > 0.0)
+            && self.tree.effective_layer_opacity(i) > 0.0;
         let clip = self.screen_clip_of_parent(n.parent()).map(f32::to_bits);
         let (root_drawn, inter_clip) = match n.handlers.get()
             .and_then(|h| h.on_intersection.as_deref())
