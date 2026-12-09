@@ -1,5 +1,7 @@
 use super::*;
 use std::ffi::OsStr;
+use std::path::Path;
+use std::time::Duration;
 
 const ALL: Caps = Caps { actions: true, markup: true };
 
@@ -12,7 +14,9 @@ fn caps_come_from_the_server_list() {
 
 #[test]
 fn actions_list_the_default_then_buttons_but_no_text_boxes() {
-    let n = Notification::new("m-1", "New mail").action("archive", "Archive").reply("answer", "Reply…", "Send");
+    let n = Notification::new("m-1", "New mail")
+        .action("archive", "Archive")
+        .reply("answer", "Reply…", "Send");
     assert_eq!(actions_for(&n, ALL), ["default", "", "archive", "Archive"]);
     assert!(actions_for(&n, Caps { actions: false, markup: true }).is_empty());
 }
@@ -36,9 +40,228 @@ fn a_click_carries_the_posted_info_its_button_and_token() {
 }
 
 #[test]
-fn linux_permission_maps_backend_availability() {
-    assert_eq!(permission_for_available(true), Permission::Allowed);
-    assert_eq!(permission_for_available(false), Permission::Unavailable);
+fn backend_status_maps_to_permission_and_availability() {
+    assert_eq!(BackendStatus::Ready.permission(), Permission::Allowed);
+    assert!(BackendStatus::Ready.is_available());
+    assert_eq!(BackendStatus::Denied.permission(), Permission::Denied);
+    assert!(!BackendStatus::Denied.is_available());
+    assert_eq!(BackendStatus::Unavailable.permission(), Permission::Unavailable);
+    assert!(!BackendStatus::Unavailable.is_available());
+}
+
+#[test]
+fn status_transitions_emit_only_on_initial_probe_or_change() {
+    let mut slot = None;
+    assert_eq!(
+        apply_status_transition(&mut slot, BackendStatus::Unavailable),
+        Some(Permission::Unavailable)
+    );
+    assert_eq!(apply_status_transition(&mut slot, BackendStatus::Unavailable), None);
+    assert_eq!(apply_status_transition(&mut slot, BackendStatus::Ready), Some(Permission::Allowed));
+    assert_eq!(apply_status_transition(&mut slot, BackendStatus::Ready), None);
+    assert_eq!(apply_status_transition(&mut slot, BackendStatus::Denied), Some(Permission::Denied));
+    assert_eq!(apply_status_transition(&mut slot, BackendStatus::Denied), None);
+    assert_eq!(apply_status_transition(&mut slot, BackendStatus::Ready), Some(Permission::Allowed));
+}
+
+#[test]
+fn dbus_error_names_distinguish_access_denied_from_unavailable_and_other() {
+    assert_eq!(
+        classify_dbus_error_name("org.freedesktop.DBus.Error.AccessDenied"),
+        DbusErrorKind::AccessDenied
+    );
+    assert_eq!(
+        classify_dbus_error_name("org.freedesktop.DBus.Error.InteractiveAuthorizationRequired"),
+        DbusErrorKind::AccessDenied
+    );
+    assert_eq!(
+        classify_dbus_error_name("org.freedesktop.portal.Error.NotAllowed"),
+        DbusErrorKind::AccessDenied
+    );
+    assert_eq!(status_from_error_kind(DbusErrorKind::AccessDenied), BackendStatus::Denied);
+    assert_eq!(
+        portal_probe_fallback(DbusErrorKind::AccessDenied),
+        PortalProbeFallback::ReportDenied
+    );
+
+    for name in [
+        "org.freedesktop.DBus.Error.ServiceUnknown",
+        "org.freedesktop.DBus.Error.NameHasNoOwner",
+        "org.freedesktop.DBus.Error.UnknownInterface",
+        "org.freedesktop.DBus.Error.UnknownMethod",
+        "org.freedesktop.DBus.Error.UnknownObject",
+        "org.freedesktop.DBus.Error.Spawn.ServiceNotFound",
+        "org.freedesktop.DBus.Error.Spawn.ExecFailed",
+    ] {
+        assert_eq!(classify_dbus_error_name(name), DbusErrorKind::ServiceUnavailable, "{name}");
+    }
+    assert_eq!(
+        status_from_error_kind(DbusErrorKind::ServiceUnavailable),
+        BackendStatus::Unavailable
+    );
+    assert_eq!(
+        portal_probe_fallback(DbusErrorKind::ServiceUnavailable),
+        PortalProbeFallback::TryFdo
+    );
+
+    assert_eq!(
+        classify_dbus_error_name("org.freedesktop.DBus.Error.InvalidArgs"),
+        DbusErrorKind::Other
+    );
+    assert_eq!(status_from_error_kind(DbusErrorKind::Other), BackendStatus::Unavailable);
+    assert_eq!(portal_probe_fallback(DbusErrorKind::Other), PortalProbeFallback::TryFdo);
+}
+
+#[test]
+fn owner_change_classifies_acquire_replace_loss_and_unrelated_names() {
+    const FDO: &str = "org.freedesktop.Notifications";
+    assert_eq!(classify_owner_change("org.example.Other", "", ":1.1", FDO), OwnerChange::Ignored);
+    assert_eq!(classify_owner_change(FDO, ":1.1", ":1.1", FDO), OwnerChange::Ignored);
+    assert_eq!(classify_owner_change(FDO, "", "", FDO), OwnerChange::Ignored);
+    assert_eq!(classify_owner_change(FDO, "", ":1.42", FDO), OwnerChange::Acquired);
+    assert_eq!(classify_owner_change(FDO, ":1.42", ":1.99", FDO), OwnerChange::Replaced);
+    assert_eq!(classify_owner_change(FDO, ":1.99", "", FDO), OwnerChange::Lost);
+}
+
+#[test]
+fn reconnect_backoff_doubles_and_clamps_at_max() {
+    let max = Duration::from_secs(60);
+    assert_eq!(next_backoff(Duration::from_secs(2), max), Duration::from_secs(4));
+    assert_eq!(next_backoff(Duration::from_secs(16), max), Duration::from_secs(32));
+    assert_eq!(next_backoff(Duration::from_secs(32), max), max);
+    assert_eq!(next_backoff(max, max), max);
+    assert_eq!(next_backoff(Duration::MAX, max), max);
+}
+
+#[test]
+fn themed_icon_names_accept_valid_freedesktop_names_and_reject_unsafe_inputs() {
+    for valid in [
+        "dialog-information",
+        "mail-unread-symbolic",
+        "com.example.CodeNomad",
+        "org.gnome.Terminal",
+        "io.github.foo_bar.App",
+        "1password",
+        "text-x-c++src",
+        "audio-volume-high",
+    ] {
+        assert!(is_valid_themed_icon_name(valid), "expected valid icon name: {valid}");
+    }
+
+    let too_long = "a".repeat(256);
+    for invalid in [
+        "",
+        " ",
+        ".",
+        "..",
+        ".hidden",
+        "trailing.",
+        "-leading-hyphen",
+        "../etc/passwd",
+        "foo..bar",
+        "dir/icon",
+        r"dir\icon",
+        r"C:\Users\app.ico",
+        "http://example.com/icon.png",
+        "file:///usr/share/icon.png",
+        "icon with spaces",
+        "icon\nnewline",
+        "icon\0nul",
+        "app.png",
+        "app.PNG",
+        "app.svg",
+        "app.ico",
+        "app.exe",
+        too_long.as_str(),
+    ] {
+        assert!(!is_valid_themed_icon_name(invalid), "expected invalid icon name: {invalid:?}");
+    }
+}
+
+#[test]
+fn resolve_fdo_app_icon_accepts_themed_names_without_filesystem_lookup() {
+    let panic_if_stat = |p: &Path| -> bool {
+        panic!("themed icon resolution must not stat filesystem for {}", p.display());
+    };
+
+    assert_eq!(
+        resolve_fdo_app_icon(Some("com.example.App"), None, panic_if_stat),
+        "com.example.App"
+    );
+    // Explicit icon_name wins over a Windows-style file path on `Identity::icon`.
+    assert_eq!(
+        resolve_fdo_app_icon(
+            Some("dialog-information"),
+            Some(Path::new(r"C:\app\icon.ico")),
+            panic_if_stat
+        ),
+        "dialog-information"
+    );
+    // Invalid explicit icon_name resolves to empty string instead of falling through.
+    assert_eq!(
+        resolve_fdo_app_icon(Some("../escape"), Some(Path::new("dialog-information")), panic_if_stat),
+        ""
+    );
+    // Themed name passed directly via `Identity::icon` is accepted without treating it as a
+    // missing filesystem path.
+    assert_eq!(
+        resolve_fdo_app_icon(None, Some(Path::new("mail-unread-symbolic")), panic_if_stat),
+        "mail-unread-symbolic"
+    );
+    assert_eq!(
+        resolve_fdo_app_icon(None, Some(Path::new("com.example.CodeNomad")), panic_if_stat),
+        "com.example.CodeNomad"
+    );
+    assert_eq!(resolve_fdo_app_icon(None, None, panic_if_stat), "");
+}
+
+#[test]
+fn resolve_fdo_app_icon_validates_absolute_paths_and_file_uris() {
+    let exists = |p: &Path| p == Path::new("/usr/share/icons/app.png");
+
+    assert_eq!(
+        resolve_fdo_app_icon(None, Some(Path::new("/usr/share/icons/app.png")), exists),
+        "/usr/share/icons/app.png"
+    );
+    assert_eq!(resolve_fdo_app_icon(None, Some(Path::new("/usr/share/icons/missing.png")), exists), "");
+    assert_eq!(
+        resolve_fdo_app_icon(None, Some(Path::new("/usr/share/../etc/passwd")), |_| true),
+        ""
+    );
+    assert_eq!(resolve_fdo_app_icon(None, Some(Path::new("relative/app.png")), |_| true), "");
+    assert_eq!(resolve_fdo_app_icon(None, Some(Path::new("app.png")), |_| true), "");
+    assert_eq!(
+        resolve_fdo_app_icon(None, Some(Path::new("file:///usr/share/icons/app.png")), exists),
+        "file:///usr/share/icons/app.png"
+    );
+    assert_eq!(
+        resolve_fdo_app_icon(None, Some(Path::new("file:///usr/share/icons/missing.png")), exists),
+        ""
+    );
+    assert_eq!(
+        resolve_fdo_app_icon(None, Some(Path::new("file://remote-host/share/app.png")), |_| true),
+        ""
+    );
+    assert_eq!(
+        resolve_fdo_app_icon(None, Some(Path::new("file:///usr/share/my%20app/icon.png")), |_| false),
+        "file:///usr/share/my%20app/icon.png"
+    );
+    assert_eq!(
+        resolve_fdo_app_icon(None, Some(Path::new("file:///usr/share/%2e%2e/passwd")), |_| true),
+        ""
+    );
+    assert_eq!(
+        resolve_fdo_app_icon(None, Some(Path::new("file:///usr/share/bad%2fslash.png")), |_| true),
+        ""
+    );
+    assert_eq!(
+        resolve_fdo_app_icon(None, Some(Path::new("file:///usr/share/bad%00nul.png")), |_| true),
+        ""
+    );
+    assert_eq!(
+        resolve_fdo_app_icon(None, Some(Path::new("file:///usr/share/dangling%2")), |_| true),
+        ""
+    );
 }
 
 #[test]
@@ -115,12 +338,144 @@ fn portal_shown_replaces_removes_and_bounds_entries() {
     assert!(shown.info("a").is_empty());
 }
 
+#[test]
+fn fdo_shown_evicts_oldest_refreshes_on_replace_and_deduplicates_server_ids() {
+    let mut shown = FdoShown::with_cap(2);
+    assert!(shown.is_empty());
+    shown.record("a".into(), 10, vec![("k".into(), "1".into())]);
+    shown.set_token(10, "stale-tok".into());
+    shown.record("b".into(), 20, vec![("k".into(), "2".into())]);
+    assert_eq!(shown.len(), 2);
+
+    // Replacing "a" refreshes its recency and clears any stale activation token.
+    shown.record("a".into(), 10, vec![("k".into(), "1b".into())]);
+    assert_eq!(shown.len(), 2);
+    let click = shown.take_click(10, "default").expect("a is still tracked");
+    assert_eq!(click.get("k"), Some("1b"));
+    assert_eq!(click.activation_token(), None);
+
+    // Inserting "c" deterministically evicts oldest entry "b".
+    shown.record("c".into(), 30, vec![("k".into(), "3".into())]);
+    assert_eq!(shown.len(), 2);
+    assert_eq!(shown.replaces_id("b"), 0);
+    assert_eq!(shown.take_click(20, "default"), None);
+    assert_eq!(shown.replaces_id("a"), 10);
+    assert_eq!(shown.replaces_id("c"), 30);
+
+    // ActivationToken attaches to the matching notification and is consumed once on ActionInvoked.
+    shown.set_token(30, "xdg-tok-30".into());
+    let first = shown.take_click(30, "open").expect("c click");
+    assert_eq!(first.id, "c");
+    assert_eq!(first.action(), Some("open"));
+    assert_eq!(first.activation_token(), Some("xdg-tok-30"));
+    let second = shown.take_click(30, "default").expect("c still present before NotificationClosed");
+    assert_eq!(second.activation_token(), None);
+
+    // A recycled server id replaces the stale app-id mapping so ids never alias.
+    shown.record("d".into(), 10, vec![("k".into(), "4".into())]);
+    assert_eq!(shown.len(), 2);
+    assert_eq!(shown.replaces_id("a"), 0);
+    assert_eq!(shown.replaces_id("d"), 10);
+
+    // Explicit removal and NotificationClosed removal.
+    assert_eq!(shown.remove_by_id("c"), Some(30));
+    assert_eq!(shown.remove_by_id("c"), None);
+    shown.remove_by_server(10);
+    assert!(shown.is_empty());
+
+    // Zero-cap never stores entries.
+    let mut zero = FdoShown::with_cap(0);
+    zero.record("x".into(), 1, Vec::new());
+    assert!(zero.is_empty());
+    assert_eq!(zero.replaces_id("x"), 0);
+
+    // Clear resets all entries (as on daemon restart).
+    shown.record("e".into(), 50, Vec::new());
+    shown.clear();
+    assert!(shown.is_empty());
+}
+
+#[test]
+fn fdo_shown_bounds_long_session_without_notification_closed() {
+    let mut shown = FdoShown::with_cap(FDO_KEEP);
+    for i in 1..=(FDO_KEEP as u32 + 50) {
+        shown.record(format!("n-{i}"), i, Vec::new());
+    }
+    assert_eq!(shown.len(), FDO_KEEP);
+    assert_eq!(shown.replaces_id("n-1"), 0);
+    assert_eq!(shown.replaces_id("n-50"), 0);
+    assert_eq!(shown.replaces_id("n-51"), 51);
+    assert_eq!(shown.replaces_id(&format!("n-{}", FDO_KEEP + 50)), FDO_KEEP as u32 + 50);
+}
+
+#[test]
+fn identity_icon_name_stores_themed_name_without_mutating_icon_path() {
+    let id = crate::Identity::new("com.example.App", "Example")
+        .icon("/tmp/app.png")
+        .icon_name("com.example.App");
+    assert_eq!(id.icon.as_deref(), Some(Path::new("/tmp/app.png")));
+    assert_eq!(id.icon_name.as_deref(), Some("com.example.App"));
+}
+
+#[test]
+fn permission_change_delivery_catches_panics_and_reports_updates() {
+    use std::sync::{Arc, Mutex};
+
+    let _exclusive = crate::tests::exclusive();
+    *crate::permission_handler().lock().unwrap_or_else(|e| e.into_inner()) =
+        Some(Arc::new(|_| panic!("permission handler panic must not unwind")));
+    crate::deliver_permission(Permission::Denied);
+
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let sink = Arc::clone(&seen);
+    *crate::permission_handler().lock().unwrap_or_else(|e| e.into_inner()) = Some(Arc::new(move |p| {
+        sink.lock().unwrap_or_else(|e| e.into_inner()).push(p);
+    }));
+    crate::deliver_permission(Permission::Allowed);
+    crate::deliver_permission(Permission::Unavailable);
+    *crate::permission_handler().lock().unwrap_or_else(|e| e.into_inner()) = None;
+
+    assert_eq!(
+        *seen.lock().unwrap_or_else(|e| e.into_inner()),
+        vec![Permission::Allowed, Permission::Unavailable]
+    );
+}
+
 #[cfg(target_os = "linux")]
 #[test]
-fn linux_dbus_hints_and_portal_vardict_encode_expected_keys() {
-    use crate::linux::{fdo_hints, portal_activation_token, portal_notification};
+fn linux_dbus_hints_errors_and_portal_vardict_behave_as_expected() {
+    use crate::linux::{classify_zbus_error, fdo_hints, portal_activation_token, portal_notification};
     use std::collections::HashMap;
     use zbus::zvariant::{OwnedValue, Value};
+
+    assert_eq!(
+        classify_zbus_error(&zbus::Error::FDO(Box::new(zbus::fdo::Error::AccessDenied(
+            "denied".into()
+        )))),
+        DbusErrorKind::AccessDenied
+    );
+    assert_eq!(
+        classify_zbus_error(&zbus::Error::FDO(Box::new(
+            zbus::fdo::Error::InteractiveAuthorizationRequired("auth".into())
+        ))),
+        DbusErrorKind::AccessDenied
+    );
+    assert_eq!(
+        classify_zbus_error(&zbus::Error::FDO(Box::new(zbus::fdo::Error::ServiceUnknown(
+            "missing".into()
+        )))),
+        DbusErrorKind::ServiceUnavailable
+    );
+    assert_eq!(
+        classify_zbus_error(&zbus::Error::FDO(Box::new(zbus::fdo::Error::NameHasNoOwner(
+            "gone".into()
+        )))),
+        DbusErrorKind::ServiceUnavailable
+    );
+    assert_eq!(
+        classify_zbus_error(&zbus::Error::Failure("other".into())),
+        DbusErrorKind::Other
+    );
 
     let silent = Notification::new("n-1", "Silent");
     let hints = fdo_hints(&silent, Some("com.example.App"));
