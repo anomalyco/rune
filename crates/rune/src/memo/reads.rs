@@ -464,11 +464,9 @@ impl Drop for DepScratch {
     fn drop(&mut self) {
         if let Self::Heap(vec) = self {
             vec.clear();
-            if vec.capacity() > POOLED_DEP_CAP {
-                vec.shrink_to(POOLED_DEP_CAP);
-            }
-            let recycled = std::mem::take(vec);
-            if recycled.capacity() > 0 {
+            let cap = vec.capacity();
+            if cap > 0 && cap <= POOLED_DEP_CAP {
+                let recycled = std::mem::take(vec);
                 DEP_SCRATCH_POOL
                     .try_with(|pool| {
                         if let Ok(mut pool) = pool.try_borrow_mut()

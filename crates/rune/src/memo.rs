@@ -691,6 +691,7 @@ enum MemoStep {
     Plain,
 }
 
+#[inline(never)]
 fn prepare_memo_step(key: &str, raw_version: u64) -> MemoStep {
     enum RawStep {
         Reuse(Rc<Built>),
@@ -971,6 +972,7 @@ enum CachedStep {
     Plain,
 }
 
+#[inline(never)]
 fn prepare_cached_step(h1: u64, h2: u64) -> CachedStep {
     enum RawStep {
         Reuse(Rc<Built>, Option<String>),

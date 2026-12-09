@@ -230,6 +230,12 @@ impl<T> SelectorInner<T> {
         // Clear `dirty` before running `compute` so an explicit invalidation requested during
         // computation stays set for the next pull instead of being wiped out.
         self.dirty.set(false);
+        if guard.prev.as_ref().is_some_and(|prev| prev.key != key) {
+            // Advance the reactive mutation epoch before reading `epoch_at_start` so outer
+            // selectors verified at the prior epoch revalidate against this key switch even with
+            // zero intervening `Tracked` writes (both equal-value and unequal-value outcomes).
+            bump_epoch();
+        }
         let epoch_at_start = current_epoch();
         let scope = ReadScope::new();
         let value = pending_value.insert(compute());

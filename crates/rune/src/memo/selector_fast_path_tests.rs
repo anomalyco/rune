@@ -510,3 +510,64 @@ fn deep_diamond_selector_validates_inline_in_linear_work() {
         );
     }
 }
+#[test]
+fn region_invalidates_on_inner_adhoc_key_switch_without_tracked_writes() {
+    let inner = Selector::<u32>::new();
+    let i_comp = inner.clone();
+    let outer_sel = Selector::computed(move || *i_comp.get_or_compute_eq("k1", || 10));
+
+    let run = |cache: MemoCache| {
+        let guard = scope(cache);
+        region("key-switch-region", || {
+            let v = *inner.get_or_compute_eq("k1", || 10);
+            let o = *outer_sel.read();
+            el().w((v + o) as f32)
+        });
+        guard.finish().0
+    };
+
+    let mut cache = run(MemoCache::default());
+    assert_eq!(cache.builds, 1);
+
+    // Equal-value key switch with zero Tracked writes must invalidate both `region` and `outer_sel`.
+    let _ = inner.get_or_compute_eq("k2", || 10);
+    assert!(outer_sel.is_dirty());
+    cache = run(cache);
+    assert_eq!(
+        cache.builds, 2,
+        "equal-value key switch must rebuild observing region"
+    );
+
+    // Unequal-value key switch with zero Tracked writes must also rebuild observing region.
+    let _ = inner.get_or_compute("k3", || 99);
+    assert!(outer_sel.is_dirty());
+    cache = run(cache);
+    assert_eq!(
+        cache.builds, 3,
+        "unequal-value key switch must rebuild observing region"
+    );
+
+    // Indirect path: `region` observes ONLY `outer`, which observes `inner` (no `is_dirty()`
+    // pre-check, zero `Tracked` writes).
+    let mode = Rc::new(Cell::new("k1"));
+    let (i_ind, m_ind) = (inner.clone(), Rc::clone(&mode));
+    let indirect = Selector::computed(move || {
+        let k = m_ind.get();
+        *i_ind.get_or_compute(k, || if k == "k1" { 10 } else { 99 })
+    });
+    let run_ind = |cache: MemoCache| {
+        let guard = scope(cache);
+        region("key-switch-indirect", || el().w(*indirect.read() as f32));
+        guard.finish().0
+    };
+    cache = run_ind(cache);
+    let before_ind = cache.builds;
+    mode.set("k3");
+    let _ = inner.get_or_compute("k3", || 99);
+    cache = run_ind(cache);
+    assert_eq!(
+        cache.builds,
+        before_ind + 1,
+        "indirect region -> outer selector must invalidate on inner ad-hoc key switch"
+    );
+}

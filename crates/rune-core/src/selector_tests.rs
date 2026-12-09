@@ -795,3 +795,76 @@ fn mode_mismatch_panics_cleanly() {
     assert!(catch_unwind(AssertUnwindSafe(|| owned.get(|| 2))).is_err());
     assert!(catch_unwind(AssertUnwindSafe(|| owned.get_or_compute("k", || 2))).is_err());
 }
+#[test]
+fn outer_selectors_invalidate_on_inner_adhoc_key_switch_without_tracked_writes() {
+    let inner = Selector::<u32>::new();
+    let i_comp = inner.clone();
+    let outer_computed = Selector::computed(move || *i_comp.get_or_compute_eq("k1", || 10) + 1);
+    let outer_adhoc = Selector::<u32>::new();
+
+    // Prime all three selectors at the exact same mutation epoch (no Tracked writes at all).
+    assert_eq!(*outer_computed.read(), 11);
+    assert_eq!(
+        *outer_adhoc.get(|| *inner.get_or_compute_eq("k1", || 10) + 2),
+        12
+    );
+    assert!(!outer_computed.is_dirty());
+    assert!(!outer_adhoc.is_dirty());
+    assert_eq!(inner.revision(), 1);
+
+    // Equal-value key switch (`"k1"` -> `"k2"`, still `10`) with zero Tracked writes:
+    // MUST bump epoch so outer selectors do NOT return stale values via `verified_epoch == now`.
+    let eq_switched = inner.get_or_compute_eq("k2", || 10);
+    assert_eq!(*eq_switched, 10);
+    assert_eq!(inner.revision(), 2);
+    assert!(
+        outer_computed.is_dirty(),
+        "outer computed must be dirty after equal-value key switch"
+    );
+    assert!(
+        outer_adhoc.is_dirty(),
+        "outer ad-hoc must be dirty after equal-value key switch"
+    );
+
+    // Re-evaluate `outer_computed` (switches `inner` back to `"k1"`, rev 3) and `outer_adhoc`.
+    assert_eq!(*outer_computed.read(), 11);
+    assert_eq!(outer_computed.evaluations(), 2);
+    assert_eq!(
+        *outer_adhoc.get(|| *inner.get_or_compute_eq("k1", || 10) + 2),
+        12
+    );
+    assert_eq!(outer_adhoc.evaluations(), 2);
+    assert!(!outer_computed.is_dirty());
+    assert!(!outer_adhoc.is_dirty());
+
+    // Unequal-value key switch (`"k1"` -> `"k3"`, value `99`) with zero Tracked writes:
+    let ne_switched = inner.get_or_compute("k3", || 99);
+    assert_eq!(*ne_switched, 99);
+    assert!(
+        outer_computed.is_dirty(),
+        "outer computed must be dirty after unequal key switch"
+    );
+    assert!(
+        outer_adhoc.is_dirty(),
+        "outer ad-hoc must be dirty after unequal key switch"
+    );
+
+    // Observe updated value through a reader that queries the switched key directly.
+    let i_peek = inner.clone();
+    let mode = Rc::new(Cell::new("k1"));
+    let m_ref = Rc::clone(&mode);
+    let dyn_outer = Selector::computed(move || {
+        let k = m_ref.get();
+        *i_peek.get_or_compute(k, || if k == "k1" { 10 } else { 99 })
+    });
+    assert_eq!(*dyn_outer.read(), 10);
+    assert!(!dyn_outer.is_dirty());
+    mode.set("k3");
+    let _ = inner.get_or_compute("k3", || 99);
+    assert!(dyn_outer.is_dirty());
+    assert_eq!(
+        *dyn_outer.read(),
+        99,
+        "outer computed must observe new value after key switch"
+    );
+}

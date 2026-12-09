@@ -836,10 +836,20 @@ fn memo_selector_cutoff_guard_reentry_panic_and_adhoc_parity() {
     rt.frame(0.0);
     assert_eq!(rt.state.builds.get(), 1);
 
+    // Equal-value and unequal-value ad-hoc key switches with zero Tracked writes must rebuild.
+    let _ = rt.state.parity.get_or_compute_eq("alt-eq", || true);
+    rt.invalidate();
+    rt.frame(0.0);
+    assert_eq!(rt.state.builds.get(), 2);
+    let _ = rt.state.parity.get_or_compute("alt-ne", || false);
+    rt.invalidate();
+    rt.frame(0.0);
+    assert_eq!(rt.state.builds.get(), 3);
+
     // Un-revalidated ad-hoc input mutation conservatively rebuilds.
     rt.update(|s, _| *s.parity_in = 6);
     rt.frame(0.0);
-    assert_eq!(rt.state.builds.get(), 2);
+    assert_eq!(rt.state.builds.get(), 4);
 
     // Moving index out of bounds validates `valid` before lower-id `item` (no OOB panic).
     rt.update(|s, _| {
@@ -847,7 +857,7 @@ fn memo_selector_cutoff_guard_reentry_panic_and_adhoc_parity() {
         rune::Tracked::touch(&s.idx);
     });
     rt.frame(0.0);
-    assert_eq!(rt.state.builds.get(), 3);
+    assert_eq!(rt.state.builds.get(), 5);
     assert_eq!(rt.state.item.evaluations(), 1);
 
     // Panic inside selector during frame validation unwinds without poisoning SCOPES.
