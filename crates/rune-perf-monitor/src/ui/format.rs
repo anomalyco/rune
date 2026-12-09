@@ -1,0 +1,287 @@
+//! Numeric, memory, cache, activity, and stage label formatters for [`super::PerfPanel`].
+//!
+//! Guards against IEEE 754 negative zero (`-0.0`) and never rounds sub-budget percentile values
+//! in `[budget - 0.05, budget)` up to the budget threshold.
+
+use rune::FrameStage;
+use rune_perf::live::CacheCounts;
+
+use crate::ui::ring::DEFAULT_BUDGET_MS;
+use crate::ui::snapshot::BinMetrics;
+use crate::{Activity, Capture, StageGroup};
+
+/// Formats `v` to one decimal place, eliminating IEEE 754 `"-0.0"`.
+pub fn format_1(v: Option<f64>) -> String {
+    let Some(v) = v.filter(|x| x.is_finite()) else {
+        return "—".to_owned();
+    };
+    let s = format!("{v:.1}");
+    if s == "-0.0" { "0.0".to_owned() } else { s }
+}
+
+/// Formats `v` to two decimal places, eliminating IEEE 754 `"-0.00"`.
+pub fn format_2(v: Option<f64>) -> String {
+    let Some(v) = v.filter(|x| x.is_finite()) else {
+        return "—".to_owned();
+    };
+    let s = format!("{v:.2}");
+    if s == "-0.00" { "0.00".to_owned() } else { s }
+}
+
+/// Formats a signed MiB/s slope without negative zero.
+pub fn format_signed_rate(mb_per_sec: Option<f64>, two_decimals: bool) -> String {
+    let Some(v) = mb_per_sec.filter(|x| x.is_finite()) else {
+        return "—".to_owned();
+    };
+    let raw = if two_decimals {
+        format!("{v:.2}")
+    } else {
+        format!("{v:.1}")
+    };
+    let zero = if two_decimals { "0.00" } else { "0.0" };
+    if raw == zero || raw == format!("-{zero}") {
+        return format!("{zero} MB/s");
+    }
+    if v > 0.0 {
+        format!("+{raw} MB/s")
+    } else {
+        format!("{raw} MB/s")
+    }
+}
+
+/// Formats a quantile bin concisely without rounding sub-budget values up to `budget` or
+/// emitting negative zero (`"-0.0"`).
+pub fn format_bin_short(bin: Option<BinMetrics>, budget_ms: f64) -> String {
+    let Some(bin) = bin.filter(|b| b.lower_ms.is_finite()) else {
+        return "—".to_owned();
+    };
+    let v = if bin.lower_ms <= 0.0 && bin.lower_ms > -0.005 {
+        0.0
+    } else {
+        bin.lower_ms
+    };
+    if bin.upper_exclusive_ms.is_none() {
+        return format!("≥{}", v.round() as i64);
+    }
+    let budget = if budget_ms.is_finite() && budget_ms > 0.0 {
+        budget_ms
+    } else {
+        f64::from(DEFAULT_BUDGET_MS)
+    };
+    let rounded_1 = (v * 10.0).round() / 10.0;
+    let s = if v < budget && rounded_1 >= budget {
+        let rounded_2 = (v * 100.0).round() / 100.0;
+        if rounded_2 >= budget {
+            let floored = (v * 100.0).floor() / 100.0;
+            format!("{floored:.2}")
+        } else {
+            format!("{v:.2}")
+        }
+    } else {
+        format!("{v:.1}")
+    };
+    if s == "-0.0" {
+        "0.0".to_owned()
+    } else if s == "-0.00" {
+        "0.00".to_owned()
+    } else {
+        s
+    }
+}
+
+/// Formats a signed rest-reclaim delta in MiB (`drop_mb > 0` means RSS dropped -> `"-N MB"`,
+/// `drop_mb < 0` means RSS grew -> `"+N MB"`, `0` -> `"0 MB"`).
+pub fn format_rest_drop_mb(drop_mb: i64) -> String {
+    if drop_mb > 0 {
+        format!("-{} MB", drop_mb.unsigned_abs())
+    } else if drop_mb < 0 {
+        format!("+{} MB", drop_mb.unsigned_abs())
+    } else {
+        "0 MB".to_owned()
+    }
+}
+
+/// Formats a quantile bin interval for plain-text summary reports.
+pub fn format_bin_range(bin: Option<BinMetrics>) -> String {
+    let Some(bin) = bin.filter(|b| b.lower_ms.is_finite()) else {
+        return "none".to_owned();
+    };
+    match bin.upper_exclusive_ms.filter(|u| u.is_finite()) {
+        Some(upper) => format!("[{:.2}, {:.2}) ms", bin.lower_ms, upper),
+        None => format!(">={:.2} ms", bin.lower_ms),
+    }
+}
+
+/// Formats a byte count in MiB/GiB (`compact = true` emits `"142M"` / `"1.2G"`).
+pub fn format_bytes_mb(bytes: Option<u64>, compact: bool) -> String {
+    let Some(bytes) = bytes else {
+        return "—".to_owned();
+    };
+    let mb = (bytes as f64) / (1024.0 * 1024.0);
+    if mb >= 1024.0 {
+        let gb = mb / 1024.0;
+        if compact {
+            format!("{gb:.1}G")
+        } else {
+            format!("{gb:.2} GB")
+        }
+    } else if compact {
+        format!("{}M", mb.round() as u64)
+    } else {
+        format!("{} MB", mb.round() as u64)
+    }
+}
+
+/// Formats an application memory gauge byte count with KiB/B precision for small caches.
+pub fn format_bytes_gauge(bytes: u64) -> String {
+    const KIB: f64 = 1024.0;
+    const MIB: f64 = 1024.0 * 1024.0;
+    const GIB: f64 = 1024.0 * 1024.0 * 1024.0;
+    let b = bytes as f64;
+    if b >= GIB {
+        format!("{:.2} GB", b / GIB)
+    } else if b >= MIB {
+        format!("{:.1} MB", b / MIB)
+    } else if b >= KIB {
+        format!("{} KB", (b / KIB).round() as u64)
+    } else {
+        format!("{bytes} B")
+    }
+}
+
+/// Formats mean UI-thread allocation bytes per frame (`"12 KB/f"` / `"1.4 MB/f"`).
+pub fn format_alloc_mean(mean_bytes: Option<f64>) -> String {
+    let Some(bytes) = mean_bytes.filter(|v| v.is_finite() && *v >= 0.0) else {
+        return "—".to_owned();
+    };
+    let kb = bytes / 1024.0;
+    if kb >= 1024.0 {
+        format!("{:.1} MB/f", kb / 1024.0)
+    } else {
+        format!("{} KB/f", kb.round() as u64)
+    }
+}
+
+/// Formats a [`Capture`] mode as a stable lowercase identifier.
+#[inline]
+pub const fn capture_label(capture: Capture) -> &'static str {
+    match capture {
+        Capture::Live => "live",
+        Capture::ArmedTrigger => "armed",
+        Capture::Frozen => "frozen",
+    }
+}
+
+/// Formats window [`Activity`] for header and tape readouts.
+pub fn format_activity(activity: Activity, compact: bool) -> String {
+    match activity {
+        Activity::Rest => "Rest".to_owned(),
+        Activity::Idle => "Idle".to_owned(),
+        Activity::Active { drawn_hz } => {
+            let hz = if drawn_hz.is_finite() && drawn_hz >= 0.0 {
+                drawn_hz.round() as u64
+            } else {
+                0
+            };
+            if compact {
+                format!("{hz}Hz")
+            } else {
+                format!("{hz} Hz")
+            }
+        }
+        Activity::PhantomWake { unchanged_hz } => {
+            let hz = if unchanged_hz.is_finite() && unchanged_hz >= 0.0 {
+                unchanged_hz.round() as u64
+            } else {
+                0
+            };
+            if compact {
+                format!("!{hz}Hz")
+            } else {
+                format!("Wake {hz} Hz")
+            }
+        }
+        Activity::Unknown => {
+            if compact {
+                "…".to_owned()
+            } else {
+                "Warming".to_owned()
+            }
+        }
+    }
+}
+
+/// Formats a [`CacheCounts`] hit rate, returning `(label, is_cold)`.
+pub fn format_cache_pct(counts: CacheCounts) -> (String, bool) {
+    let total = counts.total();
+    let Some(rate) = counts.hit_rate().filter(|r| r.is_finite()) else {
+        return ("—".to_owned(), false);
+    };
+    let pct = (rate * 100.0).clamp(0.0, 100.0);
+    let cold = total >= 50 && pct < 85.0;
+    (format!("{pct:.1}%"), cold)
+}
+
+/// Human-readable label for a [`FrameStage`].
+pub fn stage_pretty_label(stage: FrameStage) -> &'static str {
+    match stage {
+        FrameStage::SystemFontFallback => "Font fallback",
+        FrameStage::GlyphAtlas => "Glyph atlas",
+        FrameStage::TextWarm => "Text warm",
+        FrameStage::Text => "Text",
+        FrameStage::Layout => "Layout",
+        FrameStage::Apply => "Apply",
+        FrameStage::Paint => "Paint",
+        FrameStage::View => "View",
+        FrameStage::Commit => "Commit",
+        FrameStage::Encode => "Encode",
+        FrameStage::Submit => "Submit",
+        FrameStage::Upload => "Upload",
+        FrameStage::Runtime => "Runtime",
+        FrameStage::Redraw => "Redraw",
+        FrameStage::DisplayLink => "Display link",
+        FrameStage::Acquire => "Acquire",
+        FrameStage::Present => "Present",
+        _ => "Other",
+    }
+}
+
+/// Canonical stage-group key for a [`FrameStage`].
+pub fn stage_to_group_key(stage: FrameStage) -> &'static str {
+    match crate::default_stage_group(stage) {
+        StageGroup::Host => "host",
+        StageGroup::View => "view",
+        StageGroup::Layout => "layout",
+        StageGroup::Text => "text",
+        StageGroup::Paint => "paint",
+        StageGroup::EncodeSubmit => "encodeSubmit",
+        StageGroup::Pacing => "pacing",
+        StageGroup::Other => "other",
+    }
+}
+
+/// Human-readable label for a canonical stage-group key.
+pub fn group_label(key: &str) -> &'static str {
+    match key {
+        "host" => "Runtime",
+        "text" => "Text",
+        "layout" => "Layout",
+        "paint" => "Paint",
+        "view" => "View",
+        "encodeSubmit" => "Encode",
+        "pacing" => "Pacing",
+        "other" => "Other",
+        "unattributed" => "Unattributed",
+        _ => "Other",
+    }
+}
+
+/// Formats a host-supplied span duration in microseconds as concise milliseconds.
+pub fn format_span_us(us: u64) -> String {
+    let ms = (us as f64) / 1_000.0;
+    if ms >= 10.0 {
+        format!("{ms:.1} ms")
+    } else {
+        format!("{ms:.2} ms")
+    }
+}
