@@ -36,7 +36,6 @@ impl NodeLists {
         lists
     }
 
-    #[cfg(test)]
     fn lists(&self) -> [&Vec<usize>; 11] {
         let Self { scrolls, on_layout, on_screen_layout, on_drawn_layout, drawn_rect, on_visible, on_visible_rows, on_scroll_offset, at_bottom, live, scroll_snaps } = self;
         [scrolls, on_layout, on_screen_layout, on_drawn_layout, on_visible, on_visible_rows, on_scroll_offset, at_bottom, live, scroll_snaps, drawn_rect]
@@ -47,40 +46,103 @@ impl NodeLists {
         [scrolls, on_layout, on_screen_layout, on_drawn_layout, on_visible, on_visible_rows, on_scroll_offset, at_bottom, live, scroll_snaps, drawn_rect]
     }
 
-    /// Each node, with the lists it belongs in, in the order of [`Self::lists`].
-    fn sort(nodes: &[Node], mut put: impl FnMut(usize, usize)) {
-        for (i, n) in nodes.iter().enumerate() {
-            if n.scroll.is_some() {
+    /// Classifies a single node into the lists it belongs in, in the order of [`Self::lists`].
+    #[inline]
+    fn sort_node(i: usize, n: &Node, mut put: impl FnMut(usize, usize)) {
+        let mut has_live = false;
+        if let Some(c) = n.cold.get() {
+            if c.scroll.is_some() {
                 put(0, i);
-                if n.cold.get().and_then(|c| c.scroll_snap.as_deref()).is_some_and(|s| s.snap_type.is_active())
+                if c.rare.get().and_then(|r| r.scroll_snap.as_deref()).is_some_and(|s| s.snap_type.is_active())
                     || n.handlers.get().is_some_and(|h| h.on_scroll_snap.is_some())
                 {
                     put(9, i);
                 }
             }
-            if let Some(h) = n.handlers.get() {
-                if h.on_layout.is_some() { put(1, i); }
-                if h.on_screen_layout.is_some() { put(2, i); }
-                if h.on_drawn_layout.is_some() { put(3, i); }
-                if h.drawn_rect.is_some() { put(10, i); }
-                if h.on_visible.is_some() || h.on_intersection.is_some() { put(4, i); }
-                if h.on_visible_rows.is_some() { put(5, i); }
-                if h.on_scroll_offset.is_some() { put(6, i); }
-                if h.on_at_bottom.is_some() || h.on_far_from_bottom.is_some() { put(7, i); }
+            if c.rare.get().is_some_and(|r| !r.live.is_empty()) {
+                has_live = true;
             }
-            if n.text().is_some_and(|t| t.cold.live.is_some())
-                || n.cold.get().is_some_and(|c| !c.live.is_empty())
-                || n.vis.cold.get().is_some_and(|v| {
-                    v.shader.as_ref().is_some_and(|s| s.has_live())
-                        || v.shape_builder.as_ref().is_some_and(|sb| sb.is_active())
-                })
-            { put(8, i); }
+        }
+        if let Some(h) = n.handlers.get() {
+            if h.on_layout.is_some() { put(1, i); }
+            if h.on_screen_layout.is_some() { put(2, i); }
+            if h.on_drawn_layout.is_some() { put(3, i); }
+            if h.drawn_rect.is_some() { put(10, i); }
+            if h.on_visible.is_some() || h.on_intersection.is_some() { put(4, i); }
+            if h.on_visible_rows.is_some() { put(5, i); }
+            if h.on_scroll_offset.is_some() { put(6, i); }
+            if h.on_at_bottom.is_some() || h.on_far_from_bottom.is_some() { put(7, i); }
+        }
+        if has_live
+            || n.text().is_some_and(|t| t.cold.live.is_some())
+            || n.vis.cold.get().is_some_and(|v| {
+                v.shader.as_ref().is_some_and(|s| s.has_live())
+                    || v.shape_builder.as_ref().is_some_and(|sb| sb.is_active())
+            })
+        {
+            put(8, i);
+        }
+    }
+
+    /// Each node, with the lists it belongs in, in the order of [`Self::lists`].
+    fn sort(nodes: &[Node], mut put: impl FnMut(usize, usize)) {
+        for (i, n) in nodes.iter().enumerate() {
+            Self::sort_node(i, n, &mut put);
+        }
+    }
+
+    pub(in crate::runtime) fn clear(&mut self) {
+        for list in self.lists_mut() {
+            list.clear();
+        }
+    }
+
+    #[inline]
+    pub(in crate::runtime) fn push_node(&mut self, i: usize, n: &Node) {
+        let mut lists = self.lists_mut();
+        Self::sort_node(i, n, |k, idx| lists[k].push(idx));
+    }
+
+    /// Carries every sparse list's indices within `old_start..old_end` from `prev` into `self`,
+    /// shifted to `new_start..new_start + (old_end - old_start)`.
+    #[inline]
+    pub(in crate::runtime) fn carry_range(&mut self, prev: &Self, old_start: usize, old_end: usize, new_start: usize) {
+        for (src, dst) in prev.lists().into_iter().zip(self.lists_mut()) {
+            if src.is_empty() {
+                continue;
+            }
+            let lo = src.partition_point(|&i| i < old_start);
+            for &oi in &src[lo..] {
+                if oi >= old_end {
+                    break;
+                }
+                dst.push(new_start + (oi - old_start));
+            }
+        }
+    }
+
+    pub(in crate::runtime) fn copy_from(&mut self, src: &Self) {
+        for (s, d) in src.lists().into_iter().zip(self.lists_mut()) {
+            d.clear();
+            d.extend_from_slice(s);
+        }
+    }
+
+    pub(in crate::runtime) fn rest(&mut self) {
+        for list in self.lists_mut() {
+            crate::runtime::rest::shrink_vec(list, 16);
+        }
+    }
+
+    pub(in crate::runtime) fn rest_clear(&mut self) {
+        for list in self.lists_mut() {
+            crate::runtime::rest::shrink_clear(list, 16);
         }
     }
 
     fn fill(&mut self, nodes: &[Node]) {
+        self.clear();
         let mut lists = self.lists_mut();
-        for list in &mut lists { list.clear(); }
         Self::sort(nodes, |k, i| lists[k].push(i));
     }
 
@@ -147,6 +209,32 @@ impl types::TreeState {
         #[cfg(test)]
         assert!(lists.describe(&self.nodes), "the kept node lists are out of step with the nodes");
         Rc::clone(lists)
+    }
+
+    /// Installs `NodeLists` for `self.nodes` as of `commit` from a pre-scanned `present` summary
+    /// covering `0..present_len`, scanning only any exiting tail nodes in `present_len..nodes.len()`
+    /// and stamping the cache so `node_lists(commit)` hits in O(1).
+    pub(in crate::runtime) fn install_node_lists(&mut self, commit: u64, present: &NodeLists, present_len: usize) {
+        let made = MadeFrom { commit, nodes_gen: self.nodes_gen(), len: self.nodes.len(), at: self.nodes.as_ptr() };
+        let lists = self.lists.lists.get_or_insert_with(Rc::default);
+        let tail = &self.nodes[present_len..];
+        let populate = |out: &mut NodeLists| {
+            out.copy_from(present);
+            for (offset, n) in tail.iter().enumerate() {
+                out.push_node(present_len + offset, n);
+            }
+        };
+        match Rc::get_mut(lists) {
+            Some(out) => populate(out),
+            None => {
+                let mut out = NodeLists::default();
+                populate(&mut out);
+                *lists = Rc::new(out);
+            }
+        }
+        self.lists.made = Some(made);
+        #[cfg(test)]
+        assert!(lists.describe(&self.nodes), "the incrementally installed node lists are out of step with the nodes");
     }
 
     /// The first node at `path` that `keep` takes, as a scan from the first node finds it, but

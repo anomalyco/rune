@@ -81,6 +81,16 @@ impl CommitState {
     pub(in crate::runtime) fn advance_summary_gen(&mut self, nodes_gen: u64, ready_for_apply: bool) {
         self.apply_scratch.prev_summary.advance_gen(nodes_gen, ready_for_apply);
     }
+
+    #[inline]
+    pub(in crate::runtime) fn prev_summary_inputs(&self) -> &[usize] {
+        &self.apply_scratch.prev_summary.flags.inputs
+    }
+
+    #[inline]
+    pub(in crate::runtime) fn prev_summary_return_to(&self) -> &[usize] {
+        &self.apply_scratch.prev_summary.flags.return_to
+    }
 }
 
 impl ApplyScratch {

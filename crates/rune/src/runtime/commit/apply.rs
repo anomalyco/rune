@@ -739,7 +739,7 @@ impl RuntimeCore {
         self.commit.memo.skip_scratch = skip_spans;
         self.find_app_root();
         self.commit.commit_gen = self.commit.commit_gen.wrapping_add(1);
-        let any_loop = self.prune_detached_tables(true);
+        let any_loop = self.prune_detached_tables_from_summary(true, present_len);
         self.sync_layer_paint_order(present_len, landed, layer_order_structurally_same);
         self.refresh_modal_index();
         self.tree.built = false;
