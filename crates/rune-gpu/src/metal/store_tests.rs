@@ -435,12 +435,14 @@ fn log_tracks_up_to_64_dirty_spans_before_falling_back_to_full_copy() {
     assert_eq!(read(&device, &out), model);
 }
 
-/// Idle buffer spares stay warm across short gaps and are released back to Metal after
-/// `SPARE_IDLE_TICKS` idle submits/polls without a storage swap.
+/// Idle buffer spares stay warm within `SPARE_IDLE_COOLDOWN` (avoiding thrashing on
+/// intermittent updates) and are released back to Metal once the cooldown elapses or on a full
+/// `PollType::wait_indefinitely()` drain.
 #[test]
 fn idle_spares_trim_after_cooldown_and_reclaim_metal_buffers() {
     use wgpu::BufferUsages as B;
     let (device, queue) = gpu();
+    let shared = device.as_custom::<MetalDevice>().unwrap().shared.clone();
     let source = buffer(&device, 4096, B::COPY_SRC | B::COPY_DST);
     let out = buffer(&device, 4096, B::COPY_DST | B::MAP_READ);
     let initial = vec![0xABu8; 4096];
@@ -454,25 +456,37 @@ fn idle_spares_trim_after_cooldown_and_reclaim_metal_buffers() {
     assert!(write_in_place(&source, 0, &updated));
     assert_eq!(swaps(&source).0, 1, "one spare retained after swap");
 
-    // Submitting + waiting once keeps the spare warm (cooldown not reached yet).
+    // Waiting on a specific submission and polling within the 2 s cooldown keeps the spare warm.
     let idx = queue.submit([cb]);
     device.poll(wgpu::PollType::Wait { submission_index: Some(idx), timeout: None }).unwrap();
-    assert_eq!(swaps(&source).0, 1, "spare stays warm during active frames");
+    for _ in 0..8 {
+        device.poll(wgpu::PollType::Poll).unwrap();
+    }
+    assert_eq!(swaps(&source).0, 1, "spare stays warm before cooldown elapses");
 
     #[cfg(feature = "test-gpu-counters")]
     let live_with_spare = live(&device);
 
-    // Drive idle polls through the cooldown threshold so the idle spare is released.
-    for _ in 0..super::store::SPARE_IDLE_TICKS {
-        device.poll(wgpu::PollType::Poll).unwrap();
-    }
+    // Advancing past `SPARE_IDLE_COOLDOWN` trims the idle spare and frees its Metal buffer.
+    shared.trim_spares_at(std::time::Instant::now() + super::store::SPARE_IDLE_COOLDOWN, false);
     assert_eq!(swaps(&source).0, 0, "idle spare must be trimmed after cooldown");
     #[cfg(feature = "test-gpu-counters")]
     assert_eq!(live(&device), live_with_spare - 1, "trimmed spare released its Metal buffer");
 
-    // Subsequent writes and copies still land intact.
+    // Re-seed a spare and verify full-drain `PollType::wait_indefinitely()` trims immediately.
     let mut enc2 = device.create_command_encoder(&Default::default());
     enc2.copy_buffer_to_buffer(&source, 0, &out, 0, 4096);
-    queue.submit([enc2.finish()]);
-    assert_eq!(read(&device, &out), updated);
+    let cb2 = enc2.finish();
+    let latest = vec![0xEFu8; 4096];
+    assert!(write_in_place(&source, 0, &latest));
+    assert_eq!(swaps(&source).0, 1, "spare re-allocated for second swap");
+    queue.submit([cb2]);
+    device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
+    assert_eq!(swaps(&source).0, 0, "full Wait drain trims idle spare immediately");
+
+    // Subsequent writes and copies still land intact.
+    let mut enc3 = device.create_command_encoder(&Default::default());
+    enc3.copy_buffer_to_buffer(&source, 0, &out, 0, 4096);
+    queue.submit([enc3.finish()]);
+    assert_eq!(read(&device, &out), latest);
 }

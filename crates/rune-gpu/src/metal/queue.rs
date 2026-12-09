@@ -12,7 +12,7 @@ use wgpu::custom::*;
 use crate::lazy_init::{Event, SubresourceRange};
 use super::encode::{MetalCommandBuffer, TextureCopy, buffer_to_texture, is_full_mip, place, replace_texture};
 use super::resource::{BufferRaw, MetalBuffer, MetalTexture};
-use super::submit::{Callback, Held, Keep};
+use super::submit::{Callback, Held, Keep, Pending};
 use super::surface::MetalOutput;
 use super::write_check::{BufferSide, Span, check_write, check_write_buffer};
 use super::Shared;
@@ -146,19 +146,20 @@ impl QueueInterface for MetalQueue {
                 let Some(recorded) = buffer.as_custom::<MetalCommandBuffer>().and_then(MetalCommandBuffer::take) else { continue };
                 self.0.flush_held(&mut st);
                 let drawable = recorded.drawable;
+                let has_external_wait = recorded.has_external_wait;
                 let (cb, keep) = recorded.close();
                 st.last += 1;
                 let value = st.last;
                 if drawable {
-                    st.held = Some(Held { cb, value, keep });
+                    st.held = Some(Held { cb, value, keep, has_external_wait });
                 } else {
-                    self.0.commit_pending(&mut st, value, cb, keep, None);
+                    self.0.commit_pending(&mut st, Pending { value, cb, keep, drawable: None, has_external_wait });
                 }
             }
             st.last
         };
         self.0.retire();
-        self.0.tick_spares();
+        self.0.trim_spares(false);
         last
     }
     fn get_timestamp_period(&self) -> f32 { self.0.timestamp_period }
@@ -170,7 +171,7 @@ impl QueueInterface for MetalQueue {
         let mtl_drawable = ProtocolObject::<dyn MTLDrawable>::from_ref(&**drawable);
         let wait_cb = {
             let mut st = self.0.lock();
-            let Held { cb, value, keep } = match st.held.take() {
+            let Held { cb, value, keep, has_external_wait } = match st.held.take() {
                 Some(held) => held,
                 None => {
                     let Some(cb) = self.0.command_buffer() else {
@@ -182,14 +183,14 @@ impl QueueInterface for MetalQueue {
                     #[cfg(debug_assertions)]
                     cb.setLabel(Some(&NSString::from_str("rune metal present")));
                     st.last += 1;
-                    Held { cb, value: st.last, keep: Keep::default() }
+                    Held { cb, value: st.last, keep: Keep::default(), has_external_wait: false }
                 }
             };
             if !output.transaction {
                 cb.presentDrawable(mtl_drawable);
             }
             let wait_cb = output.transaction.then(|| cb.clone());
-            self.0.commit_pending(&mut st, value, cb, keep, Some(drawable.clone()));
+            self.0.commit_pending(&mut st, Pending { value, cb, keep, drawable: Some(drawable.clone()), has_external_wait });
             st.frames.push_back(value);
             wait_cb
         };

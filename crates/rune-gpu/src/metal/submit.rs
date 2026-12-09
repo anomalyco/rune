@@ -3,7 +3,7 @@
 
 use std::any::Any;
 use std::collections::VecDeque;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
 #[cfg(debug_assertions)]
@@ -28,6 +28,11 @@ use super::{Obj, Shared};
 
 /// Total `MTLBlitCommandEncoder` instances created across Metal devices in this process.
 static BLIT_ENCODERS_CREATED: AtomicU64 = AtomicU64::new(0);
+
+fn gpu_log_enabled() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| rune_core::env::var_os("RUNE_GPU_LOG").is_some_and(|v| v != "0"))
+}
 
 /// What a command buffer uses, kept alive until it completes, plus in-flight shared texture
 /// usage guards decremented when the buffer retires or is dropped.
@@ -106,11 +111,12 @@ pub(super) enum Callback {
 }
 
 /// A committed command buffer and the resources it references without retaining.
-struct Pending {
-    value: u64,
-    cb: Obj<dyn MTLCommandBuffer>,
-    keep: Keep,
-    drawable: Option<Obj<dyn CAMetalDrawable>>,
+pub(super) struct Pending {
+    pub(super) value: u64,
+    pub(super) cb: Obj<dyn MTLCommandBuffer>,
+    pub(super) keep: Keep,
+    pub(super) drawable: Option<Obj<dyn CAMetalDrawable>>,
+    pub(super) has_external_wait: bool,
 }
 
 /// A frame's command buffer waiting for `present` so `presentDrawable` lands on the same buffer.
@@ -118,6 +124,7 @@ pub(super) struct Held {
     pub(super) cb: Obj<dyn MTLCommandBuffer>,
     pub(super) value: u64,
     pub(super) keep: Keep,
+    pub(super) has_external_wait: bool,
 }
 
 #[derive(Default)]
@@ -199,12 +206,12 @@ impl Shared {
     fn note_blit_encoder(&self) {
         let total = BLIT_ENCODERS_CREATED.fetch_add(1, Ordering::Relaxed) + 1;
         let device = self.blit_encoders.fetch_add(1, Ordering::Relaxed) + 1;
-        if rune_core::env::var_os("RUNE_GPU_LOG").is_some_and(|v| v != "0") {
+        if gpu_log_enabled() {
             eprintln!("rune: metal blit encoder #{total} (device #{device})");
         }
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, target_os = "macos"))]
     pub(super) fn blit_encoders(&self) -> u64 {
         self.blit_encoders.load(Ordering::Relaxed)
     }
@@ -277,22 +284,15 @@ impl Shared {
 
     /// Signals `value` on the shared event, commits `cb`, and tracks `cb` with its unretained
     /// resources until Metal marks `cb` completed.
-    pub(super) fn commit_pending(
-        &self,
-        st: &mut State,
-        value: u64,
-        cb: Obj<dyn MTLCommandBuffer>,
-        keep: Keep,
-        drawable: Option<Obj<dyn CAMetalDrawable>>,
-    ) {
-        cb.encodeSignalEvent_value(ProtocolObject::<dyn MTLEvent>::from_ref(&*self.event), value);
-        cb.commit();
-        st.retire.push_back(Pending { value, cb, keep, drawable });
+    pub(super) fn commit_pending(&self, st: &mut State, pending: Pending) {
+        pending.cb.encodeSignalEvent_value(ProtocolObject::<dyn MTLEvent>::from_ref(&*self.event), pending.value);
+        pending.cb.commit();
+        st.retire.push_back(pending);
     }
 
     pub(super) fn flush_held(&self, st: &mut State) {
-        if let Some(Held { cb, value, keep }) = st.held.take() {
-            self.commit_pending(st, value, cb, keep, None);
+        if let Some(Held { cb, value, keep, has_external_wait }) = st.held.take() {
+            self.commit_pending(st, Pending { value, cb, keep, drawable: None, has_external_wait });
         }
     }
 
@@ -306,7 +306,7 @@ impl Shared {
         let Some(Clears { cb, keep }) = st.clears.take() else { return };
         st.last += 1;
         let value = st.last;
-        self.commit_pending(st, value, cb, keep, None);
+        self.commit_pending(st, Pending { value, cb, keep, drawable: None, has_external_wait: false });
     }
 
     pub(super) fn commit_uploads(&self, st: &mut State) {
@@ -314,7 +314,7 @@ impl Shared {
         blit.endEncoding();
         st.last += 1;
         let value = st.last;
-        self.commit_pending(st, value, cb, keep, None);
+        self.commit_pending(st, Pending { value, cb, keep, drawable: None, has_external_wait: false });
     }
 
     /// Encodes lazy clear-only render passes into the pre-submit clears command buffer.
@@ -452,7 +452,7 @@ impl Shared {
         k.extend(keep);
         st.last += 1;
         let value = st.last;
-        self.commit_pending(&mut st, value, cb, k, None);
+        self.commit_pending(&mut st, Pending { value, cb, keep: k, drawable: None, has_external_wait: false });
         true
     }
 
@@ -504,12 +504,25 @@ impl Shared {
             if submitted == 0 || total > submitted {
                 return false;
             }
+            // Refuse to block when any pending or held buffer up to `target` waits on an
+            // external `MTLEvent`: its signaler may live on another queue or API, so blocking
+            // here could stall unboundedly; fall back to staging instead.
             if in_held > 0 {
+                let Some(held) = st.held.as_ref() else { return false };
+                if held.has_external_wait || st.retire.iter().any(|p| p.has_external_wait && !completed(&p.cb)) {
+                    return false;
+                }
+                let value = held.value;
                 self.flush_held(&mut st);
-            }
-            match st.retire.iter().rev().find(|p| p.keep.uses_texture(uses)) {
-                Some(p) => p.value,
-                None => return false,
+                value
+            } else {
+                let Some(value) = st.retire.iter().rev().find(|p| p.keep.uses_texture(uses)).map(|p| p.value) else {
+                    return false;
+                };
+                if st.retire.iter().any(|p| p.value <= value && p.has_external_wait && !completed(&p.cb)) {
+                    return false;
+                }
+                value
             }
         };
         loop {
@@ -605,7 +618,7 @@ impl Shared {
             // Empty only as of the value retire ran callbacks up to: work finishing after it
             // still has callbacks to run, so the caller polls again.
             let done = self.retire();
-            self.tick_spares();
+            self.trim_spares(false);
             let st = self.lock();
             let idle = done >= st.last && st.queue_empty();
             return Ok(if idle { wgpu::PollStatus::QueueEmpty } else { wgpu::PollStatus::Poll });
@@ -620,8 +633,11 @@ impl Shared {
         if let Some(t) = timeout {
             if t.is_zero() {
                 let done = self.retire();
-                self.tick_spares();
-                if done < target { return Err(wgpu::PollError::Timeout); }
+                if done < target {
+                    self.trim_spares(false);
+                    return Err(wgpu::PollError::Timeout);
+                }
+                self.trim_spares(submission_index.is_none());
                 let st = self.lock();
                 return Ok(if st.queue_empty() { wgpu::PollStatus::QueueEmpty } else { wgpu::PollStatus::WaitSucceeded });
             }
@@ -642,7 +658,7 @@ impl Shared {
             cb.waitUntilCompleted();
         }
         self.retire_inner(true, true);
-        self.tick_spares();
+        self.trim_spares(submission_index.is_none());
         let st = self.lock();
         Ok(if st.queue_empty() { wgpu::PollStatus::QueueEmpty } else { wgpu::PollStatus::WaitSucceeded })
     }
@@ -674,7 +690,7 @@ impl Shared {
             self.commit_uploads(&mut st);
             st.last += 1;
             let value = st.last;
-            self.commit_pending(&mut st, value, cb, Keep::default(), None);
+            self.commit_pending(&mut st, Pending { value, cb, keep: Keep::default(), drawable: None, has_external_wait: false });
         }
         self.retire();
     }

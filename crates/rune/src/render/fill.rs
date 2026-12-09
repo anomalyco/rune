@@ -103,6 +103,11 @@ impl FillPass {
     /// Records the fills `stage` wrote into `encoder`: one pass a page, each drawing into it.
     fn encode(&self, encoder: &mut wgpu::CommandEncoder, pages: &[(&wgpu::Texture, std::ops::Range<u32>)]) {
         for (texture, range) in pages {
+            debug_assert!(
+                texture.height().is_power_of_two() && (ATLAS_START_ROWS..=ATLAS_SIZE).contains(&texture.height()),
+                "atlas page height {} outside expected power-of-two range {ATLAS_START_ROWS}..={ATLAS_SIZE}",
+                texture.height(),
+            );
             let slot = ((texture.height() / ATLAS_START_ROWS).max(1).ilog2() as usize)
                 .min(self.binds.len().saturating_sub(1));
             let view = texture.create_view(&Default::default());
