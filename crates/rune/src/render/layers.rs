@@ -147,6 +147,10 @@ pub(super) struct Layers {
     /// generation it was made against, and a parked target is bound again only when a layer takes
     /// it in a later one.
     bindings: u64,
+    /// Monotonic counters bumped when glyph/outline or image atlas texels mutate, invalidating
+    /// implicit frame-to-frame reuse of unchanged isolated layer targets.
+    pub(super) atlas_content_gen: u64,
+    pub(super) image_content_gen: u64,
     cache_budget: u64,
     budget_sync: BudgetSync,
     frame_stamp: u64,
@@ -279,6 +283,8 @@ impl Default for Layers {
             page_bindings: PageBindings::default(),
             allocations: 0,
             bindings: 0,
+            atlas_content_gen: 1,
+            image_content_gen: 1,
             cache_budget: DEFAULT_CACHE_BUDGET,
             budget_sync: BudgetSync::Default(DEFAULT_CACHE_BUDGET),
             frame_stamp: 0,
@@ -335,6 +341,11 @@ pub(super) struct Target {
     content_size: [f32; 2],
     /// The `Layers::bindings` generation the base bind group was made against.
     binding: u64,
+    /// Content fingerprint of this target's last uncached render, whether `encode_layers_timed`
+    /// has encoded it, and whether the current frame may reuse it without re-rendering.
+    rendered_sig: Option<scan::LayerRenderSig>,
+    encoded: std::sync::atomic::AtomicBool,
+    skip_render: bool,
     /// Test-only: the outline texture's height the base bind group was made against.
     #[cfg(test)]
     outline_rows: u32,
@@ -455,6 +466,7 @@ impl Renderer {
             let pools = Pools { slots: &layers.targets, retained: &layers.retained, spare: &layers.spare, bpp };
             layers.planner.decide(&layers.plan, &pools, mono_budget, isolate, max_dim, self.max_texture_dim);
             self.commit(device);
+            self.update_layer_render_reuse(instances);
             self.paint_layers(device, &staging);
             self.upload_layer_masks(device, &staging);
             self.upload_layer_motion_blurs(device, &staging);
@@ -530,6 +542,7 @@ impl Renderer {
                     // The plan's `Drop`s trim the spares; nothing trims here.
                     if let Some(mut t) = self.layers.targets[slot].take() {
                         t.cache = None;
+                        t.invalidate_render_reuse();
                         t.clear_page_bindings();
                         self.layers.spare.push(t);
                     }
@@ -541,6 +554,7 @@ impl Renderer {
                         Kept::Retained(at) => self.layers.retained.swap_remove(at),
                         Kept::Spare(at) => self.layers.spare.swap_remove(at),
                     };
+                    t.invalidate_render_reuse();
                     // A target parked before the atlas or outline texture changed binds it now,
                     // once; a spare no layer takes again never makes a bind group at all.
                     self.rebind_if_stale(device, &mut t);
@@ -548,10 +562,14 @@ impl Renderer {
                 }
                 Move::Create { slot, size } => self.layers.targets[slot] = Some(self.make_target(device, size)),
                 Move::Unblur(slot) => {
-                    if let Some(t) = self.layers.targets[slot].as_mut() { t.blur = None; }
+                    if let Some(t) = self.layers.targets[slot].as_mut() {
+                        if t.blur.take().is_some() { t.invalidate_render_reuse(); }
+                    }
                 }
                 Move::Unshader(slot) => {
-                    if let Some(t) = self.layers.targets[slot].as_mut() { t.shader = None; }
+                    if let Some(t) = self.layers.targets[slot].as_mut() {
+                        if t.shader.take().is_some() { t.invalidate_render_reuse(); }
+                    }
                 }
                 Move::Drop(Kept::Retained(at)) => { self.layers.retained.swap_remove(at); }
                 Move::Drop(Kept::Spare(at)) => { self.layers.spare.swap_remove(at); }
@@ -584,6 +602,7 @@ impl Renderer {
             bound_images: Vec::new(), bound_glyphs: Vec::new(), needed_images: Vec::new(), needed_glyphs: Vec::new(), cached_images: Vec::new(),
             blur: None, shader: None,
             cache: None, last_used: 0, content_size: [0.0; 2], binding: self.layers.bindings,
+            rendered_sig: None, encoded: std::sync::atomic::AtomicBool::new(false), skip_render: false,
             #[cfg(test)]
             outline_rows: self.uber.outlines().map_or(0, wgpu::Texture::height) }
     }
@@ -635,7 +654,7 @@ impl Renderer {
                             device, pipeline, staging, [rect[2], rect[3]], l.blur, l.blend == Blend::PlusLighter,
                         ));
                     }
-                    staging.write_buffer(&t.projection, 0, bytemuck::cast_slice(&rect));
+                    if !t.skip_render { staging.write_buffer(&t.projection, 0, bytemuck::cast_slice(&rect)); }
                     let mut quad = Instance::begin_layer(rect, l.clip, LayerSpec {
                         opacity: l.opacity, blend: l.blend, ..Default::default() });
                     if let Some(lt) = l.turn { quad = quad.with_layer_transform(lt); }

@@ -161,6 +161,7 @@ impl Renderer {
             }
             if !matches!(disposition, Disposition::Render { .. }) { continue; }
             let Some(target) = &self.layers.targets[index] else { continue };
+            if target.skip_render { continue; }
             let rect = disposition.rect();
             let draw_view = target.shader.as_ref().filter(|s| s.active()).map_or(&target.view, |s| &s.view);
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
@@ -186,7 +187,21 @@ impl Renderer {
             if let Some(blur) = &target.blur {
                 self.layers.blur.as_ref().unwrap().encode(encoder, blur, &target.view);
             }
+            target.encoded.store(true, std::sync::atomic::Ordering::Release);
         }
+    }
+
+    fn layer_composite_pipeline(&self, format: wgpu::TextureFormat) -> &wgpu::RenderPipeline {
+        #[cfg(feature = "frame-profile")]
+        let allowed = super::super::pinned_forced() != Some(false);
+        #[cfg(not(feature = "frame-profile"))]
+        let allowed = true;
+        if allowed && format == self.format
+            && let Some(p) = self.pinned.as_deref().and_then(|p| p.get(variant::PINNED_SLOT_LAYER)).and_then(Option::as_ref)
+        {
+            return p;
+        }
+        &self.layers.pipelines.iter().find(|(f, _)| *f == format).expect("Renderer::add_format first").1
     }
 
     pub(in crate::render) fn draw_layer_range(&self, pass: &mut ActivePass<'_, '_>, format: wgpu::TextureFormat, range: Range<u32>, target: Option<usize>, hook: &mut EffectBackdropHook<'_>) {
@@ -227,7 +242,7 @@ impl Renderer {
                 } else {
                     let pipeline = if self.layer_blend(target) == Blend::PlusLighter {
                         &self.layers.additive.as_ref().expect("prepared dissolve").1
-                    } else { &self.layers.pipelines.iter().find(|(f, _)| *f == format).expect("Renderer::add_format first").1 };
+                    } else { self.layer_composite_pipeline(format) };
                     pass.set_pipeline(pipeline);
                     pass.set_bind_group(0, &t.composite, &[]);
                     pass.set_vertex_buffer(0, t.quad.slice(..));
@@ -238,9 +253,7 @@ impl Renderer {
             {
                 let pipeline = if self.layer_blend(target) == Blend::PlusLighter {
                     &self.layers.additive.as_ref().expect("prepared dissolve").1
-                } else {
-                    &self.layers.pipelines.iter().find(|(f, _)| *f == format).expect("Renderer::add_format first").1
-                };
+                } else { self.layer_composite_pipeline(format) };
                 pass.set_pipeline(pipeline);
                 for tile in &al.tiles {
                     pass.set_bind_group(0, &tile.target.composite, &[]);

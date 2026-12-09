@@ -258,6 +258,7 @@ impl Layers {
             return;
         }
         t.cache = None;
+        t.invalidate_render_reuse();
         t.clear_page_bindings();
         self.spare.push(t);
         self.trim_spare(limit);
@@ -341,6 +342,7 @@ impl Renderer {
     pub(crate) fn clear_layer_cache_tags(&mut self) {
         for t in self.layers.targets.iter_mut().flatten().chain(&mut self.layers.retained) {
             t.cache = None;
+            t.invalidate_render_reuse();
         }
         let bpp = u64::from(self.layer_format().block_copy_size(None).unwrap());
         self.layers.clear_tiled_cache_tags(spare_bytes_for_bpp(bpp));
@@ -725,7 +727,7 @@ impl Renderer {
             let Some(t) = t else { continue };
             stats.targets += 1;
             stats.bytes += Self::target_bytes(t);
-            if matches!(self.layers.planner.dispositions.get(index), Some(Disposition::Render { .. })) {
+            if matches!(self.layers.planner.dispositions.get(index), Some(Disposition::Render { .. })) && !t.skip_render {
                 stats.extra_passes += 1
                     + usize::from(t.shader.as_ref().is_some_and(element_shader::Scratch::active))
                     + t.blur.as_ref().map_or(0, layer_blur::Scratch::passes);

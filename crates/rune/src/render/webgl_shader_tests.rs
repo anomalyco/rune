@@ -135,7 +135,7 @@ fn shipped_shaders_translate_to_valid_webgl2_glsl_es_300() {
         ("backdrop_blit.wgsl".into(), pass::BACKDROP_BLIT_WGSL.into(), Vec::new()),
         ("video.wgsl".into(), video.into(), Vec::new()),
     ];
-    for kind in [variant::PINNED[0], variant::PINNED[1], variant::PINNED[2], super::Kind::Image.as_u32()] {
+    for kind in [variant::PINNED[0], variant::PINNED[1], variant::PINNED[2], super::Kind::Image.as_u32(), super::Kind::Layer.as_u32()] {
         let src = variant::pinned_wgsl(kind).expect("pinned_wgsl");
         cases.push((format!("uber_pinned_k{kind}"), src, Vec::new()));
         let csrc = variant::pinned_classic_wgsl(kind).expect("pinned_classic_wgsl");

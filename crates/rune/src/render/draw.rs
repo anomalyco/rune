@@ -259,7 +259,7 @@ impl Renderer {
         );
         let pinned = self.pinned.as_deref().and_then(|p| {
             let ready = pinned_mask(p);
-            (pinned_enabled && ready.iter().any(|&on| on)).then_some((p, ready))
+            (pinned_enabled && has_draw_pinned(ready)).then_some((p, ready))
         });
         // Frame-profile builds: `RUNE_PINNED=off` draws every span with the general shader, `all` splits every span
         // whatever its runs; the screen comparison runs both against the general build.
@@ -663,30 +663,27 @@ fn pinned_mask(pinned: &[Option<wgpu::RenderPipeline>]) -> [bool; variant::PINNE
     std::array::from_fn(|i| pinned.get(i).and_then(Option::as_ref).is_some())
 }
 
-/// Whether `span` splits into few enough pipeline runs to draw them with the pinned pipelines:
-/// one run, `<= MAX_RUNS` of `MIN_RUN` instances on average on DX12, or on Vulkan (with pinned
-/// image / outline-free atlas-glyph pipelines) up to `MAX_IMAGE_SPAN_RUNS` bounded by
-/// `IMAGE_RUN_BUDGET` runs per large tile plus `len / MIN_RUN` (or `MIN_VULKAN_RUN` instances/run
-/// for overlay-only chip spans without large tile fills).
-fn few_pipeline_runs(
-    kinds: &[RunKind],
-    span: std::ops::Range<u32>,
-    pinned: [bool; variant::PINNED_SLOTS],
-    lcd_pass: bool,
-) -> bool {
+#[inline]
+fn has_draw_pinned(ready: [bool; variant::PINNED_SLOTS]) -> bool {
+    ready[..variant::PINNED_SLOT_LAYER].iter().any(|&on| on)
+}
+
+/// Whether `span` splits into few enough pipeline runs to draw them with pinned pipelines:
+/// `<= MAX_RUNS` of `MIN_RUN` instances on DX12, or on Vulkan up to `MAX_IMAGE_SPAN_RUNS`
+/// bounded by `IMAGE_RUN_BUDGET` per large tile plus `len / min_run` (`MIN_VULKAN_RUN` with
+/// outline-free `PinnedGlyphAtlas`, else `MIN_RUN`).
+fn few_pipeline_runs(kinds: &[RunKind], span: std::ops::Range<u32>, pinned: [bool; variant::PINNED_SLOTS], lcd_pass: bool) -> bool {
     let len = span.len();
-    let start = (span.start as usize).min(kinds.len());
-    let end = (span.end as usize).min(kinds.len());
+    let (start, end) = ((span.start as usize).min(kinds.len()), (span.end as usize).min(kinds.len()));
     let has_image_pinned = pinned[variant::PINNED_SLOT_IMAGE] || pinned[variant::PINNED_SLOT_IMAGE_FAST];
     let has_atlas_glyph = pinned[variant::PINNED_SLOT_GLYPH_ATLAS];
     let large_tiles = if has_image_pinned || has_atlas_glyph {
         kinds[start..end].iter().filter(|k| k.is_large_pinned_tile(pinned, has_atlas_glyph)).count()
-    } else {
-        0
-    };
+    } else { 0 };
     if large_tiles > 0 {
         let runs = pipeline_runs(kinds, span, pinned, lcd_pass).take(MAX_IMAGE_SPAN_RUNS + 1).count();
-        let budget = large_tiles.saturating_mul(IMAGE_RUN_BUDGET).saturating_add(len / MIN_RUN);
+        let min_run = if has_atlas_glyph { MIN_VULKAN_RUN } else { MIN_RUN };
+        let budget = large_tiles.saturating_mul(IMAGE_RUN_BUDGET).saturating_add(len / min_run);
         return runs <= 1 || (runs <= MAX_IMAGE_SPAN_RUNS && runs <= budget);
     }
     if has_atlas_glyph {
@@ -730,30 +727,34 @@ pub(super) fn pipeline_runs(
 }
 
 #[derive(Clone, Copy)]
-enum HybridTier { Full, FillHeavy, ImagesOnly }
+enum HybridTier { Full, LongGlyphs, FillHeavy, ImagesOnly }
 
 fn for_each_hybrid_run(
     kinds: &[RunKind], span: std::ops::Range<u32>, pinned: [bool; variant::PINNED_SLOTS],
     lcd_pass: bool, tier: HybridTier, mut emit: impl FnMut(std::ops::Range<u32>, RunPipeline),
 ) {
     let fallback = fallback_pipeline(lcd_pass);
-    let mut open: Option<(std::ops::Range<u32>, RunPipeline)> = None;
+    let glyph_min = if pinned[variant::PINNED_SLOT_GLYPH_ATLAS] { MIN_VULKAN_RUN } else { MIN_RUN };
+    // Unmerged solo runs keep their original specialized slot instead of `fallback` (zero extra draws).
+    let mut open: Option<(std::ops::Range<u32>, RunPipeline, Option<RunPipeline>)> = None;
     for (run, slot) in pipeline_runs(kinds, span, pinned, lcd_pass) {
         let slice = &kinds[(run.start as usize).min(kinds.len())..(run.end as usize).min(kinds.len())];
         let promoted = match (tier, slot) {
             (_, RunPipeline::PinnedImageFast | RunPipeline::PinnedImage) => slice.iter().any(|k| k.is_large_pinned_tile(pinned, false)),
-            (HybridTier::Full | HybridTier::FillHeavy, RunPipeline::PinnedRect) => slice.contains(&RunKind::RectLarge),
-            (HybridTier::Full | HybridTier::FillHeavy, RunPipeline::PinnedShadow) => true,
-            (HybridTier::Full, RunPipeline::PinnedGlyph | RunPipeline::PinnedGlyphAtlas) => run.len() >= MIN_RUN,
+            (HybridTier::Full | HybridTier::LongGlyphs | HybridTier::FillHeavy, RunPipeline::PinnedRect) => slice.contains(&RunKind::RectLarge),
+            (HybridTier::Full | HybridTier::LongGlyphs | HybridTier::FillHeavy, RunPipeline::PinnedShadow) => true,
+            (HybridTier::Full, RunPipeline::PinnedGlyph | RunPipeline::PinnedGlyphAtlas) => run.len() >= glyph_min,
+            (HybridTier::LongGlyphs, RunPipeline::PinnedGlyph | RunPipeline::PinnedGlyphAtlas) => run.len() >= MIN_RUN,
             _ => false,
         };
         let eff = if promoted { slot } else { fallback };
+        let solo = (!promoted && slot != fallback).then_some(slot);
         match &mut open {
-            Some((r, s)) if *s == eff => r.end = run.end,
-            _ => if let Some((r, s)) = open.replace((run, eff)) { emit(r, s); },
+            Some((r, s, o_solo)) if *s == eff => { r.end = run.end; *o_solo = None; }
+            _ => if let Some((r, s, o_solo)) = open.replace((run, eff, solo)) { emit(r, o_solo.unwrap_or(s)); },
         }
     }
-    if let Some((r, s)) = open { emit(r, s); }
+    if let Some((r, s, o_solo)) = open { emit(r, o_solo.unwrap_or(s)); }
 }
 
 /// Visits the exact `(instance_range, pipeline_slot)` draws for `span` in painter order.
@@ -765,12 +766,13 @@ pub(super) fn emit_span_draws(
 ) -> bool {
     if span.is_empty() { return false; }
     let fallback = fallback_pipeline(lcd_pass);
-    let Some(ready) = pinned.filter(|r| r.iter().any(|&on| on)) else { emit(span, fallback); return false; };
+    let Some(ready) = pinned.filter(|&r| has_draw_pinned(r)) else { emit(span, fallback); return false; };
     if force_split || few_pipeline_runs(kinds, span.clone(), ready, lcd_pass) {
         for (run, slot) in pipeline_runs(kinds, span, ready, lcd_pass) { emit(run, slot); }
         return true;
     }
-    for tier in [HybridTier::Full, HybridTier::FillHeavy, HybridTier::ImagesOnly] {
+    for tier in [HybridTier::Full, HybridTier::LongGlyphs, HybridTier::FillHeavy, HybridTier::ImagesOnly] {
+        if matches!(tier, HybridTier::LongGlyphs) && !ready[variant::PINNED_SLOT_GLYPH_ATLAS] { continue; }
         let (mut draws, mut promoted) = (0usize, 0usize);
         for_each_hybrid_run(kinds, span.clone(), ready, lcd_pass, tier, |_, s| {
             draws += 1;
