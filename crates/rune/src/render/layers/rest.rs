@@ -583,8 +583,22 @@ impl Renderer {
         if !all {
             self.uploads.trim_oversized();
         }
+        self.drop_shader_modules();
         #[cfg(all(feature = "alloc-sites", not(target_arch = "wasm32")))]
         self.report_pools();
+    }
+
+    /// Drops retained `wgpu::ShaderModule` handles on this renderer and its device pipeline cache
+    /// while keeping compiled `RenderPipeline`s and layouts cached for reuse.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn drop_shader_modules(&mut self) {
+        self.shader = None;
+        if let Some(blur) = &mut self.backdrop_blur {
+            blur.drop_shader_module();
+        }
+        if let Some(cache) = self.pipeline_cache.as_ref().and_then(std::sync::Weak::upgrade) {
+            cache.drop_shader_modules();
+        }
     }
 
     /// Periodic soft trim during sustained active drawing (`RestEffect::TrimUnused`): drops

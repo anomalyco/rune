@@ -18,10 +18,12 @@ pub(crate) struct WarmRenderer {
     pub(super) surfaces_building: Option<crate::native_surface::Building>,
     pub(super) pipeline: wgpu::RenderPipeline,
     pub(super) format: wgpu::TextureFormat,
-    pub(super) shader: dxbc::Shaders,
+    pub(super) shader: Option<dxbc::Shaders>,
     pub(super) layout: wgpu::PipelineLayout,
     pub(super) vertex_entry: &'static str,
     pub(super) uber_key: super::pipelines::cache::UberKey,
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(super) pipeline_cache: Option<super::pipelines::cache::WeakCache>,
     pub(super) extra: Vec<(wgpu::TextureFormat, wgpu::RenderPipeline)>,
     pub(super) bind_group: wgpu::BindGroup,
     pub(super) bind_layout: wgpu::BindGroupLayout,
@@ -80,6 +82,8 @@ impl Renderer {
             layout,
             vertex_entry,
             uber_key,
+            #[cfg(not(target_arch = "wasm32"))]
+            pipeline_cache,
             extra,
             bind_group,
             bind_layout,
@@ -130,6 +134,8 @@ impl Renderer {
             layout,
             vertex_entry,
             uber_key,
+            #[cfg(not(target_arch = "wasm32"))]
+            pipeline_cache,
             extra,
             bind_group,
             bind_layout,
@@ -179,6 +185,7 @@ impl Renderer {
         self.layers.clear_all();
         self.backdrops.clear();
         if let Some(blur) = &mut self.backdrop_blur { blur.give_back(); }
+        self.drop_shader_modules();
         self.uploads.give_back_instances();
         self.uploads.give_back_rect();
         self.uploads.trim();
@@ -210,6 +217,8 @@ impl Renderer {
             layout,
             vertex_entry,
             uber_key,
+            #[cfg(not(target_arch = "wasm32"))]
+            pipeline_cache,
             extra,
             bind_group,
             bind_layout,
@@ -258,6 +267,8 @@ impl Renderer {
             layout,
             vertex_entry,
             uber_key,
+            #[cfg(not(target_arch = "wasm32"))]
+            pipeline_cache,
             extra,
             bind_group,
             bind_layout,

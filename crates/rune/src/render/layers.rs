@@ -740,7 +740,7 @@ impl Renderer {
             None
         };
         let pipeline = pipeline.unwrap_or_else(|| {
-            Self::cached_uber_pipeline(device, self.uber_key, &self.layout, &self.shader, format, "vs", Blend::SourceOver)
+            self.cached_uber_pipeline(device, format, "vs", Blend::SourceOver)
         });
         self.layers.pipelines.push((format, pipeline));
         if let Some(a) = &mut self.layers.affine { a.ensure(device, format, Blend::SourceOver); }

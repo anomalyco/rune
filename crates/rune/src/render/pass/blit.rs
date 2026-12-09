@@ -292,7 +292,7 @@ pub(super) struct BackdropBlit {
 impl BackdropBlit {
     pub(super) fn new(device: &wgpu::Device, format: wgpu::TextureFormat) -> Self {
         let cache = super::super::pipelines::cache::for_device(device);
-        let base = cache.as_ref().and_then(|c| c.get_backdrop_blit_base()).unwrap_or_else(|| {
+        let mut base = cache.as_ref().and_then(|c| c.get_backdrop_blit_base()).unwrap_or_else(|| {
             let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
                 label: Some("backdrop blit source"),
                 entries: &[wgpu::BindGroupLayoutEntry {
@@ -311,24 +311,34 @@ impl BackdropBlit {
                 bind_group_layouts: &[Some(&layout)],
                 immediate_size: 0,
             });
-            let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-                label: Some("backdrop blit"),
-                source: wgpu::ShaderSource::Wgsl(BACKDROP_BLIT_WGSL.into()),
-            });
-            let base = super::super::pipelines::cache::BackdropBlitBase { layout, pipeline_layout, module };
+            let base = super::super::pipelines::cache::BackdropBlitBase { layout, pipeline_layout, module: None };
             if let Some(c) = &cache {
                 c.put_backdrop_blit_base(base.clone());
             }
             base
         });
         let pipeline = cache.as_ref().and_then(|c| c.get_backdrop_blit(format)).unwrap_or_else(|| {
+            let module = base.module.get_or_insert_with(|| {
+                let m = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+                    label: Some("backdrop blit"),
+                    source: wgpu::ShaderSource::Wgsl(BACKDROP_BLIT_WGSL.into()),
+                });
+                if let Some(c) = &cache {
+                    c.put_backdrop_blit_base(super::super::pipelines::cache::BackdropBlitBase {
+                        layout: base.layout.clone(),
+                        pipeline_layout: base.pipeline_layout.clone(),
+                        module: Some(m.clone()),
+                    });
+                }
+                m
+            });
             let p = super::super::pipelines::fullscreen::fullscreen_pipeline(
                 device,
                 super::super::pipelines::fullscreen::FullscreenPipeline::new(
                     "backdrop blit",
                     &base.pipeline_layout,
-                    &base.module,
-                    &base.module,
+                    module,
+                    module,
                     format,
                 ),
             );

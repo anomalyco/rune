@@ -197,7 +197,7 @@ pub(super) struct BuildContext<'a> {
 pub(super) struct Built {
     pub bind_layout: wgpu::BindGroupLayout,
     pub layout: wgpu::PipelineLayout,
-    pub shader: dxbc::Shaders,
+    pub shader: Option<dxbc::Shaders>,
     pub pipeline: wgpu::RenderPipeline,
     pub source: Source,
 }
@@ -320,10 +320,11 @@ impl Renderer {
                     if let Some(c) = &device_cache
                         && let Some(cached) = c.get_uber(uber_key)
                     {
+                        let mut shader = cached.shader;
                         let uber_pipe = match c.get_uber_pipeline(pipe_key) {
                             Some(p) => Ok(p),
                             None => super::shader_check::checked_sync(device, || {
-                                Self::pipeline(device, &cached.layout, &cached.shader, cx.format, cx.vertex_entry, Blend::SourceOver)
+                                Self::build_uber_pipeline_lazy(device, uber_key, &cached.layout, &mut shader, cx.format, cx.vertex_entry, Blend::SourceOver)
                             })
                             .inspect(|p| c.put_uber_pipeline(pipe_key, p.clone()))
                             .map_err(String::from),
@@ -331,7 +332,15 @@ impl Renderer {
                         let next = match uber_pipe {
                             Ok(pipeline) => {
                                 let fill_pipe = c.get_fill_pipeline(uber_key).unwrap_or_else(|| {
-                                    let p = fill::FillPass::build_pipeline(device, &cached.layout, &cached.shader);
+                                    let p = match &shader {
+                                        Some(s) => fill::FillPass::build_pipeline(device, &cached.layout, s),
+                                        None => {
+                                            let (s, p) = Self::compile_uber_for_key(device, uber_key, |s| fill::FillPass::build_pipeline(device, &cached.layout, s));
+                                            c.set_uber_shader(uber_key, s.clone());
+                                            shader = Some(s);
+                                            p
+                                        }
+                                    };
                                     c.put_fill_pipeline(uber_key, p.clone());
                                     p
                                 });
@@ -345,7 +354,7 @@ impl Renderer {
                                 built = Some(Built {
                                     bind_layout: cached.bind_layout,
                                     layout: cached.layout,
-                                    shader: cached.shader,
+                                    shader,
                                     pipeline,
                                     source: cached.source,
                                 });
@@ -367,7 +376,9 @@ impl Renderer {
                     };
                     let next = match Self::build_windfoil(device, cx.format, cx.vertex_entry, &with) {
                         Ok(b) => {
-                            let fill = made.into_inner().unwrap_or_else(|e| e.into_inner()).unwrap_or_else(|| fill_pass(&b.layout, &b.bind_layout, &b.shader));
+                            let fill = made.into_inner().unwrap_or_else(|e| e.into_inner()).unwrap_or_else(|| {
+                                fill_pass(&b.layout, &b.bind_layout, b.shader.as_ref().expect("fresh build carries shader"))
+                            });
                             if let Some(c) = &device_cache {
                                 c.put_uber(uber_key, cache::CachedUber {
                                     bind_layout: b.bind_layout.clone(),
@@ -424,14 +435,14 @@ impl Renderer {
         let make_pipeline = |shader: &dxbc::Shaders| beside(|| with(&layout, &bind_layout, shader), || Self::pipeline(device, &layout, shader, format, vertex_entry, Blend::SourceOver));
         #[cfg(target_os = "windows")]
         if let Some((shader, pipeline)) = dxbc::uber(device, make_pipeline) {
-            return Ok(Built { bind_layout, layout, shader, pipeline, source: Source::Precompiled });
+            return Ok(Built { bind_layout, layout, shader: Some(shader), pipeline, source: Source::Precompiled });
         }
         #[cfg(target_os = "macos")]
         if let Some((shader, pipeline)) = windfoil_metallib::load(device, make_pipeline) {
-            return Ok(Built { bind_layout, layout, shader: dxbc::Shaders::one(shader), pipeline, source: Source::Precompiled });
+            return Ok(Built { bind_layout, layout, shader: Some(dxbc::Shaders::one(shader)), pipeline, source: Source::Precompiled });
         }
         let (shader, pipeline) = compile(device, windfoil_wgsl(), make_pipeline)?;
-        Ok(Built { bind_layout, layout, shader, pipeline, source: Source::Compiled })
+        Ok(Built { bind_layout, layout, shader: Some(shader), pipeline, source: Source::Compiled })
     }
 
     /// Whether this frame's subpixel text can blend by channel, starting the pipeline the first
@@ -666,7 +677,7 @@ impl Renderer {
         self.pipeline = built.pipeline;
         for index in 0..self.extra.len() {
             let format = self.extra[index].0;
-            self.extra[index].1 = Self::cached_uber_pipeline(device, self.uber_key, &self.layout, &self.shader, format, self.vertex_entry, Blend::SourceOver);
+            self.extra[index].1 = self.cached_uber_pipeline(device, format, self.vertex_entry, Blend::SourceOver);
         }
         self.shader_changed(device);
         // Built on the old bind layout; made again at the next backdrop blur and subpixel frame.

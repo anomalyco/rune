@@ -202,7 +202,7 @@ pub(crate) fn without_cache<R>(f: impl FnOnce() -> R) -> R {
 pub(crate) struct CachedUber {
     pub bind_layout: wgpu::BindGroupLayout,
     pub layout: wgpu::PipelineLayout,
-    pub shader: dxbc::Shaders,
+    pub shader: Option<dxbc::Shaders>,
     pub source: variant::Source,
 }
 
@@ -239,7 +239,7 @@ pub(crate) struct BackdropBlurBase {
 #[derive(Clone)]
 pub(crate) struct BackdropCompositeBase {
     pub composite_layout: wgpu::PipelineLayout,
-    pub composite: dxbc::Shaders,
+    pub composite: Option<dxbc::Shaders>,
     pub composite_precompiled: bool,
 }
 
@@ -259,7 +259,7 @@ pub(crate) struct BackdropCompositePipelines {
 pub(crate) struct DamageBlitBase {
     pub layout: wgpu::BindGroupLayout,
     pub pipeline_layout: wgpu::PipelineLayout,
-    pub module: wgpu::ShaderModule,
+    pub module: Option<wgpu::ShaderModule>,
 }
 
 /// Immutable bind-group layout, pipeline layout, and shader for `pass::blit::BackdropBlit`.
@@ -267,14 +267,14 @@ pub(crate) struct DamageBlitBase {
 pub(crate) struct BackdropBlitBase {
     pub layout: wgpu::BindGroupLayout,
     pub pipeline_layout: wgpu::PipelineLayout,
-    pub module: wgpu::ShaderModule,
+    pub module: Option<wgpu::ShaderModule>,
 }
 
 /// Immutable pipeline layout and shader for `damaged::Clear`.
 #[derive(Clone)]
 pub(crate) struct DamageClearBase {
     pub pipeline_layout: wgpu::PipelineLayout,
-    pub module: wgpu::ShaderModule,
+    pub module: Option<wgpu::ShaderModule>,
 }
 
 /// Immutable bind-group layout, pipeline layout, and shaders for `surface_alpha::AlphaSurface`.
@@ -550,6 +550,33 @@ impl DevicePipelineCache {
             #[cfg(target_arch = "wasm32")]
             { std::mem::take(&mut *self.store.borrow_mut()) }
         };
+        drop(dropped);
+    }
+
+    /// Refills the cached uber shader on an existing `CachedUber` entry, dropping any old handle outside the lock.
+    pub(crate) fn set_uber_shader(&self, key: UberKey, shader: dxbc::Shaders) {
+        let mut prev = None;
+        self.write(|s| if let Some((_, u)) = s.ubers.entries.iter_mut().find(|(k, _)| *k == key) { prev = u.shader.replace(shader); });
+        drop(prev);
+    }
+
+    /// Releases retained `wgpu::ShaderModule` handles while keeping compiled `RenderPipeline`s and layouts.
+    /// Drops happen outside `store`'s lock so wgpu drop paths cannot invert lock order.
+    #[cfg(any(test, not(target_arch = "wasm32")))]
+    pub(crate) fn drop_shader_modules(&self) {
+        let mut dropped = Vec::new();
+        self.write(|s| {
+            let push = |out: &mut Vec<wgpu::ShaderModule>, sh: dxbc::Shaders| { out.push(sh.vertex); out.push(sh.fragment); };
+            for (_, u) in &mut s.ubers.entries { if let Some(sh) = u.shader.take() { push(&mut dropped, sh); } }
+            for (_, sh) in s.lcd_shaders.entries.drain(..) { push(&mut dropped, sh); }
+            for (_, b) in &mut s.backdrop_composite_base.entries { if let Some(sh) = b.composite.take() { push(&mut dropped, sh); } }
+            for (_, b) in &mut s.surface_alpha_base.entries { if let Some(sh) = b.shaders.take() { push(&mut dropped, sh); } }
+            if let Some(b) = &mut s.backdrop_blit_base && let Some(m) = b.module.take() { dropped.push(m); }
+            if let Some(b) = &mut s.damage_blit_base && let Some(m) = b.module.take() { dropped.push(m); }
+            if let Some(b) = &mut s.damage_clear_base && let Some(m) = b.module.take() { dropped.push(m); }
+            #[cfg(not(target_arch = "wasm32"))]
+            if let Some(m) = s.csd_corners_shader.take() { dropped.push(m); }
+        });
         drop(dropped);
     }
 

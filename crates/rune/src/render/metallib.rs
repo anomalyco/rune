@@ -202,6 +202,20 @@ fn wgsl_shader(device: &wgpu::Device, wgsl: &str) -> wgpu::ShaderModule {
     })
 }
 
+#[cfg(target_os = "macos")]
+pub(super) fn try_classic_uber<T>(
+    device: &wgpu::Device,
+    mut make_pipeline: impl FnMut(&super::dxbc::Shaders) -> T,
+) -> Option<(super::dxbc::Shaders, T)> {
+    if metallib_enabled()
+        && let Some((shader, pipeline)) = try_uber_metallib(device, uber_metallib(device), UBER_WGSL_BLAKE3, |shader| make_pipeline(&super::dxbc::Shaders::one(shader.clone())))
+    {
+        METALLIB_LOADS.with(|n| n.set(n.get() + 1));
+        return Some((super::dxbc::Shaders::one(shader), pipeline));
+    }
+    None
+}
+
 pub(super) fn uber_shader_and_pipeline(
     device: &wgpu::Device,
     mut make_pipeline: impl FnMut(&super::dxbc::Shaders) -> wgpu::RenderPipeline,
@@ -212,11 +226,9 @@ pub(super) fn uber_shader_and_pipeline(
     let refuse_classic = false;
     #[cfg(target_os = "macos")]
     if !refuse_classic
-        && metallib_enabled()
-        && let Some((shader, pipeline)) = try_uber_metallib(device, uber_metallib(device), UBER_WGSL_BLAKE3, |shader| make_pipeline(&super::dxbc::Shaders::one(shader.clone())))
+        && let Some(pair) = try_classic_uber(device, &mut make_pipeline)
     {
-        METALLIB_LOADS.with(|n| n.set(n.get() + 1));
-        return Ok((super::dxbc::Shaders::one(shader), pipeline));
+        return Ok(pair);
     }
     #[cfg(test)]
     let wgsl = if refuse_classic { super::shader_check::INVALID_WGSL } else { uber_wgsl() };

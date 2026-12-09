@@ -222,7 +222,7 @@ struct WarmJob {
     device: wgpu::Device,
     layout: wgpu::PipelineLayout,
     bind_layout: wgpu::BindGroupLayout,
-    shader: dxbc::Shaders,
+    shader: Option<dxbc::Shaders>,
     uber_key: super::pipelines::cache::UberKey,
     format: wgpu::TextureFormat,
     layer_format: wgpu::TextureFormat,
@@ -497,7 +497,7 @@ fn checked_build<T>(device: &wgpu::Device, build: impl FnOnce() -> T) -> Result<
 fn build_isolation(
     device: &wgpu::Device,
     layout: &wgpu::PipelineLayout,
-    shader: &dxbc::Shaders,
+    shader: &mut Option<dxbc::Shaders>,
     uber_key: super::pipelines::cache::UberKey,
     format: wgpu::TextureFormat,
     layer_format: wgpu::TextureFormat,
@@ -516,7 +516,7 @@ fn build_isolation(
         let target = device_cache
             .as_ref()
             .and_then(|c| c.get_uber_pipeline(target_key))
-            .unwrap_or_else(|| Renderer::pipeline(device, layout, shader, target_format, vertex_entry, Blend::SourceOver));
+            .unwrap_or_else(|| Renderer::build_uber_pipeline_lazy(device, uber_key, layout, shader, target_format, vertex_entry, Blend::SourceOver));
         let composites = if vertex_entry == "vs" {
             Vec::new()
         } else {
@@ -524,14 +524,14 @@ fn build_isolation(
             let main_comp = device_cache
                 .as_ref()
                 .and_then(|c| c.get_uber_pipeline(main_key))
-                .unwrap_or_else(|| Renderer::pipeline(device, layout, shader, format, "vs", Blend::SourceOver));
+                .unwrap_or_else(|| Renderer::build_uber_pipeline_lazy(device, uber_key, layout, shader, format, "vs", Blend::SourceOver));
             let mut list = vec![(format, main_comp)];
             if format != layer_format {
                 let layer_key = cache::UberPipelineKey { uber: uber_key, format: target_format, vertex_entry: "vs", blend: Blend::SourceOver };
                 let layer_comp = device_cache
                     .as_ref()
                     .and_then(|c| c.get_uber_pipeline(layer_key))
-                    .unwrap_or_else(|| Renderer::pipeline(device, layout, shader, target_format, "vs", Blend::SourceOver));
+                    .unwrap_or_else(|| Renderer::build_uber_pipeline_lazy(device, uber_key, layout, shader, target_format, "vs", Blend::SourceOver));
                 list.push((layer_format, layer_comp));
             }
             list
@@ -554,7 +554,7 @@ fn build_isolation(
 fn build_plus_lighter(
     device: &wgpu::Device,
     layout: &wgpu::PipelineLayout,
-    shader: &dxbc::Shaders,
+    shader: &mut Option<dxbc::Shaders>,
     uber_key: super::pipelines::cache::UberKey,
     layer_format: wgpu::TextureFormat,
     vertex_entry: &'static str,
@@ -573,14 +573,14 @@ fn build_plus_lighter(
         let primary = device_cache
             .as_ref()
             .and_then(|c| c.get_uber_pipeline(primary_key))
-            .unwrap_or_else(|| Renderer::pipeline(device, layout, shader, target_format, vertex_entry, Blend::PlusLighter));
+            .unwrap_or_else(|| Renderer::build_uber_pipeline_lazy(device, uber_key, layout, shader, target_format, vertex_entry, Blend::PlusLighter));
         let composite = if vertex_entry == "vs" {
             primary.clone()
         } else {
             device_cache
                 .as_ref()
                 .and_then(|c| c.get_uber_pipeline(comp_key))
-                .unwrap_or_else(|| Renderer::pipeline(device, layout, shader, target_format, "vs", Blend::PlusLighter))
+                .unwrap_or_else(|| Renderer::build_uber_pipeline_lazy(device, uber_key, layout, shader, target_format, "vs", Blend::PlusLighter))
         };
         (primary, composite)
     })?;
@@ -647,7 +647,7 @@ fn run_worker(job: WarmJob) {
         device,
         layout,
         bind_layout,
-        shader,
+        mut shader,
         uber_key,
         format,
         layer_format,
@@ -693,12 +693,12 @@ fn run_worker(job: WarmJob) {
         };
         if effect == PrewarmEffects::ISOLATION {
             part.isolation = Some(build_isolation(
-                &device, &layout, &shader, uber_key, format, layer_format, vertex_entry,
+                &device, &layout, &mut shader, uber_key, format, layer_format, vertex_entry,
                 #[cfg(test)] refuse,
             ));
         } else if effect == PrewarmEffects::PLUS_LIGHTER {
             part.plus_lighter = Some(build_plus_lighter(
-                &device, &layout, &shader, uber_key, layer_format, vertex_entry,
+                &device, &layout, &mut shader, uber_key, layer_format, vertex_entry,
                 #[cfg(test)] refuse,
             ));
         } else if effect == PrewarmEffects::LAYER_BLUR {

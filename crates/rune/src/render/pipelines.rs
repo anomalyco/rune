@@ -105,14 +105,15 @@ impl Renderer {
                         Ok((u.bind_layout, u.layout, u.shader, pipeline))
                     }
                     (Some(u), None) => {
+                        let mut shader = u.shader;
                         let pipeline = shader_check::checked_sync(device, || {
-                            Self::pipeline(device, &u.layout, &u.shader, format, vertex_entry, Blend::SourceOver)
+                            Self::build_uber_pipeline_lazy(device, uber_key, &u.layout, &mut shader, format, vertex_entry, Blend::SourceOver)
                         });
                         pipeline.map(|pipeline| {
                             if let Some(c) = &device_cache {
                                 c.put_uber_pipeline(pipe_key, pipeline.clone());
                             }
-                            (u.bind_layout, u.layout, u.shader, pipeline)
+                            (u.bind_layout, u.layout, shader, pipeline)
                         })
                     }
                     (None, _) => {
@@ -129,12 +130,12 @@ impl Renderer {
                                 c.put_uber(uber_key, cache::CachedUber {
                                     bind_layout: bgl.clone(),
                                     layout: layout.clone(),
-                                    shader: shader.clone(),
+                                    shader: Some(shader.clone()),
                                     source: variant::Source::Compiled,
                                 });
                                 c.put_uber_pipeline(pipe_key, pipeline.clone());
                             }
-                            (bgl, layout, shader, pipeline)
+                            (bgl, layout, Some(shader), pipeline)
                         })
                     }
                 };
@@ -147,6 +148,8 @@ impl Renderer {
             let _ = uber_check.step(&mut uber_check_seq, shader_check::UberCheckEvent::Started(answer));
         }
         let (bgl, layout, shader, pipeline) = built?;
+        #[cfg(not(target_arch = "wasm32"))]
+        let pipeline_cache = cache::for_device(device).map(|c| std::sync::Arc::downgrade(&c));
         cache::flush_pipeline_cache_async(device);
         #[cfg(not(target_arch = "wasm32"))]
         crate::window::rest::maybe_trim_heap_post_compile();
@@ -170,6 +173,8 @@ impl Renderer {
             layout,
             vertex_entry,
             uber_key,
+            #[cfg(not(target_arch = "wasm32"))]
+            pipeline_cache,
             extra: Vec::new(),
             bind_group,
             bind_layout: bgl,
@@ -224,23 +229,94 @@ impl Renderer {
         Self::pipeline_with(device, layout, shader, format, vertex_entry, "uber", super::blend_state(blend))
     }
 
-    pub(super) fn cached_uber_pipeline(
+    /// Compiles `uber`'s shader module on demand and feeds it to `make_pipeline`, preferring
+    /// precompiled bytecode when `uber` specifies `precompiled: true`.
+    pub(super) fn compile_uber_for_key<T>(
+        device: &wgpu::Device,
+        uber: cache::UberKey,
+        mut make_pipeline: impl FnMut(&dxbc::Shaders) -> T,
+    ) -> (dxbc::Shaders, T) {
+        let wgsl = match uber {
+            cache::UberKey::Windfoil { precompiled } => {
+                #[cfg(target_os = "windows")]
+                if precompiled && let Some(pair) = dxbc::uber(device, &mut make_pipeline) {
+                    return pair;
+                }
+                #[cfg(target_os = "macos")]
+                if precompiled && let Some((m, p)) = windfoil_metallib::load(device, &mut make_pipeline) {
+                    return (dxbc::Shaders::one(m), p);
+                }
+                #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+                let _ = precompiled;
+                variant::windfoil_wgsl()
+            }
+            cache::UberKey::Classic { precompiled } => {
+                #[cfg(target_os = "macos")]
+                if precompiled && let Some(pair) = metallib::try_classic_uber(device, &mut make_pipeline) {
+                    return pair;
+                }
+                #[cfg(not(target_os = "macos"))]
+                let _ = precompiled;
+                metallib::uber_wgsl()
+            }
+        };
+        let shader = dxbc::Shaders::one(device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("uber"),
+            source: wgpu::ShaderSource::Wgsl(wgsl.into()),
+        }));
+        let built = make_pipeline(&shader);
+        (shader, built)
+    }
+
+    /// Builds an uber `RenderPipeline` using `*shader` when resident, or otherwise pulls a
+    /// live module from `DevicePipelineCache` / recreates it lazily and refills both slots for
+    /// burst reuse until the next rest.
+    pub(super) fn build_uber_pipeline_lazy(
         device: &wgpu::Device,
         uber: cache::UberKey,
         layout: &wgpu::PipelineLayout,
-        shader: &dxbc::Shaders,
+        shader: &mut Option<dxbc::Shaders>,
+        format: wgpu::TextureFormat,
+        vertex_entry: &str,
+        blend: Blend,
+    ) -> wgpu::RenderPipeline {
+        let make = |s: &dxbc::Shaders| Self::pipeline(device, layout, s, format, vertex_entry, blend);
+        if let Some(s) = shader.as_ref() {
+            return make(s);
+        }
+        let device_cache = (format != wgpu::TextureFormat::Rgba8Snorm)
+            .then(|| cache::for_device(device))
+            .flatten();
+        if let Some(s) = device_cache.as_ref().and_then(|c| c.get_uber(uber)).and_then(|u| u.shader) {
+            let p = make(&s);
+            *shader = Some(s);
+            return p;
+        }
+        let (rebuilt, pipeline) = Self::compile_uber_for_key(device, uber, make);
+        if let Some(c) = &device_cache {
+            c.set_uber_shader(uber, rebuilt.clone());
+        }
+        *shader = Some(rebuilt);
+        pipeline
+    }
+
+    pub(super) fn cached_uber_pipeline(
+        &mut self,
+        device: &wgpu::Device,
         format: wgpu::TextureFormat,
         vertex_entry: &'static str,
         blend: Blend,
     ) -> wgpu::RenderPipeline {
-        let key = cache::UberPipelineKey { uber, format, vertex_entry, blend };
+        let key = cache::UberPipelineKey { uber: self.uber_key, format, vertex_entry, blend };
         let device_cache = (format != wgpu::TextureFormat::Rgba8Snorm)
             .then(|| cache::for_device(device))
             .flatten();
         if let Some(pipeline) = device_cache.as_ref().and_then(|c| c.get_uber_pipeline(key)) {
             return pipeline;
         }
-        let pipeline = Self::pipeline(device, layout, shader, format, vertex_entry, blend);
+        let pipeline = Self::build_uber_pipeline_lazy(
+            device, self.uber_key, &self.layout, &mut self.shader, format, vertex_entry, blend,
+        );
         if let Some(c) = &device_cache {
             c.put_uber_pipeline(key, pipeline.clone());
         }
@@ -383,7 +459,7 @@ impl Renderer {
 
     fn ensure_extra_pipeline(&mut self, device: &wgpu::Device, format: wgpu::TextureFormat) {
         if format != self.format && !self.extra.iter().any(|(f, _)| *f == format) {
-            let p = Self::cached_uber_pipeline(device, self.uber_key, &self.layout, &self.shader, format, self.vertex_entry, Blend::SourceOver);
+            let p = self.cached_uber_pipeline(device, format, self.vertex_entry, Blend::SourceOver);
             self.extra.push((format, p));
             cache::flush_pipeline_cache_async(device);
         }
@@ -442,7 +518,7 @@ impl Renderer {
                     #[cfg(target_arch = "wasm32")]
                     let web_scopes = crate::platform::web::health::Scopes::push(device);
                     let built = shader_check::checked_sync(device, || {
-                        Self::pipeline(device, &self.layout, &self.shader, format, self.vertex_entry, Blend::SourceOver)
+                        Self::build_uber_pipeline_lazy(device, self.uber_key, &self.layout, &mut self.shader, format, self.vertex_entry, Blend::SourceOver)
                     });
                     #[cfg(target_arch = "wasm32")]
                     if let Some(scopes) = web_scopes {

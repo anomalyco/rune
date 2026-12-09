@@ -376,10 +376,14 @@ pub struct Renderer {
     surfaces_building: Option<crate::native_surface::Building>,
     pipeline: wgpu::RenderPipeline,
     format: wgpu::TextureFormat,
-    shader: dxbc::Shaders,
+    /// Retained while compiling during startup/format bursts; cleared at rest (`give_back`)
+    /// and recreated lazily on demand if an uncached `TextureFormat` needs a new pipeline.
+    shader: Option<dxbc::Shaders>,
     layout: wgpu::PipelineLayout,
     vertex_entry: &'static str,
     uber_key: pipelines::cache::UberKey,
+    #[cfg(not(target_arch = "wasm32"))]
+    pipeline_cache: Option<pipelines::cache::WeakCache>,
     /// Pipelines for other target formats a compositor draws into (`add_format`).
     extra: Vec<(wgpu::TextureFormat, wgpu::RenderPipeline)>,
     bind_group: wgpu::BindGroup,
