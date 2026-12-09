@@ -25,12 +25,12 @@ fn flex_num(v: f32) -> String {
     if v > 0.0 && v < 0.01 { format!("{v}") } else { num(v) }
 }
 
-fn px(v: f32) -> String {
+pub(super) fn px(v: f32) -> String {
     if v == 0.0 { "0".into() } else { format!("{}px", num(v)) }
 }
 
 /// A length, percentage, `auto` or `fit-content`; `None` for what CSS can't take as is (calc, fr).
-fn len(raw: CompactLength) -> Option<String> {
+pub(super) fn len(raw: CompactLength) -> Option<String> {
     match raw.tag() {
         CompactLength::LENGTH_TAG => Some(px(raw.value())),
         CompactLength::PERCENT_TAG => Some(format!("{}%", num(raw.value() * 100.0))),
