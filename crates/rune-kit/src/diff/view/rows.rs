@@ -3,8 +3,9 @@
 use rune::{Color, Cursor, TextHighlight, icon, rich, text};
 
 use super::marks::RowHighlights;
-use super::spans::{layer, tabbed};
+use super::spans::{LineSurface, layer, tabbed};
 use super::*;
+use crate::tokens::legible::opaque_over;
 
 impl View {
     pub(super) fn unified(&self, st: &DiffState, i: usize, f: usize, c: Cell<'_>, highlights: Vec<TextHighlight>) -> El {
@@ -12,9 +13,10 @@ impl View {
         let selected = st.row_selected(i, None);
         let is_cursor = st.row_cursor(i).is_some();
         let tints = l.tints(c.kind);
-        let base_fill = if selected { l.selected } else { tints.map_or(l.bg, |t| t.line) };
+        let bg = Color { a: 1.0, ..l.bg };
+        let base_fill = opaque_over(if selected { l.selected } else { tints.map_or(l.bg, |t| t.line) }, bg);
         let fill = if is_cursor { crate::over(l.hover, base_fill) } else { base_fill };
-        let base_gutter = l.gutter_fill(c.kind, selected);
+        let base_gutter = opaque_over(l.gutter_fill(c.kind, selected), bg);
         let gutter_fill = if is_cursor { crate::over(l.hover, base_gutter) } else { base_gutter };
         let digits = st.digits(f);
         let copy = match c.kind {
@@ -51,7 +53,7 @@ impl View {
                 .focus_selected(selected)
                 .label(self.cell_label(&c))
                 .child(gutter)
-                .child(self.code_or_field(st, f, &c, copy, hover_side, &st.keys[i], highlights).key("code")),
+                .child(self.code_or_field(st, f, &c, copy, hover_side, &st.keys[i], highlights, fill).key("code")),
         );
         if is_cursor {
             line = line.outline(1.0, -1.0, l.focus);
@@ -81,7 +83,8 @@ impl View {
             let kind = c.kind;
             let selected = st.row_selected(i, Some(side));
             let is_cursor = st.row_cursor(i) == Some(side);
-            let base_fill = if selected { l.selected } else { l.tints(kind).map_or(l.bg, |t| t.line) };
+            let bg = Color { a: 1.0, ..l.bg };
+            let base_fill = opaque_over(if selected { l.selected } else { l.tints(kind).map_or(l.bg, |t| t.line) }, bg);
             let fill = if is_cursor { crate::over(l.hover, base_fill) } else { base_fill };
             let n = if side == Side::Old { c.old } else { c.new };
             let mut cell = c;
@@ -98,7 +101,7 @@ impl View {
                 .label(self.label(DiffLabel::Line { kind: cell.kind, number, text: cell.text }))
                 .child(self.bar(kind))
                 .child(self.number(st, i, f, n, side, kind, selected, is_cursor, digits).key("n"))
-                .child(self.code_or_field(st, f, &cell, copy, side, &st.keys[i], side_hl).key("code"));
+                .child(self.code_or_field(st, f, &cell, copy, side, &st.keys[i], side_hl, fill).key("code"));
             if let Some(at) = n.map(|n| LineRef::new(side, n)).filter(|&at| self.bind.can_comment(f, at)) {
                 h = h.child(self.plus(f, at, is_cursor).absolute(BAR + l.number_w(digits) - 10.0, l.plus_y()));
             }
@@ -138,7 +141,7 @@ impl View {
         let unified = st.mode() == DiffMode::Unified;
         let mut c = row().w(l.number_w(digits)).min_h(l.line_h()).self_stretch().px(8.0).justify_end().items_start().a11y_hidden();
         if !unified {
-            let base = l.gutter_fill(kind, selected);
+            let base = opaque_over(l.gutter_fill(kind, selected), Color { a: 1.0, ..l.bg });
             c = c.fill(if cursor { crate::over(l.hover, base) } else { base });
         }
         if let Some(n) = n {
@@ -174,7 +177,17 @@ impl View {
 
     /// The code of a line: syntax colours under word changes, tabs padded to four columns.
     #[allow(clippy::too_many_arguments)]
-    pub(super) fn code(&self, st: &DiffState, f: usize, c: &Cell<'_>, copy: bool, side: Side, row_key: &str, highlights: Vec<TextHighlight>) -> El {
+    pub(super) fn code(
+        &self,
+        st: &DiffState,
+        f: usize,
+        c: &Cell<'_>,
+        copy: bool,
+        side: Side,
+        row_key: &str,
+        highlights: Vec<TextHighlight>,
+        row_fill: Color,
+    ) -> El {
         let l = &self.look;
         let (src, n) = match (side, c.old, c.new) {
             (Side::Old, Some(n), _) => (Side::Old, n),
@@ -187,10 +200,16 @@ impl View {
             .map(|(r, p)| (r, l.syntax.paint(p)))
             .collect();
         let word = l.tints(c.kind).map(|t| t.word);
-        let spans = layer(c.text.len(), &syntax, word.map_or(&[][..], |_| c.changes), word);
+        let surface = LineSurface {
+            line_fill: row_fill,
+            base_ink: l.text,
+            word_fill: word,
+            contrast_floor: l.text_floor,
+        };
+        let (line_ink, spans) = layer(c.text.len(), &syntax, word.map_or(&[][..], |_| c.changes), surface);
         let split_unwrapped = !st.wraps() && st.mode() == DiffMode::Split;
         let (shown, spans, highlights, pads) = tabbed(c.text, spans, highlights, st.wraps());
-        let mut t = rich(shown, spans).font(l.font).color(l.text).key("text");
+        let mut t = rich(shown, spans).font(l.font).color(line_ink).key("text");
         if !highlights.is_empty() {
             t = t.text_highlights(highlights);
         }

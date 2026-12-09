@@ -7,7 +7,7 @@ use std::rc::Rc;
 
 use rune::{ClipboardContent, Color, Drag, El, KeyEvent, Phase, TextHighlight, Tx, col, edit_access_opt, text_input};
 
-use super::spans::layer;
+use super::spans::{LineSurface, layer};
 use super::{CODE_PAD, Cell, DiffHandlers, DiffView, View};
 use crate::diff::edit::Keyed;
 use crate::diff::state::DiffState;
@@ -80,20 +80,21 @@ impl View {
         side: Side,
         row_key: &str,
         highlights: Vec<TextHighlight>,
+        row_fill: Color,
     ) -> El {
         let new_line = c.new.filter(|_| side == Side::New && c.kind != LineKind::Removed);
         if st.edit_at(f, side, new_line) {
-            return self.edit_code(st, f, c, highlights);
+            return self.edit_code(st, f, c, highlights, row_fill);
         }
         match new_line.filter(|_| st.edit_places(f)) {
-            Some(n) => self.bind.bind_place(self.code(st, f, c, false, side, row_key, highlights), f, n, self.look.adv),
-            None => self.code(st, f, c, copy, side, row_key, highlights),
+            Some(n) => self.bind.bind_place(self.code(st, f, c, false, side, row_key, highlights, row_fill), f, n, self.look.adv),
+            None => self.code(st, f, c, copy, side, row_key, highlights, row_fill),
         }
     }
 
     /// The code of the line the caret is on: a single-line `text_input` styled with the line's
     /// syntax colours, word-change highlights, and default 4-column monospace tab stops.
-    fn edit_code(&self, st: &DiffState, f: usize, c: &Cell<'_>, highlights: Vec<TextHighlight>) -> El {
+    fn edit_code(&self, st: &DiffState, f: usize, c: &Cell<'_>, highlights: Vec<TextHighlight>, row_fill: Color) -> El {
         let l = &self.look;
         let Some(edit) = st.edit_field_ref() else { return col() };
         let n = c.new.unwrap_or(0);
@@ -103,13 +104,19 @@ impl View {
         // Word changes and paint highlights are byte ranges of the text the diff was built from.
         let same_text = c.text == edit.text;
         let changes = if same_text { c.changes } else { &[] };
-        let spans = layer(edit.text.len(), &syntax, word.map_or(&[][..], |_| changes), word);
+        let surface = LineSurface {
+            line_fill: row_fill,
+            base_ink: l.text,
+            word_fill: word,
+            contrast_floor: l.text_floor,
+        };
+        let (line_ink, spans) = layer(edit.text.len(), &syntax, word.map_or(&[][..], |_| changes), surface);
         let split_unwrapped = !st.wraps() && st.mode() == DiffMode::Split;
         let mut field = text_input(edit, l.font)
             .single_line()
             .key("field")
-            .color(l.text)
-            .caret(l.text, l.selection)
+            .color(line_ink)
+            .caret(line_ink, l.selection)
             .spans(spans);
         if same_text && !highlights.is_empty() {
             field = field.text_highlights(highlights);

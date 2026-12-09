@@ -381,3 +381,76 @@ fn rendered_diff_view_applies_custom_diff_look_and_invalidates_row_memos() {
     assert_eq!(adds_el.text_color, Some(add_count));
     assert_eq!(dels_el.text_color, Some(del_count));
 }
+
+#[test]
+fn increased_contrast_diff_look_strengthens_tints_while_keeping_seven_to_one_and_bumps_version() {
+    use crate::tokens::palette::contrast;
+
+    for dark in [false, true] {
+        let base_k = Kit::neutral(dark);
+        let hc_k = base_k.increased_contrast();
+        let base = Look::new(&base_k, LookSpec::default());
+        let hc = Look::new(&hc_k, LookSpec::default());
+
+        assert_eq!(base.text_floor, 4.5);
+        assert_eq!(hc.text_floor, 7.0);
+        assert_ne!(hc.version, base.version);
+
+        // Even with explicit custom look + syntax overrides, toggling increased_contrast must
+        // invalidate Look::version so memoised rows re-evaluate against the 7:1 floor.
+        let explicit_spec = LookSpec {
+            look: Some(DiffLook::from_kit(&base_k)),
+            syntax_theme: Some(SyntaxTheme::from_kit(&base_k)),
+            code_font: None,
+        };
+        let explicit_base = Look::new(&base_k, explicit_spec);
+        let explicit_hc = Look::new(
+            &hc_k,
+            LookSpec {
+                look: Some(DiffLook::from_kit(&base_k)),
+                syntax_theme: Some(SyntaxTheme::from_kit(&base_k)),
+                code_font: None,
+            },
+        );
+        assert_ne!(explicit_hc.version, explicit_base.version);
+
+        let dist = |a: Color, b: Color| {
+            let (a, b) = (a.to_oklab(), b.to_oklab());
+            ((a[0] - b[0]).powi(2) + (a[1] - b[1]).powi(2) + (a[2] - b[2]).powi(2)).sqrt()
+        };
+        let pole = if dark { Color::WHITE } else { Color::BLACK };
+
+        for (name, b_fill, h_fill) in [
+            ("add.line", base.add.line, hc.add.line),
+            ("add.gutter", base.add.gutter, hc.add.gutter),
+            ("add.word", base.add.word, hc.add.word),
+            ("del.line", base.del.line, hc.del.line),
+            ("del.gutter", base.del.gutter, hc.del.gutter),
+            ("del.word", base.del.word, hc.del.word),
+            ("selected", base.selected, hc.selected),
+            ("selected_gutter", base.selected_gutter, hc.selected_gutter),
+        ] {
+            assert_eq!(h_fill.a, 1.0, "{name} (dark={dark}) must be opaque");
+            assert!(
+                dist(h_fill, hc.bg) > dist(b_fill, base.bg),
+                "{name} (dark={dark}) should pull further toward its hue under Increase Contrast",
+            );
+            assert!(
+                contrast(pole, h_fill) >= 7.0,
+                "{name} (dark={dark}) must leave >= 7:1 headroom for text, got {}",
+                contrast(pole, h_fill),
+            );
+        }
+
+        assert!(
+            contrast(hc.add.number, hc.add.gutter) >= 7.0,
+            "add.number on add.gutter (dark={dark}) must clear 7:1, got {}",
+            contrast(hc.add.number, hc.add.gutter),
+        );
+        assert!(
+            contrast(hc.del.number, hc.del.gutter) >= 7.0,
+            "del.number on del.gutter (dark={dark}) must clear 7:1, got {}",
+            contrast(hc.del.number, hc.del.gutter),
+        );
+    }
+}
