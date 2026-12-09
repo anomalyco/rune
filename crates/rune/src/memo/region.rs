@@ -99,7 +99,7 @@ pub fn region_warnings() -> Vec<String> {
 fn print_el(el: &El, parent: &str, out: &mut Vec<String>) {
     let path = format!("{parent}/{}", el.key.as_deref().unwrap_or("#"));
     let text = el.text.as_ref().map(|t| {
-        let content = if t.redacted { "[redacted]" } else { t.content.as_str() };
+        let content = if t.redacted { "[redacted]" } else { t.display_str(el.cold.get().and_then(|c| c.input.as_deref())) };
         format!("{content:?} {:?} {}/{} {} spans", t.color, t.style.size, t.style.weight, t.spans.len())
     });
     out.push(format!("{path} {} {:?} {:?} {:?}", el.role_name(), el.style, el.vis, text));

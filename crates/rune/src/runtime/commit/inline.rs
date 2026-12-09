@@ -269,7 +269,7 @@ pub(in crate::runtime) fn place_inline_children(
     let runs: Cow<'_, [InlineBoxRun]> = if has_inline {
         match nodes[parent_idx].elided {
             None => Cow::Borrowed(&spec.cold.inline_boxes),
-            Some(elision) => Cow::Owned(elision.inline_boxes(&spec.cold.inline_boxes, spec.content.len())),
+            Some(elision) => Cow::Owned(elision.inline_boxes(&spec.cold.inline_boxes, spec.display_str(nodes[parent_idx].input.as_deref()).len())),
         }
     } else {
         Cow::Borrowed(&[])
@@ -337,7 +337,7 @@ pub(in crate::runtime) fn place_inline_children(
         }
         let cw = l.w.max(0.0);
         let ch = l.h.max(0.0);
-        let content = nodes[parent_idx].elided.is_none().then_some(spec.content.as_str());
+        let content = nodes[parent_idx].elided.is_none().then_some(spec.display_str(nodes[parent_idx].input.as_deref()));
         let tp = trailing_layout(&layout, spec, nodes[parent_idx].flow, content, tr.gap, cw, ch, Some(container_w), scale);
         let cy = if tp.on_last_line { oy + tp.y } else { y0 + tp.y };
         placed[tr.child as usize] = Some([x0 + tp.x, cy, cw, ch]);

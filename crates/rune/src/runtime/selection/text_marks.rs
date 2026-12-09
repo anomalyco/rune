@@ -62,7 +62,7 @@ impl RuntimeCore {
         let mut out = Vec::new();
         for (i, n) in self.tree.nodes.iter().enumerate() {
             let Some(marks) = by_path.get(n.path.as_str()) else { continue };
-            if self.subtree_exiting(i) { continue; }
+            if self.subtree_exiting(i) || n.input.is_some() { continue; }
             let content = self.content_of(i);
             for m in marks {
                 if !m.range.is_empty() && content.get(m.range.clone()) == Some(m.text.as_str()) {

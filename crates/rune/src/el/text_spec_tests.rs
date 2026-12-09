@@ -225,3 +225,331 @@ fn remap_byte_ranges_moves_line_widgets_under_case_and_isolates_while_keeping_in
     assert_eq!(isolated.cold.line_widgets[0].at, 14, "line_widgets shift across bidi isolate marks");
     assert_eq!(isolated.cold.helps[0].range(), 14..17, "text_help shifts across bidi isolate marks");
 }
+
+#[test]
+fn plain_text_input_borrows_edit_text_without_second_copy() {
+    use crate::{Cx, El, Env, Ime, Key, KeyEvent, Runtime, TextEdit, TextStyle, Tx, text_input};
+
+    // Struct size guardrails.
+    assert_eq!(std::mem::size_of::<El>(), 192);
+    assert_eq!(std::mem::size_of::<crate::runtime::Node>(), 256);
+    assert!(std::mem::size_of::<Tx>() <= 400);
+    assert_eq!(std::mem::size_of::<TextSpec>(), 112);
+    assert!(std::mem::size_of::<TextCold>() <= 96);
+
+    let payload = "hello world — ".repeat(256);
+    let mut edit = TextEdit::new(payload.clone());
+    assert!(edit.is_direct_display());
+
+    // 1. Plain text_input avoids allocating TextSpec::content and borrows InputSpec::edit.text directly.
+    let style = TextStyle::new(14.0, 400.0);
+    let built = text_input(&edit, style);
+    let spec = built.text.as_deref().expect("input has TextSpec");
+    let inp = built.cold.input.as_deref().expect("input has InputSpec");
+    assert!(spec.is_input_plain_content());
+    assert!(spec.content.is_empty());
+    assert_eq!(spec.content.capacity(), 0, "plain text_input must not allocate a second backing String");
+    assert!(std::ptr::eq(spec.display_str(Some(inp)), inp.edit.text.as_str()));
+    assert_eq!(spec.display_str(Some(inp)), payload);
+    assert_eq!(spec.source_text_for(Some(inp)), payload);
+
+    // 2. Direct mutation of public `edit.text` clamps stale invariants and reflects immediately.
+    edit.set_concealed(vec![0..5, payload.len() - 4..payload.len()]);
+    assert!(!edit.is_direct_display());
+    let transformed = text_input(&edit, style);
+    let t_spec = transformed.text.as_deref().unwrap();
+    assert!(!t_spec.is_input_plain_content());
+    assert_eq!(t_spec.content.len(), payload.len() - 9);
+
+    // Clearing transforms via `.conceal([])` drops the owned copy and returns to direct display.
+    let cleared = transformed.conceal(std::iter::empty());
+    let c_spec = cleared.text.as_deref().unwrap();
+    let c_inp = cleared.cold.input.as_deref().unwrap();
+    assert!(c_spec.is_input_plain_content());
+    assert_eq!(c_spec.content.capacity(), 0);
+    assert_eq!(c_spec.display_str(Some(c_inp)), payload);
+
+    // Direct truncation that drops an out-of-bounds conceal range restores direct display after sync_invariants.
+    edit.set_concealed([payload.len() - 4..payload.len()]);
+    edit.anchor = payload.len();
+    edit.focus = payload.len();
+    edit.text = "short".to_owned();
+    let clamped = text_input(&edit, style);
+    let cl_spec = clamped.text.as_deref().unwrap();
+    let cl_inp = clamped.cold.input.as_deref().unwrap();
+    assert_eq!((cl_inp.edit.anchor, cl_inp.edit.focus), (5, 5));
+    assert!(cl_spec.is_input_plain_content());
+    assert_eq!(cl_spec.content.capacity(), 0);
+    assert_eq!(cl_spec.display_str(Some(cl_inp)), "short");
+
+    // 3. IME preedit uses owned spliced display text, then returns to direct display on commit.
+    let mut ime_edit = TextEdit::new("ab");
+    ime_edit.set_selection(1, 1);
+    ime_edit.ime(&Ime::Preedit("日本".into(), Some((0, 6)), Vec::new()));
+    assert!(!ime_edit.is_direct_display());
+    let composing = text_input(&ime_edit, style);
+    let comp_spec = composing.text.as_deref().unwrap();
+    assert!(!comp_spec.is_input_plain_content());
+    assert_eq!(comp_spec.content, "a日本b");
+    assert!(ime_edit.finish_composition());
+    assert!(ime_edit.is_direct_display());
+    let committed = text_input(&ime_edit, style);
+    let cm_spec = committed.text.as_deref().unwrap();
+    let cm_inp = committed.cold.input.as_deref().unwrap();
+    assert!(cm_spec.is_input_plain_content());
+    assert_eq!(cm_spec.content.capacity(), 0);
+    assert_eq!(cm_spec.display_str(Some(cm_inp)), "a日本b");
+
+    // 4. Secure and revealed fields never use the direct-borrow path (both model-flag and modifier orders).
+    let secret_model = TextEdit::new("hunter2").secure();
+    assert!(!secret_model.is_direct_display());
+    let sec_el = text_input(&secret_model, style).single_line();
+    let sec_spec = sec_el.text.as_deref().unwrap();
+    assert!(!sec_spec.is_input_plain_content());
+    assert!(sec_spec.redacted);
+    assert_eq!(sec_spec.content, "•".repeat(7));
+
+    let revealed_model = TextEdit::new("hunter2").secure().revealed(true);
+    assert!(!revealed_model.is_direct_display());
+    let rev_el = text_input(&revealed_model, style);
+    let rev_spec = rev_el.text.as_deref().unwrap();
+    assert!(!rev_spec.is_input_plain_content());
+    assert!(rev_spec.redacted);
+    assert_eq!(rev_spec.content, "hunter2");
+
+    let plain_secret = TextEdit::new("hunter2");
+    let chained_sec = text_input(&plain_secret, style).single_line().secure();
+    assert!(!chained_sec.text.as_deref().unwrap().is_input_plain_content());
+    assert_eq!(chained_sec.text.as_deref().unwrap().content, "•".repeat(7));
+
+    let rev_then_sec = text_input(&plain_secret, style).revealed(true).secure();
+    assert!(!rev_then_sec.text.as_deref().unwrap().is_input_plain_content());
+    assert!(rev_then_sec.text.as_deref().unwrap().redacted);
+    assert_eq!(rev_then_sec.text.as_deref().unwrap().content, "hunter2");
+
+    // 5. Full Runtime rebuild, unrelated state change, external mutation, typing, undo, and memo_reuse.
+    struct App {
+        edit: TextEdit,
+        tick: u32,
+        ver: u32,
+    }
+    fn view(s: &App, _: &mut Cx<App>) -> El {
+        crate::el()
+            .size(300.0, if s.tick > 0 { 121.0 } else { 120.0 })
+            .child(crate::memo::memo("field-memo", s.ver, || {
+                text_input(&s.edit, TextStyle::new(14.0, 400.0))
+                    .key("f")
+                    .placeholder("empty", Color::WHITE)
+                    .size(240.0, 48.0)
+                    .on_edit(|a: &mut App| &mut a.edit)
+            }))
+    }
+    let mut rt = Runtime::new(
+        App { edit: TextEdit::new("initial\nsecond"), tick: 0, ver: 0 },
+        view,
+        (300.0, 120.0),
+        Env::new(true, 1.0),
+    );
+    rt.frame(0.0);
+    fn field_node(rt: &Runtime<App>) -> &crate::runtime::Node {
+        rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some("f")).unwrap()
+    }
+    let n0 = field_node(&rt);
+    assert!(n0.text.as_deref().unwrap().is_input_plain_content());
+    assert_eq!(n0.text.as_deref().unwrap().content.capacity(), 0);
+    assert_eq!(
+        rt.elements().into_iter().find(|e| e.key.as_deref() == Some("f")).unwrap().text.as_deref(),
+        Some("initial\nsecond"),
+    );
+
+    // Unrelated rebuild hitting memo_reuse preserves direct display and layout.
+    rt.update(|s, _| s.tick += 1);
+    rt.frame(1.0 / 60.0);
+    assert_eq!(
+        rt.elements().into_iter().find(|e| e.key.as_deref() == Some("f")).unwrap().text.as_deref(),
+        Some("initial\nsecond"),
+    );
+
+    // Direct external mutation updates immediately when rebuilt.
+    rt.update(|s, _| {
+        s.edit.text.push_str(" updated");
+        let end = s.edit.text.len();
+        s.edit.set_selection(end, end);
+        s.ver += 1;
+    });
+    rt.frame(1.0 / 60.0);
+    let n1 = field_node(&rt);
+    assert!(n1.text.as_deref().unwrap().is_input_plain_content());
+    assert_eq!(n1.text.as_deref().unwrap().content.capacity(), 0);
+    assert_eq!(
+        rt.elements().into_iter().find(|e| e.key.as_deref() == Some("f")).unwrap().text.as_deref(),
+        Some("initial\nsecond updated"),
+    );
+
+    // Interactive focus + typing + focus sync after external mutation.
+    rt.update(|_, tx| tx.focus("f", false));
+    rt.frame(1.0 / 60.0);
+    rt.key(KeyEvent::from(Key::Text("!".into())));
+    rt.update(|s, _| s.ver += 1);
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.state.edit.text, "initial\nsecond updated!");
+    assert_eq!(
+        rt.elements().into_iter().find(|e| e.key.as_deref() == Some("f")).unwrap().text.as_deref(),
+        Some("initial\nsecond updated!"),
+    );
+
+    // Mutate `edit.text` in app state without incrementing memo version, then blur to trigger
+    // `sync_input_focus`: old layout bytes must detach cleanly into `spec.content` without panic.
+    rt.update(|s, tx| {
+        s.edit.text = "mutated-before-blur".into();
+        tx.blur();
+    });
+    rt.frame(1.0 / 60.0);
+    assert!(rt.elements().iter().any(|e| e.key.as_deref() == Some("f")));
+}
+
+#[test]
+fn plain_text_input_handles_drag_preview_links_highlights_listitem_html_and_text_marks() {
+    use crate::{Cx, El, Env, Link, Runtime, TextEdit, TextHighlight, TextMark, TextStyle, col, el, text_input};
+
+    // 1. Plain text_input with .link() and .text_highlight() works cleanly in rt.elements().
+    {
+        struct LinkApp {
+            edit: TextEdit,
+        }
+        fn link_view(s: &LinkApp, _: &mut Cx<LinkApp>) -> El {
+            let style = TextStyle::new(14.0, 400.0);
+            text_input(&s.edit, style)
+                .key("rich-field")
+                .size(260.0, 40.0)
+                .link(Link::new(5..9, "https://example.com/docs"))
+                .text_highlight(TextHighlight::new(10..14, Color::WHITE).key("hl"))
+        }
+        let mut rt = Runtime::new(
+            LinkApp { edit: TextEdit::new("read docs here") },
+            link_view,
+            (300.0, 100.0),
+            Env::new(true, 1.0),
+        );
+        rt.frame(0.0);
+        let node = rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some("rich-field")).unwrap();
+        assert!(node.text.as_deref().unwrap().is_input_plain_content());
+        let elems = rt.elements();
+        let link_el = elems.iter().find(|e| e.role == "link").expect("link element reported");
+        assert_eq!(link_el.text.as_deref(), Some("docs"));
+        let mark_el = elems.iter().find(|e| e.key.as_deref() == Some("hl")).expect("highlight element reported");
+        assert_eq!(mark_el.text.as_deref(), Some("here"));
+    }
+
+    // 2. Default drag preview drops c.input after materializing INPUT_PLAIN_CONTENT text.
+    {
+        struct DragResetGuard;
+        impl Drop for DragResetGuard {
+            fn drop(&mut self) {
+                crate::app_drag::reset_global_for_test();
+            }
+        }
+        crate::app_drag::reset_global_for_test();
+        let _guard = DragResetGuard;
+
+        struct DragApp {
+            edit: TextEdit,
+        }
+        fn drag_view(s: &DragApp, _: &mut Cx<DragApp>) -> El {
+            let field = text_input(&s.edit, TextStyle::new(14.0, 400.0))
+                .key("drag-field")
+                .size(120.0, 28.0)
+                .text_highlight(TextHighlight::new(0..4, Color::WHITE));
+            let row = el()
+                .key("drag-row")
+                .absolute(10.0, 10.0)
+                .size(220.0, 60.0)
+                .drag_payload(99u32)
+                .drag_threshold(4.0)
+                .child(field);
+            col().w_full().h_full().child(row)
+        }
+        let mut rt = Runtime::new(
+            DragApp { edit: TextEdit::new("drag text") },
+            drag_view,
+            (320.0, 200.0),
+            Env::new(true, 1.0),
+        );
+        rt.frame(0.0);
+        rt.frame(0.5 / 60.0);
+        // Start pointer drag on the row outside the 120x28 child text_input hit box.
+        rt.pointer_down(190.0, 40.0);
+        rt.pointer_move(250.0, 120.0);
+        rt.frame(1.0 / 60.0);
+        assert!(rt.is_app_dragging());
+        assert!(rt.app_drag_preview_rect().is_some(), "drag preview painted without INPUT_PLAIN_CONTENT panic");
+        rt.pointer_up(250.0, 120.0);
+        rt.frame(2.0 / 60.0);
+        assert!(!rt.is_app_dragging());
+    }
+
+    // 3. HTML copy inside a role("listitem") whose first child is a plain text_input (even "1.").
+    {
+        struct ListApp {
+            edit: TextEdit,
+        }
+        fn list_view(s: &ListApp, _: &mut Cx<ListApp>) -> El {
+            col().role("list").size(300.0, 100.0).child(
+                col()
+                    .role("listitem")
+                    .size(280.0, 80.0)
+                    .child(text_input(&s.edit, TextStyle::new(14.0, 400.0)).key("item-input").size(80.0, 24.0))
+                    .child(text("copyable body").key("item-body").selectable(true).size(200.0, 24.0)),
+            )
+        }
+        let mut rt = Runtime::new(
+            ListApp { edit: TextEdit::new("1.") },
+            list_view,
+            (300.0, 120.0),
+            Env::new(true, 1.0),
+        );
+        rt.frame(0.0);
+        let body_rect = rt.elements().into_iter().find(|e| e.key.as_deref() == Some("item-body")).unwrap().rect;
+        let y = body_rect[1] + body_rect[3] * 0.5;
+        rt.pointer_down(body_rect[0] + 0.1, y);
+        rt.pointer_move(body_rect[0] + body_rect[2] - 0.1, y);
+        rt.pointer_up(body_rect[0] + body_rect[2] - 0.1, y);
+        rt.frame(1.0 / 60.0);
+        let html = rt.core().copy_html().expect("selected text yields HTML");
+        assert!(html.contains("copyable body"), "unexpected html: {html}");
+        assert!(html.contains("<ul>") && !html.contains("<ol>"), "plain text_input child must not count as numeric list marker: {html}");
+    }
+
+    // 4. Click-to-edit swapping a TextMark-ed selectable text for a plain text_input at the same path.
+    {
+        struct SwapApp {
+            editing: bool,
+            edit: TextEdit,
+            mark_path: Option<String>,
+        }
+        fn swap_view(s: &SwapApp, cx: &mut Cx<SwapApp>) -> El {
+            if let Some(p) = &s.mark_path {
+                cx.mark_texts([TextMark::new(p.clone(), 0..5, "hello")]);
+            }
+            if s.editing {
+                text_input(&s.edit, TextStyle::new(14.0, 400.0)).key("cell").size(200.0, 24.0)
+            } else {
+                text("hello world").key("cell").selectable(true).size(200.0, 24.0)
+            }
+        }
+        let mut rt = Runtime::new(
+            SwapApp { editing: false, edit: TextEdit::new("hello world"), mark_path: None },
+            swap_view,
+            (260.0, 80.0),
+            Env::new(true, 1.0),
+        );
+        rt.frame(0.0);
+        let path = rt.elements().into_iter().find(|e| e.key.as_deref() == Some("cell")).unwrap().path;
+        rt.update(|s, _| s.mark_path = Some(path));
+        rt.frame(1.0 / 60.0);
+        rt.update(|s, _| s.editing = true);
+        rt.frame(2.0 / 60.0);
+        let cell = rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some("cell")).unwrap();
+        assert!(cell.text.as_deref().unwrap().is_input_plain_content());
+    }
+}

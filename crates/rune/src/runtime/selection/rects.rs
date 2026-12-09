@@ -170,7 +170,7 @@ impl RuntimeCore {
         }
         let Some(laid) = &n.text_layout else { return };
         let flow = laid.view();
-        let len = spec.content.len();
+        let len = spec.display_str(n.input.as_deref()).len();
         let (a, b) = (a.min(len), b.min(len));
         if a >= b { return; }
         let (a, b) = n.elided.map_or((a, b), |e| e.range(a, b));

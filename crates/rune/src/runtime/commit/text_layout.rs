@@ -221,7 +221,7 @@ pub(in crate::runtime) fn release_kept_layouts(
         {
             next.text_layout = Some(l);
         }
-        if let (Some((_, shape)), Some(now)) = (was.shape(), next.text.as_deref()) && now.shape() != was.shape() && edited(&was.content, &now.content) {
+        if let (Some((_, shape)), Some(now)) = (was.shape(), next.text.as_deref()) && now.shape() != was.shape() && edited(was.display_str(o.input.as_deref()), now.display_str(next.input.as_deref())) {
             text.supersede(shape);
         }
     }
@@ -365,7 +365,7 @@ pub(in crate::runtime) fn compute_layout_with_trailing(
                     parley::Alignment::Start,
                 ))
             } else if text.has_measurer() {
-                let input = spec.as_text_input(scale, is_input);
+                let input = spec.as_text_input_with(nodes[i].input.as_deref(), scale);
                 let tw = if spec.wrap {
                     match avail.width {
                         AvailableSpace::Definite(a) => crate::text::TextWidth::AtMost(a.max(0.0)),
@@ -378,7 +378,7 @@ pub(in crate::runtime) fn compute_layout_with_trailing(
                 text.try_layout_custom(&input, tw, plain_wrap(spec), parley::Alignment::Start, spec.exact_lines, scale)
                     .unwrap_or_else(|| text.layout_text(&input, is_input, scale, w.map(|w| w * scale + FIT_SLACK), parley::Alignment::Start, nodes[i].text_layout.as_ref()))
             } else {
-                text.layout_text(&spec.as_text_input(scale, is_input), is_input, scale, w.map(|w| w * scale + FIT_SLACK), parley::Alignment::Start, nodes[i].text_layout.as_ref())
+                text.layout_text(&spec.as_text_input_with(nodes[i].input.as_deref(), scale), is_input, scale, w.map(|w| w * scale + FIT_SLACK), parley::Alignment::Start, nodes[i].text_layout.as_ref())
             };
             let l = laid.view();
             // Spaces hanging past a wrapped line's end take no room, as in CSS.
@@ -401,7 +401,7 @@ pub(in crate::runtime) fn compute_layout_with_trailing(
                     single,
                     spec,
                     nodes[i].flow,
-                    Some(&spec.content),
+                    Some(spec.display_str(nodes[i].input.as_deref())),
                     trailing.gap,
                     child_w,
                     child_h,
@@ -523,17 +523,17 @@ pub(in crate::runtime) fn placeholder_vgap(spec: &TextSpec, scale: f32) -> f32 {
 /// paint and frame snapshot so line breaks, direction and alignment agree).
 pub(in crate::runtime) fn placeholder_options(
     spec: &TextSpec,
-    placeholder: &str,
+    inp: &crate::el::InputSpec,
     wraps: bool,
 ) -> crate::text::RichLayoutOptions {
     let pl_align = if wraps { line_alignment(spec) } else { parley::Alignment::Start };
     // A by-paragraph field's placeholder is a `dir="auto"` text of its own, as
     // Desktop's composer draws it: in its own direction, its field's padding with it.
-    let own = spec.by_paragraph(true);
+    let own = spec.by_paragraph_for(spec.display_str(Some(inp)), true);
     match spec.dir() {
         crate::el::TextDir::ByteOrder => crate::text::RichLayoutOptions::new().byte_order(true),
         crate::el::TextDir::Fixed(f) if !own => crate::text::RichLayoutOptions::new().flow(Some(f)),
-        crate::el::TextDir::Plaintext(Some(f)) if crate::Direction::of(placeholder).is_none() => {
+        crate::el::TextDir::Plaintext(Some(f)) if crate::Direction::of(&inp.placeholder).is_none() => {
             crate::text::RichLayoutOptions::new().flow(Some(f))
         }
         _ => crate::text::RichLayoutOptions::new(),
@@ -588,7 +588,7 @@ fn placeholder_height(
         None
     };
     let style = inp.placeholder_style.unwrap_or(spec.style);
-    let options = placeholder_options(spec, &inp.placeholder, wraps);
+    let options = placeholder_options(spec, inp, wraps);
     let l = text.layout_rich_with(&inp.placeholder, &[], style, scale, wrap, options);
     let h = clamped_style_height(&l, style, spec, scale);
     if spec.max_lines == 0 {

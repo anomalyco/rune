@@ -44,8 +44,8 @@ impl RuntimeCore {
             // same line alignment as entered text.
             let wraps = crate::runtime::commit::text_layout::placeholder_wraps(spec, inp);
             let wrap = wraps.then(|| (x1 - x0 - pl_indent).max(0.0) / tk.max(1e-4) + FIT_SLACK);
-            let own = spec.by_paragraph(true);
-            let options = crate::runtime::commit::text_layout::placeholder_options(spec, &inp.placeholder, wraps);
+            let own = spec.by_paragraph_for(spec.display_str(Some(inp)), true);
+            let options = crate::runtime::commit::text_layout::placeholder_options(spec, inp, wraps);
             let pl_style = inp.placeholder_style.unwrap_or(spec.style);
             let pl = self.text.layout_rich_with(&inp.placeholder, &[], pl_style, s, wrap, options);
             let pl_flow = crate::el::Flow::of_layout(&pl);
@@ -166,7 +166,7 @@ impl RuntimeCore {
                     } else if input_caret.is_some() {
                         let style = inp.caret_style;
                         let width_pt = style.map_or(crate::CaretStyle::DEFAULT_WIDTH, |st| st.width);
-                        let bb = flow.caret(e.display_index(sf).min(spec.content.len()), aff, width_pt * s);
+                        let bb = flow.caret(e.display_index(sf).min(spec.display_str(Some(inp)).len()), aff, width_pt * s);
                         let line_h = if bb.y1 > bb.y0 { (bb.y1 - bb.y0) as f32 } else { spec.style.line_px() * s };
                         let glide_x = gliding.then(|| pixel_snap::text_glide(r[0]));
                         self.paint.extra_carets_scratch.push(helpers::caret_pixel_rect(
@@ -273,7 +273,7 @@ impl RuntimeCore {
         let fill = premul(highlight, o, srgb);
         for &(_, a, b) in mark_ranges.iter().filter(|m| m.0 == i) {
             let map = |a, b| n.elided.map_or((a, b), |e| e.range(a, b));
-            text_marks::push_mark(&mut self.instances, flow, &spec.content, (a, b), map, base_origin, tk, fill, clip, fade);
+            text_marks::push_mark(&mut self.instances, flow, spec.display_str(n.input.as_deref()), (a, b), map, base_origin, tk, fill, clip, fade);
         }
         if let Some((a, b)) = selectable::range_in(sel_ranges, i) {
             let (a, b) = n.elided.map_or((a, b), |e| e.range(a, b));

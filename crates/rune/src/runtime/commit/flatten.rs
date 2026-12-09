@@ -230,7 +230,7 @@ fn prepare_text(
     if text.as_ref().is_some_and(|t| t.redacted || t.shape().is_none_or(|s| s.0 != scale.to_bits()))
         && let Some(t) = text
     {
-        t.key_shape(scale);
+        t.key_shape_with(input, scale);
     }
     let measure = text.as_ref().map(|t| t.shape().map_or(0, |s| s.1) ^ u64::from(t.wrap) ^ (u64::from(t.truncate || t.truncate_fade) << 1)
         ^ ((t.max_lines as u64) << 2)
