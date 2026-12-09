@@ -117,9 +117,10 @@ impl RuntimeCore {
         self.paint.fast.invalidate_idle();
         self.paint.passive_shape_mode = crate::el::PassiveShapeMode::Live;
         // Preserve `PaintKeep` reuse across the Hold -> Live promotion whenever the Hold pass did
-        // not mutate interaction tracks via `scene.set`. Without advancing `keep.frame`,
-        // `keep_begin` sees `second == true` and repaints the entire window from scratch.
-        if !self.paint.fast.last_build_interaction {
+        // not mutate interaction tracks or land unseen virtual entrances. Without advancing
+        // `keep.frame`, `keep_begin` sees `second == true` and repaints the entire window from
+        // scratch.
+        if self.paint.fast.can_reuse_keep_same_frame() {
             self.paint.advance_keep_frame();
         }
         self.paint.keep.frame_hits = 0;

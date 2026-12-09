@@ -91,6 +91,9 @@ pub(in crate::runtime) struct PaintFastState {
     pub(in crate::runtime) had_painted_loop: bool,
     pub(in crate::runtime) last_build_tree_order: bool,
     pub(in crate::runtime) last_build_interaction: bool,
+    /// Set when `land_unseen_entrances` called `scene.enter_now` during the prior `build()`,
+    /// mutating presence tracks outside `PaintKeep::moved`.
+    pub(in crate::runtime) last_build_landed_entrance: bool,
     /// Set by `frame_step` right before `step_motion` when no commit, input, handler, scroll
     /// request, live wake, or spellcheck mark ran on this frame.
     pub(in crate::runtime) frame_quiet: bool,
@@ -116,6 +119,15 @@ impl PaintFastState {
         self.image_resume_pending = false;
         self.last_build_tree_order = tree_order;
         self.last_build_interaction = false;
+        self.last_build_landed_entrance = false;
+    }
+
+    /// Whether a follow-up `build()` in the same frame may advance `PaintKeep::frame` and reuse
+    /// clean subtrees from the immediately preceding pass without risking stale interaction or
+    /// presence-entrance state.
+    #[inline]
+    pub(in crate::runtime) fn can_reuse_keep_same_frame(&self) -> bool {
+        !self.last_build_interaction && !self.last_build_landed_entrance
     }
 
     #[inline]

@@ -204,10 +204,18 @@ impl RuntimeCore {
         self.paint.begin_frame();
         let mut source = |on: bool, bit: u16| { if on { sources |= bit; } on };
         self.begin_exit_mask();
+        let forced_off = self.paint.keep_off_once();
         let mut build_anim = self.build();
         // Compensate drawn motion, leaving unrelated layout and growth springs alone.
         for _ in 0..3 {
             if !self.follow_keeps() { break; }
+            // Preserve `PaintKeep` reuse across same-frame scroll compensation when the frame was
+            // not forced fresh (`off_once`) and the prior pass did not mutate interaction tracks or
+            // land unseen virtual entrances. Without advancing `keep.frame`, `keep_begin` sees
+            // `second == true` and drops `PaintKeep` (`k.on = false`), forcing a full-tree repaint.
+            if !forced_off && self.paint.fast.can_reuse_keep_same_frame() {
+                self.paint.advance_keep_frame();
+            }
             build_anim |= self.build();
         }
         self.finish_keeps();
