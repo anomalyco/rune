@@ -669,8 +669,8 @@ impl RuntimeCore {
             }
 
             if self.tree.nodes[i].vis.clip.is_some() { clip = self.tree.nodes[i].clip_axes().unwrap_or(crate::el::ClipAxes::Both).intersect(clip, r); }
-            inherit_fade(&mut hit_fade, &mut hit_origin, fade_origin, fade);
             let full_clip = intersect(hit_clip, clip);
+            inherit_fade(&mut hit_fade, &mut hit_origin, full_clip, fade_origin, fade);
             let mut next_cold = pcold;
             (next_cold.fade, next_cold.fade_origin, next_cold.paint_fade, next_cold.paint_fade_origin) = (hit_fade, hit_origin, fade, fade_origin);
             (next_cold.rounded, next_cold.anchor, next_cold.anchor_to, next_cold.blur, next_cold.screen_units) = (rounded, anchor, anchor_to, blur, screen_units);

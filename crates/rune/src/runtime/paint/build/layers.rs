@@ -411,7 +411,7 @@ impl RuntimeCore {
         let mut hit_clip = intersect(pinh.clip, *clip);
         if let Some((rect, _)) = own_round { hit_clip = intersect(hit_clip, rect); }
         let (mut hit_fade, mut hit_origin) = (pcold.fade, pcold.fade_origin);
-        inherit_fade(&mut hit_fade, &mut hit_origin, *fade_origin, *fade);
+        inherit_fade(&mut hit_fade, &mut hit_origin, hit_clip, *fade_origin, *fade);
         // Strip or trim rounded masks whose corners are cleared by the rectangular clip.
         trim_round_mask(clip, rounded, true);
         if !open_cache && trim_round_mask(clip, &mut own_round, false) {

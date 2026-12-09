@@ -604,7 +604,7 @@ impl RuntimeCore {
                     (r[2] - ins[2]).min(clip[2]),
                     (r[3] - ins[3]).min(clip[3]),
                 ];
-                inherit_fade(&mut fade, &mut fade_origin, [r[0] + ins[0], r[1] + ins[1], r[2] - ins[2], r[3] - ins[3]], fea);
+                inherit_fade(&mut fade, &mut fade_origin, clip, [r[0] + ins[0], r[1] + ins[1], r[2] - ins[2], r[3] - ins[3]], fea);
             }
             let row_mask = self.paint.row_mask[i];
             let mut growth_bottom = pcold.growth_bottom;
@@ -612,7 +612,7 @@ impl RuntimeCore {
                 clip[3] = clip[3].min(r[3]);
                 // A fold's lifted contents (`GrowTrack::hide_above`) never draw above its top.
                 if self.paint.row_lifts.iter().any(|&(ri, _)| ri == i) { clip[1] = clip[1].max(r[1]); }
-                inherit_fade(&mut fade, &mut fade_origin, r, [0.0, 0.0, 0.0, self.growth_feather(i)]);
+                inherit_fade(&mut fade, &mut fade_origin, clip, r, [0.0, 0.0, 0.0, self.growth_feather(i)]);
                 if self.motion.grows.get(&n.id).is_some_and(|g| g.streaming || g.paced()) {
                     growth_bottom = Some(r[3]);
                 }

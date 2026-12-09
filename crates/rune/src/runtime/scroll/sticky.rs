@@ -339,18 +339,20 @@ impl RuntimeCore {
         let mut origins = NO_CLIP;
         widths[slot] = width;
         origins[slot] = origin;
+        let inh = &self.paint.inh_scratch[i];
+        let active_clip = if paint { inh.paint_clip } else { inh.clip };
         let r = self.paint.drawn[i].map(|v| v * self.env.scale);
         let r = [r[0], r[1], r[0] + r[2], r[1] + r[3]];
         if let Some(clip) = n.vis.clip && self.clip_fade_active(i) {
             let masked = n.clip_axes().unwrap_or(crate::el::ClipAxes::Both).mask_fade(clip);
-            inherit_fade(&mut widths, &mut origins, r, masked.map(|v| (v * self.paint.inh_scratch[i].scale * self.env.scale).clamp(-65504.0, 65504.0)));
+            inherit_fade(&mut widths, &mut origins, active_clip, r, masked.map(|v| (v * inh.scale * self.env.scale).clamp(-65504.0, 65504.0)));
         }
         if self.paint.row_mask[i] >= 0.0 {
-            inherit_fade(&mut widths, &mut origins, r, [0.0, 0.0, 0.0, self.growth_feather(i)]);
+            inherit_fade(&mut widths, &mut origins, active_clip, r, [0.0, 0.0, 0.0, self.growth_feather(i)]);
         }
         // An isolation layer already consumed the parent's paint fade. Its descendants
         // must not apply that same fade a second time.
-        if paint && self.paint.inh_cold_of(&self.paint.inh_scratch[i]).paint_fade[slot] == 0.0 { return (0.0, NO_CLIP[slot]); }
+        if paint && self.paint.inh_cold_of(inh).paint_fade[slot] == 0.0 { return (0.0, NO_CLIP[slot]); }
         (widths[slot], origins[slot])
     }
 

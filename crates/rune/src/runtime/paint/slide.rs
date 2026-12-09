@@ -394,7 +394,7 @@ impl paint_state::PaintState {
         if !shows([r[0], r[1], r[2].max(r[0]), r[3].max(r[1])], sl.outer[0], sl.vp) { return None; }
         let clip = axes.intersect(sl.outer[0], r);
         let (mut fade, mut origin) = (sl.outer[1], sl.outer[2]);
-        inherit_fade(&mut fade, &mut origin, r, own);
+        inherit_fade(&mut fade, &mut origin, clip, r, own);
         if shown[sl.shown.clone()].iter().any(|&(at, was)| shows(at, clip, sl.vp) != was) { return None; }
         if glyphs[sl.glyphs.clone()].iter().any(|&(q, drew)| (q[1] > clip[3] || q[3] < clip[1] || q[0] > clip[2] || q[2] < clip[0]) == drew) { return None; }
         Some((clip, crate::render::pack_fade(fade, origin, clip)))

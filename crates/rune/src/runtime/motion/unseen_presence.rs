@@ -132,15 +132,29 @@ impl RuntimeCore {
         let (w, h) = self.viewport;
         let mut land = Vec::new();
         for (path, v) in &mut self.commit.virtuals {
-            for key in v.entering.drain() {
-                let Some(&id) = self.tree.path_ids.get(node_path(path, Some(&key), 0).as_str()) else { continue };
-                let Some(&i) = self.tree.node_index.get(&id) else { continue };
-                let Some(&[x, y, rw, rh]) = self.paint.drawn.get(i) else { continue };
-                let clip = screen_clip_of(self.tree.nodes[i].parent(), &self.paint.inh_scratch, &self.paint.turn_scratch);
+            let grows = &self.motion.grows;
+            let path_ids = &self.tree.path_ids;
+            let node_index = &self.tree.node_index;
+            let nodes = &self.tree.nodes;
+            let drawn = &self.paint.drawn;
+            let inh = &self.paint.inh_scratch;
+            let turns = &self.paint.turn_scratch;
+            v.entering.retain(|key| {
+                let Some(&id) = path_ids.get(node_path(path, Some(key), 0).as_str()) else { return false };
+                let Some(&i) = node_index.get(&id) else { return false };
+                let Some(&[x, y, rw, rh]) = drawn.get(i) else { return false };
+                // A row mounting from zero height on a 0-dt poll/timer commit paints at `rh == 0`
+                // before `step_growth` advances `g.h`; wait only while `g.h` is still at zero so a
+                // zero-scale or singular-transform ancestor never traps the row in `entering`.
+                if rh <= 1e-4 && grows.get(&id).is_some_and(|g| g.h <= 1e-4 && g.target > 1e-4) {
+                    return true;
+                }
+                let clip = screen_clip_of(nodes[i].parent(), inh, turns);
                 let shows = (x + rw).min(clip[2] / s).min(w) > x.max(clip[0] / s).max(0.0)
                     && (y + rh).min(clip[3] / s).min(h) > y.max(clip[1] / s).max(0.0);
                 if !shows { land.push(id); }
-            }
+                false
+            });
         }
         if !land.is_empty() {
             self.paint.fast.last_build_landed_entrance = true;

@@ -267,7 +267,7 @@ pub struct GrowTrack {
     pub age: f32,
     /// Presented feather height (points).
     pub mask: f32,
-    /// A live tail grows under a linear ramp (negative width in the renderer).
+    /// A live tail takes its full growth feather at once instead of ramping `mask` from zero.
     #[doc(hidden)]
     pub linear_edge: bool,
     /// `El::streaming`: this row climbs on its stream's pace, which overrides its whole or fold

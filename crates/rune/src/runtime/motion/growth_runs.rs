@@ -125,14 +125,23 @@ impl tracks::MotionState {
     }
 
     /// Steps a stack's blocks before its rows, and returns the rows they moved (which skip their
-    /// own step this frame) and how far they grew.
-    pub(in crate::runtime) fn step_growth_runs(stack: &mut Stack, grows: &mut HashMap<NodeId, GrowTrack>, steps: crate::growth::Substeps, spec: crate::el::GrowthSpec) -> (Vec<NodeId>, f32) {
+    /// own step this frame, paired with whether each started at zero height) and how far they grew.
+    pub(in crate::runtime) fn step_growth_runs(
+        stack: &mut Stack,
+        grows: &mut HashMap<NodeId, GrowTrack>,
+        steps: crate::growth::Substeps,
+        spec: crate::el::GrowthSpec,
+    ) -> (Vec<(NodeId, bool)>, f32) {
         let (mut rows, mut grown) = (Vec::new(), 0.0);
         stack.runs.retain_mut(|run| {
+            rows.extend(run.rows().iter().map(|&id| (id, grows.get(&id).is_some_and(|g| g.h <= 1e-4))));
             grown += run.step(steps, spec.spring, &spec.edge, grows);
-            rows.extend(run.rows().iter().copied());
             run.moving()
         });
         (rows, grown)
     }
 }
+
+#[cfg(test)]
+#[path = "growth_runs_tests.rs"]
+mod tests;
