@@ -74,12 +74,12 @@ impl FxRenderer {
             layer.fill(&mut inst, &mut self.scratch_xf);
             let grid = match (&layer.fx, self.sims.as_mut()) {
                 (Fx::Fire(p), Some(sims)) if matches!(p.style, FireStyle::Top | FireStyle::Heat) => {
-                    let (g, ext) = sims.plan(device, layer, p, b, layer.reduced_motion);
+                    let pl = sims.plan(device, layer, p, b, layer.reduced_motion);
                     inst.t[2] = 4.0;
-                    inst.aux = [b.x, b.y, ext[0], ext[1]];
-                    inst.p3[1] = b.w;
+                    inst.aux = [pl.origin[0], pl.origin[1], pl.extent[0], pl.extent[1]];
+                    inst.p3[1] = pl.fade_w;
                     inst.p3[2] = b.h;
-                    Some(g)
+                    Some(pl.index)
                 }
                 _ => None,
             };

@@ -4,7 +4,7 @@ use super::plan::Disposition;
 use super::*;
 
 /// Warm spare layer target pool kept during periodic active soft trims (`Renderer::trim_unused`),
-/// keeping menus and hovers instant without hoarding 16 MiB of old resize/popup targets forever.
+/// keeping menus and hovers instant without hoarding 8 MiB (SDR) / 16 MiB (HDR) of old resize/popup targets forever.
 #[cfg(not(target_arch = "wasm32"))]
 const WARM_SPARE_BYTES: u64 = 4 * 1024 * 1024;
 /// Drawn frames an unshown `El::cache` target stays warm before a periodic active soft trim drops it.
@@ -248,16 +248,16 @@ impl Layers {
         }
     }
 
-    /// Keeps `t` for a later layer of its size, within `SPARE_BYTES`; targets larger than the cap
+    /// Keeps `t` for a later layer of its size, within `limit`; targets larger than `limit`
     /// drop directly without evicting smaller warm spares, then the least recently used go.
-    pub(super) fn park(&mut self, mut t: Target) {
-        if Renderer::target_bytes(&t) > SPARE_BYTES {
+    pub(super) fn park(&mut self, mut t: Target, limit: u64) {
+        if Renderer::target_bytes(&t) > limit {
             return;
         }
         t.cache = None;
         t.clear_page_bindings();
         self.spare.push(t);
-        self.trim_spare(SPARE_BYTES);
+        self.trim_spare(limit);
     }
 
     /// Drops spare targets that individually exceed `limit` first, then the least recently used
@@ -293,15 +293,23 @@ impl Layers {
 
 impl Renderer {
     /// Maximum bytes of offscreen textures retained for [`El::cache`](crate::El::cache) subtrees
-    /// before least-recently-used entries are evicted. Defaults to 32 MiB.
+    /// before least-recently-used entries are evicted. Defaults to 16 MiB on 4 B/px SDR and
+    /// 32 MiB on 8 B/px HDR/10-bit surfaces.
     pub fn set_cache_budget(&mut self, bytes: u64) {
+        self.layers.budget_sync = BudgetSync::Explicit;
         self.layers.cache_budget = bytes;
         self.layers.trim_retained(0);
     }
 
     /// Current [`El::cache`](crate::El::cache) texture memory budget in bytes.
     pub fn cache_budget(&self) -> u64 {
-        self.layers.cache_budget
+        match self.layers.budget_sync {
+            BudgetSync::Default(applied) if self.layers.cache_budget == applied => {
+                let bpp = self.layer_format().block_copy_size(None).map_or(BUDGET_REF_BPP, u64::from);
+                default_cache_budget_for_bpp(bpp)
+            }
+            _ => self.layers.cache_budget,
+        }
     }
 
     /// Drops the composite pipelines (`breaker`), and with `targets` every target, which no

@@ -5,7 +5,45 @@
 use std::path::PathBuf;
 
 use crate::CliError;
-use crate::args::{Command, PreviewArgs, parse_bool_flag, split_flag, value_or_next};
+use crate::args::{Command, parse_bool_flag, split_flag, value_or_next};
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PreviewArgs {
+    pub story: Option<String>,
+    pub title: Option<String>,
+    pub scene: Option<String>,
+    pub variant: Option<String>,
+    pub head: Option<PathBuf>,
+    pub baseline: Option<PathBuf>,
+    pub widths: Vec<u32>,
+    pub height: Option<u32>,
+    pub scale: Option<String>,
+    pub theme: Option<String>,
+    pub out: Option<PathBuf>,
+    pub interactive: Option<PathBuf>,
+    pub requires_jspi: bool,
+    pub no_webgpu: bool,
+    pub webgl2: bool,
+    pub font_pack: Option<String>,
+    pub fixture: Option<String>,
+    pub seed: u64,
+    pub clock: Option<String>,
+    pub script: Option<PathBuf>,
+    pub base_rev: Option<String>,
+    pub head_rev: Option<String>,
+    pub base_ref: Option<String>,
+    pub head_ref: Option<String>,
+    pub no_git: bool,
+    pub handoff_displacement: Option<String>,
+    pub app_bin: Option<PathBuf>,
+    pub manifest_path: Option<PathBuf>,
+    pub package: Option<String>,
+    pub bin: Option<String>,
+    pub features: Vec<String>,
+    pub verify: Option<PathBuf>,
+    pub force: bool,
+    pub json: bool,
+}
 
 pub const PREVIEW_HELP: &str = "Build or verify an offline, static-first, content-addressed story preview bundle.
 

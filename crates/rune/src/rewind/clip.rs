@@ -73,7 +73,11 @@ impl Change {
 
 /// The last stretch of a window's frames, frozen by [`Rewind::freeze`](super::Rewind::freeze).
 pub struct Clip {
+    pub(crate) node_ids: Vec<u64>,
     pub(crate) names: Vec<String>,
+    pub(crate) static_names: Vec<bool>,
+    pub(crate) evicted_frames: u64,
+    pub(crate) omitted_dynamic_names: u64,
     pub(crate) viewport: (f32, f32),
     times: Vec<f64>,
     starts: Vec<usize>,
@@ -96,8 +100,18 @@ impl Clip {
         }
         starts.push(at);
         let mut clip = Clip {
-            names: tape.names.clone(), viewport: tape.viewport, times, starts, words,
-            checkpoints: Vec::new(), activity: Vec::new(), jumps: Vec::new(),
+            node_ids: tape.node_ids.clone(),
+            names: tape.names.clone(),
+            static_names: tape.static_names.clone(),
+            evicted_frames: tape.evicted_frames,
+            omitted_dynamic_names: tape.omitted_dynamic_names,
+            viewport: tape.viewport,
+            times,
+            starts,
+            words,
+            checkpoints: Vec::new(),
+            activity: Vec::new(),
+            jumps: Vec::new(),
         };
         clip.index(&tape.base);
         clip
@@ -173,6 +187,39 @@ impl Clip {
 
     /// An element's name: its trace name, key or path.
     pub fn name(&self, id: u32) -> &str { self.names.get(id as usize).map_or("", String::as_str) }
+
+    /// Runtime `NodeId.0` associated with clip element `id`, for unifying `.runecap` IDs.
+    pub(crate) fn node_id(&self, id: u32) -> Option<u64> {
+        self.node_ids.get(id as usize).copied()
+    }
+
+    /// Whether element `id`'s stored name came from a static `El::trace_name`.
+    pub(crate) fn is_static_name(&self, id: u32) -> bool {
+        self.static_names.get(id as usize).copied().unwrap_or(false)
+    }
+
+    /// Quantized state just before frame 0.
+    pub(crate) fn initial_quantized(&self) -> &[(u32, Q)] {
+        self.checkpoints.first().map_or(&[], Vec::as_slice)
+    }
+
+    /// Encoded delta words for frame `k`.
+    pub(crate) fn frame_words(&self, k: usize) -> &[u32] {
+        match (self.starts.get(k), self.starts.get(k + 1)) {
+            (Some(&s), Some(&e)) => &self.words[s..e],
+            _ => &[],
+        }
+    }
+
+    /// Raw window-clock timestamps (seconds) for each retained frame.
+    pub(crate) fn raw_times(&self) -> &[f64] {
+        &self.times
+    }
+
+    /// Element ids flagged as single-frame jumps in frame `k`.
+    pub(crate) fn frame_jumps(&self, k: usize) -> &[u32] {
+        self.jumps.get(k).map_or(&[], Vec::as_slice)
+    }
 
     /// Every element on screen after frame `k`.
     pub fn frame(&self, k: usize) -> Vec<(u32, Shot)> {

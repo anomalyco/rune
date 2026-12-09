@@ -47,6 +47,7 @@ fn brute_point_in_modal_layer(
             && !core.subtree_exiting(j)
             && (j == layer.index
                 || core.tree.nodes[j].above.is_some()
+                || core.tree.nodes[j].is_portal_surface()
                 || core.tree.nodes[j].handlers.get().is_some_and(crate::el::Handlers::takes_hit)
                 || core.tree.nodes[j].focus.get().is_some_and(|f| f.enabled))
             && brute_authored_opaque(core, j)

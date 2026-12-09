@@ -8,6 +8,34 @@ use super::*;
 #[doc(hidden)]
 pub const MULTILINE_SECURE_MASK: &str = "••••••••••••";
 
+/// Monotonic counter bumped when text bytes or secure/revealed masking change; excluded from
+/// `PartialEq` so logical equality reflects text and formatting, matching [`EditedTag`].
+#[derive(Clone, Copy, Default)]
+pub(super) struct EditRevision(u64);
+
+impl EditRevision {
+    #[inline]
+    pub(super) fn get(self) -> u64 {
+        self.0
+    }
+
+    #[inline]
+    pub(super) fn bump(&mut self) {
+        self.0 = self.0.saturating_add(1);
+    }
+
+    #[inline]
+    pub(super) fn reset(&mut self) {
+        self.0 = 0;
+    }
+}
+
+impl PartialEq for EditRevision {
+    fn eq(&self, _: &Self) -> bool {
+        true
+    }
+}
+
 /// Mirrors whether the bound `text_input` has `El::single_line`.
 /// Before a field mounts, standalone [`TextEdit::secure`] defaults to single-line.
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
@@ -55,6 +83,9 @@ impl TextEdit {
     pub fn is_secure(&self) -> bool { self.secure }
 
     pub fn set_secure(&mut self, secure: bool) {
+        if self.secure != secure {
+            self.content_rev.bump();
+        }
         self.secure = secure;
         if secure {
             self.history = Arc::default();
@@ -86,7 +117,12 @@ impl TextEdit {
 
     pub fn is_revealed(&self) -> bool { self.revealed }
 
-    pub fn set_revealed(&mut self, revealed: bool) { self.revealed = revealed; }
+    pub fn set_revealed(&mut self, revealed: bool) {
+        if self.revealed != revealed {
+            self.revealed = revealed;
+            self.content_rev.bump();
+        }
+    }
 
     #[doc(hidden)]
     pub fn is_single_line(&self) -> bool {

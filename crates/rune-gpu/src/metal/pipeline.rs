@@ -30,7 +30,7 @@ const MAX_BUFFERS: usize = 31;
 
 #[derive(Debug)]
 pub(crate) struct RenderPipeline {
-    shared: Arc<Shared>,
+    pub(super) shared: Arc<Shared>,
     pub(super) raw: Arc<PipelineRaw>,
 }
 
@@ -45,6 +45,10 @@ pub(crate) struct PipelineRaw {
     pub(super) winding: MTLWinding,
     pub(super) fill: MTLTriangleFillMode,
     pub(super) depth_clip: MTLDepthClipMode,
+    /// Attachment formats and sample count for render-bundle compatibility checks.
+    pub(super) pass_context: crate::bundle_check::PassContext,
+    pub(super) writes_depth: bool,
+    pub(super) writes_stencil: bool,
     /// Per stage, the bindings whose lengths its sizes buffer holds.
     pub(super) sized: [Vec<naga::ResourceBinding>; 2],
     _live: Option<Live>,
@@ -209,11 +213,34 @@ pub(super) fn create(shared: &Arc<Shared>, desc: &wgpu::RenderPipelineDescriptor
     let label = desc.label.unwrap_or("pipeline");
     // A layout derived from the shaders can fail like the pipeline: both go to the error scope.
     let layout = match desc.layout {
-        Some(layout) => Ok(layout.as_custom::<PipelineLayout>().expect("a Metal pipeline layout").raw.clone()),
+        Some(layout) => match layout.as_custom::<PipelineLayout>() {
+            Some(pl) if pl.raw.invalid => {
+                return RenderPipeline {
+                    shared: shared.clone(),
+                    raw: Arc::new(PipelineRaw {
+                        state: None,
+                        depth_stencil: None,
+                        layout: PipelineLayout::empty(),
+                        primitive: topology(desc.primitive.topology).1,
+                        cull: MTLCullMode::None,
+                        winding: MTLWinding::CounterClockwise,
+                        fill: MTLTriangleFillMode::Fill,
+                        depth_clip: MTLDepthClipMode::Clip,
+                        pass_context: crate::bundle_check::PassContext::default(),
+                        writes_depth: false,
+                        writes_stencil: false,
+                        sized: [Vec::new(), Vec::new()],
+                        _live: None,
+                    }),
+                };
+            }
+            Some(pl) => Ok(pl.raw.clone()),
+            None => Err("pipeline layout does not belong to Rune's Metal backend".into()),
+        },
         None => {
             let vertex = Use { module: desc.vertex.module, entry: desc.vertex.entry_point, kind: naga::ShaderStage::Vertex };
             let fragment = desc.fragment.as_ref().map(|f| Use { module: f.module, entry: f.entry_point, kind: naga::ShaderStage::Fragment });
-            derive::layout(&[Some(vertex), fragment].into_iter().flatten().collect::<Vec<_>>())
+            derive::layout(&[Some(vertex), fragment].into_iter().flatten().collect::<Vec<_>>(), shared.device_features)
         }
     };
     let (class, primitive) = topology(desc.primitive.topology);
@@ -328,6 +355,29 @@ pub(super) fn create(shared: &Arc<Shared>, desc: &wgpu::RenderPipelineDescriptor
             ((None, None, [Vec::new(), Vec::new()]), PipelineLayout::empty())
         }
     };
+    let mut color_buf = [None; crate::bundle_check::MAX_COLOR_ATTACHMENTS];
+    let color_len = desc.fragment.as_ref().map_or(0, |f| {
+        let n = f.targets.len().min(color_buf.len());
+        for (dst, src) in color_buf[..n].iter_mut().zip(&f.targets[..n]) {
+            *dst = src.as_ref().map(|t| t.format);
+        }
+        n
+    });
+    let pass_context = crate::bundle_check::PassContext::new(
+        &color_buf[..color_len],
+        desc.depth_stencil.as_ref().map(|ds| ds.format),
+        desc.multisample.count.max(1),
+        desc.multiview_mask,
+        false,
+        false,
+    );
+    let writes_depth = desc
+        .depth_stencil
+        .as_ref()
+        .is_some_and(|ds| ds.format.has_depth_aspect() && !ds.is_depth_read_only());
+    let writes_stencil = desc.depth_stencil.as_ref().is_some_and(|ds| {
+        ds.format.has_stencil_aspect() && !ds.is_stencil_read_only(desc.primitive.cull_mode)
+    });
     let _live = state.is_some().then(|| Live::new(&shared.render_pipelines));
     let raw = PipelineRaw {
         state,
@@ -352,6 +402,9 @@ pub(super) fn create(shared: &Arc<Shared>, desc: &wgpu::RenderPipelineDescriptor
         } else {
             MTLDepthClipMode::Clip
         },
+        pass_context,
+        writes_depth,
+        writes_stencil,
         sized,
         _live,
     };

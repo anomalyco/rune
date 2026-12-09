@@ -1,0 +1,373 @@
+//! Shared generation-fenced hub and deterministic ingress queue for [`RetainedRegion`](super::RetainedRegion).
+
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, Weak};
+
+use crate::sync::lock_unpoisoned;
+
+use super::{MountEffect, MountEvent, MountPhase, NEXT_REGION_ID, RegionSubscription, step_mount};
+
+/// Deterministic, deduplicated ingress queue of generation-fenced invalidations.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct IngressEntry {
+    pub(crate) id: u64,
+    pub(crate) generation: u64,
+    pub(crate) seq: u64,
+}
+
+pub(crate) struct IngressQueue {
+    next_seq: AtomicU64,
+    entries: Mutex<Vec<IngressEntry>>,
+}
+
+impl Default for IngressQueue {
+    fn default() -> Self {
+        Self {
+            next_seq: AtomicU64::new(1),
+            entries: Mutex::new(Vec::new()),
+        }
+    }
+}
+
+impl IngressQueue {
+    /// Records `(id, generation)` preserving first-seen ingress order when coalescing duplicate
+    /// invalidations of the same mount generation. Bounded to at most one entry per region id.
+    fn push(&self, id: u64, generation: u64) {
+        let mut entries = lock_unpoisoned(&self.entries);
+        if let Some(pos) = entries.iter().position(|e| e.id == id) {
+            let existing = entries[pos].generation;
+            if existing >= generation {
+                // Same generation: coalesce while preserving original ingress order.
+                // Newer generation already queued: discard stale late message.
+                return;
+            }
+            entries.remove(pos);
+        }
+        let seq = self.next_seq.fetch_add(1, Ordering::Relaxed);
+        entries.push(IngressEntry { id, generation, seq });
+    }
+
+    pub(super) fn purge(&self, id: u64) {
+        let mut entries = lock_unpoisoned(&self.entries);
+        entries.retain(|e| e.id != id);
+    }
+
+    pub(super) fn clear(&self) {
+        lock_unpoisoned(&self.entries).clear();
+    }
+
+    pub(super) fn has_live(&self, is_live: impl Fn(u64, u64) -> bool) -> bool {
+        let entries = lock_unpoisoned(&self.entries);
+        entries.iter().any(|e| is_live(e.id, e.generation))
+    }
+
+    pub(super) fn prune_and_has_live(&self, is_live: impl Fn(u64, u64) -> bool) -> (bool, u64) {
+        let mut entries = lock_unpoisoned(&self.entries);
+        let before = entries.len();
+        entries.retain(|e| is_live(e.id, e.generation));
+        let dropped = (before - entries.len()) as u64;
+        (!entries.is_empty(), dropped)
+    }
+
+    pub(super) fn drain_ordered(&self) -> Vec<IngressEntry> {
+        let mut entries = lock_unpoisoned(&self.entries);
+        let mut out = std::mem::take(&mut *entries);
+        out.sort_unstable_by_key(|e| e.seq);
+        out
+    }
+
+    pub(super) fn rest(&self) {
+        let mut entries = lock_unpoisoned(&self.entries);
+        let cap = (entries.len().saturating_mul(2)).max(16);
+        if entries.capacity() > cap {
+            entries.shrink_to(cap);
+        }
+    }
+
+    pub(super) fn approx_bytes(&self) -> usize {
+        let entries = lock_unpoisoned(&self.entries);
+        std::mem::size_of::<Self>()
+            .saturating_add(entries.capacity().saturating_mul(std::mem::size_of::<IngressEntry>()))
+    }
+}
+
+struct MountedSink {
+    window_id: u64,
+    queue: Weak<IngressQueue>,
+    wake: Weak<crate::live::Wake>,
+}
+
+struct CleanupEntry {
+    id: u64,
+    callback: Box<dyn FnOnce() + Send + 'static>,
+}
+
+/// Maximum number of concurrent [`RetainedRegion::on_unmount`](super::RetainedRegion::on_unmount)
+/// cleanups permitted on a single mount generation so long-lived mounts cannot grow without bound.
+pub(crate) const MAX_CLEANUPS_PER_MOUNT: usize = 256;
+
+#[derive(Default)]
+struct HubState {
+    phase: MountPhase,
+    sink: Option<MountedSink>,
+    cleanups: Vec<CleanupEntry>,
+    next_cleanup_id: u64,
+    #[cfg(debug_assertions)]
+    warned_dual_window: bool,
+}
+
+pub(crate) struct RegionHub {
+    pub(super) id: u64,
+    /// Mirror of `state.phase`'s generation (`0`/even = unmounted, odd = live mounted).
+    generation: AtomicU64,
+    state: Mutex<HubState>,
+}
+
+impl RegionHub {
+    pub(super) fn new() -> Self {
+        Self {
+            id: NEXT_REGION_ID.fetch_add(1, Ordering::Relaxed),
+            generation: AtomicU64::new(0),
+            state: Mutex::new(HubState::default()),
+        }
+    }
+
+    #[inline]
+    pub(super) fn current_generation(&self) -> u64 {
+        self.generation.load(Ordering::Acquire)
+    }
+
+    #[inline]
+    #[cfg(debug_assertions)]
+    pub(crate) fn generation_matches(&self, generation: u64) -> bool {
+        self.current_generation() == generation
+    }
+
+    #[inline]
+    pub(super) fn is_mounted(&self) -> bool {
+        self.current_generation() & 1 == 1
+    }
+
+    pub(super) fn live_subscriptions(&self) -> usize {
+        let state = lock_unpoisoned(&self.state);
+        match state.phase {
+            MountPhase::Mounted { .. } => usize::from(state.sink.is_some()) + state.cleanups.len(),
+            MountPhase::Unmounted { .. } => 0,
+        }
+    }
+
+    pub(super) fn invalidate(&self, pinned_gen: Option<u64>) -> bool {
+        let fast = self.generation.load(Ordering::Acquire);
+        if fast & 1 == 0 || pinned_gen.is_some_and(|p| p != fast) {
+            return false;
+        }
+        let target = {
+            let state = lock_unpoisoned(&self.state);
+            match state.phase {
+                MountPhase::Mounted { generation }
+                    if pinned_gen.is_none_or(|p| p == generation) =>
+                {
+                    state.sink.as_ref().and_then(|sink| {
+                        let queue = sink.queue.upgrade()?;
+                        Some((generation, queue, sink.wake.upgrade()))
+                    })
+                }
+                _ => None,
+            }
+        };
+        // Release `self.state` before touching `IngressQueue` or firing the host `Wake`.
+        let Some((generation, queue, wake)) = target else {
+            return false;
+        };
+        queue.push(self.id, generation);
+        if let Some(wake) = wake {
+            wake.notify();
+        }
+        true
+    }
+
+    /// Mounts this hub onto `window_id`. Returns `None` without tearing down the existing owner
+    /// when this region is already actively mounted in a **different** live window (preventing
+    /// cross-window mount ping-pong).
+    pub(super) fn mount(
+        &self,
+        window_id: u64,
+        same_path: bool,
+        queue: &Arc<IngressQueue>,
+        wake: &Arc<crate::live::Wake>,
+    ) -> Option<u64> {
+        let mut old_sink: Option<MountedSink> = None;
+        let mut cleanups: Vec<CleanupEntry> = Vec::new();
+        let active_gen = {
+            let mut state = lock_unpoisoned(&self.state);
+            if matches!(state.phase, MountPhase::Mounted { .. })
+                && let Some(existing) = state.sink.as_ref()
+                && existing.window_id != window_id
+                && existing.queue.strong_count() > 0
+            {
+                #[cfg(debug_assertions)]
+                if !state.warned_dual_window {
+                    state.warned_dual_window = true;
+                    eprintln!(
+                        "rune: RetainedRegion #{} is already mounted in another live window; \
+                         keeping the first window's mount and rendering normally in the second.",
+                        self.id
+                    );
+                }
+                return None;
+            }
+            let same_window = state.sink.as_ref().is_some_and(|s| s.window_id == window_id);
+            let event = if same_window && same_path {
+                MountEvent::MountSamePath
+            } else {
+                MountEvent::MountNewPath
+            };
+            let effects = step_mount(&mut state.phase, event);
+            if effects.is_empty()
+                && let Some(sink) = state.sink.as_mut()
+            {
+                sink.wake = Arc::downgrade(wake);
+            }
+            for effect in effects {
+                match effect {
+                    MountEffect::Disconnect { dead_gen } => {
+                        self.generation.store(dead_gen, Ordering::Release);
+                        old_sink = state.sink.take();
+                        cleanups = std::mem::take(&mut state.cleanups);
+                    }
+                    MountEffect::AttachSink { generation } => {
+                        state.sink = Some(MountedSink {
+                            window_id,
+                            queue: Arc::downgrade(queue),
+                            wake: Arc::downgrade(wake),
+                        });
+                        #[cfg(debug_assertions)]
+                        {
+                            state.warned_dual_window = false;
+                        }
+                        self.generation.store(generation, Ordering::Release);
+                    }
+                }
+            }
+            match state.phase {
+                MountPhase::Mounted { generation } => Some(generation),
+                MountPhase::Unmounted { .. } => None,
+            }
+        };
+        if let Some(sink) = old_sink
+            && let Some(old_queue) = sink.queue.upgrade()
+        {
+            old_queue.purge(self.id);
+        }
+        for entry in cleanups {
+            (entry.callback)();
+        }
+        active_gen
+    }
+
+    pub(super) fn approx_bytes(&self) -> usize {
+        let state = lock_unpoisoned(&self.state);
+        std::mem::size_of::<Self>()
+            .saturating_add(state.cleanups.capacity().saturating_mul(std::mem::size_of::<CleanupEntry>()))
+    }
+
+    pub(super) fn refresh_waker(&self, window_id: u64, wake: &Arc<crate::live::Wake>) {
+        let mut state = lock_unpoisoned(&self.state);
+        if let Some(sink) = state.sink.as_mut()
+            && sink.window_id == window_id
+        {
+            sink.wake = Arc::downgrade(wake);
+        }
+    }
+
+    /// Disconnects this mount only if it is currently owned by `window_id` (or unconditionally when
+    /// `window_id` is `None`, e.g. on [`RetainedRegion::drop`]). Safe to call repeatedly.
+    pub(super) fn disconnect(&self, window_id: Option<u64>) {
+        let (old_sink, cleanups) = {
+            let mut state = lock_unpoisoned(&self.state);
+            if let Some(wid) = window_id
+                && state.sink.as_ref().is_some_and(|s| s.window_id != wid)
+            {
+                return;
+            }
+            let effects = step_mount(&mut state.phase, MountEvent::Unmount);
+            let mut old_sink = None;
+            let mut cleanups = Vec::new();
+            for effect in effects {
+                if let MountEffect::Disconnect { dead_gen } = effect {
+                    self.generation.store(dead_gen, Ordering::Release);
+                    old_sink = state.sink.take();
+                    cleanups = std::mem::take(&mut state.cleanups);
+                }
+            }
+            (old_sink, cleanups)
+        };
+        if let Some(sink) = old_sink
+            && let Some(queue) = sink.queue.upgrade()
+        {
+            queue.purge(self.id);
+        }
+        for entry in cleanups {
+            (entry.callback)();
+        }
+    }
+
+    pub(super) fn add_cleanup(
+        self: &Arc<Self>,
+        cleanup: Box<dyn FnOnce() + Send + 'static>,
+    ) -> Option<RegionSubscription> {
+        let mut rejected = None;
+        let sub = {
+            let mut state = lock_unpoisoned(&self.state);
+            match state.phase {
+                MountPhase::Mounted { generation }
+                    if state.cleanups.len() < MAX_CLEANUPS_PER_MOUNT =>
+                {
+                    state.next_cleanup_id = state.next_cleanup_id.wrapping_add(1).max(1);
+                    let cleanup_id = state.next_cleanup_id;
+                    state.cleanups.push(CleanupEntry { id: cleanup_id, callback: cleanup });
+                    Some(RegionSubscription {
+                        hub: Arc::downgrade(self),
+                        generation,
+                        cleanup_id,
+                    })
+                }
+                _ => {
+                    rejected = Some(cleanup);
+                    None
+                }
+            }
+        };
+        drop(rejected);
+        sub
+    }
+
+    pub(super) fn cancel_cleanup(&self, generation: u64, cleanup_id: u64) -> bool {
+        let removed = {
+            let mut state = lock_unpoisoned(&self.state);
+            if !matches!(state.phase, MountPhase::Mounted { generation: g } if g == generation) {
+                return false;
+            }
+            let item = state
+                .cleanups
+                .iter()
+                .position(|c| c.id == cleanup_id)
+                .map(|idx| state.cleanups.swap_remove(idx));
+            let cap = (state.cleanups.len().saturating_mul(2)).max(8);
+            if state.cleanups.capacity() > cap {
+                state.cleanups.shrink_to(cap);
+            }
+            item
+        };
+        let found = removed.is_some();
+        drop(removed);
+        found
+    }
+
+    pub(super) fn has_cleanup(&self, generation: u64, cleanup_id: u64) -> bool {
+        let state = lock_unpoisoned(&self.state);
+        matches!(state.phase, MountPhase::Mounted { generation: g } if g == generation)
+            && state.cleanups.iter().any(|c| c.id == cleanup_id)
+    }
+}
+

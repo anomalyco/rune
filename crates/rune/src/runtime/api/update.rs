@@ -88,6 +88,43 @@ impl<S: 'static> Runtime<S> {
         self.update_inner(|s, tx| { f(s, tx); true }, false);
     }
 
+    /// Runs `f` against app state without marking the root `view()` dirty.
+    ///
+    /// Call [`RetainedRegion::invalidate`](crate::RetainedRegion::invalidate) or
+    /// [`Tx::invalidate_region`](crate::Tx::invalidate_region) inside `f` so the next frame
+    /// splices only the targeted retained region(s) (or automatically falls back to a full rebuild
+    /// if bounds, focus/IME, or environment changed). Returns whether the window became stale.
+    #[inline(always)]
+    pub fn update_retained(&mut self, f: impl FnOnce(&mut S, &mut Tx)) -> bool {
+        let mut ran_ok = false;
+        let mut local_only = false;
+        let stale = self
+            .update_inner(
+                |s, tx| {
+                    f(s, tx);
+                    local_only = tx.stays_local();
+                    ran_ok = true;
+                    false
+                },
+                false,
+            )
+            .0;
+        if ran_ok && !self.core().commit.retained.has_pending_live() {
+            self.with_scoped_driver(|core, app| {
+                core.commit.dirty = true;
+                if !local_only {
+                    app.notify_state_changed();
+                }
+                if !core.live_visible() {
+                    core.drop_images();
+                }
+            });
+            self.drain_headless_shared_windows();
+            return true;
+        }
+        stale
+    }
+
     /// `update` for a change that may be no change: `f` returns whether it changed state the
     /// view reads, as `poll` does. Returns whether the last frame went out of date.
     #[inline(always)]

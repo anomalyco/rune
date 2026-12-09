@@ -69,6 +69,9 @@ impl RuntimeCore {
                 let live = super::paint_tracks::live_colors(n);
                 let mut text = n.text.clone();
                 if live.text && let Some(t) = &mut text { t.color = Color::TRANSPARENT; }
+                let input_text = n.text.as_deref()
+                    .filter(|t| t.is_input_plain_content() && !t.redacted)
+                    .and_then(|_| n.input.as_deref().map(|i| i.edit.text.clone()));
                 NodePrint {
                     path: n.path.clone(),
                     target: n.target,
@@ -77,6 +80,7 @@ impl RuntimeCore {
                     opacity: n.vis.opacity,
                     radius: n.vis.radii(),
                     text,
+                    input_text,
                 }
             })
             .collect())
@@ -116,6 +120,7 @@ struct NodePrint {
     opacity: f32,
     radius: [f32; 4],
     text: Option<crate::cold::SharedBox<TextSpec>>,
+    input_text: Option<String>,
 }
 
 /// The first element whose build differs: what differs, and the two values where they're short.
@@ -185,13 +190,13 @@ fn points(xs: &[f32]) -> String {
 }
 
 #[cfg(debug_assertions)]
-fn snippet(t: &TextSpec) -> String {
+fn snippet_str(t: &TextSpec, content: &str) -> String {
     if t.redacted { return "[redacted]".into(); }
     if t.cold.live.is_some() { return "(live)".into(); }
     const MAX: usize = 40;
-    match t.content.char_indices().nth(MAX) {
-        Some((at, _)) => format!("{:?}", format!("{}…", &t.content[..at])),
-        None => format!("{:?}", t.content),
+    match content.char_indices().nth(MAX) {
+        Some((at, _)) => format!("{:?}", format!("{}…", &content[..at])),
+        None => format!("{:?}", content),
     }
 }
 
@@ -215,13 +220,18 @@ impl NodePrint {
             (None, None) => return None,
             (Some(a), Some(b)) => (a, b),
             (a, b) => {
-                let show = |t: &Option<crate::cold::SharedBox<TextSpec>>| t.as_ref().map_or("no text".into(), |t| snippet(t));
-                return Some(Difference { path: self.path.clone(), what: "text", values: Some((show(a), show(b))) });
+                let show = |t: &Option<crate::cold::SharedBox<TextSpec>>, inp: Option<&str>| {
+                    t.as_ref().map_or("no text".into(), |t| snippet_str(t, inp.unwrap_or(t.content.as_str())))
+                };
+                return Some(Difference { path: self.path.clone(), what: "text", values: Some((show(a, self.input_text.as_deref()), show(b, now.input_text.as_deref()))) });
             }
         };
+        let (ca, cb) = (self.input_text.as_deref().unwrap_or(a.content.as_str()), now.input_text.as_deref().unwrap_or(b.content.as_str()));
+        if key(|h| a.cold.live.is_none().then_some(ca).hash(h)) != key(|h| b.cold.live.is_none().then_some(cb).hash(h)) {
+            return Some(Difference { path: self.path.clone(), what: "text", values: Some((snippet_str(a, ca), snippet_str(b, cb))) });
+        }
         type TextPart = (&'static str, fn(&TextSpec) -> u64, Option<fn(&TextSpec) -> String>);
-        let parts: [TextPart; 34] = [
-            ("text", |t| key(|h| t.cold.live.is_none().then_some(&t.content).hash(h)), Some(snippet)),
+        let parts: [TextPart; 33] = [
             ("text colour", |t| key(|h| rgba(t.color).hash(h)), Some(|t| colour(t.color))),
             ("text style", |t| key(|h| bits(&[t.style.size, t.style.weight]).hash(h)), Some(|t| format!("{:.1}pt weight {}", t.style.size, t.style.weight))),
             ("text indent", |t| u64::from(if t.cold.text_indent == 0.0 { 0 } else { t.cold.text_indent.to_bits() }), Some(|t| format!("{:.1}pt", t.cold.text_indent))),

@@ -550,6 +550,203 @@ test('viewport watchDpr falls back to -webkit-device-pixel-ratio when resolution
     assert.equal(second.listeners.get('change')?.length ?? 0, 0, 'dispose detaches DPR fallback listener');
 });
 
+test('viewport detects live devicePixelRatio changes on resize, visualViewport, and visibility without duplicate churn', async () => {
+    const { doc, win, body, visualViewport } = installDom({ width: 1100, height: 750 });
+    win.devicePixelRatio = 1;
+    const queries = new Map();
+    Object.defineProperty(globalThis, 'matchMedia', {
+        value: (query) => {
+            const target = Object.assign(new FakeEventTarget(), {
+                matches: query === `(resolution: ${win.devicePixelRatio}dppx)`,
+            });
+            queries.set(query, target);
+            return target;
+        },
+        configurable: true,
+    });
+    const canvas = doc.createElement('canvas');
+    body.append(canvas);
+    const events = [];
+    const dispose = platform.viewport(canvas, msg => events.push(JSON.parse(msg)), false);
+    await Promise.resolve();
+    events.length = 0;
+
+    const q1 = queries.get('(resolution: 1dppx)');
+    assert.equal(q1.listeners.get('change')?.length ?? 0, 1);
+
+    // Browser zoom / CDP DPR override followed by window resize without matchMedia firing.
+    win.devicePixelRatio = 2;
+    q1.matches = false;
+    win.dispatchEvent({ type: 'resize' });
+    assert.equal(events.length, 2);
+    assert.deepEqual(events[0], { kind: 'dpr', scale: 2 });
+    assert.equal(events[1].kind, 'viewport');
+    assert.equal(q1.listeners.get('change')?.length ?? 0, 0, 'old resolution query listener detached on resize re-arm');
+    const q2 = queries.get('(resolution: 2dppx)');
+    assert.equal(q2.listeners.get('change')?.length ?? 0, 1, 'resolution query re-armed on new DPR');
+
+    // Repeated resize at unchanged DPR must not re-emit dpr.
+    events.length = 0;
+    win.dispatchEvent({ type: 'resize' });
+    assert.deepEqual(events.map(e => e.kind), ['viewport']);
+
+    // Spurious change event at unchanged DPR must not emit dpr, and must keep the listener armed.
+    events.length = 0;
+    q2.dispatchEvent({ type: 'change' });
+    assert.deepEqual(events, []);
+    const q2Rearmed = queries.get('(resolution: 2dppx)');
+    assert.equal(q2Rearmed.listeners.get('change')?.length ?? 0, 1, 'one-shot listener re-armed after spurious change');
+
+    // matchMedia firing first followed by visualViewport resize emits dpr only once.
+    events.length = 0;
+    win.devicePixelRatio = 1.5;
+    q2Rearmed.matches = false;
+    q2Rearmed.dispatchEvent({ type: 'change' });
+    visualViewport.dispatchEvent({ type: 'resize' });
+    assert.equal(events.length, 2);
+    assert.deepEqual(events[0], { kind: 'dpr', scale: 1.5 });
+    assert.equal(events[1].kind, 'viewport');
+
+    // visualViewport resize alone also catches DPR changes and re-arms.
+    events.length = 0;
+    win.devicePixelRatio = 1.25;
+    visualViewport.dispatchEvent({ type: 'resize' });
+    assert.equal(events.length, 2);
+    assert.deepEqual(events[0], { kind: 'dpr', scale: 1.25 });
+    assert.equal(events[1].kind, 'viewport');
+    assert.equal(queries.get('(resolution: 1.25dppx)').listeners.get('change')?.length ?? 0, 1);
+
+    // DPR changed while hidden emits when the document becomes visible again, not on hide.
+    events.length = 0;
+    doc.hidden = true;
+    win.devicePixelRatio = 2.5;
+    doc.dispatchEvent({ type: 'visibilitychange' });
+    assert.deepEqual(events, [{ kind: 'visibility', visible: false, focused: true }]);
+    events.length = 0;
+    doc.hidden = false;
+    doc.dispatchEvent({ type: 'visibilitychange' });
+    assert.deepEqual(events, [
+        { kind: 'dpr', scale: 2.5 },
+        { kind: 'visibility', visible: true, focused: true },
+    ]);
+
+    const active = queries.get('(resolution: 2.5dppx)');
+    dispose();
+    assert.equal(active.listeners.get('change')?.length ?? 0, 0, 'dispose detaches active resolution listener');
+    events.length = 0;
+    win.devicePixelRatio = 3;
+    win.dispatchEvent({ type: 'resize' });
+    assert.deepEqual(events, []);
+});
+
+test('viewport watches canvas device-pixel-content-box for fractional DPR changes and degrades when unsupported', async () => {
+    const { doc, win, body } = installDom({ width: 800, height: 600 });
+    win.devicePixelRatio = 1;
+    const seen = [];
+    class SpyResizeObserver {
+        constructor(cb) {
+            this.cb = cb;
+            this.calls = [];
+            this.disconnected = false;
+            seen.push(this);
+        }
+        observe(target, options) { this.calls.push({ target, options }); }
+        disconnect() { this.disconnected = true; }
+        trigger() { if (!this.disconnected) this.cb([]); }
+    }
+    Object.defineProperty(globalThis, 'ResizeObserver', { value: SpyResizeObserver, configurable: true });
+    const canvas = doc.createElement('canvas');
+    body.append(canvas);
+    const events = [];
+    const dispose = platform.viewport(canvas, msg => events.push(JSON.parse(msg)), false);
+    await Promise.resolve();
+    events.length = 0;
+
+    const dprObs = seen.find(o => o.calls.some(c => c.target === canvas && c.options?.box === 'device-pixel-content-box'));
+    assert.ok(dprObs, 'canvas must be observed with device-pixel-content-box when supported');
+
+    // No event when DPR is unchanged.
+    dprObs.trigger();
+    assert.deepEqual(events, []);
+
+    // Fractional DPR update caught even without window resize or matchMedia change.
+    win.devicePixelRatio = 1.250000023841858;
+    dprObs.trigger();
+    assert.deepEqual(events, [{ kind: 'dpr', scale: 1.250000023841858 }]);
+
+    dispose();
+    assert.equal(dprObs.disconnected, true, 'dispose disconnects canvas device-pixel-content-box observer');
+
+    // Safari / older WebKit throws TypeError on box: 'device-pixel-content-box'.
+    const fallbackSeen = [];
+    class ThrowingDpcbObserver {
+        constructor(cb) {
+            this.cb = cb;
+            this.disconnected = false;
+            this.rejected = false;
+            fallbackSeen.push(this);
+        }
+        observe(_target, options) {
+            if (options?.box === 'device-pixel-content-box') {
+                this.rejected = true;
+                throw new TypeError('unsupported box');
+            }
+        }
+        disconnect() { this.disconnected = true; }
+    }
+    Object.defineProperty(globalThis, 'ResizeObserver', { value: ThrowingDpcbObserver, configurable: true });
+    win.devicePixelRatio = 1;
+    const fallbackEvents = [];
+    const disposeFallback = platform.viewport(canvas, msg => fallbackEvents.push(JSON.parse(msg)), false);
+    await Promise.resolve();
+    fallbackEvents.length = 0;
+
+    const rejected = fallbackSeen.find(o => o.rejected);
+    assert.ok(rejected && rejected.disconnected, 'rejected device-pixel-content-box observer is disconnected');
+    win.devicePixelRatio = 2;
+    win.dispatchEvent({ type: 'resize' });
+    assert.deepEqual(fallbackEvents[0], { kind: 'dpr', scale: 2 });
+    disposeFallback();
+});
+
+test('viewport normalizes invalid devicePixelRatio, catches pre-init DPR change, and stops after synchronous dispose', async () => {
+    const { doc, win, body } = installDom({ width: 640, height: 480 });
+    win.devicePixelRatio = 2;
+    const canvas = doc.createElement('canvas');
+    body.append(canvas);
+    const events = [];
+    let dispose = platform.viewport(canvas, msg => events.push(JSON.parse(msg)), false);
+    // Change DPR before the deferred startup microtask runs.
+    win.devicePixelRatio = 3;
+    await Promise.resolve();
+    assert.equal(events.length, 2);
+    assert.equal(events[0].kind, 'init');
+    assert.deepEqual(events[1], { kind: 'dpr', scale: 3 });
+
+    // Non-positive / non-finite ratios normalize to 1 once without churning.
+    events.length = 0;
+    for (const bad of [0, Number.NaN, -2, Number.POSITIVE_INFINITY, undefined]) {
+        win.devicePixelRatio = bad;
+        win.dispatchEvent({ type: 'resize' });
+    }
+    assert.deepEqual(events.filter(e => e.kind === 'dpr'), [{ kind: 'dpr', scale: 1 }]);
+    dispose();
+
+    // Disposing inside the dpr callback during update suppresses the trailing viewport event.
+    win.devicePixelRatio = 1;
+    const syncEvents = [];
+    dispose = platform.viewport(canvas, (msg) => {
+        const parsed = JSON.parse(msg);
+        syncEvents.push(parsed);
+        if (parsed.kind === 'dpr') dispose();
+    }, false);
+    await Promise.resolve();
+    syncEvents.length = 0;
+    win.devicePixelRatio = 2;
+    win.dispatchEvent({ type: 'resize' });
+    assert.deepEqual(syncEvents, [{ kind: 'dpr', scale: 2 }]);
+});
+
 test('viewport startup microtask emits one combined init snapshot, respects dispose, and keeps live events separate', async () => {
     const { doc, win, body } = installDom({ width: 390, height: 844 });
     const queries = new Map();
@@ -1433,5 +1630,97 @@ test('printPdf, printHtml, and printRgbaPages mount hidden iframe, invoke print,
         else delete globalThis.URL;
         if (origSetTimeoutDesc) Object.defineProperty(globalThis, 'setTimeout', origSetTimeoutDesc);
         else delete globalThis.setTimeout;
+    }
+});
+
+test('objectUrl and writeClipboard copy SharedArrayBuffer-backed views before constructing Blob', async () => {
+    const origBlobDesc = Object.getOwnPropertyDescriptor(globalThis, 'Blob');
+    const origURLDesc = Object.getOwnPropertyDescriptor(globalThis, 'URL');
+    const origNavDesc = Object.getOwnPropertyDescriptor(globalThis, 'navigator');
+    const origCIDesc = Object.getOwnPropertyDescriptor(globalThis, 'ClipboardItem');
+    const OrigBlob = globalThis.Blob;
+    // Node's built-in Blob accepts SharedArrayBuffer-backed views, whereas browsers enforce the
+    // WebIDL File API requirement and throw TypeError (threaded wasm linear memory).
+    class StrictBlob extends OrigBlob {
+        constructor(parts = [], options) {
+            for (const part of parts) {
+                if (
+                    part instanceof SharedArrayBuffer ||
+                    (ArrayBuffer.isView(part) && part.buffer instanceof SharedArrayBuffer)
+                ) {
+                    throw new TypeError(
+                        "Failed to construct 'Blob': The provided ArrayBufferView value must not be shared.",
+                    );
+                }
+            }
+            super(parts, options);
+        }
+    }
+    try {
+        Object.defineProperty(globalThis, 'Blob', { value: StrictBlob, configurable: true, writable: true });
+
+        // Non-zero byteOffset subview over SharedArrayBuffer, matching wasm-bindgen `&[u8]` views.
+        const sab = new SharedArrayBuffer(12);
+        const full = new Uint8Array(sab);
+        full.set([0xde, 0xad, 0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0xbe, 0xef]);
+        const pngView = new Uint8Array(sab, 2, 8);
+        const expected = [0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a];
+
+        const createdBlobs = [];
+        Object.defineProperty(globalThis, 'URL', {
+            value: {
+                createObjectURL(blob) {
+                    createdBlobs.push(blob);
+                    return `blob:cursor-${createdBlobs.length}`;
+                },
+                revokeObjectURL() {},
+            },
+            configurable: true,
+            writable: true,
+        });
+
+        const url = platform.objectUrl(pngView, 'image/png');
+        assert.equal(url, 'blob:cursor-1');
+        assert.equal(createdBlobs.length, 1);
+        assert.equal(createdBlobs[0].type, 'image/png');
+        assert.deepEqual([...new Uint8Array(await createdBlobs[0].arrayBuffer())], expected);
+
+        let writtenItems = null;
+        class FakeClipboardItem {
+            constructor(forms) {
+                this.forms = forms;
+            }
+        }
+        Object.defineProperty(globalThis, 'ClipboardItem', {
+            value: FakeClipboardItem,
+            configurable: true,
+            writable: true,
+        });
+        Object.defineProperty(globalThis, 'navigator', {
+            value: {
+                clipboard: {
+                    write: async (items) => { writtenItems = items; },
+                },
+            },
+            configurable: true,
+            writable: true,
+        });
+
+        await platform.writeClipboard('', '', pngView);
+        assert.equal(writtenItems.length, 1);
+        assert.equal(writtenItems[0].forms['image/png'].type, 'image/png');
+        assert.deepEqual(
+            [...new Uint8Array(await writtenItems[0].forms['image/png'].arrayBuffer())],
+            expected,
+        );
+    } finally {
+        if (origBlobDesc) Object.defineProperty(globalThis, 'Blob', origBlobDesc);
+        else delete globalThis.Blob;
+        if (origURLDesc) Object.defineProperty(globalThis, 'URL', origURLDesc);
+        else delete globalThis.URL;
+        if (origNavDesc) Object.defineProperty(globalThis, 'navigator', origNavDesc);
+        else delete globalThis.navigator;
+        if (origCIDesc) Object.defineProperty(globalThis, 'ClipboardItem', origCIDesc);
+        else delete globalThis.ClipboardItem;
     }
 });

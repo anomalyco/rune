@@ -459,7 +459,7 @@ impl RuntimeCore {
                     let l = laid.view();
                     // Parley shapes an empty string as a synthetic space to hold line metrics;
                     // without inline boxes, an empty text node has zero laid-out width.
-                    let w = if spec.content.is_empty() && spec.cold.inline_boxes.is_empty() {
+                    let w = if spec.display_str(n.input.as_deref()).is_empty() && spec.cold.inline_boxes.is_empty() {
                         0.0
                     } else {
                         text_width(if spec.wrap { l.width() } else { l.full_width() }) / s
@@ -495,7 +495,7 @@ impl RuntimeCore {
                     role: n.role,
                     label: n.label.as_deref().map(str::to_owned),
                     text: match &n.text {
-                        Some(t) => (!secure).then(|| t.source_text().to_owned()),
+                        Some(t) => (!secure).then(|| t.source_text_for(n.input.as_deref()).to_owned()),
                         // A text built from several (a rolling label's glyphs) reads as its label.
                         None => (!secure).then(|| n.label.as_deref().map(str::to_owned)).flatten().filter(|_| n.role == "text"),
                     },

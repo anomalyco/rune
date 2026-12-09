@@ -5,6 +5,10 @@ use super::*;
 
 mod pills;
 pub use pills::InputPress;
+mod secret;
+pub use secret::{secret_edit_access, secret_edit_access_opt, secret_input};
+#[cfg(test)]
+mod secret_tests;
 mod selection;
 pub use selection::edit_access_opt;
 mod spans;

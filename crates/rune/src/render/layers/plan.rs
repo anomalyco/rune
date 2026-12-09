@@ -608,19 +608,20 @@ impl Planner {
             self.kept.order.capacity(), self.parked.order.capacity()]
     }
 
-    /// Parks slot `index`'s target for a later layer of its size: targets larger than `SPARE_BYTES`
-    /// drop directly without evicting smaller warm spares; otherwise, what pushes `spare` past
-    /// `SPARE_BYTES` drops least recently used first.
+    /// Parks slot `index`'s target for a later layer of its size: targets larger than the format's
+    /// spare cap (`spare_bytes_for_bpp(pools.bpp)`) drop directly without evicting smaller warm
+    /// spares; otherwise, what pushes `spare` past that cap drops least recently used first.
     fn park_slot<T: Describe>(&mut self, index: usize, pools: &Pools<'_, T>) {
         let Some(source) = self.slots[index].take() else { return };
-        if pools.held(source).bytes > SPARE_BYTES {
+        let spare_cap = spare_bytes_for_bpp(pools.bpp);
+        if pools.held(source).bytes > spare_cap {
             self.moves.push(Move::DropSlot(index));
             return;
         }
         self.moves.push(Move::Park(index));
         self.parked.push(source);
         let mut bytes = self.parked.bytes(pools);
-        while bytes > SPARE_BYTES || self.parked.len > MAX_SPARE_TARGETS {
+        while bytes > spare_cap || self.parked.len > MAX_SPARE_TARGETS {
             let oldest = self.parked.oldest(pools);
             bytes -= self.parked.held(oldest, pools).bytes;
             self.parked.swap_remove(oldest);

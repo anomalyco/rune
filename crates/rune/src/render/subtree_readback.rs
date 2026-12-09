@@ -8,7 +8,10 @@
 
 use std::sync::{Arc, Mutex};
 
-use super::{Gpu, Instance, OFFSCREEN_FORMAT, OFFSCREEN_FORMAT_LINEAR, Renderer};
+use super::{
+    ElementShaderDraw, Gpu, Instance, LayerMaskDraw, OFFSCREEN_FORMAT, OFFSCREEN_FORMAT_LINEAR,
+    Renderer,
+};
 
 /// Isolated paint stream for a single keyed element subtree, translated so its top-left sits at
 /// `(0, 0)` in a `size` (device pixels) transparent target.
@@ -19,6 +22,8 @@ pub(crate) struct SubtreeCapture {
     pub(crate) fade_stops: [f32; 2],
     pub(crate) font_smoothing: crate::text::FontSmoothing,
     pub(crate) has_surfaces: bool,
+    pub(crate) element_shaders: Vec<ElementShaderDraw>,
+    pub(crate) layer_masks: Vec<LayerMaskDraw>,
 }
 
 /// A completed or immediately failed subtree capture paired with its runtime-owned request ID.
@@ -223,12 +228,16 @@ impl Renderer {
 
         let prev_srgb = self.srgb_blend;
         let prev_fade_stops = self.fade_stops;
+        let prev_shaders = std::mem::take(&mut self.layers.pending_shaders);
+        let prev_masks = std::mem::take(&mut self.layers.pending_masks);
         let prev_springs = self.springs.take();
         let prev_spring_instances = self.spring_instances;
         let prev_lcd = self.lcd_frame;
 
         self.set_srgb_blend(capture.srgb_blend);
         self.set_fade_stops(capture.fade_stops);
+        self.set_element_shaders(&capture.element_shaders);
+        self.set_layer_masks(&capture.layer_masks);
         self.uploads.forget_instances();
         self.upload_images(device, queue, images);
         let byte_source = capture.srgb_blend
@@ -273,6 +282,8 @@ impl Renderer {
 
         self.set_srgb_blend(prev_srgb);
         self.set_fade_stops(prev_fade_stops);
+        self.layers.pending_shaders = prev_shaders;
+        self.layers.pending_masks = prev_masks;
         self.springs = prev_springs;
         self.spring_instances = prev_spring_instances;
         self.lcd_frame = prev_lcd;

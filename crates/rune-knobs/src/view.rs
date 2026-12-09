@@ -1,10 +1,11 @@
-//! The layer ⌘⇧K opens: region picking over the window, and the panel, drawn to match the knobs
-//! library's main look (flat accent-tinted slider fills with a hairline handle, label left and
-//! readout right on one row, rows sharing one card, text tabs, a preset tray).
+//! The layer ⌃⌥⌘K opens: region picking over the window, and the panel, drawn in a minimal
+//! monochrome look (flat slider fills with a hairline handle, label left and readout right on one
+//! row, rows sharing one card, a searchable group picker, and a preset tray).
 
-use rune::{Color, El, Icon, TextStyle, Tx, col, el, icon, row, spacer, text};
+use rune::{Curve, El, Icon, ScrollSpec, TextStyle, Tx, col, el, icon, row, spacer, text};
 
-use crate::rows::{CHIP, Ctx, LABEL, PAD, ROW, TITLE, VALUE, card, presets};
+use crate::menu::{Host, group_picker, overlays};
+use crate::rows::{Ctx, LABEL, PAD, ROW, TITLE, VALUE, card, presets};
 use crate::{Action, Group, Knobs, Style, icons};
 
 const W: f32 = 300.0;
@@ -12,6 +13,7 @@ const CARD_W: f32 = W - 2.0 * PAD;
 /// Where an inline panel's first frame starts, before its card's laid-out width is known: the
 /// playground's side column.
 const INLINE_CARD_W: f32 = 220.0;
+const BODY_MAX_H: f32 = 520.0;
 
 const TAG: TextStyle = TextStyle::new(11.0, 550.0).lh(14.0);
 
@@ -28,11 +30,21 @@ fn region_at(rects: &[(&'static str, [f32; 4])], x: f32, y: f32) -> Option<&'sta
 /// the app's `Knobs` in its state. Region rects are read in window points, so put it where
 /// its top-left is the window's and nothing scales it.
 pub fn layer<S: 'static>(k: &Knobs, groups: &'static [Group], st: Style, lens: fn(&mut S) -> &mut Knobs) -> El {
-    let l = overlay(k, groups, st, lens, "knobs-layer");
+    let l = overlay(k, groups, st, lens, "knobs-layer").hover_motion_within(Curve::Instant, Curve::Instant);
     if !k.open {
         return l;
     }
-    l.child(row().key("knobs-dock").absolute(0.0, 0.0).w_full().pt(12.0).pr(12.0).child(spacer()).child(panel(k, groups, st, lens, None)))
+    l.child(
+        row()
+            .key("knobs-dock")
+            .absolute(0.0, 0.0)
+            .w_full()
+            .pt(12.0)
+            .pr(12.0)
+            .child(spacer())
+            .child(panel(k, groups, st, lens, None)),
+    )
+    .children(overlays(k, groups, st, lens, Host::Layer))
 }
 
 /// Region picking and the outline around a group's region, over the element keyed `key`
@@ -100,19 +112,30 @@ pub(crate) fn overlay<S: 'static>(k: &Knobs, groups: &'static [Group], st: Style
 }
 
 /// The panel alone, for an app's own layout (a storybook's right-hand column): it doesn't
-/// float, pick regions or take keys itself, and a single group shows no tabs. The app sends it
-/// ↑ ↓ ← → with [`Knobs::panel_key`]; `active` marks the knob those keys move. It fills its
-/// parent's width, and its rows lay out from the width they get (a slider's track grows with
+/// float, pick regions or take keys itself, and a single group shows no group picker. The app
+/// sends it ↑ ↓ ← → with [`Knobs::panel_key`]; `active` marks the knob those keys move. It fills
+/// its parent's width, and its rows lay out from the width they get (a slider's track grows with
 /// it), so a 240 pt column and a 300 pt one both read.
 pub fn inline<S: 'static>(k: &Knobs, groups: &'static [Group], st: Style, lens: fn(&mut S) -> &mut Knobs, active: bool) -> El {
     panel(k, groups, st, lens, Some(active))
+        .hover_motion_within(Curve::Instant, Curve::Instant)
+        .children(overlays(k, groups, st, lens, Host::Inline))
 }
 
 /// A card of buttons that each do one thing, with the key that does it on a cap: a story's
 /// triggers ("R  Replay", "F  Finish a task"). The app binds the keys. It fills its parent's
 /// width up to 300 pt.
 pub fn actions<S: 'static>(st: Style, items: &[Action<S>]) -> El {
-    let mut card = col().key("knobs-actions").w_full().max_w(W).padding(4.0).gap(2.0).radius(12.0).fill(st.bg).border_gradient(0.5, st.rim, st.border);
+    let mut card = col()
+        .key("knobs-actions")
+        .w_full()
+        .max_w(W)
+        .padding(4.0)
+        .gap(2.0)
+        .radius(12.0)
+        .fill(st.bg)
+        .border_gradient(0.5, st.rim, st.border)
+        .hover_motion_within(Curve::Instant, Curve::Instant);
     for (i, a) in items.iter().enumerate() {
         let run = a.run;
         card = card.child(
@@ -181,49 +204,22 @@ pub(crate) fn head<S: 'static>(k: &Knobs, groups: &'static [Group], st: Style, l
 /// `inline` is `Some(active)` for [`inline`].
 fn panel<S: 'static>(k: &Knobs, groups: &'static [Group], st: Style, lens: fn(&mut S) -> &mut Knobs, inline: Option<bool>) -> El {
     let g = k.current(groups);
-    let title = match (inline, groups) {
-        (Some(_), [one]) => one.name,
+    let title = match groups {
+        [one] => one.name,
         _ => "Knobs",
     };
     let head = head(k, groups, st, lens, g, title, inline.is_none());
-
-    let mut tabs = row().key("knobs-tabs").w_full().gap(16.0).px(PAD);
-    for (i, t) in groups.iter().enumerate() {
-        let on = g.is_some_and(|g| g.name == t.name);
-        let lit = on || k.hover.as_deref() == Some(t.name);
-        let name = t.name;
-        tabs = tabs.child(
-            col()
-                .key(format!("knobs-tab-{i}"))
-                .role("tab")
-                .label(name)
-                .h(28.0)
-                .on_hover_change(move |s: &mut S, inside, tx: &mut Tx| {
-                    tx.instant();
-                    let k = lens(s);
-                    if inside {
-                        k.hover = Some(name.to_owned());
-                    } else if k.hover.as_deref() == Some(name) {
-                        k.hover = None;
-                    }
-                })
-                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
-                    tx.instant();
-                    lens(s).pick(name);
-                })
-                .child(spacer())
-                .child(text(name).font(CHIP).color(if lit { st.fg } else { st.fg2 }))
-                .child(spacer())
-                .child(el().key("bar").w_full().h(1.5).radius(1.0).fill(if on { st.handle } else { Color::TRANSPARENT })),
-        );
-    }
 
     let p = col().key("knobs-panel");
     let p = if inline.is_some() { p.w_full() } else { p.w(W) };
     let p = p.padding(PAD).radius(12.0).fill(st.bg).border_gradient(0.5, st.rim, st.border);
     if let Some(active) = inline {
-        let p = p.child(head.pl(PAD));
-        let p = if groups.len() > 1 { p.child(tabs.mt(4.0)).child(el().key("knobs-rule").w_full().h(0.5).fill(st.border)) } else { p };
+        let p = p.child(head.pl(2.0));
+        let p = if groups.len() > 1 {
+            p.child(group_picker(k, groups, st, lens, true).mt(8.0))
+        } else {
+            p
+        };
         return match g {
             Some(g) => body(true, p, k, groups, &g, st, lens, active),
             None => p,
@@ -240,18 +236,23 @@ fn panel<S: 'static>(k: &Knobs, groups: &'static [Group], st: Style, lens: fn(&m
             }
         })
         .focusable(true)
+        .focus_on_press()
         .no_focus_ring()
         .on_key(move |s: &mut S, ev, tx: &mut Tx| {
             tx.instant();
-            lens(s).panel_key(groups, ev)
+            let ret = tx.focused().filter(|_| !tx.text_focused());
+            lens(s).panel_key_with_focus(groups, ev, ret)
         })
         .on_press_tx(move |s: &mut S, tx: &mut Tx| {
             tx.instant();
             lens(s).kbd = true;
         })
-        .child(head.pl(PAD))
-        .child(tabs.mt(4.0))
-        .child(el().key("knobs-rule").w_full().h(0.5).fill(st.border));
+        .child(head.pl(2.0));
+    let p = if groups.len() > 1 {
+        p.child(group_picker(k, groups, st, lens, false).mt(8.0))
+    } else {
+        p
+    };
     let Some(g) = g else {
         return p.child(text("Click a part of the window to tune it.").key("knobs-hint").font(LABEL).color(st.fg3).px(PAD).mt(12.0).mb(4.0));
     };
@@ -259,13 +260,26 @@ fn panel<S: 'static>(k: &Knobs, groups: &'static [Group], st: Style, lens: fn(&m
 }
 
 /// The presets and the knobs' card, under the panel's head; `active` marks the keyboard's knob.
-#[allow(clippy::too_many_arguments)] // The panel's parts, all already in hand at the call.
+#[allow(clippy::too_many_arguments)]
 fn body<S: 'static>(inline: bool, p: El, k: &Knobs, groups: &[Group], g: &Group, st: Style, lens: fn(&mut S) -> &mut Knobs, active: bool) -> El {
     let cx = Ctx { k, st, lens, w: if inline { INLINE_CARD_W } else { CARD_W } };
     let gi = groups.iter().position(|x| x.name == g.name).unwrap_or(0);
     let all: Vec<usize> = (0..g.knobs.len()).collect();
     let mark = (active && !all.is_empty()).then(|| k.cursor.min(all.len() - 1));
-    p.child(presets(cx, g).mt(PAD)).child(card(cx, g, gi, &all, mark).mt(PAD))
+    if inline {
+        return p.child(presets(cx, g).mt(8.0)).child(card(cx, g, gi, &all, mark).mt(8.0));
+    }
+    p.child(
+        col()
+            .key("knobs-body")
+            .w_full()
+            .max_h(BODY_MAX_H)
+            .mt(8.0)
+            .gap(8.0)
+            .scroll(ScrollSpec { stick_bottom: false })
+            .child(presets(cx, g))
+            .child(card(cx, g, gi, &all, mark)),
+    )
 }
 
 #[cfg(test)]

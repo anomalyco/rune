@@ -65,7 +65,13 @@ pub(crate) struct Shared {
     shared_textures: AtomicBool,
     /// Active per-device color render target limit (`<= 8` on `Apple2+`/`Mac2`/`Metal3`, `<= 4` on `Apple1`).
     pub(super) max_color_attachments: usize,
-    /// Features enabled when this device was requested (used by blit mipgen and query checks).
+    /// Active per-device total color attachment bytes-per-sample limit.
+    pub(super) max_color_attachment_bytes_per_sample: u32,
+    /// Supported MSAA texture sample counts probed from `device`.
+    pub(super) sample_counts: crate::features::SampleCounts,
+    /// Whether `device` supports native indirect draw/dispatch argument buffers (`Apple3+`, `Mac2`, or `Metal3`).
+    pub(super) supports_indirect: bool,
+    /// Features enabled when this device was requested (used by blit mipgen, bundle, and query checks).
     pub(super) device_features: wgpu::Features,
     /// Hardware counter-sampling points probed from `device`.
     pub(super) counter_caps: super::query::CounterCaps,
@@ -85,6 +91,8 @@ pub(crate) struct Shared {
     pub(super) zeros: OnceLock<Zeros>,
     /// Tiny scratch buffer touched by stage-boundary blit timestamp passes on Apple Silicon.
     timestamp_scratch: OnceLock<Arc<super::query::TimestampScratch>>,
+    /// Lazy identity `NagaExternalTextureParams` uniform buffer for direct `TextureView` bindings.
+    default_external_texture_params: OnceLock<Arc<super::store::Store>>,
     /// Default depth-stencil state (compare `Always`, writes off, stencil off), bound when
     /// resetting a render pass instead of passing `nil` to `setDepthStencilState:`.
     default_depth_stencil: OnceLock<Obj<dyn MTLDepthStencilState>>,
@@ -257,6 +265,31 @@ impl Shared {
         self.zeros.get()
     }
 
+    /// Stable per-logical-device identity (matching `metal::device_identity`).
+    pub(super) fn device_id(&self) -> usize {
+        std::ptr::from_ref(self) as usize
+    }
+
+    /// Identity `NagaExternalTextureParams` uniform buffer used when a `TextureView` is bound
+    /// directly to `BindingType::ExternalTexture`. Reports `OutOfMemory` and returns `None` if
+    /// allocation fails, retrying on later calls.
+    pub(super) fn default_external_texture_params(&self) -> Option<Arc<super::store::Store>> {
+        if let Some(store) = self.default_external_texture_params.get() {
+            return Some(Arc::clone(store));
+        }
+        let Some(store) = super::external_texture::new_default_params_store(self) else {
+            self.report(
+                wgpu::ErrorFilter::OutOfMemory,
+                "Metal could not allocate default external texture params buffer".to_owned(),
+            );
+            return None;
+        };
+        if let Err(other) = self.default_external_texture_params.set(store) {
+            drop(other);
+        }
+        self.default_external_texture_params.get().map(Arc::clone)
+    }
+
     /// Tiny shared scratch buffer written inside stage-boundary blit timestamp passes so Apple
     /// Silicon does not elide an empty blit encoder. Reports `OutOfMemory` and returns `None` if
     /// allocation fails, retrying on later calls.
@@ -427,6 +460,18 @@ pub(super) fn new(
     };
     let hw_max_color = crate::features::max_color_attachments(caps);
     let max_color_attachments = desc.required_limits.max_color_attachments.min(hw_max_color);
+    let apple4 = device.supportsFamily(MTLGPUFamily::Apple4);
+    let hw_max_bytes = crate::features::max_color_attachment_bytes_per_sample(apple4, caps);
+    let max_color_attachment_bytes_per_sample = desc
+        .required_limits
+        .max_color_attachment_bytes_per_sample
+        .min(hw_max_bytes);
+    let sample_counts = crate::features::SampleCounts {
+        x2: device.supportsTextureSampleCount(2),
+        x4: device.supportsTextureSampleCount(4),
+        x8: device.supportsTextureSampleCount(8),
+    };
+    let supports_indirect = crate::features::supports_indirect_first_instance(caps);
     let msl = AtomicU16::new(crate::msl_version::encode_msl_version(caps.msl_version));
     let shared = Arc::new(Shared {
         queue,
@@ -435,6 +480,9 @@ pub(super) fn new(
         builtin_disabled: AtomicBool::new(false),
         shared_textures,
         max_color_attachments: max_color_attachments as usize,
+        max_color_attachment_bytes_per_sample,
+        sample_counts,
+        supports_indirect,
         device_features: desc.required_features,
         counter_caps,
         timestamp_period,
@@ -446,6 +494,7 @@ pub(super) fn new(
         recording: AtomicUsize::new(0),
         zeros: OnceLock::new(),
         timestamp_scratch: OnceLock::new(),
+        default_external_texture_params: OnceLock::new(),
         default_depth_stencil: OnceLock::new(),
         builtin: OnceLock::new(),
         lost: Mutex::new(Lost::default()),
@@ -500,11 +549,13 @@ impl DeviceInterface for MetalDevice {
         DispatchShaderModule::custom(ShaderModule::passthrough(&self.shared, desc))
     }
     fn create_bind_group_layout(&self, desc: &wgpu::BindGroupLayoutDescriptor<'_>) -> DispatchBindGroupLayout {
-        DispatchBindGroupLayout::custom(BindGroupLayout::new(desc))
+        DispatchBindGroupLayout::custom(BindGroupLayout::new(&self.shared, self.features, desc))
     }
-    fn create_bind_group(&self, desc: &wgpu::BindGroupDescriptor<'_>) -> DispatchBindGroup { DispatchBindGroup::custom(BindGroup::new(desc, Live::new(&self.shared.bind_groups))) }
+    fn create_bind_group(&self, desc: &wgpu::BindGroupDescriptor<'_>) -> DispatchBindGroup {
+        DispatchBindGroup::custom(BindGroup::new(&self.shared, desc, Live::new(&self.shared.bind_groups)))
+    }
     fn create_pipeline_layout(&self, desc: &wgpu::PipelineLayoutDescriptor<'_>) -> DispatchPipelineLayout {
-        DispatchPipelineLayout::custom(PipelineLayout::new(desc))
+        DispatchPipelineLayout::custom(PipelineLayout::new(&self.shared, desc))
     }
     fn create_render_pipeline(&self, desc: &wgpu::RenderPipelineDescriptor<'_>) -> DispatchRenderPipeline {
         DispatchRenderPipeline::custom(super::pipeline::create(&self.shared, desc))
@@ -552,8 +603,8 @@ impl DeviceInterface for MetalDevice {
         }
         DispatchTexture::custom(texture)
     }
-    fn create_external_texture(&self, _: &wgpu::ExternalTextureDescriptor<'_>, _: &[&wgpu::TextureView]) -> DispatchExternalTexture {
-        super::unsupported!("external textures")
+    fn create_external_texture(&self, desc: &wgpu::ExternalTextureDescriptor<'_>, planes: &[&wgpu::TextureView]) -> DispatchExternalTexture {
+        DispatchExternalTexture::custom(super::external_texture::MetalExternalTexture::new(&self.shared, self.features, desc, planes))
     }
     fn create_blas(&self, _: &wgpu::CreateBlasDescriptor<'_>, _: wgpu::BlasGeometrySizeDescriptors) -> (Option<u64>, DispatchBlas) {
         super::unsupported!("ray tracing")
@@ -568,8 +619,8 @@ impl DeviceInterface for MetalDevice {
     fn create_command_encoder(&self, desc: &wgpu::CommandEncoderDescriptor<'_>) -> DispatchCommandEncoder {
         DispatchCommandEncoder::custom(MetalEncoder::new(self.shared.clone(), desc.label))
     }
-    fn create_render_bundle_encoder(&self, _: &wgpu::RenderBundleEncoderDescriptor<'_>) -> DispatchRenderBundleEncoder {
-        super::unsupported!("render bundles")
+    fn create_render_bundle_encoder(&self, desc: &wgpu::RenderBundleEncoderDescriptor<'_>) -> DispatchRenderBundleEncoder {
+        DispatchRenderBundleEncoder::custom(super::bundle::MetalRenderBundleEncoder::create(&self.shared, desc))
     }
     fn set_device_lost_callback(&self, callback: BoxDeviceLostCallback) {
         let mut lost = self.shared.lost.lock();

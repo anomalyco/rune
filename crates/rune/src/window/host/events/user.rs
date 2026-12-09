@@ -70,6 +70,16 @@ impl Host {
             WakeEvent::App(_) => {
                 self.app_woken.clear();
                 super::super::render::poll_subtree_captures(self);
+                #[cfg(target_os = "macos")]
+                if self.drain_native_view_focus() {
+                    self.reset_frame_hold();
+                    if let Some(w) = self.win.as_mut() {
+                        crate::window::Presented::invalidate(&mut w.presented);
+                        w.timer_frame.no_longer_quiet();
+                        w.loop_frame.touched();
+                        w.request_redraw();
+                    }
+                }
                 self.drain(event_loop, true);
             }
             // `Windows::user_event` coalesces and defers `DisplayTick` to `about_to_wait` so
@@ -179,5 +189,29 @@ impl Host {
             WakeEvent::SaveDevState(_) | WakeEvent::SaveDevStateAndExit => {}
             WakeEvent::Reopen | WakeEvent::Turn | WakeEvent::Quit(_) | WakeEvent::QuitRequest | WakeEvent::QuitCleanup | WakeEvent::FileDrop | WakeEvent::LayerPending | WakeEvent::SessionLock | WakeEvent::AppColorScheme | WakeEvent::DisplaysChanged | WakeEvent::Power(_) | WakeEvent::ClipboardChange | WakeEvent::InspectSocket => {}
         }
+    }
+
+    /// Drains inbound focus events (`Entered`, `Refused`, `ClickedIn`, `TabbedOut`) emitted by
+    /// hosted macOS `El::native_view` containers, applies them to `RuntimeCore`, and immediately
+    /// schedules any resulting deferred `Enter` / `Reclaim` responder command.
+    #[cfg(target_os = "macos")]
+    pub(super) fn drain_native_view_focus(&mut self) -> bool {
+        let events = self
+            .win
+            .as_ref()
+            .map(|w| w.native.native_views.take_focus_events())
+            .unwrap_or_default();
+        if events.is_empty() {
+            return false;
+        }
+        let changed = self
+            .app
+            .driver(|rt, app| rt.apply_native_view_focus_events(app, events));
+        if let Some(cmd) = self.app.rt_mut().take_native_view_focus_command()
+            && let Some(w) = self.win.as_ref()
+        {
+            w.native.native_views.schedule_focus(cmd);
+        }
+        changed
     }
 }

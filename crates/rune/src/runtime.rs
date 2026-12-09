@@ -238,6 +238,7 @@ pub(crate) use web::runtime as web_runtime;
 
 pub(crate) use anchor::anchor_position;
 use anchor::{anchor_ancestors, anchor_index, anchor_index_live, anchor_index_live_in, step_up};
+pub(crate) use cx::CxCore;
 pub use cx::{Cx, Env, Waker, commit_generation};
 pub use cx::display_features::{DISPLAY_FEATURES_ENV, DisplayFeature, DisplayFeatureKind, DisplayFeatureOcclusion, DisplayFeatureOrientation, DisplayFeatureState};
 pub use cx::edr_headroom::EdrHeadroom;

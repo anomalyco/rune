@@ -130,7 +130,7 @@ impl RuntimeCore {
             let secure = node.a11y.secure || node.text.as_ref().is_some_and(|t| t.redacted)
                 || node.input.as_ref().is_some_and(|i| i.edit.is_secure());
             let text = match &node.text {
-                Some(t) => t.source_text(),
+                Some(t) => t.source_text_for(node.input.as_deref()),
                 None if node.role == "text" => node.label.as_deref().unwrap_or(""),
                 None => "",
             };

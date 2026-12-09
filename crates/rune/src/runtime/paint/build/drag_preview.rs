@@ -94,13 +94,22 @@ fn resolve_preview_dim(d: Dimension, source_dim: f32) -> (Dimension, bool) {
 
 /// Clones only the visual, layout, and text state of `old` for a standalone preview subtree.
 fn clone_visual_node(old: &Node, id: NodeId, parent: Option<usize>, local: MRect, target: [f32; 4]) -> Node {
+    let mut text = old.text.clone();
     let mut cold = old.cold.clone();
     if let Some(c) = cold.get_mut_if_some() {
-        c.input = None;
+        // Materialize direct-borrowed input text before dropping `c.input` so standalone preview
+        // nodes stay self-contained (zero extra allocation by moving the cloned `edit.text`).
+        if let Some(mut inp) = c.input.take()
+            && text.as_deref().is_some_and(TextSpec::is_input_plain_content)
+            && let Some(t) = text.as_mut()
+        {
+            t.content = std::mem::take(&mut inp.edit.text);
+            t.set_input_plain_content(false);
+        }
         c.focus = Default::default();
         c.time_scale = 1.0;
         c.live.clear();
-        (c.looping, c.above, c.above_boundary, c.span_y_of, c.resolved_anchor) = (None, None, None, None, None);
+        (c.looping, c.above, c.above_boundary, c.portal, c.span_y_of, c.resolved_anchor) = (None, None, None, None, None, None);
         (c.scroll, c.sticky, c.growth, c.glide, c.matched, c.matched_motion, c.native_view) = (None, None, None, None, None, None, None);
     }
     let mut node_flags = types::NodeFlags::default();
@@ -111,7 +120,7 @@ fn clone_visual_node(old: &Node, id: NodeId, parent: Option<usize>, local: MRect
     node_flags.set(types::NodeFlags::IN_FLOW, old.in_flow());
     Node {
         id, path: old.path.clone(), key: old.key.clone(), role: "group", parent,
-        text: old.text.clone(), text_layout: old.text_layout.clone(),
+        text, text_layout: old.text_layout.clone(),
         handlers: Default::default(), cold,
         vis: old.vis.clone(), hover_within: None, text_epoch: old.text_epoch,
         target, local, inset: old.inset, motion: Spring::NONE, taffy: old.taffy, epoch: old.epoch,

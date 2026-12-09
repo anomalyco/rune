@@ -13,12 +13,19 @@ impl RuntimeCore {
                     &self.tree.nodes,
                     nodes_gen,
                     indices.modal_nodes.iter().copied(),
+                    self.paint.layer_paint_order(),
                     |i| self.subtree_exiting(i),
                     |i| self.subtree_unmounted(i),
                 )
             }
         } else {
-            ModalScope::build(&self.tree.nodes, nodes_gen, |i| self.subtree_exiting(i), |i| self.subtree_unmounted(i))
+            ModalScope::build(
+                &self.tree.nodes,
+                nodes_gen,
+                self.paint.layer_paint_order(),
+                |i| self.subtree_exiting(i),
+                |i| self.subtree_unmounted(i),
+            )
         };
         self.kbd.set_modal_scope(scope);
     }
@@ -72,9 +79,10 @@ impl RuntimeCore {
                 old.path.as_str()
             };
             if !within(focused, scope) { return None; }
-            let by_key = nodes.iter().find(|n| n.key.as_deref() == Some(key)).and_then(|anchor| {
+            let by_key = nodes.iter().enumerate().find(|(_, n)| n.key.as_deref() == Some(key)).and_then(|(anchor_idx, anchor)| {
                 let candidates = (0..nodes.len()).filter(|&j| self.locally_focusable(&nodes[j])
                     && within(&nodes[j].path, &anchor.path)
+                    && node_in_subtree(nodes, j, anchor_idx)
                     && shown(j)
                     && !ancestor_disabled(nodes, j));
                 candidates.clone().find(|&j| nodes[j].focus.selected)
@@ -103,8 +111,8 @@ impl RuntimeCore {
                 if self.tree.nodes.iter().any(|old| old.path == n.path) { return None; }
                 let anchor = nodes.iter().find(|a| a.key.as_deref() == Some(key))?;
                 if !within(focused, &anchor.path) { return None; }
-                let inside = (i + 1..nodes.len()).take_while(|&j| within(&nodes[j].path, &n.path))
-                    .filter(|&j| node_visible(nodes, j) && self.can_take_focus_in(nodes, j));
+                let inside = (i + 1..nodes.len()).take_while(|&j| node_in_subtree(nodes, j, i))
+                    .filter(|&j| within(&nodes[j].path, &n.path) && node_visible(nodes, j) && self.can_take_focus_in(nodes, j));
                 inside.clone().find(|&j| nodes[j].focus.autofocus).or_else(|| inside.into_iter().next()).map(|j| nodes[j].path.clone())
             })
         }).flatten();
@@ -114,8 +122,8 @@ impl RuntimeCore {
         let asked = asked.and_then(|(key, ring, ask)| {
             let by_key = (0..nodes.len()).find(|&j| nodes[j].key.as_deref() == Some(key.as_str()) && shown(j))
                 .and_then(|anchor| {
-                    (anchor..nodes.len()).take_while(|&j| within(&nodes[j].path, &nodes[anchor].path))
-                        .find(|&j| self.locally_focusable(&nodes[j]) && shown(j) && !ancestor_disabled(nodes, j))
+                    (anchor..nodes.len()).take_while(|&j| node_in_subtree(nodes, j, anchor))
+                        .find(|&j| within(&nodes[j].path, &nodes[anchor].path) && self.locally_focusable(&nodes[j]) && shown(j) && !ancestor_disabled(nodes, j))
                         .map(|j| (j, first_link(j)))
                 });
             let (j, link) = by_key.or_else(|| link_target(key.as_str()).map(|(j, k)| (j, Some(k))))?;

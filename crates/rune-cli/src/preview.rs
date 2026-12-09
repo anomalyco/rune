@@ -41,6 +41,7 @@ pub use bundle::{
     InteractiveInput, NamedBytes, PreviewBuildInput, RenderedBundle, ViewportInput, build_bundle,
     load_manifest, parse_action_script_json, verify_bundle_assets, write_bundle,
 };
+pub use cli_args::PreviewArgs;
 pub(crate) use cli_args::{PREVIEW_HELP, parse_preview};
 pub use diff::split_exported_html;
 pub use fs_safe::ByteBudget;

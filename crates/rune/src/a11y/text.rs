@@ -30,22 +30,32 @@ pub(super) fn has_replaced_labels(spec: &TextSpec) -> bool {
 /// code padding and bidi isolates), and with `El::a11y_replace` / `El::a11y_exclude` applied.
 /// A borrow when it has none.
 pub(super) fn spoken_text(spec: &TextSpec) -> Cow<'_, str> {
+    spoken_text_with(spec, None)
+}
+
+pub(super) fn spoken_text_with<'a>(spec: &'a TextSpec, input: Option<&'a crate::el::InputSpec>) -> Cow<'a, str> {
     if !has_replaced_labels(spec)
         && spec.cold.uncopied.is_empty()
         && spec.cold.source_uncopied.is_empty()
         && spec.cold.a11y_replacements.is_empty()
         && spec.cold.source_a11y_replacements.is_empty()
     {
-        return Cow::Borrowed(spec.source_text());
+        return Cow::Borrowed(spec.source_text_for(input));
     }
-    spoken_slice(spec, 0, spec.content_str().len() as u32)
+    spoken_slice_with(spec, input, 0, spec.display_str(input).len() as u32)
 }
 
 /// Authored text of `spec.content[start..end]` as a reader says it (`spoken_text`).
+#[cfg(test)]
 pub(super) fn spoken_slice(spec: &TextSpec, start: u32, end: u32) -> Cow<'_, str> {
-    let end = end.min(spec.content_str().len() as u32);
+    spoken_slice_with(spec, None, start, end)
+}
+
+pub(super) fn spoken_slice_with<'a>(spec: &'a TextSpec, input: Option<&'a crate::el::InputSpec>, start: u32, end: u32) -> Cow<'a, str> {
+    let content = spec.display_str(input);
+    let end = end.min(content.len() as u32);
     let start = start.min(end);
-    spec.extract_slice(start, end, Extract::SPOKEN).unwrap_or_default()
+    spec.extract_slice_for(content, start, end, Extract::SPOKEN).unwrap_or_default()
 }
 
 /// Text longer than this gets no per-character runs (a reader still gets its whole value). A field
@@ -227,7 +237,7 @@ impl RuntimeCore {
                 default_button: false, labelled: true, keyed: true, has_text: true, image: false,
             }).unwrap_or(Role::Link);
             let mut link = AkNode::new(role);
-            let words = spoken_slice(spec, l.start, l.end);
+            let words = spoken_slice_with(spec, self.tree.nodes[i].input.as_deref(), l.start, l.end);
             link.set_label(l.label.as_deref().unwrap_or(words.as_ref()));
             link.set_author_id(l.id.as_str());
             if role == Role::Link
@@ -350,7 +360,7 @@ impl RuntimeCore {
         if n.is_secure() { return None; }
         match n.input.as_deref() {
             Some(input) if input.edit.has_display_transforms() => {
-                n.text.as_deref().map(|t| t.content.len()).or_else(|| Some(input.edit.display().0.len()))
+                n.text.as_deref().map(|t| t.display_str(Some(input)).len()).or_else(|| Some(input.edit.display().0.len()))
             }
             Some(input) => match input.edit.preedit() {
                 None => Some(input.edit.text.len()),
@@ -491,7 +501,7 @@ impl RuntimeCore {
         if !self.tree.nodes[i].is_secure() {
             let spoken = self.tree.nodes[i].text.as_deref()
                 .filter(|t| input.edit.preedit().is_none() && has_replaced_labels(t))
-                .map(spoken_text);
+                .map(|t| spoken_text_with(t, Some(input)));
             if let Some(s) = spoken {
                 node.set_value(s.as_ref());
             } else if input.edit.has_display_transforms() {

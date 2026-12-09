@@ -75,6 +75,7 @@ pub(crate) struct NodeCold {
     pub(super) matched_motion: Option<Box<rune_motion::Anim>>,
     pub(super) above: Option<crate::el::Anchor>,
     pub(super) above_boundary: Option<String>,
+    pub(crate) portal: Option<Box<crate::el::NodePortalCold>>,
     pub(super) span_y_of: Option<Rc<str>>,
     pub(super) resolved_anchor: Option<(crate::Side, crate::Align)>,
     pub(crate) scroll: Option<ScrollSpec>,
@@ -154,7 +155,7 @@ impl crate::cold::Empty for NodeCold {
         enter_in_instant: false,
         matched: None,
         matched_motion: None,
-        above: None, above_boundary: None, span_y_of: None, resolved_anchor: None,
+        above: None, above_boundary: None, portal: None, span_y_of: None, resolved_anchor: None,
         scroll: None,
         scroll_axes: crate::el::ScrollAxes::Y,
         scroll_edges: crate::el::ScrollEdges { fade: 0.0, fade_style: crate::el::FadeStyle::SMOOTH, margin: 0.0, anchor: false, no_anchor: false, resize_proportion: false, x_wheel: false, drag_auto_scroll: None },
@@ -246,6 +247,55 @@ impl Node {
     #[inline]
     pub(super) fn cold_mut(&mut self) -> &mut NodeCold {
         &mut self.cold
+    }
+
+    /// Relocated inline portal metadata when this node is an [`El::portal`](crate::El::portal) root.
+    #[inline]
+    pub(crate) fn portal_meta(&self) -> Option<&crate::el::PortalMeta> {
+        self.cold.get().and_then(|c| c.portal.as_deref()).and_then(|p| p.meta.as_ref())
+    }
+
+    /// Full logical owner path when this node is a relocated [`El::portal`](crate::El::portal) root.
+    #[inline]
+    pub(crate) fn portal_owner_path(&self) -> Option<&str> {
+        self.portal_meta().map(|m| m.owner_path.as_ref())
+    }
+
+    /// Whether one or more [`El::portal`](crate::El::portal) attachments were authored on this node.
+    #[inline]
+    pub(crate) fn owns_portal(&self) -> bool {
+        self.cold.get().and_then(|c| c.portal.as_deref()).is_some_and(|p| p.owns_portal)
+    }
+
+    /// Whether this node participates in portal ownership, target hosting, or relocated root state.
+    #[inline]
+    pub(crate) fn has_portal_state(&self) -> bool {
+        self.cold.get().and_then(|c| c.portal.as_deref()).is_some_and(|p| {
+            p.owns_portal || p.overlay_target.is_some() || p.meta.is_some()
+        })
+    }
+
+    /// Whether this node is a relocated portal root with visible surface paint or interactive hit
+    /// semantics (transparent full-window layout wrappers return `false` so they do not steal wheel
+    /// scrolling or swallow modal outside-click dismissal).
+    #[inline]
+    pub(crate) fn is_portal_surface(&self) -> bool {
+        self.portal_meta().is_some()
+            && !self.above.as_ref().is_some_and(|a| a.backdrop)
+            && (self.vis_flags.hit()
+                || self.vis.fill.a > 0.0
+                || self.vis.border_width() > 0.0
+                || self.cold.get().is_some_and(|c| c.material.is_some())
+                || self.vis.cold.get().is_some_and(|v| {
+                    v.gradient.is_some()
+                        || v.radial.is_some()
+                        || v.pixels.is_some()
+                        || v.surface.is_some()
+                        || v.shape.is_some()
+                        || v.shape_builder.is_some()
+                })
+                || self.handlers.get().is_some_and(crate::el::Handlers::takes_hit)
+                || self.focus.get().is_some_and(|f| f.enabled))
     }
 
     /// Whether a live `Rect` binding (`El::live_rect`) owns this node's scene frame.
@@ -399,6 +449,14 @@ impl Node {
                             | crate::live::Property::Opacity
                     )
             })
+        })
+    }
+
+    /// Whether this node sets `El::aspect_fit` or a fitted anchored overlay (`anchored_fit`).
+    #[inline]
+    pub(crate) fn has_aspect_or_above_fit(&self) -> bool {
+        self.cold.get().is_some_and(|c| {
+            c.aspect_fit.is_some() || c.above.as_ref().is_some_and(|a| a.fit)
         })
     }
 

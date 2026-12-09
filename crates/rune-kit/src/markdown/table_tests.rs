@@ -768,3 +768,52 @@ fn code_frame_overflows_against_the_prose_measure_that_caps_it() {
     assert_eq!(code_overflows(&nest("> ", &fence), base.clone()), [true], "in a quote, the measure caps it");
     assert_eq!(code_overflows(&fence, MarkdownStyle::neutral(true).text_width(1200.0).prose_center(true)), [false], "no measure, no cap");
 }
+
+#[test]
+fn uncentred_content_width_outline_and_framed_tables_hug_content_and_clamp_when_wide() {
+    let k = crate::Kit::neutral(true);
+    let natural_outline = table_cards(&run_table(NARROW_TABLE, MarkdownStyle::neutral(true), 4000.0, false))[0][2];
+    let framed_base = MarkdownStyle::neutral(true).table_frame(k.c.layer_01, k.c.border_muted, 2.0);
+    let natural_framed = table_cards(&run_table(NARROW_TABLE, framed_base.clone(), 4000.0, false))[0][2];
+    assert!(natural_outline < 400.0 && natural_framed < 400.0);
+
+    // 1. Fixed `text_width` + `scroll_wide(true)` without `prose_center`: both outline and framed
+    // `table_body: None` styles hug their natural card width instead of stretching to 1,200 pt.
+    for (name, st, want) in [
+        ("outline", MarkdownStyle::neutral(true).text_width(1200.0).table_full_width(false), natural_outline),
+        ("framed", framed_base.clone().text_width(1200.0).table_full_width(false), natural_framed),
+    ] {
+        let rt = run_table(NARROW_TABLE, st.clone(), 1200.0, true);
+        let card = table_cards(&rt)[0];
+        let vp = find_by_suffix(&rt, "/scroll").rect;
+        assert!(card[0].abs() < 0.5 && (card[2] - want).abs() < 0.5, "{name}: hugs {want}, got {card:?}");
+        assert!((vp[2] - want).abs() < 0.5, "{name}: viewport hugs {want}, got {vp:?}");
+
+        // Nested in a quote under `prose_center(true)` (`center == false` because `!top_level`):
+        // starts at the quote's indent and still hugs content rather than filling the quote.
+        let quoted = st.clone().prose_width(696.0).prose_center(true);
+        let rt_q = run_table(&nest("> ", NARROW_TABLE), quoted.clone(), 1200.0, true);
+        let q_inset = quoted.quote.width + quoted.quote.pad;
+        let q_card = table_cards(&rt_q)[0];
+        assert!((q_card[0] - (252.0 + q_inset)).abs() < 0.5 && (q_card[2] - want).abs() < 0.5, "{name} quoted: {q_card:?}");
+
+    }
+
+    // Wide overflowing tables still clamp `decor` and `viewport` to the 600 pt column and scroll.
+    for st in [
+        MarkdownStyle::neutral(true).text_width(600.0).table_full_width(false),
+        framed_base.text_width(600.0).table_full_width(false),
+    ] {
+        let rt_wide = run_table(MEGA_TABLE, st, 600.0, true);
+        let wide_card = table_cards(&rt_wide)[0];
+        let wide_vp = find_by_suffix(&rt_wide, "/scroll").rect;
+        assert!(wide_card[0].abs() < 0.5 && (wide_card[2] - 600.0).abs() < 0.5, "wide clamps to 600: {wide_card:?}");
+        assert!(wide_vp[2] <= 600.5, "wide viewport clamps to 600: {wide_vp:?}");
+    }
+
+    // 2. `text_width: None` + `scroll_wide(true)` (`fixed.is_none()`): outer block viewport (`b0`) hugs `card` too.
+    let rt_no_tw = run_table(NARROW_TABLE, MarkdownStyle::neutral(true).table_full_width(false), 1200.0, true);
+    let card = table_cards(&rt_no_tw)[0];
+    let vp = rect_of(&rt_no_tw, "b0");
+    assert!((card[2] - natural_outline).abs() < 0.5 && (vp[2] - natural_outline).abs() < 0.5, "no text_width: card={card:?} vp={vp:?}");
+}

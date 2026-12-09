@@ -71,17 +71,22 @@ pub(crate) mod native {
     enum RequestEffect {
         NoOp,
         Wake,
-        Spawn,
+        Spawn(u64),
     }
 
-    fn step_request(worker: &mut WorkerState, subscribers: usize) -> RequestEffect {
+    fn step_request(
+        worker: &mut WorkerState,
+        worker_gen: &mut u64,
+        subscribers: usize,
+    ) -> RequestEffect {
         if subscribers == 0 {
             return RequestEffect::NoOp;
         }
         match worker {
             WorkerState::Stopped => {
+                *worker_gen = worker_gen.wrapping_add(1);
                 *worker = WorkerState::Requested;
-                RequestEffect::Spawn
+                RequestEffect::Spawn(*worker_gen)
             }
             WorkerState::Idle => {
                 *worker = WorkerState::Requested;
@@ -99,6 +104,7 @@ pub(crate) mod native {
     struct State {
         subscribers: usize,
         generation: u64,
+        worker_gen: u64,
         worker: WorkerState,
         latest: Option<MemorySample>,
     }
@@ -135,25 +141,35 @@ pub(crate) mod native {
 
         pub(super) fn request(self: &Arc<Self>) {
             let effect = {
-                let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-                let subscribers = st.subscribers;
-                let effect = step_request(&mut st.worker, subscribers);
+                let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                let st = &mut *guard;
+                let effect = step_request(&mut st.worker, &mut st.worker_gen, st.subscribers);
                 if effect == RequestEffect::Wake {
                     self.wake.notify_one();
                 }
                 effect
             };
 
-            if effect == RequestEffect::Spawn {
+            if let RequestEffect::Spawn(worker_gen) = effect {
                 let inner = Arc::clone(self);
                 let spawned = std::thread::Builder::new()
                     .name("rune-perf-memory".into())
-                    .spawn(move || worker_loop(inner));
+                    .spawn(move || worker_loop(inner, worker_gen));
                 if spawned.is_err() {
-                    let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-                    st.worker = WorkerState::Stopped;
+                    self.reset_worker_if_current(worker_gen);
                 }
             }
+        }
+
+        fn reset_worker_if_current(&self, worker_gen: u64) {
+            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            if st.worker_gen == worker_gen {
+                st.worker = WorkerState::Stopped;
+            }
+        }
+
+        pub(super) fn subscribers(&self) -> usize {
+            self.state.lock().unwrap_or_else(|e| e.into_inner()).subscribers
         }
 
         pub(super) fn latest(&self) -> Option<MemorySample> {
@@ -163,6 +179,31 @@ pub(crate) mod native {
         #[cfg(test)]
         pub(crate) fn generation(&self) -> u64 {
             self.state.lock().unwrap_or_else(|e| e.into_inner()).generation
+        }
+
+        #[cfg(test)]
+        pub(crate) fn step_request_for_test(&self) -> Option<u64> {
+            let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            let st = &mut *guard;
+            match step_request(&mut st.worker, &mut st.worker_gen, st.subscribers) {
+                RequestEffect::Spawn(worker_gen) => Some(worker_gen),
+                RequestEffect::NoOp | RequestEffect::Wake => None,
+            }
+        }
+
+        #[cfg(test)]
+        pub(crate) fn worker_state(&self) -> WorkerState {
+            self.state.lock().unwrap_or_else(|e| e.into_inner()).worker
+        }
+
+        #[cfg(test)]
+        pub(crate) fn set_worker_state_for_test(&self, worker: WorkerState) {
+            self.state.lock().unwrap_or_else(|e| e.into_inner()).worker = worker;
+        }
+
+        #[cfg(test)]
+        pub(crate) fn exit_guard_for_test(&self, worker_gen: u64) -> WorkerExitGuard<'_> {
+            WorkerExitGuard { inner: self, worker_gen }
         }
 
         /// Commits a completed read only if `read_gen` still matches the active subscriber
@@ -185,18 +226,21 @@ pub(crate) mod native {
     }
 
     /// Ensures a panic inside `MemorySample::read()` always marks the worker `Stopped` so
-    /// subsequent requests can spawn a fresh worker instead of wedging forever.
-    struct WorkerExitGuard<'a>(&'a Inner);
+    /// subsequent requests can spawn a fresh worker instead of wedging forever, while ignoring
+    /// drops from stale workers superseded by a newer `worker_gen`.
+    pub(crate) struct WorkerExitGuard<'a> {
+        inner: &'a Inner,
+        worker_gen: u64,
+    }
 
     impl Drop for WorkerExitGuard<'_> {
         fn drop(&mut self) {
-            let mut st = self.0.state.lock().unwrap_or_else(|e| e.into_inner());
-            st.worker = WorkerState::Stopped;
+            self.inner.reset_worker_if_current(self.worker_gen);
         }
     }
 
-    fn worker_loop(inner: Arc<Inner>) {
-        let _exit_guard = WorkerExitGuard(&inner);
+    fn worker_loop(inner: Arc<Inner>, worker_gen: u64) {
+        let _exit_guard = WorkerExitGuard { inner: &inner, worker_gen };
         loop {
             let read_gen = {
                 let mut st = inner.state.lock().unwrap_or_else(|e| e.into_inner());
@@ -223,15 +267,36 @@ pub(crate) mod native {
 #[cfg(target_arch = "wasm32")]
 mod web {
     use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
 
     use super::MemorySample;
 
     #[derive(Default)]
-    pub(super) struct Inner;
+    pub(super) struct Inner {
+        subscribers: AtomicUsize,
+    }
 
     impl Inner {
-        pub(super) fn subscribe(&self) {}
-        pub(super) fn unsubscribe(&self) {}
+        pub(super) fn subscribe(&self) {
+            self.subscribers.fetch_add(1, Ordering::Relaxed);
+        }
+        pub(super) fn unsubscribe(&self) {
+            let mut cur = self.subscribers.load(Ordering::Relaxed);
+            while cur > 0 {
+                match self.subscribers.compare_exchange_weak(
+                    cur,
+                    cur - 1,
+                    Ordering::Relaxed,
+                    Ordering::Relaxed,
+                ) {
+                    Ok(_) => return,
+                    Err(actual) => cur = actual,
+                }
+            }
+        }
+        pub(super) fn subscribers(&self) -> usize {
+            self.subscribers.load(Ordering::Relaxed)
+        }
         pub(super) fn request(self: &Arc<Self>) {}
         pub(super) fn latest(&self) -> Option<MemorySample> {
             None
@@ -265,6 +330,13 @@ impl ProcessSampler {
         SamplingLease { inner: Arc::clone(&self.inner) }
     }
 
+    /// Returns the number of currently active [`SamplingLease`] handles subscribed to this sampler.
+    ///
+    /// Returns `0` when every performance panel is hidden, frozen, or closed.
+    pub fn active_leases(&self) -> usize {
+        self.inner.subscribers()
+    }
+
     /// Returns the most recently acquired [`MemorySample`] (cheap copy, never blocks on OS I/O).
     pub fn latest(&self) -> Option<MemorySample> {
         self.inner.latest()
@@ -278,6 +350,26 @@ impl ProcessSampler {
     #[cfg(all(test, not(target_arch = "wasm32")))]
     pub(crate) fn complete_read_for_test(&self, read_gen: u64, sample: MemorySample) {
         let _ = self.inner.complete_read(read_gen, sample);
+    }
+
+    #[cfg(all(test, not(target_arch = "wasm32")))]
+    pub(crate) fn step_request_for_test(&self) -> Option<u64> {
+        self.inner.step_request_for_test()
+    }
+
+    #[cfg(all(test, not(target_arch = "wasm32")))]
+    pub(crate) fn worker_state_for_test(&self) -> native::WorkerState {
+        self.inner.worker_state()
+    }
+
+    #[cfg(all(test, not(target_arch = "wasm32")))]
+    pub(crate) fn set_worker_state_for_test(&self, worker: native::WorkerState) {
+        self.inner.set_worker_state_for_test(worker);
+    }
+
+    #[cfg(all(test, not(target_arch = "wasm32")))]
+    pub(crate) fn exit_guard_for_test(&self, worker_gen: u64) -> native::WorkerExitGuard<'_> {
+        self.inner.exit_guard_for_test(worker_gen)
     }
 }
 

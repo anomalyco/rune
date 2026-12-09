@@ -14,6 +14,7 @@ use super::macos::MacDeviceListeners;
 use super::ring::StreamRings;
 use super::worker::{DeviceFactory, Signal, VoiceDevice};
 use super::{ValidatedSpec, VoiceError};
+use crate::audio::coreaudio::{AudioBuffer, AudioBufferList, audio_buffer_list_buffers_mut};
 use objc2::rc::{Retained, autoreleasepool};
 use objc2::runtime::{AnyClass, AnyObject};
 use objc2::msg_send;
@@ -76,19 +77,6 @@ struct AudioStreamBasicDescription {
     channels_per_frame: u32,
     bits_per_channel: u32,
     reserved: u32,
-}
-
-#[repr(C)]
-struct AudioBuffer {
-    number_channels: u32,
-    data_byte_size: u32,
-    data: *mut c_void,
-}
-
-#[repr(C)]
-struct AudioBufferList {
-    number_buffers: u32,
-    buffers: [AudioBuffer; 1],
 }
 
 type AURenderCallback = unsafe extern "C" fn(
@@ -250,24 +238,21 @@ unsafe extern "C" fn render_callback(
     in_number_frames: u32,
     io_data: *mut AudioBufferList,
 ) -> i32 {
-    if in_ref_con.is_null() || io_data.is_null() {
+    if in_ref_con.is_null() || io_data.is_null() || !io_data.is_aligned() {
         return 0;
     }
     let _ok = catch_unwind(AssertUnwindSafe(|| {
         // SAFETY: `in_ref_con` stays valid until `AudioOutputUnitStop` and
         // `AudioComponentInstanceDispose` complete in `AppleVoiceUnit::drop`.
         let ctx = unsafe { &*(in_ref_con.cast::<CallbackCtx>()) };
-        // SAFETY: CoreAudio provides a valid mutable `AudioBufferList` header for this call.
-        let num_buffers = unsafe { (*io_data).number_buffers as usize };
-        if num_buffers == 0 {
+        // SAFETY: CoreAudio provides an aligned, exclusively writable `AudioBufferList` whose
+        // trailing array holds `number_buffers` initialized `AudioBuffer` entries for this call.
+        let Some(buffers) = (unsafe { audio_buffer_list_buffers_mut(io_data) }) else {
+            return;
+        };
+        if buffers.is_empty() {
             return;
         }
-        // SAFETY: Use raw projection from `io_data` so provenance covers all `num_buffers`
-        // trailing `AudioBuffer` entries without shrinking to the 1-element header array.
-        let buffers = unsafe {
-            let base = (&raw mut (*io_data).buffers).cast::<AudioBuffer>();
-            std::slice::from_raw_parts_mut(base, num_buffers)
-        };
         let primary = &mut buffers[0];
         let mut played = 0_usize;
         let cap_samples = (primary.data_byte_size as usize) / size_of::<f32>();
@@ -367,7 +352,7 @@ unsafe extern "C" fn input_callback(
                 in_time_stamp,
                 K_INPUT_BUS,
                 in_number_frames,
-                &mut buffer_list,
+                &raw mut buffer_list,
             )
         };
 

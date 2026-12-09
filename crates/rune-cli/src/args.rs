@@ -75,42 +75,54 @@ pub struct DoctorArgs {
     pub rune_manifest: Option<PathBuf>,
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct PreviewArgs {
-    pub story: Option<String>,
-    pub title: Option<String>,
-    pub scene: Option<String>,
-    pub variant: Option<String>,
-    pub head: Option<PathBuf>,
-    pub baseline: Option<PathBuf>,
-    pub widths: Vec<u32>,
-    pub height: Option<u32>,
-    pub scale: Option<String>,
-    pub theme: Option<String>,
-    pub out: Option<PathBuf>,
-    pub interactive: Option<PathBuf>,
-    pub requires_jspi: bool,
-    pub no_webgpu: bool,
-    pub webgl2: bool,
-    pub font_pack: Option<String>,
-    pub fixture: Option<String>,
-    pub seed: u64,
-    pub clock: Option<String>,
-    pub script: Option<PathBuf>,
-    pub base_rev: Option<String>,
-    pub head_rev: Option<String>,
-    pub base_ref: Option<String>,
-    pub head_ref: Option<String>,
-    pub no_git: bool,
-    pub handoff_displacement: Option<String>,
-    pub app_bin: Option<PathBuf>,
-    pub manifest_path: Option<PathBuf>,
-    pub package: Option<String>,
-    pub bin: Option<String>,
-    pub features: Vec<String>,
-    pub verify: Option<PathBuf>,
-    pub force: bool,
+pub use crate::preview::PreviewArgs;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CaptureInspectArgs {
+    pub path: PathBuf,
     pub json: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CaptureDiffArgs {
+    pub base: PathBuf,
+    pub other: PathBuf,
+    pub json: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CaptureSaveArgs {
+    pub socket: PathBuf,
+    pub out: PathBuf,
+    pub window: Option<String>,
+    pub max_bytes: Option<usize>,
+    pub build_id: Option<String>,
+    pub json: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CaptureCommand {
+    Inspect(CaptureInspectArgs),
+    Diff(CaptureDiffArgs),
+    Save(CaptureSaveArgs),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReplayArgs {
+    pub plan: PathBuf,
+    pub actual_revisions: Option<PathBuf>,
+    pub validate_only: bool,
+    pub json: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InspectMcpArgs {
+    pub socket: PathBuf,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum InspectCommand {
+    Mcp(InspectMcpArgs),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -120,6 +132,9 @@ pub enum Command {
     Check(CheckArgs),
     Doctor(DoctorArgs),
     Preview(PreviewArgs),
+    Capture(CaptureCommand),
+    Replay(ReplayArgs),
+    Inspect(InspectCommand),
     Help(Option<String>),
     Version,
 }
@@ -151,6 +166,9 @@ pub fn parse(argv: &[String]) -> Result<Command, CliError> {
         "check" => parse_check(&slice[1..]),
         "doctor" => parse_doctor(&slice[1..]),
         "preview" => crate::preview::parse_preview(&slice[1..]),
+        "capture" => parse_capture(&slice[1..]),
+        "replay" => parse_replay(&slice[1..]),
+        "inspect" => parse_inspect(&slice[1..]),
         other => Err(CliError::usage(format!(
             "unknown command '{other}'. Run `rune --help` to see available commands."
         ))),
@@ -449,6 +467,219 @@ fn parse_doctor(args: &[String]) -> Result<Command, CliError> {
     Ok(Command::Doctor(opts))
 }
 
+fn parse_capture(args: &[String]) -> Result<Command, CliError> {
+    let Some(sub) = args.first().map(String::as_str) else {
+        return Ok(Command::Help(Some("capture".to_string())));
+    };
+    match sub {
+        "-h" | "--help" => Ok(Command::Help(Some("capture".to_string()))),
+        "inspect" => {
+            let mut path: Option<PathBuf> = None;
+            let mut json = false;
+            for raw in &args[1..] {
+                match raw.as_str() {
+                    "-h" | "--help" => return Ok(Command::Help(Some("capture".to_string()))),
+                    "--json" => json = true,
+                    other if other.starts_with('-') => {
+                        return Err(CliError::usage(format!(
+                            "unknown flag for `rune capture inspect`: {other}"
+                        )));
+                    }
+                    pos => {
+                        if path.is_some() {
+                            return Err(CliError::usage(format!(
+                                "unexpected extra argument for `rune capture inspect`: {pos}"
+                            )));
+                        }
+                        path = Some(PathBuf::from(pos));
+                    }
+                }
+            }
+            let path = path.ok_or_else(|| {
+                CliError::usage("`rune capture inspect` requires a <file.runecap> path")
+            })?;
+            Ok(Command::Capture(CaptureCommand::Inspect(CaptureInspectArgs {
+                path,
+                json,
+            })))
+        }
+        "diff" => {
+            let mut base: Option<PathBuf> = None;
+            let mut other: Option<PathBuf> = None;
+            let mut json = false;
+            for raw in &args[1..] {
+                match raw.as_str() {
+                    "-h" | "--help" => return Ok(Command::Help(Some("capture".to_string()))),
+                    "--json" => json = true,
+                    flag if flag.starts_with('-') => {
+                        return Err(CliError::usage(format!(
+                            "unknown flag for `rune capture diff`: {flag}"
+                        )));
+                    }
+                    pos => {
+                        if base.is_none() {
+                            base = Some(PathBuf::from(pos));
+                        } else if other.is_none() {
+                            other = Some(PathBuf::from(pos));
+                        } else {
+                            return Err(CliError::usage(format!(
+                                "unexpected extra argument for `rune capture diff`: {pos}"
+                            )));
+                        }
+                    }
+                }
+            }
+            let (Some(base), Some(other)) = (base, other) else {
+                return Err(CliError::usage(
+                    "`rune capture diff` requires <base.runecap> <other.runecap>",
+                ));
+            };
+            Ok(Command::Capture(CaptureCommand::Diff(CaptureDiffArgs {
+                base,
+                other,
+                json,
+            })))
+        }
+        "save" => {
+            let mut socket: Option<PathBuf> = None;
+            let mut out: Option<PathBuf> = None;
+            let mut window: Option<String> = None;
+            let mut max_bytes: Option<usize> = None;
+            let mut build_id: Option<String> = None;
+            let mut json = false;
+            let tail = &args[1..];
+            let mut i = 0;
+            while i < tail.len() {
+                let (flag, inline) = split_flag(tail[i].as_str());
+                match flag {
+                    "-h" | "--help" => return Ok(Command::Help(Some("capture".to_string()))),
+                    "--socket" => {
+                        socket = Some(PathBuf::from(value_or_next(tail, &mut i, "--socket", inline)?));
+                    }
+                    "--out" => {
+                        out = Some(PathBuf::from(value_or_next(tail, &mut i, "--out", inline)?));
+                    }
+                    "--window" => {
+                        window = Some(value_or_next(tail, &mut i, "--window", inline)?.to_owned());
+                    }
+                    "--max-bytes" => {
+                        let v = value_or_next(tail, &mut i, "--max-bytes", inline)?;
+                        max_bytes = Some(v.parse::<usize>().map_err(|_| {
+                            CliError::usage(format!("invalid --max-bytes '{v}': expected integer"))
+                        })?);
+                    }
+                    "--build-id" => {
+                        build_id = Some(value_or_next(tail, &mut i, "--build-id", inline)?.to_owned());
+                    }
+                    "--json" => json = true,
+                    other => {
+                        return Err(CliError::usage(format!(
+                            "unknown argument for `rune capture save`: {other}"
+                        )));
+                    }
+                }
+                i += 1;
+            }
+            let socket = socket
+                .ok_or_else(|| CliError::usage("`rune capture save` requires --socket <path>"))?;
+            let out = out
+                .ok_or_else(|| CliError::usage("`rune capture save` requires --out <file.runecap>"))?;
+            Ok(Command::Capture(CaptureCommand::Save(CaptureSaveArgs {
+                socket,
+                out,
+                window,
+                max_bytes,
+                build_id,
+                json,
+            })))
+        }
+        other => Err(CliError::usage(format!(
+            "unknown `rune capture` subcommand '{other}'; expected: inspect, diff, save"
+        ))),
+    }
+}
+
+fn parse_replay(args: &[String]) -> Result<Command, CliError> {
+    let mut plan: Option<PathBuf> = None;
+    let mut actual_revisions: Option<PathBuf> = None;
+    let mut validate_only = false;
+    let mut json = false;
+    let mut i = 0;
+    while i < args.len() {
+        let (flag, inline) = split_flag(args[i].as_str());
+        match flag {
+            "-h" | "--help" => return Ok(Command::Help(Some("replay".to_string()))),
+            "--actual-revisions" => {
+                actual_revisions = Some(PathBuf::from(value_or_next(
+                    args,
+                    &mut i,
+                    "--actual-revisions",
+                    inline,
+                )?));
+            }
+            "--validate-only" => validate_only = true,
+            "--json" => json = true,
+            other if other.starts_with('-') => {
+                return Err(CliError::usage(format!(
+                    "unknown flag for `rune replay`: {other}"
+                )));
+            }
+            pos => {
+                if plan.is_some() {
+                    return Err(CliError::usage(format!(
+                        "unexpected extra argument for `rune replay`: {pos}"
+                    )));
+                }
+                plan = Some(PathBuf::from(pos));
+            }
+        }
+        i += 1;
+    }
+    let plan = plan
+        .ok_or_else(|| CliError::usage("`rune replay` requires a fixture <plan.json> path"))?;
+    Ok(Command::Replay(ReplayArgs {
+        plan,
+        actual_revisions,
+        validate_only,
+        json,
+    }))
+}
+
+fn parse_inspect(args: &[String]) -> Result<Command, CliError> {
+    let Some(sub) = args.first().map(String::as_str) else {
+        return Ok(Command::Help(Some("inspect".to_string())));
+    };
+    match sub {
+        "-h" | "--help" => Ok(Command::Help(Some("inspect".to_string()))),
+        "mcp" => {
+            let mut socket: Option<PathBuf> = None;
+            let tail = &args[1..];
+            let mut i = 0;
+            while i < tail.len() {
+                let (flag, inline) = split_flag(tail[i].as_str());
+                match flag {
+                    "-h" | "--help" => return Ok(Command::Help(Some("inspect".to_string()))),
+                    "--socket" => {
+                        socket = Some(PathBuf::from(value_or_next(tail, &mut i, "--socket", inline)?));
+                    }
+                    other => {
+                        return Err(CliError::usage(format!(
+                            "unknown argument for `rune inspect mcp`: {other}"
+                        )));
+                    }
+                }
+                i += 1;
+            }
+            let socket = socket
+                .ok_or_else(|| CliError::usage("`rune inspect mcp` requires --socket <path>"))?;
+            Ok(Command::Inspect(InspectCommand::Mcp(InspectMcpArgs { socket })))
+        }
+        other => Err(CliError::usage(format!(
+            "unknown `rune inspect` subcommand '{other}'; expected: mcp"
+        ))),
+    }
+}
+
 pub fn help_text(topic: Option<&str>) -> &'static str {
     match topic {
         Some("new") => "Create a new Rune application project.
@@ -508,6 +739,40 @@ Options:
   -h, --help                    Show this help message
 ",
         Some("preview") => crate::preview::PREVIEW_HELP,
+        Some("capture") => "Inspect, diff, or save privacy-safe observed diagnostic .runecap bundles.
+
+Usage:
+  rune capture inspect <file.runecap> [--json]
+  rune capture diff <base.runecap> <other.runecap> [--json]
+  rune capture save --socket <path> --out <file.runecap> [options]
+
+Options (save):
+  --socket <path>     Unix socket path or Windows named pipe (\\\\.\\pipe\\<name>)
+  --out <file>        Output .runecap file path
+  --window <key>      Target window key (defaults to primary window)
+  --max-bytes <n>     Byte budget (oldest observations truncated explicitly if exceeded)
+  --build-id <id>     Optional non-sensitive build identifier
+  --json              Emit machine-readable JSON output
+",
+        Some("replay") => "Validate a declared fixture replay plan and compare per-step semantic revisions.
+
+Usage:
+  rune replay <plan.json> [--actual-revisions <revisions.json>] [--validate-only] [--json]
+
+Notes:
+  Deterministic replay requires every external effect (clock_dt_s, seed, network_responses,
+  ipc_responses, assets) to be declared explicitly. Exit codes: 0 matched (or valid with
+  --validate-only), 3 missing external effects, 4 diverged, 5 no actual revisions supplied.
+",
+        Some("inspect") => "Live inspector protocol adapter over Unix sockets and Windows named pipes.
+
+Usage:
+  rune inspect mcp --socket <path>
+
+Notes:
+  Bridges newline-delimited MCP JSON-RPC 2.0 on stdio to a running tooling-enabled Rune window.
+",
+
         Some("doctor") => "Inspect local toolchain, `dx` hot-reload readiness, and current project configuration.
 
 Usage:
@@ -529,6 +794,9 @@ Commands:
   check        Verify Rune git/[patch.crates-io] pins and run `cargo check`
   doctor       Check Rust toolchain, `dx` 0.7.10 status, platform libraries, and project config
   preview      Build or verify an offline static-first story preview bundle
+  capture      Inspect, diff, or save privacy-safe observed .runecap diagnostic bundles
+  replay       Validate a declared fixture replay plan and pinpoint semantic divergence
+  inspect mcp  Run a stdio MCP JSON-RPC adapter over a local inspect socket or named pipe
   help [cmd]   Show help for a command
 
 Flags:

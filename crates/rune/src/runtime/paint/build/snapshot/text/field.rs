@@ -56,8 +56,8 @@ impl RuntimeCore {
                 let pl_indent = crate::runtime::commit::text_layout::placeholder_indent(spec, s) * tk;
                 let wraps = crate::runtime::commit::text_layout::placeholder_wraps(spec, inp);
                 let wrap = wraps.then(|| (x1 - x0 - pl_indent).max(0.0) / tk.max(1e-4) + FIT_SLACK);
-                let own = spec.by_paragraph(true);
-                let options = crate::runtime::commit::text_layout::placeholder_options(spec, &inp.placeholder, wraps);
+                let own = spec.by_paragraph_for(spec.display_str(Some(inp)), true);
+                let options = crate::runtime::commit::text_layout::placeholder_options(spec, inp, wraps);
                 let pl_vgap = crate::runtime::commit::text_layout::placeholder_vgap(spec, s) * tk;
                 (
                     Arc::<str>::from(inp.placeholder.as_str()),
@@ -220,7 +220,7 @@ impl RuntimeCore {
                     } else if input_caret.is_some() {
                         let style = inp.caret_style;
                         let width_pt = style.map_or(crate::CaretStyle::DEFAULT_WIDTH, |st| st.width);
-                        let bb = flow.caret(e.display_index(sf).min(spec.content.len()), aff, width_pt * s);
+                        let bb = flow.caret(e.display_index(sf).min(spec.display_str(Some(inp)).len()), aff, width_pt * s);
                         let line_h = if bb.y1 > bb.y0 { (bb.y1 - bb.y0) as f32 } else { spec.style.line_px() * s };
                         let glide_x = gliding.then(|| pixel_snap::text_glide(r[0]));
                         self.paint.extra_carets_scratch.push(caret_pixel_rect(

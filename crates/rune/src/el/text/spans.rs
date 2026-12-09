@@ -51,7 +51,7 @@ impl El {
                 inp.edit.set_concealed(ranges);
                 inp.concealed_override = Some(inp.edit.concealed().to_vec());
                 if let Some(t) = &mut self.text {
-                    t.replace_content(inp.edit.display().0);
+                    t.sync_input_content(&inp.edit);
                 }
                 self.sync_input_pills();
                 self.sync_input_rich();
@@ -90,7 +90,7 @@ impl El {
                 inp.edit.set_replacements(list);
                 inp.replacements_override = Some(inp.edit.replacements().to_vec());
                 if let Some(t) = &mut self.text {
-                    t.replace_content(inp.edit.display().0);
+                    t.sync_input_content(&inp.edit);
                 }
                 self.sync_input_pills();
                 self.sync_input_rich();
@@ -146,7 +146,7 @@ impl El {
                 inp.edit.set_replacements(list);
                 inp.replacements_override = Some(inp.edit.replacements().to_vec());
                 if let Some(t) = &mut self.text {
-                    t.replace_content(inp.edit.display().0);
+                    t.sync_input_content(&inp.edit);
                 }
                 self.sync_input_pills();
                 self.sync_input_rich();

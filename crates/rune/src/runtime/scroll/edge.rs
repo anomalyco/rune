@@ -56,11 +56,31 @@ impl requests::ScrollTables {
 }
 
 impl RuntimeCore {
+    /// Whether node `i`'s soft-clip fade ramps apply on this frame: always unless
+    /// `VisualCold::clip_fade_while_moving` gates them on a descendant in `i`'s subtree animating
+    /// `prop::OFFSET` or `prop::PRESENCE`.
+    pub(in crate::runtime) fn clip_fade_active(&self, i: usize) -> bool {
+        if !self.tree.nodes[i].vis.cold.get().is_some_and(|vc| vc.clip_fade_while_moving) {
+            return true;
+        }
+        let store = self.scene.store();
+        if store.active_len() == 0 {
+            return false;
+        }
+        (i + 1..self.tree.nodes.len())
+            .take_while(|&j| self.tree.nodes[j].parent.is_some_and(|p| p >= i))
+            .any(|j| {
+                let id = self.tree.nodes[j].id;
+                store.is_animating(id, prop::OFFSET) || store.is_animating(id, prop::PRESENCE)
+            })
+    }
+
     /// Node `i`'s own soft-clip widths `f` (points) as a device-pixel fade and the rect its ramps
     /// start from. With `scroll_edge_fade`, top and bottom follow the content hidden under them:
     /// the ramp starts outside `r` so the edge itself only partly fades. `bottom` is the
     /// presented bottom edge (see `stuck_offset`).
     pub(in crate::runtime) fn scroll_edge_fade(&self, i: usize, f: [f32; 4], r: [f32; 4], k: f32, bottom: f32) -> ([f32; 4], [f32; 4]) {
+        let f = if self.clip_fade_active(i) { f } else { [0.0; 4] };
         let n = &self.tree.nodes[i];
         let stuck = if n.scroll_edges.fade > 0.0 && n.scroll.is_some() { self.stuck_offset(i, bottom) } else { None };
         self.scroll.edge_fade(n, f, r, k, stuck)

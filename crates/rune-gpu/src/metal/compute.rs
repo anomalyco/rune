@@ -49,8 +49,23 @@ pub(super) fn create(shared: &Arc<Shared>, desc: &wgpu::ComputePipelineDescripto
     let label = desc.label.unwrap_or("compute pipeline");
     // A layout derived from the shaders can fail like the pipeline: both go to the error scope.
     let layout = match desc.layout {
-        Some(layout) => Ok(layout.as_custom::<PipelineLayout>().expect("a Metal pipeline layout").raw.clone()),
-        None => derive::layout(&[Use { module: desc.module, entry: desc.entry_point, kind: naga::ShaderStage::Compute }]),
+        Some(layout) => match layout.as_custom::<PipelineLayout>() {
+            Some(pl) if pl.raw.invalid => {
+                return ComputePipeline {
+                    shared: shared.clone(),
+                    raw: Arc::new(ComputeRaw {
+                        state: None,
+                        layout: PipelineLayout::empty(),
+                        sized: Vec::new(),
+                        workgroup_memory: Box::default(),
+                        workgroup: MTLSize { width: 1, height: 1, depth: 1 },
+                    }),
+                };
+            }
+            Some(pl) => Ok(pl.raw.clone()),
+            None => Err("pipeline layout does not belong to Rune's Metal backend".into()),
+        },
+        None => derive::layout(&[Use { module: desc.module, entry: desc.entry_point, kind: naga::ShaderStage::Compute }], shared.device_features),
     };
     let layout_err = layout.is_err();
     let stage = Stage { module: desc.module, entry: desc.entry_point, constants: desc.compilation_options.constants,
@@ -290,12 +305,32 @@ impl ComputePassInterface for MetalComputePass {
     }
     fn dispatch_workgroups_indirect(&mut self, indirect_buffer: &DispatchBuffer, indirect_offset: wgpu::BufferAddress) {
         if self.raw.is_none() { return }
-        let buffer = indirect_buffer.as_custom::<MetalBuffer>().expect("a Metal buffer");
+        let shared = self.rec.lock().shared_arc();
+        if !shared.supports_indirect {
+            shared.report(
+                wgpu::ErrorFilter::Validation,
+                "dispatch_workgroups_indirect: Metal device does not support indirect dispatch execution".into(),
+            );
+            return;
+        }
+        let Some(buffer) = indirect_buffer.as_custom::<MetalBuffer>() else {
+            shared.report(
+                wgpu::ErrorFilter::Validation,
+                "dispatch_workgroups_indirect: buffer does not belong to Rune's Metal backend".into(),
+            );
+            return;
+        };
+        if buffer.shared.device_id() != shared.device_id() {
+            shared.report(
+                wgpu::ErrorFilter::Validation,
+                "dispatch_workgroups_indirect: indirect buffer belongs to a different device".into(),
+            );
+            return;
+        }
         let Some(raw) = buffer.raw() else { return };
         let offset = match crate::indirect::validate_dispatch(buffer.usage, indirect_offset, raw.size) {
             Ok(offset) => offset,
             Err(error) => {
-                let shared = self.rec.lock().shared_arc();
                 shared.report(wgpu::ErrorFilter::Validation, error);
                 return;
             }

@@ -2,12 +2,16 @@ use std::mem::{align_of, offset_of, size_of};
 
 use wgpu::BufferUsages;
 
-use super::{DISPATCH_ARGS_SIZE, DISPATCH_OFFSET_ALIGNMENT, validate_dispatch};
+use super::{
+    DISPATCH_ARGS_SIZE, DISPATCH_OFFSET_ALIGNMENT, DRAW_ARGS_SIZE, DRAW_INDEXED_ARGS_SIZE,
+    INDIRECT_OFFSET_ALIGNMENT, IndirectDrawKind, validate_dispatch, validate_draw,
+};
 
 #[test]
 fn dispatch_indirect_args_matches_metal_layout() {
     type Args = wgpu::wgt::DispatchIndirectArgs;
     assert_eq!(DISPATCH_OFFSET_ALIGNMENT, 4);
+    assert_eq!(INDIRECT_OFFSET_ALIGNMENT, 4);
     assert_eq!(DISPATCH_ARGS_SIZE, 12);
     assert_eq!(size_of::<Args>(), 12);
     assert_eq!(align_of::<Args>(), 4);
@@ -17,20 +21,95 @@ fn dispatch_indirect_args_matches_metal_layout() {
 }
 
 #[test]
+fn draw_indirect_args_match_metal_layouts() {
+    type Draw = wgpu::wgt::DrawIndirectArgs;
+    assert_eq!(DRAW_ARGS_SIZE, 16);
+    assert_eq!(IndirectDrawKind::Draw.stride(), 16);
+    assert_eq!(size_of::<Draw>(), 16);
+    assert_eq!(align_of::<Draw>(), 4);
+    assert_eq!(offset_of!(Draw, vertex_count), 0);
+    assert_eq!(offset_of!(Draw, instance_count), 4);
+    assert_eq!(offset_of!(Draw, first_vertex), 8);
+    assert_eq!(offset_of!(Draw, first_instance), 12);
+
+    type DrawIndexed = wgpu::wgt::DrawIndexedIndirectArgs;
+    assert_eq!(DRAW_INDEXED_ARGS_SIZE, 20);
+    assert_eq!(IndirectDrawKind::DrawIndexed.stride(), 20);
+    assert_eq!(size_of::<DrawIndexed>(), 20);
+    assert_eq!(align_of::<DrawIndexed>(), 4);
+    assert_eq!(offset_of!(DrawIndexed, index_count), 0);
+    assert_eq!(offset_of!(DrawIndexed, instance_count), 4);
+    assert_eq!(offset_of!(DrawIndexed, first_index), 8);
+    assert_eq!(offset_of!(DrawIndexed, base_vertex), 12);
+    assert_eq!(offset_of!(DrawIndexed, first_instance), 16);
+}
+
+#[test]
 fn valid_offsets_and_combined_usages_succeed() {
     assert_eq!(validate_dispatch(BufferUsages::INDIRECT, 0, 12), Ok(0));
     assert_eq!(
-        validate_dispatch(BufferUsages::INDIRECT | BufferUsages::STORAGE | BufferUsages::COPY_DST, 16, 28),
+        validate_dispatch(
+            BufferUsages::INDIRECT | BufferUsages::STORAGE | BufferUsages::COPY_DST,
+            16,
+            28,
+        ),
         Ok(16)
     );
     assert_eq!(validate_dispatch(BufferUsages::INDIRECT | BufferUsages::COPY_DST, 4, 16), Ok(4));
     assert_eq!(validate_dispatch(BufferUsages::INDIRECT, 256, 512), Ok(256));
+
+    let combined = BufferUsages::INDIRECT | BufferUsages::STORAGE | BufferUsages::COPY_DST;
+    assert_eq!(validate_draw("draw_indirect", IndirectDrawKind::Draw, combined, 0, 1, 16), Ok(0));
+    assert_eq!(validate_draw("draw_indirect", IndirectDrawKind::Draw, combined, 4, 1, 20), Ok(4));
+    assert_eq!(
+        validate_draw("draw_indexed_indirect", IndirectDrawKind::DrawIndexed, combined, 0, 1, 20),
+        Ok(0)
+    );
+    assert_eq!(
+        validate_draw("draw_indexed_indirect", IndirectDrawKind::DrawIndexed, combined, 12, 1, 32),
+        Ok(12)
+    );
+    assert_eq!(
+        validate_draw("multi_draw_indirect", IndirectDrawKind::Draw, combined, 8, 3, 56),
+        Ok(8)
+    );
+    assert_eq!(
+        validate_draw(
+            "multi_draw_indexed_indirect",
+            IndirectDrawKind::DrawIndexed,
+            combined,
+            4,
+            4,
+            84,
+        ),
+        Ok(4)
+    );
+    // Zero-count multi-draws are valid when offset <= buffer_size.
+    assert_eq!(
+        validate_draw("multi_draw_indirect", IndirectDrawKind::Draw, combined, 0, 0, 0),
+        Ok(0)
+    );
+    assert_eq!(
+        validate_draw("multi_draw_indirect", IndirectDrawKind::Draw, combined, 16, 0, 16),
+        Ok(16)
+    );
 }
 
 #[test]
 fn missing_indirect_usage_is_rejected() {
     let err = validate_dispatch(BufferUsages::STORAGE | BufferUsages::COPY_DST, 0, 64).unwrap_err();
     assert!(err.contains("INDIRECT"), "unexpected error: {err}");
+
+    for (name, kind, count) in [
+        ("draw_indirect", IndirectDrawKind::Draw, 1),
+        ("draw_indexed_indirect", IndirectDrawKind::DrawIndexed, 1),
+        ("multi_draw_indirect", IndirectDrawKind::Draw, 0),
+        ("multi_draw_indexed_indirect", IndirectDrawKind::DrawIndexed, 2),
+    ] {
+        let err = validate_draw(name, kind, BufferUsages::VERTEX | BufferUsages::INDEX, 0, count, 64)
+            .unwrap_err();
+        assert!(err.contains(name) && err.contains("INDIRECT"), "unexpected error: {err}");
+    }
 }
 
 #[test]
@@ -38,6 +117,32 @@ fn misaligned_offsets_are_rejected() {
     for offset in [1u64, 2, 3, 5, 6, 7, 13, 14, 15] {
         let err = validate_dispatch(BufferUsages::INDIRECT, offset, 64).unwrap_err();
         assert!(err.contains("multiple of 4"), "offset {offset} error: {err}");
+
+        let err = validate_draw("draw_indirect", IndirectDrawKind::Draw, BufferUsages::INDIRECT, offset, 1, 64)
+            .unwrap_err();
+        assert!(err.contains("multiple of 4"), "draw offset {offset} error: {err}");
+
+        let err = validate_draw(
+            "draw_indexed_indirect",
+            IndirectDrawKind::DrawIndexed,
+            BufferUsages::INDIRECT,
+            offset,
+            1,
+            64,
+        )
+        .unwrap_err();
+        assert!(err.contains("multiple of 4"), "indexed offset {offset} error: {err}");
+
+        let err = validate_draw(
+            "multi_draw_indirect",
+            IndirectDrawKind::Draw,
+            BufferUsages::INDIRECT,
+            offset,
+            0,
+            64,
+        )
+        .unwrap_err();
+        assert!(err.contains("multiple of 4"), "zero-count offset {offset} error: {err}");
     }
 }
 
@@ -56,4 +161,58 @@ fn out_of_bounds_and_overflow_ranges_are_rejected() {
     assert_eq!(aligned_max % 4, 0);
     let err = validate_dispatch(BufferUsages::INDIRECT, aligned_max, u64::MAX).unwrap_err();
     assert!(err.contains("overflows"), "overflow error: {err}");
+
+    // Single draw and indexed draw boundary sizes.
+    assert!(validate_draw("draw_indirect", IndirectDrawKind::Draw, BufferUsages::INDIRECT, 0, 1, 15).is_err());
+    assert!(validate_draw("draw_indirect", IndirectDrawKind::Draw, BufferUsages::INDIRECT, 4, 1, 16).is_err());
+    assert!(
+        validate_draw("draw_indexed_indirect", IndirectDrawKind::DrawIndexed, BufferUsages::INDIRECT, 0, 1, 19)
+            .is_err()
+    );
+    assert!(
+        validate_draw("draw_indexed_indirect", IndirectDrawKind::DrawIndexed, BufferUsages::INDIRECT, 4, 1, 20)
+            .is_err()
+    );
+
+    // Multi-draw overrun on the last record.
+    let err = validate_draw("multi_draw_indirect", IndirectDrawKind::Draw, BufferUsages::INDIRECT, 16, 3, 60)
+        .unwrap_err();
+    assert!(err.contains("exceeds buffer size"), "multi draw overrun: {err}");
+    let err = validate_draw(
+        "multi_draw_indexed_indirect",
+        IndirectDrawKind::DrawIndexed,
+        BufferUsages::INDIRECT,
+        0,
+        3,
+        56,
+    )
+    .unwrap_err();
+    assert!(err.contains("exceeds buffer size"), "multi indexed overrun: {err}");
+
+    // Zero-count multi-draw still rejects offset > buffer_size.
+    let err = validate_draw("multi_draw_indirect", IndirectDrawKind::Draw, BufferUsages::INDIRECT, 20, 0, 16)
+        .unwrap_err();
+    assert!(err.contains("exceeds buffer size"), "zero-count oob: {err}");
+
+    // Overflow on offset + count * stride.
+    let err = validate_draw(
+        "multi_draw_indirect",
+        IndirectDrawKind::Draw,
+        BufferUsages::INDIRECT,
+        aligned_max,
+        1,
+        u64::MAX,
+    )
+    .unwrap_err();
+    assert!(err.contains("overflows"), "draw overflow: {err}");
+    let err = validate_draw(
+        "multi_draw_indexed_indirect",
+        IndirectDrawKind::DrawIndexed,
+        BufferUsages::INDIRECT,
+        u64::MAX - 15,
+        1,
+        u64::MAX,
+    )
+    .unwrap_err();
+    assert!(err.contains("overflows"), "indexed overflow: {err}");
 }

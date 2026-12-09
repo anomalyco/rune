@@ -105,12 +105,24 @@ pub(in crate::runtime) enum CommitKind {
     Relayout,
     /// Only virtual windows moved: keep mounted subtrees and build the rows that enter.
     Remount,
+    /// Only fixed-footprint `RetainedRegion` subtrees were invalidated: splice them without calling `view`.
+    Retained,
 }
 
 impl RuntimeCore {
     /// Which way this commit measures, together with the blocking virtual list (if a scroll-only
     /// commit fell back to `Rebuild` because a wanted list was ineligible for remounting).
     fn commit_kind_with_blocker(&self, tx: &Tx) -> (CommitKind, Option<(String, commit::remount::eligibility::RemountBlocker)>) {
+        if self.commit.retained.has_pending_live() {
+            if self.commit.state_unchanged
+                && !self.commit.relayout
+                && self.commit.watch.cause & CommitWhy::VIRTUAL == 0
+                && self.retained_global_blocker(tx).is_none()
+            {
+                return (CommitKind::Retained, None);
+            }
+            return (CommitKind::Rebuild, None);
+        }
         let unchanged = self.commit.state_unchanged && !tx.commit.lands() && !self.commit.reuse.read_moved
             && self.commit.reuse.scale == self.env.scale
             && !(self.commit.reuse.window_size_read && self.commit.reuse.window_size != self.cx_window_size())
@@ -195,6 +207,50 @@ impl RuntimeCore {
                     self.measure(app, tx)
                 }
             };
+        }
+        if kind == CommitKind::Retained {
+            let _blend = crate::theme::scope(self.paint.srgb_blend());
+            let _bars = crate::platform::scroll_bars::scope(self.host.scroll_bars.state, self.host.scroll_bars.runtime_id);
+            let _companion = self.host.companion.scope(self.commit.commits.saturating_add(1));
+            let reads = self.commit.layout_seen.reads.clone();
+            let caret_read = self.edit.caret_watch;
+            let window_size_read = self.commit.reuse.window_size_read;
+            let edr_headroom_read = self.host.edr_headroom_read;
+            let selection = self.selection_by_path();
+            let (mut m, text) = self.measurement(app, true);
+            m.layout_reads = reads;
+            m.caret_read = caret_read;
+            m.window_size_read = window_size_read;
+            m.edr_headroom_read = edr_headroom_read;
+            return match m.splice_retained(text, tx) {
+                commit::retained::SpliceOutcome::Measured(measured) => Measured { selection, ..measured },
+                commit::retained::SpliceOutcome::Fallback => {
+                    self.commit.set_state_unchanged(false);
+                    self.refresh_layout_seen();
+                    self.measure(app, tx)
+                }
+            };
+        }
+        if self.commit.retained.has_pending_live() {
+            if self.commit.watch.cause & CommitWhy::RETAINED != 0 {
+                let env_changed = self.commit.relayout
+                    || !self.commit.retained.env_matches(self.retained_env_stamp())
+                    || self.commit.reuse.scale != self.env.scale
+                    || self.commit.reuse.srgb != Some(self.paint.srgb_blend())
+                    || self.a11y_view_changed();
+                if env_changed {
+                    self.commit.retained.note_fallback(crate::memo::retained::RetainedFallbackReason::EnvironmentChanged);
+                } else if self.commit.state_unchanged {
+                    let reason = if self.commit.watch.cause & CommitWhy::VIRTUAL != 0 {
+                        crate::memo::retained::RetainedFallbackReason::LayoutBoundsChanged
+                    } else {
+                        self.retained_global_blocker(tx)
+                            .unwrap_or(crate::memo::retained::RetainedFallbackReason::GlobalBlocked)
+                    };
+                    self.commit.retained.note_fallback(reason);
+                }
+            }
+            self.commit.set_state_unchanged(false);
         }
         // A full view rebuild resets any stalled virtual_items fill so fresh app state can fill.
         self.commit.virtual_items.reset_fill();
@@ -309,6 +365,9 @@ impl Measurement<'_> {
             taken_paths: Vec::new(),
             selection: Vec::new(),
             above_fit_styles,
+            retained_rebuilt: 0,
+            #[cfg(debug_assertions)]
+            retained_snapshots: Vec::new(),
         })
     }
 
@@ -526,7 +585,7 @@ impl Measurement<'_> {
 
 /// Whether every picture sizing a side from its pixels still has the ratio its Taffy style or
 /// measure key was built with, so a viewport resize can relayout without flattening again.
-fn pixel_aspects_unchanged(tree: &types::TreeState) -> bool {
+pub(super) fn pixel_aspects_unchanged(tree: &types::TreeState) -> bool {
     if !tree.aspect_snap.is_empty() {
         return false;
     }
@@ -652,7 +711,7 @@ fn lay_out_text_inner(text: &mut TextSystem, n: &mut Node, w: f32, scale: f32, l
         let mut layout = text.layout_for_spec(&spec.as_text_input(scale, false), scale, col_w_px, line_alignment(spec));
         let mut elided = None;
         let col_w_unslacked = crate::text::ColumnLayout::column_width_for(Some(w * scale), cols, scale).unwrap_or(0.0);
-        if let Some((cut, e)) = clamped(text, spec, scale, col_w_unslacked, &layout) {
+        if let Some((cut, e)) = clamped(text, spec, spec.content_str(), scale, col_w_unslacked, &layout) {
             (layout, elided) = (cut, Some(e));
         }
         let col_h = (cols.column_policy() == crate::text::ColumnPolicy::Sequential && n.local.h > 0.0)
@@ -670,7 +729,7 @@ fn lay_out_text_inner(text: &mut TextSystem, n: &mut Node, w: f32, scale: f32, l
         return;
     }
     if !live && text.has_measurer() {
-        let input = spec.as_text_input(scale, is_input);
+        let input = spec.as_text_input_with(n.input.as_deref(), scale);
         let tw = if spec.wrap { crate::text::TextWidth::AtMost(w.max(0.0)) } else { crate::text::TextWidth::MaxContent };
         let pw = super::text_layout::plain_wrap(spec);
         if let Some(custom) = text.try_layout_custom(&input, tw, pw, line_alignment(spec), spec.exact_lines, scale) {
@@ -685,7 +744,7 @@ fn lay_out_text_inner(text: &mut TextSystem, n: &mut Node, w: f32, scale: f32, l
     let mut layout = if live {
         text.layout_live_spec(&spec.as_text_input(scale, false), scale, wrap, line_alignment(spec))
     } else {
-        match text.layout_text(&spec.as_text_input(scale, is_input), is_input, scale, wrap, line_alignment(spec), n.text_layout.as_ref()) {
+        match text.layout_text(&spec.as_text_input_with(n.input.as_deref(), scale), is_input, scale, wrap, line_alignment(spec), n.text_layout.as_ref()) {
             TextLayout::Single(l) => l,
             TextLayout::Columns(c) => {
                 n.text_layout = Some(TextLayout::Columns(c));
@@ -710,11 +769,12 @@ fn lay_out_text_inner(text: &mut TextSystem, n: &mut Node, w: f32, scale: f32, l
     };
     let mut elided = None;
     let trunc_w = layout.get(0).map_or(layout.full_width(), |l| l.metrics().indent + l.metrics().advance);
+    let content = spec.display_str(n.input.as_deref());
     if spec.truncate && trunc_w > w * scale + 0.5 {
-        if let Some((cut, e)) = truncated(text, spec, scale, w * scale) {
+        if let Some((cut, e)) = truncated(text, spec, content, scale, w * scale) {
             (layout, elided) = (cut, Some(e));
         }
-    } else if let Some((cut, e)) = clamped(text, spec, scale, w * scale, &layout) {
+    } else if let Some((cut, e)) = clamped(text, spec, content, scale, w * scale, &layout) {
         (layout, elided) = (cut, Some(e));
     }
     n.text_layout = Some(TextLayout::Single(layout));

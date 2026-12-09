@@ -98,7 +98,7 @@ export async function writeClipboard(text, html, png) {
                 const forms = {};
                 if (text) forms['text/plain'] = new Blob([text], { type: 'text/plain' });
                 if (hasHtml) forms['text/html'] = new Blob([html], { type: 'text/html' });
-                if (hasPng) forms['image/png'] = new Blob([png], { type: 'image/png' });
+                if (hasPng) forms['image/png'] = new Blob([png.slice()], { type: 'image/png' });
                 await clipboard.write([new ClipboardItem(forms)]);
                 return;
             } catch (err) {
@@ -563,7 +563,9 @@ export function assignLink(href) {
 }
 
 export function objectUrl(bytes, type) {
-    return URL.createObjectURL(new Blob([bytes], { type }));
+    // `bytes` may be a view over shared wasm memory (threaded builds), which
+    // `Blob` rejects; copy into an unshared buffer first, matching `printPdf`.
+    return URL.createObjectURL(new Blob([bytes.slice()], { type }));
 }
 
 export function revokeUrl(url) {
@@ -640,7 +642,13 @@ export function viewport(canvas, callback, embedded) {
             visual,
         };
     };
-    const update = () => callback(JSON.stringify({ kind: 'viewport', ...readViewport() }));
+    let disposed = false;
+    const update = () => {
+        if (disposed) return;
+        checkDpr();
+        if (disposed) return;
+        callback(JSON.stringify({ kind: 'viewport', ...readViewport() }));
+    };
     const motion = matchMedia('(prefers-reduced-motion: reduce)');
     const reduced = () => callback(JSON.stringify({ kind: 'motion', reduced: motion.matches }));
     const transparency = matchMedia('(prefers-reduced-transparency: reduce)');
@@ -691,24 +699,50 @@ export function viewport(canvas, callback, embedded) {
     };
     const focus = () => callback(JSON.stringify({ kind: 'focus', focused: document.hasFocus() }));
     const languageChange = () => callback(JSON.stringify({ kind: 'languages', languages: preferredLanguages() }));
-    const visibility = () => callback(JSON.stringify({ kind: 'visibility', visible: !document.hidden, focused: document.hasFocus() }));
+    const visibility = () => {
+        if (disposed) return;
+        if (!document.hidden) checkDpr();
+        if (disposed) return;
+        callback(JSON.stringify({ kind: 'visibility', visible: !document.hidden, focused: document.hasFocus() }));
+    };
+    const readDpr = () => {
+        const dpr = window.devicePixelRatio;
+        return typeof dpr === 'number' && Number.isFinite(dpr) && dpr > 0 ? dpr : 1;
+    };
     let dprMedia = null;
-    const watchDpr = () => {
+    let lastDpr = readDpr();
+    const watchDpr = (dpr = readDpr()) => {
         dprMedia?.removeEventListener('change', onDpr);
-        const dpr = window.devicePixelRatio || 1;
+        dprMedia = null;
+        if (disposed) return;
         let media = matchMedia(`(resolution: ${dpr}dppx)`);
         if (!media.matches) {
             const webkit = matchMedia(`(-webkit-device-pixel-ratio: ${dpr})`);
             if (webkit.matches) media = webkit;
         }
         dprMedia = media;
-        dprMedia.addEventListener('change', onDpr);
+        dprMedia.addEventListener('change', onDpr, { once: true });
     };
+    const emitDpr = (dpr) => {
+        if (disposed || dpr === lastDpr) return;
+        lastDpr = dpr;
+        watchDpr(dpr);
+        callback(JSON.stringify({ kind: 'dpr', scale: dpr }));
+    };
+    // Browser zoom, synthetic DPR overrides, and fractional DPR changes can shift
+    // `devicePixelRatio` alongside `resize`, `visualViewport`, `device-pixel-content-box`, or
+    // foreground `visibilitychange` without firing `matchMedia`.
+    const checkDpr = () => emitDpr(readDpr());
     function onDpr() {
-        watchDpr();
-        callback(JSON.stringify({ kind: 'dpr', scale: window.devicePixelRatio || 1 }));
+        if (disposed) return;
+        const dpr = readDpr();
+        if (dpr === lastDpr) {
+            watchDpr(dpr);
+            return;
+        }
+        emitDpr(dpr);
     }
-    watchDpr();
+    watchDpr(lastDpr);
     window.visualViewport?.addEventListener('resize', update);
     window.visualViewport?.addEventListener('scroll', update);
     window.addEventListener('resize', update);
@@ -719,6 +753,16 @@ export function viewport(canvas, callback, embedded) {
     insets.observe(probe, { box: 'border-box' });
     const textScaleObserver = new ResizeObserver(textScale);
     textScaleObserver.observe(textScaleProbe, { box: 'border-box' });
+    let dprObserver = null;
+    if (canvas) {
+        try {
+            dprObserver = new ResizeObserver(checkDpr);
+            dprObserver.observe(canvas, { box: 'device-pixel-content-box' });
+        } catch {
+            dprObserver?.disconnect();
+            dprObserver = null;
+        }
+    }
     motion.addEventListener('change', reduced);
     transparency.addEventListener('change', reducedTransparency);
     hoverNone.addEventListener('change', pointer);
@@ -729,7 +773,6 @@ export function viewport(canvas, callback, embedded) {
     window.addEventListener('blur', focus);
     window.addEventListener('languagechange', languageChange);
     document.addEventListener('visibilitychange', visibility);
-    let disposed = false;
     // Mount is called while Rust is installing the shell; enter it once after installation with a
     // single snapshot instead of six separate callbacks.
     queueMicrotask(() => {
@@ -748,10 +791,14 @@ export function viewport(canvas, callback, embedded) {
             focused: document.hasFocus(),
             visible: !document.hidden,
         }));
+        checkDpr();
     });
     return () => {
         disposed = true;
         dprMedia?.removeEventListener('change', onDpr);
+        dprMedia = null;
+        dprObserver?.disconnect();
+        dprObserver = null;
         window.visualViewport?.removeEventListener('resize', update);
         window.visualViewport?.removeEventListener('scroll', update);
         window.removeEventListener('resize', update);

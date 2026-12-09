@@ -231,7 +231,7 @@ impl RuntimeCore {
         css::paint(&n.vis, (x1 - x0, y1 - y0), self.host.system_reduced_transparency, &mut decls);
         if let Some(spec) = n.text.as_deref().filter(|t| !t.redacted && !n.is_secure()) {
             css::text(spec, &mut decls);
-            inner = css::text_html(spec);
+            inner = css::text_html(spec, n.input.as_deref());
         } else if let Some(shape) = n.vis.resolve_shape([x1 - x0, y1 - y0], self.env.scale, crate::el::PassiveShapeMode::Peek) {
             inner = css::svg(&shape, (x1 - x0, y1 - y0));
         }

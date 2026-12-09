@@ -16,7 +16,7 @@ use crate::window::spec::{TransientOutcome, is_valid_wayland_handle};
 pub(crate) mod wire;
 
 #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
-pub(crate) use wire::{TransientGuard, attach, shutdown};
+pub(crate) use wire::{TransientGuard, attach, mark_display_dead, shutdown};
 
 /// Result of the bounded `wl_display.sync` roundtrip after `import_toplevel` + `set_parent_of`.
 #[cfg_attr(not(any(test, all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))), allow(dead_code))]

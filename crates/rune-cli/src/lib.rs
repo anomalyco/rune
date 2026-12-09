@@ -4,6 +4,9 @@
 //! signal helpers in `dev::proc` and the Linux `dlopen` probe in `doctor` opt in locally.
 
 pub mod args;
+pub mod capture;
+#[cfg(test)]
+mod capture_tests;
 pub mod config;
 pub mod dev;
 pub mod doctor;
@@ -11,9 +14,11 @@ pub mod dx;
 pub mod git_rev;
 pub mod glob;
 pub mod guard;
+pub mod inspect_mcp;
 pub mod new;
 pub mod pins;
 pub mod preview;
+pub mod replay;
 pub mod watch;
 
 use std::fmt;
@@ -108,5 +113,8 @@ pub fn run(argv: &[String]) -> Result<(), CliError> {
         args::Command::Check(opts) => pins::run_check(&opts),
         args::Command::Doctor(opts) => doctor::run(&opts),
         args::Command::Preview(opts) => preview::run(&opts),
+        args::Command::Capture(cmd) => capture::run(&cmd),
+        args::Command::Replay(opts) => replay::run(&opts),
+        args::Command::Inspect(args::InspectCommand::Mcp(opts)) => inspect_mcp::run(&opts),
     }
 }

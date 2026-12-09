@@ -107,6 +107,7 @@ impl RuntimeCore {
         let (mut next_id, mut scrolls, mut virtuals) = (0u64, HashMap::default(), HashMap::default());
         let mut recent_virtuals = parked_virtuals::RecentVirtuals::default();
         let mut virtual_items = virtual_items::VirtualItemsState::default();
+        let mut retained = crate::memo::retained::RetainedRegistry::default();
         let scroll_requests = scroll::requests::Requests::default();
         let mut resize_proportions = measure::ResizeProportions::default();
         let mut touch_scroll = None;
@@ -152,10 +153,12 @@ impl RuntimeCore {
             virtuals: &mut virtuals,
             recent_virtuals: &mut recent_virtuals,
             virtual_items: &mut virtual_items,
+            retained: &mut retained,
             virtual_culled: &mut virtual_culled,
             virtual_inputs: &mut virtual_inputs,
             stats: &mut stats,
             key_warnings: &mut key_warnings,
+            portal_warnings: None,
             focused: None,
             state_unchanged: false,
             pass: measure::Pass::First,

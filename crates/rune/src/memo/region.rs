@@ -96,10 +96,10 @@ pub fn region_warnings() -> Vec<String> {
 /// One line per element of `el`'s subtree, in order: its place, role, style, visuals and text,
 /// without its handlers. What a region's debug check compares.
 #[cfg(debug_assertions)]
-fn print_el(el: &El, parent: &str, out: &mut Vec<String>) {
+pub(crate) fn print_el(el: &El, parent: &str, out: &mut Vec<String>) {
     let path = format!("{parent}/{}", el.key.as_deref().unwrap_or("#"));
     let text = el.text.as_ref().map(|t| {
-        let content = if t.redacted { "[redacted]" } else { t.content.as_str() };
+        let content = if t.redacted { "[redacted]" } else { t.display_str(el.cold.get().and_then(|c| c.input.as_deref())) };
         format!("{content:?} {:?} {}/{} {} spans", t.color, t.style.size, t.style.weight, t.spans.len())
     });
     out.push(format!("{path} {} {:?} {:?} {:?}", el.role_name(), el.style, el.vis, text));
@@ -109,14 +109,14 @@ fn print_el(el: &El, parent: &str, out: &mut Vec<String>) {
 }
 
 #[cfg(debug_assertions)]
-struct Verification {
+pub(crate) struct Verification {
     previous: Option<bool>,
     _paused: crate::tracked::Paused,
 }
 
 #[cfg(debug_assertions)]
 impl Verification {
-    fn enter() -> Self {
+    pub(crate) fn enter() -> Self {
         let previous = super::SCOPES.with_borrow_mut(|scopes| {
             scopes.last_mut().map(|s| std::mem::replace(&mut s.verifying, true))
         });

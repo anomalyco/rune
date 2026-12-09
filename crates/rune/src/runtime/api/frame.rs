@@ -108,6 +108,28 @@ impl<S: 'static> Runtime<S> {
     #[inline(always)]
     pub(crate) fn layer_masks(&self) -> &[crate::render::LayerMaskDraw] { self.core().layer_masks() }
 
+    /// Snapshot of per-window [`RetainedRegion`](crate::RetainedRegion) splice, fallback, and
+    /// live-subscription counters.
+    #[inline(always)]
+    pub fn retained_stats(&self) -> crate::memo::retained::RetainedStats {
+        self.core().commit.retained.snapshot_stats()
+    }
+
+    #[cfg(test)]
+    #[inline(always)]
+    pub(crate) fn last_retained_splice_order(&self) -> &[u64] {
+        &self.core().commit.retained.last_splice_order
+    }
+
+    /// Opt-in debug staleness check across all mounted [`RetainedRegion`](crate::RetainedRegion)s.
+    ///
+    /// Re-runs each mounted region's builder under paused tracked reads without committing or
+    /// incrementing `stats.commits` / `stats.rebuilds`, returning one warning per region whose
+    /// freshly built subtree differs from its last committed snapshot. Always empty in release.
+    pub fn verify_retained_regions(&mut self) -> Vec<String> {
+        self.with_scoped_driver(|core, app| core.verify_retained_regions(app))
+    }
+
     /// Marks app state changed outside a handler (the next frame re-runs the view).
     #[inline(always)]
     pub fn invalidate(&mut self) {

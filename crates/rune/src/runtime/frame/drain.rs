@@ -154,17 +154,29 @@ impl RuntimeCore {
                     self.latch_popup_menu_resolution(app, picked, tx);
                 }
                 self.latch_drop_finishes(tx);
+                for token in tx.take_cold(|cold| &mut cold.retained_invalidations) {
+                    if token.invalidate() && !self.commit.retained.owns_token(&token) {
+                        self.commit.dirty = true;
+                    }
+                }
             }
+            let retained_routed = routed && self.commit.retained.prune_and_has_live();
             // Both callbacks see ordinary &mut S. Observe the poll's tree now, without drawing it
             // or advancing time. A key already needed this same routing boundary.
             let split = self.motion.motion_needs_cause() && *why & CommitWhy::POLL != 0 && (input || routed);
-            if split || (*ran || self.commit.dirty || !tx.reveals_asked().is_empty()) && routed {
+            if split || (*ran || self.commit.dirty || retained_routed || !tx.reveals_asked().is_empty()) && routed {
                 if split {
                     let deferred = EndOfFrameRequests::take_from(tx);
                     self.latch_requests(app, tx);
                     deferred.restore_into(tx);
                 }
-                if *ran || self.commit.dirty {
+                if *ran || self.commit.dirty || retained_routed {
+                    if retained_routed && !*ran && !self.commit.dirty && !self.commit.is_settling() && !*ran_layout {
+                        self.commit.set_state_unchanged(self.commit.commits > 0);
+                    }
+                    if retained_routed {
+                        *why |= CommitWhy::RETAINED;
+                    }
                     let tracing = self.tracing();
                     self.motion.capture_flights(&self.tree.nodes, &mut self.paint, &mut self.text, self.env.scale, self.viewport, self.t, tracing, tx);
                     match self.commit.pending_settle() {
@@ -235,7 +247,7 @@ impl RuntimeCore {
                 }
                 *ran |= res.ran;
                 *ran_shared |= res.shared;
-                if res.ran { *why |= if input { CommitWhy::INPUT } else { CommitWhy::DIRTY }; }
+                if res.ran { *why |= if input { CommitWhy::INPUT } else { CommitWhy::DIRTY }; } else if res.retained_only && input { *why |= CommitWhy::INPUT; }
             }
             if self.commit.panic.caught_in_frame() {
                 break;

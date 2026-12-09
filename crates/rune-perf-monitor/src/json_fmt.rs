@@ -350,7 +350,7 @@ fn write_frames(exp: &CaptureExport, out: &mut impl Write) -> io::Result<()> {
     out.write_all(b"]\n  }")
 }
 
-fn write_json_str(out: &mut impl Write, s: &str) -> io::Result<()> {
+pub(crate) fn write_json_str(out: &mut impl Write, s: &str) -> io::Result<()> {
     out.write_all(b"\"")?;
     write_json_escaped_inner(out, s)?;
     out.write_all(b"\"")

@@ -132,10 +132,20 @@ impl ActivityTracker {
             drawn_hz = surf.drawn_delta as f64 / surf.span.as_secs_f64();
         }
 
+        // Measure quietness over the full covered window (`min(total_coverage, 2 s)`) so an
+        // 8-bucket edge where the newest 250 ms bucket just opened (`1.75 s` span) does not turn
+        // a steady 1 Hz refresh (2 draws -> 1.14 Hz) into a false `Active` flip during wakes.
+        let quiet_drawn_hz = if drawn_count > 0 {
+            let quiet_secs = total_coverage.min(WINDOW_DURATION).as_secs_f64().max(1e-6);
+            f64::from(drawn_count) / quiet_secs
+        } else {
+            drawn_hz
+        };
+
         if cfg.unchanged_hz_threshold > 0.0
             && unchanged_count > 0
             && unchanged_hz >= cfg.unchanged_hz_threshold
-            && drawn_hz <= cfg.quiet_drawn_hz
+            && quiet_drawn_hz <= cfg.quiet_drawn_hz
         {
             Activity::PhantomWake { unchanged_hz }
         } else if drawn_hz > 0.0 {

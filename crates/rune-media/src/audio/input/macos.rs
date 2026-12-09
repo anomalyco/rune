@@ -3,6 +3,9 @@
 
 #![allow(unsafe_code)]
 
+use super::super::coreaudio::{
+    AUDIO_BUFFER_LIST_BUFFERS_OFFSET, AudioBufferList, audio_buffer_list_total_channels,
+};
 use super::ring::decode_f32_le_into;
 use super::{AudioInputDevice, AudioInputError, SharedInput};
 use std::ffi::{CStr, c_char, c_void};
@@ -32,19 +35,6 @@ struct AudioObjectPropertyAddress {
     selector: u32,
     scope: u32,
     element: u32,
-}
-
-#[repr(C)]
-struct AudioBuffer {
-    number_channels: u32,
-    data_byte_size: u32,
-    data: *mut c_void,
-}
-
-#[repr(C)]
-struct AudioBufferList {
-    number_buffers: u32,
-    buffers: [AudioBuffer; 1],
 }
 
 #[repr(C)]
@@ -208,34 +198,32 @@ fn read_input_channels(device: u32) -> u16 {
     let mut size = 0u32;
     // SAFETY: Queries byte size of the device's input `AudioBufferList`.
     let status = unsafe { AudioObjectGetPropertyDataSize(device, &address, 0, std::ptr::null(), &mut size) };
-    let header_offset = std::mem::offset_of!(AudioBufferList, buffers);
-    if status != 0 || (size as usize) < header_offset {
+    let alloc_bytes = size as usize;
+    if status != 0 || alloc_bytes < AUDIO_BUFFER_LIST_BUFFERS_OFFSET {
         return 0;
     }
     // 8-byte aligned backing storage for `AudioBufferList`.
-    let mut storage = vec![0u64; (size as usize).div_ceil(size_of::<u64>())];
-    // SAFETY: `storage` is 8-byte aligned and at least `size` bytes long.
+    let mut storage = vec![0u64; alloc_bytes.div_ceil(size_of::<u64>())];
+    let mut out_size = size;
+    // SAFETY: `storage` is 8-byte aligned and holds at least `out_size` writable bytes.
     let status = unsafe {
         AudioObjectGetPropertyData(
             device,
             &address,
             0,
             std::ptr::null(),
-            &mut size,
+            &mut out_size,
             storage.as_mut_ptr().cast::<c_void>(),
         )
     };
-    if status != 0 || (size as usize) < header_offset {
+    let written_bytes = out_size as usize;
+    if status != 0 || written_bytes > alloc_bytes {
         return 0;
     }
-    // SAFETY: `storage` contains a valid `AudioBufferList` of `size` bytes.
+    // SAFETY: `storage` is aligned, zero-initialized, and contains `written_bytes <= alloc_bytes`
+    // bytes populated by CoreAudio.
     unsafe {
-        let list = &*(storage.as_ptr().cast::<AudioBufferList>());
-        let max_buffers = (size as usize - header_offset) / size_of::<AudioBuffer>();
-        let count = (list.number_buffers as usize).min(max_buffers);
-        let buffers = std::slice::from_raw_parts(list.buffers.as_ptr(), count);
-        let total: u32 = buffers.iter().map(|b| b.number_channels).sum();
-        total.min(u32::from(u16::MAX)) as u16
+        audio_buffer_list_total_channels(storage.as_ptr().cast::<AudioBufferList>(), written_bytes)
     }
 }
 

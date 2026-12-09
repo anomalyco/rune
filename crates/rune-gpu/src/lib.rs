@@ -5,12 +5,16 @@
 //! wgpu's unless it chooses `GpuBackend::Metal`. Apps normally reach this crate through `rune`.
 
 pub mod backend;
+#[cfg(any(test, all(target_vendor = "apple", feature = "metal-backend")))]
+mod bundle_check;
 pub mod configure;
 #[cfg(any(target_os = "windows", test))]
 #[doc(hidden)]
 pub mod d3d11_interop;
 pub mod dx12_compiler;
 pub mod experimental;
+#[cfg(any(test, all(target_vendor = "apple", feature = "metal-backend")))]
+mod external_texture;
 pub mod fallback;
 #[cfg(any(test, all(target_vendor = "apple", feature = "metal-backend")))]
 mod features;

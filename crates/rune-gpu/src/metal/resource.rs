@@ -66,6 +66,7 @@ pub(crate) struct TextureRaw {
     pub(super) sample_count: u32,
     pub(super) layers: u32,
     pub(super) mips: u32,
+    pub(super) usage: wgpu::TextureUsages,
     pub(super) drawable: bool,
     /// Allocated with `MTLStorageMode::Shared` (zeroed on CPU, never blit-zeroed).
     shared_storage: bool,
@@ -92,6 +93,11 @@ pub(crate) struct ViewRaw {
     pub(super) raw: Option<Obj<dyn MTLTexture>>,
     pub(super) format: wgpu::TextureFormat,
     pub(super) aspect: wgpu::TextureAspect,
+    pub(super) dimension: wgpu::TextureViewDimension,
+    pub(super) sample_count: u32,
+    pub(super) usage: wgpu::TextureUsages,
+    /// Logical `MetalDevice` identity (`Shared::device_id`), or `None` for `from_raw` / drawable.
+    pub(super) device_id: Option<usize>,
     pub(super) drawable: bool,
     /// Its texture's in-flight usage counter, when the texture uses `MTLStorageMode::Shared`.
     pub(super) uses: Option<Arc<AtomicUsize>>,
@@ -312,10 +318,10 @@ fn texture_extent(raw: &Obj<dyn MTLTexture>, dimension: wgpu::TextureDimension, 
 
 impl TextureRaw {
     /// A drawable's texture, which a surface hands out for one frame.
-    pub(super) fn drawable(raw: Obj<dyn MTLTexture>, format: wgpu::TextureFormat) -> Self {
+    pub(super) fn drawable(raw: Obj<dyn MTLTexture>, format: wgpu::TextureFormat, usage: wgpu::TextureUsages) -> Self {
         let size = texture_extent(&raw, wgpu::TextureDimension::D2, 1);
         TextureRaw { raw: Some(raw), size, format, dimension: wgpu::TextureDimension::D2, raw_type: MTLTextureType::Type2D, sample_count: 1,
-            layers: 1, mips: 1, drawable: true, shared_storage: false, uses: None, lazy_init: None, owner: None, live: None }
+            layers: 1, mips: 1, usage, drawable: true, shared_storage: false, uses: None, lazy_init: None, owner: None, live: None }
     }
 
     pub(super) fn is_valid(&self) -> bool { self.raw.is_some() }
@@ -390,7 +396,7 @@ impl MetalTexture {
         let uses = (is_shared && desc.usage.contains(wgpu::TextureUsages::COPY_DST)).then(|| Arc::new(AtomicUsize::new(0)));
         let lazy_init = lazy_clear_texture(desc, is_shared).then(|| LazyInit::new(desc.mip_level_count, layers));
         let raw = TextureRaw { raw: Some(mtl), size, format: desc.format, dimension: desc.dimension, raw_type, sample_count, layers,
-            mips: desc.mip_level_count, drawable: false, shared_storage: is_shared, uses, lazy_init, owner: None, live: Some(Live::new(&shared.textures)) };
+            mips: desc.mip_level_count, usage: desc.usage, drawable: false, shared_storage: is_shared, uses, lazy_init, owner: None, live: Some(Live::new(&shared.textures)) };
         MetalTexture { raw: Arc::new(raw), shared: Some(shared.clone()) }
     }
 
@@ -401,7 +407,7 @@ impl MetalTexture {
         let raw_type = descriptor_texture_type(desc.dimension, layers, sample_count);
         let raw = TextureRaw {
             raw: None, size: desc.size, format: desc.format, dimension: desc.dimension, raw_type, sample_count, layers,
-            mips: desc.mip_level_count, drawable: false, shared_storage: false, uses: None, lazy_init: None, owner: None, live: None,
+            mips: desc.mip_level_count, usage: desc.usage, drawable: false, shared_storage: false, uses: None, lazy_init: None, owner: None, live: None,
         };
         MetalTexture { raw: Arc::new(raw), shared: Some(shared.clone()) }
     }
@@ -415,7 +421,7 @@ impl MetalTexture {
         let size = texture_extent(&raw, desc.dimension, stored_layers);
         // At least one of each, as Metal's textures have: views count down from these.
         let raw = TextureRaw { raw: Some(raw), size, format: desc.format, dimension: desc.dimension, raw_type, sample_count,
-            layers: stored_layers, mips: desc.mip_level_count.max(1), drawable: false, shared_storage: false,
+            layers: stored_layers, mips: desc.mip_level_count.max(1), usage: desc.usage, drawable: false, shared_storage: false,
             uses: None, lazy_init: None, owner: Some(owner), live: None };
         MetalTexture { raw: Arc::new(raw), shared: None }
     }
@@ -500,8 +506,10 @@ impl TextureInterface for MetalTexture {
                     }
                     let texture = t.is_lazy().then(|| self.raw.clone());
                     let range = SubresourceRange { base_mip: desc.base_mip_level, mips, base_layer: desc.base_array_layer, layers };
+                    let device_id = self.shared.as_deref().map(Shared::device_id);
                     return DispatchTextureView::custom(MetalView { raw: Arc::new(ViewRaw {
-                        raw: None, format, aspect: desc.aspect, drawable: t.drawable, uses: t.uses.clone(), texture, range, owner: t.owner.clone(),
+                        raw: None, format, aspect: desc.aspect, dimension, sample_count: t.sample_count, usage: t.usage, device_id,
+                        drawable: t.drawable, uses: t.uses.clone(), texture, range, owner: t.owner.clone(),
                     }) });
                 };
                 let raw_type = texture_type(dimension, t.sample_count);
@@ -556,8 +564,10 @@ impl TextureInterface for MetalTexture {
         };
         let texture = t.is_lazy().then(|| self.raw.clone());
         let range = SubresourceRange { base_mip: desc.base_mip_level, mips, base_layer: desc.base_array_layer, layers };
+        let device_id = self.shared.as_deref().map(Shared::device_id);
         DispatchTextureView::custom(MetalView { raw: Arc::new(ViewRaw {
-            raw, format, aspect: desc.aspect, drawable: t.drawable, uses: t.uses.clone(), texture, range, owner: t.owner.clone(),
+            raw, format, aspect: desc.aspect, dimension, sample_count: t.sample_count, usage: t.usage, device_id,
+            drawable: t.drawable, uses: t.uses.clone(), texture, range, owner: t.owner.clone(),
         }) })
     }
     fn destroy(&self) {}

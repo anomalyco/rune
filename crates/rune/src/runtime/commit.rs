@@ -62,12 +62,14 @@ pub(super) mod measure;
 pub(crate) mod memo_reuse;
 pub(super) mod parked_virtuals;
 pub(crate) mod path;
+pub(in crate::runtime) mod portal;
 pub(super) mod prune;
 #[cfg(test)]
 mod prune_tests;
 pub(super) mod live_size;
 pub(super) mod relayout;
 pub(super) mod remount;
+pub(super) mod retained;
 pub(super) mod text_layout;
 pub(super) mod watch;
 pub(super) mod why;
@@ -182,9 +184,12 @@ pub(crate) struct CommitState {
     pub(in crate::runtime) watch: crate::tooling::perf_warn::Watch,
     /// Opt-in tooling checks. None keeps release commits free of key traversal/allocation.
     key_warnings: Option<Vec<String>>,
+    /// Bounded missing/duplicate/cyclic `OverlayTarget` diagnostics from the last commit.
+    portal_warnings: portal::PortalWarnings,
     pub(crate) virtuals: HashMap<String, crate::el::virtual_list::VirtualList>,
     pub(crate) recent_virtuals: parked_virtuals::RecentVirtuals,
     pub(crate) virtual_items: virtual_items::VirtualItemsState,
+    pub(in crate::runtime) retained: crate::memo::retained::RetainedRegistry,
     virtual_culled: HashSet<String>,
     /// Fresh view accessors for focused text fields omitted by virtualization.
     pub(in crate::runtime) virtual_inputs: HashMap<String, Box<InputSpec>>,
@@ -242,9 +247,11 @@ impl CommitState {
             last_commit_kind: None,
             watch: Default::default(),
             key_warnings: None,
+            portal_warnings: Default::default(),
             defaults: Default::default(),
             virtuals: HashMap::default(), recent_virtuals: Default::default(),
             virtual_items: virtual_items::VirtualItemsState::default(),
+            retained: crate::memo::retained::RetainedRegistry::default(),
             virtual_culled: HashSet::default(),
             virtual_inputs: HashMap::default(),
             virtual_fill: virtual_fill::Fill::default(),
@@ -349,12 +356,14 @@ impl CommitState {
     #[cfg(not(target_arch = "wasm32"))]
     pub(in crate::runtime) fn trim_unused(&mut self) {
         self.memo.trim_unused();
+        self.retained.trim_unused();
         self.shrink_tables();
         self.sync_layout_gauge();
     }
 
     pub(in crate::runtime) fn rest(&mut self) {
         self.memo.rest();
+        self.retained.rest();
         self.recent_virtuals.clear();
         self.shrink_tables();
         self.sync_layout_gauge();
@@ -386,6 +395,7 @@ impl CommitState {
         self.resize_proportions.rest();
         shrink_set(&mut self.virtual_culled, 16);
         shrink_map(&mut self.virtual_inputs, 16);
+        self.portal_warnings.rest();
         let fit_cap = (self.reuse.above_fit_styles.len().saturating_mul(2)).max(16);
         if self.reuse.above_fit_styles.capacity() > fit_cap {
             self.reuse.above_fit_styles.shrink_to(fit_cap);
@@ -435,6 +445,17 @@ impl CommitState {
     #[inline]
     pub(crate) fn key_warnings(&self) -> Option<&[String]> {
         self.key_warnings.as_deref()
+    }
+
+    #[inline]
+    pub(crate) fn portal_warnings(&self) -> &[String] {
+        self.portal_warnings.warnings()
+    }
+
+    #[cfg(test)]
+    #[inline]
+    pub(crate) fn portal_relocation_scans(&self) -> u64 {
+        self.portal_warnings.scans()
     }
 
     #[inline]
@@ -561,6 +582,7 @@ impl CommitState {
         old_nodes: &mut [Node],
         spare_nodes: &mut Vec<Node>,
         mut measured: Measured,
+        retained_reason: crate::memo::retained::RetainedFallbackReason,
     ) {
         memo_reuse::restore_moved_nodes(old_nodes, &mut measured.nodes, &measured.memo_reused, &measured.taken_paths);
         measured.nodes.clear();
@@ -575,6 +597,10 @@ impl CommitState {
         self.memo.taken_paths_scratch = measured.taken_paths;
         self.recent_virtuals.rollback_probes(&mut self.virtuals);
         self.virtual_items.clear_staged();
+        self.retained.clear_staged();
+        if measured.kind == relayout::CommitKind::Retained {
+            self.retained.note_fallback(retained_reason);
+        }
         self.layout = measured.layout;
     }
 }
@@ -649,10 +675,12 @@ pub(super) struct Measurement<'a> {
     pub(super) virtuals: &'a mut HashMap<String, crate::el::virtual_list::VirtualList>,
     pub(super) recent_virtuals: &'a mut parked_virtuals::RecentVirtuals,
     pub(super) virtual_items: &'a mut virtual_items::VirtualItemsState,
+    pub(super) retained: &'a mut crate::memo::retained::RetainedRegistry,
     pub(super) virtual_culled: &'a mut HashSet<String>,
     pub(super) virtual_inputs: &'a mut HashMap<String, Box<InputSpec>>,
     pub(super) stats: &'a mut FrameStats,
     pub(super) key_warnings: &'a mut Option<Vec<String>>,
+    pub(super) portal_warnings: Option<&'a mut portal::PortalWarnings>,
     /// The focused element's path, so an index-built row holding it is still built.
     pub(super) focused: Option<&'a str>,
     /// True when `self.state` was not mutated since the previous commit.
@@ -710,6 +738,10 @@ pub(super) struct Measured {
     /// Authored styles of `anchored_fit` overlays whose max-size `fit_anchored` clamped in this
     /// pass, so a later `Relayout` restores them before re-fitting at the new viewport.
     pub(super) above_fit_styles: Vec<(usize, CompactStyle)>,
+    /// Dirty [`RetainedRegion`](crate::RetainedRegion) builders executed when `kind == CommitKind::Retained`.
+    pub(super) retained_rebuilt: u64,
+    #[cfg(debug_assertions)]
+    pub(super) retained_snapshots: Vec<(u64, Vec<String>)>,
 }
 
 impl RuntimeCore {
@@ -742,7 +774,7 @@ impl RuntimeCore {
         let mut measured = self.measure_commit(app, tx);
         // A new zoom lays the view out again at the scale and size it gives, in this commit.
         if self.apply_zoom(measured.zoom) {
-            self.discard_measured(measured);
+            self.discard_measured_for(measured, crate::memo::retained::RetainedFallbackReason::EnvironmentChanged);
             measured = self.measure_commit(app, tx);
         }
         self.kbd.focus_before_commit = self.kbd.focus.owned();
@@ -750,13 +782,13 @@ impl RuntimeCore {
         measured = self.settle_layout_reads(app, measured, tx);
         for _ in 0..4 {
             if !self.sync_requested_focus(app, &mut measured.nodes, measured.defaults.no_focus_rescue) { break; }
-            self.discard_measured(measured);
+            self.discard_measured_for(measured, crate::memo::retained::RetainedFallbackReason::FocusOrIme);
             measured = self.measure(app, tx);
             measured = self.settle_layout_reads(app, measured, tx);
             if self.kbd.focus_request.is_none() { break; }
         }
         if measured.caret_read && self.caret_moved(Some(&measured.nodes)) {
-            self.discard_measured(measured);
+            self.discard_measured_for(measured, crate::memo::retained::RetainedFallbackReason::FocusOrIme);
             measured = self.measure(app, tx);
             measured = self.settle_layout_reads(app, measured, tx);
         }
@@ -770,7 +802,7 @@ impl RuntimeCore {
             next_measured = self.settle_layout_reads(app, next_measured, &follow_tx);
             for _ in 0..4 {
                 if !self.sync_requested_focus(app, &mut next_measured.nodes, next_measured.defaults.no_focus_rescue) { break; }
-                self.discard_measured(next_measured);
+                self.discard_measured_for(next_measured, crate::memo::retained::RetainedFallbackReason::FocusOrIme);
                 next_measured = self.measure(app, &follow_tx);
                 next_measured = self.settle_layout_reads(app, next_measured, &follow_tx);
                 if self.kbd.focus_request.is_none() { break; }
@@ -800,15 +832,32 @@ impl RuntimeCore {
     /// `view` when nothing the view reads has changed since the last commit.
     pub(in crate::runtime) fn commit_virtual_scroll(&mut self, app: &mut dyn AppDriver, tx: &Tx) {
         self.commit.set_state_unchanged(!self.commit.dirty && !self.commit.relayout && self.commit.commits > 0);
-        self.commit_for(app, tx, CommitWhy::VIRTUAL);
+        if self.settled && !tx.commit.lands() {
+            let settled_tx = Tx { commit: tx.commit.merge(Commit::SettleKeepScroll), ..Tx::default() };
+            self.commit_for(app, &settled_tx, CommitWhy::VIRTUAL);
+        } else {
+            self.commit_for(app, tx, CommitWhy::VIRTUAL);
+        }
     }
 
     /// Restores any nodes moved out of `self.nodes` and recycles `measured`'s buffers before a
     /// commit pass re-measures.
     #[inline]
     pub(super) fn discard_measured(&mut self, measured: Measured) {
+        self.discard_measured_for(measured, crate::memo::retained::RetainedFallbackReason::GlobalBlocked);
+    }
+
+    #[inline]
+    pub(super) fn discard_measured_for(&mut self, measured: Measured, reason: crate::memo::retained::RetainedFallbackReason) {
+        let was_retained = measured.kind == relayout::CommitKind::Retained;
         self.tree.nodes_changed();
-        self.commit.discard_measured(&mut self.tree.nodes, &mut self.tree.spare_nodes, measured);
+        self.commit.discard_measured(&mut self.tree.nodes, &mut self.tree.spare_nodes, measured, reason);
+        if was_retained {
+            self.tree.node_index.rebuild(self.tree.nodes.len());
+            for (i, n) in self.tree.nodes.iter().enumerate() {
+                self.tree.node_index.insert(n.id, i);
+            }
+        }
     }
 }
 

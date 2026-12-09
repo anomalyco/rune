@@ -177,6 +177,8 @@ tx_cold_fields! {
             after_presented: Vec<crate::frame::after_presented::AfterPresentedRequest>,
             /// `Tx::invalidate_memos_by_prefix`.
             evict_memos: Vec<String>,
+            /// `Tx::invalidate_region` / `Tx::retained_only`, in call order.
+            retained_invalidations: Vec<crate::memo::retained::RegionToken>,
             popups: Vec<crate::popup_menu::Call>,
             file_dialogs: Vec<crate::file_dialog::Call>,
             shares: Vec<crate::share::Call>,
@@ -344,6 +346,8 @@ tx_cold_fields! {
             virtual_selection: Option<Rc<crate::runtime::selectable::LazyVirtualSelection>>,
             /// Active focus chain's keymap snapshot during handler execution.
             keymap_snapshot: Option<Rc<super::KeymapSnapshot>>,
+            /// `Tx::retained_only`: this handler only mutated state read by queued retained regions.
+            retained_only: bool,
         }
     }
 

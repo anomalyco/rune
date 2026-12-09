@@ -122,6 +122,11 @@ impl RuntimeCore {
             m.controls.as_deref().and_then(|k| rels.related_target(self, i, k)).map(|j| self.tree.nodes[j].id.0).hash(&mut h);
             m.owns.as_deref().and_then(|k| rels.related_target(self, i, k)).map(|j| self.tree.nodes[j].id.0).hash(&mut h);
         }
+        if n.owns_portal() && !n.is_secure() {
+            for j in rels.portal_owned(self, i) {
+                self.tree.nodes[j].id.0.hash(&mut h);
+            }
+        }
         rels.active_descendant(self, i).map(|j| self.tree.nodes[j].id.0).hash(&mut h);
         n.text_cut(self.env.scale).hash(&mut h);
         let secure = n.is_secure();
@@ -141,10 +146,10 @@ impl RuntimeCore {
                     ).hash(&mut h);
                 } else {
                     match long_key {
-                        Some(k) => (k, t.content.len()).hash(&mut h),
+                        Some(k) => (k, t.display_str(n.input.as_deref()).len()).hash(&mut h),
                         None => {
-                            t.content.hash(&mut h);
-                            if t.cold.source.is_some() { t.source_text().hash(&mut h); }
+                            t.display_str(n.input.as_deref()).hash(&mut h);
+                            if t.cold.source.is_some() { t.source_text_for(n.input.as_deref()).hash(&mut h); }
                         }
                     }
                 }
@@ -184,7 +189,7 @@ impl RuntimeCore {
             if !secure {
                 if long_key.is_none() || e.preedit().is_some() {
                     if long_field {
-                        // During IME composition on a long field, `t.content` is the display string and
+                        // During IME composition on a long field, `t.display_str` owns the spliced text and
                         // `long_key` already hashed it; only hash `e.text.len()` + preedit metadata.
                         e.text.len().hash(&mut h);
                     } else {
@@ -398,8 +403,22 @@ impl RuntimeCore {
             if let Some(j) = m.controls.as_deref().and_then(|k| rels.related_target(self, i, k)) {
                 node.set_controls(vec![element_id(self.tree.nodes[j].id)]);
             }
-            if let Some(j) = m.owns.as_deref().and_then(|k| rels.related_target(self, i, k)) {
-                node.set_owns(vec![element_id(self.tree.nodes[j].id)]);
+        }
+        {
+            let mut owns = Vec::new();
+            if let Some(j) = more.and_then(|m| m.owns.as_deref()).and_then(|k| rels.related_target(self, i, k)) {
+                owns.push(element_id(self.tree.nodes[j].id));
+            }
+            if n.owns_portal() && !n.is_secure() {
+                for j in rels.portal_owned(self, i) {
+                    let id = element_id(self.tree.nodes[j].id);
+                    if !owns.contains(&id) {
+                        owns.push(id);
+                    }
+                }
+            }
+            if !owns.is_empty() {
+                node.set_owns(owns);
             }
         }
         if let Some(v) = more.and_then(|m| m.value.as_deref()) { node.set_value(v); }
@@ -581,10 +600,17 @@ impl RuntimeCore {
         self.live_named(None, key).filter(|&j| usable(j))
     }
 
-    /// Whether modal node `i` is an anchored popup widget (`menu`, `listbox`, `tree`,
+    /// Live, accessible node indices representing [`El::portal`](crate::El::portal) surfaces owned
+    /// by node `i` (used by the web accessibility mirror to emit `aria-owns`).
+    pub(crate) fn a11y_portal_owned(&self, i: usize) -> Vec<usize> {
+        Relations::lazy().portal_owned(self, i)
+    }
+
+    /// Whether modal node `i` is an anchored or portaled popup widget (`menu`, `listbox`, `tree`,
     /// `grid`, or `treegrid`) that keeps its trigger readable in the accessibility tree.
     fn is_anchored_popup_modal(&self, i: usize) -> bool {
-        self.has_anchor(i) && self.a11y_role(i).is_some_and(roles::popup_modal)
+        (self.has_anchor(i) || self.enclosing_portal_owner_index(i).is_some())
+            && self.a11y_role(i).is_some_and(roles::popup_modal)
     }
 
     /// Accessibility visibility mask while an `El::modal` is active, or `None` when no modal
@@ -609,7 +635,7 @@ impl RuntimeCore {
                 }
                 followed[overlay] = true;
                 steps += 1;
-                let Some(anchor) = self.anchor_of(overlay) else { continue };
+                let Some(anchor) = self.anchor_of(overlay).or_else(|| self.enclosing_portal_owner_index(overlay)) else { continue };
                 let end = self.subtree_end(anchor);
                 for slot in &mut included[anchor..end] {
                     *slot = true;
@@ -621,7 +647,7 @@ impl RuntimeCore {
                     if is_modal && !self.modal_member(a) {
                         outer_modal[a] = true;
                     }
-                    if self.has_anchor(a)
+                    if (self.has_anchor(a) || an.portal_meta().is_some())
                         && !followed[a]
                         && (!is_modal || self.is_anchored_popup_modal(a))
                     {

@@ -30,10 +30,10 @@ fn an_unsupported_command_goes_to_the_error_scope_and_is_skipped() {
     let (device, queue) = gpu();
     let (texture, args) = (target(&device), indirect_args(&device));
     let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
-    draw(&device, &queue, &texture, |pass| pass.draw_indirect(&args, 0));
-    let error = pollster::block_on(scope.pop()).expect("the indirect draw is an error");
+    draw(&device, &queue, &texture, |pass| pass.multi_draw_indirect_count(&args, 0, &args, 0, 1));
+    let error = pollster::block_on(scope.pop()).expect("multi_draw_indirect_count is an error");
     let message = error.to_string();
-    assert!(message.contains("indirect draws") && message.contains("GpuBackend::Wgpu"), "names the call and the way back: {message}");
+    assert!(message.contains("indirect count draws") && message.contains("GpuBackend::Wgpu"), "names the call and the way back: {message}");
     // The queue keeps working after the skipped call.
     draw(&device, &queue, &texture, |_| {});
 }
@@ -44,11 +44,11 @@ fn the_uncaptured_error_handler_hears_unsupported_calls_and_shader_errors() {
     let heard = Arc::new(Mutex::new(Vec::new()));
     device.on_uncaptured_error(Arc::new({ let heard = Arc::clone(&heard); move |e: wgpu::Error| heard.lock().unwrap().push(e.to_string()) }));
     let (texture, args) = (target(&device), indirect_args(&device));
-    draw(&device, &queue, &texture, |pass| pass.draw_indirect(&args, 0));
+    draw(&device, &queue, &texture, |pass| pass.multi_draw_indirect_count(&args, 0, &args, 0, 1));
     let _broken = device.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some("broken"), source: wgpu::ShaderSource::Wgsl("fn (".into()) });
     let heard = heard.lock().unwrap();
     assert_eq!(heard.len(), 2, "{heard:?}");
-    assert!(heard[0].contains("indirect draws"), "{}", heard[0]);
+    assert!(heard[0].contains("indirect count draws"), "{}", heard[0]);
 }
 
 #[test]
@@ -91,11 +91,11 @@ fn with_no_scope_or_handler_an_unsupported_call_panics_naming_it() {
     let (device, queue) = gpu();
     let (texture, args) = (target(&device), indirect_args(&device));
     let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        draw(&device, &queue, &texture, |pass| pass.multi_draw_indirect(&args, 0, 1));
+        draw(&device, &queue, &texture, |pass| pass.multi_draw_indirect_count(&args, 0, &args, 0, 1));
     }));
     let payload = panicked.expect_err("wgpu's default handler panics");
     let message = payload.downcast_ref::<String>().cloned().unwrap_or_default();
-    assert!(message.contains("indirect draws"), "{message}");
+    assert!(message.contains("indirect count draws"), "{message}");
 }
 
 /// Too many colour targets (and too many pass attachments, unsupported vertex formats, and
@@ -675,7 +675,7 @@ fn validation_and_unsupported_sites_honor_error_scopes() {
     draw(&device, &queue, &tex, |pass| pass.set_vertex_buffer(8, vb.slice(..)));
     assert!(pollster::block_on(s.pop()).is_some_and(|e| e.to_string().contains("vertex buffer slot 8")));
 
-    // 6a. derive::layout unsupported binding type (texture_external) reports Validation (not Internal).
+    // 6a. derive::layout with texture_external without Features::EXTERNAL_TEXTURE reports Validation (not Internal).
     let ext_mod = device.create_shader_module(wgpu::ShaderModuleDescriptor {
         label: Some("ext"),
         source: wgpu::ShaderSource::Wgsl(

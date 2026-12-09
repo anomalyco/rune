@@ -329,7 +329,7 @@ impl RuntimeCore {
         let mut x = text_x(spec, x0, x1, tw, layout.flow());
         if inp.single_line && (laid.single().is_some() || laid.custom().is_some()) {
             let prev = self.edit.single_line_scroll(&n.path);
-            x -= single_line_offset(prev, inp, &spec.content, layout, s, (x1 - x0) * s) / s;
+            x -= single_line_offset(prev, inp, spec.display_str(Some(inp)), layout, s, (x1 - x0) * s) / s;
         }
         [x, text_y(spec, y0, y1, text_height(spec, layout, s) / s)]
     }
@@ -346,7 +346,8 @@ impl RuntimeCore {
             let half = crate::runtime::paint::helpers::caret_center_offset_px(style, width_pt);
             if let Some(g) = inp.geometry.as_deref() {
                 let spec = n.text.as_ref()?;
-                let [x, y, h] = crate::el::TextGeometryLine::caret(g, &spec.content, caret_index(&inp.edit, &spec.content))?;
+                let content = spec.display_str(Some(inp));
+                let [x, y, h] = crate::el::TextGeometryLine::caret(g, content, caret_index(&inp.edit, content))?;
                 let lx = if half > 0.0 { (x - half).max(0.0) } else { x };
                 // From where the field is drawn (an ancestor's offset or live offset included), as
                 // its input method area and screen-reader runs are: the layout box leaves those
@@ -361,7 +362,7 @@ impl RuntimeCore {
             let (spec, laid) = (n.text.as_ref()?, n.text_layout.as_ref()?);
             let [x, y] = self.field_text_origin(nodes, i, inp, spec, laid);
             let s = self.env.scale;
-            let bb = laid.view().caret(caret_index(&inp.edit, &spec.content), inp.edit.affinity, width_pt * s);
+            let bb = laid.view().caret(caret_index(&inp.edit, spec.display_str(Some(inp))), inp.edit.affinity, width_pt * s);
             let h = if bb.y1 > bb.y0 { (bb.y1 - bb.y0) as f32 / s } else { spec.style.line_px() };
             let lx = if half > 0.0 { (bb.x0 as f32 / s - half).max(0.0) } else { bb.x0 as f32 / s };
             return Some([x + lx, y + bb.y0 as f32 / s, width_pt, h]);

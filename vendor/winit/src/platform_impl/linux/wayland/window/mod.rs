@@ -12,6 +12,7 @@ use sctk::reexports::client::{Proxy, QueueHandle};
 use sctk::compositor::{CompositorState, Region, SurfaceData};
 use sctk::reexports::protocols::xdg::activation::v1::client::xdg_activation_v1::XdgActivationV1;
 use sctk::shell::xdg::window::{Window as SctkWindow, WindowDecorations};
+use sctk::shell::xdg::XdgSurface;
 use sctk::shell::WaylandSurface;
 
 use tracing::warn;
@@ -238,6 +239,10 @@ impl Window {
     pub(crate) fn xdg_toplevel(&self) -> Option<NonNull<c_void>> {
         NonNull::new(self.window.xdg_toplevel().id().as_ptr().cast())
     }
+
+    pub(crate) fn xdg_surface(&self) -> Option<NonNull<c_void>> {
+        NonNull::new(self.window.xdg_surface().id().as_ptr().cast())
+    }
 }
 
 impl Window {
@@ -445,6 +450,12 @@ impl Window {
     #[inline]
     pub fn wayland_wm_state(&self) -> Option<(bool, Option<[bool; 4]>, Option<u16>)> {
         self.window_state.lock().unwrap().wayland_wm_state()
+    }
+
+    /// Rune: see `WindowExtWayland::wayland_window_geometry`.
+    #[inline]
+    pub fn wayland_window_geometry(&self) -> (i32, i32, u32, u32) {
+        self.window_state.lock().unwrap().wayland_window_geometry()
     }
 
     #[inline]

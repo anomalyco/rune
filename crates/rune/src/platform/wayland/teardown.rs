@@ -30,15 +30,30 @@ pub(crate) enum SyncOutcome {
     TimedOut,
 }
 
+/// Marks every global Wayland helper installed for `display_ptr` dead so `Drop` and surviving
+/// guards skip `libwayland-client` teardown after a fatal display error or once winit closes
+/// `wl_display`.
+#[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
+pub(crate) fn mark_display_dead(display_ptr: usize) {
+    crate::platform::layer_shell::SharedGlobals::mark_display_dead(display_ptr);
+    crate::platform::wayland::drop::mark_display_dead(display_ptr);
+    crate::platform::wayland::popup::wire::mark_display_dead(display_ptr);
+    crate::platform::wayland::serial::wire::mark_display_dead(display_ptr);
+    crate::platform::wayland::transient::mark_display_dead(display_ptr);
+    #[cfg(all(any(test, feature = "native-file-dialog"), target_os = "linux"))]
+    crate::platform::wayland::foreign::wire::mark_display_dead(display_ptr);
+}
+
 /// Tears down every global Wayland helper Rune installed on the shared display connection.
 #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
 pub(crate) fn shutdown_globals() {
     crate::platform::wayland::primary_selection::wire::shutdown();
-    #[cfg(all(feature = "native-file-dialog", target_os = "linux"))]
+    #[cfg(all(any(test, feature = "native-file-dialog"), target_os = "linux"))]
     crate::platform::wayland::foreign::wire::shutdown();
     crate::platform::wayland::drop::shutdown();
     crate::platform::wayland::backdrop::shutdown();
     crate::platform::wayland::presentation::shutdown();
+    crate::platform::wayland::popup::wire::shutdown();
     crate::platform::wayland::serial::wire::shutdown();
     crate::platform::wayland::transient::shutdown();
 }

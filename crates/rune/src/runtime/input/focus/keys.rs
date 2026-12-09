@@ -53,7 +53,12 @@ impl RuntimeCore {
             }
             _ => return false,
         };
-        let mut handlers: Vec<_> = std::iter::successors(Some(i), |&j| self.tree.nodes[j].parent)
+        // Step through a portal root's logical owner so `on_key_preview` aligns with `key_layer`
+        // and `focus_within`, stopping at modal (`allowed`), exiting, or `layer_scope` boundaries.
+        let mut handlers: Vec<_> = std::iter::successors(Some(i), |&j| {
+            crate::runtime::commit::portal::portal_owner_index(&self.tree, j).or(self.tree.nodes[j].parent)
+        })
+            .take(self.tree.nodes.len())
             .take_while(|&j| self.allowed(j) && !self.subtree_exiting(j) && layer_scope.is_none_or(|l| self.node_inside_layer(j, l)))
             .filter_map(|j| Some((j, self.tree.nodes[j].focus.key_preview.clone()?)))
             .collect();
@@ -80,7 +85,10 @@ impl RuntimeCore {
     pub(in crate::runtime) fn element_key(&mut self, app: &mut dyn AppDriver, ev: &KeyEvent, tx: &mut Tx, layer_scope: Option<usize>) -> bool {
         let Some(i) = self.focused_index() else { return false };
         if !self.can_focus(i) || self.focused_input().is_some() { return false; }
-        let handlers: Vec<_> = std::iter::successors(Some(i), |&j| self.tree.nodes[j].parent)
+        let handlers: Vec<_> = std::iter::successors(Some(i), |&j| {
+            crate::runtime::commit::portal::portal_owner_index(&self.tree, j).or(self.tree.nodes[j].parent)
+        })
+            .take(self.tree.nodes.len())
             .take_while(|&j| self.allowed(j) && !self.subtree_exiting(j) && layer_scope.is_none_or(|l| self.node_inside_layer(j, l)))
             .filter_map(|j| Some((j, self.tree.nodes[j].focus.key.clone()?)))
             .collect();
@@ -172,19 +180,127 @@ impl RuntimeCore {
                 && !self.subtree_unmounted(i)
                 && layer_scope.is_none_or(|l| self.node_inside_layer(i, l))
         };
-        let pick = |i: usize| {
-            if !ok(i) { return None; }
-            Some((i, self.tree.nodes[i].handlers.get()?.on_escape.clone()?))
+        let order = self.paint.layer_paint_order();
+        let order_pos = |i: usize| -> usize {
+            if order.is_empty() {
+                i
+            } else {
+                order.iter().position(|&idx| idx == i).unwrap_or(i)
+            }
         };
-        let found = match self.tree.fresh_input_indices() {
-            Some(indices) => indices.escape_nodes.iter().rev().copied().find_map(pick),
-            None => (0..self.tree.nodes.len()).rev().find_map(pick),
+        let mut best: Option<(usize, i32, bool, usize)> = None;
+        let mut consider = |i: usize| {
+            if !ok(i) { return; }
+            if self.tree.nodes[i].handlers.get().and_then(|h| h.on_escape.as_ref()).is_none() {
+                return;
+            }
+            let explicit = crate::runtime::commit::portal::effective_escape_band(&self.tree, i);
+            let rank = explicit.unwrap_or(crate::EscapeBand::DEFAULT).rank();
+            let pos = order_pos(i);
+            if best.is_none_or(|(_, br, _, bp)| (rank, pos) > (br, bp)) {
+                best = Some((i, rank, explicit.is_some(), pos));
+            }
         };
-        let Some((i, f)) = found else { return false };
+        match self.tree.fresh_input_indices() {
+            Some(indices) => {
+                for &i in &indices.escape_nodes {
+                    consider(i);
+                }
+            }
+            None => {
+                for i in 0..self.tree.nodes.len() {
+                    consider(i);
+                }
+            }
+        }
+        let Some((i, surface_rank, surface_explicit, _)) = best else { return false };
+        if surface_explicit
+            && let Some(modal_idx) = self.escape_modal()
+            && let Some(modal_band) = crate::runtime::commit::portal::effective_escape_band(&self.tree, modal_idx)
+            && modal_band.rank() > surface_rank
+        {
+            return false;
+        }
+        let Some(f) = self.tree.nodes[i].handlers.get().and_then(|h| h.on_escape.clone()) else {
+            return false;
+        };
         if tx.key_repeat { tx.local_only = true; return true; }
         log_event!(self, "escape {}", self.tree.nodes[i].path);
         f(app.states(), tx);
         if self.is_node_local_only(i) { tx.local_only = true; }
+        true
+    }
+
+    /// Advances Rune's keyboard focus out of hosted `NativeView` `view` after the user tabbed past
+    /// its last key view (`Forward`) or Shift+Tabbed before its first (`Backward`). Returns `true`
+    /// when focus or pending handoff state changed and a repaint is warranted.
+    pub(super) fn step_native_view_tab_out(
+        &mut self,
+        app: &mut dyn AppDriver,
+        view: crate::NativeViewId,
+        dir: crate::native_view::focus::FocusDir,
+    ) -> bool {
+        let back = dir.is_backward();
+        let trap_modal = self.modal_tab_scope();
+        let layer_scope = self.active_key_layer();
+        let tab_ctx = crate::runtime::selectable::caret_browse::TabFilterCtx {
+            trap_modal_path: trap_modal.map(|m| self.tree.nodes[m].path.clone()),
+            layer_scope_path: layer_scope.map(|l| self.tree.nodes[l].path.clone()),
+            option_tab: false,
+        };
+        let order = self.filtered_tab_order(&tab_ctx);
+        if order.is_empty() {
+            self.set_focus(app, None, true);
+            self.kbd.native_view_focus.request_reclaim(Some(view));
+            return true;
+        }
+        let matches_view = |idx: usize| {
+            self.tree.nodes[idx]
+                .native_view
+                .as_ref()
+                .is_some_and(|nv| nv.id() == view)
+        };
+        let host_pos = self
+            .focused_index()
+            .filter(|&fi| matches_view(fi))
+            .and_then(|fi| order.iter().position(|&i| i == fi))
+            .or_else(|| order.iter().rposition(|&i| matches_view(i)));
+        let Some(pos) = host_pos else {
+            self.kbd.native_view_focus.request_reclaim(Some(view));
+            return false;
+        };
+        if order.len() == 1 {
+            // Sole Tab stop in scope: wrap back into its first (or last) key view on next pass.
+            self.kbd.native_view_focus.request_wrap_self(view, dir);
+            return false;
+        }
+        let next = if back {
+            (pos + order.len() - 1) % order.len()
+        } else {
+            (pos + 1) % order.len()
+        };
+        let target = if self.commit.defaults.tab_into_view {
+            self.tab_into_view(&order, next, Some(order[pos]), back, &tab_ctx)
+        } else {
+            order[next]
+        };
+        if target == order[pos] {
+            self.kbd.native_view_focus.request_wrap_self(view, dir);
+            return false;
+        }
+        let mut tx = self.transaction(app);
+        tx.local_only = true;
+        if let Some(caret_host) = self
+            .caret_row_stops_host_of(target)
+            .filter(|&h| layer_scope.is_none_or(|l| path_inside(&self.tree.nodes, h, l)))
+        {
+            self.enter_caret_row_stops_host(app, caret_host, back, &tab_ctx, &mut tx);
+        } else {
+            self.kbd.native_view_focus.set_next_entry_dir(dir);
+            self.focus_and_reveal(app, target, &mut tx);
+            self.edit.enter_links(&self.tree.nodes[target], back);
+        }
+        self.finish_focus_tx(app, &mut tx);
         true
     }
 
@@ -429,6 +545,9 @@ impl RuntimeCore {
             {
                 self.enter_caret_row_stops_host(app, host, ev.mods.shift, &tab_ctx, tx);
             } else {
+                self.kbd
+                    .native_view_focus
+                    .set_next_entry_dir(crate::native_view::focus::FocusDir::from_back(ev.mods.shift));
                 self.focus_and_reveal(app, target, tx);
                 self.edit.enter_links(&self.tree.nodes[target], ev.mods.shift);
             }

@@ -701,4 +701,19 @@ impl El {
         }
         self
     }
+
+    /// Applies this element's soft clip fade ramps ([`Self::clip_fade`], [`Self::clip_fade_linear`])
+    /// only while a descendant in its subtree is animating `prop::OFFSET` or `prop::PRESENCE`,
+    /// falling back to a hard rectangular clip at rest.
+    #[doc(hidden)]
+    pub fn clip_fade_while_moving(mut self) -> Self {
+        if self.vis.clip_to_content
+            && let Some(viewport) = self.children.first_mut()
+        {
+            viewport.vis.cold_mut().clip_fade_while_moving = true;
+        } else {
+            self.vis.cold_mut().clip_fade_while_moving = true;
+        }
+        self
+    }
 }

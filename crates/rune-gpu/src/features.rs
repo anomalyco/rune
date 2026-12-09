@@ -27,17 +27,20 @@ pub(crate) const COMPRESSED_TEXTURE_USAGES: wgpu::TextureUsages = SAMPLE_AND_COP
 /// supports them: a compositor requesting others draws with wgpu unless the app or
 /// `RUNE_GPU_BACKEND` asked for this backend (`crate::backend::wgpu_for`).
 ///
-/// `PIPELINE_STATISTICS_QUERY` is intentionally excluded (matching `wgpu-hal` 30.0.1): Metal's
-/// `MTLCommonCounterSetStatistic` is absent on most Apple Silicon GPUs and lacks native in-pass
-/// draw/dispatch delta-packed queries for `wgpu::PipelineStatisticsTypes`.
+/// `PIPELINE_STATISTICS_QUERY` and `MULTI_DRAW_INDIRECT_COUNT` are intentionally excluded
+/// (matching `wgpu-hal` 30.0.1): Metal's `MTLCommonCounterSetStatistic` is absent on most Apple
+/// Silicon GPUs and lacks native in-pass draw/dispatch delta-packed queries, and Metal has no
+/// GPU-driven indirect draw count without Indirect Command Buffers (ICBs).
 pub(crate) const METAL_FEATURES: wgpu::Features = wgpu::Features::TIMESTAMP_QUERY
     .union(wgpu::Features::TIMESTAMP_QUERY_INSIDE_ENCODERS)
     .union(wgpu::Features::TIMESTAMP_QUERY_INSIDE_PASSES)
+    .union(wgpu::Features::INDIRECT_FIRST_INSTANCE)
     .union(wgpu::Features::IMMEDIATES)
     .union(wgpu::Features::DEPTH32FLOAT_STENCIL8)
     .union(wgpu::Features::DEPTH_CLIP_CONTROL)
     .union(wgpu::Features::PIPELINE_CACHE)
     .union(wgpu::Features::CLEAR_TEXTURE)
+    .union(wgpu::Features::EXTERNAL_TEXTURE)
     .union(wgpu::Features::FLOAT32_FILTERABLE)
     .union(wgpu::Features::RG11B10UFLOAT_RENDERABLE)
     .union(wgpu::Features::SHADER_F16)
@@ -113,6 +116,15 @@ pub(crate) const fn supports_float32_filterable(caps: MetalCapabilities) -> bool
         Some(supported) => supported,
         None => caps.mac2 || caps.apple9,
     }
+}
+
+/// Whether `caps` supports indirect draw/dispatch argument buffers and non-zero `first_instance`
+/// (`baseInstance`) in indirect draws (`INDIRECT_FIRST_INSTANCE`).
+///
+/// Matches Apple's Metal Feature Set Tables and `wgpu-hal`'s `INDIRECT_DRAW_DISPATCH_SUPPORT`
+/// (`Apple3+`, `Mac2`, or `Metal3`; absent on pre-A9 `Apple1`/`Apple2` GPUs).
+pub(crate) const fn supports_indirect_first_instance(caps: MetalCapabilities) -> bool {
+    caps.apple3 || caps.mac2 || caps.metal3
 }
 
 /// Whether `caps` supports full renderable, blendable, multisampled, and writable
@@ -198,6 +210,10 @@ pub(crate) fn metal_features(caps: MetalCapabilities) -> wgpu::Features {
     features.set(
         wgpu::Features::TIMESTAMP_QUERY_INSIDE_PASSES,
         supports_timestamp_query_inside_passes(caps),
+    );
+    features.set(
+        wgpu::Features::INDIRECT_FIRST_INSTANCE,
+        supports_indirect_first_instance(caps),
     );
     features.set(
         wgpu::Features::FLOAT32_FILTERABLE,

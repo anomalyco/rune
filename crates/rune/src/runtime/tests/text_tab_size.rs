@@ -218,7 +218,7 @@ fn live_text_and_text_input_preserve_custom_mono_tab_columns() {
 
     // Multi-line `text_input` keeps raw `\t` and positions byte 1 at 2 spaces, not 4.
     let field_node = node_by_key(&rt, "field");
-    assert_eq!(field_node.text.as_ref().unwrap().content, "\tline1\n\tline2");
+    assert_eq!(field_node.text.as_ref().unwrap().display_str(field_node.input.as_deref()), "\tline1\n\tline2");
     let field_x = field_node
         .text_layout
         .as_ref()

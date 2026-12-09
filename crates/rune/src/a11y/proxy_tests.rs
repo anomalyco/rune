@@ -357,9 +357,10 @@ fn a11y_clip_clips_nodes_text_runs_links_grid_nested_disjoint_and_live_pan() {
     use crate::text::TextLayout::Paragraphs;
     let i = rt.tree.nodes.iter().position(|n| n.key.as_deref() == Some("long")).unwrap();
     let spec = rt.tree.nodes[i].text.clone().unwrap();
+    let input = rt.tree.nodes[i].input.clone();
     let Paragraphs(waiting) = rt
         .text
-        .layout_text(&spec.as_text_input(1.0, true), true, 1.0, Some(120.0), parley::Alignment::Start, None)
+        .layout_text(&spec.as_text_input_with(input.as_deref(), 1.0), true, 1.0, Some(120.0), parley::Alignment::Start, None)
     else {
         panic!("expected paragraph layout");
     };

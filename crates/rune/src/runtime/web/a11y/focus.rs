@@ -6,7 +6,7 @@ use std::hash::{Hash, Hasher};
 
 use serde_json::{Value, json};
 
-use super::text::link_description;
+use super::text::{clean_slice_for, link_description};
 use super::{A11yMirror, CheckedAttr, RuntimeCore, checked_attr, checked_str, clean_slice, finite_range};
 use crate::a11y::roles;
 
@@ -87,7 +87,7 @@ impl RuntimeCore {
                 default_button: false, labelled: true, keyed: true, has_text: true, image: false,
             }).map_or("link", roles::focus_role);
             let name = link.label.as_deref().filter(|s| !s.trim().is_empty()).map(str::to_owned)
-                .unwrap_or_else(|| clean_slice(spec, link.start as usize, link.end as usize));
+                .unwrap_or_else(|| clean_slice_for(spec, n.input.as_deref(), link.start as usize, link.end as usize));
             let mut o = serde_json::Map::new();
             o.insert("o".into(), json!(role));
             o.insert("t".into(), json!(name));

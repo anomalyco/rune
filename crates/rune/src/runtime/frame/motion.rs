@@ -141,6 +141,9 @@ impl RuntimeCore {
         gate_flipped |= prune_flipped;
         if pruned {
             self.update_layer_paint_order();
+            if self.tree.fresh_input_indices().is_none_or(|ix| !ix.modal_nodes.is_empty()) {
+                self.refresh_modal_index();
+            }
         }
         if gate_flipped {
             let took = self.take_live_wake();
