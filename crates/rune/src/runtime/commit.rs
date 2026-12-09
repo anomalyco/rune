@@ -351,6 +351,7 @@ impl CommitState {
     #[inline]
     pub(in crate::runtime) fn note_revealed(&mut self) {
         self.apply_scratch.has_revealed = true;
+        self.apply_scratch.prev_summary.invalidate();
     }
 
     #[cfg(not(target_arch = "wasm32"))]
@@ -709,37 +710,7 @@ pub(super) struct Measurement<'a> {
     pub(super) keyboard_cues: bool, pub(super) clock: f64, pub(super) live_clock: &'a Arc<()>,
 }
 
-/// Owned result of completed measurement. Scene mutation consumes this once; retries never
-/// return it. Keeping this separate from El makes unmeasured views invalid commit inputs.
-pub(super) struct Measured {
-    pub(super) kind: relayout::CommitKind,
-    pub(super) layout: LayoutEngine,
-    pub(super) nodes: Vec<Node>,
-    pub(super) reduced_motion: bool,
-    pub(super) time_scale: f32,
-    pub(super) zoom: f32,
-    pub(super) defaults: cx::ViewDefaults,
-    pub(super) titlebar: crate::titlebar::TitlebarSet,
-    pub(super) caret_read: bool,
-    pub(super) window_size_read: Option<bool>,
-    pub(super) wm_state_read: Option<bool>,
-    pub(super) primary_pointer_read: Option<bool>,
-    pub(super) edr_headroom_read: Option<bool>,
-    pub(super) app_drag_read: Option<AppDragCommitRead>,
-    pub(super) layout_reads: layout_read::LayoutReads,
-    pub(super) memo_flattened: Option<Vec<memo_reuse::PendingFlat>>,
-    pub(super) memo_reused: Vec<memo_reuse::ReusedSpan>,
-    /// The selection as the measure began, before reused `memo` subtrees left the last
-    /// commit's nodes.
-    pub(super) selection: Vec<layout_read::SelectedRange>,
-    /// Authored styles of `anchored_fit` overlays whose max-size `fit_anchored` clamped in this
-    /// pass, so a later `Relayout` restores them before re-fitting at the new viewport.
-    pub(super) above_fit_styles: Vec<(usize, CompactStyle)>,
-    /// Dirty [`RetainedRegion`](crate::RetainedRegion) builders executed when `kind == CommitKind::Retained`.
-    pub(super) retained_rebuilt: u64,
-    #[cfg(debug_assertions)]
-    pub(super) retained_snapshots: Vec<(u64, Vec<String>)>,
-}
+pub(super) use measure::{Measured, unwrapped_width};
 
 impl RuntimeCore {
     pub(super) fn commit(&mut self, app: &mut dyn AppDriver, tx: &Tx) {
@@ -856,22 +827,4 @@ impl RuntimeCore {
             }
         }
     }
-}
-
-/// A horizontal scroll viewport's content without a width of its own, or one filling the
-/// viewport (`w_full`), takes its natural one, unwrapped, and at least the viewport's (CSS
-/// `width: max-content; min-width: 100%`). Any other width stays as set, narrower than the
-/// viewport too. The content never shrinks. The viewport lays it out as a row, where taffy
-/// measures a max-content main size unwrapped (a column measures its height wrapped at the
-/// viewport's width). With vertical scrolling too it keeps its natural height instead of
-/// stretching to the viewport's.
-pub(super) fn unwrapped_width(style: &mut CompactStyle, vertical: bool) {
-    let w = style.size().width;
-    if w.is_auto() || w == Dimension::percent(1.0) {
-        style.set_width(Dimension::max_content());
-        if style.flex_basis() == Dimension::ZERO { style.set_flex_basis(auto()); }
-        if style.min_size().width.is_auto() { style.set_min_width(percent(1.0)); }
-    }
-    style.set_flex_shrink(0.0);
-    if vertical && style.align_self().is_none() { style.set_align_self(Some(AlignSelf::FLEX_START)); }
 }

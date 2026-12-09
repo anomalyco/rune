@@ -61,6 +61,9 @@ impl TreeScanSummary {
 
     #[inline]
     pub(in crate::runtime) fn advance_gen(&mut self, nodes_gen: u64, ready_for_apply: bool) {
+        if !self.valid {
+            return;
+        }
         self.nodes_gen = nodes_gen;
         if ready_for_apply {
             self.ready_for_apply = true;
@@ -84,9 +87,16 @@ impl TreeScanSummary {
     }
 
     #[inline]
-    pub(super) fn is_ready_for_apply(&self, present_len: usize, total_len: usize, nodes_ptr: usize) -> bool {
+    pub(in crate::runtime) fn is_ready_for_apply(
+        &self,
+        nodes_gen: u64,
+        present_len: usize,
+        total_len: usize,
+        nodes_ptr: usize,
+    ) -> bool {
         self.valid
             && self.ready_for_apply
+            && self.nodes_gen == nodes_gen
             && self.present_len == present_len
             && self.total_len == total_len
             && self.nodes_ptr == nodes_ptr
@@ -116,6 +126,24 @@ impl TreeScanSummary {
             &mut self.scale_track,
         ] {
             shrink_vec(v, 16);
+        }
+    }
+
+    pub(in crate::runtime) fn rest_clear(&mut self) {
+        use crate::runtime::rest::shrink_clear;
+        self.invalidate();
+        for v in [
+            &mut self.scroll,
+            &mut self.hold_landing,
+            &mut self.growth,
+            &mut self.time_scale,
+            &mut self.revealed,
+            &mut self.matched_or_loop,
+            &mut self.reveal_text,
+            &mut self.virtual_list,
+            &mut self.scale_track,
+        ] {
+            shrink_clear(v, 16);
         }
     }
 
@@ -227,6 +255,10 @@ pub(super) fn scan_new_tree(
         return;
     };
 
+    debug_assert!(
+        reused.windows(2).all(|w| w[0].new_start + w[0].len <= w[1].new_start),
+        "scan_new_tree expects memo_reused spans sorted and non-overlapping by new_start",
+    );
     let n = nodes.len();
     let mut cur = 0usize;
     for span in reused {
@@ -323,7 +355,7 @@ pub(super) fn any_landing_hold_changing(
         !n.has_live_rect()
             && scene.get(n.id, prop::FRAME).is_some_and(|drawn| {
                 let was = scene.store().target(n.id, prop::FRAME).unwrap_or(drawn);
-                (was.w - n.local.w).abs() >= 0.5
+                !((was.w - n.local.w).abs() < 0.5)
             })
     })
 }

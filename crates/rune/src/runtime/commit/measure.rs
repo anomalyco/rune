@@ -714,6 +714,56 @@ pub(in crate::runtime) struct Window {
     grid_columns: Option<(usize, f32)>,
 }
 
+/// Owned result of completed measurement. Scene mutation consumes this once; retries never
+/// return it. Keeping this separate from El makes unmeasured views invalid commit inputs.
+pub(in crate::runtime) struct Measured {
+    pub(in crate::runtime) kind: relayout::CommitKind,
+    pub(in crate::runtime) layout: LayoutEngine,
+    pub(in crate::runtime) nodes: Vec<Node>,
+    pub(in crate::runtime) reduced_motion: bool,
+    pub(in crate::runtime) time_scale: f32,
+    pub(in crate::runtime) zoom: f32,
+    pub(in crate::runtime) defaults: cx::ViewDefaults,
+    pub(in crate::runtime) titlebar: crate::titlebar::TitlebarSet,
+    pub(in crate::runtime) caret_read: bool,
+    pub(in crate::runtime) window_size_read: Option<bool>,
+    pub(in crate::runtime) wm_state_read: Option<bool>,
+    pub(in crate::runtime) primary_pointer_read: Option<bool>,
+    pub(in crate::runtime) edr_headroom_read: Option<bool>,
+    pub(in crate::runtime) app_drag_read: Option<AppDragCommitRead>,
+    pub(in crate::runtime) layout_reads: layout_read::LayoutReads,
+    pub(in crate::runtime) memo_flattened: Option<Vec<memo_reuse::PendingFlat>>,
+    pub(in crate::runtime) memo_reused: Vec<memo_reuse::ReusedSpan>,
+    /// The selection as the measure began, before reused `memo` subtrees left the last
+    /// commit's nodes.
+    pub(in crate::runtime) selection: Vec<layout_read::SelectedRange>,
+    /// Authored styles of `anchored_fit` overlays whose max-size `fit_anchored` clamped in this
+    /// pass, so a later `Relayout` restores them before re-fitting at the new viewport.
+    pub(in crate::runtime) above_fit_styles: Vec<(usize, CompactStyle)>,
+    /// Dirty [`RetainedRegion`](crate::RetainedRegion) builders executed when `kind == CommitKind::Retained`.
+    pub(in crate::runtime) retained_rebuilt: u64,
+    #[cfg(debug_assertions)]
+    pub(in crate::runtime) retained_snapshots: Vec<(u64, Vec<String>)>,
+}
+
+/// A horizontal scroll viewport's content without a width of its own, or one filling the
+/// viewport (`w_full`), takes its natural one, unwrapped, and at least the viewport's (CSS
+/// `width: max-content; min-width: 100%`). Any other width stays as set, narrower than the
+/// viewport too. The content never shrinks. The viewport lays it out as a row, where taffy
+/// measures a max-content main size unwrapped (a column measures its height wrapped at the
+/// viewport's width). With vertical scrolling too it keeps its natural height instead of
+/// stretching to the viewport's.
+pub(in crate::runtime) fn unwrapped_width(style: &mut CompactStyle, vertical: bool) {
+    let w = style.size().width;
+    if w.is_auto() || w == Dimension::percent(1.0) {
+        style.set_width(Dimension::max_content());
+        if style.flex_basis() == Dimension::ZERO { style.set_flex_basis(auto()); }
+        if style.min_size().width.is_auto() { style.set_min_width(percent(1.0)); }
+    }
+    style.set_flex_shrink(0.0);
+    if vertical && style.align_self().is_none() { style.set_align_self(Some(AlignSelf::FLEX_START)); }
+}
+
 #[cfg(test)]
 mod tests;
 

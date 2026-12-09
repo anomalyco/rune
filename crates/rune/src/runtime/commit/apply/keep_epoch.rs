@@ -675,16 +675,16 @@ pub(super) fn preserve_unchanged_epochs(
     released_layouts: &[Option<(NodeId, crate::text::LayoutId)>],
     text: &TextSystem,
 ) {
-    memo_reuse::any_outside_old_spans(old_nodes.len(), nodes.len(), reused, false, spans_scratch, |oi| {
+    memo_reuse::for_each_outside_old_spans(old_nodes.len(), nodes.len(), reused, false, spans_scratch, |oi| {
         let old = &old_nodes[oi];
         if old.is_moved_stub() {
-            return false;
+            return;
         }
         let Some(&ni) = node_index.get(&old.id) else {
-            return false;
+            return;
         };
         if ni >= nodes.len() || nodes[ni].epoch == old.epoch {
-            return false;
+            return;
         }
         // `register_node_hits` promotes direct children of a text node with `line_widgets` into
         // hit targets, so a child cannot keep its epoch if its parent toggled `line_widgets`.
@@ -697,7 +697,7 @@ pub(super) fn preserve_unchanged_epochs(
             }
         });
         if old_lw != new_lw {
-            return false;
+            return;
         }
         let released = released_layouts
             .get(oi)
@@ -709,6 +709,5 @@ pub(super) fn preserve_unchanged_epochs(
             nodes[ni].epoch = old.epoch;
             nodes[ni].clear_repainted();
         }
-        false
     });
 }

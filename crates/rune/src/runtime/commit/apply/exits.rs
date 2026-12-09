@@ -430,9 +430,9 @@ pub(super) fn carry_live_bindings(
             }
         }
     }
-    memo_reuse::any_outside_old_spans(old_nodes.len(), nodes.len(), reused, true, spans_scratch, |oi| {
+    memo_reuse::for_each_outside_old_spans(old_nodes.len(), nodes.len(), reused, true, spans_scratch, |oi| {
         let old = &old_nodes[oi];
-        if old.cold.get().and_then(|c| c.rare.get()).is_none_or(|r| r.live.is_empty()) { return false; }
+        if old.cold.get().and_then(|c| c.rare.get()).is_none_or(|r| r.live.is_empty()) { return; }
         if let Some(&i) = node_index.get(&old.id) {
             let mut kept = paint_tracks::LiveColors::default();
             let mut kept_range = false;
@@ -475,7 +475,6 @@ pub(super) fn carry_live_bindings(
                 }
             }
         }
-        false
     });
 }
 

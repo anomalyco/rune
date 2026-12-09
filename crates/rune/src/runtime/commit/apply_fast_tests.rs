@@ -387,6 +387,143 @@ fn revealed_summary_detects_conceal_across_memo_reuse_and_clean_spans_keep_scale
 }
 
 #[test]
+fn entering_ids_prunes_unmounted_entering_nodes_without_leaking() {
+    struct State {
+        show: bool,
+        tick: u32,
+    }
+
+    fn view(s: &State, _: &mut Cx<State>) -> El {
+        let mut root = col().w_full().h_full().child(text(format!("t-{}", s.tick)).key("t"));
+        if s.show {
+            root = root.child(
+                el().key("ephemeral")
+                    .size(20.0, 20.0)
+                    .fill(Color::WHITE)
+                    .transition(rune_motion::Transition::opacity()),
+            );
+        }
+        root
+    }
+
+    let mut rt = Runtime::new(State { show: false, tick: 0 }, view, (200.0, 200.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+    rt.update(|s, _| s.show = true);
+    rt.frame(1.0 / 60.0);
+    let eph_id = rt.core().tree.nodes.iter().find(|n| n.key.as_deref() == Some("ephemeral")).unwrap().id;
+    assert!(rt.core().commit.apply_scratch.entering_ids.contains(&eph_id));
+
+    // Remove the node immediately with `tx.instant()` so it unmounts (`phase == None`) while
+    // still recorded in `entering_ids`.
+    rt.update(|s, tx| {
+        s.show = false;
+        tx.instant();
+    });
+    rt.frame(2.0 / 60.0);
+    assert!(rt.scene.phase(eph_id).is_none());
+
+    // Next commit must prune the `None`-phase ID instead of leaking it in `entering_ids`.
+    rt.update(|s, _| s.tick = 1);
+    rt.frame(3.0 / 60.0);
+    assert!(rt.core().commit.apply_scratch.entering_ids.is_empty());
+}
+
+#[test]
+fn external_scene_mutation_disables_assume_old_present_and_reconciles_safely() {
+    struct State {
+        tick: u32,
+    }
+
+    fn view(s: &State, _: &mut Cx<State>) -> El {
+        col().w_full().h_full().children([
+            memo("stable-memo", 1u32, || {
+                col().size(120.0, 40.0).children([
+                    el().key("memo-a").size(20.0, 20.0).fill(Color::WHITE),
+                    el().key("memo-b").size(20.0, 20.0).fill(Color::BLACK),
+                ])
+            }),
+            text(format!("tok-{}", s.tick)).key("stream"),
+        ])
+    }
+
+    let mut rt = Runtime::new(State { tick: 0 }, view, (300.0, 200.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+    let victim = rt.core().tree.nodes.iter().find(|n| n.key.as_deref() == Some("memo-b")).unwrap().id;
+    assert!(rt.scene.contains(victim));
+
+    // Externally unmount a settled memoized child AND insert an unrelated node so
+    // `scene.len() >= old_present_len` and `exiting().is_empty()` both still hold.
+    let gen_before = rt.scene.mutation_gen();
+    rt.scene.unmount(victim);
+    rt.scene.insert(
+        NodeId(999_999),
+        rune_motion::NodeSpec::new(MRect::new(0.0, 0.0, 10.0, 10.0)),
+        rune_motion::Mount::Initial,
+    );
+    assert_ne!(rt.scene.mutation_gen(), gen_before);
+    assert!(!rt.scene.contains(victim));
+
+    // Next streaming commit detects `mutation_gen` mismatch, skips `assume_old_present`,
+    // and safely re-inserts the unmounted memoized node without tripping debug assertions.
+    rt.update(|s, _| s.tick = 1);
+    rt.frame(1.0 / 60.0);
+    assert!(rt.scene.contains(victim));
+}
+
+#[test]
+fn prune_exited_invalidates_prev_summary_and_rebuilds_cleanly() {
+    struct State {
+        show_badge: bool,
+        tick: u32,
+    }
+
+    fn view(s: &State, _: &mut Cx<State>) -> El {
+        let mut root = col().w_full().h_full().children([
+            memo("scroll-memo", 1u32, || {
+                col()
+                    .size(160.0, 60.0)
+                    .scroll(ScrollSpec::stick_bottom())
+                    .child(el().key("sc-item").size(140.0, 24.0))
+            }),
+            text(format!("tok-{}", s.tick)).key("tok"),
+        ]);
+        if s.show_badge {
+            root = root.child(
+                el().key("exit-badge")
+                    .size(30.0, 20.0)
+                    .fill(Color::BLACK)
+                    .transition(rune_motion::Transition::opacity()),
+            );
+        }
+        root
+    }
+
+    let mut rt = Runtime::new(State { show_badge: true, tick: 0 }, view, (300.0, 200.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+    assert_eq!(rt.core().commit.apply_scratch.prev_summary.scroll.len(), 1);
+
+    rt.update(|s, _| s.show_badge = false);
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.scene.exiting().len(), 1);
+
+    // Advance until exit finishes, then compact via `prune_exited`.
+    rt.frame(5.0);
+    rt.prune_exited();
+    assert!(rt.scene.exiting().is_empty());
+
+    // Commit after `prune_exited`: invalidated summary falls back cleanly and rebuilds exact indices.
+    rt.update(|s, _| s.tick = 1);
+    rt.frame(5.1);
+    let scroll_idx = rt.core().tree.nodes.iter().position(|n| n.key.as_deref() == Some("scroll-memo")).unwrap();
+    assert_eq!(rt.core().commit.apply_scratch.prev_summary.scroll, vec![scroll_idx]);
+
+    // Follow-up streaming commit reuses the rebuilt summary cleanly.
+    rt.update(|s, _| s.tick = 2);
+    rt.frame(5.2);
+    assert_eq!(rt.core().commit.apply_scratch.prev_summary.scroll, vec![scroll_idx]);
+}
+
+#[test]
 fn check_unkeyed_shifts_into_resets_touched_counters_across_repeated_commits() {
     fn view(extra: &bool, _: &mut Cx<bool>) -> El {
         let mut root = col().size(300.0, 200.0).child(
@@ -433,11 +570,14 @@ fn check_unkeyed_shifts_into_resets_touched_counters_across_repeated_commits() {
 
 #[test]
 fn update_layer_paint_order_guard_skips_streaming_and_rebuilds_on_structural_changes() {
+    #[derive(Clone)]
     struct State {
         tokens: u32,
         sticky: bool,
         raised: bool,
         order: i16,
+        prefix_before_memo: bool,
+        swap_siblings: bool,
         extra_child: bool,
         show_above: bool,
     }
@@ -451,17 +591,22 @@ fn update_layer_paint_order_guard_skips_streaming_and_rebuilds_on_structural_cha
         if s.raised {
             badge = badge.raise();
         }
-        let mut root = col().w_full().h_full().children([
-            header,
-            memo("body-memo", 1u32, || {
-                col().size(200.0, 80.0).children([
-                    el().key("row-1").size(180.0, 20.0),
-                    el().key("row-2").size(180.0, 20.0),
-                ])
-            }),
-            badge,
-            text(format!("stream-{}", s.tokens)).key("stream"),
-        ]);
+        let body = memo("body-memo", 1u32, || {
+            col().size(200.0, 80.0).children([
+                el().key("row-1").size(180.0, 20.0),
+                el().key("row-2").size(180.0, 20.0),
+            ])
+        });
+        let stream = text(format!("stream-{}", s.tokens)).key("stream");
+        let mut root = col().w_full().h_full().child(header);
+        if s.prefix_before_memo {
+            root = root.child(el().key("prefix").size(10.0, 10.0));
+        }
+        if s.swap_siblings {
+            root = root.children([badge, body, stream]);
+        } else {
+            root = root.children([body, badge, stream]);
+        }
         if s.extra_child {
             root = root.child(el().key("extra").size(20.0, 20.0));
         }
@@ -475,46 +620,73 @@ fn update_layer_paint_order_guard_skips_streaming_and_rebuilds_on_structural_cha
         root
     }
 
-    let mut rt = Runtime::new(
-        State { tokens: 0, sticky: true, raised: false, order: 0, extra_child: false, show_above: false },
-        view,
-        (300.0, 300.0),
-        Env::new(true, 1.0),
-    );
+    let reference_order = |state: &State| -> (Vec<usize>, bool) {
+        let mut ref_rt = Runtime::new(state.clone(), view, (300.0, 300.0), Env::new(true, 1.0));
+        ref_rt.frame(0.0);
+        (
+            ref_rt.core().paint.layer_paint_order().to_vec(),
+            ref_rt.core().paint.has_lifted_anchors(),
+        )
+    };
+
+    let init = State {
+        tokens: 0,
+        sticky: true,
+        raised: false,
+        order: 0,
+        prefix_before_memo: false,
+        swap_siblings: false,
+        extra_child: false,
+        show_above: false,
+    };
+    let mut cur = init.clone();
+    let mut rt = Runtime::new(init.clone(), view, (300.0, 300.0), Env::new(true, 1.0));
     let mut t = 0.0;
     rt.frame(t);
     assert!(!rt.core().paint.layer_paint_order().is_empty(), "sticky header populates layer_paint_order");
-    let gen_after_mount = rt.core().paint.layer_order_gen();
-    let order_after_mount = rt.core().paint.layer_paint_order().to_vec();
+    let (exp_order, exp_lifted) = reference_order(&cur);
+    assert_eq!(rt.core().paint.layer_paint_order(), exp_order.as_slice());
+    assert_eq!(rt.core().paint.has_lifted_anchors(), exp_lifted);
 
     // Streaming token update (same structure, memo reused in place): guard SKIPS rebuild.
+    let gen_before_stream = rt.core().paint.layer_order_gen();
     t += 1.0 / 60.0;
-    rt.update(|s, _| s.tokens = 1);
+    cur.tokens += 1;
+    rt.update(|s, _| s.tokens += 1);
     rt.frame(t);
-    assert_eq!(rt.core().paint.layer_order_gen(), gen_after_mount, "streaming commit must skip layer_paint_order rebuild");
-    assert_eq!(rt.core().paint.layer_paint_order(), order_after_mount.as_slice());
+    assert_eq!(rt.core().paint.layer_order_gen(), gen_before_stream, "streaming commit must skip layer_paint_order rebuild");
+    assert_eq!(rt.core().paint.layer_paint_order(), exp_order.as_slice());
 
-    // Confirm a fresh recomputation produces the exact same order.
-    rt.core_mut().update_layer_paint_order();
-    assert_eq!(rt.core().paint.layer_paint_order(), order_after_mount.as_slice());
-
-    let assert_rebuilds_and_matches = |rt: &mut Runtime<State>, t: &mut f64, label: &str, f: fn(&mut State)| {
+    // Never call `rt.core_mut().update_layer_paint_order()` on `rt` between steps: compare against
+    // a separate fresh `Runtime` so `rt`'s structural guard stays armed across every transition.
+    let assert_rebuilds_and_matches = |rt: &mut Runtime<State>, cur: &mut State, t: &mut f64, label: &str, expect_rearm: bool, f: fn(&mut State)| {
         let prev_gen = rt.core().paint.layer_order_gen();
         *t += 1.0 / 60.0;
+        f(cur);
         rt.update(|s, _| f(s));
         rt.frame(*t);
         assert_ne!(rt.core().paint.layer_order_gen(), prev_gen, "{label}: must rebuild layer_paint_order");
-        let got = rt.core().paint.layer_paint_order().to_vec();
-        let lifted = rt.core().paint.has_lifted_anchors();
-        rt.core_mut().update_layer_paint_order();
-        assert_eq!(rt.core().paint.layer_paint_order(), got.as_slice(), "{label}: order parity");
-        assert_eq!(rt.core().paint.has_lifted_anchors(), lifted, "{label}: lifted_anchors parity");
+        let (exp, exp_lift) = reference_order(cur);
+        assert_eq!(rt.core().paint.layer_paint_order(), exp.as_slice(), "{label}: order parity");
+        assert_eq!(rt.core().paint.has_lifted_anchors(), exp_lift, "{label}: lifted_anchors parity");
+
+        if expect_rearm {
+            let armed_gen = rt.core().paint.layer_order_gen();
+            *t += 1.0 / 60.0;
+            cur.tokens += 1;
+            rt.update(|s, _| s.tokens += 1);
+            rt.frame(*t);
+            assert_eq!(rt.core().paint.layer_order_gen(), armed_gen, "{label}: follow-up streaming commit must skip rebuild");
+            assert_eq!(rt.core().paint.layer_paint_order(), exp.as_slice(), "{label}: follow-up order parity");
+        }
     };
 
-    assert_rebuilds_and_matches(&mut rt, &mut t, "toggle raise", |s| s.raised = true);
-    assert_rebuilds_and_matches(&mut rt, &mut t, "change paint_order", |s| s.order = 3);
-    assert_rebuilds_and_matches(&mut rt, &mut t, "append child", |s| s.extra_child = true);
-    assert_rebuilds_and_matches(&mut rt, &mut t, "add anchored overlay", |s| s.show_above = true);
+    assert_rebuilds_and_matches(&mut rt, &mut cur, &mut t, "toggle raise", true, |s| s.raised = true);
+    assert_rebuilds_and_matches(&mut rt, &mut cur, &mut t, "change paint_order", true, |s| s.order = 3);
+    assert_rebuilds_and_matches(&mut rt, &mut cur, &mut t, "shift memo span before body", true, |s| s.prefix_before_memo = true);
+    assert_rebuilds_and_matches(&mut rt, &mut cur, &mut t, "reorder siblings", true, |s| s.swap_siblings = true);
+    assert_rebuilds_and_matches(&mut rt, &mut cur, &mut t, "append child", true, |s| s.extra_child = true);
+    assert_rebuilds_and_matches(&mut rt, &mut cur, &mut t, "add anchored overlay", false, |s| s.show_above = true);
 
     // Disabling all ordering features clears `layer_paint_order`.
     t += 1.0 / 60.0;

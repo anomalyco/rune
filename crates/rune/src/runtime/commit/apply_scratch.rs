@@ -60,6 +60,27 @@ pub(crate) struct ApplyScratch {
     pub(in crate::runtime) entering_ids: HashSet<NodeId>,
     /// Structural snapshot of the last `update_layer_paint_order` pass.
     pub(in crate::runtime) layer_order_guard: super::apply::scan::LayerOrderGuard,
+    /// `Scene::mutation_gen()` observed at the end of the previous `apply`, guarding
+    /// `assume_old_present` against external mutations through `Runtime::scene`.
+    pub(in crate::runtime) last_apply_scene_gen: Option<u64>,
+}
+
+impl CommitState {
+    #[inline]
+    pub(in crate::runtime) fn summary_ready_for_apply(
+        &self,
+        nodes_gen: u64,
+        present_len: usize,
+        total_len: usize,
+        nodes_ptr: usize,
+    ) -> bool {
+        self.apply_scratch.prev_summary.is_ready_for_apply(nodes_gen, present_len, total_len, nodes_ptr)
+    }
+
+    #[inline]
+    pub(in crate::runtime) fn advance_summary_gen(&mut self, nodes_gen: u64, ready_for_apply: bool) {
+        self.apply_scratch.prev_summary.advance_gen(nodes_gen, ready_for_apply);
+    }
 }
 
 impl ApplyScratch {
@@ -94,7 +115,7 @@ impl ApplyScratch {
         shrink_clear(&mut self.pruned, 16);
         self.unseen.rest();
         self.prev_summary.rest();
-        self.next_summary.rest();
+        self.next_summary.rest_clear();
         shrink_set(&mut self.entering_ids, 16);
     }
 }

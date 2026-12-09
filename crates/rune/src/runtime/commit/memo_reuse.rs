@@ -166,6 +166,22 @@ pub(in crate::runtime) fn any_outside_old_spans(
     false
 }
 
+/// Visits every index in `0..old_len` outside matching [`ReusedSpan`]s.
+#[inline]
+pub(in crate::runtime) fn for_each_outside_old_spans(
+    old_len: usize,
+    new_len: usize,
+    reused: &[ReusedSpan],
+    only_moved: bool,
+    spans_scratch: &mut Vec<(usize, usize)>,
+    mut f: impl FnMut(usize),
+) {
+    any_outside_old_spans(old_len, new_len, reused, only_moved, spans_scratch, |oi| {
+        f(oi);
+        false
+    });
+}
+
 fn push_clean_span(out: &mut Vec<CleanApplySpan>, new_start: usize, old_start: usize, len: usize) {
     if let Some(last) = out.last_mut()
         && last.new_start + last.len == new_start

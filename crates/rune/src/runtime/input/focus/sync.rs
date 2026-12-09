@@ -202,6 +202,12 @@ impl RuntimeCore {
         let old_path = self.kbd.focus.owned();
         let moved = old_path.as_deref() != next.as_deref();
         let was_built = std::mem::replace(&mut self.tree.built, false);
+        let summary_ready = self.commit.summary_ready_for_apply(
+            self.tree.nodes_gen(),
+            self.commit.memo.present_len.min(self.tree.nodes.len()),
+            self.tree.nodes.len(),
+            self.tree.nodes.as_ptr() as usize,
+        );
         std::mem::swap(&mut self.tree.nodes, nodes);
         self.nodes_replaced();
         let mut changed = self.set_focus_entry(app, next, keyboard, focus_machine::FocusPass::SyncAll { keep_entry }, select_all);
@@ -220,6 +226,9 @@ impl RuntimeCore {
         std::mem::swap(&mut self.tree.nodes, nodes);
         self.tree.built = was_built;
         self.nodes_replaced();
+        if summary_ready {
+            self.commit.advance_summary_gen(self.tree.nodes_gen(), true);
+        }
         if let Some((dirty, cb_shared, mut cb_tx)) = cb {
             changed |= dirty;
             if cb_shared { app.notify_state_changed(); }

@@ -69,6 +69,7 @@ impl RuntimeCore {
         // Parents precede children, so a remounting row passes its flag down its whole subtree.
         let old_present_len = self.commit.memo.present_len.min(self.tree.nodes.len());
         let prev_summary_valid = scratch.prev_summary.is_ready_for_apply(
+            self.tree.nodes_gen(),
             old_present_len,
             self.tree.nodes.len(),
             self.tree.nodes.as_ptr() as usize,
@@ -150,9 +151,9 @@ impl RuntimeCore {
         let mut live_by_id = HashMap::default();
         let mut exit_parents = HashSet::default();
         // Growth stacks: rows of a stack that existed before grow; a new stack mounts settled.
-        if let Some(&start) = next_summary.growth.first() {
+        if !next_summary.growth.is_empty() {
             self.apply_growth_stacks(
-                start, &nodes, &taffy, tx, &mut scratch, &held, &unseen_ids,
+                &next_summary.growth, &nodes, &taffy, tx, &mut scratch, &held, &unseen_ids,
                 first, concealing, instant, cut, now, scale, &mut live_by_id, &mut exit_parents,
             );
         }
@@ -164,9 +165,15 @@ impl RuntimeCore {
 
         let can_skip_apply = !first && !tx.commit.lands() && !concealing && reduced_motion_unchanged && anchor_unchanged && !self.scene.tracing();
         if !scratch.entering_ids.is_empty() {
-            scratch.entering_ids.retain(|&id| self.scene.phase(id) != Some(PresencePhase::Present));
+            scratch.entering_ids.retain(|&id| matches!(self.scene.phase(id), Some(p) if p != PresencePhase::Present));
         }
-        let assume_old_present = prev_summary_valid && !culled_any && self.scene.exiting().is_empty() && self.scene.len() >= old_present_len;
+        // Every node in `0..old_present_len` was inserted by the previous `apply`, and matching
+        // `last_apply_scene_gen` proves no presence-mutating `Scene` call (including external
+        // mutations through `Runtime::scene`) occurred since then.
+        let assume_old_present = prev_summary_valid
+            && !culled_any
+            && self.scene.exiting().is_empty()
+            && scratch.last_apply_scene_gen == Some(self.scene.mutation_gen());
         let mut skip_spans = std::mem::take(&mut self.commit.memo.skip_scratch);
         self.commit.clean_apply_spans_with_summary(
             &self.tree, &self.scene, &self.motion, &live_by_id, Some(&next_summary), &scratch.entering_ids, assume_old_present, old_present_len,
@@ -703,6 +710,7 @@ impl RuntimeCore {
         next_summary.mark_valid(self.tree.nodes_gen(), present_len, self.tree.nodes.len(), self.tree.nodes.as_ptr() as usize);
         scratch.next_summary = std::mem::take(&mut scratch.prev_summary);
         scratch.prev_summary = next_summary;
+        scratch.last_apply_scene_gen = Some(self.scene.mutation_gen());
         self.commit.apply_scratch = scratch;
         self.commit.memo.commit_flattened(&self.tree.nodes, present_len, memo_flattened, memo_reused);
         if self.commit.retained.is_active() || kind == relayout::CommitKind::Retained {
