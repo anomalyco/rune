@@ -7,6 +7,7 @@ use bytemuck::Zeroable;
 pub(crate) mod affine;
 mod bindings;
 mod encode;
+pub(crate) mod mask;
 mod plan;
 mod rest;
 use bindings::PageBindings;
@@ -47,6 +48,9 @@ pub(crate) const MAX_CACHE_DIM: u32 = 4096;
 #[path = "layers/plan_frame_tests.rs"]
 mod plan_frame_tests;
 #[cfg(test)]
+#[path = "layers/mask_tests.rs"]
+mod mask_tests;
+#[cfg(test)]
 #[path = "../runtime/layer_tests.rs"]
 mod tests;
 #[cfg(test)]
@@ -79,11 +83,11 @@ pub(super) struct Layers {
     spare: Vec<Target>,
     stack: Vec<usize>,
     pub(super) pipelines: Vec<(wgpu::TextureFormat, wgpu::RenderPipeline)>,
-    pub(in crate::render) affine: Option<affine::AffinePipelines>,
+    pub(in crate::render) affine: Option<affine::AffinePipelines>, pub(in crate::render) mask: Option<mask::MaskPipelines>,
     pub additive: Option<(wgpu::RenderPipeline, wgpu::RenderPipeline)>,
     pub blur: Option<layer_blur::Pipeline>,
     pub(super) element_shaders: Option<element_shader::Cache>,
-    pub(super) pending_shaders: Vec<element_shader::ElementShaderDraw>,
+    pub(super) pending_shaders: Vec<element_shader::ElementShaderDraw>, pub(super) pending_masks: Vec<mask::LayerMaskDraw>,
     pub(super) viewport: (u32, u32),
     page_bindings: PageBindings,
     allocations: u64,
@@ -149,7 +153,7 @@ impl Layers {
         self.plan.iter().enumerate().all(|(i, l)| match self.planner.dispositions.get(i) {
             Some(Disposition::Inline | Disposition::Skip) | None => true,
             Some(Disposition::Render { .. } | Disposition::Cached { .. }) => {
-                l.turn.is_none() && !l.free && l.blur == 0.0 && l.shader.is_none()
+                l.turn.is_none() && !l.free && l.blur == 0.0 && l.shader.is_none() && l.mask.is_none()
             }
         })
     }
@@ -188,11 +192,11 @@ impl Default for Layers {
             retained: Vec::new(),
             spare: Vec::new(),
             stack: Vec::new(),
-            pipelines: Vec::new(), affine: None,
+            pipelines: Vec::new(), affine: None, mask: None,
             additive: None,
             blur: None,
             element_shaders: None,
-            pending_shaders: Vec::new(),
+            pending_shaders: Vec::new(), pending_masks: Vec::new(),
             viewport: (0, 0),
             page_bindings: PageBindings::default(),
             allocations: 0,
@@ -303,9 +307,8 @@ impl Renderer {
         }
         self.layers.plan.clear();
         self.layers.stack.clear();
-        if !self.layers.pending_shaders.is_sorted_by_key(|s| s.layer_instance) {
-            self.layers.pending_shaders.sort_by_key(|s| s.layer_instance);
-        }
+        if !self.layers.pending_shaders.is_sorted_by_key(|s| s.layer_instance) { self.layers.pending_shaders.sort_by_key(|s| s.layer_instance); }
+        if !self.layers.pending_masks.is_sorted_by_key(|m| m.layer_instance) { self.layers.pending_masks.sort_by_key(|m| m.layer_instance); }
         for (index, i) in instances.iter().enumerate() {
             if i.kind() == Some(Kind::Layer) {
                     let parent = self.layers.stack.last().copied();
@@ -329,9 +332,8 @@ impl Renderer {
                     let blur = layer_blur::sigma(i.params[2]);
                     let cache = (i.params[3] == 1.0).then(|| (unpack_u64_f32(i.radii), unpack_u64_f32(i.uv)));
                     let cached_hit = cache.is_some_and(|key| self.layers.retained.iter().any(|t| t.cache == Some(key)));
-                    let shader = (i.params[3] == LAYER_SHADER_PARAM)
-                        .then(|| self.layers.pending_shaders.binary_search_by_key(&(index as u32), |s| s.layer_instance).ok())
-                        .flatten();
+                    let shader = (i.params[3] == LAYER_SHADER_PARAM).then(|| self.layers.pending_shaders.binary_search_by_key(&(index as u32), |s| s.layer_instance).ok()).flatten();
+                    let mask = (i.params[3] == LAYER_MASK_PARAM).then(|| self.layers.pending_masks.binary_search_by_key(&(index as u32), |m| m.layer_instance).ok()).flatten();
                     let turn = i.layer_transform();
                     let planned = if turn.is_some_and(LayerTransform::is_singular) { Planned::Hidden } else { planned };
                     let parent_free = parent.is_some_and(|p| self.layers.plan[p].free);
@@ -361,8 +363,7 @@ impl Renderer {
                         fade: i.fade,
                         opacity,
                         blend: if i.params[0] == 1.0 { Blend::PlusLighter } else { Blend::SourceOver },
-                        blur,
-                        shader,
+                        blur, shader, mask,
                         support: parent.map_or(0.0, |p| self.layers.plan[p].support) + (3.0 * blur).ceil(),
                         cache,
                         cached_hit,
@@ -435,6 +436,7 @@ impl Renderer {
             layers.planner.decide(&layers.plan, &pools, layers.cache_budget, isolate, max_dim, self.max_texture_dim);
             self.commit(device);
             self.paint_layers(device, &staging);
+            self.upload_layer_masks(device, &staging);
         }
         for t in &mut self.layers.retained {
             t.clear_page_bindings();
@@ -661,9 +663,9 @@ impl Renderer {
         for l in &mut self.layers.plan {
             if !add { l.blend = Blend::SourceOver; }
             if !blur { l.blur = 0.0; }
-            if !isolate { l.shader = None; }
+            if !isolate { l.shader = None; l.mask = None; }
         }
-        if isolate { self.ensure_affine_layer_pipelines(device, add && plus_lighter); }
+        if isolate { self.ensure_affine_layer_pipelines(device, add && plus_lighter); self.ensure_mask_layer_pipelines(device, add && plus_lighter); }
         isolate
     }
 
@@ -671,7 +673,7 @@ impl Renderer {
     fn isolates(&self, index: usize) -> bool {
         let l = &self.layers.plan[index];
         let additive_parent = l.parent.is_some_and(|p| self.layers.plan[p].blend == Blend::PlusLighter);
-        spec_isolates(l.cache.is_some(), l.shader.is_some(), l.opacity, l.blend, additive_parent, l.blur, l.fade, l.clip, l.turn.is_some(), l.hole)
+        spec_isolates(l.cache.is_some(), l.shader.is_some() || l.mask.is_some(), l.opacity, l.blend, additive_parent, l.blur, l.fade, l.clip, l.turn.is_some(), l.hole)
     }
 
     pub(super) fn add_layer_format(&mut self, device: &wgpu::Device, format: wgpu::TextureFormat) {
@@ -693,6 +695,7 @@ impl Renderer {
         });
         self.layers.pipelines.push((format, pipeline));
         if let Some(a) = &mut self.layers.affine { a.ensure(device, format, Blend::SourceOver); }
+        if let Some(m) = &mut self.layers.mask { m.ensure(device, format, Blend::SourceOver); }
     }
 
     fn layer_target(&self, mut layer: Option<usize>) -> Option<usize> {
@@ -764,7 +767,7 @@ pub(super) fn needed_layer_features(instances: &[Instance]) -> (bool, bool, bool
                 if !hidden {
                     let sigma = layer_blur::sigma(i.params[2]);
                     let cache = i.params[3] == 1.0;
-                    let shader = i.params[3] == LAYER_SHADER_PARAM;
+                    let shader = i.params[3] == LAYER_SHADER_PARAM || i.params[3] == LAYER_MASK_PARAM;
                     let turn = i.layer_transform().is_some();
                     let hole = if cache { [0.0; 4] } else { i.radii };
                     let blend = if additive { Blend::PlusLighter } else { Blend::SourceOver };

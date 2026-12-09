@@ -633,6 +633,7 @@ pub(crate) fn prepare_gpu_resources_with(
     before_surfaces(renderer, rt);
     renderer.prepare_surfaces(&gpu.device, &gpu.queue, &rt.surfaces, size);
     renderer.set_element_shaders(rt.element_shaders());
+    renderer.set_layer_masks(rt.layer_masks());
     if async_surfaces {
         renderer.set_frame_wake(rt.live_wake());
     }
@@ -718,6 +719,7 @@ pub(crate) fn draw_ui(
 ) {
     renderer.set_fade_stops(rt.fade_stops());
     renderer.set_element_shaders(rt.element_shaders());
+    renderer.set_layer_masks(rt.layer_masks());
     renderer.prepare_ui(&gpu.device, &gpu.queue, &mut rt.text.atlas, &rt.instances, size);
     renderer.draw(encoder, target, clear);
 }

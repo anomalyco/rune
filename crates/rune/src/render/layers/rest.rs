@@ -115,6 +115,8 @@ impl Layers {
                     turn[0], turn[1], turn[2], turn[3], turn[4], turn[5], turn[6],
                     l.fade[0], l.fade[1], l.fade[2], l.fade[3],
                     f32_bits(l.hole[0]), f32_bits(l.hole[1]), f32_bits(l.hole[2]), f32_bits(l.hole[3]),
+                    l.mask.and_then(|m| self.pending_masks.get(m)).map_or(0, |d| d.state_hash as u32),
+                    l.mask.and_then(|m| self.pending_masks.get(m)).map_or(0, |d| (d.state_hash >> 32) as u32),
                 ];
                 mix_words(&mut h1, &mut h2, &words);
                 depth += 1;
@@ -157,7 +159,7 @@ impl Layers {
                 Some(d @ (Disposition::Render { .. } | Disposition::Cached { .. })) => d,
                 Some(Disposition::Inline | Disposition::Skip) | None => continue,
             };
-            if l.shader.is_some() {
+            if l.shader.is_some() || l.mask.is_some() {
                 self.hazards.has_shader = true;
                 continue;
             }
@@ -307,6 +309,7 @@ impl Renderer {
     pub(in crate::render) fn drop_layer_pipelines(&mut self, targets: bool) {
         self.layers.pipelines.clear();
         self.layers.affine = None;
+        self.layers.mask = None;
         if targets {
             self.layers.targets.clear();
             self.layers.retained.clear();
@@ -343,6 +346,7 @@ impl Renderer {
         self.layers.additive = None;
         self.layers.blur = None;
         self.layers.element_shaders = None;
+        self.layers.mask = None;
         self.layers.cache_render_pending.store(false, std::sync::atomic::Ordering::Relaxed);
         if !self.layers.is_explicit_format(old_layer_fmt) {
             self.extra.retain(|(f, _)| *f != old_layer_fmt);

@@ -495,6 +495,7 @@ fn scope_needs_gpu(scene: &Scene<'_>, begin: &Instance, inner: &[Instance]) -> b
     if !scene.srgb_blend
         || begin.params[2] != 0.0
         || begin.params[3] == super::super::LAYER_SHADER_PARAM
+        || begin.params[3] == super::super::LAYER_MASK_PARAM
         || begin.is_affine_layer()
         || begin.border[1] != 0.0
     {
@@ -505,6 +506,7 @@ fn scope_needs_gpu(scene: &Scene<'_>, begin: &Instance, inner: &[Instance]) -> b
         Some(Kind::Layer) => {
             inst.params[2] != 0.0
                 || inst.params[3] == super::super::LAYER_SHADER_PARAM
+                || inst.params[3] == super::super::LAYER_MASK_PARAM
                 || inst.is_affine_layer()
                 || (inst.border[1] != 0.0 && super::bin::quarter(inst).is_none())
         }

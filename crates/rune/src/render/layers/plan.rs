@@ -25,6 +25,7 @@ pub(super) struct Layer {
     pub(super) blend: Blend,
     pub(super) blur: f32,
     pub(super) shader: Option<usize>,
+    pub(super) mask: Option<usize>,
     pub(super) support: f32,
     /// The node and signature `El::cache` asked to keep it under.
     pub(super) cache: Option<(u64, u64)>,
@@ -180,10 +181,12 @@ pub(crate) fn isolated_surfaces(
                 let blur = layer_blur::sigma(inst.params[2]);
                 let cache = inst.params[3] == 1.0;
                 let shader = inst.params[3] == LAYER_SHADER_PARAM;
+                let mask = inst.params[3] == LAYER_MASK_PARAM;
                 let turn = inst.layer_transform().is_some();
                 let hole = if cache { 0.0 } else { inst.radii[3] };
                 let isolates = cache
                     || shader
+                    || mask
                     || opacity != 1.0
                     || additive
                     || parent_additive
@@ -491,7 +494,7 @@ impl Planner {
             // group draws straight into its parent too (`Renderer::draw_layer_range`). That keeps a
             // clipped pane's video in the window's own pass, where its own layer can show it.
             let scissor_clip = is_scissor_clip(layer.clip, layer.fade);
-            if cache.is_none() && layer.shader.is_none() && layer.opacity == 1.0 && layer.blend == Blend::SourceOver && !additive_parent
+            if cache.is_none() && layer.shader.is_none() && layer.mask.is_none() && layer.opacity == 1.0 && layer.blend == Blend::SourceOver && !additive_parent
                 && layer.blur == 0.0 && layer.fade[3] == 0 && scissor_clip
                 && layer.turn.is_none() && layer.hole[3] == 0.0 {
                 self.dispositions[index] = Disposition::Inline;

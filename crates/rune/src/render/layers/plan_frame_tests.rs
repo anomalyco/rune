@@ -441,6 +441,7 @@ fn in_place_rejects_active_element_shader_layers() {
         blend: Blend::SourceOver,
         blur: 0.0,
         shader,
+        mask: None,
         support: 0.0,
         cache: None,
         cached_hit: false,

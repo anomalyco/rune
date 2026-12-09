@@ -20,7 +20,7 @@
 //!    cascading overlapping `BackdropBlur` chains (cf. #4370) remain conservatively whole-frame.
 
 use super::cull::{effect_pixel_bounds, rect_empty, rect_union, u32_rect_to_i32};
-use super::{DamageState, INSTANCE_WORDS, Instance, Kind, LAYER_SHADER_PARAM, MAX_RECTS, Renderer};
+use super::{DamageState, INSTANCE_WORDS, Instance, Kind, LAYER_MASK_PARAM, LAYER_SHADER_PARAM, MAX_RECTS, Renderer};
 use crate::render::backdrop_blur;
 
 /// Canonical IEEE-754 `f32` bit pattern with `-0.0` normalized to `+0.0`.
@@ -447,6 +447,7 @@ pub(super) fn check_patched_slots(
                 || !inst.border[1].is_finite()
                 || inst.border[1] != 0.0
                 || inst.params[3] == LAYER_SHADER_PARAM
+                || inst.params[3] == LAYER_MASK_PARAM
                 || inst.is_affine_layer())
     };
     for &slot in slots {

@@ -145,6 +145,7 @@ pub(crate) use instance::LAYER_AFFINE_PARAM;
 pub(crate) use instance::unpack_u64_f32;
 pub(crate) use instance::word;
 pub(crate) use element_shader::{ElementShaderDraw, LAYER_SHADER_PARAM};
+pub(crate) use layers::mask::{LAYER_MASK_PARAM, LayerMaskDraw};
 pub(crate) use layers::MAX_CACHE_DIM;
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) use warmup::park_gpu;
@@ -558,6 +559,12 @@ impl Renderer {
     pub(crate) fn set_element_shaders(&mut self, shaders: &[ElementShaderDraw]) {
         self.layers.pending_shaders.clear();
         self.layers.pending_shaders.extend_from_slice(shaders);
+    }
+
+    /// Supplies this frame's linear-gradient alpha mask records ahead of `prepare` / `prepare_ui`.
+    pub(crate) fn set_layer_masks(&mut self, masks: &[LayerMaskDraw]) {
+        self.layers.pending_masks.clear();
+        self.layers.pending_masks.extend_from_slice(masks);
     }
 
     pub fn fade_stops(&self) -> [f32; 2] {
