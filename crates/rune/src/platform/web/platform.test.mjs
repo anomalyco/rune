@@ -1632,3 +1632,95 @@ test('printPdf, printHtml, and printRgbaPages mount hidden iframe, invoke print,
         else delete globalThis.setTimeout;
     }
 });
+
+test('objectUrl and writeClipboard copy SharedArrayBuffer-backed views before constructing Blob', async () => {
+    const origBlobDesc = Object.getOwnPropertyDescriptor(globalThis, 'Blob');
+    const origURLDesc = Object.getOwnPropertyDescriptor(globalThis, 'URL');
+    const origNavDesc = Object.getOwnPropertyDescriptor(globalThis, 'navigator');
+    const origCIDesc = Object.getOwnPropertyDescriptor(globalThis, 'ClipboardItem');
+    const OrigBlob = globalThis.Blob;
+    // Node's built-in Blob accepts SharedArrayBuffer-backed views, whereas browsers enforce the
+    // WebIDL File API requirement and throw TypeError (threaded wasm linear memory).
+    class StrictBlob extends OrigBlob {
+        constructor(parts = [], options) {
+            for (const part of parts) {
+                if (
+                    part instanceof SharedArrayBuffer ||
+                    (ArrayBuffer.isView(part) && part.buffer instanceof SharedArrayBuffer)
+                ) {
+                    throw new TypeError(
+                        "Failed to construct 'Blob': The provided ArrayBufferView value must not be shared.",
+                    );
+                }
+            }
+            super(parts, options);
+        }
+    }
+    try {
+        Object.defineProperty(globalThis, 'Blob', { value: StrictBlob, configurable: true, writable: true });
+
+        // Non-zero byteOffset subview over SharedArrayBuffer, matching wasm-bindgen `&[u8]` views.
+        const sab = new SharedArrayBuffer(12);
+        const full = new Uint8Array(sab);
+        full.set([0xde, 0xad, 0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0xbe, 0xef]);
+        const pngView = new Uint8Array(sab, 2, 8);
+        const expected = [0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a];
+
+        const createdBlobs = [];
+        Object.defineProperty(globalThis, 'URL', {
+            value: {
+                createObjectURL(blob) {
+                    createdBlobs.push(blob);
+                    return `blob:cursor-${createdBlobs.length}`;
+                },
+                revokeObjectURL() {},
+            },
+            configurable: true,
+            writable: true,
+        });
+
+        const url = platform.objectUrl(pngView, 'image/png');
+        assert.equal(url, 'blob:cursor-1');
+        assert.equal(createdBlobs.length, 1);
+        assert.equal(createdBlobs[0].type, 'image/png');
+        assert.deepEqual([...new Uint8Array(await createdBlobs[0].arrayBuffer())], expected);
+
+        let writtenItems = null;
+        class FakeClipboardItem {
+            constructor(forms) {
+                this.forms = forms;
+            }
+        }
+        Object.defineProperty(globalThis, 'ClipboardItem', {
+            value: FakeClipboardItem,
+            configurable: true,
+            writable: true,
+        });
+        Object.defineProperty(globalThis, 'navigator', {
+            value: {
+                clipboard: {
+                    write: async (items) => { writtenItems = items; },
+                },
+            },
+            configurable: true,
+            writable: true,
+        });
+
+        await platform.writeClipboard('', '', pngView);
+        assert.equal(writtenItems.length, 1);
+        assert.equal(writtenItems[0].forms['image/png'].type, 'image/png');
+        assert.deepEqual(
+            [...new Uint8Array(await writtenItems[0].forms['image/png'].arrayBuffer())],
+            expected,
+        );
+    } finally {
+        if (origBlobDesc) Object.defineProperty(globalThis, 'Blob', origBlobDesc);
+        else delete globalThis.Blob;
+        if (origURLDesc) Object.defineProperty(globalThis, 'URL', origURLDesc);
+        else delete globalThis.URL;
+        if (origNavDesc) Object.defineProperty(globalThis, 'navigator', origNavDesc);
+        else delete globalThis.navigator;
+        if (origCIDesc) Object.defineProperty(globalThis, 'ClipboardItem', origCIDesc);
+        else delete globalThis.ClipboardItem;
+    }
+});
