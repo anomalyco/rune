@@ -15,6 +15,9 @@ pub(in crate::runtime) struct CyclePaint {
     /// only the slots can differ.
     paint: u64,
     generation: u64,
+    /// Loops in `MotionState::loops` that paint reached in view (or painted into a layer/cache),
+    /// which `loop_step` must account for; loops culled out of view are omitted.
+    drawn_loops: Vec<usize>,
     slots: Vec<Slot>,
     rotations: Vec<RotationSlot>,
     pub(super) slides: Vec<super::slide::Slide>,
@@ -327,6 +330,7 @@ impl CyclePaint {
 
     pub(in crate::runtime) fn rest(&mut self) {
         use crate::runtime::rest::shrink_vec;
+        shrink_vec(&mut self.drawn_loops, 32);
         shrink_vec(&mut self.slots, 16);
         shrink_vec(&mut self.rotations, 16);
         shrink_vec(&mut self.slides, 16);
@@ -344,6 +348,7 @@ impl CyclePaint {
     pub(in crate::runtime) fn begin(&mut self, generation: u64) {
         self.paint += 1;
         self.generation = generation;
+        self.drawn_loops.clear();
         self.slots.clear();
         self.rotations.clear();
         self.slides.clear();

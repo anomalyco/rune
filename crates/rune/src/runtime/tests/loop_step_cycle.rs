@@ -577,3 +577,280 @@ fn cycle_subtree_refusals_nested_loop_input_layer_lifted_zero_stop_and_visibilit
     }
     assert!(run(leaf_with_brightness).is_err(), "un-isolated leaf with brightness must refuse");
 }
+
+#[test]
+fn offscreen_cycle_and_rotation_keep_visible_loops_on_loop_step_and_resume_on_scroll() {
+    fn spinner_dots(prefix: &str, fps: f32) -> El {
+        let mut box_el = el().key(format!("{prefix}-box")).size(24.0, 24.0);
+        for d in 0..4 {
+            let phase = d as f32 * 0.25;
+            box_el = box_el.child(
+                el().key(format!("{prefix}-d{d}"))
+                    .absolute((d % 2) as f32 * 10.0, (d / 2) as f32 * 10.0)
+                    .size(6.0, 6.0)
+                    .fill(Color::WHITE)
+                    .a11y_hidden()
+                    .cycle(Cycle { period: 1.0, phase, stops: CYCLE_STOPS, still: 0.5, fps }),
+            );
+        }
+        box_el
+    }
+
+    // 1. One visible stepped cycle cluster + one scrolled far out of view (y = 5000).
+    fn cycle_view(_: &(), _: &mut Cx<()>) -> El {
+        col().size(400.0, 300.0)
+            .child(spinner_dots("top", 30.0))
+            .child(
+                col().key("scroll")
+                    .size(400.0, 260.0)
+                    .scroll(crate::ScrollSpec { stick_bottom: false })
+                    .child(el().key("pad-top").size(400.0, 200.0))
+                    .child(spinner_dots("mid", 30.0))
+                    .child(el().key("pad-bot").size(400.0, 4800.0))
+                    .child(spinner_dots("far", 30.0)),
+            )
+    }
+
+    let mut stepped = Runtime::new((), cycle_view, (400.0, 300.0), Env::new(true, 1.0));
+    let mut ordinary = Runtime::new((), cycle_view, (400.0, 300.0), Env::new(true, 1.0));
+    set_wall_clock(&mut stepped, 0.0);
+    ordinary.wall_start = stepped.wall_start;
+
+    assert!(!stepped.frame(0.0), "stepped cycles sleep on loop_wake");
+    ordinary.core_mut().set_loop_check_clock(stepped.clock);
+    ordinary.frame(0.0);
+
+    // At scroll y = 0: "top" (4 dots) and "mid" (4 dots) are in view; "far" (4 dots at y ~ 5024) is culled.
+    let paint0 = stepped.core().paint_count();
+    let due = stepped.wake_deadline().expect("visible stepped cycles arm wake");
+    set_wall_clock(&mut stepped, due + 0.001);
+    let patched = stepped
+        .core_mut()
+        .loop_step(due + 0.001)
+        .unwrap_or_else(|why| panic!("offscreen cycle must not refuse loop_step: {why}"));
+    assert_eq!(patched.len(), 8, "steps only the 8 visible dots, not the 4 offscreen dots");
+    assert_eq!(stepped.core().paint_count(), paint0, "loop_step skips full paint");
+    ordinary.core_mut().set_loop_check_clock(stepped.clock);
+    ordinary.frame(due + 0.001);
+    assert_instances_close(&stepped.instances, &ordinary.instances, 0.0, "cycle with offscreen peer");
+
+    // Web paint_cycle_tick also succeeds while the offscreen cycle is culled.
+    let mut web = Runtime::new((), cycle_view, (400.0, 300.0), Env::new(true, 1.0));
+    set_wall_clock(&mut web, 0.0);
+    assert!(!web.frame(0.0));
+    let web_due = web.wake_deadline().expect("web wake armed");
+    set_wall_clock(&mut web, web_due + 0.001);
+    assert!(web.core_mut().paint_cycle_tick(), "web paint_cycle_tick succeeds with offscreen cycles");
+
+    // Scroll "far" into view (now "mid" is scrolled above, "top" + "far" are in view: still 8 dots).
+    // Run one extra frame past the instant-scroll hover hold (`NUDGE_HOLD = 2/60s`) so `keep.mixed` clears.
+    stepped.update(|_, tx| tx.scroll_to_instant("scroll", 0.0, 5000.0));
+    ordinary.update(|_, tx| tx.scroll_to_instant("scroll", 0.0, 5000.0));
+    for _ in 0..2 {
+        let t_next = stepped.clock + 0.05;
+        set_wall_clock(&mut stepped, t_next);
+        stepped.frame(0.05);
+        ordinary.core_mut().set_loop_check_clock(stepped.clock);
+        ordinary.frame(0.05);
+    }
+
+    let paint1 = stepped.core().paint_count();
+    assert!(paint1 > paint0, "scroll repainted to bring offscreen cycle into view");
+    let due2 = stepped.wake_deadline().expect("scrolled-in cycle arms wake");
+    let dt2 = due2 + 0.001 - stepped.clock;
+    set_wall_clock(&mut stepped, due2 + 0.001);
+    let patched2 = stepped
+        .core_mut()
+        .loop_step(dt2)
+        .unwrap_or_else(|why| panic!("scrolled-in cycle must take loop_step: {why}"));
+    assert_eq!(patched2.len(), 8, "steps both visible top and scrolled-in far dots");
+    assert_eq!(stepped.core().paint_count(), paint1, "loop_step resumes after scroll");
+    ordinary.core_mut().set_loop_check_clock(stepped.clock);
+    ordinary.frame(dt2);
+    assert_instances_close(&stepped.instances, &ordinary.instances, 0.0, "cycle after scroll into view");
+
+    // Virtual-clock loop_step_checked parity with both visible + offscreen cycles.
+    let mut checked = Runtime::new((), cycle_view, (400.0, 300.0), Env::new(true, 1.0));
+    checked.frame(0.0);
+    let c_due = checked.wake_deadline().expect("checked wake");
+    assert_eq!(checked.core_mut().loop_step_checked(c_due + 0.001), Err("checked against an ordinary frame"));
+    checked.frame(c_due + 0.001);
+    assert_eq!(checked.core_mut().loop_checked(), Some((0, 0.0)));
+
+    // 2. Visible Rotation + scrolled-out Rotation; scroll brings both into view.
+    fn rotation_view(_: &(), _: &mut Cx<()>) -> El {
+        col().size(200.0, 200.0)
+            .child(
+                icon(&STATIC_DOT_ICON, 16.0)
+                    .key("vis-spin")
+                    .color(Color::WHITE)
+                    .looping(rune_motion::LoopSpec::rotation(1.0)),
+            )
+            .child(
+                col().key("scroll")
+                    .size(200.0, 160.0)
+                    .scroll(crate::ScrollSpec { stick_bottom: false })
+                    .child(el().size(200.0, 600.0))
+                    .child(
+                        icon(&STATIC_DOT_ICON, 16.0)
+                            .key("hid-spin")
+                            .color(Color::WHITE)
+                            .looping(rune_motion::LoopSpec::rotation(1.0)),
+                    ),
+            )
+    }
+
+    let mut rot = Runtime::new((), rotation_view, (200.0, 200.0), Env::new(true, 1.0));
+    set_wall_clock(&mut rot, 0.0);
+    assert!(rot.frame(0.0));
+    let rot_paint0 = rot.core().paint_count();
+    set_wall_clock(&mut rot, 1.0 / 60.0);
+    let rot_patched = rot
+        .core_mut()
+        .loop_step(1.0 / 60.0)
+        .unwrap_or_else(|why| panic!("offscreen rotation must not refuse loop_step: {why}"));
+    assert_eq!(rot_patched.len(), 1, "patches only the visible rotation");
+    assert_eq!(rot.core().paint_count(), rot_paint0);
+
+    // Scroll hidden rotation into view and clear the instant-scroll hover hold: now BOTH rotations step via loop_step.
+    rot.update(|_, tx| tx.scroll_to_instant("scroll", 0.0, 600.0));
+    for _ in 0..2 {
+        let t_next = rot.clock + 0.05;
+        set_wall_clock(&mut rot, t_next);
+        assert!(rot.frame(0.05));
+    }
+    let rot_paint1 = rot.core().paint_count();
+    let t_step = rot.clock + 1.0 / 60.0;
+    set_wall_clock(&mut rot, t_step);
+    let rot_both = rot
+        .core_mut()
+        .loop_step(1.0 / 60.0)
+        .unwrap_or_else(|why| panic!("both visible rotations must step via loop_step: {why}"));
+    assert_eq!(rot_both.len(), 2, "patches both visible rotations once scrolled into view");
+    assert_eq!(rot.core().paint_count(), rot_paint1);
+
+    let mut rot_chk = Runtime::new((), rotation_view, (200.0, 200.0), Env::new(true, 1.0));
+    rot_chk.frame(0.0);
+    assert_eq!(rot_chk.core_mut().loop_step_checked(1.0 / 60.0), Err("checked against an ordinary frame"));
+    rot_chk.frame(1.0 / 60.0);
+    assert_eq!(rot_chk.core_mut().loop_checked(), Some((0, 0.0)));
+}
+
+#[test]
+fn offscreen_only_loops_arm_no_wake_and_cost_zero_frames() {
+    fn offscreen_cycle(_: &(), _: &mut Cx<()>) -> El {
+        col().key("scroll")
+            .size(200.0, 120.0)
+            .scroll(crate::ScrollSpec { stick_bottom: false })
+            .child(el().size(200.0, 2000.0))
+            .child(el().key("dot").size(16.0, 16.0).fill(Color::WHITE).a11y_hidden().cycle(cycle(30.0)))
+    }
+    fn offscreen_rotation(_: &(), _: &mut Cx<()>) -> El {
+        col().key("scroll")
+            .size(200.0, 120.0)
+            .scroll(crate::ScrollSpec { stick_bottom: false })
+            .child(el().size(200.0, 2000.0))
+            .child(
+                icon(&STATIC_DOT_ICON, 16.0)
+                    .key("spin")
+                    .color(Color::WHITE)
+                    .looping(rune_motion::LoopSpec::rotation(1.0)),
+            )
+    }
+
+    for (label, view) in [
+        ("offscreen cycle", offscreen_cycle as fn(&(), &mut Cx<()>) -> El),
+        ("offscreen rotation", offscreen_rotation as fn(&(), &mut Cx<()>) -> El),
+    ] {
+        let mut rt = Runtime::new((), view, (200.0, 120.0), Env::new(true, 1.0));
+        set_wall_clock(&mut rt, 0.0);
+        assert!(!rt.frame(0.0), "{label}: must not animate");
+        assert_eq!(rt.wake_deadline(), None, "{label}: must arm no loop wake");
+        assert_eq!(rt.core().ambient, None, "{label}: must set no ambient interval");
+        set_wall_clock(&mut rt, 0.05);
+        assert_eq!(rt.core_mut().loop_step(0.05), Err("no loop"), "{label}: loop_step reports no visible loop");
+        assert!(!rt.core_mut().paint_cycle_tick(), "{label}: paint_cycle_tick stays idle");
+    }
+}
+
+#[test]
+fn visible_non_patchable_loop_still_refuses_beside_offscreen_loop() {
+    // 1. Visible blurred cycle beside an offscreen cycle: must still refuse with the visible reason.
+    fn blurred_and_offscreen(_: &(), _: &mut Cx<()>) -> El {
+        col().size(200.0, 160.0)
+            .child(el().key("good").size(16.0, 16.0).fill(Color::WHITE).a11y_hidden().cycle(cycle(20.0)))
+            .child(el().key("blurred").size(16.0, 16.0).fill(RED).blur(2.0).a11y_hidden().cycle(cycle(20.0)))
+            .child(
+                col().key("scroll")
+                    .size(200.0, 100.0)
+                    .scroll(crate::ScrollSpec { stick_bottom: false })
+                    .child(el().size(200.0, 2000.0))
+                    .child(el().key("off").size(16.0, 16.0).fill(Color::WHITE).a11y_hidden().cycle(cycle(20.0))),
+            )
+    }
+
+    let mut rt = Runtime::new((), blurred_and_offscreen, (200.0, 160.0), Env::new(true, 1.0));
+    set_wall_clock(&mut rt, 0.0);
+    assert!(!rt.frame(0.0));
+    let due = rt.wake_deadline().expect("wake armed");
+    set_wall_clock(&mut rt, due + 0.001);
+    assert_eq!(
+        rt.core_mut().loop_step(due + 0.001),
+        Err("a cycle in a layer"),
+        "visible non-patchable cycle must still refuse with its own reason, never 'a cycle out of sight'",
+    );
+
+    // 2. Visible slide starting outside its clip beside a visible cycle must still refuse (loop_vis is true).
+    fn slide_sweeping_into_view(_: &(), _: &mut Cx<()>) -> El {
+        let spec = rune_motion::LoopSpec::slide(1.0, [-1.0, 0.0], [4.0, 0.0]).easing(rune_motion::Easing::LINEAR);
+        col().size(200.0, 120.0)
+            .child(el().key("dot").size(16.0, 16.0).fill(Color::WHITE).a11y_hidden().cycle(cycle(20.0)))
+            .child(
+                row().key("track")
+                    .size(100.0, 8.0)
+                    .clip_soft(0.0)
+                    .child(el().key("bar").w_frac(0.25).h_full().fill(Color::WHITE).looping(spec)),
+            )
+    }
+
+    let mut sl = Runtime::new((), slide_sweeping_into_view, (200.0, 120.0), Env::new(true, 1.0));
+    set_wall_clock(&mut sl, 0.0);
+    assert!(sl.frame(0.0), "visible slide starting outside clip runs continuously");
+    set_wall_clock(&mut sl, 1.0 / 60.0);
+    assert!(
+        sl.core_mut().loop_step(1.0 / 60.0).is_err(),
+        "visible slide starting outside clip must still refuse loop_step so it sweeps into view",
+    );
+
+    // 3. A counter-slide shimmer scrolled completely out of view must NOT refuse loop_step for a visible cycle.
+    fn offscreen_shimmer_with_visible_cycle(_: &(), _: &mut Cx<()>) -> El {
+        let w = 80.0;
+        let spec = |a, b| rune_motion::LoopSpec::slide(1.0, [a, 0.0], [b, 0.0]).easing(rune_motion::Easing::LINEAR);
+        let shimmer = el()
+            .key("win")
+            .size(w, 16.0)
+            .clip_soft(4.0)
+            .looping(spec(-1.0, 1.0))
+            .child(el().key("lit").absolute(0.0, 0.0).size(w, 16.0).fill(Color::WHITE).looping(spec(1.0, -1.0)));
+        col().size(200.0, 140.0)
+            .child(el().key("dot").size(16.0, 16.0).fill(Color::WHITE).a11y_hidden().cycle(cycle(20.0)))
+            .child(
+                col().key("scroll")
+                    .size(200.0, 100.0)
+                    .scroll(crate::ScrollSpec { stick_bottom: false })
+                    .child(el().size(200.0, 2000.0))
+                    .child(shimmer),
+            )
+    }
+
+    let mut sh = Runtime::new((), offscreen_shimmer_with_visible_cycle, (200.0, 140.0), Env::new(true, 1.0));
+    set_wall_clock(&mut sh, 0.0);
+    assert!(!sh.frame(0.0), "offscreen shimmer sleeps while visible stepped cycle wakes on timer");
+    let sh_due = sh.wake_deadline().expect("visible cycle wake");
+    set_wall_clock(&mut sh, sh_due + 0.001);
+    let sh_patched = sh
+        .core_mut()
+        .loop_step(sh_due + 0.001)
+        .unwrap_or_else(|why| panic!("offscreen shimmer must not refuse visible cycle loop_step: {why}"));
+    assert_eq!(sh_patched.len(), 1);
+}

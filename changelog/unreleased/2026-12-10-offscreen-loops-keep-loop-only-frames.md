@@ -1,0 +1,1 @@
+- Runtime/Motion: stop offscreen culled loops (such as a `Spinner` or rotating icon scrolled out of view in a scroll viewport) from refusing loop-only frames (`loop_step` / `paint_cycle_tick`) for visible loops, while keeping visible non-patchable loops, sweeping slides, and zero-frame offscreen idle behavior intact (Fixes #5029).
