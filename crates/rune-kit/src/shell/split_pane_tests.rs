@@ -35,13 +35,13 @@ fn split_drag_recovers_from_lost_release_on_unheard_pointer_moves() {
     assert!(!outer.is_dragging() && !inner.is_dragging());
     assert_eq!(active_drag(&map), None);
 
-    inner.press(DragStart { ratio: 0.5, available: 400.0, min_first: 0.0 }, [350.0, 200.0]);
+    inner.press(0.5, 400.0, 0.0, 0.0, [350.0, 200.0]);
     assert!(inner.is_dragging());
     assert_eq!(active_drag(&map).map(|(_, a)| a), Some(SplitAxis::Vertical));
 
     // Normal drag: observer and drag hear the same point.
     assert!(!pointer_all(&map, [350.0, 220.0]));
-    assert!(inner.moved([350.0, 220.0]).is_some());
+    assert!(inner.moved([350.0, 220.0], 20.0, DragDirection::Forward).is_some());
     assert!(inner.is_dragging());
 
     // Lost release: pointer moves to two distinct points that Drag::Move never hears.

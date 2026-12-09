@@ -5,6 +5,7 @@ use std::rc::Rc;
 use std::time::Duration;
 
 use rune::{Anim, Color, Curve, Cursor, Direction, Drag, Easing, El, Key, KeyEvent, Phase, Spring, Transition, Tx, col, el, row};
+use rune_headless::split_drag::{DragDirection, SplitKeyConfig, SplitKeyOutcome, step_key};
 
 use super::pane::{PaneMotion, PaneState, Peek, SidebarPeek};
 use super::toolbar::{Toolbar, toolbar_height};
@@ -211,12 +212,12 @@ impl SplitView {
     /// The leading pane. `access` finds its state in the app's; the grip and the toggle button
     /// write to it. `content` is usually a built `Sidebar`.
     pub fn sidebar<S: 'static>(mut self, state: &PaneState, access: impl for<'a> Fn(&'a mut S) -> &'a mut PaneState + 'static, content: El) -> Self {
-        self.sidebar = Some(pane(*state, Rc::new(access), content, 1.0, true));
+        self.sidebar = Some(pane(*state, Rc::new(access), content, true, true));
         self
     }
     /// The trailing pane, resized from its leading edge.
     pub fn inspector<S: 'static>(mut self, state: &PaneState, access: impl for<'a> Fn(&'a mut S) -> &'a mut PaneState + 'static, content: El) -> Self {
-        self.inspector = Some(pane(*state, Rc::new(access), content, -1.0, false));
+        self.inspector = Some(pane(*state, Rc::new(access), content, false, false));
         self
     }
     /// The band above the main pane (and the inspector). Without one the band is empty and
@@ -506,15 +507,15 @@ impl SplitView {
 
 type PaneAccess<S> = Rc<dyn for<'a> Fn(&'a mut S) -> &'a mut PaneState>;
 
-/// Resolves a pane grip's horizontal resize sign for the element's layout direction so both
+/// Resolves a pane grip's horizontal drag direction for the element's layout direction so both
 /// pointer drags and Left/Right arrow keys move the separator in the visual direction.
 #[inline]
-fn visual_sign(sign: f32, direction: Direction) -> f32 {
-    if direction == Direction::Rtl { -sign } else { sign }
+fn grip_direction(leading: bool, direction: Direction) -> DragDirection {
+    DragDirection::from_reversed(!leading ^ (direction == Direction::Rtl))
 }
 
 /// Handlers for a pane's grip and toggle, typed by the app's state.
-fn pane<S: 'static>(state: PaneState, access: PaneAccess<S>, content: El, sign: f32, toggle: bool) -> Pane {
+fn pane<S: 'static>(state: PaneState, access: PaneAccess<S>, content: El, leading: bool, toggle: bool) -> Pane {
     let drag_access = access.clone();
     let grip: GripBind = Box::new(move |e: El, step: GripStep| {
         let (a1, a2, a3, a4) = (drag_access.clone(), drag_access.clone(), drag_access.clone(), drag_access.clone());
@@ -524,7 +525,7 @@ fn pane<S: 'static>(state: PaneState, access: PaneAccess<S>, content: El, sign: 
                 match d.phase {
                     Phase::Down => p.press_grip(d.window_point()),
                     Phase::Move => {
-                        if p.drag_grip(d.window_point(), visual_sign(sign, d.direction()) * d.dx) {
+                        if p.drag_grip(d.window_point(), d.dx, grip_direction(leading, d.direction())) {
                             tx.instant();
                         } else {
                             tx.live_only();
@@ -544,30 +545,24 @@ fn pane<S: 'static>(state: PaneState, access: PaneAccess<S>, content: El, sign: 
         if step.tab_stop {
             let a_key = drag_access;
             e = e.on_key(move |s: &mut S, ev: &KeyEvent, tx: &mut Tx| {
-                if ev.mods.cmd || ev.mods.ctrl || ev.mods.alt || ev.mods.logo {
-                    return false;
-                }
                 let p = a_key(s);
                 let before = p.width();
-                match &ev.key {
-                    Key::Left | Key::Right => {
-                        let amount = if ev.mods.shift { step.coarse } else { step.fine };
-                        let dir = if ev.key == Key::Right { 1.0 } else { -1.0 };
-                        p.set_width(before + dir * visual_sign(sign, tx.key_direction()) * amount);
-                    }
-                    Key::Home if !ev.mods.shift => p.reset_width(),
-                    Key::End if !ev.mods.shift => p.set_width(p.max_width()),
-                    Key::Enter if !ev.mods.shift => {
-                        if !tx.key_repeat() {
-                            p.reset_width();
+                let dir = grip_direction(leading, tx.key_direction());
+                let cfg = SplitKeyConfig::horizontal(dir, step.fine, step.coarse, p.min_width(), p.max_width())
+                    .home(p.default_width())
+                    .end(p.max_width());
+                match step_key(before, ev, &cfg) {
+                    SplitKeyOutcome::Set { value, .. } => p.set_width(value),
+                    SplitKeyOutcome::Unhandled => {
+                        if ev.mods.cmd || ev.mods.ctrl || ev.mods.alt || ev.mods.logo || ev.mods.shift {
+                            return false;
+                        }
+                        match &ev.key {
+                            Key::Enter => if !tx.key_repeat() { p.reset_width(); },
+                            Key::Text(t) if t == " " => if !tx.key_repeat() { p.reset_width(); },
+                            _ => return false,
                         }
                     }
-                    Key::Text(t) if !ev.mods.shift && t == " " => {
-                        if !tx.key_repeat() {
-                            p.reset_width();
-                        }
-                    }
-                    _ => return false,
                 }
                 if p.width() == before {
                     tx.live_only();
@@ -604,7 +599,7 @@ fn pane<S: 'static>(state: PaneState, access: PaneAccess<S>, content: El, sign: 
             e
         }) as Apply
     });
-    let hover = (sign > 0.0).then(|| {
+    let hover = leading.then(|| {
         Rc::new(move |e: El, enter: Duration, leave: Duration, mode: PeekHover| {
             let hover_access = access.clone();
             e.hover_delays(enter, leave).on_hover_change(move |s: &mut S, inside, tx: &mut Tx| match mode {
@@ -773,17 +768,17 @@ fn dock(d: &Dock, key: &str, p: Pane, leading: bool, content: Contents) -> El {
 
 #[cfg(test)]
 mod tests {
-    use super::{Direction, visual_sign};
+    use super::{Direction, DragDirection, grip_direction};
 
     #[test]
-    fn visual_sign_flips_horizontal_sign_only_in_rtl() {
-        // Leading sidebar grip (sign = +1.0): widens rightward in LTR, leftward in RTL.
-        assert_eq!(visual_sign(1.0, Direction::Ltr), 1.0);
-        assert_eq!(visual_sign(1.0, Direction::Auto), 1.0);
-        assert_eq!(visual_sign(1.0, Direction::Rtl), -1.0);
-        // Trailing inspector grip (sign = -1.0): widens leftward in LTR, rightward in RTL.
-        assert_eq!(visual_sign(-1.0, Direction::Ltr), -1.0);
-        assert_eq!(visual_sign(-1.0, Direction::Auto), -1.0);
-        assert_eq!(visual_sign(-1.0, Direction::Rtl), 1.0);
+    fn grip_direction_flips_horizontal_direction_only_in_rtl() {
+        // Leading sidebar grip: widens rightward in LTR, leftward in RTL.
+        assert_eq!(grip_direction(true, Direction::Ltr), DragDirection::Forward);
+        assert_eq!(grip_direction(true, Direction::Auto), DragDirection::Forward);
+        assert_eq!(grip_direction(true, Direction::Rtl), DragDirection::Reversed);
+        // Trailing inspector grip: widens leftward in LTR, rightward in RTL.
+        assert_eq!(grip_direction(false, Direction::Ltr), DragDirection::Reversed);
+        assert_eq!(grip_direction(false, Direction::Auto), DragDirection::Reversed);
+        assert_eq!(grip_direction(false, Direction::Rtl), DragDirection::Forward);
     }
 }

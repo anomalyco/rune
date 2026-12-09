@@ -11,6 +11,11 @@ use std::collections::HashMap;
 use std::rc::Rc;
 
 use rune::{Color, Cursor, Direction, Drag, El, Key, KeyEvent, Orientation, Phase, Transition, Tx, TxHandler, col, el, memo, row};
+use rune_headless::split_drag::{
+    self, DragDirection, SplitDragConfig, SplitDragEffect, SplitDragEffects, SplitDragEvent,
+    SplitDragState, SplitKeyAxis, SplitKeyConfig, SplitKeyOutcome, step_key,
+};
+pub(crate) use rune_headless::split_drag::{clamp_ratio, ratio_bounds};
 
 use crate::Kit;
 use crate::grip::Grip;
@@ -48,29 +53,15 @@ impl SplitAxis {
     fn span(self, size: [f32; 2]) -> f32 {
         match self { SplitAxis::Horizontal => size[0], SplitAxis::Vertical => size[1] }
     }
-    fn travel(self, d: &Drag) -> f32 {
+    fn key_axis(self) -> SplitKeyAxis {
+        match self { SplitAxis::Horizontal => SplitKeyAxis::Horizontal, SplitAxis::Vertical => SplitKeyAxis::Vertical }
+    }
+    fn drag_input(self, d: &Drag) -> (f32, DragDirection) {
         match self {
-            SplitAxis::Horizontal => if d.direction() == Direction::Rtl { -d.dx } else { d.dx },
-            SplitAxis::Vertical => d.dy,
+            SplitAxis::Horizontal => (d.dx, DragDirection::from_reversed(d.direction() == Direction::Rtl)),
+            SplitAxis::Vertical => (d.dy, DragDirection::Forward),
         }
     }
-}
-
-/// Inclusive ratio bounds `(min, max)` in `0.0..=1.0` that keep both panes at or above their
-/// minimum point sizes within `available` points of pane space. When `min_first + min_second`
-/// meets or exceeds `available`, both bounds collapse to the proportional split so clamping never panics.
-pub(crate) fn ratio_bounds(available: f32, min_first: f32, min_second: f32) -> (f32, f32) {
-    if !available.is_finite() || available <= 0.0 { return (0.0, 1.0); }
-    let min_f = if min_first.is_finite() { min_first.max(0.0) } else { 0.0 };
-    let min_s = if min_second.is_finite() { min_second.max(0.0) } else { 0.0 };
-    let sum = min_f + min_s;
-    if sum >= available {
-        let mid = if sum > 0.0 { (min_f / sum).clamp(0.0, 1.0) } else { 0.5 };
-        return (mid, mid);
-    }
-    let lo = (min_f / available).clamp(0.0, 1.0);
-    let hi = (1.0 - min_s / available).clamp(lo, 1.0);
-    (lo, hi)
 }
 
 /// Where a [`SplitPane`]'s [`min_first`](SplitPane::min_first) and
@@ -83,13 +74,6 @@ pub enum MinApplies {
     /// Clamp only user-driven changes (drag, keyboard step, assistive range), leaving the
     /// drawn layout at the ratio given to [`SplitPane::new`].
     Changes,
-}
-
-/// Clamps `ratio` into the valid bounds for `available` points with `min_first` and `min_second`.
-pub(crate) fn clamp_ratio(ratio: f32, available: f32, min_first: f32, min_second: f32) -> f32 {
-    let r = if ratio.is_finite() { ratio.clamp(0.0, 1.0) } else { 0.5 };
-    let (lo, hi) = ratio_bounds(available, min_first, min_second);
-    r.clamp(lo, hi)
 }
 
 /// Returns the drawn split ratio in `0.0..=1.0`, enforcing minimums only for
@@ -122,15 +106,17 @@ pub(crate) fn effective_min_first(span: f32, min_first: f32, overlay_below: Opti
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
-struct DragStart { ratio: f32, available: f32, min_first: f32 }
+struct ActiveDrag {
+    state: SplitDragState,
+    available: f32,
+}
 
 /// Per-instance drag tracking kept across rebuilds by `(runtime_id, container_path)` so
 /// arbitrarily many nested `SplitPane`s recover lost releases with no app-side grip state.
 pub(crate) struct SplitDrag {
-    grip: Cell<Grip<DragStart>>,
+    grip: Cell<Grip<ActiveDrag>>,
     span: Cell<f32>,
     axis: Cell<SplitAxis>,
-    last_emitted: Cell<f32>,
     key: OnceCell<String>,
 }
 
@@ -140,21 +126,37 @@ impl SplitDrag {
             grip: Cell::new(Grip::Idle),
             span: Cell::new(0.0),
             axis: Cell::new(axis),
-            last_emitted: Cell::new(0.5),
             key: OnceCell::new(),
         }
     }
     pub(crate) fn is_dragging(&self) -> bool { self.grip.get().is_held() }
-    fn step<R>(&self, f: impl FnOnce(&mut Grip<DragStart>) -> R) -> R {
+    fn with_grip<R>(&self, f: impl FnOnce(&mut Grip<ActiveDrag>) -> R) -> R {
         let mut g = self.grip.get();
         let out = f(&mut g);
         self.grip.set(g);
         out
     }
-    fn press(&self, start: DragStart, at: [f32; 2]) { self.step(|g| g.press(start, Some(at))); self.last_emitted.set(start.ratio); }
-    fn moved(&self, at: [f32; 2]) -> Option<DragStart> { self.step(|g| g.moved(at).copied()) }
-    fn release(&self) -> Option<DragStart> { self.step(Grip::release) }
-    fn pointer(&self, at: [f32; 2]) -> bool { self.step(|g| g.pointer(at)).is_some() }
+    fn press(&self, ratio: f32, available: f32, min_first: f32, min_second: f32, at: [f32; 2]) {
+        let (lo, hi) = ratio_bounds(available, min_first, min_second);
+        let mut state = SplitDragState::Idle;
+        let _ = split_drag::step(&mut state, SplitDragEvent::press(0.0, ratio, lo, hi), &SplitDragConfig::ratio(available));
+        self.with_grip(|g| g.press(ActiveDrag { state, available }, Some(at)));
+    }
+    fn moved(&self, at: [f32; 2], position: f32, direction: DragDirection) -> Option<SplitDragEffects> {
+        self.with_grip(|g| {
+            let active = g.moved(at)?;
+            let cfg = SplitDragConfig::ratio(active.available).direction(direction);
+            Some(split_drag::step(&mut active.state, SplitDragEvent::Moved { position }, &cfg))
+        })
+    }
+    fn release(&self, cancelled: bool) -> Option<SplitDragEffects> {
+        self.with_grip(|g| {
+            let mut active = g.release()?;
+            let event = if cancelled { SplitDragEvent::Cancel } else { SplitDragEvent::Release };
+            Some(split_drag::step(&mut active.state, event, &SplitDragConfig::ratio(active.available)))
+        })
+    }
+    fn pointer(&self, at: [f32; 2]) -> bool { self.with_grip(|g| g.pointer(at)).is_some() }
 }
 
 #[derive(Default)]
@@ -468,15 +470,12 @@ impl SplitPane {
                         let (avail, min_f) = cfg.clamp_inputs(Some(drag), measured);
                         let start_ratio = drawn_ratio(live_drag.get(), avail, min_f, cfg.min_second, cfg.min_applies);
                         live_drag.set(start_ratio);
-                        drag.press(DragStart { ratio: start_ratio, available: avail, min_first: min_f }, d.window_point());
+                        drag.press(start_ratio, avail, min_f, cfg.min_second, d.window_point());
                     }
                     Phase::Move => {
-                        let Some(start) = drag.moved(d.window_point()) else { tx.live_only(); return; };
-                        if start.available <= 0.0 { tx.live_only(); return; }
-                        let raw = start.ratio + cfg.axis.travel(d) / start.available;
-                        let next = clamp_ratio(raw, start.available, start.min_first, cfg.min_second);
-                        if (next - drag.last_emitted.get()).abs() > f32::EPSILON {
-                            drag.last_emitted.set(next);
+                        let (pos, dir) = cfg.axis.drag_input(d);
+                        let Some(effects) = drag.moved(d.window_point(), pos, dir) else { tx.live_only(); return; };
+                        if let Some(SplitDragEffect::UpdateLive(next)) = effects.effect {
                             live_drag.set(next);
                             tx.instant();
                             f_drag(s, next, tx);
@@ -485,11 +484,10 @@ impl SplitPane {
                         }
                     }
                     Phase::Up => {
-                        let Some(start) = drag.release() else { tx.live_only(); return; };
-                        if d.cancelled() && (start.ratio - drag.last_emitted.get()).abs() > f32::EPSILON {
-                            drag.last_emitted.set(start.ratio);
-                            live_drag.set(start.ratio);
-                            f_drag(s, start.ratio, tx);
+                        let Some(effects) = drag.release(d.cancelled()) else { tx.live_only(); return; };
+                        if let Some(SplitDragEffect::Cancel { restore, changed: true }) = effects.effect {
+                            live_drag.set(restore);
+                            f_drag(s, restore, tx);
                         }
                     }
                 }
@@ -519,27 +517,20 @@ impl SplitPane {
             if cfg.tab_stop {
                 let (f_key, live_key, cell_key) = (f, live, drag_cell);
                 handle = handle.on_key(move |s: &mut S, ev: &KeyEvent, tx: &mut Tx| {
-                    if ev.mods.cmd || ev.mods.ctrl || ev.mods.alt || ev.mods.logo { return false; }
                     let (avail, min_f) = cfg.clamp_inputs(cell_key.get(), measured);
-                    let before = live_key.get();
-                    let next = match (cfg.axis, &ev.key) {
-                        (SplitAxis::Horizontal, Key::Left | Key::Right) => {
-                            let amount = if ev.mods.shift { cfg.coarse } else { cfg.fine };
-                            let dir = if ev.key == Key::Right { 1.0 } else { -1.0 };
-                            let sign = if tx.key_direction() == Direction::Rtl { -1.0 } else { 1.0 };
-                            clamp_ratio(before + dir * sign * amount, avail, min_f, cfg.min_second)
-                        }
-                        (SplitAxis::Vertical, Key::Up | Key::Down) => {
-                            let amount = if ev.mods.shift { cfg.coarse } else { cfg.fine };
-                            let dir = if ev.key == Key::Down { 1.0 } else { -1.0 };
-                            clamp_ratio(before + dir * amount, avail, min_f, cfg.min_second)
-                        }
-                        (_, Key::Home) if !ev.mods.shift => clamp_ratio(0.0, avail, min_f, cfg.min_second),
-                        (_, Key::End) if !ev.mods.shift => clamp_ratio(1.0, avail, min_f, cfg.min_second),
-                        _ => return false,
+                    let (lo, hi) = ratio_bounds(avail, min_f, cfg.min_second);
+                    let dir = match cfg.axis {
+                        SplitAxis::Horizontal => DragDirection::from_reversed(tx.key_direction() == Direction::Rtl),
+                        SplitAxis::Vertical => DragDirection::Forward,
                     };
-                    if (next - before).abs() > f32::EPSILON { live_key.set(next); f_key(s, next, tx); } else { tx.live_only(); }
-                    true
+                    let key_cfg = SplitKeyConfig::new(cfg.axis.key_axis(), dir, cfg.fine, cfg.coarse, lo, hi).home(lo).end(hi);
+                    match step_key(live_key.get(), ev, &key_cfg) {
+                        SplitKeyOutcome::Unhandled => false,
+                        SplitKeyOutcome::Set { value, changed } => {
+                            if changed { live_key.set(value); f_key(s, value, tx); } else { tx.live_only(); }
+                            true
+                        }
+                    }
                 });
             }
             handle
