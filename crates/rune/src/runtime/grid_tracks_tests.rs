@@ -147,3 +147,166 @@ fn auto_fit_and_auto_fill_rows_behave_symmetrically() {
     assert_eq!([rect(&rt, "fip0")[3], rect(&rt, "fip1")[3]], [150.0, 150.0]);
     assert_eq!([rect(&rt, "lip0")[3], rect(&rt, "lip1")[3]], [100.0, 100.0]);
 }
+
+/// `El::grid_auto_flow` drives column flow as well as sparse vs dense backfill (`RowDense`,
+/// `ColumnDense`).
+#[test]
+fn grid_auto_flow_column_and_dense_packing_place_items_at_exact_cells() {
+    use crate::{GridAutoFlow, el};
+    use taffy::geometry::Line;
+    use taffy::style::GridPlacement;
+    use taffy::style_helpers::span;
+
+    fn span_cols(mut e: El, n: u16) -> El {
+        e.style.modify_cold(|s| s.grid_column = Line { start: GridPlacement::Auto, end: span(n) });
+        e
+    }
+    fn span_rows(mut e: El, n: u16) -> El {
+        e.style.modify_cold(|s| s.grid_row = Line { start: GridPlacement::Auto, end: span(n) });
+        e
+    }
+
+    fn view(_: &(), _: &mut Cx<()>) -> El {
+        let row_grid = |key: &str, flow: GridAutoFlow, prefix: &str| {
+            el().key(key).w(200.0)
+                .grid_columns(&[GridTrack::fixed(100.0), GridTrack::fixed(100.0)])
+                .grid_rows(&[GridTrack::fixed(30.0), GridTrack::fixed(30.0), GridTrack::fixed(30.0)])
+                .grid_auto_flow(flow)
+                .child(el().key(format!("{prefix}_a")))
+                .child(span_cols(el().key(format!("{prefix}_wide")), 2))
+                .child(el().key(format!("{prefix}_fill")))
+        };
+        let col_grid = |key: &str, flow: GridAutoFlow, prefix: &str| {
+            el().key(key).size(300.0, 100.0)
+                .grid_columns(&[GridTrack::fixed(100.0), GridTrack::fixed(100.0), GridTrack::fixed(100.0)])
+                .grid_rows(&[GridTrack::fixed(50.0), GridTrack::fixed(50.0)])
+                .grid_auto_flow(flow)
+                .child(el().key(format!("{prefix}_a")))
+                .child(span_rows(el().key(format!("{prefix}_tall")), 2))
+                .child(el().key(format!("{prefix}_fill")))
+        };
+        col()
+            .child(row_grid("rg_sparse", GridAutoFlow::Row, "rs"))
+            .child(row_grid("rg_dense", GridAutoFlow::RowDense, "rd"))
+            .child(col_grid("cg_sparse", GridAutoFlow::Column, "cs"))
+            .child(col_grid("cg_dense", GridAutoFlow::ColumnDense, "cd"))
+    }
+
+    let rt = run(view);
+    let rel = |grid_k: &str, child_k: &str| {
+        let g = rect(&rt, grid_k);
+        let c = rect(&rt, child_k);
+        [c[0] - g[0], c[1] - g[1], c[2], c[3]]
+    };
+
+    assert_eq!(rel("rg_sparse", "rs_wide"), [0.0, 30.0, 200.0, 30.0]);
+    assert_eq!(rel("rg_sparse", "rs_fill"), [0.0, 60.0, 100.0, 30.0]);
+    assert_eq!(rel("rg_dense", "rd_wide"), [0.0, 30.0, 200.0, 30.0]);
+    assert_eq!(rel("rg_dense", "rd_fill"), [100.0, 0.0, 100.0, 30.0]);
+
+    assert_eq!(rel("cg_sparse", "cs_tall"), [100.0, 0.0, 100.0, 100.0]);
+    assert_eq!(rel("cg_sparse", "cs_fill"), [200.0, 0.0, 100.0, 50.0]);
+    assert_eq!(rel("cg_dense", "cd_tall"), [100.0, 0.0, 100.0, 100.0]);
+    assert_eq!(rel("cg_dense", "cd_fill"), [0.0, 50.0, 100.0, 50.0]);
+}
+
+/// Mutating `align_content`, `justify_items`, `justify_self`, or `grid_auto_flow` on a memo
+/// placeholder root invalidates `memo_reuse` and updates layout immediately.
+#[test]
+fn memo_reuse_invalidates_when_align_content_justify_or_grid_auto_flow_changes() {
+    use crate::{AlignContent, GridAutoFlow, JustifyItems, JustifySelf, memo, row};
+
+    assert_eq!(std::mem::size_of::<El>(), 192, "El must remain 192 bytes");
+
+    struct S {
+        ac: AlignContent,
+        ji: JustifyItems,
+        js: JustifySelf,
+        flow: GridAutoFlow,
+    }
+
+    fn view(s: &S, _: &mut Cx<S>) -> El {
+        col().w(300.0)
+            .child(
+                memo("m_ac", 0u64, || {
+                    row().key("wrap").size(100.0, 100.0).flex_wrap()
+                        .child(el().key("w0").size(40.0, 20.0))
+                        .child(el().key("w1").size(40.0, 20.0))
+                        .child(el().key("w2").size(40.0, 20.0))
+                })
+                .align_content(s.ac),
+            )
+            .child(
+                memo("m_ji", 0u64, || {
+                    el().key("jgrid").w(200.0).equal_columns(2)
+                        .child(el().key("ja").size(40.0, 20.0))
+                        .child(el().key("jb").size(40.0, 20.0))
+                })
+                .justify_items(s.ji),
+            )
+            .child(
+                el().key("jsgrid").w(200.0).equal_columns(2).justify_items(JustifyItems::Start)
+                    .child(memo("m_js", 0u64, || el().key("js_item").size(40.0, 20.0)).justify_self(s.js)),
+            )
+            .child(
+                memo("m_flow", 0u64, || {
+                    el().key("fgrid").size(200.0, 100.0)
+                        .grid_columns(&[GridTrack::fixed(100.0), GridTrack::fixed(100.0)])
+                        .grid_rows(&[GridTrack::fixed(50.0), GridTrack::fixed(50.0)])
+                        .child(el().key("f0"))
+                        .child(el().key("f1"))
+                })
+                .grid_auto_flow(s.flow),
+            )
+    }
+
+    let mut rt = Runtime::new(
+        S {
+            ac: AlignContent::Normal,
+            ji: JustifyItems::Normal,
+            js: JustifySelf::Auto,
+            flow: GridAutoFlow::Row,
+        },
+        view,
+        (400.0, 400.0),
+        Env::new(true, 1.0),
+    );
+    let target = |rt: &Runtime<S>, key: &str| {
+        rt.elements().into_iter().find(|e| e.key.as_deref() == Some(key)).unwrap().target
+    };
+    let rel_y = |rt: &Runtime<S>, parent: &str, child: &str| target(rt, child)[1] - target(rt, parent)[1];
+    let rel_x = |rt: &Runtime<S>, parent: &str, child: &str| target(rt, child)[0] - target(rt, parent)[0];
+
+    // Frame 1 matches each memo's built root style so all four commit into the flattened memo cache.
+    rt.frame(0.0);
+    assert_eq!(rel_y(&rt, "wrap", "w2"), 50.0);
+    assert_eq!(rel_x(&rt, "jgrid", "ja"), 0.0);
+    assert_eq!(rel_x(&rt, "jsgrid", "js_item"), 0.0);
+    assert_eq!((rel_x(&rt, "fgrid", "f1"), rel_y(&rt, "fgrid", "f1")), (100.0, 0.0));
+
+    // Frame 2 mutates only the post-memo placeholder root styles; memo reuse must invalidate.
+    rt.update(|s, _| {
+        s.ac = AlignContent::End;
+        s.ji = JustifyItems::End;
+        s.js = JustifySelf::Center;
+        s.flow = GridAutoFlow::Column;
+    });
+    rt.frame(0.0);
+    assert_eq!(rel_y(&rt, "wrap", "w2"), 80.0);
+    assert_eq!(rel_x(&rt, "jgrid", "ja"), 60.0);
+    assert_eq!(rel_x(&rt, "jsgrid", "js_item"), 30.0);
+    assert_eq!((rel_x(&rt, "fgrid", "f1"), rel_y(&rt, "fgrid", "f1")), (0.0, 50.0));
+
+    // Frame 3 restores defaults cleanly.
+    rt.update(|s, _| {
+        s.ac = AlignContent::Normal;
+        s.ji = JustifyItems::Normal;
+        s.js = JustifySelf::Auto;
+        s.flow = GridAutoFlow::Row;
+    });
+    rt.frame(0.0);
+    assert_eq!(rel_y(&rt, "wrap", "w2"), 50.0);
+    assert_eq!(rel_x(&rt, "jgrid", "ja"), 0.0);
+    assert_eq!(rel_x(&rt, "jsgrid", "js_item"), 0.0);
+    assert_eq!((rel_x(&rt, "fgrid", "f1"), rel_y(&rt, "fgrid", "f1")), (100.0, 0.0));
+}

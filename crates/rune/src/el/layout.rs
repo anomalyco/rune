@@ -7,6 +7,8 @@ mod place;
 mod pointer;
 mod spacing;
 
+pub use place::{AlignContent, GridAutoFlow, JustifyItems, JustifySelf};
+
 impl El {
     #[inline]
     pub fn w(mut self, w: f32) -> Self {
