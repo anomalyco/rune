@@ -26,6 +26,29 @@ pub(crate) fn is_wayland(event_loop: &ActiveEventLoop) -> bool {
     }
 }
 
+/// Converts a window's physical client top-left `inner` into logical points relative to the
+/// primary display's physical origin `primary` at display `scale`.
+#[cfg(any(test, all(not(target_arch = "wasm32"), not(target_os = "macos"))))]
+#[inline]
+pub(crate) fn screen_origin_from_position(
+    inner: (i32, i32),
+    primary: (i32, i32),
+    scale: f64,
+) -> (f32, f32) {
+    (
+        ((f64::from(inner.0) - f64::from(primary.0)) / scale) as f32,
+        ((f64::from(inner.1) - f64::from(primary.1)) / scale) as f32,
+    )
+}
+
+#[cfg(all(not(target_arch = "wasm32"), not(target_os = "macos")))]
+fn screen_origin_for(window: &Window, inner: (i32, i32)) -> (f32, f32) {
+    let o = window
+        .primary_monitor()
+        .map_or(winit::dpi::PhysicalPosition::new(0, 0), |m| m.position());
+    screen_origin_from_position(inner, (o.x, o.y), window.scale_factor())
+}
+
 /// A window's content top-left in points from the primary display's top-left (see
 /// `El::on_screen_layout`), the space an overlay's `OverlayPlacement::Rect` on
 /// `DisplayTarget::Primary` is in. Elsewhere than macOS that's desktop pixels from the
@@ -38,19 +61,29 @@ pub(crate) fn screen_origin(window: &Window) -> Option<(f32, f32)> {
     #[cfg(not(target_os = "macos"))]
     {
         let p = window.inner_position().ok()?;
-        let o = window.primary_monitor().map_or(winit::dpi::PhysicalPosition::new(0, 0), |m| m.position());
-        let scale = window.scale_factor();
-        Some(((f64::from(p.x - o.x) / scale) as f32, (f64::from(p.y - o.y) / scale) as f32))
+        Some(screen_origin_for(window, (p.x, p.y)))
     }
 }
 
 /// Tells `rt` where `window`'s content is on screen: in points for `El::on_screen_layout`
 /// ([`screen_origin`]), and in desktop pixels for `Drag::screen_point`. True when that moved
 /// an `El::on_screen_layout` element.
+///
+/// Queries `window.inner_position()` once on non-macOS hosts so X11 moves and resizes avoid a
+/// duplicate synchronous `XTranslateCoordinates` round trip.
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn sync_screen_origin_core(rt: &mut RuntimeCore, window: &Window) -> bool {
-    rt.set_window_pixels(window.inner_position().ok().map(|p| (p.x, p.y)));
-    screen_origin(window).is_some_and(|o| rt.set_window_origin(o))
+    #[cfg(target_os = "macos")]
+    {
+        rt.set_window_pixels(window.inner_position().ok().map(|p| (p.x, p.y)));
+        screen_origin(window).is_some_and(|o| rt.set_window_origin(o))
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let pos = window.inner_position().ok().map(|p| (p.x, p.y));
+        rt.set_window_pixels(pos);
+        pos.is_some_and(|p| rt.set_window_origin(screen_origin_for(window, p)))
+    }
 }
 
 /// The scale an overlay draws at. On macOS, read from the panel AppKit shows, and before it's
@@ -162,4 +195,19 @@ pub(crate) fn touch_core(rt: &mut RuntimeCore, app: &mut dyn AppDriver, touch: &
     static START: std::sync::OnceLock<crate::time::Instant> = std::sync::OnceLock::new();
     let time = START.get_or_init(crate::time::now).elapsed().as_secs_f64();
     touch_core_at(rt, app, touch, time);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::screen_origin_from_position;
+
+    #[test]
+    fn screen_origin_from_position_scales_offsets_without_i32_overflow() {
+        assert_eq!(screen_origin_from_position((0, 0), (0, 0), 1.0), (0.0, 0.0));
+        assert_eq!(screen_origin_from_position((2560, 120), (1920, 0), 2.0), (320.0, 60.0));
+        assert_eq!(screen_origin_from_position((-960, -240), (0, 0), 1.5), (-640.0, -160.0));
+        let extreme = screen_origin_from_position((i32::MAX, i32::MIN), (i32::MIN, i32::MAX), 1.0);
+        assert!(extreme.0.is_finite() && extreme.0 > 0.0);
+        assert!(extreme.1.is_finite() && extreme.1 < 0.0);
+    }
 }

@@ -312,3 +312,154 @@ fn vendored_winit_x11_resize_sync_wiring_and_patch_parity() {
         );
     }
 }
+
+#[test]
+fn should_defer_surface_configure_requires_live_gpu_x11_surface() {
+    for defer_x11 in [false, true] {
+        for has_surface in [false, true] {
+            for has_gpu in [false, true] {
+                assert_eq!(
+                    should_defer_surface_configure(defer_x11, has_surface, has_gpu),
+                    defer_x11 && has_surface && has_gpu,
+                    "defer_x11={defer_x11}, has_surface={has_surface}, has_gpu={has_gpu}",
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn pending_surface_resize_coalesces_bursts_and_cancels_round_trips() {
+    let configured = (1000, 650);
+    let mut pending = PendingSurfaceResize::default();
+    assert!(!pending.is_pending());
+    assert_eq!(pending.effective(configured), configured);
+
+    // Same-size event is a no-op and stays unpending.
+    assert_eq!(pending.stage(configured, configured), (false, configured));
+    assert!(!pending.is_pending());
+
+    // Multi-event drag burst before RedrawRequested retains only the final size.
+    assert_eq!(pending.stage(configured, (1012, 650)), (true, (1012, 650)));
+    assert!(pending.is_pending());
+    assert_eq!(pending.effective(configured), (1012, 650));
+
+    // Duplicate size during the burst reports unchanged and keeps the pending target.
+    assert_eq!(pending.stage(configured, (1012, 650)), (false, (1012, 650)));
+    assert!(pending.is_pending());
+
+    // Subsequent distinct sizes overwrite earlier unpresented intermediates.
+    assert_eq!(pending.stage(configured, (1040, 680)), (true, (1040, 680)));
+    assert_eq!(pending.stage(configured, (1120, 710)), (true, (1120, 710)));
+    assert_eq!(pending.effective(configured), (1120, 710));
+
+    // Returning to the already-configured size before acquire cancels the pending configure
+    // while still signalling `changed == true` so the runtime viewport resets back to `configured`.
+    assert_eq!(pending.stage(configured, configured), (true, configured));
+    assert!(!pending.is_pending());
+    assert_eq!(pending.effective(configured), configured);
+
+    // Repeating `configured` afterwards is a no-op.
+    assert_eq!(pending.stage(configured, configured), (false, configured));
+    assert!(!pending.is_pending());
+}
+
+#[test]
+fn pending_surface_resize_take_and_clear_reset_state() {
+    let configured = (800, 600);
+    let mut pending = PendingSurfaceResize::default();
+    assert_eq!(pending.take(), None);
+
+    assert_eq!(pending.stage(configured, (960, 720)), (true, (960, 720)));
+    assert_eq!(pending.take(), Some((960, 720)));
+    assert!(!pending.is_pending());
+    assert_eq!(pending.take(), None);
+
+    assert_eq!(pending.stage(configured, (1280, 720)), (true, (1280, 720)));
+    pending.clear();
+    assert!(!pending.is_pending());
+    assert_eq!(pending.effective(configured), configured);
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn x11_deferred_resize_and_roundtrip_wiring_stays_intact() {
+    let read = |rel: &str| {
+        std::fs::read_to_string(format!("{}/../../{rel}", env!("CARGO_MANIFEST_DIR")))
+            .unwrap_or_else(|e| panic!("read {rel}: {e}"))
+    };
+
+    let geometry_rs = read("crates/rune/src/window/host/events/window/geometry.rs");
+    assert_eq!(
+        geometry_rs.matches("l.resize_or_stage_surface(").count(),
+        3,
+        "on_moved, on_resized, and on_scale_factor_changed must route through Win::resize_or_stage_surface",
+    );
+    assert!(
+        geometry_rs.contains("l.clear_pending_surface_resize();"),
+        "zero-size on_resized must clear any staged X11 resize",
+    );
+    assert!(
+        geometry_rs.contains("l.live_state_with_inner("),
+        "on_resized must reuse the reported size via Win::live_state_with_inner to avoid XGetGeometry",
+    );
+
+    let draw_rs = read("crates/rune/src/window/host/draw.rs");
+    assert!(
+        draw_rs.contains("fn prepare_surface_for_acquire(&mut self)"),
+        "draw.rs must expose WindowFrame::prepare_surface_for_acquire",
+    );
+    assert!(
+        draw_rs.contains("l.take_pending_surface_resize()"),
+        "prepare_surface_for_acquire must reconcile pending X11 resizes when live geometry reverted",
+    );
+
+    let frame_rs = read("crates/rune/src/window/host/draw/frame.rs");
+    assert!(
+        frame_rs.contains("l.has_pending_surface_resize()"),
+        "WindowFrame::is_unchanged must refuse to skip while an X11 resize is staged",
+    );
+    assert!(
+        frame_rs.contains("self.prepare_surface_for_acquire()"),
+        "WindowFrame::acquire must call prepare_surface_for_acquire before acquiring a drawable",
+    );
+
+    for path in [
+        "crates/rune/src/window/host/create/surface.rs",
+        "crates/rune/src/window/host/gpu_loss.rs",
+    ] {
+        let src = read(path);
+        assert!(
+            src.contains("w.clear_pending_surface_resize();"),
+            "{path} must clear staged X11 resize state when replacing the window surface",
+        );
+    }
+
+    let helpers_rs = read("crates/rune/src/window/helpers.rs");
+    let sync_idx = helpers_rs
+        .find("pub(crate) fn sync_screen_origin_core(")
+        .unwrap_or_else(|| panic!("locate sync_screen_origin_core"));
+    let sync_body = &helpers_rs[sync_idx..];
+    let non_mac_idx = sync_body
+        .find(r#"#[cfg(not(target_os = "macos"))]"#)
+        .unwrap_or_else(|| panic!("locate non-macOS branch of sync_screen_origin_core"));
+    let non_mac_end = sync_body[non_mac_idx..]
+        .find("pub(crate) fn backing_scale(")
+        .unwrap_or_else(|| panic!("locate end of sync_screen_origin_core"));
+    let non_mac_branch = &sync_body[non_mac_idx..non_mac_idx + non_mac_end];
+    assert_eq!(
+        non_mac_branch.matches("inner_position()").count(),
+        1,
+        "sync_screen_origin_core must query window.inner_position() once on non-macOS hosts",
+    );
+    assert!(
+        !non_mac_branch.contains("screen_origin(window)"),
+        "sync_screen_origin_core must not re-query inner_position() via screen_origin(window)",
+    );
+
+    let wm_state_rs = read("crates/rune/src/platform/x11/wm_state.rs");
+    assert!(
+        wm_state_rs.contains("q.wm_state_atoms.get()"),
+        "wm_state.rs must reuse cached EWMH/GTK atoms stored on X11Connection",
+    );
+}

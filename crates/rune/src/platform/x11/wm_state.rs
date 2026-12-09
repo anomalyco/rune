@@ -75,6 +75,32 @@ pub(crate) struct ActionAtoms {
     pub(crate) state_fullscreen: u32,
 }
 
+/// Complete set of EWMH/GTK atoms queried by X11 `wm_state` lookups, cached per X11 connection
+/// so interactive resize and move events avoid repeating 16 `InternAtom` round trips.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct WmStateAtoms {
+    pub(crate) supported: u32,
+    pub(crate) frame_extents: u32,
+    pub(crate) gtk_edge_constraints: u32,
+    pub(crate) allowed_actions: u32,
+    pub(crate) wm_state: u32,
+    pub(crate) workarea: u32,
+    pub(crate) current_desktop: u32,
+    pub(crate) action_atoms: ActionAtoms,
+}
+
+impl WmStateAtoms {
+    /// Whether this atom snapshot may be cached for the lifetime of the X11 connection.
+    ///
+    /// X11 atom IDs are immutable once interned, while optional GTK atoms may remain `0` on
+    /// non-GTK window managers. Requiring `_NET_SUPPORTED != 0` skips caching only if a query ran
+    /// before any EWMH window manager interned its core atoms.
+    #[inline]
+    pub(crate) const fn should_cache(self) -> bool {
+        self.supported != 0
+    }
+}
+
 /// Decodes EWMH `_NET_FRAME_EXTENTS` (`CARDINAL[4]`: left, right, top, bottom) into
 /// [`DecorationMode`].
 ///
@@ -323,7 +349,7 @@ pub(crate) fn decode_wm_state(raw: RawX11WmState<'_>) -> WindowManagerState {
 
 #[cfg(x11)]
 mod native {
-    use super::{ActionAtoms, PixelRect, RawX11WmState, decode_wm_state, resolve_work_area};
+    use super::{ActionAtoms, PixelRect, RawX11WmState, WmStateAtoms, decode_wm_state, resolve_work_area};
     use crate::platform::x11::window_ids;
     use crate::window::wm_state::{DecorationMode, WindowManagerState};
     use x11rb::cookie::Cookie;
@@ -389,15 +415,7 @@ mod native {
         Ok(WorkareaQuery { workarea, desktop })
     }
 
-    fn query_state(
-        conn: &RustConnection,
-        root: u32,
-        xwindow: u32,
-        requested_decorations: bool,
-        is_fullscreen: bool,
-        previous_decoration_mode: DecorationMode,
-        monitor: Option<PixelRect>,
-    ) -> Result<Option<WindowManagerState>, ReplyError> {
+    fn intern_atoms(conn: &RustConnection) -> Result<WmStateAtoms, ReplyError> {
         // Pipeline all atom lookups in one round trip; `only_if_exists = true` avoids interning
         // unused atoms on servers without EWMH/GTK support.
         let c_supported = conn.intern_atom(true, b"_NET_SUPPORTED")?;
@@ -417,43 +435,70 @@ mod native {
         let c_workarea = conn.intern_atom(true, b"_NET_WORKAREA")?;
         let c_desktop = conn.intern_atom(true, b"_NET_CURRENT_DESKTOP")?;
 
-        let a_supported = c_supported.reply()?.atom;
-        let a_extents = c_extents.reply()?.atom;
-        let a_edges = c_edges.reply()?.atom;
-        let a_menu = c_menu.reply()?.atom;
-        let a_allowed = c_allowed.reply()?.atom;
-        let a_wm_state = c_wm_state.reply()?.atom;
-        let a_workarea = c_workarea.reply()?.atom;
-        let a_desktop = c_desktop.reply()?.atom;
-        let action_atoms = ActionAtoms {
-            gtk_show_window_menu: a_menu,
-            minimize: c_minimize.reply()?.atom,
-            maximize_horz: c_max_h.reply()?.atom,
-            maximize_vert: c_max_v.reply()?.atom,
-            fullscreen: c_fullscreen.reply()?.atom,
-            close: c_close.reply()?.atom,
-            state_maximized_horz: c_state_max_h.reply()?.atom,
-            state_maximized_vert: c_state_max_v.reply()?.atom,
-            state_fullscreen: c_state_fullscreen.reply()?.atom,
-        };
+        Ok(WmStateAtoms {
+            supported: c_supported.reply()?.atom,
+            frame_extents: c_extents.reply()?.atom,
+            gtk_edge_constraints: c_edges.reply()?.atom,
+            allowed_actions: c_allowed.reply()?.atom,
+            wm_state: c_wm_state.reply()?.atom,
+            workarea: c_workarea.reply()?.atom,
+            current_desktop: c_desktop.reply()?.atom,
+            action_atoms: ActionAtoms {
+                gtk_show_window_menu: c_menu.reply()?.atom,
+                minimize: c_minimize.reply()?.atom,
+                maximize_horz: c_max_h.reply()?.atom,
+                maximize_vert: c_max_v.reply()?.atom,
+                fullscreen: c_fullscreen.reply()?.atom,
+                close: c_close.reply()?.atom,
+                state_maximized_horz: c_state_max_h.reply()?.atom,
+                state_maximized_vert: c_state_max_v.reply()?.atom,
+                state_fullscreen: c_state_fullscreen.reply()?.atom,
+            },
+        })
+    }
+
+    fn resolve_atoms(q: &super::super::query::X11Connection) -> Result<WmStateAtoms, ReplyError> {
+        if let Some(&cached) = q.wm_state_atoms.get() {
+            return Ok(cached);
+        }
+        let atoms = intern_atoms(&q.connection)?;
+        if atoms.should_cache() {
+            return Ok(*q.wm_state_atoms.get_or_init(|| atoms));
+        }
+        Ok(atoms)
+    }
+
+    fn query_state(
+        q: &super::super::query::X11Connection,
+        root: u32,
+        xwindow: u32,
+        requested_decorations: bool,
+        is_fullscreen: bool,
+        previous_decoration_mode: DecorationMode,
+        monitor: Option<PixelRect>,
+    ) -> Result<Option<WindowManagerState>, ReplyError> {
+        let conn = &q.connection;
+        let atoms = resolve_atoms(q)?;
+        let a_edges = atoms.gtk_edge_constraints;
+        let action_atoms = atoms.action_atoms;
 
         // Pipeline all property reads, parent tree query, and geometry lookup in one round trip.
-        let p_supported = (a_supported != 0)
-            .then(|| conn.get_property(false, root, a_supported, AtomEnum::ATOM, 0, 4096))
+        let p_supported = (atoms.supported != 0)
+            .then(|| conn.get_property(false, root, atoms.supported, AtomEnum::ATOM, 0, 4096))
             .transpose()?;
-        let p_extents = (a_extents != 0)
-            .then(|| conn.get_property(false, xwindow, a_extents, AtomEnum::CARDINAL, 0, 8))
+        let p_extents = (atoms.frame_extents != 0)
+            .then(|| conn.get_property(false, xwindow, atoms.frame_extents, AtomEnum::CARDINAL, 0, 8))
             .transpose()?;
         let p_edges = (a_edges != 0)
             .then(|| conn.get_property(false, xwindow, a_edges, AtomEnum::CARDINAL, 0, 4))
             .transpose()?;
-        let p_allowed = (a_allowed != 0)
-            .then(|| conn.get_property(false, xwindow, a_allowed, AtomEnum::ATOM, 0, 256))
+        let p_allowed = (atoms.allowed_actions != 0)
+            .then(|| conn.get_property(false, xwindow, atoms.allowed_actions, AtomEnum::ATOM, 0, 256))
             .transpose()?;
-        let p_wm_state = (a_wm_state != 0)
-            .then(|| conn.get_property(false, xwindow, a_wm_state, AtomEnum::ATOM, 0, 64))
+        let p_wm_state = (atoms.wm_state != 0)
+            .then(|| conn.get_property(false, xwindow, atoms.wm_state, AtomEnum::ATOM, 0, 64))
             .transpose()?;
-        let workarea = read_net_workarea(conn, root, a_workarea, a_desktop)?;
+        let workarea = read_net_workarea(conn, root, atoms.workarea, atoms.current_desktop)?;
         let q_tree = conn.query_tree(xwindow)?;
         let q_geom = conn.get_geometry(xwindow)?;
         let q_pos = conn.translate_coordinates(xwindow, root, 0, 0)?;
@@ -525,7 +570,7 @@ mod native {
                 return super::super::query::QueryOutcome::NoAnswer;
             };
             super::super::query::classify_reply(query_state(
-                &q.connection,
+                q,
                 root,
                 xwindow,
                 requested_decorations,
@@ -546,10 +591,14 @@ mod native {
         let monitor = PixelRect::new(position.0, position.1, size.0, size.1);
         super::super::query::with_connection(|q| {
             let res = (|| -> Result<Option<PixelRect>, ReplyError> {
-                let c_workarea = q.connection.intern_atom(true, b"_NET_WORKAREA")?;
-                let c_desktop = q.connection.intern_atom(true, b"_NET_CURRENT_DESKTOP")?;
-                let a_workarea = c_workarea.reply()?.atom;
-                let a_desktop = c_desktop.reply()?.atom;
+                let (a_workarea, a_desktop) = match q.wm_state_atoms.get() {
+                    Some(cached) => (cached.workarea, cached.current_desktop),
+                    None => {
+                        let c_workarea = q.connection.intern_atom(true, b"_NET_WORKAREA")?;
+                        let c_desktop = q.connection.intern_atom(true, b"_NET_CURRENT_DESKTOP")?;
+                        (c_workarea.reply()?.atom, c_desktop.reply()?.atom)
+                    }
+                };
                 if a_workarea == 0 {
                     return Ok(None);
                 }

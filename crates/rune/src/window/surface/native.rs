@@ -134,6 +134,10 @@ pub(in crate::window) struct Native {
     /// its first frame lands (or `deadline` passes) so no blank frame flashes on screen.
     #[cfg(x11)]
     pub(in crate::window) x11_pending_show: std::cell::Cell<Option<X11PendingShow>>,
+    /// X11: latest validated resize extent waiting to configure the swap chain inside
+    /// `WindowFrame::acquire` instead of synchronously inside every `WindowEvent::Resized`.
+    #[cfg(x11)]
+    pub(in crate::window) x11_pending_resize: crate::platform::x11::resize_sync::PendingSurfaceResize,
 }
 
 /// Deferred X11 map state applied once a recreated window's first frame presents.
