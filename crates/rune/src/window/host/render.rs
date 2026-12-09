@@ -656,9 +656,7 @@ pub(super) fn submit_and_present_window(
         submit_gpu_subtree_captures(host);
         host.app.rt_mut().record_gpu_present_damage(present_rect.as_deref(), whole_why);
     } else {
-        let rt = host.app.rt_mut();
-        rt.resolve_subtree_captures(host.subtree_readbacks.fail_all("GPU device lost"));
-        rt.cancel_pending_subtree_captures("GPU device lost");
+        host.app.rt_mut().fail_gpu_subtree_captures(&mut host.subtree_readbacks, "GPU device lost");
     }
     #[cfg(feature = "frame-profile")]
     profile.build_frame(
@@ -726,19 +724,10 @@ pub(in crate::window) fn submit_gpu_subtree_captures(host: &mut Host) {
         return;
     }
     let Some((gpu, renderer)) = host.gpu.as_mut() else { return };
-    let rt = host.app.rt_mut();
-    let resolved_now = if gpu.is_lost() {
-        rt.cancel_pending_subtree_captures("GPU device lost")
-    } else {
-        let (prepared, mut resolved) = rt.prepare_pending_subtree_captures(renderer.max_texture_dim());
-        if !prepared.is_empty() {
-            let handle = host.native_handle.clone();
-            let wake = move || { handle.send(crate::window::WakeEvent::App); };
-            let imm = host.subtree_readbacks.submit(gpu, renderer, &mut rt.images, &mut rt.text.atlas, &prepared, wake);
-            resolved |= rt.resolve_subtree_captures(imm);
-        }
-        resolved
-    };
+    let handle = host.native_handle.clone();
+    let resolved_now = host.app.rt_mut().submit_gpu_subtree_captures(
+        &mut host.subtree_readbacks, gpu, renderer, move || { handle.send(crate::window::WakeEvent::App); },
+    );
     if resolved_now && let Some(w) = host.win.as_ref() {
         w.request_redraw();
     }

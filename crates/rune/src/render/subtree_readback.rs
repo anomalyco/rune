@@ -42,7 +42,6 @@ pub(crate) struct SubtreeReadbackQueue {
 
 impl SubtreeReadbackQueue {
     #[inline]
-    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     pub(crate) fn is_empty(&self) -> bool {
         self.in_flight.is_empty()
     }

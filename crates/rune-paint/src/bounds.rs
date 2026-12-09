@@ -476,6 +476,7 @@ impl Instance {
     /// The pixels `[x0, y0, x1, y1)` whose centres lie in the quad `shader.wgsl` (`base_vs`) draws
     /// for this instance, within the reach of its clip and a `w × h` target. Empty (`[0; 4]`) for
     /// records that rasterize nothing in the uber shader.
+    #[inline]
     #[doc(hidden)]
     pub fn pixel_bounds(&self, w: i32, h: i32) -> [i32; 4] {
         // A rotated glyph gets a 1 px margin for trig rounding between CPU and GPU.

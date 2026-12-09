@@ -459,6 +459,7 @@ pub fn f16_bits_to_f32(bits: u16) -> f32 {
     { half::f16::from_bits(bits).to_f32() }
 }
 
+#[inline]
 pub fn pack_fade(width: [f32; 4], origin: [f32; 4], clip: [f32; 4]) -> [u32; 4] {
     // A negative width is a linear ramp (`El::clip_fade_linear`); `width > STOP_FADE_BIAS` tags
     // an edge using explicit piecewise-linear stops (`ScrollFade::stops`, bit 7 of its offset byte).
@@ -493,6 +494,7 @@ pub const NO_CLIP: [f32; 4] = [-1e6, -1e6, 1e6, 1e6];
 /// Mixed radii round to 0.5 px through 63.5 px, otherwise 2 px, saturating at 254 px.
 /// All nonzero radii must have the same sign (one curve style per clip). Uniform radii
 /// saturate just below the tag's exponent range, far beyond device-pixel coordinates.
+#[inline]
 pub fn pack_clip_radii(clip: [f32; 4], radii: [f32; 4]) -> u32 {
     const UNIFORM_MAX: f32 = f32::from_bits(shader_consts::CLIP_RADII_MIXED_TAG - 1);
     const LANE_MAX: f32 = shader_consts::CLIP_RADII_LANE_MASK as f32;
@@ -522,6 +524,7 @@ pub fn pack_clip_radii(clip: [f32; 4], radii: [f32; 4]) -> u32 {
 }
 
 /// Decode `Instance::fade[3]` into four signed corner radii `[tl, tr, br, bl]`.
+#[inline]
 pub fn unpack_clip_radii(w: u32) -> [f32; 4] {
     if w == 0 {
         return [0.0; 4];
@@ -550,11 +553,13 @@ impl Instance {
 
     /// Rounded clipping shares the packed fade ABI across primitives and layer composites.
     /// A negative radius keeps its sign: continuous corners (`corner_extent`).
+    #[inline]
     #[doc(hidden)]
     pub fn round_clip(&mut self, radius: f32) {
         self.round_clip_corners([radius; 4]);
     }
 
+    #[inline]
     #[doc(hidden)]
     pub fn round_clip_corners(&mut self, radii: [f32; 4]) {
         self.fade[3] = pack_clip_radii(self.clip, radii);
@@ -562,6 +567,7 @@ impl Instance {
 
     /// Begin an isolated scope. `bounds` is a device-pixel `[x, y, w, h]` content bound, including
     /// native surfaces. Primitive bounds (including shadow support) expand it during prepare.
+    #[inline]
     pub fn begin_layer(bounds: [f32; 4], clip: [f32; 4], spec: LayerSpec) -> Self {
         let mut instance = Self { rect: bounds, clip, fill: [0.0, 0.0, 0.0, spec.opacity.clamp(0.0, 1.0)],
             params: [if spec.blend == Blend::PlusLighter { shader_consts::LAYER_ADDITIVE_PARAM } else { 0.0 }, KIND_LAYER,
@@ -774,6 +780,7 @@ pub fn pack_u64_f32(v: u64) -> [f32; 4] {
 }
 
 /// Unpack a 64-bit integer from [`pack_u64_f32`].
+#[inline]
 pub fn unpack_u64_f32(a: [f32; 4]) -> u64 {
     (a[0] as u64 & 0xFFFF)
         | ((a[1] as u64 & 0xFFFF) << 16)

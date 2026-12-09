@@ -24,6 +24,7 @@ pub struct Points {
 impl Points {
     /// Bitmask of 32-bit word indices in [`Instance`] that hold device-pixel y-coordinates
     /// besides `rect.y` and `clip`'s y edges.
+    #[inline]
     pub const fn y_words_mask(self) -> u32 {
         let Self { radii_xy, radii_zw, border_xy, border_zw, uv_xy } = self;
         let mut mask = 0u32;
@@ -39,6 +40,7 @@ impl Points {
 impl Instance {
     /// Which of this instance's fields hold device-pixel points. Every kind is matched with no
     /// wildcard arm, so a new kind has to say where it keeps its points before it compiles.
+    #[inline]
     #[doc(hidden)]
     pub fn points(&self) -> Points {
         let none = Points::default();
@@ -99,6 +101,7 @@ impl Instance {
 
     /// Moves every point this instance places by `(dx, dy)` device pixels, its clip's closed
     /// edges included (an open `NO_CLIP` edge stays put).
+    #[inline]
     #[doc(hidden)]
     pub fn translate(&mut self, dx: f32, dy: f32) {
         self.translate_geometry(dx, dy);

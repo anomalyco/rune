@@ -39,6 +39,7 @@ fn main() {
     let backdrop_composite_wgsl = read("backdrop_composite.wgsl");
 
     let generated = parse_shader_consts(&WgslSources {
+        dir: shader_dir,
         clip: &clip_wgsl,
         shader: &shader_wgsl,
         outline: &outline_wgsl,

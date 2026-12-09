@@ -197,7 +197,6 @@ serde_json = { workspace = true }
 blake3 = { workspace = true }
 rustc-hash = { workspace = true }
 zeroize = { workspace = true }
-half = { workspace = true }
 unicode-segmentation = { workspace = true }
 
 [target.'cfg(all(unix, not(target_os = "linux")))'.dependencies]
@@ -318,6 +317,8 @@ wgpu = { workspace = true, features = ["vulkan"] }
 blake3 = { workspace = true }
 
 [dev-dependencies]
+# Binary16 assertions in unit tests (production f16 helpers live in `rune-paint`).
+half = { workspace = true }
 # The HLSL wgpu generates, for the precompiled uber shader (`render/dxbc_tests.rs`).
 log = "0.4"
 # WebGL2 GLSL ES 3.00 shader translation check (`render/webgl_shader_tests.rs`).

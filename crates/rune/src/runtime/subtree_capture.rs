@@ -107,6 +107,42 @@ impl RuntimeCore {
         any
     }
 
+    /// Validates pending [`Tx::capture_subtree`] requests against `renderer.max_texture_dim()`
+    /// and submits prepared captures to `queue`, cancelling immediately on a lost device and
+    /// resolving any same-turn validation or submit failures.
+    ///
+    /// Returns `true` if at least one request resolved immediately so the host schedules a redraw.
+    pub(crate) fn submit_gpu_subtree_captures(
+        &mut self,
+        queue: &mut crate::render::subtree_readback::SubtreeReadbackQueue,
+        gpu: &crate::render::Gpu,
+        renderer: &mut crate::render::Renderer,
+        wake: impl Fn() + Send + Sync + Clone + 'static,
+    ) -> bool {
+        if gpu.is_lost() {
+            return self.cancel_pending_subtree_captures("GPU device lost");
+        }
+        let (prepared, mut resolved) = self.prepare_pending_subtree_captures(renderer.max_texture_dim());
+        if !prepared.is_empty() {
+            let immediate = queue.submit(gpu, renderer, &mut self.images, &mut self.text.atlas, &prepared, wake);
+            resolved |= self.resolve_subtree_captures(immediate);
+        }
+        resolved
+    }
+
+    /// Drains all in-flight captures from `queue` as failed with `reason`, then cancels any
+    /// pending unstarted requests with the same `reason`.
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    pub(crate) fn fail_gpu_subtree_captures(
+        &mut self,
+        queue: &mut crate::render::subtree_readback::SubtreeReadbackQueue,
+        reason: &str,
+    ) {
+        let failed = queue.fail_all(reason);
+        self.resolve_subtree_captures(failed);
+        self.cancel_pending_subtree_captures(reason);
+    }
+
     /// Runs the stored callback for `Action::SubtreeCapture`.
     pub(in crate::runtime) fn run_subtree_capture(
         &mut self,

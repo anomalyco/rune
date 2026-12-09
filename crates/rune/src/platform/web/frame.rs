@@ -608,18 +608,10 @@ impl FrameHost for WebFrameHost<'_> {
                     self.r.full_redraw = true;
                 }
                 if rt.has_pending_subtree_captures() {
-                    let resolved_now = if side.gpu.is_lost() {
-                        rt.cancel_pending_subtree_captures("GPU device lost")
-                    } else {
-                        let (prepared, mut resolved) = rt.prepare_pending_subtree_captures(side.renderer.max_texture_dim());
-                        if !prepared.is_empty() {
-                            let proxy = self.proxy.clone();
-                            let wake = move || { proxy.send_event(Wake::App).ok(); };
-                            let imm = side.subtree_readbacks.submit(&side.gpu, &mut side.renderer, &mut rt.images, &mut rt.text.atlas, &prepared, wake);
-                            resolved |= rt.resolve_subtree_captures(imm);
-                        }
-                        resolved
-                    };
+                    let proxy = self.proxy.clone();
+                    let resolved_now = rt.submit_gpu_subtree_captures(
+                        &mut side.subtree_readbacks, &side.gpu, &mut side.renderer, move || { proxy.send_event(Wake::App).ok(); },
+                    );
                     if resolved_now || (web_math::needs_device_poll(side.backend) && !side.subtree_readbacks.is_empty()) {
                         self.r.full_redraw = true;
                     }
