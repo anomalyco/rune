@@ -198,6 +198,75 @@ pub(in crate::window) fn apply_create_plan(
     attrs
 }
 
+#[cfg(not(target_arch = "wasm32"))]
+impl crate::window::surface::Win {
+    /// Snapshot of the live native window's state and bounds for recreating it the same way
+    /// after hide/release or Wayland unmapping. Adopted macOS panels ignore maximize, minimize,
+    /// and full screen.
+    pub(in crate::window) fn live_state(&self, wayland: bool) -> LiveWindowState {
+        self.live_state_with_inner(wayland, None)
+    }
+
+    /// Like [`Self::live_state`], reusing `known_inner` when the caller already holds the current
+    /// physical inner size from `WindowEvent::Resized` (saving a synchronous `XGetGeometry` round
+    /// trip on X11).
+    pub(in crate::window) fn live_state_with_inner(
+        &self,
+        wayland: bool,
+        known_inner: Option<PhysicalSize<u32>>,
+    ) -> LiveWindowState {
+        let panel = self.is_panel();
+        let (maximized, full_screen, minimized) = if panel {
+            (false, false, false)
+        } else {
+            (self.is_maximized(), self.is_full_screen(), self.is_minimized_native())
+        };
+        let inner = known_inner.unwrap_or_else(|| self.window.inner_size());
+        let scale = self.window.scale_factor();
+        let (logical_size, physical_size) = if inner.width > 0 && inner.height > 0 && scale > 0.0 && scale.is_finite() {
+            (
+                Some((inner.width as f32 / scale as f32, inner.height as f32 / scale as f32)),
+                Some((inner.width, inner.height)),
+            )
+        } else {
+            (None, None)
+        };
+        let position = if wayland {
+            None
+        } else if let Ok(pos) = self.window.outer_position() {
+            #[cfg(target_os = "macos")]
+            let pos = if scale > 0.0 && scale.is_finite() {
+                Position::Logical(winit::dpi::LogicalPosition::new(
+                    f64::from(pos.x) / scale,
+                    f64::from(pos.y) / scale,
+                ))
+            } else {
+                Position::Physical(pos)
+            };
+            #[cfg(not(target_os = "macos"))]
+            let pos = Position::Physical(pos);
+            Some(pos)
+        } else {
+            None
+        };
+        #[cfg(target_os = "windows")]
+        let restore_frame = ((maximized || minimized) && !full_screen)
+            .then(|| crate::platform::win32::restore_frame(&self.window))
+            .flatten();
+        #[cfg(not(target_os = "windows"))]
+        let restore_frame = None;
+        LiveWindowState {
+            maximized,
+            full_screen,
+            minimized,
+            logical_size,
+            physical_size,
+            position,
+            restore_frame,
+        }
+    }
+}
+
 #[cfg(test)]
 #[path = "reopen_tests.rs"]
 mod tests;

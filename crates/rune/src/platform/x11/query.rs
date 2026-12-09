@@ -98,6 +98,9 @@ pub(super) struct X11Connection {
     pub(super) connection: x11rb::rust_connection::RustConnection,
     pub(super) screen: usize,
     pub(super) root: u32,
+    /// Cached EWMH/GTK atoms interned once per X11 connection for `wm_state` queries.
+    /// Dropped automatically when the connection resets after a transport error.
+    pub(super) wm_state_atoms: std::sync::OnceLock<super::wm_state::WmStateAtoms>,
 }
 
 #[cfg(x11)]
@@ -106,7 +109,7 @@ impl X11Connection {
         use x11rb::connection::Connection as _;
         let (connection, screen) = x11rb::connect(None).ok()?;
         let root = connection.setup().roots.get(screen)?.root;
-        Some(Self { connection, screen, root })
+        Some(Self { connection, screen, root, wm_state_atoms: std::sync::OnceLock::new() })
     }
 
     pub(super) fn screen_info(&self, screen: Option<usize>) -> Option<&x11rb::protocol::xproto::Screen> {

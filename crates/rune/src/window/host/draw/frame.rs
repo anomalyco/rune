@@ -273,6 +273,8 @@ impl FrameHost for WindowFrame<'_> {
 
     fn is_unchanged(&mut self, info: &StepInfo) -> bool {
         let (Some(l), Some((_, renderer))) = (self.host.win.as_ref(), self.host.gpu.as_ref()) else { return false };
+        #[cfg(x11)]
+        if l.has_pending_surface_resize() { return false; }
         #[cfg(target_os = "windows")]
         if l.native.video_layers.needs_frame() { return false; }
         let now = self.state.now.unwrap_or_else(crate::time::now);
@@ -333,29 +335,8 @@ impl FrameHost for WindowFrame<'_> {
     fn acquire(&mut self) -> Acquire<wgpu::SurfaceTexture> {
         if self.host.poll_gpu_loss() { return Acquire::Missed(Missed::Unconfigured); }
         self.state.profile.mark_start();
-        let (Some(l), Some((gpu, _))) = (self.host.win.as_mut(), self.host.gpu.as_ref()) else {
-            return Acquire::Missed(Missed::Unconfigured);
-        };
-        let inner = l.window.inner_size();
-        match prepare_window_acquire(
-            l.minimized(),
-            (inner.width, inner.height),
-            (l.config.width, l.config.height),
-            l.surface_ok,
-            crate::window::surface::max_surface_dim(Some(gpu)),
-        ) {
-            AcquirePrep::SkipOccluded => {
-                self.host.meter.skipped();
-                return Acquire::Missed(Missed::Occluded);
-            }
-            AcquirePrep::Reconfigure(width, height) => {
-                let _ = l.resize_surface(Some(gpu), winit::dpi::PhysicalSize::new(width, height), &mut self.host.meter);
-                if !l.surface_ok {
-                    self.host.meter.failed(Missed::Unconfigured);
-                    return Acquire::Missed(Missed::Unconfigured);
-                }
-            }
-            AcquirePrep::Ready => {}
+        if let Err(missed) = self.prepare_surface_for_acquire() {
+            return Acquire::Missed(missed);
         }
         #[cfg(target_os = "macos")]
         if !self.prepare_macos_acquire() { return Acquire::Missed(Missed::Unconfigured); }

@@ -154,6 +154,8 @@ impl Host {
         let Some(w) = self.win.as_mut() else { return Err(ReattachError::other("the window closed while it made a new surface")) };
         w.surface = Some(surface);
         w.config = config;
+        #[cfg(x11)]
+        w.clear_pending_surface_resize();
         w.surface_ok = true;
         w.alpha = alpha;
         w.damage.reset();

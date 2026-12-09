@@ -136,7 +136,12 @@ impl Win {
         size: winit::dpi::PhysicalSize<u32>,
         meter: &mut crate::frame::surface_stats::SurfaceMeter,
     ) -> bool {
-        let (width, height) = super::drawable_size(Some((self.config.width, self.config.height)), (size.width, size.height), super::max_surface_dim(gpu));
+        let max_dim = super::max_surface_dim(gpu);
+        let (width, height) = super::drawable_size(Some((self.config.width, self.config.height)), (size.width, size.height), max_dim);
+        #[cfg(x11)]
+        if size.width > 0 && size.height > 0 && size.width <= max_dim && size.height <= max_dim {
+            self.native.x11_pending_resize.clear();
+        }
         if (self.config.width, self.config.height) == (width, height) { return false; }
         self.config.width = width;
         self.config.height = height;
@@ -605,61 +610,6 @@ impl Win {
         { crate::window::chrome::full_screen::window_is_full_screen(self.native.full_screen.state(), self.is_panel()) }
         #[cfg(not(target_os = "macos"))]
         { !self.is_panel() && self.window.fullscreen().is_some() }
-    }
-
-    /// Snapshot of the live native window's state and bounds for recreating it the same way
-    /// after hide/release or Wayland unmapping. Adopted macOS panels ignore maximize, minimize,
-    /// and full screen.
-    pub(in crate::window) fn live_state(&self, wayland: bool) -> crate::window::state::LiveWindowState {
-        let panel = self.is_panel();
-        let (maximized, full_screen, minimized) = if panel {
-            (false, false, false)
-        } else {
-            (self.is_maximized(), self.is_full_screen(), self.is_minimized_native())
-        };
-        let inner = self.window.inner_size();
-        let scale = self.window.scale_factor();
-        let (logical_size, physical_size) = if inner.width > 0 && inner.height > 0 && scale > 0.0 && scale.is_finite() {
-            (
-                Some((inner.width as f32 / scale as f32, inner.height as f32 / scale as f32)),
-                Some((inner.width, inner.height)),
-            )
-        } else {
-            (None, None)
-        };
-        let position = if wayland {
-            None
-        } else if let Ok(pos) = self.window.outer_position() {
-            #[cfg(target_os = "macos")]
-            let pos = if scale > 0.0 && scale.is_finite() {
-                winit::dpi::Position::Logical(winit::dpi::LogicalPosition::new(
-                    f64::from(pos.x) / scale,
-                    f64::from(pos.y) / scale,
-                ))
-            } else {
-                winit::dpi::Position::Physical(pos)
-            };
-            #[cfg(not(target_os = "macos"))]
-            let pos = winit::dpi::Position::Physical(pos);
-            Some(pos)
-        } else {
-            None
-        };
-        #[cfg(target_os = "windows")]
-        let restore_frame = ((maximized || minimized) && !full_screen)
-            .then(|| crate::platform::win32::restore_frame(&self.window))
-            .flatten();
-        #[cfg(not(target_os = "windows"))]
-        let restore_frame = None;
-        crate::window::state::LiveWindowState {
-            maximized,
-            full_screen,
-            minimized,
-            logical_size,
-            physical_size,
-            position,
-            restore_frame,
-        }
     }
 
     /// Carries out a titlebar action (`Drag` or `DoubleClick`) on the window's live native

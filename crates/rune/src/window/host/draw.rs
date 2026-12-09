@@ -267,6 +267,60 @@ struct WindowFrame<'a> {
 }
 
 impl WindowFrame<'_> {
+    /// Checks minimized / zero-size state and reconfigures a stale swap chain (including
+    /// coalesced X11 resizes staged in `Host::on_resized`) right before acquiring the drawable.
+    /// On X11, reconciles the runtime viewport with the live swap-chain extent whenever geometry
+    /// advanced past or reverted from a staged resize so presented content remains 1:1 unscaled.
+    fn prepare_surface_for_acquire(&mut self) -> Result<(), Missed> {
+        let (Some(l), Some((gpu, _))) = (self.host.win.as_mut(), self.host.gpu.as_ref()) else {
+            return Err(Missed::Unconfigured);
+        };
+        let inner = l.window.inner_size();
+        #[cfg(x11)]
+        let mut sync_viewport = false;
+        match prepare_window_acquire(
+            l.minimized(),
+            (inner.width, inner.height),
+            (l.config.width, l.config.height),
+            l.surface_ok,
+            crate::window::surface::max_surface_dim(Some(gpu)),
+        ) {
+            AcquirePrep::SkipOccluded => {
+                self.host.meter.skipped();
+                return Err(Missed::Occluded);
+            }
+            AcquirePrep::Reconfigure(width, height) => {
+                let _resized = l.resize_surface(
+                    Some(gpu),
+                    winit::dpi::PhysicalSize::new(width, height),
+                    &mut self.host.meter,
+                );
+                if !l.surface_ok {
+                    self.host.meter.failed(Missed::Unconfigured);
+                    return Err(Missed::Unconfigured);
+                }
+                #[cfg(x11)]
+                { sync_viewport = !self.host.wayland; }
+            }
+            AcquirePrep::Ready => {
+                #[cfg(x11)]
+                if !self.host.wayland && l.surface_ok && l.take_pending_surface_resize().is_some() {
+                    sync_viewport = true;
+                }
+            }
+        }
+        #[cfg(x11)]
+        if sync_viewport {
+            let scale = l.window.scale_factor() as f32;
+            let viewport = (l.config.width as f32 / scale, l.config.height as f32 / scale);
+            let rt = self.host.app.rt_mut();
+            if viewport != rt.window_viewport() || (scale - rt.window_scale()).abs() > f32::EPSILON {
+                rt.set_viewport(viewport, scale);
+            }
+        }
+        Ok(())
+    }
+
     fn reblend_surface(&mut self) -> bool {
         let (Some(l), Some((gpu, renderer))) = (self.host.win.as_mut(), self.host.gpu.as_mut()) else { return false };
         let Some(surface) = l.surface.as_ref() else { return false };

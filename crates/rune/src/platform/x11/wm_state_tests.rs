@@ -497,3 +497,34 @@ fn x11_property_notify_reread_wakes_headless_runtime_from_pre_map_to_framed_and_
     assert_eq!(rt.presented("x11-bar").unwrap().0[2], 25.0);
     assert_eq!((builds.get(), memo_builds.get()), (3, 3));
 }
+
+#[test]
+fn wm_state_atoms_cache_only_once_net_supported_is_interned() {
+    let empty = WmStateAtoms::default();
+    assert!(
+        !empty.should_cache(),
+        "empty atom snapshot before EWMH WM startup must not be cached",
+    );
+
+    let without_supported = WmStateAtoms {
+        supported: 0,
+        frame_extents: 10,
+        wm_state: 11,
+        ..Default::default()
+    };
+    assert!(!without_supported.should_cache());
+
+    // Non-GTK EWMH window managers legitimately leave optional GTK atoms at 0 while still
+    // interning _NET_SUPPORTED; cache the snapshot so repeated resize queries skip 16 InternAtoms.
+    let non_gtk_ewmh = WmStateAtoms {
+        supported: 42,
+        frame_extents: 43,
+        gtk_edge_constraints: 0,
+        allowed_actions: 44,
+        wm_state: 45,
+        workarea: 46,
+        current_desktop: 47,
+        action_atoms: ActionAtoms { gtk_show_window_menu: 0, ..sample_atoms() },
+    };
+    assert!(non_gtk_ewmh.should_cache());
+}

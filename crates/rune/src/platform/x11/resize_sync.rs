@@ -152,6 +152,81 @@ pub(crate) fn step(state: &mut SyncState, event: SyncEvent) -> Effects<SyncEffec
     }
 }
 
+/// Whether a resize event handler that redraws asynchronously (never drawing synchronously
+/// inside `on_resized`) should stage the new size and defer `wgpu::Surface::configure`
+/// (`vkCreateSwapchainKHR`) until `WindowFrame::acquire`.
+///
+/// Only live GPU-backed X11 windows defer here: CPU-first windows and windows between surfaces
+/// during `Host::reattach` update `config` directly with zero GPU work, while Wayland, macOS,
+/// and Windows keep their existing immediate-configure paths.
+#[inline]
+pub(crate) const fn should_defer_surface_configure(
+    defer_x11: bool,
+    has_surface: bool,
+    has_gpu: bool,
+) -> bool {
+    defer_x11 && has_surface && has_gpu
+}
+
+/// Coalesced physical drawable extent waiting to configure an X11 window's GPU swap chain right
+/// before `WindowFrame::acquire` instead of synchronously inside every `WindowEvent::Resized`.
+///
+/// Because X11 drains every queued `ConfigureNotify` in a turn before emitting a single
+/// `RedrawRequested`, staging validated sizes here coalesces multi-event resize bursts into one
+/// `vkCreateSwapchainKHR` per presented frame, cancels round-trip bursts (`A -> B -> A`) before
+/// paint with zero swapchain recreations, and skips synchronous swapchain allocation while the
+/// window is hidden, covered, or minimized. Under `_NET_WM_SYNC_REQUEST`, the WM still receives
+/// its post-present counter update via [`ack_after_present`] once the matching frame presents.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct PendingSurfaceResize {
+    target: Option<(u32, u32)>,
+}
+
+impl PendingSurfaceResize {
+    /// Returns the latest staged extent if one is pending, otherwise `configured`.
+    #[inline]
+    pub(crate) const fn effective(self, configured: (u32, u32)) -> (u32, u32) {
+        match self.target {
+            Some(size) => size,
+            None => configured,
+        }
+    }
+
+    /// Whether a staged size differs from the currently configured swap chain.
+    #[inline]
+    pub(crate) const fn is_pending(self) -> bool {
+        self.target.is_some()
+    }
+
+    /// Records a validated non-zero physical size `next` (already clamped by `drawable_size`)
+    /// relative to the currently configured swap-chain size `configured`.
+    ///
+    /// Returns `(changed, next)`, where `changed` is `true` whenever `next` differs from the
+    /// previous effective size (`self.effective(configured)`). When `next == configured`, any
+    /// pending resize is cleared so round-trip bursts (`A -> B -> A`) avoid reconfiguring while
+    /// still reporting `changed == true` so the runtime viewport resets back to `A`.
+    #[inline]
+    pub(crate) fn stage(&mut self, configured: (u32, u32), next: (u32, u32)) -> (bool, (u32, u32)) {
+        let prev = self.effective(configured);
+        let changed = next != prev;
+        self.target = (next != configured).then_some(next);
+        (changed, next)
+    }
+
+    /// Consumes and returns any pending target size.
+    #[inline]
+    pub(crate) fn take(&mut self) -> Option<(u32, u32)> {
+        self.target.take()
+    }
+
+    /// Discards any pending target size after a direct configure, surface replacement, or
+    /// zero-sized minimize.
+    #[inline]
+    pub(crate) fn clear(&mut self) {
+        self.target = None;
+    }
+}
+
 /// Acknowledges a configured X11 `_NET_WM_SYNC_REQUEST` right after presenting a frame by updating
 /// `_NET_WM_SYNC_REQUEST_COUNTER` and flushing the XCB connection. Returns `true` if a pending
 /// sync request was acknowledged; always `false` on Wayland or when XSync is unavailable.
