@@ -776,10 +776,13 @@ fn cached_units_reuses_unchanged_and_color_only_and_patches_isolated_blocks() {
     assert_eq!((scratch.full_rebuilds, scratch.patched_blocks), (1, 0));
     assert_eq!((&*r2, l2), (&*exp_r1, exp_l1));
 
-    // 3. Colour/radii/fade-only edit in a non-layer block skips pixel_bounds completely.
+    // 3. Colour/radii/fade-only edits (both outside and on an ordinary sibling inside a layer
+    //    block) keep the geometry digest identical and skip pixel_bounds completely.
     insts[300].fill = [0.2, 0.9, 0.4, 0.8];
     insts[300].radii = [4.0; 4];
     insts[300].fade = [1, 2, 3, 4];
+    insts[11].fill = [0.9, 0.3, 0.1, 1.0];
+    insts[11].border = [2.0, 0.0, 0.0, 1.0];
     scratch.cull_instances(&mut active, &insts, size, &rects).expect("color only");
     assert_eq!((scratch.full_rebuilds, scratch.patched_blocks), (1, 0));
     assert_eq!(scratch.units, units(&insts, size).unwrap());

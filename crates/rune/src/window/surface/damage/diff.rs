@@ -25,7 +25,7 @@ type Counts = HashMap<u64, (i32, usize), BuildHasherDefault<Hashed>>;
 /// those (whole-pixel rects and clips). Unmixed, a scrolled list's thousands of instances fell in
 /// a few long probe chains.
 #[derive(Default)]
-pub(super) struct Hashed(u64);
+struct Hashed(u64);
 
 impl Hasher for Hashed {
     fn finish(&self) -> u64 { self.0 }
@@ -66,7 +66,7 @@ fn same_block(a: &[Instance], b: &[Instance]) -> bool {
 pub(super) struct Scratch {
     pub(super) old: Vec<u64>,
     pub(super) new: Vec<u64>,
-    pub(super) counts: Counts,
+    counts: Counts,
     pub(super) each: Vec<[u32; 4]>,
     diffs: Vec<usize>,
     fast_old: Vec<(u64, usize)>,
@@ -79,6 +79,10 @@ pub(super) struct Scratch {
 }
 
 impl Scratch {
+    #[cfg(test)] pub(super) fn counts_capacity(&self) -> usize { self.counts.capacity() }
+    #[cfg(test)] pub(super) fn counts_len(&self) -> usize { self.counts.len() }
+    #[cfg(test)] pub(super) fn counts_is_empty(&self) -> bool { self.counts.is_empty() }
+
     /// Shrinks sparse scratch buffers after `SCRATCH_SHRINK_FRAMES` consecutive frames whose peak
     /// usage stays below a quarter of current capacity (above `SCRATCH_MIN_CAP`). Targeting
     /// `max(2 * peak, SCRATCH_MIN_CAP / 2)` keeps hashbrown's rounded bucket capacity at or below
@@ -267,7 +271,7 @@ fn finalize_each(each: &mut Vec<[u32; 4]>, size: (u32, u32)) -> Area {
     if each.len() > 256 {
         return Area::Rects(cluster_many(each, size));
     }
-    each.sort_unstable_by_key(|r| (r[1], r[0]));
+    each.sort_unstable_by_key(|r| (r[1], r[0], r[3], r[2]));
     let mut rects = Vec::new();
     for r in each.iter().copied() { add(&mut rects, r); }
     Area::Rects(rects)

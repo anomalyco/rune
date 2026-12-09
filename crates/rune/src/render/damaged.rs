@@ -144,6 +144,7 @@ fn lock(damage: &std::sync::Mutex<DamageState>) -> std::sync::MutexGuard<'_, Dam
         let mut d = poisoned.into_inner();
         d.retained.step(RetainedEvent::DrawFailedOrUnarmed);
         d.armed.clear(); d.hazard_scratch.reset_armed();
+        d.scratch.clear_units_cache();
         d.runs = None;
         (d.layers_reached, d.loop_armed, d.use_copy, d.drawn, d.last_restore) = (false, false, false, None, Default::default());
         #[cfg(not(target_arch = "wasm32"))]

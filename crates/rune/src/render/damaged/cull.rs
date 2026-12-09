@@ -51,23 +51,12 @@ impl CullScratch {
         if let Some(mut arc) = runs && std::sync::Arc::get_mut(&mut arc).is_some() { self.runs = Some(arc); }
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
     pub(super) fn cull_into(
         &mut self, fallback: &mut Option<std::sync::Arc<Runs>>, instances: &[Instance],
         units: &[(std::ops::Range<u32>, [i32; 4])], rects: &[[i32; 4]], always: &[u32],
     ) -> (std::sync::Arc<Runs>, bool) {
-        let mut arc = [&mut self.runs, fallback]
-            .into_iter()
-            .find_map(|slot| { let mut a = slot.take()?; std::sync::Arc::get_mut(&mut a).is_some().then_some(a) })
-            .unwrap_or_else(|| std::sync::Arc::new(Vec::new()));
-        let layers = if let Some(runs) = std::sync::Arc::get_mut(&mut arc) {
-            cull_runs_into(instances, units, rects, always, runs, &mut self.spare)
-        } else {
-            let mut runs = Vec::with_capacity(rects.len());
-            let layers = cull_runs_into(instances, units, rects, always, &mut runs, &mut self.spare);
-            arc = std::sync::Arc::new(runs);
-            layers
-        };
-        (arc, layers)
+        cull_into_slots(&mut self.runs, &mut self.spare, fallback, instances, units, rects, always)
     }
 
     fn patch_cached_units(&mut self, instances: &[Instance], size: (u32, u32), has_layers: bool) -> bool {
@@ -111,8 +100,9 @@ impl CullScratch {
         if let Some(key) = self.units_key && key.size == size && key.len == instances.len() && self.patch_cached_units(instances, size, key.has_layers) {
             return Ok(());
         }
+        self.units_key = None;
         if let Err(e) = units_into(instances, size, &mut self.units) {
-            self.unit_blocks.clear(); self.units_key = None;
+            self.unit_blocks.clear();
             return Err(e);
         }
         let blocks = instances.len().div_ceil(UNIT_BLOCK);
@@ -134,10 +124,7 @@ impl CullScratch {
         &mut self, fallback: &mut Option<std::sync::Arc<Runs>>, instances: &[Instance], size: (u32, u32), rects: &[[i32; 4]],
     ) -> Option<(std::sync::Arc<Runs>, bool)> {
         let out = self.sync_units(instances, size).ok().map(|()| {
-            let u = std::mem::take(&mut self.units);
-            let res = self.cull_into(fallback, instances, &u, rects, &[]);
-            self.units = u;
-            res
+            cull_into_slots(&mut self.runs, &mut self.spare, fallback, instances, &self.units, rects, &[])
         });
         if self.units.capacity() > Self::UNITS_TRIM_CAP && self.units.capacity() > instances.len().saturating_mul(4) {
             self.units.shrink_to(instances.len().saturating_mul(2).max(1024));
@@ -147,28 +134,53 @@ impl CullScratch {
     }
 }
 
+fn cull_into_slots(
+    runs_slot: &mut Option<std::sync::Arc<Runs>>, spare: &mut Runs, fallback: &mut Option<std::sync::Arc<Runs>>,
+    instances: &[Instance], units: &[(std::ops::Range<u32>, [i32; 4])], rects: &[[i32; 4]], always: &[u32],
+) -> (std::sync::Arc<Runs>, bool) {
+    let mut arc = [runs_slot, fallback]
+        .into_iter()
+        .find_map(|slot| { let mut a = slot.take()?; std::sync::Arc::get_mut(&mut a).is_some().then_some(a) })
+        .unwrap_or_else(|| std::sync::Arc::new(Vec::new()));
+    let layers = if let Some(runs) = std::sync::Arc::get_mut(&mut arc) {
+        cull_runs_into(instances, units, rects, always, runs, spare)
+    } else {
+        let mut runs = Vec::with_capacity(rects.len());
+        let layers = cull_runs_into(instances, units, rects, always, &mut runs, spare);
+        arc = std::sync::Arc::new(runs);
+        layers
+    };
+    (arc, layers)
+}
+
 /// 128-bit digest of the `Instance` fields affecting `units_into` (`rect`, `params`, `uv`, `clip`,
-/// plus `fill` and `border` on layer blocks). Colour, radii, or fade edits on non-layer blocks
-/// leave the digest unchanged so cached `Units` skip `pixel_bounds`.
-fn hash_block_geom(block: &[Instance], full_layer_fields: bool) -> [u64; 2] {
+/// plus `fill` and `border` on actual `Kind::Layer` markers). Four independent `u64` lanes avoid
+/// serial loop-carried dependencies and are folded once at block end; colour, radii, or fade edits
+/// on ordinary instances (even inside a layer block) leave the digest unchanged.
+fn hash_block_geom(block: &[Instance], has_layer: bool) -> [u64; 2] {
     const K: [u64; 4] = [0x9E37_79B9_7F4A_7C15, 0xBF58_476D_1CE4_E5B9, 0x94D0_49BB_1331_11EB, 0xA076_1D64_78BD_642F];
     let mix = |mut x: u64, k: u64| { x = x.wrapping_mul(k); x ^ (x >> 31) };
-    let fold = |h0: &mut u64, h1: &mut u64, q: [f32; 4]| {
+    let lane = |h: &mut u64, q: [f32; 4], k: u64| {
         let a = u64::from(q[0].to_bits()) | (u64::from(q[1].to_bits()) << 32);
         let b = u64::from(q[2].to_bits()) | (u64::from(q[3].to_bits()) << 32);
-        *h0 = mix(*h0 ^ a.wrapping_mul(K[2]), K[0]).rotate_left(27).wrapping_add(*h1);
-        *h1 = mix(*h1 ^ b.wrapping_mul(K[3]), K[1]).rotate_left(31).wrapping_add(*h0);
+        *h = (*h ^ a).wrapping_mul(k).rotate_left(27).wrapping_add(b);
     };
     let len = block.len() as u64;
     let (mut h0, mut h1) = (len.wrapping_mul(K[0]) ^ 0x243F_6A88_85A3_08D3, len.wrapping_mul(K[1]) ^ 0x1319_8A2E_0370_7344);
+    let (mut h2, mut h3) = (len.wrapping_mul(K[2]) ^ 0xA409_3822_299F_31D0, len.wrapping_mul(K[3]) ^ 0x082E_FA98_EC4E_6C89);
     for inst in block {
-        fold(&mut h0, &mut h1, inst.rect);
-        fold(&mut h0, &mut h1, inst.params);
-        fold(&mut h0, &mut h1, inst.uv);
-        fold(&mut h0, &mut h1, inst.clip);
-        if full_layer_fields { fold(&mut h0, &mut h1, inst.fill); fold(&mut h0, &mut h1, inst.border); }
+        lane(&mut h0, inst.rect, K[0]);
+        lane(&mut h1, inst.params, K[1]);
+        lane(&mut h2, inst.uv, K[2]);
+        lane(&mut h3, inst.clip, K[3]);
+        if has_layer && inst.kind() == Some(Kind::Layer) {
+            lane(&mut h0, inst.fill, K[2]);
+            lane(&mut h1, inst.border, K[3]);
+        }
     }
-    [mix(h0 ^ h1.rotate_left(29), K[2]), mix(h1 ^ h0.rotate_left(33), K[3])]
+    let a = mix(h0 ^ h2.rotate_left(17), K[0]) ^ mix(h1.rotate_left(29) ^ h3, K[1]);
+    let b = mix(h1 ^ h3.rotate_left(23), K[2]) ^ mix(h2.rotate_left(31) ^ h0, K[3]);
+    [mix(a ^ b.rotate_left(29), K[2]), mix(b ^ a.rotate_left(33), K[3])]
 }
 
 #[inline]
