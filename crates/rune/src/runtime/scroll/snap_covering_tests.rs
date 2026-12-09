@@ -81,7 +81,7 @@ fn vertical_mandatory_oversized_section_start_center_end_and_neighbor_snapping()
         for target in [200.0, 260.0, 400.0, 585.0, 600.0] {
             rt.update(|_, tx| tx.scroll_to_y("vp", target));
             run_frames(&mut rt, 2);
-            assert_eq!(off_y(&rt), target, "align={align:?} target={target}");
+            assert_eq!(off_y(&rt), f64::from(target), "align={align:?} target={target}");
             assert_eq!(rt.state.snaps.last().cloned(), Some(Some("tall".into())), "align={align:?}");
         }
 
@@ -383,7 +383,7 @@ fn covering_range_with_scroll_padding_margin_and_2d_both() {
     for target in [170.0, 230.0, 290.0] {
         rt.update(|_, tx| tx.scroll_to_y("vp", target));
         run_frames(&mut rt, 2);
-        assert_eq!(off_y(&rt), target);
+        assert_eq!(off_y(&rt), f64::from(target));
         assert_eq!(rt.state.snaps.last().cloned(), Some(Some("b".into())));
     }
 
