@@ -185,3 +185,19 @@ impl Imported {
     }
 }
 
+/// Exact logical bytes and distinct plane count for one pooled `CopySlot::textures` pair.
+/// Single-plane slots store `[t0.clone(), t0]`; count `textures[1]` only when distinct.
+#[cfg(any(target_os = "windows", target_os = "linux", test))]
+pub(crate) fn copy_slot_bytes(textures: &[wgpu::Texture; 2]) -> (u64, u32) {
+    let tex_bytes = |t: &wgpu::Texture| {
+        let bpp = u64::from(t.format().block_copy_size(None).unwrap_or(4));
+        u64::from(t.width()).saturating_mul(u64::from(t.height())).saturating_mul(bpp)
+    };
+    let b0 = tex_bytes(&textures[0]);
+    if textures[0] == textures[1] {
+        (b0, 1)
+    } else {
+        (b0.saturating_add(tex_bytes(&textures[1])), 2)
+    }
+}
+

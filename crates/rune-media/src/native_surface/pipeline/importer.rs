@@ -683,25 +683,22 @@ impl SurfaceImporter {
     /// unleased platform copy pools, deduplicating frames shared between `cache` and `pending_submit`.
     pub fn residency(&self) -> ImportResidency {
         let (mut out, mut seen, mut seen_len) = (ImportResidency::default(), [0usize; 64], 0usize);
-        let mut mark_seen = |ptr: usize| -> bool {
-            if seen[..seen_len].contains(&ptr) { return false; }
-            if seen_len < seen.len() { seen[seen_len] = ptr; seen_len += 1; }
-            true
-        };
         if let Ok(pending) = self.pending_submit.try_lock() {
             for imp in pending.iter() {
-                if mark_seen(Arc::as_ptr(imp) as usize) {
-                    let (bytes, planes) = imp.logical_plane_bytes();
-                    out.allocated_bytes = out.allocated_bytes.saturating_add(bytes);
-                    out.used_bytes = out.used_bytes.saturating_add(bytes);
-                    out.in_flight_bytes = out.in_flight_bytes.saturating_add(bytes);
-                    out.allocations = out.allocations.saturating_add(planes);
-                }
+                let ptr = Arc::as_ptr(imp) as usize;
+                if seen[..seen_len].contains(&ptr) { continue; }
+                if seen_len < seen.len() { seen[seen_len] = ptr; seen_len += 1; }
+                let (bytes, planes) = imp.logical_plane_bytes();
+                out.allocated_bytes = out.allocated_bytes.saturating_add(bytes);
+                out.used_bytes = out.used_bytes.saturating_add(bytes);
+                out.in_flight_bytes = out.in_flight_bytes.saturating_add(bytes);
+                out.allocations = out.allocations.saturating_add(planes);
             }
         }
         let frame_gen = self.frame_gen.load(Ordering::Acquire);
         for entry in self.cache.values() {
-            if mark_seen(Arc::as_ptr(&entry.imported) as usize) {
+            let ptr = Arc::as_ptr(&entry.imported) as usize;
+            if !seen[..seen_len].contains(&ptr) {
                 let (bytes, planes) = entry.imported.logical_plane_bytes();
                 out.allocated_bytes = out.allocated_bytes.saturating_add(bytes);
                 out.used_bytes = out.used_bytes.saturating_add(bytes);

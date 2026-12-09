@@ -180,7 +180,8 @@ pub use renderer_kind::RendererKind;
 pub use residency::{
     LedgerSummary, MemoryDomain, OwnerResidency, ResidencyLedger, ResourceOwner, SharedAllocation,
     SharedHandleKey, WindowResidency, mip_chain_bytes, residency_ledger_snapshot,
-    texture_logical_bytes, window_residency_snapshot,
+    residency_tracking_enabled, set_residency_tracking, texture_logical_bytes,
+    window_residency_snapshot,
 };
 #[doc(hidden)]
 pub use fill::FillDrift;

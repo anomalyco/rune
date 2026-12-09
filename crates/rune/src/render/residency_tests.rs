@@ -632,3 +632,69 @@ fn gpu_backed_atlas_and_outline_shadows_drop_cleanly_without_losing_gpu_usage() 
     // GPU-backed flat page 0 shadow (`Atlas::data`) is released after upload (no 256 KiB flat copy).
     assert_eq!(rt.core().text.atlas.data.capacity(), 0);
 }
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn frame_residency_publishing_is_off_by_default_until_enabled() {
+    use super::residency::{
+        publish_frame_residency_if_enabled, remove_window_residency, residency_tracking_enabled,
+        set_residency_tracking, window_residency_snapshot,
+    };
+    use crate::{Env, Runtime, el, text};
+
+    let Some(gpu) = Gpu::test_headless_or_noop() else {
+        return;
+    };
+    let mut renderer = Renderer::new(&gpu.device, OFFSCREEN_FORMAT);
+    let mut rt = Runtime::new(
+        (),
+        |_, _| el().child(text("opt-in frame publish gate")),
+        (160.0, 80.0),
+        Env::default(),
+    );
+    rt.frame(0.0);
+    {
+        let core = rt.core_mut();
+        renderer.prepare_ui(
+            &gpu.device,
+            &gpu.queue,
+            &mut core.text.atlas,
+            &core.instances,
+            (160, 80),
+        );
+    }
+
+    let wid = 0x5EED_CAFE_1234_5678;
+    remove_window_residency(wid);
+    set_residency_tracking(false);
+    assert!(!residency_tracking_enabled());
+
+    // Off by default: frame helper skips pool walk and global ledger publish.
+    assert!(
+        publish_frame_residency_if_enabled(
+            &renderer,
+            wid,
+            &rt.core().text.atlas,
+            &rt.core().images
+        )
+        .is_none()
+    );
+    assert!(window_residency_snapshot(wid).is_none());
+
+    // Once enabled: publishes into the global ledger cleanly.
+    set_residency_tracking(true);
+    let published = publish_frame_residency_if_enabled(
+        &renderer,
+        wid,
+        &rt.core().text.atlas,
+        &rt.core().images,
+    )
+    .expect("enabled tracking must publish snapshot");
+    assert!(published.check_invariants());
+    assert_eq!(window_residency_snapshot(wid), Some(published));
+
+    // Clean up global state.
+    set_residency_tracking(false);
+    remove_window_residency(wid);
+    assert!(window_residency_snapshot(wid).is_none());
+}

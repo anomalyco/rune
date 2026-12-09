@@ -201,8 +201,8 @@ impl Return {
     fn finish_in_flight(&mut self) -> u64 {
         let size = std::mem::take(&mut self.in_flight_size);
         if size > 0 {
-            self.counters.in_flight_bytes.fetch_sub(size, Ordering::AcqRel);
-            self.counters.in_flight_chunks.fetch_sub(1, Ordering::AcqRel);
+            self.counters.in_flight_bytes.fetch_sub(size, Ordering::Relaxed);
+            self.counters.in_flight_chunks.fetch_sub(1, Ordering::Relaxed);
         }
         size
     }
@@ -236,8 +236,8 @@ impl LostGuard {
 impl Drop for LostGuard {
     fn drop(&mut self) {
         if self.in_flight_size > 0 && let Some(c) = &self.counters {
-            c.in_flight_bytes.fetch_sub(self.in_flight_size, Ordering::AcqRel);
-            c.in_flight_chunks.fetch_sub(1, Ordering::AcqRel);
+            c.in_flight_bytes.fetch_sub(self.in_flight_size, Ordering::Relaxed);
+            c.in_flight_chunks.fetch_sub(1, Ordering::Relaxed);
         }
         if !self.ran { self.lost.fetch_add(1, Ordering::Relaxed); }
     }
@@ -462,13 +462,13 @@ impl Staging {
             out.evictable_bytes = out.evictable_bytes.saturating_add(size);
             out.allocations = out.allocations.saturating_add(1);
         }
-        let returned_bytes = self.counters.returned_bytes.load(Ordering::Acquire);
-        let returned_chunks = self.counters.returned_chunks.load(Ordering::Acquire);
+        let returned_bytes = self.counters.returned_bytes.load(Ordering::Relaxed);
+        let returned_chunks = self.counters.returned_chunks.load(Ordering::Relaxed);
         out.allocated_bytes = out.allocated_bytes.saturating_add(returned_bytes);
         out.evictable_bytes = out.evictable_bytes.saturating_add(returned_bytes);
         out.allocations = out.allocations.saturating_add(returned_chunks.min(u32::MAX as usize) as u32);
-        let in_flight_bytes = self.counters.in_flight_bytes.load(Ordering::Acquire);
-        let in_flight_chunks = self.counters.in_flight_chunks.load(Ordering::Acquire);
+        let in_flight_bytes = self.counters.in_flight_bytes.load(Ordering::Relaxed);
+        let in_flight_chunks = self.counters.in_flight_chunks.load(Ordering::Relaxed);
         out.allocated_bytes = out.allocated_bytes.saturating_add(in_flight_bytes);
         out.used_bytes = out.used_bytes.saturating_add(in_flight_bytes);
         out.in_flight_bytes = out.in_flight_bytes.saturating_add(in_flight_bytes);
@@ -482,8 +482,8 @@ impl Staging {
         let mut s = self.lock();
         s.step_oversized_no_receive(self, oversized::Event::Trim);
         while let Ok(chunk) = s.returned.try_recv() {
-            self.counters.returned_bytes.fetch_sub(chunk.buffer.size(), Ordering::AcqRel);
-            self.counters.returned_chunks.fetch_sub(1, Ordering::AcqRel);
+            self.counters.returned_bytes.fetch_sub(chunk.buffer.size(), Ordering::Relaxed);
+            self.counters.returned_chunks.fetch_sub(1, Ordering::Relaxed);
         }
         s.free.clear();
     }
@@ -500,8 +500,8 @@ impl Staging {
         // small warm chunk. Oversized and `> IDLE_KEEP_BYTES` chunks drop immediately.
         s.step_oversized_no_receive(self, oversized::Event::Trim);
         while let Ok(mut chunk) = s.returned.try_recv() {
-            self.counters.returned_bytes.fetch_sub(chunk.buffer.size(), Ordering::AcqRel);
-            self.counters.returned_chunks.fetch_sub(1, Ordering::AcqRel);
+            self.counters.returned_bytes.fetch_sub(chunk.buffer.size(), Ordering::Relaxed);
+            self.counters.returned_chunks.fetch_sub(1, Ordering::Relaxed);
             if chunk.buffer.size() <= IDLE_KEEP_BYTES {
                 chunk.used = 0;
                 s.free.push(chunk);
@@ -669,8 +669,8 @@ impl Inner {
     fn receive(&mut self, counters: &InFlightCounters) {
         while let Ok(mut chunk) = self.returned.try_recv() {
             let size = chunk.buffer.size();
-            counters.returned_bytes.fetch_sub(size, Ordering::AcqRel);
-            counters.returned_chunks.fetch_sub(1, Ordering::AcqRel);
+            counters.returned_bytes.fetch_sub(size, Ordering::Relaxed);
+            counters.returned_chunks.fetch_sub(1, Ordering::Relaxed);
             chunk.used = 0;
             if size <= KEEP_CHUNK_MAX {
                 let kept: u64 = self.free.iter().map(|c| c.buffer.size()).sum();
@@ -705,8 +705,8 @@ impl Inner {
             had_oversized |= is_oversized && size <= oversized::OVERSIZED_KEEP_BYTES;
             chunk.view = None;
             chunk.buffer.unmap();
-            staging.counters.in_flight_bytes.fetch_add(size, Ordering::AcqRel);
-            staging.counters.in_flight_chunks.fetch_add(1, Ordering::AcqRel);
+            staging.counters.in_flight_bytes.fetch_add(size, Ordering::Relaxed);
+            staging.counters.in_flight_chunks.fetch_add(1, Ordering::Relaxed);
             if !chunk.recyclable {
                 drop(chunk);
                 let mut guard = LostGuard {
@@ -737,11 +737,11 @@ impl Inner {
                 let done_size = back.finish_in_flight();
                 if mapped.is_ok() && let Some(chunk) = back.chunk.take() {
                     if back.keep.as_ref().is_none_or(|k| k.load(Ordering::Acquire)) {
-                        back.counters.returned_bytes.fetch_add(done_size, Ordering::AcqRel);
-                        back.counters.returned_chunks.fetch_add(1, Ordering::AcqRel);
+                        back.counters.returned_bytes.fetch_add(done_size, Ordering::Relaxed);
+                        back.counters.returned_chunks.fetch_add(1, Ordering::Relaxed);
                         if back.recycle.send(chunk).is_err() {
-                            back.counters.returned_bytes.fetch_sub(done_size, Ordering::AcqRel);
-                            back.counters.returned_chunks.fetch_sub(1, Ordering::AcqRel);
+                            back.counters.returned_bytes.fetch_sub(done_size, Ordering::Relaxed);
+                            back.counters.returned_chunks.fetch_sub(1, Ordering::Relaxed);
                         }
                     }
                     // Evicted/trimmed while in flight: `chunk` is already taken (so `Drop` does

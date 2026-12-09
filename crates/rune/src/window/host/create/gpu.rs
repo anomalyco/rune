@@ -168,10 +168,13 @@ impl Host {
         // adapter until every resource made on it is dropped).
         self.recover_wake.disconnect();
         if self.gpu.as_ref().is_some_and(|(gpu, _)| gpu.is_lost()) {
+            let mut lost_epoch = None;
             let old_gpu = self.gpu.take().map(|(gpu, renderer)| {
+                lost_epoch = Some(renderer.device_key().as_u64());
                 drop(renderer);
                 gpu
             });
+            self.clear_gpu_residency(lost_epoch);
             evict_stale_gpu_pool(&self.gpu_pool, old_gpu.as_ref());
             self.app.release_compositor_gpu();
             drop(old_gpu);

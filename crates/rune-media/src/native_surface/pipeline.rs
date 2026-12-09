@@ -13,6 +13,8 @@ mod importer;
 pub use external_texture::{
     ExternalSurface, ExternalTextureColorSpace, ExternalTextureOptions, external_texture_descriptor,
 };
+#[cfg(any(target_os = "windows", target_os = "linux", test))]
+pub(super) use imported::copy_slot_bytes;
 pub use importer::{ImportResidency, ImportedSurface, SurfaceImporter};
 
 use super::*;

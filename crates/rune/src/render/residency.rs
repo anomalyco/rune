@@ -11,6 +11,7 @@
 
 use std::collections::HashMap;
 use std::fmt::Write as _;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, OnceLock};
 
 use crate::pixels::ImageAtlas;
@@ -28,8 +29,6 @@ pub enum MemoryDomain {
 }
 
 impl MemoryDomain {
-    /// Stable compile-time identifier for structured exports.
-    #[inline]
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::GpuLogical => "gpu_logical",
@@ -76,14 +75,11 @@ impl ResourceOwner {
         Self::InstanceBuffers,
     ];
 
-    /// Zero-based slot index inside [`WindowResidency::owners`].
-    #[inline]
     pub const fn index(self) -> usize {
         self as usize
     }
 
     /// Stable snake_case owner identifier for exports and diagnostics.
-    #[inline]
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::GpuGlyphAtlas => "gpu_glyph_atlas",
@@ -192,17 +188,14 @@ impl OwnerResidency {
         in_flight_bytes: 0,
         allocations: 0,
     };
-    /// Adds a pinned allocation (`used` clamped to `allocated`).
-    pub fn add_pinned(&mut self, allocated: u64, used: u64, allocations: u32) {
-        self.add_classified(allocated, used, allocated, 0, 0, allocations);
+    pub fn add_pinned(&mut self, a: u64, u: u64, n: u32) {
+        self.add_classified(a, u, a, 0, 0, n);
     }
-    /// Adds an evictable allocation (`used` clamped to `allocated`).
-    pub fn add_evictable(&mut self, allocated: u64, used: u64, allocations: u32) {
-        self.add_classified(allocated, used, 0, allocated, 0, allocations);
+    pub fn add_evictable(&mut self, a: u64, u: u64, n: u32) {
+        self.add_classified(a, u, 0, a, 0, n);
     }
-    /// Adds an in-flight GPU allocation (`used` clamped to `allocated`).
-    pub fn add_in_flight(&mut self, allocated: u64, used: u64, allocations: u32) {
-        self.add_classified(allocated, used, 0, 0, allocated, allocations);
+    pub fn add_in_flight(&mut self, a: u64, u: u64, n: u32) {
+        self.add_classified(a, u, 0, 0, a, n);
     }
 
     /// Adds a pre-classified residency breakdown, clamping invariants defensively.
@@ -271,26 +264,17 @@ impl WindowResidency {
         }
     }
 
-    /// Returns the residency counters for `owner`.
-    #[inline]
     pub const fn owner(&self, owner: ResourceOwner) -> OwnerResidency {
         self.owners[owner.index()]
     }
-
-    /// Mutable access to `owner`'s residency counters.
-    #[inline]
     pub fn owner_mut(&mut self, owner: ResourceOwner) -> &mut OwnerResidency {
         &mut self.owners[owner.index()]
     }
-
-    /// Iterates every `(ResourceOwner, OwnerResidency)` in canonical order.
-    #[inline]
     pub fn iter(&self) -> impl Iterator<Item = (ResourceOwner, OwnerResidency)> + '_ {
         ResourceOwner::ALL
             .into_iter()
             .map(|o| (o, self.owners[o.index()]))
     }
-
     fn domain_totals(&self, domain: MemoryDomain) -> OwnerResidency {
         let mut total = OwnerResidency::default();
         for o in ResourceOwner::ALL {
@@ -300,33 +284,20 @@ impl WindowResidency {
         }
         total
     }
-
     /// Sum across [`MemoryDomain::GpuLogical`] owners only (excludes CPU heap owners).
-    #[inline]
     pub fn gpu_logical_totals(&self) -> OwnerResidency {
         self.domain_totals(MemoryDomain::GpuLogical)
     }
-
     /// Sum across [`MemoryDomain::CpuHeap`] owners only (excludes GPU logical owners).
-    #[inline]
     pub fn cpu_heap_totals(&self) -> OwnerResidency {
         self.domain_totals(MemoryDomain::CpuHeap)
     }
-
-    /// Immediately evictable logical GPU bytes across all GPU owners for this window.
-    #[inline]
     pub fn total_evictable_gpu_bytes(&self) -> u64 {
         self.gpu_logical_totals().evictable_bytes
     }
-
-    /// Immediately evictable CPU heap bytes across CPU-backed owners for this window.
-    #[inline]
     pub fn total_evictable_cpu_bytes(&self) -> u64 {
         self.cpu_heap_totals().evictable_bytes
     }
-
-    /// Returns `true` when every owner satisfies [`OwnerResidency::check_invariants`].
-    #[inline]
     pub fn check_invariants(&self) -> bool {
         self.owners.iter().all(OwnerResidency::check_invariants)
     }
@@ -525,6 +496,20 @@ impl ResidencyLedger {
     }
 }
 
+static RESIDENCY_TRACKING: AtomicBool = AtomicBool::new(false);
+
+/// Enables or disables opt-in per-frame GPU/CPU residency publishing (`false` by default).
+/// When off, drawn frames take a single relaxed atomic load with zero mutexes and zero pool walks.
+pub fn set_residency_tracking(enabled: bool) {
+    RESIDENCY_TRACKING.store(enabled, Ordering::Relaxed);
+}
+
+/// Whether per-frame residency publishing is currently enabled.
+#[inline]
+pub fn residency_tracking_enabled() -> bool {
+    RESIDENCY_TRACKING.load(Ordering::Relaxed)
+}
+
 fn with_ledger<R>(f: impl FnOnce(&mut ResidencyLedger) -> R) -> R {
     static LEDGER: OnceLock<Mutex<ResidencyLedger>> = OnceLock::new();
     let lock = LEDGER.get_or_init(|| Mutex::new(ResidencyLedger::new()));
@@ -532,7 +517,6 @@ fn with_ledger<R>(f: impl FnOnce(&mut ResidencyLedger) -> R) -> R {
 }
 
 /// Process-wide aggregated residency snapshot across all live windows (demand-driven, no threads).
-/// GPU logical totals stay strictly separate from CPU heap and OS private RSS.
 pub fn residency_ledger_snapshot() -> LedgerSummary {
     with_ledger(|l| l.aggregate())
 }
@@ -545,6 +529,21 @@ pub fn window_residency_snapshot(window_id: u64) -> Option<WindowResidency> {
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn publish_window_residency(snapshot: WindowResidency) {
     with_ledger(|l| l.record_window(snapshot));
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn publish_frame_residency_if_enabled(
+    renderer: &Renderer,
+    window_id: u64,
+    atlas: &Atlas,
+    images: &ImageAtlas,
+) -> Option<WindowResidency> {
+    if !residency_tracking_enabled() {
+        return None;
+    }
+    let snap = renderer.residency_snapshot(window_id, Some(atlas), Some(images));
+    publish_window_residency(snap);
+    Some(snap)
 }
 
 #[cfg(not(target_arch = "wasm32"))]

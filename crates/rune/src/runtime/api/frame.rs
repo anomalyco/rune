@@ -342,9 +342,12 @@ impl<S: 'static> Runtime<S> {
         self.core_mut().set_window_origin(origin)
     }
 
-    /// Zero-allocation per-window CPU/GPU resource residency snapshot across all 8 Rune owners
-    /// (live inside [`App::on_frame_drawn`](crate::App::on_frame_drawn), `on_rest`, and headless
-    /// sessions). Logical GPU bytes are kept strictly separate from CPU heap bytes.
+    /// Zero-allocation per-window CPU/GPU resource residency snapshot across all 8 Rune owners.
+    ///
+    /// Native hosts populate GPU owners when per-frame tracking is enabled via
+    /// [`crate::render::set_residency_tracking`] or on rest/trim. On `wasm32` web and headless
+    /// sessions without a GPU host snapshot, GPU owners report `0` bytes while `CpuGlyphAtlas`
+    /// reflects live CPU glyph-atlas residency.
     #[inline]
     pub fn residency_snapshot(&self) -> crate::render::WindowResidency {
         self.core().residency_snapshot()

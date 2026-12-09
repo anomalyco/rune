@@ -24,6 +24,21 @@ use crate::window::surface::{
 /// The wake hook a window registers on its terminal latch: publishes the first failure reason
 /// into `SharedCore::window_error` before waking the event loop, so `AppHandle::window_error()` is
 /// already populated when `AppSpec::poll` runs.
+/// Field-split helper clearing cached per-window GPU residency when another `Host` field is borrowed.
+pub(in crate::window) fn clear_gpu_residency_fields(
+    rt: &crate::runtime::RuntimeCore,
+    handle: &crate::window::handle::WindowHandle,
+    lost_epoch: Option<u64>,
+) {
+    let wid = rt.residency_window_id();
+    rt.set_gpu_residency(None);
+    handle.set_residency(None);
+    crate::render::residency::remove_window_residency(wid);
+    if let Some(epoch) = lost_epoch {
+        crate::render::residency::purge_lost_device_epoch(epoch);
+    }
+}
+
 pub(in crate::window) fn publish_and_wake(
     shared: Arc<crate::app::SharedCore>,
     waker: crate::runtime::Waker,
@@ -231,6 +246,8 @@ impl Host {
         }
         self.reset_frame_presented();
         self.recover_wake.disconnect();
+        let lost_epoch = self.gpu.as_ref().map(|(_, r)| r.device_key().as_u64());
+        self.clear_gpu_residency(lost_epoch);
         self.gpu = None;
         #[cfg(not(any(target_os = "macos", target_arch = "wasm32")))]
         {
@@ -270,6 +287,12 @@ impl Host {
     /// Drains updates, runs one `AppSpec::poll` (`poll_hidden`, no view rebuild/layout/draw) when
     /// woken, and applies non-GPU shell requests (`Tx::set_title`, `close_window`, `quit`,
     /// `set_color_scheme`, clipboard) while latched—never requesting a redraw or creating a GPU.
+    /// Clears cached per-window GPU residency across `rt`, `native_handle`, and the global ledger,
+    /// purging `lost_epoch` when the torn-down GPU device was lost.
+    pub(in crate::window) fn clear_gpu_residency(&self, lost_epoch: Option<u64>) {
+        clear_gpu_residency_fields(self.app.rt(), &self.native_handle, lost_epoch);
+    }
+
     pub(in crate::window) fn drain_terminal(&mut self, event_loop: &ActiveEventLoop, wake: bool) {
         let _ = self.clipboard.receive_core(self.app.rt_mut());
         let _ = self.frame_capture.receive_core(self.app.rt_mut());

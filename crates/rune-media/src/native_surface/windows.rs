@@ -769,13 +769,12 @@ fn retire_fences_on(
 }
 
 impl Importer {
-    /// Logical bytes and plane count of unleased copy-ring destination textures (`in_use == 0`).
+    /// Logical bytes and distinct plane count of unleased copy-ring slots (`in_use == 0`).
     pub(super) fn idle_pool_residency(&self) -> (u64, u32) {
         self.copies.iter().flat_map(|r| &r.slots).filter(|s| s.in_use.strong_count() == 0)
-            .flat_map(|s| &s.textures).filter(|t| t.width() > 1 || t.height() > 1)
-            .fold((0u64, 0u32), |(b, n), t| {
-                let bpp = u64::from(t.format().block_copy_size(None).unwrap_or(4));
-                (b.saturating_add(u64::from(t.width()).saturating_mul(u64::from(t.height())).saturating_mul(bpp)), n.saturating_add(1))
+            .fold((0u64, 0u32), |(b, n), s| {
+                let (sb, sn) = pipeline::copy_slot_bytes(&s.textures);
+                (b.saturating_add(sb), n.saturating_add(sn))
             })
     }
 }

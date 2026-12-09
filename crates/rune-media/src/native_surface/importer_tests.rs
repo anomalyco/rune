@@ -709,3 +709,30 @@ fn p010_byte_frame_import_preserves_10bit_planes_native_metal() {
     let Some(gpu) = Gpu::try_new(rune_gpu::metal::instance()) else { return };
     assert_p010_byte_import(&gpu.device, &gpu.queue);
 }
+
+#[test]
+fn copy_slot_bytes_deduplicates_single_plane_and_counts_1x1_textures() {
+    let Some(gpu) = Gpu::headless_wgpu() else { return };
+    let make = |w, h, fmt| {
+        gpu.device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("copy-slot-residency-test"),
+            size: wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: fmt,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+            view_formats: &[],
+        })
+    };
+    // Single-plane BGRA8 stored as [t0.clone(), t0]: counted once, never 2x.
+    let single = make(128, 64, wgpu::TextureFormat::Bgra8Unorm);
+    assert_eq!(pipeline::copy_slot_bytes(&[single.clone(), single]), (128 * 64 * 4, 1));
+    // Valid 1x1 single-plane texture is counted (not dropped by a > 1 filter).
+    let tiny = make(1, 1, wgpu::TextureFormat::Rgba16Float);
+    assert_eq!(pipeline::copy_slot_bytes(&[tiny.clone(), tiny]), (8, 1));
+    // Biplanar NV12 (distinct Y + UV planes): counts both planes.
+    let y = make(128, 64, wgpu::TextureFormat::R8Unorm);
+    let uv = make(64, 32, wgpu::TextureFormat::Rg8Unorm);
+    assert_eq!(pipeline::copy_slot_bytes(&[y, uv]), (128 * 64 + 64 * 32 * 2, 2));
+}
