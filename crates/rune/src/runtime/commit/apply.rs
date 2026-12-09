@@ -184,7 +184,7 @@ impl RuntimeCore {
         if !first && !matches!(kind, relayout::CommitKind::Relayout) {
             unkeyed::check_unkeyed_shifts_into(
                 &self.tree.nodes[..old_present_len], &nodes, &memo_reused, &self.tree.node_index, &taffy,
-                &mut self.commit.key_warnings, &mut scratch.old_unkeyed, &mut scratch.new_unkeyed,
+                &mut self.commit.key_diagnostics.warnings, &mut scratch.old_unkeyed, &mut scratch.new_unkeyed,
                 &mut scratch.unkeyed_touched, &mut unkeyed_snap,
             );
         }

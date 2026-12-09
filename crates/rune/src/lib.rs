@@ -174,7 +174,7 @@ pub use el::{
     LinkSecondaryHandler, MagnifyHandler, PasteContentHandler, PasteHandler, PayloadDragEndHandler, PayloadDragStartHandler, PayloadDropHandler, PayloadHoverHandler, PhysicalInputHandler, PillPressHandler,
     PointerHandler, RotateHandler, ScrollBoolHandler, ScrollSnapHandler, SelectionChangeHandler, SmartMagnifyHandler, SpellcheckLanguagesHandler, StepHandler, TouchHandler, TxHandler, ValueHandler, VisibleRowsHandler, WheelHandler,
 };
-pub use el::Align;
+pub use el::{Align, AlignContent};
 pub use el::Anchor;
 pub use el::AutoComplete;
 pub use el::Autofill;
@@ -194,8 +194,7 @@ pub use el::El;
 pub use el::ElementShader;
 pub use el::EscapeBand;
 pub use el::FileDragId;
-pub use el::GridRow;
-pub use el::GridTrack;
+pub use el::{GridAutoFlow, GridRow, GridTrack};
 pub use el::GrowthSpec;
 pub use el::HasPopup;
 pub use el::HelpKey;
@@ -203,8 +202,7 @@ pub use el::ImePurpose;
 pub use el::InlineIcon;
 pub use el::InlineImage;
 pub use el::InputMode;
-pub use el::InputPress;
-pub use el::LineFill;
+pub use el::{InputPress, JustifyItems, JustifySelf, LineFill};
 pub use el::LiveRegion;
 pub use el::MAX_SHADER_UNIFORM_BYTES;
 pub use el::MAX_SHADER_UNIFORM_FLOATS;
@@ -691,7 +689,7 @@ pub use rune_motion::Vec2;
 pub use rune_motion::Velocity;
 pub use rune_spell as spell;
 pub use runtime::ClickError;
-pub use runtime::{Cx, DISPLAY_FEATURES_ENV, DisplayFeature, DisplayFeatureKind, DisplayFeatureOcclusion, DisplayFeatureOrientation, DisplayFeatureState, EdrHeadroom};
+pub use runtime::{Cx, DISPLAY_FEATURES_ENV, DisplayFeature, DisplayFeatureKind, DisplayFeatureOcclusion, DisplayFeatureOrientation, DisplayFeatureState, DuplicateKey, EdrHeadroom};
 pub use runtime::ElementInfo;
 pub use runtime::elements::inspect::{FlexAlign, FlexDirection, FlexInfo, FlexJustify, FlexWrap, FrameDamage, PresentedDamage};
 pub use runtime::{Env, FrameSnapshot, PaintCluster, PaintCommand, PaintTextRun, RoundedBox, SnapshotFrame, UnsupportedPaint};

@@ -72,8 +72,10 @@ impl RuntimeCore {
             dev_stats,
             scene_setup,
             recover_panics,
+            strict_keys,
         } = core;
         self.commit.panic.set_enabled(recover_panics);
+        self.commit.set_strict_keys(strict_keys);
         self.set_in_window_popup_menus(in_window_popup_menus);
         self.set_modifier_keys(modifier_keys);
         self.set_media_keys(media_keys);

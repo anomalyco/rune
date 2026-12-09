@@ -236,14 +236,7 @@ impl RuntimeCore {
             && self.commit.virtuals.is_empty()
             && self.commit.virtual_items.is_empty()
             && self.motion.stacks.is_empty()
-            && let Some((subroot, sub_end)) = reflow::find_reflow_subroot(
-                &self.commit.layout,
-                &self.tree.nodes[..present_len],
-                &self.tree.node_index,
-                &self.scene,
-                reflows,
-            )
-            && let Some(res) = self.try_run_reflow_subtree(present_len, subroot, sub_end, reflows)
+            && let Some(res) = self.try_reflow_subtree(present_len, reflows)
         {
             return res;
         }
@@ -759,7 +752,7 @@ impl RuntimeCore {
             virtual_culled: &mut self.commit.virtual_culled,
             virtual_inputs: &mut self.commit.virtual_inputs,
             stats: &mut self.stats,
-            key_warnings: &mut self.commit.key_warnings,
+            key_diagnostics: &mut self.commit.key_diagnostics,
             portal_warnings: None,
             focused: self.kbd.focus.path(),
             state_unchanged: true,

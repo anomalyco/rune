@@ -104,6 +104,7 @@ pub(super) struct HostInit {
     pub(super) args: Args,
     pub(super) keep_running: bool,
     pub(super) dynamic: bool,
+    pub(super) inspect_socket: bool,
     pub(super) release_gpu: bool,
     #[cfg(any(target_os = "windows", target_os = "linux", target_os = "macos"))]
     pub(super) cpu_first: crate::CpuFirst,
@@ -162,6 +163,7 @@ impl Host {
             app.runtime.respect_user_font_smoothing = false;
         }
         let dynamic = cx.dynamic;
+        let inspect_socket = cx.inspect_socket;
         let (prepared, native_handle, slot, gpu_pool, wayland) =
             HostWaker::prepare(&key, handle, &mut app.overlays, cx, app.standard_menus, !(cfg!(target_os = "macos") && app.macos_window.launcher) && app.open && options.visible);
         let hooks = crate::window::geometry::WindowHooks::new(
@@ -335,6 +337,7 @@ impl Host {
             args,
             keep_running,
             dynamic,
+            inspect_socket,
             release_gpu,
             #[cfg(any(target_os = "windows", target_os = "linux", target_os = "macos"))]
             cpu_first,
@@ -405,6 +408,7 @@ impl Host {
             mut args,
             keep_running,
             dynamic,
+            inspect_socket,
             release_gpu,
             #[cfg(any(target_os = "windows", target_os = "linux", target_os = "macos"))]
             cpu_first,
@@ -518,7 +522,12 @@ impl Host {
         let mut frame_capture = crate::frame::capture::CaptureClient::default();
         frame_capture.connect(waker.clone());
         let popup = crate::popup_menu::Presenter::new(waker.clone());
-        let file_dialog = crate::file_dialog::Presenter::new(waker.clone());
+        let virtual_file_dialogs = crate::file_dialog::Presenter::virtual_dialogs_for(
+            crate::tooling::dev_tooling_enabled(),
+            inspect_socket || args.inspect_socket.is_some(),
+        );
+        let file_dialog = crate::file_dialog::Presenter::new(waker.clone())
+            .with_virtual_dialogs(virtual_file_dialogs);
         native_handle.native.click_through.store(options.click_through, std::sync::atomic::Ordering::Release);
         #[cfg(target_os = "windows")]
         {

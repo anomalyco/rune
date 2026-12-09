@@ -3,10 +3,10 @@
 // the LICENSE-APACHE file) or the MIT license (found in
 // the LICENSE-MIT file), at your option.
 
-// Rune (vendor/accesskit_unix.patch): a table cell's place, span and table (AT-SPI TableCell), which
-// Orca reads with a merged cell. Header cells aren't linked: none are listed.
+// Rune (vendor/accesskit_unix.patch): a table cell's place, span, table and column/row header
+// cells (AT-SPI TableCell), which Orca reads with merged cells and headers.
 
-use accesskit_atspi_common::PlatformNode;
+use accesskit_atspi_common::{FullNodeId, PlatformNode};
 use zbus::{fdo, interface, names::OwnedUniqueName};
 
 use crate::atspi::{ObjectId, OwnedObjectAddress};
@@ -23,6 +23,15 @@ impl TableCellInterface {
 
     fn map_error(&self) -> impl '_ + FnOnce(accesskit_atspi_common::Error) -> fdo::Error {
         |error| crate::util::map_error_from_node(&self.node, error)
+    }
+
+    fn map_nodes(&self, nodes: Vec<FullNodeId>) -> Vec<OwnedObjectAddress> {
+        let adapter = self.node.adapter_id();
+        let bus_name = self.bus_name.inner();
+        nodes
+            .into_iter()
+            .map(|node| ObjectId::Node { adapter, node }.to_address(bus_name))
+            .collect()
     }
 }
 
@@ -57,11 +66,17 @@ impl TableCellInterface {
         Ok((row, column, rows, columns))
     }
 
-    fn get_column_header_cells(&self) -> Vec<OwnedObjectAddress> {
-        Vec::new()
+    fn get_column_header_cells(&self) -> fdo::Result<Vec<OwnedObjectAddress>> {
+        self.node
+            .table_cell_column_header_cells()
+            .map(|nodes| self.map_nodes(nodes))
+            .map_err(self.map_error())
     }
 
-    fn get_row_header_cells(&self) -> Vec<OwnedObjectAddress> {
-        Vec::new()
+    fn get_row_header_cells(&self) -> fdo::Result<Vec<OwnedObjectAddress>> {
+        self.node
+            .table_cell_row_header_cells()
+            .map(|nodes| self.map_nodes(nodes))
+            .map_err(self.map_error())
     }
 }

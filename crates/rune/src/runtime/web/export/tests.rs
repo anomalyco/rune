@@ -820,3 +820,42 @@ fn html_export_preserves_inert_layout_box_for_non_secure_text_fields() {
     let opened = base_body.matches('<').count() - base_body.matches("</").count();
     assert_eq!(opened, base_body.matches("</").count(), "every element closes: {base_body}");
 }
+
+#[test]
+fn html_export_writes_align_content_justify_items_justify_self_and_grid_auto_flow() {
+    fn view(_: &(), _: &mut Cx<()>) -> El {
+        crate::col().key("root").w_full().role("main")
+            .child(
+                crate::row().key("wrap").size(100.0, 100.0).flex_wrap()
+                    .align_content(crate::AlignContent::SpaceBetween)
+                    .child(crate::el().size(40.0, 20.0)),
+            )
+            .child(
+                crate::el().key("g_col").w(200.0).equal_columns(2)
+                    .justify_items(crate::JustifyItems::Center)
+                    .grid_auto_flow(crate::GridAutoFlow::Column)
+                    .child(crate::el().key("item_end").size(40.0, 20.0).justify_self(crate::JustifySelf::End)),
+            )
+            .child(
+                crate::el().key("g_row_dense").w(200.0).equal_columns(2)
+                    .grid_auto_flow(crate::GridAutoFlow::RowDense)
+                    .child(crate::el().h(20.0)),
+            )
+            .child(
+                crate::el().key("g_col_dense").w(200.0).equal_columns(2)
+                    .grid_auto_flow(crate::GridAutoFlow::ColumnDense)
+                    .child(crate::el().h(20.0)),
+            )
+    }
+    let mut rt = Runtime::new((), view, (400.0, 300.0), Env::default());
+    rt.page_mode();
+    let nodes = taken(&mut rt, 400.0);
+    let decls = |key: &str| nodes.iter().find(|n| n.path.ends_with(key)).expect(key).decls.clone();
+    assert!(decls("wrap").contains(&("align-content", "space-between".into())), "{:?}", decls("wrap"));
+    assert!(decls("g_col").contains(&("justify-items", "center".into())), "{:?}", decls("g_col"));
+    assert!(decls("g_col").contains(&("grid-auto-flow", "column".into())), "{:?}", decls("g_col"));
+    assert!(decls("item_end").contains(&("justify-self", "end".into())), "{:?}", decls("item_end"));
+    assert!(decls("g_row_dense").contains(&("grid-auto-flow", "row dense".into())), "{:?}", decls("g_row_dense"));
+    assert!(decls("g_col_dense").contains(&("grid-auto-flow", "column dense".into())), "{:?}", decls("g_col_dense"));
+    assert!(!decls("root").iter().any(|(k, _)| matches!(*k, "align-content" | "justify-items" | "justify-self" | "grid-auto-flow")));
+}

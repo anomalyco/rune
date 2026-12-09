@@ -132,7 +132,7 @@ impl Measurement<'_> {
                 })
             });
             let child_path = node_path(&path, child.key.as_deref(), el.children.len());
-            repair_child_keys(&mut child, &child_path, self.key_warnings);
+            repair_child_keys(&mut child, &child_path, self.key_diagnostics);
             #[cfg(debug_assertions)]
             let snapshot = {
                 let mut out = Vec::new();
@@ -150,7 +150,7 @@ impl Measurement<'_> {
             }
             el.children.push(child);
             if had_static_children {
-                repair_child_keys(el, &path, self.key_warnings);
+                repair_child_keys(el, &path, self.key_diagnostics);
             }
             self.retained.stage(StagedRegion {
                 id: spec.id,
@@ -358,7 +358,8 @@ impl Measurement<'_> {
         #[cfg(test)]
         let mut built_order = Vec::with_capacity(plans.len());
 
-        let key_warnings = &mut *self.key_warnings;
+        self.key_diagnostics.begin_commit();
+        let key_diagnostics = &mut *self.key_diagnostics;
         let mut run_builders = || {
             crate::text::lend(&mut *text, || {
                 for plan in &mut plans {
@@ -379,7 +380,7 @@ impl Measurement<'_> {
                     });
                     #[cfg(test)]
                     built_order.push(plan.id);
-                    repair_child_keys(&mut child, &plan.path, key_warnings);
+                    repair_child_keys(&mut child, &plan.path, key_diagnostics);
                     if child_cx.zoom.to_bits() != base_zoom.to_bits()
                         || child_cx.reduced_motion != base_reduced_motion
                         || child_cx.time_scale.to_bits() != base_time_scale.to_bits()

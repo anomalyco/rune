@@ -3,13 +3,16 @@
 
 use rune::Color;
 
-use super::palette::{contrast, mix_oklab};
+use super::palette::contrast;
 
 /// Headroom multiplier above the requested floor so rounding and sRGB quantization keep contrast
 /// at or above `min`.
 const GOAL_HEADROOM: f64 = 1.01;
 /// Maximum achievable WCAG contrast ratio between opaque sRGB colours (`#ffffff` vs `#000000`).
 const MAX_WCAG_CONTRAST: f64 = 21.0;
+/// Linear-sRGB gamut tolerance when checking OKLab round-trips (absorbs `f32` matrix residue on
+/// boundary primaries such as pure sRGB blue `(0, 0, 1)`).
+const GAMUT_EPS: f32 = 1e-5;
 
 /// `fg` as text on `fill` reading at no less than `min`:1 (WCAG contrast; 4.5 for body text, 7
 /// under Increase Contrast). Translucent `fg` is laid over `fill` and comes back opaque. An
@@ -44,7 +47,7 @@ pub fn legible(fg: Color, fill: Color, min: f32) -> Color {
     if end_contrast < min {
         return end;
     }
-    let at = |t: f32| mix_oklab(fg, end, t);
+    let at = |t: f32| mix_oklab_in_gamut(fg, end, t);
     let mut low = 0.0_f32;
     if dark != own_side {
         let mut high = 1.0_f32;
@@ -203,6 +206,46 @@ fn highest_reach(lum: &[f64], cap: f64) -> f64 {
     low
 }
 
+/// `t` of the way from `a` to `b` in OKLab, keeping out-of-gamut points inside linear sRGB by
+/// reducing chroma along the constant-(L, hue) ray instead of clamping individual RGB channels
+/// (which rotates OKLab hue near white and black).
+fn mix_oklab_in_gamut(a: Color, b: Color, t: f32) -> Color {
+    let (oa, ob) = (a.to_oklab(), b.to_oklab());
+    let l = (oa[0] + (ob[0] - oa[0]) * t).clamp(0.0, 1.0);
+    let ca = oa[1] + (ob[1] - oa[1]) * t;
+    let cb = oa[2] + (ob[2] - oa[2]) * t;
+    let alpha = (oa[3] + (ob[3] - oa[3]) * t).clamp(0.0, 1.0);
+    let candidate = Color::from_oklab_unclamped([l, ca, cb, alpha]);
+    let (tol_lo, tol_hi) = (-GAMUT_EPS, 1.0 + GAMUT_EPS);
+    if (tol_lo..=tol_hi).contains(&candidate.r)
+        && (tol_lo..=tol_hi).contains(&candidate.g)
+        && (tol_lo..=tol_hi).contains(&candidate.b)
+    {
+        return Color {
+            r: candidate.r.clamp(0.0, 1.0),
+            g: candidate.g.clamp(0.0, 1.0),
+            b: candidate.b.clamp(0.0, 1.0),
+            a: candidate.a,
+        };
+    }
+    let in_gamut = |c: Color| {
+        (0.0..=1.0).contains(&c.r) && (0.0..=1.0).contains(&c.g) && (0.0..=1.0).contains(&c.b)
+    };
+    let mut best = Color::from_oklab([l, 0.0, 0.0, alpha]);
+    let (mut lo, mut hi) = (0.0_f32, 1.0_f32);
+    for _ in 0..24 {
+        let mid = (lo + hi) * 0.5;
+        let c = Color::from_oklab_unclamped([l, ca * mid, cb * mid, alpha]);
+        if in_gamut(c) {
+            lo = mid;
+            best = c;
+        } else {
+            hi = mid;
+        }
+    }
+    best
+}
+
 fn toward(
     from: Color,
     end: Color,
@@ -210,7 +253,7 @@ fn toward(
     tight: bool,
     done: impl Fn(Color) -> bool,
 ) -> Color {
-    let at = |t: f32| mix_oklab(from, end, t);
+    let at = |t: f32| mix_oklab_in_gamut(from, end, t);
     let (mut low, mut high) = (0.0_f32, 1.0_f32);
     for _ in 0..24 {
         let mid = (low + high) * 0.5;

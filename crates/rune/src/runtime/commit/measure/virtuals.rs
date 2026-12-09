@@ -164,7 +164,7 @@ impl Measurement<'_> {
                 source,
                 force_all,
                 self.focused,
-                self.key_warnings,
+                self.key_diagnostics,
                 self.virtual_culled,
             );
         }
@@ -214,7 +214,7 @@ impl Measurement<'_> {
         let has_scroll = scroll.is_some();
         let scroll_ctx = scroll.unwrap_or_else(|| {
             warn_virtual_once(
-                self.key_warnings,
+                &mut self.key_diagnostics.warnings,
                 format!("missing-scroll:{path}"),
                 format!("virtual stack at {path:?} is not inside a scroll viewport; wrap it in `.scroll(..)` or set `scrollY = true`"),
             );
@@ -223,7 +223,7 @@ impl Measurement<'_> {
         let ScrollCtx { path: scroll_path, sticky, axes: scroll_axes, bound_w: scroll_bound_w, bound: scroll_bound, nested, no_anchor: scroll_no_anchor, .. } = scroll_ctx;
         if has_scroll && horizontal && !scroll_axes.x() {
             warn_virtual_once(
-                self.key_warnings,
+                &mut self.key_diagnostics.warnings,
                 format!("wrong-scroll-axis:{path}"),
                 format!("horizontal virtual list at {path:?} is inside a vertical-only scroll viewport; wrap it in `.scroll_x()` or `.scroll_xy()`"),
             );
@@ -388,7 +388,7 @@ impl Measurement<'_> {
             };
             if had_unkeyed {
                 warn_virtual_once(
-                    self.key_warnings,
+                    &mut self.key_diagnostics.warnings,
                     format!("unkeyed-virtual:{path}"),
                     format!("virtual stack at {path:?} has unkeyed row children; give virtual rows stable keys"),
                 );
@@ -404,17 +404,20 @@ impl Measurement<'_> {
             // Deduplicate and index in one pass so unique lists pay no extra duplicate set.
             let (anchor, renamed) = v.set_keys_deduping(keys, self.commits, anchor_offset, skip_anchor_on_reorder);
             if !renamed.is_empty() {
+                let sibling_count = v.keys.len();
                 let duplicates: Vec<_> = renamed.iter().map(|(_, key)| {
                     let message = format!("duplicate virtual row key {key:?} under {path:?}; give rows unique keys");
-                    crate::input::key_diagnostics::Duplicate { key: key.clone(), message }
+                    crate::input::key_diagnostics::DuplicateKey {
+                        key: key.clone(),
+                        parent_path: path.to_owned(),
+                        sibling_count,
+                        message,
+                    }
                 }).collect();
                 if source.is_none() && !had_unkeyed {
                     renamed_children = renamed.iter().map(|(i, _)| (*i, v.keys[*i].clone())).collect();
                 }
-                match self.key_warnings.as_mut() {
-                    Some(out) => out.extend(duplicates.into_iter().map(|d| d.message)),
-                    None => crate::input::key_diagnostics::warn_once(&duplicates),
-                }
+                self.key_diagnostics.record_duplicates(duplicates);
             }
             if had_unkeyed {
                 renamed_children = el.children.iter().enumerate()
@@ -625,7 +628,7 @@ impl Measurement<'_> {
                 let pinned_top = pinned_header.map(|h| v.pad_top + (v.prefix(h) - v.layout_origin) as f32);
                 let (pad_left, pad_right) = (v.pad_left, v.pad_right);
                 let sticky_headers = v.sticky_headers.clone();
-                let key_warnings = &mut *self.key_warnings;
+                let key_diagnostics = &mut *self.key_diagnostics;
                 let keys = &v.keys;
                 let mut build = |i: usize| {
                     let key = &keys[i];
@@ -637,10 +640,7 @@ impl Measurement<'_> {
                     // The view's key repair ran before these rows existed.
                     if crate::input::key_diagnostics::clean(&row) { return row; }
                     let duplicates = crate::input::key_diagnostics::repair_at(&mut row, &format!("{path}/{key}"));
-                    match key_warnings.as_mut() {
-                        Some(out) => out.extend(duplicates.into_iter().map(|d| d.message)),
-                        None => crate::input::key_diagnostics::warn_once(&duplicates),
-                    }
+                    key_diagnostics.record_duplicates(duplicates);
                     row
                 };
                 // A focused field's row and a selection's pinned end rows are built unmounted.

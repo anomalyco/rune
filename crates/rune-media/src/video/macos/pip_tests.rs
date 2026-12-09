@@ -604,11 +604,11 @@ fn eviction_guard_protects_only_pinned_pip_phases() {
 
 #[test]
 fn stall_tracker_never_kills_player_during_or_right_after_pip() {
-    #[cfg(target_os = "macos")]
+    #[cfg(all(target_os = "macos", feature = "macos-media"))]
     use crate::video::macos::playback::{
         STALL_NUDGE_DELAY, STALL_RECREATE_DELAY, StallAction, StallSample, StallTracker,
     };
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(not(all(target_os = "macos", feature = "macos-media")))]
     use crate::video::mac_playback::{
         STALL_NUDGE_DELAY, STALL_RECREATE_DELAY, StallAction, StallSample, StallTracker,
     };
@@ -674,7 +674,7 @@ fn pip_slot_and_layer_bounds_helpers() {
     assert_eq!(layer_bounds(Some((1920, 1080))), (1920.0, 1080.0));
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(all(target_os = "macos", feature = "macos-media"))]
 #[test]
 #[allow(unsafe_code)]
 fn macos_pip_delegate_registers_selectors_and_distinct_kvo_contexts() {

@@ -42,6 +42,7 @@ struct FlagsSnapshot {
     versioned_shape_nodes: Vec<usize>,
     key_layers: Vec<usize>,
     above_overlays: Vec<usize>,
+    span_y_nodes: Vec<usize>,
     inputs: Vec<usize>,
     default_buttons: Vec<usize>,
     escape_nodes: Vec<usize>,
@@ -50,6 +51,7 @@ struct FlagsSnapshot {
     modal_nodes: Vec<usize>,
     portal_roots: Vec<usize>,
     has_pointer_move: bool,
+    has_backdrop_boundary: bool,
     preorder: bool,
 }
 
@@ -89,6 +91,7 @@ fn snapshot_flags(core: &RuntimeCore) -> FlagsSnapshot {
         versioned_shape_nodes: t.versioned_shape_nodes.clone(),
         key_layers: idx.key_layers.clone(),
         above_overlays: idx.above_overlays.clone(),
+        span_y_nodes: idx.span_y_nodes.clone(),
         inputs: idx.inputs.clone(),
         default_buttons: idx.default_buttons.clone(),
         escape_nodes: idx.escape_nodes.clone(),
@@ -97,6 +100,7 @@ fn snapshot_flags(core: &RuntimeCore) -> FlagsSnapshot {
         modal_nodes: idx.modal_nodes.clone(),
         portal_roots: idx.portal_roots.clone(),
         has_pointer_move: idx.has_pointer_move,
+        has_backdrop_boundary: idx.has_backdrop_boundary,
         preorder: idx.preorder,
     }
 }
@@ -161,6 +165,8 @@ fn streaming_memo_reuse_incremental_flags_and_node_lists_parity() {
                 el().key("modal-box").size(60.0, 30.0).modal(false, |_: &mut State| {}),
                 el().key("anchor-trig").size(40.0, 20.0),
                 el().key("anchored-pop").size(40.0, 20.0).anchored("anchor-trig", Side::Bottom, Align::Start, 4.0),
+                el().key("span-bg").pin(Some(0.0), Some(0.0), Some(0.0), None).span_y_of("anchor-trig"),
+                el().key("bdrop-pop").size(20.0, 20.0).anchored_backdrop("anchor-trig").anchored_in("modal-box"),
             ])
         });
         col().w_full().h_full().children([
@@ -199,6 +205,8 @@ fn streaming_memo_reuse_incremental_flags_and_node_lists_parity() {
     assert_eq!(rt.core().tree.input_indices.inputs.len(), 1);
     assert_eq!(rt.core().tree.input_indices.modal_nodes.len(), 1);
     assert_eq!(rt.core().tree.input_indices.escape_nodes.len(), 1);
+    assert_eq!(rt.core().tree.input_indices.span_y_nodes.len(), 1);
+    assert!(rt.core().tree.input_indices.has_backdrop_boundary);
 
     let hits_before = rt.core().commit.memo_counts().0;
     for step in 1..=5 {

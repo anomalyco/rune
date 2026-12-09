@@ -68,9 +68,9 @@ fn abandon_build_staging_clears_kept_lists_culled_rows_inputs_and_windows() {
 
     // Stage one item window, then abandon the pass the way a retry does. Committing after it
     // mounts nothing: the staged keys went with the abandoned pass.
-    let mut warnings = None;
+    let mut key_diagnostics = crate::input::key_diagnostics::KeyDiagnostics::non_strict();
     let mut culled = HashSet::default();
-    let staged = m.virtual_items.populate_rebuild("items", std::rc::Rc::new(Items), false, None, &mut warnings, &mut culled);
+    let staged = m.virtual_items.populate_rebuild("items", std::rc::Rc::new(Items), false, None, &mut key_diagnostics, &mut culled);
     assert_eq!(staged.len(), 1, "the staged window builds its item");
     m.abandon_build_staging();
     m.virtual_items.commit_staged();

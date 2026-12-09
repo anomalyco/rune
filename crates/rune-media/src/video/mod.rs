@@ -33,28 +33,28 @@
 //! Other platforms report [`PlayerState::Failed`] and draw a neutral placeholder for video.
 
 mod control;
-#[cfg(all(target_os = "macos", feature = "ogg-audio"))]
+#[cfg(all(target_os = "macos", feature = "macos-media", feature = "ogg-audio"))]
 mod foreign;
-#[cfg(target_os = "macos")]
+#[cfg(all(target_os = "macos", feature = "macos-media"))]
 mod macos;
-#[cfg(target_os = "macos")]
+#[cfg(all(target_os = "macos", feature = "macos-media"))]
 use macos as backend;
 #[cfg(any(target_os = "windows", test))]
 pub(crate) mod nv12;
 #[cfg(any(target_os = "windows", test))]
 mod pcm;
-#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+#[cfg_attr(not(all(target_os = "macos", feature = "macos-media")), allow(dead_code))]
 mod phases;
 mod player;
 mod probe;
 mod source;
 mod thumbnails;
-#[cfg(any(target_os = "macos", test))]
-#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+#[cfg(any(all(target_os = "macos", feature = "macos-media"), test))]
+#[cfg_attr(not(all(target_os = "macos", feature = "macos-media")), allow(dead_code))]
 mod turn;
-#[cfg(not(any(target_os = "macos", target_os = "windows", all(target_arch = "wasm32", target_os = "unknown", feature = "web-video"))))]
+#[cfg(not(any(all(target_os = "macos", feature = "macos-media"), target_os = "windows", all(target_arch = "wasm32", target_os = "unknown", feature = "web-video"))))]
 mod unsupported;
-#[cfg(not(any(target_os = "macos", target_os = "windows", all(target_arch = "wasm32", target_os = "unknown", feature = "web-video"))))]
+#[cfg(not(any(all(target_os = "macos", feature = "macos-media"), target_os = "windows", all(target_arch = "wasm32", target_os = "unknown", feature = "web-video"))))]
 use unsupported as backend;
 mod waker;
 #[cfg(any(all(target_arch = "wasm32", target_os = "unknown", feature = "web-video"), test))]
@@ -97,7 +97,7 @@ pub(crate) use waker::WakerSlot;
 pub use self::windows::{LayerStatus, LayerSurface};
 #[cfg(target_os = "windows")]
 pub(crate) use self::windows::release_removed_device;
-#[cfg(all(test, target_os = "macos"))]
+#[cfg(all(test, target_os = "macos", feature = "macos-media"))]
 pub(crate) use macos::test_frames;
 
 use crate::native_surface::{ByteFrame, NativeSurface};
@@ -233,12 +233,12 @@ mod tests;
 #[cfg(test)]
 mod thumbnails_tests;
 #[cfg(test)]
-#[cfg(not(target_os = "macos"))]
+#[cfg(not(all(target_os = "macos", feature = "macos-media")))]
 #[path = "macos/pip_state.rs"]
 #[allow(dead_code)]
 mod mac_pip_state;
 #[cfg(test)]
-#[cfg(not(target_os = "macos"))]
+#[cfg(not(all(target_os = "macos", feature = "macos-media")))]
 #[path = "macos/playback.rs"]
 #[allow(dead_code)]
 mod mac_playback;

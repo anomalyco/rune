@@ -164,6 +164,21 @@ enum Label {
     Custom(Box<dyn FnOnce(TextStyle, Color) -> El>),
 }
 
+/// Custom element for a [`Button`]'s leading or trailing slot: a fixed [`El`] or a closure
+/// producing an [`El`] from the button's resolved icon colour.
+enum Slot {
+    El(El),
+    With(Box<dyn FnMut(Color) -> El>),
+}
+
+impl Slot {
+    fn build(self, color: Color, rolling: bool) -> El {
+        let mut el = match self { Slot::El(e) => e, Slot::With(mut f) => f(color) }.a11y_hidden();
+        if rolling { el = el.width_leads(); }
+        el
+    }
+}
+
 pub(crate) use rune_headless::format_shortcut;
 
 pub(crate) fn compose_help(help: Option<&str>, label: Option<&str>, shortcut: Option<&str>) -> Option<String> {
@@ -184,8 +199,8 @@ pub struct Button {
     variant: ButtonVariant,
     size: Size,
     icon: Option<&'static Icon>,
-    leading: Option<El>,
-    trailing: Option<El>,
+    leading: Option<Slot>,
+    trailing: Option<Slot>,
     state: State,
     expanded: Option<bool>,
     pressed: Option<bool>,
@@ -282,17 +297,45 @@ impl Button {
         self
     }
     /// Custom leading element placed before the label (e.g. a rasterized icon, brand logo, or
-    /// colour swatch). Hidden from assistive technology because [`Button::new`] supplies the
-    /// accessible label.
+    /// colour swatch). Keeps its own colours (use [`Self::leading_with`] to tint with the
+    /// button's resolved icon colour). Hidden from assistive technology because [`Button::new`]
+    /// supplies the accessible label.
     pub fn leading(mut self, e: El) -> Self {
-        self.leading = Some(e);
+        self.leading = Some(Slot::El(e));
+        self
+    }
+    /// Custom leading element built from the button's resolved icon colour (matching
+    /// [`Self::icon`] across variants, active `pressed`/`expanded` toggles, and states), laid out
+    /// with the button's gap (4 pt for [`ControlSize::Mini`], 6 pt otherwise) and hidden from
+    /// assistive technology.
+    ///
+    /// ```
+    /// # use rune::{Pixels, el};
+    /// # use rune_kit::{Button, ButtonVariant, Kit};
+    /// # let k = Kit::neutral(true);
+    /// let mask = Pixels::from_rgba(2, 2, vec![255; 16]);
+    /// let _button = Button::new("Save")
+    ///     .leading_with(move |color| el().size(14.0, 14.0).pixels(&mask).pixels_tint(color))
+    ///     .variant(ButtonVariant::Contrast)
+    ///     .build(&k);
+    /// ```
+    pub fn leading_with(mut self, f: impl FnMut(Color) -> El + 'static) -> Self {
+        self.leading = Some(Slot::With(Box::new(f)));
         self
     }
     /// Custom trailing element placed after the label (e.g. a disclosure chevron, badge, or
-    /// counter). Hidden from assistive technology because [`Button::new`] supplies the accessible
-    /// label.
+    /// counter). Keeps its own colours (use [`Self::trailing_with`] to tint with the button's
+    /// resolved icon colour) and is hidden from assistive technology.
     pub fn trailing(mut self, e: El) -> Self {
-        self.trailing = Some(e);
+        self.trailing = Some(Slot::El(e));
+        self
+    }
+    /// Custom trailing element built from the button's resolved icon colour (matching
+    /// [`Self::icon`] across variants, active `pressed`/`expanded` toggles, and states), laid out
+    /// with the button's gap (4 pt for [`ControlSize::Mini`], 6 pt otherwise) and hidden from
+    /// assistive technology.
+    pub fn trailing_with(mut self, f: impl FnMut(Color) -> El + 'static) -> Self {
+        self.trailing = Some(Slot::With(Box::new(f)));
         self
     }
     /// Draw the label as a [`RollingText`](crate::RollingText) keyed `key`: when the text
@@ -416,10 +459,8 @@ impl Button {
         e = paint(k, e, s, self.state, interactive);
         // The label says what the icon and text inside show: they stay out of the tree.
         let rolling = matches!(self.look, Label::Rolling(_));
-        if let Some(mut lead) = self.leading {
-            lead = lead.a11y_hidden();
-            if rolling { lead = lead.width_leads(); }
-            e = e.child(lead);
+        if let Some(lead) = self.leading {
+            e = e.child(lead.build(icon_c, rolling));
         }
         if let Some(i) = self.icon {
             let mut ic = icon(i, icon_size).key("icon").color(icon_c).a11y_hidden();
@@ -443,10 +484,8 @@ impl Button {
                 .child(RollingText::new(key, self.label).font(font).color(ink).build(k).a11y_hidden()),
             Label::Custom(f) => e.child(f(font, ink).a11y_hidden()),
         };
-        if let Some(mut trail) = self.trailing {
-            trail = trail.a11y_hidden();
-            if rolling { trail = trail.width_leads(); }
-            e = e.child(trail);
+        if let Some(trail) = self.trailing {
+            e = e.child(trail.build(icon_c, rolling));
         }
         e = k.disabled_dim_alpha(e, self.state == State::Disabled, disabled_alpha);
         HeadlessButton {
@@ -760,3 +799,7 @@ mod parity_tests;
 #[cfg(test)]
 #[path = "actions_ghost_hover_tests.rs"]
 mod ghost_hover_tests;
+
+#[cfg(test)]
+#[path = "actions_slot_tests.rs"]
+mod slot_tests;

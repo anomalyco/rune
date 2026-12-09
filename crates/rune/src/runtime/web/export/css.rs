@@ -4,7 +4,7 @@ use std::fmt::Write;
 
 use taffy::geometry::Line;
 use taffy::style::{
-    CompactLength, Display, FlexDirection, FlexWrap, GridPlacement, GridTemplateComponent, Overflow, Position, RepetitionCount,
+    CompactLength, Display, FlexDirection, FlexWrap, GridAutoFlow, GridPlacement, GridTemplateComponent, Overflow, Position, RepetitionCount,
     Style, TrackSizingFunction,
 };
 
@@ -121,6 +121,12 @@ pub(super) fn layout(s: &Style, root: bool) -> Decls {
     }
     if let Some(cols) = grid_tracks(&s.grid_template_columns) { d.push(("grid-template-columns", cols)); }
     if let Some(rows) = grid_tracks(&s.grid_template_rows) { d.push(("grid-template-rows", rows)); }
+    match s.grid_auto_flow {
+        GridAutoFlow::Row => {}
+        GridAutoFlow::Column => d.push(("grid-auto-flow", "column".into())),
+        GridAutoFlow::RowDense => d.push(("grid-auto-flow", "row dense".into())),
+        GridAutoFlow::ColumnDense => d.push(("grid-auto-flow", "column dense".into())),
+    }
     if let Some(v) = place(&s.grid_column) { d.push(("grid-column", v)); }
     if let Some(v) = place(&s.grid_row) { d.push(("grid-row", v)); }
     if s.flex_direction != FlexDirection::Row { d.push(("flex-direction", kebab(format!("{:?}", s.flex_direction)))); }
@@ -135,8 +141,12 @@ pub(super) fn layout(s: &Style, root: bool) -> Decls {
         d.push(("justify-content", align(format!("{:?}", s.justify_content.keyword), safe(format!("{:?}", s.justify_content.safety)))));
     }
     if format!("{:?}", s.align_content.keyword) != "Normal" {
-        d.push(("align-content", align(format!("{:?}", s.align_content.keyword), false)));
+        d.push(("align-content", align(format!("{:?}", s.align_content.keyword), safe(format!("{:?}", s.align_content.safety)))));
     }
+    if format!("{:?}", s.justify_items.keyword) != "Normal" {
+        d.push(("justify-items", align(format!("{:?}", s.justify_items.keyword), safe(format!("{:?}", s.justify_items.safety)))));
+    }
+    if let Some(j) = s.justify_self { d.push(("justify-self", align(format!("{:?}", j.keyword), safe(format!("{:?}", j.safety))))); }
     push_len(&mut d, "row-gap", s.gap.height.into_raw(), "0");
     push_len(&mut d, "column-gap", s.gap.width.into_raw(), "0");
     if s.flex_grow != 0.0 { d.push(("flex-grow", flex_num(s.flex_grow))); }

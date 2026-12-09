@@ -32,8 +32,11 @@ const FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Bgra8Unorm;
 /// Ready device and renderer waiting in a [`WarmSlot`], with optional owning
 /// [`GpuLossLatch`] for [`crate::AppHandle::warm_gpu_with`].
 pub(super) struct Warmed {
-    pub(super) gpu: Option<Gpu>,
+    /// Declared before `gpu` so `WarmRenderer` (`effect_warm`, `pinned_building`) cancels and
+    /// joins background workers strictly before `Gpu` (`DevicePipelineGuard`, `wgpu::Device`)
+    /// tears down.
     pub(super) renderer: Option<WarmRenderer>,
+    pub(super) gpu: Option<Gpu>,
     pub(super) owner: Option<Arc<GpuLossLatch>>,
     /// Set to `true` only when `take_from_slot` unpacks this payload. Any other drop (clean
     /// `LINGER` expiry, `Discard`, `Cancel`, `Shutdown`) detaches `owner` cleanly first so
@@ -43,7 +46,7 @@ pub(super) struct Warmed {
 
 impl Warmed {
     pub(super) fn new(gpu: Gpu, renderer: WarmRenderer, owner: Option<Arc<GpuLossLatch>>) -> Self {
-        Self { gpu: Some(gpu), renderer: Some(renderer), owner, claimed: false }
+        Self { renderer: Some(renderer), gpu: Some(gpu), owner, claimed: false }
     }
 
     fn gpu(&self) -> &Gpu {
@@ -53,6 +56,8 @@ impl Warmed {
 
 impl Drop for Warmed {
     fn drop(&mut self) {
+        // Cancel and join renderer background workers before detaching or dropping `gpu`.
+        drop(self.renderer.take());
         if !self.claimed
             && let (Some(gpu), Some(owner)) = (&self.gpu, &self.owner)
         {

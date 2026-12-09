@@ -94,7 +94,7 @@ fn probe_media_accepts_all_media_source_conversions() {
     assert_eq!(probe_media(MediaSource::File(PathBuf::from(missing))), via_method);
 }
 
-#[cfg(not(any(target_os = "macos", target_os = "windows")))]
+#[cfg(not(any(all(target_os = "macos", feature = "macos-media"), target_os = "windows")))]
 #[test]
 fn unsupported_platform_returns_clean_error() {
     let err = MediaInfo::probe("clip.mp4").unwrap_err();
@@ -109,10 +109,10 @@ fn unsupported_platform_returns_clean_error() {
     assert!(!req_err.contains("super-secret-token"));
 }
 
-#[cfg(any(target_os = "macos", target_os = "windows"))]
+#[cfg(any(all(target_os = "macos", feature = "macos-media"), target_os = "windows"))]
 struct TempFile(PathBuf);
 
-#[cfg(any(target_os = "macos", target_os = "windows"))]
+#[cfg(any(all(target_os = "macos", feature = "macos-media"), target_os = "windows"))]
 impl TempFile {
     fn new(ext: &str, bytes: &[u8]) -> Self {
         static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -127,7 +127,7 @@ impl TempFile {
     }
 }
 
-#[cfg(any(target_os = "macos", target_os = "windows"))]
+#[cfg(any(all(target_os = "macos", feature = "macos-media"), target_os = "windows"))]
 impl Drop for TempFile {
     fn drop(&mut self) {
         std::fs::remove_file(&self.0).ok();
@@ -135,7 +135,7 @@ impl Drop for TempFile {
 }
 
 /// Builds a valid uncompressed 16-bit PCM mono `RIFF`/`WAVE` buffer of `frames` silent samples.
-#[cfg(any(target_os = "macos", target_os = "windows"))]
+#[cfg(any(all(target_os = "macos", feature = "macos-media"), target_os = "windows"))]
 fn synthetic_pcm_wav(sample_rate: u32, frames: u32) -> Vec<u8> {
     let channels: u16 = 1;
     let bits_per_sample: u16 = 16;
@@ -162,7 +162,7 @@ fn synthetic_pcm_wav(sample_rate: u32, frames: u32) -> Vec<u8> {
     out
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(all(target_os = "macos", feature = "macos-media"))]
 #[test]
 fn macos_unsupported_extensions_fail_immediately() {
     for source in [
@@ -182,7 +182,7 @@ fn macos_unsupported_extensions_fail_immediately() {
     }
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(all(target_os = "macos", feature = "macos-media"))]
 #[test]
 fn macos_missing_directory_remote_file_url_and_corrupt_files_fail() {
     let missing = std::env::temp_dir().join(format!("rune_missing_probe_{}.mp4", std::process::id()));
@@ -199,7 +199,7 @@ fn macos_missing_directory_remote_file_url_and_corrupt_files_fail() {
     assert!(MediaInfo::probe(corrupt.path()).is_err());
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(all(target_os = "macos", feature = "macos-media"))]
 #[test]
 fn macos_probes_synthetic_wav_concurrently_on_worker_threads() {
     let wav = TempFile::new("wav", &synthetic_pcm_wav(44_100, 4_410));

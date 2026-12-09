@@ -16,5 +16,8 @@ pub use rune_headless::diff::{
     DiffBacking, DiffMode, DiffOptions, FileDiff, FileStatus, Hunk, Line, LineKind, LineRef, Side, SplitRow,
     pair_lines, parse, parse_folded, word_diff,
 };
-pub use state::{Annotation, DiffAction, DiffLine, DiffState, EXPAND_STEP, Expand, LineRange};
+pub use state::{
+    Annotation, DiffAction, DiffHighlightProvider, DiffLine, DiffRowKind, DiffRowMeta, DiffState, EXPAND_STEP, Expand,
+    LineRange, PreparedDiff, ProvidedHighlights, SharedFileDiffs,
+};
 pub use view::{DiffEdit, DiffLabel, DiffLook, DiffView, FoldRow, Mark};

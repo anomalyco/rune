@@ -258,6 +258,38 @@ impl CompactStyle {
     }
 
     #[inline(always)]
+    pub fn set_align_content(&mut self, a: AlignContent) {
+        self.align_content_u8 = pack_align_content(a);
+        if let Some(s) = &mut self.extra {
+            s.align_content = a;
+        }
+    }
+
+    #[inline(always)]
+    pub fn set_justify_items(&mut self, j: JustifyItems) {
+        if self.extra.is_none() && j == JustifyItems::NORMAL {
+            return;
+        }
+        self.modify_cold(|s| s.justify_items = j);
+    }
+
+    #[inline(always)]
+    pub fn set_justify_self(&mut self, j: Option<JustifySelf>) {
+        if self.extra.is_none() && j.is_none() {
+            return;
+        }
+        self.modify_cold(|s| s.justify_self = j);
+    }
+
+    #[inline(always)]
+    pub fn set_grid_auto_flow(&mut self, flow: GridAutoFlow) {
+        if self.extra.is_none() && flow == GridAutoFlow::Row {
+            return;
+        }
+        self.modify_cold(|s| s.grid_auto_flow = flow);
+    }
+
+    #[inline(always)]
     pub fn set_whole_rows(&mut self) {
         self.justify_content_u8 |= JUSTIFY_WHOLE_ROWS;
     }

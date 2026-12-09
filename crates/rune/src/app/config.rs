@@ -74,6 +74,7 @@ pub(crate) struct RuntimeConfig<S: 'static> {
     pub(crate) dev_stats: Option<fn() -> String>,
     pub(crate) scene_setup: Option<crate::SceneSetup>,
     pub(crate) recover_panics: bool,
+    pub(crate) strict_keys: Option<bool>,
     #[allow(clippy::type_complexity)]
     pub(crate) panic_fallback: Option<std::rc::Rc<dyn Fn(&S, &crate::PanicReport, &mut crate::Cx<S>) -> crate::El>>,
     #[allow(clippy::type_complexity)]
@@ -129,6 +130,7 @@ impl<S: 'static> Clone for RuntimeConfig<S> {
             dev_stats: self.dev_stats,
             scene_setup: self.scene_setup.clone(),
             recover_panics: self.recover_panics,
+            strict_keys: self.strict_keys,
             panic_fallback: self.panic_fallback.clone(),
             on_panic: self.on_panic.clone(),
         }
@@ -170,6 +172,7 @@ impl<S: 'static> Default for RuntimeConfig<S> {
             dev_stats: None,
             scene_setup: None,
             recover_panics: false,
+            strict_keys: None,
             panic_fallback: None,
             on_panic: None,
         }
@@ -196,6 +199,7 @@ pub(crate) struct CoreConfig {
     pub(crate) dev_stats: Option<fn() -> String>,
     pub(crate) scene_setup: Option<crate::SceneSetup>,
     pub(crate) recover_panics: bool,
+    pub(crate) strict_keys: Option<bool>,
 }
 
 
@@ -235,6 +239,7 @@ impl<S: 'static> Runtime<S> {
             dev_stats,
             scene_setup,
             recover_panics,
+            strict_keys,
             panic_fallback,
             on_panic,
         } = config;
@@ -279,6 +284,7 @@ impl<S: 'static> Runtime<S> {
             dev_stats,
             scene_setup,
             recover_panics,
+            strict_keys,
         });
     }
 }
@@ -539,6 +545,28 @@ impl<S: 'static> crate::App<S> {
         self.vsync = enabled;
         self
     }
+
+    /// Opts into (`true`) or out of (`false`) panicking when duplicate sibling keys are committed
+    /// (matching [`Runtime::strict_keys`](crate::Runtime::strict_keys)).
+    ///
+    /// Off by default (duplicate siblings warn once and repair to `key#dupN`). When unset,
+    /// setting `RUNE_STRICT_KEYS=1` (or `RUNE_KEYS_STRICT=1`) enables strict mode without
+    /// rebuilding.
+    ///
+    /// ```
+    /// use rune::{App, AppSpec, Env, col, el};
+    ///
+    /// let spec = AppSpec::new("strict", (200.0, 120.0), || (), |_: &(), _| {
+    ///     col().children([el().key("a"), el().key("b")])
+    /// });
+    /// let mut rt = App::new(spec).strict_keys(true).headless_runtime((200.0, 120.0), Env::default());
+    /// rt.frame(0.0);
+    /// assert!(rt.duplicate_keys().is_empty());
+    /// ```
+    pub fn strict_keys(mut self, strict: bool) -> Self {
+        self.runtime.strict_keys = Some(strict);
+        self
+    }
 }
 
 #[cfg(test)]
@@ -584,6 +612,7 @@ mod tests {
             .trackpad_momentum(true)
             .test_id_attribute("data-qa")
             .dev_stats(stats)
+            .strict_keys(true)
     }
 
     #[test]
@@ -614,6 +643,7 @@ mod tests {
         assert!(rt.trackpad_momentum());
         assert_eq!(rt.core().test_id_attribute(), "data-qa");
         assert_eq!(rt.host.app_stats.map(|f| f()).as_deref(), Some("ok"));
+        assert!(rt.is_strict_keys());
 
         // tab_visits_controls overrides full_keyboard_access(false) so Tab reaches a focusable control.
         rt.set_full_keyboard_access(false);
@@ -659,7 +689,7 @@ mod tests {
         assert_eq!(cfg.trackpad_momentum, None);
         assert_eq!(cfg.test_id_attribute, None);
         assert!(cfg.map_pointer.is_none());
-        assert!(!cfg.recover_panics && cfg.panic_fallback.is_none() && cfg.on_panic.is_none());
+        assert!(!cfg.recover_panics && cfg.strict_keys.is_none() && cfg.panic_fallback.is_none() && cfg.on_panic.is_none());
         assert!(cfg.on_focus.is_none() && cfg.on_mods.is_none() && cfg.on_visibility.is_none() && cfg.on_file_drag.is_none() && cfg.on_frame_landed.is_none() && cfg.on_ime.is_none() && cfg.on_field_menu.is_none() && cfg.on_popup_menu.is_none() && cfg.dev_stats.is_none());
     }
 }

@@ -37,7 +37,8 @@ const F_GROUP_SCALE: u32 = 1 << 25;
 const F_POINTER_MOVE: u32 = 1 << 26;
 const F_NON_PREORDER: u32 = 1 << 27;
 const F_RETAINED_LAYER: u32 = 1 << 28;
-const F_HOVER_GROUP: u32 = 1 << 29;
+const F_BACKDROP_BOUNDARY: u32 = 1 << 29;
+const F_HOVER_GROUP: u32 = 1 << 30;
 
 /// Sparse node-flag and input-routing summary for `0..present_len`, carried across `memo_reused`
 /// spans so `apply` populates `TreeState` flags and `InputIndices` without a full-tree scan.
@@ -54,6 +55,7 @@ pub(in crate::runtime) struct FlagSummary {
     pub(in crate::runtime) return_to: Vec<usize>,
     pub(super) key_layers: Vec<usize>,
     pub(super) above_overlays: Vec<usize>,
+    pub(super) span_y_nodes: Vec<usize>,
     pub(in crate::runtime) inputs: Vec<usize>,
     pub(super) default_buttons: Vec<usize>,
     pub(super) escape_nodes: Vec<usize>,
@@ -72,6 +74,7 @@ impl FlagSummary {
         self.return_to.clear();
         self.key_layers.clear();
         self.above_overlays.clear();
+        self.span_y_nodes.clear();
         self.inputs.clear();
         self.default_buttons.clear();
         self.escape_nodes.clear();
@@ -88,6 +91,7 @@ impl FlagSummary {
             n,
             &mut self.key_layers,
             &mut self.above_overlays,
+            &mut self.span_y_nodes,
             &mut self.inputs,
             &mut self.default_buttons,
             &mut self.escape_nodes,
@@ -155,6 +159,7 @@ impl FlagSummary {
             (&prev.return_to, &mut self.return_to),
             (&prev.key_layers, &mut self.key_layers),
             (&prev.above_overlays, &mut self.above_overlays),
+            (&prev.span_y_nodes, &mut self.span_y_nodes),
             (&prev.inputs, &mut self.inputs),
             (&prev.default_buttons, &mut self.default_buttons),
             (&prev.escape_nodes, &mut self.escape_nodes),
@@ -185,6 +190,7 @@ impl FlagSummary {
             &mut self.return_to,
             &mut self.key_layers,
             &mut self.above_overlays,
+            &mut self.span_y_nodes,
             &mut self.inputs,
             &mut self.default_buttons,
             &mut self.escape_nodes,
@@ -207,6 +213,7 @@ impl FlagSummary {
             &mut self.return_to,
             &mut self.key_layers,
             &mut self.above_overlays,
+            &mut self.span_y_nodes,
             &mut self.inputs,
             &mut self.default_buttons,
             &mut self.escape_nodes,
@@ -227,6 +234,7 @@ impl FlagSummary {
                 &self.return_to,
                 &self.key_layers,
                 &self.above_overlays,
+                &self.span_y_nodes,
                 &self.inputs,
                 &self.default_buttons,
                 &self.escape_nodes,
@@ -248,6 +256,7 @@ fn classify_node_flags(
     n: &Node,
     key_layers: &mut Vec<usize>,
     above_overlays: &mut Vec<usize>,
+    span_y_nodes: &mut Vec<usize>,
     inputs: &mut Vec<usize>,
     default_buttons: &mut Vec<usize>,
     escape_nodes: &mut Vec<usize>,
@@ -304,7 +313,14 @@ fn classify_node_flags(
             if r.sticky.as_deref().is_some_and(crate::el::Sticky::has_edge) { bits |= F_STICKY; }
             if let Some(a) = r.above.as_ref() {
                 bits |= F_ABOVE;
-                if !a.backdrop { above_overlays.push(node_idx); }
+                if !a.backdrop {
+                    above_overlays.push(node_idx);
+                } else if r.above_boundary.is_some() || a.fit {
+                    bits |= F_BACKDROP_BOUNDARY;
+                }
+            }
+            if r.span_y_of.is_some() {
+                span_y_nodes.push(node_idx);
             }
             if r.portal.as_deref().is_some_and(|p| p.meta.is_some()) {
                 portal_roots.push(node_idx);
@@ -378,6 +394,7 @@ impl RuntimeCore {
                 n,
                 &mut input_indices.key_layers,
                 &mut input_indices.above_overlays,
+                &mut input_indices.span_y_nodes,
                 &mut input_indices.inputs,
                 &mut input_indices.default_buttons,
                 &mut input_indices.escape_nodes,
@@ -422,6 +439,7 @@ impl RuntimeCore {
             versioned_shape_nodes.extend_from_slice(&f.versioned_shape_nodes);
             input_indices.key_layers.extend_from_slice(&f.key_layers);
             input_indices.above_overlays.extend_from_slice(&f.above_overlays);
+            input_indices.span_y_nodes.extend_from_slice(&f.span_y_nodes);
             input_indices.inputs.extend_from_slice(&f.inputs);
             input_indices.default_buttons.extend_from_slice(&f.default_buttons);
             input_indices.escape_nodes.extend_from_slice(&f.escape_nodes);
@@ -447,6 +465,7 @@ impl RuntimeCore {
                 n,
                 &mut input_indices.key_layers,
                 &mut input_indices.above_overlays,
+                &mut input_indices.span_y_nodes,
                 &mut input_indices.inputs,
                 &mut input_indices.default_buttons,
                 &mut input_indices.escape_nodes,
@@ -496,6 +515,7 @@ impl RuntimeCore {
         self.tree.has_hover_or_press_visuals = (bits & F_HOVER_OR_PRESS) != 0;
         self.tree.has_live_pixels = (bits & F_LIVE_PIXELS) != 0;
         self.tree.input_indices.has_pointer_move = (bits & F_POINTER_MOVE) != 0;
+        self.tree.input_indices.has_backdrop_boundary = (bits & F_BACKDROP_BOUNDARY) != 0;
         self.tree.input_indices.preorder = (bits & F_NON_PREORDER) == 0;
         let nodes_gen = self.tree.nodes_gen();
         self.tree.input_indices.mark_fresh(nodes_gen, &self.tree.nodes);
@@ -621,7 +641,8 @@ impl RuntimeCore {
 #[cfg(test)]
 impl RuntimeCore {
     fn assert_incremental_flags_parity(&self, bits: u32, fade_stops: Option<[f32; 2]>) {
-        let (mut key_layers, mut above_overlays, mut inputs, mut default_buttons) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+        let (mut key_layers, mut above_overlays, mut span_y_nodes, mut inputs, mut default_buttons) =
+            (Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new());
         let (mut escape_nodes, mut key_up_nodes, mut any_press_nodes, mut modal_nodes, mut portal_roots, mut shapes) =
             (Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new());
         let mut fresh_bits = 0u32;
@@ -629,7 +650,7 @@ impl RuntimeCore {
         for (idx, n) in self.tree.nodes.iter().enumerate() {
             fresh_bits |= classify_node_flags(
                 idx, n,
-                &mut key_layers, &mut above_overlays, &mut inputs, &mut default_buttons,
+                &mut key_layers, &mut above_overlays, &mut span_y_nodes, &mut inputs, &mut default_buttons,
                 &mut escape_nodes, &mut key_up_nodes, &mut any_press_nodes, &mut modal_nodes,
                 &mut portal_roots, &mut shapes,
                 |_| {},
@@ -642,6 +663,7 @@ impl RuntimeCore {
         assert_eq!(self.tree.versioned_shape_nodes, shapes, "incremental versioned_shape_nodes diverged");
         assert_eq!(idx.key_layers, key_layers, "incremental key_layers diverged");
         assert_eq!(idx.above_overlays, above_overlays, "incremental above_overlays diverged");
+        assert_eq!(idx.span_y_nodes, span_y_nodes, "incremental span_y_nodes diverged");
         assert_eq!(idx.inputs, inputs, "incremental inputs diverged");
         assert_eq!(idx.default_buttons, default_buttons, "incremental default_buttons diverged");
         assert_eq!(idx.escape_nodes, escape_nodes, "incremental escape_nodes diverged");

@@ -3,7 +3,9 @@
 
 use rune::{KeyEvent, TextEdit, Tx};
 
-use super::{DiffState, FileUi, LineRef, digits, gaps, hunks_ordered, side_lines};
+use std::rc::Rc;
+
+use super::{DiffState, FileUi, GapFold, LineRef, digits, gaps_with_len, hunks_ordered, is_file_monotonic, side_lines};
 use crate::diff::edit::{Editing, Keyed};
 use crate::diff::{DiffOptions, FileDiff, Side};
 
@@ -29,7 +31,9 @@ impl DiffState {
             return false;
         };
         let prev = self.edit.replace(e).map(|old| old.file);
-        if let Some(old_f) = prev && old_f != file {
+        if let Some(old_f) = prev
+            && old_f != file
+        {
             self.refresh_file_width(old_f, false);
         }
         self.set_selection(None);
@@ -175,10 +179,13 @@ impl DiffState {
     fn replace_file_diff(&mut self, f: usize, file: FileDiff, keep_expanded: bool) {
         self.side_lines[f] = side_lines(&file);
         self.hunks_ordered[f] = hunks_ordered(&file, &self.side_lines[f]);
-        self.gaps[f] = gaps(&file);
-        self.digits[f] = digits(&file);
-        self.ui[f] = FileUi { collapsed: false, revealed: vec![(0, 0); self.gaps[f].len()] };
-        self.files[f] = file;
+        self.gaps[f] = gaps_with_len(&file, None);
+        self.monotonic[f] = is_file_monotonic(&file, &self.side_lines[f], &self.gaps[f]);
+        self.digits[f] = digits(&file, None);
+        self.sole_sides[f] = file.sole_side();
+        self.ui[f] =
+            FileUi { collapsed: false, folds: vec![GapFold::Folded { top: 0, bottom: 0 }; self.gaps[f].len()] };
+        Rc::make_mut(&mut self.files)[f] = file;
         if keep_expanded {
             self.reveal_all(f);
         }
@@ -188,13 +195,13 @@ impl DiffState {
 
     /// Open every unchanged range of file `f`.
     pub(super) fn reveal_all(&mut self, f: usize) {
-        self.ui[f].revealed = self.gaps[f].iter().map(|g| (g.len.unwrap_or(0), 0)).collect();
+        self.ui[f].folds.fill(GapFold::Expanded);
     }
 
     fn reveal_caret(&self, tx: &mut Tx) {
         let Some(e) = &self.edit else { return };
-        if let Some(&r) = self.row_of.get(&(e.file as u32, Side::New, e.line)) {
-            self.reveal_cursor(r, tx);
+        if let Some(r) = self.row_of_line(e.file, Side::New, e.line) {
+            self.reveal_cursor(r as u32, tx);
         } else if let Some(key) = self.edit_key() {
             self.scroll_key_into_view(&key, tx);
         }

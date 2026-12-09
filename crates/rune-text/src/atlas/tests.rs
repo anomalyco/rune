@@ -888,3 +888,33 @@ fn trim_unused_reclaims_empty_and_post_reset_cpu_atlas_pages_with_hysteresis() {
     assert_eq!(atlas.data.len(), full_bytes, "external write after eviction must stay intact");
     assert_eq!(atlas.data[10 * ATLAS_SIZE as usize + 3], 188);
 }
+
+#[test]
+fn text_system_release_hidden_frees_atlas_and_shaped_caches_and_reshapes_cleanly() {
+    let mut text = TextSystem::default();
+    let style = TextStyle::new(14.0, 400.0);
+    let layout = text.layout_rich("Release hidden caches", &[], style, 2.0, None);
+    let mut quads = Vec::new();
+    text.glyphs_in_band_cached(&layout, [0.0, 0.0], 1.0, false, 0.0..100.0, &mut quads);
+    assert!(!quads.is_empty());
+    assert!(text.atlas.data.capacity() > 0);
+    assert!(text.cached_layout_count() > 0);
+    assert!(!text.glyph_cache.is_empty());
+    let epoch_before = text.text_epoch();
+    drop(layout);
+
+    text.release_hidden();
+    assert_eq!(text.atlas.data.capacity(), 0);
+    assert_eq!(text.atlas.pages.capacity(), 0);
+    assert_eq!(text.atlas.map.capacity(), 0);
+    assert_eq!(text.atlas.icons.capacity(), 0);
+    assert_eq!(text.cached_layout_count(), 0);
+    assert_eq!(text.cached_elision_count(), 0);
+    assert!(text.glyph_cache.is_empty());
+    assert_ne!(text.text_epoch(), epoch_before);
+
+    let rebuilt = text.layout_rich("Release hidden caches", &[], style, 2.0, None);
+    let mut rebuilt_quads = Vec::new();
+    text.glyphs_in_band_cached(&rebuilt, [0.0, 0.0], 1.0, false, 0.0..100.0, &mut rebuilt_quads);
+    assert_eq!(rebuilt_quads.len(), quads.len());
+}

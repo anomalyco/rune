@@ -88,6 +88,13 @@ fn defaults_to_plain_launch_for_both_bundles_and_bare_executables() {
     assert!(!should_parallel_launch(true, true, true));
     assert!(!should_parallel_launch(false, true, false));
     assert!(!should_parallel_launch(false, true, true));
+
+    // Windowless or accessory launches suppress parallel warm-up threads even with `RUNE_LAUNCH_PARALLEL`.
+    assert!(should_parallel_launch_for(true, false, true, true));
+    assert!(!should_parallel_launch_for(true, false, true, false));
+    assert!(!should_parallel_launch_for(true, false, false, true));
+    assert!(!should_parallel_launch_for(true, true, true, true));
+    assert!(!should_parallel_launch_for(false, false, true, true));
 }
 
 #[test]

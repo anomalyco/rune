@@ -181,7 +181,7 @@ impl RuntimeCore {
             virtual_culled: &mut self.commit.virtual_culled,
             virtual_inputs: &mut self.commit.virtual_inputs,
             stats: &mut self.stats,
-            key_warnings: &mut self.commit.key_warnings,
+            key_diagnostics: &mut self.commit.key_diagnostics,
             portal_warnings: committing.then_some(&mut self.commit.portal_warnings),
             focused: self.kbd.focus.path(),
             state_unchanged: std::mem::take(&mut self.commit.state_unchanged),
@@ -274,11 +274,9 @@ impl Measurement<'_> {
     ) -> El {
         // Two siblings with one key would share a layout node, which Taffy panics on. Rename the
         // later ones so every build, debug or release, lays out; --tree still lists them.
+        self.key_diagnostics.begin_commit();
         let duplicates = crate::input::key_diagnostics::repair(&mut root);
-        match self.key_warnings.as_mut() {
-            Some(warnings) => *warnings = duplicates.into_iter().map(|d| d.message).collect(),
-            None => crate::input::key_diagnostics::warn_once(&duplicates),
-        }
+        self.key_diagnostics.record_duplicates(duplicates);
         self.expand_retained(&mut root, cx);
         // Index-built rows build here, so memos inside them share the view's cache. A window that
         // fits its content lays its root out at its natural height, which nothing bounds.

@@ -182,8 +182,8 @@ pub(crate) struct CommitState {
     pub(in crate::runtime) memo: crate::memo::MemoCache,
     apply_scratch: apply_scratch::ApplyScratch,
     pub(in crate::runtime) watch: crate::tooling::perf_warn::Watch,
-    /// Opt-in tooling checks. None keeps release commits free of key traversal/allocation.
-    key_warnings: Option<Vec<String>>,
+    /// Per-runtime sibling key diagnostics (duplicate keys, opt-in `--tree` warnings, strict mode).
+    pub(in crate::runtime) key_diagnostics: crate::input::key_diagnostics::KeyDiagnostics,
     /// Bounded missing/duplicate/cyclic `OverlayTarget` diagnostics from the last commit.
     portal_warnings: portal::PortalWarnings,
     pub(crate) virtuals: HashMap<String, crate::el::virtual_list::VirtualList>,
@@ -246,7 +246,7 @@ impl CommitState {
             commit_why: 0,
             last_commit_kind: None,
             watch: Default::default(),
-            key_warnings: None,
+            key_diagnostics: Default::default(),
             portal_warnings: Default::default(),
             defaults: Default::default(),
             virtuals: HashMap::default(), recent_virtuals: Default::default(),
@@ -396,6 +396,7 @@ impl CommitState {
         self.resize_proportions.rest();
         shrink_set(&mut self.virtual_culled, 16);
         shrink_map(&mut self.virtual_inputs, 16);
+        self.key_diagnostics.rest();
         self.portal_warnings.rest();
         let fit_cap = (self.reuse.above_fit_styles.len().saturating_mul(2)).max(16);
         if self.reuse.above_fit_styles.capacity() > fit_cap {
@@ -431,40 +432,22 @@ impl CommitState {
     }
 
     #[inline] pub(crate) fn clear_memo(&mut self) { self.memo.clear(); self.recent_virtuals.clear(); for v in self.virtuals.values_mut() { v.clear_heights_stamp(); } }
-    #[inline] pub(in crate::runtime) fn memo_counts(&self) -> (u64, u64) { (self.memo.hits, self.memo.misses) }
+    #[inline] pub(crate) fn memo_counts(&self) -> (u64, u64) { (self.memo.hits, self.memo.misses) }
     #[inline] pub(crate) fn memo_has_pixels(&self) -> bool { self.memo.has_pixels() }
     #[inline] pub(crate) fn evict_memo_prefix(&mut self, prefix: &str) { self.memo.evict_prefix(prefix); }
     #[cfg(test)] #[inline] pub(in crate::runtime) fn memo_builds(&self) -> usize { self.memo.builds }
     #[cfg(test)] #[inline] pub(crate) fn memo_len(&self) -> usize { self.memo.len() }
     #[cfg(test)] #[inline] pub(crate) fn memo_live_len(&self) -> usize { self.memo.live_len() }
 
-    #[inline]
-    pub(crate) fn enable_key_warnings(&mut self) {
-        self.key_warnings = Some(Vec::new());
-    }
-
-    #[inline]
-    pub(crate) fn key_warnings(&self) -> Option<&[String]> {
-        self.key_warnings.as_deref()
-    }
-
-    #[inline]
-    pub(crate) fn portal_warnings(&self) -> &[String] {
-        self.portal_warnings.warnings()
-    }
-
-    #[cfg(test)]
-    #[inline]
-    pub(crate) fn portal_relocation_scans(&self) -> u64 {
-        self.portal_warnings.scans()
-    }
-
-    #[inline]
-    pub(in crate::runtime) fn push_key_warning(&mut self, msg: impl FnOnce() -> String) {
-        if let Some(warnings) = self.key_warnings.as_mut() {
-            warnings.push(msg());
-        }
-    }
+    #[inline] pub(crate) fn enable_key_warnings(&mut self) { self.key_diagnostics.enable_warnings(); }
+    #[inline] pub(crate) fn key_warnings(&self) -> Option<&[String]> { self.key_diagnostics.warnings() }
+    #[inline] pub(crate) fn duplicate_keys(&self) -> &[crate::input::key_diagnostics::DuplicateKey] { self.key_diagnostics.duplicate_keys() }
+    #[inline] pub(crate) fn take_duplicate_keys(&mut self) -> Vec<crate::input::key_diagnostics::DuplicateKey> { self.key_diagnostics.take_duplicate_keys() }
+    #[inline] pub(crate) fn set_strict_keys(&mut self, strict: Option<bool>) { self.key_diagnostics.set_strict(strict); }
+    #[inline] pub(crate) fn is_strict_keys(&self) -> bool { self.key_diagnostics.is_strict() }
+    #[inline] pub(crate) fn portal_warnings(&self) -> &[String] { self.portal_warnings.warnings() }
+    #[cfg(test)] #[inline] pub(crate) fn portal_relocation_scans(&self) -> u64 { self.portal_warnings.scans() }
+    #[inline] pub(in crate::runtime) fn push_key_warning(&mut self, msg: impl FnOnce() -> String) { self.key_diagnostics.push_warning(msg); }
 
     #[cfg(test)]
     #[inline]
@@ -678,7 +661,7 @@ pub(super) struct Measurement<'a> {
     pub(super) virtual_culled: &'a mut HashSet<String>,
     pub(super) virtual_inputs: &'a mut HashMap<String, Box<InputSpec>>,
     pub(super) stats: &'a mut FrameStats,
-    pub(super) key_warnings: &'a mut Option<Vec<String>>,
+    pub(super) key_diagnostics: &'a mut crate::input::key_diagnostics::KeyDiagnostics,
     pub(super) portal_warnings: Option<&'a mut portal::PortalWarnings>,
     /// The focused element's path, so an index-built row holding it is still built.
     pub(super) focused: Option<&'a str>,
