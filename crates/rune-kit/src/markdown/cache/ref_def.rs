@@ -265,10 +265,15 @@ fn scan_label_line(bytes: &[u8], has_content: &mut bool) -> LabelStep {
     LabelStep::Open
 }
 
+/// Conservative cap on open quote/list containers so adversarial lines like `1. 1. 1. ...` cannot
+/// trigger quadratic indentation re-scans on subsequent lines; deeper input falls back to a full
+/// parse.
+const MAX_CONTAINER_DEPTH: usize = 64;
+
 /// Returns `true` when `bytes` (starting at a top-level Markdown block line boundary) contains a
 /// candidate CommonMark §4.7 link reference definition (`^[ ]{0,3}[...]:`, tracking blockquotes,
 /// list-item indents, fenced and indented code blocks, multi-line labels, and backslash escapes).
-pub(super) fn contains_ref_def(bytes: &[u8]) -> bool {
+pub(in crate::markdown) fn contains_ref_def(bytes: &[u8]) -> bool {
     if !bytes.windows(2).any(|w| w == b"]:") {
         return false;
     }
@@ -332,15 +337,18 @@ pub(super) fn contains_ref_def(bytes: &[u8]) -> bool {
         containers.truncate(matched);
         let mut opened_container = false;
         loop {
-            if try_quote_marker(&mut cur) {
-                containers.push(OpenContainer::Quote);
-                opened_container = true;
+            let next = if try_quote_marker(&mut cur) {
+                OpenContainer::Quote
             } else if let Some(req) = try_list_marker(&mut cur, open_label.is_some() && !opened_container) {
-                containers.push(OpenContainer::List(req));
-                opened_container = true;
+                OpenContainer::List(req)
             } else {
                 break;
+            };
+            if containers.len() >= MAX_CONTAINER_DEPTH {
+                return true;
             }
+            containers.push(next);
+            opened_container = true;
         }
         if opened_container {
             open_label = None;

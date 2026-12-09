@@ -263,3 +263,21 @@ fn transform_synthesized_code_fence_bracket_colon_stays_incremental() {
         assert!(!c.peek_with_transform(s2, dialect, &t).unwrap().has_ref_def);
     });
 }
+
+#[test]
+fn deeply_nested_containers_conservatively_bail_out() {
+    let at_cap = format!("{}x\narr[0]: v", "1. ".repeat(super::MAX_CONTAINER_DEPTH));
+    assert!(!contains_ref_def(at_cap.as_bytes()));
+
+    let over_cap_lists = format!("{}x\narr[0]: v", "1. ".repeat(super::MAX_CONTAINER_DEPTH + 1));
+    assert!(contains_ref_def(over_cap_lists.as_bytes()));
+
+    let deep_lists = format!("{}x\n{}y\narr[0]: v", "1. ".repeat(512), " ".repeat(1536));
+    assert!(contains_ref_def(deep_lists.as_bytes()));
+
+    let over_cap_quotes = format!("{}x\narr[0]: v", "> ".repeat(super::MAX_CONTAINER_DEPTH + 1));
+    assert!(contains_ref_def(over_cap_quotes.as_bytes()));
+
+    let deep_no_marker = format!("{}x\n", "1. ".repeat(512));
+    assert!(!contains_ref_def(deep_no_marker.as_bytes()));
+}
