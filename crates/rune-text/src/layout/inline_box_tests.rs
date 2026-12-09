@@ -351,3 +351,58 @@ fn measure_inline_matches_layout_to_the_bit() {
         assert_eq!(measured.1.to_bits(), h.to_bits(), "height parity at max_w={max_w:?}");
     }
 }
+
+#[test]
+fn replaced_zero_advance_inline_box_included_in_selection_range_boxes_only() {
+    let mut ts = TextSystem::default();
+    let style = TextStyle::new(14.0, 400.0);
+    let slot = InlineBox::new(54.0, 18.0).align(InlineAlign::TextCenter);
+
+    // Standalone U+2060 and LRI/PDI-isolated U+2060 (matching shortcut-only Markdown spans).
+    for (label, body, at) in [
+        ("bare", "\u{2060}", 0usize),
+        ("isolated", "\u{2066}\u{2060}\u{2069}", "\u{2066}".len()),
+    ] {
+        let ph_end = at + "\u{2060}".len();
+        let l = lay(&mut ts, body, &[InlineBoxRun { at: at as u32, slot, child: 0 }], style, 1.0, None, RichLayoutOptions::default());
+        let placed = positioned_boxes(&l);
+        let b = &placed[0].1;
+
+        let sel = range_boxes(&l, at, ph_end, true);
+        assert_eq!(sel.len(), 1, "{label}: selection must cover replaced inline box: {sel:?}");
+        assert!((sel[0].0.x0 - f64::from(b.x)).abs() < 0.5 && (sel[0].0.x1 - f64::from(b.x + b.width)).abs() < 0.5, "{label}: {sel:?} vs {b:?}");
+        assert!(sel[0].0.y0 <= f64::from(b.y) + 0.5 && sel[0].0.y1 >= f64::from(b.y + b.height) - 0.5, "{label}: {sel:?} vs {b:?}");
+
+        let partial = range_boxes(&l, at + 1, ph_end, true);
+        assert_eq!(partial.len(), 1, "{label}: partial byte overlap must include replaced inline box");
+
+        assert!(range_boxes(&l, at, ph_end, false).is_empty(), "{label}: pill_boxes=false must exclude INLINE_BOX so decorations don't double-strike");
+        assert!(range_boxes(&l, 0, body.len(), false).is_empty(), "{label}: full pill_boxes=false must stay empty");
+    }
+
+    // Embedded in surrounding text: selection spans the keycap while pill_boxes=false skips it.
+    let body = "Press \u{2066}\u{2060}\u{2069} now";
+    let at = "Press \u{2066}".len();
+    let ph_end = at + "\u{2060}".len();
+    let l = lay(&mut ts, body, &[InlineBoxRun { at: at as u32, slot, child: 0 }], style, 1.0, None, RichLayoutOptions::default());
+    let placed = positioned_boxes(&l);
+    let b = &placed[0].1;
+
+    let chip_only = range_boxes(&l, at, ph_end, true);
+    assert_eq!(chip_only.len(), 1);
+    assert!((chip_only[0].0.x1 - chip_only[0].0.x0 - f64::from(b.width)).abs() < 0.5);
+    assert!(range_boxes(&l, at, ph_end, false).is_empty());
+
+    let before = range_boxes(&l, 0, at, true);
+    assert!(before.iter().all(|(r, _)| r.x1 <= f64::from(b.x) + 0.5), "before range must not include box: {before:?}");
+    let after = range_boxes(&l, ph_end, body.len(), true);
+    assert!(after.iter().all(|(r, _)| r.x0 >= f64::from(b.x + b.width) - 0.5), "after range must not include box: {after:?}");
+
+    let all_sel = range_boxes(&l, 0, body.len(), true);
+    assert_eq!(all_sel.len(), 1, "full selection merges seamlessly across replaced inline box: {all_sel:?}");
+    assert!(all_sel[0].0.x0 <= f64::from(b.x) && all_sel[0].0.x1 >= f64::from(b.x + b.width));
+
+    let all_deco = range_boxes(&l, 0, body.len(), false);
+    assert_eq!(all_deco.len(), 2, "pill_boxes=false splits around replaced inline box: {all_deco:?}");
+    assert!(all_deco[0].0.x1 <= f64::from(b.x) + 0.5 && all_deco[1].0.x0 >= f64::from(b.x + b.width) - 0.5);
+}

@@ -653,7 +653,7 @@ impl Renderer<'_> {
 
             let matched_hl = pick_highlight(highlights, &hit.code_range);
             let (fill, ink, hl_ring) = match matched_hl {
-                Some(th) => (th.bg, th.fg.unwrap_or(self.s.text), th.ring),
+                Some(th) => (th.bg, th.fg.unwrap_or(base_ink), th.ring),
                 None => (base_fill, base_ink, None),
             };
             let struck = resolved

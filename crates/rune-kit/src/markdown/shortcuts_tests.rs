@@ -312,20 +312,36 @@ fn partial_drag_selection_at_inline_box_boundary_preserves_shortcut_text() {
 }
 
 #[test]
-fn standalone_shortcut_paragraph_copies_authored_text() {
-    let mut rt = Runtime::new(
-        "`⌥⌘K`",
-        |src: &&str, _| {
-            let style = MarkdownStyle::neutral(true);
-            col().w(320.0).child(Markdown::new(*src).selectable(true).render(&style).key("md"))
-        },
-        (320.0, 120.0),
-        Env::new(true, 2.0),
-    );
-    rt.frame(0.0);
-    rt.update(|_, tx| tx.select_all_text("md"));
-    rt.frame(1.0 / 60.0);
-    assert_eq!(rt.selected_text().as_deref(), Some("⌥⌘K"));
+fn standalone_shortcut_paragraph_copies_authored_text_and_has_selection_geometry() {
+    struct SelState {
+        src: &'static str,
+        rects: std::rc::Rc<std::cell::RefCell<Vec<[f32; 4]>>>,
+    }
+    for (src, want) in [("`⌥⌘K`", "⌥⌘K"), ("`Ctrl+Shift+P`", "Ctrl+Shift+P")] {
+        let seen = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+        let mut rt = Runtime::new(
+            SelState { src, rects: seen.clone() },
+            |s: &SelState, cx: &mut Cx<SelState>| {
+                *s.rects.borrow_mut() = cx.selection_rects();
+                let style = MarkdownStyle::neutral(true);
+                col().w(320.0).child(Markdown::new(s.src).selectable(true).render(&style).key("md"))
+            },
+            (320.0, 120.0),
+            Env::new(true, 2.0),
+        );
+        rt.frame(0.0);
+        let chip = rt.elements().into_iter().find(|e| e.key.as_deref() == Some("sc0")).expect("sc0").rect;
+        rt.update(|_, tx| tx.select_all_text("md"));
+        rt.frame(1.0 / 60.0);
+        rt.frame(2.0 / 60.0);
+        assert_eq!(rt.selected_text().as_deref(), Some(want));
+        let rects = seen.borrow().clone();
+        assert!(!rects.is_empty(), "{src}: selection_rects must be non-empty for shortcut-only selection");
+        assert!(
+            rects.iter().any(|r| r[2] >= chip[2] - 1.0 && r[3] >= chip[3] - 1.0),
+            "{src}: selection_rects {rects:?} should cover keycap chip {chip:?}",
+        );
+    }
 }
 
 #[test]
@@ -469,4 +485,71 @@ fn shortcuts_preserve_strikethrough_and_respect_caller_color() {
     assert_eq!(th_cap.text_color, Some(TH_INK), "table header keycap must inherit table_header_text");
     let struck_k = els.iter().find(|e| e.text.as_deref() == Some("S")).expect("struck S cap");
     assert!(struck_k.path.contains("/sc0/k1"));
+}
+
+#[test]
+fn translucent_highlight_without_fg_preserves_base_ink() {
+    const HEADING_INK: Color = Color { r: 0.1, g: 0.7, b: 0.3, a: 1.0 };
+    const TH_INK: Color = Color { r: 0.8, g: 0.2, b: 0.5, a: 1.0 };
+    const QUOTE_INK: Color = Color { r: 0.2, g: 0.5, b: 0.9, a: 1.0 };
+    const CODE_INK: Color = Color { r: 0.9, g: 0.6, b: 0.1, a: 1.0 };
+    const OVERRIDE_FG: Color = Color { r: 0.05, g: 0.05, b: 0.05, a: 1.0 };
+    const HL_BG: Color = Color { r: 1.0, g: 0.9, b: 0.2, a: 0.35 };
+
+    let src = "# Use `⌘K`\n\n> Press `⌘B`\n\n| `Esc` |\n|---|\n| ok |";
+    let mut rt = Runtime::new(
+        src,
+        |s: &&str, _| {
+            let mut items = Vec::new();
+            for needle in ["⌘K", "⌘B", "Esc"] {
+                items.extend(find(s, needle, Case::Sensitive).into_iter().map(|r| (r, Highlight::new().bg(HL_BG))));
+            }
+            let style = MarkdownStyle::neutral(true)
+                .heading_color(HEADING_INK)
+                .table_header_text(TH_INK)
+                .quote(QUOTE_INK, 2.0, 12.0, QUOTE_INK);
+            col().w(400.0).child(Markdown::new(*s).highlights(items).render(&style).key("md"))
+        },
+        (400.0, 260.0),
+        Env::new(true, 2.0),
+    );
+    rt.frame(0.0);
+    let els = rt.elements();
+    assert_eq!(els.iter().find(|e| e.text.as_deref() == Some("K")).unwrap().text_color, Some(HEADING_INK));
+    assert_eq!(els.iter().find(|e| e.text.as_deref() == Some("B")).unwrap().text_color, Some(QUOTE_INK));
+    assert_eq!(els.iter().find(|e| e.text.as_deref() == Some("ESC")).unwrap().text_color, Some(TH_INK));
+
+    let mut rt_code = Runtime::new(
+        src,
+        |s: &&str, _| {
+            let items: Vec<_> = find(s, "⌘K", Case::Sensitive)
+                .into_iter()
+                .map(|r| (r, Highlight::new().bg(HL_BG)))
+                .collect();
+            let style = MarkdownStyle::neutral(true)
+                .heading_color(HEADING_INK)
+                .inline_code_text(CODE_INK);
+            col().w(400.0).child(Markdown::new(*s).highlights(items).render(&style).key("md"))
+        },
+        (400.0, 120.0),
+        Env::new(true, 2.0),
+    );
+    rt_code.frame(0.0);
+    assert_eq!(rt_code.elements().iter().find(|e| e.text.as_deref() == Some("K")).unwrap().text_color, Some(CODE_INK));
+
+    let mut rt_fg = Runtime::new(
+        "# Use `⌘K`",
+        |s: &&str, _| {
+            let items: Vec<_> = find(s, "⌘K", Case::Sensitive)
+                .into_iter()
+                .map(|r| (r, Highlight::new().bg(HL_BG).fg(OVERRIDE_FG)))
+                .collect();
+            let style = MarkdownStyle::neutral(true).heading_color(HEADING_INK);
+            col().w(400.0).child(Markdown::new(*s).highlights(items).render(&style).key("md"))
+        },
+        (400.0, 120.0),
+        Env::new(true, 2.0),
+    );
+    rt_fg.frame(0.0);
+    assert_eq!(rt_fg.elements().iter().find(|e| e.text.as_deref() == Some("K")).unwrap().text_color, Some(OVERRIDE_FG));
 }

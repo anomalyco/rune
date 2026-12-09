@@ -361,11 +361,7 @@ pub(crate) fn cursor_from_point_in_lines(
             if b.id & INLINE_BOX != 0 {
                 // An inline box replacing an authored run via a zero-advance placeholder cluster
                 // (e.g. U+2060) splits hit-testing at its midpoint so partial drags include it.
-                if let Some(cl) = parley::Cluster::from_byte_index(layout, ib.index)
-                    && cl.advance() == 0.0
-                    && cl.text_range().start == ib.index
-                    && cl.text_range().end > ib.index
-                {
+                if let Some(cl) = replaced_inline_cluster(layout, ib.index) {
                     let trailing = if cl.is_rtl() { x < b.x + b.width * 0.5 } else { x > b.x + b.width * 0.5 };
                     if trailing {
                         return Cursor::from_byte_index(layout, cl.text_range().end, Affinity::Upstream);
@@ -601,11 +597,20 @@ pub(crate) fn for_each_pill_box_with_lookup(layout: &Layout<Ink>, line: &parley:
     }
 }
 
+/// Returns the zero-advance placeholder cluster (e.g. `U+2060`) anchored at `index` when an
+/// `INLINE_BOX` replaces an authored text run.
+#[inline]
+fn replaced_inline_cluster<'a>(layout: &'a Layout<Ink>, index: usize) -> Option<parley::Cluster<'a, Ink>> {
+    let cl = parley::Cluster::from_byte_index(layout, index)?;
+    (cl.advance() == 0.0 && cl.text_range().start == index && cl.text_range().end > index).then_some(cl)
+}
+
 /// Line boxes (`(BoundingBox, line_idx)`) covering bytes `a..b` of `layout`. When `pill_boxes`
-/// is true, a selected pill's leading and trailing chip boxes are included in the highlight;
-/// when false (highlights, underlines, strikethroughs, link hit boxes), regular chip/icon boxes
-/// are excluded while replaced inline-image boxes (`InlineImage`) are included with their own
-/// vertical extent so highlights and links cover the image instead of leaving a gap.
+/// is true, a selected pill's leading and trailing chip boxes and replaced zero-advance
+/// `INLINE_BOX` items are included in the highlight; when false (highlights, underlines,
+/// strikethroughs, link hit boxes), regular chip/icon and `INLINE_BOX` items are excluded while
+/// replaced inline-image boxes (`InlineImage`) are included with their own vertical extent so
+/// highlights and links cover the image instead of leaving a gap.
 #[doc(hidden)]
 pub fn range_boxes(
     layout: &Layout<Ink>,
@@ -617,7 +622,7 @@ pub fn range_boxes(
     let n = layout.len();
     if a >= b || n == 0 { return Vec::new(); }
     let (range, plain, justified) = (a..b, layout.inline_boxes().next().is_none(), layout.alignment() == Some(Alignment::Justify));
-    let (mut pill_lookup, mut rects) = (None, Vec::new());
+    let (mut pill_lookup, mut inline_lookup, mut rects) = (None, None, Vec::new());
 
     // Binary-search the first line with `line.text_range().end > a` (probing past `usize::MAX..0` inline-only lines).
     let (mut lo, mut hi) = (0usize, n);
@@ -700,6 +705,27 @@ pub fn range_boxes(
                     intervals.push((ib.x as f64, (ib.x + ib.width) as f64, line_min, line_max));
                 }
             });
+            if pill_boxes {
+                for item in line.items() {
+                    if let PositionedLayoutItem::InlineBox(ib) = item && ib.id & INLINE_BOX != 0 && ib.width > 0.0 {
+                        let map = inline_lookup.get_or_insert_with(|| {
+                            layout.inline_boxes().filter(|b| b.id & INLINE_BOX != 0).map(|b| (b.id, b.index)).collect::<FxHashMap<_, _>>()
+                        });
+                        if let Some(&index) = map.get(&ib.id)
+                            && let Some(cl) = replaced_inline_cluster(layout, index)
+                            && index < b
+                            && a < cl.text_range().end
+                        {
+                            intervals.push((
+                                ib.x as f64,
+                                (ib.x + ib.width) as f64,
+                                line_min.min(ib.y as f64),
+                                line_max.max((ib.y + ib.height) as f64),
+                            ));
+                        }
+                    }
+                }
+            }
         }
         if newline_ws > 0.0 {
             intervals.push(if newline_rtl {
