@@ -1,20 +1,24 @@
-//! Folds the scene taken at several widths into one HTML body and one stylesheet: the first
-//! width's tree, with each element's CSS for the narrowest width as its base and `@media
-//! (min-width)` overrides where a wider one differs. Identical rules share a class.
+//! Folds the scene taken at several widths into one HTML body and one stylesheet: merges the
+//! trees captured across widths into a single ordered tree, hides elements absent at a given
+//! breakpoint with `display:none`, and emits `@media (min-width)` overrides where a wider
+//! breakpoint differs. Identical rules share a class.
 
-use std::collections::{BTreeMap, HashMap};
+use std::borrow::Cow;
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt::Write;
 
 use super::ExportNode;
 
 /// The rule every exported element starts from: a Rune element is a flex row, positioned, with
 /// its border inside its size. A text element (class `t`) holds inline runs (including styled
-/// spans nested inside inline links) instead.
-pub(crate) const BASE_CSS: &str = "[data-rune-static],[data-rune-static] *{box-sizing:border-box;display:flex;position:relative;margin:0;padding:0;min-width:0;border:0 solid transparent}[data-rune-static] a{color:inherit;text-decoration:none}[data-rune-static] .t *{display:inline;position:static}[data-rune-static] img{display:block}:where([data-rune-static]) img{height:auto}[data-rune-static] svg{display:block;position:absolute;inset:0}";
+/// spans nested inside inline links) instead. `img` uses `:where(img)` so its default
+/// `display:block` keeps `(0,1,0)` specificity and yields to generated `.a0{display:none}` rules.
+pub(crate) const BASE_CSS: &str = "[data-rune-static],[data-rune-static] *{box-sizing:border-box;display:flex;position:relative;margin:0;padding:0;min-width:0;border:0 solid transparent}[data-rune-static] a{color:inherit;text-decoration:none}[data-rune-static] .t *{display:inline;position:static}[data-rune-static] :where(img){display:block}:where([data-rune-static]) img{height:auto}[data-rune-static] svg{display:block;position:absolute;inset:0}";
 
 /// The value a property takes where a width sets nothing, matching `BASE_CSS`.
-fn initial(prop: &str) -> &'static str {
+fn initial(tag: &'static str, prop: &str) -> &'static str {
     match prop {
+        "display" if tag == "img" => "block",
         "display" => "flex",
         "position" => "relative",
         "min-width" => "0",
@@ -45,78 +49,410 @@ fn class_name(range: usize, rule: usize) -> String {
     }
 }
 
-/// `widths`: the scene at each `(min-width, nodes)`, narrowest first. Returns the body (the
-/// first width's tree) and the stylesheet.
-pub(crate) fn page(widths: &[(f32, Vec<ExportNode>)]) -> (String, String) {
-    let Some((_, primary)) = widths.first() else { return (String::new(), String::new()) };
-    let by_path: Vec<HashMap<&str, &ExportNode>> =
-        widths.iter().map(|(_, nodes)| nodes.iter().map(|n| (n.path.as_str(), n)).collect()).collect();
-    // Per range: declaration text to class name.
-    let mut classes: Vec<BTreeMap<String, String>> = vec![BTreeMap::new(); widths.len()];
-    let mut node_classes: Vec<Vec<String>> = Vec::with_capacity(primary.len());
-    for node in primary {
-        let found: Vec<Option<&ExportNode>> = by_path.iter().map(|m| m.get(node.path.as_str()).copied()).collect();
-        let mut props: Vec<&'static str> = Vec::new();
-        for n in found.iter().flatten() {
-            for (p, _) in &n.decls {
-                if !props.contains(p) { props.push(p); }
+struct SourceNode<'a> {
+    node: &'a ExportNode,
+    children: Vec<SourceNode<'a>>,
+}
+
+struct MergedNode<'a> {
+    /// Representative node from the narrowest width where this merged element appears.
+    rep: &'a ExportNode,
+    /// Presence at each requested width index `0..widths.len()`.
+    found: Vec<Option<&'a ExportNode>>,
+    /// Merged child elements in document order.
+    children: Vec<MergedNode<'a>>,
+}
+
+struct FlatNode<'a> {
+    depth: usize,
+    rep: &'a ExportNode,
+    found: Vec<Option<&'a ExportNode>>,
+}
+
+fn next_attr(s: &str) -> Option<(&str, &str, &str)> {
+    let eq = s.find("=\"")?;
+    let name = &s[..eq];
+    if name.is_empty() || name.bytes().any(|b| b.is_ascii_whitespace()) {
+        return None;
+    }
+    let val_start = eq + 2;
+    let val_end = val_start + s[val_start..].find('"')?;
+    Some((name, &s[val_start..val_end], &s[val_end + 1..]))
+}
+
+fn find_attr<'a>(attrs: &'a str, target: &str) -> Option<&'a str> {
+    let mut s = attrs;
+    while !s.is_empty() {
+        let trimmed = s.trim_start_matches(' ');
+        if trimmed.is_empty() {
+            break;
+        }
+        let (name, val, after) = next_attr(trimmed)?;
+        if name == target {
+            return Some(val);
+        }
+        s = after;
+    }
+    None
+}
+
+fn strip_attr(attrs: &str, target: &str) -> Option<String> {
+    let mut cur = 0;
+    while cur < attrs.len() {
+        let trimmed = attrs[cur..].trim_start_matches(' ');
+        if trimmed.is_empty() {
+            break;
+        }
+        let (name, _, after) = next_attr(trimmed)?;
+        let attr_end = attrs.len() - after.len();
+        if name == target {
+            let mut out = String::with_capacity(attrs.len() - (attr_end - cur));
+            out.push_str(&attrs[..cur]);
+            out.push_str(&attrs[attr_end..]);
+            return Some(out);
+        }
+        cur = attr_end;
+    }
+    None
+}
+
+fn parse_img_identity_attrs(mut s: &str) -> Option<Vec<(&str, &str)>> {
+    let mut out = Vec::new();
+    while !s.is_empty() {
+        let trimmed = s.trim_start_matches(' ');
+        if trimmed.is_empty() {
+            break;
+        }
+        let (name, val, after) = next_attr(trimmed)?;
+        if !matches!(name, "width" | "height" | "loading") {
+            out.push((name, val));
+        }
+        s = after;
+    }
+    Some(out)
+}
+
+/// Whether two attribute strings can share a single DOM element across breakpoints.
+///
+/// For `<img>`, laid-out `width`, `height`, and fold-dependent `loading` may vary across widths
+/// while CSS and `srcset`/`sizes` describe the same image element.
+fn attrs_compatible(tag: &'static str, a: &str, b: &str) -> bool {
+    if a == b {
+        return true;
+    }
+    if tag == "img"
+        && let (Some(pa), Some(pb)) = (parse_img_identity_attrs(a), parse_img_identity_attrs(b))
+    {
+        return pa == pb;
+    }
+    false
+}
+
+fn nodes_compatible(a: &ExportNode, b: &ExportNode) -> bool {
+    a.path == b.path
+        && a.tag == b.tag
+        && a.text == b.text
+        && a.inner == b.inner
+        && attrs_compatible(a.tag, &a.attrs, &b.attrs)
+}
+
+fn push_source<'a>(roots: &mut Vec<SourceNode<'a>>, stack: &mut [SourceNode<'a>], item: SourceNode<'a>) {
+    if let Some(parent) = stack.last_mut() {
+        parent.children.push(item);
+    } else {
+        roots.push(item);
+    }
+}
+
+fn parse_forest(nodes: &[ExportNode]) -> Vec<SourceNode<'_>> {
+    let mut roots: Vec<SourceNode<'_>> = Vec::new();
+    let mut stack: Vec<SourceNode<'_>> = Vec::new();
+    for node in nodes {
+        while stack.len() > node.depth
+            && let Some(done) = stack.pop()
+        {
+            push_source(&mut roots, &mut stack, done);
+        }
+        let item = SourceNode { node, children: Vec::new() };
+        if node.tag == "img" {
+            push_source(&mut roots, &mut stack, item);
+        } else {
+            stack.push(item);
+        }
+    }
+    while let Some(done) = stack.pop() {
+        push_source(&mut roots, &mut stack, done);
+    }
+    roots
+}
+
+fn new_merged<'a>(src: SourceNode<'a>, k: usize, width_count: usize) -> MergedNode<'a> {
+    let mut found = vec![None; width_count];
+    found[k] = Some(src.node);
+    let children = src.children.into_iter().map(|c| new_merged(c, k, width_count)).collect();
+    MergedNode { rep: src.node, found, children }
+}
+
+/// Computes the longest monotone matching of compatible siblings between `merged` and `incoming`
+/// (Hunt-Szymanski LIS), preserving exact relative DOM and reading order at every breakpoint.
+fn lcs_matches<'a>(
+    merged: &[MergedNode<'a>],
+    incoming: &[SourceNode<'a>],
+    k: usize,
+) -> Vec<(usize, usize)> {
+    if merged.is_empty() || incoming.is_empty() {
+        return Vec::new();
+    }
+    // Store indices in descending order so one incoming node can never chain onto itself in `tails`.
+    let mut by_path: HashMap<&'a str, Vec<usize>> = HashMap::with_capacity(merged.len());
+    for (i, m) in merged.iter().enumerate().rev() {
+        if m.found[k].is_none() {
+            by_path.entry(m.rep.path.as_str()).or_default().push(i);
+        }
+    }
+
+    let mut tails: Vec<usize> = Vec::new();
+    let mut tail_links: Vec<usize> = Vec::new();
+    let mut links: Vec<(usize, usize, Option<usize>)> = Vec::new();
+
+    for (j, inc) in incoming.iter().enumerate() {
+        let Some(indices) = by_path.get(inc.node.path.as_str()) else {
+            continue;
+        };
+        for &i in indices {
+            if !nodes_compatible(merged[i].rep, inc.node) {
+                continue;
+            }
+            let pos = tails.partition_point(|&t| t < i);
+            let prev = pos.checked_sub(1).map(|p| tail_links[p]);
+            let link_idx = links.len();
+            links.push((i, j, prev));
+            if pos == tails.len() {
+                tails.push(i);
+                tail_links.push(link_idx);
+            } else {
+                tails[pos] = i;
+                tail_links[pos] = link_idx;
             }
         }
-        if found.iter().any(Option::is_none) && !props.contains(&"display") { props.push("display"); }
+    }
+
+    let mut result = Vec::with_capacity(tails.len());
+    let mut cur = tail_links.last().copied();
+    while let Some(idx) = cur {
+        let (i, j, prev) = links[idx];
+        result.push((i, j));
+        cur = prev;
+    }
+    result.reverse();
+    result
+}
+
+fn merge_children<'a>(
+    merged: &mut Vec<MergedNode<'a>>,
+    incoming: Vec<SourceNode<'a>>,
+    k: usize,
+    width_count: usize,
+) {
+    let matches = lcs_matches(merged, &incoming, k);
+    let old = std::mem::take(merged);
+    let mut out = Vec::with_capacity((old.len() + incoming.len()).saturating_sub(matches.len()));
+    let mut old_iter = old.into_iter().enumerate().peekable();
+    let mut inc_iter = incoming.into_iter().enumerate().peekable();
+
+    for (mi, ij) in matches {
+        while let Some((_, node)) = old_iter.next_if(|item| item.0 < mi) {
+            out.push(node);
+        }
+        while let Some((_, src)) = inc_iter.next_if(|item| item.0 < ij) {
+            out.push(new_merged(src, k, width_count));
+        }
+        if let (Some((_, mut target)), Some((_, src))) = (old_iter.next(), inc_iter.next()) {
+            target.found[k] = Some(src.node);
+            merge_children(&mut target.children, src.children, k, width_count);
+            out.push(target);
+        }
+    }
+    for (_, node) in old_iter {
+        out.push(node);
+    }
+    for (_, src) in inc_iter {
+        out.push(new_merged(src, k, width_count));
+    }
+    *merged = out;
+}
+
+fn flatten_merged<'a>(roots: Vec<MergedNode<'a>>) -> Vec<FlatNode<'a>> {
+    let mut out = Vec::new();
+    let mut stack: Vec<(usize, MergedNode<'a>)> = roots.into_iter().rev().map(|n| (0, n)).collect();
+    while let Some((depth, node)) = stack.pop() {
+        let children = node.children;
+        out.push(FlatNode { depth, rep: node.rep, found: node.found });
+        for child in children.into_iter().rev() {
+            stack.push((depth + 1, child));
+        }
+    }
+    out
+}
+
+fn emit_attrs<'a>(node: &FlatNode<'a>, seen_ids: Option<&mut HashSet<String>>) -> Cow<'a, str> {
+    let mut attrs = Cow::Borrowed(node.rep.attrs.as_str());
+    if let Some(seen) = seen_ids {
+        let dup_id = find_attr(&attrs, "id").is_some_and(|id| !seen.insert(id.to_owned()));
+        if dup_id
+            && let Some(stripped) = strip_attr(&attrs, "id")
+        {
+            attrs = Cow::Owned(stripped);
+        }
+    }
+    if node.rep.tag == "img"
+        && find_attr(&attrs, "loading") == Some("lazy")
+        && node.found.iter().flatten().any(|n| find_attr(&n.attrs, "loading") != Some("lazy"))
+        && let Some(stripped) = strip_attr(&attrs, "loading")
+    {
+        attrs = Cow::Owned(stripped);
+    }
+    attrs
+}
+
+/// `widths`: the scene at each `(min-width, nodes)`, narrowest first. Returns the merged body
+/// across all requested widths and the stylesheet.
+pub(crate) fn page(widths: &[(f32, Vec<ExportNode>)]) -> (String, String) {
+    let (body, css, _) = page_with_count(widths);
+    (body, css)
+}
+
+/// Same as [`page`], plus the total number of elements emitted in the merged HTML body.
+pub(crate) fn page_with_count(widths: &[(f32, Vec<ExportNode>)]) -> (String, String, usize) {
+    if widths.is_empty() {
+        return (String::new(), String::new(), 0);
+    }
+    let width_count = widths.len();
+    let mut roots: Vec<MergedNode<'_>> = Vec::new();
+    for (k, (_, nodes)) in widths.iter().enumerate() {
+        let forest = parse_forest(nodes);
+        if k == 0 {
+            roots = forest.into_iter().map(|n| new_merged(n, 0, width_count)).collect();
+        } else {
+            merge_children(&mut roots, forest, k, width_count);
+        }
+    }
+    let flat = flatten_merged(roots);
+    let count = flat.len();
+
+    // Per range: declaration text to class name.
+    let mut classes: Vec<BTreeMap<String, String>> = vec![BTreeMap::new(); width_count];
+    let mut node_classes: Vec<Vec<String>> = Vec::with_capacity(count);
+    for node in &flat {
+        let mut props: Vec<&'static str> = Vec::new();
+        for n in node.found.iter().flatten() {
+            for (p, _) in &n.decls {
+                if !props.contains(p) {
+                    props.push(*p);
+                }
+            }
+        }
+        if node.found.iter().any(Option::is_none) && !props.contains(&"display") {
+            props.push("display");
+        }
         let mut mine = Vec::new();
         let mut last: Option<String> = None;
-        for (k, n) in found.iter().enumerate() {
+        for (k, n) in node.found.iter().enumerate() {
             let text = match n {
                 None => "display:none".to_owned(),
-                Some(n) => props.iter().map(|p| {
-                    let v = n.decls.iter().rev().find(|(q, _)| q == p).map_or(initial(p), |(_, v)| v.as_str());
-                    format!("{p}:{v}")
-                }).collect::<Vec<_>>().join(";"),
+                Some(n) => props
+                    .iter()
+                    .map(|p| {
+                        let v = n
+                            .decls
+                            .iter()
+                            .rev()
+                            .find(|(q, _)| q == p)
+                            .map_or(initial(node.rep.tag, p), |(_, v)| v.as_str());
+                        format!("{p}:{v}")
+                    })
+                    .collect::<Vec<_>>()
+                    .join(";"),
             };
             // Only the base width writes a rule that sets nothing.
             if last.as_deref() != Some(&text) && !(k == 0 && text.is_empty()) {
                 let next = classes[k].len();
-                let name = classes[k].entry(text.clone()).or_insert_with(|| class_name(k, next)).clone();
+                let name = classes[k]
+                    .entry(text.clone())
+                    .or_insert_with(|| class_name(k, next))
+                    .clone();
                 mine.push(name);
             }
             last = Some(text);
         }
         node_classes.push(mine);
     }
+
     let mut css = String::from(BASE_CSS);
     for (k, rules) in classes.iter().enumerate() {
         let mut block = String::new();
         let mut sorted: Vec<(&String, &String)> = rules.iter().collect();
         sorted.sort_by(|a, b| a.1.len().cmp(&b.1.len()).then(a.1.cmp(b.1)));
-        for (decls, name) in sorted { write!(block, ".{name}{{{decls}}}").ok(); }
-        if k == 0 { css.push_str(&block); } else if !block.is_empty() {
+        for (decls, name) in sorted {
+            write!(block, ".{name}{{{decls}}}").ok();
+        }
+        if k == 0 {
+            css.push_str(&block);
+        } else if !block.is_empty() {
             write!(css, "@media (min-width:{}px){{{block}}}", widths[k].0).ok();
         }
     }
+
     let mut body = String::new();
     let mut open: Vec<&'static str> = Vec::new();
-    for (node, cls) in primary.iter().zip(&node_classes) {
-        while open.len() > node.depth { write!(body, "</{}>", open.pop().unwrap()).ok(); }
-        let names: Vec<&str> = node.text.then_some("t").into_iter().chain(cls.iter().map(String::as_str)).collect();
-        let class = if names.is_empty() { String::new() } else { format!(" class=\"{}\"", names.join(" ")) };
+    let mut seen_ids: Option<HashSet<String>> = (width_count > 1).then(HashSet::new);
+    for (node, cls) in flat.iter().zip(&node_classes) {
+        while open.len() > node.depth
+            && let Some(tag) = open.pop()
+        {
+            write!(body, "</{tag}>").ok();
+        }
+        let names: Vec<&str> = node
+            .rep
+            .text
+            .then_some("t")
+            .into_iter()
+            .chain(cls.iter().map(String::as_str))
+            .collect();
+        let class = if names.is_empty() {
+            String::new()
+        } else {
+            format!(" class=\"{}\"", names.join(" "))
+        };
         let root = if node.depth == 0 { " data-rune-static" } else { "" };
-        let sizes = if node.attrs.contains(" srcset=") { sizes(node, widths, &by_path) } else { String::new() };
-        write!(body, "<{}{root}{class}{}{sizes}>", node.tag, node.attrs).ok();
-        if node.tag == "img" { continue; }
-        body.push_str(&node.inner);
-        open.push(node.tag);
+        let attrs = emit_attrs(node, seen_ids.as_mut());
+        let sizes = if find_attr(&attrs, "srcset").is_some() {
+            sizes(&node.found, widths)
+        } else {
+            String::new()
+        };
+        write!(body, "<{}{root}{class}{attrs}{sizes}>", node.rep.tag).ok();
+        if node.rep.tag == "img" {
+            continue;
+        }
+        body.push_str(&node.rep.inner);
+        open.push(node.rep.tag);
     }
-    while let Some(tag) = open.pop() { write!(body, "</{tag}>").ok(); }
-    (body, css)
+    while let Some(tag) = open.pop() {
+        write!(body, "</{tag}>").ok();
+    }
+    (body, css, count)
 }
 
 /// An image's `sizes`: the share of the viewport it took at each width, widest first, so the
 /// browser picks a `srcset` file for the width it shows at.
-fn sizes(node: &ExportNode, widths: &[(f32, Vec<ExportNode>)], by_path: &[HashMap<&str, &ExportNode>]) -> String {
-    let vw = |k: usize| by_path[k].get(node.path.as_str()).map(|n| (n.width / widths[k].0 * 100.0).ceil());
+fn sizes(found: &[Option<&ExportNode>], widths: &[(f32, Vec<ExportNode>)]) -> String {
+    let vw = |k: usize| found[k].map(|n| (n.width / widths[k].0 * 100.0).ceil());
     let mut parts: Vec<String> = Vec::new();
     for k in (1..widths.len()).rev() {
-        if let Some(v) = vw(k) { parts.push(format!("(min-width:{}px) {v}vw", widths[k].0)); }
+        if let Some(v) = vw(k) {
+            parts.push(format!("(min-width:{}px) {v}vw", widths[k].0));
+        }
     }
     parts.push(format!("{}vw", vw(0).unwrap_or(100.0)));
     format!(" sizes=\"{}\"", parts.join(","))
@@ -128,10 +464,12 @@ fn base36(mut n: usize) -> String {
     loop {
         out.push(digits[n % 36]);
         n /= 36;
-        if n == 0 { break; }
+        if n == 0 {
+            break;
+        }
     }
     out.reverse();
-    String::from_utf8(out).unwrap()
+    String::from_utf8(out).unwrap_or_default()
 }
 
 #[cfg(test)]

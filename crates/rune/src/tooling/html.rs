@@ -2,7 +2,7 @@
 //! first paint and for readers that never run its wasm.
 
 use super::*;
-use crate::runtime::web_export::{ExportNode, page};
+use crate::runtime::web_export::{ExportNode, page_with_count};
 
 /// How long the scene may animate before it is taken as it stands, in frames at 60 Hz.
 const SETTLE_FRAMES: usize = 240;
@@ -83,9 +83,9 @@ fn export_core(
         };
         taken.push((w, nodes));
     }
-    let (body, css) = page(&taken);
+    let (body, css, count) = page_with_count(&taken);
     std::fs::write(&plan.out, fill(&plan.template, &css, &body)).map_err(|e| format!("--html {}: {e}", plan.out.display()))?;
-    eprintln!("rune: wrote {} ({} elements, widths {:?})", plan.out.display(), taken[0].1.len(), plan.widths);
+    eprintln!("rune: wrote {} ({count} elements, widths {:?})", plan.out.display(), plan.widths);
     Ok(())
 }
 

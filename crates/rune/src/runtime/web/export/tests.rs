@@ -57,9 +57,11 @@ fn folds_widths_into_media_rules_and_hides_what_a_width_lacks() {
     let (body, css) = page(&[(400.0, narrow), (900.0, wide.clone())]);
     assert!(body.starts_with("<main data-rune-static"));
     assert!(css.starts_with(page::BASE_CSS));
-    let media = css.split_once("@media (min-width:900px){").expect("a wide block").1;
+    let (base, media) = css.split_once("@media (min-width:900px){").expect("a wide block");
     assert!(media.contains("flex-direction:row"), "{media}");
-    assert!(!body.contains("Wide only"), "the body is the narrowest tree: {body}");
+    assert!(body.contains("Wide only"), "wide-only element must be included in merged body: {body}");
+    assert!(base.contains("display:none"), "wide-only element must be hidden at base width: {base}");
+    assert!(media.contains("display:flex") && media.contains("display:block"), "wide-only branch must be shown at 900px: {media}");
     assert!(wide.iter().any(|n| n.inner == "Wide only"));
     assert!(css.contains(".t *{display:inline;position:static}"), "a text element's inline runs and nested spans stay inline: {css}");
     assert!(body.contains("<p class=\"t"), "{body}");

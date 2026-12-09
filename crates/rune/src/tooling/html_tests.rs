@@ -317,3 +317,114 @@ fn html_exports_more_than_six_widths_sorted_and_deduplicated() {
 
     std::fs::remove_dir_all(&dir).unwrap();
 }
+
+#[test]
+fn html_exports_elements_only_present_at_wider_and_narrower_viewports() {
+    let dir = std::env::temp_dir().join(format!("rune-html-resp-struct-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let out = dir.join("responsive.html");
+
+    let spec = AppSpec::new("resp", (360.0, 240.0), || (), |_, cx| {
+        let wide = cx.window_size().0 >= 700.0;
+        crate::row()
+            .key("root")
+            .role("main")
+            .w_full()
+            .h_full()
+            .children(wide.then(|| {
+                crate::col()
+                    .key("sidebar")
+                    .role("complementary")
+                    .label("Sidebar")
+                    .w(240.0)
+                    .child(crate::text("Wide sidebar").key("sidebar-title"))
+                    .child(
+                        crate::row()
+                            .key("docs-link")
+                            .href("https://example.com/docs")
+                            .child(crate::text("Docs")),
+                    )
+            }))
+            .children((!wide).then(|| {
+                crate::row()
+                    .key("mobile-menu")
+                    .role("button")
+                    .label("Menu")
+                    .w(44.0)
+                    .child(crate::text("Compact menu"))
+            }))
+            .child(
+                crate::col()
+                    .key("content")
+                    .role("region")
+                    .label("Content")
+                    .grow(1.0)
+                    .child(crate::text("Shared body")),
+            )
+    });
+
+    crate::App::new(spec)
+        .args(["--html", out.to_str().unwrap(), "--html-widths", "360,1000"].map(String::from))
+        .try_run()
+        .unwrap();
+
+    let html = std::fs::read_to_string(&out).expect("--html must write output");
+    let after_static_style = html
+        .split_once("<style data-rune-static>")
+        .expect("static style block opens")
+        .1;
+    let (style_part, body) = after_static_style
+        .split_once("</style>")
+        .expect("static style block closes");
+    let (base_css, wide_css) = style_part
+        .split_once("@media (min-width:1000px){")
+        .expect("wide media query present");
+
+    assert!(body.contains("Shared body"), "shared element missing: {body}");
+    assert!(body.contains("Compact menu"), "narrow-only element missing: {body}");
+    assert!(body.contains("Wide sidebar"), "wide-only element missing: {body}");
+    assert!(body.contains("id=\"sidebar\""), "sidebar id missing: {body}");
+    assert!(body.contains("aria-label=\"Sidebar\""), "sidebar label missing: {body}");
+    assert!(body.contains("href=\"https://example.com/docs\""), "sidebar link missing: {body}");
+
+    let sidebar_pos = body.find("<aside ").expect("complementary sidebar tag");
+    let content_pos = body.find("id=\"content\"").expect("content landmark");
+    assert!(sidebar_pos < content_pos, "sidebar should precede content in DOM order: {body}");
+
+    fn class_of(body: &str, tag_start: usize) -> Vec<&str> {
+        let tag_end = tag_start + body[tag_start..].find('>').expect("closing >");
+        let tag = &body[tag_start..tag_end];
+        let cls_start = tag.find("class=\"").expect("class attr") + 7;
+        let cls_end = cls_start + tag[cls_start..].find('"').expect("closing quote");
+        tag[cls_start..cls_end].split(' ').collect()
+    }
+
+    let sidebar_classes = class_of(body, sidebar_pos);
+    let base_sidebar = sidebar_classes.iter().find(|c| c.starts_with('a')).expect("base class");
+    let wide_sidebar = sidebar_classes.iter().find(|c| c.starts_with('b')).expect("wide class");
+    assert!(
+        base_css.contains(&format!(".{base_sidebar}{{display:none}}")),
+        "sidebar must be hidden at base width: {base_css}",
+    );
+    let wide_rule_start = wide_css
+        .find(&format!(".{wide_sidebar}{{"))
+        .expect("wide sidebar rule");
+    let wide_rule_end = wide_rule_start + wide_css[wide_rule_start..].find('}').expect("rule end");
+    let wide_rule = &wide_css[wide_rule_start..wide_rule_end];
+    assert!(
+        wide_rule.contains("display:flex") && wide_rule.contains("width:240px"),
+        "sidebar must restore display:flex and width:240px at 1000px: {wide_rule}",
+    );
+
+    let menu_pos = body[..body.find("aria-label=\"Menu\"").expect("menu label")]
+        .rfind('<')
+        .expect("menu open tag");
+    let menu_classes = class_of(body, menu_pos);
+    let wide_menu = menu_classes.iter().find(|c| c.starts_with('b')).expect("wide menu class");
+    assert!(
+        wide_css.contains(&format!(".{wide_menu}{{display:none}}")),
+        "narrow-only menu must hide at 1000px: {wide_css}",
+    );
+
+    std::fs::remove_dir_all(&dir).unwrap();
+}

@@ -14,7 +14,7 @@ use crate::runtime::web_a11y::anchor_id;
 
 mod css;
 mod page;
-pub(crate) use page::page;
+pub(crate) use page::{page, page_with_count};
 
 /// One element of the exported tree, in document order.
 #[derive(Debug, Clone, PartialEq)]
