@@ -63,3 +63,199 @@ fn multi_window_html_exports_the_selected_window_and_reports_write_errors() {
 
     std::fs::remove_dir_all(&dir).unwrap();
 }
+
+struct DemoState {
+    label: &'static str,
+}
+
+#[derive(Default)]
+struct BadgeState {
+    label: &'static str,
+}
+
+#[allow(clippy::type_complexity)]
+static DEMO_SCENES: &[(&str, fn(&mut DemoState))] = &[
+    ("Scenes/Banner", |s| s.label = "banner base"),
+];
+
+fn playground_demo_app() -> crate::App<DemoState> {
+    let mut spec = AppSpec::new(
+        "demo",
+        (240.0, 120.0),
+        || DemoState { label: "default main view" },
+        |s, cx| {
+            let box_w = if cx.window_size().0 >= 640.0 { 200.0 } else { 100.0 };
+            crate::el()
+                .key("root")
+                .w_full()
+                .h_full()
+                .child(crate::el().key("box").w(box_w).h(20.0))
+                .child(crate::text(s.label).key("label"))
+        },
+    );
+    spec.scenes = DEMO_SCENES;
+
+    let badge = crate::Story::new("Cards/Badge", BadgeState::default, |p, _| {
+        crate::el().key("badge-root").w_full().h_full().child(crate::text(p.label).key("badge-label"))
+    })
+    .variant("Solid", |p| p.label = "badge solid")
+    .variant("Outline", |p| p.label = "badge outline");
+
+    let triggered = crate::Story::new("Cards/Trigger", || BadgeState { label: "before trigger" }, |p, _| {
+        crate::el().key("trig-root").w_full().h_full().child(crate::text(p.label).key("trig-label"))
+    })
+    .trigger('r', "Ready", |p, _| p.label = "triggered ready");
+
+    let sized = crate::Story::new("Layout/Box", || (), |_, cx| {
+        let (w, h) = cx.window_size();
+        crate::el()
+            .key("size-root")
+            .w_full()
+            .h_full()
+            .child(crate::text(format!("{}x{}", w.round() as i32, h.round() as i32)).key("size-label"))
+    })
+    .stage(crate::Stage::Fill);
+
+    let playground = crate::Playground::<DemoState>::new()
+        .enabled(true)
+        .bar(true)
+        .variant("Banner", "Compact", |s| s.label = "banner compact")
+        .variant("Banner", "Wide", |s| s.label = "banner wide")
+        .story(badge)
+        .story(triggered)
+        .story(sized)
+        .page("Pages/Live", |s, _| {
+            crate::el()
+                .key("page-root")
+                .w_full()
+                .h_full()
+                .child(crate::text(format!("live:{}", s.label)).key("page-label"))
+        });
+
+    crate::App::new(spec).playground(playground)
+}
+
+#[test]
+fn html_exports_selected_playground_story_and_variant_without_chrome() {
+    let dir = std::env::temp_dir().join(format!("rune-html-playground-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+
+    let export = |name: &str, extra: &[&str]| -> String {
+        let out = dir.join(name);
+        let mut argv = vec!["--html".to_owned(), out.to_str().unwrap().to_owned()];
+        argv.extend(extra.iter().map(|s| (*s).to_owned()));
+        playground_demo_app().args(argv).try_run().unwrap();
+        std::fs::read_to_string(&out).expect("--html must write output")
+    };
+
+    let plain = export("plain.html", &[]);
+    assert!(plain.contains("default main view"), "default window missing: {plain}");
+    assert!(!plain.contains("banner"), "unexpected scene content: {plain}");
+    assert!(!plain.contains("Playground"), "playground bar leaked into plain export: {plain}");
+
+    let scene_default = export("scene-default.html", &["--playground", "Scenes/Banner"]);
+    assert!(scene_default.contains("banner compact"), "first variant missing: {scene_default}");
+    assert!(!scene_default.contains("default main view"), "default window leaked: {scene_default}");
+    assert!(!scene_default.contains("banner wide"), "wrong variant leaked: {scene_default}");
+    assert!(!scene_default.contains("Badge"), "playground sidebar leaked: {scene_default}");
+    assert!(!scene_default.contains("Wide"), "playground side column leaked: {scene_default}");
+
+    let by_name = export("scene-wide.html", &["--playground", "Scenes/Banner", "--variant", "wide"]);
+    assert!(by_name.contains("banner wide"), "named variant missing: {by_name}");
+    assert!(!by_name.contains("banner compact"), "first variant leaked: {by_name}");
+
+    let by_index = export("scene-index.html", &["--playground", "banner", "--variant", "2"]);
+    assert!(by_index.contains("banner wide"), "indexed variant missing: {by_index}");
+
+    let own_story = export("badge-outline.html", &["--playground", "cards-badge", "--variant", "Outline"]);
+    assert!(own_story.contains("badge outline"), "own-state story variant missing: {own_story}");
+    assert!(!own_story.contains("badge solid"), "first story variant leaked: {own_story}");
+    assert!(!own_story.contains("default main view"), "default window leaked: {own_story}");
+
+    let bare = export("bare.html", &["--playground"]);
+    assert!(bare.contains("banner compact"), "bare --playground should open first story: {bare}");
+    assert!(!bare.contains("default main view"), "default window leaked: {bare}");
+
+    let triggered = export("trigger.html", &["--playground", "Cards/Trigger"]);
+    assert!(triggered.contains("triggered ready"), "immediate 'r' trigger should run before export: {triggered}");
+
+    let live_page = export("live-page.html", &["--scene", "Scenes/Banner", "--playground", "Pages/Live"]);
+    assert!(live_page.contains("live:banner base"), "live page should observe --scene state: {live_page}");
+
+    let responsive = export("responsive.html", &["--playground", "Scenes/Banner", "--html-widths", "320,640"]);
+    assert!(responsive.contains("width:100px"), "narrow stage width missing: {responsive}");
+    assert!(responsive.contains("@media (min-width:640px)"), "responsive media query missing: {responsive}");
+    assert!(responsive.contains("width:200px"), "wide stage width missing: {responsive}");
+
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn html_playground_uses_stage_dimensions_and_handles_narrow_sizes() {
+    let dir = std::env::temp_dir().join(format!("rune-html-playground-stage-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+
+    let stage_out = dir.join("stage.html");
+    playground_demo_app()
+        .args(["--html", stage_out.to_str().unwrap(), "--playground", "Layout/Box", "--stage", "420x310"].map(String::from))
+        .try_run()
+        .unwrap();
+    let stage_html = std::fs::read_to_string(&stage_out).unwrap();
+    assert!(stage_html.contains("420x310"), "expected 420x310 stage size: {stage_html}");
+
+    let narrow_out = dir.join("narrow.html");
+    playground_demo_app()
+        .args(["--html", narrow_out.to_str().unwrap(), "--playground", "Layout/Box", "--size", "120x90"].map(String::from))
+        .try_run()
+        .unwrap();
+    let narrow_html = std::fs::read_to_string(&narrow_out).unwrap();
+    assert!(narrow_html.contains("120x90"), "expected narrow 120x90 stage size without sidebar crush: {narrow_html}");
+
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn html_playground_rejects_unknown_targets_and_unavailable_playground() {
+    let dir = std::env::temp_dir().join(format!("rune-html-playground-err-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+
+    let bad_story = dir.join("bad-story.html");
+    let err = playground_demo_app()
+        .args(["--html", bad_story.to_str().unwrap(), "--playground", "Missing"].map(String::from))
+        .try_run()
+        .unwrap_err();
+    assert!(err.contains(r#"no story "Missing""#), "unexpected error: {err}");
+    assert!(!bad_story.exists(), "failed export must not create output file");
+
+    let bad_variant = dir.join("bad-variant.html");
+    let err = playground_demo_app()
+        .args(["--html", bad_variant.to_str().unwrap(), "--playground", "Scenes/Banner", "--variant", "Missing"].map(String::from))
+        .try_run()
+        .unwrap_err();
+    assert!(err.contains(r#"no variant "Missing""#), "unexpected error: {err}");
+    assert!(!bad_variant.exists(), "failed export must not create output file");
+
+    let bare_variant = dir.join("bare-variant.html");
+    let err = playground_demo_app()
+        .args(["--html", bare_variant.to_str().unwrap(), "--variant", "1"].map(String::from))
+        .try_run()
+        .unwrap_err();
+    assert!(err.contains("--variant needs --playground"), "unexpected error: {err}");
+    assert!(!bare_variant.exists(), "failed export must not create output file");
+
+    let plain_spec = || AppSpec::new("plain", (200.0, 100.0), || (), |_, _| crate::el());
+    for (name, app) in [
+        ("absent.html", crate::App::new(plain_spec())),
+        ("disabled.html", crate::App::new(plain_spec()).playground(crate::Playground::new().enabled(false))),
+    ] {
+        let out = dir.join(name);
+        let err = app
+            .args(["--html", out.to_str().unwrap(), "--playground", "Scenes/Banner"].map(String::from))
+            .try_run()
+            .unwrap_err();
+        assert!(err.contains("--playground requires an enabled App::playground"), "{name}: unexpected error: {err}");
+        assert!(!out.exists(), "{name}: failed export must not create output file");
+    }
+
+    std::fs::remove_dir_all(&dir).unwrap();
+}

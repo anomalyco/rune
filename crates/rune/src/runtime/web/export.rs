@@ -77,12 +77,24 @@ impl RuntimeCore {
 
     /// The visible scene as `ExportNode`s: what `--html` writes for one width.
     pub(crate) fn export_nodes(&self) -> Vec<ExportNode> {
+        self.export_subtree(0)
+    }
+
+    /// The staged playground story's subtree as `ExportNode`s (omitting playground chrome),
+    /// matching the root styling of [`Self::export_nodes`].
+    pub(crate) fn export_stage_nodes(&self) -> Vec<ExportNode> {
+        self.export_subtree(self.app_root())
+    }
+
+    fn export_subtree(&self, root: usize) -> Vec<ExportNode> {
         let mut out = Vec::new();
+        if root >= self.tree.nodes.len() { return out; }
+        let limit = if root == 0 { self.tree.nodes.len() } else { self.subtree_end(root) };
         // Ancestors' tags, to keep inline content inside links, headings and buttons.
         let mut stack: Vec<(usize, &'static str)> = Vec::new();
         let selects = self.page_text_selects();
-        let mut i = 0;
-        while i < self.tree.nodes.len() {
+        let mut i = root;
+        while i < limit {
             let n = &self.tree.nodes[i];
             let end = self.subtree_end(i);
             while stack.last().is_some_and(|&(e, _)| i >= e) { stack.pop(); }
@@ -91,11 +103,11 @@ impl RuntimeCore {
                 continue;
             }
             let inline = stack.iter().any(|&(_, t)| matches!(t, "a" | "h1" | "h2" | "h3" | "h4" | "h5" | "h6" | "span" | "p"));
-            let mut node = self.export_node(i, stack.len(), inline);
+            let mut node = self.export_node(i, stack.len(), inline, i == root);
             // A page's text selects as the live mirror's will, once the wasm takes over: not
             // inside a control, unless it's `El::selectable`.
             if let Some(&on) = selects.get(i) {
-                let parent = n.parent.is_none_or(|p| selects[p]);
+                let parent = i == root || n.parent.is_none_or(|p| selects[p]);
                 let explicit = n.text.as_deref().is_some_and(|t| t.selectable);
                 let value = match (on, parent, explicit) {
                     (false, true, false) => Some("none"),
@@ -116,7 +128,7 @@ impl RuntimeCore {
         out
     }
 
-    fn export_node(&self, i: usize, depth: usize, inline: bool) -> ExportNode {
+    fn export_node(&self, i: usize, depth: usize, inline: bool, root: bool) -> ExportNode {
         let n = &self.tree.nodes[i];
         let mut attrs = String::new();
         let mut inner = String::new();
@@ -226,7 +238,7 @@ impl RuntimeCore {
             write!(attrs, " {}=\"{}\"", self.test_id_attribute(), escape(ti)).ok();
         }
         if n.a11y.hidden || n.role == "list-marker" { attrs.push_str(" aria-hidden=\"true\""); }
-        let mut decls = css::layout(&self.commit.layout.style(n.taffy).to_style(), i == 0);
+        let mut decls = css::layout(&self.commit.layout.style(n.taffy).to_style(), root);
         let [x0, y0, x1, y1] = n.target;
         css::paint(&n.vis, (x1 - x0, y1 - y0), self.host.system_reduced_transparency, &mut decls);
         if let Some(spec) = n.text.as_deref().filter(|t| !t.redacted && !n.is_secure()) {
