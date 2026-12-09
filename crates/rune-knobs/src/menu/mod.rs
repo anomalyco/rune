@@ -227,6 +227,11 @@ impl Knobs {
         matches!(self.menu, Menu::Groups { .. })
     }
 
+    pub(crate) fn is_composing(&self) -> bool {
+        self.edit.is_composing()
+            || matches!(&self.menu, Menu::Groups { edit, .. } if edit.is_composing())
+    }
+
     pub(crate) fn choice_open(&self, group: &str, knob: &str) -> bool {
         matches!(&self.menu, Menu::Choice { group: g, knob: k, .. } if g == group && k == knob)
     }
@@ -304,6 +309,14 @@ impl Knobs {
         ev: &KeyEvent,
         tx: &mut rune::Tx,
     ) -> bool {
+        if !self.is_composing()
+            && groups.len() > 1
+            && let Some(back) = crate::keys::group_step_chord(ev, Some(tx))
+            && self.step_group(groups, back)
+        {
+            tx.instant();
+            return true;
+        }
         let out = self.menu_key(groups, ev);
         if out.handled {
             tx.instant();

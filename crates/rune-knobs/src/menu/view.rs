@@ -29,12 +29,15 @@ pub(crate) enum Host<'a> {
 }
 
 /// Compact group picker bar at the top of the panel, replacing the horizontal tab row.
+/// When `steppers` is true (the floating overlay panel), appends quiet `‹` / `›` buttons beside
+/// the selector pill for single-click wrapping between groups.
 pub(crate) fn group_picker<S: 'static>(
     k: &Knobs,
     groups: &'static [Group],
     st: Style,
     lens: fn(&mut S) -> &mut Knobs,
     preserve_focus: bool,
+    steppers: bool,
 ) -> El {
     let cur = k.current(groups);
     let open = k.groups_open();
@@ -43,13 +46,12 @@ pub(crate) fn group_picker<S: 'static>(
     let dirty = cur.is_some_and(|g| k.can_reset(&g));
     let cur_name = cur.map(|g| g.name);
 
-    row()
+    let pill = row()
         .key("knobs-group")
         .role("button")
         .label(format!("Group: {label_text}"))
         .expanded(open)
         .preserve_focus_on_press(preserve_focus)
-        .w_full()
         .h(28.0)
         .pl(PAD)
         .pr(8.0)
@@ -77,7 +79,46 @@ pub(crate) fn group_picker<S: 'static>(
         .children(dirty.then(|| el().key("dirty").w(4.0).h(4.0).radius(2.0).fill(st.fg3)))
         .child(spacer())
         .children(under.map(|u| text(u).font(TAG).color(st.fg3)))
-        .child(icon(&icons::CARET_DOWN, 12.0).color(if open { st.fg } else { st.fg3 }))
+        .child(icon(&icons::CARET_DOWN, 12.0).color(if open { st.fg } else { st.fg3 }));
+
+    if !steppers {
+        return pill.w_full();
+    }
+
+    let step_btn = |key: &'static str, glyph: &'static rune::Icon, label: &'static str, hint: String, back: bool| {
+        row()
+            .key(key)
+            .role("button")
+            .label(label)
+            .help(hint)
+            .preserve_focus_on_press(true)
+            .w(22.0)
+            .h(28.0)
+            .radius(6.0)
+            .center()
+            .hover(st.fill_hover)
+            .on_press(move |s: &mut S, tx: &mut Tx| {
+                tx.instant();
+                lens(s).step_group(groups, back);
+            })
+            .child(icon(glyph, 12.0).color(st.fg3))
+    };
+
+    let prev_hint = format!("Previous group ({})", crate::keys::prev_group_keybind().label());
+    let next_hint = format!("Next group ({})", crate::keys::next_group_keybind().label());
+    row()
+        .key("knobs-group-bar")
+        .w_full()
+        .gap(4.0)
+        .center_y()
+        .child(pill.grow(1.0).shrink().min_w(0.0))
+        .child(
+            row()
+                .gap(2.0)
+                .center_y()
+                .child(step_btn("knobs-group-prev", &icons::CARET_LEFT, "Previous group", prev_hint, true))
+                .child(step_btn("knobs-group-next", &icons::CARET_RIGHT, "Next group", next_hint, false)),
+        )
 }
 
 /// Out-of-flow backdrop + anchored menu for whichever popover is currently open.
@@ -115,6 +156,7 @@ fn backdrop_el<S: 'static>(
     let b = el().key(key).role("none");
     let b = if full_window { b.w_full().h_full() } else { b.w(16384.0).h(16384.0) };
     b.anchored_backdrop(anchor)
+        .press_on_down()
         .wheel_dismiss_below(true)
         .on_press(move |s: &mut S, tx: &mut Tx| {
             tx.instant();
