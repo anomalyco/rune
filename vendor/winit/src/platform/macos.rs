@@ -170,6 +170,11 @@ pub trait WindowExtMacOS {
 
     /// Getter for the [`WindowExtMacOS::set_borderless_game`].
     fn is_borderless_game(&self) -> bool;
+
+    /// Rune: cancels any deferred hide armed while exiting macOS native full-screen, so
+    /// non-activating show paths (`orderFrontRegardless` / `orderFront:`) that bypass
+    /// [`Window::set_visible`] keep the window visible after `windowDidExitFullScreen:`.
+    fn cancel_pending_hide(&self);
 }
 
 impl WindowExtMacOS for Window {
@@ -251,6 +256,11 @@ impl WindowExtMacOS for Window {
     #[inline]
     fn is_borderless_game(&self) -> bool {
         self.window.maybe_wait_on_main(|w| w.is_borderless_game())
+    }
+
+    #[inline]
+    fn cancel_pending_hide(&self) {
+        self.window.maybe_queue_on_main(|w| w.cancel_pending_hide())
     }
 }
 
