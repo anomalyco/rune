@@ -212,7 +212,7 @@ impl RuntimeCore {
                 continue;
             }
             let n = &self.tree.nodes[j];
-            let Some(spec) = n.text.as_deref() else { continue };
+            let Some(spec) = n.text_spec() else { continue };
             let z = self.paint.drawn_scale.get(j).copied().unwrap_or(1.0).max(1e-4);
             let (rect, ux, uy) = self.unturned_box_and_point(j, x, y);
             if ux < rect[0] || ux > rect[2] || uy < rect[1] || uy > rect[3] {
@@ -225,7 +225,7 @@ impl RuntimeCore {
                 let clamped = spec.content_str().floor_char_boundary(at);
                 (clamped, VirtualSelectionAffinity::Downstream, Direction::Ltr)
             } else {
-                let Some(laid) = n.text_layout.as_ref() else { continue };
+                let Some(laid) = n.text_layout() else { continue };
                 let flow = laid.view();
                 let s = self.env.scale;
                 let [ox, oy] = links::origin(n, spec, flow, rect, s, z);
@@ -316,7 +316,7 @@ impl RuntimeCore {
             ResolvedEndpoint::Missing => return VirtualSelectionQuery::Missing,
         };
         let n = &self.tree.nodes[node];
-        let Some(spec) = n.text.as_deref() else {
+        let Some(spec) = n.text_spec() else {
             return VirtualSelectionQuery::Missing;
         };
         let valid = self.tree.built && self.paint.drawn.len() == self.tree.nodes.len();
@@ -357,7 +357,7 @@ impl RuntimeCore {
             });
         }
 
-        let Some(laid) = n.text_layout.as_ref() else {
+        let Some(laid) = n.text_layout() else {
             return VirtualSelectionQuery::Missing;
         };
         let flow = laid.view();
@@ -478,7 +478,7 @@ impl RuntimeCore {
                 continue;
             }
             let n = &self.tree.nodes[i];
-            let Some(spec) = n.text.as_deref() else { continue };
+            let Some(spec) = n.text_spec() else { continue };
             let rect = if valid { self.drawn_box(i) } else { n.target };
             let z = if valid {
                 self.paint.drawn_scale.get(i).copied().unwrap_or(1.0).max(1e-4)
@@ -510,7 +510,7 @@ impl RuntimeCore {
                 }
                 continue;
             }
-            let Some(laid) = n.text_layout.as_ref() else { continue };
+            let Some(laid) = n.text_layout() else { continue };
             let flow = laid.view();
             let len = spec.content.len();
             let (a, b) = (a.min(len), b.min(len));

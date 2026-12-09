@@ -48,11 +48,11 @@ impl RuntimeCore {
             })
         };
         let pl_alpha = self.motion.launches().placeholder_alpha(node_id, self.t, self.reduced_motion);
-        let is_custom = self.tree.nodes[i].text_layout.as_ref().is_some_and(|l| l.custom().is_some());
+        let is_custom = self.tree.nodes[i].text_layout().is_some_and(|l| l.custom().is_some());
         if !is_custom && empty_for_pl && !departing && pl_alpha > 0.001 {
             let (pl_text, pl_style, pl_color, pl_wrap, pl_options, pl_indent, pl_vgap, own, spec_align, spec_exact, spec_lhm, node_flow, single_line) = {
                 let n = &self.tree.nodes[i];
-                let (Some(spec), Some(inp)) = (&n.text, &n.input) else { return };
+                let (Some(spec), Some(inp)) = (&n.text(), &n.input) else { return };
                 let pl_indent = crate::runtime::commit::text_layout::placeholder_indent(spec, s) * tk;
                 let wraps = crate::runtime::commit::text_layout::placeholder_wraps(spec, inp);
                 let wrap = wraps.then(|| (x1 - x0 - pl_indent).max(0.0) / tk.max(1e-4) + FIT_SLACK);
@@ -102,7 +102,7 @@ impl RuntimeCore {
                 clip
             };
             let pl_h = crate::text::spec_height_with_mode(&pl, pl_style, s, spec_exact, spec_lhm) * tk;
-            let spec_ref = self.tree.nodes[i].text.as_ref().unwrap();
+            let spec_ref = self.tree.nodes[i].text().unwrap();
             let pl_origin = [pl_x + glide[0], text_y(spec_ref, y0 - off[1], y1 - off[1], pl_h) + pl_vgap + glide[1]];
             let pl_family: Arc<str> = Arc::from(
                 crate::text::resolved_family_of(&TextLayout::Single(pl.clone()))
@@ -147,7 +147,7 @@ impl RuntimeCore {
         }
 
         let n = &self.tree.nodes[i];
-        let (Some(spec), Some(laid), Some(inp)) = (&n.text, &n.text_layout, &n.input) else { return };
+        let (Some(spec), Some(laid), Some(inp)) = (&n.text(), &n.text_layout(), &n.input) else { return };
         let flow = laid.view();
         let e = &inp.edit;
         let (top, bottom) = if tk > 1e-4 {
@@ -333,7 +333,7 @@ impl RuntimeCore {
     ) {
         let browse = if sel_ranges.is_empty() { self.caret_browse_collapsed_on(i) } else { None };
         let n = &self.tree.nodes[i];
-        let (Some(spec), Some(laid)) = (&n.text, &n.text_layout) else { return };
+        let (Some(spec), Some(laid)) = (&n.text(), &n.text_layout()) else { return };
         if !spec.selectable || n.input.is_some() {
             return;
         }
@@ -425,7 +425,7 @@ impl RuntimeCore {
         }
         let (c, target, allow_blink, style) = {
             let n = &self.tree.nodes[i];
-            let Some(spec) = &n.text else {
+            let Some(spec) = &n.text() else {
                 self.paint.extra_carets_scratch.clear();
                 return;
             };

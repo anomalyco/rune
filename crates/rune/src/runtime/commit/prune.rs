@@ -35,7 +35,7 @@ impl RuntimeCore {
         input_indices.clear();
         let mut fade_stops: Option<[f32; 2]> = None;
         for (node_idx, n) in self.tree.nodes.iter().enumerate() {
-            input_indices.preorder &= n.parent.is_none_or(|p| p < node_idx);
+            input_indices.preorder &= n.parent().is_none_or(|p| p < node_idx);
             if n.input.is_some() {
                 input_indices.inputs.push(node_idx);
             }
@@ -103,7 +103,7 @@ impl RuntimeCore {
                 }
             }
             hover_or_press |= n.vis.hover().a > 0.0 || vc_hover_paint || n.vis_flags.hover_group() || n.vis.press().a > 0.0 || vc_press_paint || press_hand || vc_group_motion || vc_scale;
-            if let Some(tc) = n.text.as_deref().and_then(|t| t.cold.get()) {
+            if let Some(tc) = n.text_spec().and_then(|t| t.cold.get()) {
                 link_hover |= tc.on_link_hover.is_some();
                 link_help |= tc.links.iter().any(|l| l.help.is_some());
                 icon_help |= tc.pills.iter().any(|p| p.bare.as_deref().is_some_and(|b| b.help.is_some()));
@@ -175,7 +175,7 @@ impl RuntimeCore {
         if !self.commit.virtuals.is_empty() {
             let mut detached = Vec::new();
             for path in self.commit.virtuals.keys() {
-                let node = self.tree.path_ids.get(path)
+                let node = self.tree.path_ids.get(path.as_str())
                     .and_then(|id| self.tree.node_index.get(id))
                     .and_then(|&i| self.tree.nodes.get(i));
                 if !node.is_some_and(|n| n.virtual_list()) {
@@ -238,7 +238,7 @@ impl RuntimeCore {
                 self.motion.remove_reveal(n.id);
                 continue;
             }
-            n.parent = n.parent.and_then(|p| remap[p]);
+            n.set_parent(n.parent().and_then(|p| remap[p]));
             let idx = self.tree.nodes.len();
             remap[old_idx] = Some(idx);
             self.tree.node_index.insert(n.id, idx);

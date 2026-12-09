@@ -599,7 +599,7 @@ fn missing_empty_duplicate_and_cyclic_overlay_targets_degrade_safely() {
     assert!(rt.portal_warnings().is_empty());
     let pop_idx = node_index_by_key(&rt, "pop").unwrap();
     assert_eq!(
-        rt.core().tree.nodes[pop_idx].parent,
+        rt.core().tree.nodes[pop_idx].parent(),
         node_index_by_key(&rt, "host-now-mounted")
     );
     assert!(
@@ -625,7 +625,7 @@ fn missing_empty_duplicate_and_cyclic_overlay_targets_degrade_safely() {
     assert_eq!(rt.portal_warnings().len(), 1);
     assert!(rt.portal_warnings()[0].contains("duplicate OverlayTarget"));
     assert_eq!(
-        rt.core().tree.nodes[node_index_by_key(&rt, "pop").unwrap()].parent,
+        rt.core().tree.nodes[node_index_by_key(&rt, "pop").unwrap()].parent(),
         node_index_by_key(&rt, "second-host")
     );
 

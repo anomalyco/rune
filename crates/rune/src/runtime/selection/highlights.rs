@@ -21,7 +21,7 @@ impl RuntimeCore {
         mut wanted: impl FnMut(usize, &crate::text::TextHighlight) -> bool,
     ) -> Vec<(usize, [f32; 4])> {
         let n = &nodes[i];
-        let Some(spec) = n.text.as_deref() else { return Vec::new() };
+        let Some(spec) = n.text_spec() else { return Vec::new() };
         if spec.cold.highlights.is_empty() || n.is_secure() { return Vec::new(); }
         self.span_boxes_indexed(
             n,
@@ -40,7 +40,7 @@ impl RuntimeCore {
         let mut union: Option<[f32; 4]> = None;
         let mut visit = |i: usize| {
             let n = &nodes[i];
-            let Some(spec) = n.text.as_ref().filter(|t| !t.cold.highlights.is_empty() && !n.is_secure()) else { return };
+            let Some(spec) = n.text().filter(|t| !t.cold.highlights.is_empty() && !n.is_secure()) else { return };
             if !super::in_scope(&n.path, scope) {
                 return;
             }
@@ -75,7 +75,7 @@ impl RuntimeCore {
         let mut union: Option<[f32; 4]> = None;
         let mut visit = |i: usize| {
             let n = &nodes[i];
-            if !n.text.as_ref().is_some_and(|t| !t.cold.highlights.is_empty() && !n.is_secure()) { return; }
+            if !n.text().is_some_and(|t| !t.cold.highlights.is_empty() && !n.is_secure()) { return; }
             if !super::in_scope(&n.path, scope) {
                 return;
             }
@@ -106,7 +106,7 @@ impl RuntimeCore {
         let mut union: Option<[f32; 4]> = None;
         let mut visit = |i: usize| {
             let n = &nodes[i];
-            if !n.text.as_ref().is_some_and(|t| !t.cold.highlights.is_empty() && !n.is_secure()) { return; }
+            if !n.text().is_some_and(|t| !t.cold.highlights.is_empty() && !n.is_secure()) { return; }
             if !in_subtree(&n.path) || self.subtree_exiting(i) || self.subtree_unmounted(i) { return; }
             for (_, r) in self.highlight_boxes_where(nodes, i, n.target, 1.0, |_, h| {
                 h.key.as_deref().is_some_and(|hkey| crate::flight::selects_under(key, &n.path, hkey))
@@ -185,7 +185,7 @@ impl RuntimeCore {
     pub(in crate::runtime) fn find_highlight_box(&self, key: &str) -> Option<(usize, [f32; 4])> {
         (0..self.tree.nodes.len()).filter(|&i| !self.subtree_exiting(i)).find_map(|i| {
             let n = &self.tree.nodes[i];
-            let k = n.text.as_ref()?.cold.highlights.iter().position(|h| {
+            let k = n.text()?.cold.highlights.iter().position(|h| {
                 h.key.as_deref().is_some_and(|hk| crate::flight::selects_under(key, &n.path, hk))
             })?;
             let z = self.paint.drawn_scale.get(i).copied().unwrap_or(1.0);
@@ -201,12 +201,12 @@ impl RuntimeCore {
 
     /// Reports each text highlight as its own `"mark"` element after its text.
     pub(in crate::runtime) fn highlight_elements(&self, elements: &mut Vec<ElementInfo>) {
-        if !self.tree.nodes.iter().any(|n| n.text.as_ref().is_some_and(|t| !t.cold.highlights.is_empty())) { return; }
+        if !self.tree.nodes.iter().any(|n| n.text().is_some_and(|t| !t.cold.highlights.is_empty())) { return; }
         let text_elements: std::collections::HashMap<_, _> = elements.iter().enumerate().map(|(i, e)| (e.path.clone(), i)).collect();
         for i in 0..self.tree.nodes.len() {
             let n = &self.tree.nodes[i];
-            let Some(spec) = n.text.as_ref().filter(|t| !t.cold.highlights.is_empty()) else { continue };
-            let Some(&at) = text_elements.get(&n.path) else { continue };
+            let Some(spec) = n.text().filter(|t| !t.cold.highlights.is_empty()) else { continue };
+            let Some(&at) = text_elements.get(n.path.as_str()) else { continue };
             let text = elements[at].clone();
             let boxes = self.highlight_boxes(i, self.drawn_box(i));
             let targets = self.highlight_boxes_in(&self.tree.nodes, i, n.target, 1.0);

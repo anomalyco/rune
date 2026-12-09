@@ -233,9 +233,9 @@ impl RuntimeCore {
         let mut skip_under: Option<usize> = None;
         for j in v + 1..self.tree.nodes.len() {
             let n = &self.tree.nodes[j];
-            if n.parent < Some(v) { break; }
+            if n.parent() < Some(v) { break; }
             if let Some(su) = skip_under {
-                if std::iter::successors(n.parent, |&p| self.tree.nodes[p].parent).any(|p| p == su) {
+                if std::iter::successors(n.parent(), |&p| self.tree.nodes[p].parent()).any(|p| p == su) {
                     continue;
                 }
                 skip_under = None;
@@ -258,14 +258,14 @@ impl RuntimeCore {
     fn candidate_for_node(&self, v: usize, node_id: NodeId, h: bool, max: f64) -> Option<SnapHit> {
         let &j = self.tree.node_index.get(&node_id)?;
         if j <= v || self.is_exiting(node_id) || !self.scene.contains(node_id) { return None; }
-        let mut cur = self.tree.nodes[j].parent;
+        let mut cur = self.tree.nodes[j].parent();
         loop {
             let p = cur?;
             if p == v { break; }
             if p < v || self.is_exiting(self.tree.nodes[p].id) || self.tree.nodes[p].scroll.is_some() {
                 return None;
             }
-            cur = self.tree.nodes[p].parent;
+            cur = self.tree.nodes[p].parent();
         }
         let (vspec, cspec) = (self.snap_spec(v)?, self.snap_spec(j)?);
         let (vn, cn) = (&self.tree.nodes[v], &self.tree.nodes[j]);
@@ -687,7 +687,7 @@ impl RuntimeCore {
             let key_rc: Option<Rc<str>> = current_key.map(Rc::from);
             let path = self.tree.nodes[i].path.clone();
             if let Some(st) = self.scroll.scrolls.get_mut(&id) { st.snap.reported = Some(key_rc.clone()); }
-            self.frame.queue.push(Action::ScrollSnap(path, key_rc));
+            self.frame.queue.push(Action::ScrollSnap(path.to_string(), key_rc));
             queued = true;
         }
         queued

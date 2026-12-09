@@ -189,7 +189,7 @@ fn replace_ranges_selection_styled_spans_and_copy_preserve_model_bytes() {
 
     // Styled span on model 1..5 must be mapped onto display 1..4 ("NUL").
     let node = rt.core().tree.nodes.iter().find(|n| n.key.as_deref() == Some("field")).unwrap();
-    let spec = node.text.as_deref().unwrap();
+    let spec = node.text_spec().unwrap();
     assert_eq!(spec.content, "aNULb");
     assert!(
         spec.spans.iter().any(|sp| sp.start == 1 && sp.end == 4),
@@ -279,7 +279,7 @@ fn replace_text_byte_order_draws_rlo_and_mixed_bidi_strictly_ltr_with_caret_and_
         .iter()
         .find(|n| n.key.as_deref() == Some("static_bo"))
         .unwrap();
-    let slayout = snode.text_layout.as_ref().expect("static layout");
+    let slayout = snode.text_layout().expect("static layout");
     assert_eq!(slayout.view().flow(), crate::el::Flow::Ltr);
 
     // 2. Editable text_input with mixed Latin + Hebrew + U+202E inside an RTL parent.

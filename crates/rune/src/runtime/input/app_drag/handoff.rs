@@ -105,7 +105,7 @@ impl RuntimeCore {
     ) -> DualDragOut {
         let n = &self.tree.nodes[node_idx];
         let bounds = self.paint.drawn.get(node_idx).copied().unwrap_or_else(|| self.target_rect_in_window(node_idx));
-        let clip = self.screen_clip_of_parent(n.parent).map(|v| v / self.env.scale);
+        let clip = self.screen_clip_of_parent(n.parent()).map(|v| v / self.env.scale);
         let (x0, y0) = (bounds[0].max(clip[0]), bounds[1].max(clip[1]));
         let rect = [
             x0,
@@ -209,7 +209,7 @@ impl RuntimeCore {
             Some(i) => {
                 let n = &self.tree.nodes[i];
                 let bounds = self.paint.drawn.get(i).copied().unwrap_or_else(|| self.target_rect_in_window(i));
-                let clip = self.screen_clip_of_parent(n.parent).map(|v| v / self.env.scale);
+                let clip = self.screen_clip_of_parent(n.parent()).map(|v| v / self.env.scale);
                 let (x0, y0) = (bounds[0].max(clip[0]), bounds[1].max(clip[1]));
                 let rect = [
                     x0,

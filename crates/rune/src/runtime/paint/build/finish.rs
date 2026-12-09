@@ -444,9 +444,9 @@ impl RuntimeCore {
                     && next_cold.scroll_rigid_err == pcold.scroll_rigid_err
                     && next_cold.in_scroll == pcold.in_scroll
                     && pixel_snap::frames(&n.vis)
-                    && (self.tree.nodes.get(i + 1).is_some_and(|c| c.parent == Some(i))
+                    && (self.tree.nodes.get(i + 1).is_some_and(|c| c.parent() == Some(i))
                         || self.scene.exiting().iter().any(|&eid| {
-                            self.tree.node_index.get(&eid).is_some_and(|&ci| self.tree.nodes[ci].parent == Some(i))
+                            self.tree.node_index.get(&eid).is_some_and(|&ci| self.tree.nodes[ci].parent() == Some(i))
                         }))
             });
             let cold_idx = self.paint.store_inh_cold(parent_cold, next_cold);
@@ -517,7 +517,7 @@ impl RuntimeCore {
                 }
                 // Paragraph-split (`ISOLATE`) and middle-elided chip pills paint with shifted byte
                 // offsets in `scope_id`, so retain live pill clocks by `(id, icon_key)`.
-                n.text.as_ref().is_some_and(|t| {
+                n.text().is_some_and(|t| {
                     t.cold.pills.iter().any(|p| {
                         p.icon.is_some_and(|ic| {
                             crate::text::IconCacheKey::Static(ic as *const crate::text::Icon as usize) == icon_key
@@ -592,7 +592,7 @@ impl RuntimeCore {
         {
             return false;
         }
-        if let Some(p) = self.tree.nodes[i].parent
+        if let Some(p) = self.tree.nodes[i].parent()
             && !same_f32_4(self.paint.inh_scratch[p].clip, prev.inh[p].clip)
         {
             return false;
@@ -608,7 +608,7 @@ impl RuntimeCore {
                 if !self.node_hit_geom_same(prev, i, any_turned) {
                     return true;
                 }
-            } else if node.text.as_deref().is_some_and(|t| !t.cold.links.is_empty())
+            } else if node.text_spec().is_some_and(|t| !t.cold.links.is_empty())
                 && (!same_f32_4(self.paint.drawn[i], prev.drawn[i])
                     || self.paint.drawn_scale[i].to_bits() != prev.drawn_scale[i].to_bits())
             {
@@ -623,7 +623,7 @@ impl RuntimeCore {
                 if !self.node_hit_geom_same(prev, i, any_turned) {
                     return true;
                 }
-                cur = self.tree.nodes[i].parent;
+                cur = self.tree.nodes[i].parent();
             }
         }
         if let Some(scope) = self.kbd.modal_scope.as_ref() {

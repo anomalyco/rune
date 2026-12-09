@@ -90,11 +90,11 @@ impl Walk {
 pub(super) fn text_nodes(view: SemanticView<'_>, i: usize, w: &Walk, out: &mut Vec<(AkId, AkNode)>) {
     let nodes = view.nodes();
     let n = &nodes[i];
-    if n.is_secure() || n.role == "list-marker" { return; }
+    if n.is_secure() || n.role() == "list-marker" { return; }
     if let Some(g) = n.vis.grid.as_deref() {
         return grid_rows(view, i, g, w, out);
     }
-    let Some(spec) = n.text.as_deref() else { return };
+    let Some(spec) = n.text_spec() else { return };
     let me = out.len() - 1;
     let runs = (n.input.is_some() || spec.selectable) && !n.is_secure();
     let long_field = uses_long_field(view, i);
@@ -356,7 +356,7 @@ fn drawn_text<'a>(view: SemanticView<'a>, i: usize) -> Option<Cow<'a, str>> {
     match n.input.as_deref() {
         Some(input) if input.edit.preedit().is_none() && !input.edit.has_display_transforms() => Some(Cow::Borrowed(input.edit.text.as_str())),
         Some(input) => Some(Cow::Owned(input.edit.display().0)),
-        None => n.text.as_deref().map(|t| Cow::Borrowed(t.content_str())),
+        None => n.text_spec().map(|t| Cow::Borrowed(t.content_str())),
     }
 }
 
@@ -365,7 +365,7 @@ fn drawn_len(view: SemanticView<'_>, i: usize) -> Option<usize> {
     if n.is_secure() { return None; }
     match n.input.as_deref() {
         Some(input) if input.edit.has_display_transforms() => {
-            n.text.as_deref().map(|t| t.display_str(Some(input)).len()).or_else(|| Some(input.edit.display().0.len()))
+            n.text_spec().map(|t| t.display_str(Some(input)).len()).or_else(|| Some(input.edit.display().0.len()))
         }
         Some(input) => match input.edit.preedit() {
             None => Some(input.edit.text.len()),
@@ -374,7 +374,7 @@ fn drawn_len(view: SemanticView<'_>, i: usize) -> Option<usize> {
                 Some(input.edit.text.len().saturating_sub(b.saturating_sub(a)) + pre.len())
             }
         },
-        None => n.text.as_deref().map(|t| t.content_str().len()),
+        None => n.text_spec().map(|t| t.content_str().len()),
     }
 }
 
@@ -397,7 +397,7 @@ pub(super) fn node_text_origin(view: SemanticView<'_>, i: usize, spec: &TextSpec
 pub(crate) fn node_lines<'a>(view: SemanticView<'a>, i: usize) -> Option<(Cow<'a, str>, Vec<Line>)> {
     if uses_long_field(view, i) { return None; }
     let n = &view.nodes()[i];
-    let spec = n.text.as_deref()?;
+    let spec = n.text_spec()?;
     if n.elided.is_some() { return None; }
     if let Some(pt) = spec.positioned() {
         let r = view.drawn()[i];
@@ -414,7 +414,7 @@ pub(crate) fn node_lines<'a>(view: SemanticView<'a>, i: usize) -> Option<(Cow<'a
         }
         return Some((Cow::Borrowed(pt.text()), lines));
     }
-    let tl = n.text_layout.as_ref()?;
+    let tl = n.text_layout()?;
     // A field the app lays out: its lines as the app says they are drawn.
     if let Some(g) = n.input.as_deref().and_then(|inp| inp.geometry.as_deref()) {
         let content = drawn_text(view, i)?;
@@ -506,7 +506,7 @@ pub(super) fn input_props(view: SemanticView<'_>, i: usize, input: &crate::el::I
     let n = &view.nodes()[i];
     if !input.placeholder.is_empty() { node.set_placeholder(input.placeholder.as_str()); }
     if !n.is_secure() {
-        let spoken = n.text.as_deref()
+        let spoken = n.text_spec()
             .filter(|t| input.edit.preedit().is_none() && has_replaced_labels(t))
             .map(|t| spoken_text_with(t, Some(input)));
         if let Some(s) = spoken {

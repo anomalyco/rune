@@ -181,7 +181,7 @@ fn memo_invalidation_and_dynamic_indent_change_update_layout_and_settle_idle() {
     rt.frame(0.0);
     let first_line_offset = |rt: &Runtime<S>, key: &str| {
         let n = rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some(key)).unwrap();
-        n.text_layout.as_ref().unwrap().view().pieces().next().unwrap().layout.get(0).unwrap().metrics().offset
+        n.text_layout().unwrap().view().pieces().next().unwrap().layout.get(0).unwrap().metrics().offset
     };
     assert_eq!(first_line_offset(&rt, "memo-box"), 0.0);
     assert_eq!(first_line_offset(&rt, "memo-root-mod"), 0.0);
@@ -259,8 +259,8 @@ fn accessibility_tree_html_export_and_dir_by_paragraph_respect_text_indent() {
     // `dir_by_paragraph` keeps `text_indent` on paragraph 0 only; paragraph 1 stays 0.0.
     let p0 = rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some("p0")).unwrap();
     let p1 = rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some("p1")).unwrap();
-    assert_eq!(p0.text.as_ref().unwrap().cold.text_indent, 20.0);
-    assert_eq!(p1.text.as_ref().unwrap().cold.text_indent, 0.0);
+    assert_eq!(p0.text().unwrap().cold.text_indent, 20.0);
+    assert_eq!(p1.text().unwrap().cold.text_indent, 0.0);
 
     // HTML/CSS export emits `text-indent:24px` for indented text and omits it for plain text.
     let mut export_rt = Runtime::new((), view, (360.0, 240.0), Env::default());

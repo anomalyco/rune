@@ -36,8 +36,8 @@ fn rich_headings_scale_layout_and_rule_paints_divider_rect() {
     rt.frame(0.0);
 
     let node = rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some("editor")).unwrap();
-    let spec = node.text.as_ref().unwrap();
-    let layout = node.text_layout.as_ref().unwrap().view();
+    let spec = node.text().unwrap();
+    let layout = node.text_layout().unwrap().view();
 
     // Headings carry larger scaled sizes and bold weight in their flattened spans.
     let h1_span = spec.spans.iter().find(|s| s.start == 0).expect("h1 span");

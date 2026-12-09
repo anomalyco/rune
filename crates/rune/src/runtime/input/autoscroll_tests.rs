@@ -506,7 +506,7 @@ fn web_key_printable_cancels_active_autoscroll_while_text_field_focused() {
     rt.core_mut().set_autoscroll_enabled(true);
     rt.frame(0.0);
     let path = rt.tree.nodes.iter().find(|n| n.named("msg")).unwrap().path.clone();
-    rt.set_focus(Some(path), true);
+    rt.set_focus(Some(path.to_string()), true);
     rt.frame(0.0);
 
     // With autoscroll idle, printable keys in a focused field stay with the DOM text proxy.

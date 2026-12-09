@@ -9,8 +9,8 @@ use crate::{
 fn drawn_byte_pt<S: 'static>(rt: &Runtime<S>, key: &str, byte: usize) -> (f32, f32) {
     let i = rt.tree.nodes.iter().position(|n| n.key.as_deref() == Some(key)).unwrap();
     let n = &rt.tree.nodes[i];
-    let spec = n.text.as_ref().unwrap();
-    let flow = n.text_layout.as_ref().unwrap().view();
+    let spec = n.text().unwrap();
+    let flow = n.text_layout().unwrap().view();
     let s = rt.env.scale;
     let rect = rt.drawn_box(i);
     let [ox, oy] = crate::runtime::text_origin(n, spec, flow, rect, s, 1.0);
@@ -260,8 +260,8 @@ fn without_field_menu_suppresses_menus_across_triggers_while_keeping_caret_selec
     let pill_pt = {
         let i = rt.tree.nodes.iter().position(|n| n.key.as_deref() == Some("quiet")).unwrap();
         let n = &rt.tree.nodes[i];
-        let spec = n.text.as_ref().unwrap();
-        let flow = n.text_layout.as_ref().unwrap().view();
+        let spec = n.text().unwrap();
+        let flow = n.text_layout().unwrap().view();
         let s = rt.env.scale;
         let rect = rt.drawn_box(i);
         let [ox, oy] = crate::runtime::text_origin(n, spec, flow, rect, s, 1.0);

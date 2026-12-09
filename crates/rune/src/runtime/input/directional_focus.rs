@@ -98,7 +98,7 @@ pub(super) fn candidate_score(origin: [f32; 4], cand: [f32; 4], dir: FocusDir) -
 /// Whether `j` lies strictly inside `ancestor`'s subtree in `nodes`.
 #[inline]
 fn is_descendant(nodes: &[Node], j: usize, ancestor: usize) -> bool {
-    let mut p = nodes[j].parent;
+    let mut p = nodes[j].parent();
     while let Some(cur) = p {
         if cur == ancestor {
             return true;
@@ -106,7 +106,7 @@ fn is_descendant(nodes: &[Node], j: usize, ancestor: usize) -> bool {
         if cur < ancestor {
             return false;
         }
-        p = nodes[cur].parent;
+        p = nodes[cur].parent();
     }
     false
 }
@@ -145,7 +145,7 @@ impl RuntimeCore {
         let origin_box = self.directional_box(origin)?;
         let nodes = &self.tree.nodes;
         let mut best: Option<(usize, (f32, f32))> = None;
-        for j in (scope + 1..nodes.len()).take_while(|&j| nodes[j].parent >= Some(scope)) {
+        for j in (scope + 1..nodes.len()).take_while(|&j| nodes[j].parent() >= Some(scope)) {
             if j == origin || !self.can_focus(j) {
                 continue;
             }
@@ -172,7 +172,7 @@ impl RuntimeCore {
     fn directional_enter(&self, container: usize, dir: FocusDir) -> Option<usize> {
         let nodes = &self.tree.nodes;
         let iter = (container + 1..nodes.len())
-            .take_while(|&j| nodes[j].parent >= Some(container))
+            .take_while(|&j| nodes[j].parent() >= Some(container))
             .filter(|&j| self.can_focus(j) && self.directional_box(j).is_some());
         if dir.is_forward() {
             iter.into_iter().next()
@@ -194,7 +194,7 @@ impl RuntimeCore {
     ) -> bool {
         let Some(dir) = FocusDir::from_key(&ev.key) else { return false };
         let mut target = None;
-        let mut anc = self.tree.nodes[focused].parent;
+        let mut anc = self.tree.nodes[focused].parent();
         while let Some(scope) = anc {
             if !self.allowed(scope)
                 || self.subtree_exiting(scope)
@@ -211,7 +211,7 @@ impl RuntimeCore {
             if self.is_active_modal(scope) {
                 break;
             }
-            anc = self.tree.nodes[scope].parent;
+            anc = self.tree.nodes[scope].parent();
         }
         if target.is_none() && self.tree.nodes[focused].focus.directional {
             target = self.directional_enter(focused, dir);
@@ -240,7 +240,7 @@ impl RuntimeCore {
         let trap_modal = self.modal_tab_scope();
         let nodes = &self.tree.nodes;
         let in_directional_scope = |j: usize| -> bool {
-            let mut anc = nodes[j].parent;
+            let mut anc = nodes[j].parent();
             while let Some(scope) = anc {
                 if !self.allowed(scope)
                     || self.subtree_exiting(scope)
@@ -254,7 +254,7 @@ impl RuntimeCore {
                 if self.is_active_modal(scope) {
                     return false;
                 }
-                anc = nodes[scope].parent;
+                anc = nodes[scope].parent();
             }
             false
         };

@@ -56,7 +56,7 @@ impl RuntimeCore {
         // Step through a portal root's logical owner so `on_key_preview` aligns with `key_layer`
         // and `focus_within`, stopping at modal (`allowed`), exiting, or `layer_scope` boundaries.
         let mut handlers: Vec<_> = std::iter::successors(Some(i), |&j| {
-            crate::runtime::commit::portal::portal_owner_index(&self.tree, j).or(self.tree.nodes[j].parent)
+            crate::runtime::commit::portal::portal_owner_index(&self.tree, j).or(self.tree.nodes[j].parent())
         })
             .take(self.tree.nodes.len())
             .take_while(|&j| self.allowed(j) && !self.subtree_exiting(j) && layer_scope.is_none_or(|l| self.node_inside_layer(j, l)))
@@ -86,7 +86,7 @@ impl RuntimeCore {
         let Some(i) = self.focused_index() else { return false };
         if !self.can_focus(i) || self.focused_input().is_some() { return false; }
         let handlers: Vec<_> = std::iter::successors(Some(i), |&j| {
-            crate::runtime::commit::portal::portal_owner_index(&self.tree, j).or(self.tree.nodes[j].parent)
+            crate::runtime::commit::portal::portal_owner_index(&self.tree, j).or(self.tree.nodes[j].parent())
         })
             .take(self.tree.nodes.len())
             .take_while(|&j| self.allowed(j) && !self.subtree_exiting(j) && layer_scope.is_none_or(|l| self.node_inside_layer(j, l)))
@@ -244,8 +244,8 @@ impl RuntimeCore {
         let trap_modal = self.modal_tab_scope();
         let layer_scope = self.active_key_layer();
         let tab_ctx = crate::runtime::selectable::caret_browse::TabFilterCtx {
-            trap_modal_path: trap_modal.map(|m| self.tree.nodes[m].path.clone()),
-            layer_scope_path: layer_scope.map(|l| self.tree.nodes[l].path.clone()),
+            trap_modal_path: trap_modal.map(|m| self.tree.nodes[m].path.to_string()),
+            layer_scope_path: layer_scope.map(|l| self.tree.nodes[l].path.to_string()),
             option_tab: false,
         };
         let order = self.filtered_tab_order(&tab_ctx);
@@ -332,7 +332,7 @@ impl RuntimeCore {
             || self.tree.nodes[i].focus.tab_always
             || self.is_caret_browsing_node(&self.tree.nodes[i])
             || self.focus_group(i).is_some_and(|g| {
-                LIST_ROLES.contains(&self.tree.nodes[g].role) || self.tree.nodes[g].focus.tab_always
+                LIST_ROLES.contains(&self.tree.nodes[g].role()) || self.tree.nodes[g].focus.tab_always
             })
     }
 
@@ -342,24 +342,24 @@ impl RuntimeCore {
         if !cold.scrolls() { return false; }
         let nodes = &self.tree.nodes;
         let hits_ancestor_viewport = |selector: &str| {
-            let mut up = nodes[target].parent;
+            let mut up = nodes[target].parent();
             while let Some(s) = up {
                 if nodes[s].scroll.is_some() && nodes[s].named(selector) {
                     return true;
                 }
-                up = nodes[s].parent;
+                up = nodes[s].parent();
             }
             nodes.iter().enumerate()
                 .position(|(i, n)| n.named(selector) && !self.subtree_exiting(i))
                 .and_then(|i| {
-                    std::iter::successors(Some(i), |&p| nodes[p].parent)
+                    std::iter::successors(Some(i), |&p| nodes[p].parent())
                         .find(|&p| nodes[p].scroll.is_some())
                 })
                 .is_some_and(|v| path_inside(nodes, target, v))
         };
         let reveal_hits_ancestor = |r: &crate::runtime::ScrollReveal| {
             if let Some(scope) = r.scope.as_deref()
-                && !std::iter::successors(Some(target), |&p| nodes[p].parent)
+                && !std::iter::successors(Some(target), |&p| nodes[p].parent())
                     .any(|p| nodes[p].named(scope))
             {
                 return false;
@@ -367,13 +367,13 @@ impl RuntimeCore {
             if let Some(i) = nodes.iter().enumerate()
                 .position(|(i, n)| n.named(&r.key) && !self.subtree_exiting(i))
             {
-                return std::iter::successors(Some(i), |&p| nodes[p].parent)
+                return std::iter::successors(Some(i), |&p| nodes[p].parent())
                     .find(|&p| nodes[p].scroll.is_some())
                     .is_some_and(|v| path_inside(nodes, target, v));
             }
             // Unmounted virtual row key: treat as targeting `target`'s viewport (already
             // narrowed by `r.scope` above when specified).
-            std::iter::successors(nodes[target].parent, |&p| nodes[p].parent)
+            std::iter::successors(nodes[target].parent(), |&p| nodes[p].parent())
                 .any(|p| nodes[p].scroll.is_some())
         };
         cold.scroll_offsets.iter().any(|r| hits_ancestor_viewport(&r.key))
@@ -392,7 +392,7 @@ impl RuntimeCore {
         let path = self.tree.nodes[target].path.clone();
         let key = self.tree.nodes[target].key.clone();
         let reveal_caret = self.tree.nodes[target].input.as_ref().is_some_and(|i| i.reveal_caret_on_focus);
-        let (_, _, cb_tx) = self.set_focus_collecting(app, Some(path.clone()), true, true);
+        let (_, _, cb_tx) = self.set_focus_collecting(app, Some(path.to_string()), true, true);
         if let Some(mut cb_tx) = cb_tx {
             let cb_asked_focus = cb_tx.blur
                 || cb_tx.cold().is_some_and(|c| {
@@ -412,11 +412,11 @@ impl RuntimeCore {
                 };
             let scrolled_viewport = self.scroll_overrides_target(&cb_tx, target);
             if !reveal_caret && !redirected && !scrolled_viewport {
-                tx.cold_mut().scroll_to.push(crate::runtime::ScrollReveal::into_view(None, path));
+                tx.cold_mut().scroll_to.push(crate::runtime::ScrollReveal::into_view(None, path.to_string()));
             }
             merge(tx, cb_tx);
         } else if !reveal_caret {
-            tx.cold_mut().scroll_to.push(crate::runtime::ScrollReveal::into_view(None, path));
+            tx.cold_mut().scroll_to.push(crate::runtime::ScrollReveal::into_view(None, path.to_string()));
         }
     }
 
@@ -452,7 +452,7 @@ impl RuntimeCore {
         // WAI-ARIA Select-Only Combobox: Alt+Down opens a focused combobox popup.
         if ev.mods.alt && !(ev.mods.cmd || ev.mods.ctrl || ev.mods.logo || ev.mods.shift) && ev.key == Key::Down {
             let Some(i) = self.focused_index().filter(|&i| self.can_focus(i)) else { return false; };
-            if self.tree.nodes[i].role == "combobox" && self.tree.nodes[i].input.is_none() {
+            if self.tree.nodes[i].role() == "combobox" && self.tree.nodes[i].input.is_none() {
                 if tx.key_repeat { tx.local_only = true; return true; }
                 self.kbd.focus.step(focus_machine::FocusEvent::Navigated);
                 if let Some(f) = self.tree.nodes[i].handlers.on_press.clone() {
@@ -502,8 +502,8 @@ impl RuntimeCore {
             }
             let trap_modal = self.modal_tab_scope();
             let tab_ctx = crate::runtime::selectable::caret_browse::TabFilterCtx {
-                trap_modal_path: trap_modal.map(|m| self.tree.nodes[m].path.clone()),
-                layer_scope_path: layer_scope.map(|l| self.tree.nodes[l].path.clone()),
+                trap_modal_path: trap_modal.map(|m| self.tree.nodes[m].path.to_string()),
+                layer_scope_path: layer_scope.map(|l| self.tree.nodes[l].path.to_string()),
                 option_tab,
             };
             if self.caret_row_tab(app, ev.mods.shift, &tab_ctx, tx) {
@@ -603,13 +603,13 @@ impl RuntimeCore {
         {
             let items: Vec<_> = (0..self.tree.nodes.len()).filter(|&j| self.can_focus(j) && self.focus_group(j) == Some(g)).collect();
             if !items.is_empty() {
-                let vertical = VERTICAL_ROLES.contains(&self.tree.nodes[g].role);
+                let vertical = VERTICAL_ROLES.contains(&self.tree.nodes[g].role());
                 // A right-to-left row's first item is at its right: Left goes on to the next.
                 let (back, ahead) = if self.tree.nodes[g].flow == crate::el::Flow::Rtl { (Key::Right, Key::Left) } else { (Key::Left, Key::Right) };
                 let backward = matches!(ev.key, Key::Up) || (!vertical && ev.key == back);
                 let forward = matches!(ev.key, Key::Down) || (!vertical && ev.key == ahead);
                 let pos = items.iter().position(|&j| j == i);
-                let page = matches!(ev.key, Key::PageUp | Key::PageDown) && PAGED_ROLES.contains(&self.tree.nodes[g].role);
+                let page = matches!(ev.key, Key::PageUp | Key::PageDown) && PAGED_ROLES.contains(&self.tree.nodes[g].role());
                 let next = if backward || forward || page || matches!(ev.key, Key::Home | Key::End) {
                     self.kbd.type_select.reset();
                     Some(match (pos, &ev.key) {
@@ -624,19 +624,19 @@ impl RuntimeCore {
                         // item, else the first) before arrows move it; Up from nothing is the last.
                         (Some(pos), _) if self.tree.nodes[i].focus.highlight.is_some() && !shown =>
                             if backward && !self.tree.nodes[i].focus.selected { items.len() - 1 } else { pos },
-                        (Some(pos), _) if CLAMPED_ROLES.contains(&self.tree.nodes[g].role) =>
+                        (Some(pos), _) if CLAMPED_ROLES.contains(&self.tree.nodes[g].role()) =>
                             if backward { pos.saturating_sub(1) } else { (pos + 1).min(items.len() - 1) },
                         (Some(pos), _) if backward => (pos + items.len() - 1) % items.len(),
                         (Some(pos), _) => (pos + 1) % items.len(),
                     })
-                } else if let Key::Text(t) = &ev.key && TYPE_SELECT_ROLES.contains(&self.tree.nodes[g].role) && !t.trim().is_empty() {
+                } else if let Key::Text(t) = &ev.key && TYPE_SELECT_ROLES.contains(&self.tree.nodes[g].role()) && !t.trim().is_empty() {
                     let now = self.now_clock();
                     self.kbd.type_select(&self.tree.nodes, &items, pos, t, now)
                 } else { None };
                 if let Some(next) = next {
                     let target = items[next];
                     let n = &self.tree.nodes[target];
-                    let follows = n.role == "radio" || n.role == "tab" || self.tree.nodes[g].focus.follows;
+                    let follows = n.role() == "radio" || n.role() == "tab" || self.tree.nodes[g].focus.follows;
                     let action = follows.then(|| n.handlers.on_press.clone()).flatten();
                     self.focus_and_reveal(app, target, tx);
                     if let Some(f) = action {
@@ -648,7 +648,7 @@ impl RuntimeCore {
                     return true;
                 }
             }
-        } else if self.tree.nodes[i].role == "combobox" && self.tree.nodes[i].input.is_none() && matches!(ev.key, Key::Up | Key::Down) {
+        } else if self.tree.nodes[i].role() == "combobox" && self.tree.nodes[i].input.is_none() && matches!(ev.key, Key::Up | Key::Down) {
             // A popup button opens on its arrows as well as Space (NSPopUpButton).
             if repeat { tx.local_only = true; return true; }
             if let Some(f) = self.tree.nodes[i].handlers.on_press.clone() {
@@ -694,7 +694,7 @@ impl RuntimeCore {
     /// stopping at the ends. Without a scroll view around it, the last (or first).
     fn page_item(&self, items: &[usize], pos: usize, down: bool) -> usize {
         let at = &self.tree.nodes[items[pos]];
-        let page = std::iter::successors(at.parent, |&p| self.tree.nodes[p].parent)
+        let page = std::iter::successors(at.parent(), |&p| self.tree.nodes[p].parent())
             .find(|&p| self.tree.nodes[p].scroll.is_some()).map_or(f32::INFINITY, |v| self.tree.nodes[v].local.h);
         let within = |j: &usize| {
             let n = &self.tree.nodes[items[*j]];

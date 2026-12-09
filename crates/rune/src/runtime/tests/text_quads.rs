@@ -20,7 +20,7 @@ fn instance_bytes<S>(rt: &Runtime<S>) -> Vec<u8> {
 }
 
 fn layout_of<'a, S>(rt: &'a Runtime<S>, key: &str) -> &'a Rc<Layout<Ink>> {
-    rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some(key)).and_then(|n| n.text_layout.as_ref()?.single()).unwrap()
+    rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some(key)).and_then(|n| n.text_layout()?.single()).unwrap()
 }
 
 /// A commit rebuilds the view but leaves a still text's layout alone: its quads are copied, as

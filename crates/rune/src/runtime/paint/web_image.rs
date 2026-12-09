@@ -95,10 +95,10 @@ impl RuntimeCore {
             visible_px[3] / ws + doc_y,
         ];
         let mut rounded_clips = Vec::new();
-        let mut parent = self.tree.nodes[i].parent;
+        let mut parent = self.tree.nodes[i].parent();
         while let Some(p) = parent {
             let anc = &self.tree.nodes[p];
-            parent = anc.parent;
+            parent = anc.parent();
             if self.paint.inh_scratch[p].turn != 0 {
                 continue;
             }

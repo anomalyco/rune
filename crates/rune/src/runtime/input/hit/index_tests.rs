@@ -15,7 +15,7 @@ fn brute_authored_opaque(core: &RuntimeCore, mut j: usize) -> bool {
         if core.tree.nodes[j].vis.opacity <= 0.001 {
             return false;
         }
-        let Some(p) = core.tree.nodes[j].parent else {
+        let Some(p) = core.tree.nodes[j].parent() else {
             return true;
         };
         j = p;
@@ -139,13 +139,13 @@ fn brute_textbox_input(core: &RuntimeCore, i: usize) -> Option<usize> {
     if core.tree.nodes[i].input.is_some() {
         return core.can_focus(i).then_some(i);
     }
-    if core.tree.nodes[i].role != "textbox" {
+    if core.tree.nodes[i].role() != "textbox" {
         return None;
     }
     let mut inputs = (0..core.tree.nodes.len()).filter(|&j| {
         core.tree.nodes[j].input.is_some()
             && core.can_focus(j)
-            && std::iter::successors(core.tree.nodes[j].parent, |&p| core.tree.nodes[p].parent)
+            && std::iter::successors(core.tree.nodes[j].parent(), |&p| core.tree.nodes[p].parent())
                 .any(|p| p == i)
     });
     let first = inputs.next()?;

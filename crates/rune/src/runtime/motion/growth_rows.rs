@@ -13,7 +13,7 @@ pub(in crate::runtime) fn virtual_growth_origin_in(
     let n = &nodes[i];
     if n.virtual_list() && n.growth.is_some() && motion.stacks.contains_key(&n.id) {
         virtuals
-            .get(&n.path)
+            .get(n.path.as_str())
             .filter(|v| v.uses_growth_rows())
             .map_or(0.0, |v| v.before_f64)
     } else {
@@ -27,8 +27,8 @@ impl RuntimeCore {
     /// Keeps lifted steps from peeking into the row's own top padding above the header.
     pub(in crate::runtime) fn fold_lift_clip_top(&self, i: usize) -> f32 {
         let Some(path) = self.motion.fold_headers.get(&self.tree.nodes[i].id) else { return 0.0 };
-        let Some(&h) = self.tree.path_ids.get(path).and_then(|id| self.tree.node_index.get(id)) else { return 0.0 };
-        let inside = std::iter::successors(self.tree.nodes[h].parent, |&p| self.tree.nodes[p].parent).any(|p| p == i);
+        let Some(&h) = self.tree.path_ids.get(path.as_str()).and_then(|id| self.tree.node_index.get(id)) else { return 0.0 };
+        let inside = std::iter::successors(self.tree.nodes[h].parent(), |&p| self.tree.nodes[p].parent()).any(|p| p == i);
         if !inside { return 0.0; }
         (self.tree.nodes[h].target[1] - self.tree.nodes[i].target[1]).max(0.0)
     }
@@ -50,13 +50,13 @@ impl RuntimeCore {
     #[inline]
     pub(in crate::runtime) fn virtual_child_sub_err(&self, i: usize) -> f64 {
         let n = &self.tree.nodes[i];
-        let Some(p) = n.parent else { return 0.0 };
+        let Some(p) = n.parent() else { return 0.0 };
         let pn = &self.tree.nodes[p];
         if !pn.virtual_list() || pn.growth.is_none() || self.is_exiting(n.id) || !self.motion.stacks.contains_key(&pn.id) {
             return 0.0;
         }
         let origin = self.commit.virtuals
-            .get(&pn.path)
+            .get(pn.path.as_str())
             .filter(|v| v.uses_growth_rows())
             .map_or(0.0, crate::el::virtual_list::VirtualList::taffy_before);
         if origin == 0.0 {
@@ -82,7 +82,7 @@ impl RuntimeCore {
             let Some(&ci) = self.tree.node_index.get(cid) else { continue };
             let Some(spec) = self.tree.nodes[ci].growth.as_deref().copied() else { continue };
             let (origin, taffy_before) = self.commit.virtuals
-                .get(&self.tree.nodes[ci].path)
+                .get(self.tree.nodes[ci].path.as_str())
                 .filter(|v| v.uses_growth_rows())
                 .map_or((0.0, 0.0), |v| (v.before_f64, v.taffy_before()));
             // `v.before_f64` stays out of `f32` `row_dy[ci]` so small animated row shifts are not
@@ -158,11 +158,11 @@ impl RuntimeCore {
         for idx in 0..self.paint.row_lifts().len() {
             let (ri, lift) = self.paint.row_lifts()[idx];
             let mut k = ri + 1;
-            while k < n_nodes && self.tree.nodes[k].parent.is_some_and(|p| p >= ri) {
-                if self.tree.nodes[k].parent == Some(ri) { self.paint.row_dy[k] -= lift; }
+            while k < n_nodes && self.tree.nodes[k].parent().is_some_and(|p| p >= ri) {
+                if self.tree.nodes[k].parent() == Some(ri) { self.paint.row_dy[k] -= lift; }
                 k += 1;
             }
-            let header = self.motion.fold_headers.get(&self.tree.nodes[ri].id).and_then(|p| self.tree.path_ids.get(p)).and_then(|id| self.tree.node_index.get(id));
+            let header = self.motion.fold_headers.get(&self.tree.nodes[ri].id).and_then(|p| self.tree.path_ids.get(p.as_str())).and_then(|id| self.tree.node_index.get(id));
             if let Some(&h) = header.filter(|&&h| h > ri && h < k) { self.paint.row_dy[h] += lift; }
         }
         // `El::ride_bottom`: an element rides its growth row's presented bottom, never above
@@ -170,7 +170,7 @@ impl RuntimeCore {
         if any_row_unsettled {
             for i in 0..n_nodes {
                 let Some(min_top) = self.tree.nodes[i].cold.get().and_then(|c| c.ride_bottom) else { continue };
-                let mut cur = self.tree.nodes[i].parent;
+                let mut cur = self.tree.nodes[i].parent();
                 while let Some(anc) = cur {
                     if self.tree.nodes[anc].scroll.is_some() { break; }
                     if self.paint.row_h[anc] >= 0.0 && self.tree.nodes[anc].growth.is_none() {
@@ -182,7 +182,7 @@ impl RuntimeCore {
                         }
                         break;
                     }
-                    cur = self.tree.nodes[anc].parent;
+                    cur = self.tree.nodes[anc].parent();
                 }
             }
         }
@@ -201,7 +201,7 @@ impl RuntimeCore {
     /// needn't sit in one run after it.
     fn holds_exiting(&self, ri: usize) -> bool {
         let inside = |mut i: usize| loop {
-            match self.tree.nodes[i].parent {
+            match self.tree.nodes[i].parent() {
                 Some(p) if p == ri => return true,
                 Some(p) if p > ri => i = p,
                 _ => return false,

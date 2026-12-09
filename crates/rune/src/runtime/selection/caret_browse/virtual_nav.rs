@@ -118,7 +118,7 @@ impl RuntimeCore {
             let row_key = v.keys.get(next_row)?.clone();
             return Some(Target {
                 scope: Scope::default(),
-                host_path,
+                host_path: host_path.to_string(),
                 list_path: ve.list_path,
                 row_index: next_row,
                 row_key,
@@ -149,7 +149,7 @@ impl RuntimeCore {
                 if !v.keys.is_empty() && !v.range.contains(&0) {
                     return Some(Target {
                         scope: Scope::default(),
-                        host_path,
+                        host_path: host_path.to_string(),
                         list_path,
                         row_index: 0,
                         row_key: v.keys[0].clone(),
@@ -177,7 +177,7 @@ impl RuntimeCore {
                 if !v.range.contains(&last) {
                     return Some(Target {
                         scope: Scope::default(),
-                        host_path,
+                        host_path: host_path.to_string(),
                         list_path,
                         row_index: last,
                         row_key: v.keys[last].clone(),
@@ -213,7 +213,7 @@ impl RuntimeCore {
             }
             Some(Target {
                 scope: Scope::default(),
-                host_path,
+                host_path: host_path.to_string(),
                 list_path: list_path.clone(),
                 row_index: 0,
                 row_key: v.keys[0].clone(),
@@ -236,7 +236,7 @@ impl RuntimeCore {
             }
             Some(Target {
                 scope: Scope::default(),
-                host_path,
+                host_path: host_path.to_string(),
                 list_path: list_path.clone(),
                 row_index: last,
                 row_key: v.keys[last].clone(),
@@ -314,7 +314,7 @@ impl RuntimeCore {
         let row_key = v.keys.get(target_row)?.clone();
         Some(Target {
             scope: Scope::default(),
-            host_path: self.tree.nodes[host].path.clone(),
+            host_path: self.tree.nodes[host].path.to_string(),
             list_path,
             row_index: target_row,
             row_key,
@@ -333,7 +333,7 @@ impl RuntimeCore {
         let row_index = v.index_of(&t.row_key)?;
         Some(Target {
             scope: Scope::default(),
-            host_path: self.tree.nodes[host].path.clone(),
+            host_path: self.tree.nodes[host].path.to_string(),
             list_path: t.list_path.clone(),
             row_index,
             row_key: t.row_key.clone(),
@@ -394,7 +394,7 @@ impl RuntimeCore {
         let row_key = v.keys.get(row_index)?.clone();
         Some(Target {
             scope: Scope::default(),
-            host_path,
+            host_path: host_path.to_string(),
             list_path,
             row_index,
             row_key,
@@ -639,7 +639,7 @@ impl RuntimeCore {
             Landing::End => (last, self.content_of(last).len(), parley::Affinity::Downstream),
             Landing::WordForward => {
                 let byte = if cfg!(any(target_os = "macos", target_os = "ios"))
-                    && let Some(spec) = self.tree.nodes[first].text.as_ref()
+                    && let Some(spec) = self.tree.nodes[first].text()
                 {
                     let pills = pill_ranges(spec);
                     crate::edit::next_word_in(spec.content_str(), 0, &pills)
@@ -649,7 +649,7 @@ impl RuntimeCore {
                 (first, byte, parley::Affinity::Downstream)
             }
             Landing::WordBackward => {
-                let byte = self.tree.nodes[last].text.as_ref().map_or(0, |spec| {
+                let byte = self.tree.nodes[last].text().map_or(0, |spec| {
                     let pills = pill_ranges(spec);
                     crate::edit::prev_word_in(spec.content_str(), spec.content_str().len(), &pills)
                 });
@@ -658,13 +658,13 @@ impl RuntimeCore {
             Landing::TopAtX(gx) => {
                 let chosen = nearest_band(true, gx);
                 let (b, aff) = self.edge_hit_unscrolled(chosen, gx, true);
-                let pills = self.tree.nodes[chosen].text.as_deref().map(pill_ranges).unwrap_or_default();
+                let pills = self.tree.nodes[chosen].text_spec().map(pill_ranges).unwrap_or_default();
                 (chosen, snap_out_of_pill(&pills, b, true), aff)
             }
             Landing::BottomAtX(gx) => {
                 let chosen = nearest_band(false, gx);
                 let (b, aff) = self.edge_hit_unscrolled(chosen, gx, false);
-                let pills = self.tree.nodes[chosen].text.as_deref().map(pill_ranges).unwrap_or_default();
+                let pills = self.tree.nodes[chosen].text_spec().map(pill_ranges).unwrap_or_default();
                 (chosen, snap_out_of_pill(&pills, b, false), aff)
             }
             Landing::PageAt { goal_x, list_y, down } => {
@@ -690,7 +690,7 @@ impl RuntimeCore {
                 } else {
                     self.hit_unscrolled(chosen, goal_x, target_y)
                 };
-                let pills = self.tree.nodes[chosen].text.as_deref().map(pill_ranges).unwrap_or_default();
+                let pills = self.tree.nodes[chosen].text_spec().map(pill_ranges).unwrap_or_default();
                 (chosen, snap_out_of_pill(&pills, b, down), aff)
             }
             Landing::ExactOffset { offset } => {

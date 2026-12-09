@@ -124,10 +124,11 @@ pub(in crate::runtime) fn clear_old_nodes(
                 let stub = &*ptr.add(k);
                 debug_assert!(
                     stub.is_moved_stub()
-                        && stub.path.capacity() == 0
+                        && stub.path.is_empty()
+                        && stub.path.as_rc().is_none()
                         && stub.key.is_none()
-                        && stub.text.is_none()
-                        && stub.text_layout.is_none()
+                        && stub.text().is_none()
+                        && stub.text_layout().is_none()
                         && stub.input.is_none()
                         && stub.focus.is_empty()
                         && stub.handlers.is_empty()

@@ -496,7 +496,7 @@ impl RuntimeCore {
                 .and_then(|key| self.wheel_scroll_viewport(i, key))
                 .filter(|&j| j != i);
             handed |= hand.is_some();
-            cur = hand.or_else(|| self.tree.nodes[i].parent);
+            cur = hand.or_else(|| self.tree.nodes[i].parent());
         }
         at_end_fallback
     }
@@ -524,7 +524,7 @@ impl RuntimeCore {
         let id = self.tree.nodes[i].id;
         let st = self.scroll.scrolls.get(&id)?;
         let clip = self
-            .screen_clip_of_parent(self.tree.nodes[i].parent)
+            .screen_clip_of_parent(self.tree.nodes[i].parent())
             .map(|v| v / self.env.scale);
         let [left, top, right, bottom] = intersect(
             intersect(self.drawn_edges(i), clip),

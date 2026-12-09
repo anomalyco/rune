@@ -238,7 +238,7 @@ impl timer_wake::FrameState {
         // values they leave nothing to sample on a later visible frame.
         let mut sampled = false;
         let mut visit = |node: &Node| {
-            let tc = node.text.as_ref().and_then(|t| t.cold.get());
+            let tc = node.text().and_then(|t| t.cold.get());
             let text = tc.and_then(|c| c.live.as_ref()).map(|t| &t.source);
             let vc = node.vis.cold.get();
             let pixels = vc.and_then(|v| v.pixels.as_ref()).map(|p| &p.source);
@@ -305,9 +305,10 @@ impl timer_wake::FrameState {
             let is_fixed_box = fixed_taffy_box(taffy, nodes, i);
             {
                 let node = &mut nodes[i];
-                if let Some(spec) = &mut node.text
-                    && let Some(live) = &spec.cold.live
+                if let Some(tn) = node.text_node.as_deref_mut()
+                    && let Some(live) = tn.spec.cold.live.clone()
                 {
+                    let spec = &mut tn.spec;
                     let cold = &mut *node.cold;
                     let seen = &mut cold.live_text_seen;
                     if let Some((live_text, instant)) = live.read_mode(seen) {
@@ -318,11 +319,11 @@ impl timer_wake::FrameState {
                             if !spec.cold.live_reflow && cold.live_placeholder.is_none() {
                                 let (single_line_size, single_line_baseline) = (!spec.wrap && cold.elided.is_none())
                                     .then(|| {
-                                        let TextLayout::Single(l) = node.text_layout.as_ref()? else { return None };
+                                        let TextLayout::Single(l) = tn.layout.as_ref()? else { return None };
                                         Some((
                                             Some((
                                                 scale.to_bits(),
-                                                node.text_epoch,
+                                                tn.epoch,
                                                 super::super::commit::text_layout::text_width(l.full_width()) / scale,
                                                 super::super::commit::text_layout::clamped_height(l, spec, scale) / scale,
                                             )),
@@ -340,8 +341,8 @@ impl timer_wake::FrameState {
                                 }));
                             }
                             let cur_epoch = text.text_epoch();
-                            let old_metrics = (can_reflow && !is_fixed_box && node.text_epoch == cur_epoch && cold.elided.is_none())
-                                .then(|| single_line_metrics(node.text_layout.as_ref(), spec, scale))
+                            let old_metrics = (can_reflow && !is_fixed_box && tn.epoch == cur_epoch && cold.elided.is_none())
+                                .then(|| single_line_metrics(tn.layout.as_ref(), spec, scale))
                                 .flatten();
                             spec.replace_content(live_text.to_string());
                             spec.remap_inline_boxes_for_live();
@@ -354,14 +355,14 @@ impl timer_wake::FrameState {
                                     && spec.dir() != crate::text::TextDir::Fixed(crate::el::Flow::Rtl);
                                 if tabular_ok {
                                     let layout = text.layout_live_tabular_into(&spec.content, spec.style, scale, &mut cold.tabular_layout);
-                                    node.text_layout = Some(TextLayout::Single(layout));
+                                    tn.layout = Some(TextLayout::Single(layout));
                                 } else {
                                     cold.tabular_layout = None;
-                                    node.text_layout = Some(TextLayout::Single(text.layout_live(&spec.content, spec.style, scale)));
+                                    tn.layout = Some(TextLayout::Single(text.layout_live(&spec.content, spec.style, scale)));
                                 }
-                                node.text_epoch = text.text_epoch();
+                                tn.epoch = text.text_epoch();
                                 if can_reflow && !is_fixed_box {
-                                    let new_metrics = single_line_metrics(node.text_layout.as_ref(), spec, scale);
+                                    let new_metrics = single_line_metrics(tn.layout.as_ref(), spec, scale);
                                     if old_metrics.is_none() || old_metrics != new_metrics {
                                         self.live_text_reflows.push(super::super::commit::live_size::LiveTextReflow {
                                             id: node.id,
@@ -380,7 +381,7 @@ impl timer_wake::FrameState {
                                 // Defer re-wrapping/elision until after Taffy assigns the new box width.
                                 cold.tabular_layout = None;
                                 cold.elided = None;
-                                node.text_layout = None;
+                                node.set_text_layout(None);
                                 deferred_reflow = true;
                                 self.live_text_reflows.push(super::super::commit::live_size::LiveTextReflow {
                                     id: node.id,
@@ -524,7 +525,7 @@ impl timer_wake::FrameState {
                         let p = match bound.property {
                             Property::Fill => { node.vis.fill = c; P_FILL }
                             Property::TextColor => {
-                                if let Some(spec) = &mut node.text { if spec.color != c { spec.color = c; } }
+                                if let Some(tn) = node.text_node.as_deref_mut() { if tn.spec.color != c { tn.spec.color = c; } }
                                 else if node.vis.icon.as_ref().is_some_and(|(_, ic)| *ic != c) && let Some((_, ic)) = &mut node.vis.cold_mut().icon { *ic = c; }
                                 P_TEXT
                             }
@@ -638,7 +639,7 @@ fn fixed_taffy_box(taffy: &LayoutEngine, nodes: &[Node], i: usize) -> bool {
         return false;
     }
     nodes[i]
-        .parent
+        .parent()
         .is_none_or(|p| taffy::style::FlexboxContainerStyle::align_items(taffy.style(nodes[p].taffy)) != taffy::style::AlignItems::BASELINE)
 }
 

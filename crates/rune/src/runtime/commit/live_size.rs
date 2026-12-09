@@ -115,20 +115,20 @@ impl RuntimeCore {
         let clock = self.clock;
         for &i in &lists.live {
             let Some(n) = self.tree.nodes.get_mut(i) else { continue };
-            if let Some(spec) = &mut n.text
-                && spec.cold.live_reflow
-                && let Some(live) = spec.cold.live.clone()
+            if let Some(tn) = n.text_node.as_deref_mut()
+                && tn.spec.cold.live_reflow
+                && let Some(live) = tn.spec.cold.live.clone()
                 && live.is_dirty(n.cold.get().and_then(|c| c.live_text_seen))
                 && let Some((cur, _)) = live.read_mode(&mut n.cold.live_text_seen)
-                && spec.source_text() != &*cur
+                && tn.spec.source_text() != &*cur
             {
-                spec.replace_content(cur.to_string());
-                spec.remap_inline_boxes_for_live();
-                spec.apply_case();
+                tn.spec.replace_content(cur.to_string());
+                tn.spec.remap_inline_boxes_for_live();
+                tn.spec.apply_case();
                 let cold = &mut *n.cold;
                 cold.tabular_layout = None;
                 cold.elided = None;
-                n.text_layout = None;
+                tn.layout = None;
                 self.frame.live_text_reflows.push(LiveTextReflow {
                     id: n.id,
                     instant: true,
@@ -246,7 +246,7 @@ impl RuntimeCore {
                 if !v.uses_growth_rows() {
                     continue;
                 }
-                let Some(&lid) = self.tree.path_ids.get(p) else { continue };
+                let Some(&lid) = self.tree.path_ids.get(p.as_str()) else { continue };
                 let tb = v.taffy_before();
                 if prev_before_len < prev_before_inline.len() {
                     prev_before_inline[prev_before_len] = (lid, tb);
@@ -276,7 +276,7 @@ impl RuntimeCore {
                 self.commit.layout.set_style_and_mark_ancestors(
                     n.taffy,
                     orig.clone(),
-                    std::iter::successors(n.parent, |&p| self.tree.nodes[p].parent)
+                    std::iter::successors(n.parent(), |&p| self.tree.nodes[p].parent())
                         .map(|p| self.tree.nodes[p].taffy),
                 );
             }
@@ -307,7 +307,7 @@ impl RuntimeCore {
             self.commit.layout.set_style_and_mark_ancestors(
                 n.taffy,
                 style,
-                std::iter::successors(n.parent, |&p| self.tree.nodes[p].parent)
+                std::iter::successors(n.parent(), |&p| self.tree.nodes[p].parent())
                     .map(|p| self.tree.nodes[p].taffy),
             );
         }
@@ -336,23 +336,23 @@ impl RuntimeCore {
 
         for i in 0..present_len {
             if let Some(fit) = all_nodes[i].cold.get().and_then(|c| c.aspect_fit.as_deref()) {
-                let parent_row = all_nodes[i].parent.is_some_and(|p| {
+                let parent_row = all_nodes[i].parent().is_some_and(|p| {
                     matches!(taffy.style(all_nodes[p].taffy).flex_direction(), FlexDirection::Row | FlexDirection::RowReverse)
                 });
                 taffy.set_style_and_mark_ancestors(
                     all_nodes[i].taffy,
                     fit_room(&fit.1, parent_row),
-                    std::iter::successors(all_nodes[i].parent, |&p| all_nodes[p].parent).map(|p| all_nodes[p].taffy),
+                    std::iter::successors(all_nodes[i].parent(), |&p| all_nodes[p].parent()).map(|p| all_nodes[p].taffy),
                 );
             }
         }
         let mut text_epoch = self.text.text_epoch();
         for n in all_nodes[..present_len].iter().filter(|n| {
-            n.text.as_ref().is_some_and(|t| t.redacted || n.text_epoch != text_epoch)
+            n.text().is_some_and(|t| t.redacted || n.text_epoch() != text_epoch)
         }) {
             taffy.mark_dirty_and_ancestors(
                 n.taffy,
-                std::iter::successors(n.parent, |&p| all_nodes[p].parent).map(|p| all_nodes[p].taffy),
+                std::iter::successors(n.parent(), |&p| all_nodes[p].parent()).map(|p| all_nodes[p].taffy),
             );
         }
 
@@ -376,10 +376,10 @@ impl RuntimeCore {
                         break;
                     }
                     text_epoch = now_epoch;
-                    for n in nodes.iter().filter(|n| n.text.is_some()) {
+                    for n in nodes.iter().filter(|n| n.text().is_some()) {
                         taffy.mark_dirty_and_ancestors(
                             n.taffy,
-                            std::iter::successors(n.parent, |&p| nodes[p].parent).map(|p| nodes[p].taffy),
+                            std::iter::successors(n.parent(), |&p| nodes[p].parent()).map(|p| nodes[p].taffy),
                         );
                     }
                     trailing_sizes = inline::measure_trailing_children(&mut taffy, nodes, &mut self.text, scale);
@@ -404,7 +404,7 @@ impl RuntimeCore {
                         taffy.set_style_and_mark_ancestors(
                             n.taffy,
                             style,
-                            std::iter::successors(n.parent, |&p| nodes[p].parent).map(|p| nodes[p].taffy),
+                            std::iter::successors(n.parent(), |&p| nodes[p].parent()).map(|p| nodes[p].taffy),
                         );
                         refit = true;
                     }
@@ -437,7 +437,7 @@ impl RuntimeCore {
             let nodes = &mut all_nodes[..present_len];
             let cur_epoch = self.text.text_epoch();
             for i in 0..present_len {
-                if nodes[i].text.is_none() {
+                if nodes[i].text().is_none() {
                     continue;
                 }
                 let (old_local, old_inset) = prev[i];
@@ -456,25 +456,25 @@ impl RuntimeCore {
                     taffy.set_style_and_mark_ancestors(
                         n.taffy,
                         orig,
-                        std::iter::successors(n.parent, |&p| nodes[p].parent).map(|p| nodes[p].taffy),
+                        std::iter::successors(n.parent(), |&p| nodes[p].parent()).map(|p| nodes[p].taffy),
                     );
                 }
             }
             for i in 0..present_len {
                 if let Some(fit) = nodes[i].cold.get().and_then(|c| c.aspect_fit.as_deref()) {
-                    let parent_row = nodes[i].parent.is_some_and(|p| {
+                    let parent_row = nodes[i].parent().is_some_and(|p| {
                         matches!(taffy.style(nodes[p].taffy).flex_direction(), FlexDirection::Row | FlexDirection::RowReverse)
                     });
                     taffy.set_style_and_mark_ancestors(
                         nodes[i].taffy,
                         fit_room(&fit.1, parent_row),
-                        std::iter::successors(nodes[i].parent, |&p| nodes[p].parent).map(|p| nodes[p].taffy),
+                        std::iter::successors(nodes[i].parent(), |&p| nodes[p].parent()).map(|p| nodes[p].taffy),
                     );
                 }
-                if nodes[i].text.is_some() {
+                if nodes[i].text().is_some() {
                     taffy.mark_dirty_and_ancestors(
                         nodes[i].taffy,
-                        std::iter::successors(nodes[i].parent, |&p| nodes[p].parent).map(|p| nodes[p].taffy),
+                        std::iter::successors(nodes[i].parent(), |&p| nodes[p].parent()).map(|p| nodes[p].taffy),
                     );
                 }
             }
@@ -500,13 +500,13 @@ impl RuntimeCore {
                 let resized = (width - stack.width).abs() > 0.01;
                 stack.width = width;
                 stack.gap = crate::el::virtual_list::gap_y(taffy.style(all_nodes[ci].taffy));
-                if let Some(v) = self.commit.virtuals.get(&all_nodes[ci].path) {
+                if let Some(v) = self.commit.virtuals.get(all_nodes[ci].path.as_str()) {
                     stack.viewport_height = v.viewport;
                 }
                 let mut first_row = None;
                 let mut last_row = None;
                 for j in ci + 1..present_len {
-                    let Some(p) = all_nodes[j].parent else { break };
+                    let Some(p) = all_nodes[j].parent() else { break };
                     if p < ci {
                         break;
                     }
@@ -558,8 +558,8 @@ impl RuntimeCore {
             let mut scene_rect = n.local;
             let mut before_changed = false;
             if has_virtual_lists
-                && let Some(p) = n.parent
-                && let Some(v) = self.commit.virtuals.get(&all_nodes[p].path)
+                && let Some(p) = n.parent()
+                && let Some(v) = self.commit.virtuals.get(all_nodes[p].path.as_str())
                 && v.uses_growth_rows()
             {
                 let tb = v.taffy_before();
@@ -609,8 +609,8 @@ impl RuntimeCore {
                 }
                 let moved = all_nodes[i].local != prev[i].0
                     || (i + 1..present_len)
-                        .take_while(|&j| all_nodes[j].parent.is_some_and(|p| p >= i))
-                        .any(|j| all_nodes[j].parent == Some(i) && all_nodes[j].local != prev[j].0);
+                        .take_while(|&j| all_nodes[j].parent().is_some_and(|p| p >= i))
+                        .any(|j| all_nodes[j].parent() == Some(i) && all_nodes[j].local != prev[j].0);
                 if moved
                     && let Some(st) = self.scroll.scrolls.get_mut(&all_nodes[i].id)
                 {

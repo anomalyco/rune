@@ -409,7 +409,7 @@ fn input_scroll_prunes_on_direct_unmount_and_keeps_mounted_sibling() {
         rt.frame(0.0);
         let gone_path = rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some("gone")).unwrap().path.clone();
         let stay_path = rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some("stay")).unwrap().path.clone();
-        assert!(rt.edit.input_scroll[&gone_path] > 100.0, "gone input scrolled");
+        assert!(rt.edit.input_scroll[gone_path.as_str()] > 100.0, "gone input scrolled");
 
         // Directly unmount the scrolled focused input without blurring it first, while focusing its sibling.
         rt.update(|s, tx| {
@@ -419,10 +419,10 @@ fn input_scroll_prunes_on_direct_unmount_and_keeps_mounted_sibling() {
         });
         rt.frame(1.0 / 60.0);
         assert!(
-            !rt.edit.input_scroll.contains_key(&gone_path),
+            !rt.edit.input_scroll.contains_key(gone_path.as_str()),
             "direct unmount (reduced_motion={reduced_motion}, tx_instant={tx_instant}) must prune input_scroll",
         );
-        let stay_scroll = rt.edit.input_scroll.get(&stay_path).copied().unwrap_or(0.0);
+        let stay_scroll = rt.edit.input_scroll.get(stay_path.as_str()).copied().unwrap_or(0.0);
         assert!(stay_scroll > 100.0, "mounted single-line sibling must scroll and stay tracked");
 
         // An unrelated commit keeps the mounted single-line field's input_scroll intact.
@@ -431,7 +431,7 @@ fn input_scroll_prunes_on_direct_unmount_and_keeps_mounted_sibling() {
             if tx_instant { tx.instant(); }
         });
         rt.frame(1.0 / 60.0);
-        assert_eq!(rt.edit.input_scroll.get(&stay_path).copied(), Some(stay_scroll));
+        assert_eq!(rt.edit.input_scroll.get(stay_path.as_str()).copied(), Some(stay_scroll));
 
         // Directly unmounting the remaining scrolled focused field leaves input_scroll empty.
         rt.update(|s, tx| {
@@ -468,20 +468,20 @@ fn input_scroll_prunes_when_unpainted_exit_finishes() {
     let mut rt = Runtime::new(S { present: true, edit }, view, (200.0, 80.0), Env::new(false, 2.0));
     rt.frame(0.0);
     let path = rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some("fading")).unwrap().path.clone();
-    assert!(rt.edit.input_scroll[&path] > 100.0, "input scrolled before unmount");
+    assert!(rt.edit.input_scroll[path.as_str()] > 100.0, "input scrolled before unmount");
 
     // Start an animated exit without painting it (as when scrolled out of view).
     rt.state.present = false;
     rt.commit(&Tx::default());
     assert!(rt.tree.nodes.iter().any(|n| n.path == path), "field stays mounted while exiting");
-    assert!(rt.edit.input_scroll.contains_key(&path), "commit keeps input_scroll while exiting node is still in tree");
+    assert!(rt.edit.input_scroll.contains_key(path.as_str()), "commit keeps input_scroll while exiting node is still in tree");
 
     // Once the exit finishes and prunes with no further commit, input_scroll is cleaned up too.
     rt.scene.set_time(10.0);
     rt.scene.frame();
     rt.prune_exited();
     assert!(!rt.tree.nodes.iter().any(|n| n.path == path), "field finished exiting");
-    assert!(!rt.edit.input_scroll.contains_key(&path), "prune_exited must prune finished exiting field's input_scroll");
+    assert!(!rt.edit.input_scroll.contains_key(path.as_str()), "prune_exited must prune finished exiting field's input_scroll");
 }
 
 #[test]
@@ -509,12 +509,12 @@ fn input_scroll_prunes_on_multiline_replacement_and_stays_bounded_across_unmount
     let mut rt = Runtime::new(S { key_id: Some(0), single_line: true, edit }, view, (200.0, 80.0), Env::new(true, 2.0));
     rt.frame(0.0);
     let path0 = rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some("field-0")).unwrap().path.clone();
-    assert!(rt.edit.input_scroll[&path0] > 100.0);
+    assert!(rt.edit.input_scroll[path0.as_str()] > 100.0);
 
     // Switching the same path to multi-line prunes its stale single-line scroll entry.
     rt.update(|s, _| s.single_line = false);
     rt.frame(1.0 / 60.0);
-    assert!(!rt.edit.input_scroll.contains_key(&path0), "multi-line replacement must prune stale input_scroll");
+    assert!(!rt.edit.input_scroll.contains_key(path0.as_str()), "multi-line replacement must prune stale input_scroll");
 
     // Repeated direct mounts and unmounts of distinct keyed focused inputs never accumulate entries.
     for k in 1..=40 {

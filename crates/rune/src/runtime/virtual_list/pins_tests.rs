@@ -537,7 +537,7 @@ fn select_all_and_scroll(rt: &mut crate::Runtime<Lists>, name: &'static str, y: 
 /// Moves list `name` straight into its nested rows and runs the real remount on its own.
 fn remount_into_nested(rt: &mut crate::Runtime<Lists>, name: &str) -> bool {
     let scroll = rt.commit.virtuals[&list_path(rt, name)].scroll_path.clone();
-    let id = rt.tree.path_ids[&scroll];
+    let id = rt.tree.path_ids[scroll.as_str()];
     rt.scroll.scrolls.get_mut(&id).expect("the list's scroll").offset = ((NESTED + 20) as f32 * ROW_H) as f64;
     rt.remount_falls_back()
 }

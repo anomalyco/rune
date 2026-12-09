@@ -107,7 +107,7 @@ fn spellcheck_multiline_field_off_viewport_clip_above_and_below_does_not_panic()
     rt_above.frame(0.0);
     let idx_above = find_field_node(&rt_above, "composer");
     assert!(
-        matches!(rt_above.tree.nodes[idx_above].text_layout, Some(crate::text::TextLayout::Paragraphs(_))),
+        matches!(rt_above.tree.nodes[idx_above].text_layout(), Some(crate::text::TextLayout::Paragraphs(_))),
         "multi-line text_input must use TextLayout::Paragraphs"
     );
 
@@ -123,7 +123,7 @@ fn spellcheck_multiline_field_off_viewport_clip_above_and_below_does_not_panic()
     rt_below.frame(0.016);
     let idx_below = find_field_node(&rt_below, "composer");
     assert!(
-        matches!(rt_below.tree.nodes[idx_below].text_layout, Some(crate::text::TextLayout::Paragraphs(_))),
+        matches!(rt_below.tree.nodes[idx_below].text_layout(), Some(crate::text::TextLayout::Paragraphs(_))),
         "scrolled multi-line text_input must use TextLayout::Paragraphs"
     );
 }
@@ -159,7 +159,7 @@ fn spellcheck_multiline_field_with_display_transforms_and_empty_clip_does_not_pa
     rt.frame(0.0);
     let idx = find_field_node(&rt, "composer");
     assert!(
-        matches!(rt.tree.nodes[idx].text_layout, Some(crate::text::TextLayout::Paragraphs(_))),
+        matches!(rt.tree.nodes[idx].text_layout(), Some(crate::text::TextLayout::Paragraphs(_))),
         "multi-line transformed text_input must use TextLayout::Paragraphs"
     );
     assert!(
@@ -199,7 +199,7 @@ fn paint_text_field_empty_inverted_and_off_viewport_shown_bands_skip_marks_and_p
         rt.frame(0.0);
         let idx = find_field_node(&rt, "composer");
         assert!(matches!(
-            rt.tree.nodes[idx].text_layout,
+            rt.tree.nodes[idx].text_layout(),
             Some(crate::text::TextLayout::Paragraphs(_))
         ));
 
@@ -339,7 +339,7 @@ fn render_align_pair(case: AlignPairCase, scale: f32) -> ((f32, f32), (f32, f32)
     let inset = rt.tree.nodes[empty_idx].inset;
     let filled_idx = find_field_node(&rt, "filled");
     let flow = rt.tree.nodes[filled_idx]
-        .text_layout
+        .text_layout()
         .as_ref()
         .expect("filled layout")
         .view()

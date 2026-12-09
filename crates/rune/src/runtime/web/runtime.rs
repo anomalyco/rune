@@ -309,9 +309,9 @@ impl RuntimeCore {
     }
 
     fn credential_scope(&self, idx: usize) -> Option<usize> {
-        std::iter::successors(self.tree.nodes[idx].parent, |&p| self.tree.nodes[p].parent).find(|&p| {
+        std::iter::successors(self.tree.nodes[idx].parent(), |&p| self.tree.nodes[p].parent()).find(|&p| {
             let n = &self.tree.nodes[p];
-            n.role == "form" || n.role == "dialog" || n.role == "alertdialog"
+            n.role() == "form" || n.role() == "dialog" || n.role() == "alertdialog"
         })
     }
 
@@ -352,7 +352,7 @@ impl RuntimeCore {
                 };
                 if prefer {
                     best = Some((prio, j, CredentialPeer {
-                        key: self.tree.nodes[j].path.clone(),
+                        key: self.tree.nodes[j].path.to_string(),
                         secure: false,
                         autofill,
                         html_type,
@@ -369,7 +369,7 @@ impl RuntimeCore {
                 let Some(inp) = eligible(j) else { continue };
                 if !inp.edit.is_secure() { continue; }
                 let peer = CredentialPeer {
-                    key: self.tree.nodes[j].path.clone(),
+                    key: self.tree.nodes[j].path.to_string(),
                     secure: true,
                     autofill: inp.autofill.map_or("current-password", crate::Autofill::as_html),
                     html_type: "password",
@@ -392,7 +392,7 @@ impl RuntimeCore {
     fn focused_input_test_id(&self) -> &str {
         self.focused_index()
             .and_then(|idx| self.tree.nodes.get(idx))
-            .filter(|n| n.role != "combobox")
+            .filter(|n| n.role() != "combobox")
             .and_then(|n| n.a11y.more.as_deref())
             .and_then(|m| m.test_id.as_deref())
             .unwrap_or("")

@@ -266,7 +266,7 @@ fn text_input_styled_decorations_remap_ime_secure_case_isolate_paragraphs_and_li
 
     let decos_of = |rt: &Runtime<App>| {
         rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some("field")).unwrap()
-            .text.as_ref().unwrap().cold.text_decorations.clone()
+            .text().unwrap().cold.text_decorations.clone()
     };
     assert_eq!(decos_of(&rt), vec![deco]);
 

@@ -164,7 +164,7 @@ fn live_only_does_not_cancel_poll_update_or_later_event_commits() {
         rt.frame(0.0);
         assert_eq!(rt.state.count, 1);
         assert!(rt.stats.commits > before);
-        assert_eq!(rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some("count")).unwrap().text.as_ref().unwrap().content, "1");
+        assert_eq!(rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some("count")).unwrap().text().unwrap().content, "1");
     }
 }
 
@@ -206,7 +206,7 @@ fn debug_check_does_not_blame_live_only_for_layout_feedback_before_a_key() {
     // forces the queue's mid-frame commit rather than the final commit.
     rt.tree.nodes[0].handlers.on_layout = Some(Rc::new(|s, _, _| s.cast::<S>().unwrap().count += 1));
     rt.core_mut().nodes_replaced();
-    rt.frame.queue.push(Action::Layout(rt.tree.nodes[0].path.clone(), [0.0; 4]));
+    rt.frame.queue.push(Action::Layout(rt.tree.nodes[0].path.to_string(), [0.0; 4]));
     rt.key_up(KeyEvent { key: Key::Right, mods: Mods::default() });
     rt.key(KeyEvent { key: Key::Left, mods: Mods::default() });
     rt.frame(0.0);

@@ -157,8 +157,8 @@ impl Node {
     /// content in its layout, so it has no [`Elision`]; it only reads as cut.
     pub(crate) fn text_cut(&self, scale: f32) -> bool {
         self.elided.is_some()
-            || self.text.as_ref().is_some_and(|t| t.truncate || t.truncate_fade) && self.run_layout.is_none()
-                && self.text_layout.as_ref().is_some_and(|l| l.view().full_width() > (self.local.w - self.inset[0] - self.inset[2]).max(0.0) * scale + 0.5)
+            || self.text().is_some_and(|t| t.truncate || t.truncate_fade) && self.run_layout.is_none()
+                && self.text_layout().is_some_and(|l| l.view().full_width() > (self.local.w - self.inset[0] - self.inset[2]).max(0.0) * scale + 0.5)
     }
 }
 
@@ -197,7 +197,7 @@ pub(in crate::runtime) fn release_kept_layouts(
             let (start, len) = span_at(ri);
             let end = (start + len).min(old.len());
             for o in &mut old[oi..end] {
-                o.text_layout = None;
+                o.set_text_layout(None);
             }
             oi = end;
             continue;
@@ -205,8 +205,10 @@ pub(in crate::runtime) fn release_kept_layouts(
         let idx = oi;
         let o = &mut old[idx];
         oi += 1;
-        let (Some(was), Some(now_idx)) = (o.text.as_deref(), taffy.mounted_node_index(o.id.0)) else { continue };
-        let laid = o.text_layout.take();
+        let Some(now_idx) = taffy.mounted_node_index(o.id.0) else { continue };
+        if !o.has_text() { continue; }
+        let laid = o.take_text_layout();
+        let Some(was) = o.text_spec() else { continue };
         if let Some(TextLayout::Single(ref l)) = laid
             && let Some(lid) = text.layout_id(l)
         {
@@ -215,13 +217,13 @@ pub(in crate::runtime) fn release_kept_layouts(
         let Some(next) = nodes.get_mut(now_idx).filter(|n| n.id == o.id) else { continue };
         // A by-paragraph field lays its next text out from this one, keeping the paragraphs
         // they share; measuring reads it there, and laying the text out replaces it.
-        if next.text_layout.is_none()
-            && (next.input.is_some() || next.text.as_ref().is_some_and(|t| t.by_paragraph(false)))
+        if next.text_layout().is_none()
+            && (next.input.is_some() || next.text().is_some_and(|t| t.by_paragraph(false)))
             && let Some(l @ TextLayout::Paragraphs(_)) = laid
         {
-            next.text_layout = Some(l);
+            next.set_text_layout(Some(l));
         }
-        if let (Some((_, shape)), Some(now)) = (was.shape(), next.text.as_deref()) && now.shape() != was.shape() && edited(was.display_str(o.input.as_deref()), now.display_str(next.input.as_deref())) {
+        if let (Some((_, shape)), Some(now)) = (was.shape(), next.text_spec()) && now.shape() != was.shape() && edited(was.display_str(o.input.as_deref()), now.display_str(next.input.as_deref())) {
             text.supersede(shape);
         }
     }
@@ -288,7 +290,7 @@ fn compute_layout_inner(
         let mut leaf_baseline: Option<(f32, f32)> = None;
         let mut out = rune_taffy::compute_leaf_layout(inputs, style, |known, avail| {
             let Some(i) = ctx else { return Size::ZERO };
-            let Some(spec) = nodes[i].text.as_ref() else {
+            let Some(spec) = nodes[i].text() else {
                 return picture_size(known, avail, nodes[i].cold.get().and_then(|c| c.pixel_aspect).unwrap_or(0.0));
             };
             if let Some(pt) = spec.positioned() {
@@ -358,8 +360,8 @@ fn compute_layout_inner(
             } else if spec.cold.live.is_some()
                 && !spec.wrap
                 && nodes[i].elided.is_none()
-                && nodes[i].text_epoch == text.text_epoch()
-                && let Some(existing) = nodes[i].text_layout.as_ref()
+                && nodes[i].text_epoch() == text.text_epoch()
+                && let Some(existing) = nodes[i].text_layout()
             {
                 existing.clone()
             } else if spec.cold.live.is_some()
@@ -404,9 +406,9 @@ fn compute_layout_inner(
                     crate::text::TextWidth::MaxContent
                 };
                 text.try_layout_custom(&input, tw, plain_wrap(spec), parley::Alignment::Start, spec.exact_lines, scale)
-                    .unwrap_or_else(|| text.layout_text(&input, is_input, scale, w.map(|w| w * scale + FIT_SLACK), parley::Alignment::Start, nodes[i].text_layout.as_ref()))
+                    .unwrap_or_else(|| text.layout_text(&input, is_input, scale, w.map(|w| w * scale + FIT_SLACK), parley::Alignment::Start, nodes[i].text_layout()))
             } else {
-                text.layout_text(&spec.as_text_input_with(nodes[i].input.as_deref(), scale), is_input, scale, w.map(|w| w * scale + FIT_SLACK), parley::Alignment::Start, nodes[i].text_layout.as_ref())
+                text.layout_text(&spec.as_text_input_with(nodes[i].input.as_deref(), scale), is_input, scale, w.map(|w| w * scale + FIT_SLACK), parley::Alignment::Start, nodes[i].text_layout())
             };
             let l = laid.view();
             // Spaces hanging past a wrapped line's end take no room, as in CSS.
@@ -456,7 +458,7 @@ fn compute_layout_inner(
             }
         });
         if let (Some(i), Some((base_pt, text_h_pt))) = (ctx, leaf_baseline)
-            && let Some(spec) = nodes[i].text.as_deref()
+            && let Some(spec) = nodes[i].text_spec()
         {
             let (top_inset, bottom_inset) = vertical_inset(style, inputs.parent_size.width);
             let origin_y = text_y(spec, top_inset, out.size.height - bottom_inset, text_h_pt);

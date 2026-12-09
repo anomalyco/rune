@@ -614,7 +614,7 @@ impl PaintState {
             (i32::from(nd.vis.paint_order), place)
         };
         let prepend = |first: &mut [usize], next: &mut [usize], i: usize| {
-            let parent = tree.nodes[i].parent.map_or(0, |p| p + 1);
+            let parent = tree.nodes[i].parent().map_or(0, |p| p + 1);
             next[i] = first[parent]; first[parent] = i;
         };
         let mut used_ranked = false;
@@ -670,7 +670,7 @@ impl PaintState {
                 if self.order_first[cur + 1] < n { cur = self.order_first[cur + 1]; continue; }
                 loop {
                     if self.order_next[cur] < n { cur = self.order_next[cur]; break; }
-                    match tree.nodes[cur].parent { Some(parent) => cur = parent, None => { cur = n; break; } }
+                    match tree.nodes[cur].parent() { Some(parent) => cur = parent, None => { cur = n; break; } }
                 }
             }
             self.order_above.clear();
@@ -678,7 +678,7 @@ impl PaintState {
             let pass_of = |mut k: usize, pos: &[u32]| -> u32 {
                 loop {
                     if pos[k] != 0 { return pos[k]; }
-                    let Some(p) = tree.nodes[k].parent else { return 0 };
+                    let Some(p) = tree.nodes[k].parent() else { return 0 };
                     k = p;
                 }
             };
@@ -716,7 +716,7 @@ impl PaintState {
                 // populated before the lifted child paints.
                 for u in 0..n {
                     if self.order_lifted_pos[u] == 0 { continue; }
-                    let Some(p) = tree.nodes[u].parent else { continue };
+                    let Some(p) = tree.nodes[u].parent() else { continue };
                     if pass_of(p, &self.order_lifted_pos) > self.order_lifted_pos[u] {
                         self.order_lifted_pos[u] = next_pass;
                         next_pass += 1;
@@ -746,7 +746,7 @@ impl PaintState {
                 loop {
                     if top == Some(i) { i = n; break; }
                     if self.order_next[i] < n { i = self.order_next[i]; break; }
-                    match tree.nodes[i].parent { Some(parent) => i = parent, None => { i = n; break; } }
+                    match tree.nodes[i].parent() { Some(parent) => i = parent, None => { i = n; break; } }
                 }
             }
         }

@@ -682,7 +682,7 @@ pub(super) fn focus_now(view: SemanticView<'_>) -> AkId {
     if let Some(id) = view.a11y().and_then(|t| t.proxy_focus) { return id; }
     let Some(i) = view.focused_index() else { return ROOT };
     let n = &view.nodes()[i];
-    let id = view.link_focus().filter(|&k| n.text.as_ref().is_some_and(|t| k < t.cold.links.len()))
+    let id = view.link_focus().filter(|&k| n.text().is_some_and(|t| k < t.cold.links.len()))
         .map_or(element_id(n.id), |k| link_id(n.id, k));
     let sent = view.a11y().is_some_and(|t| t.sent.contains_key(&id.0));
     if sent { id } else { ROOT }

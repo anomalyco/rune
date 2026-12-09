@@ -106,7 +106,7 @@ fn rect_of(rt: &Runtime<Form>, key: &str) -> [f32; 4] {
 /// Window point `(x, y)` at `frac` (`0.0..1.0`) across the glyph cluster at `byte` in `key`.
 fn point_in_cluster(rt: &Runtime<Form>, key: &str, byte: usize, frac: f32) -> (f32, f32) {
     let n = rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some(key)).unwrap();
-    let piece = n.text_layout.as_ref().unwrap().view().piece_at(byte);
+    let piece = n.text_layout().unwrap().view().piece_at(byte);
     let (l, byte) = (piece.layout, piece.shaped(byte));
     let s = rt.env.scale;
     let cl = parley::Cluster::from_byte_index(l, byte).unwrap();
@@ -379,7 +379,7 @@ fn right_half_of_char_and_pill_trailing_padding_select_the_hit_word_and_pill() {
 
     // In "pills" ("@maya hello" where 0..5 is a pill), find the trailing inline box of "@maya".
     let n = rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some("pills")).unwrap();
-    let l = n.text_layout.as_ref().and_then(crate::text::TextLayout::single).unwrap();
+    let l = n.text_layout().and_then(crate::text::TextLayout::single).unwrap();
     let s = rt.env.scale;
     let line = l.get(0).unwrap();
     let trail = line
@@ -624,8 +624,8 @@ fn clicking_centered_end_aligned_rtl_and_multiline_inputs_hits_drawn_glyphs() {
     let drawn_byte_pt = |rt: &Runtime<AlignForm>, key: &str, byte: usize| -> (f32, f32) {
         let i = rt.tree.nodes.iter().position(|n| n.key.as_deref() == Some(key)).unwrap();
         let n = &rt.tree.nodes[i];
-        let spec = n.text.as_ref().unwrap();
-        let flow = n.text_layout.as_ref().unwrap().view();
+        let spec = n.text().unwrap();
+        let flow = n.text_layout().unwrap().view();
         let s = rt.env.scale;
         let rect = rt.drawn_box(i);
         let [ox, oy] = links::origin(n, spec, flow, rect, s, 1.0);
@@ -669,7 +669,7 @@ fn clicking_centered_end_aligned_rtl_and_multiline_inputs_hits_drawn_glyphs() {
 
     // Multi-line input ignores any single-line `input_scroll` entry for its path.
     let multi_path = rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some("multi")).unwrap().path.clone();
-    rt.edit.input_scroll.insert(multi_path, 150.0);
+    rt.edit.input_scroll.insert(multi_path.to_string(), 150.0);
     let pt = drawn_byte_pt(&rt, "multi", 2);
     rt.pointer_move(pt.0, pt.1);
     rt.pointer_down(pt.0, pt.1);

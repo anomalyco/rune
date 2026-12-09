@@ -37,11 +37,11 @@ pub(crate) fn role(view: SemanticView<'_>, i: usize) -> Option<Role> {
     let n = &view.nodes()[i];
     let handlers = n.handlers.get();
     let input = n.input.as_deref();
-    let text_spec = n.text.as_deref().filter(|_| input.is_none());
+    let text_spec = n.text_spec().filter(|_| input.is_none());
     // A group that takes its own keys and no press (a game's surface: arrows, Space) is
     // no button even when it steers by drag: Return or Space doesn't press it. As the web
     // mirror has it, a labelled one stays a group.
-    let owns_keys = n.role == "group" && n.focus.key.is_some() && handlers.is_none_or(|h| h.on_press.is_none() && h.on_double_press.is_none());
+    let owns_keys = n.role() == "group" && n.focus.key.is_some() && handlers.is_none_or(|h| h.on_press.is_none() && h.on_double_press.is_none());
     let cx = RoleCtx {
         pressable: handlers.is_some_and(|h| h.has_primary()) && !owns_keys,
         focusable: view.takes_focus(n),
@@ -60,12 +60,12 @@ pub(crate) fn role(view: SemanticView<'_>, i: usize) -> Option<Role> {
     // `role("group")` with a role description, or clips/scrolls as an AccessKit proxy viewport
     // (`El::a11y_clip`, `El::a11y_scroll_y`) always enters the tree.
     let has_custom_actions = handlers.is_some_and(|h| h.custom_a11y_actions.as_deref().is_some_and(|a| !a.is_empty()));
-    roles::map(n.role, &cx).or_else(|| {
+    roles::map(n.role(), &cx).or_else(|| {
         let more = n.a11y.more.as_deref();
-        let explicit_group_rd = n.role == "group"
+        let explicit_group_rd = n.role() == "group"
             && n.a11y.explicit_group
             && more.and_then(|m| m.role_description.as_deref()).is_some_and(|s| !s.trim().is_empty());
-        let viewport = n.role == "group" && more.is_some_and(|m| m.proxy.clip || m.proxy.scroll_y.is_some());
+        let viewport = n.role() == "group" && more.is_some_and(|m| m.proxy.clip || m.proxy.scroll_y.is_some());
         (input.is_some() || view.can_focus(i) || explicit_group_rd || has_custom_actions || viewport || n.native_view.is_some()).then_some(Role::Group)
     })
 }
@@ -83,10 +83,10 @@ pub(crate) fn role_description<'a>(view: SemanticView<'a>, i: usize) -> Option<&
     if matches!(resolved, Role::GenericContainer) {
         return None;
     }
-    let has_role = if n.role == "group" {
+    let has_role = if n.role() == "group" {
         n.a11y.explicit_group || !matches!(resolved, Role::Group | Role::ScrollView)
     } else {
-        n.input.is_some() || roles::spec(n.role).is_some()
+        n.input.is_some() || roles::spec(n.role()).is_some()
     };
     has_role.then_some(desc)
 }
@@ -98,7 +98,7 @@ pub(super) fn print(view: SemanticView<'_>, i: usize, resolved_role: Role, w: &W
     let n = &nodes[i];
     let mut h = rustc_hash::FxHasher::default();
     (resolved_role as u8).hash(&mut h);
-    n.role.hash(&mut h);
+    n.role().hash(&mut h);
     n.key.hash(&mut h);
     n.label.hash(&mut h);
     n.help.hash(&mut h);
@@ -134,10 +134,10 @@ pub(super) fn print(view: SemanticView<'_>, i: usize, resolved_role: Role, w: &W
     let long_field = text::uses_long_field(view, i);
     (secure, long_field).hash(&mut h);
     let long_key = long_field.then(|| {
-        n.text.as_deref().and_then(|t| t.shape().map(|(_, k)| k))
-            .or_else(|| n.text_layout.as_ref().and_then(crate::text::TextLayout::content_key))
+        n.text_spec().and_then(|t| t.shape().map(|(_, k)| k))
+            .or_else(|| n.text_layout().and_then(crate::text::TextLayout::content_key))
     }).flatten();
-    if let Some(t) = n.text.as_deref() {
+    if let Some(t) = n.text_spec() {
         if !secure {
             if let Some(pt) = t.positioned() {
                 (
@@ -180,7 +180,7 @@ pub(super) fn print(view: SemanticView<'_>, i: usize, resolved_role: Role, w: &W
     // A text's lines come from its layout and where it scrolled; a long field's drawn lines
     // live under `lines_box_id`, whose own fingerprint tracks its layout and scroll band.
     if !long_field && !secure {
-        n.text_layout.as_ref().map(crate::text::TextLayout::address).hash(&mut h);
+        n.text_layout().map(crate::text::TextLayout::address).hash(&mut h);
     }
     if !secure {
         n.elided.map(|e| (e.head, e.tail, e.ellipsis_len)).hash(&mut h);
@@ -255,7 +255,7 @@ pub(super) fn print(view: SemanticView<'_>, i: usize, resolved_role: Role, w: &W
 /// independent of layout geometry. `None` when the element is not an active live root.
 pub(super) fn live_sig(view: SemanticView<'_>, i: usize, content_print: u64, rels: &Relations<'_>) -> Option<u64> {
     let n = &view.nodes()[i];
-    let live = n.a11y.live.or_else(|| roles::default_live(n.role))?;
+    let live = n.a11y.live.or_else(|| roles::default_live(n.role()))?;
     if live == crate::LiveRegion::Off { return None; }
     let mut h = rustc_hash::FxHasher::default();
     live.hash(&mut h);
@@ -270,7 +270,7 @@ pub(super) fn live_sig(view: SemanticView<'_>, i: usize, content_print: u64, rel
     if !secure {
         if let Some(input) = n.input.as_deref() {
             input.edit.text.hash(&mut h);
-        } else if let Some(t) = n.text.as_deref() {
+        } else if let Some(t) = n.text_spec() {
             text::spoken_text(t).hash(&mut h);
         }
     }
@@ -287,7 +287,7 @@ pub(super) fn content_prints(view: SemanticView<'_>) -> Vec<u64> {
     for j in (0..nodes.len()).rev() {
         let n = &nodes[j];
         sub[j] = mix(sub[j], tree::own_content_print(n));
-        if let Some(p) = n.parent { sub[p] = mix(sub[p], sub[j]); }
+        if let Some(p) = n.parent() { sub[p] = mix(sub[p], sub[j]); }
     }
     sub
 }
@@ -299,7 +299,7 @@ pub(super) fn build_node(view: SemanticView<'_>, i: usize, resolved_role: Role, 
     let handlers = n.handlers.get();
     let input = n.input.as_deref();
     let secure = n.is_secure();
-    let text_spec = n.text.as_deref().filter(|_| input.is_none());
+    let text_spec = n.text_spec().filter(|_| input.is_none());
     let scroll = view.scroll_state(n.id).filter(|_| n.scroll.is_some());
     let modal = handlers.is_some_and(|h| h.modal.is_some());
     let focusable = view.can_focus(i);
@@ -308,7 +308,7 @@ pub(super) fn build_node(view: SemanticView<'_>, i: usize, resolved_role: Role, 
     // open modal isn't. Actions go only where input may.
     let enabled = !view.node_disabled(i) && !n.inert;
     let actionable = enabled && view.allowed(i);
-    if let Some(key) = &n.key { node.set_author_id(key.as_str()); }
+    if let Some(key) = n.key.as_deref() { node.set_author_id(key); }
     let more = n.a11y.more.as_deref();
     // `El::labelled_by` and `El::described_by` read the words of the element they name, so
     // the relation holds wherever that element is, in or out of the tree sent.
@@ -453,7 +453,7 @@ pub(super) fn build_node(view: SemanticView<'_>, i: usize, resolved_role: Role, 
         }
     }
     if let Some(sel) = selected { node.set_selected(sel); }
-    let live = n.a11y.live.or_else(|| roles::default_live(n.role));
+    let live = n.a11y.live.or_else(|| roles::default_live(n.role()));
     match live {
         Some(crate::LiveRegion::Polite | crate::LiveRegion::Assertive)
             if tree::live_muted(view, element_id(n.id)) => node.set_live(Live::Off),
@@ -566,7 +566,7 @@ pub(crate) fn active_descendant(view: SemanticView<'_>, i: usize) -> Option<usiz
         return text::caret_active_descendant(view, i);
     };
     // Its own rows first: a row id may also key something elsewhere.
-    let inside = |j: &usize| std::iter::successors(nodes[*j].parent, |&p| nodes[p].parent).any(|p| p == i);
+    let inside = |j: &usize| std::iter::successors(nodes[*j].parent(), |&p| nodes[p].parent()).any(|p| p == i);
     let own = (i + 1..nodes.len())
         .take_while(inside)
         .find(|&j| nodes[j].named(key) && !view.subtree_exiting(j));
@@ -584,14 +584,14 @@ pub(crate) fn related_target(view: SemanticView<'_>, i: usize, key: &str) -> Opt
     let usable = |j: usize| j != i && !view.subtree_exiting(j) && in_tree(view, j);
     let mut scope = Some(i);
     while let Some(s) = scope {
-        let inside = |j: &usize| std::iter::successors(nodes[*j].parent, |&p| nodes[p].parent).any(|p| p == s);
+        let inside = |j: &usize| std::iter::successors(nodes[*j].parent(), |&p| nodes[p].parent()).any(|p| p == s);
         if let Some(j) = (s + 1..nodes.len())
             .take_while(inside)
             .find(|&j| nodes[j].named(key) && usable(j))
         {
             return Some(j);
         }
-        scope = nodes[s].parent;
+        scope = nodes[s].parent();
     }
     view.live_named(key).filter(|&j| usable(j))
 }
@@ -636,7 +636,7 @@ pub(crate) fn modal_mask(view: SemanticView<'_>) -> Option<A11yModalMask> {
             let Some(anchor) = view.anchor_of(overlay).or_else(|| view.enclosing_portal_owner_index(overlay)) else { continue };
             let end = view.subtree_end(anchor);
             for slot in &mut included[anchor..end] { *slot = true; }
-            let mut p = nodes[anchor].parent;
+            let mut p = nodes[anchor].parent();
             while let Some(a) = p {
                 let an = &nodes[a];
                 let is_modal = an.handlers.get().is_some_and(|h| h.modal.is_some());
@@ -647,17 +647,17 @@ pub(crate) fn modal_mask(view: SemanticView<'_>) -> Option<A11yModalMask> {
                 {
                     queue.push(a);
                 }
-                p = an.parent;
+                p = an.parent();
             }
         }
     }
     let mut ancestor = vec![false; n_nodes];
     for (i, &inc) in included.iter().enumerate() {
         if !inc { continue; }
-        let mut p = nodes[i].parent;
+        let mut p = nodes[i].parent();
         while let Some(j) = p.filter(|&j| !ancestor[j]) {
             ancestor[j] = true;
-            p = nodes[j].parent;
+            p = nodes[j].parent();
         }
     }
     Some(A11yModalMask { included, outer_modal, ancestor })
@@ -670,13 +670,13 @@ pub(super) fn in_tree_visible(view: SemanticView<'_>, j: usize) -> bool {
     if n.is_moved_stub() || n.a11y.hidden || n.vis.opacity <= 0.01 || view.is_exiting(n.id) || !view.scene_contains(n.id) {
         return false;
     }
-    let mut p = n.parent;
+    let mut p = n.parent();
     while let Some(a) = p {
         let an = &nodes[a];
         if an.is_moved_stub() || an.a11y.hidden || an.vis.opacity <= 0.01 || an.is_secure() || view.is_exiting(an.id) || !view.scene_contains(an.id) {
             return false;
         }
-        p = an.parent;
+        p = an.parent();
     }
     true
 }
@@ -710,15 +710,15 @@ pub(crate) fn warn_nameless(view: SemanticView<'_>) {
     let nodes = view.nodes();
     for (i, n) in nodes.iter().enumerate() {
         let field = n.input.is_some();
-        if n.path.is_empty() || n.a11y.hidden || n.inert || !(field || roles::warn_nameless(n.role)) || !view.can_focus(i) { continue; }
+        if n.path.is_empty() || n.a11y.hidden || n.inert || !(field || roles::warn_nameless(n.role())) || !view.can_focus(i) { continue; }
         if n.label.as_deref().is_some_and(|l| !l.trim().is_empty()) { continue; }
         let more = n.a11y.more.as_deref();
         if more.and_then(|m| m.labelled_by.as_deref()).and_then(|k| rels.keyed(view, i, k)).is_some_and(|j| !words(view, j).is_empty()) { continue; }
-        if !field && (n.text.as_deref().is_some_and(|t| !text::spoken_text(t).trim().is_empty()) || !content_name(view, i).is_empty()) { continue; }
+        if !field && (n.text_spec().is_some_and(|t| !text::spoken_text(t).trim().is_empty()) || !content_name(view, i).is_empty()) { continue; }
         if help_name(view, i).is_some() { continue; }
         let site: String = n.path.chars().map(|c| if c.is_ascii_digit() { '#' } else { c }).collect();
         if !WARNED.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_default().insert(site) { continue; }
-        let what = if field { "text field" } else { n.role };
+        let what = if field { "text field" } else { n.role() };
         eprintln!("rune: a focusable {what} has no name a screen reader can say (give it El::label or El::labelled_by): {} (debug builds only; RUNE_A11Y_WARN=0 silences)", n.path);
     }
 }
@@ -729,16 +729,16 @@ pub(crate) fn warn_nameless(view: SemanticView<'_>) {
 #[cfg_attr(not(any(target_arch = "wasm32", test)), allow(dead_code))]
 pub(crate) fn keyed(view: SemanticView<'_>, i: usize, key: &str) -> Option<usize> {
     let nodes = view.nodes();
-    let mut scope = nodes[i].parent;
+    let mut scope = nodes[i].parent();
     while let Some(s) = scope {
-        let inside = |j: &usize| std::iter::successors(nodes[*j].parent, |&p| nodes[p].parent).any(|p| p == s);
+        let inside = |j: &usize| std::iter::successors(nodes[*j].parent(), |&p| nodes[p].parent()).any(|p| p == s);
         if let Some(j) = (s + 1..nodes.len())
             .take_while(inside)
             .find(|&j| j != i && nodes[j].named(key) && !view.subtree_exiting(j))
         {
             return Some(j);
         }
-        scope = nodes[s].parent;
+        scope = nodes[s].parent();
     }
     None
 }
@@ -748,7 +748,7 @@ pub(crate) fn words(view: SemanticView<'_>, j: usize) -> String {
     let n = &view.nodes()[j];
     if n.is_secure() { return String::new(); }
     n.label.as_deref().filter(|l| !l.trim().is_empty()).map(str::to_owned)
-        .or_else(|| n.text.as_deref().filter(|_| n.input.is_none()).map(|t| text::spoken_text(t).trim().to_owned()))
+        .or_else(|| n.text_spec().filter(|_| n.input.is_none()).map(|t| text::spoken_text(t).trim().to_owned()))
         .unwrap_or_else(|| content_name(view, j))
 }
 
@@ -781,19 +781,19 @@ pub(super) fn content_name(view: SemanticView<'_>, i: usize) -> String {
     // Its subtree is contiguous: a node after it is inside it while its parent is.
     let mut inside = vec![i];
     while j < nodes.len() {
-        let Some(p) = nodes[j].parent else { break };
+        let Some(p) = nodes[j].parent() else { break };
         while inside.last().is_some_and(|&a| a != p) { inside.pop(); }
         if inside.is_empty() { break; }
         inside.push(j);
         let n = &nodes[j];
         if skip.is_some_and(|s| inside.contains(&s)) { j += 1; continue; }
         skip = None;
-        if n.a11y.hidden || n.role == "list-marker" || n.vis.opacity <= 0.01 || n.is_secure() {
+        if n.a11y.hidden || n.role() == "list-marker" || n.vis.opacity <= 0.01 || n.is_secure() {
             skip = Some(j);
         } else if let Some(l) = n.label.as_deref().filter(|l| !l.trim().is_empty()) {
             push_words(&mut out, l);
             skip = Some(j);
-        } else if let Some(t) = n.text.as_deref().filter(|_| n.input.is_none()) {
+        } else if let Some(t) = n.text_spec().filter(|_| n.input.is_none()) {
             push_words(&mut out, &text::spoken_text(t));
         }
         if out.len() >= NAME_MAX { break; }

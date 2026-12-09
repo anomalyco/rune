@@ -215,7 +215,7 @@ impl Measurement<'_> {
                     .note_fallback(RetainedFallbackReason::UnsupportedSubtree);
                 return SpliceOutcome::Fallback;
             }
-            let Some(&node_id) = self.path_ids.get(&entry.path) else {
+            let Some(&node_id) = self.path_ids.get(entry.path.as_str()) else {
                 self.retained
                     .note_fallback(RetainedFallbackReason::ParentMissing);
                 return SpliceOutcome::Fallback;
@@ -242,7 +242,7 @@ impl Measurement<'_> {
             // Verify unbroken parent chain up to root 0.
             let mut cur = old_idx;
             while cur > 0 {
-                let Some(p) = self.nodes[cur].parent else {
+                let Some(p) = self.nodes[cur].parent() else {
                     self.retained
                         .note_fallback(RetainedFallbackReason::ParentMissing);
                     return SpliceOutcome::Fallback;
@@ -255,14 +255,14 @@ impl Measurement<'_> {
                 cur = p;
             }
             let direct_in_growth = container.in_row() == RowLayout::Free
-                && container.parent.is_some_and(|p| self.nodes[p].growth.is_some());
+                && container.parent().is_some_and(|p| self.nodes[p].growth.is_some());
             if direct_in_growth
                 || container.scroll.is_some()
                 || container.growth.is_some()
                 || container.virtual_list()
                 || container.virtual_items()
                 || container.has_portal_state()
-                || container.text.is_some()
+                || container.text().is_some()
                 || container.input.is_some()
                 || container.is_secure()
                 || !relayout::reusable(container)
@@ -281,12 +281,12 @@ impl Measurement<'_> {
             }
             let mut subtree_end = old_idx + 1;
             while subtree_end < old_len
-                && self.nodes[subtree_end].parent.is_some_and(|p| p >= old_idx)
+                && self.nodes[subtree_end].parent().is_some_and(|p| p >= old_idx)
             {
                 subtree_end += 1;
             }
             for n in &self.nodes[old_idx + 1..subtree_end] {
-                if self.retained.path_to_id.contains_key(&n.path) {
+                if self.retained.path_to_id.contains_key(n.path.as_str()) {
                     self.retained
                         .note_fallback(RetainedFallbackReason::NestedRetained);
                     return SpliceOutcome::Fallback;
@@ -460,13 +460,13 @@ impl Measurement<'_> {
         on_spine.resize(old_len, false);
         for plan in &plans {
             on_spine[plan.old_idx] = true;
-            let mut cur = self.nodes[plan.old_idx].parent;
+            let mut cur = self.nodes[plan.old_idx].parent();
             while let Some(p) = cur {
                 if on_spine[p] {
                     break;
                 }
                 on_spine[p] = true;
-                cur = self.nodes[p].parent;
+                cur = self.nodes[p].parent();
             }
         }
 
@@ -501,12 +501,12 @@ impl Measurement<'_> {
                 plan.new_idx = new_container_idx;
                 old_to_new[old_idx] = new_container_idx as u32;
                 let slot = &mut self.nodes[old_idx];
-                let old_parent = slot.parent;
+                let old_parent = slot.parent();
                 let mut container = Node::take_moved(slot);
                 container.set_scale_track(false);
                 container.set_group_fade(false);
                 container.set_virtual_mount(false);
-                container.parent = old_parent.map(|p| old_to_new[p] as usize);
+                container.set_parent(old_parent.map(|p| old_to_new[p] as usize));
                 container.target = [0.0; 4];
                 container.local = MRect::ZERO;
                 container.inset = [0.0; 4];
@@ -540,7 +540,6 @@ impl Measurement<'_> {
                     committed_lists: &empty_committed,
                     pending,
                     reused,
-                    taken_paths: Vec::new(),
                     path_ids: &mut *self.path_ids,
                     next_id: &mut *self.next_id,
                     foreground: self.defaults.foreground,
@@ -587,7 +586,7 @@ impl Measurement<'_> {
                 if dirty {
                     taffy.mark_dirty_and_ancestors(
                         container_taffy,
-                        std::iter::successors(nodes[new_container_idx].parent, |&p| nodes[p].parent)
+                        std::iter::successors(nodes[new_container_idx].parent(), |&p| nodes[p].parent())
                             .map(|p| nodes[p].taffy),
                     );
                 }
@@ -606,11 +605,11 @@ impl Measurement<'_> {
             } else {
                 let mut sub_end = old_idx + 1;
                 while sub_end < old_len
-                    && self.nodes[sub_end].parent.is_some_and(|p| p >= old_idx)
+                    && self.nodes[sub_end].parent().is_some_and(|p| p >= old_idx)
                 {
                     sub_end += 1;
                 }
-                if self.nodes[old_idx].parent.is_some_and(|p| on_spine[p]) {
+                if self.nodes[old_idx].parent().is_some_and(|p| on_spine[p]) {
                     if spine_siblings.len() < MAX_CHECKED_SIBLINGS {
                         spine_siblings.push((old_idx, nodes.len()));
                     } else {
@@ -674,7 +673,7 @@ impl Measurement<'_> {
         }
 
         if !bounds_ok {
-            memo_reuse::restore_moved_nodes(self.nodes, &mut nodes, &reused, &[]);
+            memo_reuse::restore_moved_nodes(self.nodes, &mut nodes, &reused);
             self.node_index.rebuild(self.nodes.len());
             for (i, n) in self.nodes.iter().enumerate() {
                 self.node_index.insert(n.id, i);
@@ -720,7 +719,6 @@ impl Measurement<'_> {
             layout_reads: self.layout_reads,
             memo_flattened: Some(pending),
             memo_reused: reused,
-            taken_paths: Vec::new(),
             selection: Vec::new(),
             above_fit_styles,
             retained_rebuilt,

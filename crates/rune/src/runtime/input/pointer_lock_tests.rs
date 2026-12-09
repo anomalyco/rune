@@ -550,7 +550,7 @@ fn apps_without_pointer_lock_keep_flag_false_and_role_unchanged() {
         .iter()
         .find(|n| n.key.as_deref() == Some("viewport"))
         .expect("viewport node");
-    assert_eq!(vp.role, "button", "viewport has on_press so role is button");
+    assert_eq!(vp.role(), "button", "viewport has on_press so role is button");
     let mut plain_lock = Runtime::new(
         (),
         |_: &(), _| el().key("cam").size(100.0, 100.0).pointer_lock(|_: &mut (), _, _| {}),
@@ -565,7 +565,7 @@ fn apps_without_pointer_lock_keep_flag_false_and_role_unchanged() {
         .iter()
         .find(|n| n.key.as_deref() == Some("cam"))
         .expect("cam node");
-    assert_eq!(cam.role, "group", "pointer_lock alone leaves role unchanged");
+    assert_eq!(cam.role(), "group", "pointer_lock alone leaves role unchanged");
 }
 
 #[test]

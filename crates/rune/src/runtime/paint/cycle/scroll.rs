@@ -131,7 +131,7 @@ fn node_pointer_interactive(m: &Node) -> bool {
         || m.help.is_some()
         || m.vis.cold.get().is_some_and(|c| c.image_menu.is_some())
         || m.handlers.get().is_some_and(|h| h.cursor.is_some() || h.takes_hit())
-        || m.text.as_deref().is_some_and(|t| t.selectable || !t.cold.links.is_empty() || !t.cold.helps.is_empty())
+        || m.text_spec().is_some_and(|t| t.selectable || !t.cold.links.is_empty() || !t.cold.helps.is_empty())
 }
 
 impl ScrollSlot {
@@ -265,7 +265,7 @@ impl RuntimeCore {
                 if m.scroll.is_some() || m.virtual_list() || m.looping.is_some() || m.sticky.is_some()
                     || m.above.is_some() || m.matched.is_some() || m.vis_flags.raise() || m.input.is_some()
                     || !m.live.is_empty() || m.handlers.get().is_some_and(|h| h.drawn_rect.is_some())
-                    || (axes_x && m.text.as_deref().is_some_and(|t| t.cold.has_nowrap_line_layout()))
+                    || (axes_x && m.text_spec().is_some_and(|t| t.cold.has_nowrap_line_layout()))
                     || (has_active_tracks && store.is_animating(m.id, rune_motion::prop::OPACITY))
                     || self.paint.inh_scratch[j].snap_off() || !rec.keep
                 {
@@ -293,7 +293,7 @@ impl RuntimeCore {
                     } else {
                         rec.hits[1] > rec.hits[0] || rec.wheel[1] > rec.wheel[0] || rec.overlay[1] > rec.overlay[0] || rec.help[1] > rec.help[0] || rec.drop[1] > rec.drop[0]
                     };
-                    let transparent = !own_inst && !own_hit && m.text.is_none()
+                    let transparent = !own_inst && !own_hit && m.text().is_none()
                         && m.vis.clip.is_none() && m.vis.clip_radius.is_none() && m.vis.clip_corners.is_none()
                         && m.vis.opacity >= 1.0 && m.vis.layer_opacity >= 1.0
                         && !m.vis.tracks_hover_paint() && !m.vis_flags.hover_group()
@@ -304,7 +304,7 @@ impl RuntimeCore {
                         span_max_lo = [span_max_lo[0].max(d[0] * s), span_max_lo[1].max(d[1] * s)];
                         has_span = true;
                     } else {
-                        let b = if has_kids && m.text.is_none() { [d[0] * s - 2.0, d[1] * s - 2.0, (d[0] + d[2]) * s + 2.0, (d[1] + d[3]) * s + 2.0] } else { sr.bounds };
+                        let b = if has_kids && m.text().is_none() { [d[0] * s - 2.0, d[1] * s - 2.0, (d[0] + d[2]) * s + 2.0, (d[1] + d[3]) * s + 2.0] } else { sr.bounds };
                         vis_bounds = shift::union_bounds(vis_bounds, b);
                         has_vis_bounds = true;
                         if bounds_outside_safe(vis_bounds, safe, axes_x, axes_y) { ok = false; break; }
@@ -351,7 +351,7 @@ impl RuntimeCore {
             let check_inst = self.instances[inst_range.clone()].iter().enumerate()
                 .find(|(_, q)| q.params[1] != KIND_LAYER_END)
                 .map(|(off, q)| (inst_range.start + off, q.params[1], q.rect));
-            let parent_phase = vn.parent.map_or(0.0, |p| self.paint.inh_cold_of(&self.paint.inh_scratch[p]).snap_phase);
+            let parent_phase = vn.parent().map_or(0.0, |p| self.paint.inh_cold_of(&self.paint.inh_scratch[p]).snap_phase);
             recorded.push(ScrollSlot {
                 node: v, node_id: vn.id, end, inst: inst_range,
                 hits: hits_r, wheel: wheel_r, overlay: overlay_r, help: help_r, drop: drop_r,
@@ -594,7 +594,7 @@ impl RuntimeCore {
                     }
                     if has_round || has_hover {
                         let m = &self.tree.nodes[j];
-                        let parent_cold = m.parent.map_or(0, |p| self.paint.inh_scratch[p].cold);
+                        let parent_cold = m.parent().map_or(0, |p| self.paint.inh_scratch[p].cold);
                         let mut cold = if h.cold == 0 { InhCold::DEFAULT } else { self.paint.inh_cold[h.cold as usize - 1] };
                         if has_hover {
                             if m.vis.tracks_hover_paint() || m.vis_flags.hover_group() {

@@ -892,7 +892,7 @@ fn removed_children_keep_at_most_the_newest_reveals() {
     rt.frame(0.0);
     assert!(rt.tree.path_ids.len() <= mounted + REVEALS_KEPT, "{} ids kept for {mounted} mounted paths", rt.tree.path_ids.len());
     let newest = format!("root/p{}/t", count.saturating_sub(1));
-    assert!(rt.tree.path_ids.contains_key(&newest), "the newest key's reveal stays for a return");
+    assert!(rt.tree.path_ids.contains_key(newest.as_str()), "the newest key's reveal stays for a return");
     assert!(!rt.tree.path_ids.contains_key("root/p0/t"), "the oldest key's reveal left with its path");
 }
 

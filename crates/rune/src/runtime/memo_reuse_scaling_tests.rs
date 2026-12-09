@@ -25,17 +25,13 @@ fn stub_node(id: u64) -> Node {
     flags.set(types::NodeFlags::MOVED_STUB, true);
     Node {
         id: NodeId(id),
-        path: String::new(),
+        path: types::NodePath::empty(),
         key: None,
-        role: "group",
-        parent: None,
-        text: None,
-        text_layout: None,
+        text_node: None,
         handlers: Default::default(),
         cold: Default::default(),
         vis: Visual::default(),
         hover_within: None,
-        text_epoch: 0,
         target: [0.0; 4],
         local: MRect::ZERO,
         inset: [0.0; 4],
@@ -43,6 +39,8 @@ fn stub_node(id: u64) -> Node {
         taffy: SlotId(0),
         epoch: 0,
         flags,
+        parent_idx: types::ParentIdx::NONE,
+        role_tag: crate::el::RoleTag::GROUP,
         vis_flags: crate::el::VisualFlags::default(),
         inert: false,
         selection_off: false,
@@ -100,7 +98,7 @@ fn commit_flattened_rebases_reordered_shifted_path_rebased_nested_and_drops_unco
         PendingFlat { built_id: 21, is_list: true, start: 20, len: 3, inherited: test_inherited(), hover_within: None },
     ];
 
-    cache.commit_flattened(&new_nodes, new_nodes.len(), Some(pending), reused, Vec::new());
+    cache.commit_flattened(&new_nodes, new_nodes.len(), Some(pending), reused);
 
     // Unmoved same_path retains original ids and start.
     assert_eq!(cache.flattened[&1].start, 1);
@@ -138,7 +136,7 @@ fn commit_flattened_rebases_reordered_shifted_path_rebased_nested_and_drops_unco
 
     // Empty reused clears all existing flattened entries while keeping pending.
     let pending2 = vec![PendingFlat { built_id: 30, is_list: false, start: 0, len: 1, inherited: test_inherited(), hover_within: None }];
-    cache.commit_flattened(&new_nodes, new_nodes.len(), Some(pending2), Vec::new(), Vec::new());
+    cache.commit_flattened(&new_nodes, new_nodes.len(), Some(pending2), Vec::new());
     assert_eq!(cache.flattened.len(), 1);
     assert!(cache.flattened.contains_key(&30));
     assert!(cache.flattened_lists.is_empty());
@@ -173,7 +171,7 @@ fn commit_flattened_scales_near_linearly_for_large_span_counts() {
             hover_within: None,
         }];
         let t0 = crate::time::now();
-        cache.commit_flattened(&nodes, nodes.len(), Some(pending), reused, Vec::new());
+        cache.commit_flattened(&nodes, nodes.len(), Some(pending), reused);
         let elapsed = t0.elapsed();
         assert_eq!(cache.flattened.len(), n);
         assert!(!cache.flattened.contains_key(&(changed as u64 + 1)));
@@ -653,7 +651,7 @@ fn memo_with_input_moves_non_input_siblings_clones_input_and_restores_on_discard
     assert!(old_nodes[span_start + 1].is_moved_stub());
     assert!(!old_nodes[span_start + input_rel].is_moved_stub());
     let span = [ReusedSpan { new_start: 0, old_start: span_start, len: span_len, same_path: true, moved: false }];
-    restore_moved_nodes(&mut old_nodes, &mut new_nodes, &span, &[]);
+    restore_moved_nodes(&mut old_nodes, &mut new_nodes, &span);
     assert!(old_nodes[span_start..span_start + span_len].iter().all(|n| !n.is_moved_stub()));
     assert_eq!(old_nodes[span_start + 1].path.as_ptr() as usize, old_sib_ptr);
     assert_eq!(old_nodes[span_start + input_rel].epoch, old_input_epoch, "cloned input kept intact in old_nodes");

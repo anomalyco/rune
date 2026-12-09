@@ -182,7 +182,7 @@ impl RuntimeCore {
             .position(|(i, n)| n.named(key) && !self.subtree_exiting(i))?;
         loop {
             if self.tree.nodes[i].scroll.is_some() && self.tree.nodes[i].scroll_axes.y() { return Some(i); }
-            i = self.tree.nodes[i].parent?;
+            i = self.tree.nodes[i].parent()?;
         }
     }
 
@@ -332,8 +332,8 @@ impl RuntimeCore {
     /// Scroll viewport `i`'s present direct children.
     pub(in crate::runtime) fn scroll_children(&self, i: usize) -> impl Iterator<Item = usize> + '_ {
         (i + 1..self.tree.nodes.len())
-            .take_while(move |&j| self.tree.nodes[j].parent >= Some(i))
-            .filter(move |&j| self.tree.nodes[j].parent == Some(i) && !self.is_exiting(self.tree.nodes[j].id) && self.scene.contains(self.tree.nodes[j].id))
+            .take_while(move |&j| self.tree.nodes[j].parent() >= Some(i))
+            .filter(move |&j| self.tree.nodes[j].parent() == Some(i) && !self.is_exiting(self.tree.nodes[j].id) && self.scene.contains(self.tree.nodes[j].id))
     }
 
     /// Scroll viewport `i`'s growth-stack child, or the child that supplies its content end.
@@ -479,7 +479,7 @@ impl RuntimeCore {
                 let at = st.offset >= st.max - AT_BOTTOM;
                 if st.at_bottom != Some(at) {
                     st.at_bottom = Some(at);
-                    self.frame.queue.push(Action::AtBottom(n.path.clone(), at));
+                    self.frame.queue.push(Action::AtBottom(n.path.to_string(), at));
                 }
             }
             if let Some((min, basis, _)) = &h.on_far_from_bottom {
@@ -488,7 +488,7 @@ impl RuntimeCore {
                     crate::el::FarFromBottomBasis::Frame(k) => {
                         // Under a frame, its height counts: the nearest ancestor with that key.
                         let tall = self.tree.nodes.iter()
-                            .filter(|m| m.key.as_deref() == Some(k.as_ref()) && n.path.starts_with(&m.path) && n.path[m.path.len()..].starts_with('/'))
+                            .filter(|m| m.key.as_deref() == Some(k.as_ref()) && n.path.starts_with(m.path.as_str()) && n.path[m.path.len()..].starts_with('/'))
                             .max_by_key(|m| m.path.len())
                             .map(|m| m.local.h)
                             .unwrap_or(n.local.h);
@@ -501,7 +501,7 @@ impl RuntimeCore {
                 let far = end - st.offset > f64::from(threshold);
                 if st.far_from_bottom != Some(far) {
                     st.far_from_bottom = Some(far);
-                    self.frame.queue.push(Action::FarFromBottom(n.path.clone(), far));
+                    self.frame.queue.push(Action::FarFromBottom(n.path.to_string().clone(), far));
                 }
             }
         }

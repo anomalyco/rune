@@ -97,7 +97,7 @@ impl RuntimeCore {
         let s = self.env.scale;
         let srgb = self.paint.srgb_blend();
         let n = &self.tree.nodes[i];
-        let Some(spec) = n.text.as_deref() else { return };
+        let Some(spec) = n.text_spec() else { return };
         let Some(pt) = spec.positioned() else { return };
         let (zk, zr) = match b.cover {
             Some((k, c)) => (

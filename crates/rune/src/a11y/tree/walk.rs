@@ -12,12 +12,12 @@ use crate::runtime::semantic::SemanticView;
 /// Own-node text/label hash folded bottom-up by `node::content_prints`.
 #[inline]
 pub(in crate::a11y) fn own_content_print(n: &Node) -> u64 {
-    if n.a11y.hidden || n.role == "list-marker" || n.vis.opacity <= 0.01 || n.is_secure() {
+    if n.a11y.hidden || n.role() == "list-marker" || n.vis.opacity <= 0.01 || n.is_secure() {
         0
     } else if let Some(l) = n.label.as_deref() {
         hash_str(l)
     } else {
-        n.text
+        n.text()
             .as_deref()
             .filter(|_| n.input.is_none())
             .map_or(0, |t| hash_str(&text::spoken_text(t)))
@@ -78,7 +78,7 @@ fn repeats_control(
         || n.a11y.more.as_deref().is_some_and(|m| m.proxy.focused || m.proxy.actions.is_some_and(|bits| bits.contains(&true)))
     { return false; }
     let Some(name) = spoken.entry(c).or_insert_with(|| control_words(view, c, slot.role, rels)).as_deref() else { return false };
-    match n.text.as_deref() {
+    match n.text_spec() {
         Some(t) => {
             let spoken_txt = text::spoken_text(t);
             let words = spoken_txt.trim();
@@ -99,7 +99,7 @@ fn control_words(view: SemanticView<'_>, c: usize, role: Role, rels: &Relations<
         .or_else(|| roles::named_from_content(role).then(|| node::words(view, c)))
         .filter(|w| !w.trim().is_empty())
         .or_else(|| {
-            (n.text.is_none() && node::content_name(view, c).is_empty())
+            (n.text().is_none() && node::content_name(view, c).is_empty())
                 .then(|| node::help_name(view, c).map(std::borrow::Cow::into_owned))
                 .flatten()
         })
@@ -186,7 +186,7 @@ pub(super) fn visit_node(
     }
     let explicit_size = n.a11y.more.as_ref().and_then(|m| m.set).map(|(_, size)| size);
     let callback_size = virtual_pos
-        .filter(|&(_, _, from_cb)| from_cb && parent_element == n.parent)
+        .filter(|&(_, _, from_cb)| from_cb && parent_element == n.parent())
         .and_then(|(_, size, _)| size);
     let mut set_size_for_parent = None;
     if let Some(size) = explicit_size.or(callback_size)
@@ -203,7 +203,7 @@ pub(super) fn visit_node(
         node_proxy_focus = Some(id);
     }
     if ctx.focused == Some(i) {
-        *out.focus = view.link_focus().filter(|&k| n.text.as_ref().is_some_and(|t| k < t.cold.links.len()))
+        *out.focus = view.link_focus().filter(|&k| n.text().is_some_and(|t| k < t.cold.links.len()))
             .map_or(id, |k| link_id(n.id, k));
     }
     out.slots.push(Slot { id, element: Some(i), walk: *w, role: resolved_role, print, live_sig, set_size: None });
@@ -254,9 +254,9 @@ pub(super) fn walk(view: SemanticView<'_>, modal_mask: Option<&A11yModalMask>, r
     // popup modal such as a menu or listbox) its anchor trigger and enclosing modal context.
     for i in 0..n_nodes {
         let n = &nodes[i];
-        let up = n.parent.map_or(root_walk, |p| walk_buf[p]);
+        let up = n.parent().map_or(root_walk, |p| walk_buf[p]);
         let mut w = Walk { gone: up.gone || up.secure, ..up };
-        if let Some(p) = n.parent { scroll::enter(view, p, &mut w); }
+        if let Some(p) = n.parent() { scroll::enter(view, p, &mut w); }
         let content_print = content.get(i).copied().unwrap_or(0);
         visit_node(view, i, &mut w, content_print, &ctx, &mut out);
         walk_buf[i] = w;
@@ -395,7 +395,7 @@ pub(super) fn build(
 fn virtual_row_index(view: SemanticView<'_>, i: usize) -> Option<usize> {
     let nodes = view.nodes();
     let n = &nodes[i];
-    let list = view.virtual_list(&nodes[n.parent?].path)?;
+    let list = view.virtual_list(&nodes[n.parent()?].path)?;
     list.index_of(n.key.as_deref()?)
 }
 
@@ -421,7 +421,7 @@ pub(crate) fn virtual_set_pos(
 ) -> Option<(usize, Option<usize>, bool)> {
     let nodes = view.nodes();
     let n = &nodes[i];
-    let list = view.virtual_list(&nodes[n.parent?].path)?;
+    let list = view.virtual_list(&nodes[n.parent()?].path)?;
     let index = list.index_of(n.key.as_deref()?)?;
     if let Some(f) = &list.set_pos {
         let (pos, size) = f.get(index)?;
@@ -456,7 +456,7 @@ fn item_set_size(
         return explicit.or_else(|| from_callback.then_some(virtual_len).flatten());
     }
     if roles::ordered_set(parent_role) {
-        return if explicit.is_some() || parent_element == n.parent { None } else { virtual_len };
+        return if explicit.is_some() || parent_element == n.parent() { None } else { virtual_len };
     }
     explicit.or(virtual_len)
 }

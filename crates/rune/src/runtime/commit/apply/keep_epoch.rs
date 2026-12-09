@@ -493,7 +493,7 @@ fn same_node_cold(a: &crate::cold::Cold<NodeCold>, b: &crate::cold::Cold<NodeCol
         return a.input.is_none() && a.live.is_empty() && a.live_placeholder.is_none();
     }
     let NodeCold {
-        elided, input, focus, static_scale, time_scale,
+        custom_role, elided, input, focus, static_scale, time_scale,
         trace_name, trace_namespace, ride_bottom, label, live, run_layout, tabular_layout,
         live_text_seen, live_placeholder, looping, loop_times, frame_motion, opacity_motion, lead,
         transition, transition_motion, transition_opacity_motion, enter_in_instant, matched, matched_motion, above,
@@ -507,6 +507,7 @@ fn same_node_cold(a: &crate::cold::Cold<NodeCold>, b: &crate::cold::Cold<NodeCol
     // Live bindings and latched LiveText placeholders never count as the same.
     a.input.is_none()
         && input.is_none()
+        && a.custom_role == *custom_role
         && a.elided == *elided
         && a.static_scale.to_bits() == static_scale.to_bits()
         && a.time_scale.to_bits() == time_scale.to_bits()
@@ -573,9 +574,9 @@ fn same_node(
     text: &TextSystem,
 ) -> bool {
     let Node {
-        id, path: _, key, role, parent: _, text: new_text, text_layout,
-        handlers, cold, vis, hover_within, text_epoch, target: _, local, inset, motion,
-        taffy: _, epoch: _, flags, vis_flags, inert, selection_off, flow,
+        id, path: _, key, text_node,
+        handlers, cold, vis, hover_within, target: _, local, inset, motion,
+        taffy: _, epoch: _, flags, parent_idx: _, role_tag, vis_flags, inert, selection_off, flow,
     } = new;
 
     // Moved stubs and text inputs never count as unchanged.
@@ -585,7 +586,7 @@ fn same_node(
 
     // Cheap scalar checks first to reject changed nodes without touching cold allocations.
     if old.id != *id
-        || old.role != *role
+        || old.role_tag != *role_tag
         || !old.flags.same_for_epoch(*flags)
         || old.vis_flags != *vis_flags
         || old.inert != *inert
@@ -594,7 +595,7 @@ fn same_node(
         || old.local.w.to_bits() != local.w.to_bits()
         || old.local.h.to_bits() != local.h.to_bits()
         || old.inset.map(f32::to_bits) != inset.map(f32::to_bits)
-        || old.text_epoch != *text_epoch
+        || old.text_epoch() != text_node.as_deref().map_or(0, |t| t.epoch)
         || old.motion != *motion
         || old.key != *key
     {
@@ -613,13 +614,13 @@ fn same_node(
     // Text layout identity: a rebuilt text matches only when it kept the exact same cached
     // single-layout `LayoutId` (paragraph-split layouts never match).
     let old_layout_id = released_layout.or_else(|| {
-        old.text_layout
-            .as_ref()
+        old.text_layout()
             .and_then(TextLayout::single)
             .and_then(|l| text.layout_id(l))
     });
-    let same_layout = match text_layout {
-        None => old_layout_id.is_none() && old.text_layout.is_none(),
+    let new_layout = text_node.as_deref().and_then(|t| t.layout.as_ref());
+    let same_layout = match new_layout {
+        None => old_layout_id.is_none() && old.text_layout().is_none(),
         Some(TextLayout::Paragraphs(_) | TextLayout::Columns(_) | TextLayout::Custom(_)) => false,
         Some(TextLayout::Single(l)) => old_layout_id.is_some() && text.layout_id(l) == old_layout_id,
     };
@@ -627,7 +628,7 @@ fn same_node(
         return false;
     }
 
-    let same_text = match (&old.text, new_text) {
+    let same_text = match (old.text(), text_node.as_deref().map(|t| &t.spec)) {
         (None, None) => true,
         (Some(a), Some(b)) => same_text_spec(a, b),
         _ => false,
@@ -643,7 +644,7 @@ fn same_node(
 
 #[inline]
 fn is_line_widget_parent(n: &Node) -> bool {
-    n.text.as_ref().is_some_and(|t| !t.cold.line_widgets.is_empty())
+    n.text().is_some_and(|t| !t.cold.line_widgets.is_empty())
 }
 
 /// Gives each rebuilt node in `nodes` the previous commit's `epoch` when its corresponding node in
@@ -667,8 +668,8 @@ pub(super) fn preserve_unchanged_epochs(
         }
         // `register_node_hits` promotes direct children of a text node with `line_widgets` into
         // hit targets, so a child cannot keep its epoch if its parent toggled `line_widgets`.
-        let new_lw = nodes[ni].parent.and_then(|p| nodes.get(p)).is_some_and(is_line_widget_parent);
-        let old_lw = old.parent.and_then(|p| old_nodes.get(p)).is_some_and(|p| {
+        let new_lw = nodes[ni].parent().and_then(|p| nodes.get(p)).is_some_and(is_line_widget_parent);
+        let old_lw = old.parent().and_then(|p| old_nodes.get(p)).is_some_and(|p| {
             if p.is_moved_stub() {
                 new_lw
             } else {

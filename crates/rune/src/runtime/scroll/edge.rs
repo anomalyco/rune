@@ -68,7 +68,7 @@ impl RuntimeCore {
             return false;
         }
         (i + 1..self.tree.nodes.len())
-            .take_while(|&j| self.tree.nodes[j].parent.is_some_and(|p| p >= i))
+            .take_while(|&j| self.tree.nodes[j].parent().is_some_and(|p| p >= i))
             .any(|j| {
                 let id = self.tree.nodes[j].id;
                 store.is_animating(id, prop::OFFSET) || store.is_animating(id, prop::PRESENCE)
@@ -97,7 +97,7 @@ impl RuntimeCore {
     /// the clip it had (`sticky_bands`).
     pub(in crate::runtime) fn fade_below_header(&mut self, section: usize, s: f32) {
         let h = section + 1;
-        if self.tree.nodes.get(h).is_none_or(|c| c.parent != Some(section)) { return; }
+        if self.tree.nodes.get(h).is_none_or(|c| c.parent() != Some(section)) { return; }
         let Some((crate::el::StickyEdge::Top, inset, false)) = self.sticky_y_of(h) else { return };
         let (frame, Some(viewport)) = self.sticky_frame_of(h, crate::el::StickyEdge::Top) else { return };
         let edges = self.tree.nodes[viewport].scroll_edges;

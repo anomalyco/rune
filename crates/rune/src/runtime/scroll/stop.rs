@@ -86,7 +86,7 @@ impl RuntimeCore {
         let nodes = &self.tree.nodes;
         let mut skip_under: Option<usize> = None;
         for j in viewport + 1..nodes.len() {
-            let Some(p) = nodes[j].parent else { break };
+            let Some(p) = nodes[j].parent() else { break };
             if p < viewport {
                 break;
             }
@@ -123,9 +123,9 @@ impl RuntimeCore {
             return y;
         }
         for r in std::iter::successors(Some(target), |&p| {
-            nodes[p].parent.filter(|&par| par != viewport && nodes[p].above.is_none())
+            nodes[p].parent().filter(|&par| par != viewport && nodes[p].above.is_none())
         }) {
-            let Some(c) = nodes[r].parent.filter(|&c| nodes[c].growth.is_some()) else { continue };
+            let Some(c) = nodes[r].parent().filter(|&c| nodes[c].growth.is_some()) else { continue };
             let Some(stack) = self.motion.stacks.get(&nodes[c].id) else { continue };
             let rid = nodes[r].id;
             if let Some(&top) = stack.tops.get(&rid) {
@@ -147,7 +147,7 @@ impl RuntimeCore {
                     y += f64::from(stack.pad_top) + before_r - f64::from(top);
                 }
             } else if stack.moving {
-                for j in (c + 1..r).filter(|&j| nodes[j].parent == Some(c)) {
+                for j in (c + 1..r).filter(|&j| nodes[j].parent() == Some(c)) {
                     if let Some(g) = self.motion.grows.get(&nodes[j].id) {
                         y += f64::from(g.h) - f64::from(nodes[j].local.h);
                     }
@@ -169,7 +169,7 @@ impl RuntimeCore {
         let scan = |descendant_pass: bool| -> Option<f64> {
             let mut skip_under: Option<usize> = None;
             for j in viewport + 1..nodes.len() {
-                let Some(p) = nodes[j].parent else { break };
+                let Some(p) = nodes[j].parent() else { break };
                 if p < viewport {
                     break;
                 }
@@ -184,7 +184,7 @@ impl RuntimeCore {
                     skip_under = Some(j);
                     continue;
                 }
-                if let Some(v) = self.commit.virtuals.get(&n.path)
+                if let Some(v) = self.commit.virtuals.get(n.path.as_str())
                     && !v.horizontal
                     && v.scroll_path == vp_path
                 {

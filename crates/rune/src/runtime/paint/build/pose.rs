@@ -22,7 +22,7 @@ pub(super) fn step_static_scale(
 
 #[inline(always)]
 pub(super) fn update_sticky_frame(sticky_frame: &mut [[f32; 8]], i: usize, n: &Node, raw_edges: [f32; 4]) {
-    let up = n.parent.map_or(sticky::UNBOUNDED, |pr| sticky_frame[pr]);
+    let up = n.parent().map_or(sticky::UNBOUNDED, |pr| sticky_frame[pr]);
     // Content scrolls without end on a viewport's scrolling axes; non-scrolling axes
     // bound sticky children to this node's content box.
     let sc_y = n.scroll.is_some() && n.scroll_axes.y();
@@ -161,7 +161,7 @@ pub(in crate::runtime) fn ancestor_scene_offset(nodes: &[Node], scene: &Scene, p
             off[0] += o.x;
             off[1] += o.y;
         }
-        cur = nodes[pi].parent;
+        cur = nodes[pi].parent();
     }
     off
 }
@@ -309,7 +309,7 @@ impl RuntimeCore {
         pcold_buf: &mut Option<InhCold>,
     ) {
         let Some(viewport) = viewport.filter(|&v| self.tree.nodes[v].scroll_edges.fade > 0.0) else { return };
-        let Some(parent) = self.tree.nodes[i].parent else { return };
+        let Some(parent) = self.tree.nodes[i].parent() else { return };
         let (w0, o0) = self.sticky_fade(parent, viewport, slot, false);
         let (w1, o1) = self.sticky_fade(parent, viewport, slot, true);
         let pcold = pcold_buf.get_or_insert_with(|| *self.paint.inh_cold_of(pinh));
@@ -713,7 +713,7 @@ pub(super) fn resolve_screen_text_scale(
     scale_motion: ScaleMotion,
 ) -> (bool, f32, f32, ScaleMotion) {
     let sc = pinh_scale * own_sc;
-    if screen_units.screen_text && n.text.is_some() && !is_flight && sc > 1e-6 && pinh_scale > 1e-6 {
+    if screen_units.screen_text && n.text().is_some() && !is_flight && sc > 1e-6 && pinh_scale > 1e-6 {
         (true, 1.0 / pinh_scale, 1.0, ScaleMotion::Still)
     } else {
         (false, own_sc, sc, scale_motion)

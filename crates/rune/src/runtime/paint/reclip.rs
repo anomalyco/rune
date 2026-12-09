@@ -29,7 +29,7 @@ pub(super) fn changed_axes(old_c: [f32; 4], new_c: [f32; 4], old_pc: [f32; 4], n
 pub(super) fn blocked_by_sticky(rt: &RuntimeCore, i: usize) -> bool {
     rt.tree.has_sticky
         && (rt.tree.nodes[i].sticky.is_some()
-            || rt.scroll.sticky_bands.iter().any(|b| Some(b.0) == rt.tree.nodes[i].parent))
+            || rt.scroll.sticky_bands.iter().any(|b| Some(b.0) == rt.tree.nodes[i].parent()))
 }
 
 /// True when visible outer-clip reuse is unsafe because `round_clip_corners` (`fade[3]`) or a

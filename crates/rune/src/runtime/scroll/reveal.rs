@@ -233,10 +233,10 @@ impl RuntimeCore {
             let s = self.viewport_of(i).filter(|&s| in_scope(&self.tree.nodes[s].path, scope))?;
             let parent = &self.tree.nodes[s];
             let (laid_top, laid_h) = (target_top - parent.target[1], target_h);
-            let (top, height) = std::iter::successors(Some(i), |&p| self.tree.nodes[p].parent)
+            let (top, height) = std::iter::successors(Some(i), |&p| self.tree.nodes[p].parent())
                 .take_while(|&p| p != s)
                 .find_map(|row| {
-                    let c = self.tree.nodes[row].parent?;
+                    let c = self.tree.nodes[row].parent()?;
                     self.tree.nodes[c].growth.as_ref()?;
                     let stack = self.motion.stacks.get(&self.tree.nodes[c].id)?;
                     let rid = self.tree.nodes[row].id;
@@ -261,7 +261,7 @@ impl RuntimeCore {
                 .map(|c| f64::from(self.tree.nodes[c].target[3] - parent.target[1]) + self.virtual_omitted_under(c, &parent.path))
                 .reduce(f64::max)
                 .unwrap_or(0.0);
-            Some((parent.path.clone(), f64::from(top) + origin, f64::from(height), f64::from(parent.local.h), f64::from(laid_top) + origin, f64::from(laid_h), laid_end))
+            Some((parent.path.to_string(), f64::from(top) + origin, f64::from(height), f64::from(parent.local.h), f64::from(laid_top) + origin, f64::from(laid_h), laid_end))
         }).or_else(|| {
             let (v, index) = self.resolve_virtual_row(scope, key)?;
             if v.horizontal { return None; }
@@ -275,7 +275,7 @@ impl RuntimeCore {
         // Stuck headers cover the viewport's top: land the row below them.
         let Some(cover) = self.stuck_cover_for(&path, scope, key, highlight) else { return (false, None) };
         let margin = self.node(&path).map_or(0.0, |n| f64::from(n.scroll_edges.margin));
-        let Some(&id) = self.tree.path_ids.get(&path) else { return (false, None) };
+        let Some(&id) = self.tree.path_ids.get(path.as_str()) else { return (false, None) };
         let Some(&s_idx) = self.tree.node_index.get(&id) else { return (false, None) };
         // Intersect the scroll viewport's vertical span with `visual_viewport_y` / `keyboard_inset`
         // so soft keyboards and shifted visual viewports do not obscure revealed targets.
@@ -354,7 +354,7 @@ impl RuntimeCore {
             return None;
         }
         let lists: Vec<(&str, &VirtualList)> = self.tree.nodes.iter()
-            .filter_map(|n| Some((n.path.as_str(), self.commit.virtuals.get(&n.path)?)))
+            .filter_map(|n| Some((n.path.as_str(), self.commit.virtuals.get(n.path.as_str())?)))
             .collect();
         let (list_idx, row_idx) = resolve_virtual_row_in(&lists, scope, key)?;
         Some((lists[list_idx].1, row_idx))

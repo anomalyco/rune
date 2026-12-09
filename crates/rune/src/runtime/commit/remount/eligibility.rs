@@ -91,7 +91,7 @@ fn has_nested_any(
 #[allow(clippy::too_many_arguments)]
 pub(super) fn virtual_list_blocker(
     nodes: &[Node],
-    path_ids: &HashMap<String, NodeId>,
+    path_ids: &HashMap<types::NodePath, NodeId>,
     node_index: &NodeIndex,
     virtual_items: &virtual_items::VirtualItemsState,
     retained: &crate::memo::retained::RetainedRegistry,
@@ -117,10 +117,10 @@ pub(super) fn virtual_list_blocker(
     }
     // A list that is itself a direct child of a growth stack computes `child_in_row` from its own
     // `animate_layout` flag in `flatten`, which `Node` does not retain.
-    if list_node.in_row() == RowLayout::Free && list_node.parent.is_some_and(|p| nodes[p].growth.is_some()) {
+    if list_node.in_row() == RowLayout::Free && list_node.parent().is_some_and(|p| nodes[p].growth.is_some()) {
         return Some(RemountBlocker::DirectInGrowth);
     }
-    let Some(&scroll_id) = path_ids.get(&v.scroll_path) else { return Some(RemountBlocker::ScrollViewport) };
+    let Some(&scroll_id) = path_ids.get(v.scroll_path.as_str()) else { return Some(RemountBlocker::ScrollViewport) };
     let Some(&scroll_idx) = node_index.get(&scroll_id) else { return Some(RemountBlocker::ScrollViewport) };
     if !nodes.get(scroll_idx).is_some_and(|n| {
         n.id == scroll_id
@@ -143,7 +143,7 @@ pub(super) fn virtual_list_blocker(
 #[allow(clippy::too_many_arguments)]
 pub(super) fn virtual_items_blocker(
     nodes: &[Node],
-    path_ids: &HashMap<String, NodeId>,
+    path_ids: &HashMap<types::NodePath, NodeId>,
     node_index: &NodeIndex,
     virtuals: &HashMap<String, crate::el::virtual_list::VirtualList>,
     virtual_items: &virtual_items::VirtualItemsState,
@@ -162,7 +162,7 @@ pub(super) fn virtual_items_blocker(
     if n.scroll.is_some() && n.scroll_axes.x() {
         return Some(RemountBlocker::VirtualItemsScrollX);
     }
-    if n.in_row() == RowLayout::Free && n.parent.is_some_and(|p| nodes[p].growth.is_some()) {
+    if n.in_row() == RowLayout::Free && n.parent().is_some_and(|p| nodes[p].growth.is_some()) {
         return Some(RemountBlocker::DirectInGrowth);
     }
     if has_nested_any(virtuals, virtual_items, path) {
@@ -188,7 +188,7 @@ impl CommitState {
         let check_aspect = tree.has_pixel_aspect;
         tree.nodes.iter().all(|n| {
             relayout::reusable(n)
-                && n.text.as_ref().is_none_or(|t| !t.redacted)
+                && n.text().is_none_or(|t| !t.redacted)
                 && (!check_aspect
                     || n.cold.get().and_then(|c| c.pixel_aspect).is_none_or(|r| {
                         n.vis.pixels.as_ref().is_some_and(|p| flatten::pixel_ratio(p) == r)

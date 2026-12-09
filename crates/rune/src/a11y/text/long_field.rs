@@ -98,7 +98,7 @@ fn fold_line_preedit(
 /// drawn text.
 pub(crate) fn uses_long_field(view: SemanticView<'_>, i: usize) -> bool {
     let n = &view.nodes()[i];
-    let (Some(spec), Some(tl), Some(input)) = (n.text.as_deref(), n.text_layout.as_ref(), n.input.as_deref()) else {
+    let (Some(spec), Some(tl), Some(input)) = (n.text_spec(), n.text_layout(), n.input.as_deref()) else {
         return false;
     };
     if n.is_secure() { return false; }
@@ -117,9 +117,9 @@ pub(crate) fn uses_long_field(view: SemanticView<'_>, i: usize) -> bool {
 
 fn long_content_key(view: SemanticView<'_>, i: usize) -> u64 {
     let n = &view.nodes()[i];
-    n.text.as_deref().and_then(|t| t.shape().map(|(_, k)| k))
-        .or_else(|| n.text_layout.as_ref().and_then(crate::text::TextLayout::content_key))
-        .or_else(|| n.text_layout.as_ref().map(|tl| tl.address() as u64))
+    n.text_spec().and_then(|t| t.shape().map(|(_, k)| k))
+        .or_else(|| n.text_layout().and_then(crate::text::TextLayout::content_key))
+        .or_else(|| n.text_layout().map(|tl| tl.address() as u64))
         .unwrap_or(0)
 }
 
@@ -127,9 +127,9 @@ fn long_content_key(view: SemanticView<'_>, i: usize) -> u64 {
 pub(crate) fn lines_box_print(view: SemanticView<'_>, i: usize, w: &Walk) -> u64 {
     let n = &view.nodes()[i];
     let mut h = rustc_hash::FxHasher::default();
-    n.text_layout.as_ref().map(crate::text::TextLayout::address).hash(&mut h);
+    n.text_layout().map(crate::text::TextLayout::address).hash(&mut h);
     long_content_key(view, i).hash(&mut h);
-    n.text.as_deref().map_or(0, |t| t.display_str(n.input.as_deref()).len()).hash(&mut h);
+    n.text_spec().map_or(0, |t| t.display_str(n.input.as_deref()).len()).hash(&mut h);
     view.drawn()[i].map(f32::to_bits).hash(&mut h);
     w.shift.map(f64::to_bits).hash(&mut h);
     w.clip_y.map(f32::to_bits).hash(&mut h);
@@ -233,7 +233,7 @@ pub(in crate::a11y) fn build_lines_box(view: SemanticView<'_>, i: usize, w: &Wal
 /// can locate an off-screen caret), in points in its content space.
 fn drawn_lines(view: SemanticView<'_>, i: usize, clip_y: [f32; 2]) -> Vec<Line> {
     let n = &view.nodes()[i];
-    let (Some(spec), Some(tl), Some(input)) = (n.text.as_deref(), n.text_layout.as_ref(), n.input.as_deref()) else {
+    let (Some(spec), Some(tl), Some(input)) = (n.text_spec(), n.text_layout(), n.input.as_deref()) else {
         return Vec::new();
     };
     if n.elided.is_some() { return Vec::new(); }

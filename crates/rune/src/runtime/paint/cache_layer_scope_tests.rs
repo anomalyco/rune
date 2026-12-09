@@ -40,7 +40,7 @@ fn node_path<S: 'static>(rt: &Runtime<S>, key: &str) -> String {
         .find(|n| n.key.as_deref() == Some(key))
         .unwrap_or_else(|| panic!("missing node keyed {key:?}"))
         .path
-        .clone()
+        .to_string()
 }
 
 fn node_idx<S: 'static>(rt: &Runtime<S>, key: &str) -> usize {

@@ -135,7 +135,7 @@ impl RuntimeCore {
             if node.named(selector) {
                 return Some(a);
             }
-            cursor = node.parent;
+            cursor = node.parent();
         }
         None
     }
@@ -190,7 +190,7 @@ impl RuntimeCore {
                     ));
                 }
             }
-            cursor = an.parent;
+            cursor = an.parent();
         }
         bounds
     }
@@ -223,7 +223,7 @@ impl RuntimeCore {
             let mut queue_vis = None;
             if has_vis {
                 let on = opaque && {
-                    let raw = self.screen_clip_of_parent(n.parent);
+                    let raw = self.screen_clip_of_parent(n.parent());
                     let clip = [raw[0] / s, raw[1] / s - top, raw[2] / s, raw[3] / s - top];
                     on_screen_clipped(target, clip, (self.viewport.0, view))
                 };
@@ -235,16 +235,16 @@ impl RuntimeCore {
             let mut queue_int = None;
             if let Some(obs) = h.on_intersection.as_deref() {
                 let (root, clip) = match obs.root.as_deref() {
-                    Some(selector) => match self.find_ancestor_named(n.parent, selector) {
+                    Some(selector) => match self.find_ancestor_named(n.parent(), selector) {
                         Some(root_idx) => (
                             self.paint.drawn.get(root_idx).map(|&r| [r[0], r[1] - top, r[2], r[3]]),
-                            self.intermediate_clip_between(n.parent, root_idx, top),
+                            self.intermediate_clip_between(n.parent(), root_idx, top),
                         ),
                         None => (None, None),
                     },
                     None => (
                         Some([0.0, 0.0, self.viewport.0, view]),
-                        self.window_clip_of_parent(n.parent, s, top),
+                        self.window_clip_of_parent(n.parent(), s, top),
                     ),
                 };
                 let entry = compute_intersection(target, root, obs.root_margin, clip, opaque);
@@ -258,13 +258,13 @@ impl RuntimeCore {
             if let Some(on) = queue_vis {
                 let path = n.path.clone();
                 self.frame.queue.retain(|a| !matches!(a, Action::Visible(p, _) if *p == path));
-                self.frame.queue.push(Action::Visible(path, on));
+                self.frame.queue.push(Action::Visible(path.to_string(), on));
                 queued = true;
             }
             if let Some(entry) = queue_int {
                 let path = n.path.clone();
                 self.frame.queue.retain(|a| !matches!(a, Action::Intersection(p, _) if *p == path));
-                self.frame.queue.push(Action::Intersection(path, entry));
+                self.frame.queue.push(Action::Intersection(path.to_string(), entry));
                 queued = true;
             }
         }

@@ -102,7 +102,7 @@ fn node_visible(nodes: &[Node], i: usize) -> bool {
     note_ancestor_walk();
     let n = &nodes[i];
     !n.inert && n.vis.opacity > 0.0
-        && std::iter::successors(n.parent, |&p| nodes[p].parent).all(|p| !nodes[p].inert && nodes[p].vis.opacity > 0.0)
+        && std::iter::successors(n.parent(), |&p| nodes[p].parent()).all(|p| !nodes[p].inert && nodes[p].vis.opacity > 0.0)
 }
 
 /// Whether any ancestor of node `i` in `nodes` is hard-disabled (`El::disabled`, which sets
@@ -110,7 +110,7 @@ fn node_visible(nodes: &[Node], i: usize) -> bool {
 pub(super) fn ancestor_disabled(nodes: &[Node], i: usize) -> bool {
     #[cfg(test)]
     note_ancestor_walk();
-    std::iter::successors(nodes[i].parent, |&p| nodes[p].parent)
+    std::iter::successors(nodes[i].parent(), |&p| nodes[p].parent())
         .any(|p| nodes[p].focus.disabled)
 }
 
@@ -239,7 +239,7 @@ fn sync_input_focus(input: &mut crate::el::InputSpec, text_spec: Option<&mut cra
 /// Whether node `i` in `nodes` is a landmark F6 cycles between.
 fn is_landmark(nodes: &[Node], i: usize) -> bool {
     let n = &nodes[i];
-    LANDMARK_ROLES.contains(&n.role) || (n.role == "region" && n.label.as_deref().is_some_and(|l| !l.trim().is_empty()))
+    LANDMARK_ROLES.contains(&n.role()) || (n.role() == "region" && n.label.as_deref().is_some_and(|l| !l.trim().is_empty()))
 }
 
 /// Node `j` is node `i` or inside it.
@@ -252,21 +252,21 @@ pub(in crate::runtime) fn path_inside(nodes: &[Node], j: usize, i: usize) -> boo
 fn landmark_of(nodes: &[Node], mut i: usize) -> Option<usize> {
     loop {
         if is_landmark(nodes, i) { return Some(i); }
-        i = nodes[i].parent?;
+        i = nodes[i].parent()?;
     }
 }
 
 /// Window caption buttons and Linux frame resize edges stay outside modal isolation.
 fn is_window_caption(nodes: &[Node], n: &Node) -> bool {
     matches!(n.key.as_deref(), Some(crate::titlebar::BUTTONS_KEY | crate::titlebar::EDGES_KEY))
-        && n.parent.is_some_and(|p| nodes[p].key.as_deref() == Some(crate::titlebar::FRAME_KEY))
+        && n.parent().is_some_and(|p| nodes[p].key.as_deref() == Some(crate::titlebar::FRAME_KEY))
 }
 
 /// Whether `candidate` is `root` or a descendant of `root`.
 fn node_in_subtree(nodes: &[Node], mut candidate: usize, root: usize) -> bool {
     loop {
         if candidate == root { return true; }
-        let Some(p) = nodes[candidate].parent else { return false };
+        let Some(p) = nodes[candidate].parent() else { return false };
         candidate = p;
     }
 }
@@ -297,10 +297,10 @@ fn resolve_modal_host(
             && !is_unmounted(j)
             && matches_scope_key(&nodes[j], key, has_slash)
     };
-    let mut anc = nodes[modal].parent;
+    let mut anc = nodes[modal].parent();
     while let Some(a) = anc {
         if ok(a) { return Some(a); }
-        anc = nodes[a].parent;
+        anc = nodes[a].parent();
     }
     let mut cur = modal;
     for _ in 0..crate::runtime::anchor::MAX_ANCHOR_CHAIN {
@@ -315,7 +315,7 @@ fn resolve_modal_host(
         let mut p = Some(anchor);
         while let Some(j) = p {
             if ok(j) { return Some(j); }
-            p = nodes[j].parent;
+            p = nodes[j].parent();
         }
         cur = anchor;
     }
@@ -338,7 +338,7 @@ fn portal_owner_in(
                 .then_some(j)
             });
         }
-        at = nodes[a].parent;
+        at = nodes[a].parent();
     }
     None
 }
@@ -429,7 +429,7 @@ fn build_own_mask(
         let mut changed = false;
         for (i, n) in nodes.iter().enumerate() {
             if own[i] || is_exiting(i) || is_unmounted(i) { continue; }
-            let parent_inside = n.parent.is_some_and(|p| own[p]);
+            let parent_inside = n.parent().is_some_and(|p| own[p]);
             let anchor_inside = n.above.as_ref().is_some_and(|a| nodes.iter().enumerate()
                 .any(|(j, anchor)| anchor.key.as_deref() == Some(&a.key) && own[j]));
             let portal_owner_inside = n.portal_owner_path().is_some_and(|owner| nodes.iter().enumerate()
@@ -458,7 +458,7 @@ fn build_host_mask(
         let mut changed = false;
         for (i, n) in nodes.iter().enumerate() {
             if mask[i] || own[i] || is_exiting(i) || is_unmounted(i) || is_window_caption(nodes, n) { continue; }
-            let parent_inside = n.parent.is_some_and(|p| mask[p]);
+            let parent_inside = n.parent().is_some_and(|p| mask[p]);
             let anchor_inside = n.above.as_ref().is_some_and(|a| nodes.iter().enumerate()
                 .any(|(j, anchor)| anchor.key.as_deref() == Some(&a.key) && mask[j]));
             let portal_owner_inside = n.portal_owner_path().is_some_and(|owner| nodes.iter().enumerate()

@@ -47,7 +47,7 @@ impl RuntimeCore {
             {
                 return Some(idx);
             }
-            cur = self.tree.nodes[idx].parent;
+            cur = self.tree.nodes[idx].parent();
         }
         None
     }
@@ -85,7 +85,7 @@ impl RuntimeCore {
             let lend = self.tree.subtree_end(ln);
             if node > ln && node <= lend {
                 let mut cur = node;
-                while let Some(p) = self.tree.nodes[cur].parent {
+                while let Some(p) = self.tree.nodes[cur].parent() {
                     if p == ln {
                         return Some(cur);
                     }
@@ -95,7 +95,7 @@ impl RuntimeCore {
             }
         }
         let mut cur = node;
-        while let Some(p) = self.tree.nodes[cur].parent {
+        while let Some(p) = self.tree.nodes[cur].parent() {
             if p == host {
                 return Some(cur);
             }
@@ -177,7 +177,7 @@ impl RuntimeCore {
             let lend = self.tree.subtree_end(ln);
             if node > ln && node <= lend {
                 let mut cur = node;
-                while let Some(p) = self.tree.nodes[cur].parent {
+                while let Some(p) = self.tree.nodes[cur].parent() {
                     if p == ln {
                         let key = self.tree.nodes[cur].key.as_deref()?;
                         let idx = self.commit.virtuals.get(&lp)?.index_of(key)?;
@@ -234,7 +234,7 @@ impl RuntimeCore {
                     let content = self.content_of(mi).to_owned();
                     let b = content.floor_char_boundary(chosen_byte.min(content.len()));
                     self.select_step(phase::Event::Select(phase::Selection::new(
-                        path,
+                        path.to_string(),
                         content,
                         (b, b),
                         (b, b),
@@ -253,7 +253,7 @@ impl RuntimeCore {
     fn focus_host_at_row_start(&mut self, app: &mut dyn AppDriver, host: usize, first_text: usize) {
         let host_path = self.tree.nodes[host].path.clone();
         if self.kbd.focus.path() != Some(host_path.as_str()) {
-            self.set_focus(app, Some(host_path), true);
+            self.set_focus(app, Some(host_path.to_string()), true);
         } else {
             self.kbd.focus.step(focus_machine::FocusEvent::Navigated);
         }
@@ -589,7 +589,7 @@ impl RuntimeCore {
         let Some(host) = self.live(host_path) else { return };
         // If nested inside an outer `caret_row_stops` host, continue stepping inside the outer one
         // from `host`'s own position as an inner control.
-        if let Some(outer) = self.tree.nodes[host].parent.and_then(|p| self.caret_row_stops_host_of(p)) {
+        if let Some(outer) = self.tree.nodes[host].parent().and_then(|p| self.caret_row_stops_host_of(p)) {
             self.step_from_inner_control(app, outer, host, back, ctx, tx);
             return;
         }

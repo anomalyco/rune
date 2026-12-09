@@ -13,7 +13,7 @@ use crate::runtime::{RuntimeCore, ViewDriver};
 impl TreeState {
     /// Nearest `selection_copy` provider ancestor covering both `n0` and `n1`.
     pub(in crate::runtime::selection) fn selection_copy_provider(&self, n0: usize, n1: usize) -> Option<(usize, SelectionCopy)> {
-        let p = std::iter::successors(Some(n0), |&p| self.nodes[p].parent)
+        let p = std::iter::successors(Some(n0), |&p| self.nodes[p].parent())
             .find(|&p| self.nodes[p].handlers.selection_copy.is_some() && self.is_descendant(n1, p))?;
         Some((p, self.nodes[p].handlers.selection_copy.clone()?))
     }
@@ -172,7 +172,7 @@ impl RuntimeCore {
                 let g = self.live(g_path)?;
                 (g..self.tree.nodes.len())
                     .take_while(|&j| self.tree.is_descendant(j, g))
-                    .find_map(|j| self.commit.virtuals.contains_key(&self.tree.nodes[j].path).then(|| self.tree.nodes[j].path.clone()))
+                    .find_map(|j| self.commit.virtuals.contains_key(self.tree.nodes[j].path.as_str()).then(|| self.tree.nodes[j].path.to_string()))
             })?;
         let list_node = self.live(&list_path)?;
         let v = self.commit.virtuals.get(&list_path)?;
@@ -190,7 +190,7 @@ impl RuntimeCore {
             let b = if end_ref == last_end { last_byte.min(len) } else { len };
             if a >= b { return false; }
             let piece = self.selected_piece(j, a..b, base);
-            let Some(spec) = self.tree.nodes[j].text.as_ref() else { return false };
+            let Some(spec) = self.tree.nodes[j].text() else { return false };
             let beside = prev_mounted.is_some_and(|p| self.beside(p, j));
             let capped = out.push(spec, a..b, piece.text(), beside, MAX_VIRTUAL_COPY_BYTES);
             texts.push(piece);
@@ -355,7 +355,7 @@ impl RuntimeCore {
                 let g = self.selection_live(g_path)?;
                 (g..self.tree.nodes.len())
                     .take_while(|&j| self.tree.is_descendant(j, g))
-                    .find_map(|j| self.commit.virtuals.contains_key(&self.tree.nodes[j].path).then(|| self.tree.nodes[j].path.clone()))
+                    .find_map(|j| self.commit.virtuals.contains_key(self.tree.nodes[j].path.as_str()).then(|| self.tree.nodes[j].path.to_string()))
             })?;
         let list_node = self.selection_live(&list_path)?;
         let v = self.commit.virtuals.get(&list_path)?;
@@ -373,7 +373,7 @@ impl RuntimeCore {
             let b = if end_ref == last_end { last_byte.min(len) } else { len };
             if a >= b { return false; }
             let piece = self.selected_piece(j, a..b, base);
-            let Some(spec) = self.tree.nodes[j].text.as_ref() else { return false };
+            let Some(spec) = self.tree.nodes[j].text() else { return false };
             let beside = prev_mounted.is_some_and(|p| self.beside(p, j));
             let capped = out.push(spec, a..b, piece.text(), beside, MAX_VIRTUAL_COPY_BYTES);
             texts.push(piece);
@@ -491,15 +491,15 @@ impl RuntimeCore {
         let list_path = (root..self.tree.nodes.len())
             .take_while(|&j| self.tree.is_descendant(j, root))
             .find_map(|j| {
-                self.commit.virtuals.get(&self.tree.nodes[j].path)
+                self.commit.virtuals.get(self.tree.nodes[j].path.as_str())
                     .filter(|v| !v.keys.is_empty())
-                    .map(|_| self.tree.nodes[j].path.clone())
+                    .map(|_| self.tree.nodes[j].path.to_string())
             })?;
         let list_node = self.live(&list_path)?;
         let g_path = if self.tree.nodes[root].selection_group() {
-            Some(self.tree.nodes[root].path.clone())
+            Some(self.tree.nodes[root].path.to_string())
         } else {
-            self.group_of(root).map(|g| self.tree.nodes[g].path.clone())
+            self.group_of(root).map(|g| self.tree.nodes[g].path.to_string())
         };
 
         // 1. Find the first selectable text under `root`.
@@ -515,12 +515,12 @@ impl RuntimeCore {
         let first_end = if let Some(e) = first_before {
             Some(e)
         } else {
-            let count = self.commit.virtuals[&list_path].keys.len();
+            let count = self.commit.virtuals[list_path.as_str()].keys.len();
             let mut found = None;
             for r in 0..count {
-                let range = self.commit.virtuals[&list_path].range.clone();
+                let range = self.commit.virtuals[list_path.as_str()].range.clone();
                 if range.contains(&r) {
-                    let row_path = crate::runtime::flatten::node_path(&list_path, Some(&self.commit.virtuals[&list_path].keys[r]), 0);
+                    let row_path = crate::runtime::flatten::node_path(&list_path, Some(&self.commit.virtuals[list_path.as_str()].keys[r]), 0);
                     if let Some(j) = (list_node + 1..self.tree.nodes.len())
                         .take_while(|&j| self.tree.is_descendant(j, root))
                         .filter(|&j| {
@@ -574,13 +574,13 @@ impl RuntimeCore {
         let last_end = if let Some(e) = last_after {
             e
         } else {
-            let count = self.commit.virtuals[&list_path].keys.len();
+            let count = self.commit.virtuals[list_path.as_str()].keys.len();
             let mut last_row_pin: Option<(usize, String)> = None;
             let mut found = None;
             for r in (0..count).rev() {
-                let range = self.commit.virtuals[&list_path].range.clone();
+                let range = self.commit.virtuals[list_path.as_str()].range.clone();
                 if range.contains(&r) {
-                    let row_path = crate::runtime::flatten::node_path(&list_path, Some(&self.commit.virtuals[&list_path].keys[r]), 0);
+                    let row_path = crate::runtime::flatten::node_path(&list_path, Some(&self.commit.virtuals[list_path.as_str()].keys[r]), 0);
                     if let Some(j) = (list_node + 1..=list_end)
                         .filter(|&j| {
                             (self.tree.nodes[j].path == row_path
@@ -627,7 +627,7 @@ impl RuntimeCore {
                 let content = self.content_of(i).to_owned();
                 let (a, b) = (floor_boundary(&content, range.start), floor_boundary(&content, range.end.max(range.start)));
                 let path = self.tree.nodes[i].path.clone();
-                self.select_step(phase::Event::Select(Selection::new(path, content, (a, b), (a, b))));
+                self.select_step(phase::Event::Select(Selection::new(path.to_string(), content, (a, b), (a, b))));
             }
             SelectRequest::All(key) => {
                 let Some(i) = named(&key) else {

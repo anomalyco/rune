@@ -18,7 +18,7 @@ impl types::TreeState {
             let n = &self.nodes[i];
             let [x0, y0, x1, y1] = n.target;
             if n.key.is_some() && (x1 - x0) * (y1 - y0) >= area { return Some(i); }
-            i = n.parent?;
+            i = n.parent()?;
         }
     }
 
@@ -36,16 +36,16 @@ impl types::TreeState {
             let mut at = Some(i);
             while let Some(j) = at {
                 if self.nodes[j].key.is_some() { count[j] += 1; }
-                at = self.nodes[j].parent;
+                at = self.nodes[j].parent();
             }
         }
         // The largest count among each keyed element's nearest keyed descendants.
         let mut inner = vec![0usize; n];
         for i in (0..n).filter(|&i| count[i] > 0 && self.nodes[i].key.is_some()) {
-            let mut at = self.nodes[i].parent;
+            let mut at = self.nodes[i].parent();
             while let Some(j) = at {
                 if self.nodes[j].key.is_some() { inner[j] = inner[j].max(count[i]); break; }
-                at = self.nodes[j].parent;
+                at = self.nodes[j].parent();
             }
         }
         let mut top: Vec<usize> = (0..n).filter(|&i| count[i] > 0 && self.nodes[i].key.is_some() && (inner[i] as f64) < 0.9 * count[i] as f64).collect();

@@ -29,7 +29,7 @@ fn row(rt: &Runtime<State>) -> &Node {
 
 fn label(rt: &Runtime<State>) -> &Node {
     let row = rt.tree.nodes.iter().position(|n| n.key.as_deref() == Some("row-3")).unwrap();
-    rt.tree.nodes.iter().find(|n| n.parent == Some(row) && n.text.is_some()).unwrap()
+    rt.tree.nodes.iter().find(|n| n.parent() == Some(row) && n.text().is_some()).unwrap()
 }
 
 #[test]
@@ -59,7 +59,7 @@ fn a_first_colour_change_still_crossfades_from_the_drawn_colour() {
     let fill = rt.color(n.id, P_FILL, n.vis.fill);
     assert!(fill.r < 1.0 && fill.r > 0.0, "the fill is between white and black: {fill:?}");
     let l = label(&rt);
-    let text = rt.color(l.id, P_TEXT, l.text.as_ref().unwrap().color);
+    let text = rt.color(l.id, P_TEXT, l.text().unwrap().color);
     assert!(text.r > 0.0 && text.r < 1.0, "the text is between black and white: {text:?}");
     let border = rt.color(n.id, P_BORDER, n.vis.border());
     assert!(border.r > 0.0 && border.r < 1.0, "the border is between black and white: {border:?}");
@@ -110,7 +110,7 @@ fn rebuilding_reuses_node_paths_and_restores_on_layout_retry() {
     // Trigger both a layout-read settle retry (`tick = 1` changes `box` width) and `return_focus_to`
     // under `sheet` (whose own path was moved on the previous commit).
     let btn_path = rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some("btn")).unwrap().path.clone();
-    rt.kbd.focus.focus = crate::runtime::focus_machine::Focus::On { path: btn_path, hovered: false, from: None };
+    rt.kbd.focus.focus = crate::runtime::focus_machine::Focus::On { path: btn_path.to_string(), hovered: false, from: None };
     rt.update(|s, _| { s.open = false; s.tick = 1; });
     rt.frame(1.0 / 120.0);
     let anchor_path = rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some("anchor")).unwrap().path.clone();

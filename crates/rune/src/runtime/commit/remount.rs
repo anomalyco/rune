@@ -62,9 +62,9 @@ impl Measurement<'_> {
             )
             .is_none()
             {
-                ordered_virtuals.push((self.node_index[&self.path_ids[path]], path.clone()));
+                ordered_virtuals.push((self.node_index[&self.path_ids[path.as_str()]], path.clone()));
             } else {
-                if let Some(&idx) = self.path_ids.get(path).and_then(|id| self.node_index.get(id)) {
+                if let Some(&idx) = self.path_ids.get(path.as_str()).and_then(|id| self.node_index.get(id)) {
                     skipped_indices.push(idx);
                 }
                 skipped_virtuals.push(path.clone());
@@ -85,27 +85,27 @@ impl Measurement<'_> {
         let mut plans: Vec<Plan> = Vec::with_capacity(ordered_virtuals.len() + self.virtual_items.keys().count());
         for (old_list_idx, path) in ordered_virtuals {
             let Some(v) = self.virtuals.get_mut(&path) else { continue };
-            let scroll_id = self.path_ids[&v.scroll_path];
+            let scroll_id = self.path_ids[v.scroll_path.as_str()];
             let scroll_idx = self.node_index[&scroll_id];
 
             let mut list_subtree_end = old_list_idx + 1;
             while list_subtree_end < self.nodes.len()
-                && self.nodes[list_subtree_end].parent.is_some_and(|p| p >= old_list_idx)
+                && self.nodes[list_subtree_end].parent().is_some_and(|p| p >= old_list_idx)
             {
                 list_subtree_end += 1;
             }
             let mut mounted_rows = HashMap::default();
             let mut cur = old_list_idx + 1;
             while cur < list_subtree_end {
-                debug_assert_eq!(self.nodes[cur].parent, Some(old_list_idx));
+                debug_assert_eq!(self.nodes[cur].parent(), Some(old_list_idx));
                 let mut row_end = cur + 1;
                 while row_end < list_subtree_end
-                    && self.nodes[row_end].parent.is_some_and(|p| p >= cur)
+                    && self.nodes[row_end].parent().is_some_and(|p| p >= cur)
                 {
                     row_end += 1;
                 }
                 if let Some(k) = &self.nodes[cur].key {
-                    mounted_rows.insert(k.clone(), (cur, row_end));
+                    mounted_rows.insert(k.to_string(), (cur, row_end));
                 }
                 cur = row_end;
             }
@@ -204,7 +204,7 @@ impl Measurement<'_> {
                 {
                     eligible_items.insert(path.to_owned());
                 } else {
-                    if let Some(&idx) = self.path_ids.get(path).and_then(|id| self.node_index.get(id)) {
+                    if let Some(&idx) = self.path_ids.get(path.as_str()).and_then(|id| self.node_index.get(id)) {
                         skipped_indices.push(idx);
                     }
                     skipped_items.push(path.to_owned());
@@ -490,13 +490,13 @@ impl Measurement<'_> {
         for plan in &plans {
             let idx = plan.old_idx();
             on_spine[idx] = true;
-            let mut cur = self.nodes[idx].parent;
+            let mut cur = self.nodes[idx].parent();
             while let Some(p) = cur {
                 if on_spine[p] {
                     break;
                 }
                 on_spine[p] = true;
-                cur = self.nodes[p].parent;
+                cur = self.nodes[p].parent();
             }
         }
 
@@ -550,7 +550,7 @@ impl Measurement<'_> {
         let root_id = nodes[0].taffy;
         let (layout, mut nodes, above_fit_styles) = self.solve(text, taffy, root_id, nodes, &reused);
         if self.measure_virtuals(&nodes, false, None) {
-            memo_reuse::restore_moved_nodes(self.nodes, &mut nodes, &reused, &[]);
+            memo_reuse::restore_moved_nodes(self.nodes, &mut nodes, &reused);
             nodes.clear();
             *self.spare_nodes = nodes;
             pending.clear();
@@ -579,7 +579,6 @@ impl Measurement<'_> {
             layout_reads: self.layout_reads,
             memo_flattened: Some(pending),
             memo_reused: reused,
-            taken_paths: Vec::new(),
             selection: Vec::new(),
             above_fit_styles,
             retained_rebuilt: 0,

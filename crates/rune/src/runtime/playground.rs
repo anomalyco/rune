@@ -315,6 +315,6 @@ impl RuntimeCore {
 
     /// The paths of the focusable controls in the playground's side column, in order.
     fn playground_side(&self) -> Vec<String> {
-        (0..self.tree.nodes.len()).filter(|&i| self.can_focus(i) && self.tree.under(i, |k| k == "playground-side")).map(|i| self.tree.nodes[i].path.clone()).collect()
+        (0..self.tree.nodes.len()).filter(|&i| self.can_focus(i) && self.tree.under(i, |k| k == "playground-side")).map(|i| self.tree.nodes[i].path.to_string()).collect()
     }
 }

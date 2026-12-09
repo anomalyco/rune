@@ -402,7 +402,7 @@ impl RuntimeCore {
         let mut clip = if is_lifted_flight {
             if self.motion.launches().flying(n.id) {
                 let dest_top = n
-                    .parent
+                    .parent()
                     .and_then(|pi| self.paint.inh_scratch.get(pi))
                     .map_or(n.target[1], |ph| {
                         let c = self.paint.inh_cold_of(ph);
@@ -418,7 +418,7 @@ impl RuntimeCore {
                 NO_CLIP
             }
         } else {
-            self.screen_clip_of_parent(n.parent)
+            self.screen_clip_of_parent(n.parent())
         }
         .map(|v| v / s);
 
@@ -438,7 +438,7 @@ impl RuntimeCore {
         {
             if let Some(&(b, _)) = self.paint.unturned_drawn.get(i) {
                 let lc = n
-                    .parent
+                    .parent()
                     .filter(|&pi| self.paint.inh_scratch.get(pi).is_some_and(|ph| ph.turn == h.turn))
                     .and_then(|pi| self.paint.unturned_drawn.get(pi))
                     .map_or(NO_CLIP, |u| u.1)
@@ -489,7 +489,7 @@ impl RuntimeCore {
             vbox.vis[3] - vbox.vis[1],
         ];
         let parent_fade = n
-            .parent
+            .parent()
             .and_then(|pi| self.paint.inh_scratch.get(pi))
             .map_or([0.0; 4], |ph| self.paint.inh_cold_of(ph).fade);
         let mask_feathered = !p.mask.is_none() && p.mask.feather.0 != [0.0; 4];
@@ -540,7 +540,7 @@ impl RuntimeCore {
         let cold = n.vis.cold.get();
         let group_fill = cold.and_then(|c| c.group_fill);
         let parent_group = n
-            .parent
+            .parent()
             .and_then(|pi| self.paint.inh_scratch.get(pi))
             .map_or(0.0, |ph| ph.group);
         let grp_v = if group_fill.is_some() {

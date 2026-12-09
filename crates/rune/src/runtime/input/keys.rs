@@ -210,7 +210,7 @@ impl RuntimeCore {
             return false;
         };
         let focused_secure = self.focused_index().is_some_and(|i| {
-            std::iter::successors(Some(i), |&p| self.tree.nodes[p].parent)
+            std::iter::successors(Some(i), |&p| self.tree.nodes[p].parent())
                 .any(|k| self.tree.nodes[k].is_secure())
         });
         self.with_focused_state(app, |mut state, access, tx| {
@@ -333,7 +333,7 @@ impl RuntimeCore {
         // A step's key (`Play::press`) pages only the stage, never the playground around it.
         let staged = app.playground().is_some_and(|p| p.pressing());
         let pageable = |i: usize| self.pageable(i) && (!staged || self.under(i, crate::playground::is_stage));
-        let around = |from: usize| std::iter::successors(Some(from), |&i| self.tree.nodes[i].parent).find(|&i| pageable(i));
+        let around = |from: usize| std::iter::successors(Some(from), |&i| self.tree.nodes[i].parent()).find(|&i| pageable(i));
         let i = focused.and_then(around)
             .or_else(|| self.pointer.pos.and_then(|(x, y)| self.scroll_at(x, y)).and_then(|id| self.tree.node_index.get(&id).copied()).and_then(around))
             .or_else(|| (0..self.tree.nodes.len()).find(|&i| pageable(i)));
@@ -411,10 +411,10 @@ impl RuntimeCore {
         let n = self.node(&path)?;
         // The field shows its edit's display text: the layout it drew is that text's. A secret
         // draws its mask, so the keys move through a layout of what it holds.
-        if let Some(l) = n.text_layout.clone().filter(|_| n.text.as_ref().is_some_and(|t| !t.redacted)) {
+        if let Some(l) = n.text_layout().cloned().filter(|_| n.text().is_some_and(|t| !t.redacted)) {
             return Some(l);
         }
-        let (mut spec, w) = (n.text.clone()?, n.target[2] - n.target[0] - n.inset[0] - n.inset[2]);
+        let (mut spec, w) = (n.text().cloned()?, n.target[2] - n.target[0] - n.inset[0] - n.inset[2]);
         spec.replace_content(n.input.as_ref()?.edit.display().0);
         let input = spec.as_text_input(s, false);
         if self.text.has_measurer() {
@@ -558,7 +558,7 @@ impl RuntimeCore {
         if self.tree.nodes[i].input.as_ref().is_some_and(|inp| inp.read_only) {
             return true;
         }
-        std::iter::successors(Some(i), |&p| self.tree.nodes[p].parent)
+        std::iter::successors(Some(i), |&p| self.tree.nodes[p].parent())
             .any(|k| self.tree.nodes[k].a11y.more.as_ref().is_some_and(|m| m.read_only))
     }
 
@@ -586,7 +586,7 @@ impl RuntimeCore {
     pub(in crate::runtime) fn focused_key_at(&self, focused: Option<usize>) -> Option<String> {
         let path = self.kbd.focus.path()?;
         if let Some(id) = focused.and_then(|i| self.edit.focused_link_id(&self.tree.nodes[i])) { return Some(id); }
-        Some(focused.and_then(|i| self.tree.nodes[i].key.clone())
+        Some(focused.and_then(|i| self.tree.nodes[i].key.as_deref().map(str::to_owned))
             .unwrap_or_else(|| {
                 let last = path.rsplit('/').next().unwrap_or(path);
                 element_path::decode_key_segment(last).map_or_else(|| last.to_owned(), std::borrow::Cow::into_owned)

@@ -219,7 +219,7 @@ fn collapse_container(
     virtuals: &HashMap<String, crate::el::virtual_list::VirtualList>,
 ) -> Option<FlexCollapse> {
     let parent = &nodes[parent_idx];
-    if parent.growth.is_some() || parent.virtual_list() || parent.text.is_some() {
+    if parent.growth.is_some() || parent.virtual_list() || parent.text().is_some() {
         return None;
     }
     let style = taffy.style(parent.taffy);
@@ -237,7 +237,7 @@ fn collapse_container(
     let virtual_before = if virtuals.is_empty() {
         0.0
     } else {
-        virtuals.get(&parent.path).map_or(0.0, crate::el::virtual_list::VirtualList::taffy_before)
+        virtuals.get(parent.path.as_str()).map_or(0.0, crate::el::virtual_list::VirtualList::taffy_before)
     };
     Some(FlexCollapse { horizontal, reverse, virtual_before })
 }
@@ -274,7 +274,7 @@ fn plan_hold_layout_collapses(
         if !flying.is_empty() && flying.iter().any(|f| f.0 == old.id) {
             continue;
         }
-        let Some(old_parent_idx) = old.parent else { continue };
+        let Some(old_parent_idx) = old.parent() else { continue };
         let Some(&old_parent_id) = old_ids.get(old_parent_idx) else { continue };
         let Some(&parent_idx) = node_index.get(&old_parent_id).filter(|&&p| p < present_len) else { continue };
         let Some(flex) = collapse_container(parent_idx, nodes, taffy, virtuals) else { continue };
@@ -309,11 +309,11 @@ fn plan_hold_layout_collapses(
         let siblings = siblings_by_parent.entry(old_parent_idx).or_insert_with(|| {
             let mut out = Vec::new();
             let mut push_sib = |k: usize, s: &Node| {
-                if s.parent != Some(old_parent_idx) || !s.in_flow() {
+                if s.parent() != Some(old_parent_idx) || !s.in_flow() {
                     return;
                 }
                 let Some(&new_idx) = node_index.get(&s.id).filter(|&&idx| idx < present_len) else { return };
-                if !nodes[new_idx].in_flow() || nodes[new_idx].parent != Some(parent_idx) {
+                if !nodes[new_idx].in_flow() || nodes[new_idx].parent() != Some(parent_idx) {
                     return;
                 }
                 let (old_start, old_end) = axis_edges(s.local, flex.horizontal);
@@ -330,7 +330,7 @@ fn plan_hold_layout_collapses(
             };
             if old_parent_idx < live_end {
                 for (offset, s) in old_nodes[old_parent_idx + 1..live_end].iter().enumerate() {
-                    if s.parent.is_none_or(|p| p < old_parent_idx) {
+                    if s.parent().is_none_or(|p| p < old_parent_idx) {
                         break;
                     }
                     push_sib(old_parent_idx + 1 + offset, s);
@@ -342,7 +342,7 @@ fn plan_hold_layout_collapses(
                 let tail = tail_by_parent.get_or_insert_with(|| {
                     let mut grouped: HashMap<usize, Vec<usize>> = HashMap::default();
                     for (offset, s) in old_nodes[live_end..].iter().enumerate() {
-                        if let Some(p) = s.parent
+                        if let Some(p) = s.parent()
                             && s.in_flow()
                             && node_index.get(&s.id).is_some_and(|&idx| idx < present_len)
                         {
@@ -511,7 +511,7 @@ pub(super) fn retire_removed_nodes(
             pruned.push(old);
             continue;
         }
-        let old_parent_id = old.parent.and_then(|p| old_ids.get(p).copied());
+        let old_parent_id = old.parent().and_then(|p| old_ids.get(p).copied());
         let parent_remained_present =
             old_parent_id.is_none_or(|pid| node_index.get(&pid).is_some_and(|&i| i < present_len));
         let mut collapse = None;
@@ -579,7 +579,7 @@ pub(super) fn retire_removed_nodes(
             // A lifted flight paints outside its ancestors, so it can't fade with an exiting one.
             scene.remove(old.id);
         }
-        old.parent = old_parent_id.and_then(|pid| node_index.get(&pid).copied());
+        old.set_parent(old_parent_id.and_then(|pid| node_index.get(&pid).copied()));
         if let Some(cold) = old.cold.get_mut_if_some() { cold.live.clear(); cold.native_view = None; }
         // Exit visuals outlive their model. Never call an accessor captured by
         // a deleted row while normalizing a later focus change.
@@ -598,20 +598,22 @@ pub(super) fn retire_removed_nodes(
                 input.edit.focused = false;
                 input.edit.cancel_composition();
                 input.edit.conceal();
-                if was_revealed && let Some(spec) = &mut old.text {
+                if was_revealed && let Some(tn) = old.text_node.as_deref_mut() {
+                    let spec = &mut tn.spec;
                     spec.replace_content(input.edit.display().0);
                     if input.edit.is_hidden_multiline() { spec.wrap = false; }
                     let w = (old.local.w - old.inset[0] - old.inset[2]).max(0.0);
                     let wrap = spec.wrap.then_some(w * scale);
-                    old.text_layout = Some(TextLayout::Single(text.layout_for_spec(&spec.as_text_input(scale, false), scale, wrap, line_alignment(spec))));
+                    tn.layout = Some(TextLayout::Single(text.layout_for_spec(&spec.as_text_input(scale, false), scale, wrap, line_alignment(spec))));
                     cold.elided = None;
-                    old.text_epoch = text.text_epoch();
+                    tn.epoch = text.text_epoch();
                 }
             }
-        } else if let Some(spec) = &mut old.text
-            && spec.redacted
-            && spec.cold.secure_revealed
+        } else if let Some(tn) = old.text_node.as_deref_mut()
+            && tn.spec.redacted
+            && tn.spec.cold.secure_revealed
         {
+            let spec = &mut tn.spec;
             spec.conceal();
             let w = (old.local.w - old.inset[0] - old.inset[2]).max(0.0);
             let wrap = spec.wrap.then_some(w * scale);
@@ -622,12 +624,12 @@ pub(super) fn retire_removed_nodes(
             {
                 (layout, elided) = (cut, Some(e));
             }
-            old.text_layout = Some(TextLayout::Single(layout));
+            tn.layout = Some(TextLayout::Single(layout));
+            tn.epoch = text.text_epoch();
             old.set_elided(elided);
-            old.text_epoch = text.text_epoch();
         }
         // A resize that laid the tree out again took the text layouts before the view ran.
-        if old.text_layout.is_none() { relayout::lay_out_text_in_place(text, &mut old, scale); }
+        if old.text_layout().is_none() { relayout::lay_out_text_in_place(text, &mut old, scale); }
         if let Some(collapsed_local) = collapse {
             old.local = collapsed_local;
             old.set_collapsing(true);

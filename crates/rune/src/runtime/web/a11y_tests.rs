@@ -327,8 +327,8 @@ fn a_row_of_token_texts_mirrors_as_one_line() {
 fn href_presses_open_absolute_urls() {    let mut rt = Runtime::new((), page, (480.0, 300.0), Env::default());
     rt.frame(0.0);
     let gh = rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some("gh")).unwrap().path.clone();
-    assert_eq!(rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some("gh")).unwrap().role, "link");
-    assert!(rt.web_a11y_action(&json!({"kind": "a11y_press", "path": gh})));
+    assert_eq!(rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some("gh")).unwrap().role(), "link");
+    assert!(rt.web_a11y_action(&json!({"kind": "a11y_press", "path": gh.as_str()})));
     rt.frame(0.0);
     assert_eq!(rt.take_url_requests(), ["https://github.com/example/rune"]);
 }

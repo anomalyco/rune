@@ -451,7 +451,7 @@ pub(in crate::runtime) fn caret_radius_px(
 
 /// Pixel caret and logical-point IME area use the same shaped cursor geometry.
 pub(in crate::runtime) fn input_caret(n: &Node, r: [f32; 4], scale: f32, s: f32, gliding: bool, scrolls: &mut HashMap<String, f32>) -> Option<([f32; 4], [f32; 4])> {
-    let (spec, laid, input) = (n.text.as_ref()?, n.text_layout.as_ref()?, n.input.as_ref()?);
+    let (spec, laid, input) = (n.text()?, n.text_layout()?, n.input.as_ref()?);
     let layout = laid.view();
     let e = &input.edit;
     let content = spec.display_str(Some(input));
@@ -559,9 +559,9 @@ pub(in crate::runtime) fn can_direct_rotate_leaf(
     {
         return None;
     }
-    if next.is_some_and(|j| nodes[j].parent == Some(i))
-        || nodes.get(i + 1).is_some_and(|c| c.parent == Some(i))
-        || scene.exiting().iter().any(|&eid| node_index.get(&eid).is_some_and(|&ci| nodes[ci].parent == Some(i)))
+    if next.is_some_and(|j| nodes[j].parent() == Some(i))
+        || nodes.get(i + 1).is_some_and(|c| c.parent() == Some(i))
+        || scene.exiting().iter().any(|&eid| node_index.get(&eid).is_some_and(|&ci| nodes[ci].parent() == Some(i)))
     {
         return None;
     }
@@ -573,7 +573,7 @@ pub(in crate::runtime) fn can_direct_rotate_leaf(
         && v.cold.get().is_none_or(|c| {
             c.web_image.is_none() && c.shader.is_none() && c.mask.is_none() && c.clip_corners.is_none() && c.growth_card.is_none()
         })
-        && n.text.is_none() && n.input.is_none() && n.material.is_none() && n.native_view.is_none() && n.sticky.is_none()
+        && n.text().is_none() && n.input.is_none() && n.material.is_none() && n.native_view.is_none() && n.sticky.is_none()
         && n.focus.get().is_none_or(|f| {
             !f.enabled && f.fill.is_none() && f.highlight.is_none() && f.border.is_none()
                 && f.ring.is_none() && f.ring_for.is_none() && !f.within
@@ -629,8 +629,8 @@ pub(in crate::runtime) fn own_paints(n: &Node) -> usize {
         v.grid.is_some(),
         v.pixels.is_some(),
         !v.shadows.is_empty(),
-        n.text.is_some(),
-        n.text.as_deref().is_some_and(TextSpec::has_glyph_effects),
+        n.text().is_some(),
+        n.text_spec().is_some_and(TextSpec::has_glyph_effects),
     ].into_iter().filter(|&b| b).count()
 }
 

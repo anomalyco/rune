@@ -47,7 +47,7 @@ impl RuntimeCore {
                 continue;
             }
             let Some(i) =
-                (r..nodes.len()).take_while(|&j| j == r || nodes[j].parent.is_some_and(|p| p >= r)).find(|&j| nodes[j].named(key))
+                (r..nodes.len()).take_while(|&j| j == r || nodes[j].parent().is_some_and(|p| p >= r)).find(|&j| nodes[j].named(key))
             else {
                 previous = None;
                 continue;
@@ -95,7 +95,7 @@ impl RuntimeCore {
                 let top = |row: usize, ink: usize, dy: &[f32]| {
                     self.scene.presented(self.tree.nodes[ink].id).map(|p| {
                         p.rect.y
-                            + std::iter::successors(Some(ink), |&k| self.tree.nodes[k].parent.filter(|&q| q >= row)).map(|k| dy[k]).sum::<f32>()
+                            + std::iter::successors(Some(ink), |&k| self.tree.nodes[k].parent().filter(|&q| q >= row)).map(|k| dy[k]).sum::<f32>()
                     })
                 };
                 let (Some(ay), Some(by)) = (top(a, i, &self.paint.row_dy), top(b, j, &self.paint.row_dy)) else { continue };

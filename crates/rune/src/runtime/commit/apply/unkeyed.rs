@@ -80,7 +80,7 @@ fn input_handler_mask(n: &Node) -> u32 {
 fn subtree_takes_input(nodes: &[Node], root: usize) -> bool {
     nodes[root + 1..]
         .iter()
-        .take_while(|n| n.parent >= Some(root))
+        .take_while(|n| n.parent() >= Some(root))
         .any(|n| input_handler_mask(n) != 0)
 }
 
@@ -261,7 +261,7 @@ pub(super) fn check_unkeyed_shifts(
 
     old_skip.for_each_index(old_nodes.len(), |o| {
         let old = &old_nodes[o];
-        let Some(op) = old.parent else { return };
+        let Some(op) = old.parent() else { return };
         if !old_is_unkeyed(old, nodes, node_index) {
             return;
         }
@@ -276,7 +276,7 @@ pub(super) fn check_unkeyed_shifts(
 
     new_skip.for_each_index(nodes.len(), |i| {
         let n = &nodes[i];
-        let Some(p) = n.parent else { return };
+        let Some(p) = n.parent() else { return };
         if n.key.is_none()
             && let Some(count) = new_unkeyed.get_mut(p)
         {
@@ -295,7 +295,7 @@ pub(super) fn check_unkeyed_shifts(
     let mut old_by_id: HashMap<NodeId, usize> = HashMap::default();
     old_skip.for_each_index(old_nodes.len(), |o| {
         let old = &old_nodes[o];
-        let Some(op) = old.parent else { return };
+        let Some(op) = old.parent() else { return };
         let Some(old_parent) = old_nodes.get(op) else { return };
         let Some(&new_p) = node_index.get(&old_parent.id).filter(|&&p| p < nodes.len()) else { return };
         let (oc, nc) = (old_unkeyed[new_p], new_unkeyed[new_p]);
@@ -317,7 +317,7 @@ pub(super) fn check_unkeyed_shifts(
 
     new_skip.for_each_index(nodes.len(), |i| {
         let n = &nodes[i];
-        let Some(p) = n.parent else { return };
+        let Some(p) = n.parent() else { return };
         if n.key.is_some() {
             return;
         }
@@ -332,7 +332,7 @@ pub(super) fn check_unkeyed_shifts(
 
         let Some(&o) = old_by_id.get(&n.id) else { return };
         let old = &old_nodes[o];
-        if old.parent.and_then(|op| old_nodes.get(op)).is_none_or(|op| op.id != nodes[p].id) {
+        if old.parent().and_then(|op| old_nodes.get(op)).is_none_or(|op| op.id != nodes[p].id) {
             return;
         }
 
@@ -346,11 +346,11 @@ pub(super) fn check_unkeyed_shifts(
         if check_warn && ord < oc.min(nc) && !parent_warned_this_commit.contains(&p) {
             let new_mask = input_handler_mask(n);
             let (old_role, old_mask) = if old.is_moved_stub() {
-                (n.role, new_mask)
+                (n.role(), new_mask)
             } else {
-                (old.role, input_handler_mask(old))
+                (old.role(), input_handler_mask(old))
             };
-            let changed = rect_changed(old.local, n.local) || old_role != n.role || old_mask != new_mask;
+            let changed = rect_changed(old.local, n.local) || old_role != n.role() || old_mask != new_mask;
             if changed
                 && (new_mask != 0
                     || old_mask != 0

@@ -148,7 +148,7 @@ fn relayout_resize_fast_path_and_memo_reuse_update_inline_children() {
     rt.commit.dirty = true;
     rt.frame(1.0 / 60.0);
     let updated_text = rt.core().tree.nodes.iter().find(|n| n.key.as_deref() == Some("m-text")).unwrap();
-    assert_eq!(updated_text.text.as_deref().unwrap().content, "v2");
+    assert_eq!(updated_text.text_spec().unwrap().content, "v2");
 }
 
 #[test]
@@ -580,7 +580,7 @@ fn live_text_with_inline_box_preserves_room_and_places_child_across_tabular_and_
             .iter()
             .find(|n| n.key.as_deref() == Some(k))
             .unwrap()
-            .text
+            .text()
             .as_deref()
             .unwrap()
             .content
@@ -593,8 +593,7 @@ fn live_text_with_inline_box_preserves_room_and_places_child_across_tabular_and_
             .iter()
             .find(|n| n.key.as_deref() == Some(k))
             .unwrap()
-            .text_layout
-            .as_ref()
+            .text_layout()
             .and_then(crate::text::TextLayout::single)
             .unwrap()
             .full_width()

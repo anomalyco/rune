@@ -514,7 +514,7 @@ impl RuntimeCore {
         Some(
             self.node(&hovered.path)
                 .and_then(|n| n.key.clone())
-                .unwrap_or_else(|| hovered.path.clone()),
+                .as_deref().unwrap_or(hovered.path.as_str()).to_owned(),
         )
     }
 
@@ -754,7 +754,7 @@ impl RuntimeCore {
             .as_ref()
             .and_then(|d| d.on_hover.clone());
         self.pointer.app_drag.hovered = Some(HoveredAppDrop {
-            path,
+            path: path.to_string(),
             id,
             payload: payload.clone(),
             on_hover: on_hover.clone(),

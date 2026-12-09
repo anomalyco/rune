@@ -43,7 +43,7 @@ impl RuntimeCore {
                 rank[i] = paint_index as u32;
             }
             let node_id = self.tree.nodes[i].id;
-            let node_parent = self.tree.nodes[i].parent;
+            let node_parent = self.tree.nodes[i].parent();
             // A lifted flight paints outside every ancestor's layer, above the whole window.
             // `El::matched_in_place` keeps the flight in its destination's paint order and layers.
             let is_flight = flying && self.motion.flying.iter().any(|f| f.0 == node_id);
@@ -61,7 +61,7 @@ impl RuntimeCore {
             if n.vis.surface.is_some() { self.paint.fast.had_any_surface = true; }
             let Some(mut p) = self.scene.presented(n.id) else { continue };
             let presented_y = p.rect.y;
-            let mut pinh = n.parent.map_or_else(|| self.root_inh(), |pr| self.paint.inh_scratch[pr]);
+            let mut pinh = n.parent().map_or_else(|| self.root_inh(), |pr| self.paint.inh_scratch[pr]);
             let snap_disabled = pinh.snap_off() || n.vis_flags.no_pixel_snap();
             if snap_disabled && let Some(exact) = self.scene.exact_rect(n.id) {
                 p.rect = exact;
@@ -80,7 +80,7 @@ impl RuntimeCore {
             if parent_cold != 0 {
                 let first_fade = self.paint.inh_cold_of(&pinh).first_fade;
                 if first_fade < 1.0 {
-                    if n.parent.is_some_and(|pr| pr + 1 == i) {
+                    if n.parent().is_some_and(|pr| pr + 1 == i) {
                         pinh.opacity *= first_fade;
                         pinh.paint_opacity *= first_fade;
                     }
@@ -91,7 +91,7 @@ impl RuntimeCore {
             }
             // `El::stuck_reveal`: shown as far as its sticky parent has held.
             if let Some(span) = n.sticky.as_ref().and_then(|s| s.reveal)
-                && let Some(pr) = n.parent
+                && let Some(pr) = n.parent()
             {
                 let held = if self.tree.has_sticky { self.scroll.stuck.get(pr).map_or(0.0, |&s| sticky::max_stuck(s)) } else { 0.0 };
                 let shown = (held / span).clamp(0.0, 1.0);
@@ -194,7 +194,7 @@ impl RuntimeCore {
             let hit_opacity = (hit_own * pinh.hit_opacity).clamp(0.0, 1.0);
             let next = if tree_order { self.paint.layer_paint_order.get(paint_index + 1).copied() } else { (i + 1 < n_nodes).then_some(i + 1) };
             let dissolve = self.tree.has_dissolve && self.paint.dissolve_scratch[i];
-            let additive_parent = self.tree.has_dissolve && n.parent.is_some_and(|p| self.paint.dissolve_scratch[p]);
+            let additive_parent = self.tree.has_dissolve && n.parent().is_some_and(|p| self.paint.dissolve_scratch[p]);
             // `El::layer_opacity` fades paint only; hit testing and `ElementInfo::opacity` keep
             // `own` (`ElementInfo::layer_opacity` reports the composed static fade separately).
             let paint_own = own * n.vis.layer_opacity;
@@ -210,7 +210,7 @@ impl RuntimeCore {
             let cycle_iso = paint_keep::cycle::cycle_isolates(n, self.reduced_motion, loop_value);
             let mut isolate = effective_opacity > 0.001 && (p.blur > 0.0 || dissolve
                 || additive_parent || (paint_own > 0.001 && (paint_own < 1.0 || cycle_iso)
-                    && (next.is_some_and(|j| self.tree.nodes[j].parent == Some(i))
+                    && (next.is_some_and(|j| self.tree.nodes[j].parent() == Some(i))
                         || n.vis.resolve_shape(shape_size, s, self.paint.passive_shape_mode).is_some_and(|sh| sh.overlaps())
                         || (n.vis.layer_opacity < 1.0 && own_paints(n) >= 2))));
             let (mut clip, mut fade) = (pinh.paint_clip, pcold.paint_fade);
@@ -301,7 +301,7 @@ impl RuntimeCore {
             let press_anchor = centre_to;
             let blur = pcold.blur + p.blur * sc;
             // An effect slot's, text stroke/shadow/line-fill's or outer box-shadow's bleed can reach into view.
-            let text_bleed = n.text.as_deref().map_or(0.0, TextSpec::paint_bleed_pt);
+            let text_bleed = n.text_spec().map_or(0.0, TextSpec::paint_bleed_pt);
             let shadow_margin = if n.vis.shadows.is_empty() {
                 0.0
             } else {

@@ -373,7 +373,7 @@ fn layout_size_reader_updates_after_live_width_and_smoothed_virtual_rows_remount
         .nodes
         .iter()
         .find(|n| n.key.as_deref() == Some("readout"))
-        .and_then(|n| n.text.as_deref())
+        .and_then(|n| n.text_spec())
         .map(|t| t.content.clone());
     assert_eq!(readout.as_deref(), Some("w=245"), "Cx::layout_size reader updated to new live_width");
 

@@ -8,7 +8,7 @@ use super::*;
 /// other nodes.
 #[inline]
 pub(in crate::runtime) fn expand_text_line_layout_x(n: &Node, r_px: [f32; 4], sc: f32, s: f32) -> [f32; 4] {
-    let Some(spec) = n.text.as_deref() else { return r_px };
+    let Some(spec) = n.text_spec() else { return r_px };
     if spec.cold.line_layouts.is_empty() {
         return r_px;
     }
@@ -17,7 +17,7 @@ pub(in crate::runtime) fn expand_text_line_layout_x(n: &Node, r_px: [f32; 4], sc
     if !has_nowrap && !has_neg {
         return r_px;
     }
-    let Some(laid) = n.text_layout.as_ref() else { return r_px };
+    let Some(laid) = n.text_layout() else { return r_px };
     let flow = laid.view();
     let ins_l = n.inset[0] * sc * s;
     let ins_r = n.inset[2] * sc * s;
@@ -82,7 +82,7 @@ impl RuntimeCore {
     pub(in crate::runtime) fn truncate_clip(&self, i: usize, (r, r_exact): ([f32; 4], [f32; 4]), sc: f32, clip: [f32; 4]) -> Option<[f32; 4]> {
         let s = self.env.scale;
         let n = &self.tree.nodes[i];
-        let (Some(spec), Some(layout)) = (&n.text, n.text_layout.as_ref().and_then(TextLayout::single)) else { return None };
+        let (Some(spec), Some(layout)) = (&n.text(), n.text_layout().and_then(TextLayout::single)) else { return None };
         if !(spec.truncate || n.elided.is_some()) { return None; }
         let ins = n.inset.map(|v| v * sc * s);
         text_overflow_x(n, spec, layout, (r, r_exact), ins, sc, s)
@@ -105,7 +105,7 @@ impl RuntimeCore {
         let s = self.env.scale;
         let n = &self.tree.nodes[i];
         if n.input.is_some() { return None; }
-        let (Some(spec), Some(layout)) = (&n.text, n.text_layout.as_ref().and_then(TextLayout::single)) else { return None };
+        let (Some(spec), Some(layout)) = (&n.text(), n.text_layout().and_then(TextLayout::single)) else { return None };
         let is_live = spec.cold.live.is_some();
         if !(spec.truncate_fade || is_live) { return None; }
         let ins = n.inset.map(|v| v * sc * s);
@@ -136,7 +136,7 @@ impl RuntimeCore {
     pub(in crate::runtime) fn text_ink_bounds(&self, i: usize, (r, r_exact): ([f32; 4], [f32; 4]), sc: f32, tc: [f32; 4]) -> [f32; 4] {
         let s = self.env.scale;
         let n = &self.tree.nodes[i];
-        let (Some(spec), Some(layout)) = (&n.text, n.text_layout.as_ref().and_then(TextLayout::single)) else {
+        let (Some(spec), Some(layout)) = (&n.text(), n.text_layout().and_then(TextLayout::single)) else {
             return tc;
         };
         let ins = n.inset.map(|v| v * sc * s);
@@ -185,10 +185,10 @@ impl RuntimeCore {
     ) -> bool {
         let s = self.env.scale;
         let n = &self.tree.nodes[i];
-        let (Some(spec), Some(inp)) = (&n.text, &n.input) else {
+        let (Some(spec), Some(inp)) = (&n.text(), &n.input) else {
             return true;
         };
-        if n.text_layout.is_none() {
+        if n.text_layout().is_none() {
             return true;
         }
         if inp.geometry.is_some() {
@@ -238,7 +238,7 @@ impl RuntimeCore {
         let Some(text_start) = text_start else { return };
         let s = self.env.scale;
         if let Some((text_clip, bounds, overflows)) = self.text_clip(i, (r, r_exact), sc, clip)
-            && let Some(spec) = &self.tree.nodes[i].text
+            && let Some(spec) = &self.tree.nodes[i].text()
         {
             let mut widths = fade;
             let mut origins = fade_origin;
@@ -248,7 +248,7 @@ impl RuntimeCore {
                 // past the box on that side. An Arabic title in a left-to-right row fades on the
                 // left and keeps its first words whole; a Latin one in a right-to-left row on the
                 // right.
-                let line = self.tree.nodes[i].text_layout.as_ref().and_then(TextLayout::single).map_or(crate::el::Flow::Ltr, |l| crate::el::Flow::of_layout(l));
+                let line = self.tree.nodes[i].text_layout().and_then(TextLayout::single).map_or(crate::el::Flow::Ltr, |l| crate::el::Flow::of_layout(l));
                 let own = if (spec.align == Align::End) != (line == crate::el::Flow::Rtl) { [width, 0.0, 0.0, 0.0] }
                     else { [0.0, 0.0, width, 0.0] };
                 inherit_fade(&mut widths, &mut origins, bounds, own);

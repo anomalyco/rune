@@ -383,7 +383,7 @@ fn non_mouse_handlers_see_none_and_touch_does_not_consume_just_focused() {
 
     // Accessibility press sees None.
     let btn_path = rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some("btn")).unwrap().path.clone();
-    rt.core_mut().queue_a11y_press(btn_path);
+    rt.core_mut().queue_a11y_press(btn_path.to_string());
     rt.frame(0.0);
 
     assert!(!rt.state.non_mouse.is_empty());

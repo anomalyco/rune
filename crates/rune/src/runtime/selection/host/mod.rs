@@ -534,7 +534,7 @@ impl RuntimeCore {
         }
         let inner_selection_copy = match (first_end, last_end) {
             (Some(virtual_selection::EndRef::Mounted(i0)), Some(virtual_selection::EndRef::Mounted(i1))) => {
-                std::iter::successors(Some(i0), |&p| self.tree.nodes[p].parent)
+                std::iter::successors(Some(i0), |&p| self.tree.nodes[p].parent())
                     .take_while(|&p| p != list_node)
                     .any(|p| {
                         self.tree.nodes[p].handlers.selection_copy.is_some()
@@ -571,9 +571,9 @@ impl RuntimeCore {
         };
         let path = self.tree.nodes[g].path.clone();
         let changed = if hidden {
-            self.edit.selectable.hidden_ui_groups.insert(path)
+            self.edit.selectable.hidden_ui_groups.insert(path.to_string())
         } else {
-            self.edit.selectable.hidden_ui_groups.remove(&path)
+            self.edit.selectable.hidden_ui_groups.remove(path.as_str())
                 | self.edit.selectable.hidden_ui_groups.remove(group)
         };
         if changed {
@@ -648,7 +648,7 @@ impl RuntimeCore {
         let zoom = self.host.zoom.k.max(1e-4);
         let (x, y) = (window_x / zoom, window_y / zoom);
         let group_path = self.tree.nodes[g].path.clone();
-        self.edit.handle_drag = HandleDrag::Host { group_path, pos: (x, y) };
+        self.edit.handle_drag = HandleDrag::Host { group_path: group_path.to_string(), pos: (x, y) };
         self.edge_scroll_moved(x, y);
         let delta = std::mem::take(&mut self.edit.selectable.host_scroll_delta);
         VirtualEdgeScrollStatus {
@@ -681,7 +681,7 @@ impl RuntimeCore {
     /// list scoped to that group.
     pub(crate) fn host_edge_scroll_viewport(&self, group_path: &str, horizontal: bool) -> Option<usize> {
         let g = self.selection_live(group_path)?;
-        if let Some(anc) = std::iter::successors(Some(g), |&p| self.tree.nodes[p].parent).find(|&p| {
+        if let Some(anc) = std::iter::successors(Some(g), |&p| self.tree.nodes[p].parent()).find(|&p| {
             self.tree.nodes[p].scroll.is_some() && self.tree.nodes[p].scroll_axes.has(horizontal)
         }) {
             return Some(anc);

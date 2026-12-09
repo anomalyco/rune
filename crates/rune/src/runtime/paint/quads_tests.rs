@@ -283,7 +283,7 @@ fn underscore_zero_crossing_at_2x_and_centered_wrap_overflow_match_uncached() {
     let mut probe = Runtime::new(0.0f32, y_view, (240.0, 240.0), Env::new(true, 2.0));
     probe.frame(0.0);
     let layout = probe.tree.nodes.iter().find(|n| n.key.as_deref() == Some("u")).unwrap()
-        .text_layout.as_ref().unwrap().single().unwrap();
+        .text_layout().unwrap().single().unwrap();
     let baseline = layout.get(0).unwrap().items().find_map(|it| match it {
         parley::PositionedLayoutItem::GlyphRun(gr) => Some(gr.baseline()),
         _ => None,
@@ -388,7 +388,7 @@ fn incomplete_or_empty_text_quads_entries_never_serve_translated_hits() {
     let mut rt = Runtime::new((), |_, _| text("seed").key("s"), (120.0, 60.0), Env::new(true, 2.0));
     rt.frame(0.0);
     let layout = rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some("s")).unwrap()
-        .text_layout.as_ref().unwrap().single().unwrap().clone();
+        .text_layout().unwrap().single().unwrap().clone();
     let layout_id = rt.text.layout_id(&layout).unwrap();
     let sample = *rt.instances.iter().find(|i| i.params[1] == KIND_GLYPH).unwrap();
     let clip = [0.0, 0.0, 240.0, 120.0];

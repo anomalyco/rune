@@ -125,7 +125,7 @@ impl RuntimeCore {
         let already_live = self.tree.nodes.iter().enumerate()
             .find(|(_, o)| o.id == next.id)
             .is_some_and(|(oi, _)| !self.subtree_exiting(oi) && !self.subtree_unmounted(oi));
-        (!already_live).then(|| next.path.clone())
+        (!already_live).then(|| next.path.to_string())
     }
 
     /// Whether `path` belongs to a row that is still present in a live, interactive virtual list
@@ -205,7 +205,7 @@ impl RuntimeCore {
         let Some(item) = f(app.states_ref()).filter(|item| !item.is_empty()) else { return false };
         let n = &self.tree.nodes[i];
         let r = self.paint.drawn.get(i).copied().unwrap_or_else(|| self.target_rect_in_window(i));
-        let clip = self.screen_clip_of_parent(n.parent).map(|v| v / self.env.scale);
+        let clip = self.screen_clip_of_parent(n.parent()).map(|v| v / self.env.scale);
         let (x0, y0) = (r[0].max(clip[0]), r[1].max(clip[1]));
         let rect = [x0, y0, ((r[0] + r[2]).min(clip[2]) - x0).max(0.0), ((r[1] + r[3]).min(clip[3]) - y0).max(0.0)];
         log_event!(self, "drag-out {path}");

@@ -256,7 +256,7 @@ pub(super) fn inh_keys_for(nodes: &[Node], has_sticky: bool, sticky_frame: &[[f3
     if !has_sticky {
         return (inh, inh_base);
     }
-    let band = nodes[i].parent.map_or(
+    let band = nodes[i].parent().map_or(
         [f32::NEG_INFINITY, f32::INFINITY, f32::NEG_INFINITY, f32::INFINITY],
         |pr| {
             let sf = sticky_frame[pr];
@@ -424,7 +424,7 @@ impl RuntimeCore {
         k.keep_at.clear();
         let scan_ctx = scan::ScanCtx::new(self);
         for i in 0..n {
-            let parent = self.tree.nodes[i].parent;
+            let parent = self.tree.nodes[i].parent();
             let (own, fit) = scan::own_and_dynamic(self, &scan_ctx, i);
             let k = &mut self.paint.keep;
             k.own_at.push(own);
@@ -455,7 +455,7 @@ impl RuntimeCore {
             if k.clean[i] && { let o = k.old[i]; k.prev[o as usize].end - o != k.end[i] - i as u32 } {
                 k.clean[i] = false;
             }
-            if !k.clean[i] && let Some(p) = self.tree.nodes[i].parent { k.clean[p] = false; }
+            if !k.clean[i] && let Some(p) = self.tree.nodes[i].parent() { k.clean[p] = false; }
         }
     }
 
@@ -467,7 +467,7 @@ impl RuntimeCore {
         let rec = PaintRec {
             id: self.tree.nodes[i].id,
             epoch: self.tree.nodes[i].epoch,
-            up: self.tree.nodes[i].parent.map_or(0, |p| (i - p) as u32),
+            up: self.tree.nodes[i].parent().map_or(0, |p| (i - p) as u32),
             own,
             inh: 0,
             end: 0,
@@ -597,7 +597,7 @@ impl RuntimeCore {
                 if old != 0 {
                     let mapped = if old == last_old {
                         last_new
-                    } else if let Some(p) = self.tree.nodes[i + d].parent
+                    } else if let Some(p) = self.tree.nodes[i + d].parent()
                         && p >= i
                         && k.inh[o + (p - i)].cold == old
                     {
@@ -639,7 +639,7 @@ impl RuntimeCore {
         }
         // `keep_copy` popped `i` from `k.open` and skipped `keep_close`, so fold its shift
         // metadata (INNER_CLIP, bounds, cull, hits, visibility) into its freshly painted parent.
-        if let Some(p) = self.tree.nodes[i].parent {
+        if let Some(p) = self.tree.nodes[i].parent() {
             let closed = k.recs[i];
             k.recs[p].keep &= closed.keep;
             shift::fold_into_parent(&self.tree.nodes, &mut k.shift, closed, i, p);
@@ -722,7 +722,7 @@ impl RuntimeCore {
             rec.images[1] = k.images.len() as u32;
             rec.glyphs[1] = *glyph_count as u32;
             let closed = *rec;
-            if let Some(p) = self.tree.nodes[r].parent {
+            if let Some(p) = self.tree.nodes[r].parent() {
                 k.recs[p].keep &= closed.keep;
                 shift::fold_into_parent(&self.tree.nodes, &mut k.shift, closed, r, p);
             }
@@ -746,7 +746,7 @@ impl RuntimeCore {
         let open = &mut k.open;
         debug_assert!(open.is_empty(), "paint closed every subtree");
         for i in 0..n {
-            let parent = self.tree.nodes[i].parent;
+            let parent = self.tree.nodes[i].parent();
             while let Some(&r) = open.last() && parent.is_none_or(|p| r > p) {
                 k.recs[r].end = i as u32;
                 open.pop();

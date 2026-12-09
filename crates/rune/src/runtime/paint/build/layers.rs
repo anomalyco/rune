@@ -90,7 +90,7 @@ impl paint_state::PaintState {
         // Matched flights paint last (see `update_layer_paint_order`).
         ((flying || tree.has_sticky || tree.has_raise || tree.has_paint_order || !self.lifted_anchors.is_empty()) && !self.layer_paint_order.is_empty()) || self.layer_paint_order.windows(2).any(|pair| {
             let n = &tree.nodes[pair[0]];
-            tree.nodes[pair[1]].parent == Some(pair[0]) && ((tree.has_dissolve && self.dissolve_scratch[pair[0]]) || n.vis_flags.cache() || n.vis.clip_radius.is_some() || n.vis.group_opacity.is_some() || n.vis.cold.get().is_some_and(|vc| vc.shader.is_some() || vc.affine.is_some() || vc.mask.is_some() || vc.rotate_y != 0.0) || n.group_fade() || n.collapsing()
+            tree.nodes[pair[1]].parent() == Some(pair[0]) && ((tree.has_dissolve && self.dissolve_scratch[pair[0]]) || n.vis_flags.cache() || n.vis.clip_radius.is_some() || n.vis.group_opacity.is_some() || n.vis.cold.get().is_some_and(|vc| vc.shader.is_some() || vc.affine.is_some() || vc.mask.is_some() || vc.rotate_y != 0.0) || n.group_fade() || n.collapsing()
                 || n.vis.layer_opacity < 1.0 || fades(n.looping.as_deref().copied())
                 || presented_rotate_y(scene, n) != 0.0
                 || scene.presented(n.id).is_some_and(|p| (p.opacity > 0.0 && p.opacity < 1.0) || p.blur > 0.0 || p.transform.rotate.abs() > 1e-6))
@@ -108,7 +108,7 @@ impl paint_state::PaintState {
     pub(super) fn close_layers_to_parent(&mut self, sink: &mut LayerSink<'_>, node_parent: Option<usize>) {
         while let Some(&(ancestor, start, surface_start)) = sink.layers.last() {
             let mut parent = node_parent;
-            while parent.is_some_and(|p| p != ancestor) { parent = sink.nodes[parent.unwrap()].parent; }
+            while parent.is_some_and(|p| p != ancestor) { parent = sink.nodes[parent.unwrap()].parent(); }
             if parent == Some(ancestor) { break; }
             self.close_one_layer(sink, start, surface_start);
             sink.layers.pop();
@@ -141,8 +141,8 @@ impl RuntimeCore {
             return mask;
         }
         let Some(v) = std::iter::successors(
-            n.parent.filter(|_| n.above.is_none()),
-            |&p| self.tree.nodes[p].parent.filter(|_| self.tree.nodes[p].above.is_none()),
+            n.parent().filter(|_| n.above.is_none()),
+            |&p| self.tree.nodes[p].parent().filter(|_| self.tree.nodes[p].above.is_none()),
         )
         .find(|&p| self.tree.nodes[p].scroll.is_some()) else {
             return mask;
@@ -180,11 +180,11 @@ impl RuntimeCore {
         for index in 0..if self.tree.has_dissolve { n_nodes } else { 0 } {
             let i = self.paint.layer_paint_order.get(index).copied().unwrap_or(index);
             let n = &self.tree.nodes[i];
-            let inherited_group = n.parent.map_or(0.0, |p| self.paint.inh_scratch[p].group);
+            let inherited_group = n.parent().map_or(0.0, |p| self.paint.inh_scratch[p].group);
             self.paint.inh_scratch[i].group = if n.vis.tracks_hover_paint() || n.vis_flags.hover_group() {
                 self.scene.get(n.id, P_HOVER).unwrap_or(0.0).clamp(0.0, 1.0)
             } else { inherited_group };
-            let Some(parent) = n.parent.filter(|&p| self.tree.nodes[p].vis_flags.blend() == crate::render::Blend::PlusLighter) else { continue };
+            let Some(parent) = n.parent().filter(|&p| self.tree.nodes[p].vis_flags.blend() == crate::render::Blend::PlusLighter) else { continue };
             let Some(p) = self.scene.presented(n.id) else { continue };
             let mut opacity = p.opacity * n.vis.layer_opacity;
             opacity *= group_factor(&self.scene, focus_keyboard, focus_path, n, group_lit(&self.scene, n, inherited_group));
@@ -224,12 +224,12 @@ impl RuntimeCore {
         while let Some(p) = parent {
             chain.push(p);
             if stop_at == Some(p) { break; }
-            parent = self.tree.nodes[p].parent;
+            parent = self.tree.nodes[p].parent();
         }
         for &p in chain.iter().rev() {
             let ancestor = &self.tree.nodes[p];
             let k = self.paint.inh_scratch[p].turn;
-            if k != 0 && ancestor.parent.map_or(0, |pp| self.paint.inh_scratch[pp].turn) != k {
+            if k != 0 && ancestor.parent().map_or(0, |pp| self.paint.inh_scratch[pp].turn) != k {
                 let t = self.paint.turn_scratch[k as usize - 1];
                 let start = self.instances.len();
                 let marker = Instance::begin_layer(t.rect, t.outer_clip, Default::default()).with_layer_transform(t.own);
@@ -545,7 +545,7 @@ impl RuntimeCore {
             && in_fade([r[0], r[1], r[0] + w, r[1] + h], *clip, *fade, *fade_origin)
             && {
                 let paints = own_paints(n);
-                let parent = next.is_some_and(|j| self.tree.nodes[j].parent == Some(i));
+                let parent = next.is_some_and(|j| self.tree.nodes[j].parent() == Some(i));
                 paints >= 2 || (paints == 1 && parent)
             };
         *isolate |= soft_fade_isolate;

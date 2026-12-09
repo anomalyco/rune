@@ -507,7 +507,7 @@ fn cx_press_on_return_activates_focused_controls_without_web_focus() {
 
     let tab_keys = |rt: &Runtime<ReturnApp>| -> Vec<String> {
         let nodes = &rt.core().tree.nodes;
-        rt.core().tab_order().into_iter().filter_map(|i| nodes[i].key.clone()).collect()
+        rt.core().tab_order().into_iter().filter_map(|i| nodes[i].key.as_deref().map(str::to_owned)).collect()
     };
     let baseline_tabs = tab_keys(&rt);
     assert!(!baseline_tabs.iter().any(|k| k == "non-focusable"));

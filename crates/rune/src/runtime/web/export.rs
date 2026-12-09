@@ -117,8 +117,8 @@ impl RuntimeCore {
             // A page's text selects as the live mirror's will, once the wasm takes over: not
             // inside a control, unless it's `El::selectable`.
             if let Some(&on) = selects.get(i) {
-                let parent = i == root || n.parent.is_none_or(|p| selects[p]);
-                let explicit = n.text.as_deref().is_some_and(|t| t.selectable);
+                let parent = i == root || n.parent().is_none_or(|p| selects[p]);
+                let explicit = n.text_spec().is_some_and(|t| t.selectable);
                 let value = match (on, parent, explicit) {
                     (false, true, false) => Some("none"),
                     (false, false, true) => Some("text"),
@@ -148,7 +148,7 @@ impl RuntimeCore {
         let mut decls = css::layout(&style, root);
         let fallback_h = if root {
             None
-        } else if let Some((h, css_val)) = input_fallback_min_height(&style, n.text.as_deref()) {
+        } else if let Some((h, css_val)) = input_fallback_min_height(&style, n.text_spec()) {
             decls.push(("min-height", css_val));
             Some(h)
         } else {
@@ -169,7 +169,7 @@ impl RuntimeCore {
         );
         css::paint(&n.vis, paint_size, self.host.system_reduced_transparency, &mut decls);
         ExportNode {
-            path: n.path.clone(),
+            path: n.path.to_string(),
             depth,
             tag,
             attrs: " aria-hidden=\"true\"".to_owned(),
@@ -189,34 +189,34 @@ impl RuntimeCore {
         let pixels = n.vis.cold.pixels.as_ref().filter(|_| n.vis.cold.pixels_wrap.is_none() && i + 1 == self.subtree_end(i));
         let web_img = n.vis.cold.web_image.as_deref().filter(|_| i + 1 == self.subtree_end(i));
         let pixels_url = pixels.and_then(|p| p.source_url()).or_else(|| web_img.map(|w| w.url.as_ref()));
-        let list_start = (n.role == "list")
+        let list_start = (n.role() == "list")
             .then(|| n.a11y.more.as_deref().and_then(|m| m.list_start))
             .flatten();
         let tag: &'static str = if list_start.is_some() {
             "ol"
-        } else if let Some(t) = roles::container_tag(n.role) {
+        } else if let Some(t) = roles::container_tag(n.role()) {
             t
         } else if href.is_some() {
             "a"
-        } else if n.role == "heading" {
+        } else if n.role() == "heading" {
             ["h1", "h2", "h3", "h4", "h5", "h6"][n.a11y.level.unwrap_or(2).clamp(1, 6) as usize - 1]
         } else if pixels_url.is_some() {
             "img"
-        } else if n.text.is_some() {
+        } else if n.text().is_some() {
             if inline { "span" } else { "p" }
         } else if inline {
             "span"
         } else {
             "div"
         };
-        if (matches!(tag, "a" | "h1" | "h2" | "h3" | "h4" | "h5" | "h6") || roles::container_tag(n.role).is_some())
+        if (matches!(tag, "a" | "h1" | "h2" | "h3" | "h4" | "h5" | "h6") || roles::container_tag(n.role()).is_some())
             && let Some(id) = anchor_id(n.key.as_deref())
         {
             write!(attrs, " id=\"{id}\"").ok();
         }
         if let Some(start) = list_start.filter(|&s| s != 1) { write!(attrs, " start=\"{start}\"").ok(); }
         let mut has_aria_role = false;
-        if let Some(role) = roles::container_aria(n.role) {
+        if let Some(role) = roles::container_aria(n.role()) {
             write!(attrs, " role=\"{role}\"").ok();
             has_aria_role = true;
         }
@@ -233,8 +233,8 @@ impl RuntimeCore {
             if let Some(set) = pixels.and_then(|p| p.source_set()) { write!(attrs, " srcset=\"{}\"", escape(set)).ok(); }
             // Images below the first screen wait until the reader scrolls near them.
             if y0 > 900.0 { attrs.push_str(" loading=\"lazy\""); }
-        } else if let Some(l) = label.filter(|_| n.text.is_none() && tag != "a") {
-            let role = if matches!(n.role, "image" | "img") {
+        } else if let Some(l) = label.filter(|_| n.text().is_none() && tag != "a") {
+            let role = if matches!(n.role(), "image" | "img") {
                 has_aria_role = true;
                 " role=\"img\""
             } else {
@@ -242,15 +242,15 @@ impl RuntimeCore {
             };
             write!(attrs, "{role} aria-label=\"{}\"", escape(l)).ok();
         } else if let Some(h) = help_label.as_deref().filter(|_| {
-            n.text.is_none()
+            n.text().is_none()
                 && (tag == "a"
-                    || n.role == "button"
-                    || matches!(n.role, "image" | "img")
-                    || n.role == "progressbar"
-                    || roles::web_control_role(n.role).is_some())
+                    || n.role() == "button"
+                    || matches!(n.role(), "image" | "img")
+                    || n.role() == "progressbar"
+                    || roles::web_control_role(n.role()).is_some())
                 && self.descendant_label(i, self.subtree_end(i)).is_empty()
         }) {
-            let role = if matches!(n.role, "image" | "img") {
+            let role = if matches!(n.role(), "image" | "img") {
                 has_aria_role = true;
                 " role=\"img\""
             } else {
@@ -261,16 +261,16 @@ impl RuntimeCore {
         if !n.a11y.hidden && let Some(rd) = self.a11y_role_description(i) {
             let implicit_role = !matches!(tag, "div" | "span");
             if !implicit_role && !has_aria_role {
-                let extra_role = if n.role == "group" && n.a11y.explicit_group {
+                let extra_role = if n.role() == "group" && n.a11y.explicit_group {
                     Some("group")
-                } else if n.role == "button" {
+                } else if n.role() == "button" {
                     Some("button")
-                } else if n.role == "progressbar" {
+                } else if n.role() == "progressbar" {
                     Some("progressbar")
-                } else if matches!(n.role, "image" | "img") {
+                } else if matches!(n.role(), "image" | "img") {
                     Some("img")
                 } else {
-                    roles::web_control_role(n.role)
+                    roles::web_control_role(n.role())
                 };
                 if let Some(role) = extra_role {
                     write!(attrs, " role=\"{role}\"").ok();
@@ -289,11 +289,11 @@ impl RuntimeCore {
         {
             write!(attrs, " {}=\"{}\"", self.test_id_attribute(), escape(ti)).ok();
         }
-        if n.a11y.hidden || n.role == "list-marker" { attrs.push_str(" aria-hidden=\"true\""); }
+        if n.a11y.hidden || n.role() == "list-marker" { attrs.push_str(" aria-hidden=\"true\""); }
         let mut decls = css::layout(&self.commit.layout.style(n.taffy).to_style(), root);
         let [x0, y0, x1, y1] = n.target;
         css::paint(&n.vis, (x1 - x0, y1 - y0), self.host.system_reduced_transparency, &mut decls);
-        if let Some(spec) = n.text.as_deref().filter(|t| !t.redacted && !n.is_secure()) {
+        if let Some(spec) = n.text_spec().filter(|t| !t.redacted && !n.is_secure()) {
             css::text(spec, &mut decls);
             inner = css::text_html(spec, n.input.as_deref());
         } else if let Some(shape) = n.vis.resolve_shape([x1 - x0, y1 - y0], self.env.scale, crate::el::PassiveShapeMode::Peek) {
@@ -314,7 +314,7 @@ impl RuntimeCore {
                 decls.push(("image-rendering", "pixelated".into()));
             }
         }
-        ExportNode { path: n.path.clone(), depth, tag, attrs, inner, decls, width: x1 - x0, text: n.text.is_some() }
+        ExportNode { path: n.path.to_string(), depth, tag, attrs, inner, decls, width: x1 - x0, text: n.text().is_some() }
     }
 }
 

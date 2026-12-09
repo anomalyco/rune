@@ -34,10 +34,10 @@ impl RuntimeCore {
             }
         };
         for &(i, a, b) in &ranges {
-            let Some(spec) = self.tree.nodes[i].text.as_ref() else { continue };
+            let Some(spec) = self.tree.nodes[i].text() else { continue };
             let mut block = self.block_of(i);
             // A list's markers are the list's own: `<ol>` and `<ul>` draw them.
-            if (self.tree.nodes[i].a11y.hidden || self.tree.nodes[i].role == "list-marker")
+            if (self.tree.nodes[i].a11y.hidden || self.tree.nodes[i].role() == "list-marker")
                 && matches!(block, Block::Item { .. })
             {
                 continue;
@@ -93,25 +93,25 @@ impl RuntimeCore {
 
     /// Node `j` is inside node `a`'s subtree.
     fn within(&self, j: usize, a: usize) -> bool {
-        std::iter::successors(self.tree.nodes[j].parent, |&p| self.tree.nodes[p].parent).any(|p| p == a)
+        std::iter::successors(self.tree.nodes[j].parent(), |&p| self.tree.nodes[p].parent()).any(|p| p == a)
     }
 
     fn block_of(&self, i: usize) -> Block {
-        let mono = self.tree.nodes[i].text.as_ref().is_some_and(|t| matches!(t.style.family, crate::tok::Family::Mono | crate::tok::Family::SystemMono));
-        let up = || std::iter::successors(Some(i), |&p| self.tree.nodes[p].parent);
-        let role = |j: usize| self.tree.nodes[j].role;
+        let mono = self.tree.nodes[i].text().is_some_and(|t| matches!(t.style.family, crate::tok::Family::Mono | crate::tok::Family::SystemMono));
+        let up = || std::iter::successors(Some(i), |&p| self.tree.nodes[p].parent());
+        let role = |j: usize| self.tree.nodes[j].role();
         for j in up() {
             match role(j) {
                 "heading" => return Block::Heading(j, self.tree.nodes[j].a11y.level.unwrap_or(2).clamp(1, 6) as u8),
                 "listitem" => {
-                    let list = std::iter::successors(self.tree.nodes[j].parent, |&p| self.tree.nodes[p].parent).find(|&p| role(p) == "list").unwrap_or(j);
+                    let list = std::iter::successors(self.tree.nodes[j].parent(), |&p| self.tree.nodes[p].parent()).find(|&p| role(p) == "list").unwrap_or(j);
                     // Ordered when the list sets `list_start`, or its first item's marker is a number.
                     let ordered = self.tree.nodes[list].a11y.more.as_deref().is_some_and(|m| m.list_start.is_some())
-                        || self.tree.nodes.get(j + 1).filter(|n| n.input.is_none()).and_then(|n| n.text.as_ref()).is_some_and(|t| { let c = t.content_str(); c.trim_end_matches('.').chars().all(|ch| ch.is_ascii_digit()) && !c.is_empty() });
+                        || self.tree.nodes.get(j + 1).filter(|n| n.input.is_none()).and_then(|n| n.text()).is_some_and(|t| { let c = t.content_str(); c.trim_end_matches('.').chars().all(|ch| ch.is_ascii_digit()) && !c.is_empty() });
                     return Block::Item { list, item: j, ordered };
                 }
                 "cell" | "gridcell" | "columnheader" | "rowheader" => {
-                    let ancestors = || std::iter::successors(self.tree.nodes[j].parent, |&p| self.tree.nodes[p].parent);
+                    let ancestors = || std::iter::successors(self.tree.nodes[j].parent(), |&p| self.tree.nodes[p].parent());
                     let row = ancestors().find(|&p| role(p) == "row").unwrap_or(j);
                     let table = ancestors().find(|&p| matches!(role(p), "table" | "grid")).unwrap_or(row);
                     return Block::Cell { table, row, cell: j, head: !matches!(role(j), "cell" | "gridcell") };
@@ -119,7 +119,7 @@ impl RuntimeCore {
                 _ => {}
             }
         }
-        if mono { Block::Code(self.tree.nodes[i].parent.unwrap_or(i)) } else { Block::Paragraph(i) }
+        if mono { Block::Code(self.tree.nodes[i].parent().unwrap_or(i)) } else { Block::Paragraph(i) }
     }
 }
 

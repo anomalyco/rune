@@ -11,7 +11,7 @@ impl RuntimeCore {
         } = *leaf;
         let read_only = self.is_node_read_only(i);
         let n = &self.tree.nodes[i];
-        let (Some(spec), Some(laid), Some(inp)) = (&n.text, &n.text_layout, &n.input) else {
+        let (Some(spec), Some(laid), Some(inp)) = (&n.text(), &n.text_layout(), &n.input) else {
             return;
         };
         let flow = laid.view();
@@ -262,7 +262,7 @@ impl RuntimeCore {
         let TextLeaf { i, text_start, s, srgb, r, o, tk, gliding, origin: base_origin, clip, fade, text_fades, .. } = *leaf;
         let browse = if sel_ranges.is_empty() { self.caret_browse_collapsed_on(i) } else { None };
         let n = &self.tree.nodes[i];
-        let (Some(spec), Some(laid)) = (&n.text, &n.text_layout) else { return };
+        let (Some(spec), Some(laid)) = (&n.text(), &n.text_layout()) else { return };
         if !spec.selectable || n.input.is_some() {
             return;
         }
@@ -329,7 +329,7 @@ impl RuntimeCore {
         }
         let (c, target, allow_blink, style) = {
             let n = &self.tree.nodes[i];
-            let Some(spec) = &n.text else {
+            let Some(spec) = &n.text() else {
                 self.paint.extra_carets_scratch.clear();
                 return;
             };

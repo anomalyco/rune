@@ -122,7 +122,7 @@ fn deleting_a_focused_row_does_not_call_its_stale_edit_accessor() {
     let mut rt = Runtime::new(vec![edit], view, (100.0, 100.0), Env::new(true, 1.0));
     rt.frame(0.0);
     let path = rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some("delete")).unwrap().path.clone();
-    rt.frame.queue.push(Action::Press(path, crate::PointerButton::Primary, false, None));
+    rt.frame.queue.push(Action::Press(path.to_string(), crate::PointerButton::Primary, false, None));
     rt.frame(0.0);
     assert!(rt.state.is_empty());
     assert!(!rt.has_focus());

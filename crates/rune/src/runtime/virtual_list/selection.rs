@@ -253,8 +253,8 @@ impl RuntimeCore {
             }
             EndRef::Mounted(i) => {
                 let mut cur = i;
-                while let Some(p) = self.tree.nodes[cur].parent {
-                    if let Some(v) = self.commit.virtuals.get(&self.tree.nodes[p].path) {
+                while let Some(p) = self.tree.nodes[cur].parent() {
+                    if let Some(v) = self.commit.virtuals.get(self.tree.nodes[p].path.as_str()) {
                         let row_index = self.tree.nodes[cur].key.as_deref()
                             .and_then(|k| v.index_of(k))
                             .unwrap_or(0);
@@ -285,19 +285,19 @@ impl RuntimeCore {
             }
             EndRef::Mounted(i) => {
                 let mut cur = i;
-                while let Some(p) = self.tree.nodes[cur].parent {
-                    if let Some(v) = self.commit.virtuals.get(&self.tree.nodes[p].path) {
+                while let Some(p) = self.tree.nodes[cur].parent() {
+                    if let Some(v) = self.commit.virtuals.get(self.tree.nodes[p].path.as_str()) {
                         let row_key = self.tree.nodes[cur].key.clone()?;
                         let row_index = v.index_of(&row_key)?;
                         let row_path = &self.tree.nodes[cur].path;
                         let rel_path = if i == cur {
                             String::new()
                         } else {
-                            self.tree.nodes[i].path.strip_prefix(row_path)?.strip_prefix('/')?.to_owned()
+                            self.tree.nodes[i].path.strip_prefix(row_path.as_str())?.strip_prefix('/')?.to_owned()
                         };
                         return Some(VirtualEnd {
-                            list_path: self.tree.nodes[p].path.clone(),
-                            row_key,
+                            list_path: self.tree.nodes[p].path.to_string(),
+                            row_key: row_key.to_string(),
                             row_index,
                             rel_path,
                             offset,
@@ -730,13 +730,13 @@ impl RuntimeCore {
             let upto = sel.anchor.max(sel.focus).max(sel.origin.1);
             if let Some(i) = self.rebound(&old_path, &sel.content, upto) {
                 let old_ancs: Vec<&str> = std::iter::successors(Some(old_path.as_str()), |p| p.rsplit_once('/').map(|(a, _)| a)).collect();
-                let new_ancs: Vec<usize> = std::iter::successors(Some(i), |&p| self.tree.nodes[p].parent).collect();
+                let new_ancs: Vec<usize> = std::iter::successors(Some(i), |&p| self.tree.nodes[p].parent()).collect();
                 for (&old_anc, &new_anc) in old_ancs.iter().zip(&new_ancs) {
                     if let Some(v) = self.edit.sel_heard.by_path.remove(old_anc) {
-                        self.edit.sel_heard.by_path.insert(self.tree.nodes[new_anc].path.clone(), v);
+                        self.edit.sel_heard.by_path.insert(self.tree.nodes[new_anc].path.to_string(), v);
                     }
                 }
-                if let Some(sel) = self.edit.selectable.phase.selection_mut() { sel.path = self.tree.nodes[i].path.clone(); }
+                if let Some(sel) = self.edit.selectable.phase.selection_mut() { sel.path = self.tree.nodes[i].path.to_string(); }
                 rebind = true;
             }
         }
@@ -746,7 +746,7 @@ impl RuntimeCore {
             && let Some(far) = sel.far.as_ref().filter(|f| f.end.is_none())
             && let Some(j) = self.rebound(&far.path, &far.content, sel.focus)
         {
-            if let Some(far) = self.edit.selectable.phase.selection_mut().and_then(|s| s.far.as_mut()) { far.path = self.tree.nodes[j].path.clone(); }
+            if let Some(far) = self.edit.selectable.phase.selection_mut().and_then(|s| s.far.as_mut()) { far.path = self.tree.nodes[j].path.to_string(); }
             rebind = true;
         }
         if rebind && let Some((h, f)) = self.selection_holder_end().and_then(|h| Some((h, self.focus_holder_end(h)?))) {

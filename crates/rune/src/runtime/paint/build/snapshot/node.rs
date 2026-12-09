@@ -388,7 +388,7 @@ impl RuntimeCore {
             .icon
             .as_ref()
             .map(|(_, c)| *c)
-            .or_else(|| self.tree.nodes[i].text.as_ref().map(|sp| sp.color))
+            .or_else(|| self.tree.nodes[i].text().map(|sp| sp.color))
             .map(|c| self.color(node_id, P_TEXT, c));
 
         if let (Some((ic, _)), Some(tc)) = (self.tree.nodes[i].vis.icon.clone(), text_color) {
@@ -396,9 +396,9 @@ impl RuntimeCore {
                 i, &ic, r, r_exact, [raw_edges[2] - raw_edges[0], raw_edges[3] - raw_edges[1]],
                 sc, o, snaps, cover.is_some(), scale_motion, group, tc, pressed, press_to, loop_value, s,
             );
-        } else if self.tree.nodes[i].text.as_deref().is_some_and(|t| t.positioned().is_some()) {
+        } else if self.tree.nodes[i].text_spec().is_some_and(|t| t.positioned().is_some()) {
             self.paint.snapshot_warn("positioned_text", key_arc.as_deref());
-        } else if self.tree.nodes[i].text.is_some() && self.tree.nodes[i].text_layout.is_some()
+        } else if self.tree.nodes[i].text().is_some() && self.tree.nodes[i].text_layout().is_some()
             && let Some(tc) = text_color
         {
             let link_fx = self.link_fx(i);

@@ -168,7 +168,7 @@ pub(in crate::runtime) use super::link_decos::LinkFx;
 use super::link_decos::{boxes, take_link_deco_visits, take_link_line_end_visits};
 
 pub(in crate::runtime) fn link_count(n: &Node) -> usize {
-    n.text.as_ref().map_or(0, |t| t.cold.links.len())
+    n.text().map_or(0, |t| t.cold.links.len())
 }
 
 impl caret::TextInputState {
@@ -212,7 +212,7 @@ impl caret::TextInputState {
     /// The id of focused node `n`'s focused link, which tools list as its own element.
     pub(in crate::runtime) fn focused_link_id(&self, n: &Node) -> Option<String> {
         let k = self.links.focus?;
-        n.text.as_ref()?.cold.links.get(k).map(|l| l.id.clone())
+        n.text()?.cold.links.get(k).map(|l| l.id.clone())
     }
 }
 
@@ -228,7 +228,7 @@ impl RuntimeCore {
     pub(super) fn span_inline_boxes(&self, n: &Node, rect: [f32; 4], z: f32, spans: impl IntoIterator<Item = (u32, u32)>) -> Vec<(usize, [f32; 4])> {
         let mut spans = spans.into_iter().peekable();
         if spans.peek().is_none() { return Vec::new(); }
-        let Some(spec) = &n.text else { return Vec::new() };
+        let Some(spec) = &n.text() else { return Vec::new() };
         if let Some(pt) = spec.positioned() {
             let tf = super::positioned::PositionedTransform::from_window_box(n, pt, rect, z);
             let mut out = Vec::new();
@@ -237,7 +237,7 @@ impl RuntimeCore {
             }
             return out;
         }
-        let Some(laid) = &n.text_layout else { return Vec::new() };
+        let Some(laid) = &n.text_layout() else { return Vec::new() };
         let flow = laid.view();
         let s = self.env.scale;
         let [ox, oy] = origin(n, spec, flow, rect, s, z);
@@ -261,7 +261,7 @@ impl RuntimeCore {
     pub(in crate::runtime) fn span_boxes_indexed(&self, n: &Node, rect: [f32; 4], z: f32, spans: impl IntoIterator<Item = (usize, u32, u32)>) -> Vec<(usize, [f32; 4])> {
         let mut spans = spans.into_iter().peekable();
         if spans.peek().is_none() { return Vec::new(); }
-        let Some(spec) = &n.text else { return Vec::new() };
+        let Some(spec) = &n.text() else { return Vec::new() };
         if let Some(pt) = spec.positioned() {
             let tf = super::positioned::PositionedTransform::from_window_box(n, pt, rect, z);
             let mut out = Vec::new();
@@ -270,7 +270,7 @@ impl RuntimeCore {
             }
             return out;
         }
-        let Some(laid) = &n.text_layout else { return Vec::new() };
+        let Some(laid) = &n.text_layout() else { return Vec::new() };
         let flow = laid.view();
         let s = self.env.scale;
         let [ox, oy] = origin(n, spec, flow, rect, s, z);
@@ -302,7 +302,7 @@ impl RuntimeCore {
 
     fn link_boxes_in(&self, nodes: &[Node], i: usize, rect: [f32; 4], z: f32) -> Vec<(usize, [f32; 4])> {
         let n = &nodes[i];
-        let Some(spec) = n.text.as_deref() else { return Vec::new() };
+        let Some(spec) = n.text_spec() else { return Vec::new() };
         if spec.cold.links.is_empty() { return Vec::new(); }
         self.span_boxes(n, rect, z, spec.cold.links.iter().map(|l| (l.start, l.end)))
     }
@@ -312,7 +312,7 @@ impl RuntimeCore {
     /// (x0, y0, x1, y1), for border box `rect`.
     pub(crate) fn inline_icon_boxes(&self, i: usize, rect: [f32; 4]) -> Vec<(usize, [f32; 4])> {
         let n = &self.tree.nodes[i];
-        let (Some(spec), Some(laid)) = (n.text.as_deref(), n.text_layout.as_ref()) else { return Vec::new() };
+        let (Some(spec), Some(laid)) = (n.text_spec(), n.text_layout()) else { return Vec::new() };
         let said = |p: &crate::text::PillChip| p.bare.as_deref().is_some_and(|b| b.replace.is_none() && (b.label.is_some() || b.help.is_some()));
         if !spec.cold.pills.iter().any(said) { return Vec::new(); }
         let flow = laid.view();
@@ -352,7 +352,7 @@ impl RuntimeCore {
     /// Like [`Self::link_boxes`], laying out only link `k` of node `i`.
     pub(crate) fn link_boxes_for(&self, i: usize, k: usize, rect: [f32; 4]) -> Vec<(usize, [f32; 4])> {
         let n = &self.tree.nodes[i];
-        let Some(l) = n.text.as_deref().and_then(|spec| spec.cold.links.get(k)) else { return Vec::new() };
+        let Some(l) = n.text_spec().and_then(|spec| spec.cold.links.get(k)) else { return Vec::new() };
         let z = self.paint.drawn_scale.get(i).copied().unwrap_or(1.0);
         self.span_boxes_indexed(n, rect, z, std::iter::once((k, l.start, l.end)))
     }
@@ -360,7 +360,7 @@ impl RuntimeCore {
     /// Like [`Self::link_boxes`], laying out only links of node `i` that match `pred`.
     pub(crate) fn link_boxes_matching(&self, i: usize, rect: [f32; 4], mut pred: impl FnMut(&crate::Link) -> bool) -> Vec<(usize, [f32; 4])> {
         let n = &self.tree.nodes[i];
-        let Some(spec) = n.text.as_deref() else { return Vec::new() };
+        let Some(spec) = n.text_spec() else { return Vec::new() };
         let z = self.paint.drawn_scale.get(i).copied().unwrap_or(1.0);
         let spans = spec.cold.links.iter().enumerate()
             .filter(|(_, l)| pred(l))
@@ -379,7 +379,7 @@ impl RuntimeCore {
         spans: impl IntoIterator<Item = (u32, u32)>,
     ) -> Option<usize> {
         let n = &self.tree.nodes[i];
-        let spec = n.text.as_deref()?;
+        let spec = n.text_spec()?;
         let (rect, ux, uy) = self.unturned_box_and_point(i, x, y);
         if !ux.is_finite() || !uy.is_finite() { return None; }
         if let Some(pt) = spec.positioned() {
@@ -397,7 +397,7 @@ impl RuntimeCore {
             }
             return None;
         }
-        let laid = n.text_layout.as_ref()?;
+        let laid = n.text_layout()?;
         let flow = laid.view();
         let s = self.env.scale;
         let z = self.paint.drawn_scale.get(i).copied().unwrap_or(1.0);
@@ -431,7 +431,7 @@ impl RuntimeCore {
     /// The link of node `i` under window point (x, y).
     pub(in crate::runtime) fn link_at(&self, i: usize, x: f32, y: f32) -> Option<usize> {
         if self.node_disabled(i) { return None; }
-        let spec = self.tree.nodes[i].text.as_deref()?;
+        let spec = self.tree.nodes[i].text_spec()?;
         if spec.cold.links.is_empty() { return None; }
         self.span_at(i, x, y, 0.0, spec.cold.links.iter().map(|l| (l.start, l.end)))
     }
@@ -440,10 +440,10 @@ impl RuntimeCore {
     /// box contains window point `(x, y)` (shifted left by `scroll_x` window points), if any.
     fn replaced_pill_at(&self, i: usize, x: f32, y: f32, scroll_x: f32) -> Option<usize> {
         let n = &self.tree.nodes[i];
-        let spec = n.text.as_deref()?;
+        let spec = n.text_spec()?;
         let is_replaced = |p: &crate::text::PillChip| p.bare.as_deref().is_some_and(|b| b.replace.is_some());
         if !spec.cold.pills.iter().any(is_replaced) { return None; }
-        let laid = n.text_layout.as_ref()?;
+        let laid = n.text_layout()?;
         let (rect, ux, uy) = self.unturned_box_and_point(i, x, y);
         if !ux.is_finite() || !uy.is_finite() { return None; }
         let flow = laid.view();
@@ -488,7 +488,7 @@ impl RuntimeCore {
         let pills = input.edit.display_pills();
         if pills.is_empty() { return None; }
         let z = self.paint.drawn_scale.get(i).copied().unwrap_or(1.0);
-        let scroll_x = if input.single_line { self.edit.input_scroll.get(&n.path).copied().unwrap_or(0.0) * z } else { 0.0 };
+        let scroll_x = if input.single_line { self.edit.input_scroll.get(n.path.as_str()).copied().unwrap_or(0.0) * z } else { 0.0 };
         if let Some(k) = self.replaced_pill_at(i, x, y, scroll_x)
             && let Some(&(_, _, id)) = pills.get(k)
         {
@@ -502,7 +502,7 @@ impl RuntimeCore {
     /// is a text field, has no links, or is selectable (it takes its whole box).
     pub(in crate::runtime) fn push_link_hits(&mut self, i: usize, rect: [f32; 4], clipped: [f32; 4]) -> bool {
         if self.tree.nodes[i].input.is_some()
-            || self.tree.nodes[i].text.as_ref().is_none_or(|t| t.cold.links.is_empty() || t.selectable)
+            || self.tree.nodes[i].text().is_none_or(|t| t.cold.links.is_empty() || t.selectable)
         {
             return false;
         }
@@ -519,7 +519,7 @@ impl RuntimeCore {
         let (x, y) = self.pointer.pos?;
         let path = self.pointer.hovered.as_deref()?;
         let i = self.live_index(path)?;
-        if self.tree.nodes[i].text.as_ref().is_none_or(|t| t.cold.links.is_empty()) { return None; }
+        if self.tree.nodes[i].text().is_none_or(|t| t.cold.links.is_empty()) { return None; }
         Some((self.tree.nodes[i].id, self.link_at(i, x, y).filter(|&k| self.capture_allows_link(path, k))?))
     }
 
@@ -535,7 +535,7 @@ impl RuntimeCore {
 
     /// The paints node `i`'s links show this frame.
     pub(in crate::runtime) fn link_fx(&self, i: usize) -> LinkFx {
-        let Some(spec) = self.tree.nodes[i].text.as_ref().filter(|t| !t.cold.links.is_empty()) else { return LinkFx(Vec::new()) };
+        let Some(spec) = self.tree.nodes[i].text().filter(|t| !t.cold.links.is_empty()) else { return LinkFx(Vec::new()) };
         let (hovered, pressed, focused) = self.link_states(i);
         let mut fx = Vec::new();
         for (k, l) in spec.cold.links.iter().enumerate() {
@@ -575,7 +575,7 @@ impl RuntimeCore {
         let d = self.paint.drawn.get(i).copied().filter(|d| d[2] > 0.0 || d[3] > 0.0)?;
         let scroll_x = self.tree.nodes[i].input.as_deref().filter(|inp| inp.single_line).map_or(0.0, |_| {
             let z = self.paint.drawn_scale.get(i).copied().unwrap_or(1.0);
-            self.edit.input_scroll.get(&self.tree.nodes[i].path).copied().unwrap_or(0.0) * z
+            self.edit.input_scroll.get(self.tree.nodes[i].path.as_str()).copied().unwrap_or(0.0) * z
         });
         let (rect, hit_at) = match at {
             Some((x, y)) if !self.paint.turn_scratch.is_empty() && self.turn_of(i).is_some() => {
@@ -610,7 +610,7 @@ impl RuntimeCore {
     /// Runs the `on_link` handler of node `path` for link `k`.
     pub(in crate::runtime) fn press_link(&mut self, app: &mut dyn AppDriver, path: &str, k: usize, tx: &mut Tx) -> bool {
         let Some((i, f, id)) = self.node_index(path).and_then(|i| {
-            let t = self.tree.nodes[i].text.as_ref()?;
+            let t = self.tree.nodes[i].text()?;
             Some((i, t.cold.on_link.clone()?, t.cold.links.get(k)?.id.clone()))
         }) else { return false };
         let prev = tx.replace_link_rect(self.link_first_rect(i, k));
@@ -622,7 +622,7 @@ impl RuntimeCore {
 
     /// Node `i`'s link under (x, y), if its text takes secondary presses on links.
     pub(in crate::runtime) fn secondary_link_at(&self, i: usize, x: f32, y: f32) -> Option<usize> {
-        self.tree.nodes[i].text.as_ref()?.cold.on_link_secondary.as_ref()?;
+        self.tree.nodes[i].text()?.cold.on_link_secondary.as_ref()?;
         self.link_at(i, x, y)
     }
 
@@ -630,7 +630,7 @@ impl RuntimeCore {
     pub(in crate::runtime) fn secondary_press_link(&mut self, app: &mut dyn AppDriver, path: &str, k: usize, point: PointerEvent, tx: &mut Tx) -> bool {
         if self.node_index(path).is_some_and(|i| self.node_disabled(i)) { return false; }
         let Some((f, id)) = self.node(path).and_then(|n| {
-            let t = n.text.as_ref()?;
+            let t = n.text()?;
             Some((t.cold.on_link_secondary.clone()?, t.cold.links.get(k)?.id.clone()))
         }) else { return false };
         log_event!(self, "link secondary {path} {id}");
@@ -652,12 +652,12 @@ impl RuntimeCore {
         let gone = if url.is_none() { self.pointer.take_link_hover_gone(path) } else { None };
         let live = self.node_index(path).and_then(|i| {
             if url.is_some() && (self.node_disabled(i) || !self.allowed(i)) { return None; }
-            self.tree.nodes[i].text.as_deref()?.cold.on_link_hover.clone()
+            self.tree.nodes[i].text_spec()?.cold.on_link_hover.clone()
         });
         let exiting = || {
             url.is_none().then(|| {
                 self.tree.find_path(path, |_| true)
-                    .and_then(|i| self.tree.nodes[i].text.as_deref()?.cold.on_link_hover.clone())
+                    .and_then(|i| self.tree.nodes[i].text_spec()?.cold.on_link_hover.clone())
             }).flatten()
         };
         let Some(f) = live.or(gone).or_else(exiting) else { return false };
@@ -668,7 +668,7 @@ impl RuntimeCore {
     /// Centre of the first drawn line box of the link whose id is `id`, in points.
     pub(in crate::runtime) fn find_link(&self, id: &str) -> Option<(f32, f32)> {
         (0..self.tree.nodes.len()).filter(|&i| !self.subtree_exiting(i)).find_map(|i| {
-            let k = self.tree.nodes[i].text.as_ref()?.cold.links.iter().position(|l| l.id == id)?;
+            let k = self.tree.nodes[i].text()?.cold.links.iter().position(|l| l.id == id)?;
             let (_, r) = self.link_boxes_for(i, k, self.drawn_box(i)).into_iter().next()?;
             Some(((r[0] + r[2]) * 0.5, (r[1] + r[3]) * 0.5))
         })
@@ -687,7 +687,7 @@ impl RuntimeCore {
     pub(in crate::runtime) fn focused_link_menu(&mut self, app: &mut dyn AppDriver, i: usize, tx: &mut Tx) -> bool {
         if self.node_disabled(i) { return false; }
         let Some(k) = self.edit.link_focus().filter(|&k| k < link_count(&self.tree.nodes[i])) else { return false };
-        if self.tree.nodes[i].text.as_ref().is_none_or(|t| t.cold.on_link_secondary.is_none()) { return false; }
+        if self.tree.nodes[i].text().is_none_or(|t| t.cold.on_link_secondary.is_none()) { return false; }
         let Some((_, r)) = self.link_boxes_for(i, k, self.drawn_box(i)).into_iter().next() else { return false };
         let path = self.tree.nodes[i].path.clone();
         let point = self.pointer_event(i, r[0], r[3]).with_mouse();
@@ -707,7 +707,7 @@ impl RuntimeCore {
     pub(in crate::runtime) fn link_elements(&self, elements: &mut Vec<ElementInfo>) {
         for i in 0..self.tree.nodes.len() {
             let n = &self.tree.nodes[i];
-            let Some(spec) = n.text.as_ref().filter(|t| !t.cold.links.is_empty()) else { continue };
+            let Some(spec) = n.text().filter(|t| !t.cold.links.is_empty()) else { continue };
             let Some(at) = elements.iter().position(|e| e.path == n.path) else { continue };
             let text = elements[at].clone();
             elements[at].focusable = false;

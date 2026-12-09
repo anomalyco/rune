@@ -171,7 +171,7 @@ impl RuntimeCore {
     /// `El::focusable`, or under `Cx::web_focus` a pressable control that didn't opt out.
     pub(crate) fn takes_focus(&self, n: &Node) -> bool {
         if n.focus.disabled || n.focus.opt_out { return false; }
-        n.focus.enabled || n.native_view.as_ref().is_some_and(crate::NativeView::takes_tab_focus) || (self.commit.defaults.web_focus && n.handlers.on_press.is_some() && PRESSABLE_ROLES.contains(&n.role))
+        n.focus.enabled || n.native_view.as_ref().is_some_and(crate::NativeView::takes_tab_focus) || (self.commit.defaults.web_focus && n.handlers.on_press.is_some() && PRESSABLE_ROLES.contains(&n.role()))
     }
 
     /// Whether a pointer press may focus non-textbox node `n`: false when marked
@@ -235,7 +235,7 @@ impl RuntimeCore {
             || ((n.focus.press_on_return || self.commit.defaults.press_on_return || self.commit.defaults.web_focus)
                 && n.handlers.on_press.is_some()
                 && self.takes_focus(n))
-            || self.focus_group(i).is_some_and(|g| LIST_ROLES.contains(&self.tree.nodes[g].role) || VERTICAL_ROLES.contains(&self.tree.nodes[g].role))
+            || self.focus_group(i).is_some_and(|g| LIST_ROLES.contains(&self.tree.nodes[g].role()) || VERTICAL_ROLES.contains(&self.tree.nodes[g].role()))
     }
 
     /// In `nodes` (a tree being committed), whether node `j` is a Tab stop: in the Tab order
@@ -243,11 +243,11 @@ impl RuntimeCore {
     /// now (a control just disabled still was one).
     pub(super) fn tab_stop_in(&self, nodes: &[Node], j: usize) -> bool {
         if nodes[j].focus.order < 0 { return false; }
-        let mut p = nodes[j].parent;
+        let mut p = nodes[j].parent();
         while let Some(i) = p {
             if nodes[i].focus.group { return false; }
             if self.takes_focus(&nodes[i]) { return true; }
-            p = nodes[i].parent;
+            p = nodes[i].parent();
         }
         true
     }
@@ -255,11 +255,11 @@ impl RuntimeCore {
     /// In `nodes`, the focus group `j` is an item of, as [`Self::focus_group`] finds it in the
     /// committed tree.
     pub(super) fn group_in(&self, nodes: &[Node], j: usize) -> Option<usize> {
-        let mut p = nodes[j].parent;
+        let mut p = nodes[j].parent();
         while let Some(i) = p {
             if nodes[i].focus.group { return Some(i); }
             if self.takes_focus(&nodes[i]) { return None; }
-            p = nodes[i].parent;
+            p = nodes[i].parent();
         }
         None
     }
@@ -267,10 +267,10 @@ impl RuntimeCore {
     /// In `nodes`, the nearest roving focus group around `j`: the one it is an item of, or the one
     /// whose item holds it (a tab's Close button is in its tab strip's group).
     pub(super) fn roving_home_in(&self, nodes: &[Node], j: usize) -> Option<usize> {
-        let mut p = nodes[j].parent;
+        let mut p = nodes[j].parent();
         while let Some(i) = p {
             if nodes[i].focus.group { return Some(i); }
-            p = nodes[i].parent;
+            p = nodes[i].parent();
         }
         None
     }
@@ -278,11 +278,11 @@ impl RuntimeCore {
     /// The focus group `i` is an item of. A control inside an item (a tab's close button) is
     /// no item: it's a Tab stop of its own, as an HTML button inside a roving `tablist` is.
     pub(crate) fn focus_group(&self, i: usize) -> Option<usize> {
-        let mut p = self.tree.nodes[i].parent;
+        let mut p = self.tree.nodes[i].parent();
         while let Some(i) = p {
             if self.tree.nodes[i].focus.group { return Some(i); }
             if self.takes_focus(&self.tree.nodes[i]) { return None; }
-            p = self.tree.nodes[i].parent;
+            p = self.tree.nodes[i].parent();
         }
         None
     }
@@ -292,7 +292,7 @@ impl RuntimeCore {
         loop {
             let n = &self.tree.nodes[i];
             if self.takes_focus(n) { return (n.focus.highlight.is_some() && self.can_focus(i)).then_some(i); }
-            i = n.parent?;
+            i = n.parent()?;
         }
     }
 
@@ -312,7 +312,7 @@ impl RuntimeCore {
         if self.commit.defaults.force_focus_rings {
             loop {
                 if self.can_focus(i) { return true; }
-                let Some(p) = self.tree.nodes[i].parent else { return false };
+                let Some(p) = self.tree.nodes[i].parent() else { return false };
                 i = p;
             }
         }
@@ -329,7 +329,7 @@ impl RuntimeCore {
             if self.kbd.focus.is(&self.tree.nodes[i].path) { return true; }
             // A nested focusable owns its ring, never inherit another control's focus.
             if self.takes_focus(&self.tree.nodes[i]) { return false; }
-            let Some(p) = self.tree.nodes[i].parent else { return false };
+            let Some(p) = self.tree.nodes[i].parent() else { return false };
             i = p;
         }
     }
@@ -412,7 +412,7 @@ impl RuntimeCore {
         {
             return None;
         }
-        if self.focus_group(i).is_some_and(|g| LIST_ROLES.contains(&self.tree.nodes[g].role) || VERTICAL_ROLES.contains(&self.tree.nodes[g].role)) {
+        if self.focus_group(i).is_some_and(|g| LIST_ROLES.contains(&self.tree.nodes[g].role()) || VERTICAL_ROLES.contains(&self.tree.nodes[g].role())) {
             return None;
         }
         let own = self.tree.nodes.iter().enumerate()
@@ -427,7 +427,7 @@ impl RuntimeCore {
         if !self.commit.defaults.force_focus_rings || !self.can_focus(i) { return false; }
         let n = &self.tree.nodes[i];
         if n.input.is_some() || n.focus.highlight.is_some() || links::link_count(n) > 0 { return false; }
-        if self.focus_group(i).is_some_and(|g| LIST_ROLES.contains(&self.tree.nodes[g].role) || VERTICAL_ROLES.contains(&self.tree.nodes[g].role)) {
+        if self.focus_group(i).is_some_and(|g| LIST_ROLES.contains(&self.tree.nodes[g].role()) || VERTICAL_ROLES.contains(&self.tree.nodes[g].role())) {
             return false;
         }
         // A part's own ring belongs to its nearest focusable ancestor-or-self.
@@ -470,7 +470,7 @@ impl RuntimeCore {
     fn owner_of(&self, mut j: usize) -> Option<usize> {
         loop {
             if self.can_focus(j) { return Some(j); }
-            j = self.tree.nodes[j].parent?;
+            j = self.tree.nodes[j].parent()?;
         }
     }
 
@@ -554,12 +554,12 @@ impl RuntimeCore {
         let target = order[next];
         // The outermost scrolled view around the target that focus comes into.
         let mut view = None;
-        let mut up = nodes[target].parent;
+        let mut up = nodes[target].parent();
         while let Some(v) = up {
             if nodes[v].scroll.is_some() && from.is_none_or(|f| !path_inside(nodes, f, v)) {
                 view = Some(v);
             }
-            up = nodes[v].parent;
+            up = nodes[v].parent();
         }
         let Some(v) = view else { return target };
         let rect = |i: usize| {
@@ -570,35 +570,35 @@ impl RuntimeCore {
         // Not above (Shift+Tab: not below) each scrolled view from `j` out to `v`.
         let in_view = |j: usize| {
             let Some(r) = rect(j) else { return false };
-            let mut up = nodes[j].parent;
+            let mut up = nodes[j].parent();
             while let Some(s) = up {
                 if nodes[s].scroll.is_some() {
                     let Some([_, top, _, h]) = rect(s) else { return false };
                     if if back { r[1] >= top + h - 1.0 } else { r[1] + r[3] <= top + 1.0 } { return false }
                 }
                 if s == v { break }
-                up = nodes[s].parent;
+                up = nodes[s].parent();
             }
             true
         };
         // Intersects (neither above nor below) each scrolled view from `j` out to `v`.
         let overlaps_view = |j: usize| {
             let Some(r) = rect(j) else { return false };
-            let mut up = nodes[j].parent;
+            let mut up = nodes[j].parent();
             while let Some(s) = up {
                 if nodes[s].scroll.is_some() {
                     let Some([_, top, _, h]) = rect(s) else { return false };
                     if r[1] + r[3] <= top + 1.0 || r[1] >= top + h - 1.0 { return false }
                 }
                 if s == v { break }
-                up = nodes[s].parent;
+                up = nodes[s].parent();
             }
             true
         };
         let trap_modal = ctx.trap_modal_path.as_deref().and_then(|p| self.live(p));
         let layer_scope = ctx.layer_scope_path.as_deref().and_then(|p| self.live(p));
         let group_member_in_view = |g: usize| {
-            let end = (g + 1..nodes.len()).find(|&m| nodes[m].parent < Some(g)).unwrap_or(nodes.len());
+            let end = (g + 1..nodes.len()).find(|&m| nodes[m].parent() < Some(g)).unwrap_or(nodes.len());
             let ok = |&m: &usize| {
                 self.locally_focusable(&nodes[m])
                     && path_inside(nodes, m, v)

@@ -270,7 +270,7 @@ fn text_input_overlines_persist_across_rebuilds_and_shift_across_ime_preedit() {
 
     let overlines_of = |rt: &Runtime<App>| {
         rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some("field")).unwrap()
-            .text.as_ref().unwrap().cold.overlines.clone()
+            .text().unwrap().cold.overlines.clone()
     };
     assert_eq!(overlines_of(&rt), vec![(2, 8, Some(OVER_C)), (8, 11, None)]);
     assert!(rt.instances.iter().any(|q| q.params[1] == crate::render::KIND_RECT && approx_color(&q.fill, OVER_C)));

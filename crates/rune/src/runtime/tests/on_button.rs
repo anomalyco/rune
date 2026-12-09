@@ -370,7 +370,7 @@ fn on_button_on_root_preserves_blur_press_cursor_text_selection_and_a11y() {
 
     // 4. Accessibility & web mirror: root keeps default role ("group"), not focusable, and web page text stays selectable.
     let root_node = rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some("root")).unwrap();
-    assert_eq!(root_node.role, "group");
+    assert_eq!(root_node.role(), "group");
     assert!(!root_node.focus.enabled);
     rt.core_mut().page_mode();
     let plain_i = rt.tree.nodes.iter().position(|n| n.key.as_deref() == Some("plain")).unwrap();

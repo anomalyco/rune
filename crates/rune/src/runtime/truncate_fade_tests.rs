@@ -406,7 +406,7 @@ fn max_lines_2_hides_line_3_without_shaving_line_2_descenders() {
             );
             rt.frame(0.0);
             let node = rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some("clamped")).unwrap();
-            let layout = node.text_layout.as_ref().and_then(crate::text::TextLayout::single).unwrap();
+            let layout = node.text_layout().and_then(crate::text::TextLayout::single).unwrap();
             assert_eq!(layout.len(), 2, "scale={scale} y_px={y_px}: line 3+ must be elided");
             assert!(node.elided.is_some(), "scale={scale} y_px={y_px}: expected elision");
             assert_glyphs_unclipped_vertically(&rt, [crate::render::NO_CLIP[1], crate::render::NO_CLIP[3]], &format!("max_lines(2) scale={scale} y_px={y_px}"));

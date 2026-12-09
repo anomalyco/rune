@@ -15,8 +15,8 @@ fn node_by_key<'a, S: 'static>(rt: &'a Runtime<S>, key: &str) -> &'a Node {
 
 fn node_lines<'a, S: 'static>(rt: &'a Runtime<S>, key: &str) -> Vec<&'a str> {
     let n = node_by_key(rt, key);
-    let spec = n.text.as_ref().expect("text spec");
-    let layout = n.text_layout.as_ref().expect("text layout").single().expect("single layout");
+    let spec = n.text().expect("text spec");
+    let layout = n.text_layout().expect("text layout").single().expect("single layout");
     layout.lines().map(|l| &spec.content[l.text_range()]).collect()
 }
 
@@ -117,7 +117,7 @@ fn text_case_range_and_ranges_preserve_authored_utf8_and_remap_input_ranges() {
     let mut rt = Runtime::new((), view, (420.0, 320.0), Env::new(true, 2.0));
     rt.frame(0.0);
 
-    let mixed_spec = node_by_key(&rt, "mixed").text.as_ref().unwrap();
+    let mixed_spec = node_by_key(&rt, "mixed").text().unwrap();
     let shown_len = mixed_spec.content.len();
     assert_eq!(mixed_spec.content, "i\u{307} link FIle STRASSE");
     assert_eq!(mixed_spec.source_text(), "İ link ﬁle Straße");
@@ -151,10 +151,10 @@ fn text_case_range_and_ranges_preserve_authored_utf8_and_remap_input_ranges() {
     rt.frame(0.0);
     assert_eq!(rt.copy_text().as_deref(), Some("Straße"));
 
-    assert_eq!(node_by_key(&rt, "override-a").text.as_ref().unwrap().content, "HELLO world");
-    assert_eq!(node_by_key(&rt, "override-b").text.as_ref().unwrap().content, "HELLO world");
-    assert_eq!(node_by_key(&rt, "overlap").text.as_ref().unwrap().content, "ALPHA beta");
-    assert_eq!(node_by_key(&rt, "greek").text.as_ref().unwrap().content, "οδος Ω");
+    assert_eq!(node_by_key(&rt, "override-a").text().unwrap().content, "HELLO world");
+    assert_eq!(node_by_key(&rt, "override-b").text().unwrap().content, "HELLO world");
+    assert_eq!(node_by_key(&rt, "overlap").text().unwrap().content, "ALPHA beta");
+    assert_eq!(node_by_key(&rt, "greek").text().unwrap().content, "οδος Ω");
 }
 
 #[test]
@@ -209,7 +209,7 @@ fn static_conceal_suppresses_trailing_newline_height_while_keeping_authored_copy
     assert_eq!(a11y_value(&mut rt, "lead").as_deref(), Some("**lead"));
 
     // Interior conceal: link & span stay cleanly on "world"; full copy preserves both `**`.
-    let mid_spec = node_by_key(&rt, "mid").text.as_ref().unwrap();
+    let mid_spec = node_by_key(&rt, "mid").text().unwrap();
     assert_eq!(mid_spec.content, "hi world!");
     assert_eq!((mid_spec.spans[0].start, mid_spec.spans[0].end), (3, 8));
     assert_eq!(elem_by_key(&rt, "https://example.com/world").text.as_deref(), Some("world"));
@@ -221,7 +221,7 @@ fn static_conceal_suppresses_trailing_newline_height_while_keeping_authored_copy
     assert_eq!(rt.copy_text().as_deref(), Some("hi **world**!"));
 
     // Entirely concealed text keeps authored text for elements, AccessKit, and web a11y JSON.
-    assert_eq!(node_by_key(&rt, "all-hidden").text.as_ref().unwrap().content, "");
+    assert_eq!(node_by_key(&rt, "all-hidden").text().unwrap().content, "");
     assert_eq!(elem_by_key(&rt, "all-hidden").text.as_deref(), Some("\n"));
     assert_eq!(a11y_value(&mut rt, "all-hidden").as_deref(), Some("\n"));
     let web_json: Vec<serde_json::Value> = serde_json::from_str(&rt.a11y_json()).unwrap();
@@ -292,7 +292,7 @@ fn static_replace_range_and_ranges_compose_with_conceal_casing_isolates_and_unco
     let mut rt = Runtime::new((), view, (420.0, 320.0), Env::new(true, 1.0));
     rt.frame(0.0);
 
-    let rep_spec = node_by_key(&rt, "rep").text.as_ref().unwrap();
+    let rep_spec = node_by_key(&rt, "rep").text().unwrap();
     assert_eq!(rep_spec.content, "A → B ≠ C");
     assert_eq!(rep_spec.source_text(), "a -> b != c\n");
     assert_eq!(elem_by_key(&rt, "https://example.com/c").text.as_deref(), Some("c"));
@@ -301,20 +301,20 @@ fn static_replace_range_and_ranges_compose_with_conceal_casing_isolates_and_unco
     rt.frame(0.0);
     assert_eq!(rt.copy_text().as_deref(), Some("a -> b != c\n"));
 
-    assert_eq!(node_by_key(&rt, "prec").text.as_ref().unwrap().content, "NEWef");
+    assert_eq!(node_by_key(&rt, "prec").text().unwrap().content, "NEWef");
     assert_eq!(elem_by_key(&rt, "prec").text.as_deref(), Some("abcdef"));
 
-    let iso_spec = node_by_key(&rt, "iso-tail").text.as_ref().unwrap();
+    let iso_spec = node_by_key(&rt, "iso-tail").text().unwrap();
     let iso_len = iso_spec.content.len();
     assert_eq!(iso_spec.copy_slice(0, iso_len as u32).as_deref(), Some("run npm now"));
     assert_eq!(a11y_value(&mut rt, "iso-tail").as_deref(), Some("run npm now"));
 
-    let uc_spec = node_by_key(&rt, "uncopied-conceal").text.as_ref().unwrap();
+    let uc_spec = node_by_key(&rt, "uncopied-conceal").text().unwrap();
     assert_eq!(uc_spec.copy_slice(0, uc_spec.content.len() as u32).as_deref(), Some("hello"));
     assert_eq!(a11y_value(&mut rt, "uncopied-conceal").as_deref(), Some("hello"));
 
     // Pill gets isolated (+3 LRI before `tag`), and `->` (2) -> `→` (3) adds +1 byte before it.
-    let pi_spec = node_by_key(&rt, "pill-inline").text.as_ref().unwrap();
+    let pi_spec = node_by_key(&rt, "pill-inline").text().unwrap();
     assert_eq!(pi_spec.cold.pills[0].start, 9);
     assert_eq!(pi_spec.cold.pills[0].end, 12);
     // Inline box after `tag` sits past the PDI (+3) as well: 8 + 1 + 6 = 15.
@@ -392,10 +392,10 @@ fn builder_hygiene_live_text_conflict_secure_wiping_and_input_isolation() {
     let live = LiveText::new("world");
     let mut rt = Runtime::new(LiveState { live }, live_view, (240.0, 160.0), Env::default());
     rt.frame(0.0);
-    assert!(node_by_key(&rt, "whole").text.as_ref().unwrap().cold.live.is_some());
-    assert!(node_by_key(&rt, "range").text.as_ref().unwrap().cold.live.is_none());
-    assert!(node_by_key(&rt, "conceal").text.as_ref().unwrap().cold.live.is_none());
-    assert!(node_by_key(&rt, "replace").text.as_ref().unwrap().cold.live.is_none());
+    assert!(node_by_key(&rt, "whole").text().unwrap().cold.live.is_some());
+    assert!(node_by_key(&rt, "range").text().unwrap().cold.live.is_none());
+    assert!(node_by_key(&rt, "conceal").text().unwrap().cold.live.is_none());
+    assert!(node_by_key(&rt, "replace").text().unwrap().cold.live.is_none());
 }
 
 #[test]
@@ -451,12 +451,12 @@ fn dir_by_paragraph_keep_epoch_and_html_export_support_range_projections() {
     assert_ne!(epoch_before, epoch_after, "changing concealed range bounds must invalidate paint epoch");
 
     // dir_by_paragraph split paragraph 1 with remapped `text_case_range`.
-    let p1 = node_by_key(&rt, "p1").text.as_ref().unwrap();
+    let p1 = node_by_key(&rt, "p1").text().unwrap();
     assert_eq!(p1.content, "HELLO world");
     assert_eq!(p1.source_text(), "hello world");
 
     // dir_by_paragraph kept trailing-newline-concealed text whole.
-    let whole_spec = node_by_key(&rt, "bidi-whole").text.as_ref().unwrap();
+    let whole_spec = node_by_key(&rt, "bidi-whole").text().unwrap();
     assert_eq!(whole_spec.content, "שלום\nhello");
     assert_eq!(whole_spec.source_text(), "שלום\nhello\n");
 

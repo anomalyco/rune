@@ -160,11 +160,11 @@ pub(super) fn note_painted(rt: &mut RuntimeCore, i: usize, info: ShiftNode) {
         && (!has_round || (info.visible && snapped_whole))
         && n.vis.grid.is_none()
         && !n.cold.get().is_some_and(|c| c.help_open)
-        && !matches!(n.text_layout.as_ref(), Some(TextLayout::Paragraphs(p)) if p.waiting());
+        && !matches!(n.text_layout(), Some(TextLayout::Paragraphs(p)) if p.waiting());
     let shift_off = common_ok && !info.isolate && !has_round;
 
     if info.visible
-        && let (Some(spec), Some(laid)) = (&n.text, &n.text_layout)
+        && let (Some(spec), Some(laid)) = (&n.text(), &n.text_layout())
     {
         let em = spec.spans.iter().filter_map(|sp| sp.size).fold(spec.style.size.max(spec.style.line_px()), f32::max);
         let pad = 2.0 * em * s + 2.0 + spec.paint_bleed_pt() * s;
@@ -192,9 +192,9 @@ pub(super) fn note_painted(rt: &mut RuntimeCore, i: usize, info: ShiftNode) {
         }
         bounds = union_bounds(bounds, reach(q));
     }
-    let has_text_fade = n.text.as_ref().is_some_and(|t| t.truncate_fade || t.cold.live.is_some());
+    let has_text_fade = n.text().is_some_and(|t| t.truncate_fade || t.cold.live.is_some());
     let inner_clip = n.vis.clip.is_some() || n.scroll.is_some() || has_round || n.elided.is_some()
-        || has_text_fade || n.text.as_ref().is_some_and(|t| t.truncate) || n.input.as_ref().is_some_and(|i| i.single_line);
+        || has_text_fade || n.text().is_some_and(|t| t.truncate) || n.input.as_ref().is_some_and(|i| i.single_line);
     let mut flags = 0u16;
     if info.visible { flags |= ANY_SEEN; }
     if shift_vis { flags |= SHIFT_VIS; }
@@ -280,7 +280,7 @@ pub(super) fn plan(
     if rt.tree.has_sticky && rt.scroll.holding() {
         return None;
     }
-    let (old_outer_clip, old_outer_paint_clip) = match rt.tree.nodes[i].parent {
+    let (old_outer_clip, old_outer_paint_clip) = match rt.tree.nodes[i].parent() {
         Some(p) => { let ph = k.inh[o - (i - p)]; (ph.clip, ph.paint_clip) }
         None => (pinh.clip, pinh.paint_clip),
     };
@@ -295,7 +295,7 @@ pub(super) fn plan(
     if (pinh.rigid[0] - sr.origin[2]) != ddx || (pinh.rigid[1] - sr.origin[3]) != ddy {
         return None;
     }
-    let old_group_rect = rt.tree.nodes[i].parent.map_or(inh::DEFAULT_GROUP_RECT, |p| {
+    let old_group_rect = rt.tree.nodes[i].parent().map_or(inh::DEFAULT_GROUP_RECT, |p| {
         let po = o - (i - p);
         k.inh[po].cold.checked_sub(1).map_or(inh::DEFAULT_GROUP_RECT, |c| k.inh_cold[c as usize].group_rect)
     });
@@ -586,14 +586,14 @@ pub(super) fn copy_shifted(rt: &mut RuntimeCore, i: usize, o: usize, end: usize,
                 } else if d == 0 {
                     cold.group_rect = plan.outer_group_rect;
                 } else {
-                    let p_cold = rt.paint.inh_scratch[n.parent.unwrap()].cold;
+                    let p_cold = rt.paint.inh_scratch[n.parent().unwrap()].cold;
                     cold.group_rect = if p_cold == 0 { inh::DEFAULT_GROUP_RECT } else { rt.paint.inh_cold[p_cold as usize - 1].group_rect };
                 }
             }
             if has_round {
                 layers::shift_rounded_mask(&mut cold.rounded, plan.shift_x, plan.shift_y);
             }
-            let parent_cold = if d == 0 { 0 } else { rt.paint.inh_scratch[n.parent.unwrap()].cold };
+            let parent_cold = if d == 0 { 0 } else { rt.paint.inh_scratch[n.parent().unwrap()].cold };
             h.cold = if cold == InhCold::DEFAULT {
                 0
             } else if parent_cold != 0 && rt.paint.inh_cold[parent_cold as usize - 1] == cold {
@@ -606,7 +606,7 @@ pub(super) fn copy_shifted(rt: &mut RuntimeCore, i: usize, o: usize, end: usize,
         } else if old_cold != 0 {
             h.cold = if old_cold == last_old_cold {
                 last_new_cold
-            } else if let Some(p) = rt.tree.nodes[idx].parent
+            } else if let Some(p) = rt.tree.nodes[idx].parent()
                 && p >= i
                 && k.inh[o + (p - i)].cold == old_cold
             {
@@ -625,8 +625,8 @@ pub(super) fn copy_shifted(rt: &mut RuntimeCore, i: usize, o: usize, end: usize,
                 layers::patch_visible_inh_clips(&mut h, &plan, has_clip, d < layer_end);
             } else {
                 let n = &rt.tree.nodes[idx];
-                let mut pc = if d == 0 { plan.outer_paint_clip } else { rt.paint.inh_scratch[n.parent.unwrap()].paint_clip };
-                let lc = if d == 0 { plan.outer_clip } else { rt.paint.inh_scratch[n.parent.unwrap()].clip };
+                let mut pc = if d == 0 { plan.outer_paint_clip } else { rt.paint.inh_scratch[n.parent().unwrap()].paint_clip };
+                let lc = if d == 0 { plan.outer_clip } else { rt.paint.inh_scratch[n.parent().unwrap()].clip };
                 if let Some(axes) = n.clip_axes() {
                     let nr = [new_drawn[0] * s, new_drawn[1] * s, (new_drawn[0] + new_drawn[2]) * s, (new_drawn[1] + new_drawn[3]) * s];
                     pc = axes.intersect(pc, nr);
@@ -663,7 +663,7 @@ pub(super) fn copy_shifted(rt: &mut RuntimeCore, i: usize, o: usize, end: usize,
         } else if !has_clip && !has_layer && !has_hover && !has_round && !plan.group_rect_moved {
             inh_key_from_base(ps.inh_base, ps.origin, plan.outer_group_rect, plan.outer_clip, plan.outer_paint_clip)
         } else {
-            let parent_idx = rt.tree.nodes[idx].parent.unwrap();
+            let parent_idx = rt.tree.nodes[idx].parent().unwrap();
             let mut cpinh = rt.paint.inh_scratch[parent_idx];
             let mut cp_cold = if cpinh.cold == 0 { InhCold::DEFAULT } else { rt.paint.inh_cold[cpinh.cold as usize - 1] };
             cp_cold.first_fade = 1.0;
@@ -694,7 +694,7 @@ pub(super) fn copy_shifted(rt: &mut RuntimeCore, i: usize, o: usize, end: usize,
     }
     // `copy_shifted` popped `i` from `k.open` and skipped `keep_close`, so fold its shifted
     // metadata into its freshly painted parent.
-    if let Some(p) = rt.tree.nodes[i].parent {
+    if let Some(p) = rt.tree.nodes[i].parent() {
         let closed = k.recs[i];
         k.recs[p].keep &= closed.keep;
         fold_into_parent(&rt.tree.nodes, &mut k.shift, closed, i, p);

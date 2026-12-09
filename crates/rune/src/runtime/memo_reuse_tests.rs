@@ -29,9 +29,9 @@ fn assert_same_state<S: 'static>(memo_rt: &Runtime<S>, fresh_rt: &Runtime<S>, st
         assert_eq!(a.id, b.id, "{step}: node[{idx}] ({}) id", a.path);
         assert_eq!(a.path, b.path, "{step}: node[{idx}] path");
         assert_eq!(a.key, b.key, "{step}: node[{idx}] key");
-        assert_eq!(a.role, b.role, "{step}: node[{idx}] role");
+        assert_eq!(a.role(), b.role(), "{step}: node[{idx}] role");
         assert_eq!(a.label, b.label, "{step}: node[{idx}] label");
-        assert_eq!(a.parent, b.parent, "{step}: node[{idx}] parent");
+        assert_eq!(a.parent(), b.parent(), "{step}: node[{idx}] parent");
         assert_eq!(a.local, b.local, "{step}: node[{idx}] local ({})", a.path);
         assert_eq!(a.target, b.target, "{step}: node[{idx}] target ({})", a.path);
         assert_eq!(a.inset, b.inset, "{step}: node[{idx}] inset ({})", a.path);
@@ -44,8 +44,8 @@ fn assert_same_state<S: 'static>(memo_rt: &Runtime<S>, fresh_rt: &Runtime<S>, st
         assert_eq!(a.vis.fill, b.vis.fill, "{step}: node[{idx}] fill ({})", a.path);
         assert_eq!(a.vis.radii(), b.vis.radii(), "{step}: node[{idx}] radius ({})", a.path);
         assert_eq!(
-            a.text.as_ref().map(|t| (&t.content, t.color, t.shape())),
-            b.text.as_ref().map(|t| (&t.content, t.color, t.shape())),
+            a.text().map(|t| (&t.content, t.color, t.shape())),
+            b.text().map(|t| (&t.content, t.color, t.shape())),
             "{step}: node[{idx}] text ({})",
             a.path,
         );

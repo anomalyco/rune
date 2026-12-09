@@ -613,7 +613,7 @@ pub(in crate::runtime) fn effective_escape_band(
                 }
             }
         }
-        let Some(parent) = n.parent else { break };
+        let Some(parent) = n.parent() else { break };
         i = parent;
     }
     None
@@ -642,7 +642,7 @@ impl RuntimeCore {
             {
                 return Some(oi);
             }
-            cur = self.tree.nodes[a].parent;
+            cur = self.tree.nodes[a].parent();
         }
         None
     }

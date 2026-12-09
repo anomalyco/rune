@@ -35,7 +35,7 @@ impl RuntimeCore {
             let hand = (!handed).then(|| self.tree.nodes[i].wheel_scrolls.as_deref()).flatten()
                 .and_then(|key| self.wheel_scroll_viewport(i, key)).filter(|&j| j != i);
             handed |= hand.is_some();
-            at = hand.or_else(|| self.tree.nodes[i].parent);
+            at = hand.or_else(|| self.tree.nodes[i].parent());
         }
         None
     }
@@ -53,7 +53,7 @@ impl RuntimeCore {
             if let Some(i) = self.tree.nodes.iter().position(|n| n.named(key) && within(&n.path, scope)) {
                 return (!self.subtree_exiting(i) && self.allowed(i)).then_some(i);
             }
-            at = self.tree.nodes[a].parent;
+            at = self.tree.nodes[a].parent();
         }
         None
     }
@@ -141,7 +141,7 @@ impl RuntimeCore {
             let hand = (!handed).then(|| n.wheel_scrolls.as_deref()).flatten()
                 .and_then(|key| self.wheel_scroll_viewport(i, key)).filter(|&j| j != i);
             handed |= hand.is_some();
-            at = hand.or(n.parent);
+            at = hand.or(n.parent());
         }
         None
     }

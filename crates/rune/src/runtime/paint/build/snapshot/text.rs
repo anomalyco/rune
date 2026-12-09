@@ -312,7 +312,7 @@ impl RuntimeCore {
 
         let (ins, x0, x1, y0, y1, mut origin, glide, off) = {
             let n = &self.tree.nodes[i];
-            let (Some(spec), Some(laid)) = (&n.text, &n.text_layout) else { return };
+            let (Some(spec), Some(laid)) = (&n.text(), &n.text_layout()) else { return };
             let flow = laid.view();
             let ins = n.inset.map(|v| v * zk * s);
             let zr = if cover.is_none()
@@ -345,7 +345,7 @@ impl RuntimeCore {
         let single_scroll = {
             let n = &self.tree.nodes[i];
             if let (Some(spec), Some(laid), Some(inp)) =
-                (&n.text, &n.text_layout, n.input.as_ref().filter(|inp| inp.single_line))
+                (&n.text(), &n.text_layout(), n.input.as_ref().filter(|inp| inp.single_line))
                 && (laid.single().is_some() || laid.custom().is_some())
             {
                 let flow = laid.view();
@@ -378,7 +378,7 @@ impl RuntimeCore {
             clip = tc;
             shown = [shown[0].max(tc[1]), shown[1].min(tc[3])];
             shown_x = [shown_x[0].max(tc[0]), shown_x[1].min(tc[2])];
-            if self.tree.nodes[i].text.as_ref().is_some_and(|sp| sp.truncate_fade) && overflows {
+            if self.tree.nodes[i].text().is_some_and(|sp| sp.truncate_fade) && overflows {
                 self.paint.snapshot_warn("soft_clip", key.as_deref());
             }
         } else if let Some(tc) = self.truncate_clip(i, (r, r_exact), sc, clip) {
@@ -417,7 +417,7 @@ impl RuntimeCore {
 
         let rows = {
             let n = &self.tree.nodes[i];
-            let (Some(spec), Some(laid)) = (&n.text, &n.text_layout) else {
+            let (Some(spec), Some(laid)) = (&n.text(), &n.text_layout()) else {
                 if pushed_text_clip && let Some(rec) = self.paint.fast.snapshot.as_deref_mut() {
                     rec.pop_one();
                 }
@@ -444,7 +444,7 @@ impl RuntimeCore {
         // Shaped UTF-8 text runs (diagnostics for text effects / gradients).
         let (has_fx, has_grad, redacted, base_style) = {
             let n = &self.tree.nodes[i];
-            let Some(spec) = &n.text else {
+            let Some(spec) = &n.text() else {
                 if pushed_text_clip && let Some(rec) = self.paint.fast.snapshot.as_deref_mut() {
                     rec.pop_one();
                 }
@@ -468,8 +468,7 @@ impl RuntimeCore {
             let fam = if redacted {
                 self.text.resolved_family(base_style.family)
             } else {
-                n.text_layout
-                    .as_ref()
+                n.text_layout()
                     .and_then(crate::text::resolved_family_of)
                     .or_else(|| self.text.resolved_family(base_style.family))
             };
@@ -488,7 +487,7 @@ impl RuntimeCore {
         };
         if !lands {
             let n = &self.tree.nodes[i];
-            if let (Some(spec), Some(laid)) = (&n.text, &n.text_layout) {
+            if let (Some(spec), Some(laid)) = (&n.text(), &n.text_layout()) {
                 let reveal = if spec.cold.advance_in.is_none() {
                     self.motion.reveal_fade(node_id)
                 } else {

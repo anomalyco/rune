@@ -59,7 +59,7 @@ impl RuntimeCore {
                     own = self.scene.get(n.id, prop::OPACITY).unwrap_or(n.vis.opacity).clamp(0.0, 1.0);
                 }
                 if n.vis.group_opacity.is_some() {
-                    let parent_group = std::iter::successors(n.parent, |&k| self.tree.nodes[k].parent)
+                    let parent_group = std::iter::successors(n.parent(), |&k| self.tree.nodes[k].parent())
                         .find(|&k| {
                             let an = &self.tree.nodes[k];
                             an.vis.tracks_hover_paint() || an.vis_flags.hover_group()
@@ -112,7 +112,7 @@ impl RuntimeCore {
                     let self_clips = n.vis.clip_radius.is_some()
                         || n.collapsing()
                         || n.elided.is_some()
-                        || n.text.as_ref().is_some_and(|t| t.truncate || t.truncate_fade);
+                        || n.text().is_some_and(|t| t.truncate || t.truncate_fade);
                     if self_clips {
                         let cw = pw - n.inset[0] - n.inset[2];
                         let ch = ph - n.inset[1] - n.inset[3];
@@ -122,7 +122,7 @@ impl RuntimeCore {
                     }
                 }
             }
-            cur = n.parent;
+            cur = n.parent();
         }
         false
     }

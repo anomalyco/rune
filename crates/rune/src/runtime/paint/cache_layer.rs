@@ -218,7 +218,7 @@ impl RuntimeCore {
             self.paint.cache_inside_scratch.resize(n_nodes, false);
             for i in 0..n_nodes {
                 let n = &self.tree.nodes[i];
-                self.paint.cache_inside_scratch[i] = n.vis_flags.cache() || n.parent.is_some_and(|p| self.paint.cache_inside_scratch[p]);
+                self.paint.cache_inside_scratch[i] = n.vis_flags.cache() || n.parent().is_some_and(|p| self.paint.cache_inside_scratch[p]);
             }
             self.fold_scoped_cache_state(sel_ranges, mark_ranges);
             let focus_frame = self.kbd.focus.path().map(|path| {
@@ -242,7 +242,7 @@ impl RuntimeCore {
                     || self.sticky_of(i).is_some()
                     || n.above.is_some()
                     || n.vis.cold.get().is_some_and(|vc| {
-                        let desc = n.parent.is_some_and(|p| self.paint.cache_inside_scratch[p]);
+                        let desc = n.parent().is_some_and(|p| self.paint.cache_inside_scratch[p]);
                         vc.shader.as_ref().is_some_and(|s| s.uses_clock() || s.has_live())
                             || (desc && vc.clip_in_scroll)
                             || (vc.backdrop_blur > 0.0
@@ -262,7 +262,7 @@ impl RuntimeCore {
                                 let clock = self.paint.icon_playback_clock(n.id, n.id.0, ic.cache_key());
                                 let input = crate::text::PlaybackInput { playback: el_pb, clock, reduced_motion: false };
                                 self.text.icon_anim_live_with_playback_source(ic, self.t, input)
-                            }) || n.text.as_ref().is_some_and(|t| {
+                            }) || n.text().is_some_and(|t| {
                                 t.cold.pills.iter().any(|p| {
                                     p.icon.is_some_and(|ic| {
                                         let scope = super::content::icon::pill_icon_scope(n.id, p.start);
@@ -287,7 +287,7 @@ impl RuntimeCore {
                     || n.vis.pixels.is_some()
                     || n.vis.web_image.is_some()
                     || n.native_view.is_some()
-                    || n.text.as_ref().is_some_and(|t| t.cold.pills.iter().any(crate::text::PillChip::has_image))
+                    || n.text().is_some_and(|t| t.cold.pills.iter().any(crate::text::PillChip::has_image))
                     || n.vis.surface.is_some()
                     // Native material views (macOS, opt-in Windows) and Wayland compositor blur
                     // regions alter fills, punch shadow holes, and read live ancestor clips, so
@@ -295,17 +295,17 @@ impl RuntimeCore {
                     // recorded rects on elision.
                     || (n.material.is_some() && self.paint.tracks_native_materials())
                     // Never retain a raster of a secret, even when the field is unfocused.
-                    || n.text.as_ref().is_some_and(|t| t.redacted)
+                    || n.text().is_some_and(|t| t.redacted)
                     || n.input.as_ref().is_some_and(|inp| inp.edit.focused || inp.edit.is_secure())
                     || self.edit.caret_blink.is_target_node(n.id)
-                    || n.text.as_ref().is_some_and(|t| t.cold.advance_in.is_some());
-                let check = n.text.as_ref().is_some_and(|t| t.cold.live.is_some())
+                    || n.text().is_some_and(|t| t.cold.advance_in.is_some());
+                let check = n.text().is_some_and(|t| t.cold.live.is_some())
                     || n.live.iter().any(|b| !n.vis_flags.cache() || !matches!(b.property, crate::live::Property::Offset | crate::live::Property::Scale));
                 self.paint.cache_live_scratch[i] |= live;
                 self.paint.cache_check_scratch[i] |= check;
                 // Hover, press and link paint land without a commit (an instant track or a
                 // pointer move inside one text), so hash what this frame samples.
-                let links = n.text.as_ref().is_some_and(|t| !t.cold.links.is_empty());
+                let links = n.text().is_some_and(|t| !t.cold.links.is_empty());
                 let shape_rev = if self.tree.has_versioned_shapes() {
                     n.vis.cold.get().and_then(|vc| vc.shape_builder.as_ref()).filter(|sb| sb.is_versioned()).map(|sb| sb.effective_rev(self.paint.passive_shape_mode))
                 } else {
@@ -335,7 +335,7 @@ impl RuntimeCore {
                         fold_cache_hash(&mut self.paint.cache_paint_scratch, i, fh.finish());
                     }
                 }
-                if let Some(p) = n.parent {
+                if let Some(p) = n.parent() {
                     self.paint.cache_paint_scratch[p] = self.paint.cache_paint_scratch[p].wrapping_add(self.paint.cache_paint_scratch[i]);
                     // A lifted descendant draws outside this raster; don't elide its inputs.
                     self.paint.cache_live_scratch[p] |= self.paint.cache_live_scratch[i] || n.vis_flags.raise();

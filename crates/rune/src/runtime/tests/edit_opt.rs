@@ -39,7 +39,7 @@ fn path_of<S: 'static>(rt: &Runtime<S>, key: &str) -> String {
         .find(|n| n.key.as_deref() == Some(key))
         .unwrap_or_else(|| panic!("no node with key {key:?}"))
         .path
-        .clone()
+        .to_string()
 }
 
 struct Dialog {

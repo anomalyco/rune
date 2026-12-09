@@ -537,7 +537,7 @@ impl RuntimeCore {
             let a = if end_ref == first_end { first_byte.min(len) } else { 0 };
             let b = if end_ref == last_end { last_byte.min(len) } else { len };
             if a >= b { return false; }
-            let Some(spec) = self.tree.nodes[j].text.as_ref() else { return false };
+            let Some(spec) = self.tree.nodes[j].text() else { return false };
             let piece = self.selected_piece(j, a..b, None);
             let capped = out.push(spec, a..b, piece.text(), prev.is_some_and(|p| self.beside(p, j)), max_bytes);
             texts.push(piece);
@@ -566,7 +566,7 @@ impl RuntimeCore {
                 && (step_rows >= budget.max_rows
                     || st.out.text().len().saturating_sub(step_bytes_start) >= budget.max_bytes)
             {
-                st.prev_mounted_path = prev_mounted.map(|i| self.tree.nodes[i].path.clone());
+                st.prev_mounted_path = prev_mounted.map(|i| self.tree.nodes[i].path.to_string());
                 return Ok(false);
             }
             let r = st.cached_r0 + st.next_rel_row;
@@ -639,7 +639,7 @@ impl RuntimeCore {
             st.phase = SpanPhase::Finishing;
         }
 
-        st.prev_mounted_path = prev_mounted.map(|i| self.tree.nodes[i].path.clone());
+        st.prev_mounted_path = prev_mounted.map(|i| self.tree.nodes[i].path.to_string());
         Ok(st.phase == SpanPhase::Finishing)
     }
 
@@ -661,7 +661,7 @@ impl RuntimeCore {
             match first_end {
                 EndRef::Mounted(i) => {
                     let piece = self.selected_piece(i, first_byte..last_byte, None);
-                    byte_limit_reached = out.push(self.tree.nodes[i].text.as_ref()?, first_byte..last_byte, piece.text(), false, max_bytes);
+                    byte_limit_reached = out.push(self.tree.nodes[i].text()?, first_byte..last_byte, piece.text(), false, max_bytes);
                     texts.push(piece);
                 }
                 EndRef::Offscreen(vi, ti) => {
@@ -692,7 +692,7 @@ impl RuntimeCore {
             let ranges = self.selection_ranges();
             let mut prev = None;
             for &(i, a, b) in &ranges {
-                let Some(spec) = self.tree.nodes[i].text.as_ref() else { continue };
+                let Some(spec) = self.tree.nodes[i].text() else { continue };
                 let piece = self.selected_piece(i, a..b, None);
                 let capped = out.push(spec, a..b, piece.text(), prev.is_some_and(|p| self.beside(p, i)), max_bytes);
                 texts.push(piece);

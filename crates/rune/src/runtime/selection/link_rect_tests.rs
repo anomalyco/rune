@@ -131,7 +131,7 @@ fn link_rect_matches_first_drawn_box_across_pointer_touch_keyboard_and_a11y() {
     approx_rect(got.expect("Space link_rect"), want, "Space");
 
     // 6. AccessKit Action::Click.
-    rt.core_mut().queue_a11y_link(doc_path.clone(), 0);
+    rt.core_mut().queue_a11y_link(doc_path.to_string(), 0);
     rt.frame(0.0);
     let (id, got, _) = rt.state.activations.pop().expect("a11y click");
     assert_eq!(id, "guide");
@@ -140,7 +140,7 @@ fn link_rect_matches_first_drawn_box_across_pointer_touch_keyboard_and_a11y() {
     // 7. Web accessibility mirror a11y_link.
     assert!(rt.web_a11y_action(&serde_json::json!({
         "kind": "a11y_link",
-        "path": doc_path,
+        "path": doc_path.as_str(),
         "link": 0,
     })));
     rt.frame(0.0);
@@ -650,7 +650,7 @@ fn link_rect_follows_single_line_text_input_horizontal_scroll() {
 
     let i = rt.tree.nodes.iter().position(|n| n.key.as_deref() == Some("field")).unwrap();
     let path = rt.tree.nodes[i].path.clone();
-    let scroll_x = rt.edit.input_scroll.get(&path).copied().unwrap_or(0.0);
+    let scroll_x = rt.edit.input_scroll.get(path.as_str()).copied().unwrap_or(0.0);
     assert!(scroll_x > 20.0, "expected single-line input to scroll horizontally: {scroll_x}");
 
     let raw = first_box_xywh(&rt, i, 0);

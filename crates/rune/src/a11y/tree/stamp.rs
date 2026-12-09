@@ -67,7 +67,7 @@ fn clip_geometry(view: SemanticView<'_>) -> Option<u64> {
     let mut geom = None;
     for (i, n) in nodes.iter().enumerate() {
         // In preorder, the first parent before the viewport ends its subtree.
-        if clip_root.is_some_and(|root| n.parent.is_none_or(|p| p < root)) {
+        if clip_root.is_some_and(|root| n.parent().is_none_or(|p| p < root)) {
             clip_root = None;
         }
         if clip_root.is_none() && n.a11y.more.as_deref().is_some_and(|m| m.proxy.clip) {
@@ -80,7 +80,7 @@ fn clip_geometry(view: SemanticView<'_>) -> Option<u64> {
             }
             // Outside the viewport, only its ancestors' scroll transforms affect its clip.
             let ancestors =
-                std::iter::successors(Some(i), |&p| if i == root { nodes[p].parent } else { None });
+                std::iter::successors(Some(i), |&p| if i == root { nodes[p].parent() } else { None });
             for v in ancestors
                 .filter_map(|p| scroll::scroll_shift(view, p))
                 .flatten()
@@ -191,8 +191,8 @@ pub(super) fn compute(host: &mut SemanticHost<'_>) -> Stamp {
 fn is_stamp_watched(n: &Node) -> bool {
     !n.is_secure()
         && (n.input.is_some()
-            || matches!(n.text_layout, Some(crate::text::TextLayout::Paragraphs(_)))
-            || n.text.as_deref().is_some_and(|t| t.positioned().is_some()))
+            || matches!(n.text_layout(), Some(crate::text::TextLayout::Paragraphs(_)))
+            || n.text_spec().is_some_and(|t| t.positioned().is_some()))
 }
 
 #[inline]
@@ -208,14 +208,14 @@ fn fold_stamp_node(
     if n.is_secure() {
         return;
     }
-    if let Some(tl) = &n.text_layout {
+    if let Some(tl) = &n.text_layout() {
         if n.input.is_some() {
             *text_fills = mix(*text_fills, tl.address() as u64);
         }
         if let crate::text::TextLayout::Paragraphs(p) = tl {
             *text_settled = mix(mix(*text_settled, n.id.0), u64::from(p.waiting()));
         }
-    } else if n.text.as_deref().is_some_and(|t| t.positioned().is_some()) {
+    } else if n.text_spec().is_some_and(|t| t.positioned().is_some()) {
         let d = drawn[idx];
         let z = drawn_scale.get(idx).copied().unwrap_or(1.0);
         *text_settled = mix(

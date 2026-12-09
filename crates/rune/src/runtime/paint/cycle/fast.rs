@@ -119,10 +119,10 @@ pub(super) fn invalidate_keep_chain(nodes: &[Node], recs: &mut [PaintRec], node:
     if let Some(slice) = recs.get_mut(node..end) {
         for rec in slice { rec.keep = false; }
     }
-    let mut cur = nodes.get(node).and_then(|n| n.parent);
+    let mut cur = nodes.get(node).and_then(|n| n.parent());
     while let Some(p) = cur {
         if let Some(rec) = recs.get_mut(p) { rec.keep = false; }
-        cur = nodes[p].parent;
+        cur = nodes[p].parent();
     }
 }
 
@@ -375,7 +375,7 @@ impl RuntimeCore {
             || n.vis.layer_opacity != 1.0 || n.vis.paint_alpha != 1.0 || n.vis.slant != 0.0 || n.vis.has_layer_affine() || presented_rotate_y(&self.scene, n) != 0.0
             || !n.vis.shadows.is_empty() || n.vis.outline.is_some() || n.vis.has_shape()
             || n.vis.grid.is_some() || n.input.is_some() || node_blocks_cycle(n)
-            || n.text.as_deref().is_some_and(|t| t.positioned().is_some())
+            || n.text_spec().is_some_and(|t| t.positioned().is_some())
         {
             return;
         }
@@ -486,7 +486,7 @@ impl RuntimeCore {
             let slots = &self.paint.keep.cycles.track_slots;
             for &i in &lists.live {
                 let node = &self.tree.nodes[i];
-                if let Some(lt) = node.text.as_ref().and_then(|t| t.cold.live.as_ref())
+                if let Some(lt) = node.text().and_then(|t| t.cold.live.as_ref())
                     && lt.is_dirty(node.cold.get().and_then(|c| c.live_text_seen))
                 {
                     return Err("a live value");

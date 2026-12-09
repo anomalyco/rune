@@ -18,49 +18,30 @@ use super::path::push_segment;
 use super::path::push_usize;
 
 #[inline]
-fn can_take_old_path(old: &Node, path_buf: &str) -> bool {
-    !path_buf.is_empty()
-        && !old.is_moved_stub()
-        && old.path == path_buf
-        && old.input.is_none()
-        && old.focus.get().is_none_or(|f| f.return_to.is_none())
-        && old.handlers.get().is_none_or(|h| h.on_focus_change.is_none() && h.on_focus_within_change.is_none())
-}
-
-#[inline]
 fn resolve_path_and_id(
     path_buf: &str,
-    new_idx: usize,
     memo_ctx: &mut memo_reuse::MemoFlattenCtx<'_>,
-) -> (String, NodeId) {
+) -> (types::NodePath, NodeId) {
     let old_limit = memo_ctx.old_present_len.min(memo_ctx.old_nodes.len());
     if memo_ctx.committing && memo_ctx.old_cursor < old_limit {
         let oi = memo_ctx.old_cursor;
-        if can_take_old_path(&memo_ctx.old_nodes[oi], path_buf) {
-            let old = &mut memo_ctx.old_nodes[oi];
-            let id = old.id;
-            let path = std::mem::take(&mut old.path);
-            memo_ctx.taken_paths.push((oi as u32, new_idx as u32));
+        let old = &memo_ctx.old_nodes[oi];
+        if !path_buf.is_empty() && !old.is_moved_stub() && old.path == path_buf {
             memo_ctx.old_cursor = oi + 1;
-            return (path, id);
+            return (old.path.clone(), old.id);
         }
     }
-    if let Some(&id) = memo_ctx.path_ids.get(path_buf) {
+    if let Some((existing, &id)) = memo_ctx.path_ids.get_key_value(path_buf) {
         if memo_ctx.committing
             && let Some(&oi) = memo_ctx.old_node_index.get(&id)
             && oi < old_limit
             && memo_ctx.old_nodes[oi].id == id
-            && can_take_old_path(&memo_ctx.old_nodes[oi], path_buf)
         {
-            let old = &mut memo_ctx.old_nodes[oi];
-            let path = std::mem::take(&mut old.path);
-            memo_ctx.taken_paths.push((oi as u32, new_idx as u32));
             memo_ctx.old_cursor = oi + 1;
-            return (path, id);
         }
-        return (path_buf.to_owned(), id);
+        return (existing.clone(), id);
     }
-    let path = path_buf.to_owned();
+    let path = types::NodePath::from(path_buf);
     let id = NodeId(*memo_ctx.next_id);
     *memo_ctx.next_id += 1;
     memo_ctx.path_ids.insert(path.clone(), id);
@@ -319,7 +300,7 @@ fn inherit_hover_within_slow(
 ) -> Option<Rc<(Anim, Anim)>> {
     vis.hover_within.clone().or_else(|| {
         above
-            .and_then(|a| nodes.iter().position(|n| n.key.as_ref() == Some(&a.key)))
+            .and_then(|a| nodes.iter().position(|n| n.key.as_deref() == Some(a.key.as_str())))
             .and_then(|j| nodes[j].hover_within.clone())
             .or_else(|| parent.and_then(|p| nodes[p].hover_within.clone()))
     })
@@ -327,7 +308,7 @@ fn inherit_hover_within_slow(
 
 #[inline(always)]
 fn needs_node_cold(c: &crate::el::ElCold, meta: &ColdMeta) -> bool {
-    let base = meta.trace_namespace.is_some() || meta.memo.is_some() || meta.pixel_aspect.is_some() || meta.aspect_fit.is_some()
+    let base = meta.custom_role.is_some() || meta.trace_namespace.is_some() || meta.memo.is_some() || meta.pixel_aspect.is_some() || meta.aspect_fit.is_some()
         || meta.input.is_some() || !meta.focus.is_empty()
         || meta.static_scale.to_bits() != 1.0f32.to_bits()
         || meta.time_scale.to_bits() != 1.0f32.to_bits()
@@ -354,6 +335,7 @@ fn needs_node_cold(c: &crate::el::ElCold, meta: &ColdMeta) -> bool {
 #[inline(always)]
 fn node_cold_meta_only(meta: ColdMeta) -> NodeCold {
     NodeCold {
+        custom_role: meta.custom_role,
         elided: None,
         input: meta.input,
         focus: meta.focus,
@@ -389,6 +371,7 @@ macro_rules! node_cold_from {
         let matched = take_field!($mode, $c.matched).map(|id| (id, $c.motion));
         let help_side = if $m.mirror { $c.help_side.map(crate::el::mirror_side) } else { $c.help_side };
         NodeCold {
+            custom_role: $m.custom_role,
             elided: None,
             input: $m.input,
             focus: $m.focus,
@@ -507,7 +490,7 @@ fn flatten_node<E: FlattenEl>(mut el: E, at: Place, t: &mut FlattenTarget<'_, '_
         None
     };
     let me = t.nodes.len();
-    let (path, id) = resolve_path_and_id(t.path_buf, me, t.memo_ctx);
+    let (path, id) = resolve_path_and_id(t.path_buf, t.memo_ctx);
     let motion = el_ref.cold.motion.or_else(|| portal_meta.and_then(|m| m.owner_motion)).unwrap_or(motion);
     let parent_is_stack = parent.is_some_and(|p| t.nodes[p].growth.is_some());
     let flags = el_ref.flags;
@@ -611,7 +594,8 @@ fn flatten_node<E: FlattenEl>(mut el: E, at: Place, t: &mut FlattenTarget<'_, '_
         }
     };
     let el_r = el.as_el();
-    let role = el_r.role_name();
+    let role_tag = el_r.role;
+    let custom_role = (role_tag == crate::el::RoleTag::CUSTOM).then(|| el_r.role_name());
     let pin = crate::el::Pin::of(el_r);
     let vis_flags = el_r.vis_flags;
     let static_scale = el_r.scale;
@@ -688,6 +672,7 @@ fn flatten_node<E: FlattenEl>(mut el: E, at: Place, t: &mut FlattenTarget<'_, '_
         !matches!(st.position(), Position::Absolute | Position::Fixed) && st.display() != Display::None
     };
     let cold = if E::cold_is_empty(&cold)
+        && custom_role.is_none()
         && trace_namespace.is_none()
         && memo.is_none()
         && pixel_aspect.is_none()
@@ -699,7 +684,7 @@ fn flatten_node<E: FlattenEl>(mut el: E, at: Place, t: &mut FlattenTarget<'_, '_
     {
         crate::cold::Cold::default()
     } else {
-        E::pack_cold(cold, ColdMeta { trace_namespace, memo, mirror, pixel_aspect, aspect_fit, input, focus, static_scale, time_scale })
+        E::pack_cold(cold, ColdMeta { custom_role, trace_namespace, memo, mirror, pixel_aspect, aspect_fit, input, focus, static_scale, time_scale })
     };
     let mut node_flags = types::NodeFlags::default();
     node_flags.set_in_row(in_row);
@@ -723,17 +708,19 @@ fn flatten_node<E: FlattenEl>(mut el: E, at: Place, t: &mut FlattenTarget<'_, '_
     node_flags.set(types::NodeFlags::REBUILT, true);
     node_flags.set(types::NodeFlags::REPAINTED, true);
     t.nodes.push(Node {
-        id, path, key, role, parent, text, text_layout: None,
-        handlers, cold, vis, hover_within, text_epoch: 0,
+        id, path, key,
+        text_node: text.map(|spec| Box::new(types::NodeText::new(spec))),
+        handlers, cold, vis, hover_within,
         target: [0.0; 4], local: MRect::ZERO, inset: [0.0; 4],
         motion, taffy: SlotId(0), epoch: crate::runtime::paint_keep::next_epoch(),
-        flags: node_flags, vis_flags, inert, selection_off, flow,
+        flags: node_flags, parent_idx: types::ParentIdx::from_option(parent), role_tag,
+        vis_flags, inert, selection_off, flow,
     });
     if t.nodes[me].focus.caret_browsing
         && !t.nodes[me].focus.opt_out
         && !selection_off
         && t.nodes[me].input.is_none()
-        && (t.nodes[me].selection_group() || t.nodes[me].text.as_ref().is_some_and(|t| t.selectable && !t.redacted))
+        && (t.nodes[me].selection_group() || t.nodes[me].text().is_some_and(|t| t.selectable && !t.redacted))
     {
         t.nodes[me].cold_mut().focus.enabled = true;
     }
@@ -742,7 +729,7 @@ fn flatten_node<E: FlattenEl>(mut el: E, at: Place, t: &mut FlattenTarget<'_, '_
         r => r,
     };
     let row = matches!(style.as_ref().flex_direction(), FlexDirection::Row | FlexDirection::RowReverse);
-    let attach_taffy = t.nodes[me].text.as_ref().is_none_or(|t| t.cold.inline_boxes.is_empty() && t.cold.trailing_last_line.is_none() && t.cold.line_widgets.is_empty());
+    let attach_taffy = t.nodes[me].text().is_none_or(|t| t.cold.inline_boxes.is_empty() && t.cold.trailing_last_line.is_none() && t.cold.line_widgets.is_empty());
     let child_mark = t.taffy.begin_children();
     let env = ChildEnv { me, motion, in_row: child_in_row, row, sx: child_sx, attach_taffy };
     let mut children_dirty = E::flatten_children(children, env, t);

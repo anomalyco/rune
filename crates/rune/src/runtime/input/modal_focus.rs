@@ -160,10 +160,10 @@ impl focus_machine::KeyboardState {
 
 impl RuntimeCore {
     fn is_menu_or_listbox_modal(&self, i: usize) -> bool {
-        let menu = |j: usize| MENU_ROLES.contains(&self.tree.nodes[j].role);
+        let menu = |j: usize| MENU_ROLES.contains(&self.tree.nodes[j].role());
         menu(i) || (i + 1..self.tree.nodes.len())
-            .take_while(|&j| self.tree.nodes[j].parent.is_some_and(|p| p >= i))
-            .any(|j| self.tree.nodes[j].parent == Some(i) && menu(j))
+            .take_while(|&j| self.tree.nodes[j].parent().is_some_and(|p| p >= i))
+            .any(|j| self.tree.nodes[j].parent() == Some(i) && menu(j))
     }
 
     /// Feeds the modal focus machine what this commit shows: modals that went (innermost first),
@@ -204,7 +204,7 @@ impl RuntimeCore {
                 };
                 cb_dirty |= self.modal_step(app, ModalEvent::Replaced {
                     removed,
-                    path: first_path,
+                    path: first_path.to_string(),
                     restore,
                     opened: first_opened,
                 });
@@ -215,11 +215,11 @@ impl RuntimeCore {
                     } else {
                         Opened::Dialog
                     };
-                    cb_dirty |= self.modal_step(app, ModalEvent::Opened { path, restore: None, opened });
+                    cb_dirty |= self.modal_step(app, ModalEvent::Opened { path: path.to_string(), restore: None, opened });
                 }
                 let top_path = self.tree.nodes[top_new].path.clone();
                 if !self.focused_index().is_some_and(|j| self.modal_own_member(top_new, j)) {
-                    cb_dirty |= self.modal_step(app, ModalEvent::FocusOutside { path: top_path });
+                    cb_dirty |= self.modal_step(app, ModalEvent::FocusOutside { path: top_path.to_string() });
                 }
                 return cb_dirty;
             }
@@ -252,13 +252,13 @@ impl RuntimeCore {
                 let restore = if inside || returned { self.kbd.focus_before_commit.clone() } else { self.kbd.focus.owned() };
                 let is_menu = self.is_menu_or_listbox_modal(i);
                 let opened = if is_menu && !self.kbd.focus.keyboard() { Opened::PointerMenu } else { Opened::Dialog };
-                cb_dirty |= self.modal_step(app, ModalEvent::Opened { path: path.clone(), restore, opened });
+                cb_dirty |= self.modal_step(app, ModalEvent::Opened { path: path.to_string(), restore, opened });
                 if !inside {
-                    cb_dirty |= self.modal_step(app, ModalEvent::FocusOutside { path });
+                    cb_dirty |= self.modal_step(app, ModalEvent::FocusOutside { path: path.to_string() });
                 }
             } else if !scoped {
                 if !self.focused_index().is_some_and(|j| self.allowed(j)) {
-                    cb_dirty |= self.modal_step(app, ModalEvent::FocusOutside { path });
+                    cb_dirty |= self.modal_step(app, ModalEvent::FocusOutside { path: path.to_string() });
                 }
             } else {
                 // Scoped modal already open: allow focus to remain on controls outside its host,
@@ -270,7 +270,7 @@ impl RuntimeCore {
                         p.strip_prefix(path.as_str()).is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
                     });
                 if focused_disallowed || lost_inside {
-                    cb_dirty |= self.modal_step(app, ModalEvent::FocusOutside { path });
+                    cb_dirty |= self.modal_step(app, ModalEvent::FocusOutside { path: path.to_string() });
                 }
             }
         }
@@ -329,7 +329,7 @@ impl RuntimeCore {
         } else {
             self.tab_order().into_iter().find(|&j| inside(j))
         };
-        Some(autofocus.or(first).map_or_else(|| self.tree.nodes[i].path.clone(), |j| self.tree.nodes[j].path.clone()))
+        Some(autofocus.or(first).map_or_else(|| self.tree.nodes[i].path.clone(), |j| self.tree.nodes[j].path.clone()).to_string())
     }
 }
 

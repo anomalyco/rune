@@ -383,7 +383,7 @@ fn a11y_replace_and_exclude_hide_inline_spoiler_without_reflow_or_copy_change() 
         rt.tree.nodes.iter().position(|n| n.key.as_deref() == Some("msg")).unwrap()
     };
     let plain_rect = rt.core().drawn_box(idx(&rt));
-    let plain_copy = rt.tree.nodes[idx(&rt)].text.as_deref().unwrap().copy_slice(0, 14);
+    let plain_copy = rt.tree.nodes[idx(&rt)].text_spec().unwrap().copy_slice(0, 14);
     assert_eq!(plain_copy.as_deref(), Some("See secret now"));
 
     // Replaced mode: incremental a11y update emitted, zero leaked plaintext, uniform label widths.
@@ -413,7 +413,7 @@ fn a11y_replace_and_exclude_hide_inline_spoiler_without_reflow_or_copy_change() 
     );
     // Visual layout and clipboard copy behavior remain bit-for-bit identical.
     assert_eq!(rt.core().drawn_box(idx(&rt)), plain_rect, "a11y_replace must not reflow layout");
-    let rep_spec = rt.tree.nodes[idx(&rt)].text.as_deref().unwrap();
+    let rep_spec = rt.tree.nodes[idx(&rt)].text_spec().unwrap();
     assert_eq!(rep_spec.copy_slice(0, 14).as_deref(), Some("See secret now"));
     assert_eq!(
         rep_spec.extract_slice(0, 14, crate::el::Extract::EXPORT).as_deref(),

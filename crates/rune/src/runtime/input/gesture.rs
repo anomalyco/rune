@@ -105,14 +105,14 @@ impl RuntimeCore {
         let target = if let Some(i) = self.modal_blocking_point(ev.x, ev.y)
             && self.tree.nodes[i].handlers.modal.as_ref().is_some_and(|m| m.wheel_outside && m.dismiss.is_some())
         {
-            action::WheelRepostTarget::Modal { modal: self.tree.nodes[i].path.clone(), outer: self.outer_modal_path(i) }
+            action::WheelRepostTarget::Modal { modal: self.tree.nodes[i].path.to_string(), outer: self.outer_modal_path(i) }
         } else if let Some(i) = self.chain_start(ev.x, ev.y)
             && self.tree.nodes[i].focus.get().is_some_and(|f| f.wheel_dismiss)
             && self.tree.nodes[i].handlers.get().is_some_and(|h| h.on_press.is_some())
             && !self.covered_by_overlay_above(i, ev.x, ev.y)
         {
-            let outer = self.active_modal().map(|m| self.tree.nodes[m].path.clone());
-            action::WheelRepostTarget::Scrim { scrim: self.tree.nodes[i].path.clone(), outer }
+            let outer = self.active_modal().map(|m| self.tree.nodes[m].path.to_string());
+            action::WheelRepostTarget::Scrim { scrim: self.tree.nodes[i].path.to_string(), outer }
         } else {
             return false;
         };
@@ -478,7 +478,7 @@ impl RuntimeCore {
             {
                 return true;
             }
-            at = self.tree.nodes[i].parent;
+            at = self.tree.nodes[i].parent();
         }
         false
     }
@@ -496,8 +496,8 @@ impl RuntimeCore {
         while let Some(i) = at {
             if self.subtree_exiting(i) || !self.allowed(i) { break; }
             let n = &self.tree.nodes[i];
-            if n.handlers.gestures.as_deref().is_some_and(&has) { chain.push(n.path.clone()); }
-            at = n.parent;
+            if n.handlers.gestures.as_deref().is_some_and(&has) { chain.push(n.path.to_string()); }
+            at = n.parent();
         }
         chain
     }
@@ -569,7 +569,7 @@ impl RuntimeCore {
         for i in matched {
             let point = self.pointer_event(i, x, y).with_touch(touch);
             let path = self.tree.nodes[i].path.clone();
-            self.frame.queue.push_press(Action::AnyPress(path, button, point), activation);
+            self.frame.queue.push_press(Action::AnyPress(path.to_string(), button, point), activation);
         }
     }
 
@@ -607,7 +607,7 @@ impl RuntimeCore {
         if self.modal_blocking_point(x, y).is_some() { self.pointer.clear_press_clicks(); return; }
         let hit = self.top_hit_id_at(x, y).and_then(|id| self.tree.node_index.get(&id).copied());
         let middle = button == PointerButton::Middle;
-        let target = std::iter::successors(hit, |&i| self.tree.nodes[i].parent)
+        let target = std::iter::successors(hit, |&i| self.tree.nodes[i].parent())
             .take_while(|&i| !self.subtree_exiting(i) && self.allowed(i))
             .find_map(|i| {
                 let h = &self.tree.nodes[i].handlers;
@@ -631,8 +631,8 @@ impl RuntimeCore {
         let clicks = self.pointer.press_click(&path, button, now, (x, y), self.double_click_interval, false);
         let d = self.down_drag(i, x, y, clicks, false);
         let drag_handler = self.drags_with(i, button).then(|| self.tree.nodes[i].handlers.on_drag.clone()).flatten();
-        if drag_handler.is_some() { self.frame.queue.push_press(Action::Drag(path.clone(), d, button), activation); }
-        let mut held = capture::Held::new(path, d, button, (x, y), now, false, None).on_link(link).drag_handler(drag_handler).activation(activation).velocity(self.start_drag_velocity(false));
+        if drag_handler.is_some() { self.frame.queue.push_press(Action::Drag(path.to_string(), d, button), activation); }
+        let mut held = capture::Held::new(path.to_string(), d, button, (x, y), now, false, None).on_link(link).drag_handler(drag_handler).activation(activation).velocity(self.start_drag_velocity(false));
         held.click_slop = self.tree.nodes[i].handlers.click_slop;
         self.pointer.hold_press(held);
         if prev_pos.is_some_and(|p| p != (x, y)) {
@@ -654,7 +654,7 @@ impl RuntimeCore {
 
     /// The link of text `i` under (x, y) that a middle click opens: one its `on_link` hears.
     fn middle_link_at(&self, i: usize, x: f32, y: f32) -> Option<usize> {
-        self.tree.nodes[i].text.as_ref()?.cold.on_link.as_ref()?;
+        self.tree.nodes[i].text()?.cold.on_link.as_ref()?;
         self.link_at(i, x, y)
     }
 

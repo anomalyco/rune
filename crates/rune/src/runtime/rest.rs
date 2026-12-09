@@ -343,7 +343,7 @@ impl requests::ScrollTables {
 
 fn node_has_pixels(n: &Node) -> bool {
     n.vis.cold.get().is_some_and(|v| v.pixels.is_some() || v.image_menu.is_some())
-        || n.text.as_ref().is_some_and(|t| t.cold.pills.iter().any(crate::text::PillChip::has_image))
+        || n.text().is_some_and(|t| t.cold.pills.iter().any(crate::text::PillChip::has_image))
         || n.input.as_ref().is_some_and(|i| i.has_pixel_closures())
 }
 
@@ -382,8 +382,8 @@ impl RuntimeCore {
                     vis.pixels = None;
                     vis.image_menu = None;
                 }
-                if node.text.as_ref().is_some_and(|t| t.cold.pills.iter().any(crate::text::PillChip::has_image))
-                    && let Some(text) = node.text.as_mut()
+                if node.text().is_some_and(|t| t.cold.pills.iter().any(crate::text::PillChip::has_image))
+                    && let Some(text) = node.text_mut()
                     && let Some(cold) = text.cold.get_mut_if_some()
                 {
                     for pill in &mut cold.pills {

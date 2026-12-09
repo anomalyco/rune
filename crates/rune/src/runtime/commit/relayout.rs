@@ -272,11 +272,13 @@ impl Measurement<'_> {
         nodes.clear();
         nodes.reserve(len);
         for slot in self.nodes.iter_mut() {
-            if slot.input.is_some() || slot.is_secure() || slot.text.as_ref().is_some_and(|t| t.by_paragraph(false)) {
+            if slot.input.is_some() || slot.is_secure() || slot.text().is_some_and(|t| t.by_paragraph(false)) {
                 // The new nodes lay their text out again; the cache then holds the only reference.
                 // A by-paragraph field's goes with it, to re-break its paragraphs from.
-                let kept = slot.text_layout.take().filter(|l| matches!(l, TextLayout::Paragraphs(_)));
-                let mut copy = Node { text_layout: kept, epoch: crate::runtime::paint_keep::next_epoch(), ..slot.clone() };
+                let kept = slot.take_text_layout().filter(|l| matches!(l, TextLayout::Paragraphs(_)));
+                let mut copy = slot.clone();
+                copy.set_text_layout(kept);
+                copy.epoch = crate::runtime::paint_keep::next_epoch();
                 copy.clear_commit_marks();
                 copy.set_elided(None);
                 copy.set_virtual_mount(false);
@@ -305,19 +307,19 @@ impl Measurement<'_> {
                 taffy.set_style_and_mark_ancestors(
                     n.taffy,
                     orig.clone(),
-                    std::iter::successors(n.parent, |&p| nodes[p].parent).map(|p| nodes[p].taffy),
+                    std::iter::successors(n.parent(), |&p| nodes[p].parent()).map(|p| nodes[p].taffy),
                 );
             }
         }
         for i in 0..nodes.len() {
             if let Some(fit) = nodes[i].cold.get().and_then(|c| c.aspect_fit.as_deref()) {
-                let parent_row = nodes[i].parent.is_some_and(|p| {
+                let parent_row = nodes[i].parent().is_some_and(|p| {
                     matches!(taffy.style(nodes[p].taffy).flex_direction(), FlexDirection::Row | FlexDirection::RowReverse)
                 });
                 taffy.set_style_and_mark_ancestors(
                     nodes[i].taffy,
                     fit_room(&fit.1, parent_row),
-                    std::iter::successors(nodes[i].parent, |&p| nodes[p].parent).map(|p| nodes[p].taffy),
+                    std::iter::successors(nodes[i].parent(), |&p| nodes[p].parent()).map(|p| nodes[p].taffy),
                 );
             }
         }
@@ -325,16 +327,16 @@ impl Measurement<'_> {
         // an older font/fallback epoch must re-measure in the new fonts.
         let text_epoch = text.text_epoch();
         for n in nodes.iter().filter(|n| {
-            n.text.as_ref().is_some_and(|t| t.redacted || n.text_epoch != text_epoch)
+            n.text().is_some_and(|t| t.redacted || n.text_epoch() != text_epoch)
         }) {
             taffy.mark_dirty_and_ancestors(
                 n.taffy,
-                std::iter::successors(n.parent, |&p| nodes[p].parent).map(|p| nodes[p].taffy),
+                std::iter::successors(n.parent(), |&p| nodes[p].parent()).map(|p| nodes[p].taffy),
             );
         }
         let (layout, mut nodes, above_fit_styles) = self.solve(text, taffy, root, nodes, &reused);
         if self.measure_virtuals(&nodes, false, Some(tx)) || self.windows_move() {
-            memo_reuse::restore_moved_nodes(self.nodes, &mut nodes, &reused, &[]);
+            memo_reuse::restore_moved_nodes(self.nodes, &mut nodes, &reused);
             reused.clear();
             self.memo.reused_scratch = reused;
             nodes.clear();
@@ -362,7 +364,6 @@ impl Measurement<'_> {
             layout_reads: self.layout_reads,
             memo_flattened: None,
             memo_reused: reused,
-            taken_paths: Vec::new(),
             selection: Vec::new(),
             above_fit_styles,
             retained_rebuilt: 0,
@@ -375,7 +376,7 @@ impl Measurement<'_> {
     /// does, so rows above it that rewrap leave it in place.
     pub(super) fn anchor_virtuals(&mut self) {
         for v in self.virtuals.values_mut() {
-            let scroll = self.path_ids.get(&v.scroll_path).and_then(|id| self.scrolls.get(id));
+            let scroll = self.path_ids.get(v.scroll_path.as_str()).and_then(|id| self.scrolls.get(id));
             let sticky = || self.nodes.iter().find(|n| n.path == v.scroll_path).and_then(|n| n.scroll).is_some_and(|s| s.stick_bottom);
             let held = if v.horizontal { false } else { scroll.map_or_else(sticky, |s| s.pinned()) };
             let raw = if v.horizontal { scroll.map_or(0.0, |s| s.x.offset) } else { scroll.map_or(0.0, |s| s.offset) };
@@ -390,8 +391,8 @@ impl Measurement<'_> {
             return;
         }
         for (path, v) in self.virtuals.iter_mut() {
-            let Some(&list) = self.path_ids.get(path).and_then(|id| self.node_index.get(id)) else { continue };
-            for n in nodes.iter_mut().skip(list + 1).take_while(|n| n.parent >= Some(list)).filter(|n| n.parent == Some(list)) {
+            let Some(&list) = self.path_ids.get(path.as_str()).and_then(|id| self.node_index.get(id)) else { continue };
+            for n in nodes.iter_mut().skip(list + 1).take_while(|n| n.parent() >= Some(list)).filter(|n| n.parent() == Some(list)) {
                 let q = n.key.as_deref().and_then(|k| v.index_of(k)).is_some_and(|row| v.mounts_quietly(row, self.commits));
                 n.set_virtual_mount(q);
             }
@@ -402,7 +403,7 @@ impl Measurement<'_> {
     /// a viewport past the overscan; the view then mounts the window again.
     pub(super) fn windows_move(&self) -> bool {
         self.virtuals.values().any(|v| {
-            self.path_ids.get(&v.scroll_path).and_then(|id| self.scrolls.get(id)).is_some_and(|s| {
+            self.path_ids.get(v.scroll_path.as_str()).and_then(|id| self.scrolls.get(id)).is_some_and(|s| {
                 let (offset, pinned) = if v.horizontal { v.at(s.x.offset, false) } else { v.at(s.offset, s.pinned()) };
                 v.needs_window(offset, pinned) || v.spare(offset, pinned) > v.viewport
             })
@@ -419,10 +420,10 @@ impl Measurement<'_> {
         let mut text_epoch = text.text_epoch();
         for span in reused {
             for i in span.new_start..span.new_start + span.len {
-                if nodes[i].text.is_some() && nodes[i].text_epoch != text_epoch {
+                if nodes[i].text().is_some() && nodes[i].text_epoch() != text_epoch {
                     taffy.mark_dirty_and_ancestors(
                         nodes[i].taffy,
-                        std::iter::successors(nodes[i].parent, |&p| nodes[p].parent).map(|p| nodes[p].taffy),
+                        std::iter::successors(nodes[i].parent(), |&p| nodes[p].parent()).map(|p| nodes[p].taffy),
                     );
                 }
             }
@@ -443,10 +444,10 @@ impl Measurement<'_> {
                         break;
                     }
                     text_epoch = now_epoch;
-                    for n in nodes.iter().filter(|n| n.text.is_some()) {
+                    for n in nodes.iter().filter(|n| n.text().is_some()) {
                         taffy.mark_dirty_and_ancestors(
                             n.taffy,
-                            std::iter::successors(n.parent, |&p| nodes[p].parent).map(|p| nodes[p].taffy),
+                            std::iter::successors(n.parent(), |&p| nodes[p].parent()).map(|p| nodes[p].taffy),
                         );
                     }
                     trailing_sizes = inline::measure_trailing_children(&mut taffy, &nodes, text, scale);
@@ -473,7 +474,7 @@ impl Measurement<'_> {
                         taffy.set_style_and_mark_ancestors(
                             n.taffy,
                             style,
-                            std::iter::successors(n.parent, |&p| nodes[p].parent).map(|p| nodes[p].taffy),
+                            std::iter::successors(n.parent(), |&p| nodes[p].parent()).map(|p| nodes[p].taffy),
                         );
                         refit = true;
                     }
@@ -494,9 +495,9 @@ impl Measurement<'_> {
             }
             let mut span_idx = 0usize;
             for i in 0..nodes.len() {
-                let Some(spec) = nodes[i].text.as_deref() else { continue };
+                let Some(spec) = nodes[i].text_spec() else { continue };
                 let w = (taffy.box_layout(nodes[i].taffy).w - nodes[i].inset[0] - nodes[i].inset[2]).max(0.0);
-                let prev_text_epoch = nodes[i].text_epoch;
+                let prev_text_epoch = nodes[i].text_epoch();
                 let epoch_stale = prev_text_epoch != text.text_epoch();
                 let mut epoch_bumped = false;
                 if spec.cold.live.is_some() {
@@ -508,13 +509,13 @@ impl Measurement<'_> {
                         .filter(|s| i >= s.new_start && i < s.new_start + s.len)
                         .and_then(|s| self.nodes.get(s.old_start + (i - s.new_start)));
                     let width_sensitive = spec.wrap || spec.truncate || spec.max_lines > 0;
-                    let kept_valid = nodes[i].text_layout.is_some()
+                    let kept_valid = nodes[i].text_layout().is_some()
                         && !epoch_stale
                         && reused_old.is_some_and(|old| {
                             !width_sensitive || (old.local.w - old.inset[0] - old.inset[2]).max(0.0) == w
                         });
                     if kept_valid {
-                        if nodes[i].text.as_ref().is_some_and(|t| !t.cold.inline_boxes.is_empty()) {
+                        if nodes[i].text().is_some_and(|t| !t.cold.inline_boxes.is_empty()) {
                             inline::place_inline_children(&mut taffy, text, &mut nodes, i, scale);
                         }
                         continue;
@@ -522,7 +523,7 @@ impl Measurement<'_> {
                     if nodes[i].cold.get().is_some_and(|c| c.live_text_seen.is_some()) {
                         lay_out_text_inner(text, &mut nodes[i], w, scale, true);
                         nodes[i].epoch = crate::runtime::paint_keep::next_epoch();
-                        if nodes[i].text.as_ref().is_some_and(|t| !t.cold.inline_boxes.is_empty()) {
+                        if nodes[i].text().is_some_and(|t| !t.cold.inline_boxes.is_empty()) {
                             inline::place_inline_children(&mut taffy, text, &mut nodes, i, scale);
                         }
                         continue;
@@ -533,10 +534,10 @@ impl Measurement<'_> {
                     }
                 }
                 lay_out_text(text, &mut nodes[i], w, scale);
-                if !epoch_bumped && nodes[i].text_epoch != prev_text_epoch {
+                if !epoch_bumped && nodes[i].text_epoch() != prev_text_epoch {
                     nodes[i].epoch = crate::runtime::paint_keep::next_epoch();
                 }
-                if nodes[i].text.as_ref().is_some_and(|t| !t.cold.inline_boxes.is_empty() || t.cold.trailing_last_line.is_some() || !t.cold.line_widgets.is_empty()) {
+                if nodes[i].text().is_some_and(|t| !t.cold.inline_boxes.is_empty() || t.cold.trailing_last_line.is_some() || !t.cold.line_widgets.is_empty()) {
                     inline::place_inline_children(&mut taffy, text, &mut nodes, i, scale);
                 }
             }
@@ -554,25 +555,25 @@ impl Measurement<'_> {
                     taffy.set_style_and_mark_ancestors(
                         n.taffy,
                         orig,
-                        std::iter::successors(n.parent, |&p| nodes[p].parent).map(|p| nodes[p].taffy),
+                        std::iter::successors(n.parent(), |&p| nodes[p].parent()).map(|p| nodes[p].taffy),
                     );
                 }
             }
             for i in 0..nodes.len() {
                 if let Some(fit) = nodes[i].cold.get().and_then(|c| c.aspect_fit.as_deref()) {
-                    let parent_row = nodes[i].parent.is_some_and(|p| {
+                    let parent_row = nodes[i].parent().is_some_and(|p| {
                         matches!(taffy.style(nodes[p].taffy).flex_direction(), FlexDirection::Row | FlexDirection::RowReverse)
                     });
                     taffy.set_style_and_mark_ancestors(
                         nodes[i].taffy,
                         fit_room(&fit.1, parent_row),
-                        std::iter::successors(nodes[i].parent, |&p| nodes[p].parent).map(|p| nodes[p].taffy),
+                        std::iter::successors(nodes[i].parent(), |&p| nodes[p].parent()).map(|p| nodes[p].taffy),
                     );
                 }
-                if nodes[i].text.is_some() {
+                if nodes[i].text().is_some() {
                     taffy.mark_dirty_and_ancestors(
                         nodes[i].taffy,
-                        std::iter::successors(nodes[i].parent, |&p| nodes[p].parent).map(|p| nodes[p].taffy),
+                        std::iter::successors(nodes[i].parent(), |&p| nodes[p].parent()).map(|p| nodes[p].taffy),
                     );
                 }
             }
@@ -606,7 +607,7 @@ fn build_relayout_spans(
     old_nodes: &[Node],
     nodes: &[Node],
     virtuals: &HashMap<String, crate::el::virtual_list::VirtualList>,
-    path_ids: &HashMap<String, NodeId>,
+    path_ids: &HashMap<types::NodePath, NodeId>,
     node_index: &NodeIndex,
     split: &mut Vec<bool>,
     out: &mut Vec<memo_reuse::ReusedSpan>,
@@ -621,11 +622,11 @@ fn build_relayout_spans(
                 break;
             }
             split[p] = true;
-            cur = nodes[p].parent;
+            cur = nodes[p].parent();
         }
     };
     for path in virtuals.keys() {
-        if let Some(&list) = path_ids.get(path).and_then(|id| node_index.get(id))
+        if let Some(&list) = path_ids.get(path.as_str()).and_then(|id| node_index.get(id))
             && list < len
         {
             mark_up(Some(list), split);
@@ -636,8 +637,8 @@ fn build_relayout_spans(
             mark_up(Some(i), split);
             continue;
         }
-        let has_children = nodes.get(i + 1).is_some_and(|c| c.parent == Some(i));
-        let shallow = i == 0 || nodes[i].parent.is_some_and(|p| p == 0 || nodes[p].parent == Some(0));
+        let has_children = nodes.get(i + 1).is_some_and(|c| c.parent() == Some(i));
+        let shallow = i == 0 || nodes[i].parent().is_some_and(|p| p == 0 || nodes[p].parent() == Some(0));
         if has_children && shallow {
             split[i] = true;
         }
@@ -652,7 +653,7 @@ fn build_relayout_spans(
             1
         } else {
             let mut sub_end = i + 1;
-            while sub_end < len && nodes[sub_end].parent.is_some_and(|p| p >= i) {
+            while sub_end < len && nodes[sub_end].parent().is_some_and(|p| p >= i) {
                 sub_end += 1;
             }
             sub_end - i
@@ -688,19 +689,19 @@ pub(in crate::runtime) fn lay_out_text(text: &mut TextSystem, n: &mut Node, w: f
 
 fn lay_out_text_inner(text: &mut TextSystem, n: &mut Node, w: f32, scale: f32, live: bool) {
     n.clear_tabular_layout();
-    let Some(spec) = &n.text else { return };
+    let Some(spec) = &n.text() else { return };
     if spec.positioned().is_some() {
-        n.text_layout = None;
+        n.set_text_layout(None);
         n.set_elided(None);
-        n.text_epoch = text.text_epoch();
+        n.set_text_epoch(text.text_epoch());
         return;
     }
     // A cell of a run draws from the run's layout (and keeps it cached) instead of its own.
     let run = spec.cold.advance_in.as_ref().map(|(run, at)| (text.run_layout(run, spec.style, scale), *at));
     if let Some((r, _)) = run.filter(|(r, at)| r.x(*at).is_some()) {
-        n.text_layout = Some(TextLayout::Single(r.layout.clone()));
+        n.set_text_layout(Some(TextLayout::Single(r.layout.clone())));
         n.cold_mut().run_layout = Some(r);
-        n.text_epoch = text.text_epoch();
+        n.set_text_epoch(text.text_epoch());
         return;
     }
     let is_input = n.input.is_some();
@@ -723,9 +724,9 @@ fn lay_out_text_inner(text: &mut TextSystem, n: &mut Node, w: f32, scale: f32, l
             Some(w * scale),
             col_h,
         ));
-        n.text_layout = Some(TextLayout::Columns(col_layout));
+        n.set_text_layout(Some(TextLayout::Columns(col_layout)));
         n.set_elided(elided);
-        n.text_epoch = text.text_epoch();
+        n.set_text_epoch(text.text_epoch());
         return;
     }
     if !live && text.has_measurer() {
@@ -733,9 +734,9 @@ fn lay_out_text_inner(text: &mut TextSystem, n: &mut Node, w: f32, scale: f32, l
         let tw = if spec.wrap { crate::text::TextWidth::AtMost(w.max(0.0)) } else { crate::text::TextWidth::MaxContent };
         let pw = super::text_layout::plain_wrap(spec);
         if let Some(custom) = text.try_layout_custom(&input, tw, pw, line_alignment(spec), spec.exact_lines, scale) {
-            n.text_layout = Some(custom);
+            n.set_text_layout(Some(custom));
             n.set_elided(None);
-            n.text_epoch = text.text_epoch();
+            n.set_text_epoch(text.text_epoch());
             return;
         }
     }
@@ -744,25 +745,25 @@ fn lay_out_text_inner(text: &mut TextSystem, n: &mut Node, w: f32, scale: f32, l
     let mut layout = if live {
         text.layout_live_spec(&spec.as_text_input(scale, false), scale, wrap, line_alignment(spec))
     } else {
-        match text.layout_text(&spec.as_text_input_with(n.input.as_deref(), scale), is_input, scale, wrap, line_alignment(spec), n.text_layout.as_ref()) {
+        match text.layout_text(&spec.as_text_input_with(n.input.as_deref(), scale), is_input, scale, wrap, line_alignment(spec), n.text_layout()) {
             TextLayout::Single(l) => l,
             TextLayout::Columns(c) => {
-                n.text_layout = Some(TextLayout::Columns(c));
+                n.set_text_layout(Some(TextLayout::Columns(c)));
                 n.set_elided(None);
-                n.text_epoch = text.text_epoch();
+                n.set_text_epoch(text.text_epoch());
                 return;
             }
             TextLayout::Custom(c) => {
-                n.text_layout = Some(TextLayout::Custom(c));
+                n.set_text_layout(Some(TextLayout::Custom(c)));
                 n.set_elided(None);
-                n.text_epoch = text.text_epoch();
+                n.set_text_epoch(text.text_epoch());
                 return;
             }
             TextLayout::Paragraphs(mut p) => {
                 text.prepare_highlights(&mut p, &spec.cold.highlights);
-                n.text_layout = Some(TextLayout::Paragraphs(p));
+                n.set_text_layout(Some(TextLayout::Paragraphs(p)));
                 n.set_elided(None);
-                n.text_epoch = text.text_epoch();
+                n.set_text_epoch(text.text_epoch());
                 return;
             }
         }
@@ -777,7 +778,7 @@ fn lay_out_text_inner(text: &mut TextSystem, n: &mut Node, w: f32, scale: f32, l
     } else if let Some((cut, e)) = clamped(text, spec, content, scale, w * scale, &layout) {
         (layout, elided) = (cut, Some(e));
     }
-    n.text_layout = Some(TextLayout::Single(layout));
+    n.set_text_layout(Some(TextLayout::Single(layout)));
     n.set_elided(elided);
-    n.text_epoch = text.text_epoch();
+    n.set_text_epoch(text.text_epoch());
 }

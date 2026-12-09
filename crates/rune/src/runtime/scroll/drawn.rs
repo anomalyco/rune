@@ -736,17 +736,17 @@ impl RuntimeCore {
         if self.tree.nodes[container].growth.is_none() {
             loop {
                 let mut kids = (container + 1..self.tree.nodes.len())
-                    .take_while(|&j| self.tree.nodes[j].parent >= Some(container))
+                    .take_while(|&j| self.tree.nodes[j].parent() >= Some(container))
                     .filter(|&j| {
-                        self.tree.nodes[j].parent == Some(container)
+                        self.tree.nodes[j].parent() == Some(container)
                             && !self.is_exiting(self.tree.nodes[j].id)
                             && self.scene.contains(self.tree.nodes[j].id)
                     });
                 let (Some(first), None) = (kids.next(), kids.next()) else { break };
                 let has_child = (first + 1..self.tree.nodes.len())
-                    .take_while(|&j| self.tree.nodes[j].parent >= Some(first))
+                    .take_while(|&j| self.tree.nodes[j].parent() >= Some(first))
                     .any(|j| {
-                        self.tree.nodes[j].parent == Some(first)
+                        self.tree.nodes[j].parent() == Some(first)
                             && !self.is_exiting(self.tree.nodes[j].id)
                             && self.scene.contains(self.tree.nodes[j].id)
                     });
@@ -767,10 +767,10 @@ impl RuntimeCore {
         while cur != i {
             let cn = &self.tree.nodes[cur];
             base_y64 += f64::from(cn.local.y);
-            if cn.virtual_list() && let Some(v) = self.commit.virtuals.get(&cn.path) {
+            if cn.virtual_list() && let Some(v) = self.commit.virtuals.get(cn.path.as_str()) {
                 base_y64 += v.layout_origin;
             }
-            let Some(p) = cn.parent else { break };
+            let Some(p) = cn.parent() else { break };
             cur = p;
         }
         let use_local = cur == i;
@@ -790,9 +790,9 @@ impl RuntimeCore {
             RowSample { edges: TailEdges { id: n.id, top: row_top, bottom: row_bottom }, settled, h_settled, row_dy }
         };
         let kids = (container + 1..self.tree.nodes.len())
-            .take_while(|&j| self.tree.nodes[j].parent >= Some(container))
+            .take_while(|&j| self.tree.nodes[j].parent() >= Some(container))
             .filter(|&j| {
-                self.tree.nodes[j].parent == Some(container)
+                self.tree.nodes[j].parent() == Some(container)
                     && !self.is_exiting(self.tree.nodes[j].id)
                     && self.scene.contains(self.tree.nodes[j].id)
             });

@@ -608,7 +608,7 @@ fn own_frame_caption_buttons_follow_resolved_color_scheme_and_override() {
             .tree
             .nodes
             .iter()
-            .find(|n| n.parent == Some(parent))
+            .find(|n| n.parent() == Some(parent))
             .unwrap_or_else(|| panic!("missing symbol child under {key}"));
         let shape = child
             .vis

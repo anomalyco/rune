@@ -4,7 +4,7 @@ use crate::el::{GrowthSpec, ScrollSpec, col, el};
 fn fold_span(nodes: &[Node], key: &str) -> (usize, usize) {
     let j = nodes.iter().position(|n| n.key.as_deref() == Some(key)).expect("fold row");
     let mut end = j + 1;
-    while end < nodes.len() && nodes[end].parent.is_some_and(|p| p >= j) {
+    while end < nodes.len() && nodes[end].parent().is_some_and(|p| p >= j) {
         end += 1;
     }
     (j, end)

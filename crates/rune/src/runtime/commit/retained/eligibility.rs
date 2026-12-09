@@ -149,14 +149,14 @@ pub(super) fn move_slice_preserving_inputs(
         old_to_new[old_idx] = new_idx as u32;
         let slot = &mut old_nodes[old_idx];
         taffy.reuse_slot(slot.taffy, new_idx as u32);
-        let old_parent = slot.parent;
+        let old_parent = slot.parent();
         let n = if slot.input.is_some() {
             has_input = true;
             let keep_paragraphs =
-                matches!(slot.text_layout, Some(crate::text::TextLayout::Paragraphs(_)));
+                matches!(slot.text_layout(), Some(crate::text::TextLayout::Paragraphs(_)));
             let mut copy = slot.clone();
             if !keep_paragraphs {
-                copy.text_layout = None;
+                copy.set_text_layout(None);
             }
             copy.set_elided(None);
             copy.clear_tabular_layout();
@@ -165,7 +165,7 @@ pub(super) fn move_slice_preserving_inputs(
             copy.set_scale_track(false);
             copy.set_group_fade(false);
             copy.set_virtual_mount(false);
-            copy.parent = old_parent.map(|p| old_to_new[p] as usize);
+            copy.set_parent(old_parent.map(|p| old_to_new[p] as usize));
             copy.target = [0.0; 4];
             copy.local = MRect::ZERO;
             copy.inset = [0.0; 4];
@@ -176,7 +176,7 @@ pub(super) fn move_slice_preserving_inputs(
             moved.set_scale_track(false);
             moved.set_group_fade(false);
             moved.set_virtual_mount(false);
-            moved.parent = old_parent.map(|p| old_to_new[p] as usize);
+            moved.set_parent(old_parent.map(|p| old_to_new[p] as usize));
             moved.target = [0.0; 4];
             moved.local = MRect::ZERO;
             moved.inset = [0.0; 4];

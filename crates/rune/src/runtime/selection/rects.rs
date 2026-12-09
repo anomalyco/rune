@@ -143,7 +143,7 @@ impl RuntimeCore {
     /// runs: reusing a `memo` moves its nodes out of the last commit's, leaving placeholders
     /// the selection can't be found in.
     pub(crate) fn selection_by_path(&self) -> Vec<SelectedRange> {
-        self.selection_ranges().into_iter().map(|(i, a, b)| (self.tree.nodes[i].path.clone(), a, b)).collect()
+        self.selection_ranges().into_iter().map(|(i, a, b)| (self.tree.nodes[i].path.to_string(), a, b)).collect()
     }
 
     /// The line boxes of `ranges` laid out in a measure's `nodes`, found there by path.
@@ -158,7 +158,7 @@ impl RuntimeCore {
     /// Pushes the line boxes of bytes `a..b` of node `j`'s text onto `out`.
     fn text_boxes(&self, nodes: &[Node], j: usize, a: usize, b: usize, out: &mut Vec<[f32; 4]>) {
         let n = &nodes[j];
-        let Some(spec) = n.text.as_ref() else { return };
+        let Some(spec) = n.text() else { return };
         if let Some(pt) = spec.positioned() {
             let len = pt.len();
             let (a, b) = (a.min(len), b.min(len));
@@ -168,7 +168,7 @@ impl RuntimeCore {
             pt.for_each_range_box(a, b, |r| out.push(tf.rect_xywh(r)));
             return;
         }
-        let Some(laid) = &n.text_layout else { return };
+        let Some(laid) = &n.text_layout() else { return };
         let flow = laid.view();
         let len = spec.display_str(n.input.as_deref()).len();
         let (a, b) = (a.min(len), b.min(len));
@@ -192,14 +192,14 @@ impl RuntimeCore {
         })?;
         let boxes = self.field_selection_boxes_of(nodes, i);
         if boxes.is_empty() { return None; }
-        Some((Rc::from(nodes[i].path.as_str()), boxes.into()))
+        Some((nodes[i].path.to_rc(), boxes.into()))
     }
 
     /// Selection line boxes of focused non-secure text field `i` in `nodes`.
     fn field_selection_boxes_of(&self, nodes: &[Node], i: usize) -> Vec<[f32; 4]> {
         let n = &nodes[i];
         if n.is_secure() { return Vec::new(); }
-        let (Some(inp), Some(spec), Some(laid)) = (n.input.as_ref(), n.text.as_ref(), n.text_layout.as_ref()) else {
+        let (Some(inp), Some(spec), Some(laid)) = (n.input.as_ref(), n.text(), n.text_layout()) else {
             return Vec::new();
         };
         if !inp.edit.focused || inp.edit.preedit().is_some() { return Vec::new(); }

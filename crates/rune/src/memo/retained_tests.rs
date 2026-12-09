@@ -864,7 +864,7 @@ fn provided_scope_explicit_debug_verify_and_hot_struct_sizes() {
     assert_eq!(std::mem::size_of::<El>(), 192);
     assert!(std::mem::size_of::<Tx>() <= 400);
     #[cfg(target_pointer_width = "64")]
-    assert_eq!(std::mem::size_of::<crate::runtime::Node>(), 256);
+    assert_eq!(std::mem::size_of::<crate::runtime::Node>(), 192);
 
     let root_views = Arc::new(AtomicUsize::new(0));
     let region_builds = Arc::new(AtomicUsize::new(0));

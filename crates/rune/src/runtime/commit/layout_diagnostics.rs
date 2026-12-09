@@ -44,9 +44,9 @@ pub(in crate::runtime) fn collapsed_scrolls(taffy: &LayoutEngine, nodes: &[Node]
             );
         }
         if n.scroll.is_none() { continue; }
-        let direct = || (i + 1..nodes.len()).take_while(|&j| nodes[j].parent >= Some(i)).filter(|&j| nodes[j].parent == Some(i));
+        let direct = || (i + 1..nodes.len()).take_while(|&j| nodes[j].parent() >= Some(i)).filter(|&j| nodes[j].parent() == Some(i));
         if n.growth.is_some() {
-            let site = n.scroll_source.map_or_else(|| n.path.clone(), |s| s.to_string());
+            let site = n.scroll_source.map_or_else(|| n.path.to_string(), |s| s.to_string());
             if mark_warned(format!("growth:{site}")) {
                 eprintln!(
                     "rune: scroll viewport {:?} (.scroll at {site}) also sets .growth(..); \
@@ -60,7 +60,7 @@ pub(in crate::runtime) fn collapsed_scrolls(taffy: &LayoutEngine, nodes: &[Node]
         if let Some(g) = kids.find(|&j| nodes[j].growth.is_some())
             && kids.next().is_some()
         {
-            let site = n.scroll_source.map_or_else(|| n.path.clone(), |s| s.to_string());
+            let site = n.scroll_source.map_or_else(|| n.path.to_string(), |s| s.to_string());
             if mark_warned(format!("growth-sibling:{site}")) {
                 eprintln!(
                     "rune: growth stack {:?} inside scroll viewport {:?} (.scroll at {site}) \
@@ -77,11 +77,11 @@ pub(in crate::runtime) fn collapsed_scrolls(taffy: &LayoutEngine, nodes: &[Node]
         let mut collapsed = false;
         while let Some(j) = up {
             if grown(j) && height(j) < 0.5 { collapsed = true; break; }
-            up = nodes[j].parent;
+            up = nodes[j].parent();
         }
         if !collapsed { continue; }
-        let site = n.scroll_source.map_or_else(|| n.path.clone(), |s| s.to_string());
-        if !mark_warned(site.clone()) { continue; }
+        let site = n.scroll_source.map_or_else(|| n.path.to_string(), |s| s.to_string());
+        if !mark_warned(site.to_string()) { continue; }
         eprintln!(
             "rune: scroll viewport {:?} (.scroll at {site}) is 0 pt tall inside a .grow() container \
              while its content is {content} pt. .grow() sets flex-basis 0, so it only fills space a \

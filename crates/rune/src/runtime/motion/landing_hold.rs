@@ -59,7 +59,7 @@ impl tracks::MotionState {
             let present: Vec<usize> = (i + 1..end)
                 .filter(|&c| {
                     let cid = nodes[c].id;
-                    nodes[c].parent == Some(i)
+                    nodes[c].parent() == Some(i)
                         && !nodes[c].has_live_rect()
                         && scene.contains(cid)
                         && !matches!(scene.phase(cid), Some(PresencePhase::Exiting { .. }))
@@ -87,5 +87,5 @@ impl tracks::MotionState {
 
 /// One past the last node of `i`'s subtree.
 fn subtree_end(nodes: &[Node], i: usize) -> usize {
-    (i + 1..nodes.len()).find(|&j| nodes[j].parent < Some(i)).unwrap_or(nodes.len())
+    (i + 1..nodes.len()).find(|&j| nodes[j].parent() < Some(i)).unwrap_or(nodes.len())
 }

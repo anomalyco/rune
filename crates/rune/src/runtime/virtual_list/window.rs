@@ -23,12 +23,12 @@ impl types::TreeState {
             } else {
                 (drawn[view][1], drawn[view][1] + drawn[view][3])
             };
-            let rows = (list + 1..nodes.len()).take_while(|&j| nodes[j].parent >= Some(list)).filter(|&j| nodes[j].parent == Some(list));
+            let rows = (list + 1..nodes.len()).take_while(|&j| nodes[j].parent() >= Some(list)).filter(|&j| nodes[j].parent() == Some(list));
             for j in rows.filter(|&j| {
                 let (pos, ext) = if v.horizontal { (drawn[j][0], drawn[j][2]) } else { (drawn[j][1], drawn[j][3]) };
                 ext > 0.0 && pos < end && pos + ext > start
             }) {
-                v.drawn.extend(nodes[j].key.clone());
+                v.drawn.extend(nodes[j].key.as_deref().map(str::to_owned));
             }
         }
     }
@@ -87,12 +87,12 @@ impl RuntimeCore {
         for &i in &lists.on_visible_rows {
             if self.subtree_exiting(i) { continue; }
             let path = &self.tree.nodes[i].path;
-            let Some(v) = self.commit.virtuals.get_mut(path) else { continue };
+            let Some(v) = self.commit.virtuals.get_mut(path.as_str()) else { continue };
             let (offset, pinned) = self.tree.virtual_window_offset(&self.scroll.scrolls, v);
             let range = v.visible_range(offset, pinned);
             if v.reported_visible.as_ref() != Some(&range) {
                 v.reported_visible = Some(range.clone());
-                let p = path.clone();
+                let p = path.to_string();
                 self.frame.queue.retain(|a| !matches!(a, Action::VisibleRows(q, _) if *q == p));
                 if !quiet {
                     reports.push((p, range));

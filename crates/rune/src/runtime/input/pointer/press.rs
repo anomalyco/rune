@@ -71,7 +71,7 @@ impl RuntimeCore {
         // like a press on plain content (focusing a qualifying ancestor or blurring).
         if n.focus.below && !on_link {
             match self.scroll_region_below(ti, x, y) {
-                Some(r) => self.frame.queue.push(Action::FocusControl(self.tree.nodes[r].path.clone())),
+                Some(r) => self.frame.queue.push(Action::FocusControl(self.tree.nodes[r].path.to_string())),
                 None if self.kbd.focus.path().is_some() => self.frame.queue.push(Action::Blur),
                 None => {}
             }
@@ -80,24 +80,24 @@ impl RuntimeCore {
         let takes_focus = self.allows_press_focus(n)
             && ((n.focus.enabled && !n.focus.preserve_on_press.focus) || (self.takes_focus(n) && !preserve_focus))
             && !focus::ancestor_disabled(&self.tree.nodes, ti);
-        let keyed = (!takes_focus && !self.is_selectable(ti) && !preserve_focus).then(|| std::iter::successors(n.parent, |&p| self.tree.nodes[p].parent)
+        let keyed = (!takes_focus && !self.is_selectable(ti) && !preserve_focus).then(|| std::iter::successors(n.parent(), |&p| self.tree.nodes[p].parent())
             .take_while(|&p| self.allowed(p))
             .find(|&p| (self.tree.nodes[p].focus.key.is_some() || self.focuses_on_click(p)) && self.can_focus(p) && self.allows_press_focus(&self.tree.nodes[p]))).flatten();
-        let in_textbox = std::iter::successors(n.parent, |&p| self.tree.nodes[p].parent).any(|p| self.textbox_input(p).is_some());
+        let in_textbox = std::iter::successors(n.parent(), |&p| self.tree.nodes[p].parent()).any(|p| self.textbox_input(p).is_some());
         let below = n.focus.below;
         let caret_host = (!below && !on_link && !keeps && !preserve_focus)
             .then(|| self.selectable_at(x, y).and_then(|s| self.caret_browsing_host_of(s)))
             .flatten()
             .filter(|&h| self.can_focus(h) && self.allows_press_focus(&self.tree.nodes[h]));
         if !below && !on_link && !keeps && takes_focus && !self.is_selectable(ti) {
-            self.frame.queue.push(Action::FocusControl(n.path.clone()));
+            self.frame.queue.push(Action::FocusControl(n.path.to_string()));
         } else if let Some(host) = caret_host {
-            self.frame.queue.push(Action::FocusControl(self.tree.nodes[host].path.clone()));
+            self.frame.queue.push(Action::FocusControl(self.tree.nodes[host].path.to_string()));
         } else if !below && !on_link && !keeps && let Some(p) = keyed {
-            self.frame.queue.push(Action::FocusControl(self.tree.nodes[p].path.clone()));
+            self.frame.queue.push(Action::FocusControl(self.tree.nodes[p].path.to_string()));
         } else if !below && !on_link && !in_textbox && !preserve_focus {
             // Tab goes on from here, as from a browser's click on plain content.
-            if self.commit.defaults.web_focus { self.kbd.focus.step(focus_machine::FocusEvent::StartAt(n.path.clone())); }
+            if self.commit.defaults.web_focus { self.kbd.focus.step(focus_machine::FocusEvent::StartAt(n.path.to_string())); }
             if self.kbd.focus.path().is_some() { self.frame.queue.push(Action::Blur); }
         }
     }
@@ -188,7 +188,7 @@ impl RuntimeCore {
             self.pointer.clear_press_clicks();
             self.host.titlebar.other_press();
             if self.tree.nodes[i].handlers.modal.as_ref().is_some_and(|m| m.outside && m.dismiss.is_some()) {
-                self.frame.queue.push_press(Action::Dismiss(self.tree.nodes[i].path.clone()), activation);
+                self.frame.queue.push_press(Action::Dismiss(self.tree.nodes[i].path.to_string()), activation);
             }
             return false;
         }
@@ -266,15 +266,15 @@ impl RuntimeCore {
         let app_drag_threshold = n.handlers.app_drag.as_ref().is_some_and(|s| s.payload.is_some()).then_some(threshold);
         let drag_handler = (drag_out.is_none() && app_drag_threshold.is_none()).then(|| n.handlers.on_drag.clone()).flatten();
         if drag_handler.is_some() {
-            self.frame.queue.push_press(Action::Drag(path.clone(), d, crate::PointerButton::Primary), activation);
+            self.frame.queue.push_press(Action::Drag(path.to_string(), d, crate::PointerButton::Primary), activation);
         }
         let on_down = !touch && n.handlers.press_on_down && n.handlers.on_press.is_some();
         if on_down {
             let point = self.pointer_event(ti, x, y).with_touch(false);
-            self.frame.queue.push_press(Action::Press(path.clone(), crate::PointerButton::Primary, false, Some(point)), activation);
+            self.frame.queue.push_press(Action::Press(path.to_string(), crate::PointerButton::Primary, false, Some(point)), activation);
         }
         let click_slop = n.handlers.click_slop.filter(|_| !touch);
-        let mut held = capture::Held::new(path.clone(), d, crate::PointerButton::Primary, (x, y), now, second, drag_out).on_link(link).pressed_on_down(on_down).drag_handler(drag_handler).activation(activation).velocity(self.start_drag_velocity(touch));
+        let mut held = capture::Held::new(path.to_string(), d, crate::PointerButton::Primary, (x, y), now, second, drag_out).on_link(link).pressed_on_down(on_down).drag_handler(drag_handler).activation(activation).velocity(self.start_drag_velocity(touch));
         held.click_slop = click_slop;
         held.touch = touch;
         self.pointer.hold_press(held);
@@ -282,7 +282,7 @@ impl RuntimeCore {
             self.refresh_hover(x, y);
         }
         if let Some(threshold) = app_drag_threshold {
-            self.arm_app_drag(path, (x, y), threshold);
+            self.arm_app_drag(path.to_string(), (x, y), threshold);
         }
         if !touch {
             self.arm_mouse_long_press((x, y), now, activation);

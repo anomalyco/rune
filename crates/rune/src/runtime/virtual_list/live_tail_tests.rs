@@ -85,7 +85,7 @@ fn record(case: Case) -> Recording {
         }
         if case == Case::InstantChild {
             let label = run.rt.tree.nodes.iter().position(|n| n.key.as_deref() == Some("label")).unwrap();
-            let group = run.rt.tree.nodes[label].parent.unwrap();
+            let group = run.rt.tree.nodes[label].parent().unwrap();
             assert!((run.rt.paint.drawn[label][1] - run.rt.paint.drawn[group][1] - 12.0).abs() < 0.01, "explicitly instant contents must land within the moving row");
         }
     } else if let Some(row) = row {
@@ -391,7 +391,7 @@ fn live_tail_motion_gate_resizing_in_place_carries_child_exits() {
     let badge = run.rt.tree.nodes.iter().find(|n| n.named("badge")).unwrap().id;
     let pending = run.rt.tree.nodes.iter().find(|n| n.named("pending")).unwrap().id;
     let order = |rt: &Runtime<bool>| rt.tree.nodes.iter()
-        .filter(|n| n.parent.is_some_and(|p| rt.tree.nodes[p].named("rows")))
+        .filter(|n| n.parent().is_some_and(|p| rt.tree.nodes[p].named("rows")))
         .map(|n| n.key.clone()).collect::<Vec<_>>();
     let before = order(&run.rt);
     while run.rt.state { assert!(run.rt.t < 0.6, "shrink did not poll"); run.step(); }

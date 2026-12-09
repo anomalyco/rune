@@ -119,7 +119,7 @@ fn focus_no_commit<S: 'static>(rt: &mut Runtime<S>, key: &str, keyboard: bool) {
         .path
         .clone();
     let (core, mut app) = rt.split_mut();
-    core.set_focus(&mut app, Some(path), keyboard);
+    core.set_focus(&mut app, Some(path.to_string()), keyboard);
 }
 
 fn make_card(card_idx: usize, body: &str) -> El {
