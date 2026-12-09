@@ -35,6 +35,8 @@ pub(super) trait HeadlessApp {
     fn settle_ready_timeout(&self) -> Option<std::time::Duration>;
     fn is_settle_ready(&mut self) -> bool;
     fn has_compositor(&self) -> bool;
+    #[cfg(not(target_arch = "wasm32"))]
+    fn compositor_animating(&self) -> bool { false }
     fn compositor_features(&self) -> wgpu::Features;
     fn render_compositor(&mut self, args: HeadlessRenderArgs<'_>) -> bool;
     fn release_compositor_gpu(&mut self) {}
@@ -110,6 +112,18 @@ impl dyn HeadlessApp + '_ {
     }
     pub(super) fn cancel_user_presence(&mut self) {
         self.driver(|rt, app| rt.cancel_user_presence(app));
+    }
+    pub(super) fn cancel_frame_captures(&mut self, error: crate::CaptureError) {
+        self.driver(|rt, app| rt.cancel_frame_captures(app, error));
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(super) fn clock_advance(
+        &mut self,
+        clock: &mut crate::frame::clock::FrameClock,
+        at: crate::time::Instant,
+        compositing: bool,
+    ) -> (bool, f64) {
+        self.driver(|rt, app| clock.advance_core(rt, app, at, compositing))
     }
 }
 
@@ -241,6 +255,11 @@ impl<S: 'static> HeadlessApp for TypedHeadlessApp<S> {
         }
     }
     fn has_compositor(&self) -> bool { self.comp.is_some() }
+    #[cfg(not(target_arch = "wasm32"))]
+    fn compositor_animating(&self) -> bool {
+        self.comp.as_ref().is_some_and(|c| c.animating())
+            || self.rt.core().frame.compositor_redraw_requested()
+    }
     fn compositor_features(&self) -> wgpu::Features {
         self.comp.as_ref().map_or(wgpu::Features::empty(), |c| c.features())
     }

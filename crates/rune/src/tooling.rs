@@ -650,7 +650,7 @@ fn headless_window(windows: Vec<crate::AnyWindowSpec>, displays: &[crate::Displa
         return run_headless_windows(windows, args, scale);
     };
     if windows.len() > 1
-        && windows.iter().any(|w| w.is_shared() || w.is_overlay())
+        && (windows.iter().any(|w| w.is_shared() || w.is_overlay()) || args.inspect_socket.is_some())
         && args.html.is_none()
         && !args.list_scenes
         && args.list_stories.is_none()

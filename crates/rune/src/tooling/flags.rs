@@ -202,7 +202,7 @@ define_flags! {
         name: "--inspect-socket",
         value: FlagValue::Required("PATH"),
         experimental: true,
-        description: "listen on a local JSON-RPC 2.0 socket to inspect and drive a real window (Unix)",
+        description: "listen on a local JSON-RPC 2.0 socket to inspect and drive a window (or headless with --realtime)",
     },
     ListScenes => {
         name: "--list-scenes",

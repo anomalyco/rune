@@ -32,16 +32,11 @@ const PASSES: usize = 8;
 pub(crate) struct OpenedGuard;
 
 impl OpenedGuard {
-    pub(crate) fn new() -> Self {
-        let _ = crate::windows::take_opened();
-        Self
-    }
+    pub(crate) fn new() -> Self { let _ = crate::windows::take_opened(); Self }
 }
 
 impl Drop for OpenedGuard {
-    fn drop(&mut self) {
-        let _ = crate::windows::take_opened();
-    }
+    fn drop(&mut self) { let _ = crate::windows::take_opened(); }
 }
 
 /// What one window asked of the pool while draining its requests.
@@ -88,6 +83,7 @@ pub(crate) struct HostedWindow {
     pub(super) last_down: (f32, f32),
     pub(super) drag_target: Option<(f32, f32)>,
     pub(super) quit_hook_ran: bool,
+    #[cfg(not(target_arch = "wasm32"))] pub(super) inspect: super::inspect::WindowInspectState,
 }
 
 fn inherited_headless_args(args: &Args, selected: bool, apply_scene: bool) -> Args {
@@ -159,7 +155,7 @@ impl HostedWindow {
         let (on_close_request, on_quit_request, on_close, on_quit, on_quit_cleanup, keep_visible_during_quit_cleanup, on_reopen, on_power, on_clipboard_change, on_open_url, on_open_files) = (
             app.on_close_request, app.on_quit_request, app.on_close, app.on_quit, app.on_quit_cleanup, app.keep_visible_during_quit_cleanup, app.on_reopen, app.on_power, app.on_clipboard_change, app.on_open_url, app.on_open_files,
         );
-        let on_ready = app.on_ready.take().filter(|_| args.realtime);
+        let on_ready = app.on_ready.take().filter(|_| args.realtime || args.headless_inspect_socket());
         let on_frame_encoded = app.on_frame_encoded.take();
         let observability = crate::frame::stage::HostObservability::new(app.observability.take(), Some(&key));
         let on_services = std::mem::take(&mut app.on_services);
@@ -263,6 +259,7 @@ impl HostedWindow {
             last_down: (0.0, 0.0),
             drag_target: None,
             quit_hook_ran: false,
+            #[cfg(not(target_arch = "wasm32"))] inspect: Default::default(),
         })
     }
 
@@ -320,6 +317,7 @@ impl HostedWindow {
             self.app.cancel_file_dialogs();
             self.app.cancel_shares();
             self.app.cancel_user_presence();
+            self.app.cancel_frame_captures(crate::CaptureError::WindowClosed);
             self.app.drop_compositor();
             self.life.finish();
         }
@@ -343,7 +341,7 @@ impl HostedWindow {
         }
     }
 
-    fn apply_place(&mut self, desktop: &VirtualDesktop, request: &crate::windows::PlaceRequest, t: f64) {
+    pub(super) fn apply_place(&mut self, desktop: &VirtualDesktop, request: &crate::windows::PlaceRequest, t: f64) {
         let (display, frame) = desktop.place(request, self.size);
         self.app.rt_mut().set_window_origin((frame[0], frame[1]));
         let record = json!({ "t": t, "display": display, "frame": frame });

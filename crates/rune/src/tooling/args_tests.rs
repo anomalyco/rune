@@ -384,18 +384,59 @@ fn inspect_socket_flag_parsing_validation_and_gating() {
 
     let (on, extra_on) = Args::parse_process_argv(raw, true);
     assert_eq!(on.inspect_socket, Some(PathBuf::from("/tmp/rune.sock")));
-    assert!(!on.headless(), "--inspect-socket targets a live window");
+    assert!(!on.headless(), "--inspect-socket alone targets a live window");
+    assert!(!on.headless_inspect_socket());
     assert_eq!(extra_on, vec_s(&["--doc", "a.txt"]));
+
+    // Headless mode activates when --inspect-socket is paired with --realtime, --duration, or --max-duration.
+    for argv in [
+        &["--realtime", "--inspect-socket", "/tmp/rune.sock"][..],
+        &["--realtime", "--inspect-socket", "/tmp/rune.sock", "--size", "800x600", "--scale", "2", "--theme", "dark", "--fps", "30", "--window", "main"][..],
+        &["--inspect-socket", "/tmp/rune.sock", "--duration", "5"][..],
+        &["--inspect-socket", "/tmp/rune.sock", "--max-duration", "10"][..],
+        &["--realtime", "--inspect-socket", "/tmp/rune.sock", "--duration", "5", "--max-duration", "10"][..],
+    ] {
+        let (parsed, extra) = Args::try_parse_from(vec_s(argv)).unwrap_or_else(|e| panic!("{argv:?}: {}", e.message()));
+        assert!(parsed.headless(), "expected headless for {argv:?}");
+        assert!(parsed.headless_inspect_socket(), "expected headless_inspect_socket for {argv:?}");
+        assert!(extra.is_empty());
+    }
+
+    // Release builds without tooling ignore headless --realtime --inspect-socket too.
+    let headless_raw = vec_s(&["--realtime", "--inspect-socket", "/tmp/rune.sock"]);
+    let (off_hl, extra_hl) = Args::parse_process_argv(headless_raw.clone(), false);
+    assert!(!off_hl.headless() && off_hl.inspect_socket.is_none());
+    assert_eq!(extra_hl, headless_raw);
 
     let empty = Args { inspect_socket: Some(PathBuf::from("")), ..Args::defaults() };
     assert!(empty.validate().is_err());
 
-    let headless = Args {
-        inspect_socket: Some(PathBuf::from("/tmp/rune.sock")),
-        snap: Some(PathBuf::from("out.png")),
-        ..Args::defaults()
-    };
-    assert!(headless.validate().is_err());
+    // Contradictory one-shot capture, script, export, listing, and invalid duration combinations fail.
+    for bad in [
+        &["--inspect-socket", "/tmp/rune.sock", "--snap", "out.png"][..],
+        &["--inspect-socket", "/tmp/rune.sock", "--tree", "out.json"][..],
+        &["--inspect-socket", "/tmp/rune.sock", "--script", "s.json"][..],
+        &["--inspect-socket", "/tmp/rune.sock", "--plan", "p.json"][..],
+        &["--inspect-socket", "/tmp/rune.sock", "--video", "v.mp4"][..],
+        &["--inspect-socket", "/tmp/rune.sock", "--out", "frames"][..],
+        &["--inspect-socket", "/tmp/rune.sock", "--strip", "s.png"][..],
+        &["--inspect-socket", "/tmp/rune.sock", "--frames", "10"][..],
+        &["--inspect-socket", "/tmp/rune.sock", "--trace", "t.jsonl"][..],
+        &["--inspect-socket", "/tmp/rune.sock", "--until-idle", "1"][..],
+        &["--inspect-socket", "/tmp/rune.sock", "--clip-out", "c.json"][..],
+        &["--inspect-socket", "/tmp/rune.sock", "--first-pixels"][..],
+        &["--inspect-socket", "/tmp/rune.sock", "--html", "out.html"][..],
+        &["--inspect-socket", "/tmp/rune.sock", "--list-scenes"][..],
+        &["--inspect-socket", "/tmp/rune.sock", "--list-stories"][..],
+        &["--inspect-socket", "/tmp/rune.sock", "--list-windows"][..],
+        &["--inspect-socket", "/tmp/rune.sock", "--desktop", "bg.png"][..],
+        &["--inspect-socket", "/tmp/rune.sock", "--realtime", "--native"][..],
+        &["--inspect-socket", "/tmp/rune.sock", "--duration", "auto"][..],
+        &["--inspect-socket", "/tmp/rune.sock", "--duration", "0"][..],
+        &["--inspect-socket", "/tmp/rune.sock", "--duration", "-1"][..],
+    ] {
+        assert!(Args::try_parse_from(vec_s(bad)).is_err(), "expected validation error for {bad:?}");
+    }
     assert!(RELAUNCH_DROPS.contains(&"--inspect-socket"));
 }
 

@@ -1,0 +1,563 @@
+//! JSON-RPC 2.0 request dispatcher connecting `--inspect-socket` (`tooling::inspect_socket`) to a
+//! headless [`WindowPool`].
+
+use std::time::Duration;
+
+use serde_json::{Value, json};
+
+use crate::frame::clock::FrameClock;
+use crate::rewind::capture::{
+    CaptureOptions, ObservedSurfaceCounts, PrivacyPolicy, prepare_runecap_core,
+};
+use crate::time::Instant;
+use crate::tooling::inspect_socket::protocol::{
+    ClockMode, ERR_ACTION_REJECTED, ERR_CLOCK, ERR_INPUT, ERR_SHUTDOWN, ERR_STALE_REVISION,
+    ERR_TIMEOUT, ERR_WINDOW, Method, WaitCondition, hello_result,
+};
+use crate::tooling::inspect_socket::semantic::{ActionDispatchError, dispatch_semantic_action};
+use crate::tooling::inspect_socket::transport::{
+    CaptureWriteJob, IncomingRequest, InspectServer, ReplyHandle, SnapWriter,
+};
+use crate::tooling::tree_json_core;
+
+use super::super::windows::WindowPool;
+use super::input::{dispatch_headless_input, enqueue_headless_snap};
+
+/// What payload a satisfied pending wait replies with once its frame/condition matches.
+enum PendingKind {
+    Wait,
+    InputAck { dispatched: usize },
+    ActionAck { action: &'static str, revision: u64 },
+    ClockAdvance { advanced: f64 },
+}
+
+struct PendingWait {
+    window: String,
+    condition: WaitCondition,
+    deadline: Option<Instant>,
+    timeout_secs: f64,
+    kind: PendingKind,
+    reply: ReplyHandle,
+}
+
+/// Headless coordinator for `--inspect-socket`, mirroring `window::host::inspect::InspectBridge`.
+pub(super) struct HeadlessInspectBridge {
+    /// Declared before `server` so pending waits cancel before `server` shuts down even if this
+    /// struct drops directly without calling `shutdown()`.
+    waits: Vec<PendingWait>,
+    server: Option<InspectServer>,
+    default_window: Option<String>,
+}
+
+impl HeadlessInspectBridge {
+    pub(super) fn new(server: InspectServer, default_window: Option<String>) -> Self {
+        Self { waits: Vec::new(), server: Some(server), default_window }
+    }
+
+    #[cfg(test)]
+    pub(super) fn for_test(default_window: Option<String>) -> Self {
+        Self { waits: Vec::new(), server: None, default_window }
+    }
+
+    /// Earliest timeout deadline among active pending waits so the loop sleeps without polling.
+    pub(super) fn next_deadline(&self) -> Option<Instant> {
+        self.waits.iter().filter_map(|w| w.deadline).min()
+    }
+
+    /// Drains newly arrived socket requests and dispatches each against `pool`.
+    pub(super) fn drain_requests(
+        &mut self,
+        pool: &mut WindowPool,
+        scale: f32,
+        now: Instant,
+        now_t: f64,
+        clocks: &mut [FrameClock],
+    ) {
+        let Some(server) = self.server.as_ref() else { return };
+        if server.take_idle_disconnect() {
+            for win in &mut pool.windows {
+                if !win.finished() {
+                    win.inspect.host.semantic.trim_idle();
+                }
+            }
+        }
+        let writer = server.snap_writer();
+        let mut batch = Vec::new();
+        while let Some(incoming) = server.try_recv() {
+            batch.push(incoming);
+        }
+        for incoming in batch {
+            self.dispatch_one(incoming, pool, scale, now, now_t, clocks, writer.clone());
+            if pool.exited() {
+                break;
+            }
+        }
+    }
+
+    /// Evaluates active condition waits against presented frames and expires timed-out waits.
+    pub(super) fn poll_waits(&mut self, pool: &mut WindowPool, now: Instant) {
+        if self.waits.is_empty() {
+            return;
+        }
+        let pending = std::mem::take(&mut self.waits);
+        for item in pending {
+            let Some(idx) = find_window_index(pool, &item.window) else {
+                item.reply.send_err(
+                    ERR_WINDOW,
+                    format!("window {:?} closed while waiting", item.window),
+                    Some(json!({ "window": item.window, "frame": 0 })),
+                );
+                continue;
+            };
+            let win = &pool.windows[idx];
+            let frame = win.inspect.presented_frame;
+            let idle = win.is_inspect_idle();
+            if item.condition.matches(win.app.rt(), frame, idle) {
+                match item.kind {
+                    PendingKind::Wait => item.reply.send_ok(json!({
+                        "frame": frame, "window": item.window, "idle": idle, "matched": true,
+                    })),
+                    PendingKind::InputAck { dispatched } => item.reply.send_ok(json!({
+                        "frame": frame, "window": item.window,
+                        "dispatched": dispatched, "presented": true,
+                    })),
+                    PendingKind::ActionAck { action, revision } => item.reply.send_ok(json!({
+                        "frame": frame, "window": item.window, "action": action,
+                        "revision": revision, "newRevision": win.app.rt().commit_generation(),
+                        "dispatched": true, "presented": true,
+                    })),
+                    PendingKind::ClockAdvance { advanced } => item.reply.send_ok(json!({
+                        "frame": frame, "window": item.window,
+                        "mode": win.inspect.host.virtual_clock.mode_str(),
+                        "t": win.app.rt().clock, "anim_t": win.app.rt().t,
+                        "advanced": advanced, "presented": true,
+                    })),
+                }
+                continue;
+            }
+            if item.deadline.is_some_and(|due| now >= due) {
+                item.reply.send_err(
+                    ERR_TIMEOUT,
+                    format!("timed out after {:.3}s waiting on window {:?}", item.timeout_secs, item.window),
+                    Some(json!({ "frame": frame, "window": item.window, "idle": idle })),
+                );
+                continue;
+            }
+            self.waits.push(item);
+        }
+    }
+
+    /// Cancels all pending waits, closes the listener, unlinks the owned socket file, and drains
+    /// the off-UI-thread snapshot writer.
+    pub(super) fn shutdown(&mut self) {
+        for item in self.waits.drain(..) {
+            item.reply.send_err(
+                ERR_SHUTDOWN,
+                "application exited before inspector wait completed",
+                Some(json!({ "window": item.window })),
+            );
+        }
+        if let Some(mut server) = self.server.take() {
+            server.shutdown();
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn dispatch_one(
+        &mut self,
+        incoming: IncomingRequest,
+        pool: &mut WindowPool,
+        scale: f32,
+        now: Instant,
+        now_t: f64,
+        clocks: &mut [FrameClock],
+        writer: Option<SnapWriter>,
+    ) {
+        let IncomingRequest { request, reply } = incoming;
+        match request.method {
+            Method::Hello => {
+                let (default_key, summaries, frame) =
+                    summarize_windows(pool, self.default_window.as_deref());
+                reply.send_ok(hello_result(default_key.as_deref(), summaries, frame));
+            }
+            Method::Windows => {
+                let (default_key, summaries, frame) =
+                    summarize_windows(pool, self.default_window.as_deref());
+                reply.send_ok(json!({
+                    "windows": summaries, "defaultWindow": default_key, "frame": frame,
+                }));
+            }
+            Method::Tree { window } => {
+                let Some((idx, key, reply)) = resolve_window(pool, window.as_deref(), self.default_window.as_deref(), reply) else { return };
+                let win = &mut pool.windows[idx];
+                let frame = win.inspect.presented_frame;
+                let idle = win.is_inspect_idle();
+                let revision = win.app.rt().commit_generation();
+                win.inspect.host.semantic.observe(win.app.rt(), &PrivacyPolicy::Strict);
+                let tree = tree_json_core(win.app.rt(), win.app.rt().clock);
+                reply.send_ok(json!({
+                    "frame": frame, "revision": revision, "window": key, "idle": idle, "tree": tree,
+                }));
+            }
+            Method::TreeDiff { window, since_revision, allow_keys } => {
+                let Some((idx, key, reply)) = resolve_window(pool, window.as_deref(), self.default_window.as_deref(), reply) else { return };
+                let win = &mut pool.windows[idx];
+                let frame = win.inspect.presented_frame;
+                let idle = win.is_inspect_idle();
+                let policy = if allow_keys.is_empty() {
+                    PrivacyPolicy::Strict
+                } else {
+                    PrivacyPolicy::Allowlist { keys: allow_keys }
+                };
+                let payload = win.inspect.host.semantic.diff_json(
+                    win.app.rt(), &key, frame, idle, since_revision, &policy,
+                );
+                reply.send_ok(payload);
+            }
+            Method::Action { window, revision, target, action, custom_id, await_frame, timeout } => {
+                let Some((idx, key, reply)) = resolve_window(pool, window.as_deref(), self.default_window.as_deref(), reply) else { return };
+                let win = &mut pool.windows[idx];
+                let before_frame = win.inspect.presented_frame;
+                if await_frame && !win.visible() {
+                    reply.send_err(
+                        ERR_WINDOW,
+                        format!("window {key:?} is not currently shown"),
+                        Some(json!({ "window": key, "frame": before_frame })),
+                    );
+                    return;
+                }
+                match dispatch_semantic_action(
+                    win.app.rt_mut(),
+                    &win.inspect.host.semantic,
+                    revision,
+                    &target,
+                    action,
+                    custom_id.as_deref(),
+                ) {
+                    Ok(()) => {
+                        win.inspect.redraw = true;
+                        if await_frame {
+                            self.push_wait(
+                                key,
+                                WaitCondition { frame: Some(before_frame.saturating_add(1)), ..Default::default() },
+                                now,
+                                timeout,
+                                PendingKind::ActionAck { action: action.as_str(), revision },
+                                reply,
+                            );
+                        } else {
+                            reply.send_ok(json!({
+                                "frame": before_frame, "window": key, "action": action.as_str(),
+                                "revision": revision, "dispatched": true, "presented": false,
+                            }));
+                        }
+                    }
+                    Err(ActionDispatchError::StaleRevision { requested, current }) => {
+                        reply.send_err(
+                            ERR_STALE_REVISION,
+                            format!("stale tree revision: action requested revision {requested}, current revision is {current}"),
+                            Some(json!({
+                                "window": key, "frame": before_frame,
+                                "expectedRevision": requested, "currentRevision": current,
+                            })),
+                        );
+                    }
+                    Err(ActionDispatchError::StalePending { current }) => {
+                        reply.send_err(
+                            ERR_STALE_REVISION,
+                            format!("stale tree revision: runtime has uncommitted mutations or queued actions at revision {current}; await next frame and re-query tree"),
+                            Some(json!({
+                                "window": key, "frame": before_frame,
+                                "expectedRevision": revision, "currentRevision": current,
+                                "pendingChanges": true,
+                            })),
+                        );
+                    }
+                    Err(ActionDispatchError::Rejected(reason)) => {
+                        reply.send_err(
+                            ERR_ACTION_REJECTED,
+                            reason,
+                            Some(json!({
+                                "window": key, "frame": before_frame,
+                                "revision": revision, "action": action.as_str(),
+                            })),
+                        );
+                    }
+                }
+            }
+            Method::CaptureSave { window, path, max_bytes, allow_keys, build_id } => {
+                let Some((idx, key, reply)) = resolve_window(pool, window.as_deref(), self.default_window.as_deref(), reply) else { return };
+                let Some(writer) = writer else {
+                    reply.send_err(ERR_SHUTDOWN, "capture writer is not running", None);
+                    return;
+                };
+                let win = &mut pool.windows[idx];
+                let frame = win.inspect.presented_frame;
+                let revision = win.app.rt().commit_generation();
+                let surface = ObservedSurfaceCounts {
+                    redraws: frame, unpaced: 0, presents: frame, skipped: 0,
+                    occluded: 0, timeouts: 0, outdated: 0, configures: 0,
+                };
+                let policy = if allow_keys.is_empty() {
+                    PrivacyPolicy::Strict
+                } else {
+                    PrivacyPolicy::Allowlist { keys: allow_keys }
+                };
+                let window_label = (!policy.is_strict()).then(|| key.clone());
+                let deltas = win.inspect.host.semantic.recent_deltas_for_policy(&policy);
+                let opts = CaptureOptions {
+                    max_bytes, privacy: policy, build_id, window_label, extra_unsupported: Vec::new(),
+                };
+                let clip = win.app.rt().rewind().map(crate::rewind::Rewind::snapshot_clip);
+                let capture = prepare_runecap_core(
+                    win.app.rt(), clip.as_ref(), None,
+                    Some(win.inspect.host.semantic.id_table()),
+                    Some(&deltas), Some(surface), frame, &opts,
+                );
+                writer.submit_capture(CaptureWriteJob {
+                    window: key, frame, revision, path, max_bytes,
+                    capture: Box::new(capture), reply,
+                });
+            }
+            Method::Snap { window, path, rect } => {
+                let Some((idx, key, reply)) = resolve_window(pool, window.as_deref(), self.default_window.as_deref(), reply) else { return };
+                let Some(writer) = writer else {
+                    reply.send_err(ERR_SHUTDOWN, "snapshot writer is not running", None);
+                    return;
+                };
+                enqueue_headless_snap(&mut pool.windows[idx], key, path, rect, writer, reply);
+            }
+            Method::Input { window, events, await_frame, timeout } => {
+                let Some((idx, key, reply)) = resolve_window(pool, window.as_deref(), self.default_window.as_deref(), reply) else { return };
+                let before_frame = pool.windows[idx].inspect.presented_frame;
+                if await_frame && !events.is_empty() && !pool.windows[idx].visible() {
+                    reply.send_err(
+                        ERR_WINDOW,
+                        format!("window {key:?} is not currently shown"),
+                        Some(json!({ "window": key, "frame": before_frame })),
+                    );
+                    return;
+                }
+                match dispatch_headless_input(pool, idx, &key, &events, scale, now_t) {
+                    Ok(0) => reply.send_ok(json!({
+                        "frame": before_frame, "window": key, "dispatched": 0, "presented": true,
+                    })),
+                    Ok(dispatched) => {
+                        if pool.exited()
+                            || pool.quitting()
+                            || pool.windows[idx].finished()
+                            || !pool.windows[idx].visible()
+                        {
+                            reply.send_ok(json!({
+                                "frame": before_frame, "window": key,
+                                "dispatched": dispatched, "presented": false,
+                            }));
+                            return;
+                        }
+                        pool.windows[idx].inspect.redraw = true;
+                        if await_frame {
+                            self.push_wait(
+                                key,
+                                WaitCondition { frame: Some(before_frame.saturating_add(1)), ..Default::default() },
+                                now,
+                                timeout,
+                                PendingKind::InputAck { dispatched },
+                                reply,
+                            );
+                        } else {
+                            reply.send_ok(json!({
+                                "frame": before_frame, "window": key,
+                                "dispatched": dispatched, "presented": false,
+                            }));
+                        }
+                    }
+                    Err(msg) => reply.send_err(
+                        ERR_INPUT,
+                        msg,
+                        Some(json!({ "window": key, "frame": before_frame })),
+                    ),
+                }
+            }
+            Method::Wait { window, condition, timeout } => {
+                let Some((idx, key, reply)) = resolve_window(pool, window.as_deref(), self.default_window.as_deref(), reply) else { return };
+                let win = &pool.windows[idx];
+                let frame = win.inspect.presented_frame;
+                let idle = win.is_inspect_idle();
+                if condition.matches(win.app.rt(), frame, idle) {
+                    reply.send_ok(json!({
+                        "frame": frame, "window": key, "idle": idle, "matched": true,
+                    }));
+                } else if timeout.is_zero() {
+                    reply.send_err(
+                        ERR_TIMEOUT,
+                        format!("wait condition not satisfied on window {key:?}"),
+                        Some(json!({ "frame": frame, "window": key, "idle": idle })),
+                    );
+                } else {
+                    self.push_wait(key, condition, now, timeout, PendingKind::Wait, reply);
+                }
+            }
+            Method::Clock { window, mode, advance, await_frame, timeout } => {
+                let Some((idx, key, reply)) = resolve_window(pool, window.as_deref(), self.default_window.as_deref(), reply) else { return };
+                let win = &mut pool.windows[idx];
+                let before_frame = win.inspect.presented_frame;
+                if let Some(new_mode) = mode {
+                    let virtual_on = new_mode == ClockMode::Virtual;
+                    win.inspect.host.virtual_clock.set_enabled(virtual_on);
+                    if !virtual_on {
+                        if let Some(clock) = clocks.get_mut(idx) {
+                            clock.hold(now);
+                        }
+                        if (win.app.rt().animating
+                            || win.app.compositor_animating()
+                            || win.inspect.compositor_animating)
+                            && win.visible()
+                        {
+                            win.inspect.redraw = true;
+                        }
+                    }
+                }
+                if let Some(dt) = advance {
+                    if let Err(why) = win.inspect.host.virtual_clock.queue_advance(dt) {
+                        reply.send_err(ERR_CLOCK, why, Some(json!({ "window": key, "frame": before_frame })));
+                        return;
+                    }
+                    if await_frame && !win.visible() {
+                        reply.send_err(
+                            ERR_WINDOW,
+                            format!("window {key:?} is not currently shown"),
+                            Some(json!({ "window": key, "frame": before_frame })),
+                        );
+                        return;
+                    }
+                    win.inspect.redraw = true;
+                    if await_frame {
+                        self.push_wait(
+                            key,
+                            WaitCondition { frame: Some(before_frame.saturating_add(1)), ..Default::default() },
+                            now,
+                            timeout,
+                            PendingKind::ClockAdvance { advanced: dt },
+                            reply,
+                        );
+                        return;
+                    }
+                    reply.send_ok(json!({
+                        "frame": before_frame, "window": key,
+                        "mode": win.inspect.host.virtual_clock.mode_str(),
+                        "t": win.app.rt().clock, "anim_t": win.app.rt().t,
+                        "advanced": dt, "presented": false,
+                    }));
+                    return;
+                }
+                reply.send_ok(json!({
+                    "frame": before_frame, "window": key,
+                    "mode": win.inspect.host.virtual_clock.mode_str(),
+                    "t": win.app.rt().clock, "anim_t": win.app.rt().t,
+                }));
+            }
+        }
+    }
+
+    fn push_wait(
+        &mut self,
+        window: String,
+        condition: WaitCondition,
+        now: Instant,
+        timeout: Duration,
+        kind: PendingKind,
+        reply: ReplyHandle,
+    ) {
+        self.waits.push(PendingWait {
+            window,
+            condition,
+            deadline: now.checked_add(timeout),
+            timeout_secs: timeout.as_secs_f64(),
+            kind,
+            reply,
+        });
+    }
+}
+
+impl Drop for HeadlessInspectBridge {
+    fn drop(&mut self) {
+        self.shutdown();
+    }
+}
+
+fn summarize_windows(
+    pool: &WindowPool,
+    cli_default: Option<&str>,
+) -> (Option<String>, Vec<Value>, u64) {
+    let mut out = Vec::new();
+    let mut first_key: Option<(String, u64)> = None;
+    let mut matched_default: Option<(String, u64)> = None;
+    for win in &pool.windows {
+        if win.finished() {
+            continue;
+        }
+        let key = win.key.clone();
+        let frame = win.inspect.presented_frame;
+        let idle = win.is_inspect_idle();
+        let shown = win.visible();
+        if first_key.is_none() {
+            first_key = Some((key.clone(), frame));
+        }
+        if cli_default == Some(key.as_str()) {
+            matched_default = Some((key.clone(), frame));
+        }
+        out.push(json!({
+            "key": key,
+            "frame": frame,
+            "revision": win.app.rt().commit_generation(),
+            "idle": idle,
+            "shown": shown,
+            "clockMode": win.inspect.host.virtual_clock.mode_str(),
+        }));
+    }
+    let chosen = matched_default.or(first_key);
+    let (default_key, frame) = match chosen {
+        Some((k, f)) => (Some(k), f),
+        None => (cli_default.map(str::to_owned), 0),
+    };
+    (default_key, out, frame)
+}
+
+fn find_window_index(pool: &WindowPool, key: &str) -> Option<usize> {
+    pool.windows.iter().position(|w| !w.finished() && w.key == key)
+}
+
+fn resolve_window(
+    pool: &WindowPool,
+    requested: Option<&str>,
+    cli_default: Option<&str>,
+    reply: ReplyHandle,
+) -> Option<(usize, String, ReplyHandle)> {
+    if let Some(target) = requested.or(cli_default) {
+        if let Some(idx) = find_window_index(pool, target) {
+            return Some((idx, pool.windows[idx].key.clone(), reply));
+        }
+    } else if let Some(idx) = pool.windows.iter().position(|w| !w.finished()) {
+        return Some((idx, pool.windows[idx].key.clone(), reply));
+    }
+    send_window_not_found(reply, pool, requested.or(cli_default));
+    None
+}
+
+fn send_window_not_found(reply: ReplyHandle, pool: &WindowPool, requested: Option<&str>) {
+    let available: Vec<String> = pool
+        .windows
+        .iter()
+        .filter(|w| !w.finished())
+        .map(|w| w.key.clone())
+        .collect();
+    let msg = match requested {
+        Some(key) => format!("window {key:?} not found (open: {})", available.join(", ")),
+        None => "no open window available".to_owned(),
+    };
+    reply.send_err(
+        ERR_WINDOW,
+        msg,
+        Some(json!({ "windows": available, "frame": 0 })),
+    );
+}

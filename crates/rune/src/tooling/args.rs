@@ -106,7 +106,8 @@ pub struct Args {
     /// `--script`: only a command-line argument turns it on.
     pub(crate) window_script: Option<PathBuf>,
     /// `--inspect-socket PATH`: experimental newline-delimited JSON-RPC 2.0 live inspector/input
-    /// socket for a real window (`tooling::inspect_socket`, Unix v1).
+    /// socket (`tooling::inspect_socket`), targeting a live window or an offscreen GPU headless
+    /// host when paired with `--realtime`, `--duration`, or `--max-duration`.
     pub(crate) inspect_socket: Option<PathBuf>,
     /// `--cpu-boot DIR`: also paint the `--snap` frame on the CPU (`render::cpu_boot`), on
     /// `--cpu-boot-threads N` threads (6 by default).
@@ -448,6 +449,7 @@ impl Args {
                 || self.start_mark.is_some()
                 || self.native
                 || self.realtime
+                || self.inspect_socket.is_some()
                 || plan_hot_conflict)
         {
             return Err("--plan cannot be combined with single-run capture, script, or listing flags");
@@ -487,7 +489,41 @@ impl Args {
         if self.cpu_boot.is_some() && self.snap.is_none() { return Err("--cpu-boot needs --snap"); }
         if self.window_script.is_some() && self.headless() { return Err("--window-script replays in a real window: it does not combine with a headless run (--script, --snap, --tree, ...)"); }
         if self.inspect_socket.as_ref().is_some_and(|p| p.as_os_str().is_empty()) { return Err("--inspect-socket needs a non-empty socket path"); }
-        if self.inspect_socket.is_some() && self.headless() { return Err("--inspect-socket inspects a real window: it does not combine with a headless run (--script, --snap, --tree, ...)"); }
+        if self.inspect_socket.is_some() {
+            #[cfg(feature = "hot")]
+            let inspect_hot_conflict = self.snap_on_patch.is_some() || self.hot_control.is_some();
+            #[cfg(not(feature = "hot"))]
+            let inspect_hot_conflict = false;
+            if self.realtime && self.native {
+                return Err("--inspect-socket cannot combine --realtime with --native");
+            }
+            if self.duration == Some(Length::Auto) {
+                return Err("--inspect-socket with --duration requires a numeric duration in seconds, not auto");
+            }
+            if let Some(Length::Seconds(d)) = self.duration
+                && (!d.is_finite() || d <= 0.0)
+            {
+                return Err("--duration with --inspect-socket must be finite and above zero");
+            }
+            if self.snap.is_some()
+                || self.plan.is_some()
+                || self.tree.is_some()
+                || self.html.is_some()
+                || (!self.native && (self.script.is_some() || self.trace.is_some() || self.frames.is_some() || self.out.is_some()))
+                || self.video.is_some()
+                || self.strip.is_some()
+                || self.list_scenes
+                || self.list_stories.is_some()
+                || self.until_idle.is_some()
+                || self.clip_out.is_some()
+                || self.first_pixels
+                || self.list_windows
+                || self.desktop.is_some()
+                || inspect_hot_conflict
+            {
+                return Err("--inspect-socket cannot combine with one-shot capture, script, export, or listing flags (use --realtime, --duration, or --max-duration for headless mode)");
+            }
+        }
         Ok(())
     }
 
@@ -509,6 +545,12 @@ impl Args {
 
     pub(crate) fn capture_crop_requested(&self) -> bool { self.crop_key.is_some() || self.stage_only }
 
+    /// Whether `--inspect-socket` runs against an offscreen GPU headless host rather than a live
+    /// OS window.
+    pub(crate) fn headless_inspect_socket(&self) -> bool {
+        self.inspect_socket.is_some() && self.headless()
+    }
+
     pub fn headless(&self) -> bool {
         #[cfg(feature = "hot")]
         if self.snap_on_patch.is_some() { return true; }
@@ -528,6 +570,7 @@ impl Args {
             || self.first_pixels
             || self.list_windows
             || self.desktop.is_some()
+            || (self.inspect_socket.is_some() && self.realtime && !self.native)
     }
 }
 
