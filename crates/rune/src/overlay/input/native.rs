@@ -109,7 +109,10 @@ impl OverlayCore {
         let wake = crate::sync::lock_unpoisoned(&self.shared.wake).clone();
         #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
         if matches!(self.surface.live().map(|l| &l.backing), Some(Backing::Layer(_))) {
-            let image = crate::drag_out::capture_and_notify(&start.item, rt.clear_color(), start.rect, source);
+            let mut image = crate::drag_out::capture_and_notify(&start.item, rt.clear_color(), start.rect, source);
+            if let Some(img) = image.as_mut() {
+                img.align_snapshot_to_bounds(start.rect, start.bounds, start.press);
+            }
             let (sink, path) = (rt.drag_end_sink(), start.path.clone());
             let done: Box<dyn FnOnce(crate::DragOutcome)> = Box::new(move |outcome| {
                 sink.borrow_mut().push((path, outcome));

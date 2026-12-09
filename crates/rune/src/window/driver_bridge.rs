@@ -83,6 +83,10 @@ pub(crate) trait DriverBridge {
         self.driver(|rt, app| rt.pointer_move(app, x, y));
     }
 
+    fn handoff_app_drag_to_drag_out(&mut self, x: f32, y: f32) -> bool {
+        self.driver(|rt, app| rt.try_handoff_app_drag_to_drag_out(app, (x, y)))
+    }
+
     fn pointer_down(&mut self, x: f32, y: f32) {
         self.driver(|rt, app| rt.pointer_down(app, x, y));
     }

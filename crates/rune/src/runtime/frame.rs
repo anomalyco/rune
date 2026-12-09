@@ -650,7 +650,11 @@ impl RuntimeCore {
         handler_ran: &mut bool,
         #[cfg(debug_assertions)] ran_other: &mut bool,
     ) -> bool {
-        if !tx.take_cold(|cold| &mut cold.cancel_pointer) { return false; }
+        if !tx.take_cold(|cold| &mut cold.cancel_pointer) {
+            self.flush_handoff_drag_out(app, tx, ran, ran_shared, why, handler_ran, #[cfg(debug_assertions)] ran_other);
+            return false;
+        }
+        drop(tx.take_cold(|cold| &mut cold.handoff_drag_out));
         let had_drag = self.pointer.press_held().is_some_and(|h| h.drag_handler.is_some());
         let start = self.frame.queue.len();
         self.cancel_pointer();

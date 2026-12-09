@@ -502,13 +502,15 @@ impl RuntimeCore {
             Action::LongPress(path, point) => self.run_long_press(app, path, point, one),
             Action::LongPressDrag(path, d) => self.run_long_press_drag(app, path, d, one),
             Action::DragStart(path) => {
-                let Some(f) = self.node(&path).and_then(|n| n.handlers.on_drag_start.clone()) else { return false };
+                let fallback = self.pointer.app_drag.take_handoff_drag_start(&path);
+                let Some(f) = self.node(&path).and_then(|n| n.handlers.on_drag_start.clone()).or(fallback) else { return false };
                 f(app.states(), one);
                 true
             }
             Action::DragEnd(path, outcome) => {
                 log_event!(self, "drag-end {outcome:?} {path}");
-                let Some(f) = self.node(&path).and_then(|n| n.handlers.on_drag_end.clone()) else { return false };
+                let fallback = self.pointer.app_drag.take_handoff_drag_end(&path);
+                let Some(f) = self.node(&path).and_then(|n| n.handlers.on_drag_end.clone()).or(fallback) else { return false };
                 f(app.states(), outcome, one);
                 true
             }

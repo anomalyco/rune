@@ -143,6 +143,12 @@ pub(crate) trait AnyHost {
     fn clear_cross_window_app_drag_hover(&mut self) {}
     /// Records pointer coordinates on the drag source while another window covers it, clearing local hover.
     fn track_covered_app_drag_move(&mut self, _pos: winit::dpi::PhysicalPosition<f64>) {}
+    /// Attempts to hand off an active dual in-app drag owned by this host to an OS drag-out when
+    /// the pointer moves outside every visible Rune window.
+    fn handoff_app_drag_to_os(&mut self, _pos: winit::dpi::PhysicalPosition<f64>) -> bool { false }
+    /// Notes that the active in-app drag is currently over a visible Rune window, re-arming
+    /// window-exit handoff checks if the pointer later leaves again.
+    fn note_app_drag_in_app(&mut self) {}
     /// Finishes an active in-app drag owned by this host when released outside or over own chrome.
     fn finish_covered_app_drag_release(&mut self, _outside: bool, _screen: Option<(i32, i32)>) -> bool { false }
     /// Requests a redraw if this host has pending cross-window in-app drag outcomes or stale hover.

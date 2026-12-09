@@ -667,3 +667,109 @@ fn cross_window_app_drag_delivery_enters_target_turn_scope_without_nesting() {
         ]
     );
 }
+
+#[test]
+fn dual_drag_stays_in_app_over_peer_windows_and_hands_off_only_outside() {
+    #[derive(Clone, Debug, PartialEq)]
+    enum Ev {
+        Deliver(usize),
+        NoteInApp,
+        Handoff(bool),
+        CoveredMove,
+    }
+    struct HandoffHost {
+        slot: usize,
+        native_id: u64,
+        rect: [i32; 4],
+        owns_drag: bool,
+        os_top: OsTopWindow,
+        accept_handoff: bool,
+        events: Rc<RefCell<Vec<Ev>>>,
+    }
+    impl AnyHost for HandoffHost {
+        fn resumed(&mut self, _: &ActiveEventLoop) {}
+        fn user_event(&mut self, _: &ActiveEventLoop, _: WakeEvent) {}
+        fn owns(&self, _: WindowId) -> bool { false }
+        fn window_event(&mut self, _: &ActiveEventLoop, _: WindowId, _: WindowEvent) {}
+        fn app_drag_screen(&self, pos: PhysicalPosition<f64>) -> Option<AppDragScreenPoint> {
+            self.owns_drag.then_some(AppDragScreenPoint {
+                screen: (self.rect[0] + pos.x.round() as i32, self.rect[1] + pos.y.round() as i32),
+                os_top: self.os_top,
+            })
+        }
+        fn app_drag_target_candidate(&self, slot: usize, sx: i32, sy: i32) -> Option<DragTargetCandidate> {
+            let contains = sx >= self.rect[0] && sx < self.rect[2] && sy >= self.rect[1] && sy < self.rect[3];
+            Some(DragTargetCandidate {
+                slot,
+                native_id: Some(self.native_id),
+                visible: true,
+                always_on_top: false,
+                contains_point: contains,
+            })
+        }
+        fn deliver_cross_window_app_drag(&mut self, _: i32, _: i32, _: bool) -> bool {
+            self.events.borrow_mut().push(Ev::Deliver(self.slot));
+            true
+        }
+        fn note_app_drag_in_app(&mut self) {
+            self.events.borrow_mut().push(Ev::NoteInApp);
+        }
+        fn handoff_app_drag_to_os(&mut self, _: PhysicalPosition<f64>) -> bool {
+            self.events.borrow_mut().push(Ev::Handoff(self.accept_handoff));
+            self.accept_handoff
+        }
+        fn track_covered_app_drag_move(&mut self, _: PhysicalPosition<f64>) {
+            self.events.borrow_mut().push(Ev::CoveredMove);
+        }
+    }
+
+    let events = Rc::new(RefCell::new(Vec::new()));
+    let mut hosts: Vec<Option<Box<dyn AnyHost>>> = vec![
+        Some(Box::new(HandoffHost {
+            slot: 0, native_id: 10, rect: [0, 0, 200, 200], owns_drag: true,
+            os_top: OsTopWindow::Window(20), accept_handoff: true, events: Rc::clone(&events),
+        })),
+        Some(Box::new(HandoffHost {
+            slot: 1, native_id: 20, rect: [220, 0, 420, 200], owns_drag: false,
+            os_top: OsTopWindow::Unsupported, accept_handoff: false, events: Rc::clone(&events),
+        })),
+    ];
+    let mut order = FocusOrder::default();
+    order.promote(1);
+    order.promote(0);
+
+    // 1. Moving into peer Rune window stays in-app (no OS handoff) and notes in-app.
+    let over_peer = route_cross_window_app_drag(&mut hosts, &order, 0, DragRouteEvent::Move(PhysicalPosition::new(260.0, 80.0)));
+    assert_eq!(over_peer, DragRouteOutcome { skip_source_event: true, wake_pending: true });
+    assert_eq!(*events.borrow(), [Ev::Deliver(1), Ev::NoteInApp, Ev::CoveredMove]);
+
+    // 2. Moving over own window chrome (native_id == 10, outside content rect) does NOT hand off.
+    events.borrow_mut().clear();
+    hosts[0] = Some(Box::new(HandoffHost {
+        slot: 0, native_id: 10, rect: [0, 0, 200, 200], owns_drag: true,
+        os_top: OsTopWindow::Window(10), accept_handoff: true, events: Rc::clone(&events),
+    }));
+    let over_chrome = route_cross_window_app_drag(&mut hosts, &order, 0, DragRouteEvent::Move(PhysicalPosition::new(50.0, -20.0)));
+    assert_eq!(over_chrome, DragRouteOutcome { skip_source_event: true, wake_pending: false });
+    assert_eq!(*events.borrow(), [Ev::CoveredMove]);
+
+    // 3. Moving outside every Rune window triggers OS handoff and wakes peers.
+    events.borrow_mut().clear();
+    hosts[0] = Some(Box::new(HandoffHost {
+        slot: 0, native_id: 10, rect: [0, 0, 200, 200], owns_drag: true,
+        os_top: OsTopWindow::Window(999), accept_handoff: true, events: Rc::clone(&events),
+    }));
+    let outside_ok = route_cross_window_app_drag(&mut hosts, &order, 0, DragRouteEvent::Move(PhysicalPosition::new(600.0, 80.0)));
+    assert_eq!(outside_ok, DragRouteOutcome { skip_source_event: true, wake_pending: true });
+    assert_eq!(*events.borrow(), [Ev::Handoff(true)]);
+
+    // 4. When handoff declines (e.g. drag_out returned None), falls back to covered move.
+    events.borrow_mut().clear();
+    hosts[0] = Some(Box::new(HandoffHost {
+        slot: 0, native_id: 10, rect: [0, 0, 200, 200], owns_drag: true,
+        os_top: OsTopWindow::None, accept_handoff: false, events: Rc::clone(&events),
+    }));
+    let outside_declined = route_cross_window_app_drag(&mut hosts, &order, 0, DragRouteEvent::Move(PhysicalPosition::new(600.0, 80.0)));
+    assert_eq!(outside_declined, DragRouteOutcome { skip_source_event: true, wake_pending: false });
+    assert_eq!(*events.borrow(), [Ev::Handoff(false), Ev::CoveredMove]);
+}

@@ -580,6 +580,19 @@ impl DragImage {
     pub fn png_data(&self) -> &[u8] { &self.png }
     pub fn points(&self) -> Option<(f32, f32)> { self.size }
 
+    /// Aligns a framebuffer-cropped element snapshot (`Placement::At`) to `bounds` when an in-app
+    /// drag handed off away from `rect`, preserving the original grab offset under `press`.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn align_snapshot_to_bounds(&mut self, rect: [f32; 4], bounds: [f32; 4], press: (f32, f32)) {
+        if !matches!(self.placement, Placement::At(..)) { return; }
+        let inside_rect = press.0 >= rect[0] && press.0 <= rect[0] + rect[2]
+            && press.1 >= rect[1] && press.1 <= rect[1] + rect[3];
+        let bounds_moved = (bounds[0] - rect[0]).abs() > 0.5 || (bounds[1] - rect[1]).abs() > 0.5;
+        if !inside_rect && bounds_moved {
+            self.placement = Placement::Element;
+        }
+    }
+
     /// Where the drag image starts, x, y, w, h in window points: `bounds` is the element's
     /// unclipped rect, and `natural` the image's size in points when [`DragImage::size`]
     /// wasn't set.

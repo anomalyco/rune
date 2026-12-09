@@ -1,0 +1,296 @@
+//! Dual in-app payload drag and OS `drag_out` session handoff.
+//!
+//! When an element carries both an in-app payload source ([`crate::El::on_drag_payload`] /
+//! [`crate::El::drag_payload`] / [`crate::El::draggable`]) and [`crate::El::drag_out`], dragging
+//! stays in-app (live preview, cross-window drop targets, edge auto-scroll) while the pointer
+//! remains over any visible window of this Rune process. Moving outside every Rune window — or
+//! calling [`crate::Tx::handoff_drag_out`] explicitly — cleanly ends the in-app drag with
+//! [`crate::PayloadDragOutcome::HandedOff`], clears its ghost preview and hover highlights, and
+//! starts an OS drag-out session preserving the grab offset under the pointer.
+
+use std::collections::VecDeque;
+
+use super::*;
+
+/// Source metadata captured when an in-app payload drag begins so leaving app windows or calling
+/// [`Tx::handoff_drag_out`] can hand off cleanly to an OS `drag_out` session even if the source
+/// element later scrolls out or unmounts.
+pub(super) struct DualDragOut {
+    pub(super) drag_out: Option<crate::el::DragOutFn>,
+    pub(super) on_start: Option<crate::el::PressFn>,
+    pub(super) on_end: Option<crate::el::DragEndFn>,
+    pub(super) rect: [f32; 4],
+    pub(super) bounds: [f32; 4],
+    pub(super) press: (f32, f32),
+    pub(super) grab_offset: [f32; 2],
+    pub(super) outside_attempted: bool,
+}
+
+impl DualDragOut {
+    #[inline]
+    pub(super) fn has_drag_out(&self) -> bool {
+        self.drag_out.is_some()
+    }
+}
+
+/// Fallback `on_drag_start` / `on_drag_end` handlers retained across a dual-drag handoff so both
+/// callbacks still fire even when the source element unmounted while dragging in-app.
+#[derive(Default)]
+pub(super) struct HandoffFallbacks {
+    starts: VecDeque<(String, crate::el::PressFn)>,
+    ends: VecDeque<(String, crate::el::DragEndFn)>,
+}
+
+impl HandoffFallbacks {
+    pub(super) fn push(&mut self, path: &str, on_start: Option<crate::el::PressFn>, on_end: Option<crate::el::DragEndFn>) {
+        if let Some(f) = on_start {
+            self.starts.push_back((path.to_owned(), f));
+        }
+        if let Some(f) = on_end {
+            self.ends.push_back((path.to_owned(), f));
+        }
+    }
+
+    pub(super) fn take_start(&mut self, path: &str) -> Option<crate::el::PressFn> {
+        let pos = self.starts.iter().position(|(p, _)| p == path)?;
+        self.starts.remove(pos).map(|(_, f)| f)
+    }
+
+    pub(super) fn take_end(&mut self, path: &str) -> Option<crate::el::DragEndFn> {
+        let pos = self.ends.iter().position(|(p, _)| p == path)?;
+        self.ends.remove(pos).map(|(_, f)| f)
+    }
+
+    pub(super) fn clear(&mut self) {
+        self.starts.clear();
+        self.ends.clear();
+    }
+}
+
+impl AppDragState {
+    #[inline]
+    pub(in crate::runtime) fn reset_outside_handoff(&mut self) {
+        if let Some(d) = self.handoff.as_mut() {
+            d.outside_attempted = false;
+        }
+    }
+
+    #[inline]
+    pub(in crate::runtime) fn take_handoff_drag_start(&mut self, path: &str) -> Option<crate::el::PressFn> {
+        self.fallbacks.take_start(path)
+    }
+
+    #[inline]
+    pub(in crate::runtime) fn take_handoff_drag_end(&mut self, path: &str) -> Option<crate::el::DragEndFn> {
+        self.fallbacks.take_end(path)
+    }
+}
+
+impl RuntimeCore {
+    /// Re-arms window-exit `drag_out` handoff checks after an active in-app drag re-enters any
+    /// visible window of this app.
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    #[inline]
+    pub(crate) fn reset_app_drag_outside_handoff(&mut self) {
+        self.pointer.app_drag.reset_outside_handoff();
+    }
+
+    /// Captures source geometry and fallback `drag_out` / `on_drag_start` / `on_drag_end` handlers
+    /// when an in-app payload drag starts on `node_idx`.
+    pub(super) fn capture_app_drag_handoff(
+        &self,
+        node_idx: usize,
+        origin: (f32, f32),
+        grab_offset: [f32; 2],
+    ) -> DualDragOut {
+        let n = &self.tree.nodes[node_idx];
+        let bounds = self.paint.drawn.get(node_idx).copied().unwrap_or_else(|| self.target_rect_in_window(node_idx));
+        let clip = self.screen_clip_of_parent(n.parent).map(|v| v / self.env.scale);
+        let (x0, y0) = (bounds[0].max(clip[0]), bounds[1].max(clip[1]));
+        let rect = [
+            x0,
+            y0,
+            ((bounds[0] + bounds[2]).min(clip[2]) - x0).max(0.0),
+            ((bounds[1] + bounds[3]).min(clip[3]) - y0).max(0.0),
+        ];
+        DualDragOut {
+            drag_out: self.drags_out(n).then(|| n.handlers.drag_out.clone()).flatten(),
+            on_start: n.handlers.on_drag_start.clone(),
+            on_end: n.handlers.on_drag_end.clone(),
+            rect,
+            bounds,
+            press: origin,
+            grab_offset,
+            outside_attempted: false,
+        }
+    }
+
+    /// Attempts automatic handoff of the active in-app drag owned by this window to an OS
+    /// `drag_out` session when the pointer moves outside app windows at view point `at`.
+    ///
+    /// Returns `true` when the source offered a non-empty [`crate::DragItem`] and handoff started;
+    /// returns `false` when no dual `drag_out` is available, `drag_out` returned `None`/empty, or
+    /// handoff was already declined during this outside excursion.
+    pub(crate) fn try_handoff_app_drag_to_drag_out(
+        &mut self,
+        app: &dyn ViewDriver,
+        at: (f32, f32),
+    ) -> bool {
+        if !self.pointer.os_drag || !self.owns_active_app_drag() {
+            return false;
+        }
+        let AppDragPhase::Dragging { source_path, .. } = &self.pointer.app_drag.phase else {
+            return false;
+        };
+        let source_path = source_path.clone();
+        let Some(dual) = self.pointer.app_drag.handoff.as_ref() else {
+            return false;
+        };
+        if dual.outside_attempted {
+            return false;
+        }
+        let drag_out_fn = match self.live_index(&source_path) {
+            Some(i) => self.tree.nodes[i].handlers.drag_out.clone(),
+            None => dual.drag_out.clone(),
+        };
+        let Some(f) = drag_out_fn else {
+            return false;
+        };
+        if let Some(dual) = self.pointer.app_drag.handoff.as_mut() {
+            dual.outside_attempted = true;
+        }
+        let Some(item) = f(app.states_ref()).filter(|item| !item.is_empty()) else {
+            return false;
+        };
+        self.complete_app_drag_handoff(item, at)
+    }
+
+    /// Explicitly hands off the active in-app drag owned by this window to an OS `drag_out`
+    /// session carrying `item` (from [`crate::Tx::handoff_drag_out`]).
+    pub(in crate::runtime) fn handoff_active_app_drag_with_item(&mut self, item: crate::DragItem) -> bool {
+        if !self.pointer.os_drag || item.is_empty() || !self.owns_active_app_drag() {
+            return false;
+        }
+        let at = self
+            .pointer
+            .pos
+            .or_else(|| self.pointer.app_drag.handoff.as_ref().map(|d| d.press))
+            .unwrap_or((0.0, 0.0));
+        self.complete_app_drag_handoff(item, at)
+    }
+
+    fn complete_app_drag_handoff(&mut self, item: crate::DragItem, at: (f32, f32)) -> bool {
+        let (id, source_path) = match &self.pointer.app_drag.phase {
+            AppDragPhase::Dragging { id, source_path, .. } => (*id, source_path.clone()),
+            _ => return false,
+        };
+        if crate::app_drag::take_global_if_id(id).is_none() {
+            return false;
+        }
+        let dual = self.pointer.app_drag.handoff.take();
+        self.stop_drag_edge_scroll();
+        let effects = step_app_drag(&mut self.pointer.app_drag.phase, AppDragEvent::Handoff);
+        self.app_drag_pointer_leave();
+        self.pointer.app_drag.preview.clear_session();
+        self.pointer.note_button_up(crate::PointerButton::Primary);
+        self.drop_press();
+        self.pointer_leave();
+        for effect in effects {
+            if let AppDragEffect::Finish { source_path: end_path, outcome, .. } = effect {
+                self.frame.queue.push(Action::AppDrag(AppDragAction::End {
+                    path: end_path,
+                    outcome,
+                }));
+            }
+        }
+
+        let live = self.live_index(&source_path);
+        let (rect, orig_bounds, grab_offset, on_start, on_end) = match live {
+            Some(i) => {
+                let n = &self.tree.nodes[i];
+                let bounds = self.paint.drawn.get(i).copied().unwrap_or_else(|| self.target_rect_in_window(i));
+                let clip = self.screen_clip_of_parent(n.parent).map(|v| v / self.env.scale);
+                let (x0, y0) = (bounds[0].max(clip[0]), bounds[1].max(clip[1]));
+                let rect = [
+                    x0,
+                    y0,
+                    ((bounds[0] + bounds[2]).min(clip[2]) - x0).max(0.0),
+                    ((bounds[1] + bounds[3]).min(clip[3]) - y0).max(0.0),
+                ];
+                let grab = dual.as_ref().map_or([0.0, 0.0], |d| d.grab_offset);
+                let on_start = n.handlers.on_drag_start.clone().or_else(|| dual.as_ref().and_then(|d| d.on_start.clone()));
+                let on_end = n.handlers.on_drag_end.clone().or_else(|| dual.as_ref().and_then(|d| d.on_end.clone()));
+                (rect, bounds, grab, on_start, on_end)
+            }
+            None => match dual {
+                Some(d) => (d.rect, d.bounds, d.grab_offset, d.on_start, d.on_end),
+                None => ([at.0, at.1, 0.0, 0.0], [at.0, at.1, 0.0, 0.0], [0.0, 0.0], None, None),
+            },
+        };
+        let bounds = [
+            at.0 - grab_offset[0],
+            at.1 - grab_offset[1],
+            orig_bounds[2],
+            orig_bounds[3],
+        ];
+        self.pointer.app_drag.fallbacks.push(&source_path, on_start, on_end);
+
+        log_event!(self, "drag-out {source_path}");
+        self.drop_drag_out_request();
+        self.frame.queue.push(Action::DragStart(source_path.clone()));
+        self.pointer.drag_out_request = Some(crate::drag_out::DragOutStart {
+            path: source_path,
+            item,
+            rect,
+            bounds,
+            press: at,
+        });
+        true
+    }
+
+    /// Executes a pending [`crate::Tx::handoff_drag_out`] request immediately after the calling
+    /// handler finishes: delivers in-app `HoverLeave` and `PayloadDragOutcome::HandedOff` in this
+    /// frame so the ghost clears immediately, while leaving `Action::DragStart` queued for the
+    /// next frame (after the host takes `drag_out_request`).
+    #[allow(clippy::too_many_arguments)]
+    pub(in crate::runtime) fn flush_handoff_drag_out(
+        &mut self,
+        app: &mut dyn AppDriver,
+        tx: &mut Tx,
+        ran: &mut bool,
+        ran_shared: &mut bool,
+        why: &mut u16,
+        handler_ran: &mut bool,
+        #[cfg(debug_assertions)] ran_other: &mut bool,
+    ) {
+        let Some(item) = tx.take_cold(|cold| &mut cold.handoff_drag_out) else { return };
+        let start = self.frame.queue.len();
+        if !self.handoff_active_app_drag_with_item(item) {
+            return;
+        }
+        let queued = self.frame.queue.split_off(start);
+        for q in queued {
+            if !matches!(q.action, Action::AppDrag(_)) {
+                self.frame.queue.push_queued(q);
+                continue;
+            }
+            let _input = crate::input::time::scope(q.at);
+            #[cfg(debug_assertions)]
+            let checks = self.frame.live_checks();
+            let res = self.run_action(app, q.action, q.press_activation, tx);
+            #[cfg(debug_assertions)]
+            let non_live = res.ran && checks == self.frame.live_checks();
+            #[cfg(not(debug_assertions))]
+            let non_live = res.ran;
+            #[cfg(debug_assertions)]
+            { *ran_other |= non_live; }
+            *handler_ran |= non_live;
+            *ran_shared |= res.shared;
+            if res.ran {
+                *ran = true;
+                *why |= if q.input { CommitWhy::INPUT } else { CommitWhy::DIRTY };
+            }
+            self.run_pick_reads(app, tx);
+        }
+    }
+}

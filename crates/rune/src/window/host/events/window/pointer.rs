@@ -575,6 +575,39 @@ impl Host {
         }
     }
 
+    pub(in crate::window) fn host_handoff_app_drag_to_os(
+        &mut self,
+        pos: winit::dpi::PhysicalPosition<f64>,
+    ) -> bool {
+        let s = self.app.rt().input_scale();
+        if !self.app.handoff_app_drag_to_drag_out(pos.x as f32 / s, pos.y as f32 / s) {
+            return false;
+        }
+        self.control_click = false;
+        self.start_pending_drag_out();
+        self.reset_frame_hold();
+        if let Some(w) = self.shown_win() {
+            w.request_redraw();
+        }
+        true
+    }
+
+    pub(in crate::window) fn host_note_app_drag_in_app(&mut self) {
+        self.app.rt_mut().reset_app_drag_outside_handoff();
+    }
+
+    /// Starts any armed OS drag-out session (from threshold crossing, window-exit handoff, or
+    /// explicit [`Tx::handoff_drag_out`](crate::Tx::handoff_drag_out)) on this window.
+    pub(in crate::window::host) fn start_pending_drag_out(&mut self) {
+        let Some(start) = self.app.rt_mut().take_drag_out() else { return };
+        if let Some(l) = self.win.as_mut() {
+            let scale = l.window.scale_factor() as f32;
+            begin_host_drag_out(self.gpu.as_ref(), l, self.app.rt(), &self.native_handle, scale, start);
+        } else {
+            self.app.rt().drag_end_sink().borrow_mut().push((start.path, crate::DragOutcome::Cancelled));
+        }
+    }
+
     pub(in crate::window) fn host_finish_covered_app_drag_release(
         &mut self,
         outside: bool,

@@ -38,6 +38,7 @@ impl RuntimeCore {
             || self.changes_families(&one)
             || (one.blur && self.kbd.focus.path().is_some())
             || (one.cold().is_some_and(|cold| cold.cancel_pointer) && self.has_pointer_activity())
+            || (one.cold().is_some_and(|cold| cold.handoff_drag_out.is_some()) && self.owns_active_app_drag())
             || one.cold().is_some_and(|cold| cold.drag_window)
             || one.cold().and_then(|cold| cold.cursor_override).is_some_and(|c| c != self.pointer.cursor_override)
             || one.pointer_mode_set.is_some_and(|m| m != self.requested_pointer_mode())
@@ -316,7 +317,12 @@ impl RuntimeCore {
         if let Some(on) = tx.take_cold(|cold| &mut cold.trackpad_momentum) { self.set_trackpad_momentum(on); }
         if let Some(rewind) = tx.take_cold(|cold| &mut cold.rewind) { self.motion.set_rewind(rewind); }
         self.latch_focus(tx);
-        if tx.take_cold(|cold| &mut cold.cancel_pointer) { self.cancel_pointer(); }
+        if tx.take_cold(|cold| &mut cold.cancel_pointer) {
+            drop(tx.take_cold(|cold| &mut cold.handoff_drag_out));
+            self.cancel_pointer();
+        } else if let Some(item) = tx.take_cold(|cold| &mut cold.handoff_drag_out) {
+            self.handoff_active_app_drag_with_item(item);
+        }
         if tx.take_cold(|cold| &mut cold.recover_panic) { self.recover_panic_at(self.now_clock()); }
         if let Some(mode) = tx.pointer_mode_set.take() { self.set_pointer_mode(mode); }
         if tx.take_cold(|cold| &mut cold.drag_window) {
