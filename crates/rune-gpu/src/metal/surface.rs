@@ -366,6 +366,9 @@ impl MetalSurface {
 /// The `NSWindow` (macOS) or `UIWindow` (iOS) hosting `layer`: the first ancestor layer whose
 /// delegate answers `window` is the backing view, and its window is returned. Other delegates are
 /// skipped.
+///
+/// Caller must ensure AppKit / UIKit main-thread access when walking a layer hosted by a real
+/// `NSView` or `UIView` (production callers go through [`hosting_window_on_main`]).
 #[cfg(any(target_os = "macos", target_os = "ios"))]
 pub(super) fn hosting_window(layer: &CALayer) -> Option<Retained<NSObject>> {
     use objc2::Message;
@@ -375,12 +378,23 @@ pub(super) fn hosting_window(layer: &CALayer) -> Option<Retained<NSObject>> {
             && delegate.respondsToSelector(sel!(window))
         {
             // SAFETY: a layer's delegate that answers `window` is its backing NSView / UIView,
-            // returning a nullable `NSWindow*` / `UIWindow*`.
+            // returning a nullable `NSWindow*` / `UIWindow*`; callers accessing real views gate
+            // on `MainThreadMarker`.
             return unsafe { msg_send![&*delegate, window] };
         }
         current = layer.superlayer();
     }
     None
+}
+
+/// Main-thread-witnessed wrapper around [`hosting_window`] so AppKit / UIKit callers prove
+/// `MainThreadMarker` before messaging a view delegate.
+#[cfg(any(target_os = "macos", target_os = "ios"))]
+fn hosting_window_on_main(
+    layer: &CALayer,
+    _mtm: objc2::MainThreadMarker,
+) -> Option<Retained<NSObject>> {
+    hosting_window(layer)
 }
 
 /// Reads EDR headroom selectors from a macOS `NSScreen` (or test double). Caller must ensure
@@ -432,7 +446,7 @@ pub(super) fn read_ns_screen_hdr_info(screen: &NSObject) -> Option<wgpu::Display
 #[cfg(target_os = "macos")]
 fn display_hdr_info_for_layer(layer: &CALayer) -> Option<wgpu::DisplayHdrInfo> {
     // `NSWindow` and `NSScreen` are main-thread-only; off-thread access is UB.
-    if objc2::MainThreadMarker::new().is_none() {
+    let Some(mtm) = objc2::MainThreadMarker::new() else {
         static WARN_ONCE: std::sync::Once = std::sync::Once::new();
         WARN_ONCE.call_once(|| {
             eprintln!(
@@ -441,9 +455,9 @@ fn display_hdr_info_for_layer(layer: &CALayer) -> Option<wgpu::DisplayHdrInfo> {
             );
         });
         return None;
-    }
+    };
     let screen: Retained<NSObject> = autoreleasepool(|_| {
-        let window = hosting_window(layer)?;
+        let window = hosting_window_on_main(layer, mtm)?;
         if !window.respondsToSelector(sel!(screen)) {
             return None;
         }
@@ -458,7 +472,7 @@ fn display_hdr_info_for_layer(layer: &CALayer) -> Option<wgpu::DisplayHdrInfo> {
 fn display_hdr_info_for_layer(layer: &CALayer) -> Option<wgpu::DisplayHdrInfo> {
     use objc2_core_foundation::CGFloat;
     // `UIView`, `UIWindow`, `UIWindowScene`, and `UIScreen` are main-thread-only.
-    if objc2::MainThreadMarker::new().is_none() {
+    let Some(mtm) = objc2::MainThreadMarker::new() else {
         static WARN_ONCE: std::sync::Once = std::sync::Once::new();
         WARN_ONCE.call_once(|| {
             eprintln!(
@@ -467,13 +481,13 @@ fn display_hdr_info_for_layer(layer: &CALayer) -> Option<wgpu::DisplayHdrInfo> {
             );
         });
         return None;
-    }
+    };
     // `UIScreen.currentEDRHeadroom` and `potentialEDRHeadroom` were introduced in iOS 16.0.
     if !objc2::available!(ios = 16.0) {
         return None;
     }
     let screen: Retained<NSObject> = autoreleasepool(|_| {
-        let window = hosting_window(layer)?;
+        let window = hosting_window_on_main(layer, mtm)?;
         if window.respondsToSelector(sel!(windowScene)) {
             // SAFETY: main-thread gated above; `window` responds to `windowScene`.
             let scene: Option<Retained<NSObject>> = unsafe { msg_send![&*window, windowScene] };
@@ -515,17 +529,57 @@ fn display_hdr_info_for_layer(_: &CALayer) -> Option<wgpu::DisplayHdrInfo> {
     None
 }
 
+/// `NSWindowOcclusionStateVisible` (`1 << 1`) in AppKit's `NSWindowOcclusionState` bitmask.
+#[cfg(target_os = "macos")]
+const NS_WINDOW_OCCLUSION_STATE_VISIBLE: usize = 1 << 1;
+
+/// Returns `true` when an `NSWindowOcclusionState` bitmask lacks the `Visible` bit (`1 << 1`).
+#[cfg(target_os = "macos")]
+pub(super) const fn is_occlusion_state_occluded(state: usize) -> bool {
+    state & NS_WINDOW_OCCLUSION_STATE_VISIBLE == 0
+}
+
+/// Reads `-[NSWindow occlusionState]` from a macOS `NSWindow` (or test double). Returns `false`
+/// (non-occluded) when the object does not answer `occlusionState`.
+///
+/// Caller must ensure AppKit main-thread access when passing a real `NSWindow`.
+#[cfg(target_os = "macos")]
+pub(super) fn read_ns_window_occluded(window: &NSObject) -> bool {
+    if !window.respondsToSelector(sel!(occlusionState)) {
+        return false;
+    }
+    // SAFETY: `window` was verified to respond to `occlusionState` (an `NSWindow` property
+    // returning `NSWindowOcclusionState`, `NSUInteger` / `usize`), and callers accessing real
+    // AppKit windows gate on `MainThreadMarker`.
+    let state: usize = unsafe { msg_send![window, occlusionState] };
+    is_occlusion_state_occluded(state)
+}
+
 /// Whether the window hosting `layer` is fully covered or hidden, where `nextDrawable` would
 /// wait out its timeout for a vsync that never comes. On iOS the host stops its display link
 /// while the app is in the background, so there is nothing to check.
+///
+/// AppKit's `-[NSView window]` and `-[NSWindow occlusionState]` are main-thread-only; calling
+/// off the main thread skips AppKit and returns `false` (non-occluded) after logging once.
 #[cfg(target_os = "macos")]
-fn occluded(layer: &CALayer) -> bool {
-    const VISIBLE: usize = 1 << 1;
-    let Some(window) = hosting_window(layer) else { return false };
-    if !window.respondsToSelector(sel!(occlusionState)) { return false }
-    // SAFETY: `occlusionState` is an NSWindow property returning NSWindowOcclusionState.
-    let state: usize = unsafe { msg_send![&*window, occlusionState] };
-    state & VISIBLE == 0
+pub(super) fn occluded(layer: &CALayer) -> bool {
+    // `NSView` and `NSWindow` are main-thread-only; off-thread access is UB.
+    let Some(mtm) = objc2::MainThreadMarker::new() else {
+        static WARN_ONCE: std::sync::Once = std::sync::Once::new();
+        WARN_ONCE.call_once(|| {
+            eprintln!(
+                "rune: MetalSurface::get_current_texture() was called off the main thread ({:?}); skipping AppKit occlusion check.",
+                std::thread::current().id(),
+            );
+        });
+        return false;
+    };
+    autoreleasepool(|_| {
+        let Some(window) = hosting_window_on_main(layer, mtm) else {
+            return false;
+        };
+        read_ns_window_occluded(&window)
+    })
 }
 
 #[cfg(not(target_os = "macos"))]
