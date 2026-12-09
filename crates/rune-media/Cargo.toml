@@ -6,7 +6,7 @@ license.workspace = true
 description = "Video and audio playback, zero-copy native surfaces (IOSurface, D3D shared textures, Linux dmabufs), and audio recording for Rune."
 
 [features]
-default = ["audio-decode", "metal-backend", "ogg-audio", "web-video", "rune-gpu/default"]
+default = ["audio-decode", "macos-media", "metal-backend", "ogg-audio", "web-video", "rune-gpu/default"]
 # Pure-Rust compressed audio decoding for `AudioClip` (MP3, AAC/M4A, Ogg Vorbis/Opus,
 # WebM/Matroska, FLAC, AIFF, and WAV). Uncompressed WAV and raw PCM stay available when off.
 audio-decode = [
@@ -23,12 +23,17 @@ audio-decode = [
     "symphonia?/vorbis",
     "symphonia?/wav",
 ]
+# macOS: video playback (`Player`), media probing (`probe_media`), thumbnail extraction
+# (`Thumbnails`), and microphone recording (`Recorder`) via AVFoundation and CoreMedia. Off,
+# AVFoundation and CoreMedia are not linked and those operations report unsupported (like
+# platforms without a native media backend). No effect on other platforms.
+macos-media = ["dep:dispatch2", "dep:objc2-av-foundation", "dep:objc2-core-media"]
 # macOS and iOS: interoperate with Rune's native Metal backend (zero-copy CVPixelBuffer import).
 metal-backend = ["rune-gpu/metal-backend"]
 # macOS: play Ogg (Vorbis, Opus) and WebM/Matroska audio, which AVFoundation can't read, by
 # decoding it in Rust (symphonia, opuscule) and handing AVPlayer the PCM. Off, those clips
 # fail at once with a clear message.
-ogg-audio = ["dep:symphonia", "dep:opuscule"]
+ogg-audio = ["macos-media", "dep:symphonia", "dep:opuscule"]
 # Web (`wasm32`): play video and audio (`Player`) through hidden `<video>`/`<audio>` elements
 # and upload decoded video frames into a pooled `Rgba8Unorm` GPU texture via
 # `Queue::copy_external_image_to_texture` (WebGPU and WebGL2). Off (for example with
@@ -71,13 +76,13 @@ objc2-foundation = { workspace = true, features = ["std", "NSError", "NSObject",
 
 [target.'cfg(target_os = "macos")'.dependencies]
 block2 = { workspace = true }
-dispatch2 = { version = "0.3", default-features = false, features = ["std"] }
+dispatch2 = { version = "0.3", optional = true, default-features = false, features = ["std"] }
 objc2 = { workspace = true }
 # Video playback (`Player`) and recording (`Recorder`): AVFoundation, CoreVideo, CoreMedia and CoreGraphics.
-objc2-av-foundation = { version = "0.3", default-features = false, features = ["std", "AVAsset", "AVAssetImageGenerator", "AVAssetResourceLoader", "AVAssetTrack", "AVMediaFormat", "AVPlayer", "AVPlayerItem", "AVPlayerItemOutput", "dispatch2", "objc2-core-foundation", "objc2-core-graphics", "objc2-core-media", "objc2-core-video"] }
+objc2-av-foundation = { version = "0.3", optional = true, default-features = false, features = ["std", "AVAsset", "AVAssetImageGenerator", "AVAssetResourceLoader", "AVAssetTrack", "AVMediaFormat", "AVPlayer", "AVPlayerItem", "AVPlayerItemOutput", "dispatch2", "objc2-core-foundation", "objc2-core-graphics", "objc2-core-media", "objc2-core-video"] }
 objc2-core-foundation = { workspace = true, features = ["std", "CFData", "CFCGTypes", "CFDictionary", "CFNumber", "CFString", "objc2"] }
 objc2-core-graphics = { workspace = true, features = ["std", "CGBitmapContext", "CGColorSpace", "CGContext", "CGImage"] }
-objc2-core-media = { version = "0.3", default-features = false, features = ["std", "CMFormatDescription", "CMTime"] }
+objc2-core-media = { version = "0.3", optional = true, default-features = false, features = ["std", "CMFormatDescription", "CMTime"] }
 objc2-core-video = { workspace = true, features = ["std", "CVBase", "CVBuffer", "CVHostTime", "CVImageBuffer", "CVMetalTexture", "CVMetalTextureCache", "CVPixelBuffer", "CVPixelBufferIOSurface", "CVReturn", "objc2", "objc2-io-surface", "objc2-metal"] }
 objc2-foundation = { workspace = true, features = ["std", "NSArray", "NSData", "NSDictionary", "NSError", "NSObject", "NSString", "NSURL", "NSURLConnection", "NSURLRequest", "NSURLResponse", "NSValue"] }
 # Unused by name: `objc2-core-foundation` gives IOSurfaceRef the CF `Type` impl objc2-core-video needs.
@@ -108,6 +113,7 @@ wgpu = { workspace = true, features = ["vulkan"] }
 [[test]]
 name = "media_stream_macos"
 harness = false
+required-features = ["macos-media"]
 
 [[test]]
 name = "media_stream_windows"
@@ -116,10 +122,12 @@ harness = false
 [[test]]
 name = "step_after_seek_macos"
 harness = false
+required-features = ["macos-media"]
 
 [[test]]
 name = "two_players_macos"
 harness = false
+required-features = ["macos-media"]
 
 [lints]
 workspace = true

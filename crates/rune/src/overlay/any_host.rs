@@ -748,6 +748,13 @@ impl PendingOverlay for OverlayHost {
     fn set_gpu_loss_latch(&mut self, latch: Option<Arc<crate::render::loss_latch::GpuLossLatch>>) {
         OverlayHost::set_gpu_loss_latch(self, latch);
     }
+    fn opens_at_launch(&self) -> bool {
+        self.core.options.prewarm
+            || matches!(
+                crate::sync::lock_unpoisoned(&self.core.shared.requests).visibility,
+                Some(super::requests::Visibility::Show(_))
+            )
+    }
     fn into_overlay_host(self: Box<Self>) -> OverlayHost { *self }
     #[cfg(test)]
     fn font_smoothing(&self) -> crate::FontSmoothing {

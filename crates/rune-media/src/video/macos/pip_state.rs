@@ -4,9 +4,9 @@
 //! tracking, parked-player eviction guards, stall suppression, and `can_enter_picture_in_picture`
 //! gating are verified deterministically on every target.
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(not(all(target_os = "macos", feature = "macos-media")))]
 use crate::video::mac_playback::{PlaybackCheck, classify_playback};
-#[cfg(target_os = "macos")]
+#[cfg(all(target_os = "macos", feature = "macos-media"))]
 use super::playback::{PlaybackCheck, classify_playback};
 use crate::lock::lock;
 use crate::video::phases::{Event, FrameCursor, Run, Stage, step};

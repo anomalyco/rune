@@ -22,7 +22,7 @@ fn new_videos_are_muted_paused_and_loading() {
     assert_eq!(v.presented_time(), None);
     assert_eq!(v.natural_size(), None);
     assert!(!v.is_audio());
-    #[cfg(target_os = "macos")]
+    #[cfg(all(target_os = "macos", feature = "macos-media"))]
     assert_eq!(v.state(), PlayerState::Loading);
     assert_eq!(v.source(), &MediaSource::File("missing.mp4".into()));
 }
@@ -84,7 +84,7 @@ fn output_device_defaults_to_none_and_round_trips_across_clones() {
 }
 
 /// A clip's extension comes from the last segment of its path, never the host or query.
-#[cfg(target_os = "macos")]
+#[cfg(all(target_os = "macos", feature = "macos-media"))]
 #[test]
 fn extensions_come_from_the_last_path_segment() {
     let ext = |s: &str| super::macos::extension(&MediaSource::from(s));
@@ -105,9 +105,9 @@ fn extensions_come_from_the_last_path_segment() {
 fn webm_video_fails_at_once() {
     let a = Player::url("https://example.com/clips/tap.webm?v=2");
     let PlayerState::Failed(message) = a.state() else { panic!("{:?}", a.state()) };
-    #[cfg(target_os = "macos")]
+    #[cfg(all(target_os = "macos", feature = "macos-media"))]
     assert!(message.contains(".webm isn't supported on macOS"), "{message}");
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(not(all(target_os = "macos", feature = "macos-media")))]
     assert_eq!(message, "video playback isn't supported on this platform yet");
     a.play();
     assert!(!a.is_playing(), "a failed clip doesn't play");
@@ -248,7 +248,7 @@ fn seek_fast_records_keyframe_seek_clamps_inputs_and_preserves_state() {
 
 /// On platforms without a video backend, `seek_fast`, `seek`, and `step` do not panic, keep
 /// the clip in `PlayerState::Failed`, and never report a pending seek or presented frame.
-#[cfg(not(any(target_os = "macos", target_os = "windows")))]
+#[cfg(not(any(all(target_os = "macos", feature = "macos-media"), target_os = "windows")))]
 #[test]
 fn unsupported_backend_handles_seek_fast_and_step_without_panicking() {
     let v = Video::file("missing.mp4");
@@ -300,7 +300,7 @@ fn frame_duration_and_presented_time_handle_unopened_unknown_audio_and_failure()
 
 /// Runs a synchronous headless decode test behind a hard deadline so a backend deadlock fails
 /// with a message instead of hanging the test suite.
-#[cfg(any(target_os = "macos", target_os = "windows"))]
+#[cfg(any(all(target_os = "macos", feature = "macos-media"), target_os = "windows"))]
 fn run_with_timeout(name: &str, limit: std::time::Duration, body: impl FnOnce() + Send + 'static) {
     let (tx, rx) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
@@ -320,7 +320,7 @@ fn run_with_timeout(name: &str, limit: std::time::Duration, body: impl FnOnce() 
     }
 }
 
-#[cfg(any(target_os = "macos", target_os = "windows"))]
+#[cfg(any(all(target_os = "macos", feature = "macos-media"), target_os = "windows"))]
 #[test]
 fn headless_step_and_presented_time_walk_every_frame_of_real_mp4_and_clamp() {
     run_with_timeout("headless_step_and_presented_time_walk_every_frame_of_real_mp4_and_clamp", std::time::Duration::from_secs(20), || {
@@ -388,12 +388,12 @@ fn headless_step_and_presented_time_walk_every_frame_of_real_mp4_and_clamp() {
 }
 
 /// The parked list is process-wide: these tests take turns so each sees only its own clips.
-#[cfg(target_os = "macos")]
+#[cfg(all(target_os = "macos", feature = "macos-media"))]
 pub(super) static PARKED_TESTS: Mutex<()> = Mutex::new(());
 
 /// `play()` on a parked clip only unparks it on its next pull or edit on the main thread;
 /// until then, parking others must not release it.
-#[cfg(target_os = "macos")]
+#[cfg(all(target_os = "macos", feature = "macos-media"))]
 #[test]
 fn parking_never_releases_a_playing_clip() {
     let _only = PARKED_TESTS.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
@@ -411,16 +411,16 @@ fn parking_never_releases_a_playing_clip() {
 
 /// Records, on drop, whether the parking pass's lock was free: a destructor that takes it would
 /// deadlock in the app.
-#[cfg(target_os = "macos")]
+#[cfg(all(target_os = "macos", feature = "macos-media"))]
 struct DroppedDuringParking;
 
-#[cfg(target_os = "macos")]
+#[cfg(all(target_os = "macos", feature = "macos-media"))]
 thread_local! {
     /// None until a clip's destructor runs: Some(free) for whether PARKED was free then.
     static DROPPED: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(all(target_os = "macos", feature = "macos-media"))]
 impl Drop for DroppedDuringParking {
     fn drop(&mut self) {
         DROPPED.with(|flag| flag.set(Some(macos::parked_free())));
@@ -430,7 +430,7 @@ impl Drop for DroppedDuringParking {
 /// A clip's last owner can go away while a parking pass holds PARKED. Its destructor runs app
 /// code (the waker captures), which may play another parked clip and re-enter `unpark`, so it
 /// must run after the lock is released. // differs from dev: dev dropped the upgrade in the pass.
-#[cfg(target_os = "macos")]
+#[cfg(all(target_os = "macos", feature = "macos-media"))]
 #[test]
 fn a_clip_dropped_during_a_parking_pass_is_destroyed_outside_the_lock() {
     let _only = PARKED_TESTS.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
@@ -455,7 +455,7 @@ fn a_clip_dropped_during_a_parking_pass_is_destroyed_outside_the_lock() {
 /// A redraw of a parked clip re-parks it every frame, where dev allocated nothing: the pass's
 /// upgraded owners keep their capacity across passes. // differs from dev: dev's temporary
 /// upgrades needed no buffer at all.
-#[cfg(target_os = "macos")]
+#[cfg(all(target_os = "macos", feature = "macos-media"))]
 #[test]
 fn a_warm_parking_pass_keeps_its_buffers_capacity() {
     let _only = PARKED_TESTS.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
@@ -480,7 +480,7 @@ fn a_warm_parking_pass_keeps_its_buffers_capacity() {
 /// while loading) so AVFoundation never holds a stale paused video pipeline alongside the new one,
 /// while preserving the starting clip itself, simultaneously playing videos, pending seeks/steps,
 /// and parked audio clips.
-#[cfg(target_os = "macos")]
+#[cfg(all(target_os = "macos", feature = "macos-media"))]
 #[test]
 fn starting_second_video_drains_other_parked_videos_only() {
     let _only = PARKED_TESTS.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
@@ -582,7 +582,7 @@ fn starting_second_video_drains_other_parked_videos_only() {
 }
 
 /// Only formats that no build reads fail at once; with `ogg-audio`, Ogg audio opens later.
-#[cfg(target_os = "macos")]
+#[cfg(all(target_os = "macos", feature = "macos-media"))]
 #[test]
 fn only_formats_no_build_reads_fail_at_once() {
     let ogv = Player::audio("https://example.com/clip.ogv");
@@ -607,7 +607,7 @@ fn handle_edits_are_shared_and_validated() {
     assert!(!v.muted());
     assert_eq!(v.time(), 0.0);
     v.play();
-    #[cfg(target_os = "macos")]
+    #[cfg(all(target_os = "macos", feature = "macos-media"))]
     {
         assert!(other.is_playing());
         // Still loading: playing is intent until the clip opens.
@@ -714,19 +714,19 @@ fn the_last_handle_or_element_frees_the_player() {
     assert!(shared.upgrade().is_none());
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(all(target_os = "macos", feature = "macos-media"))]
 fn fixture() -> std::path::PathBuf {
     std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../rune/tests/fixtures/rgbw.mp4")
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(all(target_os = "macos", feature = "macos-media"))]
 fn sound(name: &str) -> std::path::PathBuf {
     std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../rune/tests/fixtures").join(name)
 }
 
 /// Headless audio opens on first read and never plays: no player, no sound. With no runtime
 /// stepping on its thread, time holds.
-#[cfg(target_os = "macos")]
+#[cfg(all(target_os = "macos", feature = "macos-media"))]
 #[test]
 fn headless_audio_opens_on_read_and_holds_time() {
     let a = Player::audio(sound("silence.m4a"));
@@ -767,7 +767,7 @@ fn requests_carry_headers_without_printing_their_values() {
 
 /// A local HTTP server that serves `body` (with byte ranges) only to requests carrying
 /// `Authorization: Bearer let-me-in`, and counts the ones that didn't.
-#[cfg(target_os = "macos")]
+#[cfg(all(target_os = "macos", feature = "macos-media"))]
 fn serve_with_auth(body: Vec<u8>, content_type: &'static str) -> (String, Arc<std::sync::atomic::AtomicUsize>) {
     use std::io::{BufRead, BufReader, Write};
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
@@ -823,7 +823,7 @@ fn serve_with_auth(body: Vec<u8>, content_type: &'static str) -> (String, Arc<st
 
 /// AVFoundation sends the request's headers: the clip opens from a server that refuses
 /// anything without them, and fails without them.
-#[cfg(target_os = "macos")]
+#[cfg(all(target_os = "macos", feature = "macos-media"))]
 #[test]
 fn headless_audio_opens_with_request_headers() {
     let (url, refused) = serve_with_auth(std::fs::read(sound("silence.wav")).unwrap(), "audio/wav");
@@ -857,7 +857,7 @@ fn a_replaced_waker_is_dropped_outside_the_slots_lock() {
     assert_eq!(*FREED.lock().unwrap(), Some(true), "the replaced waker dropped while the slot's lock was held");
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(all(target_os = "macos", feature = "macos-media"))]
 #[test]
 fn preload_decodes_the_first_frame_before_anything_draws_it() {
     let v = Video::file(fixture());
@@ -879,7 +879,7 @@ fn preload_decodes_the_first_frame_before_anything_draws_it() {
 /// spanning the full width of each frame followed by `Player::step`. Display playback paths
 /// (`Clock::Display`) are verified separately in `tests/step_after_seek_macos.rs` and
 /// `tests/step_after_seek_windows.rs`.
-#[cfg(any(target_os = "macos", target_os = "windows"))]
+#[cfg(any(all(target_os = "macos", feature = "macos-media"), target_os = "windows"))]
 #[test]
 fn headless_step_after_exact_seek_uses_presented_frame_across_whole_frame_width() {
     run_with_timeout("headless_step_after_exact_seek_uses_presented_frame_across_whole_frame_width", std::time::Duration::from_secs(20), || {

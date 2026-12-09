@@ -600,8 +600,7 @@ impl Host {
             rt.set_wayland_blur_materials(false);
             rt.set_backdrop_opaque_fallback(false);
         }
-        rt.invalidate_text_atlas();
-        rt.drop_images();
+        rt.release_hidden();
     }
 
     /// Drops this host's GPU-owning state (`trace`, `idle_inhibit`, `win`, compositor GPU holds,

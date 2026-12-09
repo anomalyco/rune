@@ -200,6 +200,8 @@ pub(crate) trait PendingOverlay: AnyHost {
     fn inherit_in_window_popup_menus(&mut self, enabled: bool);
     fn set_prewarm_effects(&mut self, effects: crate::PrewarmEffects);
     fn set_gpu_loss_latch(&mut self, latch: Option<Arc<crate::render::loss_latch::GpuLossLatch>>);
+    #[cfg_attr(any(target_os = "android", target_os = "ios"), allow(dead_code))]
+    fn opens_at_launch(&self) -> bool;
     #[cfg_attr(not(any(feature = "tooling", debug_assertions)), allow(dead_code))]
     fn into_overlay_host(self: Box<Self>) -> OverlayHost;
     #[cfg(test)]

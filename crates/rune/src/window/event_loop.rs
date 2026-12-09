@@ -21,6 +21,8 @@ struct LaunchConfig {
     open_inactive: bool,
     single_instance_dbus: bool,
     prewarm: bool,
+    #[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
+    opens_at_launch: bool,
     #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     cpu_first: crate::CpuFirst,
     #[cfg(not(target_arch = "wasm32"))]
@@ -31,11 +33,13 @@ impl LaunchConfig {
     #[cfg(not(target_arch = "wasm32"))]
     #[cfg_attr(any(target_os = "android", target_os = "ios"), allow(dead_code))]
     fn for_app<S: 'static>(app: &App<S>) -> Self {
+        let opens_at_launch = app.opens_at_launch();
         Self {
             accessory: app.accessory,
             open_inactive: app.open_inactive,
             single_instance_dbus: app.single_instance_dbus,
-            prewarm: app.gpu.is_none(),
+            prewarm: app.gpu.is_none() && opens_at_launch,
+            opens_at_launch,
             cpu_first: app.cpu_first,
             service_messages: app.collect_service_messages(),
         }
@@ -43,15 +47,23 @@ impl LaunchConfig {
 
     #[cfg(not(target_os = "android"))]
     fn for_windows(options: crate::RunOptions) -> Self {
+        let opens_at_launch = !options.accessory;
         Self {
             accessory: options.accessory,
             open_inactive: false,
             single_instance_dbus: true,
-            prewarm: true,
+            prewarm: opens_at_launch,
+            opens_at_launch,
             cpu_first: crate::CpuFirst::Auto,
             #[cfg(not(target_arch = "wasm32"))]
             service_messages: Vec::new(),
         }
+    }
+
+    #[cfg(any(target_os = "macos", test))]
+    #[cfg_attr(all(test, target_arch = "wasm32"), allow(dead_code))]
+    const fn macos_warm_launch(&self) -> bool {
+        self.opens_at_launch && !self.accessory
     }
 }
 
@@ -236,8 +248,11 @@ fn run_configured(factory: Factory, args: Args, config: LaunchConfig) -> Result<
     // Beside AppKit's start: whether there is a window server session to launch in (read below,
     // before the loop runs), and what AppKit would otherwise wait for on this thread.
     #[cfg(target_os = "macos")]
-    let beside = crate::platform::macos::launch::begin(activation.takes_activation())
-        .inspect_err(|_| crate::render::discard_prewarm())?;
+    let beside = crate::platform::macos::launch::begin(
+        activation.takes_activation(),
+        config.macos_warm_launch(),
+    )
+    .inspect_err(|_| crate::render::discard_prewarm())?;
     // While AppKit starts up (skip when the app already supplied its own GPU, or on macOS when
     // no Metal device exists / `CpuFirst::Only` opens on the CPU renderer).
     #[cfg(target_os = "macos")]
@@ -611,6 +626,59 @@ fn launch_config_forwards_open_inactive_and_preserves_normal_launch_activation()
     let windows_acc = LaunchConfig::for_windows(crate::RunOptions { accessory: true });
     assert!(windows_acc.accessory);
     assert!(!windows_acc.open_inactive);
+    assert!(windows_default.prewarm && windows_default.opens_at_launch && windows_default.macos_warm_launch());
+    assert!(!windows_acc.prewarm && !windows_acc.opens_at_launch && !windows_acc.macos_warm_launch());
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn launch_config_skips_prewarm_and_warm_launch_for_windowless_and_accessory_apps() {
+    let spec = || crate::AppSpec::new("test", (200.0, 100.0), || (), |_, _| crate::el());
+
+    // Normal windowed app: prewarm and macOS warm launch stay enabled.
+    let normal = LaunchConfig::for_app(&App::new(spec()));
+    assert!(normal.prewarm && normal.opens_at_launch && normal.macos_warm_launch());
+
+    // Inactive windowed app still opens a window at launch: prewarm stays enabled.
+    let inactive = LaunchConfig::for_app(&App::new(spec()).open_inactive());
+    assert!(inactive.prewarm && inactive.opens_at_launch && inactive.macos_warm_launch());
+
+    // Windowless app (regular or accessory): skips GPU prewarm and macOS warm launch.
+    let windowless = LaunchConfig::for_app(&App::new(spec()).windowless());
+    assert!(!windowless.prewarm && !windowless.opens_at_launch && !windowless.macos_warm_launch());
+
+    let accessory_windowless = LaunchConfig::for_app(&App::new(spec()).accessory().windowless());
+    assert!(!accessory_windowless.prewarm && !accessory_windowless.opens_at_launch && !accessory_windowless.macos_warm_launch());
+
+    // Accessory app that opens a window at launch keeps GPU prewarm but skips foreground parallel launch.
+    let accessory_windowed = LaunchConfig::for_app(&App::new(spec()).accessory());
+    assert!(accessory_windowed.prewarm && accessory_windowed.opens_at_launch && !accessory_windowed.macos_warm_launch());
+
+    // Windowless primary + windowless secondary stays windowless; adding a visible secondary opens at launch.
+    let mut all_windowless = App::new(spec()).windowless();
+    let _sub_hidden = all_windowless.window(WindowSpec::from_app("sub", App::new(spec()).windowless()));
+    let all_windowless_cfg = LaunchConfig::for_app(&all_windowless);
+    assert!(!all_windowless_cfg.prewarm && !all_windowless_cfg.opens_at_launch);
+
+    let mut with_visible_sub = App::new(spec()).windowless();
+    let _sub_visible = with_visible_sub.window(WindowSpec::from_app("sub", App::new(spec())));
+    let with_visible_sub_cfg = LaunchConfig::for_app(&with_visible_sub);
+    assert!(with_visible_sub_cfg.prewarm && with_visible_sub_cfg.opens_at_launch);
+
+    // Non-prewarmed overlay stays windowless; prewarmed overlay opens at launch.
+    let mut lazy_overlay = App::new(spec()).windowless();
+    let _lazy_hud = lazy_overlay.overlay(crate::OverlaySpec::new("hud", (100.0, 40.0), |_: &(), _| crate::el()), ());
+    let lazy_overlay_cfg = LaunchConfig::for_app(&lazy_overlay);
+    assert!(!lazy_overlay_cfg.prewarm && !lazy_overlay_cfg.opens_at_launch);
+
+    let mut warm_overlay = App::new(spec()).windowless();
+    let _warm_hud = warm_overlay.overlay(
+        crate::OverlaySpec::new("hud", (100.0, 40.0), |_: &(), _| crate::el())
+            .options(crate::OverlayOptions { prewarm: true, ..crate::OverlayOptions::default() }),
+        (),
+    );
+    let warm_overlay_cfg = LaunchConfig::for_app(&warm_overlay);
+    assert!(warm_overlay_cfg.prewarm && warm_overlay_cfg.opens_at_launch);
 }
 
 #[cfg(not(target_arch = "wasm32"))]

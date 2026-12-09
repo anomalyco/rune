@@ -42,6 +42,20 @@ pub(crate) fn should_parallel_launch(is_bundled: bool, plain_env: bool, parallel
     !plain_env && parallel_env && is_bundled
 }
 
+/// Like [`should_parallel_launch`], additionally requiring `warm_launch` (a regular,
+/// non-windowless app opening a window at startup) so windowless or accessory launches never
+/// spawn the SF Symbols / CoreText / CoreGraphics warm-up threads even when
+/// `RUNE_LAUNCH_PARALLEL` is set.
+#[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
+pub(crate) fn should_parallel_launch_for(
+    is_bundled: bool,
+    plain_env: bool,
+    parallel_env: bool,
+    warm_launch: bool,
+) -> bool {
+    warm_launch && should_parallel_launch(is_bundled, plain_env, parallel_env)
+}
+
 /// Whether the macOS event loop should dispatch `NewEvents(Init)` and `Resumed` inside
 /// `applicationWillFinishLaunching:` instead of `applicationDidFinishLaunching:`.
 ///
